@@ -174,6 +174,16 @@ export interface Flight {
 export interface FencedRange extends Interval { to: string; done: number; epoch: number }
 /** 受け取り中の範囲 (__incoming の、終えていない行)。終えた行は表に残るが、メモリには載せない。epoch は、その移動の move-start の epoch。 */
 export interface IncomingRange extends Interval { from_id: string; epoch: number }
+/**
+ * 受け取りの記録 (__incoming の行。受け取り中のものも、終えたものも)。docs/design-refresh-across-move.md の「読みの経路の述語」が、
+ * 受け持ち始めた時刻と、受け持った期間を、これから引く。
+ *   from_id  渡した側。受け持ち始める前の時刻の読みと確かめを、ここへ尋ねる。
+ *   epoch    その移動の move-start の epoch。区間ごとの、移動の同一性である (不変条件 C が比べる)。
+ *   since    受け取りを始めたときの、このシャードの時計。それより前に適用した確定 (変更ログの at は since より小さい) は、前の期間の
+ *            ものである。
+ *   m        範囲の床。受け取り終えたときに、渡した側から受け取った時刻。受け取り中は null。
+ */
+export interface ReceiveRecord extends Interval { from_id: string; epoch: number; since: Ts; m: Ts | null }
 /** 範囲の記録から、区間だけを取り出す。要求や応答には、これを載せる。 */
 const intervalOf = (x: Interval): Interval => ({ start: x.start, end: x.end });
 
@@ -781,6 +791,8 @@ export class ShardKernel {
   private recent = new Map<string, Ts>();
   private recentLowWater: Ts = 0;
   private maxCommit: Ts = 0;
+  /** 変更ログに書いた at (確定を適用したときの時計) の最大。受け取りを始める時刻を、これより大きくする (moveRows)。 */
+  private lastAt: Ts = 0;
   private logLowWater: Ts = 0;
   /**
    * 表ごとの、表定義の変更の床 (docs/design-catalog-epoch.md の「表ごとの epoch」の「シャード」の床)。鍵は小文字の表の名前で、値は、その表の
@@ -814,6 +826,8 @@ export class ShardKernel {
    */
   private floors: (Interval & { m: Ts })[] = [];
   private maxFloor: Ts = 0;
+  /** 受け取りの記録 (__incoming の全部の行。受け取った順)。表から作る (loadReceives)。ここで書き換えない。 */
+  private receives: ReceiveRecord[] = [];
   /** 行ロック。メモリだけに置く。消えても検証が F 以降の変更を見るので安全である。 */
   private locks = new Map<string, RowLock>();
   /**
@@ -861,17 +875,29 @@ export class ShardKernel {
     // 「受け取りの記録を残す期間」)。
     // piece は (グループ g, 移動の epoch, 位置の区間 (after, up_to]) で、after と up_to は位置の JSON (端は 'null') である。
     // __fenced と __incoming は、親と子が move-start を適用したときに書く。__incoming は、受け取り終えても消さず、done と、渡した側から
-    // 受け取った時刻 m を残す。
+    // 受け取った時刻 m を残す。since は、受け取りを始めたときの時計の時刻である (受け持った期間の始まり。保存の形式の版 8)。
     b.exec(`CREATE TABLE IF NOT EXISTS __fenced(lo INTEGER NOT NULL, hi INTEGER NOT NULL, "to" TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0,
       epoch INTEGER PRIMARY KEY)`);
     b.exec(`CREATE TABLE IF NOT EXISTS __incoming(lo INTEGER NOT NULL, hi INTEGER NOT NULL, from_id TEXT NOT NULL,
-      done INTEGER NOT NULL DEFAULT 0, m INTEGER, epoch INTEGER PRIMARY KEY)`);
+      done INTEGER NOT NULL DEFAULT 0, m INTEGER, epoch INTEGER PRIMARY KEY, since INTEGER NOT NULL)`);
     b.exec(`CREATE TABLE IF NOT EXISTS __moved(g TEXT NOT NULL, lo INTEGER NOT NULL, hi INTEGER NOT NULL, "after" TEXT NOT NULL, up_to TEXT NOT NULL,
       m INTEGER NOT NULL, dest TEXT NOT NULL, acked INTEGER NOT NULL DEFAULT 0, epoch INTEGER NOT NULL, PRIMARY KEY(g, epoch, "after"))`);
     b.exec(`CREATE TABLE IF NOT EXISTS __moved_txn(txn TEXT NOT NULL, g TEXT NOT NULL, lo INTEGER NOT NULL, "after" TEXT NOT NULL,
       dest TEXT NOT NULL, epoch INTEGER NOT NULL, PRIMARY KEY(txn, g, epoch, "after"))`);
     b.exec(`CREATE TABLE IF NOT EXISTS __arrived(g TEXT NOT NULL, lo INTEGER NOT NULL, hi INTEGER NOT NULL, "after" TEXT NOT NULL, up_to TEXT NOT NULL,
       m INTEGER NOT NULL, epoch INTEGER NOT NULL, PRIMARY KEY(g, epoch, "after"))`);
+    // 渡した行と、残した版 (docs/design-refresh-across-move.md の「読みの経路の述語」。保存の形式の版 8)。
+    // __handed は、移動 epoch で渡して、ack で本体の表から消した行である。前の持ち主として、受け持っていた時刻の読みに尋ねられたときの
+    // 土台になる。m は、そのグループを渡した時刻 (__moved の m)。消すのは、その移動を受け取った側が受け取り終えた後の、自分の時計の
+    // 時刻を、logLowWater が越えてからである (gc の handed_until)。
+    // __kept は、受け取りの記録 epoch の範囲に、その範囲の床より小さい c で適用した確定の、行ごとの after-image である (受け取りの途中の
+    // 確定と、pull に乗った intent の遅れた phase 2。M23d の残した版)。image が NULL なら、その確定は行を消した。at は、適用したときの
+    // 時計である。変更ログの世代は c で分かれるので、こういう版は古い世代に入り、読みの時刻より先に消える。だから、変更ログとは別に残し、
+    // logLowWater が、その範囲の床以上になってから消す。
+    b.exec(`CREATE TABLE IF NOT EXISTS __handed(epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, m INTEGER NOT NULL,
+      image TEXT NOT NULL, PRIMARY KEY(epoch, tbl, pk))`);
+    b.exec(`CREATE TABLE IF NOT EXISTS __kept(epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, c INTEGER NOT NULL,
+      at INTEGER NOT NULL, image TEXT, PRIMARY KEY(epoch, tbl, pk, c))`);
     b.exec(`CREATE TABLE IF NOT EXISTS __txn(
       txn TEXT PRIMARY KEY, status TEXT NOT NULL, c INTEGER, participants TEXT, done INTEGER NOT NULL DEFAULT 0, at INTEGER)`);
     this.initStorage();
@@ -885,6 +911,7 @@ export class ShardKernel {
     for (const r of b.exec(`SELECT lo, hi, m FROM __incoming WHERE done = 1`)) {
       this.raiseFloor({ start: r.lo as number, end: r.hi as number }, (r.m as Ts | null) ?? 0);
     }
+    this.loadReceives();
     // グループごとの印 (渡した印と到着の印) を、記録から作る。動いている間と同じ関数である (remark)。
     this.remark();
     // 渡したときに発行した時刻は、印が外れたグループのものも、時計の下限に入れる。
@@ -898,8 +925,9 @@ export class ShardKernel {
 
     // 直近 write の索引はメモリにしかないので __log から作り直す。GC で消えた commit は logLowWater 以下にある。
     this.maxCommit = this.logLowWater;
-    this.logEach("", [], (ts, _txn, blob) => {
+    this.logEach("", [], (ts, _txn, blob, at) => {
       this.maxCommit = Math.max(this.maxCommit, ts);
+      this.lastAt = Math.max(this.lastAt, at);
       for (const c of decode<Change[]>(blob)) this.touch(c.table, c.pk, c.sk, ts);
     });
     const maxPrepare = (b.exec(`SELECT max(prepare_ts) v FROM __intents`)[0]?.v as number) ?? 0;
@@ -908,8 +936,23 @@ export class ShardKernel {
     const pendingWork = b.exec(`SELECT (SELECT count(*) FROM __intents) + (SELECT count(*) FROM __txn WHERE status = 'committed' AND done = 0) n`)[0]?.n as number;
     if (this.childMoves().length > 0) this.deps.scheduleRedrive?.("move");
     else if (pendingWork > 0) this.deps.scheduleRedrive?.();
-    const resume = Math.max(this.faults.hlcNoCeiling ? 0 : this.ceiling, this.maxCommit, maxPrepare, maxMoved, this.maxArrived, this.maxFloor);
+    // 受け取りを始めた時刻 (since) も、時計の下限に入れる。再起動の後に適用する確定の at が、それより小さくならないように。
+    // 残した版の at も、変更ログの世代を消した後に残るので、数える。
+    this.lastAt = Math.max(this.lastAt, (b.exec(`SELECT max(at) v FROM __kept`)[0]?.v as Ts | null) ?? 0);
+    const maxSince = Math.max(0, ...this.receives.map((r) => r.since));
+    const resume = Math.max(this.faults.hlcNoCeiling ? 0 : this.ceiling, this.maxCommit, maxPrepare, maxMoved, this.maxArrived, this.maxFloor, maxSince);
     this.hlc = new Hlc(resume);
+  }
+
+  /**
+   * 受け取りの記録を、表 (__incoming) から作る。受け持ち始めた時刻と、受け持った期間は、これだけから引く。記録を書いた後 (move-start の
+   * 適用、受け取り終えた印) と、起動のときに、同じこの関数で作り直す。epoch の順 (受け取った順) に並べる。
+   */
+  private loadReceives(): void {
+    this.receives = this.b.exec(`SELECT lo, hi, from_id, epoch, since, done, m FROM __incoming ORDER BY epoch`).map((r) => ({
+      start: r.lo as number, end: r.hi as number, from_id: r.from_id as string, epoch: r.epoch as number, since: r.since as Ts,
+      m: r.done === 1 ? ((r.m as Ts | null) ?? 0) : null,
+    }));
   }
 
   /** 初めて開く DO に、変更ログの世代の一覧を作る。保存の形式を変えたときの移行は checkStorageFormat (src/types.ts) に置く。 */
@@ -939,27 +982,35 @@ export class ShardKernel {
    * 変更ログを commit 時刻の順に 1 行ずつ読む。fn が false を返したらそこでやめる。
    * 保持窓の全行を配列にすると、書き込みの多いシャードでは起動と過去時点の読みがメモリを使い切る。
    */
-  private logEach(where: string, params: Plain[], fn: (commitTs: Ts, txn: string, blob: string) => boolean | void): void {
+  private logEach(where: string, params: Plain[], fn: (commitTs: Ts, txn: string, blob: string, at: Ts) => boolean | void): void {
     for (const g of this.logGens()) {
-      const { rows } = this.b.iterate(`SELECT commit_ts, txn, blob FROM __log_g${g} ${where} ORDER BY commit_ts`, ...params);
+      const { rows } = this.b.iterate(`SELECT commit_ts, txn, blob, at FROM __log_g${g} ${where} ORDER BY commit_ts`, ...params);
       for (const r of rows) {
-        if (fn(r[0] as Ts, r[1] as string, r[2] as string) === false) return;
+        if (fn(r[0] as Ts, r[1] as string, r[2] as string, r[3] as Ts) === false) return;
       }
     }
   }
 
-  /** commit の変更ログを、c の世代の表へ書く。必ず書き込みの取引の中で呼ぶ。 */
+  /**
+   * commit の変更ログを、c の世代の表へ書く。必ず書き込みの取引の中で呼ぶ。
+   * at は、適用したときの、このシャードの時計である (受け持った期間。docs/design-refresh-across-move.md の「読みの経路の述語」、モデル
+   * M23g の HELD_WINDOW)。範囲が前の持ち主へ戻ると、1 つのシャードが同じ区間を 2 度受け持つ。pull に乗った intent は、受け持ち始めた
+   * 時刻より小さい c で適用されるので、確定の時刻 c では、どの期間に適用した確定か分からない。受け取りを始めた時刻 (__incoming の since) は
+   * それまでに適用したどの確定の at よりも大きい時刻なので (moveRows)、それより前に適用した確定の at は since より小さく、後に適用した
+   * 確定の at は since 以上である。
+   */
   private logInsert(c: Ts, txn: string, blob: string): void {
     const g = Math.floor(tsToPhysical(c) / (this.deps.logGenMs ?? LOG_GEN_MS));
     const gens = this.logGens();
     if (!gens.includes(g)) {
       this.b.exec(`CREATE TABLE IF NOT EXISTS __log_g${g}(
-        commit_ts INTEGER NOT NULL, txn TEXT NOT NULL, blob TEXT NOT NULL, PRIMARY KEY(commit_ts, txn)) WITHOUT ROWID`);
+        commit_ts INTEGER NOT NULL, txn TEXT NOT NULL, blob TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(commit_ts, txn)) WITHOUT ROWID`);
       const next = [...gens, g].sort((a, b) => a - b);
       this.metaSet("log_gens", JSON.stringify(next));
       this.gc(g);
     }
-    this.b.exec(`INSERT OR IGNORE INTO __log_g${g}(commit_ts, txn, blob) VALUES (?, ?, ?)`, c, txn, blob);
+    this.b.exec(`INSERT OR IGNORE INTO __log_g${g}(commit_ts, txn, blob, at) VALUES (?, ?, ?, ?)`, c, txn, blob, this.hlc.value);
+    this.lastAt = Math.max(this.lastAt, this.hlc.value);
   }
 
   /**
@@ -999,11 +1050,45 @@ export class ShardKernel {
       // logLowWater 以下の索引は、検証が先に窓の外として abort するので要らない。
       if (raise) for (const [k, ts] of this.recent) if (ts <= low) this.recent.delete(k);
     }
+    this.gcRetained();
     const cutoff = now - (this.deps.txnRetainMs ?? TXN_RETAIN_MS);
     // 消すのは、全参加者へ決着を届け終えた (done = 1) 記録だけである。届け終えていない committed の記録を消すと、
     // intent を持つ参加者が「記録なし」から tombstone を書き、確定した取引の書き込みを捨てる (specs/m10_txn_record_gc.qnt)。
     if (this.faults.gcUndone) this.b.exec(`DELETE FROM __txn WHERE at < ?`, cutoff);
     else this.b.exec(`DELETE FROM __txn WHERE done = 1 AND at < ?`, cutoff);
+  }
+
+  /**
+   * 残した版 (__kept) と、渡した行 (__handed) のうち、もう尋ねられないものを消す (docs/design-refresh-across-move.md の「読みの経路の述語」。
+   * M23d の KEEP_START、M23c の RETAIN)。どちらも、要る読みの時刻 T を、logLowWater が先に断るようになってから消す。
+   *   残した版    受け取りの記録の範囲の床より前の T の読みに重ねる。logLowWater が、その床以上になったら消す。
+   *   渡した行    移動 epoch を受け取った側が、受け持ち始めた時刻 (グループの到着の m か、範囲の床) より前の T で尋ねる。全表の読みは、
+   *               グループを渡した時刻より後でも、範囲の床より前なら尋ねてくる。範囲の床は、受け取った側が受け取り終えるときに、
+   *               このシャードが発行した時刻だが、このシャードは、どの時刻が床になったかを知らない。そこで、その移動が閉じたこと
+   *               (move-end の記録。受け取った側が、受け取り終えた後で記録させる) を写しで見た後の、自分の時計の時刻を覚える
+   *               (__meta の handed_until)。床は、それ以下である。logLowWater が、その時刻以上になったら消す。
+   * 変更ログの世代を消したときに限らず、gc のたびに見る (覚える時刻を、移動が閉じた後の最初の gc で決めるため)。
+   */
+  private gcRetained(): void {
+    const low = this.logLowWater;
+    if (this.receives.some((r) => r.m !== null && r.m <= low)) {
+      this.b.exec(`DELETE FROM __kept WHERE epoch IN (SELECT epoch FROM __incoming WHERE done = 1 AND m <= ?)`, low);
+    }
+    const held = this.b.exec(`SELECT DISTINCT epoch FROM __handed`).map((r) => r.epoch as number);
+    if (held.length === 0 && this.metaGet("handed_until") === null) return;
+    const until = new Map(JSON.parse((this.metaGet("handed_until") as string | null) ?? "[]") as [number, Ts][]);
+    const before = JSON.stringify([...until]);
+    for (const e of held) {
+      const closed = this.log.some((x) => x.rec.kind === "move-end" && x.rec.of === e);
+      if (closed && !until.has(e)) until.set(e, this.hlc.value);
+    }
+    for (const [e, at] of [...until]) {
+      if (at > low) continue;
+      this.b.exec(`DELETE FROM __handed WHERE epoch = ?`, e);
+      until.delete(e);
+    }
+    const after = JSON.stringify([...until]);
+    if (after !== before) this.metaSet("handed_until", after);
   }
 
   private metaGet(k: string): Plain {
@@ -1086,6 +1171,14 @@ export class ShardKernel {
   }
   private incomingIn(area: Interval): IncomingRange | undefined {
     return this.incoming.find((f) => overlaps(f, area));
+  }
+  /**
+   * 区間 area に掛かる受け取りの記録のうち、いちばん新しいもの。その区間を、いま受け持っている期間の記録である。なければ (最初から
+   * 持っている区間)、undefined。
+   */
+  private receiveOf(area: Interval): ReceiveRecord | undefined {
+    for (let i = this.receives.length - 1; i >= 0; i--) if (overlaps(this.receives[i]!, area)) return this.receives[i];
+    return undefined;
   }
   /** グループ g が、受け取り中の移動 range で、もう届いたか。前の移動で届いて、その後に渡したグループは、届いていない。 */
   private arrivedIn(g: string, range: IncomingRange): boolean {
@@ -1520,6 +1613,9 @@ export class ShardKernel {
   /**
    * 生きた fence の移動で渡して、ack を待っているグループの、行と intent を消す。子が受け取った後である。その移動で渡していない
    * グループと、もう ack を受けたグループには、何もしない。
+   * 消す行は、同じ取引で、渡した行の表 (__handed) へ移す (docs/design-refresh-across-move.md の「読みの経路の述語」の「渡した行」。M23c の
+   * RETAIN)。前の持ち主として、受け持っていた時刻の読みに尋ねられたときの土台である。本体の表には残さない。いまの読みは、渡した行を
+   * 使わず、範囲が戻ってくれば、戻った行と同じ主キーで並ぶからである。
    */
   private dropHanded(h: Handing, groups: string[]): void {
     const acked = new Set<string>();
@@ -1528,7 +1624,13 @@ export class ShardKernel {
         const known = this.moved.get(g);
         if (!known || known.acked || known.epoch !== h.fence.epoch || acked.has(g)) continue;
         for (const def of this.defs.values()) {
-          for (const row of selectGroup(this.b, def, g)) deleteRow(this.b, def, tupleKey(def, row).pk);
+          for (const row of selectGroup(this.b, def, g)) {
+            const pk = tupleKey(def, row).pk;
+            this.b.exec(
+              `INSERT OR REPLACE INTO __handed(epoch, tbl, pk, sk, m, image) VALUES (?, ?, ?, ?, ?, ?)`, h.fence.epoch, def.name, pk, g, known.m, encode(row),
+            );
+            deleteRow(this.b, def, pk);
+          }
         }
         this.b.exec(`DELETE FROM __intents WHERE sk = ?`, g);
         this.b.exec(`UPDATE __moved SET acked = 1 WHERE g = ? AND epoch = ?`, g, h.fence.epoch);
@@ -1622,6 +1724,8 @@ export class ShardKernel {
     this.b.exec(`UPDATE __incoming SET done = 1, m = ? WHERE epoch = ? AND done = 0`, m, cur.epoch);
     this.incoming = this.incoming.filter((x) => x !== cur);
     this.raiseFloor(intervalOf(cur), m);
+    // 受け取りの記録 (範囲の床が決まった) を、表から作り直す。
+    this.loadReceives();
     // 範囲が前の持ち主へ戻ったとき、運ばれなかった (行も intent もない) グループの「渡した」印は、受け取り終えたここで外れる。終えた
     // 記録が変えるのは、その範囲のグループの「渡した」印だけなので、その印を作り直す (marked)。
     this.marked({ kind: "received", range: cur });
@@ -2563,9 +2667,30 @@ export class ShardKernel {
   /** 本体へ適用済みの変更を変更ログと直近 write の索引へ記録する。 */
   private logChanges(txn: string, c: Ts, logged: Change[]): void {
     this.logInsert(c, txn, encode(logged));
+    this.keepBelowFloor(c, logged);
     this.maxCommit = Math.max(this.maxCommit, c);
     for (const ch of logged) this.touch(ch.table, ch.pk, ch.sk, c);
     this.pruneRecent();
+  }
+
+  /**
+   * 残した版 (__kept。docs/design-refresh-across-move.md の「読みの経路の述語」、M23d の KEEP)。いま受け持っている受け取りの記録の、範囲の床
+   * より小さい c で適用した確定の after-image を、変更ログとは別に残す。受け取りの途中 (床がまだない) の確定は、どれも残す。
+   * そういう確定は 2 種類ある。pull に乗った intent の、遅れた phase 2 (c は anchor が決めるので、到着の m より小さいことがある) と、
+   * グループが届いた後、範囲を受け取り終える前の確定である。持ち主が、床より前の T の読みを前の持ち主に尋ねるとき、その答えに重ねる。
+   * 変更ログは c で世代を分けるので、こういう版の世代は、T より先に消える (m23d_red_log_only)。
+   * 必ず、変更ログを書く取引の中で呼ぶ。最初から持っている区間 (受け取りの記録がない) の確定は、残さない。
+   */
+  private keepBelowFloor(c: Ts, logged: Change[]): void {
+    if (this.receives.length === 0) return;
+    for (const ch of logged) {
+      const r = this.receiveOf(this.areaOf(ch.sk, ch.pk));
+      if (!r || (r.m !== null && c >= r.m)) continue;
+      this.b.exec(
+        `INSERT OR REPLACE INTO __kept(epoch, tbl, pk, sk, c, at, image) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        r.epoch, ch.table, ch.pk, ch.sk, c, this.hlc.value, ch.after === null ? null : encode(ch.after),
+      );
+    }
   }
 
   /** 索引が膨らんだら捨てて low-water を上げる。それより古い T の取引は保守的に abort する。 */
@@ -2986,7 +3111,13 @@ export class ShardKernel {
     const rec = x.rec;
     if (rec.kind !== "move-start") return;
     if (rec.from === this.id) this.b.exec(`INSERT INTO __fenced(lo, hi, "to", epoch) VALUES (?, ?, ?, ?)`, rec.start, rec.end, rec.to, x.epoch);
-    if (rec.to === this.id) this.b.exec(`INSERT INTO __incoming(lo, hi, from_id, epoch) VALUES (?, ?, ?, ?)`, rec.start, rec.end, rec.from, x.epoch);
+    // 受け取りを始めた時刻 (since) を残す。受け持った期間の始まりである。これより前に適用した確定の at (適用したときの時計。logInsert) は、
+    // どれも since より小さくなければならない。いまの時計の時刻で確定を適用していれば、時刻を 1 つ発行して、それより大きくする。
+    // 適用していなければ、時計を進めない (確定を 1 つも適用していない新しいシャードは、受け取りを始めても、時計が変わらない)。
+    if (rec.to === this.id) {
+      const since = this.lastAt > 0 && this.lastAt >= this.hlc.value ? this.issue() : this.hlc.value;
+      this.b.exec(`INSERT INTO __incoming(lo, hi, from_id, epoch, since) VALUES (?, ?, ?, ?, ?)`, rec.start, rec.end, rec.from, x.epoch, since);
+    }
   }
 
   /**
@@ -3002,6 +3133,7 @@ export class ShardKernel {
     if (rec.from === this.id) this.fenced.push({ ...range, to: rec.to, done: 0, epoch: x.epoch });
     if (rec.to !== this.id) return [];
     this.incoming.push({ ...range, from_id: rec.from, epoch: x.epoch });
+    this.loadReceives();
     if (this.faults.unmarkOnReturn) this.remark([...this.moved.keys()].filter((g) => overlaps(blockOf(g), range)));
     this.deps.scheduleRedrive?.("move");
     return [{ kind: "background", effect: { kind: "move", epoch: x.epoch } }];

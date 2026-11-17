@@ -1016,8 +1016,14 @@ export function utf8Length(s: string): number {
  * prepare の記録は DDL の待ちの期限 (waitUntil) を、abort の記録は取り消させた印 (wound) を運べる。シャードの __meta の ddl_floor
  * (シャードに 1 つの床) は、表ごとの床 ddl_floors になった。版 6 からの移行は書かない。版 6 の prepare の記録は changes を持たず、
  * 新しいコードは、どの表の epoch も進めずに畳むので、移行がないと言って起動を拒否する。
+ *
+ * 版 8 (2026-11-17): 範囲の移動をまたぐ読みと確かめのための記録を足した (docs/design-refresh-across-move.md の「読みの経路の述語」)。
+ * シャードの変更ログの行 (__log_g*) が、適用したときの時計 (at) を持ち、受け取りの記録 (__incoming) が、受け取りを始めたときの時計
+ * (since。それまでに適用したどの確定の at よりも大きい) を持つ。2 つで、シャードが区間を受け持った期間が決まる。渡して ack で消した行を __handed に、範囲の床より小さい時刻で
+ * 適用した確定の行を __kept に残す。__meta の handed_until は、渡した行を消してよい時刻である。版 7 からの移行は書かない。版 7 の変更ログと
+ * 受け取りの記録は、期間を持たないので、移行がないと言って起動を拒否する。
  */
-export const STORAGE_FORMAT = 7;
+export const STORAGE_FORMAT = 8;
 
 /** 版 n の保存データを版 n + 1 にする移行。鍵は n である。最初の公開の前の形式は持たない (公開前は後方互換を持たない)。 */
 const STORAGE_MIGRATIONS: Record<number, (b: Backend) => void> = {};

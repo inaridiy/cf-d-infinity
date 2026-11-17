@@ -30,16 +30,18 @@ D∞ は、利用者のデータを Durable Object の SQLite に置き、Worker
 |---|---|---|
 | 利用者の表 | 利用者が書いた表定義 | 固定 (利用者の形式) |
 | `__gidx_<index>(k, pk, sk)` | シャードをまたぐ UNIQUE の index。`k` は値のキー文字列 | 固定。中身は index を作り直せば戻るが、作り直す手順は Early 版にない |
-| `__meta(k, v)` | `format` (保存の形式の版)、`epoch`、`ceiling`、`flushed`、`log_low_water`、`ddl_floors` (表ごとの、表定義の変更の床。`[小文字の表の名前, 時刻]` の組の JSON の配列。時刻は、表の形を変える commit を適用したときに、変更ログにあった、その表の確定の時刻の最大である。保存の形式の版 7 から。版 6 までは、シャードに 1 つの `ddl_floor`)、`log_gens` (変更ログの世代の JSON の配列) | 固定 |
+| `__meta(k, v)` | `format` (保存の形式の版)、`epoch`、`ceiling`、`flushed`、`log_low_water`、`ddl_floors` (表ごとの、表定義の変更の床。`[小文字の表の名前, 時刻]` の組の JSON の配列。時刻は、表の形を変える commit を適用したときに、変更ログにあった、その表の確定の時刻の最大である。保存の形式の版 7 から。版 6 までは、シャードに 1 つの `ddl_floor`)、`log_gens` (変更ログの世代の JSON の配列)、`handed_until` (渡した行を消してよい時刻。`[移動の epoch, 時刻]` の組の JSON の配列。保存の形式の版 8 から) | 固定 |
 | `__epoch(epoch, rec)` | Meta の epoch の列 (Meta の `__epoch`) のうち、このシャードが適用した分の写し。epoch 0 (最初の範囲表) から隙間なく続き、行は Meta の行と同じ記録の JSON である。シャードは、表定義と、所有を引く範囲表を、これを畳んで作る (`src/catalog.ts` の `fold`)。表定義の記録は、その記録の文と同じ取引で足す (`prepare` は index の表 (staging) を作り、`commit` は prepare の文を実行し、`abort` は staging の表を名前で消す)。範囲の記録 (`move-start`、`move-end`) は、新しい epoch の要求が、自分のスナップショットでは自分のものでない行に触ったときと、移動の要求 (子の listGroups、pull、finishMove、進める側の drain) が運ぶ epoch まで進むときに足す。`move-start` は、自分が渡す側なら `__fenced` に、受け取る側なら `__incoming` に、同じ取引で行を足す | 固定 |
-| `__log_g<世代>(commit_ts, txn, blob)` | 確定した取引の変更ログ。`blob` は `Change[]` の JSON。世代は物理時刻で分ける | 固定 |
+| `__log_g<世代>(commit_ts, txn, blob, at)` | 確定した取引の変更ログ。`blob` は `Change[]` の JSON。世代は物理時刻で分ける。`at` は、適用したときの、このシャードの時計である (保存の形式の版 8 から)。確定の時刻 `commit_ts` は anchor が決めるので、pull に乗った intent は、受け持ち始めた時刻より小さい `commit_ts` で適用される。`at` と、受け取りの記録の `since` で、どの受け持ちの期間に適用した確定かが決まる | 固定 |
 | `__intents(tbl, pk, sk, txn, anchor, prepare_ts, change)` | 2 相の確定の途中の書き込み。`change` は `Change` の JSON | 固定 |
 | `__txn(txn, status, c, participants, done, at)` | anchor が持つ取引の決着 | 固定 |
 | `__fenced(lo, hi, to, done, epoch)` | 送り出した範囲 (fence)。token の区間 `[lo, hi)` である。`epoch` (主キー) は、その移動の `move-start` の epoch で、このシャードがその記録を適用したときに書く。渡し終えると `done` = 1 にし、消さない。所有はこの記録ではなく、`__epoch` を畳んだ範囲表で引く | 固定 |
-| `__incoming(lo, hi, from_id, done, m, epoch)` | 受け取った範囲。`epoch` (主キー) は、その移動の `move-start` の epoch。受け取り終えても消さず、`done` = 1 と、渡した側から受け取った時刻 `m` を残す。記録は受け取りごとにあり、同じ区間を 2 度受け取れば 2 行になる。受け取り終えた行は書き換えない | 固定 |
+| `__incoming(lo, hi, from_id, done, m, epoch, since)` | 受け取った範囲 (受け取りの記録)。`epoch` (主キー) は、その移動の `move-start` の epoch。受け取り終えても消さず、`done` = 1 と、渡した側から受け取った時刻 `m` (範囲の床) を残す。記録は受け取りごとにあり、同じ区間を 2 度受け取れば 2 行になる。受け取り終えた行は書き換えない。`since` は、受け取りを始めたとき (`move-start` を適用したとき) の、このシャードの時計の時刻である (保存の形式の版 8 から。その時刻で確定を適用していれば、時刻を 1 つ発行して、それより大きくする)。それより前に適用した確定の `at` は `since` より小さく、後に適用した確定の `at` は `since` 以上である | 固定 |
 | `__moved(g, lo, hi, after, up_to, m, dest, acked, epoch)` | 渡した piece。主キーは `(g, epoch, after)`。`g` は shard key のキー文字列、`[lo, hi)` は fence の区間、`(after, up_to]` は位置の区間、`m` は手放した時刻、`epoch` は渡した移動の `move-start` の epoch である | 固定 |
 | `__moved_txn(txn, g, lo, after, dest, epoch)` | 渡した piece に intent を持っていた取引。決着を渡した先へ転送するのに使う。転送するのは、いまも渡したままの移動 (`epoch`) の行だけである | 固定 |
 | `__arrived(g, lo, hi, after, up_to, m, epoch)` | 受け取った piece と、渡した側が手放した時刻。主キーは `(g, epoch, after)` で、同じグループを 2 度受け取れば 2 行になる | 固定 |
+| `__handed(epoch, tbl, pk, sk, m, image)` | 移動 `epoch` で渡して、ack で本体の表から消した行 (保存の形式の版 8 から)。`image` は行のタプルの JSON、`m` はそのグループを渡した時刻 (`__moved` の `m`)。前の持ち主として、受け持っていた時刻の読みに尋ねられたときの土台である。その移動が閉じた (`move-end`) のを写しで見た後の、自分の時計の時刻 (`__meta` の `handed_until`) を、`log_low_water` が越えたら消す | 固定 |
+| `__kept(epoch, tbl, pk, sk, c, at, image)` | 受け取りの記録 `epoch` の範囲に、その範囲の床より小さい時刻 `c` で適用した確定の、行ごとの after-image (残した版。保存の形式の版 8 から)。`image` が NULL なら、その確定は行を消した。`at` は、適用したときの時計。`log_low_water` が、その範囲の床以上になったら消す | 固定 |
 | `__cap(seq, tbl, old, new)`、`__cap_on`、trigger `__cap_<表>_I/U/D` | 1 つの文の変更を捕まえる表。trigger が、変更前と変更後の行のタプルを JSON で書く。文の外では空である | 作り直せる (trigger は表定義の commit を適用するときに作る。Meta の `__epoch` の `prepare` の記録が運ぶ文は、その trigger の文を含む) |
 
 移動の単位は piece で、グループ `g` の行のうち、token が fence の区間に入り、位置が区間 `(after, up_to]` に入るものである。
@@ -51,6 +53,7 @@ D∞ は、利用者のデータを Durable Object の SQLite に置き、Worker
 移動の記録 (`__moved`、`__moved_txn`、`__arrived`、`__fenced` と `__incoming` の `done`) を書くのは、そのシャードが生きた記録 (親では `__fenced` の `done` = 0 の行、子では `__incoming` の `done` = 0 の行) を持つ移動の epoch を名指しする要求と応答だけである ([design-move-messages.md](./design-move-messages.md)、2026-11-17)。
 終わった移動の遅れた要求と応答は、記録を変えない。メモリの印は、起動のときも、記録を書いた後も、記録から同じ関数で作る (`remark`)。
 記録の形は変わっていないので、保存の形式の版は上げていない。
+変更ログの `at`、受け取りの記録の `since`、渡した行 (`__handed`)、残した版 (`__kept`) は、範囲の移動をまたぐ読みと確かめが使う ([design-refresh-across-move.md](./design-refresh-across-move.md) の「読みの経路の述語」。保存の形式の版 8、2026-11-17)。
 
 ## Meta (`DinfMeta`)
 
