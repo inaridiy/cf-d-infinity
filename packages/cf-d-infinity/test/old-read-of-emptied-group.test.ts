@@ -22,14 +22,14 @@
 // 見つけたのは、docs/design-subslots.md を書くためにコードを読んだときである (「drain と finishMove」の節)。
 import { describe, expect, it } from "vitest";
 import { split } from "../src/autoscaler";
-import { Db } from "../src/client/db";
+import { type ClientFaults, Db } from "../src/client/db";
 import { planSplit, slotOf } from "../src/routing";
 import type { Faults } from "../src/types";
 import { SimCluster } from "./sim";
 
 /** 1 シャードのクラスタに、分割で移る範囲の行と、残る範囲の行を 1 つずつ入れる。 */
-async function setup(faults?: Faults) {
-  const c = new SimCluster({ shards: 1, faults });
+async function setup(faults?: Faults, clientFaults?: ClientFaults) {
+  const c = new SimCluster({ shards: 1, faults, clientFaults });
   await new Db(c).ddl("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER NOT NULL)");
   const range = planSplit((await c.catalog()).routing, "s0")!;
   const inRange = (id: number) => {
@@ -58,8 +58,8 @@ const answer = (db: Db, id: number) => db.query("SELECT n FROM t WHERE id = ?", 
 const REFUSED = /^read too old: moved at \d+/;
 
 /** 取引が行を読み、別の接続がその行を消し、範囲が s1 へ移り、取引が別の接続で同じ行を読む。between は、分割の後、読みの前にする。 */
-async function readTwice(faults?: Faults, between?: (c: SimCluster) => Promise<void>) {
-  const { c, range, moving } = await setup(faults);
+async function readTwice(faults?: Faults, between?: (c: SimCluster) => Promise<void>, clientFaults?: ClientFaults) {
+  const { c, range, moving } = await setup(faults, clientFaults);
   const first = new Db(c);
   await first.query("BEGIN");
   // 取引が行を読む。読む時刻 T が決まる。
@@ -108,9 +108,16 @@ describe("a transaction that reads, at its old read time, a group the parent emp
   it("is refused by a read of the whole table as well", async () => {
     const count = (db: Db) => db.query("SELECT count(*) AS n FROM t").then((r) => r.rows, (e: Error) => e.message);
     // 全表の読みは、子の受け取った範囲の全部に掛かる。子は、床より前の T では答えない。行を 1 つも運ばなかった移動では、到着の記録が
-    // ないので、床がなければ子は T に関わらず答える。この形では、消した行を親が変更ログから戻すので、合計は T の時点の 2 行に合う。
+    // ないので、床がなければ子は T に関わらず答える。
     expect(await count((await readTwice()).second)).toMatch(REFUSED);
-    expect(await count((await readTwice({ noRangeFloor: true })).second)).toEqual([{ n: 2 }]);
+    // 床がなければ、T を進める確かめも通ってしまう。取引は、1 回目に読んだ行の範囲を、いまの持ち主 (子) へ分け直して確かめに送る
+    // (Txn.rehome。docs/design-refresh-across-move.md の不変条件 A の規則 5)。子は、親での削除を知らないまま「変わっていない」と答え、
+    // T が削除の後へ進み、取引は、1 回目に読んだ行が消えた後の 1 行を数える。分け直した確かめの安全は、子が、床より前の時刻の
+    // 確かめを断ることに頼る (test/check-below-arrival.test.ts)。
+    expect(await count((await readTwice({ noRangeFloor: true })).second)).toEqual([{ n: 1 }]);
+    // 分け直さなければ (欠陥のスイッチ noRehome。2026-11-17 までの形)、確かめは範囲を渡した親へ行って断られ、取引は T のまま読む。
+    // 消した行を親が変更ログから戻して数えるので、合計は T の時点の 2 行に合う。
+    expect(await count((await readTwice({ noRangeFloor: true }, undefined, { noRehome: true })).second)).toEqual([{ n: 2 }]);
   });
 
   it("keeps the move time of the receive when the end of the move is reported again", async () => {
