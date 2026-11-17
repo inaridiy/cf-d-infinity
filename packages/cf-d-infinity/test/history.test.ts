@@ -115,6 +115,8 @@ describe("history checker while the shards of a move restart and its driver stop
 // 取り替えた後の競合で断る。断るのは許す (worker が数えて飛ばす)。答えたなら、正しくなければならない。数えた形は、最後の試験が確かめ、
 // 1 行で出す。2 回目の実装の枝 (eba3354) では、生成器 1 と 2 の seed 1 から 40 (80 の実行) のうち 74 で、区間の検査が、1 つの文の答えの claim が 2 つの
 // 範囲表から来たことを報告した (未解決の問題 56。送り直す要求の claim を、取り替えた後の範囲表で作る)。
+// 2026-11-17 から、取引の文は、範囲表が途中で取り替わると計画し直し (src/client/db.ts の Attempt)、確定と、T を進める確かめは、読んだ範囲を
+// いまの持ち主へ送る。範囲の移動で断られた COMMIT (`not owner`) は、あってはならないので、数えて 0 を確かめる (commitNotOwner)。
 describe("history checker with whole-table reads across live splits (generators 1 and 2)", () => {
   const memo = new Map<string, ReturnType<typeof runHistory>>();
   // 半分の seed は、Autoscaler の分割を最後まで進める (splits)。残りは、移動の手順の要求を遅らせ、進める側をときどき startMove の後で
@@ -136,12 +138,15 @@ describe("history checker with whole-table reads across live splits (generators 
     it(`1. answers whole-table aggregates at the transaction's snapshot, or refuses (seed ${seed})`, async () => {
       const r = await once(false, seed);
       expect(r.violations.slice(0, 3)).toEqual([]);
+      // 確定は、読んだ範囲をいまの持ち主へ送る。範囲の移動で断られた COMMIT (`not owner`) は、あってはならない。
+      expect(r.wide.commitNotOwner).toBe(0);
     }, 120_000);
   }
   for (const seed of seedsOr(defaults.rounds)) {
     it(`2. answers statements that send their requests in two rounds, or refuses (seed ${seed})`, async () => {
       const r = await once(true, seed);
       expect(r.violations.slice(0, 3)).toEqual([]);
+      expect(r.wide.commitNotOwner).toBe(0);
     }, 120_000);
   }
   // 検査が何も確かめていない実行にならないこと。既定の seed で数える。

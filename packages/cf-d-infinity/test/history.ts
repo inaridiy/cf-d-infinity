@@ -251,6 +251,12 @@ export interface WideCounts {
   byShape: Record<string, { statements: number; rounds: number }>;
   /** 移動をまたいだ文の結末。answered か、断った誤りの文の頭。 */
   outcomes: Record<string, number>;
+  /**
+   * 範囲の移動による拒否 (`not owner`。表定義が古いという拒否は除く) で失敗した COMMIT の数。確定は、読んだ範囲をいまの持ち主へ分け直して
+   * 送り、断られたら範囲表を取り直してやり直すので、0 でなければならない (src/client/db.ts の Txn.rehome。欠陥のスイッチ noRehome)。
+   * wide のない実行でも数える。
+   */
+  commitNotOwner: number;
 }
 
 /** 生成器 4 の数え (RunResult.across)。 */
@@ -399,6 +405,7 @@ async function body(o: RunOpts, c: SimCluster, rnd: () => number): Promise<RunRe
   const moves = o.moves ? startMoves(o, o.moves, c, r2, r3, across) : null;
   const wide: WideCounts = {
     statements: 0, oneShard: 0, manyShards: 0, acrossMove: 0, rounds: 0, roundsAcrossMove: 0, planReads: 0, planReadsAcrossMove: 0, outcomes: {}, byShape: {},
+    commitNotOwner: 0,
   };
   if (o.wide?.holdMs) {
     // Worker の refresh と exec の配送を遅らせる。分割が、文の送信と送信の間、確かめの最中に入る実行を増やす。
@@ -600,6 +607,7 @@ async function body(o: RunOpts, c: SimCluster, rnd: () => number): Promise<RunRe
       try {
         await tx.commit();
       } catch (e) {
+        if (/not owner: (?!stale schema)/.test(e instanceof Error ? e.message : String(e))) wide.commitNotOwner++;
         await tx.unlockAll();
         throw e;
       }
