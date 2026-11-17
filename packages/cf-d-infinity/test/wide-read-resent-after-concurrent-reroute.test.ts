@@ -1,5 +1,5 @@
-// 未解決 (計画書の未解決の問題 37 の続き、問題 56 と同じ不変条件): 取引の全表の読みが要求を送り直すまでの間に、同じ取引の別の文が、
-// 範囲の移動で断られて取引の範囲表を取り替えると、数え上げが、移った行を落とす (誤った答え)。
+// 取引の全表の読みが要求を送り直すまでの間に、同じ取引の別の文が、範囲の移動で断られて取引の範囲表を取り替える場合
+// (docs/design-refresh-across-move.md の「3 回目の実装の規則」の不変条件 A、specs/m23f_statement_snapshot.qnt の otherSwap と staleTest)。
 //
 //   1. 取引が、s0 に残る行を読む。T = T0。
 //   2. 取引の全表の読みを、s0 と s1 へ送る。どちらも T0 で答える。s0 の答えは、試験が止めておく。
@@ -8,20 +8,16 @@
 //      s2 は `moved at m` と答え、取引は、記録した読み (1 の行と、s1 の全表の答え) が変わっていないことを確かめて、T を m へ進める。
 //   5. 止めていた s0 の答えを通す。T0 の古い答えなので、取引は s0 へ同じ文を送り直す (Txn.call の stale)。
 //
-// いまのコード (foundation-4 の e4190e4) は、宛先を、文を実行し始めたときの範囲表 (s0 と s1) で決め、送り直す要求の claim を、送るときの
-// 取引の範囲表 (s0 は下の半分) で作る (src/client/db.ts の ReadScope.send)。s2 へ移った区間を誰にも尋ねず、40 行のうち 30 行だけを数える。
-// 全表の読みの区間の検査 (test/sim.ts の checkTiling) も、1 つの文の答えが 2 つの範囲表から来たことを報告する。
-// 2 回目の実装の枝で見つかった問題 56 (T を進める確かめが範囲表を取り替える形) と同じ欠陥で、取り替えるのが同じ取引の別の文なら、
-// foundation-4 でも起きる。1 つの取引の文を並べて流す形は、Service Binding の取引 (src/entrypoint.ts の RemoteTx) で起きる。
-// 正しい振る舞いは、全部の行を数えるか、文を誤りで終えることである。
-// 不変条件: 1 つの文の 1 回の試みは、範囲表のスナップショットを 1 つ持つ。宛先も、どの要求の claim も、それで決まる
-// (docs/design-refresh-across-move.md の「3 回目の実装の規則」の不変条件 A、specs/m23f_statement_snapshot.qnt の m23f_red_claim_at_send の
-// staleTest を、otherSwap で作った形)。持ち主は、Worker の文の実行 (Txn.call、send、budgeted)。
+// 2026-11-17 までのコードは、宛先を、文を実行し始めたときの範囲表 (s0 と s1) で決め、送り直す要求の claim を、送るときの取引の範囲表
+// (s0 は下の半分) で作った。s2 へ移った区間を誰にも尋ねず、数え上げが移った行を落とした (foundation-4 の e4190e4 で落ちる)。
+// 1 つの取引の文を並べて流す形は、Service Binding の取引 (src/entrypoint.ts の RemoteTx) で起きる。
+// 正しい振る舞いは、全部の行を数えるか、文を誤りで終えることである。いまは、送る前の確かめが試みを捨て、文を新しい範囲表で計画し直す
+// (src/client/db.ts の Attempt)。全表の読みの区間の検査 (test/sim.ts の checkTiling) も、抜けた区間を報告する。
 import { describe, expect, it } from "vitest";
-import { Db } from "../../src/client/db";
-import { keyString } from "../../src/keys";
-import { REGION_TOKENS, SUBSLOTS, tokenOf } from "../../src/routing";
-import { SimCluster } from "../sim";
+import { Db } from "../src/client/db";
+import { keyString } from "../src/keys";
+import { REGION_TOKENS, SUBSLOTS, tokenOf } from "../src/routing";
+import { SimCluster } from "./sim";
 
 const ROWS = 40;
 const key = (id: number) => keyString([BigInt(id)]);

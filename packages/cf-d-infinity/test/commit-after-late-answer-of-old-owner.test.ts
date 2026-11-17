@@ -1,5 +1,5 @@
-// 未解決 (計画書の未解決の問題 37 の続き): 取引が範囲表を取り替えた後で、前の持ち主が移動の前に答えた応答が届くと、その範囲が前の
-// 持ち主のものとして記録に残り、誰も書いていないのに、COMMIT が `not owner` で失敗する。
+// 取引が範囲表を取り替えた後で、前の持ち主が移動の前に答えた応答が届き、その範囲が前の持ち主のものとして記録に残る場合の COMMIT
+// (docs/design-refresh-across-move.md の「3 回目の実装の規則」の不変条件 A の規則 5 の、「範囲表を取り替えた後に届いた応答の範囲」)。
 //
 //   1. 取引が、s0 に残る行を読む。T = T0。
 //   2. 取引が、後で動く行 a の読みを s0 へ送る。s0 は T0 で答える。その応答は、試験が止めておく。
@@ -10,19 +10,18 @@
 //      残っている (範囲は、応答が届いたときに記録する)。
 //   6. 取引が、s0 に残る行を書いて COMMIT する。誰も、取引が読んだ行を書いていない。
 //
-// いまのコード (foundation-4 の e4190e4) は、確定の検証で、行 a の範囲を、記録したシャード s0 へ送る。s0 は、手放した範囲の確かめを
-// `not owner` で断り、COMMIT が `conflict: not owner: s1` で失敗する。分割がなければ、同じ取引は確定する (AGENTS.md の規則 4)。
+// 2026-11-17 までのコードは、確定の検証で、行 a の範囲を、記録したシャード s0 へ送った。s0 は、手放した範囲の確かめを `not owner` で
+// 断り、COMMIT が `not owner` で失敗した (foundation-4 の e4190e4 で落ちる)。分割がなければ、同じ取引は確定する (AGENTS.md の規則 4)。
 // 1 つの取引の文を並べて流す形は、Service Binding の取引 (src/entrypoint.ts の RemoteTx) で起きる。
-// 取引の T は s1 の到着以降なので、範囲を s1 へ送れば、s1 は自分の記録で確かめに答えられる (test/check-below-arrival.test.ts の 2 つ目)。
-// 不変条件: 読んだ範囲は、確かめと確定に送るときに、いまの範囲表で分け直す。範囲表を取り替えた後に届いた応答の範囲も、同じである
-// (docs/design-refresh-across-move.md の「3 回目の実装の規則」の不変条件 A の 5 つ目の規則)。持ち主は、Worker の文の実行と確定。
+// いまは、確定が、読んだ範囲をいまの範囲表の持ち主へ分け直して送る (src/client/db.ts の Txn.rehome)。取引の T は s1 の到着以降なので、
+// s1 は、自分の記録で確かめに答える。
 import { describe, expect, it } from "vitest";
-import { split } from "../../src/autoscaler";
-import { Db } from "../../src/client/db";
-import { keyString } from "../../src/keys";
-import { REGION_TOKENS, SUBSLOTS, tokenOf } from "../../src/routing";
-import type { ExecReq } from "../../src/types";
-import { SimCluster } from "../sim";
+import { split } from "../src/autoscaler";
+import { Db } from "../src/client/db";
+import { keyString } from "../src/keys";
+import { REGION_TOKENS, SUBSLOTS, tokenOf } from "../src/routing";
+import type { ExecReq } from "../src/types";
+import { SimCluster } from "./sim";
 
 const ROWS = 40;
 const key = (id: number) => keyString([BigInt(id)]);

@@ -75,6 +75,8 @@ const OTHER = [
   "globalSchemaEpoch", "viewDepsOnly", "writeDepsOnlyWritten", "doomOnSchemaChange",
   // 行ロックを持つ取引と DDL のスイッチ (M24 の m24_retry)。
   "noWound", "noRetryAfterWound", "retryRestartsBudget", "retrySameEpoch", "renewRelocks",
+  // Worker の文と範囲表のスイッチ (docs/design-refresh-across-move.md の「3 回目の実装の規則」の不変条件 A。M23f、M19、M23i)。
+  "claimAtSend", "recheckResendsOnly", "keepAnswersOnReplan", "keepStaleAnswer", "noRehome",
 ];
 const FAULTS = ["none", ...(only ?? [...SHARD, ...OTHER])];
 const ALL_HARNESSES = ["test/replay.test.ts", "test/history.test.ts", "test/ddl-concurrent.test.ts"];

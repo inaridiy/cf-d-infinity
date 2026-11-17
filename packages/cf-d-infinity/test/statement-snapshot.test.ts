@@ -1,0 +1,282 @@
+// Worker の 1 つの文の 1 回の試みは、範囲表のスナップショットを 1 つ持つ (docs/design-refresh-across-move.md の「3 回目の実装の規則」の
+// 不変条件 A。src/client/db.ts の Attempt)。モデル M23f (specs/m23f_statement_snapshot.qnt) と M19 (m19_claim_resplit.qnt) の反例の
+// 手順を、本物のシャードのコードで再生する。どの場面も、欠陥のスイッチを入れると誤り、外すと正しく答えるか断ることを確かめる。
+//
+//   claimAtSend          m23f_red_claim_at_send の soleTargetTest (宛先が 1 つで、区間が宛先にないシャードへ動く)。staleTest の形は
+//                        test/wide-read-stale-answer-across-move.test.ts にある。keptAnswerTest (答えを残した宛先から、送り直す宛先へ
+//                        区間が動く) は、いまは作れない。Meta が、範囲を持つシャードを子にする移動を断るからである (child-owns)
+//   recheckResendsOnly   m23f_red_resend_only の lateFirstSendTest。送り直しのない道で、範囲表を取り替えた後の最初の送信が混ざる
+//   keepAnswersOnReplan  m23f_red_keep_answers の mixedTest。計画し直した文が、前の試みの答えを残す
+//   keepStaleAnswer      m19_red_mixed_t。T を進めた後に、確かめが見ていない古い T の答えを残す
+//   (スイッチなし)       m23f_green の restartTest。確かめが範囲表を取り直して通り、T が進んだ後、送り直しの前の確かめが計画し直す
+//
+// モデルのシャードは、受け持ち始めた時刻より前の T の読みと確かめにも答える (前の持ち主に尋ねる。不変条件 B と D)。その規則が入るまで、
+// 本物のシャードは、そういう読みと確かめを `read too old` で断る。答えまで再生する場面は、シャードの欠陥のスイッチ servePastMove
+// (到着の記録と範囲の床を確かめない) でモデルのシャードの代わりにする。動いた行を、取引の T から移動までの間に誰も書かない場面に限るので、
+// 新しい持ち主が受け取った行は、T の時点の行と同じである。スイッチなしの本物のシャードでは、文が断られることを確かめる。
+//
+// 同じ取引の別の読みが範囲表を取り替える手 (モデルの otherSwap) は、取引の文を 2 つ並べて流して作る。並べて流す形は、Service Binding の
+// 取引 (src/entrypoint.ts の RemoteTx) で起きる。
+import { describe, expect, it } from "vitest";
+import { Db, routingStats, type ClientFaults } from "../src/client/db";
+import { keyString } from "../src/keys";
+import { REGION_TOKENS, SUBSLOTS, tokenOf, type Interval } from "../src/routing";
+import type { ExecReq, Faults } from "../src/types";
+import { allTilingProblems, SimCluster, type Rpc } from "./sim";
+
+const ROWS = 40;
+const key = (id: number) => keyString([BigInt(id)]);
+const ids = Array.from({ length: ROWS }, (_v, i) => i + 1);
+const token = (id: number) => tokenOf(key(id), key(id));
+const HALF = Math.floor(REGION_TOKENS / 2 / SUBSLOTS) * SUBSLOTS;
+const QUARTER = Math.floor(REGION_TOKENS / 4 / SUBSLOTS) * SUBSLOTS;
+const THREE_QUARTERS = Math.floor((REGION_TOKENS * 3) / 4 / SUBSLOTS) * SUBSLOTS;
+const inRange = (x: Interval) => ids.filter((id) => token(id) >= x.start && token(id) < x.end);
+
+/** 表 t (と、要れば u) を作って行を入れる。pad は、行ごとの TEXT の長さである。 */
+async function seeded(shards: number, o: { faults?: Faults; u?: boolean; pad?: (id: number) => number } = {}): Promise<SimCluster> {
+  const c = new SimCluster({ shards, ...(o.faults ? { faults: o.faults } : {}) });
+  const db = new Db(c);
+  await db.ddl("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL, pad TEXT NOT NULL)");
+  // 1 つの文の引数は 100 個までなので、行を分けて入れる。
+  for (let at = 0; at < ROWS; at += 20) {
+    const part = ids.slice(at, at + 20);
+    await db.query(`INSERT INTO t VALUES ${part.map(() => "(?, ?, ?)").join(", ")}`, part.flatMap((i) => [BigInt(i), BigInt(i), "x".repeat(o.pad?.(i) ?? 0)]));
+  }
+  if (o.u) {
+    await db.ddl("CREATE TABLE u(id INTEGER PRIMARY KEY, w INTEGER NOT NULL)");
+    await db.query(`INSERT INTO u VALUES ${ids.map((i) => `(${i}, ${i})`).join(", ")}`);
+  }
+  return c;
+}
+
+/** 条件に合う最初の RPC の、要求 (gate) か応答 (reply) を 1 つ止める。 */
+function holdFirst(c: SimCluster, on: "gate" | "reply", match: (m: Rpc) => boolean): { holding: boolean; release: () => void } {
+  let open!: () => void;
+  const held = new Promise<void>((done) => (open = done));
+  const state = { holding: false, release: () => open() };
+  const prior = c.net[on];
+  c.net[on] = (m) => {
+    if (!state.holding && match(m)) {
+      state.holding = true;
+      return held;
+    }
+    return prior(m);
+  };
+  return state;
+}
+const until = async (c: SimCluster, what: string, cond: () => boolean) => {
+  for (let i = 0; i < 400 && !cond(); i++) await c.sleep(5);
+  expect(cond(), what).toBe(true);
+};
+/** 範囲を動かし、移動が閉じるのを待つ。 */
+async function move(c: SimCluster, from: string, to: string, range: Interval): Promise<void> {
+  await c.moveAt(from, to, range, [from, to]);
+  for (let i = 0; i < 400 && (await c.moves()).length > 0; i++) await c.sleep(50);
+  expect(await c.moves()).toEqual([]);
+}
+const outcome = <T>(p: Promise<T>) => p.then((x) => x, (e: Error) => `error ${e.message}`);
+const clientExec = (m: Rpc, to: string, sql: RegExp) => m.from === "client" && m.to === to && m.method === "exec" && sql.test((m.req as ExecReq).sql);
+/** ここで確かめた区間の検査の報告を取り出す。残すと、試験の後の検査 (test/setup.ts) が、この試験を落とす。 */
+const tilingProblems = () => allTilingProblems.splice(0);
+
+describe("M23f soleTargetTest: a whole-table read to one shard, sent again after its range table was swapped by the check that advances T", () => {
+  // 1. 取引が、後で動く区間の行を読む (PRIOR)。T = T0。
+  // 2. 別の接続が、その行を書き換える (write)。
+  // 3. 取引の全表の読みを s0 へ送る。s0 は `moved at` と答え、取引は T を進める確かめ (refresh) を送る。確かめは、試験が止めておく。
+  // 4. その間に、s0 の上の半分が s1 へ移る (move)。
+  // 5. 確かめを通す。s0 は、読んだ行を手放したので断り、取引は範囲表を取り直す (advRefused)。読んだ行は書き換えられているので、
+  //    T は進まない (advEnd)。全表の読みを、fresh を付けずに送り直す。
+  const scenario = async (faults: ClientFaults) => {
+    const c = await seeded(1);
+    const stay = inRange({ start: 0, end: HALF });
+    const moving = inRange({ start: HALF, end: REGION_TOKENS });
+    const tx = await new Db(c, { retries: 0, faults }).begin();
+    await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(moving[0]!)]);
+    await new Db(c).query("UPDATE t SET v = v + 100 WHERE id = ?", [BigInt(moving[0]!)]);
+    const refresh = holdFirst(c, "gate", (m) => m.from === "client" && m.method === "refresh");
+    const replanned = routingStats.replanned;
+    const counted = outcome(tx.query("SELECT count(*) AS n FROM t").then((x) => x.rows[0]));
+    await until(c, "the transaction sent a refresh", () => refresh.holding);
+    await move(c, "s0", "s1", { start: HALF, end: REGION_TOKENS });
+    refresh.release();
+    return { out: await counted, stay: stay.length, replanned: routingStats.replanned - replanned };
+  };
+  it("claimAtSend: the request sent again claims only what s0 holds now, and the count drops the rows that moved", async () => {
+    const r = await scenario({ claimAtSend: true });
+    // s0 は、手放した行のうち、T0 より後に書き換えられた 1 行を、T0 へ戻して数える。ほかの移った行は、誰も数えない。
+    expect(r.out).toEqual({ n: r.stay + 1 });
+    expect(tilingProblems()).toEqual([expect.stringMatching(/table t, routing at epoch \d+: did not ask s1/)]);
+  });
+  it("plans the statement again on the new range table; the new owner refuses the read below its arrival", async () => {
+    const r = await scenario({});
+    expect(r.out).toMatch(/^error read too old: moved at/);
+    expect(r.replanned).toBe(1);
+  });
+});
+
+describe("M23f lateFirstSendTest: a statement's first send to a shard, after another read of the same transaction swapped the range table", () => {
+  // 2 つの表を集める文は、表ごとに要求を送る。1 つ目の表の答えが揃ってから、2 つ目の表の最初の要求を送る。
+  // 1. 取引が、後で動く区間 (s1 の上の半分) の行を読む。T = T0。
+  // 2. 文が、表 t の読みを s0 と s1 へ送る。どちらも答える。s1 の答えは、試験が止めておく。
+  // 3. その間に、s1 の上の半分が s2 へ移る。
+  // 4. 同じ取引の別の文 (移った行の主キーの読み) を並べて流す。s1 に断られて、取引の範囲表を取り替える (otherSwap)。
+  // 5. 止めていた答えを通す。文は、表 u の最初の要求を送る。送り直しは 1 つもない。
+  const scenario = async (faults: ClientFaults, shard: Faults = {}) => {
+    const c = await seeded(2, { faults: shard, u: true });
+    const moving = inRange({ start: THREE_QUARTERS, end: REGION_TOKENS });
+    const tx = await new Db(c, { retries: 0, faults }).begin();
+    await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(moving[0]!)]);
+    const answer = holdFirst(c, "reply", (m) => clientExec(m, "s1", /FROM "t"/));
+    const replanned = routingStats.replanned;
+    const joined = outcome(tx.query("SELECT count(*) AS n FROM t JOIN u ON u.w = t.v").then((x) => x.rows[0]));
+    await until(c, "s1 answered the scan of t", () => answer.holding);
+    // 文は、まだ表 u を読んでいない (表ごとに、順に読む)。
+    expect(c.net.log.some((m) => m.from === "client" && m.method === "exec" && /FROM "u"/.test((m.req as ExecReq).sql))).toBe(false);
+    await move(c, "s1", "s2", { start: THREE_QUARTERS, end: REGION_TOKENS });
+    const other = await outcome(tx.query("SELECT v FROM t WHERE id = ?", [BigInt(moving[1]!)]).then((x) => x.rows[0]));
+    answer.release();
+    return { out: await joined, other, moved: moving.length, replanned: routingStats.replanned - replanned };
+  };
+  it("recheckResendsOnly: the scan of the second table claims what the shards hold now, and drops the rows that moved", async () => {
+    const r = await scenario({ recheckResendsOnly: true }, { servePastMove: true });
+    expect(r.out).toEqual({ n: ROWS - r.moved });
+    expect(tilingProblems()).toEqual([expect.stringMatching(/table u, routing at epoch \d+: did not ask s2/)]);
+  });
+  it("plans the statement again before the first send too, and joins every row", async () => {
+    const r = await scenario({}, { servePastMove: true });
+    expect(r.other).toEqual({ v: expect.any(Number) });
+    expect(r.out).toEqual({ n: ROWS });
+    expect(r.replanned).toBe(1);
+  });
+  it("on today's shards, the statement planned again is refused below the new owner's arrival", async () => {
+    const r = await scenario({});
+    expect(r.out).toMatch(/^error read too old: moved at/);
+    expect(r.replanned).toBe(1);
+  });
+});
+
+describe("M23f mixedTest: a statement planned again after one shard answered and another went over its share of the budget", () => {
+  // 1. 取引が、s0 に残る行を読む。T = T0。
+  // 2. 文 (行を集める全表の読み) を s0 と s1 へ送る。s0 は答える。s1 は、行が大きく、予算の取り分を超える (2 回目の送信が要る)。
+  //    s1 の応答は、試験が止めておく。
+  // 3. その間に、s0 の上の半分が s2 へ移る (move)。s0 は、動いた行を、移動の前に答えている。
+  // 4. 同じ取引の別の文 (移った行の主キーの読み) を並べて流す。s0 に断られて、取引の範囲表を取り替える (otherSwap)。
+  // 5. 止めていた応答を通す。s1 への送り直しの前の確かめが、文を計画し直す (restart)。
+  const scenario = async (faults: ClientFaults) => {
+    // s1 の行だけを大きくする。シャードは、TEXT を 1 文字 2 バイト、ほかの値を 8 バイトと数える。予算は、全部の答えの合計より大きく、
+    // s1 の答えは取り分 (シャードの数で割った分) を超える。
+    const c = await seeded(2, { faults: { servePastMove: true }, pad: (id) => (token(id) >= HALF ? 400 : 0) });
+    const stay = inRange({ start: 0, end: QUARTER });
+    const moving = inRange({ start: QUARTER, end: HALF });
+    const big = inRange({ start: HALF, end: REGION_TOKENS }).length * (400 * 2 + 16);
+    const tx = await new Db(c, { retries: 0, faults, limits: { bytes: big + 2000 } }).begin();
+    await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(stay[0]!)]);
+    const scan = /^SELECT .*"pad"/;
+    const over = holdFirst(c, "reply", (m) => clientExec(m, "s1", scan));
+    const replanned = routingStats.replanned;
+    const rows = outcome(tx.query("SELECT id, pad FROM t WHERE v > ? ORDER BY id", [0n]).then((x) => x.rows.map((row) => Number(row.id))));
+    await until(c, "s1 answered the first round", () => over.holding);
+    await move(c, "s0", "s2", { start: QUARTER, end: HALF });
+    const other = await outcome(tx.query("SELECT v FROM t WHERE id = ?", [BigInt(moving[0]!)]).then((x) => x.rows[0]));
+    over.release();
+    const out = await rows;
+    const rounds = c.net.log.filter((m) => clientExec(m, "s1", scan)).length;
+    return { out, other, moving, rounds, replanned: routingStats.replanned - replanned };
+  };
+  it("keepAnswersOnReplan: s0's earlier answer and s2's answer both carry the rows that moved", async () => {
+    const r = await scenario({ keepAnswersOnReplan: true });
+    expect(r.other).toEqual({ v: r.moving[0]! });
+    // 動いた行が 2 度届く。集めた行を入れる Worker の SQLite が、主キーの重複で断る (移動がなければ通る文が、移動だけで失敗する)。
+    expect(r.out).toBe("error UNIQUE constraint failed: t.id");
+    expect(tilingProblems()).toEqual([expect.stringMatching(/table t: the answers come from routing snapshots at epochs/)]);
+  });
+  it("drops every answer of the earlier attempt and reads each row once", async () => {
+    const r = await scenario({});
+    expect(r.out).toEqual(ids);
+    expect(r.replanned).toBe(1);
+    // s1 には、捨てた試みで 1 回、計画し直した試みで 2 回 (取り分を超えて、もう 1 回) 送っている。
+    expect(r.rounds).toBe(3);
+  });
+});
+
+describe("M19 m19_red_mixed_t: an answer at the old T that arrives after the transaction advanced T", () => {
+  // 1. 取引が、s0 の行 p を読む。T = T0。
+  // 2. 取引の全表の和を、s0 と s1 へ送る。s0 は T0 で答える。その答えと、s1 への要求は、試験が止めておく。
+  // 3. 別の接続が、1 つの取引で、s0 の行 a から 10 を引き、s1 の行 b に 10 を足す。和は変わらない。
+  // 4. s1 への要求を通す。s1 は `moved at` と答え、取引は、記録した読み (p だけ) が変わっていないことを確かめて、T を進める。
+  //    s1 は、進めた T で答える (b は足した後)。
+  // 5. 止めていた s0 の答えを通す。T0 の答えで (a は引く前)、確かめは、その範囲を見ていない。
+  const scenario = async (faults: ClientFaults) => {
+    const c = await seeded(2);
+    const [p, a] = inRange({ start: 0, end: HALF }) as [number, number];
+    const b = inRange({ start: HALF, end: REGION_TOKENS })[0]!;
+    const sum = (ROWS * (ROWS + 1)) / 2;
+    const tx = await new Db(c, { retries: 0, faults }).begin();
+    await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(p)]);
+    const T0 = tx.T!;
+    const answer = holdFirst(c, "reply", (m) => clientExec(m, "s0", /SUM/i));
+    const request = holdFirst(c, "gate", (m) => clientExec(m, "s1", /SUM/i));
+    const total = outcome(tx.query("SELECT sum(v) AS s FROM t").then((x) => x.rows[0]));
+    await until(c, "s0 answered and the request to s1 is held", () => answer.holding && request.holding);
+    await new Db(c).transaction(async (w) => {
+      await w.query("UPDATE t SET v = v - 10 WHERE id = ?", [BigInt(a)]);
+      await w.query("UPDATE t SET v = v + 10 WHERE id = ?", [BigInt(b)]);
+    });
+    await c.settle();
+    request.release();
+    await until(c, "the transaction advanced T", () => tx.T! > T0);
+    answer.release();
+    return { out: await total, sum };
+  };
+  it("keepStaleAnswer: the sum mixes s0 before the transfer with s1 after it", async () => {
+    const r = await scenario({ keepStaleAnswer: true });
+    expect(r.out).toEqual({ s: r.sum + 10 });
+  });
+  it("reads the stale answer again at the advanced T", async () => {
+    const r = await scenario({});
+    expect(r.out).toEqual({ s: r.sum });
+  });
+});
+
+describe("M23f restartTest: the check that advances T swaps the range table and passes", () => {
+  // 1. 取引が、後で動く区間 (s0 の上の半分) の行を読む。T = T0。
+  // 2. 取引の全表の読みを s0 と s1 へ送る。s0 は答える。s1 への要求は、試験が止めておく。
+  // 3. 別の接続が、s1 の行を書き換える。s1 への要求を通すと、s1 は `moved at` と答え、取引は T を進める確かめを送る。確かめも止めておく。
+  // 4. その間に、s0 の上の半分が s2 へ移る。
+  // 5. 確かめを通す。s0 は断り、取引は範囲表を取り直して、分け直した範囲を s0 と s2 へ送る (advRefused)。誰も書いていないので通り、
+  //    T が進む (advEnd)。s1 への送り直しの前の確かめが、文を計画し直す。s0 の答えは捨てる。
+  const scenario = async (faults: ClientFaults) => {
+    const c = await seeded(2, { faults: { servePastMove: true } });
+    const moving = inRange({ start: QUARTER, end: HALF });
+    const onS1 = inRange({ start: HALF, end: REGION_TOKENS });
+    const tx = await new Db(c, { retries: 0, faults }).begin();
+    await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(moving[0]!)]);
+    const T0 = tx.T!;
+    const request = holdFirst(c, "gate", (m) => clientExec(m, "s1", /COUNT/i));
+    const counted = outcome(tx.query("SELECT count(*) AS n FROM t").then((x) => x.rows[0]));
+    await until(c, "the request to s1 is held", () => request.holding);
+    await new Db(c).query("UPDATE t SET v = v + 100 WHERE id = ?", [BigInt(onS1[0]!)]);
+    const refresh = holdFirst(c, "gate", (m) => m.from === "client" && m.method === "refresh");
+    const replanned = routingStats.replanned;
+    const rehomed = routingStats.rehomed;
+    request.release();
+    await until(c, "the transaction sent a refresh", () => refresh.holding);
+    await move(c, "s0", "s2", { start: QUARTER, end: HALF });
+    refresh.release();
+    const out = await counted;
+    return { out, advanced: tx.T! > T0, replanned: routingStats.replanned - replanned, rehomed: routingStats.rehomed - rehomed };
+  };
+  it("advances T across the swap, plans the statement again and counts every row", async () => {
+    const r = await scenario({});
+    expect(r.out).toEqual({ n: ROWS });
+    expect(r).toMatchObject({ advanced: true, replanned: 1 });
+    // 分け直したのは、最初に読んだ行と、s0 の全表の答えの範囲である。
+    expect(r.rehomed).toBe(2);
+  });
+  it("noRehome: the check goes to the shard that read, which refuses it; T stays, and the statement answers at its snapshot from the old range table", async () => {
+    const r = await scenario({ noRehome: true });
+    expect(r.out).toEqual({ n: ROWS });
+    expect(r).toMatchObject({ advanced: false, rehomed: 0 });
+  });
+});
