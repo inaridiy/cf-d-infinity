@@ -928,6 +928,56 @@ if [ "${HEAVY:-0}" = "1" ]; then
 fi
 for m in m23l_green m23l_today m23l_red_swap_at_refusal m23l_red_claim_at_send; do tests $f $m; done
 
+echo "== M23k rehome writes (取引が溜めた書き込みと savepoint を、範囲の移動をまたいで、いまの持ち主へ送る。実装より先に書いたモデル)"
+f=m23k_rehome_writes.qnt
+green   $f m23k_green rehomeSafe                        # 決めた規則。書き込みは行ごとに持ち、宛先は使うたびに引く。行 2 つ、移動 2 回、savepoint、baton
+green   $f m23k_today_shard rehomeSafeOld               # 同じ規則と、いまのシャード (到着より前の T を断る)。答えは誤らない
+red     $f m23k_today_shard failsOnlyOnConflict         # 同上。動いた行の文と確定は read too old で失敗する (不変条件 B と D が要る)
+red     $f m23k_red_today failsOnlyOnConflict           # いまのコード。書いた行が動くと、誰も書いていなくても、取引が競合で失敗する (問題 57)
+red     $f m23k_red_today_late ownWritesSeen            # いまのコード。範囲表が替わった後に届いた応答の書き込みが、次の文の overlay から落ちる
+red     $f m23k_red_today_baton ownWritesSeen           # いまのコード。baton で組み立て直した取引の文が、自分の書き込みを見ない (問題 49)
+red     $f m23k_red_commit_only ownWritesSeen           # 確定のときだけ分け直す。取り替えた後の文の overlay が、自分の書き込みを落とす
+red     $f m23k_red_at_follow ownWritesSeen             # 取り替えるときに分け直す。savepoint、遅れた応答、baton の 3 つの道が残る
+red     $f m23k_red_since serializable                  # 分け直した書き込みを、分け直した時刻から確かめる。前の持ち主での別の接続の書き込みを上書きする
+red     $f m23k_red_own_intent failsOnlyOnConflict      # やり直しの prepare が、自分の中止した試みの intent で断る (M24d の OWN_ABORTED と同じ規則)
+witness $f m23k_green witnessTwoFates                   # 動いた行と動かない行を書き、2 つのシャードで確定する
+witness $f m23k_green witnessLateCommit                 # 範囲表が替わった後に届いた応答の書き込みで、確定する
+witness $f m23k_green witnessRollbackAcross             # ROLLBACK TO で戻した書き込みの行が動いていて、確定する
+witness $f m23k_green witnessOwnCleared                 # 範囲の移動で断られた確定を、前の試みの intent を消してやり直し、確定する
+witness $f m23k_green witnessReload                     # baton の組み立て直しの後で、動いた行の書き込みで確定する
+witness $f m23k_green witnessConflictAcross             # 前の持ち主での、T より後の別の接続の書き込みを、新しい持ち主の検証が見つけて、競合で失敗する
+live    $f m23k_green txnEnds                           # 活性: COMMIT を送った取引は、いつか確定するか失敗する
+if [ "${HEAVY:-0}" = "1" ]; then
+  green   $f m23k_red_today rehomeSafeOld               # いまのコードは、文を並べず baton も使わなければ、答えを誤らない
+  red     $f m23k_red_commit_only writeOnce             # 同じ行の書き込みが 2 つ確定する
+  red     $f m23k_red_at_follow writeOnce
+  witness $f m23k_green witnessRehomedCommit
+  witness $f m23k_green witnessCarried                  # 前の試みの intent が、範囲の移動で運ばれた後で、確定する
+fi
+for m in m23k_green m23k_green_one m23k_red_today m23k_red_today_late m23k_red_today_baton m23k_red_commit_only m23k_red_at_follow \
+         m23k_red_since m23k_red_own_intent; do tests $f $m; done
+
+echo "== M23m retry deadline (範囲の移動で断られた文のやり直しを、回数ではなく、5 秒の期限で抑える。実装より先に書いたモデル)"
+f=m23m_retry_deadline.qnt
+green   $f m23m_green retrySafeFast                     # 決めた規則。移動は 1 刻みに 4 回まで、要求は送った刻みのうちに届く。文は移動では失敗せず、SQLITE_BUSY にもならない
+green   $f m23m_green_slow retrySafe                    # 受け取りが刻みをまたぐ。子は届くまで待たせる
+green   $f m23m_green_migrating retrySafe               # 受け取り中の子が migrating で断る (いまの全表の span)。待ってから尋ね直す
+green   $f m23m_green_delay retrySafe                   # 網が要求を刻みをまたいで遅らせる
+red     $f m23m_red_count noRouteFailure                # いまのコード (REROUTES)。同じ刻みの 4 回の移動で、文が not owner で失敗する
+red     $f m23m_red_count_migrating noRouteFailure      # いまのコード。受け取り中の migrating で、取引の文がすぐに失敗する
+live    $f m23m_green stmtEnds                          # 活性: 文はいつか答えるか、失敗する
+live    $f m23m_green_delay stmtEnds
+live    $f m23m_green_migrating stmtEnds
+live_red $f m23m_red_unbounded stmtEnds                 # 抑えない。移動が要求を追い越し続けると、文は終わらない
+live_red $f m23m_red_spin stmtEnds                      # 新しい範囲表のない断りで、待たずに尋ね直す。時刻が進まない
+live_red $f m23m_red_zeno stmtEnds                      # 移動がいくらでも速い。時間で抑えても、時刻が進まない
+live_red $f m23m_zeno_count stmtEnds                    # 同じ形は、回数で抑えても終わらない (待たされた要求は断りに数えない)
+witness $f m23m_green witnessDoneAfterMoves             # 再現の形。同じ刻みの 4 回の移動に断られた後で、答える
+witness $f m23m_green_slow witnessDoneAfterWait         # 受け取り中の子に待たされた後で、次の刻みに答える
+witness $f m23m_green_delay witnessBusy                 # 移動が、遅れた要求を追い越し続け、期限に SQLITE_BUSY になる
+witness $f m23m_green_slow witnessBusy                  # 受け取りが刻みをまたぎ、移動が続くと、期限に SQLITE_BUSY になる
+for m in m23m_green m23m_green_delay m23m_red_count; do tests $f $m; done
+
 echo "== M23g ask then enter (前の持ち主に尋ねてから同期区間に入る間に、範囲が戻ってくる。受け持った期間ごとに答える。実装より先に書いたモデル)"
 f=m23g_ask_then_enter.qnt
 green   $f m23g_green_read m23gSafe                     # 読むだけの取引 (古い読み)。範囲が P → C → P → C と動く。書き手 W 2 つと Y
