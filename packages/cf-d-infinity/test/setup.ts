@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { afterEach, beforeAll, beforeEach, expect } from "vitest";
-import { Txn } from "../src/client/db";
+import { Db, routingStats, Txn } from "../src/client/db";
 import { spanFaults } from "../src/client/spans";
 import { imageChecks, imageFaults } from "../src/shard/rows";
 import { parseObserver } from "../src/sql/cst";
@@ -149,3 +149,45 @@ afterEach(() => {
   if (used.length === 0 || realTimeCluster.now) return;
   throw new Error(`this test used the real clock or randomness (systemRuntime.${used.join(", ")}) without a real-time cluster; pass the cluster's runtime (a Cluster wrapper must keep \`runtime\`)`);
 });
+
+// REFUSALS=<ファイル> を付けて流すと、試験ごとに、取引の文 (Txn.query)、確定 (Txn.commit)、接続の文 (Db.query) の結果を、誤りの種類ごとに
+// 数えて、1 行 1 試験の JSON で書き足す。Worker の文の計画し直しと、読んだ範囲の分け直しの数 (src/client/db.ts の routingStats) も書く。
+// 乱択の検査を seed の範囲で流して、変更の前後で、断られた文と COMMIT の数を誤りの種類ごとに比べるのに使う
+// (docs/design-refresh-across-move.md の「3 回目の実装の規則」)。数えるのは、利用者に返った誤りと、中でやり直した誤りの両方である
+// (Txn.query と Txn.commit は、Db.transaction の中のやり直す試みも通る)。接続の文は、COMMIT とほかの文を分ける。
+// 包みは同じ Promise を返し、数えは横に付けた then で行う (上の区間の検査と同じ。RPC の列を変えない)。指定しなければ、何も包まない。
+if (process.env.REFUSALS) {
+  const file = process.env.REFUSALS;
+  const tally: Record<string, number> = {};
+  const kindOf = (e: unknown): string => {
+    const m = e instanceof Error ? e.message : String(e);
+    if (/stale schema/.test(m)) return "stale schema";
+    if (/not owner/.test(m)) return "not owner";
+    if (/read too old/.test(m)) return "read too old";
+    if (/^(conflict: )?migrating/.test(m)) return "migrating";
+    if (/^conflict/.test(m)) return "conflict";
+    return "other error";
+  };
+  const count = (k: string) => (tally[k] = (tally[k] ?? 0) + 1);
+  const wrap = (proto: object, name: string, level: (args: unknown[]) => string) => {
+    const real = (proto as Record<string, (...a: unknown[]) => Promise<unknown>>)[name]!;
+    (proto as Record<string, unknown>)[name] = function (this: unknown, ...a: unknown[]) {
+      const out = real.apply(this, a);
+      out.then(() => count(`${level(a)}: ok`), (e: unknown) => count(`${level(a)}: ${kindOf(e)}`));
+      return out;
+    };
+  };
+  wrap(Txn.prototype, "query", () => "statement");
+  wrap(Txn.prototype, "commit", () => "commit");
+  wrap(Db.prototype, "query", (a) => (/^\s*(COMMIT|END)\b/i.test(String(a[0])) ? "db COMMIT" : "db statement"));
+  const before = { ...routingStats };
+  beforeEach(() => {
+    for (const k of Object.keys(tally)) delete tally[k];
+    Object.assign(before, routingStats);
+  });
+  afterEach(() => {
+    const state = expect.getState();
+    const routing = Object.fromEntries(Object.entries(routingStats).map(([k, n]) => [k, n - (before as Record<string, number>)[k]!]));
+    appendFileSync(file, `${JSON.stringify({ file: basename(state.testPath ?? "unknown"), test: state.currentTestName ?? "unknown", reference: process.env.REFERENCE ?? "", tally, routing })}\n`);
+  });
+}
