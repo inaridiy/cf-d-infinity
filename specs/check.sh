@@ -651,6 +651,33 @@ live    $f m24c_green_cross lockLive                    # 活性: 始めた DDL 
 for m in m24c_green m24c_red_reads m24c_red_fence m24c_red_window m24c_window_apart m24c_red_gap m24c_gap_one_shard \
          m24c_red_holder_here; do tests $f $m; done
 
+echo "== M24d commit at fence (行ロックを再起動で失った取引の COMMIT が、表の書き込み禁止に当たる。未解決の問題 59。実装より先に書いたモデル)"
+f=m24d_commit_at_fence.qnt
+green   $f m24d_green commitSafe                        # 決めた規則。再起動 1 回、別の接続の書き込み、置き場所 4 通り
+green   $f m24d_green_regrant commitSafe                # KEEP_LOCKS の別の形: prepare はロックを放し、やり直す中止の abort が、intent をロックに戻す
+green   $f m24d_green_guarded commitSafe                # 全部のシャードが ok と答えた試みは、取り消させない形 (持ち主の判断)
+green   $f m24d_green_no_fault commitSafe               # 故障のない走り。COMMIT は書き込み禁止に当たらず、取引は失敗しない
+red     $f m24d_red_today holderSurvives                # いまのコード。COMMIT が禁止に当たると、取引が失敗する
+red     $f m24d_red_wait asSqlite                       # 取り消させずに、禁止が解けるのを待つ。DDL は取引のロックを待ち、期限に失敗する
+red     $f m24d_red_no_hold noReblock                   # 禁止で断ったシャードが、ロックを与えない。やり直しが、同じシャードでまた当たる
+red     $f m24d_red_release holderSurvives              # prepare がロックを放す (いまの prepareSync)。abort が intent を消すと、DDL が先に確定する
+red     $f m24d_red_own_intent holderSurvives           # やり直しの prepare が、自分の中止した試みの intent で断る
+red     $f m24d_red_same_id holderSurvives              # やり直しが同じ 2PC の ID を使い、anchor が記録した中止を答える
+red     $f m24d_red_unvalidated lockProtects            # 確かめずにロックを与える。別の接続が書いた後の行のロックを、取引が持つ
+witness $f m24d_green witnessCommitAtFence              # 問題 59 の形。ロックを 1 つ失った取引の COMMIT が禁止に当たり、取り消させて確定し、DDL も確定する
+witness $f m24d_green witnessBusyThenCommit             # 取引が期限を過ぎて COMMIT を送る。DDL は期限に失敗し、取引はその後で確定する
+witness $f m24d_green witnessLostAllWound               # ロックを全部失った取引が、全部のシャードが ok と答えた試みを取り消させて確定する
+witness $f m24d_green witnessOwnIntent                  # やり直しの prepare が、前の試みの intent を消して通り、確定する
+live    $f m24d_green commitLive                        # 活性: 始めた DDL は終わり、時刻は上限まで進み、送られた文は答えを得る
+if [ "${HEAVY:-0}" = "1" ]; then
+  green   $f m24d_green2 commitSafe                     # 再起動 2 回 (行が 2 つのシャードにあっても、ロックを全部失える)
+  green   $f m24d_green_guarded preparedStaysStrict     # 取り消させない形では、全部の ok の後の試みは、取り消されない
+  witness $f m24d_green_guarded witnessLostAllRefused   # その形で、ロックを全部失った取引は、DDL のために失敗する
+  witness $f m24d_green witnessConflictNoWound          # 別の接続が、ロックの消えた行を書いた。COMMIT は禁止のシャードで競合になり、DDL は取り消されない
+fi
+for m in m24d_green m24d_green_regrant m24d_red_today m24d_red_wait m24d_red_no_hold m24d_red_release m24d_red_own_intent \
+         m24d_red_same_id m24d_red_unvalidated; do tests $f $m; done
+
 echo "== M22 unique keys (主キー以外の UNIQUE をキーの行にまとめる。グループが piece ごとに動く間も、UNIQUE の値を書く文が通る。実装より先に書いたモデル)"
 f=m22_unique_keys.qnt
 green   $f m22_green uniqueSafe                         # グループの全部が piece ごとに移る。決着させてから切る規則も、子がグループを待つ規則もない
