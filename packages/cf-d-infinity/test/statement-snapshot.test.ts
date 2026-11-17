@@ -9,6 +9,7 @@
 //   keepAnswersOnReplan  m23f_red_keep_answers の mixedTest。計画し直した文が、前の試みの答えを残す
 //   keepStaleAnswer      m19_red_mixed_t。T を進めた後に、確かめが見ていない古い T の答えを残す
 //   (スイッチなし)       m23f_green の restartTest。確かめが範囲表を取り直して通り、T が進んだ後、送り直しの前の確かめが計画し直す
+//   (スイッチなし)       送る前の確かめが試みを捨てた回数は、シャードに断られた回数とは別に数える (最後の節)
 //
 // モデルのシャードは、受け持ち始めた時刻より前の T の読みと確かめにも答える (前の持ち主に尋ねる。不変条件 B と D)。その規則が入るまで、
 // 本物のシャードは、そういう読みと確かめを `read too old` で断る。答えまで再生する場面は、シャードの欠陥のスイッチ servePastMove
@@ -21,6 +22,7 @@
 // 同じ取引の別の読みが範囲表を取り替える手 (モデルの otherSwap) は、取引の文を 2 つ並べて流して作る。並べて流す形は、Service Binding の
 // 取引 (src/entrypoint.ts の RemoteTx) で起きる。
 import { describe, expect, it } from "vitest";
+import { split } from "../src/autoscaler";
 import { Db, routingStats, type ClientFaults } from "../src/client/db";
 import { keyString } from "../src/keys";
 import { REGION_TOKENS, SUBSLOTS, tokenOf, type Interval } from "../src/routing";
@@ -327,5 +329,37 @@ describe("a span recorded while the re-split check that advances T is in flight"
     const recorded = tx.dump().spans.flatMap(([, list]) => list);
     expect(recorded.filter((s) => s.kind === "pk" && s.pk === key(stay[2]!) && s.since !== undefined).length).toBeGreaterThan(0);
     await tx.unlockAll();
+  });
+});
+
+describe("a statement dropped by the check before a send more often than a shard may refuse it", () => {
+  // 試みを捨てた回数は、シャードに断られてよい回数 (REROUTES、3 回) とは別に数える (REPLANS)。同じ上限で数えると、捨てた試みの分だけ、
+  // 文が早く失敗する。
+  // 取引の INSERT が、値の副問い合わせ (全表を数える。行を集めて数える) を、計画の途中で読む。その読みの、s0 への要求を止め、s0 の範囲の半分を新しい
+  // シャードへ動かしてから届ける。読みは断られ、範囲表を取り替えて読み直す (副問い合わせの読みは、それ自身が 1 つの文である)。
+  // その後の INSERT の送信は、試みのスナップショットが古いので、送る前の確かめが試みを捨てる。これを 4 回くり返す。
+  // 動いた行は誰も書かないので、新しい持ち主が、到着より前の T の読みに答える形 (servePastMove) で流す。
+  it("is planned again each time and inserts the count of every row", async () => {
+    const c = await seeded(1, { u: true, faults: { servePastMove: true } });
+    let moves = 0;
+    let moving = false;
+    const before = { ...routingStats };
+    const prior = c.net.gate;
+    c.net.gate = async (m) => {
+      // k 回目の移動は、文が k - 1 回計画し直された後の、最初の読みで起こす。
+      if (!moving && moves < 4 && routingStats.replanned - before.replanned === moves && clientExec(m, "s0", /FROM "t"/)) {
+        moving = true;
+        moves++;
+        expect(await split(c, "s0", `s${moves}`)).not.toBeNull();
+        moving = false;
+      }
+      return prior(m);
+    };
+    const tx = await new Db(c, { retries: 0 }).begin();
+    const inserted = await outcome(tx.query("INSERT INTO u(id, w) VALUES (?, (SELECT count(*) FROM t))", [1000n]).then((r) => r.changes));
+    expect({ inserted, moves, replanned: routingStats.replanned - before.replanned }).toEqual({ inserted: 1, moves: 4, replanned: 4 });
+    expect((await tx.query("SELECT w FROM u WHERE id = ?", [1000n])).rows).toEqual([{ w: ROWS }]);
+    expect(await outcome(tx.commit().then(() => "ok"))).toBe("ok");
+    expect((await new Db(c).query("SELECT w FROM u WHERE id = ?", [1000n])).rows).toEqual([{ w: ROWS }]);
   });
 });
