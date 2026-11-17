@@ -80,38 +80,49 @@ const clientExec = (m: Rpc, to: string, sql: RegExp) => m.from === "client" && m
 /** ここで確かめた区間の検査の報告を取り出す。残すと、試験の後の検査 (test/setup.ts) が、この試験を落とす。 */
 const tilingProblems = () => allTilingProblems.splice(0);
 
-describe("M23f soleTargetTest: a whole-table read to one shard, sent again after its range table was swapped by the check that advances T", () => {
+describe("M23f soleTargetTest: a whole-table read to one shard, sent again after the check that advances T met a moved range", () => {
   // 1. 取引が、後で動く区間の行を読む (PRIOR)。T = T0。
-  // 2. 別の接続が、その行を書き換える (write)。
+  // 2. 別の接続が、s0 の行を書き換える (write)。
   // 3. 取引の全表の読みを s0 へ送る。s0 は `moved at` と答え、取引は T を進める確かめ (refresh) を送る。確かめは、試験が止めておく。
   // 4. その間に、s0 の上の半分が s1 へ移る (move)。
-  // 5. 確かめを通す。s0 は、読んだ行を手放したので断り、取引は範囲表を取り直す (advRefused)。読んだ行は書き換えられているので、
-  //    T は進まない (advEnd)。全表の読みを、fresh を付けずに送り直す。
-  const scenario = async (faults: ClientFaults) => {
-    const c = await seeded(1);
+  // 5. 確かめを通す。s0 は、読んだ行を手放したので断り、取引は範囲表を取り直して、読んだ行の範囲を s1 へ送り直す (advRefused)。
+  //    全表の読みを、s0 へ送り直す。
+  // written は、2 で書き換える行である。取引が読んだ行 (moved) なら、確かめは通らない (モデルの soleTargetTest そのもの)。s0 に残る行
+  // (kept) なら、新しい持ち主が到着より前からの確かめに答えるとき (servePastMove)、確かめが通って T が進む。
+  const scenario = async (faults: ClientFaults, written: "moved" | "kept", shard: Faults = {}) => {
+    const c = await seeded(1, { faults: shard });
     const stay = inRange({ start: 0, end: HALF });
     const moving = inRange({ start: HALF, end: REGION_TOKENS });
     const tx = await new Db(c, { retries: 0, faults }).begin();
     await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(moving[0]!)]);
-    await new Db(c).query("UPDATE t SET v = v + 100 WHERE id = ?", [BigInt(moving[0]!)]);
+    const T0 = tx.T!;
+    await new Db(c).query("UPDATE t SET v = v + 100 WHERE id = ?", [BigInt(written === "moved" ? moving[0]! : stay[0]!)]);
     const refresh = holdFirst(c, "gate", (m) => m.from === "client" && m.method === "refresh");
-    const replanned = routingStats.replanned;
+    const before = { ...routingStats };
     const counted = outcome(tx.query("SELECT count(*) AS n FROM t").then((x) => x.rows[0]));
     await until(c, "the transaction sent a refresh", () => refresh.holding);
     await move(c, "s0", "s1", { start: HALF, end: REGION_TOKENS });
     refresh.release();
-    return { out: await counted, stay: stay.length, replanned: routingStats.replanned - replanned };
+    const out = await counted;
+    return { out, stay: stay.length, advanced: tx.T! > T0, replanned: routingStats.replanned - before.replanned, rerouted: routingStats.rerouted - before.rerouted };
   };
-  it("claimAtSend: the request sent again claims only what s0 holds now, and the count drops the rows that moved", async () => {
-    const r = await scenario({ claimAtSend: true });
-    // s0 は、手放した行のうち、T0 より後に書き換えられた 1 行を、T0 へ戻して数える。ほかの移った行は、誰も数えない。
-    expect(r.out).toEqual({ n: r.stay + 1 });
+  it("claimAtSend: after the check passed and swapped the range table, the request sent again claims only what s0 holds now, and the count drops the rows that moved", async () => {
+    const r = await scenario({ claimAtSend: true }, "kept", { servePastMove: true });
+    expect(r).toMatchObject({ out: { n: r.stay }, advanced: true });
     expect(tilingProblems()).toEqual([expect.stringMatching(/table t, routing at epoch \d+: did not ask s1/)]);
   });
-  it("plans the statement again on the new range table; the new owner refuses the read below its arrival", async () => {
-    const r = await scenario({});
+  it("plans the statement again after the check passed and swapped the range table, and counts every row", async () => {
+    const r = await scenario({}, "kept", { servePastMove: true });
+    expect(r).toMatchObject({ out: { n: ROWS }, advanced: true, replanned: 1 });
+  });
+  it("keeps the transaction's range table when the check does not pass; the request sent again is refused by s0, and the new owner refuses the read below its arrival", async () => {
+    // 読んだ行が書き換えられていて、いまのシャードでは、新しい持ち主が、到着より前からの確かめを断る。T は進まない。
+    // 取引は範囲表を取り替えず、前の範囲表の claim で s0 へ送り直す。s0 は、手放した区間を含む claim を断り、文が計画し直される。
+    // (servePastMove は、ここでは使えない。s1 は、s0 での書き換えを自分の記録に持たないので、確かめを誤って通す。前の持ち主に尋ねる
+    // 規則が要る理由である。)
+    const r = await scenario({}, "moved");
     expect(r.out).toMatch(/^error read too old: moved at/);
-    expect(r.replanned).toBe(1);
+    expect(r).toMatchObject({ advanced: false, replanned: 0, rerouted: 1 });
   });
 });
 

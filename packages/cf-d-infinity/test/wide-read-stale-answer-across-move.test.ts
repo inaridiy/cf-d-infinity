@@ -9,8 +9,9 @@
 //   5. refresh を通すと、s1 は行 a の範囲を手放しているので断る。取引は範囲表を取り直し、行 a の範囲を s2 へ送り直す
 //      (src/client/db.ts の Txn.refreshTo)。止めていた s1 の答えを通す。
 //
-// いまのシャードは、受け持ち始めた時刻より前の時刻からの確かめを断るので、T は進まない。取引は、取り替えた範囲表で文を計画し直し、
-// s2 が、到着より前の T の読みを `read too old` で断る (前の持ち主に尋ねる規則が入るまで。不変条件 B)。
+// いまのシャードは、受け持ち始めた時刻より前の時刻からの確かめを断るので、T は進まない。取引は、範囲表を取り替えず、スナップショットの
+// まま読み続ける。s0 への送り直しも、止めていた s1 の答え (移動の前に、移る行も含めて答えている) も、前の範囲表の答えで、文は、T0 の
+// 全部の行を数える (前の持ち主に尋ねる規則が入るまで、T は移動の時刻をまたげない。不変条件 B と D)。
 // モデルのシャードは、その確かめに答える。シャードの欠陥のスイッチ servePastMove でモデルのシャードの代わりにすると (行 a は書かれて
 // いないので、s2 が受け取った行は T0 の行である)、T が進み、s1 の答えは T0 の古い答えになる (Txn.call の stale)。
 // 読み直しの要求の claim を、取り替えた後の範囲表で作ると (欠陥のスイッチ claimAtSend)、s2 へ移った区間を、どのシャードにも尋ねない。
@@ -79,8 +80,8 @@ describe("a transaction's whole-table read whose answer from one shard turned st
   };
   it("counts every row or fails, and never drops the rows that moved", async () => {
     const { out } = await scenario({});
-    // s2 は、受け持ち始めた時刻より前の T の読みを断る。
-    expect(out).toMatch(/^error read too old: moved at/);
+    // T は進まず、文は、前の範囲表の答え (s0 の送り直しと、s1 が移動の前に答えたもの) で揃う。
+    expect(out).toEqual({ n: ROWS });
   });
   it("counts every row at the advanced T when the new owner answers below its arrival (the model's shard)", async () => {
     expect((await scenario({}, { servePastMove: true })).out).toEqual({ n: ROWS });

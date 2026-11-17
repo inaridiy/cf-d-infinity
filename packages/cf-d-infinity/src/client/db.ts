@@ -1166,54 +1166,85 @@ export class Txn extends ReadScope {
   }
 
   /**
-   * 読んだ範囲の全部が、窓 (T, to] で変わっていないことを確かめて、T を進める。範囲は、いまの範囲表の持ち主へ分け直して送る (rehome)。
-   * 範囲の移動だけで断られたら (`not owner`。取引の範囲表が古い)、範囲表を取り直し、分け直した範囲を送り直す (M23f の advRefused、
-   * M23 の設計 1)。取り直す回数は、取引の間に起きた移動の数で抑えられる (より新しい範囲表があるときだけ送り直す)。範囲表を
-   * 取り替えたので、この確かめを待つ文の試みは、次に送る前に捨てられる (assertPlanned)。変更で断られたら、T を進めない。
+   * 読んだ範囲の全部が、窓 (T, to] で変わっていないことを確かめて、T を進める。範囲は、取引の範囲表の持ち主へ分け直して送る (rehome)。
+   * 範囲の移動だけで断られたら (`not owner`。取引の範囲表が古い)、範囲表を取り直し、その持ち主へ分け直して送り直す (M23f の advRefused、
+   * M23 の設計 1)。取り直す回数は、取引の間に起きた移動の数で抑えられる (より新しい範囲表があるときだけ送り直す)。
+   * 取り直した範囲表を取引のものにするのは、分け直した確かめが通ったときだけである。取り替えると、この確かめを待つ文の試みは、次に
+   * 送る前に捨てられ (assertPlanned)、新しい範囲表で計画し直される。確かめが通らなければ、取引は T を進めず、前の範囲表のまま、
+   * スナップショットで読み続ける (前の範囲表の claim を、もう持っていないシャードは、`not owner` で断る。そのとき reroute が取り替える)。
+   * 通らなかったときにも取り替えると、文が計画し直され、新しい持ち主が、到着より前の T の読みを断る。前の範囲表のままなら、移動の前に
+   * 答えたシャードの答えで揃う文まで、失敗する。
    * 分け直した先の持ち主は、T が、その範囲を受け持ち始めた時刻より前なら断る (kernel.ts の assertOwned)。移動の前に読んだ範囲を持つ
    * 取引は、前の持ち主に尋ねる規則 (不変条件 B と D) が入るまで、移動の時刻をまたいで T を進められない。
    */
   private async refreshTo(to: Ts): Promise<boolean> {
     const from = this.T!;
-    for (let swaps = 0; ; swaps++) {
-      this.rehome();
-      const res = await Promise.all([...this.spans].map(([shard, spans]) =>
-        // 確かめも、読んだ表と view の epoch を運ぶ。読んだ後に、その表の DDL が確定していれば、シャードは断り、取引は T を進めない。
-        this.db.shardOf(shard).refresh({ txn: this.id, spans, from, to, deps: depsOf(this.cat, this.db.faults, spans, { views: [...(this.views.get(shard) ?? [])] }) }),
-      ));
-      if (res.every((r) => r.ok)) break;
+    this.rehome();
+    // 確かめも、読んだ表と view の epoch を運ぶ。読んだ後に、その表の DDL が確定していれば、シャードは断り、取引は T を進めない。
+    const ask = (spans: ReadonlyMap<string, Span[]>, views: ReadonlyMap<string, Set<string>>) => Promise.all([...spans].map(([shard, list]) =>
+      this.db.shardOf(shard).refresh({ txn: this.id, spans: list, from, to, deps: depsOf(this.cat, this.db.faults, list, { views: [...(views.get(shard) ?? [])] }) }),
+    ));
+    let res = await ask(this.spans, this.views);
+    // 取り直した範囲表と、それで分け直した範囲。確かめが通ったら、取引のものにする。
+    let fresh: Catalog | null = null;
+    let homed: ReturnType<Txn["homed"]> | null = null;
+    for (let swaps = 0; !res.every((r) => r.ok); swaps++) {
       const routeOnly = res.every((r) => r.ok || isRouteRefusal(new Error(r.reason ?? "")));
       if (!routeOnly || this.db.faults.noRehome || swaps >= REROUTES) return false;
+      const next = await this.db.freshCatalog();
+      // 欠陥のスイッチ doomOnSchemaChange (段 3 の形): 表定義全体の epoch が変わっていれば、取り替えない。
+      if (this.db.faults.doomOnSchemaChange && next.schema !== this.cat.schema) return false;
+      if (next.epoch <= (fresh ?? this.cat).epoch) return false;
+      fresh = next;
       // 溜めた書き込みか、行ロックを取って読んだ範囲が動いていれば、範囲表を取り替えられない (follow の競合)。T を進めないだけにする。
-      const fresh = await this.db.freshCatalog();
       try {
-        if (!this.adopt(fresh)) return false;
+        this.assertInPlace(fresh.routing);
       } catch {
         return false;
       }
+      homed = this.homed(fresh.routing);
+      res = await ask(homed.spans, homed.views);
+    }
+    if (fresh && homed) {
+      this.follow(fresh);
+      this.keep(homed);
     }
     this.T = Math.max(from, to);
     return true;
   }
 
   /**
-   * 読んだ範囲を、いまの範囲表 (取引のスナップショット) の持ち主ごとに分け直す (rehomeSpans。不変条件 A の規則 5)。確かめ (refreshTo) と
-   * 確定 (commit) が、送る前に呼ぶ。範囲表を取り替えた後に届いた応答の範囲 (答えたシャードのものとして記録される) も、次の確かめで
-   * 分け直される。読んだシャードごとに持つ view の名前は、範囲と一緒に、新しい持ち主にも持たせる (確かめが、その view にも頼る)。
+   * 読んだ範囲を、範囲表 routing の持ち主ごとに分け直したもの (rehomeSpans)。読んだシャードごとに持つ view の名前は、範囲と一緒に、
+   * 新しい持ち主にも持たせる (確かめが、その view にも頼る)。取引の状態は変えない。
+   */
+  private homed(routing: Routing): { spans: ReadonlyMap<string, Span[]>; views: ReadonlyMap<string, Set<string>>; moved: number } {
+    const { spans, moved, sources } = rehomeSpans(routing, this.spans);
+    if (moved === 0) return { spans, views: this.views, moved };
+    const views = new Map(this.views);
+    for (const [to, from] of sources) {
+      const named = new Set(this.views.get(to) ?? []);
+      for (const read of from) for (const v of this.views.get(read) ?? []) named.add(v);
+      if (named.size > 0) views.set(to, named);
+    }
+    return { spans, views, moved };
+  }
+  /** 分け直した範囲を、取引の記録にする。 */
+  private keep(h: ReturnType<Txn["homed"]>): void {
+    if (h.moved === 0) return;
+    routingStats.rehomed += h.moved;
+    this.spans = new Map(h.spans);
+    this.views = new Map(h.views);
+  }
+
+  /**
+   * 読んだ範囲を、取引の範囲表の持ち主ごとに分け直す (rehomeSpans。不変条件 A の規則 5)。確かめ (refreshTo) と確定 (commit) が、送る前に
+   * 呼ぶ。範囲表を取り替えた後に届いた応答の範囲 (答えたシャードのものとして記録される) も、次の確かめで分け直される。
    * 溜めた書き込みは分け直さない。書いた行が動いていれば、範囲表を取り替えるときに競合で断る (follow)。
    * 欠陥のスイッチ noRehome は、分け直さない。
    */
   private rehome(): void {
     if (this.db.faults.noRehome) return;
-    const { spans, moved, sources } = rehomeSpans(this.cat.routing, this.spans);
-    if (moved === 0) return;
-    routingStats.rehomed += moved;
-    this.spans = new Map(spans);
-    for (const [to, from] of sources) {
-      const views = new Set(this.views.get(to) ?? []);
-      for (const read of from) for (const v of this.views.get(read) ?? []) views.add(v);
-      if (views.size > 0) this.views.set(to, views);
-    }
+    this.keep(this.homed(this.cat.routing));
   }
 
   /**
@@ -1258,7 +1289,7 @@ export class Txn extends ReadScope {
 
   /**
    * Meta から取り直したスナップショット fresh の範囲表が、取引のものより新しければ、取引の範囲表をそれに取り替えて (follow) true を返す。
-   * 文の拒否 (reroute)、T を進める確かめの拒否 (refreshTo)、確定の拒否 (commit) が使う。溜めた書き込みか、行ロックを取って読んだ範囲が
+   * 文の拒否 (reroute) と、確定の拒否 (commit) が使う。溜めた書き込みか、行ロックを取って読んだ範囲が
    * 動いていれば、follow が競合を投げる。
    */
   private adopt(fresh: Catalog): boolean {
