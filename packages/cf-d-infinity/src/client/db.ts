@@ -209,8 +209,8 @@ const requestKey = (shard: string, req: Pick<ExecReq, "sql" | "params">): string
 
 /**
  * 取引のスナップショットが、文の試みの途中で取り替わった。試みを捨てて、文を、いまのスナップショットで計画し直す (Attempt)。
- * 受けるのは、取引の文を計画するところ (Txn.statement と Db.attemptStatement。Txn.reroute を通る) である。計画し直す回数の上限
- * (REROUTES) を超えたときと、文の外の読み (index を作る取引) では、やり直せる競合として呼び出し側へ届く。
+ * 受けるのは、取引の文を計画するところ (Txn.statement と Db.attemptStatement。Txn.reroute を通る) である。試みを捨てる回数の上限
+ * (REPLANS) を超えたときと、文の外の読み (index を作る取引) では、やり直せる競合として呼び出し側へ届く。
  */
 export class Replan extends ConflictError {
   constructor() {
@@ -637,6 +637,12 @@ function historyKey(cat: Catalog): string {
 const SPLIT_WAIT_MS = 60_000;
 /** 取引の 1 文が、範囲の移動で断られて範囲表を取り替え、計画し直す回数の上限 (Txn.reroute)。 */
 const REROUTES = 3;
+/**
+ * 取引の 1 文が、送る前の確かめで試みを捨てて、計画し直す回数の上限 (Replan)。断られた回数 (REROUTES) とは別に数える。試みを捨てる
+ * のは、試みの間に取引の範囲表が取り替わったときだけなので、回数は、文の間に起きた範囲の移動の数で抑えられる。同じ上限で数えると、
+ * 捨てた試みの分だけ、断られてよい回数が減り、文が `not owner` で失敗しやすくなる。
+ */
+const REPLANS = 8;
 /** 1 文が、表への書き込みを止めている遷移が閉じるのを待って、やり直す回数の上限。 */
 const LOCK_WAITS = 4;
 
@@ -1495,6 +1501,9 @@ export class Txn extends ReadScope {
     const source = text(stmt);
     // 欠陥のスイッチ keepAnswersOnReplan だけが使う、捨てた試みの答え。
     let kept: ReadonlyMap<string, ExecRes> | null = null;
+    // シャードに範囲の移動で断られた回数と、送る前の確かめで試みを捨てた回数。別々の上限で数える (REROUTES、REPLANS)。
+    let refused = 0;
+    let dropped = 0;
     for (let attempt = 0; ; attempt++) {
       // 試みは、いまの取引のスナップショットを 1 つ持つ。計画も、実行も、それだけを使う (Attempt)。
       const a = this.attempt(kept);
@@ -1503,8 +1512,11 @@ export class Txn extends ReadScope {
         return await runPlanned(attempt === 0 ? stmt : parseStatements(source)[0], source, params, a.cat, this.planContext(taken), (p) => this.execute(a, p, taken));
       } catch (e) {
         this.db.giveBack(taken.list);
-        if (attempt >= REROUTES || !(await this.reroute(e, a.cat))) throw e;
-        if (this.db.faults.keepAnswersOnReplan && e instanceof Replan) kept = new Map([...(a.kept ?? []), ...a.answers]);
+        const replan = e instanceof Replan;
+        if ((replan ? dropped >= REPLANS : refused >= REROUTES) || !(await this.reroute(e, a.cat))) throw e;
+        if (replan) dropped++;
+        else refused++;
+        if (this.db.faults.keepAnswersOnReplan && replan) kept = new Map([...(a.kept ?? []), ...a.answers]);
       }
     }
   }
@@ -2992,6 +3004,8 @@ export class Db {
     const source = text(stmt);
     let refreshed = false;
     let rerouted = 0;
+    // 送る前の確かめで試みを捨てた回数 (Replan)。断られた回数 (rerouted) とは別の上限で数える (REPLANS)。
+    let replans = 0;
     let lockWaits = 0;
     // この文の前に、取引が何も読み書きしていなかった。この文が、答えを返す前に断られたら、何もしていない取引に戻せる (Txn.unread)。
     // 文の最初の試みの前に見る。断られた試みが読みを記録した後の、次の試み (範囲の移動で計画し直した試みなど) でも、同じである。
@@ -3030,8 +3044,10 @@ export class Db {
         }
         // 取引の中の文が、範囲の移動で断られた。表定義が同じ新しい範囲表があれば、取引の範囲表を取り替え、文を計画し直す
         // (Txn.reroute)。断られた試みの要求は送り直さない。COMMIT は計画し直す文ではない。
-        if (txn && stmt.type !== "commit_transaction_stmt" && rerouted < REROUTES && (await txn.reroute(e, cat))) {
-          rerouted++;
+        const replan = e instanceof Replan;
+        if (txn && stmt.type !== "commit_transaction_stmt" && (replan ? replans < REPLANS : rerouted < REROUTES) && (await txn.reroute(e, cat))) {
+          if (replan) replans++;
+          else rerouted++;
           continue;
         }
         // 別の接続の DDL を知らないだけかもしれないので、表定義を取り直して 1 度だけやり直す。
