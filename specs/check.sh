@@ -877,6 +877,30 @@ if [ "${HEAVY:-0}" = "1" ]; then                        # 移動 2 回 (2,896 �
 fi
 for m in m23f_green m23f_green_plan m23f_red_claim_at_send m23f_red_resend_only m23f_red_keep_answers; do tests $f $m; done
 
+echo "== M23l swap on pass (T を進める確かめが断られたとき、取引の範囲表を取り替えるのは、分け直した確かめが通ったときだけ。実装の形を確かめるモデル)"
+f=m23l_swap_on_pass.qnt
+green   $f m23l_green swapSafe                          # 実装の形 (SWAP_AT = 1)。約束どおりに答えるシャード。M23f の stmtSafe も守る
+green   $f m23l_today swapSafe                          # 同じ形と、いまのシャード (到着より前の T を断る)。文が失敗するのは、前の claim を断られたときだけ
+red     $f m23l_red_swap_at_refusal failsOnlyWhenRefused    # M23f の形 (断られたところで取り替える) と、いまのシャード。前のスナップショットで揃う文が、計画し直されて read too old になる
+red     $f m23l_red_claim_at_send noRegionTwice         # M23f の条件を、実装の形で外す。claim を送るときの範囲表で切る
+red     $f m23l_red_resend_only noRegionTwice           # 送り直しの前だけ確かめる
+red     $f m23l_red_keep_answers noRegionTwice          # 計画し直すとき、答えを残す
+live    $f m23l_live stmtEnds                           # 活性: 文はいつか揃う
+witness $f m23l_green witnessKeptSnapshot               # 範囲表を取り直した確かめが通らなかった後、計画し直さずに、前のスナップショットの答えで揃う
+witness $f m23l_green witnessAdvancedAcrossSwap         # 範囲表を取り直した確かめが通って T が進み、文が揃う
+witness $f m23l_green witnessFailedThenRestart          # 通らなかった後、前の claim を NotOwner で断られ、計画し直して揃う
+witness $f m23l_today witnessTooOld                     # いまのシャードでは、文が read too old で失敗し得る
+if [ "${HEAVY:-0}" = "1" ]; then
+  green   $f m23l_green_never stmtSafe                  # 確かめでは取り替えない形も安全 (取り替えるのは往復を減らすため)
+  green   $f m23l_at_refusal witnessKeptSnapshot        # M23f の形では、witnessKeptSnapshot に届かない
+  green   $f m23l_red_swap_at_refusal stmtSafe          # M23f の形といまのシャードでも、答えは誤らない
+  red     $f m23l_red_claim_at_send noRegionDropped
+  witness $f m23l_today witnessKeptSnapshot
+  witness $f m23l_green witnessNotAdvanced
+  green   $f m23l_green2 swapSafe                       # 移動 2 回
+fi
+for m in m23l_green m23l_today m23l_red_swap_at_refusal m23l_red_claim_at_send; do tests $f $m; done
+
 echo "== M23g ask then enter (前の持ち主に尋ねてから同期区間に入る間に、範囲が戻ってくる。受け持った期間ごとに答える。実装より先に書いたモデル)"
 f=m23g_ask_then_enter.qnt
 green   $f m23g_green_read m23gSafe                     # 読むだけの取引 (古い読み)。範囲が P → C → P → C と動く。書き手 W 2 つと Y
