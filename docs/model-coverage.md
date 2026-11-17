@@ -10,10 +10,10 @@ Test references are `packages/cf-d-infinity/test/<file>.test.ts:<line>` or a tes
 counterexample.
 
 Categories:
-- A: the implementation has the guard, and a deterministic replay exists (132 rows; every row with a guard).
-  Of these, 110 also have a fault switch, and the replay checks that the switch produces the violation. 14 have no switch,
+- A: the implementation has the guard, and a deterministic replay exists (137 rows; every row with a guard).
+  Of these, 115 also have a fault switch, and the replay checks that the switch produces the violation. 14 have no switch,
   and 8 have a switch whose replay runs only the fixed code; for those 22 the replay checks the fixed code on the
-  model's ordering, not that removing the guard breaks it. (On 2026-11-17, the move-message rule gave rows to 16 modules of M5d: 12 with a switch whose replay produces the violation, 1 without a switch and 3 with switches whose replay runs only the fixed code. Before that, the same day, M24c's five reds added five rows, each with a switch: 116 rows, 98, 13 and 5. Before that, the same day, after per-table epochs gave rows to 21 reds of M24, the lock lease to 5 reds of M25, and the DDL floor to M23j's `m23j_always_rename`: 111 rows, 93, 13 and 5. On 2026-11-16, after catalog epoch stage 4 replaced the 5 rows of M15 by 5 rows of M21: 84 rows, 66, 13 and 5. After stage 3, the same day: 83 rows, 63, 15 and 5; on 2026-11-15: 78 rows, 53, 19 and 6.)
+  model's ordering, not that removing the guard breaks it. (On 2026-11-17, the first slice of the third round of open problem 37 gave rows to 3 reds of M23f, M19's `m19_red_mixed_t` and M23i's `m23i_red_no_rehome`, each with a switch whose replay produces the violation. Before that, the same day, the move-message rule gave rows to 16 modules of M5d: 12 with a switch whose replay produces the violation, 1 without a switch and 3 with switches whose replay runs only the fixed code: 132 rows, 110, 14 and 8. Before that, the same day, M24c's five reds added five rows, each with a switch: 116 rows, 98, 13 and 5. Before that, the same day, after per-table epochs gave rows to 21 reds of M24, the lock lease to 5 reds of M25, and the DDL floor to M23j's `m23j_always_rename`: 111 rows, 93, 13 and 5. On 2026-11-16, after catalog epoch stage 4 replaced the 5 rows of M15 by 5 rows of M21: 84 rows, 66, 13 and 5. After stage 3, the same day: 83 rows, 63, 15 and 5; on 2026-11-15: 78 rows, 53, 19 and 6.)
 - D: a design alternative the implementation never had or no longer has, or a variant another mechanism already covers; no switch needed (13 rows, M16 and M17 included).
 - P: models for a mechanism that is designed but not in the code yet, so there is no guard to switch off. M18
   (`specs/m18_subslot_split.qnt`), M19 (`m19_claim_resplit.qnt`) and M20 (`m20_unique_piecewise.qnt`) model moving one
@@ -23,6 +23,9 @@ Categories:
   `m19_red_stale_map`, `m19_red_mixed_t`, `m19_red_gap`, `m19_red_forget_map`, `m19_red_piece_without_clock`,
   `m19_live_red_child_waits`, `m20_red_piecewise`, `m20_red_late_intent`, `m20_red_child_early`,
   `m20_red_child_reads_parent_per_piece`.
+  One of them has a row since 2026-11-17: `m19_red_mixed_t`. The Worker's half of M19's `SAME_T` (an answer at an old T is
+  read again once T advanced) is in the code, and its switch is `keepStaleAnswer`; the half that re-splits a refused claim
+  stays with stage 2 of design-subslots.
   M21 (`m21_catalog_epoch.qnt`) models one epoch log in Meta in place of the separate schema versions, write
   bans and split slot ([design-catalog-epoch.md](./design-catalog-epoch.md)). Its 31 red modules (the `red` lines of
   the M21 section of `specs/check.sh`) get rows as the design is implemented. Stage 2 (requests carry the epoch and
@@ -64,7 +67,7 @@ Categories:
   `m23e_red_fresh_lease`, `m23e_red_no_forward_renew`, `m23e_red_no_forward_unlock`, `m23e_red_no_early` and
   `m23e_red_memory_record` (the record of where a lock went is kept in memory only; it becomes a D row if the owner decides against the durable record);
   `m23f_statement_snapshot.qnt` (one routing snapshot per attempt of a Worker statement) has `m23f_red_claim_at_send`,
-  `m23f_red_resend_only` and `m23f_red_keep_answers`;
+  `m23f_red_resend_only` and `m23f_red_keep_answers`, which have rows below since the first slice (invariant A, 2026-11-17);
   `m23g_ask_then_enter.qnt` (an owner re-checks its receive record when it enters, and former owners answer per holding
   period) has `m23g_red_no_recheck`, `m23g_red_no_recheck_validate`, `m23g_red_no_recheck_d`, `m23g_red_no_window` and
   `m23g_red_held_overlaid`;
@@ -73,7 +76,10 @@ Categories:
   and `m23h_red_no_wait`, and `m23h_red_child_migrating` and `m23h_red_parent_migrating` are today's refusals (their replays
   are the tests that must stop failing);
   `m23i_guard_across_move.qnt` (the check before a DROP across a move) has `m23i_red_no_ask` and `m23i_red_from_arrival`,
-  and `m23i_red_no_rehome` is today's refusal;
+  which get rows with invariant D; `m23i_red_no_rehome` was the code until the first slice and has a row below. The first
+  slice sends read spans to the current owners but does not make the new owner ask the former one, so on today's shards a
+  check below the new owner's arrival is still refused (`test/check-below-arrival.test.ts`). Replays that need an answer
+  there use the shard switch `servePastMove` in scenes where nobody writes the moved rows; they are marked below;
   `m23j_ddl_retained_images.qnt` (retained row images follow a schema change, under M24's per-table epochs) has
   `m23j_red_no_reshape_rename`, `m23j_red_no_reshape_recreate`, `m23j_red_no_reshape_kept`, `m23j_red_no_chain_epoch` and
   `m23j_red_no_floor` (M24's `m24_floor_red_no_floor` again); `m23j_addcol_no_reshape` breaks only the image-shape invariant,
@@ -247,6 +253,11 @@ Categories:
 | m25_red_no_epoch | the shard extends on a lease epoch it has already seen, so a redelivered renewal extends a rolled-back transaction's lock | leaseIgnoresEpoch | lock-lease-placement ("put back ... leaseIgnoresEpoch"; the test sends the recorded renew again) | A |
 | m25_red_regrant | the renewal takes the written rows' locks again, so a lock that expired comes back after another connection wrote the row | renewRelocks | lock-lease-placement ("put back ... renewRelocks") | A |
 | m25_red_trust_lease | COMMIT trusts the lease and skips validation | trustLocks (the switch of m9_red_skip_lost) | lock-lease-placement ("put back ... trustLocks": the lock is lost to a shard restart) | A |
+| m23f_red_claim_at_send | a request sent again cuts its claim from the transaction's range table at send time, while its target came from the table the attempt was planned with; the range that moved in between is asked of nobody (the code until 2026-11-17, reached when another statement of the transaction swapped the table) | claimAtSend | statement-snapshot ("M23f soleTargetTest ...": the check that advances T passes and swaps the table; with `servePastMove`); wide-read-stale-answer-across-move ("claimAtSend: ...", the staleTest ordering, with `servePastMove`); wide-read-resent-after-concurrent-reroute (fixed code; it failed on `e4190e4`). keptAnswerTest cannot be built: Meta refuses a move into a shard that holds a range (`child-owns`). Randomized: none of the generators finds it over seeds 1..40; no run swaps a transaction's table while an attempt is live and then sends a whole-table request ([design-refresh-across-move.md](./design-refresh-across-move.md), "乱択の検査がスイッチを見つけるか") | A |
+| m23f_red_resend_only | the check before a send runs only for a request sent again, so a first send after the table was swapped cuts its claim from the new table | recheckResendsOnly | statement-snapshot ("M23f lateFirstSendTest ...": a statement that gathers two tables and another statement of the transaction between the two; with `servePastMove`). Randomized: not found either over seeds 1..40, for the same reason | A |
+| m23f_red_keep_answers | a statement planned again keeps the answers of its earlier attempt, so answers cut by two range tables are merged | keepAnswersOnReplan | statement-snapshot ("M23f mixedTest ...", with `servePastMove`: until a new owner answers below its arrival, the planned-again statement is refused on today's shards and the flaw cannot show). Randomized: not found either over seeds 1..40, for the same reason | A |
+| m19_red_mixed_t | an answer at the old T is kept after the transaction advanced T, although the check did not cover its range | keepStaleAnswer | statement-snapshot ("M19 m19_red_mixed_t ..."). Randomized: history generators 1 and 2 (3 and 2 of 40 seeds) | A |
+| m23i_red_no_rehome | the check before a DROP of a table the transaction read (and the validation of its COMMIT) goes to the shard that read, which handed the range off and refuses with not owner (the code until 2026-11-17) | noRehome | rehomed-checks ("M23i notOwnerTest ...", and "the COMMIT of a transaction that read a range before it moved"; the variants that pass use `servePastMove`, and on today's shards the same orderings end in a conflict, read too old, instead of not owner); commit-after-late-answer-of-old-owner (fixed code on today's shards; it failed on `e4190e4`). Randomized: placement-differential (12 of 40 seeds) and history generators 1 and 2 (36 and 38 of 40) report a COMMIT refused with not owner, and generator 6 (ddl-concurrent 8; 15 of 40) a DROP refused with it | A |
 
 Two changes of the Worker's transaction layer (2026-11-16) use M9 as it is, with no new module. A pessimistic
 transaction now also locks the rows that a statement run in the Worker's SQLite wrote (`Txn.lockWritten`, open problem 36):
