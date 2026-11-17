@@ -1290,23 +1290,33 @@ export class Txn extends ReadScope {
       this.cat = fresh;
       return;
     }
+    this.assertInPlace(fresh.routing);
+    this.cat = withRouting(this.cat, fresh);
+  }
+
+  /**
+   * 溜めた書き込みと、行ロックを取って読んだ範囲が、範囲表 routing でも、それを計画したか読んだシャードのものであることを確かめる。
+   * 違えば、競合を投げる (follow の 2 つの条件)。確定も、範囲の移動で断られて、より新しい範囲表がないときに呼ぶ。取引の範囲表は
+   * 新しいのに、書き込みか、行ロックを取って読んだ範囲が、手放したシャードのものとして残っている (接続をまたいで組み立て直した取引は、
+   * いまの範囲表を持つ。範囲表を取り替えた後に届いた応答の範囲もある)。そのシャードの `not owner` を、同じ競合として返す。
+   */
+  private assertInPlace(routing: Routing): void {
     for (const [shard, m] of this.writes) {
       for (const c of m.values()) {
-        if (ownerOf(fresh.routing, c.sk) !== shard) {
-          throw new ConflictError(`rows this transaction wrote moved to another shard in a split (${c.table} ${c.pk} is now on ${ownerOf(fresh.routing, c.sk)}); roll back and run the transaction again`);
+        if (ownerOf(routing, c.sk) !== shard) {
+          throw new ConflictError(`rows this transaction wrote moved to another shard in a split (${c.table} ${c.pk} is now on ${ownerOf(routing, c.sk)}); roll back and run the transaction again`);
         }
       }
     }
     for (const [shard, spans] of this.spans) {
-      const mine = regionsOf(fresh.routing, shard);
+      const mine = regionsOf(routing, shard);
       const kept = (x: Interval) => covered(x, mine);
       for (const sp of spans) {
         if (sp.since === undefined) continue;
-        const moved = isWideSpan(sp) ? (sp.claim ?? []).some((x) => !kept(x)) : sp.kind !== "table" && sp.sk !== undefined && ownerOf(fresh.routing, sp.sk) !== shard;
+        const moved = isWideSpan(sp) ? (sp.claim ?? []).some((x) => !kept(x)) : sp.kind !== "table" && sp.sk !== undefined && ownerOf(routing, sp.sk) !== shard;
         if (moved) throw new ConflictError(`rows this transaction read under a lock moved to another shard in a split (${sp.table}); roll back and run the transaction again`);
       }
     }
-    this.cat = withRouting(this.cat, fresh);
   }
 
   /**
@@ -2049,11 +2059,19 @@ export class Txn extends ReadScope {
           }
         }
       } catch (e) {
-        if (moved(e) && this.adopt(await this.db.freshCatalog())) continue;
+        if (moved(e)) {
+          if (this.adopt(await this.db.freshCatalog())) continue;
+          // より新しい範囲表はない。断ったのは、手放したシャードのものとして残っている書き込みか、行ロックを取って読んだ範囲である。
+          // `not owner` ではなく、範囲表を取り替えるときと同じ競合で断る。
+          this.assertInPlace(this.cat.routing);
+        }
         throw e;
       }
       if (!res.ok) {
-        if (moved(new Error(res.reason)) && this.adopt(await this.db.freshCatalog())) continue;
+        if (moved(new Error(res.reason))) {
+          if (this.adopt(await this.db.freshCatalog())) continue;
+          this.assertInPlace(this.cat.routing);
+        }
         throw commitRefusal(res.reason);
       }
       this.commitTs = res.c;

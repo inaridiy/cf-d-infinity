@@ -35,8 +35,10 @@
 // 形のどれでも 0 になった。前は sim で 406)。文書の約束 (docs/sql-language.md の「取引」) のうち、まだ守らないのは 2 つで、どちらも
 // ここでは許す。分割の前に動いた範囲を読んだ取引の文は、移動の時刻より前の時刻で読もうとして `read too old` で断られ、動いた行を
 // 書いたか行ロックを取って読んだ取引の文は、範囲表を取り替えずに競合で断られる (未解決の問題 37)。COMMIT は、取引が分割の前に
-// 動いた範囲を読むか書くかしていると、`not owner` か `read too old` の競合で断られる (同じく 37。
+// 動いた範囲を読むか書くかしていると、`read too old` か、書いた行が動いたという競合で断られる (同じく 37。
 // test/open/locking-transaction-commit-after-split.test.ts)。COMMIT の競合はもともと許しているので、ここは緩いままである。
+// 2026-11-17 から、COMMIT は、読んだ範囲をいまの持ち主へ送り、`not owner` では失敗しない (前は、seed 1 から 200 で、sim の COMMIT の
+// 69 回が `not owner` だった)。COMMIT の `not owner` は、文と同じく、違いとして報告する。
 // 分割の前の手順だけをほかと比べ、後はモデルとだけ比べる。
 //
 // モデルの状態の列が台本の順序と同じになるように、手順の間で仮想の時刻を進める (GAP_MS)。HLC は物理の ms を上位に持つので、
@@ -792,6 +794,13 @@ export function checkTrace(s: Script, t: Trace, m: Model): Verdict {
       continue;
     }
     // COMMIT と ROLLBACK
+    // COMMIT も、`not owner` では失敗しない。確定は、読んだ範囲をいまの持ち主へ分け直して送り、範囲の移動で断られたら、範囲表を
+    // 取り直してやり直す (src/client/db.ts の Txn.rehome。2026-11-17 から。欠陥のスイッチ noRehome)。表定義が古いという拒否
+    // (`not owner: stale schema`) は、別の規則なので、ここでは見ない。
+    if (step.kind !== "rollback" && got.kind === "error" && /not owner: (?!stale schema)/.test(got.message)) {
+      fail(i, `COMMIT failed with ${show(got)}; the COMMIT of a transaction across a split fails only with a conflict`);
+      break;
+    }
     if (step.kind === "rollback" || (got.kind === "error" && got.cls === "busy")) {
       if (step.kind === "rollback" && got.kind !== "rows") fail(i, `ROLLBACK failed: ${show(got)}`);
       worlds = null;

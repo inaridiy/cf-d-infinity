@@ -13,6 +13,7 @@
 import { describe, expect, it } from "vitest";
 import { split } from "../src/autoscaler";
 import { Db, rehomeSpans, routingStats, type ClientFaults } from "../src/client/db";
+import { handlePipeline, type PipelineReq } from "../src/client/hrana";
 import { rowSpan, tableSpan } from "../src/client/spans";
 import { keyString } from "../src/keys";
 import { applyMove, initialRouting, REGION_TOKENS, regionsOf, SUBSLOTS, tokenOf, type Interval } from "../src/routing";
@@ -148,6 +149,40 @@ describe("the COMMIT of a transaction that read a range before it moved", () => 
       });
     }
   }
+});
+
+describe("the COMMIT of a transaction that read a row under a lock before the row's range moved", () => {
+  // 行ロックを取って読んだ範囲は、分け直さない (rehomeSpans)。Hrana の baton の取引は、要求ごとに、いまの範囲表で組み立て直すので、
+  // 取引の範囲表は新しいのに、行ロックを取って読んだ範囲が、手放したシャードのものとして残る。確定は、そのシャードに `not owner` で
+  // 断られ、より新しい範囲表はない。取引は、範囲表を取り替えるところ (Txn.follow) が断るのと同じ競合で終わる。
+  const scenario = async (faults: ClientFaults) => {
+    const c = await seeded();
+    let baton: string | null = null;
+    const one = async (sql: string): Promise<string> => {
+      const req = { baton, requests: [{ type: "execute", stmt: { sql } }] } as unknown as PipelineReq;
+      const res = (await handlePipeline(req, async (token) => new Db(c, { token, faults }))) as unknown as { baton: string | null; results: { type: string; error?: { message: string } }[] };
+      baton = res.baton;
+      const r = res.results[0]!;
+      return r.type === "ok" ? "ok" : r.error!.message;
+    };
+    expect(await one("BEGIN IMMEDIATE")).toBe("ok");
+    expect(await one(`SELECT v FROM t WHERE id = ${moving[0]!}`)).toBe("ok");
+    await splitHalf(c);
+    expect(await one(`UPDATE t SET v = v + 100 WHERE id = ${stay[0]!}`)).toBe("ok");
+    const commit = await one("COMMIT");
+    const after = (await new Db(c).query("SELECT v FROM t WHERE id = ?", [BigInt(stay[0]!)])).rows[0]!.v;
+    return { commit, written: after === stay[0]! + 100 };
+  };
+  it("is refused as the conflict that names the cause, not with not owner", async () => {
+    const r = await scenario({});
+    expect(r.commit).toMatch(/^conflict: rows this transaction read under a lock moved to another shard in a split \(t\)/);
+    expect(r.written).toBe(false);
+  });
+  it("noRehome: the shard that read refuses with not owner", async () => {
+    const r = await scenario({ noRehome: true });
+    expect(r.commit).toMatch(/not owner: s1/);
+    expect(r.written).toBe(false);
+  });
 });
 
 describe("M23i notOwnerTest: a DROP of a table the transaction read, after the range it read moved", () => {

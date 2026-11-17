@@ -11,11 +11,13 @@
 //   - 書き込みがあったなら、DROP は通らない (通ると、写した後の書き込みが失われる)。DROP が断られたら、取引を戻し、古い表に、書き込みが
 //     全部残る。断るのは、競合か、範囲の移動による拒否である。
 //   - DROP が通ったなら、作り直した表は、写した時点の古い表の行と同じである。
-//   - 書き込みがなければ、DROP は通る (規則 4。分割がなければ通る)。foundation-4 (517b674) のコードは、写した区切りの確定の検証を、
-//     読んだときのシャード (分割の親) へ送り、親は手放した区間を確かめないので、DROP が `not owner` か `conflict: not owner` で失敗する
-//     (未解決の問題 37。test/open/rebuild-across-split.test.ts)。DROP の前の確かめも、読んだときのシャードへ送る (M23i の
-//     m23i_red_no_rehome。docs/design-refresh-across-move.md の仮の名前は guardToReader)。既定の実行では、この断りを数えて許す
-//     (refusedWithoutWrites)。OPEN=1 では許さない。
+//   - 書き込みがなければ、DROP は通る (規則 4。分割がなければ通る)。foundation-4 (517b674) のコードは、写した区切りの確定の検証と、
+//     DROP の前の確かめを、読んだときのシャード (分割の親) へ送り、親は手放した区間を確かめないので、DROP が `not owner` か
+//     `conflict: not owner` で失敗した (M23i の m23i_red_no_rehome)。2026-11-17 から、どちらも、読んだ範囲をいまの持ち主へ分け直して送る
+//     (src/client/db.ts の rehomeSpans。欠陥のスイッチ noRehome)。DROP は、`not owner` では失敗しない。まだ通らないのは、写した行
+//     (新しい表への書き込み) が分割で動いたとき (書いた行が動いた、という競合) と、新しい持ち主が、受け持ち始めた時刻より前からの
+//     確かめを断るとき (`read too old`) である (未解決の問題 37。test/open/rebuild-across-split.test.ts)。既定の実行では、この断りを
+//     数えて許す (refusedWithoutWrites)。OPEN=1 では許さない。
 import { split } from "../src/autoscaler";
 import { Db } from "../src/client/db";
 import { keyString } from "../src/keys";
@@ -140,8 +142,8 @@ export async function rebuildAcrossSplit(seed: number, o: { faults?: Faults; str
   const wrong: string[] = [];
   const wrote = writes.before + writes.after > 0;
   if (wrote && drop === "ok") wrong.push(`DROP passed although another connection wrote the table after the copy read it (${writes.before} before the split, ${writes.after} after)`);
-  // 断るのは、競合か、範囲の移動による拒否である (foundation-4 では、DROP の前の確定が `not owner` で断られることがある。未解決の問題 37)。
-  if (drop !== "ok" && !/^refused: (conflict|not owner|read too old|migrating)/.test(drop)) wrong.push(`DROP failed with ${drop}, not with a refusal`);
+  // 断るのは、競合である。`not owner` では断られない (確定と、DROP の前の確かめは、読んだ範囲をいまの持ち主へ送る)。
+  if (drop !== "ok" && !/^refused: (conflict|read too old|migrating)/.test(drop)) wrong.push(`DROP failed with ${drop}, not with a conflict`);
   const refusedWithoutWrites = !wrote && drop !== "ok";
   if (refusedWithoutWrites && o.strict) wrong.push(`DROP was refused although nobody wrote the table after the copy read it (${drop.slice(0, 120)})`);
   // 表の中身。DROP が通れば、作り直した表は写した行と同じで、断られれば、古い表に書き込みが全部残る。
