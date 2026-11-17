@@ -374,7 +374,8 @@ const tokensIn = (xs: readonly Interval[]): number => xs.reduce((n, x) => n + (x
  *     行ロックを運ぶ規則 (不変条件 F) が入るまで、動いた範囲は、読んだシャードが `not owner` で断る。範囲表を取り替えるところ
  *     (Txn.follow) も、そういう範囲が動いていれば、競合で断る。
  * 新しい持ち主は、読んだ時刻が自分の受け持ち始めた時刻より前なら、確かめを `read too old` で断る (kernel.ts の assertOwned。
- * test/rehomed-checks.test.ts)。行ロックなしで読んだ範囲の窓は、取引の T から始まるので、T での所有の確かめが、窓の全体を守る。
+ * test/check-below-arrival.test.ts)。行ロックなしで読んだ範囲の窓は、取引の T から始まり、その答えは T の答えである (T と違う時刻の
+ * 答えは、Txn.call が読み直す。T は確かめでだけ進む)。だから、T での所有の確かめが、窓の全体を守る。
  * 前の持ち主に尋ねて窓を埋める規則 (不変条件 B と D) が入るまで、動いた範囲の確かめは、閉じる側に倒れる。
  * 何も動いていなければ、recorded をそのまま返す (要求の中身も、送る順も変えない)。moved は、持ち主が変わった範囲の数、sources は、
  * 持ち主ごとの、範囲を読んだシャードである (読んだシャードごとに持つ view の名前を、範囲と一緒に運ぶのに使う)。
@@ -802,11 +803,13 @@ class ReadScope {
    * 複数シャードの読み取りの T を決める。対象シャードの時計の最大値を取る。
    * commit の時刻はそのシャードの時計以下なので、読み取りの開始前に確定した書き込みは必ず見える。
    * 接続ごとに切れるクライアントでも、別セッションの書き込みが見えないことが起きない。
+   * 時計を尋ねている間に、同じ取引の並んだ別の文が T を決めていたら、その T を使う。上書きすると、その文の答えは古い時刻の答えになり、
+   * 間の変更を誰も確かめていない (取引の T は、確かめでだけ進む。Txn.advance。test/concurrent-first-statements-read-time.test.ts)。
    */
   protected async pickT(shards: string[]): Promise<void> {
     if (this.T !== undefined || shards.length < 2) return;
     const clocks = await Promise.all(shards.map((id) => this.db.shardOf(id).now({})));
-    this.T = Math.max(this.db.token, ...clocks);
+    this.T ??= Math.max(this.db.token, ...clocks);
   }
 
   /**
@@ -1098,7 +1101,11 @@ export class Txn extends ReadScope {
       // そのまま使うと、1 つの文の中で別々の時点の行が混ざる。いまの T で読み直す。失敗した文の「読み」も同じである。
       // T を進めた後に残してよい答えは、確かめが窓で変わっていないことを見たもの (確かめの前に範囲を記録した答え) だけである
       // (M19 の m19_red_mixed_t、M23f の readAtT。欠陥のスイッチ keepStaleAnswer は、読み直さない)。
-      const stale = !this.db.faults.keepStaleAnswer && at.T !== undefined && this.T !== undefined && at.T < this.T;
+      // 時点を付けずに送った要求 (取引の最初の読み) は、シャードが選んだ時刻で答える。並んだ別の文が先に T を決めていたら、この答えは
+      // T の答えではないので、同じく読み直す。行ロックなしで読んだ答えは、どれも取引の T の答えである。確定の検証と、読んだ範囲を
+      // いまの持ち主へ分け直す規則 (rehomeSpans) は、それに頼る。
+      const readAt = at.T ?? res?.T;
+      const stale = !this.db.faults.keepStaleAnswer && readAt !== undefined && this.T !== undefined && readAt !== this.T;
       if (failure === undefined) {
         if (!stale) return res!;
         if (attempt >= 20) throw new ConflictError("the read timestamp kept moving while this statement was reading");

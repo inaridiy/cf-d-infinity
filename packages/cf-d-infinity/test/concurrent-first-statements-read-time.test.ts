@@ -1,26 +1,25 @@
-// 未解決: 取引の最初の 2 つの文を並べて流すと、取引の読み取り時刻 T が、どの確かめも通らずに、片方の文の読んだ時刻より後になる。
-// 取引は、古い値を読んだまま、確定する (直列化可能でない。AGENTS.md の規則 5)。範囲の移動は要らない。
+// 取引の最初の 2 つの文を並べて流しても、取引の読み取り時刻 T は、確かめなしには動かず、行ロックなしで読んだ答えは、どれも T の答えである
+// (計画書の不変条件 1。docs/design-refresh-across-move.md の「3 回目の実装の規則」の不変条件 A の 4 つ目の規則、M19 の SAME_T)。
 //
 // 取引の T は、最初の読みが決める。T を後へ進めてよいのは、それまでの読みが変わっていないことを確かめたときだけである (Txn.advance)。
 // 確定の検証は、行ロックなしで読んだ範囲を、取引の T から確かめる。読んだ時刻が T より前の答えがあると、その間の書き込みを見落とす。
-// いまのコード (foundation-4 の b33d1e9) には、確かめなしに T と読んだ時刻が食い違う道が 2 つある。どちらも、T がまだ決まっていない間に、
-// 2 つの文が並ぶ形である。
+// 2026-11-17 までのコード (foundation-4 の b33d1e9 で落ちる) には、確かめなしに T と読んだ時刻が食い違う道が 2 つあった。どちらも、
+// T がまだ決まっていない間に、2 つの文が並ぶ形で、範囲の移動は要らない。取引は、古い値を読んだまま、確定した (AGENTS.md の規則 5)。
 //   1 つ目 (pickT): 複数のシャードを読む文は、送る前に、対象のシャードの時計を尋ねて T を決める (ReadScope.pickT)。尋ねている間に、
-//     並んだ別の文が T を決めて読んでいても、時計の答えで T を上書きする。
+//     並んだ別の文が T を決めて読んでいても、時計の答えで T を上書きした。いまは、決まっている T を使う。
 //   2 つ目 (最初の読みが 2 つ): 時点を付けずに送った読みは、シャードが選んだ時刻で答える。2 つの文がそれぞれ別のシャードへ送ると、
-//     読んだ時刻が 2 つでき、T は、先に届いた答えの時刻になる。後から届いた答えは、T と違う時刻の答えのまま使われる
-//     (Txn.conflicting の「並べて出さない」が避けているのと同じ形を、利用者の文が作る)。
+//     読んだ時刻が 2 つでき、T は、先に届いた答えの時刻になる。後から届いた答えは、T と違う時刻の答えのまま使われた
+//     (Txn.conflicting の「並べて出さない」が避けているのと同じ形を、利用者の文が作る)。いまは、T と違う時刻の答えを、T で読み直す
+//     (Txn.call の stale)。
 // 1 つの取引の文を並べて流す形は、Service Binding の取引 (src/entrypoint.ts の RemoteTx) で起きる。
-// 不変条件: 1 つの取引の、行ロックなしで読んだ答えは、どれも取引の T の答えである。T は、確かめ (Txn.advance) でだけ進む
-// (計画書の不変条件 1。docs/design-refresh-across-move.md の「3 回目の実装の規則」の不変条件 A の 4 つ目の規則、M19 の SAME_T)。
-// 持ち主は、Worker の文の実行 (ReadScope.pickT、Txn.call)。この規則は、読んだ範囲をいまの持ち主へ分け直す規則の前提でもある
-// (新しい持ち主は、所有を取引の T で確かめる。test/check-below-arrival.test.ts)。
+// この規則は、読んだ範囲をいまの持ち主へ分け直す規則 (src/client/db.ts の rehomeSpans) の前提でもある。新しい持ち主は、所有を取引の T で
+// 確かめるので (test/check-below-arrival.test.ts)、T より前に読んだ答えの範囲を、自分の記録だけで通してしまう。
 import { describe, expect, it } from "vitest";
-import { Db } from "../../src/client/db";
-import { keyString } from "../../src/keys";
-import { REGION_TOKENS, SUBSLOTS, tokenOf } from "../../src/routing";
-import type { ExecReq } from "../../src/types";
-import { SimCluster, type Rpc } from "../sim";
+import { Db } from "../src/client/db";
+import { keyString } from "../src/keys";
+import { REGION_TOKENS, SUBSLOTS, tokenOf } from "../src/routing";
+import type { ExecReq } from "../src/types";
+import { SimCluster, type Rpc } from "./sim";
 
 const ROWS = 40;
 const key = (id: number) => keyString([BigInt(id)]);
@@ -85,6 +84,36 @@ describe("the read time of a transaction whose first two statements run concurre
     // 取引の 2 つの読みは、同じ時刻の答えである (和は、r を書き換える前の和か、書き換えた後の和で、後なら r も後の値で読み直している)。
     expect({ seen, sum, moved: tx.T! > Ta }).toEqual({ seen: r, sum: total, moved: false });
     expect(commit).toMatch(/^conflict/);
+  });
+
+  it("is not moved past the arrival of a range the transaction read before the range moved (pickT, with a move)", async () => {
+    // 上と同じ順序で、行 r を書き換えた後に、r の範囲 (s0 の上の半分) を s2 へ動かす。時計の答えは、s2 の到着より後である。
+    // T を時計の答えで上書きすると、確定は、r の範囲を s2 へ分け直し、s2 は、T が自分の到着以降なので、自分の記録だけで
+    // 「変わっていない」と答える。s0 での書き換えを誰も見ず、取引は、古い値を読んだまま確定する (読んだシャードへ送っていた間は、
+    // s0 が `not owner` で断って、隠れていた)。T が動かなければ、s2 は、到着より前の T の確かめを断る。
+    const c = await seeded();
+    const QUARTER = Math.floor(REGION_TOKENS / 4 / SUBSLOTS) * SUBSLOTS;
+    const r = ids.find((id) => token(id) >= QUARTER && token(id) < HALF)!;
+    const other = onS1[0]!;
+    const tx = await new Db(c, { retries: 0 }).begin();
+    const clocks = hold(c, "gate", (m) => m.from === "client" && m.method === "now");
+    const summed = outcome(tx.query("SELECT sum(v) AS s FROM t"));
+    await until(c, "the first statement asked both shards for their clocks", () => clocks.held === 2);
+    const seen = (await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(r)])).rows[0]!.v as number;
+    const Ta = tx.T!;
+    await new Db(c).query("UPDATE t SET v = v + 100 WHERE id = ?", [BigInt(r)]);
+    await c.moveAt("s0", "s2", { start: QUARTER, end: HALF }, ["s0", "s2"]);
+    for (let i = 0; i < 400 && (await c.moves()).length > 0; i++) await c.sleep(50);
+    expect(await c.moves()).toEqual([]);
+    c.time += 10;
+    clocks.release();
+    // 全表の和は、s2 が、到着より前の T の読みを断るので、失敗する。
+    expect(await summed).toMatch(/^read too old: moved at/);
+    await tx.query("UPDATE t SET v = ? WHERE id = ?", [BigInt(seen), BigInt(other)]);
+    const commit = await outcome(tx.commit());
+    expect({ seen, moved: tx.T! > Ta }).toEqual({ seen: r, moved: false });
+    expect(commit).toMatch(/^conflict: read too old: moved at/);
+    expect((await new Db(c).query("SELECT v FROM t WHERE id = ?", [BigInt(other)])).rows).toEqual([{ v: other }]);
   });
 
   it("is the read time of every answer: an answer read at another time is read again", async () => {
