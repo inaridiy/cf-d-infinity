@@ -291,3 +291,38 @@ describe("M23f restartTest: the check that advances T swaps the range table and 
     expect(r).toMatchObject({ advanced: false, rehomed: 0 });
   });
 });
+
+describe("a span recorded while the re-split check that advances T is in flight", () => {
+  // 1. 取引が、後で動く区間の行を読む。T = T0。別の接続が、s0 に残る行を書き換える。
+  // 2. 取引の全表の読みを s0 へ送る。s0 は `moved at` と答え、取引は T を進める確かめを送る。確かめは、試験が止めておく。
+  // 3. その間に、s0 の上の半分が s1 へ移る。確かめを通すと、s0 は断り、取引は範囲表を取り直して、分け直した確かめを s1 へ送る。
+  //    その確かめも、試験が止めておく。
+  // 4. 分け直した確かめを待つ間に、同じ取引の別の文が、s0 に残る行を書く (悲観の取引。行ロックを取り、読んだ範囲を F から記録する。
+  //    古い T の答えの読み直しを通らない)。
+  // 5. 確かめを通す。確かめが通り、取引は範囲表を取り替える。4 で記録した範囲は、取引の記録に残っていなければならない。確かめに
+  //    送った範囲 (4 より前のもの) で記録を置き換えると、4 の範囲が、確定の検証から漏れる。
+  it("stays in the transaction's record after the check passes and the range table is swapped", async () => {
+    const c = await seeded(1, { faults: { servePastMove: true } });
+    const stay = inRange({ start: 0, end: HALF });
+    const moving = inRange({ start: HALF, end: REGION_TOKENS });
+    const tx = await new Db(c, { retries: 0 }).begin();
+    tx.pessimistic = true;
+    await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(moving[0]!)]);
+    const T0 = tx.T!;
+    await new Db(c).query("UPDATE t SET v = v + 100 WHERE id = ?", [BigInt(stay[0]!)]);
+    const first = holdFirst(c, "gate", (m) => m.from === "client" && m.to === "s0" && m.method === "refresh");
+    const second = holdFirst(c, "gate", (m) => m.from === "client" && m.to === "s1" && m.method === "refresh");
+    const counted = outcome(tx.query("SELECT count(*) AS n FROM t").then((x) => x.rows[0]));
+    await until(c, "the transaction sent a refresh to s0", () => first.holding);
+    await move(c, "s0", "s1", { start: HALF, end: REGION_TOKENS });
+    first.release();
+    await until(c, "the transaction sent the re-split refresh to s1", () => second.holding);
+    await tx.query("UPDATE t SET v = v + 1 WHERE id = ?", [BigInt(stay[2]!)]);
+    second.release();
+    expect(await counted).toEqual({ n: ROWS });
+    expect(tx.T!).toBeGreaterThan(T0);
+    const recorded = tx.dump().spans.flatMap(([, list]) => list);
+    expect(recorded.filter((s) => s.kind === "pk" && s.pk === key(stay[2]!) && s.since !== undefined).length).toBeGreaterThan(0);
+    await tx.unlockAll();
+  });
+});

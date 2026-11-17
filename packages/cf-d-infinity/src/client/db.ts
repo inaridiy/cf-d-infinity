@@ -1185,9 +1185,8 @@ export class Txn extends ReadScope {
       this.db.shardOf(shard).refresh({ txn: this.id, spans: list, from, to, deps: depsOf(this.cat, this.db.faults, list, { views: [...(views.get(shard) ?? [])] }) }),
     ));
     let res = await ask(this.spans, this.views);
-    // 取り直した範囲表と、それで分け直した範囲。確かめが通ったら、取引のものにする。
+    // 取り直した範囲表。それで分け直した確かめが通ったら、取引のものにする。
     let fresh: Catalog | null = null;
-    let homed: ReturnType<Txn["homed"]> | null = null;
     for (let swaps = 0; !res.every((r) => r.ok); swaps++) {
       const routeOnly = res.every((r) => r.ok || isRouteRefusal(new Error(r.reason ?? "")));
       if (!routeOnly || this.db.faults.noRehome || swaps >= REROUTES) return false;
@@ -1202,12 +1201,20 @@ export class Txn extends ReadScope {
       } catch {
         return false;
       }
-      homed = this.homed(fresh.routing);
+      const homed = this.homed(fresh.routing);
       res = await ask(homed.spans, homed.views);
     }
-    if (fresh && homed) {
-      this.follow(fresh);
-      this.keep(homed);
+    if (fresh) {
+      // 分け直した確かめが通った。取り直した範囲表を取引のものにし、読んだ範囲を、その持ち主のものとして記録し直す。記録は、いまの
+      // ものから作り直す。確かめを待つ間に届いた応答の範囲 (確かめには送っていない) を、落とさないためである
+      // (test/statement-snapshot.test.ts の最後の節)。待つ間に、溜めた書き込みか、行ロックを取って読んだ範囲が増えて、取り替えられなく
+      // なっていたら (follow の競合)、T を進めない。
+      try {
+        this.follow(fresh);
+      } catch {
+        return false;
+      }
+      this.rehome();
     }
     this.T = Math.max(from, to);
     return true;
