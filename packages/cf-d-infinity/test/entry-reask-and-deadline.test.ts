@@ -349,6 +349,42 @@ async function innerScenario(clientFaults?: ClientFaults) {
   return { r: await p, ms: by === null ? null : by - t0, delayed };
 }
 
+// 生成器 16 が見つけた形 (2026-11-18)。全部の行を書く autocommit の文の、最初の計画のまま送る中の文 (Db.dispatch の tx.execute) が、
+// 受け取り中の s2 に期限まで待たされ、期限の断り (migrating) を受ける。断りは Txn.statement のやり直しを通らずに Db.transaction へ届く。
+// 2026-11-18 までは、競合として数えてやり直し (m23p_auto2_red_counted の COUNTED。欠陥のスイッチ rerouteCount)、やり直した取引の中の文が、
+// 外の文の期限ではなく自分の期限を持った (SHARED。innerCommitOwnDeadline)。2 つが揃うと、文は、競合のやり直しの回数 (12) だけ、5 秒ずつ
+// 掛かる。
+async function executeScenario(clientFaults?: ClientFaults) {
+  const s = await seeded({ clientFaults });
+  const recv = await receiving(s.c, s.whole);
+  const t0 = s.c.time;
+  const p = outcome(new Db(s.c).query("UPDATE t SET v = v + 1000 WHERE v >= ?", [0n]));
+  const at = settled(s.c, p);
+  await s.c.sleep(STATEMENT_DEADLINE_MS + 200);
+  const by = at();
+  await recv.release();
+  return { r: await p, ms: by === null ? null : by - t0 };
+}
+
+describe("the first plan of an autocommit statement that writes several shards, refused at a receiving shard (M23p, KIND 4, COUNTED and SHARED)", () => {
+  it("is not counted as a conflict, shares the statement's deadline, and fails with SQLITE_BUSY at it", async () => {
+    const { r, ms } = await executeScenario();
+    expect(ms).not.toBeNull();
+    expect(ms!).toBeLessThan(STATEMENT_DEADLINE_MS + 100);
+    expect(r).toEqual({ err: expect.stringMatching(BUSY) });
+  });
+  // 数え切る前に受け取りが終わるので、文は答えるが、期限の後もやり直しを決め続ける (m23p_auto2_red_counted の形。モデルでは、数え切って
+  // `migrating` が利用者に返る。ここでは、retriesInDeadline が破れる)。
+  it("put back rerouteCount: the move refusals are retried as counted conflicts past the deadline (m23p_auto2_red_counted)", async () => {
+    const { ms } = await executeScenario({ rerouteCount: true });
+    expect(ms).toBeNull();
+  });
+  it("put back rerouteCount with innerCommitOwnDeadline (the code until 2026-11-18): each retried attempt takes a fresh deadline, and the statement outlasts its own", async () => {
+    const { ms } = await executeScenario({ rerouteCount: true, innerCommitOwnDeadline: true });
+    expect(ms).toBeNull();
+  });
+});
+
 describe("the inner COMMIT of an autocommit statement that writes several shards (M23p, KIND 4, SHARED)", () => {
   it("shares the outer statement's deadline, and the statement fails with SQLITE_BUSY at it", async () => {
     const { r, ms, delayed } = await innerScenario();

@@ -326,7 +326,8 @@ describe("generator 11: transaction statements while the ranges they read keep m
 //     出して戻し、戻る移動の受け取り中に、尋ねの答えを届ける。判定は、`group not arrived` と、尋ね直しの上限を超えた競合が利用者に返らないこと、
 //     尋ね直しの上限を超えたと答えるシャードがないこと (1 つの尋ねの間に、範囲は 2 回しか動かない。尋ね直しの数は、移動の数で抑えられる)、
 //     `not owner` と `migrating` が利用者に返らないことと、履歴の検査である。DROP の前の確かめ (unchanged) の形は、この生成器では作れない。
-//     Meta は、表定義の遷移が開いている間、移動を始めない (test/ddl-concurrent.test.ts の「generator 14」が数える)。
+//     Meta は、表定義の遷移が開いている間、移動を始めない (test/entry-reask-and-deadline.test.ts の DROP の前の確かめの節の最後の試験)。その形は、
+//     同じ節が、シャードの入口を直に呼んで再生する。
 // 15. 1 つの要求の間に、範囲を何度も出して戻す (AskChaos の storm)。1 つの要求の尋ねを、合わせて 10 回止め、止めるたびに範囲を出して戻す
 //     (尋ね直しの上限 REASKS は 8)。判定は、尋ね直しの上限を超えた競合が利用者に返らないこと、文の期限の SQLITE_BUSY が 5 秒より前に返らないこと、
 //     文が、期限と網の遅れの合計 (history.ts の LATE_SLACK_MS) より長く掛からないことと、履歴の検査である。
