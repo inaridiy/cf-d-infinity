@@ -1084,93 +1084,97 @@ witness $f m23h_green witnessNarrowClaim                # 親が、まだ適用�
 for m in m23h_green m23h_green2 m23h_red_ignore_claim m23h_red_partial m23h_red_newest_floor m23h_red_oldest_floor m23h_red_no_wait; do tests $f $m; done
 
 echo "== M23p deadline and re-ask (文の期限と受け取り中の子の待ち、確定と autocommit の期限、確定のやり直しの ID と baton の再送、入口の尋ね直し。実装より先に書いたモデル)"
-f=m23p_deadline_reask.qnt
+fe=m23p_enter_reask.qnt; fw=m23p_wait_deadline.qnt; fc=m23p_commit_resend.qnt   # 起動はファイルの全部のモジュールを読むので、中心ごとに分けた
 # 問い 6 の安全性 (M23g の写し)。入口が、戻る移動のまだ届いていないグループに当たる
-green   $f m23p_enter_green_read m23gSafe               # 尋ねた後の要求は、届いていないグループに当たったら、到着の待ちから尋ね直す。P → C → P → C
-green   $f m23p_enter_green_validate_d m23gSafe         # 同上、確定の検証、P → C → D → C (C → D → C の受け取り中)
-live    $f m23p_enter_live xEnds                        # 活性: 尋ね直しは終わり、X はいつか終わる
-red     $f m23p_enter_today_read placementIndependent   # いまのコード: group not arrived の競合。誰も書いていない行の読みが失敗する
-red     $f m23p_enter_red_reask_at_once boundedReasks   # 到着を待たずに尋ね直す: 戻る移動の受け取りの間、尋ね直しが続く
-witness $f m23p_enter_green_read witnessNotArrivedDone  # 届いていないグループに当たって尋ね直し、読みに答える
+green   $fe m23p_enter_green_read m23gSafe               # 尋ねた後の要求は、届いていないグループに当たったら、到着の待ちから尋ね直す。P → C → P → C
+green   $fe m23p_enter_green_validate_d m23gSafe         # 同上、確定の検証、P → C → D → C (C → D → C の受け取り中)
+live    $fe m23p_enter_live xEnds                        # 活性: 尋ね直しは終わり、X はいつか終わる
+red     $fe m23p_enter_today_read placementIndependent   # いまのコード: group not arrived の競合。誰も書いていない行の読みが失敗する
+red     $fe m23p_enter_red_reask_at_once boundedReasks   # 到着を待たずに尋ね直す: 戻る移動の受け取りの間、尋ね直しが続く
+witness $fe m23p_enter_green_read witnessNotArrivedDone  # 届いていないグループに当たって尋ね直し、読みに答える
 # 問い 2 (a): 期限で待ちを切らない形 (実装)。MOVE_WAITS が待ちの回数を抑え、文は終わる。ただし 1 回の待ちが期限を越える
-green   $f m23p_wait_impl waitSafe                      # 実装の形。移動では失敗せず、SQLITE_BUSY は期限の後に、移動があったときだけ
-live    $f m23p_wait_impl_delay stmtEnds                # 網が要求を遅らせ、範囲が子を出て戻っても、MOVE_WAITS 回で終わる
-live_red $f m23p_wait_red_no_bound stmtEnds             # 待つ回数に上限がない: 遅れた要求が、戻ってくる子に待たされ続ける
-witness $f m23p_wait_impl witnessDoneLate               # 1 回の待ちが期限の刻みを越え、その後に答える (5 秒より長く掛かる)
+green   $fw m23p_wait_impl waitSafe                      # 実装の形。移動では失敗せず、SQLITE_BUSY は期限の後に、移動があったときだけ
+live    $fw m23p_wait_impl_delay stmtEnds                # 網が要求を遅らせ、範囲が子を出て戻っても、MOVE_WAITS 回で終わる
+live_red $fw m23p_wait_red_no_bound stmtEnds             # 待つ回数に上限がない: 遅れた要求が、戻ってくる子に待たされ続ける
+witness $fw m23p_wait_impl witnessDoneLate               # 1 回の待ちが期限の刻みを越え、その後に答える (5 秒より長く掛かる)
 # 問い 2 (b): 期限で待ちを切る形。Worker が切ると、捨てた要求が残る。シャードが期限で待ちを切れば、捨てる要求がない
-green   $f m23p_wait_shard waitSafeTimely               # シャードの期限。待つ回数に上限がなくても、期限の刻みのうちに終わる
-red     $f m23p_lock_worker_cut noOrphanLock            # Worker が切る (送る前に unlock の宛先に数えても): 捨てた要求が、unlock の後にロックを取る
-red     $f m23p_lock_red_late busyNoEffect              # Worker が、捨てた要求の遅れた答えを使う: SQLITE_BUSY の文の書き込みが溜まる
-green   $f m23p_lock_shard waitSafeTimely               # シャードの期限で、悲観の書き込み
+green   $fw m23p_wait_shard waitSafeTimely               # シャードの期限。待つ回数に上限がなくても、期限の刻みのうちに終わる
+witness $fw m23p_wait_shard witnessShardCut              # シャードの期限が、受け取り中の子の待ちを終えて断る
+red     $fw m23p_lock_worker_cut noOrphanLock            # Worker が切る (送る前に unlock の宛先に数えても): 捨てた要求が、unlock の後にロックを取る
+red     $fw m23p_lock_red_late busyNoEffect              # Worker が、捨てた要求の遅れた答えを使う: SQLITE_BUSY の文の書き込みが溜まる
+green   $fw m23p_lock_shard waitSafeTimely               # シャードの期限で、悲観の書き込み
+witness $fw m23p_lock_shard witnessShardCut
 # 問い 4: autocommit の文の期限
-red     $f m23p_auto_red_cut busyNoEffect               # Worker が切る: SQLITE_BUSY と答えた 1 シャードの書き込みが、後で適用される
-green   $f m23p_auto2_impl waitSafe                     # 複数のシャードに書く文。中の文と確定が、外の文の期限を分け合い、移動の断りは競合に数えない
-red     $f m23p_auto2_red_fresh_deadline retriesInDeadline   # 中の確定が自分の期限を持つ: 外の文の期限の後に、やり直しを決める
-red     $f m23p_auto2_red_counted noRouteFailure        # 移動の断りを、競合のやり直しの回数に数える (2c2d423 より前)
+red     $fw m23p_auto_red_cut busyNoEffect               # Worker が切る: SQLITE_BUSY と答えた 1 シャードの書き込みが、後で適用される
+green   $fw m23p_auto2_impl waitSafe                     # 複数のシャードに書く文。中の文と確定が、外の文の期限を分け合い、移動の断りは競合に数えない
+red     $fw m23p_auto2_red_fresh_deadline retriesInDeadline   # 中の確定が自分の期限を持つ: 外の文の期限の後に、やり直しを決める
+red     $fw m23p_auto2_red_counted noRouteFailure        # 移動の断りを、競合のやり直しの回数に数える (2c2d423 より前)
 # 問い 3: COMMIT の期限
-green   $f m23p_commit_impl waitSafe                    # 実装の形 (不変条件 B の後)。OWN_ABORTED と NEW_ID を入れた後
-live    $f m23p_commit_impl stmtEnds                    # 中止の abort と、やり直しの prepare が P で競っても、COMMIT は終わる
-green   $f m23p_commit_pre_b waitSafe                   # 問いの前提 (不変条件 B の前): 移動の全体のあいだ migrating で断る
-red     $f m23p_commit_red_own noRouteFailure           # OWN_ABORTED がない: intent on の競合
-red     $f m23p_commit_red_same_id noRouteFailure       # NEW_ID がない: migrating の後のやり直しに、anchor が記録した中止を答える
-red     $f m23p_commit_red_cut busyNoEffect             # Worker が COMMIT の待ちを切る: SQLITE_BUSY と答えた取引が、後で確定する
+green   $fw m23p_commit_impl waitSafe                    # 実装の形 (不変条件 B の後)。OWN_ABORTED と NEW_ID を入れた後
+live    $fw m23p_commit_impl stmtEnds                    # 中止の abort と、やり直しの prepare が P で競っても、COMMIT は終わる
+green   $fw m23p_commit_pre_b waitSafe                   # 問いの前提 (不変条件 B の前): 移動の全体のあいだ migrating で断る
+red     $fw m23p_commit_red_own noRouteFailure           # OWN_ABORTED がない: intent on の競合
+red     $fw m23p_commit_red_same_id noRouteFailure       # NEW_ID がない: migrating の後のやり直しに、anchor が記録した中止を答える
+red     $fw m23p_commit_red_cut busyNoEffect             # Worker が COMMIT の待ちを切る: SQLITE_BUSY と答えた取引が、後で確定する
 # 問い 6 の上限: シャードの中の尋ね直し
-green   $f m23p_reask_bounded waitSafe                  # REASKS を超えたら migrating で答える (Worker が期限のうちにやり直す)
-live    $f m23p_reask_bounded stmtEnds
-live_red $f m23p_reask_red_unbounded stmtEnds           # 上限がなく、期限も見ない: 範囲が出て行って戻り続けると、尋ね直しが終わらない
-red     $f m23p_reask_red_conflict noRouteFailure       # いまの REASKS の競合: 移動が続くと、利用者に競合が返る
-red     $f m23p_reask_red_anchor noRouteFailure         # anchor の Reask (driveStep) は到着を待たない: 移動 3 回で REASKS を使い切る
-green   $f m23p_reask_three_moves waitSafe              # 同じ 3 回の移動で、到着の待ちから尋ね直す形は、REASKS を使い切らない
+green   $fw m23p_reask_bounded waitSafe                  # REASKS を超えたら migrating で答える (Worker が期限のうちにやり直す)
+live    $fw m23p_reask_bounded stmtEnds
+live_red $fw m23p_reask_red_unbounded stmtEnds           # 上限がなく、期限も見ない: 範囲が出て行って戻り続けると、尋ね直しが終わらない
+red     $fw m23p_reask_red_conflict noRouteFailure       # いまの REASKS の競合: 移動が続くと、利用者に競合が返る
+red     $fw m23p_reask_red_anchor noRouteFailure         # anchor の Reask (driveStep) は到着を待たない: 移動 3 回で REASKS を使い切る
+green   $fw m23p_reask_three_moves waitSafe              # 同じ 3 回の移動で、到着の待ちから尋ね直す形は、REASKS を使い切らない
 # 問い 1: 確定のやり直しの ID と、baton の再送 (M17 の続き)
-green   $f m23p_id_alone idGreenSeq                     # 送り直しなし。いまの規則 (NEW_ID、中止と答えられた ID を載せて消す OWN_ABORTED)
-green   $f m23p_id_today idSafe                         # 送り直しが並んで走っても、2 つの試みが確定することはない (writeOnce)
-red     $f m23p_id_today_seq noWrongRefusal             # いまの形: 答えの後の送り直しは試みを 0 から数え直し、確定した続きに失敗を答える
-red     $f m23p_id_red_own_prefix writeOnce             # 取引の ID が同じ intent を数えない: 送り直しの試みも確定する
-red     $f m23p_id_red_abort_prefix noLostAck           # 中止した試みの intent を消さず、abort が取引の ID の同じ intent を全部消す
-green   $f m23p_id_green_cont idGreen                   # 提案: 参加者が同じ続きの試みを見分け、記録した移動の中止には断りを答える
-red     $f m23p_id_green_cont noWrongBusy               # 提案に残る限り: 並んで走る 2 つの実行の一方が SQLITE_BUSY を答えた後に、もう一方が確定し得る
-green   $f m23p_id_green_cont_seq idGreenSeq            # 提案で、答えの後の送り直し。SQLITE_BUSY も含めて、確定した続きに失敗を答えない
-red     $f m23p_id_red_cont_only noWrongRefusal         # 見分けるだけ: 古い範囲表の送り直しに、記録した中止が返る
-red     $f m23p_id_red_rec_only noWrongRefusal          # 記録の答えと、同じ中身の回数の ID だけ: 確定の後に範囲が動くと、ID が合わない
+green   $fc m23p_id_alone idGreenSeq                     # 送り直しなし。いまの規則 (NEW_ID、中止と答えられた ID を載せて消す OWN_ABORTED)
+green   $fc m23p_id_today idSafe                         # 送り直しが並んで走っても、2 つの試みが確定することはない (writeOnce)
+red     $fc m23p_id_today_seq noWrongRefusal             # いまの形: 答えの後の送り直しは試みを 0 から数え直し、確定した続きに失敗を答える
+red     $fc m23p_id_red_own_prefix writeOnce             # 取引の ID が同じ intent を数えない: 送り直しの試みも確定する
+red     $fc m23p_id_red_abort_prefix noLostAck           # 中止した試みの intent を消さず、abort が取引の ID の同じ intent を全部消す
+green   $fc m23p_id_green_cont idGreen                   # 提案: 参加者が同じ続きの試みを見分け、記録した移動の中止には断りを答える
+red     $fc m23p_id_green_cont noWrongBusy               # 提案に残る限り: 並んで走る 2 つの実行の一方が SQLITE_BUSY を答えた後に、もう一方が確定し得る
+green   $fc m23p_id_green_cont_seq idGreenSeq            # 提案で、答えの後の送り直し。SQLITE_BUSY も含めて、確定した続きに失敗を答えない
+red     $fc m23p_id_red_cont_only noWrongRefusal         # 見分けるだけ: 古い範囲表の送り直しに、記録した中止が返る
+red     $fc m23p_id_red_rec_only noWrongRefusal          # 記録の答えと、同じ中身の回数の ID だけ: 確定の後に範囲が動くと、ID が合わない
 if [ "${HEAVY:-0}" = "1" ]; then                        # 写しの確かめ、既定の行で足りる形の繰り返し、witness (1 本 5〜20 秒。合わせて 8 分ほど)
-  green   $f m23p_enter_calib m23gSafe                  # 写しの確かめ: 届いていないグループを NotOwner で断る形は、m23g_green_read と同じ 80,863 状態
-  green   $f m23p_wait_calib retrySafeFast              # 写しの確かめ: M23m の形は、m23m_green と同じ 582 状態
-  green   $f m23p_enter_green_validate m23gSafe
-  green   $f m23p_enter_green_read_d m23gSafe
-  red     $f m23p_enter_today_validate_d placementIndependent   # いまのコードの確定の検証、P → C → D → C
-  witness $f m23p_enter_green_validate_d witnessNotArrivedDone
-  witness $f m23p_enter_green_validate_d witnessNotArrivedConflict   # 尋ね直した確かめが、ほかの期間の確定を見つけて競合になる
-  live    $f m23p_wait_impl stmtEnds
-  red     $f m23p_wait_impl endsByDeadline
-  green   $f m23p_wait_impl_delay waitSafe
-  live    $f m23p_wait_shard stmtEnds
-  green   $f m23p_wait_shard_delay waitSafe
-  live    $f m23p_wait_shard_delay stmtEnds             # シャードの期限なら、MOVE_WAITS がなくても、網の遅れの形で終わる
-  green   $f m23p_lock_impl waitSafe
-  green   $f m23p_lock_worker_cut busyNoEffect          # 遅れた答えを使わなければ、SQLITE_BUSY の文は何も効かせない (残るのはロックだけ)
-  green   $f m23p_auto_impl waitSafe
-  green   $f m23p_auto_shard waitSafeTimely
-  live    $f m23p_auto2_impl stmtEnds
-  red     $f m23p_auto2_red_own noRouteFailure          # 中の確定のやり直しも、外の文の新しい取引も、中止した試みの intent に当たる
-  witness $f m23p_auto2_impl witnessOwnIgnored
-  witness $f m23p_auto2_impl witnessBusy
-  live    $f m23p_commit_pre_b stmtEnds
-  green   $f m23p_commit_shard waitSafeTimely
-  witness $f m23p_commit_impl witnessOwnIgnored         # やり直しの prepare が、P で、自分の中止した試みの intent を数えずに確定する
-  witness $f m23p_commit_pre_b witnessBusy              # 移動の全体が期限より長いと、COMMIT は期限に SQLITE_BUSY になる
-  red     $f m23p_reask_today noRouteFailure            # いまのコードの group not arrived (m23p_enter_today_read の、時刻のある形)
-  green   $f m23p_reask_shard waitSafeTimely
-  live    $f m23p_reask_shard stmtEnds                  # シャードの期限があれば、尋ね直す回数に上限がなくても終わる
-  witness $f m23p_reask_bounded witnessReaskDone
-  witness $f m23p_reask_three_moves witnessReaskDone
-  red     $f m23p_id_today noWrongRefusal               # 並んで走る送り直しでも同じ
-  red     $f m23p_id_red_same_id noRouteFailure         # NEW_ID がない (m23p_commit_red_same_id の、時刻のない形)
-  green   $f m23p_id_keep_intents idGreenSeq            # 中止した試みの intent を消さなくても、abort が ID の intent だけを消せば破れない
-  witness $f m23p_id_today witnessTwoContents           # 範囲表の違う 2 つの試みの一方が確定し、もう一方が競合で断られる
-  witness $f m23p_id_green_cont_seq witnessResendCommitted   # やり直した試みで確定した後、送り直しも確定と答える
-  witness $f m23p_id_green_cont witnessResendConcurrent # 送り直しが並んで走り、やり直した後に確定と答える
+  green   $fe m23p_enter_calib m23gSafe                  # 写しの確かめ: 届いていないグループを NotOwner で断る形は、m23g_green_read と同じ 80,863 状態
+  green   $fw m23p_wait_calib retrySafeFast              # 写しの確かめ: M23m の形は、m23m_green と同じ 582 状態
+  green   $fe m23p_enter_green_validate m23gSafe
+  green   $fe m23p_enter_green_read_d m23gSafe
+  red     $fe m23p_enter_today_validate_d placementIndependent   # いまのコードの確定の検証、P → C → D → C
+  witness $fe m23p_enter_green_validate_d witnessNotArrivedDone
+  witness $fe m23p_enter_green_validate_d witnessNotArrivedConflict   # 尋ね直した確かめが、ほかの期間の確定を見つけて競合になる
+  live    $fw m23p_wait_impl stmtEnds
+  red     $fw m23p_wait_impl endsByDeadline
+  green   $fw m23p_wait_impl_delay waitSafe
+  live    $fw m23p_wait_shard stmtEnds
+  green   $fw m23p_wait_shard_delay waitSafe
+  live    $fw m23p_wait_shard_delay stmtEnds             # シャードの期限なら、MOVE_WAITS がなくても、網の遅れの形で終わる
+  green   $fw m23p_lock_impl waitSafe
+  green   $fw m23p_lock_worker_cut busyNoEffect          # 遅れた答えを使わなければ、SQLITE_BUSY の文は何も効かせない (残るのはロックだけ)
+  green   $fw m23p_auto_impl waitSafe
+  green   $fw m23p_auto_shard waitSafeTimely
+  live    $fw m23p_auto2_impl stmtEnds
+  red     $fw m23p_auto2_red_own noRouteFailure          # 中の確定のやり直しも、外の文の新しい取引も、中止した試みの intent に当たる
+  witness $fw m23p_auto2_impl witnessOwnIgnored
+  witness $fw m23p_auto2_impl witnessBusy
+  live    $fw m23p_commit_pre_b stmtEnds
+  green   $fw m23p_commit_shard waitSafeTimely
+  witness $fw m23p_commit_impl witnessOwnIgnored         # やり直しの prepare が、P で、自分の中止した試みの intent を数えずに確定する
+  witness $fw m23p_commit_pre_b witnessBusy              # 移動の全体が期限より長いと、COMMIT は期限に SQLITE_BUSY になる
+  red     $fw m23p_reask_today noRouteFailure            # いまのコードの group not arrived (m23p_enter_today_read の、時刻のある形)
+  green   $fw m23p_reask_shard waitSafeTimely
+  live    $fw m23p_reask_shard stmtEnds                  # シャードの期限があれば、尋ね直す回数に上限がなくても終わる
+  witness $fw m23p_reask_bounded witnessReaskDone
+  witness $fw m23p_reask_three_moves witnessReaskDone
+  red     $fc m23p_id_today noWrongRefusal               # 並んで走る送り直しでも同じ
+  red     $fc m23p_id_red_same_id noRouteFailure         # NEW_ID がない (m23p_commit_red_same_id の、時刻のない形)
+  green   $fc m23p_id_keep_intents idGreenSeq            # 中止した試みの intent を消さなくても、abort が ID の intent だけを消せば破れない
+  witness $fc m23p_id_today witnessTwoContents           # 範囲表の違う 2 つの試みの一方が確定し、もう一方が競合で断られる
+  witness $fc m23p_id_green_cont_seq witnessResendCommitted   # やり直した試みで確定した後、送り直しも確定と答える
+  witness $fc m23p_id_green_cont witnessResendConcurrent # 送り直しが並んで走り、やり直した後に確定と答える
 fi
-for m in m23p_enter_green_read m23p_enter_today_read m23p_wait_impl m23p_lock_worker_cut m23p_id_today; do tests $f $m; done
+for m in m23p_enter_green_read m23p_enter_today_read; do tests $fe $m; done
+for m in m23p_wait_impl m23p_lock_worker_cut; do tests $fw $m; done
+tests   $fc m23p_id_today
 
 echo "== M23i guard across move (取引が読んだ表を DROP する前の確かめを、範囲の移動をまたいで通す。実装より先に書いたモデル)"
 f=m23i_guard_across_move.qnt

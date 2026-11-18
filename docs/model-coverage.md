@@ -173,7 +173,7 @@ Categories:
   stronger form), `m23o_red_need_lock` with `requireCarriedLock`, `m23o_red_since_t` and `m23o_red_since_now` with
   `dropRehomedSince`, `m23o_red_at_follow` with `rehomeAtFollow` and `m23o_red_replace_targets` with `replaceLockShards` (the
   last four are new).
-  M23p (`m23p_deadline_reask.qnt`, 2026-11-18) answers questions 1 to 4 and 6 of "モデルが要る問い" in the section
+  M23p (`m23p_enter_reask.qnt`, `m23p_wait_deadline.qnt` and `m23p_commit_resend.qnt`, 2026-11-18) answers questions 1 to 4 and 6 of "モデルが要る問い" in the section
   "Worker 側の残りの実装 (2026-11-18)" of [design-refresh-across-move.md](./design-refresh-across-move.md); the section
   "期限と入口の尋ね直し (2026-11-18)" there names, for each rule, the instance, the switch (new names marked) and the
   generator that would see it, or the missing generators 14 to 17. Its 26 red modules have no rows yet; they are category P
