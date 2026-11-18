@@ -1,7 +1,8 @@
 // 照合順序のキーの検査の部品 (docs/design-unique-keys.md の「照合順序のキーの検査」、段 0 の (a))。
 //
-// キーの関数 (段 1 で入る正規化。UNIQUE の値をキーの行の主キー k にする) が、SQLite の UNIQUE と同じ値を同じと見なすことを確かめる。
-// キーの関数はまだないので、検査は関数を引数に取る。ここには、通るはずの参照の実装 (referenceKey) と、わざと壊した実装 (BROKEN) を置く。
+// キーの関数 (UNIQUE の値をキーの行の主キー k にする正規化) が、SQLite の UNIQUE と同じ値を同じと見なすことを確かめる。
+// 検査は関数を引数に取る (KeyFn)。ここには、通るはずの参照の実装 (referenceKey) と、わざと壊した実装 (BROKEN) と、段 1 で入った
+// 本物の関数 (src/unique-keys.ts の uniqueKey) と、それを壊したもの (BROKEN_LIVE) を置く。参照の実装は src/ に頼らずに書いたまま残す。
 // test/unique-keys.test.ts (node:sqlite と sql.js) と test/unique-keys-workerd.test.ts (手元の workerd の DO の SQLite) が使う。
 //
 // 比べ方:
@@ -20,6 +21,7 @@ import { DatabaseSync } from "node:sqlite";
 import type initSqlJs from "sql.js";
 import { keyString } from "../src/keys";
 import type { Value } from "../src/types";
+import { normalText as liveText, uniqueKey, uniqueKeyWith } from "../src/unique-keys";
 import { prng } from "./sim";
 
 export type Collation = "BINARY" | "NOCASE" | "RTRIM";
@@ -84,6 +86,22 @@ export const BROKEN: Record<string, KeyFn> = {
     return JSON.stringify(values.map((v, i) =>
       typeof v === "string" ? normalText(v, collations[i]!) : typeof v === "bigint" ? `i${v}` : typeof v === "number" ? (Number.isFinite(v) ? `i${v}` : `f${v}`) : v instanceof Uint8Array ? { b: [...v] } : v));
   },
+};
+
+/** 段 1 のキーの関数 (src/unique-keys.ts)。 */
+export const liveKey: KeyFn = uniqueKey;
+
+/**
+ * 段 1 のキーの関数を、設計の「照合順序のキーの検査」の 3 通りに壊したもの。どれも本物の正規化 (liveText) と本物の組み立て
+ * (uniqueKeyWith。NULL の規則とキー文字列) を包んで作るので、落ちれば、検査が本物の関数のその部分を見ていることになる。
+ */
+export const BROKEN_LIVE: Record<string, KeyFn> = {
+  // NOCASE の前に Unicode の小文字にする。'É' と 'é'、'K' (U+212A) と 'k' を同じと見なす。
+  "Unicode lowercasing": uniqueKeyWith((s, c) => liveText(c === "NOCASE" ? s.toLowerCase() : s, c)),
+  // RTRIM で末尾の空白の類を全部落とす。'a\t' と 'a'、'a　' と 'a' を同じと見なす。
+  "trimEnd for RTRIM": uniqueKeyWith((s, c) => liveText(c === "RTRIM" ? s.trimEnd() : s, c)),
+  // NOCASE の NUL の規則を落とす。NUL で区切った片ごとに本物の正規化を当てて繋ぐので、全体を ASCII で畳むのと同じになる。
+  "ignoring the NUL rule": uniqueKeyWith((s, c) => (c === "NOCASE" ? s.split("\u0000").map((p) => liveText(p, c)).join("\u0000") : liveText(s, c))),
 };
 
 // ---- 値 ----

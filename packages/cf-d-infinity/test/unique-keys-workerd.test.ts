@@ -6,7 +6,7 @@
 // 流す (設計書の「決めたこと」の 7)。
 import type { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { BROKEN, collect, corpus, engineDifferences, judgeAll, nodeEngine, referenceKey, setups, type Engine } from "./unique-keys";
+import { BROKEN, BROKEN_LIVE, collect, corpus, engineDifferences, judgeAll, liveKey, nodeEngine, referenceKey, setups, type Engine } from "./unique-keys";
 import { probe, type Cell } from "./workerd-probe";
 
 const instances: Miniflare[] = [];
@@ -56,10 +56,23 @@ describe("the collation key oracle, on the Durable Object SQLite of local worker
     expect(judgeAll(referenceKey, "workerd", workerd.classes, values)).toEqual([]);
   });
 
+  // 段 1 のキーの関数 (src/unique-keys.ts)。関数は Node で動かし、比べる類は DO の SQLite が作ったものである。
+  it("passes the key function of src/unique-keys.ts", () => {
+    expect(judgeAll(liveKey, "workerd", workerd.classes, values)).toEqual([]);
+  });
+
   for (const [how, key] of Object.entries(BROKEN)) {
     it(`rejects a key function broken by ${how}`, () => {
       const problems = judgeAll(key, "workerd", workerd.classes, values);
       console.log(`UNIQUE-KEYS workerd rejects "${how}": ${problems.length} findings, first: ${problems[0]}`);
+      expect(problems.length, how).toBeGreaterThan(0);
+    });
+  }
+
+  for (const [how, key] of Object.entries(BROKEN_LIVE)) {
+    it(`rejects the key function of src/unique-keys.ts broken by ${how}`, () => {
+      const problems = judgeAll(key, "workerd", workerd.classes, values);
+      console.log(`UNIQUE-KEYS workerd rejects the live key broken by "${how}": ${problems.length} findings, first: ${problems[0]}`);
       expect(problems.length, how).toBeGreaterThan(0);
     });
   }
