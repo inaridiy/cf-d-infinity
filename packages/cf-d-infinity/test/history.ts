@@ -1103,6 +1103,12 @@ function startLate(opt: LateMoves | null, seed: number, c: SimCluster, problems:
   const capMs = opt.capMs ?? 20_000;
   const stallMs = opt.stallMs ?? 2_000;
   let moverDone = false;
+  /**
+   * 新しいメッセージを止めるか。実行の終わりに、開いた移動が閉じるのを待つ間 (finish) は、止めない。止め続けると、待っている移動の要求を
+   * 止め、その送り手を再起動して (stallMs)、移動を何度も止め直すので、移動が閉じるかどうかが、乱数の運になる (2026-11-18 に、move-chains の
+   * seed 31 で、120 秒閉じなかった)。
+   */
+  let holding = true;
   /** 移動を始める側が split (子の drain) を待ち始めた時刻。待っていなければ null。 */
   let drivingSince: number | null = null;
   const holds = new Set<Promise<void>>();
@@ -1283,7 +1289,7 @@ function startLate(opt: LateMoves | null, seed: number, c: SimCluster, problems:
     },
     /** gate から。止めるなら、その Promise を返す。 */
     request(x: Rpc): Promise<void> | undefined {
-      if (!eligible(x) || holds.size >= max || r4() >= opt.share * weight(x.method)) return undefined;
+      if (!holding || !eligible(x) || holds.size >= max || r4() >= opt.share * weight(x.method)) return undefined;
       return hold(`${String(x.method)} request`, epochOf(x), rangeOf(x), x.from, groupOf(x));
     },
     /** 要求が届く瞬間 (SimNet.arrive)。遅れた pull を分類し、届く前の受け手の渡しの記録を覚える。 */
@@ -1321,7 +1327,7 @@ function startLate(opt: LateMoves | null, seed: number, c: SimCluster, problems:
         record("reply", x, found);
         for (const f of found) replies.push({ x, ...f, n: arrivals(x.from, f.g, f.epoch) });
       };
-      if (eligible(x) && holds.size < max && r4() < opt.share * weight(x.method)) {
+      if (holding && eligible(x) && holds.size < max && r4() < opt.share * weight(x.method)) {
         heldReply = true;
         return hold(`${String(x.method)} reply`, epochOf(x), rangeOf(x), null, groupOf(x)).then(deliver);
       }
@@ -1332,7 +1338,7 @@ function startLate(opt: LateMoves | null, seed: number, c: SimCluster, problems:
     /** Meta の endMove の要求 (送り手は子 child) と応答。 */
     async endMove(epoch: number, move: Interval & { to: string }, side: "request" | "reply"): Promise<void> {
       if (side === "request" && closed(epoch)) tally(counts.outlived, "endMove request");
-      if (holds.size >= max || r4() >= opt.share * weight("endMove")) return;
+      if (!holding || holds.size >= max || r4() >= opt.share * weight("endMove")) return;
       await hold(`endMove ${side}`, epoch, { start: move.start, end: move.end }, side === "request" ? move.to : null, null, side === "reply");
     },
     moverDone(): void {
@@ -1341,8 +1347,9 @@ function startLate(opt: LateMoves | null, seed: number, c: SimCluster, problems:
     driving(on: boolean): void {
       drivingSince = on ? c.time : null;
     },
-    /** 止めたメッセージが全部届くまで待つ。 */
+    /** 新しいメッセージを止めるのをやめ、止めたメッセージが全部届くまで待つ。 */
     async drained(): Promise<void> {
+      holding = false;
       while (holds.size > 0) await Promise.all([...holds]);
     },
     /** 静止した後で、遅れて届いた応答が、受け手に到着の記録を足したかを確かめる (不変条件 15)。 */
