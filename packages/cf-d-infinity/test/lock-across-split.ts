@@ -170,12 +170,21 @@ export function makeLockScript(seed: number): LockScript {
   /** X2 の候補: X より上の slot で、分割する置き場所の最初の範囲表で X と同じ区間にある行。 */
   const above = (x: number) => pool.filter((y) => slotStart(y) > slotStart(x) && token(y) < regionAt(token(x), shards).end);
   const wantX2 = shape === "partial" || ((shape === "chain" || shape === "return") && r() < 0.5);
+  /**
+   * slowSwap の Z の候補: X の範囲の分割で動く範囲の、ない行 (グループに行もロックもないので、X のグループと同じ pull では運ばれない)。
+   */
+  const movingMissing = (x: number) => {
+    const reg = regionAt(token(x), shards);
+    const cut = Math.max(reg.start, slotStart(x));
+    return Array.from({ length: 200 }, (_v, i) => ROWS + MISSING + 1 + i).filter((z) => token(z) >= cut && token(z) < reg.end);
+  };
   let X: number;
   if (!fresh) {
     X = pick(pool);
   } else {
-    // 足した形は、動かない行 Y が 2 つ以上ある X を選ぶ (延長を出す文を、動く範囲の外の行に向けるため)。
-    const ok = pool.filter((x) => below(x).length >= 2 && (!wantX2 || above(x).length > 0));
+    // 足した形は、動かない行 Y が 2 つ以上ある X を選ぶ (延長を出す文を、動く範囲の外の行に向けるため)。partial は X2 のある X を、slowSwap は
+    // Z のある X を選ぶ。
+    const ok = pool.filter((x) => below(x).length >= 2 && (!wantX2 || above(x).length > 0) && (shape !== "slowSwap" || movingMissing(x).length > 0));
     X = pick(ok.length > 0 ? ok : pool);
   }
   const X2 = wantX2 && above(X).length > 0 ? pick(above(X)) : undefined;
@@ -243,12 +252,7 @@ export function makeLockScript(seed: number): LockScript {
   } else if (shape === "slowRestart" || shape === "slowSwap") {
     steps.push({ kind: "splitStart", hold: true });
     if (shape === "slowRestart") steps.push({ kind: "restart", inFlight: true });
-    else {
-      // 動く範囲の、ない行 Z (グループに行もロックもないので、X のグループと同じ pull では運ばれない)。
-      const cut = Math.max(regionAt(token(X), shards).start, slotStart(X));
-      const zs = Array.from({ length: 200 }, (_v, i) => ROWS + MISSING + 1 + i).filter((z) => token(z) >= cut && token(z) < regionAt(token(X), shards).end);
-      if (zs.length > 0) steps.push({ kind: "stmt", sql: "SELECT v FROM a WHERE id = ?", params: [pick(zs)] });
-    }
+    else if (movingMissing(X).length > 0) steps.push({ kind: "stmt", sql: "SELECT v FROM a WHERE id = ?", params: [pick(movingMissing(X))] });
     steps.push({ kind: "until", ms: 3000 }, safeStmt(), { kind: "splitEnd" }, { kind: "until", ms: LEASE_MS + 100 }, { kind: "w", name: "W", held: true }, safeStmt(), end());
   } else if (shape === "wBefore") {
     steps.push({ kind: "until", ms: LEASE_MS + 100 }, { kind: "w", name: "W", held: false }, { kind: "splitStart" }, { kind: "splitEnd" });
