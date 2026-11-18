@@ -97,7 +97,7 @@ describe("the read time of a transaction whose first two statements run concurre
     const other = onS1[0]!;
     const tx = await new Db(c, { retries: 0 }).begin();
     const clocks = hold(c, "gate", (m) => m.from === "client" && m.method === "now");
-    const summed = outcome(tx.query("SELECT sum(v) AS s FROM t"));
+    const summed = tx.query("SELECT sum(v) AS s FROM t").then((x) => x.rows[0], (e: Error) => e.message);
     await until(c, "the first statement asked both shards for their clocks", () => clocks.held === 2);
     const seen = (await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(r)])).rows[0]!.v as number;
     const Ta = tx.T!;
@@ -107,8 +107,8 @@ describe("the read time of a transaction whose first two statements run concurre
     expect(await c.moves()).toEqual([]);
     c.time += 10;
     clocks.release();
-    // 全表の和は、s2 が、到着より前の T の読みを断るので、失敗する。
-    expect(await summed).toMatch(/^read too old: moved at/);
+    // 全表の和は、T (Ta) の和である。s2 は、到着より前の T の読みを、前の持ち主 s0 に尋ねて答える (書き換える前の r)。
+    expect(await summed).toEqual({ s: (ROWS * (ROWS + 1)) / 2 });
     await tx.query("UPDATE t SET v = ? WHERE id = ?", [BigInt(seen), BigInt(other)]);
     const commit = await outcome(tx.commit());
     expect({ seen, moved: tx.T! > Ta }).toEqual({ seen: r, moved: false });

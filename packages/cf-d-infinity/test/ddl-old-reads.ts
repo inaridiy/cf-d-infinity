@@ -56,6 +56,13 @@ export interface OldReadRun {
     pinned: boolean;
     /** pinned で、後の表の読みを、表の床が断った (T と DDL の間に、その表の確定があった)。 */
     floorRefused: boolean;
+    /**
+     * pinned で、T の後に移動があり、後の表の読みが断られた。T の時点の、動いた行は、前の持ち主が渡した行 (と残した版) にしかなく、それは
+     * DDL の前の形である。渡した行と残した版に表定義の変更を当てる規則 (docs/design-refresh-across-move.md の不変条件 E) は、まだ入って
+     * いないので、そのイメージを持つシャードは、DDL を適用したときに表の床を置き、T を断る (src/shard/kernel.ts の applyStep)。
+     * 不変条件 E が入れば、T のまま答えなければならない。
+     */
+    awaitsE: boolean;
   };
 }
 
@@ -282,13 +289,17 @@ export async function oldReadAfterDdl(seed: number, o: { faults?: Faults; noImag
     return T0 !== undefined && ts > T0 && ts <= lastBeforeDdl && decode<Change[]>(row.blob as string).some((ch) => ch.table === "t");
   }));
   const mustRefuse = pinned && tChanged && tWritten;
-  const counts = { quiet, rebased, pinned, floorRefused: false };
+  const counts = { quiet, rebased, pinned, floorRefused: false, awaitsE: false };
   const done = (run: Omit<OldReadRun, "counts" | "plannedAfterDdl" | "shape">, more = ""): OldReadRun => {
     const wrong = [...run.wrong];
     if (pinned && mustRefuse && !/^refused: read too old/.test(run.outcome)) {
       wrong.push(`the reader could not move T past a write to o, and t had a commit between T ${T0} and the DDL; the table's floor must refuse T, but the read ${run.outcome}`);
     }
-    if (pinned && !mustRefuse && run.outcome !== "answered at its T") {
+    // T の後に移動があれば、T の時点の動いた行は、DDL の前の形の、前の持ち主の渡した行にある。不変条件 E が入るまでは、断ってよい
+    // (counts.awaitsE)。
+    const awaitsE = pinned && !mustRefuse && !quiet && tChanged && /^refused: read too old/.test(run.outcome);
+    counts.awaitsE = awaitsE;
+    if (pinned && !mustRefuse && run.outcome !== "answered at its T" && !awaitsE) {
       wrong.push(`the reader could not move T past a write to o, and t had no commit between T ${T0} and the DDL; the table's floor must let the read answer at T, but it ${run.outcome}`);
     }
     counts.floorRefused = pinned && /^refused: read too old/.test(run.outcome);

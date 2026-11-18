@@ -215,10 +215,10 @@ describe("counterexamples from m5b_live_migration", () => {
     (r as unknown as { cat: unknown }).cat = await (r as unknown as { db: Db }).db.cluster.catalog();
     expect(await getN(r, t)).toBe(2); // T の時点の真の値は 1 である
   });
-  it("answers ReadTooOld instead", async () => {
+  it("answers the row as of T instead: the child asks the parent (M23c)", async () => {
     const { r, t } = await staleRead({});
     (r as unknown as { cat: unknown }).cat = await (r as unknown as { db: Db }).db.cluster.catalog();
-    await expect(getN(r, t)).rejects.toThrow(/moved at/);
+    expect(await getN(r, t)).toBe(1);
   });
 
   // specs/m5b_live_migration.qnt の m5b_red_s3_parent。親は、移ったグループの読みに、移す時刻 m より前の時点でも答えてはならない。

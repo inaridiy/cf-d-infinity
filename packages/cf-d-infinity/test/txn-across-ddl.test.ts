@@ -232,7 +232,7 @@ describe("an open transaction and another connection's schema change", () => {
 
   // 取引が触らない行の範囲が動き、関係のない DDL が確定する。取引は、範囲表だけを取り替えて続く (Txn.reroute、Txn.load)。
   // 表の全行を集める実行 (REFERENCE=full) では、取引の読みが、分割で動く範囲を含む。分割の前に動いた範囲を読んだ取引が、分割を
-  // またげないのは、DDL がなくても同じで、未解決の問題 37 である (test/open/transaction-across-split.test.ts)。
+  // またげなかったのは、DDL がなくても同じで、未解決の問題 37 だった (2026-11-17 に直した。test/transaction-across-split.test.ts)。
   for (const kind of ["Db.begin()", "baton"] as Kind[]) {
     it.skipIf(process.env.REFERENCE === "full")(`${kind}: crosses an unrelated DDL and a split that moves none of its rows, and commits`, async () => {
       const s = await scene();
@@ -256,7 +256,7 @@ describe("an open transaction and another connection's schema change", () => {
       await split(s.c, "s0", "s2", { range });
       expect(ownerOf((await s.c.catalog()).routing, key(moved))).toBe("s2");
       // 動いた行への、取引の最初の文。古い範囲表の宛先 (s0) が断り、取引は範囲表を取り替えて s2 へ送る。表定義は取引のスナップショットの
-      // ままである。悲観の取引が動いた行を書いて確定する形は、未解決の問題 37 (test/open/locking-transaction-commit-after-split) なので、
+      // ままである。悲観の取引が動いた行を書いて確定する形は、行ロックを運ぶ規則 (未解決の問題 37 の不変条件 F) が要ることがあるので、
       // ここでは楽観の取引だけが書く。
       const writesMoved = kind === "Db.begin()";
       if (writesMoved) expect(await outcome(tx.run("UPDATE a SET v = v + 5 WHERE tenant_id = ? AND id = 1", [moved]))).toBe("ok");

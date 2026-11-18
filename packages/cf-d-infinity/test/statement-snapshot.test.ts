@@ -11,10 +11,9 @@
 //   (スイッチなし)       m23f_green の restartTest。確かめが範囲表を取り直して通り、T が進んだ後、送り直しの前の確かめが計画し直す
 //   (スイッチなし)       送る前の確かめが試みを捨てた回数は、シャードに断られた回数とは別に数える (最後の節)
 //
-// モデルのシャードは、受け持ち始めた時刻より前の T の読みと確かめにも答える (前の持ち主に尋ねる。不変条件 B と D)。その規則が入るまで、
-// 本物のシャードは、そういう読みと確かめを `read too old` で断る。答えまで再生する場面は、シャードの欠陥のスイッチ servePastMove
-// (到着の記録と範囲の床を確かめない) でモデルのシャードの代わりにする。動いた行を、取引の T から移動までの間に誰も書かない場面に限るので、
-// 新しい持ち主が受け取った行は、T の時点の行と同じである。スイッチなしの本物のシャードでは、文が断られることを確かめる。
+// モデルのシャードは、受け持ち始めた時刻より前の T の読みと確かめにも答える (前の持ち主に尋ねる)。本物のシャードも、不変条件 B と D
+// (2026-11-17) から、そう答える。それまでは、そういう読みと確かめを `read too old` で断っていたので、答えまで再生する場面は、シャードの
+// 欠陥のスイッチ servePastMove でモデルのシャードの代わりにしていた。
 // T を進める確かめが通らなければ、取引は範囲表を取り替えない (Txn.refreshTo)。モデルの advRefused は、確かめが断られたところで
 // 取り替えるが、実装は、分け直した確かめが通ったときにだけ取り替える。通らなかった取引は、前の範囲表のままスナップショットで読み続け、
 // 前の範囲表の claim をもう持っていないシャードの `not owner` が、文を計画し直させる (m23f_green_plan の形)。
@@ -93,7 +92,7 @@ describe("M23f soleTargetTest: a whole-table read to one shard, sent again after
   // 5. 確かめを通す。s0 は、読んだ行を手放したので断り、取引は範囲表を取り直して、読んだ行の範囲を s1 へ送り直す (advRefused)。
   //    全表の読みを、s0 へ送り直す。
   // written は、2 で書き換える行である。取引が読んだ行 (moved) なら、確かめは通らない (モデルの soleTargetTest そのもの)。s0 に残る行
-  // (kept) なら、新しい持ち主が到着より前からの確かめに答えるとき (servePastMove)、確かめが通って T が進む。
+  // (kept) なら、新しい持ち主が、到着より前からの確かめを前の持ち主に尋ねて答え、確かめが通って T が進む。
   const scenario = async (faults: ClientFaults, written: "moved" | "kept", shard: Faults = {}) => {
     const c = await seeded(1, { faults: shard });
     const stay = inRange({ start: 0, end: HALF });
@@ -112,21 +111,22 @@ describe("M23f soleTargetTest: a whole-table read to one shard, sent again after
     return { out, stay: stay.length, advanced: tx.T! > T0, replanned: routingStats.replanned - before.replanned, rerouted: routingStats.rerouted - before.rerouted };
   };
   it("claimAtSend: after the check passed and swapped the range table, the request sent again claims only what s0 holds now, and the count drops the rows that moved", async () => {
-    const r = await scenario({ claimAtSend: true }, "kept", { servePastMove: true });
+    const r = await scenario({ claimAtSend: true }, "kept");
     expect(r).toMatchObject({ out: { n: r.stay }, advanced: true });
     expect(tilingProblems()).toEqual([expect.stringMatching(/table t, routing at epoch \d+: did not ask s1/)]);
   });
   it("plans the statement again after the check passed and swapped the range table, and counts every row", async () => {
-    const r = await scenario({}, "kept", { servePastMove: true });
+    const r = await scenario({}, "kept");
     expect(r).toMatchObject({ out: { n: ROWS }, advanced: true, replanned: 1 });
   });
-  it("keeps the transaction's range table when the check does not pass; the request sent again is refused by s0, and the new owner refuses the read below its arrival", async () => {
-    // 読んだ行が書き換えられていて、いまのシャードでは、新しい持ち主が、到着より前からの確かめを断る。T は進まない。
+  it("keeps the transaction's range table when the check does not pass; the request sent again is refused by s0, and the statement planned again reads the moved range at T0", async () => {
+    // 読んだ行が書き換えられていて、新しい持ち主が、到着より前からの確かめを前の持ち主に尋ね、書き換えを見つける。T は進まない。
     // 取引は範囲表を取り替えず、前の範囲表の claim で s0 へ送り直す。s0 は、手放した区間を含む claim を断り、文が計画し直される。
+    // 計画し直した文は、動いた範囲を、新しい持ち主で T0 のまま読む (新しい持ち主が、前の持ち主に尋ねる)。
     // (servePastMove は、ここでは使えない。s1 は、s0 での書き換えを自分の記録に持たないので、確かめを誤って通す。前の持ち主に尋ねる
     // 規則が要る理由である。)
     const r = await scenario({}, "moved");
-    expect(r.out).toMatch(/^error read too old: moved at/);
+    expect(r.out).toEqual({ n: ROWS });
     expect(r).toMatchObject({ advanced: false, replanned: 0, rerouted: 1 });
   });
 });
@@ -155,12 +155,12 @@ describe("M23f lateFirstSendTest: a statement's first send to a shard, after ano
     return { out: await joined, other, moved: moving.length, replanned: routingStats.replanned - replanned };
   };
   it("recheckResendsOnly: the scan of the second table claims what the shards hold now, and drops the rows that moved", async () => {
-    const r = await scenario({ recheckResendsOnly: true }, { servePastMove: true });
+    const r = await scenario({ recheckResendsOnly: true });
     expect(r.out).toEqual({ n: ROWS - r.moved });
     expect(tilingProblems()).toEqual([expect.stringMatching(/table u, routing at epoch \d+: did not ask s2/)]);
   });
   it("plans the statement again before the first send too, and joins every row", async () => {
-    const r = await scenario({}, { servePastMove: true });
+    const r = await scenario({});
     expect(r.other).toEqual({ v: expect.any(Number) });
     expect(r.out).toEqual({ n: ROWS });
     expect(r.replanned).toBe(1);
@@ -182,7 +182,7 @@ describe("M23f mixedTest: a statement planned again after one shard answered and
   const scenario = async (faults: ClientFaults) => {
     // s1 の行だけを大きくする。シャードは、TEXT を 1 文字 2 バイト、ほかの値を 8 バイトと数える。予算は、全部の答えの合計より大きく、
     // s1 の答えは取り分 (シャードの数で割った分) を超える。
-    const c = await seeded(2, { faults: { servePastMove: true }, pad: (id) => (token(id) >= HALF ? 400 : 0) });
+    const c = await seeded(2, { pad: (id) => (token(id) >= HALF ? 400 : 0) });
     const stay = inRange({ start: 0, end: QUARTER });
     const moving = inRange({ start: QUARTER, end: HALF });
     const big = inRange({ start: HALF, end: REGION_TOKENS }).length * (400 * 2 + 16);
@@ -263,7 +263,7 @@ describe("M23f restartTest: the check that advances T swaps the range table and 
   // 5. 確かめを通す。s0 は断り、取引は範囲表を取り直して、分け直した範囲を s0 と s2 へ送る (advRefused)。誰も書いていないので通り、
   //    T が進む (advEnd)。s1 への送り直しの前の確かめが、文を計画し直す。s0 の答えは捨てる。
   const scenario = async (faults: ClientFaults) => {
-    const c = await seeded(2, { faults: { servePastMove: true } });
+    const c = await seeded(2, {});
     const moving = inRange({ start: QUARTER, end: HALF });
     const onS1 = inRange({ start: HALF, end: REGION_TOKENS });
     const tx = await new Db(c, { retries: 0, faults }).begin();
@@ -307,7 +307,7 @@ describe("a span recorded while the re-split check that advances T is in flight"
   // 5. 確かめを通す。確かめが通り、取引は範囲表を取り替える。4 で記録した範囲は、取引の記録に残っていなければならない。確かめに
   //    送った範囲 (4 より前のもの) で記録を置き換えると、4 の範囲が、確定の検証から漏れる。
   it("stays in the transaction's record after the check passes and the range table is swapped", async () => {
-    const c = await seeded(1, { faults: { servePastMove: true } });
+    const c = await seeded(1, {});
     const stay = inRange({ start: 0, end: HALF });
     const moving = inRange({ start: HALF, end: REGION_TOKENS });
     const tx = await new Db(c, { retries: 0 }).begin();
@@ -338,9 +338,9 @@ describe("a statement dropped by the check before a send more often than a shard
   // 取引の INSERT が、値の副問い合わせ (全表を数える。行を集めて数える) を、計画の途中で読む。その読みの、s0 への要求を止め、s0 の範囲の半分を新しい
   // シャードへ動かしてから届ける。読みは断られ、範囲表を取り替えて読み直す (副問い合わせの読みは、それ自身が 1 つの文である)。
   // その後の INSERT の送信は、試みのスナップショットが古いので、送る前の確かめが試みを捨てる。これを 4 回くり返す。
-  // 動いた行は誰も書かないので、新しい持ち主が、到着より前の T の読みに答える形 (servePastMove) で流す。
+  // 動いた行は誰も書かない。新しい持ち主は、到着より前の T の読みに、前の持ち主に尋ねて答える。
   it("is planned again each time and inserts the count of every row", async () => {
-    const c = await seeded(1, { u: true, faults: { servePastMove: true } });
+    const c = await seeded(1, { u: true });
     let moves = 0;
     let moving = false;
     const before = { ...routingStats };

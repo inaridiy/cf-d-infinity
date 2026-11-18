@@ -18,7 +18,7 @@
 //   - W2 は待たされない (L のロックが残っていない)。
 //   - 最後の表は、確定した書き込みを順に当てたものである。
 // foundation-4 (517b674) のコードは、ロックを親に残し、分割の後の W は待たずに書き、L の COMMIT は、書いた行が動いたので競合で断られる
-// (未解決の問題 37。test/open/locking-transaction-commit-after-split.test.ts)。分割の置き場所だけが分割しない置き場所と違う、という違いは、
+// (未解決の問題 37 の不変条件 F。docs/design-refresh-across-move.md)。分割の置き場所だけが分割しない置き場所と違う、という違いは、
 // 既定の実行では数えて伏せ (masked)、OPEN=1 では伏せない。
 import { split } from "../src/autoscaler";
 import { Db } from "../src/client/db";

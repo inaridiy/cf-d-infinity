@@ -11,7 +11,7 @@
 import { Hlc, SECOND, physicalToTs, tsToPhysical } from "../hlc";
 import { SHARD_LIMITS, ShardLimit, shardLimitOf, withinShardLimits } from "../shard-limits";
 import type {
-  Backend, Change, Clock, CommitReq, CommitRes, Dep, ExecReq, ExecRes, Faults, FlushRes, GroupCursor, HistoryReq, LockOwner, TxnLease,
+  Backend, Change, Clock, CommitReq, CommitRes, Dep, ExecReq, ExecRes, Faults, FlushRes, GroupCursor, HistoryReadReq, HistoryReq, LockOwner, RowVersion, TxnLease,
   Participant, Piece, PiecePayload, PieceWant, Pos, PrepareReq, PrepareRes, PullRes, RefreshReq, Row, ShardApi, ShardHealth, ShardMetrics, Span, TableDef, Ts,
   TxnStatus, Plain, Value,
 } from "../types";
@@ -142,6 +142,19 @@ function declares(s: Span, c: Pick<Change, "table" | "pk" | "sk">): boolean {
   if (!isWideSpan(s) || s.claim === undefined) return true;
   const token = tokenOf(c.sk, c.pk);
   return s.claim.some((x) => token >= x.start && token < x.end);
+}
+/**
+ * 行の版の集まりから、行ごとに、いちばん新しい版を取る (docs/design-refresh-across-move.md の「読みの経路の述語」の「尋ねる」)。土台
+ * (c が null) は、どの版よりも古い。
+ */
+function newestVersions(all: readonly RowVersion[]): RowVersion[] {
+  const out = new Map<string, RowVersion>();
+  for (const v of all) {
+    const key = `${v.table}\0${v.pk}`;
+    const had = out.get(key);
+    if (!had || (v.c ?? -1) > (had.c ?? -1)) out.set(key, v);
+  }
+  return [...out.values()];
 }
 /** 型つきの読みに包んだ文。同じ形の読みが何度も届くので、文ごとに覚える (ShardKernel.executed)。 */
 const wrappedReads = new Map<string, string>();
@@ -300,6 +313,12 @@ class Reask extends Error {
 }
 /** 1 つの要求が、尋ね直す回数の上限。尋ね直すのは、尋ねた範囲が、答えを待つ間に動いて戻ったときだけなので、移動の数で抑えられる。 */
 const REASKS = 8;
+/**
+ * 1 つの読みか確かめが、受け取り中の範囲を受け取り終えるのを待つ回数の上限 (M23h の WAIT)。待つのは、全表の範囲の claim が受け取り中の
+ * 範囲に掛かるときだけである。受け取りは、子が自分で進めて終える (move の手続き) ので、待ちは終わる。待つたびに、別の移動が始まって
+ * いれば、もう一度待つ。上限を超えたら、移動の途中として断る (Migrating)。
+ */
+const MOVE_WAITS = 8;
 
 /** Section を作る鍵。このファイルの外へは出さない。使うのは ShardCore.enter だけである。 */
 const ENTER = Symbol("enter");
@@ -627,8 +646,19 @@ export interface ExecFrame {
   /** 読む時刻。 */
   T?: Ts;
   // ---- 待ちの結果 ----
+  /** T 以下の intent を決着させた。undefined なら、まだ決着させていない (受け取りを待った後と、尋ね直す前は、決着させ直す)。 */
   applied?: Ts;
   locked?: Outcome<ExecRes>;
+  // ---- 範囲の移動をまたぐ読み (docs/design-refresh-across-move.md の不変条件 B と C) ----
+  /** 受け取り中の範囲に掛かる全表の読みが、受け取り終えるのを待った回数と、その待ちの結果 (M23h の WAIT。waitForReceive)。 */
+  moveWaits?: number;
+  received?: Outcome<unknown>;
+  /** 前の持ち主に尋ねた読みの名前 (askKey)。尋ねるものがなかったときは、空の配列。同期区間の入口が、いまの記録から決まる尋ねと比べる。 */
+  asks?: string[];
+  /** その答え。 */
+  answers?: Outcome<{ rows: RowVersion[] }[]>;
+  /** 尋ね直した回数。 */
+  reasks?: number;
 }
 
 /** execAuto の frame。 */
@@ -677,6 +707,9 @@ export interface AskFrame {
   asks?: string[];
   answers?: Outcome<{ ok: boolean; reason?: string }[]>;
   reasks?: number;
+  /** 受け取り中の範囲に掛かる全表の範囲が、受け取り終えるのを待った回数と、その待ちの結果 (waitForReceive)。 */
+  moveWaits?: number;
+  received?: Outcome<unknown>;
 }
 
 /** commitLocal と prepare の frame。 */
@@ -711,6 +744,18 @@ export interface HistoryFrame {
   planned?: true;
   /** 自分の記録を確かめた後、さらに前の持ち主に尋ねた答え。 */
   chained?: Outcome<{ ok: boolean; reason?: string }[]>;
+}
+
+/** historyRead (前の持ち主として、古い読みの尋ねに答える) の frame。 */
+export interface HistoryReadFrame {
+  req: HistoryReadReq;
+  /** 移動の epoch まで列を適用し、表定義の epoch を確かめた。 */
+  reached?: true;
+  planned?: true;
+  /** 自分の記録から作った版 (T に持っていた部分の土台と、持っていなかった部分の残した版)。作った後で、さらに前の持ち主に尋ねる。 */
+  mine?: RowVersion[];
+  /** さらに前の持ち主に尋ねた答え。 */
+  chained?: Outcome<{ rows: RowVersion[] }[]>;
 }
 
 /** syncSchema の frame。 */
@@ -821,6 +866,7 @@ export interface Sig {
   unchanged: [UnchangedFrame, { ok: boolean; reason?: string }];
   refresh: [RefreshFrame, { ok: boolean; reason?: string }];
   history: [HistoryFrame, { ok: boolean; reason?: string }];
+  historyRead: [HistoryReadFrame, { rows: RowVersion[] }];
   syncSchema: [SyncSchemaFrame, { moving: boolean }];
   commit: [CommitFrame, CommitRes];
   drive: [DriveFrame, CommitRes];
@@ -903,15 +949,12 @@ export class ShardKernel {
   private arrived = new Map<string, { m: Ts; epoch: number }>();
   private maxArrived: Ts = 0;
   /**
-   * 範囲の床。受け取り終えた範囲と、そのとき渡した側から受け取った時刻 m である (__incoming の、終えた行)。
-   * m は、渡した側が fence の後に発行した時刻で、渡した側がその範囲に確定したどの書き込みよりも大きい。このシャードは、範囲の
-   * m より前の状態を持っていない。行のあったグループは到着の記録 (arrived) が同じことを守るが、渡した側が移動の前に空にした
-   * グループは運ばれず、到着の記録がない。だから、範囲ごとに m を残し、その範囲のキーを T < m で読む要求を断る
-   * (specs/m5b_live_migration.qnt の RANGE_FLOOR)。
+   * 受け取りの記録 (__incoming の全部の行。受け取った順)。表から作る (loadReceives)。ここで書き換えない。
+   * 受け取り終えた記録の m は、範囲の床である。渡した側が fence の後に発行した時刻で、渡した側がその範囲に確定したどの書き込みよりも
+   * 大きい。このシャードは、範囲の m より前の状態を持っていない。行のあったグループは到着の記録 (arrived) が同じことを守るが、渡した側が
+   * 移動の前に空にしたグループは運ばれず、到着の記録がない。だから、範囲ごとに m を残し、その範囲のキーを T < m で読む要求は、前の持ち主に
+   * 尋ねる (specs/m5b_live_migration.qnt の RANGE_FLOOR、docs/design-refresh-across-move.md の「読みの経路の述語」)。
    */
-  private floors: (Interval & { m: Ts })[] = [];
-  private maxFloor: Ts = 0;
-  /** 受け取りの記録 (__incoming の全部の行。受け取った順)。表から作る (loadReceives)。ここで書き換えない。 */
   private receives: ReceiveRecord[] = [];
   /** 行ロック。メモリだけに置く。消えても検証が F 以降の変更を見るので安全である。 */
   private locks = new Map<string, RowLock>();
@@ -992,10 +1035,7 @@ export class ShardKernel {
     this.fenced = b.exec(`SELECT lo AS start, hi AS "end", "to", done, epoch FROM __fenced ORDER BY epoch`) as unknown as FencedRange[];
     // 受け取り終えた範囲は、メモリに載せない。載せると、移動の途中として扱われる。
     this.incoming = b.exec(`SELECT lo AS start, hi AS "end", from_id, epoch FROM __incoming WHERE done = 0 ORDER BY epoch`) as unknown as IncomingRange[];
-    // 受け取り終えた範囲は、床として読み戻す。再起動で忘れると、床のない実装と同じになる (モデル m5b_red_floor_volatile)。
-    for (const r of b.exec(`SELECT lo, hi, m FROM __incoming WHERE done = 1`)) {
-      this.raiseFloor({ start: r.lo as number, end: r.hi as number }, (r.m as Ts | null) ?? 0);
-    }
+    // 受け取りの記録 (受け取り終えた範囲の床も) は、表から読み戻す。再起動で忘れると、床のない実装と同じになる (モデル m5b_red_floor_volatile)。
     this.loadReceives();
     // グループごとの印 (渡した印と到着の印) を、記録から作る。動いている間と同じ関数である (remark)。
     this.remark();
@@ -1025,7 +1065,8 @@ export class ShardKernel {
     // 残した版の at も、変更ログの世代を消した後に残るので、数える。
     this.lastAt = Math.max(this.lastAt, (b.exec(`SELECT max(at) v FROM __kept`)[0]?.v as Ts | null) ?? 0);
     const maxSince = Math.max(0, ...this.receives.map((r) => r.since));
-    const resume = Math.max(this.faults.hlcNoCeiling ? 0 : this.ceiling, this.maxCommit, maxPrepare, maxMoved, this.maxArrived, this.maxFloor, maxSince);
+    const maxFloor = Math.max(0, ...this.receives.map((r) => r.m ?? 0));
+    const resume = Math.max(this.faults.hlcNoCeiling ? 0 : this.ceiling, this.maxCommit, maxPrepare, maxMoved, this.maxArrived, maxFloor, maxSince);
     this.hlc = new Hlc(resume);
   }
 
@@ -1156,7 +1197,9 @@ export class ShardKernel {
    */
   private gcRetained(): void {
     const low = this.logLowWater;
-    if (this.receives.some((r) => r.m !== null && r.m <= low)) {
+    // 欠陥のスイッチ keptUntilC: 残した版を、logLowWater がその版の確定の時刻以上になったところで消す (M23d の m23d_red_keep_until_c)。
+    if (this.faults.keptUntilC) this.b.exec(`DELETE FROM __kept WHERE c <= ?`, low);
+    else if (this.receives.some((r) => r.m !== null && r.m <= low)) {
       this.b.exec(`DELETE FROM __kept WHERE epoch IN (SELECT epoch FROM __incoming WHERE done = 1 AND m <= ?)`, low);
     }
     const held = this.b.exec(`SELECT DISTINCT epoch FROM __handed`).map((r) => r.epoch as number);
@@ -1174,6 +1217,14 @@ export class ShardKernel {
     }
     const after = JSON.stringify([...until]);
     if (after !== before) this.metaSet("handed_until", after);
+  }
+
+  /** 渡した行か残した版のうち、表 tables (小文字の名前) の行があるか。 */
+  private retainsImagesOf(tables: readonly string[]): boolean {
+    const names = [...new Set(tables.filter((t) => t !== ALL_OBJECTS))];
+    if (names.length === 0) return false;
+    const marks = names.map(() => "?").join(", ");
+    return this.b.exec(`SELECT 1 FROM __handed WHERE lower(tbl) IN (${marks}) UNION ALL SELECT 1 FROM __kept WHERE lower(tbl) IN (${marks}) LIMIT 1`, ...names, ...names).length > 0;
   }
 
   private metaGet(k: string): Plain {
@@ -1249,10 +1300,6 @@ export class ShardKernel {
     if (pk === undefined) return blockOf(sk);
     const token = tokenOf(sk, pk);
     return { start: token, end: token + 1 };
-  }
-  /** 欠陥のスイッチで、範囲の床を見ない。servePastMove は、到着の記録の確かめと一緒に、床の確かめも外す。 */
-  private pastFloor(): boolean {
-    return Boolean(this.faults.servePastMove || this.faults.noRangeFloor);
   }
   private incomingIn(area: Interval): IncomingRange | undefined {
     return this.incoming.find((f) => overlaps(f, area));
@@ -1365,19 +1412,6 @@ export class ShardKernel {
     for (const m of this.snap.moves) if (m.to === this.id) out.add(m.epoch);
     return [...out].sort((a, b) => a - b);
   }
-  /** 区間に掛かる範囲の床のうち、いちばん大きい m。掛かる床がなければ 0。 */
-  private floorIn(area: Interval): Ts {
-    let m = 0;
-    for (const f of this.floors) if (f.m > m && overlaps(f, area)) m = f.m;
-    return m;
-  }
-  /** 範囲の床を上げる。同じ範囲の床がもうあれば、大きい方の m を残す。 */
-  private raiseFloor(range: Interval, m: Ts): void {
-    const known = this.floors.find((f) => sameInterval(f, range));
-    if (known) known.m = Math.max(known.m, m);
-    else this.floors.push({ ...range, m });
-    this.maxFloor = Math.max(this.maxFloor, m);
-  }
   /**
    * 所有を確かめる対象。書く行、範囲の順に並べる。この順は、sksOf の順と同じである。
    * 複数の対象が別々の理由で断られるとき、先に並んだものの理由が、要求の答えになる。
@@ -1454,46 +1488,65 @@ export class ShardKernel {
 
 
   /**
-   * 読む範囲と書く行を、読む時刻でこのシャードが持っているか。親は fence した (move-start を適用した) 範囲を一切受理せず、子は T < m を拒否する。
-   * 子に T < m の状態はないので、答えると移動前の commit を失った結果を返すことになる。
+   * 読む範囲と書く行を、このシャードがいま持っているか。持っていなければ断る。時刻では断らない。読みの時刻か確かめの窓の下限が、範囲を
+   * 受け持ち始めた時刻より前なら、読みの経路の述語 (sources) が、その部分を前の持ち主に尋ねる部分にする (docs/design-refresh-across-move.md の
+   * 不変条件 B と D)。親は、fence した (move-start を適用した) 範囲を一切受理しない。
+   *
+   * 全表の範囲は、claim (読み手の範囲表で、このシャードが持つ区間) の全部を、自分のスナップショットで持っていなければ断る (M23h の
+   * OWN_WHOLE)。持っていれば、claim の中の行だけを答える (cutToClaims)。claim が受け取り中の範囲に掛かれば、受け取り終えるまで答えない
+   * (WAIT)。呼び出し側が、同期区間に入る前に待つ (receivingUnder)。送り出している範囲は、claim に入っていなければ (入っていれば、
+   * OWN_WHOLE で断った)、答えてよい (PARENT_ANSWERS)。送り出して ack を待つ行は、claim で切る。
    *
    * 同期区間の入口では、enter がこれを呼ぶ。ほかに呼ぶのは、intent の決着を始める前だけである (exec、lockedExec、execAuto)。
    * 決着の問い合わせは、相手の取引の確定の時刻を押し上げる。持ち主でない要求は結局断るので、問い合わせる前に断る。
    * そこで通っても、決着を待った後で enter がもう一度確かめる。
    */
-  private assertOwned({ spans, writes, at: T, windows }: Rows): void {
-    // 確かめ (windows のある要求) は、時刻では断らない。窓が、受け持ち始めた時刻より前から始まるなら、前の持ち主に尋ねて埋める
-    // (checkAsks。docs/design-refresh-across-move.md の不変条件 D)。読みは、まだ時刻で断る。
-    const check = windows !== undefined;
+  private assertOwned({ spans, writes, windows }: Rows): void {
     // 欠陥のスイッチ parentAnswersMoved: 渡した側が、渡した区間の確かめを断らずに、自分の記録で答える。
-    const anyOwner = check && Boolean(this.faults.parentAnswersMoved);
+    const anyOwner = windows !== undefined && Boolean(this.faults.parentAnswersMoved);
     for (const { sk, area } of this.areasOf(spans, writes)) {
       const refused = this.notOwned(sk, area, anyOwner);
       if (refused) throw refused;
-      if (check) continue;
-      const m = this.arrived.get(sk)?.m;
-      if (m !== undefined && T !== null && T < m && !this.faults.servePastMove) throw new ReadTooOld(`moved at ${m}`);
-      // 範囲の床。受け取り終えた範囲のキーは、到着の記録があってもなくても、T < m では答えない。
-      const floor = this.pastFloor() ? 0 : this.floorIn(area);
-      if (T !== null && T < floor) throw new ReadTooOld(`moved at ${floor}`);
     }
-    const wide = spans.filter(isWideSpan);
-    if (wide.length > 0) {
-      // 全表の span が覆うのは、読み手の範囲表でこのシャードが持つ範囲 (claim) である。
-      // claim が自分のスナップショットで自分の区間に入らなければ (手放した範囲を含めば)、読み手の範囲表は古く、読み手は子を読まない。
-      // 移動が終わった後も断り続ける。親が残りの行だけを答えると、子へ移った行はどのシャードからも返らない (1 行と同じ規則。notOwned)。
-      if (!this.faults.ignoreFence && !this.faults.staleWideRead && !anyOwner) {
-        for (const s of wide) {
-          for (const range of s.claim ?? []) if (!this.mineInSnapshot(range)) throw new NotOwner(this.ownerInSnapshot(range));
-        }
+    if (!spans.some(isWideSpan)) return;
+    // claim が自分のスナップショットで自分の区間に入らなければ (手放した範囲を含めば)、読み手の範囲表は古く、読み手は子を読まない。
+    // 移動が終わった後も断り続ける。親が残りの行だけを答えると、子へ移った行はどのシャードからも返らない (1 行と同じ規則。notOwned)。
+    if (!this.faults.ignoreFence && !this.faults.staleWideRead && !anyOwner) {
+      for (const s of spans) {
+        if (!isWideSpan(s)) continue;
+        for (const range of s.claim ?? []) if (!this.mineInSnapshot(range)) throw new NotOwner(this.ownerInSnapshot(range));
       }
-      // 全表の読みは親と子の両方に行く。移動の途中は片方のグループが飛行中で、欠落が起こり得る。
-      if (this.incoming.length > 0 || this.fenced.some((f) => !f.done)) throw new Migrating();
-      if (check) return;
-      if (T !== null && T < this.maxArrived && !this.faults.servePastMove) throw new ReadTooOld(`moved at ${this.maxArrived}`);
-      // 行を 1 つも運ばなかった移動では、到着の記録がなく、maxArrived は 0 のままである。範囲の床は、その移動も覚えている。
-      if (T !== null && T < this.maxFloor && !this.pastFloor()) throw new ReadTooOld(`moved at ${this.maxFloor}`);
     }
+    if (this.receivingUnder(spans) !== null) throw new Migrating();
+  }
+
+  /**
+   * 全表の範囲の claim が、受け取り中の範囲に掛かるなら、その移動の epoch。掛からなければ null。受け取り中の範囲のグループは、届いて
+   * いないものがあり、全表の読みは、まだ届いていないグループを名指しして引き取れない。受け取り終えれば、範囲の床が決まり、届かなかった
+   * グループは行がないと分かる (M23h の WAIT)。欠陥のスイッチ wideReadNoWait は、待たずに答えさせる (m23h_red_no_wait)。
+   */
+  private receivingUnder(spans: readonly Span[]): number | null {
+    if (this.faults.wideReadNoWait || this.incoming.length === 0) return null;
+    for (const s of spans) {
+      if (!isWideSpan(s)) continue;
+      for (const c of this.claimOf(s)) {
+        const r = this.incoming.find((x) => overlaps(x, c));
+        if (r) return r.epoch;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 全表の範囲の claim が受け取り中の範囲に掛かるなら、受け取り終えるまで待つ待ちを返す (M23h の WAIT)。読みも確かめも、同期区間に入る前に
+   * これを通る。受け取りは、子が自分で進める移動の手続き (move) に合流して待つ。待ちの失敗 (移動の手続きの誤り) は受け取り、もう一度
+   * 確かめる。待つのは MOVE_WAITS 回までで、超えたら待たずに進み、同期区間の入口が、移動の途中として断る (assertOwned の Migrating)。
+   */
+  private waitForReceive(f: { moveWaits?: number; received?: Outcome<unknown> }, spans: readonly Span[]): { done: false; wait: Effect; into: "received"; caught: true } | null {
+    const epoch = this.receivingUnder(spans);
+    if (epoch === null || (f.moveWaits ?? 0) >= MOVE_WAITS) return null;
+    f.moveWaits = (f.moveWaits ?? 0) + 1;
+    return attempt({ kind: "move", epoch }, "received");
   }
 
   // ---- 読みの経路の述語 (docs/design-refresh-across-move.md の「読みの経路の述語」。不変条件 B と D) ----
@@ -1680,11 +1733,283 @@ export class ShardKernel {
    * 同期区間の入口が、尋ね直しを求めた (Reask)。尋ねた記録を捨てる。呼び出し側は、同じ 1 歩を先頭からやり直して、いまの記録で尋ね直す。
    * 尋ね直すのは、尋ねた範囲が、答えを待つ間に動いて戻ったときだけである。上限を超えたら、やり直せる競合で断る。
    */
-  private reask(f: AskFrame): void {
+  private reask(f: { reasks?: number; asks?: string[]; answers?: unknown }): void {
     f.reasks = (f.reasks ?? 0) + 1;
     if (f.reasks > REASKS) throw new ConflictError("a range kept moving away and back while its former owners were asked");
     f.asks = undefined;
     f.answers = undefined;
+  }
+
+  // ---- 受け持ち始める前の時刻の読み (docs/design-refresh-across-move.md の不変条件 B。モデル M23c、M23d、M23g、M23h) ----
+
+  /**
+   * 読みのうち、受け持ち始めた時刻より前の部分 (sources の ask)。前の持ち主に尋ねる。lo は、読みの時刻 T である。
+   * 主キーの範囲は、そのグループの全体を尋ねて、グループの全体を取り替える (askedSpans)。グループの行は、どれも同じ時刻から受け持って
+   * いる。1 行だけを T の行に取り替えると、同じグループの、いまの行と、シャードの中の UNIQUE で当たることがある。同じ範囲を 2 度は尋ねない。
+   */
+  private readAsks(spans: readonly Span[], T: Ts): Ask[] {
+    const out: Ask[] = [];
+    const seen = new Set<string>();
+    for (const span of spans) {
+      for (const s of this.askedSpans(span, T)) {
+        const a: Ask = { to: s.r.from_id, epoch: s.r.epoch, span: s.span, lo: T, up: s.start };
+        const k = askKey(a);
+        if (!seen.has(k)) out.push(a);
+        seen.add(k);
+      }
+    }
+    return out;
+  }
+
+  /** 範囲 span の、T が受け持ち始めた時刻より前の部分。主キーの範囲は、そのグループの範囲にする (readAsks)。 */
+  private askedSpans(span: Span, T: Ts): Extract<Source, { held: "ask" }>[] {
+    const asked = this.sources(span, T).filter((s): s is Extract<Source, { held: "ask" }> => s.held === "ask");
+    return asked.map((s) => (s.span.kind === "pk" ? { ...s, span: { kind: "sk", table: s.span.table, sk: s.span.sk } } : s));
+  }
+
+  /** 読みの尋ねを、宛先 (渡した側と、移動の epoch) ごとの historyRead の要求にまとめる。 */
+  private historyReadCalls(asks: readonly Ask[], T: Ts, deps: Dep[]): PeerCall[] {
+    const by = new Map<string, { to: string; req: HistoryReadReq }>();
+    for (const a of asks) {
+      const key = `${a.to}\0${a.epoch}`;
+      const g = by.get(key) ?? { to: a.to, req: { from: this.id, epoch: a.epoch, T, items: [], deps } };
+      by.set(key, g);
+      g.req.items.push({ span: a.span, up: a.up });
+    }
+    return [...by.values()].map((g) => this.peer(g.to, "historyRead", g.req));
+  }
+
+  /**
+   * 前の持ち主への読みの尋ねが失敗した。読みの誤りにする。誤りの種類は、文言で決める (シャードの間の RPC では、誤りの型が失われる)。
+   * 前の持ち主が断るのは、T が自分の logLowWater か表定義の変更の床より古いとき (read too old)、変わった行が多すぎるとき (read too old)、
+   * 要求の表定義が古いとき (not owner: stale schema) だけである。ほかの誤りは、尋ね方の誤りなので、そのまま利用者に見せる。
+   */
+  private askFailed(e: unknown): Error {
+    const m = e instanceof Error ? e.message : String(e);
+    if (m.startsWith("read too old: ")) return new ReadTooOld(m.slice("read too old: ".length));
+    if (m.startsWith("conflict: ")) return new ConflictError(m.slice("conflict: ".length));
+    if (m.startsWith("not owner: stale schema")) return new NotOwner(m.slice("not owner: ".length));
+    return new SqlError(`a former owner could not answer the rows before a move: ${m}`);
+  }
+
+  /**
+   * 残した版と渡した行で答える読みの時刻 T を、logLowWater と、読む表の表定義の変更の床と比べる。どちらより古くても断る。比べるのは、
+   * 残した版と渡した行を読むのと同じ同期区間である (不変条件 D の「logLowWater との比べと、自分の記録の読みを、同じ同期区間で行う」)。
+   * 残した版は、logLowWater が範囲の床以上になると消える (gcRetained)。渡した行と残した版は、表定義の変更を受けないので、それを持つ
+   * シャードは、変更を適用したときに床を置く (applyStep。不変条件 E が入るまでの断る側)。
+   */
+  private assertReadable(T: Ts, tables: readonly string[]): void {
+    const floor = Math.max(this.logLowWater, this.floorOf(tables));
+    if (T < floor) throw new ReadTooOld(`moved at ${floor}`);
+  }
+
+  /** 範囲 span が覆う表の定義。表の名前が "*" の範囲は、全部の表である。知らない表 (消した表) は、数えない。 */
+  private defsOfSpan(span: Span): TableDef[] {
+    if (span.table === ALL_OBJECTS) return [...this.defs.values()];
+    const def = this.defs.get(span.table);
+    return def ? [def] : [];
+  }
+
+  /** 範囲 span が掛かる token の区間。全表の範囲は claim、ほかは、その行かグループの区間である。 */
+  private areasOfSpan(span: Span): Interval[] {
+    if (isWideSpan(span)) return this.claimOf(span);
+    const sk = (span as { sk: string }).sk;
+    return [span.kind === "pk" ? this.areaOf(sk, span.pk) : this.areaOf(sk)];
+  }
+
+  /** 表 def の、区間 areas に掛かるグループ (shard key のキー文字列)。本体の表を、shard key の値ごとに 1 回読む。 */
+  private groupsIn(def: TableDef, areas: readonly Interval[], outside = false): string[] {
+    const cols = def.shardKey.map(q).join(", ");
+    const { rows } = this.b.query(`SELECT ${tupleSql(def.shardKey.map(q))} FROM (SELECT DISTINCT ${cols} FROM ${q(def.name)})`, []);
+    const out: string[] = [];
+    for (const raw of rows) {
+      const g = keyString(decodeTuple(parseTuple(raw[0] as string)));
+      const inside = areas.some((x) => contains(x, blockOf(g)));
+      if (inside !== outside) out.push(g);
+    }
+    return out;
+  }
+
+  /**
+   * 残した版 (M23d。__kept) のうち、受け取りの記録 r の部分 span の、T 以下の確定の版。持ち主が、受け持っている間に、受け持ち始めた時刻
+   * より小さい c で適用した確定の after-image である (pull に乗った intent の遅れた phase 2 と、受け取りの途中の確定)。
+   * 欠陥のスイッチ keptLogOnly は、別に残した版ではなく、変更ログから取る (m23d_red_log_only)。変更ログは c で世代を分けるので、こういう版は
+   * 古い世代に入り、T より先に切り詰められる。
+   */
+  private keptVersions(r: ReceiveRecord, span: Span, T: Ts): RowVersion[] {
+    const out: RowVersion[] = [];
+    if (this.faults.keptLogOnly) {
+      const until = this.periodEnd(r.epoch, span);
+      this.logEach(`WHERE commit_ts <= ?`, [T], (c, _txn, blob, at) => {
+        if (at < r.since || at >= until || (r.m !== null && c >= r.m)) return;
+        for (const ch of decode<Change[]>(blob)) {
+          if (this.defs.has(ch.table) && declares(span, ch)) out.push({ table: ch.table, pk: ch.pk, sk: ch.sk, c, image: ch.after });
+        }
+      });
+      return out;
+    }
+    for (const row of this.b.exec(`SELECT tbl, pk, sk, c, image FROM __kept WHERE epoch = ? AND c <= ?`, r.epoch, T)) {
+      const v: RowVersion = {
+        table: row.tbl as string, pk: row.pk as string, sk: row.sk as string, c: row.c as Ts, image: row.image === null ? null : decode<Tuple>(row.image as string),
+      };
+      if (this.defs.has(v.table) && declares(span, v)) out.push(v);
+    }
+    return out;
+  }
+
+  /**
+   * 区間を受け持った期間の終わり (M23g の HELD_WINDOW)。after より後の epoch の受け取りの記録のうち、span の区間に掛かるものの、受け取りを
+   * 始めた時計の最小である。なければ、期間は終わっていない。前の持ち主は、移動 after で手放してから、その区間を次に受け取り始めるまで、
+   * その区間の確定を適用しない (phase 2 は、渡した印をたどって転送される)。
+   */
+  private periodEnd(after: number, span: Span): Ts {
+    const areas = this.areasOfSpan(span);
+    let end = Number.MAX_SAFE_INTEGER;
+    for (const r of this.receives) if (r.epoch > after && r.since < end && areas.some((x) => overlaps(x, r))) end = r.since;
+    return end;
+  }
+
+  /**
+   * 前の持ち主として、T にその区間を持っていた部分 s の土台 (「前の持ち主の答え」、M23g の HELD_WINDOW と BASE_ONLY、M23c の RETAIN)。
+   * 移動 h で渡した行を、その受け持ちの期間に適用した確定だけで、T まで戻す。渡した行は、ack の後は __handed に、ack の前は本体の表に
+   * ある。期間は、s の受け取りの記録 (最初から持っていた部分は 0) の since から、その区間を次に受け取り始めた since までである。土台は
+   * 時刻を持たない (c は null)。欠陥のスイッチ historyAllPeriods は、期間で区切らず、変更ログの全部の確定で戻す (m23g_red_no_window)。
+   */
+  private handedBase(h: number, s: Source, T: Ts): RowVersion[] {
+    const span = s.span;
+    const rows = new Map<string, RowVersion>();
+    const put = (table: string, image: Tuple) => {
+      const k = tupleKey(this.def(table), image);
+      if (declares(span, { table, ...k })) rows.set(`${table}\0${k.pk}`, { table, pk: k.pk, sk: k.sk, c: null, image });
+    };
+    const group = isWideSpan(span) ? null : (span as { sk: string }).sk;
+    const handed = group === null
+      ? this.b.exec(`SELECT tbl, image FROM __handed WHERE epoch = ?`, h)
+      : this.b.exec(`SELECT tbl, image FROM __handed WHERE epoch = ? AND sk = ?`, h, group);
+    // 範囲の表の行だけを読む。ほかの表の行は、この尋ねの答えではなく、表定義の変更の後の古い形のこともある (その表の読みは、床が断る)。
+    for (const r of handed) {
+      const table = r.tbl as string;
+      if (this.defs.has(table) && (span.table === ALL_OBJECTS || span.table === table)) put(table, decode<Tuple>(r.image as string));
+    }
+    const areas = this.areasOfSpan(span);
+    for (const [g, k] of this.moved) {
+      if (k.epoch !== h || k.acked || !areas.some((x) => overlaps(x, blockOf(g)))) continue;
+      for (const def of this.defsOfSpan(span)) for (const row of selectGroup(this.b, def, g)) put(def.name, row);
+    }
+    const from = s.r?.since ?? 0;
+    const until = this.periodEnd(h, span);
+    const seen = new Set<string>();
+    this.logEach(`WHERE commit_ts > ?`, [T], (_c, _txn, blob, at) => {
+      if (!this.faults.historyAllPeriods && (at < from || at >= until)) return;
+      for (const ch of decode<Change[]>(blob)) {
+        if (!this.defs.has(ch.table) || !declares(span, ch)) continue;
+        const key = `${ch.table}\0${ch.pk}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (ch.before === null) rows.delete(key);
+        else rows.set(key, { table: ch.table, pk: ch.pk, sk: ch.sk, c: null, image: ch.before });
+      }
+      return seen.size <= this.K;
+    });
+    if (seen.size > this.K) throw new ReadTooOld(`delta exceeds K=${this.K}`);
+    return [...rows.values()];
+  }
+
+  /**
+   * 尋ねた部分の答え。前の持ち主の答えに、自分の残した版 (T 以下) を重ね、行ごとに、いちばん新しい版を取る (M23c の「重ねる」)。
+   * 欠陥のスイッチ historyNoOverlay は、重ねない (m23c_red_no_merge、m23c_red_prev_above)。
+   */
+  private overlaid(asked: readonly Extract<Source, { held: "ask" }>[], answers: readonly { rows: RowVersion[] }[], T: Ts): RowVersion[] {
+    const all = answers.flatMap((a) => a.rows);
+    if (!this.faults.historyNoOverlay) for (const s of asked) all.push(...this.keptVersions(s.r, s.span, T));
+    return newestVersions(all);
+  }
+
+  /** 範囲 span の区間の行を、本体の表から消す。呼び出し側の巻き戻しの中で呼ぶ。 */
+  private clearSpan(span: Span): void {
+    for (const def of this.defsOfSpan(span)) {
+      if (span.kind === "pk") deleteRow(this.b, def, span.pk);
+      else {
+        const groups = isWideSpan(span) ? this.groupsIn(def, this.claimOf(span)) : [(span as { sk: string }).sk];
+        for (const g of groups) for (const row of selectGroup(this.b, def, g)) deleteRow(this.b, def, tupleKey(def, row).pk);
+      }
+    }
+  }
+
+  /** 尋ねた部分の行を、答えの版と取り替える。呼び出し側の巻き戻しの中で呼ぶ。 */
+  private replaceRows(spans: readonly Span[], rows: readonly RowVersion[]): void {
+    for (const span of spans) this.clearSpan(span);
+    for (const v of rows) if (v.image !== null) insertRow(this.b, this.def(v.table), v.image);
+  }
+
+  /**
+   * 全表の読みが答える行を、claim の中の行に切る (M23h の BY_CLAIM)。本体の表には、claim の外の行があることがある。読み手の範囲表のほうが
+   * 新しいときの、子へ渡す範囲の行、送り出して ack を待つ行、変更ログの before-image で戻った、渡した行である。切る表と claim を返す。
+   * 切る要のないとき (claim が、自分のスナップショットの区間の全部を覆い、送り出し中の範囲も、ack を待つグループもなく、戻す行
+   * restored が claim の中にある) は、何も返さず、表を読まない。呼び出し側は、行を T まで戻した後で、巻き戻しの中で切る (cut)。
+   * 欠陥のスイッチ wideReadIgnoresClaim は、切らない (m23h_red_ignore_claim)。
+   */
+  private claimCuts(spans: readonly Span[], restored: readonly { table: string; image: Tuple | null }[]): { def: TableDef; claim: Interval[] }[] {
+    if (this.faults.wideReadIgnoresClaim) return [];
+    const out: { def: TableDef; claim: Interval[] }[] = [];
+    for (const span of spans) {
+      if (!isWideSpan(span)) continue;
+      const claim = this.claimOf(span);
+      const outside = this.snap.routing.ranges.some((r) => r.shard === this.id && !claim.some((x) => contains(x, r)))
+        || this.fenced.some((x) => !x.done)
+        || [...this.moved.values()].some((k) => !k.acked)
+        || restored.some((t) => {
+          if (t.image === null || !this.defs.has(t.table) || (span.table !== ALL_OBJECTS && t.table !== span.table)) return false;
+          return !declares(span, { table: t.table, ...tupleKey(this.def(t.table), t.image) });
+        });
+      if (outside) for (const def of this.defsOfSpan(span)) out.push({ def, claim });
+    }
+    return out;
+  }
+
+  /** claimCuts が返した表から、claim の外のグループの行を消す。呼び出し側の巻き戻しの中で呼ぶ。 */
+  private cut(cuts: readonly { def: TableDef; claim: Interval[] }[]): void {
+    for (const { def, claim } of cuts) {
+      for (const g of this.groupsIn(def, claim, true)) for (const row of selectGroup(this.b, def, g)) deleteRow(this.b, def, tupleKey(def, row).pk);
+    }
+  }
+
+  /**
+   * 取引が溜めた書き込み (要求の overlay) の行を、このシャードがいま持っているか。持っていなければ、やり直せる競合で断る。読みは、いま持つ
+   * 行だけで答える (読みの経路の述語の「渡した」)。分割の前に書いた行が動くと、取引の溜めた書き込みは、書いたときのシャードのものとして
+   * 残り、新しい持ち主への要求に乗らない (Hrana の baton で組み立て直した取引。未解決の問題 49、test/open/baton-own-write-across-split.test.ts)。
+   * 受け取りの記録が動いた行を答えるようになった後 (不変条件 B) は、その書き込みを前の持ち主で重ねて答えると、同じ行を 2 つのシャードが
+   * 答える。書き込みを分け直す規則が入るまでは、断る側にする。
+   */
+  private assertOverlayOwned(req: ExecReq): void {
+    // 全表の範囲は、claim の中の行だけを答える (cutToClaims)。溜めた書き込みは、claim で切った後に重ねるので、claim の外の行の書き込みは、
+    // 読み手の範囲表でその行を持つシャードの答えと、同じ行を 2 度答える (読み手の範囲表が、まだ move-start を適用していないこのシャードより
+    // 新しいとき)。
+    const wide = req.spans.filter(isWideSpan);
+    for (const c of req.overlay ?? []) {
+      const outside = wide.some((s) => (s.table === c.table || s.table === ALL_OBJECTS) && !declares(s, c));
+      if (outside || this.notOwned(c.sk, this.areaOf(c.sk, c.pk)) !== null) {
+        throw new ConflictError(`rows this transaction wrote moved to another shard in a split (${c.table} ${c.pk} is no longer on ${this.id}); roll back and run the transaction again`);
+      }
+    }
+  }
+
+  /**
+   * 欠陥のスイッチ historyForWorker (m23c_red_no_epoch) の範囲。Worker の読みのうち、このシャードが移動で手放した区間の、手放した時刻
+   * より前の T の読みである。正しいシャードは、こういう読みを not owner で断る (assertOwned)。スイッチは、渡した行で答えさせる。
+   */
+  private handedToWorker(spans: readonly Span[], T: Ts): { span: Span; fence: FencedRange; before: Ts }[] {
+    const out: { span: Span; fence: FencedRange; before: Ts }[] = [];
+    for (const span of spans) {
+      if (isWideSpan(span)) continue;
+      const sk = (span as { sk: string }).sk;
+      const area = span.kind === "pk" ? this.areaOf(sk, span.pk) : this.areaOf(sk);
+      if (this.mineInSnapshot(area)) continue;
+      const fence = [...this.fenced].reverse().find((x) => contains(x, area));
+      const m = this.moved.get(sk)?.m;
+      if (fence && m !== undefined && T < m) out.push({ span, fence, before: m });
+    }
+    return out;
   }
 
   // ---- 表定義のものの epoch ----
@@ -1730,14 +2055,16 @@ export class ShardKernel {
     if ("spans" in claim) {
       const rows = claim as Rows;
       this.assertOwned(rows);
-      // 不変条件 C (M23g の RECHECK)。確かめが、同期区間に入る前に前の持ち主に尋ねた窓は、いまの受け取りの記録から決まる窓と同じで
-      // なければならない。尋ねてから入るまでに、範囲が別のシャードを回って戻ってくると、受け取りの記録 (区間ごとの、移動の epoch) が
+      // 不変条件 C (M23g の RECHECK)。読みと確かめが、同期区間に入る前に前の持ち主に尋ねたものは、いまの受け取りの記録から決まる尋ねと
+      // 同じでなければならない。尋ねてから入るまでに、範囲が別のシャードを回って戻ってくると、受け取りの記録 (区間ごとの、移動の epoch) が
       // 変わっている。その間の確定は、自分の記録にも、尋ねた答えにもない。「尋ねるものがない」と決めたことも、同じに確かめ直す。
       // 違えば、呼び出し側に尋ね直させる (Reask)。欠陥のスイッチ enterSkipsRecordCheck は、確かめ直さない。
-      if (rows.windows !== undefined && !this.faults.enterSkipsRecordCheck) {
-        const need = this.checkAsks(rows.windows, rows.validating).map(askKey);
+      const need = this.faults.enterSkipsRecordCheck ? null
+        : rows.windows !== undefined ? this.checkAsks(rows.windows, rows.validating)
+          : rows.at !== null && rows.asked !== undefined ? this.readAsks(rows.spans, rows.at) : null;
+      if (need !== null) {
         const asked = rows.asked ?? [];
-        if (need.length !== asked.length || need.some((k, i) => k !== asked[i])) throw new Reask();
+        if (need.length !== asked.length || need.some((a, i) => askKey(a) !== asked[i])) throw new Reask();
       }
       rechecked.owned = true;
     }
@@ -1919,9 +2246,12 @@ export class ShardKernel {
         for (const def of this.defs.values()) {
           for (const row of selectGroup(this.b, def, g)) {
             const pk = tupleKey(def, row).pk;
-            this.b.exec(
-              `INSERT OR REPLACE INTO __handed(epoch, tbl, pk, sk, m, image) VALUES (?, ?, ?, ?, ?, ?)`, h.fence.epoch, def.name, pk, g, known.m, encode(row),
-            );
+            // 欠陥のスイッチ dropHandedRows: 渡した行を残さない (foundation-4 までの ack。M23c の m23c_red_no_retain)。
+            if (!this.faults.dropHandedRows) {
+              this.b.exec(
+                `INSERT OR REPLACE INTO __handed(epoch, tbl, pk, sk, m, image) VALUES (?, ?, ?, ?, ?, ?)`, h.fence.epoch, def.name, pk, g, known.m, encode(row),
+              );
+            }
             deleteRow(this.b, def, pk);
           }
         }
@@ -2016,7 +2346,6 @@ export class ShardKernel {
     if (!this.faults.finishWithoutClock) this.observe(m);
     this.b.exec(`UPDATE __incoming SET done = 1, m = ? WHERE epoch = ? AND done = 0`, m, cur.epoch);
     this.incoming = this.incoming.filter((x) => x !== cur);
-    this.raiseFloor(intervalOf(cur), m);
     // 受け取りの記録 (範囲の床が決まった) を、表から作り直す。
     this.loadReceives();
     // 範囲が前の持ち主へ戻ったとき、運ばれなかった (行も intent もない) グループの「渡した」印は、受け取り終えたここで外れる。終えた
@@ -2337,9 +2666,13 @@ export class ShardKernel {
 
   // ---- intent の解決 ----
 
+  /**
+   * 範囲 spans に掛かる、prepare_ts が upTo 以下の intent。全表の範囲は、claim の中の行の intent だけである (declares)。claim の外の行の
+   * intent は、その行の持ち主のものか、送り出して ack を待つグループのもので、その phase 2 は渡した先へ転送されるので、ここでは決着しない。
+   */
   private overlapping(spans: Span[], upTo: Ts): Intent[] {
     const all = this.b.exec(`SELECT * FROM __intents WHERE prepare_ts <= ?`, upTo) as unknown as Intent[];
-    return all.filter((i) => spans.some((s) => spanCovers(s, i.tbl, i.pk, i.sk) && this.intentMatches(s, i)));
+    return all.filter((i) => spans.some((s) => declares(s, { table: i.tbl, pk: i.pk, sk: i.sk }) && this.intentMatches(s, i)));
   }
 
   /** intent が述語に関わるか。適用後の行と、本体の現在の行のどちらかが満たせば関わる。 */
@@ -3113,6 +3446,8 @@ export class ShardKernel {
     if (!f.synced.ok) return no(f.synced.error);
     if (!f.pulled) return attempt(this.call("arrive", { groups: this.sksOf(req.spans) }), "pulled");
     if (!f.pulled.ok) return no(f.pulled.error);
+    const receiving = this.waitForReceive(f, req.spans);
+    if (receiving) return receiving;
     const windows = req.spans.map((s) => ({ span: s, lo: Math.max(req.from, s.since ?? 0) }));
     const deps = this.faults.refreshIgnoresSchema ? [] : req.deps;
     const asking = this.ask(f, windows, deps, false);
@@ -3203,6 +3538,70 @@ export class ShardKernel {
     }
     const before = this.refusedBy({ answers: f.chained });
     return done(before ? { ok: false, reason: before } : { ok: true });
+  }
+
+  /**
+   * 前の持ち主の答えの大きさの限り。答えは、尋ねられた部分の、T の時点の行の全部である (全表の読みなら、受け取った区間の全部)。1 回の RPC で
+   * 返すので、1 つのグループを運ぶのと同じ上限 (GROUP_MAX_BYTES) を超える答えは、返さずに断る。資源の限りである (docs/sql-language.md の
+   * 「取引」)。断られた読みは、T を進められれば、受け持ち始めた後の時刻で、いまの持ち主の行で答えられる。
+   */
+  private boundedVersions(rows: RowVersion[]): RowVersion[] {
+    let bytes = 0;
+    for (const v of rows) {
+      bytes += v.pk.length + v.sk.length + (v.image === null ? 0 : encode(v.image).length);
+      if (bytes > GROUP_MAX_BYTES) {
+        throw new ReadTooOld(`the rows before the move that shard ${this.id} would answer are more than ${GROUP_MAX_BYTES} bytes; read at a later time`);
+      }
+    }
+    return rows;
+  }
+
+  /**
+   * 前の持ち主として、古い読みの尋ねに答える (ShardApi.historyRead。docs/design-refresh-across-move.md の不変条件 B の「前の持ち主の答え」、
+   * モデル M23c、M23g)。
+   *   - 尋ねたシャードが、その移動 (epoch) の fence の宛先で、尋ねる範囲が、その移動で渡した区間の中にあることを確かめる (assertHandedTo)。
+   *     Worker の読みは、ここを通らない (渡した範囲を、今までどおり not owner で断る。m23c_red_no_epoch)。
+   *   - 尋ねる範囲を、読みの経路の述語で、窓の上端 up より前に受け持ち始めた期間ごとに分ける (sources の before)。T にその区間を持っていた
+   *     部分には、渡した行を、その期間の確定だけで T まで戻した土台を答え、版を重ねない (BASE_ONLY)。持っていなかった部分は、その期間の
+   *     受け取りの記録の渡した側に、さらに尋ね、その期間の残した版を重ねる。
+   *   - T を logLowWater と表定義の変更の床と比べるのと、渡した行と変更ログと残した版を読むのは、同じ同期区間である。前の持ち主の、
+   *     終わった期間の記録は変わらないので、さらに尋ねた答えを待つ間に、読んだものは古くならない (M23g の answerStable)。
+   *   - intent は見ない。渡した範囲の intent は、pull で、いまの持ち主へ運ばれ、いまの持ち主が決着させる。
+   * 欠陥のスイッチ heldOverlaid は、T に持っていた部分にも、残した版を重ねる (m23g_red_held_overlaid)。
+   */
+  private historyReadStep(f: HistoryReadFrame): Step<{ rows: RowVersion[] }, HistoryReadFrame> {
+    const req = f.req;
+    if (!f.reached) {
+      f.reached = true;
+      if (req.epoch > this.applied) return wait(this.call("toEpoch", { epoch: req.epoch }));
+    }
+    if (!f.planned) {
+      f.planned = true;
+      return wait(this.call("schema", { deps: req.deps }));
+    }
+    if (!f.mine) {
+      this.enter({ deps: req.deps });
+      this.assertHandedTo(req.from, req.epoch, req.items.map((x) => x.span));
+      this.assertReadable(req.T, req.items.map((x) => x.span.table));
+      const mine: RowVersion[] = [];
+      const next: Ask[] = [];
+      for (const { span, up } of req.items) {
+        for (const s of this.sources(span, req.T, up)) {
+          if (s.held === "ask") {
+            next.push({ to: s.r.from_id, epoch: s.r.epoch, span: s.span, lo: req.T, up: s.start });
+            mine.push(...this.keptVersions(s.r, s.span, req.T));
+            continue;
+          }
+          mine.push(...this.handedBase(req.epoch, s, req.T));
+          if (this.faults.heldOverlaid && s.r) mine.push(...this.keptVersions(s.r, s.span, req.T));
+        }
+      }
+      f.mine = mine;
+      if (next.length === 0) return done({ rows: this.boundedVersions(newestVersions(mine)) });
+      return attempt({ kind: "peers", calls: this.historyReadCalls(next, req.T, req.deps) }, "chained");
+    }
+    if (!f.chained!.ok) throw this.askFailed(f.chained!.error);
+    return done({ rows: this.boundedVersions(newestVersions([...f.chained!.value.flatMap((a) => a.rows), ...f.mine])) });
   }
 
   /** 移動済みグループの intent は親で適用しない。応答が飛行中だと、適用した分が子に届かず消えるからである。 */
@@ -3459,7 +3858,14 @@ export class ShardKernel {
       const changed = this.faults.globalDdlFloor ? [ALL_OBJECTS] : this.faults.noFloorOnChange ? []
         : Object.entries(this.snap.objects).filter(([k, o]) => k !== ALL_OBJECTS && o.read === x.epoch).map(([k]) => k);
       if (changed.length > 0) {
-        const floor = this.faults.globalDdlFloor || this.faults.ddlFloorAtApply ? this.issue() : this.lastLogged(new Set(changed));
+        let floor = this.faults.globalDdlFloor || this.faults.ddlFloorAtApply ? this.issue() : this.lastLogged(new Set(changed));
+        // 残した行イメージ (渡した行と残した版) は、表定義の変更を受けない (docs/design-refresh-across-move.md の不変条件 E は、まだ
+        // 入れていない)。その表のイメージを持つシャードは、イメージを使う読み (受け持ち始める前の時刻の読み) を、床で断る。床は、
+        // 適用したときの時計である。イメージが要る時刻は、どれもそれより前である。Meta は、範囲の移動と表定義の遷移を同時に開かない
+        // (move-waits-ddl と ddl-waits-move) ので、イメージを作った移動は、この commit より前に閉じていて、その範囲の床も、渡した時刻も、
+        // このシャードの時計は越えている。
+        // 欠陥のスイッチ noRetainedFloor は、この床を置かない。
+        if (!this.faults.noRetainedFloor && this.retainsImagesOf(changed)) floor = Math.max(floor, this.hlc.value);
         if (floor > 0) {
           for (const k of changed) this.tableFloors.set(k, Math.max(this.tableFloors.get(k) ?? 0, floor));
           this.metaSet("ddl_floors", JSON.stringify([...this.tableFloors]));
@@ -4237,7 +4643,13 @@ export class ShardKernel {
 
   // ---- 手続き: 文の実行 ----
 
-  /** 時刻 T の状態 (と自分の未 commit write) の上で文を実行し、ROLLBACK する。 */
+  /**
+   * 時刻 T の状態 (と自分の未 commit write) の上で文を実行し、ROLLBACK する。
+   * 範囲のどこから答えるかは、読みの経路の述語 (sources) で決める (docs/design-refresh-across-move.md の不変条件 B)。T が、範囲を受け持ち
+   * 始めた時刻より前の部分は、同期区間に入る前に前の持ち主に尋ね (historyRead)、同期区間の中で、自分の残した版を重ねて、本体の行と
+   * 取り替えてから、文を実行する。尋ねてから入るまでに受け取りの記録が変われば、入口が尋ね直させる (不変条件 C)。全表の読みは、受け取り中の
+   * 範囲に掛かれば、受け取り終えるまで待ち (M23h の WAIT)、答える行を、T まで戻した後に claim で切る (BY_CLAIM)。
+   */
   private execStep(f: ExecFrame): Step<ExecRes, ExecFrame> {
     const req = f.req;
     if (!f.planned) {
@@ -4258,44 +4670,85 @@ export class ShardKernel {
       f.arrived = true;
       return wait(this.call("arrive", { groups: this.sksOf(req.spans) }));
     }
+    // 受け取り中の子は、全表の読みの claim が受け取り中の範囲に掛かるなら、受け取り終えるまで待つ (M23h の WAIT)。受け取りは、子が
+    // 自分で進める移動の手続きに合流して待つ。受け取った intent は、待った後で決着させ直す。
+    const receiving = this.waitForReceive(f, req.spans);
+    if (receiving) {
+      f.applied = undefined;
+      return receiving;
+    }
+    // 欠陥のスイッチ historyForWorker: 手放した区間の、手放した時刻より前の読みに、渡した行で答える。その範囲は、持ち主を確かめない。
+    const handed = this.faults.historyForWorker && req.T !== undefined ? this.handedToWorker(req.spans, req.T) : [];
+    const spans = handed.length > 0 ? req.spans.filter((s) => !handed.some((h) => h.span === s)) : req.spans;
     if (f.T === undefined) {
       this.observe(req.minTs);
       const first = req.T ?? this.issue();
       this.observe(first);
       f.T = first;
-      this.assertOwned({ spans: req.spans, writes: [], at: first });
-      return wait(this.call("settle", { spans: req.spans, T: first }), "applied");
+      this.assertOwned({ spans, writes: [], at: first });
+      this.assertOverlayOwned(req);
+      return wait(this.call("settle", { spans, T: first }), "applied");
     }
     // 時刻が未指定の読みは、決着させた取引より後の時刻で読む。先に取った T のままだと、
     // 読み取りの開始前に確定した書き込みが見えない。push した取引の c が新しい T 以下になり得るので、
     // 決着が起きなくなるまで取り直す。
     if (req.T === undefined && f.applied) {
       f.T = this.issue();
-      return wait(this.call("settle", { spans: req.spans, T: f.T }), "applied");
+      return wait(this.call("settle", { spans, T: f.T }), "applied");
     }
+    if (f.applied === undefined) return wait(this.call("settle", { spans, T: f.T }), "applied");
     const T = f.T;
-    const applied = f.applied!;
+    const applied = f.applied;
     // T を指定した autocommit の読み (複数シャードの読み) も同じである。T は対象シャードの時計の最大値だが、
     // phase 2 が届いていない参加者の時計は commit 時刻に追いついていない。anchor の時計が進んでいると c > T になり、
     // そのまま T で読むと、開始前に確定して応答まで返った書き込みが見えない。T を取り直させる。
     if (req.T !== undefined && req.realtime && applied > T && !this.faults.noRealtimeBump) throw new ReadTooOld(`moved at ${this.hlc.value}`);
+    // 受け持ち始めた時刻より前の部分を、前の持ち主に尋ねる (不変条件 B)。intent は、ここまでに、自分で決着させてある (前の持ち主は intent を
+    // 見ない)。
+    if (f.asks === undefined) {
+      const asks = this.readAsks(spans, T);
+      f.asks = asks.map(askKey);
+      f.answers = undefined;
+      if (asks.length > 0) return attempt({ kind: "peers", calls: this.historyReadCalls(asks, T, req.deps) }, "answers");
+    }
+    if (f.answers && !f.answers.ok) throw this.askFailed(f.answers.error);
     // ここから先は待たない。intent の決着を待っている間に DDL が適用されていたら、この文は古い計画である。入口で断るのと同じに、
     // ここで断る。断らないと、読むだけの取引が、古い計画の読みの答えを、検証なしでそのまま使う
-    // (test/stale-plan-after-wait.test.ts)。
-    const sec = this.enter({ deps: req.deps, spans: req.spans, writes: [], at: T });
+    // (test/stale-plan-after-wait.test.ts)。入口は、尋ねた読みが、いまの受け取りの記録から決まる尋ねと同じであることも確かめる (不変条件 C)。
+    let sec: Section<Check>;
+    try {
+      sec = this.enter({ deps: req.deps, spans, writes: [], at: T, asked: f.asks });
+    } catch (e) {
+      if (!(e instanceof Reask)) throw e;
+      // 尋ねた範囲が、答えを待つ間に動いて戻った。グループを引き取り直し、intent を決着させ直して、いまの記録で尋ね直す。
+      this.reask(f);
+      f.arrived = undefined;
+      f.applied = undefined;
+      return this.execStep(f);
+    }
+    this.assertOverlayOwned(req);
     this.count(req.write ? "writes" : "reads", req.spans);
-    if (req.fresh && req.spans.some((s) => this.changedSince(sec, s, T))) {
+    if (req.fresh && spans.some((s) => this.changedSince(sec, s, T))) {
       throw new ReadTooOld(`moved at ${this.hlc.value}`);
     }
+    // 尋ねた部分。入口で確かめた尋ね (readAsks) と同じである。同じ範囲は 1 度だけ取り替える。
+    const asked = [...new Map(spans.flatMap((s) => this.askedSpans(s, T)).map((s) => [encode(s.span), s])).values()];
+    if (asked.length > 0 || handed.length > 0) this.assertReadable(T, [...asked, ...handed].map((s) => s.span.table));
     const delta = this.deltaAfter(T, req.spans);
+    const answered = asked.length > 0 ? this.overlaid(asked, f.answers!.ok ? f.answers!.value : [], T) : [];
+    const former = handed.flatMap((h) => this.handedBase(h.fence.epoch, this.sources(h.span, T, h.before)[0]!, T));
+    const cuts = this.claimCuts(spans, delta);
     const overlay = (req.overlay ?? []).map((c) => ({ table: c.table, pk: c.pk, image: c.after }));
     try {
-      if (delta.length === 0 && overlay.length === 0 && !req.write) {
+      if (delta.length === 0 && overlay.length === 0 && !req.write && asked.length === 0 && handed.length === 0 && cuts.length === 0) {
         // 差分がなければ本体がそのまま T の状態なので、トランザクションは要らない。
         return done({ ...this.run(sec, req), T, hlc: this.hlc.value, epoch: this.epoch });
       }
       const out = this.rollback(() => {
         this.restore(delta);
+        if (asked.length > 0) this.replaceRows(asked.map((s) => s.span), answered);
+        if (handed.length > 0) this.replaceRows(handed.map((h) => h.span), former);
+        this.cut(cuts);
         if (overlay.length) setBasedRestore(this.b, (t) => this.def(t), overlay);
         return this.run(sec, req);
       });
@@ -4456,6 +4909,9 @@ export class ShardKernel {
     // 時計は、版を確かめた後、持ち主を確かめる前に進める。版の古い要求の T は、時計に取り込まない。
     this.enter({ deps: req.deps });
     this.observe(req.T);
+    // 全表の範囲の claim が受け取り中の範囲に掛かるなら、受け取り終えるまで待つ (読みと同じ。M23h の WAIT)。
+    const receiving = this.waitForReceive(f, req.spans);
+    if (receiving) return receiving;
     // 確定の検証の窓 (書く行と読んだ範囲の、それぞれの下限から) が、受け持ち始めた時刻より前から始まるなら、同期区間に入る前に、
     // 前の持ち主に尋ねる。所有を、取引の T では確かめない (docs/design-refresh-across-move.md の不変条件 D)。
     const windows = this.windowsOf(req.T, req.writes, req.spans);
@@ -4505,6 +4961,8 @@ export class ShardKernel {
       f.waitedLocks = true;
       return wait(this.call("foreignLocks", { txn: req.txn, writes: req.writes }));
     }
+    const receiving = this.waitForReceive(f, req.spans);
+    if (receiving) return receiving;
     const asking = this.ask(f, this.windowsOf(req.T, req.writes, req.spans), req.deps, true);
     if (asking) return asking;
     try {
@@ -4613,6 +5071,10 @@ export class ShardKernel {
 
     // anchor 自身の参加者としての確かめの窓が、受け持ち始めた時刻より前から始まるなら、先に、前の持ち主に尋ねる。確定の時刻を決める
     // 同期区間 (下) は待てないので、その前に済ませる。区間の入口が尋ね直しを求めたら (Reask)、ここへ戻る。
+    if (!f.acks) {
+      const receiving = this.waitForReceive(f, self.spans);
+      if (receiving) return receiving;
+    }
     const asking = this.ask(f, this.windowsOf(req.T, self.writes, self.spans), self.deps, true);
     if (asking) return asking;
     if (!f.acks) {
@@ -4870,6 +5332,7 @@ export class ShardKernel {
     unchanged: { step: this.unchangedStep },
     refresh: { step: this.refreshStep },
     history: { step: this.historyStep },
+    historyRead: { step: this.historyReadStep },
     syncSchema: { step: this.syncSchemaStep },
     commit: { step: this.commitStep, exit: this.commitExit },
     drive: { step: this.driveStep },

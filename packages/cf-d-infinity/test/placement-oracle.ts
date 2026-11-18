@@ -36,7 +36,7 @@
 // ここでは許す。分割の前に動いた範囲を読んだ取引の文は、移動の時刻より前の時刻で読もうとして `read too old` で断られ、動いた行を
 // 書いたか行ロックを取って読んだ取引の文は、範囲表を取り替えずに競合で断られる (未解決の問題 37)。COMMIT は、取引が分割の前に
 // 動いた範囲を読むか書くかしていると、`read too old` か、書いた行が動いたという競合で断られる (同じく 37。
-// test/open/locking-transaction-commit-after-split.test.ts)。COMMIT の競合はもともと許しているので、ここは緩いままである。
+// 2026-11-17 から、読んだ範囲だけを持つ取引は分割をまたぐ。test/transaction-across-split.test.ts)。COMMIT の競合はもともと許しているので、ここは緩いままである。
 // 2026-11-17 から、COMMIT は、読んだ範囲をいまの持ち主へ送り、`not owner` では失敗しない (前は、seed 1 から 200 で、sim の COMMIT の
 // 69 回が `not owner` だった)。COMMIT の `not owner` は、文と同じく、違いとして報告する。
 // 分割の前の手順だけをほかと比べ、後はモデルとだけ比べる。
@@ -740,7 +740,8 @@ export function checkTrace(s: Script, t: Trace, m: Model): Verdict {
           break;
         }
         // 分割の後の、範囲の床の拒否 (docs/overview.md の Growing)。やり直してよい誤りで、文は何も変えていない。分割の前に動いた範囲を
-        // 読んだ取引は、読んだ行が変わっていなくても、ここで断られる (未解決の問題 37、test/open/transaction-across-split.test.ts)。
+        // 読んだ取引は、2026-11-17 までは、読んだ行が変わっていなくても、ここで断られた (未解決の問題 37。いまは、新しい持ち主が前の持ち主に
+        // 尋ねて答える。test/transaction-across-split.test.ts)。
         // ただし、取引の最初の文なら、断られる前に読む時点 T が決まっていることがある (複数シャードの読みは、送る前に T を選ぶ)。
         // 次の文は、この時点から後のどこでも読んでよいものとする。
         if (first) {

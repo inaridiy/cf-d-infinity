@@ -770,16 +770,16 @@ interface KernelMarks {
   arrived: Map<string, { m: number; epoch: number }>;
   incoming: { start: number; end: number; from_id: string; epoch: number }[];
   fenced: { start: number; end: number; to: string; done: number; epoch: number }[];
-  floors: { start: number; end: number; m: number }[];
+  /** 受け取りの記録 (受け取り終えた記録の m が、範囲の床である)。 */
+  receives: { start: number; end: number; from_id: string; epoch: number; since: number; m: number | null }[];
   maxArrived: number;
-  maxFloor: number;
 }
 
 /** シャード id のメモリの印を、比べられる文字列の組にする。 */
 function marksOf(c: SimCluster, id: string): Record<string, string[]> {
   const k = (c.cores.get(id) as unknown as { k: KernelMarks }).k;
   // 名前が変わったら、ここで落とす (黙って比べなくなるのを防ぐ)。
-  if (!(k.moved instanceof Map) || !(k.arrived instanceof Map) || !Array.isArray(k.incoming) || !Array.isArray(k.fenced) || !Array.isArray(k.floors)) {
+  if (!(k.moved instanceof Map) || !(k.arrived instanceof Map) || !Array.isArray(k.incoming) || !Array.isArray(k.fenced) || !Array.isArray(k.receives)) {
     throw new Error("test/history.ts marksOf: the move marks of ShardKernel (src/shard/kernel.ts) were renamed; update KernelMarks");
   }
   return {
@@ -787,8 +787,8 @@ function marksOf(c: SimCluster, id: string): Record<string, string[]> {
     arrived: [...k.arrived].map(([g, v]) => `${g} epoch ${v.epoch} m ${v.m}`).sort(),
     incoming: k.incoming.map((x) => `[${x.start}, ${x.end}) from ${x.from_id} epoch ${x.epoch}`).sort(),
     fenced: k.fenced.map((x) => `[${x.start}, ${x.end}) to ${x.to} epoch ${x.epoch}${x.done ? " done" : ""}`).sort(),
-    floors: k.floors.map((f) => `[${f.start}, ${f.end}) m ${f.m}`).sort(),
-    max: [`arrived ${k.maxArrived}`, `floor ${k.maxFloor}`],
+    receives: k.receives.map((r) => `[${r.start}, ${r.end}) from ${r.from_id} epoch ${r.epoch} since ${r.since}${r.m === null ? "" : ` m ${r.m}`}`).sort(),
+    max: [`arrived ${k.maxArrived}`],
   };
 }
 

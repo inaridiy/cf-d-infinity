@@ -330,6 +330,34 @@ export interface HistoryReq {
   deps: Dep[];
 }
 
+/**
+ * 前の持ち主への、古い読みの尋ね (ShardApi.historyRead。docs/design-refresh-across-move.md の不変条件 B)。
+ *   from   尋ねたシャード。
+ *   epoch  尋ねたシャードが、その範囲を受け取った移動の move-start の epoch。尋ねられたシャードは、その移動の渡した側でなければ断る。
+ *   T      読みの時刻。
+ *   items  尋ねる範囲と、尋ねたシャードがそこを受け持ち始めた時刻 up (グループの到着の m か、範囲の床)。全表の範囲の claim は、その
+ *          移動で受け取った区間に切ってある。
+ *   deps   読みが頼る表定義のもの (要求から、そのまま運ぶ)。
+ */
+export interface HistoryReadReq {
+  from: string;
+  epoch: number;
+  T: Ts;
+  items: { span: Span; up: Ts }[];
+  deps: Dep[];
+}
+
+/**
+ * 行の版。前の持ち主の古い読みの答えである。c は、その版を作った確定の時刻で、null は土台 (渡した行を、その期間の確定で T まで戻した
+ * もの。時刻を持たず、どの版よりも古いものとして比べる)。image が null なら、その版で行はない。
+ */
+export interface RowVersion {
+  table: string;
+  pk: string;
+  sk: string;
+  c: Ts | null;
+  image: Tuple | null;
+}
 
 export interface Participant {
   shard: string;
@@ -377,6 +405,14 @@ export interface ShardApi {
    * not owner で断る。
    */
   history(req: HistoryReq): Promise<{ ok: boolean; reason?: string }>;
+  /**
+   * 前の持ち主への、古い読みの尋ね (docs/design-refresh-across-move.md の不変条件 B、モデル M23c、M23g、M23h)。範囲を受け取ったシャードが、
+   * 受け持ち始める前の時刻 T の行を、その受け取りの渡した側に尋ねる。尋ねられたシャードは、T にその区間を持っていた部分には、渡した行を、
+   * その期間の確定だけで T まで戻した土台を答え、持っていなかった部分は、さらに前の持ち主に尋ねて、自分の残した版を重ねる。intent は
+   * 見ない。答えるのは、尋ねたシャードが、その移動 (epoch) の受け取った側であるときだけである。Worker の要求には、今までどおり、渡した
+   * 範囲を not owner で断る。
+   */
+  historyRead(req: HistoryReadReq): Promise<{ rows: RowVersion[] }>;
   /**
    * 表を消す前の確認 (mode guard の遷移)。atLeast の epoch (その遷移の prepare。表の書き込み禁止) まで列を適用した後で、spans に
    * from より後の変更も intent もないかを答える。from は、取引がその範囲を読んだ時刻である。読みの要求が時刻を運ぶので、
@@ -865,6 +901,51 @@ export interface Faults {
    */
   wideFloorNewest?: boolean;
   wideFloorOldest?: boolean;
+  // ---- 範囲の移動をまたぐ読み (docs/design-refresh-across-move.md の不変条件 B。モデル M23c、M23d、M23g、M23h) ----
+  // 前からある servePastMove (受け持ち始める前の時刻の読みと確かめに、自分の行と記録だけで答える。m23c_red_child_below)、noRangeFloor、
+  // staleWideRead も、この不変条件のスイッチである。
+  /**
+   * 尋ねた側が、前の持ち主の答えに、自分の残した版を重ねない (m23c_red_no_merge、m23c_red_prev_above)。pull に乗った intent を、受け持ち
+   * 始める前の時刻で適用した確定と、グループが届いた後、範囲の床より前の確定を落とす。
+   */
+  historyNoOverlay?: boolean;
+  /**
+   * 残した版を、変更ログとは別に残さず、重ねる版を変更ログから取る (M23d の m23d_red_log_only。2 回目の実装の枝の 1 回目の形)。変更ログは
+   * 確定の時刻で世代を分けるので、受け持ち始める前の時刻の版は、読みの時刻より先に切り詰められる。
+   */
+  keptLogOnly?: boolean;
+  /** 残した版を、logLowWater がその版の確定の時刻以上になったところで消す (M23d の m23d_red_keep_until_c)。 */
+  keptUntilC?: boolean;
+  /** ack で、渡した行を残さずに消す (foundation-4 までの ack。M23c の m23c_red_no_retain)。前の持ち主は、尋ねられても T の行を答えられない。 */
+  dropHandedRows?: boolean;
+  /**
+   * 渡したシャードが、範囲表の古い Worker の、手放した時刻より前の T の読みに、not owner で断らずに、渡した行で答える (m23c_red_no_epoch)。
+   * いまの持ち主の残した版と intent の扱いを落とす。
+   */
+  historyForWorker?: boolean;
+  /**
+   * 前の持ち主が、受け持った期間に限らず、変更ログの全部の確定で、渡した行を T まで戻す (M23g の m23g_red_no_window)。範囲が戻った後の
+   * 期間の確定の before-image を、前の期間の行として答える。
+   */
+  historyAllPeriods?: boolean;
+  /**
+   * 前の持ち主が、T にその区間を持っていた部分にも、残した版を重ねる (M23g の m23g_red_held_overlaid)。残した版は、時刻を持たない土台に
+   * 勝つので、土台にある新しい確定を隠す。
+   */
+  heldOverlaid?: boolean;
+  /**
+   * 全表の読みが、claim の外の行も答える (M23h の m23h_red_ignore_claim)。読み手の範囲表のほうが新しいときの、子へ渡す行と、送り出して
+   * ack を待つ行と、変更ログの before-image で戻った、渡した行である。
+   */
+  wideReadIgnoresClaim?: boolean;
+  /** 受け取り中の子が、全表の読みの claim が受け取り中の範囲に掛かっても、受け取り終えるのを待たずに答える (M23h の m23h_red_no_wait)。 */
+  wideReadNoWait?: boolean;
+  /**
+   * 渡した行か残した版を持つシャードが、その表の形を変える表定義の変更を適用するときに、表の床を置かない。渡した行と残した版は、表定義の
+   * 変更を受けないので (不変条件 E はまだ入れていない)、床がなければ、受け持ち始める前の時刻の読みが、DDL の前の形のイメージで答える
+   * (M23j の m23j_red_no_reshape_*、m23j_red_no_floor と同じ形)。不変条件 E が入るまでの守りを外すスイッチである。
+   */
+  noRetainedFloor?: boolean;
   /**
    * prepare を適用したシャードが、fence の表への書き込みを断らない (M21 の m21_red_no_fence、_trial_no_fence、_drop_no_fence)。
    */
@@ -980,9 +1061,10 @@ export class ReadTooOld extends Error {
 // listGroups、pull、finishMove の epoch は省けない。pull の応答は、piece の配列から PullRes になり、親が渡し終えた移動には「渡し終えた」と
 // 時刻を答える。finishIncoming は、区間ではなく epoch で受け取りを名指しする。版 10 の子は「渡し終えた」の答えを読めず、版 10 の親は
 // 終わった移動の pull に渡し直すので、版 10 の要求は受け付けない。
-// 版 12 (2026-11-17): 範囲の移動をまたぐ確かめを、いまの持ち主が前の持ち主に尋ねて埋める (docs/design-refresh-across-move.md の不変条件 C と D)。
-// refresh が要求した側の epoch を運び、新しい入口 history で、範囲を受け取ったシャードが渡した側に窓の前の部分を尋ねる。版 11 のシャードは
-// history に答えられず、移動の前の時刻からの確かめを断るだけなので、版 11 の要求は受け付けない。
+// 版 12 (2026-11-17): 範囲の移動をまたぐ読みと確かめに、いまの持ち主が前の持ち主に尋ねて答える (docs/design-refresh-across-move.md の
+// 不変条件 B、C、D)。refresh が要求した側の epoch を運ぶ。新しい入口が 2 つある。history で、範囲を受け取ったシャードが渡した側に、確かめの
+// 窓の前の部分を尋ね、historyRead で、受け持ち始める前の時刻の行を尋ねる。版 11 のシャードは、どちらにも答えられず、移動の前の時刻の
+// 読みと確かめを断るだけなので、版 11 の要求は受け付けない。
 export const PROTOCOL_VERSION = 12;
 export const MIN_PROTOCOL_VERSION = 12;
 

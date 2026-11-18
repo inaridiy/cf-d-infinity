@@ -9,11 +9,9 @@
 //   5. refresh を通すと、s1 は行 a の範囲を手放しているので断る。取引は範囲表を取り直し、行 a の範囲を s2 へ送り直す
 //      (src/client/db.ts の Txn.refreshTo)。止めていた s1 の答えを通す。
 //
-// いまのシャードは、受け持ち始めた時刻より前の時刻からの確かめを断るので、T は進まない。取引は、範囲表を取り替えず、スナップショットの
-// まま読み続ける。s0 への送り直しも、止めていた s1 の答え (移動の前に、移る行も含めて答えている) も、前の範囲表の答えで、文は、T0 の
-// 全部の行を数える (前の持ち主に尋ねる規則が入るまで、T は移動の時刻をまたげない。不変条件 B と D)。
-// モデルのシャードは、その確かめに答える。シャードの欠陥のスイッチ servePastMove でモデルのシャードの代わりにすると (行 a は書かれて
-// いないので、s2 が受け取った行は T0 の行である)、T が進み、s1 の答えは T0 の古い答えになる (Txn.call の stale)。
+// 新しい持ち主 s2 は、受け持ち始めた時刻より前からの確かめを、前の持ち主 s1 に尋ねて答える (不変条件 D)。行 a は書かれていないので、
+// 確かめは通り、T が進み、s1 の答えは T0 の古い答えになる (Txn.call の stale)。2026-11-17 に不変条件 D が入るまでは、新しい持ち主が
+// 確かめを断り、T は進まず、文は前の範囲表の答えで T0 の全部の行を数えていた。
 // 読み直しの要求の claim を、取り替えた後の範囲表で作ると (欠陥のスイッチ claimAtSend)、s2 へ移った区間を、どのシャードにも尋ねない。
 // 数え上げは移った行を落とす。正しい振る舞いは、全部の行を数えるか、文か取引を誤りで終えることである。全表の読みの区間の検査
 // (test/sim.ts の checkTiling) が、抜けた区間を報告する。
@@ -78,16 +76,11 @@ describe("a transaction's whole-table read whose answer from one shard turned st
     releaseReply();
     return { out: await counted, moved: moving.length };
   };
-  it("counts every row or fails, and never drops the rows that moved", async () => {
-    const { out } = await scenario({});
-    // T は進まず、文は、前の範囲表の答え (s0 の送り直しと、s1 が移動の前に答えたもの) で揃う。
-    expect(out).toEqual({ n: ROWS });
-  });
-  it("counts every row at the advanced T when the new owner answers below its arrival (the model's shard)", async () => {
-    expect((await scenario({}, { servePastMove: true })).out).toEqual({ n: ROWS });
+  it("counts every row at the advanced T: the new owner asks the former owner about the window below its arrival", async () => {
+    expect((await scenario({})).out).toEqual({ n: ROWS });
   });
   it("claimAtSend: the request sent again to s1 claims only what s1 holds now, and the count drops the rows that moved", async () => {
-    const { out, moved } = await scenario({ claimAtSend: true }, { servePastMove: true });
+    const { out, moved } = await scenario({ claimAtSend: true });
     expect(out).toEqual({ n: ROWS - moved });
     // ここで確かめた報告は、試験の後の検査 (test/setup.ts) に渡さない。
     expect(allTilingProblems.splice(0)).toEqual([expect.stringMatching(/table t, routing at epoch \d+: did not ask s2/)]);

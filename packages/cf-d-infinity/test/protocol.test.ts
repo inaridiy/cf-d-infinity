@@ -34,6 +34,11 @@ function wireSample(): string {
   const history: Parameters<ShardApi["history"]>[0] = {
     from: "s1", epoch: 11, items: [{ span: { kind: "table", table: "t", claim: [{ start: 0, end: SUBSLOTS }] }, lo: 5, up: 8 }], deps: [{ name: "t", epoch: 4 }],
   };
+  // 同じく、受け持ち始める前の時刻 T の行を尋ね、行の版 (土台は c が null) で答える (版 12 から。不変条件 B)。
+  const historyRead: [Parameters<ShardApi["historyRead"]>[0], Awaited<ReturnType<ShardApi["historyRead"]>>] = [
+    { from: "s1", epoch: 11, T: 5, items: [{ span: { kind: "sk", table: "t", sk: keyString(["a"]) }, up: 8 }], deps: [{ name: "t", epoch: 4 }] },
+    { rows: [{ table: "t", pk: keyString([1n]), sk: keyString(["a"]), c: null, image: ["i1", null, "tx"] }, { table: "t", pk: keyString([2n]), sk: keyString(["a"]), c: 3, image: null }] },
+  ];
   // 書き込みの応答は、文が入れた行を、入れた順に運ぶ (版 7 から。lastInsertRowid はこれだけから決める)。
   const written = { changes: [change], inserted: [{ table: "t", pk: keyString([1n]) }], count: 1 } satisfies Partial<ExecRes>;
   // 表定義の遷移の prepare を適用したかを尋ねる要求と、その答え (版 8 から。docs/design-catalog-epoch.md の段 3)。
@@ -49,6 +54,7 @@ function wireSample(): string {
     encode(renew),
     encode(refresh),
     encode(history),
+    encode(historyRead),
   ].join("\n");
 }
 
@@ -90,7 +96,7 @@ const WIRE: Record<number, string> = {
   9: "4e20b5834a72831a",
   10: "fb3d9f42b31bd937",
   11: "96ef29c9127e33f0",
-  12: "58d8cf1665eb8488",
+  12: "e11464fe095c8a81",
 };
 
 describe("protocol version", () => {

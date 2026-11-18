@@ -4,8 +4,9 @@
 //   1. 取引が、s0 に残る行を読む。T = T0。
 //   2. 取引が、後で動く行 a の読みを s0 へ送る。s0 は T0 で答える。その応答は、試験が止めておく。
 //   3. その間に、s0 の上の半分 (行 a を含む) が s1 へ移る。
-//   4. 同じ取引の別の文 (移った別の行の読み) を、並べて流す。s0 は `not owner` で断り、取引は範囲表を取り替えて、文を s1 へ送る。
-//      s1 は `moved at m` と答え、取引は、記録した読み (1 の行だけ) が変わっていないことを確かめて、T を m へ進める。
+//   4. 別の接続が、移った別の行 b を、移動の後に s1 で書く。同じ取引の別の文 (b の読み) を、並べて流す。s0 は `not owner` で断り、取引は
+//      範囲表を取り替えて、文を s1 へ送る。s1 は、b に T0 より新しい確定があるので `moved at` と答え (fresh な読み)、取引は、記録した読み
+//      (1 の行だけ) が変わっていないことを確かめて、T を進める。
 //   5. 止めていた応答を通す。T0 の古い答えなので、取引は使わずに、行 a を s1 で読み直す。捨てた答えの範囲は、s0 のものとして記録に
 //      残っている (範囲は、応答が届いたときに記録する)。
 //   6. 取引が、s0 に残る行を書いて COMMIT する。誰も、取引が読んだ行を書いていない。
@@ -58,8 +59,9 @@ describe("a transaction that took a newer range table before an answer of the ol
     expect(holding).toBe(true);
     await split(c, "s0", "s1", { range: { start: HALF, end: REGION_TOKENS } });
 
-    // 同じ取引の別の文。取引の範囲表を取り替え、T を移動の時刻へ進める。
-    expect((await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(moving[1]!)])).rows).toEqual([{ v: moving[1]! }]);
+    // 同じ取引の別の文。取引の範囲表を取り替え、T を、b の確定の後へ進める。
+    await admin.query("UPDATE t SET v = -1 WHERE id = ?", [BigInt(moving[1]!)]);
+    expect((await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(moving[1]!)])).rows).toEqual([{ v: -1 }]);
     expect(tx.T!).toBeGreaterThan(T0);
     release();
     expect((await pending).rows).toEqual([{ v: moving[0]! }]);

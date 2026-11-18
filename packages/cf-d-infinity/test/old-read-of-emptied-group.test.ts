@@ -5,11 +5,13 @@
 // 読むだけの取引は、確定のときに検証を受けない (Txn.commit)。同じ行を 2 回読んで違う答えを得たまま、あるいは別の取引の変更の
 // 半分だけを見たまま、確定してしまう。どちらも、どの直列な実行にも現れない (AGENTS.md の規則 5)。2026-11-14 までの欠陥である。
 //
-// 行のあるグループには、この穴はなかった。親が時刻 m を発行して運び、子は T < m の読みを ReadTooOld で断る (到着の記録)。
-// 空になったグループは運ばれないので、子に到着の記録がない。いまは、子が、範囲の移動を終えるときに受け取った時刻 m を、範囲と
-// 一緒に残す (__incoming の終えた行。範囲の床)。その範囲のキーを T < m で読む要求は、到着の記録があってもなくても、断る。
-// m は、親が fence の後に発行した時刻で、親がその範囲に確定したどの書き込みよりも大きい。確かめるのは、核の持ち主の確かめ
-// (src/shard/kernel.ts の assertOwned) で、読みも、確定の検証も、同じ所を通る。
+// 行のあるグループには、この穴はなかった。親が時刻 m を発行して運び、子は T < m の読みを、到着の記録で、移動の前の時刻の読みと分かる。
+// 空になったグループは運ばれないので、子に到着の記録がない。子は、範囲の移動を終えるときに受け取った時刻 m を、範囲と一緒に残す
+// (__incoming の終えた行。範囲の床)。その範囲のキーを T < m で読む要求には、到着の記録があってもなくても、前の持ち主 (親) に尋ねて、
+// T の時点の行を答える (docs/design-refresh-across-move.md の不変条件 B、M23c の m23c_green_empty)。親は、削除の before-image を
+// 変更ログに持っている。m は、親が fence の後に発行した時刻で、親がその範囲に確定したどの書き込みよりも大きい。読みの時刻を範囲の床と
+// 比べるのは、読みの経路の述語 (src/shard/kernel.ts の sources) で、読みも、確定の検証も、同じ所を通る。2026-11-17 に古い読みが入るまでは、
+// 子は、こういう読みを `read too old` で断っていた。
 //
 // 古い T が子に届く経路として確かめたのは、取引が接続をまたいで続く場合である (Hrana の baton。Db.dump と Db.restore)。
 // 組み立て直した取引は、T を保ったまま、新しい範囲表で送り先を決める。
@@ -54,8 +56,8 @@ async function resumed(c: SimCluster, from: Db): Promise<Db> {
 /** 読みの答え。行か、誤りの文面。 */
 const answer = (db: Db, id: number) => db.query("SELECT n FROM t WHERE id = ?", [id]).then((r) => r.rows, (e: Error) => e.message);
 
-// 正しい答えは、T の時点の行か、やり直せる誤りである。子は T の時点の行を持っていないので、断ることになる。
-const REFUSED = /^read too old: moved at \d+/;
+// 正しい答えは、T の時点の行である。子は T の時点の行を持っていないので、親に尋ねる。
+const AT_T = [{ n: 1 }];
 
 /** 取引が行を読み、別の接続がその行を消し、範囲が s1 へ移り、取引が別の接続で同じ行を読む。between は、分割の後、読みの前にする。 */
 async function readTwice(faults?: Faults, between?: (c: SimCluster) => Promise<void>, clientFaults?: ClientFaults) {
@@ -74,8 +76,10 @@ async function readTwice(faults?: Faults, between?: (c: SimCluster) => Promise<v
 }
 
 describe("a transaction that reads, at its old read time, a group the parent emptied before a split moved it", () => {
-  it("does not see the delete on its second read of the same row", async () => {
-    expect((await readTwice()).again).toMatch(REFUSED);
+  it("does not see the delete on its second read of the same row: the child asks the parent and answers the row as of T", async () => {
+    const r = await readTwice();
+    expect(r.again).toEqual(AT_T);
+    expect(r.c.net.log.some((m) => m.method === "historyRead" && m.from === "s1" && m.to === "s0")).toBe(true);
   });
 
   it("put back (m5b_red_emptied): without the range floor, the second read of the same row says 'no rows'", async () => {
@@ -97,33 +101,34 @@ describe("a transaction that reads, at its old read time, a group the parent emp
     const second = await resumed(c, first);
     // 残る行は、書き換えの前の値である (親が変更ログから戻す)。移る行も、削除の前でなければならない。
     expect({ staying: await answer(second, staying), moving: await answer(second, moving) })
-      .toEqual({ staying: [{ n: 1 }], moving: expect.stringMatching(REFUSED) });
+      .toEqual({ staying: [{ n: 1 }], moving: AT_T });
   });
 
-  it("is refused after the child restarted, too (m5b_red_floor_volatile): the floor is read back from storage", async () => {
+  it("answers as of T after the child restarted, too (m5b_red_floor_volatile): the floor is read back from storage", async () => {
     const r = await readTwice(undefined, async (c) => c.restart("s1"));
-    expect(r.again).toMatch(REFUSED);
+    expect(r.again).toEqual(AT_T);
   });
 
-  it("is refused by a read of the whole table as well", async () => {
+  it("is answered as of T by a read of the whole table as well", async () => {
     const count = (db: Db) => db.query("SELECT count(*) AS n FROM t").then((r) => r.rows, (e: Error) => e.message);
-    // 全表の読みは、子の受け取った範囲の全部に掛かる。子は、床より前の T では答えない。行を 1 つも運ばなかった移動では、到着の記録が
-    // ないので、床がなければ子は T に関わらず答える。
-    expect(await count((await readTwice()).second)).toMatch(REFUSED);
-    // 床がなければ、T を進める確かめも通ってしまう。取引は、1 回目に読んだ行の範囲を、いまの持ち主 (子) へ分け直して確かめに送る
-    // (Txn.rehome。docs/design-refresh-across-move.md の不変条件 A の規則 5)。子は、親での削除を知らないまま「変わっていない」と答え、
-    // T が削除の後へ進み、取引は、1 回目に読んだ行が消えた後の 1 行を数える。分け直した確かめの安全は、子が、床より前の時刻の
-    // 確かめを断ることに頼る (test/check-below-arrival.test.ts)。
+    // 全表の読みは、子の受け取った範囲の全部に掛かる。子は、床より前の T では、claim を親に尋ねる。T の時点の 2 行である。
+    expect(await count((await readTwice()).second)).toEqual([{ n: 2 }]);
+    // 床がなければ、行を 1 つも運ばなかった移動の子は、T に関わらず自分の行 (なし) で答える。T を進める確かめも通ってしまう。取引は、
+    // 1 回目に読んだ行の範囲を、いまの持ち主 (子) へ分け直して確かめに送る (Txn.rehome)。子は、親での削除を知らないまま「変わっていない」と
+    // 答え、T が削除の後へ進み、取引は、1 回目に読んだ行が消えた後の 1 行を数える。
     expect(await count((await readTwice({ noRangeFloor: true })).second)).toEqual([{ n: 1 }]);
-    // 分け直さなければ (欠陥のスイッチ noRehome。2026-11-17 までの形)、確かめは範囲を渡した親へ行って断られ、取引は T のまま読む。
-    // 消した行を親が変更ログから戻して数えるので、合計は T の時点の 2 行に合う。
-    expect(await count((await readTwice({ noRangeFloor: true }, undefined, { noRehome: true })).second)).toEqual([{ n: 2 }]);
+    // 分け直さなくても (欠陥のスイッチ noRehome)、床のない子は、T の読みに行なしと答える。親は、渡した区間の行を claim で切って答えない
+    // (M23h の BY_CLAIM)。2026-11-17 に claim で切るまでは、親が、消した行を変更ログから戻して claim の外でも数え、偶然、2 行に合っていた。
+    expect(await count((await readTwice({ noRangeFloor: true }, undefined, { noRehome: true })).second)).toEqual([{ n: 1 }]);
   });
 
   it("keeps the move time of the receive when the end of the move is reported again", async () => {
     const { c, range, moving, second } = await readTwice();
-    // 範囲の中のキーを古い T で読み、断られた文面から床を読む。
-    const floor = async () => Number(/moved at (\d+)/.exec(String(await answer(second, moving)))![1]);
+    // 子の受け取りの記録の床を読む。古い T の読みは、床より前なので、親に尋ねて答える。
+    const floor = async () => {
+      expect(await answer(second, moving)).toEqual(AT_T);
+      return c.backends.get("s1")!.exec("SELECT m FROM __incoming")[0]!.m as number;
+    };
     const m = await floor();
     // 受け取り終えた移動に、もう一度届いても、その受け取りの m は変わらない。小さい m でも大きい m でも同じで、再起動の後も同じである。
     // 段 4 より前は、大きい m なら床を上げた (同じ区間の、ほかの受け取りの行の m も書き換えた)。受け取りの記録は、受け取りごとに、

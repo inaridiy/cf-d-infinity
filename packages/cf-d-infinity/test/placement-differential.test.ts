@@ -50,7 +50,7 @@ describe(`transactions interleaved with other connections' writes give the same 
 // 書く。分割しない置き場所と比べるのは、待たされたかどうかと、取引の文と COMMIT の結果と、最後の表である。pull の応答を止めて、その間に
 // 延長 (取引の文) と ROLLBACK を入れる実行と、親を再起動する実行と、取引が 3 秒放っておかれる実行を含める。
 // foundation-4 (517b674) は、ロックを親に残し、分割の後の書き込みを待たせず、取引の COMMIT を競合で断る (未解決の問題 37、不変条件 F。
-// test/open/locking-transaction-commit-after-split.test.ts)。分割の置き場所だけの違いは、既定の実行では数えて伏せ、最後の試験が、伏せた
+// docs/design-refresh-across-move.md)。分割の置き場所だけの違いは、既定の実行では数えて伏せ、最後の試験が、伏せた
 // 違いがまだ起きることを確かめる。OPEN=1 では伏せない。置き場所に依らずに確かめること (更新の消失、取引の後に残るロック、最後の表と結果の
 // 食い違い) は、伏せない。
 describe(`a transaction that holds a row lock across a split of the row's range, with another connection's writes (generator 8${OPEN ? "" : "; differences of the split placement alone are counted, not reported"})`, () => {

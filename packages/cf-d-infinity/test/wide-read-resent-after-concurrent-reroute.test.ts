@@ -4,8 +4,9 @@
 //   1. 取引が、s0 に残る行を読む。T = T0。
 //   2. 取引の全表の読みを、s0 と s1 へ送る。どちらも T0 で答える。s0 の答えは、試験が止めておく。
 //   3. その間に、s0 の上の半分が s2 へ移る。
-//   4. 同じ取引の別の文 (移った行の主キーの読み) を、並べて流す。s0 は `not owner` で断り、取引は範囲表を取り替えて、文を s2 へ送る。
-//      s2 は `moved at m` と答え、取引は、記録した読み (1 の行と、s1 の全表の答え) が変わっていないことを確かめて、T を m へ進める。
+//   4. 別の接続が、移った行 b を、移動の後に s2 で書く。同じ取引の別の文 (b の主キーの読み) を、並べて流す。s0 は `not owner` で断り、
+//      取引は範囲表を取り替えて、文を s2 へ送る。s2 は、b に T0 より新しい確定があるので `moved at` と答え (fresh な読み)、取引は、記録した
+//      読み (1 の行と、s1 の全表の答え) が変わっていないことを確かめて、T を進める。
 //   5. 止めていた s0 の答えを通す。T0 の古い答えなので、取引は s0 へ同じ文を送り直す (Txn.call の stale)。
 //
 // 2026-11-17 までのコードは、宛先を、文を実行し始めたときの範囲表 (s0 と s1) で決め、送り直す要求の claim を、送るときの取引の範囲表
@@ -58,9 +59,10 @@ describe("a transaction's whole-table read that is sent again after another stat
     for (let i = 0; i < 400 && (await c.moves()).length > 0; i++) await c.sleep(50);
     expect(await c.moves()).toEqual([]);
 
-    // 同じ取引の別の文。s0 に断られて、取引の範囲表を取り替え、T を移動の時刻へ進める。
+    // 同じ取引の別の文。s0 に断られて、取引の範囲表を取り替え、T を、b の確定の後へ進める。
     const T0 = tx.T!;
-    expect((await tx.query("SELECT v FROM t WHERE id = ?", [moving[0]!])).rows).toEqual([{ v: moving[0]! }]);
+    await db.query("UPDATE t SET v = -1 WHERE id = ?", [moving[0]!]);
+    expect((await tx.query("SELECT v FROM t WHERE id = ?", [moving[0]!])).rows).toEqual([{ v: -1 }]);
     expect(tx.T!).toBeGreaterThan(T0);
 
     release();

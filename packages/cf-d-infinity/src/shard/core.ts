@@ -6,8 +6,8 @@
 //   - 行を待つタイマー (waitForRow)。
 // 待ちの数と順序は、核の 1 歩が返す Effect で決まる。殻は、待ちを足しも省きもしない。型は step.ts にある。
 import type {
-  Backend, ExecReq, ExecRes, CommitReq, CommitRes, GroupCursor, HistoryReq, LockOwner, Piece, PieceWant, PrepareReq, PrepareRes, PullRes,
-  RefreshReq, ShardApi, Span, Ts, TxnLease, TxnStatus,
+  Backend, ExecReq, ExecRes, CommitReq, CommitRes, GroupCursor, HistoryReadReq, HistoryReq, LockOwner, Piece, PieceWant, PrepareReq, PrepareRes, PullRes,
+  RefreshReq, RowVersion, ShardApi, Span, Ts, TxnLease, TxnStatus,
 } from "../types";
 import { ConflictError } from "../types";
 import type { Interval } from "../routing";
@@ -276,6 +276,10 @@ export class ShardCore implements ShardApi {
   /** 前の持ち主として、確かめの尋ねに答える (ShardApi.history)。 */
   history(req: HistoryReq): Promise<{ ok: boolean; reason?: string }> {
     return this.start("history", { req });
+  }
+  /** 前の持ち主として、古い読みの尋ねに答える (ShardApi.historyRead)。 */
+  historyRead(req: HistoryReadReq): Promise<{ rows: RowVersion[] }> {
+    return this.start("historyRead", { req });
   }
   prepared(req: { epoch: number; early?: true }): Promise<{ ok: boolean; reason?: string }> {
     return this.start("prepared", { req });

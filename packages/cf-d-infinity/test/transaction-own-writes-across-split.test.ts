@@ -6,7 +6,7 @@
 // 実行されるので、子の範囲の床にも止められず、取引自身の書き込みを見ないまま答える (見つけたのは段 2 の作業の確かめ、2026-11-15)。
 // そこで、取引が、新しい範囲表で別のシャードのものになった行を書いていれば、範囲表を取り替えずに、競合で断る。分割をまたいで
 // その取引を続ける規則 (溜めた書き込みと読みを新しい持ち主へ移す) は、移動をまたぐ確かめ直しと一緒に、モデルを書いてから入れる
-// (未解決の問題 37、test/open/transaction-across-split.test.ts)。
+// (未解決の問題 37 と 49、test/open/transaction-own-write-moved-before-split.test.ts)。
 import { describe, expect, it } from "vitest";
 import { split } from "../src/autoscaler";
 import { Db } from "../src/client/db";
