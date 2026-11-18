@@ -583,7 +583,7 @@ Worker の SQLite (`openScratch`) を `parseDdl` の前に開いて渡せば直�
 ### 段 2 に要るもの
 
 - `Db.assertReplays` に scratch を渡す (上)。そうすると、構文木の読みを使う所は試験だけになる。比べ合わせの検査として残すか、消すかを決める。
-- ほかの名指しも、書いたとおりの綴りで引いている (コードを読んだ結果で、再現の試験はまだない)。`DROP TABLE T`、`DROP INDEX IX`、`ALTER TABLE T ...`、表があるときの `CREATE TABLE IF NOT EXISTS T` (SQLite は何もしないが、D∞ は `there is already a table named T` で断る)、`CREATE INDEX IF NOT EXISTS IX`。問題 44 と同じ不変条件 (規則 4) で、同じ作り (scratch の `sqlite_master` で名前を解く) で直る。検査 (b) の生成器は、まだこれらを作らない。
+- ほかの名指しも、書いたとおりの綴りで引いている (コードを読んだ結果で、再現の試験はまだない)。`DROP TABLE T`、`DROP INDEX IX`、`ALTER TABLE T ...`、表があるときの `CREATE TABLE IF NOT EXISTS T` (SQLite は何もしないが、D∞ は `there is already a table named T` で断る)、`CREATE INDEX IF NOT EXISTS IX`。問題 44 と同じ不変条件 (規則 4) で、同じ作り (scratch の `sqlite_master` で名前を解く) で直る。検査 (b) の生成器は、まだこれらを作らない。`main.` を付けた名前 (`CREATE TABLE main.x`) は、段 1 の前から TypeError で落ちる (`ident` が名前を取れない)。再現は `test/open/ddl-name-case.test.ts` にある。
 - 表の UNIQUE の列の並びの COLLATE、部分 index と式の UNIQUE index、shard key を含まない BINARY 以外の照合順序を受け付ける。どれも `UniqueKeyDef` の `collations`、`exprs`、`where` に入れる。照合順序は `pragmaConstraints` の index の照合順序 (`indexParts` の `coll`) から取る。
 - 列の照合順序 (`TableDef.collation`) は、まだ構文木から読む (「未解決の問題 31」の使い方の 4)。
 - 本番の DO の SQLite で、照合順序のキーの検査と、PRAGMA の表関数を流す (「決めたこと」の 7。承認された Cloudflare での計測)。

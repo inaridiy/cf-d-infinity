@@ -12,7 +12,7 @@
 //
 // DDL は seed から作る。列の定義の綴り (大文字と小文字、引用の仕方)、表の制約と CREATE INDEX での列の書き方、列と制約の COLLATE、
 // 主キーの書き方、WITHOUT ROWID、部分 index を変える。列を定義と違う大文字と小文字で書く形 (caseVariants) は、問題 31 の形である。
-// 既定の実行 (test/unique-columns.test.ts) では作らず、test/open/unique-columns-case.test.ts が作る。
+// PRAGMA の読みでは、test/unique-columns.test.ts が既定で作る (test/unique-columns-case.test.ts も作る)。構文木の読みでは食い違う。
 //
 // 1 つの DDL の結果は 3 つに分ける。
 // - 両方が受け付けた: 読んだものを比べる。
