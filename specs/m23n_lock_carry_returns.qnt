@@ -639,6 +639,13 @@ module m23n_slow_copy_gate {
         .then(recv).then(ack).then(tick)
         .expect(not(stmtKeeps))
 }
+// 同じ案を、範囲が戻る形で (HEAVY)
+module m23n_slow_live_return {
+  import m23n_core(CARRY = 1, KEEP_LEASE = true, FWD_RENEW = true, FWD_UNLOCK = true, EARLY = true, DURABLE = true,
+                   BY_MOVE = true, DROP_RETURNED = true, LOCK_ONLY = true, SLOW = true, EARLY_GATE = 2,
+                   PLAN = [(1, 2, Set(1)), (2, 1, Set(1))], KEYS = Set(1), WKEY = 1, PRESENT = Set(1, 2), TXN_WRITES = true,
+                   RESTARTS = 1, R = 1).*
+}
 // 案: 親は、保存した記録の lease で、運んだロックが生きていたときの延長だけを、先に届いた延長として転送する
 module m23n_slow_live {
   import m23n_core(CARRY = 1, KEEP_LEASE = true, FWD_RENEW = true, FWD_UNLOCK = true, EARLY = true, DURABLE = true,

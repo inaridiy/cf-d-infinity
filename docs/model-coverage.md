@@ -133,6 +133,25 @@ Categories:
   code and replays as `test/open/commit-hits-fence-after-lock-loss.test.ts`, and `m24d_red_own_intent` shares the switch
   `ownAbortedIntentConflicts` with `m23k_red_own_intent`. The fifth question, overlapping statements of one transaction, is
   decided without a model (serialize them in arrival order); its switch would be `overlapStatements`, today's behaviour.
+  M23n and M23o (2026-11-18) answer what the section "不変条件 F の実装" of [design-refresh-across-move.md](./design-refresh-across-move.md)
+  asked the models; the section "不変条件 F の残り (2026-11-18)" names, for each rule, the instance, the switch (new names marked)
+  and what generator 8 (`test/lock-across-split.ts`) lacks to see it. `m23n_lock_carry_returns.qnt` extends M23e to ranges that
+  return, return in part and move in a chain, with forwards as messages, and checks the three rules `0e03420` added without a
+  model. Its reds get rows with switches that do not exist yet: `m23n_red_no_order` and `m23n_red_no_order_return`
+  (`forwardToAllRecords`), `m23n_red_keep_record` (`keepReturnedRecords`; it breaks only `noHomeForward`, a wasted round trip,
+  not safety or termination) and `m23n_red_no_lock_only_insert` and `_read` (`skipLockOnlyGroups`; the lock-only test in
+  `test/lock-carry-replays.test.ts` is the replay, so these are A rows once the switch exists). `m23n_red_no_order_keep` (HEAVY)
+  removes rules 1 and 2 together. `m23n_slow_today` is today's code: a carried lock whose lease ended while the pull response was
+  in flight is revived by a renew sent after the lease ended, which the child remembered as an early forward. Its replay is a
+  slowPull script that holds the response past the lease end and runs a statement before releasing it; until the fix
+  (`m23n_slow_live`, gated by the parent's durable record) it would be a `test/open/` reproduction, and `m23n_slow_copy_gate` is a
+  rejected fix (D row). `m23o_rehome_locked_reads.qnt` models the Worker side of invariant F before it is built. `m23o_red_today`
+  is today's code and replays as `test/open/locked-read-commit-across-split.test.ts`. The other reds get rows when the rule is
+  implemented: `m23o_red_own` with the existing switch `prepareAlone` (the commit check does not ask former owners),
+  `m23o_red_trust_lock` with the existing `trustLocks` (which skips the check of a locked span whether or not the lock moved, a
+  stronger form), `m23o_red_need_lock` with `requireCarriedLock`, `m23o_red_since_t` and `m23o_red_since_now` with
+  `dropRehomedSince`, `m23o_red_at_follow` with `rehomeAtFollow` and `m23o_red_replace_targets` with `replaceLockShards` (the
+  last four are new).
 
 | module | flaw modelled | fault switch | deterministic replay | cat |
 |---|---|---|---|---|

@@ -883,6 +883,43 @@ witness $f m23e_red_memory_record witnessLeftover       # 親の再起動の後�
 for m in m23e_green m23e_red_memory_record m23e_red_no_carry m23e_red_regrant m23e_red_fresh_lease m23e_red_no_forward_renew \
          m23e_red_no_forward_unlock m23e_red_no_early; do tests $f $m; done
 
+echo "== M23n lock carry returns (M23e を、範囲が戻る移動、一部だけが戻る移動、鎖、表にない行のロック、刻みをまたぐ pull に広げる。実装が足した 3 つの規則を後から確かめる)"
+f=m23n_lock_carry_returns.qnt
+green   $f m23n_green_return m23nSafe                   # 範囲が戻る (P → C → P)。M23e の 8 つと、転送の段の数が移動の数を超えないこと。P の再起動 1 回
+green   $f m23n_green_partial m23nSafe                  # 一部だけが戻る (x と z が C へ、x だけが P へ)。P と C が互いへ運んだ記録を持つ
+green   $f m23n_green_chain m23nSafe                    # 鎖 (P → C → D)
+green   $f m23n_green_insert m23nSafe                   # ロックだけのグループ: まだ確定していない INSERT。範囲は戻る
+green   $f m23n_green_return noHomeForward              # ロックを全部持つシャードに届いた延長と unlock は、転送されない
+green   $f m23n_slow_live m23nSlowSafe                  # pull の応答が刻みをまたぐ。親が、保存した記録の lease で生きていた延長だけを、先に届いた延長として転送する案
+live    $f m23n_live fwdEnds                            # 活性: 飛んでいる転送は、いつか全部届く (一部だけが戻る形)
+red     $f m23n_red_no_order fwdBounded                 # 規則 1 を外す: 一部だけが戻ると、延長が P と C の間を回る
+live_red $f m23n_red_no_order fwdEnds                   # 同上: 転送が終わらない
+red     $f m23n_red_no_order_return fwdBounded          # 規則 1 を外す、範囲が全部戻る形: 戻りの pull の応答が飛んでいる間、延長が P と C の間を回る (届けば規則 2 が止める)
+green   $f m23n_red_keep_record m23nSafe                # 規則 2 を外す: 安全と終わりは破れない
+red     $f m23n_red_keep_record noHomeForward           # 同上: ロックの戻ってきた P へ送った延長が、C へ行って戻る (1 往復の無駄)
+red     $f m23n_red_no_lock_only_insert outcomeSame     # 規則 3 を外す: まだ確定していない INSERT のロックが P に残り、W は、動く置き場所でだけ待たずに書く
+red     $f m23n_red_no_lock_only_read outcomeSame       # 同上、ない行のロック読み
+red     $f m23n_slow_today locksSame                    # いまの実装: 飛んでいる間に lease の切れたロックを、切れた後の延長で生き返らせる (動かない置き場所では切れたまま)
+red     $f m23n_slow_copy_gate stmtKeeps                # 退けた案: 親のメモリの写しで決める。飛んでいる間に親が再起動すると、生きているロックの延長を落とす
+witness $f m23n_green_return witnessReturnBusy          # 範囲が戻り、前の記録を消し、W はどちらの置き場所でも SQLITE_BUSY、取引が確定する
+witness $f m23n_green_chain witnessChainBusy            # 2 段目の転送が鎖の先のロックを延ばし、W はどちらの置き場所でも SQLITE_BUSY
+witness $f m23n_green_partial witnessMutual             # 正しい移動の並びで、2 つのシャードが互いへ運んだ記録を持ち、延長の転送が 2 段で止まる
+witness $f m23n_green_insert witnessLockOnly            # 表にない行のロックが運ばれ、W はどちらの置き場所でも取引の終わりまで待つ
+witness $f m23n_slow_live witnessLateLease              # 飛んでいる間に lease の過ぎた運ばれたロックを、生きていた間の延長で生かす
+if [ "${HEAVY:-0}" = "1" ]; then                        # 大きくはないが、既定の行で足りる形の繰り返し (合わせて 2 分ほど)
+  green   $f m23n_regress m23nSafe                      # M23e の場面 (移動 1 回) を、この組み立てで
+  green   $f m23n_green_lockread m23nSafe               # ロックだけのグループ: ない行のロック読み
+  witness $f m23n_green_lockread witnessLockOnly
+  green   $f m23n_slow_today m23nSlowWeak               # いまの実装の生き返らせる形も、locksSame のほかは破れない
+  live    $f m23n_live leaseLive
+  live    $f m23n_red_no_order_return fwdEnds           # 規則 1 を外しても、範囲が全部戻る形では、規則 2 が転送を止める
+  live    $f m23n_red_keep_record fwdEnds               # 規則 2 を外しても、転送は終わる
+  live_red $f m23n_red_no_order_keep fwdEnds            # 規則 1 と 2 を両方外す: 範囲が全部戻る形でも、転送が終わらない
+  green   $f m23n_slow_live_return m23nSlowSafe         # 記録の lease で決める案を、範囲が戻る形で
+fi
+for m in m23n_green_return m23n_green_partial m23n_green_chain m23n_green_insert m23n_red_no_order m23n_red_keep_record \
+         m23n_red_no_lock_only_insert m23n_slow_today m23n_slow_copy_gate; do tests $f $m; done
+
 echo "== M23f statement snapshot (Worker の 1 つの文の要求は、どれも、その試みを計画した範囲表で区間を切る。実装より先に書いたモデル)"
 f=m23f_statement_snapshot.qnt
 green   $f m23f_green stmtSafe                          # 送る前に確かめ、取引の範囲表が試みのスナップショットでなければ計画し直す。移動 1 回
@@ -956,6 +993,31 @@ if [ "${HEAVY:-0}" = "1" ]; then
 fi
 for m in m23k_green m23k_green_one m23k_red_today m23k_red_no_buffer_check m23k_red_today_baton m23k_red_commit_only m23k_red_at_follow \
          m23k_red_since m23k_red_own_intent; do tests $f $m; done
+
+echo "== M23o rehome locked reads (ロックを取って読んだ範囲と溜めた書き込みを、範囲の移動をまたいで、いまの持ち主へ移して続ける。実装より先に書いたモデル)"
+f=m23o_rehome_locked_reads.qnt
+green   $f m23o_green m23oSafe                          # 決めた規則: 断らず、使うたびに since のまま分け直し、宛先に親を残し、新しい持ち主が since から前の持ち主に尋ねて確かめる
+red     $f m23o_red_today outcomeSame                   # いまのコード (assertInPlace): 動いた行を読み直す文が、動く置き場所でだけ断られる
+red     $f m23o_red_own serializable                    # 新しい持ち主が自分の記録だけで確かめる: lease の切れた後に P で書かれた行を見落とし、上書きする
+red     $f m23o_red_trust_lock serializable             # 運ばれたロックを信じて尋ねない: 取り直したロックが運ばれ、最初の読みの後の書き込みを見落とす
+red     $f m23o_red_need_lock outcomeSame               # 運ばれたロックを求める: lease の切れた取引が、誰も書いていなくても、動く置き場所でだけ断られる
+red     $f m23o_red_since_t outcomeSame                 # 分け直した範囲の since を落とす: 窓が T から始まり、ロックを取る前の書き込みを競合に数える
+red     $f m23o_red_since_now serializable              # 分け直した時刻から確かめる: lease の切れた後に P で書かれた行を見落とす
+red     $f m23o_red_at_follow outcomeSame               # 取り替えるときにだけ分け直す: ROLLBACK TO が戻した P の書き込みで、COMMIT が断られる
+red     $f m23o_red_replace_targets stmtKeeps           # 延長の宛先の親を新しい持ち主で置き換える: pull の応答が飛んでいる間の延長が、どこにも当たらない
+witness $f m23o_green witnessRehomedCommit              # P で読み、範囲が動き、C で読み直して確定する。W はどちらの置き場所でも SQLITE_BUSY
+witness $f m23o_green witnessWriteRehomed               # 移動の前に溜めた書き込みが、C へ分け直されて確定する
+witness $f m23o_green witnessAskFinds                   # 新しい持ち主が、前の持ち主に尋ねて、受け持ち始める前の書き込みを見つける
+witness $f m23o_green witnessIdleCommits                # lease の切れた取引が、新しい持ち主にロックがなくても、誰も書いていなければ確定する
+witness $f m23o_green witnessRestored                   # ROLLBACK TO が P の書き込みに戻し、COMMIT がそれを C へ分け直して確定する
+witness $f m23o_green witnessFlightRollback             # 新しい範囲表を知った取引の、pull の応答が飛んでいる間の ROLLBACK の後に、W がどちらの置き場所でも書く
+if [ "${HEAVY:-0}" = "1" ]; then
+  green   $f m23o_green_extend m23oSafe                 # 取り替えるときに、宛先に新しい持ち主を足す形も安全
+  green   $f m23o_red_replace_targets endReleases       # 置き換えても、unlock は、範囲を記録したシャード (親) にも行くので届く
+  red     $f m23o_red_replace_targets outcomeSame
+fi
+for m in m23o_green m23o_red_today m23o_red_own m23o_red_trust_lock m23o_red_need_lock m23o_red_since_t m23o_red_since_now \
+         m23o_red_at_follow m23o_red_replace_targets; do tests $f $m; done
 
 echo "== M23m retry deadline (範囲の移動で断られた文のやり直しを、回数ではなく、5 秒の期限で抑える。実装より先に書いたモデル)"
 f=m23m_retry_deadline.qnt

@@ -1850,6 +1850,99 @@ witness は 4 つで、どれも到達した。
 - 行ロックを取る読み (`BEGIN IMMEDIATE`)、wound-wait、待ち行列 (M9)。
 - RPC の遅れ。RPC は TTL に比べて十分に速い、という M25 の仮定のままである。
 
+### M23n `m23n_lock_carry_returns.qnt` — 運んだ行ロックの、範囲が戻る移動と鎖の移動。転送の向き、戻ってきたロックの記録、ロックだけのグループ (未解決の問題 37 の続き)
+
+2026-11-18 に書いた。
+M23e を広げたモデルである。
+シャードの側の不変条件 F は、M23e の 6 つの規則で `0e03420` に入り、そのとき実装は、M23e にない規則を 3 つ足した。
+規則 3 の「実装より先に書いたモデル」の順を守れなかったので、入れた規則を、後からモデルに当てる。
+設計と、規則ごとのスイッチと生成器は、[docs/design-refresh-across-move.md](../docs/design-refresh-across-move.md) の「不変条件 F の残り (2026-11-18)」にある。
+
+M23e の移動は 1 回で、範囲は戻らず、鎖もなく、行は 1 つで、いつも表にある。
+足した 3 つの規則は、どれも M23e の赤にならない。
+M23n は、移動の並び (`PLAN`) を定数にし、範囲が戻る形 (P → C → P)、一部だけが戻る形 (x と z が C へ動き、x だけが P へ戻る)、鎖 (P → C → D) を置く。
+取引は行を 2 つまで (`KEYS`) ロックし、運んだ記録は行ごとに、転送は運んだ先と移動ごとに 1 つである (`forwardsOf` と同じ)。
+行 N は表にない行で、ロックだけがある。
+ロックと lease はシャードごとに持つ (`kernel.ts` の `leases` と `locks`)。
+延長と unlock は、1 通ずつ届くメッセージにした (M23e は利用者の手の中で済ませた)。
+利用者は、送ったものの転送が全部終わるまで待ち、時刻も進まない。移動の手と P の再起動は、その間にも入る。
+M23e の 6 つの条件は定数のまま残し、`m23n_regress` (HEAVY) が、M23e の移動 1 回の場面を、この組み立てで確かめる。
+M23e の core は、状態の形が違うので import できない (定数を持つ module を import すると、その var と action も入る)。lease の規則は、M23e と M25 のまま写した。
+
+| 条件 (定数) | 規則 | 外したインスタンス | 破れる性質 |
+|---|---|---|---|
+| `BY_MOVE` | 転送として届いた延長と unlock は、届いた移動より後の移動の記録にだけ転送する | `m23n_red_no_order` (一部だけが戻る)、`m23n_red_no_order_return` (全部戻る) | `fwdBounded`、`fwdEnds` (一部だけが戻る形だけ) |
+| `DROP_RETURNED` | ロックが前に運び出したシャードへ戻ってきたら、前の移動の記録を消す | `m23n_red_keep_record` | `noHomeForward` だけ |
+| `LOCK_ONLY` | 行がなく、生きているロックだけがあるグループも、列挙して運ぶ | `m23n_red_no_lock_only_insert` (まだ確定していない INSERT)、`m23n_red_no_lock_only_read` (ない行のロック読み) | `outcomeSame` |
+| `SLOW` | pull の応答が、刻みをまたいで飛ぶ (場面の定数) | | |
+| `EARLY_GATE` | 応答が飛んでいる間の延長のうち、子が先に届いた延長として覚えるもの。0 はいまの実装 (どれも)、1 は親のメモリの写しを延ばせたもの、2 は親の保存した記録の lease が生きていたもの | `m23n_slow_today` (0)、`m23n_slow_copy_gate` (1) | `locksSame` (0)、`stmtKeeps` (1) |
+
+不変条件は、M23e の 8 つ (`serializable`、`stmtKeeps`、`idleLoses`、`lockProtects`、`movedNoWorse`、`endReleases` は P の再起動のある走りでも、`locksSame` と `outcomeSame` は故障のない走りで) を、行ごとに見るものである。
+`locksSame` と `outcomeSame` は、転送が飛んでいる間も比べない。
+`endReleases` は、受け取った後、ack の前の、渡した側の写しを数えない。範囲が戻る形では、ROLLBACK の unlock が、ロックの戻ってきた P に届いた後、P は前の記録を消しているので、渡した側 C の写しへ転送しない。写しは ack で消え、その間も C は範囲を断るので、誰も待たせない。
+足したものは 3 つである。
+
+| 性質 | 意味 |
+|---|---|
+| `fwdBounded` | 転送の段の数は、移動の数を超えない (終わりの安全の形。段を数える ghost は、移動の数 + 1 で止めるので、赤の状態も有限である) |
+| `fwdEnds` (時相) | 飛んでいる転送は、いつか全部届き、新しい転送を生まなくなる (刻み、pull、受け取り、ack、配達に弱い公平性) |
+| `noHomeForward` | 取引の、持ち主のロックを全部持つシャードに届いた延長と unlock は、転送されない (`DROP_RETURNED` が守る、狭い性質) |
+
+`m23nSafe` は、M23e の 8 つと `fwdBounded` である。
+`m23nSlowSafe` は、`outcomeSame` を除いたもので、`SLOW` のインスタンスで確かめる (行が刻みをまたいで飛ぶと、動く置き場所の W は、飛んでいる間、書けずに待つ)。
+`m23nSlowWeak` は、さらに `locksSame` を除いたものである。
+
+2026-11-18 に、TLC (heap 2.5 GB、3 workers) で流した。ほかの作業が並んで動き、load average が 7 から 8 の計算機で測った。
+赤の状態数は、TLC が反例を見つけるまでに数えた数で、流すたびに少し変わる。
+
+| 種類 | インスタンス | 性質 | 到達状態数 (distinct) | 確かめること |
+|---|---|---|---|---|
+| green | `m23n_green_return` | `m23nSafe` | 111,306 | 範囲が戻る (P → C → P)。P の再起動 1 回 |
+| green | `m23n_green_partial` | `m23nSafe` | 121,194 | 一部だけが戻る。P と C が互いへ運んだ記録を持つ |
+| green | `m23n_green_chain` | `m23nSafe` | 102,545 | 鎖 (P → C → D) |
+| green | `m23n_green_insert` | `m23nSafe` | 112,046 | まだ確定していない INSERT のロック (行 N)。範囲は戻る |
+| green | `m23n_green_return` | `noHomeForward` | 111,306 | ロックを全部持つシャードに届いた延長と unlock は、転送されない |
+| green | `m23n_slow_live` | `m23nSlowSafe` | 49,627 | 刻みをまたぐ pull と、記録の lease で決める案 (`EARLY_GATE` = 2)。P の再起動 1 回 |
+| live | `m23n_live` | `fwdEnds` | 38,019 | 一部だけが戻る形で、転送は終わる (故障なし) |
+| red | `m23n_red_no_order` | `fwdBounded` | 13,025 で反例 | 規則 1 を外す。一部だけが戻った後の延長が、P → C → P → C と転送される |
+| live red | `m23n_red_no_order` | `fwdEnds` | 37,587 で反例 | 同上。転送が終わらない |
+| red | `m23n_red_no_order_return` | `fwdBounded` | 28,620 で反例 | 規則 1 を外す、全部戻る形。戻りの pull の応答が飛んでいる間、延長が回る |
+| green | `m23n_red_keep_record` | `m23nSafe` | 117,062 | 規則 2 を外しても、安全は破れない |
+| red | `m23n_red_keep_record` | `noHomeForward` | 14,945 で反例 | 同上。ロックの戻ってきた P へ送った延長が、C へ転送され、C が P へ返す |
+| red | `m23n_red_no_lock_only_insert` | `outcomeSame` | 319 で反例 | 規則 3 を外す。INSERT のロックが P に残り、W は動く置き場所でだけ待たずに書き、取引の COMMIT は競合になる |
+| red | `m23n_red_no_lock_only_read` | `outcomeSame` | 271 で反例 | 同上、ない行のロック読み |
+| red | `m23n_slow_today` | `locksSame` | 10,390 で反例 | いまの実装。lease の切れた運ばれたロックを、切れた後の延長で生き返らせる |
+| red | `m23n_slow_copy_gate` | `stmtKeeps` | 21,799 で反例 | 退けた案。応答が飛んでいる間の親の再起動の後、生きているロックの延長を落とす |
+
+witness は 5 つで、どれも到達した。
+
+| witness | インスタンス | 内容 | 到達状態数 |
+|---|---|---|---|
+| `witnessReturnBusy` | `m23n_green_return` | 範囲が戻り、前の記録を消し、W はどちらの置き場所でも SQLITE_BUSY、取引が確定する | 26,507 |
+| `witnessChainBusy` | `m23n_green_chain` | 2 段目の転送が鎖の先のロックを延ばし、W はどちらの置き場所でも SQLITE_BUSY、取引が確定する | 78,889 |
+| `witnessMutual` | `m23n_green_partial` | 2 つのシャードが互いへ運んだ記録を持ち、延長の転送が 2 段で止まり、取引が確定する | 70,656 |
+| `witnessLockOnly` | `m23n_green_insert` | 表にない行のロックが運ばれ、W はどちらの置き場所でも取引の終わりまで待つ | 15,904 |
+| `witnessLateLease` | `m23n_slow_live` | 応答が飛んでいる間に lease の過ぎた運ばれたロックを、生きていた間の延長で生かし、取引が確定する | 21,613 |
+
+HEAVY=1 のときだけ流すもの: `m23n_regress` の `m23nSafe` (緑、34,544。M23e の移動 1 回の場面)、`m23n_green_lockread` の `m23nSafe` (緑、111,780。ない行のロック読み、範囲は戻る) と `witnessLockOnly` (15,571)、`m23n_slow_today` の `m23nSlowWeak` (緑、49,721。生き返らせる形も、`locksSame` のほかは破れない)、`m23n_live` の `leaseLive` (緑、38,019)、`m23n_red_no_order_return` の `fwdEnds` (緑、112,152。規則 1 がなくても、全部戻る形では規則 2 が止める)、`m23n_red_keep_record` の `fwdEnds` (緑、117,062)、`m23n_red_no_order_keep` の `fwdEnds` (赤、36,302。規則 1 と 2 を両方外すと、全部戻る形でも終わらない)、`m23n_slow_live_return` の `m23nSlowSafe` (緑、197,269。記録の lease で決める案を、範囲が戻る形で)。
+時間は、M23o の節の末尾に、2 つの節を合わせて書いた。
+決定的な run は、緑に 4 本 (戻る形、一部だけが戻る形、鎖、INSERT)、赤に 1 本ずつ (`m23n_red_no_order`、`m23n_red_keep_record`、`m23n_red_no_lock_only_insert`、`m23n_slow_today`、`m23n_slow_copy_gate`) ある。
+
+わかったこと。
+
+- 規則 1 は要り、足りる。範囲の一部だけが戻ると、P と C が互いへ運んだ記録を持ち (正しい移動の並びで起きる。`witnessMutual`)、規則 1 がなければ、延長が 2 つのシャードの間を回り続ける。規則 1 があれば、転送の段ごとに記録の移動の epoch が増えるので、段の数は移動の数を超えない。範囲が全部戻る形では、規則 1 がなくても、戻りの pull の応答が届けば規則 2 が止める。回るのは、応答が飛んでいる間だけである。
+- 規則 2 は、安全にも終わりにも要らない (`m23n_red_keep_record` の `m23nSafe` と `fwdEnds` は緑)。守るのは、範囲が戻った後の延長と unlock が、前の宛先へ 1 往復しないことだけである。一部だけが戻る形では、規則 1 と 2 があっても、P に直に届いた延長が C を回って P へもう 1 度届く (転送は取引ごとで、行ごとではない)。
+- 規則 3 は要り、足りる。2 つの場合 (まだ確定していない INSERT、ない行のロック読み) のどちらも、列挙しなければ、ロックが親に残り、W は動く置き場所でだけ待たない。
+- 規則 1 と 2 が効くのは範囲が戻るときだけで、いまは、範囲を戻す移動を作るのは試験だけである (Meta の `child-owns`)。鎖だけなら、記録は epoch の順に並び、回らない。
+- 刻みをまたぐ pull では、いまの実装は、lease の切れた運ばれたロックを生き返らせる (`m23n_slow_today`)。応答が飛んでいる間に lease が切れ、取引の次の文の延長 (新しい版) が、親で写しを延ばせないまま子へ転送され、子が先に届いた延長として覚えて、届いたロックに当てる。直列化可能性は破れない (`m23nSlowWeak` は緑) が、ロックの有無が置き場所で決まる (`locksSame`)。親のメモリの写しで決める直し方は、応答が飛んでいる間の親の再起動で、生きているロックの延長を落とす (`m23n_slow_copy_gate`)。親の保存した記録の lease で決める直し方は、`m23nSlowSafe` を守る (`m23n_slow_live`)。
+
+モデルにないもの。
+
+- P 以外のシャードの再起動 (受け取った側の再起動は、動く置き場所でだけロックを消すので、`movedNoWorse` と比べられない)。転送の RPC の喪失 (届かなかった先のロックは lease で切れる)。
+- 時計のずれ (M23e の「モデルに尋ねたいこと」の 3。M25 と同じく扱わない)。
+- 3 回以上の移動、取引 2 件、行ロックの待ち行列と wound-wait (M9)。
+- 記録の gc (`gcCarried`)。記録は、unlock の転送と規則 2 でだけ消える。
+
 ### M23f `m23f_statement_snapshot.qnt` — Worker の 1 つの文の要求は、どれも、その試みを計画した範囲表で区間を切る (未解決の問題 37 の続き)
 
 2026-11-17 に書いた。
@@ -2411,6 +2504,87 @@ HEAVY=1 のときだけ流すもの: `m23k_red_today` の `rehomeSafeOld` (緑�
 - 1 つの文の、複数の要求 (M23f)。文の要求は 1 つである。
 - 読んだだけの範囲。書いた行の確かめが、その行の読みを兼ねる。読んだ範囲の分け直しは、M23f と M23i が扱う。
 - 3 つ以上のシャード、行 3 つ以上、取引 2 件、RPC の喪失と再送。
+
+### M23o `m23o_rehome_locked_reads.qnt` — ロックを取って読んだ範囲と溜めた書き込みを、範囲の移動をまたいで、いまの持ち主へ移して続ける (不変条件 F の Worker の側。未解決の問題 37 の続き)
+
+2026-11-18 に書いた。
+実装より先に書いたモデルである。
+設計は [docs/design-refresh-across-move.md](../docs/design-refresh-across-move.md) の「不変条件 F の残り (2026-11-18)」にある。
+
+シャードは行ロックを行と一緒に運ぶ (M23e、M23n) が、取引そのものは、分割の後に続けられない。
+Worker が範囲表を取り替えるとき (`Txn.follow`)、ロックを取って読んだ範囲 (since のある範囲) が動いていれば、競合で断るからである (`Txn.assertInPlace`)。
+再現は `test/open/locked-read-commit-across-split.test.ts` である。
+M23e の Worker は、移動を知らず、移動の後も働いて確定するものとして置いた。M23k は書き込みを分け直すが、行ロックを持たない。
+
+| 条件 (定数) | 決定 | 外したインスタンス | 破れる不変条件 |
+|---|---|---|---|
+| `REFUSE` = false | 範囲表を取り替えるとき、ロックを取って読んだ範囲が動いていても断らない | `m23o_red_today` (いまのコード) | `outcomeSame`、`failsOnlyOnConflict` |
+| `AT_USE` | 範囲と溜めた書き込みは、記録したシャードのまま持ち、使うたびに、その使いの範囲表で分け直す (M23k の `KEYS` = 1) | `m23o_red_at_follow` (取り替えるときにだけ分け直す。`ROLLBACK TO` が戻した書き込みが残る) | `outcomeSame` |
+| `SINCE` = 0 | 分け直しても since を変えない (M23k の `KEEP_SINCE`) | `m23o_red_since_t` (1。since を落とし、シャードが T から確かめる)、`m23o_red_since_now` (2。分け直した時刻から) | `outcomeSame` (1)、`serializable` (2) |
+| `TARGETS` = 0 | 延長と unlock の宛先から、ロックを取ったシャードを外さない (1: 新しい持ち主を足すのも安全) | `m23o_red_replace_targets` (2。親を新しい持ち主で置き換える) | `stmtKeeps` |
+| `CHECK` = 1 | 新しい持ち主は、窓 (since, いま] を確かめ、受け持ち始める前の部分を前の持ち主に尋ねる。運ばれたロックは求めも信じもしない | `m23o_red_own` (0。自分の記録だけ)、`m23o_red_trust_lock` (2。ロックがあれば尋ねない)、`m23o_red_need_lock` (3。ロックを求める) | `serializable` (0、2)、`outcomeSame` (3) |
+
+シャードの側は、M23e の 6 つの規則のとおりに固定した。
+移動は 1 回 (P から C へ) で、1 刻みの中で終わり、転送は M23e と同じく手の中で済ませる。
+取引 (悲観、`BEGIN IMMEDIATE`) は、x をロックを取って読み (`readX`。2 回まで)、読んだ値から x を書き (`writeX`)、別のシャードで働き (`stmtY`)、`SAVEPOINT` と `ROLLBACK TO` を 1 回ずつ使い (どちらも lease を延ばす。写すのは書き込みだけで、`Txn.rollbackTo` と同じく、読んだ範囲は戻さない)、COMMIT か ROLLBACK する。
+T は取引の最初の文の時刻で、最初の文が `stmtY` なら、x を読む時刻 F より前になる。
+M の Worker は、x の文が `NotOwner` で断られたとき、確定が断られたとき、ほかの道 (`swapOther`。T を進める確かめ) で、範囲表を取り替える。fence の後なら、pull の応答が飛んでいる間にも取り替わる。
+COMMIT の試みは、取引の範囲表 1 つで、参加者と分け直す先を決める (M23f)。`NotOwner` なら、取り直した範囲表で試み全体を計画し直す。
+故障は P の再起動 1 回と、取引を放っておくこと (lease が切れる) である。
+刻みは lease のためだけにあり、同じ刻みの中の、記録と W の書き込みの前後は、記録ごとの印で持つ。
+
+| 不変条件 | 意味 |
+|---|---|
+| `serializable` | x の値は、確定した書き込みの数と同じである (失われた更新がない) |
+| `noWriteBetween` | 確定した取引が最初に x を読んでから COMMIT までの間に、ほかの接続は x を書いていない |
+| `lockProtects` | 持ち主に取引のロックがある間は、x は、そのロックを取った後に、ほかの接続に書かれていない |
+| `stmtKeeps`、`idleLoses`、`endReleases`、`movedNoWorse` | M23e と同じ。再起動のある走りでも |
+| `failsOnlyOnConflict` | 取引が失敗するのは、ほかの接続が、取引が最初に x を読んだ後に x を書いたときだけである |
+| `locksSame`、`outcomeSame` | 故障のない走りで。`outcomeSame` は、W の結果、取引の結果、読み直した値を比べる |
+| `m23oSafe` | 上の 10 個の論理積 |
+
+2026-11-18 に、M23n と同じ計算機と設定で流した。
+
+| 種類 | インスタンス | 性質 | 到達状態数 (distinct) | 確かめること |
+|---|---|---|---|---|
+| green | `m23o_green` | `m23oSafe` | 511,632 | 決めた規則。P の再起動 1 回 |
+| red | `m23o_red_today` | `outcomeSame` | 1,074 で反例 | いまのコード。x を P で読み、範囲が C へ動き、読み直しが `NotOwner` で断られ、取り替えるところが競合で断る (再現と同じ形) |
+| red | `m23o_red_own` | `serializable` | 12,606 で反例 | 取引を放っておき、lease が切れ、W が P で書き、範囲が動く。C は自分の記録だけで確かめ、取引が W を上書きする |
+| red | `m23o_red_trust_lock` | `serializable` | 23,960 で反例 | 同じ順序で、取引が読み直してロックを取り直し、取り直したロックが運ばれる。C はロックを信じて尋ねない |
+| red | `m23o_red_need_lock` | `outcomeSame` | 5,770 で反例 | lease が切れ、誰も書かずに範囲が動く。C にロックがないので、分割した置き場所でだけ断る |
+| red | `m23o_red_since_t` | `outcomeSame` | 7,910 で反例 | 取引の最初の文が別の行で、W が x を書いた後に、取引が x をロックを取って読む。since を落とした範囲を、C が T から確かめ、W を競合に数える |
+| red | `m23o_red_since_now` | `serializable` | 11,819 で反例 | `m23o_red_own` と同じ順序。分け直した時刻から確かめ、W を見落とす |
+| red | `m23o_red_at_follow` | `outcomeSame` | 102,562 で反例 | x を書いた後の SAVEPOINT の写しが P のまま残り、`ROLLBACK TO` で戻した書き込みの COMMIT が P に断られる |
+| red | `m23o_red_replace_targets` | `stmtKeeps` | 18,460 で反例 | fence の後に取り替え、応答が飛んでいる間の延長が C に直に行き、届いたロックが最初の lease で切れる |
+
+witness は 6 つで、どれも `m23o_green` で到達した。
+
+| witness | 内容 | 到達状態数 |
+|---|---|---|
+| `witnessRehomedCommit` | P で読み、範囲が動き、C で読み直して確定する。W はどちらの置き場所でも SQLITE_BUSY | 13,355 |
+| `witnessWriteRehomed` | 移動の前に溜めた書き込みが、C へ分け直されて確定する | 8,355 |
+| `witnessAskFinds` | C が、前の持ち主に尋ねて、受け持ち始める前の W を見つけ、COMMIT が競合になる (分割しない置き場所と同じ) | 29,052 |
+| `witnessIdleCommits` | lease の切れた取引が、C にロックがなくても、誰も書いていなければ確定する | 14,555 |
+| `witnessRestored` | `ROLLBACK TO` が P の書き込みに戻し、COMMIT がそれを C へ分け直して確定する | 203,834 |
+| `witnessFlightRollback` | 新しい範囲表を知った取引の、pull の応答が飛んでいる間の ROLLBACK の後に、W がどちらの置き場所でも書く | 4,702 |
+
+HEAVY=1 のときだけ流すもの: `m23o_green_extend` の `m23oSafe` (緑、510,664。取り替えるときに、宛先に新しい持ち主を足す形)、`m23o_red_replace_targets` の `endReleases` (緑、79,678。unlock は範囲を記録した親にも行くので届く) と `outcomeSame` (赤、21,726)。
+
+`check.sh` の M23n と M23o の節 (HEAVY なし) は、合わせて 54 件 (TLC 36 と `run` の試験 18 モジュール) で、538 秒かかった (3 workers、heap 2.5 GB、load average 7 から 8)。
+決定的な run は、`m23o_green` に 2 本 (再現の形と、前の持ち主に尋ねて見つける形)、ほかの赤に 1 本ずつある。
+
+わかったこと。
+
+- 断らずに分け直せば、取引は分割をまたいで続き、結果は分割しない置き場所と同じである (`m23o_green` の `m23oSafe`)。要るのは、新しい持ち主が、窓を since から始めて、受け持ち始める前の部分を前の持ち主に尋ねることで、シャードはもうそうしている (`windowsOf` と `checkAsks`)。Worker に残るのは、`assertInPlace` の範囲の条件と、`rehomeSpans` の、since のある範囲を読んだシャードに残す分岐である。
+- 運ばれたロックは、新しい持ち主の確かめの代わりにならず、条件にもならない。信じると、lease の切れた後に書かれ、取り直されたロックが運ばれた形で、最初の読みの後の書き込みを見落とす。求めると、lease の切れた取引が、誰も書いていなくても、分割した置き場所でだけ断られる (分割しない置き場所では、確定の検証が通る)。
+- since を落とすと、シャードは窓を T から始め、取引がロックを取る前の書き込みを競合に数える。分け直した時刻から確かめると、lease の切れた後の書き込みを見落とす (M23k の `m23k_red_since` と同じ形)。
+- 延長の宛先は、取り替えても親を残す。応答が飛んでいる間の延長は、親だけが、先に届いた転送として子に覚えさせられる。unlock は、範囲を記録したシャードにも送るので、置き換えても届く (`m23o_red_replace_targets` の `endReleases` は緑。HEAVY)。
+
+モデルにないもの。
+
+- 行 2 つ以上と、区間が 2 つ以上ある文 (M23f)。M23f の規則は、ここでは、参加者と分け直す先が同じスナップショットから出る、という形でだけ現れる。
+- T を進める確かめと、T を進めた後に、ロックを取って読んだ範囲を記録する形 (1 つの取引の文を並べる、確かめと並んで応答が届く)。シャードが窓の下限を since から始める限り、T の位置は尋ねる部分を変えない。
+- 範囲がもう一度動く形と、刻みをまたぐ pull (M23n が扱う)。baton の組み立て直し (follow を通らない道。M23k が書き込みで扱う)。
 
 ### M23l `m23l_swap_on_pass.qnt` — T を進める確かめが断られたとき、取引の範囲表を取り替えるのは、分け直した確かめが通ったときだけ (未解決の問題 37 の続き。Worker 側の残り)
 
