@@ -26,7 +26,7 @@ import { keyString, keyValues } from "../keys";
 import { type Runtime, systemRuntime } from "../runtime";
 import { attempt, done, tail, unwrap, wait, type Effect, type Fork, type Outcome, type PeerCall, type Program, type Step } from "./step";
 import {
-  CAPTURE_TABLES, applyChanges, asSqlError, capturedChanges, checkAfter, decode, deleteRow, encode, imageSql, insertRow, pkValues, predicateRowSql, q,
+  CAPTURE_TABLES, applyChanges, asSqlError, capturedChanges, checkAfter, decode, deleteRow, encode, imageColumns, imageSql, insertRow, pkValues, predicateRowSql, q,
   queryAll, returnedRows, rowwiseRestore, selectGroup, selectRow, setBasedRestore, tupleKey,
 } from "./rows";
 import { decodeElem, decodeReturned, decodeTuple, parseTuple, selectElemSql, tupleSql, typedReadSql, type Tuple } from "../value";
@@ -1267,12 +1267,78 @@ export class ShardKernel {
     if (after !== before) this.metaSet("handed_until", after);
   }
 
-  /** 渡した行か残した版のうち、表 tables (小文字の名前) の行があるか。 */
-  private retainsImagesOf(tables: readonly string[]): boolean {
-    const names = [...new Set(tables.filter((t) => t !== ALL_OBJECTS))];
-    if (names.length === 0) return false;
-    const marks = names.map(() => "?").join(", ");
-    return this.b.exec(`SELECT 1 FROM __handed WHERE lower(tbl) IN (${marks}) UNION ALL SELECT 1 FROM __kept WHERE lower(tbl) IN (${marks}) LIMIT 1`, ...names, ...names).length > 0;
+  /** 渡した行か残した版を持つ表 (小文字の名前)。欠陥のスイッチ floorOnRetained だけが使う。 */
+  private retainedTables(): Set<string> {
+    return new Set(this.b.exec(`SELECT DISTINCT lower(tbl) t FROM __handed UNION SELECT DISTINCT lower(tbl) t FROM __kept`).map((r) => r.t as string));
+  }
+
+  // ---- 残した行イメージと表定義の変更 (docs/design-refresh-across-move.md の不変条件 E。モデル M23j、M23j2) ----
+
+  /**
+   * 表定義の変更の commit を、渡した行 (__handed) と残した版 (__kept) にも当てる (M23j の RESHAPE)。applyStep が、commit の文を実行した後、
+   * 同じ取引の中で呼ぶ。本体の表と、そこから作ったイメージの形は、同じ書き込みで変わる。いまの表定義 (this.defs) は、まだ commit の前の
+   * 形である。commit の記録の ParsedDdl (src/sql/ddl.ts) が、変えるものを決める。
+   *   RENAME TO   イメージの表の名前を、後の名前に付け替える。後の名前の古い読みが、名前を変える前の行を全部見つける。
+   *   DROP TABLE  イメージを消す (一緒に消える index の表も)。同じ名前で作り直した表の古い読みに、消した表の行が出てこない。
+   *   ADD COLUMN  イメージのタプルの末尾に、足した列の値を足す。値は、前からある行を SQLite が読んだときと同じ (addedDefaults)。
+   * イメージを持たない表の commit (CREATE TABLE、index の DDL) は、何も変えない。変更ログの行イメージは、変えない (床が守る)。
+   * 欠陥のスイッチ keptOldShape は、当てない (m23j_red_no_reshape_*、m23j_addcol_no_reshape)。
+   */
+  private reshapeRetained(ddl: ParsedDdl): void {
+    if (this.faults.keptOldShape) return;
+    const RETAINED = ["__handed", "__kept"];
+    // RENAME TO は、前の名前を drops に、後の名前の表定義を defs に持つ。文の形 (src/sql/ddl.ts の alterTable) で、ほかの DDL と見分ける。
+    const renamed = new Map<string, string>();
+    for (const from of ddl.drops) {
+      const to = ddl.defs.find((d) => ddl.sql.includes(`ALTER TABLE ${q(from)} RENAME TO ${q(d.name)}`));
+      if (to) renamed.set(from, to.name);
+    }
+    for (const t of RETAINED) {
+      for (const [from, to] of renamed) {
+        // 後の名前のイメージは、ないはずである (その名前の表を消したときに消した)。あれば、消した表のものなので、先に消す。
+        this.b.exec(`DELETE FROM ${t} WHERE lower(tbl) = lower(?)`, to);
+        this.b.exec(`UPDATE ${t} SET tbl = ? WHERE lower(tbl) = lower(?)`, to, from);
+      }
+      for (const name of ddl.drops) if (!renamed.has(name)) this.b.exec(`DELETE FROM ${t} WHERE lower(tbl) = lower(?)`, name);
+    }
+    for (const def of ddl.defs) {
+      const old = this.defs.get(def.name);
+      if (!old || def.columns.length <= old.columns.length) continue;
+      // ADD COLUMN は、列を末尾にだけ足す。前の形のイメージは、前の表定義の列の数だけ値を持つ。足す値は、そういうイメージがあるときだけ
+      // 作る (どのシャードの、どの ADD COLUMN の適用でも一時の表を作ると、その失敗が、イメージのないシャードの適用まで止める)。
+      const width = imageColumns(old).length;
+      let pad: Tuple | null = null;
+      for (const t of RETAINED) {
+        for (const r of this.b.exec(`SELECT rowid AS id, image FROM ${t} WHERE lower(tbl) = lower(?) AND image IS NOT NULL`, def.name)) {
+          const image = decode<Tuple>(r.image as string);
+          if (image.length !== width) continue;
+          pad ??= this.addedDefaults(def.name, def.columns.slice(old.columns.length));
+          this.b.exec(`UPDATE ${t} SET image = ? WHERE rowid = ?`, encode([...image, ...pad]), r.id as number);
+        }
+      }
+    }
+  }
+
+  /**
+   * ADD COLUMN で表 table に足した列 cols の、前からある行の値 (タプルの要素)。SQLite は、列を足す前に書いた行を読むと、列の既定の値に、
+   * 列の型の親和性を掛けた値を返す (`INTEGER DEFAULT '7'` は INTEGER の 7)。同じ値を SQLite に作らせる。足した列の宣言の型と既定の値の
+   * 式を、表定義 (pragma_table_info) から取り、その列だけを持つ一時の表を作って、既定の値の行を 1 つ入れて読み、消す。どれも、commit を
+   * 適用する同じ取引の中である。一時の表の名前は、シャードにまだない名前を選ぶ (取引の中で消すので、後で作られる表とぶつからない)。
+   */
+  private addedDefaults(table: string, cols: string[]): Tuple {
+    const info = new Map(this.b.exec(`SELECT name, type, dflt_value FROM pragma_table_info(?)`, table).map((r) => [r.name as string, r]));
+    const decl = cols.map((c, i) => {
+      const r = info.get(c);
+      if (!r) throw new SqlError(`shard ${this.id}: the column ${c} that the schema change added to ${table} is not in the table`);
+      return `${q(`c${i}`)} ${(r.type as string | null) ?? ""}${r.dflt_value === null ? "" : ` DEFAULT ${r.dflt_value as string}`}`;
+    });
+    let name = "__kept_default";
+    for (let i = 0; this.b.exec(`SELECT 1 FROM sqlite_master WHERE lower(name) = lower(?)`, name).length > 0; i++) name = `__kept_default_${i}`;
+    this.b.exec(`CREATE TABLE ${q(name)}(${decl.join(", ")})`);
+    this.b.exec(`INSERT INTO ${q(name)} DEFAULT VALUES`);
+    const t = parseTuple(this.b.exec(`SELECT ${tupleSql(cols.map((_c, i) => q(`c${i}`)))} AS t FROM ${q(name)}`)[0]!.t as string);
+    this.b.exec(`DROP TABLE ${q(name)}`);
+    return t;
   }
 
   private metaGet(k: string): Plain {
@@ -1841,12 +1907,21 @@ export class ShardKernel {
   }
 
   /**
-   * 残した版と渡した行で答える読みの時刻 T を、logLowWater と、読む表の表定義の変更の床と比べる。どちらより古くても断る。比べるのは、
-   * 残した版と渡した行を読むのと同じ同期区間である (不変条件 D の「logLowWater との比べと、自分の記録の読みを、同じ同期区間で行う」)。
-   * 残した版は、logLowWater が範囲の床以上になると消える (gcRetained)。渡した行と残した版は、表定義の変更を受けないので、それを持つ
-   * シャードは、変更を適用したときに床を置く (applyStep。不変条件 E が入るまでの断る側)。
+   * 残した版と渡した行で答える読みの時刻 T を、logLowWater と比べる。古ければ断る。比べるのは、残した版と渡した行を読むのと同じ同期区間で
+   * ある (不変条件 D の「logLowWater との比べと、自分の記録の読みを、同じ同期区間で行う」)。残した版は、logLowWater が範囲の床以上になると
+   * 消え (gcRetained)、渡した行を T まで戻す変更ログは、logLowWater まで切り詰められている。
    */
-  private assertReadable(T: Ts, tables: readonly string[]): void {
+  private assertRetained(T: Ts): void {
+    if (T < this.logLowWater) throw new ReadTooOld(`moved at ${this.logLowWater}`);
+  }
+
+  /**
+   * 行を自分の変更ログで T まで戻す読みの時刻 T を、読む表の表定義の変更の床と比べる。古ければ断る (不変条件 E の「床は、行を T まで戻す
+   * シャードが見る」。M23j2 の m23j2_exact_*)。床より古い時刻まで戻すと、表定義の変更の前の形の before-image を、後の形の表に戻すことになる。
+   * 見るのは、渡した行を戻す前の持ち主 (historyRead) と、自分の行を戻す読み (deltaAfter) である。いまの持ち主が尋ねた部分は、残した版を
+   * 重ねるだけで戻さないので見ない (M23j の持ち主)。残した行イメージは、表定義の変更を受けている (reshapeRetained)。
+   */
+  private assertFloor(T: Ts, tables: readonly string[]): void {
     const floor = Math.max(this.logLowWater, this.floorOf(tables));
     if (T < floor) throw new ReadTooOld(`moved at ${floor}`);
   }
@@ -3843,12 +3918,14 @@ export class ShardKernel {
       f.reached = true;
       if (req.epoch > this.applied) return wait(this.call("toEpoch", { epoch: req.epoch }));
     }
+    // 尋ねは、尋ねた側の計画が頼る表の epoch を運ぶ (不変条件 E の CHAIN_EPOCH)。自分が古ければ、表定義の記録を適用してから答え、要求が
+    // 古ければ断る (Worker の要求と同じ schemaStep と enter)。欠陥のスイッチ historyIgnoresSchema は、比べず、適用もしない。
     if (!f.planned) {
       f.planned = true;
-      return wait(this.call("schema", { deps: req.deps }));
+      if (!this.faults.historyIgnoresSchema) return wait(this.call("schema", { deps: req.deps }));
     }
     if (!f.chained) {
-      this.enter({ deps: req.deps });
+      this.enter({ deps: this.faults.historyIgnoresSchema ? [] : req.deps });
       this.assertHandedTo(req.from, req.epoch, req.items.map((x) => x.span));
       const next: Ask[] = [];
       // 窓の下限を logLowWater と表定義の変更の床と比べるのと、自分の記録を読むのは、この同じ同期区間である。
@@ -3893,8 +3970,11 @@ export class ShardKernel {
    *   - 尋ねる範囲を、読みの経路の述語で、窓の上端 up より前に受け持ち始めた期間ごとに分ける (sources の before)。T にその区間を持っていた
    *     部分には、渡した行を、その期間の確定だけで T まで戻した土台を答え、版を重ねない (BASE_ONLY)。持っていなかった部分は、その期間の
    *     受け取りの記録の渡した側に、さらに尋ね、その期間の残した版を重ねる。
-   *   - T を logLowWater と表定義の変更の床と比べるのと、渡した行と変更ログと残した版を読むのは、同じ同期区間である。前の持ち主の、
-   *     終わった期間の記録は変わらないので、さらに尋ねた答えを待つ間に、読んだものは古くならない (M23g の answerStable)。
+   *   - T を logLowWater と表定義の変更の床と比べるのと (assertFloor)、渡した行と変更ログと残した版を読むのは、同じ同期区間である。前の
+   *     持ち主の、終わった期間の記録は変わらないので、さらに尋ねた答えを待つ間に、読んだものは古くならない (M23g の answerStable)。
+   *   - 尋ねは、尋ねた側の計画が頼る表の epoch を運ぶ。自分が古ければ、表定義の記録を適用してから答える。適用は、渡した行と残した版の
+   *     形も、同じ書き込みで変える (不変条件 E の CHAIN_EPOCH と RESHAPE)。範囲表から外れて、表定義の変更の参加者でなくなった前の持ち主も、
+   *     ここで追いつく。
    *   - intent は見ない。渡した範囲の intent は、pull で、いまの持ち主へ運ばれ、いまの持ち主が決着させる。
    * 欠陥のスイッチ heldOverlaid は、T に持っていた部分にも、残した版を重ねる (m23g_red_held_overlaid)。
    */
@@ -3904,14 +3984,19 @@ export class ShardKernel {
       f.reached = true;
       if (req.epoch > this.applied) return wait(this.call("toEpoch", { epoch: req.epoch }));
     }
+    // 尋ねが運ぶ表の epoch (不変条件 E の CHAIN_EPOCH)。historyStep と同じである。欠陥のスイッチ historyIgnoresSchema は、比べず、適用もしない。
     if (!f.planned) {
       f.planned = true;
-      return wait(this.call("schema", { deps: req.deps }));
+      if (!this.faults.historyIgnoresSchema) return wait(this.call("schema", { deps: req.deps }));
     }
     if (!f.mine) {
-      this.enter({ deps: req.deps });
+      this.enter({ deps: this.faults.historyIgnoresSchema ? [] : req.deps });
       this.assertHandedTo(req.from, req.epoch, req.items.map((x) => x.span));
-      this.assertReadable(req.T, req.items.map((x) => x.span.table));
+      // 前の持ち主は、尋ねられたら、いつも床を見る (M23j の前の持ち主)。渡した行を自分の変更ログで T まで戻す部分 (土台) のためである。
+      // さらに前の持ち主に尋ねる部分は、自分の残した版を重ねるだけで戻さないので、床は要らないが、その形 (尋ねが 2 段以上になる形) は、
+      // M23j も M23j2 も確かめていないので、狭めない。欠陥のスイッチ formerSkipsFloor は、床を見ない (m23j2_red_former_skips_floor)。
+      if (this.faults.formerSkipsFloor) this.assertRetained(req.T);
+      else this.assertFloor(req.T, req.items.map((x) => x.span.table));
       const mine: RowVersion[] = [];
       const next: Ask[] = [];
       for (const { span, up } of req.items) {
@@ -4155,9 +4240,13 @@ export class ShardKernel {
         return forks.length > 0 ? { done: false, wait: settle, forks } : wait(settle);
       }
       const statements = this.statementsOf(rec);
+      // 欠陥のスイッチ floorOnRetained のために、commit の前に、残した行イメージを持つ表を覚える (イメージは、この取引で形を変える)。
+      const retained = this.faults.floorOnRetained && rec.kind === "commit" ? this.retainedTables() : null;
       try {
         this.b.tx(() => {
           for (const stmt of statements) this.b.exec(stmt);
+          // 不変条件 E の RESHAPE。残した行イメージにも、本体の表と同じ書き込みで、表定義の変更を当てる。
+          if (rec.kind === "commit") this.reshapeRetained(this.openOf(rec.of).ddl);
           this.moveRows(x);
           this.store(x);
         });
@@ -4188,13 +4277,11 @@ export class ShardKernel {
         : Object.entries(this.snap.objects).filter(([k, o]) => k !== ALL_OBJECTS && o.read === x.epoch).map(([k]) => k);
       if (changed.length > 0) {
         let floor = this.faults.globalDdlFloor || this.faults.ddlFloorAtApply ? this.issue() : this.lastLogged(new Set(changed));
-        // 残した行イメージ (渡した行と残した版) は、表定義の変更を受けない (docs/design-refresh-across-move.md の不変条件 E は、まだ
-        // 入れていない)。その表のイメージを持つシャードは、イメージを使う読み (受け持ち始める前の時刻の読み) を、床で断る。床は、
-        // 適用したときの時計である。イメージが要る時刻は、どれもそれより前である。Meta は、範囲の移動と表定義の遷移を同時に開かない
-        // (move-waits-ddl と ddl-waits-move) ので、イメージを作った移動は、この commit より前に閉じていて、その範囲の床も、渡した時刻も、
-        // このシャードの時計は越えている。
-        // 欠陥のスイッチ noRetainedFloor は、この床を置かない。
-        if (!this.faults.noRetainedFloor && this.retainsImagesOf(changed)) floor = Math.max(floor, this.hlc.value);
+        // 残した行イメージ (渡した行と残した版) は、上の取引で、表定義の変更を受けた (reshapeRetained)。だから、イメージを持つシャードも、
+        // 床は変更ログの床だけである (M23j2 の m23j2_exact_*)。床は、行を T まで戻すシャードが見る (assertFloor)。
+        // 欠陥のスイッチ floorOnRetained は、不変条件 E を入れる前の守りのとおり、その表のイメージを持っていたシャードの床を、適用した
+        // 時刻に置く (M23j2 の m23j2_mixed_*。答えは誤らないが、イメージを使わない読みも断る)。
+        if (retained && changed.some((k) => retained.has(k))) floor = Math.max(floor, this.hlc.value);
         if (floor > 0) {
           for (const k of changed) this.tableFloors.set(k, Math.max(this.tableFloors.get(k) ?? 0, floor));
           this.metaSet("ddl_floors", JSON.stringify([...this.tableFloors]));
@@ -5065,7 +5152,10 @@ export class ShardKernel {
     }
     // 尋ねた部分。入口で確かめた尋ね (readAsks) と同じである。同じ範囲は 1 度だけ取り替える。
     const asked = [...new Map(spans.flatMap((s) => this.askedSpans(s, T)).map((s) => [encode(s.span), s])).values()];
-    if (asked.length > 0 || handed.length > 0) this.assertReadable(T, [...asked, ...handed].map((s) => s.span.table));
+    // 尋ねた部分は、答えに自分の残した版を重ねるだけで、自分の変更ログでは戻さない。見るのは logLowWater だけである (不変条件 E。表定義の
+    // 変更の床は、戻す前の持ち主が見る)。自分の行を戻す部分の床は、deltaAfter が見る。
+    if (asked.length > 0 || handed.length > 0) this.assertRetained(T);
+    if (handed.length > 0) this.assertFloor(T, handed.map((h) => h.span.table));
     const delta = this.deltaAfter(T, req.spans);
     const answered = asked.length > 0 ? this.overlaid(asked, f.answers!.ok ? f.answers!.value : [], T) : [];
     const former = handed.flatMap((h) => this.handedBase(h.fence.epoch, this.sources(h.span, T, h.before)[0]!, T));

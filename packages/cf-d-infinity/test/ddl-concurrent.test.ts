@@ -1085,7 +1085,7 @@ for (const kind of oldReadKinds) {
       console.info(
         `generator 7, ${kind}: ${JSON.stringify(outcomes)}; planned after the DDL and sent at the old T ${count((r) => r.plannedAfterDdl)}, ` +
           `moved after T ${count((r) => !r.counts.quiet)}, rebased at T ${count((r) => r.counts.rebased)}, pinned ${count((r) => r.counts.pinned)}, ` +
-          `refused by the table's floor ${count((r) => r.counts.floorRefused)} (of which, waiting for invariant E ${count((r) => r.counts.awaitsE)})`,
+          `refused by the table's floor ${count((r) => r.counts.floorRefused)}`,
       );
       expect({
         ownT: count((r) => r.outcome === "answered at its T") > 0,

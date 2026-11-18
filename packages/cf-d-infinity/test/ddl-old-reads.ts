@@ -1,8 +1,9 @@
 // 範囲の移動の前に T を決めた読みが、移動と ADD COLUMN の後に届く形の乱択 (test/ddl-concurrent.test.ts の 7)。
 //
-// 移動の後、前の持ち主は、渡した行 (と残した版) を、古い読みに答えるために、しばらく持ち続けることがある (未併合のブランチは約 10 分)。
+// 移動の後、前の持ち主は、渡した行 (と残した版) を、古い読みに答えるために、logLowWater が手放した時刻を越えるまで持ち続ける (不変条件 B)。
 // M21 の、表定義の変更と移動の排他は move-end で終わるので、その間に ADD COLUMN が確定し得る。古い読み (T が移動より前) が、その後に
 // 前の持ち主の行で答えられると、その行は ADD COLUMN の前の形かもしれない。ここでは、その形を作り、答えを T の時点の表と比べる。
+// シャードは、表定義の変更の commit を、渡した行と残した版にも同じ書き込みで当てる (不変条件 E の RESHAPE)。
 //
 // 古い読みは、何も読んでいない BEGIN の取引の最初の文で作る。文は、複数のシャードの時計で T を決めてから (ReadScope.pickT)、要求を送る。
 // 試験はその要求を止め、その間に移動 (1 回から 3 回。前の持ち主へ戻すこともある。T の後には移動しない実行もある) と ADD COLUMN を進める。
@@ -11,14 +12,16 @@
 // 確定を自分の変更ログに持つシャードは、ADD COLUMN で表定義の変更の床を上げ、T を断る。確定を持たないシャード (行を受け取っただけの子)
 // は床を上げないので、行を 1 つのシャードの範囲にだけ入れる実行と、どのシャードにも入れる実行を混ぜる。
 // 2 回目からの移動は、前の移動で受け取った区間の中の区間を動かす。一部だけを動かすと、渡した子は範囲表に残って ADD COLUMN を適用し、
-// 渡した行の形を直す (未併合のブランチの reshapeKept。欠陥のスイッチ keptOldShape は直さない)。全体を動かすと、子は範囲表から外れ、
-// 表定義の変更の参加者でなくなる。どちらの形も作る。
+// その書き込みで、渡した行の形を直す (src/shard/kernel.ts の reshapeRetained。欠陥のスイッチ keptOldShape は直さない)。全体を動かすと、
+// 子は範囲表から外れ、表定義の変更の参加者でなくなる。尋ねられたときに、尋ねが運ぶ表の epoch まで追いついて、そこで形を直す (不変条件 E
+// の CHAIN_EPOCH。欠陥のスイッチ historyIgnoresSchema は追いつかない)。どちらの形も作る。
 //
 // 合格の条件。読みは、T の時点の表 (各行の、T 以下で最後に確定した値と、足した列の既定の値) をそのまま返すか、断るか (read too old、
 // conflict、not owner、migrating、stale schema) のどちらかである。行イメージの形は、test/setup.ts の行イメージの検査が別に確かめる。
+// 断ってよい場面は、下の done が決める。T を進められる読み手 (最初の読みの後に o を書かれていない) は、read too old で断られてはならない。
+// T を進められない読み手 (pinned) は、T と DDL の間に t の確定があるときだけ、表の床で断られる (M23j2 の m23j2_exact_*)。
 // 結果は、決めた T のまま答えた、T を進めて答えた、断った、スナップショットのまま続いた、の 4 つに分けて返す。T を進めた読みは古い読み
-// ではないが、答えはその T の表と比べる。いまのコードは、移動の後の古い読みを、範囲の床で断る (何も読んでいない取引は、T を進めて読み
-// 直す)。T の後に移動しなければ、DDL の後の表定義で計画した読みを、DDL の前の T のまま、表の床で答えるか断る (M23j)。
+// ではないが、答えはその T の表と比べる。T の後に移動した読みは、いまの持ち主が前の持ち主に尋ねて、T のまま答える (不変条件 B)。
 import { Db } from "../src/client/db";
 import { keyString } from "../src/keys";
 import type { Catalog } from "../src/meta";
@@ -56,13 +59,6 @@ export interface OldReadRun {
     pinned: boolean;
     /** pinned で、後の表の読みを、表の床が断った (T と DDL の間に、その表の確定があった)。 */
     floorRefused: boolean;
-    /**
-     * pinned で、T の後に移動があり、後の表の読みが断られた。T の時点の、動いた行は、前の持ち主が渡した行 (と残した版) にしかなく、それは
-     * DDL の前の形である。渡した行と残した版に表定義の変更を当てる規則 (docs/design-refresh-across-move.md の不変条件 E) は、まだ入って
-     * いないので、そのイメージを持つシャードは、DDL を適用したときに表の床を置き、T を断る (src/shard/kernel.ts の applyStep)。
-     * 不変条件 E が入れば、T のまま答えなければならない。
-     */
-    awaitsE: boolean;
   };
 }
 
@@ -289,18 +285,22 @@ export async function oldReadAfterDdl(seed: number, o: { faults?: Faults; noImag
     return T0 !== undefined && ts > T0 && ts <= lastBeforeDdl && decode<Change[]>(row.blob as string).some((ch) => ch.table === "t");
   }));
   const mustRefuse = pinned && tChanged && tWritten;
-  const counts = { quiet, rebased, pinned, floorRefused: false, awaitsE: false };
+  const counts = { quiet, rebased, pinned, floorRefused: false };
   const done = (run: Omit<OldReadRun, "counts" | "plannedAfterDdl" | "shape">, more = ""): OldReadRun => {
     const wrong = [...run.wrong];
     if (pinned && mustRefuse && !/^refused: read too old/.test(run.outcome)) {
       wrong.push(`the reader could not move T past a write to o, and t had a commit between T ${T0} and the DDL; the table's floor must refuse T, but the read ${run.outcome}`);
     }
-    // T の後に移動があれば、T の時点の動いた行は、DDL の前の形の、前の持ち主の渡した行にある。不変条件 E が入るまでは、断ってよい
-    // (counts.awaitsE)。
-    const awaitsE = pinned && !mustRefuse && !quiet && tChanged && /^refused: read too old/.test(run.outcome);
-    counts.awaitsE = awaitsE;
-    if (pinned && !mustRefuse && run.outcome !== "answered at its T" && !awaitsE) {
+    // T の後に移動があっても、T の時点の動いた行は、前の持ち主の渡した行 (と残した版) にあり、それは表定義の変更を受けている
+    // (docs/design-refresh-across-move.md の不変条件 E)。床は、変更ログにある t の確定だけで決まる。
+    if (pinned && !mustRefuse && run.outcome !== "answered at its T") {
       wrong.push(`the reader could not move T past a write to o, and t had no commit between T ${T0} and the DDL; the table's floor must let the read answer at T, but it ${run.outcome}`);
+    }
+    // 最初の読みの後に o を書かれていない読み手は、T を進められる。床が古い T を断れば、T を進める確かめが通り、後の T で答える
+    // (Txn.call の moved at)。read too old で失敗するのは、置き場所による失敗である (不変条件 E を入れる前は、渡した行か残した版を
+    // 持つシャードの床が、イメージを使わない読みと T を進める確かめも断った。欠陥のスイッチ floorOnRetained)。
+    if (!pin && /^refused: read too old/.test(run.outcome)) {
+      wrong.push(`nothing pinned the reader's T (o was not written after its first read), but the read ${run.outcome}; it must move T and answer`);
     }
     counts.floorRefused = pinned && /^refused: read too old/.test(run.outcome);
     return { ...run, wrong, shape: `${shape.join(" | ")}${more}`, plannedAfterDdl, counts };

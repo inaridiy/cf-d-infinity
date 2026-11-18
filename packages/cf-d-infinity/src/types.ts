@@ -980,12 +980,32 @@ export interface Faults {
   wideReadIgnoresClaim?: boolean;
   /** 受け取り中の子が、全表の読みの claim が受け取り中の範囲に掛かっても、受け取り終えるのを待たずに答える (M23h の m23h_red_no_wait)。 */
   wideReadNoWait?: boolean;
+  // ---- 残した行イメージと表定義の変更 (docs/design-refresh-across-move.md の不変条件 E。モデル M23j、M23j2) ----
+  // 前からある noFloorOnChange (形を変えた表に床を置かない。m23j_red_no_floor) と ddlFloorAtApply (床を、適用した時刻に置く。
+  // m23j_always_rename) も、この不変条件のスイッチである。
   /**
-   * 渡した行か残した版を持つシャードが、その表の形を変える表定義の変更を適用するときに、表の床を置かない。渡した行と残した版は、表定義の
-   * 変更を受けないので (不変条件 E はまだ入れていない)、床がなければ、受け持ち始める前の時刻の読みが、DDL の前の形のイメージで答える
-   * (M23j の m23j_red_no_reshape_*、m23j_red_no_floor と同じ形)。不変条件 E が入るまでの守りを外すスイッチである。
+   * 表定義の変更の commit を、渡した行 (__handed) と残した版 (__kept) に当てない (M23j の m23j_red_no_reshape_*、m23j_addcol_no_reshape)。
+   * RENAME TO の後の名前の古い読みが、前の名前のままのイメージを見つけず、作り直した表の古い読みに、消した表の行が出てくる。ADD COLUMN では、
+   * 答えは変わらず、列の足りないイメージが表に入る (行イメージの検査が見つける)。
    */
-  noRetainedFloor?: boolean;
+  keptOldShape?: boolean;
+  /**
+   * 前の持ち主への尋ね (history と historyRead) が、尋ねた側の計画の頼る表の epoch を比べず、自分が古くても表定義の記録を適用しない
+   * (M23j の m23j_red_no_chain_epoch)。commit を適用していない前の持ち主が、前の名前か、消した表の行で答える。
+   */
+  historyIgnoresSchema?: boolean;
+  /**
+   * 前の持ち主が、渡した行を自分の変更ログで T まで戻すときに、自分の床を見ない (M23j2 の m23j2_red_former_skips_floor)。表定義の変更の
+   * 前の形の before-image を、後の形の計画の読みに戻す。床を見るのは、行を T まで戻すシャードである。
+   */
+  formerSkipsFloor?: boolean;
+  /**
+   * 渡した行か残した版を持つシャードが、その表の形を変える commit を適用するときに、その表の床を、適用した時刻に置く (不変条件 E を入れる
+   * 前の守り。foundation-4 の ccc1c85。M23j2 の m23j2_mixed_*)。答えは誤らないが、そのシャードの、その表の、適用より前の時刻の読みと
+   * 確かめを全部断る。イメージを使わない読みも、T を進める確かめも断られ、何も読んでいない取引の文が、T を進めずに `read too old` で
+   * 失敗する (生成器 7)。
+   */
+  floorOnRetained?: boolean;
   /**
    * prepare を適用したシャードが、fence の表への書き込みを断らない (M21 の m21_red_no_fence、_trial_no_fence、_drop_no_fence)。
    */
