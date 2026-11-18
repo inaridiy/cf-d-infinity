@@ -47,8 +47,9 @@
 //                                    ない) の、ロックを取る要求に、シャードが答えた (D3。CLOSE_WINDOW と ONE_RESTART)。
 import { Db } from "../src/client/db";
 import { DDL_WAIT_MS } from "../src/meta";
-import { fencedBy } from "../src/catalog";
-import { shardsOf } from "../src/routing";
+import { fencedBy, fold, type EpochRecord } from "../src/catalog";
+import { keyString } from "../src/keys";
+import { ownerOf, shardsOf } from "../src/routing";
 import type { Reference } from "../src/sql/plan";
 import { prng, rawRows } from "./ddl-harness";
 import { SimCluster } from "./sim";
@@ -80,6 +81,19 @@ export interface TxnPlan {
   rollback: boolean;
   /** late: 合図から始めるまでの ms。負なら、合図の窓 (windowMs) が閉じてから、その絶対値の ms の後に始める。 */
   delay: number;
+  /** holder (生成器 13 だけ): r2 も DDL の前に書く (行ロックを 2 つ持って DDL を待たせる。2 シャードでは、ときどき別のシャード)。 */
+  early2?: boolean;
+}
+
+/**
+ * 生成器 13 の再起動 (docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の「まだない生成器」の 13)。DDL を始める
+ * 直前に、holder が DDL の前に取った行ロックの、r1 の行のシャードを再起動する (メモリの行ロックが消える。intent と DDL の列の適用は残る)。
+ * 再起動は、どの取引の要求も飛んでいない時に起こす (M24d は、COMMIT の prepare が飛んでいる間の再起動と、RPC の喪失を持たない)。
+ * otherWrite なら、再起動の後、DDL の前に、別の接続が holder の r1 を書く (ロックの消えた行。M24d の otherWrite と VALIDATE_FIRST)。
+ */
+export interface RestartPlan {
+  holder: string;
+  otherWrite: boolean;
 }
 
 export interface LockScript {
@@ -88,6 +102,7 @@ export interface LockScript {
   txns: TxnPlan[];
   windowMs: number;
   slowBuildMs: number;
+  restart?: RestartPlan;
 }
 
 const ROWS = 16;
@@ -143,9 +158,43 @@ export function lockScript(seed: number): LockScript {
   return { seed, ddl, txns, windowMs, slowBuildMs };
 }
 
+/**
+ * 生成器 13 の台本。生成器 9 の台本 (lockScript) に、再起動を足す。乱数は別の列から引く (生成器 9 の台本を変えない)。
+ *   holder がなければ、最初の取引を holder にする (素の BEGIN か BEGIN IMMEDIATE で r1 を書き、0.7〜3.8 秒で COMMIT する)。
+ *   再起動する holder を 1 つ選ぶ。その holder は、6 割で r2 も DDL の前に書く (early2。DDL の後の書き込みは、しない)。2 シャードの
+ *   置き場所では、r1 と r2 が別のシャードにあることがある。r1 のシャードが再起動すると、その holder は r2 のロックだけを持ち続け、
+ *   COMMIT が、r1 のシャードの書き込み禁止に当たる (未解決の問題 59 の形)。
+ *   2 割で、再起動の後に別の接続が r1 を書く (otherWrite)。
+ */
+export function restartScript(seed: number): LockScript {
+  const s = lockScript(seed);
+  const r = prng(seed * 6007 + 29);
+  const used = new Set(s.txns.flatMap((t) => [t.r1, ...(t.r2 === null ? [] : [t.r2])]));
+  const free = Array.from({ length: ROWS }, (_v, i) => i + 1).filter((id) => !used.has(id));
+  const take = () => free.splice(Math.floor(r() * free.length), 1)[0]!;
+  if (!s.txns.some((t) => t.role === "holder")) {
+    const t = s.txns[0]!;
+    Object.assign(t, {
+      role: "holder", name: `h${t.name.slice(1)}`, immediate: r() < 0.5, readOnlyBefore: false, r2: null, writeAt: null, keepAliveAt: null,
+      endAt: int(r, 700, 3800), delay: 0,
+    } satisfies Partial<TxnPlan>);
+  }
+  const holders = s.txns.filter((t) => t.role === "holder");
+  const h = holders[Math.floor(r() * holders.length)]!;
+  if (!h.readOnlyBefore && r() < 0.6) {
+    h.early2 = true;
+    h.r2 ??= take();
+    h.writeAt = null;
+  }
+  return { ...s, restart: { holder: h.name, otherWrite: r() < 0.2 } };
+}
+
 export type Path = "sim" | Reference;
-/** sentAt は文を送った時刻、at は答えを受けた時刻 (どちらも DDL を始めた時刻からの ms)。 */
-export interface StmtOutcome { sql: string; outcome: string; sentAt: number; at: number }
+/**
+ * sentAt は文を送った時刻、at は答えを受けた時刻 (どちらも DDL を始めた時刻からの ms)。seq は、送った順の番号である (同じ仮想の時刻の
+ * 出来事を並べる。生成器 13 が、再起動の前に送った文と後に送った文を分ける)。
+ */
+export interface StmtOutcome { sql: string; outcome: string; sentAt: number; at: number; seq?: number }
 export interface TxnOutcome { name: string; stmts: StmtOutcome[]; committed: boolean; endSentAt: number | null; endDoneAt: number | null; startedAt: number }
 export interface LockRun {
   script: LockScript;
@@ -170,6 +219,16 @@ export interface LockRun {
   wounds: number;
   /** そのうち、合図の epoch (全シャードが prepare を適用した遷移) を取り消させた回数。そのとき x の行ロックはどこにもなかった。 */
   woundsAfterSignal: number;
+  /** 取り消させる手の、時刻 (DDL を始めた時刻からの ms) と理由。生成器 13 が、COMMIT の取り消させる手を数える。 */
+  woundLog: { at: number; reason: string }[];
+  /** 生成器 13: 再起動したシャードと時刻 (DDL を始めた時刻からの ms)。 */
+  restarted?: { shard: string; at: number; seq: number };
+  /** 生成器 13: 再起動の後に、別の接続が holder の r1 を書いた (RestartPlan.otherWrite)。 */
+  otherWrote?: boolean;
+  /** DDL の commit が記録されたときに、生きた行ロックのあった行 (marks.lockAtCommit の行)。 */
+  lockedAtCommit: number[];
+  /** 生成器 13: 行ごとの、DDL の前の範囲表の持ち主。 */
+  owners?: Record<number, string>;
 }
 
 const BUSY = /^(conflict|read too old|not owner|migrating|upgrading)/;
@@ -197,6 +256,7 @@ export async function runLockScript(s: LockScript, o: { shards: number; path: Pa
 
   // ---- 見張り ----
   const marks = { lockOnFence: false, lockAtCommit: false };
+  const lockedAtCommit: number[] = [];
   const grantsInWait: { shard: string; at: number }[] = [];
   // DDL が進んでいるか。最初の prepare の記録から、commit か、取り消させる手でない abort の記録まで (取り消させる手の abort の後は、
   // やり直しが続く)。DDL の文が終われば、進んでいない。
@@ -216,7 +276,10 @@ export async function runLockScript(s: LockScript, o: { shards: number; path: Pa
       if (req.lockRows?.some((l) => l.table.toLowerCase() === "x") && fencedBy(kernelOf(c, m.to).snap as Parameters<typeof fencedBy>[0], "x")) marks.lockOnFence = true;
       // DDL が進んでいる間に、x のロックを持たない取引の、ロックを取る要求に答えた。DDL を始めてすぐ (100 ms) は、prepared が
       // シャードへ届く前のことがあるので、数えない (同じ時刻の競り。SQLite でも、どちらが先にロックを取るかは決まっていない)。
-      if (req.lock && (req.write || req.lockRows) && !req.lock.holds?.includes("x") && ddlOpen && now() >= 100) grantsInWait.push({ shard: m.to, at: now() });
+      // 生成器 13 では、Meta の記録に、x を止める開いた試みがあるときだけ数える。ロックを全部失った holder が、全部のシャードが prepare を
+      // 適用した試み (index を作っている途中のこともある) を取り消させると (案 A)、やり直しの試みが期限で閉じた後も、進める側は、遅い読みの
+      // 答えを待っていて、DDL の文がまだ返らないことがある。
+      if (req.lock && (req.write || req.lockRows) && !req.lock.holds?.includes("x") && ddlOpen && now() >= 100 && (!s.restart || metaFences(c))) grantsInWait.push({ shard: m.to, at: now() });
       return undefined;
     }
     if (m.method !== "prepared" || signalAt !== null) return undefined;
@@ -236,13 +299,18 @@ export async function runLockScript(s: LockScript, o: { shards: number; path: Pa
   }
   let committedAt: number | null = null;
   const commit = c.commit.bind(c);
+  const idOfKey = new Map(Array.from({ length: ROWS }, (_v, i) => [`x\0${keyString([BigInt(i + 1)])}`, i + 1]));
   c.commit = async (...a: Parameters<typeof commit>) => {
-    // DDL の commit のとき、x の生きた行ロックがある。
-    if (routingShards.some((id) => {
+    // DDL の commit のとき、x の生きた行ロックがある。commit が記録されたときだけ数える (取り消させる手と競って断られた commit は数えない)。
+    const locked = routingShards.flatMap((id) => {
       const k = kernelOf(c, id);
-      return [...k.locks].some(([key, l]) => key.startsWith("x\0") && (k.leases.get(l.txn)?.until ?? 0) > k.deps.clock.now());
-    })) marks.lockAtCommit = true;
+      return [...k.locks].filter(([key, l]) => key.startsWith("x\0") && (k.leases.get(l.txn)?.until ?? 0) > k.deps.clock.now()).map(([key]) => idOfKey.get(key) ?? -1);
+    });
     const out = await commit(...a);
+    if (locked.length > 0) {
+      marks.lockAtCommit = true;
+      lockedAtCommit.push(...locked);
+    }
     committedAt = now();
     ddlOpen = false;
     return out;
@@ -254,9 +322,11 @@ export async function runLockScript(s: LockScript, o: { shards: number; path: Pa
     return out;
   };
   const wounds: number[] = [];
+  const woundLog: { at: number; reason: string }[] = [];
   const abort = c.abort.bind(c);
   c.abort = async (epoch: number, reason: string, wound?: boolean) => {
     if (wound) wounds.push(epoch);
+    if (wound) woundLog.push({ at: now(), reason });
     const out = await abort(epoch, reason, wound);
     // 取り消させる手の abort の後は、やり直しが続く。ほかの abort で、DDL は終わる。
     if (!out.wound) ddlOpen = false;
@@ -265,6 +335,7 @@ export async function runLockScript(s: LockScript, o: { shards: number; path: Pa
 
   // ---- 取引 ----
   const outcomes = new Map<string, TxnOutcome>();
+  let sent = 0;
   const until = async (t: number) => {
     const left = t - now();
     if (left > 0) await c.sleep(left);
@@ -277,8 +348,9 @@ export async function runLockScript(s: LockScript, o: { shards: number; path: Pa
     const stmt = async (sql: string, params: number[] = []) => {
       if (failed) return;
       const sentAt = now();
+      const seq = ++sent;
       const r = await db.query(sql, params).then(() => "ok", (e: Error) => e.message);
-      out.stmts.push({ sql, outcome: r, sentAt, at: now() });
+      out.stmts.push({ sql, outcome: r, sentAt, at: now(), seq });
       if (r !== "ok") failed = true;
     };
     const read = (id: number) => stmt("SELECT v, w FROM x WHERE id = ?", [id]);
@@ -286,6 +358,7 @@ export async function runLockScript(s: LockScript, o: { shards: number; path: Pa
     await stmt(p.immediate ? "BEGIN IMMEDIATE" : "BEGIN");
     await read(p.r1);
     if (p.role === "holder" && !p.readOnlyBefore) await write(p.r1);
+    if (p.role === "holder" && p.early2) await write(p.r2!);
     if (before) await before();
     if (p.role === "late") await write(p.r1);
     const base = at();
@@ -304,8 +377,9 @@ export async function runLockScript(s: LockScript, o: { shards: number; path: Pa
       await db.query("ROLLBACK").catch(() => undefined);
     } else {
       const end = p.rollback ? "ROLLBACK" : "COMMIT";
+      const seq = ++sent;
       const r = await db.query(end).then(() => "ok", (e: Error) => e.message);
-      out.stmts.push({ sql: end, outcome: r, sentAt: out.endSentAt ?? now(), at: now() });
+      out.stmts.push({ sql: end, outcome: r, sentAt: out.endSentAt ?? now(), at: now(), seq });
       out.committed = end === "COMMIT" && r === "ok";
       if (r !== "ok") await db.query("ROLLBACK").catch(() => undefined);
     }
@@ -317,9 +391,31 @@ export async function runLockScript(s: LockScript, o: { shards: number; path: Pa
   routingShards = shardsOf((await c.catalog()).routing);
   let ready!: () => void;
   const started = new Promise<void>((r) => (ready = r));
-  const early = s.txns.filter((t) => t.role !== "late").map((t) => runTxn(t, () => 0, async () => {
+  // 生成器 13: DDL の前の文を全部終えて、DDL を待っている取引の数。
+  const earlyPlans = s.txns.filter((t) => t.role !== "late");
+  let parked = 0;
+  let allParked!: () => void;
+  const quiet = new Promise<void>((r) => (allParked = r));
+  if (earlyPlans.length === 0) allParked();
+  const early = earlyPlans.map((t) => runTxn(t, () => 0, async () => {
+    if (++parked === earlyPlans.length) allParked();
     await started;
   }));
+  let restarted: { shard: string; at: number; seq: number } | undefined;
+  let otherWrote = false;
+  let owners: Record<number, string> | undefined;
+  if (s.restart) {
+    // 生成器 13: DDL の前の文が終わるのを待ち、再起動するシャードに飛んでいる要求がなくなってから、再起動する。
+    await quiet;
+    const routing = (await c.catalog()).routing;
+    owners = Object.fromEntries(Array.from({ length: ROWS }, (_v, i) => [i + 1, ownerOf(routing, keyString([BigInt(i + 1)]))]));
+    const plan = s.txns.find((t) => t.name === s.restart!.holder)!;
+    const shard = owners[plan.r1]!;
+    for (let i = 0; i < 200 && inflightAt(c, shard) > 0; i++) await c.sleep(1);
+    c.restart(shard);
+    restarted = { shard, at: now(), seq: ++sent };
+    if (s.restart.otherWrite) otherWrote = await conn().query("UPDATE x SET w = w + 1 WHERE id = ?", [plan.r1]).then(() => true, () => false);
+  }
   await until(0);
   let ddlMs = -1;
   const ddl = admin.ddl(spec.sql).then(() => "ok", (e: Error) => e.message).then((r) => ((ddlMs = now()), (ddlOpen = false), r));
@@ -341,9 +437,22 @@ export async function runLockScript(s: LockScript, o: { shards: number; path: Pa
   const cat = await c.catalog();
   return {
     script: s, shards: o.shards, path: o.path, ddl: ddlOutcome, ddlMs, committedAt, signalAt,
-    woundsAfterSignal: wounds.filter((e) => e === signalEpoch).length, wounds: wounds.length,
+    woundsAfterSignal: wounds.filter((e) => e === signalEpoch).length, wounds: wounds.length, woundLog,
     txns: s.txns.map((t) => outcomes.get(t.name)!), w, schemaApplied: spec.check(cat as unknown as CatalogLike), marks, grantsInWait,
+    lockedAtCommit,
+    ...(restarted ? { restarted, otherWrote, owners } : {}),
   };
+}
+
+/** Meta の記録 (epoch の列) に、x を書き込み禁止にする、開いた試みがあるか。Meta の入口 (期限切れを記録し得る) を通らずに、記録を直に読む。 */
+function metaFences(c: SimCluster): boolean {
+  const rows = c.metaBackend.db.prepare(`SELECT epoch, rec FROM __epoch ORDER BY epoch`).all() as { epoch: number; rec: string }[];
+  return fencedBy(fold(rows.map((x) => ({ epoch: x.epoch, rec: JSON.parse(x.rec) as EpochRecord }))), "x") !== null;
+}
+
+/** シャード id に届いていて、まだ答えていない要求の数 (生成器 13 が、何も飛んでいない時に再起動するために読む)。 */
+function inflightAt(c: SimCluster, id: string): number {
+  return (c as unknown as { inflight: Map<string, Set<unknown>> }).inflight.get(id)?.size ?? 0;
 }
 
 // ---- 検査 ----
@@ -357,6 +466,32 @@ export interface Finding { kind: string; detail: string }
  */
 const fullSpan = (r: LockRun, x: StmtOutcome) => r.path === "full" && x.sql === "COMMIT" && /^conflict: span changed after T/.test(x.outcome);
 
+/** holder p の、ロックを取る文か (書き込みと、BEGIN IMMEDIATE の読み)。 */
+const takesLock = (p: TxnPlan, sql: string) => /^UPDATE/.test(sql) || (p.immediate && /^SELECT/.test(sql));
+
+/**
+ * 生成器 13: holder p が、時刻 t (DDL を始めた時刻からの ms) に、取ったロックを全部失っていたか (M24d の lostAllNow)。DDL の前に
+ * ロックを取った行 (r1 と、early2 なら r2) が、どれも再起動したシャードにあり、再起動の後に送って、t までに答えを受けたロックを取る文が
+ * ないとき、である (再起動の後に通った、ロックを取る文のロックは生きている)。before を渡すと、時刻ではなく、その文より前に送った文で決める
+ * (取引の文は 1 つずつ送るので、その文を送った時に答えを受けていた文である)。
+ */
+function lostAllAt(r: LockRun, p: TxnPlan, t: number, before?: StmtOutcome): boolean {
+  if (!r.restarted || p.role !== "holder") return false;
+  const shard = r.restarted.shard;
+  const locked = [p.r1, ...(p.early2 ? [p.r2!] : [])];
+  if (!locked.every((id) => r.owners?.[id] === shard)) return false;
+  const out = r.txns.find((x) => x.name === p.name)!;
+  const answered = (x: StmtOutcome) => (before ? (x.seq ?? 0) < (before.seq ?? 0) : x.at <= t);
+  return !out.stmts.some((x) => (x.seq ?? 0) > r.restarted!.seq && answered(x) && x.outcome === "ok" && takesLock(p, x.sql));
+}
+
+/** 生成器 13: 取り消させる手のうち、COMMIT のもの (Worker の理由の文に COMMIT がある) で、p の COMMIT の間のもの。 */
+function commitWounds(r: LockRun, t: TxnOutcome): number {
+  const end = t.stmts.find((x) => x.sql === "COMMIT");
+  if (!end) return 0;
+  return r.woundLog.filter((w) => /COMMIT/.test(w.reason) && w.at >= end.sentAt && w.at <= end.at).length;
+}
+
 /** 1 つの実行を SQLite の答えと比べ、不変条件 16 をシャードの状態で確かめる。 */
 export function checkRun(r: LockRun): Finding[] {
   const out: Finding[] = [];
@@ -369,7 +504,23 @@ export function checkRun(r: LockRun): Finding[] {
   const busyExpected = ends.some((e) => e > DDL_WAIT_MS);
   const cls = classOf(r.ddl);
   if (cls === "error") add("ddl error", `the DDL failed with an error that is not busy: ${r.ddl}`);
-  if (busyExpected) {
+  if (r.restarted) {
+    // 生成器 13 (M24d の asSqlite)。DDL が期限に SQLITE_BUSY になってよいのは、holder が 5 秒より後まで終わらなかったときだけで、そう
+    // ならなければならないのは、その holder が、5 秒の時に生きているロックを持っていたときである。DDL が holder の終わりより前に確定して
+    // よいのは、確定の時に、その holder がロックを全部失っていたときだけである。
+    // 確定してはならないのに確定した DDL は、下の「ddl did not wait」が見る (期限の後まで持つ holder の終わりも、確定より後である)。
+    const endOf = (p: TxnPlan) => byName.get(p.name)!.endSentAt ?? Infinity;
+    const mayBusy = holders.some((p) => endOf(p) > DDL_WAIT_MS);
+    if (!mayBusy && cls !== "ok") add("ddl failed", `no holder kept its locks past 5 s, but the DDL failed after ${r.ddlMs} ms: ${r.ddl}`);
+    // 全部のシャードが prepare を適用した試みを、ロックを全部失った holder が、index を作っている途中で取り消させると (案 A)、進める側は、
+    // 遅い読み (slowBuildMs。シャードごとに 1 つ) の答えを受けてから取り消しを知るので、期限の後に SQLITE_BUSY を返すことがある。
+    const late = DDL_KINDS[r.script.ddl].build && r.woundsAfterSignal > 0 ? r.script.slowBuildMs * r.shards : 0;
+    if (cls === "busy" && (r.ddlMs < DDL_WAIT_MS - 100 || r.ddlMs > DDL_WAIT_MS + 700 + late)) add("ddl busy at the wrong time", `the DDL was busy after ${r.ddlMs} ms, not at 5 s`);
+    const at = r.committedAt ?? r.ddlMs;
+    for (const p of holders) {
+      if (cls === "ok" && at < endOf(p) && !lostAllAt(r, p, at)) add("ddl did not wait", `the DDL committed after ${at} ms, before ${p.name} ended at ${endOf(p)} ms, and ${p.name} still held a lock`);
+    }
+  } else if (busyExpected) {
     if (cls !== "busy") add("ddl not busy", `a holder kept its locks past 5 s, but the DDL ${r.ddl} after ${r.ddlMs} ms`);
     else if (r.ddlMs < DDL_WAIT_MS - 100 || r.ddlMs > DDL_WAIT_MS + 700) add("ddl busy at the wrong time", `the DDL was busy after ${r.ddlMs} ms, not at 5 s`);
   } else {
@@ -378,11 +529,33 @@ export function checkRun(r: LockRun): Finding[] {
     if (cls === "ok" && r.ddlMs < lastEnd) add("ddl did not wait", `the DDL committed after ${r.ddlMs} ms, before a holder ended at ${lastEnd} ms`);
   }
   // 全シャードが prepare を適用したとき、x の行ロックはどこにもなかった。その後にロックを取った取引が、DDL を取り消させてはならない
-  // (asSqlite: その後の取引は、SQLite では DDL の書き込みのロックを待つ)。
-  if (r.woundsAfterSignal > 0) add("ddl withdrawn by a later lock", `a lock taken after every shard had applied the prepare withdrew the DDL ${r.woundsAfterSignal} time(s); the DDL ${r.ddl} after ${r.ddlMs} ms`);
+  // (asSqlite: その後の取引は、SQLite では DDL の書き込みのロックを待つ)。生成器 13 では、再起動でロックを全部失った holder が
+  // 取り消させてよい (M24d の preparedStays と、持ち主の決めた WOUND_PREPARED の案 A)。
+  const lostAllAtRestart = r.restarted !== undefined && holders.some((p) => lostAllAt(r, p, r.restarted!.at));
+  if (r.woundsAfterSignal > 0 && !lostAllAtRestart) add("ddl withdrawn by a later lock", `a lock taken after every shard had applied the prepare withdrew the DDL ${r.woundsAfterSignal} time(s); the DDL ${r.ddl} after ${r.ddlMs} ms`);
+  // 生成器 13: COMMIT の取り消させる手 (M24d の noReblock と VALIDATE_FIRST)。1 つの COMMIT は、書いた行のシャードごとに、高々 1 度しか
+  // DDL を取り消させない (断ったシャードは、断るときにロックを与えるので、やり直しの prepare を適用しない)。検証の競合で失敗した COMMIT は、
+  // 取り消させない (シャードは、ロックを与える前に検証する)。
+  if (r.restarted) {
+    for (const p of holders) {
+      const t = byName.get(p.name)!;
+      const n = commitWounds(r, t);
+      const shards = new Set([p.r1, ...(p.r2 === null ? [] : [p.r2])].map((id) => r.owners?.[id])).size;
+      if (n > shards) add("commit withdrew the DDL again", `${p.name}'s COMMIT withdrew the DDL ${n} times, more than once for each of its ${shards} shard(s)`);
+      const end = t.stmts.find((x) => x.sql === "COMMIT");
+      if (n > 0 && end && /write after T|span changed|row locked/.test(end.outcome)) add("commit withdrew the DDL and then failed validation", `${p.name}'s COMMIT withdrew the DDL and then failed: ${end.outcome}`);
+    }
+  }
   // 不変条件 16 を、シャードの状態で直に確かめる。
   if (r.marks.lockOnFence) add("lock granted on a fenced table", `a shard answered a lock-taking read of x while x was fenced; the DDL ${r.ddl} after ${r.ddlMs} ms`);
-  if (r.marks.lockAtCommit) add("ddl committed under a row lock", `the DDL's commit was recorded while a transaction held a row lock on x; the DDL ${r.ddl} after ${r.ddlMs} ms`);
+  // 生成器 13: 書き込み禁止に当たった COMMIT か書き込みにシャードが与えたロック (HOLD) は、DDL の commit を止めない (prepare を適用した
+  // シャードのロックである)。ロックを全部失った holder の、そういうロックの行は数えない (M24d の asSqlite の ddlPastLost)。
+  const ownerOfRow = (id: number) => plans.find((p) => p.r1 === id || p.r2 === id);
+  const lockedNotLost = r.lockedAtCommit.filter((id) => {
+    const p = ownerOfRow(id);
+    return !(r.restarted && p && r.committedAt !== null && lostAllAt(r, p, r.committedAt));
+  });
+  if (r.marks.lockAtCommit && lockedNotLost.length > 0) add("ddl committed under a row lock", `the DDL's commit was recorded while a transaction held a row lock on x (rows ${[...new Set(lockedNotLost)].join(", ")}); the DDL ${r.ddl} after ${r.ddlMs} ms`);
   // DDL が進んでいる間、x のロックを持たない取引は、ロックを得ない (SQLite では、その取引は DDL の後ろで待つ)。
   if (r.grantsInWait.length > 0) {
     const g = r.grantsInWait[0]!;
@@ -395,13 +568,19 @@ export function checkRun(r: LockRun): Finding[] {
     const refused = t.stmts.filter((x) => x.outcome !== "ok" && !fullSpan(r, x));
     for (const x of refused) if (classOf(x.outcome) === "error") add("statement error", `${p.name}: ${x.sql} failed with an error that is not busy: ${x.outcome}`);
     const mustPass = p.role === "holder" || (p.role === "late" && p.immediate);
-    if (mustPass && refused.length > 0) {
+    // 生成器 13 (M24d の holderSurvives)。holder が失敗してよいのは、失敗した文を送った時に、ロックを全部失っていたときと、ロックの
+    // 消えた行を別の接続が書いたとき (検証の競合) だけである。
+    // DDL が、holder がロックを全部失っていた間に確定したなら、その後の holder の文が古い計画として断られてもよい (M24d の ddlPastLost)。
+    const ddlPastLost = r.committedAt !== null && lostAllAt(r, p, r.committedAt);
+    const excused = (x: StmtOutcome) => lostAllAt(r, p, x.sentAt, x) || (ddlPastLost && x.sentAt >= r.committedAt!) || (r.otherWrote === true && r.script.restart?.holder === p.name && classOf(x.outcome) === "busy");
+    if (mustPass && refused.length > 0 && !(p.role === "holder" && excused(refused[0]!))) {
       add(p.role === "holder" ? "holder refused" : "late immediate refused", `${p.name} (${p.immediate ? "BEGIN IMMEDIATE" : "BEGIN"}, ${p.role}): ${refused[0]!.sql} at ${refused[0]!.at} ms: ${refused[0]!.outcome}`);
     }
   }
   // 表
   const want: Record<number, number> = {};
   for (let id = 1; id <= ROWS; id++) want[id] = 0;
+  if (r.otherWrote) want[plans.find((p) => p.name === r.script.restart!.holder)!.r1]! += 1;
   for (const p of plans) {
     const t = byName.get(p.name)!;
     if (!t.committed) continue;
@@ -446,4 +625,30 @@ export async function lockHoldersSeed(seed: number): Promise<SeedReport> {
   const [sim1, sim2, ref1, ref2] = runs as [LockRun, LockRun, LockRun, LockRun];
   findings.push(...compareRuns(sim1, sim2), ...compareRuns(ref1, ref2), ...compareRuns(sim1, ref1), ...compareRuns(sim2, ref2));
   return { script, runs, findings };
+}
+
+/**
+ * 生成器 13 (行ロックを持つ取引のシャードの再起動と、DDL。未解決の問題 59、M24d)。seed の台本 (restartScript) を、1 シャードと 2 シャード、
+ * 通常の経路と基準経路で流し、1 つずつ調べる (M24d の asSqlite と holderSurvives。checkRun の「生成器 13」の分)。再起動は、そのシャードの
+ * ロックを失わせる故障で、1 シャードでは全部のロックを失い、2 シャードでは一部だけを失うので、実行の間では比べない (M24d と M25 と同じく、
+ * 置き場所をまたぐ性質は、故障のない走りについて言う。生成器 9 が確かめる)。
+ */
+export async function lockRestartSeed(seed: number): Promise<SeedReport> {
+  const script = restartScript(seed);
+  const ref: Reference = seed % 2 === 0 ? "scans" : "full";
+  const runs: LockRun[] = [];
+  for (const path of ["sim", ref] as const) for (const shards of [1, 2]) runs.push(await runLockScript(script, { shards, path }));
+  const findings = runs.flatMap((r) => checkRun(r).map((f) => ({ ...f, detail: `${r.shards} shard(s) ${r.path}: ${f.detail}` })));
+  return { script, runs, findings };
+}
+
+/**
+ * 生成器 13 の実行が、問題 59 の形か。2 シャードで、再起動した holder が、DDL の前に別のシャードの 2 行のロックを取り、r1 のシャードが
+ * 再起動し、DDL が開いている間に COMMIT を送った (DDL の確定より前か、DDL が確定しなかった)。
+ */
+export function commitAtFenceShape(r: LockRun): boolean {
+  const h = r.script.restart && r.script.txns.find((t) => t.name === r.script.restart!.holder);
+  if (!h || !h.early2 || !r.owners || r.owners[h.r1] === r.owners[h.r2!]) return false;
+  const end = r.txns.find((t) => t.name === h.name)!.stmts.find((x) => x.sql === "COMMIT");
+  return end !== undefined && (r.committedAt === null || end.sentAt < r.committedAt);
 }
