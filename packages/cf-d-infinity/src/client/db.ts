@@ -229,6 +229,11 @@ export interface ClientFaults {
    * 行ロックを取り (m23p_lock_worker_cut)、COMMIT が後で確定する (m23p_commit_red_cut)。設計の文書の仮の名前は workerCutsWaits である。
    */
   workerCutsWait?: boolean;
+  /**
+   * autocommit の文を取引として実行するとき (Db.transaction の outer)、中の文と中の確定が、外の文の期限ではなく、自分の期限 (始めてから 5 秒)
+   * を持つ (M23p の KIND 4 で SHARED = false、m23p_auto2_red_fresh_deadline)。外の文の期限の後に、やり直しを決め、文が 5 秒より長く掛かる。
+   */
+  innerCommitOwnDeadline?: boolean;
 }
 
 /**
@@ -1793,9 +1798,13 @@ export class Txn extends ReadScope {
   private until: number | null = null;
   /** この取引を中で実行する、外の文の期限 (Db の autocommit の文を、取引として実行するとき。Db.transaction)。 */
   outer: number | null = null;
-  /** いまの文の期限。 */
+  /**
+   * いまの文の期限。autocommit の文を取引として実行するときは、外の文の期限である (M23p の KIND 4 の SHARED。中の文も中の確定も、外の文の
+   * 1 つの期限を分け合う)。2026-11-18 までは、中の文 (Db.transaction の fn が送る文。利用者の文の入口を通らない) が、最初の要求のときに
+   * 自分の期限を決めていた。欠陥のスイッチ innerCommitOwnDeadline は、中の文と中の確定に、自分の期限を持たせる (m23p_auto2_red_fresh_deadline)。
+   */
   deadline(): number {
-    return (this.until ??= this.db.rt.now() + STATEMENT_DEADLINE_MS);
+    return (this.until ??= (this.db.faults.innerCommitOwnDeadline ? null : this.outer) ?? this.db.rt.now() + STATEMENT_DEADLINE_MS);
   }
   /** 取引の要求は、いまの利用者の文 (か COMMIT) の期限の残りを運ぶ (ReadScope.statementLeft)。 */
   protected override statementDeadline(): number {
@@ -1806,7 +1815,7 @@ export class Txn extends ReadScope {
     this.until = deadline;
   }
   private startTurn(): void {
-    this.until = this.outer ?? this.db.rt.now() + STATEMENT_DEADLINE_MS;
+    this.until = (this.db.faults.innerCommitOwnDeadline ? null : this.outer) ?? this.db.rt.now() + STATEMENT_DEADLINE_MS;
   }
 
   /**
@@ -3326,6 +3335,9 @@ export class Db {
     const observed = this.opts.onStatement && !this.inStatement;
     const t0 = this.rt.now();
     if (observed) this.touched.clear();
+    // 範囲の移動による断りでやり直した数と、その待ちの数え (下)。競合のやり直しの回数 (retries) には数えない。
+    let moved = 0;
+    const waits = { waits: 0 };
     for (let attempt = 0; ; attempt++) {
       const cat = await this.catalog();
       const tx = new Txn(this, cat, this.nextTxnId());
@@ -3350,8 +3362,23 @@ export class Db {
           this.cached = null;
           continue;
         }
+        // autocommit の文を取引として実行した試みの、範囲の移動による断り (M23p の KIND 4)。中の文を計画のまま送る試み (dispatch の
+        // tx.execute) は、Txn.statement のやり直し (retryMove) を通らないので、断りがここへ来る。競合のやり直しの回数に数えず (COUNTED)、
+        // 外の文の期限 (SHARED) のうちは、少し待ってからやり直し (onRetry が範囲表を捨てるので、より新しい範囲表があれば、それで計画し直す)、
+        // 期限の後は SQLITE_BUSY にする (移動の断りを利用者に返さない)。2026-11-18 までは、競合と同じに数えてやり直し、やり直した試みの中の文が、
+        // 外の文の期限ではなく、自分の期限を持った (生成器 16。文が 5 秒より長く掛かった)。欠陥のスイッチ rerouteCount は、数える。
+        if (outer !== undefined && !this.faults.rerouteCount && (isRouteRefusal(e) || isRefusalWithoutTable(e))) {
+          if (this.rt.now() >= outer) {
+            done(e);
+            throw new StatementBusy("statement");
+          }
+          moved++;
+          this.onRetry(e);
+          if (!this.faults.retryWithoutProgress) await pause(this.rt, waits.waits++, outer);
+          continue;
+        }
         // 文の期限 (M23m) が来た文は、やり直さない。範囲が期限のあいだ動き続けた。やり直すと、文の時間が期限を越える。
-        if (e instanceof StatementBusy || !isRetryable(e) || attempt >= retries) fail();
+        if (e instanceof StatementBusy || !isRetryable(e) || attempt - moved >= retries) fail();
         this.onRetry(e);
         // 表定義の変更が、表への書き込みを止めている。その DDL が終わるのを待つ。
         const lock = tableLockOf(e);
