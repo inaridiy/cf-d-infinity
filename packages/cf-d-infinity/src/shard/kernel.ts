@@ -11,7 +11,7 @@
 import { Hlc, SECOND, physicalToTs, tsToPhysical } from "../hlc";
 import { SHARD_LIMITS, ShardLimit, shardLimitOf, withinShardLimits } from "../shard-limits";
 import type {
-  Backend, Change, Clock, CommitReq, CommitRes, Dep, ExecReq, ExecRes, Faults, FlushRes, GroupCursor, HistoryReadReq, HistoryReq, LockOwner, RowVersion, TxnLease,
+  Backend, CarriedLock, Change, Clock, CommitReq, CommitRes, Dep, ExecReq, ExecRes, Faults, FlushRes, Forwarded, GroupCursor, HistoryReadReq, HistoryReq, LockOwner, RowVersion, TxnLease,
   Participant, Piece, PiecePayload, PieceWant, Pos, PrepareReq, PrepareRes, PullRes, RefreshReq, Row, ShardApi, ShardHealth, ShardMetrics, Span, TableDef, Ts,
   TxnStatus, Plain, Value,
 } from "../types";
@@ -22,7 +22,7 @@ import {
 import { ALL_OBJECTS, describeOpen, fencedBy, fold, isDdlRecord, objectKey, type Logged, type OpenDdl, type Snapshot } from "../catalog";
 import type { ParsedDdl } from "../sql/ddl";
 import { TOKENS, blockOf, checkInterval, contains, overlaps, rangeText, sameInterval, slotAligned, slotOf, tokenOf, type Interval } from "../routing";
-import { keyString } from "../keys";
+import { keyString, keyValues } from "../keys";
 import { type Runtime, systemRuntime } from "../runtime";
 import { attempt, done, tail, unwrap, wait, type Effect, type Fork, type Outcome, type PeerCall, type Program, type Step } from "./step";
 import {
@@ -237,6 +237,22 @@ const LOCK_REFETCH_MAX_MS = 400;
 
 /** 行ロック。期限は持たない。取引の lease (ShardKernel.leases) で生きる。 */
 export type RowLock = LockOwner;
+
+/** 親が、範囲の移動で運んだ行ロック 1 つの記録 (ShardKernel.carried、表 __carried)。 */
+interface CarriedRecord {
+  /** ロックを運んだ移動の move-start の epoch と、運んだ先。 */
+  epoch: number;
+  dest: string;
+  table: string;
+  pk: string;
+  start: Ts;
+  holds?: string[];
+  /** 取引の lease の期限 (このシャードの時計) と版。転送した延長で進める。期限から lease の長さが過ぎたら、gc が記録を消す。 */
+  until: number;
+  leaseEpoch: number;
+}
+/** ShardKernel.early の鍵。 */
+const carriedKey = (txn: string, epoch: number): string => `${txn}\0${epoch}`;
 export interface Waiter extends LockOwner {
   wake(): void;
 }
@@ -587,6 +603,16 @@ export interface DrainFrame {
   acked?: true;
 }
 
+/**
+ * renew と unlock の frame (不変条件 F の FWD_RENEW と FWD_UNLOCK)。lease があれば延長、なければ unlock である。sent は、運んだ先への転送を
+ * 送った印で、答えは待つが、失敗しても、この要求は失敗させない (out)。
+ */
+export interface LeaseFrame {
+  req: { txn: string; lease?: TxnLease; via?: Forwarded };
+  sent?: true;
+  out?: Outcome<unknown>;
+}
+
 /** waitForForeignLocks の frame。 */
 export interface ForeignLocksFrame {
   txn: string;
@@ -856,6 +882,7 @@ export interface Sig {
   drain: [DrainFrame, { groups: number; rows: number; bytes: number }];
   move: [MoveFrame, { groups: number; rows: number; bytes: number }];
   foreignLocks: [ForeignLocksFrame, void];
+  lease: [LeaseFrame, void];
   locked: [LockedFrame, ExecRes];
   settle: [SettleFrame, Ts];
   exec: [ExecFrame, ExecRes];
@@ -964,6 +991,19 @@ export class ShardKernel {
    * どうかに関わらず、消えたものである。取引の生きているロックがなくなれば、lease も忘れる。再起動では、ロックと一緒に消える。
    */
   private leases = new Map<string, { until: number; epoch: number }>();
+  /**
+   * 親: 範囲の移動で運んだ行ロックの記録 (不変条件 F の DURABLE。表 __carried の写し)。鍵は取引の ID で、値は、運んだロックごとの、運んだ
+   * 移動の epoch、運んだ先、行、持ち主、記録を消してよい時刻の元になる lease の期限と版である。延長と unlock は、ここから運んだ先へ転送する
+   * (forwardsOf)。pull と同じ書き込みで表に書き、起動のときに表から読み戻す。期限の過ぎた記録は gc が消す。
+   */
+  private carried = new Map<string, CarriedRecord[]>();
+  /**
+   * 子: ロックより先に届いた転送 (不変条件 F の EARLY)。鍵は取引の ID と、ロックを運ぶ移動の epoch (carriedKey) である。released は unlock が
+   * 届いたこと、lease は届いた延長のうち版のいちばん新しいもの (期限は、このシャードの時計の時刻) である。その移動の piece が運んだ取引の
+   * ロックは、released なら入れず、lease の版が新しければ、その期限で入れる。その移動を受け取り終えたら消す。メモリだけに持つ。再起動で
+   * 消えたら、届くロックも、再起動の前に応答を受け取っていた instance のものだけである。
+   */
+  private early = new Map<string, { released: boolean; lease?: { epoch: number; until: number } }>();
   private waiters = new Map<string, Waiter[]>();
   private stats = { at: 0, reads: 0, writes: 0, groups: new Map<string, number>() };
   private faults: Faults;
@@ -1026,6 +1066,11 @@ export class ShardKernel {
       image TEXT NOT NULL, PRIMARY KEY(epoch, tbl, pk))`);
     b.exec(`CREATE TABLE IF NOT EXISTS __kept(epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, c INTEGER NOT NULL,
       at INTEGER NOT NULL, image TEXT, PRIMARY KEY(epoch, tbl, pk, c))`);
+    // 範囲の移動で運んだ行ロックの記録 (docs/design-refresh-across-move.md の不変条件 F、持ち主の判断 8 の案 B。保存の形式の版 9)。
+    // 移動 epoch で、取引 txn の、表 tbl の主キー pk の行ロックを、シャード dest へ運んだ。延長と unlock は、ここから dest へ転送する。
+    // start と holds はロックの持ち主の欄 (LockOwner)、until と lease_epoch は、取引の lease の期限 (このシャードの時計) と版である。
+    b.exec(`CREATE TABLE IF NOT EXISTS __carried(txn TEXT NOT NULL, epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, dest TEXT NOT NULL,
+      start INTEGER NOT NULL, holds TEXT, until INTEGER NOT NULL, lease_epoch INTEGER NOT NULL, PRIMARY KEY(txn, epoch, tbl, pk))`);
     b.exec(`CREATE TABLE IF NOT EXISTS __txn(
       txn TEXT PRIMARY KEY, status TEXT NOT NULL, c INTEGER, participants TEXT, done INTEGER NOT NULL DEFAULT 0, at INTEGER)`);
     this.initStorage();
@@ -1039,6 +1084,8 @@ export class ShardKernel {
     this.loadReceives();
     // グループごとの印 (渡した印と到着の印) を、記録から作る。動いている間と同じ関数である (remark)。
     this.remark();
+    // 運んだ行ロックの記録を読み戻す。再起動の後も、延長と unlock を運んだ先へ転送する (不変条件 F の DURABLE)。
+    this.loadCarried();
     // 渡したときに発行した時刻は、印が外れたグループのものも、時計の下限に入れる。
     const maxMoved = (b.exec(`SELECT max(m) v FROM __moved`)[0]?.v as Ts | null) ?? 0;
     this.epoch = ((this.metaGet("epoch") as number) ?? 0) + 1;
@@ -1177,6 +1224,7 @@ export class ShardKernel {
       if (raise) for (const [k, ts] of this.recent) if (ts <= low) this.recent.delete(k);
     }
     this.gcRetained();
+    this.gcCarried();
     const cutoff = now - (this.deps.txnRetainMs ?? TXN_RETAIN_MS);
     // 消すのは、全参加者へ決着を届け終えた (done = 1) 記録だけである。届け終えていない committed の記録を消すと、
     // intent を持つ参加者が「記録なし」から tombstone を書き、確定した取引の書き込みを捨てる (specs/m10_txn_record_gc.qnt)。
@@ -2199,6 +2247,9 @@ export class ShardKernel {
     // 行のないグループも運ぶ。intent だけがある場合と、ack が届いていない場合である。
     for (const r of this.b.exec(`SELECT DISTINCT sk FROM __intents`)) add(r.sk as string);
     for (const [g, k] of this.moved) if (k.epoch === epoch) add(g);
+    // 生きている行ロックだけがあるグループも運ぶ (不変条件 F)。取引が入れて、まだ確定していない行のロックと、ない行のロック読みである。
+    // 行はシャードの表にないので、上の列挙に出ない。運ばないと、ロックが親に取り残される。欠陥のスイッチ locksStayOnMove は運ばない。
+    if (!this.faults.locksStayOnMove) for (const g of this.lockedGroups()) add(g);
     return { groups: out, cursor: null };
   }
 
@@ -2262,6 +2313,8 @@ export class ShardKernel {
     });
     // 印は、記録を書いた取引の後で作り直す。取引が失敗して巻き戻れば、印も変えない。
     this.marked({ kind: "acked", groups: acked });
+    // 運んだ行ロックの、ここに残した写しも消す (不変条件 F。M23e の ack)。
+    this.dropLockCopies(h, acked);
   }
 
   /** 生きた fence に、渡し終えた印を付ける。以後、この移動の要求には、状態を変えずに答える。 */
@@ -2328,6 +2381,13 @@ export class ShardKernel {
     });
     this.marked({ kind: "arrived", pieces: fresh, epoch: r.range.epoch });
     for (const p of fresh) this.observe(p.m);
+    // 運ばれた行ロックを入れる (不変条件 F)。行と同じ 1 歩の中で入れるので、届いた行を読む文は、どれもロックを見る。もう届いていた piece の
+    // ロックは入れない。その後に放されたロックが、遅れた応答で戻るからである。ロックが戻ってきたなら (範囲が前の持ち主へ戻った)、前の移動で
+    // ここから運んだ記録は、もう転送に使わない。
+    for (const p of fresh) {
+      this.installCarried(r, p.locks);
+      this.dropReturnedRecords(r, p.locks);
+    }
   }
 
   /**
@@ -2346,6 +2406,8 @@ export class ShardKernel {
     if (!this.faults.finishWithoutClock) this.observe(m);
     this.b.exec(`UPDATE __incoming SET done = 1, m = ? WHERE epoch = ? AND done = 0`, m, cur.epoch);
     this.incoming = this.incoming.filter((x) => x !== cur);
+    // この移動の piece は、もう受け取らない。ロックより先に届いた転送 (不変条件 F の EARLY) も、もう当てるロックがない。
+    for (const k of [...this.early.keys()]) if (k.endsWith(`\0${cur.epoch}`)) this.early.delete(k);
     // 受け取りの記録 (範囲の床が決まった) を、表から作り直す。
     this.loadReceives();
     // 範囲が前の持ち主へ戻ったとき、運ばれなかった (行も intent もない) グループの「渡した」印は、受け取り終えたここで外れる。終えた
@@ -2495,11 +2557,6 @@ export class ShardKernel {
     mine.epoch = Math.max(mine.epoch, lease.epoch);
   }
 
-  /** 取引の lease を延ばす (ShardApi.renew)。 */
-  renew(req: { txn: string; lease: TxnLease }): void {
-    this.extend(req.txn, req.lease);
-  }
-
   wakeNext(key: string): void {
     const q2 = this.waiters.get(key);
     const next = q2?.shift();
@@ -2524,7 +2581,7 @@ export class ShardKernel {
   private grant(key: string, owner: LockOwner, arrived: number): void {
     if (!this.hasLocks(owner.txn)) {
       // 欠陥のスイッチ perShardLockTtl と localLockLease は、自分の時計で期限を決める (arrive)。
-      const own = this.faults.perShardLockTtl ? this.ttl() : this.faults.localLockLease ? this.ttl() + this.ttl() * (LOCK_LEASE_SLACK_MS / LOCK_TTL_MS) : undefined;
+      const own = this.faults.perShardLockTtl ? this.ttl() : this.faults.localLockLease ? this.leaseMs() : undefined;
       const until = own !== undefined ? this.deps.clock.now() + own : arrived + (owner.lease?.ms ?? this.ttl());
       this.leases.set(owner.txn, { until, epoch: owner.lease?.epoch ?? 0 });
     }
@@ -2533,6 +2590,11 @@ export class ShardKernel {
 
   private ttl(): number {
     return this.deps.lockTtlMs ?? LOCK_TTL_MS;
+  }
+
+  /** 取引の lease の長さ (TTL + 余裕。docs/design-lock-lease.md)。 */
+  private leaseMs(): number {
+    return this.ttl() + this.ttl() * (LOCK_LEASE_SLACK_MS / LOCK_TTL_MS);
   }
 
   /**
@@ -2544,7 +2606,7 @@ export class ShardKernel {
     if (this.faults.perShardLockTtl || this.faults.localLockLease) {
       const mine = this.hasLocks(me.txn) ? this.leases.get(me.txn)! : undefined;
       const ttl = this.ttl();
-      if (mine) mine.until = this.deps.clock.now() + (this.faults.localLockLease ? ttl + ttl * (LOCK_LEASE_SLACK_MS / LOCK_TTL_MS) : ttl);
+      if (mine) mine.until = this.deps.clock.now() + (this.faults.localLockLease ? this.leaseMs() : ttl);
       if (mine && me.lease) mine.epoch = Math.max(mine.epoch, me.lease.epoch);
       return;
     }
@@ -2561,8 +2623,275 @@ export class ShardKernel {
     }
   }
 
-  unlock(req: { txn: string }): void {
-    this.releaseLocks(req.txn);
+  // ---- 行ロックを運ぶ (不変条件 F。docs/design-refresh-across-move.md の「3 回目の実装の規則」、モデル M23e) ----
+  //
+  // 範囲の移動は、渡す範囲の行の、生きている行ロックを運ぶ (CARRY)。運んだロックは、取引の lease の版と期限をそのまま持つ (KEEP_LEASE)。
+  // ロックを運んだ親は、運んだ先を保存した記録に持ち (DURABLE)、その取引の延長と unlock を、運んだ先へ転送する (FWD_RENEW、FWD_UNLOCK)。
+  // Worker は、取引が行を書き直さないかぎり移動を知らず、延長と unlock を、ロックを取ったシャードへ送るからである。受け取る側は、ロックより
+  // 先に届いた転送を覚えて、届いたロックに当てる (EARLY)。延長が届いたときに新しい持ち主がロックを与え直す形は、代わりにならない。届くまでの
+  // 間に別の接続が書けるからである (M23e の m23e_red_regrant、M25 の m25_red_regrant と同じ)。
+  // ロックを運ぶのは、移動の手続きの入口 (handing、receiving) が作る印を取る関数だけである。渡す側は Handing を取る carryLocks、
+  // recordCarried、dropLockCopies、受け取る側は Receiving を取る installCarried と dropReturnedRecords で、別の道は足さない。
+
+  /** 運んだ行ロックの記録を、表 (__carried) から読み戻す。起動のときに呼ぶ。 */
+  private loadCarried(): void {
+    this.carried.clear();
+    for (const r of this.b.exec(`SELECT txn, epoch, tbl, pk, dest, start, holds, until, lease_epoch FROM __carried ORDER BY epoch`)) {
+      const list = this.carried.get(r.txn as string) ?? [];
+      list.push({
+        epoch: r.epoch as number, dest: r.dest as string, table: r.tbl as string, pk: r.pk as string, start: r.start as Ts,
+        ...(r.holds !== null ? { holds: JSON.parse(r.holds as string) as string[] } : {}), until: r.until as number, leaseEpoch: r.lease_epoch as number,
+      });
+      this.carried.set(r.txn as string, list);
+    }
+  }
+
+  /** 行ロックの鍵 (表と主キー) の行のグループ (shard key の値)。shard key は主キーの列の部分である。表がなければ null。 */
+  private lockGroup(key: string): string | null {
+    const cut = key.indexOf("\0");
+    const table = key.slice(0, cut);
+    const def = this.defs.get(table) ?? [...this.defs.values()].find((d) => objectKey(d.name) === objectKey(table));
+    if (!def) return null;
+    const values = keyValues(key.slice(cut + 1));
+    return keyString(def.shardKey.map((c) => values[def.pk.indexOf(c)] ?? null));
+  }
+
+  /** 生きている行ロックのあるグループ。 */
+  private lockedGroups(): Set<string> {
+    const out = new Set<string>();
+    for (const key of [...this.locks.keys()]) {
+      if (!this.liveLock(key)) continue;
+      const g = this.lockGroup(key);
+      if (g !== null) out.add(g);
+    }
+    return out;
+  }
+
+  /**
+   * 生きた fence の移動で渡すグループ g の、生きている行ロックを運ぶ (CARRY)。ロックごとに、取引の lease の版と期限を付け (KEEP_LEASE)、運んだ
+   * 先を記録に書いてから (DURABLE。pull の応答は、同じ 1 歩の書き込みの sync の後に返る)、運ぶロックを返す。ロックの写しは、ack まで、ここに
+   * 残す。応答が失われた子が、もう一度 pull するからである。
+   * 欠陥のスイッチ locksStayOnMove は、運ばず、記録もしない。relockOnRenew は、記録はするが運ばない (転送した延長が、与え直す)。
+   */
+  private carryLocks(h: Handing, g: string): CarriedLock[] {
+    if (this.faults.locksStayOnMove) return [];
+    const out: CarriedLock[] = [];
+    for (const key of [...this.locks.keys()]) {
+      const l = this.liveLock(key);
+      if (!l || this.lockGroup(key) !== g) continue;
+      const lease = this.leases.get(l.txn)!;
+      const cut = key.indexOf("\0");
+      out.push({
+        table: key.slice(0, cut), pk: key.slice(cut + 1), txn: l.txn, start: l.start, ...(l.holds ? { holds: l.holds } : {}),
+        epoch: lease.epoch, until: lease.until,
+      });
+    }
+    for (const lk of out) this.recordCarried(h, lk);
+    return this.faults.relockOnRenew ? [] : out;
+  }
+
+  /**
+   * 生きた fence の移動で、行ロック lk を、fence の宛先へ運んだと記録する (DURABLE)。同じ移動で渡し直したロックは、記録を書き直す。
+   * 欠陥のスイッチ carriedInMemory は、表に書かず、メモリにだけ持つ (再起動で消える)。
+   */
+  private recordCarried(h: Handing, lk: CarriedLock): void {
+    const rec: CarriedRecord = {
+      epoch: h.fence.epoch, dest: h.fence.to, table: lk.table, pk: lk.pk, start: lk.start, ...(lk.holds ? { holds: lk.holds } : {}), until: lk.until, leaseEpoch: lk.epoch,
+    };
+    const list = (this.carried.get(lk.txn) ?? []).filter((x) => !(x.epoch === rec.epoch && x.table === rec.table && x.pk === rec.pk));
+    list.push(rec);
+    this.carried.set(lk.txn, list);
+    if (this.faults.carriedInMemory) return;
+    this.b.exec(
+      `INSERT OR REPLACE INTO __carried(txn, epoch, tbl, pk, dest, start, holds, until, lease_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      lk.txn, rec.epoch, rec.table, rec.pk, rec.dest, rec.start, rec.holds ? JSON.stringify(rec.holds) : null, rec.until, rec.leaseEpoch,
+    );
+  }
+
+  /**
+   * ack を受けたグループの、運んだ行ロックの、ここに残した写しを消す (M23e の ack)。行は子へ渡ったので、写しは、もう行を守らない。写しを
+   * 待っていた待ち手を起こす。起きた待ち手は、同期区間の入口で、範囲が動いたことを知り (NotOwner)、Worker が新しい持ち主へ送り直す。
+   * そこで、運んだロックを待つ (M23e の recv。親の fence の前から待っていた W)。
+   */
+  private dropLockCopies(_h: Handing, groups: Iterable<string>): void {
+    const acked = new Set(groups);
+    if (acked.size === 0 || this.locks.size === 0) return;
+    const keys: string[] = [];
+    const txns = new Set<string>();
+    for (const [key, l] of [...this.locks]) {
+      const g = this.lockGroup(key);
+      if (g === null || !acked.has(g)) continue;
+      this.locks.delete(key);
+      keys.push(key);
+      txns.add(l.txn);
+    }
+    for (const txn of txns) if (![...this.locks.values()].some((l) => l.txn === txn)) this.leases.delete(txn);
+    for (const key of keys) this.wakeAll(key);
+  }
+
+  /**
+   * 運ばれた行ロックを入れる (CARRY と KEEP_LEASE)。ロックは、取引の lease の版と期限をそのまま持つ。この取引の lease がもうあれば (ここで
+   * 取ったロックか、先に届いたグループのロックの lease)、運ばれた版のほうが新しいときだけ、その期限にする。ロックより先に届いた転送 (EARLY)
+   * を当てる。unlock なら入れず、延長の版が新しければ、その期限にする (延長はロックを作らない。届いたロックの期限を延ばすだけである)。
+   * 期限の過ぎたロックも入れるが、生きていないので、誰も待たせない (liveLock が消す)。
+   * 欠陥のスイッチ freshCarriedLease は、受け取った時刻から新しい期限を与える。noEarlyUnlock は、先に届いた転送を覚えない (forwardArrived)。
+   */
+  private installCarried(r: Receiving, locks: readonly CarriedLock[]): void {
+    const now = this.deps.clock.now();
+    for (const lk of locks) {
+      const early = this.early.get(carriedKey(lk.txn, r.range.epoch));
+      if (early?.released) continue;
+      const key = this.lockKey(lk.table, lk.pk);
+      const held = this.liveLock(key);
+      // この範囲を受け取り始める前に、この行のロックを、ほかの取引に与えることはない (行を読み書きする文は、グループが届くまで待つ)。
+      if (held && held.txn !== lk.txn) continue;
+      const until = this.faults.freshCarriedLease ? now + this.leaseMs() : lk.until;
+      const mine = this.hasLocks(lk.txn) ? this.leases.get(lk.txn)! : undefined;
+      if (!mine) this.leases.set(lk.txn, { until, epoch: lk.epoch });
+      else if (lk.epoch > mine.epoch) {
+        mine.until = until;
+        mine.epoch = lk.epoch;
+      }
+      this.locks.set(key, { txn: lk.txn, start: lk.start, ...(lk.holds ? { holds: lk.holds } : {}) });
+      const lease = this.leases.get(lk.txn)!;
+      if (early?.lease && early.lease.epoch > lease.epoch) {
+        lease.until = early.lease.until;
+        lease.epoch = early.lease.epoch;
+      }
+    }
+  }
+
+  /**
+   * 受け取ったロックが、前の移動でこのシャードから運んだものなら (範囲が前の持ち主へ戻った)、その記録を消す。ロックは、ここにある。
+   * 残すと、延長と unlock を、ロックのない前の宛先へ転送し続ける。
+   */
+  private dropReturnedRecords(r: Receiving, locks: readonly CarriedLock[]): void {
+    for (const lk of locks) {
+      const list = this.carried.get(lk.txn);
+      if (!list) continue;
+      const kept = list.filter((x) => !(x.table === lk.table && x.pk === lk.pk && x.epoch < r.range.epoch));
+      if (kept.length === list.length) continue;
+      if (kept.length > 0) this.carried.set(lk.txn, kept);
+      else this.carried.delete(lk.txn);
+      this.b.exec(`DELETE FROM __carried WHERE txn = ? AND tbl = ? AND pk = ? AND epoch < ?`, lk.txn, lk.table, lk.pk, r.range.epoch);
+    }
+  }
+
+  /**
+   * 取引の延長 (ShardApi.renew) と unlock (ShardApi.unlock)。lease があれば延長、なければ unlock である。
+   *   1. 自分のロックに当てる (延長は、生きているロックの lease を延ばす。unlock は、取引のロックを全部放す)。
+   *   2. 転送として届いたもの (via) なら、その移動を受け取り中のときは、ロックより先に届いた転送として覚える (EARLY。forwardArrived)。
+   *   3. その取引のロックを運んだ記録があれば、運んだ先へ転送し (FWD_RENEW、FWD_UNLOCK)、答えを待つ。転送として届いたものは、それより後の
+   *      移動の記録にだけ転送する (forwardsOf)。unlock を待つのは、unlock を返した後に来た別の接続の書き込みが、運んだ先のロックに当たらない
+   *      ようにするためである。転送が失敗しても、この要求は失敗させない (届かなかった先のロックは、lease の期限で切れる)。
+   * unlock は、転送した記録を消す。延長は、記録の lease の期限を進める (記録を消してよい時刻の元である)。
+   * 欠陥のスイッチ renewNotForwarded と unlockNotForwarded は、転送しない。
+   */
+  private leaseStep(f: LeaseFrame): Step<void, LeaseFrame> {
+    if (f.sent) return done(undefined);
+    const { txn, lease, via } = f.req;
+    if (lease) this.extend(txn, lease);
+    else this.releaseLocks(txn);
+    if (via) this.forwardArrived(lockIdOf(txn), via, lease);
+    if (lease ? this.faults.renewNotForwarded : this.faults.unlockNotForwarded) return done(undefined);
+    const after = via?.epoch ?? -1;
+    const calls = this.forwardsOf(txn, after, lease);
+    if (calls.length === 0) return done(undefined);
+    if (lease) this.noteRenewed(lockIdOf(txn), lease, after);
+    else this.dropRecords(lockIdOf(txn), after);
+    f.sent = true;
+    return attempt({ kind: "peers", calls }, "out");
+  }
+
+  /**
+   * 取引 txn の延長か unlock を、ロックを運んだ先へ転送する要求。移動の epoch が after より大きい記録にだけ送る。範囲が前の持ち主へ戻ると、
+   * 2 つのシャードが、互いへ運んだ記録を持つことがある (前の移動の記録は、ロックが戻ってきたときに消すが、戻る前に切れたロックの記録は
+   * 残る)。転送を記録の新しい順にしか進めなければ、2 つのシャードの間を回らない。運んだ先と移動ごとに、1 つ送る。
+   */
+  private forwardsOf(txn: string, after: number, lease: TxnLease | undefined): PeerCall[] {
+    const id = lockIdOf(txn);
+    const by = new Map<string, { dest: string; epoch: number; relock: CarriedLock[] }>();
+    for (const x of this.carried.get(id) ?? []) {
+      if (x.epoch <= after || x.dest === this.id) continue;
+      const k = `${x.dest}\0${x.epoch}`;
+      const e = by.get(k) ?? { dest: x.dest, epoch: x.epoch, relock: [] };
+      e.relock.push({ table: x.table, pk: x.pk, txn: id, start: x.start, ...(x.holds ? { holds: x.holds } : {}), epoch: x.leaseEpoch, until: x.until });
+      by.set(k, e);
+    }
+    return [...by.values()].map((e) => {
+      const via: Forwarded = { epoch: e.epoch, ...(this.faults.relockOnRenew && lease ? { relock: e.relock } : {}) };
+      return lease ? this.peer(e.dest, "renew", { txn, lease, via }) : this.peer(e.dest, "unlock", { txn, via });
+    });
+  }
+
+  /** 転送した延長で、記録の lease の期限を進める (版が新しいときだけ)。after より後の移動の記録である。 */
+  private noteRenewed(txn: string, lease: TxnLease, after: number): void {
+    const until = this.deps.clock.now() + lease.ms;
+    let changed = false;
+    for (const x of this.carried.get(txn) ?? []) {
+      if (x.epoch <= after || lease.epoch <= x.leaseEpoch) continue;
+      x.until = until;
+      x.leaseEpoch = lease.epoch;
+      changed = true;
+    }
+    if (changed && !this.faults.carriedInMemory) {
+      this.b.exec(`UPDATE __carried SET until = ?, lease_epoch = ? WHERE txn = ? AND epoch > ? AND lease_epoch < ?`, until, lease.epoch, txn, after, lease.epoch);
+    }
+  }
+
+  /** unlock を転送した記録を消す。after より後の移動の記録である。 */
+  private dropRecords(txn: string, after: number): void {
+    const kept = (this.carried.get(txn) ?? []).filter((x) => x.epoch <= after);
+    if (kept.length > 0) this.carried.set(txn, kept);
+    else this.carried.delete(txn);
+    this.b.exec(`DELETE FROM __carried WHERE txn = ? AND epoch > ?`, txn, after);
+  }
+
+  /**
+   * 転送として届いた延長か unlock (via)。この移動を受け取り中なら、ロックより先に届いた転送として覚える (EARLY)。この移動のロックが、
+   * もう届いていても覚える (同じ取引のロックが、別のグループで後から届くことがある)。受け取り中でなければ、覚えない (その移動の piece は、
+   * もう受け取らない)。
+   * 欠陥のスイッチ noEarlyUnlock は覚えない。relockOnRenew は、延長が届いたとき、運ばなかったロックを、その行のグループを受け取った後なら
+   * 与え直す (M23e の CARRY = 2)。
+   */
+  private forwardArrived(txn: string, via: Forwarded, lease: TxnLease | undefined): void {
+    const receivingIt = this.incoming.some((x) => x.epoch === via.epoch);
+    if (this.faults.relockOnRenew && lease && via.relock) {
+      const now = this.deps.clock.now();
+      for (const lk of via.relock) {
+        const key = this.lockKey(lk.table, lk.pk);
+        const g = this.lockGroup(key);
+        if (g === null || (receivingIt && this.arrived.get(g)?.epoch !== via.epoch) || this.liveLock(key)) continue;
+        this.grant(key, { txn, start: lk.start, ...(lk.holds ? { holds: lk.holds } : {}), lease }, now);
+      }
+    }
+    if (!receivingIt || this.faults.noEarlyUnlock) return;
+    const k = carriedKey(txn, via.epoch);
+    const memo = this.early.get(k) ?? { released: false };
+    if (!lease) memo.released = true;
+    else if (!memo.lease || lease.epoch > memo.lease.epoch) memo.lease = { epoch: lease.epoch, until: this.deps.clock.now() + lease.ms };
+    this.early.set(k, memo);
+  }
+
+  /**
+   * 運んだ行ロックの記録と、先に届いた転送のうち、もう要らないものを消す (gc)。記録は、取引の lease の期限から lease の長さが過ぎたら
+   * 消す (延長が転送されていれば、期限は進んでいる。運んだ先のロックも、もう生きていない)。先に届いた転送は、その移動を受け取り終えたら消す。
+   */
+  private gcCarried(): void {
+    const cutoff = this.deps.clock.now() - this.leaseMs();
+    let stale = false;
+    for (const [txn, list] of [...this.carried]) {
+      const kept = list.filter((x) => x.until > cutoff);
+      if (kept.length === list.length) continue;
+      stale = true;
+      if (kept.length > 0) this.carried.set(txn, kept);
+      else this.carried.delete(txn);
+    }
+    if (stale) this.b.exec(`DELETE FROM __carried WHERE until <= ?`, cutoff);
+    for (const k of [...this.early.keys()]) {
+      const epoch = Number(k.slice(k.lastIndexOf("\0") + 1));
+      if (!this.incoming.some((x) => x.epoch === epoch)) this.early.delete(k);
+    }
   }
 
   // ---- 行を待つ (殻の waitForRow が使う) ----
@@ -4236,7 +4565,10 @@ export class ShardKernel {
       // 届くか受け取り終えたときに外れている (remark)。範囲を送り出すのは受け取り終えた後だけなので、ここにあるのは、この移動の印である。
       const known = this.moved.get(g);
       const m = known && known.epoch === f.epoch ? known.m : this.handGroup(h, g, intents);
-      out.push({ g, range: intervalOf(f), after: null, epoch: f.epoch, upTo: null, m, rows, intents, schema: this.schema });
+      // 行ロックも運ぶ (不変条件 F)。渡し直しでも、いまの生きているロックを運ぶ。ロックの写しは ack まで残すので、延長と unlock が届いて
+      // いれば、写しに当たっている。
+      const locks = this.carryLocks(h, g);
+      out.push({ g, range: intervalOf(f), after: null, epoch: f.epoch, upTo: null, m, rows, intents, locks, schema: this.schema });
     }
     return { pieces: out };
   }
@@ -5322,6 +5654,7 @@ export class ShardKernel {
     drain: { step: this.drainStep },
     move: { step: this.moveStep },
     foreignLocks: { step: this.foreignLocksStep },
+    lease: { step: this.leaseStep },
     locked: { step: this.lockedStep, exit: this.lockedExit },
     settle: { step: this.settleStep },
     exec: { step: this.execStep },

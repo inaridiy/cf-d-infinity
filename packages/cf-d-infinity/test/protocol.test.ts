@@ -27,6 +27,8 @@ function wireSample(): string {
     lease: { txn: "t-1", epoch: 2, ms: 6500 }, lock: { txn: "t-1", start: 1000, lease: { epoch: 2, ms: 6500 }, holds: ["u"] },
   } satisfies Partial<ExecReq>;
   const renew: Parameters<ShardApi["renew"]>[0] = { txn: "t-1", lease: { epoch: 3, ms: 7500 } };
+  // 行ロックを移動で運んだシャードは、延長と unlock を、運んだ先へ、運んだ移動の epoch を付けて転送する (版 14 から。不変条件 F)。
+  const forwarded: [Parameters<ShardApi["renew"]>[0], Parameters<ShardApi["unlock"]>[0]] = [{ ...renew, via: { epoch: 11 } }, { txn: "t-1", via: { epoch: 11 } }];
   // 読みの時刻を進める確かめも、読んだ表の epoch を運ぶ (版 10 から)。確かめは、宛先を決めた範囲表の epoch も運ぶ (版 12 から。
   // docs/design-refresh-across-move.md の不変条件 D)。
   const refresh: Parameters<ShardApi["refresh"]>[0] = { txn: "t-1", spans: [{ kind: "table", table: "t" }], from: 5, to: 9, deps: [{ name: "t", epoch: 4 }], epoch: 7 };
@@ -52,6 +54,7 @@ function wireSample(): string {
     encode(written),
     encode(prepared),
     encode(renew),
+    encode(forwarded),
     encode(refresh),
     encode(history),
     encode(historyRead),
@@ -73,7 +76,9 @@ function moveSample(): string {
   // piece は、運ぶ移動の move-start の epoch を持つ (版 9 から。docs/design-catalog-epoch.md の段 4)。
   const piece = { g, range, after: null, epoch: 11 } satisfies Piece;
   const want = [{ g, from: null }, { g, at }] satisfies PieceWant[];
-  const payload = { g, range: part, after: null, epoch: 11, upTo: at, m: 1024, rows: [{ table: "t", row: ["i1", null, "tx"] }], intents: [], schema: 3 } satisfies PiecePayload;
+  // piece は、行の生きている行ロックを、取引の lease の版と期限と一緒に運ぶ (版 14 から。不変条件 F)。
+  const locks = [{ table: "t", pk: keyString([1]), txn: "t-1", start: 1000, holds: ["t"], epoch: 2, until: 7500 }];
+  const payload = { g, range: part, after: null, epoch: 11, upTo: at, m: 1024, rows: [{ table: "t", row: ["i1", null, "tx"] }], intents: [], locks, schema: 3 } satisfies PiecePayload;
   // 子から親への移動の要求は move-start の epoch を運び、進める側の drain も、その epoch を名指しする (版 9 から)。
   const pull = { ...range, want, to: "s1", maxBytes: 1_000_000, epoch: 11 } satisfies Parameters<ShardApi["pull"]>[0];
   const drain = { ...range, epoch: 11 } satisfies Parameters<ShardApi["drain"]>[0];
@@ -97,6 +102,8 @@ const WIRE: Record<number, string> = {
   10: "fb3d9f42b31bd937",
   11: "96ef29c9127e33f0",
   12: "e11464fe095c8a81",
+  // 版 13 は、同じ日の別の切れが使う (合わせるときに数え直す)。
+  14: "ad15405a6a67e3d5",
 };
 
 describe("protocol version", () => {

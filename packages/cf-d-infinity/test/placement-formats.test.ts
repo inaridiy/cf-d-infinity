@@ -199,8 +199,9 @@ describe("a shard", () => {
     // 親は、終わっていない fence の下で渡す。応答は piece の組である (渡し終えた移動には「渡し終えた」と答える。src/types.ts の PullRes)。
     const answer = await c.shard("s0").pull({ ...range, want: [{ g, from: null }], to: "s2", maxBytes: 1_000_000, epoch });
     const [piece] = "pieces" in answer ? answer.pieces : [];
+    // piece は、行の生きている行ロックも運ぶ (不変条件 F)。この行にはロックがない。
     expect({ ...piece, m: 0, rows: piece!.rows.length, intents: piece!.intents.length }).toEqual({
-      g, range, after: null, epoch, upTo: null, m: 0, rows: 1, intents: 0, schema: (await c.catalog()).schema,
+      g, range, after: null, epoch, upTo: null, m: 0, rows: 1, intents: 0, locks: [], schema: (await c.catalog()).schema,
     });
     // グループの一部だけの piece を受け取ると、届いていない行のあるグループを「到着した」と記録してしまう。子の SQLite は、ここで作る。
     await c.shard("s2").moves({});

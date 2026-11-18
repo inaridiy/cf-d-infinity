@@ -6,7 +6,7 @@
 //   - 行を待つタイマー (waitForRow)。
 // 待ちの数と順序は、核の 1 歩が返す Effect で決まる。殻は、待ちを足しも省きもしない。型は step.ts にある。
 import type {
-  Backend, ExecReq, ExecRes, CommitReq, CommitRes, GroupCursor, HistoryReadReq, HistoryReq, LockOwner, Piece, PieceWant, PrepareReq, PrepareRes, PullRes,
+  Backend, ExecReq, ExecRes, CommitReq, CommitRes, Forwarded, GroupCursor, HistoryReadReq, HistoryReq, LockOwner, Piece, PieceWant, PrepareReq, PrepareRes, PullRes,
   RefreshReq, RowVersion, ShardApi, Span, Ts, TxnLease, TxnStatus,
 } from "../types";
 import { ConflictError } from "../types";
@@ -340,11 +340,15 @@ export class ShardCore implements ShardApi {
   async metrics(req: Parameters<ShardKernel["metrics"]>[0]): Promise<ReturnType<ShardKernel["metrics"]>> {
     return this.k.metrics(req);
   }
-  async unlock(req: Parameters<ShardKernel["unlock"]>[0]): Promise<ReturnType<ShardKernel["unlock"]>> {
-    return this.k.unlock(req);
+  /**
+   * unlock と renew は、核の手続き (lease) を走らせる。ロックを移動で運んだシャードは、運んだ先へ転送し、その答えを待つからである
+   * (不変条件 F の FWD_RENEW と FWD_UNLOCK)。
+   */
+  unlock(req: { txn: string; via?: Forwarded }): Promise<void> {
+    return this.start("lease", { req });
   }
-  async renew(req: { txn: string; lease: TxnLease }): Promise<void> {
-    return this.k.renew(req);
+  renew(req: { txn: string; lease: TxnLease; via?: Forwarded }): Promise<void> {
+    return this.start("lease", { req });
   }
   async now(req: Parameters<ShardKernel["now"]>[0]): Promise<ReturnType<ShardKernel["now"]>> {
     return this.k.now(req);

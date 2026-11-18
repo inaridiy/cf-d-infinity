@@ -1,5 +1,5 @@
 {
- "format": 8,
+ "format": 9,
  "clock": 1000011,
  "meta": [
   "CREATE TABLE __epoch(epoch INTEGER PRIMARY KEY, rec TEXT NOT NULL);",
@@ -27,7 +27,7 @@
   "CREATE TABLE __seq(name TEXT PRIMARY KEY, next INTEGER NOT NULL);",
   "INSERT INTO \"__seq\"(rowid, \"name\", \"next\") VALUES (1, 'logs', 101);",
   "CREATE TABLE __meta(k TEXT PRIMARY KEY, v);",
-  "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 8);",
+  "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 9);",
   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (2, 'lease', '[]');",
   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (3, 'shadow', 18);",
   "CREATE TABLE __cap(seq INTEGER PRIMARY KEY, tbl TEXT NOT NULL, old TEXT, new TEXT);",
@@ -53,7 +53,7 @@
  "shards": {
   "s0": [
    "CREATE TABLE __meta(k TEXT PRIMARY KEY, v);",
-   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 8);",
+   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 9);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (2, 'log_gens', '[8]');",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (3, 'epoch', 1);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (4, 'ceiling', 1025024004);",
@@ -110,6 +110,7 @@
    "INSERT INTO \"__handed\"(rowid, \"epoch\", \"tbl\", \"pk\", \"sk\", \"m\", \"image\") VALUES (10, 19, 'kv', '[\"k6\"]', '[\"k6\"]', 1024009223, '[\"tk6\",\"i-3\",\"r1.5\",\"tx\"]');",
    "INSERT INTO \"__handed\"(rowid, \"epoch\", \"tbl\", \"pk\", \"sk\", \"m\", \"image\") VALUES (11, 19, 'kv', '[\"k7\"]', '[\"k7\"]', 1024009224, '[\"tk7\",\"r7.0\",\"r9.0e+999\",\"tx\"]');",
    "CREATE TABLE __kept(epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, c INTEGER NOT NULL,\n      at INTEGER NOT NULL, image TEXT, PRIMARY KEY(epoch, tbl, pk, c));",
+   "CREATE TABLE __carried(txn TEXT NOT NULL, epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, dest TEXT NOT NULL,\n      start INTEGER NOT NULL, holds TEXT, until INTEGER NOT NULL, lease_epoch INTEGER NOT NULL, PRIMARY KEY(txn, epoch, tbl, pk));",
    "CREATE TABLE __txn(\n      txn TEXT PRIMARY KEY, status TEXT NOT NULL, c INTEGER, participants TEXT, done INTEGER NOT NULL DEFAULT 0, at INTEGER);",
    "INSERT INTO \"__txn\"(rowid, \"txn\", \"status\", \"c\", \"participants\", \"done\", \"at\") VALUES (1, 't-2-fb2627fd-2#50288646d95005551f4f9e717de018d8', 'committed', 1024001026, '[\"s0\",\"s2\"]', 1, 1000001);",
    "INSERT INTO \"__txn\"(rowid, \"txn\", \"status\", \"c\", \"participants\", \"done\", \"at\") VALUES (2, 't-9-7d3888ca-9#e91c3cb761ab2b371c680fbde718f7db', 'committed', 1024007170, '[\"s0\",\"s1\"]', 1, 1000007);",
@@ -160,7 +161,7 @@
   ],
   "s1": [
    "CREATE TABLE __meta(k TEXT PRIMARY KEY, v);",
-   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 8);",
+   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 9);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (2, 'log_gens', '[8]');",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (3, 'epoch', 1);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (4, 'ceiling', 1025024003);",
@@ -194,6 +195,7 @@
    "CREATE TABLE __arrived(g TEXT NOT NULL, lo INTEGER NOT NULL, hi INTEGER NOT NULL, \"after\" TEXT NOT NULL, up_to TEXT NOT NULL,\n      m INTEGER NOT NULL, epoch INTEGER NOT NULL, PRIMARY KEY(g, epoch, \"after\"));",
    "CREATE TABLE __handed(epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, m INTEGER NOT NULL,\n      image TEXT NOT NULL, PRIMARY KEY(epoch, tbl, pk));",
    "CREATE TABLE __kept(epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, c INTEGER NOT NULL,\n      at INTEGER NOT NULL, image TEXT, PRIMARY KEY(epoch, tbl, pk, c));",
+   "CREATE TABLE __carried(txn TEXT NOT NULL, epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, dest TEXT NOT NULL,\n      start INTEGER NOT NULL, holds TEXT, until INTEGER NOT NULL, lease_epoch INTEGER NOT NULL, PRIMARY KEY(txn, epoch, tbl, pk));",
    "CREATE TABLE __txn(\n      txn TEXT PRIMARY KEY, status TEXT NOT NULL, c INTEGER, participants TEXT, done INTEGER NOT NULL DEFAULT 0, at INTEGER);",
    "INSERT INTO \"__txn\"(rowid, \"txn\", \"status\", \"c\", \"participants\", \"done\", \"at\") VALUES (1, 't-1-00b349c9-1#d3855e4533cfe8b5602d74a89f0bd544', 'committed', 1024000006, '[\"s1\",\"s0\"]', 1, 1000000);",
    "INSERT INTO \"__txn\"(rowid, \"txn\", \"status\", \"c\", \"participants\", \"done\", \"at\") VALUES (2, 't-4-b8829f5c-4#cd199d6e6d702742787d752b7115f56e', 'committed', 1024004098, '[\"s1\",\"s0\"]', 1, 1000004);",
@@ -244,7 +246,7 @@
   ],
   "s2": [
    "CREATE TABLE __meta(k TEXT PRIMARY KEY, v);",
-   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 8);",
+   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 9);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (2, 'log_gens', '[8]');",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (3, 'epoch', 1);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (4, 'ceiling', 1025024000);",
@@ -279,6 +281,7 @@
    "CREATE TABLE __arrived(g TEXT NOT NULL, lo INTEGER NOT NULL, hi INTEGER NOT NULL, \"after\" TEXT NOT NULL, up_to TEXT NOT NULL,\n      m INTEGER NOT NULL, epoch INTEGER NOT NULL, PRIMARY KEY(g, epoch, \"after\"));",
    "CREATE TABLE __handed(epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, m INTEGER NOT NULL,\n      image TEXT NOT NULL, PRIMARY KEY(epoch, tbl, pk));",
    "CREATE TABLE __kept(epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, c INTEGER NOT NULL,\n      at INTEGER NOT NULL, image TEXT, PRIMARY KEY(epoch, tbl, pk, c));",
+   "CREATE TABLE __carried(txn TEXT NOT NULL, epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, dest TEXT NOT NULL,\n      start INTEGER NOT NULL, holds TEXT, until INTEGER NOT NULL, lease_epoch INTEGER NOT NULL, PRIMARY KEY(txn, epoch, tbl, pk));",
    "CREATE TABLE __txn(\n      txn TEXT PRIMARY KEY, status TEXT NOT NULL, c INTEGER, participants TEXT, done INTEGER NOT NULL DEFAULT 0, at INTEGER);",
    "INSERT INTO \"__txn\"(rowid, \"txn\", \"status\", \"c\", \"participants\", \"done\", \"at\") VALUES (1, 't-3-47f66630-3#656c3f988a75950e747043e91c769b3d', 'committed', 1024002050, '[\"s2\",\"s1\"]', 1, 1000002);",
    "INSERT INTO \"__txn\"(rowid, \"txn\", \"status\", \"c\", \"participants\", \"done\", \"at\") VALUES (2, 't-6-748ca60a-6#3359d754620be04836efaca5d526b8da', 'committed', 1024005124, '[\"s2\",\"s0\"]', 1, 1000005);",
@@ -354,7 +357,7 @@
   ],
   "s3": [
    "CREATE TABLE __meta(k TEXT PRIMARY KEY, v);",
-   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 8);",
+   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 9);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (2, 'log_gens', '[]');",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (3, 'epoch', 1);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (4, 'ceiling', 1025031218);",
@@ -400,6 +403,7 @@
    "INSERT INTO \"__arrived\"(rowid, \"g\", \"lo\", \"hi\", \"after\", \"up_to\", \"m\", \"epoch\") VALUES (9, '[\"k7\"]', 715784192, 1431633920, 'null', 'null', 1024009224, 19);",
    "CREATE TABLE __handed(epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, m INTEGER NOT NULL,\n      image TEXT NOT NULL, PRIMARY KEY(epoch, tbl, pk));",
    "CREATE TABLE __kept(epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, c INTEGER NOT NULL,\n      at INTEGER NOT NULL, image TEXT, PRIMARY KEY(epoch, tbl, pk, c));",
+   "CREATE TABLE __carried(txn TEXT NOT NULL, epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, dest TEXT NOT NULL,\n      start INTEGER NOT NULL, holds TEXT, until INTEGER NOT NULL, lease_epoch INTEGER NOT NULL, PRIMARY KEY(txn, epoch, tbl, pk));",
    "CREATE TABLE __txn(\n      txn TEXT PRIMARY KEY, status TEXT NOT NULL, c INTEGER, participants TEXT, done INTEGER NOT NULL DEFAULT 0, at INTEGER);",
    "CREATE TABLE acct(tenant_id INTEGER NOT NULL, id INTEGER NOT NULL, email TEXT, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (tenant_id, id));",
    "INSERT INTO \"acct\"(rowid, \"tenant_id\", \"id\", \"email\", \"n\") VALUES (1, 10, 1, 'u10@example.test', 30);",

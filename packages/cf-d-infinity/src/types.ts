@@ -472,14 +472,19 @@ export interface ShardApi {
   health(req: Record<string, never>): Promise<ShardHealth>;
   /** 表の行を主キーの順に返す。論理エクスポートに使う。 */
   exportRows(req: { table: string; after: Value[] | null; limit: number; skip?: number }): Promise<{ columns: string[]; rows: Value[][]; pk: number[] }>;
-  /** 取引の rollback でロックを手放す。届かなくても TTL で消える。 */
-  unlock(req: { txn: string }): Promise<void>;
+  /**
+   * 取引の rollback でロックを手放す。届かなくても TTL で消える。ロックを移動で運んだシャードは、運んだ先へ転送する (via を付ける。
+   * 不変条件 F の FWD_UNLOCK)。答えるのは、転送の答えを待ってからである。
+   */
+  unlock(req: { txn: string; via?: Forwarded }): Promise<void>;
   /**
    * 取引の lease を延ばす (docs/design-lock-lease.md)。Worker が、文で lease を延ばすと決めたときに、取引がロックを持つシャードへ、
    * 文と並べて送る。シャードは、持っている版より大きい版でだけ、取引の生きているロックの期限を延ばす。ロックを作らない。期限の過ぎた
    * ロック、放したロック、再起動で消えたロックは、延長では戻らない (EXTEND_ONLY)。
+   * ロックを移動で運んだシャードは、運んだ先へ転送する (via を付ける。不変条件 F の FWD_RENEW)。Worker は、取引が行を書き直さないかぎり
+   * 移動を知らず、延長を、ロックを取ったシャードへ送るからである。
    */
-  renew(req: { txn: string; lease: TxnLease }): Promise<void>;
+  renew(req: { txn: string; lease: TxnLease; via?: Forwarded }): Promise<void>;
   /**
    * 少なくとも epoch atLeast まで、Meta の列を適用する (表定義の記録も、範囲の記録も)。DDL を終えた側は、書き込みの禁止を早く解くために、
    * 全シャードへ適用させてから完了を返す (正しさには要らない。次の要求が適用させる)。
@@ -528,8 +533,43 @@ export interface PiecePayload extends Piece {
   /** 行は、変更と同じくタプルで運ぶ。 */
   rows: { table: string; row: Tuple }[];
   intents: PlainRow[];
+  /**
+   * piece の行の、生きている行ロック (不変条件 F、モデル M23e の CARRY)。行がまだシャードの表にないロック (取引が入れて、まだ確定して
+   * いない行と、ない行のロック読み) も運ぶ。
+   */
+  locks: CarriedLock[];
   /** 送り出した親の表定義の epoch。行はこの表定義の形をしている。 */
   schema: number;
+}
+
+/**
+ * 移動で運ぶ行ロック 1 つ (不変条件 F、モデル M23e の CARRY と KEEP_LEASE)。ロックの持ち主と、取引の lease の版と期限である。
+ * 期限 (until) は、渡した側の時計の時刻で、受け取った側は、そのまま期限にする (新しい期限を作らない)。残りではなく期限を運ぶのは、
+ * pull の応答が届くまでの時間の分だけ、運んだロックが長く残らないようにするためである。シャードの時計どうしのずれの分だけ、早くか遅く
+ * 切れる。
+ */
+export interface CarriedLock {
+  table: string;
+  pk: string;
+  txn: string;
+  /** ロックの持ち主の開始時刻 (LockOwner.start)。 */
+  start: Ts;
+  holds?: string[];
+  /** 取引の lease の版。 */
+  epoch: number;
+  /** 取引の lease の期限 (渡した側の時計の時刻)。 */
+  until: number;
+}
+
+/**
+ * 延長と unlock の転送 (不変条件 F の FWD_RENEW と FWD_UNLOCK)。ロックを運んだシャードが、運んだ先へ送る。epoch は、ロックを運んだ移動の
+ * move-start の epoch である。受け取った側は、その移動を受け取り中なら、ロックより先に届いた転送として覚える (EARLY)。転送は、epoch が
+ * これより大きい記録にだけ、もう一度転送する (範囲が前の持ち主へ戻っても、転送が 2 つのシャードの間を回らない)。
+ * relock は、欠陥のスイッチ relockOnRenew だけが運ぶ (運ばなかったロックを、延長で与え直す)。
+ */
+export interface Forwarded {
+  epoch: number;
+  relock?: CarriedLock[];
 }
 
 /**
@@ -972,6 +1012,32 @@ export interface Faults {
    * 取引のロックが残り続ける。
    */
   leaseIgnoresEpoch?: boolean;
+  /**
+   * 範囲の移動が、行ロックを運ばない (2026-11-18 までの形。M23e の m23e_red_no_carry)。ロックは親に残り、ack で消える。行のないロックの
+   * グループも列挙しない。新しい持ち主にロックがないので、別の接続の書き込みは、範囲の動いた置き場所でだけ待たずに書く。
+   */
+  locksStayOnMove?: boolean;
+  /**
+   * 範囲の移動が行ロックを運ばず、親が転送した延長が届いたときに、新しい持ち主がロックを与え直す (M23e の m23e_red_regrant)。延長が
+   * 届くまでの間に別の接続が書け、取引は、読んだ後に書かれた行のロックを持つ。
+   */
+  relockOnRenew?: boolean;
+  /** 運んだロックを受け取った側が、取引の lease ではなく、受け取った時刻から新しい期限を与える (M23e の m23e_red_fresh_lease)。 */
+  freshCarriedLease?: boolean;
+  /** ロックを運んだ親が、延長を運んだ先へ転送しない (M23e の m23e_red_no_forward_renew)。運んだロックは、取引が働いている間に切れる。 */
+  renewNotForwarded?: boolean;
+  /** ロックを運んだ親が、unlock を運んだ先へ転送しない (M23e の m23e_red_no_forward_unlock)。終わった取引のロックが、lease の期限まで残る。 */
+  unlockNotForwarded?: boolean;
+  /**
+   * 受け取る側が、ロックより先に届いた転送 (延長と unlock) を覚えない (M23e の m23e_red_no_early)。pull の応答が飛んでいる間に ROLLBACK した
+   * 取引のロックが、後から届いて入る。
+   */
+  noEarlyUnlock?: boolean;
+  /**
+   * ロックを運んだ親が、運んだ先の記録をメモリにだけ持つ (M23e の m23e_red_memory_record。持ち主の判断 8 の案 A)。親が再起動すると、
+   * 延長と unlock を転送しなくなる。
+   */
+  carriedInMemory?: boolean;
   /** anchor が、committed の記録の確定 (sync) を待たずに phase 2 と応答を送る (モデル m3_red)。 */
   phase2BeforeSync?: boolean;
   /** 変更ログの世代を DROP しても logLowWater を上げない。消した commit は、再起動の後の検証から見えなくなる (モデル m8_red_drop)。 */
@@ -1065,8 +1131,12 @@ export class ReadTooOld extends Error {
 // 不変条件 B、C、D)。refresh が要求した側の epoch を運ぶ。新しい入口が 2 つある。history で、範囲を受け取ったシャードが渡した側に、確かめの
 // 窓の前の部分を尋ね、historyRead で、受け持ち始める前の時刻の行を尋ねる。版 11 のシャードは、どちらにも答えられず、移動の前の時刻の
 // 読みと確かめを断るだけなので、版 11 の要求は受け付けない。
-export const PROTOCOL_VERSION = 12;
-export const MIN_PROTOCOL_VERSION = 12;
+// 版 14 (2026-11-18): 範囲の移動が行ロックを運ぶ (docs/design-refresh-across-move.md の不変条件 F、モデル M23e)。pull の応答の piece が、
+// 生きている行ロック (locks) を、取引の lease の版と期限と一緒に運ぶ。ロックを運んだ親は、延長 (renew) と unlock を、運んだ先へ転送する
+// (via)。版 12 の親はロックを運ばず、版 12 の子は運ばれたロックを入れないので、版 12 の要求は受け付けない。版 13 は、ほかの作業が使う
+// (同じ日の別の切れ。合わせるときに数え直す)。
+export const PROTOCOL_VERSION = 14;
+export const MIN_PROTOCOL_VERSION = 14;
 
 export class VersionSkew extends Error {
   readonly retryable = true;
@@ -1201,8 +1271,12 @@ export function utf8Length(s: string): number {
  * (since。それまでに適用したどの確定の at よりも大きい) を持つ。2 つで、シャードが区間を受け持った期間が決まる。渡して ack で消した行を __handed に、範囲の床より小さい時刻で
  * 適用した確定の行を __kept に残す。__meta の handed_until は、渡した行を消してよい時刻である。版 7 からの移行は書かない。版 7 の変更ログと
  * 受け取りの記録は、期間を持たないので、移行がないと言って起動を拒否する。
+ *
+ * 版 9 (2026-11-18): 範囲の移動で行ロックを運んだ親が、運んだ先の記録 __carried を持つ (docs/design-refresh-across-move.md の不変条件 F、
+ * 持ち主の判断 8 の案 B。モデル M23e の DURABLE)。再起動した後も、延長と unlock を運んだ先へ転送するためである。版 8 からの移行は書かない。
+ * 版 8 のシャードは記録を持たないので、版 8 で運んだロックの延長と unlock を転送できない。
  */
-export const STORAGE_FORMAT = 8;
+export const STORAGE_FORMAT = 9;
 
 /** 版 n の保存データを版 n + 1 にする移行。鍵は n である。最初の公開の前の形式は持たない (公開前は後方互換を持たない)。 */
 const STORAGE_MIGRATIONS: Record<number, (b: Backend) => void> = {};
