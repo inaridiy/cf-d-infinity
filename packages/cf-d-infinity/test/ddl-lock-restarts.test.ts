@@ -53,5 +53,8 @@ describe("generator 13: a restart takes a lock-holding transaction's row locks o
     };
     console.info(`generator 13: ${flat.length} runs; ${JSON.stringify(coverage)}`);
     expect({ commitAtFence: coverage.commitAtFence > 0, otherWrite: coverage.otherWrite > 0, commitWounds: coverage.commitWounds > 0 }).toEqual({ commitAtFence: true, otherWrite: true, commitWounds: true });
+    // 伏せている欠陥が、既定の seed で実際に起きていることを見る (seed 3 と 27)。起きなくなったら、直ったか、検査がその形を作らなくなった。
+    // seed を選んで流したときと OPEN=1 のときは見ない。
+    if (!OPEN && !process.env.SEEDS) expect(coverage.masked, "KNOWN_BUILD_WITHDRAWN").toBeGreaterThan(0);
   });
 });

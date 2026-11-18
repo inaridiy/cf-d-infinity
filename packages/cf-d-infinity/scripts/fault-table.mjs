@@ -89,6 +89,10 @@ const OTHER = [
   // 何も破らない (行ごとに溜めるので。見つからないのが正しい)。シャードごとに溜める writesByShard との組で欠陥になる。
   "writesByShard", "rehomeAtCommitOnly", "rehomedWriteFromNow", "noBufferCheck", "writesByShard+noBufferCheck",
   "rerouteCount", "retryWithoutProgress", "overlapStatements",
+  // 行ロックを失った取引の COMMIT のスイッチ (同じ節の 4。M24d)。Worker の 3 つと、シャードの 4 つ (types.ts の Faults にある)。見つけるのは
+  // 生成器 13 (`--harness ddl-lock-restarts`)、生成器 10 (`--harness late-abort`。ownAbortedIntentConflicts)、生成器 8 (prepareReleasesLocks)。
+  "commitNoWound", "commitWaitsFence", "retrySameCommitId",
+  "commitNoHold", "commitGrantUnvalidated", "prepareReleasesLocks", "ownAbortedIntentConflicts", "anchorSkipsHold", "regrantAfterEnd",
 ];
 const FAULTS = ["none", ...(only ?? [...SHARD, ...OTHER])];
 const ALL_HARNESSES = ["test/replay.test.ts", "test/history.test.ts", "test/ddl-concurrent.test.ts"];

@@ -522,9 +522,13 @@ export function checkRun(r: LockRun): Finding[] {
     const buildWithdrawn = DDL_KINDS[r.script.ddl].build && r.woundsAfterSignal > 0 && /withdrawn to be run again/.test(r.ddl);
     if (!mayBusy && cls !== "ok") add(buildWithdrawn ? KNOWN_BUILD_WITHDRAWN : "ddl failed", `no holder kept its locks past 5 s, but the DDL failed after ${r.ddlMs} ms: ${r.ddl}`);
     // 全部のシャードが prepare を適用した試みを、ロックを全部失った holder が、index を作っている途中で取り消させると (案 A)、進める側は、
-    // 遅い読み (slowBuildMs。シャードごとに 1 つ) の答えを受けてから取り消しを知るので、期限の後に SQLITE_BUSY を返すことがある。
+    // 遅い読み (slowBuildMs。シャードごとに 1 つ) の答えを受けてから取り消しを知るので、期限の後に SQLITE_BUSY を返すことがある。下の
+    // KNOWN_BUILD_WITHDRAWN と同じ欠陥なので、同じ種類として数える (既定の実行では伏せ、OPEN=1 では報告する)。
     const late = DDL_KINDS[r.script.ddl].build && r.woundsAfterSignal > 0 ? r.script.slowBuildMs * r.shards : 0;
-    if (cls === "busy" && (r.ddlMs < DDL_WAIT_MS - 100 || r.ddlMs > DDL_WAIT_MS + 700 + late)) add("ddl busy at the wrong time", `the DDL was busy after ${r.ddlMs} ms, not at 5 s`);
+    if (cls === "busy" && (r.ddlMs < DDL_WAIT_MS - 100 || r.ddlMs > DDL_WAIT_MS + 700)) {
+      const known = late > 0 && r.ddlMs > DDL_WAIT_MS && r.ddlMs <= DDL_WAIT_MS + 700 + late;
+      add(known ? KNOWN_BUILD_WITHDRAWN : "ddl busy at the wrong time", `the DDL was busy after ${r.ddlMs} ms, not at 5 s`);
+    }
     const at = r.committedAt ?? r.ddlMs;
     for (const p of holders) {
       if (cls === "ok" && at < endOf(p) && !lostAllAt(r, p, at)) add("ddl did not wait", `the DDL committed after ${at} ms, before ${p.name} ended at ${endOf(p)} ms, and ${p.name} still held a lock`);

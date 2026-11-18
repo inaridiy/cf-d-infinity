@@ -2783,7 +2783,8 @@ export class ShardKernel {
    * させるもの) と、やり直しの prepare の OWN_ABORTED が、どれもここを通る。悲観の取引の intent なら、その行のロックを、intent に書いた
    * 持ち主に与え直す (KEEP_LOCKS の (2)。intent が、ここまで行を守ったので、確かめは要らない)。与え直したロックは、取引の lease に加わる
    * (このシャードに lease がなければ、intent に書いた lease。期限を過ぎていれば与え直さない。M25 の EXTEND_ONLY)。取引が終わっていれば
-   * (ended)、与え直さない。欠陥のスイッチ prepareReleasesLocks は、与え直さない (2026-11-18 までの形)。
+   * (ended)、与え直さない。欠陥のスイッチ prepareReleasesLocks は、与え直さない (2026-11-18 までの形)。regrantAfterEnd は、取引が終わって
+   * いても与え直す。
    */
   private dropAbortedIntent(i: Intent): void {
     this.b.exec(`DELETE FROM __intents WHERE tbl = ? AND pk = ?`, i.tbl, i.pk);
@@ -2792,7 +2793,8 @@ export class ShardKernel {
       const o = JSON.parse(i.lock) as IntentLock;
       const held = this.liveLock(key);
       const live = this.hasLocks(o.txn);
-      if (!this.ended.has(o.txn) && (!held || held.txn === o.txn) && (live || o.until > this.deps.clock.now())) {
+      const ended = this.ended.has(o.txn) && !this.faults.regrantAfterEnd;
+      if (!ended && (!held || held.txn === o.txn) && (live || o.until > this.deps.clock.now())) {
         if (!live) this.leases.set(o.txn, { until: o.until, epoch: o.epoch });
         this.locks.set(key, { txn: o.txn, start: o.start, ...(o.holds ? { holds: o.holds } : {}) });
       }
@@ -3798,7 +3800,8 @@ export class ShardKernel {
    *                                                     待たせない)。持つかは、要求が運ぶ (LockOwner.holds。どのシャードに持っていても
    *                                                     よい) か、このシャードのロックで分かる。autocommit の書き込みと、楽観の取引の
    *                                                     COMMIT は、ロックを持たない (who が null か、ロックのない取引)。
-   * 止められた要求は、DDL の後ろで待つ (Worker が、DDL が終わるのを待って、送り直す。COMMIT は、送り直さずに競合になる)。SQLite で、
+   * 止められた要求は、DDL の後ろで待つ (Worker が、DDL が終わるのを待って、送り直す。行ロックを持たない取引の COMMIT は、送り直さずに競合に
+   * なる。行ロックを持つ取引の COMMIT は、書き込みの文と同じに、DDL を取り消させてやり直す。M24d と holdAtCommitFence)。SQLite で、
    * DDL が書き込みのロックを待つ間に来た書き手が、DDL の後ろで待つのと同じである。待っている間も通すと、後から来た取引が DDL を待たせ、
    * 成否が、行の置き場所で決まる (もう prepare を適用したシャードでは、その取引は止められる)。
    * その表の行ロックを持つ取引が、適用した prepare に当たったときは、呼び出し側が、断るときに行のロックを与える (heldAtFence)。
@@ -5723,7 +5726,9 @@ export class ShardKernel {
         // Worker が DDL を取り消させるのは、確定が書き込み禁止だけで断られたときである (M24d の WOUND_COMMIT)。断りが、どれも書き込み禁止
         // なら、anchor も、自分の書き込みが禁止に当たるかを確かめ、当たれば行のロックを与える (HOLD_COMMIT。M24d の参加者の prepare は、
         // 順に依らない)。確かめで競合が見つかれば、その理由で中止する。ほかの断りがあれば、やり直せない理由を先に答える (commitReason)。
-        if (failed.every((a) => isTableLocked(new Error(a.reason))) && self.writes.length > 0) {
+        // 欠陥のスイッチ anchorSkipsHold は、anchor の分を確かめない (anchor のシャードは、取り消しの後、やり直しの prepare を先に適用し、
+        // やり直した COMMIT が、そこでもう一度当たる)。
+        if (failed.every((a) => isTableLocked(new Error(a.reason))) && self.writes.length > 0 && !this.faults.anchorSkipsHold) {
           const own = this.anchorHold(req, self, f, carried);
           if (own !== null) return this.decideAbort(req, own);
         }

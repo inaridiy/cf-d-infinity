@@ -2459,17 +2459,19 @@ export class Txn extends ReadScope {
           }
         }
       } catch (e) {
+        this.mayHoldOn(owned);
         if (moved(e) && (await this.retryCommit(e, waits))) continue;
         // 1 シャードの確定は、書き込み禁止を TableLocked で断る。
-        if (await this.woundAtCommit(e, owned, waits)) continue;
+        if (await this.woundAtCommit(e, waits)) continue;
         throw e;
       }
       if (!res.ok) {
+        this.mayHoldOn(owned);
         // anchor は、中止を記録してから答えている。やり直しの要求は、この試みの ID を運ぶ (OWN_ABORTED)。
         if (attemptId !== null) aborted.push(attemptId);
         const refused = new Error(res.reason);
         if (moved(refused) && (await this.retryCommit(refused, waits))) continue;
-        if (await this.woundAtCommit(refused, owned, waits)) continue;
+        if (await this.woundAtCommit(refused, waits)) continue;
         throw commitRefusal(res.reason);
       }
       this.commitTs = res.c;
@@ -2480,6 +2482,16 @@ export class Txn extends ReadScope {
 
   // ---- 行ロックを失った取引の COMMIT (docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の 4、未解決の問題 59、
   // モデル M24d) ----
+
+  /**
+   * 断られた確定の、書き込みの参加者を、悲観の取引がロックを持ち得るシャードに足す。中止の abort は、intent の行のロックを与え直し
+   * (KEEP_LOCKS)、書き込み禁止で断ったシャードは、行のロックを与える (HOLD_COMMIT)。参加者は、書き込みを答えたシャードと違うことがある
+   * (範囲の移動の後。M23k) ので、取引の終わりの unlock が、そのロックに届くようにする。
+   */
+  private mayHoldOn(owned: Map<string, Change[]>): void {
+    if (!this.pessimistic) return;
+    for (const shard of owned.keys()) this.lockShards.add(shard);
+  }
 
   /** 悲観の取引の COMMIT が運ぶ、行ロックの持ち主 (取引の ID、開始時刻、lease、行ロックを持つ表)。楽観の取引は運ばない。 */
   private commitLock(lease: TxnLease | undefined): LockOwner | undefined {
@@ -2492,19 +2504,18 @@ export class Txn extends ReadScope {
    * 取り消させ (M24c の ONE_RESTART: Meta は、同じ手で、やり直しの prepare を記録する)、取り消しの後の範囲表の epoch を運ぶようにして
    * (断ったシャードは、取り消しの記録を、やり直しの要求で適用する)、true を返す。呼び出し側は、新しい 2PC の ID でやり直す (NEW_ID)。
    * 断ったシャードは、確かめてから、書こうとした行のロックを取引に与えている (HOLD_COMMIT と VALIDATE_FIRST)。そのロックと、中止の abort が
-   * 与え直すロック (KEEP_LOCKS) は、やり直しの prepare を待たせ、取引の終わりの unlock で放す (確定の参加者を、ロックを持ち得るシャードに
-   * 足す)。全部のシャードが ok と答えた試みも取り消させる (持ち主の決めた WOUND_PREPARED の案 A。そういう試みに当たるのは、書いたときの
+   * 与え直すロック (KEEP_LOCKS) は、やり直しの prepare を待たせ、取引の終わりの unlock で放す (確定の参加者は、断られたときに、ロックを
+   * 持ち得るシャードに足してある。mayHoldOn)。全部のシャードが ok と答えた試みも取り消させる (持ち主の決めた WOUND_PREPARED の案 A。そういう試みに当たるのは、書いたときの
    * ロックを全部失った取引だけである)。取り消させる回数は、書き込みの文と同じ LOCK_WAITS で抑える (断ったシャードはロックを持つので、
    * 同じシャードで 2 度当たるのは、その間にそのシャードが再起動したときだけである)。
    * 行ロックを持たない取引 (楽観の取引) の確定は、取り消させない (DDL の待ちの間の楽観の取引の COMMIT は、どの置き場所でも SQLITE_BUSY)。
    * 欠陥のスイッチ commitNoWound は、取り消させない (2026-11-18 までの形)。commitWaitsFence は、取り消させずに、禁止が解けるのを待つ。
    */
-  private async woundAtCommit(e: unknown, owned: Map<string, Change[]>, s: { wounds: number }): Promise<boolean> {
+  private async woundAtCommit(e: unknown, s: { wounds: number }): Promise<boolean> {
     const f = this.db.faults;
     const fence = tableLockOf(e);
     if (!fence || !this.holdsLocksOn(fence.table) || f.commitNoWound || s.wounds >= LOCK_WAITS) return false;
     s.wounds++;
-    for (const shard of owned.keys()) this.lockShards.add(shard);
     if (f.commitWaitsFence) await this.untilUnfenced(fence.table, fence.epoch);
     else await this.db.cluster.abort(fence.epoch, `a transaction that holds row locks on ${fence.table} reached the table's write lock at COMMIT, so the schema change was withdrawn to be run again`, true).catch(() => undefined);
     this.adopt(await this.db.freshCatalog());
@@ -3522,7 +3533,8 @@ export class Db {
         // やり直す。待ち切れなければ (SCHEMA_WAIT_MS)、やり直さずに誤りを返す。
         // 何もしていない取引と、取引の外の文は、新しい表定義で計画し直す。読むか書くかした取引は、自分の表定義のまま、同じ文を送り直す。
         // DDL が失敗していれば、文はそのまま通る (失敗した DDL は何も変えない)。確定していれば、その表の epoch が進んでいるので、シャードが
-        // 古い計画として断る (docs/design-catalog-epoch.md の「表ごとの epoch」の「Worker」)。COMMIT は計画し直す文ではない。
+        // 古い計画として断る (docs/design-catalog-epoch.md の「表ごとの epoch」の「Worker」)。COMMIT は計画し直す文ではない (行ロックを持つ
+        // 取引の COMMIT は、Txn.commit が、DDL を取り消させてやり直す。M24d の WOUND_COMMIT)。
         if (isTableLocked(e)) {
           const lock = tableLockOf(e);
           // 取引が、その表の行ロックを (ほかのシャードに) 持っている。DDL は、そのロックを待っているので、取引が禁止の解けるのを待つと、

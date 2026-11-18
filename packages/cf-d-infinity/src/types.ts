@@ -876,6 +876,18 @@ export interface Faults {
    */
   ownAbortedIntentConflicts?: boolean;
   /**
+   * 中止の abort が、取引が終わった (unlock か、確定の適用が届いた) 後でも、消す intent の行のロックを与え直す (KEEP_LOCKS の (2) の、
+   * 取引が終わっていれば何も与えない、という条件を外す。M24d の clear)。前の試みの abort が、失敗した COMMIT の後の unlock より後に届くと、
+   * 終わった取引のロックが、lease の期限まで残り、別の接続の書き込みを待たせる。
+   */
+  regrantAfterEnd?: boolean;
+  /**
+   * 2PC の参加者の断りが、どれも書き込み禁止でも、anchor が、自分の書き込みが禁止に当たるかを確かめない (anchor は最後に prepare するので、
+   * 参加者が断ると、自分の prepare を飛ばす)。anchor のシャードも禁止に当たっていれば、ロックを与えないので、取り消しの後、やり直しの
+   * prepare を先に適用し、やり直した COMMIT が、そこでもう一度当たる (M24d の参加者の prepare は、順に依らない。m24d_red_no_hold と同じ形)。
+   */
+  anchorSkipsHold?: boolean;
+  /**
    * 表定義の変更の床を、シャードに 1 つだけ持つ (段 3 の形。M24 の m24_floor_red_global)。どの DDL の commit も、全部の表の、床より古い
    * 時刻の読み戻しと refresh と述語の検証を断る。
    */

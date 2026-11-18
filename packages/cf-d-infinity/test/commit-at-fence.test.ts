@@ -29,6 +29,7 @@
 // 片付けるので、届かない。test/late-abort.test.ts の再生が見る。
 import { describe, expect, it } from "vitest";
 import { Db, type ClientFaults } from "../src/client/db";
+import type { ShardKernel } from "../src/shard/kernel";
 import type { Faults } from "../src/types";
 import { tenantOn } from "./ddl-harness";
 import { SimCluster } from "./sim";
@@ -47,7 +48,20 @@ interface Scene {
   shards?: number;
   /** DDL の commit を、この ms だけ遅らせる (全部のシャードが prepare を適用した試みに、COMMIT を当てる)。 */
   holdDdlCommitMs?: number;
+  /** s1 も再起動する (取引は、2 つのシャードのロックを全部失う)。 */
+  restartBoth?: boolean;
+  /**
+   * anchor (s0) から s1 への abort と、s1 から anchor への決着の照会を、COMMIT が返る (失敗した COMMIT の後の unlock が届く) まで止める。
+   * 中止の abort が、取引の終わりの後に届く形にする。
+   */
+  holdAbortPastEnd?: boolean;
 }
+
+/** シャード id の、生きている行ロックの数。 */
+const liveLocks = (c: SimCluster, id: string) => {
+  const k = (c.cores.get(id) as unknown as { k: ShardKernel }).k;
+  return [...(k as unknown as { locks: Map<string, unknown> }).locks.keys()].filter((key) => k.liveLock(key)).length;
+};
 
 async function scene(o: Scene = {}) {
   const shards = o.shards ?? 2;
@@ -77,6 +91,12 @@ async function scene(o: Scene = {}) {
   await tx.query("UPDATE x SET v = v + 1 WHERE tenant_id = ? AND id = 1", [A]);
   await tx.query("UPDATE x SET v = v + 1 WHERE tenant_id = ? AND id = 1", [B]);
   c.restart("s0");
+  if (o.restartBoth) c.restart("s1");
+  let release = () => {};
+  if (o.holdAbortPastEnd) {
+    const held = new Promise<void>((r) => (release = r));
+    c.net.gate = (m) => ((m.from === "s0" && m.to === "s1" && m.method === "abort") || (m.from === "s1" && m.to === "s0" && m.method === "queryTxn") ? held : undefined);
+  }
   const other = o.otherWrite ? await outcome(new Db(c).query("UPDATE x SET v = v + 10 WHERE tenant_id = ? AND id = 1", [A])) : null;
   const t0 = c.runtime.now();
   let ddlAt = -1;
@@ -84,10 +104,14 @@ async function scene(o: Scene = {}) {
   await c.sleep(1000);
   const commit = await outcome(tx.query("COMMIT"));
   const commitAt = c.runtime.now() - t0;
+  release();
+  await c.sleep(100);
+  // 取引は終わった。s1 に、取引のロックが残っていない (lease の期限は、まだ先である)。
+  const leftOnS1 = shards > 1 ? liveLocks(c, "s1") : 0;
   const ddlOut = await ddl;
   await c.settle();
   const rows = (await new Db(c).query("SELECT tenant_id, id, v FROM x ORDER BY tenant_id, id")).values.map((r) => r.map(Number));
-  return { commit, ddl: ddlOut, commitAt, ddlAt, other, rows, A, B, commitWounds: wounds.filter((r) => /COMMIT/.test(r)).length };
+  return { commit, ddl: ddlOut, commitAt, ddlAt, other, rows, A, B, leftOnS1, commitWounds: wounds.filter((r) => /COMMIT/.test(r)).length };
 }
 
 /** 行 (tenant_id, id, v) を、表の読みと同じ順に並べる。 */
@@ -121,6 +145,17 @@ describe("a transaction that lost a row lock to a shard restart (open problem 59
     expect(r.rows).toEqual(sorted([[r.A, 1, 11], [r.A, 2, 1], [r.B, 1, 1]]));
   });
 
+  it("withdraws the DDL once when the transaction lost the locks on both shards and the anchor's shard refuses too (the anchor holds its own rows)", async () => {
+    const r = await scene({ restartBoth: true, holdDdlCommitMs: 2000 });
+    expect({ commit: r.commit, ddl: r.ddl, commitWounds: r.commitWounds }).toEqual({ commit: "ok", ddl: "ok", commitWounds: 1 });
+  });
+
+  it("grants no lock back for an abort that arrives after the failed transaction ended (KEEP_LOCKS gives nothing once the transaction is over)", async () => {
+    const r = await scene({ anchorOnP: true, otherWrite: true, holdAbortPastEnd: true });
+    expect(r.commit).toMatch(/^busy \(.*write after T/);
+    expect({ leftOnS1: r.leftOnS1, ddl: r.ddl }).toEqual({ leftOnS1: 0, ddl: "ok" });
+  });
+
   // 赤。規則を 1 つずつ外す (欠陥のスイッチ)。どれも、上の緑の再生のどれかが落ちる形になる。
   describe("with a rule taken out, the same scene goes wrong", () => {
     it("commitNoWound (m24d_red_today): the COMMIT fails on the table's write lock", async () => {
@@ -143,6 +178,14 @@ describe("a transaction that lost a row lock to a shard restart (open problem 59
     it("prepareReleasesLocks (m24d_red_release): the other shard's prepare drops the lock, the abort drops the intent, and the transaction fails", async () => {
       const r = await scene({ anchorOnP: true, faults: { prepareReleasesLocks: true } });
       expect(r.commit).not.toBe("ok");
+    });
+    it("anchorSkipsHold: the anchor's shard gives no lock, applies the retry's prepare first, and the retried COMMIT withdraws the DDL again", async () => {
+      const r = await scene({ restartBoth: true, holdDdlCommitMs: 2000, faults: { anchorSkipsHold: true } });
+      expect(r.commitWounds).toBeGreaterThan(1);
+    });
+    it("regrantAfterEnd: the late abort grants the ended transaction's row lock back, and it is left until the lease ends", async () => {
+      const r = await scene({ anchorOnP: true, otherWrite: true, holdAbortPastEnd: true, faults: { regrantAfterEnd: true } });
+      expect(r.leftOnS1).toBeGreaterThan(0);
     });
     it("commitGrantUnvalidated (m24d_red_unvalidated): the shard grants the lock of a row another connection wrote, and the COMMIT withdraws the DDL before it fails", async () => {
       const r = await scene({ otherWrite: true, faults: { commitGrantUnvalidated: true } });
