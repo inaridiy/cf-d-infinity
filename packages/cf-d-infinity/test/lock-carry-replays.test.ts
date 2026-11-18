@@ -18,7 +18,7 @@ import { describe, expect, it } from "vitest";
 import { split } from "../src/autoscaler";
 import { Db } from "../src/client/db";
 import { keyString } from "../src/keys";
-import { regionsOf, SUBSLOTS, tokenOf } from "../src/routing";
+import { REGION_TOKENS, regionsOf, SUBSLOTS, tokenOf } from "../src/routing";
 import type { ShardKernel } from "../src/shard/kernel";
 import type { ExecReq, Faults } from "../src/types";
 import { SimCluster } from "./sim";
@@ -331,6 +331,135 @@ describe("a row lock moves with its row when the row's range moves (invariant F,
     const rollback = await s.rollback();
     await w.done;
     expect({ waitedPastMove, rollback, w: w.r.outcome, wroteAtRollback: w.r.at >= 3000 && w.r.at < 3200 }).toEqual({ waitedPastMove: true, rollback: "ok", w: "ok", wroteAtRollback: true });
+  });
+});
+
+// ロックの鍵 (表と主キー) から、行のグループ (shard key の値) を引く (kernel.ts の lockGroup)。ロックは、グループごとに運ぶので、引き方を
+// 誤ると、ロックは黙って親に取り残される。上の場面は、どれも主キーが shard key と同じ表なので、主キーが 2 列の表と、整数でない値の鍵で
+// 確かめる。
+describe("a lock moves with its row whatever the row's key is", () => {
+  const kinds = [
+    {
+      name: "a two-column key (tenant_id, id)", ddl: "CREATE TABLE t(tenant_id INTEGER NOT NULL, id INTEGER NOT NULL, v INTEGER, PRIMARY KEY (tenant_id, id))",
+      keys: Array.from({ length: 20 }, (_v, i) => [BigInt(i + 1), BigInt(i + 100)] as const), where: "tenant_id = ? AND id = ?",
+    },
+    { name: "a TEXT key", ddl: "CREATE TABLE t(k TEXT PRIMARY KEY, v INTEGER)", keys: Array.from({ length: 20 }, (_v, i) => [`k-${i}`] as const), where: "k = ?" },
+    {
+      name: "a key of TEXT and REAL", ddl: "CREATE TABLE t(a TEXT NOT NULL, b REAL NOT NULL, v INTEGER, PRIMARY KEY (a, b))",
+      keys: Array.from({ length: 20 }, (_v, i) => [`a${i}`, i + 0.5] as const), where: "a = ? AND b = ?",
+    },
+  ];
+  for (const kind of kinds) {
+    it(`${kind.name}: the lock's group is the row's shard key, and the lock moves`, async () => {
+      const c = new SimCluster({ shards: 1 });
+      const db = new Db(c);
+      await db.ddl(kind.ddl);
+      for (const k of kind.keys) await db.query(`INSERT INTO t VALUES (${k.map(() => "?").join(", ")}, 0)`, [...k]);
+      await c.settle();
+      const tok = (k: readonly (bigint | string | number)[]) => tokenOf(keyString([k[0]!]), keyString([...k]));
+      const X = [...kind.keys].sort((a, b) => tok(a) - tok(b)).at(-1)!;
+      const L = new Db(c, { retries: 0 });
+      await L.query("BEGIN IMMEDIATE");
+      await L.query(`SELECT v FROM t WHERE ${kind.where}`, [...X]);
+      const kernel = (id: string) => (c.cores.get(id) as unknown as { k: ShardKernel }).k;
+      const [lockKey] = [...kernel("s0").peek().locks.keys()];
+      const group = (kernel("s0") as unknown as { lockGroup(key: string): string | null }).lockGroup(lockKey!);
+      const cut = Math.floor(tok(X) / SUBSLOTS) * SUBSLOTS;
+      await split(c, "s0", "s1", { range: { start: cut, end: regionsOf((await c.catalog()).routing, "s0").find((x) => tok(X) >= x.start && tok(X) < x.end)!.end } });
+      const t0 = c.runtime.now();
+      let doneAt = -1;
+      const w = outcome(new Db(c).query(`UPDATE t SET v = v + 1 WHERE ${kind.where}`, [...X])).then((x) => {
+        doneAt = c.runtime.now() - t0;
+        return x;
+      });
+      await c.sleep(1000);
+      await L.query("ROLLBACK");
+      expect({ lockKey, group, w: await w, waitedForRollback: doneAt >= 1000 }).toEqual({
+        lockKey: `t\0${keyString([...X])}`, group: keyString([X[0]]), w: "ok", waitedForRollback: true,
+      });
+    });
+  }
+});
+
+// 転送の向き (kernel.ts の forwardsOf)。転送として届いた延長と unlock は、それより後の移動の記録にだけ転送する。範囲が前の持ち主へ戻ると、
+// 2 つのシャードが互いへ運んだ記録を持つことがあり、向きを決めなければ、転送が 2 つのシャードの間を回る。M23e の移動は 1 回なので、
+// この規則はモデルにない。
+describe("forwards follow the moves of a lock in order, and end", () => {
+  /** 範囲の全体を、from から to へ動かす (1 シャードから始めた範囲表で)。 */
+  const moveWhole = (c: SimCluster, from: string, to: string) => split(c, from, to, { range: { start: 0, end: REGION_TOKENS } });
+  const forwards = (c: SimCluster) => c.net.log.filter((m) => (m.method === "renew" || m.method === "unlock") && (m.req as { via?: unknown }).via !== undefined)
+    .map((m) => `${String(m.method)} ${m.from}->${m.to}`);
+
+  it("along a chain of moves (s0 to s1 to s2), a renewal and the unlock reach the lock through each parent", async () => {
+    const s = await scene();
+    await s.move();
+    // s1 が受け取った範囲を、そのまま s2 へ動かす。
+    const range = regionsOf((await s.c.catalog()).routing, "s1")[0]!;
+    await split(s.c, "s1", "s2", { range });
+    const lockedAt = (id: string) => (s.c.cores.get(id) as unknown as { k: ShardKernel }).k.liveLock(`a\0${key(s.X)}`)?.txn === s.txn;
+    await s.until(3000);
+    const read = await s.readY();
+    await s.until(8000);
+    const w = s.writeX();
+    await s.until(9000);
+    const before = { s0: lockedAt("s0"), s1: lockedAt("s1"), s2: lockedAt("s2") };
+    const rollback = await s.rollback();
+    await w.done;
+    expect({ read, rollback, before, w: w.r.outcome, wWaitedForRollback: w.r.at >= 9000, forwards: forwards(s.c) }).toEqual({
+      read: "ok", rollback: "ok", before: { s0: false, s1: false, s2: true }, w: "ok", wWaitedForRollback: true,
+      forwards: ["renew s0->s1", "renew s1->s2", "unlock s0->s1", "unlock s1->s2"],
+    });
+  });
+
+  it("when the range returns (s0 to s1 to s0), the lock comes home and nothing is forwarded back and forth", async () => {
+    const c = new SimCluster({ shards: 1 });
+    const db = new Db(c);
+    await db.ddl("CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
+    await db.query("INSERT INTO a VALUES (1, 10), (2, 20)");
+    await c.settle();
+    const L = new Db(c, { retries: 0 });
+    await L.query("BEGIN IMMEDIATE");
+    await L.query("SELECT v FROM a WHERE id = 1");
+    const txn = (c.net.log.find((m) => m.method === "exec" && (m.req as ExecReq).lock !== undefined)!.req as ExecReq).lock!.txn;
+    await moveWhole(c, "s0", "s1");
+    await moveWhole(c, "s1", "s0");
+    const records = (id: string) => c.backends.get(id)!.exec("SELECT epoch, dest FROM __carried WHERE txn = ?", txn).map((r) => r.dest);
+    const home = (c.cores.get("s0") as unknown as { k: ShardKernel }).k.liveLock(`a\0${key(1)}`)?.txn === txn;
+    // 延長を、s0 (Worker が送る先) と、s1 (前の宛先) の両方へ直に送る。どちらも返り、転送は s1 から s0 への 1 つだけである。
+    await c.shard("s0").renew({ txn, lease: { epoch: 2, ms: 7500 } });
+    await c.shard("s1").renew({ txn, lease: { epoch: 3, ms: 7500 } });
+    const t0 = c.runtime.now();
+    let doneAt = -1;
+    const w = outcome(new Db(c).query("UPDATE a SET v = 0 WHERE id = 1")).then((x) => {
+      doneAt = c.runtime.now() - t0;
+      return x;
+    });
+    await c.sleep(1000);
+    await L.query("ROLLBACK");
+    expect({ home, s0: records("s0"), s1: records("s1"), w: await w, waitedForRollback: doneAt >= 1000, forwards: forwards(c) }).toEqual({
+      home: true, s0: [], s1: ["s0"], w: "ok", waitedForRollback: true, forwards: ["renew s1->s0"],
+    });
+  });
+
+  it("two shards whose records point at each other forward a renewal once each way, and stop", async () => {
+    // 記録を直に書いて作る形である。範囲が戻る前に、片方の行のロックだけが切れると (wound など)、戻ってきたロックの記録は消えるが、
+    // 切れたロックの記録は残り、2 つのシャードが互いへ運んだ記録を持つ。
+    const c = new SimCluster({ shards: 2 });
+    await new Db(c).ddl("CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
+    const until = c.runtime.now() + 60_000;
+    const write = (id: string, epoch: number, dest: string) => c.backends.get(id)!.exec(
+      `INSERT INTO __carried(txn, epoch, tbl, pk, dest, start, holds, until, lease_epoch) VALUES ('t-loop', ?, 'a', ?, ?, 0, NULL, ?, 1)`, epoch, key(epoch), dest, until,
+    );
+    write("s0", 5, "s1");
+    write("s1", 7, "s0");
+    c.restart("s0");
+    c.restart("s1");
+    // 回り続けると、仮想の時刻も進まないので、出来事の数で止める (SimCluster.stalled)。
+    const answered = await Promise.race([
+      c.shard("s0").renew({ txn: "t-loop", lease: { epoch: 2, ms: 7500 } }).then(() => "answered"),
+      c.stalled(5000, 20_000).catch(() => "still forwarding"),
+    ]);
+    expect({ answered, forwards: forwards(c) }).toEqual({ answered: "answered", forwards: ["renew s0->s1", "renew s1->s0"] });
   });
 });
 
