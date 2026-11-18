@@ -443,6 +443,7 @@ export async function returned(faults?: Faults) {
   const records = (id: string) => c.backends.get(id)!.exec("SELECT epoch, dest FROM __carried WHERE txn = ?", txn).map((r) => r.dest);
   const home = (c.cores.get("s0") as unknown as { k: ShardKernel }).k.liveLock(`a\0${key(1)}`)?.txn === txn;
   const stored = { s0: records("s0"), s1: records("s1") };
+  const cap = capForwards(c, 40);
   await c.shard("s0").renew({ txn, lease: { epoch: 2, ms: 7500 } });
   await c.shard("s1").renew({ txn, lease: { epoch: 3, ms: 7500 } });
   const t0 = c.runtime.now();
@@ -453,9 +454,9 @@ export async function returned(faults?: Faults) {
   });
   await c.sleep(1000);
   await L.query("ROLLBACK");
-  return { home, ...stored, w: await w, waitedForRollback: doneAt >= 1000, forwards: forwards(c) };
+  return { home, ...stored, w: await w, waitedForRollback: doneAt >= 1000, endless: cap.over, forwards: forwardsShort(c) };
 }
-export const RETURNED = { home: true, s0: [], s1: ["s0"], w: "ok", waitedForRollback: true, forwards: ["renew s1->s0"] };
+export const RETURNED = { home: true, s0: [], s1: ["s0"], w: "ok", waitedForRollback: true, endless: false, forwards: ["renew s1->s0"] };
 
 /**
  * 範囲の一部だけが戻る (M23n の規則 1。m23n_green_partial の partialTest、m23n_red_no_order の cycleTest)。L が、token のいちばん小さい行 X と
@@ -598,6 +599,10 @@ describe("put back: the rules that the implementation added to M23e, one at a ti
 
   it("keepReturnedRecords (rule 2, m23n_red_keep_record): the lock comes home, but the home shard forwards a renewal to where the lock no longer is, and it comes back", async () => {
     expect(await returned({ keepReturnedRecords: true })).toEqual({ ...RETURNED, s0: ["s1"], forwards: ["renew s0->s1", "renew s1->s0", "renew s1->s0", "unlock s0->s1", "unlock s1->s0"] });
+  });
+
+  it("forwardToAllRecords and keepReturnedRecords together (rules 1 and 2, m23n_red_no_order_keep): when the whole range returns, a renewal goes back and forth without end", async () => {
+    expect(await returned({ forwardToAllRecords: true, keepReturnedRecords: true })).toMatchObject({ home: true, s0: ["s1"], endless: true });
   });
 
   it("skipLockOnlyGroups (rule 3, m23n_red_no_lock_only_insert and _read): a lock on a row the shard does not store stays at the parent, and the writer does not wait", async () => {
