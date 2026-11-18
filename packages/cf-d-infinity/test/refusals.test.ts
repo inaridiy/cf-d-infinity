@@ -23,6 +23,9 @@ const files = (dir: string): string[] => readdirSync(dir).flatMap((name) => {
 const REFUSALS = [
   // 表定義で決まる
   "sql/ddl.ts: TEMP tables",
+  "sql/ddl.ts: TEMP views",
+  // 新しい名前が、もうある名前と ASCII でない文字の大文字と小文字だけが違う (src/sql/ddl.ts の Names.assertNoTwin。2026-11-18)
+  "sql/ddl.ts: the name ${name} differs from the ${twin.kind} ${twin.name} only in the case of letters outside ASCII",
   "sql/ddl.ts: generated columns",
   "sql/ddl.ts: COLLATE ${coll} on the primary key or shard key column",
   "sql/ddl.ts: COLLATE ${u.collations[bad]} on column ${u.columns[bad]} of a UNIQUE constraint that does not include the shard key",

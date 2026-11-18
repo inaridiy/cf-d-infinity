@@ -7,7 +7,7 @@ import {
 import { CAPTURE_TABLES, capturedChanges, captureDdl, decode, encode, encodeKey, imageAt, imageStatements, joinTerms, pkValues, q, scanList, tupleOfRow } from "../shard/rows";
 import { decodeReturned, typedReadSql, type Tuple } from "../value";
 import { DDL_WAIT_MS, type Catalog, type Prepared } from "../meta";
-import { ALL_OBJECTS, objectKey, type Move, type OpenMove } from "../catalog";
+import { ALL_OBJECTS, applyParsed, objectKey, type Move, type OpenMove } from "../catalog";
 import { hashKey, ownerOf, regionsOf, shardsOf, tokenOf, type Interval, type Routing } from "../routing";
 import { type Runtime, sleep, systemRuntime } from "../runtime";
 import { ident, parseStatements, text, type Node, type Params } from "../sql/cst";
@@ -18,7 +18,8 @@ import { SHARD_LIMITS, builtLimitOf, isShardLimit, withinShardLimits } from "../
 import { scanColumns, scanFits, SCHEMA_STATEMENTS, findTable, fullScan, planStatement, type Plan, type PlanContext, type Reference, type Route, type Scan, type WriteTarget } from "../sql/plan";
 import { sqlJs } from "../sql/scratch";
 import { initStoredValue, storedValueReady } from "../sql/stored";
-import { parseDdl, type DdlMode, type ParsedDdl } from "../sql/ddl";
+import { isInternalName, ONE_STATEMENT, parseDdl, type DdlMode, type ParsedDdl } from "../sql/ddl";
+import { userObjects } from "../sql/resolve";
 import { openScratch, ScratchDb, type Compiled } from "../sql/scratch";
 import { groupSpan, rowSpan, scanSpans, statementSpans, tableSpan } from "./spans";
 import { rowsOut } from "./results";
@@ -2918,9 +2919,39 @@ export class Db {
    * DDL の履歴は、Worker の SQLite でも再生する (行を集めて実行する文のため)。記録する前に、ここで再生できることを確かめる。
    * Meta が確かめるのはシャードで実行する文だけで、利用者が書いた形の文は確かめない。再生できない文が履歴に入ると、
    * 履歴は書き換えられないので、以後、行を集める文がすべて失敗する。
+   *
+   * DDL の解釈 (parseDdl) には、履歴を再生した Worker の SQLite を渡す (docs/design-unique-keys.md の「段 1 の続き」。未解決の問題 44 と
+   * 68)。文が名指す表、view、index は、SQLite の名前の比べ方で引き、CREATE TABLE と CREATE INDEX の列は、文をそこで実行して PRAGMA から
+   * 読む。Meta も同じ解釈で記録する。2026-11-18 までは、ここだけ渡さず、名前を書いてある綴りのまま引いて、SQLite が通す文を断っていた。
+   * 開く SQLite は 1 つで、解釈 (実行は巻き戻す)、再生、名前の判定 (assertSameObjects) に使う。
    */
   private async assertReplays(sql: string, cat: Catalog): Promise<void> {
-    const parsed = parseDdl(sql, cat);
+    const w = await openScratch(cat);
+    try {
+      this.assertReplaysIn(w, sql, cat);
+    } finally {
+      w.close();
+    }
+  }
+
+  private assertReplaysIn(w: ScratchDb, sql: string, cat: Catalog): void {
+    const clean = sql.trim().replace(/;$/, "");
+    let parsed: ParsedDdl;
+    try {
+      parsed = parseDdl(sql, cat, w);
+    } catch (e) {
+      // D∞ が断った文を SQLite も断るなら、SQLite の誤りを返す。誤りの文言と種類 (no such table、already exists など) が、SQLite と同じに
+      // なる。形で断る文 (unsupported:、文が 1 つでない DDL) と、SQLite が通す文 (内部の名前を使う文など) は、D∞ の誤りのままである。
+      // scratch は、この後は使わない。
+      if (e instanceof SqlError && !/^unsupported:/.test(e.message) && e.message !== ONE_STATEMENT) {
+        try {
+          w.exec(clean);
+        } catch (own) {
+          throw new SqlError((own as Error)?.message ?? String(own));
+        }
+      }
+      throw e;
+    }
     // 基準経路は、条件を押し下げられなければ表を丸ごと読む (scanOf)。その走査と、シャードが行イメージを読み書きする文
     // (捕捉の trigger、主キーとグループの読み、行を入れ直す文。src/shard/rows.ts の imageStatements) は、作りとして DO の SQLite の
     // 上限 (文の長さ、束縛の変数の数、式の木の深さ) に収まらなければならない。収まらない表 (極端に長い列名、多すぎる列など) は、
@@ -2936,18 +2967,33 @@ export class Db {
         throw new SqlError(`unsupported: the table ${def.name} is too wide for a shard to scan and capture its rows within Durable Object SQLite limits (${over}); use fewer or shorter column names`);
       }
     }
-    // 文は commit のときに Worker の SQLite の履歴に入る。ここで確かめておく。
-    const user = parsed.user;
-    if (parsed.noop || !user) return;
-    const w = await openScratch(cat);
+    // 文は commit のときに Worker の SQLite の履歴に入る。ここで確かめておく。何もしない DDL (IF NOT EXISTS で表がある、など) も
+    // 実行する。SQLite が断る形 (`CREATE INDEX IF NOT EXISTS i ON ない表`) を、何もせずに通さない。
     try {
-      try {
-        w.exec(user);
-      } catch (e) {
-        throw new SqlError((e as Error)?.message ?? String(e));
-      }
-    } finally {
-      w.close();
+      w.exec(parsed.user ?? clean);
+    } catch (e) {
+      throw new SqlError((e as Error)?.message ?? String(e));
+    }
+    this.assertSameObjects(w, cat, parsed, clean);
+  }
+
+  /**
+   * 名前の判定。D∞ が記録する表定義 (いまの表定義に parsed を当てたもの。畳み込みと同じ src/catalog.ts の applyParsed) の表、view、
+   * index の名前が、文を実行した後の Worker の SQLite の sqlite_master と同じであることを確かめる。parseDdl は、名前を表定義から引く
+   * (Meta の SQLite には view と、シャードをまたぐ UNIQUE index の名前がない)。表定義の名前が SQLite の名前と食い違うか、文が作り、消し、
+   * 名前を変えたものを読み違えれば、ここで分かる。記録すると履歴は書き換えられないので、記録の前に止める。
+   */
+  private assertSameObjects(w: ScratchDb, cat: Catalog, parsed: ParsedDdl, sql: string): void {
+    const after = { tables: { ...cat.tables }, views: { ...cat.views }, indexes: { ...cat.indexes } };
+    applyParsed(after, parsed);
+    const want = [
+      ...Object.keys(after.tables).filter((n) => !isInternalName(n)).map((n) => `table ${n} on ${n}`),
+      ...Object.keys(after.views).map((n) => `view ${n} on ${n}`),
+      ...Object.entries(after.indexes).map(([n, info]) => `index ${n} on ${info.table}`),
+    ].sort();
+    const got = userObjects(w).map((o) => `${o.kind} ${o.name} on ${o.table}`).sort();
+    if (want.join("\n") !== got.join("\n")) {
+      throw new Error(`the schema change ${JSON.stringify(sql.slice(0, 200))} would record ${JSON.stringify(want)}, but SQLite has ${JSON.stringify(got)}; it was not made. Please report this`);
     }
   }
 
@@ -3217,9 +3263,17 @@ export class Db {
     if (stmt?.type !== "drop_table_stmt") return [];
     const cat = await this.catalog();
     const read = new Set(reads.flatMap((r) => r.spans.map((s) => s.table)));
-    return (stmt.tables.items as Node[])
-      .map((t) => findTable(cat, ident(t.type === "member_expr" ? t.property : t))?.name)
-      .filter((n): n is string => n !== undefined && read.has(n));
+    // 消す表は、Meta と同じ解釈 (parseDdl) が引いた表である。名前は SQLite の比べ方で引き、`main.` の外 (temp、ない schema) の名前は
+    // 何も名指さない。前は、schema の名前を捨て、名前を JS の toLowerCase で畳んで引いていた (`DROP TABLE temp.t` の guard が main の t に
+    // なった)。解釈できない文は guard を持たない (記録の前の確かめが、その誤りを返す)。
+    const w = await openScratch(cat);
+    try {
+      return parseDdl(sql, cat, w).drops.filter((n) => !isInternalName(n) && read.has(n));
+    } catch {
+      return [];
+    } finally {
+      w.close();
+    }
   }
 
   /**

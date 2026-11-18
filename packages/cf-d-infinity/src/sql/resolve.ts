@@ -122,3 +122,48 @@ export function resolveIndex(scratch: DdlScratch, index: string): { table: strin
 
 /** index の列の並びと照合順序の印。SQLite は、表の制約の index のうち、列 (位置) と照合順序の並びが同じものを 1 つにまとめる。 */
 export const keySignature = (parts: readonly ResolvedPart[]): string => parts.map((p) => `${p.cid}:${p.coll}`).join(",");
+
+// ---- 表、view、index の名前 (段 1 の続き。未解決の問題 44 と 68) ----
+//
+// DDL が名指すもの (DROP TABLE、DROP INDEX、DROP VIEW、ALTER TABLE、CREATE INDEX の ON、IF NOT EXISTS と名前の衝突) を、SQLite の名前の
+// 比べ方で引く。SQLite は、表、view、index の名前を 1 つの名前空間に置き、ASCII の大文字と小文字だけを畳んで比べる (`té` と `Té` は
+// 同じ名前で、`té` と `tÉ` は別の名前である)。比べるのは SQLite で、`COLLATE NOCASE` の比べ方が名前の比べ方と同じ畳み方である。
+// 前は、表定義を書いてある綴りのまま引き、名前の衝突だけを JS の toLowerCase (Unicode の大文字と小文字も畳む) で比べていた。
+//
+// 候補は、呼ぶ側が渡す表定義の名前である。scratch の sqlite_master は引かない。parseDdl に渡る scratch は 2 つあり、Meta の SQLite
+// (シャードの形の写し) には view と、シャードをまたぐ UNIQUE index の利用者の名前がない (`__gidx_<名前>` の表と index だけがある)。
+// 表定義の名前なら、Worker でも Meta でも同じ答えになる。表定義の名前が SQLite の名前と同じであることは、Worker が、履歴を再生した
+// 自分の SQLite の sqlite_master と比べて確かめる (userObjects。src/client/db.ts の Db.assertReplays)。
+
+/** 利用者から見えるもの。 */
+export type ObjectKind = "table" | "view" | "index";
+
+export interface SchemaObject {
+  kind: ObjectKind;
+  /** 定義の綴り。 */
+  name: string;
+}
+
+/**
+ * name が名指すものを、candidates から引く。比べるのは scratch の SQLite である。名前空間の中に、畳んで同じになる名前は 2 つない
+ * (SQLite が作らせない) ので、当たるのは高々 1 つである。2 つ当たれば、表定義が壊れている。
+ */
+export function findObject(scratch: DdlScratch, candidates: readonly SchemaObject[], name: string): SchemaObject | null {
+  if (candidates.length === 0) return null;
+  const hits = scratch.exec(`SELECT key FROM json_each(?) WHERE value = ? COLLATE NOCASE`, JSON.stringify(candidates.map((c) => c.name)), name);
+  if (hits.length > 1) throw new Error(`the names ${hits.map((h) => candidates[num(h.key)]!.name).join(", ")} are one name in SQLite; please report this`);
+  return hits.length === 1 ? candidates[num(hits[0]!.key)]! : null;
+}
+
+/** 2 つの名前 (schema の名前も) が、SQLite で同じ名前か。 */
+export const sameName = (scratch: DdlScratch, a: string, b: string): boolean =>
+  num(scratch.exec(`SELECT ? = ? COLLATE NOCASE AS same`, a, b)[0]?.same) === 1;
+
+/**
+ * 利用者の DDL の履歴を再生した SQLite (Worker の SQLite) の、利用者から見えるもの。`sqlite_` で始まる名前 (表の制約の index、
+ * sqlite_sequence など) は除く。table は、index なら、その表である。
+ */
+export function userObjects(scratch: DdlScratch): (SchemaObject & { table: string })[] {
+  return scratch.exec(`SELECT type, name, tbl_name FROM sqlite_master WHERE type IN ('table', 'view', 'index') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'`)
+    .map((r) => ({ kind: String(r.type) as ObjectKind, name: String(r.name), table: String(r.tbl_name) }));
+}

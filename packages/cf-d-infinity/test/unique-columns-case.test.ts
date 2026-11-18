@@ -5,7 +5,8 @@
 // 列を記録するか、`no such column` で断っていた。SQLite は列の名前の大文字と小文字を区別しないので、PRAGMA の答えと食い違った。
 // 小さな再現は test/constraint-column-case.test.ts にある。不変条件は 7 と 6、持ち主は ddl.ts の createTable と createIndex。
 // 表定義を記録する読み (PRAGMA の読み。src/sql/resolve.ts) で直った。test/unique-columns.test.ts は、caseVariants を既定に入れた。
-// 構文木の読み (Worker の確かめ Db.assertReplays が使う) は、まだこの形で食い違う (test/open/create-index-table-case.test.ts)。
+// 構文木の読み (scratch を渡さない parseDdl。試験だけが使う) は、この形で食い違う。Worker の確かめ (Db.assertReplays) も、2026-11-18 から
+// PRAGMA の読みを使う (test/create-index-table-case.test.ts)。
 import { describe, expect, it } from "vitest";
 import { checkColumns } from "./unique-columns";
 

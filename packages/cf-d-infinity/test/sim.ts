@@ -419,6 +419,8 @@ const BOTH_FAULTS = new Set(["commitWithoutAcks"]);
 export const SPAN_FAULTS = new Set(["rowSpanDespiteUnique"]);
 /** 行イメージを値に戻すところの欠陥のスイッチの名前 (src/shard/rows.ts の imageFaults)。test/setup.ts が入れる。 */
 export const IMAGE_FAULTS = new Set(["roundedImages"]);
+/** DDL の解釈の欠陥のスイッチの名前 (src/sql/ddl.ts の ddlFaults。名前は ddl を外して頭を小文字にした鍵)。test/setup.ts が入れる。 */
+export const DDL_FAULTS = new Set(["ddlNamesAsWritten"]);
 
 /**
  * 環境変数 FAULT で、欠陥のスイッチを、全部のシミュレータに入れる。乱択の検査が、その欠陥を見つけるかを測るためにある
@@ -426,10 +428,11 @@ export const IMAGE_FAULTS = new Set(["roundedImages"]);
  * ふつうは 1 つである。`FAULT=rehandFinished+markBeforeWrite` のように + でつなぐと、いくつかを一緒に入れる。1 つの守りを外しただけでは
  * 何も破らず、もう 1 つと組でだけ欠陥になるスイッチがある (docs/design-move-messages.md の「条件 4 は、規則が 2 つともあれば破れない」)。
  */
-export function injectedFaults(): { name: string; side: "shard" | "client" | "both" | "span" | "image" }[] {
+export function injectedFaults(): { name: string; side: "shard" | "client" | "both" | "span" | "image" | "ddl" }[] {
   return (process.env.FAULT ?? "").split("+").filter((name) => name !== "").map((name) => ({
     name,
-    side: BOTH_FAULTS.has(name) ? "both" : CLIENT_FAULTS.has(name) ? "client" : SPAN_FAULTS.has(name) ? "span" : IMAGE_FAULTS.has(name) ? "image" : "shard",
+    side: BOTH_FAULTS.has(name) ? "both" : CLIENT_FAULTS.has(name) ? "client" : SPAN_FAULTS.has(name) ? "span" : IMAGE_FAULTS.has(name) ? "image"
+      : DDL_FAULTS.has(name) ? "ddl" : "shard",
   }));
 }
 

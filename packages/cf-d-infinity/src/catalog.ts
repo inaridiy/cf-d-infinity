@@ -200,8 +200,13 @@ function advanceAll(s: Snapshot, e: number): void {
   s.objects[ALL_OBJECTS] = { read: e, write: e };
 }
 
-/** 表定義の変更を、表定義と index と view に当てる。 */
-function applyParsed(s: Snapshot, d: Pick<ParsedDdl, "defs" | "drops" | "views" | "dropViews" | "indexes" | "dropIndexes">): void {
+/**
+ * 表定義の変更を、表定義と index と view に当てる。commit の記録を畳むときに使う。Worker の確かめ (Db.assertReplays) も、記録する前に、
+ * DDL が確定したときの表定義をこれで作り、Worker の SQLite が同じ文を実行した後の sqlite_master と比べる。
+ */
+export function applyParsed(
+  s: Pick<Snapshot, "tables" | "views" | "indexes">, d: Pick<ParsedDdl, "defs" | "drops" | "views" | "dropViews" | "indexes" | "dropIndexes">,
+): void {
   for (const t of d.defs) s.tables[t.name] = t;
   for (const n of d.drops) delete s.tables[n];
   Object.assign(s.views, d.views);

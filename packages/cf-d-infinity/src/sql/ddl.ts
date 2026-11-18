@@ -2,7 +2,7 @@ import type { Affinity, GlobalIndexDef, TableDef } from "../types";
 import { SqlError } from "../types";
 import { captureDdl, dropCaptureDdl, q } from "../shard/rows";
 import { affinityOf, ident, parseStatements, text, walk, type Node } from "./cst";
-import { indexParts, keySignature, resolveConstraints, resolveIndex, trialRead, type DdlScratch } from "./resolve";
+import { findObject, indexParts, keySignature, resolveConstraints, resolveIndex, sameName, trialRead, type DdlScratch, type SchemaObject } from "./resolve";
 
 export interface IndexInfo {
   table: string;
@@ -95,24 +95,114 @@ function userName(name: string, what: string): string {
   return name;
 }
 
-/** 既存の表を名指しする。内部の表 (グローバル index の表など) は、利用者の DDL からは存在しないものとして扱う。 */
-function existingTable(schema: SchemaView, name: string): TableDef | undefined {
-  return isInternalName(name) ? undefined : schema.tables[name];
+// ---- 名前 (段 1 の続き。未解決の問題 44 と 68。docs/design-unique-keys.md の「段 1 の続き」) ----
+
+/**
+ * 欠陥を戻すスイッチ。試験だけが入れる (test/setup.ts が FAULT=ddlNamesAsWritten で入れる)。本番のコードは触らない。
+ * namesAsWritten: DDL が名指すものと schema の名前を、SQLite に比べさせず、書いてある綴りのまま表定義から引く (2026-11-18 までの形。
+ * ただし `main.` の名前で落ちはしない)。
+ */
+export const ddlFaults = { namesAsWritten: false };
+
+/** 名前を書いた節。`名前` か `schema.名前` である。schema は、書いてなければ null。shown は、誤りの文に書く形である。 */
+function written(node: Node): { schema: string | null; name: string; shown: string } {
+  if (node?.type === "member_expr") {
+    const schema = ident(node.object);
+    const name = ident(node.property);
+    return { schema, name, shown: `${schema}.${name}` };
+  }
+  const name = ident(node);
+  return { schema: null, name, shown: name };
 }
 
 /**
- * 表、view、index は SQLite では 1 つの名前空間にあり、大文字と小文字を区別しない。
- * ここで断らないと、シャードの文は通るのに、Worker の SQLite で履歴を再生する文が失敗する。履歴は書き換えられないので、
- * 以後、行を Worker に集める文がすべて失敗する。
+ * DDL が名指すもの (表、view、index) と schema の名前を引く。候補は表定義の、利用者から見えるもの (内部の表は除く) で、比べるのは
+ * scratch の SQLite である (src/sql/resolve.ts の findObject)。表と view と index は 1 つの名前空間にある。引いたものは、定義の綴りで
+ * 使う (シャードへ送る文、記録する表と index の名前、捕捉の trigger の名前)。書いてある綴りのまま使うと、表定義の鍵を外す。
+ * 前は、名指すものを書いてある綴りのまま引き、作る名前の衝突だけを JS の toLowerCase で比べていた (`té` と `tÉ` も衝突にした)。
+ * scratch のない呼び出し (構文木の読み。試験だけが使う。本番の呼び出しは、Worker も Meta も scratch を渡す) は、書いてある綴りのまま引く。
  */
-function assertFree(schema: SchemaView, name: string): void {
-  const hit = (keys: string[]) => keys.some((k) => k.toLowerCase() === name.toLowerCase());
-  if (hit(Object.keys(schema.tables))) throw new SqlError(`there is already a table named ${name}`);
-  if (hit(Object.keys(schema.views))) throw new SqlError(`there is already a view named ${name}`);
-  if (hit(Object.keys(schema.indexes))) throw new SqlError(`there is already an index named ${name}`);
+class Names {
+  private objects: SchemaObject[];
+  private asWritten: boolean;
+  constructor(schema: SchemaView, private scratch?: DdlScratch) {
+    this.objects = [
+      ...Object.keys(schema.tables).filter((n) => !isInternalName(n)).map((name) => ({ kind: "table" as const, name })),
+      ...Object.keys(schema.views).map((name) => ({ kind: "view" as const, name })),
+      ...Object.keys(schema.indexes).map((name) => ({ kind: "index" as const, name })),
+    ];
+    this.asWritten = !scratch || ddlFaults.namesAsWritten;
+  }
+
+  /** 名前が名指すもの。 */
+  find(name: string): SchemaObject | null {
+    if (this.asWritten) return this.objects.find((o) => o.name === name) ?? null;
+    return findObject(this.scratch!, this.objects, name);
+  }
+
+  /**
+   * schema の名前。書いてないか main なら main、temp なら temp、ほかの名前なら other である。D∞ は TEMP の表と view を作らせないので、
+   * temp にあるものはない。
+   */
+  schemaOf(schema: string | null): "main" | "temp" | "other" {
+    if (schema === null) return "main";
+    const same = (x: string) => (this.asWritten ? schema === x : sameName(this.scratch!, schema, x));
+    return same("main") ? "main" : same("temp") ? "temp" : "other";
+  }
+
+  /** 既にあるものを名指す名前 (DROP、ALTER TABLE)。main の外を名指す名前は、何も名指さない (SQLite と同じく、ないものとして断る)。 */
+  existing(node: Node): { hit: SchemaObject | null; shown: string } {
+    const w = written(node);
+    return { hit: this.schemaOf(w.schema) === "main" ? this.find(w.name) : null, shown: w.shown };
+  }
+
+  /**
+   * 作るものの名前 (CREATE TABLE、CREATE INDEX、CREATE VIEW)。schema が main でも temp でもなければ、SQLite と同じく unknown database で
+   * 断る。temp の扱いは呼ぶ側が決める。
+   */
+  created(node: Node, what: string): { name: string; schema: string | null; temp: boolean } {
+    const w = written(node);
+    const where = this.schemaOf(w.schema);
+    if (where === "other") throw new SqlError(`unknown database ${w.schema}`);
+    return { name: where === "temp" ? w.name : userName(w.name, what), schema: w.schema, temp: where === "temp" };
+  }
+
+  /**
+   * 作る表か view の名前が、もうあるものとぶつかるか。表か view にぶつかれば、IF NOT EXISTS なら false (何もしない) を返し、なければ
+   * 断る。index の名前にぶつかるのは、SQLite と同じく、IF NOT EXISTS でも誤りである。
+   */
+  free(name: string, ifNotExists: boolean): boolean {
+    const hit = this.find(name);
+    if (!hit) {
+      this.assertNoTwin(name);
+      return true;
+    }
+    if (hit.kind === "index") throw new SqlError(`there is already an index named ${name}`);
+    if (ifNotExists) return false;
+    throw new SqlError(`${hit.kind} ${name} already exists`);
+  }
+
+  /**
+   * 新しい名前 (作るもの、RENAME TO の名前) が、もうあるものの名前と、ASCII でない文字の大文字と小文字だけが違うなら、形で断る
+   * (`tÉ` があるときの `Té`)。SQLite では別の名前だが、D∞ のほかの層は名前を JS の toLowerCase で畳んで引く (プランナの findTable、
+   * カタログの epoch と fence の鍵 objectKey)。2 つを作らせると、行を別の表に読み書きし、DDL が別の表を止める。断るのは表定義で
+   * 決まり、毎回同じに断る。前は、名前の衝突として `there is already a table named Té` で断っていた。プランナとカタログの鍵が
+   * SQLite の畳み方になれば外す (test/open/dml-name-unicode-case.test.ts)。
+   */
+  assertNoTwin(name: string): void {
+    // ASCII の大文字だけを小文字にする畳み方 (SQLite の畳み方)。これで同じ名前は、SQLite でも同じ名前で、find が引く。
+    const ascii = (s: string) => s.replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+    const twin = this.objects.find((o) => o.name.toLowerCase() === name.toLowerCase() && ascii(o.name) !== ascii(name));
+    if (twin) {
+      unsupported(`the name ${name} differs from the ${twin.kind} ${twin.name} only in the case of letters outside ASCII; SQLite treats them as two names, D∞ does not yet`);
+    }
+  }
 }
 
 const NOOP: ParsedDdl = { sql: [], defs: [], drops: [], user: null, noop: true };
+
+/** 1 回の DDL に、文が 1 つでないときの誤り。 */
+export const ONE_STATEMENT = "a schema change must be exactly one statement";
 
 export function globalIndexTable(ix: Pick<GlobalIndexDef, "name">): { def: TableDef; sql: string } {
   const table = `__gidx_${ix.name}`;
@@ -230,9 +320,10 @@ interface Constraints {
 }
 
 /**
- * 構文木の読み。制約に書いてある綴りのまま、列の名前として取る。scratch を渡さない呼び出し (Worker の確かめ Db.assertReplays と、
- * 試験) が使う。記録する表定義は Meta が PRAGMA の読みで作るので、こちらは記録しない。列を定義と違う大文字と小文字で書いた制約では、
- * PRAGMA の読みと食い違う (未解決の問題 31 の形。列の解決の検査 test/unique-columns.ts の caseVariants が見つける)。
+ * 構文木の読み。制約に書いてある綴りのまま、列の名前として取る。scratch を渡さない呼び出し (試験だけ) が使う。本番の呼び出しは、
+ * Worker の確かめ (Db.assertReplays) も、表定義を記録する Meta も、scratch を渡して PRAGMA の読みを使う (2026-11-18 から)。
+ * 残すのは、PRAGMA の読みと突き合わせる別の読みとしてである (test/unique-columns.ts の compareReadings。段 1 の「ずれ」の 3 を見つけた)。
+ * 列を定義と違う大文字と小文字で書いた制約では、PRAGMA の読みと食い違う (未解決の問題 31 の形。列の解決の検査の caseVariants が見つける)。
  */
 function treeConstraints(items: Node[], cols: ColumnItem[], uniques: UniqueItem[], withoutRowid: boolean): Constraints {
   let pk: string[] = [];
@@ -323,19 +414,16 @@ function pragmaConstraints(scratch: DdlScratch, source: string, name: string, it
   });
 }
 
-function createTable(source: string, stmt: Node, schema: SchemaView, scratch?: DdlScratch): ParsedDdl {
+function createTable(source: string, stmt: Node, names: Names, scratch?: DdlScratch): ParsedDdl {
   assertPlainCreateTable(stmt);
   assertNoConstraintConflictAction(stmt);
   // TEMP の表は接続ごとのもので、シャードにも、Worker の SQLite にも置き場がない。普通の表として作ってしまうと、消えない。
+  // `main.` を付けた名前は、付けない名前と同じである (SQLite と同じ)。
   const kind = stmt.kind?.kindKw?.name;
-  const schemaName = stmt.name?.type === "member_expr" ? ident(stmt.name.object).toLowerCase() : null;
-  if (kind === "TEMP" || kind === "TEMPORARY" || schemaName === "temp") unsupported("TEMP tables");
-  const name = userName(ident(stmt.name), "table");
-  if (schema.tables[name] || schema.views[name]) {
-    if (stmt.ifNotExistsKw) return NOOP;
-    throw new SqlError(`table ${name} already exists`);
-  }
-  assertFree(schema, name);
+  if (kind === "TEMP" || kind === "TEMPORARY") unsupported("TEMP tables");
+  const { name, temp } = names.created(stmt.name, "table");
+  if (temp) unsupported("TEMP tables");
+  if (!names.free(name, !!stmt.ifNotExistsKw)) return NOOP;
   const items: Node[] = stmt.columns.expr.items;
   // 列の定義 (位置の順) と、表の UNIQUE (構文木の順。シャードに送る文から外すときも、同じ順に数える)。
   const cols: ColumnItem[] = [];
@@ -447,20 +535,29 @@ function createTable(source: string, stmt: Node, schema: SchemaView, scratch?: D
   };
 }
 
-function createIndex(source: string, stmt: Node, schema: SchemaView, scratch?: DdlScratch): ParsedDdl {
-  const name = userName(ident(stmt.name), "index");
-  if (schema.indexes[name]) {
+function createIndex(source: string, stmt: Node, schema: SchemaView, names: Names, scratch?: DdlScratch): ParsedDdl {
+  const { name, schema: written, temp } = names.created(stmt.name, "index");
+  // SQLite と同じ順に確かめる。先に表を引き (ON の表には schema を書けない。index の schema の表である)、次に index の名前の衝突を見る。
+  // D∞ には TEMP の表がないので、temp の index の表もない。
+  const on = ident(stmt.table);
+  const target = temp ? null : names.find(on);
+  if (target?.kind === "view") throw new SqlError("views may not be indexed");
+  if (target?.kind !== "table") throw new SqlError(`no such table: ${temp ? written : "main"}.${on}`);
+  const taken = names.find(name);
+  if (taken?.kind === "index") {
     if (stmt.ifNotExistsKw) return NOOP;
     throw new SqlError(`index ${name} already exists`);
   }
-  assertFree(schema, name);
+  if (taken) throw new SqlError(`there is already a table named ${name}`);
+  names.assertNoTwin(name);
   const unique = stmt.indexTypeKw?.name === "UNIQUE";
   const specs: Node[] = stmt.columns.expr.items;
   // 列が名前だけの index か (方向は付いてよい)。照合順序、式、文字列の literal の列は、形で式の index と同じに扱う。
   const plain = specs.every((s) => s.expr.type === "identifier");
   const partial = !!(stmt.clauses ?? []).some((c: Node) => c.type === "where_clause");
-  // 表と列の名前。scratch があれば、文を実行して SQLite が解いた名前 (定義の綴り) を PRAGMA から読む。なければ、書いてある綴りのまま取る。
-  let table = ident(stmt.table);
+  // 表と列の名前。scratch があれば、文を実行して SQLite が解いた名前 (定義の綴り) を PRAGMA から読む。なければ、表は引いた表の名前、
+  // 列は書いてある綴りのまま取る。
+  let table = target.name;
   let cols = plain ? specs.map((s) => ident(s.expr)) : [];
   /** 列ごとの照合順序 (大文字)。なければ、列の定義の照合順序を引く。 */
   let colls: string[] | null = null;
@@ -472,10 +569,9 @@ function createIndex(source: string, stmt: Node, schema: SchemaView, scratch?: D
       colls = r.key.parts.map((p) => p.coll);
     }
   }
-  const found = existingTable(schema, table);
-  if (!found) throw new SqlError(`no such table: main.${table}`);
-  const def = structuredClone(found);
-  table = def.name;
+  // SQLite が index を置いた表は、引いた表である。違えば、表定義の名前と SQLite の名前が食い違っている。
+  if (table !== target.name) throw new Error(`CREATE INDEX ${name}: SQLite put the index on ${table}, but the name resolves to ${target.name}; please report this`);
+  const def = structuredClone(schema.tables[table]!);
   for (const c of cols) if (!def.columns.includes(c) && c !== "rowid") throw new SqlError(`no such column: ${c}`);
   colls ??= cols.map((c) => (def.collation[c] ?? "BINARY").toUpperCase());
   // 一意でない index は、shard key を含まなくても、各シャードの中の index にする。行の置き場所を変えず、書き込みの費用も増やさない。
@@ -517,15 +613,18 @@ function createIndex(source: string, stmt: Node, schema: SchemaView, scratch?: D
   };
 }
 
-function dropTable(source: string, stmt: Node, schema: SchemaView): ParsedDdl {
+function dropTable(source: string, stmt: Node, schema: SchemaView, names: Names): ParsedDdl {
   const out: ParsedDdl = { sql: [], defs: [], drops: [], user: source, dropIndexes: [], mode: "plain", changes: { read: [], write: [], views: [] } };
   for (const t of stmt.tables.items) {
-    const name = ident(t.type === "member_expr" ? t.property : t);
-    const def = existingTable(schema, name);
-    if (!def) {
+    const { hit, shown } = names.existing(t);
+    // view を DROP TABLE で消すのは、IF EXISTS でも誤りである (SQLite と同じ)。index の名前は、表の名前ではない。
+    if (hit?.kind === "view") throw new SqlError(`use DROP VIEW to delete view ${hit.name}`);
+    if (hit?.kind !== "table") {
       if (stmt.ifExistsKw) continue;
-      throw new SqlError(`no such table: ${name}`);
+      throw new SqlError(`no such table: ${shown}`);
     }
+    const name = hit.name;
+    const def = schema.tables[name]!;
     out.sql.push(...dropCaptureDdl(name), `DROP TABLE ${q(name)}`);
     for (const ix of def.globalIndexes) {
       out.sql.push(`DROP TABLE IF EXISTS ${q(ix.table)}`);
@@ -542,13 +641,14 @@ function dropTable(source: string, stmt: Node, schema: SchemaView): ParsedDdl {
   return out.drops.length ? out : NOOP;
 }
 
-function dropIndex(source: string, stmt: Node, schema: SchemaView): ParsedDdl {
-  const name = ident(stmt.indexes.items[0]);
-  const info = schema.indexes[name];
-  if (!info) {
+function dropIndex(source: string, stmt: Node, schema: SchemaView, names: Names): ParsedDdl {
+  const { hit, shown } = names.existing(stmt.indexes.items[0]);
+  if (hit?.kind !== "index") {
     if (stmt.ifExistsKw) return NOOP;
-    throw new SqlError(`no such index: ${name}`);
+    throw new SqlError(`no such index: ${shown}`);
   }
+  const name = hit.name;
+  const info = schema.indexes[name]!;
   if (!info.global) {
     return { sql: [text(stmt)], defs: [], drops: [], user: source, dropIndexes: [name], mode: "plain", changes: { read: [], write: [info.table], views: [] } };
   }
@@ -561,19 +661,27 @@ function dropIndex(source: string, stmt: Node, schema: SchemaView): ParsedDdl {
   };
 }
 
-function alterTable(source: string, stmt: Node, schema: SchemaView): ParsedDdl {
-  const name = ident(stmt.table);
-  const found = existingTable(schema, name);
-  if (!found) throw new SqlError(`no such table: ${name}`);
-  const def = structuredClone(found);
+function alterTable(source: string, stmt: Node, schema: SchemaView, names: Names): ParsedDdl {
   if (stmt.actions.items.length !== 1) throw new SqlError("ALTER TABLE takes one action per statement");
   const action = stmt.actions.items[0];
+  // 形で断る ALTER TABLE は、表があるかどうかより先に断る (同じ文は、いつも同じに断られる)。
+  // 列の名前や数を変える DDL は、未決着の intent と変更ログの行イメージの形を変える。分割と重なる場合も含めて
+  // 確かめきるまで、受け付けない。表を作り直して移す (CREATE、INSERT ... SELECT、DROP、RENAME TO) ことはできる。
+  if (action.type === "alter_action_rename_column") unsupported("ALTER TABLE ... RENAME COLUMN");
+  if (action.type === "alter_action_drop_column") unsupported("ALTER TABLE ... DROP COLUMN");
+  const { hit, shown } = names.existing(stmt.table);
+  if (hit?.kind === "view") throw new SqlError(action.type === "alter_action_add_column" ? "Cannot add a column to a view" : `view ${hit.name} may not be altered`);
+  if (hit?.kind !== "table") throw new SqlError(`no such table: ${shown}`);
+  const name = hit.name;
+  const def = structuredClone(schema.tables[name]!);
   const sql: string[] = dropCaptureDdl(name);
   switch (action.type) {
     case "alter_action_rename": {
       const to = userName(ident(action.newName), "table");
-      if (schema.tables[to]) throw new SqlError(`there is already another table or index with this name: ${to}`);
-      assertFree(schema, to);
+      // 新しい名前が、表、view、index のどれかとぶつかれば断る。自分の名前の大文字と小文字を変えるだけの名前 (`t` から `T`) も、
+      // SQLite と同じく、ぶつかる。
+      if (names.find(to)) throw new SqlError(`there is already another table or index with this name: ${to}`);
+      names.assertNoTwin(to);
       sql.push(`ALTER TABLE ${q(name)} RENAME TO ${q(to)}`);
       def.name = to;
       sql.push(...captureDdl(def));
@@ -603,8 +711,7 @@ function alterTable(source: string, stmt: Node, schema: SchemaView): ParsedDdl {
       return { sql, defs: [def], drops: [], user: source, mode: "trial", changes: { read: [name], write: [], views: [] } };
     }
     case "alter_action_rename_column": {
-      // 列の名前や数を変える DDL は、未決着の intent と変更ログの行イメージの形を変える。分割と重なる場合も含めて
-      // 確かめきるまで、受け付けない。表を作り直して移す (CREATE、INSERT ... SELECT、DROP、RENAME TO) ことはできる。
+      // 上で断る。下は、受け付けるときの形である。
       unsupported("ALTER TABLE ... RENAME COLUMN");
       const from = ident(action.oldName);
       const to = ident(action.newName);
@@ -643,48 +750,53 @@ function alterTable(source: string, stmt: Node, schema: SchemaView): ParsedDdl {
 }
 
 /**
- * DDL の文を解釈する。scratch は、今の表定義を再生した SQLite で、渡せば、CREATE TABLE と CREATE INDEX の主キー、rowid の別名、UNIQUE の
- * 列と照合順序、index の表を、文を scratch で実行して PRAGMA から読む (src/sql/resolve.ts。実行は巻き戻す)。表定義を記録する Meta は、
- * 自分の SQLite を渡す。渡さなければ、構文木から読み、名前は書いてある綴りのまま取る (treeConstraints)。
+ * DDL の文を解釈する。scratch は、今の表定義を再生した SQLite である。渡せば、文が名指す表、view、index を、SQLite の名前の比べ方で
+ * 表定義から引き (Names)、CREATE TABLE と CREATE INDEX の主キー、rowid の別名、UNIQUE の列と照合順序、index の表を、文を scratch で実行
+ * して PRAGMA から読む (src/sql/resolve.ts。実行は巻き戻す)。本番の呼び出しは、どれも渡す。表定義を記録する Meta は自分の SQLite を、
+ * 記録の前に確かめる Worker (Db.assertReplays) は履歴を再生した SQLite を渡す。渡さなければ、構文木から読み、名前は書いてある綴りのまま
+ * 取る (構文木の読み。treeConstraints。試験が、表定義だけを用意して呼ぶ)。
  */
 export function parseDdl(source: string, schema: SchemaView, scratch?: DdlScratch): ParsedDdl {
   const clean = source.trim().replace(/;$/, "");
   // 1 回の DDL は 1 文だけにする。先頭の文しか調べないので、後ろに文が続いていると、調べていない SQL が
   // Meta と全シャードの SQLite でそのまま実行され、履歴にも残る。
   const stmts = parseStatements(clean);
-  if (stmts.length !== 1) throw new SqlError("a schema change must be exactly one statement");
+  if (stmts.length !== 1) throw new SqlError(ONE_STATEMENT);
   const stmt = stmts[0];
+  const names = new Names(schema, scratch);
   switch (stmt.type) {
-    case "create_table_stmt": return createTable(clean, stmt, schema, scratch);
-    case "create_index_stmt": return createIndex(clean, stmt, schema, scratch);
-    case "drop_table_stmt": return dropTable(clean, stmt, schema);
-    case "drop_index_stmt": return dropIndex(clean, stmt, schema);
+    case "create_table_stmt": return createTable(clean, stmt, names, scratch);
+    case "create_index_stmt": return createIndex(clean, stmt, schema, names, scratch);
+    case "drop_table_stmt": return dropTable(clean, stmt, schema, names);
+    case "drop_index_stmt": return dropIndex(clean, stmt, schema, names);
     case "alter_table_stmt":
       assertNoConstraintConflictAction(stmt);
-      return alterTable(clean, stmt, schema);
+      return alterTable(clean, stmt, schema, names);
     // trigger は受け付けない。本体が他の表を読み書きするので、1 シャードでは発火できない。
     case "create_trigger_stmt": return unsupported("CREATE TRIGGER");
     case "drop_trigger_stmt": {
       // trigger は作れないので、消すものもない。
       if (stmt.ifExistsKw) return NOOP;
-      throw new SqlError(`no such trigger: ${ident(stmt.trigger)}`);
+      throw new SqlError(`no such trigger: ${written(stmt.trigger).shown}`);
     }
     case "create_view_stmt": {
-      const name = userName(ident(stmt.name), "view");
-      if (schema.views[name]) {
-        if (stmt.ifNotExistsKw) return NOOP;
-        throw new SqlError(`view ${name} already exists`);
-      }
-      assertFree(schema, name);
+      // TEMP の view も、TEMP の表と同じく置き場がない。普通の view として履歴に入れると、どの接続からも見え、消えない。
+      const kind = stmt.kinds?.[0]?.kindKw?.name;
+      if (kind === "TEMP" || kind === "TEMPORARY") unsupported("TEMP views");
+      const { name, temp } = names.created(stmt.name, "view");
+      if (temp) unsupported("TEMP views");
+      if (!names.free(name, !!stmt.ifNotExistsKw)) return NOOP;
       return { sql: [], defs: [], drops: [], user: clean, views: { [name]: clean }, mode: "plain", changes: { read: [], write: [], views: [name] } };
     }
     case "drop_view_stmt": {
-      const name = ident(stmt.views.items[0]);
-      if (!schema.views[name]) {
+      const { hit, shown } = names.existing(stmt.views.items[0]);
+      // 表を DROP VIEW で消すのは、IF EXISTS でも誤りである (SQLite と同じ)。index の名前は、view の名前ではない。
+      if (hit?.kind === "table") throw new SqlError(`use DROP TABLE to delete table ${hit.name}`);
+      if (hit?.kind !== "view") {
         if (stmt.ifExistsKw) return NOOP;
-        throw new SqlError(`no such view: ${name}`);
+        throw new SqlError(`no such view: ${shown}`);
       }
-      return { sql: [], defs: [], drops: [], user: clean, dropViews: [name], mode: "plain", changes: { read: [], write: [], views: [name] } };
+      return { sql: [], defs: [], drops: [], user: clean, dropViews: [hit.name], mode: "plain", changes: { read: [], write: [], views: [hit.name] } };
     }
     default:
       throw new SqlError(`unsupported statement: ${stmt.type}`);

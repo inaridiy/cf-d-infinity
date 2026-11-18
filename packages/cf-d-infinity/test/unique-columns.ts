@@ -7,8 +7,9 @@
 // - pragma: 段 1 の読み。parseDdl に、今の表定義を再生した SQLite (scratch) を渡し、parseDdl が文をそこで実行して PRAGMA から読む
 //   (src/sql/resolve.ts)。表定義を記録する Meta の読みである。scratch には、比べる側と同じ node:sqlite を、シミュレータの Meta と同じ
 //   Backend (test/sim.ts の SqliteBackend) で包んで渡す。parseDdl の実行は巻き戻すので、比べる側の SQLite の中身は変わらない。
-// - tree: 構文木の読み (scratch を渡さない)。Worker の確かめ (Db.assertReplays) と試験が使う。名前を書いてある綴りのまま取るので、
-//   生成の指定 (caseVariants など) の形で PRAGMA と食い違う。PRAGMA の読みと突き合わせる検査として残す。
+// - tree: 構文木の読み (scratch を渡さない)。試験だけが使う (2026-11-18 から、Worker の確かめ Db.assertReplays も PRAGMA の読みを使う)。
+//   名前を書いてある綴りのまま取るので、生成の指定 (caseVariants など) の形で PRAGMA と食い違う。PRAGMA の読みと突き合わせる検査として
+//   残す。
 //
 // DDL は seed から作る。列の定義の綴り (大文字と小文字、引用の仕方)、表の制約と CREATE INDEX での列の書き方、列と制約の COLLATE、
 // 主キーの書き方、WITHOUT ROWID、部分 index を変える。列を定義と違う大文字と小文字で書く形 (caseVariants) は、問題 31 の形である。

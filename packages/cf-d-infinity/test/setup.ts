@@ -8,6 +8,7 @@ import { afterEach, beforeAll, beforeEach, expect } from "vitest";
 import { Db, routingStats, Txn } from "../src/client/db";
 import { spanFaults } from "../src/client/spans";
 import { imageChecks, imageFaults } from "../src/shard/rows";
+import { ddlFaults } from "../src/sql/ddl";
 import { parseObserver } from "../src/sql/cst";
 import { openScratch } from "../src/sql/scratch";
 import { systemRuntime } from "../src/runtime";
@@ -37,6 +38,7 @@ beforeEach(() => {
   for (const f of injectedFaults()) {
     if (f.side === "span") (spanFaults as Record<string, boolean>)[f.name] = true;
     if (f.side === "image") (imageFaults as Record<string, boolean>)[f.name] = true;
+    if (f.side === "ddl") (ddlFaults as Record<string, boolean>)[f.name.replace(/^ddl(.)/, (_m, c: string) => c.toLowerCase())] = true;
   }
 });
 

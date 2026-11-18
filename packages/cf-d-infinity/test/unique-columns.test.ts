@@ -6,8 +6,8 @@
 //   caseVariants    未解決の問題 31。表の制約と CREATE INDEX の列を、定義と違う大文字と小文字で書く。
 //   tableCase       未解決の問題 44。CREATE INDEX の ON の表の名前を、定義と違う大文字と小文字で書く。
 //   primaryKeyDesc  未解決の問題 45。列の定義の `INTEGER PRIMARY KEY DESC` (SQLite では rowid の別名にならない)。
-// 構文木の読み (tree。scratch を渡さない parseDdl。Worker の確かめ Db.assertReplays が使う) は、名前を書いてある綴りのまま取るので、
-// この 3 つの形で PRAGMA と食い違う。最後の 3 つの試験は、構文木の読みで、指定を入れるとこの検査が食い違いに気付くこと (検査が
+// 構文木の読み (tree。scratch を渡さない parseDdl。試験だけが使う。2026-11-18 から、Worker の確かめ Db.assertReplays も PRAGMA の読みを
+// 使う) は、名前を書いてある綴りのまま取るので、この 3 つの形で PRAGMA と食い違う。最後の 3 つの試験は、構文木の読みで、指定を入れるとこの検査が食い違いに気付くこと (検査が
 // 検査になっていること) を確かめる。指定のない形では、2 つの読みは、断る形も記録する表定義も同じである (compareReadings)。
 //
 //   npx vitest run --project sim test/unique-columns.test.ts

@@ -1,10 +1,9 @@
 // Meta が記録する CREATE INDEX の表と列は、Meta の SQLite (確定した DDL をシャードの形で再生した写し、replayShadow) で文を実行して
 // PRAGMA から読む (UNIQUE の段 1、src/sql/resolve.ts、docs/design-unique-keys.md の「段 1 の結果」)。
 //
-// Worker の確かめ (Db.assertReplays) は、まだ構文木の読みで名前を引くので、`ON T` と `(EMAIL)` の文は Worker で断られ、Meta まで届かない
-// (未解決の問題 44、test/open/create-index-table-case.test.ts)。ここでは Meta だけを動かし、Meta の読みが、シャードの形の写し (シャードを
-// またぐ UNIQUE と外部キーを外した表) の上でも、定義の綴りの表と列を記録することを確かめる。列の解決の検査 (test/unique-columns.ts) は、
-// 利用者の形の表の上で同じ読みを確かめている。
+// ここでは Meta だけを動かし、Meta の読みが、シャードの形の写し (シャードをまたぐ UNIQUE と外部キーを外した表) の上でも、定義の綴りの
+// 表と列を記録することを確かめる。列の解決の検査 (test/unique-columns.ts) は、利用者の形の表の上で同じ読みを確かめている。
+// Worker の確かめ (Db.assertReplays) も、2026-11-18 から同じ読みを使う (段 1 の続き。test/create-index-table-case.test.ts)。
 import { describe, expect, it } from "vitest";
 import { MetaCore } from "../src/meta";
 import { SqliteBackend, VirtualRuntime } from "./sim";
