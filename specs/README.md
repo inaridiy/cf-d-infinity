@@ -2320,6 +2320,221 @@ witness は 5 つで、どれも到達した。
 - 2 回以上の移動、範囲が前の持ち主へ戻る形 (受け持った期間は M23g)。
 - 取り消された DDL、2 つ以上の DDL。
 
+### M23k `m23k_rehome_writes.qnt` — 取引が溜めた書き込みと savepoint を、範囲の移動をまたいで、いまの持ち主へ送る (未解決の問題 37 の続き。Worker 側の残り)
+
+2026-11-17 に書いた。
+実装より先に書いたモデルである。
+設計は [docs/design-refresh-across-move.md](../docs/design-refresh-across-move.md) の「Worker 側の残り (2026-11-17)」の 1 にある。
+
+取引の書き込みは、COMMIT まで Worker に溜まり、溜める鍵は、文を答えたシャードである (`Txn.buffer(shard, change)`)。
+不変条件 A の実装は、読んだ範囲を、確かめと確定に送るときに、いまの持ち主へ分け直すが、溜めた書き込みは分け直さない。
+取引の範囲表を取り替えるとき (`Txn.follow`) に、書いた行が動いていれば、競合で断る (`Txn.assertInPlace`)。
+そのため、書いた行が分割で動くと、誰も書いていなくても、取引は失敗する (未解決の問題 57、`test/open/rebuild-across-split.test.ts`)。
+baton で組み立て直した取引 (`Txn.load`) は、follow を通らずに、いまの範囲表を持つので、断らずに、新しい持ち主へ送る文の overlay から、自分の書き込みを落とす (未解決の問題 49)。
+M23 と M23b の書く取引は、書き込みを 1 つの行で確かめただけで、溜める鍵も savepoint も持たない。
+
+決めた規則は、条件 3 つの積である。
+
+| 条件 (定数) | 決定 | 外したインスタンス | 破れる不変条件 |
+|---|---|---|---|
+| `KEYS` = 1 | 溜めた書き込みは、行ごとに 1 つだけ持ち、鍵にシャードを入れない。宛先は、使うたびに、その使いのスナップショットで引く (文の overlay は文の試みの、確定の参加者は確定の試みのスナップショット)。savepoint の写しと baton の書き出しも、行ごとの集まりを写す | `m23k_red_today` (0。いまのコード)、`m23k_red_today_late` (0)、`m23k_red_today_baton` (0)、`m23k_red_commit_only` (2。確定のときだけ分け直す)、`m23k_red_at_follow` (3。取り替えるときに分け直す) | `failsOnlyOnConflict` (0)、`ownWritesSeen` (0 の 2 つ、2、3)、`writeOnce` (2、3。HEAVY) |
+| `KEEP_SINCE` | 分け直した書き込みの確かめの下限 (`since`。楽観では T) は変えない | `m23k_red_since` (分け直した時刻から確かめる) | `serializable` |
+| `OWN_ABORTED` | 範囲の移動で断られた確定のやり直しの prepare は、同じ取引の、中止と決まった前の試みの intent を、競合に数えない (M24d と同じ規則) | `m23k_red_own_intent` | `failsOnlyOnConflict` |
+
+シャードは、約束のとおりに答えるものとして置いた (M23、M23b、M23c が確かめる)。
+持ち主は、時刻 T の読みに、移動をまたいでも T の値で答え、確定の検証の窓が移動をまたげば、前の持ち主の記録も合わせて確かめる。
+`OLD_SHARD` は、いまのシャードで、受け持ち始めた時刻より前の T の読みと、下限の確かめを断る。
+
+舞台は、シャード A と B、行 1 と 2 (最初は両方 A か、1 が A で 2 が B) である。
+行は 1 つずつ、もう一方のシャードへ動く (移動は 1 手。時計を 1 つ進める。移動は 2 回まで)。
+別の接続の autocommit の書き込みが、intent のない行を 1 増やして確定する (1 回)。
+取引は楽観の取引 1 件で、T は始めの時刻である。
+文は「行 r を 1 増やす」で、r の持ち主に、自分の書き込みを overlay に付けて読み、答えに 1 を足した値を溜める (文は 2 つまで)。
+`SAVEPOINT` と `ROLLBACK TO` を 1 回ずつ、baton の組み立て直し (`reload`) を 1 回使える。
+取引の範囲表は、文が `NotOwner` で断られたとき、ほかの道 (`swapOther`: T を進める確かめが通った、計画の途中の読みが断られた、並んだ別の文が取り替えた) で、確定が断られたときに取り替わる。
+確定は、参加者ごとの prepare と、anchor の決着 (`decide`) と、後から届く abort (`clear`) に分けた。
+中止した試みの intent は、行と一緒に、範囲の移動で運ばれる。
+
+| 不変条件 | 意味 |
+|---|---|
+| `ownWritesSeen` | 文の答えは、T の値に、取引のいまの書き込みを重ねたものである (SQLite で、同じ接続の書き込みが見えること) |
+| `writeOnce` | 確定したとき、取引が書いた行のどれにも、取引の書き込みがちょうど 1 つあり、その値は、T の値に取引の増分を足したものである。巻き戻した書き込みは確定しない |
+| `serializable` | 確定した取引の書いた行は、T より後に別の接続に書かれていない (失われた更新がない) |
+| `failsOnlyOnConflict` | 取引が失敗するのは、別の接続が、取引の書いた行を T より後に書いたときだけである (分割だけでは失敗しない) |
+| `boundedRetries` | 確定をやり直す回数は、移動の数以下である |
+| `rehomeSafe` | 上の 5 つの論理積。`rehomeSafeOld` は、`failsOnlyOnConflict` を除いたもので、いまのシャードの下で確かめる |
+
+時相の性質 `txnEnds` は、COMMIT を送った取引が、いつか確定するか失敗することである (Worker の手とシャードの手に弱い公平性)。
+
+2026-11-17 に、TLC (heap 2.5 GB、3 workers) で流した。ほかの作業が並んで動き、load average が 9 前後の計算機で測った。
+
+| 種類 | インスタンス | 性質 | 到達状態数 (distinct) | 確かめること |
+|---|---|---|---|---|
+| green | `m23k_green` | `rehomeSafe` | 435,224 | 決めた規則。置き場所 2 通り、移動 2 回、別の接続の書き込み 1 回、文 2 つ、savepoint、baton |
+| green | `m23k_today_shard` | `rehomeSafeOld` | 298,522 | 決めた規則と、いまのシャード。答えは誤らない |
+| red | `m23k_today_shard` | `failsOnlyOnConflict` | 7,220 で反例 | 同上。移動より前に書いた行の確定を、新しい持ち主が `read too old` で断る |
+| red | `m23k_red_today` | `failsOnlyOnConflict` | 7,844 で反例 | いまのコード。行 1 を書いた後に B へ動き、次の文が `NotOwner` で断られ、取り替えるところが競合で断る (問題 57) |
+| red | `m23k_red_today_late` | `ownWritesSeen` | 9,374 で反例 | いまのコード。行 1 の文の応答を待つ間に、行 1 が動いて範囲表が取り替わる。応答の書き込みは A の鍵で溜まり、B への次の文の overlay にない |
+| red | `m23k_red_today_baton` | `ownWritesSeen` | 6,816 で反例 | いまのコード。行 1 を書いた後に動き、baton で組み立て直した取引の文が、B で自分の書き込みを見ない (問題 49) |
+| red | `m23k_red_commit_only` | `ownWritesSeen` | 32,996 で反例 | 確定のときだけ分け直す。取り替えた後の B への文の overlay が、A に溜めた書き込みを落とす |
+| red | `m23k_red_at_follow` | `ownWritesSeen` | 43,541 で反例 | 取り替えるときに分け直す。遅れた応答、savepoint の写し、baton の 3 つの道が、溜めたシャードの鍵を残す (run が 3 本) |
+| red | `m23k_red_since` | `serializable` | 74,071 で反例 | 分け直した書き込みを、分け直した時刻から確かめる。T より後、移動より前に A で書かれた行 1 を、B での確定が上書きする |
+| red | `m23k_red_own_intent` | `failsOnlyOnConflict` | 6,520 で反例 | 行 1 が A、行 2 が B。A が ok と答えた後、行 2 が A へ動き、B が `NotOwner` で断る。やり直しの prepare が、A に残った行 1 の自分の intent で断る |
+| live | `m23k_green` | `txnEnds` | 435,224 | COMMIT を送った取引は終わる |
+
+witness は 6 つで、どれも `m23k_green` で到達した。
+
+| witness | 内容 | 到達状態数 |
+|---|---|---|
+| `witnessTwoFates` | 動いた行と動かない行を書き、2 つのシャードで確定する | 224,304 |
+| `witnessLateCommit` | 範囲表が替わった後に届いた応答の書き込みで、確定する | 46,863 |
+| `witnessRollbackAcross` | `ROLLBACK TO` で戻した書き込みの行が動いていて、確定する | 105,247 |
+| `witnessOwnCleared` | 範囲の移動で断られた確定を、前の試みの intent を消してやり直し、確定する | 357,620 |
+| `witnessReload` | baton の組み立て直しの後で、動いた行の書き込みで確定する | 38,270 |
+| `witnessConflictAcross` | 前の持ち主での、T より後、移動より前の別の接続の書き込みを、新しい持ち主の検証が見つけ、取引は競合で失敗する | 33,988 |
+
+`check.sh` の M23k の節 (HEAVY なし) は 26 件 (TLC 17 と `run` の試験 9 モジュール) で、239 秒かかった。
+HEAVY=1 のときだけ流すもの: `m23k_red_today` の `rehomeSafeOld` (緑、86,320。いまのコードは、文を並べず baton も使わなければ、答えを誤らない)、`m23k_red_commit_only` と `m23k_red_at_follow` の `writeOnce` (赤、128,162 と 324,557)、witness の `witnessRehomedCommit` (42,186) と `witnessCarried` (393,352。前の試みの intent が、範囲の移動で運ばれた後で、確定する)。
+決定的な run は、`m23k_green` に 2 本 (問題 57 の形と、遅れた応答)、`m23k_green_one` に 1 本 (やり直しが自分の intent を消す)、`m23k_red_at_follow` に 3 本、ほかの赤に 1 本ずつある。
+
+わかったこと。
+
+- 溜めた書き込みの宛先は、どこか 1 か所で分け直せば足りる、というものではない。使う場所が 5 つある (次の文の overlay、確定の参加者、savepoint への巻き戻し、範囲表が替わった後に届いた応答、baton の組み立て直し)。確定のときだけ分け直すと overlay で、取り替えるときに分け直すと残りの 3 つで、自分の書き込みが落ちる。行ごとに持てば、分け直す手そのものがなくなる。
+- 確定の参加者の 1 つが範囲の移動で断った試みは、ok と答えた参加者に intent を残す (abort は後から届く)。やり直しは中身が違うので別の 2PC の ID になり、いまの `validate` は、それを別の取引の intent として断る。いまのコードでも、読んだ範囲だけが動いた確定のやり直しで起き得る (決まった順の再現はない)。
+- いまのシャードの下でも、規則は答えを誤らない。移動より前に書いた行の確定は、新しい持ち主が断るので、問題 57 の再現は、不変条件 B と D の後で通る。
+- いまのコードは、範囲表が替わった後に届いた応答の書き込みも、溜めたシャードの鍵で持つ。実装でこれが起きるのは、1 つの取引の文を並べたときで、1 つずつ実行すれば (設計の文書の「Worker 側の残り」の 5)、その道はなくなる。
+
+モデルにないもの。
+
+- 悲観の取引と行ロック。書き込みの下限は F になり、同じ規則で確かめる。ロックを運ぶこと (M23e) と、やり直しの間ロックを守ること (M24d の `KEEP_LOCKS`) は、それぞれのモデルが扱う。
+- 1 つの文の、複数の要求 (M23f)。文の要求は 1 つである。
+- 読んだだけの範囲。書いた行の確かめが、その行の読みを兼ねる。読んだ範囲の分け直しは、M23f と M23i が扱う。
+- 3 つ以上のシャード、行 3 つ以上、取引 2 件、RPC の喪失と再送。
+
+### M23l `m23l_swap_on_pass.qnt` — T を進める確かめが断られたとき、取引の範囲表を取り替えるのは、分け直した確かめが通ったときだけ (未解決の問題 37 の続き。Worker 側の残り)
+
+2026-11-17 に書いた。
+不変条件 A の実装の形を確かめるモデルである。
+設計は [docs/design-refresh-across-move.md](../docs/design-refresh-across-move.md) の「確かめが通らないときは、範囲表を取り替えない」と、「Worker 側の残り (2026-11-17)」の 2 にある。
+
+M23f の `advRefused` は、T を進める確かめが `NotOwner` で断られたところで、取引の範囲表を取り替える。
+実装 (`Txn.refreshTo`) は、取り直した範囲表で分け直した確かめが通ったときだけ取り替え、通らなければ、前の範囲表のまま、古い T で読み続ける。
+断られたところで取り替える形を先に入れて数えたところ、生成器 1 で `read too old` で断られる文が増えたからである。
+M23f のインスタンスは、この形を覆わない (`m23f_green_plan` も、`advRefused` で取り替える)。
+既にあるモデルのファイルは変えないので、M23f の本体を写して、定数を 2 つ足した。
+
+| 定数 | 意味 |
+|---|---|
+| `SWAP_AT` | 取引の範囲表を取り替える時期。0 は確かめが断られたとき (M23f)、1 は分け直した確かめが通ったときだけ (実装)、2 は確かめでは取り替えない |
+| `OLD_SHARD` | いまのシャード。新しい持ち主は、区間を受け持ち始めた時刻より前の T の読みと確かめを `read too old` で断る。移動は時計を 1 つ進め、文は失敗し得る。false は M23f と同じ、約束どおりに答えるシャード |
+
+`SWAP_AT` = 0 かつ `OLD_SHARD` = false で、足した ghost の欄 (`failedSwap`、`sentAfterFail`、`sawNotOwner`) を止めた写しは、`m23f_green` と同じ 934,584 状態になる (2026-11-17 に流して確かめた)。
+
+不変条件は、M23f の `stmtSafe` に、`failsOnlyWhenRefused` を足した `swapSafe` である。
+`failsOnlyWhenRefused` は、文が `read too old` で失敗するのは、その取引の要求が、前の範囲表の claim を `NotOwner` で断られたことがあるとき (同じ取引の別の読みの取り直しを含む) だけである、という性質である。
+いまのシャードの下で、取り替える時期の 2 つの形を比べるためのもので、置き場所に依らないことではない。
+置き場所に依らないことは、約束どおりのシャードの下の `stmtSafe` と、時相の性質 `stmtEnds` が言う。
+
+2026-11-17 に、TLC (heap 2.5 GB、3 workers) で流した。load average は 9 前後だった。
+
+| 種類 | インスタンス | 性質 | 到達状態数 (distinct) | 確かめること |
+|---|---|---|---|---|
+| green | `m23l_green` | `swapSafe` | 985,780 | 実装の形。約束どおりのシャード。M23f と同じ場面 (移動 1 回、書き込み 2 回、予算の超過 1 回、別の読みの取り直し) |
+| green | `m23l_today` | `swapSafe` | 1,967,606 | 同じ形と、いまのシャード |
+| red | `m23l_red_swap_at_refusal` | `failsOnlyWhenRefused` | 230,053 で反例 | M23f の形と、いまのシャード。A が区間 1 と 2 を答えた後、区間 2 が D へ動く。B の `moved at` の確かめが範囲表を取り直して通らず、取り替えた範囲表で計画し直した文を、D が `read too old` で断る。前の範囲表のままなら、A の答えと B の送り直しで揃った |
+| red | `m23l_red_claim_at_send` | `noRegionTwice` | 51,956 で反例 | M23f の条件を、実装の形で外す。claim を送るときの範囲表で切る |
+| red | `m23l_red_resend_only` | `noRegionTwice` | 49,737 で反例 | 送り直しの前だけ確かめる |
+| red | `m23l_red_keep_answers` | `noRegionTwice` | 52,785 で反例 | 計画し直すとき、答えを残す |
+| live | `m23l_live` | `stmtEnds` | 985,780 | 文はいつか揃う |
+| witness | `m23l_green` | `witnessKeptSnapshot` | 346,973 | 範囲表を取り直した確かめが通らなかった後、計画し直さずに、前のスナップショットの答えで揃う |
+| witness | `m23l_green` | `witnessAdvancedAcrossSwap` | 430,498 | 範囲表を取り直した確かめが通って T が進み、文が揃う |
+| witness | `m23l_green` | `witnessFailedThenRestart` | 524,676 | 通らなかった後、前の claim を `NotOwner` で断られ、計画し直して揃う |
+| witness | `m23l_today` | `witnessTooOld` | 39,730 | いまのシャードでは、文が `read too old` で失敗し得る |
+
+`check.sh` の M23l の節 (HEAVY なし) は 15 件 (TLC 11 と `run` の試験 4 モジュール) で、225 秒かかった。
+HEAVY=1 のときだけ流すもの: `m23l_green_never` の `stmtSafe` (緑、962,006。確かめでは取り替えない形も安全)、`m23l_at_refusal` の `witnessKeptSnapshot` (緑、940,512。M23f の形では届かない)、`m23l_red_swap_at_refusal` の `stmtSafe` (緑、1,935,818。M23f の形といまのシャードでも、答えは誤らない)、`m23l_red_claim_at_send` の `noRegionDropped` (赤、17,154)、witness の `m23l_today` の `witnessKeptSnapshot` (604,908) と `m23l_green` の `witnessNotAdvanced` (210,943)、移動 2 回の `m23l_green2` の `swapSafe` (流していない)。
+決定的な run は、`m23l_green` に 2 本、`m23l_today` と `m23l_red_swap_at_refusal` に 1 本ずつ、`m23l_red_claim_at_send` に 2 本ある。
+
+わかったこと。
+
+- 実装の形は、M23f の不変条件と活性を破らない。約束どおりのシャードの下では、確かめで取り替えるかどうかは、往復の数だけを変える。
+- いまのシャードの下では、M23f の形は、前のスナップショットで揃う文まで、計画し直して `read too old` にする。実装の形の文が失敗するのは、前の claim を `NotOwner` で断られた (前のスナップショットでは揃わない) ときだけである。それでも、移動より前の T の読みは分割だけで失敗し、不変条件 B と D がそれを閉じる。
+- 通らなかった確かめの後に、前のスナップショットのまま揃う道 (`witnessKeptSnapshot`) は、実装の形にだけある。
+
+モデルにないもの: M23f と同じ (シャードの中の動き、書く取引、3 回以上の移動)。溜めた書き込みは M23k が扱う。
+
+### M23m `m23m_retry_deadline.qnt` — 範囲の移動で断られた文のやり直しを、回数ではなく、5 秒の期限で抑える (未解決の問題 37 の続き。Worker 側の残り)
+
+2026-11-17 に書いた。
+実装より先に書いたモデルである。
+設計は [docs/design-refresh-across-move.md](../docs/design-refresh-across-move.md) の「Worker 側の残り (2026-11-17)」の 3 にある。
+
+取引の文は、範囲の移動で断られると、範囲表を取り直して計画し直す。
+断られてよい回数は `REROUTES` (3 回) で、送る前の確かめで試みを捨てた回数は `REPLANS` (8 回) で数え、超えた断りは利用者に返る。
+受け取り中の範囲に掛かる取引の文は、`migrating` で断られ、やり直さない。
+どれも、文の成否が、文の間に起きた移動の数で決まる (`test/open/whole-table-read-refused-by-four-moves.test.ts`)。
+
+| 条件 (定数) | 決定 | 外したインスタンス | 破れる性質 |
+|---|---|---|---|
+| `POLICY` = 1 | やり直しを、文を始めてからの 5 秒 (busy_timeout と同じ) の期限で抑え、期限で SQLITE_BUSY にする。期限は文の全体に掛かる (応答を待つ間、受け取り中の子に待たされる間も) | `m23m_red_count` (0。いまの回数)、`m23m_red_count_migrating` (0。`migrating` ですぐに失敗する)、`m23m_red_unbounded` (2。抑えない) | `noRouteFailure` (0)、`stmtEnds` (2) |
+| `PROGRESS` | すぐにやり直すのは、断りが、より新しい範囲表を運ぶときだけ。新しい範囲表のない断りでは、待ってから尋ね直す | `m23m_red_spin` | `stmtEnds` (時刻が進まない) |
+| `WAIT_CHILD` | 受け取り中の子は、届くまで待たせる (不変条件 B の規則)。false は、いまの全表の span の `migrating` | 緑の `m23m_green_migrating` (false でも、Worker の規則で失敗しない) | なし |
+
+時刻は刻みで、期限は 2 刻み (M24 と同じ)。内部の手 (Worker の送信と断りの扱い、子の受け取りの終わり) は刻みより先に起きる。
+範囲の移動は、移動を始める手 (Meta が新しい持ち主を記録し、前の持ち主が断り始める) と、子が受け取り終える手に分けた。
+次の移動は、子が受け取り終えるまで始まらない。
+場面の定数は 4 つである。1 刻みに始まる移動の数の上限 (`MOVE_RATE`、`K`)、網が要求の配達を刻みをまたいで遅らせるか (`DELAY`)、子の受け取りが刻みをまたぐか (`PULL_TICKS`)。
+移動の数そのものに上限はない。時刻が上限に着いた後も、刻みは、時計を進めずに、その刻みの移動の数を戻すので、移動は限りなく続き得る。
+
+| 不変条件 | 意味 |
+|---|---|
+| `noRouteFailure` | 文は、範囲の移動のために、`not owner` でも `migrating` でも失敗しない |
+| `busyOnlyAtDeadline` | 文が SQLITE_BUSY になるのは、期限が来た後だけである |
+| `busyNeedsMove` | 文が SQLITE_BUSY になるのは、文の間に範囲が動いたか、網が要求を刻みをまたいで遅らせたときだけである |
+| `neverBusy` | 文は SQLITE_BUSY にならない |
+| `retrySafe` | 上の 3 つの論理積。`retrySafeFast` は、それに `neverBusy` を足したもの |
+
+時相の性質 `stmtEnds` は、文がいつか答えるか失敗することである (Worker の手、配達、子の受け取りの終わり、刻みに弱い公平性。移動には置かない)。
+
+2026-11-17 に、TLC (heap 2.5 GB、3 workers) で流した。
+
+| 種類 | インスタンス | 性質 | 到達状態数 (distinct) | 確かめること |
+|---|---|---|---|---|
+| green | `m23m_green` | `retrySafeFast` | 582 | 決めた規則。移動は 1 刻みに 4 回まで、要求は送った刻みのうちに届き、受け取りも刻みのうちに終わる。文は、移動では失敗せず、SQLITE_BUSY にもならない |
+| green | `m23m_green_slow` | `retrySafe` | 75 | 受け取りが刻みをまたぐ。子は届くまで待たせる |
+| green | `m23m_green_migrating` | `retrySafe` | 142 | 受け取りが刻みをまたぎ、子は `migrating` で断る。Worker は待ってから尋ね直す |
+| green | `m23m_green_delay` | `retrySafe` | 472 | 網が要求を刻みをまたいで遅らせる。移動は 1 刻みに 1 回まで |
+| red | `m23m_red_count` | `noRouteFailure` | 586 で反例 | いまの `REROUTES`。同じ刻みの 4 回の移動が、文の要求を追い越し、4 回目の断りで `not owner` |
+| red | `m23m_red_count_migrating` | `noRouteFailure` | 28 で反例 | いまの取引の文。受け取り中の子の `migrating` で、すぐに失敗する |
+| live | `m23m_green` | `stmtEnds` | 582 | |
+| live | `m23m_green_delay` | `stmtEnds` | 472 | |
+| live | `m23m_green_migrating` | `stmtEnds` | 142 | |
+| live red | `m23m_red_unbounded` | `stmtEnds` | 1,126 で反例 | 抑えない。網が要求を遅らせ、移動がそれを追い越し続けると、文は終わらない |
+| live red | `m23m_red_spin` | `stmtEnds` | 32 で反例 | 新しい範囲表のない断りで、待たずに尋ね直す。受け取りが刻みをまたぐと、同じ刻みの中で断られ続け、時刻が進まない |
+| live red | `m23m_red_zeno` | `stmtEnds` | 229 で反例 | 1 刻みに始まる移動の数に上限がない。時間で抑えても、時刻が進まない |
+| live red | `m23m_zeno_count` | `stmtEnds` | 301 で反例 | 同じ形を、回数で抑えても終わらない。受け取り中の子に待たされた要求は、断りに数えないので、範囲が 2 つのシャードを行き来し続けると、待たされては尋ね直されるのが続く |
+| witness | `m23m_green` | `witnessDoneAfterMoves` | 481 | 再現の形。同じ刻みの移動に 3 回以上断られた後で、答える |
+| witness | `m23m_green_slow` | `witnessDoneAfterWait` | 30 | 受け取り中の子に待たされた後で、次の刻みに答える |
+| witness | `m23m_green_delay` | `witnessBusy` | 89 | 移動が、遅れた要求を追い越し続け、期限に SQLITE_BUSY になる |
+| witness | `m23m_green_slow` | `witnessBusy` | 49 | 受け取りが刻みをまたぎ、移動が続くと、網が遅れなくても、期限に SQLITE_BUSY になる |
+
+`check.sh` の M23m の節は 20 件 (TLC 17 と `run` の試験 3 モジュール) で、94 秒かかった。どれも数百状態で、1 回の起動の 5 秒ほどで終わる。
+決定的な run は、`m23m_green` (同じ刻みの 4 回の移動の後に答える)、`m23m_green_delay` (期限の SQLITE_BUSY)、`m23m_red_count` (4 回目の断りの `not owner`) に 1 本ずつある。
+
+わかったこと。
+
+- 期限で抑えれば、移動が速くても、文は移動では失敗しない。要求が、同じ範囲の次の移動より先に届き、受け取りが刻みのうちに終わるなら、SQLITE_BUSY にもならず、1 つのシャードと同じ結果になる (`m23m_green`)。いまの回数の上限は、同じ形で、4 回の移動を失敗に変える (`m23m_red_count`)。
+- 受け取りが 2.5 秒を超えるか、網が要求を同じだけ遅らせ、そのうえ範囲が動き続ければ、期限に SQLITE_BUSY になる。期限より前には失敗せず、移動も網の遅れもなければ起きない。1 つのシャードでは起きないので、規則 4 の資源の限りとして書く。
+- 回数の上限は、活性のためにも要らない。文が終わるのは、期限が来るからで、期限が来るのは、移動に時間が掛かるからである。移動がいくらでも速いと、時間の期限も、回数の上限も、文を終わらせない (`m23m_red_zeno`、`m23m_zeno_count`)。
+- 新しい範囲表のない断りで、待たずに尋ね直すと、受け取りが終わるまでの間、Worker が刻みを止める (モデルでは、時刻が進まない。実際には、RPC を無駄に回す)。
+
+モデルにないもの。
+
+- 文が読む範囲は 1 つで、シャードは 2 つである。複数の範囲を読む文は、範囲ごとに同じ形を繰り返す。
+- 文の中身 (claim の分け直しと答えの合わせ方は M23f)。答えは、届いた持ち主が答えたかどうかだけを見る。
+- `Txn.call` の `moved at` (4 回) と stale (20 回) の回数、`LOCK_WAITS`、autocommit の `retries`。`moved at` の回数は、ほかの接続の書き込みと、文が読むシャードの時計に依る。同じ期限にそろえることを勧めるが、確かめていない。
+- 進みの確かめ (範囲表の epoch が真に大きいこと) の誤り。モデルの断りは、新しい範囲表があるかどうかを正しく運ぶ。
+
 ### M24 `m24_table_epochs.qnt` — 表ごとの epoch。DDL が取引を古くするのは、取引が頼る表を変えて確定したときだけ (未解決の問題 53)
 
 2026-11-16 に書いた。
@@ -2663,6 +2878,97 @@ M24c にないもの。
 - 取引 3 件以上、シャード 3 つ以上。
 - `COMMIT` が書き込み禁止に当たる形 (未解決の問題 59)、進める側が止まる形、行で失敗する DDL。`m24_retry` と同じ。
 - fence に入れる表の選び方 (内部の表、まだない名前)。モデルの表は X の 1 つである。
+
+### M24d `m24d_commit_at_fence.qnt` — 行ロックを再起動で失った取引の COMMIT が、表の書き込み禁止に当たる (未解決の問題 59)
+
+2026-11-17 に書いた。
+実装より先に書いたモデルである。
+設計は [docs/design-refresh-across-move.md](../docs/design-refresh-across-move.md) の「Worker 側の残り (2026-11-17)」の 4 にある。
+[docs/design-catalog-epoch.md](../docs/design-catalog-epoch.md) の「表ごとの epoch」は、X の行のロックを持つ取引の書き込みか COMMIT が書き込み禁止に当たったら、シャードがロックを与え、Worker が DDL を取り消させる、と約束している。
+実装したのは書き込みの文の形だけで、M24 の `m24_retry` と M24c も、書き込みの文だけを持つ。
+
+ロックを持つシャードでは、prepare がロックを待つので、ロックが生きている取引の COMMIT は、書き込み禁止に当たらない。
+当たるのは、ロックを故障で失ったときである。
+取引が x1 (P) と x2 (Q) を書き、P が再起動して、メモリの x1 のロックが消える。
+X の DDL を始めると、P は prepare を適用し、Q は x2 のロックを待つ。
+取引の COMMIT は、P で書き込み禁止に当たる (`test/open/commit-hits-fence-after-lock-loss.test.ts`。いまは、取引が SQLITE_BUSY で失敗する)。
+
+COMMIT を 1 手にすると、要るものが見えない。
+M24d は、COMMIT を、参加者ごとの prepare と、anchor の決着と、後から届く abort に分けた。
+いまの `prepareSync` は、どの出口でも、取引の行ロックを放す。anchor は、中止を記録すると Worker にすぐ答え、参加者の intent を消す abort は後から届く (`decideAbort`)。
+Q が先に prepare を通すと、x2 のロックは放され、P が断り、中止が Q の intent を消す。Q で DDL の prepare を待たせるものがなくなる。
+
+決めた規則は、COMMIT を、X の行ロックを持つ取引の文として、書き込みの文と同じに扱うことで、条件 6 つの積である。DDL の規則は、M24c の決めた設計に固定した。
+
+| 条件 (定数) | 決定 | 外したインスタンス | 破れる不変条件 |
+|---|---|---|---|
+| `HOLD_COMMIT` | COMMIT の書き込みが、開いている試みの書き込み禁止に当たったシャードは、断るときに、その行のロックを取引に与える | `m24d_red_no_hold` | `noReblock` |
+| `VALIDATE_FIRST` | そのシャードは、与える前に、その書き込みを確かめる。取引が書いた後に別の接続が書いた行なら、競合で断り、ロックを与えない | `m24d_red_unvalidated` | `lockProtects` |
+| `WOUND_COMMIT` = 1 | Worker は、COMMIT が書き込み禁止だけで断られたら、Meta に開いている試みを取り消させ (M24c の `ONE_RESTART`)、COMMIT をやり直す | `m24d_red_today` (0。いまのコード)、`m24d_red_wait` (2。禁止が解けるのを待つ) | `holderSurvives` (0)、`asSqlite` (2) |
+| `KEEP_LOCKS` = 1 か 2 | 中止された試みの後も、取引の行は、ロックか intent に守られ続ける。1 は、prepare がロックを放さない (intent と並べて持つ)。2 は、prepare はいまと同じく放し、やり直す中止の abort が、消す intent の行のロックを与え直す | `m24d_red_release` (0。いまの `prepareSync`) | `holderSurvives` |
+| `OWN_ABORTED` | やり直しの prepare は、同じ取引の、中止と決まった前の試みの intent を、競合に数えない (M23k と同じ規則) | `m24d_red_own_intent` | `holderSurvives` |
+| `NEW_ID` | やり直しは、新しい 2PC の ID で行う (ID は中身の指紋で、DDL を取り消させただけでは同じ ID になる) | `m24d_red_same_id` | `holderSurvives` |
+
+持ち主の判断が要る選択肢が 1 つある。
+`WOUND_PREPARED` が true なら、全部のシャードが ok と答えた試みも取り消させ、false なら Meta が断り、COMMIT は失敗する。
+全部のシャードが ok と答えられるのは、取引が、書いたときのロックを全部失っていたときだけである。
+
+時刻、内部の手、刻みは `m24_retry` と同じである (刻みは、内部の手がどれもできないときにだけ進む。期限は 2 刻み、時刻は 0〜4)。
+場面は、表 X、行 x1 と x2 (置き場所は init が 4 通りから選ぶ)、悲観の取引 1 件 (x1 を書き、x2 を書き、COMMIT する)、X の DDL 1 回、別の接続の autocommit の書き込み (取引が書いた行を、ロックも intent もないときに書く) である。
+故障はシャードの再起動で、メモリの行ロックが消え、intent と DDL の列の適用は残る。COMMIT の prepare が飛んでいる間には起こさない。
+
+| 不変条件 | 意味 |
+|---|---|
+| `asSqlite` | `m24_retry` と同じ。ただし、DDL が、取引がロックを持ち続けたはずの間に確定してよいのは、その時、取引が書いたときのロックを全部失っていたときだけである |
+| `holderSurvives` | 取引が失敗するのは、別の接続が取引の書いた行を書いたときか、取引が書いたときのロックを全部失っていて DDL に当たったときだけである。自分の前の試みの intent や、同じ ID の記録では失敗しない |
+| `faultFree` | 再起動のない走りでは、取引は失敗せず、COMMIT は書き込み禁止に当たらない |
+| `holderNotDelayed`、`noReblock`、`checkSawRows` | `m24_retry` と同じ。`noReblock` は、禁止で断ったシャードが、取り消させるまでに再起動して、与えたロックが消えていた取り消しを数えない |
+| `serializable` | 確定した取引の書いた行は、取引が書いた後に別の接続に書かれていない |
+| `lockProtects` | 取引がロックを持つ行は、取引が書いた後に別の接続に書かれていない (M25 と同じ) |
+| `preparedStays` | 全部のシャードが ok と答えた試みを取り消させるのは、書いたときのロックを全部失った取引だけである (`preparedStaysStrict` は M24c のまま、全く取り消さない) |
+| `commitSafe` | 上の論理積 (`preparedStaysStrict` を除く) |
+
+時相の性質 `commitLive` は、始めた DDL が終わり、時刻が上限まで進み、送られた文が答えを得ることである。
+
+2026-11-17 に、TLC (heap 2.5 GB、3 workers) で流した。load average は 9 前後だった。
+
+| 種類 | インスタンス | 性質 | 到達状態数 (distinct) | 確かめること |
+|---|---|---|---|---|
+| green | `m24d_green` | `commitSafe` | 132,560 | 決めた規則 (`KEEP_LOCKS` = 1、`WOUND_PREPARED`)。再起動 1 回、別の接続の書き込み、置き場所 4 通り |
+| green | `m24d_green_regrant` | `commitSafe` | 132,560 | `KEEP_LOCKS` = 2。到達状態の数も、1 と同じである |
+| green | `m24d_green_guarded` | `commitSafe` | 116,428 | `WOUND_PREPARED` = false |
+| green | `m24d_green_no_fault` | `commitSafe` | 8,638 | 再起動なし。COMMIT は書き込み禁止に当たらず、取引は失敗しない |
+| red | `m24d_red_today` | `holderSurvives` | 14,087 で反例 | いまのコード。x1 のロックを失った取引の COMMIT が P の禁止に当たり、競合で失敗する。x2 のロックは持ち続けていた |
+| red | `m24d_red_wait` | `asSqlite` | 43,380 で反例 | 取り消させずに、禁止が解けるのを待つ。DDL は Q で取引のロックを待ち、互いに期限まで待って、DDL が SQLITE_BUSY になる |
+| red | `m24d_red_no_hold` | `noReblock` | 38,727 で反例 | P がロックを与えない。取り消しの後、P がやり直しの prepare を先に適用し、やり直した COMMIT が P でまた当たる |
+| red | `m24d_red_release` | `holderSurvives` | 113,385 で反例 | Q の prepare が x2 のロックを放す。中止が Q の intent を消すと、Q が DDL の prepare を適用し、DDL が確定し、やり直した COMMIT は古い計画として断られる |
+| red | `m24d_red_own_intent` | `holderSurvives` | 44,809 で反例 | やり直しの prepare が、Q に残った前の試みの intent で断る |
+| red | `m24d_red_same_id` | `holderSurvives` | 15,236 で反例 | やり直しが同じ ID を使い、anchor が記録した中止を答える |
+| red | `m24d_red_unvalidated` | `lockProtects` | 7,298 で反例 | x1 のロックが消えた後に別の接続が x1 を書き、P が確かめずに x1 のロックを与える |
+| witness | `m24d_green` | `witnessCommitAtFence` | 119,555 | 問題 59 の形。行が 2 つのシャード。ロックを 1 つ失った取引の COMMIT が、DDL の後の刻みに禁止に当たり、取り消させて確定し、DDL もその後で確定する |
+| witness | `m24d_green` | `witnessBusyThenCommit` | 66,312 | 同じく、取引が期限を過ぎて COMMIT を送る。DDL は期限に SQLITE_BUSY になり、取引はその後で確定する |
+| witness | `m24d_green` | `witnessLostAllWound` | 84,289 | ロックを全部失った取引が、全部のシャードが ok と答えた試みを取り消させて確定する |
+| witness | `m24d_green` | `witnessOwnIntent` | 44,325 | やり直しの prepare が、前の試みの intent を消して通り、確定する |
+| live | `m24d_green` | `commitLive` | 132,560 | |
+
+`check.sh` の M24d の節 (HEAVY なし) は 25 件 (TLC 16 と `run` の試験 9 モジュール) で、207 秒かかった。
+HEAVY=1 のときだけ流すもの: 再起動 2 回の `m24d_green2` の `commitSafe` (緑、599,226)、`m24d_green_guarded` の `preparedStaysStrict` (緑、116,428)、witness の `witnessLostAllRefused` (`m24d_green_guarded`、11,114。ロックを全部失った取引が DDL のために失敗する) と `witnessConflictNoWound` (`m24d_green`、31,066。別の接続がロックの消えた行を書き、COMMIT は禁止のシャードの確かめで競合になり、DDL は取り消されない)。
+決定的な run は、`m24d_green` (問題 59 の再現の順序) と `m24d_green_regrant` に 1 本ずつ、赤に 1 本ずつある。
+
+わかったこと。
+
+- COMMIT が禁止に当たる形を直すには、書き込みの文の規則 (HOLD と WOUND) を COMMIT に広げるだけでは足りない。COMMIT は 2PC なので、中止された試みが、参加者に何を残すかが要る。いまの `prepareSync` はロックを放し、中止は intent を消すので、取り消させる前に DDL が確定する (`m24d_red_release`)。やり直しは、自分の残った intent (`OWN_ABORTED`) と、同じ ID の中止の記録 (`NEW_ID`) に当たる。
+- `KEEP_LOCKS` の 2 つの形は、DDL から見て同じである (到達状態の数も同じ)。DDL の prepare を待たせるのは、ロックと intent のどちらでもよいからである。
+- ロックを与える前の確かめ (`VALIDATE_FIRST`) は、M25 の `EXTEND_ONLY` と同じ理由で要る。COMMIT の行は、取引がもう書いた行で、ロックが消えていた間に別の接続が書いたかもしれない。
+- 故障のない走りでは、COMMIT は書き込み禁止に当たらない (`faultFree`)。置き場所をまたぐ性質は、M24c と同じく、その走りについて言う。故障のある走りでは、取引が失敗し得るのは、ロックを全部失ったときだけで、行が 1 つのシャードにあれば 1 回の再起動で全部を失う。
+- `noReblock` は、最初の形では、禁止で断ったシャードが、取り消させる前にもう一度再起動した走り (再起動 2 回) で破れた。そこでは、与えたロックが消えたので、もう一度当たるのは正しい。数えるのは、与えたロックが残っているうちの取り消しだけにした。
+
+モデルにないもの。
+
+- `KEEP_LOCKS` = 1 は、1 つの行にロックと intent を並べて持つ。行ロックの待ちと wound-wait (M9) が、その形を見ていない。取引は 1 件なので、このモデルも見ない。
+- 取引 2 件、prepare が飛んでいる間の再起動、RPC の喪失と再送。
+- anchor の prepare の順序 (anchor は最後に prepare する)。参加者の prepare は、順に依らない手にした。
+- ロックの寿命 (M25 の lease)。ロックは、再起動のほかでは消えない。
 
 ### M25 `m25_txn_lock_lease.qnt` — 行ロックの寿命を取引のものにする (取引の lease)
 

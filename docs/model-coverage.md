@@ -105,6 +105,27 @@ Categories:
   rows. `m5d_red_late_ack` has no switch: an ack goes through the same entry as a pull, so `rehandFinished` removes both.
   The code of `5808b08` as a whole is all seven switches together; no replay runs that combination.
   M5d replaces M5c's "refuse the late pull" (`m5c_red_rehand`) by "answer finished handing".
+  M23k, M23l, M23m and M24d (2026-11-17) answer the Worker-side questions left after invariant A of the third round of
+  open problem 37; the section "Worker 側の残り (2026-11-17)" of [design-refresh-across-move.md](./design-refresh-across-move.md)
+  names, for each rule, the model instance, the switch that removes it (new names marked there) and the generator that would
+  see it, or the one still missing (generators 9 to 13). `m23l_swap_on_pass.qnt` checks a rule that is already in the code
+  (a refresh adopts the re-fetched routing table only when the rehomed check passes): `m23l_red_claim_at_send`,
+  `m23l_red_resend_only` and `m23l_red_keep_answers` restate M23f's reds in the implemented form and share their switches
+  and replays (rows below), and `m23l_red_swap_at_refusal` is M23f's form under today's shard, a design alternative the code
+  measured and dropped (a D row unless the switch `swapOnRefusedRefresh` is written). `m23k_rehome_writes.qnt` keys buffered
+  writes, savepoint copies and the baton's write set by row and derives the owner at each use; `m23k_red_commit_only`,
+  `m23k_red_at_follow`, `m23k_red_since` and `m23k_red_own_intent` get rows, switches and replays with the implementation,
+  and `m23k_red_today`, `m23k_red_today_late` and `m23k_red_today_baton` are today's code (replays:
+  `test/open/rebuild-across-split.test.ts` and `test/open/baton-own-write-across-split.test.ts`; the late response needs
+  overlapping statements of one transaction and has no replay). `m23m_retry_deadline.qnt` bounds a statement's retries by a
+  5-second deadline instead of `REROUTES` and `REPLANS`; `m23m_red_count` and `m23m_red_count_migrating` are today's code
+  (the first replays as `test/open/whole-table-read-refused-by-four-moves.test.ts`), `m23m_red_spin` gets a row with the
+  switch `retryWithoutProgress`, and the liveness reds `m23m_red_unbounded`, `m23m_red_zeno` and `m23m_zeno_count` show why
+  the deadline is needed and why no count is (D rows). `m24d_commit_at_fence.qnt` is the model the M24 paragraph above
+  waits for (problem 59): its seven reds get rows, switches and replays with the implementation, `m24d_red_today` is today's
+  code and replays as `test/open/commit-hits-fence-after-lock-loss.test.ts`, and `m24d_red_own_intent` shares the switch
+  `ownAbortedIntentConflicts` with `m23k_red_own_intent`. The fifth question, overlapping statements of one transaction, is
+  decided without a model (serialize them in arrival order); its switch would be `overlapStatements`, today's behaviour.
 
 | module | flaw modelled | fault switch | deterministic replay | cat |
 |---|---|---|---|---|
