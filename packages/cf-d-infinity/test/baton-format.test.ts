@@ -42,6 +42,13 @@ describe("the format version of a transaction carried in a baton", () => {
       const db = new Db(c);
       await db.restore({ ...dump, tx: tx(dump.tx) });
       expect(await outcome(db.query("SELECT v FROM t WHERE id = 1"))).toMatch(/^conflict: the transaction in this baton was written by a Worker of another version \(baton format \d+, this Worker reads \d+\); roll back and run the transaction again$/);
+      // 次の要求 (baton の次の往復) でも、同じ誤りで失敗する (この版の空の取引として書き出さない)。
+      const again = new Db(c);
+      await again.restore(db.dump() as { token: number; tx: TxnDump });
+      expect(await outcome(again.query("UPDATE t SET v = v + 10 WHERE id = 1"))).toMatch(/^conflict: the transaction in this baton was written by a Worker of another version/);
+      const third = new Db(c);
+      await third.restore(again.dump() as { token: number; tx: TxnDump });
+      expect(await outcome(third.query("COMMIT"))).toMatch(/^conflict: the transaction in this baton was written by a Worker of another version/);
       expect(await outcome(db.query("COMMIT"))).toMatch(/^conflict: the transaction in this baton was written by a Worker of another version/);
       expect(await outcome(db.query("ROLLBACK"))).toMatch(/^(ok|cannot rollback - no transaction is active)$/);
       expect((await new Db(c).query("SELECT v FROM t WHERE id = 1")).values).toEqual([[1n]]);

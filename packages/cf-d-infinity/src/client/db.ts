@@ -1657,8 +1657,22 @@ export class Txn extends ReadScope {
     return this.lockTables.has(objectKey(table));
   }
 
+  /**
+   * 別の版の Worker が書き出した取引 (BATON_FORMAT。Db.restore)。読まずに、やり直せる競合で失敗させる取引にする。書き出すときは、受け取った
+   * 書き出しをそのまま返す (次の要求でも、同じ誤りで失敗する。この版の空の取引として書き出すと、次の要求で、失敗しない取引に戻り、COMMIT が
+   * 後の文だけを確定する)。ROLLBACK は通る。
+   */
+  static foreign(db: Db, cat: Catalog, d: TxnDump): Txn {
+    const tx = new Txn(db, cat, typeof d.id === "string" ? d.id : "t-unknown");
+    tx.doom(new ConflictError(`the transaction in this baton was written by a Worker of another version (baton format ${String(d.format ?? 1)}, this Worker reads ${BATON_FORMAT}); roll back and run the transaction again`));
+    tx.foreignDump = d;
+    return tx;
+  }
+  private foreignDump: TxnDump | null = null;
+
   /** 接続を跨ぐ取引のために状態を書き出す。Worker は状態を持たないので Hrana の baton に載せる。 */
   dump(): TxnDump {
+    if (this.foreignDump) return this.foreignDump;
     // 行ごとの集まりを写すだけで、範囲表を持たない (M23k)。答えたシャードは、欠陥のスイッチのために載せる。
     const m = (x: Map<string, Buffered>) => [...x].map(([k, b]) => [k, b.c, b.shard] as const);
     return {
@@ -3397,9 +3411,7 @@ export class Db {
     // 別の版の Worker が書き出した取引 (BATON_FORMAT)。古い形は読まない。取引を、やり直せる競合で失敗させる (文と COMMIT は、この誤りで
     // 失敗し、ROLLBACK は通る)。ロックは、その取引の lease の期限で切れる。
     if (d.tx.format !== BATON_FORMAT) {
-      const tx = new Txn(this, cat, typeof d.tx.id === "string" ? d.tx.id : "t-unknown");
-      tx.doom(new ConflictError(`the transaction in this baton was written by a Worker of another version (baton format ${String(d.tx.format ?? 1)}, this Worker reads ${BATON_FORMAT}); roll back and run the transaction again`));
-      this.current = tx;
+      this.current = Txn.foreign(this, cat, d.tx);
       return;
     }
     // この接続の持つ表定義が、取引のものより古い。取り直す。
