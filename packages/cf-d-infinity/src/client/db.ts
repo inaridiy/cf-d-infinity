@@ -1045,7 +1045,16 @@ class ReadScope {
   }
 }
 
+/**
+ * baton が運ぶ取引の書き出し (TxnDump) の形式の版。形を変えたら上げる。版 2 (2026-11-18): 溜めた書き込みを、シャードごとの集まりから、行
+ * ごとの集まりにした (M23k。TxnDump.writes)。版 1 (版の欄がないもの) は、その前の形である。配備をまたいで続く取引の baton が、別の版の
+ * Worker に届くと、書き込みを読み違える。公開の前なので、古い形は読まず、取引を、やり直せる競合で失敗させる (Db.restore)。
+ */
+export const BATON_FORMAT = 2;
+
 export interface TxnDump {
+  /** 形式の版 (BATON_FORMAT)。 */
+  format: number;
   id: string;
   /** 同じ取引の、前の区切り (DDL の前に確定した分) で読んだ範囲。 */
   earlier?: ReadRecord[];
@@ -1653,7 +1662,7 @@ export class Txn extends ReadScope {
     // 行ごとの集まりを写すだけで、範囲表を持たない (M23k)。答えたシャードは、欠陥のスイッチのために載せる。
     const m = (x: Map<string, Buffered>) => [...x].map(([k, b]) => [k, b.c, b.shard] as const);
     return {
-      id: this.id, schema: this.cat.schema, earlier: this.earlier, T: this.T, writes: m(this.writes), spans: [...this.spans],
+      format: BATON_FORMAT, id: this.id, schema: this.cat.schema, earlier: this.earlier, T: this.T, writes: m(this.writes), spans: [...this.spans],
       pessimistic: this.pessimistic, lockReads: this.lockReads, lockOwner: this.lockOwner,
       saves: [...this.saves].map(([k, v]) => [k, { writes: m(v.writes), spans: [...v.spans] }] as const),
       ...(this.views.size > 0 ? { views: [...this.views].map(([k, v]) => [k, [...v]] as [string, string[]]) } : {}),
@@ -3374,6 +3383,14 @@ export class Db {
       return;
     }
     let cat = await this.catalog();
+    // 別の版の Worker が書き出した取引 (BATON_FORMAT)。古い形は読まない。取引を、やり直せる競合で失敗させる (文と COMMIT は、この誤りで
+    // 失敗し、ROLLBACK は通る)。ロックは、その取引の lease の期限で切れる。
+    if (d.tx.format !== BATON_FORMAT) {
+      const tx = new Txn(this, cat, typeof d.tx.id === "string" ? d.tx.id : "t-unknown");
+      tx.doom(new ConflictError(`the transaction in this baton was written by a Worker of another version (baton format ${String(d.tx.format ?? 1)}, this Worker reads ${BATON_FORMAT}); roll back and run the transaction again`));
+      this.current = tx;
+      return;
+    }
     // この接続の持つ表定義が、取引のものより古い。取り直す。
     if (cat.schema < d.tx.schema) {
       this.cached = null;
