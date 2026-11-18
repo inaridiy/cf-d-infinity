@@ -1,5 +1,8 @@
-// 前の持ち主に尋ねている間に、範囲が出て行って戻り、戻る移動の受け取りがまだ終わっていないとき、新しい持ち主は文を断る
-// (`conflict: group not arrived`)。断る理由は移動だけである (計画書の規則 4)。
+// 前の持ち主に尋ねている間に、範囲が出て行って戻り、戻る移動の受け取りがまだ終わっていないとき、新しい持ち主は文を断っていた
+// (`conflict: group not arrived`。未解決の問題 65)。断る理由は移動だけである (計画書の規則 4)。2026-11-18 から、同期区間の入口は、まだ届いて
+// いないグループに当たったら尋ね直させ、呼び出し側は、グループの到着の待ちからやり直す (docs/design-refresh-across-move.md の「期限と入口の
+// 尋ね直し (2026-11-18)」の 6、モデル M23p の ENTER_NA = 1)。欠陥のスイッチ enterRefusesUnarrived は、競合で断る (m23p_enter_today_read)。
+// test/open/ から移した。
 //
 // 見つけたのは生成器 11 (test/history.test.ts の「generator 11」の relentless) の seed 83 と 163 である (seed 1 から 200 のうち。どちらも、
 // この再現を書いた日の Worker の変更の前のコードでも落ちる)。止めた Worker の exec の宛先の範囲を、止めている間に動かすので、取引の文が、
@@ -14,19 +17,20 @@
 // 舞台は test/old-read-replays.test.ts の m23g_red_no_recheck と同じである。初めのシャードは s0 と s1 で、表 t(id, v) に 40 行を入れる。
 // K2 は s0 の行で、s0 の範囲の全体と一緒に s2 へ動き、s0 へ戻り、また s2 へ動く。3 回目の移動の pull を止めて、s2 を受け取り中にしておく。
 import { describe, expect, it } from "vitest";
-import { split } from "../../src/autoscaler";
-import { Db } from "../../src/client/db";
-import { keyString } from "../../src/keys";
-import { ownerOf, type Interval } from "../../src/routing";
-import { SimCluster, type Rpc } from "../sim";
+import { split } from "../src/autoscaler";
+import { Db } from "../src/client/db";
+import { keyString } from "../src/keys";
+import { ownerOf, type Interval } from "../src/routing";
+import type { Faults } from "../src/types";
+import { SimCluster, type Rpc } from "./sim";
 
 const ROWS = 40;
 const ids = Array.from({ length: ROWS }, (_v, i) => i + 1);
 const key = (id: number) => keyString([BigInt(id)]);
 const outcome = (p: Promise<unknown>) => p.then((v) => ({ ok: v }), (e: Error) => ({ err: e.message }));
 
-async function seeded() {
-  const c = new SimCluster({ shards: 2 });
+async function seeded(faults?: Faults) {
+  const c = new SimCluster({ shards: 2, faults });
   const db = new Db(c);
   await db.ddl("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
   await db.query(`INSERT INTO t VALUES ${ids.map((i) => `(${i}, ${i})`).join(", ")}`);
@@ -69,8 +73,8 @@ async function until(c: SimCluster, what: string, cond: () => boolean): Promise<
  * K2 の範囲を s2 へ動かした後、X が文 stmt を出す。s2 は、T が受け持ち始める前なので、s0 に尋ねる。その答えを止めている間に、範囲を s0 へ
  * 戻し、また s2 へ動かし始める (s2 の pull を止める)。答えを放して、文の結果を返す。
  */
-async function scenario(stmt: (x: Awaited<ReturnType<Db["begin"]>>, K2: number) => Promise<unknown>) {
-  const s = await seeded();
+async function scenario(stmt: (x: Awaited<ReturnType<Db["begin"]>>, K2: number) => Promise<unknown>, faults?: Faults) {
+  const s = await seeded(faults);
   const x = await new Db(s.c, { retries: 0 }).begin();
   await x.query("SELECT v FROM t WHERE id = ?", [s.B]);
   await x.query("SELECT v FROM t WHERE id = ?", [s.D]);
@@ -102,5 +106,14 @@ describe("a statement whose ask to the former owner outlasts a move away and a m
   it("a write of the row is applied (nobody else wrote it)", async () => {
     const r = await scenario((x, K2) => x.query("UPDATE t SET v = ? WHERE id = ?", [-7, K2]).then((q) => q.changes));
     expect(r).toEqual({ ok: 1 });
+  });
+  // 入口の尋ね直しを外すと、誰も書いていない行の読みと書き込みが、移動だけで失敗する (m23p_enter_today_read の placementIndependent)。
+  it("put back enterRefusesUnarrived: the read fails with group not arrived (m23p_enter_today_read)", async () => {
+    const r = await scenario((x, K2) => x.query("SELECT v FROM t WHERE id = ?", [K2]).then((q) => q.rows), { enterRefusesUnarrived: true });
+    expect(r).toEqual({ err: expect.stringMatching(/^conflict: group not arrived: /) });
+  });
+  it("put back enterRefusesUnarrived: the write fails with group not arrived", async () => {
+    const r = await scenario((x, K2) => x.query("UPDATE t SET v = ? WHERE id = ?", [-7, K2]).then((q) => q.changes), { enterRefusesUnarrived: true });
+    expect(r).toEqual({ err: expect.stringMatching(/^conflict: group not arrived: /) });
   });
 });

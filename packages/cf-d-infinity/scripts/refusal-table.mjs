@@ -6,7 +6,8 @@
 //   node scripts/refusal-table.mjs /tmp/before.jsonl /tmp/after.jsonl
 //
 // 数えるのは test/setup.ts の REFUSALS の口である。試験ごとに、取引の文 (statement)、確定 (commit)、接続の文 (db statement と db COMMIT) の
-// 結果を、誤りの種類 (ok、conflict、read too old、not owner、migrating、stale schema、other error) ごとに 1 行の JSON で書く。
+// 結果を、誤りの種類 (ok、conflict、read too old、not owner、migrating、stale schema、group not arrived、reasks exhausted、busy (deadline)、
+// other error) ごとに 1 行の JSON で書く。
 // Worker の文の計画し直しと、読んだ範囲の分け直しの数 (src/client/db.ts の routingStats) も入る。
 // ここでは、seed ごとの試験 (名前に「seed 数字」のある試験) だけを、名前から seed を除いた組ごとに足す。引数は、ファイルか、
 // *.jsonl を置いたディレクトリで、いくつでも渡せる (左から順に並べる)。

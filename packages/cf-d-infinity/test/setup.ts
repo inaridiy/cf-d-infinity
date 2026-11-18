@@ -165,6 +165,10 @@ if (process.env.REFUSALS) {
     if (/not owner/.test(m)) return "not owner";
     if (/read too old/.test(m)) return "read too old";
     if (/^(conflict: )?migrating/.test(m)) return "migrating";
+    // 移動だけが起こす断り (docs/design-refresh-across-move.md の「期限と入口の尋ね直し (2026-11-18)」)。利用者に返ってはならない。
+    if (/group not arrived/.test(m)) return "group not arrived";
+    if (/kept moving away and back/.test(m)) return "reasks exhausted";
+    if (/kept moving for/.test(m)) return "busy (deadline)";
     if (/^conflict/.test(m)) return "conflict";
     return "other error";
   };

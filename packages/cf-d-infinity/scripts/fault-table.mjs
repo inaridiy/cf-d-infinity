@@ -73,6 +73,9 @@ const SHARD = [
   // forwardBeforeStored は、先に届いた延長の印。forwardToAllRecords、keepReturnedRecords、skipLockOnlyGroups は、実装が M23e に足した規則 1 から 3。
   // keepReturnedRecords は安全を破らない (無駄な転送の往復だけ)。生成器 8 の return の形の、戻ってきたロックの転送の確かめが見つける。
   "earlyRenewUngated", "forwardBeforeStored", "forwardToAllRecords", "keepReturnedRecords", "skipLockOnlyGroups",
+  // 入口の尋ね直しと、文の期限のシャードの側のスイッチ (docs/design-refresh-across-move.md の「期限と入口の尋ね直し (2026-11-18)」、M23p)。
+  // 見つけるのは生成器 11、14、15、16 (`--harness history --name "generator 1[1456]"`)。
+  "enterRefusesUnarrived", "reaskAtOnce", "reaskConflict", "noShardDeadline", "reaskAtOnce+reaskConflict",
 ];
 const OTHER = [
   "rowSpanDespiteUnique", "repinOnRestore", "replayAcrossSchemaChange", "dropWithoutGuard", "noImplicitCommit", "ddlAfterFailedCommit",
@@ -93,6 +96,8 @@ const OTHER = [
   // 生成器 13 (`--harness ddl-lock-restarts`)、生成器 10 (`--harness late-abort`。ownAbortedIntentConflicts)、生成器 8 (prepareReleasesLocks)。
   "commitNoWound", "commitWaitsFence", "retrySameCommitId",
   "commitNoHold", "commitGrantUnvalidated", "prepareReleasesLocks", "ownAbortedIntentConflicts", "anchorSkipsHold", "regrantAfterEnd",
+  // 文の期限の、Worker の側のスイッチ (M23p の CUT = 1 と、KIND 4 の SHARED)。見つけるのは生成器 16。
+  "workerCutsWait", "innerCommitOwnDeadline",
 ];
 const FAULTS = ["none", ...(only ?? [...SHARD, ...OTHER])];
 const ALL_HARNESSES = ["test/replay.test.ts", "test/history.test.ts", "test/ddl-concurrent.test.ts"];
