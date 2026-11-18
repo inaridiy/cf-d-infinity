@@ -66,6 +66,9 @@ const SHARD = [
   // markBeforeWrite と bootMarksDiffer は、それだけでは何も破らない (見つからないのが正しい)。親の規則を外す rehandFinished との組で欠陥になる。
   "rehandFinished", "childAcceptsStale", "finishIncomingByInterval", "finishedAsRefusal", "askOnce", "markBeforeWrite", "bootMarksDiffer",
   "rehandFinished+markBeforeWrite", "rehandFinished+bootMarksDiffer",
+  // 行ロックを運ぶ規則のスイッチ (docs/design-refresh-across-move.md の不変条件 F、M23e)。見つけるのは生成器 8 (test/placement-differential.test.ts の
+  // 「generator 8」。--harness placement-differential --name "generator 8" で選ぶ)。
+  "locksStayOnMove", "relockOnRenew", "freshCarriedLease", "renewNotForwarded", "unlockNotForwarded", "noEarlyUnlock", "carriedInMemory",
 ];
 const OTHER = [
   "rowSpanDespiteUnique", "repinOnRestore", "replayAcrossSchemaChange", "dropWithoutGuard", "noImplicitCommit", "ddlAfterFailedCommit",

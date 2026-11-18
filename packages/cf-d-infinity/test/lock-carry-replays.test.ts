@@ -1,0 +1,370 @@
+// 行ロックは、行と一緒に動く (docs/design-refresh-across-move.md の不変条件 F、モデル M23e、specs/m23e_lock_carry.qnt)。
+//
+// 規則 (M25 の取引の lease の上に足すもの)。
+//   CARRY        pull が、渡す範囲の行の、生きているロックを運ぶ。延長が届いたときに与え直す形は、代わりにならない。
+//   KEEP_LEASE   運んだロックは、取引の lease (版と期限) をそのまま持つ。
+//   FWD_RENEW    ロックを運んだ親は、延長を運んだ先へ転送する。
+//   FWD_UNLOCK   同じく、unlock を転送する。
+//   EARLY        受け取る側は、ロックより先に届いた転送を覚えて、届いたロックに当てる。
+//   DURABLE      親は、運んだ先を、保存した記録に持つ (再起動の後も転送する)。
+// どの場面も、M23e の run の手順を、シミュレータで決まった順に流す。シャードは 1 つから始め、行 X の範囲 (X の slot の境目から後ろ) を
+// s1 へ分割する。取引 L は BEGIN IMMEDIATE の主キーの読みで X のロックを取り (X を書かない)、分割の後は、分割で動かない行 Y を読む
+// (Y の読みも lease を延ばす。延長の renew は、L がロックを取った s0 へ行く)。別の接続の W は、X を autocommit で書く。
+// 欠陥のスイッチを入れると、同じ手順が、M23e の赤の反例になる (下の「put back」)。
+//
+// L が X を書かないのは、X を書いた取引の文と COMMIT を、Worker が分割の後に断るからである (src/client/db.ts の Txn.assertInPlace。書き込みの
+// 分け直し M23k を待つ)。ロックを取って読んだ範囲の COMMIT も、同じ理由で断られるので、L は ROLLBACK で終える。
+import { describe, expect, it } from "vitest";
+import { split } from "../src/autoscaler";
+import { Db } from "../src/client/db";
+import { keyString } from "../src/keys";
+import { regionsOf, SUBSLOTS, tokenOf } from "../src/routing";
+import type { ShardKernel } from "../src/shard/kernel";
+import type { ExecReq, Faults } from "../src/types";
+import { SimCluster } from "./sim";
+
+const ROWS = 30;
+const key = (id: number) => keyString([BigInt(id)]);
+const token = (id: number) => tokenOf(key(id), key(id));
+const BUSY = /^(conflict|read too old|not owner|migrating|upgrading)/;
+const outcome = (p: Promise<unknown>) => p.then(() => "ok", (e: Error) => (BUSY.test(e.message) ? "busy" : e.message));
+
+/** 表 a の 30 行。X は token のいちばん大きい行、Y はいちばん小さい行で、X の slot の境目から後ろを動かしても、Y は動かない。 */
+async function scene(faults?: Faults) {
+  const c = new SimCluster({ shards: 1, faults });
+  const db = new Db(c);
+  await db.ddl("CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
+  await db.query(`INSERT INTO a VALUES ${Array.from({ length: ROWS }, (_v, i) => `(${i + 1}, ${(i + 1) * 10})`).join(", ")}`);
+  await c.settle();
+  const ids = Array.from({ length: ROWS }, (_v, i) => i + 1).sort((a, b) => token(a) - token(b));
+  const X = ids.at(-1)!;
+  const Y = ids[0]!;
+  const cut = Math.floor(token(X) / SUBSLOTS) * SUBSLOTS;
+  if (token(Y) >= cut) throw new Error("the scene needs a row Y below X's slot");
+  const L = new Db(c, { retries: 0 });
+  await L.query("BEGIN IMMEDIATE");
+  // L の最初の文。lease (7.5 秒) は、ここで始まる。
+  const t0 = c.runtime.now();
+  await L.query("SELECT v FROM a WHERE id = ?", [X]);
+  const txn = (c.net.log.find((m) => m.method === "exec" && (m.req as ExecReq).lock !== undefined)!.req as ExecReq).lock!.txn;
+  const until = async (ms: number) => {
+    const left = t0 + ms - c.runtime.now();
+    if (left > 0) await c.sleep(left);
+  };
+  const at = () => c.runtime.now() - t0;
+  /** W: 別の接続の autocommit の書き込み。終わった時刻 (t0 から) を記録する。 */
+  const writeX = (sql = "UPDATE a SET v = v * 10 WHERE id = ?") => {
+    const r = { outcome: undefined as string | undefined, at: -1 };
+    const done = outcome(new Db(c).query(sql, [X])).then((x) => {
+      r.outcome = x;
+      r.at = at();
+      return r;
+    });
+    return { r, done };
+  };
+  const range = { start: cut, end: regionsOf((await c.catalog()).routing, "s0").find((x) => token(X) >= x.start && token(X) < x.end)!.end };
+  /** X の範囲を s1 へ分割する。hold なら、s0 の pull の応答を止め、止めている間に during を走らせてから通す。 */
+  const move = async (during?: () => Promise<void>) => {
+    if (!during) {
+      await split(c, "s0", "s1", { range });
+      return;
+    }
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let holding = true;
+    let caught = false;
+    c.net.reply = (m) => {
+      if (!holding || m.method !== "pull" || m.to !== "s0") return undefined;
+      caught = true;
+      return held;
+    };
+    const splitting = split(c, "s0", "s1", { range });
+    for (let k = 0; k < 400 && !caught; k++) await c.sleep(1);
+    if (!caught) throw new Error("the pull's answer was never held");
+    await during();
+    holding = false;
+    release();
+    await splitting;
+    c.net.reply = () => undefined;
+  };
+  /** s1 に、L の X の生きているロックがあるか。 */
+  const lockedAtChild = () => (c.cores.get("s1") as unknown as { k: ShardKernel }).k.liveLock(`a\0${key(X)}`)?.txn === txn;
+  const readY = () => outcome(L.query("SELECT v FROM a WHERE id = ?", [Y]));
+  const rollback = () => outcome(L.query("ROLLBACK"));
+  return { c, X, Y, L, txn, until, at, writeX, move, lockedAtChild, readY, rollback };
+}
+
+/**
+ * CARRY (m23e_red_no_carry の placementTest)。L が X のロックを取り、X の範囲が s1 へ動く。W は、L の ROLLBACK (2 秒) まで待つ。
+ * 動かない置き場所でも、W は L のロックを待つ。
+ */
+export async function carried(faults?: Faults) {
+  const s = await scene(faults);
+  await s.move();
+  const w = s.writeX();
+  await s.until(2000);
+  const rollback = await s.rollback();
+  await w.done;
+  return { rollback, w: w.r.outcome, wWaitedForRollback: w.r.at >= 2000 };
+}
+export const CARRIED = { rollback: "ok", w: "ok", wWaitedForRollback: true };
+
+/**
+ * CARRY の、延長で与え直す形 (m23e_red_regrant の regrantTest)。範囲が動いた後に W が出て、L が Y を読み続ける。3 秒の文が lease を延ばし、
+ * 延長は s0 から s1 へ転送される。緑では、W は L のロックを待つ。赤では、W が待たずに X を書き、その後の延長で、s1 が X のロックを L に
+ * 与え直す。L は、読んだ後に書かれた行のロックを持つ (lockProtects が破れる)。
+ */
+export async function regrant(faults?: Faults) {
+  const s = await scene(faults);
+  await s.move();
+  const w = s.writeX();
+  await s.until(1000);
+  const wroteBeforeRenewal = w.r.outcome !== undefined;
+  await s.until(3000);
+  const read = await s.readY();
+  const lockedAfterWrite = wroteBeforeRenewal && s.lockedAtChild();
+  const rollback = await s.rollback();
+  await w.done;
+  return { read, rollback, wroteBeforeRenewal, lockedAfterWrite };
+}
+export const REGRANT = { read: "ok", rollback: "ok", wroteBeforeRenewal: false, lockedAfterWrite: false };
+
+/**
+ * KEEP_LEASE (m23e_red_fresh_lease の outliveTest)。L は X のロックを取って放っておかれる。3 秒に X の範囲が動く。lease は 7.5 秒で
+ * 切れるので、7.6 秒の W は待たない (動かない置き場所でも待たない)。赤では、s1 が、受け取った時刻 (3 秒) から 7.5 秒の期限を与え、W は
+ * 10.5 秒まで待つ (idleLoses と locksSame が破れる)。
+ */
+export async function keptLease(faults?: Faults) {
+  const s = await scene(faults);
+  await s.until(3000);
+  await s.move();
+  await s.until(7600);
+  const w = s.writeX();
+  await w.done;
+  await s.rollback();
+  return { w: w.r.outcome, wWaited: w.r.at > 7700 };
+}
+export const KEPT_LEASE = { w: "ok", wWaited: false };
+
+/**
+ * FWD_RENEW (m23e_red_no_forward_renew の expireTest)。範囲が動いた後、L は 3 秒に Y を読む (lease を 10.5 秒まで延ばす。延長は s0 へ
+ * 行く)。8 秒の W は、L の ROLLBACK (9 秒) まで待つ。赤では、延長が s0 で止まり、s1 のロックは 7.5 秒に切れ、W は待たずに書く。L は
+ * 最後の文から 5 秒のうちである (stmtKeeps が破れる)。
+ */
+export async function renewed(faults?: Faults) {
+  const s = await scene(faults);
+  await s.move();
+  await s.until(3000);
+  const read = await s.readY();
+  await s.until(8000);
+  const w = s.writeX();
+  await s.until(9000);
+  const rollback = await s.rollback();
+  await w.done;
+  return { read, rollback, w: w.r.outcome, wWaitedForRollback: w.r.at >= 9000 };
+}
+export const RENEWED = { read: "ok", rollback: "ok", w: "ok", wWaitedForRollback: true };
+
+/**
+ * FWD_UNLOCK (m23e_red_no_forward_unlock の leakTest)。範囲が動いた後に W が出て待ち、L が 1 秒に ROLLBACK する。W は、すぐに書く。
+ * 赤では、unlock が s0 で止まり、s1 のロックが残って、W は待ち続ける (outcomeSame が破れる)。
+ */
+export async function unlocked(faults?: Faults) {
+  const s = await scene(faults);
+  await s.move();
+  const w = s.writeX();
+  await s.until(1000);
+  const rollback = await s.rollback();
+  await w.done;
+  return { rollback, w: w.r.outcome, wWroteAtRollback: w.r.at < 1200 };
+}
+export const UNLOCKED = { rollback: "ok", w: "ok", wWroteAtRollback: true };
+
+/**
+ * EARLY (m23e_red_no_early の raceTest)。1 秒に分割を始め、s0 の pull の応答を止めている間に、L が ROLLBACK する。s0 は写しのロックを
+ * 放し、unlock を s1 へ転送するが、s1 にロックはまだない。s1 は覚えておき、後から届いたロックを入れない。その後の W は待たない。赤では、
+ * s1 が覚えず、ROLLBACK した取引のロックが s1 に入り、W が待つ (outcomeSame が破れる)。
+ */
+export async function earlyUnlock(faults?: Faults) {
+  const s = await scene(faults);
+  await s.until(1000);
+  let rollback: string | undefined;
+  await s.move(async () => {
+    rollback = await s.rollback();
+  });
+  const w = s.writeX();
+  await s.c.sleep(500);
+  const wWaited = w.r.outcome === undefined;
+  await w.done;
+  return { rollback, w: w.r.outcome, wWaited };
+}
+export const EARLY_UNLOCK = { rollback: "ok", w: "ok", wWaited: false };
+
+/**
+ * EARLY の延長の側 (m23e の witnessEarlyRenew)。3 秒に分割を始め、s0 の pull の応答を止めている間に、L が Y を読む (lease を 10.5 秒まで
+ * 延ばす)。s1 は延長を覚えておき、後から届いたロックに当てる。8 秒の W は、L の ROLLBACK (9 秒) まで待つ。覚えなければ、届いたロックは
+ * 最初の lease (7.5 秒) で切れ、W は待たない。
+ */
+export async function earlyRenew(faults?: Faults) {
+  const s = await scene(faults);
+  await s.until(3000);
+  let read: string | undefined;
+  await s.move(async () => {
+    read = await s.readY();
+  });
+  await s.until(8000);
+  const w = s.writeX();
+  await s.until(9000);
+  const rollback = await s.rollback();
+  await w.done;
+  return { read, rollback, w: w.r.outcome, wWaitedForRollback: w.r.at >= 9000 };
+}
+export const EARLY_RENEW = { read: "ok", rollback: "ok", w: "ok", wWaitedForRollback: true };
+
+/**
+ * DURABLE (m23e_red_memory_record の leftoverTest)。範囲が動いた後に s0 が再起動し、L が 1 秒に ROLLBACK する。s0 は、保存した記録から
+ * unlock を s1 へ転送し、その後の W は待たない。赤では、記録が再起動で消え、s1 のロックが lease の期限まで残り、W が待つ (endReleases が
+ * 破れる)。
+ */
+export async function leftover(faults?: Faults) {
+  const s = await scene(faults);
+  await s.move();
+  s.c.restart("s0");
+  await s.until(1000);
+  const rollback = await s.rollback();
+  const w = s.writeX();
+  await w.done;
+  return { rollback, w: w.r.outcome, wWaited: w.r.at > 1200 };
+}
+export const LEFTOVER = { rollback: "ok", w: "ok", wWaited: false };
+
+/**
+ * DURABLE の、延長の側 (m23e_red_memory_record の expireTest)。範囲が動いた後に s0 が再起動し、L は 3 秒に Y を読む。s0 は、保存した記録
+ * から延長を s1 へ転送し、8 秒の W は、L の ROLLBACK (9 秒) まで待つ。赤では、s1 のロックが 7.5 秒に切れ、W は待たない (stmtKeeps が
+ * 破れる)。
+ */
+export async function renewedAfterRestart(faults?: Faults) {
+  const s = await scene(faults);
+  await s.move();
+  s.c.restart("s0");
+  await s.until(3000);
+  const read = await s.readY();
+  await s.until(8000);
+  const w = s.writeX();
+  await s.until(9000);
+  const rollback = await s.rollback();
+  await w.done;
+  return { read, rollback, w: w.r.outcome, wWaitedForRollback: w.r.at >= 9000 };
+}
+
+describe("a row lock moves with its row when the row's range moves (invariant F, M23e)", () => {
+  it("the new owner holds the moved lock, and another connection's write waits for the transaction (CARRY)", async () => {
+    expect(await carried()).toEqual(CARRIED);
+  });
+
+  it("a renewal does not give back a lock that did not move: the writer never gets between (CARRY, not m23e_red_regrant)", async () => {
+    expect(await regrant()).toEqual(REGRANT);
+  });
+
+  it("a moved lock keeps the transaction's lease: it ends 7.5 seconds after the lease began, not after the move (KEEP_LEASE)", async () => {
+    expect(await keptLease()).toEqual(KEPT_LEASE);
+  });
+
+  it("the parent forwards renewals to where the lock went: the lock lives while the transaction works (FWD_RENEW)", async () => {
+    expect(await renewed()).toEqual(RENEWED);
+  });
+
+  it("the parent forwards ROLLBACK's unlock to where the lock went (FWD_UNLOCK)", async () => {
+    expect(await unlocked()).toEqual(UNLOCKED);
+  });
+
+  it("an unlock forwarded before the lock arrived keeps the lock out (EARLY)", async () => {
+    expect(await earlyUnlock()).toEqual(EARLY_UNLOCK);
+  });
+
+  it("a renewal forwarded before the lock arrived extends the lock when it arrives (EARLY, witnessEarlyRenew)", async () => {
+    expect(await earlyRenew()).toEqual(EARLY_RENEW);
+  });
+
+  it("a parent that restarted still forwards the unlock, from its stored record (DURABLE)", async () => {
+    expect(await leftover()).toEqual(LEFTOVER);
+  });
+
+  it("a parent that restarted still forwards renewals, from its stored record (DURABLE)", async () => {
+    expect(await renewedAfterRestart()).toEqual(RENEWED);
+  });
+
+  it("a lock on a row the shard does not store yet (an uncommitted INSERT) moves too", async () => {
+    // L が、まだない行 X' を入れる。行は COMMIT まで Worker が溜めるので、シャードの表にはロックしかない。グループを列挙するときに、ロックの
+    // あるグループも挙げなければ、ロックは s0 に取り残される。
+    const c = new SimCluster({ shards: 1 });
+    const db = new Db(c);
+    await db.ddl("CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
+    await c.settle();
+    const ids = Array.from({ length: 40 }, (_v, i) => i + 1).sort((a, b) => token(a) - token(b));
+    const X = ids.at(-1)!;
+    const L = new Db(c, { retries: 0 });
+    await L.query("BEGIN");
+    await L.query("INSERT INTO a VALUES (?, 1)", [X]);
+    const cut = Math.floor(token(X) / SUBSLOTS) * SUBSLOTS;
+    await split(c, "s0", "s1", { range: { start: cut, end: regionsOf((await c.catalog()).routing, "s0").find((x) => token(X) >= x.start && token(X) < x.end)!.end } });
+    const t0 = c.runtime.now();
+    let doneAt = -1;
+    const w = outcome(new Db(c).query("INSERT OR REPLACE INTO a VALUES (?, 1000)", [X])).then((x) => {
+      doneAt = c.runtime.now() - t0;
+      return x;
+    });
+    await c.sleep(2000);
+    await L.query("ROLLBACK");
+    expect({ w: await w, waitedForRollback: doneAt >= 2000 }).toEqual({ w: "ok", waitedForRollback: true });
+  });
+
+  it("a writer that waited at the parent before the move waits at the new owner after it, and writes when the transaction ends", async () => {
+    // W は、分割の前に s0 で X のロックを待つ。ack で s0 の写しが消えると、W は起こされ、範囲が動いたことを知り、s1 で、運ばれたロックを
+    // 待つ (M23e の recv の「親の fence の前から待っていた W」)。起こさなければ、W は s0 で待ちの期限 (5 秒) まで待って失敗する。
+    const s = await scene();
+    const w = s.writeX();
+    await s.c.sleep(100);
+    await s.move();
+    await s.until(3000);
+    const waitedPastMove = w.r.outcome === undefined;
+    const rollback = await s.rollback();
+    await w.done;
+    expect({ waitedPastMove, rollback, w: w.r.outcome, wroteAtRollback: w.r.at >= 3000 && w.r.at < 3200 }).toEqual({ waitedPastMove: true, rollback: "ok", w: "ok", wroteAtRollback: true });
+  });
+});
+
+// モデル M23e の赤の再生。スイッチを入れると、上の場面の答えが、規則の下の答えにならない。
+describe("put back: the conditions of carrying row locks across a move, one at a time (M23e)", () => {
+  it("locksStayOnMove (m23e_red_no_carry): the new owner has no lock, and the writer does not wait", async () => {
+    expect(await carried({ locksStayOnMove: true })).toEqual({ ...CARRIED, wWaitedForRollback: false });
+  });
+
+  it("relockOnRenew (m23e_red_regrant): the writer gets in before the renewal, and the renewal then gives the transaction a lock on a row written after its read", async () => {
+    expect(await regrant({ relockOnRenew: true })).toEqual({ ...REGRANT, wroteBeforeRenewal: true, lockedAfterWrite: true });
+  });
+
+  it("freshCarriedLease (m23e_red_fresh_lease): the moved lock outlives the transaction's lease", async () => {
+    expect(await keptLease({ freshCarriedLease: true })).toEqual({ ...KEPT_LEASE, wWaited: true });
+  });
+
+  it("renewNotForwarded (m23e_red_no_forward_renew): the moved lock expires while the transaction works", async () => {
+    expect(await renewed({ renewNotForwarded: true })).toEqual({ ...RENEWED, wWaitedForRollback: false });
+  });
+
+  it("unlockNotForwarded (m23e_red_no_forward_unlock): the moved lock outlives ROLLBACK, and the writer keeps waiting", async () => {
+    const r = await unlocked({ unlockNotForwarded: true });
+    expect(r.wWroteAtRollback).toBe(false);
+  });
+
+  it("noEarlyUnlock (m23e_red_no_early): the lock of a transaction that rolled back arrives after the unlock, and holds the writer", async () => {
+    expect(await earlyUnlock({ noEarlyUnlock: true })).toMatchObject({ rollback: "ok", wWaited: true });
+    // 覚えなければ、先に届いた延長も当たらない。届いたロックは最初の lease で切れる。
+    expect(await earlyRenew({ noEarlyUnlock: true })).toEqual({ ...EARLY_RENEW, wWaitedForRollback: false });
+  });
+
+  it("carriedInMemory (m23e_red_memory_record): after the parent restarts, neither the unlock nor the renewals reach the moved lock", async () => {
+    expect(await leftover({ carriedInMemory: true })).toMatchObject({ rollback: "ok", wWaited: true });
+    expect(await renewedAfterRestart({ carriedInMemory: true })).toEqual({ ...RENEWED, wWaitedForRollback: false });
+  });
+});
