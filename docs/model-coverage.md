@@ -195,6 +195,25 @@ Categories:
   that runs beside the original COMMIT may answer SQLITE_BUSY for a transaction that commits); it is a promise to write,
   not a guard. The calibration modules `m23p_enter_calib` and `m23p_wait_calib` reproduce M23g's and M23m's
   state counts and have no red.
+  M23q (`m23q_resend_id.qnt`) and M24e (`m24e_build_wound.qnt`, both 2026-11-18) answer open problems 66 and 67 before
+  any code; the section "確定の再送と index の作成の期限 (2026-11-18)" of
+  [design-refresh-across-move.md](./design-refresh-across-move.md) names, for each rule, the instance, the switch (new names
+  marked) and the generator that would see it (17, COMMIT resend, and 18, a withdrawal during an index build). Their reds have
+  no rows yet; they are category P until their rules are built. Today's code is `m23q_today_seq` (a resent COMMIT is told a
+  committed transaction failed; the M23p finding, with deadlines; replay `todayResendTest`), `m23q_today_cont2_seq` (a resend
+  under another routing table commits a continuation that was answered failed, the other direction of M17's promise; it
+  predates the attempt number) and `m24e_red_today` (the advancer decides whether to run a withdrawn DDL again by the time it
+  learns of the withdrawal; replay `test/open/build-withdrawn-past-its-wait.test.ts`, generator 13 with OPEN=1, switch
+  `retryDecidedAtLearn` when the fix is in). The other reds of plan A get rows with their rules: `m23q_red_anchor_moves`
+  (`anchorFromParticipants`), `m23q_red_no_rec` (`recordedMoveAbortFinal`, shared with M23p), `m23q_red_rec_deadline`
+  (`recordStepsCountDeadline`), `m23q_red_fp_routing` (`commitIdByPlacement`) and `m23q_red_unique`, `m23q_red_unique_cont2`
+  (`commitIdPerExecution`); and of M24e: `m24e_red_learn_time` (`retryDecidedAtLearn`), `m24e_red_lazy`
+  (`lockWaitPastDeadline`), `m24e_red_cut_build` (`waitCutsBuild`), and `m24e_red_restart`, which restates
+  `m24_retry_red_restart` and shares its existing switch `retryRestartsBudget`. `m24e_red_pause` (`budgetPausesForBuild`) and
+  the plan B modules `m23q_parts_*` are design alternatives (D rows when they get rows). The limits of plan A,
+  `m23q_green` for `noWrongBusy` and `busyStands` and `m23q_green_same_tick` for `busyStandsResend` (the earlier of two
+  COMMITs of one baton may answer SQLITE_BUSY while the later one commits), are promises to write, not guards. The
+  calibration modules `m23q_calib_*` and `m24e_calib` reproduce M23p's and M24d's state counts and have no red.
 
 | module | flaw modelled | fault switch | deterministic replay | cat |
 |---|---|---|---|---|
