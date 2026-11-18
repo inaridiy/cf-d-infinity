@@ -68,6 +68,7 @@ const EXPLAINED: Record<string, string> = {
   "shape: precedence of compound operators (equal and left to right in SQLite)": "SQLite の結合の順に従う",
   "shape: precedence of bitwise operators (equal and left to right in SQLite)": "SQLite の優先順位に従う",
   "shape: precedence of comparison operators (< <= > >= bind tighter than = in SQLite)": "SQLite の優先順位に従う",
+  "shape: a column of a table UNIQUE, now read as an index column": "SQLite の文法では、表の UNIQUE の列は PRIMARY KEY と同じ index の列 (`式 [COLLATE 名前] [ASC | DESC]`) である。そう読む (2026-11-18、UNIQUE の段 1)",
   "trivia: old rejects": "空白か注釈を差し込むと、前のパーサが読めなくなる文。今は読む",
   "ddl: a comment next to the type of an INTEGER PRIMARY KEY column": "前は rowid の別名と見なさず、主キーを省いた INSERT が失敗した。今は別名と見なす",
   "rewrite: text the old path changed before parsing": "結合の語の名前、空の IN の並び、関数の引数の ALL、CR。今は書き換えずにパーサが読む。前のパーサとは、書き換えた後の文面で比べる",
@@ -141,6 +142,9 @@ function explainShape(source: string, detail: string, sameTokens: boolean): stri
     return "shape: GENERATED ALWAYS, which the old parser read as part of the type name";
   }
   if (/module\.args\.expr: func_args vs raw/.test(detail)) return "shape: arguments of a virtual table module, now kept as text";
+  if (/\.columns\.expr\.items\[\d+\]: identifier\([^)]*\) vs index_specification$/.test(detail) && /\bUNIQUE\b/i.test(source)) {
+    return "shape: a column of a table UNIQUE, now read as an index column";
+  }
   if (/operator(\.text)?: /.test(detail)) {
     const ops = (re: RegExp) => new Set(source.match(re) ?? []).size;
     if (/\b(INTERSECT)\b/i.test(source) && ops(/\b(UNION|EXCEPT|INTERSECT)\b/gi) >= 2) return "shape: precedence of compound operators (equal and left to right in SQLite)";
