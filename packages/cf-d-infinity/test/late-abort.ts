@@ -13,13 +13,16 @@
 // 新しい持ち主は、受け持ち始めた時刻より前からの確かめを、いまのシャードでは断る (不変条件 B と D)。ここでは、誰もその行を書かないので、
 // シャードの欠陥のスイッチ servePastMove で、約束どおりのシャードの答えを真似る (test/rehomed-checks.test.ts と同じ使い方)。
 //
-// 判定は、取引が確定することと、確定した行 (か、確定しなかった取引の行の元の値) が残ることと、後始末 (intent が残らない) である。
+// 判定は、取引が確定することと、確定した行 (か、確定しなかった取引の行の元の値) が残ることと、後始末 (intent も、取引の行ロックも残らない)
+// である。中止の abort は、悲観の取引の intent の行のロックを与え直すので (M24d の KEEP_LOCKS の (2))、遅れて届いた abort が、終わった取引の
+// ロックを与え直していないことも見る (2026-11-18)。
 // 失敗の理由は、test/history.ts の ownCause で、その持ち主の規則に分ける。
 import { split } from "../src/autoscaler";
 import { Db } from "../src/client/db";
 import { keyString } from "../src/keys";
 import { ownerOf, regionsOf, SUBSLOTS, tokenOf } from "../src/routing";
 import type { Faults } from "../src/types";
+import type { ShardKernel } from "../src/shard/kernel";
 import { ownCause, type OwnCause } from "./history";
 import { quiescentProblems } from "./invariants";
 import { prng, SimCluster } from "./sim";
@@ -133,5 +136,10 @@ export async function lateAbort(seed: number, o: { faults?: Faults } = {}): Prom
     if (got.get(id) !== want) wrong.push(`row ${id} is ${got.get(id) ?? "missing"}, expected ${want} (${outcome})`);
   }
   wrong.push(...(await quiescentProblems(c)));
+  for (const id of c.cores.keys()) {
+    const k = (c.cores.get(id) as unknown as { k: ShardKernel }).k;
+    const left = [...(k as unknown as { locks: Map<string, { txn: string }> }).locks].filter(([key]) => k.liveLock(key));
+    if (left.length > 0) wrong.push(`${id}: ${left.length} live row lock(s) remain after the transaction ended, e.g. ${left[0]![0].replace("\0", " ")} of ${left[0]![1].txn}`);
+  }
   return { outcome, message, retried: commits > 1, abortHeld, retryBeforeAbort, refused, wrong: wrong.slice(0, 5), shape: shape.join(" | ") };
 }

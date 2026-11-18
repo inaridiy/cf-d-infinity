@@ -14,9 +14,14 @@
 //   - 全部のシャードが prepare を適用した後の遷移を取り消させてよいのは、ロックを全部失った holder がいるときだけである (案 A)。
 //   - 1 つの COMMIT は、書いた行のシャードごとに、高々 1 度しか DDL を取り消させない。検証の競合で失敗した COMMIT は、取り消させない。
 // 再起動は、そのシャードのロックを失わせる故障なので、実行の間 (置き場所) では比べない。
+// 既定の実行では、既知の未解決の欠陥 (ddl-lock-holders.ts の KNOWN_BUILD_WITHDRAWN。test/open/build-withdrawn-past-its-wait.test.ts) を
+// 数えて伏せる。OPEN=1 では伏せない。
 import { describe, expect, it } from "vitest";
-import { commitAtFenceShape, lockRestartSeed, type SeedReport } from "./ddl-lock-holders";
+import { commitAtFenceShape, KNOWN_BUILD_WITHDRAWN, lockRestartSeed, type SeedReport } from "./ddl-lock-holders";
 import { seedsOr } from "./sim";
+
+const OPEN = Boolean(process.env.OPEN);
+const masked = (kind: string) => !OPEN && kind === KNOWN_BUILD_WITHDRAWN;
 
 const defaults = Array.from({ length: 32 }, (_v, i) => i + 1);
 const runs = new Map<number, Promise<SeedReport>>();
@@ -33,7 +38,7 @@ describe("generator 13: a restart takes a lock-holding transaction's row locks o
       const txns = r.script.txns.map((t) => `${t.name} ${t.role} ${t.immediate ? "BEGIN IMMEDIATE" : "BEGIN"}${t.early2 ? " two locks" : ""} ends at ${t.endAt}`).join(", ");
       // TALLY=1 で、seed ごとの見つけたものを 1 行ずつ出す (seed の範囲を流して数えるため)。
       if (process.env.TALLY) console.info(`TALLY generator 13 seed ${seed}: ${JSON.stringify([...new Set(r.findings.map((f) => f.kind))])} shape59 ${r.runs.filter(commitAtFenceShape).length}`);
-      expect(r.findings.map((f) => `${f.kind}: ${f.detail}`), `${r.script.ddl}: ${txns}; restart ${h.holder}${h.otherWrite ? " and another write" : ""}`).toEqual([]);
+      expect(r.findings.filter((f) => !masked(f.kind)).map((f) => `${f.kind}: ${f.detail}`), `${r.script.ddl}: ${txns}; restart ${h.holder}${h.otherWrite ? " and another write" : ""}`).toEqual([]);
     }, 120_000);
   }
   it("reaches the shape of problem 59: a holder keeps one lock on a shard and loses the other to a restart, and commits during the DDL", async () => {
@@ -44,8 +49,9 @@ describe("generator 13: a restart takes a lock-holding transaction's row locks o
       otherWrite: flat.filter((r) => r.otherWrote).length,
       oneShardLostAll: flat.filter((r) => r.shards === 1 && r.restarted).length,
       commitWounds: flat.filter((r) => r.woundLog.some((w) => /COMMIT/.test(w.reason))).length,
+      masked: all.flatMap((r) => r.findings).filter((f) => masked(f.kind)).length,
     };
     console.info(`generator 13: ${flat.length} runs; ${JSON.stringify(coverage)}`);
-    expect({ commitAtFence: coverage.commitAtFence > 0, otherWrite: coverage.otherWrite > 0 }).toEqual({ commitAtFence: true, otherWrite: true });
+    expect({ commitAtFence: coverage.commitAtFence > 0, otherWrite: coverage.otherWrite > 0, commitWounds: coverage.commitWounds > 0 }).toEqual({ commitAtFence: true, otherWrite: true, commitWounds: true });
   });
 });

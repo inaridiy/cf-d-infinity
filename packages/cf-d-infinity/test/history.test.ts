@@ -198,7 +198,6 @@ describe("history checker with whole-table reads across live splits (generators 
 // 行の取引が、置き場所だけで失敗するものである (history.ts の ownCause)。
 //   - 新しい持ち主が、受け持ち始めた時刻より前の読みと確かめを断る (`read too old`。不変条件 B と D。シャードの読みの経路)。
 //   - 行ロックを取って読んだ範囲 (悲観の取引の書き込みも) が動いた、という競合 (不変条件 F。行ロックを運ぶ規則)。
-//   - 範囲の移動で断られた確定のやり直しの prepare が、同じ取引の中止した試みの intent で断られる (OWN_ABORTED。シャードの prepare)。
 //   - 生成器 11 の relentless で、前の持ち主への尋ねの間に範囲が出て行って戻り、戻る移動の受け取り中に、シャードが文を `group not arrived`
 //     で断る (不変条件 C の受け取り中の形。シャードの同期区間の入口。test/open/ask-across-move-and-back-while-receiving.test.ts)。
 //     seed 1 から 200 では 83 と 163 だけで、既定の seed には出ない。
@@ -207,11 +206,12 @@ describe("history checker with whole-table reads across live splits (generators 
 // この切れで入れた Worker の規則のものは、入れるまで同じく伏せた。いまは伏せない (2026-11-18)。
 //   - 書いた行が動いた、という競合と、baton の取引が、動いた行の自分の書き込みを見ないこと (M23k)。
 //   - `not owner` と `migrating` が利用者に返ること (M23m。やり直しを回数で抑えていた)。
+//   - 範囲の移動で断られた確定のやり直しの prepare が、同じ取引の中止した試みの intent で断られること (OWN_ABORTED。M24d のシャードの
+//     側を入れるまで)。
 const OPEN = Boolean(process.env.OPEN);
 const MASKED_ELSEWHERE = new Set<OwnCause>([
   "below the new owner's arrival (invariants B and D)",
   "read under a lock moved (invariant F)",
-  "own intent of an aborted attempt (OWN_ABORTED)",
   "restart",
 ]);
 // 全部の文を基準経路で実行する組 (REFERENCE=full) では、読みが全部、表の全体で確かめられるので、取引は、ほかの取引の行 (別の tenant) の確定と、

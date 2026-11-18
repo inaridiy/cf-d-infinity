@@ -1,10 +1,12 @@
 // 生成器 10 (確定のやり直しと、遅れた abort。test/late-abort.ts の LateAborts)。test/history.ts の LateMoves (移動のメッセージの遅れ) とは
 // 別の生成器で、試験の名前も分ける (scripts/fault-table.mjs の --name で選ぶとき、混ざらないように)。
 //
-// 既定の実行では、この切れの外の規則が持つ、知られた失敗を数えて伏せる。OPEN=1 では伏せない。
-//   - やり直しの prepare が、同じ取引の、中止した試みの intent で断られる (OWN_ABORTED。シャードの prepare の規則。この切れの外)。
+// 既定の実行では、ほかの切れの規則が持つ、知られた失敗を数えて伏せる。OPEN=1 では伏せない。
 //   - 行ロックを取って読んだ範囲 (悲観の取引の書き込みも) が動いた、という競合 (不変条件 F。行ロックを運ぶ規則)。
 // 書いた行が動いた、という競合 (M23k。溜めた書き込みを、行ごとに持たない) も、2026-11-18 に M23k を入れるまで伏せた。いまは伏せない。
+// やり直しの prepare が、同じ取引の、中止した試みの intent で断られること (OWN_ABORTED。シャードの prepare の規則) も、2026-11-18 に
+// M24d のシャードの側を入れるまで伏せた (seed 1 から 200 の 108)。いまは伏せない。最後の再生が、欠陥のスイッチ ownAbortedIntentConflicts で
+// 戻ることを確かめる。
 import { describe, expect, it } from "vitest";
 import { seedsOr } from "./sim";
 import type { OwnCause } from "./history";
@@ -12,7 +14,6 @@ import { lateAbort, type LateAbortRun } from "./late-abort";
 
 const OPEN = Boolean(process.env.OPEN);
 const MASKED = new Set<OwnCause>([
-  "own intent of an aborted attempt (OWN_ABORTED)",
   "read under a lock moved (invariant F)",
 ]);
 const masked = (r: LateAbortRun) => !OPEN && r.outcome !== "committed" && MASKED.has(r.outcome);
@@ -48,4 +49,19 @@ describe("late aborts (Worker-rules generator no. 10): a commit refused by a mov
       .toEqual({ refused: true, retried: true, early: true });
     if (!OPEN) expect(hidden.length).toBeGreaterThan(0);
   });
+
+  // OWN_ABORTED の決まった順の再生 (M24d の m24d_red_own_intent、M23k の m23k_red_own_intent)。seed 4 は Db.begin() の取引 (楽観)、seed 6 は
+  // SQL の BEGIN の取引 (悲観。中止の abort が intent の行のロックを与え直す)。どちらも、やり直しの prepare が、止めた abort より先に、
+  // 前の試みの intent の残る参加者へ届く。2026-11-18 までは、どちらも `intent on` で失敗した。
+  for (const seed of [4, 6]) {
+    it(`commits when the retried prepare reaches its own aborted intent before the abort (seed ${seed})`, async () => {
+      const r = await lateAbort(seed);
+      expect({ outcome: r.outcome, early: r.retryBeforeAbort, wrong: r.wrong }).toEqual({ outcome: "committed", early: true, wrong: [] });
+    });
+    it(`fails on its own aborted intent with ownAbortedIntentConflicts (seed ${seed})`, async () => {
+      const r = await lateAbort(seed, { faults: { ownAbortedIntentConflicts: true } });
+      expect(r.outcome).toBe("own intent of an aborted attempt (OWN_ABORTED)");
+      expect(r.message).toMatch(/intent on /);
+    });
+  }
 });
