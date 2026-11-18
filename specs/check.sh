@@ -678,6 +678,30 @@ fi
 for m in m24d_green m24d_green_regrant m24d_red_today m24d_red_wait m24d_red_no_hold m24d_red_release m24d_red_own_intent \
          m24d_red_same_id m24d_red_unvalidated; do tests $f $m; done
 
+echo "== M24e build wound (index を作っている最中の DDL を、ロックを全部失った取引が取り消させる。未解決の問題 67。実装より先に書いたモデル)"
+f=m24e_build_wound.qnt
+# 決めた規則の案: やり直すかを取り消しの時刻で決め、待ちの期限は行ロックを待つ prepare だけを止め、シャードは期限で待ちを終える
+green   $f m24e_green buildSafe                         # 作成は 3 刻み (期限は 2 刻み)。行は 1 つのシャード、再起動 1 回 (再現の場面)
+live    $f m24e_green commitLive                        # 活性: 始めた DDL は終わり、時刻は上限まで進み、送られた文は答えを得る
+green   $f m24e_green_short buildSafe                   # 作成が期限より短い (1 刻み)
+red     $f m24e_red_today busyInTime                    # いまのコード: 期限より前の取り消しを、作成の終わり (期限の後) に知り、SQLITE_BUSY
+red     $f m24e_red_learn_time busyInTime               # 知った時刻で決める (シャードは期限で待ちを終える形でも)
+red     $f m24e_red_lazy okOnlyIfReleased               # いまのシャード: 期限の後、尋ねられる前にロックが空くと適用し、期限を過ぎてロックを持った取引の後で確定
+red     $f m24e_red_cut_build busyInTime                # 待ちの期限が作成も止める: 期限より長い作成が、ロックを持つ取引なしに SQLITE_BUSY
+red     $f m24e_red_pause okOnlyIfReleased              # 比べた案: 作成の時間だけ期限をずらす。期限を過ぎてロックを持った取引の後で確定
+red     $f m24e_red_restart waitBounded                 # M24 の m24_retry_red_restart の写し: 言い直した asSqlite も、期限の数え直しを見つける
+witness $f m24e_green witnessBuildWoundCommit           # 問題 67 の形を直した後: 期限より前の取り消しを期限の後に知り、やり直して確定する
+witness $f m24e_green witnessBuildWoundBusy             # 期限より前の取り消しの後、取引が期限を過ぎてロックを持ち、SQLITE_BUSY
+witness $f m24e_green witnessWoundAfterDeadline         # 期限の後の取り消し: やり直さず、SQLITE_BUSY
+witness $f m24e_green witnessLongBuild                  # 取り消しのない作成は、期限より長く掛かっても確定する
+if [ "${HEAVY:-0}" = "1" ]; then                        # 写しの確かめと、広い場面 (合わせて 1 分ほど)
+  green   $f m24e_calib commitSafe                      # 写しの確かめ: 作成に時間がなく、M24d の規則と場面。m24d_green と同じ 132,560 状態
+  green   $f m24e_green_wide buildSafe                  # 置き場所 4 通りと、別の接続の書き込み
+  live    $f m24e_green_wide commitLive
+  red     $f m24e_red_lazy waitBounded                  # 同じ赤の、待ちの部分: 期限の後に、ロックの空いたシャードの適用を待つ
+fi
+for m in m24e_green m24e_red_today; do tests $f $m; done
+
 echo "== M22 unique keys (主キー以外の UNIQUE をキーの行にまとめる。グループが piece ごとに動く間も、UNIQUE の値を書く文が通る。実装より先に書いたモデル)"
 f=m22_unique_keys.qnt
 green   $f m22_green uniqueSafe                         # グループの全部が piece ごとに移る。決着させてから切る規則も、子がグループを待つ規則もない
