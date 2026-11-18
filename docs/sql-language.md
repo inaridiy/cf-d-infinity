@@ -59,7 +59,7 @@ SQLite 自身の適合試験 sqllogictest と、本物の SQLite との差分テ
 
 | 項目 | 理由 |
 |---|---|
-| TEMP 表、`ATTACH`、仮想表 (`CREATE VIRTUAL TABLE`。FTS5 など) | DO の SQLite が許可しない、または Worker の SQLite に含まれない。TEMP 表と仮想表は `unsupported:` で断る |
+| TEMP 表と TEMP の view、`ATTACH`、仮想表 (`CREATE VIRTUAL TABLE`。FTS5 など) | DO の SQLite が許可しない、または Worker の SQLite に含まれない。TEMP 表 (`CREATE TEMP TABLE`、`CREATE TABLE temp.x`)、TEMP の view (2026-11-18 から。前は普通の view として記録した) と仮想表は `unsupported:` で断る。DDL の名前に付ける schema は、`main` (書かないのと同じ) を受け付け、`temp` のものはないものとして扱い、ほかの名前は SQLite と同じく `unknown database` で断る |
 | trigger、生成列、`CREATE TABLE ... AS SELECT` | 検査が足りないので断る。エラーは `unsupported:` で始まる |
 | `ALTER TABLE` の `RENAME COLUMN` と `DROP COLUMN` | 同上 |
 | 主キー、shard key、shard key を含まない UNIQUE の列の、BINARY 以外の照合順序 | 同上。行と行き先のシャードを値で決めるので、照合順序で等しい値を同じ行として扱えない。列の定義に書いても (`a TEXT COLLATE NOCASE PRIMARY KEY`)、表の制約に書いても (`PRIMARY KEY (a COLLATE NOCASE)`) 同じである。`COLLATE BINARY` と書いたものは通る |
@@ -68,6 +68,7 @@ SQLite 自身の適合試験 sqllogictest と、本物の SQLite との差分テ
 | shard key を含まない、UNIQUE の部分 index と式の index | 断る (`unsupported:`)。シャードをまたぐ UNIQUE の index の表は、列の値だけで項目を作るからである |
 | 表の制約の UNIQUE の列の並びに書いた `COLLATE` (`UNIQUE (tenant COLLATE NOCASE, code)`。`COLLATE BINARY` も) | 断る (`unsupported:`)。表定義の UNIQUE は照合順序を持たず、衝突し得る行を集める問いは列の定義の照合順序で比べるからである。列の定義に書いた照合順序は、上の行のとおりである。並びに書いた `ASC`、`DESC`、文字列の literal (`UNIQUE ('code')`) は使える (2026-11-18 まで構文の誤りだった) |
 | 文の `OR FAIL` と `OR ROLLBACK` (INSERT と UPDATE)、制約に書いた `ON CONFLICT` (ABORT 以外) | 断る (`unsupported:`)。OR FAIL は衝突した行より前の行の変更を残し、OR ROLLBACK は取引を終え、制約の ON CONFLICT は文の既定の衝突の処理を変える。どれも、D∞ はまだ SQLite と同じに運べない (2026-11-15 に差分の検査が見つけた)。断るのは文の形と表定義で決まる。文に書く `OR IGNORE`、`OR REPLACE`、`REPLACE`、`ON CONFLICT DO` は使える |
+| もうある表、view、index の名前と、ASCII でない文字の大文字と小文字だけが違う新しい名前 (`tÉ` があるときの `Té`) | 断る (`unsupported:`。2026-11-18 から。前は `there is already a table named Té` で断った)。SQLite では別の名前だが、D∞ のプランナとカタログは名前の大文字と小文字を Unicode で畳むので、1 つの名前として扱う。断るのは表定義で決まる |
 | 名前が `__dinf_` で始まる表 | 断る。D∞ が文に足す CTE の名前 (型つきの読みの `__dinf_r`) と取り違えないためである。列の名前は予約しない。`$` で始まる列名は、行イメージが列名を持たなくなったので使え、`__dinf_` で始まる列名は、文に列の別名を足さなくなったので使える (2026-11-14) |
 
 ### DO の SQLite の制限
@@ -104,6 +105,7 @@ DO の SQLite には、文の長さ (100 KB)、束縛の変数 (100 個)、複�
 | `INSERT OR IGNORE`、`OR REPLACE`、`ON CONFLICT`、`UPDATE OR IGNORE`、`UPDATE OR REPLACE` | 衝突する行がどのシャードにあっても、SQLite と同じ結果になる。1 シャードで解決できないときは、文を Worker の SQLite で実行し、変更後の行と主キーか UNIQUE の値が同じ行を集め足して、SQLite に解決させる |
 | 部分 index、式 index | シャード内の index になる。UNIQUE なら shard key を含む必要がある |
 | 予約された名前 | `sqlite_` で始まる名前と、内部の表が使う名前 (`__txn`、`__meta`、`__gidx_` で始まる名前など) は作れない |
+| 表、view、index の名前の大文字と小文字 | DDL は、SQLite と同じく、ASCII の大文字と小文字だけを畳んで比べる (2026-11-18 から。`docs/design-unique-keys.md` の「段 1 の続き」)。`DROP TABLE T`、`DROP INDEX IX`、`ALTER TABLE T ...`、`CREATE INDEX i ON T (EMAIL)` は定義が `t` と `email` でも通り、表か view があるときの `CREATE TABLE IF NOT EXISTS T` と `CREATE INDEX IF NOT EXISTS IX` は何もしない。前は、これらを `no such table` などで断っていた。`main.` を付けた名前 (`CREATE TABLE main.x`、`DROP TABLE "main"."x"`) も、SQLite と同じに通る (前は内部の誤りで落ちた。行を読み書きする文では、前から通る)。行を読み書きする文は、まだ ASCII でない文字の大文字と小文字も畳む。`tÉ` しかない表定義で `INSERT INTO "Té"` は、SQLite では `no such table` だが、D∞ は `tÉ` に入れる (`test/open/dml-name-unicode-case.test.ts`) |
 | 1 取引の大きさ | 1 シャードに書く変更は、変更前と変更後の行を合わせて UTF-8 で 1 MB まで。超える取引は commit の前に断る |
 
 ### 取引

@@ -1,6 +1,6 @@
 # UNIQUE をキーの行に一本化する設計
 
-状態：段 1 まで入った (「段 1 の結果」の節)。段 2 と段 3 は設計である。モデルは M22 (`specs/m22_unique_keys.qnt`) にあり、結果は [specs/README.md](../specs/README.md) の M22 の節に書いた。持ち主の判断が要ることを末尾にまとめた
+状態：段 1 まで入った (「段 1 の結果」と「段 1 の続き」の節)。段 2 と段 3 は設計である。モデルは M22 (`specs/m22_unique_keys.qnt`) にあり、結果は [specs/README.md](../specs/README.md) の M22 の節に書いた。持ち主の判断が要ることを末尾にまとめた
 作成日：2026-11-14
 前提：[design-subslots.md](./design-subslots.md)、[design-catalog-epoch.md](./design-catalog-epoch.md)、[design-values.md](./design-values.md)、[specs/README.md](../specs/README.md) の M12、M16、M18 から M21
 
@@ -542,7 +542,7 @@ index の表を引く読みが、同じシャード宛の表の書き込みを�
 設計からずれた点が 4 つある。
 
 1. 実行する SQLite は、Worker の SQLite ではなく、Meta の SQLite (本番では DO の SQLite、シミュレータでは node:sqlite) である。表定義を記録するのは Meta の `parseDdl` で、Meta の中に Worker の SQLite (sql.js) はない。Meta の SQLite には、確定した DDL をシャードの形で再生した表がある (`replayShadow`)。シャードの形が外すのは外部キーとシャードをまたぐ UNIQUE だけで、CREATE INDEX の名前の解決に要る列の定義と rowid の表かどうかは変わらない。Meta の試し (`tryShadow`) も、前からこの写しに頼っている。手元の workerd の DO の SQLite で、`pragma_table_list`、`pragma_table_xinfo`、`pragma_index_list`、`pragma_index_xinfo` の表関数と `sqlite_master` の読みが使えることを、使い捨てのスクリプトで確かめた (`collate nocase` と書いた列の `coll` は `nocase` と返るので、大文字にする)。本番の DO では確かめていない。
-2. Worker の確かめ (`Db.assertReplays`、`src/client/db.ts`) は、scratch を渡さない。構文木の読みのままで、名前を書いたとおりに引く。記録はしないが、名前で断る (下の問題 44)。
+2. Worker の確かめ (`Db.assertReplays`、`src/client/db.ts`) は、scratch を渡さない。構文木の読みのままで、名前を書いたとおりに引く。記録はしないが、名前で断る (下の問題 44)。「段 1 の続き」で、Worker の SQLite を渡すようにした。
 3. 断る形は、段 1 では変えない。主キーの照合順序は、列の定義の照合順序、主キーの制約に書いた照合順序、主キーの index の照合順序のどれかが BINARY 以外なら断る。PRAGMA だけを見ると、SQLite が捨てる照合順序 (rowid の別名になる主キーの `PRIMARY KEY (n COLLATE NOCASE)`、WITHOUT ROWID の INTEGER の主キー) を受け付けてしまう。下の読みの比べ合わせが見つけた。UNIQUE の照合順序の拒否も、列の定義の照合順序を先に見る。
 4. 同じ列の並びの UNIQUE を 2 つ書いた表 (`a UNIQUE, UNIQUE (A)`) は、シャードをまたぐ UNIQUE の index の表を 1 つだけ作る (前は書いた数だけ作った)。名前は、今までどおり最初の UNIQUE の構文木の番号である (`__gidx_<表>_<番号>_key`)。
 
@@ -573,7 +573,7 @@ ASC、DESC、文字列の literal (`UNIQUE ('code')`。SQLite は列の名前と
 | 問題 | 状態 |
 |---|---|
 | 31 (表の制約の列の綴り) | 表の制約の形は直った (`test/constraint-column-case.test.ts`)。`CREATE UNIQUE INDEX i ON u (EMAIL)` の誤った拒否 (`no such column: EMAIL`) は残る。Worker の確かめが構文木の読みで断る |
-| 44 (CREATE INDEX の表の綴り) | 残る (`test/open/create-index-table-case.test.ts`)。Meta の読みは直った (検査 (b) の `tableCase`) が、Worker の確かめが `no such table: main.T` で断り、文は Meta に届かない |
+| 44 (CREATE INDEX の表の綴り) | 残る (`test/open/create-index-table-case.test.ts`)。Meta の読みは直った (検査 (b) の `tableCase`) が、Worker の確かめが `no such table: main.T` で断り、文は Meta に届かない。「段 1 の続き」で直った (`test/create-index-table-case.test.ts`。31 の残りの `CREATE UNIQUE INDEX i ON u (EMAIL)` も) |
 | 45 (`INTEGER PRIMARY KEY DESC`) | 直った (`test/integer-primary-key-desc.test.ts`)。別名でない主キーなので、値を省いた行は、主キーの NULL として `unsupported:` で断る (値で決まる拒否。前は番号を振っていた) |
 
 44 と 31 の残りの持ち主は `Db.assertReplays` である。
@@ -582,11 +582,98 @@ Worker の SQLite (`openScratch`) を `parseDdl` の前に開いて渡せば直�
 
 ### 段 2 に要るもの
 
-- `Db.assertReplays` に scratch を渡す (上)。そうすると、構文木の読みを使う所は試験だけになる。比べ合わせの検査として残すか、消すかを決める。
-- ほかの名指しも、書いたとおりの綴りで引いている (コードを読んだ結果で、再現の試験はまだない)。`DROP TABLE T`、`DROP INDEX IX`、`ALTER TABLE T ...`、表があるときの `CREATE TABLE IF NOT EXISTS T` (SQLite は何もしないが、D∞ は `there is already a table named T` で断る)、`CREATE INDEX IF NOT EXISTS IX`。問題 44 と同じ不変条件 (規則 4) で、同じ作り (scratch の `sqlite_master` で名前を解く) で直る。検査 (b) の生成器は、まだこれらを作らない。`main.` を付けた名前 (`CREATE TABLE main.x`) は、段 1 の前から TypeError で落ちる (`ident` が名前を取れない)。再現は `test/open/ddl-name-case.test.ts` にある。
+- `Db.assertReplays` に scratch を渡す (上)。そうすると、構文木の読みを使う所は試験だけになる。比べ合わせの検査として残すか、消すかを決める。「段 1 の続き」で、渡し、構文木の読みは試験のために残した。
+- ほかの名指しも、書いたとおりの綴りで引いている (コードを読んだ結果で、再現の試験はまだない)。`DROP TABLE T`、`DROP INDEX IX`、`ALTER TABLE T ...`、表があるときの `CREATE TABLE IF NOT EXISTS T` (SQLite は何もしないが、D∞ は `there is already a table named T` で断る)、`CREATE INDEX IF NOT EXISTS IX`。問題 44 と同じ不変条件 (規則 4) で、同じ作り (scratch の `sqlite_master` で名前を解く) で直る。検査 (b) の生成器は、まだこれらを作らない。`main.` を付けた名前 (`CREATE TABLE main.x`) は、段 1 の前から TypeError で落ちる (`ident` が名前を取れない)。再現は `test/open/ddl-name-case.test.ts` にある。「段 1 の続き」で直った (ただし、名前は sqlite_master ではなく表定義から引き、SQLite に比べさせる。`test/ddl-name-case.test.ts`)。
 - 表の UNIQUE の列の並びの COLLATE、部分 index と式の UNIQUE index、shard key を含まない BINARY 以外の照合順序を受け付ける。どれも `UniqueKeyDef` の `collations`、`exprs`、`where` に入れる。照合順序は `pragmaConstraints` の index の照合順序 (`indexParts` の `coll`) から取る。
 - 列の照合順序 (`TableDef.collation`) は、まだ構文木から読む (「未解決の問題 31」の使い方の 4)。
 - 本番の DO の SQLite で、照合順序のキーの検査と、PRAGMA の表関数を流す (「決めたこと」の 7。承認された Cloudflare での計測)。
+
+## 段 1 の続き (2026-11-18): DDL の名前
+
+`a91de81` (ブランチ `foundation-4`) の上で、DDL が名指す表、view、index の名前を、SQLite の比べ方で引くようにした。未解決の問題 44 (CREATE INDEX の ON の表の綴り) と 68 (DROP TABLE、DROP INDEX、ALTER TABLE、IF NOT EXISTS、`main.` の名前) を閉じた。
+カタログ、保存の形式、通信の版は変わらない。
+
+### 検査
+
+新しい検査 `test/ddl-names.test.ts` (部品は `test/ddl-names.ts`) は、表、index、view の名前を、大文字と小文字、引用の仕方、`main.` と `temp.` とない schema の名前の付け方を変えて書いた DDL の列を作る。
+名前は 1 つの小さな集まりから取り、大文字と小文字だけが違う名前が、表、index、view の間でぶつかる。`té` は ASCII でない文字の大文字と小文字を持つ (SQLite では `té` と `tÉ` は別の名前である)。
+列を Db (シミュレータの 1 から 4 シャード) と node:sqlite に流し、文の成否と誤りの種類、Meta が記録した表定義 (表、index とその表、view、表の列)、Worker の SQLite が再生した履歴、表と view の行を、1 文ずつ比べる。
+最後に、静止した状態の不変条件 (`quiescentProblems`) を確かめる。
+`unsupported:` の拒否は、挙げた形 (`REFUSALS`) だけを数え、ほかは違いにする。
+
+| 実行 | seed 1 から 2,000 で落ちた数 |
+|---|---|
+| `a91de81` | 1,989。seed ごとの最初の違いは、`main.` か `temp.` かない schema の付いた名前の TypeError が 1,090、SQLite が通す文の誤った拒否 (定義と違う綴りの DROP TABLE、ALTER TABLE、DROP VIEW、IF NOT EXISTS など) が 364、両方が断るが誤りの種類が違うもの (`CREATE INDEX i ON ない表` で、表を引く前に index の名前の衝突で断る、など) が 477、SQLite が断る文を通したもの (`DROP VIEW IF EXISTS t` で t が表、など) が 30、記録した表定義か行が違うもの (`DROP TABLE IF EXISTS u` で表が `U` のとき、何もしない) が 28 |
+| 直した後 | 0 (既知の欠陥の 3 つに当たる 487 文を流さずに数えた。`OPEN=1` で伏せないと 154) |
+| 直した後、欠陥のスイッチ `ddlNamesAsWritten` (名前を書いてある綴りのまま引く) | seed 1 から 40 の 36 (試験 "fails on names read as written") |
+
+### 名前を引く所
+
+文が名指すもの (DROP TABLE、DROP INDEX、DROP VIEW、ALTER TABLE、CREATE INDEX の ON の表) と、作る名前の衝突 (IF NOT EXISTS を含む) は、`src/sql/ddl.ts` の `Names` が引く。
+候補は表定義 (`SchemaView`) の、利用者から見える表、view、index の名前で、比べるのは parseDdl に渡った scratch の SQLite である (`src/sql/resolve.ts` の `findObject`。`SELECT key FROM json_each(?) WHERE value = ? COLLATE NOCASE`)。
+`COLLATE NOCASE` の畳み方は、SQLite が名前を比べる畳み方 (ASCII だけ) と同じである。
+引いたものは定義の綴りで使う (シャードへ送る文、消す表、捕捉の trigger の名前、index の表、取引が読んだ表の DROP の guard)。
+
+scratch の sqlite_master は引かない。
+parseDdl に渡る scratch は 2 つあり、Meta の SQLite (シャードの形の写し) には、view と、シャードをまたぐ UNIQUE index の利用者の名前がない (`__gidx_<名前>` の表と `__gidx_<名前>__rows` の index だけがある)。
+Worker が確かめた後でも、Meta は文を解釈し直し (`prepareDdl` は、Worker が何もしないと判じた文も Meta へ送る)、記録するのは Meta の解釈である。
+sqlite_master を引くと、Meta が view と index の名前で違う答えを出す。
+表定義の名前を SQLite に比べさせれば、どちらの scratch でも同じ答えになる。
+
+表定義の名前が SQLite の名前と同じであることは、Worker が確かめる (`Db.assertReplays` の `assertSameObjects`)。
+Worker は、履歴を再生した自分の SQLite を parseDdl に渡し、文をそこで実行し、実行の後の sqlite_master の表、view、index (と index の表) が、いまの表定義に解釈を当てたもの (畳み込みと同じ `applyParsed`) と同じであることを確かめる。
+違えば、記録の前に内部の誤りで止める (履歴は書き換えられない)。
+何もしない DDL も、Worker の SQLite で実行する (`CREATE INDEX IF NOT EXISTS i ON ない表` を、SQLite と同じく断る)。
+
+D∞ が断った文を SQLite も断るなら、Worker は SQLite の誤りを返す。
+誤りの文言と種類が SQLite と同じになる (`table "T" already exists`、`no such table: main.v`、`use DROP VIEW to delete view v` など)。
+形の拒否 (`unsupported:`、文が 1 つでない DDL) と、SQLite が通す文 (内部の名前) は、D∞ の誤りのままである。
+`Names` の確かめの順も SQLite に合わせた (CREATE INDEX は表を引いてから index の名前の衝突を見る。DROP TABLE で view を名指すのは IF EXISTS でも誤り)。
+`ALTER TABLE ... RENAME COLUMN` と `DROP COLUMN` は、表があるかどうかより先に断る。
+
+### `main.` の名前
+
+SQLite と同じく受け付ける。
+Drizzle (drizzle-orm 0.45.4 の sqlite-core、drizzle-kit 0.31.11) は、SQLite の文に schema を書かない (表に schema を付ける公開の手がない) ので、Drizzle の文には出ない。
+受け付けるのは、SQLite が受け付けるからであり、行を読み書きする文では前から受け付けていたからである (形で断ると、DDL だけが断る)。
+`main` (大文字と小文字は問わない。比べるのは SQLite) は、書かないのと同じである。
+`temp` は、CREATE TABLE と CREATE VIEW では形で断り (`unsupported: TEMP tables`、`unsupported: TEMP views`。TEMP の view は前は普通の view として記録した)、ほかの文ではないものとして扱う (`no such table: temp.t`。D∞ には TEMP のものがない)。
+ほかの schema の名前は、SQLite と同じく `unknown database` で断る (DROP と ALTER では、ないものとして扱う)。
+
+### ASCII でない文字の大文字と小文字
+
+DDL の名前は SQLite の比べ方になったが、ほかの層はまだ名前を JS の toLowerCase (Unicode の大文字と小文字を畳む) で比べる (プランナの `findTable` と `findView`、カタログの epoch と fence の鍵 `objectKey`)。
+`té` と `tÉ` を 2 つの表として作らせると、行を別の表に読み書きし、DDL が別の表を止め得る。
+そこで、もうある名前と ASCII でない文字の大文字と小文字だけが違う新しい名前は、形で断る (`Names.assertNoTwin`。表定義で決まり、毎回同じに断る)。
+前は、名前の衝突として `there is already a table named Té` で断っていた。
+表が 1 つでも、行を読み書きする文は `tÉ` を `Té` で引く (`test/open/dml-name-unicode-case.test.ts`)。
+持ち主はプランナとカタログの名前の比べ方で、直したら `assertNoTwin` を外す。
+
+### 構文木の読みを残すか
+
+残す。ただし試験だけが使う。
+本番の呼び出しは、Worker も Meta も scratch を渡す。
+構文木の読み (scratch を渡さない parseDdl。`treeConstraints`) は、表定義だけを用意して DDL の解釈を呼ぶ試験 (パーサの突き合わせ `test/parser-oracle.test.ts`、`test/catalog.test.ts`) の唯一の読みで、PRAGMA の読みと突き合わせる別の読み (`compareReadings`) として段 1 の「ずれ」の 3 を見つけた。
+名前は書いてある綴りのまま引くと定義する (SQLite の比べ方をまねない)。
+問題 44 が段 1 の後まで残ったのは、Worker の呼び出しが scratch を渡さず、黙ってこの読みを使っていたからである。
+scratch を必須にする手もあったが、上の試験を書き直すことになるので、取らなかった。
+
+### 見つけた、名前の解決の外の欠陥
+
+検査は、ほかに 4 つの欠陥を見つけた。どれも 1 シャードでも起きる。
+再現を `test/open/` に置き、検査は当たる文を流さずに数える (`knownOpen`。`OPEN=1` で伏せない)。
+
+| 欠陥 | 再現 | 持ち主 |
+|---|---|---|
+| 行を読み書きする文が、ASCII でない文字の大文字と小文字だけが違う表を名指すと、その表を読み書きする | `test/open/dml-name-unicode-case.test.ts` | プランナとカタログの名前の比べ方 |
+| 名前を変えた表を読む view を読む文が `no such table` で失敗する。SQLite は RENAME TO で view の文を書き換えるが、プランナはカタログに記録した書き換える前の文で表を引く | `test/open/view-after-rename.test.ts` | カタログの view の文 (RENAME TO) か、view を読むプランナ |
+| シャードをまたぐ UNIQUE のある表の名前を変えた後、元の名前で同じ形の表を作ると、内部の index の表の名前 (`__gidx_t_0_key`) がぶつかって断る | `test/open/global-unique-after-rename.test.ts` | 内部の index の名前の付け方 (`createTable`) |
+| RENAME TO の後、id を書かない INSERT が、もうある行の rowid を振られて UNIQUE の誤りになる (採番は表の名前ごと) | `test/open/rowid-after-rename.test.ts` (検査は INSERT に id を書いて避ける) | 採番 (Meta の `__seq` と `Db.nextId`) |
+
+### 段 2 に残すもの
+
+- 列の名前の解決は段 1 のままである。ALTER TABLE ... ADD COLUMN の列の名前と照合順序は、まだ構文木から読む (重複は Worker と Meta の SQLite が断る)。
+- 上の 4 つの欠陥。ASCII でない文字の名前は、プランナとカタログの名前の比べ方が SQLite の比べ方になるまで、形で断る。
 
 ## 危険
 

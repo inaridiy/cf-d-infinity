@@ -530,6 +530,10 @@ Replays: ranged-write-in-begin-takes-no-lock and wound-wait-tie.
   transaction applied, rows moved by a split, a read at an older time). No model covers value encoding. Used in int64 ("finds the
   rounding in a transaction across shards (roundedImages) ..." and "... in rows moved by a shard split ..."); with
   `FAULT=roundedImages`, every int64 scenario test fails and typed-diff fails on seeds 1, 3 and 6 of its first block. Added 2026-11-15.
+- `ddlNamesAsWritten` (`ddlFaults.namesAsWritten` in `src/sql/ddl.ts`, `FAULT=ddlNamesAsWritten`): the DDL interpreter looks up the
+  tables, views and indexes a statement names, and the schema name, by the spelling as written instead of letting SQLite compare
+  them (the code until 2026-11-18, except that `main.` names no longer crash). No model covers name resolution. Used in ddl-names
+  ("fails on names read as written (ddlNamesAsWritten)": 36 of the first 40 seeds fail). Added 2026-11-18.
 
 ## Notes
 
