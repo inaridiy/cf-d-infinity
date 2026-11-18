@@ -206,6 +206,22 @@ export interface ClientFaults {
   // ---- 1 つの取引の文を並べる (同じ節の 5) ----
   /** 1 つの取引 (か接続) の利用者の文を、受け取った順に並べず、並べて実行する (2026-11-18 までの形)。 */
   overlapStatements?: boolean;
+  // ---- 行ロックを失った取引の COMMIT (同じ節の 4、未解決の問題 59、モデル M24d) ----
+  /**
+   * COMMIT が書き込み禁止だけで断られても、DDL を取り消させず、取引を競合で失敗させる (2026-11-18 までの形。M24d の m24d_red_today、
+   * WOUND_COMMIT = 0)。書いたときのロックを 1 つでも持ち続けた取引が、DDL のために失敗する。
+   */
+  commitNoWound?: boolean;
+  /**
+   * COMMIT が書き込み禁止だけで断られたら、DDL を取り消させず、禁止が解けるのを待ってからやり直す (M24d の m24d_red_wait、
+   * WOUND_COMMIT = 2)。DDL は取引のほかのシャードのロックを待つので、互いに DDL の待ちの期限まで待ち、DDL が SQLITE_BUSY になる。
+   */
+  commitWaitsFence?: boolean;
+  /**
+   * 確定のやり直しを、最初の試みと同じ 2PC の ID で行う (やり直しの回数を指紋に入れない。M24d の m24d_red_same_id、NEW_ID を外す)。
+   * DDL を取り消させただけでは中身が変わらないので、anchor は、同じ ID の、記録した中止を答える。
+   */
+  retrySameCommitId?: boolean;
 }
 
 /**
@@ -2357,11 +2373,14 @@ export class Txn extends ReadScope {
     // 断られた試みは、何も適用していない (1 シャードの確定は適用の前に断り、2PC は anchor が中止を記録して intent を消す)。やり直しは、
     // 参加者と範囲が変わるので、別の 2PC の ID になる。取り直す回数は、取引の間に起きた移動の数で抑えられる (より新しい範囲表が
     // あるときだけやり直す)。行ロックを取って読んだ範囲が動いていれば、取り替えるところ (follow) の競合で断る。
-    // やり直しの prepare が、ok と答えた参加者に、中止した前の試みの intent を見つけると、別の取引のものとして断る (`intent on`)。
-    // 同じ取引の中止した試みの intent を数えない規則 (M23k と M24d の OWN_ABORTED) は、シャードの prepare の規則で、まだない。
+    // やり直しの要求は、anchor が中止と答えた前の試みの 2PC の ID を運ぶ (aborted)。参加者は、その intent を、確かめる前に片付ける
+    // (M23k と M24d の OWN_ABORTED。片付けないと、やり直しの prepare が前の試みの abort より先に届いたとき、自分の intent を別の取引の
+    // ものとして `intent on` で断る)。
     // やり直す回数は数えず、文の期限で抑える (M23m。retryCommit)。受け取り中のシャードの `migrating` も、待ってからやり直す。
+    // 書き込み禁止だけで断られた確定は、DDL を取り消させてから、やり直す (M24d の WOUND_COMMIT。woundAtCommit)。
     // 欠陥のスイッチ noRehome は、分け直さず、やり直さない。
-    const waits = { waits: 0 };
+    const waits = { waits: 0, wounds: 0 };
+    const aborted: string[] = [];
     for (let swaps = 0; ; swaps++) {
       // 読んだ範囲を、いまの範囲表の持ち主へ分け直す (rehome)。分け直した先の持ち主は、取引の T が、その範囲を受け持ち始めた時刻より
       // 前なら断る (kernel.ts の assertOwned)。
@@ -2391,13 +2410,17 @@ export class Txn extends ReadScope {
       });
       const T = this.T ?? 0;
       const epoch = this.cat.epoch;
-      // COMMIT は lease を延ばさない (終わった取引の文は、ロックを延ばさない)。いまの版と残りを運ぶ。
+      // COMMIT は lease を延ばさない (終わった取引の文は、ロックを延ばさない)。いまの版と残りを運ぶ。悲観の取引は、行ロックの持ち主と、
+      // ロックを持つ表も運ぶ (M24d。COMMIT を、その表の行ロックを持つ取引の文として扱う)。
       const lease = this.leaseNow();
+      const lock = this.commitLock(lease);
+      const carried = { ...(lease ? { lease } : {}), ...(lock ? { lock } : {}), ...(aborted.length > 0 ? { aborted: [...aborted] } : {}) };
       let res: CommitRes;
+      let attemptId: string | null = null;
       try {
         if (parts.length === 1) {
           const p = parts[0]!;
-          res = await this.db.shardOf(p.shard).commitLocal({ txn: this.id, T, writes: p.writes, spans: p.spans, deps: p.deps, epoch, ...(lease ? { lease } : {}) });
+          res = await this.db.shardOf(p.shard).commitLocal({ txn: this.id, T, writes: p.writes, spans: p.spans, deps: p.deps, epoch, ...carried });
         } else {
           // anchor は最後に prepare するので refresh が要らない。未保護の span が多い参加者を選ぶ。
           const score = (p: (typeof parts)[number]) =>
@@ -2411,12 +2434,14 @@ export class Txn extends ReadScope {
           // 競合で片方が断られる。同じ中身の再送は同じ ID なので、anchor の記録から同じ答えを返す。指紋は SHA-256 で、利用者が
           // 中身を選んでも衝突を作れない。行ロックは取引の ID のままで、シャードは ID の # の前で自分のロックを見分ける (lockIdOf)。
           // やり直しは、中身が同じでも別の ID にする (やり直しの回数を指紋に入れる)。受け取り中の参加者が断った試みは、同じ参加者と
-          // 範囲でやり直すので、同じ ID では、anchor が記録した中止を答える (M24d の NEW_ID と同じ規則)。最初の試みの ID は変えない。
+          // 範囲でやり直すので、同じ ID では、anchor が記録した中止を答える (M24d の NEW_ID と同じ規則)。DDL を取り消させた後のやり直しも
+          // 同じである。最初の試みの ID は変えない。欠陥のスイッチ retrySameCommitId は、やり直しの回数を入れない。
           const content = [T, parts.map((p) => [p.shard, p.writes, p.spans, p.deps])];
           const txn = this.db.faults.commitIdIsTxn ? this.id
-            : `${this.id}#${sha256Text(encode(swaps === 0 ? content : [...content, swaps])).slice(0, 32)}`;
+            : `${this.id}#${sha256Text(encode(swaps === 0 || this.db.faults.retrySameCommitId ? content : [...content, swaps])).slice(0, 32)}`;
+          attemptId = txn;
           try {
-            res = await anchor.commit({ txn, T, participants: parts, epoch, ...(lease ? { lease } : {}) });
+            res = await anchor.commit({ txn, T, participants: parts, epoch, ...carried });
           } catch (e) {
             const st = await anchor.status({ txn }); // 応答不明は status で決着を知る。
             if (st.status === "committed") res = { ok: true, c: st.c };
@@ -2426,16 +2451,65 @@ export class Txn extends ReadScope {
         }
       } catch (e) {
         if (moved(e) && (await this.retryCommit(e, waits))) continue;
+        // 1 シャードの確定は、書き込み禁止を TableLocked で断る。
+        if (await this.woundAtCommit(e, owned, waits)) continue;
         throw e;
       }
       if (!res.ok) {
+        // anchor は、中止を記録してから答えている。やり直しの要求は、この試みの ID を運ぶ (OWN_ABORTED)。
+        if (attemptId !== null) aborted.push(attemptId);
         const refused = new Error(res.reason);
         if (moved(refused) && (await this.retryCommit(refused, waits))) continue;
+        if (await this.woundAtCommit(refused, owned, waits)) continue;
         throw commitRefusal(res.reason);
       }
       this.commitTs = res.c;
       this.db.observe(res.c);
       return;
+    }
+  }
+
+  // ---- 行ロックを失った取引の COMMIT (docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の 4、未解決の問題 59、
+  // モデル M24d) ----
+
+  /** 悲観の取引の COMMIT が運ぶ、行ロックの持ち主 (取引の ID、開始時刻、lease、行ロックを持つ表)。楽観の取引は運ばない。 */
+  private commitLock(lease: TxnLease | undefined): LockOwner | undefined {
+    if (!this.pessimistic || !this.lockOwner) return undefined;
+    return { ...this.lockOwner, ...(lease ? { lease } : {}), ...(this.lockTables.size > 0 ? { holds: [...this.lockTables] } : {}) };
+  }
+
+  /**
+   * 確定が、書き込み禁止だけで断られた (e。M24d の WOUND_COMMIT)。取引が、その表の行ロックを持つ (と信じる) なら、Meta に、その試みを
+   * 取り消させ (M24c の ONE_RESTART: Meta は、同じ手で、やり直しの prepare を記録する)、取り消しの後の範囲表の epoch を運ぶようにして
+   * (断ったシャードは、取り消しの記録を、やり直しの要求で適用する)、true を返す。呼び出し側は、新しい 2PC の ID でやり直す (NEW_ID)。
+   * 断ったシャードは、確かめてから、書こうとした行のロックを取引に与えている (HOLD_COMMIT と VALIDATE_FIRST)。そのロックと、中止の abort が
+   * 与え直すロック (KEEP_LOCKS) は、やり直しの prepare を待たせ、取引の終わりの unlock で放す (確定の参加者を、ロックを持ち得るシャードに
+   * 足す)。全部のシャードが ok と答えた試みも取り消させる (持ち主の決めた WOUND_PREPARED の案 A。そういう試みに当たるのは、書いたときの
+   * ロックを全部失った取引だけである)。取り消させる回数は、書き込みの文と同じ LOCK_WAITS で抑える (断ったシャードはロックを持つので、
+   * 同じシャードで 2 度当たるのは、その間にそのシャードが再起動したときだけである)。
+   * 行ロックを持たない取引 (楽観の取引) の確定は、取り消させない (DDL の待ちの間の楽観の取引の COMMIT は、どの置き場所でも SQLITE_BUSY)。
+   * 欠陥のスイッチ commitNoWound は、取り消させない (2026-11-18 までの形)。commitWaitsFence は、取り消させずに、禁止が解けるのを待つ。
+   */
+  private async woundAtCommit(e: unknown, owned: Map<string, Change[]>, s: { wounds: number }): Promise<boolean> {
+    const f = this.db.faults;
+    const fence = tableLockOf(e);
+    if (!fence || !this.holdsLocksOn(fence.table) || f.commitNoWound || s.wounds >= LOCK_WAITS) return false;
+    s.wounds++;
+    for (const shard of owned.keys()) this.lockShards.add(shard);
+    if (f.commitWaitsFence) await this.untilUnfenced(fence.table, fence.epoch);
+    else await this.db.cluster.abort(fence.epoch, `a transaction that holds row locks on ${fence.table} reached the table's write lock at COMMIT, so the schema change was withdrawn to be run again`, true).catch(() => undefined);
+    this.adopt(await this.db.freshCatalog());
+    return true;
+  }
+
+  /** 欠陥のスイッチ commitWaitsFence: 表 table の書き込み禁止 (epoch の試み) が解けるまで、確定の期限のうち、待つ。 */
+  private async untilUnfenced(table: string, epoch: number): Promise<void> {
+    const until = this.deadline();
+    const key = objectKey(table);
+    for (let i = 0; this.db.rt.now() < until; i++) {
+      const open = (await this.db.freshCatalog()).open;
+      if (!open || (open.epoch !== epoch && !open.fence.some((t) => objectKey(t) === key))) return;
+      await pause(this.db.rt, i, until);
     }
   }
 
