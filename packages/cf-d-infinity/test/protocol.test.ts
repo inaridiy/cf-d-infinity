@@ -46,6 +46,14 @@ function wireSample(): string {
   const written = { changes: [change], inserted: [{ table: "t", pk: keyString([1n]) }], count: 1 } satisfies Partial<ExecRes>;
   // 表定義の遷移の prepare を適用したかを尋ねる要求と、その答え (版 8 から。docs/design-catalog-epoch.md の段 3)。
   const prepared: [Parameters<ShardApi["prepared"]>[0], Awaited<ReturnType<ShardApi["prepared"]>>] = [{ epoch: 9 }, { ok: false, reason: "CHECK constraint failed" }];
+  // 確定の要求は、悲観の取引の行ロックの持ち主 (lock) と、同じ取引の中止と決まった前の試みの 2PC の ID (aborted) を運ぶ (版 18 から。
+  // docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の 4、M24d)。
+  const lock = { txn: "t-1", start: 1000, lease: { epoch: 2, ms: 6500 }, holds: ["t"] };
+  const commit: [Parameters<ShardApi["commit"]>[0], Parameters<ShardApi["prepare"]>[0], Parameters<ShardApi["commitLocal"]>[0]] = [
+    { txn: "t-1#ab", T: 5, participants: [{ shard: "s0", writes: [change], spans: [], deps: [{ name: "t", epoch: 4, write: true }] }], epoch: 7, lease: lock.lease, lock, aborted: ["t-1#aa"] },
+    { txn: "t-1#ab", T: 5, writes: [change], spans: [], anchor: "s1", deps: [{ name: "t", epoch: 4, write: true }], epoch: 7, lease: lock.lease, lock, aborted: ["t-1#aa"] },
+    { txn: "t-1", T: 5, writes: [change], spans: [], deps: [{ name: "t", epoch: 4, write: true }], epoch: 7, lock, aborted: ["t-1#aa"] },
+  ];
   return [
     JSON.stringify(values, (_k, x) => (x instanceof Uint8Array ? { u8: [...x] } : typeof x === "bigint" ? { int: String(x) } : typeof x === "number" && !Number.isFinite(x) ? String(x) : x)),
     encode(change),
@@ -54,6 +62,7 @@ function wireSample(): string {
     moveSample(),
     encode(written),
     encode(prepared),
+    encode(commit),
     encode(renew),
     encode(forwarded),
     encode(refresh),
@@ -79,7 +88,9 @@ function moveSample(): string {
   const want = [{ g, from: null }, { g, at }] satisfies PieceWant[];
   // piece は、行の生きている行ロックを、取引の lease の版と期限と一緒に運ぶ (版 14 から。不変条件 F)。
   const locks = [{ table: "t", pk: keyString([1]), txn: "t-1", start: 1000, holds: ["t"], epoch: 2, until: 7500 }];
-  const payload = { g, range: part, after: null, epoch: 11, upTo: at, m: 1024, rows: [{ table: "t", row: ["i1", null, "tx"] }], intents: [], locks, schema: 3 } satisfies PiecePayload;
+  // piece が運ぶ intent は、悲観の取引の行ロックの持ち主 (lock) を持つ (版 18 から。保存の形式の版 10。M24d の KEEP_LOCKS)。
+  const intents = [{ tbl: "t", pk: keyString([1]), sk: keyString(["a"]), txn: "t-1#ab", anchor: "s1", prepare_ts: 900, change: "{}", lock: JSON.stringify({ txn: "t-1", start: 1000, until: 7500, epoch: 2 }) }];
+  const payload = { g, range: part, after: null, epoch: 11, upTo: at, m: 1024, rows: [{ table: "t", row: ["i1", null, "tx"] }], intents, locks, schema: 3 } satisfies PiecePayload;
   // 子から親への移動の要求は move-start の epoch を運び、進める側の drain も、その epoch を名指しする (版 9 から)。
   const pull = { ...range, want, to: "s1", maxBytes: 1_000_000, epoch: 11 } satisfies Parameters<ShardApi["pull"]>[0];
   const drain = { ...range, epoch: 11 } satisfies Parameters<ShardApi["drain"]>[0];
@@ -107,6 +118,7 @@ const WIRE: Record<number, string> = {
   14: "ad15405a6a67e3d5",
   // 版 15 と 16 は、同じ日にほかの切れが使う (合わせるときに数え直す)。
   17: "731f8da5f1a89203",
+  18: "814ecd534b36bec1",
 };
 
 describe("protocol version", () => {

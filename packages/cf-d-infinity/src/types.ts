@@ -301,6 +301,19 @@ export interface PrepareReq {
   epoch: number;
   /** 悲観の取引の lease (いまの版と残り)。COMMIT は lease を延ばさないが、延長が届かなかったシャードが、同じ期限に揃う。 */
   lease?: TxnLease;
+  /**
+   * 悲観の取引の行ロックの持ち主 (取引の ID、開始時刻、lease、行ロックを持つ表。版 18 から。M24d)。COMMIT を、その表の行ロックを持つ
+   * 取引の文として、書き込みの文と同じに扱うために運ぶ。シャードは、表の prepare の適用を待っている間も、holds の表の行ロックを持つ
+   * 取引の COMMIT を通し (M24c の「持つ」はどのシャードでもよい)、開いている試みの書き込み禁止に当たった COMMIT の行のロックを、確かめて
+   * から与え (HOLD_COMMIT、VALIDATE_FIRST)、置いた intent に持ち主を書いておく (中止の abort が、ロックに戻す。KEEP_LOCKS の (2))。
+   * 楽観の取引は運ばない。
+   */
+  lock?: LockOwner;
+  /**
+   * 同じ取引の、中止と決まった前の試みの 2PC の ID (版 18 から。M24d と M23k の OWN_ABORTED)。anchor は、中止を記録してから Worker に
+   * 答えるので、Worker が知る中止は、記録された中止である。シャードは、確かめる前に、それらの intent を、中止の abort と同じく片付ける。
+   */
+  aborted?: string[];
 }
 export type PrepareRes = { ok: true; prepareTs: Ts } | { ok: false; reason: string };
 
@@ -375,6 +388,9 @@ export interface CommitReq {
   epoch: number;
   /** 悲観の取引の lease (PrepareReq と同じ)。anchor は、参加者への prepare に載せる。 */
   lease?: TxnLease;
+  /** 悲観の取引の行ロックの持ち主と、中止と決まった前の試み (PrepareReq と同じ。版 18 から)。anchor は、参加者への prepare と、自分の prepare に載せる。 */
+  lock?: LockOwner;
+  aborted?: string[];
 }
 export type CommitRes = { ok: true; c: Ts } | { ok: false; reason: string };
 
@@ -835,6 +851,30 @@ export interface Faults {
    * DDL の後ろで待っていた取引が、その間にロックを得る。
    */
   woundWithoutRestart?: boolean;
+  // ---- 行ロックを失った取引の COMMIT (未解決の問題 59、64、M24d。docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の 4) ----
+  /**
+   * COMMIT の書き込みが、開いている試みの書き込み禁止に当たったシャードが、断るときに、その行のロックを取引に与えない (M24d の
+   * m24d_red_no_hold。HOLD_COMMIT を外す)。Worker が DDL を取り消させた後、そのシャードは、やり直しの prepare を、ロックがないので
+   * すぐに適用し、やり直した COMMIT が、同じシャードで、また当たる。
+   */
+  commitNoHold?: boolean;
+  /**
+   * 書き込み禁止に当たった COMMIT の行のロックを、その書き込みを確かめる前に与える (M24d の m24d_red_unvalidated。VALIDATE_FIRST を外す)。
+   * ロックが再起動で消えていた間に別の接続が書いた行のロックを、取引が持ち、Worker は DDL を取り消させてから、確かめの競合で失敗する。
+   */
+  commitGrantUnvalidated?: boolean;
+  /**
+   * 2PC の prepare が、どの出口でも、取引の行ロックを全部放し、中止の abort は intent を消すだけで、ロックを与え直さない (2026-11-18 までの
+   * 形。M24d の m24d_red_release。KEEP_LOCKS を外す)。prepare を通した参加者の行は、中止の後、何にも守られず、待っていた DDL の prepare か
+   * 別の接続の書き込みが先に通る。ロックを取って読んだだけの行 (intent のない行) は、prepare の後、何にも守られない (未解決の問題 64)。
+   */
+  prepareReleasesLocks?: boolean;
+  /**
+   * やり直しの prepare が、同じ取引の、中止と決まった前の試みの intent を、別の取引の intent として競合に数える (2026-11-18 までの形。
+   * M24d の m24d_red_own_intent、M23k の m23k_red_own_intent。OWN_ABORTED を外す)。前の試みの abort より先に、やり直しの prepare が
+   * 届くと、取引は `intent on` で失敗する。
+   */
+  ownAbortedIntentConflicts?: boolean;
   /**
    * 表定義の変更の床を、シャードに 1 つだけ持つ (段 3 の形。M24 の m24_floor_red_global)。どの DDL の commit も、全部の表の、床より古い
    * 時刻の読み戻しと refresh と述語の検証を断る。
@@ -1194,8 +1234,13 @@ export class ReadTooOld extends Error {
 // 先に届いた延長として覚える。版 14 の親は印を付けないので、版 17 の子は、その親の延長を覚えず、応答が飛んでいる間に延ばしたロックが、
 // 最初の lease で切れる。版 14 の子は印を見ないので、切れたロックを生き返らせる。版 14 の要求は受け付けない。版 15 と 16 は、同じ日に
 // ほかの切れが使う (合わせるときに数え直す)。
-export const PROTOCOL_VERSION = 17;
-export const MIN_PROTOCOL_VERSION = 17;
+// 版 18 (2026-11-18): 確定の要求 (commit、commitLocal、prepare) が、悲観の取引の行ロックの持ち主 (lock) と、同じ取引の中止と決まった前の
+// 試みの ID (aborted) を運ぶ (docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の 4、モデル M24d)。pull が運ぶ intent は、
+// 取引の行ロックの持ち主の列 (lock。保存の形式の版 10) を持つ。版 17 の Worker の COMMIT は持ち主を運ばないので、版 18 のシャードは、
+// 書き込み禁止に当たった COMMIT にロックを与えず、中止の abort もロックに戻さない。版 17 の親は intent の持ち主を運ばない。版 17 の
+// 要求は受け付けない。
+export const PROTOCOL_VERSION = 18;
+export const MIN_PROTOCOL_VERSION = 18;
 
 export class VersionSkew extends Error {
   readonly retryable = true;
@@ -1334,8 +1379,14 @@ export function utf8Length(s: string): number {
  * 版 9 (2026-11-18): 範囲の移動で行ロックを運んだ親が、運んだ先の記録 __carried を持つ (docs/design-refresh-across-move.md の不変条件 F、
  * 持ち主の判断 8 の案 B。モデル M23e の DURABLE)。再起動した後も、延長と unlock を運んだ先へ転送するためである。版 8 からの移行は書かない。
  * 版 8 のシャードは記録を持たないので、版 8 で運んだロックの延長と unlock を転送できない。
+ *
+ * 版 10 (2026-11-18): 悲観の取引の intent (__intents) が、取引の行ロックの持ち主 (lock。取引の ID、開始時刻、lease の期限と版、持つ表) を
+ * 持つ (docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の 4、モデル M24d の KEEP_LOCKS の (2))。prepare は intent の
+ * 行のロックを放し、中止の abort は、消す intent の行のロックを、この持ち主に与え直す。再起動の後も、範囲の移動で intent が運ばれた先でも
+ * 与え直せるように、intent と一緒に保存する。版 9 からの移行は書かない。版 9 の __intents には列がなく、開くと、移行がないと言って起動を
+ * 拒否する。
  */
-export const STORAGE_FORMAT = 9;
+export const STORAGE_FORMAT = 10;
 
 /** 版 n の保存データを版 n + 1 にする移行。鍵は n である。最初の公開の前の形式は持たない (公開前は後方互換を持たない)。 */
 const STORAGE_MIGRATIONS: Record<number, (b: Backend) => void> = {};

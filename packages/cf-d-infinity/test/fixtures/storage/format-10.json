@@ -1,5 +1,5 @@
 {
- "format": 9,
+ "format": 10,
  "clock": 1000011,
  "meta": [
   "CREATE TABLE __epoch(epoch INTEGER PRIMARY KEY, rec TEXT NOT NULL);",
@@ -27,7 +27,7 @@
   "CREATE TABLE __seq(name TEXT PRIMARY KEY, next INTEGER NOT NULL);",
   "INSERT INTO \"__seq\"(rowid, \"name\", \"next\") VALUES (1, 'logs', 101);",
   "CREATE TABLE __meta(k TEXT PRIMARY KEY, v);",
-  "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 9);",
+  "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 10);",
   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (2, 'lease', '[]');",
   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (3, 'shadow', 18);",
   "CREATE TABLE __cap(seq INTEGER PRIMARY KEY, tbl TEXT NOT NULL, old TEXT, new TEXT);",
@@ -53,7 +53,7 @@
  "shards": {
   "s0": [
    "CREATE TABLE __meta(k TEXT PRIMARY KEY, v);",
-   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 9);",
+   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 10);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (2, 'log_gens', '[8]');",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (3, 'epoch', 1);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (4, 'ceiling', 1025024004);",
@@ -79,7 +79,7 @@
    "INSERT INTO \"__epoch\"(\"epoch\", \"rec\") VALUES (17, '{\"kind\":\"prepare\",\"mode\":\"build\",\"ddl\":{\"sql\":[\"CREATE INDEX \\\"__gidx_logs_msg__rows\\\" ON \\\"logs\\\" (\\\"msg\\\")\"],\"defs\":[{\"name\":\"logs\",\"columns\":[\"msg\",\"at\"],\"pk\":[\"rowid\"],\"shardKey\":[\"rowid\"],\"uniques\":[],\"globalIndexes\":[{\"name\":\"logs_msg\",\"table\":\"__gidx_logs_msg\",\"columns\":[\"msg\"]}],\"implicitRowid\":true,\"rowidAlias\":null,\"skAffinity\":[\"INTEGER\"],\"affinity\":{\"msg\":\"TEXT\",\"at\":\"INTEGER\"},\"collated\":[],\"collation\":{},\"defaults\":[]},{\"name\":\"__gidx_logs_msg\",\"columns\":[\"k\",\"pk\",\"sk\"],\"pk\":[\"k\"],\"shardKey\":[\"k\"],\"uniques\":[],\"globalIndexes\":[],\"implicitRowid\":false,\"rowidAlias\":null,\"skAffinity\":[\"TEXT\"],\"affinity\":{\"k\":\"TEXT\",\"pk\":\"TEXT\",\"sk\":\"TEXT\"},\"collated\":[],\"collation\":{}}],\"drops\":[],\"user\":\"CREATE UNIQUE INDEX logs_msg ON logs(msg)\",\"indexes\":{\"logs_msg\":{\"table\":\"logs\",\"global\":true}},\"changes\":{\"read\":[],\"write\":[\"logs\"],\"views\":[]}},\"fence\":[\"logs\"],\"staging\":{\"sql\":[\"CREATE TABLE \\\"__gidx_logs_msg\\\" (\\\"k\\\" TEXT NOT NULL, \\\"pk\\\" TEXT NOT NULL, \\\"sk\\\" TEXT NOT NULL, PRIMARY KEY (\\\"k\\\"))\"],\"defs\":[{\"name\":\"__gidx_logs_msg\",\"columns\":[\"k\",\"pk\",\"sk\"],\"pk\":[\"k\"],\"shardKey\":[\"k\"],\"uniques\":[],\"globalIndexes\":[],\"implicitRowid\":false,\"rowidAlias\":null,\"skAffinity\":[\"TEXT\"],\"affinity\":{\"k\":\"TEXT\",\"pk\":\"TEXT\",\"sk\":\"TEXT\"},\"collated\":[],\"collation\":{}}]},\"waitUntil\":1005007}');",
    "INSERT INTO \"__epoch\"(\"epoch\", \"rec\") VALUES (18, '{\"kind\":\"commit\",\"of\":17,\"at\":1024007218}');",
    "INSERT INTO \"__epoch\"(\"epoch\", \"rec\") VALUES (19, '{\"kind\":\"move-start\",\"from\":\"s0\",\"to\":\"s3\",\"start\":715784192,\"end\":1431633920}');",
-   "CREATE TABLE __intents(\n      tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, txn TEXT NOT NULL, anchor TEXT NOT NULL,\n      prepare_ts INTEGER NOT NULL, change TEXT NOT NULL, PRIMARY KEY(tbl, pk));",
+   "CREATE TABLE __intents(\n      tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, txn TEXT NOT NULL, anchor TEXT NOT NULL,\n      prepare_ts INTEGER NOT NULL, change TEXT NOT NULL, lock TEXT, PRIMARY KEY(tbl, pk));",
    "CREATE TABLE __cap(seq INTEGER PRIMARY KEY, tbl TEXT NOT NULL, old TEXT, new TEXT);",
    "CREATE TABLE __cap_on(x INTEGER);",
    "CREATE TABLE __fenced(lo INTEGER NOT NULL, hi INTEGER NOT NULL, \"to\" TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0,\n      epoch INTEGER PRIMARY KEY);",
@@ -161,7 +161,7 @@
   ],
   "s1": [
    "CREATE TABLE __meta(k TEXT PRIMARY KEY, v);",
-   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 9);",
+   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 10);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (2, 'log_gens', '[8]');",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (3, 'epoch', 1);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (4, 'ceiling', 1025024003);",
@@ -185,7 +185,7 @@
    "INSERT INTO \"__epoch\"(\"epoch\", \"rec\") VALUES (16, '{\"kind\":\"commit\",\"of\":15}');",
    "INSERT INTO \"__epoch\"(\"epoch\", \"rec\") VALUES (17, '{\"kind\":\"prepare\",\"mode\":\"build\",\"ddl\":{\"sql\":[\"CREATE INDEX \\\"__gidx_logs_msg__rows\\\" ON \\\"logs\\\" (\\\"msg\\\")\"],\"defs\":[{\"name\":\"logs\",\"columns\":[\"msg\",\"at\"],\"pk\":[\"rowid\"],\"shardKey\":[\"rowid\"],\"uniques\":[],\"globalIndexes\":[{\"name\":\"logs_msg\",\"table\":\"__gidx_logs_msg\",\"columns\":[\"msg\"]}],\"implicitRowid\":true,\"rowidAlias\":null,\"skAffinity\":[\"INTEGER\"],\"affinity\":{\"msg\":\"TEXT\",\"at\":\"INTEGER\"},\"collated\":[],\"collation\":{},\"defaults\":[]},{\"name\":\"__gidx_logs_msg\",\"columns\":[\"k\",\"pk\",\"sk\"],\"pk\":[\"k\"],\"shardKey\":[\"k\"],\"uniques\":[],\"globalIndexes\":[],\"implicitRowid\":false,\"rowidAlias\":null,\"skAffinity\":[\"TEXT\"],\"affinity\":{\"k\":\"TEXT\",\"pk\":\"TEXT\",\"sk\":\"TEXT\"},\"collated\":[],\"collation\":{}}],\"drops\":[],\"user\":\"CREATE UNIQUE INDEX logs_msg ON logs(msg)\",\"indexes\":{\"logs_msg\":{\"table\":\"logs\",\"global\":true}},\"changes\":{\"read\":[],\"write\":[\"logs\"],\"views\":[]}},\"fence\":[\"logs\"],\"staging\":{\"sql\":[\"CREATE TABLE \\\"__gidx_logs_msg\\\" (\\\"k\\\" TEXT NOT NULL, \\\"pk\\\" TEXT NOT NULL, \\\"sk\\\" TEXT NOT NULL, PRIMARY KEY (\\\"k\\\"))\"],\"defs\":[{\"name\":\"__gidx_logs_msg\",\"columns\":[\"k\",\"pk\",\"sk\"],\"pk\":[\"k\"],\"shardKey\":[\"k\"],\"uniques\":[],\"globalIndexes\":[],\"implicitRowid\":false,\"rowidAlias\":null,\"skAffinity\":[\"TEXT\"],\"affinity\":{\"k\":\"TEXT\",\"pk\":\"TEXT\",\"sk\":\"TEXT\"},\"collated\":[],\"collation\":{}}]},\"waitUntil\":1005007}');",
    "INSERT INTO \"__epoch\"(\"epoch\", \"rec\") VALUES (18, '{\"kind\":\"commit\",\"of\":17,\"at\":1024007218}');",
-   "CREATE TABLE __intents(\n      tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, txn TEXT NOT NULL, anchor TEXT NOT NULL,\n      prepare_ts INTEGER NOT NULL, change TEXT NOT NULL, PRIMARY KEY(tbl, pk));",
+   "CREATE TABLE __intents(\n      tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, txn TEXT NOT NULL, anchor TEXT NOT NULL,\n      prepare_ts INTEGER NOT NULL, change TEXT NOT NULL, lock TEXT, PRIMARY KEY(tbl, pk));",
    "CREATE TABLE __cap(seq INTEGER PRIMARY KEY, tbl TEXT NOT NULL, old TEXT, new TEXT);",
    "CREATE TABLE __cap_on(x INTEGER);",
    "CREATE TABLE __fenced(lo INTEGER NOT NULL, hi INTEGER NOT NULL, \"to\" TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0,\n      epoch INTEGER PRIMARY KEY);",
@@ -246,7 +246,7 @@
   ],
   "s2": [
    "CREATE TABLE __meta(k TEXT PRIMARY KEY, v);",
-   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 9);",
+   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 10);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (2, 'log_gens', '[8]');",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (3, 'epoch', 1);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (4, 'ceiling', 1025024000);",
@@ -271,7 +271,7 @@
    "INSERT INTO \"__epoch\"(\"epoch\", \"rec\") VALUES (16, '{\"kind\":\"commit\",\"of\":15}');",
    "INSERT INTO \"__epoch\"(\"epoch\", \"rec\") VALUES (17, '{\"kind\":\"prepare\",\"mode\":\"build\",\"ddl\":{\"sql\":[\"CREATE INDEX \\\"__gidx_logs_msg__rows\\\" ON \\\"logs\\\" (\\\"msg\\\")\"],\"defs\":[{\"name\":\"logs\",\"columns\":[\"msg\",\"at\"],\"pk\":[\"rowid\"],\"shardKey\":[\"rowid\"],\"uniques\":[],\"globalIndexes\":[{\"name\":\"logs_msg\",\"table\":\"__gidx_logs_msg\",\"columns\":[\"msg\"]}],\"implicitRowid\":true,\"rowidAlias\":null,\"skAffinity\":[\"INTEGER\"],\"affinity\":{\"msg\":\"TEXT\",\"at\":\"INTEGER\"},\"collated\":[],\"collation\":{},\"defaults\":[]},{\"name\":\"__gidx_logs_msg\",\"columns\":[\"k\",\"pk\",\"sk\"],\"pk\":[\"k\"],\"shardKey\":[\"k\"],\"uniques\":[],\"globalIndexes\":[],\"implicitRowid\":false,\"rowidAlias\":null,\"skAffinity\":[\"TEXT\"],\"affinity\":{\"k\":\"TEXT\",\"pk\":\"TEXT\",\"sk\":\"TEXT\"},\"collated\":[],\"collation\":{}}],\"drops\":[],\"user\":\"CREATE UNIQUE INDEX logs_msg ON logs(msg)\",\"indexes\":{\"logs_msg\":{\"table\":\"logs\",\"global\":true}},\"changes\":{\"read\":[],\"write\":[\"logs\"],\"views\":[]}},\"fence\":[\"logs\"],\"staging\":{\"sql\":[\"CREATE TABLE \\\"__gidx_logs_msg\\\" (\\\"k\\\" TEXT NOT NULL, \\\"pk\\\" TEXT NOT NULL, \\\"sk\\\" TEXT NOT NULL, PRIMARY KEY (\\\"k\\\"))\"],\"defs\":[{\"name\":\"__gidx_logs_msg\",\"columns\":[\"k\",\"pk\",\"sk\"],\"pk\":[\"k\"],\"shardKey\":[\"k\"],\"uniques\":[],\"globalIndexes\":[],\"implicitRowid\":false,\"rowidAlias\":null,\"skAffinity\":[\"TEXT\"],\"affinity\":{\"k\":\"TEXT\",\"pk\":\"TEXT\",\"sk\":\"TEXT\"},\"collated\":[],\"collation\":{}}]},\"waitUntil\":1005007}');",
    "INSERT INTO \"__epoch\"(\"epoch\", \"rec\") VALUES (18, '{\"kind\":\"commit\",\"of\":17,\"at\":1024007218}');",
-   "CREATE TABLE __intents(\n      tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, txn TEXT NOT NULL, anchor TEXT NOT NULL,\n      prepare_ts INTEGER NOT NULL, change TEXT NOT NULL, PRIMARY KEY(tbl, pk));",
+   "CREATE TABLE __intents(\n      tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, txn TEXT NOT NULL, anchor TEXT NOT NULL,\n      prepare_ts INTEGER NOT NULL, change TEXT NOT NULL, lock TEXT, PRIMARY KEY(tbl, pk));",
    "CREATE TABLE __cap(seq INTEGER PRIMARY KEY, tbl TEXT NOT NULL, old TEXT, new TEXT);",
    "CREATE TABLE __cap_on(x INTEGER);",
    "CREATE TABLE __fenced(lo INTEGER NOT NULL, hi INTEGER NOT NULL, \"to\" TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0,\n      epoch INTEGER PRIMARY KEY);",
@@ -357,7 +357,7 @@
   ],
   "s3": [
    "CREATE TABLE __meta(k TEXT PRIMARY KEY, v);",
-   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 9);",
+   "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (1, 'format', 10);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (2, 'log_gens', '[]');",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (3, 'epoch', 1);",
    "INSERT INTO \"__meta\"(rowid, \"k\", \"v\") VALUES (4, 'ceiling', 1025031218);",
@@ -383,7 +383,7 @@
    "INSERT INTO \"__epoch\"(\"epoch\", \"rec\") VALUES (18, '{\"kind\":\"commit\",\"of\":17,\"at\":1024007218}');",
    "INSERT INTO \"__epoch\"(\"epoch\", \"rec\") VALUES (19, '{\"kind\":\"move-start\",\"from\":\"s0\",\"to\":\"s3\",\"start\":715784192,\"end\":1431633920}');",
    "INSERT INTO \"__epoch\"(\"epoch\", \"rec\") VALUES (20, '{\"kind\":\"move-end\",\"of\":19}');",
-   "CREATE TABLE __intents(\n      tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, txn TEXT NOT NULL, anchor TEXT NOT NULL,\n      prepare_ts INTEGER NOT NULL, change TEXT NOT NULL, PRIMARY KEY(tbl, pk));",
+   "CREATE TABLE __intents(\n      tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, txn TEXT NOT NULL, anchor TEXT NOT NULL,\n      prepare_ts INTEGER NOT NULL, change TEXT NOT NULL, lock TEXT, PRIMARY KEY(tbl, pk));",
    "CREATE TABLE __cap(seq INTEGER PRIMARY KEY, tbl TEXT NOT NULL, old TEXT, new TEXT);",
    "CREATE TABLE __cap_on(x INTEGER);",
    "CREATE TABLE __fenced(lo INTEGER NOT NULL, hi INTEGER NOT NULL, \"to\" TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0,\n      epoch INTEGER PRIMARY KEY);",

@@ -16,7 +16,7 @@ import type {
   TxnStatus, Plain, Value,
 } from "../types";
 import {
-  ConflictError, LOCK_LEASE_SLACK_MS, LOCK_TTL_MS, MAX_WRITE_SET_BYTES, Migrating, NotOwner, ReadTooOld, STORAGE_FORMAT, SqlError, TableLocked, WriteOutsideClaim, checkStorageFormat, isWideSpan,
+  ConflictError, LOCK_LEASE_SLACK_MS, LOCK_TTL_MS, MAX_WRITE_SET_BYTES, Migrating, NotOwner, ReadTooOld, STORAGE_FORMAT, SqlError, TableLocked, WriteOutsideClaim, checkStorageFormat, isTableLocked, isWideSpan,
   spanCovers, utf8Length, unprotectedSpans,
 } from "../types";
 import { ALL_OBJECTS, describeOpen, fencedBy, fold, isDdlRecord, objectKey, type Logged, type OpenDdl, type Snapshot } from "../catalog";
@@ -168,6 +168,23 @@ const sizeOf = (v: Value): number =>
 
 export interface Intent {
   tbl: string; pk: string; sk: string; txn: string; anchor: string; prepare_ts: Ts; change: string;
+  /**
+   * 悲観の取引の行ロックの持ち主 (IntentLock の JSON。保存の形式の版 10)。楽観の取引の intent は null。中止の abort は、消す intent の行の
+   * ロックを、この持ち主に与え直す (M24d の KEEP_LOCKS の (2))。
+   */
+  lock: string | null;
+}
+/**
+ * intent に書く、取引の行ロックの持ち主 (Intent.lock)。txn と start と holds は LockOwner のもの、until と epoch は、prepare を受けた
+ * ときの取引の lease の期限 (このシャードの時計の時刻) と版である。与え直すロックは、新しい期限を作らず、この lease に加わる (M25 の
+ * EXTEND_ONLY。期限を過ぎていれば与え直さない)。
+ */
+interface IntentLock {
+  txn: string;
+  start: Ts;
+  holds?: string[];
+  until: number;
+  epoch: number;
 }
 /** 進行中の確定 (anchor の drive) の記録。 */
 export interface Flight {
@@ -409,6 +426,17 @@ type MoveWrite =
  * 2PC の ID (`<取引の ID>#<続きの中身の指紋>`、Txn.commit) から、行ロックの持ち主の ID を取り出す。ロックは、COMMIT の前の
  * 文が取引の ID で取るので、prepare と確定と中止は、この ID で自分のロックを見分けて手放す。
  */
+/**
+ * 2PC の確定の参加者の断りのうち、anchor が Worker に答える理由。やり直せない理由 (確かめの競合など) を、やり直す理由 (書き込み禁止、
+ * 範囲の移動) より先にする。Worker は、書き込み禁止だけで断られた確定のときだけ、DDL を取り消させる (M24d の WOUND_COMMIT)。やり直す
+ * 理由だけなら、書き込み禁止を先にする (取り消させた後のやり直しで、範囲の移動の断りは、範囲表を取り直してやり直す)。
+ */
+function commitReason(reasons: string[]): string {
+  const route = (r: string) => /^not owner: (?!stale schema)|^migrating: /.test(r);
+  const fence = (r: string) => isTableLocked(new Error(r));
+  return reasons.find((r) => !fence(r) && !route(r)) ?? reasons.find(fence) ?? reasons[0]!;
+}
+
 export const lockIdOf = (txn: string): string => {
   const at = txn.indexOf("#");
   return at < 0 ? txn : txn.slice(0, at);
@@ -1007,6 +1035,12 @@ export class ShardKernel {
    * 消えたら、届くロックも、再起動の前に応答を受け取っていた instance のものだけである。
    */
   private early = new Map<string, { released: boolean; lease?: { epoch: number; until: number } }>();
+  /**
+   * 終わった取引 (鍵は取引の ID、値は終わりを知った時計の時刻)。unlock か、確定の適用 (finalize) で知る。中止の abort は、終わった取引の
+   * intent の行のロックを与え直さない (M24d の clear は、取引が終わっていれば何も与えない)。前の試みの abort が、取引の終わりの unlock より
+   * 後に届くと、終わった取引のロックが lease の期限まで残るからである。メモリだけに持つ。再起動で消えたら、残るロックは lease の期限で切れる。
+   */
+  private ended = new Map<string, number>();
   private waiters = new Map<string, Waiter[]>();
   private stats = { at: 0, reads: 0, writes: 0, groups: new Map<string, number>() };
   private faults: Faults;
@@ -1036,9 +1070,10 @@ export class ShardKernel {
     checkStorageFormat(b, "__meta", "shard");
     // Meta の epoch の列の写し (docs/design-catalog-epoch.md の段 2)。適用した記録を、Meta と同じ epoch と形で持つ。
     b.exec(`CREATE TABLE IF NOT EXISTS __epoch(epoch INTEGER PRIMARY KEY, rec TEXT NOT NULL)`);
+    // lock は、悲観の取引の行ロックの持ち主 (Intent.lock。保存の形式の版 10)。
     b.exec(`CREATE TABLE IF NOT EXISTS __intents(
       tbl TEXT NOT NULL, pk TEXT NOT NULL, sk TEXT NOT NULL, txn TEXT NOT NULL, anchor TEXT NOT NULL,
-      prepare_ts INTEGER NOT NULL, change TEXT NOT NULL, PRIMARY KEY(tbl, pk))`);
+      prepare_ts INTEGER NOT NULL, change TEXT NOT NULL, lock TEXT, PRIMARY KEY(tbl, pk))`);
     for (const ddl of CAPTURE_TABLES) b.exec(ddl);
     // 範囲の移動の記録 (docs/design-subslots.md の「シャードの記録」、docs/storage-format.md)。
     // 範囲は token の区間 [lo, hi) である。どの記録も、その移動の move-start の epoch を持つ (段 4)。範囲が前の持ち主へ戻ると、同じ
@@ -2448,8 +2483,8 @@ export class ShardKernel {
         for (const { table, row } of p.rows) insertRow(this.b, this.def(table), row);
         for (const i of p.intents) {
           this.b.exec(
-            `INSERT OR IGNORE INTO __intents(tbl, pk, sk, txn, anchor, prepare_ts, change) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-            i.tbl ?? null, i.pk ?? null, i.sk ?? null, i.txn ?? null, i.anchor ?? null, i.prepare_ts ?? null, i.change ?? null,
+            `INSERT OR IGNORE INTO __intents(tbl, pk, sk, txn, anchor, prepare_ts, change, lock) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            i.tbl ?? null, i.pk ?? null, i.sk ?? null, i.txn ?? null, i.anchor ?? null, i.prepare_ts ?? null, i.change ?? null, i.lock ?? null,
           );
         }
         this.b.exec(
@@ -2702,6 +2737,114 @@ export class ShardKernel {
     }
   }
 
+  // ---- 行ロックを失った取引の COMMIT (未解決の問題 59、64。docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の 4、
+  // モデル M24d) ----
+  //
+  // COMMIT を、表の行ロックを持つ取引の文として、書き込みの文と同じに扱う。シャードの側の規則は 4 つである。
+  //   HOLD_COMMIT     COMMIT の書き込みが、開いている試みの書き込み禁止に当たったら、断るときに、その行のロックを取引に与える (holdAtCommitFence)。
+  //   VALIDATE_FIRST  与える前に、その書き込みを確かめる。別の接続が書いた行なら、競合で断り、ロックを与えない (prepareSync、commitLocalStep)。
+  //   KEEP_LOCKS      中止された試みの後も、取引の行は、ロックか intent に守られ続ける。持ち主の決めた形 (2): prepare は、intent を置いた行の
+  //                   ロックだけを放し (releaseRowLocks)、中止の abort は、消す intent の行のロックを与え直す (dropAbortedIntent)。intent を
+  //                   置かない行 (ロックを取って読んだだけの行) のロックは、prepare で放さない (形 (1)。確定の適用、取引の終わりの unlock、
+  //                   lease の期限で放す。未解決の問題 64)。やり直す断り (範囲の移動と、書き込み禁止) でも、ロックを放さない。
+  //   OWN_ABORTED     やり直しの prepare は、同じ取引の、中止と決まった前の試みの intent を、確かめる前に片付ける (clearOwnAborted)。
+
+  /**
+   * 取引 txn の、行 rows のロックだけを放す (2PC の prepare が、intent を置いた行のロックを放す。KEEP_LOCKS の (2))。ほかの行のロック
+   * (ロックを取って読んだだけの行) は放さない。取引のロックがなくなれば、lease も忘れる。
+   */
+  private releaseRowLocks(txn: string, rows: readonly Pick<Change, "table" | "pk">[]): void {
+    const id = lockIdOf(txn);
+    for (const r of rows) {
+      const key = this.lockKey(r.table, r.pk);
+      if (this.locks.get(key)?.txn !== id) continue;
+      this.locks.delete(key);
+      this.wakeNext(key);
+    }
+    if (![...this.locks.values()].some((l) => l.txn === id)) this.leases.delete(id);
+  }
+
+  /**
+   * prepare が置く intent に書く、取引の行ロックの持ち主 (Intent.lock)。lease は、このシャードにある取引の lease で、なければ要求が運ぶ
+   * 残りである。楽観の取引 (要求が lock を運ばない) は null。
+   */
+  private intentLock(req: Pick<PrepareReq, "txn" | "lock">): string | null {
+    if (!req.lock) return null;
+    const id = lockIdOf(req.txn);
+    const mine = this.hasLocks(id) ? this.leases.get(id)! : undefined;
+    const now = this.deps.clock.now();
+    const until = mine?.until ?? (req.lock.lease ? now + req.lock.lease.ms : now);
+    const epoch = mine?.epoch ?? req.lock.lease?.epoch ?? 0;
+    return JSON.stringify({ txn: id, start: req.lock.start, ...(req.lock.holds ? { holds: req.lock.holds } : {}), until, epoch } satisfies IntentLock);
+  }
+
+  /**
+   * 中止と決まった試みの intent i を消す。中止の abort (abortStep。anchor が送るもの、読み手と DDL の適用と再駆動が anchor に尋ねて決着
+   * させるもの) と、やり直しの prepare の OWN_ABORTED が、どれもここを通る。悲観の取引の intent なら、その行のロックを、intent に書いた
+   * 持ち主に与え直す (KEEP_LOCKS の (2)。intent が、ここまで行を守ったので、確かめは要らない)。与え直したロックは、取引の lease に加わる
+   * (このシャードに lease がなければ、intent に書いた lease。期限を過ぎていれば与え直さない。M25 の EXTEND_ONLY)。取引が終わっていれば
+   * (ended)、与え直さない。欠陥のスイッチ prepareReleasesLocks は、与え直さない (2026-11-18 までの形)。
+   */
+  private dropAbortedIntent(i: Intent): void {
+    this.b.exec(`DELETE FROM __intents WHERE tbl = ? AND pk = ?`, i.tbl, i.pk);
+    const key = this.lockKey(i.tbl, i.pk);
+    if (i.lock && !this.faults.prepareReleasesLocks) {
+      const o = JSON.parse(i.lock) as IntentLock;
+      const held = this.liveLock(key);
+      const live = this.hasLocks(o.txn);
+      if (!this.ended.has(o.txn) && (!held || held.txn === o.txn) && (live || o.until > this.deps.clock.now())) {
+        if (!live) this.leases.set(o.txn, { until: o.until, epoch: o.epoch });
+        this.locks.set(key, { txn: o.txn, start: o.start, ...(o.holds ? { holds: o.holds } : {}) });
+      }
+    }
+    this.wakeAll(key);
+  }
+
+  /**
+   * やり直しの prepare (と 1 シャードの確定) が、同じ取引の、中止と決まった前の試みの intent を、確かめる前に片付ける (OWN_ABORTED)。
+   * req.aborted は、Worker が、anchor から中止と答えられた試みの 2PC の ID である (anchor は、中止を記録してから答える)。片付け方は、中止の
+   * abort と同じである (dropAbortedIntent)。同じ取引の ID の、ほかの試みだけを片付ける。欠陥のスイッチ ownAbortedIntentConflicts は、
+   * 片付けない (前の試みの intent を、別の取引のものとして、確かめの競合 `intent on` に数える)。
+   */
+  private clearOwnAborted(req: Pick<PrepareReq, "txn" | "aborted">): void {
+    if (!req.aborted || this.faults.ownAbortedIntentConflicts) return;
+    const id = lockIdOf(req.txn);
+    for (const a of req.aborted) {
+      if (a === req.txn || lockIdOf(a) !== id) continue;
+      for (const i of this.localIntents(a)) this.dropAbortedIntent(i);
+    }
+  }
+
+  /** 取引 txn が終わったことを覚える (ended)。lease の長さの 2 倍より古い覚えは捨てる。 */
+  private markEnded(txn: string): void {
+    const now = this.deps.clock.now();
+    this.ended.set(lockIdOf(txn), now);
+    if (this.ended.size > 256) for (const [k, at] of this.ended) if (at < now - 2 * this.leaseMs()) this.ended.delete(k);
+  }
+
+  /**
+   * COMMIT の書き込みが、表の書き込み禁止に当たるか (tableGate)。当たれば、断る答えを返す。開いている試みの禁止に当たった、行ロックを
+   * 持つと名乗る取引には、断るときに、書こうとした行のロックを与える (HOLD_COMMIT。書き込みの文の heldAtFence と同じ)。prepare の適用を
+   * 待っているシャードは、要求の運ぶ holds の表の行ロックを持つ取引を通す (M24c。持つのはどのシャードでもよい)。断った試みはやり直すので、
+   * 取引のほかのロックは放さない。書き込み禁止は、このシャードのスナップショットの開いている遷移なので、版を確かめた同期区間の印を受け取る
+   * (assertWriteSetFits と同じ)。欠陥のスイッチ commitNoHold は、ロックを与えない。
+   */
+  private holdAtCommitFence(_sec: Section<"schema">, req: Pick<PrepareReq, "txn" | "writes" | "lock">): TableLocked | null {
+    const refused = this.tableGate(req.writes, req.lock ?? { txn: lockIdOf(req.txn) });
+    if (!refused) return null;
+    return req.lock && !this.faults.commitNoHold ? this.heldAtFence(refused, req.lock, this.deps.clock.now()) : refused;
+  }
+
+  /** 取引の書き込みの大きさが、変更ログの 1 行に収まるか (assertWriteSetFits の、書き込み禁止を見ない部分)。 */
+  private fitsWriteSet(writes: Change[]): void {
+    if (this.faults.noWriteSetLimit || writes.length === 0) return;
+    let bytes = 0;
+    for (const w of writes) {
+      bytes += utf8Length(encode(w));
+      if (bytes > MAX_WRITE_SET_BYTES) throw new SqlError(writeSetTooLarge());
+    }
+  }
+
   // ---- 行ロックを運ぶ (不変条件 F。docs/design-refresh-across-move.md の「3 回目の実装の規則」、モデル M23e) ----
   //
   // 範囲の移動は、渡す範囲の行の、生きている行ロックを運ぶ (CARRY)。運んだロックは、取引の lease の版と期限をそのまま持つ (KEEP_LEASE)。
@@ -2878,7 +3021,11 @@ export class ShardKernel {
     }
     const { txn, lease, via } = f.req;
     if (lease) this.extend(txn, lease);
-    else this.releaseLocks(txn);
+    else {
+      this.releaseLocks(txn);
+      // 取引は終わった。前の試みの abort が後から届いても、ロックを与え直さない (dropAbortedIntent)。
+      this.markEnded(txn);
+    }
     if (via) this.forwardArrived(lockIdOf(txn), via, lease);
     if (lease ? this.faults.renewNotForwarded : this.faults.unlockNotForwarded) return done(undefined);
     const after = this.faults.forwardToAllRecords ? -1 : (via?.epoch ?? -1);
@@ -3639,12 +3786,7 @@ export class ShardKernel {
    */
   private assertWriteSetFits(_sec: Section<"schema">, writes: Change[], who: Pick<LockOwner, "txn" | "holds"> | null): void {
     this.assertUnlocked(writes, who);
-    if (this.faults.noWriteSetLimit || writes.length === 0) return;
-    let bytes = 0;
-    for (const w of writes) {
-      bytes += utf8Length(encode(w));
-      if (bytes > MAX_WRITE_SET_BYTES) throw new SqlError(writeSetTooLarge());
-    }
+    this.fitsWriteSet(writes);
   }
 
   /**
@@ -3809,16 +3951,23 @@ export class ShardKernel {
    * asked は、呼び出し側が、区間に入る前に前の持ち主に尋ねた窓と、その答えである。入口が尋ね直しを求めたら (Reask)、何も変えずに、
    * そのまま呼び出し側へ投げる。
    */
-  private prepareSync(plan: Section<"schema">, req: PrepareReq, asked: AskFrame): PrepareRes {
+  private prepareSync(plan: Section<"schema">, req: PrepareReq, asked: AskFrame, holdOnly = false): PrepareRes {
     const dup = this.b.exec(`SELECT prepare_ts FROM __intents WHERE txn = ? LIMIT 1`, req.txn)[0];
     // 同じ 2PC の ID の intent がもうある。ID は続きの中身の指紋を含むので、同じ書き込みの prepare の再送である。同じ答えを返す。
     if (dup) return { ok: true, prepareTs: dup.prepare_ts as Ts };
-    // phase 2 で初めて上限に当たると、確定した取引が適用できなくなる。intent を置く前に拒否する。
+    // 断る。final は、取引がやり直さない断り (確かめの競合、大きすぎる書き込み、古い計画など) で、いままでどおり取引の行ロックを放す
+    // (失敗した取引のロックを残すと、Worker の unlock が届くまで、ほかの接続が待つ)。やり直す断り (範囲の移動) では放さない (KEEP_LOCKS)。
+    // 欠陥のスイッチ prepareReleasesLocks は、どの断りでも放す (2026-11-18 までの形)。
+    const refuse = (reason: string, final: boolean): PrepareRes => {
+      if (final || this.faults.prepareReleasesLocks) this.releaseLocks(req.txn);
+      return { ok: false, reason };
+    };
+    // phase 2 で初めて上限に当たると、確定した取引が適用できなくなる。intent を置く前に拒否する。書き込み禁止は、確かめの後で見る
+    // (VALIDATE_FIRST)。
     try {
-      this.assertWriteSetFits(plan, req.writes, { txn: lockIdOf(req.txn) });
+      this.fitsWriteSet(req.writes);
     } catch (e) {
-      this.releaseLocks(req.txn);
-      return { ok: false, reason: (e as Error).message };
+      return refuse((e as Error).message, true);
     }
     this.observe(req.T);
     let sec: Section<Check>;
@@ -3829,41 +3978,48 @@ export class ShardKernel {
       });
     } catch (e) {
       if (e instanceof Reask) throw e;
-      // 参加者が非オーナーなら取引は abort で、Worker が経路を更新して再実行する。
-      this.releaseLocks(req.txn);
-      return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+      // 参加者が非オーナーなら取引は abort で、Worker が経路を更新して再実行する (やり直す断り)。
+      return refuse(e instanceof Error ? e.message : String(e), !(e instanceof NotOwner || e instanceof Migrating));
     }
     // 窓の、受け持ち始める前の部分に、前の持ち主が確定を見つけた。
     const before = this.refusedBy(asked);
-    if (before) {
-      this.releaseLocks(req.txn);
-      return { ok: false, reason: before };
-    }
+    if (before) return refuse(before, true);
     try {
       // 取引が溜めた変更の行を、intent を置く前に確かめる (書き込みの守り)。断れば、anchor が取引を中止する。
       this.claimed(sec, req.writes, null);
     } catch (e) {
-      this.releaseLocks(req.txn);
-      return { ok: false, reason: (e as Error).message };
+      return refuse((e as Error).message, true);
     }
+    // 同じ取引の、中止と決まった前の試みの intent を、確かめる前に片付ける (OWN_ABORTED)。
+    this.clearOwnAborted(req);
+    // 欠陥のスイッチ commitGrantUnvalidated: 書き込みを確かめる前に、書き込み禁止を見て、ロックを与える (VALIDATE_FIRST を外す)。
+    const early = this.faults.commitGrantUnvalidated ? this.holdAtCommitFence(plan, req) : null;
+    if (early) return { ok: false, reason: early.message };
     this.count("writes", req.spans, req.writes);
     const reason = this.validate(sec, req.txn, req.T, req.writes, req.spans);
-    if (reason) {
-      this.releaseLocks(req.txn);
-      return { ok: false, reason };
-    }
+    if (reason) return refuse(reason, true);
+    // 確かめが通った書き込みが、開いている試みの書き込み禁止に当たれば、その行のロックを与えて断る (HOLD_COMMIT、VALIDATE_FIRST)。
+    const fenced = this.holdAtCommitFence(plan, req);
+    if (fenced) return { ok: false, reason: fenced.message };
+    // anchor が、参加者の断りが書き込み禁止だけのときに、自分の書き込みが禁止に当たるかだけを確かめる (driveStep)。intent は置かない。
+    if (holdOnly) return { ok: true, prepareTs: 0 };
     const prepareTs = this.issue();
     if (req.writes.length) {
+      const lock = this.intentLock(req);
       this.b.tx(() => {
         for (const w of req.writes) {
           this.b.exec(
-            `INSERT INTO __intents(tbl, pk, sk, txn, anchor, prepare_ts, change) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-            w.table, w.pk, w.sk, req.txn, req.anchor, prepareTs, encode(w),
+            `INSERT INTO __intents(tbl, pk, sk, txn, anchor, prepare_ts, change, lock) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            w.table, w.pk, w.sk, req.txn, req.anchor, prepareTs, encode(w), lock,
           );
         }
       });
     }
-    this.releaseLocks(req.txn); // 以後は intent が同じ行を守る
+    // 以後は intent が同じ行を守る。intent を置かない行 (ロックを取って読んだだけの行) のロックは放さない (KEEP_LOCKS)。そのロックは、確定の
+    // 適用 (finalize)、取引の終わりの unlock、lease の期限で放す。放すと、待っていた書き手が先に確定し、anchor が確定の時刻を決めた後の
+    // 確かめ (refresh) が、その書き込みを見つけて取引を中止させた (未解決の問題 64。行が 1 つのシャードにあれば、確定は 1 歩で済む)。
+    if (this.faults.prepareReleasesLocks) this.releaseLocks(req.txn);
+    else this.releaseRowLocks(req.txn, req.writes);
     // anchor が決着を送り損ねても、参加者が自分で決着させる。
     this.deps.scheduleRedrive?.();
     return { ok: true, prepareTs };
@@ -5389,21 +5545,32 @@ export class ShardKernel {
       return this.commitLocalStep(f);
     }
     try {
-      this.assertWriteSetFits(sec, req.writes, { txn: lockIdOf(req.txn) });
+      // 書き込み禁止は、確かめの後で見る (VALIDATE_FIRST。prepareSync と同じ)。
+      this.fitsWriteSet(req.writes);
       // 取引が溜めた変更の行を、適用する前に確かめる (書き込みの守り)。
       this.claimed(sec, req.writes, null);
     } catch (e) {
       this.releaseLocks(req.txn);
       throw e;
     }
+    // 同じ取引の、中止と決まった前の試み (2PC で断られた確定) の intent を、確かめる前に片付ける (OWN_ABORTED)。やり直しで参加者が
+    // 1 つになることがある (範囲の移動)。
+    this.clearOwnAborted(req);
+    // 書き込み禁止に当たったら、書こうとした行のロックを与えて断る (HOLD_COMMIT)。取引のほかのロックは放さない (Worker が DDL を取り消させて、
+    // やり直す)。欠陥のスイッチ commitGrantUnvalidated は、確かめる前に見る。
+    const early = this.faults.commitGrantUnvalidated ? this.holdAtCommitFence(sec, req) : null;
+    if (early) throw early;
     const reason = this.refusedBy(f) ?? this.validate(sec, req.txn, req.T, req.writes, req.spans);
     if (reason) {
       this.releaseLocks(req.txn); // 失敗した取引のロックを残すと、TTL まで全員が待つ
       return done({ ok: false, reason });
     }
+    const fenced = this.holdAtCommitFence(sec, req);
+    if (fenced) throw fenced;
     const c = this.issue();
     if (req.writes.length) this.b.tx(() => this.applyAndLog(req.txn, c, req.writes));
     this.releaseLocks(req.txn);
+    this.markEnded(req.txn);
     this.count("writes", req.spans, req.writes);
     return done({ ok: true, c });
   }
@@ -5539,18 +5706,29 @@ export class ShardKernel {
     }
     const asking = this.ask(f, this.windowsOf(req.T, self.writes, self.spans), self.deps, true);
     if (asking) return asking;
+    // 参加者への prepare と、anchor 自身の prepare は、同じ取引の lease、行ロックの持ち主、中止と決まった前の試みを運ぶ (M24d)。
+    const carried = { ...(req.lease ? { lease: req.lease } : {}), ...(req.lock ? { lock: req.lock } : {}), ...(req.aborted ? { aborted: req.aborted } : {}) };
     if (!f.acks) {
       const calls = others.map((p) =>
         this.peer(p.shard, "prepare", {
-          txn: req.txn, T: req.T, writes: p.writes, spans: p.spans, anchor: this.id, deps: p.deps, epoch: req.epoch, ...(req.lease ? { lease: req.lease } : {}),
+          txn: req.txn, T: req.T, writes: p.writes, spans: p.spans, anchor: this.id, deps: p.deps, epoch: req.epoch, ...carried,
         }),
       );
       return wait({ kind: "peers", calls }, "acks");
     }
     if (f.c === undefined) {
       const acks = f.acks;
-      const failed = acks.find((a) => !a.ok);
-      if (failed && !failed.ok) return this.decideAbort(req, failed.reason);
+      const failed = acks.filter((a): a is { ok: false; reason: string } => !a.ok);
+      if (failed.length > 0) {
+        // Worker が DDL を取り消させるのは、確定が書き込み禁止だけで断られたときである (M24d の WOUND_COMMIT)。断りが、どれも書き込み禁止
+        // なら、anchor も、自分の書き込みが禁止に当たるかを確かめ、当たれば行のロックを与える (HOLD_COMMIT。M24d の参加者の prepare は、
+        // 順に依らない)。確かめで競合が見つかれば、その理由で中止する。ほかの断りがあれば、やり直せない理由を先に答える (commitReason)。
+        if (failed.every((a) => isTableLocked(new Error(a.reason))) && self.writes.length > 0) {
+          const own = this.anchorHold(req, self, f, carried);
+          if (own !== null) return this.decideAbort(req, own);
+        }
+        return this.decideAbort(req, commitReason(failed.map((a) => a.reason)));
+      }
       const stamps = acks.map((a) => (a as { prepareTs: Ts }).prepareTs);
       if (this.faults.prepareWaits && !f.waitedLocks) {
         f.waitedLocks = true;
@@ -5569,7 +5747,7 @@ export class ShardKernel {
       let mine: PrepareRes;
       try {
         mine = this.prepareSync(plan, {
-          txn: req.txn, T: req.T, writes: self.writes, spans: self.spans, anchor: this.id, deps: self.deps, epoch: req.epoch,
+          txn: req.txn, T: req.T, writes: self.writes, spans: self.spans, anchor: this.id, deps: self.deps, epoch: req.epoch, ...carried,
         }, f);
       } catch (e) {
         if (!(e instanceof Reask)) throw e;
@@ -5614,6 +5792,29 @@ export class ShardKernel {
     this.deps.scheduleRedrive?.();
     const phase2 = this.call("phase2", { txn: req.txn, c, shards: req.participants.map((p) => p.shard) });
     return done({ ok: true, c }, [{ kind: "background", effect: phase2 }]);
+  }
+
+  /**
+   * 参加者の断りが、どれも書き込み禁止だったとき、anchor 自身の書き込みが禁止に当たるかを確かめる (driveStep)。intent は置かない。
+   * 確かめの競合なら、その理由を返す (取引は失敗する)。そうでなければ null を返す (書き込み禁止に当たっていれば、ロックを与えてある)。
+   * 版が古いか、尋ね直しが要るときは、何もしない (ロックを与えない。やり直しの COMMIT が、もう一度、DDL を取り消させることがある)。
+   */
+  private anchorHold(req: CommitReq, self: Participant, f: DriveFrame, carried: Pick<PrepareReq, "lease" | "lock" | "aborted">): string | null {
+    let plan: Section<"schema">;
+    try {
+      plan = this.enter({ deps: self.deps });
+    } catch {
+      return null;
+    }
+    try {
+      const own = this.prepareSync(plan, {
+        txn: req.txn, T: req.T, writes: self.writes, spans: self.spans, anchor: this.id, deps: self.deps, epoch: req.epoch, ...carried,
+      }, f, true);
+      return own.ok || isTableLocked(new Error(own.reason)) ? null : own.reason;
+    } catch (e) {
+      if (e instanceof Reask) return null;
+      throw e;
+    }
   }
 
   private decideAbort(req: CommitReq, reason: string): { done: true; value: CommitRes; forks?: Fork[] } {
@@ -5662,6 +5863,8 @@ export class ShardKernel {
         });
       }
       this.releaseLocks(req.txn);
+      // 確定した取引は終わった。前の試みの abort が後から届いても、ロックを与え直さない。
+      this.markEnded(req.txn);
       for (const r of rows) this.wakeAll(this.lockKey(r.tbl, r.pk));
       f.queue = [...this.forwards(req.txn)];
     }
@@ -5677,11 +5880,13 @@ export class ShardKernel {
       if (req.pieces) return wait(this.call("arrive", { groups: req.pieces.map((p) => p.g) }));
     }
     if (!f.queue) {
-      this.releaseLocks(req.txn);
-      for (const r of this.localIntents(req.txn)) {
-        this.b.exec(`DELETE FROM __intents WHERE tbl = ? AND pk = ?`, r.tbl, r.pk);
-        this.wakeAll(this.lockKey(r.tbl, r.pk));
-      }
+      // 中止された試みの intent を消し、悲観の取引なら、その行のロックを与え直す (M24d の KEEP_LOCKS の (2)。dropAbortedIntent)。取引の
+      // ほかのロック (ロックを取って読んだ行、書き込み禁止で与えられた行) は放さない。中止された試みの取引は、やり直すか (範囲の移動か
+      // 書き込み禁止で断られた確定)、終わって unlock を送る (Worker は、失敗した COMMIT の後に、取引のロックを放す)。どの中止かを、
+      // 参加者は知らない (読み手と DDL の適用が anchor に尋ねて決着させる中止も、ここを通る)。欠陥のスイッチ prepareReleasesLocks は、
+      // いままでどおり、取引のロックを全部放し、与え直さない。
+      if (this.faults.prepareReleasesLocks) this.releaseLocks(req.txn);
+      for (const r of this.localIntents(req.txn)) this.dropAbortedIntent(r);
       f.queue = [...this.forwards(req.txn)];
     }
     const next = f.queue.shift();
