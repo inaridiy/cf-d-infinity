@@ -1646,12 +1646,12 @@ M23l は実装の形を確かめたもので、ほかの規則は、まだコー
 |---|---|---|---|---|
 | 溜めた書き込みは、行 (表と主キー) ごとに 1 つだけ持ち、鍵にシャードを入れない。宛先は、使うたびに、その使いのスナップショットで、行の token から引く。文の overlay は、文の試みのスナップショットで (不変条件 A)、確定の参加者は、確定の試みのスナップショット (取引の範囲表) で決める。savepoint の写し (`Txn.saves`)、baton の書き出し (`TxnDump.writes`)、index の項目の書き込み (`Txn.indexWrite`) も、行ごとの集まりを写すだけで、範囲表を持たない。取り替えたときに分け直す手はどこにもなく、`Txn.assertInPlace` の書き込みの条件は外す | `m23k_green` (`rehomeSafe`。`witnessTwoFates`、`witnessLateCommit`、`witnessRollbackAcross`、`witnessReload`) | `m23k_red_commit_only` (確定のときだけ分け直す。取り替えた後の文の overlay が自分の書き込みを落とし、同じ行の書き込みが 2 つ確定する)、`m23k_red_at_follow` (取り替えるときに分け直す。savepoint と baton の 2 つの道が、溜めたシャードの鍵を残す) | `writesByShard` (シャードごとに持ち、取り替えるときだけ分け直す。m23k_red_at_follow)、`rehomeAtCommitOnly` (m23k_red_commit_only)、`noBufferCheck` (溜める前の確かめを外す。`writesByShard` と組で m23k_red_no_buffer_check。それだけでは欠陥でない)。2026-11-18、`9470d7b` | 生成器 9 (`test/history.ts` の OwnWrites)。入れる前のコードは、seed 1 から 40 の 80 の実行の、書いた行が動いた競合 804 と、baton の取引の自分の書き込みを見ない答え 349 で落ちた。入れた後は 0 (残る失敗は、不変条件 B、D、F のもの) |
 | 分け直した書き込みの確かめの下限 (`since`。楽観の取引では T) は、変えない。窓が移動をまたげば、新しい持ち主が前の持ち主に尋ねる (不変条件 D の規則のまま) | `m23k_green` (`witnessConflictAcross`: 前の持ち主での、T より後、移動より前の別の接続の書き込みを、新しい持ち主の検証が見つける) | `m23k_red_since` (分け直した時刻から確かめる。その書き込みを上書きする) | `rehomedWriteFromNow`。2026-11-18、`9470d7b` | history の生成器 1 と 2 が、値を直列の実行と比べて見る形である。ただし、新しい持ち主が移動より前の窓に答える経路 (不変条件 D) が入るまでは、いまのシャードが所有を取引の T で確かめて断るので、起きない。決まった順の再生は、確定が新しい持ち主へ運ぶ下限を確かめる (guard-only。`test/rehome-writes.test.ts`) |
-| 範囲の移動で断られた確定をやり直すとき、やり直しの prepare は、同じ取引の、中止と決まった前の試みの intent を、競合に数えない (消してから確かめる)。anchor は中止を記録してから Worker に答えるので、Worker は、中止と答えられた試みの ID を、やり直しの要求に載せればよい (M24d の `OWN_ABORTED` と同じ規則) | `m23k_green` (`witnessOwnCleared`)、`m23k_green_one` | `m23k_red_own_intent` | `ownAbortedIntentConflicts` (新。M24d と共通) | 生成器 10 (`test/late-abort.ts` の LateAborts。2026-11-18 に足した) が届く。シャードの prepare の規則で、この切れの外に置いた。既定の実行では、数えて伏せる |
+| 範囲の移動で断られた確定をやり直すとき、やり直しの prepare は、同じ取引の、中止と決まった前の試みの intent を、競合に数えない (消してから確かめる)。anchor は中止を記録してから Worker に答えるので、Worker は、中止と答えられた試みの ID を、やり直しの要求に載せればよい (M24d の `OWN_ABORTED` と同じ規則) | `m23k_green` (`witnessOwnCleared`)、`m23k_green_one` | `m23k_red_own_intent` | `ownAbortedIntentConflicts` (M24d と共通)。2026-11-18、`43726ad` (シャード)、`e87735e` (Worker が ID を運ぶ) | 生成器 10 (`test/late-abort.ts` の LateAborts。2026-11-18 に足した)。入れる前のコードは、seed 1 から 200 の 108 の場面で、`intent on` で失敗した。入れた後は 0 で、伏せない。下の「行ロックを失った取引の COMMIT の実装 (2026-11-18)」 |
 
-- いまのコードにも、3 つ目の規則のない形がある。2PC の確定の参加者の 1 つが範囲の移動で断ると、anchor は中止を記録して Worker にすぐ答え、ok と答えた参加者の intent を消す abort は後から届く (`decideAbort`)。読んだ範囲だけが動いていれば、Worker は範囲表を取り替えて、別の 2PC の ID でやり直す (`Txn.commit`)。やり直しの prepare が abort より先に届くと、`validate` は ID の違う自分の intent を、別の取引のものとして断り (`intent on`)、取引は競合で失敗する。決まった順の再現は、まだない。
+- 2026-11-18 までのコードには、3 つ目の規則のない形があった。2PC の確定の参加者の 1 つが範囲の移動で断ると、anchor は中止を記録して Worker にすぐ答え、ok と答えた参加者の intent を消す abort は後から届く (`decideAbort`)。読んだ範囲だけが動いていれば、Worker は範囲表を取り替えて、別の 2PC の ID でやり直す (`Txn.commit`)。やり直しの prepare が abort より先に届くと、`validate` は ID の違う自分の intent を、別の取引のものとして断り (`intent on`)、取引は競合で失敗した。いまは、やり直しの要求が前の試みの ID を運び、参加者が確かめる前に片付ける。決まった順の再生は、`test/late-abort.test.ts` の seed 4 と 6 である。
 - 送ったときに飛んでいた書き込み。前の持ち主が移動の前に答えた書き込みの文の応答は、範囲表が替わった後に届いても、行として溜まるので、次の文の overlay と確定の参加者は、いまの持ち主のものになる (`witnessLateCommit`。`m23k_green` は、溜める前の確かめなしで確かめた)。行ごとに溜める形に、その確かめは要らないが、残しても安全で、往復が 1 つ増えるだけである。不変条件 A のコードを変えないために、残すことを勧める。確定の prepare が、fence の後に前の持ち主に届けば、前の持ち主は `NotOwner` で断り、3 つ目の規則でやり直す。fence の前に届いた prepare の intent は、pull に乗って新しい持ち主へ運ばれ (M5b)、中止されていれば、やり直しの prepare が消す (`witnessCarried`。HEAVY)。どの道でも、1 つの行の書き込みは、ちょうど 1 つの試みで確定する (`writeOnce`)。
 - いまのシャードの下でも、この規則は答えを誤らない (`m23k_today_shard` の `rehomeSafeOld`)。移動より前に書いた行の確定は、新しい持ち主が、受け持ち始めた時刻より前の窓として断る (`read too old`。`failsOnlyOnConflict` が破れる)。問題 57 の再現は、不変条件 B と D の後で通る。
-- 悲観の取引。M23k の取引は楽観の取引である。悲観の取引の書き込みの `since` は F で、同じ規則で新しい持ち主が確かめる。行ロックは行と一緒に運ぶ (不変条件 F、M23e)。範囲の移動で断られた確定をやり直す間に、prepare がロックを放し、abort が intent を消すと、行を守るものがなくなり、別の接続がその行を書ける。行が 1 つのシャードにあれば、その書き込みは待たされる。これは M24d の `KEEP_LOCKS` と同じ規則で閉じる (下の 4)。M23k には入れていない。
+- 悲観の取引。M23k の取引は楽観の取引である。悲観の取引の書き込みの `since` は F で、同じ規則で新しい持ち主が確かめる。行ロックは行と一緒に運ぶ (不変条件 F、M23e)。範囲の移動で断られた確定をやり直す間に、prepare がロックを放し、abort が intent を消すと、行を守るものがなくなり、別の接続がその行を書ける。行が 1 つのシャードにあれば、その書き込みは待たされる。これは M24d の `KEEP_LOCKS` と同じ規則で閉じる (下の 4)。M23k には入れていない。2026-11-18 に、シャードの側で閉じた (prepare は、intent を置いた行のロックだけを放し、中止の abort が、その行のロックを与え直す。範囲の移動による断りでは、ロックを放さない)。
 
 #### 2. 範囲表を取り替える時期 (M23l)
 
@@ -1700,12 +1700,12 @@ M24d は、COMMIT を、参加者ごとの prepare と、anchor の決着と、�
 
 | 規則 | 緑 | 外した赤 | スイッチ | 乱択の検査 |
 |---|---|---|---|---|
-| `HOLD_COMMIT`: COMMIT の書き込みが、開いている試みの書き込み禁止に当たったシャードは、断るときに、その行のロックを取引に与える (M24 の HOLD を COMMIT にも) | `m24d_green` (`commitSafe`。`witnessCommitAtFence`) | `m24d_red_no_hold` (`noReblock`。取り消しの後、そのシャードが先にやり直しの prepare を適用し、やり直しがまた当たる) | `commitNoHold` (新) | 生成器 13 |
-| `VALIDATE_FIRST`: そのシャードは、与える前に、その書き込みを確かめる。取引が書いた後に別の接続が書いた行なら、競合で断り、ロックを与えず、Worker は DDL を取り消させない | `m24d_green` (`witnessConflictNoWound`、HEAVY) | `m24d_red_unvalidated` (`lockProtects`。M25 の `m25_red_regrant` と同じ形) | `commitGrantUnvalidated` (新) | 生成器 13 |
-| `WOUND_COMMIT`: Worker は、COMMIT が書き込み禁止だけで断られたら、Meta に、開いている試みを取り消させ (M24c の `ONE_RESTART`)、COMMIT をやり直す | `m24d_green` | `m24d_red_today` (いまのコード。取引が失敗する)、`m24d_red_wait` (取り消させずに禁止が解けるのを待つ。DDL は取引のロックを待ち、期限に失敗する) | `commitNoWound` (新。いまの形)、`commitWaitsFence` (新) | `test/open/commit-hits-fence-after-lock-loss.test.ts` (決まった順)。生成器 13 |
-| `KEEP_LOCKS`: 中止された試みの後も、取引の行は、ロックか intent に守られ続ける。形は 2 つあり、どちらも緑である (到達状態の数は、この場面では同じだったが、同じ振る舞いであることを確かめたわけではない)。(1) prepare は行ロックを放さない (intent と並べて持ち、phase 2 の適用、取引の終わりの unlock、lease の期限で放す)。(2) prepare はいまと同じく放し、やり直す中止の abort が届いたシャードが、消す intent の行のロックを与え直す (intent が abort まで行を守ったので、確かめは要らない) | `m24d_green` (1)、`m24d_green_regrant` (2) | `m24d_red_release` (いまの `prepareSync`) | `prepareReleasesLocks` (新。いまの形) | 生成器 13 |
-| `OWN_ABORTED`: やり直しの prepare は、同じ取引の、中止と決まった前の試みの intent を、競合に数えない (上の 1 の 3 つ目の規則と同じ) | `m24d_green` (`witnessOwnIntent`) | `m24d_red_own_intent` | `ownAbortedIntentConflicts` (新) | 生成器 10 |
-| `NEW_ID`: やり直しは、新しい 2PC の ID で行う。ID は続きの中身の指紋なので、DDL を取り消させただけでは同じ ID になり、anchor は記録した中止を答える。やり直しの回数を指紋に入れる | `m24d_green` | `m24d_red_same_id` | `retrySameCommitId` (新) | 生成器 13 |
+| `HOLD_COMMIT`: COMMIT の書き込みが、開いている試みの書き込み禁止に当たったシャードは、断るときに、その行のロックを取引に与える (M24 の HOLD を COMMIT にも) | `m24d_green` (`commitSafe`。`witnessCommitAtFence`) | `m24d_red_no_hold` (`noReblock`。取り消しの後、そのシャードが先にやり直しの prepare を適用し、やり直しがまた当たる) | `commitNoHold`。2026-11-18、`43726ad` | 生成器 13 |
+| `VALIDATE_FIRST`: そのシャードは、与える前に、その書き込みを確かめる。取引が書いた後に別の接続が書いた行なら、競合で断り、ロックを与えず、Worker は DDL を取り消させない | `m24d_green` (`witnessConflictNoWound`、HEAVY) | `m24d_red_unvalidated` (`lockProtects`。M25 の `m25_red_regrant` と同じ形) | `commitGrantUnvalidated`。2026-11-18、`43726ad` | 生成器 13 |
+| `WOUND_COMMIT`: Worker は、COMMIT が書き込み禁止だけで断られたら、Meta に、開いている試みを取り消させ (M24c の `ONE_RESTART`)、COMMIT をやり直す | `m24d_green` | `m24d_red_today` (2026-11-18 までのコード。取引が失敗する)、`m24d_red_wait` (取り消させずに禁止が解けるのを待つ。DDL は取引のロックを待ち、期限に失敗する) | `commitNoWound` (2026-11-18 までの形)、`commitWaitsFence`。2026-11-18、`e87735e` | `test/commit-hits-fence-after-lock-loss.test.ts` (決まった順。`test/open/` から移した)。生成器 13 |
+| `KEEP_LOCKS`: 中止された試みの後も、取引の行は、ロックか intent に守られ続ける。形は 2 つあり、どちらも緑である (到達状態の数は、この場面では同じだったが、同じ振る舞いであることを確かめたわけではない)。(1) prepare は行ロックを放さない (intent と並べて持ち、phase 2 の適用、取引の終わりの unlock、lease の期限で放す)。(2) prepare はいまと同じく放し、やり直す中止の abort が届いたシャードが、消す intent の行のロックを与え直す (intent が abort まで行を守ったので、確かめは要らない) | `m24d_green` (1)、`m24d_green_regrant` (2) | `m24d_red_release` (2026-11-18 までの `prepareSync`) | `prepareReleasesLocks` (2026-11-18 までの形)。2026-11-18、`43726ad`。持ち主の決めた形 (2) を、intent を置いた行に入れ、intent を置かない行 (ロックを取って読んだだけの行) には形 (1) を当てた (下の実装の節) | 生成器 13、生成器 8 (未解決の問題 64) |
+| `OWN_ABORTED`: やり直しの prepare は、同じ取引の、中止と決まった前の試みの intent を、競合に数えない (上の 1 の 3 つ目の規則と同じ) | `m24d_green` (`witnessOwnIntent`) | `m24d_red_own_intent` | `ownAbortedIntentConflicts`。2026-11-18、`43726ad`、`e87735e` | 生成器 10 |
+| `NEW_ID`: やり直しは、新しい 2PC の ID で行う。ID は続きの中身の指紋なので、DDL を取り消させただけでは同じ ID になり、anchor は記録した中止を答える。やり直しの回数を指紋に入れる | `m24d_green` | `m24d_red_same_id` | `retrySameCommitId`。やり直しの回数は、`4157f51` (M23m の期限) から指紋に入っている | 生成器 13 |
 
 - 故障のない走りでは、COMMIT は書き込み禁止に当たらず、取引は失敗しない (`m24d_green_no_fault` の `faultFree`)。その走りの DDL の結果が置き場所に依らないことは、M24c の `placementFree` が確かめている。
 - 再起動のある走りでは、書いたときのロックを 1 つでも持ち続けた取引は、DDL のために失敗しない (`holderSurvives`)。失敗し得るのは、ロックを全部失った取引だけである。行が 1 つのシャードにあれば、1 回の再起動で全部を失うので、故障のある走りの結果は、置き場所で変わり得る。M25 と同じく、再起動は、そのシャードのロックを失わせる故障として扱い、置き場所をまたぐ性質は、故障のない走りについて言う。
@@ -1758,7 +1758,7 @@ Service Binding の取引は、文を並べて受け付け、いまの Worker �
 2 (M23l) は、実装の形をそのまま確かめたモデルで、コードは変えていない。`Txn.refreshTo` は、取り直した範囲表で分け直した確かめが全部通ったときだけ、その範囲表に取り替える (`follow`)。
 1 の 3 つ目 (`OWN_ABORTED`) と 4 (M24d) は、シャードの prepare と確定の道を変えるので、この切れの外に置いた。
 変えたのは Worker (`src/client/db.ts`、`src/entrypoint.ts`) と試験と文書で、シャード (`src/shard/`) とモデル (`specs/`) は変えていない。
-要求の形式は変えていないので、`PROTOCOL_VERSION` は上げない。変わったのは baton の書き出しの形 (`TxnDump.writes`) だけで、baton は Worker とシャードの間の要求ではない。前の形の baton (配備をまたいで続く取引のもの) は、新しい Worker では正しく読めない。baton には形式の版がないので、見分けて断る手もない (公開の前なので、互換は持たない。公開の前に baton に版を足すかは、持ち主が決める)。
+要求の形式は変えていないので、`PROTOCOL_VERSION` は上げない。変わったのは baton の書き出しの形 (`TxnDump.writes`) だけで、baton は Worker とシャードの間の要求ではない。前の形の baton (配備をまたいで続く取引のもの) は、新しい Worker では正しく読めない。baton には形式の版がないので、見分けて断る手もない (公開の前なので、互換は持たない。公開の前に baton に版を足すかは、持ち主が決める)。2026-11-18 に、版を足した (`TxnDump.format`、`BATON_FORMAT` = 2。`710a2d4`)。別の版の baton の取引は読まず、やり直せる競合で失敗させる。
 
 | コミット | 中身 |
 |---|---|
@@ -1876,7 +1876,7 @@ seed 1 から 200 の、断られた数である (`test/setup.ts` の REFUSALS �
 - 範囲の移動で断られた確定のやり直しの prepare は、同じ取引の、中止した前の試みの intent を、別の取引のものとして断る (`OWN_ABORTED`。シャードの規則)。M23k の 3 つ目の規則と、M24d に当たる。いまは、そのまま競合で断る。生成器 10 が届き、数えて伏せる。期限の中で待ってからやり直す確定 (`migrating` の後) は、abort が先に届くことが多いが、それは規則ではない。
 - 受け取り中のシャードに待たされる時間は、文の期限で切らない。M23m は「遅れて届いた答えは使わない」と置くが、実装は、断りの後にやり直すかどうかを決めるところでだけ期限を見る。不変条件 B の後、受け取り中の子は、全表の読みを、移動を MOVE_WAITS 回 (8 回) まで待たせるので、文は、受け取りが長ければ 5 秒より長く掛かって答える (SQLITE_BUSY にはならない)。期限で待ちを切るには、送った要求の答えを捨てる手 (悲観の書き込みが取った行ロックを放す手を含む) が要る。下の「モデルが要る問い」の 2。
 - 生成器 11 の relentless が、seed 1 から 200 のうち 83 と 163 で、シャードの断り `group not arrived` を見つけた (この切れの前のコード `74f0a07` でも落ちる)。取引の文が、受け持ち始める前の行を前の持ち主に尋ねている間に (不変条件 B と D)、範囲が別のシャードへ出て、また戻り始める。答えが返った後、同期区間の入口 (`enter`) は、先に所有を確かめ (`assertOwned`)、戻る移動のまだ届いていないグループを断る。その後ろにある、受け取りの記録の確かめ (不変条件 C。M23g の RECHECK) に届かないので、Reask で、グループの到着の待ちと尋ねをやり直せない。断る理由は移動だけである (規則 4)。持ち主はシャードの入口で、この切れの外である。再現は `test/open/ask-across-move-and-back-while-receiving.test.ts` (読みと書き込みの 2 つ。どちらも `conflict: group not arrived` で落ちる)。直せる形であることは、写しで確かめた。入口で、尋ねた後の要求 (`asked` か `windows` のある要求) の所有の確かめが `group not arrived` を返したら、断らずに Reask を投げる (呼び出し側は、グループの到着の待ちからやり直す) と、再現の 2 つと、生成器 11 の seed 83 と 163 (伏せずに) が通る。これは実験で、コードには入れていない (持ち主はシャードで、規則の形はモデルで決める)。生成器 11 は、既定の実行で、この断りを数えて伏せる (OPEN=1 で報告する。既定の seed には出ない)。Worker では隠さない。シャードは、この断りを出さないことを約束している (`MoveChaos.notArrivedMax` の既定は 0) からである。
-- 4 (M24d) と、生成器 13。
+- 4 (M24d) と、生成器 13。2026-11-18 に入れた (下の「行ロックを失った取引の COMMIT の実装 (2026-11-18)」)。
 
 ##### slice 2 の上へ載せ直したこと
 
@@ -1909,6 +1909,103 @@ slice 2 の数え (seed 1 から 30 で、守りの断りは placement-different
 4. **autocommit の文の期限**。M23m は取引の文だけを置く。Worker は、autocommit の文にも同じ期限を掛け、範囲の移動による断りを、競合のやり直しの回数 (12 回) に数えなくした。複数のシャードに書く autocommit の文は、中の取引の文と確定が、外の文の 1 つの期限を分け合う。その形で、`noRouteFailure` と `busyOnlyAtDeadline` は成り立つか。
 5. **悲観の取引の分け直した書き込み (M23k と M23e)**。M23o (`specs/m23o_rehome_locked_reads.qnt`、上の「不変条件 F の残り」) が答えた。`follow` で断らず (`assertInPlace` の範囲の条件を外す)、ロックを取って読んだ範囲も、溜めた書き込みと同じく、試みのスナップショットで、使うたびに since のまま分け直し、`lockShards` から親を外さない。この切れには入れていない。
 6. **尋ねの後に、戻る移動のまだ届いていないグループに当たった入口 (M23g と M5d)**。前の持ち主に尋ねている間に範囲が出て行って戻り、戻る移動の受け取り中に答えが返ると、いまの入口は、所有の確かめで `group not arrived` を返し、受け取りの記録の確かめ (RECHECK) に届かない (上の「残したもの」、`test/open/ask-across-move-and-back-while-receiving.test.ts`)。尋ねた後の要求 (`asked` か `windows` のある要求) では、所有の確かめが届いていないグループを報告したら、断らずに Reask を投げて、グループの到着の待ちからやり直す、で足りるか (写しでは、再現の 2 つと生成器 11 の seed 83 と 163 が通った)。Reask の上限 (`REASKS`) は、戻る移動の受け取りが長いときにも、移動の数で抑えられるか。M23g の入口 (RECHECK の前に所有を確かめる順) と、M5d の引き取りの規則 (同じ移動で 2 回まで頼む) を、尋ねの待ちをまたぐ形に広げて確かめたい。
+
+#### 行ロックを失った取引の COMMIT の実装 (2026-11-18)
+
+上の 4 (M24d) と、1 の 3 つ目の規則 (`OWN_ABORTED`) と、未解決の問題 64 を入れ、生成器 13 を足し、baton に形式の版を足した。持ち主の決めた形は、`WOUND_PREPARED` が案 A、`KEEP_LOCKS` が (2) である。
+変えたのは、シャード (`src/shard/kernel.ts`)、Worker の確定 (`src/client/db.ts` の `Txn.commit` と、baton の書き出し)、要求の形 (`src/types.ts`)、試験と文書で、モデル (`specs/`) は変えていない。
+要求の形が変わったので `PROTOCOL_VERSION` を 18 に、intent の記録に列を足したので保存の形式を 10 にした (材料を作り直した。版 9 からの移行は書かない)。
+
+| コミット | 中身 |
+|---|---|
+| `6589d58` | 生成器 13 (試験だけ)。この節の「生成器」 |
+| `43726ad` | シャードの側。`HOLD_COMMIT`、`VALIDATE_FIRST`、`KEEP_LOCKS`、`OWN_ABORTED`。スイッチ `commitNoHold`、`commitGrantUnvalidated`、`prepareReleasesLocks`、`ownAbortedIntentConflicts`。protocol 18、保存の形式 10 |
+| `e87735e` | Worker の側。`WOUND_COMMIT`、行ロックの持ち主と中止した試みの ID を運ぶ。スイッチ `commitNoWound`、`commitWaitsFence`、`retrySameCommitId` |
+| `710a2d4` | baton の形式の版 (`TxnDump.format`、`BATON_FORMAT` = 2) |
+| `7e3b823` | 決まった順の再生 (`test/commit-at-fence.test.ts`、`test/late-abort.test.ts` の seed 4 と 6)。問題 59 と 64 の再現を `test/` へ移した。生成器 8 の `RELEASED_AT_PREPARE` と、生成器 9 と 10 の `OWN_ABORTED` を伏せるのをやめた。新しい再現 `test/open/build-withdrawn-past-its-wait.test.ts` |
+| `3c9ab8e` | モデルの外の 2 つの手 (anchor の分の確かめ、終わった取引への与え直しの守り) のスイッチ `anchorSkipsHold`、`regrantAfterEnd` と再生。断られた悲観の確定の参加者を、取引がロックを持ち得るシャードに足す (`Txn.mayHoldOn`) |
+| `2aeb61b` | 断った baton の取引を、次の往復でも断る (受け取った書き出しを、そのまま書き出す) |
+
+##### 入れたもの
+
+- **COMMIT を、行ロックを持つ取引の文として扱う**。悲観の取引の確定の要求 (commitLocal、commit、prepare) は、行ロックの持ち主 (`lock`。取引の ID、開始時刻、lease、行ロックを持つ表) を運ぶ。prepare の適用を待っているシャードは、`holds` の表の行ロックを持つ取引の COMMIT を通す (M24c。持つのは、どのシャードでもよい)。楽観の取引の COMMIT は運ばず、いままでどおり、DDL の待ちの間は、どの置き場所でも SQLITE_BUSY になる。
+- **`VALIDATE_FIRST` と `HOLD_COMMIT`**。prepare と 1 シャードの確定は、書き込みの確かめを先にし、その後で書き込み禁止を見る (`holdAtCommitFence`)。開いている試みの書き込み禁止に当たったら、書こうとした行のロックを与え (書き込みの文の `heldAtFence` と同じ)、`locked: table ...` で断る。確かめが競合を見つければ、ロックを与えず、競合で断る。anchor は、参加者の断りが、どれも書き込み禁止なら、自分の書き込みも同じに確かめてロックを与え (M24d の参加者の prepare は、順に依らない。`anchorHold`)、ほかの断りがあれば、やり直せない理由を先に答える (`commitReason`)。
+- **`WOUND_COMMIT`**。Worker は、確定が書き込み禁止だけで断られ、取引がその表の行ロックを持つと信じていれば、Meta に、その試みを取り消させ (M24c の `ONE_RESTART`)、取り消しの後の範囲表に取り替えて (断ったシャードが、取り消しの記録を、やり直しの要求で適用する)、やり直す (`Txn.woundAtCommit`)。全部のシャードが ok と答えた試みも取り消させる (案 A)。取り消させる回数は、書き込みの文と同じ `LOCK_WAITS` で抑える。取り消させた確定の参加者は、取引がロックを持ち得るシャードに足す (終わりの unlock が、与えられたロックに届く)。
+- **`NEW_ID`**。やり直しの回数は、`4157f51` (M23m の期限) から 2PC の ID の指紋に入っていた。DDL を取り消させた後のやり直しも、同じ道を通る。
+- **`KEEP_LOCKS`**。prepare は、intent を置いた行のロックだけを放す (`releaseRowLocks`)。intent は、取引の行ロックの持ち主 (`__intents.lock`。lease の期限と版を含む) を持ち、範囲の移動で運ばれる。intent を消す中止は、どの道でも (anchor の abort、読み手と DDL の適用の決着 `settleAll`、再駆動の orphan) `abortStep` の `dropAbortedIntent` を通り、その行のロックを、書いた持ち主に与え直す (取引の lease に加わる。期限を過ぎていれば与えない。M25 の `EXTEND_ONLY`)。中止は、取引のほかのロック (ロックを取って読んだ行、書き込み禁止で与えられた行) を放さない。やり直す断り (範囲の移動と書き込み禁止) でも、prepare はロックを放さない。取引が終わったこと (unlock か、確定の適用) を覚え (`ended`)、その後に届いた前の試みの abort は、ロックを与え直さない (M24d の `clear` は、取引が終わっていれば何も与えない)。
+- **intent を置かない行 (未解決の問題 64)**。ロックを取って読んだだけの行のロックは、prepare で放さない。phase 2 の適用、取引の終わりの unlock、lease の期限で放す。待っていた書き手が先に確定し、anchor の確定の後の確かめ (refresh) が取引を中止させることは、なくなった。
+- **`OWN_ABORTED`**。Worker は、anchor が中止と答えた試みの 2PC の ID を、やり直しの要求に載せる (`aborted`)。参加者 (と 1 シャードの確定) は、確かめる前に、その intent を、中止の abort と同じく片付ける (`clearOwnAborted`)。範囲の移動で断られた確定のやり直し (上の 1) と、書き込み禁止で断られた確定のやり直し (4) の両方に効く。
+- **baton の形式の版**。`TxnDump` に `format` (`BATON_FORMAT` = 2。版 1 は、溜めた書き込みをシャードごとに持った形) を足した。別の版か、版のない baton の取引は読まず、やり直せる競合 (Hrana では SQLITE_BUSY) で失敗させる。文と COMMIT はその誤りで失敗し、ROLLBACK は通る。断った取引は、受け取った書き出しをそのまま書き出すので、次の往復でも同じに断る (この版の空の取引として書き出すと、次の往復で断らない取引に戻り、COMMIT が後の文だけを確定する。`test/baton-format.test.ts`)。
+- **モデルの外の 2 つの手**。M24d の参加者の prepare は順に依らないが、anchor は最後に prepare し、参加者が断ると自分の prepare を飛ばす。参加者の断りがどれも書き込み禁止のときだけ、anchor が自分の分も確かめてロックを与える (`anchorHold`。外すと、anchor のシャードも禁止に当たっていた取引が、DDL を 2 度取り消させる。スイッチ `anchorSkipsHold`)。終わった取引に与え直さない守り (`ended`) は、M24d の `clear` の条件 (取引が終わっていれば `written` が空) である (外すと、失敗した COMMIT の後の unlock より後に届いた abort が、ロックを lease の期限まで残す。スイッチ `regrantAfterEnd`)。どちらも、乱択の生成器は届かず (外しても、生成器 8、9、10、13 と ddl-concurrent の 9 の seed 1 から 40 は通った。`regrantAfterEnd` の形は、生成器 8、10、13 の seed 1 から 200 でも通った)、決まった順の再生だけが見る。
+- **断られた悲観の確定の参加者**。Worker は、断られた悲観の取引の確定の、書き込みの参加者を、取引がロックを持ち得るシャードに足す (`Txn.mayHoldOn`)。参加者は、範囲の移動の後、書き込みを答えたシャードと違うことがあり (M23k)、中止が与え直したロックに、終わりの unlock が届くようにするためである。
+
+##### 規則ごとの状態
+
+| 規則 | 状態 |
+|---|---|
+| `HOLD_COMMIT` | 入れた (`43726ad`) |
+| `VALIDATE_FIRST` | 入れた (`43726ad`) |
+| `WOUND_COMMIT` | 入れた (`e87735e`)。案 A |
+| `KEEP_LOCKS` | 入れた (`43726ad`)。intent を置いた行は形 (2)。intent を置かない行 (ロックを取って読んだだけの行) は形 (1) |
+| `OWN_ABORTED` | 入れた (`43726ad`、`e87735e`) |
+| `NEW_ID` | `4157f51` から入っていた。スイッチ `retrySameCommitId` を足した |
+
+- **ロックを取って読んだ行を形 (1) にしたこと**。M24d の行は、どれも書いた行で、ロックだけを持つ行 (読みのロック) はない。形 (1) (prepare は行ロックを放さない) は `m24d_green` が緑と確かめた形で、その行にとっては、形 (1) と同じ手である。M24d が形 (1) について確かめていないと書くのは、1 つの行にロックと intent を並べて持つこと (行ロックの待ちと wound-wait が、intent のある行のロックを見ること) で、intent を置かない行には、それが起きない。だから、M24d の緑が、この組み合わせを許すと読んだ。ただし、読みのロックを持つインスタンスで確かめたわけではない (モデルにない)。
+- **中止を見分けない**。M24d の形 (2) は、「やり直す中止」の abort だけが与え直すとする。参加者は、どの中止かを知らない (読み手と DDL の適用は、anchor に尋ねて決着させる)。そこで、悲観の取引の intent を消す中止は、どれも与え直し、取引が終わったら与え直さない (`ended`)。やり直さない中止 (確かめの競合) の後は、Worker が失敗した COMMIT の後に送る unlock が放す。それまでの 1 往復、ロックが残る。`ended` はメモリだけにあり、再起動で消えたら、終わった取引のロックが lease の期限まで残り得る。
+
+##### 生成器
+
+生成器 13 (`test/ddl-lock-restarts.test.ts`。台本は `test/ddl-lock-holders.ts` の `restartScript`)。`test/ddl-concurrent.test.ts` の 9 の生成器 (`test/ddl-lock-holders.ts`。この節の生成器 9 とは別のもの) の台本に、DDL を始める直前の再起動を足した。乱数は別の列から引くので、その台本は変わらない。再起動するのは、holder の 1 つが DDL の前にロックを取った r1 の行のシャードで、どの要求も飛んでいない時に起こす (M24d は、COMMIT の prepare が飛んでいる間の再起動と RPC の喪失を持たない)。その holder は、6 割で r2 も DDL の前に書く (2 シャードでは、ときどき別のシャード。問題 59 の形)。2 割で、再起動の後、DDL の前に、別の接続が r1 を書く (`VALIDATE_FIRST`)。
+判定は M24d の `asSqlite` と `holderSurvives` (holder が失敗してよいのは、失敗した文を送った時か、DDL が確定した時に、ロックを全部失っていたときと、ロックの消えた行を別の接続が書いたときだけである。DDL が holder の終わりより前に確定してよいのは、確定の時に、その holder がロックを全部失っていたときだけである) と `preparedStays` (全部のシャードが prepare を適用した試みを取り消させてよいのは、ロックを全部失った holder がいるときだけ) と `noReblock` (1 つの COMMIT は、書いた行のシャードごとに高々 1 度しか取り消させない) と `VALIDATE_FIRST` (検証の競合で失敗した COMMIT は取り消させない) である。再起動は故障なので、置き場所の間では比べない。
+
+| | 入れる前 (`4157f51`) | 入れた後 |
+|---|---|---|
+| 生成器 13、seed 1 から 200 | 41 の seed の 81 の実行で、holder の COMMIT が `locked: table x` で断られた (どれも 2 シャード。問題 59)。seed 1 から 40 では 10 の seed | 0。伏せるのは、下の「残したもの」の 1 つ目だけ (OPEN=1 で 12 の seed。既定の seed 1 から 32 では 3、15、27)。COMMIT が DDL を取り消させた実行は、既定の 128 の実行のうち 24 |
+| 生成器 8 (`test/placement-differential.test.ts`)、seed 1 から 200 | 問題 64 (`RELEASED_AT_PREPARE`) を、seed 4、11、34、59、71、82 で伏せた (どれも COMMIT と最後の表の 2 つの違い) | 0。伏せるのをやめた。伏せるのは `assertInPlace` のロックを取って読んだ範囲の条件 (`WORKER_REFUSAL`) だけである |
+| 生成器 10 (`test/late-abort.test.ts`)、seed 1 から 200 | `OWN_ABORTED` 108、不変条件 F 62、確定 30 | `OWN_ABORTED` 0 (伏せない)、不変条件 F 62 (伏せる)、確定 138。後始末の判定に、取引の行ロックが残らないことを足した |
+| 生成器 9 (`test/history.test.ts`)、seed 1 から 40 | `OWN_ABORTED` を伏せていた (mixed で 2) | `OWN_ABORTED` 0 (伏せない)。確定 7,801、伏せるのは不変条件 F (ロックを取って読んだ範囲が動いた競合) 587。seed 1 から 200 も通る |
+
+##### スイッチと、決まった順の再生
+
+どのスイッチも、決まった順の再生の緑が、スイッチを入れると落ちる (`FAULT=... npx vitest run` で確かめた)。乱択の生成器の列は、sim の組の seed 1 から 40 の、落ちた試験 / 流した試験である。
+
+| スイッチ | 戻す形 (M24d の赤) | 決まった順の再生 | 生成器 13 | 生成器 10 | 生成器 8 | 生成器 9 | ddl-concurrent の 9 |
+|---|---|---|---|---|---|---|---|
+| (なし) | | | 0/40 | 0/40 | 0/40 | 0/80 | 0/40 |
+| `commitNoWound` | COMMIT が禁止で失敗する (`m24d_red_today`。2026-11-18 までの形) | `test/commit-at-fence.test.ts`、`test/commit-hits-fence-after-lock-loss.test.ts` | 9/40 (holder refused) | 0/40 | 0/40 | 0/80 | 0/40 |
+| `commitWaitsFence` | 取り消させずに禁止が解けるのを待つ (`m24d_red_wait`) | `test/commit-at-fence.test.ts` | 9/40 (ddl failed) | 0/40 | 0/40 | 0/80 | 0/40 |
+| `commitNoHold` | 断ったシャードがロックを与えない (`m24d_red_no_hold`) | `test/commit-at-fence.test.ts` | 11/40 (取り消させ直しと holder refused) | 0/40 | 0/40 | 0/80 | 0/40 |
+| `retrySameCommitId` | やり直しが同じ ID (`m24d_red_same_id`) | `test/commit-at-fence.test.ts` | 9/40 (holder refused) | 0/40 | 0/40 | 0/80 | 0/40 |
+| `prepareReleasesLocks` | prepare がロックを全部放し、中止は与え直さない (`m24d_red_release`。未解決の問題 64 も戻る) | `test/commit-at-fence.test.ts`、`test/locked-read-released-at-prepare.test.ts` | 11/40 | 0/40 | 3/40 (seed 4、11、34。問題 64) | 0/80 | 0/40 |
+| `commitGrantUnvalidated` | 確かめる前にロックを与える (`m24d_red_unvalidated`) | `test/commit-at-fence.test.ts` | 2/40 (取り消させてから確かめで失敗) | 0/40 | 0/40 | 0/80 | 0/40 |
+| `ownAbortedIntentConflicts` | 前の試みの intent を競合に数える (`m24d_red_own_intent`、`m23k_red_own_intent`) | `test/late-abort.test.ts` の seed 4 と 6 | 0/40 | 19/40 | 0/40 | 2/80 (mixed の seed 23 と 28) | 0/40 |
+| `anchorSkipsHold` | anchor が自分の分を確かめない (モデルの外) | `test/commit-at-fence.test.ts` (2 つのシャードのロックを全部失った取引) | 0/40 | 0/40 | 0/40 | 0/80 | 0/40 |
+| `regrantAfterEnd` | 終わった取引にも与え直す (モデルの `clear` の条件を外す) | `test/commit-at-fence.test.ts` (失敗した COMMIT の unlock より後に届く abort) | 0/40 | 0/40 | 0/40 | 0/80 | 0/40 |
+
+- 生成器 13 は、M24d の 7 つの赤のうち、`ownAbortedIntentConflicts` のほかの 6 つを捕まえる。DDL の適用の前の intent の決着 (`settleAll`) が、前の試みの intent を、やり直しの prepare より先に片付けるので、`OWN_ABORTED` の順は、生成器 13 の場面では起きない (生成器 10 が捕まえる)。
+- 生成器 13 は、再起動を 1 回だけ起こすので、2 つのシャードのロックを全部失う取引を作らない。`anchorSkipsHold` は、そういう取引でだけ効く。`regrantAfterEnd` は、前の試みの abort が、失敗した COMMIT の unlock より後に届く順でだけ効き、生成器は、その順を作らない (生成器 10 は、abort を止めている間に、やり直しの prepare が intent を片付ける)。どちらも、決まった順の再生だけが見る。
+
+seed 1 から 200 を、sim の組で流した (`3c9ab8e` と `2aeb61b` の木。history と ddl-concurrent は、vitest を 2 つ、`--maxWorkers=1` で起こした)。どれも落ちなかった。
+
+| 検査 | 流した試験 | 伏せたもの |
+|---|---|---|
+| 生成器 13 (`test/ddl-lock-restarts.test.ts`) | 200 | `KNOWN_BUILD_WITHDRAWN` (下の「残したもの」の 1 つ目。OPEN=1 では 12 の seed) |
+| 生成器 10 (`test/late-abort.test.ts`) | 204 | 不変条件 F の Worker の側 |
+| placement-differential (生成器 8 を含む) | 400 | 生成器 8 の `WORKER_REFUSAL` だけ |
+| history (生成器 9 と 11 を含む) | 2,600 | 生成器 9 と 11 の、ほかの切れの規則のもの (不変条件 B と D、F、再起動。`OWN_ABORTED` は伏せない) |
+| ddl-concurrent | 4,400 | なし |
+
+##### 動いた再現と、残る再現
+
+- `test/open/commit-hits-fence-after-lock-loss.test.ts` (問題 59) と `test/open/locked-read-released-at-prepare.test.ts` (問題 64) は、通るようになったので `test/` へ移した。`specs/m24d_commit_at_fence.qnt` と `specs/README.md` は、前の置き場所を書いたままである (この切れでは `specs/` を変えない)。
+- 新しい再現 `test/open/build-withdrawn-past-its-wait.test.ts` を足した (下の「残したもの」の 1 つ目)。
+
+##### 残したもの
+
+- **index を作っている最中の DDL を取り消させると、DDL が期限の後に SQLITE_BUSY になる** (新しい未解決の問題。生成器 13 が見つけた。OPEN=1 で、seed 1 から 200 のうち 3、15、27、51、75、81、93、99、111、135、147、165。どれも CREATE UNIQUE INDEX の遅い読みの台本で、既定の seed 1 から 32 のうち 3、15、27 に出る。再現は `test/open/build-withdrawn-past-its-wait.test.ts`)。ロックを全部失った取引が、全部のシャードが prepare を適用して既存の行を読んでいる CREATE UNIQUE INDEX を取り消させると、進める側は、読みの答えを待っている間に 5 秒の期限を過ぎ、答えを受けてから取り消しを知って、やり直さずに SQLITE_BUSY で失敗する (取引がロックを持ち続けて期限の後に終わる台本では、SQLITE_BUSY が 5 秒より遅れる)。取引は確定する。SQLite では、DDL が取引を待ち、その後で index を作って確定する。取り消させるのは、取引の書き込みの文 (M24 の WOUND。再現の書き込みの文の形は `4157f51` でも落ちるので、この切れの前からある) と COMMIT (この切れの WOUND_COMMIT と案 A で、届くようになった) である。不変条件は M24c と M24d の `asSqlite`、持ち主は DDL を進める側 (`Db.changeSchema` の、やり直すかの判断。M24 の `KEEP_BUDGET` は、DDL の時間をロックを待つ時間だけと置き、index を作る時間を持たない)。案 B では、取引のほうが失敗する (書き込みの文の形は、案 B でも残る)。直すには、index を作る時間を持つモデルが要る (計画書の規則 3)。生成器 13 は、既定の実行で、数えて伏せ、既定の seed に出ることを確かめる (`KNOWN_BUILD_WITHDRAWN`。OPEN=1 では伏せない)。計画書の表に足す行の案: 「index を作っている最中の DDL を、ロックを全部失った取引が取り消させると、DDL が期限の後に SQLITE_BUSY になる | asSqlite (M24c、M24d)、規則 4 | DDL を進める側 (`Db.changeSchema`)、モデルが先 | `test/open/build-withdrawn-past-its-wait.test.ts`、生成器 13」。
+- 生成器 13 は、再起動を、DDL を始める前にだけ起こす。DDL の prepare の適用を待っているシャードの再起動は、進める側の `prepared` の要求を失わせ、DDL が再起動の誤りで失敗する (RPC の喪失。どのモデルにもない)。
+- `ended` の覚えは、メモリだけにある (上の「中止を見分けない」)。
+- 取引 2 件、prepare の飛んでいる間の再起動、RPC の喪失は、M24d にない (M24d の「モデルにないもの」のまま)。
 
 ## 持ち主の判断が要ること
 
