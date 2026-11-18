@@ -371,10 +371,10 @@ export const REFUSED: Refusal[] = [
     sql: /^CREATE UNIQUE INDEX (e_lower|ex_lower) /, message: /^unsupported: a UNIQUE partial or expression index that does not include the shard key$/, stage: 2,
   },
   {
-    // パーサは、表の UNIQUE の列を名前だけで読み、COLLATE の付いた列を構文の誤りで断る (src/sql/parser.ts の constraint)。
-    // unsupported: ではない。段 1 の resolveConstraints だけでは受け付けない。パーサも変える。
-    id: "COLLATE on a column of a table UNIQUE (the parser's syntax error)",
-    sql: /^CREATE TABLE tn\(/, message: /^near "COLLATE": syntax error$/, stage: 2,
+    // 表の UNIQUE の列の並びに書いた照合順序は、src/sql/ddl.ts の createTable が形で断る (UNIQUE の段 2 まで)。段 1 (2026-11-18) の前は、
+    // パーサが構文の誤り (`near "COLLATE": syntax error`) で断っていた。
+    id: "COLLATE in the column list of a table UNIQUE",
+    sql: /^CREATE TABLE tn\(/, message: /^unsupported: COLLATE NOCASE on column tenant in the column list of a UNIQUE constraint$/, stage: 2,
   },
   {
     id: "COLLATE on the shard key column of a CREATE UNIQUE INDEX",

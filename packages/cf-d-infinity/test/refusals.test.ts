@@ -27,6 +27,7 @@ const REFUSALS = [
   "sql/ddl.ts: COLLATE ${coll} on the primary key or shard key column",
   "sql/ddl.ts: COLLATE ${u.collations[bad]} on column ${u.columns[bad]} of a UNIQUE constraint that does not include the shard key",
   "sql/ddl.ts: COLLATE ${colls[collatedAt]} on column ${cols[collatedAt]} of a UNIQUE index that does not include the shard key",
+  "sql/ddl.ts: COLLATE ${k.collations[0]} on column ${k.name} in the column list of a UNIQUE constraint",
   "sql/ddl.ts: CREATE TRIGGER",
   "sql/ddl.ts: ALTER TABLE ... RENAME COLUMN",
   "sql/ddl.ts: ALTER TABLE ... DROP COLUMN",
@@ -88,6 +89,11 @@ describe("the statements this database refuses", () => {
       // 表の制約に書いた照合順序も、列の定義に書いたものと同じに断る。
       "CREATE TABLE c3(a TEXT, b INTEGER, PRIMARY KEY (a COLLATE NOCASE))",
       "CREATE TABLE c4(a TEXT, b INTEGER, PRIMARY KEY (b, a COLLATE rtrim DESC))",
+      // 表の UNIQUE の列の並びに書いた照合順序は、BINARY も含めて断る (UNIQUE の段 2 まで)。shard key を含んでも同じである。
+      "CREATE TABLE c5(tenant TEXT, id INTEGER, code TEXT, PRIMARY KEY (tenant, id), UNIQUE (tenant COLLATE NOCASE, code))",
+      "CREATE TABLE c6(id INTEGER PRIMARY KEY, code TEXT, UNIQUE (code COLLATE BINARY DESC))",
+      // SQLite は、rowid の別名になる主キーに書いた照合順序を捨てる (PRAGMA に出ない)。書いてあれば、今は断る。
+      "CREATE TABLE c7(n INTEGER, v TEXT, PRIMARY KEY (n COLLATE NOCASE))",
       "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END",
       "ALTER TABLE t RENAME COLUMN n TO m",
       "ALTER TABLE t DROP COLUMN n",

@@ -46,16 +46,16 @@ export const REFUSALS: Refusal[] = [
   { id: "COLLATE other than BINARY on a column of a UNIQUE index without the shard key", message: /^unsupported: COLLATE \w+ on column \S+ of a UNIQUE index that does not include the shard key$/ },
   // CREATE UNIQUE INDEX の列に COLLATE を書くと、式の index と同じに扱われる (ddl.ts の createIndex の plain)。shard key を含んでいても断る。
   { id: "a UNIQUE index with a WHERE, an expression or a COLLATE on a column", message: /^unsupported: a UNIQUE partial or expression index that does not include the shard key$/ },
-  // パーサは、表の UNIQUE の列を名前だけで読む (src/sql/parser.ts の constraint)。照合順序、方向、文字列の literal の付いた列は、
-  // unsupported ではなく構文の誤りで断る。段 1 の resolveConstraints を入れても、パーサを変えないと受け付けない。
-  { id: "COLLATE, ASC, DESC or a string literal on a column of a table UNIQUE (refused by the parser)", message: /^near "(COLLATE|ASC|DESC|'[^']*')": syntax error$/, applies: (g) => g.decoratedUnique },
+  // 表の UNIQUE の列の並びに書いた照合順序は、BINARY も含めて断る (src/sql/ddl.ts の createTable。UNIQUE の段 2 まで)。段 1 の前は、
+  // パーサが、照合順序、方向、文字列の literal の付いた列を構文の誤りで断っていた。方向と文字列の literal は、いまは受け付けて比べる。
+  { id: "COLLATE in the column list of a table UNIQUE", message: /^unsupported: COLLATE \w+ on column \S+ in the column list of a UNIQUE constraint$/, applies: (g) => g.collatedUnique },
 ];
 
 export interface Generated {
   table: string;
   index: string[];
-  /** 表の UNIQUE に、照合順序、方向、文字列の literal の付いた列がある。 */
-  decoratedUnique: boolean;
+  /** 表の UNIQUE の列の並びに、照合順序を書いた列がある。 */
+  collatedUnique: boolean;
 }
 
 export interface GenOptions {
@@ -98,7 +98,7 @@ export function generate(seed: number, o: GenOptions = {}): Generated {
   const types = names.map(() => pick(["INTEGER", "TEXT", "", "INT", "BLOB", "VARCHAR(10)", "integer"]));
   const defs = names.map((n, i) => `${quoteOf(r, n)}${types[i] ? ` ${types[i]}` : ""}${/TEXT|VARCHAR|^$/i.test(types[i]!) ? collate() : ""}`);
   const constraints: string[] = [];
-  let decoratedUnique = false;
+  let collatedUnique = false;
   let pk: string[] = [];
   const pkKind = int(0, 3);
   if (pkKind === 1) {
@@ -119,9 +119,9 @@ export function generate(seed: number, o: GenOptions = {}): Generated {
     }
     const cols = shuffled(names).slice(0, int(1, Math.min(3, names.length)));
     const parts = cols.map((c) => {
-      const decor = r() < 0.06 ? pick([" COLLATE NOCASE", " DESC", " ASC"]) : "";
+      const decor = r() < 0.06 ? pick([" COLLATE NOCASE", " DESC", " ASC", " COLLATE BINARY"]) : "";
       const literal = r() < 0.03;
-      if (decor || literal) decoratedUnique = true;
+      if (decor.startsWith(" COLLATE")) collatedUnique = true;
       return `${literal ? `'${c}'` : ref(c)}${decor}`;
     });
     const name = r() < 0.3 ? `CONSTRAINT u${k} ` : "";
@@ -139,7 +139,7 @@ export function generate(seed: number, o: GenOptions = {}): Generated {
     const on = o.tableCase && r() < 0.5 ? "T" : "t";
     index.push(`CREATE ${unique}INDEX ix${k} ON ${on} (${parts.join(", ")})${where}`);
   }
-  return { table, index, decoratedUnique };
+  return { table, index, collatedUnique };
 }
 
 // ---- 読んだものの形 ----

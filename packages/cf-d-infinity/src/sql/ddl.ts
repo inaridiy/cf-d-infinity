@@ -343,7 +343,17 @@ function createTable(source: string, stmt: Node, schema: SchemaView, scratch?: D
   for (const item of items) {
     if (item.type !== "column_definition") {
       const c = inner(item);
-      if (c.type === "constraint_unique") uniqueItems.push({ node: item, column: null });
+      if (c.type === "constraint_unique") {
+        // 表の UNIQUE の列の並びに書いた照合順序は、BINARY も含めて、UNIQUE の段 2 まで断る。表定義の UNIQUE (uniques、globalIndexes) は
+        // 照合順序を持たず、シャードの中の UNIQUE の衝突し得る行を集める問い (Worker の基準経路) は、列の定義の照合順序の `=` で比べる。
+        // 列と違う照合順序の UNIQUE では、衝突する行を集めない。断るのは文の形だけで決まる。ASC、DESC、文字列の literal、括弧は、
+        // 一意性を変えないので受け付ける (列の名前は SQLite が解く。2026-11-18 まで、パーサが構文の誤りにしていた)。
+        for (const s of c.columns.expr.items) {
+          const k = keyColumn(s);
+          if (k.collations.length > 0) unsupported(`COLLATE ${k.collations[0]} on column ${k.name} in the column list of a UNIQUE constraint`);
+        }
+        uniqueItems.push({ node: item, column: null });
+      }
       continue;
     }
     const col: ColumnItem = { name: ident(item.name), type: item.dataType ? text(item.dataType) : null, defaults: 0 };

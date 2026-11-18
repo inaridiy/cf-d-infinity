@@ -1020,10 +1020,11 @@ class Parser {
       }
       case "UNIQUE": {
         const uniqueKw = this.kw();
-        // 表の UNIQUE の列は、名前だけを読む。照合順序や方向の付いた列 (`UNIQUE (a COLLATE NOCASE)`) は、SQLite は読むが、
-        // ここでは読まない。ddl.ts は列の名前だけを取り出すので、読むと、照合順序を知らない UNIQUE を記録してしまう。
+        // 表の UNIQUE の列は、PRIMARY KEY と同じく index の列 (`式 [COLLATE 名前] [ASC | DESC]`) として読む (SQLite の文法のとおり)。
+        // 列の名前と照合順序は、DDL の解釈 (ddl.ts) が SQLite に解かせる。照合順序を書いた列は、ddl.ts が unsupported: で断る
+        // (UNIQUE の段 2 まで)。2026-11-18 まで、ここで名前だけを読み、照合順序、方向、文字列の literal の付いた列を構文の誤りにしていた。
         constraint = table
-          ? this.node("constraint_unique", s, { uniqueKw, columns: this.paren(() => this.list(() => this.identifier())), clauses: onConflict() })
+          ? this.node("constraint_unique", s, { uniqueKw, columns: this.paren(() => this.list(() => this.indexedColumn())), clauses: onConflict() })
           : this.node("constraint_unique", s, { uniqueKw, clauses: onConflict() });
         break;
       }
