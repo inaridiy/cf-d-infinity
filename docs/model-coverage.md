@@ -173,6 +173,28 @@ Categories:
   stronger form), `m23o_red_need_lock` with `requireCarriedLock`, `m23o_red_since_t` and `m23o_red_since_now` with
   `dropRehomedSince`, `m23o_red_at_follow` with `rehomeAtFollow` and `m23o_red_replace_targets` with `replaceLockShards` (the
   last four are new).
+  M23p (`m23p_deadline_reask.qnt`, 2026-11-18) answers questions 1 to 4 and 6 of "モデルが要る問い" in the section
+  "Worker 側の残りの実装 (2026-11-18)" of [design-refresh-across-move.md](./design-refresh-across-move.md); the section
+  "期限と入口の尋ね直し (2026-11-18)" there names, for each rule, the instance, the switch (new names marked) and the
+  generator that would see it, or the missing generators 14 to 17. Its 26 red modules have no rows yet; they are category P
+  until their rules are built. Seven are today's code: `m23p_enter_today_read`, `m23p_enter_today_validate_d` and
+  `m23p_reask_today` (the shard entry answers `group not arrived` with a conflict; replay
+  `test/open/ask-across-move-and-back-while-receiving.test.ts`, switch `notArrivedConflicts` when the fix is in),
+  `m23p_reask_red_conflict` (REASKS exhaustion is a conflict), `m23p_wait_impl` for `endsByDeadline` (a wait at a
+  receiving child outlasts the deadline), and `m23p_id_today_seq` and `m23p_id_today` for `noWrongRefusal` (a COMMIT
+  resent from the same baton after a retried commit is told it failed). `m23p_reask_red_anchor` and
+  `m23p_enter_red_reask_at_once` are the proposed entry fix applied as it was tried: the anchor's `driveStep` and
+  `unchangedStep` re-ask without the arrival wait (switch `reaskWithoutArrive`).
+  `m23p_commit_red_own` and `m23p_auto2_red_own` share `ownAbortedIntentConflicts` with M24d and M23k,
+  `m23p_commit_red_same_id` and `m23p_id_red_same_id` share `retrySameCommitId` with M24d, and `m23p_auto2_red_counted` is
+  the existing switch `rerouteCount` on the autocommit path. The reds of cutting waits at the Worker
+  (`m23p_lock_worker_cut`, `m23p_lock_red_late`, `m23p_auto_red_cut`, `m23p_commit_red_cut`) and `m23p_wait_red_no_bound`,
+  `m23p_reask_red_unbounded`, `m23p_auto2_red_fresh_deadline`, `m23p_id_red_own_prefix`, `m23p_id_red_abort_prefix`,
+  `m23p_id_red_cont_only` and `m23p_id_red_rec_only` are design alternatives (D rows when they get rows) unless the owner
+  picks the Worker-side cut. `m23p_id_green_cont` for `noWrongBusy` is the limit the proposed resend rule keeps (a resend
+  that runs beside the original COMMIT may answer SQLITE_BUSY for a transaction that commits); it is a promise to write,
+  not a guard. The calibration modules `m23p_enter_calib` and `m23p_wait_calib` reproduce M23g's and M23m's
+  state counts and have no red.
 
 | module | flaw modelled | fault switch | deterministic replay | cat |
 |---|---|---|---|---|

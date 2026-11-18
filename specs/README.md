@@ -2798,6 +2798,189 @@ HEAVY=1 のときだけ流すもの: `m23l_green_never` の `stmtSafe` (緑、96
 - 進みの確かめ (範囲表の epoch が真に大きいこと) の誤り。モデルの断りは、新しい範囲表があるかどうかを正しく運ぶ。
 - 送る前の確かめが試みを捨てる道 (`REPLANS` で数える道)。モデルにはなく、議論だけで扱った。捨てるのは、取引のスナップショットが試みのものより新しいときだけなので、捨てる回数も、期限のあいだの範囲表の取り替え (移動) の数で抑えられる。
 
+### M23p `m23p_deadline_reask.qnt` — 文の期限と、シャードの中の待ち、確定のやり直しの ID と baton の再送、入口の尋ね直し (未解決の問題 37 の続き。Worker 側の残り)
+
+2026-11-18 に書いた。
+実装より先に書いたモデルである。
+問いは [docs/design-refresh-across-move.md](../docs/design-refresh-across-move.md) の「Worker 側の残りの実装 (2026-11-18)」の「モデルが要る問い」の 1、2、3、4、6 で、答えと、規則ごとのスイッチと生成器は、同じ文書の「期限と入口の尋ね直し (2026-11-18)」にある。
+
+1 つのファイルに、中心のモジュールが 3 つある。
+
+| 中心 | 写したもの | 問い |
+|---|---|---|
+| `m23p_enter_core` | M23g の `m23g_core` | 6 の安全性。入口が、戻る移動のまだ届いていないグループに当たる |
+| `m23p_wait_core` | M23m の `m23m_core` | 2、3、4 と、6 の上限。シャードの中の待ちと尋ね直し、期限で待ちを切る形、悲観の書き込みの行ロック、autocommit の書き込み、COMMIT の試み |
+| `m23p_id_core` | M17 の舞台 | 1。範囲の移動で断られた確定のやり直し (試みごとの 2PC の ID) と、COMMIT の全体の再送 |
+
+写しは、足した条件を外した形 (`m23p_enter_calib` と `m23p_wait_calib`) が、もとのモデルと同じ状態数になる (80,863 は `m23g_green_read` と、582 は `m23m_green` と同じ)。
+
+#### `m23p_enter_core` (問い 6 の安全性)
+
+M23g は、移動が飛んでいる間 (pull の後、recv の前) の持ち主を 0 とし、入口は `NotOwner` で断るとした。
+実装では、戻る移動の受け取り中のシャードは、自分のスナップショットで範囲を持つので、所有の確かめが `group not arrived` の競合を返す (`test/open/ask-across-move-and-back-while-receiving.test.ts`)。
+足した条件は `ENTER_NA` 1 つで、入口が、飛んでいる移動の宛先が自分であると知ったときの扱いである。
+
+| `ENTER_NA` | 形 | インスタンス | 破れる性質 |
+|---|---|---|---|
+| 1 | 直す形。尋ね直し、グループの到着の待ちからやり直す | `m23p_enter_green_*` | なし |
+| 0 | いまのコード。`group not arrived` の競合 | `m23p_enter_today_read`、`m23p_enter_today_validate_d` | `placementIndependent` |
+| 2 | 尋ね直すが、到着を待たずに、いまの記録ですぐに尋ねる (anchor の `driveStep` と `unchangedStep` の Reask の形) | `m23p_enter_red_reask_at_once` | `boundedReasks` |
+| 3 | M23g の形 (`NotOwner`)。写しの確かめ | `m23p_enter_calib` | なし |
+
+不変条件と活性は M23g のもの (`m23gSafe`、`xEnds`) である。
+
+| 種類 | インスタンス | 性質 | 到達状態数 (distinct) | 確かめること |
+|---|---|---|---|---|
+| green | `m23p_enter_green_read` | `m23gSafe` | 94,410 | 読むだけの X。P → C → P → C |
+| green | `m23p_enter_green_validate` | `m23gSafe` | 84,721 | 読んで書く X |
+| green | `m23p_enter_green_read_d` | `m23gSafe` | 84,668 | P → C → D → C (C → D → C の受け取り中) |
+| green | `m23p_enter_green_validate_d` | `m23gSafe` | 75,988 | 同上、読んで書く X |
+| live | `m23p_enter_live` | `xEnds` | 7,815 | `m23g_live` と同じ場面 |
+| red | `m23p_enter_today_read` | `placementIndependent` | 117 で反例 | C が P に尋ねる間に、範囲が P へ戻り、また C へ動き始める。答えが返ると、入口が競合で断る |
+| red | `m23p_enter_today_validate_d` | `placementIndependent` | 130 で反例 | 同じ形の確定の検証。書き手のない場面で、確定が失敗する |
+| red | `m23p_enter_red_reask_at_once` | `boundedReasks` | 272 で反例 | 戻る移動の受け取りの間、尋ね直しが続き、移動の数を超える |
+| witness | `m23p_enter_green_read` | `witnessNotArrivedDone` | 5,586 | 届いていないグループに当たって尋ね直し、読みに答える |
+| witness | `m23p_enter_green_validate_d` | `witnessNotArrivedDone` | 25,854 | 同上、確定する |
+| witness | `m23p_enter_green_validate_d` | `witnessNotArrivedConflict` | 34,485 | 同上、尋ね直した確かめが、ほかの期間の確定を見つけて競合になる |
+
+決定的な run は、`m23p_enter_green_read` (尋ね直す順序) と `m23p_enter_today_read` (いまの競合) に 1 本ずつある。
+
+#### `m23p_wait_core` (問い 2、3、4 と、問い 6 の上限)
+
+M23m の期限は、応答を待つ間と、受け取り中の子に待たされる間にも掛かり、期限の後に届いた答えは使わない (`expire`)。
+実装は、断りの後にやり直すかを決めるところでだけ期限を見る。
+
+| 条件 (定数) | 意味 | 値 |
+|---|---|---|
+| `KIND` | 文の種類 | 0 取引の全表の読み (M23m の文)、1 悲観の書き込み (答えるときにロックを取り、Worker は書き込みを溜める)、2 autocommit の 1 シャードの書き込み (答えるときに適用する)、3 取引の COMMIT (2PC の試み)、4 複数のシャードに書く autocommit の文 (中の文と中の確定) |
+| `CUT` | 期限で何を切るか | 0 実装 (断りの後にだけ見る)、1 M23m の形 (Worker が待っている要求を捨てる。捨てた要求はシャードで続く)、2 シャードの期限 (要求が期限を運び、シャードは期限に待ちと尋ねを終えて `migrating` で答える) |
+| `MW` | 受け取り中の子が 1 つの要求を待たせる回数 (MOVE_WAITS) | -1 は上限なし |
+| `ASKS`、`NA`、`RX`、`OVER` | シャードが前の持ち主に尋ね、入口で尋ね直す。`NA` は、届いていないグループに当たったとき (0 競合、1 到着の待ちから、2 すぐに)。`RX` は REASKS、`OVER` は超えたときの答え (0 競合、1 `migrating`) | |
+| `LATE` | 赤: 捨てた要求の遅れた答えを使う | |
+| `REG_SEND` | ロックを取る要求を、送る前に unlock の宛先に数える (false はいまの `Txn.dml`: 答えで数える) | |
+| `OWN`、`NEWID` | COMMIT の試みの、M24d の `OWN_ABORTED` と `NEW_ID` | |
+| `SHARED`、`COUNTED`、`CONF` | `KIND` 4: 中の確定が外の文の期限を分け合うか、移動による断りを、外の文の競合のやり直し (`retries`、モデルでは `CONF` 回) に数えるか | |
+| `MAXMOVES` | 文の間に始まる移動の数の上限 (-1 は上限なし) | |
+
+COMMIT の試みの参加者は、動く範囲の持ち主 (要求の宛先で、anchor) と、動かないシャード P である。
+anchor は、自分の待ちと尋ねを済ませてから P に prepare を送り、P の答えの後で自分の入口に入る (`driveStep`)。
+anchor が範囲の移動で断ると、中止を記録して Worker に答え、P の intent を消す abort は後から届く。
+シャードが前の持ち主に尋ねるのは、文の間に範囲が動いたときだけとした。
+時刻、移動、網は M23m と同じで、取引は文の後に終わる (`txnEnd`。unlock は、Worker が数えたシャードにだけ届く)。
+
+| 不変条件 | 意味 |
+|---|---|
+| `noRouteFailure` | M23m のもの。ほかの接続は書かないので、競合も、移動だけが起こしたものとして数える |
+| `busyOnlyAtDeadline`、`busyNeedsMove` | M23m のもの |
+| `busyNoEffect` | SQLITE_BUSY で終わった文は、何も効かせていない (溜めた書き込み、適用した autocommit の書き込み、確定した試みがない) |
+| `noOrphanLock` | 取引が終わった後に、取引の行ロックが残らない |
+| `retriesInDeadline` | Worker は、外の文の期限の後に、やり直しを決めない |
+| `endsByDeadline` | 文は、期限の刻みを越えて続かない |
+| `waitSafe` | 上の 6 つの論理積。`waitSafeTimely` は、それに `endsByDeadline` を足したもの |
+
+| 種類 | インスタンス | 性質 | 到達状態数 (distinct) | 確かめること |
+|---|---|---|---|---|
+| green | `m23p_wait_impl` | `waitSafe` | 45 | 問い 2 (a)。実装の形 (MW = 2)。受け取りが 3 刻み掛かる |
+| live | `m23p_wait_impl_delay` | `stmtEnds` | 870 | 網が要求を遅らせ、範囲が子を出て戻っても、MOVE_WAITS 回で終わる |
+| live red | `m23p_wait_red_no_bound` | `stmtEnds` | 424 で反例 | 待つ回数に上限がない。遅れた要求が、また受け取り始めた子に待たされ続ける |
+| witness | `m23p_wait_impl` | `witnessDoneLate` | 32 | 1 回の待ちが期限の刻みを越え、その後に答える |
+| green | `m23p_wait_shard` | `waitSafeTimely` | 58 | 問い 2 (b)。シャードの期限。MOVE_WAITS の上限なし |
+| live | `m23p_wait_shard_delay` | `stmtEnds` | 466 | 同上、網の遅れと、範囲が子を出て戻る形 |
+| red | `m23p_lock_worker_cut` | `noOrphanLock` | 149 で反例 | Worker が待ちを捨てる (遅れた答えは使わず、送る前に unlock の宛先に数える)。利用者が ROLLBACK した後に、捨てた要求がロックを取る |
+| red | `m23p_lock_red_late` | `busyNoEffect` | 78 で反例 | 同上で、遅れた答えを使う |
+| green | `m23p_lock_shard` | `waitSafeTimely` | 100 | シャードの期限で、悲観の書き込み |
+| red | `m23p_auto_red_cut` | `busyNoEffect` | 77 で反例 | 問い 4。Worker が待ちを捨て、SQLITE_BUSY と答えた 1 シャードの書き込みが、後で適用される |
+| green | `m23p_auto_shard` | `waitSafeTimely` | 58 | シャードの期限で、1 シャードの書き込み |
+| green | `m23p_auto2_impl` | `waitSafe` | 214 | 複数のシャードに書く文。いまの形 (1 つの期限、移動の断りは数えない) と `OWN_ABORTED` |
+| red | `m23p_auto2_red_fresh_deadline` | `retriesInDeadline` | 191 で反例 | 中の確定が自分の期限を持つ |
+| red | `m23p_auto2_red_counted` | `noRouteFailure` | 62 で反例 | 移動の断りを、競合のやり直しの回数に数える (`2c2d423` より前) |
+| red | `m23p_auto2_red_own` | `noRouteFailure` | 172 で反例 | `OWN_ABORTED` がない。中の確定のやり直しも、外の文の新しい取引も、中止した試みの intent に当たる |
+| witness | `m23p_auto2_impl` | `witnessOwnIgnored` | 163 | 中の確定のやり直しが、自分の中止した試みの intent を数えずに確定する |
+| green | `m23p_commit_impl` | `waitSafe` | 139 | 問い 3。不変条件 B の後の形 (親は新しい範囲表を運ぶ `not owner`、子は待つ)。`OWN_ABORTED` と `NEW_ID` |
+| live | `m23p_commit_impl` | `stmtEnds` | 139 | abort とやり直しの prepare が P で競っても終わる |
+| green | `m23p_commit_pre_b` | `waitSafe` | 355 | 問いの前提の形 (移動の全体のあいだ `migrating`) |
+| red | `m23p_commit_red_own` | `noRouteFailure` | 88 で反例 | `OWN_ABORTED` がない (`intent on`) |
+| red | `m23p_commit_red_same_id` | `noRouteFailure` | 56 で反例 | `NEW_ID` がない。MOVE_WAITS を使い切った後 (`MW` = 0) の `migrating` のやり直しに、anchor が記録した中止を答える |
+| red | `m23p_commit_red_cut` | `busyNoEffect` | 102 で反例 | Worker が COMMIT の待ちを捨てる。SQLITE_BUSY と答えた取引が後で確定する |
+| witness | `m23p_commit_impl` | `witnessOwnIgnored` | 88 | やり直しの prepare が、P で、自分の中止した試みの intent を数えずに確定する |
+| witness | `m23p_commit_pre_b` | `witnessBusy` | 172 | 移動の全体が期限より長く、COMMIT が期限に SQLITE_BUSY になる |
+| green | `m23p_reask_bounded` | `waitSafe` | 299 | 問い 6 の上限。到着の待ちから尋ね直し、REASKS (モデルでは 1) を超えたら `migrating` |
+| live | `m23p_reask_bounded` | `stmtEnds` | 299 | |
+| live red | `m23p_reask_red_unbounded` | `stmtEnds` | 295 で反例 | 上限がなく、期限も見ない。範囲が出て行って戻り続けると、シャードの中の尋ね直しが終わらない |
+| red | `m23p_reask_red_conflict` | `noRouteFailure` | 261 で反例 | いまの REASKS の競合 |
+| red | `m23p_reask_red_anchor` | `noRouteFailure` | 213 で反例 | anchor の形 (`NA` = 2)。移動 3 回 (`MAXMOVES` = 3) で REASKS を使い切る |
+| green | `m23p_reask_three_moves` | `waitSafe` | 365 | 同じ 3 回の移動で、到着の待ちから尋ね直す形は、いまの REASKS の競合のままでも、使い切らない |
+| live | `m23p_reask_shard` | `stmtEnds` | 119 | シャードの期限。REASKS の上限がなくても終わる |
+| witness | `m23p_reask_bounded` | `witnessReaskDone` | 184 | シャードが尋ね直した後で答える |
+
+HEAVY=1 のときだけ流すもの (どれも予想どおりの答え): 写しの確かめ 2 つ (上)、`m23p_wait_impl` の `stmtEnds` (緑、45) と `endsByDeadline` (赤、30)、`m23p_wait_impl_delay` の `waitSafe` (緑、870)、`m23p_wait_shard` の `stmtEnds` (緑、58)、`m23p_wait_shard_delay` の `waitSafe` (緑、466)、`m23p_lock_impl` の `waitSafe` (緑、93)、`m23p_lock_worker_cut` の `busyNoEffect` (緑、157。遅れた答えを使わなければ、残るのはロックだけ)、`m23p_auto_impl` の `waitSafe` (緑、53)、`m23p_auto2_impl` の `stmtEnds` (緑、214) と `witnessBusy` (155)、`m23p_commit_pre_b` の `stmtEnds` (緑、355)、`m23p_commit_shard` の `waitSafeTimely` (緑、159)、`m23p_reask_today` の `noRouteFailure` (赤、129)、`m23p_reask_shard` の `waitSafeTimely` (緑、119)、`m23p_reask_three_moves` の `witnessReaskDone` (290)。
+
+決定的な run は、`m23p_wait_impl` (1 回の待ちが期限を越える) と `m23p_lock_worker_cut` (捨てた要求が、ROLLBACK の後にロックを取る) に 1 本ずつある。
+
+#### `m23p_id_core` (問い 1)
+
+取引は 1 つで、続きも 1 つである (同じ baton の COMMIT を、Worker 1 と、送り直しの Worker 2 が実行する)。ほかの接続は書かない。
+行 x1 は P にあって動かず、行 x2 は範囲の移動 1 回で Q から R へ動く。範囲表は Q か R で、移動の途中は、Q は `not owner`、R は受け取り中として断る。
+試みは、anchor での始まり (記録があれば、それを答える。同じ ID の実行は 1 つずつ。M17 の SERIALIZE)、参加者ごとの prepare、決着に分けた。決着は、全部の参加者の答えを待つ (`driveStep` は prepare を並べて送り、全部の答えを受けてから決める)。中止した試みの intent は abort が届くまで残り、確定した試みの intent は phase 2 で適用される。
+Worker は、範囲の移動による断りの後、いまの範囲表に取り替えて次の試みを送り、試みは 3 回まで (使い切ったら SQLITE_BUSY) とした。
+Worker 2 は、`RESEND` に従って始まり、範囲表は古いこともある。
+
+| 条件 (定数) | 意味 | 外したインスタンス | 破れる性質 |
+|---|---|---|---|
+| `RESEND` | 0 送り直さない。1 Worker 1 が答えた後に送り直す (応答を失った利用者)。2 Worker 1 が始めた後のいつでも (並んで走る) | | |
+| `NEWID` | やり直しは新しい 2PC の ID で行う (M24d の `NEW_ID`。入っている) | `m23p_id_red_same_id` | `noRouteFailure` |
+| `OWNA` = 1 | `OWN_ABORTED` は、Worker が中止と答えられた試みの ID だけを数えず、消してから確かめる | `m23p_id_red_own_prefix` (2。取引の ID が同じなら数えない)、`m23p_id_red_abort_prefix` (3。数えないが消さない。`ABORT_PREFIX` と組で) | `writeOnce` (2)、`noLostAck` (3 と `ABORT_PREFIX`) |
+| `ABORT_PREFIX` = false | 参加者の abort は、その ID の intent だけを消す | `m23p_id_red_abort_prefix` (`OWNA` = 3 と組で。どちらか 1 つだけなら破れない) | `noLostAck` |
+| `OWNC`、`REC_MOVED` | (提案) 参加者は、同じ続きの別の試みの版と intent を、続きのものとして扱う。anchor は、範囲の移動で中止した記録の ID に、移動による断りを答える | `m23p_id_today_seq` (どちらもない)、`m23p_id_red_cont_only` (`OWNC` だけ)、`m23p_id_red_rec_only` (`REC_MOVED` と、同じ中身のやり直しの回数で数える ID `IDK` = 1) | `noWrongRefusal` |
+
+| 不変条件 | 意味 |
+|---|---|
+| `writeOnce` | 1 つの続きの試みは、高々 1 つ確定する |
+| `noLostAck` | 確定と答えた続きの書き込みは、intent が残っていなければ、確定した 1 つの試みの値で、両方の行に適用されている (M17) |
+| `noForeignApply` | 適用された値は、確定した試みのものだけである (M17) |
+| `noWrongRefusal` | 競合か中止を答えるのは、そのとき、続きのどの試みも確定しておらず、同じ続きを実行しているほかの Worker もないときだけである (M17 のものを、試みと送り直しに広げた。答えの後に始まった送り直しが確定するのは、利用者が COMMIT をやり直したのと同じで、前の答えを誤りにしない) |
+| `noWrongBusy` | 同じく、SQLITE_BUSY を答えるのは、そのときだけである |
+| `noRouteFailure` | 利用者に、競合も中止も答えない |
+| `idSafe` | `writeOnce`、`noLostAck`、`noForeignApply` の論理積。`idGreen` は、それに `noWrongRefusal` と `noRouteFailure` を、`idGreenSeq` は、さらに `noWrongBusy` を足したもの |
+
+| 種類 | インスタンス | 性質 | 到達状態数 (distinct) | 確かめること |
+|---|---|---|---|---|
+| green | `m23p_id_alone` | `idGreenSeq` | 81 | 送り直しなし。いまの規則 |
+| green | `m23p_id_today` | `idSafe` | 2,530 | 送り直しが並んで走っても、2 つの試みが確定することはない |
+| red | `m23p_id_today_seq` | `noWrongRefusal` | 142 で反例 | 答えの後の送り直しが、確定した続きに失敗を答える |
+| red | `m23p_id_red_own_prefix` | `writeOnce` | 764 で反例 | 送り直しの試みが、確定する前の試みの intent を数えずに確定する |
+| red | `m23p_id_red_abort_prefix` | `noLostAck` | 97 で反例 | 中止した試みの abort が、確定した試みの intent を phase 2 の前に消す |
+| red | `m23p_id_red_same_id` | `noRouteFailure` | 58 で反例 | 受け取り中の R に断られた試みのやり直しが同じ ID になる |
+| green | `m23p_id_green_cont` | `idGreen` | 1,582 | 提案の形。送り直しが並んで走っても、競合も中止も答えない |
+| red | `m23p_id_green_cont` | `noWrongBusy` | 790 で反例 | 提案に残る限り。同じ COMMIT の 2 つの実行が並んで走り、一方が範囲の移動に断られ続けて試みを使い切り、SQLITE_BUSY を答えたとき、もう一方はまだ走っていて、確定し得る |
+| green | `m23p_id_green_cont_seq` | `idGreenSeq` | 292 | 提案の形で、答えの後の送り直し |
+| red | `m23p_id_red_cont_only` | `noWrongRefusal` | 132 で反例 | 古い範囲表の送り直しの試み 0 に、anchor が記録した中止を答える |
+| red | `m23p_id_red_rec_only` | `noWrongRefusal` | 144 で反例 | Worker 1 が移動の前に確定し、範囲が動いた後の送り直しの ID が合わない |
+| witness | `m23p_id_today` | `witnessTwoContents` | 540 | 範囲表の違う 2 つの試みの一方が確定し、もう一方が、その版か intent との競合で断られる |
+| witness | `m23p_id_green_cont_seq` | `witnessResendCommitted` | 170 | Worker 1 がやり直した試みで確定した後、送り直しも確定と答える |
+
+HEAVY=1 のときだけ流すもの: `m23p_id_today` の `noWrongRefusal` (赤、133)、`m23p_id_keep_intents` の `idGreenSeq` (緑、143)、`m23p_id_green_cont` の `witnessResendConcurrent` (573)。
+
+決定的な run は、`m23p_id_today` (Worker 1 が 2 回断られて 3 回目で確定し、送り直しが競合を答える) に 1 本ある。
+
+`check.sh` の M23p の節 (HEAVY なし) は 45 件 (TLC 40 と `run` の試験 5 モジュール) である。
+どの TLC の起動も数十から数万状態で、時間の大半は起動である。
+
+わかったこと。
+
+- 問い 6。尋ね直す形は、M23g の `NotOwner` と同じ手を踏むので、M23g の不変条件と活性がそのまま成り立つ。いまのコードは、その場面を競合に変えていた。尋ね直しが移動の数で抑えられるのは、呼び出し側が到着の待ちからやり直すときだけで、anchor の `driveStep` と `unchangedStep` は、そうしていない。REASKS を超えたときに競合で断ると、範囲が動き続ける間の文が、移動だけで失敗する。
+- 問い 2。MOVE_WAITS は待つ回数を抑えるので、期限で待ちを切らなくても文は終わる。上限がないと終わらない形には、網が遅らせた要求が、また受け取り始めた子に届くことが要る。1 回の待ちの長さは抑えないので、文は 5 秒より長く掛かって答える。Worker が待ちを捨てる形は、遅れた答えを使わなくても、取引の終わりの後のロックと、SQLITE_BUSY の後の適用と確定を残す。シャードが期限で待ちを終える形は、どれも残さず、MOVE_WAITS と REASKS がなくても終わる。
+- 問い 3。COMMIT でも `busyOnlyAtDeadline` と `busyNeedsMove` は成り立ち、SQLITE_BUSY の COMMIT は確定していない。`OWN_ABORTED` を入れた後、abort とやり直しの prepare が競っても終わる。問いの前提 (親が移動の全体のあいだ断る) は、不変条件 B の前のものである。
+- 問い 4。複数のシャードに書く autocommit の文は、いまの形 (1 つの期限、移動の断りは数えない) で成り立つ。中の確定のやり直しにも `OWN_ABORTED` が要る。
+- 問い 1。2 つの試みが確定することはない。後の試みは、先の試みの intent か版と競合する。しかし、送り直しは試みを 0 から数え直し、自分の範囲表で中身を作るので、確定した続きに失敗を答える。参加者が同じ続きの試みを見分け、記録した移動の中止に断りを答えれば、答えの後の送り直しには正しく答える。並んで走る送り直しの SQLITE_BUSY は残る。`OWN_ABORTED` が中止した試みの intent を消すので、abort が消す intent の範囲は、安全性に効かない。
+
+モデルにないもの。
+
+- `m23p_wait_core` の文の要求は 1 つで、シャードは 2 つである (M23m と同じ)。1 つの claim に掛かる複数の範囲が、続けて受け取られる形は置いていない。
+- 行ロックの待ち (`LOCK_WAITS`、`LOCK_WAIT_MS`) と、待ちで断られた要求が取ったロック。悲観の書き込みは、答えるときにだけロックを取る。
+- COMMIT の試みの参加者は 2 つで、P は anchor ではない。anchor が自分の prepare を最後にすることは、P の prepare が anchor の入口より先に起きる、という形でだけ現れる。
+- `m23p_id_core` の続きは 1 つで、時刻がない (試みは 3 回までで、使い切ったら SQLITE_BUSY)。中身の違う 2 つの続き (M17) と、`OWNC` の待ちの活性は確かめていない。1 シャードの確定 (`commitLocal`) も置いていない。
+
 ### M24 `m24_table_epochs.qnt` — 表ごとの epoch。DDL が取引を古くするのは、取引が頼る表を変えて確定したときだけ (未解決の問題 53)
 
 2026-11-16 に書いた。
