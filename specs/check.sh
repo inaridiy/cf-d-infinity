@@ -1083,6 +1083,25 @@ witness $f m23h_green witnessParentDuringMove           # 親が、送り出し�
 witness $f m23h_green witnessNarrowClaim                # 親が、まだ適用していない move-start を知っている Worker の、狭い claim に答える
 for m in m23h_green m23h_green2 m23h_red_ignore_claim m23h_red_partial m23h_red_newest_floor m23h_red_oldest_floor m23h_red_no_wait; do tests $f $m; done
 
+echo "== M23p deadline and re-ask (文の期限と受け取り中の子の待ち、確定と autocommit の期限、確定のやり直しの ID と baton の再送、入口の尋ね直し。実装より先に書いたモデル)"
+f=m23p_deadline_reask.qnt
+# 問い 6 の安全性 (M23g の写し)。入口が、戻る移動のまだ届いていないグループに当たる
+green   $f m23p_enter_green_read m23gSafe               # 尋ねた後の要求は、届いていないグループに当たったら、到着の待ちから尋ね直す。P → C → P → C
+green   $f m23p_enter_green_validate m23gSafe           # 同上、確定の検証
+green   $f m23p_enter_green_read_d m23gSafe             # 同上、P → C → D → C (C → D → C の受け取り中)
+green   $f m23p_enter_green_validate_d m23gSafe
+live    $f m23p_enter_live xEnds                        # 活性: 尋ね直しは終わり、X はいつか終わる
+red     $f m23p_enter_today_read placementIndependent   # いまのコード: group not arrived の競合。誰も書いていない行の読みが失敗する
+red     $f m23p_enter_today_validate_d placementIndependent   # 同上、確定の検証、P → C → D → C
+red     $f m23p_enter_red_reask_at_once boundedReasks   # 到着を待たずに尋ね直す: 戻る移動の受け取りの間、尋ね直しが続く
+witness $f m23p_enter_green_read witnessNotArrivedDone  # 届いていないグループに当たって尋ね直し、読みに答える
+witness $f m23p_enter_green_validate_d witnessNotArrivedDone       # 同上、確定する
+witness $f m23p_enter_green_validate_d witnessNotArrivedConflict   # 同上、尋ね直した確かめが、ほかの期間の確定を見つけて競合になる
+if [ "${HEAVY:-0}" = "1" ]; then
+  green $f m23p_enter_calib m23gSafe                    # 写しの確かめ: 届いていないグループを NotOwner で断る形は、m23g_green_read と同じ 80,863 状態
+fi
+for m in m23p_enter_green_read m23p_enter_today_read; do tests $f $m; done
+
 echo "== M23i guard across move (取引が読んだ表を DROP する前の確かめを、範囲の移動をまたいで通す。実装より先に書いたモデル)"
 f=m23i_guard_across_move.qnt
 green   $f m23i_green m23iSafe                          # 確かめをいまの持ち主へ送り、持ち主が前の持ち主に尋ね、自分の記録を読んだ時刻から確かめる
