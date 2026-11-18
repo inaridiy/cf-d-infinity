@@ -2337,10 +2337,11 @@ M23 と M23b の書く取引は、書き込みを 1 つの行で確かめただ�
 
 | 条件 (定数) | 決定 | 外したインスタンス | 破れる不変条件 |
 |---|---|---|---|
-| `KEYS` = 1 | 溜めた書き込みは、行ごとに 1 つだけ持ち、鍵にシャードを入れない。宛先は、使うたびに、その使いのスナップショットで引く (文の overlay は文の試みの、確定の参加者は確定の試みのスナップショット)。savepoint の写しと baton の書き出しも、行ごとの集まりを写す | `m23k_red_today` (0。いまのコード)、`m23k_red_today_late` (0)、`m23k_red_today_baton` (0)、`m23k_red_commit_only` (2。確定のときだけ分け直す)、`m23k_red_at_follow` (3。取り替えるときに分け直す) | `failsOnlyOnConflict` (0)、`ownWritesSeen` (0 の 2 つ、2、3)、`writeOnce` (2、3。HEAVY) |
+| `KEYS` = 1 | 溜めた書き込みは、行ごとに 1 つだけ持ち、鍵にシャードを入れない。宛先は、使うたびに、その使いのスナップショットで引く (文の overlay は文の試みの、確定の参加者は確定の試みのスナップショット)。savepoint の写しと baton の書き出しも、行ごとの集まりを写す | `m23k_red_today` (0。いまのコード)、`m23k_red_today_baton` (0)、`m23k_red_no_buffer_check` (0 から、不変条件 A の溜める前の確かめを外す)、`m23k_red_commit_only` (2。確定のときだけ分け直す)、`m23k_red_at_follow` (3。取り替えるときに分け直す) | `failsOnlyOnConflict` (0)、`ownWritesSeen` (baton、確かめなし、2、3)、`writeOnce` (2、3。HEAVY) |
 | `KEEP_SINCE` | 分け直した書き込みの確かめの下限 (`since`。楽観では T) は変えない | `m23k_red_since` (分け直した時刻から確かめる) | `serializable` |
 | `OWN_ABORTED` | 範囲の移動で断られた確定のやり直しの prepare は、同じ取引の、中止と決まった前の試みの intent を、競合に数えない (M24d と同じ規則) | `m23k_red_own_intent` | `failsOnlyOnConflict` |
 
+シャードごとに溜める形 (`KEYS` が 1 でない) は、不変条件 A の溜める前の確かめ (`BUFFER_CHECK`。応答を待つ間に取引の範囲表が替わっていたら、溜めずに試みを捨てる) を持つものとして置いた。決めた形は、その確かめを持たずに確かめた。
 シャードは、約束のとおりに答えるものとして置いた (M23、M23b、M23c が確かめる)。
 持ち主は、時刻 T の読みに、移動をまたいでも T の値で答え、確定の検証の窓が移動をまたげば、前の持ち主の記録も合わせて確かめる。
 `OLD_SHARD` は、いまのシャードで、受け持ち始めた時刻より前の T の読みと、下限の確かめを断る。
@@ -2373,11 +2374,11 @@ M23 と M23b の書く取引は、書き込みを 1 つの行で確かめただ�
 | green | `m23k_green` | `rehomeSafe` | 435,224 | 決めた規則。置き場所 2 通り、移動 2 回、別の接続の書き込み 1 回、文 2 つ、savepoint、baton |
 | green | `m23k_today_shard` | `rehomeSafeOld` | 298,522 | 決めた規則と、いまのシャード。答えは誤らない |
 | red | `m23k_today_shard` | `failsOnlyOnConflict` | 7,220 で反例 | 同上。移動より前に書いた行の確定を、新しい持ち主が `read too old` で断る |
-| red | `m23k_red_today` | `failsOnlyOnConflict` | 7,844 で反例 | いまのコード。行 1 を書いた後に B へ動き、次の文が `NotOwner` で断られ、取り替えるところが競合で断る (問題 57) |
-| red | `m23k_red_today_late` | `ownWritesSeen` | 9,374 で反例 | いまのコード。行 1 の文の応答を待つ間に、行 1 が動いて範囲表が取り替わる。応答の書き込みは A の鍵で溜まり、B への次の文の overlay にない |
-| red | `m23k_red_today_baton` | `ownWritesSeen` | 6,816 で反例 | いまのコード。行 1 を書いた後に動き、baton で組み立て直した取引の文が、B で自分の書き込みを見ない (問題 49) |
-| red | `m23k_red_commit_only` | `ownWritesSeen` | 32,996 で反例 | 確定のときだけ分け直す。取り替えた後の B への文の overlay が、A に溜めた書き込みを落とす |
-| red | `m23k_red_at_follow` | `ownWritesSeen` | 43,541 で反例 | 取り替えるときに分け直す。遅れた応答、savepoint の写し、baton の 3 つの道が、溜めたシャードの鍵を残す (run が 3 本) |
+| red | `m23k_red_today` | `failsOnlyOnConflict` | 13,295 で反例 | いまのコード。行 1 を書いた後に B へ動き、次の文が `NotOwner` で断られ、取り替えるところが競合で断る (問題 57) |
+| red | `m23k_red_no_buffer_check` | `ownWritesSeen` | 9,427 で反例 | いまのコードから、不変条件 A の溜める前の確かめ (`Txn.wrote` の `assertCurrent`。スイッチ `claimAtSend` と `recheckResendsOnly` が外す) を外す。行 1 の文の応答を待つ間に、行 1 が動いて範囲表が取り替わる。応答の書き込みは A の鍵で溜まり、B への次の文の overlay にない。いまのコードは、溜めずに試みを捨てる |
+| red | `m23k_red_today_baton` | `ownWritesSeen` | 7,346 で反例 | いまのコード。行 1 を書いた後に動き、baton で組み立て直した取引の文が、B で自分の書き込みを見ない (問題 49) |
+| red | `m23k_red_commit_only` | `ownWritesSeen` | 28,663 で反例 | 確定のときだけ分け直す。取り替えた後の B への文の overlay が、A に溜めた書き込みを落とす |
+| red | `m23k_red_at_follow` | `ownWritesSeen` | 41,474 で反例 | 取り替えるときに分け直す。savepoint の写しと baton の 2 つの道が、溜めたシャードの鍵を残す (run が 2 本。遅れた応答は、溜める前の確かめが捨てる) |
 | red | `m23k_red_since` | `serializable` | 74,071 で反例 | 分け直した書き込みを、分け直した時刻から確かめる。T より後、移動より前に A で書かれた行 1 を、B での確定が上書きする |
 | red | `m23k_red_own_intent` | `failsOnlyOnConflict` | 6,520 で反例 | 行 1 が A、行 2 が B。A が ok と答えた後、行 2 が A へ動き、B が `NotOwner` で断る。やり直しの prepare が、A に残った行 1 の自分の intent で断る |
 | live | `m23k_green` | `txnEnds` | 435,224 | COMMIT を送った取引は終わる |
@@ -2394,15 +2395,15 @@ witness は 6 つで、どれも `m23k_green` で到達した。
 | `witnessConflictAcross` | 前の持ち主での、T より後、移動より前の別の接続の書き込みを、新しい持ち主の検証が見つけ、取引は競合で失敗する | 33,988 |
 
 `check.sh` の M23k の節 (HEAVY なし) は 26 件 (TLC 17 と `run` の試験 9 モジュール) で、239 秒かかった。
-HEAVY=1 のときだけ流すもの: `m23k_red_today` の `rehomeSafeOld` (緑、86,320。いまのコードは、文を並べず baton も使わなければ、答えを誤らない)、`m23k_red_commit_only` と `m23k_red_at_follow` の `writeOnce` (赤、128,162 と 324,557)、witness の `witnessRehomedCommit` (42,186) と `witnessCarried` (393,352。前の試みの intent が、範囲の移動で運ばれた後で、確定する)。
-決定的な run は、`m23k_green` に 2 本 (問題 57 の形と、遅れた応答)、`m23k_green_one` に 1 本 (やり直しが自分の intent を消す)、`m23k_red_at_follow` に 3 本、ほかの赤に 1 本ずつある。
+HEAVY=1 のときだけ流すもの: `m23k_red_today` の `rehomeSafeOld` (緑、112,626。いまのコードは、baton を使わなければ、答えを誤らない。断るだけである)、`m23k_red_commit_only` と `m23k_red_at_follow` の `writeOnce` (赤、92,241 と 236,575)、witness の `witnessRehomedCommit` (42,186) と `witnessCarried` (393,352。前の試みの intent が、範囲の移動で運ばれた後で、確定する)。
+決定的な run は、`m23k_green` に 2 本 (問題 57 の形と、遅れた応答)、`m23k_green_one` に 1 本 (やり直しが自分の intent を消す)、`m23k_red_at_follow` に 2 本、ほかの赤に 1 本ずつある。
 
 わかったこと。
 
-- 溜めた書き込みの宛先は、どこか 1 か所で分け直せば足りる、というものではない。使う場所が 5 つある (次の文の overlay、確定の参加者、savepoint への巻き戻し、範囲表が替わった後に届いた応答、baton の組み立て直し)。確定のときだけ分け直すと overlay で、取り替えるときに分け直すと残りの 3 つで、自分の書き込みが落ちる。行ごとに持てば、分け直す手そのものがなくなる。
+- 溜めた書き込みの宛先は、どこか 1 か所で分け直せば足りる、というものではない。使う場所が 5 つある (次の文の overlay、確定の参加者、savepoint への巻き戻し、範囲表が替わった後に届いた応答、baton の組み立て直し)。確定のときだけ分け直すと overlay で、取り替えるときに分け直すと savepoint への巻き戻しと baton で、自分の書き込みが落ちる (届いた応答は、不変条件 A の溜める前の確かめが捨てる。その確かめを外すと、そこでも落ちる)。行ごとに持てば、分け直す手そのものがなくなる。
 - 確定の参加者の 1 つが範囲の移動で断った試みは、ok と答えた参加者に intent を残す (abort は後から届く)。やり直しは中身が違うので別の 2PC の ID になり、いまの `validate` は、それを別の取引の intent として断る。いまのコードでも、読んだ範囲だけが動いた確定のやり直しで起き得る (決まった順の再現はない)。
 - いまのシャードの下でも、規則は答えを誤らない。移動より前に書いた行の確定は、新しい持ち主が断るので、問題 57 の再現は、不変条件 B と D の後で通る。
-- いまのコードは、範囲表が替わった後に届いた応答の書き込みも、溜めたシャードの鍵で持つ。実装でこれが起きるのは、1 つの取引の文を並べたときで、1 つずつ実行すれば (設計の文書の「Worker 側の残り」の 5)、その道はなくなる。
+- シャードごとに溜める形は、範囲表が替わった後に届いた応答の書き込みを、溜める前の確かめ (不変条件 A) で捨て、文を計画し直す。行ごとに溜める形には、その確かめは要らない (`m23k_green` は確かめなしで緑。あっても安全で、往復が 1 つ増えるだけである)。
 
 モデルにないもの。
 
@@ -2452,7 +2453,7 @@ M23f のインスタンスは、この形を覆わない (`m23f_green_plan` も�
 | witness | `m23l_today` | `witnessTooOld` | 39,730 | いまのシャードでは、文が `read too old` で失敗し得る |
 
 `check.sh` の M23l の節 (HEAVY なし) は 15 件 (TLC 11 と `run` の試験 4 モジュール) で、225 秒かかった。
-HEAVY=1 のときだけ流すもの: `m23l_green_never` の `stmtSafe` (緑、962,006。確かめでは取り替えない形も安全)、`m23l_at_refusal` の `witnessKeptSnapshot` (緑、940,512。M23f の形では届かない)、`m23l_red_swap_at_refusal` の `stmtSafe` (緑、1,935,818。M23f の形といまのシャードでも、答えは誤らない)、`m23l_red_claim_at_send` の `noRegionDropped` (赤、17,154)、witness の `m23l_today` の `witnessKeptSnapshot` (604,908) と `m23l_green` の `witnessNotAdvanced` (210,943)、移動 2 回の `m23l_green2` の `swapSafe` (流していない)。
+HEAVY=1 のときだけ流すもの: `m23l_green_never` の `stmtSafe` (緑、962,006。確かめでは取り替えない形も安全)、`m23l_at_refusal` の `witnessKeptSnapshot` (緑、940,512。M23f の形では届かない)、`m23l_red_swap_at_refusal` の `stmtSafe` (緑、1,935,818。M23f の形といまのシャードでも、答えは誤らない)、`m23l_red_claim_at_send` の `noRegionDropped` (赤、17,154)、witness の `m23l_today` の `witnessKeptSnapshot` (604,908) と `m23l_green` の `witnessNotAdvanced` (210,943)、移動 2 回の `m23l_green2` の `swapSafe` (緑、31,822,237。440 秒)。
 決定的な run は、`m23l_green` に 2 本、`m23l_today` と `m23l_red_swap_at_refusal` に 1 本ずつ、`m23l_red_claim_at_send` に 2 本ある。
 
 わかったこと。
@@ -2534,6 +2535,7 @@ HEAVY=1 のときだけ流すもの: `m23l_green_never` の `stmtSafe` (緑、96
 - 文の中身 (claim の分け直しと答えの合わせ方は M23f)。答えは、届いた持ち主が答えたかどうかだけを見る。
 - `Txn.call` の `moved at` (4 回) と stale (20 回) の回数、`LOCK_WAITS`、autocommit の `retries`。`moved at` の回数は、ほかの接続の書き込みと、文が読むシャードの時計に依る。同じ期限にそろえることを勧めるが、確かめていない。
 - 進みの確かめ (範囲表の epoch が真に大きいこと) の誤り。モデルの断りは、新しい範囲表があるかどうかを正しく運ぶ。
+- 送る前の確かめが試みを捨てる道 (`REPLANS` で数える道)。モデルにはなく、議論だけで扱った。捨てるのは、取引のスナップショットが試みのものより新しいときだけなので、捨てる回数も、期限のあいだの範囲表の取り替え (移動) の数で抑えられる。
 
 ### M24 `m24_table_epochs.qnt` — 表ごとの epoch。DDL が取引を古くするのは、取引が頼る表を変えて確定したときだけ (未解決の問題 53)
 
@@ -2934,8 +2936,8 @@ Q が先に prepare を通すと、x2 のロックは放され、P が断り、�
 
 | 種類 | インスタンス | 性質 | 到達状態数 (distinct) | 確かめること |
 |---|---|---|---|---|
-| green | `m24d_green` | `commitSafe` | 132,560 | 決めた規則 (`KEEP_LOCKS` = 1、`WOUND_PREPARED`)。再起動 1 回、別の接続の書き込み、置き場所 4 通り |
-| green | `m24d_green_regrant` | `commitSafe` | 132,560 | `KEEP_LOCKS` = 2。到達状態の数も、1 と同じである |
+| green | `m24d_green` | `commitSafe` | 132,560 | 決めた規則 (`KEEP_LOCKS` は形 1。形は持ち主の判断。`WOUND_PREPARED` = true)。再起動 1 回、別の接続の書き込み、置き場所 4 通り |
+| green | `m24d_green_regrant` | `commitSafe` | 132,560 | `KEEP_LOCKS` の形 2。到達状態の数は、この場面では形 1 と同じだった |
 | green | `m24d_green_guarded` | `commitSafe` | 116,428 | `WOUND_PREPARED` = false |
 | green | `m24d_green_no_fault` | `commitSafe` | 8,638 | 再起動なし。COMMIT は書き込み禁止に当たらず、取引は失敗しない |
 | red | `m24d_red_today` | `holderSurvives` | 14,087 で反例 | いまのコード。x1 のロックを失った取引の COMMIT が P の禁止に当たり、競合で失敗する。x2 のロックは持ち続けていた |
@@ -2958,7 +2960,7 @@ HEAVY=1 のときだけ流すもの: 再起動 2 回の `m24d_green2` の `commi
 わかったこと。
 
 - COMMIT が禁止に当たる形を直すには、書き込みの文の規則 (HOLD と WOUND) を COMMIT に広げるだけでは足りない。COMMIT は 2PC なので、中止された試みが、参加者に何を残すかが要る。いまの `prepareSync` はロックを放し、中止は intent を消すので、取り消させる前に DDL が確定する (`m24d_red_release`)。やり直しは、自分の残った intent (`OWN_ABORTED`) と、同じ ID の中止の記録 (`NEW_ID`) に当たる。
-- `KEEP_LOCKS` の 2 つの形は、DDL から見て同じである (到達状態の数も同じ)。DDL の prepare を待たせるのは、ロックと intent のどちらでもよいからである。
+- `KEEP_LOCKS` の 2 つの形は、どちらも緑で、到達状態の数は、この場面では同じだった。DDL の prepare を待たせるのは、ロックと intent のどちらでもよいからだと読んでいるが、同じ振る舞いであることを確かめたわけではない (決着と abort の間にシャードが再起動すると、形 1 は残したロックを失い、形 2 は abort がロックを与え直す)。
 - ロックを与える前の確かめ (`VALIDATE_FIRST`) は、M25 の `EXTEND_ONLY` と同じ理由で要る。COMMIT の行は、取引がもう書いた行で、ロックが消えていた間に別の接続が書いたかもしれない。
 - 故障のない走りでは、COMMIT は書き込み禁止に当たらない (`faultFree`)。置き場所をまたぐ性質は、M24c と同じく、その走りについて言う。故障のある走りでは、取引が失敗し得るのは、ロックを全部失ったときだけで、行が 1 つのシャードにあれば 1 回の再起動で全部を失う。
 - `noReblock` は、最初の形では、禁止で断ったシャードが、取り消させる前にもう一度再起動した走り (再起動 2 回) で破れた。そこでは、与えたロックが消えたので、もう一度当たるのは正しい。数えるのは、与えたロックが残っているうちの取り消しだけにした。

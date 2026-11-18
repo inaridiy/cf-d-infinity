@@ -653,7 +653,7 @@ for m in m24c_green m24c_red_reads m24c_red_fence m24c_red_window m24c_window_ap
 
 echo "== M24d commit at fence (行ロックを再起動で失った取引の COMMIT が、表の書き込み禁止に当たる。未解決の問題 59。実装より先に書いたモデル)"
 f=m24d_commit_at_fence.qnt
-green   $f m24d_green commitSafe                        # 決めた規則。再起動 1 回、別の接続の書き込み、置き場所 4 通り
+green   $f m24d_green commitSafe                        # 決めた規則 (KEEP_LOCKS は形 1。形は持ち主の判断)。再起動 1 回、別の接続の書き込み、置き場所 4 通り
 green   $f m24d_green_regrant commitSafe                # KEEP_LOCKS の別の形: prepare はロックを放し、やり直す中止の abort が、intent をロックに戻す
 green   $f m24d_green_guarded commitSafe                # 全部のシャードが ok と答えた試みは、取り消させない形 (持ち主の判断)
 green   $f m24d_green_no_fault commitSafe               # 故障のない走り。COMMIT は書き込み禁止に当たらず、取引は失敗しない
@@ -924,7 +924,7 @@ if [ "${HEAVY:-0}" = "1" ]; then
   red     $f m23l_red_claim_at_send noRegionDropped
   witness $f m23l_today witnessKeptSnapshot
   witness $f m23l_green witnessNotAdvanced
-  green   $f m23l_green2 swapSafe                       # 移動 2 回
+  green   $f m23l_green2 swapSafe                       # 移動 2 回 (3,182 万状態。7 分)
 fi
 for m in m23l_green m23l_today m23l_red_swap_at_refusal m23l_red_claim_at_send; do tests $f $m; done
 
@@ -934,10 +934,10 @@ green   $f m23k_green rehomeSafe                        # 決めた規則。書�
 green   $f m23k_today_shard rehomeSafeOld               # 同じ規則と、いまのシャード (到着より前の T を断る)。答えは誤らない
 red     $f m23k_today_shard failsOnlyOnConflict         # 同上。動いた行の文と確定は read too old で失敗する (不変条件 B と D が要る)
 red     $f m23k_red_today failsOnlyOnConflict           # いまのコード。書いた行が動くと、誰も書いていなくても、取引が競合で失敗する (問題 57)
-red     $f m23k_red_today_late ownWritesSeen            # いまのコード。範囲表が替わった後に届いた応答の書き込みが、次の文の overlay から落ちる
+red     $f m23k_red_no_buffer_check ownWritesSeen       # シャードごとに溜める形から、不変条件 A の溜める前の確かめを外す。範囲表が替わった後に届いた応答の書き込みが、次の文の overlay から落ちる
 red     $f m23k_red_today_baton ownWritesSeen           # いまのコード。baton で組み立て直した取引の文が、自分の書き込みを見ない (問題 49)
 red     $f m23k_red_commit_only ownWritesSeen           # 確定のときだけ分け直す。取り替えた後の文の overlay が、自分の書き込みを落とす
-red     $f m23k_red_at_follow ownWritesSeen             # 取り替えるときに分け直す。savepoint、遅れた応答、baton の 3 つの道が残る
+red     $f m23k_red_at_follow ownWritesSeen             # 取り替えるときに分け直す。savepoint と baton の 2 つの道が残る
 red     $f m23k_red_since serializable                  # 分け直した書き込みを、分け直した時刻から確かめる。前の持ち主での別の接続の書き込みを上書きする
 red     $f m23k_red_own_intent failsOnlyOnConflict      # やり直しの prepare が、自分の中止した試みの intent で断る (M24d の OWN_ABORTED と同じ規則)
 witness $f m23k_green witnessTwoFates                   # 動いた行と動かない行を書き、2 つのシャードで確定する
@@ -948,13 +948,13 @@ witness $f m23k_green witnessReload                     # baton の組み立て�
 witness $f m23k_green witnessConflictAcross             # 前の持ち主での、T より後の別の接続の書き込みを、新しい持ち主の検証が見つけて、競合で失敗する
 live    $f m23k_green txnEnds                           # 活性: COMMIT を送った取引は、いつか確定するか失敗する
 if [ "${HEAVY:-0}" = "1" ]; then
-  green   $f m23k_red_today rehomeSafeOld               # いまのコードは、文を並べず baton も使わなければ、答えを誤らない
+  green   $f m23k_red_today rehomeSafeOld               # いまのコードは、baton を使わなければ、答えを誤らない (断るだけである)
   red     $f m23k_red_commit_only writeOnce             # 同じ行の書き込みが 2 つ確定する
   red     $f m23k_red_at_follow writeOnce
   witness $f m23k_green witnessRehomedCommit
   witness $f m23k_green witnessCarried                  # 前の試みの intent が、範囲の移動で運ばれた後で、確定する
 fi
-for m in m23k_green m23k_green_one m23k_red_today m23k_red_today_late m23k_red_today_baton m23k_red_commit_only m23k_red_at_follow \
+for m in m23k_green m23k_green_one m23k_red_today m23k_red_no_buffer_check m23k_red_today_baton m23k_red_commit_only m23k_red_at_follow \
          m23k_red_since m23k_red_own_intent; do tests $f $m; done
 
 echo "== M23m retry deadline (範囲の移動で断られた文のやり直しを、回数ではなく、5 秒の期限で抑える。実装より先に書いたモデル)"

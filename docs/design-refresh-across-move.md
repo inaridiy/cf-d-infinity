@@ -867,24 +867,24 @@ reference-full の seed 62 (移動のシャードが再起動し、進める側�
 M23l は実装の形を確かめたもので、ほかの規則は、まだコードにない。
 スイッチの名前に付けた (新) は、どの木にもまだない仮の名前で、印のないものは `foundation-4` にある。
 乱択の検査の欄の生成器の番号 9 から 13 は、この節の終わりに挙げた、まだない生成器である。
+1 は、上の「確かめていないこと (2026-11-17)」の、書く取引の溜めた書き込みと savepoint の宛先の決め直しに答える。
 
 #### 1. 溜めた書き込みと savepoint の宛先 (M23k)
 
 取引は、書き込みを、文を答えたシャードごとに溜める (`Txn.buffer(shard, change)`)。
 取引の範囲表を取り替えるとき (`Txn.follow`) に、書いた行が動いていれば、競合で断る (`Txn.assertInPlace`)。
 だから、誰もその行を書いていなくても、書いた行が分割で動けば、取引は失敗する (未解決の問題 57。M23k の `m23k_red_today`)。
-断らない道が 2 つあり、どちらも、自分の書き込みを次の文から落とす。
-baton で組み立て直した取引は、follow を通らずに、いまの範囲表を持つ (未解決の問題 49。`m23k_red_today_baton`)。
-範囲表が替わった後に届いた応答の書き込みは、答えたシャードの鍵で溜まる (`m23k_red_today_late`)。こちらは、1 つの取引の文を並べたとき (下の 5) に、別の文の reroute が範囲表を取り替えて起きる。
+断らない道が 1 つある。baton で組み立て直した取引は、follow を通らずに、いまの範囲表を持ち、自分の書き込みを次の文から落とす (未解決の問題 49。`m23k_red_today_baton`)。
+範囲表が替わった後に届いた応答の書き込みは、不変条件 A の溜める前の確かめ (`Txn.wrote` の `assertCurrent`) が、溜めずに捨てて、文を計画し直させる。その確かめを外すと、答えたシャードの鍵で溜まり、次の文から落ちる (`m23k_red_no_buffer_check`)。
 
 | 規則 | 緑 | 外した赤 | スイッチ | 乱択の検査 |
 |---|---|---|---|---|
-| 溜めた書き込みは、行 (表と主キー) ごとに 1 つだけ持ち、鍵にシャードを入れない。宛先は、使うたびに、その使いのスナップショットで、行の token から引く。文の overlay は、文の試みのスナップショットで (不変条件 A)、確定の参加者は、確定の試みのスナップショット (取引の範囲表) で決める。savepoint の写し (`Txn.saves`)、baton の書き出し (`TxnDump.writes`)、index の項目の書き込み (`Txn.indexWrite`) も、行ごとの集まりを写すだけで、範囲表を持たない。取り替えたときに分け直す手はどこにもなく、`Txn.assertInPlace` の書き込みの条件は外す | `m23k_green` (`rehomeSafe`。`witnessTwoFates`、`witnessLateCommit`、`witnessRollbackAcross`、`witnessReload`) | `m23k_red_commit_only` (確定のときだけ分け直す。取り替えた後の文の overlay が自分の書き込みを落とし、同じ行の書き込みが 2 つ確定する)、`m23k_red_at_follow` (取り替えるときに分け直す。savepoint、遅れた応答、baton の 3 つの道が、溜めたシャードの鍵を残す) | `writesByShard` (新。シャードごとに持ち、取り替えるときだけ分け直す) | 断るいまの形は、生成器 6 が見る (`test/open/rebuild-across-split.test.ts` の形)。自分の書き込みを落とす形を見る生成器はない (生成器 8 の baton の取引は、書いた行を読み直さない)。生成器 9 が要る |
+| 溜めた書き込みは、行 (表と主キー) ごとに 1 つだけ持ち、鍵にシャードを入れない。宛先は、使うたびに、その使いのスナップショットで、行の token から引く。文の overlay は、文の試みのスナップショットで (不変条件 A)、確定の参加者は、確定の試みのスナップショット (取引の範囲表) で決める。savepoint の写し (`Txn.saves`)、baton の書き出し (`TxnDump.writes`)、index の項目の書き込み (`Txn.indexWrite`) も、行ごとの集まりを写すだけで、範囲表を持たない。取り替えたときに分け直す手はどこにもなく、`Txn.assertInPlace` の書き込みの条件は外す | `m23k_green` (`rehomeSafe`。`witnessTwoFates`、`witnessLateCommit`、`witnessRollbackAcross`、`witnessReload`) | `m23k_red_commit_only` (確定のときだけ分け直す。取り替えた後の文の overlay が自分の書き込みを落とし、同じ行の書き込みが 2 つ確定する)、`m23k_red_at_follow` (取り替えるときに分け直す。savepoint と baton の 2 つの道が、溜めたシャードの鍵を残す) | `writesByShard` (新。シャードごとに持ち、取り替えるときだけ分け直す) | 断るいまの形は、生成器 6 が見る (`test/open/rebuild-across-split.test.ts` の形)。自分の書き込みを落とす形を見る生成器はない (生成器 8 の baton の取引は、書いた行を読み直さない)。生成器 9 が要る |
 | 分け直した書き込みの確かめの下限 (`since`。楽観の取引では T) は、変えない。窓が移動をまたげば、新しい持ち主が前の持ち主に尋ねる (不変条件 D の規則のまま) | `m23k_green` (`witnessConflictAcross`: 前の持ち主での、T より後、移動より前の別の接続の書き込みを、新しい持ち主の検証が見つける) | `m23k_red_since` (分け直した時刻から確かめる。その書き込みを上書きする) | `rehomedWriteFromNow` (新) | history の生成器 1 と 2 が、値を直列の実行と比べて見る形である。ただし、新しい持ち主が移動より前の窓に答える経路 (不変条件 D) が入るまでは、断るので起きない |
 | 範囲の移動で断られた確定をやり直すとき、やり直しの prepare は、同じ取引の、中止と決まった前の試みの intent を、競合に数えない (消してから確かめる)。anchor は中止を記録してから Worker に答えるので、Worker は、中止と答えられた試みの ID を、やり直しの要求に載せればよい (M24d の `OWN_ABORTED` と同じ規則) | `m23k_green` (`witnessOwnCleared`)、`m23k_green_one` | `m23k_red_own_intent` | `ownAbortedIntentConflicts` (新。M24d と共通) | なし。生成器 10 が要る |
 
 - いまのコードにも、3 つ目の規則のない形がある。2PC の確定の参加者の 1 つが範囲の移動で断ると、anchor は中止を記録して Worker にすぐ答え、ok と答えた参加者の intent を消す abort は後から届く (`decideAbort`)。読んだ範囲だけが動いていれば、Worker は範囲表を取り替えて、別の 2PC の ID でやり直す (`Txn.commit`)。やり直しの prepare が abort より先に届くと、`validate` は ID の違う自分の intent を、別の取引のものとして断り (`intent on`)、取引は競合で失敗する。決まった順の再現は、まだない。
-- 送ったときに飛んでいた書き込み。前の持ち主が移動の前に答えた書き込みの文の応答は、範囲表が替わった後に届いても、行として溜まるので、次の文の overlay と確定の参加者は、いまの持ち主のものになる (`witnessLateCommit`)。確定の prepare が、fence の後に前の持ち主に届けば、前の持ち主は `NotOwner` で断り、3 つ目の規則でやり直す。fence の前に届いた prepare の intent は、pull に乗って新しい持ち主へ運ばれ (M5b)、中止されていれば、やり直しの prepare が消す (`witnessCarried`。HEAVY)。どの道でも、1 つの行の書き込みは、ちょうど 1 つの試みで確定する (`writeOnce`)。
+- 送ったときに飛んでいた書き込み。前の持ち主が移動の前に答えた書き込みの文の応答は、範囲表が替わった後に届いても、行として溜まるので、次の文の overlay と確定の参加者は、いまの持ち主のものになる (`witnessLateCommit`。`m23k_green` は、溜める前の確かめなしで確かめた)。行ごとに溜める形に、その確かめは要らないが、残しても安全で、往復が 1 つ増えるだけである。不変条件 A のコードを変えないために、残すことを勧める。確定の prepare が、fence の後に前の持ち主に届けば、前の持ち主は `NotOwner` で断り、3 つ目の規則でやり直す。fence の前に届いた prepare の intent は、pull に乗って新しい持ち主へ運ばれ (M5b)、中止されていれば、やり直しの prepare が消す (`witnessCarried`。HEAVY)。どの道でも、1 つの行の書き込みは、ちょうど 1 つの試みで確定する (`writeOnce`)。
 - いまのシャードの下でも、この規則は答えを誤らない (`m23k_today_shard` の `rehomeSafeOld`)。移動より前に書いた行の確定は、新しい持ち主が、受け持ち始めた時刻より前の窓として断る (`read too old`。`failsOnlyOnConflict` が破れる)。問題 57 の再現は、不変条件 B と D の後で通る。
 - 悲観の取引。M23k の取引は楽観の取引である。悲観の取引の書き込みの `since` は F で、同じ規則で新しい持ち主が確かめる。行ロックは行と一緒に運ぶ (不変条件 F、M23e)。範囲の移動で断られた確定をやり直す間に、prepare がロックを放し、abort が intent を消すと、行を守るものがなくなり、別の接続がその行を書ける。行が 1 つのシャードにあれば、その書き込みは待たされる。これは M24d の `KEEP_LOCKS` と同じ規則で閉じる (下の 4)。M23k には入れていない。
 
@@ -938,7 +938,7 @@ M24d は、COMMIT を、参加者ごとの prepare と、anchor の決着と、�
 | `HOLD_COMMIT`: COMMIT の書き込みが、開いている試みの書き込み禁止に当たったシャードは、断るときに、その行のロックを取引に与える (M24 の HOLD を COMMIT にも) | `m24d_green` (`commitSafe`。`witnessCommitAtFence`) | `m24d_red_no_hold` (`noReblock`。取り消しの後、そのシャードが先にやり直しの prepare を適用し、やり直しがまた当たる) | `commitNoHold` (新) | 生成器 13 |
 | `VALIDATE_FIRST`: そのシャードは、与える前に、その書き込みを確かめる。取引が書いた後に別の接続が書いた行なら、競合で断り、ロックを与えず、Worker は DDL を取り消させない | `m24d_green` (`witnessConflictNoWound`、HEAVY) | `m24d_red_unvalidated` (`lockProtects`。M25 の `m25_red_regrant` と同じ形) | `commitGrantUnvalidated` (新) | 生成器 13 |
 | `WOUND_COMMIT`: Worker は、COMMIT が書き込み禁止だけで断られたら、Meta に、開いている試みを取り消させ (M24c の `ONE_RESTART`)、COMMIT をやり直す | `m24d_green` | `m24d_red_today` (いまのコード。取引が失敗する)、`m24d_red_wait` (取り消させずに禁止が解けるのを待つ。DDL は取引のロックを待ち、期限に失敗する) | `commitNoWound` (新。いまの形)、`commitWaitsFence` (新) | `test/open/commit-hits-fence-after-lock-loss.test.ts` (決まった順)。生成器 13 |
-| `KEEP_LOCKS`: 中止された試みの後も、取引の行は、ロックか intent に守られ続ける。形は 2 つあり、どちらも緑で、到達状態の数も同じである。(1) prepare は行ロックを放さない (intent と並べて持ち、phase 2 の適用、取引の終わりの unlock、lease の期限で放す)。(2) prepare はいまと同じく放し、やり直す中止の abort が届いたシャードが、消す intent の行のロックを与え直す (intent が abort まで行を守ったので、確かめは要らない) | `m24d_green` (1)、`m24d_green_regrant` (2) | `m24d_red_release` (いまの `prepareSync`) | `prepareReleasesLocks` (新。いまの形) | 生成器 13 |
+| `KEEP_LOCKS`: 中止された試みの後も、取引の行は、ロックか intent に守られ続ける。形は 2 つあり、どちらも緑である (到達状態の数は、この場面では同じだったが、同じ振る舞いであることを確かめたわけではない)。(1) prepare は行ロックを放さない (intent と並べて持ち、phase 2 の適用、取引の終わりの unlock、lease の期限で放す)。(2) prepare はいまと同じく放し、やり直す中止の abort が届いたシャードが、消す intent の行のロックを与え直す (intent が abort まで行を守ったので、確かめは要らない) | `m24d_green` (1)、`m24d_green_regrant` (2) | `m24d_red_release` (いまの `prepareSync`) | `prepareReleasesLocks` (新。いまの形) | 生成器 13 |
 | `OWN_ABORTED`: やり直しの prepare は、同じ取引の、中止と決まった前の試みの intent を、競合に数えない (上の 1 の 3 つ目の規則と同じ) | `m24d_green` (`witnessOwnIntent`) | `m24d_red_own_intent` | `ownAbortedIntentConflicts` (新) | 生成器 10 |
 | `NEW_ID`: やり直しは、新しい 2PC の ID で行う。ID は続きの中身の指紋なので、DDL を取り消させただけでは同じ ID になり、anchor は記録した中止を答える。やり直しの回数を指紋に入れる | `m24d_green` | `m24d_red_same_id` | `retrySameCommitId` (新) | 生成器 13 |
 
@@ -960,7 +960,7 @@ Service Binding の取引は、文を並べて受け付け、いまの Worker �
 
 - SQLite と同じである。SQLite は、1 つの接続の文を 1 つずつ実行する。`Promise.all` で並べた文も、送った順に 1 つずつ実行したのと同じ結果になる (better-sqlite3 は呼び出しが同期で、libsql の Hrana は、要求を順に実行し、baton で次の要求をつなぐ)。
 - 振る舞いを減らすだけである。1 つずつ実行した走りは、どれも、いまのコードの走りのうち、前の文が終わってから次の文が始まるものである。だから、文を並べた走りで確かめた性質は、そのまま成り立つ。足すのは列だけで、新しい答え方はない (計画書の規則 3 の「仕組みを足す」に当たらない)。
-- これまでに見つかった欠陥のうち、次のものは文を並べたときにだけ起きる。「foundation-4 にあった欠陥」の 3 つ (どれも、1 つの取引の文を並べて流す形で起きた)、文の原子性の巻き戻し (`Txn.atomically` は、取引の書き込みの全体を文の前に戻すので、並んだ別の文の書き込みを巻き込む。「次の切れに残したもの」)、M23k の `m23k_red_today_late`。
+- これまでに見つかった欠陥のうち、次のものは文を並べたときにだけ起きる。「foundation-4 にあった欠陥」の 3 つ (どれも、1 つの取引の文を並べて流す形で起きた) と、文の原子性の巻き戻し (`Txn.atomically` は、取引の書き込みの全体を文の前に戻すので、並んだ別の文の書き込みを巻き込む。「次の切れに残したもの」) である。
 - 並べたままでよいものは残る。1 つの文の、シャードごとの要求は並べて送る (不変条件 A の試みと送る前の確かめは、そのために要る)。計画の途中の読みが範囲表を取り替えること (M23f の `OTHER_SWAP`) も、1 つの文の中で起きる。lease の延長 (`Txn.beat`) は、文と並べて送る。
 - 列は閉路を作らない。列に入れるのを `Txn.statement` にすると、計画の途中の読みが、自分の外の文を待って止まる。だから、列は利用者の文の入口に置く。取引の文が、同じ取引の後の文を待つことはなく、どの文も期限 (3) までに終わるので、列は必ず進む。SQLite でも、接続の順を待つ時間は busy_timeout に数えない。
 

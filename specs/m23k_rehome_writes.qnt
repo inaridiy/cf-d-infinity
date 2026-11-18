@@ -20,8 +20,10 @@
 //                  1  決めた形
 //                  0  赤: いまのコード。シャードごとに持ち、取り替えるとき、書いた行が動いていれば競合で断る (baton の組み立て直しは断らない)
 //                  2  赤: シャードごとに持ち、確定のときだけ分け直す (読んだ範囲と同じ rehome)。文の overlay は、溜めたシャードのもの
-//                  3  赤: シャードごとに持ち、取り替えるとき (follow) に分け直す。savepoint の写し、取り替えた後に届いた応答、baton の
-//                     組み立て直し (follow を通らない) は、分け直さない
+//                  3  赤: シャードごとに持ち、取り替えるとき (follow) に分け直す。savepoint の写しと、baton の組み立て直し (follow を
+//                     通らない) は、分け直さない
+//                KEYS が 1 でない形は、不変条件 A の、溜める前の確かめ (BUFFER_CHECK) を持つ。取り替えた後に届いた応答の書き込みは、
+//                その確かめが捨てる (外すと m23k_red_no_buffer_check)。決めた形は、その確かめがなくても、応答の書き込みを正しく溜める
 //   KEEP_SINCE   分け直した書き込みの確かめの下限 (since。楽観の取引では T) は、変えない。新しい持ち主は、窓が移動をまたげば、前の持ち主に
 //                尋ねて確かめる (不変条件 D)。false は、分け直した書き込みを、分け直した時刻から確かめる (新しい持ち主で書き直す形)。
 //   OWN_ABORTED  範囲の移動で断られた確定をやり直すとき、やり直しの prepare は、同じ取引の、中止と決まった前の試みの intent を、競合に
@@ -63,6 +65,10 @@ module m23k_core {
   const SAVEPOINT: bool
   const RELOADS_N: int
   const SWAPS: bool             // ほかの道でも、取引の範囲表が取り替わる
+  // 不変条件 A の、溜める前の確かめ (Txn.wrote の assertCurrent)。応答を待つ間に取引の範囲表が試みのものから替わっていたら、溜めずに
+  // 試みを捨てる。シャードごとに溜める形 (KEYS が 1 でない) では、これがないと、溜める鍵が手放したシャードになる。行ごとに溜める形には
+  // 要らない (false で確かめる。あっても安全である)
+  const BUFFER_CHECK: bool
 
   pure val A = 1
   pure val B = 2
@@ -267,6 +273,7 @@ module m23k_core {
     val k = (keyOf(q.d), r)
     w' = if (q.kind == K_NOTOWNER) (if (f.st == FAILED) f else { ...f, q: planned(f, r) })
          else if (q.kind == K_TOOOLD) { ...w, st: FAILED, why: WHY_TOOOLD }
+         else if (BUFFER_CHECK and w.cat != q.ps) { ...w, q: planned(w, r) }
          else { ...w, q: noStmt,
                 lostOwn: w.lostOwn or q.ans != valueAt(r, w.T) + w.ws.want.get(r),
                 late: w.late or w.cat != q.ps,
@@ -404,7 +411,7 @@ module m23k_core {
 // 決めた規則。行 2 つ、移動 2 回、別の接続の書き込み 1 回、文 2 つ、savepoint、baton の組み立て直し 1 回
 module m23k_green {
   import m23k_core(KEYS = 1, KEEP_SINCE = true, OWN_ABORTED = true, OLD_SHARD = false, LAYS = Set(0, 1), MOVES_N = 2, OTHERS_N = 1,
-                   STMTS_N = 2, SAVEPOINT = true, RELOADS_N = 1, SWAPS = true).*
+                   STMTS_N = 2, SAVEPOINT = true, RELOADS_N = 1, BUFFER_CHECK = false, SWAPS = true).*
   // 問題 57 の形。行 1 を書いた後に、行 1 が B へ動き、取引は B で確定する
   run rehomeTest =
     initWith(0).then(issue(1)).then(send).then(serve).then(recv)
@@ -429,7 +436,7 @@ module m23k_green {
 module m23k_green_one {
   // 確定の試みの途中で動く形を、別の順序で: 行 2 が B にあり、A の prepare が ok と答えた後、B の行 2 が A へ動く
   import m23k_core(KEYS = 1, KEEP_SINCE = true, OWN_ABORTED = true, OLD_SHARD = false, LAYS = Set(1), MOVES_N = 2, OTHERS_N = 1,
-                   STMTS_N = 2, SAVEPOINT = false, RELOADS_N = 0, SWAPS = false).*
+                   STMTS_N = 2, SAVEPOINT = false, RELOADS_N = 0, BUFFER_CHECK = false, SWAPS = false).*
   run ownIntentTest =
     initWith(1).then(issue(1)).then(send).then(serve).then(recv)
         .then(issue(2)).then(send).then(serve).then(recv)
@@ -450,27 +457,28 @@ module m23k_green_one {
 // 決めた規則と、いまのシャード。答えは誤らないが、動いた行の文と確定は read too old で失敗する (不変条件 B と D が入るまで)
 module m23k_today_shard {
   import m23k_core(KEYS = 1, KEEP_SINCE = true, OWN_ABORTED = true, OLD_SHARD = true, LAYS = Set(0, 1), MOVES_N = 2, OTHERS_N = 1,
-                   STMTS_N = 2, SAVEPOINT = true, RELOADS_N = 1, SWAPS = true).*
+                   STMTS_N = 2, SAVEPOINT = true, RELOADS_N = 1, BUFFER_CHECK = false, SWAPS = true).*
 }
 
 // ---- 赤: 条件を 1 つずつ外す ----------------------------------------------------------------------------------------------
 
-// 赤: いまのコード。書いた行が動くと、取り替えるところが競合で断る。範囲表が取り替わるのは、文が断られたときと、確定が断られた
-// ときだけにした (文を並べず、baton も使わない)。この形では、答えは誤らない (rehomeSafeOld は緑)
+// 赤: いまのコード (不変条件 A の、溜める前の確かめを含む)。書いた行が動くと、取り替えるところが競合で断る。baton は使わない。
+// この形では、答えは誤らない (rehomeSafeOld は緑。HEAVY)
 module m23k_red_today {
   import m23k_core(KEYS = 0, KEEP_SINCE = true, OWN_ABORTED = true, OLD_SHARD = false, LAYS = Set(0, 1), MOVES_N = 2, OTHERS_N = 1,
-                   STMTS_N = 2, SAVEPOINT = true, RELOADS_N = 0, SWAPS = false).*
+                   STMTS_N = 2, SAVEPOINT = true, RELOADS_N = 0, BUFFER_CHECK = true, SWAPS = true).*
   run movedTest =
     initWith(0).then(issue(1)).then(send).then(serve).then(recv)
         .then(move(1))
         .then(issue(1)).then(send).then(serve).then(recv)
         .expect(w.st == FAILED and w.why == WHY_MOVED and not(failsOnlyOnConflict))
 }
-// 赤: いまのコードで、応答を待つ間に、ほかの道で範囲表が取り替わる。届いた応答の書き込みは、答えたシャードの鍵で溜まり、次の文の
-// overlay から落ちる。実装では、1 つの取引の文を並べたとき (別の文の reroute が取り替える) に起きる
-module m23k_red_today_late {
+// 赤: シャードごとに溜める形から、不変条件 A の、溜める前の確かめ (1ff6be2) を外す (スイッチ claimAtSend と recheckResendsOnly は、
+// この確かめも外す)。応答を待つ間に範囲表が取り替わると、届いた応答の書き込みは、答えたシャードの鍵で溜まり、次の文の overlay から
+// 落ちる。いまのコードは、溜めずに試みを捨てる
+module m23k_red_no_buffer_check {
   import m23k_core(KEYS = 0, KEEP_SINCE = true, OWN_ABORTED = true, OLD_SHARD = false, LAYS = Set(0, 1), MOVES_N = 2, OTHERS_N = 1,
-                   STMTS_N = 2, SAVEPOINT = false, RELOADS_N = 0, SWAPS = true).*
+                   STMTS_N = 2, SAVEPOINT = false, RELOADS_N = 0, BUFFER_CHECK = false, SWAPS = true).*
   run lateTest =
     initWith(0).then(issue(1)).then(send).then(serve)
         .then(move(1)).then(swapOther)                                 // 溜めた書き込みはまだないので、取り替えられる
@@ -482,7 +490,7 @@ module m23k_red_today_late {
 // 赤: いまのコードと baton の組み立て直し (問題 49)。組み立て直した取引は、follow を通らずに、いまの範囲表を持つ
 module m23k_red_today_baton {
   import m23k_core(KEYS = 0, KEEP_SINCE = true, OWN_ABORTED = true, OLD_SHARD = false, LAYS = Set(0, 1), MOVES_N = 2, OTHERS_N = 1,
-                   STMTS_N = 2, SAVEPOINT = false, RELOADS_N = 1, SWAPS = false).*
+                   STMTS_N = 2, SAVEPOINT = false, RELOADS_N = 1, BUFFER_CHECK = true, SWAPS = false).*
   run batonTest =
     initWith(0).then(issue(1)).then(send).then(serve).then(recv)
         .then(move(1)).then(reload)
@@ -492,7 +500,7 @@ module m23k_red_today_baton {
 // 赤: 確定のときだけ分け直す。取り替えた後の文の overlay が、新しい持ち主に溜めた書き込みしか持たない
 module m23k_red_commit_only {
   import m23k_core(KEYS = 2, KEEP_SINCE = true, OWN_ABORTED = true, OLD_SHARD = false, LAYS = Set(0, 1), MOVES_N = 2, OTHERS_N = 1,
-                   STMTS_N = 2, SAVEPOINT = true, RELOADS_N = 0, SWAPS = true).*
+                   STMTS_N = 2, SAVEPOINT = true, RELOADS_N = 0, BUFFER_CHECK = true, SWAPS = true).*
   run overlayTest =
     initWith(0).then(issue(1)).then(send).then(serve).then(recv)
         .then(move(1))
@@ -502,17 +510,11 @@ module m23k_red_commit_only {
         .then(issueCommit).then(startCommit).then(prep(B)).then(decide)
         .expect(w.st == COMMITTED and not(writeOnce))                  // 行 1 の書き込みが 2 つ、B で確定する
 }
-// 赤: 取り替えるとき (follow) に分け直す。follow を通らない 3 つの道が、溜めたシャードの鍵を残す
+// 赤: 取り替えるとき (follow) に分け直す。follow を通らない道のうち、savepoint への巻き戻しと baton の組み立て直しが、溜めた
+// シャードの鍵を残す (取り替えた後に届いた応答は、溜める前の確かめが捨てる)
 module m23k_red_at_follow {
   import m23k_core(KEYS = 3, KEEP_SINCE = true, OWN_ABORTED = true, OLD_SHARD = false, LAYS = Set(0, 1), MOVES_N = 2, OTHERS_N = 1,
-                   STMTS_N = 2, SAVEPOINT = true, RELOADS_N = 1, SWAPS = true).*
-  // 取り替えた後に届いた応答の書き込みが、答えたシャードの鍵で溜まる
-  run lateTest =
-    initWith(0).then(issue(1)).then(send).then(serve)
-        .then(move(1)).then(swapOther)
-        .then(recv)
-        .then(issue(1)).then(send).then(serve).then(recv)
-        .expect(not(ownWritesSeen))
+                   STMTS_N = 2, SAVEPOINT = true, RELOADS_N = 1, BUFFER_CHECK = true, SWAPS = true).*
   // savepoint の写しは、分け直されない
   run savepointTest =
     initWith(0).then(issue(1)).then(send).then(serve).then(recv)
@@ -532,7 +534,7 @@ module m23k_red_at_follow {
 // 赤: 分け直した書き込みを、分け直した時刻から確かめる。前の持ち主で、T より後、移動より前に書かれた行を、上書きする
 module m23k_red_since {
   import m23k_core(KEYS = 1, KEEP_SINCE = false, OWN_ABORTED = true, OLD_SHARD = false, LAYS = Set(0, 1), MOVES_N = 2, OTHERS_N = 1,
-                   STMTS_N = 2, SAVEPOINT = true, RELOADS_N = 1, SWAPS = true).*
+                   STMTS_N = 2, SAVEPOINT = true, RELOADS_N = 1, BUFFER_CHECK = false, SWAPS = true).*
   run sinceTest =
     initWith(0).then(issue(1)).then(send).then(serve).then(recv)
         .then(otherWrite(1))                                           // 時刻 1。T = 0 より後
@@ -546,7 +548,7 @@ module m23k_red_since {
 // 赤: やり直しの prepare が、自分の中止した試みの intent を、別の取引のものとして断る
 module m23k_red_own_intent {
   import m23k_core(KEYS = 1, KEEP_SINCE = true, OWN_ABORTED = false, OLD_SHARD = false, LAYS = Set(1), MOVES_N = 2, OTHERS_N = 1,
-                   STMTS_N = 2, SAVEPOINT = false, RELOADS_N = 0, SWAPS = false).*
+                   STMTS_N = 2, SAVEPOINT = false, RELOADS_N = 0, BUFFER_CHECK = false, SWAPS = false).*
   run ownIntentTest =
     initWith(1).then(issue(1)).then(send).then(serve).then(recv)
         .then(issue(2)).then(send).then(serve).then(recv)

@@ -535,7 +535,8 @@ module m24d_core {
 
 // ---- 決めた規則 ----------------------------------------------------------------------------------------------------------
 
-// 決めた規則。再起動 1 回、別の接続の書き込みあり、置き場所は 4 通り
+// 決めた規則。KEEP_LOCKS は形 1 (形 2 は m24d_green_regrant。どちらにするかは持ち主の判断)。再起動 1 回、別の接続の書き込みあり、
+// 置き場所は 4 通り
 module m24d_green {
   import m24d_core(HOLD_COMMIT = true, VALIDATE_FIRST = true, WOUND_COMMIT = 1, KEEP_LOCKS = 1, OWN_ABORTED = true, NEW_ID = true,
                    WOUND_PREPARED = true, PLACES = 0, RESTARTS_N = 1, HAS_W = true).*

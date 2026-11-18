@@ -115,9 +115,10 @@ Categories:
   measured and dropped (a D row unless the switch `swapOnRefusedRefresh` is written). `m23k_rehome_writes.qnt` keys buffered
   writes, savepoint copies and the baton's write set by row and derives the owner at each use; `m23k_red_commit_only`,
   `m23k_red_at_follow`, `m23k_red_since` and `m23k_red_own_intent` get rows, switches and replays with the implementation,
-  and `m23k_red_today`, `m23k_red_today_late` and `m23k_red_today_baton` are today's code (replays:
-  `test/open/rebuild-across-split.test.ts` and `test/open/baton-own-write-across-split.test.ts`; the late response needs
-  overlapping statements of one transaction and has no replay). `m23m_retry_deadline.qnt` bounds a statement's retries by a
+  `m23k_red_today` and `m23k_red_today_baton` are today's code (replays: `test/open/rebuild-across-split.test.ts` and
+  `test/open/baton-own-write-across-split.test.ts`), and `m23k_red_no_buffer_check` removes invariant A's check before
+  buffering a write (`Txn.wrote`'s `assertCurrent`, which the switches `claimAtSend` and `recheckResendsOnly` also turn off;
+  its replay would be a write response that arrives after the routing table was swapped). `m23m_retry_deadline.qnt` bounds a statement's retries by a
   5-second deadline instead of `REROUTES` and `REPLANS`; `m23m_red_count` and `m23m_red_count_migrating` are today's code
   (the first replays as `test/open/whole-table-read-refused-by-four-moves.test.ts`), `m23m_red_spin` gets a row with the
   switch `retryWithoutProgress`, and the liveness reds `m23m_red_unbounded`, `m23m_red_zeno` and `m23m_zeno_count` show why
