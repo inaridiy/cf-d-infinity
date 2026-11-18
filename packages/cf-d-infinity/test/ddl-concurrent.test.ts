@@ -870,9 +870,9 @@ describe("a bug in whole-table reads that the same workload found (not specific 
    *   同じことを 2 つの取引が互いにすれば、どちらも相手の挿入を見ないまま確定する (write skew)。
    * 修正後は、s0 が X の全表の span を NotOwner で断るので、X は競合になり、範囲表を取り直してやり直す。
    * 2026-11-17 から、断られた確定は、範囲表を取り直し、読んだ範囲をいまの持ち主 (s0 と s2) へ分け直して、やり直す
-   * (src/client/db.ts の Txn.rehome)。s2 は、X の T が、範囲を受け持ち始めた時刻より前なので、`read too old` で断る。X の確定は、
-   * `not owner` ではなく、やり直せる競合で失敗する。s2 が前の持ち主に尋ねて答えるようになったら (未解決の問題 37 の不変条件 D)、
-   * s2 自身の記録にある挿入で、競合になる。
+   * (src/client/db.ts の Txn.rehome)。s2 は、X の T が、範囲を受け持ち始めた時刻より前なので、窓のその部分を前の持ち主 s0 に尋ね
+   * (未解決の問題 37 の不変条件 D)、自分の記録を窓の下限から確かめて、自分の記録にある挿入で、競合にする。2026-11-17 に不変条件 D が
+   * 入るまでは、s2 は `read too old` で断っていた。
    */
   const staleValidation = async (faults: Faults) => {
     const { c, db } = await two(faults);
@@ -892,7 +892,7 @@ describe("a bug in whole-table reads that the same workload found (not specific 
   it("BUG-8b (fixed): a transaction that read the whole table before a split cannot commit against the parent alone", async () => {
     const r = await staleValidation({});
     expect({ n: r.n, inRange: r.inRange }).toEqual({ n: 30, inRange: true });
-    expect(r.commit).toMatch(/^conflict: read too old: moved at \d+$/);
+    expect(r.commit).toMatch(/^conflict: span changed after T$/);
   });
   it("BUG-8b: without the check, the commit validates only the rows the parent kept (the bug)", async () => {
     const r = await staleValidation({ staleWideRead: true });

@@ -165,9 +165,9 @@ describe("M23f lateFirstSendTest: a statement's first send to a shard, after ano
     expect(r.out).toEqual({ n: ROWS });
     expect(r.replanned).toBe(1);
   });
-  it("on today's shards, the statement planned again is refused below the new owner's arrival", async () => {
+  it("on today's shards too: the read of the moved row advances T past the move (the new owner asks the former owner), and the statement joins every row", async () => {
     const r = await scenario({});
-    expect(r.out).toMatch(/^error read too old: moved at/);
+    expect(r.out).toEqual({ n: ROWS });
     expect(r.replanned).toBe(1);
   });
 });

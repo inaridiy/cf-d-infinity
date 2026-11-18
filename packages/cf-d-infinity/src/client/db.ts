@@ -1187,10 +1187,13 @@ export class Txn extends ReadScope {
     const from = this.T!;
     this.rehome();
     // 確かめも、読んだ表と view の epoch を運ぶ。読んだ後に、その表の DDL が確定していれば、シャードは断り、取引は T を進めない。
-    const ask = (spans: ReadonlyMap<string, Span[]>, views: ReadonlyMap<string, Set<string>>) => Promise.all([...spans].map(([shard, list]) =>
-      this.db.shardOf(shard).refresh({ txn: this.id, spans: list, from, to, deps: depsOf(this.cat, this.db.faults, list, { views: [...(views.get(shard) ?? [])] }) }),
+    // 確かめは、宛先を決めた範囲表の epoch を運ぶ。分け直した先のシャードは、まだ移動の記録を適用していないことがある。
+    const ask = (spans: ReadonlyMap<string, Span[]>, views: ReadonlyMap<string, Set<string>>, epoch: number) => Promise.all([...spans].map(([shard, list]) =>
+      this.db.shardOf(shard).refresh({
+        txn: this.id, spans: list, from, to, deps: depsOf(this.cat, this.db.faults, list, { views: [...(views.get(shard) ?? [])] }), epoch,
+      }),
     ));
-    let res = await ask(this.spans, this.views);
+    let res = await ask(this.spans, this.views, this.cat.epoch);
     // 取り直した範囲表。それで分け直した確かめが通ったら、取引のものにする。
     let fresh: Catalog | null = null;
     for (let swaps = 0; !res.every((r) => r.ok); swaps++) {
@@ -1208,7 +1211,7 @@ export class Txn extends ReadScope {
         return false;
       }
       const homed = this.homed(fresh.routing);
-      res = await ask(homed.spans, homed.views);
+      res = await ask(homed.spans, homed.views, fresh.epoch);
     }
     if (fresh) {
       // 分け直した確かめが通った。取り直した範囲表を取引のものにし、読んだ範囲を、その持ち主のものとして記録し直す。記録は、いまの

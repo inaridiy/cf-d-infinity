@@ -90,7 +90,7 @@ describe("the read time of a transaction whose first two statements run concurre
     // 上と同じ順序で、行 r を書き換えた後に、r の範囲 (s0 の上の半分) を s2 へ動かす。時計の答えは、s2 の到着より後である。
     // T を時計の答えで上書きすると、確定は、r の範囲を s2 へ分け直し、s2 は、T が自分の到着以降なので、自分の記録だけで
     // 「変わっていない」と答える。s0 での書き換えを誰も見ず、取引は、古い値を読んだまま確定する (読んだシャードへ送っていた間は、
-    // s0 が `not owner` で断って、隠れていた)。T が動かなければ、s2 は、到着より前の T の確かめを断る。
+    // s0 が `not owner` で断って、隠れていた)。T が動かなければ、s2 は、到着より前の T の確かめを、前の持ち主 s0 に尋ね、書き換えを見つける。
     const c = await seeded();
     const QUARTER = Math.floor(REGION_TOKENS / 4 / SUBSLOTS) * SUBSLOTS;
     const r = ids.find((id) => token(id) >= QUARTER && token(id) < HALF)!;
@@ -112,7 +112,7 @@ describe("the read time of a transaction whose first two statements run concurre
     await tx.query("UPDATE t SET v = ? WHERE id = ?", [BigInt(seen), BigInt(other)]);
     const commit = await outcome(tx.commit());
     expect({ seen, moved: tx.T! > Ta }).toEqual({ seen: r, moved: false });
-    expect(commit).toMatch(/^conflict: read too old: moved at/);
+    expect(commit).toMatch(/^conflict: /);
     expect((await new Db(c).query("SELECT v FROM t WHERE id = ?", [BigInt(other)])).rows).toEqual([{ v: other }]);
   });
 

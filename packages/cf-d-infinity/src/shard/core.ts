@@ -5,7 +5,10 @@
 //   - 複数の要求が同じ仕事を待つための合流 (表定義の適用、グループの引き取り)。
 //   - 行を待つタイマー (waitForRow)。
 // 待ちの数と順序は、核の 1 歩が返す Effect で決まる。殻は、待ちを足しも省きもしない。型は step.ts にある。
-import type { Backend, ExecReq, ExecRes, CommitReq, CommitRes, GroupCursor, LockOwner, Piece, PieceWant, PrepareReq, PrepareRes, PullRes, ShardApi, Span, Ts, TxnLease, TxnStatus } from "../types";
+import type {
+  Backend, ExecReq, ExecRes, CommitReq, CommitRes, GroupCursor, HistoryReq, LockOwner, Piece, PieceWant, PrepareReq, PrepareRes, PullRes,
+  RefreshReq, ShardApi, Span, Ts, TxnLease, TxnStatus,
+} from "../types";
 import { ConflictError } from "../types";
 import type { Interval } from "../routing";
 import { type Runtime, sleep, systemRuntime } from "../runtime";
@@ -267,6 +270,13 @@ export class ShardCore implements ShardApi {
   unchanged(req: { spans: Span[]; from: Ts; atLeast?: number }): Promise<{ ok: boolean; reason?: string }> {
     return this.start("unchanged", { req });
   }
+  refresh(req: RefreshReq): Promise<{ ok: boolean; reason?: string }> {
+    return this.start("refresh", { req });
+  }
+  /** 前の持ち主として、確かめの尋ねに答える (ShardApi.history)。 */
+  history(req: HistoryReq): Promise<{ ok: boolean; reason?: string }> {
+    return this.start("history", { req });
+  }
   prepared(req: { epoch: number; early?: true }): Promise<{ ok: boolean; reason?: string }> {
     return this.start("prepared", { req });
   }
@@ -334,9 +344,6 @@ export class ShardCore implements ShardApi {
   }
   async now(req: Parameters<ShardKernel["now"]>[0]): Promise<ReturnType<ShardKernel["now"]>> {
     return this.k.now(req);
-  }
-  async refresh(req: Parameters<ShardKernel["refresh"]>[0]): Promise<ReturnType<ShardKernel["refresh"]>> {
-    return this.k.refresh(req);
   }
   async flush(req: Parameters<ShardKernel["flush"]>[0]): Promise<ReturnType<ShardKernel["flush"]>> {
     return this.k.flush(req);

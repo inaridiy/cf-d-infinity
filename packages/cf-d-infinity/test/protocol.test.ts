@@ -27,8 +27,13 @@ function wireSample(): string {
     lease: { txn: "t-1", epoch: 2, ms: 6500 }, lock: { txn: "t-1", start: 1000, lease: { epoch: 2, ms: 6500 }, holds: ["u"] },
   } satisfies Partial<ExecReq>;
   const renew: Parameters<ShardApi["renew"]>[0] = { txn: "t-1", lease: { epoch: 3, ms: 7500 } };
-  // 読みの時刻を進める確かめも、読んだ表の epoch を運ぶ (版 10 から)。
-  const refresh: Parameters<ShardApi["refresh"]>[0] = { txn: "t-1", spans: [{ kind: "table", table: "t" }], from: 5, to: 9, deps: [{ name: "t", epoch: 4 }] };
+  // 読みの時刻を進める確かめも、読んだ表の epoch を運ぶ (版 10 から)。確かめは、宛先を決めた範囲表の epoch も運ぶ (版 12 から。
+  // docs/design-refresh-across-move.md の不変条件 D)。
+  const refresh: Parameters<ShardApi["refresh"]>[0] = { txn: "t-1", spans: [{ kind: "table", table: "t" }], from: 5, to: 9, deps: [{ name: "t", epoch: 4 }], epoch: 7 };
+  // 範囲を受け取ったシャードが、渡した側に、確かめの窓のうち受け持ち始める前の部分を尋ねる (版 12 から)。
+  const history: Parameters<ShardApi["history"]>[0] = {
+    from: "s1", epoch: 11, items: [{ span: { kind: "table", table: "t", claim: [{ start: 0, end: SUBSLOTS }] }, lo: 5, up: 8 }], deps: [{ name: "t", epoch: 4 }],
+  };
   // 書き込みの応答は、文が入れた行を、入れた順に運ぶ (版 7 から。lastInsertRowid はこれだけから決める)。
   const written = { changes: [change], inserted: [{ table: "t", pk: keyString([1n]) }], count: 1 } satisfies Partial<ExecRes>;
   // 表定義の遷移の prepare を適用したかを尋ねる要求と、その答え (版 8 から。docs/design-catalog-epoch.md の段 3)。
@@ -43,6 +48,7 @@ function wireSample(): string {
     encode(prepared),
     encode(renew),
     encode(refresh),
+    encode(history),
   ].join("\n");
 }
 
@@ -84,6 +90,7 @@ const WIRE: Record<number, string> = {
   9: "4e20b5834a72831a",
   10: "fb3d9f42b31bd937",
   11: "96ef29c9127e33f0",
+  12: "58d8cf1665eb8488",
 };
 
 describe("protocol version", () => {

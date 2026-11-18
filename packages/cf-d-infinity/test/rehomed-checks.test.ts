@@ -4,12 +4,8 @@
 // 取引の COMMIT と、取引が読んだ表の DROP が、誰も書いていなくても `not owner` で失敗した (欠陥のスイッチ noRehome。specs の
 // m23i_guard_across_move.qnt の m23i_red_no_rehome)。
 //
-// 分け直した先の持ち主は、読んだ時刻が自分の受け持ち始めた時刻より前なら、確かめを `read too old` で断る (test/check-below-arrival.test.ts)。
-// 前の持ち主に尋ねて窓を埋める規則 (不変条件 B と D) は、まだ入っていない。だから、いまは、動いた範囲を移動の前に読んだ取引の確かめは
-// 通らず、誤りの種類だけが `not owner` から `read too old` (やり直せる競合) に変わる。読んだ時刻が到着以降になる場面は通る
-// (test/commit-after-late-answer-of-old-owner.test.ts)。
-// 答えまで再生する場面は、シャードの欠陥のスイッチ servePastMove (到着の記録と範囲の床を確かめない) で、前の持ち主に尋ねて答えるシャードの
-// 代わりにする。動いた行を誰も書かない場面に限るので、新しい持ち主が自分の記録だけで出す答えは正しい。
+// 分け直した先の持ち主は、読んだ時刻が自分の受け持ち始めた時刻より前なら、窓のその部分を前の持ち主に尋ねて答える (不変条件 D。
+// test/check-below-arrival.test.ts)。2026-11-17 の不変条件 A の実装の後、不変条件 D が入るまでは、`read too old` で断っていた。
 import { describe, expect, it } from "vitest";
 import { split } from "../src/autoscaler";
 import { Db, rehomeSpans, routingStats, type ClientFaults } from "../src/client/db";
@@ -129,23 +125,16 @@ describe("the COMMIT of a transaction that read a range before it moved", () => 
   for (const how of ["followed", "stale", "late"] as const) {
     for (const read of how === "late" ? ["row"] as const : ["row", "table"] as const) {
       const name = `${how}, read ${read === "row" ? "a row" : "the whole table"}`;
-      it(`commits when the new owner answers below its arrival (${name})`, async () => {
+      it(`commits: the new owner asks the former owner about the window below its arrival (${name})`, async () => {
         // 取引の範囲表が古い場面 (stale) では、最初の確定が s0 に断られ、範囲表を取り直して、やり直す。
-        const r = await scenario(how, read, {}, { servePastMove: true });
+        const r = await scenario(how, read, {});
         expect(r).toMatchObject({ commit: "ok", written: true, swappedAtCommit: how === "stale" });
         expect(r.rehomed).toBeGreaterThan(0);
       });
       it(`noRehome: the shard that read refuses with not owner (${name})`, async () => {
-        const r = await scenario(how, read, { noRehome: true }, { servePastMove: true });
+        const r = await scenario(how, read, { noRehome: true });
         expect(r.commit).toMatch(/not owner: s1/);
         expect(r).toMatchObject({ written: false, rehomed: 0 });
-      });
-      if (how === "late") continue;
-      it(`is refused as a conflict, not with not owner, on today's shards (${name})`, async () => {
-        const r = await scenario(how, read, {});
-        expect(r.commit).toMatch(/^conflict: read too old: moved at \d+$/);
-        expect(r).toMatchObject({ written: false });
-        expect(r.rehomed).toBeGreaterThan(0);
       });
     }
   }
@@ -211,19 +200,13 @@ describe("M23i notOwnerTest: a DROP of a table the transaction read, after the r
     const left = (await new Db(c).query("SELECT count(*) AS n, sum(v) AS s FROM t")).rows[0];
     return { drop, rename, end, left, asked: sent(c, "unchanged") };
   };
-  it("asks the current owners, and drops the table when the new owner answers below its arrival", async () => {
-    const r = await scenario({}, { servePastMove: true });
+  it("asks the current owners, and drops the table: the new owner asks the former owner about the window below its arrival", async () => {
+    const r = await scenario({});
     expect(r).toMatchObject({ drop: "ok", rename: "ok", end: "ok", asked: ["s0", "s1"] });
     expect(r.left).toEqual({ n: ROWS, s: (ROWS * (ROWS + 1)) / 2 });
   });
-  it("asks the current owners; today's new owner refuses the check below its arrival, and nothing is dropped", async () => {
-    const r = await scenario({});
-    expect(r.asked).toEqual(["s0", "s1"]);
-    expect(r.drop).toMatch(/^conflict: another connection wrote to t after this transaction read it \(read too old: moved at \d+\); nothing was dropped/);
-    expect(r.left).toEqual({ n: ROWS, s: (ROWS * (ROWS + 1)) / 2 });
-  });
   it("noRehome: the check goes to the shard that read, which refuses it with not owner", async () => {
-    const r = await scenario({ noRehome: true }, { servePastMove: true });
+    const r = await scenario({ noRehome: true });
     expect(r.asked).toEqual(["s0"]);
     expect(r.drop).toMatch(/\(not owner: s1\); nothing was dropped/);
   });

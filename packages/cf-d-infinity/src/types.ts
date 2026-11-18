@@ -304,6 +304,33 @@ export interface PrepareReq {
 }
 export type PrepareRes = { ok: true; prepareTs: Ts } | { ok: false; reason: string };
 
+/** 読みの時刻を進める確かめの要求 (ShardApi.refresh)。 */
+export interface RefreshReq {
+  txn: string;
+  spans: Span[];
+  from: Ts;
+  to: Ts;
+  deps: Dep[];
+  /** 要求した側のスナップショットの epoch。 */
+  epoch: number;
+}
+
+/**
+ * 前の持ち主への、確かめの尋ね (ShardApi.history)。
+ *   from   尋ねたシャード。
+ *   epoch  尋ねたシャードが、その範囲を受け取った移動の move-start の epoch。尋ねられたシャードは、その移動の渡した側でなければ断る。
+ *   items  尋ねる窓。span の範囲に、(lo, up] の確定があるか。up は、尋ねたシャードがその範囲を受け持ち始めた時刻である。全表の範囲の
+ *          claim は、その移動で受け取った区間に切ってある。
+ *   deps   確かめが頼る表定義のもの (要求から、そのまま運ぶ)。
+ */
+export interface HistoryReq {
+  from: string;
+  epoch: number;
+  items: { span: Span; lo: Ts; up: Ts }[];
+  deps: Dep[];
+}
+
+
 export interface Participant {
   shard: string;
   writes: Change[];
@@ -335,7 +362,21 @@ export interface ShardApi {
   commitLocal(req: Omit<PrepareReq, "anchor">): Promise<CommitRes>;
   commit(req: CommitReq): Promise<CommitRes>;
   prepare(req: PrepareReq): Promise<PrepareRes>;
-  refresh(req: { txn: string; spans: Span[]; from: Ts; to: Ts; deps: Dep[] }): Promise<{ ok: boolean; reason?: string }>;
+  /**
+   * 範囲 spans に、窓 (from, to] の変更がないかを確かめる (読みの時刻を進める確かめと、anchor が確定の時刻を決めた後の確かめ)。
+   * epoch は、要求した側のスナップショットの epoch (ExecReq.epoch と同じ)。確かめは、読んだシャードではなく、いまの持ち主へ送られるので、
+   * 受けたシャードは、まだ移動の記録を適用していないことがある。窓が、その範囲を受け持ち始めた時刻より前から始まるなら、受けたシャードは、
+   * 前の持ち主に尋ねて (history)、窓の前の部分を埋める (docs/design-refresh-across-move.md の不変条件 D)。
+   */
+  refresh(req: RefreshReq): Promise<{ ok: boolean; reason?: string }>;
+  /**
+   * 前の持ち主への、確かめの尋ね (docs/design-refresh-across-move.md の不変条件 D、モデル M23、M23b)。範囲を受け取ったシャードが、確かめの
+   * 窓のうち、自分が受け持ち始める前の部分 (lo, up] を、その受け取りの渡した側に尋ねる。尋ねられたシャードは、自分の記録だけで答え
+   * (intent は見ない)、自分も、up より前にその範囲を受け取っていて、lo がそのとき受け持ち始めた時刻より前なら、さらに前の持ち主に尋ねる。
+   * 答えるのは、尋ねたシャードが、その移動 (epoch) の受け取った側であるときだけである。Worker の要求には、今までどおり、渡した範囲を
+   * not owner で断る。
+   */
+  history(req: HistoryReq): Promise<{ ok: boolean; reason?: string }>;
   /**
    * 表を消す前の確認 (mode guard の遷移)。atLeast の epoch (その遷移の prepare。表の書き込み禁止) まで列を適用した後で、spans に
    * from より後の変更も intent もないかを答える。from は、取引がその範囲を読んだ時刻である。読みの要求が時刻を運ぶので、
@@ -771,6 +812,59 @@ export interface Faults {
    * 受け取った側が、移動より前の読みの時刻でも「行なし」と答える。
    */
   noRangeFloor?: boolean;
+  // ---- 範囲の移動をまたぐ確かめ (docs/design-refresh-across-move.md の不変条件 C と D。モデル M23、M23b、M23g、M23h、M23i) ----
+  /**
+   * 範囲を渡したシャードが、渡した区間の確かめ (refresh、確定の検証、DROP の前の確かめ) を not owner で断らずに、自分の記録で答える
+   * (m23_red_parent_alone、m23b_red_mid_alone)。範囲表の古い Worker が、いまの持ち主に尋ねないまま、読みの時刻を進めるか確定する。
+   */
+  parentAnswersMoved?: boolean;
+  /**
+   * 範囲を受け取ったシャードが、窓が受け持ち始めた時刻より前から始まっても、前の持ち主に尋ねない (m23_red_no_peer、m23i_red_no_ask)。
+   * 移動の前に、前の持ち主で確定した書き込みを見落とす。
+   */
+  childAlone?: boolean;
+  /** 同じことを、確定の検証 (commitLocal と prepare) でだけ行う (m23_red_prepare_alone)。refresh は尋ねる。 */
+  prepareAlone?: boolean;
+  /**
+   * 範囲を受け取ったシャードが、自分の記録を、窓の下限からではなく、範囲の床から確かめる (m23_red_child_from_floor)。グループが届いた後、
+   * 範囲を受け取り終える前に、自分で確定した書き込みを見落とす。
+   */
+  childFromFloor?: boolean;
+  /**
+   * 同じく、受け持ち始めた時刻 (グループの到着の m) から確かめる (m23_red_child_from_arrival、m23i_red_from_arrival)。pull に乗った
+   * intent を、到着より小さい時刻で適用した確定を見落とす。その確定は、前の持ち主の記録にもない。
+   */
+  childFromArrival?: boolean;
+  /** 尋ねられたシャードが、自分の記録だけで答え、さらに前の持ち主に尋ねない (m23b_red_stop_first)。2 つ前の持ち主での確定を見落とす。 */
+  historyStopsAtFirst?: boolean;
+  /**
+   * シャードが、受け取りの記録を、受け取り中のもの (メモリの incoming) からだけ引く (m23b_red_forget、m23b_red_forget_one)。受け取り終えた
+   * 範囲について、誰にも尋ねなくなる。
+   */
+  historyForgetsSource?: boolean;
+  /**
+   * 尋ねられたシャードが、自分の記録を、窓の下限からではなく、自分がその範囲を受け持ち始めた時刻から確かめる
+   * (m23b_red_mid_from_arrival)。pull に乗った intent を、受け持ち始める前の時刻で適用した確定を見落とす。
+   */
+  historyFromArrival?: boolean;
+  /**
+   * 尋ねられたシャードが、受け取りの記録を、窓の上端より前のものに限らず、いちばん新しいものから選ぶ (m23b_live_red_cycle)。範囲が前の
+   * 持ち主へ戻った後、2 つのシャードが互いに尋ね合って、終わらない。
+   */
+  historyNewestRecord?: boolean;
+  /**
+   * 同期区間の入口が、尋ねたときの受け取りの記録が、いまもいちばん新しい記録であることを確かめない (m23g_red_no_recheck、
+   * m23g_red_no_recheck_validate、m23g_red_no_recheck_d)。尋ねてから入るまでの間に、範囲が別のシャードを回って戻ってくると、その間の
+   * 確定は、自分の記録にも、尋ねた答えにもない。
+   */
+  enterSkipsRecordCheck?: boolean;
+  /**
+   * 全表の範囲の claim を、受け取りの記録ごとに分けずに、claim に掛かるいちばん新しい記録の床だけで、尋ねるかどうかを決める
+   * (m23h_red_newest_floor)。wideFloorOldest は、いちばん古い記録の床で決める (m23h_red_oldest_floor)。いまの Meta は、範囲を持つシャードを
+   * 子にする移動を断るので (child-owns)、シャードが持つ区間は 1 つの受け取りの記録のもので、この形は起きない。
+   */
+  wideFloorNewest?: boolean;
+  wideFloorOldest?: boolean;
   /**
    * prepare を適用したシャードが、fence の表への書き込みを断らない (M21 の m21_red_no_fence、_trial_no_fence、_drop_no_fence)。
    */
@@ -886,8 +980,11 @@ export class ReadTooOld extends Error {
 // listGroups、pull、finishMove の epoch は省けない。pull の応答は、piece の配列から PullRes になり、親が渡し終えた移動には「渡し終えた」と
 // 時刻を答える。finishIncoming は、区間ではなく epoch で受け取りを名指しする。版 10 の子は「渡し終えた」の答えを読めず、版 10 の親は
 // 終わった移動の pull に渡し直すので、版 10 の要求は受け付けない。
-export const PROTOCOL_VERSION = 11;
-export const MIN_PROTOCOL_VERSION = 11;
+// 版 12 (2026-11-17): 範囲の移動をまたぐ確かめを、いまの持ち主が前の持ち主に尋ねて埋める (docs/design-refresh-across-move.md の不変条件 C と D)。
+// refresh が要求した側の epoch を運び、新しい入口 history で、範囲を受け取ったシャードが渡した側に窓の前の部分を尋ねる。版 11 のシャードは
+// history に答えられず、移動の前の時刻からの確かめを断るだけなので、版 11 の要求は受け付けない。
+export const PROTOCOL_VERSION = 12;
+export const MIN_PROTOCOL_VERSION = 12;
 
 export class VersionSkew extends Error {
   readonly retryable = true;
