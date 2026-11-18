@@ -408,6 +408,7 @@ const CLIENT_FAULTS = new Set([
   "writesByShard", "rehomeAtCommitOnly", "rehomedWriteFromNow", "noBufferCheck", "rerouteCount", "retryWithoutProgress", "overlapStatements",
   "commitNoWound", "commitWaitsFence", "retrySameCommitId",
   "workerCutsWait", "innerCommitOwnDeadline",
+  "refuseMovedLockedRead", "dropSinceOnRehome", "rehomeOnlyAtFollow", "replaceParentInLockShards",
 ]);
 /**
  * Worker と Meta の両方が読むスイッチの名前。1 つの欠陥を、2 つの守りを外して戻す (commitWithoutAcks は、Worker が 1 つのシャードの

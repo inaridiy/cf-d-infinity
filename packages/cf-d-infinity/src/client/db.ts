@@ -234,6 +234,33 @@ export interface ClientFaults {
    * を持つ (M23p の KIND 4 で SHARED = false、m23p_auto2_red_fresh_deadline)。外の文の期限の後に、やり直しを決め、文が 5 秒より長く掛かる。
    */
   innerCommitOwnDeadline?: boolean;
+  // ---- 行ロックを取って読んだ範囲の分け直し (docs/design-refresh-across-move.md の「不変条件 F の残り」の「Worker の側の規則 (M23o)」) ----
+  /**
+   * 2026-11-18 までの形 (M23o の m23o_red_today)。行ロックを取って読んだ範囲 (since のある範囲。悲観の取引の書き込みの範囲も) を分け直さず、
+   * 読んだシャードに残す。範囲表を取り替えるところ (Txn.follow、T を進める確かめの取り替え) と、より新しい範囲表のない確定の断り
+   * (Txn.retryCommit) は、そういう範囲が動いていれば、競合で断る (Txn.assertInPlace の範囲の条件)。誰も書いていなくても、分割だけで、
+   * 分割の前に動く行をロックを取って読んだ取引の文と COMMIT が失敗する。
+   */
+  refuseMovedLockedRead?: boolean;
+  /**
+   * 行ロックを取って読んだ範囲を、読んだシャードと別の持ち主へ分け直すとき、確かめの下限 (since) を落とす (M23o の m23o_red_since_t)。
+   * シャードは窓を取引の T から始める (since ?? T) ので、取引が T を決めた後、ロックを取る前に別の接続が書いた行を、競合に数える。
+   * 範囲には、落とした since の代わりに、そのときの T を載せる (行ロックを取って読んだ範囲であることは残す。確定の検証と、検証で
+   * ロックを手放すことは、それで決まる)。
+   */
+  dropSinceOnRehome?: boolean;
+  /**
+   * 行ロックを取って読んだ範囲を、使うたび (確定の試み、T を進める確かめ) ではなく、範囲表を取り替えるとき (Txn.follow) にだけ、いまの
+   * 持ち主へ分け直す (M23o の m23o_red_at_follow の、範囲の側。溜めた書き込みの側は M23k の writesByShard)。follow を通らない取引 (Hrana の
+   * baton で組み立て直した取引) と、取り替えた後に届いた応答の範囲が、手放したシャードのものとして残り、確定が `not owner` で断られ続ける。
+   */
+  rehomeOnlyAtFollow?: boolean;
+  /**
+   * 範囲表を取り替えるとき (Txn.follow)、行ロックを取って読んだ範囲が動いたシャードを、延長と unlock の宛先 (Txn.lockShards) から外し、
+   * 新しい持ち主で置き換える (M23o の m23o_red_replace_targets)。pull の応答が飛んでいる間の延長は、via のない要求として子に届き、子は、
+   * それを先に届いた転送として覚えない (kernel.ts の forwardArrived)。届いたロックは、取引が働いている間に、最初の lease で切れる。
+   */
+  replaceParentInLockShards?: boolean;
 }
 
 /**
@@ -459,20 +486,21 @@ const tokensIn = (xs: readonly Interval[]): number => xs.reduce((n, x) => n + (x
  *   全表の範囲: 読んだときの claim (読んだシャードが、そのときの範囲表で持っていた区間) を、いまの持ち主ごとに切り直す。読んだ
  *     シャードが、いまも claim の全部を持っていれば、そのまま残す。claim のない全表の範囲と、切り直した claim が元の claim を
  *     覆わない範囲 (範囲表に持ち主のない区間がある) は、読んだシャードに残す (そのシャードが断る)。
- *   行ロックを取って読んだ範囲 (since のある範囲): 分け直さず、読んだシャードに残す。検証の窓は、取引の T ではなく F (since) から
- *     始まる。行ロックは、2026-11-18 から行と一緒に新しい持ち主へ動く (不変条件 F のシャードの側)。それでも、ロックを取って読んだ範囲を
- *     新しい持ち主へ分け直し、F からの窓を確かめさせる規則は、まだ入っていない (M23k が置くのは溜めた書き込みだけである。規則は M23o
- *     (specs/m23o_rehome_locked_reads.qnt、docs/design-refresh-across-move.md の「不変条件 F の残り」) で決めた)。だから、
- *     動いた範囲は、読んだシャードが `not owner` で断り、範囲表を取り替えるところ (Txn.follow) も、そういう範囲が動いていれば、競合で
- *     断る (test/open/locked-read-commit-across-split.test.ts)。
- * 新しい持ち主は、読んだ時刻が自分の受け持ち始めた時刻より前なら、確かめを `read too old` で断る (kernel.ts の assertOwned。
- * test/check-below-arrival.test.ts)。行ロックなしで読んだ範囲の窓は、取引の T から始まり、その答えは T の答えである (T と違う時刻の
- * 答えは、Txn.call が読み直す。T は確かめでだけ進む)。だから、T での所有の確かめが、窓の全体を守る。
- * 前の持ち主に尋ねて窓を埋める規則 (不変条件 B と D) が入るまで、動いた範囲の確かめは、閉じる側に倒れる。
+ *   行ロックを取って読んだ範囲 (since のある範囲。悲観の取引の書き込みの範囲も): 上と同じに分け直し、since をそのまま運ぶ
+ *     (docs/design-refresh-across-move.md の「不変条件 F の残り」の「Worker の側の規則 (M23o)」の 2、specs/m23o_rehome_locked_reads.qnt
+ *     の AT_USE と SINCE = 0)。検証の窓は、取引の T ではなく F (since) から始まる。新しい持ち主は、窓 (since, いま] を確かめ、窓の下限が
+ *     受け持ち始めた時刻より前なら、その部分を前の持ち主に尋ねる (kernel.ts の windowsOf と checkAsks。不変条件 B と D の窓を、since から
+ *     始める)。運ばれた行ロックは、求めも信じもしない (M23o の CHECK = 1)。行ロックは、行と一緒に新しい持ち主へ動く (不変条件 F の
+ *     シャードの側) が、確かめは、ロックに頼らない。
+ *     2026-11-18 までは、分け直さずに読んだシャードに残し、範囲表を取り替えるところ (Txn.follow) が、そういう範囲が動いていれば競合で
+ *     断った (欠陥のスイッチ refuseMovedLockedRead。M23o の m23o_red_today)。
+ * どの範囲の窓も、受け持ち始めた時刻より前から始まれば、いまの持ち主が前の持ち主に尋ねる (不変条件 B と D)。所有を、取引の T でも
+ * since でも断らない (kernel.ts の assertOwned)。
  * 何も動いていなければ、recorded をそのまま返す (要求の中身も、送る順も変えない)。moved は、持ち主が変わった範囲の数、sources は、
  * 持ち主ごとの、範囲を読んだシャードである (読んだシャードごとに持つ view の名前を、範囲と一緒に運ぶのに使う)。
+ * o は、欠陥のスイッチの形だけが使う (RehomeOptions)。
  */
-export function rehomeSpans(routing: Routing, recorded: ReadonlyMap<string, Span[]>): { spans: ReadonlyMap<string, Span[]>; moved: number; sources: Map<string, Set<string>> } {
+export function rehomeSpans(routing: Routing, recorded: ReadonlyMap<string, Span[]>, o: RehomeOptions = {}): { spans: ReadonlyMap<string, Span[]>; moved: number; sources: Map<string, Set<string>> } {
   const spans = new Map<string, Span[]>();
   const sources = new Map<string, Set<string>>();
   let moved = 0;
@@ -485,15 +513,18 @@ export function rehomeSpans(routing: Routing, recorded: ReadonlyMap<string, Span
   };
   for (const [read, list] of recorded) {
     const mine = regionsOf(routing, read);
+    // 範囲 x を、持ち主 to のものにする。欠陥のスイッチ dropSinceOnRehome は、別の持ち主へ移す、行ロックを取って読んだ範囲を書き換える。
+    const home = (to: string, x: Span) => put(to, to !== read && x.since !== undefined && o.relabel ? o.relabel(x) : x, read);
     for (const s of list) {
-      if (s.since !== undefined) {
+      // 欠陥のスイッチ refuseMovedLockedRead と rehomeOnlyAtFollow: 行ロックを取って読んだ範囲を、読んだシャードに残す。
+      if (s.since !== undefined && o.keepLocked) {
         put(read, s, read);
         continue;
       }
       if (!isWideSpan(s)) {
         const to = ownerOf(routing, (s as { sk: string }).sk);
         if (to !== read) moved++;
-        put(to, s, read);
+        home(to, s);
         continue;
       }
       if (s.claim === undefined || s.claim.every((x) => covered(x, mine))) {
@@ -509,10 +540,18 @@ export function rehomeSpans(routing: Routing, recorded: ReadonlyMap<string, Span
         continue;
       }
       moved++;
-      for (const p of parts) put(p.to, { ...s, claim: p.claim }, read);
+      for (const p of parts) home(p.to, { ...s, claim: p.claim });
     }
   }
   return moved === 0 ? { spans: recorded, moved, sources } : { spans, moved, sources };
+}
+
+/** rehomeSpans の、欠陥のスイッチの形 (ClientFaults の M23o の節)。どれもなければ、決めた規則のとおりに分け直す。 */
+export interface RehomeOptions {
+  /** 行ロックを取って読んだ範囲を、分け直さず、読んだシャードに残す (refuseMovedLockedRead。rehomeOnlyAtFollow の、使うときの分け直し)。 */
+  keepLocked?: boolean;
+  /** 行ロックを取って読んだ範囲を、読んだシャードと別の持ち主へ移すとき、範囲を書き換える (dropSinceOnRehome)。 */
+  relabel?: (s: Span) => Span;
 }
 
 /** 1 回の採番 (Db.nextId)。終わりが end のブロックから、first から n 個を取った。戻したら returned を付ける。 */
@@ -1466,8 +1505,8 @@ export class Txn extends ReadScope {
    * スナップショットで読み続ける (前の範囲表の claim を、もう持っていないシャードは、`not owner` で断る。そのとき reroute が取り替える)。
    * 通らなかったときにも取り替えると、文が計画し直され、新しい持ち主が、到着より前の T の読みを断る。前の範囲表のままなら、移動の前に
    * 答えたシャードの答えで揃う文まで、失敗する。
-   * 分け直した先の持ち主は、T が、その範囲を受け持ち始めた時刻より前なら断る (kernel.ts の assertOwned)。移動の前に読んだ範囲を持つ
-   * 取引は、前の持ち主に尋ねる規則 (不変条件 B と D) が入るまで、移動の時刻をまたいで T を進められない。
+   * 分け直した先の持ち主は、窓 (T か since から to まで) のうち、受け持ち始める前の部分を、前の持ち主に尋ねる (不変条件 B と D)。
+   * 行ロックを取って読んだ範囲も、同じに分け直す (M23o。rehomeSpans)。
    */
   private async refreshTo(to: Ts): Promise<boolean> {
     const from = this.T!;
@@ -1493,7 +1532,8 @@ export class Txn extends ReadScope {
       if (this.db.faults.doomOnSchemaChange && next.schema !== this.cat.schema) return false;
       if (next.epoch <= (fresh ?? this.cat).epoch) return false;
       fresh = next;
-      // 溜めた書き込みか、行ロックを取って読んだ範囲が動いていれば、範囲表を取り替えられない (follow の競合)。T を進めないだけにする。
+      // 欠陥のスイッチ refuseMovedLockedRead: 行ロックを取って読んだ範囲が動いていれば、範囲表を取り替えられない (follow の競合)。T を
+      // 進めないだけにする。決めた規則 (M23o) では、assertInPlace は何も断らない。
       try {
         this.assertInPlace(fresh.routing);
       } catch {
@@ -1505,8 +1545,8 @@ export class Txn extends ReadScope {
     if (fresh) {
       // 分け直した確かめが通った。取り直した範囲表を取引のものにし、読んだ範囲を、その持ち主のものとして記録し直す。記録は、いまの
       // ものから作り直す。確かめを待つ間に届いた応答の範囲 (確かめには送っていない) を、落とさないためである
-      // (test/statement-snapshot.test.ts の最後の節)。待つ間に、溜めた書き込みか、行ロックを取って読んだ範囲が増えて、取り替えられなく
-      // なっていたら (follow の競合)、T を進めない。
+      // (test/statement-snapshot.test.ts の最後の節)。欠陥のスイッチ refuseMovedLockedRead で、待つ間に、行ロックを取って読んだ範囲が
+      // 増えて、取り替えられなくなっていたら (follow の競合)、T を進めない。
       try {
         this.follow(fresh);
       } catch {
@@ -1521,9 +1561,18 @@ export class Txn extends ReadScope {
   /**
    * 読んだ範囲を、範囲表 routing の持ち主ごとに分け直したもの (rehomeSpans)。読んだシャードごとに持つ view の名前は、範囲と一緒に、
    * 新しい持ち主にも持たせる (確かめが、その view にも頼る)。取引の状態は変えない。
+   * 行ロックを取って読んだ範囲も、since のまま分け直す (M23o)。atFollow は、範囲表を取り替えるとき (follow) の分け直しで、欠陥のスイッチ
+   * rehomeOnlyAtFollow だけが使う。
    */
-  private homed(routing: Routing): { spans: ReadonlyMap<string, Span[]>; views: ReadonlyMap<string, Set<string>>; moved: number } {
-    const { spans, moved, sources } = rehomeSpans(routing, this.spans);
+  private homed(routing: Routing, atFollow = false): { spans: ReadonlyMap<string, Span[]>; views: ReadonlyMap<string, Set<string>>; moved: number } {
+    // ---- 欠陥のスイッチ (M23o の赤。ClientFaults の M23o の節) ----
+    const f = this.db.faults;
+    const T = this.T;
+    const o: RehomeOptions = {
+      keepLocked: f.refuseMovedLockedRead || (f.rehomeOnlyAtFollow && !atFollow),
+      ...(f.dropSinceOnRehome && T !== undefined ? { relabel: (s: Span) => ({ ...s, since: T }) } : {}),
+    };
+    const { spans, moved, sources } = rehomeSpans(routing, this.spans, o);
     if (moved === 0) return { spans, views: this.views, moved };
     const views = new Map(this.views);
     for (const [to, from] of sources) {
@@ -1544,7 +1593,9 @@ export class Txn extends ReadScope {
   /**
    * 読んだ範囲を、取引の範囲表の持ち主ごとに分け直す (rehomeSpans。不変条件 A の規則 5)。確かめ (refreshTo) と確定 (commit) が、送る前に
    * 呼ぶ。範囲表を取り替えた後に届いた応答の範囲 (答えたシャードのものとして記録される) も、次の確かめで分け直される。
-   * 溜めた書き込みは分け直さない。書いた行が動いていれば、範囲表を取り替えるときに競合で断る (follow)。
+   * 行ロックを取って読んだ範囲も、ここで、since のまま分け直す (M23o の AT_USE。使うたびに、その使いの範囲表で)。baton で組み立て直した
+   * 取引の範囲と、取り替えた後に届いた応答の範囲が、手放したシャードのものとして残らない。溜めた書き込みは、ここでは分け直さない (行ごとに
+   * 持ち、使うたびに宛先を引く。M23k)。
    * 欠陥のスイッチ noRehome は、分け直さない。
    */
   private rehome(): void {
@@ -1594,7 +1645,7 @@ export class Txn extends ReadScope {
 
   /**
    * Meta から取り直したスナップショット fresh の範囲表が、取引のものより新しければ、取引の範囲表をそれに取り替えて (follow) true を返す。
-   * 文の拒否 (reroute) と、確定の拒否 (commit) が使う。溜めた書き込みか、行ロックを取って読んだ範囲が
+   * 文の拒否 (reroute) と、確定の拒否 (commit) が使う。欠陥のスイッチ refuseMovedLockedRead では、行ロックを取って読んだ範囲が
    * 動いていれば、follow が競合を投げる。
    */
   private adopt(fresh: Catalog): boolean {
@@ -1611,17 +1662,20 @@ export class Txn extends ReadScope {
    * 取引の書く表の書き込み禁止を解く記録 (abort) を、取引の次の要求で適用する。
    * 取り替えるのは範囲表だけである。取り替えた後は、実行中の文の試みが、次に送る前に捨てられて、計画し直される (Attempt)。
    * 溜めた書き込みは、行ごとに持つので (M23k)、取り替えた後の文の overlay と確定の参加者は、新しい範囲表の持ち主になる。分け直す手はない。
-   * 行ロックを取って読んだ範囲は、読んだシャードのものとして残る。そのため、行ロックを取って読んだ範囲 (since のある範囲。悲観の取引の
-   * 書き込みの範囲も) が、新しい範囲表で、読んだシャードのものでなくなっていれば、取り替えずに競合で断る
-   * (test/transaction-own-writes-across-split.test.ts)。2026-11-18 の不変条件 F のシャードの側の後、行ロックは行と一緒に新しい持ち主へ
-   * 動き、別の接続の書き込みは、新しい持ち主でも待つ。断る理由は、もうロックではなく、ロックを取って読んだ範囲 (検証の窓が F から始まる)
-   * を新しい持ち主へ分け直す規則が、まだ入っていないことである (M23k が置くのは溜めた書き込みだけ。規則は M23o で決めた。
-   * test/open/locked-read-commit-across-split.test.ts)。
-   * 時刻 T で読んだ範囲 (since のない範囲) は、取り替えてよい。確かめと確定に送るときに、いまの持ち主へ分け直し (rehome)、新しい
-   * 持ち主が、T を、その範囲を受け持ち始めた時刻と比べて断る (前の持ち主に尋ねる規則は、不変条件 B と D)。
-   * 2026-11-18 までは、溜めた書き込みの行が、新しい範囲表で別のシャードのものになっていても、競合で断った (書き込みをシャードごとに溜めて
-   * いたので、取り替えると、新しい持ち主へ送る文の overlay に、その行の書き込みが入らなかった)。
+   * 読んだ範囲は、行ロックを取って読んだ範囲 (since のある範囲。悲観の取引の書き込みの範囲も) も、取り替えてよい。確かめと確定に送る
+   * ときに、その使いの範囲表で、いまの持ち主へ since のまま分け直し (rehome)、新しい持ち主が、窓のうち受け持ち始める前の部分を、前の
+   * 持ち主に尋ねる (不変条件 B と D。docs/design-refresh-across-move.md の「不変条件 F の残り」の「Worker の側の規則 (M23o)」の 1 と 2)。
+   * 行ロックは、行と一緒に新しい持ち主へ動き (不変条件 F のシャードの側)、別の接続の書き込みは、新しい持ち主でも待つ。
+   * 延長と unlock の宛先 (lockShards) は変えない。ロックを取った親は、ロックを運んだ先へ転送する (M23e)。pull の応答が飛んでいる間に
+   * 親を新しい持ち主で置き換えると、延長は via のない要求として子に届き、子はそれを覚えない (M23o の m23o_red_replace_targets)。
+   * 新しい持ち主は、そこへロックを取る文を送ったときに足される (dml)。
+   * 2026-11-18 までは、行ロックを取って読んだ範囲が、新しい範囲表で、読んだシャードのものでなくなっていれば、取り替えずに競合で断った
+   * (欠陥のスイッチ refuseMovedLockedRead。M23o の m23o_red_today。test/locked-read-commit-across-split.test.ts)。その前は、溜めた書き込みの
+   * 行が動いていても断った (書き込みをシャードごとに溜めていたので、取り替えると、新しい持ち主へ送る文の overlay に、その行の書き込みが
+   * 入らなかった)。
    * 欠陥のスイッチ writesByShard は、取り替えるときに、溜めた書き込みを新しい持ち主へ分け直す (M23k の m23k_red_at_follow)。
+   * rehomeOnlyAtFollow は、行ロックを取って読んだ範囲を、ここでだけ分け直す (M23o の m23o_red_at_follow)。replaceParentInLockShards は、
+   * lockShards の親を新しい持ち主で置き換える (M23o の m23o_red_replace_targets)。
    */
   follow(fresh: Catalog): void {
     if (fresh.epoch <= this.cat.epoch) return;
@@ -1633,17 +1687,38 @@ export class Txn extends ReadScope {
     if (this.db.faults.writesByShard) {
       this.replaceWrites(new Map([...this.writes].map(([k, b]) => [k, { c: b.c, shard: ownerOf(fresh.routing, b.c.sk) }])));
     }
+    // ---- 欠陥のスイッチ (M23o の赤) ----
+    if (this.db.faults.replaceParentInLockShards) this.replaceParents(fresh.routing);
+    if (this.db.faults.rehomeOnlyAtFollow) this.keep(this.homed(fresh.routing, true));
     this.cat = withRouting(this.cat, fresh);
   }
 
   /**
-   * 行ロックを取って読んだ範囲が、範囲表 routing でも、それを読んだシャードのものであることを確かめる。違えば、競合を投げる (follow の
-   * 条件)。確定も、範囲の移動で断られて、より新しい範囲表がないときに呼ぶ。取引の範囲表は新しいのに、行ロックを取って読んだ範囲が、
-   * 手放したシャードのものとして残っている (接続をまたいで組み立て直した取引は、いまの範囲表を持つ。範囲表を取り替えた後に届いた応答の
-   * 範囲もある)。そのシャードの `not owner` を、同じ競合として返す。溜めた書き込みは確かめない (M23k。行ごとに持つので、いつも、いまの
-   * 範囲表の持ち主へ行く)。
+   * 欠陥のスイッチ replaceParentInLockShards (M23o の m23o_red_replace_targets): 行ロックを取って読んだ範囲が、範囲表 routing で別の持ち主の
+   * ものになったシャードを、延長と unlock の宛先 (lockShards) から外し、その範囲の新しい持ち主を足す。
+   */
+  private replaceParents(routing: Routing): void {
+    for (const [read, list] of [...this.spans]) {
+      if (!this.lockShards.has(read)) continue;
+      const locked = list.filter((s) => s.since !== undefined);
+      const owners = [...rehomeSpans(routing, new Map([[read, locked]])).spans.keys()].filter((to) => to !== read);
+      if (owners.length === 0) continue;
+      this.lockShards.delete(read);
+      for (const to of owners) this.lockShards.add(to);
+    }
+  }
+
+  /**
+   * 欠陥のスイッチ refuseMovedLockedRead (M23o の m23o_red_today。2026-11-18 までの形) だけが断る。行ロックを取って読んだ範囲が、範囲表
+   * routing でも、それを読んだシャードのものであることを確かめ、違えば、競合を投げる (follow の条件)。確定も、範囲の移動で断られて、
+   * より新しい範囲表がないときに呼ぶ (取引の範囲表は新しいのに、行ロックを取って読んだ範囲が、手放したシャードのものとして残っている。
+   * 接続をまたいで組み立て直した取引と、範囲表を取り替えた後に届いた応答の範囲)。そのシャードの `not owner` を、同じ競合として返す。
+   * 決めた規則 (M23o の REFUSE = false) では、何も断らない。行ロックを取って読んだ範囲も、使うたびに、いまの持ち主へ分け直すので
+   * (rehome)、手放したシャードのものとして残らない。溜めた書き込みは確かめない (M23k。行ごとに持つので、いつも、いまの範囲表の持ち主へ
+   * 行く)。
    */
   private assertInPlace(routing: Routing): void {
+    if (!this.db.faults.refuseMovedLockedRead) return;
     for (const [shard, spans] of this.spans) {
       const mine = regionsOf(routing, shard);
       const kept = (x: Interval) => covered(x, mine);
@@ -3110,14 +3185,14 @@ export class Db {
       // 読んだ範囲は、読んだシャードのものとして記録されている。DROP の範囲表 (prepare の後のスナップショット) の持ち主へ分け直して
       // 送る (rehomeSpans。M23i の REHOME)。遷移が開いている間は移動が始まらないので、この範囲表は commit まで変わらない。読んだ後に
       // 範囲が動いていると、渡したシャードは確かめを `not owner` で断り、誰も書いていなくても DROP が失敗した (欠陥のスイッチ noRehome)。
-      // 分け直した先の持ち主は、from が、その範囲を受け持ち始めた時刻より前なら断る (kernel.ts の assertOwned)。前の持ち主に尋ねる
-      // 規則 (不変条件 D) が入るまで、動いた範囲を読んだ取引の DROP は、競合で断られる (test/open/rebuild-across-split.test.ts)。
+      // 分け直した先の持ち主は、窓 (from か since から) のうち、受け持ち始める前の部分を、前の持ち主に尋ねる (不変条件 D)。行ロックを
+      // 取って読んだ範囲も、since のまま分け直す (M23o。欠陥のスイッチ refuseMovedLockedRead は、2026-11-18 までの形で、読んだシャードに残す)。
       const names = new Set(guard);
       for (const r of reads) {
         const read = r.spans.filter((s) => names.has(s.table));
         if (read.length === 0) continue;
         const recorded = new Map([[r.shard, read]]);
-        const homed = this.faults.noRehome ? { spans: recorded, moved: 0 } : rehomeSpans(p.catalog.routing, recorded);
+        const homed = this.faults.noRehome ? { spans: recorded, moved: 0 } : rehomeSpans(p.catalog.routing, recorded, { keepLocked: this.faults.refuseMovedLockedRead });
         routingStats.rehomed += homed.moved;
         for (const [shard, spans] of homed.spans) {
           const res = await this.shardOf(shard).unchanged({ spans, from: r.from, ...(atLeast === undefined ? {} : { atLeast }) });

@@ -67,14 +67,27 @@ describe("splitting read spans by the owners of a range table (rehomeSpans)", ()
     expect(r.spans.get("s2")).toEqual([row, group, wide([{ start: QUARTER, end: HALF }])]);
     expect([...r.sources].map(([to, from]) => [to, [...from]])).toEqual([["s0", ["s0"]], ["s2", ["s0"]]]);
   });
-  it("leaves with the reading shard: spans read under a row lock, whole-table spans without a claim, and claims the range table does not cover", () => {
-    const locked: Span = { ...rowSpan("t", key(gone), key(gone)), since: 5 };
-    const lockedWide: Span = { ...wide(regionsOf(before, "s0")), since: 5 };
+  it("leaves with the reading shard: whole-table spans without a claim, and claims the range table does not cover", () => {
     const uncovered = wide([{ start: QUARTER, end: REGION_TOKENS * 2 }]);
-    const recorded = new Map<string, Span[]>([["s0", [locked, lockedWide, wide(undefined), uncovered]]]);
+    const recorded = new Map<string, Span[]>([["s0", [wide(undefined), uncovered]]]);
     const r = rehomeSpans(after, recorded);
     expect(r.moved).toBe(0);
     expect(r.spans).toBe(recorded);
+  });
+  it("moves spans read under a row lock like the others, and keeps their since (M23o's SINCE = 0)", () => {
+    const locked: Span = { ...rowSpan("t", key(gone), key(gone)), since: 5 };
+    const lockedWide: Span = { ...wide(regionsOf(before, "s0")), since: 5 };
+    const r = rehomeSpans(after, new Map([["s0", [locked, lockedWide]]]));
+    expect(r.moved).toBe(2);
+    expect(r.spans.get("s0")).toEqual([{ ...wide([{ start: 0, end: QUARTER }]), since: 5 }]);
+    expect(r.spans.get("s2")).toEqual([locked, { ...wide([{ start: QUARTER, end: HALF }]), since: 5 }]);
+    // 欠陥のスイッチの形: keepLocked (refuseMovedLockedRead と rehomeOnlyAtFollow) は読んだシャードに残し、relabel (dropSinceOnRehome) は
+    // 別の持ち主へ移すものだけを書き換える。
+    const kept = new Map([["s0", [locked, lockedWide]]]);
+    expect(rehomeSpans(after, kept, { keepLocked: true }).spans).toBe(kept);
+    const relabeled = rehomeSpans(after, kept, { relabel: (s) => ({ ...s, since: 1 }) });
+    expect(relabeled.spans.get("s0")).toEqual([{ ...wide([{ start: 0, end: QUARTER }]), since: 5 }]);
+    expect(relabeled.spans.get("s2")).toEqual([{ ...locked, since: 1 }, { ...wide([{ start: QUARTER, end: HALF }]), since: 1 }]);
   });
 });
 
@@ -144,9 +157,13 @@ describe("the COMMIT of a transaction that read a range before it moved", () => 
 });
 
 describe("the COMMIT of a transaction that read a row under a lock before the row's range moved", () => {
-  // 行ロックを取って読んだ範囲は、分け直さない (rehomeSpans)。Hrana の baton の取引は、要求ごとに、いまの範囲表で組み立て直すので、
-  // 取引の範囲表は新しいのに、行ロックを取って読んだ範囲が、手放したシャードのものとして残る。確定は、そのシャードに `not owner` で
-  // 断られ、より新しい範囲表はない。取引は、範囲表を取り替えるところ (Txn.follow) が断るのと同じ競合で終わる。
+  // Hrana の baton の取引は、要求ごとに、いまの範囲表で組み立て直すので、範囲表を取り替えるところ (Txn.follow) を通らない。取引の範囲表は
+  // 新しいのに、行ロックを取って読んだ範囲は、読んだシャードのものとして記録されている。確定は、その範囲を、使うときの範囲表で、いまの
+  // 持ち主へ since のまま分け直す (rehomeSpans、M23o の AT_USE)。新しい持ち主は、窓のうち受け持ち始める前の部分を前の持ち主に尋ね、
+  // 誰も書いていないので確定する。
+  // 欠陥のスイッチ rehomeOnlyAtFollow (M23o の m23o_red_at_follow の、範囲の側) は、follow でだけ分け直すので、範囲が手放したシャードに
+  // 残り、確定は `not owner` で断られ続け、文の期限で SQLITE_BUSY になる。refuseMovedLockedRead (2026-11-18 までの形。m23o_red_today) は、
+  // 分け直さず、より新しい範囲表のない断りを、follow が断るのと同じ競合で返す。
   const scenario = async (faults: ClientFaults) => {
     const c = await seeded();
     let baton: string | null = null;
@@ -165,8 +182,16 @@ describe("the COMMIT of a transaction that read a row under a lock before the ro
     const after = (await new Db(c).query("SELECT v FROM t WHERE id = ?", [BigInt(stay[0]!)])).rows[0]!.v;
     return { commit, written: after === stay[0]! + 100 };
   };
-  it("is refused as the conflict that names the cause, not with not owner", async () => {
-    const r = await scenario({});
+  it("commits: the locked read span is rehomed at the COMMIT and the new owner asks the former owner", async () => {
+    expect(await scenario({})).toEqual({ commit: "ok", written: true });
+  });
+  it("rehomeOnlyAtFollow: the span stays with the shard that read it and the COMMIT is refused until its deadline", async () => {
+    const r = await scenario({ rehomeOnlyAtFollow: true });
+    expect(r.commit).toMatch(/^conflict: busy: .*kept moving/);
+    expect(r.written).toBe(false);
+  });
+  it("refuseMovedLockedRead (the form until 2026-11-18): is refused as the conflict that names the cause, not with not owner", async () => {
+    const r = await scenario({ refuseMovedLockedRead: true });
     expect(r.commit).toMatch(/^conflict: rows this transaction read under a lock moved to another shard in a split \(t\)/);
     expect(r.written).toBe(false);
   });

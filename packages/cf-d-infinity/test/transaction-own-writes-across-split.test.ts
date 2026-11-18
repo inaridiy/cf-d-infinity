@@ -7,9 +7,9 @@
 // そこで、取引が、新しい範囲表で別のシャードのものになった行を書いていれば、範囲表を取り替えずに、競合で断っていた。
 // 2026-11-18 から、溜めた書き込みは行ごとに持ち、文を送るたびに、その文の試みのスナップショットで持ち主を引く (M23k。src/client/db.ts の
 // Txn.writes)。新しい持ち主へ送る文の overlay に、動いた行の書き込みが入る。この試験の取引は、SQL の BEGIN (書き込みが行ロックを取る) か
-// BEGIN IMMEDIATE なので、書いた行の範囲は、行ロックを取って読んだ範囲である。行ロックは、まだ行と一緒に動かないので (不変条件 F)、
-// 範囲表を取り替えるところは、いまも競合で断る (Txn.assertInPlace に残した条件)。答えるなら、自分の書き込みの後の値である
-// (未解決の問題 37 と 49)。
+// BEGIN IMMEDIATE なので、書いた行の範囲は、行ロックを取って読んだ範囲である。2026-11-18 から、行ロックは行と一緒に動き (不変条件 F の
+// シャードの側)、行ロックを取って読んだ範囲も、確かめと確定に送るたびに、いまの持ち主へ since のまま分け直す (M23o。Txn.rehome)。範囲表を
+// 取り替えるところは、もう断らない。答えるなら、自分の書き込みの後の値である (未解決の問題 37 と 49)。
 import { describe, expect, it } from "vitest";
 import { split } from "../src/autoscaler";
 import { Db } from "../src/client/db";
@@ -23,30 +23,40 @@ const outcome = <T>(p: Promise<T>) => p.then((v) => ({ ok: v as unknown }), (e: 
 
 async function scene() {
   const c = new SimCluster({ shards: 1 });
+  const placement = { split: true };
   const admin = new Db(c);
   await admin.ddl("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
   await admin.query(`INSERT INTO t VALUES ${Array.from({ length: ROWS }, (_v, i) => `(${i + 1}, ${i + 1})`).join(", ")}`);
   const r = (await c.catalog()).routing.ranges.find((x) => x.shard === "s0")!;
   const cut = Math.floor((r.start + r.end) / 2 / SUBSLOTS) * SUBSLOTS;
   const moving = Array.from({ length: ROWS }, (_v, i) => i + 1).find((id) => tokenOf(key(id), key(id)) >= cut)!;
-  return { c, moving, splitIt: () => split(c, "s0", "s1", { range: { start: cut, end: r.end } }) };
+  return { c, moving, placement, splitIt: async () => (placement.split ? split(c, "s0", "s1", { range: { start: cut, end: r.end } }) : undefined) };
 }
 
 describe("a transaction whose locked read moved to another shard in a split", () => {
-  // BEGIN IMMEDIATE の主キーの読みは、行ロックを取って最新を読む。ロックは、読んだシャード (親) のメモリにだけある。行が子へ動くと、
-  // 別の接続は子で行を書ける。取引が範囲表を取り替えて同じ行を子で読み直すと、別の接続の書き込みが見え、同じ取引の 2 つの読みが
-  // 食い違う。そこで、行ロックを取った読み (since のある範囲) が新しい範囲表で別のシャードのものになっていれば、取り替えずに競合で断る。
-  it("does not read the row again at the new owner after another connection changed it", async () => {
-    const { c, moving, splitIt } = await scene();
+  // BEGIN IMMEDIATE の主キーの読みは、行ロックを取って最新を読む。2026-11-17 までは、ロックが読んだシャード (親) のメモリにだけあり、行が
+  // 子へ動くと、別の接続は子で、待たずに行を書けた。取引が範囲表を取り替えて同じ行を子で読み直すと、別の接続の書き込みが見え、同じ取引の
+  // 2 つの読みが食い違った。そこで、取り替えずに競合で断っていた。いまは、ロックが行と一緒に動き、別の接続の書き込みは、分割がないときと
+  // 同じに、取引のロックを待つ。取引が lease (7.5 秒) のうちに次の文を出さなければ、ロックは切れ、書き込みが通る。取引の読み直しは
+  // 書き込みの後の値を読み (ロックを取り直す)、COMMIT は、最初の読みの後の書き込みを見つけて競合になる。どれも、分割がないときと同じである。
+  const run = async (split: boolean) => {
+    const { c, moving, placement, splitIt } = await scene();
+    placement.split = split;
     const db = new Db(c, { retries: 0 });
     await db.query("BEGIN IMMEDIATE");
-    expect((await db.query("SELECT v FROM t WHERE id = ?", [moving])).rows).toEqual([{ v: moving }]);
+    const t0 = c.runtime.now();
+    const first = (await db.query("SELECT v FROM t WHERE id = ?", [moving])).rows;
     await splitIt();
-    await new Db(c).query("UPDATE t SET v = -1 WHERE id = ?", [moving]);
+    const w = await outcome(new Db(c).query("UPDATE t SET v = -1 WHERE id = ?", [moving]));
+    const wroteAfterLease = c.runtime.now() - t0 >= 7_500;
     const again = await outcome(db.query("SELECT v FROM t WHERE id = ?", [moving]).then((r) => r.rows));
-    expect(again).not.toEqual({ ok: [{ v: -1 }] });
-    if ("ok" in again) expect(again.ok).toEqual([{ v: moving }]);
-    await outcome(db.query("ROLLBACK"));
+    const commit = await outcome(db.query("COMMIT"));
+    return { first, w: "ok" in w ? "ok" : w.err, wroteAfterLease, again, commit: "ok" in commit ? "ok" : commit.err.replace(/:.*/, "") };
+  };
+  it("waits for the lock at the new owner and answers as without the split", async () => {
+    const unsplit = await run(false);
+    expect(unsplit).toMatchObject({ w: "ok", wroteAfterLease: true, again: { ok: [{ v: -1 }] }, commit: "conflict" });
+    expect(await run(true)).toEqual(unsplit);
   });
 });
 
