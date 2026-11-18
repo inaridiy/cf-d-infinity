@@ -198,9 +198,8 @@ describe("history checker with whole-table reads across live splits (generators 
 // 行の取引が、置き場所だけで失敗するものである (history.ts の ownCause)。
 //   - 新しい持ち主が、受け持ち始めた時刻より前の読みと確かめを断る (`read too old`。不変条件 B と D。シャードの読みの経路)。
 //   - 行ロックを取って読んだ範囲 (悲観の取引の書き込みも) が動いた、という競合 (不変条件 F。行ロックを運ぶ規則)。
-//   - 生成器 11 の relentless で、前の持ち主への尋ねの間に範囲が出て行って戻り、戻る移動の受け取り中に、シャードが文を `group not arrived`
-//     で断る (不変条件 C の受け取り中の形。シャードの同期区間の入口。test/open/ask-across-move-and-back-while-receiving.test.ts)。
-//     seed 1 から 200 では 83 と 163 だけで、既定の seed には出ない。
+// 生成器 11 の relentless で、前の持ち主への尋ねの間に範囲が出て行って戻り、戻る移動の受け取り中に、シャードが文を `group not arrived`
+// で断る形 (未解決の問題 65。seed 1 から 200 では 83 と 163) は、伏せない (2026-11-18。生成器 11 の判定の problems が、網の失敗の記録で数える)。
 // 全部の文を基準経路で実行する組 (REFERENCE=full) では、読みが全部、表の全体で確かめられるので、ほかの取引の行の確定と衝突する。文の形で
 // 決まる競合で、置き場所に依らないので、その組では、伏せるのではなく許す (OPEN=1 でも。下の WHOLE_TABLE_ONLY)。
 // この切れで入れた Worker の規則のものは、入れるまで同じく伏せた。いまは伏せない (2026-11-18)。
@@ -292,10 +291,7 @@ describe("generator 11: transaction statements while the ranges they read keep m
         const r = await once(slow, seed);
         if (process.env.TALLY) console.info(`TALLY generator 11 ${shape} seed ${seed}: ${JSON.stringify(r.moving.outcomes)} route ${r.moving.routeErrors.length} busy ${r.moving.busy} early ${r.moving.earlyBusy.length} held ${r.moving.held} max ${r.moving.maxHeldPerStatement}`);
         expect(r.violations.slice(0, 3)).toEqual([]);
-        // 不変条件 C の受け取り中の形 (上の、伏せるものの 4 つ目)。数えて伏せる。
-        const notArrived = OPEN ? [] : r.problems.filter((p) => /refused with "group not arrived"/.test(p));
-        if (process.env.TALLY && notArrived.length) console.info(`TALLY generator 11 ${shape} seed ${seed} masked: ${notArrived.join("; ")}`);
-        expect(r.problems.filter((p) => !notArrived.includes(p)).slice(0, 5)).toEqual([]);
+        expect(r.problems.slice(0, 5)).toEqual([]);
         expect(r.moving.routeErrors.slice(0, 5)).toEqual([]);
         expect(r.moving.earlyBusy.slice(0, 5)).toEqual([]);
       }, 180_000);
@@ -322,6 +318,80 @@ describe("generator 11: transaction statements while the ranges they read keep m
       slowMoves: slow.every((r) => r.counts.moves > 0),
     }).toEqual({ heldOften: true, slowMoves: true });
   }, 360_000);
+});
+
+// ---- 生成器 14、15、16 (docs/design-refresh-across-move.md の「期限と入口の尋ね直し (2026-11-18)」の「まだない生成器」) ----
+//
+// 14. anchor の尋ね直し (history.ts の AskChaos の anchor)。Worker の 2PC の COMMIT を受けた anchor が前の持ち主に尋ねている間に、尋ねた範囲を
+//     出して戻し、戻る移動の受け取り中に、尋ねの答えを届ける。判定は、`group not arrived` と、尋ね直しの上限を超えた競合が利用者に返らないこと、
+//     尋ね直しの上限を超えたと答えるシャードがないこと (1 つの尋ねの間に、範囲は 2 回しか動かない。尋ね直しの数は、移動の数で抑えられる)、
+//     `not owner` と `migrating` が利用者に返らないことと、履歴の検査である。DROP の前の確かめ (unchanged) の形は、この生成器では作れない。
+//     Meta は、表定義の遷移が開いている間、移動を始めない (test/ddl-concurrent.test.ts の「generator 14」が数える)。
+// 15. 1 つの要求の間に、範囲を何度も出して戻す (AskChaos の storm)。1 つの要求の尋ねを、合わせて 10 回止め、止めるたびに範囲を出して戻す
+//     (尋ね直しの上限 REASKS は 8)。判定は、尋ね直しの上限を超えた競合が利用者に返らないこと、文の期限の SQLITE_BUSY が 5 秒より前に返らないこと、
+//     文が、期限と網の遅れの合計 (history.ts の LATE_SLACK_MS) より長く掛からないことと、履歴の検査である。
+// 16. 長く掛かった文 (RunOpts.autocommit と watchStatements)。生成器 11 の slow (受け取りに時間の掛かる移動) に autocommit の文を並べ、取引の文、
+//     COMMIT、autocommit の文を包む。判定は、文が期限と網の遅れの合計より長く掛からないこと、`not owner` と `migrating` が利用者に返らないこと、
+//     SQLITE_BUSY が 5 秒より前に返らないことと、履歴の検査である。
+describe("generators 14, 15 and 16: asks across moves away and back, and statement deadlines", () => {
+  type Gen = "14" | "15" | "16";
+  const memo = new Map<string, ReturnType<typeof runHistory>>();
+  const once = (gen: Gen, seed: number) => {
+    const key = `${gen}/${seed}`;
+    if (!memo.has(key)) {
+      const base = { seed, skewMs: 20, ops: 25, tenants: 20, shards: seed % 2 === 1 ? 1 : 3, watchStatements: true, wide: { share: 0.3, thinkMs: 60, holdMs: 0 } };
+      memo.set(key, run(
+        gen === "14" ? { ...base, ops: 40, moves: { kind: "returns", paceMs: 100, maxMoves: 60, asks: { shape: "anchor", share: 0.8 } } }
+          : gen === "15" ? { ...base, moves: { kind: "returns", paceMs: 150, maxMoves: 60, asks: { shape: "storm", share: 0.5, rounds: 10 } } }
+            : { ...base, moves: { kind: "returns", slowMoveRpcMs: 8_000, paceMs: 150, maxMoves: 16 }, autocommit: { share: 0.3 } },
+      ));
+    }
+    return memo.get(key)!;
+  };
+  const defaults: Record<Gen, number[]> = { 14: [141, 142, 143, 144], 15: [151, 152, 153, 154], 16: [161, 162, 163, 164] };
+  const tally = (gen: Gen, seed: number, r: Awaited<ReturnType<typeof runHistory>>) => {
+    if (!process.env.TALLY) return;
+    const m = r.moving;
+    console.info(
+      `TALLY generator ${gen} seed ${seed}: ${JSON.stringify(m.outcomes)} asks ${m.heldAsks} moved ${m.askMoves} receiving ${m.askedWhileReceiving} ` +
+        `max ${m.maxAsksPerRequest} exhausted ${m.reaskExhausted} reask ${m.reaskErrors.length} late ${m.late.length} longest ${m.longest} busy ${m.busy} watched ${JSON.stringify(m.watched)}`,
+    );
+  };
+  for (const gen of ["14", "15", "16"] as const) {
+    for (const seed of seedsOr(defaults[gen])) {
+      it(`generator ${gen}: no refusal caused only by moves reaches the user, and statements end by their deadline (seed ${seed})`, async () => {
+        const r = await once(gen, seed);
+        tally(gen, seed, r);
+        expect(r.violations.slice(0, 3)).toEqual([]);
+        expect(r.problems.slice(0, 5)).toEqual([]);
+        expect(r.moving.reaskErrors.slice(0, 5)).toEqual([]);
+        expect(r.moving.routeErrors.slice(0, 5)).toEqual([]);
+        expect(r.moving.earlyBusy.slice(0, 5)).toEqual([]);
+        if (gen === "14") expect(r.moving.reaskExhausted).toBe(0);
+        if (gen !== "14") expect(r.moving.late.slice(0, 5)).toEqual([]);
+      }, 180_000);
+    }
+  }
+  // 検査が何も確かめていない実行にならないこと。既定の seed で数える。
+  it("reaches the shapes: an anchor's ask answered while the range is received back, a request asked again past REASKS, and long receives", async () => {
+    const all = (gen: Gen) => Promise.all(defaults[gen].map((s) => once(gen, s)));
+    const [g14, g15, g16] = [await all("14"), await all("15"), await all("16")];
+    const sum = (rs: Awaited<ReturnType<typeof runHistory>>[], f: (m: Awaited<ReturnType<typeof runHistory>>["moving"]) => number) => rs.reduce((n, r) => n + f(r.moving), 0);
+    console.info(
+      `generator 14: held ${sum(g14, (m) => m.heldAsks)} asks of anchors, moved ${sum(g14, (m) => m.askMoves)} ranges while holding, ` +
+        `${sum(g14, (m) => m.askedWhileReceiving)} answered while the asker received the range back\n` +
+        `generator 15: held ${sum(g15, (m) => m.heldAsks)} asks, moved ${sum(g15, (m) => m.askMoves)} ranges, at most ${Math.max(...g15.map((r) => r.moving.maxAsksPerRequest))} asks of one request; ` +
+        `${sum(g15, (m) => m.busy)} statement deadlines\n` +
+        `generator 16: ${sum(g16, (m) => m.watched.autocommit ?? 0)} autocommit statements, longest statement ${Math.max(...g16.map((r) => r.moving.longest))} ms, ` +
+        `${sum(g16, (m) => m.busy)} statement deadlines`,
+    );
+    expect({
+      receiving: sum(g14, (m) => m.askedWhileReceiving) > 0,
+      pastReasks: Math.max(...g15.map((r) => r.moving.maxAsksPerRequest)) > 8,
+      autocommit: sum(g16, (m) => m.watched.autocommit ?? 0) > 0,
+      slowMoves: g16.every((r) => r.counts.moves > 0),
+    }).toEqual({ receiving: true, pastReasks: true, autocommit: true, slowMoves: true });
+  }, 600_000);
 });
 
 // 範囲の移動で時計を渡さない欠陥 (finishWithoutClock) は、この作業負荷では見つからない (2026-11-12 に seed 1 から 1000 で 0 件。

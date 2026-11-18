@@ -390,6 +390,11 @@ export class SimNet {
    * 見つけて直していない欠陥の要求を落とすのに使う (test/history.ts の MoveChaos.late)。既定では何もしない (RPC の列を変えない)。
    */
   arrive: (m: Rpc) => void = () => {};
+  /**
+   * 宛先が答えた瞬間に、要求と答えを渡す (reply の前。失敗した要求は failed に入り、ここを通らない)。答えを見て数えるだけに使う
+   * (test/history.ts の生成器 14 が、尋ね直しの上限を超えたというシャードの答えを数える)。既定では何もしない (RPC の列を変えない)。
+   */
+  answered: (m: Rpc, out: unknown) => void = () => {};
 }
 
 /** Worker の側の欠陥のスイッチの名前 (src/client/db.ts の ClientFaults)。 */
@@ -950,6 +955,7 @@ export class SimCluster implements Cluster {
             inflight.add(fail);
             call.then((v) => void (inflight.delete(fail) && resolve(v)), fail);
           });
+          this.net.answered(m, out);
           const hold = this.net.reply(m);
           if (hold) await hold;
           if (out === undefined) return undefined;

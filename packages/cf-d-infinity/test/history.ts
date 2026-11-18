@@ -4,7 +4,7 @@ import { appendFileSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { split } from "../src/autoscaler";
 import { fold, type EpochRecord } from "../src/catalog";
-import { Db, type Txn } from "../src/client/db";
+import { Db, STATEMENT_DEADLINE_MS, type Txn } from "../src/client/db";
 import { handlePipeline, type PipelineReq } from "../src/client/hrana";
 import { keyString } from "../src/keys";
 import { readEpochs } from "../src/meta";
@@ -138,6 +138,36 @@ export interface MoveChaos {
    * ほかのどれとも別の流れ (r6) から引く。この選択肢のない実行の乱数の列と RPC の列は、足す前と同じである。
    */
   relentless?: { share: number; burst: number };
+  /** 生成器 14 と 15 (AskChaos)。 */
+  asks?: AskChaos;
+}
+
+/**
+ * 生成器 14 と 15 (docs/design-refresh-across-move.md の「期限と入口の尋ね直し (2026-11-18)」の「まだない生成器」)。持ち主が前の持ち主へ
+ * 尋ねる要求 (ASK_RPCS) を止め、止めている間に、尋ねたシャードの、尋ねた範囲を含む区間を、範囲を持たないシャードへ出してから、尋ねた
+ * シャードへ戻す。止めた要求は、そのあとで届ける。乱数は、ほかのどれとも別の流れ (r7) から引く。この選択肢のない実行の乱数の列と RPC の列は、
+ * 足す前と同じである。
+ *   anchor  生成器 14。止めるのは、Worker の 2PC の COMMIT の要求が飛んでいる anchor が送った尋ねだけで、COMMIT の要求 1 つにつき 1 回である。
+ *           戻す移動は、尋ねたシャードの pull を止めたまま始め、尋ねたシャードが受け取り中になってから尋ねを届け、その COMMIT が答えるか、
+ *           holdBackMs で決まる時間が過ぎたら pull を放す。anchor は、尋ねの答えを受けた後、戻す移動のまだ届いていないグループに、自分の
+ *           同期区間の入口で当たる (未解決の問題 65 の、anchor の形)。
+ * どちらも、持ち主としての尋ねだけを止める (前の持ち主として尋ねられたシャードが、さらに前の持ち主に尋ねる要求は止めない。ownAsk)。
+ * 止めて範囲を動かしている間 (15 では、止め直す要求がある間) は、背景の移動を始めない。
+ *   storm   生成器 15。1 つの要求が尋ねるたびに (尋ね直しも、Worker が送り直した同じ読みの尋ねも)、合わせて rounds 回、同じことをする。
+ *           戻す移動は、受け取り終えるまで待ってから、尋ねを届ける。届いた答えは、入口が、受け取りの記録が替わったとして尋ね直させる
+ *           (不変条件 C)。rounds が REASKS (8) を超えると、1 つの要求の尋ね直しが上限を超える。
+ */
+export interface AskChaos {
+  shape: "anchor" | "storm";
+  /** 止める候補の尋ねごとの、止める確率 (storm では、止め直す要求を選ぶ確率)。 */
+  share: number;
+  /** storm: 1 つの要求の尋ねを止める回数。既定は 10。 */
+  rounds?: number;
+  /**
+   * anchor: 尋ねを届けてから、戻す移動の pull を放すまでの時間 (ms)。COMMIT が答えるか、300 ms とこの値までの乱数の和が過ぎたら放す。
+   * 既定は 700。
+   */
+  holdBackMs?: number;
 }
 
 /**
@@ -352,6 +382,27 @@ export interface MovingCounts {
   earlyBusy: string[];
   /** 文の期限の SQLITE_BUSY の数。 */
   busy: number;
+  /**
+   * 利用者に返った、範囲の移動だけが起こす断り (生成器 14 と 15)。戻る移動のまだ届いていないグループ (`group not arrived`) と、尋ね直しの
+   * 上限を超えた競合 (`a range kept moving away and back`) である。
+   */
+  reaskErrors: string[];
+  /** 文の期限と網の遅れの合計 (STATEMENT_DEADLINE_MS + LATE_SLACK_MS) より長く掛かった文 (生成器 16)。 */
+  late: string[];
+  /** 包んだ文の数 (種類ごと) と、掛かった時間の最大 (ms)。 */
+  watched: Record<string, number>;
+  longest: number;
+  /** 生成器 14 と 15 が止めた尋ねの数、止めている間に動かした範囲の数、1 つの要求の尋ねを止めた回数の最大。 */
+  heldAsks: number;
+  askMoves: number;
+  maxAsksPerRequest: number;
+  /** 生成器 14: 尋ねを届けたとき、尋ねたシャードが、戻す移動を受け取り中だった数。 */
+  askedWhileReceiving: number;
+  /**
+   * 尋ね直しの上限を超えたと答えたシャードの答えと失敗の数 (`kept moving away and back`。利用者に返らないものも数える)。生成器 14 は、
+   * 1 つの尋ねの間に範囲を 2 回しか動かさないので、上限 (REASKS) を超えることはない。
+   */
+  reaskExhausted: number;
 }
 
 /** 生成器 4 の数え (RunResult.across)。 */
@@ -406,7 +457,20 @@ export interface RunOpts {
    * 同じ Promise に横から付けた then で、RPC の列を変えない。
    */
   watchStatements?: boolean;
+  /**
+   * 生成器 16。接続ごとの autocommit の文を、取引と並べて流す (watchStatements で包む)。全表の読み、主キーの読み、1 シャードの書き込み
+   * (execAuto)、全表の書き込み (取引として実行する文。中の文と中の確定が、外の文の期限を分け合う) である。書くのは、履歴の検査に入らない
+   * 表 notes だけである。乱数は、ほかのどれとも別の流れ (r8) から引く。この選択肢のない実行の乱数の列と RPC の列は、足す前と同じである。
+   */
+  autocommit?: { share: number };
 }
+
+/**
+ * 生成器 16 が、文の期限 (STATEMENT_DEADLINE_MS) に足して許す網の遅れ (ms)。生成器 11 の slow の実行は、移動の手順の要求 (シャードの間の
+ * listGroups、pull、ack、finishMove と、進める側の drain) だけを遅らせ、Worker の要求と応答は、どれも 3 ms までしか遅らせない (jitter)。
+ * 期限の後の断りを返す要求は 1 つで、その往復と、シャードの中の待たない処理に、100 ms は十分である。
+ */
+export const LATE_SLACK_MS = 100;
 
 /**
  * 実行が終わらないと見なす上限。仮想の時刻で 10 分、出来事 200 万個。欠陥を入れた実行は、要求を投げ合い続けて終わらないことがある。
@@ -511,7 +575,17 @@ async function body(o: RunOpts, c: SimCluster, rnd: () => number): Promise<RunRe
   const r5 = prng(o.seed ^ 0x9b05688c);
   const r6 = prng(o.seed ^ 0x1f83d9ab);
   const across: AcrossCounts = { readOnly: 0, writing: 0, outcomes: {}, twoMoves: 0, delayedAsks: 0 };
-  const moving: MovingCounts = { held: 0, movedWhileHeld: 0, maxHeldPerStatement: 0, outcomes: {}, routeErrors: [], earlyBusy: [], busy: 0 };
+  const moving: MovingCounts = {
+    held: 0, movedWhileHeld: 0, maxHeldPerStatement: 0, outcomes: {}, routeErrors: [], earlyBusy: [], busy: 0,
+    reaskErrors: [], late: [], watched: {}, longest: 0, heldAsks: 0, askMoves: 0, maxAsksPerRequest: 0, askedWhileReceiving: 0, reaskExhausted: 0,
+  };
+  // 生成器 16 (autocommit) だけが引く乱数。ほかの流れの列を変えない。
+  const r8 = prng(o.seed ^ 0x5be0cd19);
+  if (o.autocommit) {
+    // autocommit の文が書く表。どの tenant の行もある。履歴の検査には入らない。
+    await admin.ddl("CREATE TABLE notes(tenant_id INTEGER PRIMARY KEY, n INTEGER NOT NULL)");
+    await admin.query(`INSERT INTO notes VALUES ${Array.from({ length: TENANTS }, (_v, i) => `(${i + 1}, 0)`).join(", ")}`);
+  }
   const own: OwnCounts = { txns: 0, byMode: {}, acrossMove: 0, ownRowMoved: 0, committed: 0, outcomes: {}, wrong: [], failures: [] };
   const moves = o.moves ? startMoves(o, o.moves, c, r2, r3, across, r6, moving) : null;
   const wide: WideCounts = {
@@ -554,17 +628,49 @@ async function body(o: RunOpts, c: SimCluster, rnd: () => number): Promise<RunRe
   const watched = <T>(p: Promise<T>, what: string): Promise<T> => {
     if (!o.watchStatements) return p;
     const t0 = c.runtime.now();
-    p.then(() => tally(moving.outcomes, "ok"), (e: unknown) => {
+    tally(moving.watched, what);
+    // 文の期限と網の遅れの合計より長く掛かった文 (生成器 16)。答えた文も、失敗した文も数える。
+    const took = (how: string) => {
+      const ms = c.runtime.now() - t0;
+      moving.longest = Math.max(moving.longest, ms);
+      if (ms > STATEMENT_DEADLINE_MS + LATE_SLACK_MS) moving.late.push(`${what} ${how} after ${ms} ms`);
+    };
+    p.then(() => {
+      tally(moving.outcomes, "ok");
+      took("answered");
+    }, (e: unknown) => {
       const m = e instanceof Error ? e.message : String(e);
       const ms = c.runtime.now() - t0;
       tally(moving.outcomes, head(e));
+      took(`failed (${m.slice(0, 80)})`);
       if (/not owner(?!: stale schema)|(^|: )migrating/.test(m)) moving.routeErrors.push(`${what}: ${m.slice(0, 160)}`);
+      if (/group not arrived|kept moving away and back/.test(m)) moving.reaskErrors.push(`${what}: ${m.slice(0, 160)}`);
       if (/kept moving for/.test(m)) {
         moving.busy++;
         if (ms < 5_000) moving.earlyBusy.push(`${what} after ${ms} ms: ${m.slice(0, 120)}`);
       }
     });
     return p;
+  };
+
+  /**
+   * 生成器 16 の autocommit の文を 1 つ流す (RunOpts.autocommit)。新しい接続で、全表の読み、主キーの読み、1 シャードの書き込み、全表の
+   * 書き込みのどれかを実行する。範囲の移動による断りと期限の SQLITE_BUSY は、包み (watched) が数える。やり直せる誤りは、ここでは捨てる。
+   */
+  const autoStatement = async () => {
+    const t = BigInt(1 + Math.floor(r8() * TENANTS));
+    const k = r8();
+    const [sql, params] = k < 0.3 ? ["SELECT count(*) c, coalesce(sum(n), 0) s FROM users WHERE n > ?", [0n]]
+      : k < 0.5 ? ["SELECT n FROM users WHERE tenant_id = ? AND id = ?", [t, BigInt(1 + Math.floor(r8() * IDS))]]
+        : k < 0.8 ? ["UPDATE notes SET n = n + 1 WHERE tenant_id = ?", [t]]
+          : ["UPDATE notes SET n = n + 1 WHERE n >= ?", [0n]];
+    try {
+      await watched(c.client().query(sql as string, params as bigint[]), "autocommit");
+    } catch (e) {
+      const m = e instanceof Error ? e.message : String(e);
+      if (/^(conflict|read too old|not owner|migrating)/.test(m) || /fenced|rpc dropped/.test(m)) return;
+      failures.push(`an autocommit statement failed: ${m.slice(0, 200)}`);
+    }
   };
   /** 取引の文と文の間の待ち (innerThinkMs)。選択肢がなければ待たない (await も挟まない)。 */
   const innerThink = o.innerThinkMs ? () => c.sleep(r3() * o.innerThinkMs!) : null;
@@ -931,6 +1037,11 @@ async function body(o: RunOpts, c: SimCluster, rnd: () => number): Promise<RunRe
         await ownTxn();
         continue;
       }
+      // 生成器 16 の autocommit の文。この選択肢のない実行は r8 を引かない。
+      if (o.autocommit && r8() < o.autocommit.share) {
+        await autoStatement();
+        continue;
+      }
       try {
         // 取引ごとに別セッションにする。因果トークンが時計のずれを隠さないようにするためである。
         // 生成器 2 の実行は、集める予算を小さくした接続を使う。
@@ -1228,11 +1339,14 @@ function startMoves(o: RunOpts, m: MoveChaos, c: SimCluster, r2: () => number, r
   };
   c.net.reply = (x) => {
     pulls.delete(x);
+    if (m.asks) askReply(x);
     const asked = slowAsk(x);
     if (asked || !late) return asked;
     return late.reply(x);
   };
   c.net.gate = (x) => {
+    const chaos = m.asks ? askGate(x) : undefined;
+    if (chaos) return chaos;
     const asked = slowAsk(x);
     if (asked) return asked;
     const kept = keepMoving(x);
@@ -1253,6 +1367,13 @@ function startMoves(o: RunOpts, m: MoveChaos, c: SimCluster, r2: () => number, r
     return undefined;
   };
   if (late) c.net.arrive = (x) => late.arrive(x);
+  // 尋ね直しの上限を超えたというシャードの答え (確定、確かめ、prepare の ok: false の理由)。失敗した要求の分は、finish で数える。
+  if (m.asks) {
+    c.net.answered = (_x, out) => {
+      const reason = (out as { reason?: unknown } | null)?.reason;
+      if (typeof reason === "string" && /kept moving away and back/.test(reason)) moving.reaskExhausted++;
+    };
+  }
 
   /** 区間 range を from から to へ動かす。止まる進め方なら、ときどき startMove だけで離れる。 */
   const drive = async (from: string, to: string, range: Interval): Promise<void> => {
@@ -1393,11 +1514,184 @@ function startMoves(o: RunOpts, m: MoveChaos, c: SimCluster, r2: () => number, r
       }
     })();
   };
+
+  // ---- 生成器 14 と 15 (MoveChaos.asks) ----
+  // 作業負荷とも、ほかの移動の乱択とも別の流れ。選択肢がなければ引かない。
+  const r7 = prng(o.seed ^ 0x6c44198c);
+  /** Worker の 2PC の COMMIT の要求で、まだ応答も失敗も返っていないもの (生成器 14 の anchor を見分ける)。尋ねを止め終えたものも覚える。 */
+  const commits = new Set<Rpc>();
+  const askedCommits = new Set<Rpc>();
+  /** いま、尋ねを止めて範囲を動かしているか。1 つずつにする。keepBusy は、戻す移動が終わるまで askBusy を外さない印である (生成器 14)。 */
+  let askBusy = false;
+  let keepBusy = false;
+  /** 戻す移動の間、止めている pull の送り手 (生成器 14)。 */
+  let pullHold: { from: string; gate: Promise<void>; held: number } | null = null;
+  /** 生成器 15 の、尋ねを止め直す要求の名前と、残りの回数と、最後に止めた時刻。止めた回数も持つ。 */
+  let storm: { sig: string; left: number; at: number; held: number } | null = null;
+  /**
+   * 尋ねの要求の名前 (生成器 15)。尋ねたシャード、尋ねの種類、尋ねた範囲の表と種類と shard key、窓の下限か読みの時刻である。宛先と記録
+   * (epoch と上端) と、全表の範囲の claim は入れない (claim は、受け取りの記録の区間で切ってあるので、範囲が戻るたびに変わる)。
+   */
+  const askSig = (x: Rpc): string => {
+    const req = x.req as { T?: number; items: { span: { table: string; kind: string; sk?: string }; lo?: number }[] };
+    return JSON.stringify([x.from, x.method, req.items.map((i) => [i.span.table, i.span.kind, i.span.sk ?? null, i.lo ?? null]), req.T ?? null]);
+  };
+  /** epoch since より後に、その移動が始まったか (started は、同じ区間と宛先の前の移動にも当たる)。 */
+  const startedAfter = (since: number, p: { from: string; to: string; range: Interval }) =>
+    readEpochs(c.metaBackend).some((x) => x.epoch > since && x.rec.kind === "move-start" && x.rec.from === p.from && x.rec.to === p.to && x.rec.start === p.range.start && x.rec.end === p.range.end);
+  /** 尋ねた最初の範囲の token (全表の範囲は claim の始まり、ほかはグループの slot)。 */
+  const askedToken = (x: Rpc): number | null => {
+    const span = (x.req as { items: { span: { kind: string; sk?: string; claim?: Interval[] } }[] }).items[0]?.span;
+    return span?.claim?.[0]?.start ?? (span?.sk !== undefined ? slotOf(span.sk) : null);
+  };
+  /**
+   * 尋ねが、尋ねたシャードの、持ち主としての尋ねか。前の持ち主として尋ねられたシャードも、さらに前の持ち主に尋ねる (history と historyRead の
+   * 続き)。その尋ねも、同じ送り手と範囲と時刻を運ぶ。持ち主としての尋ねは、Meta の範囲表で、尋ねたシャードがその範囲を持ち、尋ねの epoch が、
+   * 尋ねたシャードのその範囲のいちばん新しい受け取りの記録のものである。シャードと Meta の SQLite を直に読む (RPC の列を変えない)。
+   */
+  const ownAsk = (x: Rpc): boolean => {
+    const at = askedToken(x);
+    if (at === null) return false;
+    const routing = c.routingAt(readEpochs(c.metaBackend).at(-1)?.epoch ?? 0);
+    if (routing.ranges.find((r) => r.start <= at && at < r.end)?.shard !== x.from) return false;
+    const db = c.backends.get(x.from)?.db;
+    const newest = db?.prepare(`SELECT max(epoch) AS e FROM __incoming WHERE lo <= ? AND ? < hi`).get(at, at) as { e: number | null } | undefined;
+    return newest?.e === (x.req as { epoch: number }).epoch;
+  };
+  /** 尋ねたシャード from の、尋ねた最初の範囲を含む区間 (いまの範囲表の、from の区間)。なければ null。 */
+  const askedRegion = async (x: Rpc): Promise<Interval | null> => {
+    const at = askedToken(x);
+    if (at === null) return null;
+    const { routing } = await c.catalog();
+    return regionsOf(routing, x.from).find((r) => r.start <= at && at < r.end) ?? null;
+  };
+  /** 範囲を持たず、移動に関わらないシャード (なければ、まだ使っていない名前)。区間を出す先である。 */
+  const emptyShard = async (): Promise<string | null> => {
+    const { routing } = await c.catalog();
+    const open = await c.moves();
+    const busy = new Set(open.flatMap((x) => [x.from, x.to]));
+    const holding = shardsOf(routing);
+    const empty = [...c.backends.keys()].filter((id) => !holding.includes(id) && !busy.has(id)).sort();
+    if (empty.length > 0) return empty[Math.floor(r7() * empty.length)]!;
+    return next < MAX_SHARDS ? `s${next++}` : null;
+  };
+  /**
+   * 区間を from から to へ動かし、受け取り終えるまで待つ。移動が始まったかを返す。ほかの移動と重なって始まらなければ、少し待って、
+   * 合わせて 20 回まで試す。
+   */
+  const moveWhole = async (from: string, to: string, range: Interval): Promise<boolean> => {
+    const since = readEpochs(c.metaBackend).at(-1)?.epoch ?? -1;
+    for (let i = 0; i < 20 && !startedAfter(since, { from, to, range }); i++) {
+      const e = await split(c, from, to, { range }).then(() => null, (err: unknown) => err);
+      if (e === null || !/^split busy:|schema busy:|already handing|still receiving|unfinished move|fenced|dropped|restarted/.test(e instanceof Error ? e.message : String(e))) break;
+      await c.sleep(10 + r7() * 20);
+    }
+    if (!startedAfter(since, { from, to, range })) return false;
+    counts.moves++;
+    if (formerly.some((f) => f.shard === to && overlaps(f.range, range))) counts.returns++;
+    formerly.push({ shard: from, range });
+    moving.askMoves++;
+    return true;
+  };
+  /** 尋ねの要求か応答の、Worker の COMMIT の見張り (生成器 14)。応答が返った COMMIT を外す。 */
+  function askReply(x: Rpc): void {
+    commits.delete(x);
+    askedCommits.delete(x);
+  }
+  /**
+   * 生成器 14 と 15 の網の口。止めるなら、届けてよくなったときに解ける Promise を返す。止めないなら undefined を返す (乱数も引かない)。
+   * 戻す移動の pull を止めている間は、その送り手の pull を止める。
+   */
+  function askGate(x: Rpc): Promise<void> | undefined {
+    const ac = m.asks!;
+    if (x.from === "client" && x.method === "commit") {
+      for (const y of commits) if (c.net.failed.some((f) => f.m === y)) commits.delete(y);
+      commits.add(x);
+      return undefined;
+    }
+    if (pullHold && x.method === "pull" && x.from === pullHold.from) {
+      pullHold.held++;
+      return pullHold.gate;
+    }
+    if (!ASK_RPCS.has(x.method) || x.from === "client" || askBusy || counts.moves + 2 > (m.maxMoves ?? MAX_MOVES) || !ownAsk(x)) return undefined;
+    if (ac.shape === "anchor") {
+      const commit = [...commits].find((y) => y.to === x.from && !askedCommits.has(y));
+      if (!commit || r7() >= ac.share) return undefined;
+      askedCommits.add(commit);
+      askBusy = true;
+      keepBusy = false;
+      return awayAndBack(x, commit).finally(() => {
+        // 戻す移動を始めたなら、それが終わったときに外す (awayAndBack)。
+        if (!keepBusy) askBusy = false;
+      });
+    }
+    const sig = askSig(x);
+    if (storm && (storm.left <= 0 || c.runtime.now() - storm.at > 3_000)) storm = null;
+    if (storm && storm.sig !== sig) return undefined;
+    if (!storm) {
+      if (r7() >= ac.share) return undefined;
+      storm = { sig, left: ac.rounds ?? 10, at: c.runtime.now(), held: 0 };
+    }
+    const s = storm;
+    s.left--;
+    s.held++;
+    moving.maxAsksPerRequest = Math.max(moving.maxAsksPerRequest, s.held);
+    askBusy = true;
+    return awayAndBack(x, null).finally(() => {
+      askBusy = false;
+      s.at = c.runtime.now();
+    });
+  }
+  /**
+   * 尋ねの要求 x を止めている間に、尋ねたシャード A の、尋ねた範囲を含む区間を、範囲を持たないシャード Z へ出して、A へ戻す。
+   * commit があれば (生成器 14。A が anchor の、Worker の COMMIT の要求)、戻す移動は A の pull を止めたまま始め、A が受け取り中になったら解く
+   * (尋ねを届ける)。pull は、その COMMIT が答えるか、holdBackMs から 300 ms と乱数で決めた時間が過ぎたら放す。なければ (生成器 15)、戻す移動を
+   * 受け取り終えてから解く。
+   */
+  async function awayAndBack(x: Rpc, commit: Rpc | null): Promise<void> {
+    moving.heldAsks++;
+    const A = x.from;
+    const range = await askedRegion(x);
+    const Z = range ? await emptyShard() : null;
+    if (!range || !Z || !(await moveWhole(A, Z, range))) return;
+    if (!commit) {
+      await moveWhole(Z, A, range);
+      return;
+    }
+    let open!: () => void;
+    const hold = { from: A, gate: new Promise<void>((r) => (open = r)), held: 0 };
+    pullHold = hold;
+    const since = readEpochs(c.metaBackend).at(-1)?.epoch ?? -1;
+    const back = split(c, Z, A, { range }).catch(() => undefined);
+    for (let i = 0; i < 400 && hold.held === 0; i++) await c.sleep(5);
+    if (hold.held > 0) moving.askedWhileReceiving++;
+    const cap = 300 + r7() * (m.asks!.holdBackMs ?? 700);
+    // 尋ねを届けてから pull を放す。届けるのは、この関数が返ったとき (網の口の Promise が解けたとき) である。戻す移動が終わるまで、
+    // 次の尋ねは止めない (askBusy は、呼び出し側ではなく、ここで外す)。
+    keepBusy = true;
+    void (async () => {
+      const from = c.runtime.now();
+      while (commits.has(commit) && c.runtime.now() - from < cap) await c.sleep(5);
+      if (pullHold === hold) pullHold = null;
+      open();
+      await back;
+      if (startedAfter(since, { from: Z, to: A, range })) {
+        counts.moves++;
+        counts.returns++;
+        formerly.push({ shard: Z, range });
+        moving.askMoves++;
+      }
+      askBusy = false;
+    })();
+  }
   let stop = false;
   const mover = (async () => {
     while (!stop && counts.moves < (m.maxMoves ?? MAX_MOVES)) {
       // 取引の間に待ちを置く実行では、移動も同じ速さに散らす。散らさないと、移動は作業負荷の最初の 1 秒ほどで上限に届く。
       await c.sleep(20 + r2() * (m.paceMs ?? (o.thinkMs ? 2 * o.thinkMs : 60)));
+      // 生成器 14 と 15 が尋ねを止めて範囲を動かしている間 (15 では、止め直す要求があれば、その間ずっと) は、ほかの移動を始めない。
+      // 始めると、止めた尋ねの範囲が別のシャードへ動き、要求が送り直されて、止め直す要求でなくなる。
+      if (m.asks && (askBusy || storm !== null)) continue;
       // Autoscaler の次の判断は、開いたままの移動を再開する (movesToResume)。子が移動を知っていれば、子が自分で進めているので、
       // ときどきだけ再開する。
       for (const x of await c.moves()) if (r2() < 0.2) await drive(x.from, x.to, x);
@@ -1444,6 +1738,7 @@ function startMoves(o: RunOpts, m: MoveChaos, c: SimCluster, r2: () => number, r
     counts.byChild = log.filter((x) => x.rec.kind === "move-start" && ended.has(x.epoch) && !drained.has(x.epoch)).length;
     // 移動だけが起こす断り (MoveChaos.notArrivedMax)。Worker は競合をやり直すので、文の失敗ではなく、網の失敗の記録で数える。
     counts.notArrived = c.net.failed.filter((f) => /group not arrived/.test(f.message)).length;
+    if (m.asks) moving.reaskExhausted += c.net.failed.filter((f) => /kept moving away and back/.test(f.message)).length;
     if (counts.notArrived > (m.notArrivedMax ?? 0)) {
       problems.push(`${counts.notArrived} requests were refused with "group not arrived" (at most ${m.notArrivedMax ?? 0} expected)`);
     }
