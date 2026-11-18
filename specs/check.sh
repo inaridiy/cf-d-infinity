@@ -1176,6 +1176,52 @@ for m in m23p_enter_green_read m23p_enter_today_read; do tests $fe $m; done
 for m in m23p_wait_impl m23p_lock_worker_cut; do tests $fw $m; done
 tests   $fc m23p_id_today
 
+echo "== M23q resend id (確定の再送と 2PC の ID の形。未解決の問題 66。実装より先に書いたモデル)"
+f=m23q_resend_id.qnt
+# 案 A: ID は「取引の ID # 続きの指紋 # 試みの回数」、anchor は取引に 1 つの home、home は移動の中止の記録にやり直せる断りを答える
+green   $f m23q_green_seq seqGreen                      # 答えの後の送り直し。M23p の noWrongBusy まで、確定した続きに失敗を答えない
+green   $f m23q_green resendGreen                       # 元の COMMIT より後の刻みの、並んで走る送り直し。送り直しの答えは結果と合う
+live    $f m23q_green waitEnds                          # 活性: home での待ち (同じ鍵の実行は 1 つずつ) は終わり、どの実行も答える
+green   $f m23q_green_cont2 contGreenPar                # 中身の違う続き (M17 の場面) と送り直し。失敗を答えた続きは、後でも確定しない
+red     $f m23q_green noWrongBusy                       # 残る限り (M23p の形): 元の COMMIT が期限に SQLITE_BUSY を答える時、送り直しはまだ走っている
+red     $f m23q_green busyStands                        # 同上、結果で見る形: その送り直しが、後で確定する (元の COMMIT の答え)
+red     $f m23q_green_same_tick busyStandsResend        # 同じ刻みに始めた送り直しは、自分の SQLITE_BUSY の後に、元の COMMIT が確定し得る
+green   $f m23q_green_same_tick busyNotAfterCommit      # 同じ刻みでも、確定の後に SQLITE_BUSY を答えることはない
+red     $f m23q_red_anchor_moves noWrongRefusal         # anchor をいまのとおり参加者から選ぶ: 送り直しの anchor に記録がなく、確定した版と競合する
+red     $f m23q_red_no_rec noWrongRefusal               # REC_MOVED がない: 送り直しの試み 0 に、home が記録した移動の中止を答える
+red     $f m23q_red_rec_deadline busyNotAfterCommit     # 記録をたどる 1 歩ごとに期限を見る: 後の試みが確定した後に、SQLITE_BUSY を答える
+red     $f m23q_red_fp_routing noWrongRefusal           # ID が範囲表に依る中身を含む: 範囲表の違う送り直しの鍵に記録がない
+red     $f m23q_red_unique_cont2 refusalFinal           # 印が実行ごとに違う: 競合で失敗した続きを、答えの後の送り直しが確定させる
+red     $f m23q_today_seq noWrongRefusal                # いまの形 (m23p_id_today_seq の、時刻のある形)
+red     $f m23q_today_cont2_seq refusalFinal            # いまの形: 範囲表の違う送り直しは、失敗を答えた続きを確定させ得る
+witness $f m23q_green_seq witnessResendStepped          # 送り直しが、home の記録で移動の中止を越えて、確定と答える
+# 案 B (比べた案): ID は「取引の ID # 続きの指紋 # 実行ごとの印と回数」、参加者が続きの別の試みを見分け、wait-die で待つ
+green   $f m23q_parts resendGreen
+live    $f m23q_parts waitEnds                          # 活性: wait-die の待ちは終わる
+live_red $f m23q_parts_red_wait waitEnds                # 「決まるまで待つ」(M23p の形): 2 つの実行の試みが、互いの参加者で待ち合う
+red     $f m23q_parts_cont2_seq refusalFinal            # 案 B に残る穴: 失敗した続きの痕がどこにもなく、答えの後の送り直しが確定させる
+if [ "${HEAVY:-0}" = "1" ]; then                        # 写しの確かめ、案 B の赤、witness (1 本 10 秒ほど。合わせて 3 分ほど)
+  green   $f m23q_calib_alone idGreenSeq                # 写しの確かめ: m23p_id_alone と同じ 81 状態
+  green   $f m23q_calib_today idSafe                    # 同じく m23p_id_today の 2,530 状態
+  green   $f m23q_calib_cont idGreen                    # 同じく m23p_id_green_cont の 1,582 状態
+  green   $f m23q_calib_cont_seq idGreenSeq             # 同じく m23p_id_green_cont_seq の 292 状態
+  green   $f m23q_green_cont2_seq contGreen
+  red     $f m23q_red_unique noWrongRefusal             # 印が実行ごとに違う: 送り直しが記録に当たらず、確定した版と競合する
+  green   $f m23q_parts_seq seqGreen
+  red     $f m23q_parts_red_sib_conflict noWrongRefusal # 決まっていない別の試みを競合として断る
+  red     $f m23q_parts_red_sib_txn noLostAck           # 取引の ID だけで見分ける: 続き 2 が、続き 1 の版を自分のものとして確定と答える
+  red     $f m23q_parts_red_no_ownc noWrongRefusal
+  red     $f m23q_parts_red_fp_routing noWrongRefusal   # 続きの指紋がない (いまの指紋)
+  red     $f m23q_parts_red_own_count noWrongRefusal    # 印を回数だけにして、REC_MOVED がない
+  green   $f m23q_parts_count resendGreen               # M23p の提案 (OWNC と REC_MOVED) を、続きの指紋と回数の ID で
+  red     $f m23q_parts_count_cont2_seq refusalFinal    # 同上でも、範囲表の違う送り直しは、失敗した続きを確定させ得る
+  witness $f m23q_green_seq witnessResendCommitted
+  witness $f m23q_green_cont2_seq witnessOneContinuation
+  witness $f m23q_green witnessBusyThenResendCommits
+  witness $f m23q_parts witnessSiblingWait              # 送り直しの試みが、元の決まっていない試みに当たって断り、その決着を待って確定と答える
+fi
+for m in m23q_green_seq m23q_today_seq; do tests $f $m; done
+
 echo "== M23i guard across move (取引が読んだ表を DROP する前の確かめを、範囲の移動をまたいで通す。実装より先に書いたモデル)"
 f=m23i_guard_across_move.qnt
 green   $f m23i_green m23iSafe                          # 確かめをいまの持ち主へ送り、持ち主が前の持ち主に尋ね、自分の記録を読んだ時刻から確かめる
