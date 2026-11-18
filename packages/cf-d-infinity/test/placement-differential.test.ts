@@ -46,31 +46,45 @@ describe(`transactions interleaved with other connections' writes give the same 
 
 // ---- 生成器 8 (docs/design-refresh-across-move.md の「乱択の検査に足す生成器」。test/lock-across-split.ts) ----
 //
-// 悲観の取引が行 X のロックを取り (X を書くか、まだない X を入れる)、X の範囲を分割し、取引は別の行で働き続ける。別の接続が、取引の間と、
-// 取引が終わった後に X を書く。分割しない置き場所と比べるのは、待たされたかどうかと、取引の文と COMMIT の結果と、最後の表である。pull の
-// 応答を止めて、その間に延長 (取引の文) と ROLLBACK を入れる実行、親を再起動する実行、取引が 3 秒放っておかれる実行、取引が最初の lease より
-// 長く働く実行を含める。
-// 分割の置き場所の違いのうち、伏せるのは、Worker が、動いた行ロックか溜めた書き込みのために取引の文と COMMIT を断った実行の、取引の
-// 手順と最後の表の違いだけである (lock-across-split.ts の WORKER_REFUSAL。書き込みの分け直し M23k と、行ロックを取って読んだ範囲の分け直し
-// が src/client/ に入るまで)。最後の試験が、その断りがまだ起きることを確かめる。OPEN=1 では伏せない。別の接続の書き込み (W と W2) の違い、
-// 置き場所に依らずに確かめること (更新の消失、取引の後に残るロック、最後の表と結果の食い違い) は、伏せない。
-describe(`a transaction that holds a row lock across a split of the row's range, with another connection's writes (generator 8${OPEN ? "" : "; the transaction's own steps that the Worker refuses after the split are counted, not reported"})`, () => {
+// 悲観の取引が行 X (と X2) のロックを取り (書くか、まだない行を入れるか、BEGIN IMMEDIATE で読む)、X の範囲を動かし (分割のほか、鎖、範囲が
+// 戻る形、一部だけが戻る形)、取引は別の行で働き続ける。別の接続が、取引の間と、取引が終わった後に X を書く。分割しない置き場所と比べるのは、
+// 待たされたかどうかと、取引の文と COMMIT の結果と、最後の表である。pull の応答を止めて、その間に延長 (取引の文)、ROLLBACK、lease の切れた
+// 後の延長、親の再起動、範囲表の取り替えを入れる実行、取引が放っておかれる実行、取引が最初の lease より長く働く実行、lease の切れた後の書き込みを
+// 分割の前に入れる実行を含める。
+// 伏せるのは 2 つの既知の欠陥である。1 つは、Worker が、動いた行ロックか溜めた書き込みのために取引の文と COMMIT を断った実行の、取引の手順と
+// 最後の表の違い (lock-across-split.ts の WORKER_REFUSAL。書き込みの分け直し M23k と、行ロックを取って読んだ範囲の分け直し M23o が src/client/ に
+// 入るまで)。もう 1 つは、2PC の prepare がロック読みのロックを確定の前に放し、取引の COMMIT が断られた実行の、COMMIT と最後の表の違い
+// (RELEASED_AT_PREPARE。test/open/locked-read-released-at-prepare.test.ts。分割には依らない)。最後の試験が、どちらもまだ起きることを確かめる。
+// OPEN=1 では伏せない。別の接続の書き込み (W と W2) の違い、置き場所に依らずに確かめること (更新の消失、ロックを取って読んだ行の書き込みの後の
+// 確定、取引の後に残るロック、最後の表と結果の食い違い、終わらない転送、戻ってきたロックの転送) は、伏せない。
+describe(`a transaction that holds a row lock across a split of the row's range, with another connection's writes (generator 8${OPEN ? "" : "; the transaction's own steps that the Worker refuses after the split, and the COMMITs that a 2PC prepare loses to a waiting writer, are counted, not reported"})`, () => {
+  // 台本の形は 12 あり、seed を 12 で割った余りで決まる (lock-across-split.ts の LOCK_SHAPES)。既定の seed は、どの形も 2 回流す。
   const LOCK_DEFAULTS = Array.from({ length: 24 }, (_v, i) => i + 1);
-  const lockTally = { runs: 0, masked: 0, shapes: {} as Record<string, number> };
+  const lockTally = { runs: 0, masked: 0, maskedRuns: 0, released: 0, releasedRuns: 0, refusals: { wrote: 0, "read under a lock": 0 }, shapes: {} as Record<string, number> };
   for (const seed of seedsOr(LOCK_DEFAULTS)) {
     it(`seed ${seed}`, { timeout: 120_000 }, async () => {
       const r = await checkLockSeed(seed, { mask: !OPEN });
       lockTally.runs++;
       lockTally.masked += r.masked;
+      if (r.masked > 0) lockTally.maskedRuns++;
+      lockTally.released += r.releasedAtPrepare;
+      if (r.releasedAtPrepare > 0) lockTally.releasedRuns++;
+      lockTally.refusals.wrote += r.refusals.wrote;
+      lockTally.refusals["read under a lock"] += r.refusals["read under a lock"];
       const s = makeLockScript(seed);
-      const shape = `${s.shape} ${s.lock}${r.masked > 0 ? " (the Worker refused the transaction after the split)" : ""}`;
+      const shape = `${s.shape} ${s.lock}${r.masked > 0 ? " (the Worker refused the transaction after the split)" : ""}${r.releasedAtPrepare > 0 ? " (a 2PC prepare released a locked read)" : ""}`;
       lockTally.shapes[shape] = (lockTally.shapes[shape] ?? 0) + 1;
-      expect(r.divergences.slice(0, 6)).toEqual([]);
+      // 名前を付ける (付けないと、vitest は同じ文面の失敗をまとめ、最初の seed の違いだけを見せる)。
+      expect(r.divergences.slice(0, 6), `seed ${seed}`).toEqual([]);
     });
   }
-  it("still meets the known open defect it excludes (the Worker refuses a transaction whose locked or written rows moved)", () => {
-    if (lockTally.runs > 0) console.info(`generator 8: ${lockTally.runs} runs, ${lockTally.masked} differences of the transaction's own steps masked: ${JSON.stringify(lockTally.shapes)}`);
+  it("still meets the known open defects it excludes (the Worker refuses a transaction whose locked or written rows moved; a 2PC prepare releases a locked read)", () => {
+    if (lockTally.runs > 0) {
+      console.info(`generator 8: ${lockTally.runs} runs, ${lockTally.masked} differences of the transaction's own steps masked in ${lockTally.maskedRuns} runs (the Worker's refusal); refused steps of the transaction in the split placement: ${JSON.stringify(lockTally.refusals)}; ${lockTally.released} differences masked in ${lockTally.releasedRuns} runs (a 2PC prepare released a locked read); ${JSON.stringify(lockTally.shapes)}`);
+    }
     if (OPEN || lockTally.runs < LOCK_DEFAULTS.length) return;
-    expect(lockTally.masked).toBeGreaterThan(0);
+    expect(lockTally.masked, "WORKER_REFUSAL").toBeGreaterThan(0);
+    // 基準経路だけの実行 (REFERENCE) の既定の seed では、2PC の prepare がロック読みのロックを放す順にならない (seed 1 から 96 で 0)。
+    if (!process.env.REFERENCE) expect(lockTally.released, "RELEASED_AT_PREPARE").toBeGreaterThan(0);
   });
 });
