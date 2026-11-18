@@ -25,6 +25,8 @@ function wireSample(): string {
     // 悲観の取引の要求は、取引の lease (版と残り) を運ぶ (版 10 から。docs/design-lock-lease.md)。ロックを取る要求は lock の中に、取引が
     // 行ロックを持つ表 (holds) と一緒に運ぶ。
     lease: { txn: "t-1", epoch: 2, ms: 6500 }, lock: { txn: "t-1", start: 1000, lease: { epoch: 2, ms: 6500 }, holds: ["u"] },
+    // 文の要求は、文の期限までの残りを運ぶ (版 20 から。M23p の CUT = 2)。
+    left: 4200,
   } satisfies Partial<ExecReq>;
   const renew: Parameters<ShardApi["renew"]>[0] = { txn: "t-1", lease: { epoch: 3, ms: 7500 } };
   // 行ロックを移動で運んだシャードは、延長と unlock を、運んだ先へ、運んだ移動の epoch を付けて転送する (版 14 から。不変条件 F)。
@@ -32,7 +34,8 @@ function wireSample(): string {
   const forwarded: [Parameters<ShardApi["renew"]>[0], Parameters<ShardApi["unlock"]>[0]] = [{ ...renew, via: { epoch: 11, live: true } }, { txn: "t-1", via: { epoch: 11 } }];
   // 読みの時刻を進める確かめも、読んだ表の epoch を運ぶ (版 10 から)。確かめは、宛先を決めた範囲表の epoch も運ぶ (版 12 から。
   // docs/design-refresh-across-move.md の不変条件 D)。
-  const refresh: Parameters<ShardApi["refresh"]>[0] = { txn: "t-1", spans: [{ kind: "table", table: "t" }], from: 5, to: 9, deps: [{ name: "t", epoch: 4 }], epoch: 7 };
+  // 確かめも、文の期限までの残りを運ぶ (版 20 から)。
+  const refresh: Parameters<ShardApi["refresh"]>[0] = { txn: "t-1", spans: [{ kind: "table", table: "t" }], from: 5, to: 9, deps: [{ name: "t", epoch: 4 }], epoch: 7, left: 4200 };
   // 範囲を受け取ったシャードが、渡した側に、確かめの窓のうち受け持ち始める前の部分を尋ねる (版 12 から)。
   const history: Parameters<ShardApi["history"]>[0] = {
     from: "s1", epoch: 11, items: [{ span: { kind: "table", table: "t", claim: [{ start: 0, end: SUBSLOTS }] }, lo: 5, up: 8 }], deps: [{ name: "t", epoch: 4 }],
@@ -49,10 +52,11 @@ function wireSample(): string {
   // 確定の要求は、悲観の取引の行ロックの持ち主 (lock) と、同じ取引の中止と決まった前の試みの 2PC の ID (aborted) を運ぶ (版 18 から。
   // docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の 4、M24d)。
   const lock = { txn: "t-1", start: 1000, lease: { epoch: 2, ms: 6500 }, holds: ["t"] };
+  // 確定の要求は、COMMIT の期限までの残りを運ぶ (版 20 から)。anchor は、参加者への prepare に、自分の残りを運ぶ。
   const commit: [Parameters<ShardApi["commit"]>[0], Parameters<ShardApi["prepare"]>[0], Parameters<ShardApi["commitLocal"]>[0]] = [
-    { txn: "t-1#ab", T: 5, participants: [{ shard: "s0", writes: [change], spans: [], deps: [{ name: "t", epoch: 4, write: true }] }], epoch: 7, lease: lock.lease, lock, aborted: ["t-1#aa"] },
-    { txn: "t-1#ab", T: 5, writes: [change], spans: [], anchor: "s1", deps: [{ name: "t", epoch: 4, write: true }], epoch: 7, lease: lock.lease, lock, aborted: ["t-1#aa"] },
-    { txn: "t-1", T: 5, writes: [change], spans: [], deps: [{ name: "t", epoch: 4, write: true }], epoch: 7, lock, aborted: ["t-1#aa"] },
+    { txn: "t-1#ab", T: 5, participants: [{ shard: "s0", writes: [change], spans: [], deps: [{ name: "t", epoch: 4, write: true }] }], epoch: 7, lease: lock.lease, lock, aborted: ["t-1#aa"], left: 4200 },
+    { txn: "t-1#ab", T: 5, writes: [change], spans: [], anchor: "s1", deps: [{ name: "t", epoch: 4, write: true }], epoch: 7, lease: lock.lease, lock, aborted: ["t-1#aa"], left: 4100 },
+    { txn: "t-1", T: 5, writes: [change], spans: [], deps: [{ name: "t", epoch: 4, write: true }], epoch: 7, lock, aborted: ["t-1#aa"], left: 4200 },
   ];
   return [
     JSON.stringify(values, (_k, x) => (x instanceof Uint8Array ? { u8: [...x] } : typeof x === "bigint" ? { int: String(x) } : typeof x === "number" && !Number.isFinite(x) ? String(x) : x)),
@@ -119,6 +123,8 @@ const WIRE: Record<number, string> = {
   // 版 15 と 16 は、同じ日にほかの切れが使う (合わせるときに数え直す)。
   17: "731f8da5f1a89203",
   18: "814ecd534b36bec1",
+  // 版 19 は、同じ日にほかの切れが使う (合わせるときに数え直す)。
+  20: "79a65973539f02a7",
 };
 
 describe("protocol version", () => {

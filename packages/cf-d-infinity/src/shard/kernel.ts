@@ -344,8 +344,34 @@ class Reask extends Error {
     super("the range moved between asking its former owner and entering");
   }
 }
-/** 1 つの要求が、尋ね直す回数の上限。尋ね直すのは、尋ねた範囲が、答えを待つ間に動いて戻ったときだけなので、移動の数で抑えられる。 */
+/**
+ * 1 つの要求が、尋ね直す回数の上限。尋ね直すのは、尋ねた範囲が、答えを待つ間に動いて戻ったときと、入口が、戻る移動のまだ届いていない
+ * グループに当たったときだけである。呼び出し側は、グループの到着の待ちからやり直すので、どちらも移動の数で抑えられる (M23p の
+ * m23p_reask_three_moves)。上限は、実装の誤りへの守りで、超えたら移動の断り (Migrating) で答える (M23p の OVER = 1)。文の期限 (StatementLeft)
+ * も、尋ね直しを終わらせる (m23p_reask_shard)。
+ */
 const REASKS = 8;
+
+/**
+ * 受け取り中の範囲の、まだ届いていないグループ (notOwned)。競合である。同期区間の入口 (enter) は、これを尋ね直し (Reask) にする
+ * (M23p の ENTER_NA = 1。未解決の問題 65)。書き込みの守り (claimed) と、溜めた書き込みの確かめ (assertOverlayOwned) では、競合のままである。
+ */
+class NotArrived extends ConflictError {
+  constructor(sk: string) {
+    super(`group not arrived: ${sk}`);
+  }
+}
+
+/**
+ * 要求の期限 (StatementLeft) が来たので、範囲の移動の待ちを終えた (M23p の CUT = 2)。移動の断りで、Worker は期限の後の断りを SQLITE_BUSY に
+ * する。殻 (core.ts) が、期限を付けた待ちを終えるときに、この誤りで待ちを失敗させる。尋ねの失敗 (前の持ち主が断った) とは区別する。
+ * 前の持ち主の断りは確定の検証の失敗で、取引の行ロックを放す (prepareSync の final) が、これは、やり直す断りである。
+ */
+export class Overdue extends Migrating {
+  constructor(what: string) {
+    super(`the statement's deadline passed while ${what}`);
+  }
+}
 /**
  * 1 つの読みか確かめが、受け取り中の範囲を受け取り終えるのを待つ回数の上限 (M23h の WAIT)。待つのは、全表の範囲の claim が受け取り中の
  * 範囲に掛かるときだけである。受け取りは、子が自分で進めて終える (move の手続き) ので、待ちは終わる。待つたびに、別の移動が始まって
@@ -540,6 +566,8 @@ export interface ArriveFrame {
   groups: string[];
   /** グループごとの、最後に引き取りを頼んだときの受け取り中の移動の epoch と、その移動で頼んだ回数。 */
   asked?: Map<string, { epoch: number; times: number }>;
+  /** 呼び出した要求の期限 (StatementLeft から決めたもの)。期限が来たら、引き取りを待たずに Overdue で断る。null か undefined は期限なし。 */
+  until?: number | null;
 }
 
 /** toEpoch (少なくともこの epoch まで列を適用する) の frame。 */
@@ -667,6 +695,9 @@ export interface LockedFrame {
   waiting?: string;
   /** ロックを与えられなかったので、断る前に、要求の epoch まで列を適用した。1 度だけ。 */
   caughtUp?: true;
+  /** 要求の期限 (StatementLeft から決めたもの。null は期限なし) と、入口に尋ね直しを求められて、到着の待ちからやり直した回数。 */
+  until?: number | null;
+  reasks?: number;
   // ---- 1 周 (行を待つたびにやり直す) の間だけ持ち越すもの ----
   arrived?: true;
   F?: Ts;
@@ -716,6 +747,8 @@ export interface ExecFrame {
   answers?: Outcome<{ rows: RowVersion[] }[]>;
   /** 尋ね直した回数。 */
   reasks?: number;
+  /** 要求の期限 (StatementLeft から決めたもの)。null は期限なし。 */
+  until?: number | null;
 }
 
 /** execAuto の frame。 */
@@ -726,9 +759,13 @@ export interface AutoFrame {
   planned?: true;
   /** グループの到着を待った。 */
   arrived?: true;
-  /** intent の決着を待った後の、最初の同期区間に入った。要求を数えるのは、そこで 1 回だけである。 */
+  /** intent の決着を待った後の、最初の同期区間に入った。要求を数えるのは、そこで 1 回だけである (counted)。 */
   entered?: true;
+  counted?: true;
   // ---- 持ち越す選択 ----
+  /** 要求の期限 (StatementLeft から決めたもの。null は期限なし) と、入口に尋ね直しを求められて、到着の待ちからやり直した回数。 */
+  until?: number | null;
+  reasks?: number;
   /** この要求の時刻。決着させる intent の上限で、行を待つときの名前にもなる。 */
   now?: Ts;
   me?: LockOwner;
@@ -767,6 +804,10 @@ export interface AskFrame {
   /** 受け取り中の範囲に掛かる全表の範囲が、受け取り終えるのを待った回数と、その待ちの結果 (waitForReceive)。 */
   moveWaits?: number;
   received?: Outcome<unknown>;
+  /** 要求の期限 (StatementLeft から、このシャードの時計で決めたもの)。null は期限なし。 */
+  until?: number | null;
+  /** 尋ね直した後の、グループの到着の待ちの結果 (anchor の確定と、DROP の前の確かめ)。 */
+  pulled?: Outcome<void>;
 }
 
 /** commitLocal と prepare の frame。 */
@@ -790,7 +831,6 @@ export interface RefreshFrame extends AskFrame {
   req: RefreshReq;
   /** 表定義と範囲の記録の同期と、グループの到着を待った結果。失敗は、確かめの答え (ok: false) になる。 */
   synced?: Outcome<void>;
-  pulled?: Outcome<void>;
 }
 
 /** history (前の持ち主として、確かめの尋ねに答える) の frame。 */
@@ -829,6 +869,9 @@ export interface CommitFrame {
   flight?: Flight;
   driving?: true;
   res?: CommitRes;
+  /** COMMIT の期限 (StatementLeft から決めたもの。null は期限なし)。drive も、同じ期限を使う。anchor のグループの到着の待ちの結果。 */
+  until?: number | null;
+  pulled?: Outcome<void>;
 }
 
 /** drive の frame。asks は、anchor 自身の参加者としての確かめの尋ねである。 */
@@ -837,6 +880,8 @@ export interface DriveFrame extends AskFrame {
   flight: Flight;
   /** 参加者の prepare の答え。 */
   acks?: PrepareRes[];
+  /** 入口に尋ね直しを求められた。グループの到着の待ちからやり直す (M23p の NA = 1)。 */
+  rearrive?: true;
   /** 欠陥 prepareWaits: 自分の書く行の、他の取引のロックを待った。 */
   waitedLocks?: true;
   /** 決めた確定の時刻。 */
@@ -1623,13 +1668,13 @@ export class ShardKernel {
    *      入口で範囲の記録を適用してから、ここへ来る (schemaStep)。親の fence は、move-start を適用したことで、そのときから
    *      スナップショットの範囲表が区間を子に渡す (段 4)。手放した記録 (__fenced) とは比べない。比べると、範囲が前の持ち主へ戻った後も、
    *      前の持ち主が断り続ける。
-   *   2. 受け取り中の範囲の、まだ届いていないグループ。競合である。
+   *   2. 受け取り中の範囲の、まだ届いていないグループ。競合である (NotArrived。同期区間の入口 enter は、尋ね直させる)。
    * 同期区間の入口 (assertOwned) と、書き込みの守り (claimed) が、同じこの規則で所有を引く。欠陥のスイッチ ignoreFence は、1 を外す。
    */
   private notOwned(sk: string, area: Interval, anyOwner = false): Error | null {
     if (!this.faults.ignoreFence && !anyOwner && !this.mineInSnapshot(area)) return new NotOwner(this.ownerInSnapshot(area));
     const range = this.incomingIn(area);
-    if (range && !this.arrivedIn(sk, range)) return new ConflictError(`group not arrived: ${sk}`);
+    if (range && !this.arrivedIn(sk, range)) return new NotArrived(sk);
     return null;
   }
   private sksOf(spans: Span[], writes: Pick<Change, "sk">[] = []): string[] {
@@ -1693,12 +1738,15 @@ export class ShardKernel {
    * 全表の範囲の claim が受け取り中の範囲に掛かるなら、受け取り終えるまで待つ待ちを返す (M23h の WAIT)。読みも確かめも、同期区間に入る前に
    * これを通る。受け取りは、子が自分で進める移動の手続き (move) に合流して待つ。待ちの失敗 (移動の手続きの誤り) は受け取り、もう一度
    * 確かめる。待つのは MOVE_WAITS 回までで、超えたら待たずに進み、同期区間の入口が、移動の途中として断る (assertOwned の Migrating)。
+   * 要求の期限 (StatementLeft) が来たら、待ちを終え、もう待たない (M23p の CUT = 2。入口が、同じく Migrating で断る)。
    */
-  private waitForReceive(f: { moveWaits?: number; received?: Outcome<unknown> }, spans: readonly Span[]): { done: false; wait: Effect; into: "received"; caught: true } | null {
+  private waitForReceive(
+    f: { moveWaits?: number; received?: Outcome<unknown>; until?: number | null }, spans: readonly Span[],
+  ): { done: false; wait: Effect; into: "received"; caught: true } | null {
     const epoch = this.receivingUnder(spans);
-    if (epoch === null || (f.moveWaits ?? 0) >= MOVE_WAITS) return null;
+    if (epoch === null || (f.moveWaits ?? 0) >= MOVE_WAITS || this.overdue(f)) return null;
     f.moveWaits = (f.moveWaits ?? 0) + 1;
-    return attempt({ kind: "move", epoch }, "received");
+    return attempt({ kind: "move", epoch, ...this.by(f) }, "received");
   }
 
   // ---- 読みの経路の述語 (docs/design-refresh-across-move.md の「読みの経路の述語」。不変条件 B と D) ----
@@ -1870,7 +1918,13 @@ export class ShardKernel {
     const asks = this.checkAsks(windows, validating);
     f.asks = asks.map(askKey);
     f.answers = undefined;
-    return asks.length > 0 ? attempt({ kind: "peers", calls: this.historyCalls(asks, deps) }, "answers") : null;
+    if (asks.length === 0) return null;
+    // 期限の後は尋ねない。殻が期限で終えた尋ねと同じ答えにする (cutBy)。
+    if (this.overdue(f)) {
+      f.answers = { ok: false, error: new Overdue("asking the former owners") };
+      return null;
+    }
+    return attempt({ kind: "peers", calls: this.historyCalls(asks, deps), ...this.by(f) }, "answers");
   }
 
   /** 尋ねた答えのうち、通らなかったものの理由。全部通ったか、尋ねるものがなかったなら、null。 */
@@ -1882,14 +1936,51 @@ export class ShardKernel {
   }
 
   /**
-   * 同期区間の入口が、尋ね直しを求めた (Reask)。尋ねた記録を捨てる。呼び出し側は、同じ 1 歩を先頭からやり直して、いまの記録で尋ね直す。
-   * 尋ね直すのは、尋ねた範囲が、答えを待つ間に動いて戻ったときだけである。上限を超えたら、やり直せる競合で断る。
+   * 同期区間の入口が、尋ね直しを求めた (Reask)。尋ねた記録を捨てる。呼び出し側は、グループの到着の待ちからやり直して、いまの記録で尋ね直す
+   * (M23p の NA = 1)。尋ね直すのは、尋ねた範囲が答えを待つ間に動いて戻ったときと、入口が、戻る移動のまだ届いていないグループに当たったとき
+   * だけである。上限 (REASKS) を超えたら、移動の断り (Migrating) で断る (M23p の OVER = 1。Worker は、期限のうちは待ってからやり直す)。
+   * 欠陥のスイッチ reaskConflict は、競合で断る (2026-11-18 までの形)。要求の期限が来ていれば、尋ね直さずに、期限の断り (Overdue) で断る
+   * (M23p の CUT = 2)。
    */
-  private reask(f: { reasks?: number; asks?: string[]; answers?: unknown }): void {
+  private reask(f: { reasks?: number; asks?: string[]; answers?: unknown; until?: number | null }): void {
     f.reasks = (f.reasks ?? 0) + 1;
-    if (f.reasks > REASKS) throw new ConflictError("a range kept moving away and back while its former owners were asked");
+    const why = "a range kept moving away and back while its former owners were asked";
+    if (f.reasks > REASKS) throw this.faults.reaskConflict ? new ConflictError(why) : new Migrating(why);
+    if (this.overdue(f)) throw new Overdue("asking the former owners again");
     f.asks = undefined;
     f.answers = undefined;
+  }
+
+  // ---- 要求の期限 (docs/design-refresh-across-move.md の「期限と入口の尋ね直し (2026-11-18)」の 2、モデル M23p の CUT = 2) ----
+  //
+  // 要求は、文の期限までの残り (StatementLeft) を運ぶ。シャードは、要求が着いたときの自分の時計に残りを足して、要求の期限 (frame の until) に
+  // する。期限が来たら、範囲の移動の待ちを終えて、移動の断りで答える。終える待ちは、受け取り中の子の待ち (waitForReceive)、グループの到着の
+  // 待ち (arrive の pull)、前の持ち主への尋ね (ask と、読みの尋ね)、尋ね直し (reask) である。殻は、期限を付けた待ち (Effect の until) を、
+  // 期限に Overdue で失敗させる。待たずに済む要求は、期限の後でも答える (M23p の deliver は、待たない要求をそのまま答える)。Worker は、どの
+  // 要求の答えも待ち、期限の後の断りを SQLITE_BUSY にする (Worker が待ちを捨てる形は、捨てた要求が後でロックを取るか、書き込みを適用するか、
+  // 確定する。m23p_lock_worker_cut、m23p_auto_red_cut、m23p_commit_red_cut)。行ロックの待ちは切らない (LOCK_WAIT_MS。モデルにない)。
+  // 欠陥のスイッチ noShardDeadline は、残りを読まない。
+
+  /** 要求の期限 (このシャードの時計)。最初に呼んだときに、要求が運ぶ残り left から決める。運ばなければ null (期限なし)。 */
+  private untilOf(f: { until?: number | null }, left: number | undefined): number | null {
+    if (f.until === undefined) f.until = left === undefined || this.faults.noShardDeadline ? null : this.deps.clock.now() + Math.max(0, left);
+    return f.until;
+  }
+  /** 要求の期限が来たか。期限のない要求は、来ない。 */
+  private overdue(f: { until?: number | null }): boolean {
+    return f.until !== undefined && f.until !== null && this.deps.clock.now() >= f.until;
+  }
+  /** 期限を、待ち (Effect) に付ける形。期限がなければ、何も付けない。 */
+  private by(f: { until?: number | null }): { until?: number } {
+    return f.until === undefined || f.until === null ? {} : { until: f.until };
+  }
+  /** 期限の残りを、相手のシャードへの要求に運ぶ形 (anchor の prepare と確かめ)。期限がなければ、何も運ばない。 */
+  private leftOf(f: { until?: number | null }): { left?: number } {
+    return f.until === undefined || f.until === null ? {} : { left: Math.max(0, f.until - this.deps.clock.now()) };
+  }
+  /** 待ちの結果が、期限で終えた待ちか。そうなら、その誤り。 */
+  private cutBy(o: Outcome<unknown> | undefined): Overdue | null {
+    return o !== undefined && !o.ok && o.error instanceof Overdue ? o.error : null;
   }
 
   // ---- 受け持ち始める前の時刻の読み (docs/design-refresh-across-move.md の不変条件 B。モデル M23c、M23d、M23g、M23h) ----
@@ -2215,7 +2306,16 @@ export class ShardKernel {
     }
     if ("spans" in claim) {
       const rows = claim as Rows;
-      this.assertOwned(rows);
+      try {
+        this.assertOwned(rows);
+      } catch (e) {
+        // 入口の尋ね直し (M23p の ENTER_NA = 1。未解決の問題 65)。待ちの後の入口が、受け取り中の範囲の、まだ届いていないグループに当たった。
+        // 前の持ち主に尋ねている間 (か、intent の決着や行ロックを待つ間) に、範囲が出て行って、また戻り始めた。断る理由は移動だけなので、
+        // 競合で断らずに尋ね直させる。呼び出し側は、グループの到着の待ちからやり直し、届いた後のいまの記録で尋ね直す。尋ねない入口
+        // (lockedExec、execAuto) も、同じに到着の待ちからやり直す。欠陥のスイッチ enterRefusesUnarrived は、競合で断る。
+        if (e instanceof NotArrived && !this.faults.enterRefusesUnarrived) throw new Reask();
+        throw e;
+      }
       // 不変条件 C (M23g の RECHECK)。読みと確かめが、同期区間に入る前に前の持ち主に尋ねたものは、いまの受け取りの記録から決まる尋ねと
       // 同じでなければならない。尋ねてから入るまでに、範囲が別のシャードを回って戻ってくると、受け取りの記録 (区間ごとの、移動の epoch) が
       // 変わっている。その間の確定は、自分の記録にも、尋ねた答えにもない。「尋ねるものがない」と決めたことも、同じに確かめ直す。
@@ -3984,6 +4084,9 @@ export class ShardKernel {
       // 参加者が非オーナーなら取引は abort で、Worker が経路を更新して再実行する (やり直す断り)。
       return refuse(e instanceof Error ? e.message : String(e), !(e instanceof NotOwner || e instanceof Migrating));
     }
+    // 前の持ち主への尋ねを、要求の期限で終えた (Overdue)。前の持ち主の断りではなく、やり直す断りなので、行ロックを放さない。
+    const cut = this.cutBy(asked.answers);
+    if (cut) return refuse(cut.message, false);
     // 窓の、受け持ち始める前の部分に、前の持ち主が確定を見つけた。
     const before = this.refusedBy(asked);
     if (before) return refuse(before, true);
@@ -4038,6 +4141,7 @@ export class ShardKernel {
   private refreshStep(f: RefreshFrame): Step<{ ok: boolean; reason?: string }, RefreshFrame> {
     const req = f.req;
     const no = (e: unknown) => done({ ok: false, reason: e instanceof Error ? e.message : String(e) });
+    this.untilOf(f, req.left);
     if (!f.synced) {
       // 先に HLC を to まで進める。これ以後に置かれる intent は prepare_ts > to になる。
       if (!this.faults.refreshNoBump) this.observe(req.to);
@@ -4047,7 +4151,7 @@ export class ShardKernel {
       return attempt(this.call("schema", { deps: this.faults.refreshIgnoresSchema ? [] : req.deps, epoch: req.epoch, rows: { spans: req.spans, writes: [] } }), "synced");
     }
     if (!f.synced.ok) return no(f.synced.error);
-    if (!f.pulled) return attempt(this.call("arrive", { groups: this.sksOf(req.spans) }), "pulled");
+    if (!f.pulled) return attempt(this.call("arrive", { groups: this.sksOf(req.spans), until: f.until }), "pulled");
     if (!f.pulled.ok) return no(f.pulled.error);
     const receiving = this.waitForReceive(f, req.spans);
     if (receiving) return receiving;
@@ -4065,7 +4169,7 @@ export class ShardKernel {
       } catch (over) {
         return no(over);
       }
-      // 範囲は、戻ってきたところである。届いていないグループを、引き取り直す。
+      // 範囲は、戻ってきたところか、戻る途中である。届いていないグループを、引き取り直す (到着の待ちからやり直す。M23p の NA = 1)。
       f.pulled = undefined;
       return this.refreshStep(f);
     }
@@ -4750,6 +4854,8 @@ export class ShardKernel {
    * 始まった引き取りに合流していることがある (その答えは捨てられる)。2 回目の引き取りは、その引き取りが終わった後に始まるので、いまの
    * 移動のものである。その答えでも届かなければ、3 回目も同じ答えになる。
    * 欠陥のスイッチ askOnce は、1 回だけ頼んで、届いたかを見ずに進む。
+   * 呼び出した要求に期限 (f.until) があれば、引き取りの待ちに期限を付ける。期限が来たら、待ちを終えて Overdue で断る (M23p の CUT = 2。
+   * 引き取りそのものは続く。合流したほかの要求と、移動の手続きが待つ)。引き取りの要らない要求は、期限の後でも通す。
    */
   private arriveStep(f: ArriveFrame): Step<void, ArriveFrame> {
     if (this.faults.askOnce && f.asked) return done(undefined);
@@ -4765,7 +4871,8 @@ export class ShardKernel {
       wanted.push(g);
     }
     if (!wanted.length) return done(undefined);
-    return wait({ kind: "pull", groups: wanted });
+    if (this.overdue(f)) throw new Overdue("waiting for its groups to arrive");
+    return wait({ kind: "pull", groups: wanted, ...this.by(f) });
   }
 
   /**
@@ -5108,7 +5215,7 @@ export class ShardKernel {
     }
     if (!f.arrived) {
       f.arrived = true;
-      return wait(this.call("arrive", { groups: this.sksOf(req.spans) }));
+      return wait(this.call("arrive", { groups: this.sksOf(req.spans), until: this.untilOf(f, req.left) }));
     }
     // 欠陥 dmlAtT は、F を発行せず、取引の T を F として使う。T は別のシャードの時計から来ることがある。
     const atT = this.faults.dmlAtT && req.T !== undefined;
@@ -5130,7 +5237,19 @@ export class ShardKernel {
     const F = f.F;
     // ここから先は待たない。行ロックや intent の決着を待っている間に DDL が適用されていたら、この文は古い計画である。
     // 入口で断るのと同じに、ここで断る (待ちの後の確かめ直し)。
-    const sec = this.enter(claim);
+    let sec: Section<Check>;
+    try {
+      sec = this.enter(claim);
+    } catch (e) {
+      if (!(e instanceof Reask)) throw e;
+      // intent の決着を待つ間に、範囲が出て行って、また戻り始めた (入口が、まだ届いていないグループに当たった)。前の持ち主には尋ねていないが、
+      // 尋ね直しと同じに、到着の待ちからやり直す (M23p の NA = 1 を、尋ねない入口にも。回数は、同じ REASKS で抑える)。
+      this.reask(f);
+      f.arrived = undefined;
+      f.F = undefined;
+      f.applied = undefined;
+      return this.lockedStep(f);
+    }
     this.count("writes", req.spans);
     // 欠陥のスイッチ perShardLockTtl (2026-11-17 までの形): 文を実行するたびに、このシャードのロックだけを、自分の時計で延ばす。
     if (this.faults.perShardLockTtl) this.arrive(me);
@@ -5270,23 +5389,25 @@ export class ShardKernel {
    */
   private execStep(f: ExecFrame): Step<ExecRes, ExecFrame> {
     const req = f.req;
+    this.untilOf(f, req.left);
     if (!f.planned) {
       this.withinLimits(req);
       f.planned = true;
       return wait(this.call("schema", { deps: req.deps, epoch: req.epoch, rows: { spans: req.spans, writes: [] }, atLeast: req.atLeast, statement: true }));
     }
     if (req.lock && (req.write || req.lockRows)) {
-      if (!f.locked) return attempt(this.call("locked", { req, me: req.lock }), "locked");
+      if (!f.locked) return attempt(this.call("locked", { req, me: req.lock, until: f.until }), "locked");
       if (f.locked.ok) return done(f.locked.value);
       const e = f.locked.error;
-      if (e instanceof ReadTooOld || e instanceof ConflictError || e instanceof NotOwner || e instanceof ShardLimit) throw e;
+      // 移動の断り (尋ね直しの上限と期限。Migrating) も、そのまま返す (SqlError に包むと、Worker がやり直さない)。
+      if (e instanceof ReadTooOld || e instanceof ConflictError || e instanceof NotOwner || e instanceof Migrating || e instanceof ShardLimit) throw e;
       throw asSqlError(e);
     }
     if (!f.arrived) {
       // 悲観の取引の、ロックを取らない文。取引の lease を、要求の lease で延ばす (取引のどの文も、取引の全部のロックを延ばす)。
       if (req.lease) this.extend(req.lease.txn, req.lease);
       f.arrived = true;
-      return wait(this.call("arrive", { groups: this.sksOf(req.spans) }));
+      return wait(this.call("arrive", { groups: this.sksOf(req.spans), until: f.until }));
     }
     // 受け取り中の子は、全表の読みの claim が受け取り中の範囲に掛かるなら、受け取り終えるまで待つ (M23h の WAIT)。受け取りは、子が
     // 自分で進める移動の手続きに合流して待つ。受け取った intent は、待った後で決着させ直す。
@@ -5327,9 +5448,11 @@ export class ShardKernel {
       const asks = this.readAsks(spans, T);
       f.asks = asks.map(askKey);
       f.answers = undefined;
-      if (asks.length > 0) return attempt({ kind: "peers", calls: this.historyReadCalls(asks, T, req.deps) }, "answers");
+      // 期限 (StatementLeft) の後は尋ねない。尋ねは、期限に終える (殻の cut)。
+      if (asks.length > 0 && this.overdue(f)) throw new Overdue("asking the former owners");
+      if (asks.length > 0) return attempt({ kind: "peers", calls: this.historyReadCalls(asks, T, req.deps), ...this.by(f) }, "answers");
     }
-    if (f.answers && !f.answers.ok) throw this.askFailed(f.answers.error);
+    if (f.answers && !f.answers.ok) throw this.cutBy(f.answers) ?? this.askFailed(f.answers.error);
     // ここから先は待たない。intent の決着を待っている間に DDL が適用されていたら、この文は古い計画である。入口で断るのと同じに、
     // ここで断る。断らないと、読むだけの取引が、古い計画の読みの答えを、検証なしでそのまま使う
     // (test/stale-plan-after-wait.test.ts)。入口は、尋ねた読みが、いまの受け取りの記録から決まる尋ねと同じであることも確かめる (不変条件 C)。
@@ -5338,7 +5461,8 @@ export class ShardKernel {
       sec = this.enter({ deps: req.deps, spans, writes: [], at: T, asked: f.asks });
     } catch (e) {
       if (!(e instanceof Reask)) throw e;
-      // 尋ねた範囲が、答えを待つ間に動いて戻った。グループを引き取り直し、intent を決着させ直して、いまの記録で尋ね直す。
+      // 尋ねた範囲が、答えを待つ間に動いて戻った (戻る途中で、まだ届いていないグループに当たったときも)。グループを引き取り直し、intent を
+      // 決着させ直して、いまの記録で尋ね直す (到着の待ちからやり直す。M23p の NA = 1)。
       this.reask(f);
       f.arrived = undefined;
       f.applied = undefined;
@@ -5391,7 +5515,7 @@ export class ShardKernel {
     }
     if (!f.arrived) {
       f.arrived = true;
-      return wait(this.call("arrive", { groups: this.sksOf(req.spans) }));
+      return wait(this.call("arrive", { groups: this.sksOf(req.spans), until: this.untilOf(f, req.left) }));
     }
     // 最新の状態に書くので、読む時刻はない。
     const claim: Plan & Rows = { deps: req.deps, spans: req.spans, writes: [], at: null };
@@ -5404,14 +5528,20 @@ export class ShardKernel {
     const now = f.now;
     const woken = (f.woken ??= new Set());
     let sec: Section<Check> | undefined;
-    if (!f.entered) {
-      f.entered = true;
-      sec = this.enter(claim);
-      this.count("writes", req.spans);
-      // 読む範囲に未決着の intent があると commit 時刻の順序を保証できないので no-wait で返す。
-      if (!this.faults.ignoreIntentsInValidation && this.overlapping(req.spans, Number.MAX_SAFE_INTEGER).length > 0) {
-        throw new ConflictError("pending intent");
+    try {
+      if (!f.entered) {
+        f.entered = true;
+        sec = this.enter(claim);
+        if (!f.counted) this.count("writes", req.spans);
+        f.counted = true;
+        // 読む範囲に未決着の intent があると commit 時刻の順序を保証できないので no-wait で返す。
+        if (!this.faults.ignoreIntentsInValidation && this.overlapping(req.spans, Number.MAX_SAFE_INTEGER).length > 0) {
+          throw new ConflictError("pending intent");
+        }
       }
+    } catch (e) {
+      if (!(e instanceof Reask)) throw e;
+      return this.autoAgain(f);
     }
     try {
       if (sec) {
@@ -5456,9 +5586,26 @@ export class ShardKernel {
       if (dry.changes.length) this.b.tx(() => this.applyAndLog(`auto-${c}`, c, dry.changes));
       return done({ ...dry, T: c, hlc: this.hlc.value, epoch: this.epoch });
     } catch (e) {
-      if (e instanceof ConflictError || e instanceof NotOwner) throw e;
+      if (e instanceof Reask) return this.autoAgain(f);
+      if (e instanceof ConflictError || e instanceof NotOwner || e instanceof Migrating) throw e;
       throw asSqlError(e);
     }
+  }
+
+  /**
+   * autocommit の書き込みの入口が、受け取り中の範囲の、まだ届いていないグループに当たった (Reask)。intent の決着か行ロックを待つ間に、範囲が
+   * 出て行って、また戻り始めた。尋ね直しと同じに、到着の待ちからやり直す (M23p の NA = 1 を、尋ねない入口にも。回数は REASKS で抑え、
+   * 超えたら移動の断り)。行ロックの待ちの持ち主 (me) と期限、起こされた行は持ち越す (起こされた行は、終わるときに次の待ち手を起こす)。
+   */
+  private autoAgain(f: AutoFrame): Step<ExecRes, AutoFrame> {
+    this.reask(f);
+    f.arrived = undefined;
+    f.now = undefined;
+    f.entered = undefined;
+    f.direct = undefined;
+    f.waited = undefined;
+    f.key = undefined;
+    return this.autoStep(f);
   }
 
   /** autocommit はロックを取らないので、起こされたら、用が済み次第、次の待ち手を起こす。 */
@@ -5480,8 +5627,15 @@ export class ShardKernel {
     const me = f.me;
     const woken = (f.woken ??= new Set());
     if (f.key !== undefined) woken.add(f.key);
-    // 最初の 1 歩は、autoStep が入った同期区間の続きで、間に待ちはない。行を待った後は、ここで区間に入り直す。
-    const sec = this.enter(claim);
+    // 最初の 1 歩は、autoStep が入った同期区間の続きで、間に待ちはない。行を待った後は、ここで区間に入り直す。入口が尋ね直しを求めたら
+    // (行を待つ間に、範囲が出て行って戻り始めた)、高速経路を使わずに返す。autoStep が、区間に入り直して、到着の待ちからやり直す。
+    let sec: Section<Check>;
+    try {
+      sec = this.enter(claim);
+    } catch (e) {
+      if (e instanceof Reask) return done(null);
+      throw e;
+    }
     if (f.key !== undefined && this.overlapping(req.spans, Number.MAX_SAFE_INTEGER).length > 0) throw new ConflictError("pending intent");
     const hit: { key: string | null } = { key: null };
     const pending: { reason: string | null } = { reason: null };
@@ -5513,6 +5667,7 @@ export class ShardKernel {
 
   private commitLocalStep(f: PrepareFrame<Omit<PrepareReq, "anchor">>): Step<CommitRes, PrepareFrame<Omit<PrepareReq, "anchor">>> {
     const req = f.req;
+    this.untilOf(f, req.left);
     if (!f.planned) {
       f.planned = true;
       this.extend(lockIdOf(req.txn), req.lease);
@@ -5520,7 +5675,7 @@ export class ShardKernel {
     }
     if (!f.arrived) {
       f.arrived = true;
-      return wait(this.call("arrive", { groups: this.sksOf(req.spans, req.writes) }));
+      return wait(this.call("arrive", { groups: this.sksOf(req.spans, req.writes), until: f.until }));
     }
     if (this.faults.prepareWaits && !f.waitedLocks) {
       f.waitedLocks = true;
@@ -5547,6 +5702,10 @@ export class ShardKernel {
       f.arrived = undefined;
       return this.commitLocalStep(f);
     }
+    // 前の持ち主への尋ねを、期限で終えた。移動の断りで答える (取引の行ロックは放さない。Worker の COMMIT は、期限の後の断りを SQLITE_BUSY に
+    // して、取引の終わりの unlock を送る)。
+    const cut = this.cutBy(f.answers);
+    if (cut) throw cut;
     try {
       // 書き込み禁止は、確かめの後で見る (VALIDATE_FIRST。prepareSync と同じ)。
       this.fitsWriteSet(req.writes);
@@ -5580,6 +5739,7 @@ export class ShardKernel {
 
   private prepareStep(f: PrepareFrame<PrepareReq>): Step<PrepareRes, PrepareFrame<PrepareReq>> {
     const req = f.req;
+    this.untilOf(f, req.left);
     if (!f.planned) {
       f.planned = true;
       this.extend(lockIdOf(req.txn), req.lease);
@@ -5587,7 +5747,14 @@ export class ShardKernel {
     }
     if (!f.arrived) {
       f.arrived = true;
-      return wait(this.call("arrive", { groups: this.sksOf(req.spans, req.writes) }));
+      return attempt(this.call("arrive", { groups: this.sksOf(req.spans, req.writes), until: f.until }), "pulled");
+    }
+    // anchor の期限 (StatementLeft) で、グループの到着の待ちを終えた。移動の断りで答える (anchor は、中止を記録して Worker に答える)。
+    // ほかの失敗は、いままでどおり、prepare の失敗にする。
+    if (f.pulled && !f.pulled.ok) {
+      const cut = this.cutBy(f.pulled);
+      if (!cut) throw f.pulled.error;
+      return done({ ok: false, reason: cut.message });
     }
     if (this.faults.prepareWaits && !f.waitedLocks) {
       f.waitedLocks = true;
@@ -5601,8 +5768,15 @@ export class ShardKernel {
       return done(this.prepareSync(this.enter({ deps: req.deps }), req, f));
     } catch (e) {
       if (!(e instanceof Reask)) throw e;
-      this.reask(f);
+      // 尋ね直しの上限 (REASKS) と期限は、移動の断りで答える。行ロックは放さない (やり直す断り。prepareSync の final でない断りと同じ)。
+      try {
+        this.reask(f);
+      } catch (over) {
+        if (!(over instanceof Migrating)) throw over;
+        return done({ ok: false, reason: over.message });
+      }
       f.arrived = undefined;
+      f.pulled = undefined;
       return this.prepareStep(f);
     }
   }
@@ -5617,6 +5791,14 @@ export class ShardKernel {
     const no = (e: unknown) => done({ ok: false, reason: e instanceof Error ? e.message : String(e) });
     if (!f.synced) return attempt(this.call("schema", { deps: [], atLeast: req.atLeast }), "synced");
     if (!f.synced.ok) return no(f.synced.error);
+    // グループの到着と、受け取り中の範囲に掛かる全表の範囲の受け取りを待つ (確かめのほかの入口と同じ段)。入口が尋ね直しを求めたら (Reask)、
+    // ここからやり直す (M23p の NA = 1)。DROP の前の確かめは、表定義の遷移が開いている間に送られ、Meta は、その間、移動を始めない
+    // (move-waits-ddl) ので、受け取り中の範囲には当たらない。それでも、確かめのほかの入口と同じ形にしておく。期限 (StatementLeft) はない
+    // (表定義の変更は、文の期限で抑えない)。
+    if (!f.pulled) return attempt(this.call("arrive", { groups: this.sksOf(req.spans) }), "pulled");
+    if (!f.pulled.ok) return no(f.pulled.error);
+    const receiving = this.waitForReceive(f, req.spans);
+    if (receiving) return receiving;
     // 読んだ範囲が、読んだ後に、このシャードへ動いていることがある (Worker は、確かめを、DROP の範囲表の持ち主へ送る)。窓が、受け持ち
     // 始めた時刻より前から始まるなら、前の持ち主に尋ねる (M23i の ASK)。確定の検証と同じ規則である。
     const windows = req.spans.map((s) => ({ span: s, lo: Math.max(req.from, s.since ?? 0) }));
@@ -5632,6 +5814,8 @@ export class ShardKernel {
       } catch (over) {
         return no(over);
       }
+      // 到着の待ちからやり直す。欠陥のスイッチ reaskAtOnce は、待たずに、いまの記録ですぐに尋ね直す (2026-11-18 までの形)。
+      if (!this.faults.reaskAtOnce) f.pulled = undefined;
       return this.unchangedStep(f);
     }
     // 窓の下限と logLowWater の比べは、自分の記録を読むのと同じ同期区間で行う。
@@ -5651,6 +5835,7 @@ export class ShardKernel {
   /** 複数のシャードに書く取引の確定。このシャードが anchor である。 */
   private commitStep(f: CommitFrame): Step<CommitRes, CommitFrame> {
     const req = f.req;
+    this.untilOf(f, req.left);
     if (!f.planned) {
       f.planned = true;
       this.extend(lockIdOf(req.txn), req.lease);
@@ -5676,11 +5861,19 @@ export class ShardKernel {
       f.flight = { pushed: 0, decided: false, waiters: [] };
       this.inflight.set(req.txn, f.flight);
       const me = req.participants.find((p) => p.shard === this.id);
-      if (me) return wait(this.call("arrive", { groups: this.sksOf(me.spans, me.writes) }));
+      if (me) return attempt(this.call("arrive", { groups: this.sksOf(me.spans, me.writes), until: f.until }), "pulled");
+    }
+    // anchor のグループの到着を、期限 (StatementLeft) まで待っても届かなかった。参加者へは何も送っていない。中止を記録して、移動の断りで答える
+    // (Worker は、期限の後の断りを SQLITE_BUSY にする)。ほかの失敗は、いままでどおり、確定の失敗にする。
+    if (f.pulled && !f.pulled.ok) {
+      const cut = this.cutBy(f.pulled);
+      if (!cut) throw f.pulled.error;
+      f.pulled = undefined;
+      return this.decideAbort(req, cut.message);
     }
     if (!f.driving) {
       f.driving = true;
-      return wait(this.call("drive", { req, flight: f.flight }), "res");
+      return wait(this.call("drive", { req, flight: f.flight, until: f.until }), "res");
     }
     return done(f.res!);
   }
@@ -5702,19 +5895,32 @@ export class ShardKernel {
     if (this.faults.skipReadOnlyPrepare) others = others.filter((p) => p.writes.length > 0);
 
     // anchor 自身の参加者としての確かめの窓が、受け持ち始めた時刻より前から始まるなら、先に、前の持ち主に尋ねる。確定の時刻を決める
-    // 同期区間 (下) は待てないので、その前に済ませる。区間の入口が尋ね直しを求めたら (Reask)、ここへ戻る。
-    if (!f.acks) {
+    // 同期区間 (下) は待てないので、その前に済ませる。区間の入口が尋ね直しを求めたら (Reask)、グループの到着の待ちからやり直す
+    // (M23p の NA = 1。下の rearrive)。待たずに尋ね直すと、戻る移動の受け取りの間、尋ね直しが続き、移動 3 回で REASKS を使い切る
+    // (m23p_reask_red_anchor)。到着の待ちは commitStep にあり、参加者の prepare の後 (acks) は、受け取りの待ちも通らなかった。
+    // 期限 (StatementLeft) は、COMMIT の期限 (commitStep が決めた f.until) である。
+    if (f.rearrive) {
+      f.rearrive = undefined;
+      return attempt(this.call("arrive", { groups: this.sksOf(self.spans, self.writes), until: f.until }), "pulled");
+    }
+    if (f.pulled) {
+      const pulled = f.pulled;
+      f.pulled = undefined;
+      if (!pulled.ok) return this.decideAbort(req, pulled.error instanceof Error ? pulled.error.message : String(pulled.error));
+    }
+    if (!f.acks || (f.reasks !== undefined && !this.faults.reaskAtOnce)) {
       const receiving = this.waitForReceive(f, self.spans);
       if (receiving) return receiving;
     }
     const asking = this.ask(f, this.windowsOf(req.T, self.writes, self.spans), self.deps, true);
     if (asking) return asking;
-    // 参加者への prepare と、anchor 自身の prepare は、同じ取引の lease、行ロックの持ち主、中止と決まった前の試みを運ぶ (M24d)。
+    // 参加者への prepare と、anchor 自身の prepare は、同じ取引の lease、行ロックの持ち主、中止と決まった前の試みを運ぶ (M24d)。参加者への
+    // prepare と確かめは、COMMIT の期限の残りも運ぶ。
     const carried = { ...(req.lease ? { lease: req.lease } : {}), ...(req.lock ? { lock: req.lock } : {}), ...(req.aborted ? { aborted: req.aborted } : {}) };
     if (!f.acks) {
       const calls = others.map((p) =>
         this.peer(p.shard, "prepare", {
-          txn: req.txn, T: req.T, writes: p.writes, spans: p.spans, anchor: this.id, deps: p.deps, epoch: req.epoch, ...carried,
+          txn: req.txn, T: req.T, writes: p.writes, spans: p.spans, anchor: this.id, deps: p.deps, epoch: req.epoch, ...carried, ...this.leftOf(f),
         }),
       );
       return wait({ kind: "peers", calls }, "acks");
@@ -5761,6 +5967,8 @@ export class ShardKernel {
         } catch (over) {
           return this.decideAbort(req, (over as Error).message);
         }
+        // グループの到着の待ちからやり直す。欠陥のスイッチ reaskAtOnce は、待たずに、いまの記録ですぐに尋ね直す (2026-11-18 までの形)。
+        if (!this.faults.reaskAtOnce) f.rearrive = true;
         return this.driveStep(f);
       }
       if (!mine.ok) return this.decideAbort(req, mine.reason);
@@ -5777,7 +5985,7 @@ export class ShardKernel {
         return spans.length > 0 && stamps[i]! < c ? [{ p, spans, from: stamps[i]! }] : [];
       });
       // 確かめは、参加者の prepare と同じ deps を運ぶ。prepare の後に、読んだだけの表の DDL が確定していれば、参加者は断る。
-      const calls = stale.map((s) => this.peer(s.p.shard, "refresh", { txn: req.txn, spans: s.spans, from: s.from, to: c, deps: s.p.deps, epoch: req.epoch }));
+      const calls = stale.map((s) => this.peer(s.p.shard, "refresh", { txn: req.txn, spans: s.spans, from: s.from, to: c, deps: s.p.deps, epoch: req.epoch, ...this.leftOf(f) }));
       return wait({ kind: "peers", calls }, "refreshed");
     }
     const c = f.c;

@@ -14,7 +14,7 @@ import type { Interval } from "../routing";
 import { type Runtime, sleep, systemRuntime } from "../runtime";
 import type { Effect, Fork, Outcome, PeerCall, Program } from "./step";
 import type { Logged } from "../catalog";
-import { ShardKernel, WOUND_DELAY_MS, type KernelDeps, type Sig, type Waiter } from "./kernel";
+import { Overdue, ShardKernel, WOUND_DELAY_MS, type KernelDeps, type Sig, type Waiter } from "./kernel";
 
 export {
   GROUP_MAX_BYTES, LOG_GEN_MS, LOG_RETAIN_MS, MAX_CLOCK_AHEAD_MS, ORPHAN_AGE_MS, SHARD_MAX_BYTES, SHARD_MAX_ROWS, TXN_RETAIN_MS, lockIdOf,
@@ -129,9 +129,9 @@ export class ShardCore implements ShardApi {
       case "schemaChangeOver":
         return this.schemaChange!.catch(() => undefined);
       case "pull":
-        return this.pullGroups(e.groups);
+        return this.cut(this.pullGroups(e.groups), e.until, "waiting for its groups to arrive");
       case "move":
-        return this.drive(e.epoch);
+        return this.cut(this.drive(e.epoch), e.until, "waiting for a receiving shard");
       case "ask":
         return this.ask(e.anchor, e.txn, e.pushTo);
       case "flight":
@@ -145,13 +145,32 @@ export class ShardCore implements ShardApi {
       case "peer":
         return this.send(e.call);
       case "peers":
-        return Promise.all(e.calls.map((c) => this.send(c)));
+        return this.cut(Promise.all(e.calls.map((c) => this.send(c))), e.until, "asking the former owners");
       case "meta": {
         const meta = this.deps.meta as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
         const answer = meta[e.method]!(...e.args);
         return e.orNull ? answer.catch(() => null) : answer;
       }
     }
+  }
+
+  /**
+   * 待ち p に、要求の期限 until (シャードの時計の時刻) を付ける (kernel.ts の「要求の期限」、M23p の CUT = 2)。期限が来たら、待ちを Overdue で
+   * 失敗させる。待っていた仕事 (引き取り、移動の受け取り、前の持ち主への尋ね) は止めない。ほかの要求と移動の手続きが合流しているからで、
+   * 尋ねの遅れた答えは捨てる (尋ねは前の持ち主の記録の読みで、何も変えない)。期限がなければ、p をそのまま返す (Promise の段を足さない)。
+   */
+  private cut<T>(p: Promise<T>, until: number | undefined, what: string): Promise<T> {
+    if (until === undefined) return p;
+    return new Promise<T>((resolve, reject) => {
+      const timer = this.rt.after(Math.max(0, until - this.deps.clock.now()), () => reject(new Overdue(what)));
+      p.then((v) => {
+        this.rt.cancel(timer);
+        resolve(v);
+      }, (e: unknown) => {
+        this.rt.cancel(timer);
+        reject(e);
+      });
+    });
   }
 
   private send(c: PeerCall): Promise<unknown> {

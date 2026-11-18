@@ -210,7 +210,21 @@ export interface ExecReq {
    * 取引のどの文も、どのシャードに行く文でも、取引の全部の行ロックを延ばす (M25 の TXN_LEASE)。
    */
   lease?: TxnLease & { txn: string };
+  /** 文の期限までの残り (StatementLeft。版 20 から)。 */
+  left?: StatementLeft;
 }
+
+/**
+ * 文の期限までの残り (ms。版 20 から。docs/design-refresh-across-move.md の「期限と入口の尋ね直し (2026-11-18)」の 2、モデル M23p の CUT = 2)。
+ * Worker が、要求を送るときに、その要求を出した文の期限 (src/client/db.ts の STATEMENT_DEADLINE_MS) から、いまの時刻を引いたものである。
+ * 時刻そのものではなく残りを運ぶのは、Worker とシャードの時計を比べないためである (TxnLease.ms と同じ)。シャードは、受けた時刻に残りを
+ * 足して、要求の期限にする。期限が来たら、範囲の移動の待ち (受け取り中の子の待ち、グループの到着の待ち、前の持ち主への尋ね、尋ね直し) を
+ * 終えて、移動の断り (`migrating`) で答える。待たずに済む要求は、期限の後でも答える。Worker は、どの要求の答えも待ち、期限の後の断りを
+ * SQLITE_BUSY にする。行ロックの待ちは、この期限では切らない (LOCK_WAIT_MS)。運ばない要求 (表定義の変更の仕事、試験が直に送る要求) には、
+ * 期限がない。
+ * anchor は、参加者への prepare と確かめ (refresh) に、自分の期限の残りを運ぶ。
+ */
+export type StatementLeft = number;
 
 /**
  * 行ロックの TTL (ms)。取引の行ロックは、取引が最後の文を実行してから、この時間の間は切れない (docs/design-lock-lease.md)。Worker が
@@ -314,6 +328,8 @@ export interface PrepareReq {
    * 答えるので、Worker が知る中止は、記録された中止である。シャードは、確かめる前に、それらの intent を、中止の abort と同じく片付ける。
    */
   aborted?: string[];
+  /** 文の期限までの残り (StatementLeft。版 20 から)。commitLocal は Worker の COMMIT の、prepare は anchor の期限の残りである。 */
+  left?: StatementLeft;
 }
 export type PrepareRes = { ok: true; prepareTs: Ts } | { ok: false; reason: string };
 
@@ -326,6 +342,8 @@ export interface RefreshReq {
   deps: Dep[];
   /** 要求した側のスナップショットの epoch。 */
   epoch: number;
+  /** 文の期限までの残り (StatementLeft。版 20 から)。 */
+  left?: StatementLeft;
 }
 
 /**
@@ -391,6 +409,8 @@ export interface CommitReq {
   /** 悲観の取引の行ロックの持ち主と、中止と決まった前の試み (PrepareReq と同じ。版 18 から)。anchor は、参加者への prepare と、自分の prepare に載せる。 */
   lock?: LockOwner;
   aborted?: string[];
+  /** COMMIT の期限までの残り (StatementLeft。版 20 から)。anchor は、参加者への prepare と確かめに、自分の残りを運ぶ。 */
+  left?: StatementLeft;
 }
 export type CommitRes = { ok: true; c: Ts } | { ok: false; reason: string };
 
@@ -993,6 +1013,31 @@ export interface Faults {
    * 確定は、自分の記録にも、尋ねた答えにもない。
    */
   enterSkipsRecordCheck?: boolean;
+  // ---- 入口の尋ね直しと、文の期限 (docs/design-refresh-across-move.md の「期限と入口の尋ね直し (2026-11-18)」、モデル M23p) ----
+  /**
+   * 同期区間の入口が、受け取り中の範囲の、まだ届いていないグループに当たったら、尋ね直させずに `group not arrived` の競合で断る (2026-11-18
+   * までの形。m23p_enter_today_read、m23p_enter_today_validate_d、m23p_reask_today。未解決の問題 65)。前の持ち主に尋ねている間に、範囲が出て
+   * 行って戻り始めると、誰も書いていない行の読みと確定が、移動だけで失敗する。尋ねない入口 (lockedExec、execAuto) も、同じに断る。
+   * 設計の文書の仮の名前は notArrivedConflicts である。
+   */
+  enterRefusesUnarrived?: boolean;
+  /**
+   * anchor の確定 (driveStep) と、DROP の前の確かめ (unchangedStep) が、入口に尋ね直しを求められたとき、グループの到着の待ちを通らずに、
+   * すぐに尋ね直す (2026-11-18 までの形。M23p の NA = 2、m23p_enter_red_reask_at_once、m23p_reask_red_anchor)。戻る移動の受け取りの間、
+   * 尋ね直しが続き、REASKS を、移動の数ではなく、受け取りの長さで使い切る。設計の文書の仮の名前は reaskWithoutArrive である。
+   */
+  reaskAtOnce?: boolean;
+  /**
+   * 尋ね直しの上限 (REASKS) を超えた要求を、移動の断り (`migrating`) ではなく、競合で断る (2026-11-18 までの形。M23p の OVER = 0、
+   * m23p_reask_red_conflict)。競合は、Worker がやり直さないので、範囲が動き続ける間の文が、移動だけで失敗する。設計の文書の仮の名前は
+   * reaskOverConflicts である。
+   */
+  reaskConflict?: boolean;
+  /**
+   * 要求が運ぶ文の期限の残り (StatementLeft) を読まない (2026-11-18 までの形。M23p の CUT = 0、m23p_wait_impl の endsByDeadline)。
+   * 受け取り中の子は、文を MOVE_WAITS 回まで、受け取りの長さだけ待たせ、文は期限より長く掛かって答える。
+   */
+  noShardDeadline?: boolean;
   /**
    * 全表の範囲の claim を、受け取りの記録ごとに分けずに、claim に掛かるいちばん新しい記録の床だけで、尋ねるかどうかを決める
    * (m23h_red_newest_floor)。wideFloorOldest は、いちばん古い記録の床で決める (m23h_red_oldest_floor)。いまの Meta は、範囲を持つシャードを
@@ -1251,8 +1296,12 @@ export class ReadTooOld extends Error {
 // 取引の行ロックの持ち主の列 (lock。保存の形式の版 10) を持つ。版 17 の Worker の COMMIT は持ち主を運ばないので、版 18 のシャードは、
 // 書き込み禁止に当たった COMMIT にロックを与えず、中止の abort もロックに戻さない。版 17 の親は intent の持ち主を運ばない。版 17 の
 // 要求は受け付けない。
-export const PROTOCOL_VERSION = 18;
-export const MIN_PROTOCOL_VERSION = 18;
+// 版 20 (2026-11-18): 文の要求 (exec、execAuto)、確定の要求 (commit、commitLocal、prepare) と確かめ (refresh) が、文の期限までの残り (left。
+// StatementLeft) を運ぶ (docs/design-refresh-across-move.md の「期限と入口の尋ね直し (2026-11-18)」の 2、モデル M23p)。シャードは、期限が来たら
+// 範囲の移動の待ちを終えて `migrating` で断る。版 18 のシャードは残りを読まず、受け取り中の子が文を期限より長く待たせる。版 18 の Worker は残りを
+// 運ばない。版 19 は、同じ日にほかの切れが使う (合わせるときに数え直す)。版 18 の要求は受け付けない。
+export const PROTOCOL_VERSION = 20;
+export const MIN_PROTOCOL_VERSION = 20;
 
 export class VersionSkew extends Error {
   readonly retryable = true;
@@ -1317,10 +1366,15 @@ export class WriteOutsideClaim extends Error {
 }
 /** WriteOutsideClaim の誤りか。Worker が包み直した誤り (`conflict: write outside claim: ...`) も見分ける。 */
 export const isWriteOutsideClaim = (e: unknown): boolean => /(^|: )write outside claim: /.test((e as Error)?.message ?? "");
+/**
+ * 範囲の移動の途中として断る (新しい範囲表を運ばない断り)。Worker は、文の期限のうちは少し待ってからやり直し、期限の後の断りを SQLITE_BUSY に
+ * する。理由は、全表の読みが受け取り中の範囲に掛かったこと (既定)、尋ね直しの上限 (REASKS) を超えたこと、要求の期限 (StatementLeft) が来た
+ * ことである。
+ */
 export class Migrating extends Error {
   readonly retryable = true;
-  constructor() {
-    super("migrating: a whole-table read must wait for the move to finish");
+  constructor(reason = "a whole-table read must wait for the move to finish") {
+    super(`migrating: ${reason}`);
     this.name = "Migrating";
   }
 }

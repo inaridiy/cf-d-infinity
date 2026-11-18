@@ -222,6 +222,40 @@ export interface ClientFaults {
    * DDL を取り消させただけでは中身が変わらないので、anchor は、同じ ID の、記録した中止を答える。
    */
   retrySameCommitId?: boolean;
+  // ---- 文の期限を、どこで切るか (docs/design-refresh-across-move.md の「期限と入口の尋ね直し (2026-11-18)」の 2、モデル M23p の CUT) ----
+  /**
+   * Worker が、文の期限に、待っている要求を捨てて SQLITE_BUSY で終える (M23p の CUT = 1、M23m の expire)。要求は期限の残り (StatementLeft) を
+   * 運ばない。捨てた要求は、シャードでは続き、SQLITE_BUSY と答えた文の書き込みが後で適用され (m23p_auto_red_cut)、取引の ROLLBACK の後に
+   * 行ロックを取り (m23p_lock_worker_cut)、COMMIT が後で確定する (m23p_commit_red_cut)。設計の文書の仮の名前は workerCutsWaits である。
+   */
+  workerCutsWait?: boolean;
+}
+
+/**
+ * 要求に載せる、文の期限 deadline までの残り (StatementLeft。M23p の CUT = 2)。期限のない要求と、欠陥のスイッチ workerCutsWait (期限を Worker で
+ * 切る形。残りを運ばない) では、何も載せない。
+ */
+function leftOf(db: Db, deadline: number | null): { left?: number } {
+  if (deadline === null || db.faults.workerCutsWait) return {};
+  return { left: Math.max(0, deadline - db.rt.now()) };
+}
+
+/**
+ * 要求の答え p を待つ。Worker は、どの要求の答えも待つ (M23p の CUT = 2。期限は、シャードが、要求の運ぶ残りで切る)。欠陥のスイッチ
+ * workerCutsWait だけが、期限 deadline に、待ちを捨てて SQLITE_BUSY で終える (捨てた要求は、シャードで続く)。
+ */
+function cutAtDeadline<T>(db: Db, p: Promise<T>, deadline: number | null, what = "statement"): Promise<T> {
+  if (deadline === null || !db.faults.workerCutsWait) return p;
+  return new Promise<T>((resolve, reject) => {
+    const timer = db.rt.after(Math.max(0, deadline - db.rt.now()), () => reject(new StatementBusy(what)));
+    p.then((v) => {
+      db.rt.cancel(timer);
+      resolve(v);
+    }, (e: unknown) => {
+      db.rt.cancel(timer);
+      reject(e);
+    });
+  });
 }
 
 /**
@@ -794,7 +828,18 @@ class ReadScope {
   T: Ts | undefined;
   /** 取引でない読み取りは、開始前に確定した書き込みを必ず見る。取引は自分のスナップショットを読み続ける。 */
   protected realtime = true;
-  constructor(protected db: Db, protected cat: Catalog) {}
+  /** stmtUntil は、autocommit の文の期限 (Db.attemptStatement の deadline)。要求は、その残りを運ぶ (statementLeft)。取引は deadline() を使う。 */
+  constructor(protected db: Db, protected cat: Catalog, private stmtUntil: number | null = null) {}
+
+  // ---- 文の期限の残り (docs/design-refresh-across-move.md の「期限と入口の尋ね直し (2026-11-18)」の 2、M23p の CUT = 2) ----
+  /** いまの文の期限。なければ null (表定義の変更の仕事の読みなど)。 */
+  protected statementDeadline(): number | null {
+    return this.stmtUntil;
+  }
+  /** 要求に載せる、文の期限までの残り (StatementLeft)。シャードは、期限が来たら移動の待ちを終えて断る。 */
+  protected statementLeft(): { left?: number } {
+    return leftOf(this.db, this.statementDeadline());
+  }
 
   /** 要求に付ける、取引が溜めた変更。cat は、その要求を作るスナップショットである (宛先の持ち主を、それで引く)。 */
   protected overlay(_cat: Catalog, _shard: string, _spans?: readonly Span[]): Change[] {
@@ -832,9 +877,9 @@ class ReadScope {
     const lease = this.leaseFor(shard);
     const full: ExecReq = {
       ...wire, spans, T: at.T, minTs: this.db.token, deps: depsOf(cat, this.db.faults, spans, rely), epoch: cat.epoch, overlay: this.overlay(cat, shard, spans),
-      fresh: at.fresh, realtime: this.realtime, ...(lease ? { lease } : {}),
+      fresh: at.fresh, realtime: this.realtime, ...(lease ? { lease } : {}), ...this.statementLeft(),
     };
-    const res = await this.db.shardOf(shard).exec(full).catch(rerouted);
+    const res = await cutAtDeadline(this.db, this.db.shardOf(shard).exec(full), this.statementDeadline()).catch(rerouted);
     this.T ??= res.T;
     this.db.observe(res.hlc);
     this.record(shard, spans, rely?.views);
@@ -1426,7 +1471,7 @@ export class Txn extends ReadScope {
     // 確かめは、宛先を決めた範囲表の epoch を運ぶ。分け直した先のシャードは、まだ移動の記録を適用していないことがある。
     const ask = (spans: ReadonlyMap<string, Span[]>, views: ReadonlyMap<string, Set<string>>, epoch: number) => Promise.all([...spans].map(([shard, list]) =>
       this.db.shardOf(shard).refresh({
-        txn: this.id, spans: list, from, to, deps: depsOf(this.cat, this.db.faults, list, { views: [...(views.get(shard) ?? [])] }), epoch,
+        txn: this.id, spans: list, from, to, deps: depsOf(this.cat, this.db.faults, list, { views: [...(views.get(shard) ?? [])] }), epoch, ...this.statementLeft(),
       }),
     ));
     let res = await ask(this.spans, this.views, this.cat.epoch);
@@ -1752,6 +1797,10 @@ export class Txn extends ReadScope {
   deadline(): number {
     return (this.until ??= this.db.rt.now() + STATEMENT_DEADLINE_MS);
   }
+  /** 取引の要求は、いまの利用者の文 (か COMMIT) の期限の残りを運ぶ (ReadScope.statementLeft)。 */
+  protected override statementDeadline(): number {
+    return this.deadline();
+  }
   /** 利用者の文の番が来た (Db の文。期限は、その文が決めたもの)。 */
   setTurn(deadline: number): void {
     this.until = deadline;
@@ -1896,11 +1945,11 @@ export class Txn extends ReadScope {
     // 取引が行ロックを持つ表。この文が、その表の書き込み禁止に当たったら、シャードは、断るときに、その行のロックを与える (M24 の HOLD)。
     const lease = this.leaseNow();
     const lock: LockOwner = { ...this.lockOwner, ...(lease ? { lease } : {}), ...(this.lockTables.size > 0 ? { holds: [...this.lockTables] } : {}) };
-    const res = await this.db.shardOf(shard).exec({
+    const res = await cutAtDeadline(this.db, this.db.shardOf(shard).exec({
       ...wire, spans, T: this.T, minTs: this.db.token, deps: depsOf(cat, this.db.faults, spans, rely), epoch: cat.epoch,
       overlay: o.overlay === false ? [] : this.overlay(cat, shard, spans),
-      lock,
-    }).catch((e) => {
+      lock, ...this.statementLeft(),
+    }), this.deadline()).catch((e) => {
       // 断ったシャードが、ロックを与えた。取引がロックを持ち得るシャードに数える (範囲は記録されないので、ここで覚える)。
       if (tableLockOf(e)?.held) this.lockShards.add(shard);
       return rerouted(e);
@@ -2443,7 +2492,8 @@ export class Txn extends ReadScope {
       try {
         if (parts.length === 1) {
           const p = parts[0]!;
-          res = await this.db.shardOf(p.shard).commitLocal({ txn: this.id, T, writes: p.writes, spans: p.spans, deps: p.deps, epoch, ...carried });
+          // COMMIT の要求は、COMMIT の期限の残りを運ぶ (M23p の CUT = 2)。
+          res = await cutAtDeadline(this.db, this.db.shardOf(p.shard).commitLocal({ txn: this.id, T, writes: p.writes, spans: p.spans, deps: p.deps, epoch, ...carried, ...this.statementLeft() }), this.deadline(), "COMMIT");
         } else {
           // anchor は最後に prepare するので refresh が要らない。未保護の span が多い参加者を選ぶ。
           const score = (p: (typeof parts)[number]) =>
@@ -2464,8 +2514,10 @@ export class Txn extends ReadScope {
             : `${this.id}#${sha256Text(encode(swaps === 0 || this.db.faults.retrySameCommitId ? content : [...content, swaps])).slice(0, 32)}`;
           attemptId = txn;
           try {
-            res = await anchor.commit({ txn, T, participants: parts, epoch, ...carried });
+            res = await cutAtDeadline(this.db, anchor.commit({ txn, T, participants: parts, epoch, ...carried, ...this.statementLeft() }), this.deadline(), "COMMIT");
           } catch (e) {
+            // 欠陥のスイッチ workerCutsWait: 期限で捨てた COMMIT は、決着を尋ねずに SQLITE_BUSY で終える (M23p の m23p_commit_red_cut)。
+            if (e instanceof StatementBusy) throw e;
             const st = await anchor.status({ txn }); // 応答不明は status で決着を知る。
             if (st.status === "committed") res = { ok: true, c: st.c };
             else if (st.status === "aborted") throw new ConflictError(`commit outcome: ${e instanceof Error ? e.message : e}`);
@@ -3615,14 +3667,15 @@ export class Db {
     // 試みを捨てさせ、attemptStatement が計画し直す (Attempt)。
     if (this.current) return this.current.execute(new Attempt(cat), p, again.taken);
     if (p.kind === "shard" || p.kind === "gather" || p.kind === "partial" || p.kind === "meta") {
-      const scope = new ReadScope(this, cat);
+      // autocommit の読みの要求は、文の期限の残りを運ぶ (M23p の CUT = 2)。
+      const scope = new ReadScope(this, cat, again.deadline);
       const r = await scope.read(new Attempt(cat), p);
       return new QueryResult(r.columns, r.values, 0, null, scope.T);
     }
     const t = p.kind === "write" ? p.targets[0] : undefined;
     const fast = p.kind === "write" && p.targets.length === 1 && p.def.globalIndexes.length === 0
       && t!.route.by === "sk" && t!.route.sks.length === 1;
-    if (fast) return this.autoWrite(p, t!, cat);
+    if (fast) return this.autoWrite(p, t!, cat, again.deadline);
     // 取引として実行した autocommit の文にも、確定の時刻を付けて返す。読みだけなら、読んだ時刻である。
     let at: (() => Ts | undefined) | undefined;
     // 最初の計画 (p) の採番。計画し直すときに、捨てる計画の番号を戻す (giveBack)。
@@ -3694,7 +3747,7 @@ export class Db {
     }
   }
 
-  private async autoWrite(p: Extract<Plan, { kind: "write" }>, t: WriteTarget, cat: Catalog): Promise<QueryResult> {
+  private async autoWrite(p: Extract<Plan, { kind: "write" }>, t: WriteTarget, cat: Catalog, deadline: number): Promise<QueryResult> {
     const sk = (t.route as { sks: string[] }).sks[0]!;
     const table = p.def.name;
     // サブクエリが読む表も span に入れる。入れないと、その表の確定済みで適用待ちの書き込みを待たずに実行してしまう。
@@ -3702,9 +3755,11 @@ export class Db {
     const spans = statementSpans({ tables: await this.tablesOf(t.sql, cat, p.tables ?? [p.def], true), sks: [sk], pk: t.pk, write: true, uniqueReads: t.uniqueReads });
     // 利用者の RETURNING の列名。書き換える前の文を、Worker の SQLite でコンパイルして取る。
     const columns = p.returning ? (await this.compiled(p.returning, cat)).columns : [];
-    const res = await this.shardOf(ownerOf(cat.routing, sk)).execAuto({
+    // 要求は、文の期限の残りを運ぶ (M23p の CUT = 2)。
+    const res = await cutAtDeadline(this, this.shardOf(ownerOf(cat.routing, sk)).execAuto({
       sql: t.sql, params: t.params, columns, spans, write: t.write, deps: depsOf(cat, this.faults, spans, { write: [table] }), epoch: cat.epoch, minTs: this.token,
-    }).catch(rerouted);
+      ...leftOf(this, deadline),
+    }), deadline).catch(rerouted);
     this.observe(res.hlc);
     return new QueryResult(res.columns, res.values, res.count ?? res.changes.length, lastInsertRowid(cat, res.inserted ?? []), res.T);
   }

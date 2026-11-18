@@ -31,8 +31,12 @@ export type Effect =
   | { kind: "schemaChange"; catchUp: boolean }
   /** 進行中の表定義の適用が終わるのを待つ。失敗しても、この待ちは失敗しない。 */
   | { kind: "schemaChangeOver" }
-  /** グループを渡す側から引き取る。同じグループを引き取っている最中なら、それに合流する。 */
-  | { kind: "pull"; groups: string[] }
+  /**
+   * グループを渡す側から引き取る。同じグループを引き取っている最中なら、それに合流する。
+   * until は、待つ要求の期限 (このシャードの時計の時刻。kernel.ts の「要求の期限」)。期限が来たら、待ちは Overdue で失敗する (引き取りは続く)。
+   * move と peers の until も同じである。
+   */
+  | { kind: "pull"; groups: string[]; until?: number }
   /** 取引の決着を anchor に尋ねる。anchor が自分なら、自分の手続き (queryTxn) を走らせる。結果は TxnStatus。 */
   | { kind: "ask"; anchor: string; txn: string; pushTo: Ts }
   /** 同じ 2PC の ID の確定の実行が終わるのを待つ。 */
@@ -45,12 +49,12 @@ export type Effect =
   /** 相手のシャードを呼ぶ。結果は、その応答である。 */
   | { kind: "peer"; call: PeerCall }
   /** 相手のシャードを同時に呼び、全部の応答を待つ。結果は、応答の配列である。 */
-  | { kind: "peers"; calls: PeerCall[] }
+  | { kind: "peers"; calls: PeerCall[]; until?: number }
   /**
    * 子として、範囲の移動を終えるまで進める (核の move の手続き)。epoch は移動の move-start の epoch である。同じ移動を進めている最中
    * なら、それに合流する (応答の後の仕事、alarm、進める側の drain の要求が、同じ移動を進める)。結果は運んだ数。
    */
-  | { kind: "move"; epoch: number }
+  | { kind: "move"; epoch: number; until?: number }
   /** Meta を呼ぶ。orNull は、失敗を null の結果にする。 */
   | { kind: "meta"; method: "epochsSince" | "endMove"; args: unknown[]; orNull?: true };
 
