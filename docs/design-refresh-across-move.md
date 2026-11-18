@@ -2017,6 +2017,7 @@ M23p は、中心のモジュールごとの 3 つのファイルからなる。
 乱択の検査の欄の生成器の番号 14 から 17 は、この節の終わりに挙げた、まだない生成器である。
 「いまの形」と書いた規則 (MOVE_WAITS、autocommit の文の 1 つの期限、移動の断りを競合に数えないこと、`NEW_ID`) は、もうコードにあり、モデルはそれを確かめた。
 ほかの規則 (問い 6 の 3 つ、問い 2 のシャードの期限、問い 3 と 4 の `OWN_ABORTED`、問い 1 の提案) は、まだコードにない (問い 6 の 1 つ目は、写しで試しただけである)。
+2026-11-18 に、問い 6 の 3 つと、問い 2 のシャードの期限を入れた。入れたものと、その結果は、この節の終わりの「入口の尋ね直しと、シャードの期限の実装 (2026-11-18)」にある。
 
 #### 6. 入口の尋ね直し
 
@@ -2025,9 +2026,9 @@ Reask の上限 (`REASKS`) は、移動の数で抑えられるが、超えた�
 
 | 規則 | 緑 | 外した赤 | スイッチ | 乱択の検査 |
 |---|---|---|---|---|
-| 尋ねた後の要求 (`asked` か `windows` のある要求) の所有の確かめが、受け取り中の、まだ届いていないグループに当たったら、競合で断らずに Reask を投げる | `m23p_enter_green_read`、`m23p_enter_green_validate`、`m23p_enter_green_read_d`、`m23p_enter_green_validate_d` (`m23gSafe`)、`m23p_enter_live` (`xEnds`) | `m23p_enter_today_read`、`m23p_enter_today_validate_d` (`placementIndependent`。誰も書いていない行の読みと確定が失敗する)、`m23p_reask_today` (`noRouteFailure`。時刻のある形) | `notArrivedConflicts` (新。いまの形) | 生成器 11 の relentless (seed 83 と 163)。決まった順の再生は `test/open/ask-across-move-and-back-while-receiving.test.ts` |
-| Reask を受けた呼び出し側は、グループの到着の待ち (`arrive`。全表の範囲なら `waitForReceive` も) からやり直す。`execStep`、`commitLocalStep`、`prepareStep`、`refreshStep` は、もうそうしている。anchor の自分の prepare (`driveStep`) と、DROP の前の確かめ (`unchangedStep`) は、尋ねからやり直し、到着を待たないので、同じ形に直す | 上の緑 (`ENTER_NA` = 1)、`m23p_reask_three_moves` | `m23p_enter_red_reask_at_once` (`boundedReasks`。戻る移動の受け取りの間、尋ね直しが続く)、`m23p_reask_red_anchor` (`noRouteFailure`。範囲が来て、出て行って、戻り始める 3 回の移動だけで、REASKS を使い切る) | `reaskWithoutArrive` (新。anchor と DROP の前の確かめの、いまの形) | 足りない (生成器 14) |
-| REASKS を超えた尋ね直しは、競合ではなく、新しい範囲表のない移動の断り (`migrating` と同じ扱い) で答える。Worker は、期限のうちに、待ってからやり直す | `m23p_reask_bounded` (`waitSafe`、`stmtEnds`) | `m23p_reask_red_conflict` (`noRouteFailure`。いまの `a range kept moving away and back ...` の競合)、`m23p_reask_red_unbounded` (上限がなく、期限も見ない。`stmtEnds` が破れる) | `reaskOverConflicts` (新。いまの形) | 足りない (生成器 15) |
+| 尋ねた後の要求 (`asked` か `windows` のある要求) の所有の確かめが、受け取り中の、まだ届いていないグループに当たったら、競合で断らずに Reask を投げる | `m23p_enter_green_read`、`m23p_enter_green_validate`、`m23p_enter_green_read_d`、`m23p_enter_green_validate_d` (`m23gSafe`)、`m23p_enter_live` (`xEnds`) | `m23p_enter_today_read`、`m23p_enter_today_validate_d` (`placementIndependent`。誰も書いていない行の読みと確定が失敗する)、`m23p_reask_today` (`noRouteFailure`。時刻のある形) | `notArrivedConflicts` (新。いまの形)。入れた名前は `enterRefusesUnarrived`。2026-11-18、`c813697` | 生成器 11 の relentless (seed 83 と 163)、生成器 14 (anchor の形)。決まった順の再生は `test/ask-across-move-and-back-while-receiving.test.ts` (`test/open` から移した) |
+| Reask を受けた呼び出し側は、グループの到着の待ち (`arrive`。全表の範囲なら `waitForReceive` も) からやり直す。`execStep`、`commitLocalStep`、`prepareStep`、`refreshStep` は、もうそうしている。anchor の自分の prepare (`driveStep`) と、DROP の前の確かめ (`unchangedStep`) は、尋ねからやり直し、到着を待たないので、同じ形に直す | 上の緑 (`ENTER_NA` = 1)、`m23p_reask_three_moves` | `m23p_enter_red_reask_at_once` (`boundedReasks`。戻る移動の受け取りの間、尋ね直しが続く)、`m23p_reask_red_anchor` (`noRouteFailure`。範囲が来て、出て行って、戻り始める 3 回の移動だけで、REASKS を使い切る) | `reaskWithoutArrive` (新。anchor と DROP の前の確かめの、いまの形)。入れた名前は `reaskAtOnce`。2026-11-18、`c813697` | 生成器 14 (`a91de81` は seed 1 から 40 の 14 を落とした)。DROP の前の確かめの形は、生成器では作れない (下の実装の節) |
+| REASKS を超えた尋ね直しは、競合ではなく、新しい範囲表のない移動の断り (`migrating` と同じ扱い) で答える。Worker は、期限のうちに、待ってからやり直す | `m23p_reask_bounded` (`waitSafe`、`stmtEnds`) | `m23p_reask_red_conflict` (`noRouteFailure`。いまの `a range kept moving away and back ...` の競合)、`m23p_reask_red_unbounded` (上限がなく、期限も見ない。`stmtEnds` が破れる) | `reaskOverConflicts` (新。いまの形)。入れた名前は `reaskConflict`。2026-11-18、`c813697` | 生成器 15 (`a91de81` は 29 を落とした) |
 
 - 直す形は、M23g が置いた抽象と同じ手を踏む。M23g は、移動が飛んでいる間の持ち主を 0 とし、入口は `NotOwner` で断って、Worker が、いまの持ち主へ送り直すとした。`ENTER_NA` = 1 (尋ね直す) と 3 (M23g の `NotOwner`) の違いは、数える欄だけである。M23g の不変条件と活性が直す形で成り立つのは、そのためである。いまのコードは、この場面を競合に変えていた。
 - 到着の待ちは、グループが届くか、受け取りが終わるまで待つ、と置いた。実装の `arriveStep` は、同じ移動で 2 回まで引き取りを頼み、いまの移動の pull の答えは、グループを届かせるか (行のないグループも piece になる)、受け取りを終えさせる。これは M5d の ASK_AGAIN の結果である (`m5d_red_ask_once`)。M23p は、それを仮定した。
@@ -2047,8 +2048,8 @@ Worker が捨てる形は、捨てた要求の遅れた答えを使わないこ�
 | 規則 | 緑 | 外した赤 | スイッチ | 乱択の検査 |
 |---|---|---|---|---|
 | 受け取り中の子が 1 つの要求を待たせる回数を抑える (MOVE_WAITS。いまの形) | `m23p_wait_impl` (`waitSafe`)、`m23p_wait_impl_delay` (`stmtEnds`) | `m23p_wait_red_no_bound` (`stmtEnds`) | `unboundedMoveWaits` (新) | 足りない。赤には、網が遅らせた文の要求が、受け取りを終えて範囲を出し、また受け取り始めた子に届く形が要る。実装の `waitForReceive` は、待ちから起きてすぐに確かめ直すので、そこで範囲が出て戻ることはない。ほかに、1 つの claim に掛かる複数の範囲が、続けて受け取られる形がある (モデルにない)。生成器 11 の slow は、移動の手順の要求を遅らせるが、文の要求は遅らせない |
-| (推奨) 要求は、文の期限の残りの時間を運ぶ。シャードは、期限が来たら、待ち (受け取り中の子の待ち、前の持ち主への尋ね、尋ね直し) を終えて、新しい範囲表のない移動の断りで答える。Worker は、どの要求の答えも待ち、期限は、断りの後にやり直すかを決めるところで見る (いまのまま) | `m23p_wait_shard`、`m23p_lock_shard`、`m23p_auto_shard`、`m23p_commit_shard` (`waitSafeTimely`。`endsByDeadline` を含む。`witnessShardCut`: シャードの期限が、受け取り中の子の待ちを終えて断る)、`m23p_wait_shard_delay`、`m23p_reask_shard` (`stmtEnds`。MOVE_WAITS と REASKS の上限がなくても) | `m23p_wait_impl` の `endsByDeadline` (いまの形) | `noShardDeadline` (新。いまの形) | 足りない (生成器 16) |
-| Worker は、期限で、待っている要求を捨てない | 上の緑 | `m23p_lock_worker_cut` (`noOrphanLock`)、`m23p_lock_red_late` (`busyNoEffect`。遅れた答えを溜める)、`m23p_auto_red_cut` (`busyNoEffect`。適用した書き込み)、`m23p_commit_red_cut` (`busyNoEffect`。確定した取引) | `workerCutsWaits` (新)、`useLateAnswer` (新) | 選ばない形なので要らない |
+| (推奨) 要求は、文の期限の残りの時間を運ぶ。シャードは、期限が来たら、待ち (受け取り中の子の待ち、前の持ち主への尋ね、尋ね直し) を終えて、新しい範囲表のない移動の断りで答える。Worker は、どの要求の答えも待ち、期限は、断りの後にやり直すかを決めるところで見る (いまのまま) | `m23p_wait_shard`、`m23p_lock_shard`、`m23p_auto_shard`、`m23p_commit_shard` (`waitSafeTimely`。`endsByDeadline` を含む。`witnessShardCut`: シャードの期限が、受け取り中の子の待ちを終えて断る)、`m23p_wait_shard_delay`、`m23p_reask_shard` (`stmtEnds`。MOVE_WAITS と REASKS の上限がなくても) | `m23p_wait_impl` の `endsByDeadline` (いまの形) | `noShardDeadline` (新。いまの形)。2026-11-18、`c813697` | 生成器 16 (`a91de81` は 26 を落とした) |
+| Worker は、期限で、待っている要求を捨てない | 上の緑 | `m23p_lock_worker_cut` (`noOrphanLock`)、`m23p_lock_red_late` (`busyNoEffect`。遅れた答えを溜める)、`m23p_auto_red_cut` (`busyNoEffect`。適用した書き込み)、`m23p_commit_red_cut` (`busyNoEffect`。確定した取引) | `workerCutsWaits` (新)、`useLateAnswer` (新)。入れた名前は `workerCutsWait` (要求は残りを運ばない)。`useLateAnswer` は作らなかった。2026-11-18、`c813697` | 選ばない形なので要らない。再生は `test/entry-reask-and-deadline.test.ts` |
 
 - 推奨は、シャードの期限である。理由は 3 つある。捨てる要求がないので、遅れた答えを見分ける手が要らない。捨てた要求が取引の終わりの後にロックを取ることは、Worker の側では防げず、防ぐには、シャードが終わった取引を覚えて、その後のロックの要求を断る仕組みが要る。autocommit の書き込みと COMMIT は、効き目があるので、Worker は待ちを捨てられない (SQLITE_BUSY は、何も効かせていないことを意味する)。
 - 費用は、要求の形式に残りの時間を足すこと (`PROTOCOL_VERSION` を上げる) と、シャードの待ちに、`Runtime` の時計で期限を付けることである。網の遅れは切らないので、文は、網の遅れの分だけ 5 秒を越え得る。
@@ -2075,7 +2076,7 @@ Worker が捨てる形は、捨てた要求の遅れた答えを使わないこ�
 
 | 規則 | 緑 | 外した赤 | スイッチ | 乱択の検査 |
 |---|---|---|---|---|
-| 中の文と中の確定は、外の文の 1 つの期限を分け合う (いまの形) | `m23p_auto2_impl` (`waitSafe`、`stmtEnds`) | `m23p_auto2_red_fresh_deadline` (`retriesInDeadline`。中の確定が自分の期限を持ち、外の文の期限の後にやり直しを決める) | `innerCommitOwnDeadline` (新) | 足りない (生成器 16) |
+| 中の文と中の確定は、外の文の 1 つの期限を分け合う (いまの形) | `m23p_auto2_impl` (`waitSafe`、`stmtEnds`) | `m23p_auto2_red_fresh_deadline` (`retriesInDeadline`。中の確定が自分の期限を持ち、外の文の期限の後にやり直しを決める) | `innerCommitOwnDeadline` (新)。2026-11-18、`e006738` | 生成器 16 が、いまの形の破れを見つけた (中の文が自分の期限を持った。下の実装の節) |
 | 範囲の移動による断りを、外の文の競合のやり直しの回数 (`retries`) に数えない (いまの形。`2c2d423`) | `m23p_auto2_impl` | `m23p_auto2_red_counted` (`noRouteFailure`) | `rerouteCount` | 生成器 11 の relentless が Worker の exec の要求を止める。複数のシャードに書く autocommit の文の中の確定は止めない |
 | 中の確定のやり直しも `OWN_ABORTED` を使う。外の文が新しい取引でやり直すと、前の取引の中止した試みの intent は、別の取引のものとして競合に数える | `m23p_auto2_impl` (`witnessOwnIgnored`) | `m23p_auto2_red_own` (`noRouteFailure`。中の確定のやり直しも、外の文の新しい取引も、その intent に当たる) | `ownAbortedIntentConflicts` (新) | 生成器 10 は取引の確定だけを作る。autocommit の文の確定は作らない |
 | 1 シャードの書き込みは、Worker が期限で待ちを捨てない | `m23p_auto_impl` (`waitSafe`)、`m23p_auto_shard` (`waitSafeTimely`) | `m23p_auto_red_cut` (`busyNoEffect`) | `workerCutsWaits` (新) | 選ばない形 |
@@ -2193,6 +2194,57 @@ M24e は、M24d に、index の作成と、進める側の知らない取り消�
 1. **案 A (取引に 1 つの home) を入れるか**。推奨は入れることである。送り直しは、元の COMMIT と同じ答え (確定、失敗、移動の後のやり直し) を home の記録から得て、M17 の約束の 2 つの向きが、範囲表に依らずに成り立つ。参加者は変えない。費用は、baton に home を足すこと (`TxnDump` の形式の版を上げる)、home が参加者でないときの往復 1 回、記録をたどる問いの往復 (試みの数まで)、1 シャードの確定を home の外で続けるかの判断 (上の注) である。案 B は、失敗の向きのために、行ごとの印と、それを運ぶ仕組みが要る。
 2. **並んで走る COMMIT の約束を、どちらの形で書くか**。推奨は、結果で見る形 (後に送った COMMIT の答えについての `busyStands`) である。SQLite でも、COMMIT の SQLITE_BUSY は「まだ確定していない」で、取引は開いたままであり、後の COMMIT が確定するのは、その意味に合う。約束には「応答を待たずに同じ baton の COMMIT を重ねて送ると、先の COMMIT が SQLITE_BUSY を答え、後の COMMIT が確定することがある。後に送った COMMIT の答えは、取引が確定したかどうかと合う。2 つをほとんど同時に送ったときは、後の答えも SQLITE_BUSY になり得る。どの答えも、確定の後に SQLITE_BUSY とは言わない」と書く。M23p の形 (`noWrongBusy`) を約束にするなら、試みの間にいる実行を home が覚え、先の実行がそれを待つ仕組みが要る (モデルなし)。
 3. **67 の 3 つの規則を入れるか**。推奨は入れることである。M24 の `KEEP_BUDGET` の約束 (作成は待ちの期限で止めない) を、やり直すかの判断まで通す。費用は、Meta の abort が `waitUntil` を比べること、進める側が時刻を見ずに引き継ぐこと、シャードが期限で待ちを終えたことを覚えることである。
+
+#### 入口の尋ね直しと、シャードの期限の実装 (2026-11-18)
+
+持ち主は、問い 6 と問い 2 を、この節の推奨のとおりに決めた (問い 6 は Reask、問い 2 はシャードの期限)。
+生成器 14、15、16 を先に足し (`73bc8a1`)、規則を入れ (`c813697`。問い 4 の中の文の期限は `e006738`)、再生と、`test/open` から移した再現を足した (`f145073`、`5421fa7`)。
+問い 1、3、4 の残りと生成器 17 は、この切れの外である。
+
+入れたもの。
+- 問い 6 の 1 つ目。同期区間の入口 (`enter`) は、所有の確かめが、受け取り中の範囲のまだ届いていないグループ (`NotArrived`) に当たったら、競合で断らずに `Reask` を投げる。条件の「尋ねた後の要求」は、`asked` か `windows` を持つ要求だが、尋ねない入口 (`lockedExec`、`execAuto` と高速経路の `directStep`) にも、同じ形で入れた。上の 6 の注のとおり、待ちの後に入口がある点で同じで、直す手も同じ (到着の待ちに戻って入り直す) であり、回数も同じ `REASKS` で抑えられる (尋ね直しのたびに、範囲が出て行って戻り始める移動が要る)。`directStep` は、尋ね直しを求められたら高速経路を使わずに返し、`autoStep` が到着の待ちからやり直す。書き込みの守り (`claimed`) と、溜めた書き込みの確かめ (`assertOverlayOwned`) では、競合のままである。スイッチは `enterRefusesUnarrived` (この節の仮の名前は `notArrivedConflicts`)。
+- 問い 6 の 2 つ目。anchor の `driveStep` は、`Reask` の後、グループの到着の待ち (`arrive`) と、全表の範囲なら受け取りの待ち (`waitForReceive`。参加者の prepare の後でも) からやり直す。`unchangedStep` には、到着の待ちと受け取りの待ちを足し、`Reask` の後はそこからやり直す。スイッチは `reaskAtOnce` (仮の名前は `reaskWithoutArrive`)。
+- 問い 6 の 3 つ目。`REASKS` を超えた尋ね直しは、`Migrating` (`migrating: a range kept moving away and back while its former owners were asked`) で断る。anchor は中止を記録してこの理由で答え、参加者の prepare は、行ロックを放さずに `ok: false` で答える。スイッチは `reaskConflict` (仮の名前は `reaskOverConflicts`)。
+- 問い 2 の推奨。文の要求 (`exec`、`execAuto`)、確定の要求 (`commit`、`commitLocal`) と確かめ (`refresh`) が、文の期限までの残り (`left`。`StatementLeft`) を運ぶ (`PROTOCOL_VERSION` 20)。anchor は、参加者への `prepare` と `refresh` に、自分の残りを運ぶ。シャードは、着いたときの自分の時計に残りを足して要求の期限にし、期限が来たら、受け取り中の子の待ち (`waitForReceive`)、グループの到着の待ち (`arrive` の pull)、前の持ち主への尋ね (`history`、`historyRead`) と尋ね直しを終えて、`migrating: the statement's deadline passed while ...` (`Overdue`) で断る。待ちは、殻 (`core.ts` の `cut`) が `Runtime` の時計で切る。待っていた仕事 (引き取り、受け取り、尋ね) は止めない。待たずに済む要求は、期限の後でも答える。グループの到着の待ちを切るのは、モデルの「受け取り中の子に待たされる間」に、グループの到着も入るからである (M23p はグループと範囲の受け取りを分けない。生成器 16 の受け取りの遅い移動では、到着の待ちを切らないと、文が期限と網の遅れより長く掛かる)。行ロックの待ち (`LOCK_WAIT_MS`) は切らない。下の注のとおり、行ロックの待ちで断られた要求は、ロックを 1 つも取っていない。表定義の変更の仕事の要求 (`unchanged`、index の作成の走査) は、残りを運ばない。スイッチは `noShardDeadline` (シャードが残りを読まない)。
+- Worker は、どの要求の答えも待ち、期限の後の断りを `StatementBusy` (SQLITE_BUSY) にする。シャードの期限は、Worker の期限より、要求が網で遅れた分だけ遅い (残りを、着いたときに足す) ので、期限の断りは、Worker の期限の後に届く。Worker が期限で待ちを捨てる形のスイッチは `workerCutsWait` (仮の名前は `workerCutsWaits`。M23p の `CUT` = 1 なので、要求は残りを運ばない)。
+- 生成器 16 が、問い 4 の「中の文と中の確定は、外の文の 1 つの期限を分け合う (いまの形)」の破れを見つけた (seed 1 から 40 の 11)。複数のシャードに書く autocommit の文は、取引として実行し (`Db.transaction`)、最初の計画のまま中の文を送る試み (`dispatch` の `tx.execute`) は、`Txn.statement` のやり直し (`retryMove`) を通らない。範囲の移動による断りは `Db.transaction` に届き、競合と同じに数えて (M23p の `COUNTED`)、新しい取引でやり直した。新しい取引の中の文は、外の文の期限ではなく、最初の要求のときに自分の期限を決めた (`Txn.deadline` が外の文の期限を見なかった。`SHARED` の破れ)。文は 14.9 秒掛かった。いまは、`Txn.deadline` が外の文の期限を使い、`Db.transaction` は、範囲の移動による断りを数えずに、外の文の期限のうちは少し待ってからやり直し、期限の後は `StatementBusy` にする。スイッチは `innerCommitOwnDeadline` (中の文と中の確定が自分の期限を持つ。`m23p_auto2_red_fresh_deadline`) で、数える形は、いままでの `rerouteCount` が持つ。
+- 再現 `test/open/ask-across-move-and-back-while-receiving.test.ts` は、`test/` へ移した。生成器 11 は、`group not arrived` を伏せない。
+
+生成器。
+- 14 (`test/history.ts` の `AskChaos` の anchor)。Worker の 2PC の COMMIT が飛んでいる anchor が、持ち主として前の持ち主に尋ねる要求を止め、止めている間に、尋ねた範囲を出してから、anchor の pull を止めたまま戻し始め、anchor が受け取り中になってから尋ねを届ける。判定は、`group not arrived` と `REASKS` を超えた競合が利用者に返らないことと、`REASKS` を超えたと答えるシャードがないこと (1 つの尋ねの間に範囲は 2 回しか動かない) である。DROP の前の確かめの形は、生成器では作れない。Meta は、表定義の遷移が開いている間、移動を始めない (`move-waits-ddl`。`test/entry-reask-and-deadline.test.ts` の最後の試験が確かめる)。その形は、シャードの入口を直に呼んで再生した。
+- 15 (`AskChaos` の storm)。1 つの要求の持ち主としての尋ねを、合わせて 10 回止め (Worker が送り直した同じ読みの尋ねも数える)、止めるたびに範囲を出して戻し、受け取り終えてから届ける。止めている間は、背景の移動を始めない。判定は、`REASKS` を超えた競合が利用者に返らないこと、期限の SQLITE_BUSY が 5 秒より前に返らないこと、文が期限と網の遅れの合計より長く掛からないことである。尋ねを 10 回止めても、文は 0.5 秒ほどで終わり、期限は、尋ね直しの上限より先には来ない。
+- 16 (`RunOpts.autocommit`)。生成器 11 の slow の形 (移動の手順の要求を、最大 8 秒遅らせる) に、autocommit の文 (全表の読み、主キーの読み、1 シャードの書き込み、全表の書き込み) を並べ、取引の文、COMMIT、autocommit の文の掛かった時間を、期限と網の遅れの合計 (`LATE_SLACK_MS` = 100 ms。Worker の要求と応答は、網で 3 ms までしか遅れない) と比べる。
+- 持ち主としての尋ねだけを止める (`ownAsk`。前の持ち主として尋ねられたシャードが、さらに前の持ち主に尋ねる要求は、同じ送り手と範囲と時刻を運ぶ)。
+
+| 生成器 (seed 1 から 40。入れた後は、seed 1 から 200 でも 0) | `a91de81` | 入れた後 |
+|---|---|---|
+| 11 (relentless と slow の 80 の実行) | 0 (seed 83 と 163 で `group not arrived`) | 0 |
+| 14 | 14 (COMMIT が `conflict: group not arrived`) | 0 |
+| 15 | 29 (文が `conflict: a range kept moving away and back`) | 0 |
+| 16 | 26 (文が 5.7 秒から 13 秒掛かって答えた) | 0 (既定の seed のいちばん長い文は 5,003 ms) |
+
+スイッチごとの、生成器が落とした seed の数 (seed 1 から 40。入れた後のコードに 1 つずつ入れた。生成器 11 は relentless と slow の 80 の実行)。
+
+| スイッチ | 11 | 14 | 15 | 16 |
+|---|---|---|---|---|
+| `enterRefusesUnarrived` | 0 | 14 | 6 | 0 |
+| `reaskAtOnce` | 0 | 9 | 0 | 0 |
+| `reaskConflict` | 0 | 0 | 34 | 0 |
+| `reaskAtOnce` と `reaskConflict` | 0 | 9 | 34 | 0 |
+| `noShardDeadline` | 0 | 0 | 0 | 26 |
+| `workerCutsWait` | 0 | 0 | 0 | 4 |
+| `innerCommitOwnDeadline` | 0 | 0 | 0 | 0 |
+| `rerouteCount` (いままでのスイッチ。生成器 16 だけ流した) | | | | 25 |
+| `rerouteCount` と `innerCommitOwnDeadline` (`e006738` の前の形。生成器 16 だけ流した) | | | | 25 |
+
+`enterRefusesUnarrived` で、生成器 11 は seed 1 から 40 では落ちない (見つけた seed は 83 と 163 である)。
+`innerCommitOwnDeadline` だけでは、どの生成器も落ちない。`Db.transaction` が、範囲の移動による断りを数えずに外の文の期限で抑えるので、中の文が自分の期限を持っても、文は期限に終わる。生成器 16 が見つけた形を戻すのは `rerouteCount` (数える形) で、それだけで 25 を落とす。`innerCommitOwnDeadline` の破れは、再生 (中の確定が、外の文の期限の後にやり直す) だけが見る。
+`workerCutsWait` は、生成器 16 の 4 つで、捨てた要求が後で答えて、文が期限と網の遅れより長く掛かったものとして見つかる。SQLITE_BUSY と答えた書き込みと COMMIT が後で効くことは、再生だけが確かめる。
+
+注。
+- `useLateAnswer` (Worker が捨てた要求の遅れた答えを使う) と、`MOVE_WAITS` と `REASKS` の上限を外すスイッチは、作らなかった。前者は、選ばなかった形 (`workerCutsWait`) の中の、もう 1 つの欠陥である。後の 2 つは、シャードの期限の下では、活性のためには要らず (`m23p_wait_shard_delay`、`m23p_reask_shard`)、実装の誤りへの守りとして残した。外した赤 (`m23p_wait_red_no_bound`、`m23p_reask_red_unbounded`) は、期限を切らない形のもので、再生には、網が遅らせた文の要求が、受け取りを終えて範囲を出し、また受け取り始めた子に届く形が要る (上の 2 の表の注)。
+- 悲観の書き込みの行ロックの待ち。`lockedStep` は、ロックを、文の行が全部空いたときにまとめて与える。行ロックの待ちで断られた要求 (`lock wait timeout`) と、期限で断られた要求は、ロックを 1 つも取っていない (書き込み禁止に当たった行のロックは、`heldAtFence` が与えて、Worker が unlock の宛先に数える)。だから、上の 2 の注の `REG_SEND` は、この形では要らない。
+- 期限の断りは、`migrating:` で始まる。Worker の autocommit の文、取引の文、COMMIT のやり直しは、どれも、この断りを、期限の前なら待ってやり直し、期限の後なら SQLITE_BUSY にする。利用者に `migrating` は返らない。`test/history.test.ts` の seed ごとの試験を seed 1 から 200 で流した 3,200 の実行 (生成器 9、11、14、15、16 を含む) で、`scripts/refusal-table.mjs` の数えの、取引の文、COMMIT、接続の文の `not owner`、`migrating`、`group not arrived`、尋ね直しの上限の競合は、どれも 0 だった。期限の SQLITE_BUSY は、生成器 16 の取引の文 730、COMMIT 18、autocommit の文 210 で、どれも 5 秒より前ではなく、期限と網の遅れより長く掛かった文はない。
 
 ## 持ち主の判断が要ること
 
