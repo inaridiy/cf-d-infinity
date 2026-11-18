@@ -726,9 +726,10 @@ export class SimCluster implements Cluster {
 
   private boot(id: string): void {
     this.inflight.set(id, new Set());
+    const backend = this.backends.get(id)!;
     this.cores.set(id, new ShardCore({
       id,
-      backend: this.backends.get(id)!,
+      backend,
       clock: { now: () => (this.o.now?.() ?? this.time) + this.ahead + (this.o.skewMs?.(id) ?? 0) },
       runtime: this.runtime,
       peer: (to) => this.stub(id, to),
@@ -755,7 +756,12 @@ export class SimCluster implements Cluster {
         this.spanEscapes.push(e);
         allSpanEscapes.push(e);
       },
-      writeCheck: this.o.noSpanCheck ? undefined : (e) => this.checkWrites(e),
+      // 再起動した古い instance (backend が fenced) の続きは、書き込みの守りまで進んでも、何も書けない (backend の読み書きが、どれも
+      // fenced instance で失敗する)。その instance のメモリは古い範囲表のままなので、いまの記録で確かめると、書かれない行を報告する
+      // (2026-11-18。前の持ち主への尋ねを待つ間に再起動した commitLocal。move-returns の generator 4、seed 190)。確かめない。
+      writeCheck: this.o.noSpanCheck ? undefined : (e) => {
+        if (!backend.fenced) this.checkWrites(e);
+      },
     }));
   }
 
