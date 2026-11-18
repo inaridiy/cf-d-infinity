@@ -569,6 +569,13 @@ export interface CarriedLock {
  */
 export interface Forwarded {
   epoch: number;
+  /**
+   * 延長の転送だけが運ぶ。送ったシャードの、保存した記録 (__carried) で、その移動で運んだロックの lease が、延長が届いたときに、まだ
+   * 生きていた (モデル M23n の m23n_slow_live)。受け取る側は、印のある延長だけを、ロックより先に届いた延長として覚える。pull の応答が
+   * 飛んでいる間に lease が切れた後の延長を覚えると、期限の過ぎたロックが、届いたときに生き返る (m23n_slow_today)。親のメモリの写しの
+   * ロックで決めると、応答が飛んでいる間に親が再起動したとき、生きているロックの延長を落とす (m23n_slow_copy_gate)。
+   */
+  live?: true;
   relock?: CarriedLock[];
 }
 
@@ -1058,6 +1065,33 @@ export interface Faults {
    * 延長と unlock を転送しなくなる。
    */
   carriedInMemory?: boolean;
+  /**
+   * 受け取る側が、先に届いた延長を、親の記録で運んだロックが生きていたかに依らずに覚え、親は、記録の lease を、生きているかを見ずに
+   * 延ばす (2026-11-18 までの形。M23n の m23n_slow_today)。pull の応答が飛んでいる間に lease が切れ、その後の文の延長が転送されると、
+   * 届いた期限の過ぎたロックが生き返り、別の接続の書き込みが、分割した置き場所でだけ待つ。
+   */
+  earlyRenewUngated?: boolean;
+  /**
+   * 親が、延長の転送で延ばした記録の lease を、保存 (sync) を待たずに転送する。転送の後、保存の前に親が再起動すると、記録の lease は前の
+   * 期限に戻り、その期限の後の延長に生きていた印が付かず、子は、pull の応答が飛んでいる間の、生きているロックの延長を覚えない。
+   */
+  forwardBeforeStored?: boolean;
+  /**
+   * 転送として届いた延長と unlock を、届いた移動より後の移動の記録に限らず、全部の記録へ転送する (M23n の規則 1 を外す。m23n_red_no_order)。
+   * 範囲の一部だけが前の持ち主へ戻ると、2 つのシャードが互いへ運んだ記録を持ち、延長が 2 つのシャードの間を回り続ける。
+   */
+  forwardToAllRecords?: boolean;
+  /**
+   * ロックが、前に運び出したシャードへ戻ってきても、前の移動の記録を消さない (M23n の規則 2 を外す。m23n_red_keep_record)。ロックを全部
+   * 持つシャードが、届いた延長と unlock を、ロックのない前の宛先へ転送する (1 往復の無駄。安全は破れない)。
+   */
+  keepReturnedRecords?: boolean;
+  /**
+   * 範囲の移動が、行がなく生きている行ロックだけがあるグループを列挙しない (M23n の規則 3 を外す。m23n_red_no_lock_only_insert、
+   * m23n_red_no_lock_only_read)。まだ確定していない INSERT と、ない行のロック読みのロックが親に取り残され、別の接続の書き込みは、動いた
+   * 置き場所でだけ待たない。
+   */
+  skipLockOnlyGroups?: boolean;
   /** anchor が、committed の記録の確定 (sync) を待たずに phase 2 と応答を送る (モデル m3_red)。 */
   phase2BeforeSync?: boolean;
   /** 変更ログの世代を DROP しても logLowWater を上げない。消した commit は、再起動の後の検証から見えなくなる (モデル m8_red_drop)。 */
@@ -1155,8 +1189,13 @@ export class ReadTooOld extends Error {
 // 生きている行ロック (locks) を、取引の lease の版と期限と一緒に運ぶ。ロックを運んだ親は、延長 (renew) と unlock を、運んだ先へ転送する
 // (via)。版 12 の親はロックを運ばず、版 12 の子は運ばれたロックを入れないので、版 12 の要求は受け付けない。版 13 は飛ばした (同じ日に
 // ほかの切れも版を上げるので、合わせるときに数え直す)。
-export const PROTOCOL_VERSION = 14;
-export const MIN_PROTOCOL_VERSION = 14;
+// 版 17 (2026-11-18): 延長の転送が、送ったシャードの保存した記録で、運んだロックの lease がまだ生きていたことを運ぶ (Forwarded.live。
+// docs/design-refresh-across-move.md の「不変条件 F の残り」、モデル M23n の m23n_slow_live)。受け取る側は、印のある延長だけを、ロックより
+// 先に届いた延長として覚える。版 14 の親は印を付けないので、版 17 の子は、その親の延長を覚えず、応答が飛んでいる間に延ばしたロックが、
+// 最初の lease で切れる。版 14 の子は印を見ないので、切れたロックを生き返らせる。版 14 の要求は受け付けない。版 15 と 16 は、同じ日に
+// ほかの切れが使う (合わせるときに数え直す)。
+export const PROTOCOL_VERSION = 17;
+export const MIN_PROTOCOL_VERSION = 17;
 
 export class VersionSkew extends Error {
   readonly retryable = true;

@@ -609,6 +609,9 @@ export interface DrainFrame {
  */
 export interface LeaseFrame {
   req: { txn: string; lease?: TxnLease; via?: Forwarded };
+  /** 記録の lease を延ばしたので、保存を待ってから送る転送 (leaseStep)。 */
+  calls?: PeerCall[];
+  stored?: Outcome<unknown>;
   sent?: true;
   out?: Outcome<unknown>;
 }
@@ -2324,7 +2327,8 @@ export class ShardKernel {
     for (const [g, k] of this.moved) if (k.epoch === epoch) add(g);
     // 生きている行ロックだけがあるグループも運ぶ (不変条件 F)。取引が入れて、まだ確定していない行のロックと、ない行のロック読みである。
     // 行はシャードの表にないので、上の列挙に出ない。運ばないと、ロックが親に取り残される。欠陥のスイッチ locksStayOnMove は運ばない。
-    if (!this.faults.locksStayOnMove) for (const g of this.lockedGroups()) add(g);
+    // skipLockOnlyGroups (M23n の規則 3 を外す) は、ロックだけのグループを挙げない。
+    if (!this.faults.locksStayOnMove && !this.faults.skipLockOnlyGroups) for (const g of this.lockedGroups()) add(g);
     return { groups: out, cursor: null };
   }
 
@@ -2838,9 +2842,11 @@ export class ShardKernel {
 
   /**
    * 受け取ったロックが、前の移動でこのシャードから運んだものなら (範囲が前の持ち主へ戻った)、その記録を消す。ロックは、ここにある。
-   * 残すと、延長と unlock を、ロックのない前の宛先へ転送し続ける。
+   * 残すと、延長と unlock を、ロックのない前の宛先へ転送し続ける (M23n の規則 2、noHomeForward)。
+   * 欠陥のスイッチ keepReturnedRecords は消さない。
    */
   private dropReturnedRecords(r: Receiving, locks: readonly CarriedLock[]): void {
+    if (this.faults.keepReturnedRecords) return;
     for (const lk of locks) {
       const list = this.carried.get(lk.txn);
       if (!list) continue;
@@ -2859,21 +2865,34 @@ export class ShardKernel {
    *   3. その取引のロックを運んだ記録があれば、運んだ先へ転送し (FWD_RENEW、FWD_UNLOCK)、答えを待つ。転送として届いたものは、それより後の
    *      移動の記録にだけ転送する (forwardsOf)。unlock を待つのは、unlock を返した後に来た別の接続の書き込みが、運んだ先のロックに当たらない
    *      ようにするためである。転送が失敗しても、この要求は失敗させない (届かなかった先のロックは、lease の期限で切れる)。
-   * unlock は、転送した記録を消す。延長は、記録の lease の期限を進める (記録を消してよい時刻の元である)。
-   * 欠陥のスイッチ renewNotForwarded と unlockNotForwarded は、転送しない。
+   * unlock は、転送した記録を消す。延長は、記録の lease の期限を進める (記録を消してよい時刻の元である)。記録の lease が切れていれば
+   * 進めず、転送する延長に、生きていた印を付けない (M23n の m23n_slow_live。forwardsOf と noteRenewed)。
+   * 欠陥のスイッチ renewNotForwarded と unlockNotForwarded は、転送しない。forwardToAllRecords (M23n の規則 1 を外す) は、届いた転送も、
+   * 全部の記録へ転送する。
    */
   private leaseStep(f: LeaseFrame): Step<void, LeaseFrame> {
     if (f.sent) return done(undefined);
+    if (f.calls) {
+      f.sent = true;
+      return attempt({ kind: "peers", calls: f.calls }, "out");
+    }
     const { txn, lease, via } = f.req;
     if (lease) this.extend(txn, lease);
     else this.releaseLocks(txn);
     if (via) this.forwardArrived(lockIdOf(txn), via, lease);
     if (lease ? this.faults.renewNotForwarded : this.faults.unlockNotForwarded) return done(undefined);
-    const after = via?.epoch ?? -1;
+    const after = this.faults.forwardToAllRecords ? -1 : (via?.epoch ?? -1);
+    // 印は、記録の lease を進める前に決める (進めた後なら、切れていた記録も生きて見える)。
     const calls = this.forwardsOf(txn, after, lease);
     if (calls.length === 0) return done(undefined);
-    if (lease) this.noteRenewed(lockIdOf(txn), lease, after);
-    else this.dropRecords(lockIdOf(txn), after);
+    // 欠陥のスイッチ forwardBeforeStored は、保存を待たずに転送する。
+    if (lease && this.noteRenewed(lockIdOf(txn), lease, after) && !this.faults.forwardBeforeStored) {
+      // 延ばした記録の lease を保存してから転送する。転送の後に保存の前で再起動すると、記録の lease は前の期限に戻り、その期限の後の延長に
+      // 生きていた印が付かず、子は、生きているロックの延長を覚えない (M23n は、記録の書き換えを、転送と同じ 1 歩で保存されるものとした)。
+      f.calls = calls;
+      return attempt({ kind: "sync" }, "stored");
+    }
+    if (!lease) this.dropRecords(lockIdOf(txn), after);
     f.sent = true;
     return attempt({ kind: "peers", calls }, "out");
   }
@@ -2882,36 +2901,53 @@ export class ShardKernel {
    * 取引 txn の延長か unlock を、ロックを運んだ先へ転送する要求。移動の epoch が after より大きい記録にだけ送る。範囲が前の持ち主へ戻ると、
    * 2 つのシャードが、互いへ運んだ記録を持つことがある (前の移動の記録は、ロックが戻ってきたときに消すが、戻る前に切れたロックの記録は
    * 残る)。転送を記録の新しい順にしか進めなければ、2 つのシャードの間を回らない。運んだ先と移動ごとに、1 つ送る。
+   * 延長の転送には、その運んだ先と移動の記録の lease が、いまも生きていれば印を付ける (Forwarded.live。M23n の m23n_slow_live)。記録は
+   * 保存したもの (__carried の until と lease_epoch。起動のときに読み戻す) で、メモリのロックの写しではない。写しは、pull の応答が
+   * 飛んでいる間の再起動で消えるが、運んだロックは飛び続けるからである (m23n_slow_copy_gate)。延長は、印がなくても転送する (受け取る側の
+   * 生きているロックは、延長で延びる。印が決めるのは、ロックより先に届いた延長として覚えるかだけである)。
    */
   private forwardsOf(txn: string, after: number, lease: TxnLease | undefined): PeerCall[] {
     const id = lockIdOf(txn);
-    const by = new Map<string, { dest: string; epoch: number; relock: CarriedLock[] }>();
+    const now = this.deps.clock.now();
+    const by = new Map<string, { dest: string; epoch: number; live: boolean; relock: CarriedLock[] }>();
     for (const x of this.carried.get(id) ?? []) {
       if (x.epoch <= after || x.dest === this.id) continue;
       const k = `${x.dest}\0${x.epoch}`;
-      const e = by.get(k) ?? { dest: x.dest, epoch: x.epoch, relock: [] };
+      const e = by.get(k) ?? { dest: x.dest, epoch: x.epoch, live: false, relock: [] };
+      e.live ||= x.until > now;
       e.relock.push({ table: x.table, pk: x.pk, txn: id, start: x.start, ...(x.holds ? { holds: x.holds } : {}), epoch: x.leaseEpoch, until: x.until });
       by.set(k, e);
     }
     return [...by.values()].map((e) => {
-      const via: Forwarded = { epoch: e.epoch, ...(this.faults.relockOnRenew && lease ? { relock: e.relock } : {}) };
+      const via: Forwarded = { epoch: e.epoch, ...(lease && e.live ? { live: true as const } : {}), ...(this.faults.relockOnRenew && lease ? { relock: e.relock } : {}) };
       return lease ? this.peer(e.dest, "renew", { txn, lease, via }) : this.peer(e.dest, "unlock", { txn, via });
     });
   }
 
-  /** 転送した延長で、記録の lease の期限を進める (版が新しいときだけ)。after より後の移動の記録である。 */
-  private noteRenewed(txn: string, lease: TxnLease, after: number): void {
-    const until = this.deps.clock.now() + lease.ms;
+  /**
+   * 転送した延長で、記録の lease の期限を進める (版が新しいときだけ)。after より後の移動の記録である。進めるのは、lease がまだ生きている
+   * 記録だけである (M23n の m23n_slow_live)。切れた記録を進めると、次の延長の転送に生きていた印が付き、期限の過ぎたロックを生き返らせる。
+   * メモリの記録と表の記録は、同じ条件で進める (表だけが古いと、再起動の後に、生きていたロックの記録が切れて見える)。
+   * 表の記録を書き換えたら true を返す (呼び出し側が、保存を待ってから転送する)。
+   * 欠陥のスイッチ earlyRenewUngated は、生きているかを見ずに進める (2026-11-18 までの形)。
+   */
+  private noteRenewed(txn: string, lease: TxnLease, after: number): boolean {
+    const now = this.deps.clock.now();
+    const until = now + lease.ms;
+    const ungated = Boolean(this.faults.earlyRenewUngated);
     let changed = false;
     for (const x of this.carried.get(txn) ?? []) {
-      if (x.epoch <= after || lease.epoch <= x.leaseEpoch) continue;
+      if (x.epoch <= after || lease.epoch <= x.leaseEpoch || (!ungated && x.until <= now)) continue;
       x.until = until;
       x.leaseEpoch = lease.epoch;
       changed = true;
     }
-    if (changed && !this.faults.carriedInMemory) {
-      this.b.exec(`UPDATE __carried SET until = ?, lease_epoch = ? WHERE txn = ? AND epoch > ? AND lease_epoch < ?`, until, lease.epoch, txn, after, lease.epoch);
-    }
+    if (!changed || this.faults.carriedInMemory) return false;
+    this.b.exec(
+      `UPDATE __carried SET until = ?, lease_epoch = ? WHERE txn = ? AND epoch > ? AND lease_epoch < ? AND (? OR until > ?)`,
+      until, lease.epoch, txn, after, lease.epoch, ungated ? 1 : 0, now,
+    );
+    return true;
   }
 
   /** unlock を転送した記録を消す。after より後の移動の記録である。 */
@@ -2926,8 +2962,11 @@ export class ShardKernel {
    * 転送として届いた延長か unlock (via)。この移動を受け取り中なら、ロックより先に届いた転送として覚える (EARLY)。この移動のロックが、
    * もう届いていても覚える (同じ取引のロックが、別のグループで後から届くことがある)。受け取り中でなければ、覚えない (その移動の piece は、
    * もう受け取らない)。
-   * 欠陥のスイッチ noEarlyUnlock は覚えない。relockOnRenew は、延長が届いたとき、運ばなかったロックを、その行のグループを受け取った後なら
-   * 与え直す (M23e の CARRY = 2)。
+   * 延長は、送った親の記録で、運んだロックの lease がまだ生きていたもの (via.live) だけを覚える (M23n の m23n_slow_live)。印のない延長を
+   * 覚えると、pull の応答が飛んでいる間に lease が切れた後の延長で、届いた期限の過ぎたロックが生き返る (m23n_slow_today)。unlock は、
+   * いつも覚える。
+   * 欠陥のスイッチ noEarlyUnlock は覚えない。earlyRenewUngated は、印を見ずに延長を覚える。relockOnRenew は、延長が届いたとき、運ばなかった
+   * ロックを、その行のグループを受け取った後なら与え直す (M23e の CARRY = 2)。
    */
   private forwardArrived(txn: string, via: Forwarded, lease: TxnLease | undefined): void {
     const receivingIt = this.incoming.some((x) => x.epoch === via.epoch);
@@ -2941,6 +2980,7 @@ export class ShardKernel {
       }
     }
     if (!receivingIt || this.faults.noEarlyUnlock) return;
+    if (lease && !via.live && !this.faults.earlyRenewUngated) return;
     const k = carriedKey(txn, via.epoch);
     const memo = this.early.get(k) ?? { released: false };
     if (!lease) memo.released = true;

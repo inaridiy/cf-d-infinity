@@ -69,6 +69,10 @@ const SHARD = [
   // 行ロックを運ぶ規則のスイッチ (docs/design-refresh-across-move.md の不変条件 F、M23e)。見つけるのは生成器 8 (test/placement-differential.test.ts の
   // 「generator 8」。--harness placement-differential --name "generator 8" で選ぶ)。
   "locksStayOnMove", "relockOnRenew", "freshCarriedLease", "renewNotForwarded", "unlockNotForwarded", "noEarlyUnlock", "carriedInMemory",
+  // 行ロックを運ぶ規則のうち、M23n が確かめたもの (docs/design-refresh-across-move.md の「不変条件 F の残り」)。earlyRenewUngated と
+  // forwardBeforeStored は、先に届いた延長の印。forwardToAllRecords、keepReturnedRecords、skipLockOnlyGroups は、実装が M23e に足した規則 1 から 3。
+  // keepReturnedRecords は安全を破らない (無駄な転送の往復だけ)。生成器 8 の return の形の、戻ってきたロックの転送の確かめが見つける。
+  "earlyRenewUngated", "forwardBeforeStored", "forwardToAllRecords", "keepReturnedRecords", "skipLockOnlyGroups",
 ];
 const OTHER = [
   "rowSpanDespiteUnique", "repinOnRestore", "replayAcrossSchemaChange", "dropWithoutGuard", "noImplicitCommit", "ddlAfterFailedCommit",

@@ -28,7 +28,8 @@ function wireSample(): string {
   } satisfies Partial<ExecReq>;
   const renew: Parameters<ShardApi["renew"]>[0] = { txn: "t-1", lease: { epoch: 3, ms: 7500 } };
   // 行ロックを移動で運んだシャードは、延長と unlock を、運んだ先へ、運んだ移動の epoch を付けて転送する (版 14 から。不変条件 F)。
-  const forwarded: [Parameters<ShardApi["renew"]>[0], Parameters<ShardApi["unlock"]>[0]] = [{ ...renew, via: { epoch: 11 } }, { txn: "t-1", via: { epoch: 11 } }];
+  // 延長の転送は、送ったシャードの記録で、運んだロックの lease がまだ生きていたことを運ぶ (版 17 から。M23n の m23n_slow_live)。
+  const forwarded: [Parameters<ShardApi["renew"]>[0], Parameters<ShardApi["unlock"]>[0]] = [{ ...renew, via: { epoch: 11, live: true } }, { txn: "t-1", via: { epoch: 11 } }];
   // 読みの時刻を進める確かめも、読んだ表の epoch を運ぶ (版 10 から)。確かめは、宛先を決めた範囲表の epoch も運ぶ (版 12 から。
   // docs/design-refresh-across-move.md の不変条件 D)。
   const refresh: Parameters<ShardApi["refresh"]>[0] = { txn: "t-1", spans: [{ kind: "table", table: "t" }], from: 5, to: 9, deps: [{ name: "t", epoch: 4 }], epoch: 7 };
@@ -104,6 +105,8 @@ const WIRE: Record<number, string> = {
   12: "e11464fe095c8a81",
   // 版 13 は飛ばした (同じ日にほかの切れも版を上げるので、合わせるときに数え直す)。
   14: "ad15405a6a67e3d5",
+  // 版 15 と 16 は、同じ日にほかの切れが使う (合わせるときに数え直す)。
+  17: "731f8da5f1a89203",
 };
 
 describe("protocol version", () => {

@@ -257,6 +257,41 @@ export async function renewedAfterRestart(faults?: Faults) {
   return { read, rollback, w: w.r.outcome, wWaitedForRollback: w.r.at >= 9000 };
 }
 
+/**
+ * ロックだけのグループ (M23n の規則 3。m23n_green_insert と m23n_green_lockread、m23n_red_no_lock_only_insert の strandedTest)。L が、まだない
+ * 行 X を入れる (insert) か、BEGIN IMMEDIATE で、ない行 X を主キーで読む (read)。行は COMMIT まで Worker が溜めるか、もともとないので、シャードの
+ * 表にはロックしかない。グループを列挙するときに、ロックのあるグループも挙げなければ、ロックは s0 に取り残される。W は INSERT OR REPLACE で X を
+ * 書き、L の ROLLBACK (2 秒) まで待つ。
+ */
+export async function lockOnly(kind: "insert" | "read", faults?: Faults) {
+  const c = new SimCluster({ shards: 1, faults });
+  const db = new Db(c);
+  await db.ddl("CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
+  await c.settle();
+  const ids = Array.from({ length: 40 }, (_v, i) => i + 1).sort((a, b) => token(a) - token(b));
+  const X = ids.at(-1)!;
+  const L = new Db(c, { retries: 0 });
+  if (kind === "insert") {
+    await L.query("BEGIN");
+    await L.query("INSERT INTO a VALUES (?, 1)", [X]);
+  } else {
+    await L.query("BEGIN IMMEDIATE");
+    await L.query("SELECT v FROM a WHERE id = ?", [X]);
+  }
+  const cut = Math.floor(token(X) / SUBSLOTS) * SUBSLOTS;
+  await split(c, "s0", "s1", { range: { start: cut, end: regionsOf((await c.catalog()).routing, "s0").find((x) => token(X) >= x.start && token(X) < x.end)!.end } });
+  const t0 = c.runtime.now();
+  let doneAt = -1;
+  const w = outcome(new Db(c).query("INSERT OR REPLACE INTO a VALUES (?, 1000)", [X])).then((x) => {
+    doneAt = c.runtime.now() - t0;
+    return x;
+  });
+  await c.sleep(2000);
+  const rollback = await outcome(L.query("ROLLBACK"));
+  return { rollback, w: await w, waitedForRollback: doneAt >= 2000 };
+}
+export const LOCK_ONLY = { rollback: "ok", w: "ok", waitedForRollback: true };
+
 describe("a row lock moves with its row when the row's range moves (invariant F, M23e)", () => {
   it("the new owner holds the moved lock, and another connection's write waits for the transaction (CARRY)", async () => {
     expect(await carried()).toEqual(CARRIED);
@@ -295,28 +330,11 @@ describe("a row lock moves with its row when the row's range moves (invariant F,
   });
 
   it("a lock on a row the shard does not store yet (an uncommitted INSERT) moves too", async () => {
-    // L が、まだない行 X' を入れる。行は COMMIT まで Worker が溜めるので、シャードの表にはロックしかない。グループを列挙するときに、ロックの
-    // あるグループも挙げなければ、ロックは s0 に取り残される。
-    const c = new SimCluster({ shards: 1 });
-    const db = new Db(c);
-    await db.ddl("CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
-    await c.settle();
-    const ids = Array.from({ length: 40 }, (_v, i) => i + 1).sort((a, b) => token(a) - token(b));
-    const X = ids.at(-1)!;
-    const L = new Db(c, { retries: 0 });
-    await L.query("BEGIN");
-    await L.query("INSERT INTO a VALUES (?, 1)", [X]);
-    const cut = Math.floor(token(X) / SUBSLOTS) * SUBSLOTS;
-    await split(c, "s0", "s1", { range: { start: cut, end: regionsOf((await c.catalog()).routing, "s0").find((x) => token(X) >= x.start && token(X) < x.end)!.end } });
-    const t0 = c.runtime.now();
-    let doneAt = -1;
-    const w = outcome(new Db(c).query("INSERT OR REPLACE INTO a VALUES (?, 1000)", [X])).then((x) => {
-      doneAt = c.runtime.now() - t0;
-      return x;
-    });
-    await c.sleep(2000);
-    await L.query("ROLLBACK");
-    expect({ w: await w, waitedForRollback: doneAt >= 2000 }).toEqual({ w: "ok", waitedForRollback: true });
+    expect(await lockOnly("insert")).toEqual(LOCK_ONLY);
+  });
+
+  it("a lock that a locking read took on a missing row moves too (M23n's m23n_green_lockread)", async () => {
+    expect(await lockOnly("read")).toEqual(LOCK_ONLY);
   });
 
   it("a writer that waited at the parent before the move waits at the new owner after it, and writes when the transaction ends", async () => {
@@ -383,12 +401,122 @@ describe("a lock moves with its row whatever the row's key is", () => {
 
 // 転送の向き (kernel.ts の forwardsOf)。転送として届いた延長と unlock は、それより後の移動の記録にだけ転送する。範囲が前の持ち主へ戻ると、
 // 2 つのシャードが互いへ運んだ記録を持つことがあり、向きを決めなければ、転送が 2 つのシャードの間を回る。M23e の移動は 1 回なので、
-// この規則はモデルにない。
+// この規則はモデルにない (M23n が、後から確かめた。M23n の規則 1)。範囲が戻る形は M23n の規則 2 (戻ってきたロックの記録を消す) の再生でもある。
+/** 範囲の全体を、from から to へ動かす (1 シャードから始めた範囲表で)。 */
+const moveWhole = (c: SimCluster, from: string, to: string) => split(c, from, to, { range: { start: 0, end: REGION_TOKENS } });
+/** 延長と unlock の転送の列 (送り元と宛先)。 */
+const forwards = (c: SimCluster) => c.net.log.filter((m) => (m.method === "renew" || m.method === "unlock") && (m.req as { via?: unknown }).via !== undefined)
+  .map((m) => `${String(m.method)} ${m.from}->${m.to}`);
+/** 転送を数え、cap を超えたものは届けない (転送が 2 つのシャードの間を回ると、仮想の時刻が進まないまま、出来事だけが増える)。 */
+function capForwards(c: SimCluster, cap: number): { over: boolean } {
+  const out = { over: false };
+  let n = 0;
+  c.net.drop = (m) => {
+    if ((m.method !== "renew" && m.method !== "unlock") || (m.req as { via?: unknown }).via === undefined) return false;
+    if (++n <= cap) return false;
+    out.over = true;
+    return true;
+  };
+  return out;
+}
+/** 転送の列。長ければ数だけにする (回り続けた転送)。 */
+const forwardsShort = (c: SimCluster) => (forwards(c).length > 6 ? `${forwards(c).length} forwards` : forwards(c));
+
+/**
+ * 範囲が戻る (M23n の規則 2。m23n_green_return の returnTest、m23n_red_keep_record の roundTripTest)。L が行 1 をロックし、範囲の全体が s0
+ * から s1 へ動いて、s0 へ戻る。ロックは s0 に帰り、s0 は前の移動の記録を消す。延長を、s0 (Worker が送る先) と、s1 (前の宛先) の両方へ直に
+ * 送る。どちらも返り、転送は s1 から s0 への 1 つだけである。記録を消さなければ、s0 へ送った延長が s1 へ転送され、s1 から s0 へ戻る (1 往復の
+ * 無駄。M23n の noHomeForward)。
+ */
+export async function returned(faults?: Faults) {
+  const c = new SimCluster({ shards: 1, faults });
+  const db = new Db(c);
+  await db.ddl("CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
+  await db.query("INSERT INTO a VALUES (1, 10), (2, 20)");
+  await c.settle();
+  const L = new Db(c, { retries: 0 });
+  await L.query("BEGIN IMMEDIATE");
+  await L.query("SELECT v FROM a WHERE id = 1");
+  const txn = (c.net.log.find((m) => m.method === "exec" && (m.req as ExecReq).lock !== undefined)!.req as ExecReq).lock!.txn;
+  await moveWhole(c, "s0", "s1");
+  await moveWhole(c, "s1", "s0");
+  const records = (id: string) => c.backends.get(id)!.exec("SELECT epoch, dest FROM __carried WHERE txn = ?", txn).map((r) => r.dest);
+  const home = (c.cores.get("s0") as unknown as { k: ShardKernel }).k.liveLock(`a\0${key(1)}`)?.txn === txn;
+  const stored = { s0: records("s0"), s1: records("s1") };
+  await c.shard("s0").renew({ txn, lease: { epoch: 2, ms: 7500 } });
+  await c.shard("s1").renew({ txn, lease: { epoch: 3, ms: 7500 } });
+  const t0 = c.runtime.now();
+  let doneAt = -1;
+  const w = outcome(new Db(c).query("UPDATE a SET v = 0 WHERE id = 1")).then((x) => {
+    doneAt = c.runtime.now() - t0;
+    return x;
+  });
+  await c.sleep(1000);
+  await L.query("ROLLBACK");
+  return { home, ...stored, w: await w, waitedForRollback: doneAt >= 1000, forwards: forwards(c) };
+}
+export const RETURNED = { home: true, s0: [], s1: ["s0"], w: "ok", waitedForRollback: true, forwards: ["renew s1->s0"] };
+
+/**
+ * 範囲の一部だけが戻る (M23n の規則 1。m23n_green_partial の partialTest、m23n_red_no_order の cycleTest)。L が、token のいちばん小さい行 X と
+ * いちばん大きい行 X2 をロックし、範囲の全体が s0 から s1 へ動き、X2 の slot より前だけが s0 へ戻る。s0 は X2 を運んだ記録 (移動 1) を、s1 は
+ * X を運んだ記録 (移動 2) を持つ。s0 へ直に送った延長は、s0 から s1 (移動 1 の記録)、s1 から s0 (移動 2 の記録) と届いて止まる。転送を、届いた
+ * 移動より後の移動の記録に限らなければ、s0 と s1 の間を回り続ける (ここでは 40 で止めて数える)。
+ */
+export async function partlyReturned(faults?: Faults) {
+  const c = new SimCluster({ shards: 1, faults });
+  const db = new Db(c);
+  await db.ddl("CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
+  await db.query(`INSERT INTO a VALUES ${Array.from({ length: ROWS }, (_v, i) => `(${i + 1}, ${(i + 1) * 10})`).join(", ")}`);
+  await c.settle();
+  const ids = Array.from({ length: ROWS }, (_v, i) => i + 1).sort((a, b) => token(a) - token(b));
+  const X = ids[0]!;
+  const X2 = ids.at(-1)!;
+  const back = Math.floor(token(X2) / SUBSLOTS) * SUBSLOTS;
+  if (token(X) >= back) throw new Error("the scene needs X below X2's slot");
+  const L = new Db(c, { retries: 0 });
+  await L.query("BEGIN IMMEDIATE");
+  await L.query("SELECT v FROM a WHERE id = ?", [X]);
+  await L.query("SELECT v FROM a WHERE id = ?", [X2]);
+  const txn = (c.net.log.find((m) => m.method === "exec" && (m.req as ExecReq).lock !== undefined)!.req as ExecReq).lock!.txn;
+  await moveWhole(c, "s0", "s1");
+  await split(c, "s1", "s0", { range: { start: 0, end: back } });
+  const lockedAt = (id: string, row: number) => (c.cores.get(id) as unknown as { k: ShardKernel }).k.liveLock(`a\0${key(row)}`)?.txn === txn;
+  const records = (id: string) => c.backends.get(id)!.exec("SELECT epoch, dest, pk FROM __carried WHERE txn = ? ORDER BY epoch", txn)
+    .map((r) => `${r.dest as string} ${r.pk === key(X) ? "X" : "X2"}`);
+  const before = { s0: records("s0"), s1: records("s1"), X: lockedAt("s0", X), X2: lockedAt("s1", X2) };
+  const cap = capForwards(c, 40);
+  const renewed = await outcome(c.shard("s0").renew({ txn, lease: { epoch: 2, ms: 7500 } }));
+  const after = forwardsShort(c);
+  const rollback = await outcome(L.query("ROLLBACK"));
+  return { before, renewed, endless: cap.over, forwards: after, rollback };
+}
+export const PARTLY_RETURNED = {
+  before: { s0: ["s1 X2"], s1: ["s0 X"], X: true, X2: true }, renewed: "ok", endless: false, forwards: ["renew s0->s1", "renew s1->s0"], rollback: "ok",
+};
+
+/**
+ * 互いを指す記録。記録を直に書いて作る形である。範囲が戻る前に、片方の行のロックだけが切れると (wound など)、戻ってきたロックの記録は
+ * 消えるが、切れたロックの記録は残り、2 つのシャードが互いへ運んだ記録を持つ。延長は 1 往復だけ転送されて止まる。
+ */
+export async function mutualRecords(faults?: Faults) {
+  const c = new SimCluster({ shards: 2, faults });
+  await new Db(c).ddl("CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
+  const until = c.runtime.now() + 60_000;
+  const write = (id: string, epoch: number, dest: string) => c.backends.get(id)!.exec(
+    `INSERT INTO __carried(txn, epoch, tbl, pk, dest, start, holds, until, lease_epoch) VALUES ('t-loop', ?, 'a', ?, ?, 0, NULL, ?, 1)`, epoch, key(epoch), dest, until,
+  );
+  write("s0", 5, "s1");
+  write("s1", 7, "s0");
+  c.restart("s0");
+  c.restart("s1");
+  const cap = capForwards(c, 40);
+  const answered = await outcome(c.shard("s0").renew({ txn: "t-loop", lease: { epoch: 2, ms: 7500 } }));
+  return { answered, endless: cap.over, forwards: forwardsShort(c) };
+}
+export const MUTUAL = { answered: "ok", endless: false, forwards: ["renew s0->s1", "renew s1->s0"] };
+
 describe("forwards follow the moves of a lock in order, and end", () => {
-  /** 範囲の全体を、from から to へ動かす (1 シャードから始めた範囲表で)。 */
-  const moveWhole = (c: SimCluster, from: string, to: string) => split(c, from, to, { range: { start: 0, end: REGION_TOKENS } });
-  const forwards = (c: SimCluster) => c.net.log.filter((m) => (m.method === "renew" || m.method === "unlock") && (m.req as { via?: unknown }).via !== undefined)
-    .map((m) => `${String(m.method)} ${m.from}->${m.to}`);
 
   it("along a chain of moves (s0 to s1 to s2), a renewal and the unlock reach the lock through each parent", async () => {
     const s = await scene();
@@ -412,54 +540,15 @@ describe("forwards follow the moves of a lock in order, and end", () => {
   });
 
   it("when the range returns (s0 to s1 to s0), the lock comes home and nothing is forwarded back and forth", async () => {
-    const c = new SimCluster({ shards: 1 });
-    const db = new Db(c);
-    await db.ddl("CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
-    await db.query("INSERT INTO a VALUES (1, 10), (2, 20)");
-    await c.settle();
-    const L = new Db(c, { retries: 0 });
-    await L.query("BEGIN IMMEDIATE");
-    await L.query("SELECT v FROM a WHERE id = 1");
-    const txn = (c.net.log.find((m) => m.method === "exec" && (m.req as ExecReq).lock !== undefined)!.req as ExecReq).lock!.txn;
-    await moveWhole(c, "s0", "s1");
-    await moveWhole(c, "s1", "s0");
-    const records = (id: string) => c.backends.get(id)!.exec("SELECT epoch, dest FROM __carried WHERE txn = ?", txn).map((r) => r.dest);
-    const home = (c.cores.get("s0") as unknown as { k: ShardKernel }).k.liveLock(`a\0${key(1)}`)?.txn === txn;
-    // 延長を、s0 (Worker が送る先) と、s1 (前の宛先) の両方へ直に送る。どちらも返り、転送は s1 から s0 への 1 つだけである。
-    await c.shard("s0").renew({ txn, lease: { epoch: 2, ms: 7500 } });
-    await c.shard("s1").renew({ txn, lease: { epoch: 3, ms: 7500 } });
-    const t0 = c.runtime.now();
-    let doneAt = -1;
-    const w = outcome(new Db(c).query("UPDATE a SET v = 0 WHERE id = 1")).then((x) => {
-      doneAt = c.runtime.now() - t0;
-      return x;
-    });
-    await c.sleep(1000);
-    await L.query("ROLLBACK");
-    expect({ home, s0: records("s0"), s1: records("s1"), w: await w, waitedForRollback: doneAt >= 1000, forwards: forwards(c) }).toEqual({
-      home: true, s0: [], s1: ["s0"], w: "ok", waitedForRollback: true, forwards: ["renew s1->s0"],
-    });
+    expect(await returned()).toEqual(RETURNED);
+  });
+
+  it("when part of the range returns (two locked rows move to s1, one comes back to s0), a renewal goes s0 to s1 to s0 and stops", async () => {
+    expect(await partlyReturned()).toEqual(PARTLY_RETURNED);
   });
 
   it("two shards whose records point at each other forward a renewal once each way, and stop", async () => {
-    // 記録を直に書いて作る形である。範囲が戻る前に、片方の行のロックだけが切れると (wound など)、戻ってきたロックの記録は消えるが、
-    // 切れたロックの記録は残り、2 つのシャードが互いへ運んだ記録を持つ。
-    const c = new SimCluster({ shards: 2 });
-    await new Db(c).ddl("CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
-    const until = c.runtime.now() + 60_000;
-    const write = (id: string, epoch: number, dest: string) => c.backends.get(id)!.exec(
-      `INSERT INTO __carried(txn, epoch, tbl, pk, dest, start, holds, until, lease_epoch) VALUES ('t-loop', ?, 'a', ?, ?, 0, NULL, ?, 1)`, epoch, key(epoch), dest, until,
-    );
-    write("s0", 5, "s1");
-    write("s1", 7, "s0");
-    c.restart("s0");
-    c.restart("s1");
-    // 回り続けると、仮想の時刻も進まないので、出来事の数で止める (SimCluster.stalled)。
-    const answered = await Promise.race([
-      c.shard("s0").renew({ txn: "t-loop", lease: { epoch: 2, ms: 7500 } }).then(() => "answered"),
-      c.stalled(5000, 20_000).catch(() => "still forwarding"),
-    ]);
-    expect({ answered, forwards: forwards(c) }).toEqual({ answered: "answered", forwards: ["renew s0->s1", "renew s1->s0"] });
+    expect(await mutualRecords()).toEqual(MUTUAL);
   });
 });
 
@@ -495,5 +584,24 @@ describe("put back: the conditions of carrying row locks across a move, one at a
   it("carriedInMemory (m23e_red_memory_record): after the parent restarts, neither the unlock nor the renewals reach the moved lock", async () => {
     expect(await leftover({ carriedInMemory: true })).toMatchObject({ rollback: "ok", wWaited: true });
     expect(await renewedAfterRestart({ carriedInMemory: true })).toEqual({ ...RENEWED, wWaitedForRollback: false });
+  });
+});
+
+// モデル M23n の赤の再生 (specs/m23n_lock_carry_returns.qnt。実装が M23e に足した 3 つの規則を、1 つずつ外す)。刻みをまたぐ pull の、先に
+// 届いた延長の印 (m23n_slow_today) の再生は test/carried-lock-revived-by-late-renewal.test.ts にある。
+describe("put back: the rules that the implementation added to M23e, one at a time (M23n)", () => {
+  it("forwardToAllRecords (rule 1, m23n_red_no_order): when part of the range returns, a renewal goes back and forth between the two shards without end", async () => {
+    expect(await partlyReturned({ forwardToAllRecords: true })).toEqual({ ...PARTLY_RETURNED, endless: true, forwards: "41 forwards" });
+    // 記録を直に書いて作った、互いを指す記録でも回る。
+    expect(await mutualRecords({ forwardToAllRecords: true })).toMatchObject({ endless: true });
+  });
+
+  it("keepReturnedRecords (rule 2, m23n_red_keep_record): the lock comes home, but the home shard forwards a renewal to where the lock no longer is, and it comes back", async () => {
+    expect(await returned({ keepReturnedRecords: true })).toEqual({ ...RETURNED, s0: ["s1"], forwards: ["renew s0->s1", "renew s1->s0", "renew s1->s0", "unlock s0->s1", "unlock s1->s0"] });
+  });
+
+  it("skipLockOnlyGroups (rule 3, m23n_red_no_lock_only_insert and _read): a lock on a row the shard does not store stays at the parent, and the writer does not wait", async () => {
+    expect(await lockOnly("insert", { skipLockOnlyGroups: true })).toEqual({ ...LOCK_ONLY, waitedForRollback: false });
+    expect(await lockOnly("read", { skipLockOnlyGroups: true })).toEqual({ ...LOCK_ONLY, waitedForRollback: false });
   });
 });
