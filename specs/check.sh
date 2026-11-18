@@ -1130,6 +1130,7 @@ green   $f m23j2_mixed_addcol m23jSafe
 green   $f m23j2_scope_rename m23jSafe                  # イメージの床を、イメージで答える読みにだけ掛ける。自分の行を戻す読みは変更ログの床だけ
 green   $f m23j2_scope_addcol m23jSafe
 red     $f m23j2_scope_red_owner_skips readAtT          # 持ち主が、尋ねた部分に自分のイメージの床を見ない: 重ねる残した版が前の名前のままで見つからない
+red     $f m23j2_mixed_red_owner_skips readAtT          # 同上、混ぜた形で
 red     $f m23j2_mixed_red_former_skips readAtT         # 前の持ち主が床を見ない: 渡した行が前の名前のままで見つからない
 witness $f m23j2_mixed_rename witnessImageFloorRefuses  # イメージの床だけが読みを断る (ccc1c85 の、前は答えた読みが断られる形)
 witness $f m23j2_scope_rename witnessOwnBelowImageFloor # イメージの床を持つシャードが、自分の行を戻す読みに、その床より前の T で答える

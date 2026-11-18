@@ -2459,6 +2459,7 @@ M23j と M23f の本体を写し、定数を足した (M23l と同じ作り方�
 | green | `m23j2_mixed_rename`、`_recreate`、`_addcol` | `m23jSafe` | 各 361,418 | 問い (1) の前半。イメージに変更を当てない形で、床をシャードごとに混ぜる (`FLOOR` = 4、`SCOPE` = 0、持ち主も前の持ち主も見る)。書き手 W 2 つと Y、切り詰め 1 回、行が初めにある形とない形 |
 | green | `m23j2_scope_rename`、`_recreate`、`_addcol` | `m23jSafe` | 各 361,418 | 問い (1) の後半。イメージの床を、イメージで答える読みにだけ掛ける (`SCOPE` = 1) |
 | red | `m23j2_scope_red_owner_skips` | `readAtT` | 2,060 で反例 | 同上で、持ち主が尋ねた部分に自分の床を見ない。Y が P に行を作る intent を置き、intent だけが C へ運ばれ、C が受け持ち始める前の c で適用する (残した版)。RENAME TO の後、P は渡した行を持たないので床を置かず、C が重ねる版は前の名前のままで見つからない |
+| red | `m23j2_mixed_red_owner_skips` | `readAtT` | 2,060 で反例 | 同上を、混ぜた形 (`SCOPE` = 0) で |
 | red | `m23j2_mixed_red_former_skips` | `readAtT` | 6,258 で反例 | 前の持ち主が床を見ない。渡した行が前の名前のままで見つからない |
 | witness | `m23j2_mixed_rename` | `witnessImageFloorRefuses` | 40,791 | イメージの床だけが読みを断る (変更ログの床だけなら答えた)。`ccc1c85` の、前は答えた読みが断られる形 |
 | witness | `m23j2_scope_rename` | `witnessOwnBelowImageFloor` | 125,847 | イメージの床を持つシャードが、自分の行を戻す読みに、その床より前の T で答える |
@@ -2479,17 +2480,19 @@ M23j と M23f の本体を写し、定数を足した (M23l と同じ作り方�
 | witness | `m23j2_retake_seen` | `witnessFloorFails` | 79,032 | 前の文で読んだ取引の文は、床で失敗し得る (HEAVY) |
 | live | `m23j2_retake_green` | `stmtAnswers` | 3,352,632 | 何も読んでいない取引の文は、いつか揃う (187 秒、HEAVY) |
 | live | `m23j2_retake_seen` | `stmtEnds` | 2,812,349 | 文は、いつか揃うか失敗する (164 秒、HEAVY) |
+| green | `m23j2_retake_green_wide` | `retakeGreen` | 24,695,868 | M23f の場面 (置き場所 2 通り、移動 1 回、書き込み 2 回、予算の超過 1 回、別の読みの取り直し) に、床を 1 回足す (321 秒、HEAVY) |
+| green | `m23j2_retake_seen_wide` | `retakeSafe` | 19,601,045 | 同上で、前の文で読んだ取引 (260 秒、HEAVY) |
 
 決定的な run は、`m23j2_mixed_rename` (`ccc1c85` の形が、変更ログの床だけなら答えた読みを断る)、`m23j2_scope_red_owner_skips`、`m23j2_red_former_skips_floor`、`m23j2_retake_today`、`m23j2_retake_green`、`m23j2_retake_red_seen` に 1 本ずつある。
-`check.sh` の M23j2 の節 (HEAVY なし) は、TLC 20 件と `run` の試験 6 モジュールである。
+`check.sh` の M23j2 の節 (HEAVY なし) は、TLC 21 件と `run` の試験 6 モジュールで、324 秒かかった (TLC は heap 2.5 GB、3 workers。乱択の検査と並べて流した)。反例の状態数は、TLC の worker の進み方で、流すたびに少し変わる (上の表は 1 回目の数)。
 HEAVY=1 のときだけ流すもの: 写しの確かめ 3 つ、`_recreate` の 2 つ、`m23j2_retake_today` の `retakeSafe`、上の表で HEAVY と書いた witness と活性、M23f の場面 (置き場所 2 通り、予算の超過 1 回、別の読みの取り直し) に床を 1 回足した `m23j2_retake_green_wide` の `retakeGreen` と `m23j2_retake_seen_wide` の `retakeSafe`。
 
 わかったこと。
 
-- 問い (1)。イメージに変更を当てない形でも、床をシャードごとに混ぜた形 (`ccc1c85`) と、イメージの床をイメージで答える読みにだけ掛ける形は、どちらも `m23jSafe` を破らない。ただし、どちらも、持ち主が尋ねた部分に自分のイメージの床を見ることに頼る。前の持ち主は、行のないグループの intent だけを渡すと、イメージを持たないので床を置かず、持ち主の残した版を守るのは持ち主の床だけになる (`m23j2_scope_red_owner_skips`)。イメージの床をイメージで答える読みにだけ掛ければ、自分の行を戻す読みは、イメージの床より前の T でも答える (`witnessOwnBelowImageFloor`)。
+- 問い (1)。イメージに変更を当てない形でも、床をシャードごとに混ぜた形 (`ccc1c85`) と、イメージの床をイメージで答える読みにだけ掛ける形は、どちらも `m23jSafe` を破らない。ただし、どちらも、持ち主が尋ねた部分に自分のイメージの床を見ることに頼る (`m23j2_scope_red_owner_skips`、`m23j2_mixed_red_owner_skips`)。前の持ち主は、行のないグループの intent だけを渡すと、イメージを持たないので床を置かず、持ち主の残した版を守るのは持ち主の床だけになる。イメージの床をイメージで答える読みにだけ掛ければ、自分の行を戻す読みは、イメージの床より前の T でも答える (`witnessOwnBelowImageFloor`)。
 - 不変条件 E の規則 (`RESHAPE` と `CHAIN_EPOCH`) があれば、イメージの床は要らない。床は、どのシャードも変更ログの床だけで、見るのは行を T まで戻すシャード (前の持ち主と、自分の行を戻す読み) だけでよい (`m23j2_exact_*` の `m23jExact`。M23j の `m23j_exact_*` と合わせて、3 つの種類のどれも、書き手 Y を入れて確かめた)。前の持ち主が床を見なければ、答えを誤る (`m23j2_red_former_skips_floor`)。
 - 問い (4)。床に断られた後に T を動かしてよいのは、2 つの場合だけである。T を進める確かめ (refresh) が通ったとき (いまのコードの moved at の扱い。どの取引でも安全)。または、取引がまだ何も読んでいないとき (`RETAKE` = 1。T を取り直すのは、取引を後で始めたのと同じである)。前の文で読んだ取引が確かめずに取り直すと、直列化可能でなくなる (`m23j2_retake_red_seen`)。いまのコードでは、確かめが通らないと、何も読んでいない取引の文も床で失敗し得る (`m23j2_retake_today`)。
-- 実装では、イメージの床を外すと、生成器 7 の seed 1 から 600 の 1,800 の実行で、何も読んでいない取引の文が床で失敗したものは 0 だった (確かめが通らない形に届かない)。そこで、`RETAKE` = 1 の Worker の手は入れていない (設計の文書の「不変条件 E の実装」の「残したもの」)。
+- 実装では、イメージの床を外すと、生成器 7 の seed 1 から 1,200 の 3,600 の実行で、T を進められる読み手が床で失敗したものは 0 だった (確かめが通らない形に届かない)。そこで、`RETAKE` = 1 の Worker の手は入れていない (設計の文書の「不変条件 E の実装」の「残したもの」)。
 
 モデルにないもの。
 

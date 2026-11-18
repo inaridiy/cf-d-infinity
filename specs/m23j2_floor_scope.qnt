@@ -398,6 +398,11 @@ module m23j2_scope_red_owner_skips {
         .then(xBegin(1, 1)).then(xRead)                                  // DDL の後の計画の、T = 1 の読み。C は P に尋ね、残した版を重ねる
         .expect(x.st == DONE and x.seen == NONE and not(readAtT))
 }
+// 赤: 同上を (1a) で。混ぜた形でも、持ち主の床だけが残した版を守る
+module m23j2_mixed_red_owner_skips {
+  import m23j2_core(KIND = 1, RESHAPE = false, CHAIN_EPOCH = true, FLOOR = 4, SCOPE = 0, OWNER_CHECK = false, FORMER_CHECK = true,
+                    ROWS0 = Set(true, false), HAS_Y = true, WRITES_N = 0, GCS = 0).*
+}
 // 赤: (1a) で、前の持ち主が、尋ねられたときに床を見ない。渡した行が前の名前のままで見つからない
 module m23j2_mixed_red_former_skips {
   import m23j2_core(KIND = 1, RESHAPE = false, CHAIN_EPOCH = true, FLOOR = 4, SCOPE = 0, OWNER_CHECK = true, FORMER_CHECK = false,

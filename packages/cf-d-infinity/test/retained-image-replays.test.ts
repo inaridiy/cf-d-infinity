@@ -261,7 +261,7 @@ describe("m23j_always_rename and m23j2_mixed_rename: a floor only where an old-s
     const r = await oldReadAcrossDdl({ kind: "rename", faults: { ddlFloorAtApply: true } });
     expect("at" in r.read && r.read.at === r.T0).toBe(false);
   });
-  it("put back (floorOnRetained, m23j2_mixed_rename): s0 puts the floor at its clock because it holds handed rows, and the transaction that read nothing fails", async () => {
+  it("put back (floorOnRetained, m23j2_mixed_rename): s0 puts the floor at its clock because it holds handed rows, refuses the read and the refresh that would move T, and the read fails though nothing pinned T", async () => {
     const r = await oldReadAcrossDdl({ kind: "rename", faults: { floorOnRetained: true } });
     expect("error" in r.read && r.read.error).toMatch(/^read too old/);
   });
