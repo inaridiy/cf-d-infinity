@@ -1122,6 +1122,50 @@ witness $f m23j_exact_rename witnessFloorRefuses        # 前の形の before-im
 for m in m23j_green_rename m23j_exact_rename m23j_red_no_reshape_rename m23j_red_no_reshape_recreate m23j_addcol_no_reshape \
          m23j_red_no_chain_epoch m23j_red_no_floor m23j_always_rename; do tests $f $m; done
 
+echo "== M23j2 floor scope (表定義の変更の床の範囲と、床に断られた後の読み取り時刻。不変条件 E の実装より先に書いたモデル)"
+f=m23j2_floor_scope.qnt
+# 問い (1): 不変条件 E の前の床 (イメージに変更を当てない)。床をシャードごとに混ぜても、イメージで答える読みにだけ掛けても、答えは誤らない
+green   $f m23j2_mixed_rename m23jSafe                  # イメージを持つシャードは適用した時刻、ほかは変更ログの床。どの読みも 2 つの大きいほうを見る (ccc1c85)
+green   $f m23j2_mixed_addcol m23jSafe
+green   $f m23j2_scope_rename m23jSafe                  # イメージの床を、イメージで答える読みにだけ掛ける。自分の行を戻す読みは変更ログの床だけ
+green   $f m23j2_scope_addcol m23jSafe
+red     $f m23j2_scope_red_owner_skips readAtT          # 持ち主が、尋ねた部分に自分のイメージの床を見ない: 重ねる残した版が前の名前のままで見つからない
+red     $f m23j2_mixed_red_former_skips readAtT         # 前の持ち主が床を見ない: 渡した行が前の名前のままで見つからない
+witness $f m23j2_mixed_rename witnessImageFloorRefuses  # イメージの床だけが読みを断る (ccc1c85 の、前は答えた読みが断られる形)
+witness $f m23j2_scope_rename witnessOwnBelowImageFloor # イメージの床を持つシャードが、自分の行を戻す読みに、その床より前の T で答える
+green   $f m23j2_mixed_rename witnessOwnBelowImageFloor # 混ぜた形では、その読みも断られる
+# 不変条件 E の形: イメージに変更を当て、尋ねが表の epoch を運び、床はどのシャードも変更ログの床。見るのは行を T まで戻すシャード
+green   $f m23j2_exact_rename_y m23jExact               # RENAME TO、書き手 W と Y (残した版)。床は、前の形の before-image を戻す読みだけを断る
+green   $f m23j2_exact_addcol m23jExact                 # ADD COLUMN、書き手 W と Y
+red     $f m23j2_red_former_skips_floor noRestoreAcross # 前の持ち主が、渡した行を戻すときに床を見ない (formerSkipsFloor)
+red     $f m23j2_red_former_skips_floor_recreate readAtT
+witness $f m23j2_exact_rename_y witnessKeptAcrossDdl    # DDL の後の計画の古い読みが、変更を当てた残した版で答えられる
+witness $f m23j2_exact_addcol witnessFloorRefuses       # 前の形の before-image を戻すことになる読みは、床が断る
+# 問い (2): 床に断られた後の T (M23f の写し)。T を進めてよいのは、確かめが通ったときか、取引がまだ何も読んでいないときだけ
+green   $f m23j2_retake_green retakeGreen               # 何も読んでいない取引は、文の失敗の代わりに T を取り直す。M23f の stmtSafe も守り、床で失敗しない
+green   $f m23j2_retake_seen retakeSafe                 # 前の文で読んだ取引は、取り直さずに失敗する
+red     $f m23j2_retake_today pristineNeverFails        # いまのコード: 確かめが通らないと、何も読んでいない取引の文も床で失敗する
+red     $f m23j2_retake_red_seen priorHolds             # 前の文で読んだ取引も、確かめずに取り直す: 前の文の値と、取り直した T の値が違う
+witness $f m23j2_retake_today witnessAdvancedPastFloor  # 床に断られた文が、T を進める確かめで、後の T で揃う
+if [ "${HEAVY:-0}" = "1" ]; then
+  green   $f m23j2_calib_rename m23jSafe                # 写しの確かめ: M23j の m23j_green_rename と同じ 34,871 状態
+  green   $f m23j2_calib_exact m23jExact                # 同じく m23j_exact_rename の 34,711 状態
+  green   $f m23j2_retake_calib stmtSafe                # 同じく M23f の m23f_green の 934,584 状態
+  green   $f m23j2_mixed_recreate m23jSafe
+  green   $f m23j2_scope_recreate m23jSafe
+  green   $f m23j2_retake_today retakeSafe
+  witness $f m23j2_retake_green witnessRetook
+  witness $f m23j2_retake_seen witnessFloorFails
+  witness $f m23j2_exact_rename_y witnessHandedAcrossDdl
+  green   $f m23j2_exact_rename_y witnessImageFloorRefuses # 不変条件 E の形には、イメージの床がない
+  live    $f m23j2_retake_green stmtAnswers             # 活性: 何も読んでいない取引の文は、いつか揃う (3 分)
+  live    $f m23j2_retake_seen stmtEnds                 # 活性: 文は、いつか揃うか失敗する (3 分)
+  green   $f m23j2_retake_green_wide retakeGreen        # M23f の場面 (置き場所 2 通り、予算の超過、別の読みの取り直し) に床を足す
+  green   $f m23j2_retake_seen_wide retakeSafe
+fi
+for m in m23j2_mixed_rename m23j2_scope_red_owner_skips m23j2_red_former_skips_floor m23j2_retake_today m23j2_retake_green \
+         m23j2_retake_red_seen; do tests $f $m; done
+
 echo "== M25 txn lock lease (行ロックの寿命を取引のものにする。どの文も、取引の全部のロックを延ばす。実装より先に書いたモデル)"
 f=m25_txn_lock_lease.qnt
 green   $f m25_green leaseSafe                          # 決めた設計 (R = 1)。4 つの置き場所を、同じ利用者の手で並べて動かす
