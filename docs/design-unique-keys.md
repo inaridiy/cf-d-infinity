@@ -1,6 +1,6 @@
 # UNIQUE をキーの行に一本化する設計
 
-状態：設計。実装はまだない。モデルは M22 (`specs/m22_unique_keys.qnt`) にあり、結果は [specs/README.md](../specs/README.md) の M22 の節に書いた。持ち主の判断が要ることを末尾にまとめた
+状態：段 1 まで入った (「段 1 の結果」の節)。段 2 と段 3 は設計である。モデルは M22 (`specs/m22_unique_keys.qnt`) にあり、結果は [specs/README.md](../specs/README.md) の M22 の節に書いた。持ち主の判断が要ることを末尾にまとめた
 作成日：2026-11-14
 前提：[design-subslots.md](./design-subslots.md)、[design-catalog-epoch.md](./design-catalog-epoch.md)、[design-values.md](./design-values.md)、[specs/README.md](../specs/README.md) の M12、M16、M18 から M21
 
@@ -479,7 +479,7 @@ SQLite が断る DDL は比べない。`Db.ddl` は、記録の前に Worker の
 ### 設計の本文と、いまのコードの食い違い
 
 - 「部分 index と式の index」の節は、shard key を含むものはシャードの SQLite が守っていると書く。部分 index はそのとおりだが、式の UNIQUE index は shard key を含んでも断る (`createIndex` は、列が名前だけの index だけを shard key を含むと見る)。
-- 表の UNIQUE の列の COLLATE、ASC、DESC、文字列の literal は、パーサが構文の誤りで断る。段 1 の `resolveConstraints` を入れても、パーサを変えないと受け付けない。
+- 表の UNIQUE の列の COLLATE、ASC、DESC、文字列の literal は、パーサが構文の誤りで断る。段 1 の `resolveConstraints` を入れても、パーサを変えないと受け付けない。段 1 でパーサを変えた (「段 1 の結果」の「パーサ」)。
 - shard key の列を NOCASE で比べる UNIQUE (「刷新案からのずれ」の 3) は、表の制約の形も CREATE UNIQUE INDEX の形も、いまは作れない。差分の検査は、'a' と 'A' のテナントが別のシャードにある置き場所 (シャード 2 と 4) で、受け付けるようになったときに比べる。
 - いまの分割は slot の境目でしか切れないので、1 つのテナントが 2 つのシャードにある置き場所は作れない。段 0 の (c) は、その置き場所を含まない。
 - 「文の意味」の表は、OR FAIL と OR ROLLBACK をシャードへそのまま送れる文に入れている。いまは、どちらも SQLite と違う答えになる (上の欠陥の表)。
@@ -506,6 +506,87 @@ index の表を引く読みが、同じシャード宛の表の書き込みを�
 
 シャードの中の UNIQUE の値を変える UPDATE (7 行) と衝突しない INSERT OR IGNORE (9 行) は、捕捉の trigger の下書きと巻き戻しの分が大きい (内訳の `UPDATE lu` 5 行と `INSERT lu` 7 行)。
 段 3 で試適用と下書きが減り、キーの行が足される。
+
+## 段 1 の結果 (2026-11-18)
+
+`4b8567d` (ブランチ `foundation-4`) の上で、キーの関数と列の解決を入れた。
+`src/client/` と `src/shard/` は変えていない (ほかの作業が書き直している最中だった)。
+カタログ、保存の形式、通信の版は変わらない。
+表定義 (`TableDef`) の形は変えず、記録する値 (主キー、rowid の別名、UNIQUE の列) が SQLite の解いた名前になった。
+
+| 入れたもの | 場所 |
+|---|---|
+| キーの関数 `uniqueKey`、正規化 `normalText`、1 行の変更のキー `uniqueKeys`、`UniqueKeyDef`、`collationOf` | `src/unique-keys.ts`。どこからも呼ばない。`UniqueKeyDef` は表定義に入れない |
+| `resolveConstraints`、`resolveIndex`、`indexParts`、`trialRead` | `src/sql/resolve.ts` |
+| `parseDdl(source, schema, scratch?)`。scratch を渡すと、CREATE TABLE と CREATE INDEX の名前を PRAGMA から読む | `src/sql/ddl.ts` |
+| 表定義を記録する Meta が、自分の SQLite を scratch に渡す | `src/meta.ts` の `prepare` (1 か所) |
+| 表の UNIQUE の列を、index の列として読む | `src/sql/parser.ts` |
+
+### 列の解決
+
+`parseDdl` は、利用者の文を scratch で実行し、PRAGMA を読み、巻き戻す (`trialRead`)。
+読むものと、読む PRAGMA は次のとおりである。
+
+| 読むもの | PRAGMA |
+|---|---|
+| 列の名前 (定義の綴り) | `table_xinfo` の `name`。型、照合順序、既定値は、今のまま構文木から読み、同じ位置の列の名前に付ける |
+| 主キーの列と順 | `table_xinfo` の `pk` |
+| rowid の表か | `table_list` の `wr` |
+| rowid の別名 | rowid の表で、主キーが 1 列で、`index_list` に `origin = 'pk'` の index がないとき、その列 |
+| 主キーの照合順序 | `origin = 'pk'` の index の `index_xinfo` の `coll` |
+| 表の UNIQUE の列と照合順序 | 構文木の UNIQUE ごとに、同じ列の並びで一意の index を作らせ (`CREATE UNIQUE INDEX "__dinf_probe_<k>" ON 表 (書いてある並び)`)、その `index_xinfo` を読む。列の定義の UNIQUE は、その列 1 つの並びにする |
+| どの UNIQUE が同じ index か | 上の並びの (列の位置, 照合順序) を、`origin = 'u'` と `'pk'` の index と突き合わせる。SQLite は、同じ並びの UNIQUE と、主キーと同じ UNIQUE を 1 つの index にまとめるので、D∞ も 1 つにする。突き合わせが合わなければ、内部の誤りで止める |
+| CREATE INDEX の表 | `sqlite_master` の `tbl_name` (index の名前は `COLLATE NOCASE` で引く) |
+| CREATE INDEX の列と照合順序 | `index_xinfo` の `name` と `coll` (列が名前だけの index のとき) |
+
+設計からずれた点が 4 つある。
+
+1. 実行する SQLite は、Worker の SQLite ではなく、Meta の SQLite (本番では DO の SQLite、シミュレータでは node:sqlite) である。表定義を記録するのは Meta の `parseDdl` で、Meta の中に Worker の SQLite (sql.js) はない。Meta の SQLite には、確定した DDL をシャードの形で再生した表がある (`replayShadow`)。シャードの形が外すのは外部キーとシャードをまたぐ UNIQUE だけで、CREATE INDEX の名前の解決に要る列の定義と rowid の表かどうかは変わらない。Meta の試し (`tryShadow`) も、前からこの写しに頼っている。手元の workerd の DO の SQLite で、`pragma_table_list`、`pragma_table_xinfo`、`pragma_index_list`、`pragma_index_xinfo` の表関数と `sqlite_master` の読みが使えることを、使い捨てのスクリプトで確かめた (`collate nocase` と書いた列の `coll` は `nocase` と返るので、大文字にする)。本番の DO では確かめていない。
+2. Worker の確かめ (`Db.assertReplays`、`src/client/db.ts`) は、scratch を渡さない。構文木の読みのままで、名前を書いたとおりに引く。記録はしないが、名前で断る (下の問題 44)。
+3. 断る形は、段 1 では変えない。主キーの照合順序は、列の定義の照合順序、主キーの制約に書いた照合順序、主キーの index の照合順序のどれかが BINARY 以外なら断る。PRAGMA だけを見ると、SQLite が捨てる照合順序 (rowid の別名になる主キーの `PRIMARY KEY (n COLLATE NOCASE)`、WITHOUT ROWID の INTEGER の主キー) を受け付けてしまう。下の読みの比べ合わせが見つけた。UNIQUE の照合順序の拒否も、列の定義の照合順序を先に見る。
+4. 同じ列の並びの UNIQUE を 2 つ書いた表 (`a UNIQUE, UNIQUE (A)`) は、シャードをまたぐ UNIQUE の index の表を 1 つだけ作る (前は書いた数だけ作った)。名前は、今までどおり最初の UNIQUE の構文木の番号である (`__gidx_<表>_<番号>_key`)。
+
+### パーサ
+
+表の UNIQUE の列を、PRIMARY KEY と同じく index の列 (`式 [COLLATE 名前] [ASC | DESC]`) として読むようにした。
+ASC、DESC、文字列の literal (`UNIQUE ('code')`。SQLite は列の名前として読む)、括弧は、一意性を変えないので受け付ける。
+列の名前は SQLite が解く。
+列の並びに書いた COLLATE は、BINARY も含めて、`createTable` が `unsupported: COLLATE <名前> on column <列> in the column list of a UNIQUE constraint` で断る (前は `near "COLLATE": syntax error`)。
+断る理由は 2 つある。
+表定義の UNIQUE (`uniques`、`globalIndexes`) は照合順序を持たない。
+シャードの中の UNIQUE の衝突し得る行を集める問い (Worker の基準経路の `conflicting`) は、列の定義の照合順序の `=` で比べるので、列と違う照合順序の UNIQUE では、衝突する行を集めない。
+どちらも `src/client/` と表定義の形を変えるので、段 2 で `UniqueKeyDef` と一緒に受け付ける。
+検査 (b) の生成器は、方向、文字列の literal、`COLLATE NOCASE`、`COLLATE BINARY` を表の UNIQUE に書き、方向と literal は比べ、COLLATE は断った数を数える。
+検査 (c) の表 `tn` (`UNIQUE (tenant COLLATE NOCASE, code)`) は、新しい文言で断る形として数える。
+
+### 検査
+
+| 検査 | 結果 |
+|---|---|
+| (a) 照合順序のキー | `uniqueKey` は、node:sqlite、sql.js、手元の workerd の DO の SQLite の全部の場面で一致した。本物の正規化を包んで 3 通りに壊したもの (Unicode の小文字、`trimEnd`、NUL の規則なし) は、3 つのエンジンのどれでも落ちた (違いは 75、78、78 件)。参照の実装は `src/` に頼らずに残し、前からの壊した実装 6 つも落ちる |
+| (b) 列の解決 | PRAGMA の読みを、生成の指定なしと、3 つの指定 (`caseVariants`、`tableCase`、`primaryKeyDesc`) を全部入れた生成で、既定の 400 個の seed (比べた文は 456 個と 452 個) と、seed 1 から 20,000 まで流し、違いはなかった。構文木の読みは、3 つの指定のどれでも違いが出る (検査が検査になっていることの確かめ) |
+| 読みの比べ合わせ (新) | 生成の指定なしの DDL で、構文木の読みと PRAGMA の読みが、同じ文を断り、同じ表定義を記録すること (`compareReadings`)。seed 1 から 20,000 で違いはない。上の「ずれ」の 3 は、これが最初に見つけた |
+| `unique-columns-case`、`constraint-column-case`、`integer-primary-key-desc` | `test/` へ移した。直接 `parseDdl` を呼んでいた半分は、Meta が記録した表定義を読むように書き換えた。Meta に scratch を渡さないと、5 つの試験が全部落ちる |
+
+### 問題 31、44、45
+
+| 問題 | 状態 |
+|---|---|
+| 31 (表の制約の列の綴り) | 表の制約の形は直った (`test/constraint-column-case.test.ts`)。`CREATE UNIQUE INDEX i ON u (EMAIL)` の誤った拒否 (`no such column: EMAIL`) は残る。Worker の確かめが構文木の読みで断る |
+| 44 (CREATE INDEX の表の綴り) | 残る (`test/open/create-index-table-case.test.ts`)。Meta の読みは直った (検査 (b) の `tableCase`) が、Worker の確かめが `no such table: main.T` で断り、文は Meta に届かない |
+| 45 (`INTEGER PRIMARY KEY DESC`) | 直った (`test/integer-primary-key-desc.test.ts`)。別名でない主キーなので、値を省いた行は、主キーの NULL として `unsupported:` で断る (値で決まる拒否。前は番号を振っていた) |
+
+44 と 31 の残りの持ち主は `Db.assertReplays` である。
+Worker の SQLite (`openScratch`) を `parseDdl` の前に開いて渡せば直る。
+手元で、その変更を入れると `test/open/create-index-table-case.test.ts` の 2 つの試験が通ることを確かめた (取り込んではいない)。
+
+### 段 2 に要るもの
+
+- `Db.assertReplays` に scratch を渡す (上)。そうすると、構文木の読みを使う所は試験だけになる。比べ合わせの検査として残すか、消すかを決める。
+- ほかの名指しも、書いたとおりの綴りで引いている (コードを読んだ結果で、再現の試験はまだない)。`DROP TABLE T`、`DROP INDEX IX`、`ALTER TABLE T ...`、表があるときの `CREATE TABLE IF NOT EXISTS T` (SQLite は何もしないが、D∞ は `there is already a table named T` で断る)、`CREATE INDEX IF NOT EXISTS IX`。問題 44 と同じ不変条件 (規則 4) で、同じ作り (scratch の `sqlite_master` で名前を解く) で直る。検査 (b) の生成器は、まだこれらを作らない。
+- 表の UNIQUE の列の並びの COLLATE、部分 index と式の UNIQUE index、shard key を含まない BINARY 以外の照合順序を受け付ける。どれも `UniqueKeyDef` の `collations`、`exprs`、`where` に入れる。照合順序は `pragmaConstraints` の index の照合順序 (`indexParts` の `coll`) から取る。
+- 列の照合順序 (`TableDef.collation`) は、まだ構文木から読む (「未解決の問題 31」の使い方の 4)。
+- 本番の DO の SQLite で、照合順序のキーの検査と、PRAGMA の表関数を流す (「決めたこと」の 7。承認された Cloudflare での計測)。
 
 ## 危険
 
