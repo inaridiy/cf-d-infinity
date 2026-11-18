@@ -46,14 +46,15 @@ describe(`transactions interleaved with other connections' writes give the same 
 
 // ---- 生成器 8 (docs/design-refresh-across-move.md の「乱択の検査に足す生成器」。test/lock-across-split.ts) ----
 //
-// 悲観の取引が行 X を書いて行ロックを取り、X の範囲を分割し、取引は別の行で働き続ける。別の接続が、取引の間と、取引が終わった後に X を
-// 書く。分割しない置き場所と比べるのは、待たされたかどうかと、取引の文と COMMIT の結果と、最後の表である。pull の応答を止めて、その間に
-// 延長 (取引の文) と ROLLBACK を入れる実行と、親を再起動する実行と、取引が 3 秒放っておかれる実行を含める。
-// foundation-4 (517b674) は、ロックを親に残し、分割の後の書き込みを待たせず、取引の COMMIT を競合で断る (未解決の問題 37、不変条件 F。
-// docs/design-refresh-across-move.md)。分割の置き場所だけの違いは、既定の実行では数えて伏せ、最後の試験が、伏せた
-// 違いがまだ起きることを確かめる。OPEN=1 では伏せない。置き場所に依らずに確かめること (更新の消失、取引の後に残るロック、最後の表と結果の
-// 食い違い) は、伏せない。
-describe(`a transaction that holds a row lock across a split of the row's range, with another connection's writes (generator 8${OPEN ? "" : "; differences of the split placement alone are counted, not reported"})`, () => {
+// 悲観の取引が行 X のロックを取り (X を書くか、まだない X を入れる)、X の範囲を分割し、取引は別の行で働き続ける。別の接続が、取引の間と、
+// 取引が終わった後に X を書く。分割しない置き場所と比べるのは、待たされたかどうかと、取引の文と COMMIT の結果と、最後の表である。pull の
+// 応答を止めて、その間に延長 (取引の文) と ROLLBACK を入れる実行、親を再起動する実行、取引が 3 秒放っておかれる実行、取引が最初の lease より
+// 長く働く実行を含める。
+// 分割の置き場所の違いのうち、伏せるのは、Worker が、動いた行ロックか溜めた書き込みのために取引の文と COMMIT を断った実行の、取引の
+// 手順と最後の表の違いだけである (lock-across-split.ts の WORKER_REFUSAL。書き込みの分け直し M23k と、行ロックを取って読んだ範囲の分け直し
+// が src/client/ に入るまで)。最後の試験が、その断りがまだ起きることを確かめる。OPEN=1 では伏せない。別の接続の書き込み (W と W2) の違い、
+// 置き場所に依らずに確かめること (更新の消失、取引の後に残るロック、最後の表と結果の食い違い) は、伏せない。
+describe(`a transaction that holds a row lock across a split of the row's range, with another connection's writes (generator 8${OPEN ? "" : "; the transaction's own steps that the Worker refuses after the split are counted, not reported"})`, () => {
   const LOCK_DEFAULTS = Array.from({ length: 24 }, (_v, i) => i + 1);
   const lockTally = { runs: 0, masked: 0, shapes: {} as Record<string, number> };
   for (const seed of seedsOr(LOCK_DEFAULTS)) {
@@ -61,13 +62,14 @@ describe(`a transaction that holds a row lock across a split of the row's range,
       const r = await checkLockSeed(seed, { mask: !OPEN });
       lockTally.runs++;
       lockTally.masked += r.masked;
-      const shape = `${makeLockScript(seed).shape}${r.masked > 0 ? " (the split placement differed)" : ""}`;
+      const s = makeLockScript(seed);
+      const shape = `${s.shape} ${s.lock}${r.masked > 0 ? " (the Worker refused the transaction after the split)" : ""}`;
       lockTally.shapes[shape] = (lockTally.shapes[shape] ?? 0) + 1;
       expect(r.divergences.slice(0, 6)).toEqual([]);
     });
   }
-  it("still meets the known open defect it excludes (locks that stay with the parent)", () => {
-    if (lockTally.runs > 0) console.info(`generator 8: ${lockTally.runs} runs, ${lockTally.masked} differences of the split placement masked: ${JSON.stringify(lockTally.shapes)}`);
+  it("still meets the known open defect it excludes (the Worker refuses a transaction whose locked or written rows moved)", () => {
+    if (lockTally.runs > 0) console.info(`generator 8: ${lockTally.runs} runs, ${lockTally.masked} differences of the transaction's own steps masked: ${JSON.stringify(lockTally.shapes)}`);
     if (OPEN || lockTally.runs < LOCK_DEFAULTS.length) return;
     expect(lockTally.masked).toBeGreaterThan(0);
   });
