@@ -76,6 +76,9 @@ const SHARD = [
   // 入口の尋ね直しと、文の期限のシャードの側のスイッチ (docs/design-refresh-across-move.md の「期限と入口の尋ね直し (2026-11-18)」、M23p)。
   // 見つけるのは生成器 11、14、15、16 (`--harness history --name "generator 1[1456]"`)。
   "enterRefusesUnarrived", "reaskAtOnce", "reaskConflict", "noShardDeadline", "reaskAtOnce+reaskConflict",
+  // 分け直された、ロックを取って読んだ範囲を、新しい持ち主が確かめる規則のスイッチ (docs/design-refresh-across-move.md の「不変条件 F の残り」の
+  // 「Worker の側の規則 (M23o)」の 4)。
+  "trustCarriedLock", "requireCarriedLock",
 ];
 const OTHER = [
   "rowSpanDespiteUnique", "repinOnRestore", "replayAcrossSchemaChange", "dropWithoutGuard", "noImplicitCommit", "ddlAfterFailedCommit",
@@ -98,6 +101,9 @@ const OTHER = [
   "commitNoHold", "commitGrantUnvalidated", "prepareReleasesLocks", "ownAbortedIntentConflicts", "anchorSkipsHold", "regrantAfterEnd",
   // 文の期限の、Worker の側のスイッチ (M23p の CUT = 1 と、KIND 4 の SHARED)。見つけるのは生成器 16。
   "workerCutsWait", "innerCommitOwnDeadline",
+  // 行ロックを取って読んだ範囲の分け直しのスイッチ (docs/design-refresh-across-move.md の「不変条件 F の残り」の「Worker の側の規則 (M23o)」)。
+  // 見つけるのは生成器 8 と 9 (`--harness placement-differential --name "generator 8"`、`--harness history --name "generator 9"`)。
+  "refuseMovedLockedRead", "dropSinceOnRehome", "rehomeOnlyAtFollow", "replaceParentInLockShards",
 ];
 const FAULTS = ["none", ...(only ?? [...SHARD, ...OTHER])];
 const ALL_HARNESSES = ["test/replay.test.ts", "test/history.test.ts", "test/ddl-concurrent.test.ts"];

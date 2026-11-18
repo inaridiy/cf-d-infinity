@@ -1189,6 +1189,21 @@ export interface Faults {
    * 置き場所でだけ待たない。
    */
   skipLockOnlyGroups?: boolean;
+  // ---- 分け直された、ロックを取って読んだ範囲の確かめ (docs/design-refresh-across-move.md の「不変条件 F の残り」の「Worker の側の
+  // 規則 (M23o)」の 4、M23o の CHECK。決めた形は、窓 (since, いま] を確かめ、受け持ち始める前の部分を前の持ち主に尋ね、運ばれたロックは
+  // 求めも信じもしない。kernel.ts の windowsOf と checkAsks) ----
+  /**
+   * 確定の検証で、窓の行の生きているロックを、確かめる取引が持っていれば、その行の窓のうち、受け持ち始める前の部分を前の持ち主に尋ねない
+   * (M23o の m23o_red_trust_lock。運ばれたロックを信じる)。lease が切れた後に別の接続が前の持ち主で書き、取引が読み直してロックを取り直すと、
+   * 取り直したロックが運ばれ、新しい持ち主は、最初の読みの後の書き込みを見落とす。
+   */
+  trustCarriedLock?: boolean;
+  /**
+   * 確定の検証で、受け持ち始める前から始まる、行ロックを取った窓 (since のある行の書き込みと、主キーの範囲) の行に、確かめる取引の生きて
+   * いるロックを求め、なければ断る (M23o の m23o_red_need_lock。前の持ち主にも尋ねる)。放っておかれて lease の切れた取引は、誰も書いて
+   * いなくても、範囲の動いた置き場所でだけ断られる。
+   */
+  requireCarriedLock?: boolean;
   /** anchor が、committed の記録の確定 (sync) を待たずに phase 2 と応答を送る (モデル m3_red)。 */
   phase2BeforeSync?: boolean;
   /** 変更ログの世代を DROP しても logLowWater を上げない。消した commit は、再起動の後の検証から見えなくなる (モデル m8_red_drop)。 */

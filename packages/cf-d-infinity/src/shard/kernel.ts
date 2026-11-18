@@ -1924,7 +1924,42 @@ export class ShardKernel {
       f.answers = { ok: false, error: new Overdue("asking the former owners") };
       return null;
     }
-    return attempt({ kind: "peers", calls: this.historyCalls(asks, deps), ...this.by(f) }, "answers");
+    // 欠陥のスイッチ trustCarriedLock (M23o の m23o_red_trust_lock): 確かめる取引が行の生きているロックを持つ尋ねを、送らない。
+    const sent = validating && this.faults.trustCarriedLock ? this.untrusted(f, asks) : asks;
+    if (sent.length === 0) return null;
+    return attempt({ kind: "peers", calls: this.historyCalls(sent, deps), ...this.by(f) }, "answers");
+  }
+
+  // ---- 欠陥のスイッチ trustCarriedLock と requireCarriedLock (M23o の m23o_red_trust_lock と m23o_red_need_lock。types.ts の Faults) ----
+
+  /** 取引 txn (2PC の ID でもよい) が、範囲 span の行の、生きている行ロックを持つか。主キーの範囲だけを見る。 */
+  private lockHeldBy(txn: string, span: Span): boolean {
+    return span.kind === "pk" && this.liveLock(this.lockKey(span.table, span.pk))?.txn === lockIdOf(txn);
+  }
+
+  /**
+   * trustCarriedLock: 確かめる取引が、行の生きているロックを持つ尋ねを除く (送らない)。尋ねた記録 (f.asks) は、除く前のままにするので、
+   * 同期区間の入口の確かめ直し (enter の checkAsks) は、尋ねたものと同じと見る。取引の分からない frame では、何も除かない。
+   */
+  private untrusted(f: AskFrame, asks: Ask[]): Ask[] {
+    const txn = (f as { req?: { txn?: unknown } }).req?.txn;
+    return typeof txn === "string" ? asks.filter((a) => !this.lockHeldBy(txn, a.span)) : asks;
+  }
+
+  /**
+   * requireCarriedLock: 受け持ち始める前から始まる、行ロックを取った窓 (since のある行の書き込みと、主キーの範囲) の行に、取引 txn の
+   * 生きているロックがなければ、断る理由を返す。
+   */
+  private missingCarriedLock(txn: string, writes: readonly Change[], spans: readonly Span[]): string | null {
+    const locked: Window[] = [
+      ...writes.flatMap((w) => (w.since === undefined ? [] : [{ span: { kind: "pk", table: w.table, pk: w.pk, sk: w.sk } as Span, lo: w.since }])),
+      ...spans.flatMap((s) => (s.since === undefined || s.kind !== "pk" ? [] : [{ span: s, lo: s.since }])),
+    ];
+    for (const w of locked) {
+      if (!this.sources(w.span, w.lo).some((s) => s.held === "ask") || this.lockHeldBy(txn, w.span)) continue;
+      return `no carried lock on ${w.span.table} ${(w.span as { pk: string }).pk}: the transaction's row lock did not come with the move`;
+    }
+    return null;
   }
 
   /** 尋ねた答えのうち、通らなかったものの理由。全部通ったか、尋ねるものがなかったなら、null。 */
@@ -3819,6 +3854,9 @@ export class ShardKernel {
   private validate(sec: Section<Check>, txn: string, T: Ts, writes: Change[], spans: Span[]): string | null {
     if (T < this.logLowWater || T < this.recentLowWater) return "T older than conflict window";
     if (this.windowsOf(T, writes, spans).some((w) => w.lo < this.logLowWater)) return "T older than conflict window";
+    // 欠陥のスイッチ requireCarriedLock (M23o の m23o_red_need_lock)。
+    const noLock = this.faults.requireCarriedLock ? this.missingCarriedLock(txn, writes, spans) : null;
+    if (noLock) return noLock;
     const inf = Number.MAX_SAFE_INTEGER;
     for (const w of writes) {
       const held = this.intentAt(w.table, w.pk);
