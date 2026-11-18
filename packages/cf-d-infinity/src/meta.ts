@@ -434,7 +434,9 @@ export class MetaCore {
     const s = this.current();
     if (basedOn !== undefined && basedOn !== s.schema) throw new SchemaMoved(s.schema);
     this.assertFreeForDdl(s);
-    const parsed = parseDdl(sql, s);
+    // 主キー、rowid の別名、UNIQUE の列と照合順序、CREATE INDEX の表は、文を Meta の SQLite (確定した DDL を再生した表がある。
+    // replayShadow) で実行して PRAGMA から読む (src/sql/resolve.ts。実行は巻き戻す)。記録する表定義は、ここで作る。
+    const parsed = parseDdl(sql, s, this.b);
     if (parsed.noop) return { epoch: null, mode: "plain", catalog: catalogOf(s) };
     let mode: DdlMode = parsed.mode ?? "plain";
     // 待つ表の集合 (fence) は、DDL が書き込みの epoch を進める表から導く (src/catalog.ts の fenceOf。計画書の不変条件 16)。
