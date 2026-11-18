@@ -52,11 +52,13 @@
 //   - 応答を止めたままにする台本 (slowLease、slowRestart、slowSwap、return の止める実行) で、止めている間の L の文が応答を待たない
 //     (待てば、止める時間が台本の時間に届かない。台本の誤りである)。
 //
-// 伏せるもの (既定の実行。OPEN=1 では伏せない)。Worker が、取引の行ロックか溜めた書き込みの行が分割で動いたことを知ると、取引の文と
-// COMMIT を競合で断る (src/client/db.ts の Txn.assertInPlace: `rows this transaction wrote moved` と `rows this transaction read under a
-// lock moved`)。断るのは Worker で、シャードがロックを運んでも変わらない。書き込みの分け直し (M23k) と、行ロックを取って読んだ範囲を
-// 新しい持ち主へ分け直すこと (不変条件 F の Worker の側、M23o) が、src/client/ に入るまでの既知の欠陥である。この断りが分割の置き場所の
-// L に出た実行では、L の手順の違いと最後の表の違いを数えて伏せる (WORKER_REFUSAL)。W と W2 の違いは伏せない。断られた文も、Worker は
+// 伏せるもの (既定の実行。OPEN=1 では伏せない)。Worker が、取引が行ロックを取って読んだ範囲 (悲観の取引の書き込みの範囲も。since の
+// ある範囲) が分割で動いたことを知ると、取引の文と COMMIT を競合で断る (src/client/db.ts の Txn.assertInPlace の範囲の条件:
+// `rows this transaction read under a lock moved`)。断るのは Worker で、シャードがロックを運んでも変わらない。その範囲を新しい持ち主へ
+// 分け直すこと (不変条件 F の Worker の側、M23o) が、src/client/ に入るまでの既知の欠陥である。溜めた書き込みの条件 (`rows this
+// transaction wrote moved`) は、書き込みの分け直し (M23k、2026-11-18) で消えたので、伏せない (seed 1 から 200 で、断られた L の手順は、
+// 前は溜めた書き込みの 131 とロックを取って読んだ範囲の 49、後はロックを取って読んだ範囲の 119。L の書き込みは行ロックを取るので、
+// 溜めた書き込みの条件の代わりに範囲の条件に当たる)。この断りが分割の置き場所の L に出た実行では、L の手順の違いと最後の表の違いを数えて伏せる (WORKER_REFUSAL)。W と W2 の違いは伏せない。断られた文も、Worker は
 // lease を延ばしてから計画するので (Txn.beat)、ロックの寿命と、L が終わるときの unlock は、断りに依らないからである。
 // もう 1 つ、分割に依らない既知の欠陥を伏せる (RELEASED_AT_PREPARE。2PC の prepare が、ロック読みのロックを確定の前に放す)。伏せるのは、
 // その実行の COMMIT と最後の表の違いだけである。
@@ -85,8 +87,8 @@ const LEASE_MS = LOCK_TTL_MS + LOCK_LEASE_SLACK_MS;
  */
 const FORWARD_CAP = 200;
 
-/** Worker が、動いた行ロックか溜めた書き込みのために、取引の文を断った (上の「伏せるもの」)。 */
-export const WORKER_REFUSAL = /rows this transaction (wrote|read under a lock) moved to another shard in a split/;
+/** Worker が、ロックを取って読んだ範囲が動いたために、取引の文を断った (上の「伏せるもの」)。 */
+export const WORKER_REFUSAL = /rows this transaction read under a lock moved to another shard in a split/;
 /**
  * 既知の未解決の欠陥の 2 つ目 (2026-11-18 に、この生成器のロック読みの形が、分割なしで見つけた。
  * test/open/locked-read-released-at-prepare.test.ts)。L が BEGIN IMMEDIATE でロックを取って読んだ行のシャードが、2PC の anchor でない参加者に
@@ -547,8 +549,8 @@ export interface LockReport {
   divergences: string[];
   /** 分割の置き場所の L に、Worker の断り (WORKER_REFUSAL) が出た実行の、L の手順と最後の表の違い。既知の欠陥として伏せたもの。 */
   masked: number;
-  /** 分割の置き場所で、Worker が断った L の手順の数。断りの理由 (溜めた書き込みか、ロックを取って読んだ範囲か) ごと。 */
-  refusals: { wrote: number; "read under a lock": number };
+  /** 分割の置き場所で、Worker が断った L の手順の数 (ロックを取って読んだ範囲が動いた断り)。 */
+  refusals: { "read under a lock": number };
   /** 2PC の prepare がロック読みのロックを放した実行 (RELEASED_AT_PREPARE) の、COMMIT と最後の表の違い。既知の欠陥として伏せたもの。 */
   releasedAtPrepare: number;
   traces: LockTrace[];
@@ -576,13 +578,12 @@ export async function checkLockSeed(seed: number, o: { mask: boolean }): Promise
   for (const t of traces) for (const x of t.problems) divergences.push(`${label}, ${t.placement.name}: ${x}`);
   let masked = 0;
   const [unsplit1, unsplit2, splitTrace] = traces as [LockTrace, LockTrace, LockTrace];
-  const refusals = { wrote: 0, "read under a lock": 0 };
+  const refusals = { "read under a lock": 0 };
   for (const [i, step] of s.steps.entries()) {
     const r = splitTrace.results[i]?.outcome;
-    const m = r?.kind === "error" && isL(step.kind) ? WORKER_REFUSAL.exec(r.message) : null;
-    if (m) refusals[m[1] as keyof typeof refusals]++;
+    if (r?.kind === "error" && isL(step.kind) && WORKER_REFUSAL.test(r.message)) refusals["read under a lock"]++;
   }
-  const refused = o.mask && refusals.wrote + refusals["read under a lock"] > 0;
+  const refused = o.mask && refusals["read under a lock"] > 0;
   // 2PC の prepare がロック読みのロックを放した実行 (RELEASED_AT_PREPARE)。比べる 2 つの置き場所のどちらかにあれば、COMMIT と最後の表の
   // 違いを伏せる。
   const rel = traces.map((t) => o.mask && releasedAtPrepare(s, t));

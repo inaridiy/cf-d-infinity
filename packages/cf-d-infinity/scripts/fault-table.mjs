@@ -84,6 +84,11 @@ const OTHER = [
   "noWound", "noRetryAfterWound", "retryRestartsBudget", "retrySameEpoch", "renewRelocks",
   // Worker の文と範囲表のスイッチ (docs/design-refresh-across-move.md の「3 回目の実装の規則」の不変条件 A。M23f、M19、M23i)。
   "claimAtSend", "recheckResendsOnly", "keepAnswersOnReplan", "keepStaleAnswer", "noRehome",
+  // Worker 側の残りのスイッチ (同じ文書の「Worker 側の残り (2026-11-17)」。M23k、M23m、1 つの取引の文を並べること)。見つけるのは生成器 9 から 12
+  // (`--harness history --name "generator (9|11)"`、`--harness late-abort`、`--harness overlapping-statements`)。noBufferCheck は、それだけでは
+  // 何も破らない (行ごとに溜めるので。見つからないのが正しい)。シャードごとに溜める writesByShard との組で欠陥になる。
+  "writesByShard", "rehomeAtCommitOnly", "rehomedWriteFromNow", "noBufferCheck", "writesByShard+noBufferCheck",
+  "rerouteCount", "retryWithoutProgress", "overlapStatements",
 ];
 const FAULTS = ["none", ...(only ?? [...SHARD, ...OTHER])];
 const ALL_HARNESSES = ["test/replay.test.ts", "test/history.test.ts", "test/ddl-concurrent.test.ts"];

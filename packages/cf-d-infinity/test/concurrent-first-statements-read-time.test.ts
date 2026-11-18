@@ -14,6 +14,11 @@
 // 1 つの取引の文を並べて流す形は、Service Binding の取引 (src/entrypoint.ts の RemoteTx) で起きる。
 // この規則は、読んだ範囲をいまの持ち主へ分け直す規則 (src/client/db.ts の rehomeSpans) の前提でもある。新しい持ち主は、所有を取引の T で
 // 確かめるので (test/check-below-arrival.test.ts)、T より前に読んだ答えの範囲を、自分の記録だけで通してしまう。
+// 2026-11-18 から、1 つの取引の利用者の文は、受け取った順に 1 つずつ実行する (src/client/db.ts の Turns。docs/design-refresh-across-move.md の
+// 「Worker 側の残り (2026-11-17)」の 5)。この試験は、同じ取引の別の文が、文の要求を待つ間に範囲表を取り替える形を作るために、取引の Db に
+// 欠陥のスイッチ overlapStatements (並べて実行する、それまでの形) を入れる。確かめる守り (文の試み、送る前の確かめ、T と違う時刻の答えの
+// 読み直し) は、文の中で範囲表が取り替わる道 (T を進める確かめが、範囲の移動で断られて範囲表を取り直し、それで通る道。不変条件 B と D の
+// 後で開く) のために、いまも要る。
 import { describe, expect, it } from "vitest";
 import { Db } from "../src/client/db";
 import { keyString } from "../src/keys";
@@ -69,7 +74,7 @@ describe("the read time of a transaction whose first two statements run concurre
     const c = await seeded();
     const [r, other] = onS0 as [number, number];
     const total = (ROWS * (ROWS + 1)) / 2;
-    const tx = await new Db(c, { retries: 0 }).begin();
+    const tx = await new Db(c, { retries: 0, faults: { overlapStatements: true } }).begin();
     const clocks = hold(c, "gate", (m) => m.from === "client" && m.method === "now");
     const summed = tx.query("SELECT sum(v) AS s FROM t").then((x) => x.rows[0]!.s as number, (e: Error) => `error ${e.message}`);
     await until(c, "the first statement asked both shards for their clocks", () => clocks.held === 2);
@@ -95,7 +100,7 @@ describe("the read time of a transaction whose first two statements run concurre
     const QUARTER = Math.floor(REGION_TOKENS / 4 / SUBSLOTS) * SUBSLOTS;
     const r = ids.find((id) => token(id) >= QUARTER && token(id) < HALF)!;
     const other = onS1[0]!;
-    const tx = await new Db(c, { retries: 0 }).begin();
+    const tx = await new Db(c, { retries: 0, faults: { overlapStatements: true } }).begin();
     const clocks = hold(c, "gate", (m) => m.from === "client" && m.method === "now");
     const summed = tx.query("SELECT sum(v) AS s FROM t").then((x) => x.rows[0], (e: Error) => e.message);
     await until(c, "the first statement asked both shards for their clocks", () => clocks.held === 2);
@@ -125,7 +130,7 @@ describe("the read time of a transaction whose first two statements run concurre
     const c = await seeded();
     const r = onS0[0]!;
     const [q, target] = onS1 as [number, number];
-    const tx = await new Db(c, { retries: 0 }).begin();
+    const tx = await new Db(c, { retries: 0, faults: { overlapStatements: true } }).begin();
     const answer = hold(c, "reply", (m) => m.from === "client" && m.to === "s0" && m.method === "exec" && (m.req as ExecReq).params?.[0] === BigInt(r));
     const first = tx.query("SELECT v FROM t WHERE id = ?", [BigInt(r)]).then((x) => x.rows[0]!.v as number);
     await until(c, "s0 answered the first statement", () => answer.held === 1);

@@ -20,6 +20,11 @@
 //
 // 同じ取引の別の読みが範囲表を取り替える手 (モデルの otherSwap) は、取引の文を 2 つ並べて流して作る。並べて流す形は、Service Binding の
 // 取引 (src/entrypoint.ts の RemoteTx) で起きる。
+// 2026-11-18 から、1 つの取引の利用者の文は、受け取った順に 1 つずつ実行する (src/client/db.ts の Turns。docs/design-refresh-across-move.md の
+// 「Worker 側の残り (2026-11-17)」の 5)。この試験は、同じ取引の別の文が、文の要求を待つ間に範囲表を取り替える形を作るために、取引の Db に
+// 欠陥のスイッチ overlapStatements (並べて実行する、それまでの形) を入れる。確かめる守り (文の試み、送る前の確かめ、T と違う時刻の答えの
+// 読み直し) は、文の中で範囲表が取り替わる道 (T を進める確かめが、範囲の移動で断られて範囲表を取り直し、それで通る道。不変条件 B と D の
+// 後で開く) のために、いまも要る。
 import { describe, expect, it } from "vitest";
 import { split } from "../src/autoscaler";
 import { Db, routingStats, type ClientFaults } from "../src/client/db";
@@ -97,7 +102,7 @@ describe("M23f soleTargetTest: a whole-table read to one shard, sent again after
     const c = await seeded(1, { faults: shard });
     const stay = inRange({ start: 0, end: HALF });
     const moving = inRange({ start: HALF, end: REGION_TOKENS });
-    const tx = await new Db(c, { retries: 0, faults }).begin();
+    const tx = await new Db(c, { retries: 0, faults: { ...faults, overlapStatements: true } }).begin();
     await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(moving[0]!)]);
     const T0 = tx.T!;
     await new Db(c).query("UPDATE t SET v = v + 100 WHERE id = ?", [BigInt(written === "moved" ? moving[0]! : stay[0]!)]);
@@ -141,7 +146,7 @@ describe("M23f lateFirstSendTest: a statement's first send to a shard, after ano
   const scenario = async (faults: ClientFaults, shard: Faults = {}) => {
     const c = await seeded(2, { faults: shard, u: true });
     const moving = inRange({ start: THREE_QUARTERS, end: REGION_TOKENS });
-    const tx = await new Db(c, { retries: 0, faults }).begin();
+    const tx = await new Db(c, { retries: 0, faults: { ...faults, overlapStatements: true } }).begin();
     await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(moving[0]!)]);
     const answer = holdFirst(c, "reply", (m) => clientExec(m, "s1", /FROM "t"/));
     const replanned = routingStats.replanned;
@@ -186,7 +191,7 @@ describe("M23f mixedTest: a statement planned again after one shard answered and
     const stay = inRange({ start: 0, end: QUARTER });
     const moving = inRange({ start: QUARTER, end: HALF });
     const big = inRange({ start: HALF, end: REGION_TOKENS }).length * (400 * 2 + 16);
-    const tx = await new Db(c, { retries: 0, faults, limits: { bytes: big + 2000 } }).begin();
+    const tx = await new Db(c, { retries: 0, faults: { ...faults, overlapStatements: true }, limits: { bytes: big + 2000 } }).begin();
     await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(stay[0]!)]);
     const scan = /^SELECT .*"pad"/;
     const over = holdFirst(c, "reply", (m) => clientExec(m, "s1", scan));
@@ -228,7 +233,7 @@ describe("M19 m19_red_mixed_t: an answer at the old T that arrives after the tra
     const [p, a] = inRange({ start: 0, end: HALF }) as [number, number];
     const b = inRange({ start: HALF, end: REGION_TOKENS })[0]!;
     const sum = (ROWS * (ROWS + 1)) / 2;
-    const tx = await new Db(c, { retries: 0, faults }).begin();
+    const tx = await new Db(c, { retries: 0, faults: { ...faults, overlapStatements: true } }).begin();
     await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(p)]);
     const T0 = tx.T!;
     const answer = holdFirst(c, "reply", (m) => clientExec(m, "s0", /SUM/i));
@@ -266,7 +271,7 @@ describe("M23f restartTest: the check that advances T swaps the range table and 
     const c = await seeded(2, {});
     const moving = inRange({ start: QUARTER, end: HALF });
     const onS1 = inRange({ start: HALF, end: REGION_TOKENS });
-    const tx = await new Db(c, { retries: 0, faults }).begin();
+    const tx = await new Db(c, { retries: 0, faults: { ...faults, overlapStatements: true } }).begin();
     await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(moving[0]!)]);
     const T0 = tx.T!;
     const request = holdFirst(c, "gate", (m) => clientExec(m, "s1", /COUNT/i));
@@ -310,7 +315,7 @@ describe("a span recorded while the re-split check that advances T is in flight"
     const c = await seeded(1, {});
     const stay = inRange({ start: 0, end: HALF });
     const moving = inRange({ start: HALF, end: REGION_TOKENS });
-    const tx = await new Db(c, { retries: 0 }).begin();
+    const tx = await new Db(c, { retries: 0, faults: { overlapStatements: true } }).begin();
     tx.pessimistic = true;
     await tx.query("SELECT v FROM t WHERE id = ?", [BigInt(moving[0]!)]);
     const T0 = tx.T!;
@@ -355,7 +360,7 @@ describe("a statement dropped by the check before a send more often than a shard
       }
       return prior(m);
     };
-    const tx = await new Db(c, { retries: 0 }).begin();
+    const tx = await new Db(c, { retries: 0, faults: { overlapStatements: true } }).begin();
     const inserted = await outcome(tx.query("INSERT INTO u(id, w) VALUES (?, (SELECT count(*) FROM t))", [1000n]).then((r) => r.changes));
     expect({ inserted, moves, replanned: routingStats.replanned - before.replanned }).toEqual({ inserted: 1, moves: 4, replanned: 4 });
     expect((await tx.query("SELECT w FROM u WHERE id = ?", [1000n])).rows).toEqual([{ w: ROWS }]);

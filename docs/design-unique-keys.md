@@ -493,7 +493,7 @@ SQLite が断る DDL は比べない。`Db.ddl` は、記録の前に Worker の
 | 操作 | シャードの中の UNIQUE (tenant_id, code) | シャードをまたぐ UNIQUE (email) |
 |---|---|---|
 | INSERT | 4 | 14.5 (2026-11-17 まで 15) |
-| UNIQUE の値を変える UPDATE | 7 | 20.5 (2026-11-17 まで 20.95) |
+| UNIQUE の値を変える UPDATE | 7 | 20.25 (2026-11-17 まで 20.95、2026-11-18 まで 20.5) |
 | ほかの列を変える UPDATE | 2 | 4 |
 | 衝突する INSERT OR IGNORE | 1 | 0 |
 | 衝突しない INSERT OR IGNORE | 9 | 12.5 |

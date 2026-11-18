@@ -8,9 +8,13 @@
 // 誤りとして見つけた)。不変条件 B が入る前は、s1 が古い時刻の読みを `read too old` で断っていたので、表に出なかった。
 // シャードは、overlay の行を、いま持っていて、全表の範囲の claim の中にあるときだけ重ね、そうでなければ、やり直せる競合で断る
 // (src/shard/kernel.ts の assertOverlayOwned)。書き込みを分け直す規則が入れば、文は答える。
+// 2026-11-18 から、溜めた書き込みは行ごとに持ち、文の要求の overlay は、試みのスナップショットで、そのシャードが持つ行の、文の範囲の中の
+// 書き込みだけである (M23k。src/client/db.ts の Txn.overlay)。動いた行の書き込みは s1 への要求に乗り、s0 への要求には乗らない。文は、
+// 全行を 1 度ずつ数え、自分の書き込みを含めて足して答える。シャードごとに溜める形 (欠陥のスイッチ writesByShard) では、動いた行の書き込みは
+// s0 のものとして残り、s0 への要求からは claim の外として外れ (守りには届かない)、s1 への要求にも乗らないので、和が自分の書き込みを落とす。
 import { describe, expect, it } from "vitest";
 import { split } from "../src/autoscaler";
-import { Db } from "../src/client/db";
+import { Db, type ClientFaults } from "../src/client/db";
 import { handlePipeline, type PipelineReq } from "../src/client/hrana";
 import { keyString } from "../src/keys";
 import { SUBSLOTS, tokenOf } from "../src/routing";
@@ -20,8 +24,8 @@ const ROWS = 40;
 const key = (id: number) => keyString([BigInt(id)]);
 
 describe("a Hrana baton transaction that wrote a moved row before a split, then counts the whole table", () => {
-  it("is refused with a conflict instead of counting the written row twice", async () => {
-    const c = new SimCluster({ shards: 1 });
+  const run = async (clientFaults: ClientFaults) => {
+    const c = new SimCluster({ shards: 1, clientFaults });
     const admin = new Db(c);
     await admin.ddl("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
     await admin.query(`INSERT INTO t VALUES ${Array.from({ length: ROWS }, (_v, i) => `(${i + 1}, ${i + 1})`).join(", ")}`);
@@ -40,11 +44,16 @@ describe("a Hrana baton transaction that wrote a moved row before a split, then 
     expect((await one("BEGIN")).type).toBe("ok");
     expect((await one(`UPDATE t SET v = v + 100 WHERE id = ${moving}`)).type).toBe("ok");
     await split(c, "s0", "s1", { range: { start: cut, end: r.end } });
-    const counted = await one("SELECT count(*) AS n FROM t");
-    if (counted.type === "ok") expect(Number(counted.response!.result.rows[0]![0]!.value)).toBe(ROWS);
-    else expect(counted.error!.message).toMatch(/^conflict: rows this transaction wrote moved to another shard in a split/);
-    // いまは、断る。
-    expect(counted.type).toBe("error");
+    const counted = await one("SELECT count(*) AS n, sum(v) AS s FROM t");
     await one("ROLLBACK");
+    return counted.type === "ok" ? counted.response!.result.rows[0]!.map((x) => Number(x.value)) : counted.error!.message;
+  };
+  // 1 から 40 の和に、取引が足した 100。
+  const want = [ROWS, (ROWS * (ROWS + 1)) / 2 + 100];
+  it("counts every row once, with its own write", async () => {
+    expect(await run({})).toEqual(want);
+  });
+  it("loses its own write with writesByShard (m23k_red_today_baton)", async () => {
+    expect(await run({ writesByShard: true })).not.toEqual(want);
   });
 });

@@ -1,15 +1,17 @@
 // 実行履歴が commit 時刻順の直列実行と一致するかを検査する (Elle の簡易版)。
 // 後半は、その検査に掛ける乱択の作業負荷 (history.test.ts と move-returns.test.ts が使う)。
 import { appendFileSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { split } from "../src/autoscaler";
 import { fold, type EpochRecord } from "../src/catalog";
 import { Db, type Txn } from "../src/client/db";
+import { handlePipeline, type PipelineReq } from "../src/client/hrana";
 import { keyString } from "../src/keys";
 import { readEpochs } from "../src/meta";
 import { initialRouting, overlaps, ownerOf, planSplit, regionsOf, shardsOf, slotOf, type Interval } from "../src/routing";
 import { SqlError, type Faults } from "../src/types";
 import { expectQuiescent, quiescentProblems } from "./invariants";
-import { prng, SimCluster, USERS, type Rpc } from "./sim";
+import { asNumbers, prng, SimCluster, USERS, type Rpc } from "./sim";
 
 export type Key = string; // "tenant/id"
 export interface Read {
@@ -129,6 +131,13 @@ export interface MoveChaos {
   slowAsksMs?: number;
   /** 始める移動の数の上限。既定は MAX_MOVES。 */
   maxMoves?: number;
+  /**
+   * 生成器 11 (docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の「まだない生成器」)。Worker の exec の要求を、
+   * ときどき 1 つ選んで止め、止めている間に、宛先のシャードの範囲を 1 回動かしてから届ける。選んだ文が同じ要求を送り直すたびに、
+   * 同じことを、合わせて 1 回から burst 回くり返す (test/open/whole-table-read-refused-by-four-moves.test.ts の乱択版)。乱数は、
+   * ほかのどれとも別の流れ (r6) から引く。この選択肢のない実行の乱数の列と RPC の列は、足す前と同じである。
+   */
+  relentless?: { share: number; burst: number };
 }
 
 /**
@@ -259,6 +268,92 @@ export interface WideCounts {
   commitNotOwner: number;
 }
 
+/**
+ * 生成器 9 (docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の「まだない生成器」)。自分の書き込みを読み直す取引と分割。
+ * 取引は、ほかの誰も書かない行 (取引ごとの、作業負荷の tenant の外の 2 つの tenant) を書き、待ってから、その行を読み直す
+ * (`UPDATE … RETURNING`、`SELECT`) 。`SAVEPOINT` と `ROLLBACK TO` も使う。その間に、分割 (RunOpts.splits) が行を動かす。取引の出し方は、
+ * Db.begin() の取引 (楽観)、1 つの Db の SQL の BEGIN (悲観)、Hrana の baton (悲観。要求ごとに Txn.load で組み立て直す) の 3 つである。
+ * 判定は、文ごとの答えが、同じ文を 1 つずつ実行した SQLite と同じであること (自分の書き込みが見える) と、取引が確定すること (誰も
+ * その行を書いていないので、失敗は置き場所だけが起こす) である。確定した行は、最後に読み直して確かめる。
+ * 乱数は、ほかのどれとも別の流れ (r5) から引く。この選択肢のない実行の乱数の列と RPC の列は、足す前と同じである。
+ */
+export interface OwnWrites {
+  /** 取引のうち、この取引の割合。 */
+  share: number;
+  /** 文と文の間の待ちの上限 (ms)。分割が間に入る。 */
+  thinkMs: number;
+  /** Worker の exec の要求の配送を、ときどき最大この ms だけ遅らせる (応答を待つ間に範囲表が取り替わる形を増やす)。 */
+  holdMs?: number;
+  /**
+   * この取引だけを流す (ほかの書き手を置かない)。試験は、シャードの欠陥のスイッチ servePastMove (新しい持ち主が、受け持ち始めた時刻より
+   * 前の読みと確かめに、自分の記録で答える) と一緒に使う。誰もその行を書かないので、その答えは、不変条件 B と D の約束どおりの
+   * 答えと同じである (test/rehomed-checks.test.ts と同じ使い方)。その下では、到着より前の `read too old` は起きないので、伏せない。
+   */
+  alone?: boolean;
+}
+
+/** 生成器 9 の取引が失敗した理由を、その持ち主の規則 (不変条件、モデル) で分けたもの。 */
+export type OwnCause =
+  | "rows this transaction wrote moved (M23k)"
+  | "read under a lock moved (invariant F)"
+  | "below the new owner's arrival (invariants B and D)"
+  | "own intent of an aborted attempt (OWN_ABORTED)"
+  | "range refusal reached the user (M23m)"
+  | "statement deadline (rule-4 limit)"
+  | "conflict on a read of the whole table"
+  | "restart"
+  | "unexplained";
+
+/** 生成器 9 の取引が失敗した理由の持ち主。誰も書いていない行なので、競合は、どれも置き場所だけが起こした失敗である。 */
+export function ownCause(message: string): OwnCause {
+  if (/rows this transaction wrote moved/.test(message)) return "rows this transaction wrote moved (M23k)";
+  if (/read under a lock moved/.test(message)) return "read under a lock moved (invariant F)";
+  if (/intent on |intent inside read span/.test(message)) return "own intent of an aborted attempt (OWN_ABORTED)";
+  if (/kept moving for/.test(message)) return "statement deadline (rule-4 limit)";
+  if (/not owner(?!: stale schema)|(^|: )migrating/.test(message)) return "range refusal reached the user (M23m)";
+  if (/read too old/.test(message)) return "below the new owner's arrival (invariants B and D)";
+  if (/fenced|rpc dropped|restarted/.test(message)) return "restart";
+  // 条件を押し下げられない読みは、表の全体で確かめる (docs/sql-language.md の「取引」)。全部の文を基準経路で実行する組 (REFERENCE=full) では、
+  // 読みの全部がそうなので、ほかの取引の行 (別の tenant) の確定とも衝突する。置き場所ではなく、文の形で決まる競合である。
+  // 確定の検証の後で anchor が送る refresh (src/shard/kernel.ts の driveStep) は、読んだ範囲に別の取引の intent があれば断る (`refresh: intent ...`)。
+  if (/span changed after T|write after T|intent inside read span|pending write|changed after it was read|refresh: intent /.test(message)) return "conflict on a read of the whole table";
+  return "unexplained";
+}
+
+/** 生成器 9 の数え (RunResult.own)。 */
+export interface OwnCounts {
+  txns: number;
+  byMode: Record<string, number>;
+  /** 最初の文から終わりまでに、範囲の移動が始まった取引 (危険な形)。 */
+  acrossMove: number;
+  /** そのうち、書いた行の持ち主が、書いた後に変わった取引。 */
+  ownRowMoved: number;
+  committed: number;
+  /** 結末 (committed か、失敗の理由の持ち主) ごとの数。 */
+  outcomes: Record<string, number>;
+  /** 直列の SQLite と食い違った答えと、最後に読み直した行の食い違い。 */
+  wrong: string[];
+  /** 失敗した取引の、理由と誤りの文 (seed の報告に使う)。 */
+  failures: { cause: OwnCause; message: string }[];
+}
+
+/** 生成器 11 の数え (RunResult.moving)。 */
+export interface MovingCounts {
+  /** 止めて、範囲を動かしてから届けた要求の数と、そのときに動かした範囲の数。 */
+  held: number;
+  movedWhileHeld: number;
+  /** 1 つの文が、止められて動かされた回数の最大。 */
+  maxHeldPerStatement: number;
+  /** 取引の文と COMMIT の結末 (ok か、誤りの文の頭)。 */
+  outcomes: Record<string, number>;
+  /** 利用者に返った `not owner` と `migrating` (取引の文と COMMIT)。 */
+  routeErrors: string[];
+  /** 文の期限の SQLITE_BUSY のうち、文を始めてから 5 秒より前に返ったもの。 */
+  earlyBusy: string[];
+  /** 文の期限の SQLITE_BUSY の数。 */
+  busy: number;
+}
+
 /** 生成器 4 の数え (RunResult.across)。 */
 export interface AcrossCounts {
   /** 取引の間に、範囲が前の持ち主へ戻る移動が始まった取引 (生成器 4 の危険な形)。読むだけの取引と、書く取引。 */
@@ -304,6 +399,13 @@ export interface RunOpts {
   innerThinkMs?: number;
   /** splits の分割と分割の間の待ちに、最大この ms を足す。分割を作業負荷の全体に散らす。乱数は r3 から引く。 */
   splitPaceMs?: number;
+  /** 生成器 9 (OwnWrites)。 */
+  ownWrites?: OwnWrites;
+  /**
+   * 生成器 11 の判定のために、取引の文と COMMIT の結末と、始めてから失敗するまでの時間を数える (RunResult.moving)。数えるのは、
+   * 同じ Promise に横から付けた then で、RPC の列を変えない。
+   */
+  watchStatements?: boolean;
 }
 
 /**
@@ -335,6 +437,10 @@ export interface RunResult {
   across: AcrossCounts;
   /** MoveChaos.late の実行の数え (生成器 10)。 */
   late: LateCounts;
+  /** ownWrites の実行の数え (生成器 9)。 */
+  own: OwnCounts;
+  /** MoveChaos.relentless と watchStatements の実行の数え (生成器 11)。 */
+  moving: MovingCounts;
 }
 
 export interface MoveCounts {
@@ -401,8 +507,13 @@ async function body(o: RunOpts, c: SimCluster, rnd: () => number): Promise<RunRe
     await admin.ddl("CREATE TABLE tags(tenant_id INTEGER PRIMARY KEY)");
     await admin.query(`INSERT INTO tags VALUES ${Array.from({ length: TENANTS }, (_v, i) => `(${i + 1})`).join(", ")}`);
   }
+  // 生成器 9 (ownWrites) と 11 (MoveChaos.relentless) だけが引く乱数。ほかの流れの列を変えない。
+  const r5 = prng(o.seed ^ 0x9b05688c);
+  const r6 = prng(o.seed ^ 0x1f83d9ab);
   const across: AcrossCounts = { readOnly: 0, writing: 0, outcomes: {}, twoMoves: 0, delayedAsks: 0 };
-  const moves = o.moves ? startMoves(o, o.moves, c, r2, r3, across) : null;
+  const moving: MovingCounts = { held: 0, movedWhileHeld: 0, maxHeldPerStatement: 0, outcomes: {}, routeErrors: [], earlyBusy: [], busy: 0 };
+  const own: OwnCounts = { txns: 0, byMode: {}, acrossMove: 0, ownRowMoved: 0, committed: 0, outcomes: {}, wrong: [], failures: [] };
+  const moves = o.moves ? startMoves(o, o.moves, c, r2, r3, across, r6, moving) : null;
   const wide: WideCounts = {
     statements: 0, oneShard: 0, manyShards: 0, acrossMove: 0, rounds: 0, roundsAcrossMove: 0, planReads: 0, planReadsAcrossMove: 0, outcomes: {}, byShape: {},
     commitNotOwner: 0,
@@ -436,6 +547,25 @@ async function body(o: RunOpts, c: SimCluster, rnd: () => number): Promise<RunRe
     return /^(conflict|read too old|not owner|migrating)/.exec(m)?.[1] ?? `error: ${m.slice(0, 60)}`;
   };
   const tally = (into: Record<string, number>, what: string) => (into[what] = (into[what] ?? 0) + 1);
+  /**
+   * 生成器 11 の数え (watchStatements)。取引の文か COMMIT の Promise に横から then を付け、結末と、始めてから失敗するまでの時間を見る。
+   * 同じ Promise を返すので、RPC の列は変わらない。選択肢がなければ、包まずに返す。
+   */
+  const watched = <T>(p: Promise<T>, what: string): Promise<T> => {
+    if (!o.watchStatements) return p;
+    const t0 = c.runtime.now();
+    p.then(() => tally(moving.outcomes, "ok"), (e: unknown) => {
+      const m = e instanceof Error ? e.message : String(e);
+      const ms = c.runtime.now() - t0;
+      tally(moving.outcomes, head(e));
+      if (/not owner(?!: stale schema)|(^|: )migrating/.test(m)) moving.routeErrors.push(`${what}: ${m.slice(0, 160)}`);
+      if (/kept moving for/.test(m)) {
+        moving.busy++;
+        if (ms < 5_000) moving.earlyBusy.push(`${what} after ${ms} ms: ${m.slice(0, 120)}`);
+      }
+    });
+    return p;
+  };
   /** 取引の文と文の間の待ち (innerThinkMs)。選択肢がなければ待たない (await も挟まない)。 */
   const innerThink = o.innerThinkMs ? () => c.sleep(r3() * o.innerThinkMs!) : null;
   /** 生成器 2 の、大きい行の tenant。行の多いシャードが、予算の取り分を超える。 */
@@ -549,11 +679,166 @@ async function body(o: RunOpts, c: SimCluster, rnd: () => number): Promise<RunRe
     }
   };
 
+  // ---- 生成器 9 (OwnWrites) ----
+  /** 生成器 9 の取引が確定させた行 (`tenant/id` -> n)。最後に読み直して確かめる。 */
+  const ownRows = new Map<string, number>();
+  let ownSeq = 0;
+  /** 生成器 9 の取引の行の tenant。作業負荷の tenant (1 から TENANTS) とも、ほかの取引のものとも重ならない。 */
+  const OWN_TENANTS = 100_000;
+  type OwnConn = {
+    run(sql: string, params: bigint[]): Promise<{ rows: number[][]; changes: number }>;
+    commit(): Promise<unknown>;
+    rollback(): Promise<unknown>;
+  };
+  const hranaArg = (v: bigint) => ({ type: "integer" as const, value: String(v) });
+  const fromHrana = (v: { type: string; value?: unknown }) => (v.type === "null" ? null : v.type === "integer" ? Number(v.value) : v.value);
+  /** 取引の出し方ごとの、文を送る口。SAVEPOINT と ROLLBACK TO も、その出し方の文で送る (Db.begin() の取引は、Txn の手を呼ぶ)。 */
+  const openOwn = async (mode: "object" | "sql" | "baton"): Promise<OwnConn> => {
+    const plain = (r: { values: unknown[][]; changes: number }) => ({ rows: asNumbers(r.values as never[][]) as number[][], changes: r.changes });
+    if (mode === "object") {
+      const tx = await c.client().begin();
+      return {
+        run: async (sql, params) => {
+          const sp = /^(SAVEPOINT|ROLLBACK TO|RELEASE) (\w+)$/.exec(sql);
+          if (!sp) return plain(await tx.query(sql, params));
+          if (sp[1] === "SAVEPOINT") tx.savepoint(sp[2]!);
+          else if (sp[1] === "ROLLBACK TO") tx.rollbackTo(sp[2]!);
+          else tx.release(sp[2]!);
+          return { rows: [], changes: 0 };
+        },
+        commit: () => tx.commit(),
+        rollback: () => tx.unlockAll(),
+      };
+    }
+    if (mode === "sql") {
+      const db = new Db(c, { retries: 0 });
+      await db.query(r5() < 0.5 ? "BEGIN" : "BEGIN IMMEDIATE");
+      return {
+        run: async (sql, params) => plain(await db.query(sql, params)),
+        commit: () => db.query("COMMIT"),
+        rollback: () => (db.inTransaction ? db.query("ROLLBACK") : Promise.resolve()),
+      };
+    }
+    // Hrana の baton。要求ごとに、新しい Db で取引を組み立て直す (Txn.load)。
+    let baton: string | null = null;
+    const one = async (sql: string, params: bigint[]) => {
+      const req = { baton, requests: [{ type: "execute", stmt: { sql, args: params.map(hranaArg) } }] } as unknown as PipelineReq;
+      const res = (await handlePipeline(req, async (token) => new Db(c, { token }))) as unknown as {
+        baton: string | null; results: ({ type: "ok"; response: { result: { rows: { type: string; value?: unknown }[][]; affected_row_count: number } } } | { type: "error"; error: { message: string } })[];
+      };
+      baton = res.baton;
+      const r = res.results[0]!;
+      if (r.type === "error") throw new Error(r.error.message);
+      return { rows: r.response.result.rows.map((row) => row.map(fromHrana) as number[]), changes: r.response.result.affected_row_count };
+    };
+    await one(r5() < 0.5 ? "BEGIN" : "BEGIN IMMEDIATE", []);
+    return { run: one, commit: () => one("COMMIT", []), rollback: () => (baton ? one("ROLLBACK", []) : Promise.resolve()) };
+  };
+  /** SQLite で文を 1 つ実行した答え。RETURNING の行の順は約束されないので、行は並べ替えて比べる。 */
+  const liteRun = (lite: DatabaseSync, sql: string, params: bigint[]): { rows: number[][]; changes: number } => {
+    if (/^(SAVEPOINT|ROLLBACK TO|RELEASE) /.test(sql)) {
+      lite.exec(sql);
+      return { rows: [], changes: 0 };
+    }
+    const prep = lite.prepare(sql);
+    if (/RETURNING|^\s*SELECT/i.test(sql)) {
+      const rows = prep.all(...params).map((r) => Object.values(r).map(Number));
+      return { rows, changes: /^\s*SELECT/i.test(sql) ? 0 : rows.length };
+    }
+    return { rows: [], changes: Number(prep.run(...params).changes) };
+  };
+  const sorted = (rows: number[][]) => JSON.stringify([...rows].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
+  /** 取引の行の、いまの持ち主のシャード (Meta の範囲表。RPC を送らない)。 */
+  const ownersNow = (tenants: number[]) => {
+    const routing = c.routingAt(readEpochs(c.metaBackend).at(-1)?.epoch ?? 0);
+    return tenants.map((t) => ownerOf(routing, keyString([BigInt(t)])));
+  };
+
+  /**
+   * 生成器 9 の取引を 1 つ流す。2 つの tenant の行を書き、待ってから読み直す。文の並びは、書く、待つ、読み直して書く (RETURNING)、
+   * SAVEPOINT、書く、待つ、ROLLBACK TO、読み直す、2 つの tenant を 1 つの文で書く、の形を、seed で崩す。
+   */
+  const ownTxn = async () => {
+    const opt = o.ownWrites!;
+    const n = ownSeq++;
+    const t1 = OWN_TENANTS + 2 * n;
+    const t2 = t1 + 1;
+    const mode = (["object", "sql", "baton"] as const)[Math.floor(r5() * 3)]!;
+    own.txns++;
+    tally(own.byMode, mode);
+    const think = () => c.sleep(r5() * opt.thinkMs);
+    const T = (x: number) => BigInt(x);
+    const steps: ({ sql: string; params: bigint[] } | "think")[] = [
+      { sql: "INSERT INTO users(tenant_id, id, n) VALUES (?, 1, ?)", params: [T(t1), T(10 + n)] },
+      { sql: "INSERT INTO users(tenant_id, id, n) VALUES (?, 1, ?)", params: [T(t2), T(20 + n)] },
+      "think",
+      { sql: "UPDATE users SET n = n + 1 WHERE tenant_id = ? AND id = 1 RETURNING n", params: [T(t1)] },
+    ];
+    const withSavepoint = r5() < 0.7;
+    if (withSavepoint) steps.push({ sql: "SAVEPOINT s", params: [] });
+    steps.push({ sql: "UPDATE users SET n = n + 100 WHERE tenant_id = ? AND id = 1", params: [T(t2)] });
+    if (r5() < 0.5) steps.push({ sql: "INSERT INTO users(tenant_id, id, n) VALUES (?, 2, ?)", params: [T(t1), T(30 + n)] });
+    steps.push("think");
+    if (withSavepoint && r5() < 0.7) steps.push({ sql: "ROLLBACK TO s", params: [] });
+    steps.push({ sql: "SELECT tenant_id, id, n FROM users WHERE tenant_id IN (?, ?) ORDER BY tenant_id, id", params: [T(t1), T(t2)] });
+    if (r5() < 0.5) steps.push("think");
+    steps.push({ sql: "UPDATE users SET n = n + 10 WHERE tenant_id IN (?, ?) AND id = 1 RETURNING tenant_id, n", params: [T(t1), T(t2)] });
+    if (withSavepoint && r5() < 0.5) steps.push({ sql: "RELEASE s", params: [] });
+    steps.push({ sql: "SELECT n FROM users WHERE tenant_id = ? AND id = 1", params: [T(t2)] });
+
+    const lite = new DatabaseSync(":memory:");
+    lite.exec(USERS);
+    lite.exec("BEGIN");
+    const start = moveStarts();
+    let wroteOwners: string[] | null = null;
+    let failed: string | null = null;
+    let conn: OwnConn | null = null;
+    try {
+      conn = await openOwn(mode);
+      for (const st of steps) {
+        if (st === "think") {
+          await think();
+          continue;
+        }
+        const want = liteRun(lite, st.sql, st.params);
+        const got = await conn.run(st.sql, st.params);
+        wroteOwners ??= ownersNow([t1, t2]);
+        if (sorted(got.rows) !== sorted(want.rows) || got.changes !== want.changes) {
+          own.wrong.push(`${mode} txn ${n}: ${st.sql} ${st.params.join(",")} answered ${sorted(got.rows)} (${got.changes} changes), serial SQLite ${sorted(want.rows)} (${want.changes} changes)`);
+        }
+      }
+      await conn.commit();
+    } catch (e) {
+      failed = e instanceof Error ? e.message : String(e);
+      await conn?.rollback().catch(() => undefined);
+    }
+    if (moveStarts() > start) own.acrossMove++;
+    if (wroteOwners && JSON.stringify(ownersNow([t1, t2])) !== JSON.stringify(wroteOwners)) own.ownRowMoved++;
+    if (failed === null) {
+      own.committed++;
+      tally(own.outcomes, "committed");
+      lite.exec("COMMIT");
+      for (const r of lite.prepare("SELECT tenant_id, id, n FROM users").all()) ownRows.set(`${r.tenant_id}/${r.id}`, Number(r.n));
+    } else {
+      const cause = ownCause(failed);
+      tally(own.outcomes, cause);
+      own.failures.push({ cause, message: `${mode} txn ${n}: ${failed.slice(0, 200)}` });
+    }
+    lite.close();
+  };
+
   const oneTxn = async (client: ReturnType<SimCluster["client"]>) => {
     const name = `w${seq++}`;
     const reads: Read[] = [];
     const writes: TxRecord["writes"] = [];
     const tx = await client.begin();
+    if (o.watchStatements) {
+      // 生成器 11 の数え。同じ Promise を返す (watched)。
+      const query = tx.query.bind(tx);
+      tx.query = (sql, params) => watched(query(sql, params), "statement");
+      const commit = tx.commit.bind(tx);
+      tx.commit = () => watched(commit(), "COMMIT");
+    }
     if (o.pessimistic) {
       tx.pessimistic = true;
       tx.lockReads = true;
@@ -627,9 +912,25 @@ async function body(o: RunOpts, c: SimCluster, rnd: () => number): Promise<RunRe
    * 「UNIQUE constraint failed: __moved...」を利用者の UNIQUE の誤りとして読み飛ばす (類の見直しの C)。
    */
   const failures: string[] = [];
+  if (o.ownWrites?.holdMs) {
+    // 生成器 9 の、Worker の exec の配送の遅れ。応答を待つ間に、範囲表が取り替わる形を増やす。
+    const hold = o.ownWrites.holdMs;
+    const prior = c.net.gate;
+    c.net.gate = (x) => {
+      const p = prior(x);
+      if (p) return p;
+      if (x.from === "client" && x.method === "exec" && r5() < 0.3) return c.sleep(r5() * hold);
+      return undefined;
+    };
+  }
   const worker = async () => {
     for (let i = 0; i < (o.ops ?? 40); i++) {
       if (o.thinkMs) await c.sleep(r2() * o.thinkMs);
+      // 生成器 9 の取引。失敗は、取引の中で数える (OwnCounts)。この選択肢のない実行は r5 を引かない。
+      if (o.ownWrites && (o.ownWrites.alone || r5() < o.ownWrites.share)) {
+        await ownTxn();
+        continue;
+      }
       try {
         // 取引ごとに別セッションにする。因果トークンが時計のずれを隠さないようにするためである。
         // 生成器 2 の実行は、集める予算を小さくした接続を使う。
@@ -717,6 +1018,14 @@ async function body(o: RunOpts, c: SimCluster, rnd: () => number): Promise<RunRe
     }
     problems.push(...(await placement(c)));
   }
+  if (o.ownWrites) {
+    // 生成器 9 の取引が確定させた行は、そのまま残る。失敗した取引の行は、どこにもない。
+    const final = (await c.client().query("SELECT tenant_id, id, n FROM users WHERE tenant_id >= ? ORDER BY tenant_id, id", [BigInt(OWN_TENANTS)])).rows;
+    const have = new Map(final.map((r) => [`${r.tenant_id}/${r.id}`, Number(r.n)]));
+    for (const k of new Set([...have.keys(), ...ownRows.keys()])) {
+      if (have.get(k) !== ownRows.get(k)) own.wrong.push(`row ${k} is ${have.get(k) ?? "missing"} after the run, expected ${ownRows.get(k) ?? "no row"}`);
+    }
+  }
   await c.settle();
   // redrive の途中の移動の要求で、ほかのシャードが再起動することがある (MoveChaos.restarts)。そのシャードの、ここで手にした古い instance の
   // redrive は「fenced instance」で失敗する。再起動で入れ替わった instance の失敗だけを読み飛ばす (検査の誤り。2026-11-17)。新しい instance は、
@@ -756,7 +1065,7 @@ async function body(o: RunOpts, c: SimCluster, rnd: () => number): Promise<RunRe
       deliveries: deliveries.filter((d) => d.row !== "window"), violations: violations.slice(0, 5), problems: problems.slice(0, 20),
     })}\n`);
   }
-  return { history, violations, unknown, c, splits, problems, counts, wide, across, late };
+  return { history, violations, unknown, c, splits, problems, counts, wide, across, late, own, moving };
 }
 
 const emptyLate = (): LateCounts => ({ held: {}, outlived: {}, situations: {}, broken: {}, liveReplies: 0, stallRestarts: 0, lateToLive: 0, deliveries: [] });
@@ -883,7 +1192,7 @@ async function placement(c: SimCluster): Promise<string[]> {
  * finish は、作業負荷が終わった後で、開いた移動が閉じるのを待ち (子が自分で終える。子が移動を知らないままなら、Autoscaler が再開する)、
  * 見つけた問題を返す。
  */
-function startMoves(o: RunOpts, m: MoveChaos, c: SimCluster, r2: () => number, r3: () => number, across: AcrossCounts) {
+function startMoves(o: RunOpts, m: MoveChaos, c: SimCluster, r2: () => number, r3: () => number, across: AcrossCounts, r6: () => number, moving: MovingCounts) {
   const counts: MoveCounts = { moves: 0, returns: 0, byChild: 0, restarts: 0, deferred: 0, notArrived: 0 };
   const problems: string[] = [];
   /** 進める側の split が完了を返した移動 (move-start の epoch)。 */
@@ -926,6 +1235,8 @@ function startMoves(o: RunOpts, m: MoveChaos, c: SimCluster, r2: () => number, r
   c.net.gate = (x) => {
     const asked = slowAsk(x);
     if (asked) return asked;
+    const kept = keepMoving(x);
+    if (kept) return kept;
     if (x.method === "pull") pulls.add(x);
     late?.sent(x);
     if (m.restarts && MOVE_RPCS.has(x.method) && r2() < 0.12) {
@@ -1025,6 +1336,63 @@ function startMoves(o: RunOpts, m: MoveChaos, c: SimCluster, r2: () => number, r
 
   const started = (p: { from: string; to: string; range: Interval }) =>
     readEpochs(c.metaBackend).some((x) => x.rec.kind === "move-start" && x.rec.from === p.from && x.rec.to === p.to && x.rec.start === p.range.start && x.rec.end === p.range.end);
+
+  // ---- 生成器 11 (MoveChaos.relentless) ----
+  /** 止める文 (要求の文と引数) と、まだ止める回数と、選んだ時刻。止める文は 1 つずつで、選んでから 3 秒で外す (もう送り直さない文)。 */
+  let victim: { sig: string; left: number; held: number; at: number } | null = null;
+  let holdingVictim = false;
+  /** shard from の範囲を動かす計画。宛先は、範囲を持たず移動に関わらないシャードか、まだ使っていない名前 (上限まで)。 */
+  const planFrom = async (from: string): Promise<{ from: string; to: string; range: Interval } | null> => {
+    const { routing } = await c.catalog();
+    const open = await c.moves();
+    const busy = new Set(open.flatMap((x) => [x.from, x.to]));
+    const holding = shardsOf(routing);
+    if (busy.has(from) || !holding.includes(from)) return null;
+    const regions = regionsOf(routing, from);
+    const range = r6() < 0.5 ? (planSplit(routing, from) ?? regions[0] ?? null) : (regions[Math.floor(r6() * regions.length)] ?? null);
+    if (!range) return null;
+    const empty = [...c.backends.keys()].filter((id) => !holding.includes(id) && !busy.has(id)).sort();
+    const to = empty.length > 0 && (r6() < 0.7 || next >= MAX_SHARDS) ? empty[Math.floor(r6() * empty.length)] : next < MAX_SHARDS ? `s${next++}` : undefined;
+    return to ? { from, to, range } : null;
+  };
+  /** Worker の exec の要求を止めて、宛先の範囲を動かしてから届けるか。止めないなら undefined を返す (乱数も引かない)。 */
+  const keepMoving = (x: Rpc): Promise<void> | undefined => {
+    const rel = m.relentless;
+    if (!rel || holdingVictim || x.from !== "client" || x.method !== "exec") return undefined;
+    if (counts.moves >= (m.maxMoves ?? MAX_MOVES)) return undefined;
+    const req = x.req as { sql: string; params: unknown };
+    const sig = `${req.sql}\0${JSON.stringify(req.params, (_k, v) => (typeof v === "bigint" ? `${v}n` : v))}`;
+    if (victim && c.runtime.now() - victim.at > 3_000) victim = null;
+    if (victim && victim.sig !== sig) return undefined;
+    if (!victim) {
+      if (r6() >= rel.share) return undefined;
+      victim = { sig, left: 1 + Math.floor(r6() * rel.burst), held: 0, at: c.runtime.now() };
+    }
+    const v = victim;
+    holdingVictim = true;
+    return (async () => {
+      try {
+        const plan = await planFrom(x.to);
+        if (plan) {
+          const isReturn = formerly.some((f) => f.shard === plan.to && overlaps(f.range, plan.range));
+          await drive(plan.from, plan.to, plan.range);
+          if (started(plan)) {
+            counts.moves++;
+            if (isReturn) counts.returns++;
+            formerly.push({ shard: plan.from, range: plan.range });
+            moving.movedWhileHeld++;
+          }
+        }
+        moving.held++;
+        v.held++;
+        moving.maxHeldPerStatement = Math.max(moving.maxHeldPerStatement, v.held);
+      } finally {
+        holdingVictim = false;
+        v.at = c.runtime.now();
+        if (--v.left <= 0 && victim === v) victim = null;
+      }
+    })();
+  };
   let stop = false;
   const mover = (async () => {
     while (!stop && counts.moves < (m.maxMoves ?? MAX_MOVES)) {

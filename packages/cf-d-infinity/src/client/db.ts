@@ -2,17 +2,18 @@ import type {
   Change, CommitRes, Dep, ExecReq, ExecRes, GlobalIndexDef, LockOwner, Row, ShardApi, Span, TableDef, Ts, TxnLease, Value,
 } from "../types";
 import {
-  ConflictError, LOCK_LEASE_SLACK_MS, LOCK_TTL_MS, MAX_WRITE_SET_BYTES, ReadTooOld, SqlError, isTableLocked, isWideSpan, isWriteOutsideClaim, tableLockOf, utf8Length,
+  ConflictError, LOCK_LEASE_SLACK_MS, LOCK_TTL_MS, MAX_WRITE_SET_BYTES, ReadTooOld, SqlError, isTableLocked, isWideSpan, isWriteOutsideClaim, spanCovers, tableLockOf, utf8Length,
 } from "../types";
 import { CAPTURE_TABLES, capturedChanges, captureDdl, decode, encode, encodeKey, imageAt, imageStatements, joinTerms, pkValues, q, scanList, tupleOfRow } from "../shard/rows";
 import { decodeReturned, typedReadSql, type Tuple } from "../value";
 import { DDL_WAIT_MS, type Catalog, type Prepared } from "../meta";
 import { ALL_OBJECTS, objectKey, type Move, type OpenMove } from "../catalog";
-import { hashKey, ownerOf, regionsOf, shardsOf, type Interval, type Routing } from "../routing";
+import { hashKey, ownerOf, regionsOf, shardsOf, tokenOf, type Interval, type Routing } from "../routing";
 import { type Runtime, sleep, systemRuntime } from "../runtime";
 import { ident, parseStatements, text, type Node, type Params } from "../sql/cst";
 import { keyString } from "../keys";
 import { sha256Text } from "../sha256";
+import { physicalToTs } from "../hlc";
 import { SHARD_LIMITS, builtLimitOf, isShardLimit, withinShardLimits } from "../shard-limits";
 import { scanColumns, scanFits, SCHEMA_STATEMENTS, findTable, fullScan, planStatement, type Plan, type PlanContext, type Reference, type Route, type Scan, type WriteTarget } from "../sql/plan";
 import { sqlJs } from "../sql/scratch";
@@ -170,6 +171,41 @@ export interface ClientFaults {
    * 断られた確定は、範囲表を取り直してやり直さない。
    */
   noRehome?: boolean;
+  // ---- 溜めた書き込みの宛先 (docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の 1、モデル M23k) ----
+  /**
+   * 溜めた書き込みを、答えたシャードごとに持ち、取引の範囲表を取り替えるとき (Txn.follow) にだけ、新しい持ち主へ分け直す
+   * (M23k の m23k_red_at_follow)。savepoint の写しと baton の書き出しは、写したときのシャードを持ったまま残る。`ROLLBACK TO` の後と、
+   * baton で組み立て直した後 (follow を通らない) の文の overlay と確定の参加者が、動いた行の書き込みを、手放したシャードのものとして持つ。
+   */
+  writesByShard?: boolean;
+  /**
+   * 溜めた書き込みを、答えたシャードごとに持ち、確定のときだけ、取引の範囲表の持ち主へ分け直す (M23k の m23k_red_commit_only)。範囲表を
+   * 取り替えた後の文の overlay が、動いた行の自分の書き込みを落とす。
+   */
+  rehomeAtCommitOnly?: boolean;
+  /**
+   * 分け直した書き込み (確定の参加者が、答えたシャードと違う) の確かめの下限 (since) を、分け直した時刻にする (M23k の m23k_red_since)。
+   * 取引の T から移動までの、前の持ち主での別の接続の書き込みを、新しい持ち主の検証が見ない。
+   */
+  rehomedWriteFromNow?: boolean;
+  /**
+   * 書き込みを溜める前の確かめ (Txn.wrote と Txn.indexWrite の assertCurrent) をしない。行ごとに溜める形では、それだけでは欠陥でない
+   * (M23k の m23k_green は、この確かめなしで確かめた)。シャードごとに溜める形 (writesByShard) と組で、M23k の m23k_red_no_buffer_check になる
+   * (範囲表が取り替わった後に届いた書き込みの応答が、手放したシャードの鍵で溜まる)。
+   */
+  noBufferCheck?: boolean;
+  // ---- やり直しの期限 (同じ節の 3、モデル M23m) ----
+  /**
+   * 範囲の移動による断りでのやり直しを、期限ではなく回数で抑える (REROUTES と REPLANS。2026-11-18 までの形、M23m の m23m_red_count と
+   * m23m_red_count_migrating)。取引の文と確定は、受け取り中の `migrating` をやり直さず、より新しい範囲表のない断りも、そのまま返す。
+   * autocommit の文は、どの断りも、競合と同じ回数 (retries) で数える。
+   */
+  rerouteCount?: boolean;
+  /** 新しい範囲表のない断り (受け取り中の `migrating` など) の後、待たずに尋ね直す (M23m の m23m_red_spin)。 */
+  retryWithoutProgress?: boolean;
+  // ---- 1 つの取引の文を並べる (同じ節の 5) ----
+  /** 1 つの取引 (か接続) の利用者の文を、受け取った順に並べず、並べて実行する (2026-11-18 までの形)。 */
+  overlapStatements?: boolean;
 }
 
 /**
@@ -368,11 +404,12 @@ const tokensIn = (xs: readonly Interval[]): number => xs.reduce((n, x) => n + (x
  *   全表の範囲: 読んだときの claim (読んだシャードが、そのときの範囲表で持っていた区間) を、いまの持ち主ごとに切り直す。読んだ
  *     シャードが、いまも claim の全部を持っていれば、そのまま残す。claim のない全表の範囲と、切り直した claim が元の claim を
  *     覆わない範囲 (範囲表に持ち主のない区間がある) は、読んだシャードに残す (そのシャードが断る)。
- *   行ロックを取って読んだ範囲 (since のある範囲): 分け直さず、読んだシャードに残す。ロックは読んだシャードのメモリにあり、検証の窓は
- *     取引の T ではなく F (since) から始まる。新しい持ち主は、所有を取引の T で確かめるので (kernel.ts の assertOwned)、T が到着より
- *     後で F が到着より前の範囲を、自分の記録だけで「変わっていない」と通してしまう (T は、その範囲を記録する前の確かめで進み得る)。
- *     行ロックを運ぶ規則 (不変条件 F) が入るまで、動いた範囲は、読んだシャードが `not owner` で断る。範囲表を取り替えるところ
- *     (Txn.follow) も、そういう範囲が動いていれば、競合で断る。
+ *   行ロックを取って読んだ範囲 (since のある範囲): 分け直さず、読んだシャードに残す。検証の窓は、取引の T ではなく F (since) から
+ *     始まる。行ロックは、2026-11-18 から行と一緒に新しい持ち主へ動く (不変条件 F のシャードの側)。それでも、ロックを取って読んだ範囲を
+ *     新しい持ち主へ分け直し、F からの窓を確かめさせる規則は、まだ入っていない (M23k が置くのは溜めた書き込みだけである。規則は M23o
+ *     (specs/m23o_rehome_locked_reads.qnt、docs/design-refresh-across-move.md の「不変条件 F の残り」) で決めた)。だから、
+ *     動いた範囲は、読んだシャードが `not owner` で断り、範囲表を取り替えるところ (Txn.follow) も、そういう範囲が動いていれば、競合で
+ *     断る (test/open/locked-read-commit-across-split.test.ts)。
  * 新しい持ち主は、読んだ時刻が自分の受け持ち始めた時刻より前なら、確かめを `read too old` で断る (kernel.ts の assertOwned。
  * test/check-below-arrival.test.ts)。行ロックなしで読んだ範囲の窓は、取引の T から始まり、その答えは T の答えである (T と違う時刻の
  * 答えは、Txn.call が読み直す。T は確かめでだけ進む)。だから、T での所有の確かめが、窓の全体を守る。
@@ -534,6 +571,12 @@ const BUILD_RETRIES = 200;
  */
 const SCHEMA_WAIT_MS = 30_000;
 
+/**
+ * 取引を開くかもしれない文 (BEGIN、SAVEPOINT)。接続の文の列 (Db.query) に並べるかを決めるだけなので、広く当てる (当たり過ぎても、列に
+ * 並ぶだけである)。
+ */
+const OPENS_TRANSACTION = /\b(BEGIN|SAVEPOINT)\b/i;
+
 /** 表定義が古いと出る誤り。取り直すと解けることがある。 */
 const UNKNOWN_SCHEMA = /^(no such (table|column|index)|table \S+ has no column)/;
 
@@ -635,18 +678,63 @@ function historyKey(cat: Catalog): string {
 
 /** DDL が、進行中のシャードの増設が終わるのを待つ時間。 */
 const SPLIT_WAIT_MS = 60_000;
-/** 取引の 1 文が、範囲の移動で断られて範囲表を取り替え、計画し直す回数の上限 (Txn.reroute)。 */
+/**
+ * 文の期限 (ms。docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の 3、モデル M23m の POLICY)。busy_timeout と同じ
+ * 5 秒である。範囲の移動による断り (`not owner`、受け取り中の `migrating`、送る前の確かめが捨てた試み) で文をやり直す回数は数えず、文の
+ * 番が来てから (列で待つ時間は数えない。Turns)、この期限までやり直す。期限が来たら、文は SQLITE_BUSY で失敗する (StatementBusy)。
+ * 期限は文の全体に掛かる (計画の途中の読み、文が分けた文、T を進める確かめの取り直し、COMMIT のやり直しも、同じ期限で抑える)。
+ * 移動に時間が掛かる (fence と pull が要り、同じ範囲の次の移動は、子が受け取り終えるまで始まらない) ので、文は期限までに終わる。
+ * 1 つのシャードでは起きないので、範囲が 5 秒動き続けたときの SQLITE_BUSY は、規則 4 の資源の限りとして docs/sql-language.md に書いた。
+ */
+export const STATEMENT_DEADLINE_MS = 5_000;
+/**
+ * 取引の 1 文が、範囲の移動で断られて範囲表を取り替え、計画し直す回数の上限 (Txn.reroute)。欠陥のスイッチ rerouteCount だけが使う
+ * (2026-11-18 までの形)。
+ */
 const REROUTES = 3;
 /**
- * 取引の 1 文が、送る前の確かめで試みを捨てて、計画し直す回数の上限 (Replan)。断られた回数 (REROUTES) とは別に数える。試みを捨てる
- * のは、試みの間に取引の範囲表が取り替わったときだけなので、回数は、文の間に起きた範囲の移動の数で抑えられる。同じ上限で数えると、
- * 捨てた試みの分だけ、断られてよい回数が減り、文が `not owner` で失敗しやすくなる。
+ * 取引の 1 文が、送る前の確かめで試みを捨てて、計画し直す回数の上限 (Replan)。断られた回数 (REROUTES) とは別に数える。欠陥のスイッチ
+ * rerouteCount だけが使う。
  */
 const REPLANS = 8;
 /** 1 文が、表への書き込みを止めている遷移が閉じるのを待って、やり直す回数の上限。 */
 const LOCK_WAITS = 4;
 
 const backoff = (rt: Runtime, attempt: number) => sleep(rt, rt.random() * Math.min(50, 2 ** attempt));
+
+/**
+ * 新しい範囲表のない断り (受け取り中の `migrating` など) の後の待ち (M23m の PROGRESS)。待たずに尋ね直すと、受け取りが終わるまで、同じ
+ * 断りを受け続ける (モデルでは、時刻が進まない。m23m_red_spin)。n 回目の待ちは、おおよそ 5 ms から倍に延ばして 200 ms まで (同じ時刻に
+ * 揃って尋ね直さないように乱れを入れる)。期限 until を越えては待たない (期限の後の最初の断りで、文は SQLITE_BUSY になる)。
+ */
+const pause = (rt: Runtime, n: number, until: number) =>
+  sleep(rt, Math.max(0, Math.min(until - rt.now(), (0.5 + rt.random() / 2) * Math.min(200, 5 * 2 ** n))));
+
+/** 受け取り中のシャードの断り (`migrating`。確定が運ぶ `conflict: migrating` も)。新しい範囲表は運ばない。 */
+const isMigrating = (e: unknown): boolean => /(^|: )migrating:/.test((e as Error)?.message ?? "");
+
+/**
+ * 移動の前の窓を前の持ち主に尋ねている間に、前の持ち主が再起動したか、尋ねの要求が届かなかった (src/shard/kernel.ts の askFailed が、
+ * `a former owner could not answer the rows before a move: ...` で返す)。尋ねは、前の持ち主の保存した記録の読みで、何度尋ねても同じ答えになる。
+ * 断られた要求は、何も適用していない (読み、確かめ、確定の検証のどれも、尋ねの答えを待ってから決める)。だから、新しい範囲表のない断りと
+ * 同じく、待ってから、文の期限のうちにやり直す (M23m)。ほかの理由の尋ねの失敗 (尋ね方の誤り) は、やり直しても同じなので、そのまま返す。
+ */
+const isAskInterrupted = (e: unknown): boolean =>
+  /a former owner could not answer the rows before a move: .*(fenced instance|rpc dropped|restarted|reset|connection lost)/i.test((e as Error)?.message ?? "");
+
+/** 範囲の移動による断りのうち、新しい範囲表を運ばないもの (待ってから尋ね直す)。 */
+const isRefusalWithoutTable = (e: unknown): boolean => isMigrating(e) || isAskInterrupted(e);
+
+/**
+ * 文の期限が来た (M23m)。文が読み書きする範囲が、期限のあいだ動き続けた。競合と同じくやり直せる誤りで、Hrana では SQLITE_BUSY になる。
+ * 文の誤りは、シャードの断りの文を含めない (`not owner` と `migrating` は、利用者に返さない)。
+ */
+export class StatementBusy extends ConflictError {
+  constructor(what: string) {
+    super(`busy: the rows this ${what} reads or writes kept moving for ${STATEMENT_DEADLINE_MS / 1000} seconds; run it again`);
+    this.name = "StatementBusy";
+  }
+}
 
 /** 文を送る先のシャード。sks が null なら全行が対象である。 */
 interface Target {
@@ -692,7 +780,8 @@ class ReadScope {
   protected realtime = true;
   constructor(protected db: Db, protected cat: Catalog) {}
 
-  protected overlay(_shard: string, _spans?: readonly Span[]): Change[] {
+  /** 要求に付ける、取引が溜めた変更。cat は、その要求を作るスナップショットである (宛先の持ち主を、それで引く)。 */
+  protected overlay(_cat: Catalog, _shard: string, _spans?: readonly Span[]): Change[] {
     return [];
   }
   /** ロックを取らない読みに載せる、取引の lease。取引でない読みにはない。 */
@@ -726,7 +815,7 @@ class ReadScope {
     const { rely, ...wire } = req;
     const lease = this.leaseFor(shard);
     const full: ExecReq = {
-      ...wire, spans, T: at.T, minTs: this.db.token, deps: depsOf(cat, this.db.faults, spans, rely), epoch: cat.epoch, overlay: this.overlay(shard, spans),
+      ...wire, spans, T: at.T, minTs: this.db.token, deps: depsOf(cat, this.db.faults, spans, rely), epoch: cat.epoch, overlay: this.overlay(cat, shard, spans),
       fresh: at.fresh, realtime: this.realtime, ...(lease ? { lease } : {}),
     };
     const res = await this.db.shardOf(shard).exec(full).catch(rerouted);
@@ -959,9 +1048,68 @@ export interface TxnDump {
   pessimistic: boolean;
   lockReads: boolean;
   lockOwner: LockOwner | null;
-  writes: (readonly [string, readonly [string, Change][]])[];
+  /**
+   * 溜めた書き込み。行 (`表\0主キー`) ごとに 1 つで、範囲表を持たない (M23k)。3 つ目は、その書き込みを答えたシャードで、欠陥のスイッチ
+   * だけが読む (Buffered)。2026-11-18 までは、シャードごとの集まりだった ([シャード, [行, 変更][]][])。
+   */
+  writes: (readonly [string, Change, string])[];
   spans: [string, Span[]][];
   saves: (readonly [string, { writes: TxnDump["writes"]; spans: [string, Span[]][] }])[];
+}
+
+/**
+ * 取引が溜めた 1 行の書き込み (M23k)。shard は、その書き込みを答えたシャード (Worker の SQLite で実行した文と index の項目なら、試みの
+ * スナップショットでの持ち主) で、宛先には使わない。宛先は、使うたびに、その使いのスナップショットで引く (Txn.destOf)。shard を読むのは、
+ * シャードごとに持つ形を戻す欠陥のスイッチ (writesByShard、rehomeAtCommitOnly) と、分け直した書き込みを見分ける rehomedWriteFromNow だけ
+ * である。値は書き換えない (savepoint の写しと、文の前の控えが、同じ値を共有する)。
+ */
+interface Buffered {
+  readonly c: Change;
+  readonly shard: string;
+}
+
+/**
+ * 1 つの文が、範囲の移動による断りでやり直した数え (Txn.retryMove)。refused と dropped は、欠陥のスイッチ rerouteCount の回数の上限
+ * (REROUTES、REPLANS) だけが読む。waits は、新しい範囲表のない断りの後に待った回数で、待つ長さを決める (pause)。
+ */
+export interface MoveRetries {
+  refused: number;
+  dropped: number;
+  waits: number;
+}
+const rowKey = (c: Pick<Change, "table" | "pk">) => `${c.table}\0${c.pk}`;
+/** 行 c の token が、claim の区間のどれかに入るか。 */
+const inClaim = (claim: readonly Interval[], c: Pick<Change, "pk" | "sk">): boolean => {
+  const token = tokenOf(c.sk, c.pk);
+  return claim.some((x) => token >= x.start && token < x.end);
+};
+
+/**
+ * 1 つの取引 (か接続) の利用者の文の列 (docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の 5)。受け取った順に 1 つずつ
+ * 実行する。前の文が終わっていなければ、その後に並ぶ。SQLite も、1 つの接続の文を 1 つずつ実行する (`Promise.all` で並べた文も、送った
+ * 順に 1 つずつ実行したのと同じ結果になる)。前の文がなければ、fn の Promise をそのまま返す (待ちを 1 つも足さない。足すと、並べない実行の
+ * RPC の列が変わる)。並んだ文の失敗は、後の文を止めない (SQLite の接続でも、失敗した文の後の文は実行される)。
+ * 列を置くのは、利用者の文の入口だけである (Txn.query と Txn.commit、接続の Db.query)。文の中の計画の途中の読みと、文が分けた文
+ * (Txn.statement) は、外の文の番のまま実行する。列に入れると、外の文が終わるのを待って止まる。
+ */
+class Turns {
+  private tail: Promise<unknown> | null = null;
+  private pending = 0;
+  /** 実行中か、並んで待つ文がある。 */
+  get busy(): boolean {
+    return this.pending > 0;
+  }
+  run<T>(fn: () => Promise<T>): Promise<T> {
+    const prior = this.tail;
+    this.pending++;
+    const p = prior === null ? fn() : prior.then(fn, fn);
+    this.tail = p;
+    const done = () => {
+      if (--this.pending === 0) this.tail = null;
+    };
+    p.then(done, done);
+    return p;
+  }
 }
 
 /** OCC の取引。commit まで書き込みは Worker のメモリにだけある。 */
@@ -973,9 +1121,18 @@ export class Txn extends ReadScope {
    */
   private wantsFresh = true;
   protected override realtime = false;
-  private writes = new Map<string, Map<string, Change>>();
+  /**
+   * 溜めた書き込み (docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の 1、モデル M23k の KEYS)。行 (表と主キー) ごとに
+   * 1 つだけ持ち、鍵にシャードを入れない。宛先は、使うたびに、その使いのスナップショットの範囲表で、行の shard key から引く (destOf)。
+   * 文の overlay は文の試みのスナップショットで (不変条件 A)、確定の参加者は取引の範囲表で決める。savepoint の写し (saves)、baton の書き出し
+   * (TxnDump.writes)、文の前の控え (atomically) は、行ごとの集まりを写すだけで、範囲表を持たない。範囲表を取り替えたときに分け直す手は
+   * どこにもない。2026-11-18 までは、答えたシャードごとに溜め、書いた行が動いていれば、範囲表を取り替えるところ (follow) が競合で断った
+   * (誰も書いていなくても取引が失敗する。未解決の問題 57)。baton で組み立て直した取引は、follow を通らないので、新しい持ち主へ送る文の
+   * overlay から、自分の書き込みを落とした (未解決の問題 49)。
+   */
+  private writes = new Map<string, Buffered>();
   private spans = new Map<string, Span[]>();
-  private saves = new Map<string, { writes: Map<string, Map<string, Change>>; spans: Map<string, Span[]> }>();
+  private saves = new Map<string, { writes: Map<string, Buffered>; spans: Map<string, Span[]> }>();
   /** 悲観的な取引は DML の時点で行ロックを取る。 */
   pessimistic = false;
   /** BEGIN IMMEDIATE。主キーの読みでもロックを取る。 */
@@ -1027,7 +1184,7 @@ export class Txn extends ReadScope {
     if (this.lockShards.size === 0) return null;
     // 欠陥のスイッチ renewRelocks: 延長を、書いた行のロックを取り直す要求で済ませる。
     if (this.db.faults.renewRelocks) {
-      const rows = [...this.lockShards].flatMap((shard) => this.overlay(shard).map((change) => ({ shard, change })));
+      const rows = [...this.lockShards].flatMap((shard) => this.overlay(this.cat, shard).map((change) => ({ shard, change })));
       return this.lockWritten(this.attempt(), rows).catch(() => undefined);
     }
     const lease = this.leaseNow()!;
@@ -1049,16 +1206,70 @@ export class Txn extends ReadScope {
   }
 
   /**
-   * 取引が溜めた、このシャード宛の変更。spans を渡すと、その範囲が名指す表の変更だけを返す (文に付けて送る overlay)。文は、範囲の外の
-   * 行に依らないので、ほかの表の変更は要らない。要求が頼るのは、範囲の表だけである (depsOf)。ほかの表の変更まで送ると、その表の形が
-   * ほかの接続の DDL で変わった後に、古い形の行イメージが、頼ると名乗っていない表へ適用される。
+   * 取引が溜めた変更のうち、スナップショット cat の範囲表で、このシャードが持つ行のもの (M23k)。文の要求の overlay は、その要求を作る
+   * スナップショット (試みのもの。Attempt) で引く。spans を渡すと、その範囲が名指す行の変更だけを返す (文に付けて送る overlay)。文は、
+   * 範囲の外の行に依らない (test/setup.ts の範囲の検査が、どの文にも確かめる) ので、ほかの行の変更は要らない。要求が頼るのは、範囲の
+   * 表だけである (depsOf)。ほかの表の変更まで送ると、その表の形がほかの接続の DDL で変わった後に、古い形の行イメージが、頼ると名乗って
+   * いない表へ適用される。
+   * 範囲の外の行を送らないので、試みのスナップショットが、シャードの範囲表より古くても (試みの間に移動が始まった)、シャードがもう持たない
+   * 行の書き込みは、範囲の中の行でなければ届かない。範囲の中の行なら、シャードは、その範囲を `not owner` で断る (assertOwned)。Worker は、
+   * 範囲表を取り直して計画し直す。だから、シャードの overlay の守り (src/shard/kernel.ts の assertOverlayOwned。持たない行の書き込みか、
+   * 全表の範囲の claim の外の書き込みを、競合で断る) には、届かない。2026-11-18 の不変条件 B の後、シャードごとに溜めた書き込みは、
+   * 動いた行を前の持ち主へ運び、同じ行を 2 つのシャードが答えた (test/baton-write-before-split-wide-read.test.ts)。
    */
-  protected override overlay(shard: string, spans?: readonly Span[]): Change[] {
-    const all = [...(this.writes.get(shard)?.values() ?? [])];
+  protected override overlay(cat: Catalog, shard: string, spans?: readonly Span[]): Change[] {
+    if (this.writes.size === 0) return [];
+    const all = this.writesOn(cat.routing, "statement").get(shard) ?? [];
     if (!spans || all.length === 0 || spans.some((s) => s.table === ALL_OBJECTS)) return all;
-    const tables = new Set(spans.map((s) => s.table));
-    return all.filter((c) => tables.has(c.table));
+    return all.filter((c) => spans.some((s) => spanCovers(s, c.table, c.pk, c.sk) && (!isWideSpan(s) || !s.claim || inClaim(s.claim, c))));
   }
+
+  /**
+   * 書き込み b の、範囲表 routing での宛先 (M23k)。行の shard key の持ち主である。欠陥のスイッチ writesByShard は、溜めたときのシャード
+   * (取り替えるときに分け直したもの) を使い、rehomeAtCommitOnly は、確定のほかでは溜めたときのシャードを使う。
+   */
+  private destOf(b: Buffered, routing: Routing, use: "statement" | "commit"): string {
+    const f = this.db.faults;
+    if (f.writesByShard || (f.rehomeAtCommitOnly && use === "statement")) return b.shard;
+    return ownerOf(routing, b.c.sk);
+  }
+
+  /**
+   * 溜めた書き込みを、範囲表 routing の持ち主ごとに分けたもの。同じ範囲表と同じ書き込みの集まりなら、前の答えを使う (文は、同じ試みの
+   * 要求ごとに overlay を作るので、行の数だけ持ち主を引き直さない)。
+   */
+  private writesOn(routing: Routing, use: "statement" | "commit"): Map<string, Change[]> {
+    const memo = this.ownedMemo;
+    if (memo && memo.routing === routing && memo.writes === this.writes && memo.use === use && memo.version === this.writesVersion) return memo.by;
+    const by = new Map<string, Change[]>();
+    for (const b of this.writes.values()) {
+      const to = this.destOf(b, routing, use);
+      const list = by.get(to);
+      if (list) list.push(b.c);
+      else by.set(to, [b.c]);
+    }
+    this.ownedMemo = { routing, writes: this.writes, use, version: this.writesVersion, by };
+    return by;
+  }
+  private ownedMemo: { routing: Routing; writes: Map<string, Buffered>; use: string; version: number; by: Map<string, Change[]> } | null = null;
+
+  /**
+   * 確定の参加者ごとの書き込み (M23k)。取引の範囲表 routing の持ち主で分ける。分け直した書き込み (答えたシャードと別の参加者へ行くもの) も、
+   * 確かめの下限 (since) を変えない (KEEP_SINCE)。窓が移動をまたげば、新しい持ち主が前の持ち主に尋ねる (不変条件 D)。
+   * 欠陥のスイッチ rehomedWriteFromNow は、分け直した書き込みの下限を、分け直した時刻 (この Worker が見た最新の時刻) にする (m23k_red_since)。
+   */
+  private commitWrites(routing: Routing): Map<string, Change[]> {
+    if (!this.db.faults.rehomedWriteFromNow) return this.writesOn(routing, "commit");
+    const by = new Map<string, Change[]>();
+    const now = Math.max(this.T ?? 0, this.db.token, physicalToTs(this.db.rt.now()));
+    for (const b of this.writes.values()) {
+      const to = this.destOf(b, routing, "commit");
+      by.set(to, [...(by.get(to) ?? []), to === b.shard ? b.c : { ...b.c, since: now }]);
+    }
+    return by;
+  }
+  /** 書き込みの集まりを変えるたびに進める (writesOn の覚えを捨てる)。 */
+  private writesVersion = 0;
   protected override record(shard: string, spans: Span[], views?: readonly string[]): void {
     if (views && views.length > 0) {
       const seen = this.views.get(shard) ?? new Set<string>();
@@ -1198,7 +1409,10 @@ export class Txn extends ReadScope {
     let fresh: Catalog | null = null;
     for (let swaps = 0; !res.every((r) => r.ok); swaps++) {
       const routeOnly = res.every((r) => r.ok || isRouteRefusal(new Error(r.reason ?? "")));
-      if (!routeOnly || this.db.faults.noRehome || swaps >= REROUTES) return false;
+      // 取り直す回数は数えず、文の期限で抑える (M23m)。期限が来たら、T を進めない (文は、スナップショットのまま読み続ける)。
+      // 取り直すのは、より新しい範囲表があるときだけである (下)。欠陥のスイッチ rerouteCount は、回数で抑える。
+      const spent = this.db.faults.rerouteCount ? swaps >= REROUTES : this.db.rt.now() >= this.deadline();
+      if (!routeOnly || this.db.faults.noRehome || spent) return false;
       const next = await this.db.freshCatalog();
       // 欠陥のスイッチ doomOnSchemaChange (段 3 の形): 表定義全体の epoch が変わっていれば、取り替えない。
       if (this.db.faults.doomOnSchemaChange && next.schema !== this.cat.schema) return false;
@@ -1321,15 +1535,18 @@ export class Txn extends ReadScope {
    * 読むか書くかした取引は、表定義と、ものの epoch を、自分のスナップショットのまま持つ。fresh の epoch を運ぶようになるので、シャードは、
    * 取引の書く表の書き込み禁止を解く記録 (abort) を、取引の次の要求で適用する。
    * 取り替えるのは範囲表だけである。取り替えた後は、実行中の文の試みが、次に送る前に捨てられて、計画し直される (Attempt)。
-   * 取引が溜めた書き込みと、行ロックを取って読んだ範囲は、それを計画したか読んだシャードのものとして残る。
-   * そのため、次のどちらかがあれば、取り替えずに競合で断る (test/transaction-own-writes-across-split.test.ts)。
-   *   溜めた書き込みの行が、新しい範囲表で別のシャードのものになった。取り替えると、新しい持ち主へ送る文の overlay に、その行の
-   *     書き込みが入らず、行ロックを取る文 (最新の状態で実行する) が、取引自身の書き込みを見ないまま答える。
-   *   行ロックを取って読んだ範囲 (since のある範囲) が、新しい範囲表で、読んだシャードのものでなくなった。ロックは読んだシャードの
-   *     メモリにだけあるので、新しい持ち主では別の接続が書ける。取り替えて同じ行を読み直すと、同じ取引の 2 つの読みが食い違う。
+   * 溜めた書き込みは、行ごとに持つので (M23k)、取り替えた後の文の overlay と確定の参加者は、新しい範囲表の持ち主になる。分け直す手はない。
+   * 行ロックを取って読んだ範囲は、読んだシャードのものとして残る。そのため、行ロックを取って読んだ範囲 (since のある範囲。悲観の取引の
+   * 書き込みの範囲も) が、新しい範囲表で、読んだシャードのものでなくなっていれば、取り替えずに競合で断る
+   * (test/transaction-own-writes-across-split.test.ts)。2026-11-18 の不変条件 F のシャードの側の後、行ロックは行と一緒に新しい持ち主へ
+   * 動き、別の接続の書き込みは、新しい持ち主でも待つ。断る理由は、もうロックではなく、ロックを取って読んだ範囲 (検証の窓が F から始まる)
+   * を新しい持ち主へ分け直す規則が、まだ入っていないことである (M23k が置くのは溜めた書き込みだけ。規則は M23o で決めた。
+   * test/open/locked-read-commit-across-split.test.ts)。
    * 時刻 T で読んだ範囲 (since のない範囲) は、取り替えてよい。確かめと確定に送るときに、いまの持ち主へ分け直し (rehome)、新しい
-   * 持ち主が、T を、その範囲を受け持ち始めた時刻と比べて断る。溜めた書き込みと、行ロックを取って読んだ範囲を新しい持ち主へ移して
-   * 続ける規則は、まだない (未解決の問題 37。docs/design-refresh-across-move.md の「3 回目の実装の規則」の不変条件 D と F)。
+   * 持ち主が、T を、その範囲を受け持ち始めた時刻と比べて断る (前の持ち主に尋ねる規則は、不変条件 B と D)。
+   * 2026-11-18 までは、溜めた書き込みの行が、新しい範囲表で別のシャードのものになっていても、競合で断った (書き込みをシャードごとに溜めて
+   * いたので、取り替えると、新しい持ち主へ送る文の overlay に、その行の書き込みが入らなかった)。
+   * 欠陥のスイッチ writesByShard は、取り替えるときに、溜めた書き込みを新しい持ち主へ分け直す (M23k の m23k_red_at_follow)。
    */
   follow(fresh: Catalog): void {
     if (fresh.epoch <= this.cat.epoch) return;
@@ -1338,23 +1555,20 @@ export class Txn extends ReadScope {
       return;
     }
     this.assertInPlace(fresh.routing);
+    if (this.db.faults.writesByShard) {
+      this.replaceWrites(new Map([...this.writes].map(([k, b]) => [k, { c: b.c, shard: ownerOf(fresh.routing, b.c.sk) }])));
+    }
     this.cat = withRouting(this.cat, fresh);
   }
 
   /**
-   * 溜めた書き込みと、行ロックを取って読んだ範囲が、範囲表 routing でも、それを計画したか読んだシャードのものであることを確かめる。
-   * 違えば、競合を投げる (follow の 2 つの条件)。確定も、範囲の移動で断られて、より新しい範囲表がないときに呼ぶ。取引の範囲表は
-   * 新しいのに、書き込みか、行ロックを取って読んだ範囲が、手放したシャードのものとして残っている (接続をまたいで組み立て直した取引は、
-   * いまの範囲表を持つ。範囲表を取り替えた後に届いた応答の範囲もある)。そのシャードの `not owner` を、同じ競合として返す。
+   * 行ロックを取って読んだ範囲が、範囲表 routing でも、それを読んだシャードのものであることを確かめる。違えば、競合を投げる (follow の
+   * 条件)。確定も、範囲の移動で断られて、より新しい範囲表がないときに呼ぶ。取引の範囲表は新しいのに、行ロックを取って読んだ範囲が、
+   * 手放したシャードのものとして残っている (接続をまたいで組み立て直した取引は、いまの範囲表を持つ。範囲表を取り替えた後に届いた応答の
+   * 範囲もある)。そのシャードの `not owner` を、同じ競合として返す。溜めた書き込みは確かめない (M23k。行ごとに持つので、いつも、いまの
+   * 範囲表の持ち主へ行く)。
    */
   private assertInPlace(routing: Routing): void {
-    for (const [shard, m] of this.writes) {
-      for (const c of m.values()) {
-        if (ownerOf(routing, c.sk) !== shard) {
-          throw new ConflictError(`rows this transaction wrote moved to another shard in a split (${c.table} ${c.pk} is now on ${ownerOf(routing, c.sk)}); roll back and run the transaction again`);
-        }
-      }
-    }
     for (const [shard, spans] of this.spans) {
       const mine = regionsOf(routing, shard);
       const kept = (x: Interval) => covered(x, mine);
@@ -1376,7 +1590,9 @@ export class Txn extends ReadScope {
   readRecord(): ReadRecord[] {
     const T = this.T ?? 0;
     // 欠陥のスイッチ guardFromCommitTs: 書いていないシャードでも確定の時刻を使う。確定の時刻を見ていないシャードの書き込みを見落とす。
-    const wrote = (shard: string) => this.db.faults.guardFromCommitTs || (this.writes.get(shard)?.size ?? 0) > 0;
+    // 書いたシャードは、確定の参加者 (取引の範囲表の持ち主) である。
+    const owners = this.writesOn(this.cat.routing, "commit");
+    const wrote = (shard: string) => this.db.faults.guardFromCommitTs || owners.has(shard);
     return [...this.spans].map(([shard, spans]) => ({
       shard, spans,
       from: this.commitTs !== undefined && wrote(shard) ? Math.max(T, this.commitTs) : T,
@@ -1418,7 +1634,8 @@ export class Txn extends ReadScope {
 
   /** 接続を跨ぐ取引のために状態を書き出す。Worker は状態を持たないので Hrana の baton に載せる。 */
   dump(): TxnDump {
-    const m = (x: Map<string, Map<string, Change>>) => [...x].map(([k, v]) => [k, [...v]] as const);
+    // 行ごとの集まりを写すだけで、範囲表を持たない (M23k)。答えたシャードは、欠陥のスイッチのために載せる。
+    const m = (x: Map<string, Buffered>) => [...x].map(([k, b]) => [k, b.c, b.shard] as const);
     return {
       id: this.id, schema: this.cat.schema, earlier: this.earlier, T: this.T, writes: m(this.writes), spans: [...this.spans],
       pessimistic: this.pessimistic, lockReads: this.lockReads, lockOwner: this.lockOwner,
@@ -1453,7 +1670,7 @@ export class Txn extends ReadScope {
 
   private static restore(db: Db, cat: Catalog, d: TxnDump): Txn {
     const tx = new Txn(db, cat, d.id);
-    const m = (x: TxnDump["writes"]) => new Map(x.map(([k, v]) => [k, new Map(v)] as const));
+    const m = (x: TxnDump["writes"]) => new Map(x.map(([k, c, shard]) => [k, { c, shard }] as const));
     tx.earlier = d.earlier ?? [];
     tx.T = d.T;
     tx.pessimistic = d.pessimistic;
@@ -1469,22 +1686,53 @@ export class Txn extends ReadScope {
     return tx;
   }
 
+  /** savepoint の写しは、行ごとの書き込みの集まりを写すだけである (M23k)。戻した書き込みの宛先も、使うときに引く。 */
   savepoint(name: string): void {
-    this.saves.set(name.toLowerCase(), {
-      writes: new Map([...this.writes].map(([k, v]) => [k, new Map(v)])),
-      spans: new Map(this.spans),
-    });
+    this.saves.set(name.toLowerCase(), { writes: new Map(this.writes), spans: new Map(this.spans) });
   }
   rollbackTo(name: string): void {
     const s = this.saves.get(name.toLowerCase());
     if (!s) throw new SqlError(`no such savepoint: ${name}`);
-    this.replaceWrites(new Map([...s.writes].map(([k, v]) => [k, new Map(v)])));
+    this.replaceWrites(new Map(s.writes));
   }
   release(name: string): void {
     if (!this.saves.delete(name.toLowerCase())) throw new SqlError(`no such savepoint: ${name}`);
   }
 
-  async query(sql: string, params: Params = []): Promise<QueryResult> {
+  /** 利用者の文と確定の列 (Turns)。 */
+  private turns = new Turns();
+
+  /**
+   * いまの利用者の文 (か COMMIT) の期限 (M23m。STATEMENT_DEADLINE_MS)。文の番が来たときに決める (queryNow、commitNow、Db の文の setTurn)。
+   * 計画の途中の読みと、文が分けた文は、外の文の期限を使う。文の入口を通らない内部の取引 (index を作る取引) は、最初に要るときに決める。
+   */
+  private until: number | null = null;
+  /** この取引を中で実行する、外の文の期限 (Db の autocommit の文を、取引として実行するとき。Db.transaction)。 */
+  outer: number | null = null;
+  /** いまの文の期限。 */
+  deadline(): number {
+    return (this.until ??= this.db.rt.now() + STATEMENT_DEADLINE_MS);
+  }
+  /** 利用者の文の番が来た (Db の文。期限は、その文が決めたもの)。 */
+  setTurn(deadline: number): void {
+    this.until = deadline;
+  }
+  private startTurn(): void {
+    this.until = this.outer ?? this.db.rt.now() + STATEMENT_DEADLINE_MS;
+  }
+
+  /**
+   * 利用者の文の入口。取引の文は、受け取った順に 1 つずつ実行する (Turns)。欠陥のスイッチ overlapStatements は、並べて実行する
+   * (2026-11-18 までの形。並べた文が、同じ取引の書き込みを重ねずに読み、失敗した文の巻き戻し (atomically) が、並んだ別の文の書き込みまで
+   * 戻した。test/overlapping-statements.test.ts)。
+   */
+  query(sql: string, params: Params = []): Promise<QueryResult> {
+    if (this.db.faults.overlapStatements) return this.queryNow(sql, params);
+    return this.turns.run(() => this.queryNow(sql, params));
+  }
+
+  private async queryNow(sql: string, params: Params): Promise<QueryResult> {
+    this.startTurn();
     this.sqls.push(sql);
     let last = new QueryResult([], []);
     for (const stmt of parseStatements(sql)) last = await this.statement(stmt, params);
@@ -1504,9 +1752,8 @@ export class Txn extends ReadScope {
     const source = text(stmt);
     // 欠陥のスイッチ keepAnswersOnReplan だけが使う、捨てた試みの答え。
     let kept: ReadonlyMap<string, ExecRes> | null = null;
-    // シャードに範囲の移動で断られた回数と、送る前の確かめで試みを捨てた回数。別々の上限で数える (REROUTES、REPLANS)。
-    let refused = 0;
-    let dropped = 0;
+    // 範囲の移動による断りでやり直した数え (retryMove)。
+    const moves: MoveRetries = { refused: 0, dropped: 0, waits: 0 };
     for (let attempt = 0; ; attempt++) {
       // 試みは、いまの取引のスナップショットを 1 つ持つ。計画も、実行も、それだけを使う (Attempt)。
       const a = this.attempt(kept);
@@ -1516,12 +1763,40 @@ export class Txn extends ReadScope {
       } catch (e) {
         this.db.giveBack(taken.list);
         const replan = e instanceof Replan;
-        if ((replan ? dropped >= REPLANS : refused >= REROUTES) || !(await this.reroute(e, a.cat))) throw e;
-        if (replan) dropped++;
-        else refused++;
+        if (!(await this.retryMove(e, a.cat, moves))) throw e;
         if (this.db.faults.keepAnswersOnReplan && replan) kept = new Map([...(a.kept ?? []), ...a.answers]);
       }
     }
+  }
+
+  /**
+   * 範囲の移動で断られた文の試み e の後、文をやり直すか (docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の 3、
+   * モデル M23m)。範囲の移動による断り (`not owner`、受け取り中の `migrating`、送る前の確かめが捨てた試み Replan) でなければ false を返す
+   * (呼び出し側は e を投げる)。plannedWith は、断られた試みのスナップショットである。
+   *   やり直す回数は数えない。文の期限 (deadline) が来ていれば、SQLITE_BUSY で失敗させる (StatementBusy。`not owner` と `migrating` は、
+   *     利用者に返さない)。
+   *   すぐにやり直すのは、断りが、より新しい範囲表を運ぶときだけである (PROGRESS)。試みを捨てた (取引のスナップショットは、もう新しい)、
+   *     ほかの道が取り替えた、取り直した範囲表の epoch が試みのものより大きい (reroute)。
+   *   新しい範囲表のない断り (受け取り中の `migrating` と、より新しい範囲表のない `not owner`) では、待ってから尋ね直す (pause)。
+   * 欠陥のスイッチ rerouteCount は、2026-11-18 までの形 (回数で抑え、`migrating` と、より新しい範囲表のない断りは、そのまま返す)、
+   * retryWithoutProgress は、待たずに尋ね直す。
+   */
+  async retryMove(e: unknown, plannedWith: Catalog, s: MoveRetries): Promise<boolean> {
+    const f = this.db.faults;
+    const replan = e instanceof Replan;
+    const migrating = isRefusalWithoutTable(e);
+    if (!replan && !migrating && !isRouteRefusal(e)) return false;
+    if (f.rerouteCount) {
+      if (migrating || (replan ? s.dropped >= REPLANS : s.refused >= REROUTES) || !(await this.reroute(e, plannedWith))) return false;
+      if (replan) s.dropped++;
+      else s.refused++;
+      return true;
+    }
+    const until = this.deadline();
+    if (this.db.rt.now() >= until) throw new StatementBusy("statement");
+    if (!migrating && (await this.reroute(e, plannedWith))) return true;
+    if (!f.retryWithoutProgress) await pause(this.db.rt, s.waits++, until);
+    return true;
   }
 
   /** 計画の途中で表を読む式は、この取引の読みとして実行する。読んだ範囲が commit で検証される。taken は、計画している試みの控えである。 */
@@ -1584,7 +1859,7 @@ export class Txn extends ReadScope {
     const lock: LockOwner = { ...this.lockOwner, ...(lease ? { lease } : {}), ...(this.lockTables.size > 0 ? { holds: [...this.lockTables] } : {}) };
     const res = await this.db.shardOf(shard).exec({
       ...wire, spans, T: this.T, minTs: this.db.token, deps: depsOf(cat, this.db.faults, spans, rely), epoch: cat.epoch,
-      overlay: o.overlay === false ? [] : this.overlay(shard, spans),
+      overlay: o.overlay === false ? [] : this.overlay(cat, shard, spans),
       lock,
     }).catch((e) => {
       // 断ったシャードが、ロックを与えた。取引がロックを持ち得るシャードに数える (範囲は記録されないので、ここで覚える)。
@@ -1612,7 +1887,8 @@ export class Txn extends ReadScope {
 
   /** 文の途中で失敗したら、その文の変更だけを取り消す。SQLite の文の原子性と同じである。 */
   private async atomically(fn: () => Promise<QueryResult>): Promise<QueryResult> {
-    const saved = new Map([...this.writes].map(([k, v]) => [k, new Map(v)]));
+    // 行ごとの書き込みの集まりの控え (M23k。値は書き換えないので、Map を写すだけでよい)。
+    const saved = new Map(this.writes);
     const savedBytes = this.writeBytes;
     try {
       const out = await fn();
@@ -1621,6 +1897,7 @@ export class Txn extends ReadScope {
       return out;
     } catch (e) {
       this.writes = saved;
+      this.writesVersion++;
       this.writeBytes = savedBytes;
       throw e;
     }
@@ -1907,8 +2184,10 @@ export class Txn extends ReadScope {
    */
   private wrote(a: Attempt, changes: { shard: string; change: Change }[]): Promise<void> | undefined {
     const finish = () => {
-      // 溜める前の確かめ。行の置き場所は、試みのスナップショットで決めてある。応答を待つ間に取引の範囲表が取り替わっていたら、
-      // 溜めずに試みを捨てる (Attempt)。取り替えるとき (follow) は、もう溜めた書き込みしか確かめていない。
+      // 溜める前の確かめ。応答を待つ間に取引の範囲表が取り替わっていたら、溜めずに試みを捨てる (Attempt)。行ごとに溜めるので (M23k)、
+      // 溜めた書き込みは、取り替えた後も、いまの持ち主へ行く。この確かめは、行ごとに溜める形には要らないが (M23k の m23k_green は、
+      // これなしで確かめた)、残しても安全で、往復が 1 つ増えるだけである。不変条件 A の形を変えないために残す。シャードごとに溜める形
+      // (欠陥のスイッチ writesByShard) で外すと、届いた書き込みが手放したシャードの鍵で溜まる (m23k_red_no_buffer_check。noBufferCheck)。
       this.assertCurrent(a);
       for (const { shard, change } of changes) {
         this.buffer(shard, change);
@@ -1929,7 +2208,8 @@ export class Txn extends ReadScope {
    * 確かめない (2026-11-17 までの形)。
    */
   private assertCurrent(a: Attempt): void {
-    if (this.cat === a.cat || this.db.faults.claimAtSend || this.db.faults.recheckResendsOnly) return;
+    const f = this.db.faults;
+    if (this.cat === a.cat || f.claimAtSend || f.recheckResendsOnly || f.noBufferCheck) return;
     throw new Replan();
   }
 
@@ -1955,17 +2235,21 @@ export class Txn extends ReadScope {
     if (failed) throw failed.reason;
   }
 
+  /**
+   * 行の変更 c を溜める (M23k)。鍵は行 (表と主キー) で、シャードを入れない。shard は、その変更を答えたシャードで、欠陥のスイッチだけが
+   * 読む (Buffered)。同じ行の 2 回目の変更は、最初の変更の前の行と、最初の確かめの下限 (since) を引き継ぐ。行が分割で動いた後に、
+   * 新しい持ち主が答えた 2 回目の変更でも同じである (分け直した書き込みの確かめの下限は変えない。M23k の KEEP_SINCE)。
+   */
   private buffer(shard: string, c: Change): void {
-    const m = this.writes.get(shard) ?? new Map<string, Change>();
-    this.writes.set(shard, m);
-    const key = `${c.table}\0${c.pk}`;
-    const prior = m.get(key);
+    const key = rowKey(c);
+    const prior = this.writes.get(key)?.c;
     // 検証の窓は最初の F から取る。2 回目の DML は自分の overlay を読むだけで、他者の変更を見ていない。
     const first = prior?.since !== undefined && c.since !== undefined ? Math.min(prior.since, c.since) : (prior?.since ?? c.since);
     const since = this.db.faults.secondDmlNewSince && c.since !== undefined ? c.since : first;
     const next = prior ? { ...c, before: prior.before, since } : c;
     this.writeBytes += changeBytes(next) - (prior ? changeBytes(prior) : 0);
-    m.set(key, next);
+    this.writes.set(key, { c: next, shard });
+    this.writesVersion++;
   }
 
   /**
@@ -1975,10 +2259,11 @@ export class Txn extends ReadScope {
    */
   private writeBytes = 0;
   /** 書き込みの集まりを丸ごと入れ替える (baton からの組み立て直し、SAVEPOINT への巻き戻し)。合計を数え直す。 */
-  private replaceWrites(writes: Map<string, Map<string, Change>>): void {
+  private replaceWrites(writes: Map<string, Buffered>): void {
     this.writes = writes;
+    this.writesVersion++;
     this.writeBytes = 0;
-    for (const m of writes.values()) for (const c of m.values()) this.writeBytes += changeBytes(c);
+    for (const b of writes.values()) this.writeBytes += changeBytes(b.c);
   }
   private assertWriteSetBudget(): void {
     if (this.writeBytes > this.db.writeSetBudget) {
@@ -2031,7 +2316,10 @@ export class Txn extends ReadScope {
     }
   }
 
-  /** index の項目の書き込みを、試み a のスナップショットの持ち主のシャードの変更として溜める。 */
+  /**
+   * index の項目の書き込みを溜める。ほかの書き込みと同じく、項目の行ごとに溜め、宛先は使うときに引く (M23k)。答えたシャードの欄には、
+   * 試み a のスナップショットでの持ち主を入れる (欠陥のスイッチだけが読む)。
+   */
   indexWrite(a: Attempt, ix: GlobalIndexDef, row: Row, remove: boolean): void {
     this.assertCurrent(a);
     const def = a.cat.tables[ix.table]!;
@@ -2042,7 +2330,18 @@ export class Txn extends ReadScope {
     });
   }
 
-  async commit(): Promise<void> {
+  /**
+   * 取引を確定する。前の利用者の文の後に並ぶ (Turns)。deadline は、COMMIT を含む Db の文の期限で、なければ、番が来てから 5 秒である
+   * (M23m。STATEMENT_DEADLINE_MS)。
+   */
+  commit(deadline?: number): Promise<void> {
+    if (this.db.faults.overlapStatements) return this.commitNow(deadline);
+    return this.turns.run(() => this.commitNow(deadline));
+  }
+
+  private async commitNow(deadline?: number): Promise<void> {
+    if (deadline !== undefined) this.setTurn(deadline);
+    else this.startTurn();
     if (this.doomed) throw this.doomed;
     // 大きすぎる取引は、シャードへ送る前にここで断る。シャードも同じ検査をするが、そちらの拒否は競合と同じ扱いで再試行される。
     // 文ごとにも確かめているが (atomically)、取引を組み立て直した後 (baton) にも効くように、ここでも確かめる。
@@ -2053,17 +2352,28 @@ export class Txn extends ReadScope {
       throw e;
     }
     // 範囲の移動で断られた確定 (`not owner`) は、範囲表を取り直し、読んだ範囲をいまの持ち主へ分け直して、やり直す (M23 の設計 1)。
+    // 溜めた書き込みは、行ごとに持つので (M23k)、参加者は、そのときの取引の範囲表の持ち主になる。分け直した書き込みの確かめの下限は
+    // 変えない (KEEP_SINCE。楽観の取引では T、悲観の取引では書いたときの F)。
     // 断られた試みは、何も適用していない (1 シャードの確定は適用の前に断り、2PC は anchor が中止を記録して intent を消す)。やり直しは、
     // 参加者と範囲が変わるので、別の 2PC の ID になる。取り直す回数は、取引の間に起きた移動の数で抑えられる (より新しい範囲表が
-    // あるときだけやり直す)。溜めた書き込みか、行ロックを取って読んだ範囲が動いていれば、取り替えるところ (follow) の競合で断る。
+    // あるときだけやり直す)。行ロックを取って読んだ範囲が動いていれば、取り替えるところ (follow) の競合で断る。
+    // やり直しの prepare が、ok と答えた参加者に、中止した前の試みの intent を見つけると、別の取引のものとして断る (`intent on`)。
+    // 同じ取引の中止した試みの intent を数えない規則 (M23k と M24d の OWN_ABORTED) は、シャードの prepare の規則で、まだない。
+    // やり直す回数は数えず、文の期限で抑える (M23m。retryCommit)。受け取り中のシャードの `migrating` も、待ってからやり直す。
     // 欠陥のスイッチ noRehome は、分け直さず、やり直さない。
+    const waits = { waits: 0 };
     for (let swaps = 0; ; swaps++) {
       // 読んだ範囲を、いまの範囲表の持ち主へ分け直す (rehome)。分け直した先の持ち主は、取引の T が、その範囲を受け持ち始めた時刻より
       // 前なら断る (kernel.ts の assertOwned)。
       this.rehome();
-      // 範囲の移動による拒否で、まだやり直してよいか。待たずに決める (断られた確定の大半は競合で、そこに待ちを足さない)。
-      const moved = (refused: unknown): boolean => isRouteRefusal(refused) && !this.db.faults.noRehome && swaps < REROUTES;
-      const shards = new Set([...this.writes.keys()].filter((s) => this.writes.get(s)!.size > 0));
+      // 範囲の移動による拒否で、やり直すか。待たずに決める (断られた確定の大半は競合で、そこに待ちを足さない)。欠陥のスイッチ
+      // rerouteCount は、`not owner` だけを、回数で抑えてやり直す (2026-11-18 までの形)。
+      const f = this.db.faults;
+      const moved = (refused: unknown): boolean =>
+        !f.noRehome && (f.rerouteCount ? isRouteRefusal(refused) && swaps < REROUTES : isRouteRefusal(refused) || isRefusalWithoutTable(refused));
+      // 書き込みの参加者と、その書き込み。取引の範囲表の持ち主で分ける (M23k)。
+      const owned = this.commitWrites(this.cat.routing);
+      const shards = new Set(owned.keys());
       // 読み取りだけなら T の snapshot で完結する。ただしロックを取って最新を読んだ取引は、
       // 読みの時刻が揃っていないので検証が要る。検証でロックも手放す。
       const latest = [...this.spans.values()].some((list) => list.some((s) => s.since !== undefined));
@@ -2075,7 +2385,7 @@ export class Txn extends ReadScope {
       // 書き込みの epoch で、読んだ表と、文が名指した view には読みの epoch で頼る。範囲表は、文が断られて取り替えていれば、新しい
       // スナップショットのもの。
       const parts = [...shards].map((shard) => {
-        const writes = this.overlay(shard);
+        const writes = owned.get(shard) ?? [];
         const spans = this.spans.get(shard) ?? [];
         return { shard, writes, spans, deps: depsOf(this.cat, this.db.faults, spans, { views: [...(this.views.get(shard) ?? [])] }, writes) };
       });
@@ -2100,8 +2410,11 @@ export class Txn extends ReadScope {
           // specs/m17_txn_id_reuse.qnt の m17_red_abort)。中身ごとに ID を分けると、2 つの続きは別の 2PC になり、同じ行を書けば普通の
           // 競合で片方が断られる。同じ中身の再送は同じ ID なので、anchor の記録から同じ答えを返す。指紋は SHA-256 で、利用者が
           // 中身を選んでも衝突を作れない。行ロックは取引の ID のままで、シャードは ID の # の前で自分のロックを見分ける (lockIdOf)。
+          // やり直しは、中身が同じでも別の ID にする (やり直しの回数を指紋に入れる)。受け取り中の参加者が断った試みは、同じ参加者と
+          // 範囲でやり直すので、同じ ID では、anchor が記録した中止を答える (M24d の NEW_ID と同じ規則)。最初の試みの ID は変えない。
+          const content = [T, parts.map((p) => [p.shard, p.writes, p.spans, p.deps])];
           const txn = this.db.faults.commitIdIsTxn ? this.id
-            : `${this.id}#${sha256Text(encode([T, parts.map((p) => [p.shard, p.writes, p.spans, p.deps])])).slice(0, 32)}`;
+            : `${this.id}#${sha256Text(encode(swaps === 0 ? content : [...content, swaps])).slice(0, 32)}`;
           try {
             res = await anchor.commit({ txn, T, participants: parts, epoch, ...(lease ? { lease } : {}) });
           } catch (e) {
@@ -2112,25 +2425,36 @@ export class Txn extends ReadScope {
           }
         }
       } catch (e) {
-        if (moved(e)) {
-          if (this.adopt(await this.db.freshCatalog())) continue;
-          // より新しい範囲表はない。断ったのは、手放したシャードのものとして残っている書き込みか、行ロックを取って読んだ範囲である。
-          // `not owner` ではなく、範囲表を取り替えるときと同じ競合で断る。
-          this.assertInPlace(this.cat.routing);
-        }
+        if (moved(e) && (await this.retryCommit(e, waits))) continue;
         throw e;
       }
       if (!res.ok) {
-        if (moved(new Error(res.reason))) {
-          if (this.adopt(await this.db.freshCatalog())) continue;
-          this.assertInPlace(this.cat.routing);
-        }
+        const refused = new Error(res.reason);
+        if (moved(refused) && (await this.retryCommit(refused, waits))) continue;
         throw commitRefusal(res.reason);
       }
       this.commitTs = res.c;
       this.db.observe(res.c);
       return;
     }
+  }
+
+  /**
+   * 範囲の移動で断られた確定 (e) を、やり直すか (M23m)。やり直すなら true を返す。文の期限が来ていれば、SQLITE_BUSY で失敗させる
+   * (StatementBusy)。より新しい範囲表があれば、それに取り替えて、すぐにやり直す。なければ (受け取り中の `migrating` と、より新しい
+   * 範囲表のない `not owner`)、断ったのが、手放したシャードのものとして残っている、行ロックを取って読んだ範囲なら、`not owner` ではなく、
+   * 範囲表を取り替えるときと同じ競合で断る (不変条件 F。assertInPlace)。そうでなければ、待ってからやり直す。
+   * 欠陥のスイッチ rerouteCount は、より新しい範囲表のない断りを、そのまま返し (false)、retryWithoutProgress は、待たずにやり直す。
+   */
+  private async retryCommit(e: unknown, s: { waits: number }): Promise<boolean> {
+    const f = this.db.faults;
+    const until = this.deadline();
+    if (!f.rerouteCount && this.db.rt.now() >= until) throw new StatementBusy("COMMIT");
+    if (isRouteRefusal(e) && this.adopt(await this.db.freshCatalog())) return true;
+    this.assertInPlace(this.cat.routing);
+    if (f.rerouteCount) return false;
+    if (!f.retryWithoutProgress) await pause(this.db.rt, s.waits++, until);
+    return true;
   }
 }
 
@@ -2834,8 +3158,10 @@ export class Db {
    * fn を 1 取引として実行する。競合は jitter 付きでリトライするので fn は再実行に耐える必要がある。
    * 表が書き込み禁止なら (index を作っている最中)、表定義が変わるのを待ってやり直す。
    */
-  async transaction<T>(fn: (tx: Txn) => Promise<T>): Promise<T> {
+  async transaction<T>(fn: (tx: Txn) => Promise<T>, o: { deadline?: number } = {}): Promise<T> {
     const retries = this.opts.retries ?? 12;
+    // 外の文の期限。表定義の変更を待った時間は数えない (attemptStatement と同じ)。
+    let outer = o.deadline;
     let refreshed = false;
     const observed = this.opts.onStatement && !this.inStatement;
     const t0 = this.rt.now();
@@ -2843,6 +3169,8 @@ export class Db {
     for (let attempt = 0; ; attempt++) {
       const cat = await this.catalog();
       const tx = new Txn(this, cat, this.nextTxnId());
+      // autocommit の文を、取引として実行する (dispatch)。取引の文と確定は、その文の期限を使う (M23m)。
+      if (outer !== undefined) tx.outer = outer;
       const done = (e?: unknown) => {
         if (observed) this.report(`BEGIN; ${tx.sqls.join("; ")}; COMMIT`, t0, { plan: "transaction", attempts: attempt + 1 }, null, e);
       };
@@ -2862,11 +3190,14 @@ export class Db {
           this.cached = null;
           continue;
         }
-        if (!isRetryable(e) || attempt >= retries) fail();
+        // 文の期限 (M23m) が来た文は、やり直さない。範囲が期限のあいだ動き続けた。やり直すと、文の時間が期限を越える。
+        if (e instanceof StatementBusy || !isRetryable(e) || attempt >= retries) fail();
         this.onRetry(e);
         // 表定義の変更が、表への書き込みを止めている。その DDL が終わるのを待つ。
         const lock = tableLockOf(e);
+        const waitedFrom = this.rt.now();
         if (lock && !(await this.tableUnfenced(lock.table, lock.epoch))) fail();
+        if (outer !== undefined) outer += this.rt.now() - waitedFrom;
         await backoff(this.rt, attempt);
       }
     }
@@ -2977,11 +3308,36 @@ export class Db {
     this.current = await Txn.load(this, cat, d.tx);
   }
 
-  /** 文を実行する。`;` で区切った複数の文を渡すと順に実行し、最後の結果を返す。 */
-  async query(sql: string, params: Params = []): Promise<QueryResult> {
+  /** 接続の利用者の文の列 (Turns)。 */
+  private turns = new Turns();
+
+  /**
+   * 文を実行する。`;` で区切った複数の文を渡すと順に実行し、最後の結果を返す。
+   * 取引の中の文 (SQL の BEGIN か SAVEPOINT で開いた取引。Service Binding の取引 RemoteTx の文も、ここを通る) は、受け取った順に 1 つずつ
+   * 実行する (Turns)。取引を開く文 (BEGIN、SAVEPOINT) と、前の文がまだ終わっていないときの文も、その列に並ぶ (取引を開く文の後に送った
+   * 文は、その取引の文である)。取引の外で、ほかの文と並ばない autocommit の文は、列に入れない (並べない実行の RPC の列を変えない)。
+   * 欠陥のスイッチ overlapStatements は、並べて実行する (2026-11-18 までの形)。
+   */
+  query(sql: string, params: Params = []): Promise<QueryResult> {
+    if (this.faults.overlapStatements || (this.current === null && !this.turns.busy && !OPENS_TRANSACTION.test(sql))) return this.queryNow(sql, params);
+    return this.turns.run(() => this.queryNow(sql, params));
+  }
+
+  private async queryNow(sql: string, params: Params): Promise<QueryResult> {
     let last = new QueryResult([], []);
     for (const stmt of parseStatements(sql)) last = await this.statement(stmt, params);
     return last;
+  }
+
+  /**
+   * 開いている取引を巻き戻す。前の文の後に並び、番が来たときに取引が開いていれば ROLLBACK を実行する (Service Binding の取引の rollback。
+   * 開いているかを番の前に見ると、並んだ COMMIT が終える前の取引を見て、ROLLBACK が「取引がない」と失敗する)。
+   */
+  rollbackIfOpen(): Promise<void> {
+    const run = async () => {
+      if (this.current) await this.queryNow("ROLLBACK", []);
+    };
+    return this.faults.overlapStatements ? run() : this.turns.run(run);
   }
 
   private async statement(stmt: Node, params: Params): Promise<QueryResult> {
@@ -3006,9 +3362,14 @@ export class Db {
     const retries = this.opts.retries ?? 12;
     const source = text(stmt);
     let refreshed = false;
-    let rerouted = 0;
-    // 送る前の確かめで試みを捨てた回数 (Replan)。断られた回数 (rerouted) とは別の上限で数える (REPLANS)。
-    let replans = 0;
+    // 文の期限 (M23m)。文の番が来たときから数える (接続の文の列で待つ時間は数えない。Turns)。取引の中の文は、取引にも渡す (Txn.setTurn)。
+    // 表定義の変更が表への書き込みを止めている間に待った時間 (tableUnfenced。SCHEMA_WAIT_MS で別に抑える) も数えない。期限が抑えるのは、
+    // 文が読み書きする範囲が動き続けた時間である。数えると、DDL を待った後の最初の範囲の断りで、範囲が 5 秒動いていなくても文が失敗する。
+    let deadline = this.rt.now() + STATEMENT_DEADLINE_MS;
+    // 取引の中の文が、範囲の移動による断りでやり直した数え (Txn.retryMove)。
+    const moves: MoveRetries = { refused: 0, dropped: 0, waits: 0 };
+    // autocommit の文が、範囲の移動のほかの理由 (競合など) でやり直した回数 (retries で抑える)。範囲の移動による断りは、期限で抑える。
+    let conflicts = 0;
     let lockWaits = 0;
     // この文の前に、取引が何も読み書きしていなかった。この文が、答えを返す前に断られたら、何もしていない取引に戻せる (Txn.unread)。
     // 文の最初の試みの前に見る。断られた試みが読みを記録した後の、次の試み (範囲の移動で計画し直した試みなど) でも、同じである。
@@ -3018,6 +3379,7 @@ export class Db {
       info.attempts = attempt + 1;
       // 取引の中の文は、取引の表定義で計画する (Txn.catalog)。
       const txn = this.current;
+      txn?.setTurn(deadline);
       const cat = txn?.catalog ?? (await this.catalog());
       const pristine = untouchedBefore && txn === first;
       // この試みの採番。文が失敗したら戻す (Taken)。SQLite でも失敗した INSERT は rowid を消費しない。
@@ -3032,10 +3394,10 @@ export class Db {
             const r = await this.transaction(async (tx) => {
               at = () => tx.commitTs ?? tx.T;
               return tx.statement(parseStatements(source)[0], params, taken);
-            });
+            }, { deadline });
             return new QueryResult(r.columns, r.values, r.changes, r.lastInsertRowid, r.ts ?? at?.());
           }
-          return this.dispatch(p, cat, { source, params, taken });
+          return this.dispatch(p, cat, { source, params, taken, deadline });
         }, (p) => (info.plan = p.kind));
       } catch (e) {
         this.giveBack(taken.list);
@@ -3045,14 +3407,10 @@ export class Db {
           if (isRetryable(e)) this.onRetry(e);
           throw e;
         }
-        // 取引の中の文が、範囲の移動で断られた。表定義が同じ新しい範囲表があれば、取引の範囲表を取り替え、文を計画し直す
-        // (Txn.reroute)。断られた試みの要求は送り直さない。COMMIT は計画し直す文ではない。
-        const replan = e instanceof Replan;
-        if (txn && stmt.type !== "commit_transaction_stmt" && (replan ? replans < REPLANS : rerouted < REROUTES) && (await txn.reroute(e, cat))) {
-          if (replan) replans++;
-          else rerouted++;
-          continue;
-        }
+        // 取引の中の文が、範囲の移動で断られた (受け取り中の `migrating`、送る前の確かめが捨てた試みも)。期限まで、計画し直してやり直す
+        // (Txn.retryMove。より新しい範囲表があれば取り替えてすぐに、なければ待ってから)。断られた試みの要求は送り直さない。COMMIT は
+        // 計画し直す文ではない (Txn.commit が、同じ期限で、確定をやり直す)。
+        if (txn && stmt.type !== "commit_transaction_stmt" && (await txn.retryMove(e, cat, moves))) continue;
         // 別の接続の DDL を知らないだけかもしれないので、表定義を取り直して 1 度だけやり直す。
         // 取引の中では、まだ何も読み書きしていないときだけである。読み書きした取引の表定義は変えない (Txn.catalog)。
         // その取引から新しい表が見えないのは、SQLite で、読み始めた取引から、後で作られた表が見えないのと同じである。
@@ -3086,7 +3444,9 @@ export class Db {
             txn.follow(await this.freshCatalog());
             continue;
           }
+          const waitedFrom = this.rt.now();
           const fresh = lock && stmt.type !== "commit_transaction_stmt" && lockWaits++ < LOCK_WAITS ? await this.tableUnfenced(lock.table, lock.epoch) : null;
+          deadline += this.rt.now() - waitedFrom;
           if (fresh && this.current === txn) {
             // DDL が終わった後のスナップショットの epoch を運ばせる。シャードは、禁止を解く記録を、その要求で適用する。
             // この文の前に何もしていなかった取引は、DDL の後の表定義で計画し直す。行を集める経路の文は、ロックを求める前に行を読んで
@@ -3097,14 +3457,25 @@ export class Db {
           this.onRetry(e);
           throw e;
         }
-        // COMMIT は取引を閉じた後で失敗するので再実行できない。競合は呼び出し側に見せる。
-        if (this.current || stmt.type === "commit_transaction_stmt" || !isRetryable(e) || attempt >= retries) {
+        // autocommit の文の、範囲の移動による断り (`not owner`、受け取り中の `migrating`)。回数で数えず、文の期限まで、範囲表を取り直して
+        // やり直す (M23m)。期限が来たら、SQLITE_BUSY で失敗させる。断りは、より新しい範囲表を運ぶか分からないので、少し待つ (pause)。
+        // 欠陥のスイッチ rerouteCount は、競合と同じ回数 (retries) で数える (2026-11-18 までの形)。
+        const move = !this.current && !txn && stmt.type !== "commit_transaction_stmt" && (isRouteRefusal(e) || isRefusalWithoutTable(e)) && !this.faults.rerouteCount;
+        if (move) {
+          if (this.rt.now() >= deadline) throw new StatementBusy("statement");
+          this.onRetry(e);
+          if (!this.faults.retryWithoutProgress) await pause(this.rt, moves.waits++, deadline);
+          continue;
+        }
+        // COMMIT は取引を閉じた後で失敗するので再実行できない。競合は呼び出し側に見せる。文の期限が来た文も、やり直さない。
+        if (this.current || stmt.type === "commit_transaction_stmt" || e instanceof StatementBusy || !isRetryable(e) || conflicts >= retries) {
           // 取引の中の文はやり直さないが、古い範囲表は捨てておく。捨てないと、利用者が取引をやり直しても、
           // 同じ接続では同じ「not owner」が続く。
           if (isRetryable(e)) this.onRetry(e);
           throw e;
         }
         this.onRetry(e);
+        conflicts++;
         await backoff(this.rt, attempt);
       }
     }
@@ -3118,8 +3489,8 @@ export class Db {
    * 古い表定義の計画は、足された列を知らない (未解決の問題 38)。スナップショットが同じなら、同じ計画で送り直す (計画は待ちを
    * 含み、採番もするので、競合のたびに計画し直すと、分割も DDL もない実行の RPC の列まで変わる)。
    */
-  private async dispatch(p: Plan, cat: Catalog, again: { source: string; params: Params; taken: Taken }): Promise<QueryResult> {
-    if (p.kind === "tcl") return this.control(p);
+  private async dispatch(p: Plan, cat: Catalog, again: { source: string; params: Params; taken: Taken; deadline: number }): Promise<QueryResult> {
+    if (p.kind === "tcl") return this.control(p, again.deadline);
     if (p.kind === "noop") return new QueryResult([], []);
     if (p.kind === "ddl") {
       await this.ddl(p.sql);
@@ -3156,11 +3527,12 @@ export class Db {
       }
       at = () => tx.commitTs ?? tx.T;
       return out;
-    });
+    }, { deadline: again.deadline });
     return new QueryResult(r.columns, r.values, r.changes, r.lastInsertRowid, r.ts ?? at?.());
   }
 
-  private async control(p: Extract<Plan, { kind: "tcl" }>): Promise<QueryResult> {
+  /** 取引の制御の文。deadline は、その文の期限である (COMMIT が、確定のやり直しを抑える。M23m)。 */
+  private async control(p: Extract<Plan, { kind: "tcl" }>, deadline: number): Promise<QueryResult> {
     const empty = new QueryResult([], []);
     switch (p.op) {
       case "begin":
@@ -3174,7 +3546,7 @@ export class Db {
         const tx = this.current;
         this.current = null;
         try {
-          await tx.commit();
+          await tx.commit(deadline);
         } catch (e) {
           await tx.unlockAll(); // 取引は終わったので、他のシャードのロックも手放す
           throw e;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { REFERENCE_ONLY, seedsOr } from "./sim";
-import { runHistory } from "./history";
+import { runHistory, type OwnCause } from "./history";
 import type { Faults } from "../src/types";
 
 const run = runHistory;
@@ -182,6 +182,146 @@ describe("history checker with whole-table reads across live splits (generators 
       planReadsAcrossMove: sum(rounds, (w) => w.planReadsAcrossMove) > 0,
     }).toEqual({ across: true, oneShard: true, manyShards: true, rounds: true, roundsAcrossMove: true, planReadsAcrossMove: true });
   }, 240_000);
+});
+
+// ---- 生成器 9 と 11 (docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の「まだない生成器」) ----
+//
+// 9. 自分の書き込みを読み直す取引と分割 (history.ts の OwnWrites)。取引は、ほかの誰も書かない行を書き、分割の後で読み直す。判定は、
+//    文の答えが、同じ文を 1 つずつ実行した SQLite と同じであることと、取引が確定することである。混ぜる実行 (mixed) は、ほかの作業負荷と
+//    並べ、履歴の検査も掛ける。単独の実行 (alone) は、シャードの欠陥のスイッチ servePastMove で、新しい持ち主が到着より前の読みと確かめに
+//    答える形 (不変条件 B と D の約束。誰もその行を書かないので、答えは同じである) を真似る。
+// 11. 範囲を動かし続ける (history.ts の MoveChaos.relentless と watchStatements)。選んだ文の要求を止め、止めるたびに宛先の範囲を動かす
+//    実行 (relentless) と、受け取りに時間の掛かる移動を、文と並べる実行 (slow) である。判定は、`not owner` と `migrating` が利用者に
+//    返らないこと、文の期限の SQLITE_BUSY が、文を始めてから 5 秒より前に返らないことと、履歴の検査である。
+//
+// 既定の実行では、この切れの外の規則が持つ、知られた失敗を数えて伏せる。OPEN=1 では伏せない。伏せる理由は、どれも、誰も書いていない
+// 行の取引が、置き場所だけで失敗するものである (history.ts の ownCause)。
+//   - 新しい持ち主が、受け持ち始めた時刻より前の読みと確かめを断る (`read too old`。不変条件 B と D。シャードの読みの経路)。
+//   - 行ロックを取って読んだ範囲 (悲観の取引の書き込みも) が動いた、という競合 (不変条件 F。行ロックを運ぶ規則)。
+//   - 範囲の移動で断られた確定のやり直しの prepare が、同じ取引の中止した試みの intent で断られる (OWN_ABORTED。シャードの prepare)。
+//   - 生成器 11 の relentless で、前の持ち主への尋ねの間に範囲が出て行って戻り、戻る移動の受け取り中に、シャードが文を `group not arrived`
+//     で断る (不変条件 C の受け取り中の形。シャードの同期区間の入口。test/open/ask-across-move-and-back-while-receiving.test.ts)。
+//     seed 1 から 200 では 83 と 163 だけで、既定の seed には出ない。
+// 全部の文を基準経路で実行する組 (REFERENCE=full) では、読みが全部、表の全体で確かめられるので、ほかの取引の行の確定と衝突する。文の形で
+// 決まる競合で、置き場所に依らないので、その組では、伏せるのではなく許す (OPEN=1 でも。下の WHOLE_TABLE_ONLY)。
+// この切れで入れた Worker の規則のものは、入れるまで同じく伏せた。いまは伏せない (2026-11-18)。
+//   - 書いた行が動いた、という競合と、baton の取引が、動いた行の自分の書き込みを見ないこと (M23k)。
+//   - `not owner` と `migrating` が利用者に返ること (M23m。やり直しを回数で抑えていた)。
+const OPEN = Boolean(process.env.OPEN);
+const MASKED_ELSEWHERE = new Set<OwnCause>([
+  "below the new owner's arrival (invariants B and D)",
+  "read under a lock moved (invariant F)",
+  "own intent of an aborted attempt (OWN_ABORTED)",
+  "restart",
+]);
+// 全部の文を基準経路で実行する組 (REFERENCE=full) では、読みが全部、表の全体で確かめられるので、取引は、ほかの取引の行 (別の tenant) の確定と、
+// どの道でも衝突する (確定の検証、T を進める確かめ、前の持ち主への尋ね。誤りの文は道ごとに違う)。その組では、確定を判定せず、答えだけを比べる。
+const WHOLE_TABLE_ONLY = process.env.REFERENCE === "full";
+const maskedOwn = (cause: OwnCause, alone: boolean) =>
+  WHOLE_TABLE_ONLY ||
+  (!OPEN && MASKED_ELSEWHERE.has(cause) && !(alone && cause === "below the new owner's arrival (invariants B and D)"));
+
+describe("generator 9: transactions that read their own writes across live splits", () => {
+  const memo = new Map<string, ReturnType<typeof runHistory>>();
+  const once = (alone: boolean, seed: number) => {
+    const key = `${alone}/${seed}`;
+    if (!memo.has(key)) {
+      memo.set(key, run({
+        seed, skewMs: 20, ops: 25, tenants: 12, shards: seed % 2 === 1 ? 1 : 3, splits: true, splitPaceMs: 120,
+        ownWrites: { share: 0.4, thinkMs: 80, holdMs: 30, ...(alone ? { alone: true } : {}) },
+        ...(alone ? { faults: { servePastMove: true } } : {}),
+      }));
+    }
+    return memo.get(key)!;
+  };
+  const defaults = { mixed: [91, 92, 93, 94], alone: [95, 96, 97, 98] };
+  for (const [shape, alone] of [["mixed", false], ["alone", true]] as const) {
+    for (const seed of seedsOr(defaults[shape])) {
+      it(`${shape}: answers like serial SQLite and commits transactions nobody else wrote (seed ${seed})`, async () => {
+        const r = await once(alone, seed);
+        // TALLY=1 で、seed ごとの結末を 1 行ずつ出す (seed の範囲を流して数えるため)。
+        if (process.env.TALLY) console.info(`TALLY generator 9 ${shape} seed ${seed}: ${JSON.stringify(r.own.outcomes)} wrong ${r.own.wrong.length} across ${r.own.acrossMove} moved ${r.own.ownRowMoved}`);
+        expect(r.violations.slice(0, 3)).toEqual([]);
+        expect(r.own.wrong.slice(0, 5)).toEqual([]);
+        expect(r.own.failures.filter((f) => !maskedOwn(f.cause, alone)).slice(0, 5)).toEqual([]);
+      }, 120_000);
+    }
+  }
+  // 検査が何も確かめていない実行にならないこと。伏せたものがあれば、それも報告する。既定の seed で数える。
+  it("reaches the shapes: own rows that moved after they were written, in every way of sending a transaction", async () => {
+    const all = await Promise.all([...defaults.mixed.map((s) => once(false, s)), ...defaults.alone.map((s) => once(true, s))]);
+    const sum = (f: (r: Awaited<ReturnType<typeof runHistory>>) => number) => all.reduce((a, r) => a + f(r), 0);
+    const outcomes: Record<string, number> = {};
+    const modes: Record<string, number> = {};
+    for (const r of all) {
+      for (const [k, n] of Object.entries(r.own.outcomes)) outcomes[k] = (outcomes[k] ?? 0) + n;
+      for (const [k, n] of Object.entries(r.own.byMode)) modes[k] = (modes[k] ?? 0) + n;
+    }
+    const masked = all.flatMap((r, i) => r.own.failures.filter((f) => maskedOwn(f.cause, i >= defaults.mixed.length)));
+    console.info(
+      `generator 9: ${sum((r) => r.own.txns)} transactions ${JSON.stringify(modes)}, ${sum((r) => r.own.acrossMove)} across a move, ` +
+        `${sum((r) => r.own.ownRowMoved)} whose own rows moved; outcomes ${JSON.stringify(outcomes)}; masked ${masked.length} failures` +
+        `${masked.length > 0 ? `: ${masked.map((f) => f.message).slice(0, 3).join(" || ")}` : ""}`,
+    );
+    expect({ across: sum((r) => r.own.acrossMove) > 0, moved: sum((r) => r.own.ownRowMoved) > 0, modes: Object.keys(modes).sort() })
+      .toEqual({ across: true, moved: true, modes: ["baton", "object", "sql"] });
+    // 伏せたものが何もなければ、伏せる理由がない (知られた失敗に、この生成器が届いていない)。
+    if (!OPEN) expect(masked.length).toBeGreaterThan(0);
+  }, 240_000);
+});
+
+describe("generator 11: transaction statements while the ranges they read keep moving", () => {
+  const memo = new Map<string, ReturnType<typeof runHistory>>();
+  const once = (slow: boolean, seed: number) => {
+    const key = `${slow}/${seed}`;
+    if (!memo.has(key)) {
+      memo.set(key, run({
+        seed, skewMs: 20, ops: 25, tenants: 20, shards: seed % 2 === 1 ? 1 : 3, watchStatements: true,
+        moves: slow
+          ? { kind: "returns", slowMoveRpcMs: 3_000, paceMs: 150, maxMoves: 16 }
+          : { kind: "returns", paceMs: 400, relentless: { share: 0.2, burst: 5 }, maxMoves: 30 },
+        wide: { share: 0.5, thinkMs: 60, holdMs: 0 },
+      }));
+    }
+    return memo.get(key)!;
+  };
+  const defaults = { relentless: [101, 102, 103, 104], slow: [105, 106, 107, 108] };
+  for (const [shape, slow] of [["relentless", false], ["slow", true]] as const) {
+    for (const seed of seedsOr(defaults[shape])) {
+      it(`${shape}: never returns not owner or migrating, and no statement is busy before its deadline (seed ${seed})`, async () => {
+        const r = await once(slow, seed);
+        if (process.env.TALLY) console.info(`TALLY generator 11 ${shape} seed ${seed}: ${JSON.stringify(r.moving.outcomes)} route ${r.moving.routeErrors.length} busy ${r.moving.busy} early ${r.moving.earlyBusy.length} held ${r.moving.held} max ${r.moving.maxHeldPerStatement}`);
+        expect(r.violations.slice(0, 3)).toEqual([]);
+        // 不変条件 C の受け取り中の形 (上の、伏せるものの 4 つ目)。数えて伏せる。
+        const notArrived = OPEN ? [] : r.problems.filter((p) => /refused with "group not arrived"/.test(p));
+        if (process.env.TALLY && notArrived.length) console.info(`TALLY generator 11 ${shape} seed ${seed} masked: ${notArrived.join("; ")}`);
+        expect(r.problems.filter((p) => !notArrived.includes(p)).slice(0, 5)).toEqual([]);
+        expect(r.moving.routeErrors.slice(0, 5)).toEqual([]);
+        expect(r.moving.earlyBusy.slice(0, 5)).toEqual([]);
+      }, 180_000);
+    }
+  }
+  it("reaches the shapes: a statement refused by several moves in a row, and statements that meet a receiving shard", async () => {
+    const rel = await Promise.all(defaults.relentless.map((s) => once(false, s)));
+    const slow = await Promise.all(defaults.slow.map((s) => once(true, s)));
+    const all = [...rel, ...slow];
+    const migrating = (rs: typeof all) => rs.reduce((n, r) => n + r.c.net.failed.filter((f) => /migrating/.test(f.message)).length, 0);
+    const outcomes: Record<string, number> = {};
+    for (const r of all) for (const [k, n] of Object.entries(r.moving.outcomes)) outcomes[k] = (outcomes[k] ?? 0) + n;
+    const routeErrors = all.flatMap((r) => r.moving.routeErrors);
+    console.info(
+      `generator 11: held ${rel.reduce((n, r) => n + r.moving.held, 0)} requests and moved ${rel.reduce((n, r) => n + r.moving.movedWhileHeld, 0)} ranges while holding ` +
+        `(at most ${Math.max(...rel.map((r) => r.moving.maxHeldPerStatement))} times for one statement); ${migrating(slow)} requests refused as migrating in the slow runs; ` +
+        `statement deadlines ${all.reduce((n, r) => n + r.moving.busy, 0)}; outcomes ${JSON.stringify(outcomes)}; ` +
+        `${routeErrors.length} not owner or migrating reached the user${routeErrors.length > 0 ? `: ${routeErrors.slice(0, 3).join(" || ")}` : ""}`,
+    );
+    // 不変条件 B の後 (2026-11-18)、受け取り中の子は、全表の読みを、受け取り終えるまで待たせる (移動を MOVE_WAITS 回待っても受け取り中の
+    // ときだけ `migrating` で断る)。slow の実行で、文が受け取り中の子に待たされることは、移動が始まっていることで見る。
+    expect({
+      heldOften: Math.max(...rel.map((r) => r.moving.maxHeldPerStatement)) >= 4,
+      slowMoves: slow.every((r) => r.counts.moves > 0),
+    }).toEqual({ heldOften: true, slowMoves: true });
+  }, 360_000);
 });
 
 // 範囲の移動で時計を渡さない欠陥 (finishWithoutClock) は、この作業負荷では見つからない (2026-11-12 に seed 1 から 1000 で 0 件。

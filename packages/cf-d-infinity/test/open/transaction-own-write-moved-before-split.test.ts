@@ -6,6 +6,8 @@
 // 範囲表の持ち主へ分け直す規則 (書き込みの分け直し) と、行ロックを運ぶ規則 (docs/design-refresh-across-move.md の不変条件 F) が要る。
 // 分割の前に読んだ範囲を持つ取引は、2026-11-17 に分割をまたげるようになった (test/transaction-across-split.test.ts。この再現は、その
 // 3 つ目の試験だった)。
+// 2026-11-18 に、溜めた書き込みを行ごとに持ち、いまの持ち主へ送る規則が入った (M23k。src/client/db.ts の Txn.writes)。この再現の取引は
+// SQL の BEGIN で、書いた行の範囲は、行ロックを取って読んだ範囲である。いまは、その範囲が動いた、という競合で断られる (不変条件 F)。
 import { describe, expect, it } from "vitest";
 import { split } from "../../src/autoscaler";
 import { Db } from "../../src/client/db";

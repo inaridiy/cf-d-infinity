@@ -15,9 +15,10 @@
 //     DROP の前の確かめを、読んだときのシャード (分割の親) へ送り、親は手放した区間を確かめないので、DROP が `not owner` か
 //     `conflict: not owner` で失敗した (M23i の m23i_red_no_rehome)。2026-11-17 から、どちらも、読んだ範囲をいまの持ち主へ分け直して送る
 //     (src/client/db.ts の rehomeSpans。欠陥のスイッチ noRehome)。DROP は、`not owner` では失敗しない。まだ通らないのは、写した行
-//     (新しい表への書き込み) が分割で動いたとき (書いた行が動いた、という競合) と、新しい持ち主が、受け持ち始めた時刻より前からの
-//     確かめを断るとき (`read too old`) である (未解決の問題 37。test/open/rebuild-across-split.test.ts)。既定の実行では、この断りを
-//     数えて許す (refusedWithoutWrites)。OPEN=1 では許さない。
+//     (新しい表への書き込み) が分割で動いたときと、新しい持ち主が、受け持ち始めた時刻より前からの確かめを断るとき (`read too old`) である
+//     (未解決の問題 37。test/open/rebuild-across-split.test.ts)。前者は、2026-11-18 までは、書いた行が動いた、という競合だった。溜めた
+//     書き込みを行ごとに持つようになって (M23k)、いまは、写す取引が SQL の BEGIN なので、行ロックを取って読んだ範囲 (写した行) が動いた、
+//     という競合である (不変条件 F)。既定の実行では、この断りを数えて許す (refusedWithoutWrites)。OPEN=1 では許さない。
 import { split } from "../src/autoscaler";
 import { Db } from "../src/client/db";
 import { keyString } from "../src/keys";

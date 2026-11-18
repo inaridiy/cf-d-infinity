@@ -26,6 +26,9 @@ const pack = (r: QueryResult, db: Db, mode: IntMode): RemoteResult => ({
  * 対話的な取引。状態はこの Worker のメモリにある。
  * 呼び出し元が commit も rollback もせずに終わると、変更は捨てられ、行ロックは TTL (5 秒) で消える。
  * workerd は放置された stub の dispose をすぐには呼ばないので、ここでは dispose に頼らない。
+ * 呼び出し元は、文を並べて送ってよい (ORM の `Promise.all`)。文、COMMIT、ROLLBACK は、受け取った順に 1 つずつ実行する (Db.query の列。
+ * docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の 5)。ROLLBACK は、番が来たときに取引が開いているかを見る
+ * (Db.rollbackIfOpen)。
  */
 class RemoteTx extends RpcTarget {
   constructor(private db: Db, private mode: IntMode) {
@@ -39,7 +42,7 @@ class RemoteTx extends RpcTarget {
     return { token: this.db.token };
   }
   async rollback(): Promise<void> {
-    if (this.db.inTransaction) await this.db.query("ROLLBACK");
+    await this.db.rollbackIfOpen();
   }
 }
 

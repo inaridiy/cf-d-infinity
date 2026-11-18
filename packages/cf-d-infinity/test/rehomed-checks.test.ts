@@ -82,13 +82,16 @@ describe("the COMMIT of a transaction that read a range before it moved", () => 
   // 取引が、後で動く範囲を s0 で読み、動かない行を書く。範囲が s1 へ動いた後に確定する。
   //   followed  移動の後に、動いた行を読む文が s0 に断られて、取引は範囲表を取り替えている。読んだ範囲は、s0 のものとして残っている
   //   stale     取引は移動を知らない。確定が s0 に断られて、範囲表を取り直す
-  //   late      取引が範囲表を取り替えた後で、s0 が移動の前に答えた応答が届く。その範囲も、s0 のものとして記録される
+  //   late      取引が範囲表を取り替えた後で、s0 が移動の前に答えた応答が届く。その範囲も、s0 のものとして記録される。範囲表は、同じ取引の
+  //             別の文が取り替える。1 つの取引の文は、2026-11-18 から 1 つずつ実行するので (src/client/db.ts の Turns)、この形だけは、取引の
+  //             Db に欠陥のスイッチ overlapStatements (並べて実行する、それまでの形) を入れて作る。文の中で範囲表が取り替わる道 (T を進める
+  //             確かめが、取り直した範囲表で通る道。不変条件 B と D の後で開く) でも、同じ形になる。
   // read は、読んだ範囲の形である (主キーの 1 行か、全表)。
   type How = "followed" | "stale" | "late";
   const scenario = async (how: How, read: "row" | "table", faults: ClientFaults, shard: Faults = {}) => {
     const c = await seeded(shard);
     const rehomed = routingStats.rehomed;
-    const tx = await new Db(c, { retries: 0, faults }).begin();
+    const tx = await new Db(c, { retries: 0, faults: how === "late" ? { ...faults, overlapStatements: true } : faults }).begin();
     const firstRead = () => (read === "row" ? tx.query("SELECT v FROM t WHERE id = ?", [BigInt(moving[0]!)]) : tx.query("SELECT count(*) AS n FROM t"));
     let other = "not run";
     if (how === "late") {

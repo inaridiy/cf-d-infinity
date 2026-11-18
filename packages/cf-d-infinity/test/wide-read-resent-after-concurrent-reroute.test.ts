@@ -14,6 +14,11 @@
 // 1 つの取引の文を並べて流す形は、Service Binding の取引 (src/entrypoint.ts の RemoteTx) で起きる。
 // 正しい振る舞いは、全部の行を数えるか、文を誤りで終えることである。いまは、送る前の確かめが試みを捨て、文を新しい範囲表で計画し直す
 // (src/client/db.ts の Attempt)。全表の読みの区間の検査 (test/sim.ts の checkTiling) も、抜けた区間を報告する。
+// 2026-11-18 から、1 つの取引の利用者の文は、受け取った順に 1 つずつ実行する (src/client/db.ts の Turns。docs/design-refresh-across-move.md の
+// 「Worker 側の残り (2026-11-17)」の 5)。この試験は、同じ取引の別の文が、文の要求を待つ間に範囲表を取り替える形を作るために、取引の Db に
+// 欠陥のスイッチ overlapStatements (並べて実行する、それまでの形) を入れる。確かめる守り (文の試み、送る前の確かめ、T と違う時刻の答えの
+// 読み直し) は、文の中で範囲表が取り替わる道 (T を進める確かめが、範囲の移動で断られて範囲表を取り直し、それで通る道。不変条件 B と D の
+// 後で開く) のために、いまも要る。
 import { describe, expect, it } from "vitest";
 import { Db } from "../src/client/db";
 import { keyString } from "../src/keys";
@@ -38,7 +43,7 @@ describe("a transaction's whole-table read that is sent again after another stat
     expect(stay.length).toBeGreaterThan(0);
     expect(moving.length).toBeGreaterThan(0);
 
-    const tx = await new Db(c, { retries: 0 }).begin();
+    const tx = await new Db(c, { retries: 0, faults: { overlapStatements: true } }).begin();
     await tx.query("SELECT v FROM t WHERE id = ?", [stay[0]!]);
 
     // s0 の全表の読みの答えを止める。
