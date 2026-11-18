@@ -364,6 +364,8 @@ module m23q_core {
   val witnessSiblingWait = not(rec.keys().exists(j => wOfKey(j) == 2 and rec.get(j) == ABORT_SIB) and w.get(2).told == T_COMMITTED)
   // Worker 1 が期限に SQLITE_BUSY を答え、並んで走る送り直しが、その後で確定する (busyStands が Worker 1 で破れる形)
   val witnessBusyThenResendCommits = not(w.get(1).told == T_BUSY and w.get(2).told == T_COMMITTED and w.get(1).bz.contains(2))
+  // 元の実行が SQLITE_BUSY を答えた後に始めた送り直しが、確定する (広げた時刻の場面で、答えの後の送り直しが BUSY の後にも届くこと)
+  val witnessResendAfterBusy = not(w.get(1).told == T_BUSY and w.get(2).told == T_COMMITTED and RESEND == 1)
   // 中身の違う 2 つの続きの一方が確定し、もう一方が競合で断られる (M17 の witnessOneCommittedOneRefused)
   val witnessOneContinuation = not(w.get(1).told == T_COMMITTED and w.get(3).told == T_CONFLICT)
 
@@ -434,6 +436,20 @@ module m23q_green_seq {
         .expect(w.get(2).k == 2 and w.get(2).st == 1)
         .then(begin(2))                                                               // 記録 11002 は確定
         .expect(w.get(2).told == T_COMMITTED and seqGreen)
+}
+// 同じ規則で、時刻を 0〜5 に広げる (既定の 0〜3 では、送り直しは刻み 1 までに始まるので、元の実行の SQLITE_BUSY と、刻み 2 より後の
+// 確定の後の送り直しを、ここで見る)
+module m23q_green_seq_wide {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 5, KMAX = 8, RECDL = false).*
+}
+module m23q_green_wide {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 3, CONT2 = false, DL = 2, MAXT = 5, KMAX = 8, RECDL = false).*
+}
+module m23q_green_cont2_seq_wide {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 5, KMAX = 8, RECDL = false).*
 }
 // 赤: 記録をたどる 1 歩ごとに期限を見る (同じ刻みの送り直しで、後の試みが確定した後に、SQLITE_BUSY を答える)
 module m23q_red_rec_deadline {

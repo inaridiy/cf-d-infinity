@@ -23,9 +23,10 @@
 // 条件。M24d の 7 つ (HOLD_COMMIT、VALIDATE_FIRST、WOUND_COMMIT、KEEP_LOCKS、OWN_ABORTED、NEW_ID、WOUND_PREPARED) は、M24d の決めた形で
 // 使う (写しの確かめだけ、M24d の値で流す)。足した条件は次の 5 つである。
 //   BT              index の作成の長さ (刻み)。0 は M24d (作成に時間がない)
-//   DECIDE          作成の最中に取り消された DDL を、やり直すか。0 進める側が、知った時刻で決める (いまのコード。Meta はいつも、やり直しの
+//   DECIDE          取り消された DDL を、やり直すか。0 進める側が、知った時刻で決める (いまのコード。Meta はいつも、やり直しの
 //                   prepare を記録する)。1 Meta が、取り消しの時刻で決める: 期限より前の取り消しなら、やり直しの prepare を記録し、
-//                   期限の後なら、取り消しだけを記録する。進める側は、知ったときに、記録されたやり直しがあれば、いつでも引き継ぐ
+//                   期限の後なら、取り消しだけを記録する (進める側が作っている最中でも、ok を集めている間でも)。進める側は、知ったときに、
+//                   記録されたやり直しがあれば、いつでも引き継ぐ
 //   EXPIRE          待ちの期限が止めるもの。0 進める側が、期限で DDL を止める (作成の最中でも。M24d の形)。1 行ロックを待つ prepare だけ:
 //                   期限に、まだ行ロックを待っているシャードの prepare は、その後でロックが空いても適用しない (期限で待ちを終える)。
 //                   進める側が尋ねると断る。2 行ロックを待つ prepare だけで、シャードは、尋ねられた時にロックがまだあれば断る (いまの
@@ -237,8 +238,9 @@ module m24e_core {
     dres == RUNNING, meta == OPEN, gone == G_CURRENT, acked == SHARDS,
     if (BT == 0) now <= deadline else buildOver,                    // 作成の後の commit は、待ちの期限では止めない (lease の下)
   }
-  def canLearn: bool = dres == RUNNING and bt >= 0 and gone != G_CURRENT
-  def canLearnNow: bool = canLearn and buildOver
+  // 作成の最中なら、ページの間の確かめか、最後の読みの答えで知る。ok を集めている間なら、次の prepared の答えで、すぐに知る
+  def canLearn: bool = dres == RUNNING and gone != G_CURRENT
+  def canLearnNow: bool = canLearn and (bt < 0 or buildOver)
   // 期限で DDL を止める。EXPIRE = 0 は、どの段でも (M24d)。1 と 2 は、進める側が、行ロックを待つシャードの ok を待っているときだけ
   def canExpire: bool = and {
     dres == RUNNING, now >= deadline,
@@ -317,10 +319,11 @@ module m24e_core {
     keepDdl, keepCommit, keepWorld, keepEnv,
   }
   // WOUND (M24d)。作成の最中 (bt >= 0) なら、進める側は知らない (gone)。DECIDE = 1 では、期限の後の取り消しに、Meta はやり直しを記録しない
+  // (Meta は進める側の段を知らないので、ok を集めている間の取り消しでも同じ。進める側は、次の問いの答えで知る)
   action wound = all {
     canWound,
     val building = bt >= 0
-    val noRetry = building and DECIDE == 1 and now >= deadline
+    val noRetry = DECIDE == 1 and now >= deadline
     all {
       if (noRetry) all {
         meta' = ABORTED, cur' = cur, lag' = lag, acked' = acked, gone' = G_ABORTED,
@@ -440,7 +443,7 @@ module m24e_core {
   // その ok を集める。やり直さないなら、記録されたやり直しも取り消し、SQLITE_BUSY で失敗する
   action learn = all {
     canLearn,
-    val ds = if (PAUSE) dstart + (now - bt) else dstart                   // PAUSE: 作成に掛かった時間を、予算に数えない
+    val ds = if (PAUSE and bt >= 0) dstart + (now - bt) else dstart       // PAUSE: 作成に掛かった時間を、予算に数えない
     val retry = gone == G_RETRY and (DECIDE == 1 or now < ds + B)
     all {
       bt' = -1, gone' = G_CURRENT, dstart' = ds,
@@ -647,11 +650,12 @@ module m24e_red_pause {
                    WOUND_PREPARED = true, BT = 3, DECIDE = 0, EXPIRE = 1, PAUSE = true, RESTART_BUDGET = false,
                    PLACES = 1, RESTARTS_N = 1, HAS_W = false).*
 }
-// M24 の m24_retry_red_restart の写し: 取り消しのたびに期限を数え直す。言い直した asSqlite も、これを見つける。場面は M24 の赤と同じ
-// (行は 2 つのシャード、再起動なし、作成に時間なし)。作成のある既定の場面では、やり直す取り消しは期限より前に限られ (DECIDE = 1)、
-// 数え直した期限は、期限の刻みを 1 刻みも越えないので、この赤は見えない
+// M24 の m24_retry_red_restart の写し: 取り消しのたびに期限を数え直す。言い直した asSqlite も、これを見つける。場面と、やり直しの判断は
+// M24 の赤と同じ (行は 2 つのシャード、再起動なし、作成に時間なし、Meta はいつもやり直しを記録する: DECIDE = 0)。DECIDE = 1 では、
+// やり直す取り消しは期限より前に限られ、数え直した期限は、期限の 1 刻み後までしか延びない。そこでは期限の切れが同じ刻みに来るので、
+// 刻みの粒度では、期限の後の待ちとして見えない
 module m24e_red_restart {
   import m24e_core(HOLD_COMMIT = true, VALIDATE_FIRST = true, WOUND_COMMIT = 1, KEEP_LOCKS = 1, OWN_ABORTED = true, NEW_ID = true,
-                   WOUND_PREPARED = true, BT = 0, DECIDE = 1, EXPIRE = 1, PAUSE = false, RESTART_BUDGET = true,
+                   WOUND_PREPARED = true, BT = 0, DECIDE = 0, EXPIRE = 1, PAUSE = false, RESTART_BUDGET = true,
                    PLACES = 0, RESTARTS_N = 0, HAS_W = false).*
 }

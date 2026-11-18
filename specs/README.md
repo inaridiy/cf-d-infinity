@@ -3075,6 +3075,8 @@ M23p の `m23p_id_core` の舞台を写した。取引は 1 つで、行 x1 は 
 | red | `m23q_today_seq` | `noWrongRefusal` | 153 で反例 | いまの形 (`m23p_id_today_seq` の、時刻のある形) |
 | red | `m23q_today_cont2_seq` | `refusalFinal` | 1,027 で反例 | いまの形。範囲表の違う送り直しは、失敗を答えた続きを確定させ得る |
 | witness | `m23q_green_seq` | `witnessResendStepped` | 160 | 送り直しが、home の記録で移動の中止を越えて、確定と答える |
+| green | `m23q_green_seq_wide` | `seqGreen` | 555 | 時刻を 0〜5 に広げた形。0〜3 では、送り直しは刻み 1 までに始まり、元の実行は刻み 2 より前に SQLITE_BUSY を答えないので、SQLITE_BUSY の後の送り直しと、刻み 2 より後の確定の後の送り直しは、ここでだけ見る |
+| witness | `m23q_green_seq_wide` | `witnessResendAfterBusy` | 482 | 元の実行が SQLITE_BUSY を答えた後に始めた送り直しが、確定する (0〜3 の時刻の `m23q_green_seq` では届かない) |
 | green | `m23q_parts` | `resendGreen` | 3,042 | 案 B。後の刻みの、並んで走る送り直し |
 | live | `m23q_parts` | `waitEnds` | 3,042 | wait-die の待ちは終わる |
 | live red | `m23q_parts_red_wait` | `waitEnds` | 1,155 で反例 | 「決まるまで待つ」(M23p)。移動の終わった後、2 つの実行の試みが、P と R で互いの intent を待つ |
@@ -3089,6 +3091,8 @@ HEAVY=1 のときだけ流すもの (どれも予想どおりの答え)。
 | green | `m23q_calib_cont` | `idGreen` | 1,582 | 同じく `m23p_id_green_cont` |
 | green | `m23q_calib_cont_seq` | `idGreenSeq` | 292 | 同じく `m23p_id_green_cont_seq` |
 | green | `m23q_green_cont2_seq` | `contGreen` | 7,498 | 案 A。中身の違う続きと、答えの後の送り直し |
+| green | `m23q_green_wide` | `resendGreen` | 1,114 | 時刻を 0〜5 に広げた、並んで走る送り直し (始める刻みが 1 から 3 まで) |
+| green | `m23q_green_cont2_seq_wide` | `contGreen` | 13,563 | 時刻を 0〜5 に広げた、中身の違う続きと、答えの後の送り直し |
 | red | `m23q_red_unique` | `noWrongRefusal` | 184 で反例 | 印が実行ごとに違う。送り直しが記録に当たらず、確定した版と競合する |
 | green | `m23q_parts_seq` | `seqGreen` | 472 | 案 B。答えの後の送り直し |
 | red | `m23q_parts_red_sib_conflict` | `noWrongRefusal` | 356 で反例 | 決まっていない別の試みを、競合として断る |
@@ -3105,7 +3109,8 @@ HEAVY=1 のときだけ流すもの (どれも予想どおりの答え)。
 
 決定的な run は、`m23q_green_seq` の `resendStepsTest` (元の COMMIT が 2 回断られて 3 回目で確定し、古い範囲表の送り直しが、home の記録で移動の中止を 2 つ越えて、確定と答える) と、`m23q_today_seq` の `todayResendTest` (同じ順序で、いまの形の送り直しが、記録した中止を答えられる) の 2 本である。
 
-`check.sh` の M23q の節 (HEAVY なし) は 22 件 (TLC 20 と `run` の試験 2 モジュール) で、227 秒かかった (3 workers、heap 2.5 GB)。HEAVY を含めると 40 件で、433 秒である。
+`check.sh` の M23q の節 (HEAVY なし) は 24 件 (TLC 22 と `run` の試験 2 モジュール) で、272 秒かかった (3 workers、heap 2.5 GB)。HEAVY を含めると 44 件で、516 秒である。
+反例までの状態数は、3 workers の走りごとに少し変わる (緑の状態数は変わらない)。
 
 わかったこと。
 
@@ -3574,10 +3579,10 @@ M24d の `m24d_core` を写し、M24d の 7 つの条件は定数のまま、決
 | 条件 (定数) | 意味 | 外したインスタンス | 破れる性質 |
 |---|---|---|---|
 | `BT` | index の作成の長さ (刻み)。既定は 3 (期限 B の 2 より長い。再現の 6 秒と 5 秒)。0 は M24d | | |
-| `DECIDE` = 1 | 作成の最中に取り消された DDL をやり直すかは、取り消しの時刻で決める。Meta は、期限より前の取り消しならやり直しの prepare を記録し、後なら取り消しだけを記録する。進める側は、知ったときに、記録されたやり直しがあれば、時刻に依らず引き継ぐ | `m24e_red_today`、`m24e_red_learn_time` (0。知った時刻で決める。いまのコード) | `busyInTime` |
+| `DECIDE` = 1 | 取り消された DDL をやり直すかは、取り消しの時刻で決める。Meta は、期限より前の取り消しならやり直しの prepare を記録し、後なら取り消しだけを記録する (進める側が作っている最中でも、ok を集めている間でも)。進める側は、知ったときに、記録されたやり直しがあれば、時刻に依らず引き継ぐ。ok を集めている間なら、次の問いの答えで、すぐに知る | `m24e_red_today`、`m24e_red_learn_time` (0。知った時刻で決める。いまのコード) | `busyInTime` |
 | `EXPIRE` = 1 | 待ちの期限が止めるのは、行ロックを待つ prepare だけ。期限に、まだロックを待っていたシャードは、その後でロックが空いても適用しない (期限で待ちを終える) | `m24e_red_lazy` (2。尋ねられた時にロックがあれば断る。いまの `kernel.ts`)、`m24e_red_cut_build` (0。進める側が、作成の最中でも期限で止める。M24d の形) | `okOnlyIfReleased` (2)、`busyInTime` (0) |
 | `PAUSE` = false | 赤 (比べた案): 予算に、ロックを待つ時間だけを数える。作成に掛かった時間だけ、期限をずらしてから、やり直すかを決める | `m24e_red_pause` | `okOnlyIfReleased` |
-| `RESTART_BUDGET` = false | 赤: 取り消しのたびに期限を数え直す (M24 の `m24_retry_red_restart` の写し) | `m24e_red_restart` (M24 の赤と同じ場面。行は 2 つのシャード、再起動なし、作成なし) | `waitBounded` |
+| `RESTART_BUDGET` = false | 赤: 取り消しのたびに期限を数え直す (M24 の `m24_retry_red_restart` の写し) | `m24e_red_restart` (M24 の赤と同じ場面と判断。行は 2 つのシャード、再起動なし、作成なし、`DECIDE` = 0) | `waitBounded` |
 
 | 不変条件 | 意味 |
 |---|---|
@@ -3611,13 +3616,14 @@ HEAVY=1 のときだけ流すもの (どれも予想どおりの答え)。
 | 種類 | インスタンス | 性質 | 到達状態数 (distinct) | 確かめること |
 |---|---|---|---|---|
 | green | `m24e_calib` | `commitSafe` | 132,560 | 写しの確かめ。`m24d_green` と同じ |
-| green | `m24e_green_wide` | `buildSafe` | 145,218 | 置き場所 4 通りと、別の接続の書き込み |
-| live | `m24e_green_wide` | `commitLive` | 145,218 | |
+| green | `m24e_green_wide` | `buildSafe` | 146,610 | 置き場所 4 通りと、別の接続の書き込み |
+| live | `m24e_green_wide` | `commitLive` | 146,610 | |
 | red | `m24e_red_lazy` | `waitBounded` | 19,910 で反例 | 同じ赤の、待ちの部分 |
 
 決定的な run は、`m24e_green` の `buildWithdrawnTest` (再現の COMMIT の形。取引が x1 と x2 を書き、P が再起動してロックを全部失い、DDL が index を作り始め、期限より前の COMMIT が取り消させて確定し、進める側が作成の終わりに知って、やり直して確定する) と、`m24e_red_today` の `todayTest` (同じ順序で、いまのコードは SQLITE_BUSY) の 2 本である。
 
-`check.sh` の M24e の節 (HEAVY なし) は 15 件 (TLC 13 と `run` の試験 2 モジュール) で、107 秒かかった (3 workers、heap 2.5 GB)。HEAVY を含めると 19 件で、160 秒である。
+`check.sh` の M24e の節 (HEAVY なし) は 15 件 (TLC 13 と `run` の試験 2 モジュール) で、110 秒かかった (3 workers、heap 2.5 GB)。HEAVY を含めると 19 件で、163 秒である。
+反例までの状態数は、3 workers の走りごとに少し変わる (緑の状態数は変わらない)。
 
 わかったこと。
 
@@ -3625,7 +3631,8 @@ HEAVY=1 のときだけ流すもの (どれも予想どおりの答え)。
 - 「予算に数えるのは、ロックを待つ時間だけ」を、作成の時間だけ期限をずらす形に読むと、誤る。予算は、DDL を始めてから 5 秒の時刻で、止めるのが行ロックの待ちだけである。
 - やり直すかの判断を直しても、いまのシャードの待ち (尋ねられた時にロックがあれば断る) では足りない。進める側が作成の最中で尋ねない間に、期限の後でロックが空くと、シャードは、期限を過ぎて待った prepare を適用する。シャードは、期限で待ちを終えたことを覚える。
 - M24d の `ddlPastLost` を確定の時だけで見ると、作成のある場面で誤る。ロックを全部失った取引の後で、別の接続がその行を書き、取引の COMMIT が検証の競合で失敗し、その後で、作成を終えた DDL が確定する走りは、確定の時に取引がもう終わっている。ロックを得た時 (作成を始めた時) で見るようにした (`m24e_green_wide` で見つけた)。
-- 作成のある既定の場面では、期限の数え直し (`RESTART_BUDGET`) は見えない。やり直す取り消しは期限より前に限られ、数え直した期限は、期限の刻みを 1 刻みも越えないからである。
+- 決めた規則の下では、期限の数え直し (`RESTART_BUDGET`) は、刻みの粒度では見えない。やり直す取り消しは期限より前に限られ、数え直した期限は、期限の 1 刻み後までしか延びず、その刻みで期限が切れるからである。赤 (`m24e_red_restart`) は、M24 の赤と同じ場面と判断 (作成なし、Meta はいつもやり直しを記録する: `DECIDE` = 0) で作った。
+- 最初に書いた形は、取り消しの時刻の判断を、作成の最中の取り消しだけに掛けていた。Meta は進める側の段を知らないので、ok を集めている間の取り消しにも掛け、進める側が次の問いで知る手を足した。
 
 モデルにないもの。
 

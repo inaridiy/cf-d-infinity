@@ -2107,6 +2107,7 @@ Worker が捨てる形は、捨てた要求の遅れた答えを使わないこ�
 
 1. **期限で待ちを切るか、切るならどこで切るか** (問い 2)。推奨は、要求が文の期限の残りの時間を運び、シャードが待ちを終えて断る形である。Worker が待ちを捨てる形は、取引の後に残る行ロックを、シャードに終わった取引を覚えさせる仕組みなしには防げず、autocommit の書き込みと COMMIT には使えない。切らない形 (いまの形) は安全で終わるが、受け取りが長いと、文は 5 秒より長く掛かる。そのときは、`sql-language.md` の約束に「受け取りに時間の掛かる移動の間、文は 5 秒より長く掛かって答えることがある」と書く。
 2. **COMMIT の送り直しに、確定と答えるか** (問い 1)。推奨は、`OWNC` と `REC_MOVED` を入れることである。いまの形では、応答を失った COMMIT の送り直しが、確定した取引に失敗を答え、利用者が取引をやり直せば、同じ書き込みが 2 度効く。応答の後の送り直しには、動いていない参加者が 1 つでもあれば、SQLITE_BUSY を含めて、正しく答える。残るのは 2 つで、どちらも SQLITE_BUSY である。元の COMMIT と並んで走る送り直しと、続きの参加者が全部、5 秒より長く受け取り中か移動の途中のときの送り直しである。約束に「応答を失った COMMIT の送り直しは、範囲が動き続けると、確定した取引に SQLITE_BUSY を答えることがある」と書く。入れる前に、2PC の ID の形の変更と、「決まるまで待つ」の活性 (wound-wait の順) をモデルで確かめる (規則 3)。入れないなら、M17 の約束 (同じ中身の再送は、同じ答えになる) を、「範囲が動かず、前の Worker がやり直していないときだけ」に狭めて書く。
+   - 2026-11-18 の M23q で確かめ、この推奨を、次の節の案 A (取引に 1 つの home) に替えた。`OWNC` と `REC_MOVED` の形 (次の節の案 B と `m23q_parts_count`) は、失敗を答えた続きを、後の送り直しが確定させる。
 
 ### 確定の再送と index の作成の期限 (2026-11-18)
 
@@ -2138,10 +2139,10 @@ SQLITE_BUSY は、M23p の `noWrongBusy` (ほかの実行が走っている間�
 
 | 規則 | 緑 | 外した赤 | スイッチ | 乱択の検査 |
 |---|---|---|---|---|
-| (案 A) home: どの実行のどの試みも、取引に 1 つの home を anchor にする。home は baton が運ぶ (最初の baton を出すときに決める)。範囲が動いて home が参加者でなくなっても、home が決着を記録する (参加者でなければ、往復が 1 回増える) | `m23q_green_seq` (答えの後の送り直し。`seqGreen`: `noWrongRefusal`、`noWrongBusy`、`refusalFinal`、`busyStands`)、`m23q_green` (後の刻みの、並んで走る送り直し。`resendGreen`)、`m23q_green_cont2` (中身の違う続きと送り直し。`contGreenPar`)、`m23q_green` の `waitEnds` (活性: home での待ちは終わり、どの実行も答える) | `m23q_red_anchor_moves` (`noWrongRefusal`。いまの anchor の選び方) | `anchorFromParticipants` (新。いまの形) | 生成器 17 |
+| (案 A) home: どの実行のどの試みも、取引に 1 つの home を anchor にする。home は baton が運ぶ (最初の baton を出すときに決める)。範囲が動いて home が参加者でなくなっても、home が決着を記録する (参加者でなければ、往復が 1 回増える) | `m23q_green_seq` (答えの後の送り直し。`seqGreen`: `noWrongRefusal`、`noWrongBusy`、`refusalFinal`、`busyStands`)、`m23q_green` (後の刻みの、並んで走る送り直し。`resendGreen`)、`m23q_green_cont2` (中身の違う続きと送り直し。`contGreenPar`)、`m23q_green_seq_wide` (時刻を 0〜5 に広げた形。元の実行の SQLITE_BUSY の後の送り直しも見る。`witnessResendAfterBusy`)、`m23q_green` の `waitEnds` (活性: home での待ちは終わり、どの実行も答える) | `m23q_red_anchor_moves` (`noWrongRefusal`。いまの anchor の選び方) | `anchorFromParticipants` (新。いまの形) | 生成器 17 |
 | (案 A) ID は「取引の ID # 続きの指紋 # 試みの回数」。指紋は範囲表に依らない。回数は、記録をたどって分け合う (送り直しも 0 から数え、記録で進む) | 上の緑 | `m23q_red_fp_routing` (`noWrongRefusal`。ID が範囲表に依る中身を含むと、範囲表の違う送り直しの鍵に記録がない)、`m23q_red_unique_cont2` (`refusalFinal`。印が実行ごとに違うと、送り直しが記録に当たらず、失敗した続きを確定させる)、`m23q_red_unique` (HEAVY。`noWrongRefusal`) | `commitIdByPlacement` (新。いまの形)、`commitIdPerExecution` (新) | 生成器 17 |
-| (案 A) home は、範囲の移動 (と取り消させる手) で中止した記録の鍵の COMMIT に、やり直せる断りを答える (`REC_MOVED`)。記録をたどるのは試みではないので、期限では止めない。期限は、たどった先で新しい試みを始めるところで見る | 上の緑 | `m23q_red_no_rec` (`noWrongRefusal`。送り直しの試み 0 に `conflict: aborted`)、`m23q_red_rec_deadline` (`busyNotAfterCommit`。1 歩ごとに期限を見ると、後の試みの確定の記録の手前で SQLITE_BUSY を答える) | `recordedMoveAbortFinal` (新。いまの形。M23p と共通)、`recordStepsCountDeadline` (新) | 生成器 17 |
-| (いまのまま) 同じ鍵の実行は 1 つずつ (M17 の SERIALIZE)、`OWN_ABORTED`、`NEW_ID` (回数を ID に入れる) | 上の緑 | M17 と M23p の赤 | M17 と M23p のもの | |
+| (案 A) home は、範囲の移動 (と取り消させる手) で中止した記録の鍵の COMMIT に、やり直せる断りを答える (`REC_MOVED`)。送り直しは、たどって越えた試みの ID を、中止と答えられた ID として運ぶ (`OWN_ABORTED`。参加者は、その intent を数えずに消す)。記録をたどるのは試みではないので、期限では止めない。期限は、たどった先で新しい試みを始めるところで見る | 上の緑 | `m23q_red_no_rec` (`noWrongRefusal`。送り直しの試み 0 に `conflict: aborted`)、`m23q_red_rec_deadline` (`busyNotAfterCommit`。1 歩ごとに期限を見ると、後の試みの確定の記録の手前で SQLITE_BUSY を答える) | `recordedMoveAbortFinal` (新。いまの形。M23p と共通)、`recordStepsCountDeadline` (新) | 生成器 17 |
+| (いまのまま) 同じ鍵の実行は 1 つずつ (M17 の SERIALIZE)、`OWN_ABORTED` (上の行のとおり、たどって越えた ID も載せる)、`NEW_ID` (回数を ID に入れる) | 上の緑 | M17 と M23p の赤 | M17 と M23p のもの | |
 
 - いまの形 (`m23q_today_seq`。決まった順の run `todayResendTest`) は、M23p の赤を、時刻のある形で写したものである。もう 1 つ、失敗の向きの穴がある。範囲表の違う送り直しは、ID が違うので記録に当たらず、失敗を答えた続きを確定させ得る (`m23q_today_cont2_seq`。`refusalFinal`)。試みの番号を入れる前からある穴である。
 - 案 A の決まった順の run (`m23q_green_seq` の `resendStepsTest`) は、元の COMMIT が 2 回断られて 3 回目で確定し、古い範囲表の送り直しが、home の記録で移動の中止を 2 つ越えて、確定と答える順序である。
@@ -2171,7 +2172,7 @@ M24e は、M24d に、index の作成と、進める側の知らない取り消�
 
 | 規則 | 緑 | 外した赤 | スイッチ | 乱択の検査 |
 |---|---|---|---|---|
-| 作成の最中に取り消された DDL をやり直すかは、取り消しの時刻で決める。Meta は、取り消させる手が期限 (prepare の記録の `waitUntil`) より前に届けば、やり直しの prepare を記録し、後なら取り消しだけを記録する。進める側は、知ったときに、記録されたやり直しがあれば、時刻に依らず引き継ぎ、なければ SQLITE_BUSY で失敗する | `m24e_green` (`buildSafe`: 言い直した `asSqlite`、`holderSurvives` など M24d の性質。`commitLive`)、`m24e_green_short` (作成が期限より短い)、`m24e_green_wide` (HEAVY。置き場所 4 通りと、別の接続の書き込み) | `m24e_red_today` (`busyInTime`。いまのコード)、`m24e_red_learn_time` (`busyInTime`。知った時刻で決める) | `retryDecidedAtLearn` (新。いまの形) | 生成器 13 (OPEN=1 で seed 1 から 200 の 12 個。いまは `KNOWN_BUILD_WITHDRAWN` で伏せる)。再生は `test/open/build-withdrawn-past-its-wait.test.ts` |
+| 取り消された DDL をやり直すかは、取り消しの時刻で決める。Meta は、取り消させる手が期限 (prepare の記録の `waitUntil`) より前に届けば、やり直しの prepare を記録し、後なら取り消しだけを記録する。Meta は進める側の段を知らないので、作成の最中の取り消しでも、ok を集めている間の取り消しでも同じである。進める側は、知ったときに、記録されたやり直しがあれば、時刻に依らず引き継ぎ、なければ SQLITE_BUSY で失敗する | `m24e_green` (`buildSafe`: 言い直した `asSqlite`、`holderSurvives` など M24d の性質。`commitLive`)、`m24e_green_short` (作成が期限より短い)、`m24e_green_wide` (HEAVY。置き場所 4 通りと、別の接続の書き込み) | `m24e_red_today` (`busyInTime`。いまのコード)、`m24e_red_learn_time` (`busyInTime`。知った時刻で決める) | `retryDecidedAtLearn` (新。いまの形) | 生成器 13 (OPEN=1 で seed 1 から 200 の 12 個。いまは `KNOWN_BUILD_WITHDRAWN` で伏せる)。再生は `test/open/build-withdrawn-past-its-wait.test.ts` |
 | 待ちの期限が止めるのは、行ロックを待つ prepare だけである。期限に、まだ行ロックを待っていたシャードは、その待ちを終え、その後でロックが空いても prepare を適用しない。進める側が尋ねると断る (DDL は SQLITE_BUSY)。期限の後に初めて prepare を見て、ロックがなければ、待たずに適用する | 上の緑 | `m24e_red_lazy` (`okOnlyIfReleased`。いまのシャードは、尋ねられる前にロックが空くと、期限の後でも適用する。取り消させた書き込みのロックを期限の後まで持った取引の後で、DDL が確定する。HEAVY で `waitBounded` も) | `lockWaitPastDeadline` (新。いまの形) | 生成器 18 |
 | 全部のシャードが prepare を適用した後の作成は、遷移の lease の下で進み、待ちの期限では止めない (M24 の `KEEP_BUDGET` の注のとおり。いまのコードもそうしている) | 上の緑 | `m24e_red_cut_build` (`busyInTime`。期限より長い作成が、ロックを持つ取引がなくても SQLITE_BUSY になる) | `waitCutsBuild` (新) | 生成器 9 と 13 (`slowBuildMs` が 5.5〜8 秒の台本の「ddl failed」) |
 | (比べた案) 予算に、ロックを待つ時間だけを数える (作成の時間だけ期限をずらす) | 選ばない | `m24e_red_pause` (`okOnlyIfReleased`) | `budgetPausesForBuild` (新) | 生成器 18 |
@@ -2179,7 +2180,7 @@ M24e は、M24d に、index の作成と、進める側の知らない取り消�
 
 - Meta が比べる `waitUntil` は進める側の時計の時刻で、Meta は自分の時計で比べる。シャードの比べ方 (いまの `kernel.ts`) と同じずれを持つ。
 - シャードが期限で待ちを終える形は、上の問い 2 の推奨 (要求が期限を運び、シャードが待ちを終えて断る) と同じ向きである。いまのシャードの待ちは、進める側の prepared の問いが続く間にだけ回るので、期限の時に問いがなくても、待っていたことを覚えて、期限の後の適用を断る。
-- 作成のある既定の場面では、`m24e_red_restart` の形 (期限の数え直し) は見えない。やり直す取り消しは期限より前に限られ、数え直した期限は、期限の刻みを 1 刻みも越えないからである。赤は、M24 の赤と同じ、作成のない場面で作った。
+- 決めた規則の下では、`m24e_red_restart` の形 (期限の数え直し) は、刻みの粒度では見えない。やり直す取り消しは期限より前に限られ、数え直した期限は、期限の 1 刻み後までしか延びず、その刻みで期限が切れるからである (延びること自体は、粒度の細かい時刻では起きる)。赤は、M24 の赤と同じ場面と判断 (作成なし、Meta はいつもやり直しを記録する) で作った。
 - 生成器 13 は、いまの形 (`m24e_red_today`) を見つける。ほかの赤には、判定と台本が足りない。判定には、再起動のある実行で、期限の時に生きたロックを持ち、期限の後に終わった取引があるのに、DDL が確定したことを足す (M24d の `asSqlite` の 2 つ目。いまの判定は、取引の終わりより前の確定だけを見る)。台本には、取り消させる書き込みを作成の最中に置き、その取引を期限の後まで続け、作成をそれより長くする形を足す (`m24e_red_lazy` と `m24e_red_pause`)。
 
 #### 生成器 (この節のもの)

@@ -1219,17 +1219,21 @@ red     $f m23q_red_unique_cont2 refusalFinal           # 印が実行ごとに�
 red     $f m23q_today_seq noWrongRefusal                # いまの形 (m23p_id_today_seq の、時刻のある形)
 red     $f m23q_today_cont2_seq refusalFinal            # いまの形: 範囲表の違う送り直しは、失敗を答えた続きを確定させ得る
 witness $f m23q_green_seq witnessResendStepped          # 送り直しが、home の記録で移動の中止を越えて、確定と答える
+green   $f m23q_green_seq_wide seqGreen                 # 時刻を 0〜5 に広げる: 元の実行の SQLITE_BUSY の後の送り直しも、確定の後の送り直しも
+witness $f m23q_green_seq_wide witnessResendAfterBusy   # 元の実行が SQLITE_BUSY を答えた後の送り直しが確定する (0〜3 の時刻では届かない)
 # 案 B (比べた案): ID は「取引の ID # 続きの指紋 # 実行ごとの印と回数」、参加者が続きの別の試みを見分け、wait-die で待つ
 green   $f m23q_parts resendGreen
 live    $f m23q_parts waitEnds                          # 活性: wait-die の待ちは終わる
 live_red $f m23q_parts_red_wait waitEnds                # 「決まるまで待つ」(M23p の形): 2 つの実行の試みが、互いの参加者で待ち合う
 red     $f m23q_parts_cont2_seq refusalFinal            # 案 B に残る穴: 失敗した続きの痕がどこにもなく、答えの後の送り直しが確定させる
-if [ "${HEAVY:-0}" = "1" ]; then                        # 写しの確かめ、案 B の赤、witness (1 本 10 秒ほど。合わせて 3 分ほど)
+if [ "${HEAVY:-0}" = "1" ]; then                        # 写しの確かめ、広げた時刻、案 B の赤、witness (1 本 10 秒ほど。合わせて 4 分ほど)
   green   $f m23q_calib_alone idGreenSeq                # 写しの確かめ: m23p_id_alone と同じ 81 状態
   green   $f m23q_calib_today idSafe                    # 同じく m23p_id_today の 2,530 状態
   green   $f m23q_calib_cont idGreen                    # 同じく m23p_id_green_cont の 1,582 状態
   green   $f m23q_calib_cont_seq idGreenSeq             # 同じく m23p_id_green_cont_seq の 292 状態
   green   $f m23q_green_cont2_seq contGreen
+  green   $f m23q_green_wide resendGreen                # 時刻を 0〜5 に広げた、並んで走る送り直し
+  green   $f m23q_green_cont2_seq_wide contGreen        # 同じく、中身の違う続きと、答えの後の送り直し
   red     $f m23q_red_unique noWrongRefusal             # 印が実行ごとに違う: 送り直しが記録に当たらず、確定した版と競合する
   green   $f m23q_parts_seq seqGreen
   red     $f m23q_parts_red_sib_conflict noWrongRefusal # 決まっていない別の試みを競合として断る
