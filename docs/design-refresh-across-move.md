@@ -1,11 +1,12 @@
 # 範囲の移動をまたぐ取引の設計
 
-状態：設計と、3 回目の実装の最初の切れ。`foundation-4` に入ったのは、Worker の文の規則 (「3 回目の実装の規則」の不変条件 A) だけで、シャードの読みと確かめの規則 (不変条件 B から F) は、まだ入っていない。モデルは M23 (`specs/m23_refresh_across_move.qnt`) と、範囲がもう一度動く場合の M23b (`specs/m23b_refresh_two_moves.qnt`) と、移動の前の読み取り時刻のまま読む M23c (`specs/m23c_old_reads_across_move.qnt`) と、3 回目の実装のための M23d から M23j (`specs/m23d_*.qnt` から `specs/m23j_*.qnt`) にあり、結果は [specs/README.md](../specs/README.md) の各節に書いた。3 回目の実装が守る規則は「3 回目の実装の規則」に、持ち主の判断が要ることは末尾にまとめた。
+状態：設計と、3 回目の実装の 2 つの切れ。Worker の文の規則 (「3 回目の実装の規則」の不変条件 A) と、シャードの読みと確かめの規則 (不変条件 B、C、D) が入った (下の「不変条件 A の実装」と「不変条件 B、C、D の実装」)。残した行イメージと表定義の変更 (E) と、行ロックを運ぶ規則 (F) は、まだ入っていない。モデルは M23 (`specs/m23_refresh_across_move.qnt`) と、範囲がもう一度動く場合の M23b (`specs/m23b_refresh_two_moves.qnt`) と、移動の前の読み取り時刻のまま読む M23c (`specs/m23c_old_reads_across_move.qnt`) と、3 回目の実装のための M23d から M23j (`specs/m23d_*.qnt` から `specs/m23j_*.qnt`) にあり、結果は [specs/README.md](../specs/README.md) の各節に書いた。3 回目の実装が守る規則は「3 回目の実装の規則」に、持ち主の判断が要ることは末尾にまとめた。
 作成日：2026-11-15
 更新：2026-11-16。持ち主が、設計 1 と、読むだけの取引の案 A' を採った (末尾の判断 1 と 2)。移し直しを M23b で確かめ (判断 3)、移動のない refresh を同じ規則にそろえることを M1b で確かめた (判断 4)。「実装がすること」を、段 2 の後のコードに合わせて直した。
 更新：2026-11-16 (2 回目)。持ち主の基準 (ORM から使って SQLite と同じに振る舞う。分割だけが起こす失敗は許さない) では、案 A' の残る失敗も許されない。移動の前の読み取り時刻の読みに、前の持ち主の記録で答える規則 (「古い読み」) を M23c で確かめ、「実装がすること」の 10 に足した (判断 5)。
 更新：2026-11-17。この設計は 2 回実装され、どちらも main に入っていない。モデルのなかった答え方が、2 回とも誤った。足りなかったモデル (M23d から M23j) を書き、3 回目の実装が守る規則を「3 回目の実装の規則」にまとめた。持ち主の判断が要ることに 6 から 8 を足した。
 更新：2026-11-17 (2 回目)。3 回目の実装の最初の切れ (不変条件 A、Worker の文) を入れた。入れたもの、確かめた安全の条件、数えた結果は、「不変条件 A の実装 (2026-11-17)」にある。
+更新：2026-11-18。3 回目の実装の 2 つ目の切れ (不変条件 B、C、D) を入れた。「不変条件 B、C、D の実装 (2026-11-18)」にある。
 前提：[sql-language.md](./sql-language.md) の「取引」(2026-11-15 の約束)、[design-catalog-epoch.md](./design-catalog-epoch.md)、[design-subslots.md](./design-subslots.md)、[specs/README.md](../specs/README.md) の M1b、M5b、M10、M19、M21、M24、M25、[design-lock-lease.md](./design-lock-lease.md)
 
 計画書の未解決の問題 37 の設計である。
@@ -482,28 +483,32 @@ M23、M23b、M23c が確かめた規則は破れていない。
 
 #### 不変条件 B: シャードの読み
 
+3 回目の実装の 2 つ目の切れ (2026-11-18) で入れた。規則の後の括弧は、入れたコミットである。スイッチの欄の (枝) と (新) は、どれも作った (`refreshSkipsIntent` と `refreshNoWait` を除く)。決まった順の再生と、この切れで流した乱択の検査の数は、下の「不変条件 B、C、D の実装」にある。乱択の検査の欄の数は、2 回目の実装の枝のものである。
+
 | 規則 | 緑 | 外した赤 | スイッチ | 乱択の検査 |
 |---|---|---|---|---|
-| 持ち主は、受け持ち始めた時刻より前の T を、前の持ち主に尋ねる | `m23c_green_ro_w` | `m23c_red_child_below` | `servePastMove` | history (5/240)、ddl-concurrent (2/520)、placement-differential (2/40) |
-| 尋ねた側は、残した版を重ねる | `m23c_green_ro_y` | `m23c_red_no_merge`、`m23c_red_prev_above` | `historyNoOverlay` (枝) | ddl-concurrent (3/520)。history は 0 |
-| 残した版は、変更ログとは別に残し、`logLowWater` が受け持ち始めた時刻以上になってから消す | `m23d_green`、`m23d_green_w` | `m23d_red_log_only`、`m23d_red_keep_until_c` | `keptLogOnly` (枝)、`keptUntilC` (枝) | 0。生成器 3 が要る |
-| 渡した行を、`logLowWater` が手放した時刻以上になるまで残す | `m23c_green_retain` | `m23c_red_no_retain` | `dropHandedRows` (枝) | ddl-concurrent (3/520)。history は 0 |
-| 前の持ち主は、Worker の要求を断り、受け渡しの相手からの尋ねにだけ答える | `m23c_green_ro_y` | `m23c_red_no_epoch` | `historyForWorker` (枝) | history (33/240)、ddl-concurrent (47/520) |
-| 運ばれなかったグループの窓の始まりを、範囲の床として残す | `m23c_green_empty` | `m23c_red_empty_no_floor` | `noRangeFloor` | placement-differential (2/40)。ほかは 0 |
-| 前の持ち主は、受け持った期間に適用した確定だけを使う | `m23g_green_read`、`m23g_green_read_d` | `m23g_red_no_window` | `historyAllPeriods` (新) | なし。生成器 4 が要る |
-| 前の持ち主は、T に持っていた部分には、土台だけを答える | `m23g_green_read` | `m23g_red_held_overlaid` | `heldOverlaid` (枝) | history (1/280)、move-returns (1/40) |
-| claim の全部を持っていなければ断る | `m23h_green`、`m19_green` | `m23h_red_partial`、`m18_red_partial_answer`、`m19_red_stale_map` | `staleWideRead` | ddl-concurrent (22/520)、placement-differential (23/40) |
-| 答えるのは、claim の中の行だけである | `m23h_green` | `m23h_red_ignore_claim`、`m18_red_answer_held` | `wideReadIgnoresClaim` (枝) | ddl-concurrent (1/680)。ほかは 0。生成器 1 が覆う |
-| 全表の読みは、claim を受け取りの記録ごとに分け、記録ごとの範囲の床と比べる | `m23h_green2`、`m23c_green_split_floor` | `m23h_red_newest_floor`、`m23h_red_oldest_floor` | `wideFloorNewest` (新)、`wideFloorOldest` (新) | なし。いまは、この形が起きない。Meta は、範囲を持つシャードを子にする移動を断るので (`child-owns`)、シャードが持つ区間は、1 つの受け取りの記録のものである。その決まりを緩めるときに、生成器 5 を足す |
-| 受け取り中の子は、claim が受け取り中の範囲に掛かるなら、受け取り終えるまで待ってから答える | `m23h_green`、`m23h_live` | `m23h_red_no_wait` (誤る)、`m23h_red_child_migrating` (断る) | `wideReadNoWait` (新) | なし。生成器 1 が覆う |
-| 送り出している親は、claim が送り出している範囲に掛からなければ答える | `m23h_green` | `m23h_red_parent_migrating` (断る) | なし (断る側) | placement-differential が、断られた文を数える |
+| 持ち主は、受け持ち始めた時刻より前の T を、前の持ち主に尋ねる (`4c323d8`) | `m23c_green_ro_w` | `m23c_red_child_below` | `servePastMove` | history (5/240)、ddl-concurrent (2/520)、placement-differential (2/40) |
+| 尋ねた側は、残した版を重ねる (`4c323d8`) | `m23c_green_ro_y` | `m23c_red_no_merge`、`m23c_red_prev_above` | `historyNoOverlay` (枝) | ddl-concurrent (3/520)。history は 0 |
+| 残した版は、変更ログとは別に残し、`logLowWater` が受け持ち始めた時刻以上になってから消す (`c01f107`) | `m23d_green`、`m23d_green_w` | `m23d_red_log_only`、`m23d_red_keep_until_c` | `keptLogOnly` (枝)、`keptUntilC` (枝) | 0。生成器 3 が要る |
+| 渡した行を、`logLowWater` が手放した時刻以上になるまで残す (`c01f107`) | `m23c_green_retain` | `m23c_red_no_retain` | `dropHandedRows` (枝) | ddl-concurrent (3/520)。history は 0 |
+| 前の持ち主は、Worker の要求を断り、受け渡しの相手からの尋ねにだけ答える (`31f8efa`、`4c323d8`) | `m23c_green_ro_y` | `m23c_red_no_epoch` | `historyForWorker` (枝) | history (33/240)、ddl-concurrent (47/520) |
+| 運ばれなかったグループの窓の始まりを、範囲の床として残す (前からある。読みは尋ねる側になった) | `m23c_green_empty` | `m23c_red_empty_no_floor` | `noRangeFloor` | placement-differential (2/40)。ほかは 0 |
+| 前の持ち主は、受け持った期間に適用した確定だけを使う (`c01f107`、`4c323d8`) | `m23g_green_read`、`m23g_green_read_d` | `m23g_red_no_window` | `historyAllPeriods` (新) | なし。生成器 4 が要る |
+| 前の持ち主は、T に持っていた部分には、土台だけを答える (`4c323d8`) | `m23g_green_read` | `m23g_red_held_overlaid` | `heldOverlaid` (枝) | history (1/280)、move-returns (1/40) |
+| claim の全部を持っていなければ断る (前からある) | `m23h_green`、`m19_green` | `m23h_red_partial`、`m18_red_partial_answer`、`m19_red_stale_map` | `staleWideRead` | ddl-concurrent (22/520)、placement-differential (23/40) |
+| 答えるのは、claim の中の行だけである (`4c323d8`) | `m23h_green` | `m23h_red_ignore_claim`、`m18_red_answer_held` | `wideReadIgnoresClaim` (枝) | ddl-concurrent (1/680)。ほかは 0。生成器 1 が覆う |
+| 全表の読みは、claim を受け取りの記録ごとに分け、記録ごとの範囲の床と比べる (`31f8efa`、`4c323d8`) | `m23h_green2`、`m23c_green_split_floor` | `m23h_red_newest_floor`、`m23h_red_oldest_floor` | `wideFloorNewest` (新)、`wideFloorOldest` (新) | なし。いまは、この形が起きない。Meta は、範囲を持つシャードを子にする移動を断るので (`child-owns`)、シャードが持つ区間は、1 つの受け取りの記録のものである。その決まりを緩めるときに、生成器 5 を足す |
+| 受け取り中の子は、claim が受け取り中の範囲に掛かるなら、受け取り終えるまで待ってから答える (`4c323d8`) | `m23h_green`、`m23h_live` | `m23h_red_no_wait` (誤る)、`m23h_red_child_migrating` (断る) | `wideReadNoWait` (新) | なし。生成器 1 が覆う |
+| 送り出している親は、claim が送り出している範囲に掛からなければ答える (`4c323d8`) | `m23h_green` | `m23h_red_parent_migrating` (断る) | なし (断る側) | placement-differential が、断られた文を数える |
 
 #### 不変条件 C: 尋ねてから同期区間に入る
 
+3 回目の実装の 2 つ目の切れ (2026-11-18) で入れた。規則の後の括弧は、入れたコミットである。スイッチの欄の (枝) と (新) は、どれも作った (`refreshSkipsIntent` と `refreshNoWait` を除く)。決まった順の再生と、この切れで流した乱択の検査の数は、下の「不変条件 B、C、D の実装」にある。乱択の検査の欄の数は、2 回目の実装の枝のものである。
+
 | 規則 | 緑 | 外した赤 | スイッチ | 乱択の検査 |
 |---|---|---|---|---|
-| 同期区間の入口で、尋ねたときの受け取りの記録 (区間ごとの、移動の epoch) が、いまも自分のいちばん新しい記録であることを確かめる。違えば、いまの記録で尋ね直す。読み、refresh、確定の検証、DROP の前の確かめの、どの入口でも同じである | `m23g_green_read`、`m23g_green_validate`、`m23g_green_read_d`、`m23g_green_validate_d`、`m23g_live` | `m23g_red_no_recheck`、`m23g_red_no_recheck_validate`、`m23g_red_no_recheck_d` | `enterSkipsRecordCheck` (新) | なし。生成器 4 が要る |
-| 各シャードは、`logLowWater` との比べと、自分の記録の読みを、同じ同期区間で行う | `m23c_green_retain`、`m23c_green_retain_w` (同じ手で比べて読む形だけを確かめた) | なし (分けた形のモデルはない) | なし | なし。生成器 3 が覆う |
+| 同期区間の入口で、尋ねたときの受け取りの記録 (区間ごとの、移動の epoch) が、いまも自分のいちばん新しい記録であることを確かめる。違えば、いまの記録で尋ね直す。読み、refresh、確定の検証、DROP の前の確かめの、どの入口でも同じである (`31f8efa`、読みは `4c323d8`) | `m23g_green_read`、`m23g_green_validate`、`m23g_green_read_d`、`m23g_green_validate_d`、`m23g_live` | `m23g_red_no_recheck`、`m23g_red_no_recheck_validate`、`m23g_red_no_recheck_d` | `enterSkipsRecordCheck` (新) | なし。生成器 4 が要る |
+| 各シャードは、`logLowWater` との比べと、自分の記録の読みを、同じ同期区間で行う (`31f8efa`、`4c323d8`) | `m23c_green_retain`、`m23c_green_retain_w` (同じ手で比べて読む形だけを確かめた) | なし (分けた形のモデルはない) | なし | なし。生成器 3 が覆う |
 
 範囲が前の持ち主へ戻らなければ、この確かめがなくても破れない (`m23g_forward_no_recheck`)。
 いまの入口からは、範囲は戻らない。Meta は、範囲を持つシャードを子にする移動を断り (`child-owns`)、本番の入口 (Autoscaler と `/admin/split`) は、親の範囲の一部だけを動かすので、範囲を渡したシャードは範囲を持ち続け、子になれない。戻す移動を作るのは、範囲を名指しする試験 (`test/move-returns.test.ts`) だけである。
@@ -511,14 +516,16 @@ M23、M23b、M23c が確かめた規則は破れていない。
 
 #### 不変条件 D: 確かめの窓
 
+3 回目の実装の 2 つ目の切れ (2026-11-18) で入れた。規則の後の括弧は、入れたコミットである。スイッチの欄の (枝) と (新) は、どれも作った (`refreshSkipsIntent` と `refreshNoWait` を除く)。決まった順の再生と、この切れで流した乱択の検査の数は、下の「不変条件 B、C、D の実装」にある。乱択の検査の欄の数は、2 回目の実装の枝のものである。
+
 | 規則 | 緑 | 外した赤 | スイッチ | 乱択の検査 |
 |---|---|---|---|---|
-| 渡したシャードは、Worker からの確かめを断る | `m23_green`、`m23b_green_w` | `m23_red_parent_alone`、`m23b_red_mid_alone` | `parentAnswersMoved` (枝) | history (59/240)、ddl-concurrent (52/520) |
-| 持ち主は、窓の下限が受け持ち始めた時刻より前なら、前の持ち主に尋ねる (refresh でも、確定の検証でも) | `m23_green`、`m23_green_pess` | `m23_red_no_peer`、`m23_red_prepare_alone` | `childAlone` (枝)、`prepareAlone` (枝) | history (10/240、9/240)、ddl-concurrent (11/520、11/520) |
-| 持ち主は、自分の記録を、窓の下限から確かめる (床からでも、到着の m からでもない) | `m23_green` | `m23_red_child_from_floor`、`m23_red_child_from_arrival` | `childFromFloor` (枝)、`childFromArrival` (枝) | history (7/240、2/240)、ddl-concurrent (9/520、0) |
-| 尋ねられたシャードも、受け取りの記録を時刻で選んで、尋ね続ける。受け取りの記録は、受け取りを終えた後も残す | `m23b_green_w`、`m23b_green_back_y`、`m23b_live` | `m23b_red_stop_first`、`m23b_red_forget`、`m23b_red_mid_from_arrival`、`m23b_live_red_cycle` | `historyStopsAtFirst` (枝)、`historyForgetsSource` (枝)、`historyFromArrival` (枝)、`historyNewestRecord` (枝) | `historyForgetsSource` だけ (history 3/240)。ほかは 0。生成器 4 が要る |
-| refresh の確かめは、時計を to まで進め、決まっていない intent を to より上へ push し、決まった intent の適用を待ち、(from, to] の変更だけを数える | `m23_green_rec`、`m1b_green_u`、`m23b_green_pess` | `m23_red_no_bump`、`m23b_red_skip_push`、`m1b_red_no_wait` | `refreshNoBump`、`refreshSkipsIntent` (枝)、`refreshNoWait` (枝) | history (140/240、49/240、39/240) |
-| 取引が読んだ表を DROP する前の確かめも、同じ規則で通す。Worker は、読んだ範囲を、DROP の範囲表の持ち主へ分け直して送る | `m23i_green` | `m23i_red_no_rehome` (断る)、`m23i_red_no_ask`、`m23i_red_from_arrival` | `noRehome` (Worker の分け直し。2026-11-17 に入れた。仮の名前は `guardToReader` だった)、`childAlone` (枝)、`childFromArrival` (枝) | 分け直しは、生成器 6 が見る (`noRehome` を入れると、DROP が `not owner` で断られ、seed 1 から 40 の 40 中 15 が落ちる)。ただし、生成器 6 では、たいてい、DROP の前の確定が先に、書いた行が動いた、という競合で断られ、読んだ範囲を分け直すところまで進むのは、seed 1 から 200 で 5 回である。DROP の前の確かめの分け直しは、決まった順の試験 (`test/rehomed-checks.test.ts` の notOwnerTest) が見る。持ち主が前の持ち主に尋ねる規則は、まだない |
+| 渡したシャードは、Worker からの確かめを断る (前からある) | `m23_green`、`m23b_green_w` | `m23_red_parent_alone`、`m23b_red_mid_alone` | `parentAnswersMoved` (枝) | history (59/240)、ddl-concurrent (52/520) |
+| 持ち主は、窓の下限が受け持ち始めた時刻より前なら、前の持ち主に尋ねる (refresh でも、確定の検証でも) (`31f8efa`) | `m23_green`、`m23_green_pess` | `m23_red_no_peer`、`m23_red_prepare_alone` | `childAlone` (枝)、`prepareAlone` (枝) | history (10/240、9/240)、ddl-concurrent (11/520、11/520) |
+| 持ち主は、自分の記録を、窓の下限から確かめる (床からでも、到着の m からでもない) (`31f8efa`) | `m23_green` | `m23_red_child_from_floor`、`m23_red_child_from_arrival` | `childFromFloor` (枝)、`childFromArrival` (枝) | history (7/240、2/240)、ddl-concurrent (9/520、0) |
+| 尋ねられたシャードも、受け取りの記録を時刻で選んで、尋ね続ける。受け取りの記録は、受け取りを終えた後も残す (`31f8efa`) | `m23b_green_w`、`m23b_green_back_y`、`m23b_live` | `m23b_red_stop_first`、`m23b_red_forget`、`m23b_red_mid_from_arrival`、`m23b_live_red_cycle` | `historyStopsAtFirst` (枝)、`historyForgetsSource` (枝)、`historyFromArrival` (枝)、`historyNewestRecord` (枝) | `historyForgetsSource` だけ (history 3/240)。ほかは 0。生成器 4 が要る |
+| refresh の確かめは、時計を to まで進め、決まっていない intent を to より上へ push し、決まった intent の適用を待ち、(from, to] の変更だけを数える (時計を進めることだけが入っている。push、待ち、上限は入れていない。重なる intent があれば、refresh は通らない) | `m23_green_rec`、`m1b_green_u`、`m23b_green_pess` | `m23_red_no_bump`、`m23b_red_skip_push`、`m1b_red_no_wait` | `refreshNoBump`、`refreshSkipsIntent` (枝)、`refreshNoWait` (枝) | history (140/240、49/240、39/240) |
+| 取引が読んだ表を DROP する前の確かめも、同じ規則で通す。Worker は、読んだ範囲を、DROP の範囲表の持ち主へ分け直して送る (`31f8efa`) | `m23i_green` | `m23i_red_no_rehome` (断る)、`m23i_red_no_ask`、`m23i_red_from_arrival` | `noRehome` (Worker の分け直し。2026-11-17 に入れた。仮の名前は `guardToReader` だった)、`childAlone` (枝)、`childFromArrival` (枝) | 分け直しは、生成器 6 が見る (`noRehome` を入れると、DROP が `not owner` で断られ、seed 1 から 40 の 40 中 15 が落ちる)。ただし、生成器 6 では、たいてい、DROP の前の確定が先に、書いた行が動いた、という競合で断られ、読んだ範囲を分け直すところまで進むのは、seed 1 から 200 で 5 回である。DROP の前の確かめの分け直しは、決まった順の試験 (`test/rehomed-checks.test.ts` の notOwnerTest) が見る。持ち主が前の持ち主に尋ねる規則は、まだない |
 | 終わった移動の遅れた pull には、状態を変えずに「渡し終えた」と答え (断らない)、「渡した」印は、グループが届き直すまで外さない。移動のメッセージ全体の規則は [design-move-messages.md](./design-move-messages.md) にある (2026-11-17、M5d) | `m5c_green`、`m5c_green3`、`m5d_green_return`、`m5d_green_chain` | `m5c_red_clear_at_start`、`m5c_red_follow_stale`、`m5d_red_rehand`、`m5d_red_finished_refusal` | `unmarkOnReturn`、`rehandFinished` (新) | 生成器 10 (`test/history.ts` の `LateMoves`。move-returns と move-chains) |
 
 #### 不変条件 E: 残した行イメージと表定義の変更
@@ -837,6 +844,8 @@ reference-full の seed 62 (移動のシャードが再起動し、進める側�
 
 #### 次の切れに残したもの
 
+(2026-11-18 の追記) 2 つ目の切れ (下の「不変条件 B、C、D の実装」) で、1 つ目、4 つ目、5 つ目と、6 つ目の親の答えは直った。2 つ目、3 つ目、7 つ目から 9 つ目は残る。
+
 - 移動の前に読んだ範囲を持つ取引は、まだ移動をまたげない。新しい持ち主が、到着より前の T の読みと確かめを断る (不変条件 B と D)。`test/open/transaction-across-split.test.ts` の 1 つ目と 2 つ目は、そのまま落ちる。
 - 溜めた書き込みは、分け直さない。書いた行が動いていれば、範囲表を取り替えるところか確定が、そう名指す競合で断る。`test/open/rebuild-across-split.test.ts` (問題 57) は、写した行 (新しい表への書き込み) が動くので、DROP の前の確定がこの競合で落ちる。書き込みを分け直した後も、新しい持ち主が確かめに答えるまで通らない。`test/open/baton-own-write-across-split.test.ts` (問題 49) も、書き込みの分け直しが要る。
 - 行ロックを取って読んだ範囲は、分け直さない (不変条件 F)。`test/open/locking-transaction-commit-after-split.test.ts` は、シャードが所有を取引の T で確かめるので落ちる。シャードの側の変更が要る。
@@ -846,6 +855,283 @@ reference-full の seed 62 (移動のシャードが再起動し、進める側�
 - 文がシャードに断られてよい回数の上限 (`REROUTES`、3 回) を超えると、文は `not owner` で失敗する (`test/open/whole-table-read-refused-by-four-moves.test.ts`。`b33d1e9` でも同じに落ちる)。分割だけが起こす失敗で、約束 ([sql-language.md](./sql-language.md) の「取引」) に反する。seed 1 から 200 の 800 の実行 (生成器 1 と 2、sim と reference-full) で、前は 0、後は 3 つあった (上の「断られた数」)。回数ではなく、断られるたびに、より新しい範囲表があるかで続ける形にするか、やり直せる競合にするかは、決めていない。この切れでは、上限も誤りの種類も変えていない。
 - 1 つの取引の文を並べて流す形は、ほかにも確かめていない (文の原子性の巻き戻しは、取引の書き込みの全体を文の前に戻すので、並んだ別の文の書き込みを巻き込む)。乱択の検査は、1 つの取引の文を並べない。
 - 押し下げた読みは、取引の中では、集める予算を運ばない (`Txn.shardRead` が `maxBytes` を渡さない)。この切れより前からで、変えていない。
+
+### 不変条件 B、C、D の実装 (2026-11-18)
+
+3 回目の実装の 2 つ目の切れである (「入れる順序」の 2 と 3)。
+`foundation-4` の `09d990a` の上で作った。
+実装のコミットは 3 つで、`c01f107` (シャードが残す記録。保存の形式の版 8)、`31f8efa` (確かめの窓。不変条件 C と D)、`4c323d8` (読みの経路。不変条件 B) である。その後の `e90f472` と `0e281ac` は、乱択の検査が落ちた 2 つの、検査の誤りの直しである (下の「乱択の検査で直した、検査の誤り」)。
+変えたのは、シャード (`src/shard/`)、要求の型 (`src/types.ts`)、Worker の refresh が epoch を運ぶこと (`src/client/db.ts` の 1 か所) と、試験と文書である。
+移動の手続きの入口 (`handing`、`receiving`) と印の関数 (`remark`) は変えていない。
+`c01f107` は、記録を書く関数のうち、`dropHanded` に渡した行を `__handed` へ移す行を、`moveRows` に受け取りを始めた時計 (`since`) を書く行を、`markReceived` に受け取りの記録を読み直す行を足した。どれも、入口が作った印を取る関数のままで、印は `remark` が作る。
+通信の版は 12 である。
+
+#### 入れたもの
+
+- **読みの経路の述語** (`src/shard/kernel.ts` の `sources`)。範囲を、時刻ごとに、自分の行、尋ねる、待つ、に分ける 1 つの関数である。読み (`execStep`)、確かめの窓 (`checkAsks`)、前の持ち主としての答え (`historyStep`、`historyReadStep`) が、どれもこれを通る。受け持ち始めた時刻は、主キーとグループの範囲ではグループの到着の m (届かなかったグループは範囲の床)、全表の範囲では、claim を受け取りの記録ごとに分けた、記録ごとの範囲の床である。前の持ち主としての述語は、尋ねたシャードが受け持ち始めた時刻より前の記録を、時刻で選ぶ。
+- **受け持った期間** (`c01f107`)。変更ログの行は、適用したときの時計 `at` を持ち、受け取りの記録 (`__incoming`) は、受け取りを始めたときの時計 `since` を持つ。期間は、ある受け取りの `since` から、その区間を次に受け取り始めた `since` までである (`periodEnd`)。
+- **渡した行** (`c01f107`)。`ack` は、消す行を、同じ取引で `__handed` へ移す。ack の前は、本体の表の行がそれに当たる (`handedBase`)。消すのは、その移動が閉じたのを写しで見た後の時計を、`logLowWater` が越えてからである (`gcRetained`)。
+- **残した版** (`c01f107`)。受け取りの記録の範囲の床より小さい時刻で適用した確定の after-image を、`__kept` に残す。消すのは、`logLowWater` が、その範囲の床以上になってからである。
+- **前の持ち主への尋ね** (新しい RPC が 2 つ)。`history` は確かめの窓の、`historyRead` は古い読みの尋ねである。尋ねられたシャードは、その移動の fence の宛先からの尋ねにだけ答え (`assertHandedTo`)、窓の下限か T を、`logLowWater` と表定義の変更の床と、自分の記録を読むのと同じ同期区間で比べる。`historyRead` は、T にその区間を持っていた部分には、渡した行を、その期間の確定だけで T まで戻した土台を答え、持っていなかった部分は、さらに前の持ち主に尋ねて、自分の残した版を重ねる。答えは、行ごとの版 (`RowVersion`。土台は時刻を持たない) で、尋ねた側が、行ごとにいちばん新しい版を取る。
+- **読み** (`execStep`)。intent を決着させた後、同期区間の前に、受け持ち始める前の部分を尋ねる。同期区間の中で、本体の行を自分の変更ログで T まで戻し、尋ねた部分の行を、答えに自分の残した版を重ねたものと取り替え、全表の範囲は claim の外の行を消し、取引の溜めた書き込みを重ねてから、文を実行する。主キーの範囲は、グループの全体を尋ねて取り替える (シャードの中の UNIQUE で、いまの行と T の行が当たらないように)。
+- **全表の読み**。claim が受け取り中の範囲に掛かれば、子が自分で進める移動の手続きに合流して、受け取り終えるまで待つ (`waitForReceive`。8 回まで)。送り出している親は、claim が送り出している範囲に掛からなければ答え、claim の外の行 (送り出して ack を待つ行、before-image で戻った、渡した行、読み手の範囲表のほうが新しいときの、子へ渡す範囲の行) を、戻した後に消す (`claimCuts`)。intent の決着も、claim の中の行の intent だけにした (`overlapping`)。確かめ (refresh、確定の検証) も、同じ待ちを通る。
+- **確かめの窓** (`31f8efa`)。refresh、確定の検証 (`commitLocal`、`prepare`、anchor の自分の検証)、DROP の前の確かめは、窓のうち、受け持ち始める前の部分を、前の持ち主に尋ね (`history`)、自分の記録を窓の下限から確かめる。refresh は、prepare と同じ段 (表定義と範囲の記録の追いつき、グループの到着、尋ね) を踏む手続きになり、宛先を決めた範囲表の epoch を運ぶ。
+- **同期区間の入口の確かめ** (不変条件 C)。入口 (`enter`) が、いまの受け取りの記録から尋ねを決め直し、尋ねたものと違えば、尋ね直させる (`Reask`。8 回まで)。読み、refresh、確定の検証、DROP の前の確かめの、どの入口でも同じである。
+
+#### 規則ごとの状態
+
+| 不変条件 | 規則 | 状態 |
+|---|---|---|
+| B | 持ち主は、受け持ち始めた時刻より前の T を、前の持ち主に尋ねる | 入れた (`4c323d8`) |
+| B | 尋ねた側は、残した版を重ねる | 入れた (`4c323d8`) |
+| B | 残した版は、変更ログとは別に残し、`logLowWater` が受け持ち始めた時刻以上になってから消す | 入れた (`c01f107`) |
+| B | 渡した行を、`logLowWater` が手放した時刻以上になるまで残す | 入れた (`c01f107`。全表の読みは床まで尋ねるので、移動が閉じたのを見た後の時計まで残す) |
+| B | 前の持ち主は、Worker の要求を断り、受け渡しの相手からの尋ねにだけ答える | 入れた (`31f8efa`、`4c323d8`) |
+| B | 運ばれなかったグループの窓の始まりを、範囲の床として残す | 前からある。床は、受け取りの記録から作るようにした |
+| B | 前の持ち主は、受け持った期間に適用した確定だけを使う | 入れた (`4c323d8`) |
+| B | 前の持ち主は、T に持っていた部分には、土台だけを答える | 入れた (`4c323d8`) |
+| B | claim の全部を持っていなければ断る | 前からある |
+| B | 答えるのは、claim の中の行だけである | 入れた (`4c323d8`) |
+| B | 全表の読みは、claim を受け取りの記録ごとに分け、記録ごとの範囲の床と比べる | 入れた (`31f8efa`)。いまは、シャードの区間が 1 つの記録のものなので、記録の 2 つある形は起きない |
+| B | 受け取り中の子は、受け取り終えるまで待ってから答える | 入れた (`4c323d8`。8 回まで待ち、超えたら `migrating`) |
+| B | 送り出している親は、claim が送り出している範囲に掛からなければ答える | 入れた (`4c323d8`) |
+| C | 同期区間の入口で、尋ねたときの受け取りの記録が、いまの記録であることを確かめる | 入れた (`31f8efa`、読みは `4c323d8`) |
+| C | 各シャードは、`logLowWater` との比べと、自分の記録の読みを、同じ同期区間で行う | 入れた (`31f8efa`、`4c323d8`) |
+| D | 渡したシャードは、Worker からの確かめを断る | 前からある |
+| D | 持ち主は、窓の下限が受け持ち始めた時刻より前なら、前の持ち主に尋ねる | 入れた (`31f8efa`) |
+| D | 持ち主は、自分の記録を、窓の下限から確かめる | 入れた (`31f8efa`) |
+| D | 尋ねられたシャードも、受け取りの記録を時刻で選んで、尋ね続ける。記録は、受け取りを終えた後も残す | 入れた (`31f8efa`) |
+| D | refresh の確かめは、時計を to まで進め、決まっていない intent を push し、決まった intent の適用を待ち、(from, to] の変更だけを数える | 一部。時計を進めることは前からある。push と待ちと上限は入れていない。refresh は、重なる intent があれば、今までどおり通らない (断る側。取引は T のまま読む)。スイッチ `refreshSkipsIntent` と `refreshNoWait` は作っていない |
+| D | 取引が読んだ表を DROP する前の確かめも、同じ規則で通す | 入れた (`31f8efa`)。問題 57 は、書き込みの分け直しが要り、残る |
+
+#### 断る側に残したもの
+
+答える経路のうち、まだ入っていない規則に頼る部分は、断る側にした (「入れる順序」の最後の段落)。どれも、誤らずに、やり直せる誤りで断る。
+
+1. **残した行イメージと表定義の変更** (不変条件 E)。渡した行と残した版は、表定義の変更を受けない。そこで、渡した行か残した版を持つシャードは、その表の形を変える commit を適用するときに、その表の床を、自分の時計に置く (`applyStep`。M23j の `m23j_always_rename` の側)。イメージが要る読みの時刻は、どれもその時計より前である (Meta は移動と表定義の遷移を同時に開かないので、イメージを作った移動は commit より前に閉じている)。この床は、そのシャードの、その表の読みの全部に掛かる。イメージを使わない読み (自分の行を変更ログで戻す読み) も断るので、前は答えた読みが断られる (下の「断られた数」の、ddl-concurrent の 7 節と 7b 節)。床を、イメージで答える読み (前の持ち主の答えと、残した版の重ね) にだけ置く形は、M23j が確かめていない (下の「モデルに尋ねたいこと」の 1)。スイッチ `noRetainedFloor` を入れると、生成器 7 が、DDL の前の形のイメージ、消した表の行、RENAME の後に欠けた行を、seed 1 から 60 の ADD COLUMN で 20、RENAME で 14、作り直しで 15 報告する。生成器 7 は、「pinned」の実行で、T の後に移動がなければ、T のまま答えることを求める (M23j の `floorNeeded`)。T の後に移動のある実行は、`09d990a` では範囲の床で先に断られ、pinned にならなかった。古い読みが入って pinned になったので、その実行では、`read too old` を、不変条件 E を待つ断りとして許し、数える (`test/ddl-old-reads.ts` の `awaitsE`)。
+2. **溜めた書き込みの分け直し** (問題 49)。Hrana の baton で組み立て直した取引の溜めた書き込みは、書いたときのシャードのものとして残る。分割の後、そのシャードへの要求の overlay が、もう持たない行の書き込みを運ぶ。古い読みが入る前は、動いた行の新しい持ち主が古い時刻の読みを断ったので、表に出なかった。入った後は、全表の読みが、その行を、前の持ち主の overlay と新しい持ち主の答えで 2 度答える (placement-differential の seed 2 と 29 が、Worker の SQLite の UNIQUE の誤りとして見つけた)。シャードは、overlay の行を、いま持っていて、全表の範囲の claim の中にあるときだけ重ね、そうでなければ、書いた行が動いたという競合で断る (`assertOverlayOwned`。`test/baton-write-before-split-wide-read.test.ts`)。断るのは、文がその行を読まなくても、である。生成器 8 では、動いた行 `a [17]` を overlay に持つ取引の、別の行の主キーの読み (`SELECT v FROM a WHERE id = 6`) が断られた (seed 1 から 200 で、接続の文の conflict が 38 増えた。20 は前の `read too old`、18 は前に答えた文である)。その取引は、動いた行を書いたので、どのみち COMMIT が競合で失敗する (sql-language.md の「取引」の (1) の「次の文か COMMIT」。接続の COMMIT の ok は 214 のまま変わらない)。文が読む行に掛かるときだけ断る形に狭めることはできるが、書き込みの分け直しが入れば、この守りごと要らなくなるので、狭めていない。
+3. **答えの大きさ**。`historyRead` の答えは、尋ねられた部分の、T の時点の行の全部である。1 回の RPC で返すので、1 つのグループを運ぶのと同じ上限 (`GROUP_MAX_BYTES`、16 MB) を超える答えは、`read too old` で断る (資源の限り。`docs/sql-language.md` の「取引」)。
+4. **受け取りを待つ回数**。受け取り中の範囲に掛かる全表の読みと確かめは、移動を 8 回まで待ち、超えたら `migrating` で断る。
+5. **記録の 2 つある全表の claim** (M23h の `SPLIT` の記録ごとの床)。実装したが、いまは起きない。スイッチ `wideFloorNewest` と `wideFloorOldest` は作ったが、再生はない (Meta の `child-owns` が、その形を作らせない)。
+
+#### スイッチと、決まった順の再生
+
+どのスイッチも、決まった順の再生が、モデルの赤の手順をたどり、スイッチを入れると、モデルの破れる性質が破れることを確かめる。再生は `test/check-window-replays.test.ts` (不変条件 C と D)、`test/old-read-replays.test.ts` (不変条件 B と、読みの C) にある。行は [model-coverage.md](./model-coverage.md) にある。
+
+| スイッチ | 外す規則 (モデルの赤) | 再生 (スイッチを入れると) |
+|---|---|---|
+| `parentAnswersMoved` | 渡したシャードが、Worker の確かめを断る (`m23_red_parent_alone`、`m23b_red_mid_alone`) | 範囲表の古い取引が T を進め、動いた行を 2 つの値で読む |
+| `childAlone` | 持ち主が、窓の前の部分を尋ねる (`m23_red_no_peer`、`m23i_red_no_ask`) | 取引が、前の持ち主での書き込みの後の値を読む。DROP が commit され、書き込みが失われる |
+| `prepareAlone` | 確定の検証でも尋ねる (`m23_red_prepare_alone`) | 書き込みの偏り (読んだ行が変わったのに確定する) |
+| `childFromFloor` | 自分の記録を窓の下限から見る (`m23_red_child_from_floor`) | 到着と床の間の自分の確定を見落とし、T が進む |
+| `childFromArrival` | 同上 (`m23_red_child_from_arrival`、`m23i_red_from_arrival`) | 到着より前の時刻で適用した、pull に乗った intent を見落とす |
+| `historyStopsAtFirst` | 尋ねられたシャードも尋ね続ける (`m23b_red_stop_first`) | 2 つ前の持ち主での書き込みを見落とし、確定する |
+| `historyForgetsSource` | 受け取り終えた記録を残す (`m23b_red_forget`) | 受け取り終えた後の確定の検証が、誰にも尋ねない |
+| `historyFromArrival` | 尋ねられたシャードも窓の下限から見る (`m23b_red_mid_from_arrival`) | 2 回の移動の間の、到着より前の時刻の確定を見落とす |
+| `historyNewestRecord` | 記録を時刻で選ぶ (`m23b_live_red_cycle`) | 範囲が戻った後、2 つのシャードが尋ね合い、終わらない |
+| `enterSkipsRecordCheck` | 入口の確かめ (`m23g_red_no_recheck`、`m23g_red_no_recheck_validate`) | 答えを待つ間に範囲が戻り、古い答えで読むか、確定する |
+| `servePastMove` | 受け持ち始める前の時刻を尋ねる (`m23c_red_child_below`) | 受け取った行 (後の書き込みを持つ) で答える |
+| `historyNoOverlay` | 残した版を重ねる (`m23c_red_no_merge`、`m23c_red_prev_above`) | 取引の書き込みの半分を見る。全表の和が、床より前の自分の確定を落とす |
+| `dropHandedRows` | 渡した行を残す (`m23c_red_no_retain`) | 動いた行がない |
+| `historyForWorker` | 前の持ち主は、範囲表の古い Worker の読みを断る (`m23c_red_no_epoch`) | 前の持ち主が、取引の書き込みの半分を落として答える |
+| `keptLogOnly` | 残した版を別に残す (`m23d_red_log_only`) | 変更ログの切り詰めで、重ねる版を失う |
+| `keptUntilC` | 残した版を床まで残す (`m23d_red_keep_until_c`) | 同上 |
+| `historyAllPeriods` | 受け持った期間の確定だけで戻す (`m23g_red_no_window`) | 後の期間の確定の before-image を答える |
+| `heldOverlaid` | T に持っていた部分は土台だけ (`m23g_red_held_overlaid`) | 土台にある新しい確定より古い版が勝つ |
+| `wideReadIgnoresClaim` | claim の中の行だけを答える (`m23h_red_ignore_claim` の 2 つの run) | 同じ行を 2 度数える |
+| `wideReadNoWait` | 受け取り終えるまで待つ (`m23h_red_no_wait`) | 届いていない行を落とす |
+| `noRetainedFloor` | 不変条件 E が入るまでの床 (上の「断る側に残したもの」の 1) | 決まった順の再生はない。生成器 7 が見つける |
+
+前からあるスイッチ `noRangeFloor` (`test/old-read-of-emptied-group.test.ts`)、`staleWideRead` (`test/ddl-concurrent.test.ts` の BUG-8 と BUG-8b)、`refreshNoBump` (`test/counterexamples.test.ts`、移動のない形)、`noRehome` (`test/rehomed-checks.test.ts`) の再生は、答える経路に合わせて書き直した。
+
+#### 乱択の検査で直した、検査の誤り
+
+この切れの木 (`4c323d8`) で乱択の検査を流して落ちた 3 つは、どれも検査の誤りで、その場で直した。`4c323d8` の木の検査では、データベースの誤りは見つからなかった。その前の作業の木では、placement-differential の seed 2 と 29 が、誤った答え (baton の溜めた書き込みの 2 度の答え) を見つけ、断る側の守り `assertOverlayOwned` を足した (上の「断る側に残したもの」の 2)。この守りの規則は、この節のどの規則にもなく、書き込みの分け直し (問題 49) を待つ。残すか外すかは、持ち主が決める。
+
+- `e90f472`。生成器 10 (move-chains の seed 31) は、実行の終わりに、開いた移動が閉じるのを待つ間も、移動のメッセージを止め続け、止めた要求の送り手を再起動していた。止め直すたびに移動が進まず、120 秒の待ちの間に閉じなかった (子の s11 は、止めた要求のために 12 回再起動された)。古い読みが入って、移動のメッセージの時刻が変わり、この形が現れた。待ちに入ったら、新しいメッセージを止めないようにした。止めてあったメッセージは、今までどおり届ける。
+- `0e281ac`。書き込みの側の範囲の検査 (`SimCluster.checkWrites`) は、再起動で fenced になった古い instance が、書き込みの守りまで進んだ呼び出しも確かめていた。古い instance のメモリは古い範囲表のままで、検査は、いまの instance の記録と比べる。確定の検証が前の持ち主に尋ねるようになり、尋ねを待つ間に再起動した `commitLocal` が、守りまで進んだ (生成器 4 の seed 175 と 190。seed 190 の s4 は epoch 8 のまま、epoch 11 で渡した行を確かめた)。fenced の backend は、どの読み書きも失敗するので、何も書いていない。その確定は `fenced instance` で失敗した。古い instance の呼び出しは確かめないようにした。
+
+#### 乱択の検査がスイッチを見つけるか (seed 1 から 40)
+
+スイッチを 1 つずつ入れて、生成器の seed ごとの試験を、seed 1 から 40 で流し、落ちた試験を数えた。表の `none` から `servePastMove` までの 14 行は `4c323d8` の木、`historyNoOverlay` からの 16 行は `0e281ac` の木で流した。列は、history の生成器 1 と 2 (sim、80)、生成器 3 (old-reads-after-log-truncation、40)、生成器 4 (move-returns、40)、生成器 10 (move-returns と move-chains、80)、生成器 6 と 7 (ddl-concurrent の 7、7b、8 節、160)、placement-differential (80) である。スイッチを入れない木では、どれも落ちなかった (`4c323d8` の木の生成器 10 の seed 31 は、上の検査の誤りで、スイッチによらず落ちたので、どの行からも除いた)。
+
+| スイッチ | gen1+2 | gen3 | gen4 | gen10 | gen6+7 | placement |
+|---|---|---|---|---|---|---|
+| `none` | 0 / 80 | 0 / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `wideReadIgnoresClaim` | 0 / 80 | 0 / 40 | 0 / 40 | 0 / 80 | 0 / 160 | **2** / 80 |
+| `historyStopsAtFirst` | 0 / 80 | 0 / 40 | **1** / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `historyFromArrival` | 0 / 80 | 0 / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `heldOverlaid` | **2** / 80 | 0 / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `childFromArrival` | **4** / 80 | 0 / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `childFromFloor` | **4** / 80 | 0 / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `historyAllPeriods` | **1** / 80 | 0 / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `enterSkipsRecordCheck` | 0 / 80 | 0 / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `wideReadNoWait` | **47** / 80 | 0 / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `claimAtSend` | **57** / 80 | 0 / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `recheckResendsOnly` | 0 / 80 | 0 / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `keepAnswersOnReplan` | **53** / 80 | 0 / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `servePastMove` | **47** / 80 | 0 / 40 | **13** / 40 | **2** / 80 | **1** / 160 | **2** / 80 |
+| `historyNoOverlay` | **13** / 80 | **19** / 40 | **1** / 40 | **1** / 80 | 0 / 160 | 0 / 80 |
+| `keptLogOnly` | 0 / 80 | **5** / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `keptUntilC` | 0 / 80 | **5** / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `dropHandedRows` | **80** / 80 | **32** / 40 | **12** / 40 | **24** / 80 | **20** / 160 | **13** / 80 |
+| `historyForWorker` | **60** / 80 | **10** / 40 | **20** / 40 | **2** / 80 | 0 / 160 | **1** / 80 |
+| `parentAnswersMoved` | **19** / 80 | 0 / 40 | **15** / 40 | **3** / 80 | **35** / 160 | **29** / 80 |
+| `childAlone` | **18** / 80 | 0 / 40 | **5** / 40 | **1** / 80 | 0 / 160 | 0 / 80 |
+| `prepareAlone` | **7** / 80 | 0 / 40 | **3** / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `historyForgetsSource` | **43** / 80 | 0 / 40 | **10** / 40 | **3** / 80 | **1** / 160 | **2** / 80 |
+| `historyNewestRecord` | **止まる** | 0 / 40 | **止まる** | **止まる** | 0 / 160 | 0 / 80 |
+| `noRetainedFloor` | 0 / 80 | 0 / 40 | 0 / 40 | 0 / 80 | **30** / 160 | 0 / 80 |
+| `wideFloorNewest` | 0 / 80 | 0 / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `wideFloorOldest` | 0 / 80 | 0 / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `staleWideRead` | **79** / 80 | **17** / 40 | 0 / 40 | 0 / 80 | **1** / 160 | **23** / 80 |
+| `noRangeFloor` | 0 / 80 | 0 / 40 | 0 / 40 | 0 / 80 | 0 / 160 | 0 / 80 |
+| `rehandFinished` | 0 / 80 | 0 / 40 | 0 / 40 | **40** / 80 | 0 / 160 | 0 / 80 |
+
+- 2 回目の実装の枝で、どの生成器も見つけなかった 7 つのうち、6 つを見つける。`wideReadIgnoresClaim` (placement の 2)、`historyStopsAtFirst` (生成器 4 の 1)、`heldOverlaid` (生成器 1 と 2 の 2)、`childFromArrival` と `childFromFloor` (生成器 1 と 2 の 4)、`rehandFinished` (生成器 10 の 40)。`historyFromArrival` は、どの生成器も見つけず、決まった順の再生 (`m23b_red_mid_from_arrival`) だけが見つける。
+- ほかに、どの生成器も見つけないスイッチは、`enterSkipsRecordCheck`、`recheckResendsOnly`、`noRangeFloor` で、決まった順の再生が見つける。`wideFloorNewest` と `wideFloorOldest` は、形が起きないので、再生もない (上の「断る側に残したもの」の 5)。
+- `historyNewestRecord` を入れると、生成器 1 と 2、4、10 の実行は、落ちた試験を数える前に止まる。尋ねが 2 つのシャードの間を回り続け、試験の worker が、メモリの上限で落ちる (生成器 4 で確かめた。`JavaScript heap out of memory`)。再生は、尋ねを 50 回で切って数える。
+- `noRetainedFloor` は、生成器 7 だけが見つける (seed 1 から 40 の 160 のうち 30)。
+
+#### seed 1 から 200
+
+seed 1 から 200 は、sim の組だけで流した (reference-scans と reference-full は、既定の seed の RPC の列だけ。上の「RPC の順」)。
+
+- `4c323d8` の木で、history (9 つの組、1,800)、placement-differential (400)、old-reads-after-log-truncation (生成器 3、200)、replay (600) が全部通り、ddl-concurrent (生成器 6 と 7 を含む) は 4,400 が全部通った。move-returns と move-chains の 800 のうち 3 つが落ちた (上の、検査の誤りの 3 つ)。
+- `0e281ac` の木で、move-returns (生成器 4、生成器 10、戻る移動、600) と move-chains (生成器 10、200) を流し直し、全部通った。`e90f472` と `0e281ac` が変えたのは、生成器 10 の遅れたメッセージと、書き込みの側の範囲の検査だけである。前者は生成器 10 にしか掛からず、後者は、fenced の instance の報告を落とすだけなので、`4c323d8` の木で通ったほかの試験は、そのまま通る。
+- 全部の試験 (`npx vitest run --maxWorkers=2`、4 つの組、2,774) は、`0e281ac` の木で通った。
+
+#### 断られた数 (seed 1 から 200)
+
+前は `09d990a`、後は `4c323d8` の木である (sim の組)。数は、利用者に返った誤りと、中でやり直した誤りの両方を含む。移動のない組 (history の「real shard code」と悲観の取引の移動のない組、replay の 3 つ) は、前と後で同じ数だった。
+
+| 検査 | | ok | conflict | read too old | not owner | migrating | other error |
+|---|---|---|---|---|---|---|---|
+| history の生成器 1 | COMMIT | 26,380 → 29,923 | 4,194 → 5,973 | 336 → 0 | 0 | 71 → 0 | 0 |
+| history の生成器 1 | 取引の文 | 108,632 → 117,485 | 95 → 98 | 3,002 → 6 | 0 | 1,921 → 0 | 1 → 0 |
+| history の生成器 1 | 接続の文 | 100 | 0 | 0 | 0 | 0 | 0 |
+| history の生成器 2 | COMMIT | 22,142 → 26,033 | 6,585 → 9,960 | 552 → 0 | 0 | 114 → 0 | 0 |
+| history の生成器 2 | 取引の文 | 106,456 → 117,675 | 144 → 192 | 3,633 → 4 | 2 → 11 | 3,025 → 0 | 3 → 0 |
+| history の生成器 2 | 接続の文 | 300 | 0 | 0 | 0 | 0 | 0 |
+| history (シャードを足す) | COMMIT | 55,159 → 55,321 | 16,245 → 16,584 | 225 → 0 | 0 | 0 | 0 |
+| history (シャードを足す) | 取引の文 | 269,250 → 269,942 | 60 → 80 | 311 → 15 | 0 | 0 | 0 |
+| history (分割と再起動) | COMMIT | 55,013 → 55,094 | 16,405 → 16,712 | 195 → 0 | 0 | 0 | 0 |
+| history (分割と再起動) | 取引の文 | 269,012 → 269,521 | 56 → 69 | 250 → 33 | 0 | 0 | 81 → 92 |
+| history (移動の再起動) | COMMIT | 47,606 → 47,638 | 133 → 136 | 18 → 0 | 0 | 0 | 0 → 1 |
+| history (移動の再起動) | 取引の文 | 179,084 → 179,491 | 1 → 0 | 12 → 0 | 0 | 0 | 230 → 225 |
+| history (移動の再起動) | 接続の文 | 200 | 0 | 0 | 0 | 0 | 0 |
+| history (悲観、分割と再起動) | COMMIT | 22,638 → 22,883 | 3,580 → 3,680 | 280 → 0 | 0 | 0 | 0 |
+| history (悲観、分割と再起動) | 取引の文 | 103,157 → 103,516 | 626 → 603 | 2 → 1 | 0 | 0 | 2,874 → 2,833 |
+| move-returns の生成器 4 | COMMIT | 20,523 → 21,365 | 2,092 → 2,331 | 159 → 0 | 0 | 0 | 0 → 8 |
+| move-returns の生成器 4 | 取引の文 | 87,072 → 89,254 | 2 → 14 | 1,090 → 0 | 0 | 0 | 134 → 282 |
+| move-returns の生成器 4 | 接続の文 | 200 | 0 | 0 | 0 | 0 | 0 |
+| move-returns の生成器 10 | COMMIT | 46,911 → 46,954 | 77 → 117 | 17 → 0 | 0 | 0 | 0 |
+| move-returns の生成器 10 | 取引の文 | 177,192 → 177,096 | 4 → 3 | 64 → 0 | 0 | 0 | 927 → 926 |
+| move-returns の生成器 10 | 接続の文 | 200 | 0 | 0 | 0 | 0 | 0 |
+| move-returns (戻る移動) | COMMIT | 47,623 → 47,694 | 97 → 93 | 20 → 0 | 0 | 0 | 0 |
+| move-returns (戻る移動) | 取引の文 | 179,348 → 179,308 | 0 | 36 → 0 | 0 | 0 | 224 → 213 |
+| move-returns (戻る移動) | 接続の文 | 200 | 0 | 0 | 0 | 0 | 0 |
+| move-chains の生成器 10 | COMMIT | 46,927 → 47,012 | 110 → 128 | 16 → 0 | 0 | 0 | 0 |
+| move-chains の生成器 10 | 取引の文 | 177,383 → 177,667 | 3 | 43 → 0 | 0 | 0 | 901 → 857 |
+| move-chains の生成器 10 | 接続の文 | 200 → 199 | 0 | 0 | 0 | 0 | 0 → 1 |
+| old-reads-after-log-truncation (生成器 3) | COMMIT | 999 → 1,193 | 0 | 0 | 0 | 0 | 0 |
+| old-reads-after-log-truncation (生成器 3) | 取引の文 | 1,498 | 0 | 0 | 0 | 0 | 0 |
+| old-reads-after-log-truncation (生成器 3) | 接続の COMMIT | 0 → 194 | 0 | 0 | 0 | 0 | 0 |
+| old-reads-after-log-truncation (生成器 3) | 接続の文 | 1,401 → 1,878 | 0 | 200 → 6 | 0 | 0 | 0 |
+| placement-differential の生成器 8 (行ロック) | COMMIT | 814 | 104 → 107 | 3 → 0 | 0 | 0 | 0 |
+| placement-differential の生成器 8 (行ロック) | 接続の COMMIT | 214 | 104 → 107 | 3 → 0 | 0 | 0 | 0 |
+| placement-differential の生成器 8 (行ロック) | 接続の文 | 4,718 → 4,700 | 38 → 76 | 20 → 0 | 0 | 0 | 0 |
+| placement-differential | COMMIT | 5,379 → 5,375 | 3,190 → 3,221 | 26 → 0 | 0 | 0 | 0 |
+| placement-differential | 取引の文 | 1,793 → 1,865 | 25 | 73 → 0 | 0 | 0 | 29 → 30 |
+| placement-differential | 接続の COMMIT | 202 → 206 | 301 → 319 | 22 → 0 | 0 | 0 | 0 |
+| placement-differential | 接続の文 | 16,999 → 17,139 | 11 → 21 | 150 → 0 | 0 | 0 | 480 |
+
+Worker の送り直し (rerouted)、送る前の計画し直し (replanned)、読んだ範囲の分け直し (rehomed) の数:
+
+- history の生成器 1: rerouted 5,471 → 5,452、replanned 0 → 397、rehomed 2,008 → 3,457
+- history の生成器 2: rerouted 6,458 → 6,340、replanned 281 → 1,949、rehomed 3,790 → 7,957
+- history (シャードを足す): rerouted 269 → 248、replanned 0 → 10、rehomed 179 → 174
+- history (分割と再起動): rerouted 253 → 247、replanned 0 → 8、rehomed 166
+- history (移動の再起動): rerouted 5、replanned 0、rehomed 4
+- history (悲観、分割と再起動): rerouted 117 → 122、replanned 0、rehomed 33 → 22
+- move-returns の生成器 4: rerouted 1,224、replanned 0 → 34、rehomed 1,001 → 897
+- move-returns の生成器 10: rerouted 59 → 67、replanned 0、rehomed 19 → 25
+- move-returns (戻る移動): rerouted 14 → 13、replanned 0、rehomed 10 → 11
+- move-chains の生成器 10: rerouted 63 → 59、replanned 0、rehomed 6 → 10
+- old-reads-after-log-truncation (生成器 3): rerouted 358、replanned 0、rehomed 200
+- placement-differential の生成器 8 (行ロック): rerouted 0、replanned 0、rehomed 8 → 5
+- placement-differential: rerouted 91、replanned 0、rehomed 393 → 370
+
+計画し直しと分け直しが増えたのは、前は断られて終わった文と確定が、後は前の持ち主に尋ね、受け取りを待つ分だけ長く生き、その間に範囲表が取り替わるからである (不変条件 A の規則が働いた数)。
+
+COMMIT の `read too old` と `migrating` は、どの組でも 0 になった。取引の文の `migrating` も 0 になり、`read too old` は、生成器 1 で 3,002 から 6、生成器 2 で 3,633 から 4 になった。残る `read too old` は、文面 (`moved at`) が、移動によらない断り (変更ログを残す時間より古い T、realtime の読みの時計の追い越し、fresh を付けた要求) と同じで、移動のない組にもある (clock skew の組の 11)。どれに当たるかを 1 つずつは確かめていない。old-reads-after-log-truncation (生成器 3) の接続の文の `read too old` も、200 から 6 になり、残る 6 は確かめていない。
+
+増えた種類は、次のとおりである。seed 1 から 30 で、誤りの文面を数えて確かめた (`test/setup.ts` の REFUSALS の口に、文面を数える行を、作業の写しにだけ足した)。
+
+- **COMMIT の conflict** (生成器 1 で 4,194 から 5,973、生成器 2 で 6,585 から 9,960、ほかの組も少し)。前は、移動の前の時刻の読みが `read too old` か `migrating` で断られ、取引は確定まで進まなかった。後は、その取引が確定まで進み、読んだ行が別の接続に書かれていれば、移動のないときと同じ検証の競合になる。増えた分は、検証の競合 (`span changed after T` が seed 1 から 30 の生成器 1 で 528 から 731、生成器 2 で 814 から 1,203) と、前の持ち主への尋ねが見つけた書き込み (`history: users changed on shard`、0 から 23 と 0 から 41) である。COMMIT の ok も、生成器 1 で 3,543、生成器 2 で 3,891 増えた。
+- **placement-differential の COMMIT** (ok が 5,379 から 5,375、conflict が 3,190 から 3,221、read too old が 26 から 0)。ok の減った seed のうち 5 つ (6、38、60、99、105) で文面を数えると、前は、取引の文が 10 回 `read too old` で断られ (その文は読んだ範囲を残さず、取引は続いて確定した、と読める。取引ごとには追っていない)、後は、その文が T のまま答え、確定の検証が、読んだ範囲の T の後の書き込みで競合になった (`span changed after T` が 3、`write after T` が 1、前の持ち主の `history: b changed` が 1 増え、ok が 5 減った)。読んだ行が T の後に書かれているので、確定を断るのが正しい。検証の細かさは、移動がないときと同じである (自分の記録は直近 write の索引を範囲の鍵で、前の持ち主は変更ログを範囲で引く。`changedSince`、`changedIn`)。
+- **取引の文と接続の文の conflict** (生成器 2 で 144 から 192、生成器 4 で 2 から 14、placement-differential の接続の文で 11 から 21、生成器 8 で 38 から 76)。どれも、書いた行が分割で動いたという競合である (sql-language.md の「取引」の (1))。Worker の守り (`is now on`) は、前より長く生きる取引に当たって増え、シャードの新しい守り (`assertOverlayOwned`、`is no longer on`) は、Hrana の baton の取引の、動いた行を overlay に持つ文に当たる (seed 1 から 30 で、placement-differential の 2、生成器 8 の 5、生成器 1 の 1)。その文は、前は `read too old` で断られたか、答えていた (生成器 8 の接続の文の 38 の増えのうち、20 は前の `read too old`、18 は前に答えた文。守りは、文がその行を読まなくても断る。上の「断る側に残したもの」の 2)。
+- **取引の文の not owner** (生成器 2 で 2 から 11)。1 つの文が、範囲の移動で 4 回続けて断られると失敗する (Worker の `REROUTES`。`test/open/whole-table-read-refused-by-four-moves.test.ts`、上の「次の切れに残したもの」)。文が、前の持ち主に尋ね、受け取りを待つ分だけ長く生き、その間に始まる移動に断られる回数が増えた。seed 56 で落ちた文は、4 回とも別の移動に断られた (断ったシャードが名指した持ち主は s4、s5、s6、s7 で、同じ移動に断られ続けたのではない)。この切れの外の欠陥で、規則 4 に反する。
+- **other error** (生成器 4 の取引の文で 134 から 282、COMMIT で 0 から 8、分割と再起動の組で 81 から 92、移動の再起動の組の COMMIT で 0 から 1)。生成器 4 と分割と再起動の組で文面を数えると、どれも `fenced instance` (要求の途中でシャードが再起動した) だった。生成器 4 は、前の持ち主への尋ねを 300 ms 遅らせ、シャードを再起動するので、尋ねを待つ文と確定が、再起動に当たりやすい。尋ねられたシャードが再起動したときは、文が `a former owner could not answer the rows before a move: fenced instance` で失敗する (seed 1 から 30 で 2)。移動のないときの再起動と同じ誤りで、Worker はやり直さない。
+- move-chains の接続の文の other error (0 から 1) は、上の生成器 10 の seed 31 の最後の読みである (`e90f472` で直した)。
+
+ddl-concurrent の組 (前は `09d990a`、後は `4c323d8`)。移動のない節 (1 から 3) は、前と後で同じ数だった。
+
+| 節 | | ok | conflict | read too old | not owner | migrating | stale schema | other error |
+|---|---|---|---|---|---|---|---|---|
+| 4. DDL racing with shard splits (400) | COMMIT | 100,601 → 100,824 | 48,758 → 49,124 | 409 → 0 | 0 | 0 | 44 → 47 | 0 |
+| 4. DDL racing with shard splits (400) | 取引の文 | 561,984 → 562,211 | 4,159 → 4,109 | 953 → 251 | 0 | 0 | 862 → 859 | 1,877 → 2,020 |
+| 4. DDL racing with shard splits (400) | 接続の文 | 41,387 → 41,457 | 4 → 1 | 0 | 0 | 0 | 0 | 7,935 → 7,914 |
+| 6. Schema changes whose driver stops mid-transition, that overlap, or  (800) | COMMIT | 180,483 → 180,179 | 88,031 → 86,909 | 105 → 0 | 0 | 0 | 483 → 479 | 56 |
+| 6. Schema changes whose driver stops mid-transition, that overlap, or  (800) | 取引の文 | 987,986 → 981,371 | 15,273 → 15,305 | 223 → 85 | 0 | 0 | 3,515 → 3,530 | 2,417 → 2,408 |
+| 6. Schema changes whose driver stops mid-transition, that overlap, or  (800) | 接続の文 | 83,935 → 83,995 | 9 → 7 | 0 | 0 | 0 | 0 | 15,567 → 15,633 |
+| 7. A read whose T was picked before a move, answered after the move an (200) | 接続の文 | 1,188 → 1,099 | 0 | 18 → 107 | 0 | 0 | 9 | 0 |
+| 7b. A read whose T was picked before a move, answered after the move a (400) | 接続の文 | 2,623 → 2,477 | 0 | 42 → 188 | 0 | 0 | 52 | 52 |
+| 8. A table rebuilt in a transaction while the range its copy read spli (200) | COMMIT | 400 → 410 | 195 → 196 | 5 → 0 | 0 | 0 | 0 | 0 |
+| 8. A table rebuilt in a transaction while the range its copy read spli (200) | 接続の COMMIT | 0 → 3 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 8. A table rebuilt in a transaction while the range its copy read spli (200) | 接続の文 | 1,120 → 1,128 | 195 → 197 | 5 → 0 | 0 | 0 | 0 | 200 → 196 |
+
+- 4 節 (分割と DDL) の取引の文の other error (1,877 から 2,020)。seed 1 から 20 で文面を数えると、増えたのは、大域の UNIQUE の違反 (`UNIQUE constraint failed: acct.v`、163 から 210) である。前は `read too old` で断られた文が、後は実行まで進み、作業の書く重なった値に当たった。利用者の SQL の誤りで、移動による失敗ではない。
+- 6 節 (止まる DDL) は、数がわずかに減った (COMMIT の試み 269,158 から 267,623、取引の文の ok が 0.7% 減)。worker は決まった数の操作を流し、競合のやり直しの数と、乱数の列の使い方が、実行の順で変わる。1 つずつは確かめていない。
+- 7 節と 7b 節 (生成器 7) の接続の文の `read too old` (18 から 107、42 から 188。ok は同じだけ減った)。前に答えた読みが、後は断られる。上の「断る側に残したもの」の 1 の、不変条件 E が入るまでの床である。seed 1 から 40 の 120 の実行を 1 つずつ比べると、42 の実行が、前の「T を進めて答えた」から、後の「`read too old` で断られた」に変わり、逆はない。42 のどれも pinned ではなく (読み手は T を進められる)、35 は T の後に移動があり、7 は移動がない (T の前の移動の、渡した行か残した版が残っている)。2 つを調べると、断ったのは、渡した行を持つ前の持ち主の `historyRead` (seed 5。`assertReadable`) と、残した版を持ついまの持ち主の、自分の行を戻す読み (seed 20。`deltaAfter`) で、どちらも表の床 (DDL を適用したときの時計) だった。前は、同じ要求が範囲の床で断られ、その後に Worker が T を取り直して答えた。後は、Worker が T を取り直さず、断りを返す。生成器 7 は、pinned でない実行の断りを、もとから許すので、落ちない (`awaitsE` は pinned の実行だけを数える)。sql-language.md の「取引」の (4) である。
+- 8 節 (表の作り直し) は、COMMIT の `read too old` が 0 になった。接続の文の other error は、作り直しの取引が失敗した後の `ROLLBACK` への `cannot rollback - no transaction is active` で、前はどの seed にも 1 つあった。後は、seed 51、57、161、163 で作り直しが失敗せず (接続の COMMIT の ok が 0 から 3)、196 になった。ほかの seed の失敗は、seed 1 から 40 では、35 が写した行が動いたという競合 (問題 57。`test/open/rebuild-across-split.test.ts`)、5 が検証の競合 (`span changed after T`) で、前と後の文面が同じである。
+
+#### RPC の順
+
+`RPC_TRACE` を付けて、history、placement-differential、move-returns、move-chains、old-reads-after-log-truncation、replay と ddl-concurrent の既定の seed を、3 つの組で流し、試験ごとの RPC の列を、`09d990a` の列と比べた (`4c323d8` の木)。
+`e90f472` の後は、生成器 10 の試験の列が、もう一度変わる (実行の終わりに、移動のメッセージを止めなくなった)。
+
+| 組 | 比べた列 | 同じ | 違う | 違う列のうち、前の持ち主への尋ね (`history`、`historyRead`) を含むもの |
+|---|---|---|---|---|
+| sim | 504 | 342 | 162 | 151 |
+| reference-scans | 129 | 75 | 54 | 45 |
+| reference-full | 129 | 76 | 53 | 53 |
+
+違う列は、最初に違う RPC の種類で分け、尋ねを含まない列は、最初の違いの前後の数行を読んだ。尋ねを含む列は、種類で分けただけで、1 つずつは読んでいない。
+
+- 尋ねを含む列の多くは、最初の違いが、前は Worker の refresh か文で、後は、いまの持ち主から前の持ち主への `historyRead` か `history` である (sim の 151 のうち 134。refresh から `historyRead` が 120、文から `historyRead` が 7、`now` から `historyRead` が 3、`abort` か `prepare` から `history` が 4。scans と full も同じ形)。残りは、尋ねより前に、断られなくなった文と確定の順が変わる列である。前は、新しい持ち主が、移動の前の時刻の読みと確かめを `read too old` で断り、Worker が T を進めようとした。後は、新しい持ち主が前の持ち主に尋ねて、T のまま答える。reference-full では、最初の違いが `now` から文に変わる列が 10 ある。前は、断られた取引のやり直しが時計を取り、後は、取引が続いて次の文が送られる、と読める (その後に尋ねが来る)。
+- 尋ねを含まない列は、sim の 11 と scans の 9 である。どれも、前は断られて送り直した文か確定が、後は 1 回で通る形である。
+  - 前は refresh を送り、後は文か確定をそのまま送る (sim の 3、scans の 4。history のシャードを足す組と、分割と再起動の組、悲観の取引の組)。前は、範囲の床で読みか確定が断られ、Worker が T を進めた。後は、グループの到着の m を閾値にして、自分の記録で通る (尋ねるものがない)。
+  - 悲観の取引の確定 (sim の 3)。前は、子の prepare が断られて abort と unlock が続き、後は prepare が通って、anchor が refresh を送るか、確定が進む。
+  - 生成器 7 の読み手の文 (sim の 4)。前は、古いシャードへの文が断られて送り直し、後は、いまの持ち主にだけ送る。
+  - 生成器 8 の行ロックの取引の文 (scans の 5)。前は、同じ文を同じシャードへ 2 度送り (1 度目が断られた)、後は 1 度で答える。
+  - ddl-concurrent の 4 節の 1 つ (sim の 1)。前は、断られた prepare の abort が先に来て、後は、その prepare が通り、abort の順が変わる。
+
+どの組でも、流した試験は全部通った (sim 505、scans 132、full 132)。
+
+#### 動いた再現と、残る再現
+
+- `test/open/transaction-across-split.test.ts` の 1 つ目と 2 つ目は通り、`test/transaction-across-split.test.ts` へ移した。3 つ目 (分割の前に動く行を書いた取引が、分割の後に自分の書き込みを見る) は、溜めた書き込みの分け直しが要り、`test/open/transaction-own-write-moved-before-split.test.ts` に残した。
+- `test/open/locking-transaction-commit-after-split.test.ts` は通り、`test/` へ移した。行ロックを取るのが分割の後なので、確定の検証の窓は到着より後から始まり、行ロックを運ぶ規則 (F) は要らない。行ロックを取った後に範囲が動く形は、F が要り、generator 8 (`test/lock-across-split.ts`) が数えて伏せている。
+- 残るもの。`test/open/rebuild-across-split.test.ts` (問題 57。写した行、つまり新しい表への書き込みが動くので、DROP の前の確定が、書いた行が動いたという競合で断られる。書き込みの分け直しが要る)。`test/open/baton-own-write-across-split.test.ts` (問題 49。同じく、書き込みの分け直し)。`test/open/whole-table-read-refused-by-four-moves.test.ts` (Worker の `REROUTES` の上限。この切れの外)。
+
+#### モデルに尋ねたいこと
+
+1. 不変条件 E が入るまでの床。渡した行か残した版を持つシャードだけが、表の形を変える commit を適用したときに、その表の床を自分の時計に置き、ほかのシャードは、変更ログの確定の時刻の最大に置く (案 B)。M23j は、床を全部のシャードで適用した時刻に置く形 (`m23j_always_rename`) と、変更ログの最大に置く形 (`m23j_exact_*`) を、別々に確かめた。2 つを、残したイメージの有無で混ぜた形で、`m23jSafe` が破れないかは、確かめていない (コードを読んだ議論は、上の「断る側に残したもの」の 1)。もう 1 つ、床を、イメージで答える読みにだけ置き、同じシャードの自分の行を戻す読みには、変更ログの最大の床を使う形で、`m23jSafe` が保たれるか。保たれるなら、生成器 7 の 42 の実行 (上の「断られた数」) は、前のとおり答える。
+2. 溜めた書き込みの overlay の断り (上の 2)。モデルにない、断る側の守りである。書き込みの分け直し (問題 49、57) をモデルにするときに、この守りを外す条件を一緒に決める。
+3. 受け取りを待つ全表の読みと、前の持ち主への尋ね。実装は、受け取りを、子が進める移動の手続きに合流して待つ。待つ間に子が再起動するか、尋ねている間に前の持ち主が再起動すると、要求は、移動の誤りではなく、再起動の誤りで失敗する (Worker は、それをやり直さない。sql-language.md の「取引」の (6))。分割がなければ起きない失敗で、規則 4 に照らすと、やり直せる誤りにするか、尋ね直すかを決める要がある。M23h は、移動の手に公平性を置いて、待ちが終わることだけを確かめ、どのモデルも再起動を尋ねの途中に置いていない。
+4. 表の床で断られた、T を進められる読み。前は範囲の床で断られた要求の後に、Worker が T を取り直して答えた。後は、同じ読みが表の床で断られ、Worker は T を取り直さない (生成器 7 の seed 5 と 20)。Worker が、どの断りの後に T を取り直してよいかを、M23j か M23f の Worker の手に足す要があるか。
+
 
 ### 確かめていないこと (2026-11-17)
 
