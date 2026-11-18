@@ -1,8 +1,14 @@
 // 列の解決の検査の部品 (docs/design-unique-keys.md の段 0 の (b)、未解決の問題 31)。
 //
 // DDL の解釈 (src/sql/ddl.ts の parseDdl) が表の制約と CREATE INDEX から読む列の名前と照合順序を、同じ DDL を使い捨ての SQLite
-// (node:sqlite) で実行して PRAGMA で読んだ答えと比べる。設計 (「未解決の問題 31: 列の名前の解決」) は、段 1 で、名前と照合順序を
-// PRAGMA から読むように変える。そのときは、構文木の読みと PRAGMA の答えを突き合わせる検査として、これが残る。
+// (node:sqlite) で実行して PRAGMA で読んだ答えと比べる。
+//
+// 読み方は 2 つある (Reading)。
+// - pragma: 段 1 の読み。parseDdl に、今の表定義を再生した SQLite (scratch) を渡し、parseDdl が文をそこで実行して PRAGMA から読む
+//   (src/sql/resolve.ts)。表定義を記録する Meta の読みである。scratch には、比べる側と同じ node:sqlite を、シミュレータの Meta と同じ
+//   Backend (test/sim.ts の SqliteBackend) で包んで渡す。parseDdl の実行は巻き戻すので、比べる側の SQLite の中身は変わらない。
+// - tree: 構文木の読み (scratch を渡さない)。Worker の確かめ (Db.assertReplays) と試験が使う。名前を書いてある綴りのまま取るので、
+//   生成の指定 (caseVariants など) の形で PRAGMA と食い違う。PRAGMA の読みと突き合わせる検査として残す。
 //
 // DDL は seed から作る。列の定義の綴り (大文字と小文字、引用の仕方)、表の制約と CREATE INDEX での列の書き方、列と制約の COLLATE、
 // 主キーの書き方、WITHOUT ROWID、部分 index を変える。列を定義と違う大文字と小文字で書く形 (caseVariants) は、問題 31 の形である。
@@ -17,8 +23,12 @@
 // ON CONFLICT) は、この区別がなかったときの検査の誤りである。
 import { DatabaseSync } from "node:sqlite";
 import { parseDdl, type ParsedDdl, type SchemaView } from "../src/sql/ddl";
+import type { DdlScratch } from "../src/sql/resolve";
 import type { TableDef } from "../src/types";
-import { prng } from "./sim";
+import { prng, SqliteBackend } from "./sim";
+
+/** DDL の解釈の読み方。pragma は段 1 の PRAGMA の読み (Meta が記録する読み)、tree は構文木の読み。 */
+export type Reading = "pragma" | "tree";
 
 /** D∞ が、表定義の形で断る DDL。id は報告と、最後の数え上げに使う。 */
 export interface Refusal {
@@ -190,9 +200,9 @@ export interface ColumnsRun {
 
 type Outcome = { ok: true; value: ParsedDdl } | { ok: false; message: string; crash: boolean };
 
-function dinf(sql: string, schema: SchemaView): Outcome {
+function dinf(sql: string, schema: SchemaView, scratch?: DdlScratch): Outcome {
   try {
-    return { ok: true, value: parseDdl(sql, schema) };
+    return { ok: true, value: parseDdl(sql, schema, scratch) };
   } catch (e) {
     return { ok: false, message: (e as Error).message, crash: (e as Error).name !== "SqlError" };
   }
@@ -220,13 +230,61 @@ function classify(sql: string, g: Generated, d: Outcome, s: string | null, out: 
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
+/**
+ * 2 つの読みを比べるための、解釈の結果の形。UNIQUE は、重複を 1 つにした集まりで比べる (dinfShape)。PRAGMA の読みは、SQLite が
+ * 1 つの index にまとめる UNIQUE (同じ列と照合順序の UNIQUE、主キーと同じ UNIQUE) を 1 つにし、構文木の読みは、書いた数だけ作る。
+ * だから、シャードをまたぐ UNIQUE の index の表 (`__gidx_*`) の数は比べない。
+ */
+function outcomeShape(o: Outcome): unknown {
+  if (!o.ok) return { refused: o.message, crash: o.crash };
+  const p = o.value;
+  const def = p.defs[0];
+  const own = (xs: string[] | undefined) => (xs ?? []).filter((x) => !x.startsWith("__gidx_"));
+  return {
+    mode: p.mode, noop: p.noop ?? false, first: p.sql[0], indexes: p.indexes ?? {},
+    changes: p.changes && { read: own(p.changes.read), write: own(p.changes.write), views: p.changes.views },
+    def: def && { ...dinfShape(def), implicitRowid: def.implicitRowid, skAffinity: def.skAffinity, affinity: def.affinity, collation: def.collation, collated: def.collated, defaults: def.defaults, partialUnique: def.partialUnique ?? false },
+  };
+}
+
+/**
+ * 構文木の読みと PRAGMA の読みを、同じ seed の DDL で比べる。違いの説明を返す。SQLite が断る DDL は比べない (どちらの読みでも記録されない)。
+ * 生成の指定のない DDL (名前を定義と同じ綴りで書く) では、2 つの読みは、断る形も記録する表定義も同じでなければならない。段 1 は、
+ * 名前を PRAGMA から読むようにしただけで、受け付ける形を変えない (受け付ける形を増やすのは段 2)。
+ */
+export function compareReadings(seed: number, o: GenOptions = {}): string[] {
+  const g = generate(seed, o);
+  const lite = new DatabaseSync(":memory:");
+  const scratch = new SqliteBackend(lite);
+  const schemas: Record<Reading, SchemaView> = { tree: { tables: {}, views: {}, indexes: {} }, pragma: { tables: {}, views: {}, indexes: {} } };
+  const problems: string[] = [];
+  for (const sql of [g.table, ...g.index]) {
+    const tree = dinf(sql, schemas.tree);
+    const pragma = dinf(sql, schemas.pragma, scratch);
+    if (sqlite(lite, sql) !== null) continue;
+    if (!same(outcomeShape(tree), outcomeShape(pragma))) {
+      problems.push(`${sql}\n  tree:   ${JSON.stringify(outcomeShape(tree))}\n  pragma: ${JSON.stringify(outcomeShape(pragma))}`);
+      break;
+    }
+    for (const [k, x] of [["tree", tree], ["pragma", pragma]] as const) {
+      if (!x.ok) continue;
+      for (const d of x.value.defs) schemas[k].tables[d.name] = d;
+      Object.assign(schemas[k].indexes, x.value.indexes ?? {});
+    }
+    // 表を作れなかったら、その表の index は比べない。
+    if (!tree.ok && sql === g.table) break;
+  }
+  return problems;
+}
+
 /** seed の DDL を、D∞ の DDL の解釈と SQLite に流して比べる。 */
-export function checkColumns(seed: number, o: GenOptions = {}): ColumnsRun & { generated: Generated } {
+export function checkColumns(seed: number, o: GenOptions = {}, reading: Reading = "pragma"): ColumnsRun & { generated: Generated } {
   const g = generate(seed, o);
   const out: ColumnsRun = { problems: [], refused: {}, compared: 0 };
   const lite = new DatabaseSync(":memory:");
+  const scratch = reading === "pragma" ? new SqliteBackend(lite) : undefined;
   const schema: SchemaView = { tables: {}, views: {}, indexes: {} };
-  const t = dinf(g.table, schema);
+  const t = dinf(g.table, schema, scratch);
   if (!classify(g.table, g, t, sqlite(lite, g.table), out)) return { ...out, generated: g };
   out.compared++;
   for (const def of t.value.defs) schema.tables[def.name] = def;
@@ -238,7 +296,7 @@ export function checkColumns(seed: number, o: GenOptions = {}): ColumnsRun & { g
     if (!same(got[k], want[k])) out.problems.push(`${g.table}\n  ${k}: sqlite ${JSON.stringify(want[k])}, D∞ ${JSON.stringify(got[k])}`);
   }
   for (const sql of g.index) {
-    const x = dinf(sql, schema);
+    const x = dinf(sql, schema, scratch);
     if (!classify(sql, g, x, sqlite(lite, sql), out)) continue;
     out.compared++;
     const name = /INDEX (\w+)/.exec(sql)![1]!;

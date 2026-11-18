@@ -2,6 +2,7 @@ import type { Affinity, GlobalIndexDef, TableDef } from "../types";
 import { SqlError } from "../types";
 import { captureDdl, dropCaptureDdl, q } from "../shard/rows";
 import { affinityOf, ident, parseStatements, text, walk, type Node } from "./cst";
+import { indexParts, keySignature, resolveConstraints, resolveIndex, trialRead, type DdlScratch } from "./resolve";
 
 export interface IndexInfo {
   table: string;
@@ -137,12 +138,10 @@ const rowIndexSql = (ix: Pick<GlobalIndexDef, "name" | "columns">, table: string
 
 const isFk = (c: Node) => c.type === "references_specification" || c.type === "constraint_foreign_key";
 const inner = (item: Node) => (item.type === "constraint" ? item.constraint : item);
-/** 表の UNIQUE の列。パーサは、ここでは列の名前だけを読む (parser.ts の constraint)。 */
-const specCols = (c: Node): string[] => c.columns.expr.items.map((i: Node) => ident(i));
 
 /**
- * 表の制約の PRIMARY KEY の 1 列。SQLite の文法では `式 [COLLATE 名前] [ASC | DESC]` で、式は列の名前でなければならない
- * (括弧で包んでも、文字列の literal で書いてもよい)。列の名前と、書いてある照合順序を返す。
+ * 表の制約の PRIMARY KEY と UNIQUE の 1 列。SQLite の文法では `式 [COLLATE 名前] [ASC | DESC]` で、式は列の名前でなければならない
+ * (括弧で包んでも、文字列の literal で書いてもよい)。列の名前 (書いてある綴り) と、書いてある照合順序を返す。
  * 節の形を確かめずに名前を取り出すと、`PRIMARY KEY (a COLLATE NOCASE)` で名前が undefined になり、TypeError で落ちていた。
  */
 function keyColumn(spec: Node): { name: string; collations: string[] } {
@@ -192,7 +191,139 @@ export function assertNoConstraintConflictAction(stmt: Node): void {
   }
 }
 
-function createTable(source: string, stmt: Node, schema: SchemaView): ParsedDdl {
+/** 列の定義 1 つの、名前に関わらない読み (構文木から)。 */
+interface ColumnItem {
+  /** 書いてある綴り。PRAGMA の読みでは、名前は PRAGMA table_xinfo の同じ位置の列から取る。 */
+  name: string;
+  type: string | null;
+  /** 列の定義の COLLATE (大文字)。 */
+  collation?: string;
+  /** DEFAULT の数。 */
+  defaults: number;
+}
+
+/** 表の UNIQUE 1 つ (列の定義の UNIQUE か、表の制約の UNIQUE)。column は、列の定義の UNIQUE の列の位置で、表の制約では null。 */
+interface UniqueItem {
+  node: Node;
+  column: number | null;
+}
+
+/** 表の主キーと UNIQUE の、名前に関わる読み。scratch があれば PRAGMA から (pragmaConstraints)、なければ構文木から (treeConstraints) 読む。 */
+interface Constraints {
+  /** 列の名前 (定義の順)。 */
+  columns: string[];
+  /** 主キーの列。主キーのない表は空。 */
+  pk: string[];
+  /**
+   * 主キーの列ごとの照合順序 (大文字)。BINARY 以外は断る。列の定義の照合順序が BINARY 以外ならそれ、でなければ主キーの比べ方の
+   * 照合順序である。列の定義の照合順序は、主キーの index が BINARY で比べても (`PRIMARY KEY (a COLLATE BINARY)`)、その列の `=` の
+   * 比べ方を変える。`WHERE a = ?` は、主キーで 1 行を名指す文として送れない。
+   */
+  pkCollations: string[];
+  rowidAlias: string | null;
+  /**
+   * 表の UNIQUE の、構文木の順の読み。列と、列ごとの照合順序 (大文字。シャードをまたぐ UNIQUE の BINARY 以外を断るのに使う)。merged は、
+   * SQLite がほかの index と 1 つにまとめる UNIQUE の行き先 (主キーの index なら "pk"、前の UNIQUE ならその番号) で、まとめないものは
+   * null である。
+   */
+  uniques: { columns: string[]; collations: string[]; merged: "pk" | number | null }[];
+}
+
+/**
+ * 構文木の読み。制約に書いてある綴りのまま、列の名前として取る。scratch を渡さない呼び出し (Worker の確かめ Db.assertReplays と、
+ * 試験) が使う。記録する表定義は Meta が PRAGMA の読みで作るので、こちらは記録しない。列を定義と違う大文字と小文字で書いた制約では、
+ * PRAGMA の読みと食い違う (未解決の問題 31 の形。列の解決の検査 test/unique-columns.ts の caseVariants が見つける)。
+ */
+function treeConstraints(items: Node[], cols: ColumnItem[], uniques: UniqueItem[], withoutRowid: boolean): Constraints {
+  let pk: string[] = [];
+  /** 表の制約の PRIMARY KEY に書いてある照合順序 (`PRIMARY KEY (a COLLATE NOCASE)`)。列ごと。 */
+  const keyCollations: Record<string, string[]> = {};
+  let at = 0;
+  for (const item of items) {
+    if (item.type === "column_definition") {
+      const col = cols[at++]!;
+      for (const raw of item.constraints ?? []) if (inner(raw).type === "constraint_primary_key") pk = [col.name];
+      continue;
+    }
+    const c = inner(item);
+    if (c.type !== "constraint_primary_key") continue;
+    const keys: { name: string; collations: string[] }[] = c.columns.expr.items.map(keyColumn);
+    pk = keys.map((k) => k.name);
+    for (const k of keys) keyCollations[k.name] = [...(keyCollations[k.name] ?? []), ...k.collations];
+  }
+  const byName = new Map(cols.map((c) => [c.name, c]));
+  const collationOf = (c: string) => byName.get(c)?.collation;
+  const single = pk.length === 1 ? pk[0]! : null;
+  return {
+    columns: cols.map((c) => c.name),
+    pk,
+    pkCollations: pk.map((c) => [collationOf(c), ...(keyCollations[c] ?? [])].find((n) => n !== undefined && n !== "BINARY") ?? "BINARY"),
+    rowidAlias: !withoutRowid && single && /^INTEGER$/i.test((byName.get(single)?.type ?? "").trim()) ? single : null,
+    uniques: uniques.map((u) => {
+      const names = u.column === null ? inner(u.node).columns.expr.items.map((s: Node) => keyColumn(s).name) : [cols[u.column]!.name];
+      return { columns: names, collations: names.map((c: string) => collationOf(c) ?? "BINARY"), merged: null };
+    }),
+  };
+}
+
+/**
+ * PRAGMA の読み (docs/design-unique-keys.md の「未解決の問題 31」の resolveConstraints)。利用者の CREATE TABLE を scratch で実行し、
+ * PRAGMA で列、主キー、rowid の別名、index を読み、巻き戻す。表の UNIQUE は 1 つずつ、同じ列の並びの一意の index を作らせて
+ * (`CREATE UNIQUE INDEX ... ON 表 (書いてある列の並び)`)、SQLite が解いた列と照合順序を PRAGMA index_xinfo で読む。どの構文木の UNIQUE が
+ * どの index になったかは、列と照合順序の並び (SQLite が同じ index にまとめる印) で、SQLite が作った index と突き合わせる。
+ */
+function pragmaConstraints(scratch: DdlScratch, source: string, name: string, items: Node[], cols: ColumnItem[], uniques: UniqueItem[]): Constraints {
+  // 表の制約の PRIMARY KEY に書いてある照合順序。書いた順が主キーの中の順なので、位置で主キーの列に当たる。SQLite は、rowid の別名に
+  // なる主キー (INTEGER の 1 列) では書いた照合順序を捨て、PRAGMA にも出さない。今は、書いてあれば断る (段 1 は断る形を変えない)。
+  const written: string[][] = [];
+  for (const item of items) {
+    const c = inner(item);
+    if (item.type !== "column_definition" && c.type === "constraint_primary_key") {
+      written.splice(0, written.length, ...c.columns.expr.items.map((s: Node) => keyColumn(s).collations));
+    }
+  }
+  return trialRead(scratch, source, () => {
+    const r = resolveConstraints(scratch, name);
+    if (r.columns.length !== cols.length) throw new Error(`the table ${name} has ${r.columns.length} columns in SQLite and ${cols.length} in the statement; please report this`);
+    const pkKey = r.keys.find((k) => k.origin === "pk");
+    const owners = new Map<string, number>();
+    const read = uniques.map((u, k) => {
+      const list = u.column === null ? text(inner(u.node).columns) : `(${q(r.columns[u.column]!.name)})`;
+      const probe = `__dinf_probe_${k}`;
+      scratch.exec(`CREATE UNIQUE INDEX ${q(probe)} ON ${q(r.name)} ${list}`);
+      const parts = indexParts(scratch, probe);
+      const sig = keySignature(parts);
+      let merged: "pk" | number | null = null;
+      if (pkKey && keySignature(pkKey.parts) === sig) merged = "pk";
+      else if (owners.has(sig)) merged = owners.get(sig)!;
+      else owners.set(sig, k);
+      // 照合順序は、主キーと同じく、列の定義の照合順序が BINARY 以外ならそれ (その列の `=` の比べ方を変える)、でなければ UNIQUE の
+      // 比べ方の照合順序である。構文木の読みは、列の定義の照合順序を見る。
+      const collations = parts.map((p) => [cols[p.cid]?.collation, p.coll].find((n) => n !== undefined && n !== "BINARY") ?? "BINARY");
+      return { columns: parts.map((p) => p.name!), collations, merged };
+    });
+    // SQLite が作った表の UNIQUE の index (origin = 'u') は、構文木の UNIQUE の行き先とちょうど同じである。違えば、構文木が制約を
+    // 読み落としたか、読みすぎた。黙って進めると、シャードに送る文から外す UNIQUE を取り違える。
+    const made = new Set(r.keys.filter((k) => k.origin === "u").map((k) => keySignature(k.parts)));
+    if (made.size !== owners.size || [...owners.keys()].some((s) => !made.has(s))) {
+      throw new Error(`the UNIQUE constraints of ${name} read from the statement are not the indexes SQLite made; please report this`);
+    }
+    return {
+      columns: r.columns.map((c) => c.name),
+      pk: r.pk,
+      // rowid の別名の主キーには index がない。そのときは列の定義の照合順序だけを見る (別名の列には整数しか入らないが、今は断る形を
+      // 変えない)。
+      pkCollations: r.pk.map((c, i) => {
+        const column = cols[r.columns.findIndex((x) => x.name === c)]?.collation;
+        return [column, ...(written[i] ?? []), pkKey?.parts[i]!.coll].find((n) => n !== undefined && n !== "BINARY") ?? "BINARY";
+      }),
+      rowidAlias: r.rowidAlias,
+      uniques: read,
+    };
+  });
+}
+
+function createTable(source: string, stmt: Node, schema: SchemaView, scratch?: DdlScratch): ParsedDdl {
   assertPlainCreateTable(stmt);
   assertNoConstraintConflictAction(stmt);
   // TEMP の表は接続ごとのもので、シャードにも、Worker の SQLite にも置き場がない。普通の表として作ってしまうと、消えない。
@@ -206,46 +337,31 @@ function createTable(source: string, stmt: Node, schema: SchemaView): ParsedDdl 
   }
   assertFree(schema, name);
   const items: Node[] = stmt.columns.expr.items;
-  const columns: string[] = [];
-  const types = new Map<string, string | null>();
-  const collated = new Set<string>();
-  const collation: Record<string, string> = {};
-  const defaults: string[] = [];
-  let pk: string[] = [];
-  /** 表の制約の PRIMARY KEY に書いてある照合順序 (`PRIMARY KEY (a COLLATE NOCASE)`)。列ごと。 */
-  const keyCollations: Record<string, string[]> = {};
-  const uniqueSets: string[][] = [];
+  // 列の定義 (位置の順) と、表の UNIQUE (構文木の順。シャードに送る文から外すときも、同じ順に数える)。
+  const cols: ColumnItem[] = [];
+  const uniqueItems: UniqueItem[] = [];
   for (const item of items) {
     if (item.type !== "column_definition") {
       const c = inner(item);
-      if (c.type === "constraint_primary_key") {
-        const cols: { name: string; collations: string[] }[] = c.columns.expr.items.map(keyColumn);
-        pk = cols.map((k) => k.name);
-        for (const k of cols) keyCollations[k.name] = [...(keyCollations[k.name] ?? []), ...k.collations];
-      }
-      if (c.type === "constraint_unique") uniqueSets.push(specCols(c));
+      if (c.type === "constraint_unique") uniqueItems.push({ node: item, column: null });
       continue;
     }
-    const col = ident(item.name);
-    columns.push(col);
-    types.set(col, item.dataType ? text(item.dataType) : null);
+    const col: ColumnItem = { name: ident(item.name), type: item.dataType ? text(item.dataType) : null, defaults: 0 };
     for (const raw of item.constraints ?? []) {
       const c = inner(raw);
-      if (c.type === "constraint_primary_key") pk = [col];
-      if (c.type === "constraint_unique") uniqueSets.push([col]);
-      if (c.type === "constraint_collate") {
-        collated.add(col);
-        collation[col] = ident(c.collation).toUpperCase();
-      }
+      if (c.type === "constraint_unique") uniqueItems.push({ node: raw, column: cols.length });
+      if (c.type === "constraint_collate") col.collation = ident(c.collation).toUpperCase();
       if (c.type === "constraint_generated") unsupported("generated columns");
-      if (c.type === "constraint_default") defaults.push(col);
+      if (c.type === "constraint_default") col.defaults++;
     }
+    cols.push(col);
   }
   const withoutRowid = (stmt.options?.items ?? stmt.options?.options?.items ?? []).some((o: Node) => /WITHOUT/i.test(text(o)));
-  const implicitRowid = pk.length === 0;
-  if (implicitRowid) pk = ["rowid"];
-  const single = pk.length === 1 ? pk[0]! : null;
-  const rowidAlias = !withoutRowid && single && /^INTEGER$/i.test((types.get(single) ?? "").trim()) ? single : null;
+  const c = scratch ? pragmaConstraints(scratch, source, name, items, cols, uniqueItems) : treeConstraints(items, cols, uniqueItems, withoutRowid);
+  const columns = c.columns;
+  const implicitRowid = c.pk.length === 0;
+  const pk = implicitRowid ? ["rowid"] : c.pk;
+  const rowidAlias = c.rowidAlias;
   // shard key は主キーの先頭の列で決まる (主キーのない表では rowid)。同じ先頭の値の行は同じシャードに載る
   // (`PRIMARY KEY (tenant_id, id)` ならテナントごと)。2026-11-14 に、別の列を選ぶ `SHARD KEY (...)` の句を消した
   // (持ち主の決定)。使っていた所はどれも主キーの先頭の列を選んでいて、Drizzle などの道具は句を出せず、パーサも読めなかった。
@@ -253,56 +369,67 @@ function createTable(source: string, stmt: Node, schema: SchemaView): ParsedDdl 
   // 行と shard key の同一性は、値をそのまま比べて決める。照合順序で等しい値 ('abc' と 'ABC') を同じ行として扱うには、
   // 経路、分割、ロック、検証のすべてで同じ規則が要る。その規則を確かめきるまで、キーの列の照合順序は受け付けない。
   // 列の定義に書いた照合順序 (`a TEXT COLLATE NOCASE PRIMARY KEY`) も、表の制約に書いた照合順序 (`PRIMARY KEY (a COLLATE NOCASE)`) も、
-  // 主キーの一意性の比べ方を変えるので、同じに断る。BINARY と書いたものは、書かないのと同じである。
-  for (const c of new Set([...pk, ...sk])) {
-    const collated = [collation[c], ...(keyCollations[c] ?? [])].find((name) => name !== undefined && name !== "BINARY");
-    if (collated) unsupported(`COLLATE ${collated} on the primary key or shard key column ${c}`);
-  }
-  for (const cols of uniqueSets) {
-    const bad = cols.find((c) => (collation[c] ?? "BINARY") !== "BINARY");
-    if (bad && !sk.every((c) => cols.includes(c))) unsupported(`COLLATE ${collation[bad]} on column ${bad} of a UNIQUE constraint that does not include the shard key`);
+  // 主キーの一意性の比べ方を変えるので、同じに断る。BINARY と書いたものは、書かないのと同じである。shard key は主キーの先頭の列である。
+  c.pk.forEach((col, i) => {
+    const coll = c.pkCollations[i]!;
+    if (coll !== "BINARY") unsupported(`COLLATE ${coll} on the primary key or shard key column ${col}`);
+  });
+  // 外部キーは SQLite の既定どおり強制しない。親の行が別のシャードにあるからである。
+  // 全行に対する UNIQUE は 1 シャードでは検査できないので、グローバル index へ移す。SQLite が 1 つにまとめる UNIQUE (同じ列と照合順序の
+  // UNIQUE と、主キーと同じ UNIQUE) は、まとめた先の 1 つとして扱う。
+  const isGlobal = (u: { columns: string[] }) => !sk.every((col) => u.columns.includes(col));
+  const globalAt = c.uniques.map((u) => (u.merged === "pk" ? false : isGlobal(u.merged === null ? u : c.uniques[u.merged]!)));
+  for (const u of c.uniques) {
+    if (u.merged !== null || !isGlobal(u)) continue;
+    const bad = u.collations.findIndex((x) => x !== "BINARY");
+    if (bad >= 0) unsupported(`COLLATE ${u.collations[bad]} on column ${u.columns[bad]} of a UNIQUE constraint that does not include the shard key`);
   }
 
-  // 外部キーは SQLite の既定どおり強制しない。親の行が別のシャードにあるからである。
-  // 全行に対する UNIQUE は 1 シャードでは検査できないので、グローバル index へ移す。
-  const isGlobal = (cols: string[]) => !sk.every((c) => cols.includes(c));
+  const uniqueIndex = new Map(uniqueItems.map((u, k) => [u.node, k]));
   const kept: Node[] = [];
   for (const item of items) {
     if (item.type === "column_definition") {
-      item.constraints = (item.constraints ?? []).filter((raw: Node) => {
-        const c = inner(raw);
-        if (isFk(c)) return false;
-        return !(c.type === "constraint_unique" && isGlobal([ident(item.name)]));
-      });
+      item.constraints = (item.constraints ?? []).filter((raw: Node) => !isFk(inner(raw)) && !globalAt[uniqueIndex.get(raw) ?? -1]);
       kept.push(item);
       continue;
     }
-    const c = inner(item);
-    if (isFk(c)) continue;
-    if (c.type === "constraint_unique" && isGlobal(specCols(c))) continue;
+    if (isFk(inner(item)) || globalAt[uniqueIndex.get(item) ?? -1]) continue;
     kept.push(item);
   }
   stmt.columns.expr.items = kept;
 
+  // 列ごとの読み (型、照合順序、既定値) は構文木から取り、名前は同じ位置の列の名前にする。
+  const typeOf = new Map(columns.map((col, i) => [col, cols[i]!.type]));
+  const collation: Record<string, string> = {};
+  const collated: string[] = [];
+  const defaults: string[] = [];
+  columns.forEach((col, i) => {
+    if (cols[i]!.collation !== undefined) {
+      collation[col] = cols[i]!.collation!;
+      collated.push(col);
+    }
+    for (let n = 0; n < cols[i]!.defaults; n++) defaults.push(col);
+  });
   const def: TableDef = {
     name, columns, pk, shardKey: sk, uniques: [], globalIndexes: [], implicitRowid, rowidAlias,
-    skAffinity: sk.map((c): Affinity => (c === "rowid" ? "INTEGER" : affinityOf(types.get(c) ?? null))),
-    affinity: Object.fromEntries(columns.map((c) => [c, affinityOf(types.get(c) ?? null)])),
-    collated: [...collated],
+    skAffinity: sk.map((col): Affinity => (col === "rowid" ? "INTEGER" : affinityOf(typeOf.get(col) ?? null))),
+    affinity: Object.fromEntries(columns.map((col) => [col, affinityOf(typeOf.get(col) ?? null)])),
+    collated,
     collation,
     defaults,
   };
   const sql = [text(stmt), ...captureDdl(def)];
   const defs: TableDef[] = [];
   const indexes: Record<string, IndexInfo> = {};
-  uniqueSets.forEach((cols, i) => {
-    if (isGlobal(cols)) {
-      const ix: GlobalIndexDef = { name: `${name}_${i}_key`, table: `__gidx_${name}_${i}_key`, columns: cols };
+  c.uniques.forEach((u, i) => {
+    if (u.merged !== null) return;
+    if (isGlobal(u)) {
+      const ix: GlobalIndexDef = { name: `${name}_${i}_key`, table: `__gidx_${name}_${i}_key`, columns: u.columns };
       const t = globalIndexTable(ix);
       def.globalIndexes.push(ix);
       sql.push(t.sql, rowIndexSql(ix, name));
       defs.push(t.def);
-    } else def.uniques.push(cols);
+    } else def.uniques.push(u.columns);
   });
   return {
     sql, defs: [def, ...defs], drops: [], user: source, indexes, mode: "plain",
@@ -310,23 +437,37 @@ function createTable(source: string, stmt: Node, schema: SchemaView): ParsedDdl 
   };
 }
 
-function createIndex(source: string, stmt: Node, schema: SchemaView): ParsedDdl {
+function createIndex(source: string, stmt: Node, schema: SchemaView, scratch?: DdlScratch): ParsedDdl {
   const name = userName(ident(stmt.name), "index");
-  const table = ident(stmt.table);
   if (schema.indexes[name]) {
     if (stmt.ifNotExistsKw) return NOOP;
     throw new SqlError(`index ${name} already exists`);
   }
   assertFree(schema, name);
+  const unique = stmt.indexTypeKw?.name === "UNIQUE";
+  const specs: Node[] = stmt.columns.expr.items;
+  // 列が名前だけの index か (方向は付いてよい)。照合順序、式、文字列の literal の列は、形で式の index と同じに扱う。
+  const plain = specs.every((s) => s.expr.type === "identifier");
+  const partial = !!(stmt.clauses ?? []).some((c: Node) => c.type === "where_clause");
+  // 表と列の名前。scratch があれば、文を実行して SQLite が解いた名前 (定義の綴り) を PRAGMA から読む。なければ、書いてある綴りのまま取る。
+  let table = ident(stmt.table);
+  let cols = plain ? specs.map((s) => ident(s.expr)) : [];
+  /** 列ごとの照合順序 (大文字)。なければ、列の定義の照合順序を引く。 */
+  let colls: string[] | null = null;
+  if (scratch) {
+    const r = trialRead(scratch, source, () => resolveIndex(scratch, name));
+    table = r.table;
+    if (plain) {
+      cols = r.key.parts.map((p) => (p.cid === -1 ? "rowid" : p.name!));
+      colls = r.key.parts.map((p) => p.coll);
+    }
+  }
   const found = existingTable(schema, table);
   if (!found) throw new SqlError(`no such table: main.${table}`);
   const def = structuredClone(found);
-  const unique = stmt.indexTypeKw?.name === "UNIQUE";
-  const specs: Node[] = stmt.columns.expr.items;
-  const plain = specs.every((s) => s.expr.type === "identifier");
-  const partial = !!(stmt.clauses ?? []).some((c: Node) => c.type === "where_clause");
-  const cols = plain ? specs.map((s) => ident(s.expr)) : [];
+  table = def.name;
   for (const c of cols) if (!def.columns.includes(c) && c !== "rowid") throw new SqlError(`no such column: ${c}`);
+  colls ??= cols.map((c) => (def.collation[c] ?? "BINARY").toUpperCase());
   // 一意でない index は、shard key を含まなくても、各シャードの中の index にする。行の置き場所を変えず、書き込みの費用も増やさない。
   // shard key で絞れない検索は全シャードへ送られるが、各シャードはこの index で引ける。
   // シャードをまたいで保守する index は、一意性の保証に必要な UNIQUE だけにする。
@@ -349,8 +490,8 @@ function createIndex(source: string, stmt: Node, schema: SchemaView): ParsedDdl 
       changes: trial ? { read: [def.name], write: [], views: [] } : { read: [], write: [def.name], views: [] },
     };
   }
-  const collatedCol = unique ? cols.find((c) => (def.collation[c] ?? "BINARY") !== "BINARY") : undefined;
-  if (collatedCol) unsupported(`COLLATE ${def.collation[collatedCol]} on column ${collatedCol} of a UNIQUE index that does not include the shard key`);
+  const collatedAt = unique ? colls.findIndex((c) => c !== "BINARY") : -1;
+  if (collatedAt >= 0) unsupported(`COLLATE ${colls[collatedAt]} on column ${cols[collatedAt]} of a UNIQUE index that does not include the shard key`);
   // 既存の行から作る (mode build)。prepare は、index の表 (staging) を作って、元の表への書き込みを止めるだけである。進める側が、
   // 止まった行を読んで項目を書き、commit が index を表定義と Worker の SQLite に入れる。commit までは、計画から見えない。
   // 行の側の index (一意でない) は、どの行でも作れるので、commit の文にする。作れなければ abort し、abort を適用したシャードが
@@ -491,7 +632,12 @@ function alterTable(source: string, stmt: Node, schema: SchemaView): ParsedDdl {
   return { sql, defs: [def], drops: [], user: source, mode: "trial", changes: { read: [name], write: [], views: [] } };
 }
 
-export function parseDdl(source: string, schema: SchemaView): ParsedDdl {
+/**
+ * DDL の文を解釈する。scratch は、今の表定義を再生した SQLite で、渡せば、CREATE TABLE と CREATE INDEX の主キー、rowid の別名、UNIQUE の
+ * 列と照合順序、index の表を、文を scratch で実行して PRAGMA から読む (src/sql/resolve.ts。実行は巻き戻す)。表定義を記録する Meta は、
+ * 自分の SQLite を渡す。渡さなければ、構文木から読み、名前は書いてある綴りのまま取る (treeConstraints)。
+ */
+export function parseDdl(source: string, schema: SchemaView, scratch?: DdlScratch): ParsedDdl {
   const clean = source.trim().replace(/;$/, "");
   // 1 回の DDL は 1 文だけにする。先頭の文しか調べないので、後ろに文が続いていると、調べていない SQL が
   // Meta と全シャードの SQLite でそのまま実行され、履歴にも残る。
@@ -499,8 +645,8 @@ export function parseDdl(source: string, schema: SchemaView): ParsedDdl {
   if (stmts.length !== 1) throw new SqlError("a schema change must be exactly one statement");
   const stmt = stmts[0];
   switch (stmt.type) {
-    case "create_table_stmt": return createTable(clean, stmt, schema);
-    case "create_index_stmt": return createIndex(clean, stmt, schema);
+    case "create_table_stmt": return createTable(clean, stmt, schema, scratch);
+    case "create_index_stmt": return createIndex(clean, stmt, schema, scratch);
     case "drop_table_stmt": return dropTable(clean, stmt, schema);
     case "drop_index_stmt": return dropIndex(clean, stmt, schema);
     case "alter_table_stmt":

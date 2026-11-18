@@ -24,9 +24,9 @@ const REFUSALS = [
   // 表定義で決まる
   "sql/ddl.ts: TEMP tables",
   "sql/ddl.ts: generated columns",
-  "sql/ddl.ts: COLLATE ${collated} on the primary key or shard key column",
-  "sql/ddl.ts: COLLATE ${collation[bad]} on column ${bad} of a UNIQUE constraint that does not include the shard key",
-  "sql/ddl.ts: COLLATE ${def.collation[collatedCol]} on column ${collatedCol} of a UNIQUE index that does not include the shard key",
+  "sql/ddl.ts: COLLATE ${coll} on the primary key or shard key column",
+  "sql/ddl.ts: COLLATE ${u.collations[bad]} on column ${u.columns[bad]} of a UNIQUE constraint that does not include the shard key",
+  "sql/ddl.ts: COLLATE ${colls[collatedAt]} on column ${cols[collatedAt]} of a UNIQUE index that does not include the shard key",
   "sql/ddl.ts: CREATE TRIGGER",
   "sql/ddl.ts: ALTER TABLE ... RENAME COLUMN",
   "sql/ddl.ts: ALTER TABLE ... DROP COLUMN",
