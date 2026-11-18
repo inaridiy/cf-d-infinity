@@ -916,6 +916,10 @@ if [ "${HEAVY:-0}" = "1" ]; then                        # 大きくはないが�
   live    $f m23n_red_keep_record fwdEnds               # 規則 2 を外しても、転送は終わる
   live_red $f m23n_red_no_order_keep fwdEnds            # 規則 1 と 2 を両方外す: 範囲が全部戻る形でも、転送が終わらない
   green   $f m23n_slow_live_return m23nSlowSafe         # 記録の lease で決める案を、範囲が戻る形で
+  green   $f m23n_no_order_chain m23nSafe               # 規則 1 を外しても、鎖だけなら回らない (fwdBounded を含む)
+  live    $f m23n_no_order_chain fwdEnds
+  red     $f m23n_red_memory_chain stmtKeeps            # M23e の DURABLE を、鎖で外す
+  red     $f m23n_red_no_early_return outcomeSame       # M23e の EARLY を、範囲が戻る形で外す
 fi
 for m in m23n_green_return m23n_green_partial m23n_green_chain m23n_green_insert m23n_red_no_order m23n_red_keep_record \
          m23n_red_no_lock_only_insert m23n_slow_today m23n_slow_copy_gate; do tests $f $m; done

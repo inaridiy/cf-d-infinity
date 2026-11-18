@@ -566,6 +566,27 @@ module m23n_red_no_order_return {
                    PLAN = [(1, 2, Set(1)), (2, 1, Set(1))], KEYS = Set(1), WKEY = 1, PRESENT = Set(1, 2), TXN_WRITES = true,
                    RESTARTS = 1, R = 1).*
 }
+// 同じ条件を、鎖で。記録は移動の epoch の順に並ぶので、規則 1 がなくても回らない (HEAVY。fwdBounded と fwdEnds は緑)
+module m23n_no_order_chain {
+  import m23n_core(CARRY = 1, KEEP_LEASE = true, FWD_RENEW = true, FWD_UNLOCK = true, EARLY = true, DURABLE = true,
+                   BY_MOVE = false, DROP_RETURNED = true, LOCK_ONLY = true, SLOW = false, EARLY_GATE = 0,
+                   PLAN = [(1, 2, Set(1)), (2, 3, Set(1))], KEYS = Set(1), WKEY = 1, PRESENT = Set(1, 2), TXN_WRITES = true,
+                   RESTARTS = 1, R = 1).*
+}
+// M23e の条件を、この組み立てで外す (HEAVY)。運んだ先をメモリにだけ持つ形を鎖で: P の再起動の後、延長が C に届かず、D のロックが切れる
+module m23n_red_memory_chain {
+  import m23n_core(CARRY = 1, KEEP_LEASE = true, FWD_RENEW = true, FWD_UNLOCK = true, EARLY = true, DURABLE = false,
+                   BY_MOVE = true, DROP_RETURNED = true, LOCK_ONLY = true, SLOW = false, EARLY_GATE = 0,
+                   PLAN = [(1, 2, Set(1)), (2, 3, Set(1))], KEYS = Set(1), WKEY = 1, PRESENT = Set(1, 2), TXN_WRITES = true,
+                   RESTARTS = 1, R = 1).*
+}
+// 同じく、先に届いた転送を覚えない形を、範囲が戻る形で
+module m23n_red_no_early_return {
+  import m23n_core(CARRY = 1, KEEP_LEASE = true, FWD_RENEW = true, FWD_UNLOCK = true, EARLY = false, DURABLE = true,
+                   BY_MOVE = true, DROP_RETURNED = true, LOCK_ONLY = true, SLOW = false, EARLY_GATE = 0,
+                   PLAN = [(1, 2, Set(1)), (2, 1, Set(1))], KEYS = Set(1), WKEY = 1, PRESENT = Set(1, 2), TXN_WRITES = true,
+                   RESTARTS = 0, R = 1).*
+}
 // 赤: 戻ってきたロックの、前の移動の記録を消さない
 module m23n_red_keep_record {
   import m23n_core(CARRY = 1, KEEP_LEASE = true, FWD_RENEW = true, FWD_UNLOCK = true, EARLY = true, DURABLE = true,

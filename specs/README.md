@@ -1866,7 +1866,7 @@ M23n は、移動の並び (`PLAN`) を定数にし、範囲が戻る形 (P → 
 ロックと lease はシャードごとに持つ (`kernel.ts` の `leases` と `locks`)。
 延長と unlock は、1 通ずつ届くメッセージにした (M23e は利用者の手の中で済ませた)。
 利用者は、送ったものの転送が全部終わるまで待ち、時刻も進まない。移動の手と P の再起動は、その間にも入る。
-M23e の 6 つの条件は定数のまま残し、`m23n_regress` (HEAVY) が、M23e の移動 1 回の場面を、この組み立てで確かめる。
+M23e の 6 つの条件は定数のまま残し、`m23n_regress` (HEAVY) が、M23e の移動 1 回の場面を、この組み立てで確かめる (緑だけ。外した形は下の HEAVY の 2 つだけである)。
 M23e の core は、状態の形が違うので import できない (定数を持つ module を import すると、その var と action も入る)。lease の規則は、M23e と M25 のまま写した。
 
 | 条件 (定数) | 規則 | 外したインスタンス | 破れる性質 |
@@ -1924,7 +1924,8 @@ witness は 5 つで、どれも到達した。
 | `witnessLockOnly` | `m23n_green_insert` | 表にない行のロックが運ばれ、W はどちらの置き場所でも取引の終わりまで待つ | 15,904 |
 | `witnessLateLease` | `m23n_slow_live` | 応答が飛んでいる間に lease の過ぎた運ばれたロックを、生きていた間の延長で生かし、取引が確定する | 21,613 |
 
-HEAVY=1 のときだけ流すもの: `m23n_regress` の `m23nSafe` (緑、34,544。M23e の移動 1 回の場面)、`m23n_green_lockread` の `m23nSafe` (緑、111,780。ない行のロック読み、範囲は戻る) と `witnessLockOnly` (15,571)、`m23n_slow_today` の `m23nSlowWeak` (緑、49,721。生き返らせる形も、`locksSame` のほかは破れない)、`m23n_live` の `leaseLive` (緑、38,019)、`m23n_red_no_order_return` の `fwdEnds` (緑、112,152。規則 1 がなくても、全部戻る形では規則 2 が止める)、`m23n_red_keep_record` の `fwdEnds` (緑、117,062)、`m23n_red_no_order_keep` の `fwdEnds` (赤、36,302。規則 1 と 2 を両方外すと、全部戻る形でも終わらない)、`m23n_slow_live_return` の `m23nSlowSafe` (緑、197,269。記録の lease で決める案を、範囲が戻る形で)。
+HEAVY=1 のときだけ流すもの: `m23n_regress` の `m23nSafe` (緑、34,544。M23e の移動 1 回の場面)、`m23n_green_lockread` の `m23nSafe` (緑、111,780。ない行のロック読み、範囲は戻る) と `witnessLockOnly` (15,571)、`m23n_slow_today` の `m23nSlowWeak` (緑、49,721。生き返らせる形も、`locksSame` のほかは破れない)、`m23n_live` の `leaseLive` (緑、38,019)、`m23n_red_no_order_return` の `fwdEnds` (緑、112,152。規則 1 がなくても、全部戻る形では規則 2 が止める)、`m23n_red_keep_record` の `fwdEnds` (緑、117,062)、`m23n_red_no_order_keep` の `fwdEnds` (赤、36,302。規則 1 と 2 を両方外すと、全部戻る形でも終わらない)、`m23n_slow_live_return` の `m23nSlowSafe` (緑、197,269。記録の lease で決める案を、範囲が戻る形で)、`m23n_no_order_chain` の `m23nSafe` と `fwdEnds` (緑、102,545 と 102,545。規則 1 を外しても、鎖だけなら回らない)、`m23n_red_memory_chain` の `stmtKeeps` (赤、13,921。M23e の `DURABLE` を鎖で外す)、`m23n_red_no_early_return` の `outcomeSame` (赤、2,399。M23e の `EARLY` を、範囲が戻る形で外す)。
+M23e の 6 つの条件のうち、この組み立てで外して確かめたのは `DURABLE` と `EARLY` だけである。ほかの 4 つ (`CARRY`、`KEEP_LEASE`、`FWD_RENEW`、`FWD_UNLOCK`) を外す分岐は、M23e が確かめ、M23n では流していない。
 時間は、M23o の節の末尾に、2 つの節を合わせて書いた。
 決定的な run は、緑に 4 本 (戻る形、一部だけが戻る形、鎖、INSERT)、赤に 1 本ずつ (`m23n_red_no_order`、`m23n_red_keep_record`、`m23n_red_no_lock_only_insert`、`m23n_slow_today`、`m23n_slow_copy_gate`) ある。
 
