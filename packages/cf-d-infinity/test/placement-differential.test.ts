@@ -51,36 +51,28 @@ describe(`transactions interleaved with other connections' writes give the same 
 // 待たされたかどうかと、取引の文と COMMIT の結果と、最後の表である。pull の応答を止めて、その間に延長 (取引の文)、ROLLBACK、lease の切れた
 // 後の延長、親の再起動、範囲表の取り替えを入れる実行、取引が放っておかれる実行、取引が最初の lease より長く働く実行、lease の切れた後の書き込みを
 // 分割の前に入れる実行を含める。
-// 伏せるのは 1 つの既知の欠陥である。Worker が、行ロックを取って読んだ範囲が動いたために取引の文と COMMIT を断った実行の、取引の手順と
-// 最後の表の違い (lock-across-split.ts の WORKER_REFUSAL。行ロックを取って読んだ範囲の分け直し M23o が src/client/ に入るまで。溜めた書き込みの
-// 断りは、書き込みの分け直し M23k で消えたので、伏せない)。最後の試験が、まだ起きることを確かめる。2026-11-18 までは、2PC の prepare がロック読みの
-// ロックを確定の前に放し、取引の COMMIT が断られた実行の、COMMIT と最後の表の違いも伏せていた (RELEASED_AT_PREPARE。未解決の問題 64。
-// test/locked-read-released-at-prepare.test.ts。分割には依らない)。M24d の KEEP_LOCKS で直したので、伏せない。
-// OPEN=1 では伏せない。別の接続の書き込み (W と W2) の違い、置き場所に依らずに確かめること (更新の消失、ロックを取って読んだ行の書き込みの後の
-// 確定、取引の後に残るロック、最後の表と結果の食い違い、終わらない転送、戻ってきたロックの転送) は、伏せない。
-describe(`a transaction that holds a row lock across a split of the row's range, with another connection's writes (generator 8${OPEN ? "" : "; the transaction's own steps that the Worker refuses after the split are counted, not reported"})`, () => {
+// 伏せるものは、いまはない。2026-11-18 までは、Worker が、行ロックを取って読んだ範囲が動いたために取引の文と COMMIT を断った実行の、取引の
+// 手順と最後の表の違いを伏せていた (WORKER_REFUSAL。行ロックを取って読んだ範囲の分け直し M23o を src/client/ に入れて、やめた)。同じ日まで、
+// 2PC の prepare がロック読みのロックを確定の前に放し、取引の COMMIT が断られた実行の、COMMIT と最後の表の違いも伏せていた
+// (RELEASED_AT_PREPARE。未解決の問題 64。test/locked-read-released-at-prepare.test.ts。分割には依らない)。M24d の KEEP_LOCKS で直した。
+// 別の接続の書き込み (W と W2) の違い、置き場所に依らずに確かめること (更新の消失、ロックを取って読んだ行の書き込みの後の確定、取引の後に
+// 残るロック、最後の表と結果の食い違い、終わらない転送、戻ってきたロックの転送) も、伏せない。
+describe("a transaction that holds a row lock across a split of the row's range, with another connection's writes (generator 8)", () => {
   // 台本の形は 12 あり、seed を 12 で割った余りで決まる (lock-across-split.ts の LOCK_SHAPES)。既定の seed は、どの形も 2 回流す。
   const LOCK_DEFAULTS = Array.from({ length: 24 }, (_v, i) => i + 1);
-  const lockTally = { runs: 0, masked: 0, maskedRuns: 0, refusals: { "read under a lock": 0 }, shapes: {} as Record<string, number> };
+  const lockTally = { runs: 0, shapes: {} as Record<string, number> };
   for (const seed of seedsOr(LOCK_DEFAULTS)) {
     it(`seed ${seed}`, { timeout: 120_000 }, async () => {
-      const r = await checkLockSeed(seed, { mask: !OPEN });
+      const r = await checkLockSeed(seed);
       lockTally.runs++;
-      lockTally.masked += r.masked;
-      if (r.masked > 0) lockTally.maskedRuns++;
-      lockTally.refusals["read under a lock"] += r.refusals["read under a lock"];
       const s = makeLockScript(seed);
-      const shape = `${s.shape} ${s.lock}${r.masked > 0 ? " (the Worker refused the transaction after the split)" : ""}`;
+      const shape = `${s.shape} ${s.lock}`;
       lockTally.shapes[shape] = (lockTally.shapes[shape] ?? 0) + 1;
       // 名前を付ける (付けないと、vitest は同じ文面の失敗をまとめ、最初の seed の違いだけを見せる)。
       expect(r.divergences.slice(0, 6), `seed ${seed}`).toEqual([]);
     });
   }
-  it("still meets the known open defect it excludes (the Worker refuses a transaction whose locked rows moved)", () => {
-    if (lockTally.runs > 0) {
-      console.info(`generator 8: ${lockTally.runs} runs, ${lockTally.masked} differences of the transaction's own steps masked in ${lockTally.maskedRuns} runs (the Worker's refusal); refused steps of the transaction in the split placement: ${JSON.stringify(lockTally.refusals)}; ${JSON.stringify(lockTally.shapes)}`);
-    }
-    if (OPEN || lockTally.runs < LOCK_DEFAULTS.length) return;
-    expect(lockTally.masked, "WORKER_REFUSAL").toBeGreaterThan(0);
+  it("reports the shapes it ran", () => {
+    if (lockTally.runs > 0) console.info(`generator 8: ${lockTally.runs} runs; ${JSON.stringify(lockTally.shapes)}`);
   });
 });

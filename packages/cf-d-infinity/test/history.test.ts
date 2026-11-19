@@ -197,7 +197,6 @@ describe("history checker with whole-table reads across live splits (generators 
 // 既定の実行では、この切れの外の規則が持つ、知られた失敗を数えて伏せる。OPEN=1 では伏せない。伏せる理由は、どれも、誰も書いていない
 // 行の取引が、置き場所だけで失敗するものである (history.ts の ownCause)。
 //   - 新しい持ち主が、受け持ち始めた時刻より前の読みと確かめを断る (`read too old`。不変条件 B と D。シャードの読みの経路)。
-//   - 行ロックを取って読んだ範囲 (悲観の取引の書き込みも) が動いた、という競合 (不変条件 F。行ロックを運ぶ規則)。
 // 生成器 11 の relentless で、前の持ち主への尋ねの間に範囲が出て行って戻り、戻る移動の受け取り中に、シャードが文を `group not arrived`
 // で断る形 (未解決の問題 65。seed 1 から 200 では 83 と 163) は、伏せない (2026-11-18。生成器 11 の判定の problems が、網の失敗の記録で数える)。
 // 全部の文を基準経路で実行する組 (REFERENCE=full) では、読みが全部、表の全体で確かめられるので、ほかの取引の行の確定と衝突する。文の形で
@@ -207,10 +206,11 @@ describe("history checker with whole-table reads across live splits (generators 
 //   - `not owner` と `migrating` が利用者に返ること (M23m。やり直しを回数で抑えていた)。
 //   - 範囲の移動で断られた確定のやり直しの prepare が、同じ取引の中止した試みの intent で断られること (OWN_ABORTED。M24d のシャードの
 //     側を入れるまで)。
+//   - 行ロックを取って読んだ範囲 (悲観の取引の書き込みも) が動いた、という競合 (不変条件 F の Worker の側、M23o。seed 1 から 40 で、
+//     伏せていたのは 585 (mixed 276、alone 309))。
 const OPEN = Boolean(process.env.OPEN);
 const MASKED_ELSEWHERE = new Set<OwnCause>([
   "below the new owner's arrival (invariants B and D)",
-  "read under a lock moved (invariant F)",
   "restart",
 ]);
 // 全部の文を基準経路で実行する組 (REFERENCE=full) では、読みが全部、表の全体で確かめられるので、取引は、ほかの取引の行 (別の tenant) の確定と、
@@ -264,8 +264,9 @@ describe("generator 9: transactions that read their own writes across live split
     );
     expect({ across: sum((r) => r.own.acrossMove) > 0, moved: sum((r) => r.own.ownRowMoved) > 0, modes: Object.keys(modes).sort() })
       .toEqual({ across: true, moved: true, modes: ["baton", "object", "sql"] });
-    // 伏せたものが何もなければ、伏せる理由がない (知られた失敗に、この生成器が届いていない)。
-    if (!OPEN) expect(masked.length).toBeGreaterThan(0);
+    // 伏せたものの数は、上で報告するだけで、確かめない。2026-11-18 まで、既定の seed で伏せたものは、ほとんどが行ロックを取って読んだ範囲が
+    // 動いた競合 (M23o で消えた) で、ほかの原因 (到着より前の読み、再起動) は、既定の seed には出ない。その原因を伏せるのは、ほかの seed で
+    // 出たときのためである。
   }, 240_000);
 });
 

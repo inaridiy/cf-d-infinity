@@ -52,15 +52,13 @@
 //   - 応答を止めたままにする台本 (slowLease、slowRestart、slowSwap、return の止める実行) で、止めている間の L の文が応答を待たない
 //     (待てば、止める時間が台本の時間に届かない。台本の誤りである)。
 //
-// 伏せるもの (既定の実行。OPEN=1 では伏せない)。Worker が、取引が行ロックを取って読んだ範囲 (悲観の取引の書き込みの範囲も。since の
-// ある範囲) が分割で動いたことを知ると、取引の文と COMMIT を競合で断る (src/client/db.ts の Txn.assertInPlace の範囲の条件:
-// `rows this transaction read under a lock moved`)。断るのは Worker で、シャードがロックを運んでも変わらない。その範囲を新しい持ち主へ
-// 分け直すこと (不変条件 F の Worker の側、M23o) が、src/client/ に入るまでの既知の欠陥である。溜めた書き込みの条件 (`rows this
-// transaction wrote moved`) は、書き込みの分け直し (M23k、2026-11-18) で消えたので、伏せない (seed 1 から 200 で、断られた L の手順は、
-// 前は溜めた書き込みの 131 とロックを取って読んだ範囲の 49、後はロックを取って読んだ範囲の 119。L の書き込みは行ロックを取るので、
-// 溜めた書き込みの条件の代わりに範囲の条件に当たる)。この断りが分割の置き場所の L に出た実行では、L の手順の違いと最後の表の違いを数えて伏せる (WORKER_REFUSAL)。W と W2 の違いは伏せない。断られた文も、Worker は
-// lease を延ばしてから計画するので (Txn.beat)、ロックの寿命と、L が終わるときの unlock は、断りに依らないからである。
-// 2026-11-18 までは、もう 1 つ、分割に依らない既知の欠陥を伏せていた (RELEASED_AT_PREPARE。2PC の prepare が、ロック読みのロックを確定の前に
+// 伏せるものは、いまはない。2026-11-18 までは、Worker の断りを伏せた (WORKER_REFUSAL)。Worker は、取引が行ロックを取って読んだ範囲
+// (悲観の取引の書き込みの範囲も。since のある範囲) が分割で動いたことを知ると、取引の文と COMMIT を競合で断った (src/client/db.ts の
+// Txn.assertInPlace の範囲の条件: `rows this transaction read under a lock moved`)。その範囲を、使うたびに since のまま新しい持ち主へ
+// 分け直す規則 (不変条件 F の Worker の側、M23o。docs/design-refresh-across-move.md の「不変条件 F の残り」) が入り、伏せるのをやめた。
+// 伏せていた数は、seed 1 から 200 で、74 の実行の 160 の違い (断られた L の手順は 119) である。断りの形は、欠陥のスイッチ
+// refuseMovedLockedRead が戻す。
+// 同じ日までは、もう 1 つ、分割に依らない既知の欠陥を伏せていた (RELEASED_AT_PREPARE。2PC の prepare が、ロック読みのロックを確定の前に
 // 放す。未解決の問題 64。seed 1 から 200 では 4、11、34、59、71、82)。M24d の KEEP_LOCKS で直したので、伏せない
 // (test/locked-read-released-at-prepare.test.ts。欠陥のスイッチ prepareReleasesLocks で戻る)。
 import { split } from "../src/autoscaler";
@@ -87,9 +85,6 @@ const LEASE_MS = LOCK_TTL_MS + LOCK_LEASE_SLACK_MS;
  * 上限を超えた転送は届けずに落とし (転送の失敗は、要求を失敗させない)、報告する。
  */
 const FORWARD_CAP = 200;
-
-/** Worker が、ロックを取って読んだ範囲が動いたために、取引の文を断った (上の「伏せるもの」)。 */
-export const WORKER_REFUSAL = /rows this transaction read under a lock moved to another shard in a split/;
 
 export const LOCK_SHAPES = ["plain", "slowPull", "restart", "idle", "long", "slowLease", "slowRestart", "slowSwap", "wBefore", "chain", "return", "partial"] as const;
 export type LockShape = (typeof LOCK_SHAPES)[number];
@@ -539,36 +534,19 @@ function check(s: LockScript, t: LockTrace): void {
 
 export interface LockReport {
   divergences: string[];
-  /** 分割の置き場所の L に、Worker の断り (WORKER_REFUSAL) が出た実行の、L の手順と最後の表の違い。既知の欠陥として伏せたもの。 */
-  masked: number;
-  /** 分割の置き場所で、Worker が断った L の手順の数 (ロックを取って読んだ範囲が動いた断り)。 */
-  refusals: { "read under a lock": number };
   traces: LockTrace[];
 }
 
-/** L の手順か (W と W2、分割、待ち、再起動は、L の手順ではない)。 */
-const isL = (k: LStep["kind"]) => k === "begin" || k === "lockX" || k === "stmt" || k === "end";
-
-/** seed の台本を全部の置き場所で流して比べる。mask なら、Worker の断りが出た実行の、L の手順と最後の表の違いを伏せて数える。 */
-export async function checkLockSeed(seed: number, o: { mask: boolean }): Promise<LockReport> {
+/** seed の台本を全部の置き場所で流して比べる。 */
+export async function checkLockSeed(seed: number): Promise<LockReport> {
   const s = makeLockScript(seed);
   const traces: LockTrace[] = [];
   for (const p of lockPlacements(s)) traces.push(await runLockPlacement(s, p));
   const label = `seed ${seed} (${s.mode}, ${s.shape}, ${s.lock}, X ${s.X}${s.X2 !== undefined ? `, X2 ${s.X2}` : ""})`;
   const divergences: string[] = [];
   for (const t of traces) for (const x of t.problems) divergences.push(`${label}, ${t.placement.name}: ${x}`);
-  let masked = 0;
   const [unsplit1, unsplit2, splitTrace] = traces as [LockTrace, LockTrace, LockTrace];
-  const refusals = { "read under a lock": 0 };
-  for (const [i, step] of s.steps.entries()) {
-    const r = splitTrace.results[i]?.outcome;
-    if (r?.kind === "error" && isL(step.kind) && WORKER_REFUSAL.test(r.message)) refusals["read under a lock"]++;
-  }
-  const refused = o.mask && refusals["read under a lock"] > 0;
   const sig = (r: StepOut | undefined) => (r === undefined ? "(not run)" : `${keyOf(r.outcome)}${r.blocked ? " blocked" : ""}`);
-  // 断られた実行の W と W2 は、待たされたかと、結果の種類 (行か、誤りの種類) だけを比べる。変えた行の数は、L が確定したかに依る
-  // (insert の W2 は、L の入れた行を書く)。
-  const lockSig = (r: StepOut | undefined) => (r === undefined ? "(not run)" : `${r.outcome.kind === "rows" ? "rows" : r.outcome.cls}${r.blocked ? " blocked" : ""}`);
   for (const [i, step] of s.steps.entries()) {
     const a = sig(unsplit1.results[i]);
     const b = sig(unsplit2.results[i]);
@@ -577,17 +555,14 @@ export async function checkLockSeed(seed: number, o: { mask: boolean }): Promise
     if (a !== b) {
       divergences.push(`${what}: 1 shard ${a}, 2 shards ${b}`);
     } else if (c !== a) {
-      if (refused && isL(step.kind)) masked++;
-      else if (refused && lockSig(unsplit1.results[i]) === lockSig(splitTrace.results[i])) masked++;
-      else divergences.push(`${what}: without a split ${a}, with X's range split ${c}`);
+      divergences.push(`${what}: without a split ${a}, with X's range split ${c}`);
     }
   }
   const fin = (t: LockTrace) => JSON.stringify(t.final);
   if (fin(unsplit1) !== fin(unsplit2)) {
     divergences.push(`${label}: the final tables differ between 1 and 2 shards`);
   } else if (fin(splitTrace) !== fin(unsplit1)) {
-    if (refused) masked++;
-    else divergences.push(`${label}: the final table differs with X's range split`);
+    divergences.push(`${label}: the final table differs with X's range split`);
   }
-  return { divergences, masked, refusals, traces };
+  return { divergences, traces };
 }

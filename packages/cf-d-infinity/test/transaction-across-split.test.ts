@@ -7,8 +7,8 @@
 // ときと同じ扱いである。`not owner` では失敗しない。
 //   1 つ目の試験: 取引は、分割の前のスナップショットのまま、動いた範囲を読み直し、動いた行を書いて確定する。
 //   2 つ目の試験: 別の接続が動いた行を書けば、確定が競合で失敗し、書かなければ確定する (失敗の理由は、書き込みで、分割ではない)。
-// 分割の前に、動く行を書いた取引は、溜めた書き込みを新しい持ち主へ分け直す規則がまだないので、競合で断られる
-// (test/open/transaction-own-write-moved-before-split.test.ts)。
+// 分割の前に、動く行を書いた取引も、2026-11-18 から続けられる (溜めた書き込みと、行ロックを取って読んだ範囲を、使うたびに新しい持ち主へ
+// 分け直す。M23k と M23o。test/transaction-own-write-moved-before-split.test.ts)。
 // 直す前は、新しい持ち主が、移動の前の時刻の読みと確かめを `read too old: moved at m` で断り、取引は時点を進められず、文が失敗した。
 import { describe, expect, it } from "vitest";
 import { split } from "../src/autoscaler";

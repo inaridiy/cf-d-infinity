@@ -1,5 +1,5 @@
-// 未解決 (計画書の未解決の問題 37 の続き): 移行の道具が表を作り直す取引 (新しい表を作り、古い表の行を写し、古い表を DROP し、名前を
-// 変える) は、写した後に、写した範囲が分割で動くと、誰も古い表に書いていなくても、DROP が失敗する。
+// 移行の道具が表を作り直す取引 (新しい表を作り、古い表の行を写し、古い表を DROP し、名前を変える) は、写した後に、写した範囲が分割で
+// 動いても、誰も古い表に書いていなければ、DROP を通して確定する (計画書の未解決の問題 37 の続き。2026-11-18 に直した)。前は DROP が失敗した。
 //
 // 見つけたのは、生成器 6 (test/rebuild-across-split.ts、test/ddl-concurrent.test.ts の 8。2026-11-17)。分割がなければ、同じ取引は確定する。
 // 成否が置き場所で変わる (AGENTS.md の規則 4)。
@@ -12,15 +12,16 @@
 // 前の確かめも、同じ規則で通す」)。
 // 2026-11-17 から、確定の検証と DROP の前の確かめは、読んだ範囲をいまの持ち主へ送る。その後は、写した行 (新しい表への書き込み) が分割で
 // 動いたという競合で落ちた。2026-11-18 から、溜めた書き込みは行ごとに持ち、いまの持ち主へ送る (M23k)。いまは、写す取引が SQL の BEGIN の
-// 取引なので、写した行の範囲 (行ロックを取って読んだ範囲) が動いたという競合で落ちる (不変条件 F。行ロックを運ぶ規則)。F の後も、新しい
-// 持ち主が、受け持ち始めた時刻より前からの確かめに答えるまで (不変条件 B と D) 通らない。
+// 取引なので、写した行の範囲 (行ロックを取って読んだ範囲) が動いたという競合で落ちた (Worker の Txn.assertInPlace)。同じ日に、その範囲も、
+// 確かめと確定に送るたびに、いまの持ち主へ since のまま分け直すようになり (docs/design-refresh-across-move.md の「不変条件 F の残り」の
+// 「Worker の側の規則 (M23o)」)、新しい持ち主が、受け持ち始める前の窓を前の持ち主に尋ねて通す (不変条件 B と D)。
 // 不変条件: 確かめの窓 (確定の検証、DROP の前の確かめ) は、その行を受け持ったシャードの記録を全部通る (不変条件 D)。持ち主は、シャードの
 // 確かめの経路と、Worker の宛先の決め直し。
 import { describe, expect, it } from "vitest";
-import { split } from "../../src/autoscaler";
-import { Db } from "../../src/client/db";
-import { SUBSLOTS } from "../../src/routing";
-import { SimCluster } from "../sim";
+import { split } from "../src/autoscaler";
+import { Db } from "../src/client/db";
+import { SUBSLOTS } from "../src/routing";
+import { SimCluster } from "./sim";
 
 const outcome = (p: Promise<unknown>) => p.then(() => "ok", (e: Error) => e.message);
 

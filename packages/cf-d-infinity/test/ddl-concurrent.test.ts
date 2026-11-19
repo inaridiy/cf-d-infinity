@@ -1101,15 +1101,14 @@ for (const kind of oldReadKinds) {
 //
 // 作り直す取引の、写す文が古い表を読んだ後、DROP の前に、読んだ範囲を分割する。別の接続は、分割の前か後に古い表へ書くか、書かない。
 // DROP は、書き込みがあれば断られ (古い表に書き込みが残る)、なければ通らなければならない。foundation-4 (517b674) のコードは、書き込みの
-// ない DROP も、写した区切りの確定の検証と DROP の前の確かめを、読んだときのシャードへ送るので断る (未解決の問題 37、M23i の
-// m23i_red_no_rehome。test/open/rebuild-across-split.test.ts)。既定の実行は、その断りを数えて許し、最後の試験が、断りがまだ起きることを
-// 確かめる (起きなくなったら、直ったので、許すのをやめる)。OPEN=1 では許さない。
+// ない DROP も、写した区切りの確定の検証と DROP の前の確かめを、読んだときのシャードへ送るので断った (未解決の問題 37、M23i の
+// m23i_red_no_rehome。test/rebuild-across-split.test.ts)。その後も、写した行の範囲 (行ロックを取って読んだ範囲) が動いたという Worker の
+// 競合で断った。2026-11-18 に、その範囲も分け直すようになり (M23o)、許すのをやめた。
 describe("8. A table rebuilt in a transaction while the range its copy read splits (generator 6)", () => {
-  const OPEN = Boolean(process.env.OPEN);
   const defaults = Array.from({ length: 16 }, (_v, i) => i + 1);
   const runs = new Map<number, Promise<RebuildRun>>();
   const once = (seed: number) => {
-    if (!runs.has(seed)) runs.set(seed, rebuildAcrossSplit(seed, { strict: OPEN }));
+    if (!runs.has(seed)) runs.set(seed, rebuildAcrossSplit(seed));
     return runs.get(seed)!;
   };
   for (const seed of seedsOr(defaults)) {
@@ -1118,7 +1117,7 @@ describe("8. A table rebuilt in a transaction while the range its copy read spli
       expect(r.wrong, r.shape).toEqual([]);
     });
   }
-  it("moves the range the copy read before the DROP, with and without writes, and still meets the known refusal", async () => {
+  it("moves the range the copy read before the DROP, with and without writes", async () => {
     const all = await Promise.all(defaults.map(once));
     const count = (f: (r: RebuildRun) => boolean) => all.filter(f).length;
     const wrote = (r: RebuildRun) => r.writes.before + r.writes.after > 0;
@@ -1129,7 +1128,6 @@ describe("8. A table rebuilt in a transaction while the range its copy read spli
         `DROP: ${JSON.stringify(Object.fromEntries([...new Set(all.map((r) => r.drop.replace(/\d+/g, "#").slice(0, 50)))].map((k) => [k, all.filter((r) => r.drop.replace(/\d+/g, "#").slice(0, 50) === k).length])))}`,
     );
     expect({ moved: count((r) => r.moved && wrote(r)) > 0, quiet: count((r) => r.moved && !wrote(r)) > 0 }).toEqual({ moved: true, quiet: true });
-    if (!OPEN) expect(count((r) => r.refusedWithoutWrites), "the known refusal (test/open/rebuild-across-split.test.ts) no longer happens; stop tolerating it").toBeGreaterThan(0);
   });
 });
 
