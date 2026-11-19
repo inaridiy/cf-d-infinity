@@ -31,7 +31,7 @@ red と green は同じ core モジュールを `const` フラグで切り替え
 |---|---|---|---|---|---|
 | M1 `m1_green` | `serializable` | 2 shard, 4 key, 2 txn, tick 上限 2 | 635,205 (生成 1,362,029) | 19 | No violation |
 | M1 `m1_green3` | `serializable` | 同上、3 txn | 25 分で打ち切り: 2.4 億 distinct、キュー 4,000 万 | 19 (未完) | 未完 (違反は見つかっていない。完全探索ではない) |
-| M1 `m1_red_a`〜`e`, `g` | `serializable` | 同上 | 各 3〜30 万で反例 | 13〜14 | 反例 (6 本すべて) |
+| M1 `m1_red_a`、`m1_red_b`、`m1_red_c`、`m1_red_d`、`m1_red_e`、`m1_red_g` | `serializable` | 同上 | 各 3〜30 万で反例 | 13〜14 | 反例 (6 本すべて) |
 | M2 `m2_green` | `atomicVisibility` | M1 と同じ | 635,205 | 19 | No violation |
 | M2 `m2_red` | `atomicVisibility` | 同上 | 295,642 で反例 | 13 | 反例 |
 | M3 `m3_green` | `recovery` | 参加者 2、restart 2 回まで | 12,488 | 22 | No violation |
@@ -46,7 +46,7 @@ red と green は同じ core モジュールを `const` フラグで切り替え
 | M6 `m6_red_dirty` / `m6_red_resolved` / `m6_red_skew` | `watermarkSafe` | 同上 (skew は SKEW 2) | 反例 | | 反例 |
 | M6 `m6_red_skew` | `watermarkSafeOrDetected` | SKEW 2 | 90,863,609 (569 s、HEAVY) | 24 | No violation (遅延検出で補える) |
 | M5b `m5b_green` | `migrationSafe` | P/C、group 2、write 2、intent 1、worker 2、tick 2、T 0..6 | 9,719,448 (生成 9,692 万。`finishRange` を足す前は 9,512,226) | 22 | No violation |
-| M5b `m5b_red_s3` / `_s3_parent` / `_p2` / `_p2_window` / `_intents` | `migrationSafe` | 同上 | 反例 | | 反例 (5 本すべて) |
+| M5b `m5b_red_s3` / `m5b_red_s3_parent` / `m5b_red_p2` / `m5b_red_p2_window` / `m5b_red_intents` | `migrationSafe` | 同上 | 反例 | | 反例 (5 本すべて) |
 | M5b `m5b_green_range` | `migrationSafe` (`noWriteBelowRead` を含む) | 同上で T 0..3、答えた読みの時刻を覚える、範囲の移動を終える手順あり | 8,306,186 (76 s) | | No violation |
 | M5b `m5b_red_range` | `noWriteBelowRead` | 同上、移動を終えるときに親の時計を子へ渡さない | 25,013 で反例 | | 反例 |
 | M5b `m5b_red_emptied` | `readConsistent` | P/C、group 2、write 2、intent 1、worker 2、tick 2、T 0..4、行を全部消す書き込みをグループごとに 1 回。床なし (2026-11-14 の実装) | 約 4 万で反例 | 最短の反例は 6 手 | 反例 (実装の欠陥) |
@@ -60,15 +60,15 @@ red と green は同じ core モジュールを `const` フラグで切り替え
 | M5c `m5c_red_clear_at_start` | `deliveredApplied` / `noLostWrite` | 段 4 のコード: 戻る移動の start で「渡した」印を外す | 49 / 112 で反例 | | 反例 (2 本とも) |
 | M5c `m5c_red_follow_stale` | `boundedForwards` | 段 4 より前のコード: 転送の記録を全部たどる | 100 で反例 | | 反例 |
 | M5c `m5c_red_rehand` | `handsUnderFence` / `boundedForwards` | 問題 55: 終わった移動の遅れた pull に、範囲が戻った親がグループを渡し直す | 68 / 158 で反例 | | 反例 (2 本とも) |
-| M5d `m5d_green_return` / `_chain` / `_return3` / `_groups` | `m5dSafe` (`_return` と `_chain` は `m5dLive` (時相) も) | シャード 3、範囲 1 つ。移動の列は 0 → 1 → 0 / 0 → 1 → 2 / 0 → 1 → 0 → 1 (取引なし) / 0 → 1 → 0 でグループ 2 つ (持ち主の書き込みと再起動なし)。ほかは、グループ 1 つ、取引 1 つ、持ち主の書き込みと削除、再起動 1 回 | 137,091 / 141,993 / 101,154 / 319,104 | 32 / 32 / 36 / 40 | No violation |
-| M5d `m5d_code_return` / `_chain` / `_return3` | `deliveredApplied`、`ownerHasTruth`、`markMatchesRecord` / `deliveredApplied`、`ackWillLand`、`movesClose` (時相) / `ownerHasTruth` | `5808b08` のコード: 親の規則も子の規則もなく、印は手ごとに書き換える (類の 1 から 7) | 反例 | | 反例 (7 本すべて) |
-| M5d `m5d_code_parent_rule` / `_parent_rule3` / `m5d_code_child_rule` / `m5d_code_derived_return` / `_derived_return3` | `deliveredApplied` / `ownerHasTruth` / `deliveredApplied`、`ownerHasTruth` / `rowsOnlyAtOwner`、`ackWillLand`、`ownerHasTruth` / `ownerHasTruth` | `5808b08` のコードに、親の規則だけ / 子の規則だけ / 印の関数だけを入れる | 反例 | | 反例 (8 本すべて) |
+| M5d `m5d_green_return` / `m5d_green_chain` / `m5d_green_return3` / `m5d_green_groups` | `m5dSafe` (`m5d_green_return` と `m5d_green_chain` は `m5dLive` (時相) も) | シャード 3、範囲 1 つ。移動の列は 0 → 1 → 0 / 0 → 1 → 2 / 0 → 1 → 0 → 1 (取引なし) / 0 → 1 → 0 でグループ 2 つ (持ち主の書き込みと再起動なし)。ほかは、グループ 1 つ、取引 1 つ、持ち主の書き込みと削除、再起動 1 回 | 137,091 / 141,993 / 101,154 / 319,104 | 32 / 32 / 36 / 40 | No violation |
+| M5d `m5d_code_return` / `m5d_code_chain` / `m5d_code_return3` | `deliveredApplied`、`ownerHasTruth`、`markMatchesRecord` / `deliveredApplied`、`ackWillLand`、`movesClose` (時相) / `ownerHasTruth` | `5808b08` のコード: 親の規則も子の規則もなく、印は手ごとに書き換える (類の 1 から 7) | 反例 | | 反例 (7 本すべて) |
+| M5d `m5d_code_parent_rule` / `m5d_code_parent_rule_return` / `m5d_code_parent_rule3` / `m5d_code_child_rule` / `m5d_code_child_rule3` / `m5d_code_derived_return` / `m5d_code_derived_return3` | `deliveredApplied` / `ownerHasTruth` / `deliveredApplied`、`ownerHasTruth` / `rowsOnlyAtOwner`、`ackWillLand`、`ownerHasTruth` / `ownerHasTruth` | `5808b08` のコードに、親の規則だけ / 子の規則だけ / 印の関数だけを入れる | 反例 | | 反例 (8 本すべて) |
 | M5d `m5d_code_child_rule_chain` / `m5d_code_derived_chain` | `m5dData` | 同上で、戻らない列 (0 → 1 → 2)。子の規則だけ / 印の関数だけ | 86,509 / 84,009 | | No violation |
 | M5d `m5d_red_rehand` / `m5d_red_late_ack` | `handsUnderFence`、`noFailedWrite` / `handsUnderFence` | 緑から、親の規則 (pull) / ack の規則だけを外す | 反例 | | 反例。`m5d_red_rehand` の `m5dData` (178,031) と `m5d_red_late_ack` の `m5dOutcome` (177,129。HEAVY) は No violation |
 | M5d `m5d_red_child_stale` / `m5d_red_finished_refusal` / `m5d_red_ask_once` | `ownerHasTruth`、`receivesUnderIncoming` / `noMoveRefusal` / `noMoveRefusal` | 緑から、子の規則 / 「渡し終えた」は答え / 尋ね直しを外す | 反例 | | 反例 (4 本すべて) |
 | M5d `m5d_red_boot_differs` / `m5d_red_mark_before_write` | `marksDerived`、`deliveredApplied` / `markMatchesRecord` | 印を手ごとに書き換える / 書き込みより前に付ける。どちらも、親の規則も外す | 反例 | | 反例。`m5d_red_boot_differs` の `markMatchesRecord` (356,402。HEAVY) は No violation |
-| M5d `m5d_marks_return` / `_chain` (HEAVY) | `m5dSafe` | 親の規則と子の規則があり、印は `5808b08` のとおりに書き換える | 137,091 / 141,993 | | No violation |
-| M5d `m5d_prototype_return` / `_return3` | `m5dOutcome` / `noMoveRefusal`、`m5dData` (HEAVY) | 読み直しの試作: 親の規則 (pull だけ)、子の規則、「渡し終えた」は答え。ack と文の尋ね方は `5808b08` のまま | 177,129 / 反例、318,128 | | `m5dOutcome` と `m5dData` は No violation。`noMoveRefusal` は反例 |
+| M5d `m5d_marks_return` / `m5d_marks_chain` (HEAVY) | `m5dSafe` | 親の規則と子の規則があり、印は `5808b08` のとおりに書き換える | 137,091 / 141,993 | | No violation |
+| M5d `m5d_prototype_return` / `m5d_prototype_return3` | `m5dOutcome` / `noMoveRefusal`、`m5dData` (HEAVY) | 読み直しの試作: 親の規則 (pull だけ)、子の規則、「渡し終えた」は答え。ack と文の尋ね方は `5808b08` のまま | 177,129 / 反例、318,128 | | `m5dOutcome` と `m5dData` は No violation。`noMoveRefusal` は反例 |
 | M7 `m7_green` | `restoreCorrect` | shard 2、APPROX 1、MARGIN 1、now 0..4、write 2/shard | 46,114,036 (生成 1.5 億、123 s) | 26 | No violation |
 | M7 `m7_red` | `restoreCorrect` | 同上 | 反例 | | 反例 |
 
@@ -83,12 +83,12 @@ red と green は同じ core モジュールを `const` フラグで切り替え
 | M8 `m8_red_latest` | `fcw` | 同上 | 387 | 8 | No violation |
 
 | M9 `m9_green` | `protocolSafe` (= serializable ∧ atomicVisibility ∧ writeSerial ∧ noDeadlock ∧ atomicWrites)、`noLostWakeup`、`noYoungDie` | 2 txn、11 テンプレート、tick 1、ロック TTL / 再起動 / 待ち行列あり | 1,365,302 | 22 | No violation |
-| M9 `m9_red_*` (9 本) | `protocolSafe` / `noYoungDie` | 同上 | 反例 | | 反例 |
+| M9 `m9_red_ro_skip` / `m9_red_second_f` / `m9_red_imm_read_t` / `m9_red_skip_lost` / `m9_red_f_is_t` / `m9_red_wound_prepared` / `m9_red_no_pred` / `m9_red_prepare_waits` / `m9_red_wait_die` (9 本) | `protocolSafe` / `noYoungDie` | 同上 | 反例 | | 反例 |
 | M9 `m9_green3` | `noLostWakeup` | 3 txn、他は `m9_green` と同じ | 2.2 億以上 (未完了) | 16 まで全探索 | 違反なし。深さ 17 の途中でディスク (約 42 GB) が尽きて中断。全探索の証明ではない。`check.sh` には含めない |
 | M9 `m9_green3` (ランダム探索) | `noLostWakeup` | 同上。`quint run --max-steps=40 --max-samples=3000000` | 約 300 万本の経路 (最長 33 手) | | 違反なし。同じ設定で `m9_red_leave_silent` の反例は 6 秒で見つかる |
 | M9 `m9_impl_wake` / `m9_red_leave_silent` | `noLostWakeup` | 実装どおりの起こし方 / 去るとき起こさない (3 txn) | 反例 | | 反例 (実装の欠陥) |
 | M10 `m10_green` | `safe` (= noCommitAfterIgnored ∧ noLostCommit) | 取引 2 件、時計 0〜6、保持 R = 3、受付年齢 G = 1、anchor 再起動と COMMIT の再配送あり | 94,653 | 25 | No violation |
-| M10 `m10_red_*` (3 本) | `safe` | 年齢の検査なし / 適用前の記録を消す / G ≥ R | 反例 | | 反例 |
+| M10 `m10_red_no_guard` / `m10_red_gc_undone` / `m10_red_guard_too_long` (3 本) | `safe` | 年齢の検査なし / 適用前の記録を消す / G ≥ R | 反例 | | 反例 |
 | M11 `m11_green` | `schemaSafe` (= indexComplete ∧ noDangling ∧ uniqueSafe ∧ noLostWrite ∧ noResurrect) | shard 2、行 2、値 0〜2、取引 2 件、DDL は CREATE INDEX (グローバル) 1 本、修正案あり | 790,150 (生成 2,564,343、7 s) | 21 | No violation |
 | M11 `m11_green_unique` | `schemaSafe` | 同上、DDL は CREATE UNIQUE INDEX | 643,171 (生成 2,143,445、5 s) | 21 | No violation |
 | M11 `m11_green_unique_colocated` | `schemaSafe` | 同上、2 行とも S1 (取引は 1 シャードだけ) | 36,495 (生成 118,777、2 s) | 15 | No violation |
@@ -133,8 +133,11 @@ witness (vacuous でないことの確認。`not(到達したい状態)` を inv
 | M5b | `witnessEmptiedWritten` (`m5b_green_floor`) | 親が移動の前に空にしたグループを、子が到着なしで受け持ち、その後で子が書き込みを受理した |
 | M5b | `witnessEmptiedRead` (`m5b_green_floor_clock`) | 親が移動の前に空にしたグループを、子が床以上の T で答えた (床があっても、読みを全部断ってはいない) |
 | M5b | `witnessSecondHopWritten` / `witnessSecondHopEmptied` (`m5b_green_floor_resplit`) | 範囲を移し直した後で、新しい子が全部のグループを受け持って書き込みを受理した / 最初の親が空にしたグループを、新しい子が到着なしで受け持った |
+| M5b | `witnessLateFinish` (`m5b_green_floor_clock`) | 渡した空のグループの応答が飛んでいる間に親が終え、子が受け持った範囲に書き込みを受けた |
 | M7 | `witnessRestoredNonEmpty` | 全シャードを復元し、復元結果が空でない |
+| M8 | `witnessAdmitAfterRestart` | 再起動で索引を失い `__log` から再構築した後に新しい書き込みを受理する |
 | M9 | `witnessPessWaitedCommit` / `witnessWoundTaken` / `witnessImmROValidated` / `witnessSecondDml` | 待った悲観取引が commit、wound で奪う、IMMEDIATE 読み取り専用が検証を通して commit、2 回目の DML を経て commit |
+| M10 | `witnessGc` | anchor の記録が保持時間 R 経過で GC される |
 | M11 | `witnessPublicWithWriters` | DDL の途中に、index を知らない計画の取引と write-only の計画の取引が 1 件ずつ確定し、index が 2 行とも持って public になる |
 | M11 | `witnessStaleRejected` | 古い catalog の要求がシャードに拒否され、index は public になる |
 | M11 | `witnessCrossDuringDdl` | 2PC の取引が DDL の途中で確定し、両方のシャードに適用された後で public になる |
@@ -148,6 +151,7 @@ witness (vacuous でないことの確認。`not(到達したい状態)` を inv
 | M14 | `witnessDroppedAfterWrites` / `witnessRefusedByCheck` | 別の接続の書き込みの後で DROP まで進む / copy の後の書き込みを見つけて禁止を取り消す |
 | M15 | `witnessRecordedBeforeAndServed` / `witnessRecordedAfterDeath` | 分割の前に記録された版で分割が始まり、子へ移った行がグループの到着で読める / 分割を進める側が枠を取った後で止まっても、期限で枠が消え、DDL が記録される |
 | M16 | `witnessBothApplied` | 2 つの取引がどちらも確定して、本体へ適用される |
+| M17 | `witnessOneCommittedOneRefused` / `witnessConcurrent` / `witnessResend` | 違う中身の 2 つの続きの一方が確定し他方が競合で断られる / 2 つの実行が並行に進む / 同じ中身の再送で同じ結果が返る |
 
 ## 新しく見つかった設計バグ (M1、green が破れた)
 
@@ -185,7 +189,7 @@ S3 の字義そのものの反例 (`m5b_red_s3`, `m5b_red_s3_parent`) は報告�
 
 ### M5b: 親が空にしたグループを、古い読みの時刻で子に読む (範囲の床)
 
-`m5b_red_emptied.counterexampleTest`。2026-11-14 の実装の欠陥である。実装では `packages/cf-d-infinity/test/open/old-read-of-emptied-group.test.ts` が再現する。
+`m5b_red_emptied.counterexampleTest`。2026-11-14 の実装の欠陥である。実装では `packages/cf-d-infinity/test/old-read-of-emptied-group.test.ts` が再現する。
 
 行のあるグループは、pull が時刻 m を運び、子は T < m の読みを ReadTooOld で断る。親が fence の前に行を全部消したグループは、行がないので pull されず、m を運ばない。範囲の移動が終わると、子はそのグループを到着なしで受け持つ。子にはそのグループの履歴がないので、どの T の読みにも「行なし」と答える。
 
@@ -444,7 +448,7 @@ backfill の読みが新しい版の要求なので、読まれたシャード�
 
 ### M12 `m12_unique_index_build.qnt` — 行のある表に、シャードをまたぐ UNIQUE の index を作る
 
-2026-11-11 に書いた。M11 が通っているのに、実装は index を壊した (`test/ddl-concurrent.test.ts` の seed 100 と 364、`test/open/unique-index-build.test.ts`)。
+2026-11-11 に書いた。M11 が通っているのに、実装は index を壊した (`test/ddl-concurrent.test.ts` の seed 100 と 364、`test/unique-index-build.test.ts`)。
 M11 は index を (値, 行) の組の集合として持ち、項目を消すときに行を名指しする。
 実装の index は値を主キーにした 1 行で、行が値を手放すと、その値の項目を、誰のものかを確かめずに消す。
 M12 は index を実装と同じ形で持つ。
@@ -519,7 +523,7 @@ invariant は 5 つである。
 
 2026-11-11 に書いた。
 取引の書き込みは COMMIT まで Worker の手元に溜まり、DDL は取引の中でもその場で全シャードに効く。
-何もしなければ、効く順序が書いた順序と入れ替わる。表を作り直す移行では、行を写す前に古い表が消え、行が全部消える (`test/open/migration-tools.test.ts`)。
+何もしなければ、効く順序が書いた順序と入れ替わる。表を作り直す移行では、行を写す前に古い表が消え、行が全部消える (`test/migration-tools.test.ts`)。
 
 決めた設計は 2 つの規則である。
 
@@ -569,8 +573,8 @@ invariant は 4 つである。
 
 ### M15 `m15_maintenance_slot.qnt` — 表定義の変更とシャードの分割の順序 (不変条件 4)
 
-2026-11-11 に書いた。分割の間、親と子は DDL を適用しない。分割の途中に新しい版が記録されると、その版で計画した要求を、親と子が分割の終わりまで断る (`test/open/ddl-vs-split-race.test.ts`)。
-子が親より古い版で受け取り始めると、子へ移った行を読めない。要求は、グループを取りに行く前に版を確かめ、子はグループが届いたときにだけ親の版へ追いつくからである (`test/open/child-behind-parent.test.ts`)。
+2026-11-11 に書いた。分割の間、親と子は DDL を適用しない。分割の途中に新しい版が記録されると、その版で計画した要求を、親と子が分割の終わりまで断る (`test/ddl-vs-split-race.test.ts`)。
+子が親より古い版で受け取り始めると、子へ移った行を読めない。要求は、グループを取りに行く前に版を確かめ、子はグループが届いたときにだけ親の版へ追いつくからである (`test/child-behind-parent.test.ts`)。
 
 決めた設計は、Meta が持つ保守の操作の枠である。分割は、全シャードが最新の版を適用した後で枠を取り、Meta が返す版を使う。枠は分割どうしでは共有でき、DDL (index の作成と DROP の前の禁止を含む) とは排他である。枠は、子が受け取り終えた後で返す。
 
@@ -722,9 +726,9 @@ TLC は、`m5d_code_return` の `deliveredApplied` の反例として、類の 1
 
 | 入れた条件 | インスタンス | 起きなくなる類 | 残る類 |
 |---|---|---|---|
-| 親の規則 | `m5d_code_parent_rule`、`_parent_rule_return`、`_parent_rule3` | 1 から 5 | 6 と 7。親の側の規則だけでは止まらない。類の 4 と 5 の害 (phase 2 が転送されない、ack が数えられない) も、7 の道 (生きた fence の下で渡した空のグループの応答が遅れる) から起きる |
-| 子の規則 | `m5d_code_child_rule`、`_child_rule_chain`、`_child_rule3` | 4 から 7 (戻らない列は `m5dData` が緑) | 1、2、3。2 が残るのは、子が、捨てた応答にも ack を送るからである (`fetchStep` の形) |
-| 印の関数 | `m5d_code_derived_return`、`_derived_chain`、`_derived_return3` | 1、4、5 (戻らない列は `m5dData` が緑)。7 は、到着の記録が後から付くが、印は消えない | 6。2 は、持ち主の行は消えないが、行が前の子にも入る。3 は、書き込みの失敗だけが残る。TLC は、類の 7 つにない順序も見つけた (下) |
+| 親の規則 | `m5d_code_parent_rule`、`m5d_code_parent_rule_return`、`m5d_code_parent_rule3` | 1 から 5 | 6 と 7。親の側の規則だけでは止まらない。類の 4 と 5 の害 (phase 2 が転送されない、ack が数えられない) も、7 の道 (生きた fence の下で渡した空のグループの応答が遅れる) から起きる |
+| 子の規則 | `m5d_code_child_rule`、`m5d_code_child_rule_chain`、`m5d_code_child_rule3` | 4 から 7 (戻らない列は `m5dData` が緑) | 1、2、3。2 が残るのは、子が、捨てた応答にも ack を送るからである (`fetchStep` の形) |
+| 印の関数 | `m5d_code_derived_return`、`m5d_code_derived_chain`、`m5d_code_derived_return3` | 1、4、5 (戻らない列は `m5dData` が緑)。7 は、到着の記録が後から付くが、印は消えない | 6。2 は、持ち主の行は消えないが、行が前の子にも入る。3 は、書き込みの失敗だけが残る。TLC は、類の 7 つにない順序も見つけた (下) |
 
 類の 7 つは、類の全部ではない。
 印の関数だけの形 (`m5d_code_derived_return`) で、TLC は、類にない順序を 2 つ見つけた。
@@ -1362,7 +1366,7 @@ witness は 7 つで、印を持つ同じ設定 (`m22_track`、`m22_track_split`
 
 約束 (`docs/sql-language.md` の「取引」) は、取引が途中の範囲の移動をまたいで続くことである。
 動いた行への文は新しい持ち主へ行き、動いた範囲を移動の時刻より前の T で読む文は、それまでの読みが今も成り立てば T を進め、成り立たなければ競合になる。
-今のコードは、親が渡した区間の確かめを `NotOwner` で断り、子が床より小さい T の確かめを `ReadTooOld` で断るので、移動をまたいだ取引は失敗する (`test/open/transaction-across-split.test.ts`)。
+今のコードは、親が渡した区間の確かめを `NotOwner` で断り、子が床より小さい T の確かめを `ReadTooOld` で断るので、移動をまたいだ取引は失敗する (`test/transaction-across-split.test.ts`)。
 親の記録だけで確かめると、子が受け取った後に確定した書き込みを見落とす。
 M5b、M18、M19 は、読みと blind write だけを扱い、読みと書き込みの両方をする取引の検証をモデルにしていなかった。
 
@@ -1714,7 +1718,7 @@ witness は 6 つで、どれも到達した。
 2026-11-16 に書かれた。
 2 回目の実装の枝 (main に入れていない) のモデルを、そのまま持ってきた (2026-11-17)。
 M23g と M23j が、ここで決めた「残した版」に頼るからである。
-ファイルの先頭の注記が挙げる再現 (`test/open/old-read-overlay-after-log-truncation.test.ts`) は、その枝にだけある。
+ファイルの先頭の注記が挙げる再現 (`old-read-overlay-after-log-truncation.test.ts`、当時は `test/open/` に置いていた) は、その枝にだけあり、いまの木にはない。
 
 M23c の古い読みでは、いまの持ち主は、受け持ち始めた時刻 m より前の T の読みを前の持ち主に尋ね、自分の記録の T 以下の版を重ねる。
 M23c の記録は、版を c と `logLowWater` で比べて切り詰めた。
@@ -2456,8 +2460,8 @@ M23j と M23f の本体を写し、定数を足した (M23l と同じ作り方�
 
 | 種類 | インスタンス | 性質 | 到達状態数 (distinct) | 確かめること |
 |---|---|---|---|---|
-| green | `m23j2_mixed_rename`、`_recreate`、`_addcol` | `m23jSafe` | 各 361,418 | 問い (1) の前半。イメージに変更を当てない形で、床をシャードごとに混ぜる (`FLOOR` = 4、`SCOPE` = 0、持ち主も前の持ち主も見る)。書き手 W 2 つと Y、切り詰め 1 回、行が初めにある形とない形 |
-| green | `m23j2_scope_rename`、`_recreate`、`_addcol` | `m23jSafe` | 各 361,418 | 問い (1) の後半。イメージの床を、イメージで答える読みにだけ掛ける (`SCOPE` = 1) |
+| green | `m23j2_mixed_rename`、`m23j2_mixed_recreate`、`m23j2_mixed_addcol` | `m23jSafe` | 各 361,418 | 問い (1) の前半。イメージに変更を当てない形で、床をシャードごとに混ぜる (`FLOOR` = 4、`SCOPE` = 0、持ち主も前の持ち主も見る)。書き手 W 2 つと Y、切り詰め 1 回、行が初めにある形とない形 |
+| green | `m23j2_scope_rename`、`m23j2_scope_recreate`、`m23j2_scope_addcol` | `m23jSafe` | 各 361,418 | 問い (1) の後半。イメージの床を、イメージで答える読みにだけ掛ける (`SCOPE` = 1) |
 | red | `m23j2_scope_red_owner_skips` | `readAtT` | 2,060 で反例 | 同上で、持ち主が尋ねた部分に自分の床を見ない。Y が P に行を作る intent を置き、intent だけが C へ運ばれ、C が受け持ち始める前の c で適用する (残した版)。RENAME TO の後、P は渡した行を持たないので床を置かず、C が重ねる版は前の名前のままで見つからない |
 | red | `m23j2_mixed_red_owner_skips` | `readAtT` | 2,060 で反例 | 同上を、混ぜた形 (`SCOPE` = 0) で |
 | red | `m23j2_mixed_red_former_skips` | `readAtT` | 6,258 で反例 | 前の持ち主が床を見ない。渡した行が前の名前のままで見つからない |
@@ -2509,7 +2513,7 @@ HEAVY=1 のときだけ流すもの: 写しの確かめ 3 つ、`_recreate` の 
 取引の書き込みは、COMMIT まで Worker に溜まり、溜める鍵は、文を答えたシャードである (`Txn.buffer(shard, change)`)。
 不変条件 A の実装は、読んだ範囲を、確かめと確定に送るときに、いまの持ち主へ分け直すが、溜めた書き込みは分け直さない。
 取引の範囲表を取り替えるとき (`Txn.follow`) に、書いた行が動いていれば、競合で断る (`Txn.assertInPlace`)。
-そのため、書いた行が分割で動くと、誰も書いていなくても、取引は失敗する (未解決の問題 57、`test/open/rebuild-across-split.test.ts`)。
+そのため、書いた行が分割で動くと、誰も書いていなくても、取引は失敗する (未解決の問題 57、`test/rebuild-across-split.test.ts`)。
 baton で組み立て直した取引 (`Txn.load`) は、follow を通らずに、いまの範囲表を持つので、断らずに、新しい持ち主へ送る文の overlay から、自分の書き込みを落とす (未解決の問題 49)。
 M23 と M23b の書く取引は、書き込みを 1 つの行で確かめただけで、溜める鍵も savepoint も持たない。
 
@@ -2600,7 +2604,7 @@ HEAVY=1 のときだけ流すもの: `m23k_red_today` の `rehomeSafeOld` (緑�
 
 シャードは行ロックを行と一緒に運ぶ (M23e、M23n) が、取引そのものは、分割の後に続けられない。
 Worker が範囲表を取り替えるとき (`Txn.follow`)、ロックを取って読んだ範囲 (since のある範囲) が動いていれば、競合で断るからである (`Txn.assertInPlace`)。
-再現は `test/open/locked-read-commit-across-split.test.ts` である。
+再現は `test/locked-read-commit-across-split.test.ts` である。
 M23e の Worker は、移動を知らず、移動の後も働いて確定するものとして置いた。M23k は書き込みを分け直すが、行ロックを持たない。
 
 | 条件 (定数) | 決定 | 外したインスタンス | 破れる不変条件 |
@@ -2734,7 +2738,7 @@ HEAVY=1 のときだけ流すもの: `m23l_green_never` の `stmtSafe` (緑、96
 取引の文は、範囲の移動で断られると、範囲表を取り直して計画し直す。
 断られてよい回数は `REROUTES` (3 回) で、送る前の確かめで試みを捨てた回数は `REPLANS` (8 回) で数え、超えた断りは利用者に返る。
 受け取り中の範囲に掛かる取引の文は、`migrating` で断られ、やり直さない。
-どれも、文の成否が、文の間に起きた移動の数で決まる (`test/open/whole-table-read-refused-by-four-moves.test.ts`)。
+どれも、文の成否が、文の間に起きた移動の数で決まる (`test/whole-table-read-refused-by-four-moves.test.ts`)。
 
 | 条件 (定数) | 決定 | 外したインスタンス | 破れる性質 |
 |---|---|---|---|
@@ -2818,7 +2822,7 @@ HEAVY=1 のときだけ流すもの: `m23l_green_never` の `stmtSafe` (緑、96
 #### `m23p_enter_core` (問い 6 の安全性)
 
 M23g は、移動が飛んでいる間 (pull の後、recv の前) の持ち主を 0 とし、入口は `NotOwner` で断るとした。
-実装では、戻る移動の受け取り中のシャードは、自分のスナップショットで範囲を持つので、所有の確かめが `group not arrived` の競合を返す (`test/open/ask-across-move-and-back-while-receiving.test.ts`)。
+実装では、戻る移動の受け取り中のシャードは、自分のスナップショットで範囲を持つので、所有の確かめが `group not arrived` の競合を返す (`test/ask-across-move-and-back-while-receiving.test.ts`)。
 足した条件は `ENTER_NA` 1 つで、入口が、飛んでいる移動の宛先が自分であると知ったときの扱いである。
 
 | `ENTER_NA` | 形 | インスタンス | 破れる性質 |
@@ -3482,7 +3486,7 @@ M24c にないもの。
 当たるのは、ロックを故障で失ったときである。
 取引が x1 (P) と x2 (Q) を書き、P が再起動して、メモリの x1 のロックが消える。
 X の DDL を始めると、P は prepare を適用し、Q は x2 のロックを待つ。
-取引の COMMIT は、P で書き込み禁止に当たる (`test/open/commit-hits-fence-after-lock-loss.test.ts`。いまは、取引が SQLITE_BUSY で失敗する)。
+取引の COMMIT は、P で書き込み禁止に当たる (`test/commit-hits-fence-after-lock-loss.test.ts`。いまは、取引が SQLITE_BUSY で失敗する)。
 
 COMMIT を 1 手にすると、要るものが見えない。
 M24d は、COMMIT を、参加者ごとの prepare と、anchor の決着と、後から届く abort に分けた。
