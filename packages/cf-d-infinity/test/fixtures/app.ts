@@ -271,6 +271,33 @@ export default {
       const ok = await viaHttp("data-token");
       return Response.json({ none: (await viaHttp(null)).status, wrong: (await viaHttp("x")).status, ok: ok.status, rows: ((await ok.json()) as { rows: unknown }).rows });
     }
+    if (name === "d1-rpc") {
+      // Node 側で動かす drizzle-orm/d1/migrator の D1 呼び出しを、workerd の connect(env.DINF_DB) へそのまま中継する。
+      try {
+        const body = (await request.json()) as {
+          op: "all" | "run" | "raw" | "first" | "batch";
+          sql?: string;
+          params?: unknown[];
+          opts?: { columnNames?: boolean };
+          column?: string;
+          statements?: { sql: string; params?: unknown[] }[];
+          bookmark?: string;
+        };
+        const session = connect(env.DINF_DB).withSession(body.bookmark);
+        const stmt = (sql: string, params: unknown[] = []) => session.prepare(sql).bind(...params);
+        let result: unknown;
+        switch (body.op) {
+          case "all": result = await stmt(body.sql!, body.params).all(); break;
+          case "run": result = await stmt(body.sql!, body.params).run(); break;
+          case "raw": result = await stmt(body.sql!, body.params).raw(body.opts); break;
+          case "first": result = await stmt(body.sql!, body.params).first(body.column); break;
+          case "batch": result = await session.batch((body.statements ?? []).map((s) => stmt(s.sql, s.params))); break;
+        }
+        return Response.json({ ok: true, result, bookmark: session.getBookmark() });
+      } catch (e) {
+        return Response.json({ ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+    }
     try {
       return Response.json(await scenarios[name]!(connect(env.DINF_DB), env));
     } catch (e) {

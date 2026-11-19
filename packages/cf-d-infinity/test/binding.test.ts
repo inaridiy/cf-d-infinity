@@ -1,11 +1,17 @@
 // Service Binding の入口 (Database) とクライアント (connect) を、本物の workerd の RPC で確かめる。
 // 同じ Worker の中の binding と、別の Worker からの binding の両方を通す。
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
+import { generateSQLiteDrizzleJson, generateSQLiteMigration } from "drizzle-kit/api";
+import { drizzle } from "drizzle-orm/d1";
+import { migrate } from "drizzle-orm/d1/migrator";
+import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { build } from "esbuild";
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { drizzleMigrationsTable } from "../src/binding";
 // @ts-expect-error -- JavaScript のモジュール
 import { workerBundle } from "../scripts/esbuild-options.mjs";
+import { migrations } from "./drizzle-fixtures";
 import { HTTP_LITERALS, JS_VALUES, shownValue } from "./entry-values";
 
 let mf: Miniflare;
@@ -14,6 +20,40 @@ const call = async (name: string) => {
   const r = await mf.dispatchFetch(`http://x/${name}`);
   return (await r.json()) as Record<string, any>;
 };
+
+/**
+ * workerd の中の connect(env.DINF_DB) を D1Database の形で見せる橋渡し。
+ * drizzle-orm/d1/migrator は node:fs で移行ファイルを読むため Node 側で動かし、
+ * D1 の呼び出し (prepare / batch) を Service Binding 経由の connect(env.DINF_DB) へ送る。
+ */
+function bindingD1() {
+  let bookmark = "0";
+  const rpc = async (payload: Record<string, unknown>) => {
+    const r = await mf.dispatchFetch("http://x/d1-rpc", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...payload, bookmark }),
+    });
+    const out = (await r.json()) as { ok: boolean; result?: unknown; bookmark?: string; error?: string };
+    if (out.bookmark) bookmark = out.bookmark;
+    if (!out.ok) throw new Error(out.error ?? "d1-rpc failed");
+    return out.result;
+  };
+  const make = (sql: string, params: unknown[] = []) => ({
+    sql,
+    params,
+    bind: (...values: unknown[]) => make(sql, values),
+    all: () => rpc({ op: "all", sql, params }),
+    run: () => rpc({ op: "run", sql, params }),
+    raw: (opts?: { columnNames?: boolean }) => rpc({ op: "raw", sql, params, opts }),
+    first: (column?: string) => rpc({ op: "first", sql, params, column }),
+  });
+  return {
+    prepare: (sql: string) => make(sql),
+    batch: (stmts: { sql: string; params: unknown[] }[]) =>
+      rpc({ op: "batch", statements: stmts.map((s) => ({ sql: s.sql, params: s.params })) }),
+  };
+}
 
 beforeAll(async () => {
   await build({
@@ -115,6 +155,72 @@ describe("the Database binding inside the same Worker", () => {
       journal: 2,
     });
     expect(r.duplicate).toMatch(/UNIQUE constraint failed/);
+  });
+
+  it("runs real drizzle-kit migrations (including table rebuild) through Drizzle's D1 driver and connect(env.DINF_DB)", async () => {
+    const v1 = {
+      users: sqliteTable("dk_users", { id: integer("id").primaryKey(), email: text("email").notNull().unique(), name: text("name") }),
+      posts: sqliteTable("dk_posts", { id: integer("id").primaryKey(), userId: integer("user_id").notNull(), title: text("title").notNull() },
+        (t) => [index("dk_posts_user").on(t.userId)]),
+    };
+    const v2 = {
+      ...v1,
+      users: sqliteTable("dk_users", { id: integer("id").primaryKey(), email: text("email").notNull().unique(), name: text("name"), age: integer("age") }),
+    };
+    // 列を NOT NULL + DEFAULT へ変える。drizzle-kit は __new_dk_users を介して表を作り直す移行を作る。
+    const v3 = {
+      ...v2,
+      users: sqliteTable("dk_users", {
+        id: integer("id").primaryKey(), email: text("email").notNull().unique(), name: text("name").notNull().default(""), age: integer("age"),
+      }),
+    };
+    const [s0, s1, s2, s3] = await Promise.all([{}, v1, v2, v3].map((s) => generateSQLiteDrizzleJson(s)));
+    const list = [
+      { tag: "0000_init", sql: await generateSQLiteMigration(s0!, s1!) },
+      { tag: "0001_add_age", sql: await generateSQLiteMigration(s1!, s2!) },
+      { tag: "0002_name_not_null", sql: await generateSQLiteMigration(s2!, s3!) },
+    ];
+    expect(list[2]!.sql.join("\n")).toMatch(/CREATE TABLE `__new_dk_users`/);
+
+    const d1 = bindingD1();
+    const orm = drizzle(d1 as never);
+    const dirUnfixed = migrations([{ tag: "0000_unfixed", sql: ["CREATE TABLE `dk_unfixed` (`id` integer PRIMARY KEY NOT NULL);"] }]);
+    const dirEarly = migrations(list.slice(0, 2));
+    const dirAll = migrations(list);
+    const migrationsTable = "__drizzle_migrations_kit";
+    try {
+      // 事前に drizzleMigrationsTable() を実行しなければ、SERIAL PRIMARY KEY による NULL 主キー拒否が返る。
+      await expect(migrate(orm, { migrationsFolder: dirUnfixed, migrationsTable: "__drizzle_migrations_unfixed" }))
+        .rejects.toThrow(/unsupported: NULL in the primary key column id of __drizzle_migrations_unfixed/);
+
+      await d1.prepare(drizzleMigrationsTable(migrationsTable)).run();
+      await migrate(orm, { migrationsFolder: dirEarly, migrationsTable });
+      await orm.insert(v2.users).values([
+        { id: 1, email: "a@dk", name: "A", age: 30 },
+        { id: 2, email: "b@dk", name: "B", age: 40 },
+        { id: 3, email: "c@dk", name: "C", age: null },
+      ]);
+      await orm.insert(v2.posts).values([{ id: 1, userId: 1, title: "p1" }, { id: 2, userId: 2, title: "p2" }]);
+
+      // 作り直しの移行を流し、行の保持と再実行の冪等性、UNIQUE 制約と既定値を確かめる。
+      await migrate(orm, { migrationsFolder: dirAll, migrationsTable });
+      await migrate(orm, { migrationsFolder: dirAll, migrationsTable });
+      expect(await orm.select().from(v3.users).orderBy(v3.users.id)).toEqual([
+        { id: 1, email: "a@dk", name: "A", age: 30 },
+        { id: 2, email: "b@dk", name: "B", age: 40 },
+        { id: 3, email: "c@dk", name: "C", age: null },
+      ]);
+      expect(await d1.prepare(`SELECT count(*) AS n FROM "${migrationsTable}"`).first("n")).toBe(3);
+      const dupErr = await orm.insert(v3.users).values({ id: 9, email: "a@dk", name: "Z" }).catch((e: Error & { cause?: Error }) => e);
+      expect((dupErr as { cause?: Error }).cause?.message).toMatch(/UNIQUE constraint failed/);
+      await d1.prepare("INSERT INTO dk_users(id, email) VALUES (?, ?)").bind(10, "z@dk").run();
+      expect(await d1.prepare("SELECT name FROM dk_users WHERE id = ?").bind(10).first("name")).toBe("");
+      expect(await d1.prepare("SELECT count(*) AS n FROM dk_posts WHERE user_id = ?").bind(1).first("n")).toBe(1);
+    } finally {
+      rmSync(dirUnfixed, { recursive: true, force: true });
+      rmSync(dirEarly, { recursive: true, force: true });
+      rmSync(dirAll, { recursive: true, force: true });
+    }
   });
 
   it("carries the HLC token as a D1 session bookmark", async () => {
