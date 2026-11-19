@@ -12,7 +12,10 @@
 // view)、ほかは SQLite と同じく unknown database で断る。乱択の検査は test/ddl-names.test.ts にある。どちらの試験も、断った文がないことも
 // 確かめる (test/diff.ts は `unsupported:` の文を飛ばす)。
 import { describe, expect, it } from "vitest";
+import { Db } from "../src/client/db";
+import { readEpochs } from "../src/meta";
 import { diff } from "./diff";
+import { SimCluster } from "./sim";
 
 describe("DDL that names a table or an index in another case than its definition", () => {
   it("drops, alters and skips as SQLite does", async () => {
@@ -31,6 +34,23 @@ describe("DDL that names a table or an index in another case than its definition
     `, 2, [], unsupported);
     expect(problems).toEqual([]);
     expect(unsupported).toEqual([]);
+  });
+
+  // 取引が読んだ表の DROP は、読んだ範囲を確かめてから確定する (mode guard。src/client/db.ts の droppedAfterRead)。消す表は、Meta と同じ
+  // 解釈 (parseDdl) が引いた表である。別の綴りと `main.` で名指しても guard になり、`temp.` の名前は何も名指さない。
+  it("keeps the DROP guard of a transaction that read the table, whatever the spelling", async () => {
+    const c = new SimCluster({ shards: 2 });
+    await new Db(c).ddl("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+    await new Db(c).query("INSERT INTO t VALUES (1, 1), (2, 2)");
+    const db = new Db(c);
+    const outcome = (sql: string) => db.query(sql).then(() => "ok", (e: Error) => e.message);
+    expect(await outcome("BEGIN")).toBe("ok");
+    expect(await outcome("SELECT count(*) FROM t")).toBe("ok");
+    expect(await outcome("DROP TABLE temp.T")).toMatch(/^no such table: temp\.T/);
+    expect(await outcome('DROP TABLE "MAIN".T')).toBe("ok");
+    expect(await outcome("COMMIT")).toBe("ok");
+    const guards = readEpochs(c.metaBackend).flatMap((x) => (x.rec.kind === "prepare" && x.rec.mode === "guard" ? [x.rec.fence] : []));
+    expect(guards).toEqual([["t"]]);
   });
 
   it("creates a table and an index named with the main schema, as SQLite does", async () => {
