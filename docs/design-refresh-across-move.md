@@ -1292,6 +1292,7 @@ M23o (`specs/m23o_rehome_locked_reads.qnt`) は、Worker の側の規則を、�
 この切れで変えたのは `specs/` と文書だけで、`src/` と `test/` は変えていない。
 スイッチの欄の (新) は、まだコードにない名前である。
 シャードの側の規則 (M23n) と、刻みをまたぐ pull の直し方は、同じ日に入れた (この節の最後の「シャードの側を入れたもの」。シャードの側の (新) の名前は、そこで入った)。
+Worker の側の規則 (M23o) も、同じ日に入れた (この節の最後の「Worker の側を入れたもの」)。M23o の表のスイッチの名前は、そのときに決めたもので、(新) と書いた名前から変えた (`refuseMovedLockedRead`、`rehomeOnlyAtFollow`、`dropSinceOnRehome`、`replaceParentInLockShards`、`requireCarriedLock` と、シャードの `trustCarriedLock`)。
 
 #### シャードの側の 3 つの規則 (M23n)
 
@@ -1355,7 +1356,7 @@ L が Y の文を出し (延長の版が 1 つ進む)、応答を通し、W が 
 3. **送るものと宛先**。確定の試みは、取引の範囲表のスナップショット 1 つで、参加者と、分け直す先を決める (M23f)。参加者が `NotOwner` で断れば、範囲表を取り直し、試み全体を計画し直す。延長と unlock の宛先 (`lockShards`) から、ロックを取ったシャードを外さない。親が転送するからである。新しい持ち主へ送った文 (読み直し) がロックを取れば、そのシャードを足す。取り替えるときに新しい持ち主を足すのも安全である (`m23o_green_extend`)。親を新しい持ち主で置き換えてはいけない。pull の応答が飛んでいる間の延長は、via のない要求として子に届き、子は、それを先に届いた転送として覚えない (`forwardArrived` は via のあるものだけを覚える)。Worker は、fence の後 (move-start を適用した範囲表で)、応答が飛んでいる間にも、新しい持ち主を知り得る。
 4. **新しい持ち主が確かめること**。分け直されたロックの範囲と書き込みの窓は (since, いま] である。窓の下限が、受け持ち始めた時刻より前なら、その部分を前の持ち主に尋ねる (不変条件 D の窓を、T ではなく since から始める)。運ばれたロックは、求めないし、信じない。求めると、lease の切れた取引が、誰も書いていなくても、動いた置き場所でだけ断られる (`m23o_red_need_lock`)。信じると、lease の切れた後に別の接続が書き、取引が読み直してロックを取り直したとき、取り直したロックが運ばれ、新しい持ち主は、最初の読みの後の書き込みを見落とす (`m23o_red_trust_lock`。M25 の「COMMIT は lease を信じない」と同じ)。
 
-シャードは、もう 4 をしている、とコードを読んで判断した (since のある範囲を移動をまたいで確かめさせる試験は流していない。Worker が、いまは、そういう範囲を新しい持ち主へ送らないからである)。
+シャードは、もう 4 をしている、とコードを読んで判断した (since のある範囲を移動をまたいで確かめさせる試験は流していない。Worker が、いまは、そういう範囲を新しい持ち主へ送らないからである)。Worker の 1 と 2 を入れたときに、決まった順の試験で確かめた (下の「Worker の側を入れたもの」の「シャードの側の確かめ」)。
 `windowsOf` が窓の下限を `since ?? T` にし、`checkAsks` が、その下限で、前の持ち主に尋ねる部分を決める (`sources` の `at >= start`)。
 Worker の 1 と 2 を入れるときに、`m23o_red_own` の順序 (lease が切れ、W が親で書き、範囲が動き、COMMIT) を決まった順の試験にして、新しい持ち主が W を見つけることを確かめる。
 `rehomeSpans` の説明にある「新しい持ち主は、所有を取引の T で確かめる」は、不変条件 B と D の実装より前のことで、いまの `assertOwned` は時刻で断らない。
@@ -1365,11 +1366,11 @@ M23k の規則 (溜めた書き込みを行ごとに持ち、使うたびに宛�
 
 | 規則 | 緑 | 外した赤 | 破れる不変条件 | スイッチ | 生成器 |
 |---|---|---|---|---|---|
-| 1 | `m23o_green` | `m23o_red_today` (いまのコード) | `outcomeSame`、`failsOnlyOnConflict` | 入れた後に、いまの形に戻すスイッチ `refuseMovedLockedReads` (新) | 再現は `test/open/locked-read-commit-across-split.test.ts`。生成器 8 の L は、どの台本でも X を書くか入れるので、断りは、いつも書き込みの条件である。`BEGIN IMMEDIATE` で読むだけの L がない |
-| 2 (使うたび) | `m23o_green` | `m23o_red_at_follow` | `outcomeSame` (`ROLLBACK TO` が戻した P の書き込みで、COMMIT が断られる) | `rehomeAtFollow` (新) | 生成器 9 (上の「まだない生成器」) の、savepoint の形 |
-| 2 (since のまま) | `m23o_green` | `m23o_red_since_t` (since を落とす。シャードは T から確かめる)、`m23o_red_since_now` (分け直した時刻から) | `outcomeSame` と `failsOnlyOnConflict` (ロックを取る前の書き込みを競合に数える)、`serializable` | `dropRehomedSince` (新)。シャードの `validateFromT` は、どの窓も T から始める、近い形である | 取引が、別の行の文で T を決めてから X をロックし、その間に別の接続が X を書く台本が要る。生成器 8 にはない |
-| 3 | `m23o_green`、`m23o_green_extend` (HEAVY) | `m23o_red_replace_targets` | `stmtKeeps`、`outcomeSame` (HEAVY)。`endReleases` は破れない (unlock は、範囲を記録した親にも行く) | `replaceLockShards` (新) | 生成器 8 の slowPull に、応答を止めている間に、L が範囲表を取り替える手 (別の文の `NotOwner`) が要る |
-| 4 | `m23o_green` | `m23o_red_own` (自分の記録だけ)、`m23o_red_trust_lock`、`m23o_red_need_lock` | `serializable`、`serializable`、`outcomeSame` | `prepareAlone` (確定の検証で尋ねない) が `m23o_red_own` に当たる。`trustLocks` は、ロックを取った範囲の検証を、運ばれたかに依らず省く、強い形である。`requireCarriedLock` (新) | 生成器 8 の idle は、W を分割の後に出す。lease の切れた後、分割の前に W を出す台本が要る |
+| 1 | `m23o_green` | `m23o_red_today` (2026-11-18 までのコード) | `outcomeSame`、`failsOnlyOnConflict` | 入れた後に、前の形に戻すスイッチ `refuseMovedLockedRead` (入れた。下の「Worker の側を入れたもの」) | 再現は `test/locked-read-commit-across-split.test.ts` (`test/open/` から移した)。生成器 8 の L は、どの台本でも X を書くか入れるので、断りは、いつも書き込みの条件である。`BEGIN IMMEDIATE` で読むだけの L がない |
+| 2 (使うたび) | `m23o_green` | `m23o_red_at_follow` | `outcomeSame` (`ROLLBACK TO` が戻した P の書き込みで、COMMIT が断られる) | `rehomeOnlyAtFollow` (入れた。範囲の側だけ。書き込みの側は M23k の `writesByShard`) | 生成器 9 (上の「まだない生成器」) の、savepoint の形 |
+| 2 (since のまま) | `m23o_green` | `m23o_red_since_t` (since を落とす。シャードは T から確かめる)、`m23o_red_since_now` (分け直した時刻から) | `outcomeSame` と `failsOnlyOnConflict` (ロックを取る前の書き込みを競合に数える)、`serializable` | `dropSinceOnRehome` (入れた。`m23o_red_since_t`。`m23o_red_since_now` のスイッチは作っていない)。シャードの `validateFromT` は、どの窓も T から始める、近い形である | 取引が、別の行の文で T を決めてから X をロックし、その間に別の接続が X を書く台本が要る。生成器 8 にはない |
+| 3 | `m23o_green`、`m23o_green_extend` (HEAVY) | `m23o_red_replace_targets` | `stmtKeeps`、`outcomeSame` (HEAVY)。`endReleases` は破れない (unlock は、範囲を記録した親にも行く) | `replaceParentInLockShards` (入れた) | 生成器 8 の slowPull に、応答を止めている間に、L が範囲表を取り替える手 (別の文の `NotOwner`) が要る |
+| 4 | `m23o_green` | `m23o_red_own` (自分の記録だけ)、`m23o_red_trust_lock`、`m23o_red_need_lock` | `serializable`、`serializable`、`outcomeSame` | `prepareAlone` (確定の検証で尋ねない) が `m23o_red_own` に当たる。`trustLocks` は、ロックを取った範囲の検証を、運ばれたかに依らず省く、強い形である。`trustCarriedLock` と `requireCarriedLock` (入れた。シャードの側) | 生成器 8 の idle は、W を分割の後に出す。lease の切れた後、分割の前に W を出す台本が要る |
 
 M23o の場面は、行 x 1 つ、移動 1 回 (P → C、1 刻みの中で終わる)、P の再起動 1 回、取引を放っておくこと (lease が切れる) である。
 取引は、x をロックを取って 2 回まで読み、読んだ値から x を書き、別のシャードで働き、`SAVEPOINT` と `ROLLBACK TO` を 1 回ずつ使い、COMMIT か ROLLBACK する。
@@ -1393,7 +1394,7 @@ T を進めた後に、ロックを取って読んだ範囲を記録する形 (�
 - idle は、W を分割の後に出す。lease の切れた後、分割の前に W を出す形がない (規則 4 の尋ね)。
 - 応答を止めている間に、Worker が範囲表を取り替える手がない (規則 3 の Worker の側)。
 
-Worker の規則 1 と 2 が入れば、生成器 8 の `WORKER_REFUSAL` を伏せるのをやめる (上の「生成器 8」)。
+Worker の規則 1 と 2 が入れば、生成器 8 の `WORKER_REFUSAL` を伏せるのをやめる (上の「生成器 8」)。入れて、やめた (下の「Worker の側を入れたもの」)。
 
 #### 持ち主の判断が要ること (この節のもの)
 
@@ -1492,7 +1493,7 @@ sim の組で、vitest を 1 つ、`--maxWorkers=2` で流した (`5465893` を 
 全部の試験 (`npx vitest run --maxWorkers=2`、4 つの組) は、同じ木で通った (233 のファイル、2,733 の試験。ほかの 92 は、環境で飛ばす試験である)。型の検査も通る。
 
 **残したもの**。
-- Worker の側 (M23o の規則 1 から 4、`refuseMovedLockedReads`、`rehomeAtFollow`、`dropRehomedSince`、`replaceLockShards`、`requireCarriedLock`) は、別の作業が入れる。生成器 8 の slowSwap (範囲表の取り替え) と wBefore (lease の切れた後の、分割の前の書き込み) は、その規則のための形で、いまは Worker の断りが伏せられる。M23o の規則 2 の since のままの分け直し (`dropRehomedSince`) に要る台本 (取引が別の行の文で T を決めてから X をロックし、その間に別の接続が X を書く) は、まだない。
+- Worker の側 (M23o の規則 1 から 4、`refuseMovedLockedReads`、`rehomeAtFollow`、`dropRehomedSince`、`replaceLockShards`、`requireCarriedLock`) は、別の作業が入れる (入れた。下の「Worker の側を入れたもの」。スイッチの名前は変えた)。生成器 8 の slowSwap (範囲表の取り替え) と wBefore (lease の切れた後の、分割の前の書き込み) は、その規則のための形で、いまは Worker の断りが伏せられる。M23o の規則 2 の since のままの分け直し (`dropRehomedSince`) に要る台本 (取引が別の行の文で T を決めてから X をロックし、その間に別の接続が X を書く) は、まだない。
 - 生成器 8 が分割なしで見つけた、2PC の prepare がロック読みのロックを放す欠陥 (上)。
 - `keepReturnedRecords` は安全を破らない (無駄な往復だけ)。生成器 8 が見つけるのは、return の形の、戻ってきたロックの転送の確かめで、転送の RPC を数える (白箱の確かめ。結果の違いにはならない)。
 - 受け取った側の再起動と、3 回以上の移動は、M23n にも生成器 8 にもない。
@@ -1500,6 +1501,82 @@ sim の組で、vitest を 1 つ、`--maxWorkers=2` で流した (`5465893` を 
 **持ち主の判断が要ること (シャードの側を入れたもの)**。
 3. **記録の延長を、転送の前に保存すること**。決めた直し方 (`m23n_slow_live`) の外に足した。M23n は、記録の書き換えを転送と同じ 1 歩で保存されるものとしたので、保存を待たない形を外したモデルはない (モデルの欠け)。足したのは、確定していない書き込みを再起動で失う模擬で、その形が、生きているロックの延長を落とすことを、決まった順の再生で確かめたからである (`forwardBeforeStored`)。代わりに、印の付いた延長の転送は、どれも保存 (sync) を 1 回待つ。本物の DO の output gate が、外へ出す RPC を書き込みの確定まで止めるなら要らないが、確かめていない (`docs/platform-facts.md` は、応答が止められることだけを書いている)。残すか外すかを決めてほしい。
 4. **2PC の prepare がロック読みのロックを放す欠陥** (上の「生成器 8 が分割なしで見つけたもの」)。直し方の案は 2 つある。参加者の prepare が、ロックを取って読んだだけの行のロックを、決着 (phase 2) まで残す形と、anchor が、確定の時刻を決める前に、ロックを取って読んだ範囲を持つ参加者を最後に回す形である。どちらもモデルがない (M9 は prepare でロックを放すとしている)。直すまで、計画書の未解決の問題に載せ、`docs/sql-language.md` の「取引」の表の「ほぼ起きない」に例外を書くかを決めてほしい。
+
+#### Worker の側を入れたもの (2026-11-18)
+
+上の「Worker の側の規則 (M23o)」の 1 から 4 を入れた。`foundation-4` の `4157f51` (M23k を入れた Worker 側の残りの実装) の上に、コミット 4 つで入れた。
+
+| コミット | 中身 |
+|---|---|
+| `5e8f099` | Worker。`rehomeSpans` が、since のある範囲を、since のない範囲と同じに分け直し、since をそのまま運ぶ。`Txn.assertInPlace` は、決めた規則では何も断らない。`lockShards` は変えない。スイッチ 4 つ。再現 `locked-read-commit-across-split` を `test/` へ移し、断りを前提にしていた試験を、分割しない置き場所と比べる形に書き直した |
+| `ba3a485` | 決まった順の再生 (`test/rehome-locked-reads.test.ts`) と、シャードの側のスイッチ 2 つ (`trustCarriedLock`、`requireCarriedLock`)。`scripts/fault-table.mjs` にスイッチを足した |
+| `2d9d865` | 生成器 6、8、9、10 が、Worker の断りを伏せるのをやめた。再現 `transaction-own-write-moved-before-split` と `rebuild-across-split` が通るので、`test/` へ移した。伏せるのをやめて見つけたシャードの欠陥の再現 (`test/open/prepare-not-owner-releases-locks.test.ts`) |
+| `2209514` | 生成器 8 が、その欠陥を数えて伏せる (`PREPARE_DROPS_LOCKS`)。外せるように、1 つのコミットにした |
+
+変えたのは、Worker (`src/client/db.ts` の `rehomeSpans`、`Txn.homed`、`Txn.follow`、`Txn.assertInPlace`、DROP の前の確かめの分け直し、スイッチ)、シャードの 2 つのスイッチの枝 (`src/shard/kernel.ts` の `ask` と `validate` の、印を付けた 1 つの区画。`src/types.ts` の `Faults` に 2 つ)、試験と文書である。`Txn.commit` と 2PC の ID、シャードの prepare と確定の道 (別の作業が変えている) と、`specs/` は変えていない。`Txn.commitNow` と `Txn.retryCommit` は変えていない (別の作業が変えている道である。2 つのコメントが、まだ「行ロックを取って読んだ範囲が動いていれば断る」と書いている。いまは、欠陥のスイッチ `refuseMovedLockedRead` のときだけの話である)。`Txn.refreshTo` は、コメントだけを変えた。分け直しは、それらが呼ぶ `rehome` と `homed` の中で起きる。要求の形式は変えていないので、通信の版は上げない。
+
+**入れたもの**。
+- **断らない (規則 1)**。`Txn.assertInPlace` は、欠陥のスイッチ `refuseMovedLockedRead` があるときだけ、行ロックを取って読んだ範囲の条件で断る。範囲表を取り替えるところ (`follow`、`adopt`、T を進める確かめの取り替え) と、より新しい範囲表のない確定の断り (`retryCommit`) の呼び出しは、そのまま残した。
+- **使うたびに、since のまま分け直す (規則 2)**。`rehomeSpans` の、since のある範囲を読んだシャードに残す分岐を消した。主キーと shard key の範囲は shard key の持ち主へ、全表の範囲は claim を持ち主ごとに切り直して、since を付けたまま送る。分け直すのは、確定の試みのたび (`Txn.rehome`。取引の範囲表で)、T を進める確かめ (同じ。取り直した範囲表の試しは `homed`)、取引が読んだ表の DROP の前の確かめ (DROP の範囲表) である。baton で組み立て直した取引の範囲と、範囲表を取り替えた後に届いた応答の範囲も、次の使いで分け直される。
+- **送るものと宛先 (規則 3)**。`lockShards` から、ロックを取ったシャードを外さない (いままでのコードのとおり)。新しい持ち主は、そこでロックを取る文を送ったときに足される。取り替えるときに足す形 (`m23o_green_extend`) は入れていない。
+- **新しい持ち主の確かめ (規則 4)**。シャードは変えていない。`windowsOf` が窓の下限を since にし、`checkAsks` が、その下限で、前の持ち主に尋ねる部分を決める。下の「シャードの側の確かめ」で確かめた。
+
+**シャードの側の確かめ**。Worker の 1 と 2 を入れた後、ほかに頼る前に、決まった順の試験で確かめた (`test/rehome-locked-reads.test.ts`)。どれも、分割しない置き場所と同じ結果になる。
+- askTest (`m23o_red_own` の順序。`m23o_red_since_now` も同じ順序である)。L が X をロックを取って読み、1 秒に、読んだ値から X を書き、lease の切れた後 (7.6 秒) に W が親で X を書き、範囲が動き、L が COMMIT する。新しい持ち主 s1 は、窓 (書き込みの since, いま] のうち、受け持ち始める前の部分を s0 に尋ねて W を見つけ、COMMIT は競合になる。`prepareAlone` (確定の検証で尋ねない) を入れると、COMMIT が通り、W の書き込みが消える。
+- sinceTest (`m23o_red_since_t` の順序)。L の最初の文が Y を読んで T を決め、W が X を書き、L が X をロックを取って読み、範囲が動き、L が COMMIT する。窓は since から始まるので、確定する。`dropSinceOnRehome` を入れると、窓が T から始まり、競合になる。askTest だけでは、T と since が同じ時刻に近く、since から確かめていることと T から確かめていることを見分けられないので、足した。
+両方が通ったので、シャードは、分け直された行ロックの範囲を since から確かめ、受け持ち始める前の部分を前の持ち主に尋ねる、と判断した。
+
+**スイッチと、決まった順の再生**。どの再生も、スイッチを入れると落ち (分割する置き場所でだけ結果が変わる)、入れないと、2 つの置き場所で同じ結果になる。乱択の検査の数は、`scripts/fault-table.mjs --procs 2` で、sim の組の seed 1 から 48 を流して数えた (セルは、落ちた試験 / 流した試験)。生成器 8 は `--harness placement-differential --name "generator 8"` (48)、生成器 9 は `--harness history --name "generator 9"` (mixed と alone の 96) である。
+
+| スイッチ | 戻す赤 | 決まった順の再生 | 生成器 8 | 生成器 9 |
+|---|---|---|---|---|
+| なし | | | 0/48 | 0/96 |
+| `refuseMovedLockedRead` | `m23o_red_today` (2026-11-18 までの形) | `test/locked-read-commit-across-split.test.ts` (M23o の openTest。読み直しと COMMIT が断られる)、`test/rehomed-checks.test.ts` の baton の取引 | 21/48 | 96/96 |
+| `rehomeOnlyAtFollow` | `m23o_red_at_follow` の範囲の側 | `test/rehomed-checks.test.ts` の baton の取引 (follow を通らないので、範囲が手放したシャードに残り、COMMIT が期限まで断られる) | 1/48 (26) | 20/96 |
+| `dropSinceOnRehome` | `m23o_red_since_t` | sinceTest | 0/48 | 0/96 |
+| `replaceParentInLockShards` | `m23o_red_replace_targets` | renewLostTest (pull の応答を止めている間に、L (SQL の BEGIN) が動く範囲のない行 Z を読んで範囲表を取り替え、3 秒に Y を読んで延長する。W は、L の COMMIT まで待つ) | 1/48 (31。slowSwap) | 0/96 |
+| `trustCarriedLock` (シャード) | `m23o_red_trust_lock` | retakeTest (lease が切れて W が書いた後、L が X を読み直してロックを取り直し、範囲が動く) | 0/48 | 0/96 |
+| `requireCarriedLock` (シャード) | `m23o_red_need_lock` | idleTest (放っておかれて lease の切れた L が、範囲が動いた後に確定する) | 0/48 | 1/96 (11) |
+| `prepareAlone` (前からある) | `m23o_red_own` | askTest | 数えていない | 数えていない |
+
+`m23o_red_since_now` (分け直した時刻から確かめる) のスイッチは作っていない。順序は `m23o_red_own` と同じで、askTest が、直したコードで流す。溜めた書き込みの側の同じ欠陥は、M23k の `rehomedWriteFromNow` である。
+`m23o_red_at_follow` のモデルの順序は、savepoint の写しの書き込みを `ROLLBACK TO` で戻す形である。書き込みは M23k から行ごとに持つので、その形を戻すのは `writesByShard` (M23k の `m23k_red_at_follow`) で、`rehomeOnlyAtFollow` は範囲の側だけを戻す。`Txn.rollbackTo` は読んだ範囲を戻さないので、範囲の側の再生は、follow を通らない baton の取引にした。
+`trustCarriedLock` は、新しい持ち主が、確かめる取引の生きているロックを持つ行の尋ねを、送らない形である。尋ねた記録 (`f.asks`) は、除く前のままにするので、同期区間の入口の確かめ直し (`enter` の `checkAsks`) は、尋ねたものと同じと見る (除いた記録にすると、入口が尋ね直しを求め続ける)。前からある `trustLocks` は、ロックを取った範囲の検証を、運ばれたかに依らず省く、強い形である。
+どちらの生成器も捕まえないのは `dropSinceOnRehome` と `trustCarriedLock` で、その形の台本がないからである。`dropSinceOnRehome` には、T を決めた後、ロックを取る前に別の接続が X を書く台本が、`trustCarriedLock` には、lease の切れた後に別の接続が書き、取引が X を読み直す台本が要る。生成器 8 は `requireCarriedLock` も捕まえない (誰も書かずに lease の切れた取引が、移動の後に確定する台本がない。idle と wBefore は、どれも W を出す)。生成器 9 は、悲観の取引が放っておかれる実行で、1 つ捕まえた (seed 11)。`replaceParentInLockShards` は、生成器 8 の slowSwap (1 つ) だけが捕まえる。生成器 9 には、pull の応答を止める手がない。`rehomeOnlyAtFollow` は、生成器 9 の baton の取引が多く捕まえる (20)。
+
+**生成器の前と後** (伏せずに数えた。前は `4157f51`、後はこの切れ)。
+- 生成器 8 (seed 1 から 200、sim の組)。前は、Worker の断り (`WORKER_REFUSAL`) を伏せた実行が 74、違いが 160、断られた L の手順が 119。後は、断りが 0 で、伏せない。2PC の prepare がロック読みのロックを放す欠陥 (`RELEASED_AT_PREPARE`) は、6 の実行の 12 の違いから、9 の実行の 18 の違いになった (前は Worker が断っていた L が、COMMIT まで進むので。増えた 3 つの実行 (seed 6、81、129) は、どれも、断られた prepare のない実行である)。伏せずに残ったのは、seed 23 と 95 (partial の形) の 2 つで、下の「伏せるのをやめて見つけたもの」である。`PREPARE_DROPS_LOCKS` として数えて伏せると、2 の実行の 4 の違いで、ほかは通る。基準経路だけの組 (`reference-scans`、`reference-full`) では、seed 1 から 200 が通り、2 つの欠陥は、どちらも出ない (伏せたものは 0)。
+- 生成器 9 (sim の組)。seed 1 から 40 では、前は、行ロックを取って読んだ範囲が動いた競合 585 (mixed 276、alone 309) と `OWN_ABORTED` 2 を伏せた。後は、どちらも 0 で、確定は mixed で 2,117 から 2,419、alone で 5,691 から 6,000 に増えた。seed 1 から 200 では、後は、行ロックを取って読んだ範囲の競合が 0 で、伏せたのは `OWN_ABORTED` の 6 (alone) だけである。直列の SQLite と違う答えは 0 である。`reaches the shapes` の試験の「伏せたものがある」の確かめは外した (既定の seed では、伏せるものがなくなった)。
+- 生成器 10 (`test/late-abort.test.ts`)。行ロックを取って読んだ範囲の競合を伏せるのをやめた。seed 1 から 200 で、0 である (確定 41、`OWN_ABORTED` 159。後者は、この切れの外のシャードの規則で、伏せたまま)。
+- 生成器 6 (`test/ddl-concurrent.test.ts` の 8)。書き込みのない DROP の断りを許すのをやめた (既定の seed で、書き込みのない実行は通る)。
+
+**伏せるのをやめて見つけたもの** (`test/open/prepare-not-owner-releases-locks.test.ts`)。
+2PC の参加者の prepare (`prepareSync`) が、範囲の移動で `not owner` と断るときに、取引の行ロックを全部放す。
+取引の範囲表が移動を知らないと、COMMIT の最初の試みは、動いた行を前の持ち主へ送り、そのシャードの prepare が断る。そのシャードの、動かなかった行のロックも消え、そのロックを待っていた別の接続が書く。Worker は範囲表を取り直して確定をやり直し (M23f)、やり直した試みが、その書き込みを見つけて競合になる。分割がなければ、その接続は COMMIT まで待ち、取引は確定する (規則 4)。
+M23o のモデルの確定の試みは、`not owner` で何も変えない (`attempt` が NotOwner を返すとき、ロックを放さない)。モデルは行 1 つなので、動かなかった行のロックが同じ参加者にある形はない。
+再現は、M23o より前からある形にした。取引は X を書き、X2 をロックを取らずに読み、別のシャードの Y を書き、X2 の範囲だけが動く。前の形 (`refuseMovedLockedRead`) でも、同じに落ちる (2 つ目の試験)。生成器 8 では、動いた行が、ロックを取った行 (X2) で、前は Worker が、その取引を先に断っていた。
+持ち主は、シャードの prepare の道である (この切れの書いてよい場所の外。別の作業が変えている)。1 つのシャードの確定 (`commitLocal`) は、入口の断りでロックを放さない。prepare が通った参加者の行を W が書く形は、いまも分割がないときと同じに通る。
+生成器 8 は、既定の実行で、これを数えて伏せる (`PREPARE_DROPS_LOCKS`)。鍵は、分割の置き場所で、L の 2PC の確定の試みが 2 つ以上あり、L のロックを待っていた W が、最初の試みを送った後、L の COMMIT が終わる前に終わったことである (送った RPC の数で順を決める。1 つの COMMIT の中で、仮想の時刻は進まない)。COMMIT の競合の文面では見分けない。分け直しの誤りでも、同じ文面の競合になるからである。最後の試験が、既定の seed (seed 23) で、まだ起きることを確かめる。OPEN=1 では伏せない。
+
+**seed 1 から 200**。
+sim の組で、vitest を 2 つ、`--project sim --maxWorkers=1` で起こし、seed の範囲を分けて流した (`2209514` の木)。どれも落ちなかった
+(seed の範囲を分けて流すと、`still meets` の試験が、伏せた欠陥のない側で落ちる。それは数えない)。
+
+| 検査 | 流した試験 | 伏せたもの |
+|---|---|---|
+| placement-differential | 400 (生成器 8 の 200 と、置き場所の差分の検査の 200) | 生成器 8 の `RELEASED_AT_PREPARE` (9 の実行の 18 の違い) と `PREPARE_DROPS_LOCKS` (2 の実行の 4 の違い) |
+| history | 2,621 (seed 1 から 100 で 1,307、101 から 150 と 151 から 200 で 657 ずつ) | 生成器 9 の `OWN_ABORTED` (6) と、生成器 11 が数えて伏せる `group not arrived` (この切れの外のもの。こちらの数は数えていない) |
+| late-abort (生成器 10) | 200 | `OWN_ABORTED` (159) |
+
+history の 101 から 200 を 1 つの vitest で流したときは、作業プロセスとの通信が切れて止まった (`ERR_IPC_CHANNEL_CLOSED`。試験の誤りの報告はない)。50 ずつに分けて流し直し、どちらも通った。
+
+全部の試験 (`npx vitest run --maxWorkers=2`、4 つの組) は、`2209514` の木で通った (250 のファイルのうち 243 が通り、7 は環境で飛ばす。2,880 の試験が通り、92 は飛ばす)。型の検査も通る。
+
+**残したもの**。
+- `PREPARE_DROPS_LOCKS` (上)。直すと、生成器 8 の伏せる形が 1 つ減る。直したら、`2209514` を戻す。
+- `m23o_red_since_now` のスイッチと、乱択の検査が `dropSinceOnRehome` と `trustCarriedLock` を捕まえる台本 (上)。生成器 8 の 48 の seed で `rehomeOnlyAtFollow` と `replaceParentInLockShards` を捕まえるのは、1 つずつである。
+- 取り替えるときに新しい持ち主を `lockShards` に足す形 (`m23o_green_extend`) は、安全だが入れていない。
+- 計画書 (`.agents/` の、持ち主の手元のもの) の不変条件の表と未解決の問題は、この切れでは書き換えていない。不変条件 F の Worker の側が閉じたことと、`PREPARE_DROPS_LOCKS` を新しい未解決の問題に載せることは、合わせる人に頼む。
 
 ### 不変条件 E の実装 (2026-11-18)
 
@@ -1871,7 +1948,7 @@ seed 1 から 200 の、断られた数である (`test/setup.ts` の REFUSALS �
 ##### 残したもの
 
 - 不変条件 B、C、D (`ccc1c85` までの切れ) と一緒に流すと、楽観の取引が分割の前に書いた行の確定は通る (生成器 9 の mixed で、到着より前の `read too old` が 0 になった)。この切れを、その上へ載せ直した (下の「slice 2 の上へ載せ直したこと」)。
-- 行ロックを取って読んだ範囲 (悲観の取引の書き込みの範囲も) は、分け直さず、動けば競合で断る (`Txn.assertInPlace` の範囲の条件)。行ロックそのものは、不変条件 F のシャードの側 (`deb69b9`) から行と一緒に動くが、ロックを取って読んだ範囲を新しい持ち主へ分け直す規則は、まだ入っていない (M23k が置くのは溜めた書き込みだけである。規則は、M23o で決めた。上の「不変条件 F の残り」。この切れには入れていない)。この切れの M23k の変更は、`assertInPlace` の書き込みの条件だけを外し、範囲の条件には触れない (`Txn.follow` と `assertInPlace` の説明を、ロックが動く今に合わせて書き直した)。SQL の BEGIN の取引と baton の取引は、書いた行が動くと、次の文か COMMIT が、この競合で失敗する。生成器 9 と 10 の悲観の取引と、`test/open/transaction-own-write-moved-before-split.test.ts` (いまは `rows this transaction read under a lock moved` で断られる。F の切れが、コードを読んで予想したとおり) と `test/open/locked-read-commit-across-split.test.ts` は、これで落ちる。`test/baton-own-write-across-split.test.ts` は、分割の後の文が自分の書き込みを見ることだけを確かめ (ROLLBACK で終わる。baton は要求ごとに取引を組み立て直し、`follow` を通らない)、通る。
+- 行ロックを取って読んだ範囲 (悲観の取引の書き込みの範囲も) は、分け直さず、動けば競合で断る (`Txn.assertInPlace` の範囲の条件)。行ロックそのものは、不変条件 F のシャードの側 (`deb69b9`) から行と一緒に動くが、ロックを取って読んだ範囲を新しい持ち主へ分け直す規則は、まだ入っていない (M23k が置くのは溜めた書き込みだけである。規則は、M23o で決めた。上の「不変条件 F の残り」。この切れには入れていない)。この切れの M23k の変更は、`assertInPlace` の書き込みの条件だけを外し、範囲の条件には触れない (`Txn.follow` と `assertInPlace` の説明を、ロックが動く今に合わせて書き直した)。SQL の BEGIN の取引と baton の取引は、書いた行が動くと、次の文か COMMIT が、この競合で失敗する。生成器 9 と 10 の悲観の取引と、`test/open/transaction-own-write-moved-before-split.test.ts` (いまは `rows this transaction read under a lock moved` で断られる。F の切れが、コードを読んで予想したとおり) と `test/open/locked-read-commit-across-split.test.ts` は、これで落ちる。`test/baton-own-write-across-split.test.ts` は、分割の後の文が自分の書き込みを見ることだけを確かめ (ROLLBACK で終わる。baton は要求ごとに取引を組み立て直し、`follow` を通らない)、通る。(同じ日に、M23o の規則を入れ、この競合はなくなった。「不変条件 F の残り」の「Worker の側を入れたもの」。ここに挙げた試験は、どれも通る。)
 - 問題 57 (`test/open/rebuild-across-split.test.ts`) は、まだ落ちる。写す取引は SQL の BEGIN の取引なので、写した行 (新しい表への書き込み) の範囲は、行ロックを取って読んだ範囲である。その範囲が動いたという競合 (不変条件 F) で DROP が断られる。
 - 範囲の移動で断られた確定のやり直しの prepare は、同じ取引の、中止した前の試みの intent を、別の取引のものとして断る (`OWN_ABORTED`。シャードの規則)。M23k の 3 つ目の規則と、M24d に当たる。いまは、そのまま競合で断る。生成器 10 が届き、数えて伏せる。期限の中で待ってからやり直す確定 (`migrating` の後) は、abort が先に届くことが多いが、それは規則ではない。
 - 受け取り中のシャードに待たされる時間は、文の期限で切らない。M23m は「遅れて届いた答えは使わない」と置くが、実装は、断りの後にやり直すかどうかを決めるところでだけ期限を見る。不変条件 B の後、受け取り中の子は、全表の読みを、移動を MOVE_WAITS 回 (8 回) まで待たせるので、文は、受け取りが長ければ 5 秒より長く掛かって答える (SQLITE_BUSY にはならない)。期限で待ちを切るには、送った要求の答えを捨てる手 (悲観の書き込みが取った行ロックを放す手を含む) が要る。下の「モデルが要る問い」の 2。
@@ -1907,7 +1984,7 @@ slice 2 の数え (seed 1 から 30 で、守りの断りは placement-different
 2. **受け取り中の子に待たされる時間と、期限 (M23m と M23h)**。M23m の期限は、応答を待つ間と、受け取り中の子に待たされる間にも掛かり、期限の後に届いた答えは使わない (`busyOnlyAtDeadline` と `stmtEnds` は、それで成り立つ)。実装は、断りの後にやり直すかを決めるところでだけ期限を見る。不変条件 B の後、受け取り中の子は、全表の読みを、移動を MOVE_WAITS 回まで待たせるので、文は 5 秒より長く掛かって答えることがある。M23m と M23h の WAIT を合わせたモデルで、(a) 期限で待ちを切らない形でも `stmtEnds` が成り立つか (MOVE_WAITS が待ちを抑えるか)、(b) 切るなら、悲観の書き込みが取った行ロックと、捨てた試みの遅れた答えをどう扱えば、`stmtSafe` (捨てた試みの答えを使わない) が成り立つか。
 3. **確定の期限 (M23m)**。M23m の文は、要求 1 つの読みで、確定のやり直しを置いていない。Worker は、`migrating` で断られた確定を、待ってから、同じ期限でやり直す。断るのが受け取り中の子ではなく、送り出している親 (drain の全体のあいだ、全表の範囲を断る) のとき、`busyOnlyAtDeadline` と `busyNeedsMove` は、確定でも成り立つか。`OWN_ABORTED` を入れた後、中止した試みの abort と、やり直しの prepare が、ok と答えた参加者で競うときに、`stmtEnds` は成り立つか。
 4. **autocommit の文の期限**。M23m は取引の文だけを置く。Worker は、autocommit の文にも同じ期限を掛け、範囲の移動による断りを、競合のやり直しの回数 (12 回) に数えなくした。複数のシャードに書く autocommit の文は、中の取引の文と確定が、外の文の 1 つの期限を分け合う。その形で、`noRouteFailure` と `busyOnlyAtDeadline` は成り立つか。
-5. **悲観の取引の分け直した書き込み (M23k と M23e)**。M23o (`specs/m23o_rehome_locked_reads.qnt`、上の「不変条件 F の残り」) が答えた。`follow` で断らず (`assertInPlace` の範囲の条件を外す)、ロックを取って読んだ範囲も、溜めた書き込みと同じく、試みのスナップショットで、使うたびに since のまま分け直し、`lockShards` から親を外さない。この切れには入れていない。
+5. **悲観の取引の分け直した書き込み (M23k と M23e)**。M23o (`specs/m23o_rehome_locked_reads.qnt`、上の「不変条件 F の残り」) が答えた。`follow` で断らず (`assertInPlace` の範囲の条件を外す)、ロックを取って読んだ範囲も、溜めた書き込みと同じく、試みのスナップショットで、使うたびに since のまま分け直し、`lockShards` から親を外さない。この切れには入れていない (次の切れで入れた。「不変条件 F の残り」の「Worker の側を入れたもの」)。
 6. **尋ねの後に、戻る移動のまだ届いていないグループに当たった入口 (M23g と M5d)**。前の持ち主に尋ねている間に範囲が出て行って戻り、戻る移動の受け取り中に答えが返ると、いまの入口は、所有の確かめで `group not arrived` を返し、受け取りの記録の確かめ (RECHECK) に届かない (上の「残したもの」、`test/open/ask-across-move-and-back-while-receiving.test.ts`)。尋ねた後の要求 (`asked` か `windows` のある要求) では、所有の確かめが届いていないグループを報告したら、断らずに Reask を投げて、グループの到着の待ちからやり直す、で足りるか (写しでは、再現の 2 つと生成器 11 の seed 83 と 163 が通った)。Reask の上限 (`REASKS`) は、戻る移動の受け取りが長いときにも、移動の数で抑えられるか。M23g の入口 (RECHECK の前に所有を確かめる順) と、M5d の引き取りの規則 (同じ移動で 2 回まで頼む) を、尋ねの待ちをまたぐ形に広げて確かめたい。
 
 #### 行ロックを失った取引の COMMIT の実装 (2026-11-18)
