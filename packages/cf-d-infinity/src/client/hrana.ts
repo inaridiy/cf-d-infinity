@@ -2,7 +2,7 @@
 // Worker は状態を持たないので、取引の状態は baton に載せて持ち回る。
 import { decode, encode } from "../shard/rows";
 import { SqlError, type Value } from "../types";
-import { checkCount, checkSql, ENTRY_LIMITS } from "../entry";
+import { BadRequest, checkCount, checkSql, ENTRY_LIMITS } from "../entry";
 import type { Params } from "../sql/cst";
 import type { Db, QueryResult } from "./db";
 import { sleep } from "../runtime";
@@ -176,15 +176,32 @@ const failure = (e: unknown) => {
   };
 };
 
-function evalCond(c: Cond | null | undefined, results: (unknown | null)[], errors: (unknown | null)[], db: Db): boolean {
-  if (!c) return true;
+/** batch の条件式の再帰の深さ上限。8 MB の JSON でスタックを使い切らないようにする。 */
+const MAX_COND_DEPTH = 64;
+
+function evalCond(c: Cond | null | undefined, results: (unknown | null)[], errors: (unknown | null)[], db: Db, depth = 0): boolean {
+  if (c === null || c === undefined) return true;
+  if (typeof c !== "object" || Array.isArray(c)) throw new ArgsInvalid(`batch condition is ${shown(c)}; expected an object`);
+  if (depth > MAX_COND_DEPTH) throw new ArgsInvalid(`batch condition exceeds max depth of ${MAX_COND_DEPTH}`);
   switch (c.type) {
-    case "ok": return results[c.step] !== null && results[c.step] !== undefined;
-    case "error": return errors[c.step] !== null && errors[c.step] !== undefined;
-    case "not": return !evalCond(c.cond, results, errors, db);
-    case "and": return c.conds.every((x) => evalCond(x, results, errors, db));
-    case "or": return c.conds.some((x) => evalCond(x, results, errors, db));
+    case "ok":
+      if (typeof c.step !== "number" || !Number.isInteger(c.step) || c.step < 0) throw new ArgsInvalid(`condition step must be a non-negative integer`);
+      return results[c.step] !== null && results[c.step] !== undefined;
+    case "error":
+      if (typeof c.step !== "number" || !Number.isInteger(c.step) || c.step < 0) throw new ArgsInvalid(`condition step must be a non-negative integer`);
+      return errors[c.step] !== null && errors[c.step] !== undefined;
+    case "not":
+      if (c.cond === null || typeof c.cond !== "object" || Array.isArray(c.cond)) throw new ArgsInvalid(`"not" condition requires a "cond" object`);
+      return !evalCond(c.cond, results, errors, db, depth + 1);
+    case "and":
+      if (!Array.isArray(c.conds)) throw new ArgsInvalid(`"and" condition requires a "conds" array`);
+      return c.conds.every((x) => evalCond(x, results, errors, db, depth + 1));
+    case "or":
+      if (!Array.isArray(c.conds)) throw new ArgsInvalid(`"or" condition requires a "conds" array`);
+      return c.conds.some((x) => evalCond(x, results, errors, db, depth + 1));
     case "is_autocommit": return !db.inTransaction;
+    default:
+      throw new ArgsInvalid(`unknown batch condition type`);
   }
 }
 
@@ -195,19 +212,32 @@ interface Baton {
 
 /** 1 つの stream の上で Hrana の要求を 1 件実行する。HTTP の pipeline と WebSocket で共用する。 */
 async function runRequest(db: Db, r: Request, stored: Map<number, string>): Promise<{ type: string; [k: string]: unknown }> {
+  if (typeof r !== "object" || r === null || Array.isArray(r)) throw new ArgsInvalid("request must be an object");
   // 文の長さと、batch の段の数に上限を置く (入口の安全の確認、指摘 5)。
-  const sqlOf = (s: { sql?: string; sql_id?: number }) => checkSql(s.sql ?? stored.get(s.sql_id!) ?? "");
+  const sqlOf = (s: { sql?: unknown; sql_id?: unknown }) => {
+    if (s.sql !== undefined && s.sql !== null) return checkSql(s.sql);
+    if (Number.isSafeInteger(s.sql_id)) {
+      const hit = stored.get(s.sql_id as number);
+      if (hit !== undefined) return checkSql(hit);
+    }
+    return checkSql("");
+  };
+  const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
   switch (r.type) {
     case "execute": {
+      if (!isObj(r.stmt)) throw new ArgsInvalid("execute requires a stmt object");
       const out = await db.query(sqlOf(r.stmt), args(r.stmt));
       return { type: "execute", result: stmtResult(out) };
     }
     case "batch": {
+      if (!isObj(r.batch) || !Array.isArray(r.batch.steps)) throw new ArgsInvalid("batch requires a steps array");
       checkCount(r.batch.steps.length, "batch steps");
       // BEGIN から始まる batch は文が全部分かっているので、競合したら丸ごとやり直せる。
       // ただし、途中の DDL が取引を確定した後は、前のほうの文がもう効いている。やり直すと 2 度実行するので、やり直さない
       // (Db.ddl、specs/m13_txn_schema_boundary.qnt の m13_red_retry_whole)。
-      const first = sqlOf(r.batch.steps[0]?.stmt ?? {});
+      const firstStep = r.batch.steps[0];
+      const firstStmt = isObj(firstStep) && isObj(firstStep.stmt) ? firstStep.stmt : {};
+      const first = sqlOf(firstStmt);
       const replayable = !db.inTransaction && /^\s*BEGIN\b/i.test(first);
       let stepResults: (unknown | null)[] = [];
       let stepErrors: (unknown | null)[] = [];
@@ -218,8 +248,10 @@ async function runRequest(db: Db, r: Request, stored: Map<number, string>): Prom
         for (const [i, step] of r.batch.steps.entries()) {
           stepResults[i] = null;
           stepErrors[i] = null;
+          if (!isObj(step)) throw new ArgsInvalid("batch step must be an object");
           if (!evalCond(step.condition, stepResults, stepErrors, db)) continue;
           try {
+            if (!isObj(step.stmt)) throw new ArgsInvalid("batch step requires a stmt object");
             stepResults[i] = stmtResult(await db.query(sqlOf(step.stmt), args(step.stmt)));
           } catch (e) {
             stepErrors[i] = failure(e);
@@ -240,11 +272,13 @@ async function runRequest(db: Db, r: Request, stored: Map<number, string>): Prom
     case "describe":
       return { type: "describe", result: { params: [], cols: [], is_explain: false, is_readonly: /^\s*SELECT/i.test(sqlOf(r)) } };
     case "store_sql":
+      if (!Number.isSafeInteger(r.sql_id)) throw new ArgsInvalid("sql_id must be a safe integer");
       // 保存した文は baton と接続に載り続けるので、数に上限を置く (入口の安全の確認、指摘 4 と 5)。
       if (!stored.has(r.sql_id) && stored.size >= ENTRY_LIMITS.storedSql) throw new SqlError(`at most ${ENTRY_LIMITS.storedSql} stored statements per connection`);
       stored.set(r.sql_id, checkSql(r.sql));
       return { type: "store_sql" };
     case "close_sql":
+      if (!Number.isSafeInteger(r.sql_id)) throw new ArgsInvalid("sql_id must be a safe integer");
       stored.delete(r.sql_id);
       return { type: "close_sql" };
     case "get_autocommit":
@@ -253,6 +287,8 @@ async function runRequest(db: Db, r: Request, stored: Map<number, string>): Prom
       // 開いている取引は巻き戻す (sqld と同じ)。行ロックを残すと、ほかの接続の書き込みが期限まで待たされる。
       if (db.inTransaction) await db.abandon();
       return { type: "close" };
+    default:
+      throw new SqlError("unknown request type");
   }
 }
 
@@ -276,7 +312,9 @@ export function batonSealer(secret: string): BatonSeal {
       const at = baton.lastIndexOf(".");
       if (at < 0) return null;
       const payload = baton.slice(0, at);
-      const sig = fromBase64(baton.slice(at + 1));
+      const sigStr = baton.slice(at + 1);
+      if (!isBase64(sigStr)) return null;
+      const sig = fromBase64(sigStr);
       const ok = await crypto.subtle.verify("HMAC", await key, sig, new TextEncoder().encode(payload));
       return ok ? payload : null;
     },
@@ -284,6 +322,12 @@ export function batonSealer(secret: string): BatonSeal {
 }
 
 export async function handlePipeline(req: PipelineReq, open: (token: number) => Promise<Db>, seal?: BatonSeal) {
+  if (typeof req !== "object" || req === null || Array.isArray(req) || !Array.isArray(req.requests)) {
+    throw new BadRequest(400, "pipeline request must have a requests array");
+  }
+  if (req.baton !== null && req.baton !== undefined && typeof req.baton !== "string") {
+    throw new BadRequest(400, "baton must be a string or null");
+  }
   let raw = req.baton;
   if (raw && seal) {
     raw = await seal.open(raw);
@@ -302,7 +346,7 @@ export async function handlePipeline(req: PipelineReq, open: (token: number) => 
   for (const r of req.requests) {
     try {
       results.push({ type: "ok", response: await runRequest(db, r, stored) });
-      if (r.type === "close") closed = true;
+      if (typeof r === "object" && r !== null && (r as { type?: unknown }).type === "close") closed = true;
     } catch (e) {
       results.push({ type: "error", error: failure(e) });
     }
@@ -311,15 +355,6 @@ export async function handlePipeline(req: PipelineReq, open: (token: number) => 
   const baton = payload === null ? null : seal ? await seal.seal(payload) : payload;
   return { baton, base_url: null, results };
 }
-
-type WsRequest =
-  | { type: "open_stream"; stream_id: number }
-  | { type: "close_stream"; stream_id: number }
-  | { type: "store_sql"; sql_id: number; sql: string }
-  | { type: "close_sql"; sql_id: number }
-  | ({ stream_id: number } & Exclude<Request, { type: "store_sql" } | { type: "close_sql" } | { type: "close" }>);
-
-type WsMessage = { type: "hello"; jwt: string | null } | { type: "request"; request_id: number; request: WsRequest };
 
 /**
  * Hrana over WebSocket (hrana2、JSON)。接続中のメッセージは Worker のリクエストとして課金されないので、
@@ -341,9 +376,11 @@ export function serveHranaSocket(
       // 切断後の送信は捨てる。
     }
   };
-  const handle = async (m: WsMessage) => {
+  const handle = async (m: Record<string, unknown>) => {
     if (m.type === "hello") {
-      authed = o.authorize(m.jwt);
+      // string / null / undefined 以外の jwt を authorize にそのまま渡すと sameToken 等が TypeError を投げるため、不正扱いにする。
+      const jwtValid = m.jwt === undefined || m.jwt === null || typeof m.jwt === "string";
+      authed = jwtValid ? o.authorize(typeof m.jwt === "string" ? m.jwt : null) : false;
       o.onHello?.();
       if (authed) send({ type: "hello_ok" });
       else {
@@ -353,39 +390,61 @@ export function serveHranaSocket(
       return;
     }
     if (m.type !== "request") return;
+    if (!Number.isSafeInteger(m.request_id)) {
+      ws.close(1003, "bad request_id");
+      return;
+    }
+    const requestId = m.request_id as number;
     if (!authed) {
-      send({ type: "response_error", request_id: m.request_id, error: { message: "hello first", code: "UNAUTHORIZED" } });
+      send({ type: "response_error", request_id: requestId, error: { message: "hello first", code: "UNAUTHORIZED" } });
       return;
     }
     const r = m.request;
     try {
+      if (typeof r !== "object" || r === null || Array.isArray(r)) throw new ArgsInvalid("request must be an object");
+      const req = r as Record<string, unknown>;
+      const streamIdOf = () => {
+        if (!Number.isSafeInteger(req.stream_id)) throw new ArgsInvalid("stream_id must be a safe integer");
+        return req.stream_id as number;
+      };
       let response: unknown;
-      switch (r.type) {
-        case "open_stream":
+      switch (req.type) {
+        case "open_stream": {
+          const id = streamIdOf();
+          // 既存の stream_id を上書きすると開いている取引の行ロックが取り残されるため、重複を拒否する。
+          if (streams.has(id)) throw new SqlError(`stream already open: ${id}`);
           if (streams.size >= ENTRY_LIMITS.wsStreams) throw new SqlError(`at most ${ENTRY_LIMITS.wsStreams} streams per connection`);
-          streams.set(r.stream_id, await o.open());
+          const db = await o.open();
+          if (streams.has(id)) {
+            if (db.inTransaction) await db.abandon();
+            throw new SqlError(`stream already open: ${id}`);
+          }
+          streams.set(id, db);
           response = { type: "open_stream" };
           break;
+        }
         case "close_stream": {
-          const db = streams.get(r.stream_id);
+          const id = streamIdOf();
+          const db = streams.get(id);
           if (db?.inTransaction) await db.abandon();
-          streams.delete(r.stream_id);
+          streams.delete(id);
           response = { type: "close_stream" };
           break;
         }
         case "store_sql":
         case "close_sql":
-          response = await runRequest(null as unknown as Db, r, stored);
+          response = await runRequest(null as unknown as Db, req as Request, stored);
           break;
         default: {
-          const db = streams.get(r.stream_id);
-          if (!db) throw new Error(`no such stream: ${r.stream_id}`);
-          response = await runRequest(db, r as Request, stored);
+          const id = streamIdOf();
+          const db = streams.get(id);
+          if (!db) throw new SqlError(`no such stream: ${id}`);
+          response = await runRequest(db, req as Request, stored);
         }
       }
-      send({ type: "response_ok", request_id: m.request_id, response });
+      send({ type: "response_ok", request_id: requestId, response });
     } catch (e) {
-      send({ type: "response_error", request_id: m.request_id, error: failure(e) });
+      send({ type: "response_error", request_id: requestId, error: failure(e) });
     }
   };
   ws.addEventListener("message", (ev) => {
@@ -394,14 +453,21 @@ export function serveHranaSocket(
       ws.close(1009, "message too big");
       return;
     }
-    let m: WsMessage;
+    let parsed: unknown;
     try {
-      m = JSON.parse(typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data as ArrayBuffer)) as WsMessage;
+      parsed = JSON.parse(typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data as ArrayBuffer));
     } catch {
       ws.close(1003, "bad message");
       return;
     }
-    chain = chain.then(() => handle(m));
+    // null・プリミティブ・配列の JSON で handle() が TypeError を起こし chain が永久に rejected になるのを防ぐ。
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      ws.close(1003, "bad message");
+      return;
+    }
+    chain = chain.then(() => handle(parsed as Record<string, unknown>)).catch(() => {
+      // handle 内の予期しない例外で後続メッセージの処理鎖を固着させない。
+    });
   });
   ws.addEventListener("close", () => {
     // 接続が切れた。閉じる要求は来ないので、ここで取引を捨ててロックを手放す (待たない)。

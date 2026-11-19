@@ -141,8 +141,10 @@ export class D1Compatible {
   }
   /** Sessions API。bookmark は HLC トークンである。 */
   withSession(bookmark?: string): D1Compatible & { getBookmark(): string } {
-    if (bookmark && bookmark !== "first-primary" && bookmark !== "first-unconstrained") {
-      this.db.observe(Number(bookmark));
+    // D1 の bookmark など、この DB のものでない値は時刻として読めない。その場合は無視して今の時刻を保つ。
+    if (typeof bookmark === "string" && /^\d+$/.test(bookmark)) {
+      const parsed = Number(bookmark);
+      if (Number.isSafeInteger(parsed)) this.db.observe(parsed);
     }
     const session = this as unknown as D1Compatible & { getBookmark(): string };
     session.getBookmark = () => String(this.db.token);

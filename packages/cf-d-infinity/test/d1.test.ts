@@ -148,4 +148,21 @@ describe("64-bit integers and NUL through the D1 compatible API", () => {
   it("refuses an intMode it does not know", () => {
     expect(() => new D1Compatible(new Db(new SimCluster({ shards: 1 })), { intMode: "double" } as never)).toThrow(/intMode/);
   });
+
+  it("ignores invalid or non-numeric session bookmarks without corrupting the HLC token", async () => {
+    const c = new SimCluster({ shards: 1 });
+    const d1 = new D1Compatible(new Db(c));
+    expect(d1.withSession("first-primary").getBookmark()).toBe("0");
+    expect(d1.withSession("first-unconstrained").getBookmark()).toBe("0");
+
+    for (const bad of ["not-a-number", "-5", "1.5", "0x10", "1e5", "9".repeat(30), "", 123 as unknown as string]) {
+      const s = d1.withSession(bad);
+      expect(s.getBookmark(), String(bad)).toBe("0");
+    }
+
+    expect(d1.withSession("42").getBookmark()).toBe("42");
+    // 安全な整数トークンを維持したまま文を実行できる。
+    expect(await d1.prepare("SELECT 1 AS ok").first("ok")).toBe(1);
+    expect(Number.isSafeInteger(Number(d1.withSession("not-a-number").getBookmark()))).toBe(true);
+  });
 });
