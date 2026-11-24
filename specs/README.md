@@ -1948,6 +1948,83 @@ M23e の 6 つの条件のうち、この組み立てで外して確かめたの
 - 3 回以上の移動、取引 2 件、行ロックの待ち行列と wound-wait (M9)。
 - 記録の gc (`gcCarried`)。記録は、unlock の転送と規則 2 でだけ消える。
 
+### M23r `m23r_lock_end.qnt` — 取引の終わりを、運んだ行ロックへ伝える。2PC の finalize も、unlock と同じ道で転送する (未解決の問題 69)
+
+2026-11-24 に書いた。
+実装より先に書いたモデルである。
+設計は、[docs/design-refresh-across-move.md](../docs/design-refresh-across-move.md) の「取引の終わりと、運んだロック (2026-11-24)」にある。
+
+M23e と M23n に 2PC はなく、取引の終わりは unlock だけだった。
+M24d は 2PC を持つが、ロックを取って読んだだけの行と、範囲の移動がない。
+実装では、取引がシャードで終わる道は 2 つあり (unlock の `leaseStep` と、確定の適用の `finalizeStep`)、運んだロックへ終わりを伝えるのは unlock だけである。
+2PC で確定した取引の、ロックを取って読んだだけの行のロックは、prepare と finalize の間に範囲が動くと、運んだ先に残る (`test/open/carried-lock-outlives-commit.test.ts`)。
+
+M23r は、時刻を持たない。
+ロックの寿命は M25 と M23e が確かめたので、ここでは、終わりが届くかどうかだけを見る。
+悲観の取引は、行 x を、ロックを取って読み (書かない)、prepare し (x のロックは放さない。M24d の `KEEP_LOCKS` の形 1)、anchor が中止 (やり直せる) か確定を決める。
+確定なら、COMMIT に答えた後で、参加者へ finalize が飛ぶ。
+取引は、COMMIT の代わりに ROLLBACK してもよい (unlock が、ロックを取ったシャードへ飛ぶ)。
+finalize、unlock、abort は、1 通ずつ届くメッセージである。
+範囲の移動は 4 手 (fence、pull、recv、ack) で、動き方 (`PATH`) は、1 回 (P → C)、鎖 (P → C → D)、戻り (P → C → P) である。
+どの手の間にも、取引の手、メッセージの配達、シャードの再起動が入る。
+`ANCHOR` を C にすると、x の新しい持ち主が自分の finalize を受け、それが、ロックより先に届くことがある。
+転送の向き (M23n の規則 1) と、戻ってきたロックの記録を消すこと (規則 2) は、M23n のとおりに固定した。
+
+| 規則 | 中身 | 外した形 | 破れる性質 |
+|---|---|---|---|
+| `END_FWD` | finalize を受けたシャードは、その取引のロックを運んだ記録の先へ、終わりを転送する (unlock と同じ道) | `m23r_red_today` (いまの実装) | `endReleases`、`locksSame` |
+| `EARLY` | 受け取る側は、ロックより先に届いた、転送された終わりを覚え、届いたロックを入れない | `m23r_red_no_early` | `endReleases` |
+| `ABORT` | abort は終わりではない。ロックを放さず、転送もしない | `m23r_red_abort_ends` | `openKeeps` |
+| `DURABLE` | 運んだ記録は保存する (M23e と同じ) | `m23r_red_memory_record` | `endReleases` |
+| `RETRY` (案 B) | finalize の転送は答えを待ち、失われたら finalize がやり直される。記録は、転送の後も消さない | `m23r_red_best_effort` (案 A) | `endReleasesCommitted` だけ |
+
+性質は、次のとおりである。
+`endReleases`: 取引が終わり、飛んでいるメッセージと移動がなければ、どのシャードにも、取引のロックはない (再起動のある走りでも。終わりを失った走りを除く)。
+`locksSame`: 飛んでいるメッセージと移動がなければ、x の持ち主に取引のロックがあるかは、動く置き場所でも動かない置き場所でも同じである (故障のない走りで)。
+`openKeeps`: 取引が開いている間 (prepare の後も、中止された試みの後も)、x の持ち主に取引のロックがある (故障のない走りで)。
+`noStray`: 静かなとき、x の持ち主でないシャードに、取引のロックはない。
+`fwdBounded`: 転送の段の数は、移動の数を超えない。
+`fastPath`: ロックを運んだことがなければ、転送は 1 つも送らない。
+`m23rSafe` は、この 6 つである。
+`endReleasesCommitted` は、確定した取引に限って、終わりを失った走りでも成り立つことを言う (案 B だけが守る)。
+`endsDelivered` (活性) は、飛んでいるメッセージが、いつか全部届くことを言う。
+
+分かったことは 4 つある。
+1 つめ。いまの実装の赤 (`m23r_red_today`) の反例は、ロック、prepare、確定、fence、pull、P への finalize、recv、ack の 9 状態で、`test/open` の再現と同じ順である。同じ形でも、unlock で終わった取引のロックは残らない (`endReleasesUnlock` は緑)。
+2 つめ。受け取る側が「終わったと知っている取引のロックを入れない」守り (`ENDED_GATE`) は、要らない。x の新しい持ち主が、自分の finalize をロックより先に受けても (`witnessEndedBeforeLock`)、渡した側の finalize の転送が、届いたロックを放す (`m23r_green_anchor`)。足しても性質は変わらない (`m23r_green_gate`)。
+3 つめ。abort を「終わり」の入口に通してはならない (`m23r_red_abort_ends`)。終わりの入口を 1 つにまとめるとき、入れてよいのは unlock と finalize だけである。
+4 つめ。転送の失敗を見ない形 (案 A。いまの unlock の転送と同じ) では、finalize の転送が 1 つ失われると、確定した取引のロックが lease の期限まで残る (`m23r_red_best_effort`)。finalize は、anchor が届くまで送り直すので、転送の答えを待ち、記録を消さなければ (案 B)、失われた転送はやり直され、残らない (`m23r_green_retry`)。unlock は Worker が送り直さないので、失われた unlock の先のロックは、どちらの案でも残る (`witnessLeftover`。決めてある例外)。
+
+| モデル | 性質 | 定数 | 到達状態数 (distinct) | 深さ | 結果 |
+|---|---|---|---|---|---|
+| `m23r_green` | `m23rSafe` | 移動 1 回、再起動 1、中止 1 | 1,079 | 14 | No violation |
+| `m23r_green_chain` | `m23rSafe` | 鎖 | 5,518 | 20 | No violation |
+| `m23r_green_return` | `m23rSafe` | 戻り | 4,912 | 19 | No violation |
+| `m23r_green_anchor` | `m23rSafe` | 鎖、anchor が C | 10,644 | 21 | No violation |
+| `m23r_green_gate` | `m23rSafe` | 同上、`ENDED_GATE` | 10,664 | 21 | No violation |
+| `m23r_green_retry` | `m23rSafe`、`endReleasesCommitted` | 鎖、案 B、失われる終わり 1 | 7,845 | 21 | No violation |
+| `m23r_lost_unlock` | `m23rSafe`、`endReleasesCommitted` | 移動 1 回、案 B、失われる終わり 1 | 381 | 15 | No violation |
+| `m23r_red_today` | `endReleasesUnlock`、`openKeeps` | 移動 1 回、`END_FWD` なし | 266 | 13 | No violation |
+| `m23r_red_best_effort` | `m23rSafe` | 移動 1 回、案 A、失われる終わり 1 | 357 | 13 | No violation |
+| `m23r_red_today` | `endReleases`、`locksSame` | 同上 | 266 で反例 | — | 反例 |
+| `m23r_red_no_early` | `endReleases` | `EARLY` なし | 225 で反例 | — | 反例 |
+| `m23r_red_abort_ends` | `openKeeps` | abort が終わり | 50 で反例 | — | 反例 |
+| `m23r_red_memory_record` | `endReleases` | `DURABLE` なし、再起動 1 | 863 で反例 | — | 反例 |
+| `m23r_red_best_effort` | `endReleasesCommitted` | 案 A、失われる終わり 1 | 357 で反例 | — | 反例 |
+| `m23r_live`、`m23r_live_chain` | `endsDelivered` | 戻り (anchor が C)、鎖 (案 B、失われる終わり 1) | 2,230、4,000 | 20、23 | No violation |
+
+witness は 9 本で、どれも到達した (`witnessCarriedCommit`、`witnessEarlyEnd`、`witnessRetryKeeps`、`witnessRestartAfterForward`、`witnessTwoHops`、`witnessReturned`、`witnessEndedBeforeLock`、`witnessLeftover`、`witnessToday`)。
+決定的な run は 10 の module に 13 本ある。
+2026-11-24 に、TLC を 1 本ずつ、heap 2500m、worker 4 で流した (1 本 15 秒ほど)。
+
+抽象化で落としたもの。
+時刻と lease はない (失われた終わりの先のロックが lease の期限で切れることは、M23e の `KEEP_LEASE` と M25 に任せた)。
+行は 1 つで、取引は 1 つである (行ごとの記録と、2 つのシャードが互いへ運んだ記録を持つ形は、M23n が確かめた)。
+unlock は、ロックを取ったシャードにだけ送る (実装の Worker は、読んだ範囲を持つシャードにも送る。送る先が増えても、終わりが早く届くだけである)。
+受け取り中のシャードの再起動は入れていない (実装では、子が pull をやり直し、親は、そのときの写しからロックを載せ直す。モデルの pull の応答は 1 回きりである)。
+finalize の重複した配達は、案 B の、失われた転送のやり直しでだけ起きる。
+intent のある行 (取引が書いた行) のロックと、中止が与え直すロックは、M24d のままで、ここにはない。終わった取引に、再起動の後の abort がロックを与え直す形 (`test/open/ended-transaction-relocked-after-restart.test.ts`) は、このモデルの外である。
+
 ### M23f `m23f_statement_snapshot.qnt` — Worker の 1 つの文の要求は、どれも、その試みを計画した範囲表で区間を切る (未解決の問題 37 の続き)
 
 2026-11-17 に書いた。

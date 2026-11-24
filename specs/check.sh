@@ -948,6 +948,40 @@ fi
 for m in m23n_green_return m23n_green_partial m23n_green_chain m23n_green_insert m23n_red_no_order m23n_red_keep_record \
          m23n_red_no_lock_only_insert m23n_slow_today m23n_slow_copy_gate; do tests $f $m; done
 
+echo "== M23r lock end (取引の終わりを、運んだ行ロックへ伝える。2PC の finalize も unlock と同じ道で転送する。未解決の問題 69。実装より先に書いたモデル)"
+f=m23r_lock_end.qnt
+green   $f m23r_green m23rSafe                          # 移動 1 回。finalize も unlock も、運んだ記録の先へ終わりを転送し、先に届いた終わりを覚える。再起動 1 回、中止 1 回
+green   $f m23r_green_chain m23rSafe                    # 鎖 (P → C → D)
+green   $f m23r_green_return m23rSafe                   # 戻り (P → C → P)
+green   $f m23r_green_anchor m23rSafe                   # x の新しい持ち主が anchor で、自分の finalize を、ロックより先に受けることがある (鎖)
+green   $f m23r_green_gate m23rSafe                     # 受け取る側が、終わったと知っている取引のロックを入れない形を足しても同じ (要るのは EARLY で、これではない)
+green   $f m23r_green_retry m23rSafe                    # 案 B: finalize の転送は答えを待ち、失われたら finalize がやり直される
+green   $f m23r_green_retry endReleasesCommitted        # 同上: 確定した取引のロックは、転送が 1 つ失われても残らない
+green   $f m23r_lost_unlock m23rSafe                    # 例外: 失われた unlock。その走りを除いて、性質は成り立つ
+green   $f m23r_lost_unlock endReleasesCommitted
+green   $f m23r_red_today endReleasesUnlock             # いまの実装でも、unlock で終わった取引のロックは残らない
+green   $f m23r_red_today openKeeps                     # いまの実装でも、開いている取引はロックを持ち続ける
+green   $f m23r_red_best_effort m23rSafe                # 案 A は、終わりを失った走りを除けば安全
+red     $f m23r_red_today endReleases                   # いまの実装: finalize は終わりを転送しない。確定した取引の、運んだロックが残る (test/open/carried-lock-outlives-commit.test.ts)
+red     $f m23r_red_today locksSame                     # 同上: 動く置き場所でだけ、ロックが残る (規則 4)
+red     $f m23r_red_no_early endReleases                # 受け取る側が、先に届いた finalize の転送を覚えない: 飛んでいる間の確定の後に、ロックが届く
+red     $f m23r_red_abort_ends openKeeps                # abort を終わりとして扱う: やり直す取引が、ロックを失う (M24d の KEEP_LOCKS)
+red     $f m23r_red_memory_record endReleases           # 運んだ記録をメモリにだけ持つ: 渡した側が再起動すると、finalize は転送されない
+red     $f m23r_red_best_effort endReleasesCommitted    # 案 A の限界: 失われた finalize の転送の先に、確定した取引のロックが lease の期限まで残る
+witness $f m23r_green witnessCarriedCommit              # prepare の後、finalize の前に運んだロックが、転送された終わりで放される
+witness $f m23r_green witnessEarlyEnd                   # pull の応答が飛んでいる間の finalize の転送を覚え、届いたロックを入れない
+witness $f m23r_green witnessRetryKeeps                 # 中止された試みの後、範囲が動き、やり直しの prepare のときも、新しい持ち主にロックがある
+witness $f m23r_green witnessRestartAfterForward        # 渡した側が再起動しても、終わりは届く
+witness $f m23r_green_chain witnessTwoHops              # 転送が 2 段
+witness $f m23r_green_return witnessReturned            # 戻ってきたロックを、確定が放す
+witness $f m23r_green_anchor witnessEndedBeforeLock     # 新しい持ち主が、自分の finalize をロックより先に受け、その後でロックが届く
+witness $f m23r_lost_unlock witnessLeftover             # 失われた unlock の先のロックが残る (lease の期限で切れる)
+witness $f m23r_red_today witnessToday                  # いまの実装: 確定した取引のロックが、新しい持ち主に残る
+live    $f m23r_live endsDelivered                      # 活性: 飛んでいる終わりは、いつか全部届く (戻り)
+live    $f m23r_live_chain endsDelivered                # 同上 (鎖、案 B、転送が 1 つ失われる)
+for m in m23r_green m23r_green_chain m23r_green_return m23r_green_anchor m23r_green_retry m23r_red_today m23r_red_no_early \
+         m23r_red_abort_ends m23r_red_memory_record m23r_red_best_effort; do tests $f $m; done
+
 echo "== M23f statement snapshot (Worker の 1 つの文の要求は、どれも、その試みを計画した範囲表で区間を切る。実装より先に書いたモデル)"
 f=m23f_statement_snapshot.qnt
 green   $f m23f_green stmtSafe                          # 送る前に確かめ、取引の範囲表が試みのスナップショットでなければ計画し直す。移動 1 回
