@@ -2591,9 +2591,9 @@ RPC は、運んだ記録がなければ増えない: `endTxn` が返す要求�
 その 20 の実行で数えると (シミュレータの SQL を数えた。試験は入れていない)、Worker の unlock は 760、unlock が読んだ `__intents` の行は合わせて 154 (unlock 1 つに 0.2 行)、書き換えた行は 53 (unlock 1 つに 0.07 行) だった。競合の多い乱択でこの数なので、失敗した COMMIT のたびに書くわけではない。
 `__moved_txn` の引き方は、主キーの索引を 2 回引く形である (`EXPLAIN QUERY PLAN` は `MULTI-INDEX OR` で、どちらの枝も `SEARCH ... USING INDEX sqlite_autoindex___moved_txn_1`)。表を全部読まない。`__moved_txn` の行は、いまは消されない (前からである) が、読む行は、その取引の ID の行だけである。
 
-**スイッチと再生と乱択** (どの赤も、決まった順の再生と、生成器 18 の seed 1 から 40 の両方で落ちる)。
+**スイッチと再生と乱択** (どの赤も、決まった順の再生と、生成器 19 の seed 1 から 40 の両方で落ちる)。
 
-| スイッチ | 戻す形 | M23r | 再生 | 生成器 18 の形 (seed 1 から 40 で落ちる数 / その形の seed の数) |
+| スイッチ | 戻す形 | M23r | 再生 | 生成器 19 の形 (seed 1 から 40 で落ちる数 / その形の seed の数) |
 |---|---|---|---|---|
 | `finalizeEndNotForwarded` | 確定の適用と 1 シャードの確定が、終わりを転送しない (2026-11-24 までの形) | `m23r_red_today` | `test/carried-lock-outlives-commit.test.ts`、`test/lock-end-replays.test.ts` (1 シャードの確定。入口の守りだけ)、`test/lock-leaks.test.ts` | commit、commitEarly、commitRestart、commitDrop (20 / 20) |
 | `noEarlyUnlock` (前からある) | 先に届いた終わりを覚えない | `m23r_red_no_early` | `test/carried-lock-outlives-commit.test.ts` (ロック)、`test/moved-intent-relocked-after-end.test.ts` (intent。運んだ先の再起動の後) | commitEarly (5 / 5) |
@@ -2604,11 +2604,11 @@ RPC は、運んだ記録がなければ増えない: `endTxn` が返す要求�
 | `endNotForwardedToIntents` | unlock を、運んだ intent の記録の先へ転送しない | `m23rw_red_strip_only` | `test/moved-intent-relocked-after-end.test.ts` (移動 1 回と、鎖) | conflictAbort (5 / 5) |
 | `regrantAfterEnd` (前からある) | メモリの終わりの覚えを見ない | モデルの外 | `test/lock-end-replays.test.ts` (終わりより後に届いた prepare)。`test/commit-at-fence.test.ts` の場面は、`endKeepsIntentOwner` と一緒に入れたときだけ落ちる (守りが 2 つある) | なし |
 
-生成器 18 (`test/lock-end.ts`、`test/lock-end.test.ts`) は、取引の終わり (確定の適用、中止の abort、unlock) と、範囲の移動 (pull の応答、渡した側の再起動、転送の失敗) の順を、8 つの形で決め、網の遅れ、時計のずれ、行、手の間の待ち、2 回目の移動 (鎖) を seed から振る。
+生成器 19 (`test/lock-end.ts`、`test/lock-end.test.ts`) は、取引の終わり (確定の適用、中止の abort、unlock) と、範囲の移動 (pull の応答、渡した側の再起動、転送の失敗) の順を、8 つの形で決め、網の遅れ、時計のずれ、行、手の間の待ち、2 回目の移動 (鎖) を seed から振る。
 見るのは、終わった取引の行ロックの判定 (`test/lock-leaks.ts`)、終わった後の別の接続の書き込みが待たないこと、COMMIT の答えである。
 elle-sim と history が当たるのは、reference-full の重い実行の少しの seed で、生成器 8 には、prepare と確定の適用の間の移動も、失敗した COMMIT の後の移動もないので、足した。
 終わりの転送が回らないことは、問題 79 の置き場所 (2 つの範囲の移動の記録が輪になる) の再生で見た (`test/lock-end-replays.test.ts` の「does not go round」。unlock の転送は、移動の数と同じ 3 つで止まる。同じ置き場所で、abort の転送は、上限まで回り続ける)。
-`abortEndsTxn` は、終わった取引のロックを残す欠陥ではない (開いている取引がロックを失う) ので、判定では見えず、生成器 18 の retry の形が、COMMIT の答えと、別の接続の書き込みが COMMIT を待つことで見る。
+`abortEndsTxn` は、終わった取引のロックを残す欠陥ではない (開いている取引がロックを失う) ので、判定では見えず、生成器 19 の retry の形が、COMMIT の答えと、別の接続の書き込みが COMMIT を待つことで見る。
 
 **判定の変更** (`test/lock-leaks.ts`)。
 伏せる形は、なくなった (`KNOWN_OPEN` は空)。直した 3 つの形の名前 (`carried after commit`、`relocked after move`、`relocked after restart`) は、欠陥のスイッチを入れた実行が、どの形に当たったかを言うために残した。
@@ -2646,7 +2646,7 @@ elle-sim と history が当たるのは、reference-full の重い実行の少�
 | history の 5 つの組 (500 実行) | sim | 1 から 100 | 76,814 (78) | 0 | 0 |
 | history の 5 つの組 (500 実行) | reference-scans | 1 から 100 | 77,530 (133) | 0 | 0 |
 | history の 5 つの組 (500 実行) | reference-full | 1 から 100 | 43,638 (163) | 0 | 0 |
-| 生成器 18 | sim | 1 から 40 | 40 実行 (鎖は 10) | 0 | 0 |
+| 生成器 19 | sim | 1 から 40 | 40 実行 (鎖は 10) | 0 | 0 |
 
 直す前の同じ表 (この節の初めのほう。seed 1 から 40) で伏せていた当たり (`problem 69` 25、`relocked after restart` 10、`relocked after move` 10) と、例外の `outcome unknown` 6 は、どれも 0 になった。`lost end message` と `txn id reused` は、前と同じく、出ていない。
 history は、`-t "stays serializable"` で、判定を付けた 5 つの組と、時計のずれの組を流した。
@@ -2654,7 +2654,7 @@ history は、`-t "stays serializable"` で、判定を付けた 5 つの組と�
 elle-sim の reference-full の実時間。直す前に 31 秒から 118 秒だった seed 1、6、10、12、20、24、36 は、`91ffd2c` で 1 つずつ流して、14.2、17.6、7.3、11.5、8.0、7.6、5.2 秒である。seed 1 から 100 を 1 つのプロセスで順に流したとき (`bd4c594`。ほかの検査と同時) の最大は、seed 22 の 18.4 秒で、30 秒を超える seed はない。
 
 **確かめていないこと、残ること**。
-- 取引が書いた行の core (`m23rw_core`) は、移動が 1 回である。鎖は再生 (`test/moved-intent-relocked-after-end.test.ts` の「chain of two moves」) と生成器 18 の鎖の実行で見たが、モデルにはない。戻り (範囲が前の持ち主へ戻る) の、intent の側の再生はない (`movedIntentsOf` は、`forwards` と同じく、いまも渡したままのグループの記録だけを使うので、戻ったグループへは転送せず、intent は自分のところで扱う)。
+- 取引が書いた行の core (`m23rw_core`) は、移動が 1 回である。鎖は再生 (`test/moved-intent-relocked-after-end.test.ts` の「chain of two moves」) と生成器 19 の鎖の実行で見たが、モデルにはない。戻り (範囲が前の持ち主へ戻る) の、intent の側の再生はない (`movedIntentsOf` は、`forwards` と同じく、いまも渡したままのグループの記録だけを使うので、戻ったグループへは転送せず、intent は自分のところで扱う)。
 - 終わりより後に届いた prepare の後の再起動 (上の「モデルの外の手」の 1 つめ)。
 - anchor の自分の finalize が、終わりの転送の失敗で失敗すると、phase 2 は、ほかの参加者へ finalize を送る前に止まり、再駆動を待つ (`phase2Step` は、自分の適用を先に待つ。動いた intent の転送の失敗と同じ形で、前からある)。運んだ先が答えない間、ほかの参加者の intent は、読み手の照会で決着する。
 - 4 つめの形 (上の (b))。

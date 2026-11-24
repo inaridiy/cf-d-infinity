@@ -1,4 +1,4 @@
-// 生成器 18: 取引の終わりと、範囲の移動 (docs/design-refresh-across-move.md の「取引の終わりと、運んだロック」、不変条件 F の終わりの側、
+// 生成器 19: 取引の終わりと、範囲の移動 (docs/design-refresh-across-move.md の「取引の終わりと、運んだロック」、不変条件 F の終わりの側、
 // モデル specs/m23r_lock_end.qnt)。
 //
 // elle-sim と history は、問題 69、75、76 を見つけたが、当たるのは、reference-full の重い実行の、少しの seed である。生成器 8
@@ -107,7 +107,7 @@ export async function runLockEnd(seed: number, faults?: Faults): Promise<EndRun>
   const pause = () => c.sleep(Math.floor(rnd() * 20));
   const until = async (what: string, seen: () => boolean) => {
     for (let k = 0; k < 600 && !seen(); k++) await c.sleep(1);
-    if (!seen()) throw new Error(`generator 18, seed ${seed} (${shape}): ${what} never happened`);
+    if (!seen()) throw new Error(`generator 19, seed ${seed} (${shape}): ${what} never happened`);
   };
 
   const db = new Db(c);

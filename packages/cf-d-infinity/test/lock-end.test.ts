@@ -1,4 +1,4 @@
-// 生成器 18 (test/lock-end.ts): 取引の終わりと範囲の移動の順を、形ごとに決め、ほかを seed の乱数で振って、終わった取引の行ロックが
+// 生成器 19 (test/lock-end.ts): 取引の終わりと範囲の移動の順を、形ごとに決め、ほかを seed の乱数で振って、終わった取引の行ロックが
 // どのシャードにも残らないことを確かめる (不変条件 F の終わりの側、モデル specs/m23r_lock_end.qnt)。
 //
 // 形は 8 つで、seed を 8 で割った余りで決まる。既定の seed は、どの形も 2 回流す。`SEEDS=1..40` で、どの形も 5 回になる。
@@ -21,7 +21,7 @@ const SWITCHES: { fault: keyof Faults; red: string; shapes: EndShape[] }[] = [
   { fault: "endNotForwardedToIntents", red: "m23rw_red_strip_only", shapes: ["conflictAbort"] },
 ];
 
-describe("generator 18: the end of a transaction around a range move", () => {
+describe("generator 19: the end of a transaction around a range move", () => {
   const shapes = new Map<EndShape, number>();
   let chained = 0;
   for (const seed of seedsOr(Array.from({ length: 16 }, (_v, i) => i + 1))) {
@@ -29,7 +29,7 @@ describe("generator 18: the end of a transaction around a range move", () => {
       const r = await runLockEnd(seed);
       shapes.set(r.shape, (shapes.get(r.shape) ?? 0) + 1);
       if (r.chained) chained++;
-      if (process.env.TALLY) console.info(`TALLY generator 18 seed ${seed} ${r.shape}${r.chained ? " chained" : ""}: ${r.fingerprint} commit ${r.commit} ended ${r.leaks.ended} carried ${r.leaks.endedWithCarry} problems ${r.problems.length}`);
+      if (process.env.TALLY) console.info(`TALLY generator 19 seed ${seed} ${r.shape}${r.chained ? " chained" : ""}: ${r.fingerprint} commit ${r.commit} ended ${r.leaks.ended} carried ${r.leaks.endedWithCarry} problems ${r.problems.length}`);
       expect(r.problems.slice(0, 3)).toEqual([]);
     });
   }
