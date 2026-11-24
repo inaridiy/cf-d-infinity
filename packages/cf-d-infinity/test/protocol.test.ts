@@ -125,6 +125,8 @@ const WIRE: Record<number, string> = {
   18: "814ecd534b36bec1",
   // 版 19 は、同じ日にほかの切れが使う (合わせるときに数え直す)。
   20: "79a65973539f02a7",
+  // 版 21 (確定の鍵と取引の home) は、値の表し方を変えない。
+  21: "79a65973539f02a7",
 };
 
 describe("protocol version", () => {

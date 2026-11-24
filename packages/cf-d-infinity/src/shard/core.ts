@@ -6,7 +6,7 @@
 //   - 行を待つタイマー (waitForRow)。
 // 待ちの数と順序は、核の 1 歩が返す Effect で決まる。殻は、待ちを足しも省きもしない。型は step.ts にある。
 import type {
-  Backend, ExecReq, ExecRes, CommitReq, CommitRes, Forwarded, GroupCursor, HistoryReadReq, HistoryReq, LockOwner, Piece, PieceWant, PrepareReq, PrepareRes, PullRes,
+  Backend, ExecReq, ExecRes, CommitReq, CommitRes, Forwarded, GroupCursor, HistoryReadReq, HistoryReq, LocalCommitReq, LockOwner, Piece, PieceWant, PrepareReq, PrepareRes, PullRes,
   RefreshReq, RowVersion, ShardApi, Span, Ts, TxnLease, TxnStatus,
 } from "../types";
 import { ConflictError } from "../types";
@@ -277,7 +277,7 @@ export class ShardCore implements ShardApi {
   execAuto(req: ExecReq): Promise<ExecRes> {
     return this.start("execAuto", { req });
   }
-  commitLocal(req: Omit<PrepareReq, "anchor">): Promise<CommitRes> {
+  commitLocal(req: LocalCommitReq): Promise<CommitRes> {
     return this.start("commitLocal", { req });
   }
   commit(req: CommitReq): Promise<CommitRes> {
@@ -312,7 +312,7 @@ export class ShardCore implements ShardApi {
   queryTxn(req: { txn: string; pushTo: Ts }): Promise<TxnStatus> {
     return this.start("queryTxn", { req });
   }
-  status(req: { txn: string }): Promise<TxnStatus> {
+  status(req: { txn: string; T?: Ts }): Promise<TxnStatus> {
     return this.start("status", { req });
   }
   pull(req: Interval & { want: PieceWant[]; to: string; maxBytes: number; epoch: number }): Promise<PullRes> {

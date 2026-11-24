@@ -10,6 +10,7 @@
 //   - refusalFinal: 一度 BUSY 以外の断りを返した続きは、その前にも後にも確定してはならない (CONT2 を含む)。
 //   - noWrongBusy / busyNotAfterCommit: 長引く移動がなければ StatementBusy にならず、確定が済んで移動が落ち着いた後の再送も busy にならない。
 //   - noRouteFailure: 経路や internal error 等の想定外の誤りで落ちない。
+// 2026-11-24 に、案 A (取引の home、範囲表に依らない確定の鍵、home の記録をたどる送り直し) が入り、どの不変条件も伏せない。
 //   - quiescentProblems: 静止後に未処理の intent や未適用の __txn が残らない。
 //
 // 取引の形 (2026-11-24 に広げた)。前は、行ロックを取る取引を「不変条件 F の断り」を理由に避けていたが、その断りは M23o (c63ac66) が
@@ -22,7 +23,8 @@
 // autocommit の文は対象にしない。baton がなく、実行のたびに新しい取引の ID を作るので (src/client/db.ts の Db.transaction の
 // `new Txn(this, cat)`)、同じ COMMIT の送り直しという形がない。
 import { split } from "../src/autoscaler";
-import { Db } from "../src/client/db";
+import { Db, type ClientFaults } from "../src/client/db";
+import { type Faults } from "../src/types";
 import { type Catalog } from "../src/meta";
 import { handlePipeline, type PipelineReq } from "../src/client/hrana";
 import { keyString } from "../src/keys";
@@ -30,13 +32,12 @@ import { regionsOf, SUBSLOTS, tokenOf } from "../src/routing";
 import { quiescentProblems } from "./invariants";
 import { prng, SimCluster } from "./sim";
 
-export const KNOWN_RESEND_WRONG_REFUSAL = "commit resend wrongly refused (Problem 66)";
-export const KNOWN_RESEND_NOT_FINAL = "refused continuation committed on resend (Problem 66)";
-/**
- * 1 シャードの確定 (commitLocal) の送り直しが断られる。commitLocal は 2PC の ID も記録も使わないので、送り直しは、自分が確定した版と
- * 競合する。範囲の移動がなくても起きる (設計書の 66 の「1 シャードの確定」の注の「いまの穴」)。
- */
-export const KNOWN_RESEND_LOCAL_REFUSED = "single-shard commit resend wrongly refused (Problem 66, commitLocal)";
+/** 確定した続きの送り直しに、失敗 (SQLITE_BUSY の期限の断りでないもの) を答えた (M23q の noWrongRefusal)。 */
+export const RESEND_WRONG_REFUSAL = "commit resend wrongly refused";
+/** 失敗を答えた続きが、送り直しで確定した (M23q の refusalFinal)。 */
+export const RESEND_NOT_FINAL = "refused continuation committed on resend";
+/** RESEND_WRONG_REFUSAL のうち、確定の要求が 1 シャードの確定 (commitLocal) だけだった続き。範囲の移動がなくても数える。 */
+export const RESEND_LOCAL_REFUSED = "single-shard commit resend wrongly refused";
 
 const ROWS = 40;
 const key = (id: number) => keyString([BigInt(id)]);
@@ -156,8 +157,14 @@ async function runPipe(
   )) as unknown as PipeRes;
 }
 
-export async function runResendScript(s: ResendScript): Promise<ResendRun> {
-  const c = new SimCluster({ shards: 1, seed: s.seed });
+/** 欠陥のスイッチ (シャードの側と Worker の側)。生成器が、外した規則を見つけることを確かめるのに使う。 */
+export interface ResendFaults {
+  faults?: Faults;
+  clientFaults?: ClientFaults;
+}
+
+export async function runResendScript(s: ResendScript, o: ResendFaults = {}): Promise<ResendRun> {
+  const c = new SimCluster({ shards: 1, seed: s.seed, ...(o.faults ? { faults: o.faults } : {}), ...(o.clientFaults ? { clientFaults: o.clientFaults } : {}) });
   const admin = new Db(c);
   await admin.ddl("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
   await admin.query(`INSERT INTO t VALUES ${Array.from({ length: ROWS }, (_v, i) => `(${i + 1}, ${(i + 1) * 10})`).join(", ")}`);
@@ -477,6 +484,15 @@ export function checkResendRun(run: ResendRun): ResendFinding[] {
     if (a.kind === "unexpected") add("unexpected error", `${a.label} (${a.continuation}, ${a.routing}): ${a.message}`);
   }
 
+  // noRouteFailure (M23q): 続きが 1 つだけの実行では、ほかの接続は何も書かない。断り (SQLITE_BUSY の期限の断りでないもの) は、どれも、
+  // 範囲の移動か送り直しだけが起こしたものである。確定した続きへの断りは、下で、送り直しの症状として数えるので、ここでは、確定しな
+  // かった続きの断りを数える。
+  if (!s.cont2 && !attempts.some((a) => a.kind === "ok")) {
+    for (const a of attempts) {
+      if (a.kind === "refusal") add("noRouteFailure", `${a.label} (${a.routing}): ${a.message}`);
+    }
+  }
+
   // noWrongBusy: 長引く移動がなければ StatementBusy が出ないこと。
   if (s.slowPullMs === 0) {
     for (const a of attempts) {
@@ -547,19 +563,17 @@ export function checkResendRun(run: ResendRun): ResendFinding[] {
 
     // refusalFinal: 最初に refusal を返した続きが、その後 (あるいは同時/DB 上で) 確定してはならない。
     if (hasRefusalBeforeCommit && (committedInDb || oks.length > 0)) {
-      const tag = run.movesCompleted > 0 ? KNOWN_RESEND_NOT_FINAL : "refusalFinal without move";
       add(
-        tag,
+        RESEND_NOT_FINAL,
         `${cont} returned refusal (${firstRefusal!.label}: ${firstRefusal!.message}) yet ${
           oks.length ? `ok at ${oks.map((o) => o.label).join(",")}` : "applied in DB"
         }`,
       );
     } else if ((oks.length > 0 || committedInDb) && refusals.length > 0) {
       // noWrongRefusal: 確定した続き (ok が返ったか DB に適用された) に非 BUSY の拒否を返してはならない。
-      // 1 シャードの確定 (commitLocal) で確定した続きの送り直しは、移動がなくても断られる (既知の 3 つ目の症状)。確定の要求が
-      // commitLocal だけだった続きを、その形に数える。
+      // 確定の要求が 1 シャードの確定 (commitLocal) だけだった続きは、分けて数える (2026-11-24 までは、範囲の移動がなくても断られた)。
       const local = list.every((a) => a.rpcs.every((m) => m === "commitLocal")) && list.some((a) => a.rpcs.length > 0);
-      const tag = local ? KNOWN_RESEND_LOCAL_REFUSED : run.movesCompleted > 0 ? KNOWN_RESEND_WRONG_REFUSAL : "noWrongRefusal without move";
+      const tag = local ? RESEND_LOCAL_REFUSED : RESEND_WRONG_REFUSAL;
       add(
         tag,
         `${cont} committed (${oks.map((o) => o.label).join(",") || "in DB"}) but refusal at ${refusals.map((r) => `${r.label}:${r.routing}(${r.message})`).join(",")}`,
@@ -580,9 +594,9 @@ export function checkResendRun(run: ResendRun): ResendFinding[] {
   return findings;
 }
 
-export async function commitResendSeed(seed: number): Promise<ResendReport> {
+export async function commitResendSeed(seed: number, o: ResendFaults = {}): Promise<ResendReport> {
   const script = resendScript(seed);
-  const run = await runResendScript(script);
+  const run = await runResendScript(script, o);
   const findings = checkResendRun(run);
   return { run, findings };
 }

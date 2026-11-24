@@ -419,6 +419,7 @@ const CLIENT_FAULTS = new Set([
   "claimAtSend", "recheckResendsOnly", "keepAnswersOnReplan", "keepStaleAnswer", "noRehome",
   "writesByShard", "rehomeAtCommitOnly", "rehomedWriteFromNow", "noBufferCheck", "rerouteCount", "retryWithoutProgress", "overlapStatements",
   "commitNoWound", "commitWaitsFence", "retrySameCommitId", "commitIdIsTxn",
+  "anchorFromParticipants", "commitIdByPlacement", "commitIdPerExecution", "recordStepsCountDeadline", "localMovedSkipsNumber", "commitLocalAwayFromHome",
   "workerCutsWait", "innerCommitOwnDeadline",
   "refuseMovedLockedRead", "dropSinceOnRehome", "rehomeOnlyAtFollow", "replaceParentInLockShards",
 ]);

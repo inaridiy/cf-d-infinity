@@ -1,8 +1,8 @@
 import type {
-  Change, CommitRes, Dep, ExecReq, ExecRes, GlobalIndexDef, LockOwner, Row, ShardApi, Span, TableDef, Ts, TxnLease, Value,
+  Change, CommitRes, Dep, ExecReq, ExecRes, GlobalIndexDef, LockOwner, Participant, Row, ShardApi, Span, TableDef, Ts, TxnLease, Value,
 } from "../types";
 import {
-  ConflictError, LOCK_LEASE_SLACK_MS, LOCK_TTL_MS, MAX_WRITE_SET_BYTES, ReadTooOld, SqlError, isTableLocked, isWideSpan, isWriteOutsideClaim, spanCovers, tableLockOf, utf8Length,
+  ConflictError, LOCK_LEASE_SLACK_MS, LOCK_TTL_MS, MAX_WRITE_SET_BYTES, ReadTooOld, SqlError, isAskInterrupted, isMigrating, isRouteRefusal, isTableLocked, isWideSpan, isWriteOutsideClaim, spanCovers, tableLockOf, utf8Length,
 } from "../types";
 import { CAPTURE_TABLES, capturedChanges, captureDdl, decode, encode, encodeKey, imageAt, imageStatements, joinTerms, pkValues, q, scanList, tupleOfRow } from "../shard/rows";
 import { decodeReturned, typedReadSql, type Tuple } from "../value";
@@ -223,6 +223,36 @@ export interface ClientFaults {
    * DDL を取り消させただけでは中身が変わらないので、anchor は、同じ ID の、記録した中止を答える。
    */
   retrySameCommitId?: boolean;
+  // ---- 確定の再送と、取引の home (docs/design-refresh-across-move.md の 66、モデル M23q) ----
+  /**
+   * anchor を、取引の home ではなく、試みごとに、そのときの参加者から選ぶ (2026-11-24 までの形。M23q の m23q_red_anchor_moves)。範囲表の
+   * 違う送り直しは、別の anchor に尋ね、そこには記録がない。
+   */
+  anchorFromParticipants?: boolean;
+  /**
+   * 確定の鍵の指紋を、範囲表に依る中身 (参加者ごとの書き込みと範囲) から作る (2026-11-24 までの形。M23q の m23q_red_fp_routing)。
+   * 範囲表の違う送り直しの鍵に、記録がない。
+   */
+  commitIdByPlacement?: boolean;
+  /**
+   * 確定の鍵に、実行ごとに違う印を入れる (M23q の m23q_red_unique と m23q_red_unique_cont2)。送り直しが記録に当たらず、確定した版と
+   * 競合し、失敗を答えた続きを確定させる。
+   */
+  commitIdPerExecution?: boolean;
+  /**
+   * 記録をたどる 1 歩ごとに、文の期限を見る (M23q の m23q_red_rec_deadline)。確定の記録の手前で SQLITE_BUSY を答える。
+   */
+  recordStepsCountDeadline?: boolean;
+  /**
+   * 範囲の移動で断られた 1 シャードの確定が、記録のない番号を飛ばして、次の番号へ進む (M23q の m23q_local_red_skip)。送り直しが、
+   * 飛ばした番号で別の試みを始める。
+   */
+  localMovedSkipsNumber?: boolean;
+  /**
+   * 参加者が 1 つなら、home でなくても、そのシャードの 1 シャードの確定にする (2026-11-24 までの形。M23q の m23q_local_red_away)。
+   * home の外の確定は、home に記録を残せない。
+   */
+  commitLocalAwayFromHome?: boolean;
   // ---- 文の期限を、どこで切るか (docs/design-refresh-across-move.md の「期限と入口の尋ね直し (2026-11-18)」の 2、モデル M23p の CUT) ----
   /**
    * Worker が、文の期限に、待っている要求を捨てて SQLITE_BUSY で終える (M23p の CUT = 1、M23m の expire)。要求は期限の残り (StatementLeft) を
@@ -443,15 +473,6 @@ export class QueryResult {
 const isRetryable = (e: unknown) =>
   e instanceof ConflictError || e instanceof ReadTooOld ||
   /^(conflict|read too old|not owner|migrating|upgrading):/.test((e as Error)?.message ?? "");
-
-/**
- * 範囲の移動による拒否か (シャードの NotOwner)。表定義が古いという拒否 (`not owner: stale schema`) は含めない。範囲表を取り直して
- * 計画し直せば通り得るのは、こちらだけである。
- */
-const isRouteRefusal = (e: unknown): boolean => {
-  const m = (e as Error)?.message ?? "";
-  return /^not owner: /.test(m) && !/^not owner: stale schema/.test(m);
-};
 
 /** 区間 x の全体が、区間の組 parts (重ならない) の和に入るか。 */
 function covered(x: Interval, parts: Interval[]): boolean {
@@ -806,16 +827,6 @@ const pause = (rt: Runtime, n: number, until: number) =>
   sleep(rt, Math.max(0, Math.min(until - rt.now(), (0.5 + rt.random() / 2) * Math.min(200, 5 * 2 ** n))));
 
 /** 受け取り中のシャードの断り (`migrating`。確定が運ぶ `conflict: migrating` も)。新しい範囲表は運ばない。 */
-const isMigrating = (e: unknown): boolean => /(^|: )migrating:/.test((e as Error)?.message ?? "");
-
-/**
- * 移動の前の窓を前の持ち主に尋ねている間に、前の持ち主が再起動したか、尋ねの要求が届かなかった (src/shard/kernel.ts の askFailed が、
- * `a former owner could not answer the rows before a move: ...` で返す)。尋ねは、前の持ち主の保存した記録の読みで、何度尋ねても同じ答えになる。
- * 断られた要求は、何も適用していない (読み、確かめ、確定の検証のどれも、尋ねの答えを待ってから決める)。だから、新しい範囲表のない断りと
- * 同じく、待ってから、文の期限のうちにやり直す (M23m)。ほかの理由の尋ねの失敗 (尋ね方の誤り) は、やり直しても同じなので、そのまま返す。
- */
-const isAskInterrupted = (e: unknown): boolean =>
-  /a former owner could not answer the rows before a move: .*(fenced instance|rpc dropped|restarted|reset|connection lost)/i.test((e as Error)?.message ?? "");
 
 /** 範囲の移動による断りのうち、新しい範囲表を運ばないもの (待ってから尋ね直す)。 */
 const isRefusalWithoutTable = (e: unknown): boolean => isMigrating(e) || isAskInterrupted(e);
@@ -1139,8 +1150,10 @@ class ReadScope {
  * baton が運ぶ取引の書き出し (TxnDump) の形式の版。形を変えたら上げる。版 2 (2026-11-18): 溜めた書き込みを、シャードごとの集まりから、行
  * ごとの集まりにした (M23k。TxnDump.writes)。版 1 (版の欄がないもの) は、その前の形である。配備をまたいで続く取引の baton が、別の版の
  * Worker に届くと、書き込みを読み違える。公開の前なので、古い形は読まず、取引を、やり直せる競合で失敗させる (Db.restore)。
+ * 版 3 (2026-11-24): 取引の home (TxnDump.home。docs/design-refresh-across-move.md の 66)。home のない書き出しから組み立て直した取引の
+ * COMMIT は、送り直しのたびに別の anchor を選び得るので、版 2 は読まない。
  */
-export const BATON_FORMAT = 2;
+export const BATON_FORMAT = 3;
 
 export interface TxnDump {
   /** 形式の版 (BATON_FORMAT)。 */
@@ -1159,6 +1172,11 @@ export interface TxnDump {
   locks?: { tables: string[]; shards: string[] };
   /** 取引の lease の終わり (書き出した Worker の時計の時刻) と版 (Txn.lease)。 */
   lease?: { until: number; epoch: number };
+  /**
+   * 取引の home (Txn.home)。確定の記録を持つシャードで、取引が最初にシャードに触れた後の書き出しから載る。まだどのシャードにも触れて
+   * いない取引 (BEGIN だけ) の書き出しには、ない。
+   */
+  home?: string;
   T: Ts | undefined;
   pessimistic: boolean;
   lockReads: boolean;
@@ -1253,6 +1271,20 @@ export class Txn extends ReadScope {
   /** BEGIN IMMEDIATE。主キーの読みでもロックを取る。 */
   lockReads = false;
   private lockOwner: LockOwner | null = null;
+  /**
+   * 取引の home (docs/design-refresh-across-move.md の 66、モデル M23q の案 A)。確定の記録を持つシャードで、取引に 1 つである。どの
+   * 実行のどの試みも、home を anchor にする。範囲が動いて home が参加者でなくなっても、home が決着を記録する。baton が運ぶ。
+   * 決めるのは、取引がシャードに触れた後の最初の書き出し (dump) か、それより前に COMMIT が来れば、その COMMIT の最初の試みである。
+   * まだ何にも触れていない取引 (BEGIN だけ) の書き出しには載らない。そこから分かれた 2 つの続きは、別の home を持ち得るが、確定の鍵は
+   * 続きごとで、記録は交わらない (M23q の HOME3)。同じ続きの送り直しは、同じ baton から来るので、同じ home を持つ。
+   */
+  private home: string | null = null;
+  /**
+   * baton が運ぶ取引か (書き出したか、書き出しから組み立て直した)。そういう取引の COMMIT は、利用者が送り直せる。home を取引に 1 つに
+   * 決め、home への確定に recorded を付ける。baton に載らない取引 (Db.transaction、batch、autocommit の文) の COMMIT は、送り直せない
+   * (やり直すのは、新しい取引の ID の、別の取引である)。いままでどおり、anchor を試みごとに参加者から選び、記録を尋ねない。
+   */
+  private batoned = false;
   /** この取引で実行した文。遅い取引の記録に使う。 */
   readonly sqls: string[] = [];
   /** シャードごとの、取引の文が名指した view。そのシャードの読みは、view にも頼る。COMMIT の要求が運ぶ。 */
@@ -1799,6 +1831,12 @@ export class Txn extends ReadScope {
   /** 接続を跨ぐ取引のために状態を書き出す。Worker は状態を持たないので Hrana の baton に載せる。 */
   dump(): TxnDump {
     if (this.foreignDump) return this.foreignDump;
+    // 書き出した取引の COMMIT は、送り直せる。シャードに触れていれば、ここで home を決めて載せる。
+    this.batoned = true;
+    if (this.home === null) {
+      const { parts } = this.commitParts();
+      if (parts.length > 0) this.home = this.anchorAmong(parts);
+    }
     // 行ごとの集まりを写すだけで、範囲表を持たない (M23k)。答えたシャードは、欠陥のスイッチのために載せる。
     const m = (x: Map<string, Buffered>) => [...x].map(([k, b]) => [k, b.c, b.shard] as const);
     return {
@@ -1808,6 +1846,7 @@ export class Txn extends ReadScope {
       ...(this.views.size > 0 ? { views: [...this.views].map(([k, v]) => [k, [...v]] as [string, string[]]) } : {}),
       ...(this.lockShards.size > 0 ? { locks: { tables: [...this.lockTables], shards: [...this.lockShards] } } : {}),
       ...(this.lease ? { lease: this.lease } : {}),
+      ...(this.home !== null ? { home: this.home } : {}),
     };
   }
 
@@ -1848,6 +1887,8 @@ export class Txn extends ReadScope {
     tx.lockTables = new Set(d.locks?.tables ?? []);
     tx.lockShards = new Set(d.locks?.shards ?? []);
     tx.lease = d.lease ?? null;
+    tx.home = typeof d.home === "string" ? d.home : null;
+    tx.batoned = true;
     return tx;
   }
 
@@ -2536,92 +2577,135 @@ export class Txn extends ReadScope {
     // やり直す回数は数えず、文の期限で抑える (M23m。retryCommit)。受け取り中のシャードの `migrating` も、待ってからやり直す。
     // 書き込み禁止だけで断られた確定は、DDL を取り消させてから、やり直す (M24d の WOUND_COMMIT。woundAtCommit)。
     // 欠陥のスイッチ noRehome は、分け直さず、やり直さない。
+    //
+    // 確定の鍵と、取引の home (docs/design-refresh-across-move.md の 66、モデル M23q の案 A)。
+    //   鍵は「取引の ID # 続きの指紋 # 試みの回数」である。指紋は、範囲表に依らない (continuationPrint)。回数は、home が記録した中止
+    //   だけで進む。応答を失った COMMIT を同じ baton から送り直した実行も、0 から始め、home の記録をたどる: 確定の記録なら確定、
+    //   範囲の移動 (と書き込み禁止) による中止の記録なら次の番号へ、ほかの中止なら同じ失敗。どの実行も、1 つの試みの列を分け合う。
+    //   どの試みも、home を anchor にする。参加者が home だけなら、home の 1 シャードの確定で、そうでなければ、home を anchor にした
+    //   2PC である (home が参加者でなければ、書き込みも範囲もない参加者として足す)。
+    //   記録をたどる 1 歩は試みではないので、期限では止めない。たどった先の新しい試みは、期限が過ぎていれば、home が始めない (stepped)。
+    //   範囲の移動で断られた 1 シャードの確定は、記録を残さないので、同じ番号でやり直す (番号を飛ばすと、送り直しが、その番号で別の
+    //   試みを始める)。
     const waits = { waits: 0, wounds: 0 };
     const aborted: string[] = [];
+    const f = this.db.faults;
+    // 指紋は、範囲を分け直す前に作る (分け直しは、範囲を持つシャードと、全表の範囲の claim を変える)。
+    const print = this.continuationPrint();
+    const mark = f.commitIdPerExecution ? `${Math.floor(this.db.rt.random() * 2 ** 32).toString(36)}.` : "";
+    let k = 0;
+    let stepped = false;
     for (let swaps = 0; ; swaps++) {
       // 読んだ範囲を、いまの範囲表の持ち主へ分け直す (rehome)。分け直した先の持ち主は、取引の T が、その範囲を受け持ち始めた時刻より
       // 前なら断る (kernel.ts の assertOwned)。
       this.rehome();
       // 範囲の移動による拒否で、やり直すか。待たずに決める (断られた確定の大半は競合で、そこに待ちを足さない)。欠陥のスイッチ
       // rerouteCount は、`not owner` だけを、回数で抑えてやり直す (2026-11-18 までの形)。
-      const f = this.db.faults;
       const moved = (refused: unknown): boolean =>
         !f.noRehome && (f.rerouteCount ? isRouteRefusal(refused) && swaps < REROUTES : isRouteRefusal(refused) || isRefusalWithoutTable(refused));
-      // 書き込みの参加者と、その書き込み。取引の範囲表の持ち主で分ける (M23k)。
-      const owned = this.commitWrites(this.cat.routing);
-      const shards = new Set(owned.keys());
+      const { owned, parts, latest } = this.commitParts();
       // 読み取りだけなら T の snapshot で完結する。ただしロックを取って最新を読んだ取引は、
       // 読みの時刻が揃っていないので検証が要る。検証でロックも手放す。
-      const latest = [...this.spans.values()].some((list) => list.some((s) => s.since !== undefined));
-      if (shards.size === 0 && !latest) return;
-      if (shards.size === 0 && this.db.faults.lockedReadsSkipValidation) return this.unlockAll();
-      for (const s of this.spans.keys()) shards.add(s);
+      if (owned.size === 0 && !latest) return;
+      if (owned.size === 0 && f.lockedReadsSkipValidation) return this.unlockAll();
 
-      // 参加者ごとに、その書き込みと確かめる範囲が頼るものを運ぶ。epoch は、取引が計画した表定義のものである (Txn.catalog)。書いた表には
-      // 書き込みの epoch で、読んだ表と、文が名指した view には読みの epoch で頼る。範囲表は、文が断られて取り替えていれば、新しい
-      // スナップショットのもの。
-      const parts = [...shards].map((shard) => {
-        const writes = owned.get(shard) ?? [];
-        const spans = this.spans.get(shard) ?? [];
-        return { shard, writes, spans, deps: depsOf(this.cat, this.db.faults, spans, { views: [...(this.views.get(shard) ?? [])] }, writes) };
-      });
       const T = this.T ?? 0;
       const epoch = this.cat.epoch;
       // COMMIT は lease を延ばさない (終わった取引の文は、ロックを延ばさない)。いまの版と残りを運ぶ。悲観の取引は、行ロックの持ち主と、
       // ロックを持つ表も運ぶ (M24d。COMMIT を、その表の行ロックを持つ取引の文として扱う)。
       const lease = this.leaseNow();
       const lock = this.commitLock(lease);
-      const carried = { ...(lease ? { lease } : {}), ...(lock ? { lock } : {}), ...(aborted.length > 0 ? { aborted: [...aborted] } : {}) };
+      const carried = {
+        ...(lease ? { lease } : {}), ...(lock ? { lock } : {}), ...(aborted.length > 0 ? { aborted: [...aborted] } : {}),
+        ...(this.batoned ? { recorded: true as const } : {}), ...(stepped ? { stepped: true as const } : {}),
+      };
+      stepped = false;
+      // home。送り直せる取引では、取引に 1 つで、ここまでに決まっていなければ、いまの参加者から選んで、この実行の間、変えない。
+      // 送り直せない取引では、いままでどおり、試みごとに参加者から選ぶ。欠陥のスイッチ anchorFromParticipants は、いつもそうする。
+      const fixed = this.batoned && !f.anchorFromParticipants;
+      const home = fixed && this.home !== null ? this.home : this.anchorAmong(parts);
+      if (fixed) this.home = home;
+      // 参加者が home だけなら、1 シャードの確定にする。欠陥のスイッチ commitLocalAwayFromHome は、参加者が 1 つなら、home でなくても。
+      const local = parts.length === 1 && (parts[0]!.shard === home || !!f.commitLocalAwayFromHome);
+      // 確定の鍵。2PC の ID は、取引の ID と、この続きの中身の指紋である。baton は使い捨てではないので、同じ取引の ID の続きが 2 つ
+      // できる。ID が取引の ID だけだと、2 つの COMMIT が 1 つの 2PC に混ざる。断られた続きの中止が、確定した続きの intent を消し、
+      // 確定と答えた書き込みが消えた (2026-11-13 の Codex の指摘 C1、specs/m17_txn_id_reuse.qnt の m17_red_abort)。中身ごとに ID を
+      // 分けると、2 つの続きは別の 2PC になり、同じ行を書けば普通の競合で片方が断られる。同じ中身の再送は同じ ID の列をたどるので、
+      // home の記録から同じ答えを返す。指紋は SHA-256 で、利用者が中身を選んでも衝突を作れない。行ロックは取引の ID のままで、
+      // シャードは ID の # の前で自分のロックを見分ける (lockIdOf)。1 シャードの確定も、同じ鍵を使う (変更ログの行に、鍵の名前で残る)。
+      // 欠陥のスイッチ: commitIdIsTxn は取引の ID だけ、retrySameCommitId は回数を入れず、commitIdByPlacement は指紋を参加者ごとの
+      // 中身から作り、commitIdPerExecution は実行ごとの印を入れる。
+      const keyOf = (n: number): string => {
+        if (f.commitIdIsTxn) return this.id;
+        const fp = f.commitIdByPlacement ? sha256Text(encode([T, parts.map((p) => [p.shard, p.writes, p.spans, p.deps])])).slice(0, 32) : print;
+        return f.retrySameCommitId ? `${this.id}#${fp}` : `${this.id}#${fp}#${mark}${n}`;
+      };
+      const txn = keyOf(k);
       let res: CommitRes;
-      let attemptId: string | null = null;
       try {
-        if (parts.length === 1) {
+        if (local) {
           const p = parts[0]!;
           // COMMIT の要求は、COMMIT の期限の残りを運ぶ (M23p の CUT = 2)。
-          res = await cutAtDeadline(this.db, this.db.shardOf(p.shard).commitLocal({ txn: this.id, T, writes: p.writes, spans: p.spans, deps: p.deps, epoch, ...carried, ...this.statementLeft() }), this.deadline(), "COMMIT");
+          res = await cutAtDeadline(this.db, this.db.shardOf(p.shard).commitLocal({ txn, T, writes: p.writes, spans: p.spans, deps: p.deps, epoch, ...carried, ...this.statementLeft() }), this.deadline(), "COMMIT");
         } else {
-          // anchor は最後に prepare するので refresh が要らない。未保護の span が多い参加者を選ぶ。
-          const score = (p: (typeof parts)[number]) =>
-            p.spans.filter((s) => !(s.kind === "pk" && p.writes.some((w) => w.table === s.table && w.pk === s.pk))).length;
-          const sorted = [...parts].sort((a, b) => score(b) - score(a) || hashKey(this.id + a.shard) - hashKey(this.id + b.shard));
-          const anchor = this.db.shardOf(sorted[0]!.shard);
-          // 2PC の ID は、取引の ID と、この続きの中身 (時点、参加者ごとの書き込みと読んだ範囲と頼るもの) の指紋である。
-          // baton は使い捨てではないので、同じ取引の ID の続きが 2 つできる。ID が取引の ID だけだと、2 つの COMMIT が 1 つの 2PC に
-          // 混ざる。断られた続きの中止が、確定した続きの intent を消し、確定と答えた書き込みが消えた (2026-11-13 の Codex の指摘 C1、
-          // specs/m17_txn_id_reuse.qnt の m17_red_abort)。中身ごとに ID を分けると、2 つの続きは別の 2PC になり、同じ行を書けば普通の
-          // 競合で片方が断られる。同じ中身の再送は同じ ID なので、anchor の記録から同じ答えを返す。指紋は SHA-256 で、利用者が
-          // 中身を選んでも衝突を作れない。行ロックは取引の ID のままで、シャードは ID の # の前で自分のロックを見分ける (lockIdOf)。
-          // やり直しは、中身が同じでも別の ID にする (やり直しの回数を指紋に入れる)。受け取り中の参加者が断った試みは、同じ参加者と
-          // 範囲でやり直すので、同じ ID では、anchor が記録した中止を答える (M24d の NEW_ID と同じ規則)。DDL を取り消させた後のやり直しも
-          // 同じである。最初の試みの ID は変えない。欠陥のスイッチ retrySameCommitId は、やり直しの回数を入れない。
-          const content = [T, parts.map((p) => [p.shard, p.writes, p.spans, p.deps])];
-          const txn = this.db.faults.commitIdIsTxn ? this.id
-            : `${this.id}#${sha256Text(encode(swaps === 0 || this.db.faults.retrySameCommitId ? content : [...content, swaps])).slice(0, 32)}`;
-          attemptId = txn;
+          // home が参加者でなければ、書き込みも範囲もない参加者として足す。home は、ほかの参加者の prepare の後で、自分の (何も確かめない)
+          // prepare で c を決め、記録する。参加者が anchor のとき (最後に prepare するので refresh が要らない) と同じ手順である。
+          const members = parts.some((p) => p.shard === home) ? parts : [...parts, { shard: home, writes: [], spans: [], deps: [] }];
+          const anchor = this.db.shardOf(home);
           try {
-            res = await cutAtDeadline(this.db, anchor.commit({ txn, T, participants: parts, epoch, ...carried, ...this.statementLeft() }), this.deadline(), "COMMIT");
+            res = await cutAtDeadline(this.db, anchor.commit({ txn, T, participants: members, epoch, ...carried, ...this.statementLeft() }), this.deadline(), "COMMIT");
           } catch (e) {
             // 欠陥のスイッチ workerCutsWait: 期限で捨てた COMMIT は、決着を尋ねずに SQLITE_BUSY で終える (M23p の m23p_commit_red_cut)。
             if (e instanceof StatementBusy) throw e;
-            const st = await anchor.status({ txn }); // 応答不明は status で決着を知る。
+            // 応答不明は status で決着を知る。home は、鍵の決着を、COMMIT と同じ読み方で答える (記録した中止は、理由と、次の番号が
+            // 続いてよいかを運ぶ)。
+            const st = await anchor.status({ txn, T });
             if (st.status === "committed") res = { ok: true, c: st.c };
+            else if (st.status === "aborted" && st.reason !== undefined) res = { ok: false, reason: st.reason, recorded: st.retry ? "retry" : "final" };
             else if (st.status === "aborted") throw new ConflictError(`commit outcome: ${e instanceof Error ? e.message : e}`);
             else throw e;
           }
         }
       } catch (e) {
         this.mayHoldOn(owned);
-        if (moved(e) && (await this.retryCommit(e, waits))) continue;
+        // 断られた要求は、鍵に何も記録していない (1 シャードの確定は適用の前に断る)。同じ番号でやり直す。欠陥のスイッチ
+        // localMovedSkipsNumber は、次の番号へ進む。
+        if (moved(e) && (await this.retryCommit(e, waits))) {
+          if (local && f.localMovedSkipsNumber) k++;
+          continue;
+        }
         // 1 シャードの確定は、書き込み禁止を TableLocked で断る。
         if (await this.woundAtCommit(e, waits)) continue;
         throw e;
       }
       if (!res.ok) {
         this.mayHoldOn(owned);
-        // anchor は、中止を記録してから答えている。やり直しの要求は、この試みの ID を運ぶ (OWN_ABORTED)。
-        if (attemptId !== null) aborted.push(attemptId);
         const refused = new Error(res.reason);
-        if (moved(refused) && (await this.retryCommit(refused, waits))) continue;
+        if (res.recorded === "final") throw commitRefusal(res.reason);
+        if (res.recorded === "retry") {
+          // home は、この鍵の中止を記録している。次の番号の要求は、この鍵を運ぶ (OWN_ABORTED。参加者は、その intent を数えずに消す)。
+          aborted.push(txn);
+          // 欠陥のスイッチ (commitIdIsTxn、retrySameCommitId): 次の鍵が同じなら、記録した中止を答える。
+          if (keyOf(k + 1) === txn) throw commitRefusal("aborted");
+          k++;
+          if (res.known) {
+            // 前からあった記録をたどる 1 歩。試みではないので、待たず、期限でも止めない (M23q の m23q_red_rec_deadline。欠陥の
+            // スイッチ recordStepsCountDeadline は、期限を見る)。最初の 1 歩で、範囲表を取り直す (送り直した Worker の範囲表は古い
+            // ことがある)。
+            if (f.recordStepsCountDeadline && this.db.rt.now() >= this.deadline()) throw new StatementBusy("COMMIT");
+            if (aborted.length === 1) this.adopt(await this.db.freshCatalog());
+            stepped = true;
+            continue;
+          }
+          if (moved(refused) && (await this.retryCommit(refused, waits))) continue;
+          if (await this.woundAtCommit(refused, waits)) continue;
+          throw commitRefusal(res.reason);
+        }
+        // 記録のない断り (期限の断り、範囲の移動で断られた 1 シャードの確定の検証)。同じ番号でやり直す。
+        if (moved(refused) && (await this.retryCommit(refused, waits))) {
+          if (local && f.localMovedSkipsNumber) k++;
+          continue;
+        }
         if (await this.woundAtCommit(refused, waits)) continue;
         throw commitRefusal(res.reason);
       }
@@ -2629,6 +2713,49 @@ export class Txn extends ReadScope {
       this.db.observe(res.c);
       return;
     }
+  }
+
+  /**
+   * 確定の参加者。書き込みの参加者 (取引の範囲表の持ち主で分ける。M23k) と、読んだ範囲を持つシャードである。参加者ごとに、その書き込みと
+   * 確かめる範囲が頼るものを運ぶ。epoch は、取引が計画した表定義のものである (Txn.catalog)。書いた表には書き込みの epoch で、読んだ表と、
+   * 文が名指した view には読みの epoch で頼る。範囲表は、文が断られて取り替えていれば、新しいスナップショットのもの。
+   * latest は、行ロックを取って最新を読んだ範囲があるか (読むだけでも、確定の検証が要る)。
+   */
+  private commitParts(): { owned: Map<string, Change[]>; parts: Participant[]; latest: boolean } {
+    const owned = this.commitWrites(this.cat.routing);
+    const shards = new Set(owned.keys());
+    const latest = [...this.spans.values()].some((list) => list.some((s) => s.since !== undefined));
+    if (shards.size === 0 && !latest) return { owned, parts: [], latest };
+    for (const s of this.spans.keys()) shards.add(s);
+    const parts = [...shards].map((shard) => {
+      const writes = owned.get(shard) ?? [];
+      const spans = this.spans.get(shard) ?? [];
+      return { shard, writes, spans, deps: depsOf(this.cat, this.db.faults, spans, { views: [...(this.views.get(shard) ?? [])] }, writes) };
+    });
+    return { owned, parts, latest };
+  }
+
+  /**
+   * 参加者から anchor を選ぶ。anchor は最後に prepare するので refresh が要らない。未保護の span が多い参加者を選ぶ。送り直せる取引では、
+   * 最初に選んだものが、取引の home になる。
+   */
+  private anchorAmong(parts: readonly Participant[]): string {
+    const score = (p: Participant) =>
+      p.spans.filter((s) => !(s.kind === "pk" && p.writes.some((w) => w.table === s.table && w.pk === s.pk))).length;
+    return [...parts].sort((a, b) => score(b) - score(a) || hashKey(this.id + a.shard) - hashKey(this.id + b.shard))[0]!.shard;
+  }
+
+  /**
+   * 続きの指紋 (確定の鍵の 2 つ目の部分)。baton の中身 (時点、表定義の epoch、行ごとの書き込み、読んだ範囲、名指した view) の指紋で、
+   * 範囲表に依らない: 範囲を持つシャードと、全表の範囲の claim (読んだときの範囲表での区間) を入れず、並びを決める。範囲表の違う
+   * Worker が同じ baton から作る指紋は、同じになる (M23q の FP = 2)。
+   */
+  private continuationPrint(): string {
+    const order = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+    const spans = [...new Set([...this.spans.values()].flatMap((list) => list.map(({ claim: _claim, ...rest }) => encode(rest))))].sort(order);
+    const writes = [...this.writes].map(([key, b]) => [key, b.c] as const).sort((a, b) => order(a[0], b[0]));
+    const views = [...new Set([...this.views.values()].flatMap((v) => [...v]))].sort(order);
+    return sha256Text(encode([this.T ?? 0, this.cat.schema, writes, spans, views])).slice(0, 32);
   }
 
   // ---- 行ロックを失った取引の COMMIT (docs/design-refresh-across-move.md の「Worker 側の残り (2026-11-17)」の 4、未解決の問題 59、

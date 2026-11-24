@@ -333,6 +333,14 @@ export interface PrepareReq {
 }
 export type PrepareRes = { ok: true; prepareTs: Ts } | { ok: false; reason: string };
 
+/**
+ * 1 シャードの確定の要求 (ShardApi.commitLocal)。txn は、2PC と同じ確定の鍵 (取引の ID # 続きの指紋 # 試みの回数) である。
+ * recorded は、COMMIT を送り直せる取引 (baton が運ぶ取引) の、home への確定に付ける (版 21 から。docs/design-refresh-across-move.md の
+ * 66、モデル M23q の LOCAL = 2)。シャードは、先に鍵の記録を見て、確定とやり直せない断りを、鍵の記録として残す。stepped は、Worker が、
+ * 記録した中止をたどってこの鍵に来たことを言う (CommitReq と同じ)。
+ */
+export type LocalCommitReq = Omit<PrepareReq, "anchor"> & { recorded?: true; stepped?: true };
+
 /** 読みの時刻を進める確かめの要求 (ShardApi.refresh)。 */
 export interface RefreshReq {
   txn: string;
@@ -411,19 +419,36 @@ export interface CommitReq {
   aborted?: string[];
   /** COMMIT の期限までの残り (StatementLeft。版 20 から)。anchor は、参加者への prepare と確かめに、自分の残りを運ぶ。 */
   left?: StatementLeft;
+  /**
+   * COMMIT を送り直せる取引 (baton が運ぶ取引) の確定 (版 21 から)。anchor は取引の home で、鍵の記録がなければ、1 シャードの確定が
+   * 残した記録 (鍵の名前の変更ログの行) も見る。
+   */
+  recorded?: true;
+  /**
+   * Worker が、home の記録した中止をたどって、この鍵に来た (版 21 から。M23q の REC_MOVED)。記録をたどるのは試みではないので、期限では
+   * 止めない。たどった先に記録がなく、期限が過ぎていれば、home は、新しい試みを始めずに、期限の断りを答える。
+   */
+  stepped?: true;
 }
-export type CommitRes = { ok: true; c: Ts } | { ok: false; reason: string };
+/**
+ * 確定の答え。断りの recorded は、この鍵に、home が中止を記録したことを言う (版 21 から)。retry は、範囲の移動か書き込み禁止による中止で、
+ * 同じ続きの次の番号の試みが続いてよい (M23q の REC_MOVED)。final は、やり直せない中止で、この鍵の COMMIT は、いつも同じ失敗になる。
+ * recorded のない断りは、何も記録していない (期限の断り、確定の窓の断り、範囲の移動で断られた 1 シャードの確定)。Worker は、同じ番号で
+ * やり直す。known は、答えが、この要求の試みではなく、前からあった記録によることを言う。
+ */
+export type CommitRes = { ok: true; c: Ts } | { ok: false; reason: string; recorded?: "retry" | "final"; known?: true };
 
 export type TxnStatus =
   | { status: "committed"; c: Ts }
-  | { status: "aborted" }
+  /** reason と retry は、anchor が記録した中止の理由と、次の番号の試みが続いてよいか (CommitRes の recorded。版 21 から)。 */
+  | { status: "aborted"; reason?: string; retry?: true }
   | { status: "pushed" };
 
 /** シャードが他のシャードへ公開する RPC。すべて txn_id で冪等である。 */
 export interface ShardApi {
   exec(req: ExecReq): Promise<ExecRes>;
   execAuto(req: ExecReq): Promise<ExecRes>;
-  commitLocal(req: Omit<PrepareReq, "anchor">): Promise<CommitRes>;
+  commitLocal(req: LocalCommitReq): Promise<CommitRes>;
   commit(req: CommitReq): Promise<CommitRes>;
   prepare(req: PrepareReq): Promise<PrepareRes>;
   /**
@@ -467,7 +492,8 @@ export interface ShardApi {
   finalize(req: { txn: string; c: Ts; pieces?: Piece[] }): Promise<void>;
   abort(req: { txn: string; pieces?: Piece[] }): Promise<void>;
   queryTxn(req: { txn: string; pushTo: Ts }): Promise<TxnStatus>;
-  status(req: { txn: string }): Promise<TxnStatus>;
+  /** T は、取引の時点 (版 21 から)。あれば、1 シャードの確定が残した記録 (T より後の、鍵の名前の変更ログの行) も見る。 */
+  status(req: { txn: string; T?: Ts }): Promise<TxnStatus>;
   flush(req: { upTo?: Ts }): Promise<FlushRes>;
   // 範囲の移動の要求は、範囲を token の区間 (Interval) で運ぶ。
   // いまのシャードは、両端が slot の境目にある区間の移動だけを受ける (ShardCore の wholeSlotsOnly)。
@@ -802,6 +828,21 @@ export interface Faults {
    * 先に確定した実行の intent を消す。
    */
   abortIgnoresRecord?: boolean;
+  /**
+   * home が、範囲の移動 (と書き込み禁止) で中止した記録の鍵の COMMIT に、やり直せない中止 (`aborted`) を答える (M23q の m23q_red_no_rec。
+   * 2026-11-24 までの形)。送り直しの試み 0 が、元の COMMIT の中止した試みの記録に当たって、確定した取引に失敗を答える。
+   */
+  recordedMoveAbortFinal?: boolean;
+  /**
+   * 1 シャードの確定が残した記録 (鍵の名前の変更ログの行) を、home が見ない (M23q の m23q_local_red_no_rec)。送り直しは、自分が確定した
+   * 版と競合して断られる。
+   */
+  localCommitUnrecorded?: boolean;
+  /**
+   * 1 シャードの確定が、やり直せない断りを、鍵の中止の記録として残さない (M23q の m23q_local_red_no_tomb)。断りの理由だった intent が
+   * 中止で消えた後、送り直しが確定する。
+   */
+  localRefusalUnrecorded?: boolean;
   /** 増設の子が、親からグループを受け取るときに表定義を追いつかせない。 */
   childKeepsOldSchema?: boolean;
   /** 行ロックや intent を待った後で、表定義を確かめ直さない。待ちの間に作られた index を保守しない書き込みが通る。 */
@@ -1315,8 +1356,13 @@ export class ReadTooOld extends Error {
 // StatementLeft) を運ぶ (docs/design-refresh-across-move.md の「期限と入口の尋ね直し (2026-11-18)」の 2、モデル M23p)。シャードは、期限が来たら
 // 範囲の移動の待ちを終えて `migrating` で断る。版 18 のシャードは残りを読まず、受け取り中の子が文を期限より長く待たせる。版 18 の Worker は残りを
 // 運ばない。版 19 は、同じ日にほかの切れが使う (合わせるときに数え直す)。版 18 の要求は受け付けない。
-export const PROTOCOL_VERSION = 20;
-export const MIN_PROTOCOL_VERSION = 20;
+// 版 21 (2026-11-24): 確定の鍵と、取引の home (docs/design-refresh-across-move.md の 66、モデル M23q の案 A)。確定の要求の txn は
+// 「取引の ID # 続きの指紋 # 試みの回数」で、commitLocal も、この鍵を運ぶ。commit の anchor は取引の home で、参加者でないときは、
+// 書き込みも範囲もない参加者として載る。確定の要求は recorded (送り直せる取引) と stepped (記録をたどって来た) を、断りの答えは recorded
+// (home が中止を記録した。retry か final) と known を運び、status は T を受けて、記録した中止の理由を答える。版 20 の anchor は、記録した
+// 移動の中止に `aborted` と答え、版 20 の commitLocal は記録を見ないので、混ぜると、送り直しが確定した取引に失敗を答える。受け付けない。
+export const PROTOCOL_VERSION = 21;
+export const MIN_PROTOCOL_VERSION = 21;
 
 export class VersionSkew extends Error {
   readonly retryable = true;
@@ -1357,6 +1403,34 @@ export class TableLocked extends ConflictError {
   }
 }
 /** TableLocked の誤りか。DO の間ではクラスが落ちるので、メッセージで見分ける。 */
+/**
+ * 範囲の移動による拒否か (シャードの NotOwner)。表定義が古いという拒否 (`not owner: stale schema`) は含めない。範囲表を取り直して
+ * 計画し直せば通り得るのは、こちらだけである。
+ */
+export const isRouteRefusal = (e: unknown): boolean => {
+  const m = (e as Error)?.message ?? "";
+  return /^not owner: /.test(m) && !/^not owner: stale schema/.test(m);
+};
+/** 受け取り中のシャードの断りと、期限の断り (`migrating:`)。 */
+export const isMigrating = (e: unknown): boolean => /(^|: )migrating:/.test((e as Error)?.message ?? "");
+/**
+ * 移動の前の窓を前の持ち主に尋ねている間に、前の持ち主が再起動したか、尋ねの要求が届かなかった (src/shard/kernel.ts の askFailed が、
+ * `a former owner could not answer the rows before a move: ...` で返す)。尋ねは、前の持ち主の保存した記録の読みで、何度尋ねても同じ答えになる。
+ * 断られた要求は、何も適用していない (読み、確かめ、確定の検証のどれも、尋ねの答えを待ってから決める)。だから、新しい範囲表のない断りと
+ * 同じく、待ってから、文の期限のうちにやり直す (M23m)。ほかの理由の尋ねの失敗 (尋ね方の誤り) は、やり直しても同じなので、そのまま返す。
+ */
+export const isAskInterrupted = (e: unknown): boolean =>
+  /a former owner could not answer the rows before a move: .*(fenced instance|rpc dropped|restarted|reset|connection lost)/i.test((e as Error)?.message ?? "");
+/**
+ * 確定の断りの理由 reason は、同じ続きの次の試みが続いてよいものか (docs/design-refresh-across-move.md の 66、M23q の REC_MOVED)。範囲の
+ * 移動による断り (`not owner`、`migrating`、前の持ち主への尋ねの中断) と、書き込み禁止の断り (`locked: table`。Worker が DDL を取り消させて
+ * やり直す) である。Worker は、こういう断りを利用者に返さず、期限のうちはやり直し、期限の後は SQLITE_BUSY にする (Txn.commit)。home は、
+ * こういう理由の中止の記録の鍵に、やり直せる断りを答える。Worker と home が同じ規則で分けるように、ここに置く。
+ */
+export const isRetryableCommitRefusal = (reason: string): boolean => {
+  const e = new Error(reason);
+  return isRouteRefusal(e) || isMigrating(e) || isAskInterrupted(e) || isTableLocked(e);
+};
 export const isTableLocked = (e: unknown): boolean => /(^|: )locked: table /.test((e as Error)?.message ?? "");
 /** TableLocked の誤りが運ぶ、書き込み禁止の表、禁止を掛けている遷移の epoch、ロックを与えた印。TableLocked でなければ null。 */
 export function tableLockOf(e: unknown): { table: string; epoch: number; held: boolean } | null {
@@ -1466,8 +1540,13 @@ export function utf8Length(s: string): number {
  * 行のロックを放し、中止の abort は、消す intent の行のロックを、この持ち主に与え直す。再起動の後も、範囲の移動で intent が運ばれた先でも
  * 与え直せるように、intent と一緒に保存する。版 9 からの移行は書かない。版 9 の __intents には列がなく、開くと、移行がないと言って起動を
  * 拒否する。
+ *
+ * 版 11 (2026-11-24): 取引の記録 (__txn) の中止の行が、理由 (reason) と、同じ続きの次の番号の試みが続いてよいか (retry。範囲の移動か
+ * 書き込み禁止による中止) を持つ (docs/design-refresh-across-move.md の 66、モデル M23q の REC_MOVED)。home は、記録のとおりに、送り直しに
+ * 答える。変更ログの行の txn は、1 シャードの確定でも、確定の鍵 (取引の ID # 続きの指紋 # 試みの回数) になり、その行が、1 シャードの確定の
+ * 記録である。版 10 からの移行は書かない。版 10 の __txn には列がなく、開くと、移行がないと言って起動を拒否する。
  */
-export const STORAGE_FORMAT = 10;
+export const STORAGE_FORMAT = 11;
 
 /** 版 n の保存データを版 n + 1 にする移行。鍵は n である。最初の公開の前の形式は持たない (公開前は後方互換を持たない)。 */
 const STORAGE_MIGRATIONS: Record<number, (b: Backend) => void> = {};

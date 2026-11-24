@@ -18,13 +18,13 @@
 // 関係のない未解決の問題 (不変条件 F: 悲観ロックを取った読み・書き込みが移動後に assertInPlace で落ちる) を避けるため、
 // SAVEPOINT で開く楽観の baton 取引 (since なし) を使う。
 import { describe, expect, it } from "vitest";
-import { split } from "../../src/autoscaler";
-import { Db } from "../../src/client/db";
-import { type Catalog } from "../../src/meta";
-import { handlePipeline, type PipelineReq } from "../../src/client/hrana";
-import { keyString } from "../../src/keys";
-import { regionsOf, SUBSLOTS, tokenOf } from "../../src/routing";
-import { SimCluster } from "../sim";
+import { split } from "../src/autoscaler";
+import { Db } from "../src/client/db";
+import { type Catalog } from "../src/meta";
+import { handlePipeline, type PipelineReq } from "../src/client/hrana";
+import { keyString } from "../src/keys";
+import { regionsOf, SUBSLOTS, tokenOf } from "../src/routing";
+import { SimCluster } from "./sim";
 
 const ROWS = 40;
 const key = (id: number) => keyString([BigInt(id)]);

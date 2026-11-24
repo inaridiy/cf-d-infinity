@@ -11,12 +11,12 @@
 import { Hlc, SECOND, physicalToTs, tsToPhysical } from "../hlc";
 import { SHARD_LIMITS, ShardLimit, shardLimitOf, withinShardLimits } from "../shard-limits";
 import type {
-  Backend, CarriedLock, Change, Clock, CommitReq, CommitRes, Dep, ExecReq, ExecRes, Faults, FlushRes, Forwarded, GroupCursor, HistoryReadReq, HistoryReq, LockOwner, RowVersion, TxnLease,
+  Backend, CarriedLock, Change, Clock, CommitReq, CommitRes, Dep, ExecReq, ExecRes, Faults, FlushRes, Forwarded, GroupCursor, HistoryReadReq, HistoryReq, LocalCommitReq, LockOwner, RowVersion, TxnLease,
   Participant, Piece, PiecePayload, PieceWant, Pos, PrepareReq, PrepareRes, PullRes, RefreshReq, Row, ShardApi, ShardHealth, ShardMetrics, Span, TableDef, Ts,
   TxnStatus, Plain, Value,
 } from "../types";
 import {
-  ConflictError, LOCK_LEASE_SLACK_MS, LOCK_TTL_MS, MAX_WRITE_SET_BYTES, Migrating, NotOwner, ReadTooOld, STORAGE_FORMAT, SqlError, TableLocked, WriteOutsideClaim, checkStorageFormat, isTableLocked, isWideSpan,
+  ConflictError, LOCK_LEASE_SLACK_MS, LOCK_TTL_MS, MAX_WRITE_SET_BYTES, Migrating, NotOwner, ReadTooOld, STORAGE_FORMAT, SqlError, TableLocked, WriteOutsideClaim, checkStorageFormat, isRetryableCommitRefusal, isTableLocked, isWideSpan,
   spanCovers, utf8Length, unprotectedSpans,
 } from "../types";
 import { ALL_OBJECTS, describeOpen, fencedBy, fold, isDdlRecord, objectKey, type Logged, type OpenDdl, type Snapshot } from "../catalog";
@@ -964,7 +964,7 @@ export interface Sig {
   exec: [ExecFrame, ExecRes];
   execAuto: [AutoFrame, ExecRes];
   direct: [DirectFrame, ExecRes | null];
-  commitLocal: [PrepareFrame<Omit<PrepareReq, "anchor">>, CommitRes];
+  commitLocal: [PrepareFrame<LocalCommitReq>, CommitRes];
   prepare: [PrepareFrame<PrepareReq>, PrepareRes];
   unchanged: [UnchangedFrame, { ok: boolean; reason?: string }];
   refresh: [RefreshFrame, { ok: boolean; reason?: string }];
@@ -977,7 +977,7 @@ export interface Sig {
   finalize: [SettleTxnFrame<{ txn: string; c: Ts; pieces?: Piece[] }>, void];
   abort: [SettleTxnFrame<{ txn: string; pieces?: Piece[] }>, void];
   queryTxn: [TxnQueryFrame<{ txn: string; pushTo: Ts }>, TxnStatus];
-  status: [TxnQueryFrame<{ txn: string }>, TxnStatus];
+  status: [TxnQueryFrame<{ txn: string; T?: Ts }>, TxnStatus];
   redrive: [RedriveFrame, boolean];
   guarded: [GuardedFrame, Outcome<unknown>];
   orphan: [OrphanFrame, void];
@@ -1155,7 +1155,8 @@ export class ShardKernel {
     b.exec(`CREATE TABLE IF NOT EXISTS __carried(txn TEXT NOT NULL, epoch INTEGER NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL, dest TEXT NOT NULL,
       start INTEGER NOT NULL, holds TEXT, until INTEGER NOT NULL, lease_epoch INTEGER NOT NULL, PRIMARY KEY(txn, epoch, tbl, pk))`);
     b.exec(`CREATE TABLE IF NOT EXISTS __txn(
-      txn TEXT PRIMARY KEY, status TEXT NOT NULL, c INTEGER, participants TEXT, done INTEGER NOT NULL DEFAULT 0, at INTEGER)`);
+      txn TEXT PRIMARY KEY, status TEXT NOT NULL, c INTEGER, participants TEXT, done INTEGER NOT NULL DEFAULT 0, at INTEGER,
+      reason TEXT, retry INTEGER NOT NULL DEFAULT 0)`);
     this.initStorage();
 
     this.log = b.exec(`SELECT epoch, rec FROM __epoch ORDER BY epoch`).map((r) => ({ epoch: r.epoch as number, rec: JSON.parse(r.rec as string) }));
@@ -4393,6 +4394,71 @@ export class ShardKernel {
     return r.status === "committed" ? { status: "committed", c: r.c as Ts } : { status: "aborted" };
   }
 
+  // ---- 確定の鍵の決着 (docs/design-refresh-across-move.md の 66、モデル M23q) ----
+  //
+  // 確定の鍵は「取引の ID # 続きの指紋 # 試みの回数」で、取引の home が、鍵ごとに決着を 1 つ持つ。決着の置き場所は 2 つある。
+  //   __txn の行       2PC の確定と中止、1 シャードの確定のやり直せない断り、照会が書いた中止 (理由のない行)。
+  //   変更ログの行     1 シャードの確定 (commitLocal)。適用と一緒に、鍵の名前で書く行が、そのまま記録になる (行を増やさない)。
+  // 鍵の決着を尋ねる入口 (commit、commitLocal、status) は、どれも outcomeOf を通る。置き場所ごとに別々に読むと、1 シャードの確定を知らない
+  // 入口が、確定した鍵に中止を書く。
+
+  /**
+   * 鍵 txn の決着。T は取引の時点で、あれば、1 シャードの確定の記録 (T より後の、鍵の名前の変更ログの行) も見る。lazy は、__txn に行が
+   * ないとき、変更ログを見ずに null を返す (1 シャードの確定が、確かめの前に使う。確定済みの鍵の確かめは、自分の版に当たって必ず断られる
+   * ので、変更ログは、断るときにだけ見ればよい)。
+   * 理由のない中止の行 (照会が書いたもの) より、変更ログの確定を先に答える。その行は、記録がないことから中止と推定しただけである。
+   * 欠陥のスイッチ localCommitUnrecorded は、変更ログを見ない。
+   */
+  private outcomeOf(txn: string, T: Ts | null, lazy = false): { status: "committed"; c: Ts } | { status: "aborted"; reason: string | null; retry: boolean } | null {
+    const r = this.b.exec(`SELECT status, c, reason, retry FROM __txn WHERE txn = ?`, txn)[0];
+    if (r?.status === "committed") return { status: "committed", c: r.c as Ts };
+    const reason = (r?.reason as string | null | undefined) ?? null;
+    if (r && reason !== null) {
+      return { status: "aborted", reason, retry: (r.retry as number) === 1 };
+    }
+    if (T !== null && !(lazy && !r)) {
+      const c = this.loggedCommit(txn, T);
+      if (c !== null) return { status: "committed", c };
+    }
+    return r ? { status: "aborted", reason: null, retry: false } : null;
+  }
+
+  /**
+   * 鍵 txn の 1 シャードの確定の時刻 (なければ null)。変更ログの、T より後の行を、鍵の名前で探す。T の世代より古い世代は見ない。変更ログは
+   * LOG_RETAIN_MS で消えるが、消えた後は、同じ T の確かめも窓の外として断られる (validate の `T older than conflict window`) ので、
+   * 記録がないまま確定し直すことはない。
+   */
+  private loggedCommit(txn: string, T: Ts): Ts | null {
+    if (this.faults.localCommitUnrecorded) return null;
+    const from = Math.floor(tsToPhysical(T) / (this.deps.logGenMs ?? LOG_GEN_MS));
+    for (const g of this.logGens()) {
+      if (g < from) continue;
+      const r = this.b.exec(`SELECT commit_ts FROM __log_g${g} WHERE commit_ts > ? AND txn = ? LIMIT 1`, T, txn)[0];
+      if (r) return r.commit_ts as Ts;
+    }
+    return null;
+  }
+
+  /**
+   * 前からあった記録による、確定の答え。欠陥のスイッチ recordedMoveAbortFinal は、範囲の移動で中止した記録にも、やり直せない中止
+   * (`aborted`) を答える (2026-11-24 までの形)。
+   */
+  private knownAnswer(o: NonNullable<ReturnType<ShardKernel["outcomeOf"]>>): CommitRes {
+    if (o.status === "committed") return { ok: true, c: o.c };
+    if (o.retry && this.faults.recordedMoveAbortFinal) return { ok: false, reason: "aborted", recorded: "final", known: true };
+    return { ok: false, reason: o.reason ?? "aborted", recorded: o.retry ? "retry" : "final", known: true };
+  }
+
+  /** 鍵 txn の中止を記録する。もう行があれば変えない。残った行のとおりに、確定の答えを作る (記録と答えを、いつも同じにする)。 */
+  private recordAbort(txn: string, reason: string): CommitRes {
+    const retry = isRetryableCommitRefusal(reason);
+    this.b.exec(`INSERT OR IGNORE INTO __txn(txn, status, done, at, reason, retry) VALUES (?, 'aborted', 1, ?, ?, ?)`, txn, this.deps.clock.now(), reason, retry ? 1 : 0);
+    const kept = this.outcomeOf(txn, null);
+    if (kept?.status === "committed") return { ok: true, c: kept.c };
+    if (!kept || kept.reason === null) return { ok: false, reason: "aborted", recorded: "final" };
+    return { ok: false, reason: kept.reason, recorded: kept.retry ? "retry" : "final" };
+  }
+
 
 
   // ---- 保守 ----
@@ -5703,7 +5769,7 @@ export class ShardKernel {
 
   // ---- 手続き: 確定 ----
 
-  private commitLocalStep(f: PrepareFrame<Omit<PrepareReq, "anchor">>): Step<CommitRes, PrepareFrame<Omit<PrepareReq, "anchor">>> {
+  private commitLocalStep(f: PrepareFrame<LocalCommitReq>): Step<CommitRes, PrepareFrame<LocalCommitReq>> {
     const req = f.req;
     this.untilOf(f, req.left);
     if (!f.planned) {
@@ -5744,6 +5810,15 @@ export class ShardKernel {
     // して、取引の終わりの unlock を送る)。
     const cut = this.cutBy(f.answers);
     if (cut) throw cut;
+    // COMMIT を送り直せる取引の、home での確定 (recorded。M23q の LOCAL = 2)。先に、鍵の記録を見る。同じ鍵の 2PC の実行が走っていれば
+    // (範囲表の違う Worker が、同じ試みを 2PC の形で送った)、その決着を待つ。待った後は、区間の入口からやり直す。記録が確定なら確定を、
+    // 中止なら、記録のとおりの断りを答える。記録をたどって来た要求 (stepped) は、記録がなく、期限が過ぎていれば、確かめを始めない。
+    if (req.recorded) {
+      if (this.inflight.get(req.txn) && !this.faults.concurrentDrives) return wait({ kind: "flight", txn: req.txn });
+      const known = this.outcomeOf(req.txn, req.T, true);
+      if (known) return done(this.knownAnswer(known));
+      if (req.stepped && this.overdue(f)) throw new Overdue("starting another attempt of the COMMIT");
+    }
     try {
       // 書き込み禁止は、確かめの後で見る (VALIDATE_FIRST。prepareSync と同じ)。
       this.fitsWriteSet(req.writes);
@@ -5762,6 +5837,17 @@ export class ShardKernel {
     if (early) throw early;
     const reason = this.refusedBy(f) ?? this.validate(sec, req.txn, req.T, req.writes, req.spans);
     if (reason) {
+      // やり直せない断り。送り直せる取引では、この鍵が前に 1 シャードの確定で確定していれば (その版に当たって断られた)、確定を答える。
+      // そうでなければ、中止を鍵の記録として残してから答える (M23q の LOCAL_TOMB。残さないと、断りの理由だった別の取引の intent が
+      // 中止で消えた後、送り直しが確かめを通って確定する)。範囲の移動による断りは、記録を残さない (Worker は、同じ番号でやり直す)。
+      // 欠陥のスイッチ localRefusalUnrecorded は、記録を残さない。
+      if (req.recorded && !isRetryableCommitRefusal(reason)) {
+        const c = this.loggedCommit(req.txn, req.T);
+        if (c !== null) return done({ ok: true, c });
+        this.releaseLocks(req.txn);
+        if (this.faults.localRefusalUnrecorded) return done({ ok: false, reason });
+        return done(this.recordAbort(req.txn, reason));
+      }
       this.releaseLocks(req.txn); // 失敗した取引のロックを残すと、TTL まで全員が待つ
       return done({ ok: false, reason });
     }
@@ -5888,8 +5974,14 @@ export class ShardKernel {
       if (this.inflight.get(req.txn) && !this.faults.concurrentDrives) return wait({ kind: "flight", txn: req.txn });
       // 2PC の ID は、取引の ID と続きの中身の指紋である (Txn.commit)。同じ ID の記録があるのは、同じ中身の COMMIT の再送なので、
       // 前の結果を返す。baton の使い回しでできた中身の違う続きは、別の ID の別の 2PC になる。
-      const known = this.b.exec(`SELECT status, c FROM __txn WHERE txn = ?`, req.txn)[0];
-      if (known) return done(known.status === "committed" ? { ok: true, c: known.c as Ts } : { ok: false, reason: "aborted" });
+      // 送り直せる取引 (recorded) では、鍵が 1 シャードの確定で確定していることがある (その記録は、鍵の名前の変更ログの行である)。
+      // 参加者へ prepare を送る前に見る。送った後では、同じ鍵の intent が、確定した鍵のものとして残る。
+      // 中止の記録は、理由のとおりに答える。範囲の移動 (と書き込み禁止) で中止した記録には、やり直せる断りを答え、Worker は、次の番号へ
+      // 進む (M23q の REC_MOVED)。
+      const known = this.outcomeOf(req.txn, req.recorded ? req.T : null);
+      if (known) return done(this.knownAnswer(known));
+      // 記録をたどって来た要求は、たどった先に記録がなく、期限が過ぎていれば、新しい試みを始めない (M23q の begin の x.rs)。
+      if (req.stepped && this.overdue(f)) return done({ ok: false, reason: new Overdue("starting another attempt of the COMMIT").message });
       // 決着の記録は保持時間の後に消す。消した tombstone の後に同じ取引の COMMIT が届いて確定すると、
       // 中止と判断して intent を無視した読み手と矛盾する (specs/m10_txn_record_gc.qnt の反例)。
       // 保持時間の半分より古い取引の COMMIT を受け付けなければ、消した後に確定することはない。
@@ -6069,17 +6161,18 @@ export class ShardKernel {
   }
 
   private decideAbort(req: CommitReq, reason: string): { done: true; value: CommitRes; forks?: Fork[] } {
-    this.b.exec(`INSERT OR IGNORE INTO __txn(txn, status, done, at) VALUES (?, 'aborted', 1, ?)`, req.txn, this.deps.clock.now());
+    // 中止を、理由と、次の番号の試みが続いてよいか (範囲の移動か書き込み禁止による中止) と一緒に記録する (M23q の REC_MOVED)。答えは、
+    // 残った記録のとおりに作る。
+    const answer = this.recordAbort(req.txn, reason);
     // 記録が確定のまま残ったなら、同じ ID の別の実行が確定させている。abort を送るとその intent を消すので、送らずにその決着を
     // 答える (同じ ID は同じ中身なので、確定が正しい答えである)。実行を 1 つずつにしてあるので、ここには来ないはずの 2 つ目の守り
     // である (specs/m17_txn_id_reuse.qnt の ABORT_CHECKS)。
-    const kept = this.decided(req.txn);
-    if (kept?.status === "committed" && !this.faults.abortIgnoresRecord) return done({ ok: true, c: kept.c });
+    if (answer.ok && !this.faults.abortIgnoresRecord) return done(answer);
     const aborts: Fork[] = req.participants.map((p) => ({
       kind: "background",
       effect: p.shard === this.id ? this.call("abort", { req: { txn: req.txn } }) : { kind: "peer", call: this.peer(p.shard, "abort", { txn: req.txn }) },
     }));
-    return done({ ok: false, reason }, aborts);
+    return done(answer.ok ? { ok: false, reason } : answer, aborts);
   }
 
   /** 確定した取引を、自分と、ほかの参加者に適用させる。全員に届いたら、記録に印を付ける。 */
@@ -6167,11 +6260,16 @@ export class ShardKernel {
     return done(this.decided(req.txn)!);
   }
 
-  private statusStep(f: TxnQueryFrame<{ txn: string }>): Step<TxnStatus, TxnQueryFrame<{ txn: string }>> {
+  private statusStep(f: TxnQueryFrame<{ txn: string; T?: Ts }>): Step<TxnStatus, TxnQueryFrame<{ txn: string; T?: Ts }>> {
     if (!f.waited) {
       f.waited = true;
       if (this.inflight.get(f.req.txn)) return wait({ kind: "flight", txn: f.req.txn });
     }
+    // 鍵の決着は、確定の入口と同じ読み方で読む (outcomeOf)。記録した中止の理由と、次の番号が続いてよいかを運ぶ。1 シャードの確定の記録
+    // (変更ログの行) を見ずに照会へ回すと、確定した鍵に、理由のない中止を書く。
+    const known = this.outcomeOf(f.req.txn, f.req.T ?? null);
+    if (known?.status === "committed") return done(known);
+    if (known && known.reason !== null) return done({ status: "aborted", reason: known.reason, ...(known.retry ? { retry: true as const } : {}) });
     return tail(this.call("queryTxn", { req: { txn: f.req.txn, pushTo: 0 } }));
   }
 
