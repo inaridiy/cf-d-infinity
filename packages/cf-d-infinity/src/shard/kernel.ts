@@ -3249,7 +3249,7 @@ export class ShardKernel {
       // unlock。取引の終わりの入口を通る (endTxn)。転送した記録は、送る前に消す。STRIP が intent を書き換えたら、保存を待ってから
       // 転送して答える (答えた後の再起動で印が消えると、遅れた abort が与え直す。M23r は、印を、書いたら保存されるものとした)。
       const end = this.endTxn(txn, "unlock", via);
-      if (!this.faults.unlockNotForwarded) this.dropRecords(lockIdOf(txn), end.after);
+      if (!this.faults.unlockNotForwarded && this.carried.has(lockIdOf(txn))) this.dropRecords(lockIdOf(txn), end.after);
       if (end.wrote) {
         f.calls = end.calls;
         return attempt({ kind: "sync" }, "stored");
