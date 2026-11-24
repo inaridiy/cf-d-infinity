@@ -1208,6 +1208,32 @@ export interface Faults {
    */
   carriedInMemory?: boolean;
   /**
+   * 確定の適用 (finalize) と 1 シャードの確定が、取引のロックを運んだ記録の先へ、終わりを転送しない (2026-11-24 までの形。M23r の
+   * m23r_red_today、問題 69)。確定した取引の、ロックを取って読んだだけの行のロックが、運んだ先に lease の期限まで残る。
+   */
+  finalizeEndNotForwarded?: boolean;
+  /**
+   * 確定の適用が、終わりの転送の失敗を見ず、運んだ記録を、送る前に消す (持ち主の判断 9 の案 A。M23r の m23r_red_best_effort)。転送が
+   * 1 つ失われると、anchor が finalize を送り直しても、もう転送されない。
+   */
+  finalizeForwardUnchecked?: boolean;
+  /**
+   * 中止の abort を、取引の終わりとして扱う (M23r の m23r_red_abort_ends)。取引のロックを全部放し、運んだ先へも終わりを転送する。
+   * やり直す取引が、ロックを取って読んだ行のロックを失う (M24d の KEEP_LOCKS)。
+   */
+  abortEndsTxn?: boolean;
+  /**
+   * 終わり (unlock) を受けたシャードが、その取引の intent から、行ロックの持ち主を消さない (2026-11-24 までの形。M23r の
+   * m23rw_red_restart、m23rw_red_fwd_only、問題 75 と 76)。終わりの覚えはメモリだけになり、再起動の後と、intent が動いた先で、遅れた
+   * abort が、終わった取引にロックを与え直す。
+   */
+  endKeepsIntentOwner?: boolean;
+  /**
+   * 終わり (unlock) を、運んだ intent の記録の先へ転送しない (M23r の m23rw_red_strip_only)。abort が先に届いて、運んだ先で与え直した
+   * ロックを、放すものがない。
+   */
+  endNotForwardedToIntents?: boolean;
+  /**
    * 受け取る側が、先に届いた延長を、親の記録で運んだロックが生きていたかに依らずに覚え、親は、記録の lease を、生きているかを見ずに
    * 延ばす (2026-11-18 までの形。M23n の m23n_slow_today)。pull の応答が飛んでいる間に lease が切れ、その後の文の延長が転送されると、
    * 届いた期限の過ぎたロックが生き返り、別の接続の書き込みが、分割した置き場所でだけ待つ。

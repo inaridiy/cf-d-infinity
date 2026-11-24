@@ -183,8 +183,14 @@ describe("a transaction that lost a row lock to a shard restart (open problem 59
       const r = await scene({ restartBoth: true, holdDdlCommitMs: 2000, faults: { anchorSkipsHold: true } });
       expect(r.commitWounds).toBeGreaterThan(1);
     });
-    it("regrantAfterEnd: the late abort grants the ended transaction's row lock back, and it is left until the lease ends", async () => {
-      const r = await scene({ anchorOnP: true, otherWrite: true, holdAbortPastEnd: true, faults: { regrantAfterEnd: true } });
+    it("regrantAfterEnd with endKeepsIntentOwner: the late abort grants the ended transaction's row lock back, and it is left until the lease ends", async () => {
+      // 2026-11-24 から、守りは 2 つある。unlock が intent から行ロックの持ち主を消し (M23r の STRIP。再起動と移動をまたぐ)、シャードが
+      // メモリに終わりを覚える (ended)。この場面では、どちらか 1 つがあれば与え直さない。それぞれが 1 つで要る場面は、
+      // test/ended-transaction-relocked-after-restart.test.ts (STRIP) と test/lock-end-replays.test.ts (ended) にある。
+      for (const faults of [{ regrantAfterEnd: true }, { endKeepsIntentOwner: true }]) {
+        expect((await scene({ anchorOnP: true, otherWrite: true, holdAbortPastEnd: true, faults })).leftOnS1).toBe(0);
+      }
+      const r = await scene({ anchorOnP: true, otherWrite: true, holdAbortPastEnd: true, faults: { regrantAfterEnd: true, endKeepsIntentOwner: true } });
       expect(r.leftOnS1).toBeGreaterThan(0);
     });
     it("commitGrantUnvalidated (m24d_red_unvalidated): the shard grants the lock of a row another connection wrote, and the COMMIT withdraws the DDL before it fails", async () => {

@@ -1,14 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { REFERENCE_ONLY, seedsOr } from "./sim";
 import { runHistory, type OwnCause, type RunResult } from "./history";
-import { countLeaks, KNOWN_CARRIED_AFTER_COMMIT, unmaskedLeaks, type LeakReport } from "./lock-leaks";
+import { countLeaks, unmaskedLeaks, type LeakReport } from "./lock-leaks";
 import type { Faults } from "../src/types";
 
 const run = runHistory;
 
-// 終わった取引の行ロックは、どのシャードにも残らない (test/lock-leaks.ts)。未解決の問題 69 の形 (確定した取引の、運ばれた読みのロック) だけを、
-// 既定では伏せて数える (OPEN=1 では伏せない。test/open/carried-lock-outlives-commit.test.ts)。例外と決めてある形 (届かなかった unlock、結果の
-// 分からない取引) は数えるだけにする。分割か再起動のある実行で確かめる。
+// 終わった取引の行ロックは、どのシャードにも残らない (test/lock-leaks.ts。問題 69、75、76 を見つけた判定で、伏せるものはない)。例外と
+// 決めてある形 (届かなかった unlock、結果の分からない取引) は数えるだけにする。分割か再起動のある実行で確かめる。
 const leakReports: LeakReport[] = [];
 const expectNoLeaks = (seed: number, r: RunResult) => {
   if (process.env.TALLY) console.info(`TALLY history seed ${seed}: ${r.c.fingerprint()} ended ${r.leaks?.ended} carried ${r.leaks?.endedWithCarry} ${JSON.stringify(r.leaks ? countLeaks(r.leaks) : {})}`);
@@ -86,7 +85,7 @@ describe("history checker with pessimistic transactions", () => {
     for (const l of all) by[l.cls] = (by[l.cls] ?? 0) + 1;
     console.info(
       `row locks of ended transactions: ${leakReports.length} runs, ${leakReports.reduce((n, r) => n + r.ended, 0)} transactions ended, ` +
-        `${leakReports.reduce((n, r) => n + r.endedWithCarry, 0)} of them had a lock carried; found ${JSON.stringify(by)}; masked ${by[KNOWN_CARRIED_AFTER_COMMIT] ?? 0} (problem 69)`,
+        `${leakReports.reduce((n, r) => n + r.endedWithCarry, 0)} of them had a lock carried; found ${JSON.stringify(by)}`,
     );
     if (!process.env.SEEDS && process.env.LEAK_WATCH !== "0") expect(leakReports.reduce((n, r) => n + r.ended, 0)).toBeGreaterThan(0);
   });

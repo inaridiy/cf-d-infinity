@@ -1,4 +1,4 @@
-// 終わった取引の行ロックが、どのシャードにも残っていないことの判定 (不変条件 F と規則 4。未解決の問題 69 の判定)。
+// 終わった取引の行ロックが、どのシャードにも残っていないことの判定 (不変条件 F と規則 4。問題 69、75、76 を見つけた判定)。
 //
 // 性質。取引が終わった (COMMIT に答えた、ROLLBACK に答えた) 後、その取引の飛んでいる要求が全部届けば、どのシャードにも、その取引の
 // 生きている行ロックはない。SQLite では、COMMIT した接続のロックは残らない。残ったロックは、lease の期限 (最後の文から 5 秒から 7.5 秒)
@@ -17,32 +17,33 @@
 //
 // 見つけたロックの分け方 (上から順に当てる)。
 //   "lost end message"   その取引の unlock (Worker のものか、転送) が失敗した (落とされた、宛先が再起動した)。届かなかった先のロックは
-//                        lease の期限で切れる、と決めてある (kernel.ts の leaseStep の 3)。例外として数える。finalize と abort の失敗は、
-//                        送り直されるので、例外にしない。
+//                        lease の期限で切れる、と決めてある (kernel.ts の「取引の終わり」の RETRY)。例外として数える。finalize と abort の
+//                        失敗は、送り直されるので、例外にしない。2PC で確定した取引 (Worker は unlock を送らない) の、確定の適用からの
+//                        転送の失敗も、finalize ごと送り直されるので、例外にしない (欠陥のスイッチ finalizeForwardUnchecked を、ここで
+//                        見つける)。
 //   "outcome unknown"    Worker の commit が、答えのないまま失敗した。結果の分からない取引で、Worker は unlock を送るが、確定していれば
 //                        phase 2 が後から来る。例外として数える。
 //   "txn id reused"      終わった後に、同じ ID の文が来た (baton の 2 つの続き。M17)。別の続きのロックなので、数えるだけにする。
-//   "problem 69"         COMMIT が ok で終わり (unlock は送っていない)、残ったロックは、取引が書いていない行のもので、いまのシャードへ pull で
-//                        運ばれたもの。確定の適用 (finalizeStep) が、運んだロックへ終わりを伝えない (未解決の問題 69)。
+//   "carried after commit"    COMMIT が ok で終わり (unlock は送っていない)、残ったロックは、取引が書いていない行のもので、いまのシャードへ
+//                        pull で運ばれたもの。確定の適用が、運んだロックへ終わりを伝えない形 (問題 69。2026-11-24 に直した。
+//                        test/carried-lock-outlives-commit.test.ts)。
 //   "relocked after restart"  取引が終わった後に、取引が書いた行のロックが、運ばれずに現れ、そのシャードは取引の間に再起動している。
-//                        終わりの覚え (ended) はメモリにしかないので、再起動の後に届いた前の試みの abort が、intent の行のロックを、終わった
-//                        取引に与え直す (test/open/ended-transaction-relocked-after-restart.test.ts。問題 76)。問題 69 とは別の形なので、
-//                        番号のある未解決なので伏せて数える。
-//   "relocked after move"     取引が書いた行のロックが、運ばれずに現れ、そのシャードは、取引の intent を pull で受け取っている。終わりの
-//                        覚えは intent と一緒に動かないので、遅れた abort が、intent を運んだ先で、終わった取引に与え直す
-//                        (test/open/moved-intent-relocked-after-end.test.ts。問題 75)。
-//   "leak"               上のどれでもない。知られていない欠陥である。伏せない。
+//                        再起動の後に届いた前の試みの abort が、intent の行のロックを、終わった取引に与え直す形 (問題 76。直した。
+//                        test/ended-transaction-relocked-after-restart.test.ts)。
+//   "relocked after move"     取引が書いた行のロックが、運ばれずに現れ、そのシャードは、取引の intent を pull で受け取っている。遅れた abort が、
+//                        intent を運んだ先で、終わった取引に与え直す形 (問題 75。直した。test/moved-intent-relocked-after-end.test.ts)。
+//   "leak"               上のどれでもない。
+// 例外と決めてある 3 つのほかは、どれも伏せない (3 つの形は、直した欠陥の名前として残す。欠陥のスイッチを入れた実行が、どの形に当たったかを
+// 言うのに使う)。
 import { lockIdOf, type ShardKernel } from "../src/shard/kernel";
 import type { Rpc, SimCluster } from "./sim";
 
-export type LeakClass = "problem 69" | "relocked after restart" | "relocked after move" | "leak" | "lost end message" | "outcome unknown" | "txn id reused";
-/** 未解決の問題 69 の形。 */
-export const KNOWN_CARRIED_AFTER_COMMIT: LeakClass = "problem 69";
+export type LeakClass = "carried after commit" | "relocked after restart" | "relocked after move" | "leak" | "lost end message" | "outcome unknown" | "txn id reused";
 /**
- * 既定の実行で伏せて数える、番号のある未解決の形。OPEN=1 では伏せない。3 つとも「取引の終わり」の入口を 1 つにする変更で直す
- * (docs/design-refresh-across-move.md の不変条件 F、モデル M23r)。問題 75 は "relocked after move"、問題 76 は "relocked after restart"。
+ * 既定の実行で伏せて数える、番号のある未解決の形。OPEN=1 では伏せない。いまは、ない (問題 69、75、76 は、取引の終わりの入口を 1 つに
+ * する変更で直した。docs/design-refresh-across-move.md の不変条件 F、モデル M23r)。
  */
-export const KNOWN_OPEN: ReadonlySet<LeakClass> = new Set<LeakClass>([KNOWN_CARRIED_AFTER_COMMIT, "relocked after move", "relocked after restart"]);
+export const KNOWN_OPEN: ReadonlySet<LeakClass> = new Set<LeakClass>([]);
 /** 例外と決めてある形 (欠陥ではない。数えるだけ)。 */
 export const DOCUMENTED: ReadonlySet<LeakClass> = new Set<LeakClass>(["lost end message", "outcome unknown", "txn id reused"]);
 
@@ -77,6 +78,8 @@ interface Rec {
   open: number;
   ended?: { by: "commit" | "unlock"; at: number };
   commitOk: boolean;
+  /** ok と答えた COMMIT が 2PC だった (anchor が、finalize を、届くまで送り直す)。 */
+  twoPhaseOk: boolean;
   commitFailed: boolean;
   unlockSent: boolean;
   unlockOpen: number;
@@ -149,7 +152,7 @@ export class LockLeakWatch {
   private rec(id: string): Rec {
     let r = this.recs.get(id);
     if (!r) {
-      r = { first: this.c.time, open: 0, commitOk: false, commitFailed: false, unlockSent: false, unlockOpen: 0, reused: false, lost: [], writes: new Set(), carried: new Map(), intents: new Map(), seen: new Set(), firstClass: new Map(), trail: [] };
+      r = { first: this.c.time, open: 0, commitOk: false, twoPhaseOk: false, commitFailed: false, unlockSent: false, unlockOpen: 0, reused: false, lost: [], writes: new Set(), carried: new Map(), intents: new Map(), seen: new Set(), firstClass: new Map(), trail: [] };
       this.recs.set(id, r);
     }
     return r;
@@ -210,6 +213,7 @@ export class LockLeakWatch {
     if ((out as { ok?: boolean } | undefined)?.ok !== true) return;
     const r = this.rec(id);
     r.commitOk = true;
+    if (m.method === "commit") r.twoPhaseOk = true;
     r.ended ??= { by: "commit", at: this.c.time };
     this.schedule(id, r);
   }
@@ -298,11 +302,14 @@ export class LockLeakWatch {
     const cut = key.indexOf("\0");
     const carried = r.carried.get(shard)?.has(key) ?? false;
     const written = r.writes.has(key);
+    // 2PC で確定し、Worker が unlock を送っていない取引の終わりは、finalize が運ぶ。その転送の失敗は、finalize の失敗として送り直される
+    // ので、例外にしない。
+    const retried = r.twoPhaseOk && !r.unlockSent;
     const fresh: LeakClass =
-      r.lost.length > 0 ? "lost end message"
+      r.lost.length > 0 && !retried ? "lost end message"
       : r.commitFailed && !r.commitOk ? "outcome unknown"
       : r.reused ? "txn id reused"
-      : r.commitOk && !r.unlockSent && carried && !written ? KNOWN_CARRIED_AFTER_COMMIT
+      : r.commitOk && !r.unlockSent && carried && !written ? "carried after commit"
       : !carried && written && this.c.restartLog.some((x) => x.id === shard && x.at >= r.first) ? "relocked after restart"
       : !carried && (r.intents.get(shard)?.has(key) ?? false) ? "relocked after move"
       : "leak";
@@ -337,7 +344,7 @@ export class LockLeakWatch {
 export const watchLockLeaks = (c: SimCluster): LockLeakWatch => new LockLeakWatch(c);
 
 const OPEN = Boolean(process.env.OPEN);
-/** 伏せない漏れ (既定では、番号のある未解決の形 (KNOWN_OPEN) と、例外と決めてある形を除く。OPEN=1 では、未解決の形も残す)。 */
+/** 伏せない漏れ (例外と決めてある形を除く。番号のある未解決の形 (KNOWN_OPEN) があれば、既定では除き、OPEN=1 では残す)。 */
 export const unmaskedLeaks = (r: LeakReport): LockLeak[] => r.leaks.filter((l) => !DOCUMENTED.has(l.cls) && (OPEN || !KNOWN_OPEN.has(l.cls)));
 export const countLeaks = (r: LeakReport): Record<string, number> => {
   const out: Record<string, number> = {};

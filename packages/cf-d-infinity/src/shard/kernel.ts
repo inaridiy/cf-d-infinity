@@ -818,6 +818,9 @@ export interface PrepareFrame<R> extends AskFrame {
   arrived?: true;
   /** 欠陥 prepareWaits: 書く行の、他の取引のロックを待った。 */
   waitedLocks?: true;
+  /** 1 シャードの確定が、確定した後、取引の終わりを、運んだロックの先へ転送している (commitLocalStep)。答えは、転送の後に返す。 */
+  committed?: CommitRes;
+  endOut?: Outcome<unknown>;
 }
 
 /** unchanged の frame。 */
@@ -906,6 +909,12 @@ export interface SettleTxnFrame<R> {
   arrived?: true;
   /** 運んだ piece の決着を、まだ転送していない先。 */
   queue?: [string, Piece[]][];
+  /** 取引の終わりの、まだ転送していない要求 (運んだロックの先への unlock。endTxn)。 */
+  end?: PeerCall[];
+  /** 終わりを転送して、答えを受けた (finalize。運んだ記録を消す)。 */
+  endSent?: true;
+  /** 失敗を見ない転送の結果 (欠陥のスイッチ finalizeForwardUnchecked と abortEndsTxn)。 */
+  endOut?: Outcome<unknown>;
 }
 
 /** queryTxn と status の frame。 */
@@ -1081,9 +1090,11 @@ export class ShardKernel {
    */
   private early = new Map<string, { released: boolean; lease?: { epoch: number; until: number } }>();
   /**
-   * 終わった取引 (鍵は取引の ID、値は終わりを知った時計の時刻)。unlock か、確定の適用 (finalize) で知る。中止の abort は、終わった取引の
-   * intent の行のロックを与え直さない (M24d の clear は、取引が終わっていれば何も与えない)。前の試みの abort が、取引の終わりの unlock より
-   * 後に届くと、終わった取引のロックが lease の期限まで残るからである。メモリだけに持つ。再起動で消えたら、残るロックは lease の期限で切れる。
+   * 終わった取引 (鍵は取引の ID、値は終わりを知った時計の時刻)。取引の終わりの入口 (endTxn) が覚える。中止の abort は、終わった取引の
+   * intent の行のロックを与え直さず (dropAbortedIntent)、終わりの後に届いた prepare は、intent に行ロックの持ち主を書かない (intentLock)。
+   * メモリだけに持つ。再起動と範囲の移動をまたぐ覚えは、これではなく、intent に書いた印である (unlock が、その取引の intent から行ロックの
+   * 持ち主を消す。M23r の STRIP。stripIntentOwners)。ここに残るのは、終わりのときに intent がまだなかった形 (終わりより後に届いた prepare)
+   * だけで、その後に再起動すれば、与え直されたロックは lease の期限で切れる (決めてある例外)。
    */
   private ended = new Map<string, number>();
   private waiters = new Map<string, Waiter[]>();
@@ -2618,9 +2629,11 @@ export class ShardKernel {
       for (const p of fresh) {
         for (const { table, row } of p.rows) insertRow(this.b, this.def(table), row);
         for (const i of p.intents) {
+          // intent より先に届いた、転送された終わり (EARLY)。終わった取引の intent は、行ロックの持ち主を消して入れる (STRIP)。
+          const ended = typeof i.txn === "string" && this.early.get(carriedKey(lockIdOf(i.txn), r.range.epoch))?.released && !this.faults.endKeepsIntentOwner;
           this.b.exec(
             `INSERT OR IGNORE INTO __intents(tbl, pk, sk, txn, anchor, prepare_ts, change, lock) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            i.tbl ?? null, i.pk ?? null, i.sk ?? null, i.txn ?? null, i.anchor ?? null, i.prepare_ts ?? null, i.change ?? null, i.lock ?? null,
+            i.tbl ?? null, i.pk ?? null, i.sk ?? null, i.txn ?? null, i.anchor ?? null, i.prepare_ts ?? null, i.change ?? null, ended ? null : (i.lock ?? null),
           );
         }
         this.b.exec(
@@ -2907,6 +2920,8 @@ export class ShardKernel {
   private intentLock(req: Pick<PrepareReq, "txn" | "lock">): string | null {
     if (!req.lock) return null;
     const id = lockIdOf(req.txn);
+    // 終わった取引の、遅れて届いた prepare。中止の abort が与え直すロックは、もう誰も放さないので、持ち主を書かない。
+    if (this.ended.has(id) && !this.faults.regrantAfterEnd) return null;
     const mine = this.hasLocks(id) ? this.leases.get(id)! : undefined;
     const now = this.deps.clock.now();
     const until = mine?.until ?? (req.lock.lease ? now + req.lock.lease.ms : now);
@@ -2958,6 +2973,77 @@ export class ShardKernel {
     const now = this.deps.clock.now();
     this.ended.set(lockIdOf(txn), now);
     if (this.ended.size > 256) for (const [k, at] of this.ended) if (at < now - 2 * this.leaseMs()) this.ended.delete(k);
+  }
+
+  // ---- 取引の終わり (不変条件 F の終わりの側。docs/design-refresh-across-move.md の「取引の終わりと、運んだロック」、モデル M23r) ----
+  //
+  // 取引が終わった後、その取引の飛んでいる要求が届けば、どのシャードにも、その取引の生きている行ロックはない。取引がシャードで終わる
+  // 入口は 1 つ (endTxn) で、Worker の unlock (leaseStep)、確定の適用 (finalizeStep)、1 シャードの確定の成功 (commitLocalStep)、転送されて
+  // きた終わり (unlock の形で届く) が、どれもここを通る。規則は 6 つである。
+  //   END_FWD     入口は、取引のロックを全部放し、終わりを覚え、その取引のロックを運んだ記録の先へ、終わりを転送する。
+  //   EARLY       受け取る側は、ロックや intent より先に届いた、転送された終わりを覚え、届いたロックを入れず、届いた intent から行ロックの
+  //               持ち主を消す (forwardArrived、installCarried、storePieces)。
+  //   ABORT       中止は、入口を通らない (abortStep)。やり直す取引は、ロックを持ち続ける (M24d の KEEP_LOCKS)。
+  //   RETRY       確定の適用からの転送は、答えを待ち、失敗すれば finalize を失敗させる (anchor が送り直す)。運んだ記録は、答えの後に消す
+  //               (持ち主の判断 9 の案 B)。unlock と 1 シャードの確定には送り直す者がいないので、転送の失敗は見ない (届かなかった先の
+  //               ロックは、lease の期限で切れる。決めてある例外)。
+  //   STRIP       unlock で終わるとき、その取引の intent から、行ロックの持ち主を消す (保存する)。持ち主のない intent の abort は、ロックを
+  //               与え直さない (dropAbortedIntent)。印は intent の行にあるので、再起動で消えず、範囲の移動で intent と一緒に動く。
+  //   INTENT_FWD  unlock で終わるとき、終わりを、運んだ intent の記録 (__moved_txn) の先へも転送する。abort が先に届いて、運んだ先で
+  //               与え直したロックを、転送された終わりが放す。
+  // STRIP と INTENT_FWD は、unlock の終わりにだけ要る (M23r の m23rw_core)。確定で終わる取引では、前の試みの intent は、確定した試みの
+  // prepare が、行の持ち主のシャードで片付けている (clearOwnAborted)。だから、確定の適用と 1 シャードの確定は、__intents も __moved_txn も
+  // 引かず、ロックを運んでいない取引では、メモリの Map を 1 回引くだけである (M23r の fastPath)。
+
+  /**
+   * 取引 txn が、このシャードで終わった。by は、終わり方 (unlock か、確定)。via は、転送されてきた終わりの、運んだ移動である。
+   * 返すのは、転送する要求 (calls)、STRIP が intent を書き換えたか (wrote。呼び出し側は、保存を待ってから転送して答える)、転送した記録の
+   * 下限 (after。呼び出し側が、送る前か、答えの後に、dropRecords で消す) である。
+   * 欠陥のスイッチ unlockNotForwarded (unlock) と finalizeEndNotForwarded (確定) は、転送しない。
+   */
+  private endTxn(txn: string, by: "unlock" | "commit", via?: Forwarded): { calls: PeerCall[]; wrote: boolean; after: number } {
+    const id = lockIdOf(txn);
+    this.releaseLocks(id);
+    // 前の試みの abort が後から届いても、ロックを与え直さない (dropAbortedIntent)。
+    this.markEnded(id);
+    const wrote = by === "unlock" && this.stripIntentOwners(id);
+    if (via) this.forwardArrived(id, via, undefined);
+    const after = this.faults.forwardToAllRecords ? -1 : (via?.epoch ?? -1);
+    if (by === "unlock" ? this.faults.unlockNotForwarded : this.faults.finalizeEndNotForwarded) return { calls: [], wrote, after };
+    const also = by === "unlock" && !this.faults.endNotForwardedToIntents ? this.movedIntentsOf(id, after) : [];
+    return { calls: this.forwardsOf(id, after, undefined, also), wrote, after };
+  }
+
+  /**
+   * 取引 id の intent から、行ロックの持ち主を消す (STRIP)。渡して ack を待っているグループの intent の写しも消す (応答を失った子が、
+   * もう一度 pull すると、写しが運ばれる)。消したものがあれば true を返す。intent があるのは、失敗した COMMIT の abort が unlock より
+   * 遅れたときだけである。__intents に取引の ID の索引はない (足すと、prepare ごとに課金の行が増える) ので、持ち主のある intent を
+   * 全部読む。読む行の数は、そのときシャードにある intent の数で、確定の適用 (localIntents) と同じである。
+   * 欠陥のスイッチ endKeepsIntentOwner は消さない。
+   */
+  private stripIntentOwners(id: string): boolean {
+    if (this.faults.endKeepsIntentOwner) return false;
+    const mine = (this.b.exec(`SELECT tbl, pk, lock FROM __intents WHERE lock IS NOT NULL`) as unknown as Pick<Intent, "tbl" | "pk" | "lock">[])
+      .filter((i) => (JSON.parse(i.lock!) as IntentLock).txn === id);
+    if (mine.length === 0) return false;
+    this.b.tx(() => {
+      for (const i of mine) this.b.exec(`UPDATE __intents SET lock = NULL WHERE tbl = ? AND pk = ?`, i.tbl, i.pk);
+    });
+    return true;
+  }
+
+  /**
+   * 取引 id の intent を運んだ先と移動 (INTENT_FWD)。いまも渡したままのグループの記録で (forwards と同じ。戻ってきたグループの intent は
+   * ここにある)、移動の epoch が after より大きいものである。2PC の ID は「取引の ID # …」なので、主キーの範囲で引く。
+   */
+  private movedIntentsOf(id: string, after: number): { dest: string; epoch: number }[] {
+    const out: { dest: string; epoch: number }[] = [];
+    for (const r of this.b.exec(`SELECT DISTINCT g, dest, epoch FROM __moved_txn WHERE txn = ? OR (txn > ? AND txn < ?)`, id, `${id}#`, `${id}$`)) {
+      const epoch = r.epoch as number;
+      if (epoch <= after || r.dest === this.id || this.moved.get(r.g as string)?.epoch !== epoch) continue;
+      out.push({ dest: r.dest as string, epoch });
+    }
+    return out;
   }
 
   /**
@@ -3155,29 +3241,37 @@ export class ShardKernel {
     if (f.sent) return done(undefined);
     if (f.calls) {
       f.sent = true;
+      if (f.calls.length === 0) return done(undefined);
       return attempt({ kind: "peers", calls: f.calls }, "out");
     }
     const { txn, lease, via } = f.req;
-    if (lease) this.extend(txn, lease);
-    else {
-      this.releaseLocks(txn);
-      // 取引は終わった。前の試みの abort が後から届いても、ロックを与え直さない (dropAbortedIntent)。
-      this.markEnded(txn);
+    if (!lease) {
+      // unlock。取引の終わりの入口を通る (endTxn)。転送した記録は、送る前に消す。STRIP が intent を書き換えたら、保存を待ってから
+      // 転送して答える (答えた後の再起動で印が消えると、遅れた abort が与え直す。M23r は、印を、書いたら保存されるものとした)。
+      const end = this.endTxn(txn, "unlock", via);
+      if (!this.faults.unlockNotForwarded) this.dropRecords(lockIdOf(txn), end.after);
+      if (end.wrote) {
+        f.calls = end.calls;
+        return attempt({ kind: "sync" }, "stored");
+      }
+      if (end.calls.length === 0) return done(undefined);
+      f.sent = true;
+      return attempt({ kind: "peers", calls: end.calls }, "out");
     }
+    this.extend(txn, lease);
     if (via) this.forwardArrived(lockIdOf(txn), via, lease);
-    if (lease ? this.faults.renewNotForwarded : this.faults.unlockNotForwarded) return done(undefined);
+    if (this.faults.renewNotForwarded) return done(undefined);
     const after = this.faults.forwardToAllRecords ? -1 : (via?.epoch ?? -1);
     // 印は、記録の lease を進める前に決める (進めた後なら、切れていた記録も生きて見える)。
     const calls = this.forwardsOf(txn, after, lease);
     if (calls.length === 0) return done(undefined);
     // 欠陥のスイッチ forwardBeforeStored は、保存を待たずに転送する。
-    if (lease && this.noteRenewed(lockIdOf(txn), lease, after) && !this.faults.forwardBeforeStored) {
+    if (this.noteRenewed(lockIdOf(txn), lease, after) && !this.faults.forwardBeforeStored) {
       // 延ばした記録の lease を保存してから転送する。転送の後に保存の前で再起動すると、記録の lease は前の期限に戻り、その期限の後の延長に
       // 生きていた印が付かず、子は、生きているロックの延長を覚えない (M23n は、記録の書き換えを、転送と同じ 1 歩で保存されるものとした)。
       f.calls = calls;
       return attempt({ kind: "sync" }, "stored");
     }
-    if (!lease) this.dropRecords(lockIdOf(txn), after);
     f.sent = true;
     return attempt({ kind: "peers", calls }, "out");
   }
@@ -3191,10 +3285,12 @@ export class ShardKernel {
    * 飛んでいる間の再起動で消えるが、運んだロックは飛び続けるからである (m23n_slow_copy_gate)。延長は、印がなくても転送する (受け取る側の
    * 生きているロックは、延長で延びる。印が決めるのは、ロックより先に届いた延長として覚えるかだけである)。
    */
-  private forwardsOf(txn: string, after: number, lease: TxnLease | undefined): PeerCall[] {
+  private forwardsOf(txn: string, after: number, lease: TxnLease | undefined, also: readonly { dest: string; epoch: number }[] = []): PeerCall[] {
     const id = lockIdOf(txn);
     const now = this.deps.clock.now();
     const by = new Map<string, { dest: string; epoch: number; live: boolean; relock: CarriedLock[] }>();
+    // also は、unlock を、運んだ intent の先へも送るときの、その先と移動 (INTENT_FWD。endTxn)。
+    for (const x of also) by.set(`${x.dest}\0${x.epoch}`, { dest: x.dest, epoch: x.epoch, live: false, relock: [] });
     for (const x of this.carried.get(id) ?? []) {
       if (x.epoch <= after || x.dest === this.id) continue;
       const k = `${x.dest}\0${x.epoch}`;
@@ -5771,6 +5867,8 @@ export class ShardKernel {
 
   private commitLocalStep(f: PrepareFrame<LocalCommitReq>): Step<CommitRes, PrepareFrame<LocalCommitReq>> {
     const req = f.req;
+    // 確定して、終わりの転送の答えを待った後。
+    if (f.committed) return done(f.committed);
     this.untilOf(f, req.left);
     if (!f.planned) {
       f.planned = true;
@@ -5855,10 +5953,15 @@ export class ShardKernel {
     if (fenced) throw fenced;
     const c = this.issue();
     if (req.writes.length) this.b.tx(() => this.applyAndLog(req.txn, c, req.writes));
-    this.releaseLocks(req.txn);
-    this.markEnded(req.txn);
+    // 確定した取引は終わった (取引の終わりの入口)。このシャードが取引のロックを運んだ記録があれば (取引の読んだ範囲に入らないロック。
+    // 書き込み禁止で断られた文に与えたもの)、その先へ終わりを転送し、答えを待ってから COMMIT に答える (答えた後に来た別の接続の書き込みが、
+    // 運んだ先のロックに当たらないように。unlock と同じ)。1 シャードの確定には送り直す者がいないので、転送の失敗は見ない (unlock と同じ)。
+    const end = this.endTxn(req.txn, "commit");
     this.count("writes", req.spans, req.writes);
-    return done({ ok: true, c });
+    if (end.calls.length === 0) return done({ ok: true, c });
+    this.dropRecords(lockIdOf(req.txn), -1);
+    f.committed = { ok: true, c };
+    return attempt({ kind: "peers", calls: end.calls }, "endOut");
   }
 
   private prepareStep(f: PrepareFrame<PrepareReq>): Step<PrepareRes, PrepareFrame<PrepareReq>> {
@@ -6206,15 +6309,28 @@ export class ShardKernel {
           for (const r of rows) this.b.exec(`DELETE FROM __intents WHERE tbl = ? AND pk = ?`, r.tbl, r.pk);
         });
       }
-      this.releaseLocks(req.txn);
-      // 確定した取引は終わった。前の試みの abort が後から届いても、ロックを与え直さない。
-      this.markEnded(req.txn);
+      // 確定した取引は終わった (取引の終わりの入口)。ロックを運んだ記録があれば、その先へ終わりを転送する (END_FWD)。
+      f.end = this.endTxn(req.txn, "commit").calls;
       for (const r of rows) this.wakeAll(this.lockKey(r.tbl, r.pk));
       f.queue = [...this.forwards(req.txn)];
     }
     const next = f.queue.shift();
-    if (!next) return done(undefined);
-    return wait({ kind: "peer", call: this.peer(next[0], "finalize", { txn: req.txn, c: req.c, pieces: next[1] }) });
+    if (next) return wait({ kind: "peer", call: this.peer(next[0], "finalize", { txn: req.txn, c: req.c, pieces: next[1] }) });
+    // 動いた intent の決着を配り終えてから、運んだロックの先へ終わりを転送する。答えを待ち、失敗すれば、この finalize を失敗させる
+    // (anchor が、届くまで送り直す。RETRY)。運んだ記録は、答えの後に消す。やり直しの finalize は、残った記録で、もう一度転送する
+    // (終わりは、何度届いてもよい)。欠陥のスイッチ finalizeForwardUnchecked は、記録を先に消し、失敗を見ない (案 A)。
+    if (f.end && f.end.length > 0) {
+      const calls = f.end;
+      f.end = [];
+      if (this.faults.finalizeForwardUnchecked) {
+        this.dropRecords(lockIdOf(req.txn), -1);
+        return attempt({ kind: "peers", calls }, "endOut");
+      }
+      f.endSent = true;
+      return wait({ kind: "peers", calls });
+    }
+    if (f.endSent) this.dropRecords(lockIdOf(req.txn), -1);
+    return done(undefined);
   }
 
   private abortStep(f: SettleTxnFrame<{ txn: string; pieces?: Piece[] }>): Step<void, SettleTxnFrame<{ txn: string; pieces?: Piece[] }>> {
@@ -6229,13 +6345,23 @@ export class ShardKernel {
       // 書き込み禁止で断られた確定)、終わって unlock を送る (Worker は、失敗した COMMIT の後に、取引のロックを放す)。どの中止かを、
       // 参加者は知らない (読み手と DDL の適用が anchor に尋ねて決着させる中止も、ここを通る)。欠陥のスイッチ prepareReleasesLocks は、
       // いままでどおり、取引のロックを全部放し、与え直さない。
+      // 中止は、取引の終わりではない。終わりの入口 (endTxn) を通らない (M23r の ABORT)。欠陥のスイッチ abortEndsTxn は、通す。
       if (this.faults.prepareReleasesLocks) this.releaseLocks(req.txn);
+      if (this.faults.abortEndsTxn) {
+        f.end = this.endTxn(req.txn, "commit").calls;
+        this.dropRecords(lockIdOf(req.txn), -1);
+      }
       for (const r of this.localIntents(req.txn)) this.dropAbortedIntent(r);
       f.queue = [...this.forwards(req.txn)];
     }
     const next = f.queue.shift();
-    if (!next) return done(undefined);
-    return wait({ kind: "peer", call: this.peer(next[0], "abort", { txn: req.txn, pieces: next[1] }) });
+    if (next) return wait({ kind: "peer", call: this.peer(next[0], "abort", { txn: req.txn, pieces: next[1] }) });
+    if (f.end && f.end.length > 0) {
+      const calls = f.end;
+      f.end = [];
+      return attempt({ kind: "peers", calls }, "endOut");
+    }
+    return done(undefined);
   }
 
   // ---- 手続き: anchor への照会 ----

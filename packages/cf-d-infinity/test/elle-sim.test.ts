@@ -1,7 +1,7 @@
 // 本番の黒箱検査と同じ負荷 (src/listappend.ts) と検査器 (bench/elle.mjs) を、シミュレータの上で回す。
 // 欠陥スイッチを入れた実装で異常を検出できることで、本番での合格に意味があることを確かめる。
 import { expectQuiescent } from "./invariants";
-import { countLeaks, KNOWN_CARRIED_AFTER_COMMIT, unmaskedLeaks, watchLockLeaks, type LeakReport } from "./lock-leaks";
+import { countLeaks, unmaskedLeaks, watchLockLeaks, type LeakReport } from "./lock-leaks";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error -- JavaScript のモジュール
 import { check } from "../bench/elle.mjs";
@@ -100,18 +100,16 @@ describe("black-box list-append check on the simulator", () => {
       if (process.env.LEAK_TRACE) for (const l of r.leaks?.leaks ?? []) console.info(l.message);
       if (!r.leaks) return;
       leakReports.push(r.leaks);
-      // 終わった取引の行ロックは残らない。未解決の問題 69 の形 (確定した取引の、運ばれた読みのロック) だけを、既定では伏せて数える
-      // (OPEN=1 では伏せない。test/open/carried-lock-outlives-commit.test.ts)。例外と決めてある形 (届かなかった unlock、結果の分からない
-      // 取引) は数えるだけにする。
+      // 終わった取引の行ロックは残らない (不変条件 F。問題 69、75、76 を、ここで見つけた)。例外と決めてある形 (届かなかった unlock、
+      // 結果の分からない取引) は数えるだけにする。
       expect(unmaskedLeaks(r.leaks).map((l) => l.message).slice(0, 3)).toEqual([]);
     }, 60000);
   }
   it("reports what the lock check saw", () => {
     const all = leakReports.flatMap((r) => r.leaks);
-    const masked = all.filter((l) => l.cls === KNOWN_CARRIED_AFTER_COMMIT).length;
     console.info(
       `row locks of ended transactions: ${leakReports.reduce((n, r) => n + r.ended, 0)} transactions ended, ${leakReports.reduce((n, r) => n + r.endedWithCarry, 0)} of them had a lock carried; ` +
-        `found ${JSON.stringify(Object.fromEntries(Object.entries(all.reduce<Record<string, number>>((acc, l) => ({ ...acc, [l.cls]: (acc[l.cls] ?? 0) + 1 }), {}))))}; masked ${masked} (problem 69)`,
+        `found ${JSON.stringify(Object.fromEntries(Object.entries(all.reduce<Record<string, number>>((acc, l) => ({ ...acc, [l.cls]: (acc[l.cls] ?? 0) + 1 }), {}))))}`,
     );
     if (process.env.LEAK_WATCH !== "0") expect(leakReports.reduce((n, r) => n + r.ended, 0)).toBeGreaterThan(0);
   });
