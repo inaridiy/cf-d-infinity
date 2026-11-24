@@ -144,6 +144,29 @@ workerd 1.20260730.1 (miniflare 4.20260730.0) の DO の SQLite で確かめた�
 | `JSON.parse` の reviver | 3 つ目の引数の `context.source` で、数の元の文面を受け取れる | — |
 | BigInt の受け渡し | DO の RPC も、Service Binding の RPC (WorkerEntrypoint) も、BigInt を運ぶ。object や配列の中でも運ぶ | — |
 
+### エンジン間の関数・構文・結果の差 (2026-11-24)
+
+ローカルの 3 エンジンを直接突き合わせて確かめた。本番の Cloudflare 上の DO SQLite では未測定である。
+
+- 対象と版:
+  - DO SQLite: workerd 1.20260730.1 (miniflare 4.20260730.0) — SQLite 3.47.0 相当 (`SQLITE_ENABLE_MATH_FUNCTIONS` あり、許可リストあり)
+  - Worker の SQLite: `packages/cf-d-infinity/src/sql-wasm.wasm` (sql.js 1.13.0) — SQLite 3.49.1 (`2025-02-18 13:38:58 873d4e27...`、`extension-functions.c` 組み込み、`ENABLE_MATH_FUNCTIONS` なし、`ENABLE_FTS3` のみ、許可リストなし)
+  - シミュレータの SQLite: Node v24.15.0 の `node:sqlite` — SQLite 3.51.3 (`2026-03-13 10:38:09 737ae4a3...`、`ENABLE_MATH_FUNCTIONS`、`ENABLE_FTS3`/`FTS5`、`ENABLE_RTREE`、`ENABLE_GEOPOLY`、`ENABLE_DBSTAT_VTAB`、`DQS_DML=0`)
+- 確認コマンド:
+  - 関数の列挙・3 エンジン比較 (210 候補、4,200 + 86 ケース): `node --input-type=module` で `node:sqlite` と `sql.js` の `PRAGMA function_list` / `module_list` / `pragma_list` / `compile_options` を取り、同一の和集合を Miniflare DO の試行呼び出しと付き合わせた。
+  - 実 D∞ の経路間差の再現: `cd packages/cf-d-infinity && OPEN=1 nice -n 10 npx vitest run --maxWorkers=2 test/open/engine-skew-workerd.test.ts`
+
+| 分類 | 実測した差 |
+|---|---|
+| 存在・引数の数 (DO 不可 / sql.js 可) | 2・4・5 引数の `iif` (`wrong number of arguments`)、`if()` (`no such function`)。SQLite 3.48 以降の新機能 |
+| 許可リスト (DO `not authorized` / sql.js 可) | 9 関数 (`json_pretty`, `json_error_position`, `log10`, `power`, `subtype`, `sqlite_version`, `sqlite_source_id`, `sqlite_compileoption_used`, `sqlite_compileoption_get`) と `sqlite_log`。DO で許可された PRAGMA は 12 個 (`case_sensitive_like`, `data_version`, `defer_foreign_keys`, `foreign_key_check`, `foreign_keys`, `ignore_check_constraints`, `legacy_alter_table`, `optimize`, `quick_check`, `recursive_triggers`, `reverse_unordered_selects`, `table_list`)。`pragma_function_list` 等のメタ PRAGMA 関数も DO では `not authorized` |
+| `extension-functions.c` (DO `no such function` / sql.js 可) | 21 関数: 文字列 11 (`reverse`, `leftstr`, `rightstr`, `padl`, `padr`, `padc`, `proper`, `replicate`, `strfilter`, `charindex`, `difference`)、数学 4 (`atn2`, `cot`, `coth`, `square`)、集約 6 (`median`, `stdev`, `variance`, `mode`, `lower_quartile`, `upper_quartile`) |
+| 存在 (DO 可 / sql.js 不可) | 6 数学関数 (`ln`, `log2`, `mod`, `pow`, `trunc`, 2 引数 `log(b, x)`) と FTS5 (`CREATE VIRTUAL TABLE ... USING fts5`, `bm25`, `highlight`, `snippet`)。ただし実 D∞ では `Db.compiled` が先に sql.js でコンパイルするため、6 数学関数は全経路で `no such function` / `wrong number of arguments` になる |
+| 値・記憶クラスの不一致 (DO・sql.js とも成功して答えが違う、23 関数) | `log(100)` は DO が `2.0` (常用対数)・sql.js が `4.605170185988092` (自然対数)、`log(0)` は DO が `NULL`・sql.js が `-Infinity`。`ceil(1.5)`/`floor(1.5)` は DO が `REAL`・sql.js が `INTEGER` (`ceil(1e308)` は DO が `1e308`・sql.js が `9223372036854775807`)。`sign(0.5)` は DO が `INTEGER`・sql.js が `REAL`。残り 17 数学関数 (`acos`, `acosh`, `asin`, `asinh`, `atan`, `atan2`, `atanh`, `cos`, `cosh`, `degrees`, `exp`, `radians`, `sin`, `sinh`, `sqrt`, `tan`, `tanh`) は非数値文字列・BLOB で DO が `NULL`・sql.js が `0.0` または先頭数値 (`sqrt('2025-01-31') = 45.0`)、`radians(1e308)` は DO が `1.7453292519943295e+306`・sql.js が `+Infinity`、`sin`/`radians`/`atan2` で 1 ULP 差。`substr(9223372036854775807, -9223372036854775808)` / `substring` は DO (3.47) が `'9223372036854775807'`・sql.js (3.49) が `''` |
+| 上限の差 (`SHARD_LIMITS` 対象外) | `LIKE` / `GLOB` の 51 バイトパターンは DO が `LIKE or GLOB pattern too complex` (50 バイトまで可)、sql.js は 50,000 バイトまで可。`zeroblob(2200001)` は DO が `string or blob too big`、sql.js は可 |
+| エラー文面の差 | DO は SQLite の文面の末尾に ` at offset <N>: SQLITE_ERROR` / `: SQLITE_ERROR` / `: SQLITE_TOOBIG` を付けるが、sql.js は付けない |
+| シミュレータ (`node:sqlite` 3.51.3) だけが違う点 | `concat_ws(',', '', 'a')` が DO (3.47) と sql.js (3.49.1) は `'a'` だが `node:sqlite` (3.51.3) は `',a'` (3.50/3.51 の挙動変更)。`unistr`, `unistr_quote`, `jsonb_each`, `jsonb_tree`, `ceiling`, `dbstat`, `rtree*`, `geopoly_*` は `node:sqlite` のみ。DML 内の二重引用符リテラル (`SELECT "not_a_col" FROM t`) は DO・sql.js では通り、`node:sqlite` では `no such column` になる |
+
 ## 本番で確かめたもの (2026-11-10)
 
 検証用の Worker と DO を一時的にデプロイして確かめた。確認後に削除した。
