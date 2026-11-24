@@ -14,14 +14,14 @@
 //   - quiescentProblems: 静止後に未処理の intent や未適用の __txn が残らない。
 //
 // 取引の形 (2026-11-24 に広げた)。前は、行ロックを取る取引を「不変条件 F の断り」を理由に避けていたが、その断りは M23o (c63ac66) が
-// 消している (いまは欠陥のスイッチ refuseMovedLockedRead だけが断る。src/client/db.ts の Txn.assertLockedInPlace)。
+// 消している (いまは欠陥のスイッチ refuseMovedLockedRead だけが断る。src/client/db.ts の Txn.assertInPlace)。
 //   - 開き方: SAVEPOINT (楽観)、BEGIN (書いた行のロックを取る)、BEGIN IMMEDIATE (主キーの読みもロックを取る)。
 //   - 置き場所: two (x1 と x2 を別のシャードに書く 2PC)、single (x2 だけを書く 1 シャードの確定。commitLocal)。
 //   - 移動: 行が出て行く、anchor ごと動く、両方動く、広がる、1 つが 2 つになる、2 回動く、丸ごと出て戻る (return)。
 //     single では、参加者が動かない (よそが動く)、行だけ出て行く (1 つが 2 つになる)、丸ごと動く、出て戻る、になる。
 //     2 つの参加者が 1 つになる形は作れない (Meta は、ほかの範囲を持つシャードへの移動を断る。src/meta.ts の child-owns)。
 // autocommit の文は対象にしない。baton がなく、実行のたびに新しい取引の ID を作るので (src/client/db.ts の Db.transaction の
-// `new Txn(this, cat)`)、同じ COMMIT の送り直しという形がない。
+// `new Txn(this, cat, this.nextTxnId())`)、同じ COMMIT の送り直しという形がない。
 import { split } from "../src/autoscaler";
 import { Db, type ClientFaults } from "../src/client/db";
 import { type Faults } from "../src/types";

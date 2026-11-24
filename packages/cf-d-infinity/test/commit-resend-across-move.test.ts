@@ -21,6 +21,7 @@ import { type Catalog } from "../src/meta";
 import { handlePipeline, type PipelineReq } from "../src/client/hrana";
 import { keyString } from "../src/keys";
 import { regionsOf, SUBSLOTS, tokenOf } from "../src/routing";
+import { LOCK_TTL_MS } from "../src/types";
 import { SimCluster, type SimOptions } from "./sim";
 
 const ROWS = 40;
@@ -330,6 +331,26 @@ describe("a single-shard commit and its resend (M23q, LOCAL = 2)", () => {
       expect(await t.delta()).toBe(10);
       // 1 シャードの確定の記録は、鍵の名前の変更ログの行である。取引の記録の表には、行を足さない。
       expect(t.c.backends.get("s1")!.exec(`SELECT count(*) n FROM __txn`)[0]!.n).toBe(0);
+    });
+  }
+
+  // 約束は「確定から 10 分のうちの送り直しは、同じ答え」である。悲観の取引の行ロックの lease (LOCK_TTL_MS) は、それより先に切れる。
+  // lease の切れた取引の送り直しも、記録を見る前に断られない。1 シャードの確定と、2 シャードの確定で確かめる。
+  for (const open of ["BEGIN", "BEGIN IMMEDIATE"]) {
+    it(`${open}: a resend after the transaction's lock lease ran out is still told committed`, async () => {
+      for (const two of [false, true]) {
+        const s = await setupSplitCluster();
+        const catQ = await s.c.catalog();
+        const pre = await runPipeline(s.c, null, [open, ...(two ? [`UPDATE t SET v = v + 10 WHERE id = ${s.x1}`] : []), `SELECT v FROM t WHERE id = ${s.rB}`, `UPDATE t SET v = v + 10 WHERE id = ${s.x2}`], catQ);
+        expect(pre.results.every((r) => r.type === "ok")).toBe(true);
+        const from = s.c.net.log.length;
+        expect(told(await runPipeline(s.c, pre.baton, ["COMMIT"], catQ))).toBe("ok");
+        expect(commitsSince(s.c, from).map((x) => x.split("@")[0])).toEqual([two ? "commit" : "commitLocal"]);
+        await s.c.sleep(2 * LOCK_TTL_MS);
+        expect(told(await runPipeline(s.c, pre.baton, ["COMMIT"], catQ))).toBe("ok");
+        expect(told(await runPipeline(s.c, pre.baton, ["COMMIT"]))).toBe("ok");
+        expect((await valueOf(s.admin, s.x2)) - s.x2 * 10).toBe(10);
+      }
     });
   }
 
