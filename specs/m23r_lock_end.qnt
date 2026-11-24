@@ -7,7 +7,7 @@
 // unlock だけだった。M24d は 2PC を持つが、ロックを取って読んだだけの行と、範囲の移動がない。実装では、取引がシャードで終わる道は 2 つあり
 // (unlock と、確定の適用 finalize)、運んだロックへ終わりを伝えるのは unlock だけである。2PC で確定した取引の、ロックを取って読んだだけの
 // 行 (intent がないので、prepare はロックを放さない。M24d の KEEP_LOCKS の形 1) のロックは、prepare と finalize の間に範囲が動くと、運んだ
-// 先に残る (test/open/carried-lock-outlives-commit.test.ts)。
+// 先に残る (test/carried-lock-outlives-commit.test.ts)。
 // 答え。取引の終わりは 1 つの入口にし、unlock も finalize も、それを通って、運んだ記録の先へ終わりを転送する (END_FWD)。受け取る側は、
 // ロックより先に届いた終わりを覚える (EARLY。unlock のものと同じ)。中止 (abort) は終わりではない (やり直す取引は、ロックを持ち続ける。
 // M24d の KEEP_LOCKS)。
@@ -310,7 +310,7 @@ module m23r_green {
   import m23r_core(END_FWD = true, UNLOCK_FWD = true, EARLY = true, ENDED_GATE = false, ABORT_ENDS = false, DURABLE = true, RETRY = false,
                    PATH = 0, ANCHOR = 0, RESTARTS = 1, LOSE = 0, ABORTS = 1).*
   pure def fin(s: int): Msg = { kind: K_FIN, to: s, via: 0, src: Q, srcVia: 0, hops: 0 }
-  // test/open/carried-lock-outlives-commit.test.ts の順序。prepare の後に範囲が動き、P への finalize が、C へ転送される
+  // test/carried-lock-outlives-commit.test.ts の順序。prepare の後に範囲が動き、P への finalize が、C へ転送される
   run carriedCommitTest =
     init.then(lockX).then(prepare).then(commit).then(fence).then(pull).then(recv).then(ack)
         .expect(lock.get(C) and not(lock.get(P)) and rec.get(P) == Set((C, 1)))
@@ -412,7 +412,7 @@ module m23r_live_chain {
 module m23r_red_today {
   import m23r_core(END_FWD = false, UNLOCK_FWD = true, EARLY = true, ENDED_GATE = false, ABORT_ENDS = false, DURABLE = true, RETRY = false,
                    PATH = 0, ANCHOR = 0, RESTARTS = 0, LOSE = 0, ABORTS = 1).*
-  // test/open/carried-lock-outlives-commit.test.ts: P への finalize は P の写しを放すだけで、C のロックは残る
+  // test/carried-lock-outlives-commit.test.ts: P への finalize は P の写しを放すだけで、C のロックは残る
   run todayTest =
     init.then(lockX).then(prepare).then(commit).then(fence).then(pull).then(recv).then(ack)
         .then(deliver({ kind: K_FIN, to: P, via: 0, src: Q, srcVia: 0, hops: 0 }))
@@ -466,7 +466,7 @@ module m23r_lost_unlock {
 // ---- 取引が書いた行 (intent)。終わりは、運んだ intent にも届かなければならない -------------------------------------------------
 //
 // 上の core の行 x は、取引が読んだだけの行で、intent がない。ここでは、取引が書いた行 w を見る (2026-11-24 に、取引がシャードで終わる
-// 場所の一覧から予想し、test/open/moved-intent-relocked-after-end.test.ts と test/open/ended-transaction-relocked-after-restart.test.ts
+// 場所の一覧から予想し、test/moved-intent-relocked-after-end.test.ts と test/ended-transaction-relocked-after-restart.test.ts
 // で再現した 2 つの形)。
 // prepare は、w に intent を置き、w のロックを放す。intent は、行ロックの持ち主を保存していて、中止 (abort) は、intent を消して、ロックを
 // 与え直す (M24d の KEEP_LOCKS の形 2)。終わった取引には与え直さない (シャードの、メモリの覚え ended)。pull は intent を運び、abort と
@@ -718,7 +718,7 @@ module m23rw_live {
 // 赤: いまの実装 (再起動なし)。unlock は、運んだ intent の先へ届かない
 module m23rw_red_today {
   import m23rw_core(INTENT_FWD = false, STRIP = false, EARLY = true, RESTARTS = 0).*
-  // test/open/moved-intent-relocked-after-end.test.ts の順序
+  // test/moved-intent-relocked-after-end.test.ts の順序
   run movedIntentTest =
     init.then(lockW).then(prepare).then(failCommit)
         .then(deliver({ kind: K_UNLOCK, to: P, via: 0, att: 0 }))
@@ -731,7 +731,7 @@ module m23rw_red_today {
 // 赤: いまの実装で、移動はなく、再起動がある。終わりの覚えが消え、遅れた abort が与え直す
 module m23rw_red_restart {
   import m23rw_core(INTENT_FWD = true, STRIP = false, EARLY = true, RESTARTS = 1).*
-  // test/open/ended-transaction-relocked-after-restart.test.ts の順序
+  // test/ended-transaction-relocked-after-restart.test.ts の順序
   run restartTest =
     init.then(lockW).then(prepare).then(failCommit)
         .then(deliver({ kind: K_UNLOCK, to: P, via: 0, att: 0 }))
@@ -745,7 +745,7 @@ module m23rw_red_strip_only {
   import m23rw_core(INTENT_FWD = false, STRIP = true, EARLY = true, RESTARTS = 0).*
 }
 // 赤: 転送するだけで、持ち主を消さない (故障なし)。unlock が、intent が動く前に届くと、転送する先がまだない。その後で intent が動き、
-// 遅れた abort が、運んだ先で与え直す (test/open/moved-intent-relocked-after-end.test.ts は、この順である)
+// 遅れた abort が、運んだ先で与え直す (test/moved-intent-relocked-after-end.test.ts は、この順である)
 module m23rw_red_fwd_only {
   import m23rw_core(INTENT_FWD = true, STRIP = false, EARLY = true, RESTARTS = 0).*
   run endBeforeMoveTest =

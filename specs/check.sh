@@ -962,7 +962,7 @@ green   $f m23r_lost_unlock endReleasesCommitted
 green   $f m23r_red_today endReleasesUnlock             # いまの実装でも、unlock で終わった取引のロックは残らない
 green   $f m23r_red_today openKeeps                     # いまの実装でも、開いている取引はロックを持ち続ける
 green   $f m23r_red_best_effort m23rSafe                # 案 A は、終わりを失った走りを除けば安全
-red     $f m23r_red_today endReleases                   # いまの実装: finalize は終わりを転送しない。確定した取引の、運んだロックが残る (test/open/carried-lock-outlives-commit.test.ts)
+red     $f m23r_red_today endReleases                   # いまの実装: finalize は終わりを転送しない。確定した取引の、運んだロックが残る (test/carried-lock-outlives-commit.test.ts)
 red     $f m23r_red_today locksSame                     # 同上: 動く置き場所でだけ、ロックが残る (規則 4)
 red     $f m23r_red_no_early endReleases                # 受け取る側が、先に届いた finalize の転送を覚えない: 飛んでいる間の確定の後に、ロックが届く
 red     $f m23r_red_abort_ends openKeeps                # abort を終わりとして扱う: やり直す取引が、ロックを失う (M24d の KEEP_LOCKS)
@@ -983,8 +983,8 @@ live    $f m23r_live_chain endsDelivered                # 同上 (鎖、案 B、
 green   $f m23rw_green m23rwSafe                        # unlock を、運んだ intent の先へも転送し、終わりを受けたシャードは、intent から行ロックの持ち主を消す。再起動 1 回
 green   $f m23rw_red_today openProtected                # いまの実装でも、開いている取引の行は、ロックか intent に守られている
 green   $f m23rw_red_today noOrphan
-red     $f m23rw_red_today endReleasesW                 # いまの実装: 失敗した COMMIT の unlock が、運んだ intent の先へ届かず、遅れた abort が与え直す (test/open/moved-intent-relocked-after-end.test.ts)
-red     $f m23rw_red_restart endReleasesW               # いまの実装、移動なし: 再起動が終わりの覚えを消し、遅れた abort が与え直す (test/open/ended-transaction-relocked-after-restart.test.ts)
+red     $f m23rw_red_today endReleasesW                 # いまの実装: 失敗した COMMIT の unlock が、運んだ intent の先へ届かず、遅れた abort が与え直す (test/moved-intent-relocked-after-end.test.ts)
+red     $f m23rw_red_restart endReleasesW               # いまの実装、移動なし: 再起動が終わりの覚えを消し、遅れた abort が与え直す (test/ended-transaction-relocked-after-restart.test.ts)
 red     $f m23rw_red_strip_only endReleasesW            # 持ち主を消すだけ: 先に届いた abort が運んだ先で与え直したロックを、放すものがない
 red     $f m23rw_red_fwd_only endReleasesW              # 転送するだけ: unlock が、intent が動く前に届くと、転送する先がまだない
 witness $f m23rw_green witnessRegrantRetry              # 中止された試みの abort が運んだ先で与え直し、やり直しの prepare が通って、確定する

@@ -1948,16 +1948,16 @@ M23e の 6 つの条件のうち、この組み立てで外して確かめたの
 - 3 回以上の移動、取引 2 件、行ロックの待ち行列と wound-wait (M9)。
 - 記録の gc (`gcCarried`)。記録は、unlock の転送と規則 2 でだけ消える。
 
-### M23r `m23r_lock_end.qnt` — 取引の終わりを、運んだ行ロックと、運んだ intent へ伝える (未解決の問題 69 と、同じ不変条件の 2 つの形)
+### M23r `m23r_lock_end.qnt` — 取引の終わりを、運んだ行ロックと、運んだ intent へ伝える (問題 69、75、76)
 
 2026-11-24 に書いた。
-実装より先に書いたモデルである。
-設計は、[docs/design-refresh-across-move.md](../docs/design-refresh-across-move.md) の「取引の終わりと、運んだロック (2026-11-24)」にある。
+実装より先に書いたモデルである。同じ日に、規則を実装に入れた (シャードの「取引の終わり」の入口 `endTxn`)。下の「いまの実装」は、入れる前の実装のことで、再現は `test/open/` から `test/` へ移した。モデルの規則は変えていない。
+設計と、実装の結果 (スイッチ、再生、生成器 18) は、[docs/design-refresh-across-move.md](../docs/design-refresh-across-move.md) の「取引の終わりと、運んだロック (2026-11-24)」にある。
 
 M23e と M23n に 2PC はなく、取引の終わりは unlock だけだった。
 M24d は 2PC を持つが、ロックを取って読んだだけの行と、範囲の移動がない。
 実装では、取引がシャードで終わる道は 2 つあり (unlock の `leaseStep` と、確定の適用の `finalizeStep`)、運んだロックへ終わりを伝えるのは unlock だけである。
-2PC で確定した取引の、ロックを取って読んだだけの行のロックは、prepare と finalize の間に範囲が動くと、運んだ先に残る (`test/open/carried-lock-outlives-commit.test.ts`)。
+2PC で確定した取引の、ロックを取って読んだだけの行のロックは、prepare と finalize の間に範囲が動くと、運んだ先に残る (`test/carried-lock-outlives-commit.test.ts`)。
 
 M23r は、時刻を持たない。
 ロックの寿命は M25 と M23e が確かめたので、ここでは、終わりが届くかどうかだけを見る。
@@ -2033,9 +2033,9 @@ pull は intent を運び、abort と finalize は、運んだ intent の先へ�
 | (どちらもない) | いまの実装 | `m23rw_red_today` | `endReleasesW` |
 
 2 つとも要る。
-unlock が、intent が動く前に届けば、転送する先はまだなく、その後で動いた intent の abort が、運んだ先で与え直す (`m23rw_red_fwd_only`。`test/open/moved-intent-relocked-after-end.test.ts` は、この順である)。印を intent に書けば、印は intent と一緒に動く。
+unlock が、intent が動く前に届けば、転送する先はまだなく、その後で動いた intent の abort が、運んだ先で与え直す (`m23rw_red_fwd_only`。`test/moved-intent-relocked-after-end.test.ts` は、この順である)。印を intent に書けば、印は intent と一緒に動く。
 abort が先に届いて、運んだ先で与え直した後の unlock は、運んだ先へ届かなければならない (`m23rw_red_strip_only`)。
-`STRIP` は、再起動で終わりの覚えが消える形 (`m23rw_red_restart`。`test/open/ended-transaction-relocked-after-restart.test.ts`) も塞ぐ。
+`STRIP` は、再起動で終わりの覚えが消える形 (`m23rw_red_restart`。`test/ended-transaction-relocked-after-restart.test.ts`) も塞ぐ。
 開いている取引の行は、どの形でも、ロックか intent に守られ続ける (`openProtected`)。中止された試みの abort が、運んだ先で与え直し、やり直しの prepare が通る (`witnessRegrantRetry`)。
 
 | モデル | 性質 | 定数 | 到達状態数 (distinct) | 深さ | 結果 |

@@ -2419,21 +2419,21 @@ COMMIT の出口と、鍵の記録。
 - 悲観の書き込みの行ロックの待ち。`lockedStep` は、ロックを、文の行が全部空いたときにまとめて与える。行ロックの待ちで断られた要求 (`lock wait timeout`) と、期限で断られた要求は、ロックを 1 つも取っていない (書き込み禁止に当たった行のロックは、`heldAtFence` が与えて、Worker が unlock の宛先に数える)。だから、上の 2 の注の `REG_SEND` は、この形では要らない。
 - 期限の断りは、`migrating:` で始まる。Worker の autocommit の文、取引の文、COMMIT のやり直しは、どれも、この断りを、期限の前なら待ってやり直し、期限の後なら SQLITE_BUSY にする。利用者に `migrating` は返らない。`test/history.test.ts` の seed ごとの試験を seed 1 から 200 で流した 3,200 の実行 (生成器 9、11、14、15、16 を含む) で、`scripts/refusal-table.mjs` の数えの、取引の文、COMMIT、接続の文の `not owner`、`migrating`、`group not arrived`、尋ね直しの上限の競合は、どれも 0 だった。期限の SQLITE_BUSY は、生成器 16 の取引の文 730、COMMIT 18、autocommit の文 210 で、どれも 5 秒より前ではなく、期限と網の遅れより長く掛かった文はない。
 
-### 取引の終わりと、運んだロック (2026-11-24、未解決の問題 69)
+### 取引の終わりと、運んだロック (2026-11-24、問題 69、75、76。同じ日に直した)
 
 不変条件 F (行ロックは行と一緒に動く) に、終わりの側の性質を足す。
 **取引が終わった (COMMIT に答えた、ROLLBACK に答えた) 後、その取引の飛んでいる要求が届けば、どのシャードにも、その取引の生きている行ロックはない。**
 SQLite では、COMMIT した接続のロックは残らない。
 残ったロックは、lease の期限 (最後の文から 5 秒から 7.5 秒) まで、別の接続の書き込みを待たせ、待つ文の期限 (5 秒) が先に来れば `SQLITE_BUSY` になる。
 範囲が動いたときにだけ残るなら、規則 4 にも反する。
-この節は、直す前の、判定とモデルと設計である (規則 2 と 3)。`src/` は変えていない。
+この節の前半は、直す前の、判定とモデルと設計である (規則 2 と 3)。行の番号と、判定の表の数は、直す前の基点 (`3d9df5a`) のものである。直した結果は、節の終わりの「実装 (2026-11-24)」にある。問題の番号は、読んだだけの行の形が 69、取引が書いた行の、範囲の移動の形が 75、再起動の形が 76 である。
 
 **欠陥 (問題 69)**。
 2PC で確定した取引の、ロックを取って読んだだけの行 (intent がないので、prepare はロックを放さない。`KEEP_LOCKS` の形 1) のロックは、prepare と finalize の間に範囲が動くと、pull が運ぶ。
 finalize は、自分の写しを放し (`releaseLocks`)、動いた intent の行き先へ転送する (`forwards`) が、ロックを運んだ記録 (`__carried`) の先へは転送しない。
 運んだ記録の先へ終わりを伝えるのは、unlock だけである (`leaseStep` の `forwardsOf`)。
 確定した COMMIT の後、Worker は unlock を送らない (`control` の commit は、失敗したときだけ `unlockAll` を呼ぶ)。
-再現は `test/open/carried-lock-outlives-commit.test.ts` である。
+再現は `test/carried-lock-outlives-commit.test.ts` である (直すまでは `test/open/` にあった)。
 
 **判定** (`test/lock-leaks.ts`)。
 静止した状態の判定 (`quiescentProblems`) は、時計を 60 秒より先へ進めてから見るので、期限で切れるロックは見えない。
@@ -2450,7 +2450,7 @@ anchor が確定をまだ配り終えていない間 (`__txn` の `done = 0`) �
 | `lost end message` | その取引の unlock (Worker のものか、転送) が失敗した (落とされた、宛先が再起動した)。finalize と abort の失敗は、送り直されるので、入れない | 決めてある例外。数えるだけ |
 | `outcome unknown` | Worker の commit が、答えのないまま失敗した | 決めてある例外。数えるだけ |
 | `txn id reused` | 終わった後に、同じ ID の文が来た (baton の 2 つの続き) | 数えるだけ |
-| `problem 69` | COMMIT が ok で終わり、unlock は送っておらず、残ったロックは、取引が書いていない行のもので、そのシャードへ pull で運ばれた | 既定では伏せて数える。`OPEN=1` では伏せない |
+| `problem 69` (直した後の名前は `carried after commit`) | COMMIT が ok で終わり、unlock は送っておらず、残ったロックは、取引が書いていない行のもので、そのシャードへ pull で運ばれた | 直すまでは、既定では伏せて数えた。いまは伏せない |
 | `relocked after restart` | 取引が書いた行のロックが、運ばれずに現れ、そのシャードは取引の間に再起動している | 伏せない (下の「もう 2 つの形」) |
 | `relocked after move` | 取引が書いた行のロックが、運ばれずに現れ、そのシャードは、取引の intent を pull で受け取っている | 伏せない (下の「もう 2 つの形」) |
 | `leak` | どれでもない | 伏せない |
@@ -2538,8 +2538,8 @@ phase 2 は、COMMIT に答えた後の仕事なので、COMMIT の遅れは変�
 取引が書いた行は、prepare が intent を置いてロックを放し、intent が行ロックの持ち主を保存する。中止の abort は、intent を消して、ロックを与え直す (`KEEP_LOCKS` の形 2)。
 失敗した COMMIT の後、Worker の unlock を受けたシャードは、取引が終わったと覚え (`ended`)、その後の abort は与え直さない。
 この覚えは、そのシャードの、メモリのものである。破れる形が 2 つある。
-- **再起動** (`test/open/ended-transaction-relocked-after-restart.test.ts`)。unlock を受けたシャードが再起動すると、覚えが消え、遅れて届いた abort (か、再駆動が anchor に尋ねて決着させる中止) が、与え直す。移動は要らない。上の判定が、elle-sim の reference-full の seed 32 で見つけた (分け方 `relocked after restart`)。
-- **範囲の移動** (`test/open/moved-intent-relocked-after-end.test.ts`)。unlock の後、遅れた abort より先に、行の範囲が動く。pull は intent を運ぶが、ロックは prepare が放したので、運んだロックの記録はなく、unlock は転送されない。abort は、intent の行き先へ転送され (`forwards`)、行き先は、取引が終わったことを知らないので、与え直す。再起動は要らない。分割がなければ起きないので、規則 4 に反する。上の表の「中止」の行から予想して、再現で確かめた。その後、上の判定が、elle-sim の reference-full の seed 6、10、12 で、同じ形を見つけていたと分かった (分け方 `relocked after move`)。残ったロックは、その後の分割で運ばれ続け、lease の期限まで書き込みを待たせるので、この 3 つの seed は、基点で、時間の上限 (60 秒) を超える。
+- **再起動** (`test/ended-transaction-relocked-after-restart.test.ts`。問題 76)。unlock を受けたシャードが再起動すると、覚えが消え、遅れて届いた abort (か、再駆動が anchor に尋ねて決着させる中止) が、与え直す。移動は要らない。上の判定が、elle-sim の reference-full の seed 32 で見つけた (分け方 `relocked after restart`)。
+- **範囲の移動** (`test/moved-intent-relocked-after-end.test.ts`。問題 75)。unlock の後、遅れた abort より先に、行の範囲が動く。pull は intent を運ぶが、ロックは prepare が放したので、運んだロックの記録はなく、unlock は転送されない。abort は、intent の行き先へ転送され (`forwards`)、行き先は、取引が終わったことを知らないので、与え直す。再起動は要らない。分割がなければ起きないので、規則 4 に反する。上の表の「中止」の行から予想して、再現で確かめた。その後、上の判定が、elle-sim の reference-full の seed 6、10、12 で、同じ形を見つけていたと分かった (分け方 `relocked after move`)。残ったロックは、その後の分割で運ばれ続け、lease の期限まで書き込みを待たせるので、この 3 つの seed は、基点で、時間の上限 (60 秒) を超える。
 
 どちらも、ロックは、prepare のときの lease の期限まで残る。持ち主は、問題 69 と同じ、シャードの「取引の終わり」である。
 M23r の 2 つめの core (`m23rw_core`) が、規則を確かめた。
@@ -2550,6 +2550,115 @@ M23r の 2 つめの core (`m23rw_core`) が、規則を確かめた。
 実装が変えるのは、終わりの入口だけである: unlock の枝で、その取引の intent の `lock` を NULL にし (あったときだけ、保存を待ってから答える)、転送する先に、`forwards` の行き先を足す。
 費用は、unlock ごとに、`__intents` をメモリの索引か主キーの範囲で 1 回引くことである。intent があるのは、失敗した COMMIT の abort が unlock より遅れたときだけで、ふつうの ROLLBACK と、成功した COMMIT (unlock を送らない) には、書き込みも RPC も増えない。
 この 2 つの形を、問題 69 と一緒に直すか、別の番号にするかは、持ち主の判断 10 に書いた。
+
+**実装 (2026-11-24。`packages/cf-d-infinity/src/shard/kernel.ts` の「取引の終わり」)**。
+持ち主の判断 9 は案 B、10 は案 A である。
+取引がシャードで終わる入口は、`endTxn` の 1 つである。
+Worker の unlock (`leaseStep`)、確定の適用 (`finalizeStep`)、1 シャードの確定の成功 (`commitLocalStep`)、転送されてきた終わり (unlock の形で届く) が、どれもここを通る。
+入口は、取引のロックを全部放し (`releaseLocks`)、終わりを覚え (`markEnded`)、ロックを運んだ記録の先への転送の要求を返す (`forwardsOf`)。
+unlock で終わるときは、その前に、取引の intent から行ロックの持ち主を消し (`stripIntentOwners`)、転送の先に、運んだ intent の記録の先を足す (`movedIntentsOf`)。
+RPC の形 (`unlock` の `{ txn, via }`) と、保存の形式は、変えていない (`__intents.lock` を NULL にするだけである)。
+
+| 規則 | 実装 | 設計との違い |
+|---|---|---|
+| `END_FWD` | `endTxn` が、`__carried` の記録 (メモリの写し) から、運んだ先と移動ごとに unlock を 1 つ作る | なし |
+| `EARLY` | `forwardArrived` が覚え、`installCarried` がロックを入れず、`storePieces` が、届いた intent から持ち主を消して入れる | intent の側は、設計では `STRIP` の一部だった。運んだ先が、終わりを受けた後、intent を入れてから再起動した形 (メモリの覚えは消えるが、印は intent の行に残る) のために要る |
+| `ABORT` | `abortStep` は入口を呼ばない | なし |
+| `RETRY` | `finalizeStep` は、動いた intent の決着を配り終えてから、終わりの転送を `wait` で送り、答えの後に `dropRecords` する。失敗すれば finalize が失敗し、anchor の再駆動が送り直す | 転送は、intent の決着の転送の後にした (届かない運んだ先のために、確定の適用を遅らせない) |
+| `STRIP` | `stripIntentOwners`。渡して ack を待っているグループの intent の写しからも消す (応答を失った子が、もう一度 pull する)。書き換えたら、保存を待ってから転送して答える | なし |
+| `INTENT_FWD` | `movedIntentsOf`。いまも渡したままのグループの記録だけ (`forwards` と同じ)、届いた転送の移動より後の記録だけ (unlock の転送と同じ) | 鎖は、モデル (`m23rw_core` は移動 1 回) にないので、再生で確かめた (下) |
+
+モデルの外の手が 3 つある。
+- **終わりより後に届いた prepare**。終わりのときに intent がないので、`STRIP` は何も消さない。終わりを覚えているシャード (メモリの `ended`) は、その prepare の intent に、行ロックの持ち主を書かない (`intentLock`)。前からある、中止の abort が終わった取引に与え直さない守り (`dropAbortedIntent`) と同じ覚えである。スイッチは `regrantAfterEnd`。覚えはメモリのものなので、終わりの後に届いた prepare の後で、そのシャードが再起動すれば、与え直されたロックが lease の期限まで残る。遅れた prepare (anchor の再起動で失敗した COMMIT の、飛んでいた prepare) と再起動の 2 つが重なる形で、決めてある例外に数える。塞ぐには、終わりの覚えを保存するしかない (下の「終わりの覚えの置き場所」)。
+- **1 シャードの確定の転送**。`commitLocalStep` の成功も入口を通り、運んだ記録があれば、転送の答えを待ってから COMMIT に答える。送り直す者がいないので、転送の失敗は見ない (unlock と同じ。届かなかった先のロックは、lease の期限で切れる)。記録があるのは、取引の読んだ範囲に入らないロック (書き込み禁止で断られた文に与えたもの。`heldAtFence`) を、確定したシャードが運んでいたときだけである。
+- **STRIP と INTENT_FWD は、unlock の終わりにだけ掛ける**。確定で終わる取引では、前の試みの intent は、確定した試みの prepare が、行の持ち主のシャードで片付けている (`clearOwnAborted`。Worker は、中止を記録した試みの ID を、次の試みに運ぶ)。確定の適用と 1 シャードの確定は、`__intents` も `__moved_txn` も引かない。
+
+**終わりの覚えの置き場所 (問題 76 の決め方)**。
+問題 76 の原因は、終わりの覚え (`ended`) がメモリにしかないことである。保存する形は 3 つあった。
+
+| 形 | 書く行 | 読む行 | 塞ぐもの |
+|---|---|---|---|
+| 終わった取引ごとに、表の行を書く (`__ended` のような表) | どの終わりにも 1 行 (1 シャードの確定で +1、2PC は参加者ごとに +1、ROLLBACK は unlock を受けたシャードごとに +1)。消すときにも 1 行 | 中止の abort と prepare ごとに 1 回引く | 再起動の形と、終わりより後に届いた prepare。範囲の移動の形は塞がない (覚えは intent と一緒に動かない) |
+| `__intents` に取引の ID の索引を足して、印を書く | intent を置くたびと消すたびに、索引の行が 1 つずつ (2 シャードの確定で、書いた行ごとに +2) | unlock ごとに、索引を 1 回引く | 下と同じ |
+| **印を intent の行に書く (`STRIP`。採った)** | unlock のときに intent が残っている取引でだけ、その intent の数。成功した COMMIT と、ふつうの ROLLBACK では 0 | unlock ごとに、`__intents` の、持ち主のある行を全部 (索引がないので、そのときシャードにある intent の数。確定の適用の `localIntents` と同じ読み方)。`__moved_txn` を主キーの範囲で 1 回 | 再起動の形と、範囲の移動の形 (印は intent と一緒に動く)。終わりより後に届いた prepare は、メモリの覚えで塞ぐ |
+
+モデル (`m23rw_core`) が要るとした規則は、3 つめである。1 つめは、範囲の移動の形を塞がないので、どのみち `STRIP` が要る。
+課金の行は、本物の workerd の SQLite で数えた (`ROWCOST=1 npx vitest run test/rowcost.test.ts test/unique-rowcost.test.ts --project workerd`。基点 `75268ad` と比べた)。
+1 シャードの確定 (`interactive: begin + update, then commit (one shard)`) は 3.00 行、2 シャードの確定 (`interactive: begin + 2 updates on 2 tenants, then commit`) は 12.25 行で、どちらも基点と同じである。書く文の内訳も同じで、読む文の種類も増えていない (増える読みは、unlock の `SELECT tbl, pk, lock FROM __intents` と `SELECT DISTINCT g, dest, epoch FROM __moved_txn` だけで、成功した COMMIT は unlock を送らない)。
+`test/unique-rowcost.test.ts` の固定した数 (`PINNED`) も変わらない。
+RPC は、運んだ記録がなければ増えない: `endTxn` が返す要求は、`carried` (メモリの `Map`) と `__moved_txn` (unlock のときだけ) から作るので、どちらも空なら、要求はない (M23r の `fastPath`)。取引の形ごとの RPC の数は、基点と同じである (シミュレータで数えた。SQL の BEGIN の 1 シャードの確定は 2、2 シャードの確定は 5、`BEGIN IMMEDIATE` で読んで別のシャードに書く確定は 5、`Db.begin()` の 2 シャードの確定は 5、2 シャードの ROLLBACK は 4、確かめの競合で断られた 2 シャードの COMMIT は 10。数えた試験は、入れていない)。
+変わるのは、失敗した COMMIT の後の unlock が、中止の abort より先に届いたときである: unlock は、残っている intent の数だけ `__intents` の行を書き換え (課金の行が、その数だけ増える)、保存を待ってから答える。分割のない悲観の取引の乱択 (history の「pessimistic transactions」の seed 1 から 20) では、この待ちのために、20 の seed の全部で RPC の列 (指紋) が基点と変わる。`STRIP` を外すと (`FAULT=endKeepsIntentOwner`)、20 の全部で基点と同じ指紋に戻るので、分割のない実行で変わるのは、これだけである。
+その 20 の実行で数えると (シミュレータの SQL を数えた。試験は入れていない)、Worker の unlock は 760、unlock が読んだ `__intents` の行は合わせて 154 (unlock 1 つに 0.2 行)、書き換えた行は 53 (unlock 1 つに 0.07 行) だった。競合の多い乱択でこの数なので、失敗した COMMIT のたびに書くわけではない。
+`__moved_txn` の引き方は、主キーの索引を 2 回引く形である (`EXPLAIN QUERY PLAN` は `MULTI-INDEX OR` で、どちらの枝も `SEARCH ... USING INDEX sqlite_autoindex___moved_txn_1`)。表を全部読まない。`__moved_txn` の行は、いまは消されない (前からである) が、読む行は、その取引の ID の行だけである。
+
+**スイッチと再生と乱択** (どの赤も、決まった順の再生と、生成器 18 の seed 1 から 40 の両方で落ちる)。
+
+| スイッチ | 戻す形 | M23r | 再生 | 生成器 18 の形 (seed 1 から 40 で落ちる数 / その形の seed の数) |
+|---|---|---|---|---|
+| `finalizeEndNotForwarded` | 確定の適用と 1 シャードの確定が、終わりを転送しない (2026-11-24 までの形) | `m23r_red_today` | `test/carried-lock-outlives-commit.test.ts`、`test/lock-end-replays.test.ts` (1 シャードの確定。入口の守りだけ)、`test/lock-leaks.test.ts` | commit、commitEarly、commitRestart、commitDrop (20 / 20) |
+| `noEarlyUnlock` (前からある) | 先に届いた終わりを覚えない | `m23r_red_no_early` | `test/carried-lock-outlives-commit.test.ts` (ロック)、`test/moved-intent-relocked-after-end.test.ts` (intent。運んだ先の再起動の後) | commitEarly (5 / 5) |
+| `carriedInMemory` (前からある) | 運んだ記録を保存しない | `m23r_red_memory_record` | `test/carried-lock-outlives-commit.test.ts` | commitRestart (5 / 5) |
+| `finalizeForwardUnchecked` | finalize の転送の失敗を見ず、記録を先に消す (案 A) | `m23r_red_best_effort` | `test/carried-lock-outlives-commit.test.ts`、`test/lock-leaks.test.ts` | commitDrop (5 / 5) |
+| `abortEndsTxn` | 中止を、終わりの入口に通す | `m23r_red_abort_ends` | `test/lock-end-replays.test.ts` | retry (5 / 5) |
+| `endKeepsIntentOwner` | unlock が、intent から行ロックの持ち主を消さない (2026-11-24 までの形) | `m23rw_red_fwd_only`、`m23rw_red_restart` (`m23rw_red_today` は、このスイッチと次のスイッチを両方入れた形で、再生は `test/moved-intent-relocked-after-end.test.ts` の「together」) | `test/moved-intent-relocked-after-end.test.ts`、`test/ended-transaction-relocked-after-restart.test.ts`、`test/lock-leaks.test.ts` | conflictMove、conflictRestart (10 / 10) |
+| `endNotForwardedToIntents` | unlock を、運んだ intent の記録の先へ転送しない | `m23rw_red_strip_only` | `test/moved-intent-relocked-after-end.test.ts` (移動 1 回と、鎖) | conflictAbort (5 / 5) |
+| `regrantAfterEnd` (前からある) | メモリの終わりの覚えを見ない | モデルの外 | `test/lock-end-replays.test.ts` (終わりより後に届いた prepare)。`test/commit-at-fence.test.ts` の場面は、`endKeepsIntentOwner` と一緒に入れたときだけ落ちる (守りが 2 つある) | なし |
+
+生成器 18 (`test/lock-end.ts`、`test/lock-end.test.ts`) は、取引の終わり (確定の適用、中止の abort、unlock) と、範囲の移動 (pull の応答、渡した側の再起動、転送の失敗) の順を、8 つの形で決め、網の遅れ、時計のずれ、行、手の間の待ち、2 回目の移動 (鎖) を seed から振る。
+見るのは、終わった取引の行ロックの判定 (`test/lock-leaks.ts`)、終わった後の別の接続の書き込みが待たないこと、COMMIT の答えである。
+elle-sim と history が当たるのは、reference-full の重い実行の少しの seed で、生成器 8 には、prepare と確定の適用の間の移動も、失敗した COMMIT の後の移動もないので、足した。
+終わりの転送が回らないことは、問題 79 の置き場所 (2 つの範囲の移動の記録が輪になる) の再生で見た (`test/lock-end-replays.test.ts` の「does not go round」。unlock の転送は、移動の数と同じ 3 つで止まる。同じ置き場所で、abort の転送は、上限まで回り続ける)。
+`abortEndsTxn` は、終わった取引のロックを残す欠陥ではない (開いている取引がロックを失う) ので、判定では見えず、生成器 18 の retry の形が、COMMIT の答えと、別の接続の書き込みが COMMIT を待つことで見る。
+
+**判定の変更** (`test/lock-leaks.ts`)。
+伏せる形は、なくなった (`KNOWN_OPEN` は空)。直した 3 つの形の名前 (`carried after commit`、`relocked after move`、`relocked after restart`) は、欠陥のスイッチを入れた実行が、どの形に当たったかを言うために残した。
+`lost end message` (届かなかった unlock) の例外は、狭めた。2PC で確定して、Worker が unlock を送っていない取引の終わりは、finalize が運び、その転送の失敗は finalize ごと送り直されるので、例外にしない。狭めないと、`finalizeForwardUnchecked` を入れた実行の残ったロックが、例外に数えられて、見えない。
+
+**問い (a): 判定の `outcome unknown` (elle-sim の seed 24、history の seed 13、14、27) は何だったか**。
+4 つめの形ではなく、問題 75 と 76 (取引が書いた行の形) が、例外の名前の下に隠れていた。記録 (`LEAK_TRACE=1`) を読んで形を当て、スイッチで規則を外して確かめた。
+- history の seed 13、14、27 (reference-scans): `FAULT=endKeepsIntentOwner` (`STRIP` を外す) で、3 つとも、直す前と同じ指紋の実行に戻り、同じ当たり (`outcome unknown` が 1 つずつ。seed 14 は `relocked after restart` も 1 つ) が戻る。記録では、seed 14 は、unlock の後に intent が s0 から s6 へ運ばれ、s6 が決着を尋ねて与え直している (問題 75 の、再現と同じ順)。seed 13 と 27 は、anchor (s0) が再起動をはさんで、自分の行の intent の決着で与え直している (問題 76 の形。記録が短く、再起動と unlock の順までは読み切れていない)。
+- elle-sim の seed 24 (reference-full): 記録では、COMMIT が答えのないまま失敗し、同じ時刻に、pull の応答が、取引の intent を s3 から s38 へ運んでいる。unlock は s38 へ届かず、s38 が、intent の決着を anchor に尋ねて (中止)、与え直した。`STRIP` と `INTENT_FWD` を両方外すと (`FAULT=endKeepsIntentOwner+endNotForwardedToIntents`)、直す前と同じ指紋の実行と、同じ 3 つの当たりが戻る (確定の適用の転送 `finalizeEndNotForwarded` は、外しても外さなくても同じなので、問題 69 ではない)。どちらか片方だけを外した実行は、途中で別の実行になり (RPC の数が変わる)、当たりは出ない。だから、2 つの規則のどちらが、この実行の当たりを消したかは、言えない。
+
+直した後、この 4 つの実行の `outcome unknown` は 0 になった (下の表)。例外の分け方は残してある (COMMIT の結果が分からないまま unlock を送った取引が、実は確定していて、phase 2 が後から来る形のため)。
+
+**問い (b): 1 シャードの確定は、運んだロックを残すか**。
+直す前は、残した (`commitLocalStep` は、自分の写しを放すだけだった)。いまは、入口を通るので、残さない (`test/lock-end-replays.test.ts` の「a single-shard COMMIT is an end too」。スイッチ `finalizeEndNotForwarded` で戻る)。
+ただし、この道に Worker が来るのは、取引の読んだ範囲に入らないロックを、確定するシャードが運んでいたときだけである。そういうロックは、書き込み禁止で断られた文に与えたもの (`heldAtFence`。`kernel.ts` の「ロックを持つ取引の文が、書き込み禁止に当たった」) で、その文が、やり直しても通らずに失敗したときにだけ、範囲の記録のないまま残る (Worker は、通った文の範囲を記録する)。再生は、Meta に届かない取り消し (4 回) で文を失敗させ、1 シャードの確定を、手で送っている。
+調べる途中で、**4 つめの形**を見つけた。直していない (規則 1)。
+- **書き込み禁止で与えたロックが、参加者でないシャードに残る** (`test/open/held-lock-outside-commit.test.ts`。番号はまだない)。上の、失敗した文に与えたロックを持つシャードが、確定の参加者でないと (取引が、そのシャードで、ほかに何も読み書きしていない)、成功した COMMIT は、そのシャードへ何も送らない (`db.ts` の `Db.control` の commit は、失敗したときだけ `unlockAll` を呼ぶ。参加者は `Txn.commitParts` の、書いた行の持ち主と、読んだ範囲を持つシャード)。ロックは lease の期限まで残る。範囲の移動は要らない。シャードには終わりが 1 つも届かないので、`endTxn` では直らない。持ち主は、Worker の「取引の終わり」である。
+  - 案 A: 成功した COMMIT の後、確定の参加者でなかった `lockShards` へ unlock を送る。ふつうの取引では、`lockShards` は参加者に含まれるので、RPC は増えない。
+  - 案 B: 文が、書き込み禁止の断りで失敗して終わるとき、その文が与えられたロックを放す unlock を、断ったシャードへ送る。
+  - 推奨は案 A である (終わりを 1 か所で扱える。案 B は、与えられたロックだけを放す要求が要る)。
+  - 起きるには、DDL の取り消しが Meta に届かないこと (か、4 回続けて書き込み禁止に当たること) が要る。乱択の検査は、当たっていない。
+
+**問い (c): 奪われた取引と、DDL の取り消しは、終わりか**。
+どちらも、終わりではない。
+- 奪う (`kernel.ts` の `wound`)。待ち手のいるシャードの、その行のロック 1 つを消すだけである。奪われた取引は、COMMIT の確かめで気付き、失敗した COMMIT の後に、Worker が unlock を送る (`db.ts` の `Db.control`)。終わりは、その unlock である。
+- DDL の取り消し (`db.ts` の `woundAtCommit` と、文の `isTableLocked` の枝)。Meta に、表定義の遷移を取り消させるだけで、シャードのロックは変えない。取り消させた COMMIT の試みは、中止されて (やり直せる中止)、次の番号でやり直す。中止は `abortStep` を通り、終わりの入口を通らない (`ABORT`)。DDL の適用が、intent の決着を anchor に尋ねて中止させるとき (`settleAll`) も、同じ `abortStep` である。
+
+**確かめた数** (判定を付けた実行。elle-sim は `bd4c594`、history は `91ffd2c` の `src/`。2 つの違いは、運んだ記録のない unlock が、空の DELETE を出さなくなったことだけである)。
+
+| 検査 | 実行形 | seed | 終わった取引 (うち、ロックを運ばれたもの) | 伏せない当たり | 例外 |
+|---|---|---|---|---|---|
+| elle-sim | sim | 1 から 100 | 10,066 (48) | 0 | 0 |
+| elle-sim | reference-scans | 1 から 100 | 12,709 (95) | 0 | 0 |
+| elle-sim | reference-full | 1 から 100 | 17,414 (193) | 0 | 0 |
+| history の 5 つの組 (500 実行) | sim | 1 から 100 | 76,814 (78) | 0 | 0 |
+| history の 5 つの組 (500 実行) | reference-scans | 1 から 100 | 77,530 (133) | 0 | 0 |
+| history の 5 つの組 (500 実行) | reference-full | 1 から 100 | 43,638 (163) | 0 | 0 |
+| 生成器 18 | sim | 1 から 40 | 40 実行 (鎖は 10) | 0 | 0 |
+
+直す前の同じ表 (この節の初めのほう。seed 1 から 40) で伏せていた当たり (`problem 69` 25、`relocked after restart` 10、`relocked after move` 10) と、例外の `outcome unknown` 6 は、どれも 0 になった。`lost end message` と `txn id reused` は、前と同じく、出ていない。
+history は、`-t "stays serializable"` で、判定を付けた 5 つの組と、時計のずれの組を流した。
+
+elle-sim の reference-full の実時間。直す前に 31 秒から 118 秒だった seed 1、6、10、12、20、24、36 は、`91ffd2c` で 1 つずつ流して、14.2、17.6、7.3、11.5、8.0、7.6、5.2 秒である。seed 1 から 100 を 1 つのプロセスで順に流したとき (`bd4c594`。ほかの検査と同時) の最大は、seed 22 の 18.4 秒で、30 秒を超える seed はない。
+
+**確かめていないこと、残ること**。
+- 取引が書いた行の core (`m23rw_core`) は、移動が 1 回である。鎖は再生 (`test/moved-intent-relocked-after-end.test.ts` の「chain of two moves」) と生成器 18 の鎖の実行で見たが、モデルにはない。戻り (範囲が前の持ち主へ戻る) の、intent の側の再生はない (`movedIntentsOf` は、`forwards` と同じく、いまも渡したままのグループの記録だけを使うので、戻ったグループへは転送せず、intent は自分のところで扱う)。
+- 終わりより後に届いた prepare の後の再起動 (上の「モデルの外の手」の 1 つめ)。
+- anchor の自分の finalize が、終わりの転送の失敗で失敗すると、phase 2 は、ほかの参加者へ finalize を送る前に止まり、再駆動を待つ (`phase2Step` は、自分の適用を先に待つ。動いた intent の転送の失敗と同じ形で、前からある)。運んだ先が答えない間、ほかの参加者の intent は、読み手の照会で決着する。
+- 4 つめの形 (上の (b))。
+- **問題 79 (転送された finalize と abort が、取引の転送の記録を全部たどって回る) は、直していない**。`finalizeStep` と `abortStep` の、動いた intent の決着の転送 (`forwards(req.txn)`) は、変えていない。終わりの入口が足す転送は、それとは別の unlock で、届いた転送の移動より後の移動の記録にだけ進む (移動の epoch は、段ごとに大きくなる) ので、回らない。ただし、問題 79 の形 (2 つの範囲の転送が輪になる) では、finalize が intent の決着の転送を終えないので、その後に送る終わりの転送も送られず、運んだロックは lease の期限まで残る。問題 79 を直せば、順番は変えなくてよい。問題 79 の再現 (`test/open/forwarded-phase2-cycles.test.ts`、`8b72b45`) と、問題 78 の再現 (`test/open/settle-on-handed-intent.test.ts`、`b2a3f66`) は、この変更の上でも、前と同じに落ちる (79 は 2 つ、78 は 11。controls は通る)。`overlapping` と `settleStep` は変えていない。`STRIP` は、渡したグループの intent の写しの `lock` の欄だけを書き換え、どの intent を返すか (`localIntents`、`overlapping`) は変えない。
 
 ## 持ち主の判断が要ること
 
@@ -2587,11 +2696,11 @@ ORM (Drizzle など) の対話的な取引は `SQLITE_BUSY` を自分では再�
    - 案 A：メモリにだけ持つ。親が再起動した後は、延長が届かず、運んだロックは、取引が TTL のうちに文を出し続けていても、lease の期限で切れる (M25 の `stmtKeeps` が破れる)。unlock も届かず、終わった取引のロックが、lease の期限 (最後の文から 7.5 秒以内) まで残る (`m23e_red_memory_record`)。直列化可能性は破れず、動かない置き場所より早くロックを失うこともない (`m23eWeak`。動かない置き場所では、同じ再起動が、ロックをその場で消す)。M25 の約束には、「ロックを運んだ親の再起動」を、ロックを失わせる故障として足すことになる。
    - 案 B：保存する (2 回目の実装の `__carried`)。親が再起動した後も、延長と unlock は届き、M25 の性質は、再起動のある走りでもそのまま成り立つ (`m23e_green` の `m23eSafe`)。表が 1 つ増え、pull と同じ書き込みで書き、起動のときに読み戻し、期限の過ぎた行を消す。
    - 推奨は案 B である。案 A では、親が再起動した後、終わった取引のロックのために、別の接続の書き込みが、範囲の動いた置き場所でだけ待たされる。置き場所の差分の検査 (待たされたかどうかを置き場所の間で比べる) は、親を再起動する実行を足すと、これを違いとして報告する。案 B は、M25 の約束を変えずに済み、費用は小さな表 1 つである。表を増やしたくなければ、案 A を採り、M25 の約束に上の故障を足す。
-9. **finalize から、運んだロックへの終わりの転送を、失敗まで見るか** (2026-11-24、M23r。未解決の問題 69)。
+9. **finalize から、運んだロックへの終わりの転送を、失敗まで見るか** (2026-11-24、M23r。問題 69。持ち主は案 B に決め、同じ日に入れた)。
    - 案 A：unlock の転送と同じにする (答えは待つが、失敗は見ない。記録は、送る前に消す)。転送が失われると、確定した取引のロックが、運んだ先に、lease の期限まで残る (`m23r_red_best_effort`)。
    - 案 B：intent の転送と同じにする (失敗すれば finalize を失敗させ、anchor が送り直す。記録は、答えの後に消す)。確定した取引のロックは、転送が失われても残らない (`m23r_green_retry`)。運んだ先が答えない間、その取引の phase 2 は終わらず、再駆動が送り直し続ける (intent の転送と同じ)。
    - 推奨は案 B である。anchor は、もともと finalize を届くまで送り直すので、足す仕組みはない。COMMIT は unlock を送らないので、案 A では、失われた転送を埋めるものが lease の期限しかない。
-10. **終わった取引に、遅れた abort がロックを与え直す 2 つの形 (再起動、範囲の移動) を、どうするか** (2026-11-24。`test/open/ended-transaction-relocked-after-restart.test.ts`、`test/open/moved-intent-relocked-after-end.test.ts`、M23r の `m23rw_core`)。
+10. **終わった取引に、遅れた abort がロックを与え直す 2 つの形 (再起動、範囲の移動) を、どうするか** (2026-11-24。問題 76 と 75。`test/ended-transaction-relocked-after-restart.test.ts`、`test/moved-intent-relocked-after-end.test.ts`、M23r の `m23rw_core`。持ち主は案 A に決め、同じ日に入れた)。
    - 案 A：問題 69 と一緒に直す。終わりの入口に、規則 5 (`STRIP`) と 6 (`INTENT_FWD`) を入れる。入口を作る変更は 1 つで、持ち主も不変条件も同じである。保存の形式は変わらない (`__intents.lock` を NULL にするだけ)。
    - 案 B：範囲の移動の形だけを直し (規則 4 に反するのは、こちらだけである)、再起動の形は、例外と決める (再起動は故障で、ロックは lease の期限で切れる。判定の `relocked after restart` を、数えるだけの分け方に移す)。ただし、範囲の移動の形を塞ぐ `STRIP` は、再起動の形も塞ぐので、分けても、直す量は減らない。
    - 案 C：どちらも、別の番号の未解決の問題にして、問題 69 (読んだだけの行) だけを先に直す。終わりの入口を、後でもう一度変えることになる (規則 1 の「同じ場所の 2 つめの修正」に当たる)。
