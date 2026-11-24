@@ -37,7 +37,7 @@ npx wrangler deploy
 ```
 
 トークンが未設定の経路は全要求を拒否する。
-`DINF_BATON_SECRET` を設定すると Hrana の baton の署名鍵になる。未設定なら `DINF_API_TOKEN` から導く。
+`DINF_BATON_SECRET` を設定すると Hrana の baton の署名鍵になる。未設定なら、Meta が乱数で作って保存した鍵を使う (データ用のトークンからは導かない)。
 
 | パス | トークン | 本文 | 内容 |
 |---|---|---|---|
@@ -192,8 +192,10 @@ Cloudflare は、デプロイ後も active な DO で旧コードを最大 300 �
 | `src/shard/step.ts` | 核と殻の間の型 (Effect、Step、Fork) |
 | `src/shard/rows.ts` | 行イメージ (表定義の列の順のタプル) の読み書き、行の適用と set-based undo、変更の捕捉 (共有の `__cap` に書く trigger) |
 | `src/client/db.ts` | Worker 側の入口。OCC の取引、経路決定、scatter |
+| `src/entry.ts` | 入口の不変条件、上限 (`ENTRY_LIMITS`)、断り (`BadRequest`)、形を読む部品 |
+| `src/decode/hrana.ts`、`http.ts`、`js.ts`、`bookmark.ts` | 入口の解読。外から来たものを、プロトコルごとに 1 度だけ、型のある値か断りにする (pipeline と WebSocket と baton、HTTP の JSON と `/admin`、Service Binding と D1 互換 API の JS の値) |
 | `src/client/d1.ts` | D1 互換 API |
-| `src/client/hrana.ts` | Hrana over HTTP と WebSocket、baton の署名 |
+| `src/client/hrana.ts` | 解いた Hrana の要求の実行 (HTTP と WebSocket)、WebSocket の接続の終わり、baton の署名 |
 | `src/sql/plan.ts` | 文の実行場所の決定、条件の押し下げ |
 | `src/sql/ddl.ts` | DDL の解釈、index の配置 |
 | `src/sql/scratch.ts` | Worker の中の SQLite (sql.js) |
@@ -227,6 +229,8 @@ Cloudflare は、デプロイ後も active な DO で旧コードを最大 300 �
 | `test/parser.test.ts` | パーサ。受け付けるかどうかを本物の SQLite の構文の判定と比べる。計画の組み立てが読む木の形の見本、文面への出し直し |
 | `test/contextual-words.test.ts` | 場所で読み方の変わる語 (結合の語、関数の引数の `ALL`、空の `IN ()`、CR)。結果と列名を本物の SQLite と比べる。基準経路だけの実行でも流す |
 | `test/parser-oracle.test.ts` | 入れ替える前のパーサ (`sql-parser-cst`、GPL) との突き合わせ。依存には入れていないので、`npm install --no-save sql-parser-cst@0.33.1` で入れたときだけ動く。`PARSER_CORPUS=<dir>` で試験の全部が解析した文を書き出し、`PARSER_ORACLE_CORPUS=<dir>` で読む |
+| `test/entry-fuzz.test.ts` | 入口の乱択の検査。本番の入口 (`worker.ts`、`entrypoint.ts`) をシミュレータの上で動かし、壊れたメッセージを混ぜる。生成器と判定は `test/entry-fuzz.ts`、舞台は `test/entry-world.ts`。入口の規則を 1 つずつ外すと見つかることも確かめる |
+| `test/hrana-security.test.ts`、`test/workerd-entry-security.test.ts` | 入口の決まった場面 (シミュレータと、本物の workerd) |
 | `test/prod.test.ts` | 本番の Worker への確認。`PROD_URL` があるときだけ動く |
 | `test/counterexamples.test.ts` | 設計レビューと形式モデルの反例。欠陥スイッチを入れると壊れ、外すと直ることを確かめる |
 | `test/history.test.ts` | ランダムな並行実行が commit 時刻順の直列実行と一致すること (時計のずれ、遅延、再起動あり)。チェッカが欠陥を検出できることも確かめる |

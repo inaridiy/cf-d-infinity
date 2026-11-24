@@ -300,14 +300,14 @@ Worker の SQLite で計算した値を引数に戻す場所 (`insertSelect`、V
 
 ### Hrana
 
-`fromH` (`src/client/hrana.ts:56`) の `integer` は `BigInt(v.value)` にし、64 ビットに収まらない値だけを断る。
+`hranaValue` (`src/decode/hrana.ts`) の `integer` は `BigInt(v.value)` にし、64 ビットに収まらない値だけを断る。
 `toH` (`:75`) は、`bigint` を `integer`、`number` を `float` で返す。
 整数の値の REAL は `float` で返るようになり、sqld と同じになる。
 無限大を運べないのは今と同じである。
 
 ### D1 互換の API、Service Binding、HTTP の JSON
 
-入る向きは、`toValue` (`src/client/d1.ts:24`、`src/entrypoint.ts:8`) の 1 か所で決める。
+入る向きは、`toValue` (`src/decode/js.ts`) の 1 か所で決める。
 `toValue` は型と 64 ビットの範囲を閉じ、値でない引数を、文を実行する前に断る (2026-11-16 の追記。この節の末尾)。
 `number` は、`Number.isSafeInteger` なら INTEGER、そうでなければ REAL とする。
 2^60 のような安全な範囲の外の整数の値は REAL になる。
@@ -316,7 +316,7 @@ D∞ が丸めるのではなく、渡された double をそのまま入れる 
 断るなら、2^53 以上 2^63 未満の整数の値だけになるが、その範囲の REAL (1e17 など) を渡す文も断ることになる。
 2^53 以上の INTEGER を正確に渡すには、`bigint` を渡すか、Hrana を使う。
 
-HTTP の本文は JSON で、`JSON.parse` は数を JS の数に丸める。数の literal の型は、reviver が受け取る元の文面 (`context.source`) で決める (`src/entry.ts` の `numberLiterals` と `jsonParams`)。
+HTTP の本文は JSON で、`JSON.parse` は数を JS の数に丸める。数の literal の型は、reviver が受け取る元の文面 (`context.source`) で決める (`src/decode/http.ts` の `numberLiterals` と `jsonParams`)。
 数字だけで書いた literal は INTEGER である。安全な整数の外にあって 64 ビットに収まるものは、文面から `bigint` にする (段 4)。
 小数点か指数のある literal は REAL である。値が安全な整数のもの (`5.0`、`1e5`) は、reviver が印を付け、`toValue` の D1 の規則で INTEGER にならないようにする (2026-11-16 の追記)。
 64 ビットに収まらない数字だけの literal は、SQLite がその literal を読むのと同じく REAL である。
@@ -348,8 +348,8 @@ object `[{"a": 1}]` は、キー文字列を作る `lowerHex` の中で TypeErro
 
 | 入口 | 規則 |
 |---|---|
-| HTTP の `/sql` と `/batch` (`src/entry.ts` の `numberLiterals` と `jsonParams`) | 数の literal は文面で決める。数字だけなら INTEGER (64 ビットに収まれば正確に読む。収まらなければ、SQLite の literal と同じく REAL)。小数点か指数があれば REAL。`true` と `false` は INTEGER の 1 と 0。JSON の配列と object は断る (JSON には BLOB を書く形がない)。`params` が配列でなければ 400 で断る。元の文面を読めない実行環境では、D1 互換の API と同じ規則で読む |
-| D1 互換の API と Service Binding (`src/client/d1.ts` の `toValue`、`src/entrypoint.ts`) | 変えていない数の規則 (安全な整数は INTEGER、ほかは REAL。`5.0` と `5` は JS の数として同じなので、どちらも INTEGER)。`bigint` は INTEGER で、64 ビットの外は断る。`Uint8Array`、`ArrayBuffer`、型つき配列と `DataView` は、そのバイトの BLOB。配列、object、symbol、関数は断る。D1 互換の API は、D1 と同じく `bind` が同期で断る |
+| HTTP の `/sql` と `/batch` (`src/decode/http.ts` の `numberLiterals` と `jsonParams`) | 数の literal は文面で決める。数字だけなら INTEGER (64 ビットに収まれば正確に読む。収まらなければ、SQLite の literal と同じく REAL)。小数点か指数があれば REAL。`true` と `false` は INTEGER の 1 と 0。JSON の配列と object は断る (JSON には BLOB を書く形がない)。`params` が配列でなければ 400 で断る。元の文面を読めない実行環境では、D1 互換の API と同じ規則で読む |
+| D1 互換の API と Service Binding (`src/decode/js.ts` の `toValue`) | 変えていない数の規則 (安全な整数は INTEGER、ほかは REAL。`5.0` と `5` は JS の数として同じなので、どちらも INTEGER)。`bigint` は INTEGER で、64 ビットの外は断る。`Uint8Array`、`ArrayBuffer`、型つき配列と `DataView` は、そのバイトの BLOB。配列、object、symbol、関数は断る。D1 互換の API は、D1 と同じく `bind` が同期で断る |
 
 D1 との違いを、Miniflare 4.20260730.0 のローカルの D1 で確かめた (2026-11-16)。
 `Uint8Array` と `ArrayBuffer` のバイトの BLOB、値でない引数を `bind` が同期で断ること (`D1_TYPE_ERROR`) は同じである。

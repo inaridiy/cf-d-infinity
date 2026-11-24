@@ -36,6 +36,17 @@ This is the English summary of how D∞ (`cf-d-infinity`) works. The full design
   A single Durable Object handles roughly a thousand requests per second, so any object that every transaction had
   to visit would cap the whole system.
 
+**The entry.** Everything that arrives from outside (an HTTP body, a Hrana pipeline, a WebSocket message, a baton, a
+Service Binding call, a D1-style call) is decoded exactly once, where it enters, into a typed value or a typed refusal.
+Nothing behind the entry sees a shape that has not been checked. A malformed message never ends a connection silently,
+never wedges it, never leaves a stream, a row lock or an RPC session behind, and is never dropped without an answer: a
+refusal answers the smallest unit that can be answered (a request, a step of a batch, a body), and only a WebSocket
+message that carries no usable `request_id` closes its socket, with a close code and after the requests before it are
+answered. One pure, synchronous decoder per protocol owns this (`src/decode/hrana.ts`, `src/decode/http.ts`,
+`src/decode/js.ts`), on top of `src/entry.ts`, which also holds every request limit; the end of a WebSocket, whatever
+causes it, is one function in `src/client/hrana.ts`. The check is a generator that drives the real entry points with
+and without malformed messages (`test/entry-fuzz.ts`), and that finds each rule when it is taken out.
+
 ## Placing rows
 
 There are 65,536 hash slots. A row's slot is `hash(shard key)`, and the range table in `DinfMeta` maps slot ranges to
