@@ -2194,7 +2194,7 @@ Worker が捨てる形は、捨てた要求の遅れた答えを使わないこ�
 67 は、index を作っている最中の DDL を、行ロックを全部失った取引が取り消させると、DDL が 5 秒の待ちの後にそれを知り、SQLITE_BUSY で失敗する欠陥である (`test/open/build-withdrawn-past-its-wait.test.ts`)。モデルは M24e (`specs/m24e_build_wound.qnt`) である。
 M23q は M23p の `m23p_id_core` の写しで、足した条件を外すと、M23p と同じ状態数になる (`m23q_calib_*` の 81、2,530、1,582、292)。M24e は M24d の `m24d_core` の写しで、作成の長さを 0 にすると、`m24d_green` と同じ 132,560 状態になる (`m24e_calib`)。
 インスタンスの中身と状態数は [specs/README.md](../specs/README.md) の M23q と M24e の節にある。
-スイッチの名前に付けた (新) は、どの木にもまだない仮の名前である。この節のどの規則も、まだコードにない。
+スイッチの名前に付けた (新) は、この節を書いた時の仮の名前である。66 の規則は、2026-11-24 に入った (下の「66 の実装 (2026-11-24)」。スイッチは、同じ名前で作った)。67 の規則は、まだコードにない。
 
 #### 66. 確定の再送と、2PC の ID の形
 
@@ -2227,6 +2227,7 @@ SQLITE_BUSY は、M23p の `noWrongBusy` (ほかの実行が走っている間�
 - home の記録は、決着から `TXN_RETAIN_MS` (60 分) 残り、COMMIT は T から 30 分を過ぎると断られる (M10)。送り直しは、いつも記録を見つける。
 - 案 B の結果 (比べるために残した)。ID は「取引の ID # 続きの指紋 # 実行ごとの印と回数」で、参加者が `OWNC` で続きの別の試みを見分ける。確定の向きは緑である (`m23q_parts`、`m23q_parts_seq`)。M23p の「決まるまで待つ」は、2 つの実行の試みが、移動の終わった後に、互いの参加者で待ち合って終わらない (`m23q_parts_red_wait`。`waitEnds` の lasso は、P と R で互いの intent を待つ 2 つの prepare である)。試みの古さの順の wait-die (古い試みは待ち、新しい試みは断って、古い試みの決着を待ってからやり直す) で終わる (`m23q_parts` の `waitEnds`)。見分けを取引の ID だけで行うと、中身の違う続きが、別の続きの版を自分のものとして確定と答える (`m23q_parts_red_sib_txn`。`noLostAck`)。M23p の提案を、続きの指紋と回数の ID にした形 (`m23q_parts_count`) も、確定の向きは緑で、範囲表の違う送り直しは失敗の向きを破る (`m23q_parts_count_cont2_seq`)。
 - 1 シャードの確定 (`commitLocal`。2PC の ID を使わず、取引の ID のまま) は、モデルにない。案 A は、その参加者が home のときだけ覆う。参加者が home でなければ、home を anchor にした 2PC で確定するか、いまの穴 (送り直しが、確定した版と競合する。中身の違う 2 つの続きが、取引の ID で混ざる) を残すかを決める。
+  - 2026-11-24 に、持ち主が「穴を残さない」と決め、モデルに足した (M23q の `SINGLE`、`LOCAL`。下の「66 の実装」)。参加者が home でなければ、home を anchor にした 2PC で確定する。
 - 続きの参加者が全部、5 秒より長く受け取り中のときの送り直しの SQLITE_BUSY (上の 1 の注) は、案 A では起きない。home の記録が答えるからである。M23q の P は動かないので、この形は確かめていない。
 
 #### 67. index の作成の最中の取り消しと、待ちの期限
@@ -2271,6 +2272,97 @@ M24e は、M24d に、index の作成と、進める側の知らない取り消�
 1. **案 A (取引に 1 つの home) を入れるか**。推奨は入れることである。送り直しは、元の COMMIT と同じ答え (確定、失敗、移動の後のやり直し) を home の記録から得て、M17 の約束の 2 つの向きが、範囲表に依らずに成り立つ。参加者は変えない。費用は、baton に home を足すこと (`TxnDump` の形式の版を上げる)、home が参加者でないときの往復 1 回、記録をたどる問いの往復 (試みの数まで)、1 シャードの確定を home の外で続けるかの判断 (上の注) である。案 B は、失敗の向きのために、行ごとの印と、それを運ぶ仕組みが要る。
 2. **並んで走る COMMIT の約束を、どちらの形で書くか**。推奨は、結果で見る形 (後に送った COMMIT の答えについての `busyStands`) である。SQLite でも、COMMIT の SQLITE_BUSY は「まだ確定していない」で、取引は開いたままであり、後の COMMIT が確定するのは、その意味に合う。約束には「応答を待たずに同じ baton の COMMIT を重ねて送ると、先の COMMIT が SQLITE_BUSY を答え、後の COMMIT が確定することがある。後に送った COMMIT の答えは、取引が確定したかどうかと合う。2 つをほとんど同時に送ったときは、後の答えも SQLITE_BUSY になり得る。どの答えも、確定の後に SQLITE_BUSY とは言わない」と書く。M23p の形 (`noWrongBusy`) を約束にするなら、試みの間にいる実行を home が覚え、先の実行がそれを待つ仕組みが要る (モデルなし)。
 3. **67 の 3 つの規則を入れるか**。推奨は入れることである。M24 の `KEEP_BUDGET` の約束 (作成は待ちの期限で止めない) を、やり直すかの判断まで通す。費用は、Meta の abort が `waitUntil` を比べること、進める側が時刻を見ずに引き継ぐこと、シャードが期限で待ちを終えたことを覚えることである。
+
+#### 66 の実装 (2026-11-24)
+
+持ち主は、案 A を入れると決め、1 シャードの確定にも穴を残さないと決めた (参加者が home でなければ、home を anchor にした 2PC。home が参加者のときの 1 シャードの確定は、往復も課金の行も増やさない)。
+順は、生成器 17 を広げる (`20fe1b7`)、モデルに 1 シャードの確定と参加者でない home を足す (`9df953d`、`559bc8f`)、規則を入れる (`6af1cd2`)、である。
+
+生成器 17 を先に広げた。行ロックを取る取引を避ける理由にしていた「不変条件 F の断り」は、M23o (`c63ac66`) が消していた (いまは、欠陥のスイッチ `refuseMovedLockedRead` だけが断る)。
+開き方に `BEGIN` と `BEGIN IMMEDIATE` を、置き場所に 1 シャードの確定 (x2 だけを書く) を、移動に「丸ごと出て戻る」を足した。
+1 シャードの確定の送り直しは、範囲の移動がなくても断られた (`commitLocal` は記録を持たず、送り直しは、自分が確定した版と競合する)。上の注の「いまの穴」で、3 つ目の症状として数えた。
+2 つの参加者が 1 つになる移動は作れない (Meta は、ほかの範囲を持つシャードへの移動を断る。`src/meta.ts` の `child-owns`)。
+autocommit の文は対象にしない。baton がなく、実行のたびに新しい取引の ID を作るので、同じ COMMIT の送り直しという形がない。
+
+モデルに足したもの (M23q。[specs/README.md](../specs/README.md) の「1 シャードの確定と、参加者でない home」)。
+- 続き 1 の参加者を 1 つにする (`SINGLE`)。home を、移動の前だけ参加者であるシャードにする (`ANCHOR` = 3)。
+- `LOCAL` = 2 (案 A): 参加者の持ち主が home のときだけ 1 シャードの確定で、そうでなければ home を anchor にした 2PC。1 シャードの確定も、同じ鍵の列を使い、先に home の記録を見て、確定とやり直せない断りを、鍵の記録として残す。範囲の移動で断られた 1 シャードの確定は、記録を残さず、同じ番号でやり直す。
+- 続きごとに home が違う形 (`HOME3`)。下の「home を決める時」のためのものである。
+
+入れた規則。
+
+| 規則 | 場所 | 緑 | 外した赤 | スイッチ | 再生 (`test/commit-resend-across-move.test.ts`) | 生成器 17 (seed 1 から 40 で落ちる数) |
+|---|---|---|---|---|---|---|
+| 取引に 1 つの home。baton が運ぶ (`TxnDump.home`、`BATON_FORMAT` 3)。どの試みも home を anchor にする。home が参加者でなければ、書き込みも範囲もない参加者として足す | `Txn.commitNow`、`Txn.dump` | `m23q_green*`、`m23q_out*` | `m23q_red_anchor_moves` | `anchorFromParticipants` | 「anchorFromParticipants ...」(取引の ID で anchor が決まるので、seed 1 から 12 のうちに断りがある) | 10 |
+| 確定の鍵は「取引の ID # 続きの指紋 # 試みの回数」。指紋は範囲表に依らない (読み取り時刻、表定義の epoch、行ごとの書き込み、claim を除いた範囲、名指した view)。回数は、home が記録した中止だけで進む | `Txn.continuationPrint`、`Txn.commitNow` | 同上 | `m23q_red_fp_routing`、`m23q_red_unique`、`m23q_red_unique_cont2` | `commitIdByPlacement`、`commitIdPerExecution` | 「commitIdByPlacement ...」「commitIdPerExecution (m23q_red_unique) ...」「commitIdPerExecution (m23q_red_unique_cont2) ...」 | 20、39 |
+| home は、中止を、理由と、次の番号の試みが続いてよいか (範囲の移動か書き込み禁止による中止) と一緒に記録する (`__txn` の `reason` と `retry`。保存の形式の版 11)。そういう記録の鍵の COMMIT には、やり直せる断りを答え (`CommitRes` の `recorded: "retry"` と `known`)、Worker は、待たずに次の番号へ進む。やり直せない中止には、記録した理由を答える | `ShardKernel.outcomeOf`、`recordAbort`、`knownAnswer` | 同上 | `m23q_red_no_rec` | `recordedMoveAbortFinal` | 「recordedMoveAbortFinal ...」 | 5 |
+| 記録をたどる 1 歩は、期限で止めない。たどった先に記録がなく、期限が過ぎていれば、home は、新しい試みを始めずに、期限の断りを答える (要求の `stepped`) | `Txn.commitNow`、`commitStep`、`commitLocalStep` | `m23q_green_same_tick` の `busyNotAfterCommit` | `m23q_red_rec_deadline` | `recordStepsCountDeadline` | 「keeps walking the records past the deadline ...」(home の答えを 6 秒遅らせる) | 0 (下の注) |
+| 参加者が home だけなら、home の 1 シャードの確定にする。そうでなければ、home を anchor にした 2PC にする | `Txn.commitNow` | `m23q_local*`、`m23q_out*` | `m23q_local_red_away` | `commitLocalAwayFromHome` | 「when the only participant is not the home ...」 | 5 |
+| 1 シャードの確定は、先に、鍵の記録を見る。同じ鍵の 2PC の実行が走っていれば待つ。確定は、鍵の名前で書く変更ログの行が記録になる (行を増やさない)。home は、その行を、2PC の形で届いた同じ鍵の試みを始める前、決着の照会 (`status`) に答える前、1 シャードの確定の確かめが断ったときに見る | `commitLocalStep`、`commitStep`、`statusStep`、`loggedCommit` | `m23q_local_seq`、`m23q_local`、`m23q_local_cont2` | `m23q_local_red_no_rec`、`m23q_local_today_seq` | `localCommitUnrecorded` | 「localCommitUnrecorded ...」「after the row moved away ...」「a lost answer of the home ...」 | 14 |
+| 1 シャードの確定は、やり直せない断りを、鍵の中止の記録として残してから答える | `commitLocalStep` | `m23q_local_p_cont2_seq` | `m23q_local_red_no_tomb`、`m23q_local_today_cont2_seq` | `localRefusalUnrecorded` | 「a refused single-shard commit stays refused ...」 | 0 (下の注) |
+| 範囲の移動で断られた 1 シャードの確定は、記録を残さない。Worker は、範囲表を取り替えて、同じ番号でやり直す | `Txn.commitNow` | `m23q_local_seq` の `localMovedTest` | `m23q_local_red_skip` | `localMovedSkipsNumber` | 「a single-shard commit refused by a range move keeps its attempt number ...」 | 6 |
+
+- 生成器で落ちない 2 つ。`recordStepsCountDeadline` は、送り直しが、記録をたどる途中で自分の期限 (5 秒) を越える形が要る。生成器は、移動の pull しか遅らせない。`localRefusalUnrecorded` は、1 シャードの確定を断った別の取引の intent が、断りの後、送り直しの前に、中止で消える形が要る (別の取引の 2PC の abort を止めておく)。どちらも、決まった順の再生だけが確かめる。
+- baton に載らない取引 (`Db.transaction`、batch、autocommit の文を取引として実行したもの) の COMMIT は、送り直せない。いままでどおり、anchor を試みごとに参加者から選び、1 シャードの確定は記録を見ない (要求の `recorded` がない)。鍵の形は同じである。
+- 要求と保存の形。`PROTOCOL_VERSION` 21 (確定の要求の `recorded` と `stepped`、断りの答えの `recorded` と `known`、`status` の `T` と、中止の `reason` と `retry`)。`STORAGE_FORMAT` 11 (`__txn` の `reason` と `retry`)。`BATON_FORMAT` 3 (`home`)。公開の前なので、どれも移行を書かない。
+- 応答を失った COMMIT (anchor への要求が誤りで終わった) は、いままでどおり、home に決着を尋ねる (`status`)。home は、COMMIT と同じ読み方で答える。確定 (1 シャードの確定の変更ログの行を含む) なら確定、記録した中止なら理由と「続いてよいか」で、Worker は、COMMIT の答えと同じに扱う。記録がなければ、いままでどおり、中止を書いて答える (その鍵は、やり直せない中止になる)。
+
+home を決める時。
+上の表 (2026-11-18) は「最初の baton を出すときに決める」と書いた。`BEGIN` だけの baton を出す時、取引は、まだどのシャードにも触れていない。その時に決めると、home は、取引が後で読み書きするシャードと関係のないシャードになり、1 シャードの取引の大半が、home の外の 2PC (往復 1 回と、intent と記録の行) になる。
+入れた形は、取引がシャードに触れた後の最初の書き出し (`Txn.dump`) で、そのときの参加者から選ぶ (いままでの anchor の選び方)。それより前に COMMIT が来れば、その COMMIT の最初の試みで選ぶ。
+何も触れていない baton から分かれた 2 つの続きは、別の home を持ち得る。確定の鍵は続きごとなので、記録は交わらない (`m23q_green_cont2_homes` など 4 つ。状態数は、home が同じ形と同じ)。同じ続きの送り直しは、同じ baton から来るので、同じ home を持つ。
+文と COMMIT を 1 つの要求で送り、その要求を、home のない baton から丸ごと送り直す形は、文をもう一度実行する (別の読み取り時刻の、別の続き)。これは、home の決め方に依らない。
+
+1 シャードの確定の記録。
+確定は、適用と一緒に書く変更ログの行 (`__log_g*` の `txn` が確定の鍵) が、そのまま記録である。`__txn` に行を足すと、対話的な 1 シャードの取引の確定が、課金の行を 1 つ増やす。
+限りは 2 つある。
+- 変更ログは `LOG_RETAIN_MS` (10 分) で消える。2PC の記録は `TXN_RETAIN_MS` (60 分) 残る。変更ログが消えた後の送り直しは、確定していても、確かめの窓の外 (`T older than conflict window`) として断られる。書き込みが 2 度入ることはない (再生「a resend later than the change log ...」)。約束 (`sql-language.md`) は、短いほうで書いた。
+- 書き込みのない 1 シャードの確定 (行ロックを取って読んだだけの取引) は、変更ログの行がなく、記録が残らない。送り直しは、確かめをやり直す。
+
+COMMIT の出口と、鍵の記録。
+
+| 出口 | home の記録 | 利用者への答え | 同じ baton の送り直し |
+|---|---|---|---|
+| 2PC が確定 | `__txn` の確定 | 確定 | 確定 |
+| home の 1 シャードの確定 (書き込みあり) | 変更ログの行 | 確定 | 確定 (10 分のうち) |
+| home の 1 シャードの確定 (書き込みなし) | なし | 確定 | 確かめをやり直す |
+| 2PC の中止、やり直せない理由 (競合、UNIQUE など) | `__txn` の中止 (理由、`retry` = 0) | その理由の失敗 | 同じ理由の失敗 |
+| 2PC の中止、範囲の移動か書き込み禁止 | `__txn` の中止 (理由、`retry` = 1) | 返さない (期限のうちは、次の番号でやり直す)。期限の後は SQLITE_BUSY。行ロックを持たない取引の書き込み禁止の断りは `conflict: locked: table ...` (Hrana では SQLITE_BUSY) | 記録を越えて、次の番号へ進む |
+| 1 シャードの確定の、やり直せない断り | `__txn` の中止 (理由、`retry` = 0) | その理由の失敗 | 同じ理由の失敗 |
+| 1 シャードの確定の、範囲の移動か書き込み禁止の断り | なし | 返さない (同じ番号でやり直す)。期限の後は SQLITE_BUSY | 同じ番号から |
+| 記録をたどった先で、期限が過ぎていた | なし | SQLITE_BUSY | 同じ番号から |
+| 確定の窓より古い取引 (`transaction older than the commit window`) | なし | 競合 | 同じ断り (時刻は戻らない) |
+| home への要求が誤りで終わり、home に記録がない | 照会が書く中止 (理由なし) | `commit outcome: ...` の競合 | `aborted` |
+
+費用 (手元の workerd、`ROWCOST=1 npx vitest run test/rowcost.test.ts`。前は `cf17645` に生成器だけを足した木)。
+
+| 形 | 前 | 後 |
+|---|---|---|
+| 対話的な取引 (BEGIN と UPDATE、次の要求で COMMIT)、1 シャード | 3.00 行、読み 12.40 行 | 3.00 行、読み 12.40 行 |
+| 対話的な取引 (SAVEPOINT、読み、UPDATE、次の要求で COMMIT)、1 シャード | 3.00 行、読み 15.75 行 | 3.00 行、読み 15.75 行 |
+| 対話的な取引、2 つのテナントに書く | 12.25 行、読み 27.00 行 | 12.25 行、読み 28.45 行 (2PC を始める前の、変更ログの読み) |
+| batch (読みと UPDATE、同じシャード) | 3.00 行 | 3.00 行 |
+| batch (2 つのテナントに書く) | 12.25 行 | 12.25 行 |
+
+1 シャードの対話的な取引の COMMIT は、いままでどおり `commitLocal` 1 回である (再生「a resend without any move ...」が、送った要求と、`__txn` に行がないことを確かめる)。
+参加者が home でない 1 シャードの確定は、home への `commit` 1 回と、home から参加者への `prepare` と決着で、`__txn` の行と intent の行が増える。そうなるのは、取引の間か、COMMIT と送り直しの間に、書いた行が home から動いたときである。生成器 17 の 1 シャードの形 (どの実行にも移動がある。seed 1 から 200 の 69 個) では、Worker が送った確定の要求は、`commitLocal` が 199、`commit` が 79 だった。
+
+生成器 17 (seed 1 から 40、どれも伏せずに数えた)。
+
+| | 広げた後、規則の前 (`20fe1b7`) | 規則の後 |
+|---|---|---|
+| 確定した続きへの送り直しが断られる | 14 | 0 |
+| 同じく、1 シャードの確定の形 | 12 | 0 |
+| 断った続きが、送り直しで確定する | 2 | 0 |
+| ほかの判定 | 0 | 0 |
+
+規則の前は、40 個のうち 28 個の seed が落ちた。seed 41 から 200 では、3 つの症状が 56、41、27 で、ほかの判定は 0 だった。規則の後は、seed 1 から 200 で 0 である。
+規則の後の生成器には、判定を 1 つ足した。続きが 1 つだけの実行では、ほかの接続は何も書かないので、断り (期限の SQLITE_BUSY でないもの) を、どれも誤りに数える (M23q の `noRouteFailure`)。
+
+確かめていないこと。
+- 同じ鍵の 2PC の実行が走っている間に届く 1 シャードの確定 (範囲が home へ戻る形)。実装は待たせるが、モデルは戻る移動を持たず、生成器の「出て戻る」が、その重なりを踏んだかは数えていない。
+- 参加者でない home の c の決め方は、「書き込みも範囲もない参加者が anchor である 2PC」として、いままでの手順をそのまま通る。M1 は、空の参加者を名指しては確かめていない。
+- 並んで走る 2 つの COMMIT の、先の COMMIT の SQLITE_BUSY (上の「持ち主の判断が要ること」の 2)。入れたのは、推奨の「結果で見る形」の約束である。
 
 #### 入口の尋ね直しと、シャードの期限の実装 (2026-11-18)
 
