@@ -977,7 +977,7 @@ export interface Sig {
   finalize: [SettleTxnFrame<{ txn: string; c: Ts; pieces?: Piece[] }>, void];
   abort: [SettleTxnFrame<{ txn: string; pieces?: Piece[] }>, void];
   queryTxn: [TxnQueryFrame<{ txn: string; pushTo: Ts }>, TxnStatus];
-  status: [TxnQueryFrame<{ txn: string; T?: Ts }>, TxnStatus];
+  status: [TxnQueryFrame<{ txn: string; T?: Ts; why?: string }>, TxnStatus];
   redrive: [RedriveFrame, boolean];
   guarded: [GuardedFrame, Outcome<unknown>];
   orphan: [OrphanFrame, void];
@@ -6260,7 +6260,7 @@ export class ShardKernel {
     return done(this.decided(req.txn)!);
   }
 
-  private statusStep(f: TxnQueryFrame<{ txn: string; T?: Ts }>): Step<TxnStatus, TxnQueryFrame<{ txn: string; T?: Ts }>> {
+  private statusStep(f: TxnQueryFrame<{ txn: string; T?: Ts; why?: string }>): Step<TxnStatus, TxnQueryFrame<{ txn: string; T?: Ts; why?: string }>> {
     if (!f.waited) {
       f.waited = true;
       if (this.inflight.get(f.req.txn)) return wait({ kind: "flight", txn: f.req.txn });
@@ -6270,6 +6270,13 @@ export class ShardKernel {
     const known = this.outcomeOf(f.req.txn, f.req.T ?? null);
     if (known?.status === "committed") return done(known);
     if (known && known.reason !== null) return done({ status: "aborted", reason: known.reason, ...(known.retry ? { retry: true as const } : {}) });
+    // 記録も実行もない鍵。Worker の要求は、範囲の移動による断りで、試みを始める前に終わっている (why)。その理由で中止を記録する。Worker は
+    // 次の番号へ進み、送り直しは、この記録を越える。理由のない中止 (下の照会が書く) にすると、この鍵は、やり直せない中止になる。
+    if (!known && f.req.why !== undefined && isRetryableCommitRefusal(f.req.why)) {
+      const a = this.recordAbort(f.req.txn, f.req.why);
+      if (a.ok) return done({ status: "committed", c: a.c });
+      return done({ status: "aborted", reason: a.reason, ...(a.recorded === "retry" ? { retry: true as const } : {}) });
+    }
     return tail(this.call("queryTxn", { req: { txn: f.req.txn, pushTo: 0 } }));
   }
 

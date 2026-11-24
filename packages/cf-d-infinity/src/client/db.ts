@@ -2658,8 +2658,9 @@ export class Txn extends ReadScope {
             // 欠陥のスイッチ workerCutsWait: 期限で捨てた COMMIT は、決着を尋ねずに SQLITE_BUSY で終える (M23p の m23p_commit_red_cut)。
             if (e instanceof StatementBusy) throw e;
             // 応答不明は status で決着を知る。home は、鍵の決着を、COMMIT と同じ読み方で答える (記録した中止は、理由と、次の番号が
-            // 続いてよいかを運ぶ)。
-            const st = await anchor.status({ txn, T });
+            // 続いてよいかを運ぶ)。受けた誤りも運ぶ: 鍵に記録も実行もなく、誤りが範囲の移動による断りなら、home は、その理由で
+            // 中止を記録する。
+            const st = await anchor.status({ txn, T, why: e instanceof Error ? e.message : String(e) });
             if (st.status === "committed") res = { ok: true, c: st.c };
             else if (st.status === "aborted" && st.reason !== undefined) res = { ok: false, reason: st.reason, recorded: st.retry ? "retry" : "final" };
             else if (st.status === "aborted") throw new ConflictError(`commit outcome: ${e instanceof Error ? e.message : e}`);

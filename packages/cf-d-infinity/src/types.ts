@@ -492,8 +492,12 @@ export interface ShardApi {
   finalize(req: { txn: string; c: Ts; pieces?: Piece[] }): Promise<void>;
   abort(req: { txn: string; pieces?: Piece[] }): Promise<void>;
   queryTxn(req: { txn: string; pushTo: Ts }): Promise<TxnStatus>;
-  /** T は、取引の時点 (版 21 から)。あれば、1 シャードの確定が残した記録 (T より後の、鍵の名前の変更ログの行) も見る。 */
-  status(req: { txn: string; T?: Ts }): Promise<TxnStatus>;
+  /**
+   * T は、取引の時点 (版 21 から)。あれば、1 シャードの確定が残した記録 (T より後の、鍵の名前の変更ログの行) も見る。why は、Worker が
+   * 受けた誤りである。鍵に記録も実行もなく、why が範囲の移動による断りなら、home は、その理由で中止を記録する (次の番号の試みが続いて
+   * よい)。理由のない中止を書くと、Worker が次の番号で確定した後、送り直しが、この鍵で、やり直せない中止を受ける。
+   */
+  status(req: { txn: string; T?: Ts; why?: string }): Promise<TxnStatus>;
   flush(req: { upTo?: Ts }): Promise<FlushRes>;
   // 範囲の移動の要求は、範囲を token の区間 (Interval) で運ぶ。
   // いまのシャードは、両端が slot の境目にある区間の移動だけを受ける (ShardCore の wholeSlotsOnly)。

@@ -487,6 +487,26 @@ describe("a single-shard commit and its resend (M23q, LOCAL = 2)", () => {
 });
 
 describe("an answer of the home that is lost (status)", () => {
+  it("a COMMIT refused by a move before the home started the attempt leaves a record the resend can pass", async () => {
+    const { c, admin, rA, x1, x2 } = await setupSplitCluster();
+    const catQ = await c.catalog();
+    const pre = await runPipeline(c, null, ["SAVEPOINT s", `SELECT v FROM t WHERE id = ${rA}`, `UPDATE t SET v = v + 10 WHERE id = ${x1}`, `UPDATE t SET v = v + 10 WHERE id = ${x2}`], catQ);
+    // 最初の commit の要求は、home に届く前に、移動の断りで終わる。home には、鍵 0 の記録も実行もない。Worker は決着を尋ね、home は、
+    // その理由で鍵 0 の中止を記録する。Worker は鍵 1 で確定し、送り直しは、鍵 0 の記録を越えて、確定と答える。
+    let refused = 0;
+    c.net.arrive = (m) => {
+      if (m.from === "client" && m.method === "commit" && refused++ === 0) throw new Error("migrating: the shard is receiving the range");
+    };
+    expect(told(await runPipeline(c, pre.baton, ["COMMIT"], catQ))).toBe("ok");
+    c.net.arrive = () => {};
+    expect(refused).toBe(2);
+    expect(c.backends.get("s0")!.exec(`SELECT status, retry FROM __txn ORDER BY txn`)).toEqual([{ status: "aborted", retry: 1 }, { status: "committed", retry: 0 }]);
+    expect(told(await runPipeline(c, pre.baton, ["COMMIT"], catQ))).toBe("ok");
+    expect(told(await runPipeline(c, pre.baton, ["COMMIT"]))).toBe("ok");
+    await c.settle();
+    expect([(await valueOf(admin, x1)) - x1 * 10, (await valueOf(admin, x2)) - x2 * 10]).toEqual([10, 10]);
+  });
+
   it("a recorded abort of a move whose answer was lost is followed, not reported as a failure", async () => {
     const { c, admin, rA, x1, x2, r1, cut2 } = await setupSplitCluster();
     const catQ = await c.catalog();

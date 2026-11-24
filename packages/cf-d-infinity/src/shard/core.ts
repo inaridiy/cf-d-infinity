@@ -312,7 +312,7 @@ export class ShardCore implements ShardApi {
   queryTxn(req: { txn: string; pushTo: Ts }): Promise<TxnStatus> {
     return this.start("queryTxn", { req });
   }
-  status(req: { txn: string; T?: Ts }): Promise<TxnStatus> {
+  status(req: { txn: string; T?: Ts; why?: string }): Promise<TxnStatus> {
     return this.start("status", { req });
   }
   pull(req: Interval & { want: PieceWant[]; to: string; maxBytes: number; epoch: number }): Promise<PullRes> {
