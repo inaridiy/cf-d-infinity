@@ -17,7 +17,6 @@ import { describe, expect, it } from "vitest";
 import { split } from "../src/autoscaler";
 import { readEpochs } from "../src/meta";
 import { overlaps, regionsOf, shardsOf, slotOf, type Interval } from "../src/routing";
-import { SqlError } from "../src/types";
 import { ASK_RPCS, checkHistory, internalError, type Read, type TxRecord } from "./history";
 import { expectQuiescent } from "./invariants";
 import { prng, seedsOr, SimCluster, USERS, type Rpc } from "./sim";
@@ -227,7 +226,8 @@ export async function runHistoryChainChaos(seed: number): Promise<HistoryChainCh
       const msg = e instanceof Error ? e.message : String(e);
       if (internalError(msg)) {
         problems.push(`${name} internal error: ${msg.slice(0, 160)}`);
-      } else if (!/^(conflict|read too old)/.test(msg) && !(e instanceof SqlError && /UNIQUE/.test(msg))) {
+      } else if (!/^(conflict|read too old)/.test(msg)) {
+        // この作業負荷は INSERT を流さないので、UNIQUE の誤りも利用者に返ってはならない (読みの集め直しの誤りはここで現れる)。
         problems.push(`${name} unexpected failure: ${msg.slice(0, 160)}`);
       }
     }

@@ -406,7 +406,7 @@ const CLIENT_FAULTS = new Set([
   "noWound", "noRetryAfterWound", "retryRestartsBudget", "retrySameEpoch", "renewRelocks",
   "claimAtSend", "recheckResendsOnly", "keepAnswersOnReplan", "keepStaleAnswer", "noRehome",
   "writesByShard", "rehomeAtCommitOnly", "rehomedWriteFromNow", "noBufferCheck", "rerouteCount", "retryWithoutProgress", "overlapStatements",
-  "commitNoWound", "commitWaitsFence", "retrySameCommitId",
+  "commitNoWound", "commitWaitsFence", "retrySameCommitId", "commitIdIsTxn",
   "workerCutsWait", "innerCommitOwnDeadline",
   "refuseMovedLockedRead", "dropSinceOnRehome", "rehomeOnlyAtFollow", "replaceParentInLockShards",
 ]);
