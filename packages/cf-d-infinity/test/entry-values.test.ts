@@ -1,12 +1,12 @@
 // 入口の値 (計画書の未解決の問題 47、不変条件 11)。場面と期待は test/entry-values.ts にあり、本物の workerd では
-// test/binding.test.ts が同じ場面を流す。ここではシミュレータで、HTTP の本文の読み方 (src/entry.ts。src/worker.ts の handle が使う) と
+// test/binding.test.ts が同じ場面を流す。ここではシミュレータで、HTTP の本文の読み方 (src/decode/http.ts。src/worker.ts の handle が使う) と
 // D1 互換の API (src/client/d1.ts。Service Binding の DinfDatabase も同じ toValue を使う) を確かめる。
 // 答えるのが Worker の SQLite でもシャードでも同じになることを見るため、表を読まない文と、主キーで 1 行を読み書きする文の両方を
 // 1 と 2 のシャードで流す。
 import { describe, expect, it } from "vitest";
 import { D1Compatible } from "../src/client/d1";
 import { Db } from "../src/client/db";
-import { jsonParams, numberLiterals, readJson } from "../src/entry";
+import { jsonParams, numberLiterals, readJson } from "../src/decode/http";
 import type { Value } from "../src/types";
 import { BY_KEY, HTTP_LITERALS, INSERT, JS_VALUES, SELECT, TABLE, type Want } from "./entry-values";
 import { SimCluster } from "./sim";

@@ -16,14 +16,6 @@ export type { IntMode };
 
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 
-/** intMode の指定を確かめる。省略は "number"。JSON で返す入口 (HTTP) は bigint を書けないので、json で "bigint" を断る。 */
-export function intModeOf(v: unknown, json = false): IntMode {
-  if (v === undefined) return "number";
-  if (v === "bigint" && json) throw new SqlError(`intMode "bigint": JSON cannot carry a bigint; use "string" to read every INTEGER as decimal digits`);
-  if (v === "number" || v === "bigint" || v === "string") return v;
-  throw new SqlError(`intMode must be "number", "bigint" or "string", not ${JSON.stringify(v)?.slice(0, 40)}`);
-}
-
 const tooWide = (v: bigint, what: string) =>
   new SqlError(`${what} ${v}, which a JavaScript number cannot hold exactly; pass intMode "bigint" or "string", read it over Hrana, or CAST it to TEXT`);
 

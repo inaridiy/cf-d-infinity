@@ -1,5 +1,6 @@
 // 本物の workerd の上で worker.ts と WebSocket (Hrana) の入口の検証を確かめる。
-// /sql, /ddl, /batch, /admin/ddl, /admin/slow, /v3/pipeline, WebSocket の不正入力と slowSink のクラスタ名を見る。
+// /sql, /ddl, /batch, /admin, /v3/pipeline, WebSocket の不正入力を、本物の JSON.parse、WebSocket、RPC の session で見る。
+// 乱択の検査 (シミュレータ) は test/entry-fuzz.test.ts。
 import { readFileSync } from "node:fs";
 import { build } from "esbuild";
 import { Miniflare } from "miniflare";
@@ -53,29 +54,9 @@ async function openWs(url: string) {
 }
 
 beforeAll(async () => {
-  // 本番の worker.ts をそのまま束ねつつ、slowSink のクラスタ名を確認する経路だけ足す。
   await build({
     ...workerBundle,
-    stdin: {
-      contents: `
-        import worker, { DinfAutoscaler, DinfMeta, DinfShard, dbFor, slowQueries } from "./src/worker";
-        export { DinfAutoscaler, DinfMeta, DinfShard };
-        export default {
-          async fetch(request, env, ctx) {
-            const url = new URL(request.url);
-            if (url.pathname === "/__test/slow-custom") {
-              const db = await dbFor(env, 0, (p) => ctx.waitUntil(p), "custom");
-              await db.query("SELECT 1 AS n");
-              return Response.json({ custom: await slowQueries(env, 10, "custom"), shard: await slowQueries(env, 10, "shard") });
-            }
-            return worker.fetch(request, env, ctx);
-          },
-          scheduled: worker.scheduled,
-        };
-      `,
-      resolveDir: process.cwd(),
-      loader: "ts",
-    },
+    entryPoints: ["src/worker.ts"],
     outfile: BUNDLE,
     logLevel: "error",
     external: ["cloudflare:workers", "*.wasm"],
@@ -87,7 +68,7 @@ beforeAll(async () => {
       { type: "CompiledWasm", path: "dist/sql-wasm.wasm", contents: readFileSync("src/sql-wasm.wasm") },
     ],
     compatibilityDate: "2026-07-01",
-    bindings: { DINF_SHARD_COUNT: "2", DINF_API_TOKEN: TOKEN, DINF_ADMIN_TOKEN: ADMIN, DINF_SLOW_QUERY_MS: "0" },
+    bindings: { DINF_SHARD_COUNT: "2", DINF_API_TOKEN: TOKEN, DINF_ADMIN_TOKEN: ADMIN },
     durableObjects: {
       DINF_SHARD: { className: "DinfShard", useSQLite: true },
       DINF_META: { className: "DinfMeta", useSQLite: true },
@@ -185,18 +166,74 @@ describe("worker entrypoint input validation on workerd", () => {
     await s2.closed;
   });
 
-  it("records slow queries under the configured cluster name instead of hardcoded 'shard'", async () => {
-    const r = await mf.dispatchFetch("http://x/__test/slow-custom");
-    const json = (await r.json()) as { custom: { sql: string }[]; shard: { sql: string }[] };
-    // waitUntil の完了を少し待つ。
-    let custom = json.custom;
-    for (let i = 0; i < 20 && !custom.some((e) => e.sql === "SELECT 1 AS n"); i++) {
-      await new Promise((res) => setTimeout(res, 50));
-      const check = await post("/admin/slow", { cluster: "custom", limit: 10 }, ADMIN);
-      custom = (check.json as unknown as { sql: string }[]) ?? [];
+  it("answers the requests before a message that cannot be answered, closes with 1003, and releases the locks at once", async () => {
+    expect((await post("/ddl", { sql: "CREATE TABLE es(id INTEGER PRIMARY KEY, v INTEGER)" })).status).toBe(200);
+    expect((await post("/sql", { sql: "INSERT INTO es VALUES (1, 10)" })).status).toBe(200);
+    const s = await openWs((await mf.ready).toString().replace(/^http/, "ws"));
+    s.send({ type: "hello", jwt: TOKEN });
+    s.send({ type: "request", request_id: 1, request: { type: "open_stream", stream_id: 1 } });
+    s.send({ type: "request", request_id: 2, request: { type: "execute", stream_id: 1, stmt: { sql: "BEGIN IMMEDIATE" } } });
+    s.send({ type: "request", request_id: 3, request: { type: "execute", stream_id: 1, stmt: { sql: "SELECT v FROM es WHERE id = 1" } } });
+    s.send("null");
+    s.send({ type: "request", request_id: 4, request: { type: "execute", stream_id: 1, stmt: { sql: "UPDATE es SET v = 99 WHERE id = 1" } } });
+    s.send({ type: "request", request_id: 5, request: { type: "execute", stream_id: 1, stmt: { sql: "COMMIT" } } });
+    expect(await s.next()).toEqual({ type: "hello_ok" });
+    for (const id of [1, 2, 3]) expect(await s.next()).toMatchObject({ type: "response_ok", request_id: id });
+    expect((await s.closed).code).toBe(1003);
+    const t0 = Date.now();
+    expect((await post("/sql", { sql: "UPDATE es SET v = v + 1 WHERE id = 1" })).status).toBe(200);
+    expect(Date.now() - t0).toBeLessThan(3000); // 行ロックが残れば、期限 (5 秒) まで待つ
+    expect((await post("/sql", { sql: "SELECT v FROM es" })).json?.rows).toEqual([{ v: 11 }]);
+  });
+
+  it("releases the locks of a socket that the client closes in the middle of its requests", async () => {
+    expect((await post("/ddl", { sql: "CREATE TABLE IF NOT EXISTS ec(id INTEGER PRIMARY KEY, v INTEGER)" })).status).toBe(200);
+    expect((await post("/sql", { sql: "INSERT INTO ec VALUES (1, 10)" })).status).toBe(200);
+    for (const wait of [0, 1, 3, 10]) {
+      const s = await openWs((await mf.ready).toString().replace(/^http/, "ws"));
+      s.send({ type: "hello", jwt: TOKEN });
+      s.send({ type: "request", request_id: 1, request: { type: "open_stream", stream_id: 1 } });
+      s.send({ type: "request", request_id: 2, request: { type: "sequence", stream_id: 1, sql: "BEGIN IMMEDIATE; SELECT v FROM ec WHERE id = 1; SELECT v FROM ec WHERE id = 1" } });
+      await new Promise((r) => setTimeout(r, wait));
+      s.ws.close();
+      await s.closed;
+      const t0 = Date.now();
+      expect((await post("/sql", { sql: "UPDATE ec SET v = v + 1 WHERE id = 1" })).status).toBe(200);
+      expect(Date.now() - t0, `closed after ${wait} ms`).toBeLessThan(3000);
     }
-    expect(custom.some((e) => e.sql === "SELECT 1 AS n")).toBe(true);
-    const shard = (await post("/admin/slow", { cluster: "shard", limit: 100 }, ADMIN)).json as unknown as { sql: string }[];
-    expect(shard.some((e) => e.sql === "SELECT 1 AS n")).toBe(false);
+  });
+
+  it("closes with a code, and records nothing, on binary messages and on messages of unknown shapes", async () => {
+    const base = (await mf.ready).toString().replace(/^http/, "ws");
+    for (const raw of [new Uint8Array([0xff, 0xfe]), new Uint8Array(0), '{"type":"bogus"}', "", "{", '{"type":"request","request_id":"x"}']) {
+      const s = await openWs(base);
+      s.ws.send(raw);
+      expect((await s.closed).code, String(raw)).toBe(1003);
+    }
+  });
+
+  it("closes a socket whose hello does not arrive in time with 1008, and no other", async () => {
+    const base = (await mf.ready).toString().replace(/^http/, "ws");
+    const [silent, greeted] = [await openWs(base), await openWs(base)];
+    greeted.send({ type: "hello", jwt: TOKEN });
+    expect(await greeted.next()).toEqual({ type: "hello_ok" });
+    expect((await silent.closed).code).toBe(1008);
+    greeted.send({ type: "request", request_id: 1, request: { type: "open_stream", stream_id: 1 } });
+    expect(await greeted.next()).toMatchObject({ type: "response_ok", request_id: 1 });
+    greeted.ws.close();
+  }, 20_000);
+
+  it("refuses a token that is not a time, deep nesting and unknown paths with a 4xx", async () => {
+    for (const token of ["5", -1, 1.5, {}, true]) expect((await post("/sql", { sql: "SELECT 1", token })).status, JSON.stringify(token)).toBe(400);
+    expect((await post("/sql", { sql: "SELECT 1", token: null })).status).toBe(200);
+    for (const [path, body, token] of [["/sql", "[".repeat(200_000), TOKEN], ["/sql", `{"sql":"SELECT 1","intMode":${"[".repeat(100_000)}${"]".repeat(100_000)}}`, TOKEN], ["/v3/pipeline", `{"baton":null,"requests":${"[".repeat(100_000)}${"]".repeat(100_000)}}`, TOKEN]] as const) {
+      const r = await mf.dispatchFetch(`http://x${path}`, { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+      const text = await r.text();
+      // 入れ子の深い要求 1 つは、pipeline では、その要求の断りになる。
+      expect([200, 400], text.slice(0, 200)).toContain(r.status);
+      expect(text).not.toMatch(/Maximum call stack|Cannot read/);
+    }
+    expect((await post("/admin/nope", {}, ADMIN)).status).toBe(400);
+    expect((await post("/nope", {})).status).toBe(404);
   });
 });

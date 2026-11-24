@@ -1,6 +1,7 @@
 // Service Binding の向こうにある DinfDatabase を、D1 と同じ形で使うための薄いクライアント。
 // アプリの Worker に入るのはこのファイルだけで、プランナーやシャードのコードは含まない。
 // 文は手元で組み立て、実行のときだけ RPC を呼ぶ。D1 と同じく prepare と bind は同期で返る。
+import { bookmarkTs } from "./decode/bookmark";
 import type { Row, Value } from "./types";
 
 /**
@@ -144,6 +145,7 @@ export class Connection<M extends IntMode = "number"> {
   }
   /** D1 と同じく全文を 1 取引で実行する。シャードを跨いでも原子的である。 */
   async batch<T = Row>(statements: Statement<M>[]): Promise<D1Result<T, M>[]> {
+    if (!Array.isArray(statements) || !Array.from(statements as unknown[]).every((s) => s instanceof Statement)) throw new Error("batch takes an array of statements made by prepare()");
     const out = await this.binding.batch(statements.map((s) => ({ sql: s.sql, params: s.params })), this.token, this.intMode);
     return out.map((r) => d1<T, M>(this.seen(r), this.intMode));
   }
@@ -169,9 +171,7 @@ export class Connection<M extends IntMode = "number"> {
   /** D1 の Sessions API。bookmark は HLC の時刻である。 */
   withSession(bookmark?: string): Connection<M> & { getBookmark(): string } {
     // D1 の bookmark など、この DB のものでない値は時刻として読めない。その場合は制約なしで始める。
-    const parsed = bookmark && /^\d+$/.test(bookmark) ? Number(bookmark) : 0;
-    const known = Number.isSafeInteger(parsed) ? parsed : 0;
-    const session = new Connection(this.binding, Math.max(this.token, known), this.intMode) as Connection<M> & { getBookmark(): string };
+    const session = new Connection(this.binding, Math.max(this.token, bookmarkTs(bookmark)), this.intMode) as Connection<M> & { getBookmark(): string };
     session.getBookmark = () => String(session.token);
     return session;
   }

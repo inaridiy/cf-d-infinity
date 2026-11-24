@@ -4,7 +4,8 @@
 import { describe, expect, it } from "vitest";
 import { Db } from "../src/client/db";
 import { handlePipeline, type PipelineReq } from "../src/client/hrana";
-import { BadRequest, ENTRY_LIMITS, checkCount, checkSql, readJson, sameToken } from "../src/entry";
+import { readJson } from "../src/decode/http";
+import { BadRequest, ENTRY_LIMITS, list, sameToken, sqlText } from "../src/entry";
 import { SimCluster } from "./sim";
 
 const pipeline = async (c: SimCluster, requests: unknown[], baton: string | null = null) =>
@@ -23,11 +24,13 @@ describe("entry limits", () => {
   });
 
   it("counts statements and measures statement text", () => {
-    expect(() => checkCount(ENTRY_LIMITS.statements, "x")).not.toThrow();
-    expect(() => checkCount(ENTRY_LIMITS.statements + 1, "x")).toThrow(BadRequest);
-    expect(() => checkSql("x".repeat(ENTRY_LIMITS.sqlChars))).not.toThrow();
-    expect(() => checkSql("x".repeat(ENTRY_LIMITS.sqlChars + 1))).toThrow(/longer than/);
-    expect(() => checkSql(5)).toThrow(/must be a string/);
+    const n = ENTRY_LIMITS.statements;
+    expect(list(new Array(n).fill(0), "x", n)).toHaveLength(n);
+    expect(() => list(new Array(n + 1).fill(0), "x", n)).toThrow(BadRequest);
+    expect(() => list({ length: 1 }, "x", n)).toThrow(/must be an array/);
+    expect(sqlText("x".repeat(ENTRY_LIMITS.sqlChars))).toHaveLength(ENTRY_LIMITS.sqlChars);
+    expect(() => sqlText("x".repeat(ENTRY_LIMITS.sqlChars + 1))).toThrow(/longer than/);
+    expect(() => sqlText(5)).toThrow(/must be a string/);
     expect(sameToken("abc", "abc")).toBe(true);
     expect(sameToken("abc", "abd")).toBe(false);
     expect(sameToken("abc", "abcd")).toBe(false);
@@ -48,9 +51,13 @@ describe("entry limits", () => {
     expect(r.results[1]!.error!.message).toMatch(/longer than/);
     expect(r.results[2]!.error!.message).toMatch(/batch steps/);
 
-    const store = Array.from({ length: ENTRY_LIMITS.storedSql + 1 }, (_v, i) => ({ type: "store_sql", sql_id: i + 1, sql: "SELECT 1" }));
+    const store = Array.from({ length: ENTRY_LIMITS.storedSql }, (_v, i) => ({ type: "store_sql", sql_id: i + 1, sql: "SELECT 1" }));
     const s = await pipeline(c, store);
-    expect(s.results.slice(0, -1).every((x) => x.type === "ok")).toBe(true);
-    expect(s.results.at(-1)!.error!.message).toMatch(/stored statements/);
+    expect(s.results.every((x) => x.type === "ok")).toBe(true);
+    const over = await pipeline(c, [{ type: "store_sql", sql_id: 0, sql: "SELECT 1" }, { type: "store_sql", sql_id: 1, sql: "SELECT 2" }], s.baton);
+    expect(over.results.map((x) => x.type)).toEqual(["error", "ok"]);
+    expect(over.results[0]!.error!.message).toMatch(/stored statements/);
+    // 1 つの pipeline の要求の数は、pipeline の形の断りである (HTTP の 413)。
+    await expect(pipeline(c, new Array(ENTRY_LIMITS.statements + 1).fill({ type: "get_autocommit" }))).rejects.toMatchObject({ status: 413 });
   });
 });

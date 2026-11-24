@@ -8,11 +8,12 @@ import type { Move } from "./catalog";
 import { MetaCore, type Catalog } from "./meta";
 import { planSplit, shardsOf, type Interval } from "./routing";
 import { ShardCore } from "./shard/core";
-import { batonSealer, handlePipeline, serveHranaSocket, type BatonSeal, type PipelineReq } from "./client/hrana";
-import { intModeOf, rowidOut, rowsOut } from "./client/results";
+import { batonSealer, handlePipeline, serveHranaSocket, type BatonSeal } from "./client/hrana";
+import { rowidOut, rowsOut } from "./client/results";
+import { decodeAdmin, decodeBatch, decodeDdl, decodeSql, numberLiterals, readJson, type AdminRequest } from "./decode/http";
 import { setSqlWasm } from "./sql/scratch";
 import { bindPlain, bindTyped, restoreColumns } from "./value";
-import { BadRequest, checkCount, checkSql, clusterName, ENTRY_LIMITS, jsonParams, numberLiterals, readJson, sameToken, shardCount, shardName } from "./entry";
+import { BadRequest, ENTRY_LIMITS, sameToken } from "./entry";
 import { checkProtocol, PROTOCOL_VERSION, type Backend, type Plain, type PlainRow, type ShardApi, type ShardHealth, type Value } from "./types";
 // @ts-expect-error wrangler と esbuild がバンドル時に解決する
 import sqlWasm from "./sql-wasm.wasm";
@@ -171,7 +172,7 @@ export interface SlowQuery extends StatementStat {
   /** 記録した時刻 (ms)。 */
   at: number;
 }
-const SLOW_KEEP = 1000;
+const SLOW_KEEP = ENTRY_LIMITS.slowQueries;
 const SLOW_DEFAULT_MS = 500;
 const SLOW_SQL_MAX = 2000;
 /** 全部の文が遅い状況で記録が負荷にならないよう、isolate ごとに 10 秒あたり 20 件までにする。 */
@@ -183,7 +184,7 @@ let slowWindow = { start: 0, count: 0 };
  * 遅い文の記録先を作る。記録は応答を待たせず、background (waitUntil) があればそれに預ける。
  * 記録するのは文面と時間と実行場所だけで、bound parameter は残さない。
  */
-function slowSink(env: Env, background?: (p: Promise<unknown>) => void, name = "shard"): ((s: StatementStat) => void) | undefined {
+function slowSink(env: Env, background?: (p: Promise<unknown>) => void): ((s: StatementStat) => void) | undefined {
   const raw = env.DINF_SLOW_QUERY_MS;
   if (raw === "off") return undefined;
   const min = raw === undefined || raw === "" ? SLOW_DEFAULT_MS : Number(raw);
@@ -193,7 +194,7 @@ function slowSink(env: Env, background?: (p: Promise<unknown>) => void, name = "
     const now = Date.now();
     if (now - slowWindow.start > SLOW_WINDOW_MS) slowWindow = { start: now, count: 0 };
     if (++slowWindow.count > SLOW_PER_WINDOW) return;
-    const p = Promise.resolve(env.DINF_META.getByName(name).recordSlow({ ...s, at: now, sql: s.sql.slice(0, SLOW_SQL_MAX) }))
+    const p = Promise.resolve(env.DINF_META.getByName("shard").recordSlow({ ...s, at: now, sql: s.sql.slice(0, SLOW_SQL_MAX) }))
       .catch(() => undefined);
     if (background) background(p);
   };
@@ -222,12 +223,11 @@ export class DinfMeta extends DurableObject<Env> {
     );
     sql.exec(`DELETE FROM __slow WHERE seq <= (SELECT max(seq) FROM __slow) - ?`, SLOW_KEEP);
   }
-  /** 遅い文を新しい順に返す。 */
+  /** 遅い文を新しい順に返す。limit は 1 から SLOW_KEEP の整数である (src/decode/js.ts の slowLimit)。 */
   slowQueries(limit: number): SlowQuery[] {
     const sql = this.ctx.storage.sql;
     sql.exec(`CREATE TABLE IF NOT EXISTS __slow(seq INTEGER PRIMARY KEY, at INTEGER, ms INTEGER, plan TEXT, shards INTEGER, rows INTEGER, changes INTEGER, attempts INTEGER, error TEXT, sql TEXT)`);
-    const n = typeof limit === "number" && Number.isFinite(limit) ? Math.trunc(limit) : 50;
-    return sql.exec(`SELECT at, ms, plan, shards, rows, changes, attempts, error, sql FROM __slow ORDER BY seq DESC LIMIT ?`, Math.max(1, Math.min(n, SLOW_KEEP)))
+    return sql.exec(`SELECT at, ms, plan, shards, rows, changes, attempts, error, sql FROM __slow ORDER BY seq DESC LIMIT ?`, limit)
       .toArray().map((r) => ({ ...(r as unknown as SlowQuery), error: (r.error as string | null) ?? undefined }));
   }
   catalogAt(schema: number, initial: string[]) {
@@ -455,8 +455,8 @@ export function clusterOf(env: Env, count?: number, prefix = "shard"): Cluster {
 
 /** RPC の session を使い回す Cluster。session は 1 つの接続の中でだけ使い、しばらく使わなければ閉じる。 */
 const SESSION_IDLE_MS = 2000;
-function sessionCluster(env: Env, name = "shard"): Cluster & { sweep(): void; close(): void } {
-  const base = clusterOf(env, undefined, name);
+function sessionCluster(env: Env): Cluster & { sweep(): void; close(): void } {
+  const base = clusterOf(env);
   type Session = { call(method: keyof ShardApi, req: unknown, v?: number): Promise<unknown> } & Partial<Disposable>;
   const open = new Map<string, { s: Promise<Session>; last: number; busy: number }>();
   const drop = (id: string) => {
@@ -515,7 +515,7 @@ const batonSeal = (env: Env, name = "shard"): Promise<BatonSeal> => {
   return storedSeal.seal;
 };
 
-function hranaSocket(request: Request, env: Env): Response {
+function hranaSocket(request: Request, env: Env, background?: (p: Promise<unknown>) => void): Response {
   const offered = (request.headers.get("sec-websocket-protocol") ?? "").split(",").map((p) => p.trim());
   const proto = ["hrana2", "hrana1"].find((p) => offered.includes(p));
   if (!proto) return new Response("hrana2 subprotocol required", { status: 400 });
@@ -525,11 +525,13 @@ function hranaSocket(request: Request, env: Env): Response {
   const cluster = sessionCluster(env);
   const timer = setInterval(() => cluster.sweep(), SESSION_IDLE_MS);
   // hello が期限までに届かない接続は閉じる (入口の安全の確認、指摘 4)。認証の前の接続が、資源を持ち続けないようにする。
-  const hello = setTimeout(() => server.close(1008, "hello timeout"), ENTRY_LIMITS.helloMs);
-  serveHranaSocket(server, {
+  const hello = setTimeout(() => socket.close(1008, "hello timeout"), ENTRY_LIMITS.helloMs);
+  const socket = serveHranaSocket(server, {
     authorize: (jwt) => authorized(env, "data", jwt),
     onHello: () => clearTimeout(hello),
     open: () => dbOn(cluster, 0, slowSink(env)),
+    background,
+    report: (e) => console.error("cf-d-infinity: hrana socket:", e),
     onClose: () => {
       clearTimeout(hello);
       clearInterval(timer);
@@ -544,14 +546,11 @@ let cached: { at: number; catalog: Catalog } | null = null;
 
 const sharedIds = new Map<string, { next: number; end: number }>();
 
-export async function dbFor(env: Env, token: number, background?: (p: Promise<unknown>) => void, name = "shard"): Promise<Db> {
-  return dbOn(clusterOf(env, undefined, name), token, slowSink(env, background, name), name === "shard");
+export async function dbFor(env: Env, token: number, background?: (p: Promise<unknown>) => void): Promise<Db> {
+  return dbOn(clusterOf(env), token, slowSink(env, background));
 }
 
-async function dbOn(cluster: Cluster, token: number, onStatement?: (s: StatementStat) => void, useCache = true): Promise<Db> {
-  if (!useCache) {
-    return new Db(cluster, { token, catalog: await cluster.catalog(), ids: sharedIds, onStatement });
-  }
+async function dbOn(cluster: Cluster, token: number, onStatement?: (s: StatementStat) => void): Promise<Db> {
   if (!cached || Date.now() - cached.at > 2000) cached = { at: Date.now(), catalog: await cluster.catalog() };
   return new Db(cluster, {
     token, catalog: cached.catalog, ids: sharedIds, onStatement,
@@ -602,32 +601,19 @@ export async function slowQueries(env: Env, limit = 50, name = "shard"): Promise
   return env.DINF_META.getByName(name).slowQueries(limit);
 }
 
-interface AdminReq {
-  cluster?: string;
-  shards?: number;
-  sql?: string;
-  parent?: string;
-  child?: string;
-  limit?: number;
-}
-
-async function admin(env: Env, path: string, b: AdminReq): Promise<unknown> {
-  if (typeof b !== "object" || b === null || Array.isArray(b)) throw new BadRequest(400, "request body must be a JSON object");
-  // 名前と数は Durable Object の名前と数になるので、形を確かめる (入口の安全の確認、指摘 8)。
-  const name = clusterName(b.cluster);
-  const cluster = clusterOf(env, shardCount(b.shards), name);
-  const scaler = env.DINF_AUTOSCALER.getByName(name);
-  switch (path) {
-    case "/admin/ddl": {
-      const sql = checkSql(b.sql);
-      // 上の /ddl と同じ理由で、Db の DDL を通す。
-      await new Db(cluster, { ids: sharedIds }).ddl(sql);
+async function admin(env: Env, r: AdminRequest): Promise<unknown> {
+  const name = r.cluster;
+  const cluster = clusterOf(env, r.shards, name);
+  switch (r.op) {
+    case "ddl": {
+      // 下の /ddl と同じ理由で、Db の DDL を通す。
+      await new Db(cluster, { ids: sharedIds }).ddl(r.sql);
       if (name === "shard") cached = null;
       // 表定義の epoch (段 3 から、表定義の版の数はない)。
       return (await cluster.catalog()).schema;
     }
-    case "/admin/split": return split(cluster, shardName(name, b.parent), shardName(name, b.child));
-    case "/admin/rowstats": {
+    case "split": return split(cluster, r.parent, r.child);
+    case "rowstats": {
       // 全シャードの内訳を合計する。同じ isolate の DO は表を共有するので、読んだら必ず消す。
       const cat = await cluster.catalog();
       const total: Record<string, { calls: number; rowsWritten: number; rowsRead: number }> = {};
@@ -639,19 +625,9 @@ async function admin(env: Env, path: string, b: AdminReq): Promise<unknown> {
       }
       return total;
     }
-    case "/admin/slow": {
-      const limit = b.limit === undefined ? 50 : b.limit;
-      if (typeof limit !== "number" || !Number.isFinite(limit)) throw new BadRequest(400, "limit must be a finite number");
-      return slowQueries(env, Math.trunc(limit), name);
-    }
-    case "/admin/status": return clusterStatus(env, name, b.shards);
-    default: throw new Error(`unknown admin path ${path}`);
+    case "slow": return slowQueries(env, r.limit, name);
+    case "status": return clusterStatus(env, name, r.shards);
   }
-}
-
-interface Statement {
-  sql: string;
-  params?: Value[];
 }
 
 const bearer = (request: Request) => request.headers.get("authorization")?.replace(/^Bearer /, "") ?? null;
@@ -671,11 +647,11 @@ export async function handle(request: Request, env: Env, ctx?: { waitUntil(p: Pr
   const path = new URL(request.url).pathname;
   const background = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
   // WebSocket は hello の jwt で認証する。ブラウザの WebSocket はヘッダを付けられないからである。
-  if (request.headers.get("upgrade")?.toLowerCase() === "websocket") return hranaSocket(request, env);
+  if (request.headers.get("upgrade")?.toLowerCase() === "websocket") return hranaSocket(request, env, background);
   if (path.startsWith("/admin/")) {
     if (!authorized(env, "admin", bearer(request))) return new Response("unauthorized", { status: 401 });
     try {
-      return Response.json(await admin(env, path, (await readJson(request)) as AdminReq));
+      return Response.json(await admin(env, decodeAdmin(path, await readJson(request))));
     } catch (e) {
       return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status: e instanceof BadRequest ? e.status : 400 });
     }
@@ -683,51 +659,37 @@ export async function handle(request: Request, env: Env, ctx?: { waitUntil(p: Pr
   if (!authorized(env, "data", bearer(request))) return new Response("unauthorized", { status: 401 });
   if (path === "/v3" || path === "/v2") return new Response(null, { status: 200 });
   try {
-    if (path === "/v3/pipeline" || path === "/v2/pipeline") {
-      const req = (await readJson(request)) as PipelineReq;
-      if (typeof req !== "object" || req === null || Array.isArray(req) || !Array.isArray(req.requests)) {
-        throw new BadRequest(400, "pipeline request must have a requests array");
+    switch (path) {
+      case "/v3/pipeline": case "/v2/pipeline":
+        return Response.json(await handlePipeline(await readJson(request), (token) => dbFor(env, token, background), await batonSeal(env)));
+      case "/ddl": {
+        const r = decodeDdl(await readJson(request));
+        // SQL の DDL と同じ経路を通す。Meta だけを更新すると、全シャードへの適用、UNIQUE の重複検査、
+        // グローバル index の backfill が抜け、index が書き込み専用のまま残る。
+        await (await dbFor(env, r.token, background)).ddl(r.sql);
+        cached = null;
+        return Response.json({ ok: true });
       }
-      checkCount(req.requests.length, "pipeline requests");
-      return Response.json(await handlePipeline(req, (token) => dbFor(env, token, background), await batonSeal(env)));
-    }
-    if (path !== "/ddl" && path !== "/sql" && path !== "/batch") return new Response("not found", { status: 404 });
-    // 引数の数の literal は、文面で INTEGER か REAL かを決める (numberLiterals。数字だけなら INTEGER で、64 ビットまで正確に読む)。
-    const body = (await readJson(request, numberLiterals)) as Statement & { token?: number; statements?: Statement[]; intMode?: unknown };
-    if (typeof body !== "object" || body === null || Array.isArray(body)) throw new BadRequest(400, "request body must be a JSON object");
-    const token = body.token ?? 0;
-    if (path === "/ddl") {
-      const sql = checkSql(body.sql);
-      // SQL の DDL と同じ経路を通す。Meta だけを更新すると、全シャードへの適用、UNIQUE の重複検査、
-      // グローバル index の backfill が抜け、index が書き込み専用のまま残る。
-      await (await dbFor(env, token, background)).ddl(sql);
-      cached = null;
-      return Response.json({ ok: true });
-    }
-    if (path === "/sql") {
-      const sql = checkSql(body.sql);
-      // 引数は jsonParams で値にする。値でない引数 (JSON の配列と object) は、文を実行する前に断る。
+      // 引数の数の literal は、文面で INTEGER か REAL かを決める (numberLiterals。数字だけなら INTEGER で、64 ビットまで正確に読む)。
       // 結果は D1 と同じ形で、INTEGER は本文の intMode の形である。JSON は bigint を書けないので、"number" か "string" だけを受ける
-      // (src/client/results.ts)。intMode は文を実行する前に確かめる。
-      const mode = intModeOf(body.intMode, true);
-      const params = jsonParams(body.params);
-      const db = await dbFor(env, token, background);
-      const r = await db.query(sql, params);
-      return Response.json({
-        columns: r.columns, rows: rowsOut(r.columns, r.values, mode), changes: r.changes, lastInsertRowid: rowidOut(r.lastInsertRowid, mode), token: db.token,
-      });
+      // (src/client/results.ts)。
+      case "/sql": {
+        const { sql, params, token, mode } = decodeSql(await readJson(request, numberLiterals));
+        const db = await dbFor(env, token, background);
+        const r = await db.query(sql, params);
+        return Response.json({
+          columns: r.columns, rows: rowsOut(r.columns, r.values, mode), changes: r.changes, lastInsertRowid: rowidOut(r.lastInsertRowid, mode), token: db.token,
+        });
+      }
+      case "/batch": {
+        const { statements, token, mode } = decodeBatch(await readJson(request, numberLiterals));
+        const db = await dbFor(env, token, background);
+        const out = await db.batch(statements);
+        const results = out.map((r) => ({ rows: rowsOut(r.columns, r.values, mode), changes: r.changes }));
+        return Response.json({ results, token: db.token });
+      }
+      default: return new Response("not found", { status: 404 });
     }
-    if (!Array.isArray(body.statements)) throw new BadRequest(400, "statements must be an array");
-    checkCount(body.statements.length, "statements");
-    const mode = intModeOf(body.intMode, true);
-    const statements = body.statements.map((s) => {
-      if (typeof s !== "object" || s === null || Array.isArray(s)) throw new BadRequest(400, "each statement must be an object");
-      return { sql: checkSql(s.sql), params: jsonParams(s.params) };
-    });
-    const db = await dbFor(env, token, background);
-    const out = await db.batch(statements);
-    const results = out.map((r) => ({ rows: rowsOut(r.columns, r.values, mode), changes: r.changes }));
-    return Response.json({ results, token: db.token });
   } catch (e) {
     return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status: e instanceof BadRequest ? e.status : 400 });
   }
