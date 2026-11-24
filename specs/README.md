@@ -3224,6 +3224,60 @@ HEAVY=1 のときだけ流すもの (どれも予想どおりの答え)。
 
 決定的な run は、`m23q_green_seq` の `resendStepsTest` (元の COMMIT が 2 回断られて 3 回目で確定し、古い範囲表の送り直しが、home の記録で移動の中止を 2 つ越えて、確定と答える) と、`m23q_today_seq` の `todayResendTest` (同じ順序で、いまの形の送り直しが、記録した中止を答えられる) の 2 本である。
 
+#### 1 シャードの確定と、参加者でない home (2026-11-24)
+
+実装より先に足した。下の「モデルにないもの」にあった、1 シャードの確定 (`commitLocal`) と、home が参加者でない形を、同じ本体に入れた。
+足した定数を外す (`SINGLE` = 0、`LOCAL` = 0) と、もとのインスタンスの状態数は変わらない (`m23q_green_seq` の 237、`m23q_green` の 541、`m23q_green_cont2` の 12,557、`m23q_calib_today` の 2,530、`m23q_calib_alone` の 81 を流して確かめた)。
+
+| 条件 (定数) | 意味 |
+|---|---|
+| `SINGLE` | 続き 1 が書く行。0 両方 (もとの舞台)。1 x1 だけ (P。動かない)。2 x2 だけ (Q から R へ動く)。続き 2 は、いつも両方を書く 2PC |
+| `ANCHOR` = 3 | home は Q (取引に 1 つ。x2 を持つのは移動の前だけ) |
+| `LOCAL` | 参加者が 1 つの続きの確定。0 いつも 2PC (モデルの anchor は記録を持つだけで、自分では prepare しないので、参加者でない home は、この形でそのまま表せる)。1 いつも 1 シャードの確定 (いまの `commitLocal`。2PC の ID も記録も使わない)。2 案 A: 参加者の持ち主が home のときだけ 1 シャードの確定で、そうでなければ home を anchor にした 2PC。3 赤 (下の `m23q_local_red_skip`) |
+| `LOCAL_REC` | 1 シャードの確定は、確定を、続きの鍵 (2PC と同じ「取引の ID # 続きの指紋 # 試みの回数」) の記録として home に残す |
+| `LOCAL_TOMB` | 1 シャードの確定は、やり直せない断りを、鍵の中止の記録として残してから答える |
+
+規則。
+
+- 1 シャードの確定も、2PC と同じ鍵の列を使い、先に home の記録を見る (確定なら確定、移動の中止なら次の番号へ、ほかの中止なら同じ失敗)。同じ鍵の 2PC の実行が home で走っていれば、その決着を待つ。
+- 確かめと適用は、home の 1 つの同期区間である。通れば、確定を鍵の記録として残す。
+- やり直せない断りは、鍵の中止の記録として残してから答える。
+- 範囲の移動で断られた 1 シャードの確定は、記録を残さない。Worker は、範囲表を取り替えて、同じ番号でやり直す。試みの番号は、home が記録した中止だけで進む。
+- 参加者が home でなければ、home を anchor にした 2PC にする。home は prepare せず、参加者の prepare の後で c を決め、記録する。
+
+| 種類 | インスタンス | 性質 | 到達状態数 (distinct) | 確かめること |
+|---|---|---|---|---|
+| green | `m23q_out_seq` | `seqGreen` | 151 | home (P) は参加者でない (続き 1 は x2 だけ)。答えの後の送り直し |
+| witness | `m23q_out_seq` | `witnessHomeOutside` | 21 | 参加者でない home を anchor にした 2PC が確定する |
+| green | `m23q_out` | `resendGreen` | 305 | 同じく、並んで走る送り直し |
+| live | `m23q_out` | `waitEnds` | 305 | 活性 |
+| green | `m23q_out_cont2` | `contGreenPar` | 3,538 | 同じく、中身の違う続きと送り直し |
+| green | `m23q_local_seq` | `seqGreen` | 133 | home (Q) は移動の前だけ参加者。前の範囲表では 1 シャードの確定、後の範囲表では home を anchor にした 2PC (参加者 R) |
+| witness | `m23q_local_seq` | `witnessLocalThenResend` | 57 | 1 シャードの確定の後、移動の後の範囲表の送り直しが、home の記録で確定と答える |
+| green | `m23q_local` | `resendGreen` | 285 | 並んで走る送り直し |
+| live | `m23q_local` | `waitEnds` | 285 | 活性 |
+| green | `m23q_local_same_tick` | `busyNotAfterCommit` | 616 | 同じ刻みの送り直し |
+| green | `m23q_local_cont2` | `contGreenPar` | 3,174 | 中身の違う続きと送り直し |
+| green | `m23q_local_seq_wide` | `seqGreen` | 368 | 時刻を 0〜5 に広げた形 |
+| green | `m23q_local_p_cont2_seq` | `contGreen` | 1,218 | home (P) で、いつも 1 シャードの確定 (続き 1 は x1 だけ)。続き 2 の intent で断られた続きは、後でも確定しない |
+| witness | `m23q_local_p_cont2_seq` | `witnessLocalRefusedTwice` | 138 | 断られた 1 シャードの確定の送り直しが、記録した中止を答える |
+| green | `m23q_local_p_cont2` | `contGreenPar` | 626 | 同じく、並んで走る送り直し |
+| red | `m23q_local_red_no_rec` | `noWrongRefusal` | 53 で反例 | 確定の記録を残さない。2PC の形で届いた送り直しが、確定した版と競合する |
+| red | `m23q_local_red_no_tomb` | `refusalFinal` | 373 で反例 | 断りの記録を残さない。理由だった intent が移動の中止で消えた後、送り直しが確定する |
+| red | `m23q_local_red_skip` | `noWrongRefusal` | 132 で反例 | 移動で断られた 1 シャードの確定が、記録のない番号を飛ばす。送り直しが、その番号で別の試みを始める |
+| red | `m23q_local_red_away` | `noWrongRefusal` | 46 で反例 | 参加者が home でなくても 1 シャードの確定にする (「いまの穴を残す」案)。home に記録がない |
+| red | `m23q_local_today_seq` | `noWrongRefusal` | 46 で反例 | いまの形。範囲の移動がなくても、送り直しは、自分が確定した版と競合する (`todayLocalTest`) |
+| red | `m23q_local_today_cont2_seq` | `refusalFinal` | 29 で反例 | いまの形。断られた 1 シャードの確定が、送り直しで確定する |
+
+決まった順の run は `m23q_local_seq` の `localResendTest` と `localMovedTest`、`m23q_local_p_cont2_seq` の `localRefusedTest`、`m23q_local_today_seq` の `todayLocalTest` である。
+この 21 件は、1 件ずつ流した (4 workers、heap 2.5 GB。合わせて 16 分ほど)。`check.sh` を通しては流していない。下の件数と時間は、この 21 件を足す前のものである。
+
+この節のモデルにないもの。
+
+- 同じ鍵の 2PC の実行が走っている間に届く 1 シャードの確定。この舞台では起きない (2PC の形になるのは移動が始まった後の範囲表で、そのとき Q は 1 シャードの確定を移動で断る)。範囲が home へ戻る形で起き得るので、実装は待たせるが、モデルは戻る移動を持たない。
+- 書き込みのない 1 シャードの確定 (行ロックを取って読んだだけの取引)。
+- 記録の寿命 (1 シャードの確定の記録を何で持ち、いつまで残すか)。
+
 `check.sh` の M23q の節 (HEAVY なし) は 24 件 (TLC 22 と `run` の試験 2 モジュール) で、272 秒かかった (3 workers、heap 2.5 GB)。HEAVY を含めると 44 件で、516 秒である。
 反例までの状態数は、3 workers の走りごとに少し変わる (緑の状態数は変わらない)。
 
@@ -3237,7 +3291,7 @@ HEAVY=1 のときだけ流すもの (どれも予想どおりの答え)。
 
 モデルにないもの。
 
-- 1 シャードの確定 (`commitLocal`)。続きの参加者が全部動く形 (P は動かない)。home が参加者でない形 (モデルの home は、参加者の P である。記録は参加者のデータとは別に持つので、振る舞いは同じと読んでいる)。
+- 続きの参加者が全部動く形 (P は動かない)。1 シャードの確定 (`commitLocal`) と、home が参加者でない形は、2026-11-24 に足した (上の「1 シャードの確定と、参加者でない home」)。
 - 記録と版の寿命 (M10 の GC、変更ログの保持)。ほかの接続の書き込み。
 - 試みの間にいる実行を anchor が覚える仕組み (元の実行の SQLITE_BUSY を消す形)。
 

@@ -1267,6 +1267,28 @@ red     $f m23q_today_cont2_seq refusalFinal            # いまの形: 範囲�
 witness $f m23q_green_seq witnessResendStepped          # 送り直しが、home の記録で移動の中止を越えて、確定と答える
 green   $f m23q_green_seq_wide seqGreen                 # 時刻を 0〜5 に広げる: 元の実行の SQLITE_BUSY の後の送り直しも、確定の後の送り直しも
 witness $f m23q_green_seq_wide witnessResendAfterBusy   # 元の実行が SQLITE_BUSY を答えた後の送り直しが確定する (0〜3 の時刻では届かない)
+# 1 シャードの確定 (commitLocal) と、参加者でない home (2026-11-24。実装より先)。続き 1 の参加者は 1 つ
+green   $f m23q_out_seq seqGreen                        # home (P) は参加者でない: どの試みも、home を anchor にした 2PC
+witness $f m23q_out_seq witnessHomeOutside              # 参加者でない home を anchor にした 2PC が確定する
+green   $f m23q_out resendGreen                         # 同じく、並んで走る送り直し
+live    $f m23q_out waitEnds
+green   $f m23q_out_cont2 contGreenPar                  # 同じく、中身の違う続きと送り直し
+green   $f m23q_local_seq seqGreen                      # home (Q) は移動の前だけ参加者: 前は 1 シャードの確定、後は home を anchor にした 2PC
+witness $f m23q_local_seq witnessLocalThenResend        # 1 シャードの確定の後、移動の後の範囲表の送り直しが、home の記録で確定と答える
+green   $f m23q_local resendGreen
+live    $f m23q_local waitEnds                          # 活性: 1 シャードの確定は、同じ鍵の 2PC の決着を待って終わる
+green   $f m23q_local_same_tick busyNotAfterCommit
+green   $f m23q_local_cont2 contGreenPar
+green   $f m23q_local_seq_wide seqGreen
+green   $f m23q_local_p_cont2_seq contGreen             # いつも home での 1 シャードの確定。続き 2 の intent で断られた続きは、後でも確定しない
+witness $f m23q_local_p_cont2_seq witnessLocalRefusedTwice  # 断られた 1 シャードの確定の送り直しが、記録した中止を答える
+green   $f m23q_local_p_cont2 contGreenPar
+red     $f m23q_local_red_no_rec noWrongRefusal         # 1 シャードの確定が、確定の記録を残さない: 2PC の形で届いた送り直しが、確定した版と競合する
+red     $f m23q_local_red_no_tomb refusalFinal          # 断りの記録を残さない: 理由だった intent が中止で消えた後、送り直しが確定する
+red     $f m23q_local_red_skip noWrongRefusal           # 移動で断られた 1 シャードの確定が、記録のない番号を飛ばす: 送り直しが、その番号で別の試みを始める
+red     $f m23q_local_red_away noWrongRefusal           # 参加者が home でなくても 1 シャードの確定にする (穴を残す案): home に記録がない
+red     $f m23q_local_today_seq noWrongRefusal          # いまの形: 移動がなくても、送り直しは、自分が確定した版と競合する
+red     $f m23q_local_today_cont2_seq refusalFinal      # いまの形: 断られた 1 シャードの確定が、送り直しで確定する
 # 案 B (比べた案): ID は「取引の ID # 続きの指紋 # 実行ごとの印と回数」、参加者が続きの別の試みを見分け、wait-die で待つ
 green   $f m23q_parts resendGreen
 live    $f m23q_parts waitEnds                          # 活性: wait-die の待ちは終わる
@@ -1294,7 +1316,7 @@ if [ "${HEAVY:-0}" = "1" ]; then                        # 写しの確かめ、�
   witness $f m23q_green witnessBusyThenResendCommits
   witness $f m23q_parts witnessSiblingWait              # 送り直しの試みが、元の決まっていない試みに当たって断り、その決着を待って確定と答える
 fi
-for m in m23q_green_seq m23q_today_seq; do tests $f $m; done
+for m in m23q_green_seq m23q_today_seq m23q_local_seq m23q_local_p_cont2_seq m23q_local_today_seq; do tests $f $m; done
 
 echo "== M23i guard across move (取引が読んだ表を DROP する前の確かめを、範囲の移動をまたいで通す。実装より先に書いたモデル)"
 f=m23i_guard_across_move.qnt
