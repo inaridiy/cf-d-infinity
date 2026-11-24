@@ -27,11 +27,14 @@
 //                        終わりの覚え (ended) はメモリにしかないので、再起動の後に届いた前の試みの abort が、intent の行のロックを、終わった
 //                        取引に与え直す (test/open/ended-transaction-relocked-after-restart.test.ts。番号はまだない)。問題 69 ではないので、
 //                        伏せない。
+//   "relocked after move"     取引が書いた行のロックが、運ばれずに現れ、そのシャードは、取引の intent を pull で受け取っている。終わりの
+//                        覚えは intent と一緒に動かないので、遅れた abort が、intent を運んだ先で、終わった取引に与え直す
+//                        (test/open/moved-intent-relocked-after-end.test.ts。番号はまだない)。伏せない。
 //   "leak"               上のどれでもない。知られていない欠陥である。伏せない。
 import { lockIdOf, type ShardKernel } from "../src/shard/kernel";
 import type { Rpc, SimCluster } from "./sim";
 
-export type LeakClass = "problem 69" | "relocked after restart" | "leak" | "lost end message" | "outcome unknown" | "txn id reused";
+export type LeakClass = "problem 69" | "relocked after restart" | "relocked after move" | "leak" | "lost end message" | "outcome unknown" | "txn id reused";
 /** 既定の実行で伏せて数える、未解決の問題 69 の形。OPEN=1 では伏せない。 */
 export const KNOWN_CARRIED_AFTER_COMMIT: LeakClass = "problem 69";
 /** 例外と決めてある形 (欠陥ではない。数えるだけ)。 */
@@ -76,6 +79,8 @@ interface Rec {
   writes: Set<string>;
   /** シャードごとの、pull の応答で運ばれてきたロックの鍵。 */
   carried: Map<string, Set<string>>;
+  /** シャードごとの、pull の応答で運ばれてきた intent の行の鍵。 */
+  intents: Map<string, Set<string>>;
   due?: number;
   seen: Set<string>;
   /** この取引の要求と、運ばれた intent とロックの記録 (新しいものから TRAIL 個)。見つけたものの説明に使う。 */
@@ -131,7 +136,7 @@ export class LockLeakWatch {
   private rec(id: string): Rec {
     let r = this.recs.get(id);
     if (!r) {
-      r = { first: this.c.time, open: 0, commitOk: false, commitFailed: false, unlockSent: false, unlockOpen: 0, reused: false, lost: [], writes: new Set(), carried: new Map(), seen: new Set(), trail: [] };
+      r = { first: this.c.time, open: 0, commitOk: false, commitFailed: false, unlockSent: false, unlockOpen: 0, reused: false, lost: [], writes: new Set(), carried: new Map(), intents: new Map(), seen: new Set(), trail: [] };
       this.recs.set(id, r);
     }
     return r;
@@ -174,8 +179,14 @@ export class LockLeakWatch {
         if (r.ended) this.schedule(id, r);
       }
       for (const i of intentsIn(out)) {
-        const r = this.recs.get(lockIdOf(i.txn));
-        if (r) this.note(r, `${m.to} => ${m.from} pull answer carries the intent of ${i.txn.slice(lockIdOf(i.txn).length)} on ${i.tbl} ${i.pk}`);
+        const id = lockIdOf(i.txn);
+        const r = this.rec(id);
+        const at = r.intents.get(m.from) ?? new Set<string>();
+        at.add(lockKey(i.tbl, i.pk));
+        r.intents.set(m.from, at);
+        this.note(r, `${m.to} => ${m.from} pull answer carries the intent of ${i.txn.slice(id.length)} on ${i.tbl} ${i.pk}`);
+        // 終わった取引の intent が、いま運ばれた。遅れた abort が、運んだ先で与え直すことがある。届いた後に、もう一度見る。
+        if (r.ended) this.schedule(id, r);
       }
       return;
     }
@@ -280,6 +291,7 @@ export class LockLeakWatch {
       : r.reused ? "txn id reused"
       : r.commitOk && !r.unlockSent && carried && !written ? KNOWN_CARRIED_AFTER_COMMIT
       : !carried && written && this.c.restartLog.some((x) => x.id === shard && x.at >= r.first) ? "relocked after restart"
+      : !carried && (r.intents.get(shard)?.has(key) ?? false) ? "relocked after move"
       : "leak";
     const now = this.c.time;
     const restarts = this.c.restartLog.filter((x) => x.at >= r.first).map((x) => `${x.id}@${x.at}`);

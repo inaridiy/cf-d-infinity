@@ -10,8 +10,9 @@
 //
 // 問題 69 (運んだロックが COMMIT の後に残る) とは形が違う。移動はなく、取引は unlock で終わっている。不変条件は同じ F の「終わった取引の
 // ロックは残らない」で、持ち主は、シャードの「取引の終わり」である。終わりの覚えがメモリにしかないので、再起動をまたいで、与え直しを
-// 止められない。直し方の候補は、設計の文書 (docs/design-refresh-across-move.md の「取引の終わりと、運んだロック」) に書いた。
-// 再起動は故障なので、lease の期限で切れるロックが残ることを、例外と決めることもできる (持ち主の判断)。直したら test/ へ移す。
+// 止められない。モデルは specs/m23r_lock_end.qnt の m23rw_core (m23rw_red_restart が、この順。終わりが intent から行ロックの持ち主を消す
+// 規則 STRIP が塞ぐ)。設計と、持ち主の判断は、docs/design-refresh-across-move.md の「取引の終わりと、運んだロック」にある。再起動は故障
+// なので、lease の期限で切れるロックが残ることを、例外と決めることもできる。直したら test/ へ移す。
 import { describe, expect, it } from "vitest";
 import { Db } from "../../src/client/db";
 import { keyString } from "../../src/keys";

@@ -979,8 +979,20 @@ witness $f m23r_lost_unlock witnessLeftover             # 失われた unlock �
 witness $f m23r_red_today witnessToday                  # いまの実装: 確定した取引のロックが、新しい持ち主に残る
 live    $f m23r_live endsDelivered                      # 活性: 飛んでいる終わりは、いつか全部届く (戻り)
 live    $f m23r_live_chain endsDelivered                # 同上 (鎖、案 B、転送が 1 つ失われる)
+# 取引が書いた行 (intent)。終わりは、運んだ intent にも届かなければならない (m23rw_core)
+green   $f m23rw_green m23rwSafe                        # unlock を、運んだ intent の先へも転送し、終わりを受けたシャードは、intent から行ロックの持ち主を消す。再起動 1 回
+green   $f m23rw_red_today openProtected                # いまの実装でも、開いている取引の行は、ロックか intent に守られている
+green   $f m23rw_red_today noOrphan
+red     $f m23rw_red_today endReleasesW                 # いまの実装: 失敗した COMMIT の unlock が、運んだ intent の先へ届かず、遅れた abort が与え直す (test/open/moved-intent-relocked-after-end.test.ts)
+red     $f m23rw_red_restart endReleasesW               # いまの実装、移動なし: 再起動が終わりの覚えを消し、遅れた abort が与え直す (test/open/ended-transaction-relocked-after-restart.test.ts)
+red     $f m23rw_red_strip_only endReleasesW            # 持ち主を消すだけ: 先に届いた abort が運んだ先で与え直したロックを、放すものがない
+red     $f m23rw_red_fwd_only endReleasesW              # 転送するだけ: unlock が、intent が動く前に届くと、転送する先がまだない
+witness $f m23rw_green witnessRegrantRetry              # 中止された試みの abort が運んだ先で与え直し、やり直しの prepare が通って、確定する
+witness $f m23rw_green witnessEndFollowsIntent          # 失敗した COMMIT の後、遅れた abort は、運んだ先で与え直さない
+witness $f m23rw_green witnessRegrantThenEnd            # 先に与え直したロックを、転送された unlock が放す
+live    $f m23rw_live endsDelivered
 for m in m23r_green m23r_green_chain m23r_green_return m23r_green_anchor m23r_green_retry m23r_red_today m23r_red_no_early \
-         m23r_red_abort_ends m23r_red_memory_record m23r_red_best_effort; do tests $f $m; done
+         m23r_red_abort_ends m23r_red_memory_record m23r_red_best_effort m23rw_green m23rw_red_today m23rw_red_restart m23rw_red_fwd_only; do tests $f $m; done
 
 echo "== M23f statement snapshot (Worker の 1 つの文の要求は、どれも、その試みを計画した範囲表で区間を切る。実装より先に書いたモデル)"
 f=m23f_statement_snapshot.qnt

@@ -5,7 +5,7 @@ import { split } from "../src/autoscaler";
 import { Db } from "../src/client/db";
 import { keyString } from "../src/keys";
 import { ownerOf, regionsOf, SUBSLOTS, tokenOf } from "../src/routing";
-import { countLeaks, KNOWN_CARRIED_AFTER_COMMIT, watchLockLeaks } from "./lock-leaks";
+import { countLeaks, KNOWN_CARRIED_AFTER_COMMIT, unmaskedLeaks, watchLockLeaks } from "./lock-leaks";
 import { prng, SimCluster } from "./sim";
 
 const ROWS = 60;
@@ -62,6 +62,44 @@ async function run(o: { moves: boolean; end: "commit" | "rollback"; watch: boole
   return { report: watch?.finish(), fingerprint: c.fingerprint(), X: key(X) };
 }
 
+/**
+ * 失敗した COMMIT の後の、遅れた abort (test/open/ended-transaction-relocked-after-restart.test.ts と
+ * test/open/moved-intent-relocked-after-end.test.ts の順序)。取引 L は、s0 の行 X を書き、s1 の行 R を読み、s1 の行 Y を書く。別の接続が R を
+ * 書くので、COMMIT は断られる。s0 への abort を止め、unlock の後に、s0 を再起動するか、X の範囲を s2 へ動かしてから、abort を通す。
+ */
+async function runFailed(then: "nothing" | "restart" | "move") {
+  const c = new SimCluster({ shards: 2 });
+  const watch = watchLockLeaks(c);
+  const db = new Db(c);
+  await db.ddl("CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
+  await db.query(`INSERT INTO a VALUES ${Array.from({ length: ROWS }, (_v, i) => `(${i + 1}, ${(i + 1) * 10})`).join(", ")}`);
+  await c.settle();
+  const { routing } = await c.catalog();
+  const own = (id: number) => ownerOf(routing, key(id));
+  const ids = Array.from({ length: ROWS }, (_v, i) => i + 1).sort((a, b) => token(a) - token(b));
+  const X = ids.filter((id) => own(id) === "s0").at(-1)!;
+  const [R, R2, Y] = ids.filter((id) => own(id) === "s1") as [number, number, number];
+  const cut = Math.floor(token(X) / SUBSLOTS) * SUBSLOTS;
+  const range = { start: cut, end: regionsOf(routing, "s0").find((x) => token(X) >= x.start && token(X) < x.end)!.end };
+
+  const L = new Db(c, { retries: 0 });
+  await L.query("BEGIN");
+  await L.query("UPDATE a SET v = v + 1 WHERE id = ?", [X]);
+  for (const id of [R, R2]) await L.query("SELECT v FROM a WHERE id = ?", [id]);
+  await L.query("UPDATE a SET v = v + 1 WHERE id = ?", [Y]);
+  await new Db(c).query("UPDATE a SET v = v + 1000 WHERE id = ?", [R]);
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  c.net.gate = (m) => (m.method === "abort" && m.to === "s0" ? held : undefined);
+  await L.query("COMMIT").catch(() => undefined);
+  if (then === "restart") c.restart("s0");
+  if (then === "move") await split(c, "s0", "s2", { range });
+  release();
+  await c.sleep(50);
+  await c.settle();
+  return { report: watch.finish(), X: key(X) };
+}
+
 describe("the check for row locks of ended transactions", () => {
   it("finds the carried lock that outlives COMMIT, and classes it as problem 69", async () => {
     const r = await run({ moves: true, end: "commit", watch: true });
@@ -74,6 +112,17 @@ describe("the check for row locks of ended transactions", () => {
       expect(r.report!.leaks.map((l) => l.message)).toEqual([]);
       expect(r.report!.ended).toBeGreaterThan(0);
     }
+  });
+  it("finds the lock a late abort gives back to an ended transaction, after a restart and after a move, and does not class it as problem 69", async () => {
+    expect((await runFailed("nothing")).report.leaks.map((l) => l.message)).toEqual([]);
+    const restarted = await runFailed("restart");
+    expect(countLeaks(restarted.report)).toEqual({ "relocked after restart": 1 });
+    expect(restarted.report.leaks[0]).toMatchObject({ shard: "s0", pk: restarted.X, endedBy: "unlock", carried: false, written: true });
+    const moved = await runFailed("move");
+    expect(countLeaks(moved.report)).toEqual({ "relocked after move": 1 });
+    expect(moved.report.leaks[0]).toMatchObject({ shard: "s2", pk: moved.X, endedBy: "unlock", carried: false, written: true });
+    expect(unmaskedLeaks(restarted.report)).toHaveLength(1);
+    expect(unmaskedLeaks(moved.report)).toHaveLength(1);
   });
   it("does not change the run: the same RPCs with and without the check", async () => {
     for (const o of [{ moves: true, end: "commit" }, { moves: true, end: "rollback" }] as const) {

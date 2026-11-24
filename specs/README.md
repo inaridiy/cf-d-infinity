@@ -1948,7 +1948,7 @@ M23e の 6 つの条件のうち、この組み立てで外して確かめたの
 - 3 回以上の移動、取引 2 件、行ロックの待ち行列と wound-wait (M9)。
 - 記録の gc (`gcCarried`)。記録は、unlock の転送と規則 2 でだけ消える。
 
-### M23r `m23r_lock_end.qnt` — 取引の終わりを、運んだ行ロックへ伝える。2PC の finalize も、unlock と同じ道で転送する (未解決の問題 69)
+### M23r `m23r_lock_end.qnt` — 取引の終わりを、運んだ行ロックと、運んだ intent へ伝える (未解決の問題 69 と、同じ不変条件の 2 つの形)
 
 2026-11-24 に書いた。
 実装より先に書いたモデルである。
@@ -2017,13 +2017,47 @@ witness は 9 本で、どれも到達した (`witnessCarriedCommit`、`witnessE
 決定的な run は 10 の module に 13 本ある。
 2026-11-24 に、TLC を 1 本ずつ、heap 2500m、worker 4 で流した (1 本 15 秒ほど)。
 
-抽象化で落としたもの。
+**取引が書いた行 (`m23rw_core`)**。
+上の core の行は、取引が読んだだけの行で、intent がない。
+同じファイルの 2 つめの core は、取引が書いた行 w を見る。
+prepare は w に intent を置いてロックを放し、intent は行ロックの持ち主を保存していて、中止は、intent を消して、ロックを与え直す (M24d の `KEEP_LOCKS` の形 2)。
+終わった取引には与え直さないが、その覚え (`ended`) は、シャードごとの、メモリのものである。
+pull は intent を運び、abort と finalize は、運んだ intent の先へ転送される (いまの `forwards`)。ロックは、prepare が放したので、運ばれず、運んだロックの記録もない。
+移動は 1 回 (P → C)、試みは 2 回まで、取引は、確定するか、失敗した COMMIT (abort と unlock) か ROLLBACK で終わる。
+取引がシャードで終わる場所の一覧 (設計の文書) から予想した 2 つの形が、赤になり、どちらも再現がある。
+
+| 規則 | 中身 | 外した形 | 破れる性質 |
+|---|---|---|---|
+| `STRIP` | 終わり (unlock) を受けたシャードは、その取引の intent から、行ロックの持ち主を消す (保存する)。持ち主のない intent の abort は、与え直さない。先に届いた終わりを覚えていれば、届いた intent からも消す | `m23rw_red_fwd_only` (故障なし)、`m23rw_red_restart` (移動なし、再起動 1) | `endReleasesW` |
+| `INTENT_FWD` | 終わり (unlock) は、運んだ intent の記録の先へも転送する | `m23rw_red_strip_only` | `endReleasesW` |
+| (どちらもない) | いまの実装 | `m23rw_red_today` | `endReleasesW` |
+
+2 つとも要る。
+unlock が、intent が動く前に届けば、転送する先はまだなく、その後で動いた intent の abort が、運んだ先で与え直す (`m23rw_red_fwd_only`。`test/open/moved-intent-relocked-after-end.test.ts` は、この順である)。印を intent に書けば、印は intent と一緒に動く。
+abort が先に届いて、運んだ先で与え直した後の unlock は、運んだ先へ届かなければならない (`m23rw_red_strip_only`)。
+`STRIP` は、再起動で終わりの覚えが消える形 (`m23rw_red_restart`。`test/open/ended-transaction-relocked-after-restart.test.ts`) も塞ぐ。
+開いている取引の行は、どの形でも、ロックか intent に守られ続ける (`openProtected`)。中止された試みの abort が、運んだ先で与え直し、やり直しの prepare が通る (`witnessRegrantRetry`)。
+
+| モデル | 性質 | 定数 | 到達状態数 (distinct) | 深さ | 結果 |
+|---|---|---|---|---|---|
+| `m23rw_green` | `m23rwSafe` (`endReleasesW`、`openProtected`、`noOrphan`) | 再起動 1 | 2,801 | 18 | No violation |
+| `m23rw_red_today` | `openProtected`、`noOrphan` | 規則なし、再起動 0 | 684 | 16 | No violation |
+| `m23rw_red_today` | `endReleasesW` | 同上 | 515 で反例 | — | 反例 |
+| `m23rw_red_restart` | `endReleasesW` | `STRIP` なし、再起動 1 | 343 で反例 | — | 反例 |
+| `m23rw_red_strip_only` | `endReleasesW` | `INTENT_FWD` なし | 732 で反例 | — | 反例 |
+| `m23rw_red_fwd_only` | `endReleasesW` | `STRIP` なし、再起動 0 | 815 で反例 | — | 反例 |
+| `m23rw_live` | `endsDelivered` | 再起動 0 | 844 | 17 | No violation |
+
+witness は 3 本で、どれも到達した (`witnessRegrantRetry`、`witnessEndFollowsIntent`、`witnessRegrantThenEnd`)。決定的な run は 4 つの module に 5 本ある。
+この core の抽象化。移動は 1 回で、鎖と戻りはない。finalize の転送の失敗はない。読んだだけの行と書いた行を、1 つの取引に並べていない (2 つの core は別々である)。`STRIP` の印は、書いたら保存されるものとした (実装では、印を書いた unlock は、保存を待ってから答える必要がある)。
+
+抽象化で落としたもの (読んだだけの行の core)。
 時刻と lease はない (失われた終わりの先のロックが lease の期限で切れることは、M23e の `KEEP_LEASE` と M25 に任せた)。
 行は 1 つで、取引は 1 つである (行ごとの記録と、2 つのシャードが互いへ運んだ記録を持つ形は、M23n が確かめた)。
 unlock は、ロックを取ったシャードにだけ送る (実装の Worker は、読んだ範囲を持つシャードにも送る。送る先が増えても、終わりが早く届くだけである)。
 受け取り中のシャードの再起動は入れていない (実装では、子が pull をやり直し、親は、そのときの写しからロックを載せ直す。モデルの pull の応答は 1 回きりである)。
 finalize の重複した配達は、案 B の、失われた転送のやり直しでだけ起きる。
-intent のある行 (取引が書いた行) のロックと、中止が与え直すロックは、M24d のままで、ここにはない。終わった取引に、再起動の後の abort がロックを与え直す形 (`test/open/ended-transaction-relocked-after-restart.test.ts`) は、このモデルの外である。
+intent のある行 (取引が書いた行) は、上の 2 つめの core が見る。
 
 ### M23f `m23f_statement_snapshot.qnt` — Worker の 1 つの文の要求は、どれも、その試みを計画した範囲表で区間を切る (未解決の問題 37 の続き)
 

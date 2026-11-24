@@ -462,3 +462,297 @@ module m23r_lost_unlock {
   import m23r_core(END_FWD = true, UNLOCK_FWD = true, EARLY = true, ENDED_GATE = false, ABORT_ENDS = false, DURABLE = true, RETRY = true,
                    PATH = 0, ANCHOR = 0, RESTARTS = 0, LOSE = 1, ABORTS = 1).*
 }
+
+// ---- 取引が書いた行 (intent)。終わりは、運んだ intent にも届かなければならない -------------------------------------------------
+//
+// 上の core の行 x は、取引が読んだだけの行で、intent がない。ここでは、取引が書いた行 w を見る (2026-11-24 に、取引がシャードで終わる
+// 場所の一覧から予想し、test/open/moved-intent-relocked-after-end.test.ts と test/open/ended-transaction-relocked-after-restart.test.ts
+// で再現した 2 つの形)。
+// prepare は、w に intent を置き、w のロックを放す。intent は、行ロックの持ち主を保存していて、中止 (abort) は、intent を消して、ロックを
+// 与え直す (M24d の KEEP_LOCKS の形 2)。終わった取引には与え直さない (シャードの、メモリの覚え ended)。pull は intent を運び、abort と
+// finalize は、運んだ intent の先へ転送される (いまの実装の forwards)。ロックは、prepare が放したので、運ばれず、運んだロックの記録もない。
+// いまの実装の unlock は、運んだロックの記録の先へだけ転送するので、intent を運んだ先は、取引が終わったことを知らない。失敗した COMMIT の
+// unlock の後に、遅れた abort が、運んだ先で、終わった取引にロックを与え直す。移動がなくても、unlock を受けたシャードが再起動すると、覚えが
+// 消えて、同じことが起きる。
+//
+// 規則。
+//   INTENT_FWD  終わり (unlock) は、運んだ intent の記録の先へも転送する (運んだロックの記録の先と同じ道)
+//   STRIP       終わりを受けたシャードは、その取引の intent から、行ロックの持ち主を消す (保存する)。持ち主のない intent の abort は、
+//               ロックを与え直さない。ロックより先に届いた終わりを覚えていれば (EARLY)、届いた intent からも消す
+// 2 つとも要る。unlock が、intent が動く前に届けば、転送する先はまだない (STRIP が要る。印は intent と一緒に動く)。abort が先に届いて、
+// 運んだ先で与え直した後の unlock は、運んだ先へ届かなければならない (INTENT_FWD が要る)。
+// 移動は 1 回 (P → C)。取引の試みは 2 回まで (1 回目が中止され、やり直せる)。
+// invariant
+//   endReleasesW   取引が終わり、飛んでいる要求と移動がなければ、どのシャードにも、取引のロックはない (再起動のある走りでも)
+//   openProtected  取引が開いている間、w は、持ち主で、ロックか intent に守られている (故障のない走りで)
+//   noOrphan       取引が終わり、飛んでいる要求と移動がなければ、どのシャードにも、取引の intent は残らない
+module m23rw_core {
+  const INTENT_FWD: bool
+  const STRIP: bool
+  const EARLY: bool
+  const RESTARTS: int
+
+  pure val Q = 0
+  pure val P = 1
+  pure val C = 2
+  pure val SHARDS = Set(P, C)
+  pure val K_FIN = 1
+  pure val K_UNLOCK = 2
+  pure val K_ABORT = 3
+  // via: 転送なら 1 (移動の番号)、Worker と anchor が送ったものは 0。att: 2PC の試みの番号 (unlock は 0)
+  type Msg = { kind: int, to: int, via: int, att: int }
+  // intent: 試みの番号 (0 はない) と、行ロックの持ち主が残っているか
+  type Intent = { att: int, owner: bool }
+
+  var pc: int                     // 0 ロックの前、1 開いている、2 prepare の後、3 確定した、4 失敗した COMMIT か ROLLBACK (unlock を送った)
+  var att: int                    // 次の試みの番号
+  var view: int
+  var home: int
+  var part: int
+  var moved: bool                 // 移動を始めた
+  var phase: int                  // 0 ない、1 fence の後、2 pull の後、3 届いた
+  var payLock: bool
+  var payIntent: Intent
+  var lock: int -> bool
+  var intent: int -> Intent
+  var ended: int -> bool          // メモリ
+  var early: int -> bool          // メモリ: ロックより先に届いた終わり
+  var lrec: bool                  // P が、ロックを C へ運んだ記録
+  var irec: bool                  // P が、intent を C へ運んだ記録
+  var msgs: Set[Msg]
+  var restarts: int
+  var regranted: bool             // ghost: abort が、ロックを与え直した
+  var retried: bool               // ghost: 中止された試みの後に、もう一度 prepare した
+
+  pure val none: Intent = { att: 0, owner: false }
+  val owner = if (moved and (phase == 0 or phase == 3)) C else P
+  val flying = phase == 1 or phase == 2
+  val quiet = msgs == Set() and phase == 0
+  val anyLock = SHARDS.exists(s => lock.get(s))
+
+  action init = all {
+    pc' = 0, att' = 1, view' = P, home' = P, part' = P, moved' = false, phase' = 0, payLock' = false, payIntent' = none,
+    lock' = SHARDS.mapBy(_ => false), intent' = SHARDS.mapBy(_ => none), ended' = SHARDS.mapBy(_ => false), early' = SHARDS.mapBy(_ => false),
+    lrec' = false, irec' = false, msgs' = Set(), restarts' = 0, regranted' = false, retried' = false,
+  }
+  action keepMove = all { moved' = moved, phase' = phase, payLock' = payLock, payIntent' = payIntent, lrec' = lrec, irec' = irec }
+  action keepShards = all { lock' = lock, intent' = intent, ended' = ended, early' = early }
+  action keepRest = all { restarts' = restarts, regranted' = regranted }
+
+  // w を書く (悲観の書き込みは、文のときにロックを取る)
+  action lockW = all {
+    pc == 0, phase == 0,
+    pc' = 1, view' = owner, home' = owner,
+    lock' = lock.set(owner, true),
+    att' = att, part' = part, intent' = intent, ended' = ended, early' = early, msgs' = msgs, retried' = retried,
+    keepMove, keepRest,
+  }
+  // prepare。intent を置き、w のロックを放す。前の試みの intent が残っていれば、片付けて置き直す (OWN_ABORTED)
+  action prepare = all {
+    pc == 1, not(flying),
+    if (view == owner) all {
+      pc' = 2, part' = view, view' = view, retried' = (retried or att > 1),
+      intent' = intent.set(owner, { att: att, owner: true }),
+      lock' = lock.set(owner, false),
+    } else all { pc' = 1, part' = part, view' = owner, retried' = retried, intent' = intent, lock' = lock },
+    att' = att, home' = home, ended' = ended, early' = early, msgs' = msgs,
+    keepMove, keepRest,
+  }
+  action commit = all {
+    pc == 2,
+    pc' = 3, msgs' = msgs.union(Set({ kind: K_FIN, to: part, via: 0, att: att })),
+    att' = att, view' = view, home' = home, part' = part, retried' = retried,
+    keepMove, keepShards, keepRest,
+  }
+  // やり直せる中止 (範囲の移動か、書き込み禁止で断られた試み)。取引は開いたまま
+  action abortTry = all {
+    pc == 2, att < 2,
+    pc' = 1, att' = att + 1, msgs' = msgs.union(Set({ kind: K_ABORT, to: part, via: 0, att: att })),
+    view' = view, home' = home, part' = part, retried' = retried,
+    keepMove, keepShards, keepRest,
+  }
+  // 失敗した COMMIT (やり直さない中止)。anchor は abort を送り、Worker は unlock を、ロックを取ったシャードと参加者へ送る
+  action failCommit = all {
+    pc == 2,
+    pc' = 4,
+    msgs' = msgs.union(Set({ kind: K_ABORT, to: part, via: 0, att: att }, { kind: K_UNLOCK, to: part, via: 0, att: 0 }, { kind: K_UNLOCK, to: home, via: 0, att: 0 })),
+    att' = att, view' = view, home' = home, part' = part, retried' = retried,
+    keepMove, keepShards, keepRest,
+  }
+  action rollback = all {
+    pc == 1,
+    pc' = 4,
+    msgs' = msgs.union(Set({ kind: K_UNLOCK, to: home, via: 0, att: 0 }, { kind: K_UNLOCK, to: view, via: 0, att: 0 })),
+    att' = att, view' = view, home' = home, part' = part, retried' = retried,
+    keepMove, keepShards, keepRest,
+  }
+
+  // 要求の配達。piece を運ぶ転送 (finalize と abort) は、宛先が、その移動の intent を受け取ってから処理する
+  action deliver(m: Msg): bool = all {
+    msgs.contains(m),
+    m.kind == K_UNLOCK or m.via == 0 or phase == 3 or phase == 0,
+    val s = m.to
+    val i = intent.get(s)
+    val mine = i.att == m.att and i.att != 0
+    // 転送するのは、渡した側 P だけで、Worker か anchor から届いた要求だけである (移動は 1 回)
+    val fwdIntent = s == P and m.via == 0 and irec
+    val fwdLock = s == P and m.via == 0 and lrec
+    if (m.kind == K_ABORT) all {
+      intent' = if (mine) intent.set(s, none) else intent,
+      // 終わった取引には与え直さない (メモリの覚え)。持ち主のない intent も、与え直さない
+      lock' = if (mine and i.owner and not(ended.get(s))) lock.set(s, true) else lock,
+      regranted' = (regranted or (mine and i.owner and not(ended.get(s)))),
+      ended' = ended, early' = early,
+      msgs' = msgs.exclude(Set(m)).union(if (fwdIntent) Set({ kind: K_ABORT, to: C, via: 1, att: m.att }) else Set()),
+    } else if (m.kind == K_FIN) all {
+      intent' = if (mine) intent.set(s, none) else intent,
+      lock' = lock.set(s, false),
+      ended' = ended.set(s, true), early' = early, regranted' = regranted,
+      msgs' = msgs.exclude(Set(m)).union(if (fwdIntent) Set({ kind: K_FIN, to: C, via: 1, att: m.att }) else Set())
+                  .union(if (fwdLock) Set({ kind: K_UNLOCK, to: C, via: 1, att: 0 }) else Set()),
+    } else all {
+      // unlock。取引のロックを放し、終わりを覚える。STRIP なら、取引の intent から、行ロックの持ち主を消す
+      intent' = if (STRIP and i.att != 0) intent.set(s, { att: i.att, owner: false }) else intent,
+      lock' = lock.set(s, false),
+      ended' = ended.set(s, true),
+      early' = if (EARLY and m.via == 1 and phase == 2 and s == C) early.set(s, true) else early,
+      regranted' = regranted,
+      msgs' = msgs.exclude(Set(m)).union(if (fwdLock or (INTENT_FWD and fwdIntent)) Set({ kind: K_UNLOCK, to: C, via: 1, att: 0 }) else Set()),
+    },
+    pc' = pc, att' = att, view' = view, home' = home, part' = part, retried' = retried, restarts' = restarts,
+    keepMove,
+  }
+
+  // ---- 範囲の移動 (P → C) ----
+  action keepTxn = all { pc' = pc, att' = att, view' = view, home' = home, part' = part, msgs' = msgs, retried' = retried }
+  action fence = all {
+    phase == 0, not(moved),
+    moved' = true, phase' = 1, payLock' = payLock, payIntent' = payIntent, lrec' = lrec, irec' = irec,
+    keepTxn, keepShards, keepRest,
+  }
+  // pull。ロックと intent を運び、運んだ先を記録する。渡した intent は、渡した側では、もう適用しない
+  action pull = all {
+    phase == 1,
+    payLock' = lock.get(P), payIntent' = intent.get(P),
+    lrec' = (lrec or lock.get(P)), irec' = (irec or intent.get(P).att != 0),
+    intent' = intent.set(P, none),
+    phase' = 2, moved' = moved, lock' = lock, ended' = ended, early' = early,
+    keepTxn, keepRest,
+  }
+  // 受け取る。先に届いた終わりを覚えていれば、ロックを入れず、STRIP なら、届いた intent から持ち主を消す
+  action recv = all {
+    phase == 2,
+    lock' = if (payLock and not(early.get(C))) lock.set(C, true) else lock,
+    intent' = if (payIntent.att != 0) intent.set(C, if (STRIP and early.get(C)) { att: payIntent.att, owner: false } else payIntent) else intent,
+    early' = early.set(C, false),
+    phase' = 3, payLock' = false, payIntent' = none, moved' = moved, ended' = ended, lrec' = lrec, irec' = irec,
+    keepTxn, keepRest,
+  }
+  action ack = all {
+    phase == 3,
+    lock' = lock.set(P, false),
+    phase' = 0, moved' = moved, payLock' = payLock, payIntent' = payIntent, lrec' = lrec, irec' = irec,
+    intent' = intent, ended' = ended, early' = early,
+    keepTxn, keepRest,
+  }
+  // 再起動。メモリのロックと覚えが消える。intent と記録は残る。受け取り中のシャードの再起動は入れない
+  action restart(s: int): bool = all {
+    restarts < RESTARTS, not(phase == 2 and s == C),
+    restarts' = restarts + 1,
+    lock' = lock.set(s, false), ended' = ended.set(s, false), early' = early.set(s, false),
+    intent' = intent, regranted' = regranted,
+    keepTxn, keepMove,
+  }
+
+  action deliverSome = { nondet m = oneOf(msgs) deliver(m) }
+  action step = any {
+    lockW, prepare, commit, abortTry, failCommit, rollback, fence, pull, recv, ack, deliverSome,
+    { nondet s = oneOf(SHARDS) restart(s) },
+  }
+
+  val faulted = restarts > 0
+  val endReleasesW = (pc >= 3 and quiet) implies not(anyLock)
+  val protectedNow = lock.get(owner) or intent.get(owner).att != 0 or (phase == 2 and (payLock or payIntent.att != 0))
+  val openProtected = ((pc == 1 or pc == 2) and not(faulted)) implies protectedNow
+  val noOrphan = (pc >= 3 and quiet) implies SHARDS.forall(s => intent.get(s).att == 0)
+  val m23rwSafe = and { endReleasesW, openProtected, noOrphan }
+
+  // 中止された試みの abort が、運んだ先でロックを与え直し、やり直しの prepare が、そこで通り、確定する
+  val witnessRegrantRetry = not(pc == 3 and quiet and regranted and retried and moved and not(faulted))
+  // 失敗した COMMIT の unlock が、運んだ intent の先へ転送され、遅れた abort は、与え直さない
+  val witnessEndFollowsIntent = not(pc == 4 and quiet and moved and irec and not(regranted) and not(faulted))
+  // 遅れた abort が先に与え直したロックを、転送された unlock が放す
+  val witnessRegrantThenEnd = not(pc == 4 and quiet and moved and irec and regranted and not(faulted))
+
+  val vars = (pc, att, view, home, part, moved, phase, payLock, payIntent, lock, intent, ended, early, lrec, irec, msgs, restarts, regranted, retried)
+  temporal fairness = weakFair(deliverSome, vars) and weakFair(pull, vars) and weakFair(recv, vars) and weakFair(ack, vars)
+  temporal endsDelivered = fairness implies eventually(always(msgs == Set()))
+}
+
+// 規則: 終わりを、運んだ intent の先へも転送し、終わりを受けたシャードは、intent から行ロックの持ち主を消す。再起動 1 回
+module m23rw_green {
+  import m23rw_core(INTENT_FWD = true, STRIP = true, EARLY = true, RESTARTS = 1).*
+  // unlock が、intent が動く前に届く。持ち主を消した intent が動き、遅れた abort は、運んだ先で与え直さない
+  run strippedTravelsTest =
+    init.then(lockW).then(prepare).then(failCommit)
+        .then(deliver({ kind: K_UNLOCK, to: P, via: 0, att: 0 }))
+        .expect(intent.get(P) == { att: 1, owner: false })
+        .then(fence).then(pull).then(recv).then(ack)
+        .then(deliver({ kind: K_ABORT, to: P, via: 0, att: 1 }))
+        .then(deliver({ kind: K_ABORT, to: C, via: 1, att: 1 }))
+        .expect(quiet and not(anyLock) and m23rwSafe)
+  // abort が先に届き、運んだ先で与え直す。後から届いた unlock は、運んだ intent の記録の先へ転送され、そのロックを放す
+  run regrantThenEndTest =
+    init.then(lockW).then(prepare).then(failCommit).then(fence).then(pull).then(recv).then(ack)
+        .then(deliver({ kind: K_ABORT, to: P, via: 0, att: 1 }))
+        .then(deliver({ kind: K_ABORT, to: C, via: 1, att: 1 }))
+        .expect(lock.get(C))
+        .then(deliver({ kind: K_UNLOCK, to: P, via: 0, att: 0 }))
+        .then(deliver({ kind: K_UNLOCK, to: C, via: 1, att: 0 }))
+        .expect(quiet and not(anyLock) and m23rwSafe and not(witnessRegrantThenEnd))
+}
+// 活性 (故障なし)
+module m23rw_live {
+  import m23rw_core(INTENT_FWD = true, STRIP = true, EARLY = true, RESTARTS = 0).*
+}
+// 赤: いまの実装 (再起動なし)。unlock は、運んだ intent の先へ届かない
+module m23rw_red_today {
+  import m23rw_core(INTENT_FWD = false, STRIP = false, EARLY = true, RESTARTS = 0).*
+  // test/open/moved-intent-relocked-after-end.test.ts の順序
+  run movedIntentTest =
+    init.then(lockW).then(prepare).then(failCommit)
+        .then(deliver({ kind: K_UNLOCK, to: P, via: 0, att: 0 }))
+        .then(fence).then(pull).then(recv).then(ack)
+        .expect(intent.get(C) == { att: 1, owner: true } and irec and not(lrec) and msgs == Set({ kind: K_ABORT, to: P, via: 0, att: 1 }))
+        .then(deliver({ kind: K_ABORT, to: P, via: 0, att: 1 }))
+        .then(deliver({ kind: K_ABORT, to: C, via: 1, att: 1 }))
+        .expect(quiet and lock.get(C) and not(endReleasesW))
+}
+// 赤: いまの実装で、移動はなく、再起動がある。終わりの覚えが消え、遅れた abort が与え直す
+module m23rw_red_restart {
+  import m23rw_core(INTENT_FWD = true, STRIP = false, EARLY = true, RESTARTS = 1).*
+  // test/open/ended-transaction-relocked-after-restart.test.ts の順序
+  run restartTest =
+    init.then(lockW).then(prepare).then(failCommit)
+        .then(deliver({ kind: K_UNLOCK, to: P, via: 0, att: 0 }))
+        .expect(ended.get(P))
+        .then(restart(P))
+        .then(deliver({ kind: K_ABORT, to: P, via: 0, att: 1 }))
+        .expect(quiet and lock.get(P) and not(endReleasesW))
+}
+// 赤: 持ち主を消すだけで、転送しない。先に届いた abort が運んだ先で与え直したロックを、放すものがない
+module m23rw_red_strip_only {
+  import m23rw_core(INTENT_FWD = false, STRIP = true, EARLY = true, RESTARTS = 0).*
+}
+// 赤: 転送するだけで、持ち主を消さない (故障なし)。unlock が、intent が動く前に届くと、転送する先がまだない。その後で intent が動き、
+// 遅れた abort が、運んだ先で与え直す (test/open/moved-intent-relocked-after-end.test.ts は、この順である)
+module m23rw_red_fwd_only {
+  import m23rw_core(INTENT_FWD = true, STRIP = false, EARLY = true, RESTARTS = 0).*
+  run endBeforeMoveTest =
+    init.then(lockW).then(prepare).then(failCommit)
+        .then(deliver({ kind: K_UNLOCK, to: P, via: 0, att: 0 }))
+        .then(fence).then(pull).then(recv).then(ack)
+        .then(deliver({ kind: K_ABORT, to: P, via: 0, att: 1 }))
+        .then(deliver({ kind: K_ABORT, to: C, via: 1, att: 1 }))
+        .expect(quiet and lock.get(C) and not(endReleasesW))
+}
