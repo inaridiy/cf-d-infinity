@@ -31,15 +31,24 @@
 //   1007036  s1 が次の移動 (epoch 9) で s4 へ渡す [20,3] は 1081 で、intent はない。
 // 検査で失敗したのは `a statement failed: stuck:` だけで、履歴の検査 (violations) と、最後の読みと、後始末 (quiescentProblems) は通る。
 //
-// 同じ形は、読みの形に依らない (主キーの読み、BEGIN IMMEDIATE の書き込み、autocommit の書き込みも。下)。文の形では決まらず、置き場所と
-// 移動の時だけで決まる。乱択では、全部の文を基準経路で実行する組の、generator 11 slow (移動の RPC の 2 割を最大 3 秒遅らせる) だけが見つけた。
+// 同じ形は、文の形に依らない (主キーの読み、BEGIN IMMEDIATE の書き込み、autocommit の書き込みも。下)。文の形や表定義では決まらず、置き場所と
+// 移動の時だけで決まる。落ちない実行でも、文は ack が届くまで待たされる (ack が 300 ms 遅れる対照で、決着だけに 326 ms)。docs/sql-language.md
+// の「5 秒より前には失敗せず」に反して、決着を始めてから 0.43 秒で失敗する。
 //
-// 不変条件: 読みの決着は、自分の intent (「渡した」印のない行のもの) だけを待つ。渡した行の intent は、渡した先のものである。
-// モデル M5c (specs/m5c_phase2_return.qnt) の `resolve` は、この条件 (mark が 0) を前提にしている。実装の overlapping と settleStep にはない。
-// overlapping の注釈も「送り出して ack を待つグループの intent は、ここでは決着しない」と書くが、守るのは、読みの claim が、いまのスナップ
-// ショットで自分の区間であることだけで、それは、決着を始める前に 1 度だけ確かめる。
-// 持ち主: シャードの読みの決着 (settleStep) と、それが使う intent の集合 (overlapping)。不変条件 13 (答えと成否は置き場所で変わらない) の
-// 移動の部分で、不変条件 2 (確定した取引は必ず適用できる) ではない。
+// 乱択の検査で見えなかった理由。この形に届く実行が少ない。生成器 11 slow (seed 1 から 100、HEAD、reference-full) で、渡した行の intent を待つ読みは
+// 1 つ (seed 38) しか起きず、生成器 11 relentless では 2 つ (どちらも 100 ms 以下の待ち)、16 と 1 では 0 だった (seed 1 から 60、reference-full。作業用の
+// 写しで settleStep を見張って数えた)。範囲を動かし、読みの決着の尋ねを止めて、ack を最大 2 秒遅らせる試作の生成器 (試験側だけ) は、通常の経路
+// (sim) の seed 1 から 40 の全部でこの形に届き、10 で `stuck:` を見つけた。
+// 見張るべきことは、`stuck:` の誤りではなく、「読みの決着が、渡した行の intent (「渡した」印のあるもの) を相手にし続けていないこと」(見たら、
+// 待たずに持ち主を確かめ直す) と、その答えと待ちが ack の時刻に依らないことである。
+//
+// 不変条件 B (docs/design-refresh-across-move.md の「読みの経路の述語」。移動で手放した行は、いまの読みに使わない) と、規則 4 (計画書の不変条件
+// 13 の移動の部分)。持ち主: シャードの読みの経路の、intent の決着 (settleStep) と、決着させる intent の集合 (overlapping)。不変条件 2 (確定した
+// 取引は必ず適用できる) ではない。`stuck:` は、不変条件 2 の症状として書かれているが、いまのコードで残り得るのは、渡した行の intent だけである
+// (適用の失敗は、適用の誤りがそのまま返る。test/health.test.ts の UNIQUE)。
+// モデル: M5c (specs/m5c_phase2_return.qnt) の `resolve` は、「渡した」印のない intent だけを決着させる (mark が 0) と書いてあり、実装の settleStep には
+// その条件がない。M5c に、決着を待つ読み手と、その答えはない。M23h (readEnds) と M23 (yBlocks) の読み手は、intent を移動と一緒に動かし、親に ack を
+// 待つ写しを持たない。M9 の読み手には移動がない。
 // 直したら test/ へ移す。
 import { describe, expect, it } from "vitest";
 import { split } from "../../src/autoscaler";
