@@ -441,6 +441,36 @@ describe("a single-shard commit and its resend (M23q, LOCAL = 2)", () => {
     }
   });
 
+  it("waits for a running 2PC of the same key before it commits on one shard (the range came back to the home)", async () => {
+    // モデルにない形 (M23q は、戻る移動を持たない)。s1 の範囲を丸ごと s2 へ移す。w1 は、s1 (home) を anchor にした 2PC を始め、s2 への
+    // prepare が網で止まる。その間に、範囲が s1 へ戻る。w2 は、新しい範囲表で、同じ鍵の 1 シャードの確定を home へ送る。home は、同じ鍵の
+    // 2PC の決着を待つ。待たないと (欠陥のスイッチ concurrentDrives)、w2 が鍵 0 で確定した後に、w1 の試みが鍵 0 の中止を記録し、w1 は、
+    // 確定した続きに失敗を答える。
+    for (const fault of [false, true]) {
+      const t = await single(fault ? { faults: { concurrentDrives: true } } : {});
+      const whole = { start: t.r1.start, end: t.r1.end };
+      await split(t.c, "s1", "s2", { range: whole });
+      let release!: () => void;
+      const held = new Promise<void>((r) => { release = r; });
+      t.c.net.gate = (m) => (m.method === "prepare" ? held : undefined);
+      const w1 = runPipeline(t.c, t.baton, ["COMMIT"]);
+      await t.c.sleep(20);
+      expect(t.c.net.log.filter((m) => m.method === "prepare").length).toBe(1);
+      await split(t.c, "s2", "s1", { range: whole });
+      const from = t.c.net.log.length;
+      const w2 = runPipeline(t.c, t.baton, ["COMMIT"]);
+      await t.c.sleep(20);
+      expect(commitsSince(t.c, from)).toEqual(["commitLocal@s1"]);
+      release();
+      t.c.net.gate = () => {};
+      const answers = [told(await w1), told(await w2)];
+      await t.c.settle();
+      if (fault) expect(answers.some((a) => /^conflict: /.test(a))).toBe(true);
+      else expect(answers).toEqual(["ok", "ok"]);
+      expect(await t.delta()).toBe(10);
+    }
+  });
+
   it("a resend later than the change log is refused and never applied twice", async () => {
     // 1 シャードの確定の記録は、変更ログの行で、LOG_RETAIN_MS で消える (2PC の記録は TXN_RETAIN_MS)。消えた後の送り直しは、確かめの
     // 窓の外として断られる。確定した書き込みが 2 度入ることはない。
