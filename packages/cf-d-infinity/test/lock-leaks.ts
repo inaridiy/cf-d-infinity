@@ -16,8 +16,9 @@
 // 取引は、行ロックの ID (lockIdOf。2PC のやり直しの `#n` を除いたもの) で数える。中止された試みは、終わりではない。
 //
 // 見つけたロックの分け方 (上から順に当てる)。
-//   "lost end message"   その取引の unlock、finalize、abort のどれかが失敗した (落とされた、宛先が再起動した)。届かなかった先のロックは
-//                        lease の期限で切れる、と決めてある (kernel.ts の leaseStep の 3)。例外として数える。
+//   "lost end message"   その取引の unlock (Worker のものか、転送) が失敗した (落とされた、宛先が再起動した)。届かなかった先のロックは
+//                        lease の期限で切れる、と決めてある (kernel.ts の leaseStep の 3)。例外として数える。finalize と abort の失敗は、
+//                        送り直されるので、例外にしない。
 //   "outcome unknown"    Worker の commit が、答えのないまま失敗した。結果の分からない取引で、Worker は unlock を送るが、確定していれば
 //                        phase 2 が後から来る。例外として数える。
 //   "txn id reused"      終わった後に、同じ ID の文が来た (baton の 2 つの続き。M17)。別の続きのロックなので、数えるだけにする。
@@ -83,6 +84,8 @@ interface Rec {
   intents: Map<string, Set<string>>;
   due?: number;
   seen: Set<string>;
+  /** 行ごとの、最初に見つけたときの分け方。残ったロックは、その後の移動で運ばれ続けるので、運ばれた先で見つけたものも、同じ分け方にする。 */
+  firstClass: Map<string, LeakClass>;
   /** この取引の要求と、運ばれた intent とロックの記録 (新しいものから TRAIL 個)。見つけたものの説明に使う。 */
   trail: string[];
 }
@@ -91,7 +94,12 @@ const TRAIL = 80;
 
 /** 終わりの後、ロックの表を読むまでの猶予 (仮想の時刻、ms)。lease (5 秒から) より十分に短い。 */
 const GRACE_MS = 20;
-const END_METHODS = new Set(["unlock", "finalize", "abort"]);
+/**
+ * 失われると、終わりが届かないままになる要求。unlock だけである (Worker は送り直さない。転送の失敗も、要求を失敗させない)。finalize は、
+ * anchor が届くまで送り直し (届くまでは __txn の done = 0 で、上の「配達の途中」に当たる)、abort は、参加者が anchor に尋ねて決着させる
+ * ので、失敗しても、例外にしない。
+ */
+const END_METHODS = new Set(["unlock"]);
 const lockKey = (table: string, pk: string) => `${table}\0${pk}`;
 
 type Peeked = { locks: Map<string, { txn: string }>; leases: Map<string, { until: number }>; deps: { clock: { now(): number } } };
@@ -136,7 +144,7 @@ export class LockLeakWatch {
   private rec(id: string): Rec {
     let r = this.recs.get(id);
     if (!r) {
-      r = { first: this.c.time, open: 0, commitOk: false, commitFailed: false, unlockSent: false, unlockOpen: 0, reused: false, lost: [], writes: new Set(), carried: new Map(), intents: new Map(), seen: new Set(), trail: [] };
+      r = { first: this.c.time, open: 0, commitOk: false, commitFailed: false, unlockSent: false, unlockOpen: 0, reused: false, lost: [], writes: new Set(), carried: new Map(), intents: new Map(), seen: new Set(), firstClass: new Map(), trail: [] };
       this.recs.set(id, r);
     }
     return r;
@@ -285,7 +293,7 @@ export class LockLeakWatch {
     const cut = key.indexOf("\0");
     const carried = r.carried.get(shard)?.has(key) ?? false;
     const written = r.writes.has(key);
-    const cls: LeakClass =
+    const fresh: LeakClass =
       r.lost.length > 0 ? "lost end message"
       : r.commitFailed && !r.commitOk ? "outcome unknown"
       : r.reused ? "txn id reused"
@@ -293,6 +301,9 @@ export class LockLeakWatch {
       : !carried && written && this.c.restartLog.some((x) => x.id === shard && x.at >= r.first) ? "relocked after restart"
       : !carried && (r.intents.get(shard)?.has(key) ?? false) ? "relocked after move"
       : "leak";
+    // 残ったロックが、その後の移動で運ばれた先 (運ばれてきた、同じ行のロック) は、最初に見つけたときの分け方のままにする。
+    const cls = carried ? (r.firstClass.get(key) ?? fresh) : fresh;
+    if (!r.firstClass.has(key)) r.firstClass.set(key, cls);
     const now = this.c.time;
     const restarts = this.c.restartLog.filter((x) => x.at >= r.first).map((x) => `${x.id}@${x.at}`);
     this.found.push({
