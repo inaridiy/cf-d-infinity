@@ -994,6 +994,92 @@ live    $f m23rw_live endsDelivered
 for m in m23r_green m23r_green_chain m23r_green_return m23r_green_anchor m23r_green_retry m23r_red_today m23r_red_no_early \
          m23r_red_abort_ends m23r_red_memory_record m23r_red_best_effort m23rw_green m23rw_red_today m23rw_red_restart m23rw_red_fwd_only; do tests $f $m; done
 
+echo "== M23s waits on a handed row (渡した行を、渡した側で待つ文。未解決の問題 78 と、同じ不変条件の 2 つの形。実装より先に書いたモデル)"
+f=m23s_wait_on_handed.qnt
+# 緑: 案 a (決着させるのは、渡していない自分の intent だけ)、決着の手続きは転送しない、渡したときに行の待ち手を起こす
+for m in snap latest write; do
+  green $f m23s_green_${m}_chain m23sSafe               # 読み取り時刻を進められない読み、最新の読み、書き込み。鎖 (0 → 1 → 2)
+  green $f m23s_green_${m}_return m23sSafe              # 同上、戻り (0 → 1 → 0)
+done
+green   $f m23s_green_own m23sSafe                      # 動かない行の読み。同じ取引の、動く行の intent がある
+green   $f m23s_green_own_write m23sSafe                # 動かない行の書き込み
+green   $f m23s_green_lock m23sSafe                     # 行ロックの後ろの書き込み (戻り)
+green   $f m23s_green_fence_write m23sSafe              # 起こすのを fence (move-start の適用) にした形 (戻り)
+green   $f m23s_green_lock_fence m23sSafe
+green   $f m23s_green_recheck m23sSafe                  # 決着から入口までに手が挟まってもよい形 (入口が、決着していない自分の intent を見たら戻す)
+red     $f m23s_red_today noMoveFail                    # いまのコード: 写しを決着させようとして、stuck で失敗する (test/open/settle-on-handed-intent.test.ts)
+red     $f m23s_red_today waitsOnOwn
+red     $f m23s_red_today noAskHanded
+green   $f m23s_red_today m23sData                      # いまのコードでも、答えは誤らず、書き込みは消えない
+red     $f m23s_red_today_write noMoveFail
+red     $f m23s_red_today_write waitsOnOwn
+red     $f m23s_red_today_own noMoveFail                # いまのコード: 動いていない行の読みが、動いた行の転送の失敗で失敗する
+red     $f m23s_red_today_own waitsOnOwn
+red     $f m23s_red_rule_only waitsOnOwn                # 案 a だけでは足りない (転送の待ちと、行の待ちが残る)
+red     $f m23s_red_settle_fwd noMoveFail               # 決着の手続きが転送する
+red     $f m23s_red_no_wake waitsOnOwn                  # 行の待ち手を起こさない (いまの intent の待ち手)
+green   $f m23s_red_no_wake m23sData
+red     $f m23s_red_wake_ack waitsOnOwn                 # ack で起こす (いまのロックの待ち手)。intent の後ろ
+red     $f m23s_red_wake_ack_lock waitsOnOwn            # 同上、行ロックの後ろ
+red     $f m23s_red_until_deadline noMoveFail           # 案 b: 写しがなくなるまで、文の期限まで待つ
+red     $f m23s_red_until_deadline waitsOnOwn
+green   $f m23s_red_until_deadline m23sData
+red     $f m23s_red_bounded_wait waitsOnOwn             # 案 b': 短い期限まで待つ。失敗はしないが、待つ
+green   $f m23s_red_bounded_wait m23sData
+red     $f m23s_red_where_it_lives waitsOnOwn           # 案 c: intent のある所で決着させ、その答えを待つ
+red     $f m23s_red_where_it_lives noMoveFail           # 同上: 転送が失われると、文が失敗する
+green   $f m23s_red_where_it_lives m23sData
+red     $f m23s_red_no_enter answerRight                # 案 a で、入口が持ち主を確かめない: T が [c, m) の読みに、適用していない行で答える
+red     $f m23s_red_no_resettle answerRight             # 届いていないグループに当たって戻った文が、決着をやり直さない
+red     $f m23s_red_split_enter answerRight             # 決着に残りがないと見てから入口までに、戻ってきたグループが届く
+red     $f m23s_red_orphan_asks noFalseTomb             # 再駆動が、渡した行の写しを尋ねる: ack が 1 時間より遅れると、確定した取引の中止の記録を書く
+live    $f m23s_green_own readsOwn                      # 活性: 動かない行の読みは、移動が進まなくても答える
+live    $f m23s_green_snap_return reads                 # 活性: 動く行の読みは、ack が来なくても答える
+live    $f m23s_green_latest_chain reads
+live    $f m23s_green_write_return writes               # 活性: 書き込みは、ack が来なくても答える
+live    $f m23s_green_lock writes
+live_red $f m23s_red_today reads                        # いまのコード: ack が来なければ答えない
+live_red $f m23s_red_today_own readsOwn
+live_red $f m23s_red_no_wake writes
+live_red $f m23s_red_wake_ack writes                    # ack で起こす形では、ack が来なければ、起きない
+live_red $f m23s_red_wake_ack_lock writes
+live_red $f m23s_red_until_deadline reads
+live    $f m23s_red_bounded_wait reads
+witness $f m23s_green_snap witnessSettledAtDest         # ack の前に、新しい持ち主で、届いた intent を自分で決着させる
+witness $f m23s_green_snap witnessInWindow              # T が [c, m) の読み
+witness $f m23s_green_snap witnessPushed                # 押した後の確定は見えない
+witness $f m23s_green_latest witnessAnsweredBeforeAck   # 渡した側で W を尋ねている間に行が渡され、ack の前に、新しい持ち主で答える
+witness $f m23s_green_latest witnessAborted
+witness $f m23s_green_latest_chain witnessSecondMove
+witness $f m23s_green_latest_return witnessReturned     # 戻ってきた intent を、0 で決着させて答える
+witness $f m23s_green_write witnessWriterMoved          # 並んでいた書き込みが、渡したときに起こされて、新しい持ち主で書く
+witness $f m23s_green_write witnessWaitsAtDest          # 新しい持ち主でも、決まっていない W の後ろに並ぶ
+witness $f m23s_green_lock witnessWaitsAtDest
+witness $f m23s_green_own witnessOwnRow
+if [ "${HEAVY:-0}" = "1" ]; then                        # 移動 3 回と、既定の行で足りる形の繰り返し (1 本 12 秒ほど。合わせて 7 分ほど)
+  for m in snap latest write; do
+    for t in return3 chain3; do green $f m23s_green_${m}_$t m23sSafe; done
+    green $f m23s_green_$m m23sSafe
+  done
+  green $f m23s_green_recheck_write m23sSafe
+  for m in snap_return3 latest_chain3 snap latest snap_chain latest_return recheck; do live $f m23s_green_$m reads; done
+  for m in write_return3 write_chain3 write write_chain lock_fence fence_write own_write recheck_write; do live $f m23s_green_$m writes; done
+  red      $f m23s_red_today fewRounds
+  red      $f m23s_red_today_latest noMoveFail
+  red      $f m23s_red_today_latest noAskHanded
+  red      $f m23s_red_today_lossy noMoveFail
+  red      $f m23s_red_rule_only noMoveFail
+  red      $f m23s_red_settle_fwd waitsOnOwn
+  red      $f m23s_red_no_enter_latest answerRight
+  red      $f m23s_red_split_enter_latest answerRight
+  green    $f m23s_red_where_snap noMoveFail            # 転送が失われなければ、案 c は失敗しない
+  live     $f m23s_red_where_snap reads
+  live_red $f m23s_red_settle_fwd reads
+  live_red $f m23s_red_where_it_lives reads
+fi
+for m in m23s_green_snap m23s_green_write m23s_green_own m23s_red_today m23s_red_today_own m23s_red_no_wake m23s_red_wake_ack_lock \
+         m23s_red_until_deadline m23s_red_where_it_lives m23s_red_no_enter m23s_red_no_resettle m23s_red_split_enter m23s_red_orphan_asks; do tests $f $m; done
+
 echo "== M23f statement snapshot (Worker の 1 つの文の要求は、どれも、その試みを計画した範囲表で区間を切る。実装より先に書いたモデル)"
 f=m23f_statement_snapshot.qnt
 green   $f m23f_green stmtSafe                          # 送る前に確かめ、取引の範囲表が試みのスナップショットでなければ計画し直す。移動 1 回
@@ -1444,6 +1530,59 @@ live    $f m5c_green3 delivers
 witness $f m5c_green witnessForwardBack                  # 戻る移動の途中で届いた phase 2 が、S2 へ行って S0 へ戻り、S0 で適用される
 witness $f m5c_green witnessAppliedAtS2                  # 転送された phase 2 を、まだ渡していない S2 が適用する
 for m in m5c_green m5c_red_clear_at_start m5c_red_follow_stale m5c_red_rehand; do tests $f $m; done
+
+echo "== M5e phase 2 of a transaction over two moved ranges (2 つの範囲に書いた取引の phase 2 の転送。未解決の問題 79。実装より先に書いたモデル)"
+f=m5e_phase2_groups.qnt
+green   $f m5e_green m5eLocal                           # 名前のある転送は、名前のグループの記録だけをたどる。シャードの中の決着は転送しない。失われる要求か答え 1 つ
+green   $f m5e_green_return m5eLocal                    # 範囲が前の持ち主へ戻り、その後で、もう 1 つの範囲が動く
+green   $f m5e_green_fork m5eLocal                      # 1 つの転送が、別々の移動の piece を 2 つ運ぶ
+green   $f m5e_green_anchor m5eLocal                    # anchor が、途中の持ち主でもある
+green   $f m5e_green_abort m5eLocal                     # 中止 (送り直さない)
+green   $f m5e_later_only m5eSafe                       # 別の形: 転送は、名前の piece より後の移動の記録だけをたどる (名前にないグループも転送する)
+green   $f m5e_green_locks m5eLocal                     # 読んだだけの行のロックも持つ (M23r)。運んだロックの記録は、シャードの中の決着が残し、anchor の finalize がたどる
+green   $f m5e_green_locks_return m5eLocal
+green   $f m5e_local_fwd m5eSafe                        # シャードの中の決着が転送しても (anchor の要求が二重に届いても)、転送は止まり、書き込みは守られる
+red     $f m5e_red_today boundedForwards                # いまのコード: 受けたシャードが、取引の記録を全部たどる (test/open/forwarded-phase2-cycles.test.ts)
+red     $f m5e_red_today_abort boundedForwards          # 同上、中止
+red     $f m5e_red_no_wait deliveredApplied             # 名前のグループの到着を待たない: 先に届いた転送が、何もせずに答える
+red     $f m5e_red_no_wait noLostWrite                  # 同上: 届け終えた記録が消えた後、届いた intent を presumed abort で捨てる
+red     $f m5e_red_no_wait_later deliveredApplied       # 同上、LATER を足しても
+red     $f m5e_red_follow_stale boundedForwards         # 名前で絞っても、いまの印でない移動の記録をたどると、1 つのグループだけで輪になる
+red     $f m5e_red_later_max deliveredApplied           # LATER を、運んだ piece の epoch の最大と比べる
+red     $f m5e_local_fwd localNoWait                    # シャードの中の決着が転送する: 利用者の文が、ほかのシャードの答えを待つ (M23s)
+red     $f m5e_red_local_drops endReleases              # シャードの中の決着が、運んだロックの記録を消す: 運んだ先のロックが残る
+red     $f m5e_red_locks_no_early endReleases           # ロックより先に届いた終わりを覚えない (M23r)
+live    $f m5e_green finalized                          # 活性: 確定した取引は、どの参加者でも、いつか適用される
+live    $f m5e_green learns                             # 活性: anchor は、いつか届け終えたと知る
+live    $f m5e_green_locks learns
+live    $f m5e_green_abort quiets                       # 活性: 中止の転送は終わる
+live    $f m5e_green_abort cleared                      # 活性: 中止した取引の intent は、いつかどこにも残らない
+live    $f m5e_red_today finalized                      # いまのコードでも、書き込みは適用される (最初の 1 周で決着する)
+live_red $f m5e_red_today learns                        # いまのコード: anchor は届け終えない
+live_red $f m5e_red_today_abort quiets                  # いまのコード: 中止の転送が終わらない
+witness $f m5e_green witnessBothChains                  # 2 つのグループが、それぞれの列で転送され、3 回の転送で届け終える
+witness $f m5e_green witnessEarly                       # piece が届く前に、転送が届いて待っている
+witness $f m5e_green witnessResent                      # 失われた転送の後の送り直しで届け終える
+witness $f m5e_green_return witnessBystander            # 名前のある転送が、名前にないグループの自分の intent を、ついでに決着させる
+witness $f m5e_green_fork witnessTwoNames               # 1 つの転送が 2 つの piece を運ぶ
+witness $f m5e_green_abort witnessAbortLost             # 中止の要求が失われ、持ち主が anchor に尋ねて片付ける
+if [ "${HEAVY:-0}" = "1" ]; then                        # 移動 4 回と、既定の行で足りる形の繰り返し (1 本 10 秒ほど。合わせて 5 分ほど)
+  for m in m5e_green_cycle4 m5e_green_fork4 m5e_green_back4 m5e_green_cycle4_abort m5e_green_abort_return m5e_green_both; do green $f $m m5eLocal; done
+  for m in m5e_later_only_fork m5e_later_only_back4 m5e_stale_later; do green $f $m m5eSafe; done
+  for m in m5e_green_return m5e_green_fork m5e_green_anchor m5e_green_cycle4 m5e_green_fork4 m5e_green_back4; do
+    live $f $m finalized; live $f $m learns; live $f $m quiets
+  done
+  live     $f m5e_green quiets
+  live     $f m5e_green_locks quiets
+  live     $f m5e_green_locks_return learns
+  live     $f m5e_green_abort_return quiets
+  live     $f m5e_green_abort_return cleared
+  live     $f m5e_later_only learns
+  live     $f m5e_red_today_abort cleared
+  live_red $f m5e_red_today quiets
+  live_red $f m5e_red_follow_stale learns
+fi
+for m in m5e_green m5e_later_only_back4 m5e_red_local_drops m5e_red_today m5e_red_no_wait m5e_red_later_max; do tests $f $m; done
 
 echo "== M5d move messages that outlive their move (移動の要求と応答が、その移動より後に届く。問題 54、55、58 の類。実装より先に書いたモデル)"
 f=m5d_move_messages.qnt
