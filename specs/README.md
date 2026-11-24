@@ -3236,6 +3236,7 @@ HEAVY=1 のときだけ流すもの (どれも予想どおりの答え)。
 | `LOCAL` | 参加者が 1 つの続きの確定。0 いつも 2PC (モデルの anchor は記録を持つだけで、自分では prepare しないので、参加者でない home は、この形でそのまま表せる)。1 いつも 1 シャードの確定 (いまの `commitLocal`。2PC の ID も記録も使わない)。2 案 A: 参加者の持ち主が home のときだけ 1 シャードの確定で、そうでなければ home を anchor にした 2PC。3 赤 (下の `m23q_local_red_skip`) |
 | `LOCAL_REC` | 1 シャードの確定は、確定を、続きの鍵 (2PC と同じ「取引の ID # 続きの指紋 # 試みの回数」) の記録として home に残す |
 | `LOCAL_TOMB` | 1 シャードの確定は、やり直せない断りを、鍵の中止の記録として残してから答える |
+| `HOME3` | 続き 2 (Worker 3) の home。0 続き 1 と同じ。1 P、2 Q、3 R。home を、取引が最初にシャードに触れた後の baton に載せる形では、何も触れていない baton (BEGIN だけ) から分かれた 2 つの続きが、別の home を持ち得る。同じ続きの送り直しは、同じ baton から来るので、同じ home を持つ。記録の鍵は続きごとなので、2 つの続きの記録は交わらない |
 
 規則。
 
@@ -3262,6 +3263,10 @@ HEAVY=1 のときだけ流すもの (どれも予想どおりの答え)。
 | green | `m23q_local_p_cont2_seq` | `contGreen` | 1,218 | home (P) で、いつも 1 シャードの確定 (続き 1 は x1 だけ)。続き 2 の intent で断られた続きは、後でも確定しない |
 | witness | `m23q_local_p_cont2_seq` | `witnessLocalRefusedTwice` | 138 | 断られた 1 シャードの確定の送り直しが、記録した中止を答える |
 | green | `m23q_local_p_cont2` | `contGreenPar` | 626 | 同じく、並んで走る送り直し |
+| green | `m23q_green_cont2_homes` | `contGreenPar` | 12,557 | 続きごとに home が違う (`HOME3` = Q。続き 1 の home は P)。両方の行を書く 2 つの続きと、並んで走る送り直し |
+| green | `m23q_green_cont2_homes_seq` | `contGreen` | 7,498 | 同じく、続き 2 の home が R で、答えの後の送り直し |
+| green | `m23q_local_cont2_homes` | `contGreenPar` | 3,174 | 続き 1 は x2 だけで home は Q、続き 2 の home は P |
+| green | `m23q_local_p_cont2_homes_seq` | `contGreen` | 1,218 | 続き 1 は x1 だけで home は P、続き 2 の home は Q |
 | red | `m23q_local_red_no_rec` | `noWrongRefusal` | 53 で反例 | 確定の記録を残さない。2PC の形で届いた送り直しが、確定した版と競合する |
 | red | `m23q_local_red_no_tomb` | `refusalFinal` | 373 で反例 | 断りの記録を残さない。理由だった intent が移動の中止で消えた後、送り直しが確定する |
 | red | `m23q_local_red_skip` | `noWrongRefusal` | 132 で反例 | 移動で断られた 1 シャードの確定が、記録のない番号を飛ばす。送り直しが、その番号で別の試みを始める |
@@ -3270,7 +3275,7 @@ HEAVY=1 のときだけ流すもの (どれも予想どおりの答え)。
 | red | `m23q_local_today_cont2_seq` | `refusalFinal` | 29 で反例 | いまの形。断られた 1 シャードの確定が、送り直しで確定する |
 
 決まった順の run は `m23q_local_seq` の `localResendTest` と `localMovedTest`、`m23q_local_p_cont2_seq` の `localRefusedTest`、`m23q_local_today_seq` の `todayLocalTest` である。
-この 21 件は、1 件ずつ流した (4 workers、heap 2.5 GB。合わせて 16 分ほど)。`check.sh` を通しては流していない。下の件数と時間は、この 21 件を足す前のものである。
+この 21 件と、home の違う 4 件は、1 件ずつ流した (4 workers、heap 2.5 GB。合わせて 20 分ほど)。`check.sh` を通しては流していない。下の件数と時間は、この 21 件を足す前のものである。
 
 この節のモデルにないもの。
 

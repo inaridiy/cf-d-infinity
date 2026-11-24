@@ -1283,6 +1283,10 @@ green   $f m23q_local_seq_wide seqGreen
 green   $f m23q_local_p_cont2_seq contGreen             # いつも home での 1 シャードの確定。続き 2 の intent で断られた続きは、後でも確定しない
 witness $f m23q_local_p_cont2_seq witnessLocalRefusedTwice  # 断られた 1 シャードの確定の送り直しが、記録した中止を答える
 green   $f m23q_local_p_cont2 contGreenPar
+green   $f m23q_green_cont2_homes contGreenPar           # 続きごとに home が違う (何も触れていない baton から分かれた 2 つの続き)
+green   $f m23q_green_cont2_homes_seq contGreen
+green   $f m23q_local_cont2_homes contGreenPar
+green   $f m23q_local_p_cont2_homes_seq contGreen
 red     $f m23q_local_red_no_rec noWrongRefusal         # 1 シャードの確定が、確定の記録を残さない: 2PC の形で届いた送り直しが、確定した版と競合する
 red     $f m23q_local_red_no_tomb refusalFinal          # 断りの記録を残さない: 理由だった intent が中止で消えた後、送り直しが確定する
 red     $f m23q_local_red_skip noWrongRefusal           # 移動で断られた 1 シャードの確定が、記録のない番号を飛ばす: 送り直しが、その番号で別の試みを始める
