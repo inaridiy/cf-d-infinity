@@ -1,4 +1,4 @@
-// 未解決 (番号なし。2026-11-24、生成器 27 `test/move-metamorphic.test.ts` の seed 54, 56, 158 が発見。
+// 未解決 (問題 84。2026-11-24、生成器 27 `test/move-metamorphic.test.ts` の seed 54, 56, 158 が発見。
 // 自動縮小 seed 158: 1 取引 `UPDATE a SET v = v + 3 WHERE id = 14` + 1 移動 + pull の 1 回喪失;
 // 自動縮小 seed 56: 1 取引の COMMIT 時の pull 喪失で `conflict: commit outcome: rpc dropped: pull`):
 // 範囲の移動を受け取り中の子シャードが、利用者の文や COMMIT のために必要なグループを親からオンデマンドで

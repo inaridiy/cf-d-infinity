@@ -1,4 +1,4 @@
-// 未解決 (番号なし。2026-11-24、生成器 27 `test/move-metamorphic.test.ts` の seed 109, 111, 254 が発見。
+// 未解決 (問題 83。2026-11-24、生成器 27 `test/move-metamorphic.test.ts` の seed 109, 111, 254 が発見。
 // 遅延・喪失・再起動なしの自動縮小 seed 111: 1 文 `UPDATE a SET v = v + 8 WHERE id IN (3, 8)` + 1 回の半分割):
 // 範囲の移動で片方の鍵 k2 が子シャードへ移り、親シャード s0 に k2 の行が (fence 中または ack 待ちで) まだ残っている間に、
 // 親に残る鍵 k1 と移った鍵 k2 の両方を指す `WHERE id IN (k1, k2)` の文を実行すると、
