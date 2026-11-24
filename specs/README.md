@@ -2049,7 +2049,7 @@ abort が先に届いて、運んだ先で与え直した後の unlock は、運
 | `m23rw_live` | `endsDelivered` | 再起動 0 | 844 | 17 | No violation |
 
 witness は 3 本で、どれも到達した (`witnessRegrantRetry`、`witnessEndFollowsIntent`、`witnessRegrantThenEnd`)。決定的な run は 4 つの module に 5 本ある。
-この core の抽象化。移動は 1 回で、鎖と戻りはない。finalize の転送の失敗はない。読んだだけの行と書いた行を、1 つの取引に並べていない (2 つの core は別々である)。`STRIP` の印は、書いたら保存されるものとした (実装では、印を書いた unlock は、保存を待ってから答える必要がある)。
+この core の抽象化。動かない置き場所を並べていないので、`locksSame` はない (性質は、どれも、動く置き場所の中だけで言う)。移動は 1 回で、鎖と戻りはない。finalize の転送の失敗はない。読んだだけの行と書いた行を、1 つの取引に並べていない (2 つの core は別々である)。`STRIP` の印は、書いたら保存されるものとした (実装では、印を書いた unlock は、保存を待ってから答える必要がある)。
 
 抽象化で落としたもの (読んだだけの行の core)。
 時刻と lease はない (失われた終わりの先のロックが lease の期限で切れることは、M23e の `KEEP_LEASE` と M25 に任せた)。
