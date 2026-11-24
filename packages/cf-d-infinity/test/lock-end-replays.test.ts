@@ -238,7 +238,7 @@ async function cycle(first: "unlock" | "abort", faults?: Faults) {
   const left = locks();
   const t0 = c.runtime.now();
   const ws = [await outcome(new Db(c).query("UPDATE items SET n = n + 10 WHERE id = ?", [z])), await outcome(new Db(c).query("UPDATE items SET n = n + 10 WHERE id = ?", [y]))];
-  return { commit, regranted, left, endForwards, ws, wWaited: c.runtime.now() - t0 > 500, abortsStopped: abortForwards <= CAP };
+  return { commit, regranted, left, endForwards, ws, wWaited: c.runtime.now() - t0 > 500 };
 }
 
 describe("the end of a transaction on a shard (M23r)", () => {
@@ -283,10 +283,8 @@ describe("the end of a transaction on a shard (M23r)", () => {
       expect(await cycle("unlock")).toMatchObject({ ...ENDED, regranted: 0 });
     });
     it("stops after one forward per move when the aborts arrived first, and releases the locks they gave back on the new owners", async () => {
-      const r = await cycle("abort");
-      expect(r).toMatchObject({ ...ENDED, regranted: 2 });
-      // abort の転送のほうは、回り続ける (未解決の問題 79。直ったら、この行が落ちるので、外す)。
-      expect(r.abortsStopped).toBe(false);
+      // abort の転送のほうは、いまは回り続けて、上限で落とされる (未解決の問題 79。test/open/forwarded-phase2-cycles.test.ts)。ここでは見ない。
+      expect(await cycle("abort")).toMatchObject({ ...ENDED, regranted: 2 });
     });
     it("needs no forward on this placement when both rules are out: the Worker's own unlocks reach the two new owners (the reds are in the one-move replays)", async () => {
       // z の新しい持ち主は s1、y の新しい持ち主は s0 で、どちらも、取引が書いたシャードなので、Worker の unlock が直に届く。規則を外した赤は、
