@@ -26,18 +26,23 @@
 //                        運ばれたもの。確定の適用 (finalizeStep) が、運んだロックへ終わりを伝えない (未解決の問題 69)。
 //   "relocked after restart"  取引が終わった後に、取引が書いた行のロックが、運ばれずに現れ、そのシャードは取引の間に再起動している。
 //                        終わりの覚え (ended) はメモリにしかないので、再起動の後に届いた前の試みの abort が、intent の行のロックを、終わった
-//                        取引に与え直す (test/open/ended-transaction-relocked-after-restart.test.ts。番号はまだない)。問題 69 ではないので、
-//                        伏せない。
+//                        取引に与え直す (test/open/ended-transaction-relocked-after-restart.test.ts。問題 76)。問題 69 とは別の形なので、
+//                        番号のある未解決なので伏せて数える。
 //   "relocked after move"     取引が書いた行のロックが、運ばれずに現れ、そのシャードは、取引の intent を pull で受け取っている。終わりの
 //                        覚えは intent と一緒に動かないので、遅れた abort が、intent を運んだ先で、終わった取引に与え直す
-//                        (test/open/moved-intent-relocked-after-end.test.ts。番号はまだない)。伏せない。
+//                        (test/open/moved-intent-relocked-after-end.test.ts。問題 75)。
 //   "leak"               上のどれでもない。知られていない欠陥である。伏せない。
 import { lockIdOf, type ShardKernel } from "../src/shard/kernel";
 import type { Rpc, SimCluster } from "./sim";
 
 export type LeakClass = "problem 69" | "relocked after restart" | "relocked after move" | "leak" | "lost end message" | "outcome unknown" | "txn id reused";
-/** 既定の実行で伏せて数える、未解決の問題 69 の形。OPEN=1 では伏せない。 */
+/** 未解決の問題 69 の形。 */
 export const KNOWN_CARRIED_AFTER_COMMIT: LeakClass = "problem 69";
+/**
+ * 既定の実行で伏せて数える、番号のある未解決の形。OPEN=1 では伏せない。3 つとも「取引の終わり」の入口を 1 つにする変更で直す
+ * (docs/design-refresh-across-move.md の不変条件 F、モデル M23r)。問題 75 は "relocked after move"、問題 76 は "relocked after restart"。
+ */
+export const KNOWN_OPEN: ReadonlySet<LeakClass> = new Set<LeakClass>([KNOWN_CARRIED_AFTER_COMMIT, "relocked after move", "relocked after restart"]);
 /** 例外と決めてある形 (欠陥ではない。数えるだけ)。 */
 export const DOCUMENTED: ReadonlySet<LeakClass> = new Set<LeakClass>(["lost end message", "outcome unknown", "txn id reused"]);
 
@@ -332,8 +337,8 @@ export class LockLeakWatch {
 export const watchLockLeaks = (c: SimCluster): LockLeakWatch => new LockLeakWatch(c);
 
 const OPEN = Boolean(process.env.OPEN);
-/** 伏せない漏れ (既定では、未解決の問題 69 の形と、例外と決めてある形を除く。OPEN=1 では、問題 69 の形も残す)。 */
-export const unmaskedLeaks = (r: LeakReport): LockLeak[] => r.leaks.filter((l) => !DOCUMENTED.has(l.cls) && (OPEN || l.cls !== KNOWN_CARRIED_AFTER_COMMIT));
+/** 伏せない漏れ (既定では、番号のある未解決の形 (KNOWN_OPEN) と、例外と決めてある形を除く。OPEN=1 では、未解決の形も残す)。 */
+export const unmaskedLeaks = (r: LeakReport): LockLeak[] => r.leaks.filter((l) => !DOCUMENTED.has(l.cls) && (OPEN || !KNOWN_OPEN.has(l.cls)));
 export const countLeaks = (r: LeakReport): Record<string, number> => {
   const out: Record<string, number> = {};
   for (const l of r.leaks) out[l.cls] = (out[l.cls] ?? 0) + 1;

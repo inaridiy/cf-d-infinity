@@ -1,4 +1,4 @@
-// 未解決 (番号はまだない。2026-11-24 に、終わった取引の行ロックの判定 test/lock-leaks.ts が、elle-sim の reference-full の seed 32 で
+// 未解決 (問題 76。2026-11-24 に、終わった取引の行ロックの判定 test/lock-leaks.ts が、elle-sim の reference-full の seed 32 で
 // 見つけた): 失敗した COMMIT の後 (取引は終わり、Worker は unlock を送った)、参加者が再起動すると、遅れて届いた前の試みの abort が、
 // 終わった取引に、intent の行のロックを与え直す。ロックは、lease の期限 (prepare から 5 秒から 7.5 秒) まで、別の接続の書き込みを待たせる。
 //
