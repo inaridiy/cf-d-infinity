@@ -161,6 +161,11 @@ describe("the row lock of a transaction whose COMMIT failed, on a row it wrote",
     it("endNotForwardedToIntents (m23rw_red_strip_only): nothing releases the lock the abort gave back on the new owner", async () => {
       expect(await run("move, abort, unlock", { endNotForwardedToIntents: true })).toEqual({ ...LEFT, regranted: ["s2"] });
     });
+    it("endKeepsIntentOwner and endNotForwardedToIntents together (m23rw_red_today, the code until 2026-11-24): both orders leave the lock", async () => {
+      const both = { endKeepsIntentOwner: true, endNotForwardedToIntents: true };
+      expect(await run("unlock, move, abort", both)).toEqual(LEFT);
+      expect(await run("move, abort, unlock", both)).toEqual({ ...LEFT, regranted: ["s2"] });
+    });
     it("noEarlyUnlock: the new owner forgets the end that arrived before the intent, and stores the intent with its lock owner", async () => {
       expect(await run("pull, unlock, abort", { noEarlyUnlock: true })).toEqual(LEFT);
     });

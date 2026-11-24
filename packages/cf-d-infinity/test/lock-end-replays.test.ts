@@ -13,11 +13,13 @@
 //      取引の手で、遅れない)。
 //   3. 1 シャードの確定も、入口を通る。確定したシャードが、取引の読んだ範囲に入らないロック (書き込み禁止で断られた文に与えたもの) を
 //      運んでいれば、その先へ終わりを転送する (欠陥のスイッチ finalizeEndNotForwarded)。
+//   4. 終わりの転送は、回らない。2 つの範囲に書いた取引の、範囲ごとの移動の記録が輪になる置き場所 (未解決の問題 79 の置き場所。そこでは、
+//      finalize と abort の転送が回り続ける) でも、unlock の転送は、移動の数で止まる (届いた転送の移動より後の移動の記録にだけ進む)。
 import { describe, expect, it } from "vitest";
 import { split } from "../src/autoscaler";
 import { Db } from "../src/client/db";
 import { keyString } from "../src/keys";
-import { ownerOf, regionsOf, SUBSLOTS, tokenOf } from "../src/routing";
+import { ownerOf, regionsOf, SUBSLOTS, tokenOf, type Interval } from "../src/routing";
 import type { ShardKernel } from "../src/shard/kernel";
 import type { ExecReq, Faults } from "../src/types";
 import { tenantOn } from "./ddl-harness";
@@ -163,6 +165,82 @@ async function localCommit(moved: boolean, faults?: Faults) {
   return { stmt, heldOnS0, carriedTo, local: local.ok, left, rollback, ddl: ddlOut };
 }
 
+/**
+ * 4. 輪になる置き場所 (test/open/forwarded-phase2-cycles.test.ts と同じ移動)。悲観の取引 L が、s0 の z と s1 の y を書き、s2 の w を読む。別の
+ * 接続が w を書くので、COMMIT は anchor (s2) の確かめで断られる。anchor からの abort と、Worker の unlock を止めて、範囲を 3 回動かす
+ * (z: s0 → s3、y: s1 → s0、z: s3 → s1)。s0 の記録は z → s3、s3 の記録は z → s1、s1 の記録は y → s0 で、輪になる。
+ * first は、先に通すもの。unlock を先に通すと、unlock は、動いた intent から行ロックの持ち主を消して回る。abort を先に通すと、abort は、
+ * 動いた先で与え直し (取引は、まだ終わっていない)、後の unlock が、そのロックを放す。abort の転送は、問題 79 のために回り続けるので、
+ * 上限 (CAP) で落とす。数えるのは、シャードからシャードへの unlock (終わりの転送) である。
+ */
+async function cycle(first: "unlock" | "abort", faults?: Faults) {
+  const CAP = 30;
+  const c = new SimCluster({ shards: 3, ...(faults ? { faults } : {}) });
+  await new Db(c).ddl("CREATE TABLE items(id INTEGER PRIMARY KEY, n INTEGER NOT NULL)");
+  const { routing } = await c.catalog();
+  const [r0] = regionsOf(routing, "s0");
+  const [r1] = regionsOf(routing, "s1");
+  const on = (shard: string) => {
+    for (let i = 1; ; i++) if (ownerOf(routing, keyString([BigInt(i)])) === shard) return i;
+  };
+  const [z, y, w] = [on("s0"), on("s1"), on("s2")];
+  await new Db(c).query("INSERT INTO items VALUES (?, 1), (?, 1), (?, 1)", [z, y, w]);
+  await c.settle();
+  let passAborts!: () => void;
+  const aborts = new Promise<void>((r) => (passAborts = r));
+  let passUnlocks!: () => void;
+  const unlocks = new Promise<void>((r) => (passUnlocks = r));
+  let unlockHeld = false;
+  let abortForwards = 0;
+  let endForwards = 0;
+  c.net.gate = (m) => {
+    if (m.method === "abort" && (m.req as { pieces?: unknown }).pieces === undefined) return aborts;
+    if (m.method === "unlock" && m.from === "client") {
+      unlockHeld = true;
+      return unlocks;
+    }
+    if (m.method === "unlock") endForwards++;
+    return undefined;
+  };
+  c.net.drop = (m) => m.method === "abort" && (m.req as { pieces?: unknown }).pieces !== undefined && ++abortForwards > CAP;
+
+  const L = new Db(c, { retries: 0 });
+  await L.query("BEGIN");
+  await L.query("SELECT n FROM items WHERE id = ?", [w]);
+  await L.query("UPDATE items SET n = 5 WHERE id = ?", [z]);
+  await L.query("UPDATE items SET n = 5 WHERE id = ?", [y]);
+  await new Db(c).query("UPDATE items SET n = 7 WHERE id = ?", [w]);
+  const committing = outcome(L.query("COMMIT"));
+  for (let k = 0; k < 400 && !unlockHeld; k++) await c.sleep(1);
+  if (!unlockHeld) throw new Error("the unlock was never held");
+  const move = async (from: string, to: string, range: Interval) => {
+    await split(c, from, to, { range });
+    for (let i = 0; i < 400 && (await c.moves()).length > 0; i++) await c.sleep(50);
+  };
+  await move("s0", "s3", r0!);
+  await move("s1", "s0", r1!);
+  await move("s3", "s1", r0!);
+  const locks = () => [...c.cores.keys()].reduce((n, id) => n + liveLocks(c, id), 0);
+  let regranted = 0;
+  if (first === "unlock") {
+    passUnlocks();
+    await committing;
+    await c.sleep(100);
+    passAborts();
+  } else {
+    passAborts();
+    await c.sleep(500);
+    regranted = locks();
+    passUnlocks();
+  }
+  const commit = await committing;
+  await c.sleep(500);
+  const left = locks();
+  const t0 = c.runtime.now();
+  const ws = [await outcome(new Db(c).query("UPDATE items SET n = n + 10 WHERE id = ?", [z])), await outcome(new Db(c).query("UPDATE items SET n = n + 10 WHERE id = ?", [y]))];
+  return { commit, regranted, left, endForwards, ws, wWaited: c.runtime.now() - t0 > 500, abortsStopped: abortForwards <= CAP };
+}
+
 describe("the end of a transaction on a shard (M23r)", () => {
   describe("an aborted attempt is not an end (ABORT)", () => {
     const KEPT = { commit: "ok", w: "ok", wWaitedForCommit: true };
@@ -195,6 +273,26 @@ describe("the end of a transaction on a shard (M23r)", () => {
     });
     it("put back with finalizeEndNotForwarded: the carried lock outlives the single-shard COMMIT", async () => {
       expect(await localCommit(true, { finalizeEndNotForwarded: true })).toEqual({ ...DONE, carriedTo: 1, left: 1 });
+    });
+  });
+
+  describe("the forward of an end does not go round where the forwards of finalize and abort do (the placement of open problem 79)", () => {
+    // 終わりの転送は 3 つで済む: s0 → s3 → s1 (z の移動 2 つ) と、s1 → s0 (y の移動)。
+    const ENDED = { commit: "conflict", left: 0, endForwards: 3, ws: ["ok", "ok"], wWaited: false };
+    it("stops after one forward per move when the unlock arrives first, and strips the moved intents", async () => {
+      expect(await cycle("unlock")).toMatchObject({ ...ENDED, regranted: 0 });
+    });
+    it("stops after one forward per move when the aborts arrived first, and releases the locks they gave back on the new owners", async () => {
+      const r = await cycle("abort");
+      expect(r).toMatchObject({ ...ENDED, regranted: 2 });
+      // abort の転送のほうは、回り続ける (未解決の問題 79。直ったら、この行が落ちるので、外す)。
+      expect(r.abortsStopped).toBe(false);
+    });
+    it("needs no forward on this placement when both rules are out: the Worker's own unlocks reach the two new owners (the reds are in the one-move replays)", async () => {
+      // z の新しい持ち主は s1、y の新しい持ち主は s0 で、どちらも、取引が書いたシャードなので、Worker の unlock が直に届く。規則を外した赤は、
+      // 新しい持ち主が Worker の知らないシャードになる、移動 1 回の再生 (test/moved-intent-relocked-after-end.test.ts) で見る。
+      const r = await cycle("abort", { endKeepsIntentOwner: true, endNotForwardedToIntents: true });
+      expect(r).toMatchObject({ commit: "conflict", regranted: 2, left: 0, endForwards: 0 });
     });
   });
 });
