@@ -20,8 +20,8 @@
 //   recorded             入口が、起きるはずのない誤りとして記録した (console.error)
 //   unhandled-rejection  誰も受け取らない失敗が残った
 //
-// 生成しないもの: 位置の引数と名前つきの引数を両方持つ文 (位置の引数が NULL になる。test/open/positional-and-named-args.test.ts)、
-// 大きな番号の引数 (`?300000000`。test/open/parameter-number-limit.test.ts)。どちらも入口ではなく src/sql/cst.ts の bindParams の欠陥である。
+// 生成しないもの: 位置の引数と名前つきの引数を両方持つ文と、大きな番号の引数 (`?300000000`)。入口ではなく src/sql/cst.ts の bindParams が
+// 受け持ち、test/bind-params.test.ts が SQLite と突き合わせる (問題 72、73。2026-11-24 に直した)。
 import * as entryModule from "../src/entry";
 import { ADMIN, INTERNAL, TOKEN, World, internal, show, type ClientSocket, type Entries, type Finding } from "./entry-world";
 import { quiescentProblems } from "./invariants";

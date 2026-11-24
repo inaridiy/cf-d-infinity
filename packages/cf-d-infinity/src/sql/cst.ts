@@ -1,6 +1,6 @@
 // 構文木の入口。文の意味は解釈せず、経路の決定に要る情報だけを取り出す。
 // 解析は自前のパーサ (parser.ts)、文面への出し直しは printer.ts が行う。
-import type { Affinity, Value } from "../types";
+import { SqlError, type Affinity, type Value } from "../types";
 import { parseSql, type Node } from "./parser";
 import { print } from "./printer";
 
@@ -49,40 +49,46 @@ export const paramsIn = (n: Node): Node[] => {
   return out.sort((a, b) => a.range[0] - b.range[0]);
 };
 
+/** SQLite の引数の番号の上限 (SQLITE_MAX_VARIABLE_NUMBER の既定。DO の SQLite、sql.js、node:sqlite で同じ)。 */
+const MAX_VARIABLE = 32766;
+
 /**
  * パラメータを全部 `?` に揃えて、ノードに値の位置を記録する。
- * DO の SQL API が位置指定だけを受けるので、名前付きと番号付きをここで解決する。
+ * DO の SQL API が位置指定だけを受けるので、名前付きと番号付きをここで解決する。番号の付け方と上限は SQLite のもので、
+ * test/bind-params.test.ts が SQLite 自身に聞いて突き合わせる。
  */
 export function bindParams(stmt: Node, params: Params): Value[] {
   const values: Value[] = [];
   const named = new Map<string, number>();
   const asArray = Array.isArray(params) ? params : null;
+  // 名前つきの引数。Hrana の位置の引数と名前つきの引数が両方あれば、位置の引数は `?1`、`?2` の名前で入っている (src/decode/hrana.ts)。
+  const rec = asArray ? null : params as Record<string, Value>;
   const take = (i: number): number => {
-    while (values.length <= i) values.push(asArray ? (asArray[values.length] ?? null) : null);
+    while (values.length <= i) values.push(asArray ? (asArray[values.length] ?? null) : rec && `?${values.length + 1}` in rec ? rec[`?${values.length + 1}`]! : null);
     return i;
   };
   let next = 0;
   for (const p of paramsIn(stmt)) {
     const t: string = p.text;
     let index: number;
-    if (t === "?") index = next++;
-    else if (/^\?\d+$/.test(t)) {
-      index = Number(t.slice(1)) - 1;
+    if (/^\?\d+$/.test(t)) {
+      // 番号は、列を作る前に確かめる。大きな番号の 1 文で、Worker のメモリを使い切らせない。文言は SQLite のもの。
+      const n = Number(t.slice(1));
+      if (n < 1 || n > MAX_VARIABLE) throw new SqlError(`variable number must be between ?1 and ?${MAX_VARIABLE}`);
+      index = n - 1;
       next = Math.max(next, index + 1);
-    } else {
-      const known = named.get(t);
-      if (known !== undefined) index = known;
-      else {
-        index = next++;
-        named.set(t, index);
-      }
-      if (!asArray) {
-        const rec = params as Record<string, Value>;
-        take(index);
-        values[index] = rec[t] ?? rec[t.slice(1)] ?? null;
-      }
+    } else if (t !== "?" && named.has(t)) index = named.get(t)!;
+    else {
+      index = next++;
+      if (index >= MAX_VARIABLE) throw new SqlError("too many SQL variables");
+      if (t !== "?") named.set(t, index);
     }
     take(index);
+    // 名前が一致する引数は、その番号の位置の引数に勝つ。明示の NULL も値である (`??` では位置の引数に負ける)。
+    if (rec && t !== "?" && !/^\?\d+$/.test(t)) {
+      const key = t in rec ? t : t.slice(1) in rec ? t.slice(1) : null;
+      if (key !== null) values[index] = rec[key]!;
+    }
     p._i = index;
     p.text = "?";
   }
