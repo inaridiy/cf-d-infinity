@@ -81,6 +81,26 @@ describe.skipIf(!process.env.ROWCOST)("billed rows per operation", () => {
     await measure("batch: 2 updates, 2 tenants", (i) => post("/batch", { statements: [
       { sql: "UPDATE b SET n = n - 1 WHERE tenant_id = ? AND id = 1", params: [(i % 100) + 1] },
       { sql: "UPDATE b SET n = n + 1 WHERE tenant_id = ? AND id = 1", params: [(i % 100) + 101] }] }));
+    // 対話的な取引 (Hrana の baton。BEGIN と UPDATE を 1 つの要求で、COMMIT を次の要求で送る)。1 シャードの確定で、文の下書きの 1 行、
+    // 本体の適用の 1 行、変更ログの 1 行である (2026-11-24、手元の workerd。問題 66 の前も同じ)。確定を送り直せる取引 (問題 66 の home の規則) でも、参加者が home なら、行も往復も増やさない。
+    const pipe = async (baton: string | null, sqls: string[]) => {
+      const r = (await post("/v2/pipeline", { baton, requests: sqls.map((q) => ({ type: "execute", stmt: { sql: q } })) })) as { baton: string | null; results: { type: string; error?: { message: string } }[] };
+      const bad = r.results.find((x) => x.type !== "ok");
+      if (bad) throw new Error(bad.error?.message ?? "pipeline failed");
+      return r.baton;
+    };
+    expect(await measure("interactive: begin + update, then commit (one shard)", async (i) => {
+      const baton = await pipe(null, ["BEGIN", `UPDATE b SET n = n + 1 WHERE tenant_id = ${(i % 200) + 1} AND id = 1`]);
+      await pipe(baton, ["COMMIT"]);
+    })).toBeLessThanOrEqual(3);
+    expect(await measure("interactive: savepoint + read + update, then commit (one shard)", async (i) => {
+      const baton = await pipe(null, ["SAVEPOINT s", `SELECT n FROM b WHERE tenant_id = ${(i % 200) + 1} AND id = 1`, `UPDATE b SET n = n + 1 WHERE tenant_id = ${(i % 200) + 1} AND id = 1`]);
+      await pipe(baton, ["COMMIT"]);
+    })).toBeLessThanOrEqual(3);
+    await measure("interactive: begin + 2 updates on 2 tenants, then commit", async (i) => {
+      const baton = await pipe(null, ["BEGIN", `UPDATE b SET n = n - 1 WHERE tenant_id = ${(i % 100) + 1} AND id = 1`, `UPDATE b SET n = n + 1 WHERE tenant_id = ${(i % 100) + 101} AND id = 1`]);
+      await pipe(baton, ["COMMIT"]);
+    });
     await measure("insert with global unique index", (i) => sql("INSERT INTO u(tenant_id,id,email) VALUES (?,1,?)", [i + 1, `u${i}@x`]));
     // 主キーで 1 行に絞れない UPDATE は、RETURNING ではなく trigger で捕捉する。下書きの実行を巻き戻しても、捕捉が書いた行は課金される。
     // 1 行を変える文の捕捉が書くのは、共有の __cap の 1 行と __cap_on の 1 行である (docs/design-values.md の「費用」。段 1 までは、
