@@ -1,4 +1,4 @@
-// 問題 66 (M23q: specs/m23q_resend_id.qnt / docs/design-refresh-across-move.md の「確定の再送と移動 (2026-11-18)」) の
+// 問題 66 (M23q: specs/m23q_resend_id.qnt / docs/design-refresh-across-move.md の「確定の再送と index の作成の期限 (2026-11-18)」の 66) の
 // 乱択生成器・オラクル (生成器 17)。
 //
 // Hrana の baton 取引で、利用者が COMMIT の応答を失って同じ baton から再送するとき、範囲の移動を挟むと
@@ -12,8 +12,15 @@
 //   - noRouteFailure: 経路や internal error 等の想定外の誤りで落ちない。
 //   - quiescentProblems: 静止後に未処理の intent や未適用の __txn が残らない。
 //
-// 関係のない既知の未解決 (不変条件 F: BEGIN の悲観ロック付き読み/書きの移動による assertInPlace 失敗) を踏まないよう、
-// SAVEPOINT (楽観) と、x1 を動かさない BEGIN + 非ロック SELECT (since なし) の形を使う。
+// 取引の形 (2026-11-24 に広げた)。前は、行ロックを取る取引を「不変条件 F の断り」を理由に避けていたが、その断りは M23o (c63ac66) が
+// 消している (いまは欠陥のスイッチ refuseMovedLockedRead だけが断る。src/client/db.ts の Txn.assertLockedInPlace)。
+//   - 開き方: SAVEPOINT (楽観)、BEGIN (書いた行のロックを取る)、BEGIN IMMEDIATE (主キーの読みもロックを取る)。
+//   - 置き場所: two (x1 と x2 を別のシャードに書く 2PC)、single (x2 だけを書く 1 シャードの確定。commitLocal)。
+//   - 移動: 行が出て行く、anchor ごと動く、両方動く、広がる、1 つが 2 つになる、2 回動く、丸ごと出て戻る (return)。
+//     single では、参加者が動かない (よそが動く)、行だけ出て行く (1 つが 2 つになる)、丸ごと動く、出て戻る、になる。
+//     2 つの参加者が 1 つになる形は作れない (Meta は、ほかの範囲を持つシャードへの移動を断る。src/meta.ts の child-owns)。
+// autocommit の文は対象にしない。baton がなく、実行のたびに新しい取引の ID を作るので (src/client/db.ts の Db.transaction の
+// `new Txn(this, cat)`)、同じ COMMIT の送り直しという形がない。
 import { split } from "../src/autoscaler";
 import { Db } from "../src/client/db";
 import { type Catalog } from "../src/meta";
@@ -25,13 +32,20 @@ import { prng, SimCluster } from "./sim";
 
 export const KNOWN_RESEND_WRONG_REFUSAL = "commit resend wrongly refused (Problem 66)";
 export const KNOWN_RESEND_NOT_FINAL = "refused continuation committed on resend (Problem 66)";
+/**
+ * 1 シャードの確定 (commitLocal) の送り直しが断られる。commitLocal は 2PC の ID も記録も使わないので、送り直しは、自分が確定した版と
+ * 競合する。範囲の移動がなくても起きる (設計書の 66 の「1 シャードの確定」の注の「いまの穴」)。
+ */
+export const KNOWN_RESEND_LOCAL_REFUSED = "single-shard commit resend wrongly refused (Problem 66, commitLocal)";
 
 const ROWS = 40;
 const key = (id: number) => keyString([BigInt(id)]);
 const token = (id: number) => tokenOf(key(id), key(id));
 
-export type TxShape = "optimistic" | "mixed_pessimistic";
-export type MovePlan = "split_part" | "split_anchor" | "split_both" | "split_fanout" | "split_to_two" | "two_moves";
+export type TxShape = "optimistic" | "begin" | "immediate";
+/** two: x1 (s0) と x2 (s1) を書く。single: x2 (s1) だけを書く (1 シャードの確定)。 */
+export type Layout = "two" | "single";
+export type MovePlan = "split_part" | "split_anchor" | "split_both" | "split_fanout" | "split_to_two" | "two_moves" | "return";
 export type MoveTiming = "before_w1" | "during_w1" | "between_w1_w2";
 export type ResenderRouting = "fresh" | "stale" | "both";
 export type Cont2Kind = "cross_abort" | "race";
@@ -39,6 +53,11 @@ export type Cont2Kind = "cross_abort" | "race";
 export interface ResendScript {
   seed: number;
   txShape: TxShape;
+  layout: Layout;
+  /** two で、x2 を書かずに読むだけにする (書き込みは 1 シャード、参加者は 2 つ)。 */
+  x2ReadOnly: boolean;
+  /** single で、同じシャードの別の行 rB も読む (x2 だけが出て行くと、参加者が 2 つになる)。 */
+  sideRead: boolean;
   movePlan: MovePlan;
   timing: MoveTiming;
   resenderRouting: ResenderRouting;
@@ -61,6 +80,8 @@ export interface AttemptRecord {
   kind: OutcomeKind;
   message: string;
   moveActiveDuring: boolean;
+  /** この COMMIT の間に Worker が送った確定の要求 (commit と commitLocal)。並んで走る COMMIT のものも混ざる。数えるだけに使う。 */
+  rpcs: string[];
 }
 
 export interface ResendFinding {
@@ -73,7 +94,8 @@ export interface ResendRun {
   attempts: AttemptRecord[];
   movesCompleted: number;
   rows: { x1: number; x2: number; v1: number | null; v2: number | null };
-  expected: { v1Init: number; v2Init: number; d1: number; d2: number };
+  /** 続きごとの、行に足す値 (0 は書かない)。 */
+  expected: { v1Init: number; v2Init: number; b1: { x1: number; x2: number }; b2: { x1: number; x2: number } | null };
   quiescent: string[];
 }
 
@@ -96,25 +118,24 @@ export function resendScript(seed: number): ResendScript {
   const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(rnd() * xs.length)]!;
 
   const cont2 = rnd() < 0.42;
-  const txShape: TxShape = cont2 ? "optimistic" : rnd() < 0.72 ? "optimistic" : "mixed_pessimistic";
-  const movePlan: MovePlan =
-    txShape === "mixed_pessimistic"
-      ? pick(["split_part", "two_moves"])
-      : cont2
-        ? pick(["split_part", "split_anchor", "split_both", "split_fanout", "two_moves"])
-        : pick(["split_part", "split_anchor", "split_both", "split_fanout", "split_to_two", "two_moves"]);
+  // 中身の違う 2 つの続きが互いに中止させる形 (refusalFinal の既知の症状) は、楽観の 2PC で起きるので、cont2 では、その形を多めに引く。
+  const txShape: TxShape = cont2 ? pick(["optimistic", "optimistic", "optimistic", "optimistic", "optimistic", "begin", "immediate"]) : pick(["optimistic", "begin", "immediate"]);
+  const layout: Layout = rnd() < (cont2 ? 0.2 : 0.45) ? "single" : "two";
+  const x2ReadOnly = layout === "two" && !cont2 && txShape !== "optimistic" && rnd() < 0.3;
+  const sideRead = layout === "single" && rnd() < 0.5;
+  const movePlan: MovePlan = cont2
+    ? pick(["split_part", "split_anchor", "split_both", "split_fanout", "two_moves", "return"])
+    : pick(["split_part", "split_anchor", "split_both", "split_fanout", "split_to_two", "two_moves", "return"]);
   const timing: MoveTiming = cont2
-    ? pick(["between_w1_w2", "during_w1", "between_w1_w2"])
+    ? pick(["between_w1_w2", "during_w1", "between_w1_w2", "between_w1_w2"])
     : pick(["before_w1", "during_w1", "between_w1_w2"]);
-  const resenderRouting: ResenderRouting = cont2
-    ? pick(["fresh", "stale", "both"])
-    : pick(["fresh", "stale", "both"]);
+  const resenderRouting: ResenderRouting = pick(["fresh", "stale", "both"]);
   const cont2Kind: Cont2Kind = rnd() < 0.72 ? "cross_abort" : "race";
-  const concurrentResend = !cont2 && txShape === "optimistic" && timing !== "between_w1_w2" && rnd() < 0.25;
+  const concurrentResend = !cont2 && timing !== "between_w1_w2" && rnd() < 0.25;
   const slowPullMs = !cont2 && !concurrentResend && timing === "during_w1" && rnd() < 0.25 ? 6_000 : 0;
   const retries = rnd() < 0.5 ? 0 : 4;
 
-  return { seed, txShape, movePlan, timing, resenderRouting, cont2, cont2Kind, concurrentResend, slowPullMs, retries };
+  return { seed, txShape, layout, x2ReadOnly, sideRead, movePlan, timing, resenderRouting, cont2, cont2Kind, concurrentResend, slowPullMs, retries };
 }
 
 type PipeRes = {
@@ -215,6 +236,14 @@ export async function runResendScript(s: ResendScript): Promise<ResendRun> {
             movesCompleted++;
           }
         }
+      } else if (s.movePlan === "return") {
+        // s1 の範囲 (rB と x2) を丸ごと s2 へ移し、2 手目で s1 へ戻す。Meta は、ほかの範囲を持つシャードへの移動を断るので
+        // (src/meta.ts の child-owns)、x2 だけを出して戻す形と、2 つの参加者が 1 つになる形 (x2 を s0 へ) は、作れない。
+        const [from, to] = step === 1 ? ["s1", "s2"] : ["s2", "s1"];
+        if (regionsOf(cat.routing, from).some((r) => token(x2) >= r.start && token(x2) < r.end)) {
+          await split(c, from, to, { range: { start: cut1, end: fullRange.end } });
+          movesCompleted++;
+        }
       }
     } finally {
       activeMoves--;
@@ -231,19 +260,27 @@ export async function runResendScript(s: ResendScript): Promise<ResendRun> {
     c.net.gate = prevGate;
   };
 
+  const twoStep = s.movePlan === "two_moves" || s.movePlan === "return";
   const d1 = 11;
   const d2 = 29;
-  const openSql = s.txShape === "optimistic" ? "SAVEPOINT s" : "BEGIN";
+  const openSql = s.txShape === "optimistic" ? "SAVEPOINT s" : s.txShape === "begin" ? "BEGIN" : "BEGIN IMMEDIATE";
   const root = await runPipe(c, null, [openSql], { retries: s.retries, catalog: catQ });
   if (root.results[0]!.type !== "ok" || !root.baton) {
     throw new Error(`pre-commit root failed on seed ${s.seed}: ${root.results[0]!.error?.message}`);
   }
 
-  // mixed_pessimistic では x1 だけをロック付きで書き、x2 (または rB) は since なしの SELECT に留めて無関係な不変条件 F を避ける。
-  const b1SetupSqls =
-    s.txShape === "optimistic"
-      ? [`SELECT v FROM t WHERE id = ${rA}`, `UPDATE t SET v = v + ${d1} WHERE id = ${x1}`, `UPDATE t SET v = v + ${d1} WHERE id = ${x2}`]
-      : [`SELECT v FROM t WHERE id = ${rA}`, `UPDATE t SET v = v + ${d1} WHERE id = ${x1}`, `SELECT v FROM t WHERE id = ${x2}`];
+  // 続きの文。two は、s0 の rA を読み、x1 (s0) と x2 (s1) を書く (x2ReadOnly なら、x2 は読むだけ)。single は、x2 (s1) だけを書き、
+  // sideRead なら、同じシャードの rB も読む。BEGIN は書いた行の、BEGIN IMMEDIATE は主キーで読んだ行の、行ロックも取る。
+  const wrote = (d: number) => (s.layout === "single" ? { x1: 0, x2: d } : { x1: d, x2: s.x2ReadOnly ? 0 : d });
+  const sqlsOf = (d: number, read: number): string[] =>
+    s.layout === "single"
+      ? [...(s.sideRead ? [`SELECT v FROM t WHERE id = ${read}`] : []), `UPDATE t SET v = v + ${d} WHERE id = ${x2}`]
+      : [
+          `SELECT v FROM t WHERE id = ${read}`,
+          `UPDATE t SET v = v + ${d} WHERE id = ${x1}`,
+          s.x2ReadOnly ? `SELECT v FROM t WHERE id = ${x2}` : `UPDATE t SET v = v + ${d} WHERE id = ${x2}`,
+        ];
+  const b1SetupSqls = sqlsOf(d1, s.layout === "single" ? rB : rA);
 
   const b1Pre = await runPipe(c, root.baton, b1SetupSqls, { retries: s.retries, catalog: catQ });
   if (b1Pre.results.some((r) => r.type !== "ok") || !b1Pre.baton) {
@@ -256,7 +293,7 @@ export async function runResendScript(s: ResendScript): Promise<ResendRun> {
     const b2Pre = await runPipe(
       c,
       root.baton,
-      [`SELECT v FROM t WHERE id = ${rB}`, `UPDATE t SET v = v + ${d2} WHERE id = ${x1}`, `UPDATE t SET v = v + ${d2} WHERE id = ${x2}`],
+      sqlsOf(d2, rB),
       { retries: s.retries, catalog: catQ },
     );
     if (b2Pre.results.some((r) => r.type !== "ok") || !b2Pre.baton) {
@@ -275,6 +312,7 @@ export async function runResendScript(s: ResendScript): Promise<ResendRun> {
     useSlowPull: boolean,
   ): Promise<AttemptRecord> => {
     const startedAt = c.runtime.now();
+    const logFrom = c.net.log.length;
     const moveActiveDuring = activeMoves > 0 || (useSlowPull && s.slowPullMs > 0);
     const res = await runPipe(c, baton, ["COMMIT"], {
       retries: s.retries,
@@ -293,6 +331,7 @@ export async function runResendScript(s: ResendScript): Promise<ResendRun> {
       kind,
       message: r0.type === "ok" ? "ok" : (r0.error?.message ?? "unknown error"),
       moveActiveDuring: moveActiveDuring || activeMoves > 0,
+      rpcs: c.net.log.slice(logFrom).filter((m) => m.from === "client" && (m.method === "commit" || m.method === "commitLocal")).map((m) => m.method),
     };
     attempts.push(rec);
     return rec;
@@ -332,7 +371,7 @@ export async function runResendScript(s: ResendScript): Promise<ResendRun> {
     }
 
     if (s.timing !== "before_w1" && movesCompleted === 0) await execMove(1);
-    if (s.movePlan === "two_moves") await execMove(2);
+    if (twoStep) await execMove(2);
     await c.settle();
 
     if (s.resenderRouting === "fresh" || s.resenderRouting === "both") {
@@ -363,7 +402,7 @@ export async function runResendScript(s: ResendScript): Promise<ResendRun> {
       ];
       if (s.timing === "during_w1") tasks.push(c.sleep(1).then(() => execMove(1)));
       await Promise.all(tasks);
-      if (s.movePlan === "two_moves") await execMove(2);
+      if (twoStep) await execMove(2);
       await c.settle();
       // 移動後に落ち着いた状態で追加の再送 (stale / fresh の両方を確かめる場合) も試す。
       if (s.resenderRouting === "both") {
@@ -397,7 +436,7 @@ export async function runResendScript(s: ResendScript): Promise<ResendRun> {
         }
       }
 
-      if (s.movePlan === "two_moves") {
+      if (twoStep) {
         await execMove(2);
         await c.settle();
       }
@@ -421,12 +460,7 @@ export async function runResendScript(s: ResendScript): Promise<ResendRun> {
     attempts,
     movesCompleted,
     rows: { x1, x2, v1: v1 === null ? null : Number(v1), v2: v2 === null ? null : Number(v2) },
-    expected: {
-      v1Init: x1 * 10,
-      v2Init: x2 * 10,
-      d1: s.txShape === "optimistic" ? d1 : 0, // mixed_pessimistic は x1 のみ書く
-      d2,
-    },
+    expected: { v1Init: x1 * 10, v2Init: x2 * 10, b1: wrote(d1), b2: s.cont2 ? wrote(d2) : null },
     quiescent,
   };
 }
@@ -450,22 +484,33 @@ export function checkResendRun(run: ResendRun): ResendFinding[] {
     }
   }
 
-  // 最終行の識別 (writeOnce / torn / atomicity)。
-  const d1OnX1 = 11;
-  const d1OnX2 = expected.d1;
-  const x1Tag = classifyRow(rows.v1, expected.v1Init, d1OnX1, s.cont2 ? expected.d2 : null);
-  const x2Tag = classifyRow(rows.v2, expected.v2Init, d1OnX2, s.cont2 ? expected.d2 : null);
-
-  if (x1Tag === "corrupt" || x2Tag === "corrupt") {
+  // 最終行の識別 (writeOnce / torn / atomicity)。行ごとに、どの続きの書き込みが載っているかを見る。続きが書かない行は、その続きの
+  // ものにはならない (0 を足す続きは、候補にしない)。
+  const tagOf = (v: number | null, init: number, row: "x1" | "x2"): "none" | "b1" | "b2" | "corrupt" => {
+    if (v === init) return "none";
+    if (expected.b1[row] !== 0 && v === init + expected.b1[row]) return "b1";
+    if (expected.b2 && expected.b2[row] !== 0 && v === init + expected.b2[row]) return "b2";
+    return "corrupt";
+  };
+  const x1Tag = tagOf(rows.v1, expected.v1Init, "x1");
+  const x2Tag = tagOf(rows.v2, expected.v2Init, "x2");
+  // 続き cont が確定したなら、書いた行の全部に載り、確定していなければ、どの行にも載らない。
+  const appliedBy = (cont: "b1" | "b2"): "all" | "none" | "torn" => {
+    const w = cont === "b1" ? expected.b1 : expected.b2;
+    if (!w) return "none";
+    const on = [w.x1 !== 0 ? x1Tag === cont : null, w.x2 !== 0 ? x2Tag === cont : null].filter((x): x is boolean => x !== null);
+    return on.every((x) => x) ? "all" : on.some((x) => x) ? "torn" : "none";
+  };
+  const corrupt = x1Tag === "corrupt" || x2Tag === "corrupt";
+  const torn = appliedBy("b1") === "torn" || appliedBy("b2") === "torn";
+  if (corrupt) {
     add("writeOnce", `corrupt row values x1=${rows.v1} (init ${expected.v1Init}), x2=${rows.v2} (init ${expected.v2Init})`);
-  } else if (s.txShape === "optimistic" && x1Tag !== x2Tag) {
+  } else if (torn) {
     add("writeOnce", `torn transaction state: x1=${x1Tag} (${rows.v1}), x2=${x2Tag} (${rows.v2})`);
   }
 
   const dbWinner: "none" | "b1" | "b2" | "unknown" =
-    x1Tag === "corrupt" || x2Tag === "corrupt" || (s.txShape === "optimistic" && x1Tag !== x2Tag)
-      ? "unknown"
-      : x1Tag;
+    corrupt || torn ? "unknown" : appliedBy("b1") === "all" ? "b1" : appliedBy("b2") === "all" ? "b2" : "none";
 
   const byCont = (cont: "b1" | "b2") => attempts.filter((a) => a.continuation === cont);
   const b1Attempts = byCont("b1");
@@ -511,7 +556,10 @@ export function checkResendRun(run: ResendRun): ResendFinding[] {
       );
     } else if ((oks.length > 0 || committedInDb) && refusals.length > 0) {
       // noWrongRefusal: 確定した続き (ok が返ったか DB に適用された) に非 BUSY の拒否を返してはならない。
-      const tag = run.movesCompleted > 0 ? KNOWN_RESEND_WRONG_REFUSAL : "noWrongRefusal without move";
+      // 1 シャードの確定 (commitLocal) で確定した続きの送り直しは、移動がなくても断られる (既知の 3 つ目の症状)。確定の要求が
+      // commitLocal だけだった続きを、その形に数える。
+      const local = list.every((a) => a.rpcs.every((m) => m === "commitLocal")) && list.some((a) => a.rpcs.length > 0);
+      const tag = local ? KNOWN_RESEND_LOCAL_REFUSED : run.movesCompleted > 0 ? KNOWN_RESEND_WRONG_REFUSAL : "noWrongRefusal without move";
       add(
         tag,
         `${cont} committed (${oks.map((o) => o.label).join(",") || "in DB"}) but refusal at ${refusals.map((r) => `${r.label}:${r.routing}(${r.message})`).join(",")}`,
@@ -530,13 +578,6 @@ export function checkResendRun(run: ResendRun): ResendFinding[] {
   }
 
   return findings;
-}
-
-function classifyRow(v: number | null, init: number, d1: number, d2: number | null): "none" | "b1" | "b2" | "corrupt" {
-  if (v === init) return "none";
-  if (d1 !== 0 && v === init + d1) return "b1";
-  if (d2 !== null && v === init + d2) return "b2";
-  return "corrupt";
 }
 
 export async function commitResendSeed(seed: number): Promise<ResendReport> {
