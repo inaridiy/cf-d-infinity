@@ -395,6 +395,18 @@ export class SimNet {
    * (test/history.ts の生成器 14 が、尋ね直しの上限を超えたというシャードの答えを数える)。既定では何もしない (RPC の列を変えない)。
    */
   answered: (m: Rpc, out: unknown) => void = () => {};
+  /**
+   * 見るだけの観測者 (test/lock-leaks.ts)。上の 1 つずつの口 (gate、arrive、answered) は、試験が代入で取り替えるので、取り替えられても
+   * 残る口を別に持つ。sent は送った瞬間、answered は宛先が答えた瞬間、closed は要求が終わった瞬間 (答えが呼び出し側へ届く直前か、失敗した
+   * とき。ok は答えがあったか) に、同期で呼ぶ。待たず、乱数も引かないので、RPC の列を変えない。
+   */
+  watchers: NetWatcher[] = [];
+}
+
+export interface NetWatcher {
+  sent?(m: Rpc): void;
+  answered?(m: Rpc, out: unknown): void;
+  closed?(m: Rpc, ok: boolean): void;
 }
 
 /** Worker の側の欠陥のスイッチの名前 (src/client/db.ts の ClientFaults)。 */
@@ -649,6 +661,8 @@ export class SimCluster implements Cluster {
   private unanswered = new Set<{ m: Rpc; at: number }>();
   /** alarm を予約したシャード。DO の alarm の代わりに fireAlarms で発火させる。 */
   alarms = new Set<string>();
+  /** 再起動させたシャードと、その時刻 (判定が、見つけたものに再起動が絡むかを書くのに使う。test/lock-leaks.ts)。 */
+  restartLog: { id: string; at: number }[] = [];
 
   constructor(private o: SimOptions = {}) {
     this.clientFaults = o.clientFaults;
@@ -917,6 +931,7 @@ export class SimCluster implements Cluster {
 
   /** 再起動。メモリは失われ、SQLite だけが残る。旧 instance は fence される。 */
   restart(id: string): void {
+    this.restartLog.push({ id, at: this.time });
     const old = this.backends.get(id)!;
     old.fenced = true;
     for (const fail of [...(this.inflight.get(id) ?? [])]) fail(new Error("fenced instance: the shard restarted while the request was in flight"));
@@ -935,6 +950,8 @@ export class SimCluster implements Cluster {
         this.net.log.push(m);
         const sent = { m, at: this.time };
         this.unanswered.add(sent);
+        for (const w of this.net.watchers) w.sent?.(m);
+        let ok = false;
         try {
           await this.net.gate(m);
           if (this.net.drop(m)) throw new Error(`rpc dropped: ${String(method)}`);
@@ -961,6 +978,8 @@ export class SimCluster implements Cluster {
             call.then((v) => void (inflight.delete(fail) && resolve(v)), fail);
           });
           this.net.answered(m, out);
+          ok = true;
+          for (const w of this.net.watchers) w.answered?.(m, out);
           const hold = this.net.reply(m);
           if (hold) await hold;
           if (out === undefined) return undefined;
@@ -970,6 +989,7 @@ export class SimCluster implements Cluster {
           return answer;
         } finally {
           this.unanswered.delete(sent);
+          for (const w of this.net.watchers) w.closed?.(m, ok);
         }
       },
     });
