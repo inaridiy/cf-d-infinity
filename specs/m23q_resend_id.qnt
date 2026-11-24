@@ -45,6 +45,20 @@
 //   RESEND     0 送り直さない。1 Worker 1 が答えた後。2 Worker 1 が始めた後のいつでも (同じ刻みでもよい)。3 Worker 1 が始めた刻みより
 //              後の刻み (応答を待ちきれずに送り直す利用者)
 //
+// 1 シャードの確定と、参加者でない home (2026-11-24 に足した。実装より先)。
+//   SINGLE     続き 1 が書く行。0 両方 (もとの舞台)。1 x1 だけ (P。動かない)。2 x2 だけ (Q から R へ動く)。続き 2 は、いつも両方を書く
+//   ANCHOR     3 を足した: Q (取引に 1 つの home で、x2 を持つのは移動の前だけ)
+//   LOCAL      参加者が 1 つの続きの確定。0 いつも 2PC (anchor が参加者でなくてもよい。モデルの anchor は記録を持つだけで、自分では
+//              prepare しないので、参加者でない home は、この形でそのまま表せる)。1 いつも 1 シャードの確定 (いまの commitLocal:
+//              2PC の ID も記録も使わない)。2 案 A: 参加者の持ち主が home のときだけ 1 シャードの確定で、そうでなければ home を
+//              anchor にした 2PC
+//   LOCAL_REC  LOCAL = 2 の 1 シャードの確定は、確定を、続きの鍵 (2PC と同じ「取引の ID # 続きの指紋 # 試みの回数」) の記録として
+//              home に残す。送り直しは、2PC の形でも 1 シャードの形でも、その記録に当たる
+//   LOCAL_TOMB LOCAL = 2 の 1 シャードの確定は、やり直せない断り (競合) を、鍵の中止の記録として残す。残さないと、断りの理由だった
+//              intent が中止で消えた後の送り直しが、確定する
+//   1 シャードの確定が範囲の移動で断られたときは、記録を残さず、Worker は範囲表を取り替えて、同じ番号でやり直す (番号は、home が
+//   記録した中止だけで進む)。LOCAL = 3 は赤で、記録のない番号を飛ばして次の番号へ進む。
+//
 // invariant
 //   writeOnce       1 つの続きの試みは、高々 1 つ確定する
 //   noLostAck       確定と答えた続きの書き込みは、intent が残っていなければ、その続きの確定した 1 つの試みの値で、両方の行に適用されて
@@ -83,6 +97,11 @@ module m23q_core {
   const MAXT: int
   const KMAX: int
   const RECDL: bool                          // 赤: 記録をたどる 1 歩ごとに期限を見る (記録をたどるのを、試みとして数える)
+  // ---- 1 シャードの確定と、参加者でない home (2026-11-24) ----
+  const SINGLE: int                          // 続き 1 が書く行。0 両方 (もとの舞台)。1 x1 だけ (P)。2 x2 だけ (Q か R)。続き 2 は、いつも両方
+  const LOCAL: int                           // 参加者が 1 つの続きの確定。0 いつも 2PC。1 いつも 1 シャードの確定 (いまの commitLocal)。2 参加者が home のときだけ。3 赤
+  const LOCAL_REC: bool                      // LOCAL = 2 の 1 シャードの確定は、確定を、続きの鍵の記録として home に残す (赤: 残さない)
+  const LOCAL_TOMB: bool                     // LOCAL = 2 の 1 シャードの確定は、やり直せない断りを、続きの鍵の中止の記録として残す (赤: 残さない)
 
   pure val PARTS = Set(1, 2)                 // 1: x1 (P)、2: x2 (Q か R)
   pure val WS = Set(1, 2, 3)                 // 1 と 2 は続き 1 (同じ中身)、3 は続き 2 (CONT2)
@@ -126,6 +145,7 @@ module m23q_core {
   var w: int -> Wk
   var now: int
   var cby: int -> int                        // ghost: 続き -> 確定した試みを実行した Worker (0 なし)。時刻のある形だけで数える
+  var loc: Set[int]                          // ghost: 記録を残さずに確定した 1 シャードの確定の鍵 (LOCAL = 1 と、LOCAL_REC のない LOCAL = 2)
 
   pure val idle: Wk = {
     st: 0, r: 0, k: 0, same: 0, ph: 0, a1: 0, a2: 0, told: T_NONE, abl: Set(), wd: false, wb: false,
@@ -142,15 +162,26 @@ module m23q_core {
   pure def wOfKey(j: int): int = (j / 10) % 10
   pure def kOfKey(j: int): int = j % 10
   pure def anchorOfKey(j: int): int = j / 10000
-  pure def anchorOf(x: Wk): int = if (ANCHOR == 2) 0 else if (ANCHOR == 1) 1 else if (x.r == 0) 2 else 3
+  pure def anchorOf(x: Wk): int = if (ANCHOR == 2) 0 else if (ANCHOR == 1) 1 else if (ANCHOR == 3) 2 else if (x.r == 0) 2 else 3
+  // 続きの参加者 (書く行)。行 p の、範囲表 r での持ち主 (1 P、2 Q、3 R。anchorOf と同じ番号)
+  pure def partsOfCont(c: int): Set[int] = if (c == 1 and SINGLE == 1) Set(1) else if (c == 1 and SINGLE == 2) Set(2) else PARTS
+  pure def ownerOf(p: int, r: int): int = if (p == 1) 1 else if (r == 0) 2 else 3
   pure def idOf(i: int, x: Wk): int =
     anchorOf(x) * 10000 + contOf(i) * 1000 + (if (FP <= 1) x.r * 100 else 0) + (if (MARK == 2) i * 10 else 0) + x.k
   // 試みの古さ (小さいほど古い)。実行の印、回数、範囲表、anchor の順
   pure def rank(j: int): int = contOfKey(j) * 100000 + wOfKey(j) * 1000 + kOfKey(j) * 100 + rOfKey(j) * 10 + anchorOfKey(j)
   /** 鍵 j は、Worker i の実行の続きの別の試みか (参加者が ID から見分けられるか)。 */
   pure def sib(i: int, j: int): bool = SIB_TXN or (FP >= 1 and contOfKey(j) == contOf(i))
+  pure def partsOf(i: int): Set[int] = partsOfCont(contOf(i))
+  // Worker i のいまの試みは、1 シャードの確定か。LOCAL = 1 (いまの形) は、参加者が 1 つならいつも。LOCAL = 2 (案 A) は、その参加者の
+  // 持ち主 (Worker の範囲表で) が home のときだけで、そうでなければ、home を anchor にした 2PC にする
+  pure def isLocal(i: int, x: Wk): bool =
+    LOCAL >= 1 and partsOf(i).size() == 1 and (LOCAL == 1 or partsOf(i).forall(p => ownerOf(p, x.r) == anchorOf(x)))
+  // 1 シャードの確定の鍵。LOCAL = 1 は 2PC の ID も記録も使わない (取引の ID のまま)。ghost の鍵は、実行ごとに分ける
+  pure def localKey(i: int, x: Wk): int = if (LOCAL == 1) 90000 + contOf(i) * 1000 + i * 10 else idOf(i, x)
   def recOf(j: int): int = if (rec.keys().contains(j)) rec.get(j) else NONE
-  def committedOf(c: int): Set[int] = rec.keys().filter(j => contOfKey(j) == c and rec.get(j) == COMMITTED)
+  def isCommitted(j: int): bool = recOf(j) == COMMITTED or loc.contains(j)
+  def committedOf(c: int): Set[int] = rec.keys().filter(j => contOfKey(j) == c and rec.get(j) == COMMITTED).union(loc.filter(j => contOfKey(j) == c))
 
   // Worker i が、いま失敗を答えると誤りか (M23p のもの)。続きの試みがもう確定しているか、同じ続きを実行しているほかの Worker がある
   def others(i: int): Set[int] = WS.filter(j => j != i and contOf(j) == contOf(i) and w.get(j).st == 1)
@@ -179,9 +210,17 @@ module m23q_core {
   def canBegin(i: int): bool = {
     val x = w.get(i)
     and {
-      x.st == 1, x.ph == 0, not(running.contains(idOf(i, x))),
+      x.st == 1, x.ph == 0, not(isLocal(i, x)), not(running.contains(idOf(i, x))),
       DL < 0 or now >= x.wt or now == MAXT,
       x.ws < 0 or recOf(x.ws) != NONE,
+    }
+  }
+  // 1 シャードの確定が届く。LOCAL = 2 では、同じ鍵の 2PC の実行が home で走っていれば、その決着を待つ (同じ鍵の実行は 1 つずつ)
+  def canLocal(i: int): bool = {
+    val x = w.get(i)
+    and {
+      x.st == 1, x.ph == 0, isLocal(i, x), LOCAL == 1 or not(running.contains(idOf(i, x))),
+      DL < 0 or now >= x.wt or now == MAXT,
     }
   }
   // 参加者 p の、Worker i の prepare への答え。A_NONE は、待つ (答えない)
@@ -212,23 +251,23 @@ module m23q_core {
   }
   def canPrep(i: int, p: int): bool = {
     val x = w.get(i)
-    and { x.st == 1, x.ph == 1, ansOf(x, p) == A_NONE, prepAnswer(i, p) != A_NONE }
+    and { x.st == 1, x.ph == 1, partsOf(i).contains(p), ansOf(x, p) == A_NONE, prepAnswer(i, p) != A_NONE }
   }
   def canDecide(i: int): bool = {
     val x = w.get(i)
-    and { x.st == 1, x.ph == 1, x.a1 != A_NONE, x.a2 != A_NONE }
+    and { x.st == 1, x.ph == 1, partsOf(i).forall(p => ansOf(x, p) != A_NONE) }
   }
   def canAbortLand(p: int): bool = intents.get(p).exists(j => recOf(j) >= ABORT_MOVED)
   def canPhase2(p: int): bool = intents.get(p).exists(j => recOf(j) == COMMITTED)
-  def urgent: bool = WS.exists(i => canBegin(i) or canDecide(i) or PARTS.exists(p => canPrep(i, p)))
+  def urgent: bool = WS.exists(i => canBegin(i) or canLocal(i) or canDecide(i) or PARTS.exists(p => canPrep(i, p)))
                      or PARTS.exists(p => canAbortLand(p) or canPhase2(p))
 
-  action keepTime = all { now' = now, cby' = cby }
+  action keepTime = all { now' = now, cby' = cby, loc' = loc }
 
   action init = all {
     mv' = 0, rec' = Map(), running' = Set(), intents' = PARTS.mapBy(_ => Set()), applied' = PARTS.mapBy(_ => -1),
     w' = WS.mapBy(i => if (i == 1 or (i == 3 and CONT2)) { ...idle, st: 1 } else idle),
-    now' = 0, cby' = Map(1 -> 0, 2 -> 0),
+    now' = 0, cby' = Map(1 -> 0, 2 -> 0), loc' = Set(),
   }
   action moveStart = all { mv == 0, mv' = 1, rec' = rec, running' = running, intents' = intents, applied' = applied, w' = w, keepTime }
   action moveEnd = all { mv == 1, mv' = 2, rec' = rec, running' = running, intents' = intents, applied' = applied, w' = w, keepTime }
@@ -244,7 +283,7 @@ module m23q_core {
   // 時刻が進む。内部の手がどれもできないときだけ
   action tick = all {
     DL >= 0, now < MAXT, not(urgent),
-    now' = now + 1, cby' = cby,
+    now' = now + 1, cby' = cby, loc' = loc,
     mv' = mv, rec' = rec, running' = running, intents' = intents, applied' = applied, w' = w,
   }
   // anchor に試みが届く。同じ鍵の実行は 1 つずつ。記録があれば、それを答える
@@ -288,7 +327,7 @@ module m23q_core {
     canDecide(i),
     val x = w.get(i)
     val id = idOf(i, x)
-    val ans = Set(x.a1, x.a2)
+    val ans = partsOf(i).map(p => ansOf(x, p))
     all {
       or {
         why == A_OK and ans == Set(A_OK),
@@ -303,7 +342,48 @@ module m23q_core {
       else if (why == A_MOVED) all { rec' = rec.put(id, ABORT_MOVED), w' = w.set(i, retried(i, x, id, A_MOVED)), cby' = cby }
       else if (why == A_SIB) all { rec' = rec.put(id, ABORT_SIB), w' = w.set(i, retried(i, x, id, A_SIB)), cby' = cby }
       else all { rec' = rec.put(id, ABORT_CONFLICT), w' = w.set(i, failed(i, x, T_CONFLICT)), cby' = cby },
-      mv' = mv, intents' = intents, applied' = applied, now' = now,
+      mv' = mv, intents' = intents, applied' = applied, now' = now, loc' = loc,
+    }
+  }
+  // 1 シャードの確定 (commitLocal)。参加者は 1 つで、確かめと適用は、そのシャードの 1 つの同期区間である (intent を置かない)。
+  // LOCAL = 2 (案 A。参加者は home): 先に、続きの鍵の記録を見る (確定なら確定、移動の中止なら次の番号へ、ほかの中止なら同じ失敗)。記録が
+  //   なければ確かめ、通れば適用して、確定を鍵の記録として残す (LOCAL_REC。実装では、適用と一緒に書く変更ログの行が、その記録である)。
+  //   やり直せない断りは、鍵の中止の記録として残してから答える (LOCAL_TOMB)。範囲の移動による断りは、記録を残さず、Worker は、範囲表を
+  //   取り替えて、同じ番号でやり直す (試みの番号は、home が記録した中止だけで進む。記録のない番号を飛ばすと、送り直しが、その番号で
+  //   別の試みを始める)。
+  // LOCAL = 1 (いまの形): 記録を見ず、残さない。
+  action localSame = all { rec' = rec, intents' = intents, applied' = applied, loc' = loc, cby' = cby }
+  action local(i: int): bool = all {
+    canLocal(i),
+    val x = w.get(i)
+    val p = if (partsOf(i).contains(1)) 1 else 2
+    val id = localKey(i, x)
+    val r = if (LOCAL == 1) NONE else recOf(id)
+    val a = prepAnswer(i, p)
+    val cleaned = intents.get(p).exclude(Set(id)).filter(j => OWNA == 1 and x.abl.contains(j))
+    all {
+      if (r == COMMITTED) all { localSame, w' = w.set(i, { ...x, st: 2, told: T_COMMITTED }) }
+      else if ((r == ABORT_MOVED or r == ABORT_SIB) and REC_MOVED) all { localSame, w' = w.set(i, retried(i, x, id, A_REC)) }
+      else if (r != NONE) all { localSame, w' = w.set(i, failed(i, x, T_ABORTED)) }
+      else if (DL >= 0 and x.rs and now >= x.t0 + DL) all { localSame, w' = w.set(i, failed(i, x, T_BUSY)) }
+      else if (a == A_MOVED) all {
+        localSame,
+        w' = w.set(i, if (DL < 0 or now >= x.t0 + DL) failed(i, x, T_BUSY)
+                      else { ...x, r: cur, k: if (LOCAL == 3) x.k + 1 else x.k, wt: if (cur == x.r) now + 1 else now, rs: false }),
+      }
+      else if (a == A_OK) all {
+        applied' = applied.set(p, id), intents' = intents.set(p, intents.get(p).exclude(cleaned)),
+        rec' = if (LOCAL >= 2 and LOCAL_REC) rec.put(id, COMMITTED) else rec,
+        loc' = if (LOCAL >= 2 and LOCAL_REC) loc else loc.union(Set(id)),
+        cby' = if (DL < 0) cby else cby.set(contOf(i), i),
+        w' = w.set(i, { ...x, st: 2, told: T_COMMITTED }),
+      }
+      else all {
+        rec' = if (LOCAL >= 2 and LOCAL_TOMB) rec.put(id, ABORT_CONFLICT) else rec,
+        intents' = intents, applied' = applied, loc' = loc, cby' = cby,
+        w' = w.set(i, failed(i, x, T_CONFLICT)),
+      },
+      mv' = mv, running' = running, now' = now,
     }
   }
   action abortLand(id: int, p: int): bool = all {
@@ -324,15 +404,15 @@ module m23q_core {
     nondet i = WS.oneOf()
     nondet p = PARTS.oneOf()
     nondet r = Set(0, 1).oneOf()
-    any { moveStart, moveEnd, resend(r), tick, begin(i), prep(i, p), decideAny(i), abortLandAny(p), phase2Any(p) }
+    any { moveStart, moveEnd, resend(r), tick, begin(i), local(i), prep(i, p), decideAny(i), abortLandAny(p), phase2Any(p) }
   }
 
   // ---- 不変条件 ----
   def quiet: bool = PARTS.forall(p => intents.get(p) == Set())
   def toldCommitted(c: int): bool = WS.exists(i => contOf(i) == c and w.get(i).told == T_COMMITTED)
   val writeOnce = Set(1, 2).forall(c => committedOf(c).size() <= 1)
-  val noLostAck = Set(1, 2).forall(c => (quiet and toldCommitted(c)) implies committedOf(c).exists(j => PARTS.forall(p => applied.get(p) == j)))
-  val noForeignApply = PARTS.forall(p => applied.get(p) < 0 or recOf(applied.get(p)) == COMMITTED)
+  val noLostAck = Set(1, 2).forall(c => (quiet and toldCommitted(c)) implies committedOf(c).exists(j => partsOfCont(c).forall(p => applied.get(p) == j)))
+  val noForeignApply = PARTS.forall(p => applied.get(p) < 0 or isCommitted(applied.get(p)))
   val noWrongRefusal = WS.forall(i => not(w.get(i).wd))
   val refusalFinal = WS.forall(i => (w.get(i).told == T_CONFLICT or w.get(i).told == T_ABORTED) implies committedOf(contOf(i)) == Set())
   val noWrongBusy = WS.forall(i => not(w.get(i).wb))
@@ -366,14 +446,20 @@ module m23q_core {
   val witnessBusyThenResendCommits = not(w.get(1).told == T_BUSY and w.get(2).told == T_COMMITTED and w.get(1).bz.contains(2))
   // 元の実行が SQLITE_BUSY を答えた後に始めた送り直しが、確定する (広げた時刻の場面で、答えの後の送り直しが BUSY の後にも届くこと)
   val witnessResendAfterBusy = not(w.get(1).told == T_BUSY and w.get(2).told == T_COMMITTED and RESEND == 1)
+  // Worker 1 が 1 シャードの確定で確定し (2PC の決着は ph = 1 のまま答える)、範囲の移動の後の範囲表を持つ送り直しが、確定と答える
+  val witnessLocalThenResend = not(w.get(1).told == T_COMMITTED and w.get(1).ph == 0 and w.get(2).told == T_COMMITTED and w.get(2).r == 1)
+  // 参加者でない home を anchor にした 2PC が確定する (Worker 1 の最後の試みが 2PC で、home は参加者の持ち主でない)
+  val witnessHomeOutside = not(w.get(1).told == T_COMMITTED and w.get(1).ph == 1 and partsOf(1).forall(p => ownerOf(p, w.get(1).r) != anchorOf(w.get(1))))
+  // 1 シャードの確定が競合で断られ、その後の送り直しも、同じ失敗を答える (中止の記録)
+  val witnessLocalRefusedTwice = not(w.get(1).told == T_CONFLICT and w.get(1).ph == 0 and w.get(2).told == T_ABORTED)
   // 中身の違う 2 つの続きの一方が確定し、もう一方が競合で断られる (M17 の witnessOneCommittedOneRefused)
   val witnessOneContinuation = not(w.get(1).told == T_COMMITTED and w.get(3).told == T_CONFLICT)
 
   // ---- 活性 ----
-  val vars = (mv, rec, running, intents, applied, w, now, cby)
+  val vars = (mv, rec, running, intents, applied, w, now, cby, loc)
   temporal fairness = and {
     weakFair(tick, vars), weakFair(moveEnd, vars),
-    weakFair(begin(1), vars), weakFair(begin(2), vars), weakFair(begin(3), vars),
+    weakFair(begin(1), vars), weakFair(begin(2), vars), weakFair(begin(3), vars), weakFair(local(1), vars), weakFair(local(2), vars),
     weakFair(prep(1, 1), vars), weakFair(prep(1, 2), vars), weakFair(prep(2, 1), vars), weakFair(prep(2, 2), vars),
     weakFair(prep(3, 1), vars), weakFair(prep(3, 2), vars),
     weakFair(decideAny(1), vars), weakFair(decideAny(2), vars), weakFair(decideAny(3), vars),
@@ -389,19 +475,19 @@ module m23q_core {
 // ---- 写しの確かめ: 時刻なし、M23p の ID (範囲表 r と回数、1 つの anchor)。M23p のインスタンスと同じ状態数になる ---------------------
 module m23q_calib_alone {
   import m23q_core(FP = 1, MARK = 0, ANCHOR = 2, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = false, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 0, CONT2 = false, DL = -1, MAXT = 0, KMAX = 3, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 0, CONT2 = false, DL = -1, MAXT = 0, KMAX = 3, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 module m23q_calib_today {
   import m23q_core(FP = 1, MARK = 0, ANCHOR = 2, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = false, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 2, CONT2 = false, DL = -1, MAXT = 0, KMAX = 3, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 2, CONT2 = false, DL = -1, MAXT = 0, KMAX = 3, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 module m23q_calib_cont {
   import m23q_core(FP = 1, MARK = 0, ANCHOR = 2, OWNC = true, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 2, CONT2 = false, DL = -1, MAXT = 0, KMAX = 3, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 2, CONT2 = false, DL = -1, MAXT = 0, KMAX = 3, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 module m23q_calib_cont_seq {
   import m23q_core(FP = 1, MARK = 0, ANCHOR = 2, OWNC = true, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = -1, MAXT = 0, KMAX = 3, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = -1, MAXT = 0, KMAX = 3, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 
 // ---- 時刻のある形 (DL = 2 刻み、時刻は 0〜3) ---------------------------------------------------------------------------------------
@@ -419,7 +505,7 @@ module m23q_calib_cont_seq {
 // 答えの後の送り直し (応答を失った利用者)
 module m23q_green_seq {
   import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
   // Worker 1 の試み 0 は Q に (not owner)、試み 1 は受け取り中の R に断られ、次の刻みの試み 2 が確定する。応答を失い、Worker 2 が、
   // 古い範囲表 Q で送り直す。Worker 2 は試み 0 から、home (P) の記録をたどり、移動の中止を 2 つ越えて、確定の記録を答える
   run resendStepsTest =
@@ -441,70 +527,200 @@ module m23q_green_seq {
 // 確定の後の送り直しを、ここで見る)
 module m23q_green_seq_wide {
   import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 5, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 5, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 module m23q_green_wide {
   import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 3, CONT2 = false, DL = 2, MAXT = 5, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 3, CONT2 = false, DL = 2, MAXT = 5, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 module m23q_green_cont2_seq_wide {
   import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 5, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 5, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 // 赤: 記録をたどる 1 歩ごとに期限を見る (同じ刻みの送り直しで、後の試みが確定した後に、SQLITE_BUSY を答える)
 module m23q_red_rec_deadline {
   import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 2, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = true).*
+                   ABORT_PREFIX = false, RESEND = 2, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = true, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 // 元の COMMIT より後の刻みに始まり、並んで走る送り直し
 module m23q_green {
   import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 3, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 3, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 // 同じ刻みに始まってもよい送り直し (限界を見る)
 module m23q_green_same_tick {
   import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 2, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 2, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 // 中身の違う続き (M17 の場面) と、送り直し
 module m23q_green_cont2 {
   import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 3, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 3, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 module m23q_green_cont2_seq {
   import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 // 赤: 案 A から、条件を 1 つずつ外す
 // anchor を、いまのとおり参加者から選ぶ (範囲表で替わる)。送り直しの anchor に、確定した試みの記録がない
 module m23q_red_anchor_moves {
   import m23q_core(FP = 2, MARK = 0, ANCHOR = 0, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 // REC_MOVED がない。送り直しの試み 0 に、home が、記録した移動の中止を答える (conflict: aborted)
 module m23q_red_no_rec {
   import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = false, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 // ID が、範囲表に依る中身を含む (FP = 1)。範囲表の違う送り直しの鍵に記録がなく、確定した試みの版と競合する
 module m23q_red_fp_routing {
   import m23q_core(FP = 1, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 // 試みの印が実行ごとに違う (MARK = 2)。送り直しが記録に当たらない
 module m23q_red_unique {
   import m23q_core(FP = 2, MARK = 2, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 module m23q_red_unique_cont2 {
   import m23q_core(FP = 2, MARK = 2, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
+}
+
+// ---- 1 シャードの確定と、参加者でない home (2026-11-24。案 A の残り) -----------------------------------------------------------------
+//
+// 続き 1 の参加者を 1 つにする (SINGLE)。案 A (LOCAL = 2) は、その参加者の持ち主が home なら 1 シャードの確定で、そうでなければ、home を
+// anchor にした 2PC で確定する。どちらの形の試みも、同じ鍵の列 (取引の ID # 続きの指紋 # 試みの回数) を home の記録で分け合う。
+
+// home は P、続き 1 は x2 だけを書く: home は、どの範囲表でも参加者でない。どの試みも、P を anchor にした 2PC である
+module m23q_out_seq {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false,
+                   SINGLE = 2, LOCAL = 2, LOCAL_REC = true, LOCAL_TOMB = true).*
+}
+module m23q_out {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 3, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false,
+                   SINGLE = 2, LOCAL = 2, LOCAL_REC = true, LOCAL_TOMB = true).*
+}
+module m23q_out_cont2 {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 3, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false,
+                   SINGLE = 2, LOCAL = 2, LOCAL_REC = true, LOCAL_TOMB = true).*
+}
+// home は Q、続き 1 は x2 だけを書く: 移動の前の範囲表では 1 シャードの確定、後の範囲表では、Q を anchor にした 2PC (参加者は R)
+module m23q_local_seq {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 3, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false,
+                   SINGLE = 2, LOCAL = 2, LOCAL_REC = true, LOCAL_TOMB = true).*
+  // Worker 1 が、移動の前に、home (Q) の 1 シャードの確定で確定する。応答を失い、移動の後の範囲表の Worker 2 が送り直す。Worker 2 の
+  // 試み 0 は、Q を anchor にした 2PC の形で届き、Q は、1 シャードの確定が残した鍵 21000 の確定の記録を答える (R へは何も送らない)
+  run localResendTest =
+    init.then(local(1))
+        .expect(w.get(1).told == T_COMMITTED and rec.get(21000) == COMMITTED and applied.get(2) == 21000)
+        .then(moveStart).then(moveEnd)
+        .then(resend(1)).then(begin(2))
+        .expect(w.get(2).told == T_COMMITTED and seqGreen)
+  // 移動の途中の 1 シャードの確定は断られ、記録を残さない。Worker 1 は、範囲表を取り替え、同じ番号 0 で、Q を anchor にした 2PC を送る。
+  // R は受け取り中で断り、Q は移動の中止を記録する。次の刻みの試み 1 が確定する。古い範囲表の送り直しは、1 シャードの形で Q に届き、
+  // 記録 21000 (移動の中止) で次の番号へ進み、2PC の形で届いた試み 1 に、Q が記録 21001 (確定) を答える
+  run localMovedTest =
+    init.then(moveStart).then(local(1))
+        .expect(w.get(1).st == 1 and w.get(1).k == 0 and w.get(1).r == 1 and rec.keys() == Set())
+        .then(begin(1)).then(prep(1, 2)).then(decide(1, A_MOVED))
+        .expect(rec.get(21000) == ABORT_MOVED and w.get(1).k == 1)
+        .then(tick).then(moveEnd)
+        .then(begin(1)).then(prep(1, 2)).then(decide(1, A_OK)).then(phase2(21001, 2))
+        .then(resend(0)).then(local(2))
+        .expect(w.get(2).k == 1 and w.get(2).r == 1 and w.get(2).st == 1)                // 記録 21000 は移動の中止: 範囲表を取り替えて次の番号へ
+        .then(begin(2))                                                               // 記録 21001 は確定
+        .expect(w.get(2).told == T_COMMITTED and seqGreen)
+}
+module m23q_local {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 3, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 3, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false,
+                   SINGLE = 2, LOCAL = 2, LOCAL_REC = true, LOCAL_TOMB = true).*
+}
+module m23q_local_same_tick {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 3, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 2, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false,
+                   SINGLE = 2, LOCAL = 2, LOCAL_REC = true, LOCAL_TOMB = true).*
+}
+module m23q_local_cont2 {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 3, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 3, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false,
+                   SINGLE = 2, LOCAL = 2, LOCAL_REC = true, LOCAL_TOMB = true).*
+}
+module m23q_local_seq_wide {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 3, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 5, KMAX = 8, RECDL = false,
+                   SINGLE = 2, LOCAL = 2, LOCAL_REC = true, LOCAL_TOMB = true).*
+}
+// home は P、続き 1 は x1 だけを書く: いつも home での 1 シャードの確定。続き 2 (両方の行を書く 2PC) の intent に当たって断られる
+module m23q_local_p_cont2_seq {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false,
+                   SINGLE = 1, LOCAL = 2, LOCAL_REC = true, LOCAL_TOMB = true).*
+  // 続き 2 の試み 0 が x1 に intent を置く。続き 1 の 1 シャードの確定は、その intent で断られ、中止を記録する。続き 2 の試み 0 は、移動で
+  // 中止になり、intent は消える。続き 1 の送り直しは、記録した中止を答える (記録がなければ、確かめを通って確定する)
+  run localRefusedTest =
+    init.then(begin(3)).then(prep(3, 1)).then(local(1))
+        .expect(w.get(1).told == T_CONFLICT and rec.get(11000) == ABORT_CONFLICT)
+        .then(moveStart).then(prep(3, 2)).then(decide(3, A_MOVED)).then(abortLand(12000, 1))
+        .then(resend(0)).then(local(2))
+        .expect(w.get(2).told == T_ABORTED and contGreen)
+}
+module m23q_local_p_cont2 {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 3, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false,
+                   SINGLE = 1, LOCAL = 2, LOCAL_REC = true, LOCAL_TOMB = true).*
+}
+// 赤: 条件を 1 つずつ外す
+// 1 シャードの確定が、確定の記録を残さない。移動の後の範囲表の送り直しは、2PC の形で home に届き、記録がなく、確定した版と競合する
+module m23q_local_red_no_rec {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 3, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false,
+                   SINGLE = 2, LOCAL = 2, LOCAL_REC = false, LOCAL_TOMB = true).*
+}
+// 1 シャードの確定が、やり直せない断りの記録を残さない。断りの理由だった intent が中止で消えた後、送り直しが確定する
+module m23q_local_red_no_tomb {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false,
+                   SINGLE = 1, LOCAL = 2, LOCAL_REC = true, LOCAL_TOMB = false).*
+}
+// 範囲の移動で断られた 1 シャードの確定が、記録のない番号を飛ばして、次の番号へ進む。送り直しが、飛ばした番号で別の試みを始める
+module m23q_local_red_skip {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 3, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false,
+                   SINGLE = 2, LOCAL = 3, LOCAL_REC = true, LOCAL_TOMB = true).*
+}
+// 参加者が home でないときも 1 シャードの確定にする (持ち主が決める案の「いまの穴を残す」ほう)。home の外の確定は、home に記録を残せない
+module m23q_local_red_away {
+  import m23q_core(FP = 2, MARK = 0, ANCHOR = 1, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = true, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false,
+                   SINGLE = 2, LOCAL = 1, LOCAL_REC = true, LOCAL_TOMB = true).*
+}
+// いまの形: 参加者が 1 つなら、いつも 1 シャードの確定で、2PC の ID も記録も使わない。範囲の移動がなくても、送り直しは、自分が確定した
+// 版と競合する
+module m23q_local_today_seq {
+  import m23q_core(FP = 0, MARK = 0, ANCHOR = 0, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = false, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false,
+                   SINGLE = 2, LOCAL = 1, LOCAL_REC = true, LOCAL_TOMB = true).*
+  run todayLocalTest =
+    init.then(local(1)).then(resend(0)).then(local(2))
+        .expect(mv == 0 and w.get(1).told == T_COMMITTED and w.get(2).told == T_CONFLICT and not(noWrongRefusal))
+}
+// いまの形で、中身の違う続き: 断られた 1 シャードの確定が、送り直しで確定する (続き 2 の intent が、移動の中止で消えた後)
+module m23q_local_today_cont2_seq {
+  import m23q_core(FP = 0, MARK = 0, ANCHOR = 0, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = false, OWNA = 1,
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false,
+                   SINGLE = 1, LOCAL = 1, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 
 // ---- いまの形 (時刻のある形) ----
 module m23q_today_seq {
   import m23q_core(FP = 0, MARK = 0, ANCHOR = 0, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = false, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
   // 同じ順序で、いまの形。Worker 2 の試み 0 は、範囲表 Q の鍵 (Q の記録 20000) で、記録した移動の中止に当たり、中止と答えられる
   run todayResendTest =
     init.then(moveStart)
@@ -518,54 +734,54 @@ module m23q_today_seq {
 }
 module m23q_today_cont2_seq {
   import m23q_core(FP = 0, MARK = 0, ANCHOR = 0, OWNC = false, SIB_TXN = false, ORDER = 0, REC_MOVED = false, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 
 // ---- 案 B ----
 module m23q_parts_seq {
   import m23q_core(FP = 2, MARK = 2, ANCHOR = 0, OWNC = true, SIB_TXN = false, ORDER = 1, REC_MOVED = false, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 module m23q_parts {
   import m23q_core(FP = 2, MARK = 2, ANCHOR = 0, OWNC = true, SIB_TXN = false, ORDER = 1, REC_MOVED = false, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 3, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 3, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 // 中身の違う続き。失敗の答えが、後の送り直しで覆る (失敗した続きの痕が、どこにも残らない)
 module m23q_parts_cont2_seq {
   import m23q_core(FP = 2, MARK = 2, ANCHOR = 0, OWNC = true, SIB_TXN = false, ORDER = 1, REC_MOVED = false, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 // 赤: 案 B から、条件を 1 つずつ外す
 module m23q_parts_red_wait {               // ORDER = 0 (M23p の「決まるまで待つ」): 2 つの実行の試みが、互いの参加者で待ち合う
   import m23q_core(FP = 2, MARK = 2, ANCHOR = 0, OWNC = true, SIB_TXN = false, ORDER = 0, REC_MOVED = false, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 3, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 3, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 module m23q_parts_red_sib_conflict {       // ORDER = 2: 決まっていない別の試みを、競合として断る
   import m23q_core(FP = 2, MARK = 2, ANCHOR = 0, OWNC = true, SIB_TXN = false, ORDER = 2, REC_MOVED = false, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 3, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 3, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 module m23q_parts_red_sib_txn {            // 取引の ID だけで見分ける: 続き 2 が、続き 1 の版を自分のものとして、確定と答える
   import m23q_core(FP = 2, MARK = 2, ANCHOR = 0, OWNC = true, SIB_TXN = true, ORDER = 1, REC_MOVED = false, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 0, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 0, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 module m23q_parts_red_no_ownc {            // 見分けない
   import m23q_core(FP = 2, MARK = 2, ANCHOR = 0, OWNC = false, SIB_TXN = false, ORDER = 1, REC_MOVED = false, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 module m23q_parts_red_fp_routing {         // ID に続きの指紋がない (いまの形の指紋)。見分けられない
   import m23q_core(FP = 0, MARK = 2, ANCHOR = 0, OWNC = true, SIB_TXN = false, ORDER = 1, REC_MOVED = false, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 module m23q_parts_red_own_count {          // 印を回数だけにする (送り直しは 0 から)。REC_MOVED なしでは、記録した中止に当たる
   import m23q_core(FP = 2, MARK = 0, ANCHOR = 0, OWNC = true, SIB_TXN = false, ORDER = 1, REC_MOVED = false, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 // M23p の提案 (OWNC と REC_MOVED) を、続きの指紋と回数の ID で (印を回数にした案 B)
 module m23q_parts_count {
   import m23q_core(FP = 2, MARK = 0, ANCHOR = 0, OWNC = true, SIB_TXN = false, ORDER = 1, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 3, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 3, CONT2 = false, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
 module m23q_parts_count_cont2_seq {
   import m23q_core(FP = 2, MARK = 0, ANCHOR = 0, OWNC = true, SIB_TXN = false, ORDER = 1, REC_MOVED = true, OWNA = 1,
-                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false).*
+                   ABORT_PREFIX = false, RESEND = 1, CONT2 = true, DL = 2, MAXT = 3, KMAX = 8, RECDL = false, SINGLE = 0, LOCAL = 0, LOCAL_REC = true, LOCAL_TOMB = true).*
 }
