@@ -2305,7 +2305,7 @@ autocommit の文は対象にしない。baton がなく、実行のたびに新
 - 生成器で落ちない 2 つ。`recordStepsCountDeadline` は、送り直しが、記録をたどる途中で自分の期限 (5 秒) を越える形が要る。生成器は、移動の pull しか遅らせない。`localRefusalUnrecorded` は、1 シャードの確定を断った別の取引の intent が、断りの後、送り直しの前に、中止で消える形が要る (別の取引の 2PC の abort を止めておく)。どちらも、決まった順の再生だけが確かめる。
 - baton に載らない取引 (`Db.transaction`、batch、autocommit の文を取引として実行したもの) の COMMIT は、送り直せない。いままでどおり、anchor を試みごとに参加者から選び、1 シャードの確定は記録を見ない (要求の `recorded` がない)。鍵の形は同じである。
 - 要求と保存の形。`PROTOCOL_VERSION` 21 (確定の要求の `recorded` と `stepped`、断りの答えの `recorded` と `known`、`status` の `T` と、中止の `reason` と `retry`)。`STORAGE_FORMAT` 11 (`__txn` の `reason` と `retry`)。`BATON_FORMAT` 3 (`home`)。公開の前なので、どれも移行を書かない。
-- 応答を失った COMMIT (anchor への要求が誤りで終わった) は、いままでどおり、home に決着を尋ねる (`status`)。home は、COMMIT と同じ読み方で答える。確定 (1 シャードの確定の変更ログの行を含む) なら確定、記録した中止なら理由と「続いてよいか」で、Worker は、COMMIT の答えと同じに扱う。記録がなければ、いままでどおり、中止を書いて答える (その鍵は、やり直せない中止になる)。
+- 応答を失った COMMIT (anchor への要求が誤りで終わった) は、いままでどおり、home に決着を尋ねる (`status`)。home は、COMMIT と同じ読み方で答える。確定 (1 シャードの確定の変更ログの行を含む) なら確定、記録した中止なら理由と「続いてよいか」で、Worker は、COMMIT の答えと同じに扱う。記録も実行もなければ、Worker が受けた誤り (`why`) で分ける。範囲の移動による断りなら、その理由で中止を記録する (Worker は次の番号へ進み、送り直しは、その記録を越える。`ef0aeac`。理由のない中止にすると、Worker が次の番号で確定した後、送り直しが、この鍵で失敗を受ける)。ほかの誤りなら、いままでどおり、理由のない中止を書いて答える (その鍵は、やり直せない中止になる)。再生は「a recorded abort of a move whose answer was lost ...」と「a COMMIT refused by a move before the home started the attempt ...」である。
 
 home を決める時。
 上の表 (2026-11-18) は「最初の baton を出すときに決める」と書いた。`BEGIN` だけの baton を出す時、取引は、まだどのシャードにも触れていない。その時に決めると、home は、取引が後で読み書きするシャードと関係のないシャードになり、1 シャードの取引の大半が、home の外の 2PC (往復 1 回と、intent と記録の行) になる。
@@ -2332,7 +2332,8 @@ COMMIT の出口と、鍵の記録。
 | 1 シャードの確定の、範囲の移動か書き込み禁止の断り | なし | 返さない (同じ番号でやり直す)。期限の後は SQLITE_BUSY | 同じ番号から |
 | 記録をたどった先で、期限が過ぎていた | なし | SQLITE_BUSY | 同じ番号から |
 | 確定の窓より古い取引 (`transaction older than the commit window`) | なし | 競合 | 同じ断り (時刻は戻らない) |
-| home への要求が誤りで終わり、home に記録がない | 照会が書く中止 (理由なし) | `commit outcome: ...` の競合 | `aborted` |
+| home への要求が、範囲の移動による断りで終わり、home に記録も実行もない | 照会 (`status` の `why`) が、その理由で書く中止 (`retry` = 1) | 返さない (次の番号でやり直す) | 記録を越えて、次の番号へ進む |
+| home への要求が、ほかの誤りで終わり、home に記録がない | 照会が書く中止 (理由なし) | `commit outcome: ...` の競合 | `aborted` |
 
 費用 (手元の workerd、`ROWCOST=1 npx vitest run test/rowcost.test.ts`。前は `cf17645` に生成器だけを足した木)。
 
