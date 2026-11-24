@@ -668,6 +668,80 @@ witness は 2 つで、どちらも到達した。`witnessForwardBack` は、戻
 - 断られた pull を待っていた子の要求。子は断りを読み飛ばす。行か intent のあるグループは届いているので、そのまま進む。空のグループで、子がまだ受け取り終えていなければ、所有の確かめが「届いていない」の競合で断る (やり直してよい誤り)。
 - 取引が 2 つ以上あること、anchor の再駆動 (同じ phase 2 を何度も送る)。
 
+### M5e `m5e_phase2_groups.qnt` — 2 つの範囲に書いた取引の phase 2 の転送 (未解決の問題 79)
+
+2026-11-24 に書いた。
+実装より先に書いたモデルである (計画書の規則 3)。
+設計は、[docs/design-refresh-across-move.md](../docs/design-refresh-across-move.md) の「渡した行を待つ文と、phase 2 の転送 (2026-11-24)」にある。
+
+M5c の転送は、グループが 1 つで、転送の列は、そのグループの移動の列なので止まる。
+実装の転送は、運んだ piece (グループと、運んだ移動の epoch) を名前で持つが、受けたシャードは、名前を到着の待ちにだけ使い、その取引の、ほかのグループの記録も全部たどる (`forwards(req.txn)`)。
+2 つのグループの列がつながると輪ができ、anchor は phase 2 を届け終えない (`test/open/forwarded-phase2-cycles.test.ts`)。
+
+舞台は、シャード 0、1、2 (試験の s0、s1、s3) と、動かない anchor、グループ 2 つ (Z と Y) である。
+移動の手は M5c と同じで、移動の列 `ROUTE` は、Meta の `moves-overlap` と `child-owns` を満たすものを選んだ (CYCLE は試験の列、RETURN は範囲が戻る列、FORK は 1 つの転送が別々の移動の piece を運ぶ列)。
+終わりの要求 (finalize か abort) は、出どころを 3 つに分けた。
+anchor が参加者へ送るもの (名前を持たない。確定では届くまで送り直し、中止では 1 度だけ)、転送 (名前を持つ)、シャードの中の決着 (読みの決着、再駆動、表定義の適用が、自分の手続きとして呼ぶもの。名前を持たない) である。
+転送の入れ子の待ちは、「出どころ o の要求が 1 つも飛んでいなければ、o は答えた」で表した。
+要求は集合なので、輪は、同じ要求が飛び続ける、終わらない走りになる (M5c の、上限で止める形では、`delivers` が、止めた要求を答えたことにして通る)。
+失われる要求と答え (宛先に届かない、宛先か待っていた側が再起動する) は `LOSE` 回まで入れた。
+
+| 規則 (定数) | 中身 | 外した形 | 破れる性質 |
+|---|---|---|---|
+| `PIECES` | 名前のある要求は、名前のグループの記録だけをたどる | `m5e_red_today` (確定)、`m5e_red_today_abort` (中止) | `boundedForwards`、`learns`、`quiets` |
+| `WAIT` | 名前のグループの到着を待つ (いまのコード) | `m5e_red_no_wait`、`m5e_red_no_wait_later` | `deliveredApplied`、`noLostWrite` |
+| `FOLLOW_STALE` でない | 記録は移動の epoch を持ち、「渡した」印の移動の記録だけをたどる (いまのコード) | `m5e_red_follow_stale` | `boundedForwards`、`learns` |
+| `LOCAL_FWD` でない | シャードの中の決着は、転送しない | `m5e_local_fwd` | `localNoWait` |
+| `LOCAL_DROPS` でない | シャードの中の決着は、運んだロックの記録を消さない | `m5e_red_local_drops` | `endReleases` |
+| `EARLY` | ロックより先に届いた終わりを覚える (M23r) | `m5e_red_locks_no_early` | `endReleases` |
+
+性質は次のとおりである。
+`boundedForwards`: 1 つの出どころの、1 回の試みの転送の数は、移動の数以下である。
+`deliveredApplied`、`noLostWrite`: M5c と同じ (どのグループの書き込みも)。
+`settledAtEnd`: 届け終えて、移動を全部閉じたら、intent はどこにも残らない。
+`localNoWait`: シャードの中の決着は、ほかのシャードの答えを待たない。
+`endReleases`: 確定を届け終えて、飛んでいる移動がなければ、取引の行ロックはどこにもない (M23r)。
+`m5eSafe` は `localNoWait` のほかの全部、`m5eLocal` は全部である。
+時相の性質は、`finalized` (確定した取引は、どの参加者でも、いつか適用される)、`learns` (anchor は、いつか届け終えたと知る)、`quiets` (終わりの要求は、いつか飛ばなくなる)、`cleared` (中止した取引の intent は、いつか、どこにも残らない) である。
+
+分かったこと。
+1 つめ。**名前のグループに絞るだけで足りる** (`PIECES`)。確定でも、中止でも、piece が届く前に着いた転送でも、途中で失われた転送の後の送り直しでも、転送は止まり、書き込みは消えない。中止に「anchor が知る」はない (`decideAbort` は 1 度だけ送る)。失われた中止は、持ち主の再駆動が片付ける (`witnessAbortLost`、`cleared`)。
+2 つめ。**先に着く転送が安全なのは、名前のグループの到着を待つから**である。待たなければ、LATER を足しても、書き込みが消える (`m5e_red_no_wait_later`)。
+3 つめ。**いまの形式で足りる**。記録の主キーには移動の epoch があり、piece の名前も epoch を持つ。輪を止めるのは、印の移動の記録だけをたどること (M5c) と、名前で絞ることの 2 つで、どちらか 1 つでは止まらない (`m5e_red_follow_stale`、`m5e_red_today`)。
+4 つめ。別の形として、**名前の piece の epoch より後の移動の記録だけをたどる** (`LATER`。行ロックの転送 `forwardsOf` の `after` と同じ向き) だけでも、止まる (`m5e_later_only`)。ただし、名前にないグループも転送し (`m5e_later_only_back4` の run)、比べる相手を、運んだ piece の epoch の最大にすると、書き込みが消える (`m5e_red_later_max`。1 つの要求は、別々の移動の piece を運ぶ)。絞るほうが簡単で、転送も少ない。
+5 つめ。いまのコードでも、データは正しい (`m5e_red_today` の `finalized` は成り立つ)。終わらないのは、転送と、anchor の `done` だけである。
+6 つめ。名前のある要求も、届いたシャードの自分の intent は全部決着させてよい (`witnessBystander`)。絞るのは転送だけである。
+7 つめ。M23r の終わりの転送 (`END_FWD`) は、epoch の順にしか進まないので、輪にならない。確定の適用が名前のある要求で届いても、運んだロックの記録は全部たどるままでよい (`m5e_green_locks`)。シャードの中の決着が転送をしなくても、記録を消さなければ、anchor の finalize が終わりを届ける。消すと残る (`m5e_red_local_drops`)。
+
+| モデル | 性質 | 定数 | 到達状態数 (distinct) | 結果 |
+|---|---|---|---|---|
+| `m5e_green` / `m5e_green_return` / `m5e_green_fork` | `m5eLocal`、`finalized`、`learns`、`quiets` | CYCLE / RETURN / FORK、確定、失われるもの 1、中の決着 1 | 6,492 / 6,436 / 1,916 | No violation |
+| `m5e_green_anchor` | 同上 | CYCLE、anchor が途中の持ち主でもある | 9,326 | No violation |
+| `m5e_green_locks` / `m5e_green_locks_return` | `m5eLocal`、`learns` (と `m5e_green_locks` の `quiets`) | CYCLE / RETURN、Z には読んだだけの行のロックだけ | 9,580 / 5,523 | No violation |
+| `m5e_green_abort` / `m5e_green_abort_return` | `m5eLocal`、`quiets`、`cleared` | CYCLE / RETURN、中止、失われるもの 1、中の決着 1 | 3,042 / 2,946 | No violation |
+| `m5e_green_cycle4` / `m5e_green_fork4` / `m5e_green_back4` (HEAVY) | `m5eLocal`、`finalized`、`learns`、`quiets` | 移動 4 回、失われるもの 2、中の決着 2 | 45,579 / 9,996 / 45,085 | No violation |
+| `m5e_green_cycle4_abort` (HEAVY) | `m5eLocal` | 移動 4 回、中止 | 11,723 | No violation |
+| `m5e_later_only` / `m5e_later_only_back4` | `m5eSafe` (`m5e_later_only` は `learns` も) | `LATER` だけ、CYCLE / BACK4 | 6,492 / 15,904 | No violation |
+| `m5e_local_fwd` | `m5eSafe` | 中の決着が転送する | 2,994 | No violation (`localNoWait` は 47 で反例) |
+| `m5e_stale_later` (HEAVY) | `m5eSafe` | 古い記録をたどり、`LATER` を足す | 628 | No violation |
+| `m5e_red_today` | `finalized` | いまのコード | 841 | No violation |
+| `m5e_red_today` / `m5e_red_today_abort` | `boundedForwards` | いまのコード、確定 / 中止 | 656 / 623 で反例 | 反例 |
+| `m5e_red_today` / `m5e_red_today_abort` | `learns`、`quiets` / `quiets` (時相) | 同上 | 841 / 793 | 反例 (終わらない走り) |
+| `m5e_red_no_wait` / `m5e_red_no_wait_later` | `deliveredApplied` (と `noLostWrite`) | 到着を待たない / `LATER` も足す | 132 (299) / 151 で反例 | 反例 |
+| `m5e_red_follow_stale` | `boundedForwards`、`learns` | 古い記録をたどる | 286 で反例、691 | 反例 |
+| `m5e_red_later_max` | `deliveredApplied` | epoch の最大と比べる | 293 で反例 | 反例 |
+| `m5e_red_local_drops` / `m5e_red_locks_no_early` | `endReleases` | 中の決着が記録を消す / 先に届いた終わりを覚えない | 1,199 / 281 で反例 | 反例 |
+
+witness は 6 本で、どれも到達した (`witnessBothChains` は、試験の順で、0 から 2 回と 1 から 1 回、合わせて 3 回の転送で届け終える)。決定的な run は 6 つの module に 1 本ずつある (`m5e_red_today` と `m5e_green` は試験の順序)。
+2026-11-24 に、TLC を 1 本ずつ、heap 2500m、worker 4 で、HEAVY も含めて流した (75 行、どれも予想どおり。1 本 10 秒ほど)。反例の状態数は、worker の数で少し変わる。
+
+モデルにないもの。
+行ロックの終わりのうち、中止と unlock と `STRIP`、渡した側の再起動 (M23r)。
+遅れた pull と ack (M5d)。重ならない範囲の移動が、同時に進む形。
+グループの一部だけの piece (M18。比べる単位は、グループではなく piece になる)。
+同じ取引の 2 つの試み (2PC の ID が違うので、名前も記録も別である)。
+転送は集合で、実装の順 (宛先ごとに 1 つずつ、答えを待つ) より広い。失敗も、実装より広い (どの要求も、答えも、1 度は失われ得る)。
+
 ### M5d `m5d_move_messages.qnt` — 移動の要求と応答が、その移動より後に届く (問題 54、55、58 の類)
 
 2026-11-17 に書いた。実装より先に書いたモデルである (計画書の規則 3)。
@@ -2058,6 +2132,95 @@ unlock は、ロックを取ったシャードにだけ送る (実装の Worker 
 受け取り中のシャードの再起動は入れていない (実装では、子が pull をやり直し、親は、そのときの写しからロックを載せ直す。モデルの pull の応答は 1 回きりである)。
 finalize の重複した配達は、案 B の、失われた転送のやり直しでだけ起きる。
 intent のある行 (取引が書いた行) は、上の 2 つめの core が見る。
+
+### M23s `m23s_wait_on_handed.qnt` — 渡した行を、渡した側で待つ文 (未解決の問題 78 と、同じ不変条件の 2 つの形)
+
+2026-11-24 に書いた。
+実装より先に書いたモデルである (計画書の規則 3)。
+設計は、[docs/design-refresh-across-move.md](../docs/design-refresh-across-move.md) の「渡した行を待つ文と、phase 2 の転送 (2026-11-24)」にある。
+
+範囲の移動で行を渡すと、渡した側には、ack まで、行と intent (と行ロック) の写しが残る。
+移動より前に着いた文が、渡した側で待っていることがある。
+待ちの場所は 3 つあり、どれも、渡した行を相手に待ち続ける。
+1 つめは、intent の決着 (`settleStep`) の繰り返しである。渡した行の写しを、自分では決着させないのに数えるので、10 回で諦めて `stuck:` で失敗する (問題 78。`test/open/settle-on-handed-intent.test.ts`)。
+2 つめは、決着の手続きの中の転送である。動いていない行を読む文が、同じ取引の、動いた行の転送の答えを待ち、転送が失われると、その誤りで失敗する。
+3 つめは、行の待ち (`waitForRow`) である。決まっていない取引の intent の後ろに並んだ書き込みを、渡した後は誰も起こさない (ack でも)。行ロックの写しの後ろの待ち手は、ack で起きる。
+2 つめと 3 つめは、このモデルを書くときに見つけ、シミュレータで起きることを確かめた (番号はまだない)。
+
+M5c の `resolve` は「渡した」印のない intent だけを決着させるが、決着を待つ文がない。
+M23h (`readEnds`) と M23 (`yBlocks`) の読み手は、intent を移動と一緒に動かし、渡した側の写しを持たない。
+M23e の待ち手 W は、写しを待ち、ack で起きる。
+
+性質は 1 つにまとめられる。
+**文は、渡した行のことでは、渡した側で待たない** (`waitsOnOwn`)。
+渡した側の、渡した行の文は、どれも同期区間の入口で断られ、新しい持ち主で、届いた行と intent の上で答える。
+
+舞台は、シャード 0、1、2 と、取引 W の決着を持つ動かない anchor、利用者の文 1 つである。
+W は、0 で、動くグループ G と、動かないグループ H に intent を置いて prepare してある (`HOLD` = 0)。`HOLD` = 1 では、W は G の行のロックを持ち、新しい持ち主で終わる。
+移動の列 (`ROUTE`) は、1 回、鎖 (0 → 1 → 2)、戻り (0 → 1 → 0)、HEAVY では 3 回である。
+ack が遅れることと失われることは、ack の手が (いつまでも) 来ないこととして表す。活性の性質は、ack に公平性を置かない。
+文は、触る行 (`ROW`) と種類 (`KIND`。読み取り時刻 T を進められない読み、最新の読み、書き込み) で分ける。
+W は確定も中止もし、確定の時刻 c は T 以下か T より大きい。尋ねは、決まっていない c を T より上へ押す。
+渡した側に着いた文の T は、渡した時刻 m より小さいので、c が T 以下なら、T は [c, m) にある。
+新しい持ち主の、T の読みの答え (前の持ち主の土台と残した版) は、M23c と M23d が確かめたとおりとして、1 手にした。
+
+| 規則の案 (`RULE`) | 中身 | 答えと書き込み (`m23sData`) | 失敗しない (`noMoveFail`) | 待たない (`waitsOnOwn`) | ack なしで答える (`reads`) |
+|---|---|---|---|---|---|
+| いまのコード | 写しを、自分の intent と同じに、決着させようとする | 正しい | 破れる (`stuck:`) | 破れる | 破れる |
+| **案 a (採る)** | 決着させるのは、渡していない自分の intent だけ (`localIntents` と同じ集合) | 正しい | 守る | 守る | 守る |
+| 案 b | 写しがなくなるまで、文の期限まで待ち、新しい持ち主へ行く | 正しい | 破れる (期限の後は、やり直せない) | 破れる | 破れる |
+| 案 b' | 写しがなくなるまで、文の期限より短く待ち、新しい持ち主へ行く | 正しい | 守る | 破れる (渡した行の ack を待つ) | 守る (短い期限の後で) |
+| 案 c | intent のある所 (新しい持ち主) で決着させ、その答えを待つ | 正しい | 破れる (転送が失われると) | 破れる (新しい持ち主の答えを待つ) | 破れる (転送が失われると。失われなければ守る) |
+
+案 a の答えを守るのは、**同期区間の入口の、持っているかの確かめ** (`assertOwned`) である。
+「渡した」印は、fence (move-start を適用して、自分のスナップショットの範囲表が区間を子に渡す) の後にだけ付くので、印のある行の文は、T に依らず、入口で断られる。
+外すと、T が [c, m) の読みに、渡した側が、W を適用していない行で答える (`m23s_red_no_enter`)。
+
+案 a だけでは足りない (`m23s_red_rule_only`)。次の 2 つも要る。
+
+| 規則 (定数) | 中身 | 外した形 | 破れる性質 |
+|---|---|---|---|
+| `SETTLE_LOCAL` | 決着の手続き (読み、再駆動、表定義の適用が呼ぶもの) は、自分の intent だけを決着させ、転送しない。転送は、anchor の finalize と abort が運ぶ (M5e) | `m23s_red_today_own` (動かない行の読み)、`m23s_red_settle_fwd` | `waitsOnOwn`、`noMoveFail`、`readsOwn`、`reads` |
+| `WAKE` = 渡したとき (2) か、fence (3) | 渡した行を待っている文を起こす。起きた文は、入口で断られ、新しい持ち主へ行く。2 つの形は、どちらも緑である | `m23s_red_no_wake` (いまの intent の待ち手)、`m23s_red_wake_ack` と `m23s_red_wake_ack_lock` (いまのロックの待ち手) | `waitsOnOwn`、`writes` |
+| `ORPHAN_SKIP` | 再駆動も、渡した行の写しを尋ねない | `m23s_red_orphan_asks` | `noFalseTomb` (ack が記録の保持 1 時間より遅れると、確定した取引の中止の記録を、anchor に書かせる) |
+| `RESETTLE` | 入口が、届いていないグループに当たって戻したら、届いた後に決着からやり直す (いまのコード) | `m23s_red_no_resettle` | `answerRight` |
+| `ATOMIC` か `RECHECK` | 決着に残りがないと見てから入口までに何も挟まらないか、入口が、決着していない自分の intent を見たら戻す | `m23s_red_split_enter` (範囲が戻る列だけ) | `answerRight` |
+
+`fewRounds`: 案 a では、1 つの決着の待ちの中で、同じ取引を決着させる回数は、1 + (範囲が戻ってきた回数) 以下である。`SETTLE_TRIES` (10) には、戻る移動が 10 回続かないかぎり届かない。`stuck:` は、症状の印として残してよい。
+`noAskHanded`: 渡した行の取引を、渡した側から尋ねない (尋ねは c を押す)。
+
+| モデル | 性質 | 定数 | 到達状態数 (distinct) | 結果 |
+|---|---|---|---|---|
+| `m23s_green_snap_chain` / `_return` | `m23sSafe`、`reads` | T を進められない読み、鎖 / 戻り | 14,274 / 12,837 | No violation |
+| `m23s_green_latest_chain` / `_return` | 同上 | 最新の読み | 14,368 / 12,941 | No violation |
+| `m23s_green_write_chain` / `_return` | `m23sSafe`、`writes` | 書き込み | 15,267 / 13,670 | No violation |
+| `m23s_green_own` / `m23s_green_own_write` | `m23sSafe`、`readsOwn` / `writes` | 動かない行の読み / 書き込み | 2,082 / 2,318 | No violation |
+| `m23s_green_lock` / `m23s_green_lock_fence` | `m23sSafe`、`writes` | 行ロックの後ろ、戻り。渡したとき / fence で起こす | 1,200 / 1,212 | No violation |
+| `m23s_green_fence_write` | `m23sSafe`、`writes` | 書き込み、戻り、fence で起こす | 13,682 | No violation |
+| `m23s_green_recheck` / `m23s_green_recheck_write` | `m23sSafe`、`reads` / `writes` | 戻り、決着と入口の間に手が挟まる、入口が戻す | 16,059 / 16,934 | No violation |
+| `m23s_green_*_return3` / `_chain3` (HEAVY) | `m23sSafe` (`reads`、`writes` も) | 移動 3 回 | 30,598 から 37,255 | No violation |
+| `m23s_red_today` / `_latest` / `_write` | `m23sData` | いまのコード | 4,806 / 4,858 / 5,079 | No violation |
+| `m23s_red_today` / `_write` | `noMoveFail`、`waitsOnOwn` | 同上 | 4,200、1,581 / 4,412、1,398 で反例 | 反例 |
+| `m23s_red_today_own` | `noMoveFail`、`waitsOnOwn` | いまのコード、動かない行の読み、転送が失われる | 1,166、865 で反例 | 反例 |
+| `m23s_red_rule_only`、`m23s_red_settle_fwd` | `waitsOnOwn`、`noMoveFail` | 案 a だけ / 決着が転送する | 1,318、1,861 / 1,413、1,857 で反例 | 反例 |
+| `m23s_red_no_wake` / `_wake_ack` / `_wake_ack_lock` | `waitsOnOwn`、`writes` (時相) | 起こさない / ack で起こす (intent、ロック) | 2,141 / 2,077 / 235 で反例 | 反例 |
+| `m23s_red_until_deadline` | `noMoveFail`、`waitsOnOwn`、`reads` | 案 b | 932、674 で反例 | 反例 (`m23sData` は No violation) |
+| `m23s_red_bounded_wait` | `waitsOnOwn` | 案 b' | 657 で反例 | 反例 (`m23sData`、`noMoveFail`、`reads` は No violation) |
+| `m23s_red_where_it_lives` / `m23s_red_where_snap` | `waitsOnOwn`、`noMoveFail` / (`noMoveFail`、`reads`、`m23sData` は No violation) | 案 c、転送が失われる / 失われない | 1,216、1,742 で反例 / 4,742 | 反例 / No violation |
+| `m23s_red_no_enter` / `m23s_red_no_resettle` / `m23s_red_split_enter` | `answerRight` | 入口 / 決着のやり直し / 間の手 | 918 / 7,421 / 7,262 で反例 | 反例 |
+| `m23s_red_orphan_asks` | `noFalseTomb` | 再駆動が写しを尋ねる | 1,406 で反例 | 反例 |
+| `m23s_red_today` / `m23s_red_today_own` | `reads` / `readsOwn` (時相) | いまのコード | 4,806 / 2,210 | 反例 (答えない走り) |
+
+`reads` は、ack と anchor の phase 2 に公平性を置かない (pull と受け取りは進む)。`readsOwn` は、移動も進まない走りで、動かない行の読みが答えることを言う。`writes` は、W が決まり、phase 2 が届けば、ack が来なくても、書き込みが答えることを言う。
+witness は 10 種類 (11 行) で、どれも到達した (`witnessInWindow` は T が [c, m) の読み、`witnessReturned` は、戻ってきた intent を 0 で決着させる読みである)。決定的な run は 13 の module に 14 本ある (`m23s_red_today` は、`stuck:` と、ack が先に届く形)。
+2026-11-24 に、TLC を 1 本ずつ、heap 2500m、worker 4 で、HEAVY も含めて流した (111 行、どれも予想どおり。1 本 13 秒ほど)。反例の状態数は、worker の数で少し変わる。
+
+モデルにないもの。
+W は 1 つで、行は 1 つずつである。時刻の値 (T、m、床、押した後の取り直し) と、期限の値 (文の 5 秒、行の待ちの 5 秒、`SETTLE_TRIES` の待ち時間) は持たない。期限は、案 b の「文の期限が来た」という手と、`TRIES` の数だけである。
+前の持ち主への尋ねと、入口の尋ね直しの記録の比べ (M23g、M23p) は、1 手にした。前の持ち主の土台は、M23c が確かめた。
+全表の読みは、1 行の文と同じとした (claim の全部を持っていなければ、同じ入口が断る。M23h)。
+シャードの再起動、遅れた pull と ack (M5d)、取引が行を複数持つ形、待ち手が 2 人以上の順 (wound-wait)、`Reask` の回数の上限は入れていない。
+W の中止した試みの後のやり直し (M24d の `KEEP_LOCKS`、M23r) と、行を渡した後の、W の unlock の転送 (M23e) は入れていない。
 
 ### M23f `m23f_statement_snapshot.qnt` — Worker の 1 つの文の要求は、どれも、その試みを計画した範囲表で区間を切る (未解決の問題 37 の続き)
 
