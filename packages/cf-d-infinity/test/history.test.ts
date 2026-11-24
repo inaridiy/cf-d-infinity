@@ -1,9 +1,22 @@
 import { describe, expect, it } from "vitest";
 import { REFERENCE_ONLY, seedsOr } from "./sim";
-import { runHistory, type OwnCause } from "./history";
+import { runHistory, type OwnCause, type RunResult } from "./history";
+import { countLeaks, KNOWN_CARRIED_AFTER_COMMIT, unmaskedLeaks, type LeakReport } from "./lock-leaks";
 import type { Faults } from "../src/types";
 
 const run = runHistory;
+
+// 終わった取引の行ロックは、どのシャードにも残らない (test/lock-leaks.ts)。未解決の問題 69 の形 (確定した取引の、運ばれた読みのロック) だけを、
+// 既定では伏せて数える (OPEN=1 では伏せない。test/open/carried-lock-outlives-commit.test.ts)。例外と決めてある形 (届かなかった unlock、結果の
+// 分からない取引) は数えるだけにする。分割か再起動のある実行で確かめる。
+const leakReports: LeakReport[] = [];
+const expectNoLeaks = (seed: number, r: RunResult) => {
+  if (process.env.TALLY) console.info(`TALLY history seed ${seed}: ${r.c.fingerprint()} ended ${r.leaks?.ended} carried ${r.leaks?.endedWithCarry} ${JSON.stringify(r.leaks ? countLeaks(r.leaks) : {})}`);
+  if (!r.leaks) return; // LEAK_WATCH=0
+  if (process.env.LEAK_TRACE) for (const l of r.leaks.leaks) console.info(l.message);
+  leakReports.push(r.leaks);
+  expect(unmaskedLeaks(r.leaks).map((l) => l.message).slice(0, 3)).toEqual([]);
+};
 
 describe("history checker on the real shard code", () => {
   for (const seed of seedsOr([1, 2, 3, 4, 5, 6])) {
@@ -15,10 +28,12 @@ describe("history checker on the real shard code", () => {
   }
   for (const seed of seedsOr([11, 12, 13, 14])) {
     it(`stays serializable with restarts (seed ${seed})`, async () => {
-      const { history, violations, unknown } = await run({ seed, skewMs: 20, restarts: true });
+      const r = await run({ seed, skewMs: 20, restarts: true });
+      const { history, violations, unknown } = r;
       expect(history.length).toBeGreaterThan(20);
       expect(unknown).toBeGreaterThanOrEqual(0);
       expect(violations.slice(0, 3)).toEqual([]);
+      expectNoLeaks(seed, r);
     });
   }
 });
@@ -26,18 +41,22 @@ describe("history checker on the real shard code", () => {
 describe("history checker across live splits", () => {
   for (const seed of seedsOr([21, 22, 23, 24, 25, 26])) {
     it(`stays serializable while shards are added (seed ${seed})`, async () => {
-      const { history, violations, splits } = await run({ seed, skewMs: 20, splits: true, ops: 60 });
+      const r = await run({ seed, skewMs: 20, splits: true, ops: 60 });
+      const { history, violations, splits } = r;
       expect(splits).toBeGreaterThan(0);
       expect(history.filter((h) => !h.readOnly).length).toBeGreaterThan(20);
       expect(violations.slice(0, 3)).toEqual([]);
+      expectNoLeaks(seed, r);
     });
   }
   for (const seed of seedsOr([31, 32, 33, 34])) {
     it(`stays serializable with splits and restarts together (seed ${seed})`, async () => {
-      const { history, violations, splits } = await run({ seed, skewMs: 20, splits: true, restarts: true, ops: 60 });
+      const r = await run({ seed, skewMs: 20, splits: true, restarts: true, ops: 60 });
+      const { history, violations, splits } = r;
       expect(splits).toBeGreaterThan(0);
       expect(history.length).toBeGreaterThan(20);
       expect(violations.slice(0, 3)).toEqual([]);
+      expectNoLeaks(seed, r);
     });
   }
 });
@@ -45,18 +64,32 @@ describe("history checker across live splits", () => {
 describe("history checker with pessimistic transactions", () => {
   for (const seed of seedsOr([41, 42, 43, 44, 45, 46])) {
     it(`stays serializable (seed ${seed})`, async () => {
-      const { history, violations } = await run({ seed, skewMs: 20, pessimistic: true, ops: 25 });
+      const r = await run({ seed, skewMs: 20, pessimistic: true, ops: 25 });
+      const { history, violations } = r;
       expect(history.filter((h) => !h.readOnly).length).toBeGreaterThan(10);
       expect(violations.slice(0, 3)).toEqual([]);
+      expectNoLeaks(seed, r);
     }, 60000);
   }
   for (const seed of seedsOr([51, 52, 53, 54])) {
     it(`stays serializable with splits and restarts (seed ${seed})`, async () => {
-      const { history, violations } = await run({ seed, skewMs: 20, pessimistic: true, splits: true, restarts: true, ops: 25 });
+      const r = await run({ seed, skewMs: 20, pessimistic: true, splits: true, restarts: true, ops: 25 });
+      const { history, violations } = r;
       expect(history.length).toBeGreaterThan(10);
       expect(violations.slice(0, 3)).toEqual([]);
+      expectNoLeaks(seed, r);
     }, 60000);
   }
+  it("reports what the check for row locks of ended transactions saw", () => {
+    const all = leakReports.flatMap((r) => r.leaks);
+    const by: Record<string, number> = {};
+    for (const l of all) by[l.cls] = (by[l.cls] ?? 0) + 1;
+    console.info(
+      `row locks of ended transactions: ${leakReports.length} runs, ${leakReports.reduce((n, r) => n + r.ended, 0)} transactions ended, ` +
+        `${leakReports.reduce((n, r) => n + r.endedWithCarry, 0)} of them had a lock carried; found ${JSON.stringify(by)}; masked ${by[KNOWN_CARRIED_AFTER_COMMIT] ?? 0} (problem 69)`,
+    );
+    if (!process.env.SEEDS && process.env.LEAK_WATCH !== "0") expect(leakReports.reduce((n, r) => n + r.ended, 0)).toBeGreaterThan(0);
+  });
 });
 
 // 段 4 から、子が自分で移動を進める (move-start を適用したときの応答の後の仕事と、5 秒ごとの alarm)。ここでは、移動の手順の要求の前に

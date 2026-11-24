@@ -60,7 +60,9 @@ describe(`transactions interleaved with other connections' writes give the same 
 describe("a transaction that holds a row lock across a split of the row's range, with another connection's writes (generator 8)", () => {
   // 台本の形は 12 あり、seed を 12 で割った余りで決まる (lock-across-split.ts の LOCK_SHAPES)。既定の seed は、どの形も 2 回流す。
   const LOCK_DEFAULTS = Array.from({ length: 24 }, (_v, i) => i + 1);
-  const lockTally = { runs: 0, shapes: {} as Record<string, number> };
+  // leaks は、終わった取引の行ロックの判定 (test/lock-leaks.ts) が見つけたものの数。未解決の問題 69 の形だけを、既定では伏せる (OPEN=1 では
+  // 伏せず、divergences に入る)。例外と決めてある形 (届かなかった unlock など) は数えるだけである。
+  const lockTally = { runs: 0, shapes: {} as Record<string, number>, leaks: {} as Record<string, number> };
   for (const seed of seedsOr(LOCK_DEFAULTS)) {
     it(`seed ${seed}`, { timeout: 120_000 }, async () => {
       const r = await checkLockSeed(seed);
@@ -68,11 +70,13 @@ describe("a transaction that holds a row lock across a split of the row's range,
       const s = makeLockScript(seed);
       const shape = `${s.shape} ${s.lock}`;
       lockTally.shapes[shape] = (lockTally.shapes[shape] ?? 0) + 1;
+      for (const [cls, n] of Object.entries(r.leaks)) lockTally.leaks[cls] = (lockTally.leaks[cls] ?? 0) + n;
+      if (process.env.TALLY) console.info(`TALLY generator 8 seed ${seed} (${shape}): ${JSON.stringify(r.leaks)}`);
       // 名前を付ける (付けないと、vitest は同じ文面の失敗をまとめ、最初の seed の違いだけを見せる)。
       expect(r.divergences.slice(0, 6), `seed ${seed}`).toEqual([]);
     });
   }
   it("reports the shapes it ran", () => {
-    if (lockTally.runs > 0) console.info(`generator 8: ${lockTally.runs} runs; ${JSON.stringify(lockTally.shapes)}`);
+    if (lockTally.runs > 0) console.info(`generator 8: ${lockTally.runs} runs; ${JSON.stringify(lockTally.shapes)}; row locks of ended transactions: ${JSON.stringify(lockTally.leaks)}`);
   });
 });

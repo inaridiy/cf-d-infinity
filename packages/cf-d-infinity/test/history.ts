@@ -11,6 +11,7 @@ import { readEpochs } from "../src/meta";
 import { initialRouting, overlaps, ownerOf, planSplit, regionsOf, shardsOf, slotOf, type Interval } from "../src/routing";
 import { SqlError, type Faults } from "../src/types";
 import { expectQuiescent, quiescentProblems } from "./invariants";
+import { watchLockLeaks, type LeakReport } from "./lock-leaks";
 import { asNumbers, prng, SimCluster, USERS, type Rpc } from "./sim";
 
 export type Key = string; // "tenant/id"
@@ -493,6 +494,11 @@ export interface RunResult {
   splits: number;
   /** moves の実行で見つけた、履歴の外の問題 (strandedIntents、移動の終わり方、行の置き場所)。空なら健全である。 */
   problems: string[];
+  /**
+   * 終わった取引の行ロックの判定 (test/lock-leaks.ts) が見たもの。欠陥を入れた実行にはない。試験が、伏せないものを確かめる
+   * (unmaskedLeaks)。problems には入れない。
+   */
+  leaks?: LeakReport;
   /** moves の実行の数え。検査が何かを確かめたかを、試験が確かめるのに使う。 */
   counts: MoveCounts;
   /** wide の実行の数え。 */
@@ -552,6 +558,9 @@ export async function runHistory(o: RunOpts): Promise<RunResult> {
 const lateOf = new WeakMap<SimCluster, LateCounts>();
 
 async function body(o: RunOpts, c: SimCluster, rnd: () => number): Promise<RunResult> {
+  // 終わった取引の行ロックが残らないこと。見るだけで、RPC の列を変えない。
+  // LEAK_WATCH=0 は、判定を付けない (付けても RPC の列が同じことを、指紋で比べるのに使う)。
+  const leakWatch = o.faults || process.env.LEAK_WATCH === "0" ? undefined : watchLockLeaks(c);
   const admin = c.client();
   await admin.ddl(USERS);
 
@@ -1149,6 +1158,8 @@ async function body(o: RunOpts, c: SimCluster, rnd: () => number): Promise<RunRe
     }
   }
   await c.settle();
+  // 時計を進める前に見る (後始末の判定は、時計を 60 秒より先へ進める)。
+  const leaks = leakWatch?.finish();
   // 欠陥を入れていない実行では、後始末が済んでいることも確かめる。moves の実行は、投げずに problems に書く (ほかの検査の結果を残す)。
   if (!o.faults && moves) problems.push(...(await quiescentProblems(c)));
   else if (!o.faults) await expectQuiescent(c);
@@ -1176,7 +1187,7 @@ async function body(o: RunOpts, c: SimCluster, rnd: () => number): Promise<RunRe
       deliveries: deliveries.filter((d) => d.row !== "window"), violations: violations.slice(0, 5), problems: problems.slice(0, 20),
     })}\n`);
   }
-  return { history, violations, unknown, c, splits, problems, counts, wide, across, late, own, moving };
+  return { history, violations, unknown, c, splits, problems, ...(leaks ? { leaks } : {}), counts, wide, across, late, own, moving };
 }
 
 const emptyLate = (): LateCounts => ({ held: {}, outlived: {}, situations: {}, broken: {}, liveReplies: 0, stallRestarts: 0, lateToLive: 0, deliveries: [] });

@@ -67,6 +67,7 @@ import { keyString } from "../src/keys";
 import { initialRouting, ownerOf, regionsOf, SUBSLOTS, tokenOf, type Interval } from "../src/routing";
 import type { ShardKernel } from "../src/shard/kernel";
 import { LOCK_LEASE_SLACK_MS, LOCK_TTL_MS, type PieceWant } from "../src/types";
+import { unmaskedLeaks, watchLockLeaks, type LeakReport } from "./lock-leaks";
 import { errorOf, keyOf, PATIENCE_MS, show, txDriver, type Outcome } from "./placement-oracle";
 import { asNumbers, prng, SimCluster } from "./sim";
 
@@ -288,6 +289,11 @@ export interface LockTrace {
   final: number[][] | null;
   /** どの置き場所でも成り立たなければならないことの違反。 */
   problems: string[];
+  /**
+   * 終わった取引の行ロックの判定 (test/lock-leaks.ts) が見たもの。伏せないものは problems にも入る。未解決の問題 69 の形は、既定では
+   * 伏せて、ここで数える (OPEN=1 では伏せない)。
+   */
+  leaks?: LeakReport;
   /** 分割の置き場所で、L が X のロックを取ったシャードと、X の新しい持ち主。 */
   moved?: { from: string; to: string };
   /**
@@ -313,6 +319,8 @@ const kernelOf = (c: SimCluster, id: string) => (c.cores.get(id) as unknown as {
 export async function runLockPlacement(s: LockScript, p: LockPlacement): Promise<LockTrace> {
   const c = new SimCluster({ shards: p.shards, seed: s.seed });
   const trace: LockTrace = { placement: p, results: [], final: null, problems: [] };
+  // 終わった取引 (L、W、W2) の行ロックが、どのシャードにも残らないこと。見るだけで、RPC の列を変えない。
+  const leakWatch = watchLockLeaks(c);
   const sql = statementsOf(s);
   // 延長と unlock の転送を数え、上限を超えたものは届けない (FORWARD_CAP)。
   let forwards = 0;
@@ -463,6 +471,8 @@ export async function runLockPlacement(s: LockScript, p: LockPlacement): Promise
     }
   })();
   await Promise.race([work, c.stalled(600_000, 3_000_000)]);
+  trace.leaks = leakWatch.finish();
+  for (const l of unmaskedLeaks(trace.leaks)) trace.problems.push(l.message);
   check(s, trace);
   return trace;
 }
@@ -535,6 +545,8 @@ function check(s: LockScript, t: LockTrace): void {
 export interface LockReport {
   divergences: string[];
   traces: LockTrace[];
+  /** 終わった取引の行ロックの判定が見つけたものの、分け方ごとの数 (伏せたものと、例外と決めてあるものも)。 */
+  leaks: Record<string, number>;
 }
 
 /** seed の台本を全部の置き場所で流して比べる。 */
@@ -564,5 +576,7 @@ export async function checkLockSeed(seed: number): Promise<LockReport> {
   } else if (fin(splitTrace) !== fin(unsplit1)) {
     divergences.push(`${label}: the final table differs with X's range split`);
   }
-  return { divergences, traces };
+  const leaks: Record<string, number> = {};
+  for (const t of traces) for (const l of t.leaks?.leaks ?? []) leaks[l.cls] = (leaks[l.cls] ?? 0) + 1;
+  return { divergences, traces, leaks };
 }
