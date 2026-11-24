@@ -36,8 +36,10 @@ const token = (id: number) => tokenOf(key(id), key(id));
  *   "unlock, move, abort"        unlock が s0 に届いた後で範囲が動き、最後に abort が届く
  *   "move, abort, unlock"        範囲が動き、abort が s2 で与え直した後で、unlock が s0 に届く
  *   "pull, unlock, abort"        pull の応答が飛んでいる間に unlock が届き、応答が届いた後、s2 が再起動してから、abort が届く
+ *   "move, move, abort, unlock"  範囲が s2 へ、さらに s3 へ動き (鎖)、abort が s3 で与え直した後で、unlock が s0 に届く。M23r の書いた行の
+ *                                core は、移動が 1 回なので、鎖は、この再生だけが見る
  */
-type Order = "none" | "unlock, move, abort" | "move, abort, unlock" | "pull, unlock, abort";
+type Order = "none" | "unlock, move, abort" | "move, abort, unlock" | "pull, unlock, abort" | "move, move, abort, unlock";
 
 async function run(order: Order, faults?: Faults) {
   const moves = order !== "none";
@@ -89,8 +91,9 @@ async function run(order: Order, faults?: Faults) {
   } else {
     for (let k = 0; k < 400 && !unlockCaught; k++) await c.sleep(1);
     if (!unlockCaught) throw new Error("the unlock was never held");
-    if (order === "move, abort, unlock") {
+    if (order === "move, abort, unlock" || order === "move, move, abort, unlock") {
       await split(c, "s0", "s2", { range });
+      if (order === "move, move, abort, unlock") await split(c, "s2", "s3", { range });
       release();
       await c.sleep(50);
       // 取引は、まだ終わっていない (unlock は届いていない)。中止された試みの abort は、運んだ先で、X のロックを与え直している (KEEP_LOCKS)。
@@ -140,6 +143,10 @@ describe("the row lock of a transaction whose COMMIT failed, on a row it wrote",
   });
   it("is released by the unlock when the abort gave it back on the new owner first (INTENT_FWD)", async () => {
     expect(await run("move, abort, unlock")).toEqual({ ...EXPECTED, regranted: ["s2"] });
+  });
+  it("is released by the unlock through a chain of two moves (INTENT_FWD at every hop)", async () => {
+    expect(await run("move, move, abort, unlock")).toEqual({ ...EXPECTED, regranted: ["s3"] });
+    expect(await run("move, move, abort, unlock", { endNotForwardedToIntents: true })).toEqual({ ...EXPECTED, regranted: ["s3"], holders: ["s3"], wWaited: true });
   });
   it("is not given back when the unlock arrived while the pull's answer was in flight, even after the new owner restarted (STRIP on arrival)", async () => {
     expect(await run("pull, unlock, abort")).toEqual(EXPECTED);
