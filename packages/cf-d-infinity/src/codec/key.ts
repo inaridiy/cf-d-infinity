@@ -1,0 +1,533 @@
+// SQLite 互換 Memcomparable キー符号化と D∞ v2 統一キー空間 (`d/`, `g/`, `u/`)。
+//
+// 不変条件 I5:
+// 1. 任意の SqlValue a, b に対し、compareBytes(encodeKeyValue(a), encodeKeyValue(b)) === compareValues(a, b, "BINARY")。
+// 2. SQLite で等価な数値 (例: 5n と 5.0、0n と -0.0、-2^63 と -9223372036854775808.0) は
+//    完全に同一のバイト列へ符号化される。
+// 3. すべての符号化結果は prefix-free (自己区切り) であり、複数列タプル連結および
+//    DESC 列のビット反転 (byte ^ 0xff) の両方において全順序と復号可能性が保たれる。
+//
+// 数値統一符号化の設計:
+//   任意の非ゼロ有限 int64 または float64 は、一意な二進正規表現
+//     x = sign * (1 + f) * 2^e   (e ∈ [-1074, 1023], 0 <= f < 1)
+//   を持ち、小数部 f の有効ビット数は最大 62 bit (int64 の 2^63 - 1 が 62 bit、float64 が 52 bit) である。
+//   したがって f * 2^64 は常に 64-bit 符号なし整数 M に無損失で収まる。
+//   固定長 11 バイト ([tag(1B)] [biased_exp(2B BE)] [M(8B BE)]、負数は exp+M をビット反転) に
+//   符号化することで、int64 ∪ float64 全体に対して ℝ の全順序と同型かつ完全に prefix-free になる。
+
+import {
+  INT64_MIN,
+  asciiFold,
+  compareBytes,
+  stripTrailingAsciiSpaces,
+  type Collation,
+  type SqlValue,
+} from "../value";
+
+export { compareBytes };
+
+export type SortDirection = "ASC" | "DESC";
+
+// 値タグ (SQLite 全順序: NULL < -Inf < 負有限 < 0 < 正有限 < +Inf < TEXT < BLOB)
+const TAG_NULL = 0x00;
+const TAG_NEG_INF = 0x01;
+const TAG_NEG_FINITE = 0x02;
+const TAG_ZERO = 0x03;
+const TAG_POS_FINITE = 0x04;
+const TAG_POS_INF = 0x05;
+const TAG_TEXT = 0x10;
+const TAG_BLOB = 0x20;
+
+const FINITE_EXP_BIAS = 1074;
+const FINITE_ENCODED_LEN = 11;
+const UINT64_MASK = 0xffff_ffff_ffff_ffffn;
+
+// D∞ v2 統一キー空間の接頭辞
+/** 行データおよびローカル索引 (`d / slot16 / table_id / (0=row | index_id) / ...`)。 */
+export const KEY_PREFIX_DATA = 0x64; // 'd'
+/** グローバル非一意索引 (`g / table_id / index_id / enc(idx) / enc(pk)`)。 */
+export const KEY_PREFIX_GLOBAL_INDEX = 0x67; // 'g'
+/** グローバル一意索引 (`u / table_id / index_id / enc(unique) / (0x00 | 0x01+enc(pk))`)。 */
+export const KEY_PREFIX_UNIQUE_INDEX = 0x75; // 'u'
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
+
+// 単一スレッド同期変換用の共有スクラッチバッファ (float64 ↔ uint64 ビット変換で都度確保を避ける)
+const scratchBuf = new ArrayBuffer(8);
+const scratchDv = new DataView(scratchBuf);
+
+/** 2 つのバイト列が等しいか判定する。 */
+export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/** 複数の Uint8Array を 1 つに連結する。 */
+export function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const p of parts) {
+    out.set(p, pos);
+    pos += p.length;
+  }
+  return out;
+}
+
+/** 正の uint64 (1 <= u <= 2^63) の最上位ビット位置 k (2^k <= u < 2^(k+1)) を返す。 */
+function highestBitIndexUint64(u: bigint): number {
+  const hi = Number(u >> 32n);
+  if (hi !== 0) return 63 - Math.clz32(hi);
+  const lo = Number(u & 0xffff_ffffn);
+  return 31 - Math.clz32(lo);
+}
+
+/** 非ゼロ有限数 (neg, e, M) を 11 バイト固定長の ASC 表現へ書き込む。 */
+function encodeFiniteNumberAsc(neg: boolean, e: number, m: bigint): Uint8Array {
+  const eb = e + FINITE_EXP_BIAS;
+  const out = new Uint8Array(FINITE_ENCODED_LEN);
+  const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  if (neg) {
+    out[0] = TAG_NEG_FINITE;
+    dv.setUint16(1, ~eb & 0xffff, false);
+    dv.setBigUint64(3, ~m & UINT64_MASK, false);
+  } else {
+    out[0] = TAG_POS_FINITE;
+    dv.setUint16(1, eb, false);
+    dv.setBigUint64(3, m, false);
+  }
+  return out;
+}
+
+/**
+ * 任意バイト列を 0x00 -> 0x00 0xFF、終端 0x00 0x00 でエスケープ符号化する。
+ * 埋め込み NUL を含んでもバイト辞書順と prefix-free 性の両方を厳密に保つ。
+ */
+function encodeEscapedBytesAsc(tag: number, raw: Uint8Array): Uint8Array {
+  let zeros = 0;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === 0) zeros++;
+  }
+  const out = new Uint8Array(1 + raw.length + zeros + 2);
+  let p = 0;
+  out[p++] = tag;
+  for (let i = 0; i < raw.length; i++) {
+    const b = raw[i]!;
+    if (b === 0) {
+      out[p++] = 0x00;
+      out[p++] = 0xff;
+    } else {
+      out[p++] = b;
+    }
+  }
+  out[p++] = 0x00;
+  out[p++] = 0x00;
+  return out;
+}
+
+/** 単一の SqlValue を Memcomparable バイト列へ符号化する (既定: ASC / BINARY)。 */
+export function encodeKeyValue(
+  v: SqlValue,
+  dir: SortDirection = "ASC",
+  collation: Collation = "BINARY",
+): Uint8Array {
+  let asc: Uint8Array;
+
+  if (v === null) {
+    asc = new Uint8Array([TAG_NULL]);
+  } else if (v.tag === "int") {
+    const n = v.value;
+    if (n === 0n) {
+      asc = new Uint8Array([TAG_ZERO]);
+    } else {
+      const neg = n < 0n;
+      const u = neg ? -n : n;
+      const k = highestBitIndexUint64(u);
+      // k === 0 (u=1) および k === 63 (u=2^63) は小数部ビットがすべて 0。
+      const m = k === 0 || k === 63 ? 0n : (u - (1n << BigInt(k))) << BigInt(64 - k);
+      asc = encodeFiniteNumberAsc(neg, k, m);
+    }
+  } else if (v.tag === "real") {
+    const r = v.value;
+    if (Number.isNaN(r)) {
+      asc = new Uint8Array([TAG_NULL]);
+    } else if (r === 0) {
+      // +0.0 も -0.0 も 0n と同一の単一タグへ正規化する。
+      asc = new Uint8Array([TAG_ZERO]);
+    } else if (r === -Infinity) {
+      asc = new Uint8Array([TAG_NEG_INF]);
+    } else if (r === Infinity) {
+      asc = new Uint8Array([TAG_POS_INF]);
+    } else {
+      scratchDv.setFloat64(0, r, false);
+      const bits = scratchDv.getBigUint64(0, false);
+      const neg = (bits >> 63n) !== 0n;
+      const rawExp = Number((bits >> 52n) & 0x7ffn);
+      const frac52 = bits & 0x000f_ffff_ffff_ffffn;
+      let e: number;
+      let m: bigint;
+      if (rawExp > 0) {
+        // 正規化数: (1 + frac52 / 2^52) * 2^(rawExp - 1023)
+        e = rawExp - 1023;
+        m = frac52 << 12n;
+      } else {
+        // 非正規化数: frac52 * 2^-1074
+        const k = highestBitIndexUint64(frac52);
+        e = -1074 + k;
+        m = k === 0 ? 0n : (frac52 - (1n << BigInt(k))) << BigInt(64 - k);
+      }
+      asc = encodeFiniteNumberAsc(neg, e, m);
+    }
+  } else if (v.tag === "text") {
+    let text = v.value;
+    if (collation === "NOCASE") {
+      text = asciiFold(text);
+    } else if (collation === "RTRIM") {
+      text = stripTrailingAsciiSpaces(text);
+    }
+    asc = encodeEscapedBytesAsc(TAG_TEXT, utf8Encoder.encode(text));
+  } else {
+    asc = encodeEscapedBytesAsc(TAG_BLOB, v.value);
+  }
+
+  if (dir === "DESC") {
+    // 符号化が prefix-free であるため、全バイトのビット反転で順序が厳密に逆転し復号も一意に決まる。
+    for (let i = 0; i < asc.length; i++) {
+      asc[i] = asc[i]! ^ 0xff;
+    }
+  }
+  return asc;
+}
+
+/** 有限数値ペイロード (neg, e, M) を SqlValue に復号する (int64 で厳密表現できる場合は int へ正規化)。 */
+function decodeFiniteNumber(neg: boolean, e: number, m: bigint): SqlValue {
+  // int64 厳密一致チェック
+  if (e === 63 && neg && m === 0n) {
+    return { tag: "int", value: INT64_MIN };
+  }
+  if (e >= 0 && e <= 62) {
+    const shift = BigInt(64 - e);
+    const lowMask = (1n << shift) - 1n;
+    if ((m & lowMask) === 0n) {
+      const u = (1n << BigInt(e)) | (m >> shift);
+      return { tag: "int", value: neg ? -u : u };
+    }
+  }
+
+  // IEEE-754 float64 復元
+  const signBit = neg ? 1n << 63n : 0n;
+  let bits: bigint;
+  if (e >= -1022 && e <= 1023) {
+    bits = signBit | (BigInt(e + 1023) << 52n) | (m >> 12n);
+  } else if (e >= -1074 && e <= -1023) {
+    const k = e + 1074;
+    const frac52 = (1n << BigInt(k)) | (k === 0 ? 0n : m >> BigInt(64 - k));
+    bits = signBit | frac52;
+  } else {
+    throw new Error(`corrupted key: finite exponent out of range (${e})`);
+  }
+  scratchDv.setBigUint64(0, bits, false);
+  return { tag: "real", value: scratchDv.getFloat64(0, false) };
+}
+
+/** Memcomparable バイト列の offset 位置から 1 値を復号し、次の読取位置を返す。 */
+export function decodeKeyValue(
+  bytes: Uint8Array,
+  offset = 0,
+  dir: SortDirection = "ASC",
+): { value: SqlValue; nextOffset: number } {
+  if (offset < 0 || offset >= bytes.length) {
+    throw new RangeError(`corrupted key: unexpected end of buffer at offset ${offset}`);
+  }
+  const xor = dir === "DESC" ? 0xff : 0x00;
+  const tag = bytes[offset]! ^ xor;
+
+  switch (tag) {
+    case TAG_NULL:
+      return { value: null, nextOffset: offset + 1 };
+    case TAG_NEG_INF:
+      return { value: { tag: "real", value: -Infinity }, nextOffset: offset + 1 };
+    case TAG_ZERO:
+      return { value: { tag: "int", value: 0n }, nextOffset: offset + 1 };
+    case TAG_POS_INF:
+      return { value: { tag: "real", value: Infinity }, nextOffset: offset + 1 };
+    case TAG_NEG_FINITE:
+    case TAG_POS_FINITE: {
+      if (offset + FINITE_ENCODED_LEN > bytes.length) {
+        throw new RangeError("corrupted key: truncated finite number");
+      }
+      const neg = tag === TAG_NEG_FINITE;
+      // 負数は格納時に ~ を施しているため、DESC の xor と合成して一括復元する。
+      const inv = (neg ? 0xff : 0x00) ^ xor;
+      const eb = ((bytes[offset + 1]! ^ inv) << 8) | (bytes[offset + 2]! ^ inv);
+      let m = 0n;
+      for (let i = 0; i < 8; i++) {
+        m = (m << 8n) | BigInt(bytes[offset + 3 + i]! ^ inv);
+      }
+      return {
+        value: decodeFiniteNumber(neg, eb - FINITE_EXP_BIAS, m),
+        nextOffset: offset + FINITE_ENCODED_LEN,
+      };
+    }
+    case TAG_TEXT:
+    case TAG_BLOB: {
+      const out: number[] = [];
+      let p = offset + 1;
+      for (;;) {
+        if (p >= bytes.length) {
+          throw new RangeError("corrupted key: unterminated escaped sequence");
+        }
+        const b = bytes[p++]! ^ xor;
+        if (b === 0x00) {
+          if (p >= bytes.length) {
+            throw new RangeError("corrupted key: truncated escape marker");
+          }
+          const next = bytes[p++]! ^ xor;
+          if (next === 0x00) break;
+          if (next === 0xff) {
+            out.push(0x00);
+          } else {
+            throw new Error(`corrupted key: invalid escape byte 0x${next.toString(16)}`);
+          }
+        } else {
+          out.push(b);
+        }
+      }
+      const raw = new Uint8Array(out);
+      const value: SqlValue =
+        tag === TAG_TEXT ? { tag: "text", value: utf8Decoder.decode(raw) } : { tag: "blob", value: raw };
+      return { value, nextOffset: p };
+    }
+    default:
+      throw new Error(`corrupted key: unknown value tag 0x${tag.toString(16)}`);
+  }
+}
+
+/** 複数列タプルを連結符号化する。 */
+export function encodeKeyTuple(
+  values: readonly SqlValue[],
+  dirs?: readonly SortDirection[],
+  collations?: readonly Collation[],
+): Uint8Array {
+  if (values.length === 0) return new Uint8Array(0);
+  const parts: Uint8Array[] = new Array(values.length);
+  for (let i = 0; i < values.length; i++) {
+    parts[i] = encodeKeyValue(values[i]!, dirs?.[i] ?? "ASC", collations?.[i] ?? "BINARY");
+  }
+  return concatBytes(parts);
+}
+
+/** 複数列タプルを指定個数だけ復号する。 */
+export function decodeKeyTuple(
+  bytes: Uint8Array,
+  count: number,
+  offset = 0,
+  dirs?: readonly SortDirection[],
+): { values: SqlValue[]; nextOffset: number } {
+  const values: SqlValue[] = new Array(count);
+  let pos = offset;
+  for (let i = 0; i < count; i++) {
+    const res = decodeKeyValue(bytes, pos, dirs?.[i] ?? "ASC");
+    values[i] = res.value;
+    pos = res.nextOffset;
+  }
+  return { values, nextOffset: pos };
+}
+
+/**
+ * pk[0] の正規 Memcomparable 表現から決定的な 16-bit スロット番号 (0..65535) を計算する。
+ * 正規表現上でハッシュするため、SQLite で等しい値 (5n と 5.0、0n と -0.0) は必ず同一スロットに入る。
+ * FNV-1a 32-bit + Murmur3 fmix32 により連番キーでも 65,536 スロットに一様分散する。
+ */
+export function slot16Of(val: SqlValue): number {
+  const encoded = encodeKeyValue(val, "ASC", "BINARY");
+  let h = 0x811c9dc5;
+  for (let i = 0; i < encoded.length; i++) {
+    h ^= encoded[i]!;
+    h = Math.imul(h, 0x01000193);
+  }
+  // Murmur3 32-bit finalizer (アバランシェ拡散)
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return ((h >>> 16) ^ h) & 0xffff;
+}
+
+function assertUint16(v: number, name: string): void {
+  if (!Number.isInteger(v) || v < 0 || v > 0xffff) {
+    throw new RangeError(`${name} must be uint16 (0..65535), got ${v}`);
+  }
+}
+
+function assertUint32(v: number, name: string): void {
+  if (!Number.isInteger(v) || v < 0 || v > 0xffff_ffff) {
+    throw new RangeError(`${name} must be uint32 (0..4294967295), got ${v}`);
+  }
+}
+
+function writeDataHeader(slot16: number, tableId: number, kindOrIndexId: number): Uint8Array {
+  assertUint16(slot16, "slot16");
+  assertUint32(tableId, "tableId");
+  assertUint32(kindOrIndexId, "kindOrIndexId");
+  const out = new Uint8Array(11);
+  const dv = new DataView(out.buffer);
+  out[0] = KEY_PREFIX_DATA;
+  dv.setUint16(1, slot16, false);
+  dv.setUint32(3, tableId, false);
+  dv.setUint32(7, kindOrIndexId, false);
+  return out;
+}
+
+function writeGlobalHeader(prefix: number, tableId: number, indexId: number): Uint8Array {
+  assertUint32(tableId, "tableId");
+  assertUint32(indexId, "indexId");
+  const out = new Uint8Array(9);
+  const dv = new DataView(out.buffer);
+  out[0] = prefix;
+  dv.setUint32(1, tableId, false);
+  dv.setUint32(5, indexId, false);
+  return out;
+}
+
+/** データ行キー空間のテーブル接頭辞: `d | slot16(2B) | tableId(4B) | 0(4B)`。 */
+export function encodeDataTablePrefix(slot16: number, tableId: number): Uint8Array {
+  return writeDataHeader(slot16, tableId, 0);
+}
+
+/** ローカル索引キー空間の接頭辞: `d | slot16(2B) | tableId(4B) | indexId(4B)`。 */
+export function encodeLocalIndexPrefix(slot16: number, tableId: number, indexId: number): Uint8Array {
+  if (indexId === 0) throw new RangeError("local indexId must be >= 1 (0 is reserved for row data)");
+  return writeDataHeader(slot16, tableId, indexId);
+}
+
+/** グローバル索引キー空間の接頭辞: `g | tableId(4B) | indexId(4B)`。 */
+export function encodeGlobalIndexPrefix(tableId: number, indexId: number): Uint8Array {
+  return writeGlobalHeader(KEY_PREFIX_GLOBAL_INDEX, tableId, indexId);
+}
+
+/** 一意索引キー空間の接頭辞: `u | tableId(4B) | indexId(4B)`。 */
+export function encodeUniqueIndexPrefix(tableId: number, indexId: number): Uint8Array {
+  return writeGlobalHeader(KEY_PREFIX_UNIQUE_INDEX, tableId, indexId);
+}
+
+/**
+ * データ行キーを組み立てる:
+ * `d(0x64) | slot16(2B BE) | tableId(4B BE) | kind=0(4B BE) | enc(pkValues)`
+ */
+export function encodeDataRowKey(
+  slot16: number,
+  tableId: number,
+  pkValues: readonly SqlValue[],
+  pkDirs?: readonly SortDirection[],
+  pkCollations?: readonly Collation[],
+): Uint8Array {
+  return concatBytes([
+    encodeDataTablePrefix(slot16, tableId),
+    encodeKeyTuple(pkValues, pkDirs, pkCollations),
+  ]);
+}
+
+/**
+ * ローカル索引キーを組み立てる (同一 slot16 上で行データと共置される):
+ * `d(0x64) | slot16(2B BE) | tableId(4B BE) | indexId(4B BE) | enc(idxValues) | enc(pkValues)`
+ */
+export function encodeLocalIndexKey(
+  slot16: number,
+  tableId: number,
+  indexId: number,
+  idxValues: readonly SqlValue[],
+  pkValues: readonly SqlValue[],
+  idxDirs?: readonly SortDirection[],
+  pkDirs?: readonly SortDirection[],
+  idxCollations?: readonly Collation[],
+  pkCollations?: readonly Collation[],
+): Uint8Array {
+  return concatBytes([
+    encodeLocalIndexPrefix(slot16, tableId, indexId),
+    encodeKeyTuple(idxValues, idxDirs, idxCollations),
+    encodeKeyTuple(pkValues, pkDirs, pkCollations),
+  ]);
+}
+
+/**
+ * グローバル非一意索引キーを組み立てる:
+ * `g(0x67) | tableId(4B BE) | indexId(4B BE) | enc(idxValues) | enc(pkValues)`
+ */
+export function encodeGlobalIndexKey(
+  tableId: number,
+  indexId: number,
+  idxValues: readonly SqlValue[],
+  pkValues: readonly SqlValue[],
+  idxDirs?: readonly SortDirection[],
+  pkDirs?: readonly SortDirection[],
+  idxCollations?: readonly Collation[],
+  pkCollations?: readonly Collation[],
+): Uint8Array {
+  return concatBytes([
+    encodeGlobalIndexPrefix(tableId, indexId),
+    encodeKeyTuple(idxValues, idxDirs, idxCollations),
+    encodeKeyTuple(pkValues, pkDirs, pkCollations),
+  ]);
+}
+
+/**
+ * グローバル一意索引キーを組み立てる:
+ * `u(0x75) | tableId(4B BE) | indexId(4B BE) | enc(uniqueValues) | (NULL あり ? 0x01 + enc(pk) : 0x00)`
+ *
+ * SQLite では UNIQUE 制約において NULL 同士は互いに異なるとみなされるため、
+ * uniqueValues に 1 つでも NULL (または NaN) を含む場合は 0x01 + enc(pkValuesForNull) を末尾に付与して
+ * 行ごとに独立キーとし、すべて非 NULL の場合は 0x00 終端で KV 上の一意性を直接強制する。
+ */
+export function encodeUniqueIndexKey(
+  tableId: number,
+  indexId: number,
+  uniqueValues: readonly SqlValue[],
+  pkValuesForNull: readonly SqlValue[],
+  uniqueDirs?: readonly SortDirection[],
+  pkDirs?: readonly SortDirection[],
+  uniqueCollations?: readonly Collation[],
+  pkCollations?: readonly Collation[],
+): Uint8Array {
+  const hasNull = uniqueValues.some((v) => v === null || (v.tag === "real" && Number.isNaN(v.value)));
+  const header = encodeUniqueIndexPrefix(tableId, indexId);
+  const uniqEnc = encodeKeyTuple(uniqueValues, uniqueDirs, uniqueCollations);
+  if (!hasNull) {
+    return concatBytes([header, uniqEnc, new Uint8Array([0x00])]);
+  }
+  return concatBytes([
+    header,
+    uniqEnc,
+    new Uint8Array([0x01]),
+    encodeKeyTuple(pkValuesForNull, pkDirs, pkCollations),
+  ]);
+}
+
+/**
+ * 半開区間 `[prefix, prefixEnd(prefix))` 走査のための排他上限キーを返す。
+ * prefix が空または全バイト 0xFF の場合は有限の上限が存在しないため null を返す。
+ */
+export function prefixEnd(prefix: Uint8Array): Uint8Array | null {
+  for (let i = prefix.length - 1; i >= 0; i--) {
+    if (prefix[i]! < 0xff) {
+      const out = prefix.slice(0, i + 1);
+      out[i] = out[i]! + 1;
+      return out;
+    }
+  }
+  return null;
+}
+
+/** key より厳密に大きい最小のバイト列 (末尾に 0x00 を付加) を返す。 */
+export function nextKeyAfter(key: Uint8Array): Uint8Array {
+  const out = new Uint8Array(key.length + 1);
+  out.set(key, 0);
+  out[key.length] = 0x00;
+  return out;
+}
