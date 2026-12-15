@@ -7,7 +7,7 @@
 // 欄は、文面に現れる順に作る。出し直し (printer.ts) が、欄を作った順にたどるからである。
 // 空白と注釈は、次のトークンが葉 (予約語、識別子、literal、引数) ならその葉の leading に、記号 (`(` `)` `,` `.` と
 // 記号の演算子) なら、直前に読み終えた節の trailing に付ける。節を配列から外すと、その節の前後の空白も一緒に消える。
-import { SqlError } from "../types";
+import { SqlError } from "../errors";
 import { tokenize, unquote, type Token } from "./lexer";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
