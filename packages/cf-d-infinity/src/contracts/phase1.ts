@@ -175,12 +175,18 @@ export interface CoprocessorExecResult {
   readonly nextResumeKey: Uint8Array | null;
 }
 
+/**
+ * RegionDO 上の同期 Coprocessor 実行関数。
+ * `readSpans` は呼び出し側で対象 Region の所有区間へ事前クリップ済み・startKey 昇順・互いに素であること。
+ * `maxBatchRows` は 1 ページあたりの最大出力行数 (未指定時は DEFAULT_BATCH_SIZE)。
+ */
 export type CoprocessorRunner<TPlan extends CoprocessorPlanBase = CoprocessorPlanBase> = (
   store: SyncMvccReadable,
-  ownedSpan: KeySpan,
+  readSpans: readonly KeySpan[],
   readTs: HlcBytes,
   plan: TPlan,
   resumeKey: Uint8Array | null,
+  maxBatchRows?: number,
 ) => CoprocessorExecResult;
 
 // ---- 4. ルーティング & RegionClient / TxnClient ----
@@ -202,9 +208,11 @@ export interface KvScanReq {
 export interface CoprocessorReq<TPlan extends CoprocessorPlanBase = CoprocessorPlanBase> {
   readonly schemaEpoch: number;
   readonly readTs: HlcBytes;
-  readonly readSpans: readonly KeySpan[]; // Write-Intent 衝突検査対象 (全て region.span 内)
+  readonly readSpans: readonly KeySpan[]; // Write-Intent 衝突検査対象 (全て region.span 内、昇順・互いに素)
   readonly plan: TPlan;
   readonly resumeKey?: Uint8Array | null;
+  /** 1 ページあたりの最大出力行数 (未指定時は DEFAULT_BATCH_SIZE)。 */
+  readonly maxBatchRows?: number;
 }
 
 /**
@@ -241,25 +249,47 @@ export interface TxnHandle {
   /** 自身の未確定書込バッファを反映した点読取 (Read-Your-Own-Writes + 必要に応じ ReadSpan 登録)。 */
   getPoint(key: Uint8Array, opts?: { recordReadSpan?: boolean }): Promise<Uint8Array | null>;
 
-  /** 自身の未確定書込バッファに未適用の変更があるか (Coprocessor 押し下げ可否の判定用)。 */
+  /** 自身の未確定書込バッファに未適用の変更があるか。 */
   hasStagedWrites(): boolean;
+
+  /**
+   * 自身の未確定書込バッファ内に、指定 `spans` のいずれかと交差するキーへの変更があるか判定する。
+   * Coprocessor 押し下げ可否の細粒度判定に使用する (無関係な表への書込で他表の押し下げを阻害しない)。
+   */
+  hasStagedWritesIn(spans: readonly KeySpan[]): boolean;
 
   /** 書込バッファへ put/delete を積む (COMMIT 時に 1PC または TxDO 2PC で原子適用)。 */
   stageWrites(ops: readonly WriteOp[]): void;
 
-  /** SAVEPOINT (statement-level rollback / ON CONFLICT ABORT 用に書込・ReadSpan 位置を保存)。 */
+  /**
+   * SAVEPOINT (文単位ロールバック / 明示 SAVEPOINT 用に現在の書込ログ位置を返す)。
+   * `rollbackToSavepoint(marker)` は未確定の `WriteOp` のみを巻き戻す。
+   * 記録済みの `ReadSpan` は Serializable 保証 (Savepoint Write-Skew 防止) のため一切切り詰めず単調保持する。
+   */
   createSavepoint(): number;
   rollbackToSavepoint(marker: number): void;
 
   /** hidden_rowid / INTEGER PRIMARY KEY 自動採番用の単調一意 int64 を割り当てる。 */
   allocateRowid(tableId: number): Promise<bigint>;
 
+  /**
+   * 未確定書込を 1PC または TxDO 2PC で原子コミットする。
+   * 失敗 (ConflictError / StaleSchemaError 等) で reject した場合、ハンドルは内部の未確定書込と
+   * ロックを破棄して終了状態 (アボート済み) へ遷移する。
+   */
   commit(): Promise<{ commitTs: HlcBytes }>;
+  /** 取引を破棄して終了する。すでに終了済みのハンドルに対しても冪等に成功する。 */
   rollback(): Promise<void>;
 }
+
+export type TxnBehavior = "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE";
 
 export interface TxnClient {
   getCatalog(): Promise<CatalogSnapshot>;
   executeDdl(ddlOp: CatalogDdlMutation): Promise<CatalogSnapshot>;
-  begin(opts?: { readOnly?: boolean; minReadTs?: HlcBytes }): Promise<TxnHandle>;
+  begin(opts?: {
+    readOnly?: boolean;
+    minReadTs?: HlcBytes;
+    behavior?: TxnBehavior;
+  }): Promise<TxnHandle>;
 }

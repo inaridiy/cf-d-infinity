@@ -13,7 +13,6 @@
 // - `OR IGNORE`, `OR REPLACE`, `ON CONFLICT (...) DO NOTHING / DO UPDATE (excluded.*)`, `RETURNING` に対応。
 
 import {
-  KEY_PREFIX_DATA,
   bytesEqual,
   encodeDataRowKey,
   encodeGlobalIndexKey,
@@ -24,12 +23,11 @@ import {
 import { decodeRow, encodeRow } from "../codec/row";
 import type {
   IndexSchema,
-  KeySpan,
   TableSchema,
   TxnHandle,
   WriteOp,
 } from "../contracts/phase1";
-import { ConstraintError, SqlError } from "../errors";
+import { ConstraintError, ResourceLimitError, SqlError } from "../errors";
 import {
   INT64_MAX,
   INT64_MIN,
@@ -38,11 +36,11 @@ import {
   type SqlValue,
 } from "../value";
 import {
-  castToInt64,
   evalExprAsync,
   evalExprSync,
   exprContainsSubquery,
   toSqliteBool,
+  type BoundExpr,
   type EvalContext,
 } from "../sql/expr";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
@@ -54,11 +52,15 @@ import type {
   BoundUpdateStmt,
   BoundUpsertClause,
   ConflictAction,
+  LogicalPlan,
+  OrderByItem,
+  OutputColumn,
+  ScanColumnSpec,
 } from "../sql/plan";
 import {
-  compareOrderByKeys,
+  DEFAULT_MAX_OPERATOR_BYTES,
   decodeFullTableRow,
-  matchesDataHeader,
+  estimateRowBytes,
 } from "./coprocessor";
 import { buildEvalContext, collectPlanRows, type ExecRuntime } from "./operators";
 
@@ -67,11 +69,6 @@ export interface DmlResult {
   readonly columns: string[];
   readonly rows: SqlValue[][];
 }
-
-const DATA_KEYSPACE_SPAN: KeySpan = {
-  startKey: new Uint8Array([KEY_PREFIX_DATA]),
-  endKey: new Uint8Array([KEY_PREFIX_DATA + 1]),
-};
 
 // ---- キー・インデックス管理ヘルパ ----
 
@@ -187,7 +184,7 @@ function coerceIpkValue(v: SqlValue): SqlValue {
   throw new SqlError("datatype mismatch");
 }
 
-/** 列の親和性適用 + NOT NULL 検証。 */
+/** 列の親和性適用 + IPK 非 NULL 検証 + NOT NULL 検証 (INSERT / UPSERT / UPDATE 共通)。 */
 function validateAndCoerceRow(
   table: TableSchema,
   slots: SqlValue[],
@@ -195,8 +192,15 @@ function validateAndCoerceRow(
 ): boolean {
   for (const col of table.columns) {
     let val = slots[col.slotIndex] ?? null;
-    if (table.rowidMode === "ipk" && table.pkColumns[0]?.columnId === col.columnId) {
+    const isIpk = table.rowidMode === "ipk" && table.pkColumns[0]?.columnId === col.columnId;
+    if (isIpk) {
       val = coerceIpkValue(val);
+      // SQLite: INTEGER PRIMARY KEY は INSERT 自動採番後に NULL を許さず、
+      // UPDATE / ON CONFLICT DO UPDATE で NULL へ書き換えることも禁止。
+      if (val === null) {
+        if (conflictAction === "IGNORE") return false;
+        throw new ConstraintError(`NOT NULL constraint failed: ${table.name}.${col.name}`);
+      }
     } else {
       val = applyAffinity(val, col.affinity);
     }
@@ -301,20 +305,86 @@ async function evalReturningRow(
   return out;
 }
 
-/** テーブル全行を物理スロットごと実体化する (UPDATE / DELETE 用・Halloween 問題防止)。 */
-async function scanAllTableRows(
-  txn: TxnHandle,
+/**
+ * UPDATE / DELETE の対象行を `LogicalScan -> Filter -> Sort -> Limit` として構築する。
+ * オプティマイザ経由で実行することで、PK/索引点引の最小 ReadSpan だけを記録し、
+ * `collectPlanRows` で全対象行を先に実体化するため Halloween 問題とメモリ上限も同時に担保する。
+ */
+function buildDmlTargetPlan(
   table: TableSchema,
-): Promise<{ dataKey: Uint8Array; slots: SqlValue[] }[]> {
-  const rows: { dataKey: Uint8Array; slots: SqlValue[] }[] = [];
-  for await (const entry of txn.scanKv(DATA_KEYSPACE_SPAN)) {
-    if (!matchesDataHeader(entry.key, table.tableId, 0)) continue;
-    rows.push({
-      dataKey: entry.key,
-      slots: decodeFullTableRow(entry.value, table),
+  alias: string,
+  where?: BoundExpr,
+  orderBy?: readonly OrderByItem[],
+  limit?: BoundExpr,
+  offset?: BoundExpr,
+): LogicalPlan {
+  const columns: ScanColumnSpec[] = [];
+  const schema: OutputColumn[] = [];
+  for (const ps of table.physicalSlots) {
+    const col = table.columns.find((c) => c.slotIndex === ps.slotIndex);
+    const isHiddenRowid = table.rowidMode === "hidden_rowid" && ps.slotIndex === 0;
+    const isIpk =
+      table.rowidMode === "ipk" && table.pkColumns[0]?.slotIndex === ps.slotIndex;
+    const name = col?.name ?? (isHiddenRowid ? "rowid" : `__dropped_${ps.slotIndex}`);
+    const affinity = col?.affinity ?? (isHiddenRowid ? "INTEGER" : "BLOB");
+    const collation = col?.collation ?? "BINARY";
+    columns.push({
+      slotIndex: ps.slotIndex,
+      columnId: ps.columnId,
+      name,
+      affinity,
+      collation,
+      isRowid: isHiddenRowid || isIpk,
+    });
+    schema.push({
+      name,
+      tableName: alias,
+      affinity,
+      collation,
+      hasCollation: true,
     });
   }
-  return rows;
+
+  let plan: LogicalPlan = {
+    kind: "scan",
+    tableId: table.tableId,
+    tableName: table.name,
+    alias,
+    table,
+    columns,
+    predicates: [],
+    schema,
+  };
+  if (where) {
+    plan = { kind: "filter", input: plan, predicate: where, schema };
+  }
+  if (orderBy && orderBy.length > 0) {
+    plan = { kind: "sort", input: plan, orderBy, schema };
+  }
+  if (limit) {
+    plan = { kind: "limit", input: plan, limit, offset, schema };
+  }
+  return plan;
+}
+
+function makeReturnedCollector(maxBytes: number): {
+  rows: SqlValue[][];
+  push: (row: SqlValue[]) => void;
+} {
+  const rows: SqlValue[][] = [];
+  let bytes = 0;
+  return {
+    rows,
+    push(row: SqlValue[]): void {
+      bytes += estimateRowBytes(row);
+      if (bytes > maxBytes) {
+        throw new ResourceLimitError(
+          `DML RETURNING buffer exceeded memory limit (${bytes} > ${maxBytes} bytes)`,
+        );
+      }
+      rows.push(row);
+    },
+  };
 }
 
 // ---- INSERT 実行 ----
@@ -326,7 +396,15 @@ export async function executeInsert(
   optOptions?: OptimizeOptions,
   nowMs?: number,
 ): Promise<DmlResult> {
-  const rt: ExecRuntime = { txn, params, nowMs, optOptions };
+  const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
+  const rt: ExecRuntime = {
+    txn,
+    params,
+    nowMs,
+    optOptions,
+    maxMemoryBytes: maxBytes,
+    uncorrelatedCache: new Map(),
+  };
   const ctx = buildEvalContext(rt);
   const table = stmt.table;
 
@@ -335,12 +413,17 @@ export async function executeInsert(
   if (stmt.defaultValues) {
     sourceRows = [[]];
   } else {
-    const phys = optimizeAndPlan(stmt.source!, { ...optOptions, params, nowMs });
+    const phys = optimizeAndPlan(stmt.source!, {
+      ...optOptions,
+      params,
+      nowMs,
+      maxMemoryBytes: maxBytes,
+    });
     sourceRows = await collectPlanRows(phys, rt);
   }
 
   const sp = txn.createSavepoint();
-  const returnedRows: SqlValue[][] = [];
+  const returned = makeReturnedCollector(maxBytes);
   let changes = 0;
 
   try {
@@ -368,7 +451,7 @@ export async function executeInsert(
         }
       }
 
-      // 型親和性 + NOT NULL 検証
+      // 型親和性 + IPK 非 NULL + NOT NULL 検証
       if (!validateAndCoerceRow(table, slots, stmt.conflictAction)) {
         continue; // OR IGNORE
       }
@@ -418,7 +501,7 @@ export async function executeInsert(
             ]);
             changes++;
             if (stmt.returning) {
-              returnedRows.push(await evalReturningRow(stmt.returning, updatedSlots, ctx));
+              returned.push(await evalReturningRow(stmt.returning, updatedSlots, ctx));
             }
           }
         }
@@ -440,7 +523,7 @@ export async function executeInsert(
       txn.stageWrites(buildInsertOpsForRow(table, slots));
       changes++;
       if (stmt.returning) {
-        returnedRows.push(await evalReturningRow(stmt.returning, slots, ctx));
+        returned.push(await evalReturningRow(stmt.returning, slots, ctx));
       }
     }
   } catch (err) {
@@ -451,7 +534,7 @@ export async function executeInsert(
   return {
     changes,
     columns: stmt.returning ? stmt.returning.schema.map((c) => c.name) : [],
-    rows: returnedRows,
+    rows: returned.rows,
   };
 }
 
@@ -483,91 +566,56 @@ export async function executeUpdate(
   optOptions?: OptimizeOptions,
   nowMs?: number,
 ): Promise<DmlResult> {
-  const rt: ExecRuntime = { txn, params, nowMs, optOptions };
+  const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
+  const rt: ExecRuntime = {
+    txn,
+    params,
+    nowMs,
+    optOptions,
+    maxMemoryBytes: maxBytes,
+    uncorrelatedCache: new Map(),
+  };
   const ctx = buildEvalContext(rt);
   const table = stmt.table;
 
-  // 1. 対象行をスナップショット読取・フィルタ・ソート・LIMIT
-  const allRows = await scanAllTableRows(txn, table);
-  let matched: { dataKey: Uint8Array; slots: SqlValue[] }[] = [];
-  for (const r of allRows) {
-    if (stmt.where) {
-      const ok = exprContainsSubquery(stmt.where)
-        ? await evalExprAsync(stmt.where, r.slots, ctx)
-        : evalExprSync(stmt.where, r.slots, ctx);
-      if (toSqliteBool(ok) !== true) continue;
-    }
-    matched.push(r);
-  }
-
-  if (stmt.orderBy && stmt.orderBy.length > 0) {
-    const keyed = await Promise.all(
-      matched.map(async (r, seq) => {
-        const keys: SqlValue[] = new Array(stmt.orderBy!.length);
-        for (let k = 0; k < stmt.orderBy!.length; k++) {
-          const e = stmt.orderBy![k]!.expr;
-          keys[k] = exprContainsSubquery(e)
-            ? await evalExprAsync(e, r.slots, ctx)
-            : evalExprSync(e, r.slots, ctx);
-        }
-        return { r, keys, seq };
-      }),
-    );
-    keyed.sort((a, b) => {
-      const cmp = compareOrderByKeys(a.keys, b.keys, stmt.orderBy!);
-      return cmp !== 0 ? cmp : a.seq - b.seq;
-    });
-    matched = keyed.map((k) => k.r);
-  }
-
-  if (stmt.limit) {
-    const lv = exprContainsSubquery(stmt.limit)
-      ? await evalExprAsync(stmt.limit, [], ctx)
-      : evalExprSync(stmt.limit, [], ctx);
-    const limNum = lv === null ? -1 : Number(castToInt64(lv));
-    let offNum = 0;
-    if (stmt.offset) {
-      const ov = exprContainsSubquery(stmt.offset)
-        ? await evalExprAsync(stmt.offset, [], ctx)
-        : evalExprSync(stmt.offset, [], ctx);
-      offNum = ov === null ? 0 : Math.max(0, Number(castToInt64(ov)));
-    }
-    if (limNum === 0) matched = [];
-    else if (limNum > 0) matched = matched.slice(offNum, offNum + limNum);
-    else if (offNum > 0) matched = matched.slice(offNum);
-  }
+  // 1. オプティマイザ経由で対象行を実体化 (最小 ReadSpan + Halloween 問題防止 + メモリ上限)
+  const targetLogical = buildDmlTargetPlan(
+    table,
+    stmt.alias,
+    stmt.where,
+    stmt.orderBy,
+    stmt.limit,
+    stmt.offset,
+  );
+  const targetPhys = optimizeAndPlan(targetLogical, {
+    ...optOptions,
+    params,
+    nowMs,
+    maxMemoryBytes: maxBytes,
+  });
+  const matchedRows = await collectPlanRows(targetPhys, rt);
 
   // 2. 文単位 Savepoint の下で更新を適用
   const sp = txn.createSavepoint();
-  const returnedRows: SqlValue[][] = [];
+  const returned = makeReturnedCollector(maxBytes);
   let changes = 0;
 
   try {
-    for (const target of matched) {
-      // OR REPLACE 等で既に削除済みになっていないか確認
-      const stillThere = await txn.getPoint(target.dataKey);
+    for (const targetSlots of matchedRows) {
+      const dataKey = encodeRowDataKey(table, targetSlots);
+      // OR REPLACE 等で既に削除済みになっていないか確認し、最新の物理スロットを取得
+      const stillThere = await txn.getPoint(dataKey);
       if (stillThere === null) continue;
       const oldSlots = decodeFullTableRow(stillThere, table);
       const newSlots = [...oldSlots];
 
       await applyAssignmentsInPlace(stmt.assignments, oldSlots, newSlots, ctx);
 
-      // IPK を NULL に更新しようとした場合、SQLite は NOT NULL 扱い (datatype mismatch / constraint)
-      if (table.rowidMode === "ipk") {
-        const pkSlot = table.pkColumns[0]!.slotIndex;
-        if (newSlots[pkSlot] === null) {
-          if (stmt.conflictAction === "IGNORE") continue;
-          throw new ConstraintError(
-            `NOT NULL constraint failed: ${table.name}.${table.columns.find((c) => c.slotIndex === pkSlot)?.name ?? "rowid"}`,
-          );
-        }
-      }
-
       if (!validateAndCoerceRow(table, newSlots, stmt.conflictAction)) {
         continue;
       }
 
-      const hits = await detectConflicts(txn, table, newSlots, target.dataKey);
+      const hits = await detectConflicts(txn, table, newSlots, dataKey);
       if (hits.length > 0) {
         if (stmt.conflictAction === "IGNORE") continue;
         if (stmt.conflictAction === "REPLACE") {
@@ -585,7 +633,7 @@ export async function executeUpdate(
       ]);
       changes++;
       if (stmt.returning) {
-        returnedRows.push(await evalReturningRow(stmt.returning, newSlots, ctx));
+        returned.push(await evalReturningRow(stmt.returning, newSlots, ctx));
       }
     }
   } catch (err) {
@@ -596,7 +644,7 @@ export async function executeUpdate(
   return {
     changes,
     columns: stmt.returning ? stmt.returning.schema.map((c) => c.name) : [],
-    rows: returnedRows,
+    rows: returned.rows,
   };
 }
 
@@ -609,69 +657,45 @@ export async function executeDelete(
   optOptions?: OptimizeOptions,
   nowMs?: number,
 ): Promise<DmlResult> {
-  const rt: ExecRuntime = { txn, params, nowMs, optOptions };
+  const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
+  const rt: ExecRuntime = {
+    txn,
+    params,
+    nowMs,
+    optOptions,
+    maxMemoryBytes: maxBytes,
+    uncorrelatedCache: new Map(),
+  };
   const ctx = buildEvalContext(rt);
   const table = stmt.table;
 
-  const allRows = await scanAllTableRows(txn, table);
-  let matched: { dataKey: Uint8Array; slots: SqlValue[] }[] = [];
-  for (const r of allRows) {
-    if (stmt.where) {
-      const ok = exprContainsSubquery(stmt.where)
-        ? await evalExprAsync(stmt.where, r.slots, ctx)
-        : evalExprSync(stmt.where, r.slots, ctx);
-      if (toSqliteBool(ok) !== true) continue;
-    }
-    matched.push(r);
-  }
-
-  if (stmt.orderBy && stmt.orderBy.length > 0) {
-    const keyed = await Promise.all(
-      matched.map(async (r, seq) => {
-        const keys: SqlValue[] = new Array(stmt.orderBy!.length);
-        for (let k = 0; k < stmt.orderBy!.length; k++) {
-          const e = stmt.orderBy![k]!.expr;
-          keys[k] = exprContainsSubquery(e)
-            ? await evalExprAsync(e, r.slots, ctx)
-            : evalExprSync(e, r.slots, ctx);
-        }
-        return { r, keys, seq };
-      }),
-    );
-    keyed.sort((a, b) => {
-      const cmp = compareOrderByKeys(a.keys, b.keys, stmt.orderBy!);
-      return cmp !== 0 ? cmp : a.seq - b.seq;
-    });
-    matched = keyed.map((k) => k.r);
-  }
-
-  if (stmt.limit) {
-    const lv = exprContainsSubquery(stmt.limit)
-      ? await evalExprAsync(stmt.limit, [], ctx)
-      : evalExprSync(stmt.limit, [], ctx);
-    const limNum = lv === null ? -1 : Number(castToInt64(lv));
-    let offNum = 0;
-    if (stmt.offset) {
-      const ov = exprContainsSubquery(stmt.offset)
-        ? await evalExprAsync(stmt.offset, [], ctx)
-        : evalExprSync(stmt.offset, [], ctx);
-      offNum = ov === null ? 0 : Math.max(0, Number(castToInt64(ov)));
-    }
-    if (limNum === 0) matched = [];
-    else if (limNum > 0) matched = matched.slice(offNum, offNum + limNum);
-    else if (offNum > 0) matched = matched.slice(offNum);
-  }
+  // 1. オプティマイザ経由で対象行を実体化 (最小 ReadSpan + Halloween 問題防止 + メモリ上限)
+  const targetLogical = buildDmlTargetPlan(
+    table,
+    stmt.alias,
+    stmt.where,
+    stmt.orderBy,
+    stmt.limit,
+    stmt.offset,
+  );
+  const targetPhys = optimizeAndPlan(targetLogical, {
+    ...optOptions,
+    params,
+    nowMs,
+    maxMemoryBytes: maxBytes,
+  });
+  const matchedRows = await collectPlanRows(targetPhys, rt);
 
   const sp = txn.createSavepoint();
-  const returnedRows: SqlValue[][] = [];
+  const returned = makeReturnedCollector(maxBytes);
   let changes = 0;
 
   try {
-    for (const target of matched) {
-      txn.stageWrites(buildDeleteOpsForRow(table, target.slots));
+    for (const targetSlots of matchedRows) {
+      txn.stageWrites(buildDeleteOpsForRow(table, targetSlots));
       changes++;
       if (stmt.returning) {
-        returnedRows.push(await evalReturningRow(stmt.returning, target.slots, ctx));
+        returned.push(await evalReturningRow(stmt.returning, targetSlots, ctx));
       }
     }
   } catch (err) {
@@ -682,6 +706,6 @@ export async function executeDelete(
   return {
     changes,
     columns: stmt.returning ? stmt.returning.schema.map((c) => c.name) : [],
-    rows: returnedRows,
+    rows: returned.rows,
   };
 }

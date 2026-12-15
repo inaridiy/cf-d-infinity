@@ -26,6 +26,7 @@ import {
 import type { IndexColumnSpec, IndexSchema, KeySpan, TableSchema } from "../contracts/phase1";
 import {
   applyAffinity,
+  compareValues,
   sqlInt,
   type Affinity,
   type Collation,
@@ -39,8 +40,11 @@ import {
   exprContainsSubquery,
   exprHasOuterRef,
   isDecomposableAgg,
+  mapChildExprs,
+  mapExpr,
   remapExprCols,
   resolveComparisonCollation,
+  someExpr,
   toSqliteBool,
   type BoundAggCall,
   type BoundExpr,
@@ -61,6 +65,8 @@ export interface OptimizeOptions {
   readonly nowMs?: number;
   /** true のとき全最適化 (索引・Coprocessor・押し下げ・HashJoin・TopN) を無効化する。 */
   readonly disableOptimizations?: boolean;
+  /** ブロッキング演算子・Coprocessor 状態のメモリ上限 (バイト)。 */
+  readonly maxMemoryBytes?: number;
 }
 
 const DATA_KEYSPACE_SPAN: KeySpan = {
@@ -93,272 +99,89 @@ function combineConjuncts(exprs: readonly BoundExpr[]): BoundExpr | undefined {
 }
 
 function isPureConstantExpr(expr: BoundExpr, foldParams: boolean): boolean {
-  switch (expr.kind) {
-    case "literal":
+  return !someExpr(expr, (e) => {
+    if (e.kind === "param") return !foldParams;
+    if (
+      e.kind === "col" ||
+      e.kind === "scalar_subquery" ||
+      e.kind === "exists_subquery" ||
+      e.kind === "in_subquery"
+    ) {
       return true;
-    case "param":
-      return foldParams;
-    case "col":
-    case "scalar_subquery":
-    case "exists_subquery":
-    case "in_subquery":
-      return false;
-    case "unary":
-    case "collate":
-    case "is_null":
-    case "cast":
-      return isPureConstantExpr(expr.expr, foldParams);
-    case "binary":
-      return isPureConstantExpr(expr.left, foldParams) && isPureConstantExpr(expr.right, foldParams);
-    case "like":
-      return (
-        isPureConstantExpr(expr.expr, foldParams) &&
-        isPureConstantExpr(expr.pattern, foldParams) &&
-        (expr.escape === undefined || isPureConstantExpr(expr.escape, foldParams))
-      );
-    case "between":
-      return (
-        isPureConstantExpr(expr.expr, foldParams) &&
-        isPureConstantExpr(expr.low, foldParams) &&
-        isPureConstantExpr(expr.high, foldParams)
-      );
-    case "in_list":
-      return (
-        isPureConstantExpr(expr.expr, foldParams) &&
-        expr.list.every((it) => isPureConstantExpr(it, foldParams))
-      );
-    case "case":
-      return (
-        (expr.base === undefined || isPureConstantExpr(expr.base, foldParams)) &&
-        expr.whens.every(
-          (w) => isPureConstantExpr(w.cond, foldParams) && isPureConstantExpr(w.result, foldParams),
-        ) &&
-        (expr.elseExpr === undefined || isPureConstantExpr(expr.elseExpr, foldParams))
-      );
-    case "func":
-      if (NON_DETERMINISTIC_FUNCS.has(expr.name)) return false;
-      return expr.args.every((a) => isPureConstantExpr(a, foldParams));
-  }
+    }
+    if (e.kind === "func") return NON_DETERMINISTIC_FUNCS.has(e.name);
+    return false;
+  });
 }
 
 function exprHasCorrelatedSubquery(expr: BoundExpr): boolean {
-  switch (expr.kind) {
-    case "scalar_subquery":
-    case "exists_subquery":
-      return expr.correlated;
-    case "in_subquery":
-      return expr.correlated || exprHasCorrelatedSubquery(expr.expr);
-    case "literal":
-    case "param":
-    case "col":
-      return false;
-    case "unary":
-    case "collate":
-    case "is_null":
-    case "cast":
-      return exprHasCorrelatedSubquery(expr.expr);
-    case "binary":
-      return exprHasCorrelatedSubquery(expr.left) || exprHasCorrelatedSubquery(expr.right);
-    case "like":
-      return (
-        exprHasCorrelatedSubquery(expr.expr) ||
-        exprHasCorrelatedSubquery(expr.pattern) ||
-        (expr.escape !== undefined && exprHasCorrelatedSubquery(expr.escape))
-      );
-    case "between":
-      return (
-        exprHasCorrelatedSubquery(expr.expr) ||
-        exprHasCorrelatedSubquery(expr.low) ||
-        exprHasCorrelatedSubquery(expr.high)
-      );
-    case "in_list":
-      return exprHasCorrelatedSubquery(expr.expr) || expr.list.some(exprHasCorrelatedSubquery);
-    case "case":
-      return (
-        (expr.base !== undefined && exprHasCorrelatedSubquery(expr.base)) ||
-        expr.whens.some(
-          (w) => exprHasCorrelatedSubquery(w.cond) || exprHasCorrelatedSubquery(w.result),
-        ) ||
-        (expr.elseExpr !== undefined && exprHasCorrelatedSubquery(expr.elseExpr))
-      );
-    case "func":
-      return expr.args.some(exprHasCorrelatedSubquery);
-  }
+  return someExpr(
+    expr,
+    (e) =>
+      (e.kind === "scalar_subquery" ||
+        e.kind === "exists_subquery" ||
+        e.kind === "in_subquery") &&
+      e.correlated,
+  );
 }
 
 function mapExprSubqueries(
   expr: BoundExpr,
   fn: (sub: LogicalPlan) => LogicalPlan,
 ): BoundExpr {
-  switch (expr.kind) {
-    case "scalar_subquery":
-      return { ...expr, query: fn(expr.query) };
-    case "exists_subquery":
-      return { ...expr, query: fn(expr.query) };
-    case "in_subquery":
-      return {
-        ...expr,
-        expr: mapExprSubqueries(expr.expr, fn),
-        query: fn(expr.query),
-      };
-    case "literal":
-    case "param":
-    case "col":
-      return expr;
-    case "unary":
-      return { ...expr, expr: mapExprSubqueries(expr.expr, fn) };
-    case "binary":
-      return {
-        ...expr,
-        left: mapExprSubqueries(expr.left, fn),
-        right: mapExprSubqueries(expr.right, fn),
-      };
-    case "like":
-      return {
-        ...expr,
-        expr: mapExprSubqueries(expr.expr, fn),
-        pattern: mapExprSubqueries(expr.pattern, fn),
-        escape: expr.escape ? mapExprSubqueries(expr.escape, fn) : undefined,
-      };
-    case "collate":
-      return { ...expr, expr: mapExprSubqueries(expr.expr, fn) };
-    case "is_null":
-      return { ...expr, expr: mapExprSubqueries(expr.expr, fn) };
-    case "between":
-      return {
-        ...expr,
-        expr: mapExprSubqueries(expr.expr, fn),
-        low: mapExprSubqueries(expr.low, fn),
-        high: mapExprSubqueries(expr.high, fn),
-      };
-    case "in_list":
-      return {
-        ...expr,
-        expr: mapExprSubqueries(expr.expr, fn),
-        list: expr.list.map((e) => mapExprSubqueries(e, fn)),
-      };
-    case "case":
-      return {
-        ...expr,
-        base: expr.base ? mapExprSubqueries(expr.base, fn) : undefined,
-        whens: expr.whens.map((w) => ({
-          cond: mapExprSubqueries(w.cond, fn),
-          result: mapExprSubqueries(w.result, fn),
-        })),
-        elseExpr: expr.elseExpr ? mapExprSubqueries(expr.elseExpr, fn) : undefined,
-      };
-    case "cast":
-      return { ...expr, expr: mapExprSubqueries(expr.expr, fn) };
-    case "func":
-      return { ...expr, args: expr.args.map((a) => mapExprSubqueries(a, fn)) };
-  }
+  return mapExpr(expr, (e) => {
+    if (e.kind === "scalar_subquery" || e.kind === "exists_subquery" || e.kind === "in_subquery") {
+      return { ...e, query: fn(e.query) };
+    }
+    return e;
+  });
 }
 
 // ---- Pass 1: 定数畳み込み & 簡約 ----
 
-function foldExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: boolean): BoundExpr {
-  // 先に子式を畳み込む
-  let cur: BoundExpr = expr;
-  switch (expr.kind) {
-    case "literal":
-      return expr;
-    case "param":
-      return foldParams ? { kind: "literal", value: evalCtx.params[expr.index] ?? null } : expr;
-    case "col":
-      return expr;
-    case "unary":
-      cur = { ...expr, expr: foldExpr(expr.expr, evalCtx, foldParams) };
-      break;
-    case "binary": {
-      const left = foldExpr(expr.left, evalCtx, foldParams);
-      const right = foldExpr(expr.right, evalCtx, foldParams);
-      if (expr.op === "AND") {
-        if (left.kind === "literal") {
-          const lb = toSqliteBool(left.value);
-          if (lb === false) return { kind: "literal", value: sqlInt(0n) };
-          if (lb === true && right.kind === "literal") {
-            const rb = toSqliteBool(right.value);
-            return { kind: "literal", value: rb === null ? null : sqlInt(rb ? 1n : 0n) };
-          }
-        }
-        if (right.kind === "literal") {
-          const rb = toSqliteBool(right.value);
-          if (rb === false) return { kind: "literal", value: sqlInt(0n) };
-        }
-      } else if (expr.op === "OR") {
-        if (left.kind === "literal") {
-          const lb = toSqliteBool(left.value);
-          if (lb === true) return { kind: "literal", value: sqlInt(1n) };
-        }
-        if (right.kind === "literal") {
-          const rb = toSqliteBool(right.value);
-          if (rb === true) return { kind: "literal", value: sqlInt(1n) };
-        }
-      }
-      cur = { ...expr, left, right };
-      break;
-    }
-    case "like":
-      cur = {
-        ...expr,
-        expr: foldExpr(expr.expr, evalCtx, foldParams),
-        pattern: foldExpr(expr.pattern, evalCtx, foldParams),
-        escape: expr.escape ? foldExpr(expr.escape, evalCtx, foldParams) : undefined,
-      };
-      break;
-    case "collate":
-      cur = { ...expr, expr: foldExpr(expr.expr, evalCtx, foldParams) };
-      break;
-    case "is_null":
-      cur = { ...expr, expr: foldExpr(expr.expr, evalCtx, foldParams) };
-      break;
-    case "between":
-      cur = {
-        ...expr,
-        expr: foldExpr(expr.expr, evalCtx, foldParams),
-        low: foldExpr(expr.low, evalCtx, foldParams),
-        high: foldExpr(expr.high, evalCtx, foldParams),
-      };
-      break;
-    case "in_list":
-      cur = {
-        ...expr,
-        expr: foldExpr(expr.expr, evalCtx, foldParams),
-        list: expr.list.map((it) => foldExpr(it, evalCtx, foldParams)),
-      };
-      break;
-    case "case":
-      cur = {
-        ...expr,
-        base: expr.base ? foldExpr(expr.base, evalCtx, foldParams) : undefined,
-        whens: expr.whens.map((w) => ({
-          cond: foldExpr(w.cond, evalCtx, foldParams),
-          result: foldExpr(w.result, evalCtx, foldParams),
-        })),
-        elseExpr: expr.elseExpr ? foldExpr(expr.elseExpr, evalCtx, foldParams) : undefined,
-      };
-      break;
-    case "cast":
-      cur = { ...expr, expr: foldExpr(expr.expr, evalCtx, foldParams) };
-      break;
-    case "func":
-      cur = { ...expr, args: expr.args.map((a) => foldExpr(a, evalCtx, foldParams)) };
-      break;
-    case "scalar_subquery":
-      return { ...expr, query: passConstantFold(expr.query, evalCtx, foldParams) };
-    case "exists_subquery":
-      return { ...expr, query: passConstantFold(expr.query, evalCtx, foldParams) };
-    case "in_subquery":
-      return {
-        ...expr,
-        expr: foldExpr(expr.expr, evalCtx, foldParams),
-        query: passConstantFold(expr.query, evalCtx, foldParams),
-      };
+function foldConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: boolean): BoundExpr {
+  if (expr.kind === "literal" || expr.kind === "col") return expr;
+  if (expr.kind === "param") {
+    return foldParams ? { kind: "literal", value: evalCtx.params[expr.index] ?? null } : expr;
+  }
+  if (expr.kind === "scalar_subquery" || expr.kind === "exists_subquery") {
+    return { ...expr, query: passConstantFold(expr.query, evalCtx, foldParams) };
+  }
+  if (expr.kind === "in_subquery") {
+    return {
+      ...expr,
+      expr: foldConstantExpr(expr.expr, evalCtx, foldParams),
+      query: passConstantFold(expr.query, evalCtx, foldParams),
+    };
   }
 
-  // CAST / COLLATE は親和性・照合順序メタデータを保持するため、定数化しても比較元親和性を壊さない
-  // 単独リテラル化のみ安全 (CAST('1' AS TEXT) = 1 で CAST の TEXT 親和性が効くため、
-  // cast / collate 自体は外側が親和性・照合順序を参照し得るので畳み込まない)。
+  let cur = mapChildExprs(expr, (child) => foldConstantExpr(child, evalCtx, foldParams));
+
+  if (cur.kind === "binary") {
+    const { left, right } = cur;
+    if (cur.op === "AND") {
+      if (left.kind === "literal") {
+        const lb = toSqliteBool(left.value);
+        if (lb === false) return { kind: "literal", value: sqlInt(0n) };
+        if (lb === true && right.kind === "literal") {
+          const rb = toSqliteBool(right.value);
+          return { kind: "literal", value: rb === null ? null : sqlInt(rb ? 1n : 0n) };
+        }
+      }
+      if (right.kind === "literal" && toSqliteBool(right.value) === false) {
+        return { kind: "literal", value: sqlInt(0n) };
+      }
+    } else if (cur.op === "OR") {
+      if (left.kind === "literal" && toSqliteBool(left.value) === true) {
+        return { kind: "literal", value: sqlInt(1n) };
+      }
+      if (right.kind === "literal" && toSqliteBool(right.value) === true) {
+        return { kind: "literal", value: sqlInt(1n) };
+      }
+    }
+  }
+
+  // CAST / COLLATE は親和性・照合順序メタデータを保持するため単独リテラル化しない。
   if (cur.kind === "cast" || cur.kind === "collate") {
     return cur;
   }
@@ -368,7 +191,6 @@ function foldExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: boolean): B
       const val = evalExprSync(cur, [], evalCtx);
       return { kind: "literal", value: val };
     } catch {
-      // 実行時エラー (例: abs(INT64_MIN)) は未到達分岐の可能性があるため畳み込まない
       return cur;
     }
   }
@@ -380,7 +202,7 @@ export function passConstantFold(
   evalCtx: EvalContext,
   foldParams: boolean,
 ): LogicalPlan {
-  const f = (e: BoundExpr) => foldExpr(e, evalCtx, foldParams);
+  const f = (e: BoundExpr) => foldConstantExpr(e, evalCtx, foldParams);
 
   switch (plan.kind) {
     case "empty":
@@ -974,23 +796,42 @@ interface ColConstraint {
   impossible?: boolean;
 }
 
-/** 述語リストから単一スキャン出力列ごとの等値/範囲/IN/IS NULL 制約を抽出する。 */
+/** `(scanColIdx, collation)` ペアの正規マップキー (多照合複合索引での上書き衝突を防止)。 */
+function constraintKey(colIdx: number, collation: Collation): string {
+  return `${colIdx}:${collation}`;
+}
+
+/** 述語リストから `(scanColIdx, collation)` ペアごとの等値/範囲/IN/IS NULL 制約を抽出する。 */
 function extractColumnConstraints(
   predicates: readonly BoundExpr[],
   scanCols: readonly ScanColumnSpec[],
-  targetCollationByColIdx: ReadonlyMap<number, Collation>,
-): Map<number, ColConstraint> {
-  const byCol = new Map<number, ColConstraint>();
-  const get = (idx: number): ColConstraint => {
-    let c = byCol.get(idx);
+  targetKeySpecs: readonly IndexColumnSpec[],
+  slotToScanIdx: ReadonlyMap<number, number>,
+): Map<string, ColConstraint> {
+  // 対象索引が参照する (scanColIdx -> collations[]) を構築 (同一列が複数照合で現れても保持!)
+  const targetCollationsByCol = new Map<number, Set<Collation>>();
+  for (const spec of targetKeySpecs) {
+    const si = slotToScanIdx.get(spec.slotIndex);
+    if (si === undefined) continue;
+    let set = targetCollationsByCol.get(si);
+    if (!set) {
+      set = new Set<Collation>();
+      targetCollationsByCol.set(si, set);
+    }
+    set.add(spec.collation);
+  }
+
+  const byKey = new Map<string, ColConstraint>();
+  const get = (idx: number, coll: Collation): ColConstraint => {
+    const k = constraintKey(idx, coll);
+    let c = byKey.get(k);
     if (!c) {
       c = { lowers: [], uppers: [] };
-      byCol.set(idx, c);
+      byKey.set(k, c);
     }
     return c;
   };
 
-  /** 列親和性を適用した比較リテラル値を返す。 */
   const coerceLiteralForCol = (col: ScanColumnSpec, val: SqlValue): SqlValue => {
     if (val === null) return null;
     if (col.affinity === "INTEGER" || col.affinity === "REAL" || col.affinity === "NUMERIC") {
@@ -1023,27 +864,41 @@ function extractColumnConstraints(
     litVal: SqlValue,
     cmpCollation: Collation,
   ) => {
-    const expectedColl = targetCollationByColIdx.get(colIdx);
-    if (expectedColl === undefined || cmpCollation !== expectedColl) return;
+    const allowedColls = targetCollationsByCol.get(colIdx);
+    if (!allowedColls) return;
+
+    if (op === "IS" && litVal === null) {
+      // IS NULL は照合順序に依存しないため、対象列のすべての照合スロットへ登録する。
+      for (const coll of allowedColls) {
+        get(colIdx, coll).isNull = true;
+      }
+      return;
+    }
+
+    if (!allowedColls.has(cmpCollation)) return;
     const col = scanCols[colIdx]!;
-    const c = get(colIdx);
+    const c = get(colIdx, cmpCollation);
 
     if (op === "IS") {
-      if (litVal === null) {
-        c.isNull = true;
+      const coerced = coerceLiteralForCol(col, litVal);
+      if (c.eq !== undefined && compareValues(c.eq, coerced, cmpCollation) !== 0) {
+        c.impossible = true;
       } else {
-        c.eq = coerceLiteralForCol(col, litVal);
+        c.eq = coerced;
       }
       return;
     }
     if (litVal === null) {
-      // col = NULL / col < NULL は常に偽
       c.impossible = true;
       return;
     }
     const coerced = coerceLiteralForCol(col, litVal);
     if (op === "=") {
-      c.eq = coerced;
+      if (c.eq !== undefined && compareValues(c.eq, coerced, cmpCollation) !== 0) {
+        c.impossible = true;
+      } else {
+        c.eq = coerced;
+      }
     } else if (op === ">" || op === ">=") {
       c.lowers.push({ value: coerced, inclusive: op === ">=" });
     } else if (op === "<" || op === "<=") {
@@ -1052,15 +907,28 @@ function extractColumnConstraints(
   };
 
   for (const pred of predicates) {
-    if (pred.kind === "is_null" && !pred.negated && pred.expr.kind === "col" && (pred.expr.outerDepth ?? 0) === 0) {
+    if (
+      pred.kind === "is_null" &&
+      !pred.negated &&
+      pred.expr.kind === "col" &&
+      (pred.expr.outerDepth ?? 0) === 0
+    ) {
       const colIdx = pred.expr.index;
-      if (targetCollationByColIdx.has(colIdx)) {
-        get(colIdx).isNull = true;
+      const allowedColls = targetCollationsByCol.get(colIdx);
+      if (allowedColls) {
+        for (const coll of allowedColls) {
+          get(colIdx, coll).isNull = true;
+        }
       }
       continue;
     }
 
-    if (pred.kind === "between" && !pred.negated && pred.expr.kind === "col" && (pred.expr.outerDepth ?? 0) === 0) {
+    if (
+      pred.kind === "between" &&
+      !pred.negated &&
+      pred.expr.kind === "col" &&
+      (pred.expr.outerDepth ?? 0) === 0
+    ) {
       const colIdx = pred.expr.index;
       if (pred.low.kind === "literal" && pred.high.kind === "literal") {
         const collL = resolveComparisonCollation(pred.expr, pred.low);
@@ -1071,10 +939,16 @@ function extractColumnConstraints(
       continue;
     }
 
-    if (pred.kind === "in_list" && !pred.negated && pred.expr.kind === "col" && (pred.expr.outerDepth ?? 0) === 0) {
+    if (
+      pred.kind === "in_list" &&
+      !pred.negated &&
+      pred.expr.kind === "col" &&
+      (pred.expr.outerDepth ?? 0) === 0
+    ) {
       const colIdx = pred.expr.index;
-      const expectedColl = targetCollationByColIdx.get(colIdx);
-      if (expectedColl !== undefined && exprCollation(pred.expr) === expectedColl) {
+      const allowedColls = targetCollationsByCol.get(colIdx);
+      const cmpColl = exprCollation(pred.expr);
+      if (allowedColls && allowedColls.has(cmpColl)) {
         const col = scanCols[colIdx]!;
         if (pred.list.every((it) => it.kind === "literal")) {
           const vals: SqlValue[] = [];
@@ -1082,8 +956,8 @@ function extractColumnConstraints(
             const v = (it as Extract<BoundExpr, { kind: "literal" }>).value;
             if (v !== null) vals.push(coerceLiteralForCol(col, v));
           }
-          if (vals.length === 0) get(colIdx).impossible = true;
-          else get(colIdx).inValues = vals;
+          if (vals.length === 0) get(colIdx, cmpColl).impossible = true;
+          else get(colIdx, cmpColl).inValues = vals;
         }
       }
       continue;
@@ -1093,16 +967,29 @@ function extractColumnConstraints(
       const op = pred.op;
       if (op === "=" || op === "<" || op === "<=" || op === ">" || op === ">=" || op === "IS") {
         const coll = resolveComparisonCollation(pred.left, pred.right);
-        if (pred.left.kind === "col" && (pred.left.outerDepth ?? 0) === 0 && pred.right.kind === "literal") {
+        if (
+          pred.left.kind === "col" &&
+          (pred.left.outerDepth ?? 0) === 0 &&
+          pred.right.kind === "literal"
+        ) {
           applyBound(pred.left.index, op, pred.right.value, coll);
-        } else if (pred.right.kind === "col" && (pred.right.outerDepth ?? 0) === 0 && pred.left.kind === "literal") {
-          applyBound(pred.right.index, flipOp(op) as "=" | "<" | "<=" | ">" | ">=" | "IS", pred.left.value, coll);
+        } else if (
+          pred.right.kind === "col" &&
+          (pred.right.outerDepth ?? 0) === 0 &&
+          pred.left.kind === "literal"
+        ) {
+          applyBound(
+            pred.right.index,
+            flipOp(op) as "=" | "<" | "<=" | ">" | ">=" | "IS",
+            pred.left.value,
+            coll,
+          );
         }
       }
     }
   }
 
-  return byCol;
+  return byKey;
 }
 
 function maxBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
@@ -1190,7 +1077,7 @@ function buildSpansForKeySpecs(
   basePrefix: Uint8Array,
   keySpecs: readonly IndexColumnSpec[],
   slotToScanIdx: ReadonlyMap<number, number>,
-  constraints: ReadonlyMap<number, ColConstraint>,
+  constraints: ReadonlyMap<string, ColConstraint>,
 ): { spans: KeySpan[]; matchedCols: number; isPoint: boolean; impossible: boolean } {
   const defaultUpper = prefixEnd(basePrefix);
   if (!defaultUpper) return { spans: [], matchedCols: 0, isPoint: false, impossible: true };
@@ -1203,7 +1090,7 @@ function buildSpansForKeySpecs(
     const spec = keySpecs[i]!;
     const scanIdx = slotToScanIdx.get(spec.slotIndex);
     if (scanIdx === undefined) break;
-    const c = constraints.get(scanIdx);
+    const c = constraints.get(constraintKey(scanIdx, spec.collation));
     if (!c) break;
     if (c.impossible) return { spans: [], matchedCols: i + 1, isPoint: false, impossible: true };
 
@@ -1351,15 +1238,18 @@ function selectAccessPathForScan(
 
   // 1. 主キー (`d/`) アクセス候補 (pk[0] の等値または IN が揃うときのみ exact slot16 を特定可能)
   if (table.pkColumns.length > 0 && scan.predicates.length > 0) {
-    const pkCollationMap = new Map<number, Collation>();
-    for (const pkc of table.pkColumns) {
-      const si = slotToScanIdx.get(pkc.slotIndex);
-      if (si !== undefined) pkCollationMap.set(si, pkc.collation);
-    }
-    const pkConstraints = extractColumnConstraints(scan.predicates, scan.columns, pkCollationMap);
+    const pkConstraints = extractColumnConstraints(
+      scan.predicates,
+      scan.columns,
+      table.pkColumns,
+      slotToScanIdx,
+    );
     const pk0 = table.pkColumns[0]!;
     const pk0ScanIdx = slotToScanIdx.get(pk0.slotIndex);
-    const pk0Con = pk0ScanIdx !== undefined ? pkConstraints.get(pk0ScanIdx) : undefined;
+    const pk0Con =
+      pk0ScanIdx !== undefined
+        ? pkConstraints.get(constraintKey(pk0ScanIdx, pk0.collation))
+        : undefined;
 
     if (pk0Con?.impossible) {
       return { kind: "empty", schema: scan.schema };
@@ -1422,19 +1312,20 @@ function selectAccessPathForScan(
   // 2. 二次索引 (`u/` / `g/` / `local d/`) アクセス候補
   for (const index of table.indexes) {
     if (index.state !== "public" || index.keyColumns.length === 0) continue;
-    const idxCollationMap = new Map<number, Collation>();
-    for (const ic of index.keyColumns) {
-      const si = slotToScanIdx.get(ic.slotIndex);
-      if (si !== undefined) idxCollationMap.set(si, ic.collation);
-    }
-    const idxConstraints = extractColumnConstraints(scan.predicates, scan.columns, idxCollationMap);
+    const idxConstraints = extractColumnConstraints(
+      scan.predicates,
+      scan.columns,
+      index.keyColumns,
+      slotToScanIdx,
+    );
     const coveringMap = buildCoveringOutputMap(scan, index);
 
     if (index.kind === "local") {
       // ローカル索引は先頭列 (= pk[0]) の等値/IN が必要
       const c0 = index.keyColumns[0]!;
       const c0Idx = slotToScanIdx.get(c0.slotIndex);
-      const c0Con = c0Idx !== undefined ? idxConstraints.get(c0Idx) : undefined;
+      const c0Con =
+        c0Idx !== undefined ? idxConstraints.get(constraintKey(c0Idx, c0.collation)) : undefined;
       if (c0Con?.impossible) return { kind: "empty", schema: scan.schema };
       const c0Vals: SqlValue[] | null =
         c0Con?.eq !== undefined
@@ -1575,6 +1466,7 @@ function wrapInCoprocessorIfEligible(
           exactHeaderMatched: scan.exactHeaderMatched,
           outputSlots: scan.outputSlots,
           filter: scan.residualFilter,
+          maxMemoryBytes: opts.maxMemoryBytes,
           params: opts.params ?? [],
           nowMs: opts.nowMs,
         }
@@ -1589,6 +1481,7 @@ function wrapInCoprocessorIfEligible(
           indexOutputMap: scan.outputMap,
           reverse: scan.reverse,
           filter: scan.residualFilter,
+          maxMemoryBytes: opts.maxMemoryBytes,
           params: opts.params ?? [],
           nowMs: opts.nowMs,
         };
@@ -1602,70 +1495,14 @@ function wrapInCoprocessorIfEligible(
   };
 }
 
-/** 式内のサブクエリに対しても物理計画を添付する。 */
+/** 式内のサブクエリに対しても物理計画を添付する (単一汎用ビジタ `mapExpr` 経由)。 */
 function attachPhysicalSubqueries(expr: BoundExpr, opts: OptimizeOptions): BoundExpr {
-  switch (expr.kind) {
-    case "scalar_subquery":
-      return { ...expr, physical: optimizeAndPlan(expr.query, opts) };
-    case "exists_subquery":
-      return { ...expr, physical: optimizeAndPlan(expr.query, opts) };
-    case "in_subquery":
-      return {
-        ...expr,
-        expr: attachPhysicalSubqueries(expr.expr, opts),
-        physical: optimizeAndPlan(expr.query, opts),
-      };
-    case "literal":
-    case "param":
-    case "col":
-      return expr;
-    case "unary":
-      return { ...expr, expr: attachPhysicalSubqueries(expr.expr, opts) };
-    case "binary":
-      return {
-        ...expr,
-        left: attachPhysicalSubqueries(expr.left, opts),
-        right: attachPhysicalSubqueries(expr.right, opts),
-      };
-    case "like":
-      return {
-        ...expr,
-        expr: attachPhysicalSubqueries(expr.expr, opts),
-        pattern: attachPhysicalSubqueries(expr.pattern, opts),
-        escape: expr.escape ? attachPhysicalSubqueries(expr.escape, opts) : undefined,
-      };
-    case "collate":
-      return { ...expr, expr: attachPhysicalSubqueries(expr.expr, opts) };
-    case "is_null":
-      return { ...expr, expr: attachPhysicalSubqueries(expr.expr, opts) };
-    case "between":
-      return {
-        ...expr,
-        expr: attachPhysicalSubqueries(expr.expr, opts),
-        low: attachPhysicalSubqueries(expr.low, opts),
-        high: attachPhysicalSubqueries(expr.high, opts),
-      };
-    case "in_list":
-      return {
-        ...expr,
-        expr: attachPhysicalSubqueries(expr.expr, opts),
-        list: expr.list.map((e) => attachPhysicalSubqueries(e, opts)),
-      };
-    case "case":
-      return {
-        ...expr,
-        base: expr.base ? attachPhysicalSubqueries(expr.base, opts) : undefined,
-        whens: expr.whens.map((w) => ({
-          cond: attachPhysicalSubqueries(w.cond, opts),
-          result: attachPhysicalSubqueries(w.result, opts),
-        })),
-        elseExpr: expr.elseExpr ? attachPhysicalSubqueries(expr.elseExpr, opts) : undefined,
-      };
-    case "cast":
-      return { ...expr, expr: attachPhysicalSubqueries(expr.expr, opts) };
-    case "func":
-      return { ...expr, args: expr.args.map((a) => attachPhysicalSubqueries(a, opts)) };
-  }
+  return mapExpr(expr, (e) => {
+    if (e.kind === "scalar_subquery" || e.kind === "exists_subquery" || e.kind === "in_subquery") {
+      return { ...e, physical: optimizeAndPlan(e.query, opts) };
+    }
+    return e;
+  });
 }
 
 function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan {
@@ -1830,13 +1667,14 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
       const bareExprs = plan.bareExprs.map(physExpr);
 
       // 2 段階 Partial/Final 集約の Coprocessor 押し下げ判定
+      // 裸列 (単一 MIN/MAX の勝者行など) も Partial->Final 間で伝播できるため押し下げ可能。
       const canPushPartialAgg =
         !disable &&
         input.kind === "coprocessor_scan" &&
         !input.coprocessorPlan.partialAgg &&
         !input.coprocessorPlan.topN &&
         input.coprocessorPlan.limit === undefined &&
-        bareExprs.length === 0 &&
+        bareExprs.every(canPushExprToCoprocessor) &&
         groupBy.every(canPushExprToCoprocessor) &&
         aggregates.every(
           (a) =>
@@ -1856,14 +1694,11 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
               groupBy,
               groupCollations: plan.groupCollations,
               aggregates,
+              bareExprs,
               hasGroupBy: plan.hasGroupBy,
             },
             outputTypes: columnTypesForSchema(partialSchema),
           },
-          // RYOW フォールバック時は Worker 側で単一段階 (full) 集約を実行させるため、
-          // Partial ではなく入力をそのまま返させる。
-          // そのため PhysicalHashAgg 側は input が coprocessor_scan で実際に Copro 経路を走った場合のみ
-          // final マージ、fallback に切り替わった場合は full 実行する設計にする (後段 operators.ts で統一処理)。
           fallbackPlan: input.fallbackPlan,
           schema: partialSchema,
         };
@@ -1873,7 +1708,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
           groupBy,
           groupCollations: plan.groupCollations,
           aggregates,
-          bareExprs: [],
+          bareExprs,
           hasGroupBy: plan.hasGroupBy,
           mode: "final",
           schema: plan.schema,
@@ -1967,6 +1802,45 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
       }
 
       const input = lowerToPhysical(plan.input, opts);
+      // 単純定数 LIMIT (+ OFFSET) は各 Region Coprocessor にも上限を押し下げ、余分な走査を省く。
+      if (
+        !disable &&
+        input.kind === "coprocessor_scan" &&
+        !input.coprocessorPlan.partialAgg &&
+        !input.coprocessorPlan.topN &&
+        input.coprocessorPlan.limit === undefined &&
+        limitExpr.kind === "literal" &&
+        limitExpr.value !== null &&
+        limitExpr.value.tag === "int" &&
+        limitExpr.value.value >= 0n &&
+        limitExpr.value.value <= 1_000_000n &&
+        (offsetExpr === undefined ||
+          (offsetExpr.kind === "literal" &&
+            offsetExpr.value !== null &&
+            offsetExpr.value.tag === "int" &&
+            offsetExpr.value.value >= 0n &&
+            offsetExpr.value.value <= 1_000_000n))
+      ) {
+        const limitNum = Number(limitExpr.value.value);
+        const offsetNum =
+          offsetExpr && offsetExpr.kind === "literal" && offsetExpr.value?.tag === "int"
+            ? Number(offsetExpr.value.value)
+            : 0;
+        const pushed: PhysicalPlan = {
+          ...input,
+          coprocessorPlan: {
+            ...input.coprocessorPlan,
+            limit: limitNum + offsetNum,
+          },
+        };
+        return {
+          kind: "limit",
+          input: pushed,
+          limit: limitExpr,
+          offset: offsetExpr,
+          schema: plan.schema,
+        };
+      }
       return {
         kind: "limit",
         input,
@@ -1977,7 +1851,12 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
     }
 
     case "distinct":
-      return { kind: "distinct", input: lowerToPhysical(plan.input, opts), schema: plan.schema };
+      return {
+        kind: "distinct",
+        input: lowerToPhysical(plan.input, opts),
+        ...(plan.keyCount !== undefined ? { keyCount: plan.keyCount } : {}),
+        schema: plan.schema,
+      };
 
     case "compound":
       return {

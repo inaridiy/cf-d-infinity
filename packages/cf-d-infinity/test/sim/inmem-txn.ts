@@ -21,6 +21,7 @@ import {
   encodeLocalIndexKey,
   encodeUniqueIndexKey,
   encodeUniqueIndexPrefix,
+  nextKeyAfter,
   prefixEnd,
   slot16Of,
 } from "../../src/codec/key";
@@ -41,15 +42,22 @@ import {
   type SyncKvCursor,
   type SyncMvccReadable,
   type TableSchema,
+  type TxnBehavior,
   type TxnClient,
   type TxnHandle,
   type WriteOp,
 } from "../../src/contracts/phase1";
-import { ConstraintError, SqlError } from "../../src/errors";
+import { ConflictError, ConstraintError, SqlError, StaleSchemaError } from "../../src/errors";
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
 import { asciiFold, type SqlValue } from "../../src/value";
 import { decodeFullTableRow, matchesDataHeader, runV2Coprocessor } from "../../src/exec/coprocessor";
 import type { V2CoprocessorPlan } from "../../src/sql/plan";
+import { SeededRng } from "./virtual-runtime";
+
+/** 単一 Region 境界 (全キー空間 [0x00, 0xff) を 1 リージョンで保持)。 */
+export const SINGLE_REGION_SPANS: readonly KeySpan[] = [
+  { startKey: KEYSPACE_START, endKey: KEYSPACE_END },
+];
 
 /** 4 分割仮想 Region 境界 (`d/` の slot16 を 4 等分し、Region 3 が d/上位 + g/ + u/ を担当)。 */
 export const VIRTUAL_REGION_SPANS: readonly KeySpan[] = [
@@ -58,6 +66,100 @@ export const VIRTUAL_REGION_SPANS: readonly KeySpan[] = [
   { startKey: new Uint8Array([KEY_PREFIX_DATA, 0x80]), endKey: new Uint8Array([KEY_PREFIX_DATA, 0xc0]) },
   { startKey: new Uint8Array([KEY_PREFIX_DATA, 0xc0]), endKey: KEYSPACE_END },
 ];
+
+/** 決定的な乱数シードから N 個 (1..64) の連続・互いに素な仮想 Region 境界列を生成する。 */
+export function buildRandomRegionSpans(seed: number, regionCount: number): KeySpan[] {
+  if (regionCount <= 1) return [...SINGLE_REGION_SPANS];
+  const rng = new SeededRng(seed);
+  const splitKeys: Uint8Array[] = [];
+  const seen = new Set<string>();
+  const needed = regionCount - 1;
+
+  // d/ 空間 (slot16 境界) と g/, u/ 空間にランダム分割点を散らす
+  const pushSplit = (k: Uint8Array) => {
+    const hex = keyToHex(k);
+    if (seen.has(hex)) return;
+    if (compareBytes(k, KEYSPACE_START) <= 0 || compareBytes(k, KEYSPACE_END) >= 0) return;
+    seen.add(hex);
+    splitKeys.push(k);
+  };
+
+  // g/ と u/ の境界を一定確率で含めて二次索引も複数 Region にまたがらせる
+  if (needed >= 3) {
+    pushSplit(new Uint8Array([KEY_PREFIX_GLOBAL_INDEX]));
+    pushSplit(new Uint8Array([KEY_PREFIX_UNIQUE_INDEX]));
+  }
+  while (splitKeys.length < needed) {
+    const pick = rng.int(0, 9);
+    if (pick < 8) {
+      const slot = rng.int(1, 0xfffe);
+      pushSplit(new Uint8Array([KEY_PREFIX_DATA, (slot >>> 8) & 0xff, slot & 0xff]));
+    } else if (pick === 8) {
+      pushSplit(new Uint8Array([KEY_PREFIX_GLOBAL_INDEX, 0, 0, 0, rng.int(1, 8)]));
+    } else {
+      pushSplit(new Uint8Array([KEY_PREFIX_UNIQUE_INDEX, 0, 0, 0, rng.int(1, 8)]));
+    }
+  }
+
+  splitKeys.sort(compareBytes);
+  const spans: KeySpan[] = [];
+  let prev: Uint8Array = KEYSPACE_START;
+  for (const cut of splitKeys) {
+    spans.push({ startKey: prev, endKey: cut });
+    prev = cut;
+  }
+  spans.push({ startKey: prev, endKey: KEYSPACE_END });
+  return spans;
+}
+
+/** 2 つの半開区間 [a.startKey, a.endKey) と [b.startKey, b.endKey) が交差するか判定する。 */
+export function spansOverlap(a: KeySpan, b: KeySpan): boolean {
+  const start = compareBytes(a.startKey, b.startKey) >= 0 ? a.startKey : b.startKey;
+  const end = compareBytes(a.endKey, b.endKey) <= 0 ? a.endKey : b.endKey;
+  return compareBytes(start, end) < 0;
+}
+
+/** 2 つの区間集合が 1 か所でも交差するか判定する。 */
+export function spanSetsOverlap(a: readonly KeySpan[], b: readonly KeySpan[]): boolean {
+  for (const sa of a) {
+    for (const sb of b) {
+      if (spansOverlap(sa, sb)) return true;
+    }
+  }
+  return false;
+}
+
+/** 区間列を startKey 順に整列し、重なり・隣接区間を正規統合する。 */
+export function normalizeKeySpans(spans: readonly KeySpan[]): KeySpan[] {
+  const valid = spans.filter((s) => compareBytes(s.startKey, s.endKey) < 0);
+  if (valid.length <= 1) return valid.map((s) => ({ startKey: new Uint8Array(s.startKey), endKey: new Uint8Array(s.endKey) }));
+  const sorted = [...valid].sort((a, b) => compareBytes(a.startKey, b.startKey));
+  const merged: KeySpan[] = [
+    { startKey: new Uint8Array(sorted[0]!.startKey), endKey: new Uint8Array(sorted[0]!.endKey) },
+  ];
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i]!;
+    const prev = merged[merged.length - 1]!;
+    if (compareBytes(cur.startKey, prev.endKey) <= 0) {
+      if (compareBytes(cur.endKey, prev.endKey) > 0) {
+        merged[merged.length - 1] = { startKey: prev.startKey, endKey: new Uint8Array(cur.endKey) };
+      }
+    } else {
+      merged.push({ startKey: new Uint8Array(cur.startKey), endKey: new Uint8Array(cur.endKey) });
+    }
+  }
+  return merged;
+}
+
+/** キー k が区間集合 spans のいずれかに含まれるか判定する。 */
+export function keyInSpans(key: Uint8Array, spans: readonly KeySpan[]): boolean {
+  for (const sp of spans) {
+    if (compareBytes(key, sp.startKey) >= 0 && compareBytes(key, sp.endKey) < 0) {
+      return true;
+    }
+  }
+  return false;
+}
 
 interface MvccVersion {
   readonly ts: HlcBytes;
@@ -93,6 +195,49 @@ function readMvccAt(versions: readonly MvccVersion[] | undefined, readTs: HlcByt
 class InMemMvccStore implements SyncMvccReadable {
   /** hex(key) -> { key, versions[] (ts 昇順) } */
   private readonly map = new Map<string, { readonly key: Uint8Array; readonly versions: MvccVersion[] }>();
+
+  clone(): InMemMvccStore {
+    const copy = new InMemMvccStore();
+    for (const [hex, rec] of this.map) {
+      copy.map.set(hex, {
+        key: new Uint8Array(rec.key),
+        versions: rec.versions.map((v) => ({
+          ts: new Uint8Array(v.ts),
+          value: v.value ? new Uint8Array(v.value) : null,
+        })),
+      });
+    }
+    return copy;
+  }
+
+  mutateOutsideSpans(spans: readonly KeySpan[], mode: "delete" | "corrupt"): number {
+    let mutated = 0;
+    const toDelete: string[] = [];
+    for (const [hex, rec] of this.map) {
+      if (keyInSpans(rec.key, spans)) continue;
+      mutated++;
+      if (mode === "delete") {
+        toDelete.push(hex);
+      } else {
+        for (let i = 0; i < rec.versions.length; i++) {
+          const v = rec.versions[i]!;
+          if (v.value !== null) {
+            rec.versions[i] = { ts: v.ts, value: new Uint8Array([0xde, 0xad, 0xbe, 0xef]) };
+          }
+        }
+      }
+    }
+    for (const hex of toDelete) this.map.delete(hex);
+    return mutated;
+  }
+
+  countLiveEntries(readTs: HlcBytes): number {
+    let n = 0;
+    for (const rec of this.map.values()) {
+      if (readMvccAt(rec.versions, readTs) !== null) n++;
+    }
+    return n;
+  }
 
   putCommitted(key: Uint8Array, value: Uint8Array | null, commitTs: HlcBytes): void {
     const hex = keyToHex(key);
@@ -139,15 +284,31 @@ class InMemMvccStore implements SyncMvccReadable {
 
 export interface InMemMetrics {
   coprocessorCalls: number;
+  coprocessorPages: number;
   coprocessorRegionsTouched: number;
   kvScans: number;
   pointGets: number;
 }
 
+export interface InMemTxnClientOptions {
+  readonly coprocessorRunner?: CoprocessorRunner<V2CoprocessorPlan>;
+  /** 仮想 Region 分割境界 (昇順・連続・[KEYSPACE_START, KEYSPACE_END) を被覆)。既定は 4 仮想 Region。 */
+  readonly regionSpans?: readonly KeySpan[];
+  /** Coprocessor 1 ページあたりの最大返却行数 (テスト用に小さくして多段 resumeKey を強制できる)。 */
+  readonly maxBatchRows?: number;
+  /** true のとき commit() で並行取引書込との ReadSpan / Write 衝突を検査して ConflictError を投げる。 */
+  readonly enforceSerializable?: boolean;
+}
+
+interface CommittedWriteRecord {
+  readonly commitTs: HlcBytes;
+  readonly writtenKeys: readonly Uint8Array[];
+}
+
 export class InMemTxnClient implements TxnClient {
-  private readonly store = new InMemMvccStore();
+  private store = new InMemMvccStore();
   private logicalTime = 1_000_000;
-  private readonly hlc = new HlcClock({ now: () => this.logicalTime });
+  private hlc = new HlcClock({ now: () => this.logicalTime });
   private schemaEpoch = 1;
   private nextTableId = 1;
   private nextIndexId = 1;
@@ -155,23 +316,101 @@ export class InMemTxnClient implements TxnClient {
   private readonly tablesByFoldedName = new Map<string, TableSchema>();
   private readonly indexOwners = new Map<string, { tableId: number; indexId: number }>();
   private readonly rowidCounters = new Map<number, bigint>();
+  private readonly commitHistory: CommittedWriteRecord[] = [];
+  private lastReadSpans: KeySpan[] = [];
+  private readonly coprocessorRunner: CoprocessorRunner<V2CoprocessorPlan>;
+  readonly regionSpans: readonly KeySpan[];
+  readonly maxBatchRows?: number;
+  readonly enforceSerializable: boolean;
+  /** テスト検証用: 直近の begin() 呼び出し引数履歴。 */
+  readonly beginCalls: {
+    readonly readOnly: boolean;
+    readonly minReadTs?: HlcBytes;
+    readonly behavior?: TxnBehavior;
+  }[] = [];
+  /** テスト検証用: 残り指定回数の scan/get/coprocessor 呼出で StaleSchemaError を注入する。 */
+  private staleSchemaInjectRemaining = 0;
 
   readonly metrics: InMemMetrics = {
     coprocessorCalls: 0,
+    coprocessorPages: 0,
     coprocessorRegionsTouched: 0,
     kvScans: 0,
     pointGets: 0,
   };
 
   constructor(
-    private readonly coprocessorRunner: CoprocessorRunner<V2CoprocessorPlan> = runV2Coprocessor,
-  ) {}
+    optsOrRunner: InMemTxnClientOptions | CoprocessorRunner<V2CoprocessorPlan> = {},
+  ) {
+    if (typeof optsOrRunner === "function") {
+      this.coprocessorRunner = optsOrRunner;
+      this.regionSpans = VIRTUAL_REGION_SPANS;
+      this.maxBatchRows = undefined;
+      this.enforceSerializable = false;
+    } else {
+      this.coprocessorRunner = optsOrRunner.coprocessorRunner ?? runV2Coprocessor;
+      this.regionSpans = optsOrRunner.regionSpans ?? VIRTUAL_REGION_SPANS;
+      this.maxBatchRows = optsOrRunner.maxBatchRows;
+      this.enforceSerializable = Boolean(optsOrRunner.enforceSerializable);
+    }
+  }
 
   resetMetrics(): void {
     this.metrics.coprocessorCalls = 0;
+    this.metrics.coprocessorPages = 0;
     this.metrics.coprocessorRegionsTouched = 0;
     this.metrics.kvScans = 0;
     this.metrics.pointGets = 0;
+  }
+
+  getLastReadSpans(): KeySpan[] {
+    return normalizeKeySpans(this.lastReadSpans);
+  }
+
+  setLastReadSpans(spans: readonly KeySpan[]): void {
+    this.lastReadSpans = spans.map((s) => ({
+      startKey: new Uint8Array(s.startKey),
+      endKey: new Uint8Array(s.endKey),
+    }));
+  }
+
+  getStore(): SyncMvccReadable {
+    return this.store;
+  }
+
+  currentReadTs(): HlcBytes {
+    return this.hlc.issue();
+  }
+
+  /** 現在の状態 (MVCC ストア・カタログ・カウンタ) を複製し、指定 ReadSpan 外の KV を削除または破壊した別クライアントを返す。 */
+  cloneWithMutatedOutsideSpans(
+    keepSpans: readonly KeySpan[],
+    mode: "delete" | "corrupt",
+  ): { client: InMemTxnClient; mutatedCount: number } {
+    const copy = new InMemTxnClient({
+      coprocessorRunner: this.coprocessorRunner,
+      regionSpans: this.regionSpans,
+      maxBatchRows: this.maxBatchRows,
+      enforceSerializable: this.enforceSerializable,
+    });
+    copy.store = this.store.clone();
+    copy.logicalTime = this.logicalTime;
+    copy.hlc = new HlcClock({ now: () => copy.logicalTime });
+    copy.hlc.observe(this.hlc.issue());
+    copy.schemaEpoch = this.schemaEpoch;
+    copy.nextTableId = this.nextTableId;
+    copy.nextIndexId = this.nextIndexId;
+    for (const [k, v] of this.tablesById) copy.tablesById.set(k, v);
+    for (const [k, v] of this.tablesByFoldedName) copy.tablesByFoldedName.set(k, v);
+    for (const [k, v] of this.indexOwners) copy.indexOwners.set(k, { ...v });
+    for (const [k, v] of this.rowidCounters) copy.rowidCounters.set(k, v);
+    const mutatedCount = copy.store.mutateOutsideSpans(keepSpans, mode);
+    return { client: copy, mutatedCount };
+  }
+
+  /** 現在の状態 (MVCC ストア・カタログ・カウンタ) を無変更で丸ごと複製する。 */
+  cloneState(): InMemTxnClient {
+    return this.cloneWithMutatedOutsideSpans(SINGLE_REGION_SPANS, "delete").client;
   }
 
   private snapshotCatalog(): CatalogSnapshot {
@@ -560,9 +799,32 @@ export class InMemTxnClient implements TxnClient {
     }
   }
 
-  async begin(opts?: { readOnly?: boolean; minReadTs?: HlcBytes }): Promise<TxnHandle> {
+  /** テスト用: 次回以降の読取/実行で指定回数だけ StaleSchemaError を発生させる。 */
+  injectStaleSchemaErrors(count: number): void {
+    this.staleSchemaInjectRemaining = count;
+  }
+
+  /** 内部用: StaleSchemaError 注入カウンタを消費する。 */
+  maybeThrowStaleSchema(expectedEpoch: number): void {
+    if (this.staleSchemaInjectRemaining > 0) {
+      this.staleSchemaInjectRemaining--;
+      this.schemaEpoch++;
+      throw new StaleSchemaError(expectedEpoch, this.schemaEpoch);
+    }
+  }
+
+  async begin(opts?: {
+    readOnly?: boolean;
+    minReadTs?: HlcBytes;
+    behavior?: TxnBehavior;
+  }): Promise<TxnHandle> {
     this.logicalTime++;
     const readTs = opts?.minReadTs ? this.hlc.observe(opts.minReadTs) : this.hlc.issue();
+    this.beginCalls.push({
+      readOnly: Boolean(opts?.readOnly),
+      minReadTs: opts?.minReadTs ? new Uint8Array(opts.minReadTs) : undefined,
+      behavior: opts?.behavior,
+    });
     return new InMemTxnHandle(
       this,
       this.store,
@@ -584,10 +846,33 @@ export class InMemTxnClient implements TxnClient {
     if (rowid > cur) this.rowidCounters.set(tableId, rowid);
   }
 
-  commitStagedWrites(ops: readonly WriteOp[]): HlcBytes {
+  commitStagedWrites(
+    ops: readonly WriteOp[],
+    readTs: HlcBytes,
+    readSpans: readonly KeySpan[],
+  ): HlcBytes {
+    if (this.enforceSerializable) {
+      // Serializable 検証: readTs より後にコミットされた他取引の書込キーが
+      // 自身の readSpans または writeSet と交差すれば ConflictError で拒否する。
+      for (const rec of this.commitHistory) {
+        if (compareHlc(rec.commitTs, readTs) <= 0) continue;
+        for (const wk of rec.writtenKeys) {
+          if (keyInSpans(wk, readSpans)) {
+            throw new ConflictError("serializable read-write conflict detected");
+          }
+          for (const op of ops) {
+            if (bytesEqual(op.key, wk)) {
+              throw new ConflictError("serializable write-write conflict detected");
+            }
+          }
+        }
+      }
+    }
     this.logicalTime++;
     const commitTs = this.hlc.issue();
+    const writtenKeys: Uint8Array[] = [];
     for (const op of ops) {
+      writtenKeys.push(new Uint8Array(op.key));
       if (op.kind === "put") {
         this.store.putCommitted(op.key, op.value, commitTs);
         // IPK / hidden_rowid への明示挿入があったらカウンタを追い越させる
@@ -611,12 +896,16 @@ export class InMemTxnClient implements TxnClient {
         this.store.putCommitted(op.key, null, commitTs);
       }
     }
+    if (writtenKeys.length > 0) {
+      this.commitHistory.push({ commitTs, writtenKeys });
+    }
     return commitTs;
   }
 }
 
-class InMemTxnHandle implements TxnHandle {
+export class InMemTxnHandle implements TxnHandle {
   private readonly writeLog: WriteOp[] = [];
+  private readonly readSpans: KeySpan[] = [];
   private closed = false;
 
   constructor(
@@ -627,6 +916,18 @@ class InMemTxnHandle implements TxnHandle {
     readonly readOnly: boolean,
     private readonly coprocessorRunner: CoprocessorRunner<V2CoprocessorPlan>,
   ) {}
+
+  getReadSpans(): KeySpan[] {
+    return normalizeKeySpans(this.readSpans);
+  }
+
+  private recordSpan(span: KeySpan): void {
+    this.readSpans.push({
+      startKey: new Uint8Array(span.startKey),
+      endKey: new Uint8Array(span.endKey),
+    });
+    this.client.setLastReadSpans(this.readSpans);
+  }
 
   private buildOverlayMap(): Map<string, { key: Uint8Array; value: Uint8Array | null }> {
     const m = new Map<string, { key: Uint8Array; value: Uint8Array | null }>();
@@ -639,6 +940,14 @@ class InMemTxnHandle implements TxnHandle {
 
   hasStagedWrites(): boolean {
     return this.writeLog.length > 0;
+  }
+
+  hasStagedWritesIn(spans: readonly KeySpan[]): boolean {
+    if (this.writeLog.length === 0 || spans.length === 0) return false;
+    for (const op of this.writeLog) {
+      if (keyInSpans(op.key, spans)) return true;
+    }
+    return false;
   }
 
   stageWrites(ops: readonly WriteOp[]): void {
@@ -655,6 +964,7 @@ class InMemTxnHandle implements TxnHandle {
     if (marker < 0 || marker > this.writeLog.length) {
       throw new RangeError(`invalid savepoint marker: ${marker}`);
     }
+    // WriteOp のみ巻き戻す。ReadSpan は Serializable 保証のため決して切り詰めない。
     this.writeLog.length = marker;
   }
 
@@ -671,8 +981,12 @@ class InMemTxnHandle implements TxnHandle {
     }
   }
 
-  async getPoint(key: Uint8Array): Promise<Uint8Array | null> {
+  async getPoint(key: Uint8Array, opts?: { recordReadSpan?: boolean }): Promise<Uint8Array | null> {
+    this.client.maybeThrowStaleSchema(this.catalog.schemaEpoch);
     this.client.metrics.pointGets++;
+    if (opts?.recordReadSpan !== false) {
+      this.recordSpan({ startKey: key, endKey: nextKeyAfter(key) });
+    }
     // 自身の未確定書込を後ろから探索 (RYOW)
     for (let i = this.writeLog.length - 1; i >= 0; i--) {
       const op = this.writeLog[i]!;
@@ -687,7 +1001,11 @@ class InMemTxnHandle implements TxnHandle {
     span: KeySpan,
     opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean },
   ): AsyncIterable<KvEntry> {
+    this.client.maybeThrowStaleSchema(this.catalog.schemaEpoch);
     this.client.metrics.kvScans++;
+    if (opts?.recordReadSpan !== false) {
+      this.recordSpan(span);
+    }
     const reverse = Boolean(opts?.reverse);
     const limit = opts?.limit;
 
@@ -732,14 +1050,21 @@ class InMemTxnHandle implements TxnHandle {
   async *execCoprocessor<TPlan extends CoprocessorPlanBase>(
     spans: readonly KeySpan[],
     buildPlanForRegion: (regionSpan: KeySpan) => TPlan,
+    opts?: { recordReadSpan?: boolean },
   ): AsyncIterable<Batch> {
+    this.client.maybeThrowStaleSchema(this.catalog.schemaEpoch);
     this.client.metrics.coprocessorCalls++;
+    if (opts?.recordReadSpan !== false) {
+      for (const sp of spans) this.recordSpan(sp);
+    }
     const runner = this.coprocessorRunner as unknown as CoprocessorRunner<TPlan>;
+    const normalizedSpans = normalizeKeySpans(spans);
 
-    // 4 つの仮想 Region を巡回し、要求 spans と交差する領域ごとに Coprocessor を実行する。
-    for (const regionSpan of VIRTUAL_REGION_SPANS) {
+    // 仮想 Region を巡回し、要求 spans と交差する領域ごとに
+    // クリップ済み・昇順・互いに素な `readSpans` 配列を 1 本にまとめて Coprocessor を実行する。
+    for (const regionSpan of this.client.regionSpans) {
       const clipped: KeySpan[] = [];
-      for (const sp of spans) {
+      for (const sp of normalizedSpans) {
         const inter = intersectSpans(sp, regionSpan);
         if (inter) clipped.push(inter);
       }
@@ -748,20 +1073,26 @@ class InMemTxnHandle implements TxnHandle {
       this.client.metrics.coprocessorRegionsTouched++;
       const plan = buildPlanForRegion(regionSpan);
 
-      for (const subSpan of clipped) {
-        let resumeKey: Uint8Array | null = null;
-        for (;;) {
-          const res = runner(this.store, subSpan, this.readTs, plan, resumeKey);
-          // 契約検証: Coprocessor が返す Batch は必ず compact() 済み (selection なし) であること。
-          if (res.batch.selection !== undefined) {
-            throw new Error("CoprocessorExecResult contract violated: batch is not compacted");
-          }
-          if (res.batch.rowCount > 0) {
-            yield res.batch;
-          }
-          if (!res.nextResumeKey) break;
-          resumeKey = res.nextResumeKey;
+      let resumeKey: Uint8Array | null = null;
+      for (;;) {
+        this.client.metrics.coprocessorPages++;
+        const res = runner(
+          this.store,
+          clipped,
+          this.readTs,
+          plan,
+          resumeKey,
+          this.client.maxBatchRows,
+        );
+        // 契約検証: Coprocessor が返す Batch は必ず compact() 済み (selection なし) であること。
+        if (res.batch.selection !== undefined) {
+          throw new Error("CoprocessorExecResult contract violated: batch is not compacted");
         }
+        if (res.batch.rowCount > 0) {
+          yield res.batch;
+        }
+        if (!res.nextResumeKey) break;
+        resumeKey = res.nextResumeKey;
       }
     }
   }
@@ -769,16 +1100,23 @@ class InMemTxnHandle implements TxnHandle {
   async commit(): Promise<{ commitTs: HlcBytes }> {
     if (this.closed) throw new SqlError("transaction already closed");
     this.closed = true;
+    this.client.setLastReadSpans(this.readSpans);
     if (this.writeLog.length === 0) {
       return { commitTs: this.readTs };
     }
-    const commitTs = this.client.commitStagedWrites(this.writeLog);
-    this.writeLog.length = 0;
-    return { commitTs };
+    try {
+      const commitTs = this.client.commitStagedWrites(this.writeLog, this.readTs, this.readSpans);
+      this.writeLog.length = 0;
+      return { commitTs };
+    } catch (err) {
+      this.writeLog.length = 0;
+      throw err;
+    }
   }
 
   async rollback(): Promise<void> {
     this.closed = true;
+    this.client.setLastReadSpans(this.readSpans);
     this.writeLog.length = 0;
   }
 }

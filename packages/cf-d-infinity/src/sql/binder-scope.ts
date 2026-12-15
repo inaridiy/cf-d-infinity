@@ -1,0 +1,932 @@
+// バインダ共通のスコープ管理・パラメータ割当・単一 `bindExpr` 式バインダ。
+//
+// 設計原則 (規則 1):
+// - 式バインダはこのファイルの `bindExpr` 1 本のみ。`bindExprInUpsertScope` や `bindAggQueryExpr` のような
+//   重複 AST スイッチは持たない。
+// - `ScopeColumn.qualifiedOnly` により `excluded.*` を単一スコープ内で表現する。
+// - 集約呼び出しは `opts.aggCollector` へ登録し負インデックスプレースホルダを返すことで、
+//   後段の `BoundExpr` 変換パスに集約出力リライトを委譲する。
+// - パラメータ番号は `MAX_PARAM_INDEX` (10,000) を上限とし、巨大番号 (`?1000000000`) を即座に拒否する。
+
+import type { SortDirection } from "../codec/key";
+import type { CatalogSnapshot, TableSchema } from "../contracts/phase1";
+import { SqlError, UnsupportedError } from "../errors";
+import {
+  INT64_MAX,
+  INT64_MIN,
+  asciiFold,
+  columnAffinity,
+  sqlBlob,
+  sqlInt,
+  sqlNull,
+  sqlReal,
+  sqlText,
+  type Affinity,
+  type Collation,
+  type SqlValue,
+} from "../value";
+import {
+  exprAffinity,
+  exprCollation,
+  exprEquals,
+  exprHasOuterRef,
+  isAggregateFuncName,
+  type BoundAggCall,
+  type BoundCaseWhen,
+  type BoundExpr,
+} from "./expr-ir";
+import { KNOWN_SCALAR_FUNCS } from "./functions";
+import type { Node } from "./parser";
+import type { ConflictAction, LogicalPlan, OutputColumn } from "./plan";
+
+/** SQL パラメータ番号 (`?N` / `?` / `:name`) の安全上限 (配列巨大確保 DoS 防止)。 */
+export const MAX_PARAM_INDEX = 10_000;
+
+export const ROWID_ALIASES = new Set(["rowid", "_rowid_", "oid"]);
+
+// ---- 1. AST ユーティリティ ----
+
+export function extractKeywords(node: Node): string[] {
+  if (!node) return [];
+  if (Array.isArray(node)) return node.flatMap(extractKeywords);
+  if (typeof node === "string") return [node.toUpperCase()];
+  if (node.type === "keyword" && typeof node.name === "string") return [node.name.toUpperCase()];
+  return [];
+}
+
+export function unwrapSchemaObject(node: Node): { schema?: string; name: string } {
+  if (node.type === "identifier") return { name: node.name };
+  if (node.type === "member_expr") {
+    const schema = node.object.name as string;
+    const foldedSchema = asciiFold(schema);
+    if (foldedSchema === "temp" || foldedSchema === "temporary") {
+      throw new UnsupportedError(`TEMP schema "${schema}"`);
+    }
+    if (foldedSchema !== "main") {
+      throw new UnsupportedError(`attached database schema "${schema}"`);
+    }
+    return { schema, name: node.property.name as string };
+  }
+  throw new SqlError(`invalid object name node: ${node.type}`);
+}
+
+export function parseCollationName(raw: string): Collation {
+  const folded = asciiFold(raw);
+  if (folded === "binary") return "BINARY";
+  if (folded === "nocase") return "NOCASE";
+  if (folded === "rtrim") return "RTRIM";
+  throw new SqlError(`no such collation sequence: ${raw}`);
+}
+
+export function parseDirection(dirNode: Node | undefined): SortDirection {
+  if (!dirNode) return "ASC";
+  if (dirNode.type === "sort_direction_desc") return "DESC";
+  return "ASC";
+}
+
+export function extractDeclaredType(dataTypeNode: Node | undefined): {
+  declaredType: string;
+  hasParams: boolean;
+} {
+  if (!dataTypeNode) return { declaredType: "", hasParams: false };
+  const namePart = dataTypeNode.name;
+  const words = Array.isArray(namePart)
+    ? namePart.map((w: Node) => String(w.text ?? w.name))
+    : [String(namePart.text ?? namePart.name)];
+  const base = words.join(" ");
+  const hasParams = dataTypeNode.params !== undefined;
+  if (!hasParams) return { declaredType: base, hasParams: false };
+  const paramItems = dataTypeNode.params.expr.items as Node[];
+  const paramsStr = paramItems
+    .map((p) => (p.type === "prefix_op_expr" ? `${p.operator}${p.expr.text}` : String(p.text)))
+    .join(", ");
+  return { declaredType: `${base}(${paramsStr})`, hasParams: true };
+}
+
+/** 数値リテラルの生テキストから SQLite 厳密精度 (int64 / float64) の SqlValue を作る。 */
+export function parseNumberLiteralText(rawText: string, negated = false): SqlValue {
+  const cleaned = rawText.replaceAll("_", "");
+  if (cleaned.startsWith("0x") || cleaned.startsWith("0X")) {
+    const hex = cleaned.slice(2);
+    if (hex.length > 16) {
+      throw new SqlError(`hex literal too big: ${rawText}`);
+    }
+    const u = BigInt("0x" + hex);
+    const signed = BigInt.asIntN(64, u);
+    if (!negated) return sqlInt(signed);
+    if (signed === INT64_MIN) return sqlReal(9223372036854775808.0);
+    return sqlInt(-signed);
+  }
+  const hasFloatMarker =
+    cleaned.includes(".") || cleaned.includes("e") || cleaned.includes("E");
+  if (!hasFloatMarker) {
+    let p = 0;
+    while (p < cleaned.length && cleaned.charCodeAt(p) === 48) p++;
+    if (p === cleaned.length) return sqlInt(0n);
+    if (cleaned.length - p <= 19) {
+      const mag = BigInt(cleaned.slice(p));
+      if (negated) {
+        const v = -mag;
+        if (v >= INT64_MIN && v <= INT64_MAX) return sqlInt(v);
+      } else if (mag <= INT64_MAX) {
+        return sqlInt(mag);
+      }
+    }
+    const f = Number(cleaned);
+    return sqlReal(negated ? -f : f);
+  }
+  const f = Number(cleaned);
+  return sqlReal(negated ? -f : f);
+}
+
+export function parseConflictAction(
+  orActionNode: Node | undefined,
+  isReplaceStmt = false,
+): ConflictAction {
+  if (isReplaceStmt) return "REPLACE";
+  if (!orActionNode) return "ABORT";
+  const kw = String(orActionNode.actionKw?.name ?? "").toUpperCase();
+  switch (kw) {
+    case "ABORT":
+      return "ABORT";
+    case "IGNORE":
+      return "IGNORE";
+    case "REPLACE":
+      return "REPLACE";
+    case "FAIL":
+    case "ROLLBACK":
+      throw new UnsupportedError(`ON CONFLICT ${kw}`);
+    default:
+      throw new SqlError(`unknown conflict action: ${kw}`);
+  }
+}
+
+export function rejectUnsupportedConstraintOnConflict(clauses: readonly Node[] | undefined): void {
+  if (!clauses || clauses.length === 0) return;
+  for (const cl of clauses) {
+    if (cl.type === "on_conflict_clause") {
+      const res = String(cl.resolutionKw?.name ?? "").toUpperCase();
+      if (res !== "ABORT") {
+        throw new UnsupportedError(`column/table constraint ON CONFLICT ${res}`);
+      }
+    }
+  }
+}
+
+export function defaultColumnNameForAst(node: Node): string {
+  if (node.type === "alias") return node.alias.name as string;
+  if (node.type === "identifier") return node.name as string;
+  if (node.type === "member_expr") return node.property.name as string;
+  if (node.type === "number_literal") return node.text as string;
+  if (node.type === "string_literal") return `'${node.value}'`;
+  if (node.type === "null_literal") return "NULL";
+  if (node.type === "func_call") return `${node.name.name}(...)`;
+  return "col";
+}
+
+export function astContainsAggregate(node: Node): boolean {
+  if (!node || typeof node !== "object") return false;
+  if (node.type === "select_stmt" || node.type === "compound_select_stmt") {
+    return false;
+  }
+  if (node.type === "func_call") {
+    if (node.over) throw new UnsupportedError("window functions (OVER)");
+    const fnName = asciiFold(node.name.name);
+    const rawItems: Node[] = node.args?.expr?.args?.items ?? [];
+    const isStar = rawItems.length === 1 && rawItems[0]!.type === "all_columns";
+    if (isAggregateFuncName(fnName, isStar ? 1 : rawItems.length)) {
+      return true;
+    }
+    if (node.filter) {
+      throw new SqlError("FILTER clause may only be used with aggregate functions");
+    }
+    return rawItems.some(astContainsAggregate);
+  }
+  for (const key of Object.keys(node)) {
+    if (key === "range" || key === "leading" || key === "trailing") continue;
+    const val = node[key];
+    if (Array.isArray(val)) {
+      if (val.some(astContainsAggregate)) return true;
+    } else if (val && typeof val === "object") {
+      if (astContainsAggregate(val)) return true;
+    }
+  }
+  return false;
+}
+
+export function aggCallEquals(a: BoundAggCall, b: BoundAggCall): boolean {
+  if (
+    a.func !== b.func ||
+    a.isStar !== b.isStar ||
+    a.distinct !== b.distinct ||
+    a.collation !== b.collation ||
+    a.args.length !== b.args.length
+  ) {
+    return false;
+  }
+  if ((a.filter === undefined) !== (b.filter === undefined)) return false;
+  if (a.filter && b.filter && !exprEquals(a.filter, b.filter)) return false;
+  return a.args.every((arg, i) => exprEquals(arg, b.args[i]!));
+}
+
+/** Plan が外側スコープ参照を持つか判定 (相関サブクエリ検出)。 */
+export function planHasOuterRef(plan: LogicalPlan): boolean {
+  switch (plan.kind) {
+    case "scan":
+      return plan.predicates.some(exprHasOuterRef);
+    case "values":
+      return plan.rows.some((r) => r.some(exprHasOuterRef));
+    case "empty":
+      return false;
+    case "filter":
+      return exprHasOuterRef(plan.predicate) || planHasOuterRef(plan.input);
+    case "project":
+      return plan.exprs.some(exprHasOuterRef) || planHasOuterRef(plan.input);
+    case "join":
+      return (
+        (plan.condition !== undefined && exprHasOuterRef(plan.condition)) ||
+        planHasOuterRef(plan.left) ||
+        planHasOuterRef(plan.right)
+      );
+    case "aggregate":
+      return (
+        plan.groupBy.some(exprHasOuterRef) ||
+        plan.aggregates.some(
+          (a) =>
+            a.args.some(exprHasOuterRef) || (a.filter !== undefined && exprHasOuterRef(a.filter)),
+        ) ||
+        plan.bareExprs.some(exprHasOuterRef) ||
+        planHasOuterRef(plan.input)
+      );
+    case "sort":
+      return plan.orderBy.some((o) => exprHasOuterRef(o.expr)) || planHasOuterRef(plan.input);
+    case "limit":
+      return (
+        exprHasOuterRef(plan.limit) ||
+        (plan.offset !== undefined && exprHasOuterRef(plan.offset)) ||
+        planHasOuterRef(plan.input)
+      );
+    case "distinct":
+    case "subquery_scan":
+      return planHasOuterRef(plan.input);
+    case "compound":
+      return planHasOuterRef(plan.left) || planHasOuterRef(plan.right);
+  }
+}
+
+// ---- 2. スコープ・バインダ状態 ----
+
+export interface ScopeColumn {
+  readonly tableAlias: string; // folded (空文字は所属表なし)
+  readonly origTableName?: string;
+  readonly colName: string; // folded
+  readonly origColName: string;
+  readonly index: number;
+  readonly affinity: Affinity;
+  readonly collation: Collation;
+  readonly hiddenFromStar?: boolean;
+  /** true のとき修飾付き (`table.col`) でのみ解決可能 (`ON CONFLICT DO UPDATE` の `excluded.*` 用)。 */
+  readonly qualifiedOnly?: boolean;
+}
+
+export interface RowidSource {
+  readonly tableAlias: string; // folded
+  readonly hasCollision: boolean;
+  readonly qualifiedOnly?: boolean;
+  /** 該当 Scan ノードの rowid 列位置を返す。 */
+  readonly materialize: () => number;
+}
+
+export interface BindScope {
+  readonly columns: ScopeColumn[];
+  readonly rowidSources: RowidSource[];
+  readonly outerScopes: readonly BindScope[];
+}
+
+export interface QueryBinderHooks {
+  readonly bindQueryNode: (
+    node: Node,
+    state: BindState,
+    outerScopes: readonly BindScope[],
+  ) => LogicalPlan;
+  readonly bindTableRefToScan: (
+    tableName: string,
+    alias: string,
+    state: BindState,
+  ) => LogicalPlan;
+}
+
+const DEFAULT_NO_QUERY_HOOKS: QueryBinderHooks = {
+  bindQueryNode: () => {
+    throw new UnsupportedError("subquery in constant expression");
+  },
+  bindTableRefToScan: () => {
+    throw new UnsupportedError("table reference in constant expression");
+  },
+};
+
+export interface ParamCounter {
+  nextParamIdx: number;
+  readonly namedParams: Map<string, number>;
+}
+
+/** パラメータ割当・CTE・クエリフックを共有するバインダ状態。 */
+export class BindState {
+  readonly paramCounter: ParamCounter;
+
+  constructor(
+    readonly catalog: CatalogSnapshot,
+    readonly hooks: QueryBinderHooks = DEFAULT_NO_QUERY_HOOKS,
+    readonly ctes: Map<string, LogicalPlan> = new Map(),
+    paramCounter?: ParamCounter,
+  ) {
+    this.paramCounter = paramCounter ?? { nextParamIdx: 0, namedParams: new Map() };
+  }
+
+  get nextParamIdx(): number {
+    return this.paramCounter.nextParamIdx;
+  }
+
+  /** パラメータ割当カウンタを共有しつつ CTE スコープだけを派生させる。 */
+  withCtes(ctes: Map<string, LogicalPlan>): BindState {
+    return new BindState(this.catalog, this.hooks, ctes, this.paramCounter);
+  }
+
+  allocParam(text: string): { index: number; name?: string } {
+    const pc = this.paramCounter;
+    if (text === "?") {
+      if (pc.nextParamIdx >= MAX_PARAM_INDEX) {
+        throw new SqlError(`too many SQL variables (max ${MAX_PARAM_INDEX})`);
+      }
+      return { index: pc.nextParamIdx++ };
+    }
+    if (text.startsWith("?")) {
+      const digits = text.slice(1);
+      if (!/^\d+$/.test(digits) || digits.length > 9) {
+        throw new SqlError(`parameter index out of range: ${text}`);
+      }
+      const num = Number.parseInt(digits, 10);
+      if (!Number.isInteger(num) || num < 1 || num > MAX_PARAM_INDEX) {
+        throw new SqlError(`parameter index out of range: ${text} (max ${MAX_PARAM_INDEX})`);
+      }
+      const idx = num - 1;
+      if (idx + 1 > pc.nextParamIdx) pc.nextParamIdx = idx + 1;
+      return { index: idx };
+    }
+    const existing = pc.namedParams.get(text);
+    if (existing !== undefined) return { index: existing, name: text };
+    if (pc.nextParamIdx >= MAX_PARAM_INDEX) {
+      throw new SqlError(`too many SQL variables (max ${MAX_PARAM_INDEX})`);
+    }
+    const idx = pc.nextParamIdx++;
+    pc.namedParams.set(text, idx);
+    return { index: idx, name: text };
+  }
+}
+
+export interface SelectAliasEntry {
+  readonly index: number;
+  readonly expr: BoundExpr;
+  readonly col: OutputColumn;
+}
+
+export interface AggCollector {
+  readonly aggregates: BoundAggCall[];
+}
+
+export interface BindExprOptions {
+  readonly allowAgg: boolean;
+  readonly aggCollector?: AggCollector;
+  /** SELECT 出力別名参照 (ORDER BY / GROUP BY / HAVING 用)。 */
+  readonly selectAliases?: ReadonlyMap<string, SelectAliasEntry>;
+  readonly preferAliasOverFrom?: boolean;
+}
+
+/** テーブルの物理スロット (0..physicalSlots.length-1) をそのまま指すスコープを作る。 */
+export function makePhysicalTableScope(
+  table: TableSchema,
+  alias: string,
+  slotOffset = 0,
+  qualifiedOnly = false,
+): { columns: ScopeColumn[]; rowidSources: RowidSource[] } {
+  const foldedAlias = asciiFold(alias);
+  const columns: ScopeColumn[] = table.columns.map((c) => ({
+    tableAlias: foldedAlias,
+    origTableName: alias,
+    colName: asciiFold(c.name),
+    origColName: c.name,
+    index: slotOffset + c.slotIndex,
+    affinity: c.affinity,
+    collation: c.collation,
+    ...(qualifiedOnly ? { qualifiedOnly: true, hiddenFromStar: true } : {}),
+  }));
+
+  const rowidSources: RowidSource[] = [];
+  const userColSet = new Set(table.columns.map((c) => asciiFold(c.name)));
+  const hasCollision =
+    userColSet.has("rowid") || userColSet.has("_rowid_") || userColSet.has("oid");
+  if (table.rowidMode === "ipk") {
+    const pkSlot = table.pkColumns[0]!.slotIndex;
+    rowidSources.push({
+      tableAlias: foldedAlias,
+      hasCollision,
+      ...(qualifiedOnly ? { qualifiedOnly: true } : {}),
+      materialize: () => slotOffset + pkSlot,
+    });
+  } else if (table.rowidMode === "hidden_rowid") {
+    rowidSources.push({
+      tableAlias: foldedAlias,
+      hasCollision,
+      ...(qualifiedOnly ? { qualifiedOnly: true } : {}),
+      materialize: () => slotOffset + 0,
+    });
+  }
+  return { columns, rowidSources };
+}
+
+export function resolveIdentifierInScope(
+  tableQual: string | undefined,
+  colName: string,
+  scope: BindScope,
+): BoundExpr | null {
+  const foldedCol = asciiFold(colName);
+  const foldedTable = tableQual !== undefined ? asciiFold(tableQual) : undefined;
+
+  const searchOneScope = (sc: BindScope, depth: number): BoundExpr | null => {
+    const matches: ScopeColumn[] = [];
+    for (const c of sc.columns) {
+      if (c.colName !== foldedCol) continue;
+      if (foldedTable === undefined) {
+        if (c.qualifiedOnly) continue;
+      } else {
+        if (c.tableAlias !== foldedTable) continue;
+      }
+      matches.push(c);
+    }
+    if (matches.length === 1) {
+      const m = matches[0]!;
+      return {
+        kind: "col",
+        index: m.index,
+        affinity: m.affinity,
+        collation: m.collation,
+        name: m.origColName,
+        ...(depth > 0 ? { outerDepth: depth } : {}),
+      };
+    }
+    if (matches.length > 1) {
+      throw new SqlError(
+        `ambiguous column name: ${tableQual ? `${tableQual}.${colName}` : colName}`,
+      );
+    }
+
+    if (ROWID_ALIASES.has(foldedCol)) {
+      const rowidMatches = sc.rowidSources.filter((rs) => {
+        if (rs.hasCollision) return false;
+        if (foldedTable === undefined) return !rs.qualifiedOnly;
+        return rs.tableAlias === foldedTable;
+      });
+      if (rowidMatches.length === 1) {
+        const idx = rowidMatches[0]!.materialize();
+        return {
+          kind: "col",
+          index: idx,
+          affinity: "INTEGER",
+          collation: "BINARY",
+          name: colName,
+          ...(depth > 0 ? { outerDepth: depth } : {}),
+        };
+      }
+      if (rowidMatches.length > 1) {
+        throw new SqlError(
+          `ambiguous column name: ${tableQual ? `${tableQual}.${colName}` : colName}`,
+        );
+      }
+    }
+    return null;
+  };
+
+  const localHit = searchOneScope(scope, 0);
+  if (localHit) return localHit;
+
+  for (let d = 0; d < scope.outerScopes.length; d++) {
+    const outerHit = searchOneScope(scope.outerScopes[d]!, d + 1);
+    if (outerHit) return outerHit;
+  }
+  return null;
+}
+
+// ---- 3. 単一式バインダ (`bindExpr`) ----
+
+export function bindExpr(
+  node: Node,
+  scope: BindScope,
+  state: BindState,
+  opts: BindExprOptions,
+): BoundExpr {
+  switch (node.type) {
+    case "paren_expr":
+      if (node.expr.type === "select_stmt" || node.expr.type === "compound_select_stmt") {
+        return bindScalarSubquery(node.expr, scope, state);
+      }
+      if (node.expr.type === "list_expr") {
+        throw new UnsupportedError("row value expressions");
+      }
+      return bindExpr(node.expr, scope, state, opts);
+
+    case "null_literal":
+      return { kind: "literal", value: sqlNull() };
+
+    case "boolean_literal":
+      return { kind: "literal", value: sqlInt(node.value ? 1n : 0n) };
+
+    case "number_literal":
+      return { kind: "literal", value: parseNumberLiteralText(node.text, false) };
+
+    case "string_literal":
+      return { kind: "literal", value: sqlText(node.value) };
+
+    case "blob_literal":
+      return { kind: "literal", value: sqlBlob(new Uint8Array(node.value)) };
+
+    case "parameter": {
+      const p = state.allocParam(node.text);
+      return { kind: "param", index: p.index, ...(p.name ? { name: p.name } : {}) };
+    }
+
+    case "identifier": {
+      const folded = asciiFold(node.name);
+      if (opts.preferAliasOverFrom && opts.selectAliases?.has(folded)) {
+        return opts.selectAliases.get(folded)!.expr;
+      }
+      const resolved = resolveIdentifierInScope(undefined, node.name, scope);
+      if (resolved) return resolved;
+      if (opts.selectAliases?.has(folded)) {
+        return opts.selectAliases.get(folded)!.expr;
+      }
+      throw new SqlError(`no such column: ${node.name}`);
+    }
+
+    case "member_expr": {
+      let tableName: string;
+      let colName: string;
+      if (node.object.type === "member_expr") {
+        const schema = asciiFold(node.object.object.name);
+        if (schema !== "main") {
+          throw new UnsupportedError(`schema qualifier "${node.object.object.name}"`);
+        }
+        tableName = node.object.property.name;
+        colName = node.property.name;
+      } else {
+        tableName = node.object.name;
+        colName = node.property.name;
+      }
+      const resolved = resolveIdentifierInScope(tableName, colName, scope);
+      if (resolved) return resolved;
+      throw new SqlError(`no such column: ${tableName}.${colName}`);
+    }
+
+    case "prefix_op_expr": {
+      const kws = extractKeywords(node.operator);
+      if (kws[0] === "EXISTS") {
+        const subPlan = state.hooks.bindQueryNode(node.expr.expr, state, [
+          scope,
+          ...scope.outerScopes,
+        ]);
+        return {
+          kind: "exists_subquery",
+          query: subPlan,
+          negated: false,
+          correlated: planHasOuterRef(subPlan),
+        };
+      }
+      if (kws[0] === "NOT") {
+        const inner = bindExpr(node.expr, scope, state, opts);
+        if (inner.kind === "exists_subquery") {
+          return { ...inner, negated: !inner.negated };
+        }
+        return { kind: "unary", op: "NOT", expr: inner };
+      }
+      const op = node.operator as "-" | "+" | "~";
+      if (op === "-" && node.expr.type === "number_literal") {
+        return { kind: "literal", value: parseNumberLiteralText(node.expr.text, true) };
+      }
+      return { kind: "unary", op, expr: bindExpr(node.expr, scope, state, opts) };
+    }
+
+    case "postfix_op_expr": {
+      const kws = extractKeywords(node.operator);
+      const inner = bindExpr(node.expr, scope, state, opts);
+      if (kws[0] === "ISNULL") return { kind: "is_null", expr: inner, negated: false };
+      if (kws[0] === "NOTNULL" || (kws[0] === "NOT" && kws[1] === "NULL")) {
+        return { kind: "is_null", expr: inner, negated: true };
+      }
+      throw new SqlError(`unknown postfix operator: ${kws.join(" ")}`);
+    }
+
+    case "binary_expr": {
+      if (typeof node.operator === "string") {
+        const op = node.operator === "==" ? "=" : node.operator === "<>" ? "!=" : node.operator;
+        const left = bindExpr(node.left, scope, state, opts);
+        const right = bindExpr(node.right, scope, state, opts);
+        return {
+          kind: "binary",
+          op: op as Extract<BoundExpr, { kind: "binary" }>["op"],
+          left,
+          right,
+        };
+      }
+      const kws = extractKeywords(node.operator);
+      const joined = kws.join(" ");
+
+      if (joined === "COLLATE") {
+        const inner = bindExpr(node.left, scope, state, opts);
+        const coll = parseCollationName(node.right.name);
+        return { kind: "collate", expr: inner, collation: coll };
+      }
+      if (joined === "AND" || joined === "OR") {
+        return {
+          kind: "binary",
+          op: joined,
+          left: bindExpr(node.left, scope, state, opts),
+          right: bindExpr(node.right, scope, state, opts),
+        };
+      }
+      if (joined === "IS" || joined === "IS NOT DISTINCT FROM") {
+        const left = bindExpr(node.left, scope, state, opts);
+        if (node.right.type === "null_literal") {
+          return { kind: "is_null", expr: left, negated: false };
+        }
+        return { kind: "binary", op: "IS", left, right: bindExpr(node.right, scope, state, opts) };
+      }
+      if (joined === "IS NOT" || joined === "IS DISTINCT FROM") {
+        const left = bindExpr(node.left, scope, state, opts);
+        if (node.right.type === "null_literal") {
+          return { kind: "is_null", expr: left, negated: true };
+        }
+        return {
+          kind: "binary",
+          op: "IS NOT",
+          left,
+          right: bindExpr(node.right, scope, state, opts),
+        };
+      }
+      if (joined === "IN" || joined === "NOT IN") {
+        const negated = joined === "NOT IN";
+        const left = bindExpr(node.left, scope, state, opts);
+        return bindInRhs(left, node.right, negated, scope, state, opts);
+      }
+      if (
+        joined === "LIKE" ||
+        joined === "NOT LIKE" ||
+        joined === "GLOB" ||
+        joined === "NOT GLOB"
+      ) {
+        const negated = joined.startsWith("NOT ");
+        const op = joined.endsWith("GLOB") ? "GLOB" : "LIKE";
+        const left = bindExpr(node.left, scope, state, opts);
+        let patternNode = node.right;
+        let escapeExpr: BoundExpr | undefined;
+        if (
+          patternNode.type === "binary_expr" &&
+          extractKeywords(patternNode.operator)[0] === "ESCAPE"
+        ) {
+          escapeExpr = bindExpr(patternNode.right, scope, state, opts);
+          patternNode = patternNode.left;
+        }
+        const pattern = bindExpr(patternNode, scope, state, opts);
+        return { kind: "like", op, negated, expr: left, pattern, escape: escapeExpr };
+      }
+      if (
+        joined === "REGEXP" ||
+        joined === "NOT REGEXP" ||
+        joined === "MATCH" ||
+        joined === "NOT MATCH"
+      ) {
+        throw new UnsupportedError(`${joined} operator`);
+      }
+      throw new SqlError(`unknown binary operator: ${joined}`);
+    }
+
+    case "between_expr": {
+      const kws = extractKeywords(node.betweenKw);
+      const negated = kws[0] === "NOT";
+      return {
+        kind: "between",
+        expr: bindExpr(node.left, scope, state, opts),
+        low: bindExpr(node.begin, scope, state, opts),
+        high: bindExpr(node.end, scope, state, opts),
+        negated,
+      };
+    }
+
+    case "case_expr": {
+      const base = node.expr ? bindExpr(node.expr, scope, state, opts) : undefined;
+      const whens: BoundCaseWhen[] = [];
+      let elseExpr: BoundExpr | undefined;
+      for (const cl of node.clauses as Node[]) {
+        if (cl.type === "case_when") {
+          whens.push({
+            cond: bindExpr(cl.condition, scope, state, opts),
+            result: bindExpr(cl.result, scope, state, opts),
+          });
+        } else if (cl.type === "case_else") {
+          elseExpr = bindExpr(cl.result, scope, state, opts);
+        }
+      }
+      return { kind: "case", base, whens, elseExpr };
+    }
+
+    case "cast_expr": {
+      const arg = node.args.expr;
+      const { declaredType } = extractDeclaredType(arg.dataType);
+      return {
+        kind: "cast",
+        expr: bindExpr(arg.expr, scope, state, opts),
+        targetType: declaredType,
+        targetAffinity: columnAffinity(declaredType),
+      };
+    }
+
+    case "func_call": {
+      if (node.over) {
+        throw new UnsupportedError("window functions (OVER)");
+      }
+      const fnName = asciiFold(node.name.name);
+      const funcArgs = node.args?.expr;
+      const rawItems: Node[] = funcArgs ? funcArgs.args.items : [];
+      const isStar = rawItems.length === 1 && rawItems[0]!.type === "all_columns";
+      const distinct = Boolean(funcArgs?.distinctKw);
+      if (funcArgs?.orderBy) {
+        throw new UnsupportedError("aggregate ORDER BY clause");
+      }
+
+      if (isAggregateFuncName(fnName, isStar ? 1 : rawItems.length)) {
+        if (!opts.allowAgg || !opts.aggCollector) {
+          throw new SqlError(`misuse of aggregate function ${fnName}()`);
+        }
+        if (isStar && fnName !== "count") {
+          throw new SqlError(`wrong number of arguments to function ${fnName}()`);
+        }
+        if (!isStar) {
+          if (fnName === "group_concat") {
+            if (rawItems.length < 1 || rawItems.length > 2) {
+              throw new SqlError("wrong number of arguments to function group_concat()");
+            }
+            if (distinct && rawItems.length !== 1) {
+              throw new SqlError("DISTINCT aggregates must have exactly one argument");
+            }
+          } else if (rawItems.length !== 1) {
+            throw new SqlError(`wrong number of arguments to function ${fnName}()`);
+          }
+        }
+        const boundArgs = isStar
+          ? []
+          : rawItems.map((it) => bindExpr(it, scope, state, { allowAgg: false }));
+
+        let filterExpr: BoundExpr | undefined;
+        if (node.filter) {
+          const whereClauseNode =
+            node.filter.where.type === "paren_expr" ? node.filter.where.expr : node.filter.where;
+          filterExpr = bindExpr(whereClauseNode.expr, scope, state, { allowAgg: false });
+        }
+        const collation = boundArgs.length > 0 ? exprCollation(boundArgs[0]!) : "BINARY";
+        const call: BoundAggCall = {
+          func: fnName,
+          isStar,
+          distinct,
+          args: boundArgs,
+          filter: filterExpr,
+          collation,
+        };
+        let aggIdx = opts.aggCollector.aggregates.findIndex((existing) =>
+          aggCallEquals(existing, call),
+        );
+        if (aggIdx < 0) {
+          aggIdx = opts.aggCollector.aggregates.length;
+          opts.aggCollector.aggregates.push(call);
+        }
+        const outAff: Affinity =
+          fnName === "count"
+            ? "INTEGER"
+            : fnName === "avg" || fnName === "total"
+              ? "REAL"
+              : fnName === "group_concat"
+                ? "TEXT"
+                : fnName === "min" || fnName === "max"
+                  ? boundArgs[0]
+                    ? (exprAffinity(boundArgs[0]) ?? "BLOB")
+                    : "BLOB"
+                  : "NUMERIC";
+        // 負のインデックス -(aggIdx + 1) を仮プレースホルダとして返し、
+        // バインド完了後の `rewriteForAggregateOutput` で `groupBy.length + aggIdx` へ確定解決する。
+        return {
+          kind: "col",
+          index: -(aggIdx + 1),
+          affinity: outAff,
+          collation,
+        };
+      }
+
+      if (node.filter) {
+        throw new SqlError("FILTER clause may only be used with aggregate functions");
+      }
+      if (!KNOWN_SCALAR_FUNCS.has(fnName)) {
+        throw new SqlError(`no such function: ${node.name.name}`);
+      }
+      if (isStar) {
+        throw new SqlError(`wrong number of arguments to function ${fnName}()`);
+      }
+      const boundArgs = rawItems.map((a) => bindExpr(a, scope, state, opts));
+      return { kind: "func", name: fnName, args: boundArgs };
+    }
+
+    case "raise_expr":
+      throw new UnsupportedError("RAISE() expression");
+
+    default:
+      throw new UnsupportedError(`expression node "${node.type}"`);
+  }
+}
+
+function bindScalarSubquery(selectNode: Node, scope: BindScope, state: BindState): BoundExpr {
+  const subPlan = state.hooks.bindQueryNode(selectNode, state, [scope, ...scope.outerScopes]);
+  if (subPlan.schema.length !== 1) {
+    throw new SqlError(`sub-select returns ${subPlan.schema.length} columns - expected 1`);
+  }
+  const col = subPlan.schema[0]!;
+  return {
+    kind: "scalar_subquery",
+    query: subPlan,
+    correlated: planHasOuterRef(subPlan),
+    outputAffinity: col.affinity,
+    outputCollation: col.collation,
+  };
+}
+
+function bindInRhs(
+  left: BoundExpr,
+  rhsNode: Node,
+  negated: boolean,
+  scope: BindScope,
+  state: BindState,
+  opts: BindExprOptions,
+): BoundExpr {
+  if (rhsNode.type === "paren_expr") {
+    const inner = rhsNode.expr;
+    if (inner.type === "select_stmt" || inner.type === "compound_select_stmt") {
+      const subPlan = state.hooks.bindQueryNode(inner, state, [scope, ...scope.outerScopes]);
+      if (subPlan.schema.length !== 1) {
+        throw new SqlError(`sub-select returns ${subPlan.schema.length} columns - expected 1`);
+      }
+      const col = subPlan.schema[0]!;
+      return {
+        kind: "in_subquery",
+        expr: left,
+        query: subPlan,
+        negated,
+        correlated: planHasOuterRef(subPlan),
+        rhsAffinity: col.affinity,
+        rhsCollation: col.collation,
+      };
+    }
+    if (inner.type === "list_expr") {
+      const list = (inner.items as Node[]).map((it) => bindExpr(it, scope, state, opts));
+      return { kind: "in_list", expr: left, list, negated };
+    }
+    return { kind: "in_list", expr: left, list: [bindExpr(inner, scope, state, opts)], negated };
+  }
+  if (rhsNode.type === "identifier" || rhsNode.type === "member_expr") {
+    const { name } = unwrapSchemaObject(rhsNode);
+    let subPlan = state.hooks.bindTableRefToScan(name, name, state);
+    if (subPlan.kind === "scan" && subPlan.table.rowidMode === "hidden_rowid") {
+      const userCols = subPlan.columns.filter((c) => !c.isRowid);
+      const userSchema = userCols.map((c) => ({
+        name: c.name,
+        tableName: name,
+        affinity: c.affinity,
+        collation: c.collation,
+        hasCollation: true,
+      }));
+      subPlan = {
+        ...subPlan,
+        columns: userCols,
+        schema: userSchema,
+      };
+    }
+    if (subPlan.schema.length !== 1) {
+      throw new SqlError(`sub-select returns ${subPlan.schema.length} columns - expected 1`);
+    }
+    const col = subPlan.schema[0]!;
+    return {
+      kind: "in_subquery",
+      expr: left,
+      query: subPlan,
+      negated,
+      correlated: false,
+      rhsAffinity: col.affinity,
+      rhsCollation: col.collation,
+    };
+  }
+  throw new UnsupportedError("table-valued function in IN clause");
+}

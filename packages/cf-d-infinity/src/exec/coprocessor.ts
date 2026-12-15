@@ -11,6 +11,7 @@ import {
   DEFAULT_BATCH_SIZE,
   compact,
   emptyBatch,
+  estimateBytes,
   fromRows,
   getColumnValue,
   withSelection,
@@ -37,6 +38,7 @@ import type {
   SyncMvccReadable,
   TableSchema,
 } from "../contracts/phase1";
+import { ResourceLimitError } from "../errors";
 import type { HlcBytes } from "../hlc";
 import {
   compareValues,
@@ -265,6 +267,32 @@ export function compareOrderByKeys(
   return 0;
 }
 
+/** ブロッキング演算子・Coprocessor・DML バッファの既定メモリ上限 (32 MiB)。 */
+export const DEFAULT_MAX_OPERATOR_BYTES = 32 * 1024 * 1024;
+
+/** 単一 SqlValue のおおよそのヒープ使用量 (バイト) を返す (`batch.ts` の `estimateBytes` と整合)。 */
+export function estimateValueBytes(v: SqlValue): number {
+  if (v === null) return 8;
+  switch (v.tag) {
+    case "int":
+    case "real":
+      return 24;
+    case "text":
+      return 32 + v.value.length * 2;
+    case "blob":
+      return 40 + v.value.byteLength;
+  }
+}
+
+/** 1 行 (`SqlValue[]`) のおおよそのヒープ使用量 (バイト) を返す。 */
+export function estimateRowBytes(row: readonly SqlValue[]): number {
+  let bytes = 48 + row.length * 8;
+  for (let i = 0; i < row.length; i++) {
+    bytes += estimateValueBytes(row[i]!);
+  }
+  return bytes;
+}
+
 /** 同期ハッシュ集約ステート (Coprocessor PartialAgg と Worker Full/Final HashAgg の単一実装)。 */
 export class SyncHashAggState {
   private readonly groups = new Map<
@@ -272,9 +300,12 @@ export class SyncHashAggState {
     {
       readonly groupKeys: SqlValue[];
       readonly accs: AggAccumulator[];
-      readonly bareValues: SqlValue[];
+      bareValues: SqlValue[];
     }
   >();
+  /** 単一 MIN / MAX 集約のインデックス (ちょうど 1 つある場合のみ >= 0、なければ -1)。 */
+  private readonly minMaxDriverIdx: number;
+  private approxBytes = 0;
 
   constructor(
     private readonly groupBy: readonly BoundExpr[],
@@ -282,7 +313,27 @@ export class SyncHashAggState {
     private readonly aggregates: readonly BoundAggCall[],
     private readonly bareExprs: readonly BoundExpr[],
     private readonly hasGroupBy: boolean,
-  ) {}
+    private readonly maxMemoryBytes: number = DEFAULT_MAX_OPERATOR_BYTES,
+  ) {
+    let found = -1;
+    let count = 0;
+    for (let i = 0; i < aggregates.length; i++) {
+      const fn = aggregates[i]!.func;
+      if (fn === "min" || fn === "max") {
+        found = i;
+        count++;
+      }
+    }
+    this.minMaxDriverIdx = count === 1 ? found : -1;
+  }
+
+  private checkMemoryBudget(): void {
+    if (this.approxBytes > this.maxMemoryBytes) {
+      throw new ResourceLimitError(
+        `hash aggregate memory limit exceeded (${this.approxBytes} > ${this.maxMemoryBytes} bytes)`,
+      );
+    }
+  }
 
   private getOrCreateGroup(
     key: string,
@@ -291,14 +342,30 @@ export class SyncHashAggState {
   ): { groupKeys: SqlValue[]; accs: AggAccumulator[]; bareValues: SqlValue[] } {
     let entry = this.groups.get(key);
     if (!entry) {
+      const accs = this.aggregates.map((call) => createAggAccumulator(call));
       entry = {
         groupKeys,
-        accs: this.aggregates.map((call) => createAggAccumulator(call)),
+        accs,
         bareValues,
       };
       this.groups.set(key, entry);
+      this.approxBytes +=
+        96 +
+        key.length * 2 +
+        estimateRowBytes(groupKeys) +
+        estimateRowBytes(bareValues) +
+        accs.reduce((s, a) => s + a.estimateBytes(), 0);
+      this.checkMemoryBudget();
     }
     return entry;
+  }
+
+  private evalBareExprs(row: readonly SqlValue[], ctx: EvalContext): SqlValue[] {
+    const bareVals: SqlValue[] = new Array(this.bareExprs.length);
+    for (let i = 0; i < this.bareExprs.length; i++) {
+      bareVals[i] = evalExprSync(this.bareExprs[i]!, row, ctx);
+    }
+    return bareVals;
   }
 
   /** 生入力バッチの 1 行を直接アキュムレートする (full / partial モード用)。 */
@@ -307,15 +374,11 @@ export class SyncHashAggState {
     for (let i = 0; i < this.groupBy.length; i++) {
       gVals[i] = evalExprSync(this.groupBy[i]!, row, ctx);
     }
-    const key =
-      this.groupBy.length === 0 ? "" : tupleHashKey(gVals, this.groupCollations);
+    const key = this.groupBy.length === 0 ? "" : tupleHashKey(gVals, this.groupCollations);
 
     let entry = this.groups.get(key);
     if (!entry) {
-      const bareVals: SqlValue[] = new Array(this.bareExprs.length);
-      for (let i = 0; i < this.bareExprs.length; i++) {
-        bareVals[i] = evalExprSync(this.bareExprs[i]!, row, ctx);
-      }
+      const bareVals = this.bareExprs.length > 0 ? this.evalBareExprs(row, ctx) : [];
       entry = this.getOrCreateGroup(key, gVals, bareVals);
     }
 
@@ -324,16 +387,30 @@ export class SyncHashAggState {
       if (call.filter) {
         if (toSqliteBool(evalExprSync(call.filter, row, ctx)) !== true) continue;
       }
+      const acc = entry.accs[i]!;
+      const beforeBytes = acc.estimateBytes();
+      let won = false;
       if (call.isStar) {
-        entry.accs[i]!.step([]);
+        won = acc.step([]);
       } else {
         const argVals: SqlValue[] = new Array(call.args.length);
         for (let a = 0; a < call.args.length; a++) {
           argVals[a] = evalExprSync(call.args[a]!, row, ctx);
         }
-        entry.accs[i]!.step(argVals);
+        won = acc.step(argVals);
+      }
+      const afterBytes = acc.estimateBytes();
+      if (afterBytes !== beforeBytes) {
+        this.approxBytes += afterBytes - beforeBytes;
+      }
+      // SQLite 単一 MIN/MAX 裸列規則: 勝者行が更新されたら裸列をその行の値で上書きする。
+      if (won && i === this.minMaxDriverIdx && this.bareExprs.length > 0) {
+        const prevBareBytes = estimateRowBytes(entry.bareValues);
+        entry.bareValues = this.evalBareExprs(row, ctx);
+        this.approxBytes += estimateRowBytes(entry.bareValues) - prevBareBytes;
       }
     }
+    this.checkMemoryBudget();
   }
 
   /** 非同期評価済みの値 (サブクエリ含有集約用) を直接アキュムレートする。 */
@@ -348,8 +425,20 @@ export class SyncHashAggState {
     const entry = this.getOrCreateGroup(key, groupKeys, bareValues);
     for (let i = 0; i < this.aggregates.length; i++) {
       if (!filterPassed[i]) continue;
-      entry.accs[i]!.step(aggArgVals[i]!);
+      const acc = entry.accs[i]!;
+      const beforeBytes = acc.estimateBytes();
+      const won = acc.step(aggArgVals[i]!);
+      const afterBytes = acc.estimateBytes();
+      if (afterBytes !== beforeBytes) {
+        this.approxBytes += afterBytes - beforeBytes;
+      }
+      if (won && i === this.minMaxDriverIdx && this.bareExprs.length > 0) {
+        const prevBareBytes = estimateRowBytes(entry.bareValues);
+        entry.bareValues = bareValues;
+        this.approxBytes += estimateRowBytes(bareValues) - prevBareBytes;
+      }
     }
+    this.checkMemoryBudget();
   }
 
   /** 生入力バッチをまとめてアキュムレートする。 */
@@ -367,21 +456,35 @@ export class SyncHashAggState {
     if (batch.rowCount === 0) return;
     const gLen = this.groupBy.length;
     const aLen = this.aggregates.length;
+    const bLen = this.bareExprs.length;
     const scratch: SqlValue[] = new Array(batch.columns.length);
     for (let r = 0; r < batch.rowCount; r++) {
       readRowInto(batch, r, scratch);
       const gVals = scratch.slice(0, gLen);
+      const bVals = bLen > 0 ? scratch.slice(gLen + aLen, gLen + aLen + bLen) : [];
       const key = gLen === 0 ? "" : tupleHashKey(gVals, this.groupCollations);
-      const entry = this.getOrCreateGroup(key, gVals, []);
+      const entry = this.getOrCreateGroup(key, gVals, bVals);
       for (let i = 0; i < aLen; i++) {
-        entry.accs[i]!.mergePartial(scratch[gLen + i] ?? null);
+        const acc = entry.accs[i]!;
+        const beforeBytes = acc.estimateBytes();
+        const won = acc.mergePartial(scratch[gLen + i] ?? null);
+        const afterBytes = acc.estimateBytes();
+        if (afterBytes !== beforeBytes) {
+          this.approxBytes += afterBytes - beforeBytes;
+        }
+        if (won && i === this.minMaxDriverIdx && bLen > 0) {
+          const prevBareBytes = estimateRowBytes(entry.bareValues);
+          entry.bareValues = bVals;
+          this.approxBytes += estimateRowBytes(bVals) - prevBareBytes;
+        }
       }
+      this.checkMemoryBudget();
     }
   }
 
-  /** Coprocessor 出口向けの部分状態バッチ `[...groupKeys, ...encodePartial()]` を出力する。 */
+  /** Coprocessor 出口向けの部分状態バッチ `[...groupKeys, ...encodePartial(), ...bareValues]` を出力する。 */
   emitPartialBatch(): Batch {
-    const width = this.groupBy.length + this.aggregates.length;
+    const width = this.groupBy.length + this.aggregates.length + this.bareExprs.length;
     if (this.groups.size === 0) {
       return emptyBatch(Array.from({ length: width }, () => "mixed"));
     }
@@ -389,9 +492,16 @@ export class SyncHashAggState {
     for (const entry of this.groups.values()) {
       const out: SqlValue[] = [...entry.groupKeys];
       for (const acc of entry.accs) out.push(acc.encodePartial());
+      for (const bv of entry.bareValues) out.push(bv);
       rows.push(out);
     }
-    return fromRows(rows);
+    const batch = fromRows(rows);
+    if (estimateBytes(batch) > this.maxMemoryBytes) {
+      throw new ResourceLimitError(
+        `partial aggregate output exceeds memory limit (${estimateBytes(batch)} > ${this.maxMemoryBytes} bytes)`,
+      );
+    }
+    return batch;
   }
 
   /** 最終集約結果バッチ `[...groupKeys, ...finalize(), ...bareValues]` を出力する。 */
@@ -427,19 +537,22 @@ interface TopNEntry {
   readonly row: SqlValue[];
   readonly keys: SqlValue[];
   readonly seq: number;
+  readonly bytes: number;
 }
 
 /**
  * 最大ヒープによる有界 Top-N ステート (Coprocessor 局所 TopN と Worker 最終 TopN の単一実装)。
- * メモリ使用量を O(capacity) に抑え、タイブレークに投入順 seq を使うことで安定性を保つ。
+ * メモリ使用量を O(capacity) かつ `maxMemoryBytes` 以内に抑え、タイブレークに投入順 seq を使うことで安定性を保つ。
  */
 export class SyncTopNState {
   private readonly heap: TopNEntry[] = [];
   private seq = 0;
+  private approxBytes = 0;
 
   constructor(
     private readonly orderBy: readonly OrderByItem[],
     private readonly capacity: number,
+    private readonly maxMemoryBytes: number = DEFAULT_MAX_OPERATOR_BYTES,
   ) {}
 
   private isWorse(a: TopNEntry, b: TopNEntry): boolean {
@@ -482,14 +595,27 @@ export class SyncTopNState {
 
   feedRow(row: SqlValue[], keys: SqlValue[]): void {
     if (this.capacity <= 0) return;
-    const entry: TopNEntry = { row, keys, seq: this.seq++ };
+    const bytes = 48 + estimateRowBytes(row) + estimateRowBytes(keys);
+    const entry: TopNEntry = { row, keys, seq: this.seq++, bytes };
     if (this.heap.length < this.capacity) {
       this.heap.push(entry);
+      this.approxBytes += bytes;
+      if (this.approxBytes > this.maxMemoryBytes) {
+        throw new ResourceLimitError(
+          `top-N memory limit exceeded (${this.approxBytes} > ${this.maxMemoryBytes} bytes)`,
+        );
+      }
       this.siftUp(this.heap.length - 1);
       return;
     }
     if (this.isWorse(this.heap[0]!, entry)) {
+      this.approxBytes += bytes - this.heap[0]!.bytes;
       this.heap[0] = entry;
+      if (this.approxBytes > this.maxMemoryBytes) {
+        throw new ResourceLimitError(
+          `top-N memory limit exceeded (${this.approxBytes} > ${this.maxMemoryBytes} bytes)`,
+        );
+      }
       this.siftDown(0);
     }
   }
@@ -523,52 +649,106 @@ export class SyncTopNState {
 
 // ---- 3. RegionDO 同期 CoprocessorRunner 実装 ----
 
+/** `plan.limit` 付きの複数ページ再開時に残り上限を `resumeKey` 末尾へ付加するマジックトレイラ。 */
+const LIMIT_RESUME_MAGIC = new Uint8Array([0x44, 0x49, 0x4e, 0x46, 0x4c, 0x49, 0x4d, 0x01]);
+const LIMIT_RESUME_TRAILER_LEN = 4 + LIMIT_RESUME_MAGIC.length;
+
+function encodeLimitResumeKey(rawKey: Uint8Array, remainingLimit: number): Uint8Array {
+  const out = new Uint8Array(rawKey.length + LIMIT_RESUME_TRAILER_LEN);
+  out.set(rawKey, 0);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(rawKey.length, remainingLimit >>> 0, false);
+  out.set(LIMIT_RESUME_MAGIC, rawKey.length + 4);
+  return out;
+}
+
+function decodeLimitResumeKey(
+  resumeKey: Uint8Array | null,
+  planLimit: number | undefined,
+): { rawKey: Uint8Array | null; remainingLimit: number | undefined } {
+  if (planLimit === undefined) {
+    return { rawKey: resumeKey, remainingLimit: undefined };
+  }
+  const baseLimit = Math.max(0, Math.trunc(planLimit));
+  if (!resumeKey || resumeKey.length <= LIMIT_RESUME_TRAILER_LEN) {
+    return { rawKey: resumeKey, remainingLimit: baseLimit };
+  }
+  const magicOffset = resumeKey.length - LIMIT_RESUME_MAGIC.length;
+  for (let i = 0; i < LIMIT_RESUME_MAGIC.length; i++) {
+    if (resumeKey[magicOffset + i] !== LIMIT_RESUME_MAGIC[i]) {
+      return { rawKey: resumeKey, remainingLimit: baseLimit };
+    }
+  }
+  const countOffset = resumeKey.length - LIMIT_RESUME_TRAILER_LEN;
+  const dv = new DataView(resumeKey.buffer, resumeKey.byteOffset + countOffset, 4);
+  const storedRemaining = dv.getUint32(0, false);
+  return {
+    rawKey: resumeKey.subarray(0, countOffset),
+    remainingLimit: Math.min(baseLimit, storedRemaining),
+  };
+}
+
 function intersectResumeSpan(
-  ownedSpan: KeySpan,
+  span: KeySpan,
   resumeKey: Uint8Array | null,
   reverse: boolean,
 ): KeySpan | null {
-  if (!resumeKey) return ownedSpan;
+  if (!resumeKey) return span;
   if (!reverse) {
-    const startKey = compareBytes(resumeKey, ownedSpan.startKey) > 0 ? resumeKey : ownedSpan.startKey;
-    return compareBytes(startKey, ownedSpan.endKey) < 0 ? { startKey, endKey: ownedSpan.endKey } : null;
+    const startKey = compareBytes(resumeKey, span.startKey) > 0 ? resumeKey : span.startKey;
+    return compareBytes(startKey, span.endKey) < 0 ? { startKey, endKey: span.endKey } : null;
   }
-  const endKey = compareBytes(resumeKey, ownedSpan.endKey) < 0 ? resumeKey : ownedSpan.endKey;
-  return compareBytes(ownedSpan.startKey, endKey) < 0 ? { startKey: ownedSpan.startKey, endKey } : null;
+  const endKey = compareBytes(resumeKey, span.endKey) < 0 ? resumeKey : span.endKey;
+  return compareBytes(span.startKey, endKey) < 0 ? { startKey: span.startKey, endKey } : null;
 }
 
 /**
  * D∞ v2 RegionDO 同期 Coprocessor 実行器 (`CoprocessorRunner<V2CoprocessorPlan>`)。
- * - `SyncMvccReadable` の同期カーソルを走査し、共有同期カーネル (Filter / Project / PartialAgg / TopN) を適用する。
+ * - 呼び出し側でクリップ済み・昇順・互いに素な `readSpans` 配列を単一のステートと単一の `resumeKey` で走査する。
+ * - `exactHeaderMatched` 時も `readSpans` の外を一切読まない。
+ * - `plan.limit > batchLimit` の多段ページングでも残り件数を正確に追跡し、上限到達時に即停止する。
  * - 返却する `Batch` は必ず `compact()` 済み (selection なし) を保証する。
  */
 export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   store: SyncMvccReadable,
-  ownedSpan: KeySpan,
+  readSpans: readonly KeySpan[],
   readTs: HlcBytes,
   plan: V2CoprocessorPlan,
   resumeKey: Uint8Array | null,
+  maxBatchRows?: number,
 ): CoprocessorExecResult => {
+  if (readSpans.length === 0) {
+    return { batch: emptyBatch(plan.outputTypes), nextResumeKey: null };
+  }
+
   const reverse = Boolean(plan.reverse);
-  const effectiveSpan = intersectResumeSpan(ownedSpan, resumeKey, reverse);
-  if (!effectiveSpan) {
+  const isBlocking = plan.partialAgg !== undefined || plan.topN !== undefined;
+  const batchLimit =
+    maxBatchRows !== undefined && maxBatchRows > 0 ? Math.trunc(maxBatchRows) : DEFAULT_BATCH_SIZE;
+  const maxMemBytes = plan.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
+
+  const { rawKey: rawResumeKey, remainingLimit } = decodeLimitResumeKey(
+    resumeKey,
+    isBlocking ? undefined : plan.limit,
+  );
+  if (!isBlocking && remainingLimit !== undefined && remainingLimit <= 0) {
     return { batch: emptyBatch(plan.outputTypes), nextResumeKey: null };
   }
 
   const evalCtx: EvalContext = { params: plan.params, nowMs: plan.nowMs };
-  const isBlocking = plan.partialAgg !== undefined || plan.topN !== undefined;
 
   const partialAggState = plan.partialAgg
     ? new SyncHashAggState(
         plan.partialAgg.groupBy,
         plan.partialAgg.groupCollations,
         plan.partialAgg.aggregates,
-        [],
+        plan.partialAgg.bareExprs ?? [],
         plan.partialAgg.hasGroupBy,
+        maxMemBytes,
       )
     : undefined;
   const topNState = plan.topN
-    ? new SyncTopNState(plan.topN.orderBy, plan.topN.limit)
+    ? new SyncTopNState(plan.topN.orderBy, plan.topN.limit, maxMemBytes)
     : undefined;
 
   const scanWidth =
@@ -588,15 +768,14 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
     return batch;
   };
 
-  const cursor = store.openCursor(effectiveSpan, readTs, reverse);
   const outRows: SqlValue[][] = [];
   let rawBuf: SqlValue[][] = [];
   let lastKey: Uint8Array | null = null;
-  let exhausted = false;
+  let stoppedEarly = false;
   const maxStreamRows =
-    !isBlocking && plan.limit !== undefined
-      ? Math.min(DEFAULT_BATCH_SIZE, Math.max(0, plan.limit))
-      : DEFAULT_BATCH_SIZE;
+    !isBlocking && remainingLimit !== undefined
+      ? Math.min(batchLimit, remainingLimit)
+      : batchLimit;
 
   const flushRawBuf = (): void => {
     if (rawBuf.length === 0) return;
@@ -618,44 +797,49 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
     }
   };
 
-  try {
-    for (;;) {
-      if (!isBlocking && outRows.length >= maxStreamRows) break;
-      const entry = cursor.next();
-      if (!entry) {
-        exhausted = true;
-        break;
-      }
-      lastKey = entry.key;
+  const spanCount = readSpans.length;
+  for (let idx = 0; idx < spanCount && !stoppedEarly; idx++) {
+    const sp = reverse ? readSpans[spanCount - 1 - idx]! : readSpans[idx]!;
+    const effectiveSpan = intersectResumeSpan(sp, rawResumeKey, reverse);
+    if (!effectiveSpan) continue;
 
-      // 広域 d/ 走査時はテーブル ID および kind (=0 データ行 / indexId ローカル索引) を先に弾く
-      if (!plan.exactHeaderMatched) {
-        if (plan.scanKind === "table") {
-          if (!matchesDataHeader(entry.key, plan.table.tableId, 0)) continue;
-        } else if (plan.index && plan.index.kind === "local") {
-          if (!matchesDataHeader(entry.key, plan.table.tableId, plan.index.indexId)) continue;
+    const cursor = store.openCursor(effectiveSpan, readTs, reverse);
+    try {
+      for (;;) {
+        if (!isBlocking && outRows.length >= maxStreamRows) {
+          stoppedEarly = true;
+          break;
+        }
+        const entry = cursor.next();
+        if (!entry) break;
+        lastKey = entry.key;
+
+        if (!plan.exactHeaderMatched) {
+          if (plan.scanKind === "table") {
+            if (!matchesDataHeader(entry.key, plan.table.tableId, 0)) continue;
+          } else if (plan.index && plan.index.kind === "local") {
+            if (!matchesDataHeader(entry.key, plan.table.tableId, plan.index.indexId)) continue;
+          }
+        }
+
+        const decoded =
+          plan.scanKind === "table"
+            ? decodeTableRowSlots(entry.value, plan.table, plan.outputSlots)
+            : decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? []);
+
+        rawBuf.push(decoded);
+
+        const chunkCap = isBlocking
+          ? batchLimit
+          : Math.max(1, maxStreamRows - outRows.length);
+        if (rawBuf.length >= chunkCap) {
+          flushRawBuf();
         }
       }
-
-      const decoded =
-        plan.scanKind === "table"
-          ? decodeTableRowSlots(entry.value, plan.table, plan.outputSlots)
-          : decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? []);
-
-      rawBuf.push(decoded);
-
-      // 非ブロッキング走査では残り枠 (maxStreamRows - outRows.length) 以内でフラッシュするため、
-      // lastKey より前の行を取りこぼすことなく正確に resumeKey で再開できる。
-      const chunkCap = isBlocking
-        ? DEFAULT_BATCH_SIZE
-        : Math.max(1, maxStreamRows - outRows.length);
-      if (rawBuf.length >= chunkCap) {
-        flushRawBuf();
-      }
+      flushRawBuf();
+    } finally {
+      cursor.close();
     }
-    flushRawBuf();
-  } finally {
-    cursor.close();
   }
 
   if (partialAggState) {
@@ -670,11 +854,20 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
 
   const batch =
     outRows.length === 0 ? emptyBatch(plan.outputTypes) : compact(fromRows(outRows));
+
+  const nextRemaining =
+    remainingLimit !== undefined ? remainingLimit - outRows.length : undefined;
+
+  if (
+    !stoppedEarly ||
+    lastKey === null ||
+    (nextRemaining !== undefined && nextRemaining <= 0)
+  ) {
+    return { batch, nextResumeKey: null };
+  }
+
+  const rawNextKey = reverse ? lastKey : nextKeyAfter(lastKey);
   const nextResumeKey =
-    exhausted || lastKey === null || (plan.limit !== undefined && outRows.length >= plan.limit)
-      ? null
-      : reverse
-        ? lastKey
-        : nextKeyAfter(lastKey);
+    nextRemaining !== undefined ? encodeLimitResumeKey(rawNextKey, nextRemaining) : rawNextKey;
   return { batch, nextResumeKey };
 };

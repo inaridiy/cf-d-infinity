@@ -26,6 +26,8 @@ export interface OutputColumn {
   readonly tableName?: string;
   readonly affinity: Affinity;
   readonly collation: Collation;
+  /** 列参照や明示 COLLATE に由来する照合順序を持つ場合 true (複合クエリ照合解決用)。 */
+  readonly hasCollation?: boolean;
 }
 
 export interface OrderByItem {
@@ -118,6 +120,8 @@ export type LogicalPlan =
   | {
       readonly kind: "distinct";
       readonly input: LogicalPlan;
+      /** 重複排除キーとする先頭列数 (未指定時は schema.length 全列)。SELECT DISTINCT ... ORDER BY 非選択列用。 */
+      readonly keyCount?: number;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -146,6 +150,8 @@ export interface CoprocessorPartialAggSpec {
   readonly groupBy: readonly BoundExpr[];
   readonly groupCollations: readonly Collation[];
   readonly aggregates: readonly BoundAggCall[];
+  /** 単一 MIN/MAX 等に伴う裸列式 (2 段階 Partial/Final 間で勝者行の値を伝播)。 */
+  readonly bareExprs?: readonly BoundExpr[];
   readonly hasGroupBy: boolean;
 }
 
@@ -170,6 +176,7 @@ export interface V2CoprocessorPlan extends CoprocessorPlanBase {
   readonly partialAgg?: CoprocessorPartialAggSpec;
   readonly topN?: CoprocessorTopNSpec;
   readonly limit?: number;
+  readonly maxMemoryBytes?: number;
   readonly params: readonly SqlValue[];
   readonly nowMs?: number;
 }
@@ -294,6 +301,7 @@ export type PhysicalPlan =
   | {
       readonly kind: "distinct";
       readonly input: PhysicalPlan;
+      readonly keyCount?: number;
       readonly schema: readonly OutputColumn[];
     }
   | {
