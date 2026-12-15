@@ -5,7 +5,7 @@
 #   witness: 到達可能性 (not(到達したい状態) で反例 = vacuous でない確認)
 #   tests:   quint test による決定的シナリオ通過
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 
 if [ -d "$PWD/.tools/jdk" ]; then
   export JAVA_HOME="$PWD/.tools/jdk"
@@ -16,11 +16,11 @@ elif [ -d "/home/inaridiy/newsqloncf/specs/.tools/jdk" ]; then
 fi
 
 if [ -x "$PWD/node_modules/.bin/quint" ]; then
-  QUINT="$PWD/node_modules/.bin/quint"
+  QUINT=("$PWD/node_modules/.bin/quint")
 elif [ -x "/home/inaridiy/newsqloncf/specs/node_modules/.bin/quint" ]; then
-  QUINT="/home/inaridiy/newsqloncf/specs/node_modules/.bin/quint"
+  QUINT=("/home/inaridiy/newsqloncf/specs/node_modules/.bin/quint")
 else
-  QUINT="npx quint"
+  QUINT=(npx quint)
 fi
 
 pass=0; fail=0
@@ -33,43 +33,80 @@ if [ -n "${TLC_CONFIG:-}" ]; then tlc_config=(--tlc-config="$TLC_CONFIG"); fi
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 server=(--server-endpoint="localhost:$port")
 
-verdict() {
-  if printf '%s\n' "$1" | grep -q '\[violation\]'; then echo violation
-  elif printf '%s\n' "$1" | grep -q '\[ok\] No violation found'; then echo ok
-  else echo none; fi
-}
-
+# TLC は invariant 以外のエラーでも [violation] を返す。反例の種類と探索完了を確認する。
 verify_expect() {
-  local expect=$1 file=$2 mod=$3 inv=$4 label=${5:-"green   "} out
-  out=$($QUINT verify --backend=tlc "${server[@]}" ${tlc_config[@]+"${tlc_config[@]}"} --main="$mod" --invariant="$inv" "$file" 2>&1)
-  local states got
-  states=$(printf '%s\n' "$out" | grep -oE '[0-9,]+ distinct states found' | tail -1)
-  got=$(verdict "$out")
-  case "$expect:$got" in
-    ok:ok) ok "green    $mod $inv ($states)" ;;
-    ok:violation) bad "green    $mod $inv (violation found)"; printf '%s\n' "$out" | tail -8 ;;
-    violation:violation) ok "$label $mod $inv ($states)" ;;
-    violation:ok) bad "$label $mod $inv (no violation found)"; printf '%s\n' "$out" | tail -8 ;;
-    *) bad "$label $mod $inv (no verdict: checker failed)"; printf '%s\n' "$out" | tail -10 ;;
-  esac
+  local expect=$1 file=$2 mod=$3 inv=$4 label=${5:-green} out states elapsed started=$SECONDS rc=0
+  out=$("${QUINT[@]}" verify --backend=tlc --verbosity=3 "${server[@]}" "${tlc_config[@]}" \
+    --main="$mod" --invariant="$inv" "$file" 2>&1) || rc=$?
+  states=$(grep -oE '[0-9,]+ distinct states found' <<<"$out" | tail -1)
+  elapsed=$(grep -oE "\[[a-z]+\].*\([0-9]+ms\)" <<<"$out" | grep -oE "[0-9]+ms" | tail -1)
+  local summary="$label $mod $inv ($states, TLC ${elapsed:-?}, total $((SECONDS-started))s)"
+  if [[ -n "$states" && "$expect" == ok && $rc == 0 &&
+        "$out" == *'0 states left on queue.'* && "$out" == *'[ok] No violation found'* ]]; then
+    ok "$summary"
+  elif [[ -n "$states" && "$expect" == violation && $rc != 0 &&
+          "$out" == *'Invariant q_inv is violated.'* && "$out" == *'[violation]'* ]]; then
+    ok "$summary"
+  else
+    bad "$summary (expected $expect)"
+    tail -30 <<<"$out"
+  fi
 }
 green()   { verify_expect ok "$@"; }
-red()     { verify_expect violation "$@" "red     "; }
-witness() { verify_expect violation "$@" "witness "; }
+red()     { verify_expect violation "$@" red; }
+witness() { verify_expect violation "$@" witness; }
 
 tests() {
   local file=$1 mod=$2 out
-  out=$($QUINT test --main="$mod" "$file" 2>&1)
-  if printf '%s\n' "$out" | grep -qE 'failed|error'; then
-    bad "test     $mod"
-    printf '%s\n' "$out" | grep -E 'failed|Error|error' | head -5
+  if out=$("${QUINT[@]}" test --main="$mod" "$file" 2>&1) && [[ $out =~ ([1-9][0-9]*)' passing' ]]; then
+    ok "test $mod (${BASH_REMATCH[1]} passing)"
   else
-    ok "test     $mod ($(printf '%s\n' "$out" | grep -oE '[0-9]+ passing'))"
+    bad "test $mod"
+    tail -20 <<<"$out"
   fi
 }
 
 echo "== D∞ v2 Quint/TLC verification =="
-# Phase 0 models (Q1, Q2, Q3, Q7) will be registered here.
+
+q1=q1_mvcc_storage_gc
+green "$q1.qnt" "$q1" safe
+red "$q1.qnt" q1_red_flush_by_c walComplete
+red "$q1.qnt" q1_red_gc_early snapshotExact
+red "$q1.qnt" q1_red_ignore_tombstone snapshotExact
+witness "$q1.qnt" "$q1" noLateRead
+tests "$q1.qnt" "$q1"
+
+q2=q2_txdo_2pc_serializable
+green "$q2.qnt" "$q2" safe
+red "$q2.qnt" q2_red_no_read_intent serializable
+red "$q2.qnt" q2_red_async_finalize postCommitVisible
+red "$q2.qnt" q2_red_no_hlc_ceiling serializable
+red "$q2.qnt" q2_red_gc_before_ack atomicOutcome
+red "$q2.qnt" q2_red_no_empty_check serializable
+red "$q2.qnt" q2_red_read_through_intent serializable
+witness "$q2.qnt" "$q2" noVisibleCommit
+witness "$q2.qnt" "$q2" noAbort
+tests "$q2.qnt" "$q2"
+
+q3=q3_split_lr_cutover
+green "$q3.qnt" "$q3" safe
+red "$q3.qnt" q3_red_parent_self_unfence singleOwner
+red "$q3.qnt" q3_red_drain_skips_read_intent zeroLiveStateMoved
+red "$q3.qnt" q3_red_no_clock_inherit historyAndClockPreserved
+red "$q3.qnt" q3_red_no_history_sst historyAndClockPreserved
+red "$q3.qnt" q3_red_duplicate_split singleOwner
+witness "$q3.qnt" "$q3" noCommit
+witness "$q3.qnt" "$q3" noResume
+tests "$q3.qnt" "$q3"
+
+q7=q7_composite_system
+green "$q7.qnt" "$q7" compositeSafe
+red "$q7.qnt" q7_red_cutover_with_intent atomicOutcome
+witness "$q7.qnt" q7_red_cutover_with_intent noLostHalf
+red "$q7.qnt" q7_red_ddl_ignores_split schemaMonotonic
+red "$q7.qnt" q7_red_stale_route_double_read noDuplicateRowOwnership
+witness "$q7.qnt" "$q7" noJourney
+tests "$q7.qnt" "$q7"
 
 printf '\nPassed: %d, Failed: %d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
