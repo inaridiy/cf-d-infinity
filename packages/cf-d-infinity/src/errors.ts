@@ -29,12 +29,29 @@ export class ConflictError extends SqlError {
   }
 }
 
+/** 制約違反 (PRIMARY KEY / UNIQUE / NOT NULL / CHECK)。再試行せず即座に利用者へ返す。 */
+export class ConstraintError extends SqlError {
+  constructor(detail: string) {
+    super(detail, "SQLITE_CONSTRAINT");
+    this.name = "ConstraintError";
+  }
+}
+
+/** 要求の readTs が GC 済み (lowWater 未満) のためスナップショット読取不可。 */
+export class SnapshotTooOldError extends SqlError {
+  constructor(detail: string) {
+    super(`snapshot too old: ${detail}`, "SQLITE_BUSY");
+    this.name = "SnapshotTooOldError";
+  }
+}
+
 /** 要求のキー範囲または epoch が Region の所有範囲と一致しない。経路表を取り直して再送する。 */
 export class NotOwnerError extends Error {
   constructor(
     readonly regionId: string,
     readonly epoch: number,
     message = `not owner of range on ${regionId} at epoch ${epoch}`,
+    readonly retiredOrUninitialized: boolean = false,
   ) {
     super(message);
     this.name = "NotOwnerError";

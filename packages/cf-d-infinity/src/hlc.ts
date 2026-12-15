@@ -228,13 +228,16 @@ export class HlcClock {
   /**
    * 他のノード・取引から受け取った HLC を観測し、
    * 前回のローカル HLC と相手 HLC の両方より厳密に大きい HLC を返す。
-   * 相手の物理時刻がローカル物理時刻より maxClockAheadMs を超えて先行している場合は拒否する。
+   * 未決定の要求では相手の物理時刻が基準 (max(pt, lastPhysical)) より maxClockAheadMs を超えて先行している場合に拒否する。
+   * 不可逆決定後の因果伝播 (2PC finalize / Split の clockFloor 継承) では `allowSkew: true` または `witnessCommitted` を使う。
    */
-  observe(remote: HlcBytes): HlcBytes {
+  observe(remote: HlcBytes, opts?: { allowSkew?: boolean }): HlcBytes {
     const r = decodeHlc(remote);
     const pt = this.readPhysicalMs();
 
-    if (r.physicalMs - pt > this.maxClockAheadMs) {
+    // ローカルが既に到達済みの lastPhysical 以下なら誤爆させず、
+    // 物理時計 pt から maxClockAheadMs を超えて前方へ押し上げる未決定要求のみ拒否する。
+    if (!opts?.allowSkew && r.physicalMs > this.lastPhysical && r.physicalMs - pt > this.maxClockAheadMs) {
       throw new ClockSkewError(r.physicalMs, pt, this.maxClockAheadMs);
     }
 
@@ -256,12 +259,20 @@ export class HlcClock {
       nextLogical = 0;
     }
 
-    // 論理カウンタ繰り上がりで許容スキューを超えた場合も拒否する。
-    if (nextPhysical - pt > this.maxClockAheadMs && nextPhysical > this.lastPhysical) {
+    // 論理カウンタ繰り上がりで許容スキューを超えた場合も、未決定要求では拒否する。
+    if (!opts?.allowSkew && nextPhysical > this.lastPhysical && nextPhysical - pt > this.maxClockAheadMs) {
       throw new ClockSkewError(nextPhysical, pt, this.maxClockAheadMs);
     }
 
     return this.commit(nextPhysical, nextLogical);
+  }
+
+  /**
+   * 不可逆決定済みの時刻 (2PC finalize の commitTs や Split 切替時の親 clockFloor) を無条件に吸収する。
+   * 三角不等式によるスキュー拒否で確定済み書込の適用を妨げないための専用入口。
+   */
+  witnessCommitted(remote: HlcBytes): HlcBytes {
+    return this.observe(remote, { allowSkew: true });
   }
 
   private readPhysicalMs(): number {

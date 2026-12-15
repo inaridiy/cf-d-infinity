@@ -16,6 +16,7 @@
 //   符号化することで、int64 ∪ float64 全体に対して ℝ の全順序と同型かつ完全に prefix-free になる。
 
 import {
+  INT64_MAX,
   INT64_MIN,
   asciiFold,
   compareBytes,
@@ -142,6 +143,9 @@ export function encodeKeyValue(
     asc = new Uint8Array([TAG_NULL]);
   } else if (v.tag === "int") {
     const n = v.value;
+    if (n < INT64_MIN || n > INT64_MAX) {
+      throw new RangeError(`int64 out of range in encodeKeyValue: ${n}`);
+    }
     if (n === 0n) {
       asc = new Uint8Array([TAG_ZERO]);
     } else {
@@ -344,8 +348,8 @@ export function decodeKeyTuple(
  * 正規表現上でハッシュするため、SQLite で等しい値 (5n と 5.0、0n と -0.0) は必ず同一スロットに入る。
  * FNV-1a 32-bit + Murmur3 fmix32 により連番キーでも 65,536 スロットに一様分散する。
  */
-export function slot16Of(val: SqlValue): number {
-  const encoded = encodeKeyValue(val, "ASC", "BINARY");
+export function slot16Of(val: SqlValue, collation: Collation = "BINARY"): number {
+  const encoded = encodeKeyValue(val, "ASC", collation);
   let h = 0x811c9dc5;
   for (let i = 0; i < encoded.length; i++) {
     h ^= encoded[i]!;

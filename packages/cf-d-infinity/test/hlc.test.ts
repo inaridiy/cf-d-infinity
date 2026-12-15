@@ -245,4 +245,25 @@ describe("HlcClock", () => {
     expect(decodeHlc(failingHlc.current())).toEqual({ physicalMs: 2_000_000, logical: 0 });
     expect(failingHlc.ceiling()).toBe(2_000_000);
   });
+
+  it("allows irreversible committed timestamps via witnessCommitted even past maxClockAheadMs, and uses max(pt, lastPhysical) as skew baseline", () => {
+    const rt = new VirtualRuntime(404, { startMs: 1_000_000 });
+    const clock = rt.makeClock(0);
+    const hlc = new HlcClock(clock, { maxClockAheadMs: 10_000 });
+
+    // 未決定要求 (observe) は +11s の先行時計を拒否する
+    const farAhead = encodeHlc(1_011_000, 3);
+    expect(() => hlc.observe(farAhead)).toThrow(ClockSkewError);
+
+    // 不可逆決定済み時刻 (2PC finalize / Split clockFloor) は witnessCommitted で必ず吸収する
+    const witnessed = hlc.witnessCommitted(farAhead);
+    expect(compareHlc(farAhead, witnessed)).toBe(-1);
+    expect(decodeHlc(witnessed)).toEqual({ physicalMs: 1_011_000, logical: 4 });
+
+    // 物理時計が後ろに残っていても、既に到達済みの lastPhysical (1_011_000) を基準とするため
+    // lastPhysical 以下の未決定 observe で誤爆しない
+    const belowLast = encodeHlc(1_010_500, 0);
+    const next = hlc.observe(belowLast);
+    expect(compareHlc(witnessed, next)).toBe(-1);
+  });
 });

@@ -688,4 +688,15 @@ describe("Lossless binary row codec (encodeRow / decodeRow)", () => {
     expect(() => decodeRow(new Uint8Array([...valid, 0x00]))).toThrow();
     expect(() => decodeRow(new Uint8Array([1, 0xfe]))).toThrow();
   });
+
+  it("hashes slot16Of consistently under NOCASE and RTRIM collations and guards out-of-range int64", () => {
+    expect(slot16Of(sqlText("Alice"), "NOCASE")).toBe(slot16Of(sqlText("alice"), "NOCASE"));
+    expect(slot16Of(sqlText("ALICE"), "NOCASE")).toBe(slot16Of(sqlText("alice"), "NOCASE"));
+    expect(slot16Of(sqlText("foo   "), "RTRIM")).toBe(slot16Of(sqlText("foo"), "RTRIM"));
+    // 非 ASCII 文字は SQLite 準拠の ASCII-only NOCASE のため畳み込まない
+    expect(encodeKeyValue(sqlText("É"), "ASC", "NOCASE")).not.toEqual(encodeKeyValue(sqlText("é"), "ASC", "NOCASE"));
+    // 範囲外 int64 生オブジェクトを encodeKeyValue が安全に拒否する
+    expect(() => encodeKeyValue({ tag: "int", value: INT64_MAX + 1n })).toThrow(RangeError);
+    expect(() => encodeKeyValue({ tag: "int", value: INT64_MIN - 1n })).toThrow(RangeError);
+  });
 });
