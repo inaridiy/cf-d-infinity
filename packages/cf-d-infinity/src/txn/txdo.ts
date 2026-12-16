@@ -255,12 +255,23 @@ export class TxDO {
     if (outcome.participants.length) await this.deliverDecisions([txId], rpc, meta);
   }
 
-  async recoverOnRestart(rpc: RegionRpc, meta: MetaRpc) {
-    const ids = this.db.transactionSync(() => {
+  /** 冷えた起動の同期部分: 前の実行で開いていた取引を全て中止にし、配達が必要な取引 ID を返す。 */
+  abortOpenOnRestart(): string[] {
+    return this.db.transactionSync(() => {
       this.db.exec("UPDATE tx_records SET state='aborted' WHERE state='open'");
       return this.db.exec("SELECT tx_id FROM tx_records ORDER BY tx_id").map((r) => r.tx_id as string);
     });
+  }
+
+  /** abortOpenOnRestart が返した決定済みの取引を全参加者へ配る。 */
+  async deliverRecoveredDecisions(ids: readonly string[], rpc: RegionRpc, meta: MetaRpc): Promise<void> {
+    if (!ids.length) return;
     await this.deliverDecisions(ids, rpc, meta);
+  }
+
+  async recoverOnRestart(rpc: RegionRpc, meta: MetaRpc) {
+    const ids = this.abortOpenOnRestart();
+    await this.deliverRecoveredDecisions(ids, rpc, meta);
   }
 
   /**

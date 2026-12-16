@@ -38,9 +38,14 @@ export class TxHost {
   }
 
   /**
-   * 冷えた起動の回復を始める。開いていた取引の中止は、この呼び出しの中で同期に終わる (TxDO.recoverOnRestart の最初の
-   * 同期の区間)。返す約束は配達の終わり。
+   * 冷えた起動の回復を始める。開いていた取引の中止は同期に終わり、残件がないときは ready でアラーム確認まで終える。
+   * 残件の配達 (delivery) は DinfTx が ctx.waitUntil へ渡して後ろで続ける。
    */
+  startOnColdBoot(): { readonly ready: Promise<void>; readonly delivery: Promise<void> } {
+    return this.mux.startOnColdBoot();
+  }
+
+  /** 冷えた起動の回復を始め、配達とアラーム整頓の終わりまで待つ約束を返す。 */
   recover(): Promise<void> {
     return this.mux.recoverOnRestart();
   }
@@ -49,28 +54,33 @@ export class TxHost {
     return kernelEnvelope(async () => {
       if (!TX_METHOD_SET.has(method)) throw new TypeError(`unknown tx method: ${method}`);
       const { tx } = this;
-      switch (method) {
-        case "register":
-          return tx.register(...(args as Parameters<TxDO["register"]>));
-        case "decideCommit":
-          return tx.decideCommit(...(args as Parameters<TxDO["decideCommit"]>));
-        case "decideAbort":
-          return tx.decideAbort(...(args as Parameters<TxDO["decideAbort"]>));
-        case "inquireOrAbortExpired":
-          return tx.inquireOrAbortExpired(...(args as Parameters<TxDO["inquireOrAbortExpired"]>));
-        case "forget":
-          return tx.forget(...(args as Parameters<TxDO["forget"]>));
-        default: {
-          const [txId, replyToClient] = args as [string, boolean | undefined];
-          try {
-            await tx.driveFinalize(txId, this.deps.rpc, this.deps.meta, replyToClient);
-          } catch (e) {
-            // 呼び出し側には失敗を返し、配り直しはアラームが引き受ける。
-            this.mux.noteUndelivered(txId);
-            throw e;
+      try {
+        switch (method) {
+          case "register":
+            return tx.register(...(args as Parameters<TxDO["register"]>));
+          case "decideCommit":
+            return tx.decideCommit(...(args as Parameters<TxDO["decideCommit"]>));
+          case "decideAbort":
+            return tx.decideAbort(...(args as Parameters<TxDO["decideAbort"]>));
+          case "inquireOrAbortExpired":
+            return tx.inquireOrAbortExpired(...(args as Parameters<TxDO["inquireOrAbortExpired"]>));
+          case "forget":
+            return tx.forget(...(args as Parameters<TxDO["forget"]>));
+          default: {
+            const [txId, replyToClient] = args as [string, boolean | undefined];
+            try {
+              await tx.driveFinalize(txId, this.deps.rpc, this.deps.meta, replyToClient);
+            } catch (e) {
+              // 呼び出し側には失敗を返し、配り直しはアラームが引き受ける。
+              this.mux.noteUndelivered(txId);
+              throw e;
+            }
+            return undefined;
           }
-          return undefined;
         }
+      } finally {
+        // register や noteUndelivered が積んだ setAlarm を RPC 応答前に待ち終える。
+        await this.mux.flushAlarm();
       }
     });
   }
@@ -91,8 +101,11 @@ export class DinfTx extends DurableObject<DinfEnv> {
     const { rpc, meta } = servicesFromEnv(env, runtime);
     this.host = new TxHost({ db: cloudflareSqlite(ctx.storage), scheduler: doAlarmScheduler(ctx.storage), runtime, rpc, meta });
     void ctx.blockConcurrencyWhile(async () => {
-      // 中止の印付けはここで同期に終わる。配達は後ろで続ける (待つと 30 秒の上限で DO が作り直され得る)。
-      this.recovery = this.host.recover();
+      // 開いていた取引の中止と空起動時のアラーム整頓はここで終える。残件の配達だけは 30 秒上限を避けて waitUntil で後ろへ回す。
+      const { ready, delivery } = this.host.startOnColdBoot();
+      await ready;
+      this.recovery = delivery;
+      ctx.waitUntil(delivery);
     });
   }
 

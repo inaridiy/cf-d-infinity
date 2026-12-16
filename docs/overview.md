@@ -254,6 +254,24 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
   same key is written again only when a write is retried.
 - **Clocks.** `Date.now()` does not advance during synchronous execution. Clock skew between Durable Objects is not
   published; D∞ tolerates 1 second (see [Time](#time)).
+- **Production measurements (Cloudflare Workers Paid, `NRT`, 2026-12-16).**
+  - *Generation-table drops vs `DELETE`*: On a 2,000-row × 500-byte DO SQLite table, `DELETE FROM t` billed 2,000
+    `rowsWritten`, whereas `DROP TABLE undo_1` billed 2 `rowsWritten` (15 `rowsRead`, `databaseSize` 2.28 MB → 1.05 MB)
+    and `DROP TABLE wal_1` billed 0 `rowsWritten` (4 `rowsRead`, `databaseSize` 1.05 MB → 20 KB). `ctx.storage.deleteAll()`
+    reclaimed a populated 1.24 MB DO down to 4 KB. Note that `BLOB PRIMARY KEY` inserts bill 2 `rowsWritten` per row
+    (table + autoindex), while `INTEGER PRIMARY KEY` inserts bill 1.
+  - *Cold startup, clock skew, and fan-out*: The bundled v2 Worker (`825 KiB`, `199 KiB` gzip, zero WASM) started in
+    1–3 ms. Across 8 independent DOs over 5 rounds, measured inter-DO clock spread was at most 7.5 ms (266× inside the
+    2,000 ms uncertainty window). 4-parallel DO fan-out averaged 15.2 ms vs 49.0 ms serial (3.22×).
+  - *End-to-end OLTP, Split, Drizzle rebuild, and Tier-2 MPP*: Warm 1-Region point `SELECT` had p50 7 ms (min 5 ms) and
+    1PC `UPDATE` had p50 29 ms. A live `P → L, R` split over real R2 completed in 2,115 ms total with a 75 ms
+    `freeze → commitSplit` write-cutover window and retired `r0` with exact row/sum equality. A 3.68 MB transactional
+    Drizzle table rebuild (180 rows × 20 KB, exceeding the 2.2 MB single-WAL limit) completed in 1,253 ms with unique
+    index enforcement. Concurrent Tier-1 (`connectLocal`) and Tier-2 (`connectMpp`, real `DinfQuery` + `DinfMppExecutor`
+    + R2 `.sst`/`.wal` + DO tail) queries matched identically including causal visibility of an immediately prior commit.
+  - *Transient DO provisioning errors*: Cold-booting new SQLite DOs can occasionally return an untagged
+    `Error: internal error; reference = <id>` without `retryable: true`; `withRetry` in `src/cloudflare/worker-rpc.ts`
+    retries this boundedly (up to 4 attempts, never when `overloaded` is set).
 
 ## How it is checked
 

@@ -823,6 +823,91 @@ describe("TxDO のアラーム", () => {
     await expect(c.go(() => c.tx.decideCommit(open, ts(c.rt.now())))).rejects.toBeInstanceOf(ConflictError);
   });
 
+  it("TxHost は空の冷起動で不要な deleteAlarm を出さず、register の setAlarm を応答前に待ち終える", async () => {
+    const rt = new VirtualRuntime(1, { startMs: 1000 });
+    const db = new SqliteBackend();
+    let cleared = 0;
+    let setInflight = 0;
+    let setFinished = 0;
+    let armed: number | null = null;
+    const scheduler = {
+      get: async () => armed,
+      set: async (at: number) => {
+        setInflight++;
+        await Promise.resolve();
+        await Promise.resolve();
+        armed = at;
+        setInflight--;
+        setFinished++;
+      },
+      clear: async () => {
+        cleared++;
+        armed = null;
+      },
+    };
+    const host = new TxHost({
+      db,
+      scheduler,
+      runtime: rt,
+      rpc: (async () => {
+        throw new Error("unused");
+      }) as never,
+      meta: {} as never,
+    });
+    const { ready, delivery } = host.startOnColdBoot();
+    await ready;
+    await delivery;
+    expect(cleared).toBe(0);
+    const env = await host.call("register", ["tx-1", ts(1000), ["r0", "r1"], 31_000, false]);
+    expect(env.ok).toBe(true);
+    // call() が返った時点で setAlarm の非同期記憶操作は完了済みであり、後追い I/O が残らない。
+    expect(setInflight).toBe(0);
+    expect(setFinished).toBe(1);
+    expect(armed).toBe(31_000);
+    host.tx.close();
+  });
+
+  it("withRetry は本番 Cloudflare の一時的な internal error; reference = を最大 4 回まで送り直し、overloaded は送り直さない", async () => {
+    const rt = new VirtualRuntime(1, { startMs: 1000 });
+    const run = async <T>(p: Promise<T>) => {
+      let done = false;
+      p.then(
+        () => (done = true),
+        () => (done = true),
+      );
+      while (!done) if (!(await rt.step())) await new Promise((r) => setImmediate(r));
+      return p;
+    };
+    let calls = 0;
+    const okP = withRetry({ runtime: rt }, async () => {
+      calls++;
+      if (calls <= 2) throw new Error("internal error; reference = t88pgd7ea72i8ee8nj2ndgbt");
+      return "ok";
+    });
+    const ok = await run(okP);
+    expect(ok).toBe("ok");
+    expect(calls).toBe(3);
+
+    // 永続する internal error は 4 回再送 (計 5 回) で打ち切る。
+    let persistentCalls = 0;
+    const failP = withRetry({ runtime: rt }, async () => {
+      persistentCalls++;
+      throw new Error("internal error; reference = persistent000000000000");
+    }).catch((e: unknown) => e);
+    const err = await run(failP);
+    expect(err).toBeInstanceOf(Error);
+    expect(persistentCalls).toBe(5);
+
+    // overloaded 付きは 1 度も送り直さない。
+    let overloadedCalls = 0;
+    const ovP = withRetry({ runtime: rt }, async () => {
+      overloadedCalls++;
+      throw Object.assign(new Error("internal error; reference = overloaded000000000000"), { overloaded: true });
+    }).catch((e: unknown) => e);
+    expect(await run(ovP)).toBeInstanceOf(Error);
+    expect(overloadedCalls).toBe(1);
+  });
+
   it("SQL の取引は本人が記録を消し、アラームの GC と重ならない", async () => {
     const c = cloud();
     const db = c.d1();

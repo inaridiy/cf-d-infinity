@@ -50,9 +50,9 @@ cleanup() {
 trap cleanup EXIT
 
 echo "creating the R2 bucket $name"
-npx wrangler r2 bucket create "$name" || exit 1
+npx wrangler r2 bucket create "$name" </dev/null || exit 1
 bucket_made=1
-npx wrangler r2 bucket lifecycle add "$name" expire-all --expire-days 1 --force || exit 1
+npx wrangler r2 bucket lifecycle add "$name" expire-all --expire-days 1 --force </dev/null || exit 1
 
 # wrangler.jsonc から作る。注釈の行を除いて JSON として読み、名前、bucket、workers_dev、CPU の上限だけを変える。
 node -e '

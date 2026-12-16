@@ -278,6 +278,19 @@ export function isRetryableTransport(e: unknown): boolean {
   return x.retryable === true && x.overloaded !== true;
 }
 
+/**
+ * 本番 Cloudflare の DO 初回起動直後などに `retryable: true` を付けずに返ることがある一時的な基盤誤り。
+ * DO の中身は `kernelEnvelope` で全ての業務・例外を包んで返すため、この形の素の例外は基盤側の一時障害に限られる。
+ */
+const INTERNAL_ERROR_REF_RE = /^internal error;\s*reference\s*=/i;
+const MAX_INTERNAL_ERROR_RETRIES = 4;
+
+export function isTransientInternalError(e: unknown): boolean {
+  if (!(e instanceof Error)) return false;
+  const x = e as { overloaded?: unknown };
+  return x.overloaded !== true && INTERNAL_ERROR_REF_RE.test(e.message);
+}
+
 export interface TransportOptions {
   readonly runtime: Runtime;
   /** 送り直しを続ける時間の上限。既定 COMMIT_RETRY_BUDGET_MS (確定の再送が届き得る期間)。 */
@@ -290,13 +303,19 @@ export async function withRetry<T>(opts: TransportOptions, send: () => Promise<T
   const budget = opts.budgetMs ?? COMMIT_RETRY_BUDGET_MS;
   const start = runtime.now();
   let delay = 10;
+  let internalRetries = 0;
   for (;;) {
     try {
       return await send();
     } catch (e) {
-      if (!isRetryableTransport(e) || runtime.now() - start + delay > budget) throw e;
-      await sleep(runtime, delay);
-      delay = Math.min(delay * 2, 1_000);
+      const retryable = isRetryableTransport(e);
+      const transientInternal = !retryable && isTransientInternalError(e) && internalRetries < MAX_INTERNAL_ERROR_RETRIES;
+      if (!retryable && !transientInternal) throw e;
+      const wait = transientInternal ? Math.max(delay, 50) : delay;
+      if (runtime.now() - start + wait > budget) throw e;
+      if (transientInternal) internalRetries++;
+      await sleep(runtime, wait);
+      delay = Math.min(wait * 2, 1_000);
     }
   }
 }

@@ -59,6 +59,8 @@ export class TxAlarmMultiplexer {
   private readonly timers = new Map<number, Timer>();
   private nextHandle = 1;
   private armedAt: number | null = null;
+  /** 進行中の setAlarm 予約。call() の応答を返す前に flushAlarm() で待ち終える。 */
+  private pendingAlarm: Promise<void> = Promise.resolve();
   /** 配り損ねた決定 (次のアラームで配り直す)。 */
   private readonly failed = new Set<string>();
   /** いま配っている決定。同じ取引を同時に 2 度配らない。 */
@@ -115,9 +117,16 @@ export class TxAlarmMultiplexer {
   private arm(at: number) {
     if (this.armedAt !== null && this.armedAt <= at) return;
     this.armedAt = at;
-    void this.scheduler.set(at).catch(() => {
+    const prev = this.pendingAlarm;
+    const req = this.scheduler.set(at).catch(() => {
       if (this.armedAt === at) this.armedAt = null;
     });
+    this.pendingAlarm = prev.then(() => req);
+  }
+
+  /** register や noteUndelivered が積んだ setAlarm が終わるのを待つ。DO の応答後に未完了の記憶操作を残さない。 */
+  async flushAlarm(): Promise<void> {
+    await this.pendingAlarm;
   }
 
   /** TxDO の TxAlarm.finalize。期限で決まった取引の決定を配る。失敗すれば次のアラームで配り直す。 */
@@ -151,15 +160,33 @@ export class TxAlarmMultiplexer {
     return run;
   }
 
+  /**
+   * 冷えた起動で 1 度だけ呼ぶ。開いていた取引の中止は同期に終える。
+   * 配る決定が 0 件なら ready の中でアラーム整頓まで終えて即座に完了し、残件があるときだけ delivery を後ろで続ける。
+   */
+  startOnColdBoot(): { readonly ready: Promise<void>; readonly delivery: Promise<void> } {
+    const { tx, rpc, meta } = this.kernel();
+    const ids = tx.abortOpenOnRestart();
+    if (!ids.length) {
+      return { ready: this.rearm().then(() => undefined), delivery: Promise.resolve() };
+    }
+    const delivery = (async () => {
+      try {
+        await tx.deliverRecoveredDecisions(ids, rpc, meta);
+      } catch {
+        this.arm(this.base.now() + this.retryIntervalMs);
+      }
+      await this.flushAlarm();
+      await this.rearm();
+    })();
+    return { ready: Promise.resolve(), delivery };
+  }
+
   /** 冷えた起動で 1 度だけ呼ぶ。前の実行で開いていた取引を中止し、全ての決定を配る。失敗は次のアラームで配り直す。 */
   async recoverOnRestart(): Promise<void> {
-    const { tx, rpc, meta } = this.kernel();
-    try {
-      await tx.recoverOnRestart(rpc, meta);
-    } catch {
-      this.arm(this.base.now() + this.retryIntervalMs);
-    }
-    await this.rearm();
+    const { ready, delivery } = this.startOnColdBoot();
+    await ready;
+    await delivery;
   }
 
   /** DO の alarm()。期限の来た取引の中止、配り損ねた決定の配り直し、記録の回収を行い、次の予約を決める。 */
@@ -215,8 +242,9 @@ export class TxAlarmMultiplexer {
     if (open !== null) candidates.push(open);
     if (tx.hasAnyTxRecords()) candidates.push(now + this.gcIntervalMs);
     if (!candidates.length) {
+      const hadAlarm = this.armedAt !== null || (await this.scheduler.get()) !== null;
       this.armedAt = null;
-      await this.scheduler.clear();
+      if (hadAlarm) await this.scheduler.clear();
       return null;
     }
     const at = Math.max(now, Math.min(...candidates));
