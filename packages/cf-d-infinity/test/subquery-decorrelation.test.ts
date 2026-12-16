@@ -98,6 +98,9 @@ describe("非相関化: 計画 (EXPLAIN)", () => {
     ["SELECT id FROM o WHERE k NOT IN (SELECT k FROM i)", /HashAntiJoin\(null-aware, keys=1\)/],
     ["SELECT id, (SELECT count(*) FROM i WHERE i.k = o.k) FROM o", /HashJoin\(LEFT, keys=1\)[\s\S]*HashAgg\(mode=(full|final), groups=1, aggs=1\)/],
     ["SELECT id FROM o WHERE n > (SELECT avg(y) FROM i WHERE i.k = o.k)", /HashJoin\(LEFT, keys=1\)/],
+    // 集約クエリの出力式・HAVING。外側参照は集約の出力 (群の鍵) を指すように束縛されるので、集約の上で書き換えられる。
+    ["SELECT k, (SELECT count(*) FROM i WHERE i.k = o.k) FROM o GROUP BY k", /HashJoin\(LEFT, keys=1\)[\s\S]*HashAgg/],
+    ["SELECT k FROM o GROUP BY k HAVING EXISTS (SELECT 1 FROM i WHERE i.k = o.k)", /HashSemiJoin\(keys=1\)[\s\S]*HashAgg/],
   ];
   for (const [sql, re] of shapes) {
     it(`最適化ありで書き換え、なしで入れ子のまま: ${sql}`, async () => {
@@ -126,9 +129,6 @@ describe("非相関化: 計画 (EXPLAIN)", () => {
     "SELECT id, (SELECT max(y) FROM i WHERE i.k < o.k) FROM o",
     // 誤りを投げうる関数を引数に持つ集約。
     "SELECT id, (SELECT max(abs(x)) FROM i WHERE i.k = o.k) FROM o",
-    // 集約クエリの出力式。外側参照は FROM の列を指すが、行は集約の出力である。入れ子の評価自体が SQLite と食い違う
-    // 既存の欠陥 (`SELECT k, (SELECT count(*) FROM i WHERE i.k = o.k) FROM o GROUP BY k`) なので、ここでは書き換えない。
-    "SELECT k, (SELECT count(*) FROM i WHERE i.k = o.k) FROM o GROUP BY k",
   ];
   for (const sql of fallbacks) {
     it(`入れ子に残す: ${sql}`, async () => {
@@ -174,8 +174,10 @@ describe("非相関化: SQLite・最適化なし・最適化ありの厳密一�
       "SELECT id FROM o WHERE k NOT IN (SELECT x FROM i WHERE i.k = o.k) ORDER BY id",
       "SELECT id FROM o WHERE t IN (SELECT v FROM i) ORDER BY id",
       "SELECT id FROM o WHERE v IN (SELECT k FROM i) ORDER BY id",
-      // 親和性 BLOB の列と TEXT の列の比較は既存の欠陥 (BLOB を「親和性なし」と同一視して TEXT を当てる) に当たるので、
-      // ここでは BLOB と INTEGER (数値変換) の組で NOT IN の NULL と親和性を見る。
+      // 親和性 BLOB の列と TEXT の列は変換せずに比べる (BLOB は「親和性なし」とは別物)。
+      "SELECT id FROM o WHERE v IN (SELECT t FROM i) ORDER BY id",
+      "SELECT id FROM o WHERE t NOT IN (SELECT v FROM i WHERE v IS NOT NULL) ORDER BY id",
+      "SELECT id FROM o WHERE v NOT IN (SELECT tn FROM i WHERE tn IS NOT NULL) ORDER BY id",
       "SELECT id FROM o WHERE v NOT IN (SELECT k FROM i WHERE k IS NOT NULL) ORDER BY id",
       "SELECT id FROM o WHERE v NOT IN (SELECT k FROM i) ORDER BY id",
       "SELECT id FROM o WHERE tn IN (SELECT t FROM i) ORDER BY id",
@@ -197,14 +199,26 @@ describe("非相関化: SQLite・最適化なし・最適化ありの厳密一�
       "SELECT id FROM o WHERE n > (SELECT avg(y) FROM i WHERE i.k = o.k) ORDER BY id",
       "SELECT id FROM o WHERE (SELECT count(*) FROM i WHERE i.k = o.k) = 0 ORDER BY id",
       "SELECT id, CASE WHEN id > 3 THEN (SELECT max(y) FROM i WHERE i.k = o.k) ELSE -1 END, (SELECT min(y) FROM i WHERE i.k = o.k) + 1 FROM o WHERE (SELECT count(*) FROM i WHERE i.tn = o.tn) < 2 ORDER BY id",
-      // 副問い合わせの値と NOCASE 列の比較 (`(SELECT max(t) ...) = o.tn`) は既存の欠陥 (集約の結果に照合を持たせる) に
-      // 当たるので、ここでは親和性と照合を持たない相手との比較だけを見る。
+      // 副問い合わせの値は照合を持たないので、NOCASE 列との比較は列の照合になる。
       "SELECT id, (SELECT max(t) FROM i WHERE i.k = o.k) = 'A', (SELECT max(t) FROM i WHERE i.k = o.k) || o.tn FROM o ORDER BY id",
+      "SELECT id, (SELECT max(t) FROM i WHERE i.k = o.k) = o.tn, o.tn = (SELECT min(tn) FROM i WHERE i.k = o.k) FROM o ORDER BY id",
+      "SELECT id, (SELECT count(*) FROM i WHERE i.v = o.t), (SELECT count(*) FROM i WHERE i.t = o.v) FROM o ORDER BY id",
       "SELECT id, (SELECT count(*) FROM i WHERE i.v = o.k), (SELECT count(*) FROM i WHERE i.t = o.k), (SELECT count(*) FROM i WHERE i.k = o.v) FROM o ORDER BY id",
       "SELECT id, (SELECT sum(x) FROM i WHERE i.k = o.k) FROM o ORDER BY id",
       "SELECT id, (SELECT sum(x) FROM big WHERE big.k = o.k) FROM o ORDER BY id",
       "SELECT id, (SELECT max(y) FROM i WHERE i.k < o.k) FROM o ORDER BY id",
       "SELECT id FROM o WHERE id < 0 AND (SELECT count(*) FROM i WHERE i.k = o.k) = 0",
+    ],
+    "集約クエリの出力式・HAVING・ORDER BY の相関副問い合わせ (外側参照は集約の出力)": [
+      "SELECT k, (SELECT count(*) FROM i WHERE i.k = o.k) FROM o GROUP BY k ORDER BY k",
+      "SELECT k, count(*), (SELECT total(y) FROM i WHERE i.k = o.k) FROM o GROUP BY k ORDER BY k",
+      "SELECT k FROM o GROUP BY k HAVING EXISTS (SELECT 1 FROM i WHERE i.k = o.k) ORDER BY k",
+      "SELECT k FROM o GROUP BY k HAVING NOT EXISTS (SELECT 1 FROM i WHERE i.k = o.k) ORDER BY k",
+      "SELECT k FROM o GROUP BY k HAVING k IN (SELECT x FROM i) ORDER BY k",
+      "SELECT k FROM o GROUP BY k HAVING k NOT IN (SELECT x FROM i WHERE x IS NOT NULL) ORDER BY k",
+      "SELECT k, sum(n) FROM o GROUP BY k HAVING sum(n) > (SELECT avg(y) FROM i WHERE i.k = o.k) ORDER BY k",
+      "SELECT tn, (SELECT count(*) FROM i WHERE i.tn = o.tn COLLATE BINARY) FROM o GROUP BY tn COLLATE BINARY ORDER BY tn COLLATE BINARY",
+      "SELECT k FROM o GROUP BY k ORDER BY (SELECT count(*) FROM i WHERE i.k = o.k), k",
     ],
     "結合の鍵の照合は書かれた向きで決まる (鍵を左右入れ替えても同じ)": [
       "SELECT a.id, b.id FROM o a JOIN i b ON b.tn = a.t ORDER BY 1, 2",
@@ -221,8 +235,12 @@ describe("非相関化: SQLite・最適化なし・最適化ありの厳密一�
 });
 
 describe("非相関化: 乱択 (小さな値域・両側の NULL・照合と親和性の組合せ)", () => {
-  // 既存の欠陥 (BLOB 列と TEXT 列の比較、集約結果の照合) に当たる組は生成しない。
+  // BLOB 列と TEXT 列 (変換しない)、副問い合わせの値と NOCASE 列 (列の照合) の組も生成する。
   const KEY_PAIRS: [string, string][] = [
+    ["i.v", "o.t"],
+    ["o.t", "i.v"],
+    ["i.t", "o.v"],
+    ["i.tn", "o.v"],
     ["i.k", "o.k"],
     ["o.k", "i.k"],
     ["i.tn", "o.t"],
@@ -238,6 +256,9 @@ describe("非相関化: 乱択 (小さな値域・両側の NULL・照合と親�
   const LOCAL = ["", " AND i.x > 1", " AND i.y IS NOT NULL", " AND i.tn <> 'b'"];
   const RESIDUAL = ["", " AND i.y < o.n", " AND i.x <> o.k"];
   const IN_PAIRS: [string, string][] = [
+    ["o.t", "i.v"],
+    ["o.v", "i.t"],
+    ["o.v", "i.tn"],
     ["o.k", "i.x"],
     ["o.k", "i.k"],
     ["o.tn", "i.t"],
@@ -266,7 +287,7 @@ describe("非相関化: 乱択 (小さな値域・両側の NULL・照合と親�
       for (let q = 0; q < 60; q++) {
         const [a, b] = pick(KEY_PAIRS);
         const corr = `${a} = ${b}${rng.bool(0.3) ? ` AND ${pick(KEY_PAIRS).join(" = ")}` : ""}`;
-        const kind = rng.int(0, 5);
+        const kind = rng.int(0, 7);
         let sql: string;
         if (kind === 0 || kind === 1) {
           sql = `SELECT id FROM o WHERE ${kind === 1 ? "NOT " : ""}EXISTS (SELECT 1 FROM i WHERE ${corr}${pick(LOCAL)}${pick(RESIDUAL)}) ORDER BY id`;
@@ -274,8 +295,22 @@ describe("非相関化: 乱択 (小さな値域・両側の NULL・照合と親�
           const [lhs, rhs] = pick(IN_PAIRS);
           const where = rng.bool(0.3) ? pick(LOCAL).replace(/^ AND /, "") || "1" : corr + pick(LOCAL);
           sql = `SELECT id FROM o WHERE ${lhs} ${kind === 3 ? "NOT " : ""}IN (SELECT ${rhs} FROM i WHERE ${where}) ORDER BY id`;
+        } else if (kind === 4) {
+          sql = rng.bool(0.3)
+            ? `SELECT id, (SELECT ${pick(["max(i.t)", "min(i.tn)", "max(i.v)"])} FROM i WHERE ${corr}) = ${pick(["o.tn", "o.t", "o.v", "o.k"])} FROM o ORDER BY id`
+            : `SELECT id, (SELECT ${pick(AGGS)} FROM i WHERE ${corr}${pick(LOCAL)}) FROM o ORDER BY id`;
         } else {
-          sql = `SELECT id, (SELECT ${pick(AGGS)} FROM i WHERE ${corr}${pick(LOCAL)}) FROM o ORDER BY id`;
+          // 集約クエリの上の副問い合わせ。外側参照は群の鍵 (o.k / o.tn) だけにする (裸の列はどの行が残るかに依る)。
+          // NOCASE で群にした o.tn は代表値 ('a' か 'A') がどの行かに依るので、NOCASE で比べる形だけを作る。
+          const [g, gcond] = pick<[string, string]>([
+            ["k", `${pick(["i.k", "i.x", "i.v", "i.t"])} = o.k`],
+            ["tn", pick(["i.tn = o.tn", "o.tn = i.t", "o.tn = i.v"])],
+          ]);
+          const gcorr = `${gcond}${pick(LOCAL)}`;
+          sql =
+            kind === 5
+              ? `SELECT ${g === "tn" ? "lower(tn)" : g}, (SELECT ${pick(AGGS)} FROM i WHERE ${gcorr}) FROM o GROUP BY ${g} ORDER BY 1`
+              : `SELECT count(*) FROM o GROUP BY ${g} HAVING ${rng.bool() ? "NOT " : ""}EXISTS (SELECT 1 FROM i WHERE ${gcorr}) ORDER BY 1`;
         }
         await e.check(sql);
         if (NESTED.test(await e.plan(sql))) rewritten++;

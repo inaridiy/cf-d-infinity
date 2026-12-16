@@ -26,9 +26,10 @@ import {
   type SqlValue,
 } from "../value";
 import {
-  exprAffinity,
   exprCollation,
+  exprCollationInfo,
   exprEquals,
+  forEachExpr,
   exprHasOuterRef,
   isAggregateFuncName,
   type BoundAggCall,
@@ -37,7 +38,14 @@ import {
 } from "./expr-ir";
 import { KNOWN_SCALAR_FUNCS } from "./functions";
 import type { Node } from "./parser";
-import { windowCallExprs, type ConflictAction, type LogicalPlan, type OutputColumn } from "./plan";
+import {
+  mapPlanExprsAtDepth,
+  subqueryResultColumn,
+  windowCallExprs,
+  type ConflictAction,
+  type LogicalPlan,
+  type OutputColumn,
+} from "./plan";
 import { bindWindowCall, isWindowOnlyFunc, type WindowCollector } from "./binder-window";
 
 /** SQL パラメータ番号 (`?N` / `?` / `:name`) の安全上限 (配列巨大確保 DoS 防止)。 */
@@ -302,7 +310,8 @@ export interface ScopeColumn {
   readonly colName: string; // folded
   readonly origColName: string;
   readonly index: number;
-  readonly affinity: Affinity;
+  /** null は親和性なし (導出表の列の元が式・集約の結果)。 */
+  readonly affinity: Affinity | null;
   readonly collation: Collation;
   readonly hiddenFromStar?: boolean;
   /** true のとき修飾付き (`table.col`) でのみ解決可能 (`ON CONFLICT DO UPDATE` の `excluded.*` 用)。 */
@@ -784,9 +793,6 @@ export function bindExpr(
       }
 
       if (isAggregateFuncName(fnName, isStar ? 1 : rawItems.length)) {
-        if (!opts.allowAgg || !opts.aggCollector) {
-          throw new SqlError(`misuse of aggregate function ${fnName}()`);
-        }
         if (isStar && fnName !== "count") {
           throw new SqlError(`wrong number of arguments to function ${fnName}()`);
         }
@@ -812,6 +818,10 @@ export function bindExpr(
             node.filter.where.type === "paren_expr" ? node.filter.where.expr : node.filter.where;
           filterExpr = bindExpr(whereClauseNode.expr, scope, state, { allowAgg: false });
         }
+        rejectOuterOwnedAggregate(fnName, [...boundArgs, ...(filterExpr ? [filterExpr] : [])]);
+        if (!opts.allowAgg || !opts.aggCollector) {
+          throw new SqlError(`misuse of aggregate function ${fnName}()`);
+        }
         const collation = boundArgs.length > 0 ? exprCollation(boundArgs[0]!) : "BINARY";
         const call: BoundAggCall = {
           func: fnName,
@@ -828,25 +838,17 @@ export function bindExpr(
           aggIdx = opts.aggCollector.aggregates.length;
           opts.aggCollector.aggregates.push(call);
         }
-        const outAff: Affinity =
-          fnName === "count"
-            ? "INTEGER"
-            : fnName === "avg" || fnName === "total"
-              ? "REAL"
-              : fnName === "group_concat"
-                ? "TEXT"
-                : fnName === "min" || fnName === "max"
-                  ? boundArgs[0]
-                    ? (exprAffinity(boundArgs[0]) ?? "BLOB")
-                    : "BLOB"
-                  : "NUMERIC";
+        // 集約の結果は親和性を持たず、照合も持たない (SQLite の TK_AGG_FUNCTION)。ただし引数に明示 COLLATE が
+        // あればそれが上へ伝わる (EP_Collate)。min / max の勝者を決める照合 (`call.collation`) とは別。
         // 負のインデックス -(aggIdx + 1) を仮プレースホルダとして返し、
         // バインド完了後の `rewriteForAggregateOutput` で `groupBy.length + aggIdx` へ確定解決する。
+        const explicitArgColl = exprCollationInfo({ kind: "func", name: fnName, args: boundArgs });
         return {
           kind: "col",
           index: -(aggIdx + 1),
-          affinity: outAff,
-          collation,
+          affinity: null,
+          collation: explicitArgColl?.collation ?? "BINARY",
+          ...(explicitArgColl ? { collationExplicit: true } : { noCollation: true }),
         };
       }
 
@@ -874,18 +876,49 @@ export function bindExpr(
   }
 }
 
+/**
+ * 集約の引数 (と FILTER) が外側の問い合わせの列だけを参照するなら、SQLite はその集約を外側の問い合わせの集約として
+ * 扱う (sqlite3ReferencesSrcList で所属を外へ移す)。D∞ はこの所属替えを持たないので、文の形とスキーマだけで決まる
+ * `UnsupportedError` にする (規則 4)。列を参照しない集約 (count(*)・sum(1)) と現在の段の列を参照する集約はこの段のもの。
+ * 引数に相関副問い合わせがあって現在の段の列を直接参照しない場合も、所属が決められないので拒否する。
+ */
+function rejectOuterOwnedAggregate(fnName: string, exprs: readonly BoundExpr[]): void {
+  let local = false;
+  let outer = false;
+  // depth は式が置かれた段 (集約の段が 0、その中の副問い合わせが 1, 2, ...)。列の outerDepth が depth と等しければ
+  // 集約の段の列、大きければそれより外の列、小さければ副問い合わせの中の列。
+  const visit = (e: BoundExpr, depth: number): void => {
+    forEachExpr(e, (n) => {
+      if (n.kind === "col") {
+        const d = n.outerDepth ?? 0;
+        if (d === depth) local = true;
+        else if (d > depth) outer = true;
+      } else if (n.kind === "scalar_subquery" || n.kind === "exists_subquery" || n.kind === "in_subquery") {
+        mapPlanExprsAtDepth(n.query, depth + 1, (x, dd) => {
+          visit(x, dd);
+          return x;
+        });
+      }
+    });
+  };
+  for (const e of exprs) visit(e, 0);
+  if (outer && !local) {
+    throw new UnsupportedError(
+      `aggregate ${fnName}() of an outer query's columns inside a subquery (it belongs to the outer query)`,
+    );
+  }
+}
+
 function bindScalarSubquery(selectNode: Node, scope: BindScope, state: BindState): BoundExpr {
   const subPlan = state.hooks.bindQueryNode(selectNode, state, [scope, ...scope.outerScopes]);
   if (subPlan.schema.length !== 1) {
     throw new SqlError(`sub-select returns ${subPlan.schema.length} columns - expected 1`);
   }
-  const col = subPlan.schema[0]!;
   return {
     kind: "scalar_subquery",
     query: subPlan,
     correlated: planHasOuterRef(subPlan),
-    outputAffinity: col.affinity,
-    outputCollation: col.collation,
+    outputAffinity: subqueryResultColumn(subPlan).affinity,
   };
 }
 
@@ -904,15 +937,15 @@ function bindInRhs(
       if (subPlan.schema.length !== 1) {
         throw new SqlError(`sub-select returns ${subPlan.schema.length} columns - expected 1`);
       }
-      const col = subPlan.schema[0]!;
+      const rhs = subqueryResultColumn(subPlan);
       return {
         kind: "in_subquery",
         expr: left,
         query: subPlan,
         negated,
         correlated: planHasOuterRef(subPlan),
-        rhsAffinity: col.affinity,
-        rhsCollation: col.collation,
+        rhsAffinity: rhs.affinity,
+        rhsCollation: rhs.collation,
       };
     }
     if (inner.type === "list_expr") {
@@ -950,7 +983,7 @@ function bindInRhs(
       negated,
       correlated: false,
       rhsAffinity: col.affinity,
-      rhsCollation: col.collation,
+      rhsCollation: { collation: col.collation, explicit: false },
     };
   }
   throw new UnsupportedError("table-valued function in IN clause");

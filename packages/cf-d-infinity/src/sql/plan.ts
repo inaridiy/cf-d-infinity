@@ -18,17 +18,36 @@ import type {
 } from "../contracts/phase1";
 import type { Affinity, Collation, SqlValue } from "../value";
 import type { BoundAggCall, BoundExpr } from "./expr";
-import { exprEquals } from "./expr-ir";
+import {
+  compoundColumnAffinity,
+  exprAffinity,
+  exprCollationInfo,
+  exprEquals,
+  exprTypeMask,
+  typeMaskOfAffinity,
+  type CollationInfo,
+  type CompoundArmColumn,
+} from "./expr-ir";
 
 // ---- 1. 共通スキーマ・ソート・射影メタデータ ----
 
+/**
+ * 出力列。親和性と照合は「この列を出す式」の性質 (SQLite の sqlite3ExprAffinity / sqlite3ExprCollSeq) を持つ。
+ * 導出表・CTE の列として外から見たときの性質は `derivedTableColumns`、スカラー副問い合わせ・IN の右辺として
+ * 見たときの性質は `subqueryResultColumn` で決める (SQLite ではこの 2 つが違う)。
+ */
 export interface OutputColumn {
   readonly name: string;
   readonly tableName?: string;
-  readonly affinity: Affinity;
+  /** null は親和性なし (式・集約の結果)。BLOB 親和性 (型なしの列) とは別物。 */
+  readonly affinity: Affinity | null;
   readonly collation: Collation;
   /** 列参照や明示 COLLATE に由来する照合順序を持つ場合 true (複合クエリ照合解決用)。 */
   readonly hasCollation?: boolean;
+  /** 照合が明示 COLLATE に由来する場合 true (IN の右辺の照合解決用)。 */
+  readonly collationExplicit?: boolean;
+  /** 式が返しうる型のビット集合 (`exprTypeMask`)。未指定なら親和性から決める (`typeMaskOfAffinity`)。 */
+  readonly typeMask?: number;
 }
 
 export interface OrderByItem {
@@ -625,4 +644,167 @@ export function windowCallExprs(call: WindowCall): BoundExpr[] {
     ...call.spec.partitionBy,
     ...call.spec.orderBy.map((o) => o.expr),
   ];
+}
+
+/** 式 `expr` を出す出力列 (親和性・照合・明示かどうか・型ビット集合を式から取る)。 */
+export function outputColumnOf(name: string, expr: BoundExpr, tableName?: string): OutputColumn {
+  const info = exprCollationInfo(expr);
+  return {
+    name,
+    ...(tableName !== undefined ? { tableName } : {}),
+    affinity: exprAffinity(expr),
+    collation: info?.collation ?? "BINARY",
+    hasCollation: info !== null,
+    ...(info?.explicit ? { collationExplicit: true } : {}),
+    typeMask: exprTypeMask(expr),
+  };
+}
+
+/** 出力列 `c` (位置 `index`) を読む列参照。照合を持たない列は照合を持たない参照になる。 */
+export function colRefOfOutput(index: number, c: OutputColumn): BoundExpr {
+  return {
+    kind: "col",
+    index,
+    affinity: c.affinity,
+    collation: c.collation,
+    name: c.name,
+    ...(c.hasCollation === false ? { noCollation: true } : c.collationExplicit ? { collationExplicit: true } : {}),
+  };
+}
+
+// ---- 6. 副問い合わせの出力列の見え方 (導出表・スカラー副問い合わせ・IN の右辺) ----
+
+/** 腕の 1 列 (式の性質)。VALUES の行は 1 行が 1 つの腕 (SQLite の複数行 VALUES は複合問い合わせ)。 */
+interface ArmColumn extends CompoundArmColumn {
+  readonly collation: CollationInfo | null;
+}
+
+function armColumnOfOutput(c: OutputColumn): ArmColumn {
+  return {
+    affinity: c.affinity,
+    typeMask: c.typeMask ?? typeMaskOfAffinity(c.affinity),
+    collation: c.hasCollation ? { collation: c.collation, explicit: c.collationExplicit === true } : null,
+  };
+}
+
+function armColumnOfExpr(e: BoundExpr): ArmColumn {
+  return { affinity: exprAffinity(e), typeMask: exprTypeMask(e), collation: exprCollationInfo(e) };
+}
+
+/** ORDER BY / LIMIT (行を選ぶだけで列を変えない) を剥がす。 */
+function unwrapRowSelection(plan: LogicalPlan): LogicalPlan {
+  let cur = plan;
+  while (cur.kind === "sort" || cur.kind === "limit") cur = cur.input;
+  return cur;
+}
+
+/** 副問い合わせの腕 (左から順) ごとの列の性質。複合問い合わせでなければ腕は 1 つ。 */
+function subqueryArms(plan: LogicalPlan): ArmColumn[][] {
+  const top = unwrapRowSelection(plan);
+  if (top.kind === "compound") return [...subqueryArms(top.left), ...subqueryArms(top.right)];
+  if (top.kind === "values" && top.rows.length > 0) return top.rows.map((r) => r.map(armColumnOfExpr));
+  return [plan.schema.map(armColumnOfOutput)];
+}
+
+/**
+ * 導出表 (FROM の副問い合わせ・CTE) の列として外から見た出力列 (SQLite の sqlite3SubqueryColumnTypes)。
+ * 親和性は腕をまたいで決め (`compoundColumnAffinity`)、照合は最左の腕の式の照合、無ければ BINARY を
+ * 「列の照合」として持つ (集約や式の列でも外からは BINARY の列に見える)。
+ */
+export function derivedTableColumns(plan: LogicalPlan, alias: string | undefined): OutputColumn[] {
+  const arms = subqueryArms(plan);
+  return plan.schema.map((c, i) => {
+    const affinity = compoundColumnAffinity(arms.map((arm) => arm[i]!));
+    const leftColl = arms[0]![i]!.collation;
+    return {
+      name: c.name,
+      ...(alias ? { tableName: alias } : c.tableName !== undefined ? { tableName: c.tableName } : {}),
+      affinity,
+      collation: leftColl?.collation ?? "BINARY",
+      hasCollation: true,
+      typeMask: typeMaskOfAffinity(affinity),
+    };
+  });
+}
+
+/**
+ * スカラー副問い合わせ・IN (副問い合わせ) の右辺として見た第 1 列 (SQLite では最右の腕の結果式
+ * `pSelect->pEList->a[0].pExpr` の親和性と照合)。
+ */
+export function subqueryResultColumn(plan: LogicalPlan): { affinity: Affinity | null; collation: CollationInfo | null } {
+  const arms = subqueryArms(plan);
+  const last = arms[arms.length - 1]![0]!;
+  return { affinity: last.affinity, collation: last.collation };
+}
+
+// ---- 7. 論理計画の全式への写像 (相関の深さを数える) ----
+
+/**
+ * 論理計画が持つすべての式に `fn(expr, depth)` を当てた計画を返す。`depth` は計画の最上位で `base`、式の中の
+ * 副問い合わせへ 1 段入るごとに 1 増える (その段の外側参照 `outerDepth === depth` が、計画を持つ側の行を指す)。
+ * `fn` は副問い合わせの中には入らない式 1 つを受け取り、子は呼び出し側 (`mapExprAtDepth`) が辿る。
+ */
+export function mapPlanExprsAtDepth(
+  plan: LogicalPlan,
+  depth: number,
+  fn: (e: BoundExpr, depth: number) => BoundExpr,
+): LogicalPlan {
+  const m = (e: BoundExpr) => fn(e, depth);
+  const sub = (p: LogicalPlan) => mapPlanExprsAtDepth(p, depth, fn);
+  switch (plan.kind) {
+    case "scan":
+      return { ...plan, predicates: plan.predicates.map(m) };
+    case "values":
+      return { ...plan, rows: plan.rows.map((r) => r.map(m)) };
+    case "empty":
+      return plan;
+    case "filter":
+      return { ...plan, input: sub(plan.input), predicate: m(plan.predicate) };
+    case "project":
+      return { ...plan, input: sub(plan.input), exprs: plan.exprs.map(m) };
+    case "join":
+      return {
+        ...plan,
+        left: sub(plan.left),
+        right: sub(plan.right),
+        ...(plan.condition ? { condition: m(plan.condition) } : {}),
+      };
+    case "semi_join":
+      return {
+        ...plan,
+        left: sub(plan.left),
+        right: sub(plan.right),
+        leftKeys: plan.leftKeys.map(m),
+        rightKeys: plan.rightKeys.map(m),
+        ...(plan.residual ? { residual: m(plan.residual) } : {}),
+      };
+    case "aggregate":
+      return {
+        ...plan,
+        input: sub(plan.input),
+        groupBy: plan.groupBy.map(m),
+        aggregates: plan.aggregates.map((a) => ({
+          ...a,
+          args: a.args.map(m),
+          ...(a.filter ? { filter: m(a.filter) } : {}),
+        })),
+        bareExprs: plan.bareExprs.map(m),
+      };
+    case "sort":
+      return { ...plan, input: sub(plan.input), orderBy: plan.orderBy.map((o) => ({ ...o, expr: m(o.expr) })) };
+    case "limit":
+      return {
+        ...plan,
+        input: sub(plan.input),
+        limit: m(plan.limit),
+        ...(plan.offset ? { offset: m(plan.offset) } : {}),
+      };
+    case "distinct":
+    case "subquery_scan":
+      return { ...plan, input: sub(plan.input) };
+    case "compound":
+      return { ...plan, left: sub(plan.left), right: sub(plan.right) };
+    case "window":
+      return { ...plan, input: sub(plan.input), calls: plan.calls.map((c) => mapWindowCallExprs(c, m)) };
+  }
 }

@@ -8,7 +8,7 @@
 //   `ORDER BY t.a`・非選択列 ORDER BY を SQLite 互換で一貫処理する。
 
 import { SqlError, UnsupportedError } from "../errors";
-import { asciiFold, sqlInt, type Affinity, type Collation } from "../value";
+import { asciiFold, sqlInt, type Collation } from "../value";
 import {
   BindState,
   astContainsAggregate,
@@ -26,9 +26,8 @@ import {
   type SelectAliasEntry,
 } from "./binder-scope";
 import {
-  exprAffinity,
+  colRefPreserving,
   exprCollation,
-  exprCollationInfo,
   exprEquals,
   mapExpr,
   mapExprTopDown,
@@ -37,7 +36,11 @@ import {
 } from "./expr-ir";
 import type { Node } from "./parser";
 import {
+  colRefOfOutput,
+  derivedTableColumns,
+  mapPlanExprsAtDepth,
   mapWindowCallExprs,
+  outputColumnOf,
   type CompoundOp,
   type JoinType,
   type LogicalPlan,
@@ -64,7 +67,7 @@ export function bindTableRefToScan(tableName: string, alias: string, state: Bind
       kind: "subquery_scan",
       input: ctePlan,
       alias,
-      schema: ctePlan.schema.map((c) => ({ ...c, tableName: alias })),
+      schema: derivedTableColumns(ctePlan, alias),
     };
   }
   const table = state.catalog.tablesByFoldedName.get(folded);
@@ -286,7 +289,7 @@ function bindFromItem(
         kind: "subquery_scan",
         input: subPlan,
         alias: effectiveAlias,
-        schema: subPlan.schema.map((c) => ({ ...c, tableName: effectiveAlias || c.tableName })),
+        schema: derivedTableColumns(subPlan, effectiveAlias || undefined),
       };
       const cols: ScopeColumn[] = wrapped.schema.map((c, idx) => ({
         tableAlias: asciiFold(effectiveAlias),
@@ -443,14 +446,7 @@ export function bindSimpleOrderByClause(
           `1st ORDER BY term out of range - should be between 1 and ${outputSchema.length}`,
         );
       }
-      const outCol = outputSchema[pos - 1]!;
-      bound = {
-        kind: "col",
-        index: pos - 1,
-        affinity: outCol.affinity,
-        collation: outCol.collation,
-        name: outCol.name,
-      };
+      bound = colRefOfOutput(pos - 1, outputSchema[pos - 1]!);
     } else {
       bound = bindTermExpr(rawExpr);
     }
@@ -481,8 +477,11 @@ export function bindLimitClause(
  * 単一 `bindExpr` が生成した集約クエリ内の `BoundExpr` を、
  * `LogicalAggregate` の出力スロット (`[...groupBy, ...aggregates, ...bareExprs]`) 参照へ書き換える。
  * - 負インデックス `-(aggIdx + 1)` → `groupBy.length + aggIdx`
- * - `groupByExprs[g]` と構造一致する部分式 → `g`
+ * - `groupByExprs[g]` と構造一致する部分式 → `g` (親和性・照合はその式のものを引き継ぐ)
  * - 残る現在スコープの裸列参照 → `bareExprs` に登録し `groupBy.length + aggCount + bareIdx`
+ * - 相関副問い合わせの中の、集約の段の列への外側参照 (副問い合わせの深さ k で `outerDepth === k`) も同じ規則で
+ *   書き換える。副問い合わせは集約の後の行を外側の行として評価されるので、外側参照は集約の出力を指さねばならない
+ *   (SQLite では TK_AGG_COLUMN になる)。
  */
 function rewriteForAggregateOutput(
   expr: BoundExpr,
@@ -491,37 +490,53 @@ function rewriteForAggregateOutput(
   bareExprs: BoundExpr[],
 ): BoundExpr {
   const gLen = groupByExprs.length;
-  return mapExprTopDown(expr, (node) => {
+  const atDepth = (e: BoundExpr, depth: number): BoundExpr =>
+    depth > 0 ? ({ ...e, outerDepth: depth } as BoundExpr) : e;
+
+  const rewriteCol = (node: Extract<BoundExpr, { kind: "col" }>, depth: number): BoundExpr => {
+    const { outerDepth: _d, ...local } = node;
     // 窓関数の結果は集約の後に計算されるので、集約出力へは写さない (窓ノードの出力列へ後で確定する)。
-    if (node.kind === "col" && (node.outerDepth ?? 0) === 0 && isWindowRefIndex(node.index)) {
-      return node;
-    }
-    if (node.kind === "col" && (node.outerDepth ?? 0) === 0 && node.index < 0) {
+    if (depth === 0 && isWindowRefIndex(node.index)) return node;
+    if (node.index < 0) {
       const aggIdx = -node.index - 1;
-      return { ...node, index: gLen + aggIdx };
+      return atDepth({ ...local, index: gLen + aggIdx }, depth);
     }
-    const gIdx = groupByExprs.findIndex((g) => exprEquals(g, node));
-    if (gIdx >= 0) {
-      return {
-        kind: "col",
-        index: gIdx,
-        affinity: exprAffinity(groupByExprs[gIdx]!) ?? "BLOB",
-        collation: exprCollation(groupByExprs[gIdx]!),
-      };
+    const gIdx = groupByExprs.findIndex((g) => exprEquals(g, local));
+    if (gIdx >= 0) return atDepth(colRefPreserving(gIdx, groupByExprs[gIdx]!), depth);
+    let bareIdx = bareExprs.findIndex((b) => exprEquals(b, local));
+    if (bareIdx < 0) {
+      bareIdx = bareExprs.length;
+      bareExprs.push(local);
     }
-    if (node.kind === "col" && (node.outerDepth ?? 0) === 0) {
-      let bareIdx = bareExprs.findIndex((b) => exprEquals(b, node));
-      if (bareIdx < 0) {
-        bareIdx = bareExprs.length;
-        bareExprs.push(node);
+    return atDepth({ ...local, index: gLen + aggCount + bareIdx }, depth);
+  };
+
+  const rewritePlan = (plan: LogicalPlan, depth: number): LogicalPlan =>
+    mapPlanExprsAtDepth(plan, depth, (e, d) => rewriteExpr(e, d));
+
+  const rewriteExpr = (e: BoundExpr, depth: number): BoundExpr =>
+    mapExprTopDown(e, (node) => {
+      if (node.kind === "col") {
+        return (node.outerDepth ?? 0) === depth ? rewriteCol(node, depth) : node;
       }
-      return { ...node, index: gLen + aggCount + bareIdx };
-    }
-    if (node.kind === "scalar_subquery" || node.kind === "exists_subquery") {
-      return node;
-    }
-    return null;
-  });
+      if (depth === 0) {
+        const gIdx = groupByExprs.findIndex((g) => exprEquals(g, node));
+        if (gIdx >= 0) return colRefPreserving(gIdx, groupByExprs[gIdx]!);
+      }
+      if (node.kind === "scalar_subquery" || node.kind === "exists_subquery") {
+        return node.correlated ? { ...node, query: rewritePlan(node.query, depth + 1) } : node;
+      }
+      if (node.kind === "in_subquery") {
+        return {
+          ...node,
+          expr: rewriteExpr(node.expr, depth),
+          ...(node.correlated ? { query: rewritePlan(node.query, depth + 1) } : {}),
+        };
+      }
+      return null;
+    });
+
+  return rewriteExpr(expr, 0);
 }
 
 // ---- 4. 統一 Project + Distinct + OrderBy + Limit 構築 (集約/非集約・DISTINCT/非DISTINCT 共通) ----
@@ -635,15 +650,8 @@ function applyProjectionDistinctOrderLimit(
 
   for (const item of orderSpecs) {
     if (item.kind === "output_col") {
-      const col = projSchema[item.index]!;
       orderItems.push({
-        expr: {
-          kind: "col",
-          index: item.index,
-          affinity: col.affinity,
-          collation: col.collation,
-          name: col.name,
-        },
+        expr: colRefOfOutput(item.index, projSchema[item.index]!),
         dir: item.dir,
         collation: item.collation,
         ...(item.nulls ? { nulls: item.nulls } : {}),
@@ -655,15 +663,8 @@ function applyProjectionDistinctOrderLimit(
     // 既存の SELECT 出力式 (またはその外側に COLLATE を付けた形) と一致すれば追加列不要!
     const exactIdx = projExprs.findIndex((pe) => exprEquals(pe, expr));
     if (exactIdx >= 0) {
-      const col = projSchema[exactIdx]!;
       orderItems.push({
-        expr: {
-          kind: "col",
-          index: exactIdx,
-          affinity: col.affinity,
-          collation: col.collation,
-          name: col.name,
-        },
+        expr: colRefOfOutput(exactIdx, projSchema[exactIdx]!),
         dir: item.dir,
         collation: exprCollation(expr),
         ...(item.nulls ? { nulls: item.nulls } : {}),
@@ -673,15 +674,8 @@ function applyProjectionDistinctOrderLimit(
     if (expr.kind === "collate") {
       const innerIdx = projExprs.findIndex((pe) => exprEquals(pe, expr.expr));
       if (innerIdx >= 0) {
-        const col = projSchema[innerIdx]!;
         orderItems.push({
-          expr: {
-            kind: "col",
-            index: innerIdx,
-            affinity: col.affinity,
-            collation: col.collation,
-            name: col.name,
-          },
+          expr: colRefOfOutput(innerIdx, projSchema[innerIdx]!),
           dir: item.dir,
           collation: expr.collation,
           ...(item.nulls ? { nulls: item.nulls } : {}),
@@ -693,12 +687,7 @@ function applyProjectionDistinctOrderLimit(
     const extraIdx = projSchema.length + extraOrderExprs.length;
     extraOrderExprs.push(expr);
     orderItems.push({
-      expr: {
-        kind: "col",
-        index: extraIdx,
-        affinity: exprAffinity(expr) ?? "BLOB",
-        collation: exprCollation(expr),
-      },
+      expr: colRefPreserving(extraIdx, expr),
       dir: item.dir,
       collation: exprCollation(expr),
       ...(item.nulls ? { nulls: item.nulls } : {}),
@@ -720,12 +709,7 @@ function applyProjectionDistinctOrderLimit(
 
   const wideSchema: OutputColumn[] = [
     ...projSchema,
-    ...extraOrderExprs.map((e, i) => ({
-      name: `__ord_${i}`,
-      affinity: exprAffinity(e) ?? "BLOB",
-      collation: exprCollation(e),
-      hasCollation: exprCollationInfo(e) !== null,
-    })),
+    ...extraOrderExprs.map((e, i) => outputColumnOf(`__ord_${i}`, e)),
   ];
   let plan: LogicalPlan = {
     kind: "project",
@@ -745,13 +729,7 @@ function applyProjectionDistinctOrderLimit(
   return {
     kind: "project",
     input: plan,
-    exprs: projSchema.map((c, idx) => ({
-      kind: "col",
-      index: idx,
-      affinity: c.affinity,
-      collation: c.collation,
-      name: c.name,
-    })),
+    exprs: projSchema.map((c, idx) => colRefOfOutput(idx, c)),
     schema: projSchema,
   };
 }
@@ -960,12 +938,10 @@ export function bindSingleSelect(
       }
       rows.push(exprs);
     }
-    const schema: OutputColumn[] = Array.from({ length: colCount }, (_, idx) => ({
-      name: `column${idx + 1}`,
-      affinity: "BLOB",
-      collation: "BINARY",
-      hasCollation: false,
-    }));
+    // 列の性質は 1 行目の式から取る (導出表として見たときは `derivedTableColumns` が全行を腕として扱う)。
+    const schema: OutputColumn[] = Array.from({ length: colCount }, (_, idx) =>
+      outputColumnOf(`column${idx + 1}`, rows[0]![idx]!),
+    );
     return { kind: "values", rows, schema };
   }
 
@@ -988,6 +964,12 @@ export function bindSingleSelect(
   // 2. WHERE (集約禁止)
   if (whereClause) {
     if (astContainsAggregate(whereClause.expr)) {
+      // 外側の列だけを引数に持つ集約 (外側の問い合わせの集約) なら bindExpr が UnsupportedError を投げる。
+      try {
+        bindExpr(whereClause.expr, fromScope, activeState, { allowAgg: false });
+      } catch (e) {
+        if (e instanceof UnsupportedError) throw e;
+      }
       throw new SqlError("misuse of aggregate in WHERE clause");
     }
     const pred = bindExpr(whereClause.expr, fromScope, activeState, { allowAgg: false });
@@ -1062,12 +1044,7 @@ export function bindSingleSelect(
           aliasFallback.set(asciiFold(it.explicitAlias), {
             index: idx,
             expr: e,
-            col: {
-              name: it.outputName,
-              affinity: exprAffinity(e) ?? "BLOB",
-              collation: exprCollation(e),
-              hasCollation: exprCollationInfo(e) !== null,
-            },
+            col: outputColumnOf(it.outputName, e),
           });
         } catch {
           // 別名フォールバック候補の作成失敗は無視 (参照された場合に本解決側でエラー化する)
@@ -1139,17 +1116,14 @@ export function bindSingleSelect(
       });
     }
     rawProjExprs.push(bound);
-    const col: OutputColumn = {
-      name: it.outputName,
-      tableName:
-        it.directCol?.origTableName ??
+    const col: OutputColumn = outputColumnOf(
+      it.outputName,
+      bound,
+      it.directCol?.origTableName ??
         (it.exprNode?.type === "member_expr" && it.exprNode.object.type === "identifier"
           ? (it.exprNode.object.name as string)
           : undefined),
-      affinity: exprAffinity(bound) ?? "BLOB",
-      collation: exprCollation(bound),
-      hasCollation: it.directCol !== undefined || exprCollationInfo(bound) !== null,
-    };
+    );
     projSchema.push(col);
     const foldedOut = asciiFold(it.outputName);
     if (it.explicitAlias || !aliasMap.has(foldedOut)) {
@@ -1198,25 +1172,13 @@ export function bindSingleSelect(
     // 窓の引数・区分・順序も集約出力を指すよう書き換える (bareExprs が増えうるので aggSchema より前)。
     const finalWindowCalls = (windowCollector?.calls ?? []).map((c) => mapWindowCallExprs(c, rewrite));
 
+    // 集約の結果は親和性も照合も持たない (引数の明示 COLLATE だけが伝わる)。関数呼出しとして式の性質を取る。
     const aggSchema: OutputColumn[] = [
-      ...groupByExprs.map((g, i) => ({
-        name: `__grp_${i}`,
-        affinity: exprAffinity(g) ?? "BLOB",
-        collation: groupCollations[i]!,
-        hasCollation: exprCollationInfo(g) !== null,
-      })),
-      ...aggCollector.aggregates.map((a, i) => ({
-        name: `__agg_${i}`,
-        affinity: (a.func === "count" ? "INTEGER" : "NUMERIC") as Affinity,
-        collation: a.collation,
-        hasCollation: true,
-      })),
-      ...bareExprs.map((b, i) => ({
-        name: `__bare_${i}`,
-        affinity: exprAffinity(b) ?? "BLOB",
-        collation: exprCollation(b),
-        hasCollation: exprCollationInfo(b) !== null,
-      })),
+      ...groupByExprs.map((g, i) => outputColumnOf(`__grp_${i}`, g)),
+      ...aggCollector.aggregates.map((a, i) =>
+        outputColumnOf(`__agg_${i}`, { kind: "func", name: a.func, args: a.args }),
+      ),
+      ...bareExprs.map((b, i) => outputColumnOf(`__bare_${i}`, b)),
     ];
 
     plan = {
@@ -1285,11 +1247,13 @@ function attachWindowNode(
     calls,
     schema: [
       ...plan.schema,
+      // 窓関数の結果は親和性も照合も持たない。
       ...calls.map((_c, k) => ({
         name: `__win_${k}`,
-        affinity: "BLOB" as Affinity,
+        affinity: null,
         collation: "BINARY" as Collation,
         hasCollation: false,
+        typeMask: 0x07,
       })),
     ],
   };

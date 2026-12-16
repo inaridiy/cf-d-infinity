@@ -24,6 +24,7 @@ import {
   exprCollation,
   exprCollationInfo,
   exprContainsSubquery,
+  resolveCollationPair,
   resolveComparisonCollation,
   resolveFuncCollation,
   someExpr,
@@ -640,8 +641,7 @@ export async function evalExprAsync(
       const lv = await evalExprAsync(expr.expr, row, ctx);
       if (lv === null) return null;
       const lhsAff = exprAffinity(expr.expr);
-      const lhsCollInfo = exprCollationInfo(expr.expr);
-      const coll = lhsCollInfo ? lhsCollInfo.collation : expr.rhsCollation;
+      const coll = resolveCollationPair(exprCollationInfo(expr.expr), expr.rhsCollation);
       let sawNull = false;
       for (const r of rows) {
         const rv = r[0] ?? null;

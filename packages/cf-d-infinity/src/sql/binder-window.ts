@@ -329,5 +329,5 @@ export function bindWindowCall(
   };
   const k = collector.calls.length;
   collector.calls.push(call);
-  return { kind: "col", index: WINDOW_REF_BASE - k, affinity: "BLOB", collation: "BINARY", noCollation: true };
+  return { kind: "col", index: WINDOW_REF_BASE - k, affinity: null, collation: "BINARY", noCollation: true };
 }

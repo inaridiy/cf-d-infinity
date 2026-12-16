@@ -24,7 +24,7 @@ import {
   type SqlReal,
   type SqlValue,
 } from "../value";
-import { EMPTY_EVAL_CTX, type EvalContext } from "./expr-ir";
+import { EMPTY_EVAL_CTX, comparisonAffinity, type EvalContext } from "./expr-ir";
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
@@ -292,23 +292,20 @@ export function compareWithAffinity(
   affR: Affinity | null,
   collation: Collation,
 ): -1 | 0 | 1 {
-  const isNumL = affL === "INTEGER" || affL === "REAL" || affL === "NUMERIC";
-  const isNumR = affR === "INTEGER" || affR === "REAL" || affR === "NUMERIC";
-  const isNoneL = affL === null || affL === "BLOB";
-  const isNoneR = affR === null || affR === "BLOB";
+  // SQLite の OP_Eq 等と同じく、比較の親和性 (`comparisonAffinity`) を両辺に掛けてから比べる。
+  const aff = comparisonAffinity(affL, affR);
+  if (aff === null) return compareValues(lv, rv, collation);
+  return compareValues(applyComparisonAffinity(lv, aff), applyComparisonAffinity(rv, aff), collation);
+}
 
-  let a = lv;
-  let b = rv;
-  if (isNumL && (affR === "TEXT" || isNoneR)) {
-    b = applyAffinity(b, "NUMERIC");
-  } else if (isNumR && (affL === "TEXT" || isNoneL)) {
-    a = applyAffinity(a, "NUMERIC");
-  } else if (affL === "TEXT" && isNoneR) {
-    b = applyAffinity(b, "TEXT");
-  } else if (affR === "TEXT" && isNoneL) {
-    a = applyAffinity(a, "TEXT");
-  }
-  return compareValues(a, b, collation);
+/**
+ * 比較の親和性を 1 つの値に掛ける (SQLite の OP_Eq 等)。NUMERIC は TEXT の値だけを数値へ、TEXT は数値だけを
+ * TEXT へ変える。結合・準結合の鍵も同じ関数で正規化する。
+ */
+export function applyComparisonAffinity(v: SqlValue, aff: "NUMERIC" | "TEXT" | null): SqlValue {
+  if (v === null || aff === null) return v;
+  if (aff === "NUMERIC") return v.tag === "text" ? applyAffinity(v, "NUMERIC") : v;
+  return v.tag === "int" || v.tag === "real" ? applyAffinity(v, "TEXT") : v;
 }
 
 /** IN (value list) の右辺要素に対して左辺の親和性のみを適用する (SQLite Section 4.2 仕様)。 */

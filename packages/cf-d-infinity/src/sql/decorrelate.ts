@@ -23,12 +23,15 @@
 
 import { createAggAccumulator } from "./aggregates";
 import {
+  colRefPreserving,
+  comparisonAffinity,
   exprAffinity,
   exprCollationInfo,
   exprContainsSubquery,
   exprHasOuterRef,
   mapExpr,
   mapExprTopDown,
+  resolveCollationPair,
   resolveComparisonCollation,
   someExpr,
   type BoundAggCall,
@@ -75,7 +78,6 @@ function hasDeepOuterRef(e: BoundExpr): boolean {
 
 const NUMERIC_AFFINITIES = new Set<Affinity>(["INTEGER", "REAL", "NUMERIC"]);
 const isNumeric = (a: Affinity | null) => a !== null && NUMERIC_AFFINITIES.has(a);
-const isNone = (a: Affinity | null) => a === null || a === "BLOB";
 
 /** 誤りを投げない式だけからなるか (スカラー集約の引数・FILTER 用の許可リスト)。 */
 const NON_THROWING_FUNCS = new Set([
@@ -263,12 +265,11 @@ function trySemiJoin(c: BoundExpr, x: LogicalPlan): LogicalPlan | null {
     if (!shape) return null;
     if (e.negated && shape.residual.length > 0) return null;
     if (shape.keys.some((k) => exprContainsSubquery(k.outer) || exprContainsSubquery(k.inner))) return null;
-    const lhsInfo = exprCollationInfo(e.expr);
     const inKey: KeyPair = {
       outer: e.expr,
       inner: stripped.inValue!,
       innerOnLeft: false,
-      collation: lhsInfo ? lhsInfo.collation : e.rhsCollation,
+      collation: resolveCollationPair(exprCollationInfo(e.expr), e.rhsCollation),
       outerAff: exprAffinity(e.expr),
       innerAff: e.rhsAffinity,
     };
@@ -305,10 +306,11 @@ function buildSemiJoin(
   };
 }
 
-/** 内側の鍵の値に親和性変換が掛かるか (掛かると群の等しさと比較の等しさがずれる)。 */
+/** 内側の鍵の値に親和性変換が掛かるか (掛かると群の等しさと比較の等しさがずれる)。比較と同じ `comparisonAffinity`。 */
 function innerSideCoerced(k: KeyPair): boolean {
-  if (isNumeric(k.outerAff) && (k.innerAff === "TEXT" || isNone(k.innerAff))) return true;
-  if (k.outerAff === "TEXT" && isNone(k.innerAff)) return true;
+  const aff = comparisonAffinity(k.outerAff, k.innerAff);
+  if (aff === "NUMERIC") return !isNumeric(k.innerAff);
+  if (aff === "TEXT") return k.innerAff !== "TEXT";
   return false;
 }
 
@@ -352,25 +354,18 @@ function tryScalarAggregate(
     schema: [
       ...shape.keys.map((k, g) => ({
         name: `__dc_grp_${g}`,
-        affinity: k.innerAff ?? "BLOB",
+        affinity: k.innerAff,
         collation: k.collation,
         hasCollation: true,
       })),
-      { name: "__dc_agg", affinity: (call.func === "count" ? "INTEGER" : "NUMERIC") as Affinity, collation: call.collation },
+      // 集約の結果は親和性も照合も持たない。
+      { name: "__dc_agg", affinity: null, collation: "BINARY", hasCollation: false },
     ],
   };
   // 結合条件は元の `=` と同じ向き・同じ照合の情報で書く (内側の列は元の内側の式の照合を引き継ぐ)。
   const condition = combineConjuncts(
     shape.keys.map((k, g): BoundExpr => {
-      const info = exprCollationInfo(k.inner);
-      const col: BoundExpr = {
-        kind: "col",
-        index: xWidth + g,
-        affinity: k.innerAff ?? "BLOB",
-        collation: info?.collation ?? "BINARY",
-        ...(info ? {} : { noCollation: true }),
-      };
-      const innerRef: BoundExpr = info?.explicit ? { kind: "collate", expr: col, collation: info.collation } : col;
+      const innerRef = colRefPreserving(xWidth + g, k.inner);
       return k.innerOnLeft
         ? { kind: "binary", op: "=", left: innerRef, right: k.outer }
         : { kind: "binary", op: "=", left: k.outer, right: innerRef };
@@ -390,27 +385,21 @@ function tryScalarAggregate(
     kind: "case",
     whens: [
       {
-        cond: { kind: "is_null", expr: { kind: "col", index: xWidth, affinity: "BLOB", collation: "BINARY" }, negated: false },
+        cond: { kind: "is_null", expr: { kind: "col", index: xWidth, affinity: null, collation: "BINARY", noCollation: true }, negated: false },
         result: { kind: "literal", value: emptyValue },
       },
     ],
-    elseExpr: { kind: "col", index: xWidth + nKeys, affinity: "BLOB", collation: "BINARY", noCollation: true },
+    elseExpr: { kind: "col", index: xWidth + nKeys, affinity: null, collation: "BINARY", noCollation: true },
   };
-  const affinity: Affinity = sub.outputAffinity ?? "BLOB";
+  // 副問い合わせの値は副問い合わせの式と同じく、結果式の親和性を持ち照合を持たない。
+  const affinity = sub.outputAffinity;
   const plan: LogicalPlan = {
     kind: "project",
     input: joined,
     exprs: [...identityCols(x.schema), valueExpr],
-    schema: [...x.schema, { name: "__dc_value", affinity, collation: sub.outputCollation, hasCollation: true }],
+    schema: [...x.schema, { name: "__dc_value", affinity, collation: "BINARY", hasCollation: false }],
   };
-  return { plan, ref: { kind: "col", index: xWidth, affinity, collation: sub.outputCollation } };
-}
-
-/** X が集約 (と HAVING) の出力なら true。集約クエリの出力式の副問い合わせは外側参照の意味が確かでないので直さない。 */
-function hostIsAggregate(x: LogicalPlan): boolean {
-  let cur = x;
-  while (cur.kind === "filter" || cur.kind === "window") cur = cur.input;
-  return cur.kind === "aggregate";
+  return { plan, ref: { kind: "col", index: xWidth, affinity, collation: "BINARY", noCollation: true } };
 }
 
 /** 式の中の相関スカラー集約を (副問い合わせの中へは入らずに) LEFT JOIN へ直し、X を更新する。 */
@@ -428,7 +417,6 @@ function rewriteScalarSubqueries(e: BoundExpr, state: { x: LogicalPlan; changed:
 
 function decorrelateFilter(plan: Extract<LogicalPlan, { kind: "filter" }>): LogicalPlan {
   const x0 = plan.input;
-  if (hostIsAggregate(x0)) return plan;
   const state = { x: x0, changed: false };
   const remaining: BoundExpr[] = [];
   for (const c of splitConjuncts(plan.predicate)) {
@@ -452,7 +440,6 @@ function decorrelateFilter(plan: Extract<LogicalPlan, { kind: "filter" }>): Logi
 }
 
 function decorrelateProject(plan: Extract<LogicalPlan, { kind: "project" }>): LogicalPlan {
-  if (hostIsAggregate(plan.input)) return plan;
   const state = { x: plan.input, changed: false };
   const exprs = plan.exprs.map((e) => rewriteScalarSubqueries(e, state));
   if (!state.changed) return plan;

@@ -27,18 +27,19 @@ import {
   unwrapSchemaObject,
   type BindScope,
 } from "./binder-scope";
-import { exprAffinity, exprCollation, exprCollationInfo, type BoundExpr } from "./expr-ir";
+import type { BoundExpr } from "./expr-ir";
 import { indexVisibleToQueries } from "./index-states";
 import type { Node } from "./parser";
-import type {
-  BoundAssignment,
-  BoundDeleteStmt,
-  BoundInsertStmt,
-  BoundReturningSpec,
-  BoundUpdateStmt,
-  BoundUpsertClause,
-  LogicalPlan,
-  OutputColumn,
+import {
+  outputColumnOf,
+  type BoundAssignment,
+  type BoundDeleteStmt,
+  type BoundInsertStmt,
+  type BoundReturningSpec,
+  type BoundUpdateStmt,
+  type BoundUpsertClause,
+  type LogicalPlan,
+  type OutputColumn,
 } from "./plan";
 
 function bindReturningClause(
@@ -98,12 +99,7 @@ function bindReturningClause(
       }
       const bound = bindExpr(exprNode, scope, state, { allowAgg: false });
       exprs.push(bound);
-      schema.push({
-        name: outName,
-        affinity: exprAffinity(bound) ?? "BLOB",
-        collation: exprCollation(bound),
-        hasCollation: exprCollationInfo(bound) !== null,
-      });
+      schema.push(outputColumnOf(outName, bound));
     }
   }
   return { exprs, schema };

@@ -66,7 +66,8 @@ export type BoundExpr =
   | {
       readonly kind: "col";
       readonly index: number;
-      readonly affinity: Affinity;
+      /** null は「親和性なし」(導出表の列の元が式・集約の結果など)。BLOB 親和性 (型なしの表の列) とは別物。 */
+      readonly affinity: Affinity | null;
       readonly collation: Collation;
       readonly name?: string;
       /** 0 または未指定は現在行。>= 1 は相関サブクエリで外側スコープを参照する深さ。 */
@@ -76,6 +77,11 @@ export type BoundExpr =
        * 相手側の列の照合が使われる。
        */
       readonly noCollation?: boolean;
+      /**
+       * true なら照合は明示 COLLATE に由来する (SQLite の EP_Collate)。集約の引数や GROUP BY の式に書かれた
+       * COLLATE を、集約の出力スロットを指す列参照に置き換えた後も比較で優先させるために持つ。
+       */
+      readonly collationExplicit?: boolean;
     }
   | { readonly kind: "unary"; readonly op: UnaryOp; readonly expr: BoundExpr }
   | {
@@ -125,8 +131,8 @@ export type BoundExpr =
       readonly query: LogicalPlan;
       readonly physical?: PhysicalPlan;
       readonly correlated: boolean;
+      /** 最右の腕の結果式の親和性 (SQLite の TK_SELECT)。照合は持たない (sqlite3ExprCollSeq は TK_SELECT に入らない)。 */
       readonly outputAffinity: Affinity | null;
-      readonly outputCollation: Collation;
     }
   | {
       readonly kind: "exists_subquery";
@@ -142,9 +148,16 @@ export type BoundExpr =
       readonly physical?: PhysicalPlan;
       readonly negated: boolean;
       readonly correlated: boolean;
+      /** 最右の腕の結果式の親和性と照合 (sqlite3BinaryCompareCollSeq(左辺, 右辺の式) の右辺)。 */
       readonly rhsAffinity: Affinity | null;
-      readonly rhsCollation: Collation;
+      readonly rhsCollation: CollationInfo | null;
     };
+
+/** 式の照合。explicit は明示 COLLATE に由来すること (SQLite の EP_Collate)。 */
+export interface CollationInfo {
+  readonly collation: Collation;
+  readonly explicit: boolean;
+}
 
 /** サブクエリ実行コールバック (非同期 Worker 側のみ提供。同期 Coprocessor では未指定)。 */
 export interface SubqueryRunner {
@@ -346,7 +359,11 @@ export function someExpr(expr: BoundExpr, pred: (e: BoundExpr) => boolean): bool
 
 // ---- 3. 式の静的性質・構造比較 ----
 
-/** SQLite Section 4.2 に基づく式の親和性。単項 `+x` は親和性を剥がす (null を返す)。 */
+/**
+ * SQLite の sqlite3ExprAffinity に基づく式の親和性。null は「親和性なし」。
+ * 列は宣言型の親和性 (型なしの列は BLOB)、CAST は変換先、COLLATE は内側、スカラー副問い合わせは結果式の親和性。
+ * 単項 `+` (`+col = '5'` イディオム)・演算・関数・集約・リテラルは親和性を持たない。
+ */
 export function exprAffinity(expr: BoundExpr): Affinity | null {
   switch (expr.kind) {
     case "col":
@@ -355,9 +372,6 @@ export function exprAffinity(expr: BoundExpr): Affinity | null {
       return expr.targetAffinity;
     case "collate":
       return exprAffinity(expr.expr);
-    case "unary":
-      // 単項 `+` は意図的に列親和性を剥ぐ (SQLite の `+col = '5'` イディオム)。
-      return null;
     case "scalar_subquery":
       return expr.outputAffinity;
     default:
@@ -365,34 +379,155 @@ export function exprAffinity(expr: BoundExpr): Affinity | null {
   }
 }
 
-/** 式の照合順序と明示 COLLATE かどうかを返す。 */
-export function exprCollationInfo(
-  expr: BoundExpr,
-): { collation: Collation; explicit: boolean } | null {
+const isNumericAffinity = (a: Affinity | null): boolean => a === "INTEGER" || a === "REAL" || a === "NUMERIC";
+
+/**
+ * 比較 `l op r` の両辺に掛ける親和性 (SQLite datatype3 §4.2・sqlite3CompareAffinity)。
+ * - 両辺が親和性を持つ (BLOB を含む): どちらかが数値なら NUMERIC、そうでなければ変換しない (TEXT と BLOB も変換しない)。
+ * - 片方だけが持つ: その親和性 (数値なら NUMERIC、TEXT なら TEXT、BLOB なら変換しない)。
+ * - どちらも持たない: 変換しない。
+ * 返り値は "NUMERIC" | "TEXT" | null (変換しない)。比較・結合の鍵・IN・非相関化はすべてこの 1 つを使う。
+ */
+export function comparisonAffinity(l: Affinity | null, r: Affinity | null): "NUMERIC" | "TEXT" | null {
+  if (l !== null && r !== null) {
+    return isNumericAffinity(l) || isNumericAffinity(r) ? "NUMERIC" : null;
+  }
+  const one = l ?? r;
+  if (one === null) return null;
+  if (isNumericAffinity(one)) return "NUMERIC";
+  return one === "TEXT" ? "TEXT" : null;
+}
+
+/**
+ * 式が返しうる値の型のビット集合 (SQLite の sqlite3ExprDataType)。0x01 数値・0x02 TEXT・0x04 BLOB、NULL だけなら 0。
+ * 複合問い合わせの列の親和性 (`compoundColumnAffinity`) を決めるのに使う。
+ */
+export function exprTypeMask(expr: BoundExpr): number {
+  switch (expr.kind) {
+    case "collate":
+      return exprTypeMask(expr.expr);
+    case "unary":
+      return expr.op === "+" ? exprTypeMask(expr.expr) : 0x01;
+    case "literal":
+      if (expr.value === null) return 0x00;
+      if (expr.value.tag === "text") return 0x02;
+      if (expr.value.tag === "blob") return 0x04;
+      return 0x01;
+    case "binary":
+      return expr.op === "||" ? 0x06 : 0x01;
+    case "param":
+    case "func":
+      return 0x07;
+    case "col":
+    case "cast":
+    case "scalar_subquery":
+      return typeMaskOfAffinity(exprAffinity(expr));
+    case "case": {
+      let m = 0;
+      for (const w of expr.whens) m |= exprTypeMask(w.result);
+      if (expr.elseExpr) m |= exprTypeMask(expr.elseExpr);
+      return m;
+    }
+    default:
+      return 0x01;
+  }
+}
+
+/** 列・CAST・副問い合わせの型ビット集合 (sqlite3ExprDataType の TK_COLUMN 等の枝)。 */
+export function typeMaskOfAffinity(aff: Affinity | null): number {
+  if (isNumericAffinity(aff)) return 0x05;
+  if (aff === "TEXT") return 0x06;
+  return 0x07;
+}
+
+/** 複合問い合わせの 1 つの腕の、ある列の性質 (腕の結果式から作る)。 */
+export interface CompoundArmColumn {
+  readonly affinity: Affinity | null;
+  readonly typeMask: number;
+}
+
+/**
+ * 導出表 (FROM の副問い合わせ・CTE) の列の親和性 (SQLite の sqlite3SubqueryColumnTypes、既定は親和性なし)。
+ * 最左の腕から親和性を持つ最初の腕を探し、その親和性が TEXT なのに他の腕が数値を返しうる、または数値なのに他の腕が
+ * TEXT を返しうるなら BLOB (変換しない) にする。腕が 1 つならその式の親和性そのもの。
+ */
+export function compoundColumnAffinity(arms: readonly CompoundArmColumn[]): Affinity | null {
+  let i = 0;
+  let m = 0;
+  let aff = arms[0]!.affinity;
+  while (aff === null && i + 1 < arms.length) {
+    m |= arms[i]!.typeMask;
+    i++;
+    aff = arms[i]!.affinity;
+  }
+  if (aff === null) return null;
+  if (aff === "BLOB" || arms.length === 1) return aff;
+  for (let j = i + 1; j < arms.length; j++) m |= arms[j]!.typeMask;
+  if (aff === "TEXT" && (m & 0x01) !== 0) return "BLOB";
+  if (isNumericAffinity(aff) && (m & 0x02) !== 0) return "BLOB";
+  return aff;
+}
+
+/**
+ * 式の照合 (SQLite の sqlite3ExprCollSeq)。null は照合を持たない (比較では相手の照合か BINARY が使われる)。
+ * - 列は宣言の照合 (明示なし)。集約・窓関数・スカラー副問い合わせの結果は照合を持たない。
+ * - CAST と単項 `+` は内側の照合を通す。
+ * - それ以外の式は、子 (副問い合わせの中には入らない) に明示 COLLATE があれば左から最初のもの (EP_Collate の伝播)、
+ *   無ければ照合を持たない (`name || ''` は列の照合を失う)。
+ */
+export function exprCollationInfo(expr: BoundExpr): CollationInfo | null {
   switch (expr.kind) {
     case "collate":
       return { collation: expr.collation, explicit: true };
     case "col":
-      return expr.noCollation ? null : { collation: expr.collation, explicit: false };
+      return expr.noCollation ? null : { collation: expr.collation, explicit: expr.collationExplicit === true };
+    case "cast":
+      return exprCollationInfo(expr.expr);
     case "unary":
       if (expr.op === "+") return exprCollationInfo(expr.expr);
-      return null;
+      return findExplicitCollation(expr);
     case "scalar_subquery":
-      return { collation: expr.outputCollation, explicit: false };
-    default:
+    case "exists_subquery":
       return null;
+    default:
+      return findExplicitCollation(expr);
   }
 }
 
-/** 式が持つ照合順序 (未指定なら BINARY)。 */
+/** 子の部分木に明示 COLLATE があれば左から最初のものを返す (SQLite の EP_Collate を辿る枝)。 */
+function findExplicitCollation(expr: BoundExpr): CollationInfo | null {
+  // LIKE / GLOB は SQLite では関数 like(パターン, 値, ESCAPE) なので、パターンを先に見る。
+  const children: BoundExpr[] = [];
+  if (expr.kind === "like") {
+    children.push(expr.pattern, expr.expr);
+    if (expr.escape) children.push(expr.escape);
+  } else {
+    forEachChildExpr(expr, (c) => children.push(c));
+  }
+  for (const child of children) {
+    const found = explicitCollationIn(child);
+    if (found) return found;
+  }
+  return null;
+}
+
+function explicitCollationIn(expr: BoundExpr): CollationInfo | null {
+  if (expr.kind === "collate") return { collation: expr.collation, explicit: true };
+  if (expr.kind === "col") {
+    return expr.collationExplicit && !expr.noCollation ? { collation: expr.collation, explicit: true } : null;
+  }
+  if (expr.kind === "cast" || (expr.kind === "unary" && expr.op === "+")) return explicitCollationIn(expr.expr);
+  if (expr.kind === "scalar_subquery" || expr.kind === "exists_subquery") return null;
+  return findExplicitCollation(expr);
+}
+
+/** 式の照合順序 (照合を持たなければ BINARY)。 */
 export function exprCollation(expr: BoundExpr): Collation {
   return exprCollationInfo(expr)?.collation ?? "BINARY";
 }
 
-/** 2 項比較 `left op right` で使われる照合順序 (SQLite Section 7.2)。 */
-export function resolveComparisonCollation(left: BoundExpr, right: BoundExpr): Collation {
-  const l = exprCollationInfo(left);
-  const r = exprCollationInfo(right);
+/** 2 つの照合情報から比較の照合を決める (SQLite の sqlite3BinaryCompareCollSeq、Section 7.1)。 */
+export function resolveCollationPair(l: CollationInfo | null, r: CollationInfo | null): Collation {
   if (l?.explicit) return l.collation;
   if (r?.explicit) return r.collation;
   if (l) return l.collation;
@@ -400,8 +535,29 @@ export function resolveComparisonCollation(left: BoundExpr, right: BoundExpr): C
   return "BINARY";
 }
 
+/** 2 項比較 `left op right` で使われる照合順序。 */
+export function resolveComparisonCollation(left: BoundExpr, right: BoundExpr): Collation {
+  return resolveCollationPair(exprCollationInfo(left), exprCollationInfo(right));
+}
+
 /**
- * 照合順序を必要とするスカラー関数 (`nullif`, スカラー `min`/`max`) の照合順序解決 (SQLite `SQLITE_FUNC_NEEDCOLL`)。
+ * 式 `expr` の値を出力スロット `index` から読む列参照を作る。親和性と照合 (明示かどうか・持たないこと) を引き継ぐので、
+ * 集約の出力や GROUP BY の式を列参照に置き換えても比較の結果が変わらない。
+ */
+export function colRefPreserving(index: number, expr: BoundExpr, name?: string): BoundExpr {
+  const info = exprCollationInfo(expr);
+  return {
+    kind: "col",
+    index,
+    affinity: exprAffinity(expr),
+    collation: info?.collation ?? "BINARY",
+    ...(info === null ? { noCollation: true } : info.explicit ? { collationExplicit: true } : {}),
+    ...(name !== undefined ? { name } : {}),
+  };
+}
+
+/**
+ * 照合を必要とするスカラー関数 (`nullif`, スカラー `min`/`max`) の照合順序解決 (SQLite `SQLITE_FUNC_NEEDCOLL`)。
  * 左から順に最初に見つかった照合順序情報 (明示 COLLATE または列照合) を採用し、無ければ BINARY。
  */
 export function resolveFuncCollation(args: readonly BoundExpr[]): Collation {

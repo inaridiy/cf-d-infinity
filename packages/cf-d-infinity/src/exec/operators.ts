@@ -23,14 +23,15 @@ import {
 import type { TxnHandle } from "../contracts/phase1";
 import { ResourceLimitError } from "../errors";
 import {
-  applyAffinity,
   compareValues,
   type Affinity,
   type Collation,
   type SqlValue,
 } from "../value";
 import {
+  applyComparisonAffinity,
   castToInt64,
+  comparisonAffinity,
   compareWithAffinity,
   evalExprAsync,
   evalExprSync,
@@ -535,22 +536,13 @@ class ProjectOperator implements BatchOperator {
   }
 }
 
-/** HashJoin キーの SQLite 親和性正規化 (左右両側に同じ比較親和性を適用)。 */
+/** HashJoin キーの SQLite 親和性正規化 (左右両側に同じ比較親和性 `comparisonAffinity` を適用)。 */
 function coerceHashJoinSide(
   val: SqlValue,
   myAff: Affinity | null,
   otherAff: Affinity | null,
 ): SqlValue {
-  const isNumMe = myAff === "INTEGER" || myAff === "REAL" || myAff === "NUMERIC";
-  const isNumOther = otherAff === "INTEGER" || otherAff === "REAL" || otherAff === "NUMERIC";
-  const isNoneMe = myAff === null || myAff === "BLOB";
-  if (isNumOther && (myAff === "TEXT" || isNoneMe)) {
-    return applyAffinity(val, "NUMERIC");
-  }
-  if (!isNumMe && otherAff === "TEXT" && isNoneMe) {
-    return applyAffinity(val, "TEXT");
-  }
-  return val;
+  return applyComparisonAffinity(val, comparisonAffinity(myAff, otherAff));
 }
 
 /** 右 (build) 側の 1 行。`inNull` は ANTI_NULL_AWARE で IN 値が NULL の行。 */
@@ -1289,6 +1281,13 @@ class CompoundOperator implements BatchOperator {
     await this.rightOp.open();
   }
 
+  /** 照合で等しい行を 1 つにまとめ、後から来た行を残す (位置は最初に現れたところ)。 */
+  private lastByKey(rows: readonly SqlValue[][]): Map<string, SqlValue[]> {
+    const kept = new Map<string, SqlValue[]>();
+    for (const r of rows) kept.set(tupleHashKey(r, this.collations), r);
+    return kept;
+  }
+
   private async drain(op: BatchOperator, budget: { bytes: number }): Promise<SqlValue[][]> {
     const out: SqlValue[][] = [];
     for (;;) {
@@ -1315,50 +1314,21 @@ class CompoundOperator implements BatchOperator {
         case "UNION ALL":
           this.rows = [...leftRows, ...rightRows];
           break;
+        // UNION / INTERSECT / EXCEPT の重複排除は SQLite と同じく、照合で等しい行のうち後から来た行を残す
+        // (SQLite は一時索引へ上書き挿入する)。順序は最初に現れた位置のまま (ORDER BY が無ければ順序は任意)。
         case "UNION": {
-          const seen = new Set<string>();
-          const out: SqlValue[][] = [];
-          for (const r of leftRows) {
-            const k = tupleHashKey(r, this.collations);
-            if (!seen.has(k)) {
-              seen.add(k);
-              out.push(r);
-            }
-          }
-          for (const r of rightRows) {
-            const k = tupleHashKey(r, this.collations);
-            if (!seen.has(k)) {
-              seen.add(k);
-              out.push(r);
-            }
-          }
-          this.rows = out;
+          const kept = this.lastByKey(leftRows);
+          for (const r of rightRows) kept.set(tupleHashKey(r, this.collations), r);
+          this.rows = [...kept.values()];
           break;
         }
-        case "INTERSECT": {
-          const rightKeys = new Set<string>(rightRows.map((r) => tupleHashKey(r, this.collations)));
-          const emitted = new Set<string>();
-          const out: SqlValue[][] = [];
-          for (const r of leftRows) {
-            const k = tupleHashKey(r, this.collations);
-            if (rightKeys.has(k) && !emitted.has(k)) {
-              emitted.add(k);
-              out.push(r);
-            }
-          }
-          this.rows = out;
-          break;
-        }
+        case "INTERSECT":
         case "EXCEPT": {
           const rightKeys = new Set<string>(rightRows.map((r) => tupleHashKey(r, this.collations)));
-          const emitted = new Set<string>();
+          const wantInRight = this.plan.op === "INTERSECT";
           const out: SqlValue[][] = [];
-          for (const r of leftRows) {
-            const k = tupleHashKey(r, this.collations);
-            if (!rightKeys.has(k) && !emitted.has(k)) {
-              emitted.add(k);
-              out.push(r);
-            }
+          for (const [k, r] of this.lastByKey(leftRows)) {
+            if (rightKeys.has(k) === wantInRight) out.push(r);
           }
           this.rows = out;
           break;
