@@ -56,6 +56,7 @@ import {
   matchesDataHeader,
   projectBatchSync,
 } from "./coprocessor";
+import { WindowOperator } from "./window";
 
 export interface UncorrelatedCacheEntry {
   readonly rows: SqlValue[][];
@@ -1310,6 +1311,13 @@ export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime): BatchOperato
       return new DistinctOperator(buildOperator(plan.input, rt), plan, rt);
     case "compound":
       return new CompoundOperator(plan, rt);
+    case "window":
+      return new WindowOperator(
+        buildOperator(plan.input, rt),
+        plan,
+        buildEvalContext(rt),
+        rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES,
+      );
   }
 }
 

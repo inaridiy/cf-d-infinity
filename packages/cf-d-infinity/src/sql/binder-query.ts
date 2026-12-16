@@ -30,18 +30,29 @@ import {
   exprCollation,
   exprCollationInfo,
   exprEquals,
+  mapExpr,
   mapExprTopDown,
+  someExpr,
   type BoundExpr,
 } from "./expr-ir";
 import type { Node } from "./parser";
-import type {
-  CompoundOp,
-  JoinType,
-  LogicalPlan,
-  OrderByItem,
-  OutputColumn,
-  ScanColumnSpec,
+import {
+  mapWindowCallExprs,
+  type CompoundOp,
+  type JoinType,
+  type LogicalPlan,
+  type OrderByItem,
+  type OutputColumn,
+  type ScanColumnSpec,
+  type WindowCall,
 } from "./plan";
+import {
+  astContainsWindow,
+  collectNamedWindows,
+  isWindowRefIndex,
+  windowRefOrdinal,
+  type WindowCollector,
+} from "./binder-window";
 
 // ---- 1. FROM / JOIN バインディング ----
 
@@ -481,6 +492,10 @@ function rewriteForAggregateOutput(
 ): BoundExpr {
   const gLen = groupByExprs.length;
   return mapExprTopDown(expr, (node) => {
+    // 窓関数の結果は集約の後に計算されるので、集約出力へは写さない (窓ノードの出力列へ後で確定する)。
+    if (node.kind === "col" && (node.outerDepth ?? 0) === 0 && isWindowRefIndex(node.index)) {
+      return node;
+    }
     if (node.kind === "col" && (node.outerDepth ?? 0) === 0 && node.index < 0) {
       const aggIdx = -node.index - 1;
       return { ...node, index: gLen + aggIdx };
@@ -889,6 +904,7 @@ export function bindSingleSelect(
   let havingClause: Node | undefined;
   let orderByClause: Node | undefined;
   let limitClause: Node | undefined;
+  let windowClause: Node | undefined;
 
   for (const cl of clauses) {
     switch (cl.type) {
@@ -914,7 +930,8 @@ export function bindSingleSelect(
         havingClause = cl;
         break;
       case "window_clause":
-        throw new UnsupportedError("WINDOW clause");
+        windowClause = cl;
+        break;
       case "order_by_clause":
         orderByClause = cl;
         break;
@@ -1023,6 +1040,15 @@ export function bindSingleSelect(
     expandedItems.some((it) => it.exprNode !== undefined && astContainsAggregate(it.exprNode)) ||
     (orderByClause !== undefined && astContainsAggregate(orderByClause));
 
+  // 窓関数は SELECT の出力式と ORDER BY だけに書ける。名前付き窓は使われなくても検査する。
+  const namedWindows = collectNamedWindows(windowClause);
+  const hasWindowCall =
+    expandedItems.some((it) => it.exprNode !== undefined && astContainsWindow(it.exprNode)) ||
+    (orderByClause !== undefined && astContainsWindow(orderByClause));
+  const windowCollector: WindowCollector | undefined = hasWindowCall
+    ? { calls: [], named: namedWindows }
+    : undefined;
+
   // 4. GROUP BY バインド (集約クエリのみ)
   const groupByExprs: BoundExpr[] = [];
   const groupCollations: Collation[] = [];
@@ -1109,6 +1135,7 @@ export function bindSingleSelect(
       bound = bindExpr(it.exprNode!, fromScope, activeState, {
         allowAgg: isAggQuery,
         aggCollector,
+        windowCollector,
       });
     }
     rawProjExprs.push(bound);
@@ -1139,6 +1166,10 @@ export function bindSingleSelect(
           preferAliasOverFrom: false,
         })
       : undefined;
+  if (rawHaving && someExpr(rawHaving, isWindowPlaceholder)) {
+    // HAVING は窓関数より先に評価されるので、窓関数を指す出力別名は使えない (SQLite と同じく誤用)。
+    throw new SqlError("misuse of aliased window function");
+  }
 
   const rawOrderSpecs = orderByClause
     ? prebindOrderBySpecs(orderByClause, projSchema, aliasMap, (rawExpr) =>
@@ -1147,6 +1178,7 @@ export function bindSingleSelect(
           aggCollector,
           selectAliases: aliasMap,
           preferAliasOverFrom: false,
+          windowCollector,
         }),
       )
     : undefined;
@@ -1163,6 +1195,8 @@ export function bindSingleSelect(
     const finalOrderSpecs: PreboundOrderSpec[] | undefined = rawOrderSpecs?.map((s) =>
       s.kind === "output_col" ? s : { ...s, expr: rewrite(s.expr) },
     );
+    // 窓の引数・区分・順序も集約出力を指すよう書き換える (bareExprs が増えうるので aggSchema より前)。
+    const finalWindowCalls = (windowCollector?.calls ?? []).map((c) => mapWindowCallExprs(c, rewrite));
 
     const aggSchema: OutputColumn[] = [
       ...groupByExprs.map((g, i) => ({
@@ -1199,28 +1233,71 @@ export function bindSingleSelect(
       plan = { kind: "filter", input: plan, predicate: finalHaving, schema: aggSchema };
     }
 
+    const win = attachWindowNode(plan, finalWindowCalls, finalProjExprs, finalOrderSpecs);
     return applyProjectionDistinctOrderLimit(
-      plan,
-      finalProjExprs,
+      win.plan,
+      win.projExprs,
       projSchema,
       isDistinct,
-      finalOrderSpecs,
+      win.orderSpecs,
       limitClause,
       fromScope,
       activeState,
     );
   }
 
+  const win = attachWindowNode(plan, windowCollector?.calls ?? [], rawProjExprs, rawOrderSpecs);
   return applyProjectionDistinctOrderLimit(
-    plan,
-    rawProjExprs,
+    win.plan,
+    win.projExprs,
     projSchema,
     isDistinct,
-    rawOrderSpecs,
+    win.orderSpecs,
     limitClause,
     fromScope,
     activeState,
   );
+}
+
+function isWindowPlaceholder(e: BoundExpr): boolean {
+  return e.kind === "col" && (e.outerDepth ?? 0) === 0 && isWindowRefIndex(e.index);
+}
+
+/**
+ * 窓関数があれば `plan` の上に窓ノードを置き、出力式と ORDER BY のプレースホルダを窓ノードの出力列
+ * (入力列の後ろ、呼出し順) へ確定させる。窓は WHERE・GROUP BY・HAVING の後、射影・DISTINCT・ORDER BY の前に走る。
+ */
+function attachWindowNode(
+  plan: LogicalPlan,
+  calls: readonly WindowCall[],
+  projExprs: readonly BoundExpr[],
+  orderSpecs: readonly PreboundOrderSpec[] | undefined,
+): { plan: LogicalPlan; projExprs: readonly BoundExpr[]; orderSpecs: readonly PreboundOrderSpec[] | undefined } {
+  if (calls.length === 0) return { plan, projExprs, orderSpecs };
+  const width = plan.schema.length;
+  const remap = (e: BoundExpr): BoundExpr =>
+    mapExpr(e, (n) =>
+      isWindowPlaceholder(n) && n.kind === "col" ? { ...n, index: width + windowRefOrdinal(n.index) } : n,
+    );
+  const windowPlan: LogicalPlan = {
+    kind: "window",
+    input: plan,
+    calls,
+    schema: [
+      ...plan.schema,
+      ...calls.map((_c, k) => ({
+        name: `__win_${k}`,
+        affinity: "BLOB" as Affinity,
+        collation: "BINARY" as Collation,
+        hasCollation: false,
+      })),
+    ],
+  };
+  return {
+    plan: windowPlan,
+    projExprs: projExprs.map(remap),
+    orderSpecs: orderSpecs?.map((s) => (s.kind === "output_col" ? s : { ...s, expr: remap(s.expr) })),
+  };
 }
 
 /** `BindState` に渡すクエリバインドフック。 */

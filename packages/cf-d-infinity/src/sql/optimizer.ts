@@ -51,14 +51,16 @@ import {
   type EvalContext,
 } from "./expr";
 import { indexVisibleToQueries } from "./index-states";
-import type {
-  IndexOutputSource,
-  LogicalPlan,
-  OrderByItem,
-  OutputColumn,
-  PhysicalPlan,
-  ScanColumnSpec,
-  V2CoprocessorPlan,
+import {
+  mapWindowCallExprs,
+  windowCallExprs,
+  type IndexOutputSource,
+  type LogicalPlan,
+  type OrderByItem,
+  type OutputColumn,
+  type PhysicalPlan,
+  type ScanColumnSpec,
+  type V2CoprocessorPlan,
 } from "./plan";
 
 export interface OptimizeOptions {
@@ -300,6 +302,11 @@ export function passConstantFold(
       if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
       return { ...plan, input };
     }
+    case "window": {
+      const input = passConstantFold(plan.input, evalCtx, foldParams);
+      if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
+      return { ...plan, input, calls: plan.calls.map((c) => mapWindowCallExprs(c, f)) };
+    }
   }
 }
 
@@ -535,6 +542,13 @@ export function passPredicatePushdown(plan: LogicalPlan): LogicalPlan {
       };
     case "subquery_scan":
       return { ...plan, input: passPredicatePushdown(plan.input) };
+    case "window":
+      // 窓の上の述語は窓の下へ押し下げない (窓関数の値は区分の全行に依存する)。
+      return {
+        ...plan,
+        input: passPredicatePushdown(plan.input),
+        calls: plan.calls.map((c) => mapWindowCallExprs(c, pushSub)),
+      };
   }
 }
 
@@ -779,6 +793,31 @@ function prunePlan(
 
     case "empty":
       return { plan, indexMap: identityMap(plan.schema.length) };
+
+    case "window": {
+      // 窓の結果列はすべて残し、入力列は上が使う列と窓の式が使う列だけ残す。
+      const calls = plan.calls.map((c) => mapWindowCallExprs(c, pruneSub));
+      const inputWidth = plan.input.schema.length;
+      const exprs = calls.flatMap(windowCallExprs);
+      const childNeeded = exprs.some(exprHasCorrelatedSubquery)
+        ? fullColSet(inputWidth)
+        : new Set<number>([...needed].filter((i) => i >= 0 && i < inputWidth));
+      for (const e of exprs) collectColRefs(e, childNeeded);
+      const childRes = prunePlan(plan.input, childNeeded);
+      const newInputWidth = childRes.plan.schema.length;
+      const remap = (e: BoundExpr) => remapExprCols(e, (i) => childRes.indexMap.get(i) ?? i);
+      const indexMap = new Map<number, number>(childRes.indexMap);
+      for (let k = 0; k < calls.length; k++) indexMap.set(inputWidth + k, newInputWidth + k);
+      return {
+        plan: {
+          ...plan,
+          input: childRes.plan,
+          calls: calls.map((c) => mapWindowCallExprs(c, remap)),
+          schema: [...childRes.plan.schema, ...plan.schema.slice(inputWidth)],
+        },
+        indexMap,
+      };
+    }
   }
 }
 
@@ -1871,6 +1910,14 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
 
     case "subquery_scan":
       return lowerToPhysical(plan.input, opts);
+
+    case "window":
+      return {
+        kind: "window",
+        input: lowerToPhysical(plan.input, opts),
+        calls: plan.calls.map((c) => mapWindowCallExprs(c, physExpr)),
+        schema: plan.schema,
+      };
   }
 }
 

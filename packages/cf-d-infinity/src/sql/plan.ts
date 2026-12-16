@@ -18,6 +18,7 @@ import type {
 } from "../contracts/phase1";
 import type { Affinity, Collation, SqlValue } from "../value";
 import type { BoundAggCall, BoundExpr } from "./expr";
+import { exprEquals } from "./expr-ir";
 
 // ---- 1. 共通スキーマ・ソート・射影メタデータ ----
 
@@ -44,6 +45,67 @@ export interface ScanColumnSpec {
   readonly affinity: Affinity;
   readonly collation: Collation;
   readonly isRowid: boolean;
+}
+
+// ---- 1b. ウィンドウ関数 ----
+
+/** 窓専用関数 (順位・位置) と、窓として使える集約関数。 */
+export type WindowFuncName =
+  | "row_number"
+  | "rank"
+  | "dense_rank"
+  | "percent_rank"
+  | "cume_dist"
+  | "ntile"
+  | "lag"
+  | "lead"
+  | "first_value"
+  | "last_value"
+  | "nth_value"
+  | "count"
+  | "sum"
+  | "total"
+  | "avg"
+  | "min"
+  | "max"
+  | "group_concat";
+
+/**
+ * 枠の端。`offset` はバインド時に定数へ評価済みの値 (ROWS は非負整数、RANGE は非負の数値)。
+ * UNBOUNDED FOLLOWING を始端、UNBOUNDED PRECEDING を終端に置く枠はバインダが拒否する。
+ */
+export type WindowFrameBound =
+  | { readonly kind: "unbounded_preceding" }
+  | { readonly kind: "preceding"; readonly offset: SqlValue }
+  | { readonly kind: "current_row" }
+  | { readonly kind: "following"; readonly offset: SqlValue }
+  | { readonly kind: "unbounded_following" };
+
+/** 枠指定。GROUPS と EXCLUDE (NO OTHERS 以外) はバインダが UnsupportedError で拒否する。 */
+export interface WindowFrame {
+  readonly units: "ROWS" | "RANGE";
+  readonly start: WindowFrameBound;
+  readonly end: WindowFrameBound;
+}
+
+/** 区分・順序・枠。式は窓ノードの入力行を指す。 */
+export interface WindowSpec {
+  readonly partitionBy: readonly BoundExpr[];
+  readonly partitionCollations: readonly Collation[];
+  readonly orderBy: readonly OrderByItem[];
+  readonly frame: WindowFrame;
+}
+
+/** 1 つの窓関数呼出し。出力は窓ノードの入力列の後ろに呼出し順に並ぶ。 */
+export interface WindowCall {
+  readonly func: WindowFuncName;
+  readonly isStar: boolean;
+  readonly args: readonly BoundExpr[];
+  /** 集約の FILTER (WHERE ...)。窓専用関数には付かない。 */
+  readonly filter?: BoundExpr;
+  /** min / max / group_concat が値の比較に使う照合 (第 1 引数の照合)。 */
+  readonly collation: Collation;
+  readonly spec: WindowSpec;
 }
 
 export type CompoundOp = "UNION" | "UNION ALL" | "INTERSECT" | "EXCEPT";
@@ -135,6 +197,13 @@ export type LogicalPlan =
       readonly kind: "subquery_scan";
       readonly input: LogicalPlan;
       readonly alias: string;
+      readonly schema: readonly OutputColumn[];
+    }
+  | {
+      /** 窓関数。出力は入力の全列に続けて `calls` の結果列を並べる。入力行の並びと行数は変えない。 */
+      readonly kind: "window";
+      readonly input: LogicalPlan;
+      readonly calls: readonly WindowCall[];
       readonly schema: readonly OutputColumn[];
     };
 
@@ -310,6 +379,12 @@ export type PhysicalPlan =
       readonly left: PhysicalPlan;
       readonly right: PhysicalPlan;
       readonly schema: readonly OutputColumn[];
+    }
+  | {
+      readonly kind: "window";
+      readonly input: PhysicalPlan;
+      readonly calls: readonly WindowCall[];
+      readonly schema: readonly OutputColumn[];
     };
 
 // ---- 5. DML / DDL / 取引制御のバインド済み文 IR (BoundStatement) ----
@@ -412,6 +487,8 @@ export function formatLogicalPlan(plan: LogicalPlan, indent = 0): string {
       return `${pad}LogicalCompound(${plan.op})\n${formatLogicalPlan(plan.left, indent + 1)}\n${formatLogicalPlan(plan.right, indent + 1)}`;
     case "subquery_scan":
       return `${pad}LogicalSubqueryScan(${plan.alias})\n${formatLogicalPlan(plan.input, indent + 1)}`;
+    case "window":
+      return `${pad}LogicalWindow(funcs=[${plan.calls.map((c) => c.func).join(",")}])\n${formatLogicalPlan(plan.input, indent + 1)}`;
   }
 }
 
@@ -458,5 +535,56 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
       return `${pad}Distinct\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "compound":
       return `${pad}Compound(${plan.op})\n${formatPhysicalPlan(plan.left, indent + 1)}\n${formatPhysicalPlan(plan.right, indent + 1)}`;
+    case "window":
+      return `${pad}Window(specs=${countDistinctWindowSpecs(plan.calls)}, funcs=[${plan.calls.map((c) => c.func).join(",")}])\n${formatPhysicalPlan(plan.input, indent + 1)}`;
   }
+}
+
+/** 区分と順序が同じ呼出しは 1 回の並べ替えを共有する。その並べ替えの数。 */
+export function countDistinctWindowSpecs(calls: readonly WindowCall[]): number {
+  const reps: WindowSpec[] = [];
+  for (const c of calls) {
+    if (!reps.some((r) => sameWindowOrder(r, c.spec))) reps.push(c.spec);
+  }
+  return reps.length;
+}
+
+/** 区分と順序 (枠を除く) が構造的に同じなら true。同じなら同じ行順で計算できる。 */
+export function sameWindowOrder(a: WindowSpec, b: WindowSpec): boolean {
+  if (a.partitionBy.length !== b.partitionBy.length || a.orderBy.length !== b.orderBy.length) return false;
+  for (let i = 0; i < a.partitionBy.length; i++) {
+    if (a.partitionCollations[i] !== b.partitionCollations[i]) return false;
+    if (!exprEquals(a.partitionBy[i]!, b.partitionBy[i]!)) return false;
+  }
+  for (let i = 0; i < a.orderBy.length; i++) {
+    const x = a.orderBy[i]!;
+    const y = b.orderBy[i]!;
+    if (x.dir !== y.dir || x.collation !== y.collation || x.nulls !== y.nulls) return false;
+    if (!exprEquals(x.expr, y.expr)) return false;
+  }
+  return true;
+}
+
+/** 窓呼出しの全式に `fn` を当てる (集約出力への書換え・列の付け替え・最適化パス用)。 */
+export function mapWindowCallExprs(call: WindowCall, fn: (e: BoundExpr) => BoundExpr): WindowCall {
+  return {
+    ...call,
+    args: call.args.map(fn),
+    ...(call.filter ? { filter: fn(call.filter) } : {}),
+    spec: {
+      ...call.spec,
+      partitionBy: call.spec.partitionBy.map(fn),
+      orderBy: call.spec.orderBy.map((o) => ({ ...o, expr: fn(o.expr) })),
+    },
+  };
+}
+
+/** 窓呼出しの全式を列挙する。 */
+export function windowCallExprs(call: WindowCall): BoundExpr[] {
+  return [
+    ...call.args,
+    ...(call.filter ? [call.filter] : []),
+    ...call.spec.partitionBy,
+    ...call.spec.orderBy.map((o) => o.expr),
+  ];
 }

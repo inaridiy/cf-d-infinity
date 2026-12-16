@@ -37,7 +37,8 @@ import {
 } from "./expr-ir";
 import { KNOWN_SCALAR_FUNCS } from "./functions";
 import type { Node } from "./parser";
-import type { ConflictAction, LogicalPlan, OutputColumn } from "./plan";
+import { windowCallExprs, type ConflictAction, type LogicalPlan, type OutputColumn } from "./plan";
+import { bindWindowCall, isWindowOnlyFunc, type WindowCollector } from "./binder-window";
 
 /** SQL パラメータ番号 (`?N` / `?` / `:name`) の安全上限 (配列巨大確保 DoS 防止)。 */
 export const MAX_PARAM_INDEX = 10_000;
@@ -190,9 +191,16 @@ export function astContainsAggregate(node: Node): boolean {
     return false;
   }
   if (node.type === "func_call") {
-    if (node.over) throw new UnsupportedError("window functions (OVER)");
-    const fnName = asciiFold(node.name.name);
     const rawItems: Node[] = node.args?.expr?.args?.items ?? [];
+    if (node.over) {
+      // 窓関数そのものは集約ではない。引数・FILTER・窓定義の中の集約だけを数える。
+      return (
+        rawItems.some(astContainsAggregate) ||
+        astContainsAggregate(node.filter) ||
+        astContainsAggregate(node.over)
+      );
+    }
+    const fnName = asciiFold(node.name.name);
     const isStar = rawItems.length === 1 && rawItems[0]!.type === "all_columns";
     if (isAggregateFuncName(fnName, isStar ? 1 : rawItems.length)) {
       return true;
@@ -271,6 +279,10 @@ export function planHasOuterRef(plan: LogicalPlan): boolean {
       return planHasOuterRef(plan.input);
     case "compound":
       return planHasOuterRef(plan.left) || planHasOuterRef(plan.right);
+    case "window":
+      return (
+        plan.calls.some((c) => windowCallExprs(c).some(exprHasOuterRef)) || planHasOuterRef(plan.input)
+      );
   }
 }
 
@@ -400,6 +412,8 @@ export interface BindExprOptions {
   /** SELECT 出力別名参照 (ORDER BY / GROUP BY / HAVING 用)。 */
   readonly selectAliases?: ReadonlyMap<string, SelectAliasEntry>;
   readonly preferAliasOverFrom?: boolean;
+  /** 窓関数の登録先。SELECT の出力式と ORDER BY だけが持つ (他の場所の窓関数は誤用)。 */
+  readonly windowCollector?: WindowCollector;
 }
 
 /** テーブルの物理スロット (0..physicalSlots.length-1) をそのまま指すスコープを作る。 */
@@ -750,7 +764,7 @@ export function bindExpr(
 
     case "func_call": {
       if (node.over) {
-        throw new UnsupportedError("window functions (OVER)");
+        return bindWindowCall(node, scope, state, opts);
       }
       const fnName = asciiFold(node.name.name);
       const funcArgs = node.args?.expr;
@@ -828,6 +842,9 @@ export function bindExpr(
         };
       }
 
+      if (isWindowOnlyFunc(fnName)) {
+        throw new SqlError(`misuse of window function ${fnName}()`);
+      }
       if (node.filter) {
         throw new SqlError("FILTER clause may only be used with aggregate functions");
       }

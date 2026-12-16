@@ -71,6 +71,11 @@ export type BoundExpr =
       readonly name?: string;
       /** 0 または未指定は現在行。>= 1 は相関サブクエリで外側スコープを参照する深さ。 */
       readonly outerDepth?: number;
+      /**
+       * true なら比較の照合を決めない値 (窓関数の結果)。SQLite では関数の結果は照合を持たず、
+       * 相手側の列の照合が使われる。
+       */
+      readonly noCollation?: boolean;
     }
   | { readonly kind: "unary"; readonly op: UnaryOp; readonly expr: BoundExpr }
   | {
@@ -368,7 +373,7 @@ export function exprCollationInfo(
     case "collate":
       return { collation: expr.collation, explicit: true };
     case "col":
-      return { collation: expr.collation, explicit: false };
+      return expr.noCollation ? null : { collation: expr.collation, explicit: false };
     case "unary":
       if (expr.op === "+") return exprCollationInfo(expr.expr);
       return null;
