@@ -271,11 +271,19 @@ export class OnlineDdlCoordinator {
         if (stale.length && wait) await sleep(runtime, Math.min(2 ** Math.min(wait, 5), MAX_WAIT_STEP_MS));
         groups = [];
         await this.toOwners(routes, stale, async (r, rows) => {
-          const keys = rows.map((row) => row.key);
-          const res = await this.unblocked(() => rpc(r.regionId, "batchGet", { ...epochs(r, epoch), keys, minReadTs: maxTs(clocks) }));
-          if (res.status !== "ok") throw Error("a read without an uncertainty window cannot be bumped");
-          const left = keys.flatMap((key, i) => (res.value[i] ? [{ key, value: res.value[i]! }] : []));
-          if (left.length) groups.push({ rows: left, readTs: res.readTs! });
+          const left: KvEntry[] = [];
+          let readTs: HlcBytes | undefined;
+          // 行は大きくなっていることがあり、応答は大きさの上限で切れる。続きは、最初の応答で決まった時刻で読む。
+          for (let done = 0; done < rows.length; ) {
+            const keys = rows.slice(done).map((row) => row.key);
+            const at = readTs ? { readTs } : { minReadTs: maxTs(clocks) };
+            const res = await this.unblocked(() => rpc(r.regionId, "batchGet", { ...epochs(r, epoch), keys, ...at }));
+            if (res.status !== "ok") throw Error("a read without an uncertainty window cannot be bumped");
+            readTs ??= res.readTs!;
+            res.value.forEach((value, i) => value && left.push({ key: keys[i]!, value }));
+            done += res.value.length;
+          }
+          if (left.length) groups.push({ rows: left, readTs: readTs! });
         });
       }
     });

@@ -173,7 +173,10 @@ export interface MppServices extends PinServices {
   readonly executor: ExecutorRpc;
 }
 export interface MppOptions extends SnapshotOptions {
-  /** 1 つの試行を待つ時間。過ぎても失敗とは限らないので、元の試行はそのまま、別の試行を並べて走らせる。 */
+  /**
+   * 1 つの試行を待つ時間。過ぎても失敗とは限らないので、元の試行はそのまま、別の試行を並べて走らせる。固定の期限 (pinTtlMs)
+   * を超えられない。読んでいる間に Region が分割されると、親の固定はもう延ばせず、期限が切れれば .sst は R2 から消える。
+   */
   readonly attemptTimeoutMs?: number;
   readonly maxAttempts?: number;
   /** 問い合わせ全体の期限。進行役が消えたまま残った問い合わせを、QueryDO が失敗にする。 */
@@ -209,7 +212,10 @@ export class MppEngine {
   constructor(
     private readonly services: MppServices,
     private readonly options: MppOptions = {},
-  ) {}
+  ) {
+    const { pinTtlMs = DEFAULT_PIN_TTL_MS, attemptTimeoutMs = DEFAULT_ATTEMPT_TIMEOUT_MS } = options;
+    if (!(pinTtlMs >= attemptTimeoutMs)) throw new RangeError("pinTtlMs must be >= attemptTimeoutMs");
+  }
 
   /** SELECT を 1 つ、R2 のスナップショットから実行する。 */
   async run(sql: string, params: readonly SqlValue[] = [], opts: MppRunOptions = {}): Promise<MppResult> {

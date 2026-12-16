@@ -100,8 +100,13 @@ export const SST_LEASE_MS = 10 * 60_000;
 export const SST_STALL_MS = 30_000;
 /** 書き出しの確定結果 1 件につき、取引 ID の他に数える大きさ。 */
 const OUTCOME_OVERHEAD = 20;
-/** 走査の 1 回の応答に載せる大きさの既定値。DO の RPC の上限 (32 MiB) には、行の大きさに依らず届かない。 */
+/**
+ * 読取の 1 回の応答 (scan・batchGet・execCoprocessor) に載せる大きさの既定値。DO の RPC の上限 (32 MiB) には、行の大きさにも、
+ * 行がいくつの Region に分かれているかにも依らず届かない。
+ */
 export const DEFAULT_SCAN_BYTES = 1 << 20;
+/** 分けて返せない Coprocessor の出力 (部分集約と上位 N 件) の上限。運ぶときに増える分を見込み、RPC の上限の半分に置く。 */
+export const MAX_BLOCKING_COPROCESSOR_RPC_BYTES = 16 * 1024 * 1024;
 /** 故障 parentSelfUnfence が勝手に再開するまでの時間。 */
 export const SELF_UNFENCE_MS = 100;
 
@@ -132,6 +137,10 @@ export interface SchemaWindow {
 /**
  * 凍結した親から子が継ぐ、R2 の走査の固定 (Q6)。親の行は退役で消えるので、以後は子が親の .sst と WAL を守り、固定が
  * 全て外れたら消す。retired は、R2 にまだ何か残っているかもしれない退役済みの祖先 (この親を含む)。
+ *
+ * pins は両方の子が継ぐ。固定した時刻の旧版は、どちらの子にも残さなければならない。retired は片方の子だけが継ぐ
+ * (SplitCoordinator)。凍結した親に固定が増えることも、親の固定の期限が延びることもないので、継いだ pins だけで、親の列から何を
+ * 消してよいかを 1 つの子が決められる。片付ける子が減っても、消す回が減るだけで、早く消えるようになるものはない。
  */
 export interface SnapshotInheritance {
   pins: SnapshotPin[];
@@ -463,11 +472,14 @@ export class RegionKernel {
   // 取引が最初に触れる Region では、読取時刻の発行から読取までが 1 回の同期実行に収まる。発行した時刻は全ての
   // prep_ts より後なので、対象の Write-Intent は必ず解決してから読む (Q2 の条件 6)。予約に阻まれた応答にも発行済みの
   // 時刻を載せる。呼出側は同じ時刻で送り直すので、待つのは最初に見た予約だけで済み、書込が続いても終わる。
+  //
+  // covers は、この応答が値を返す区間。省けば spans の全部。予約は、値を返す分だけを調べればよい。窓は、応答が途中で切れても
+  // 必ず spans の全部を調べる。呼出側は 1 度調べた宛先の窓を二度と尋ねないので、ここで残した分は誰も調べない。
   private read<T>(
     req: Epoch & Snapshot,
     spans: readonly KeySpan[],
     fn: (ts: HlcBytes) => T,
-    resolved = false,
+    covers: (ts: HlcBytes) => readonly KeySpan[] = () => spans,
   ): ReadResult<T> {
     if (!(this.faults.staleRouteDoubleRead && this.lifecycle === "retired")) this.accept(false);
     this.check(req, spans);
@@ -479,7 +491,8 @@ export class RegionKernel {
       stamp.clockTs = this.hlc.current();
       if (bumpTs) return { status: "uncertainty_bump", bumpTs, ...stamp };
     }
-    const blockingTxIds = resolved || this.faults.readThroughIntent ? [] : this.blockers(spans, false, ts);
+    const covered = covers(ts);
+    const blockingTxIds = this.faults.readThroughIntent ? [] : this.blockers(covered, false, ts);
     if (blockingTxIds.length)
       return { status: "blocked_by_intent", blockingRegionId: this.owner.regionId, blockingTxIds, ...stamp };
     if (req.readTs) this.hlc.observe(ts);
@@ -489,13 +502,26 @@ export class RegionKernel {
     return this.read(req, [point(req.key)], (ts) => this.store.get(req.key, ts));
   }
   /**
-   * 複数キーの点読取。全キーの Write-Intent を get と同じ規則で調べ、1 つでも阻まれれば何も読まずに断る。
-   * readTs の吸収は束全体で 1 回。値は入力の順に返す。
+   * 複数キーの点読取。返す値の Write-Intent を get と同じ規則で調べ、1 つでも阻まれれば断る。readTs の吸収は束全体で 1 回。
+   * 値の i 番目は keys[i] の値 (なければ null)。値の合計が maxBytes (省けば 1 MiB) に収まる先頭の分だけを返すので、keys より
+   * 短いことがある。1 件だけで超える値も、先頭なら返す。呼ぶ側は、返った件数の次のキーから、同じ readTs で読み続ける。
    */
-  batchGet(req: Epoch & Snapshot & { keys: readonly Uint8Array[] }): ReadResult<(Uint8Array | null)[]> {
-    return this.atomic(() =>
-      this.read(req, req.keys.map(point), (ts) => req.keys.map((key) => this.store.get(key, ts))),
-    );
+  batchGet(
+    req: Epoch & Snapshot & { keys: readonly Uint8Array[]; maxBytes?: number },
+  ): ReadResult<(Uint8Array | null)[]> {
+    const { keys, maxBytes = DEFAULT_SCAN_BYTES } = req;
+    const spans = keys.map(point);
+    const values: (Uint8Array | null)[] = [];
+    const fill = (ts: HlcBytes) => {
+      for (let bytes = 0; values.length < keys.length; ) {
+        const value = this.store.get(keys[values.length]!, ts);
+        bytes += value?.length ?? 0;
+        if (values.length && bytes > maxBytes) break;
+        values.push(value);
+      }
+      return spans.slice(0, values.length);
+    };
+    return this.atomic(() => this.read(req, spans, () => values, fill));
   }
   /** limit 行か maxBytes で切ったときだけ、応答に more を付ける。行数からは続きの有無が分からない。 */
   scan(req: Omit<KvScanReq, "readTs"> & Epoch & Snapshot): ReadResult<KvEntry[]> & { more?: true } {
@@ -523,7 +549,9 @@ export class RegionKernel {
     return this.read(req, req.readSpans, (ts) => {
       const runner = this.options.coprocessorRunner;
       if (!runner) throw Error("missing coprocessor runner");
-      const res = runner(this.store, req.readSpans, ts, req.plan, req.resumeKey ?? null, req.maxBatchRows);
+      const { maxBatchBytes = DEFAULT_SCAN_BYTES, maxBlockingBytes = MAX_BLOCKING_COPROCESSOR_RPC_BYTES } = req;
+      const { readSpans, plan, resumeKey = null, maxBatchRows } = req;
+      const res = runner(this.store, readSpans, ts, plan, resumeKey, maxBatchRows, maxBatchBytes, maxBlockingBytes);
       if (res.batch.selection !== undefined) throw Error("coprocessor batch is not compacted");
       return res;
     });
@@ -533,7 +561,7 @@ export class RegionKernel {
    * 予約の解決は、後から実際に読む要求が行う。
    */
   probe(req: Epoch & Snapshot & { spans: readonly KeySpan[] }): ReadResult<null> {
-    return this.read(req, req.spans, () => null, true);
+    return this.read(req, req.spans, () => null, () => []);
   }
   /**
    * Read-Refresh。readTs で読んだ区間が bumpTs でも同じ値になるなら true を返し、以後の確定を bumpTs より後にする。

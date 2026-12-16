@@ -194,6 +194,8 @@ export interface CoprocessorExecResult {
  * RegionDO 上の同期 Coprocessor 実行関数。
  * `readSpans` は呼び出し側で対象 Region の所有区間へ事前クリップ済み・startKey 昇順・互いに素であること。
  * `maxBatchRows` は 1 ページあたりの最大出力行数 (未指定時は DEFAULT_BATCH_SIZE)。
+ * `maxBatchBytes` と `maxBlockingBytes` は `CoprocessorReq` と同じ。1 回の RPC に載せる大きさは RegionDO が決めて渡すので、
+ * RPC を通さずに呼ぶ側 (R2 から読む MPP) では、省けば上限なしになる。
  */
 export type CoprocessorRunner<TPlan extends CoprocessorPlanBase = CoprocessorPlanBase> = (
   store: SyncMvccReadable,
@@ -202,6 +204,8 @@ export type CoprocessorRunner<TPlan extends CoprocessorPlanBase = CoprocessorPla
   plan: TPlan,
   resumeKey: Uint8Array | null,
   maxBatchRows?: number,
+  maxBatchBytes?: number,
+  maxBlockingBytes?: number,
 ) => CoprocessorExecResult;
 
 // ---- 4. ルーティング & RegionClient / TxnClient ----
@@ -230,6 +234,13 @@ export interface CoprocessorReq<TPlan extends CoprocessorPlanBase = CoprocessorP
   readonly resumeKey?: Uint8Array | null;
   /** 1 ページあたりの最大出力行数 (未指定時は DEFAULT_BATCH_SIZE)。 */
   readonly maxBatchRows?: number;
+  /** 1 ページに載せる行の大きさの上限 (省けば 1 MiB)。1 行だけで超える行も、先頭なら返す。 */
+  readonly maxBatchBytes?: number;
+  /**
+   * ページに分けられない出力 (partialAgg と topN) の大きさの上限 (省けば 16 MiB)。超えれば ResourceLimitError。
+   * 1 つの Region の出力に掛かる、規則 4 の例外としての資源の上限で、行が少ない Region に集まっているほど先に届く。
+   */
+  readonly maxBlockingBytes?: number;
 }
 
 /**

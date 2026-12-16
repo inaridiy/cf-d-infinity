@@ -78,10 +78,14 @@ export class SplitCoordinator {
       // ここから公開まで、親は読取も書込も断る。残りは Drain 中に確定した末尾だけ。
       await flushRegionWalToR2(rpc, this.services.r2, parentRegionId, frozen.frozenSeq);
       // 経路の公開は、両方の子が F まで再生し、親の時計の下限を吸収した後 (Q3)。
+      // 走査の固定は両方の子が継ぎ、退役した祖先の R2 の列を片付ける役目は左の子だけが継ぐ。両方に渡すと、分割を k 回重ねる
+      // うちに、同じ列を LIST する Region が 2^k に増える。消す条件は変わらない (SnapshotInheritance)。
+      const right = { ...frozen, snapshots: { ...frozen.snapshots, retired: [] } };
       await Promise.all(
         [plan.left, plan.right].map(async (child) => {
           await this.replay(child, plan, baseSeq, frozen.frozenSeq);
-          await rpc(child.regionId, "inheritClockFloor", frozen.clockFloor, frozen.frozenSeq, frozen);
+          const inherited = child === plan.left ? frozen : right;
+          await rpc(child.regionId, "inheritClockFloor", frozen.clockFloor, frozen.frozenSeq, inherited);
         }),
       );
       await meta.commitSplit(splitId, frozen.frozenSeq);

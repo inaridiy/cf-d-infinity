@@ -14,6 +14,7 @@ import {
   estimateBytes,
   fromRows,
   getColumnValue,
+  toRows,
   withSelection,
   type Batch,
   type ColumnVector,
@@ -151,6 +152,18 @@ function readRowInto(batch: Batch, logicalRow: number, scratch: SqlValue[]): voi
   }
 }
 
+/** 1 行が絞込を通るか。 */
+function passesFilter(predicate: BoundExpr, row: readonly SqlValue[], ctx: EvalContext): boolean {
+  return toSqliteBool(evalExprSync(predicate, row, ctx)) === true;
+}
+
+/** 1 行を射影した新しい行。 */
+function projectRow(exprs: readonly BoundExpr[], row: readonly SqlValue[], ctx: EvalContext): SqlValue[] {
+  const out: SqlValue[] = new Array(exprs.length);
+  for (let c = 0; c < exprs.length; c++) out[c] = evalExprSync(exprs[c]!, row, ctx);
+  return out;
+}
+
 /** 同期 Filter カーネル: selection ベクタのみでゼロコピー絞込を行う。 */
 export function filterBatchSync(
   batch: Batch,
@@ -162,9 +175,7 @@ export function filterBatchSync(
   const scratch: SqlValue[] = new Array(batch.columns.length);
   for (let r = 0; r < batch.rowCount; r++) {
     readRowInto(batch, r, scratch);
-    if (toSqliteBool(evalExprSync(predicate, scratch, ctx)) === true) {
-      passed.push(r);
-    }
+    if (passesFilter(predicate, scratch, ctx)) passed.push(r);
   }
   if (passed.length === batch.rowCount) return batch;
   return withSelection(batch, new Uint32Array(passed));
@@ -202,11 +213,7 @@ export function projectBatchSync(
   const scratch: SqlValue[] = new Array(batch.columns.length);
   for (let r = 0; r < batch.rowCount; r++) {
     readRowInto(batch, r, scratch);
-    const outRow: SqlValue[] = new Array(exprs.length);
-    for (let c = 0; c < exprs.length; c++) {
-      outRow[c] = evalExprSync(exprs[c]!, scratch, ctx);
-    }
-    rows[r] = outRow;
+    rows[r] = projectRow(exprs, scratch, ctx);
   }
   return fromRows(rows);
 }
@@ -258,6 +265,28 @@ export function estimateRowBytes(row: readonly SqlValue[]): number {
   for (let i = 0; i < row.length; i++) {
     bytes += estimateValueBytes(row[i]!);
   }
+  return bytes;
+}
+
+/**
+ * 1 つの値が RPC の応答 (構造化複製) に占める大きさの目安。ヒープの見積もり (`estimateValueBytes`) で数えると、小さな行を
+ * 何倍にも見積もって、1 回で済む応答を分けてしまう。文字列は、1 バイトに収まらない文字が 1 つでもあれば UTF-16 で運ばれる。
+ */
+function transferValueBytes(v: SqlValue): number {
+  if (v === null) return 1;
+  switch (v.tag) {
+    case "int":
+    case "real":
+      return 8;
+    case "text":
+      return 8 + v.value.length * (/[^\x00-\xff]/.test(v.value) ? 2 : 1);
+    case "blob":
+      return 8 + v.value.byteLength;
+  }
+}
+function transferRowBytes(row: readonly SqlValue[]): number {
+  let bytes = 0;
+  for (let i = 0; i < row.length; i++) bytes += transferValueBytes(row[i]!);
   return bytes;
 }
 
@@ -588,17 +617,23 @@ export class SyncTopNState {
     }
   }
 
+  /** 並べ替えのキーを求めて 1 行を入れる。row は以後も持ち続けるので、使い回さない配列を渡す。 */
+  feedUnsorted(row: SqlValue[], ctx: EvalContext): void {
+    if (this.capacity <= 0) return;
+    const keys: SqlValue[] = new Array(this.orderBy.length);
+    for (let k = 0; k < this.orderBy.length; k++) {
+      keys[k] = evalExprSync(this.orderBy[k]!.expr, row, ctx);
+    }
+    this.feedRow(row, keys);
+  }
+
   feedBatch(batch: Batch, ctx: EvalContext): void {
     if (this.capacity <= 0 || batch.rowCount === 0) return;
     const cols = batch.columns.length;
     for (let r = 0; r < batch.rowCount; r++) {
       const row: SqlValue[] = new Array(cols);
       readRowInto(batch, r, row);
-      const keys: SqlValue[] = new Array(this.orderBy.length);
-      for (let k = 0; k < this.orderBy.length; k++) {
-        keys[k] = evalExprSync(this.orderBy[k]!.expr, row, ctx);
-      }
-      this.feedRow(row, keys);
+      this.feedUnsorted(row, ctx);
     }
   }
 
@@ -675,6 +710,9 @@ function intersectResumeSpan(
  * - 呼び出し側でクリップ済み・昇順・互いに素な `readSpans` 配列を単一のステートと単一の `resumeKey` で走査する。
  * - `exactHeaderMatched` 時も `readSpans` の外を一切読まない。
  * - `plan.limit > batchLimit` の多段ページングでも残り件数を正確に追跡し、上限到達時に即停止する。
+ * - 1 行ずつ復号・絞込・射影して、そのまま出力か集約に渡す。大きな行を溜めず、ページを任意の行の手前で閉じられる。
+ * - ページは行数 (`maxBatchRows`) か大きさ (`maxBatchBytes`) の上限で閉じる。続きは、返したか読み飛ばした最後のキーの次から読む。
+ *   分けて返せない partialAgg と topN の出力は、`maxBlockingBytes` を超えたら断る。
  * - 返却する `Batch` は必ず `compact()` 済み (selection なし) を保証する。
  */
 export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
@@ -684,6 +722,8 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   plan: V2CoprocessorPlan,
   resumeKey: Uint8Array | null,
   maxBatchRows?: number,
+  maxBatchBytes: number = Infinity,
+  maxBlockingBytes: number = Infinity,
 ): CoprocessorExecResult => {
   if (readSpans.length === 0) {
     return { batch: emptyBatch(plan.outputTypes), nextResumeKey: null };
@@ -719,51 +759,15 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
     ? new SyncTopNState(plan.topN.orderBy, plan.topN.limit, maxMemBytes)
     : undefined;
 
-  const scanWidth =
-    plan.scanKind === "table" ? plan.outputSlots.length : (plan.indexOutputMap?.length ?? 0);
-
-  const transformScanBatch = (rawRows: SqlValue[][]): Batch => {
-    let batch =
-      rawRows.length === 0
-        ? emptyBatch(Array.from({ length: scanWidth }, () => "mixed"))
-        : fromRows(rawRows);
-    if (plan.filter) {
-      batch = filterBatchSync(batch, plan.filter, evalCtx);
-    }
-    if (plan.project) {
-      batch = projectBatchSync(batch, plan.project, evalCtx);
-    }
-    return batch;
-  };
-
   const outRows: SqlValue[][] = [];
-  let rawBuf: SqlValue[][] = [];
+  let outBytes = 0;
+  // 返したか読み飛ばした最後のキー。次のページはこの次から始まるので、読んだだけでまだ返していない行のキーは入れない。
   let lastKey: Uint8Array | null = null;
   let stoppedEarly = false;
   const maxStreamRows =
     !isBlocking && remainingLimit !== undefined
       ? Math.min(batchLimit, remainingLimit)
       : batchLimit;
-
-  const flushRawBuf = (): void => {
-    if (rawBuf.length === 0) return;
-    const processed = transformScanBatch(rawBuf);
-    rawBuf = [];
-    if (processed.rowCount === 0) return;
-
-    if (partialAggState) {
-      partialAggState.feedBatch(processed, evalCtx);
-    } else if (topNState) {
-      topNState.feedBatch(processed, evalCtx);
-    } else {
-      const cols = processed.columns.length;
-      for (let r = 0; r < processed.rowCount; r++) {
-        const row: SqlValue[] = new Array(cols);
-        readRowInto(processed, r, row);
-        outRows.push(row);
-      }
-    }
-  };
 
   const spanCount = readSpans.length;
   for (let idx = 0; idx < spanCount && !stoppedEarly; idx++) {
@@ -780,44 +784,54 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
         }
         const entry = cursor.next();
         if (!entry) break;
-        lastKey = entry.key;
 
         if (!plan.exactHeaderMatched) {
-          if (plan.scanKind === "table") {
-            if (!matchesDataHeader(entry.key, plan.table.tableId, 0)) continue;
-          } else if (plan.index && plan.index.kind === "local") {
-            if (!matchesDataHeader(entry.key, plan.table.tableId, plan.index.indexId)) continue;
+          const kind =
+            plan.scanKind === "table" ? 0 : plan.index?.kind === "local" ? plan.index.indexId : undefined;
+          if (kind !== undefined && !matchesDataHeader(entry.key, plan.table.tableId, kind)) {
+            lastKey = entry.key;
+            continue;
           }
         }
 
-        const decoded =
+        const scanned =
           plan.scanKind === "table"
             ? decodeTableRowSlots(entry.value, plan.table, plan.outputSlots)
             : decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? []);
-
-        rawBuf.push(decoded);
-
-        const chunkCap = isBlocking
-          ? batchLimit
-          : Math.max(1, maxStreamRows - outRows.length);
-        if (rawBuf.length >= chunkCap) {
-          flushRawBuf();
+        if (!plan.filter || passesFilter(plan.filter, scanned, evalCtx)) {
+          const row = plan.project ? projectRow(plan.project, scanned, evalCtx) : scanned;
+          if (partialAggState) {
+            partialAggState.feedRow(row, evalCtx);
+          } else if (topNState) {
+            topNState.feedUnsorted(row, evalCtx);
+          } else {
+            const bytes = transferRowBytes(row);
+            if (outRows.length > 0 && outBytes + bytes > maxBatchBytes) {
+              stoppedEarly = true;
+              break;
+            }
+            outRows.push(row);
+            outBytes += bytes;
+          }
         }
+        lastKey = entry.key;
       }
-      flushRawBuf();
     } finally {
       cursor.close();
     }
   }
 
-  if (partialAggState) {
-    return { batch: compact(partialAggState.emitPartialBatch()), nextResumeKey: null };
-  }
-  if (topNState) {
-    return {
-      batch: compact(topNState.emitBatch(0, plan.outputTypes.length)),
-      nextResumeKey: null,
-    };
+  if (partialAggState || topNState) {
+    const batch = compact(
+      partialAggState ? partialAggState.emitPartialBatch() : topNState!.emitBatch(0, plan.outputTypes.length),
+    );
+    const bytes = toRows(batch).reduce((n, row) => n + transferRowBytes(row), 0);
+    if (bytes > maxBlockingBytes) {
+      throw new ResourceLimitError(
+        `the ${partialAggState ? "partial aggregate" : "top-N"} output of one region exceeds ${maxBlockingBytes} bytes`,
+      );
+    }
+    return { batch, nextResumeKey: null };
   }
 
   const batch =

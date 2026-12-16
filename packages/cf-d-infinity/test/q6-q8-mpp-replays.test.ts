@@ -1401,7 +1401,7 @@ async function chaos(seed: number, faults?: Faults) {
   };
   type Row = readonly [id: number, grp: number, n: bigint, r: number, s: string];
   const history: { ts: HlcBytes; puts: Row[]; deletes: number[] }[] = [];
-  const answers: { sql: string; result: MppResult; since?: HlcBytes }[] = [];
+  const answers: { sql: string; result: MppResult; acked: ReadonlySet<unknown> }[] = [];
   const open = new Set<{ readonly readTs: HlcBytes }>();
   const pins = () => [...open].map((tx) => tx.readTs).filter((ts) => decodeHlc(ts).physicalMs > 0);
   const guard = async (name: string, run: () => Promise<void>) => {
@@ -1445,9 +1445,6 @@ async function chaos(seed: number, faults?: Faults) {
     };
     return { sql: new SqlEngine(client), last };
   };
-  /** 応答を見た確定のうち最も新しいもの。これ以後に始めた問い合わせは、必ずこれを見る。 */
-  const acked = () => history.reduce<HlcBytes | undefined>((a, h) => (a && compareHlc(a, h.ts) > 0 ? a : h.ts), undefined);
-
   let working = 3;
   let quiet = false;
   let indexed = false;
@@ -1546,7 +1543,8 @@ async function chaos(seed: number, faults?: Faults) {
       let queue = [...QUERIES].sort(() => rng.nextFloat() - 0.5);
       for (let i = 0; i < 9; i++) {
         const sql = queue.pop()!;
-        const since = acked();
+        // 時刻ではなく集合で持つ。何も書かない確定の時刻までには、まだ OK を返していない並行中の確定も並び得る。
+        const acked = new Set(history);
         const result = await retry(async () => {
           const queryId = c.rt.uuid();
           const engine = c.mpp(flaky, cache);
@@ -1557,7 +1555,8 @@ async function chaos(seed: number, faults?: Faults) {
             runMap: (t) => (--left > 0 ? flaky.runMap(t) : never),
             runReduce: (q) => (--left > 0 ? flaky.runReduce(q) : never),
           };
-          const first = c.mpp(executor, cache, { attemptTimeoutMs: 1e9 }).run(sql, [], { queryId }).catch((e: unknown) => {
+          // 試行の時間切れは固定の期限を超えられない。倍々に伸びる待ちを 30 回重ねると、諦めるのは約 2^30 ms 後になる。
+          const first = c.mpp(executor, cache, { attemptTimeoutMs: 900, maxAttempts: 30 }).run(sql, [], { queryId }).catch((e: unknown) => {
             if (!retryable(e)) throw e;
           });
           await Promise.race([first, sleep(c.rt, 700)]);
@@ -1567,7 +1566,7 @@ async function chaos(seed: number, faults?: Faults) {
           if (show(again.rows).join() !== show(done.rows).join()) violations.push(`${name}: ${queryId} changed its answer`);
           return done;
         });
-        answers.push({ sql, result, since });
+        answers.push({ sql, result, acked });
         stats.queries++;
         if (!queue.length) queue = [...QUERIES];
         await sleep(c.rt, rng.int(0, 15));
@@ -1653,10 +1652,10 @@ async function chaos(seed: number, faults?: Faults) {
 
     // ---- 全ての答えを、記録から作り直した表と突き合わせる ----
     history.sort((a, b) => compareHlc(a.ts, b.ts));
-    const answerAt = (sql: string, at: HlcBytes): OracleResult => {
+    const answerAt = (sql: string, at: HlcBytes, acked?: ReadonlySet<unknown>): OracleResult => {
       const rows = new Map<number, Row>();
       for (const h of history) {
-        if (compareHlc(h.ts, at) > 0) break;
+        if (compareHlc(h.ts, at) > 0 && !acked?.has(h)) continue;
         for (const id of h.deletes) rows.delete(id);
         for (const row of h.puts) rows.set(row[0], row);
       }
@@ -1669,16 +1668,14 @@ async function chaos(seed: number, faults?: Faults) {
         oracle.close();
       }
     };
-    for (const { sql, result, since } of answers) {
-      const compare = (at: HlcBytes) => compareStrictResults(answerAt(sql, at), result, { sortMode: /ORDER BY/.test(sql) ? "nosort" : "rowsort" });
-      const { ok, diff } = compare(result.snapshotTs);
+    for (const { sql, result, acked } of answers) {
+      const compare = (acked?: ReadonlySet<unknown>) => compareStrictResults(answerAt(sql, result.snapshotTs, acked), result, { sortMode: /ORDER BY/.test(sql) ? "nosort" : "rowsort" });
+      const { ok, diff } = compare();
       if (!ok) violations.push(`${sql}: ${diff}`);
       // 始まる前に OK を返した確定は全て見える。索引だけを読む問い合わせの時刻は、索引を変えない確定より前になり得るが、
       // そのときも答えは変わらない。
-      if (since && compareHlc(since, result.snapshotTs) > 0) {
-        const late = compare(since);
-        if (!late.ok) violations.push(`${sql}: started after a commit it does not include: ${late.diff}`);
-      }
+      const late = compare(acked);
+      if (!late.ok) violations.push(`${sql}: started after a commit it does not include: ${late.diff}`);
     }
 
     // ---- 静止させてから、固定・.sst・WAL・Exchange に余りがないことを調べる ----

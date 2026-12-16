@@ -33,6 +33,8 @@ import type { R2BucketBackend } from "./r2-backend";
 const WAL_SEGMENT_BYTES = 4 << 20;
 const WAL_SEGMENT_ENTRIES = 4096;
 const R2_PARALLELISM = 4;
+/** R2 の回収 1 回 (アラーム 1 回) で消すオブジェクトの上限。1 回の実行が出せる外向き要求 (1,000) の内側に、LIST などの分を残す。 */
+export const MAX_R2_DELETES_PER_TICK = 500;
 /**
  * .sst の 1 ページに載せる行の大きさの上限。書き出しと水和は 1 ページずつ 1 回の RPC で運び、協調側も 1 ページしか
  * 持たない。1 行だけで超える行はその行だけのページになる (最大でもキーと値の上限 2.2 MB の 2 倍)。
@@ -433,7 +435,7 @@ export async function walSegments(
   until: number,
 ): Promise<WalSegment[]> {
   if (after >= until) return [];
-  const listed = (await listKeys(r2, `wal/${regionId}/`)).map(walSegmentOf).sort((a, b) => a.first - b.first);
+  const listed = (await listKeys(r2, `wal/${regionId}/`)).keys.map(walSegmentOf).sort((a, b) => a.first - b.first);
   const chosen: WalSegment[] = [];
   let i = 0;
   let best: WalSegment | undefined;
@@ -514,24 +516,26 @@ export async function replayFromR2(
 
 // ---- R2 の回収 (Q6 の gcNonInterference) ----
 
-/** prefix で始まるキーを、LIST で maxPages ページ分だけ、辞書順の先頭から集める。 */
-async function listKeys(r2: R2BucketBackend, prefix: string, maxPages = Infinity): Promise<string[]> {
+/** prefix で始まるキーを、LIST で maxPages ページ分だけ、辞書順の先頭から集める。truncated なら、その先がまだある。 */
+async function listKeys(r2: R2BucketBackend, prefix: string, maxPages = Infinity) {
   const keys: string[] = [];
   let cursor: string | undefined;
   for (let page = 0; page < maxPages; page++) {
     const at = cursor;
     const res = await deliver(() => r2.list({ prefix, ...(at === undefined ? {} : { cursor: at }) }));
     for (const { key } of res.objects) keys.push(key);
-    if (!res.truncated) break;
+    if (!res.truncated) return { keys, truncated: false };
     cursor = res.cursor;
   }
-  return keys;
+  return { keys, truncated: true };
 }
 
 export interface R2GcResult {
   deleted: number;
-  /** この列に何も残っていなかった。 */
+  /** この列に何も残っていなかった。消す前の LIST で決まるので、消すものがあった回は必ず false になる。 */
   empty: boolean;
+  /** 消してよいものが、上限のためにまだ残っている。 */
+  hasMore: boolean;
 }
 /**
  * Region の R2 の列から、もう使われない .sst の目録とページ (組み立ての途中で捨てられたものも含む) と WAL を消す。
@@ -539,6 +543,7 @@ export interface R2GcResult {
  * 必ず LIST の後に retention を尋ねる。LIST に載ったページの書き出しは、それを置く前に Region へ名乗っているので、答えに
  * なければ二度と使われない。順を逆にすると、尋ねた後に始まった書き出しのページを消し、欠けた .sst が登録される。
  * WAL は先頭から溜まるので、1 回に LIST 1 ページ分だけを見れば追いつく。
+ * 1 回に消すのは maxDeletes 個まで。目録を先に消すので、途中で止まっても、欠けたページを指す目録は残らない。
  *
  * inUse は、固定を取らずに .sst と WAL を読んでいる者がいるか。消すものがあるときだけ、最後に尋ねる。
  */
@@ -547,42 +552,54 @@ export async function gcRegionR2Objects(
   regionId: string,
   retention: () => Promise<R2Retention>,
   inUse: () => Promise<boolean> = async () => false,
+  maxDeletes = MAX_R2_DELETES_PER_TICK,
 ): Promise<R2GcResult> {
-  const pages = await listKeys(r2, `sst-pages/${regionId}/`);
-  const manifests = await listKeys(r2, `sst/${regionId}/`);
-  const wal = (await listKeys(r2, `wal/${regionId}/`, 1)).map(walSegmentOf);
+  const { keys: pages } = await listKeys(r2, `sst-pages/${regionId}/`);
+  const { keys: manifests } = await listKeys(r2, `sst/${regionId}/`);
+  const walPage = await listKeys(r2, `wal/${regionId}/`, 1);
+  const wal = walPage.keys.map(walSegmentOf);
   const { ssts, minKeepWalSeq, seq } = await retention();
   const kept = new Set(ssts.map((s) => s.snapshotId));
   // 目録は同じ seq の書き出しどうしで 1 つのキーを使う。今の seq の分は、これから始まる書き出しの目録かもしれない。
   const keptSeqs = new Set(ssts.map((s) => s.seq));
   const part = (key: string, i: number) => key.slice(0, /\.\w+$/.exec(key)?.index).split("/")[i]!;
+  // 残す seq が 1 つでも載っていれば、丸ごと残す。
+  const deadWal = wal.filter((s) => s.last < minKeepWalSeq);
   const dead = [
     ...manifests.filter((key) => Number(part(key, 2)) < seq && !keptSeqs.has(Number(part(key, 2)))),
     ...pages.filter((key) => !kept.has(part(key, 3))),
-    // 残す seq が 1 つでも載っていれば、丸ごと残す。
-    ...wal.filter((s) => s.last < minKeepWalSeq).map((s) => s.key),
+    ...deadWal.map((s) => s.key),
   ];
-  if (dead.length && (await inUse())) dead.length = 0;
-  await inChunks(dead, (key) => deliver(() => r2.delete(key)));
-  return { deleted: dead.length, empty: !pages.length && !manifests.length && !wal.length };
+  const empty = !pages.length && !manifests.length && !wal.length;
+  if (dead.length && (await inUse())) return { deleted: 0, empty, hasMore: false };
+  const doomed = dead.slice(0, maxDeletes);
+  await inChunks(doomed, (key) => deliver(() => r2.delete(key)));
+  // WAL の LIST が途中で切れ、見えた分が全て要らなければ、その先にも要らないものがあるかもしれない。
+  const unseen = walPage.truncated && deadWal.length === wal.length;
+  return { deleted: doomed.length, empty, hasMore: doomed.length < dead.length || unseen };
 }
 /**
  * Region のアラームが行う R2 の回収の 1 回分。自分の列と、退役した祖先の列を片付ける。
  * 分割中の Region の列は消さない。子が水和と追従に使う .sst と WAL は、親の .sst が新しくなっても要る。予約を確かめた後に
  * 始まった分割は、その後に書いた .sst から始めるので、LIST に載っていたものは使わない。
  * 祖先の固定は子が継いでいる。子が動き始めても切替が中止されることはあるので、MetaDO が退役を認めるまで祖先には触れない。
+ * 消す数の上限は、自分と全ての祖先の合計に掛かる。使い切れば残りの祖先には触れず、hasMore で続きがあることを知らせる。
  */
 export async function collectRegionGarbage(
   { rpc, meta, r2 }: { rpc: RegionRpc; meta: MetaRpc; r2: R2BucketBackend },
   regionId: string,
-): Promise<{ deleted: number }> {
+  maxDeletes = MAX_R2_DELETES_PER_TICK,
+): Promise<{ deleted: number; hasMore: boolean }> {
   const splitting = async () => (await meta.unfinishedSplits()).some((s) => s.plan.parent.regionId === regionId);
-  let { deleted } = await gcRegionR2Objects(r2, regionId, () => rpc(regionId, "r2Retention"), splitting);
+  let { deleted, hasMore } = await gcRegionR2Objects(r2, regionId, () => rpc(regionId, "r2Retention"), splitting, maxDeletes);
   for (const ancestor of await rpc(regionId, "r2Ancestors")) {
+    if (deleted >= maxDeletes) return { deleted, hasMore: true };
     if (!(await meta.isRegionRetired(ancestor))) continue;
-    const res = await gcRegionR2Objects(r2, ancestor, () => rpc(regionId, "r2Retention", ancestor));
+    const retention = () => rpc(regionId, "r2Retention", ancestor);
+    const res = await gcRegionR2Objects(r2, ancestor, retention, undefined, maxDeletes - deleted);
     deleted += res.deleted;
+    hasMore ||= res.hasMore;
     if (res.empty) await rpc(regionId, "forgetR2Ancestor", ancestor);
   }
-  return { deleted };
+  return { deleted, hasMore };
 }

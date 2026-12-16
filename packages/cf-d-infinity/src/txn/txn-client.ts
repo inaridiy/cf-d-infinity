@@ -66,7 +66,7 @@ export interface TxnServices {
   readonly tx: TxRpc;
   readonly maxBatchRows?: number;
   readonly intentTtlMs?: number;
-  /** batchGet が 1 回の RPC で 1 つの Region に送るキーの上限 (DO の SQLite と応答の大きさを抑える)。既定 256。 */
+  /** batchGet が 1 回の RPC で 1 つの Region に送るキーの上限 (DO の SQLite の仕事を抑える)。既定 256。応答の大きさは Region が抑える。 */
   readonly batchGetChunkSize?: number;
   /**
    * 1 つの文が同時に待つ Region RPC の上限 (batchGet と Coprocessor)。既定 4、最大 4。
@@ -688,7 +688,14 @@ class DistributedTxnHandle implements TxnHandle {
         const req = { ...this.epochs(b.r), keys: b.items.map((w) => w.key) };
         try {
           const { value, at } = await this.visit(b, (snapshot) => rpc(b.r.regionId, "batchGet", { ...req, ...snapshot }));
-          Object.assign(b, { values: value, at });
+          // 応答は大きさの上限で切れる。読めた分だけをこの束に残し、続きは同じ宛先の新しい束にして同じ時刻で読む。
+          // 窓は、応答に載らなかったキーも含めて Region が調べ終えている (met)。
+          if (value.length < b.items.length) {
+            const rest: Bundle = { r: b.r, items: b.items.slice(value.length), attempt: 0, met: b.met };
+            bundles.push(rest);
+            stale.push(rest);
+          }
+          Object.assign(b, { items: b.items.slice(0, value.length), values: value, at });
         } catch (e) {
           // Split で断られた束だけを、取り直した経路で束ね直す。他の束は元の宛先のまま進む。
           await this.reroute(e, b.attempt);

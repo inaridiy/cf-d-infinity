@@ -11,13 +11,11 @@
 //     の再送に「記録なし = 中止」と答えてしまう。
 //   - recoverOnRestart (開いた取引を全て中止する) は冷えた起動のときだけ呼ぶ。温かいアラームから呼ぶと、生きた取引を殺す。
 //
-// 2 と 3 の候補を探すため、TxDO の表 (tx_records・participants) を読むだけの SELECT を発行する。TxDO に該当する問い合わせの
-// 口がないためで、表の形への依存は報告済み (src/txn/txdo.ts の持ち主へ)。
+// 記録の表は TxDO だけが読み書きする。ここは TxDO の問い合わせで次の仕事を探し、いつ何をするかだけを決める。
 
 import type { MetaRpc } from "../meta/meta-kernel";
 import type { RegionRpc } from "../region/region-kernel";
 import type { Runtime } from "../runtime";
-import type { SqliteKvBackend } from "../storage/backend";
 import type { TxDO } from "./txdo";
 
 /** DO のアラーム (ctx.storage の getAlarm/setAlarm/deleteAlarm) の最小の形。 */
@@ -75,7 +73,6 @@ export class TxAlarmMultiplexer {
 
   constructor(
     private readonly base: Runtime,
-    private readonly db: SqliteKvBackend,
     private readonly scheduler: AlarmScheduler,
     opts: TxAlarmOptions = {},
   ) {
@@ -184,24 +181,13 @@ export class TxAlarmMultiplexer {
     }
     // 2. 期限を過ぎた取引と、期限を過ぎても ACK していない参加者が残る決定 (前の実行の予定表は失われている)。
     const due = new Set<string>(this.failed);
-    for (const r of this.db.exec(
-      "SELECT tx_id FROM tx_records WHERE state='open' AND expires_at_ms<=? ORDER BY expires_at_ms LIMIT ?",
-      now,
-      this.sweepLimit,
-    )) {
-      const id = r.tx_id as string;
+    for (const id of tx.listExpiredOpenTxIds(now, this.sweepLimit)) {
       if (tx.inquireOrAbortExpired(id, now).state !== "open") {
         due.add(id);
         expired++;
       }
     }
-    for (const r of this.db.exec(
-      `SELECT t.tx_id FROM tx_records t WHERE t.state<>'open' AND t.expires_at_ms<=?
-        AND EXISTS (SELECT 1 FROM participants p WHERE p.tx_id=t.tx_id AND p.acked=0) ORDER BY t.expires_at_ms LIMIT ?`,
-      now,
-      this.sweepLimit,
-    ))
-      due.add(r.tx_id as string);
+    for (const id of tx.listUndeliveredExpiredTxIds(now, this.sweepLimit)) due.add(id);
     let finalized = 0;
     let failed = 0;
     // 期限で決まって配り始めた分も待つ。アラームの実行は、配り終えるか失敗を記録するまで終わらない。
@@ -219,14 +205,15 @@ export class TxAlarmMultiplexer {
 
   /** 次の予約を決める。仕事がなければアラームを消す。 */
   async rearm(more = false): Promise<number | null> {
+    const { tx } = this.kernel();
     const now = this.base.now();
     const candidates: number[] = [];
     for (const t of this.timers.values()) candidates.push(t.due);
     if (more) candidates.push(now);
     if (this.failed.size) candidates.push(now + this.retryIntervalMs);
-    const open = this.db.exec("SELECT min(expires_at_ms) AS t FROM tx_records WHERE state='open'")[0]?.t as number | null | undefined;
-    if (open !== null && open !== undefined) candidates.push(open);
-    if (this.db.exec("SELECT 1 FROM tx_records LIMIT 1").length) candidates.push(now + this.gcIntervalMs);
+    const open = tx.earliestOpenExpiryMs();
+    if (open !== null) candidates.push(open);
+    if (tx.hasAnyTxRecords()) candidates.push(now + this.gcIntervalMs);
     if (!candidates.length) {
       this.armedAt = null;
       await this.scheduler.clear();

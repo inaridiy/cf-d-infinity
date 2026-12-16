@@ -32,7 +32,7 @@ export class TxHost {
   readonly mux: TxAlarmMultiplexer;
 
   constructor(private readonly deps: TxHostDeps) {
-    this.mux = new TxAlarmMultiplexer(deps.runtime, deps.db, deps.scheduler, deps.alarm);
+    this.mux = new TxAlarmMultiplexer(deps.runtime, deps.scheduler, deps.alarm);
     this.tx = new TxDO(deps.db, {}, { runtime: this.mux.runtime, finalize: (txId) => this.mux.finalize(txId) });
     this.mux.attach(this.tx, deps.rpc, deps.meta);
   }

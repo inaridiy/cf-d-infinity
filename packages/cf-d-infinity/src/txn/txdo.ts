@@ -68,6 +68,8 @@ export class TxDO {
         expires_at_ms INTEGER NOT NULL,state TEXT NOT NULL,commit_ts BLOB,ddl_pending INTEGER)`);
       db.exec(`CREATE TABLE IF NOT EXISTS participants(tx_id TEXT,region_id TEXT,acked INTEGER DEFAULT 0,
         PRIMARY KEY(tx_id,region_id))`);
+      // 決定済みの記録は再送の期間だけ残るので、開いた取引はその中に埋もれる。期限を探すたびに全てを読まないようにする。
+      db.exec("CREATE INDEX IF NOT EXISTS tx_records_open ON tx_records(expires_at_ms) WHERE state='open'");
     });
   }
 
@@ -215,6 +217,34 @@ export class TxDO {
       for (const { tx_id } of done) this.erase(tx_id as string);
       return done.length;
     });
+  }
+
+  // ---- アラーム (tx-alarm.ts) が次の仕事を探す問い合わせ。どれも何も変えない ----
+
+  /** 期限を過ぎても開いたままの取引を、期限の早い順に最大 limit 件。 */
+  listExpiredOpenTxIds(nowMs: number, limit: number): string[] {
+    return this.db
+      .exec("SELECT tx_id FROM tx_records WHERE state='open' AND expires_at_ms<=? ORDER BY expires_at_ms LIMIT ?", nowMs, limit)
+      .map((r) => r.tx_id as string);
+  }
+  /** 決定したのに、期限を過ぎても ACK していない参加者が残る取引を、期限の早い順に最大 limit 件。 */
+  listUndeliveredExpiredTxIds(nowMs: number, limit: number): string[] {
+    return this.db
+      .exec(
+        `SELECT t.tx_id FROM tx_records t WHERE t.state<>'open' AND t.expires_at_ms<=?
+          AND EXISTS (SELECT 1 FROM participants p WHERE p.tx_id=t.tx_id AND p.acked=0) ORDER BY t.expires_at_ms LIMIT ?`,
+        nowMs,
+        limit,
+      )
+      .map((r) => r.tx_id as string);
+  }
+  /** 開いている取引の最も早い期限。 */
+  earliestOpenExpiryMs(): number | null {
+    return this.db.exec("SELECT min(expires_at_ms) AS t FROM tx_records WHERE state='open'")[0]!.t as number | null;
+  }
+  /** 回収を待つ決定を含めて、記録が 1 つでも残っているか。 */
+  hasAnyTxRecords(): boolean {
+    return this.db.exec("SELECT 1 FROM tx_records LIMIT 1").length > 0;
   }
 
   async driveFinalize(txId: string, rpc: RegionRpc, meta: MetaRpc, replyToClient = false) {
