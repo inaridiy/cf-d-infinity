@@ -29,9 +29,11 @@ vi.mock("cloudflare:workers", () => ({
 
 import { D1Database } from "../src/api/d1-api";
 import { EngineExecutor } from "../src/api/executor";
+import { connectLocal, connectMpp } from "../src/cloudflare";
+import { isolateFor } from "../src/cloudflare/database";
 import { MetaHost } from "../src/cloudflare/meta-do";
 import { executorRpcOverStubs, MppExecutorHost } from "../src/cloudflare/mpp-executor-do";
-import { QueryHost, queryRpcOverStubs } from "../src/cloudflare/query-do";
+import { QueryHost, queryRpcOverStubs, type DinfMppEnv } from "../src/cloudflare/query-do";
 import { cloudflareR2, isTransientR2Error } from "../src/cloudflare/r2-bucket-adapter";
 import { RegionHost } from "../src/cloudflare/region-do";
 import { cloudflareSqlite } from "../src/cloudflare/sqlite-storage-adapter";
@@ -62,7 +64,7 @@ import {
   UnsupportedError,
 } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
-import { ClockSkewError, encodeHlc, type HlcBytes } from "../src/hlc";
+import { ClockSkewError, compareHlc, encodeHlc, formatHlc, type HlcBytes } from "../src/hlc";
 import type { MetaAlarmOptions, MetaAlarmReport } from "../src/meta/meta-alarm";
 import type { MetaRpc } from "../src/meta/meta-kernel";
 import type { ExecutorRpc } from "../src/mpp/mpp-executor";
@@ -238,6 +240,10 @@ class MiniCloud {
         scheduler,
         runtime,
         r2: this.r2,
+        // ctx.storage.deleteAll() の模型。表を全て消す。アラームには触れない (消えるかどうかに頼らせない)。
+        wipe: async () => {
+          for (const { name } of o.db.exec("SELECT name FROM sqlite_master WHERE type='table'")) o.db.exec(`DROP TABLE "${name as string}"`);
+        },
         ...(this.opts.queryMaintainIntervalMs !== undefined ? { maintainIntervalMs: this.opts.queryMaintainIntervalMs } : {}),
       });
       o.host = host;
@@ -891,6 +897,10 @@ describe("QueryDO と MppExecutorDO (分散問い合わせの DO)", () => {
   const TOTALS = "SELECT count(*), sum(v), min(v), max(v) FROM t";
   const totalsOf = (n: number) => [[sqlInt(BigInt(n)), sqlInt(BigInt((n * (n - 1)) / 2)), sqlInt(0n), sqlInt(BigInt(n - 1))]];
   const exchangeKeys = (c: MiniCloud, queryId: string) => [...c.r2.objects.keys()].filter((k) => k.startsWith(`mpp/${queryId}/`));
+  /** QueryDO の SQLite にある表の名前 (RPC を通さずに DO の記憶を覗く)。 */
+  const tablesOf = (c: MiniCloud, queryId: string) =>
+    c.obj("query", queryId).db.exec("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").map((r) => r.name);
+  const QUERY_TABLES = ["attempt_objects", "queries", "query_results", "task_winners"];
 
   it("Tier 2 の問い合わせを stub (構造化複製) 越しに実行し、答えは Tier 1 と同じ。QueryDO のアラームが出力を回収し、保持期間の後に忘れて止まる", async () => {
     const c = cloud({ seed: 7 });
@@ -912,7 +922,8 @@ describe("QueryDO と MppExecutorDO (分散問い合わせの DO)", () => {
     expect(exchangeKeys(c, "q1")).toEqual([]);
     expect(c.reportsOf<number | null>("query", "q1").at(-1)).toBe(0);
     expect(c.alarmOf("query", "q1")).toBeNull();
-    expect(c.obj("query", "q1").db.exec("SELECT count(*) AS n FROM queries")[0]!.n).toBe(0);
+    // 何も残らない DO は記憶を全て消す (空の表も課金される)。
+    expect(tablesOf(c, "q1")).toEqual([]);
   });
 
   it("QueryDO は再起動しても同じ答えを返し、予約したアラームを読み直す。期限を過ぎた問い合わせはアラームが失敗にする", async () => {
@@ -931,6 +942,97 @@ describe("QueryDO と MppExecutorDO (分散問い合わせの DO)", () => {
     await c.wait(30_000);
     const p = await c.go(() => c.query.progress("q3"));
     expect(p?.answer).toMatchObject({ state: "failed", error: { code: "SQLITE_INTERRUPT" } });
+  });
+
+  it("保持期間の後に何も残らなければ、アラームは記憶を全て消す (wipe)。重ねて届いたアラームは表を作り直さず、後の beginQuery は表を作り直して通る", async () => {
+    const c = cloud({ seed: 10 });
+    const db = c.d1();
+    await seedRows(c, db, 12);
+    const res = await c.go(() => c.mpp().run(TOTALS, [], { queryId: "qw" }));
+    expect(res.rows).toEqual(totalsOf(12));
+    expect(tablesOf(c, "qw")).toEqual(QUERY_TABLES);
+    await c.wait(QUERY_RETENTION_MS + 3 * 60_000);
+    expect(c.reportsOf<number | null>("query", "qw").at(-1)).toBe(0);
+    expect(c.alarmOf("query", "qw")).toBeNull();
+    expect(tablesOf(c, "qw")).toEqual([]);
+    // アラームは少なくとも 1 回届く (2 回届くこともある)。消した後のアラームは何も作らずに止まる。
+    const host = c.obj("query", "qw").host as QueryHost;
+    expect(await c.go(() => host.alarm())).toBe(0);
+    expect(tablesOf(c, "qw")).toEqual([]);
+    expect(c.alarmOf("query", "qw")).toBeNull();
+    // 退去する前に同じ名前で始め直せば、表を作り直して答える。保守のアラームも予約し直し、また消して止まる。
+    await c.go(() => c.query.beginQuery("qw", new Uint8Array([1]), [1], c.rt.now() + 5_000));
+    expect(tablesOf(c, "qw")).toEqual(QUERY_TABLES);
+    expect(c.alarmOf("query", "qw")).not.toBeNull();
+    expect((await c.go(() => c.query.progress("qw")))?.answer.state).toBe("running");
+    await c.wait(QUERY_RETENTION_MS + 3 * 60_000);
+    expect(tablesOf(c, "qw")).toEqual([]);
+    expect(c.alarmOf("query", "qw")).toBeNull();
+  });
+
+  it("表を作った呼び出しは、成否や問い合わせの有無に関わらず保守のアラームを予約する (表を残したまま止まらない)", async () => {
+    const c = cloud({ seed: 11, queryMaintainIntervalMs: 10_000 });
+    // 始めていない queryId を尋ねる (名前を指定した MppEngine.run の最初の一手)。
+    expect(await c.go(() => c.query.progress("never"))).toBeNull();
+    expect(tablesOf(c, "never")).toEqual(QUERY_TABLES);
+    expect(c.alarmOf("query", "never")).not.toBeNull();
+    // 失敗した呼び出しも表を作る (結果が大きすぎる)。
+    await expect(c.go(() => c.query.publishResult("ghost", "t", new Uint8Array(25 * 1024 * 1024), []))).rejects.toBeInstanceOf(ResourceLimitError);
+    expect(tablesOf(c, "ghost")).toEqual(QUERY_TABLES);
+    expect(c.alarmOf("query", "ghost")).not.toBeNull();
+    // 知らないメソッドは表を作らず、アラームも予約しない。
+    const stub = (c.queryNs.get("stray" as never) as unknown as { call(m: string, a: unknown[]): Promise<{ ok: boolean }> });
+    expect(await c.go(() => stub.call("nope", ["stray"]))).toMatchObject({ ok: false });
+    expect(tablesOf(c, "stray")).toEqual([]);
+    expect(c.alarmOf("query", "stray")).toBeNull();
+    await c.wait(30_000);
+    for (const id of ["never", "ghost"]) {
+      expect(tablesOf(c, id)).toEqual([]);
+      expect(c.alarmOf("query", id)).toBeNull();
+    }
+  });
+
+  it("冷えた起動の DO に届いた保守のアラームは、呼び出しを待たずに記録を開いて保守する (消した印と取り違えない)", async () => {
+    const c = cloud({ seed: 12, queryMaintainIntervalMs: 10_000 });
+    await c.go(() => c.query.beginQuery("qc", new Uint8Array([1]), [1], c.rt.now() + 5_000));
+    // 退去: SQLite と予約済みのアラームだけが残り、その後は呼び出しが来ない。
+    c.restart("query", "qc");
+    await c.wait(30_000);
+    const db = c.obj("query", "qc").db;
+    expect(db.exec("SELECT state FROM queries WHERE query_id='qc'")).toEqual([{ state: "failed" }]);
+    expect(c.alarmOf("query", "qc")).not.toBeNull();
+    c.restart("query", "qc");
+    await c.wait(QUERY_RETENTION_MS + 60_000);
+    expect(tablesOf(c, "qc")).toEqual([]);
+    expect(c.alarmOf("query", "qc")).toBeNull();
+  });
+
+  it("connectLocal と connectMpp は isolate の写し (WorkerCache) を共有する: Tier 1 で確定した行を Tier 2 がすぐ読み、その時刻が isolate の因果の下限になる", async () => {
+    const c = cloud({ seed: 13 });
+    // 本番の env と同じ名前の束縛 (stub は構造化複製で運ぶ)。isolate は仮想時計で作っておく。
+    const env = {
+      DINF_REGION: c.regionNs,
+      DINF_TX: c.txNs,
+      DINF_META: c.metaNs,
+      DINF_QUERY: c.queryNs,
+      DINF_MPP_EXECUTOR: c.mppNs,
+    } as unknown as DinfMppEnv;
+    const iso = isolateFor(env, c.rt);
+    const db = connectLocal(env);
+    await seedRows(c, db, 20);
+    await c.wait(3_000);
+    await c.go(() => db.prepare("INSERT INTO t (id, k, v) VALUES (100, x'00', 20)").run());
+    const afterWrite = iso.cache.observedTs!;
+    expect(afterWrite).toBeDefined();
+    const res = await c.go(() => connectMpp(env).run(TOTALS));
+    // 確定したばかりの行が見える。
+    expect(res.rows).toEqual([[sqlInt(21n), sqlInt(210n), sqlInt(0n), sqlInt(20n)]]);
+    // Tier 2 の答えの時刻は Tier 1 の書込の後で、同じ写しに残る (次の取引の readTs の下限になる)。
+    expect(compareHlc(res.snapshotTs, afterWrite)).toBeGreaterThanOrEqual(0);
+    expect(formatHlc(isolateFor(env).cache.observedTs!)).toBe(formatHlc(res.snapshotTs));
+    expect(compareHlc(res.snapshotTs, afterWrite)).toBe(1);
+    // 同じ isolate の 2 度目の connectMpp も同じ写しを使う。
+    expect(isolateFor(env)).toBe(iso);
   });
 
   it("封筒: 知らないメソッドは断り、実行の誤りはクラスを保ったまま RPC を越えて戻る", async () => {
@@ -1080,33 +1182,85 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
     }
   });
 
-  it("分散問い合わせ (Tier 2): DinfQuery と DinfMppExecutor の本物の DO の上で、答えが Tier 1 と同じになる", { timeout: 120_000 }, async () => {
-    // src/worker.ts の DO をそのまま書き出し、fetch では Tier 1 (D1 互換 API) で行を入れて、同じ表を MppEngine で集計する。
+  it("分散問い合わせ (Tier 2): 公開の connectLocal と connectMpp が本物の DinfQuery・DinfMppExecutor の上で同じ isolate の写しを共有し、答えが Tier 1 と同じになる。QueryHost の wipe は本物の deleteAll() で表を消す", { timeout: 120_000 }, async () => {
+    // src/worker.ts の DO をそのまま書き出し、fetch では Tier 1 (connectLocal) で行を入れて、同じ表を connectMpp で集計する。
+    // 利用者が使うのと同じ cf-d-infinity/cloudflare の入口 (src/cloudflare.ts) だけを使う。
+    // WipeProbe は DinfQuery と同じ部品の QueryHost を、保持期間 0 と本物の ctx.storage.deleteAll() で組んだ試験用の DO。
     const server = await bundle({
       stdin: {
         resolveDir: root,
         loader: "ts",
         contents: `
-          export { DinfRegion, DinfTx, DinfMeta, DinfSession, DinfQuery, DinfMppExecutor, DinfDatabase } from "./src/worker";
-          import { connectLocal } from "./src/cloudflare";
-          import { mppServicesFromEnv } from "./src/cloudflare/mpp-executor-do";
-          import { catalogLeaseMsOf, servicesFromEnv } from "./src/cloudflare/worker-rpc";
-          import { MppEngine } from "./src/mpp/mpp-planner";
+          export { DinfRegion, DinfTx, DinfMeta, DinfSession, DinfQuery, DinfMppExecutor, DinfDatabase } from "./src/cloudflare";
+          import { DurableObject } from "cloudflare:workers";
+          import { cloudflareR2, cloudflareSqlite, connectLocal, connectMpp, doAlarmScheduler, isolateFor, QueryHost } from "./src/cloudflare";
+          import { compareHlc, formatHlc } from "./src/hlc";
           import { systemRuntime } from "./src/runtime";
-          import { WorkerCache } from "./src/txn/worker-cache";
+          export class WipeProbe extends DurableObject {
+            constructor(ctx, env) {
+              super(ctx, env);
+              this.host = new QueryHost({
+                db: cloudflareSqlite(ctx.storage),
+                scheduler: doAlarmScheduler(ctx.storage),
+                runtime: systemRuntime,
+                r2: cloudflareR2(env.DINF_R2, { runtime: systemRuntime }),
+                retentionMs: 0,
+                wipe: () => ctx.storage.deleteAll(),
+              });
+              ctx.blockConcurrencyWhile(() => this.host.start());
+            }
+            tables() {
+              return this.ctx.storage.sql
+                .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf_%' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+                .toArray()
+                .map((r) => r.name);
+            }
+            async alarm() {
+              await this.host.alarm();
+            }
+            async call(method, args) {
+              const env = await this.host.call(method, args);
+              if (!env.ok) throw new Error(method + ": " + JSON.stringify(env.error));
+              return env.value;
+            }
+            async run() {
+              const out = {};
+              await this.call("beginQuery", ["p", new Uint8Array([1]), [1], Date.now() + 60_000]);
+              await this.call("cancelQuery", ["p"]);
+              out.before = this.tables();
+              out.armed = (await this.ctx.storage.getAlarm()) !== null;
+              out.left = await this.host.alarm();
+              out.after = this.tables();
+              out.alarmAfter = await this.ctx.storage.getAlarm();
+              out.again = await this.host.alarm();
+              out.afterAgain = this.tables();
+              await this.call("beginQuery", ["p2", new Uint8Array([1]), [1], Date.now() + 60_000]);
+              out.reborn = this.tables();
+              out.state = (await this.call("progress", ["p2"])).answer.state;
+              out.rearmed = (await this.ctx.storage.getAlarm()) !== null;
+              return out;
+            }
+          }
           export default {
             async fetch(request, env) {
+              if (new URL(request.url).pathname === "/wipe") return Response.json(await env.WIPE_PROBE.get(env.WIPE_PROBE.idFromName("probe")).run());
               const db = connectLocal(env);
               await db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
               await db.batch(Array.from({ length: 30 }, (_, i) => db.prepare("INSERT INTO t VALUES (?, ?)").bind(i + 1, i)));
               const tier1 = await db.prepare("SELECT count(*), sum(v), max(v) FROM t").raw();
-              const base = servicesFromEnv(env, systemRuntime);
-              const cache = new WorkerCache(base.meta, systemRuntime, { workerId: "w-" + systemRuntime.uuid(), catalogLeaseMs: catalogLeaseMsOf(env) });
-              const services = mppServicesFromEnv(env, base, cache);
-              const res = await new MppEngine(services).run("SELECT count(*), sum(v), max(v) FROM t", [], { queryId: "wq" });
+              // 書込の直後に、同じ isolate の connectMpp で読む。
+              await db.prepare("INSERT INTO t VALUES (31, 100)").run();
+              const written = isolateFor(env).cache.observedTs;
+              const res = await connectMpp(env).run("SELECT count(*), sum(v), max(v) FROM t", [], { queryId: "wq" });
               const tier2 = res.rows.map((r) => r.map((v) => (v === null ? null : Number(v.value))));
-              const progress = await services.query.progress("wq");
-              return Response.json({ tier1, tier2, state: progress && progress.answer.state });
+              const progress = await env.DINF_QUERY.get(env.DINF_QUERY.idFromName("wq")).call("progress", ["wq"]);
+              return Response.json({
+                tier1,
+                tier2,
+                state: progress.ok && progress.value ? progress.value.answer.state : progress,
+                afterWrite: compareHlc(res.snapshotTs, written) >= 0,
+                shared: formatHlc(isolateFor(env).cache.observedTs) === formatHlc(res.snapshotTs),
+              });
             },
           };`,
       },
@@ -1122,17 +1276,33 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
         DINF_SESSION: { className: "DinfSession", useSQLite: true },
         DINF_QUERY: { className: "DinfQuery", useSQLite: true },
         DINF_MPP_EXECUTOR: { className: "DinfMppExecutor", useSQLite: true },
+        WIPE_PROBE: { className: "WipeProbe", useSQLite: true },
       },
       r2Buckets: ["DINF_R2"],
     });
     try {
       const res = await mf.dispatchFetch("http://dinf/");
       expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({ tier1: [[30, 435, 29]], tier2: [[30, 435, 29]], state: "completed" });
+      expect(await res.json()).toEqual({ tier1: [[30, 435, 29]], tier2: [[31, 535, 100]], state: "completed", afterWrite: true, shared: true });
       // Map の出力は R2 Exchange (mpp/<queryId>/...) を通り、Reduce はそこからしか読めない。答えが決まった後は、進行役が
       // DinfQuery の gcQueryExchange で全ての出力を R2 から消す。
       const bucket = await mf.getR2Bucket("DINF_R2");
       expect((await bucket.list({ prefix: "mpp/wq/" })).objects).toEqual([]);
+
+      const tables = ["attempt_objects", "queries", "query_results", "task_winners"];
+      const wiped = await mf.dispatchFetch("http://dinf/wipe");
+      expect(await wiped.json()).toEqual({
+        before: tables,
+        armed: true,
+        left: 0,
+        after: [],
+        alarmAfter: null,
+        again: 0,
+        afterAgain: [],
+        reborn: tables,
+        state: "running",
+        rearmed: true,
+      });
     } finally {
       await mf.dispose();
     }
@@ -1140,7 +1310,7 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
 
   it("isolate で共有する写し (WorkerCache) は、途中で切られた要求があっても後の要求を止めない", { timeout: 120_000 }, async () => {
     // 写しは取り直しの問い合わせを要求をまたいで共有する。始めた要求が切られても、後の要求が待ち続けないことを見る
-    // (冷えた isolate の最初の取り直しと、借用 (3 秒) が切れた後の取り直しの 2 回)。
+    // (冷えた isolate の最初の取り直しと、借用 (PRODUCTION_CATALOG_LEASE_MS、2 秒) が切れた後の取り直しの 2 回)。
     const server = await bundle({ entryPoints: [`${root}src/worker.ts`] });
     const warnings: string[] = [];
     const mf = new Miniflare({

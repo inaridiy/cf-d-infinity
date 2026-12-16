@@ -60,20 +60,3 @@ export function resolveStatement(stmt: WireStatement): ResolvedStatement {
   flush();
   return { sql, params, names };
 }
-
-/** 文面を、最上位の `;` で文ごとに切る (空の文は捨てる)。D1 の exec が文の数を数え、1 文ずつ流すのに使う。 */
-export function splitStatements(sql: string): string[] {
-  const s = new Scanner(sql);
-  const parts: string[] = [];
-  let from = 0;
-  let any = false;
-  while (s.next()) {
-    if (s.kind === "op" && sql.charCodeAt(s.start) === 59) {
-      if (any) parts.push(sql.slice(from, s.start));
-      from = s.end;
-      any = false;
-    } else any = true;
-  }
-  if (any) parts.push(sql.slice(from));
-  return parts;
-}

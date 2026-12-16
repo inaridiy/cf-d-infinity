@@ -135,6 +135,15 @@ export async function runSlt(
 
   let i = 0;
   let skip = false;
+  // 長い教材を流す間も、100 件ごとにイベントループへ戻る。シミュレータは実時間のタスクを使わないので結果は変わらない。
+  // 戻らないと、vitest の worker が親への RPC (onTaskUpdate) の答えを 60 秒以上受け取れず、全件の実行 (SLT_FULL=1) が
+  // 試験の成否と関係なく「Timeout calling onTaskUpdate」で落ちる。
+  let sinceYield = 0;
+  const breathe = async () => {
+    if (++sinceYield < 100) return;
+    sinceYield = 0;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
 
   try {
     while (i < lines.length) {
@@ -173,6 +182,7 @@ export async function runSlt(
           continue;
         }
         report.statements++;
+        await breathe();
         const expectOk = rest[0] === "ok";
 
         let oracleErr: Error | null = null;
@@ -232,6 +242,7 @@ export async function runSlt(
         }
         if (opts.limit !== undefined && report.queries >= opts.limit) continue;
         report.queries++;
+        await breathe();
 
         let actual: OracleResult;
         try {

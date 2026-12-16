@@ -25,7 +25,10 @@ export interface WireResult {
   readonly columns: readonly string[];
   readonly rows: readonly (readonly SqlValue[])[];
   readonly changes: number;
-  /** 文が入れた最後の行の rowid。実行層がまだ返さないので、いまは常に null (報告済みの欠落)。 */
+  /**
+   * この文が rowid を持つ表へ最後に入れた行の rowid。INSERT 以外の文、WITHOUT ROWID の表への INSERT、行を入れなかった
+   * INSERT では null (SQLite の last_insert_rowid と違い、前の文の値を持ち越さない)。
+   */
   readonly lastInsertRowid: bigint | null;
   readonly durationMs: number;
   /** この結果を見た後に始める読取が守るべき時刻 (D1 の bookmark)。16 進の HLC。 */

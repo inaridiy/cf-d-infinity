@@ -12,11 +12,18 @@ import { systemRuntime, type Runtime } from "../runtime";
 import { DistributedTxnClient } from "../txn/txn-client";
 import { WorkerCache } from "../txn/worker-cache";
 import { sessionRoute, type SessionStubLike } from "./session-do";
-import { catalogLeaseMsOf, servicesFromEnv, type DinfEnv, type NamespaceLike } from "./worker-rpc";
+import { catalogLeaseMsOf, servicesFromEnv, type DinfEnv, type DinfServices, type NamespaceLike } from "./worker-rpc";
 
 /** isolate に 1 つの実行の一式。 */
 export interface DinfIsolate {
   readonly runtime: Runtime;
+  /** DO への RPC の一式 (Region・TxDO・MetaDO)。Tier 1 の取引と Tier 2 の問い合わせが同じものを使う。 */
+  readonly services: DinfServices;
+  /**
+   * MetaDO の写しと、この isolate が見た最も新しい時刻 (observedTs)。Tier 1 (connectLocal・DinfDatabase・Hrana) と
+   * Tier 2 (connectMpp) が共有するので、確定した書込は同じ isolate の後の分散問い合わせからすぐ見える。
+   */
+  readonly cache: WorkerCache;
   readonly client: DistributedTxnClient;
   readonly executor: EngineExecutor;
   /** baton なしで来てその場で閉じる Hrana の stream を処理する場所。 */
@@ -37,7 +44,7 @@ export function isolateFor(env: DinfEnv, runtime: Runtime = systemRuntime): Dinf
     const client = new DistributedTxnClient({ ...services, cache });
     const executor = new EngineExecutor(client, { runtime });
     const local = new LocalHranaHost({ runtime, openSession: () => executor.openSession() });
-    iso = { runtime, client, executor, local };
+    iso = { runtime, services, cache, client, executor, local };
     isolates.set(env, iso);
   }
   return iso;
@@ -84,6 +91,16 @@ export class DinfDatabase extends WorkerEntrypoint<DinfEnv> {
   }
   async openSession(opts?: ExecOptions): Promise<DinfSqlSession> {
     return new DinfSqlSession(await isolateFor(this.env).executor.openSession(opts));
+  }
+  /**
+   * 表の名前 (名前の順)。MetaDO から読み直したカタログを使うので、他の Worker の DDL も借用の期限を待たずに見える。
+   * D∞ は sqlite_master を持たないので、表の一覧はここで返す (`cf-d-infinity tables`。列と索引は PRAGMA で読める)。
+   */
+  tables(): Promise<Envelope<string[]>> {
+    return enveloped(async () => {
+      const catalog = await isolateFor(this.env).cache.catalog.reload();
+      return [...catalog.tablesById.values()].map((t) => t.name).sort();
+    });
   }
   override fetch(request: Request): Promise<Response> {
     return handleDinfRequest(request, this.env);

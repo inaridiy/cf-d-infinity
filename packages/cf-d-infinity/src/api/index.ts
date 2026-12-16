@@ -22,7 +22,7 @@ export type {
   PipelineRequestBody,
   PipelineResponseBody,
 } from "./hrana";
-export { resolveStatement, splitStatements } from "./params";
+export { resolveStatement } from "./params";
 export {
   DinfError,
   enveloped,

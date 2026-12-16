@@ -28,7 +28,7 @@ import {
 export interface D1Meta {
   duration: number;
   changes: number;
-  /** 文が入れた最後の行の rowid。返せないときは 0 (D1 と同じ。実行層がまだ返さないので、いまは常に 0)。 */
+  /** この文が rowid を持つ表へ最後に入れた行の rowid。行を入れなかった文では 0 (D1 と同じ)。 */
   last_row_id: number | bigint | string;
   changed_db: boolean;
   size_after: number;
@@ -163,7 +163,10 @@ export class D1Database {
     await pinned.session.close();
   }
 
-  /** D1 と同じく全文を 1 取引で実行する。どれかが失敗すれば何も残さない。取引の中の DDL は実行層が断る。 */
+  /**
+   * D1 と同じく全文を 1 取引で実行する。どれかが失敗すれば何も残さない。DDL も含めてよい (取引の手元の版だけを変え、
+   * COMMIT で一度に公開する。Q9)。
+   */
   async batch<T = Record<string, JsValue>>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
     if (!Array.isArray(statements)) throw new DinfError("batch() takes an array of prepared statements", "SQLITE_MISUSE");
     const stmts = statements.map((s, i) => {
