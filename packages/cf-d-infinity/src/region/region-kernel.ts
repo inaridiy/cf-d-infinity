@@ -52,8 +52,10 @@ export interface RegionFaults extends StorageFaults {
   refreshNoClock?: boolean;
   /** Q2: 再起動のたびに HLC が物理時計から離れていく (HlcClockOptions を参照)。 */
   hlcAheadOfWall?: boolean;
-  /** Q7・Q4: 予約中の Split と DDL が互いを見ない。子は、凍結した親が最後に持っていた版の窓を継がない。 */
+  /** Q7: 予約中の Split と非オンライン DDL が互いを見ない。 */
   ddlIgnoresSplit?: boolean;
+  /** Q7: Split の子が、凍結した親が最後に持っていた F1 の 2 版の窓 (minSchemaEpoch, schemaEpoch) を継がない。 */
+  splitLosesF1Window?: boolean;
   /** Q4: 直前の epoch の保持者を締め切らずに次の版を開く。 */
   twoStepEpochDrift?: boolean;
 }
@@ -830,7 +832,7 @@ export class RegionKernel {
           throw Error(`child is at seq ${this.store.seq}, parent froze at ${frozenSeq}`);
         if (!this.faults.noClockInherit) this.hlc.witnessCommitted(clockFloor);
         this.absorb(clockFloor);
-        if (window && !this.faults.ddlIgnoresSplit) {
+        if (window && !this.faults.ddlIgnoresSplit && !this.faults.splitLosesF1Window) {
           this.store.setMeta("schema_epoch", window.schemaEpoch);
           this.store.setMeta("min_schema_epoch", window.minSchemaEpoch);
           this.store.setBackfillPin(window.backfill);

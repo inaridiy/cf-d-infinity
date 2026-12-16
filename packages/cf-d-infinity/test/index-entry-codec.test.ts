@@ -1,9 +1,8 @@
 // 行と索引エントリの符号化規約 (`src/codec/index-entry.ts`) の試験。規則 1 / 不変条件 I5。
 //
-// DML (行の書込・一意性検査)・Coprocessor (行の復号・索引からの行キー復元)・DDL の backfill が同じバイト列を作ることを
-// 確かめる。DDL の backfill (`src/meta/ddl-kv.ts` の `indexEntry`) はまだ独自に符号化しているので、ここで
-// `encodeIndexPutForEncodedRow` とバイト単位で一致することを確かめ、置き換えても振る舞いが変わらないことを示す。
-// 期待値は `codec/key.ts` の素の関数で別に組み立てる (どちらの実装にも依らない)。
+// DML (行の書込・一意性検査)・Coprocessor (行の復号・索引からの行キー復元)・DDL の backfill (`src/meta/ddl-kv.ts`) は
+// すべてこの単一規約 (`src/codec/index-entry.ts`) を共有する。
+// 期待値は `codec/key.ts` の素の関数で別に組み立てる (実装に依らない)。
 
 import { describe, expect, it } from "vitest";
 import {

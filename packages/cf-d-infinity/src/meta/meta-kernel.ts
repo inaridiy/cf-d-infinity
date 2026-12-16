@@ -230,8 +230,8 @@ const NEXT_STATE: Record<OnlineDdlJob["direction"], Partial<Record<SchemaState, 
   remove: { public: "write_only", reorg: "write_only", write_only: "delete_only", delete_only: "absent" },
 };
 /** 表を走査し終えるまで次へ進めない状態か。 */
-export function needsScan({ direction, state, scanned }: OnlineDdlJob): boolean {
-  return !scanned && (direction === "build" ? state === "reorg" : state === "absent");
+export function needsScan({ direction, state, scanned, snapshotTs }: OnlineDdlJob): boolean {
+  return !scanned && (direction === "build" ? state === "reorg" : state === "absent" || snapshotTs !== undefined);
 }
 export const ddlRequest = (op: CatalogDdlMutation) => serialize(op);
 
@@ -262,6 +262,8 @@ export interface MetaFaults {
   twoStepEpochDrift?: boolean;
   /** Q4: DROP した表の tableId を、次に作る表に使う。 */
   reuseTableId?: boolean;
+  /** Q4: 索引を外すとき、absent を待たず delete_only (write_only 保持者が残る間) に掃除する。 */
+  sweepBeforeAbsent?: boolean;
 }
 export interface MetaOptions {
   /** カタログの借用の期限を測る時計。取引の時刻には使わない。 */
@@ -528,8 +530,16 @@ export class MetaKernel {
       this.setCatalog({ ...state, tables, schemaEpoch: epoch + 1, minSchemaEpoch: epoch });
       // 外した索引は、残ったエントリを消し終えるまで (needsScan) ジョブを閉じない。
       const { snapshotTs: _, cursor: __, ...rest } = job;
-      const sweep = next === "absent" ? { snapshotTs: drainedTs } : {};
-      this.putJob({ ...rest, ...sweep, state: next, epoch: epoch + 1, scanned: false, done: next === "public" });
+      const sweepAt = this.faults.sweepBeforeAbsent && job.direction === "remove" ? "delete_only" : "absent";
+      const sweep = next === sweepAt ? { snapshotTs: drainedTs } : {};
+      this.putJob({
+        ...rest,
+        ...sweep,
+        state: next,
+        epoch: epoch + 1,
+        scanned: false,
+        done: next === "public" || (next === "absent" && sweepAt !== "absent"),
+      });
     });
   }
   /** 走査の進みを記録する。S は最初の値で固定し、位置は戻さない。epoch が既に進んでいれば null。 */

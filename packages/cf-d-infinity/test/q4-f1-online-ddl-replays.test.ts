@@ -164,8 +164,8 @@ describe("Q4 の故障スイッチ", () => {
     };
   }, ["global"]);
 
-  // 子が水和した時点の版の窓で動き出すと、親が締め切ったはずの版を受け付け直す。
-  replay("ddlIgnoresSplit", async (c, watch, kind) => {
+  // 子が水和した時点の版の窓で動き出すと、親が締め切ったはずの版を受け付け直す (Q7: q7_red_split_loses_f1_window)。
+  replay("splitLosesF1Window", async (c, watch, kind) => {
     await seedRows(worker(c), 8);
     let split: Promise<unknown> | undefined;
     let resume!: () => void;
@@ -196,6 +196,39 @@ describe("Q4 の故障スイッチ", () => {
     });
     expect(c.meta.routes().length).toBe(5);
     return { f1WindowSafe: watch.safe };
+  });
+
+  // absent を待たず delete_only で掃除すると、まだ残っている write_only の書込が掃除の後に索引エントリを書き足す (Q4: q4_red_sweep_before_absent)。
+  replay("sweepBeforeAbsent", async (c, _, kind) => {
+    await seedRows(worker(c), 8);
+    await worker(c).run(CREATE[kind]);
+    let writeOnlyCatalog: ReturnType<typeof c.meta.getCatalog> | undefined;
+    let inserted = false;
+    const ddl = new SqlEngine(
+      wrapped(c, async (method, args, send) => {
+        // delete_only から absent へ進むため借用待ちに入る直前 (= 故障時は delete_only の掃除が終わった直後、
+        // 正常時は absent の掃除前、かつ Region の fence 前で write_only の版がまだ通る時点) に INSERT を確定させる。
+        if (!inserted && method === "catalogLeaseWaitMs") {
+          const job = c.meta.activeOnlineDdl();
+          if (job?.direction === "remove" && job.state === "delete_only" && writeOnlyCatalog) {
+            inserted = true;
+            const snap = writeOnlyCatalog;
+            const meta = { ...c.metaRpc, getCatalog: async () => snap } as MetaRpc;
+            const staleWriter = new DistributedTxnClient({ runtime: c.rt, rpc: c.rpc, meta, tx: c.txRpc });
+            await new SqlEngine(staleWriter).run(`INSERT INTO t VALUES (${101 % 8}, 101, 1010, 'late')`);
+          }
+        }
+        const result = await send();
+        if (method === "advanceOnlineDdl") {
+          const job = c.meta.onlineDdl(args[0] as string);
+          if (job?.direction === "remove" && job.state === "write_only") writeOnlyCatalog = c.meta.getCatalog();
+        }
+        return result;
+      }),
+    );
+    await ddl.run("DROP INDEX ia");
+    expect(inserted).toBe(true);
+    return { absentIndexEmpty: strayEntries(c) === 0 };
   });
 });
 

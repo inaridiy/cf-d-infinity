@@ -1,18 +1,14 @@
+import { decodeFullTableRow, encodeIndexKeyAndPayload } from "../codec/index-entry";
 import {
   bytesToHex,
   decodeDataKeyHeader,
   decodeIndexKeyHeader,
   encodeDataTableSpan,
-  encodeGlobalIndexKey,
   encodeGlobalIndexPrefix,
   encodeIndexTableSpan,
-  encodeLocalIndexKey,
-  encodeUniqueIndexKey,
   encodeUniqueIndexPrefix,
   prefixSpan,
-  slot16Of,
 } from "../codec/key";
-import { decodeRow, encodeRow } from "../codec/row";
 import type { CatalogSnapshot, IndexSchema, KeySpan, KvEntry, TableSchema, TxnHandle, WriteOp } from "../contracts/phase1";
 import { KEYSPACE_START, KEYSPACE_END } from "../contracts/phase1";
 import { ConstraintError } from "../errors";
@@ -34,29 +30,10 @@ export function indexSpan({ kind, tableId, indexId }: IndexSchema): KeySpan {
   return prefixSpan((kind === "global" ? encodeGlobalIndexPrefix : encodeUniqueIndexPrefix)(tableId, indexId));
 }
 
-/** 行の値から作る索引エントリ。 */
+/** 行の値から作る索引エントリ (`src/codec/index-entry.ts` の単一規約へ委譲)。 */
 export function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8Array): KvEntry {
-  const decoded = decodeRow(value);
-  const slots = table.physicalSlots.map((slot, i) => (i < decoded.length ? decoded[i]! : slot.defaultValue));
-  const columns = index.keyColumns,
-    pk = table.pkColumns;
-  const keys = columns.map((c) => slots[c.slotIndex]!),
-    ids = pk.map((c) => slots[c.slotIndex]!);
-  const tail = [
-    keys,
-    ids,
-    columns.map((c) => c.dir),
-    pk.map((c) => c.dir),
-    columns.map((c) => c.collation),
-    pk.map((c) => c.collation),
-  ] as const;
-  const key =
-    index.kind === "unique"
-      ? encodeUniqueIndexKey(table.tableId, index.indexId, ...tail)
-      : index.kind === "global"
-        ? encodeGlobalIndexKey(table.tableId, index.indexId, ...tail)
-        : encodeLocalIndexKey(table.tableId, slot16Of(ids[0]!, pk[0]!.collation), index.indexId, ...tail);
-  return { key, value: encodeRow(index.kind === "unique" ? [...keys, ...ids] : keys) };
+  const { key, value: payload } = encodeIndexKeyAndPayload(table, index, decodeFullTableRow(table, value));
+  return { key, value: payload };
 }
 
 /** 表の全キー。行とローカル索引 (d/) と、グローバル索引 (g/)・一意索引 (u/) の 3 区間で、キーの順に並ぶ。 */
