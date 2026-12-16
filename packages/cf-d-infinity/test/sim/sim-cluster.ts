@@ -9,7 +9,11 @@ import { NotOwnerError } from "../../src/errors";
 import { compareHlc, decodeHlc, encodeHlc, type HlcBytes } from "../../src/hlc";
 import { MetaKernel, type MetaFaults, type MetaRpc } from "../../src/meta/meta-kernel";
 import type { DdlFaults } from "../../src/meta/online-ddl";
-import { buildRegionSst, flushRegionWalToR2 } from "../../src/r2/wal-sst";
+import type { MppFaults } from "../../src/mpp/exchange";
+import { MppExecutor, type ExecutorRpc, type MppExecutorServices } from "../../src/mpp/mpp-executor";
+import { MppEngine, type MppOptions } from "../../src/mpp/mpp-planner";
+import { QueryDO, type QueryRpc } from "../../src/mpp/query-do";
+import { buildRegionSst, collectRegionGarbage, flushRegionWalToR2 } from "../../src/r2/wal-sst";
 import {
   RegionKernel,
   type ChildOrigin,
@@ -28,7 +32,7 @@ import type { StorageProbe } from "./storage-probe";
 import { SIM_TABLE_ID, spansFromCuts, tableSlotCuts } from "./region-cuts";
 import { SeededRng, VirtualRuntime, type VirtualClock } from "./virtual-runtime";
 
-export type Faults = RegionFaults & TxFaults & MetaFaults & TxnFaults & DdlFaults;
+export type Faults = RegionFaults & TxFaults & MetaFaults & TxnFaults & DdlFaults & MppFaults;
 /** 番号ごとに独立した TxDO を、txId で振り分けて 1 つに見せる。 */
 export type TxRouter = Pick<
   TxDO,
@@ -62,6 +66,12 @@ interface Options<P extends CoprocessorPlanBase> {
   txRestartRate?: number;
   metaRestartRate?: number;
   split?: SplitOptions;
+  /** .sst を R2 の GC から守る期間。既定は本番と同じ SST_LEASE_MS。 */
+  sstLeaseMs?: number;
+  /** 分散問い合わせ (QueryDO と MppExecutor)。固定の期限・試行の時間切れなど。 */
+  mpp?: MppOptions;
+  /** QueryDO の再起動率。既定は restartRate。 */
+  queryRestartRate?: number;
   /** Worker がカタログを借りる期間 (ms)。既定は本番と同じ DEFAULT_CATALOG_LEASE_MS。 */
   catalogLeaseMs?: number;
   /** RPC が宛先のカーネルで処理されるたびに呼ぶ。DDL の各段のような、途中の全ての状態を調べる検査に使う。 */
@@ -127,6 +137,17 @@ const META_METHODS: readonly (keyof MetaKernel)[] = [
   "markSplitDelivered",
 ];
 
+const QUERY_METHODS: readonly Exclude<keyof QueryRpc, "gcQueryExchange">[] = [
+  "beginQuery",
+  "progress",
+  "registerAttempt",
+  "registerAttemptCommit",
+  "startReduce",
+  "publishResult",
+  "failQuery",
+  "cancelQuery",
+];
+
 export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   readonly rt: VirtualRuntime;
   readonly trace: string[] = [];
@@ -134,6 +155,8 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   // DO と同じく、最初に触れたときに作る。
   private readonly txStripes = new Map<number, { db: SqliteBackend; tx: TxDO }>();
   private readonly metaDb = new SqliteBackend();
+  private readonly queryDb = new SqliteBackend();
+  queryDo: QueryDO;
   /** これまでに作った Worker の写し。最初の 1 つが client と newClient() のもの。 */
   readonly workers: WorkerCache[] = [];
   readonly r2: R2Memory;
@@ -164,6 +187,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       [...this.nodes.values()].map((n) => n.descriptor),
       { clock: this.rt, faults: opts.faults },
     );
+    this.queryDo = new QueryDO(this.queryDb, this.rt, opts.faults);
     this.r2 = new R2Memory({
       rng: new SeededRng((opts.seed ?? 1) ^ 0x5232),
       dropRate: opts.dropRate,
@@ -184,6 +208,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       childOf,
       faults: this.opts.faults,
       genMaxBatches: this.opts.genMaxBatches,
+      sstLeaseMs: this.opts.sstLeaseMs,
       coprocessorRunner: this.opts.coprocessorRunner as CoprocessorRunner | undefined,
     });
   }
@@ -260,6 +285,15 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     }
     return done;
   }
+  /** RegionDO のアラームが行う R2 の回収の 1 回分。消したオブジェクトの数を返す。途中で退役した Region では何もせず終わる。 */
+  async collectR2Garbage(id: string): Promise<number> {
+    try {
+      return (await collectRegionGarbage({ rpc: this.rpc, meta: this.metaRpc, r2: this.r2 }, id)).deleted;
+    } catch (e) {
+      if (!(e instanceof NotOwnerError)) throw e;
+      return 0;
+    }
+  }
   /** c.client と同じ Worker の新しいセッション。カタログ・経路・rowid の写しと、見た時刻を共有する。 */
   newClient(cache = this.workers[0]!) {
     return new DistributedTxnClient({
@@ -294,6 +328,32 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   restartMeta() {
     this.trace.push("restart meta");
     this.meta = new MetaKernel(this.metaDb.crashRestart(), undefined, { clock: this.rt, faults: this.opts.faults });
+  }
+  restartQuery() {
+    this.trace.push("restart query");
+    this.queryDo = new QueryDO(this.queryDb.crashRestart(), this.rt, this.opts.faults);
+  }
+  /** QueryDO のディスクに残る行の数。 */
+  storedQueryRows() {
+    const count = (table: string) => this.queryDb.exec(`SELECT count(*) AS n FROM ${table}`)[0]!.n as number;
+    return { queries: count("queries"), attempts: count("attempt_objects"), winners: count("task_winners") };
+  }
+  /** 勝者の出力のキーと、それを書いた試行。段とタスクの順。 */
+  storedWinners(queryId: string) {
+    return this.queryDb
+      .exec("SELECT * FROM task_winners WHERE query_id=? ORDER BY stage_id,task_id", queryId)
+      .map((r) => ({ stageId: r.stage_id as number, taskId: r.task_id as number, attemptId: r.winning_attempt_id as string, key: r.exchange_key as string }));
+  }
+  /** MppExecutorDO 1 つ分。overrides で R2 や RPC を差し替えると、実行の途中の停止や遅延を入れられる。 */
+  executor(overrides: Partial<MppExecutorServices> = {}) {
+    const cache = new WorkerCache(this.metaRpc, this.rt, { workerId: "mpp" });
+    const services = { runtime: this.rt, rpc: this.rpc, meta: this.metaRpc, tx: this.txRpc, r2: this.r2, query: this.queryRpc };
+    return new MppExecutor({ ...services, cache, faults: this.opts.faults, ...overrides }, this.opts.mpp);
+  }
+  /** Tier 2 の問い合わせを進める Worker。経路とカタログの写しは c.client と共有する。 */
+  mpp(executor: ExecutorRpc = this.executorRpc, cache = this.workers[0]!, options: MppOptions = {}) {
+    const services = { runtime: this.rt, rpc: this.rpc, meta: this.metaRpc, tx: this.txRpc, query: this.queryRpc, executor, cache };
+    return new MppEngine(services, { ...this.opts.mpp, ...options });
   }
   txStripeOf(txId: string) {
     return txStripeIndex(txId, this.opts.txStripes ?? 16);
@@ -349,11 +409,13 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       const result = send();
       const response = result instanceof Promise ? await result : result;
       opts.onDelivered?.(id, method);
-      const restartRate = id === "tx" ? opts.txRestartRate : id === "meta" ? (opts.metaRestartRate ?? opts.restartRate) : opts.restartRate;
+      const restartRate = id === "query" ? (opts.queryRestartRate ?? opts.restartRate) : id === "tx" ? opts.txRestartRate : id === "meta" ? (opts.metaRestartRate ?? opts.restartRate) : opts.restartRate;
       if (this.network.bool(restartRate ?? 0)) {
         if (id === "tx") await this.restartTx(this.txStripeOf(txId));
         else if (id === "meta") this.restartMeta();
-        else this.restartRegion(id);
+        else if (id === "query") this.restartQuery();
+        // MppExecutor は状態を持たないので、再起動しても何も変わらない。
+        else if (id !== "mpp") this.restartRegion(id);
       }
       if (this.network.bool(opts.duplicateRate ?? 0)) {
         this.trace.push("duplicate " + token);
@@ -401,6 +463,24 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     ]),
   ) as unknown as MetaRpc;
 
+  readonly queryRpc = {
+    ...Object.fromEntries(
+      QUERY_METHODS.map((method) => [
+        method,
+        (...args: unknown[]) =>
+          this.dispatch("query", method, () => Reflect.apply(this.queryDo[method] as (...a: unknown[]) => unknown, this.queryDo, args), String(args[0])),
+      ]),
+    ),
+    gcQueryExchange: (queryId: string) =>
+      this.dispatch("query", "gcQueryExchange", () => this.queryDo.gcQueryExchange(queryId, this.r2), queryId),
+  } as unknown as QueryRpc;
+  /** タスクごとに新しい MppExecutorDO へ送る。 */
+  readonly executorRpc: ExecutorRpc = {
+    runMap: (task) =>
+      this.dispatch("mpp", "runMap", () => this.executor().runMap(task), `${task.queryId}/${task.stageId}/${task.taskId}`),
+    runReduce: (queryId) => this.dispatch("mpp", "runReduce", () => this.executor().runReduce(queryId), queryId),
+  };
+
   readonly txRpc: TxRpc = {
     register: (...args) => this.dispatch("tx", "register", () => this.tx.register(...args), args[0]),
     decideAbort: (id) => this.dispatch("tx", "decideAbort", () => this.tx.decideAbort(id), id),
@@ -440,5 +520,6 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     for (const node of this.nodes.values()) node.db.close();
     for (const { db } of this.txStripes.values()) db.close();
     this.metaDb.close();
+    this.queryDb.close();
   }
 }

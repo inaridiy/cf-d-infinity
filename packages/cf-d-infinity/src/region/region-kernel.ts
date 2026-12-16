@@ -19,6 +19,8 @@ import {
   MvccStore,
   type BackfillPin,
   type HydrationStep,
+  type SnapshotPin,
+  type SstRef,
   type StorageFaults,
   type StoreCursor,
   type StoreRows,
@@ -58,6 +60,10 @@ export interface RegionFaults extends StorageFaults {
   splitLosesF1Window?: boolean;
   /** Q4: 直前の epoch の保持者を締め切らずに次の版を開く。 */
   twoStepEpochDrift?: boolean;
+  /** Q6: 走査の固定に、まだ R2 に無い WAL の末尾を含めない。 */
+  skipUnflushedTail?: boolean;
+  /** Q6: 固定された .sst と WAL も R2 から回収する。 */
+  gcDropsPinnedSst?: boolean;
 }
 /** hydrating は経路表に載る前の Split の子。公開前に誤って要求へ答えないよう active と区別する。 */
 export type Lifecycle = "hydrating" | "active" | "draining" | "frozen" | "retired";
@@ -74,6 +80,8 @@ export interface RegionOptions {
   childOf?: ChildOrigin;
   /** 確定結果 (ended_txns) を残す期間。既定は OUTCOME_RETENTION_MS。 */
   endedRetentionMs?: number;
+  /** 組み立て中の .sst を R2 の GC から守る期間。既定は SST_LEASE_MS。 */
+  sstLeaseMs?: number;
 }
 /** 応答を失った確定を再送してよい期間。過ぎたら結果は不明として諦める。RPC の輸送層が行う再送もこの中に収める。 */
 export const COMMIT_RETRY_BUDGET_MS = 60_000;
@@ -83,6 +91,13 @@ export const COMMIT_RETRY_BUDGET_MS = 60_000;
  * 再送を新しい取引とみなして 2 回適用してしまう (Q1 の appliedOnce)。
  */
 export const OUTCOME_RETENTION_MS = 10 * 60_000;
+/**
+ * .sst の書き出しが最後に進んでから、R2 の GC に渡すまでの期間。1 ページの書き出しと PUT がこの間に終わればよいので、
+ * .sst の大きさには依らない。書き終えた .sst を使うのは、固定を取った走査か Split で、どちらも GC が別に確かめる。
+ */
+export const SST_LEASE_MS = 10 * 60_000;
+/** .sst の書き出しが次のページへ進まないまま、止まったとみなすまでの時間。 */
+export const SST_STALL_MS = 30_000;
 /** 書き出しの確定結果 1 件につき、取引 ID の他に数える大きさ。 */
 const OUTCOME_OVERHEAD = 20;
 /** 故障 parentSelfUnfence が勝手に再開するまでの時間。 */
@@ -112,7 +127,16 @@ export interface SchemaWindow {
   minSchemaEpoch: number;
   backfill: BackfillPin | null;
 }
+/**
+ * 凍結した親から子が継ぐ、R2 の走査の固定 (Q6)。親の行は退役で消えるので、以後は子が親の .sst と WAL を守り、固定が
+ * 全て外れたら消す。retired は、R2 にまだ何か残っているかもしれない退役済みの祖先 (この親を含む)。
+ */
+export interface SnapshotInheritance {
+  pins: SnapshotPin[];
+  retired: string[];
+}
 export interface FreezeResult extends SchemaWindow {
+  snapshots: SnapshotInheritance;
   frozenSeq: number;
   clockFloor: HlcBytes;
   lowWater: HlcBytes;
@@ -160,6 +184,49 @@ export interface TableSweepBatch extends Epoch {
   maxRows: number;
   maxBytes: number;
 }
+export interface SnapshotPinRequest extends Epoch {
+  /** 1 つの問い合わせの 1 つの pinTs につき 1 つ。同じ名前で取り直すと期限が延びる。 */
+  pinId: string;
+  pinTs: HlcBytes;
+  expiresAtMs: number;
+  /** 走査が読む区間。ここにある pinTs より前の Write-Intent を解決してから固定する。 */
+  spans: readonly KeySpan[];
+}
+export interface SnapshotCaptureRequest extends SnapshotPinRequest {
+  /** 応答に載せる WAL の末尾の大きさの上限。超えたら R2 へ流してから取り直させる。 */
+  maxTailBytes: number;
+  /**
+   * .sst より後の WAL が R2 にこの件数より多ければ、.sst を作り直してから取り直させる。読む量を減らす目安であって、
+   * 正しさには関わらない。作る間にも WAL は伸びるので、作り直した後の要求では Infinity にする。
+   */
+  maxWalObjects: number;
+  /** 固定済みの .sst を手放し、今の最も新しいものから選び直す。前の写しは、以後は読めなくなることがある。 */
+  repin?: boolean;
+  /** needs_sst と答えられた場合に作る .sst の名前。同じ Region の書き出しを重ねないよう、担当を答えと同時に決める。 */
+  buildId: string;
+}
+/**
+ * pinTs の時点を R2 だけから組み立てるための入力。.sst に、R2 の WAL (sst.seq, r2FlushedSeq] と tailEntries を
+ * 重ねる。tailEntries は残りの (max(sst.seq, r2FlushedSeq), tailSeq] の全体で、固定と同時に写してある。親が直後に分割されて
+ * 消えても、もう Region に尋ねることはない。
+ */
+export interface CapturedSnapshot extends Epoch {
+  regionId: string;
+  pinTs: HlcBytes;
+  sst: SstRef;
+  r2FlushedSeq: number;
+  tailSeq: number;
+  tailEntries: WalEntry[];
+  lowWater: HlcBytes;
+}
+/** R2 の列から消してはならないもの。ここに無い .sst は、以後も使われることはない。 */
+export interface R2Retention {
+  ssts: readonly { readonly snapshotId: string; readonly seq: number }[];
+  /** これより前の WAL は、どの .sst から読み始めても要らない。 */
+  minKeepWalSeq: number;
+  /** 答えた時点の seq。この後に始まる書き出しの seq は必ずこれ以上になる。 */
+  seq: number;
+}
 export type Decision = { decision: "commit"; commitTs: HlcBytes } | { decision: "abort" };
 interface IntentBlockers {
   status: "blocked_by_intent";
@@ -194,7 +261,7 @@ export class RegionKernel {
     private readonly clock: Clock,
     private readonly options: RegionOptions = {},
   ) {
-    this.store = new MvccStore(db, options);
+    this.store = new MvccStore(db, { ...options, nowMs: () => clock.now() });
     this.faults = options.faults ?? {};
     this.endedRetentionMs = options.endedRetentionMs ?? OUTCOME_RETENTION_MS;
     if (this.endedRetentionMs <= COMMIT_RETRY_BUDGET_MS + DEFAULT_MAX_CLOCK_OFFSET_MS)
@@ -222,6 +289,7 @@ export class RegionKernel {
       db.exec("CREATE INDEX IF NOT EXISTS by_span ON intents(start_key,end_key)");
       db.exec(`CREATE TABLE IF NOT EXISTS ended_txns(tx_id TEXT PRIMARY KEY, outcome TEXT, commit_ts BLOB,
         ended_at_ms INTEGER NOT NULL)`);
+      db.exec("CREATE TABLE IF NOT EXISTS retired_ancestors(region_id TEXT PRIMARY KEY, forget_after_ms INTEGER NOT NULL)");
     });
     const span = this.store.meta("region_span");
     if (span) {
@@ -755,14 +823,20 @@ export class RegionKernel {
       flushedSeq: retired ? 0 : this.store.flushedSeq,
     };
   }
+  private get sstLeaseMs() {
+    return this.options.sstLeaseMs ?? SST_LEASE_MS;
+  }
   /**
    * .sst の材料を from の続きから maxBytes に収まるだけ返す。ページの間も確定は続けてよい (MvccStore.exportPage)。
    * 確定結果は最後に出す。書き出しを始めた後の確定の結果は WAL の再生でも渡るので、写っていてもいなくてもよい。
+   * snapshotId を渡すと、そのページを登録するまで R2 の GC から守る。
    */
-  exportSnapshotPage(from: SnapshotCursor | null, maxBytes: number): SnapshotPage {
+  exportSnapshotPage(from: SnapshotCursor | null, maxBytes: number, snapshotId?: string): SnapshotPage {
     this.alive();
     if (!(maxBytes > 0)) throw RangeError("maxBytes");
     const { store } = this;
+    if (snapshotId !== undefined && !store.transact(() => store.leaseSst(snapshotId, !from, this.sstLeaseMs)))
+      throw new ConflictError("the .sst build took too long");
     const state = {
       regionId: this.owner.regionId,
       span: this.owner.span,
@@ -797,6 +871,110 @@ export class RegionKernel {
     }
   }
 
+  /** 全ページと目録を置き終えた .sst を、以後の走査の起点にする。 */
+  registerSst(sst: SstRef) {
+    this.alive();
+    if (!this.store.transact(() => this.store.registerSst(sst, this.sstLeaseMs)))
+      throw new ConflictError("the .sst build took too long");
+  }
+
+  // ---- R2 からの走査の固定 (Q6) ----
+
+  /**
+   * 以後 pinTs 以前の確定が増えないようにし、pinTs の版を期限まで残す。E の検査は最初の 1 回だけ行う。通った後に DDL が
+   * 進んでも、時計は pinTs を過ぎているので、後の版が書く版も掃除の墓標も pinTs の結果を変えない。
+   */
+  private pinTime(req: SnapshotPinRequest): IntentBlockers | null {
+    this.accept(false);
+    const { pinId, pinTs, spans } = req;
+    const { regionId } = this.owner;
+    const held = this.store.snapshotPins().filter((pin) => pin.pinId === pinId);
+    if (held.some((pin) => compareHlc(pin.pinTs, pinTs) !== 0)) throw RangeError("a pin cannot move in time");
+    this.check(held.length ? { ...req, schemaEpoch: this.schemaEpoch } : req, spans);
+    this.store.assertReadable(pinTs);
+    // 予約を調べる前に時計を進める。書込が途切れなくても、待つのは今ある予約だけで済む。
+    this.hlc.observe(pinTs);
+    const own = held.find((pin) => pin.regionId === regionId);
+    const expiresAtMs = Math.max(req.expiresAtMs, own?.expiresAtMs ?? 0);
+    this.store.putSnapshotPin({ pinId, regionId, pinTs, expiresAtMs, sst: own?.sst ?? null });
+    const blockingTxIds = this.blockers(spans, false, pinTs);
+    return blockingTxIds.length ? { status: "blocked_by_intent", blockingTxIds, blockingRegionId: regionId } : null;
+  }
+  /** pinTs だけを固定する。多くの Region を読む問い合わせが、順番を待つ間に版を回収されないために先に取る。 */
+  holdSnapshot(req: SnapshotPinRequest): { status: "ok" } | IntentBlockers {
+    return this.atomic(() => this.pinTime(req) ?? { status: "ok" });
+  }
+  /**
+   * pinTs を固定し、R2 から読むのに要るものを 1 回の同期実行で写す。取り直すと .sst は最初のまま、R2 に届いた位置と
+   * 末尾は新しくなる。前に返した写しも、固定がある間は読み続けられる。
+   */
+  acquireSnapshotPin(
+    req: SnapshotCaptureRequest,
+  ):
+    | { status: "ok"; snapshot: CapturedSnapshot }
+    | { status: "needs_sst" | "building_sst" | "needs_flush" | "expired" }
+    | IntentBlockers {
+    return this.atomic(() => {
+      const blocked = this.pinTime(req);
+      if (blocked) return blocked;
+      const { store } = this;
+      const { regionId, routeEpoch } = this.owner;
+      const pin = store.snapshotPins().find((p) => p.pinId === req.pinId && p.regionId === regionId);
+      if (!pin) return { status: "expired" };
+      const pinned = req.repin ? null : store.pinnedSst(pin);
+      const sst = pinned ?? store.currentSst();
+      // 選び直すのは重ねる版を減らすためなので、まだ R2 に届いていない分も数える。
+      const newest = req.repin ? store.seq : store.flushedSeq;
+      if (!sst || (!pinned && newest - sst.seq > req.maxWalObjects)) {
+        if (store.claimSst(req.buildId, this.sstLeaseMs, Math.min(SST_STALL_MS, this.sstLeaseMs))) return { status: "needs_sst" };
+        // 誰かが作っている。使える .sst があれば古いまま読み、なければ終わるのを待たせる。
+        if (!sst || req.repin) return { status: "building_sst" };
+      }
+      const { flushedSeq: r2FlushedSeq, seq } = store;
+      const skip = this.faults.skipUnflushedTail;
+      const tailEntries = skip ? [] : store.walTail(sst.seq, req.maxTailBytes);
+      if (!tailEntries) return { status: "needs_flush" };
+      store.putSnapshotPin({ ...pin, sst: { snapshotId: sst.snapshotId, seq: sst.seq } });
+      const tailSeq = skip ? Math.max(sst.seq, r2FlushedSeq) : seq;
+      const { pinTs, schemaEpoch } = req;
+      return {
+        status: "ok",
+        snapshot: { regionId, routeEpoch, schemaEpoch, pinTs, sst, r2FlushedSeq, tailSeq, tailEntries, lowWater: store.lowWater },
+      };
+    });
+  }
+  /** 問い合わせが終わった。親から継いだ分も外す。届かなくても期限で外れる。 */
+  releaseSnapshotPin(pinId: string) {
+    if (this.lifecycle !== "retired") this.store.transact(() => this.store.dropSnapshotPin(pinId));
+  }
+  /**
+   * R2 の自分の列 (省略時) か、退役した祖先の列に残すもの。呼ぶ側は、消す候補を先に LIST してから尋ねる。順を逆にすると、
+   * 尋ねた後に始まった書き出しのページまで、どこからも使われていないように見える。
+   */
+  r2Retention(ancestorId?: string): R2Retention {
+    this.alive();
+    const { store } = this;
+    const ignorePins = !!this.faults.gcDropsPinnedSst;
+    const own = store.retainSsts(ignorePins);
+    const firstWal = (ssts: readonly { seq: number }[]) => Math.min(...ssts.map((s) => s.seq)) + 1;
+    if (ancestorId === undefined)
+      // .sst がまだ無い Region の WAL は、最初の .sst ができるまで全て残す。
+      return { ssts: own, minKeepWalSeq: store.currentSst() ? firstWal(own) : 0, seq: store.seq };
+    const pins = ignorePins ? [] : store.snapshotPins().filter((pin) => pin.regionId === ancestorId);
+    const ssts = pins.flatMap((pin) => (pin.sst ? [pin.sst] : []));
+    return { ssts, minKeepWalSeq: firstWal(ssts), seq: Infinity };
+  }
+  /** R2 にまだ何か残っているかもしれない退役済みの祖先。 */
+  r2Ancestors(): string[] {
+    this.alive();
+    return this.db.exec("SELECT region_id FROM retired_ancestors ORDER BY region_id").map((r) => r.region_id as string);
+  }
+  /** 祖先の列が空になった。退役の直前に送られた PUT が遅れて届き得る間は、忘れずに次の回にも調べさせる。 */
+  forgetR2Ancestor(ancestorId: string) {
+    this.alive();
+    this.db.exec("DELETE FROM retired_ancestors WHERE region_id=? AND forget_after_ms<=?", ancestorId, this.clock.now());
+  }
+
   // ---- Split の子 (Q3: hydrate → catchUp → confirm) ----
 
   private inherit(txId: string, commitTs: HlcBytes, endedAtMs: number) {
@@ -825,7 +1003,11 @@ export class RegionKernel {
   // 親の全発行時刻を吸収し、F まで揃っていることを確かめてから要求を受け付ける。経路の公開はこの後。
   // 版の窓と backfill の固定は、水和した時点の値ではなく、凍結した親の最終値を継ぐ。水和の後に親が締め切った版を、
   // 子が受け付け直してはならない。
-  inheritClockFloor(clockFloor: HlcBytes, frozenSeq: number, window?: SchemaWindow): HlcBytes {
+  inheritClockFloor(
+    clockFloor: HlcBytes,
+    frozenSeq: number,
+    window?: SchemaWindow & { snapshots?: SnapshotInheritance },
+  ): HlcBytes {
     return this.atomic(() => {
       if (this.lifecycle === "hydrating") {
         if (this.store.seq !== frozenSeq)
@@ -837,6 +1019,10 @@ export class RegionKernel {
           this.store.setMeta("min_schema_epoch", window.minSchemaEpoch);
           this.store.setBackfillPin(window.backfill);
         }
+        // 親の R2 の列は、切替が確定した後に子が片付ける。それまでは親が退役したとは限らない。
+        for (const pin of window?.snapshots?.pins ?? []) this.store.putSnapshotPin(pin);
+        for (const id of window?.snapshots?.retired ?? [])
+          this.db.exec("INSERT OR REPLACE INTO retired_ancestors VALUES(?,?)", id, this.clock.now() + this.sstLeaseMs);
         this.store.setMeta("activated_seq", frozenSeq);
         this.store.setMeta("lifecycle", "active");
       }
@@ -904,6 +1090,7 @@ export class RegionKernel {
         frozenSeq: this.store.seq,
         clockFloor: this.store.meta("frozen_clock") as HlcBytes,
         lowWater: this.store.lowWater,
+        snapshots: { pins: this.store.snapshotPins(), retired: [...this.r2Ancestors(), this.owner.regionId] },
         ...this.schemaWindow(),
       };
     });
@@ -934,6 +1121,7 @@ export class RegionKernel {
     this.db.exec("DROP TABLE intents");
     this.db.exec("DROP TABLE prepared");
     this.db.exec("DROP TABLE ended_txns");
+    this.db.exec("DROP TABLE retired_ancestors");
     this.store.retireInTransaction();
   }
 }
@@ -960,6 +1148,13 @@ export type RegionMethod =
   | "markWalFlushed"
   | "status"
   | "exportSnapshotPage"
+  | "registerSst"
+  | "holdSnapshot"
+  | "acquireSnapshotPin"
+  | "releaseSnapshotPin"
+  | "r2Retention"
+  | "r2Ancestors"
+  | "forgetR2Ancestor"
   | "installSnapshotPage"
   | "applyReplay"
   | "inheritClockFloor"

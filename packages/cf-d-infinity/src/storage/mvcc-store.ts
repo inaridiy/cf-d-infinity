@@ -23,6 +23,8 @@ export interface StorageFaults {
 export interface StorageOptions {
   genMaxBatches?: number;
   faults?: StorageFaults;
+  /** スナップショットの固定と .sst の猶予の期限を測る時計 (ms)。省けば期限は来ない。 */
+  nowMs?: () => number;
 }
 export interface WalEntry {
   seq: number;
@@ -51,6 +53,27 @@ export interface UndoRow extends RowVersion {
 export interface BackfillPin {
   readonly id: string;
   readonly ts: HlcBytes;
+}
+/**
+ * R2 にある .sst のうち、この Region が中身を保証しているもの。seq までの確定は全て写っている。
+ * index はページごとの行数とキーの範囲 (r2/wal-sst.ts の SstPageInfo)。ここでは中身を解釈せずに運ぶ。
+ */
+export interface SstRef {
+  readonly snapshotId: string;
+  readonly seq: number;
+  readonly index: Uint8Array;
+}
+/**
+ * Tier 2/3 の走査が読む時刻の固定 (Q6)。期限までの間、pinTs で見える版と墓標を残し、sst とそれより後の WAL を R2 に残す。
+ * regionId は固定を取った Region。Split の子は、退役した親の固定をこの名前のまま継ぐ。
+ */
+export interface SnapshotPin {
+  readonly pinId: string;
+  readonly regionId: string;
+  readonly pinTs: HlcBytes;
+  readonly expiresAtMs: number;
+  /** まだ時刻しか固定していなければ null。 */
+  readonly sst: { readonly snapshotId: string; readonly seq: number } | null;
 }
 export interface StoreRows {
   latest: LatestRow[];
@@ -125,7 +148,7 @@ export class MvccStore implements SyncMvccReadable {
 
   constructor(
     private readonly db: SqliteKvBackend,
-    options: StorageOptions = {},
+    private readonly options: StorageOptions = {},
   ) {
     this.genMax = options.genMaxBatches ?? 1024;
     this.faults = options.faults ?? {};
@@ -137,6 +160,10 @@ export class MvccStore implements SyncMvccReadable {
       db.exec(
         "CREATE TABLE IF NOT EXISTS latest(key BLOB PRIMARY KEY, commit_ts BLOB NOT NULL, born_ts BLOB NOT NULL, deleted INTEGER NOT NULL, value BLOB)",
       );
+      db.exec(`CREATE TABLE IF NOT EXISTS ssts(snapshot_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, page_index BLOB,
+        keep_until_ms INTEGER NOT NULL)`);
+      db.exec(`CREATE TABLE IF NOT EXISTS snapshot_pins(pin_id TEXT, region_id TEXT, pin_ts BLOB NOT NULL,
+        expires_at_ms INTEGER NOT NULL, sst_id TEXT, sst_seq INTEGER, PRIMARY KEY(pin_id,region_id))`);
       // 生きた行は索引に載らないので、通常の書込を増やさずに、回収の対象だけを時刻順に引ける。
       db.exec("CREATE INDEX IF NOT EXISTS tombstones ON latest(commit_ts) WHERE deleted=1");
       if (this.meta("seq") === undefined) {
@@ -466,9 +493,110 @@ export class MvccStore implements SyncMvccReadable {
     });
   }
 
+  // ---- R2 の .sst とスナップショットの固定 (Q6) ----
+
+  private nowMs() {
+    return this.options.nowMs?.() ?? 0;
+  }
+  /**
+   * 組み立て中の .sst を keepMs の間 GC から守る。最初のページの前に begin で始め、ページごとに延ばす。
+   * 猶予が切れて回収された組み立ては延ばせない。そのページは既に消えているかもしれない。
+   */
+  leaseSst(snapshotId: string, begin: boolean, keepMs: number): boolean {
+    const until = this.nowMs() + keepMs;
+    if (begin) this.db.exec("INSERT OR IGNORE INTO ssts VALUES(?,?,NULL,?)", snapshotId, this.seq, until);
+    else if (!this.db.exec("SELECT 1 FROM ssts WHERE snapshot_id=?", snapshotId).length) return false;
+    this.db.exec("UPDATE ssts SET keep_until_ms=max(keep_until_ms,?) WHERE snapshot_id=?", until, snapshotId);
+    return true;
+  }
+  /** 全ページと目録が R2 に揃った .sst を登録する。より新しい .sst があれば、猶予の間だけ残す。 */
+  registerSst({ snapshotId, seq, index }: SstRef, keepMs: number): boolean {
+    if (!this.leaseSst(snapshotId, false, keepMs)) return false;
+    this.db.exec("UPDATE ssts SET seq=?,page_index=? WHERE snapshot_id=?", seq, index, snapshotId);
+    if (seq >= (this.currentSst()?.seq ?? 0)) this.setMeta("current_sst", snapshotId);
+    return true;
+  }
+  private sst(snapshotId: string): SstRef | null {
+    const row = this.db.exec("SELECT * FROM ssts WHERE snapshot_id=?", snapshotId)[0];
+    return row ? { snapshotId, seq: row.seq as number, index: row.page_index as Uint8Array } : null;
+  }
+  /** 新しい固定が読む .sst。まだ 1 つもなければ null。 */
+  currentSst(): SstRef | null {
+    const id = this.meta("current_sst");
+    return typeof id === "string" ? this.sst(id) : null;
+  }
+  /**
+   * 書き出しの担当を 1 人に決める。この quietMs の間に進んだ別の書き出しがあれば断る。なければ snapshotId を担当にし、
+   * 最初のページが来る前から猶予を始める。同じ snapshotId で何度頼んでもよい。
+   */
+  claimSst(snapshotId: string, keepMs: number, quietMs: number): boolean {
+    const others = this.db.exec(
+      "SELECT 1 FROM ssts WHERE page_index IS NULL AND snapshot_id<>? AND keep_until_ms>? LIMIT 1",
+      snapshotId, this.nowMs() + keepMs - quietMs,
+    );
+    return !others.length && this.leaseSst(snapshotId, true, keepMs);
+  }
+  /** pin が指す .sst。固定がある間は回収されない。 */
+  pinnedSst(pin: SnapshotPin): SstRef | null {
+    return pin.sst && this.sst(pin.sst.snapshotId);
+  }
+
+  snapshotPins(): SnapshotPin[] {
+    return this.db
+      .exec("SELECT * FROM snapshot_pins WHERE expires_at_ms>? ORDER BY pin_id,region_id", this.nowMs())
+      .map((r) => ({
+        pinId: r.pin_id as string,
+        regionId: r.region_id as string,
+        pinTs: r.pin_ts as HlcBytes,
+        expiresAtMs: r.expires_at_ms as number,
+        sst: r.sst_id === null ? null : { snapshotId: r.sst_id as string, seq: r.sst_seq as number },
+      }));
+  }
+  putSnapshotPin({ pinId, regionId, pinTs, expiresAtMs, sst }: SnapshotPin) {
+    this.db.exec(
+      "INSERT OR REPLACE INTO snapshot_pins VALUES(?,?,?,?,?,?)",
+      pinId, regionId, pinTs, expiresAtMs, sst?.snapshotId ?? null, sst?.seq ?? null,
+    );
+  }
+  dropSnapshotPin(pinId: string) {
+    this.db.exec("DELETE FROM snapshot_pins WHERE pin_id=?", pinId);
+  }
+  /** 回収してはならない最も古い読取時刻。進行中の backfill (Q4) と走査の固定 (Q6) のうち最も古いもの。 */
+  private oldestPin(): HlcBytes | null {
+    const times = this.snapshotPins().map((pin) => pin.pinTs);
+    if (this.backfillPin) times.push(this.backfillPin.ts);
+    return times.reduce<HlcBytes | null>((a, b) => (a && compareHlc(a, b) <= 0 ? a : b), null);
+  }
+  /**
+   * 期限の切れた固定と、猶予が切れてどこからも使われない .sst を忘れ、R2 に残す .sst を返す。忘れた .sst は
+   * leaseSst でも registerSst でも戻せないので、返り値にないものは、この後いつ消してもよい。
+   */
+  retainSsts(ignorePins = false): { snapshotId: string; seq: number }[] {
+    return this.transact(() => {
+      this.db.exec("DELETE FROM snapshot_pins WHERE expires_at_ms<=?", this.nowMs());
+      this.db.exec(
+        `DELETE FROM ssts WHERE keep_until_ms<=? AND snapshot_id<>?
+          ${ignorePins ? "" : "AND snapshot_id NOT IN (SELECT sst_id FROM snapshot_pins WHERE sst_id IS NOT NULL)"}`,
+        this.nowMs(),
+        this.meta("current_sst") ?? "",
+      );
+      return this.db
+        .exec("SELECT snapshot_id,seq FROM ssts ORDER BY seq,snapshot_id")
+        .map((r) => ({ snapshotId: r.snapshot_id as string, seq: r.seq as number }));
+    });
+  }
+  /** after より後の、まだ R2 に無い WAL の全体。大きさの合計が maxBytes を超えるなら、値を読まずに null を返す。 */
+  walTail(after: number, maxBytes: number): WalEntry[] | null {
+    const from = Math.max(after, this.flushedSeq);
+    let bytes = 0;
+    for (let g = this.oldest, end = this.active; g <= end; g++)
+      bytes += this.db.exec(`SELECT ifnull(sum(length(batch)),0) AS n FROM wal_${g} WHERE seq>?`, from)[0]!.n as number;
+    return bytes > maxBytes ? null : this.readUnflushedWal(from, this.seq - from);
+  }
+
   // 読取時刻は他の Region の時計で決まることもある。retentionTs は、最も遅れた Region が今から発行する時刻と、
   // 続いている取引の readTs のどちらよりも前に置く。近すぎると、始まったばかりの読取が SnapshotTooOldError になる。
-  // 進行中の backfill が読む時刻も、呼出側が渡す固定と同じく lowWater の上限になる (Q4)。
+  // 進行中の backfill (Q4) と期限内の走査の固定 (Q6) が読む時刻も、呼出側が渡す固定と同じく lowWater の上限になる。
   gcOldestGeneration(retentionTs: HlcBytes, minActiveReadPin: HlcBytes | null): boolean {
     return this.transact(() => {
       const g = this.oldest;
@@ -478,7 +606,7 @@ export class MvccStore implements SyncMvccReadable {
       const low = this.lowWater;
       const floor = until && compareBytes(until, low) > 0 ? until : low;
       if (compareHlc(floor, retentionTs) > 0) return false;
-      const pinned = [minActiveReadPin, this.backfillPin?.ts].some((pin) => pin && compareHlc(floor, pin) > 0);
+      const pinned = [minActiveReadPin, this.oldestPin()].some((pin) => pin && compareHlc(floor, pin) > 0);
       if (pinned && !this.faults.gcEarly) return false;
       this.dropGeneration(g);
       this.setMeta("dropped_gen", g);
@@ -626,7 +754,7 @@ export class MvccStore implements SyncMvccReadable {
    * 長命な Region の墓標を 1 回につき最大 limit 件まで回収する。対象は lowWater 以前の削除だけ。それより前の時刻の
    * 読取は墓標を起点に旧版を探し、検証と Q4 の backfill は墓標を見て削除を知るので、この条件は省けない (Q1)。
    * lowWater は別キーの上書きでも進むので、隠していた旧版が後の世代の undo に残ることはある。再挿入後の born_ts が
-   * それを除く。WAL が R2 に届いていない削除と、進行中の backfill の固定以降の墓標 (Q4) も残す。
+   * それを除く。WAL が R2 に届いていない削除と、backfill (Q4) と走査 (Q6) の固定以降の墓標も残す。
    */
   gcTombstones(limit = 1024): number {
     return this.transact(() => {
@@ -636,7 +764,7 @@ export class MvccStore implements SyncMvccReadable {
       const dead = this.db.exec(
         "SELECT key FROM latest WHERE deleted=1 AND commit_ts<=? AND commit_ts<? ORDER BY commit_ts LIMIT ?",
         this.faults.gcTombstoneEarly ? hlcMax : this.lowWater,
-        this.backfillPin?.ts ?? hlcMax,
+        this.oldestPin() ?? hlcMax,
         limit + pending.size,
       );
       let removed = 0;
@@ -658,7 +786,7 @@ export class MvccStore implements SyncMvccReadable {
   retireInTransaction() {
     const end = this.active;
     for (let g = this.oldest; g <= end; g++) this.dropGeneration(g);
-    this.db.exec("DROP TABLE latest");
+    for (const table of ["latest", "ssts", "snapshot_pins"]) this.db.exec("DROP TABLE " + table);
     this.db.exec("DELETE FROM meta_state");
     this.cache.clear();
     this.setMeta("lifecycle", "retired");
