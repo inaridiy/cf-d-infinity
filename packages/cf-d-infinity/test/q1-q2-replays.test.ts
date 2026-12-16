@@ -2,13 +2,15 @@
 import { expect, it } from "vitest";
 import { ConflictError } from "../src/errors";
 import { compareHlc, encodeHlc, nextHlcAfter } from "../src/hlc";
+import { flushRegionWalToR2 } from "../src/r2/wal-sst";
+import { OUTCOME_RETENTION_MS } from "../src/region/region-kernel";
 import { MvccStore, type StorageFaults } from "../src/storage/mvcc-store";
 import { success, SimCluster, collect, type Faults } from "./sim/sim-cluster";
 import { SqliteBackend } from "./sim/sqlite-backend";
 
 const x = Uint8Array.of(1),
   y = Uint8Array.of(200);
-const put = (key: Uint8Array) => ({ kind: "put", key, value: key }) as const;
+const put = (key: Uint8Array, value = key) => ({ kind: "put", key, value }) as const;
 const span = { startKey: x, endKey: Uint8Array.of(2) };
 const t = (n: number) => encodeHlc(n, 0);
 
@@ -45,10 +47,32 @@ q1("ignoreTombstone", "snapshotExact", (s) => {
   return s.get(x, t(3)) === null;
 });
 
-function q2(fault: keyof Faults, invariant: string, check: (cluster: SimCluster) => Promise<boolean>) {
-  it(`Q2 ${fault} → ${invariant}`, async () => {
+// 墓標を早く消すと、まだ見えるはずの旧版も、削除があったことも辿れなくなる。
+q1("gcTombstoneEarly", "snapshotExact", (s) => {
+  s.applyCommitBatch(t(1), [put(x)]);
+  s.applyCommitBatch(t(3), [{ kind: "delete", key: x }]);
+  s.markWalFlushed(2);
+  s.gcTombstones();
+  const visible = s.get(x, t(2))?.[0] === 1;
+  expect(s.changedSince(span, t(2))).toBe(visible);
+  return visible;
+});
+q1("wrongBornTs", "snapshotExact", (s) => {
+  s.applyCommitBatch(t(1), [put(x)]);
+  s.applyCommitBatch(t(3), [put(x, y)]);
+  return s.get(x, t(2))?.[0] === 1;
+});
+
+/** クラスタで再生する。故障を切れば check が真、入れれば偽になることを確かめる。 */
+const replay = (model: string) => (
+  fault: keyof Faults,
+  invariant: string,
+  check: (cluster: SimCluster) => Promise<boolean>,
+  opts: ConstructorParameters<typeof SimCluster>[0] = {},
+) =>
+  it(`${model} ${fault} → ${invariant}`, async () => {
     for (const enabled of [false, true]) {
-      const c = new SimCluster({ regions: 2, faults: { [fault]: enabled } });
+      const c = new SimCluster({ regions: 2, ...opts, faults: { [fault]: enabled } });
       try {
         expect(await check(c), invariant).toBe(!enabled);
       } finally {
@@ -56,7 +80,7 @@ function q2(fault: keyof Faults, invariant: string, check: (cluster: SimCluster)
       }
     }
   });
-}
+const q2 = replay("Q2");
 
 const epoch = { routeEpoch: 1, schemaEpoch: 1 };
 const txId = "writer";
@@ -160,3 +184,106 @@ q2("noReadIntent", "serializable", async (c) => {
   await c.tx.driveFinalize(txId, c.rpc, c.metaRpc);
   return c.region("r0").store.get(x, commitTs) === null || c.region("r1").store.get(y, commitTs) === null;
 });
+
+// ---- Q1 の確定結果の回収 ----
+
+replay("Q1")("gcEndedEarly", "appliedOnce", async (c) => {
+  const req = { ...epoch, txId, readSpans: [], writeOps: [put(x)] };
+  const first = success(c.region("r0").commit1pc(req));
+  // 応答を失った利用者が、保持期間の終わる直前に同じ ID で送り直す。WAL は R2 に届いているので、早い回収を止めるものは期間だけ。
+  await flushRegionWalToR2(c.rpc, c.r2, "r0");
+  await c.rt.advanceBy(OUTCOME_RETENTION_MS - 1_000);
+  c.region("r0").issue();
+  c.region("r0").gcEndedTxns();
+  const again = success(c.region("r0").commit1pc(req));
+  return c.region("r0").store.seq === 1 && compareHlc(first.commitTs, again.commitTs) === 0;
+});
+
+// ---- Q2 の不確実性窓と Read-Refresh ----
+// 書き手と読み手は別々の Worker に置く。どちらも相手の時刻を知らされない。
+
+async function write(c: SimCluster, ...keys: [Uint8Array, number][]) {
+  const tx = await c.newWorker().begin();
+  tx.stageWrites(keys.map(([key, v]) => put(key, Uint8Array.of(v))));
+  return (await tx.commit()).commitTs;
+}
+/** x から読み始める取引。x を持つ r0 の時計が readTs を決める。 */
+async function readerFromX(c: SimCluster) {
+  const tx = await c.newWorker().begin({ readOnly: true });
+  await tx.getPoint(x);
+  return { y: async () => (await tx.getPoint(y))?.[0] ?? null };
+}
+
+q2(
+  "skipUncertaintyRefresh",
+  "strictExternalOrder",
+  async (c) => {
+    // r1 の時計は 500 ms 進んでいる。OK 済みの y の確定時刻は、遅れた r0 から始めた取引の readTs より後になる。
+    await write(c, [y, 7]);
+    return (await (await readerFromX(c)).y()) === 7;
+  },
+  { skewMs: [0, 500] },
+);
+q2(
+  "windowIgnoresLogical",
+  "strictExternalOrder",
+  async (c) => {
+    // ずれがちょうど窓の幅に等しい。同じ 1 ms の 2 回目の確定は、物理部が窓の端にあり、論理部だけが readTs より大きい。
+    await write(c, [y, 6]);
+    await write(c, [y, 7]);
+    return (await (await readerFromX(c)).y()) === 7;
+  },
+  { skewMs: [0, 500], maxClockOffsetMs: 500 },
+);
+q2(
+  "windowLatestOnly",
+  "strictExternalOrder",
+  async (c) => {
+    await write(c, [y, 6]);
+    const reader = await readerFromX(c);
+    // 開始後の上書きは窓より後になる。その下に残る OK 済みの版は窓の中にある。
+    await c.rt.advanceBy(200);
+    await write(c, [y, 7]);
+    return (await reader.y()) === 6;
+  },
+  { skewMs: [0, 500], maxClockOffsetMs: 600 },
+);
+q2("hlcAheadOfWall", "strictExternalOrder", async (c) => {
+  // r1 が続けて再起動する。物理時計のずれはない。
+  for (let i = 0; i < 5; i++) {
+    c.restartRegion("r1");
+    c.region("r1").issue();
+  }
+  await write(c, [y, 7]);
+  return (await (await readerFromX(c)).y()) === 7;
+});
+q2("refreshIgnoresIntent", "serializable", async (c) => {
+  // y を読んだ後に、x と y への 2PC が確定し、x にだけ適用された。y の予約は readTs より後なので、読取時には無視できた。
+  const tx = await c.newWorker().begin({ readOnly: true });
+  expect(await tx.getPoint(y)).toBeNull();
+  prepared(c);
+  try {
+    // 引き上げた後の時刻では y も確定済みなので、x の新しい値を、読んだ y と並べて返してはならない。
+    return (await tx.getPoint(x)) === null;
+  } catch (e) {
+    if (e instanceof ConflictError) return true;
+    throw e;
+  }
+});
+q2(
+  "refreshNoClock",
+  "serializable",
+  async (c) => {
+    // r0 の時計は 500 ms 進んでいる。遅れた r1 で y を読み、x の確定時刻まで readTs を引き上げる。
+    await write(c, [x, 5]);
+    const tx = await c.newWorker().begin({ readOnly: true });
+    expect(await tx.getPoint(y)).toBeNull();
+    const started = tx.readTs;
+    expect((await tx.getPoint(x))?.[0]).toBe(5);
+    expect(compareHlc(tx.readTs, started)).toBe(1);
+    // その後の y への確定は、引き上げた readTs より後でなければならない。
+    await write(c, [y, 7]);
+    return (await tx.getPoint(y)) === null;
+  },
+  { skewMs: [500, 0] },
+);

@@ -10,7 +10,7 @@ import type {
   WriteOp,
 } from "../contracts/phase1";
 import { ConflictError, NotOwnerError, RetryableSplitError, StaleSchemaError } from "../errors";
-import { compareHlc, decodeHlc, encodeHlc, HlcClock, type Clock, type HlcBytes } from "../hlc";
+import { compareHlc, decodeHlc, DEFAULT_MAX_CLOCK_OFFSET_MS, HlcClock, type Clock, type HlcBytes } from "../hlc";
 import type { SqliteKvBackend } from "../storage/backend";
 import {
   decodeBatch,
@@ -39,6 +39,16 @@ export interface RegionFaults extends StorageFaults {
   cutoverWithIntent?: boolean;
   /** Q7: 退役した親がデータを消さず、古い経路の読取に答え続ける。 */
   staleRouteDoubleRead?: boolean;
+  /** Q7: 子が親の確定結果を引き継がない。 */
+  lost1pcOutcomeOnSplit?: boolean;
+  /** Q1: 再送が届き得る間に確定結果を回収する。 */
+  gcEndedEarly?: boolean;
+  /** Q2: Read-Refresh で版だけを検査し、引き上げ先より前の Write-Intent を無視する。 */
+  refreshIgnoresIntent?: boolean;
+  /** Q2: Read-Refresh で読取済みの Region の時計を進めない。 */
+  refreshNoClock?: boolean;
+  /** Q2: 再起動のたびに HLC が物理時計から離れていく (HlcClockOptions を参照)。 */
+  hlcAheadOfWall?: boolean;
 }
 /** hydrating は経路表に載る前の Split の子。公開前に誤って要求へ答えないよう active と区別する。 */
 export type Lifecycle = "hydrating" | "active" | "draining" | "frozen" | "retired";
@@ -53,10 +63,15 @@ export interface RegionOptions {
   coprocessorRunner?: CoprocessorRunner;
   /** 初回の構築でだけ使う。指定した Region は水和が終わるまで要求を受け付けない。 */
   childOf?: ChildOrigin;
+  /** 確定結果 (ended_txns) を残す期間。既定は OUTCOME_RETENTION_MS。 */
+  endedRetentionMs?: number;
 }
+/** 応答を失った確定を再送してよい期間。過ぎたら結果は不明として諦める。RPC の輸送層が行う再送もこの中に収める。 */
+export const COMMIT_RETRY_BUDGET_MS = 60_000;
 /**
- * 1PC の応答を失った取引が、退役した親の代わりに子へ結果を尋ねられる期間。
- * ended_txns を全期間分運ぶと水和がデータ量と無関係に伸び続けるので、再送の期限より長い有限の窓に限る。
+ * 終わった取引の結果を残す期間。応答を失った確定の再送に、最初と同じ結果を返すためにある。退役した親の代わりに
+ * 子が答える分も同じ期間だけ運ぶ。再送が届き得る期間に Region 間の時計のずれを足したものより長くなければ、
+ * 再送を新しい取引とみなして 2 回適用してしまう (Q1 の appliedOnce)。
  */
 export const OUTCOME_RETENTION_MS = 10 * 60_000;
 /** 故障 parentSelfUnfence が勝手に再開するまでの時間。 */
@@ -67,7 +82,7 @@ export interface RegionSnapshot extends StoreSnapshot {
   span: KeySpan;
   clockFloor: HlcBytes;
   schemaEpoch: number;
-  outcomes: { txId: string; commitTs: HlcBytes }[];
+  outcomes: { txId: string; commitTs: HlcBytes; endedAtMs: number }[];
 }
 export interface FreezeResult {
   frozenSeq: number;
@@ -79,9 +94,19 @@ interface Epoch {
   routeEpoch: number;
   schemaEpoch: number;
 }
+/** 取引の読取時刻。readTs がなければ、宛先の Region が自分の時計で発行し、応答に載せて返す。 */
+export interface Snapshot {
+  readTs?: HlcBytes;
+  /** 発行する時刻の下限。同じ Worker が既に見た確定より後から始める。 */
+  minReadTs?: HlcBytes;
+  /** 不確実性窓の上端。(readTs, maxReadTs] に版があれば、値を返さずにその時刻を返す。窓を調べ終えた読取は省く。 */
+  maxReadTs?: HlcBytes;
+}
 export interface CommitRequest extends Epoch {
   txId: string;
-  readTs: HlcBytes;
+  /** readSpans を読んだ時刻。何も読んでいない取引は持たない。 */
+  readTs?: HlcBytes;
+  minReadTs?: HlcBytes;
   readSpans: readonly KeySpan[];
   writeOps: readonly WriteOp[];
 }
@@ -95,7 +120,14 @@ interface IntentBlockers {
   blockingTxIds: string[];
   blockingRegionId: string;
 }
-export type ReadResult<T> = { status: "ok"; value: T } | IntentBlockers;
+interface Stamp {
+  /** この Region が発行した readTs。 */
+  readTs?: HlcBytes;
+  /** 窓を調べた時点のこの Region の時計。これより後の確定は、取引の開始より後のもの。 */
+  clockTs?: HlcBytes;
+}
+export type ReadResult<T> = Stamp &
+  ({ status: "ok"; value: T } | IntentBlockers | { status: "uncertainty_bump"; bumpTs: HlcBytes });
 type WriteResult<T> = ({ ok: true } & T) | ({ ok: false } & IntentBlockers);
 
 export const point = (key: Uint8Array): KeySpan => ({ startKey: key, endKey: nextKeyAfter(key) });
@@ -106,6 +138,9 @@ export class RegionKernel {
   private hlc: HlcClock;
   private readonly faults: RegionFaults;
   private readonly owner: RegionDescriptor;
+  private readonly endedRetentionMs: number;
+  // 適用済みの全ての版の時刻の上限。これ以降の時刻からの変更の検査は、行を読まずに終わる。
+  private applied: HlcBytes;
 
   constructor(
     private readonly db: SqliteKvBackend,
@@ -115,6 +150,9 @@ export class RegionKernel {
   ) {
     this.store = new MvccStore(db, options);
     this.faults = options.faults ?? {};
+    this.endedRetentionMs = options.endedRetentionMs ?? OUTCOME_RETENTION_MS;
+    if (this.endedRetentionMs <= COMMIT_RETRY_BUDGET_MS + DEFAULT_MAX_CLOCK_OFFSET_MS)
+      throw RangeError("endedRetentionMs must outlast commit retries and clock skew");
     this.store.transact(() => {
       if (this.lifecycle === "retired") return;
       if (this.store.meta("region_span") === undefined) {
@@ -135,7 +173,8 @@ export class RegionKernel {
       db.exec(`CREATE TABLE IF NOT EXISTS intents(tx_id TEXT, kind TEXT, start_key BLOB, end_key BLOB,
         prep_ts BLOB, mutations_blob BLOB, expires_at_ms INTEGER, PRIMARY KEY(tx_id,kind,start_key,end_key))`);
       db.exec("CREATE INDEX IF NOT EXISTS by_span ON intents(start_key,end_key)");
-      db.exec("CREATE TABLE IF NOT EXISTS ended_txns(tx_id TEXT PRIMARY KEY, outcome TEXT, commit_ts BLOB)");
+      db.exec(`CREATE TABLE IF NOT EXISTS ended_txns(tx_id TEXT PRIMARY KEY, outcome TEXT, commit_ts BLOB,
+        ended_at_ms INTEGER NOT NULL)`);
     });
     const span = this.store.meta("region_span");
     if (span) {
@@ -149,6 +188,8 @@ export class RegionKernel {
         throw new NotOwnerError(descriptor.regionId, descriptor.routeEpoch);
     } else this.owner = descriptor;
     this.hlc = this.loadClock();
+    // 再起動前に適用した版は、永続化済みの上限より必ず前にある。
+    this.applied = this.hlc.current();
   }
 
   private loadClock() {
@@ -159,6 +200,7 @@ export class RegionKernel {
         : {
             initialCeilingMs: this.store.meta("hlc_ceiling_ms") as number,
             persistCeiling: (ms) => this.store.setMeta("hlc_ceiling_ms", ms),
+            hlcAheadOfWall: this.faults.hlcAheadOfWall,
           },
     );
   }
@@ -237,32 +279,65 @@ export class RegionKernel {
     return [...ids];
   }
 
-  private read<T>(req: Epoch & { readTs: HlcBytes }, spans: readonly KeySpan[], fn: () => T): ReadResult<T> {
+  private install(commitTs: HlcBytes, ops: readonly WriteOp[], txId: string) {
+    this.store.installInTransaction(commitTs, ops, txId);
+    this.absorb(commitTs);
+  }
+  private absorb(ts: HlcBytes) {
+    if (compareHlc(ts, this.applied) > 0) this.applied = ts;
+  }
+  /** spans の中で (after, upTo] に確定した最も新しい版の時刻。 */
+  private newestIn(spans: readonly KeySpan[], after: HlcBytes, upTo: HlcBytes): HlcBytes | null {
+    let newest: HlcBytes | null = null;
+    if (compareHlc(this.applied, after) <= 0) return newest;
+    for (const span of spans) {
+      const ts = this.store.uncertaintyConflict(span, after, upTo);
+      if (ts && (!newest || compareHlc(ts, newest) > 0)) newest = ts;
+    }
+    return newest;
+  }
+
+  // 取引が最初に触れる Region では、読取時刻の発行から読取までが 1 回の同期実行に収まる。発行した時刻は全ての
+  // prep_ts より後なので、対象の Write-Intent は必ず解決してから読む (Q2 の条件 6)。予約に阻まれた応答にも発行済みの
+  // 時刻を載せる。呼出側は同じ時刻で送り直すので、待つのは最初に見た予約だけで済み、書込が続いても終わる。
+  private read<T>(
+    req: Epoch & Snapshot,
+    spans: readonly KeySpan[],
+    fn: (ts: HlcBytes) => T,
+    resolved = false,
+  ): ReadResult<T> {
     if (!(this.faults.staleRouteDoubleRead && this.lifecycle === "retired")) this.accept(false);
     this.check(req, spans);
-    this.store.assertReadable(req.readTs);
-    const blockingTxIds = this.faults.readThroughIntent ? [] : this.blockers(spans, false, req.readTs);
+    const ts = req.readTs ?? this.issue(req.minReadTs);
+    const stamp: Stamp = req.readTs ? {} : { readTs: ts };
+    this.store.assertReadable(ts);
+    if (req.readTs && req.maxReadTs) {
+      const bumpTs = this.newestIn(spans, ts, req.maxReadTs);
+      stamp.clockTs = this.hlc.current();
+      if (bumpTs) return { status: "uncertainty_bump", bumpTs, ...stamp };
+    }
+    const blockingTxIds = resolved || this.faults.readThroughIntent ? [] : this.blockers(spans, false, ts);
     if (blockingTxIds.length)
-      return { status: "blocked_by_intent", blockingRegionId: this.owner.regionId, blockingTxIds };
-    this.hlc.observe(req.readTs);
-    return { status: "ok", value: fn() };
+      return { status: "blocked_by_intent", blockingRegionId: this.owner.regionId, blockingTxIds, ...stamp };
+    if (req.readTs) this.hlc.observe(ts);
+    return { status: "ok", value: fn(ts), ...stamp };
   }
-  get(req: Epoch & { readTs: HlcBytes; key: Uint8Array }) {
-    return this.read(req, [point(req.key)], () => this.store.get(req.key, req.readTs));
+  get(req: Epoch & Snapshot & { key: Uint8Array }) {
+    return this.read(req, [point(req.key)], (ts) => this.store.get(req.key, ts));
   }
   /**
    * 複数キーの点読取。全キーの Write-Intent を get と同じ規則で調べ、1 つでも阻まれれば何も読まずに断る。
    * readTs の吸収は束全体で 1 回。値は入力の順に返す。
    */
-  batchGet(req: Epoch & { readTs: HlcBytes; keys: readonly Uint8Array[] }): ReadResult<(Uint8Array | null)[]> {
+  batchGet(req: Epoch & Snapshot & { keys: readonly Uint8Array[] }): ReadResult<(Uint8Array | null)[]> {
     return this.atomic(() =>
-      this.read(req, req.keys.map(point), () => req.keys.map((key) => this.store.get(key, req.readTs))),
+      this.read(req, req.keys.map(point), (ts) => req.keys.map((key) => this.store.get(key, ts))),
     );
   }
-  scan(req: KvScanReq & Epoch) {
-    return this.read(req, [req.span], () => {
+  scan(req: Omit<KvScanReq, "readTs"> & Epoch & Snapshot) {
+    return this.read(req, [req.span], (ts) => {
       const entries: KvEntry[] = [];
-      const cur = this.store.openCursor(req.span, req.readTs, req.reverse);
+      const cur = this.store.openCursor(req.span, ts, req.reverse);
       try {
         while (entries.length < (req.limit ?? Infinity)) {
           const row = cur.next();
@@ -275,14 +350,40 @@ export class RegionKernel {
       return entries;
     });
   }
-  execCoprocessor(req: CoprocessorReq & Epoch): ReadResult<CoprocessorExecResult> {
-    return this.read(req, req.readSpans, () => {
+  execCoprocessor(req: Omit<CoprocessorReq, "readTs"> & Epoch & Snapshot): ReadResult<CoprocessorExecResult> {
+    return this.read(req, req.readSpans, (ts) => {
       const runner = this.options.coprocessorRunner;
       if (!runner) throw Error("missing coprocessor runner");
-      const res = runner(this.store, req.readSpans, req.readTs, req.plan, req.resumeKey ?? null, req.maxBatchRows);
+      const res = runner(this.store, req.readSpans, ts, req.plan, req.resumeKey ?? null, req.maxBatchRows);
       if (res.batch.selection !== undefined) throw Error("coprocessor batch is not compacted");
       return res;
     });
+  }
+  /**
+   * 値を読まずに窓だけを調べる。多くの Region を巡る走査が、最初の行を渡す前に全ての宛先へ触れておくためにある。
+   * 予約の解決は、後から実際に読む要求が行う。
+   */
+  probe(req: Epoch & Snapshot & { spans: readonly KeySpan[] }): ReadResult<null> {
+    return this.read(req, req.spans, () => null, true);
+  }
+  /**
+   * Read-Refresh。readTs で読んだ区間が bumpTs でも同じ値になるなら true を返し、以後の確定を bumpTs より後にする。
+   * 読取時には無視できた予約も bumpTs 以下で確定し得るので、版に加えて prep_ts < bumpTs の予約も解決させる
+   * (Q2 の条件 3・4)。旧版が回収済みで確かめられない場合も、変わったとみなす。
+   */
+  refresh(
+    req: Epoch & { readTs: HlcBytes; bumpTs: HlcBytes; spans: readonly KeySpan[] },
+  ): { status: "ok"; value: boolean } | IntentBlockers {
+    this.accept(false);
+    const { readTs, bumpTs, spans } = req;
+    this.check(req, spans);
+    if (compareHlc(readTs, this.store.lowWater) < 0 || this.newestIn(spans, readTs, bumpTs))
+      return { status: "ok", value: false };
+    const blockingTxIds = this.faults.refreshIgnoresIntent ? [] : this.blockers(spans, false, bumpTs);
+    if (blockingTxIds.length)
+      return { status: "blocked_by_intent", blockingRegionId: this.owner.regionId, blockingTxIds };
+    if (!this.faults.refreshNoClock) this.hlc.observe(bumpTs);
+    return { status: "ok", value: true };
   }
 
   private validate(req: CommitRequest, writes: KeySpan[], ddl = false): WriteResult<{ ts: HlcBytes }> {
@@ -295,20 +396,22 @@ export class RegionKernel {
     }
     if (ids.size)
       return { ok: false, status: "blocked_by_intent", blockingTxIds: [...ids], blockingRegionId: this.owner.regionId };
-    const ts = this.hlc.observe(req.readTs);
+    const { readTs } = req;
+    const ts = this.issue(readTs ?? req.minReadTs);
+    if (!readTs && req.readSpans.length) throw RangeError("read spans without a read timestamp");
+    // 読んでいない書込先の版は検査しない。確定時刻はこの Region の全ての版より後なので順序は崩れず、検査すると、
+    // 時計の進んだ Region への書込が、開始前に終わった確定を競合とみなして中止する (Q2)。
     for (const span of req.readSpans) {
+      if (compareHlc(this.applied, readTs!) <= 0) break;
       if (this.faults.noEmptyCheck) {
-        const cur = this.store.openCursor(span, req.readTs);
+        const cur = this.store.openCursor(span, readTs!);
         try {
           if (!cur.next()) continue;
         } finally {
           cur.close();
         }
       }
-      if (this.store.changedSince(span, req.readTs)) throw new ConflictError("read span changed");
-    }
-    for (const span of writes) {
-      if (this.store.changedSince(span, req.readTs)) throw new ConflictError("write key changed");
+      if (this.store.changedSince(span, readTs!)) throw new ConflictError("read span changed");
     }
     return { ok: true, ts };
   }
@@ -322,14 +425,38 @@ export class RegionKernel {
     return { decision: "commit", commitTs };
   }
 
+  // HLC の物理部は再起動と時計の逆行を跨いで単調なので、保持期間もこれで測る。
+  private nowMs() {
+    return decodeHlc(this.hlc.current()).physicalMs;
+  }
   private finish(txId: string, result: Decision) {
     this.db.exec(
-      "INSERT INTO ended_txns VALUES(?,?,?)",
+      "INSERT INTO ended_txns VALUES(?,?,?,?)",
       txId,
       result.decision,
       result.decision === "commit" ? result.commitTs : null,
+      this.nowMs(),
     );
     return result;
+  }
+  /**
+   * 保持期間を過ぎた確定結果を、古い方から最大 limit 件まで回収する。行は終わった順に並ぶので、先頭だけを見れば足りる。
+   * 水和で受け取った分は順序が前後するが、その間は回収が遅れるだけで、早すぎることはない。
+   * 取引 ID が載った WAL が R2 に届くまでは残す。
+   */
+  gcEndedTxns(nowMs = this.nowMs(), limit = 1024): number {
+    this.present();
+    return this.store.transact(() => {
+      const cutoff = this.faults.gcEndedEarly ? Infinity : nowMs - this.endedRetentionMs;
+      const pending = this.store.unflushedTxIds();
+      let removed = 0;
+      for (const row of this.db.exec("SELECT tx_id,ended_at_ms FROM ended_txns ORDER BY rowid LIMIT ?", limit)) {
+        if ((row.ended_at_ms as number) >= cutoff || pending.has(row.tx_id as string)) break;
+        this.db.exec("DELETE FROM ended_txns WHERE tx_id=?", row.tx_id!);
+        removed++;
+      }
+      return removed;
+    });
   }
 
   commit1pc(req: CommitRequest): WriteResult<{ commitTs: HlcBytes }> {
@@ -345,7 +472,7 @@ export class RegionKernel {
       const check = this.validate(req, writes);
       if (!check.ok) return check;
       const commitTs = check.ts;
-      this.store.installInTransaction(commitTs, req.writeOps, req.txId);
+      this.install(commitTs, req.writeOps, req.txId);
       this.finish(req.txId, { decision: "commit", commitTs });
       return { ok: true, commitTs };
     });
@@ -405,13 +532,15 @@ export class RegionKernel {
       // F を決めた後の適用は子に届かない。予約がなければ中止の記録だけで、運んだデータには触れない。
       if (prep && this.lifecycle === "frozen") throw new RetryableSplitError(this.owner.regionId);
       if (req.decision === "commit") {
-        if (!prep || compareHlc(req.commitTs, prep.prep_ts as HlcBytes) <= 0)
-          throw Error("invalid commit decision");
+        // 確定の決定は全参加者の予約が揃った後にしか下らず、予約は決定の適用でしか消えない。
+        // どちらもないのは、適用した後で結果を回収した場合だけ。
+        if (!prep) return { decision: "commit", commitTs: req.commitTs };
+        if (compareHlc(req.commitTs, prep.prep_ts as HlcBytes) <= 0) throw Error("invalid commit decision");
         this.hlc.witnessCommitted(req.commitTs);
         const ops = this.db
           .exec("SELECT mutations_blob FROM intents WHERE tx_id=? AND kind='write' ORDER BY start_key", txId)
           .flatMap((r) => decodeBatch(r.mutations_blob as Uint8Array));
-        if (ops.length) this.store.installInTransaction(req.commitTs, ops, txId);
+        if (ops.length) this.install(req.commitTs, ops, txId);
         if (prep.next_epoch !== null) this.store.setMeta("schema_epoch", prep.next_epoch!);
       }
       // abort が遅延した prepare に先着しても終了印を残す。
@@ -469,7 +598,6 @@ export class RegionKernel {
     return this.atomic(() => {
       this.alive();
       const clockFloor = this.hlc.current();
-      const horizon = encodeHlc(Math.max(0, decodeHlc(clockFloor).physicalMs - OUTCOME_RETENTION_MS), 0);
       return {
         ...this.store.exportSnapshot(),
         regionId: this.owner.regionId,
@@ -477,16 +605,24 @@ export class RegionKernel {
         clockFloor,
         schemaEpoch: this.schemaEpoch,
         outcomes: this.db
-          .exec("SELECT tx_id,commit_ts FROM ended_txns WHERE outcome='commit' AND commit_ts>? ORDER BY tx_id", horizon)
-          .map((r) => ({ txId: r.tx_id as string, commitTs: r.commit_ts as HlcBytes })),
+          .exec(
+            "SELECT * FROM ended_txns WHERE outcome='commit' AND ended_at_ms>=? ORDER BY rowid",
+            this.nowMs() - this.endedRetentionMs,
+          )
+          .map((r) => ({
+            txId: r.tx_id as string,
+            commitTs: r.commit_ts as HlcBytes,
+            endedAtMs: r.ended_at_ms as number,
+          })),
       };
     });
   }
 
   // ---- Split の子 (Q3: hydrate → catchUp → confirm) ----
 
-  private inherit(txId: string, commitTs: HlcBytes) {
-    this.db.exec("INSERT OR IGNORE INTO ended_txns VALUES(?,'commit',?)", txId, commitTs);
+  private inherit(txId: string, commitTs: HlcBytes, endedAtMs: number) {
+    if (this.faults.lost1pcOutcomeOnSplit) return;
+    this.db.exec("INSERT OR IGNORE INTO ended_txns VALUES(?,'commit',?,?)", txId, commitTs, endedAtMs);
   }
   installSnapshot(snapshot: RegionSnapshot): number {
     return this.atomic(() => {
@@ -495,7 +631,7 @@ export class RegionKernel {
       if (snapshot.schemaEpoch !== this.schemaEpoch)
         throw new StaleSchemaError(this.schemaEpoch, snapshot.schemaEpoch);
       if (this.store.installHydratedSnapshot(snapshot, this.owner.span))
-        for (const { txId, commitTs } of snapshot.outcomes) this.inherit(txId, commitTs);
+        for (const { txId, commitTs, endedAtMs } of snapshot.outcomes) this.inherit(txId, commitTs, endedAtMs);
       return this.store.seq;
     });
   }
@@ -505,7 +641,8 @@ export class RegionKernel {
       if (this.lifecycle === "hydrating")
         for (const e of entries)
           if (this.store.applyReplayWalEntry(e.seq, e.commitTs, decodeBatch(e.batch), this.owner.span, e.txId) && e.txId)
-            this.inherit(e.txId, e.commitTs);
+            // 親での適用は確定時刻より後。子の時計の方が進んでいれば、その分だけ長く残す。
+            this.inherit(e.txId, e.commitTs, Math.max(decodeHlc(e.commitTs).physicalMs, this.nowMs(), this.clock.now()));
       return this.store.seq;
     });
   }
@@ -516,6 +653,7 @@ export class RegionKernel {
         if (this.store.seq !== frozenSeq)
           throw Error(`child is at seq ${this.store.seq}, parent froze at ${frozenSeq}`);
         if (!this.faults.noClockInherit) this.hlc.witnessCommitted(clockFloor);
+        this.absorb(clockFloor);
         this.store.setMeta("activated_seq", frozenSeq);
         this.store.setMeta("lifecycle", "active");
       }
@@ -623,6 +761,8 @@ export type RegionMethod =
   | "batchGet"
   | "scan"
   | "execCoprocessor"
+  | "probe"
+  | "refresh"
   | "commit1pc"
   | "prepare2pc"
   | "finalize2pc"

@@ -406,7 +406,6 @@ describe("C1: IndexLookup は行キーを Region ごとに束ねた batchGet で
         });
         const commitTs: HlcBytes = nextHlcAfter(prepTs.sort(compareHlc).at(-1)!);
         c.tx.decideCommit(txId, commitTs);
-        c.meta.witnessCommit(commitTs);
         const kernel = c.region(blocked);
         expect(kernel.hasIntents()).toBe(true);
         oracle.exec("UPDATE t SET payload = 'blocked' WHERE id = 11");

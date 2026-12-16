@@ -1,4 +1,4 @@
-// 規則 2 スケール予算オラクル (軸 A、Phase 2-S2 で直す。持ち主は DistributedTxnClient と MetaDO の制御面)。
+// 規則 2 スケール予算オラクル (軸 A。持ち主は DistributedTxnClient と WorkerCache)。
 //
 // 1 つの Region に閉じた点 SELECT と autocommit の 1PC INSERT は、カタログ・経路・rowid ブロックのキャッシュが温まった後、
 // クラスタの Region 数 N に依らず次の予算で済まなければならない。
@@ -7,21 +7,19 @@
 // - Region への RPC: 1〜2、宛先は行を持つ 1 つの Region だけ (触れていない Region へは 0)
 // N = 4 と N = 32 で同じ予算になること (費用が Region 数に比例しないこと) も確かめる。
 //
-// 現状は失敗する (N = 4 と N = 32 で同じ数。Region 数に比例はしないが、MetaDO を毎文通る):
-// - 点 SELECT: MetaDO 2 (getCatalog, begin)、Region 1 (execCoprocessor)
-// - 明示値の 1PC INSERT: MetaDO 4 (getCatalog, begin, bumpRowidCounter, witnessCommit)、Region 2 (get, commit1pc)
-// - 自動採番の INSERT: MetaDO 5 (上に allocateRowidBlock が加わる)、Region 3 (get, get, commit1pc) で Region 予算も超える
-// 自動採番の INSERT は依頼の 2 文に加えて置いた (rowid ブロックの予約が MetaDO 往復を生む経路なので)。
+// 実際の内訳 (N = 4 と N = 32 で同じ):
+// - 点 SELECT: Region 1 (execCoprocessor)。読取時刻も同じ RPC の中で決まる。
+// - 明示値と自動採番の 1PC INSERT: Region 2 (get, commit1pc)。自動採番の空きの確認と主キーの検査は同じ get を使う。
 
 import { expect, it } from "vitest";
-import { encodeDataRowKey, slot16Of } from "../../src/codec/key";
-import { runV2Coprocessor } from "../../src/exec/coprocessor";
-import { SqlEngine } from "../../src/exec/engine";
-import type { V2CoprocessorPlan } from "../../src/sql/plan";
-import { sqlInt, type SqlValue } from "../../src/value";
-import { tableSlotSpans } from "../sim/region-cuts";
-import { SimCluster } from "../sim/sim-cluster";
-import { keyIn } from "../sim/storage-probe";
+import { encodeDataRowKey, slot16Of } from "../src/codec/key";
+import { runV2Coprocessor } from "../src/exec/coprocessor";
+import { SqlEngine } from "../src/exec/engine";
+import type { V2CoprocessorPlan } from "../src/sql/plan";
+import { sqlInt, type SqlValue } from "../src/value";
+import { tableSlotSpans } from "./sim/region-cuts";
+import { SimCluster } from "./sim/sim-cluster";
+import { keyIn } from "./sim/storage-probe";
 
 type Cluster = SimCluster<V2CoprocessorPlan>;
 

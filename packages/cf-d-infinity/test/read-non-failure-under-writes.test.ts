@@ -1,25 +1,24 @@
-// 規則 2 オラクル: 読取は並行する書込に負けて失敗しない (軸 A、Phase 2-S2 で直す。持ち主は RegionKernel の読取と
-// DistributedTxnClient の intent 解決)。
+// 規則 2 オラクル: 読取は並行する書込に負けて失敗しない (軸 A。持ち主は RegionKernel の読取と DistributedTxnClient)。
 //
-// 4 Region に分かれた口座表で、6 本の送金 (Region を跨ぐ 2PC、利用者側で ConflictError を再試行) が走る間、
+// 4 Region と 8 Region に分かれた口座表で、6 本の送金 (Region を跨ぐ 2PC、利用者側で ConflictError を再試行) が走る間、
 // 利用者側の再試行なしの autocommit `SELECT SUM(balance), COUNT(*)` を繰り返す。RPC には最大 8 ms の遅延を入れる。
 // 読取の呼出元へ ConflictError が 1 度も届かず、全ての読取が 32,000 / 32 を返さなければならない。
 //
-// 現状は失敗する (seed 1〜3 で 2〜3 回、メッセージは全て "conflict: live intent"): 読取が未決定の Write-Intent に
-// 当たると、DistributedTxnClient.resolveBlockers が TxDO に照会し、open を受け取った時点で
-// ConflictError("live intent") を投げる。これは現行の Q2 の no-wait 方針どおりの振る舞いで、直すには Q2 を変える
-// (in-flight の intent の決定を有界に待つ、または確定前の版を読めることを示して読む) 必要がある。
-// 仕組みを足す変更なので、規則 3 によりモデル (specs/) が先。
+// 読取が失敗し得た経路は 2 つある。
+// - 未決定の Write-Intent に当たる。読取だけが決定を有界に待つ (確定と予約は Q2 の no-wait のまま)。
+// - 不確実性窓に版を見つけて readTs を引き上げるとき、先に渡した行が変わっている。行を 1 つも渡さないうちに全 Region
+//   の窓を調べ終えるので、読み直しで済む。8 Region は、同時に読む 4 つに収まらない場合も同じであることを確かめる。
+// セッションはそれぞれ別の Worker に置き、時計は Region ごとに最大 280 ms ずらす。
 
 import { expect, it } from "vitest";
-import { ConflictError } from "../../src/errors";
-import { runV2Coprocessor } from "../../src/exec/coprocessor";
-import { SqlEngine } from "../../src/exec/engine";
-import { sleep } from "../../src/runtime";
-import type { V2CoprocessorPlan } from "../../src/sql/plan";
-import { sqlInt, type SqlValue } from "../../src/value";
-import { SimCluster } from "../sim/sim-cluster";
-import { SeededRng } from "../sim/virtual-runtime";
+import { ConflictError } from "../src/errors";
+import { runV2Coprocessor } from "../src/exec/coprocessor";
+import { SqlEngine } from "../src/exec/engine";
+import { sleep } from "../src/runtime";
+import type { V2CoprocessorPlan } from "../src/sql/plan";
+import { sqlInt, type SqlValue } from "../src/value";
+import { SimCluster } from "./sim/sim-cluster";
+import { SeededRng } from "./sim/virtual-runtime";
 
 const ACCOUNTS = 32;
 const INITIAL = 1000n;
@@ -30,10 +29,11 @@ const int = (v: SqlValue | undefined): bigint => {
   return v.value;
 };
 
-async function scenario(seed: number) {
+async function scenario(seed: number, regions: 4 | 8) {
   const c = new SimCluster<V2CoprocessorPlan>({
     seed,
-    regions: 4,
+    regions,
+    skewMs: [160, -80, 40, -120, 95, -35, 15, -100],
     maxDelayMs: 8,
     coprocessorRunner: runV2Coprocessor,
     maxBatchRows: 8,
@@ -54,7 +54,7 @@ async function scenario(seed: number) {
     );
 
     const transfer = async (session: number) => {
-      const engine = new SqlEngine(c.newClient());
+      const engine = new SqlEngine(c.newWorker());
       for (let k = 0; k < 8; k++) {
         const from = BigInt(rng.int(1, ACCOUNTS + 1));
         let to = BigInt(rng.int(1, ACCOUNTS + 1));
@@ -81,7 +81,7 @@ async function scenario(seed: number) {
       }
     };
     const reader = async () => {
-      const engine = new SqlEngine(c.newClient());
+      const engine = new SqlEngine(c.newWorker());
       while (running > 0) {
         try {
           const row = (await engine.run("SELECT SUM(balance), COUNT(*) FROM accounts")).rows[0]!;
@@ -110,8 +110,11 @@ async function scenario(seed: number) {
   }
 }
 
-it.each([1, 2, 3])("seed %i: 再試行なしの autocommit 読取は 2PC 送金と並行しても ConflictError にならず、常に 32,000 / 32", async (seed) => {
-  const r = await scenario(seed);
+const seeds = process.env.READ_SEEDS?.split(",").map(Number) ?? [1, 2, 3, 4, 5];
+it.each(
+  ([4, 8] as const).flatMap((regions) => seeds.map((seed) => ({ regions, seed }))),
+)("$regions Region・seed $seed: 再試行なしの autocommit 読取は 2PC 送金と並行しても ConflictError にならず、常に 32,000 / 32", async ({ regions, seed }) => {
+  const r = await scenario(seed, regions);
   if (process.env.STATS === "1") console.log(seed, JSON.stringify(r));
   expect(r.transfers).toBe(48);
   expect(r.reads).toBeGreaterThan(5);

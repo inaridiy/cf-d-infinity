@@ -14,8 +14,6 @@ import {
   type TableSchema,
 } from "../contracts/phase1";
 import { ConflictError, NotOwnerError, RetryableSplitError, SqlError, StaleSchemaError } from "../errors";
-import { HlcClock, type Clock, type HlcBytes } from "../hlc";
-import { systemRuntime } from "../runtime";
 import type { SqliteKvBackend } from "../storage/backend";
 import { applyAffinity, asciiFold, INT64_MAX } from "../value";
 
@@ -204,7 +202,6 @@ export interface MetaFaults {
   ddlIgnoresSplit?: boolean;
 }
 export interface MetaOptions {
-  clock?: Clock;
   faults?: MetaFaults;
 }
 /** Split の予約。子の経路は SPLIT_COMMIT まで公開しない。 */
@@ -220,9 +217,9 @@ export interface UnfinishedSplit {
   readonly state: "pending" | "committed" | "aborted";
 }
 
-// 経路・カタログ・Split の決定の唯一の権威。開始時刻の下限も持つが、確定時刻は各 Region と TxDO が決める。
+// 経路・カタログ・Split の決定と rowid の採番の唯一の権威。時計は持たない。取引の時刻は触れた Region だけが決める (Q2)
+// ので、取引の開始と確定はここを通らない。Worker は写しを使い続け、Region に古いと断られたときだけ取り直す。
 export class MetaKernel {
-  private readonly hlc: HlcClock;
   private readonly faults: MetaFaults;
 
   constructor(
@@ -241,8 +238,8 @@ export class MetaKernel {
       // 決定は消さない。遅着した予約・確定・中止の再送にも、最初と同じ決定で答える。
       db.exec(`CREATE TABLE IF NOT EXISTS split_decisions(split_id TEXT PRIMARY KEY, state TEXT NOT NULL,
         plan TEXT, delivered INTEGER NOT NULL)`);
-      db.exec("CREATE TABLE IF NOT EXISTS hlc_ceiling(id INTEGER PRIMARY KEY, ms INTEGER NOT NULL)");
-      db.exec("CREATE TABLE IF NOT EXISTS rowids(table_id INTEGER PRIMARY KEY,last_id TEXT NOT NULL,last_request TEXT)");
+      db.exec(`CREATE TABLE IF NOT EXISTS rowids(table_id INTEGER PRIMARY KEY, last_id TEXT NOT NULL,
+        last_request TEXT, first_id TEXT)`);
       if (!db.exec("SELECT 1 FROM catalog").length) {
         const routes = initialRoutes ?? [
           { regionId: "r0", routeEpoch: 1, span: { startKey: KEYSPACE_START, endKey: KEYSPACE_END } },
@@ -269,22 +266,6 @@ export class MetaKernel {
         );
       }
     });
-    this.hlc = new HlcClock(options.clock ?? systemRuntime, {
-      initialCeilingMs: (db.exec("SELECT ms FROM hlc_ceiling")[0]?.ms as number | undefined) ?? 0,
-      persistCeiling: (ms) => db.exec("INSERT OR REPLACE INTO hlc_ceiling VALUES(1,?)", ms),
-    });
-  }
-
-  // 取引の開始に必要なものを 1 往復で返す。readTs は、応答済みの全ての確定時刻 (witnessCommit) と
-  // それまでに発行した全ての readTs より後になる。全 Region へ尋ねずに別セッションの確定が必ず見える。
-  // Q2 の共通 T は、読んだ Region だけが読取時に吸収すれば足りる。触れていない Region は T 以前の読取を持たない。
-  begin(minReadTs?: HlcBytes) {
-    const readTs = minReadTs ? this.hlc.witnessCommitted(minReadTs) : this.hlc.issue();
-    return { readTs, catalog: this.getCatalog(), routes: this.routes() };
-  }
-  // 確定を利用者へ応答する前に必ず呼ぶ。書込は上限を進めるときだけなので、多くは DO のメモリだけで終わる。
-  witnessCommit(commitTs: HlcBytes) {
-    this.hlc.witnessCommitted(commitTs);
   }
 
   private state(): CatalogState {
@@ -400,7 +381,7 @@ export class MetaKernel {
 
   // 唯一の切替点。経路の置換と親の退役証明を同じトランザクションで公開する。
   // 以後は親への通知が届かなくても凍結したままで、二重所有にならない。
-  commitSplit(splitId: string, frozenSeq: number, leftClockFloor: HlcBytes, rightClockFloor: HlcBytes) {
+  commitSplit(splitId: string, frozenSeq: number) {
     this.db.transactionSync(() => {
       const decided = this.splitDecision(splitId);
       if (decided?.state === "committed") return;
@@ -426,7 +407,6 @@ export class MetaKernel {
       this.markRegionRetired(parent.regionId);
       this.decideSplit(splitId, "committed", plan);
     });
-    for (const floor of [leftClockFloor, rightClockFloor]) this.witnessCommit(floor);
   }
 
   abortSplit(splitId: string) {
@@ -454,21 +434,28 @@ export class MetaKernel {
 
   private rowid(tableId: number) {
     const row = this.db.exec("SELECT * FROM rowids WHERE table_id=?", tableId)[0];
-    return { last: BigInt((row?.last_id as string) ?? "0"), request: row?.last_request };
+    return { last: BigInt((row?.last_id as string) ?? "0"), request: row?.last_request, first: row?.first_id };
   }
-  private setRowid(tableId: number, last: bigint, request?: string) {
-    if (last > INT64_MAX) throw new SqlError("rowid overflow", "SQLITE_FULL");
-    this.db.exec("INSERT OR REPLACE INTO rowids VALUES(?,?,?)", tableId, String(last), request ?? null);
+  private setRowid(tableId: number, last: bigint, request?: string, first?: bigint) {
+    this.db.exec(
+      "INSERT OR REPLACE INTO rowids VALUES(?,?,?,?)",
+      tableId, String(last), request ?? null, first === undefined ? null : String(first),
+    );
   }
-  allocateRowidBlock(tableId: number, count: number, floor = 0n, request?: string): bigint {
+  /** floor より大きい連続した範囲を最大 count 個確保する。int64 の上限に達すれば短くなる。 */
+  allocateRowidBlock(tableId: number, count: number, floor = 0n, request?: string): { first: bigint; last: bigint } {
     if (!Number.isSafeInteger(count) || count <= 0) throw RangeError("invalid rowid count");
     return this.db.transactionSync(() => {
       const current = this.rowid(tableId);
       // 直前の採番の応答喪失では同じ範囲を返す。他の採番が進んでいれば欠番を許して新たに確保する。
-      if (request !== undefined && current.request === request) return current.last - BigInt(count) + 1n;
-      const last = current.last > floor ? current.last : floor;
-      this.setRowid(tableId, last + BigInt(count), request);
-      return last + 1n;
+      if (request !== undefined && current.request === request)
+        return { first: BigInt(current.first as string), last: current.last };
+      const first = (current.last > floor ? current.last : floor) + 1n;
+      if (first > INT64_MAX) throw new SqlError("rowid overflow", "SQLITE_FULL");
+      const end = first + BigInt(count) - 1n;
+      const last = end < INT64_MAX ? end : INT64_MAX;
+      this.setRowid(tableId, last, request, first);
+      return { first, last };
     });
   }
   bumpRowidCounter(tableId: number, rowid: bigint) {

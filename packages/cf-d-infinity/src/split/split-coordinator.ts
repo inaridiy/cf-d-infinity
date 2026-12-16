@@ -9,7 +9,6 @@
 
 import type { RegionDescriptor } from "../contracts/phase1";
 import { ConflictError, NotOwnerError } from "../errors";
-import type { HlcBytes } from "../hlc";
 import type { MetaRpc, SplitPlan } from "../meta/meta-kernel";
 import type { R2BucketBackend } from "../r2/r2-backend";
 import { buildRegionSst, flushRegionWalToR2, hydrateFromSst, replayFromR2 } from "../r2/wal-sst";
@@ -72,12 +71,14 @@ export class SplitCoordinator {
       const frozen = await rpc(parentRegionId, "freeze", splitId);
       // ここから公開まで、親は読取も書込も断る。残りは Drain 中に確定した末尾だけ。
       await flushRegionWalToR2(rpc, this.services.r2, parentRegionId, frozen.frozenSeq);
-      const confirm = async (child: RegionDescriptor, seq: number): Promise<HlcBytes> => {
-        await this.replay(child, plan, seq, frozen.frozenSeq);
-        return rpc(child.regionId, "inheritClockFloor", frozen.clockFloor, frozen.frozenSeq);
-      };
-      const [left, right] = await Promise.all([confirm(plan.left, baseSeq), confirm(plan.right, baseSeq)]);
-      await meta.commitSplit(splitId, frozen.frozenSeq, left, right);
+      // 経路の公開は、両方の子が F まで再生し、親の時計の下限を吸収した後 (Q3)。
+      await Promise.all(
+        [plan.left, plan.right].map(async (child) => {
+          await this.replay(child, plan, baseSeq, frozen.frozenSeq);
+          await rpc(child.regionId, "inheritClockFloor", frozen.clockFloor, frozen.frozenSeq);
+        }),
+      );
+      await meta.commitSplit(splitId, frozen.frozenSeq);
     } catch (e) {
       if (!(await this.abort(plan))) throw e;
       // 確定の応答だけを失っていた。決定は覆らないので、成功として続ける。

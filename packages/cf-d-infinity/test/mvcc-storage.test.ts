@@ -4,6 +4,7 @@ import { compareHlc, encodeHlc, hlcMax } from "../src/hlc";
 import { decodeSstSnapshot, decodeWalObject, encodeSstSnapshot, encodeWalObject } from "../src/r2/wal-sst";
 import { MvccStore, decodeBatch, type WalEntry } from "../src/storage/mvcc-store";
 import { SqliteBackend } from "./sim/sqlite-backend";
+import { StorageProbe } from "./sim/storage-probe";
 import { SeededRng } from "./sim/virtual-runtime";
 
 const t = (n: number) => encodeHlc(1_700_000_000_000, n);
@@ -191,6 +192,8 @@ it.each(Array.from({ length: 20 }, (_, i) => i + 1))("水和と追従の後の�
   ];
   // 親にだけ非単調に見える別キーの遅着を混ぜる。同じキーの中では単調に保つ。
   const lastTs = new Map<number, number>();
+  // GC に影響されない、キーごとの全ての確定時刻。
+  const history = new Map<number, number[]>(Array.from({ length: 10 }, (_, n) => [n, []]));
   let clock = 10;
   const step = () => {
     clock += 2;
@@ -199,17 +202,18 @@ it.each(Array.from({ length: 20 }, (_, i) => i + 1))("水和と追従の後の�
       .filter((n, i, all) => all.indexOf(n) === i && (lastTs.get(n) ?? 0) < ts)
       .map((n) => {
         lastTs.set(n, ts);
+        history.get(n)!.push(ts);
         return rng.bool(0.35) ? ({ kind: "delete", key: k(n) } as const) : put(n, ts & 255);
       });
     p.transact(() => p.installInTransaction(t(ts), ops, "tx" + p.seq));
     const entry = p.readUnflushedWal(p.seq - 1, 1)[0]!;
     if (rng.bool(0.5)) p.markWalFlushed(rng.int(p.flushedSeq, p.seq + 1));
     if (rng.bool(0.4)) p.gcOldestGeneration(t(clock - 8), null);
-    if (rng.bool(0.2)) p.gcObsoleteTombstones(rng.int(0, p.seq + 1), p.lowWater);
+    if (rng.bool(0.2)) p.gcTombstones();
     return entry;
   };
   for (let i = rng.int(1, 14); i > 0; i--) step();
-  const region = { regionId: "p", span: whole, clockFloor: t(clock), schemaEpoch: 3, outcomes: [{ txId: "a", commitTs: t(1) }] };
+  const region = { regionId: "p", span: whole, clockFloor: t(clock), schemaEpoch: 3, outcomes: [{ txId: "a", commitTs: t(1), endedAtMs: 1_700_000_000_000 }] };
   const snapshot = { ...p.exportSnapshot(), ...region };
   const decoded = decodeSstSnapshot(encodeSstSnapshot(snapshot));
   expect(decoded).toEqual(snapshot);
@@ -253,30 +257,41 @@ it.each(Array.from({ length: 20 }, (_, i) => i + 1))("水和と追従の後の�
         expect(s.get(k(n), t(ts))).toEqual(p.get(k(n), t(ts)));
         const point = { startKey: k(n), endKey: Uint8Array.of(n, 0) };
         expect(s.changedSince(point, t(ts))).toBe(p.changedSince(point, t(ts)));
+        // 窓の判定は、旧版・墓標・GC・水和に依らず、全履歴から求めた答えと一致する。
+        for (const upTo of [ts, ts + 1, ts + 4, clock + 1]) {
+          const newest = history.get(n)!.filter((c) => c > ts && c <= upTo).at(-1);
+          const expected = newest === undefined ? null : t(newest);
+          for (const store of [s, p]) expect(store.uncertaintyConflict(point, t(ts), t(upTo))).toEqual(expected);
+        }
       }
     }
   }
 });
 
-it("回収できる墓標は lowWater 以前かつ .sst に反映済みのものだけで、再挿入後も消えた版を読ませない", () => {
+it("回収できる墓標は lowWater 以前かつ WAL が R2 に届いたものだけで、再挿入後も消えた版を読ませない", () => {
   const db = new SqliteBackend();
   const s = new MvccStore(db, { genMaxBatches: 2 });
+  const keys = (store: MvccStore) => store.exportSnapshot().latest.map((r) => r.key);
   s.applyCommitBatch(t(1), [put(1), put(2)]);
   s.applyCommitBatch(t(2), [put(1, 2)]);
   s.applyCommitBatch(t(3), [{ kind: "delete", key: k(1) }]);
   s.applyCommitBatch(t(4), [{ kind: "delete", key: k(2) }]);
   s.applyCommitBatch(t(5), [put(3)]);
   s.markWalFlushed(5);
-  expect(s.gcObsoleteTombstones(5, hlcMax)).toBe(0); // lowWater はまだ 0
-  while (s.gcOldestGeneration(t(5), null));
+  expect(s.gcTombstones()).toBe(0); // lowWater はまだ 0
+  expect(s.gcOldestGeneration(t(5), null)).toBe(true);
+  expect(s.lowWater).toEqual(t(2));
+  expect(s.gcTombstones()).toBe(0); // 墓標は t3 と t4。t2 以降の読取にはまだ要る
+  expect([s.get(k(1), t(2)), s.get(k(2), t(3))]).toEqual([k(2), k(2)]);
+  expect(s.gcOldestGeneration(t(5), null)).toBe(true);
   expect(s.lowWater).toEqual(t(4));
-  expect(s.gcObsoleteTombstones(2, hlcMax)).toBe(0); // seq 3 以降の WAL は落ちており、区別できない
-  expect(s.gcObsoleteTombstones(4, t(3))).toBe(1); // 呼び出し側の下限 (t3) までに限る
-  expect(s.gcObsoleteTombstones(4, hlcMax)).toBe(1);
-  expect(s.exportSnapshot().latest.map((r) => r.key)).toEqual([k(3)]);
+  expect(s.gcTombstones(1)).toBe(1); // 1 回の量を限れる。古い削除から順に消す
+  expect(keys(s)).toEqual([k(2), k(3)]);
+  expect(s.gcTombstones()).toBe(1);
+  expect(keys(s)).toEqual([k(3)]);
   db.close();
 
-  // 時刻は下限以前でも、.sst の後に遅着した墓標 (seq 6) は残す。
+  // 時刻は下限以前でも、WAL がまだ R2 に届いていない墓標は残す。行が無いキーの削除 (Q4) も同じ条件に従う。
   const db3 = new SqliteBackend();
   const late = new MvccStore(db3, { genMaxBatches: 2 });
   for (const n of [1, 3, 5, 7]) late.applyCommitBatch(t(n), [put(1, n)]);
@@ -285,25 +300,61 @@ it("回収できる墓標は lowWater 以前かつ .sst に反映済みのもの
   while (late.gcOldestGeneration(hlcMax, null));
   late.applyCommitBatch(t(6), [{ kind: "delete", key: k(3) }]);
   expect(late.lowWater).toEqual(t(7));
-  expect(late.gcObsoleteTombstones(5, hlcMax)).toBe(1);
-  expect(late.exportSnapshot().latest.map((r) => r.key)).toEqual([k(1), k(3)]);
-  expect(late.gcObsoleteTombstones(6, hlcMax)).toBe(1);
+  expect(late.gcTombstones()).toBe(1);
+  expect(keys(late)).toEqual([k(1), k(3)]);
+  late.markWalFlushed(6);
+  expect(late.gcTombstones()).toBe(1);
   db3.close();
 
-  // 世代を落とす前に下限だけが進んだ形 (子の水和後など) でも、墓標の前の版が生き返らない。
+  // Q1 の survivorTest: 墓標が隠していた旧版が undo に残っていても、再挿入の前も後も生き返らない。
   const db2 = new SqliteBackend();
   const c = new MvccStore(db2);
   c.installHydratedSnapshot(
     {
       seq: 3, lowWater: t(3),
-      latest: [{ key: k(1), commitTs: t(3), value: null }],
+      latest: [{ key: k(1), commitTs: t(3), bornTs: t(1), value: null }],
       undo: [{ key: k(1), commitTs: t(1), untilTs: t(3), value: k(1) }],
     },
     span,
   );
-  expect(c.gcObsoleteTombstones(3, t(3))).toBe(1);
+  expect(c.gcTombstones()).toBe(1);
+  expect(c.get(k(1), t(5))).toBeNull();
   c.applyCommitBatch(t(9), [put(1, 9)]);
+  expect(c.exportSnapshot().latest[0]?.bornTs).toEqual(t(9));
   expect(c.get(k(1), t(5))).toBeNull();
   expect(c.get(k(1), t(9))).toEqual(k(9));
   db2.close();
+});
+
+it("born_ts は更新と削除で引き継がれ、生まれる前の時刻の読取と窓の検査は undo を 1 度も引かない", () => {
+  const probe = new StorageProbe();
+  const db = new SqliteBackend();
+  const s = new MvccStore(probe.wrap("r0", db), { genMaxBatches: 2 });
+  // キー 1 は t1 で生まれて更新と削除を重ねる。キー 2 は t20 で生まれ、その後 5 世代にわたって更新される。
+  s.applyCommitBatch(t(1), [put(1)]);
+  s.applyCommitBatch(t(2), [{ kind: "delete", key: k(1) }]);
+  s.applyCommitBatch(t(20), [put(2)]);
+  for (let n = 21; n <= 32; n++) s.applyCommitBatch(t(n), [put(1, n), put(2, n)]);
+  const born = () => Object.fromEntries(s.exportSnapshot().latest.map((r) => [r.key[0]!, r.bornTs]));
+  expect(born()).toEqual({ 1: t(1), 2: t(20) });
+  const generations = db.exec("SELECT name FROM sqlite_master WHERE name GLOB 'undo_*'").length;
+  expect(generations).toBeGreaterThanOrEqual(6);
+
+  const undoReads = (run: () => unknown) => {
+    probe.reset();
+    run();
+    return probe.accesses.filter((a) => a.table.startsWith("undo_")).length;
+  };
+  const two = { startKey: k(2), endKey: k(3) };
+  expect(undoReads(() => expect(s.get(k(2), t(19))).toBeNull())).toBe(0);
+  expect(undoReads(() => expect(s.openCursor(two, t(19)).next()).toBeNull())).toBe(0);
+  expect(undoReads(() => expect(s.uncertaintyConflict(two, t(10), t(19))).toBeNull())).toBe(0);
+  // 窓の上端が born_ts に届けば、readTs < born_ts でも見落とさない (Q2 の条件 2)。最新版 (t32) は窓より後にある。
+  expect(s.uncertaintyConflict(two, t(10), t(20))).toEqual(t(20));
+  expect(s.uncertaintyConflict(two, t(10), t(25))).toEqual(t(25));
+  expect(s.uncertaintyConflict(two, t(10), t(40))).toEqual(t(32));
+  // 生まれた後の時刻の読取だけが undo に降りる。
+  expect(undoReads(() => expect(s.get(k(2), t(20))).toEqual(k(2)))).toBeGreaterThan(0);
+  expect(s.get(k(1), t(2))).toBeNull();
+  db.close();
 });

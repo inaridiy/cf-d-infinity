@@ -17,6 +17,7 @@ import {
   hlcToBigInt,
   hlcZero,
   nextHlcAfter,
+  uncertaintyLimit,
 } from "../src/hlc";
 import { sqlBlob, sqlInt } from "../src/value";
 import { SqliteOracle } from "./oracle/sqlite-oracle";
@@ -232,7 +233,8 @@ describe("HlcClock", () => {
     const b1 = hlc2.issue();
     expect(compareHlc(a3, b1)).toBe(-1);
     expect(decodeHlc(b1)).toEqual({ physicalMs: savedCeiling, logical: 1 });
-    expect(persisted[persisted.length - 1]).toBe(savedCeiling + HLC_CEILING_STEP_MS);
+    // 物理時計より先を進む間は、上限を発行した時刻の直後までしか進めない。
+    expect(persisted[persisted.length - 1]).toBe(savedCeiling + 1);
 
     // 永続化コールバックが失敗した場合、HLC の内部状態は進まない
     const failingHlc = new HlcClock(clock, {
@@ -244,6 +246,51 @@ describe("HlcClock", () => {
     expect(() => failingHlc.issue()).toThrow("disk full");
     expect(decodeHlc(failingHlc.current())).toEqual({ physicalMs: 2_000_000, logical: 0 });
     expect(failingHlc.ceiling()).toBe(2_000_000);
+  });
+
+  it("再起動と他の Region の時刻に押されても、先行する幅は積み重ならず、単調性と 1 秒に 1 回の永続化を保つ", async () => {
+    for (const hlcAheadOfWall of [false, true]) {
+      const rt = new VirtualRuntime(505, { startMs: 1_000_000 });
+      const clock = rt.makeClock(0);
+      let ceiling = 0,
+        writes = 0;
+      const boot = () =>
+        new HlcClock(clock, {
+          hlcAheadOfWall,
+          initialCeilingMs: ceiling,
+          persistCeiling: (c) => {
+            expect(c).toBeGreaterThan(ceiling);
+            ceiling = c;
+            writes++;
+          },
+        });
+      // 2 つの時計が交互に再起動し、互いの時刻を受け取る。
+      let last = boot().issue();
+      for (let i = 0; i < 100; i++) {
+        const next = boot().observe(last);
+        expect(compareHlc(last, next)).toBe(-1);
+        expect(decodeHlc(next).physicalMs).toBeLessThan(ceiling);
+        last = next;
+      }
+      const ahead = decodeHlc(last).physicalMs - clock.now();
+      if (hlcAheadOfWall) expect(ahead).toBeGreaterThan(50 * HLC_CEILING_STEP_MS);
+      else expect(ahead).toBeLessThanOrEqual(HLC_CEILING_STEP_MS + 100);
+
+      // 物理時計が追いつけば、10 秒間に何回発行しても永続化は 1 秒に 1 回で済む。
+      await rt.advanceBy(ahead + HLC_CEILING_STEP_MS);
+      const steady = boot();
+      writes = 0;
+      for (let i = 0; i < 1000; i++) {
+        steady.issue();
+        await rt.advanceBy(10);
+      }
+      expect(writes).toBeLessThanOrEqual(11);
+    }
+  });
+
+  it("不確実性窓の上端は、物理部に幅を足し、論理部を最大にする", () => {
+    expect(decodeHlc(uncertaintyLimit(encodeHlc(5_000, 7), 250))).toEqual({ physicalMs: 5_250, logical: MAX_LOGICAL });
+    expect(uncertaintyLimit(encodeHlc(MAX_PHYSICAL_MS - 1, 0), 250)).toEqual(hlcMax);
   });
 
   it("allows irreversible committed timestamps via witnessCommitted even past maxClockAheadMs, and uses max(pt, lastPhysical) as skew baseline", () => {

@@ -24,6 +24,15 @@ export const MAX_LOGICAL = 0xffff;
 /** 上限時刻 (ceiling) を永続化する際の標準刻み幅 (ms)。 */
 export const HLC_CEILING_STEP_MS = 1000;
 
+/**
+ * 不確実性窓の標準の幅 (ms)。取引の開始前に OK を返した確定が、開始時刻よりどれだけ先の時刻を持ち得るかの上限。
+ *
+ * Q2 の条件 5 により、Region 間の物理時計のずれに加えて、HLC が自分の物理時計より先に進む幅も含める。後者は
+ * 再起動後に永続化済みの上限から再開する分で、HLC_CEILING_STEP_MS を超えて積み重ならない (HlcClock.commit)。
+ * 残りの 1 秒が、Region 間の物理時計のずれとして許す幅になる。
+ */
+export const DEFAULT_MAX_CLOCK_OFFSET_MS = 2 * HLC_CEILING_STEP_MS;
+
 /** 相手の HLC がローカル物理時刻よりどれだけ先行するのを許すかの標準上限 (10 分)。 */
 export const MAX_CLOCK_AHEAD_MS = 10 * 60_000;
 
@@ -126,6 +135,14 @@ export function nextHlcAfter(ts: HlcBytes): HlcBytes {
   throw new RangeError("HLC overflow: cannot advance past hlcMax");
 }
 
+/**
+ * 時刻 readTs で始めた取引の不確実性窓の上端。論理部の大小は Region 間で比べられないので、物理部にだけ幅を足し、
+ * その物理時刻の全ての論理部を含める (Q2 の条件 1)。
+ */
+export function uncertaintyLimit(readTs: HlcBytes, maxOffsetMs: number): HlcBytes {
+  return encodeHlc(Math.min(MAX_PHYSICAL_MS, decodeHlc(readTs).physicalMs + maxOffsetMs), MAX_LOGICAL);
+}
+
 /** 8-byte HLC を符号なし 64-bit BigInt に変換する (デバッグ・ログ用)。 */
 export function hlcToBigInt(bytes: HlcBytes): bigint {
   const { physicalMs, logical } = decodeHlc(bytes);
@@ -147,6 +164,11 @@ export interface HlcClockOptions {
   readonly ceilingStepMs?: number;
   /** リモート時刻がローカル物理時刻より先行してよい最大幅 (ms)。既定は MAX_CLOCK_AHEAD_MS (10 分)。 */
   readonly maxClockAheadMs?: number;
+  /**
+   * 故障スイッチ (Q2 の aheadClock): 上限を、物理時計ではなく最後に発行した時刻から刻み幅だけ先に置く。
+   * 上限から再開した時計がさらに先の上限を残すので、再起動のたびに刻み幅ずつ物理時計から離れていく。
+   */
+  readonly hlcAheadOfWall?: boolean;
 }
 
 /**
@@ -157,6 +179,9 @@ export interface HlcClockOptions {
  *   (上限付近で MAX_PHYSICAL_MS に達した場合を除く)。
  * - 再起動時に保存済み ceilingMs を initialCeilingMs として渡すと、ホスト時計が逆行していても
  *   再起動前に発行されたあらゆる HLC より厳密に大きい値から再開する。
+ * - 上限は物理時計 + ceilingStepMs か、発行した時刻の直後の 1 ms のどちらか大きい方に置く。再起動や他の Region の時刻に
+ *   押されて物理時計より先を進む間は、余裕を上乗せしない。したがって先行する幅は再起動の回数に依らず、
+ *   クラスタで最も進んだ物理時計 + ceilingStepMs 程度に収まる。不確実性窓はこの幅を前提にしている (Q2 の条件 5)。
  */
 export class HlcClock {
   private lastPhysical: number;
@@ -165,6 +190,7 @@ export class HlcClock {
   private readonly persistCeiling?: (ceilingMs: number) => void;
   private readonly ceilingStepMs: number;
   private readonly maxClockAheadMs: number;
+  private readonly aheadOfWall: boolean;
 
   constructor(
     private readonly clock: Clock,
@@ -189,6 +215,7 @@ export class HlcClock {
     this.persistCeiling = options.persistCeiling;
     this.ceilingStepMs = step;
     this.maxClockAheadMs = maxAhead;
+    this.aheadOfWall = options.hlcAheadOfWall ?? false;
   }
 
   /** 最後に発行または観測した HLC の写しを返す (時計は進めない)。 */
@@ -222,7 +249,7 @@ export class HlcClock {
       }
     }
 
-    return this.commit(nextPhysical, nextLogical);
+    return this.commit(nextPhysical, nextLogical, pt);
   }
 
   /**
@@ -264,7 +291,7 @@ export class HlcClock {
       throw new ClockSkewError(nextPhysical, pt, this.maxClockAheadMs);
     }
 
-    return this.commit(nextPhysical, nextLogical);
+    return this.commit(nextPhysical, nextLogical, pt);
   }
 
   /**
@@ -288,13 +315,15 @@ export class HlcClock {
     return ms;
   }
 
-  private commit(nextPhysical: number, nextLogical: number): HlcBytes {
+  private commit(nextPhysical: number, nextLogical: number, pt: number): HlcBytes {
     if (nextPhysical > MAX_PHYSICAL_MS) {
       throw new RangeError(`HLC physical time overflow: ${nextPhysical}`);
     }
     // 永続化コールバックが失敗しても内部状態が先行しないよう、先に上限を進める。
     if (nextPhysical >= this.ceilingMs) {
-      const nextCeiling = Math.min(MAX_PHYSICAL_MS, nextPhysical + this.ceilingStepMs);
+      // 物理時計どおりに進む間は、刻み幅ごとに 1 回の永続化で済む。
+      const ahead = this.aheadOfWall ? nextPhysical + this.ceilingStepMs : pt + this.ceilingStepMs;
+      const nextCeiling = Math.min(MAX_PHYSICAL_MS, Math.max(nextPhysical + 1, ahead));
       if (nextCeiling > this.ceilingMs) {
         this.persistCeiling?.(nextCeiling);
         this.ceilingMs = nextCeiling;

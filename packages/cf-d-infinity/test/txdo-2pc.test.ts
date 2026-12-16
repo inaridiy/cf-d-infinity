@@ -5,6 +5,10 @@ import { encodeRow } from "../src/codec/row";
 import { KEYSPACE_START, KEYSPACE_END, type CatalogDdlMutation, type KeySpan } from "../src/contracts/phase1";
 import { ConflictError, ConstraintError, NotOwnerError, ResourceLimitError, RetryableSplitError, SqlError, StaleSchemaError } from "../src/errors";
 import { compareHlc, encodeHlc, hlcMax, nextHlcAfter } from "../src/hlc";
+import { flushRegionWalToR2 } from "../src/r2/wal-sst";
+import { OUTCOME_RETENTION_MS, point, type RegionRpc } from "../src/region/region-kernel";
+import { DistributedTxnClient } from "../src/txn/txn-client";
+import { DEFAULT_TX_STRIPES, txStripeIndex } from "../src/txn/txdo";
 import { sqlInt, sqlText } from "../src/value";
 import { success, SimCluster, collect } from "./sim/sim-cluster";
 
@@ -91,10 +95,10 @@ it("共有予約同士だけ共存し、再起動を跨ぐ重複 prepare と期�
   expect(
     rr.execCoprocessor({ ...epoch, readTs: after, readSpans: [span], plan: { kind: "never", outputTypes: [] } }).status,
   ).toBe("blocked_by_intent");
+  // 読取は生きた予約に当たっても失敗せず、決着 (ここでは期限切れによる中止) を待って値を返す。
   const ro = await c.client.begin({ minReadTs: prepTs });
-  await expect(ro.getPoint(x)).rejects.toThrow(ConflictError);
-  await c.rt.advanceBy(2);
-  expect(await ro.getPoint(x)).toBeNull();
+  expect(await c.run(ro.getPoint(x))).toBeNull();
+  expect(c.rt.now()).toBeGreaterThanOrEqual(expiresAtMs);
   expect(() => c.tx.decideCommit("w", rr.issue())).toThrow(ConflictError);
   expect(rr.hasIntents()).toBe(false);
   c.close();
@@ -159,7 +163,7 @@ it("所有権、schema、墓標と不可逆決定の時計を検証する", () =
   expect(() => r.scan({ ...epoch, readTs, span, routeEpoch: 2 })).toThrow(NotOwnerError);
   expect(() => r.get({ ...epoch, readTs, key: x, schemaEpoch: 0 })).toThrow(StaleSchemaError);
   r.commit1pc({ ...base, readTs, writeOps: [{ kind: "delete", key: x }] });
-  expect(() => r.commit1pc({ ...base, txId: "b", readTs })).toThrow(ConflictError);
+  expect(() => r.commit1pc({ ...base, txId: "b", readTs, readSpans: [point(x)] })).toThrow(ConflictError);
   r.prepare2pc({ ...base, readTs: r.issue(), txId: "c", expiresAtMs: c.rt.now() + 1 });
   const commitTs = encodeHlc(c.rt.now() + 900_000, 0);
   r.finalize2pc({ txId: "c", decision: "commit", commitTs });
@@ -260,7 +264,8 @@ it.each([1, 2, 4, 8] as const)(
     expect(await count()).toBe(24);
     c.restartMeta();
     expect((await c.newClient().getCatalog()).tablesById.get(1)?.indexes[0]?.kind).toBe("unique");
-    expect(c.meta.allocateRowidBlock(1, 2)).toBe(14n);
+    // 13 を取ったときに、この Worker が 13 から 1,024 個をまとめて予約している。
+    expect(c.meta.allocateRowidBlock(1, 2)).toEqual({ first: 1037n, last: 1038n });
     await client.executeDdl({ kind: "drop_table", name: tableName, ifExists: false });
     expect(await count()).toBe(0);
     expect((await client.executeDdl(create)).tablesByFoldedName.get("t")?.tableId).toBe(2);
@@ -311,7 +316,12 @@ it.each([false, true])("DDL の予約中および片側適用後の障害で全 
   await c.restartTx();
   expect(c.meta.getCatalog().tablesById.has(1)).toBe(commit);
   for (const r of routes) expect(c.region(r.regionId).schemaEpoch).toBe(commit ? 2 : 1);
-  expect((await c.client.getCatalog()).schemaEpoch).toBe(commit ? 2 : 1);
+  // 別の Worker は新しい版を、古い写しを持つ Worker は Region に断られてから取り直した版を使う。
+  expect((await c.newWorker().getCatalog()).schemaEpoch).toBe(commit ? 2 : 1);
+  if (commit) {
+    await expect((await c.client.begin()).getPoint(x)).rejects.toThrow(StaleSchemaError);
+    expect((await c.client.getCatalog()).schemaEpoch).toBe(2);
+  }
   c.close();
 });
 
@@ -387,7 +397,7 @@ it("上限更新を伴う検証失敗後も次の発行時刻を再起動で失�
   r.commit1pc({ ...base, readTs });
   // 競合判定に入る直前に物理時計が上限を超える。
   return c.rt.advanceBy(2_000).then(() => {
-    expect(() => r.commit1pc({ ...base, readTs, txId: "late" })).toThrow(ConflictError);
+    expect(() => r.commit1pc({ ...base, readTs, txId: "late", readSpans: [point(x)] })).toThrow(ConflictError);
     const issued = r.issue();
     c.restartRegion("r0");
     expect(compareHlc(c.region("r0").issue(), issued)).toBeGreaterThan(0);
@@ -539,7 +549,7 @@ it("逆順走査は d/g/u の途中で分割しても同じ順序で、全 RPC �
       expect(await tx.getPoint(x)).toEqual(put(x, 0).value);
       const batches = await collect(tx.execCoprocessor([all], () => ({ kind: "probe", outputTypes: ["int"], reverse: true })));
       if (split) expect(batches).toHaveLength(5);
-      for (const op of ["meta reserveDdl", "meta finishDdl", "tx register", "tx decideCommit", "tx driveFinalize", "meta begin", "meta witnessCommit", "r0 get", "r0 execCoprocessor"]) {
+      for (const op of ["meta reserveDdl", "meta finishDdl", "tx register", "tx decideCommit", "tx driveFinalize", "meta getCatalog", "meta routes", "r0 get", "r0 execCoprocessor"]) {
         expect(c.trace.some((s) => s.startsWith("lost " + op)), op).toBe(true);
       }
       expect(c.rt.pendingCount()).toBe(0);
@@ -604,4 +614,282 @@ it("WAL が束縛の上限を超える 2PC を決定前に中止する", async (
     expect(c.region(id).store.seq).toBe(0);
   }
   c.close();
+});
+
+// ---- 決定の分散 ----
+
+it("txId は 64 の TxDO に均等に散り、1 つの再起動はその TxDO の取引だけを復旧する", async () => {
+  const c = new SimCluster({ regions: 2, txStripes: DEFAULT_TX_STRIPES });
+  try {
+    const load = new Array<number>(DEFAULT_TX_STRIPES).fill(0);
+    for (let i = 0; i < 6_400; i++) load[txStripeIndex(c.rt.uuid())]!++;
+    expect(Math.min(...load)).toBeGreaterThan(50);
+    expect(Math.max(...load)).toBeLessThan(160);
+
+    // 別々の TxDO に、未決定・確定済みで未適用・未決定の 3 取引を置く。
+    const ids: string[] = [];
+    while (ids.length < 3) {
+      const id = c.rt.uuid();
+      if (!ids.some((other) => c.txStripeOf(other) === c.txStripeOf(id))) ids.push(id);
+    }
+    const [open, decided, other] = ids as [string, string, string];
+    const keyOf = (i: number) => [Uint8Array.of(1 + i), Uint8Array.of(200 + i)];
+    const expiresAtMs = c.rt.now() + 60_000;
+    const { readTs } = { readTs: c.region("r0").issue() };
+    const prep = ids.map((txId, i) => {
+      c.tx.register(txId, readTs, ["r0", "r1"], expiresAtMs);
+      return keyOf(i)
+        .map((key, n) =>
+          success(c.region("r" + n).prepare2pc({ ...epoch, txId, readTs, expiresAtMs, readSpans: [], writeOps: [put(key)] })).prepTs,
+        )
+        .sort(compareHlc)[1]!;
+    });
+    c.tx.decideCommit(decided, nextHlcAfter(prep[1]!));
+    const prepared = () =>
+      ["r0", "r1"].map((id) => c.region(id).drainBlockers().map((txId) => ids.indexOf(txId)).sort());
+    expect(prepared()).toEqual([[0, 1, 2], [0, 1, 2]]);
+
+    await c.restartTx(c.txStripeOf(open));
+    expect(prepared()).toEqual([[1, 2], [1, 2]]);
+    expect(() => c.tx.decideCommit(open, nextHlcAfter(prep[0]!))).toThrow(ConflictError);
+    await c.restartTx(c.txStripeOf(decided));
+    expect(prepared()).toEqual([[2], [2]]);
+    for (const [n, key] of keyOf(1).entries()) expect(c.region("r" + n).store.get(key, hlcMax)).toEqual(Uint8Array.of(1));
+    // 再起動していない TxDO の取引は、決定も期限も失わずに続けられる。
+    expect(c.tx.inquireOrAbortExpired(other, c.rt.now())).toEqual({ state: "open" });
+    c.tx.decideCommit(other, nextHlcAfter(prep[2]!));
+    await c.txRpc.driveFinalize(other);
+    expect(prepared()).toEqual([[], []]);
+    for (const [n, key] of keyOf(2).entries()) expect(c.region("r" + n).store.get(key, hlcMax)).toEqual(Uint8Array.of(1));
+  } finally {
+    c.close();
+  }
+});
+
+it("結果を回収した後に届いた 2PC の確定の再送には、適用せずに同じ決定を返す", async () => {
+  const c = new SimCluster({ regions: 2 });
+  try {
+    const r = c.region("r0"),
+      readTs = r.issue(),
+      expiresAtMs = c.rt.now() + 60_000;
+    const { prepTs } = success(r.prepare2pc({ ...base, readTs, expiresAtMs }));
+    const decision = { txId: "a", decision: "commit", commitTs: nextHlcAfter(prepTs) } as const;
+    r.finalize2pc(decision);
+    // 期間が過ぎても、WAL が R2 に届くまでは残す。
+    await c.rt.advanceBy(OUTCOME_RETENTION_MS + 10);
+    r.issue();
+    expect(r.gcEndedTxns()).toBe(0);
+    await flushRegionWalToR2(c.rpc, c.r2, "r0");
+    expect(r.gcEndedTxns()).toBe(1);
+    expect(r.outcome("a")).toBeNull();
+    expect(r.finalize2pc(decision)).toEqual({ decision: "commit", commitTs: decision.commitTs });
+    expect(r.store.seq).toBe(1);
+  } finally {
+    c.close();
+  }
+});
+
+// ---- 読取時刻・不確実性窓・Read-Refresh ----
+
+it("対話的な取引は、読んだ値が変わっていなければ readTs を引き上げて続き、変わっていれば競合で終わる", async () => {
+  for (const changed of [false, true]) {
+    const c = new SimCluster({ regions: 2, skewMs: [0, 300] });
+    try {
+      const write = async (...ops: ReturnType<typeof put>[]) => {
+        const w = await c.newWorker().begin();
+        w.stageWrites(ops);
+        return (await w.commit()).commitTs;
+      };
+      await write(put(x, 1));
+      const tx = await c.newWorker().begin();
+      expect(await tx.getPoint(x)).toEqual(Uint8Array.of(1));
+      const started = tx.readTs;
+      // 開始後の確定でも、初めて触れる Region では開始前の確定と区別できない。
+      const commitTs = await write(put(y, 2), ...(changed ? [put(x, 2)] : []));
+      if (changed) {
+        await expect(tx.getPoint(y)).rejects.toThrow("uncertainty refresh failed");
+        continue;
+      }
+      expect(await tx.getPoint(y)).toEqual(Uint8Array.of(2));
+      expect(compareHlc(tx.readTs, started)).toBe(1);
+      expect(tx.readTs).toEqual(commitTs);
+      // 1 度触れた Region では、その後の確定は窓に入らない。同じ時刻のまま読み続けられる。
+      await write(put(y, 3));
+      expect(await tx.getPoint(y)).toEqual(Uint8Array.of(2));
+      await write(put(x, 3));
+      expect(await tx.getPoint(x)).toEqual(Uint8Array.of(1));
+      expect(tx.readTs).toEqual(commitTs);
+      // 読んだ値を根拠に書く取引は、確定時の検証で競合になる。
+      tx.stageWrites([put(x, 9)]);
+      await expect(tx.commit()).rejects.toThrow(ConflictError);
+    } finally {
+      c.close();
+    }
+  }
+});
+
+it.each(["during", "after"])("並行する読取の応答が readTs の引き上げと重なっても、古い時刻で読んだ値を返さない (%s)", async (when) => {
+  const c = new SimCluster({ regions: 2 });
+  try {
+    const a = Uint8Array.of(5);
+    const settle = async () => {
+      for (let i = 0; i < 200; i++) await Promise.resolve();
+    };
+    const write = async (v: number, ...keys: Uint8Array[]) => {
+      const w = await c.newWorker().begin();
+      w.stageWrites(keys.map((key) => put(key, v)));
+      await w.commit();
+    };
+    // a の読取は Region に届いて古い値を読み、その応答だけが遅れる。
+    let release!: () => void;
+    const held = new Promise<void>((done) => (release = done));
+    const refreshes: boolean[] = [];
+    const call = c.rpc as (id: string, method: string, ...args: unknown[]) => Promise<unknown>;
+    const rpc = (async (id: string, method: string, ...args: unknown[]) => {
+      const response = await call(id, method, ...args);
+      if (method === "get" && (args[0] as { key: Uint8Array }).key[0] === a[0]) await held;
+      if (method === "refresh") {
+        refreshes.push((response as { value: boolean }).value);
+        if (when === "during") {
+          release();
+          await settle();
+        }
+      }
+      return response;
+    }) as RegionRpc;
+    await write(1, a);
+    const tx = await new DistributedTxnClient({ runtime: c.rt, rpc, tx: c.txRpc, meta: c.metaRpc }).begin();
+    expect(await tx.getPoint(x)).toBeNull();
+    const slow = tx.getPoint(a);
+    await settle();
+    await write(2, a, y);
+    expect(await tx.getPoint(y)).toEqual(Uint8Array.of(2));
+    release();
+    expect(await slow).toEqual(Uint8Array.of(2));
+    expect(refreshes).toEqual([true]);
+  } finally {
+    c.close();
+  }
+});
+
+it("読んでいないキーへの書込は、時計の進んだ Region で先に終わった確定と競合しない", async () => {
+  const c = new SimCluster({ regions: 2, skewMs: [0, 900] });
+  try {
+    // r1 だけに閉じた確定。r0 の時計には伝わらない。
+    const first = await c.newWorker().begin();
+    first.stageWrites([put(y, 1)]);
+    const { commitTs } = await first.commit();
+    const tx = await c.newWorker().begin();
+    await tx.getPoint(x); // 遅れた r0 が readTs を決める
+    expect(compareHlc(tx.readTs, commitTs)).toBe(-1);
+    tx.stageWrites([put(x, 2), put(y, 2)]);
+    expect(compareHlc((await tx.commit()).commitTs, commitTs)).toBe(1);
+    expect(await (await c.newWorker().begin()).getPoint(y)).toEqual(Uint8Array.of(2));
+  } finally {
+    c.close();
+  }
+});
+
+it("読取は決定を有界に待ち、予約と確定は待たない。待つのは最初に見た予約だけ", async () => {
+  const c = new SimCluster({ regions: 2, intentTtlMs: 10_000, maxDelayMs: 1 });
+  try {
+    const prepare = (txId: string, key: Uint8Array) => {
+      const readTs = c.region("r0").issue(),
+        expiresAtMs = c.rt.now() + 60_000;
+      c.tx.register(txId, readTs, ["r0"], expiresAtMs);
+      return success(c.region("r0").prepare2pc({ ...base, readTs, expiresAtMs, txId, writeOps: [put(key, 4)] })).prepTs;
+    };
+    // 20 ms 後に確定する書込に当たった読取は、確定した値を返す。参加者への適用も読取が進める。
+    const prepTs = prepare("a", x);
+    c.rt.after(20, () => c.tx.decideCommit("a", nextHlcAfter(prepTs)));
+    const start = c.rt.now();
+    const reader = await c.newWorker().begin();
+    expect(await c.run(reader.getPoint(x))).toEqual(Uint8Array.of(4));
+    expect(c.rt.now() - start).toBeGreaterThanOrEqual(20);
+    expect(c.region("r0").hasIntents()).toBe(false);
+
+    // 決まらない予約は、予算 (5 秒と期限の半分の小さい方) を使い切ったら競合として返す。
+    prepare("b", x);
+    const stuck = await c.newWorker().begin();
+    const waited = c.rt.now();
+    await expect(c.run(stuck.getPoint(x))).rejects.toThrow("live intent");
+    expect(c.rt.now() - waited).toBeGreaterThanOrEqual(5_000);
+    expect(c.rt.now() - waited).toBeLessThan(5_200);
+    // 書込は待たずに断る。
+    const w = await c.newWorker().begin();
+    w.stageWrites([put(x)]);
+    const asked = c.rt.now();
+    await expect(c.run(w.commit())).rejects.toThrow("live intent");
+    expect(c.rt.now() - asked).toBeLessThan(100);
+
+    // b を待つ間に別の予約が x の手前に現れても、読取時刻より後なので待たない。
+    const late = await c.newWorker().begin();
+    const waiting = c.run(late.scanKv(span)[Symbol.asyncIterator]().next());
+    await c.run(new Promise<void>((done) => c.rt.after(30, done)));
+    prepare("later", Uint8Array.of(0x05));
+    c.tx.decideAbort("b");
+    expect((await waiting).value?.value).toEqual(Uint8Array.of(4));
+    expect(c.region("r0").drainBlockers()).toEqual(["later"]);
+  } finally {
+    c.close();
+  }
+});
+
+it("rowid は Worker ごとの 1,024 個の範囲から採り、他の Worker の明示値とも int64 の上限とも衝突しない", async () => {
+  const c = new SimCluster({ regions: 2 });
+  try {
+    await c.client.executeDdl(create);
+    const row = (n: bigint) => {
+      const id = sqlInt(n);
+      return { kind: "put", key: encodeDataRowKey(1, slot16Of(id), [id]), value: encodeRow([id]) } as const;
+    };
+    const [a, b] = [c.newWorker(), c.newWorker()];
+    const insert = async (client: typeof a, explicit?: bigint) => {
+      const tx = await client.begin();
+      const id = explicit ?? (await tx.allocateRowid(1));
+      tx.stageWrites([row(id)]);
+      await tx.commit();
+      return id;
+    };
+    const asked = () => c.trace.filter((line) => /meta (allocateRowidBlock|bumpRowidCounter)/.test(line)).length;
+    for (const expected of [1n, 2n, 3n]) expect(await insert(a)).toBe(expected);
+    expect(await insert(b)).toBe(1025n);
+    expect(asked()).toBe(2);
+    // 自分の範囲の中の明示値は MetaDO に尋ねずに済む。範囲を越える明示値だけが採番の位置を進める。
+    await insert(a, 10n);
+    expect(await insert(a)).toBe(11n);
+    expect(asked()).toBe(2);
+    await insert(a, 5_000n);
+    expect(await insert(a)).toBe(5_001n);
+    expect(asked()).toBe(3);
+    // a の範囲 (5,001〜6,024) の値を b が先に使っていても、a は重複させずに、b の範囲 (6,025〜7,048) の次へ移る。
+    await insert(b, 5_002n);
+    expect(await insert(a)).toBe(7_049n);
+    // 上限に達した後も明示値は挿入できる。自動採番だけが失敗する。
+    const max = 2n ** 63n - 1n;
+    await insert(a, max - 2n);
+    expect(await insert(a)).toBe(max - 1n);
+    await insert(a, max);
+    await expect(insert(a)).rejects.toThrow("rowid overflow");
+    await insert(c.newWorker(), 100n);
+    await expect(insert(c.newWorker())).rejects.toThrow("rowid overflow");
+  } finally {
+    c.close();
+  }
+});
+
+it("呼出元が渡した不正な下限は、その取引だけを断り、同じ Worker の他の取引を止めない", async () => {
+  const c = new SimCluster({ regions: 2 });
+  try {
+    const client = c.newWorker();
+    const bad = await client.begin({ minReadTs: encodeHlc(c.rt.now() + 3_600_000, 0) });
+    await expect(bad.getPoint(x)).rejects.toThrow("clock skew exceeded");
+    await bad.commit();
+    const tx = await client.begin();
+    expect(await tx.getPoint(x)).toBeNull();
+    tx.stageWrites([put(y)]);
+    await tx.commit();
+  } finally {
+    c.close();
+  }
 });

@@ -1,14 +1,14 @@
 import { expect, it } from "vitest";
 import { compareBytes, encodeGlobalIndexKey, encodeUniqueIndexKey, nextKeyAfter } from "../src/codec/key";
-import type { WriteOp } from "../src/contracts/phase1";
+import type { TxnHandle, WriteOp } from "../src/contracts/phase1";
 import { ConflictError, SnapshotTooOldError } from "../src/errors";
-import { compareHlc, hlcToBigInt, type HlcBytes } from "../src/hlc";
+import { compareHlc, hlcToBigInt, hlcZero } from "../src/hlc";
 import { decodeWalObject } from "../src/r2/wal-sst";
 import { sleep } from "../src/runtime";
 import { decodeBatch } from "../src/storage/mvcc-store";
 import { sqlInt } from "../src/value";
 import { simDataKey } from "./sim/region-cuts";
-import { SimCluster } from "./sim/sim-cluster";
+import { SimCluster, type Faults } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
 
 // 値の上位バイトに一意な書き手番号を埋める。下位は送金後の残高。
@@ -65,10 +65,10 @@ function checkHistory(history: History[], wal: Map<number, Version[]>) {
     }
   }
   const mismatches: string[] = [];
+  /** 取引ごとに、読んだ各キーの版の番号 (版がなければ -1)。 */
+  const seen = new Map<number, Map<number, number>>();
   for (const h of history) {
-    for (const prior of history) {
-      if (prior.finish < h.start && prior.commitTs > h.readTs) throw Error("postCommitVisible");
-    }
+    seen.set(h.id, new Map());
     for (const [key, value] of h.reads) {
       const versions = wal.get(key) ?? [];
       // 普通の値なら読んだ版を値から一意に特定可能。空読みにも墓標と次の挿入への辺を張る。
@@ -78,6 +78,7 @@ function checkHistory(history: History[], wal: Map<number, Version[]>) {
           ? versions.findLastIndex((v) => v.ts <= h.readTs && v.value === null)
           : versions.findIndex((v) => v.value === value);
       if (value !== null && observedIndex < 0) throw Error("unknown writer");
+      seen.get(h.id)!.set(key, observedIndex);
       const prev = versions[observedIndex],
         next = versions[observedIndex + 1];
       if (prev) edge(prev.writer, h.id, "wr");
@@ -87,6 +88,21 @@ function checkHistory(history: History[], wal: Map<number, Version[]>) {
   }
   assertAcyclic(graph);
   expect(mismatches, "snapshot replay").toEqual([]);
+  // Q2 の strictExternalOrder。どこにも時刻を配らないので readTs どうしは実時間の順に並ばないが、開始前に終わった
+  // 取引の書込と、開始前に読まれた版は、どの Region から読み始めても必ず見える。同じキーに触れた取引の確定は実時間の順になる。
+  for (const h of history)
+    for (const prior of history) {
+      if (prior.finish >= h.start) continue;
+      const before = (key: number) => {
+        const written = wal.get(key)?.findIndex((v) => v.writer === prior.id) ?? -1;
+        return Math.max(written, seen.get(prior.id)!.get(key) ?? -1);
+      };
+      for (const [key, index] of seen.get(h.id)!)
+        if (index < before(key)) throw Error(`strictExternalOrder: txn ${h.id} missed txn ${prior.id} on key ${key}`);
+      const touched = [...prior.reads.keys(), ...prior.writes.keys()];
+      if (h.writes.size && touched.some((k) => h.reads.has(k) || h.writes.has(k)) && h.commitTs <= prior.commitTs)
+        throw Error(`strictExternalOrder: txn ${h.id} committed before txn ${prior.id}`);
+    }
   return graph;
 }
 
@@ -104,6 +120,16 @@ it("オラクルは実際に write skew の循環と片側だけの適用を区�
   expect(() => checkHistory(pair, wal)).toThrow(/dependency cycle/);
   wal.delete(1);
   expect(() => checkHistory(pair, wal)).toThrow(/atomicOutcome/);
+});
+
+it("オラクルは OK 済みの書込を読み落とした取引を、直列化可能でも見分ける", () => {
+  const writer = { id: 1, start: 1, finish: 2, readTs: 0n, commitTs: 9n, reads: new Map(), writes: new Map([[0, 1]]) };
+  const wal = new Map([[0, [{ writer: 1, ts: 9n, value: 1 }]]]);
+  const reader = (start: number) => ({
+    id: 2, start, finish: 9, readTs: 5n, commitTs: 5n, reads: new Map([[0, null]]), writes: new Map(),
+  });
+  checkHistory([writer, reader(1)], wal);
+  expect(() => checkHistory([writer, reader(3)], wal)).toThrow(/strictExternalOrder/);
 });
 
 // d/ (表 1 の slot16 空間) を 2 分割し、同じ索引の途中でも g/ と u/ をそれぞれ 2 分割する。
@@ -125,10 +151,15 @@ interface Mode {
   gc?: boolean;
   /** d/・g/・u/ のどこでも切る Split を並行させる。 */
   split?: boolean;
+  faults?: Faults;
 }
+
+/** 保守の保持期間 (ms)。最も遅れた Region が発行した readTs を、最も進んだ Region の GC が追い越さない長さにする。 */
+const RETENTION_MS = 320;
 
 async function scenario(seed: number, mode: Mode = {}) {
   const c = new SimCluster({
+    faults: mode.faults,
     seed,
     regions: 2,
     indexCuts: [key(10), key(14)],
@@ -146,16 +177,20 @@ async function scenario(seed: number, mode: Mode = {}) {
   const rng = new SeededRng(seed + 1000);
   const history: History[] = [];
   const stats = { dropped: 0, tombstones: 0, tooOld: 0, splits: 0 };
-  // 開いている取引の時刻。GC はこれと保持期間の両方を守る。begin の応答待ちの取引は保持期間だけが守る。
-  const pins = new Map<number, HlcBytes>();
+  // 開いている取引の時刻。GC はこれと保持期間の両方を守る。まだどの Region にも触れていない取引は保持期間だけが守る。
+  const open = new Map<number, TxnHandle>();
+  const pins = () => [...open.values()].map((tx) => tx.readTs).filter((ts) => ts !== hlcZero);
+  // セッションごとに別の Worker から送る。時刻も経路の写しも互いに知らされない。時々は写しの空の Worker から始める。
+  const workers = Array.from({ length: 4 }, () => c.newWorker());
   let order = 0,
     done = false;
   const owner = (i: number) =>
     c.region(c.meta.routes().find((r) => compareBytes(r.span.startKey, key(i)) <= 0 && compareBytes(key(i), r.span.endKey) < 0)!.regionId);
   async function run(id: number, kind: number) {
     const start = ++order;
-    const tx = await c.newClient().begin({ readOnly: kind === 3 });
-    pins.set(id, tx.readTs);
+    const client = rng.bool(0.3) ? c.newWorker() : workers[id % workers.length]!;
+    const tx = await client.begin({ readOnly: kind === 3 });
+    open.set(id, tx);
     const reads = new Map<number, Cell>(),
       writes = new Map<number, Cell>();
     const read = async (i: number) => {
@@ -198,6 +233,24 @@ async function scenario(seed: number, mode: Mode = {}) {
           if (kind === 4) put((hi + 1) % 16, [...reads.values()].filter((v) => v !== null).length);
           break;
         }
+        // 点を 1 つずつ、並行に、または束ねて読み進める取引。途中で readTs を引き上げても、既に返した値は変わらず、
+        // 並行して読んだ値は全て同じ時刻のものでなければならない。
+        case 5: {
+          const order = Array.from({ length: 5 }, (_, n) => (i + n * (1 + (j % 5))) % 16);
+          const how = rng.int(0, 3);
+          if (how === 0)
+            for (const n of order) {
+              await read(n);
+              await sleep(c.rt, rng.int(0, 4));
+            }
+          else if (how === 1) await Promise.all(order.map(read));
+          else (await tx.batchGet(order.map(key))).forEach((v, n) => reads.set(order[n]!, cell(v)));
+          const first = [...reads];
+          for (const n of order) await read(n);
+          if ([...reads].some(([n, v]) => first.find(([m]) => m === n)![1] !== v)) throw Error("unrepeatable read " + id);
+          if (rng.bool(0.3)) put((i + 1) % 16, 7);
+          break;
+        }
       }
       if (writes.size) tx.stageWrites([...writes].map(([k, v]) => encode(k, v)));
       const { commitTs } = await tx.commit();
@@ -224,7 +277,7 @@ async function scenario(seed: number, mode: Mode = {}) {
       if (e instanceof SnapshotTooOldError) stats.tooOld++;
       else if (!(e instanceof ConflictError)) throw e;
     } finally {
-      pins.delete(id);
+      open.delete(id);
     }
   }
 
@@ -233,7 +286,7 @@ async function scenario(seed: number, mode: Mode = {}) {
     while (!done) {
       await sleep(c.rt, gcRng.int(2, 9));
       for (const { regionId } of c.meta.routes()) {
-        const done = await c.maintain(regionId, { sst: gcRng.bool(0.3), retentionMs: 25, pins: pins.values() });
+        const done = await c.maintain(regionId, { sst: gcRng.bool(0.3), retentionMs: RETENTION_MS, pins: pins() });
         stats.dropped += done.dropped;
         stats.tombstones += done.tombstones;
       }
@@ -252,8 +305,8 @@ async function scenario(seed: number, mode: Mode = {}) {
   }
 
   async function workload() {
-    for (let round = 0; round < 12; round++) {
-      const tasks = Array.from({ length: 4 }, (_, i) => run(4 * round + i + 1, (i + round) % 5));
+    for (let round = 0; round < (mode.gc ? 20 : 12); round++) {
+      const tasks = Array.from({ length: 4 }, (_, i) => run(4 * round + i + 1, (i + round) % 6));
       if (round % 3 === 0)
         tasks.push(
           (async () => {
@@ -336,3 +389,24 @@ it.each(seeds)("さらに d/・g/・u/ を切る連続 Split を並行させて�
   expect(result.stats.splits).toBeGreaterThanOrEqual(2);
   if (seed === 1) expect(await scenario(seed, mode)).toEqual(result);
 });
+
+// 軸 A の手順を 1 つずつ外すと、同じ検査器が違反を出すこと。窓の上端の論理部と最新版だけの判定 (windowIgnoresLogical、
+// windowLatestOnly) は、ずれが窓の幅に近い時にしか現れないので、q1-q2-replays.test.ts の再生だけで確かめる。
+it.each([
+  ["skipUncertaintyRefresh", /strictExternalOrder/],
+  ["hlcAheadOfWall", /strictExternalOrder/],
+  ["refreshIgnoresIntent", /dependency cycle|snapshot replay|unrepeatable read|strictExternalOrder/],
+  ["refreshNoClock", /dependency cycle|snapshot replay|unrepeatable read/],
+] as const)("陰性対照: %s では履歴の検査が失敗する", async (fault, expected) => {
+  for (let seed = 1; seed <= 60; seed++)
+    for (const mode of [{}, { gc: true }, { gc: true, split: true }]) {
+      const error = await scenario(seed, { ...mode, faults: { [fault]: true } }).then(
+        () => undefined,
+        (e: Error) => e,
+      );
+      if (!error) continue;
+      expect(error.message).toMatch(expected);
+      return;
+    }
+  throw Error("not caught");
+}, 60_000);

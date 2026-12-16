@@ -2,7 +2,7 @@ import { compareBytes, nextKeyAfter } from "../codec/key";
 import { decodeRow, encodeRow } from "../codec/row";
 import type { KeySpan, SyncKvCursor, SyncMvccReadable, WriteOp } from "../contracts/phase1";
 import { ResourceLimitError, SnapshotTooOldError } from "../errors";
-import { compareHlc, hlcZero, type HlcBytes } from "../hlc";
+import { compareHlc, hlcMax, hlcZero, type HlcBytes } from "../hlc";
 import { MAX_SQLITE_VALUE_BYTES, type SqlBinding, type SqliteKvBackend, type SqlRow } from "./backend";
 
 export interface StorageFaults {
@@ -11,6 +11,12 @@ export interface StorageFaults {
   ignoreTombstone?: boolean;
   /** Q3: .sst に旧版を含めず、最新版だけを子へ渡す。 */
   noHistorySst?: boolean;
+  /** Q1: lowWater より新しい墓標も回収する。 */
+  gcTombstoneEarly?: boolean;
+  /** Q1: 更新と削除のたびに born_ts を上書きする。 */
+  wrongBornTs?: boolean;
+  /** Q2: 最新版だけで不確実性窓を判定する。 */
+  windowLatestOnly?: boolean;
 }
 export interface StorageOptions {
   genMaxBatches?: number;
@@ -23,13 +29,17 @@ export interface WalEntry {
   /** このバッチを確定した取引。Split の子は再送への応答を再生時にここから引き継ぐ。 */
   txId?: string;
 }
-export interface LatestRow {
+export interface RowVersion {
   key: Uint8Array;
   commitTs: HlcBytes;
   /** null は墓標。子が直近の削除を changedSince で検出できるよう落とさない。 */
   value: Uint8Array | null;
 }
-export interface UndoRow extends LatestRow {
+export interface LatestRow extends RowVersion {
+  /** 回収されずに残る履歴の中でキーが最初に現れた時刻 (Q1)。 */
+  bornTs: HlcBytes;
+}
+export interface UndoRow extends RowVersion {
   untilTs: HlcBytes;
 }
 /** seq までを適用し終えた一時点の全状態。latest と undo はキー順 (undo は同一キー内で版の時刻順)。 */
@@ -91,8 +101,10 @@ export class MvccStore implements SyncMvccReadable {
       this.reload();
       if (this.meta("lifecycle") === "retired") return;
       db.exec(
-        "CREATE TABLE IF NOT EXISTS latest(key BLOB PRIMARY KEY, commit_ts BLOB NOT NULL, deleted INTEGER NOT NULL, value BLOB)",
+        "CREATE TABLE IF NOT EXISTS latest(key BLOB PRIMARY KEY, commit_ts BLOB NOT NULL, born_ts BLOB NOT NULL, deleted INTEGER NOT NULL, value BLOB)",
       );
+      // 生きた行は索引に載らないので、通常の書込を増やさずに、回収の対象だけを時刻順に引ける。
+      db.exec("CREATE INDEX IF NOT EXISTS tombstones ON latest(commit_ts) WHERE deleted=1");
       if (this.meta("seq") === undefined) {
         for (const k of ["seq", "flushed_seq", "dropped_gen", "hlc_ceiling_ms"]) this.setMeta(k, 0);
         this.setMeta("lifecycle", "active");
@@ -173,7 +185,7 @@ export class MvccStore implements SyncMvccReadable {
     const batch = lastWrites(ops);
     const encoded = encodeBatch(batch);
     for (const op of batch) {
-      const prev = this.db.exec("SELECT commit_ts FROM latest WHERE key=?", op.key)[0];
+      const prev = this.db.exec("SELECT commit_ts,born_ts FROM latest WHERE key=?", op.key)[0];
       if (prev) {
         if (compareHlc(prev.commit_ts as HlcBytes, commitTs) >= 0) throw Error("non-monotone commit on key");
         this.db.exec(
@@ -182,18 +194,25 @@ export class MvccStore implements SyncMvccReadable {
           op.key,
         );
       }
-      this.db.exec(
-        "INSERT OR REPLACE INTO latest VALUES(?,?,?,?)",
-        op.key,
-        commitTs,
-        op.kind === "delete" ? 1 : 0,
-        op.kind === "put" ? op.value : null,
-      );
+      // 墓標を含む先の行があれば born_ts を引き継ぐ。行が無いか墓標を回収済みなら、この確定で生まれる。
+      const bornTs = prev && !this.faults.wrongBornTs ? (prev.born_ts as HlcBytes) : commitTs;
+      this.putLatest({ key: op.key, commitTs, bornTs, value: op.kind === "put" ? op.value : null });
     }
     this.db.exec(`INSERT INTO wal_${g} VALUES(?,?,?,?)`, seq, commitTs, encoded, txId ?? null);
     this.setMeta("seq", seq);
     if (seq - this.number("gen_start") + 1 >= this.genMax) this.createGeneration(g + 1);
     return seq;
+  }
+
+  private putLatest(r: LatestRow) {
+    this.db.exec(
+      "INSERT OR REPLACE INTO latest VALUES(?,?,?,?,?)",
+      r.key,
+      r.commitTs,
+      r.bornTs,
+      r.value === null ? 1 : 0,
+      r.value,
+    );
   }
 
   assertReadable(ts: HlcBytes) {
@@ -202,19 +221,22 @@ export class MvccStore implements SyncMvccReadable {
 
   // 同じキーの上書き順は c 順なので、新しい世代から降りて最初の候補が勝つ。
   // 墓標も latest に残すため、過去に存在したキーは必ず latest から辿れる。
+  // ts < born_ts なら undo を見ずに不在と答える。墓標の回収と再挿入を挟んで残った旧版も、これで除かれる。
+  // 複数 Region の読取では、窓の上端が born_ts より前でなければ不在と決められない (Q2 の条件 2)。窓の中の版は
+  // uncertaintyConflict が先に見つけるので、ここへは窓を調べ終えた時刻だけが来る。
   private visible(row: SqlRow, ts: HlcBytes): Uint8Array | null {
     const skip = this.faults.ignoreTombstone;
     if (compareHlc(row.commit_ts as HlcBytes, ts) <= 0 && !(skip && row.deleted))
       return row.value as Uint8Array | null;
+    if (compareHlc(ts, row.born_ts as HlcBytes) < 0) return null;
     const first = this.oldest;
     for (let g = this.active; g >= first; g--) {
       const old = this.db.exec(
-        `SELECT value,until_ts FROM undo_${g} WHERE key=? AND commit_ts<=? ${skip ? "AND deleted=0" : ""} ORDER BY commit_ts DESC LIMIT 1`,
+        `SELECT value FROM undo_${g} WHERE key=? AND commit_ts<=? ${skip ? "AND deleted=0" : ""} ORDER BY commit_ts DESC LIMIT 1`,
         row.key!,
         ts,
       )[0];
-      // 回収済みの墓標を挟んで再挿入されたキーでは、ts の前に終わった版だけが残り得る。
-      if (old) return skip || compareHlc(old.until_ts as HlcBytes, ts) > 0 ? (old.value as Uint8Array | null) : null;
+      if (old) return old.value as Uint8Array | null;
     }
     return null;
   }
@@ -271,6 +293,33 @@ export class MvccStore implements SyncMvccReadable {
     ).length;
   }
 
+  /**
+   * span の中で (readTs, maxReadTs] に確定した版のうち、最も新しいものの時刻。墓標も版に数える。なければ null。
+   * 最新版が窓より後でも、その下の旧版が窓の中にあり得るので undo も調べる (Q2 の条件 2)。undo を引くのは、
+   * 最新版が窓より後で、かつ窓の上端までに生まれていたキーだけ。
+   */
+  uncertaintyConflict(span: KeySpan, readTs: HlcBytes, maxReadTs: HlcBytes): HlcBytes | null {
+    this.assertReadable(readTs);
+    const { startKey, endKey } = span;
+    const newest = (sql: string, ...bindings: SqlBinding[]) => this.db.exec(sql, ...bindings)[0]?.t as HlcBytes | null;
+    let found = newest(
+      "SELECT max(commit_ts) AS t FROM latest WHERE key>=? AND key<? AND commit_ts>? AND commit_ts<=?",
+      startKey, endKey, readTs, maxReadTs,
+    );
+    if (this.faults.windowLatestOnly) return found;
+    const buried = "SELECT 1 FROM latest WHERE key>=? AND key<? AND commit_ts>? AND born_ts<=? LIMIT 1";
+    if (!this.db.exec(buried, startKey, endKey, maxReadTs, maxReadTs).length) return found;
+    for (let g = this.active, first = this.oldest; g >= first; g--) {
+      const old = newest(
+        `SELECT max(u.commit_ts) AS t FROM latest l JOIN undo_${g} u ON u.key=l.key
+         WHERE l.key>=? AND l.key<? AND l.commit_ts>? AND l.born_ts<=? AND u.commit_ts>? AND u.commit_ts<=?`,
+        startKey, endKey, maxReadTs, maxReadTs, readTs, maxReadTs,
+      );
+      if (old && (!found || compareHlc(old, found) > 0)) found = old;
+    }
+    return found;
+  }
+
   readUnflushedWal(afterSeq: number, limit: number): WalEntry[] {
     const entries: WalEntry[] = [];
     let high = this.meta("high_c") as HlcBytes | undefined;
@@ -311,6 +360,8 @@ export class MvccStore implements SyncMvccReadable {
     });
   }
 
+  // 読取時刻は他の Region の時計で決まることもある。retentionTs は、最も遅れた Region が今から発行する時刻と、
+  // 続いている取引の readTs のどちらよりも前に置く。近すぎると、始まったばかりの読取が SnapshotTooOldError になる。
   gcOldestGeneration(retentionTs: HlcBytes, minActiveReadPin: HlcBytes | null): boolean {
     return this.transact(() => {
       const g = this.oldest;
@@ -332,7 +383,7 @@ export class MvccStore implements SyncMvccReadable {
   // .sst の元になる一時点の全状態。lowWater 以上の時刻から見える旧版だけを残す。
   exportSnapshot(): StoreSnapshot {
     const lowWater = this.lowWater;
-    const row = (r: SqlRow): LatestRow => ({
+    const row = (r: SqlRow): RowVersion => ({
       key: r.key as Uint8Array,
       commitTs: r.commit_ts as HlcBytes,
       value: r.value as Uint8Array | null,
@@ -344,7 +395,10 @@ export class MvccStore implements SyncMvccReadable {
           undo.push({ ...row(r), untilTs: r.until_ts as HlcBytes });
       undo.sort((a, b) => compareBytes(a.key, b.key) || compareHlc(a.commitTs, b.commitTs));
     }
-    return { seq: this.seq, lowWater, latest: this.db.exec("SELECT * FROM latest ORDER BY key").map(row), undo };
+    const latest = this.db
+      .exec("SELECT * FROM latest ORDER BY key")
+      .map((r) => ({ ...row(r), bornTs: r.born_ts as HlcBytes }));
+    return { seq: this.seq, lowWater, latest, undo };
   }
 
   // 子の初期状態。版の時刻と墓標を親のまま残し、以後の WAL だけを子の seq 列として R2 へ流す。
@@ -357,8 +411,7 @@ export class MvccStore implements SyncMvccReadable {
       }
       if (this.seq !== 0) throw Error("hydration target is not empty");
       for (const r of snapshot.latest)
-        if (inSpan(clipSpan, r.key))
-          this.db.exec("INSERT INTO latest VALUES(?,?,?,?)", r.key, r.commitTs, r.value === null ? 1 : 0, r.value);
+        if (inSpan(clipSpan, r.key)) this.putLatest(r);
       const g = this.active;
       for (const r of snapshot.undo)
         if (inSpan(clipSpan, r.key))
@@ -393,23 +446,37 @@ export class MvccStore implements SyncMvccReadable {
     });
   }
 
-  // 長命な Region の墓標を回収する。lowWater 以上の読取と検証から見て「行がない」と同じになったものだけが対象。
-  // sstSeq より後に書かれた墓標は残す。その適用はまだ .sst に反映されていない。
-  gcObsoleteTombstones(sstSeq: number, lowWater: HlcBytes): number {
+  private unflushed(columns: string): SqlRow[] {
+    const rows: SqlRow[] = [];
+    for (let g = this.oldest, end = this.active; g <= end; g++)
+      rows.push(...this.db.exec(`SELECT ${columns} FROM wal_${g} WHERE seq>? ORDER BY seq`, this.flushedSeq));
+    return rows;
+  }
+  /** WAL がまだ R2 に届いていない取引。結果を捨てると、どこにも記録が残らない。 */
+  unflushedTxIds(): Set<string> {
+    return new Set(this.unflushed("tx_id").map((r) => r.tx_id as string));
+  }
+
+  /**
+   * 長命な Region の墓標を 1 回につき最大 limit 件まで回収する。対象は lowWater 以前の削除だけ。それより前の時刻の
+   * 読取は墓標を起点に旧版を探し、検証と Q4 の backfill は墓標を見て削除を知るので、この条件は省けない (Q1)。
+   * lowWater は別キーの上書きでも進むので、隠していた旧版が後の世代の undo に残ることはある。再挿入後の born_ts が
+   * それを除く。WAL が R2 に届いていない削除も残す。
+   */
+  gcTombstones(limit = 1024): number {
     return this.transact(() => {
-      const limit = compareHlc(lowWater, this.lowWater) < 0 ? lowWater : this.lowWater;
-      const recent = new Set<string>();
-      let next = sstSeq + 1;
-      for (let g = this.oldest, end = this.active; g <= end; g++)
-        for (const row of this.db.exec(`SELECT seq,batch FROM wal_${g} WHERE seq>? ORDER BY seq`, sstSeq)) {
-          if (row.seq !== next++) return 0;
-          for (const op of decodeBatch(row.batch as Uint8Array)) recent.add(op.key.join(","));
-        }
-      // 世代と共に落ちた WAL があれば、.sst 以後の墓標を区別できない。
-      if (next !== this.seq + 1) return 0;
+      const pending = new Set<string>();
+      for (const { batch } of this.unflushed("batch"))
+        for (const op of decodeBatch(batch as Uint8Array)) if (op.kind === "delete") pending.add(op.key.join(","));
+      const dead = this.db.exec(
+        "SELECT key FROM latest WHERE deleted=1 AND commit_ts<=? ORDER BY commit_ts LIMIT ?",
+        this.faults.gcTombstoneEarly ? hlcMax : this.lowWater,
+        limit + pending.size,
+      );
       let removed = 0;
-      for (const { key } of this.db.exec("SELECT key FROM latest WHERE deleted=1 AND commit_ts<=?", limit)) {
-        if (recent.has((key as Uint8Array).join(","))) continue;
+      for (const { key } of dead) {
+        if (removed === limit) break;
+        if (pending.has((key as Uint8Array).join(","))) continue;
         this.db.exec("DELETE FROM latest WHERE key=?", key!);
         removed++;
       }

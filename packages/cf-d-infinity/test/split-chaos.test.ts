@@ -16,7 +16,7 @@ import { compareBytes, encodeDataSlotPrefix, KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_
 import { ConflictError, SnapshotTooOldError, StaleSchemaError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
-import type { HlcBytes } from "../src/hlc";
+import { compareHlc, hlcZero, type HlcBytes } from "../src/hlc";
 import { sleep } from "../src/runtime";
 import type { SplitServices } from "../src/split/split-coordinator";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
@@ -32,6 +32,8 @@ const TOTAL = BigInt(ACCOUNTS) * INITIAL;
 const SESSIONS = 6;
 const COUNTERS = 24;
 const WATCH = "SELECT SUM(balance), COUNT(*) FROM accounts";
+/** 保守の保持期間 (ms)。最も遅れた Region が発行した readTs を、最も進んだ Region の GC が追い越さない長さにする。 */
+const RETENTION_MS = 400;
 
 const int = (v: SqlValue | undefined): bigint => {
   if (!v || v.tag !== "int") throw new Error("expected integer, got " + String(v));
@@ -71,25 +73,27 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number }
   const tokens = new Set<string>();
   const hits = new Map<bigint, bigint>(Array.from({ length: COUNTERS }, (_, i) => [BigInt(i + 1), 0n]));
 
-  // 開いている取引の時刻を GC から守る。begin の応答を待つ間の取引は保持期間が守る。
-  const pins = new Set<HlcBytes>();
+  // 開いている取引の時刻を GC から守る。どの Region にも触れていない取引は保持期間が守る。
+  const open = new Set<{ readonly readTs: HlcBytes }>();
+  const pins = () => [...open].map((tx) => tx.readTs).filter((ts) => compareHlc(ts, hlcZero) > 0);
+  // セッションごとに別の Worker から送る。カタログ・経路・時刻のどれも、他のセッションからは知らされない。
   const newEngine = () => {
-    const inner = c.newClient();
+    const inner = c.newWorker();
     const client = Object.create(inner) as DistributedTxnClient;
     client.begin = async (...args) => {
       const tx = await inner.begin(...args);
-      pins.add(tx.readTs);
+      open.add(tx);
       for (const end of ["commit", "rollback"] as const) {
         const original = tx[end].bind(tx) as () => Promise<never>;
-        tx[end] = () => original().finally(() => pins.delete(tx.readTs));
+        tx[end] = () => original().finally(() => open.delete(tx));
       }
       return tx;
     };
     // DDL が内部で開く取引の時刻は見えないので、それより前の時刻を代わりに固定する。
     client.executeDdl = async (op) => {
-      const { readTs } = await inner.begin({ readOnly: true });
-      pins.add(readTs);
-      return inner.executeDdl(op).finally(() => pins.delete(readTs));
+      const pin = { readTs: c.region(c.meta.routes()[0]!.regionId).current() };
+      open.add(pin);
+      return inner.executeDdl(op).finally(() => open.delete(pin));
     };
     return new SqlEngine(client);
   };
@@ -267,7 +271,7 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number }
     guard("maintenance", async () => {
       while (busy()) {
         for (const { regionId } of c.meta.routes()) {
-          const done = await c.maintain(regionId, { sst: rng.bool(0.3), retentionMs: 150, pins });
+          const done = await c.maintain(regionId, { sst: rng.bool(0.3), retentionMs: RETENTION_MS, pins: pins() });
           stats.dropped += done.dropped;
           stats.tombstones += done.tombstones;
         }
@@ -435,6 +439,7 @@ describe("連続 Split 中の 6 並列送金・残高監視・監査・GC・DDL�
   ] as const)("陰性対照: %s では残高・台帳・監視のいずれかが食い違う", async (fault, expected) => {
     let caught = 0;
     for (const seed of [1, 2, 3]) {
+      if (caught) break;
       const { violations } = await chaos(seed, { faults: { [fault]: true } });
       if (violations.some((v) => expected.test(v))) caught++;
     }

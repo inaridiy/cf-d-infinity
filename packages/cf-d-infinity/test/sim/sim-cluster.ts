@@ -18,15 +18,21 @@ import {
 } from "../../src/region/region-kernel";
 import { sleep } from "../../src/runtime";
 import { SplitCoordinator, type SplitOptions, type SplitServices } from "../../src/split/split-coordinator";
-import { DistributedTxnClient } from "../../src/txn/txn-client";
-import { deliver, ResponseLost, TxDO, type TxFaults, type TxRpc } from "../../src/txn/txdo";
+import { DistributedTxnClient, type TxnFaults } from "../../src/txn/txn-client";
+import { deliver, ResponseLost, TxDO, txStripeIndex, type TxFaults, type TxRpc } from "../../src/txn/txdo";
+import { WorkerCache } from "../../src/txn/worker-cache";
 import { R2Memory } from "./r2-memory";
 import { SqliteBackend } from "./sqlite-backend";
 import type { StorageProbe } from "./storage-probe";
 import { SIM_TABLE_ID, spansFromCuts, tableSlotCuts } from "./region-cuts";
 import { SeededRng, VirtualRuntime, type VirtualClock } from "./virtual-runtime";
 
-export type Faults = RegionFaults & TxFaults & MetaFaults;
+export type Faults = RegionFaults & TxFaults & MetaFaults & TxnFaults;
+/** 番号ごとに独立した TxDO を、txId で振り分けて 1 つに見せる。 */
+export type TxRouter = Pick<
+  TxDO,
+  "register" | "decideCommit" | "decideAbort" | "inquireOrAbortExpired" | "recordParticipantAck" | "forget" | "driveFinalize" | "close"
+>;
 interface Options<P extends CoprocessorPlanBase> {
   seed?: number;
   regions?: 1 | 2 | 4 | 8;
@@ -40,7 +46,9 @@ interface Options<P extends CoprocessorPlanBase> {
   indexCuts?: readonly Uint8Array[];
   intentTtlMs?: number;
   skewMs?: readonly number[];
-  metaSkewMs?: number;
+  /** TxDO の数。既定 16 (試験の起動を軽くするため。本番の既定は DEFAULT_TX_STRIPES)。 */
+  txStripes?: number;
+  maxClockOffsetMs?: number;
   /** Split で生まれる子の時計のずれ (子ごとに順に使い、尽きたら先頭へ戻る)。 */
   childSkewMs?: readonly number[];
   faults?: Faults;
@@ -86,8 +94,6 @@ interface Node {
 }
 
 const META_METHODS: readonly (keyof MetaKernel)[] = [
-  "begin",
-  "witnessCommit",
   "routes",
   "getCatalog",
   "planDdl",
@@ -109,9 +115,10 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   readonly rt: VirtualRuntime;
   readonly trace: string[] = [];
   private readonly nodes = new Map<string, Node>();
-  private readonly txDb = new SqliteBackend();
+  // DO と同じく、最初に触れたときに作る。
+  private readonly txStripes = new Map<number, { db: SqliteBackend; tx: TxDO }>();
   private readonly metaDb = new SqliteBackend();
-  private readonly metaClock: VirtualClock;
+  private readonly worker: WorkerCache;
   readonly r2: R2Memory;
   private children = 0;
   private running = 0;
@@ -122,7 +129,6 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   maxInFlightRegionRpcs = 0;
   readonly regionRpcCounts = new Map<string, number>();
   readonly client: DistributedTxnClient;
-  tx: TxDO;
   meta: MetaKernel;
 
   constructor(private readonly opts: Options<P> = {}) {
@@ -136,11 +142,10 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       const db = new SqliteBackend();
       this.nodes.set(descriptor.regionId, { descriptor, db, clock, kernel: this.kernel(db, descriptor, clock) });
     }
-    this.metaClock = this.rt.makeClock(opts.metaSkewMs ?? 0);
     this.meta = new MetaKernel(
       this.metaDb,
       [...this.nodes.values()].map((n) => n.descriptor),
-      { clock: this.metaClock, faults: opts.faults },
+      { faults: opts.faults },
     );
     this.r2 = new R2Memory({
       rng: new SeededRng((opts.seed ?? 1) ^ 0x5232),
@@ -148,7 +153,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       delay: () => this.delay(),
       onEvent: (e) => this.trace.push(this.rt.now() + " " + e),
     });
-    this.tx = this.coordinator(this.txDb);
+    this.worker = new WorkerCache(this.metaRpc, this.rt);
     this.client = this.newClient();
   }
   private async delay(extra = 0) {
@@ -218,35 +223,45 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     return rows.map((r) => r.key as Uint8Array);
   }
   /**
-   * RegionDO のアラームが行う保守の 1 回分: WAL を R2 へ流し、必要なら .sst を置き、読まれなくなった世代と墓標を落とす。
+   * RegionDO のアラームが行う保守の 1 回分: WAL を R2 へ流し、必要なら .sst を置き、読まれなくなった世代・墓標・
+   * 確定結果を落とす。
    * 開いている取引の時刻 (pins) と保持期間の両方を守る。途中で退役した Region では何もせず終わる。
    */
   async maintain(id: string, opts: { sst: boolean; retentionMs: number; pins: Iterable<HlcBytes> }) {
-    const done = { dropped: 0, tombstones: 0 };
+    const done = { dropped: 0, tombstones: 0, ended: 0 };
     try {
       await flushRegionWalToR2(this.rpc, this.r2, id);
-      const sst = opts.sst ? await buildRegionSst(this.rpc, this.r2, id) : undefined;
+      if (opts.sst) await buildRegionSst(this.rpc, this.r2, id);
       const region = this.region(id);
       if (region.lifecycle === "retired") return done;
       // GC は DO の中の 1 回の同期実行なので RPC を挟まない。
       const pin = [...opts.pins].sort(compareHlc)[0] ?? null;
       const retention = encodeHlc(decodeHlc(region.issue()).physicalMs - opts.retentionMs, 0);
       while (region.store.gcOldestGeneration(retention, pin)) done.dropped++;
-      if (sst) done.tombstones = region.store.gcObsoleteTombstones(sst.seq, region.store.lowWater);
+      done.tombstones = region.store.gcTombstones();
+      done.ended = region.gcEndedTxns();
     } catch (e) {
       if (!(e instanceof NotOwnerError)) throw e;
     }
     return done;
   }
-  newClient() {
+  /** c.client と同じ Worker の新しいセッション。カタログ・経路・rowid の写しと、見た時刻を共有する。 */
+  newClient(cache = this.worker) {
     return new DistributedTxnClient({
       runtime: this.rt,
       rpc: this.rpc,
       maxBatchRows: this.opts.maxBatchRows,
       intentTtlMs: this.opts.intentTtlMs,
+      maxClockOffsetMs: this.opts.maxClockOffsetMs,
       tx: this.txRpc,
       meta: this.metaRpc,
+      cache,
+      faults: this.opts.faults,
     });
+  }
+  /** 写しが空の別の Worker のセッション。他の Worker の確定や DDL を、時刻でも写しでも知らされない。 */
+  newWorker() {
+    return this.newClient(new WorkerCache(this.metaRpc, this.rt));
   }
   region(id: string) {
     return this.nodes.get(id)!.kernel;
@@ -259,14 +274,43 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   }
   restartMeta() {
     this.trace.push("restart meta");
-    this.meta = new MetaKernel(this.metaDb.crashRestart(), undefined, { clock: this.metaClock, faults: this.opts.faults });
+    this.meta = new MetaKernel(this.metaDb.crashRestart(), undefined, { faults: this.opts.faults });
   }
-  async restartTx() {
-    this.trace.push("restart tx");
-    this.tx.close();
-    this.tx = this.coordinator(this.txDb.crashRestart());
-    await this.tx.recoverOnRestart(this.rpc, this.metaRpc);
+  txStripeOf(txId: string) {
+    return txStripeIndex(txId, this.opts.txStripes ?? 16);
   }
+  txStripe(index: number) {
+    let stripe = this.txStripes.get(index);
+    if (!stripe) {
+      const db = new SqliteBackend();
+      this.txStripes.set(index, (stripe = { db, tx: this.coordinator(db) }));
+    }
+    return stripe.tx;
+  }
+  /** 1 つの TxDO を再起動する。番号を省けば、これまでに使われた全ての TxDO を順に再起動する。 */
+  async restartTx(index?: number) {
+    for (const i of index === undefined ? [...this.txStripes.keys()].sort((a, b) => a - b) : [index]) {
+      this.trace.push("restart tx " + i);
+      this.txStripe(i).close();
+      const db = this.txStripes.get(i)!.db.crashRestart();
+      const tx = this.coordinator(db);
+      this.txStripes.set(i, { db, tx });
+      await tx.recoverOnRestart(this.rpc, this.metaRpc);
+    }
+  }
+  private readonly txFor = (txId: string) => this.txStripe(this.txStripeOf(txId));
+  readonly tx: TxRouter = {
+    register: (id, ...args) => this.txFor(id).register(id, ...args),
+    decideCommit: (id, ts) => this.txFor(id).decideCommit(id, ts),
+    decideAbort: (id) => this.txFor(id).decideAbort(id),
+    inquireOrAbortExpired: (id, now) => this.txFor(id).inquireOrAbortExpired(id, now),
+    recordParticipantAck: (id, region) => this.txFor(id).recordParticipantAck(id, region),
+    forget: (id) => this.txFor(id).forget(id),
+    driveFinalize: (id, ...args) => this.txFor(id).driveFinalize(id, ...args),
+    close: () => {
+      for (const { tx } of this.txStripes.values()) tx.close();
+    },
+  };
 
   // 全宛先で遅延の後にカーネルを引き直す。応答の喪失は論理 RPC ごとに最大 1 回。
   private dispatch<T>(id: string, method: string, send: () => T | Promise<T>, txId = ""): Promise<T> {
@@ -280,7 +324,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       const response = result instanceof Promise ? await result : result;
       const restartRate = id === "tx" ? opts.txRestartRate : id === "meta" ? (opts.metaRestartRate ?? opts.restartRate) : opts.restartRate;
       if (this.network.bool(restartRate ?? 0)) {
-        if (id === "tx") await this.restartTx();
+        if (id === "tx") await this.restartTx(this.txStripeOf(txId));
         else if (id === "meta") this.restartMeta();
         else this.restartRegion(id);
       }
@@ -367,7 +411,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     this.closed = true;
     this.tx.close();
     for (const node of this.nodes.values()) node.db.close();
-    this.txDb.close();
+    for (const { db } of this.txStripes.values()) db.close();
     this.metaDb.close();
   }
 }

@@ -7,7 +7,7 @@
 import type { KeySpan } from "../contracts/phase1";
 import type { HlcBytes } from "../hlc";
 import type { RegionRpc, RegionSnapshot } from "../region/region-kernel";
-import type { LatestRow, UndoRow, WalEntry } from "../storage/mvcc-store";
+import type { LatestRow, RowVersion, UndoRow, WalEntry } from "../storage/mvcc-store";
 import { deliver } from "../txn/txdo";
 import type { R2BucketBackend } from "./r2-backend";
 
@@ -146,27 +146,31 @@ export function encodeSstSnapshot(s: RegionSnapshot): Uint8Array {
   w.hlc(s.clockFloor);
   w.seq(s.schemaEpoch);
   w.u32(s.latest.length);
-  const row = (r: LatestRow) => {
+  const row = (r: RowVersion) => {
     w.bytes(r.key);
     w.hlc(r.commitTs);
     w.bytes(r.value);
   };
-  s.latest.forEach(row);
+  for (const r of s.latest) {
+    row(r);
+    w.hlc(r.bornTs);
+  }
   w.u32(s.undo.length);
   for (const r of s.undo) {
     row(r);
     w.hlc(r.untilTs);
   }
   w.u32(s.outcomes.length);
-  for (const { txId, commitTs } of s.outcomes) {
+  for (const { txId, commitTs, endedAtMs } of s.outcomes) {
     w.text(txId);
     w.hlc(commitTs);
+    w.seq(endedAtMs);
   }
   return w.finish();
 }
 export function decodeSstSnapshot(bytes: Uint8Array): RegionSnapshot {
   const r = new Reader(bytes, SST_MAGIC);
-  const row = (): LatestRow => ({ key: r.bytes(), commitTs: r.hlc(), value: r.nullable() });
+  const row = (): RowVersion => ({ key: r.bytes(), commitTs: r.hlc(), value: r.nullable() });
   const snapshot: RegionSnapshot = {
     regionId: r.text(),
     span: { startKey: r.bytes(), endKey: r.bytes() } satisfies KeySpan,
@@ -174,9 +178,9 @@ export function decodeSstSnapshot(bytes: Uint8Array): RegionSnapshot {
     lowWater: r.hlc(),
     clockFloor: r.hlc(),
     schemaEpoch: r.seq(),
-    latest: r.list(row),
+    latest: r.list((): LatestRow => ({ ...row(), bornTs: r.hlc() })),
     undo: r.list((): UndoRow => ({ ...row(), untilTs: r.hlc() })),
-    outcomes: r.list(() => ({ txId: r.text(), commitTs: r.hlc() })),
+    outcomes: r.list(() => ({ txId: r.text(), commitTs: r.hlc(), endedAtMs: r.seq() })),
   };
   r.end();
   return snapshot;

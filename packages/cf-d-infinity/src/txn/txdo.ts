@@ -37,7 +37,22 @@ export async function deliver<T>(send: () => Promise<T>): Promise<T> {
   }
 }
 
+/** 決定を分けて持つ TxDO の数。稼働中のクラスタでは変えない。 */
+export const DEFAULT_TX_STRIPES = 64;
+/**
+ * txId の決定を持つ TxDO の番号。どの参加者も txId だけから同じ宛先を計算できるので、予約に宛先を書き残さなくてよい。
+ * 数を変えると、決定済みの取引を尋ねられた別の TxDO が記録なし (= 中止) と答えてしまう。
+ */
+export function txStripeIndex(txId: string, stripes = DEFAULT_TX_STRIPES): number {
+  if (!Number.isSafeInteger(stripes) || stripes < 1) throw RangeError("txStripes");
+  // FNV-1a
+  let h = 0x811c9dc5;
+  for (let i = 0; i < txId.length; i++) h = Math.imul(h ^ txId.charCodeAt(i), 0x01000193);
+  return (h >>> 0) % stripes;
+}
+
 // tx_id ごとに移動しない決定を一つだけ持つ。ACK は決定と同じ SQLite に記録する。
+// 取引は txStripeIndex で固定数の TxDO に分かれる。TxDO どうしは何も共有せず、再起動と復旧も互いに独立している。
 export class TxDO {
   private readonly timers = new Map<string, unknown>();
 

@@ -67,17 +67,26 @@ const hooked = (c: SimCluster, hooks: Hooks) =>
 const split = (c: SimCluster, hooks: Hooks = {}, splitId = "s", parent = "r0", at = cut) =>
   c.splitter(hooked(c, hooks)).splitRegion(parent, at, splitId);
 
+// どちらも写しの空の Worker から送る。他の取引が見た経路にも時刻にも頼らない。
 async function write(c: SimCluster, ...ops: Parameters<typeof put>[]) {
-  const tx = await c.newClient().begin();
+  const tx = await c.newWorker().begin();
   tx.stageWrites(ops.map((op) => put(...op)));
   return (await tx.commit()).commitTs;
 }
 async function read(c: SimCluster, key: Uint8Array) {
-  return (await (await c.newClient().begin({ readOnly: true })).getPoint(key))?.[0] ?? null;
+  return (await (await c.newWorker().begin({ readOnly: true })).getPoint(key))?.[0] ?? null;
+}
+/** 応答できる全ての Region の時計より後の時刻。経路もクライアントも介さずに Region を直接調べるときに使う。 */
+function freshTs(c: SimCluster): HlcBytes {
+  const clocks = c.regionIds().flatMap((id) => {
+    const region = c.region(id);
+    return region.lifecycle === "retired" || region.lifecycle === "hydrating" ? [] : [region.current()];
+  });
+  return nextHlcAfter(clocks.sort(compareHlc).at(-1)!);
 }
 /** 経路表を介さず、key の読取に実際に答える Region を数える。 */
 function serving(c: SimCluster, key: Uint8Array): string[] {
-  const { readTs } = c.meta.begin();
+  const readTs = freshTs(c);
   return c.regionIds().filter((id) => {
     const r = c.region(id);
     try {
@@ -169,6 +178,7 @@ describe("Q3 の故障スイッチ", () => {
   replay("noHistorySst", async (c) => {
     await write(c, [x, 1], [z, 1]);
     const r = await c.client.begin({ readOnly: true });
+    expect((await r.getPoint(x))?.[0]).toBe(1); // r0 が readTs を決める
     await write(c, [x, 2]);
     const d = await c.client.begin();
     d.stageWrites([{ kind: "delete", key: z }]);
@@ -198,6 +208,27 @@ describe("Q3 の故障スイッチ", () => {
 });
 
 describe("Q7 の故障スイッチ", () => {
+  replay("lost1pcOutcomeOnSplit", async (c) => {
+    // 読まずに書くだけの 1PC。適用された後で応答を失い、再送が届く頃には親が結果ごと消えている。
+    let applied: HlcBytes | undefined;
+    const rpc = wrapRpc(c.rpc, async (method, _args, send) => {
+      if (method === "commit1pc" && !applied) {
+        applied = success((await send()) as ReturnType<RegionKernel["commit1pc"]>).commitTs;
+        await split(c);
+      }
+      return send();
+    });
+    const tx = await new DistributedTxnClient({ runtime: c.rt, rpc, tx: c.txRpc, meta: c.metaRpc }).begin();
+    tx.stageWrites([put(z, 5)]);
+    const { commitTs } = await tx.commit();
+    expect(c.region("r0").lifecycle).toBe("retired");
+    const { latest, undo } = c.region(ownerId(c, z)).store.exportSnapshot();
+    return {
+      appliedOnce: [...latest, ...undo].filter((r) => compareBytes(r.key, z) === 0).length === 1,
+      firstOutcome: compareHlc(commitTs, applied!) === 0,
+    };
+  });
+
   replay("cutoverWithIntent", async (c) => {
     // x,y への 2PC が確定し、Q にだけ適用された状態で P を切り替える。
     const { readTs } = await c.client.begin();
@@ -238,7 +269,7 @@ describe("Q7 の故障スイッチ", () => {
     await split(c);
     expect(c.region("r0").lifecycle).toBe("retired");
     // 古い経路表と新しい経路表が混ざった走査。同じ行を 2 つの Region が返してはならない。
-    const { readTs } = c.meta.begin();
+    const readTs = freshTs(c);
     const seen: number[] = [];
     for (const r of [...old, ...c.meta.routes()]) {
       if (r.regionId === "r1") continue;
@@ -280,7 +311,7 @@ describe("RegionDO の切替状態", () => {
     try {
       let p = c.region("r0");
       const req = (txId: string, key = x) => ({
-        ...epoch, txId, readTs: c.meta.begin().readTs, readSpans: [], writeOps: [put(key)], expiresAtMs: c.rt.now() + 100,
+        ...epoch, txId, readTs: freshTs(c), readSpans: [], writeOps: [put(key)], expiresAtMs: c.rt.now() + 100,
       });
       const one = req("one");
       const first = p.commit1pc(one);
@@ -299,7 +330,7 @@ describe("RegionDO の切替状態", () => {
       // 受理済みの要求の再送と読取には答え続ける。
       expect(p.commit1pc(one)).toEqual(first);
       expect(p.prepare2pc(two)).toEqual({ ok: true, prepTs: prep.prepTs });
-      expect(p.get({ ...epoch, readTs: c.meta.begin(prep.prepTs).readTs, key: x })).toMatchObject({ status: "ok" });
+      expect(p.get({ ...epoch, readTs: freshTs(c), key: x })).toMatchObject({ status: "ok" });
       expect(p.drainBlockers()).toEqual(["two"]);
       expect(() => p.freeze("s")).toThrow(ConflictError);
       const decision = { txId: "two", decision: "commit", commitTs: nextHlcAfter(prep.prepTs) } as const;
@@ -316,7 +347,7 @@ describe("RegionDO の切替状態", () => {
       // 準備が届く前に凍結した取引の中止は、退役を待たずに受け付ける。
       expect(p.finalize2pc({ txId: "never", decision: "abort" })).toEqual({ decision: "abort" });
       expect(p.store.seq).toBe(2);
-      expect(() => p.scan({ ...epoch, readTs: c.meta.begin().readTs, span: { startKey: x, endKey: cut } })).toThrow(RetryableSplitError);
+      expect(() => p.scan({ ...epoch, readTs: freshTs(c), span: { startKey: x, endKey: cut } })).toThrow(RetryableSplitError);
       p.unfreeze("other");
       expect(p.lifecycle).toBe("frozen");
       p.retireDeleteAll();
@@ -335,7 +366,7 @@ describe("RegionDO の切替状態", () => {
     try {
       const p = c.region("r0");
       const commit = (txId: string, key: Uint8Array) =>
-        p.commit1pc({ ...epoch, txId, readTs: c.meta.begin().readTs, readSpans: [], writeOps: [put(key)] });
+        p.commit1pc({ ...epoch, txId, readTs: freshTs(c), readSpans: [], writeOps: [put(key)] });
       commit("a", x);
       const snapshot = p.exportSnapshot();
       commit("b", z);
@@ -344,7 +375,7 @@ describe("RegionDO の切替状態", () => {
       c.provision({ regionId: "L", routeEpoch: 2, span }, { splitId: "s", parentRegionId: "r0", schemaEpoch: 1 });
       c.restartRegion("L");
       const child = c.region("L");
-      const get = () => child.get({ ...epoch, routeEpoch: 2, readTs: c.meta.begin(p.current()).readTs, key: x });
+      const get = () => child.get({ ...epoch, routeEpoch: 2, readTs: freshTs(c), key: x });
       expect(get).toThrow(NotOwnerError);
       expect(child.installSnapshot(snapshot)).toBe(1);
       expect(child.installSnapshot(snapshot)).toBe(1);
@@ -360,7 +391,7 @@ describe("RegionDO の切替状態", () => {
       expect(get()).toEqual({ status: "ok", value: Uint8Array.of(1) });
       expect(child.outcome("b")).toMatchObject({ decision: "commit" });
       expect(() => child.discardChild("other")).toThrow(ConflictError);
-      child.commit1pc({ ...epoch, routeEpoch: 2, txId: "c", readTs: c.meta.begin().readTs, readSpans: [], writeOps: [put(x, 2)] });
+      child.commit1pc({ ...epoch, routeEpoch: 2, txId: "c", readTs: freshTs(c), readSpans: [], writeOps: [put(x, 2)] });
       expect(() => child.discardChild("s")).toThrow(ConflictError);
       expect(() => child.retireDeleteAll()).toThrow(ConflictError);
     } finally {
@@ -385,16 +416,15 @@ describe("SPLIT_ABORT と復旧", () => {
         expect(c.region("r0").lifecycle).toBe("active");
         expect(c.meta.routes().map((r) => r.regionId)).toEqual(["r0", "r1"]);
         // 中止した splitId の遅着は、予約・Drain・確定のどれも受け付けない。
-        const floor = c.region("r0").current();
         expect(() => c.meta.reserveSplit("s", "r0", 1, cut, "s-L", "s-R")).toThrow(ConflictError);
         expect(() => c.region("r0").beginDrain("s")).toThrow(ConflictError);
         expect(() => c.region("r0").freeze("s")).toThrow(ConflictError);
-        expect(() => c.meta.commitSplit("s", 1, floor, floor)).toThrow(ConflictError);
+        expect(() => c.meta.commitSplit("s", 1)).toThrow(ConflictError);
         await assertHealthy(c, [[x, 1], [z, 1]]);
         // 別の splitId ならやり直せる。確定後は中止できない。
         await split(c, {}, "again");
         expect(() => c.meta.abortSplit("again")).toThrow(ConflictError);
-        c.meta.commitSplit("again", 2, floor, floor);
+        c.meta.commitSplit("again", 2);
         await assertHealthy(c, [[x, 91], [z, 92]]);
       })());
     } finally {
@@ -582,6 +612,8 @@ describe("切替を跨ぐ取引", () => {
                 expected.splice(expected.indexOf(0x45), 1);
               }
               expected.sort((a, b) => (reverse ? b - a : a - b));
+              // 両方の Region に触れて、取引の開始を先に固定する。
+              await tx.batchGet([Uint8Array.of(0), Uint8Array.of(0xfe)]);
               const seen: number[] = [];
               const disturb = async () => {
                 if (seen.length < at || c.meta.routes().length > 2) return;
@@ -628,26 +660,32 @@ function counter(c: SimCluster) {
 }
 
 describe("触れた Region の数だけに比例する取引", () => {
-  it("8 Region のうち 1 つに閉じた点読取と 1PC は、その Region にだけ RPC を送る", async () => {
+  it("8 Region のうち 1 つに閉じた点読取と 1PC は、その Region にだけ RPC を送り、MetaDO と TxDO には送らない", async () => {
     const c = new SimCluster({ regions: 8, skewMs: [160, -80, 40, -120, 95, -35, 15, -150] });
     try {
       const key = simDataKey(0x70); // r3
       let count = counter(c);
       const tx = await c.newClient().begin();
-      expect(count()).toEqual({ meta: 1 });
+      // 写しが空の Worker だけが、カタログと経路を 1 度ずつ尋ねる。
+      expect(count()).toEqual({ meta: 2 });
+      count = counter(c);
       expect(await tx.getPoint(key)).toBeNull();
       tx.stageWrites([put(key, 7)]);
       await tx.commit();
-      expect(count()).toEqual({ meta: 2, r3: 2 });
+      expect(count()).toEqual({ r3: 2 });
       count = counter(c);
       const ro = await c.newClient().begin({ readOnly: true });
       expect(await ro.getPoint(key)).toEqual(Uint8Array.of(7));
       await ro.commit();
-      expect(count()).toEqual({ meta: 1, r3: 1 });
+      expect(count()).toEqual({ r3: 1 });
       count = counter(c);
       const two = await c.newClient().begin({ readOnly: true });
       await collect(two.scanKv({ startKey: simDataKey(0x70), endKey: simDataKey(0x90) }));
-      expect(count()).toEqual({ meta: 1, r3: 1, r4: 1 });
+      expect(count()).toEqual({ r3: 1, r4: 1 });
+      // 同時に読む 4 つを超える Region には、最初の行を渡す前に窓の検査だけを 1 度送る。
+      count = counter(c);
+      await collect((await c.newClient().begin({ readOnly: true })).scanKv(all));
+      expect(count()).toEqual({ r0: 1, r1: 1, r2: 1, r3: 1, r4: 2, r5: 2, r6: 2, r7: 2 });
     } finally {
       c.close();
     }
@@ -677,15 +715,23 @@ describe("触れた Region の数だけに比例する取引", () => {
     }
   });
 
-  it("触れていない Region の時計が大きく進んでいても、応答済みの確定は必ず見え、MetaDO の再起動でも失われない", async () => {
-    const c = new SimCluster({ regions: 8, skewMs: [0, 0, 0, 0, 0, 0, 0, 30_000], metaSkewMs: -5_000 });
+  it.each([
+    ["既定の窓の幅", 900, undefined],
+    ["窓を広げた構成", 30_000, 31_000],
+  ])("時計の進んだ Region で OK を返した確定は、どの Worker がどの Region から読み始めても見える (%s)", async (_, ahead, maxClockOffsetMs) => {
+    const c = new SimCluster({ regions: 8, skewMs: [0, 0, 0, 0, 0, 0, 0, ahead], maxClockOffsetMs });
     try {
-      const far = Uint8Array.of(250); // r7 の時計は 30 秒進んでいる
+      const far = Uint8Array.of(250); // r7
       for (let i = 1; i <= 5; i++) {
-        const commitTs = await write(c, [far, i]);
+        const w = await c.newWorker().begin();
+        w.stageWrites([put(far, i)]);
+        const { commitTs } = await w.commit();
         if (i % 2) c.restartMeta();
-        const { readTs } = await c.newClient().begin();
-        expect(compareHlc(readTs, commitTs)).toBe(1);
+        const tx = await c.newWorker().begin({ readOnly: true });
+        await tx.getPoint(x); // 遅れた r0 が readTs を決める
+        expect(compareHlc(tx.readTs, commitTs)).toBe(-1);
+        expect((await tx.getPoint(far))?.[0]).toBe(i);
+        expect(compareHlc(tx.readTs, commitTs)).toBeGreaterThanOrEqual(0);
         expect(await read(c, far)).toBe(i);
       }
     } finally {
