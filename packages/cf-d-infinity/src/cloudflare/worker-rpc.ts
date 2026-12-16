@@ -1,0 +1,371 @@
+// Cloudflare の DO の stub の上の RegionRpc・MetaRpc・TxRpc・SplitServices。
+//
+// DO の RPC はクラスを運ばない (投げた誤りは Error に、独自の欄は失われる)。ところが取引の層は、誤りのクラス
+// (NotOwnerError・StaleSchemaError・RetryableSplitError・ConflictError など) とその欄 (regionId・retiredOrUninitialized・code)
+// で分岐する。そこで DO の側は誤りを投げずに封筒 (KernelEnvelope) に包んで返し、こちらで同じクラスに戻す。
+//
+// 輸送の失敗のうち Cloudflare が retryable と印を付けたもの (DO の再起動・切断。overloaded は除く) は、同じ要求を
+// COMMIT_RETRY_BUDGET_MS の内側で送り直す。カーネルはどの要求も「適用後に応答だけを失った再送」に同じ答えを返す作りなので
+// (シミュレータの ResponseLost と同じ前提)、送り直してよい。待ちは Runtime で測る。stub は送るたびに namespace から作り直す
+// (誤りを返した stub は使い続けない)。
+
+import type { RegionDescriptor } from "../contracts/phase1";
+import {
+  ConflictError,
+  ConstraintError,
+  NotOwnerError,
+  ResourceLimitError,
+  RetryableSplitError,
+  SnapshotTooOldError,
+  SqlError,
+  StaleSchemaError,
+  UnsupportedError,
+} from "../errors";
+import { ClockSkewError } from "../hlc";
+import type { MetaKernel, MetaRpc } from "../meta/meta-kernel";
+import type { R2BucketBackend } from "../r2/r2-backend";
+import { COMMIT_RETRY_BUDGET_MS, type ChildOrigin, type RegionMethod, type RegionRpc } from "../region/region-kernel";
+import { sleep, type Runtime } from "../runtime";
+import type { SplitServices } from "../split/split-coordinator";
+import { TxRouter, type TxStripeTarget } from "../txn/tx-router";
+import type { TxRpc } from "../txn/txdo";
+
+// ---- 誤りの封筒 ----
+
+/** 運ぶ誤り。クラスの名前、文面、それに誤りの独自の欄のうち値が素朴なもの。 */
+export interface KernelWireError {
+  readonly name: string;
+  readonly message: string;
+  readonly fields: Readonly<Record<string, string | number | boolean | null>>;
+}
+export type KernelEnvelope<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: KernelWireError };
+
+export function encodeKernelError(e: unknown): KernelWireError {
+  if (!(e instanceof Error)) return { name: "Error", message: String(e), fields: {} };
+  const fields: Record<string, string | number | boolean | null> = {};
+  for (const [k, v] of Object.entries(e))
+    if (v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") fields[k] = v;
+  return { name: e.name, message: e.message, fields };
+}
+
+/** 運んだ誤りを、元と同じクラスと欄の誤りに戻す。知らない名前は Error のまま名前だけ写す。 */
+export function decodeKernelError(w: KernelWireError): Error {
+  const f = w.fields;
+  const str = (k: string) => (typeof f[k] === "string" ? (f[k] as string) : "");
+  const num = (k: string) => (typeof f[k] === "number" ? (f[k] as number) : 0);
+  let e: Error;
+  switch (w.name) {
+    case "NotOwnerError":
+      e = new NotOwnerError(str("regionId"), num("epoch"), w.message, f.retiredOrUninitialized === true);
+      break;
+    case "StaleSchemaError":
+      e = new StaleSchemaError(num("expectedEpoch"), num("actualEpoch"));
+      break;
+    case "RetryableSplitError":
+      e = new RetryableSplitError(str("regionId"), num("retryAfterMs"));
+      break;
+    case "ConflictError":
+      e = new ConflictError("");
+      break;
+    case "ConstraintError":
+      e = new ConstraintError("");
+      break;
+    case "SnapshotTooOldError":
+      e = new SnapshotTooOldError("");
+      break;
+    case "UnsupportedError":
+      e = new UnsupportedError("");
+      break;
+    case "ResourceLimitError":
+      e = new ResourceLimitError("");
+      break;
+    case "ClockSkewError":
+      e = new ClockSkewError(num("remotePhysicalMs"), num("localPhysicalMs"), num("maxAheadMs"));
+      break;
+    case "SqlError":
+      e = new SqlError("", str("code") || "SQLITE_ERROR");
+      break;
+    case "RangeError":
+      e = new RangeError("");
+      break;
+    case "TypeError":
+      e = new TypeError("");
+      break;
+    default:
+      e = new Error("");
+      e.name = w.name;
+  }
+  e.message = w.message;
+  // 文面から作り直した欄 (code を含む) を、送った値に揃える。
+  for (const [k, v] of Object.entries(f)) if (!(k in e) || (e as unknown as Record<string, unknown>)[k] !== v) Object.assign(e, { [k]: v });
+  return e;
+}
+
+/** DO の側で、カーネルの呼び出しを封筒に包む。 */
+export async function kernelEnvelope<T>(run: () => T | Promise<T>): Promise<KernelEnvelope<T>> {
+  try {
+    return { ok: true, value: await run() };
+  } catch (e) {
+    return { ok: false, error: encodeKernelError(e) };
+  }
+}
+
+export function unwrapKernel<T>(env: KernelEnvelope<T>): T {
+  if (env.ok) return env.value;
+  throw decodeKernelError(env.error);
+}
+
+// ---- 呼んでよいメソッド ----
+// TS の private は実行時には呼べてしまうので、DO が受け付けるメソッドを名前で限る。
+
+export const REGION_METHODS = [
+  "issue",
+  "get",
+  "batchGet",
+  "scan",
+  "execCoprocessor",
+  "probe",
+  "refresh",
+  "commit1pc",
+  "prepare2pc",
+  "finalize2pc",
+  "outcome",
+  "fenceSchemaEpoch",
+  "openSchemaEpoch",
+  "pinBackfill",
+  "applyBackfillBatch",
+  "sweepIndexBatch",
+  "sweepTableBatch",
+  "readUnflushedWal",
+  "markWalFlushed",
+  "status",
+  "exportSnapshotPage",
+  "installSnapshotPage",
+  "applyReplay",
+  "inheritClockFloor",
+  "discardChild",
+  "beginDrain",
+  "drainBlockers",
+  "freeze",
+  "unfreeze",
+  "retireDeleteAll",
+] as const satisfies readonly RegionMethod[];
+// RegionMethod に足したメソッドをここに書き忘れたら型の検査で落とす。
+type MissingRegionMethod = Exclude<RegionMethod, (typeof REGION_METHODS)[number]>;
+const regionMethodsComplete: [MissingRegionMethod] extends [never] ? true : MissingRegionMethod = true;
+void regionMethodsComplete;
+
+/** WAL を伸ばし得る (保守のアラームを起こす) Region のメソッド。 */
+export const REGION_WRITE_METHODS: ReadonlySet<string> = new Set<RegionMethod>([
+  "commit1pc",
+  "prepare2pc",
+  "finalize2pc",
+  "applyBackfillBatch",
+  "sweepIndexBatch",
+  "sweepTableBatch",
+  "installSnapshotPage",
+  "applyReplay",
+  "inheritClockFloor",
+]);
+
+export const META_METHODS = [
+  "routes",
+  "getCatalog",
+  "catalogLeaseWaitMs",
+  "expireCatalogLease",
+  "startOnlineDdl",
+  "onlineDdl",
+  "activeOnlineDdl",
+  "advanceOnlineDdl",
+  "recordOnlineDdl",
+  "cancelOnlineDdl",
+  "planDdl",
+  "reserveDdl",
+  "finishDdl",
+  "nextTableSweep",
+  "recordTableSweep",
+  "epochWindow",
+  "pendingDdlTxId",
+  "allocateRowidBlock",
+  "bumpRowidCounter",
+  "isRegionRetired",
+  "markRegionRetired",
+  "reserveSplit",
+  "commitSplit",
+  "abortSplit",
+  "unfinishedSplits",
+  "markSplitDelivered",
+] as const satisfies readonly (keyof MetaKernel)[];
+type MissingMetaMethod = Exclude<keyof MetaKernel, (typeof META_METHODS)[number]>;
+const metaMethodsComplete: [MissingMetaMethod] extends [never] ? true : MissingMetaMethod = true;
+void metaMethodsComplete;
+
+/** オンライン DDL と Split の状態を変える (MetaDO のアラームを起こす) メソッド。 */
+export const META_WORK_METHODS: ReadonlySet<string> = new Set<string>([
+  "startOnlineDdl",
+  "advanceOnlineDdl",
+  "recordOnlineDdl",
+  "cancelOnlineDdl",
+  "reserveDdl",
+  "finishDdl",
+  "recordTableSweep",
+  "reserveSplit",
+  "commitSplit",
+  "abortSplit",
+  "markSplitDelivered",
+]);
+
+export const TX_METHODS = ["register", "decideCommit", "decideAbort", "inquireOrAbortExpired", "forget", "driveFinalize"] as const;
+
+/** 同じ DO の MetaKernel を MetaRpc として呼ぶ (自分自身への RPC を送らない)。 */
+export function localMetaRpc(kernel: () => MetaKernel): MetaRpc {
+  return Object.fromEntries(
+    META_METHODS.map((m) => [
+      m,
+      async (...args: unknown[]) => {
+        const k = kernel();
+        return Reflect.apply((k as unknown as Record<string, (...a: unknown[]) => unknown>)[m]!, k, args);
+      },
+    ]),
+  ) as unknown as MetaRpc;
+}
+
+// ---- stub の形 ----
+
+/** DurableObjectNamespace の、ここで使う部分。 */
+export interface NamespaceLike<S> {
+  idFromName(name: string): unknown;
+  get(id: never): S;
+}
+export interface RegionStubLike {
+  call(regionId: string, method: string, args: unknown[]): Promise<KernelEnvelope<unknown>>;
+  provision(child: RegionDescriptor, origin: ChildOrigin): Promise<KernelEnvelope<void>>;
+}
+export interface KernelStubLike {
+  call(method: string, args: unknown[]): Promise<KernelEnvelope<unknown>>;
+}
+
+function stub<S>(ns: NamespaceLike<S>, name: string): S {
+  return ns.get(ns.idFromName(name) as never);
+}
+
+/** MetaDO の名前 (クラスタに 1 つ)。 */
+export const META_OBJECT_NAME = "meta";
+
+// ---- 再送 ----
+
+/** Cloudflare が付ける印: 送り直してよい輸送の失敗か。overloaded は送り直すと悪化するので除く。 */
+export function isRetryableTransport(e: unknown): boolean {
+  if (!e || typeof e !== "object") return false;
+  const x = e as { retryable?: unknown; overloaded?: unknown };
+  return x.retryable === true && x.overloaded !== true;
+}
+
+export interface TransportOptions {
+  readonly runtime: Runtime;
+  /** 送り直しを続ける時間の上限。既定 COMMIT_RETRY_BUDGET_MS (確定の再送が届き得る期間)。 */
+  readonly budgetMs?: number;
+}
+
+/** retryable な輸送の失敗を、期限の内側で間をあけて送り直す。期限を過ぎたら最後の誤りを投げる。 */
+export async function withRetry<T>(opts: TransportOptions, send: () => Promise<T>): Promise<T> {
+  const { runtime } = opts;
+  const budget = opts.budgetMs ?? COMMIT_RETRY_BUDGET_MS;
+  const start = runtime.now();
+  let delay = 10;
+  for (;;) {
+    try {
+      return await send();
+    } catch (e) {
+      if (!isRetryableTransport(e) || runtime.now() - start + delay > budget) throw e;
+      await sleep(runtime, delay);
+      delay = Math.min(delay * 2, 1_000);
+    }
+  }
+}
+
+// ---- 各 RPC ----
+
+export function regionRpcOverStubs(ns: NamespaceLike<RegionStubLike>, opts: TransportOptions): RegionRpc {
+  const rpc = async (regionId: string, method: string, ...args: unknown[]) =>
+    unwrapKernel(await withRetry(opts, () => stub(ns, regionId).call(regionId, method, args)));
+  return rpc as unknown as RegionRpc;
+}
+
+export function metaRpcOverStub(ns: NamespaceLike<KernelStubLike>, opts: TransportOptions): MetaRpc {
+  return Object.fromEntries(
+    META_METHODS.map((m) => [
+      m,
+      async (...args: unknown[]) => unwrapKernel(await withRetry(opts, () => stub(ns, META_OBJECT_NAME).call(m, args))),
+    ]),
+  ) as unknown as MetaRpc;
+}
+
+export function txRouterOverStubs(ns: NamespaceLike<KernelStubLike>, opts: TransportOptions): TxRouter {
+  return new TxRouter((name) => {
+    const call = async (method: string, args: unknown[]) =>
+      unwrapKernel(await withRetry(opts, () => stub(ns, name).call(method, args)));
+    return Object.fromEntries(TX_METHODS.map((m) => [m, (...args: unknown[]) => call(m, args)])) as unknown as TxStripeTarget;
+  });
+}
+
+export function provisionOverStubs(ns: NamespaceLike<RegionStubLike>, opts: TransportOptions): SplitServices["provision"] {
+  return async (child, origin) => unwrapKernel(await withRetry(opts, () => stub(ns, child.regionId).provision(child, origin)));
+}
+
+/** Worker と各 DO の環境 (wrangler.jsonc の束縛)。名前は DINF_ で始める。 */
+export interface DinfEnv {
+  readonly DINF_REGION: DurableObjectNamespace;
+  readonly DINF_TX: DurableObjectNamespace;
+  readonly DINF_META: DurableObjectNamespace;
+  /** Hrana の stream を置く DO。なければ取引を開いたまま返す stream を断る。 */
+  readonly DINF_SESSION?: DurableObjectNamespace;
+  readonly DINF_R2: R2Bucket;
+  /** 与えれば Hrana の HTTP の入口で Bearer トークンを求める。 */
+  readonly DINF_AUTH_TOKEN?: string;
+  /** 最初の Region の経路 (JSON。省けば全キー空間を 1 つの Region "r0" が持つ)。MetaDO の初回の構築でだけ読む。 */
+  readonly DINF_INITIAL_ROUTES?: string;
+  /** Worker がカタログを借りる期間 (ms、10 進の文字列)。省けば PRODUCTION_CATALOG_LEASE_MS。 */
+  readonly DINF_CATALOG_LEASE_MS?: string;
+}
+
+/**
+ * 本番の Worker がカタログを借りる期間 (ms)。SimCluster の既定 (DEFAULT_CATALOG_LEASE_MS) より短くして、オンライン DDL の
+ * 1 段が古い版の借用の切れを待つ時間を縮める。代わりに、Worker ごとに 3 秒に 1 回 MetaDO へ問い合わせる。
+ */
+export const PRODUCTION_CATALOG_LEASE_MS = 3_000;
+
+/** 環境から借用の期間を読む。壊れた値は黙って既定に戻さずに断る (設定の誤りを早く見せる)。 */
+export function catalogLeaseMsOf(env: Pick<DinfEnv, "DINF_CATALOG_LEASE_MS">): number {
+  const raw = env.DINF_CATALOG_LEASE_MS;
+  if (raw === undefined || raw === "") return PRODUCTION_CATALOG_LEASE_MS;
+  const ms = Number(raw);
+  if (!Number.isSafeInteger(ms) || ms <= 0) throw new RangeError(`DINF_CATALOG_LEASE_MS must be a positive integer: ${raw}`);
+  return ms;
+}
+
+export interface DinfServices {
+  readonly runtime: Runtime;
+  readonly rpc: RegionRpc;
+  readonly meta: MetaRpc;
+  readonly tx: TxRpc;
+}
+
+/** 環境の束縛から RPC の一式を作る。stub は呼ぶたびに作るので、要求をまたいで持ってよい。 */
+export function servicesFromEnv(env: DinfEnv, runtime: Runtime, budgetMs?: number): DinfServices {
+  const opts = { runtime, ...(budgetMs !== undefined ? { budgetMs } : {}) };
+  return {
+    runtime,
+    rpc: regionRpcOverStubs(env.DINF_REGION as unknown as NamespaceLike<RegionStubLike>, opts),
+    meta: metaRpcOverStub(env.DINF_META as unknown as NamespaceLike<KernelStubLike>, opts),
+    tx: txRouterOverStubs(env.DINF_TX as unknown as NamespaceLike<KernelStubLike>, opts),
+  };
+}
+
+export function splitServicesFromEnv(env: DinfEnv, base: DinfServices, r2: R2BucketBackend): SplitServices {
+  return {
+    ...base,
+    r2,
+    provision: provisionOverStubs(env.DINF_REGION as unknown as NamespaceLike<RegionStubLike>, { runtime: base.runtime }),
+  };
+}

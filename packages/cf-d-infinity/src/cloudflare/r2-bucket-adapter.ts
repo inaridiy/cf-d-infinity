@@ -1,0 +1,59 @@
+// Cloudflare の R2Bucket の上の R2BucketBackend。
+//
+// R2 の一時的な失敗 (内部の誤り・混雑・時間切れ。Cloudflare が retryable と印を付けたものを含む) は、ここで間をあけて
+// 送り直す。呼び出し側 (WAL のフラッシュ・.sst の書き出し・水和) はどの PUT も同じ内容の再送が無害な形で書くので、
+// 送り直してよい。上限を超えたら最後の誤りに retryable を付けて投げ、上の層 (アラームの次の実行) に任せる。
+
+import type { R2BucketBackend, R2ObjectHead } from "../r2/r2-backend";
+import { sleep, type Runtime } from "../runtime";
+
+/** R2 の誤りの文面に含まれる、送り直してよい誤りの番号 (内部の誤り・混雑・一時的な不在)。 */
+const TRANSIENT_CODES = /\b(10001|10043|10058|10054)\b/;
+
+export interface R2AdapterOptions {
+  readonly runtime: Runtime;
+  /** 1 回の操作で試す回数の上限。 */
+  readonly attempts?: number;
+}
+
+/** 送り直してよい R2 の失敗か。 */
+export function isTransientR2Error(e: unknown): boolean {
+  if (!e || typeof e !== "object") return false;
+  const x = e as { retryable?: unknown; message?: unknown };
+  if (x.retryable === true) return true;
+  return typeof x.message === "string" && (TRANSIENT_CODES.test(x.message) || /internal error|try again|timed? ?out/i.test(x.message));
+}
+
+export function cloudflareR2(bucket: R2Bucket, opts: R2AdapterOptions): R2BucketBackend {
+  const attempts = opts.attempts ?? 5;
+  const retrying = async <T>(op: () => Promise<T>): Promise<T> => {
+    let delay = 20;
+    for (let i = 1; ; i++) {
+      try {
+        return await op();
+      } catch (e) {
+        if (!isTransientR2Error(e)) throw e;
+        if (i >= attempts) {
+          if (e && typeof e === "object") Object.assign(e, { retryable: true });
+          throw e;
+        }
+        await sleep(opts.runtime, delay);
+        delay = Math.min(delay * 4, 2_000);
+      }
+    }
+  };
+  const head = (o: { key: string; size: number }): R2ObjectHead => ({ key: o.key, size: o.size });
+  return {
+    put: (key, data) => retrying(() => bucket.put(key, data)),
+    get: (key) => retrying(() => bucket.get(key)),
+    head: async (key) => {
+      const o = await retrying(() => bucket.head(key));
+      return o ? head(o) : null;
+    },
+    list: async ({ prefix, cursor }) => {
+      const r = await retrying(() => bucket.list({ prefix, ...(cursor !== undefined ? { cursor } : {}) }));
+      return { objects: r.objects.map(head), truncated: r.truncated, ...(r.truncated ? { cursor: r.cursor } : {}) };
+    },
+    delete: (key) => retrying(() => bucket.delete(key)),
+  };
+}

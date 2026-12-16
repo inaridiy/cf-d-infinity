@@ -1,0 +1,240 @@
+// TxDO の単一アラーム多重化 (本番)。DO が持てるアラームは 1 つなので、次の 3 つの仕事の最も早い時刻に 1 つだけ予約する。
+//
+//   1. 開いた取引の期限 (TxDO.register が runtime.after で予約する)。期限が来たら inquireOrAbortExpired で中止を決め、
+//      決定を参加者へ配る (driveFinalize)。
+//   2. 配り損ねた決定の再送。ACK していない参加者が残る決定済みの取引を、期限を過ぎたものから配り直す。
+//   3. 本人が forget しなかった決定の回収 (gcDecidedTxns)。決定の記録が残る間は間をあけて回す。
+//
+// 守ること:
+//   - アラームは forget を決して呼ばない。決定の記録を消すのは、決定の応答を受け取った本人 (forget) か、確定の再送が
+//     届き得る期間 (COMMIT_RETRY_BUDGET_MS) を過ぎた後の gcDecidedTxns だけである。早く消すと、応答を失った decideCommit
+//     の再送に「記録なし = 中止」と答えてしまう。
+//   - recoverOnRestart (開いた取引を全て中止する) は冷えた起動のときだけ呼ぶ。温かいアラームから呼ぶと、生きた取引を殺す。
+//
+// 2 と 3 の候補を探すため、TxDO の表 (tx_records・participants) を読むだけの SELECT を発行する。TxDO に該当する問い合わせの
+// 口がないためで、表の形への依存は報告済み (src/txn/txdo.ts の持ち主へ)。
+
+import type { MetaRpc } from "../meta/meta-kernel";
+import type { RegionRpc } from "../region/region-kernel";
+import type { Runtime } from "../runtime";
+import type { SqliteKvBackend } from "../storage/backend";
+import type { TxDO } from "./txdo";
+
+/** DO のアラーム (ctx.storage の getAlarm/setAlarm/deleteAlarm) の最小の形。 */
+export interface AlarmScheduler {
+  get(): Promise<number | null>;
+  set(atMs: number): Promise<void>;
+  clear(): Promise<void>;
+}
+
+export interface TxAlarmOptions {
+  /** 決定の記録が残る間、回収を試みる間隔。 */
+  readonly gcIntervalMs?: number;
+  /** 配り損ねた決定を配り直す間隔。 */
+  readonly retryIntervalMs?: number;
+  /** 1 回の実行で決定を配る取引の数の上限 (Workers の 1 回の外向き要求の上限 1,000 を大きく下回るように)。 */
+  readonly sweepLimit?: number;
+  /** 1 回の実行で回収する決定の数の上限。 */
+  readonly gcLimit?: number;
+}
+
+export const DEFAULT_TX_GC_INTERVAL_MS = 30_000;
+export const DEFAULT_TX_RETRY_INTERVAL_MS = 5_000;
+export const DEFAULT_TX_SWEEP_LIMIT = 64;
+
+export interface TxAlarmReport {
+  readonly expired: number;
+  readonly finalized: number;
+  readonly failed: number;
+  readonly collected: number;
+  readonly nextAtMs: number | null;
+}
+
+interface Timer {
+  readonly due: number;
+  readonly fn: () => void;
+}
+
+export class TxAlarmMultiplexer {
+  /** TxDO に渡す時計。after はメモリの予定表に積み、DO のアラームを最も早い時刻へ合わせる。 */
+  readonly runtime: Runtime;
+  private readonly timers = new Map<number, Timer>();
+  private nextHandle = 1;
+  private armedAt: number | null = null;
+  /** 配り損ねた決定 (次のアラームで配り直す)。 */
+  private readonly failed = new Set<string>();
+  /** いま配っている決定。同じ取引を同時に 2 度配らない。 */
+  private readonly inflight = new Map<string, Promise<boolean>>();
+  private tx?: TxDO;
+  private rpc?: RegionRpc;
+  private meta?: MetaRpc;
+  private readonly gcIntervalMs: number;
+  private readonly retryIntervalMs: number;
+  private readonly sweepLimit: number;
+  private readonly gcLimit: number;
+
+  constructor(
+    private readonly base: Runtime,
+    private readonly db: SqliteKvBackend,
+    private readonly scheduler: AlarmScheduler,
+    opts: TxAlarmOptions = {},
+  ) {
+    this.gcIntervalMs = opts.gcIntervalMs ?? DEFAULT_TX_GC_INTERVAL_MS;
+    this.retryIntervalMs = opts.retryIntervalMs ?? DEFAULT_TX_RETRY_INTERVAL_MS;
+    this.sweepLimit = opts.sweepLimit ?? DEFAULT_TX_SWEEP_LIMIT;
+    this.gcLimit = opts.gcLimit ?? 1024;
+    for (const n of [this.gcIntervalMs, this.retryIntervalMs, this.sweepLimit, this.gcLimit])
+      if (!Number.isSafeInteger(n) || n < 1) throw new RangeError("tx alarm option");
+    this.runtime = {
+      now: () => base.now(),
+      random: () => base.random(),
+      uuid: () => base.uuid(),
+      after: (ms, fn) => {
+        const handle = this.nextHandle++;
+        const due = base.now() + Math.max(0, ms);
+        this.timers.set(handle, { due, fn });
+        this.arm(due);
+        return handle;
+      },
+      cancel: (handle) => {
+        this.timers.delete(handle as number);
+      },
+    };
+  }
+
+  /** TxDO と、決定を配るための RPC を結ぶ。TxDO はこの多重化の runtime と finalize を使って作る。 */
+  attach(tx: TxDO, rpc: RegionRpc, meta: MetaRpc) {
+    this.tx = tx;
+    this.rpc = rpc;
+    this.meta = meta;
+  }
+
+  private kernel() {
+    if (!this.tx || !this.rpc || !this.meta) throw new Error("TxAlarmMultiplexer is not attached");
+    return { tx: this.tx, rpc: this.rpc, meta: this.meta };
+  }
+
+  /** at までにアラームが鳴るようにする (既に早い予約があれば何もしない)。 */
+  private arm(at: number) {
+    if (this.armedAt !== null && this.armedAt <= at) return;
+    this.armedAt = at;
+    void this.scheduler.set(at).catch(() => {
+      if (this.armedAt === at) this.armedAt = null;
+    });
+  }
+
+  /** TxDO の TxAlarm.finalize。期限で決まった取引の決定を配る。失敗すれば次のアラームで配り直す。 */
+  finalize(txId: string) {
+    void this.drive(txId);
+  }
+
+  /** 決定を配る。応答を待つ呼び出し側 (TxDO の driveFinalize の RPC) が失敗したときも、配り直しに回す。 */
+  noteUndelivered(txId: string) {
+    this.failed.add(txId);
+    this.arm(this.base.now() + this.retryIntervalMs);
+  }
+
+  private drive(txId: string): Promise<boolean> {
+    const running = this.inflight.get(txId);
+    if (running) return running;
+    const { tx, rpc, meta } = this.kernel();
+    const run = (async () => {
+      try {
+        await tx.driveFinalize(txId, rpc, meta);
+        this.failed.delete(txId);
+        return true;
+      } catch {
+        this.noteUndelivered(txId);
+        return false;
+      } finally {
+        this.inflight.delete(txId);
+      }
+    })();
+    this.inflight.set(txId, run);
+    return run;
+  }
+
+  /** 冷えた起動で 1 度だけ呼ぶ。前の実行で開いていた取引を中止し、全ての決定を配る。失敗は次のアラームで配り直す。 */
+  async recoverOnRestart(): Promise<void> {
+    const { tx, rpc, meta } = this.kernel();
+    try {
+      await tx.recoverOnRestart(rpc, meta);
+    } catch {
+      this.arm(this.base.now() + this.retryIntervalMs);
+    }
+    await this.rearm();
+  }
+
+  /** DO の alarm()。期限の来た取引の中止、配り損ねた決定の配り直し、記録の回収を行い、次の予約を決める。 */
+  async alarm(): Promise<TxAlarmReport> {
+    const { tx } = this.kernel();
+    this.armedAt = null;
+    const now = this.base.now();
+    let expired = 0;
+    // 1. メモリの予定表 (この実行の中で登録した取引の期限)。
+    for (const [handle, t] of [...this.timers]) {
+      if (t.due > now) continue;
+      this.timers.delete(handle);
+      try {
+        t.fn();
+        expired++;
+      } catch {
+        // 期限の判定は次の走査 (2) でもう一度行う。
+      }
+    }
+    // 2. 期限を過ぎた取引と、期限を過ぎても ACK していない参加者が残る決定 (前の実行の予定表は失われている)。
+    const due = new Set<string>(this.failed);
+    for (const r of this.db.exec(
+      "SELECT tx_id FROM tx_records WHERE state='open' AND expires_at_ms<=? ORDER BY expires_at_ms LIMIT ?",
+      now,
+      this.sweepLimit,
+    )) {
+      const id = r.tx_id as string;
+      if (tx.inquireOrAbortExpired(id, now).state !== "open") {
+        due.add(id);
+        expired++;
+      }
+    }
+    for (const r of this.db.exec(
+      `SELECT t.tx_id FROM tx_records t WHERE t.state<>'open' AND t.expires_at_ms<=?
+        AND EXISTS (SELECT 1 FROM participants p WHERE p.tx_id=t.tx_id AND p.acked=0) ORDER BY t.expires_at_ms LIMIT ?`,
+      now,
+      this.sweepLimit,
+    ))
+      due.add(r.tx_id as string);
+    let finalized = 0;
+    let failed = 0;
+    // 期限で決まって配り始めた分も待つ。アラームの実行は、配り終えるか失敗を記録するまで終わらない。
+    for (const id of this.inflight.keys()) due.add(id);
+    // 取引ごとに順に配る。1 つの取引の中の並行度は TxDO が抑える (drainPool)。
+    for (const id of [...due].slice(0, this.sweepLimit)) {
+      if (await this.drive(id)) finalized++;
+      else failed++;
+    }
+    // 3. 回収。forget は呼ばない。
+    const collected = tx.gcDecidedTxns(this.base.now(), this.gcLimit);
+    const nextAtMs = await this.rearm(collected >= this.gcLimit || due.size > this.sweepLimit);
+    return { expired, finalized, failed, collected, nextAtMs };
+  }
+
+  /** 次の予約を決める。仕事がなければアラームを消す。 */
+  async rearm(more = false): Promise<number | null> {
+    const now = this.base.now();
+    const candidates: number[] = [];
+    for (const t of this.timers.values()) candidates.push(t.due);
+    if (more) candidates.push(now);
+    if (this.failed.size) candidates.push(now + this.retryIntervalMs);
+    const open = this.db.exec("SELECT min(expires_at_ms) AS t FROM tx_records WHERE state='open'")[0]?.t as number | null | undefined;
+    if (open !== null && open !== undefined) candidates.push(open);
+    if (this.db.exec("SELECT 1 FROM tx_records LIMIT 1").length) candidates.push(now + this.gcIntervalMs);
+    if (!candidates.length) {
+      this.armedAt = null;
+      await this.scheduler.clear();
+      return null;
+    }
+    const at = Math.max(now, Math.min(...candidates));
+    this.armedAt = at;
+    await this.scheduler.set(at);
+    return at;
+  }
+}

@@ -1,0 +1,60 @@
+// `cf-d-infinity/client`: アプリの Worker から Service Binding で D∞ を使う薄いクライアント。
+//
+//   // wrangler.jsonc: "services": [{ "binding": "DB", "service": "<D∞ の Worker>", "entrypoint": "DinfDatabase" }]
+//   import { connect } from "cf-d-infinity/client";
+//   const db = connect(env.DB);            // D1 互換 (drizzle-orm/d1 にそのまま渡せる)
+//
+// このファイルとその import は、SQL の字句解析・実行層・DO の部品を含まない (scripts/build.mjs が確かめる)。
+// 文は Service Binding の向こうの DinfDatabase (src/cloudflare/database.ts) が実行する。
+
+import { D1Database, type D1Options } from "./api/d1-api";
+import {
+  unwrap,
+  type Envelope,
+  type ExecOptions,
+  type SqlExecutorLike,
+  type SqlSessionLike,
+  type WireResult,
+  type WireStatement,
+} from "./api/wire";
+
+/** Service Binding の向こうの接続 1 本 (DinfSqlSession の stub)。 */
+export interface DinfSessionStub {
+  execute(stmt: WireStatement): Promise<Envelope<WireResult & { readonly inTransaction: boolean }>>;
+  close(): Promise<void>;
+}
+
+/** DinfDatabase を指す Service Binding (env.DB) の、ここで使う部分。 */
+export interface DinfBinding {
+  execute(stmt: WireStatement, opts?: ExecOptions): Promise<Envelope<WireResult>>;
+  batch(stmts: WireStatement[], opts?: ExecOptions): Promise<Envelope<WireResult[]>>;
+  openSession(opts?: ExecOptions): Promise<DinfSessionStub>;
+}
+
+/** Service Binding の上の実行者。 */
+export function bindingExecutor(binding: DinfBinding): SqlExecutorLike {
+  return {
+    execute: async (stmt, opts) => unwrap(await binding.execute(stmt, opts)),
+    batch: async (stmts, opts) => unwrap(await binding.batch([...stmts], opts)),
+    openSession: async (opts): Promise<SqlSessionLike> => {
+      const session = await binding.openSession(opts);
+      return {
+        execute: async (stmt) => unwrap(await session.execute(stmt)),
+        close: () => session.close(),
+      };
+    },
+  };
+}
+
+/**
+ * D1 互換の D1Database を返す。1 つの D1Database は SQLite の接続 1 本にあたる (BEGIN で開いた取引は、同じ D1Database の
+ * 後の文に続く)。要求ごとに作るか、取引は transaction(fn) で包む。
+ */
+export function connect(binding: DinfBinding, opts: D1Options = {}): D1Database {
+  return new D1Database(bindingExecutor(binding), opts);
+}
+
+export { D1Database, D1DatabaseSession, D1PreparedStatement } from "./api/d1-api";
+export type { D1ExecResult, D1Meta, D1Options, D1Result, D1SessionConstraint } from "./api/d1-api";
+export { DinfError } from "./api/wire";
+export type { Envelope, ExecOptions, IntMode, JsValue, SqlExecutorLike, WireError, WireResult, WireStatement } from "./api/wire";
