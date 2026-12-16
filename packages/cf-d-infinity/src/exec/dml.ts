@@ -213,81 +213,147 @@ function validateAndCoerceRow(
   return true;
 }
 
-interface ConflictHit {
-  readonly kind: "pk" | "unique";
-  readonly constraintSlots: readonly number[];
-  readonly existingDataKey: Uint8Array;
-  readonly existingSlots: SqlValue[];
+/** 一意性を課す制約 1 つ (d/ キーの主キーか、一意索引)。 */
+interface UniqueConstraint {
+  /** 一意索引。未指定なら d/ キーの主キー (IPK・hidden rowid・WITHOUT ROWID の主キー)。 */
+  readonly index?: IndexSchema;
+  readonly slots: readonly number[];
   readonly label: string;
 }
 
-/** 新規行 `newSlots` が既存行 (`selfDataKey` を除く) と PK / UNIQUE 衝突するすべての行を検出する。 */
+interface ConflictHit {
+  readonly constraint: UniqueConstraint;
+  readonly existingDataKey: Uint8Array;
+  readonly existingSlots: SqlValue[];
+}
+
+function constraintLabel(table: TableSchema, slots: readonly number[]): string {
+  const names = slots.map(
+    (slot) => `${table.name}.${table.columns.find((c) => c.slotIndex === slot)?.name ?? "rowid"}`,
+  );
+  return `UNIQUE constraint failed: ${names.join(", ")}`;
+}
+
+function sameSlotSet(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== b.length) return false;
+  const set = new Set(a);
+  return b.every((s) => set.has(s));
+}
+
+/**
+ * SQLite と同じ順で一意性の制約を並べる (`sqlite3GenerateConstraintChecks`)。最初に衝突した制約が
+ * UPSERT の対象選択・ABORT のエラー表示を決めるため、この順は結果の一部である。
+ * - 一意索引は作成の逆順 (SQLite は新しい索引を表の索引リストの先頭へ繋ぐ)。
+ * - UPSERT の対象になった制約は、ON CONFLICT 句の順に先頭へ出す。
+ * - rowid 表の rowid (IPK・hidden rowid) は最初に検査する。ただし最初の ON CONFLICT 句の対象が rowid 以外なら、
+ *   対象になった一意索引をすべて検査した後、残りの索引の前に検査する (後の句が rowid を対象にしても同じ位置)。
+ * - WITHOUT ROWID の主キーは SQLite では索引の 1 つで、ふつう最初に作られるため、対象でなければ最後に検査する
+ *   (主キーを UNIQUE より後に宣言した WITHOUT ROWID 表では SQLite と順が違う。カタログが作成順を持たないため。
+ *   test/open/without-rowid-pk-check-order.test.ts)。
+ */
+function constraintCheckOrder(
+  table: TableSchema,
+  upserts: readonly BoundUpsertClause[],
+): UniqueConstraint[] {
+  const pkSlots = table.pkColumns.map((c) => c.slotIndex);
+  const pk: UniqueConstraint = { slots: pkSlots, label: constraintLabel(table, pkSlots) };
+  const indexes: UniqueConstraint[] = table.indexes
+    .filter((idx) => idx.kind === "unique" && idx.state !== "absent")
+    .reverse()
+    .map((idx) => {
+      const slots = idx.keyColumns.map((c) => c.slotIndex);
+      return { index: idx, slots, label: constraintLabel(table, slots) };
+    });
+
+  const targeted: UniqueConstraint[] = [];
+  for (const u of upserts) {
+    if (!u.targetSlotIndexes) continue;
+    const c = [pk, ...indexes].find((x) => sameSlotSet(x.slots, u.targetSlotIndexes!));
+    if (c && !targeted.includes(c)) targeted.push(c);
+  }
+  const rest = indexes.filter((c) => !targeted.includes(c));
+  if (table.rowidMode === "without_rowid") {
+    return [...targeted, ...rest, ...(targeted.includes(pk) ? [] : [pk])];
+  }
+  const targetedIndexes = targeted.filter((c) => c !== pk);
+  const first = upserts[0];
+  const rowidDeferred = first?.targetSlotIndexes !== undefined && !sameSlotSet(first.targetSlotIndexes, pkSlots);
+  return rowidDeferred ? [...targetedIndexes, pk, ...rest] : [pk, ...targetedIndexes, ...rest];
+}
+
+/**
+ * 新しい行 `newSlots` が既存行 (`selfDataKey` の行を除く) と衝突する制約を、`order` の順にすべて返す。
+ * 同じ既存行と複数の制約で衝突する場合も制約ごとに 1 件ずつ返す (UPSERT の対象制約を見落とさないため)。
+ * NULL (と NaN) を含む一意索引の値は SQLite と同じく衝突しない。
+ */
 async function detectConflicts(
   txn: TxnHandle,
   table: TableSchema,
   newSlots: readonly SqlValue[],
+  order: readonly UniqueConstraint[],
   selfDataKey?: Uint8Array,
 ): Promise<ConflictHit[]> {
   const hits: ConflictHit[] = [];
-  const seenKeys: Uint8Array[] = [];
+  const rowCache = new Map<string, SqlValue[] | null>();
+  const readRow = async (dataKey: Uint8Array): Promise<SqlValue[] | null> => {
+    const hex = bytesToHex(dataKey);
+    if (rowCache.has(hex)) return rowCache.get(hex)!;
+    const raw = await txn.getPoint(dataKey);
+    const row = raw === null ? null : decodeFullTableRow(raw, table);
+    rowCache.set(hex, row);
+    return row;
+  };
 
-  const alreadySeen = (k: Uint8Array): boolean => seenKeys.some((s) => bytesEqual(s, k));
-
-  // 1. 主キー (`d/`) 衝突検査
-  const newDataKey = encodeRowDataKey(table, newSlots);
-  if (!selfDataKey || !bytesEqual(newDataKey, selfDataKey)) {
-    const existingRaw = await txn.getPoint(newDataKey);
-    if (existingRaw !== null) {
-      seenKeys.push(newDataKey);
-      hits.push({
-        kind: "pk",
-        constraintSlots: table.pkColumns.map((c) => c.slotIndex),
-        existingDataKey: newDataKey,
-        existingSlots: decodeFullTableRow(existingRaw, table),
-        label: `UNIQUE constraint failed: ${table.name}.${table.pkColumns.map((c) => table.columns.find((col) => col.slotIndex === c.slotIndex)?.name ?? "rowid").join(", ")}`,
-      });
+  for (const c of order) {
+    let targetDataKey: Uint8Array;
+    if (!c.index) {
+      targetDataKey = encodeRowDataKey(table, newSlots);
+    } else {
+      const ent = encodeIndexEntryForRow(table, c.index, newSlots);
+      if (ent.hasNull) continue;
+      const existingIdxRaw = await txn.getPoint(ent.key);
+      if (existingIdxRaw === null) continue;
+      // 一意エントリの値 `[...uniqueValues, ...pkValues]` から対象データ行の主キーを得る。
+      const decoded = decodeRow(existingIdxRaw);
+      const pkVals = decoded.slice(c.index.keyColumns.length, c.index.keyColumns.length + table.pkColumns.length);
+      const pkDirs = table.pkColumns.map((pk) => pk.dir);
+      const pkColls = table.pkColumns.map((pk) => pk.collation);
+      const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
+      targetDataKey = encodeDataRowKey(slot, table.tableId, pkVals, pkDirs, pkColls);
     }
-  }
-
-  // 2. 一意索引 (`u/`) 衝突検査 (NULL を含む場合は SQLite 仕様上衝突しない)
-  for (const idx of table.indexes) {
-    if (idx.kind !== "unique" || idx.state === "absent") continue;
-    const ent = encodeIndexEntryForRow(table, idx, newSlots);
-    if (ent.hasNull) continue;
-    const existingIdxRaw = await txn.getPoint(ent.key);
-    if (existingIdxRaw === null) continue;
-
-    // 既存の一意エントリから対象データ行の PK を取得し本体行を読む
-    const decoded = decodeRow(existingIdxRaw);
-    const pkVals = decoded.slice(idx.keyColumns.length, idx.keyColumns.length + table.pkColumns.length);
-    const pkDirs = table.pkColumns.map((c) => c.dir);
-    const pkColls = table.pkColumns.map((c) => c.collation);
-    const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
-    const targetDataKey = encodeDataRowKey(slot, table.tableId, pkVals, pkDirs, pkColls);
-
     if (selfDataKey && bytesEqual(targetDataKey, selfDataKey)) continue;
-    if (alreadySeen(targetDataKey)) continue;
-
-    const existingRowRaw = await txn.getPoint(targetDataKey);
-    if (existingRowRaw === null) continue;
-    seenKeys.push(targetDataKey);
-    hits.push({
-      kind: "unique",
-      constraintSlots: idx.keyColumns.map((c) => c.slotIndex),
-      existingDataKey: targetDataKey,
-      existingSlots: decodeFullTableRow(existingRowRaw, table),
-      label: `UNIQUE constraint failed: ${table.name}.${idx.keyColumns.map((c) => table.columns.find((col) => col.slotIndex === c.slotIndex)?.name ?? "").join(", ")}`,
-    });
+    const existingSlots = await readRow(targetDataKey);
+    if (existingSlots === null) continue;
+    hits.push({ constraint: c, existingDataKey: targetDataKey, existingSlots });
   }
-
   return hits;
 }
 
-function upsertMatchesConflict(upsert: BoundUpsertClause, hit: ConflictHit): boolean {
-  if (!upsert.targetSlotIndexes) return true;
-  if (upsert.targetSlotIndexes.length !== hit.constraintSlots.length) return false;
-  const targetSet = new Set(upsert.targetSlotIndexes);
-  return hit.constraintSlots.every((s) => targetSet.has(s));
+/** 衝突した既存行を重複なく返す (OR REPLACE の削除用)。 */
+function distinctHitRows(hits: readonly ConflictHit[]): SqlValue[][] {
+  const seen = new Set<string>();
+  const rows: SqlValue[][] = [];
+  for (const h of hits) {
+    const hex = bytesToHex(h.existingDataKey);
+    if (seen.has(hex)) continue;
+    seen.add(hex);
+    rows.push(h.existingSlots);
+  }
+  return rows;
+}
+
+function bytesToHex(b: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < b.length; i++) out += b[i]!.toString(16).padStart(2, "0");
+  return out;
+}
+
+/** 衝突した制約に効く ON CONFLICT 句 (対象が一致する最初の句、なければ対象なしの句)。 */
+function upsertForConstraint(
+  upserts: readonly BoundUpsertClause[],
+  c: UniqueConstraint,
+): BoundUpsertClause | undefined {
+  return upserts.find((u) => !u.targetSlotIndexes || sameSlotSet(u.targetSlotIndexes, c.slots));
 }
 
 async function evalReturningRow(
@@ -422,6 +488,8 @@ export async function executeInsert(
     sourceRows = await collectPlanRows(phys, rt);
   }
 
+  const checkOrder = constraintCheckOrder(table, stmt.upserts);
+  const updateCheckOrder = constraintCheckOrder(table, []);
   const sp = txn.createSavepoint();
   const returned = makeReturnedCollector(maxBytes);
   let changes = 0;
@@ -439,16 +507,11 @@ export async function executeInsert(
         }
       }
 
-      // rowid / IPK 自動採番
-      if (table.rowidMode === "hidden_rowid") {
-        const rid = await txn.allocateRowid(table.tableId);
-        slots[0] = sqlInt(rid);
-      } else if (table.rowidMode === "ipk") {
-        const pkSlot = table.pkColumns[0]!.slotIndex;
-        if (slots[pkSlot] === null) {
-          const rid = await txn.allocateRowid(table.tableId);
-          slots[pkSlot] = sqlInt(rid);
-        }
+      // rowid / IPK: 明示値は整数へ厳密変換し (非整数は datatype mismatch)、NULL なら自動採番する。
+      if (table.rowidMode === "hidden_rowid" || table.rowidMode === "ipk") {
+        const rowidSlot = table.pkColumns[0]!.slotIndex;
+        const explicit = coerceIpkValue(slots[rowidSlot] ?? null);
+        slots[rowidSlot] = explicit ?? sqlInt(await txn.allocateRowid(table.tableId));
       }
 
       // 型親和性 + IPK 非 NULL + NOT NULL 検証
@@ -456,67 +519,59 @@ export async function executeInsert(
         continue; // OR IGNORE
       }
 
-      // PK / UNIQUE 衝突検査
-      const hits = await detectConflicts(txn, table, slots);
+      // PK / UNIQUE 衝突検査 (SQLite と同じ制約順。最初の衝突が UPSERT 句の選択とエラー表示を決める)
+      const hits = await detectConflicts(txn, table, slots, checkOrder);
       if (hits.length > 0) {
-        // ON CONFLICT (UPSERT) があれば先に適用
-        let handledByUpsert = false;
-        if (stmt.upserts.length > 0) {
-          const primaryHit = hits[0]!;
-          const matchingUpsert = stmt.upserts.find((u) => upsertMatchesConflict(u, primaryHit));
-          if (matchingUpsert) {
-            handledByUpsert = true;
-            if (matchingUpsert.action === "NOTHING") {
-              continue;
-            }
-            // DO UPDATE SET ... [WHERE ...]
-            const evalRow = [...primaryHit.existingSlots, ...slots];
-            if (matchingUpsert.where) {
-              const condVal = exprContainsSubquery(matchingUpsert.where)
-                ? await evalExprAsync(matchingUpsert.where, evalRow, ctx)
-                : evalExprSync(matchingUpsert.where, evalRow, ctx);
-              if (toSqliteBool(condVal) !== true) {
-                continue;
+        const firstHit = hits[0]!;
+        const upsert = upsertForConstraint(stmt.upserts, firstHit.constraint);
+        if (upsert) {
+          if (upsert.action === "NOTHING") continue;
+          // DO UPDATE SET ... [WHERE ...]: 衝突した行を UPDATE する (挿入しようとした行は捨てる)。
+          const evalRow = [...firstHit.existingSlots, ...slots];
+          if (upsert.where) {
+            const condVal = exprContainsSubquery(upsert.where)
+              ? await evalExprAsync(upsert.where, evalRow, ctx)
+              : evalExprSync(upsert.where, evalRow, ctx);
+            if (toSqliteBool(condVal) !== true) continue;
+          }
+          const updatedSlots = [...firstHit.existingSlots];
+          await applyAssignmentsInPlace(upsert.assignments ?? [], evalRow, updatedSlots, ctx);
+          if (!validateAndCoerceRow(table, updatedSlots, stmt.conflictAction)) continue;
+          const updateHits = await detectConflicts(
+            txn,
+            table,
+            updatedSlots,
+            updateCheckOrder,
+            firstHit.existingDataKey,
+          );
+          if (updateHits.length > 0) {
+            if (stmt.conflictAction === "IGNORE") continue;
+            if (stmt.conflictAction === "REPLACE") {
+              for (const row of distinctHitRows(updateHits)) {
+                txn.stageWrites(buildDeleteOpsForRow(table, row));
               }
-            }
-            const updatedSlots = [...primaryHit.existingSlots];
-            await applyAssignmentsInPlace(matchingUpsert.assignments ?? [], evalRow, updatedSlots, ctx);
-            if (!validateAndCoerceRow(table, updatedSlots, stmt.conflictAction)) {
-              continue;
-            }
-            const updateHits = await detectConflicts(txn, table, updatedSlots, primaryHit.existingDataKey);
-            if (updateHits.length > 0) {
-              if (stmt.conflictAction === "IGNORE") continue;
-              if (stmt.conflictAction === "REPLACE") {
-                for (const uh of updateHits) {
-                  txn.stageWrites(buildDeleteOpsForRow(table, uh.existingSlots));
-                }
-              } else {
-                throw new ConstraintError(updateHits[0]!.label);
-              }
-            }
-            txn.stageWrites([
-              ...buildDeleteOpsForRow(table, primaryHit.existingSlots),
-              ...buildInsertOpsForRow(table, updatedSlots),
-            ]);
-            changes++;
-            if (stmt.returning) {
-              returned.push(await evalReturningRow(stmt.returning, updatedSlots, ctx));
+            } else {
+              throw new ConstraintError(updateHits[0]!.constraint.label);
             }
           }
-        }
-
-        if (handledByUpsert) continue;
-
-        if (stmt.conflictAction === "IGNORE") {
+          txn.stageWrites([
+            ...buildDeleteOpsForRow(table, firstHit.existingSlots),
+            ...buildInsertOpsForRow(table, updatedSlots),
+          ]);
+          changes++;
+          if (stmt.returning) {
+            returned.push(await evalReturningRow(stmt.returning, updatedSlots, ctx));
+          }
           continue;
         }
+
+        if (stmt.conflictAction === "IGNORE") continue;
         if (stmt.conflictAction === "REPLACE") {
-          for (const h of hits) {
-            txn.stageWrites(buildDeleteOpsForRow(table, h.existingSlots));
+          for (const row of distinctHitRows(hits)) {
+            txn.stageWrites(buildDeleteOpsForRow(table, row));
           }
         } else {
-          throw new ConstraintError(hits[0]!.label);
+          throw new ConstraintError(firstHit.constraint.label);
         }
       }
 
@@ -596,6 +651,7 @@ export async function executeUpdate(
   const matchedRows = await collectPlanRows(targetPhys, rt);
 
   // 2. 文単位 Savepoint の下で更新を適用
+  const checkOrder = constraintCheckOrder(table, []);
   const sp = txn.createSavepoint();
   const returned = makeReturnedCollector(maxBytes);
   let changes = 0;
@@ -615,15 +671,15 @@ export async function executeUpdate(
         continue;
       }
 
-      const hits = await detectConflicts(txn, table, newSlots, dataKey);
+      const hits = await detectConflicts(txn, table, newSlots, checkOrder, dataKey);
       if (hits.length > 0) {
         if (stmt.conflictAction === "IGNORE") continue;
         if (stmt.conflictAction === "REPLACE") {
-          for (const h of hits) {
-            txn.stageWrites(buildDeleteOpsForRow(table, h.existingSlots));
+          for (const row of distinctHitRows(hits)) {
+            txn.stageWrites(buildDeleteOpsForRow(table, row));
           }
         } else {
-          throw new ConstraintError(hits[0]!.label);
+          throw new ConstraintError(hits[0]!.constraint.label);
         }
       }
 

@@ -129,6 +129,46 @@ function bindSetAssignments(
   return assignments;
 }
 
+const ROWID_ALIASES: ReadonlySet<string> = new Set(["rowid", "_rowid_", "oid"]);
+
+/**
+ * INSERT の列名・ON CONFLICT 対象の列名を解決する。ユーザ列に同じ名前がなければ、`rowid` / `_rowid_` / `oid`
+ * (ASCII 大文字小文字無視) は SQLite と同じく rowid を指す: IPK 表ではその列、hidden rowid 表では
+ * スロット 0 の隠し rowid (columnId 0, INTEGER)。WITHOUT ROWID 表には rowid がないので解決しない。
+ */
+function resolveInsertColumn(table: TableSchema, name: string): ColumnSchema | undefined {
+  const folded = asciiFold(name);
+  const col = table.columns.find((c) => asciiFold(c.name) === folded);
+  if (col) return col;
+  if (!ROWID_ALIASES.has(folded)) return undefined;
+  if (table.rowidMode === "ipk") {
+    return table.columns.find((c) => c.columnId === table.pkColumns[0]!.columnId);
+  }
+  if (table.rowidMode === "hidden_rowid") {
+    return {
+      columnId: 0,
+      name: "rowid",
+      slotIndex: 0,
+      declaredType: "INTEGER",
+      affinity: "INTEGER",
+      collation: "BINARY",
+      notNull: false,
+      defaultValue: null,
+    };
+  }
+  return undefined;
+}
+
+/** ON CONFLICT の対象列集合が主キー (d/ キー) か一意索引のどれかと一致するか (SQLite は一致しなければ準備時に拒否する)。 */
+function conflictTargetMatchesConstraint(table: TableSchema, slots: readonly number[]): boolean {
+  const target = new Set(slots);
+  const same = (cs: readonly number[]) => cs.length === target.size && cs.every((s) => target.has(s));
+  if (same(table.pkColumns.map((c) => c.slotIndex))) return true;
+  return table.indexes.some(
+    (idx) => idx.kind === "unique" && idx.state !== "absent" && same(idx.keyColumns.map((c) => c.slotIndex)),
+  );
+}
+
 export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
   const clauses = stmt.clauses as Node[];
   let activeState = state;
@@ -184,7 +224,7 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
   if (insertClause.columns) {
     const colIds = insertClause.columns.expr.items as Node[];
     targetColumns = colIds.map((id) => {
-      const col = table.columns.find((c) => asciiFold(c.name) === asciiFold(id.name));
+      const col = resolveInsertColumn(table, id.name as string);
       if (!col) throw new SqlError(`table ${table.name} has no column named ${id.name}`);
       return col;
     });
@@ -221,10 +261,13 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
         if (e.type !== "identifier") {
           throw new UnsupportedError("expression conflict target in ON CONFLICT");
         }
-        const col = table.columns.find((c) => asciiFold(c.name) === asciiFold(e.name));
+        const col = resolveInsertColumn(table, e.name as string);
         if (!col) throw new SqlError(`no such column: ${e.name}`);
         return col.slotIndex;
       });
+      if (!conflictTargetMatchesConstraint(table, targetSlotIndexes)) {
+        throw new SqlError("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint");
+      }
     }
     if (u.action.type === "upsert_action_nothing") {
       return { targetSlotIndexes, action: "NOTHING" };

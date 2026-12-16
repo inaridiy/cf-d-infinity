@@ -8,12 +8,17 @@
 // 規則 2 / 規則 4: 行の配置 (Region 分割数・境界) によって結果やエラーが変化してはならない。
 
 import { describe, expect, it } from "vitest";
-import { KEY_PREFIX_DATA } from "../src/codec/key";
+import { getValue } from "../src/batch";
+import { KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX, compareBytes } from "../src/codec/key";
+import type { KeySpan } from "../src/contracts/phase1";
 import { ConflictError, ConstraintError, ResourceLimitError, SqlError, StaleSchemaError } from "../src/errors";
 import { compareHlc } from "../src/hlc";
 import { SqlEngine } from "../src/exec/engine";
-import type { V2CoprocessorPlan } from "../src/sql/plan";
+import { bindSingleStatement } from "../src/sql/binder";
+import { optimizeAndPlan } from "../src/sql/optimizer";
+import type { PhysicalPlan, V2CoprocessorPlan } from "../src/sql/plan";
 import { sqlInt, sqlText, type SqlValue } from "../src/value";
+import { onAll } from "./open/helpers";
 import { SqliteOracle, compareStrictResults } from "./oracle/sqlite-oracle";
 import {
   InMemTxnClient,
@@ -610,5 +615,473 @@ describe("3-way placement equivalence oracle (SQLite vs 1-Region NoOpt vs 4-16 R
     // DML materialized buffer (UPDATE / DELETE)
     await expect(tight.run("UPDATE big SET grp = grp + 1")).rejects.toThrow(ResourceLimitError);
     await expect(tight.run("DELETE FROM big")).rejects.toThrow(ResourceLimitError);
+  });
+});
+
+// ---- Phase 1 ゲート硬化 Track B の規則 2 オラクル ----
+//
+// いずれも先に失敗を確認してから直した欠陥の検出器。エラーになる文は SQLite と同じ文言まで比べる
+// (UPSERT の対象選択や制約の検査順はエラーの表示に出るため)。
+
+/** 3 環境で同じ文を流し、SQLite が失敗すれば両方が同じ文言で失敗し、成功すれば厳密に同じ結果を返すことを確かめる。 */
+async function sameOutcome(
+  env: ThreeWayEnv,
+  sql: string,
+  opts: { params?: readonly SqlValue[]; sortMode?: "nosort" | "rowsort" } = {},
+): Promise<void> {
+  const params = opts.params ?? [];
+  const attempt = async <T>(f: () => Promise<T> | T): Promise<{ ok: T } | { err: string }> => {
+    try {
+      return { ok: await f() };
+    } catch (e) {
+      return { err: (e as Error).message };
+    }
+  };
+  const o = await attempt(() => env.oracle.run(sql, params));
+  const s = await attempt(() => env.engineSingle.run(sql, params));
+  const m = await attempt(() => env.engineMulti.run(sql, params));
+  if ("err" in o) {
+    expect("err" in s ? s.err : "(succeeded)", `1-region on:\n${sql}`).toBe(o.err);
+    expect("err" in m ? m.err : "(succeeded)", `multi-region on:\n${sql}`).toBe(o.err);
+    return;
+  }
+  if ("err" in s) throw new Error(`1-region unexpected error on:\n${sql}\nError: ${s.err}`);
+  if ("err" in m) throw new Error(`multi-region unexpected error on:\n${sql}\nError: ${m.err}`);
+  const sortMode = opts.sortMode ?? "nosort";
+  for (const [label, res] of [
+    ["1-region", s.ok],
+    ["multi-region", m.ok],
+  ] as const) {
+    const cmp = compareStrictResults(o.ok, res, { sortMode });
+    if (!cmp.ok) throw new Error(`${label} vs SQLite mismatch on:\n${sql}\nDiff: ${cmp.diff}`);
+  }
+}
+
+describe("Phase 1 gate hardening Track B oracles (SQLite vs 1-Region vs 4-16 Regions)", () => {
+  it("SUM/TOTAL/AVG は正確な和を 1 回だけ丸め、Region 数・分割境界に依らず SQLite と一致する", async () => {
+    for (const [seed, regions] of [
+      [11, 4],
+      [12, 9],
+      [13, 16],
+    ] as const) {
+      const env = createThreeWayEnv(seed, regions, 3);
+      try {
+        // 2 進で正確でない REAL を 40 行。部分和の切れ目は Region 境界とページ境界 (3 行) で変わる。
+        await env.execAll("CREATE TABLE ev (v INTEGER, r REAL)");
+        for (let i = 0; i < 40; i++) {
+          await env.execAll(`INSERT INTO ev VALUES (${(i * 13) % 17}, ${i}.0 / 3)`);
+        }
+        await env.query3Way("SELECT v, sum(r), total(r), avg(r), count(r) FROM ev GROUP BY v ORDER BY v");
+        await env.query3Way("SELECT sum(r), total(r), avg(r), sum(r * 7.1), avg(r / 9) FROM ev");
+
+        // 型の付かない列で記憶域クラスを保ったまま、群ごとに 1 つの性質を確かめる。
+        await env.execAll("CREATE TABLE s (g INTEGER, x)");
+        const groups: [number, string[]][] = [
+          [1, ["0.1", "0.2", "0.3"]], // 補償和: 0.6 (素朴な和は 0.6000000000000001)
+          [2, ["9223372036854775807", "-9223372036854775808"]], // sum は INTEGER -1、total -1.0、avg -0.5
+          [3, ["1e308", "1", "-1e308"]], // 大きな打ち消し: 1.0
+          [4, ["'12'", "' 7 '", "3"]], // 整数表記の TEXT は整数として数える: INTEGER 22
+          [5, ["'true'", "'abc'"]], // 非数値 TEXT は REAL 0.0
+          [6, ["x'3132'", "1"]], // BLOB は常に実数 (先頭の数値接頭辞): 13.0
+          [7, ["'12.0'", "'1e2'", "'12abc'", "3"]], // 整数でない TEXT は REAL: 127.0
+          [8, ["'9223372036854775808'", "1"]], // int64 を超える整数表記は REAL
+          [9, ["NULL", "NULL"]], // sum NULL・total 0.0・avg NULL
+          [10, ["4.9406564584124654e-324", "4.9406564584124654e-324", "-0.0"]], // 非正規数の正確な和
+          [11, ["1e308", "1e308"]], // 正しく溢れて Inf
+          [12, ["0.1", "7", "0.7", "-3"]], // 整数と実数の混在
+        ];
+        for (const [g, xs] of groups) {
+          for (const x of xs) await env.execAll(`INSERT INTO s VALUES (${g}, ${x})`);
+        }
+        await env.query3Way(
+          "SELECT g, sum(x), typeof(sum(x)), total(x), typeof(total(x)), avg(x), count(x) FROM s GROUP BY g ORDER BY g",
+        );
+        await env.query3Way("SELECT g, sum(DISTINCT x), typeof(sum(DISTINCT x)) FROM s GROUP BY g ORDER BY g");
+        await env.query3Way("SELECT sum(x), total(x), avg(x) FROM s WHERE g IN (1, 3, 12)");
+        await env.query3Way("SELECT sum(x), typeof(sum(x)) FROM s WHERE g IN (4, 9)");
+        await env.query3Way("SELECT total(x), sum(x) FROM s WHERE g = 99");
+        // 未確定の書込がある取引の中 (Coprocessor を使わず scanKv で全集約する経路) でも同じ値になる。
+        await env.execAll("BEGIN");
+        await env.execAll("INSERT INTO ev VALUES (3, 0.1), (3, 0.2), (99, 1e308), (99, 1), (99, -1e308)");
+        await env.query3Way("SELECT v, sum(r), total(r), avg(r) FROM ev GROUP BY v ORDER BY v");
+        await env.execAll("COMMIT");
+        await env.query3Way("SELECT v, sum(r), total(r), avg(r) FROM ev GROUP BY v ORDER BY v");
+      } finally {
+        env.close();
+      }
+    }
+  });
+
+  it("途中で float64 や int64 の範囲を超える和は SQLite では走査順依存なので、配置の間で一致することだけを確かめる", async () => {
+    const env = createThreeWayEnv(21, 12, 3);
+    try {
+      await env.execAll("CREATE TABLE o (g INTEGER, x)");
+      for (const [g, x] of [
+        [1, "1e308"],
+        [1, "1e308"],
+        [1, "-1e308"], // 正確な和は 1e308 (SQLite は順により Inf)
+        [2, "9223372036854775807"],
+        [2, "1"],
+        [2, "-1"], // 全体和は int64 に収まる (SQLite は途中溢れでエラーになりうる)
+        [3, "9223372036854775807"],
+        [3, "1"], // 全体和が溢れる: どの配置でも integer overflow
+      ] as const) {
+        await env.execAll(`INSERT INTO o VALUES (${g}, ${x})`);
+      }
+      await env.queryPlacement2Way("SELECT g, sum(x), total(x), avg(x) FROM o WHERE g IN (1, 2) GROUP BY g ORDER BY g");
+      await env.queryPlacement2Way("SELECT sum(x) FROM o WHERE g = 3");
+      await expect(env.engineMulti.run("SELECT sum(x) FROM o WHERE g = 3")).rejects.toThrow("integer overflow");
+      const r = await env.engineMulti.run("SELECT sum(x), typeof(sum(x)) FROM o WHERE g IN (1, 2) GROUP BY g ORDER BY g");
+      expect(r.rows).toEqual([
+        [{ tag: "real", value: 1e308 }, sqlText("real")],
+        [sqlInt(9223372036854775807n), sqlText("integer")],
+      ]);
+    } finally {
+      env.close();
+    }
+  });
+
+  it("ADD COLUMN の DEFAULT は列の親和性を適用した値で旧行・新行・索引に現れる", async () => {
+    const env = createThreeWayEnv(31, 8, 3);
+    try {
+      await env.execAll("CREATE TABLE d (k INTEGER PRIMARY KEY, x TEXT)");
+      for (let k = 1; k <= 12; k++) await env.execAll(`INSERT INTO d VALUES (${k}, 'old${k}')`);
+      await env.execAll("ALTER TABLE d ADD COLUMN c INTEGER DEFAULT '42'");
+      await env.execAll("ALTER TABLE d ADD COLUMN r REAL DEFAULT '3.5'");
+      await env.execAll("ALTER TABLE d ADD COLUMN t TEXT DEFAULT 123");
+      await env.execAll("ALTER TABLE d ADD COLUMN n NUMERIC DEFAULT '1e2'");
+      await env.execAll("ALTER TABLE d ADD COLUMN i2 INTEGER DEFAULT 2.0");
+      await env.execAll("ALTER TABLE d ADD COLUMN z REAL DEFAULT -0.0");
+      for (let k = 13; k <= 18; k++) await env.execAll(`INSERT INTO d (k, x) VALUES (${k}, 'new${k}')`);
+      await env.execAll("INSERT INTO d (k, x, c, t) VALUES (19, 'explicit', '7', 8)");
+      await env.execAll("CREATE INDEX d_c ON d (c)");
+      await env.execAll("CREATE INDEX d_t ON d (t, n)");
+      await env.execAll("CREATE UNIQUE INDEX d_kc ON d (c, k)");
+
+      const cols = "k, c, typeof(c), r, typeof(r), t, typeof(t), n, typeof(n), i2, typeof(i2), z";
+      await env.query3Way(`SELECT ${cols} FROM d ORDER BY k`);
+      // 索引経由と全走査が同じ行を返すこと (旧行の索引エントリが TEXT '42' で作られていれば外れる)。
+      for (const where of ["c = 42", "+c = 42", "c = '42'", "t = '123'", "+t = '123'", "t = 123 AND n = 100", "c > 40"]) {
+        await env.query3Way(`SELECT k FROM d WHERE ${where} ORDER BY k`);
+      }
+      await env.query3Way("SELECT c, count(*) FROM d GROUP BY c ORDER BY c");
+    } finally {
+      env.close();
+    }
+  });
+
+  it("制約索引は表に従属する: RENAME 後に旧名で作り直せる・DROP INDEX できない・sqlite_ 名と表名の索引は拒否", async () => {
+    const env = createThreeWayEnv(41, 6, 3);
+    try {
+      const steps = [
+        "CREATE TABLE t1 (id INTEGER PRIMARY KEY, u TEXT UNIQUE)",
+        "INSERT INTO t1 VALUES (1, 'a'), (2, 'b')",
+        "DROP INDEX sqlite_autoindex_t1_1",
+        "ALTER TABLE t1 RENAME TO t2",
+        "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v TEXT UNIQUE)",
+        "INSERT INTO t1 VALUES (1, 'a'), (2, 'b')",
+        "INSERT INTO t2 (id, u) VALUES (3, 'a')",
+        "INSERT INTO t1 (id, v) VALUES (3, 'b')",
+        "INSERT INTO t2 (id, u) VALUES (3, 'c')",
+        "SELECT id, u FROM t2 ORDER BY id",
+        "SELECT id, v FROM t1 ORDER BY id",
+        "DROP INDEX sqlite_autoindex_t2_1",
+        "DROP INDEX sqlite_autoindex_t1_1",
+        "CREATE TABLE sqlite_foo (x)",
+        "CREATE TABLE SQLite_Foo (x)",
+        "CREATE INDEX sqlite_i ON t1 (v)",
+        "CREATE INDEX IF NOT EXISTS sqlite_i ON t1 (v)",
+        "ALTER TABLE t2 RENAME TO sqlite_t2",
+        "CREATE INDEX t2 ON t1 (v)",
+        "CREATE INDEX IF NOT EXISTS t2 ON t1 (v)",
+        "CREATE INDEX t1_v ON t1 (v)",
+        "CREATE INDEX IF NOT EXISTS t1_v ON t1 (id)",
+        "CREATE INDEX t1_v ON t1 (id)",
+        "CREATE TABLE t1_v (x)",
+        "ALTER TABLE t2 RENAME TO t1_v",
+        "DROP INDEX t1_v",
+        "SELECT v FROM t1 WHERE v = 'b'",
+        // 複合主キーの hidden rowid 表: 主キーの制約索引も落とせず、RENAME 後の作り直しで衝突しない。
+        "CREATE TABLE h (a INTEGER, b TEXT, PRIMARY KEY (a, b))",
+        "DROP INDEX sqlite_autoindex_h_1",
+        "ALTER TABLE h RENAME TO h_old",
+        "CREATE TABLE h (a INTEGER, b TEXT, PRIMARY KEY (a, b))",
+        "INSERT INTO h VALUES (1, 'x'), (1, 'y')",
+        "INSERT INTO h VALUES (1, 'x')",
+        "INSERT INTO h_old VALUES (1, 'x')",
+        "INSERT INTO h_old VALUES (1, 'x')",
+      ];
+      for (const sql of steps) await sameOutcome(env, sql);
+    } finally {
+      env.close();
+    }
+  });
+
+  it("UPSERT は SQLite と同じ制約順で最初の衝突を選ぶ (対象制約優先・作成の逆順・IPK の後回し)", async () => {
+    const run = async (seed: number, setup: readonly string[], stmts: readonly string[]) => {
+      const env = createThreeWayEnv(seed, 4 + (seed % 9), 3);
+      try {
+        for (const sql of setup) await env.execAll(sql);
+        for (const sql of stmts) await sameOutcome(env, sql);
+      } finally {
+        env.close();
+      }
+    };
+    const u = ["CREATE TABLE u (a INTEGER UNIQUE, b INTEGER UNIQUE, v)", "INSERT INTO u VALUES (1, 10, 'r1'), (2, 20, 'r2')"];
+    const uq = "SELECT a, b, v FROM u ORDER BY a";
+    await run(51, u, ["INSERT INTO u VALUES (1, 20, 'x')", uq]);
+    await run(52, u, ["INSERT INTO u VALUES (1, 20, 'x') ON CONFLICT(a) DO UPDATE SET v = 'ta' RETURNING a, b, v", uq]);
+    await run(53, u, ["INSERT INTO u VALUES (3, 20, 'x') ON CONFLICT(a) DO UPDATE SET v = 'ta'", uq]);
+    await run(54, u, ["INSERT INTO u VALUES (1, 20, 'x') ON CONFLICT DO UPDATE SET v = 'catch'", uq]);
+    await run(55, u, [
+      "INSERT INTO u VALUES (1, 20, 'x') ON CONFLICT(b) DO UPDATE SET v = 'tb' ON CONFLICT(a) DO UPDATE SET v = 'ta'",
+      uq,
+    ]);
+    await run(56, u, [
+      "INSERT INTO u VALUES (1, 20, 'x') ON CONFLICT(a) DO UPDATE SET v = 'ta' ON CONFLICT(b) DO UPDATE SET v = 'tb'",
+      uq,
+    ]);
+    await run(57, u, ["INSERT INTO u VALUES (1, 20, 'x') ON CONFLICT(b) DO NOTHING ON CONFLICT DO UPDATE SET v = 'c'", uq]);
+    await run(58, u, ["INSERT INTO u VALUES (1, 20, 'x') ON CONFLICT(v) DO NOTHING", "INSERT INTO u VALUES (1, 20, 'x') ON CONFLICT(a, b) DO NOTHING"]);
+    await run(59, [...u, "CREATE UNIQUE INDEX uv ON u (v)"], [
+      "INSERT INTO u VALUES (1, 20, 'r2')",
+      "INSERT INTO u VALUES (3, 20, 'r1') ON CONFLICT DO UPDATE SET v = v || '!'",
+      uq,
+    ]);
+    // DO UPDATE の結果が別の行と衝突すれば ABORT (UPDATE と同じ検査)。
+    await run(60, u, ["INSERT INTO u VALUES (1, 30, 'x') ON CONFLICT(a) DO UPDATE SET b = 20", uq]);
+
+    const p = ["CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER UNIQUE, v)", "INSERT INTO p VALUES (1, 10, 'r1'), (2, 20, 'r2')"];
+    const pq = "SELECT id, a, v FROM p ORDER BY id";
+    await run(61, p, ["INSERT INTO p VALUES (1, 20, 'x')", pq]);
+    await run(62, p, ["INSERT INTO p VALUES (1, 20, 'x') ON CONFLICT(a) DO UPDATE SET v = 'by-a'", pq]);
+    await run(63, p, ["INSERT INTO p VALUES (1, 30, 'x') ON CONFLICT(a) DO UPDATE SET v = 'by-a'", pq]);
+    await run(64, p, ["INSERT INTO p VALUES (1, 20, 'x') ON CONFLICT DO UPDATE SET v = 'any'", pq]);
+    await run(65, p, [
+      "INSERT INTO p VALUES (1, 20, 'x') ON CONFLICT(a) DO NOTHING ON CONFLICT(id) DO UPDATE SET v = 'tid'",
+      pq,
+    ]);
+    await run(66, p, [
+      "INSERT INTO p VALUES (1, 20, 'x') ON CONFLICT(id) DO UPDATE SET v = 'tid' ON CONFLICT(a) DO UPDATE SET v = 'ta'",
+      pq,
+    ]);
+    await run(67, p, [
+      "INSERT INTO p VALUES (1, 30, 'x') ON CONFLICT(a) DO UPDATE SET v = 'ta' ON CONFLICT DO UPDATE SET v = 'catch'",
+      pq,
+    ]);
+    await run(68, p, ["INSERT INTO p VALUES (1, 20, 'x') ON CONFLICT(a) DO UPDATE SET id = 1", pq]);
+    await run(69, p, ["INSERT INTO p VALUES (1, 20, 'x') ON CONFLICT(rowid) DO UPDATE SET v = 'rid'", pq]);
+    await run(70, p, ["UPDATE p SET id = 2, a = 10 WHERE id = 1", "UPDATE OR REPLACE p SET a = 20 WHERE id = 1", pq]);
+    // rowid を後の句が対象にするときは、対象の制約の並び (句の順) の中で検査する (残りの索引より先)。
+    const p3 = [
+      "CREATE TABLE p3 (id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, v)",
+      "INSERT INTO p3 VALUES (1, 10, 100, 'r1'), (2, 20, 200, 'r2')",
+    ];
+    const p3q = "SELECT id, a, b, v FROM p3 ORDER BY id";
+    await run(78, p3, [
+      "INSERT INTO p3 VALUES (1, 30, 200, 'x') ON CONFLICT(a) DO NOTHING ON CONFLICT(id) DO UPDATE SET v = 'tid'",
+      p3q,
+    ]);
+    await run(79, p3, [
+      "INSERT INTO p3 VALUES (1, 30, 200, 'x') ON CONFLICT(a) DO NOTHING ON CONFLICT(id) DO UPDATE SET v = 'tid' ON CONFLICT DO UPDATE SET v = 'catch'",
+      p3q,
+    ]);
+    await run(80, p3, ["INSERT INTO p3 VALUES (1, 30, 200, 'x') ON CONFLICT(a) DO UPDATE SET v = 'ta'", p3q]);
+    // 後回しの rowid は、対象になった一意索引をすべて検査した後、残りの索引の前に検査する。
+    const p4 = [
+      "CREATE TABLE p4 (id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, c UNIQUE, v)",
+      "INSERT INTO p4 VALUES (1, 10, 100, 1000, 'r1'), (2, 20, 200, 2000, 'r2'), (3, 30, 300, 3000, 'r3')",
+    ];
+    const p4q = "SELECT id, a, b, c, v FROM p4 ORDER BY id";
+    for (const [seed, stmt] of [
+      [82, "INSERT INTO p4 VALUES (1, 40, 200, 4000, 'x') ON CONFLICT(a) DO NOTHING ON CONFLICT(b) DO UPDATE SET v = 'tb'"],
+      [83, "INSERT INTO p4 VALUES (1, 40, 400, 3000, 'x') ON CONFLICT(a) DO NOTHING ON CONFLICT DO UPDATE SET v = 'catch'"],
+      [84, "INSERT INTO p4 VALUES (1, 40, 200, 3000, 'x')"],
+      [85, "INSERT INTO p4 VALUES (5, 40, 200, 3000, 'x') ON CONFLICT(a) DO NOTHING ON CONFLICT DO UPDATE SET v = 'catch'"],
+      [86, "INSERT INTO p4 VALUES (5, 40, 200, 3000, 'x') ON CONFLICT(b) DO UPDATE SET v = 'tb' ON CONFLICT(c) DO UPDATE SET v = 'tc'"],
+      [87, "INSERT INTO p4 VALUES (5, 40, 200, 3000, 'x') ON CONFLICT(c) DO UPDATE SET v = 'tc' ON CONFLICT(b) DO UPDATE SET v = 'tb'"],
+    ] as const) {
+      await run(seed, p4, [stmt, p4q]);
+    }
+
+    // WITHOUT ROWID (主キーを先に宣言) と、複合主キーの hidden rowid 表。
+    const w = ["CREATE TABLE w (k TEXT PRIMARY KEY, a INTEGER UNIQUE, v) WITHOUT ROWID", "INSERT INTO w VALUES ('k1', 10, 'r1'), ('k2', 20, 'r2')"];
+    const wq = "SELECT k, a, v FROM w ORDER BY k";
+    await run(71, w, ["INSERT INTO w VALUES ('k1', 20, 'x')", wq]);
+    await run(72, w, ["INSERT INTO w VALUES ('k1', 20, 'x') ON CONFLICT DO UPDATE SET v = 'catch'", wq]);
+    await run(73, w, ["INSERT INTO w VALUES ('k1', 20, 'x') ON CONFLICT(k) DO UPDATE SET v = 'tk'", wq]);
+    const h = [
+      "CREATE TABLE h (a INTEGER, b INTEGER, v, PRIMARY KEY (a, b))",
+      "CREATE UNIQUE INDEX hv ON h (v)",
+      "INSERT INTO h VALUES (1, 1, 'r1'), (2, 2, 'r2')",
+    ];
+    const hq = "SELECT a, b, v FROM h ORDER BY a";
+    await run(74, h, ["INSERT INTO h VALUES (1, 1, 'r2')", hq]);
+    await run(75, h, ["INSERT INTO h VALUES (1, 1, 'r2') ON CONFLICT DO UPDATE SET v = 'catch'", hq]);
+    await run(76, h, ["INSERT INTO h VALUES (1, 1, 'r2') ON CONFLICT(a, b) DO UPDATE SET v = v || 'T'", hq]);
+    await run(77, h, ["INSERT INTO h VALUES (3, 3, 'r9'), (3, 3, 'r8')", "INSERT OR REPLACE INTO h VALUES (1, 1, 'r2')", hq]);
+  });
+
+  it("hidden rowid / IPK 表へ rowid・_rowid_・oid で明示値を挿入でき、同じ取引内の自動採番は max(rowid)+1 を超える", async () => {
+    const env = createThreeWayEnv(81, 10, 3);
+    try {
+      const steps = [
+        "CREATE TABLE h (v TEXT)",
+        "INSERT INTO h (rowid, v) VALUES (500, 'explicit')",
+        "INSERT INTO h (v) VALUES ('auto')",
+        "INSERT INTO h (OID, v) VALUES (7, 'oid')",
+        "INSERT INTO h (_rowid_, v) VALUES ('12', 'text int')",
+        "INSERT INTO h (rowid, v) VALUES (3.0, 'real int')",
+        "INSERT INTO h (rowid, v) VALUES (NULL, 'null means auto')",
+        "INSERT INTO h (rowid, v) VALUES (1.5, 'x')",
+        "INSERT INTO h (rowid, v) VALUES ('abc', 'x')",
+        "INSERT INTO h (rowid, v) VALUES (12, 'dup')",
+        "INSERT INTO h (rowid, v) VALUES (12, 'dup') ON CONFLICT(rowid) DO UPDATE SET v = 'upd'",
+        "INSERT OR IGNORE INTO h (rowid, v) VALUES (7, 'ignored')",
+        "INSERT OR REPLACE INTO h (rowid, v) VALUES (7, 'replaced')",
+        "SELECT rowid, v FROM h ORDER BY rowid",
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, v TEXT)",
+        "INSERT INTO p (rowid, v) VALUES (9, 'via rowid')",
+        "BEGIN",
+        "INSERT INTO p VALUES (100, 'x')",
+        "INSERT INTO p (v) VALUES ('auto'), ('auto2')",
+        "INSERT INTO h (rowid, v) VALUES (900, 'in txn')",
+        "INSERT INTO h (v) VALUES ('after 900')",
+        "COMMIT",
+        "SELECT id, v FROM p ORDER BY id",
+        "SELECT rowid, v FROM h ORDER BY rowid",
+        "CREATE TABLE w (k TEXT PRIMARY KEY, v) WITHOUT ROWID",
+        "INSERT INTO w (rowid, v) VALUES (1, 'x')",
+      ];
+      for (const sql of steps) await sameOutcome(env, sql);
+    } finally {
+      env.close();
+    }
+  });
+
+  it("reverse の Coprocessor 走査は複数 Region を endKey 降順に巡回し、1 Region と同じ降順を返す (d/・g/・u/)", async () => {
+    const setup = [
+      "CREATE TABLE rv (id INTEGER PRIMARY KEY, g INTEGER, u TEXT UNIQUE, pad TEXT)",
+      "CREATE INDEX rv_g ON rv (g DESC, pad)",
+    ];
+    const load = async (engine: SqlEngine) => {
+      for (const sql of setup) await engine.run(sql);
+      for (let i = 1; i <= 60; i++) {
+        await engine.run(`INSERT INTO rv VALUES (${i}, ${(i * 37) % 23}, 'u${String((i * 11) % 61).padStart(2, "0")}', 'p${i}')`);
+      }
+    };
+    const single = new InMemTxnClient({ regionSpans: SINGLE_REGION_SPANS, maxBatchRows: 3 });
+    await load(new SqlEngine(single));
+
+    // 実際のキーから分割点を選び、d/・g/・u/ のそれぞれの内側に Region 境界を置く。
+    const keysIn = (prefix: number): Uint8Array[] => {
+      const cur = single.getStore().openCursor(
+        { startKey: new Uint8Array([prefix]), endKey: new Uint8Array([prefix + 1]) },
+        single.currentReadTs(),
+      );
+      const out: Uint8Array[] = [];
+      for (let e = cur.next(); e; e = cur.next()) out.push(e.key);
+      cur.close();
+      return out;
+    };
+    const splits = [KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX]
+      .flatMap((prefix) => keysIn(prefix).filter((_, i) => i > 0 && i % 7 === 0))
+      .sort(compareBytes);
+    const spans: KeySpan[] = [];
+    let prev: Uint8Array = new Uint8Array([0x00]);
+    for (const cut of splits) {
+      spans.push({ startKey: prev, endKey: cut });
+      prev = cut;
+    }
+    spans.push({ startKey: prev, endKey: new Uint8Array([0xff]) });
+    expect(spans.length).toBeGreaterThan(12);
+    const multi = new InMemTxnClient({ regionSpans: spans, maxBatchRows: 3 });
+    await load(new SqlEngine(multi));
+
+    const findCopro = (plan: PhysicalPlan): Extract<PhysicalPlan, { kind: "coprocessor_scan" }> => {
+      if (plan.kind === "coprocessor_scan") return plan;
+      for (const v of Object.values(plan)) {
+        if (v && typeof v === "object" && "kind" in v && typeof (v as { kind: unknown }).kind === "string") {
+          try {
+            return findCopro(v as PhysicalPlan);
+          } catch {
+            // 他の枝を探す
+          }
+        }
+      }
+      throw new Error("no coprocessor_scan in plan");
+    };
+    const scanned: string[] = [];
+    const scanRows = async (client: InMemTxnClient, sql: string, reverse: boolean): Promise<SqlValue[][]> => {
+      const catalog = await client.getCatalog();
+      const stmt = bindSingleStatement(sql, catalog);
+      if (stmt.kind !== "query") throw new Error("query expected");
+      const copro = findCopro(optimizeAndPlan(stmt.plan, { params: [] }));
+      const plan = { ...(copro.coprocessorPlan as V2CoprocessorPlan), reverse };
+      scanned.push(`${plan.scanKind}:${plan.index?.kind ?? "table"}`);
+      const txn = await client.begin({ readOnly: true });
+      const rows: SqlValue[][] = [];
+      for await (const b of txn.execCoprocessor(copro.spans, () => plan)) {
+        for (let r = 0; r < b.rowCount; r++) {
+          rows.push(Array.from({ length: b.columns.length }, (_, c) => getValue(b, c, r)));
+        }
+      }
+      await txn.commit();
+      return rows;
+    };
+    for (const sql of [
+      "SELECT id, g, u FROM rv", // d/ の表走査
+      "SELECT g, pad FROM rv WHERE g >= 0", // g/ の被覆索引走査
+      "SELECT u FROM rv WHERE u >= 'u'", // u/ の被覆索引走査
+    ]) {
+      const forward = await scanRows(single, sql, false);
+      expect(forward.length, sql).toBe(60);
+      const expected = [...forward].reverse();
+      expect(await scanRows(single, sql, true), sql).toEqual(expected);
+      expect(await scanRows(multi, sql, true), sql).toEqual(expected);
+      expect(await scanRows(multi, sql, false), sql).toEqual(forward);
+    }
+    expect(multi.metrics.coprocessorRegionsTouched).toBeGreaterThan(12);
+    // 3 つの問合せが実際に d/ の表走査・g/ の大域索引・u/ の一意索引を Coprocessor で走査したこと。
+    expect([...new Set(scanned)]).toEqual(["table:table", "index_covering:global", "index_covering:unique"]);
+  });
+
+  it("Binder は制約索引に origin を付け、DEFAULT を親和性適用済みで DDL に載せる (分散カタログ経路も同じ値を見る)", async () => {
+    const empty = await new InMemTxnClient().getCatalog();
+    const ct = bindSingleStatement(
+      "CREATE TABLE o (a INTEGER UNIQUE, b TEXT, c INTEGER DEFAULT '42', r REAL DEFAULT '3.5', t TEXT DEFAULT 123, PRIMARY KEY (b, a), UNIQUE (b))",
+      empty,
+    );
+    if (ct.kind !== "ddl" || ct.mutation.kind !== "create_table") throw new Error("create_table expected");
+    expect(ct.mutation.uniqueIndexes.map((u) => [u.name, u.origin, u.columns.map((c) => c.columnName)])).toEqual([
+      ["sqlite_autoindex_o_1", "unique_constraint", ["a"]],
+      ["sqlite_autoindex_o_2", "pk", ["b", "a"]],
+      ["sqlite_autoindex_o_3", "unique_constraint", ["b"]],
+    ]);
+    expect(ct.mutation.columns.map((c) => c.defaultValue)).toEqual([
+      null,
+      null,
+      sqlInt(42n),
+      { tag: "real", value: 3.5 },
+      sqlText("123"),
+    ]);
+    const ac = bindSingleStatement("ALTER TABLE o ADD COLUMN n NUMERIC DEFAULT '1e2'", empty);
+    if (ac.kind !== "ddl" || ac.mutation.kind !== "add_column") throw new Error("add_column expected");
+    expect(ac.mutation.column.defaultValue).toEqual(sqlInt(100n));
+
+    // SimCluster (MetaKernel) は Binder の値をそのまま載せるので、旧行の補完と索引で同じ親和性が見える。
+    const r = await onAll(
+      [
+        "CREATE TABLE d (k INTEGER PRIMARY KEY, x TEXT)",
+        "INSERT INTO d VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')",
+        "ALTER TABLE d ADD COLUMN c INTEGER DEFAULT '42'",
+        "ALTER TABLE d ADD COLUMN t TEXT DEFAULT 123",
+        "INSERT INTO d (k, x) VALUES (6, 'f')",
+        "CREATE INDEX d_c ON d (c)",
+      ],
+      "SELECT k, c, typeof(c), t, typeof(t), (SELECT count(*) FROM d WHERE c = 42), (SELECT count(*) FROM d WHERE +c = 42) FROM d ORDER BY k",
+    );
+    expect(r.oneRegion).toEqual(r.sqlite);
+    expect(r.fourRegions).toEqual(r.sqlite);
   });
 });

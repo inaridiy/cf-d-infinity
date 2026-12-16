@@ -1,10 +1,10 @@
-// 2 段階集約アキュムレータ (`CountAcc`, `SumAcc`, `AvgAcc`, `MinMaxAcc`, `GroupConcatAcc`) と
+// 2 段階集約アキュムレータ (`CountAcc`, `SumAcc`, `MinMaxAcc`, `GroupConcatAcc`) と
 // GROUP BY / DISTINCT / HashJoin 用の正規ハッシュキー生成。
 //
 // 設計原則:
-// - `SumAcc` は整数成分を任意精度 `BigInt` (`intSum`)、実数成分を `realSum` (`isReal` フラグ付き) で
-//   別個に保持し、`encodePartial()` で両方を無損失シリアライズ、int64 範囲検査は `finalize()` のみで行う。
-//   これにより複数 Region 間の合算が完全な可換モノイドとなり、行配置によるオーバーフロー反転・値欠落を防ぐ (規則 4)。
+// - `SumAcc` (SUM / TOTAL / AVG) は `ExactSumState` (`exact-sum.ts`) に整数と実数の厳密和を分けて持ち、
+//   `encodePartial()` で無損失に運び、丸めと int64 範囲検査は `finalize()` で 1 回だけ行う。
+//   これにより複数 Region 間の合算が完全な可換モノイドとなり、行配置で値・型・溢れの判定が変わらない (規則 4)。
 // - `MinMaxAcc.step()` / `mergePartial()` は新しい勝者を採用したときに `true` を返し、
 //   単一 MIN/MAX クエリの裸列 (`bareValues`) 追跡を 1 段階・2 段階の双方で厳密に同期する。
 
@@ -21,13 +21,13 @@ import {
   type Collation,
   type SqlValue,
 } from "../value";
+import { ExactSumState } from "./exact-sum";
 import type { BoundAggCall } from "./expr-ir";
 import {
   NEG_TWO_POW_63_FLOAT,
   TWO_POW_63_FLOAT,
   bytesToUpperHex,
   castToTextValue,
-  numerifyForArithmetic,
 } from "./functions";
 
 /**
@@ -91,28 +91,6 @@ export function tupleHashKey(values: readonly SqlValue[], collations?: readonly 
     out += `${part.length}:${part};`;
   }
   return out;
-}
-
-/** 非負 BigInt のビッグエンディアン最小バイト列への符号化 (0n -> 空配列)。 */
-function encodeBigUintMagnitude(mag: bigint): Uint8Array {
-  if (mag === 0n) return new Uint8Array(0);
-  const bytes: number[] = [];
-  let cur = mag;
-  while (cur > 0n) {
-    bytes.push(Number(cur & 0xffn));
-    cur >>= 8n;
-  }
-  bytes.reverse();
-  return new Uint8Array(bytes);
-}
-
-/** ビッグエンディアン符号なしバイト列から BigInt を復元する。 */
-function decodeBigUintMagnitude(bytes: Uint8Array): bigint {
-  let mag = 0n;
-  for (let i = 0; i < bytes.length; i++) {
-    mag = (mag << 8n) | BigInt(bytes[i]!);
-  }
-  return mag;
 }
 
 function estimateSqlValueBytes(v: SqlValue): number {
@@ -179,42 +157,22 @@ class CountAcc implements AggAccumulator {
 }
 
 /**
- * SUM / TOTAL アキュムレータ。
- * `sum` モードでは整数を任意精度 `BigInt` (`intSum`)、実数を `realSum` (`isReal`) として分離保持し、
- * `encodePartial()` に `[flags(1B) | realSum(8B BE) | |intSum|(BE bytes)]` の完全状態を書き出す。
- * `[INT64_MIN, INT64_MAX]` のオーバーフロー判定は全 Region 合算後の `finalize()` のみで実行する。
+ * SUM / TOTAL / AVG アキュムレータ。和は `ExactSumState` (整数の厳密和 + 2^-1074 固定小数点の実数厳密和) で持ち、
+ * 部分集約は `ExactSumState.encode()` の BLOB で無損失に運ぶ。丸めは `finalize()` で 1 回だけ行うため、
+ * Region 数・分割境界・走査順に依らず同じ値になる (規則 4)。
+ * sum() の int64 範囲検査も全 Region 合算後の `finalize()` だけで行う。
  */
 class SumAcc implements AggAccumulator {
-  private hasValue = false;
-  private isReal = false;
-  private intSum = 0n;
-  private realSum = 0.0;
+  private readonly state = new ExactSumState();
   private readonly seen?: Set<string>;
   private seenBytes = 0;
 
   constructor(
-    private readonly mode: "sum" | "total",
+    private readonly mode: "sum" | "total" | "avg",
     distinct: boolean,
     private readonly collation: Collation,
   ) {
     if (distinct) this.seen = new Set();
-  }
-
-  private addNumeric(v: Exclude<SqlValue, null>): void {
-    const num = numerifyForArithmetic(v);
-    this.hasValue = true;
-    if (this.mode === "total") {
-      this.isReal = true;
-      this.realSum += num.tag === "real" ? num.value : Number(num.value);
-      return;
-    }
-    if (num.tag === "real") {
-      this.isReal = true;
-      this.realSum += num.value;
-      return;
-    }
-    // 整数値は常に厳密 BigInt に加算 (実数混在時も finalize() まで丸め誤差・桁落ちを遅らせる)。
-    this.intSum += num.value;
   }
 
   step(args: readonly SqlValue[]): boolean {
@@ -226,123 +184,44 @@ class SumAcc implements AggAccumulator {
       this.seen.add(k);
       this.seenBytes += 48 + k.length * 2;
     }
-    this.addNumeric(v);
+    this.state.add(v);
     return false;
   }
 
   mergePartial(partial: SqlValue): boolean {
     if (partial === null) return false;
-    if (this.mode === "total") {
-      this.addNumeric(partial);
-      return false;
+    if (partial.tag !== "blob") {
+      throw new Error(`invalid ${this.mode}() partial state: ${partial.tag}`);
     }
-    if (partial.tag === "blob" && partial.value.byteLength >= 9) {
-      const bytes = partial.value;
-      const flags = bytes[0]!;
-      const pIsReal = (flags & 0x01) !== 0;
-      const intNeg = (flags & 0x02) !== 0;
-      const dv = new DataView(bytes.buffer, bytes.byteOffset, 9);
-      const pRealSum = dv.getFloat64(1, false);
-      const mag = decodeBigUintMagnitude(bytes.subarray(9));
-      const pIntSum = intNeg ? -mag : mag;
-
-      this.hasValue = true;
-      if (pIsReal) this.isReal = true;
-      this.intSum += pIntSum;
-      this.realSum += pRealSum;
-      return false;
-    }
-    // フォールバック: 生の数値が直接渡された場合
-    this.addNumeric(partial);
+    this.state.merge(ExactSumState.decode(partial.value));
     return false;
   }
 
   encodePartial(): SqlValue {
-    if (!this.hasValue) return null;
-    if (this.mode === "total") return sqlReal(this.realSum);
-    const intNeg = this.intSum < 0n;
-    const magBytes = encodeBigUintMagnitude(intNeg ? -this.intSum : this.intSum);
-    const out = new Uint8Array(9 + magBytes.length);
-    out[0] = (this.isReal ? 0x01 : 0x00) | (intNeg ? 0x02 : 0x00);
-    const dv = new DataView(out.buffer);
-    dv.setFloat64(1, this.realSum, false);
-    out.set(magBytes, 9);
-    return sqlBlob(out);
+    if (this.state.count === 0n) return null;
+    return sqlBlob(this.state.encode());
   }
 
   finalize(): SqlValue {
-    if (!this.hasValue) {
-      return this.mode === "total" ? sqlReal(0.0) : null;
+    const st = this.state;
+    switch (this.mode) {
+      case "total":
+        return sqlReal(st.count === 0n ? 0.0 : st.toFloat64());
+      case "avg":
+        // SQLite と同じく、丸めた和を件数で割る (厳密な商ではない)。
+        return st.count === 0n ? null : sqlReal(st.toFloat64() / Number(st.count));
+      case "sum":
+        if (st.count === 0n) return null;
+        if (st.isFloat) return sqlReal(st.toFloat64());
+        if (st.intSum < INT64_MIN || st.intSum > INT64_MAX) {
+          throw new SqlError("integer overflow");
+        }
+        return sqlInt(st.intSum);
     }
-    if (this.mode === "total") {
-      return sqlReal(this.realSum);
-    }
-    if (this.isReal) {
-      return sqlReal(Number(this.intSum) + this.realSum);
-    }
-    if (this.intSum < INT64_MIN || this.intSum > INT64_MAX) {
-      throw new SqlError("integer overflow");
-    }
-    return sqlInt(this.intSum);
   }
 
   estimateBytes(): number {
-    return 80 + this.seenBytes;
-  }
-}
-
-class AvgAcc implements AggAccumulator {
-  private sum = 0.0;
-  private count = 0n;
-  private readonly seen?: Set<string>;
-  private seenBytes = 0;
-
-  constructor(
-    distinct: boolean,
-    private readonly collation: Collation,
-  ) {
-    if (distinct) this.seen = new Set();
-  }
-
-  step(args: readonly SqlValue[]): boolean {
-    const v = args[0] ?? null;
-    if (v === null) return false;
-    if (this.seen) {
-      const k = valueHashKey(v, this.collation);
-      if (this.seen.has(k)) return false;
-      this.seen.add(k);
-      this.seenBytes += 48 + k.length * 2;
-    }
-    const num = numerifyForArithmetic(v);
-    this.sum += num.tag === "real" ? num.value : Number(num.value);
-    this.count += 1n;
-    return false;
-  }
-
-  mergePartial(partial: SqlValue): boolean {
-    if (partial === null || partial.tag !== "blob" || partial.value.byteLength !== 16) return false;
-    const dv = new DataView(partial.value.buffer, partial.value.byteOffset, 16);
-    this.sum += dv.getFloat64(0, false);
-    this.count += dv.getBigInt64(8, false);
-    return false;
-  }
-
-  encodePartial(): SqlValue {
-    if (this.count === 0n) return null;
-    const buf = new Uint8Array(16);
-    const dv = new DataView(buf.buffer);
-    dv.setFloat64(0, this.sum, false);
-    dv.setBigInt64(8, this.count, false);
-    return sqlBlob(buf);
-  }
-
-  finalize(): SqlValue {
-    if (this.count === 0n) return null;
-    return sqlReal(this.sum / Number(this.count));
-  }
-
-  estimateBytes(): number {
-    return 64 + this.seenBytes;
+    return this.state.estimateBytes() + this.seenBytes;
   }
 }
 
@@ -457,11 +336,9 @@ export function createAggAccumulator(call: BoundAggCall): AggAccumulator {
     case "count":
       return new CountAcc(call.isStar, call.distinct, call.collation);
     case "sum":
-      return new SumAcc("sum", call.distinct, call.collation);
     case "total":
-      return new SumAcc("total", call.distinct, call.collation);
     case "avg":
-      return new AvgAcc(call.distinct, call.collation);
+      return new SumAcc(call.func, call.distinct, call.collation);
     case "min":
       return new MinMaxAcc(true, call.collation);
     case "max":

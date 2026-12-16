@@ -15,6 +15,7 @@ import type {
 } from "../contracts/phase1";
 import { SqlError, UnsupportedError } from "../errors";
 import {
+  applyAffinity,
   asciiFold,
   columnAffinity,
   sqlBlob,
@@ -111,7 +112,16 @@ function bindColumnDefinition(colNode: Node): {
   };
 }
 
-function evalConstantDefault(exprNode: Node, _affinity: Affinity): SqlValue {
+/**
+ * 列の DEFAULT 定数式を評価し、列の親和性を適用した正規化値を返す。
+ * SQLite は短い (列追加前の) 行の既定値にも親和性を適用して読むため (`INTEGER DEFAULT '42'` は INTEGER 42)、
+ * カタログの `defaultValue` は常に親和性適用済みとし、ADD COLUMN の旧行補完・索引バックフィル・INSERT で同じ値を使う。
+ */
+function evalConstantDefault(exprNode: Node, affinity: Affinity): SqlValue {
+  return applyAffinity(evalConstantDefaultRaw(exprNode), affinity);
+}
+
+function evalConstantDefaultRaw(exprNode: Node): SqlValue {
   if (exprNode.type === "null_literal") return sqlNull();
   if (exprNode.type === "boolean_literal") return sqlInt(exprNode.value ? 1n : 0n);
   if (exprNode.type === "string_literal") return sqlText(exprNode.value);
@@ -141,6 +151,13 @@ function evalConstantDefault(exprNode: Node, _affinity: Affinity): SqlValue {
   };
   const bound = bindExpr(exprNode, emptyScope, new BindState(emptyCatalog), { allowAgg: false });
   return evalExprSync(bound, []);
+}
+
+/** SQLite と同じく `sqlite_` で始まる表・索引名 (ASCII 大文字小文字無視) は内部用として拒否する。 */
+function rejectReservedName(name: string): void {
+  if (asciiFold(name).startsWith("sqlite_")) {
+    throw new SqlError(`object name reserved for internal use: ${name}`);
+  }
 }
 
 function parseIndexedColumnSpec(
@@ -179,6 +196,7 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
     throw new UnsupportedError("CREATE TABLE AS SELECT / USING");
   }
   const { name } = unwrapSchemaObject(stmt.name);
+  rejectReservedName(name);
   const ifNotExists = Boolean(stmt.ifNotExistsKw);
 
   let withoutRowid = false;
@@ -220,10 +238,13 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
     throw new SqlError(`table "${name}" must have at least one column`);
   }
 
+  // 制約は SQLite が自動索引を作る順 (列定義の制約を列順に、続けて表制約を宣言順に) で並べる。
+  // SQLite は一意性の検査をこの作成順の逆順で行い、UPSERT・エラー表示・OR REPLACE の対象がそれに従うため、
+  // `uniqueIndexes` の並びはこの作成順をそのまま保つ (主キーの位置は "pk" で印を付け、後で索引か d/ キーに決める)。
+  type PendingConstraint = { readonly kind: "pk" } | { readonly kind: "unique"; readonly columns: NewIndexColumnRef[] };
+  const pending: PendingConstraint[] = [];
   let declaredPk: NewIndexColumnRef[] | null = null;
   let pkAutoIncrement = false;
-  const uniqueIndexSpecs: NewInlineIndexSpec[] = [];
-  let uniqCounter = 0;
 
   for (const pc of parsedCols) {
     if (pc.isPrimaryKey) {
@@ -238,20 +259,14 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
         },
       ];
       pkAutoIncrement = pc.isAutoIncrement;
+      pending.push({ kind: "pk" });
     } else if (pc.isAutoIncrement) {
       throw new SqlError("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY");
     }
     if (pc.isUnique) {
-      uniqueIndexSpecs.push({
-        name: `sqlite_autoindex_${name}_${++uniqCounter}`,
+      pending.push({
         kind: "unique",
-        columns: [
-          {
-            columnName: pc.spec.name,
-            dir: "ASC",
-            collation: pc.spec.collation,
-          },
-        ],
+        columns: [{ columnName: pc.spec.name, dir: "ASC", collation: pc.spec.collation }],
       });
     }
   }
@@ -266,17 +281,13 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
         }
         const items = c.columns.expr.items as Node[];
         declaredPk = items.map((it) => parseIndexedColumnSpec(it, colMap));
+        pending.push({ kind: "pk" });
         break;
       }
       case "constraint_unique": {
         rejectUnsupportedConstraintOnConflict(c.clauses);
         const items = c.columns.expr.items as Node[];
-        const cols = items.map((it) => parseIndexedColumnSpec(it, colMap));
-        uniqueIndexSpecs.push({
-          name: `sqlite_autoindex_${name}_${++uniqCounter}`,
-          kind: "unique",
-          columns: cols,
-        });
+        pending.push({ kind: "unique", columns: items.map((it) => parseIndexedColumnSpec(it, colMap)) });
         break;
       }
       case "constraint_check":
@@ -290,7 +301,6 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
 
   let rowidMode: RowidMode;
   let pkColumns: NewIndexColumnRef[] = [];
-  const finalUniqueIndexes: NewInlineIndexSpec[] = [...uniqueIndexSpecs];
 
   if (withoutRowid) {
     if (!declaredPk || declaredPk.length === 0) {
@@ -312,24 +322,40 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
         throw new SqlError("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY");
       }
       rowidMode = "hidden_rowid";
-      pkColumns = [];
-      finalUniqueIndexes.unshift({
-        name: `sqlite_autoindex_${name}_pk`,
-        kind: "unique",
-        columns: declaredPk,
-      });
     }
-  } else if (declaredPk && declaredPk.length > 1) {
-    rowidMode = "hidden_rowid";
-    pkColumns = [];
-    finalUniqueIndexes.unshift({
-      name: `sqlite_autoindex_${name}_pk`,
-      kind: "unique",
-      columns: declaredPk,
-    });
   } else {
     rowidMode = "hidden_rowid";
-    pkColumns = [];
+  }
+
+  // 自動索引名は SQLite と同じく作成順の通し番号 (INTEGER PRIMARY KEY は索引を作らないので番号を使わない)。
+  // WITHOUT ROWID の主キーは d/ キーそのものなので索引は作らないが、SQLite と名前を揃えるため番号は使う。
+  const ipkFolded = rowidMode === "ipk" ? asciiFold(pkColumns[0]!.columnName) : undefined;
+  const uniqueIndexes: NewInlineIndexSpec[] = [];
+  let autoindexCounter = 0;
+  for (const pc of pending) {
+    if (pc.kind === "pk") {
+      if (rowidMode === "ipk") continue;
+      const n = ++autoindexCounter;
+      if (rowidMode === "hidden_rowid") {
+        uniqueIndexes.push({
+          name: `sqlite_autoindex_${name}_${n}`,
+          kind: "unique",
+          origin: "pk",
+          columns: declaredPk!,
+        });
+      }
+      continue;
+    }
+    // INTEGER PRIMARY KEY 列単独の UNIQUE は d/ キーと同じ制約なので索引を作らない。
+    if (ipkFolded !== undefined && pc.columns.length === 1 && asciiFold(pc.columns[0]!.columnName) === ipkFolded) {
+      continue;
+    }
+    uniqueIndexes.push({
+      name: `sqlite_autoindex_${name}_${++autoindexCounter}`,
+      kind: "unique",
+      origin: "unique_constraint",
+      columns: pc.columns,
+    });
   }
 
   const pkFoldedSet =
@@ -343,17 +369,6 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
     return pc.spec;
   });
 
-  const dedupedUniques = finalUniqueIndexes.filter((u) => {
-    if (
-      rowidMode === "ipk" &&
-      u.columns.length === 1 &&
-      asciiFold(u.columns[0]!.columnName) === asciiFold(pkColumns[0]!.columnName)
-    ) {
-      return false;
-    }
-    return true;
-  });
-
   return {
     kind: "create_table",
     name,
@@ -361,7 +376,7 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
     rowidMode,
     columns: finalColumns,
     pkColumns,
-    uniqueIndexes: dedupedUniques,
+    uniqueIndexes,
   };
 }
 
@@ -370,6 +385,7 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDd
     throw new UnsupportedError("partial indexes (CREATE INDEX ... WHERE)");
   }
   const { name } = unwrapSchemaObject(stmt.name);
+  rejectReservedName(name);
   const tableName = stmt.table.name as string;
   const ifNotExists = Boolean(stmt.ifNotExistsKw);
   const isUnique = Boolean(stmt.indexTypeKw);
@@ -433,6 +449,7 @@ export function bindAlterTable(stmt: Node): CatalogDdlMutation {
   const action = stmt.actions.items[0] as Node;
   switch (action.type) {
     case "alter_action_rename":
+      rejectReservedName(action.newName.name as string);
       return {
         kind: "rename_table",
         oldName: tableName,

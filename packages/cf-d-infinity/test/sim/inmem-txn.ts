@@ -49,7 +49,7 @@ import {
 } from "../../src/contracts/phase1";
 import { ConflictError, ConstraintError, SqlError, StaleSchemaError } from "../../src/errors";
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
-import { asciiFold, type SqlValue } from "../../src/value";
+import { applyAffinity, asciiFold, type SqlValue } from "../../src/value";
 import { decodeFullTableRow, matchesDataHeader, runV2Coprocessor } from "../../src/exec/coprocessor";
 import type { V2CoprocessorPlan } from "../../src/sql/plan";
 import { SeededRng } from "./virtual-runtime";
@@ -314,6 +314,7 @@ export class InMemTxnClient implements TxnClient {
   private nextIndexId = 1;
   private readonly tablesById = new Map<number, TableSchema>();
   private readonly tablesByFoldedName = new Map<string, TableSchema>();
+  /** ユーザ索引 (CREATE INDEX) の名前空間。制約索引 (origin "pk" / "unique_constraint") はここに入れず表に従属させる。 */
   private readonly indexOwners = new Map<string, { tableId: number; indexId: number }>();
   private readonly rowidCounters = new Map<number, bigint>();
   private readonly commitHistory: CommittedWriteRecord[] = [];
@@ -433,6 +434,9 @@ export class InMemTxnClient implements TxnClient {
           if (ddlOp.ifNotExists) return this.snapshotCatalog();
           throw new SqlError(`table ${ddlOp.name} already exists`);
         }
+        if (this.indexOwners.has(folded)) {
+          throw new SqlError(`there is already an index named ${ddlOp.name}`);
+        }
 
         const tableId = this.nextTableId++;
         const physicalSlots: PhysicalSlotSchema[] = [];
@@ -446,12 +450,9 @@ export class InMemTxnClient implements TxnClient {
           const spec = ddlOp.columns[i]!;
           const columnId = i + 1;
           const slotIndex = physicalSlots.length;
-          physicalSlots.push({
-            slotIndex,
-            columnId,
-            dropped: false,
-            defaultValue: spec.defaultValue,
-          });
+          // カタログの既定値は常に列の親和性を適用した正規化値 (契約 `ColumnSchema.defaultValue`)。
+          const defaultValue = applyAffinity(spec.defaultValue, spec.affinity);
+          physicalSlots.push({ slotIndex, columnId, dropped: false, defaultValue });
           columns.push({
             columnId,
             name: spec.name,
@@ -460,7 +461,7 @@ export class InMemTxnClient implements TxnClient {
             affinity: spec.affinity,
             collation: spec.collation,
             notNull: spec.notNull,
-            defaultValue: spec.defaultValue,
+            defaultValue,
           });
         }
 
@@ -499,11 +500,11 @@ export class InMemTxnClient implements TxnClient {
             name: u.name,
             tableId,
             kind: u.kind,
+            origin: u.origin ?? "unique_constraint",
             state: "public",
             keyColumns,
           };
           indexes.push(idxSchema);
-          this.indexOwners.set(asciiFold(u.name), { tableId, indexId });
         }
 
         const tableSchema: TableSchema = {
@@ -547,7 +548,7 @@ export class InMemTxnClient implements TxnClient {
         }
         cur.close();
         for (const idx of table.indexes) {
-          this.indexOwners.delete(asciiFold(idx.name));
+          if ((idx.origin ?? "user") === "user") this.indexOwners.delete(asciiFold(idx.name));
           if (idx.kind === "global" || idx.kind === "unique") {
             const pref =
               idx.kind === "unique"
@@ -577,10 +578,21 @@ export class InMemTxnClient implements TxnClient {
         const newFolded = asciiFold(ddlOp.newName);
         const table = this.tablesByFoldedName.get(oldFolded);
         if (!table) throw new SqlError(`no such table: ${ddlOp.oldName}`);
-        if (oldFolded !== newFolded && this.tablesByFoldedName.has(newFolded)) {
+        if (oldFolded !== newFolded && (this.tablesByFoldedName.has(newFolded) || this.indexOwners.has(newFolded))) {
           throw new SqlError(`there is already another table or index with this name: ${ddlOp.newName}`);
         }
-        const renamed: TableSchema = { ...table, name: ddlOp.newName };
+        // SQLite と同じく制約索引 `sqlite_autoindex_<表>_<n>` も新しい表名へ付け替える。制約索引は表に従属し
+        // ユーザ索引の名前空間に入らないため、旧名で表を作り直しても衝突しない (I4: RENAME 非衝突)。
+        const oldPrefix = `sqlite_autoindex_${table.name}_`;
+        const renamed: TableSchema = {
+          ...table,
+          name: ddlOp.newName,
+          indexes: table.indexes.map((idx) =>
+            (idx.origin ?? "user") !== "user" && idx.name.startsWith(oldPrefix)
+              ? { ...idx, name: `sqlite_autoindex_${ddlOp.newName}_${idx.name.slice(oldPrefix.length)}` }
+              : idx,
+          ),
+        };
         this.tablesByFoldedName.delete(oldFolded);
         this.tablesById.set(table.tableId, renamed);
         this.tablesByFoldedName.set(newFolded, renamed);
@@ -597,6 +609,7 @@ export class InMemTxnClient implements TxnClient {
         }
         const maxColId = table.columns.reduce((m, c) => Math.max(m, c.columnId), 0);
         const slotIndex = table.physicalSlots.length;
+        const defaultValue = applyAffinity(ddlOp.column.defaultValue, ddlOp.column.affinity);
         const newCol: ColumnSchema = {
           columnId: maxColId + 1,
           name: ddlOp.column.name,
@@ -605,13 +618,13 @@ export class InMemTxnClient implements TxnClient {
           affinity: ddlOp.column.affinity,
           collation: ddlOp.column.collation,
           notNull: ddlOp.column.notNull,
-          defaultValue: ddlOp.column.defaultValue,
+          defaultValue,
         };
         const newSlot: PhysicalSlotSchema = {
           slotIndex,
           columnId: newCol.columnId,
           dropped: false,
-          defaultValue: ddlOp.column.defaultValue,
+          defaultValue,
         };
         const updated: TableSchema = {
           ...table,
@@ -626,7 +639,11 @@ export class InMemTxnClient implements TxnClient {
 
       case "create_index": {
         const foldedIdx = asciiFold(ddlOp.name);
-        if (this.indexOwners.has(foldedIdx) || this.tablesByFoldedName.has(foldedIdx)) {
+        // SQLite は同名の表があれば IF NOT EXISTS でも失敗する (索引が既にあるときだけ黙って成功する)。
+        if (this.tablesByFoldedName.has(foldedIdx)) {
+          throw new SqlError(`there is already a table named ${ddlOp.name}`);
+        }
+        if (this.indexOwners.has(foldedIdx)) {
           if (ddlOp.ifNotExists) return this.snapshotCatalog();
           throw new SqlError(`index ${ddlOp.name} already exists`);
         }
@@ -649,6 +666,7 @@ export class InMemTxnClient implements TxnClient {
           name: ddlOp.name,
           tableId: table.tableId,
           kind: ddlOp.kind_,
+          origin: "user",
           state: "public",
           keyColumns,
         };
@@ -749,6 +767,11 @@ export class InMemTxnClient implements TxnClient {
         const foldedIdx = asciiFold(ddlOp.name);
         const owner = this.indexOwners.get(foldedIdx);
         if (!owner) {
+          for (const t of this.tablesById.values()) {
+            if (t.indexes.some((i) => (i.origin ?? "user") !== "user" && asciiFold(i.name) === foldedIdx)) {
+              throw new SqlError("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped");
+            }
+          }
           if (ddlOp.ifExists) return this.snapshotCatalog();
           throw new SqlError(`no such index: ${ddlOp.name}`);
         }
@@ -907,6 +930,12 @@ export class InMemTxnHandle implements TxnHandle {
   private readonly writeLog: WriteOp[] = [];
   private readonly readSpans: KeySpan[] = [];
   private closed = false;
+  /**
+   * この取引で書いた rowid (IPK・hidden rowid) の表ごとの最大値。SQLite は同じ取引の中でも明示 rowid の直後の
+   * 自動採番を max(rowid)+1 にするため、`allocateRowid` はこれを超える値を返す。null は再計算待ち
+   * (`rollbackToSavepoint` で書込ログを切り詰めた後)。
+   */
+  private stagedRowidMax: Map<number, bigint> | null = new Map();
 
   constructor(
     private readonly client: InMemTxnClient,
@@ -954,6 +983,29 @@ export class InMemTxnHandle implements TxnHandle {
     if (this.closed) throw new SqlError("transaction is closed");
     if (this.readOnly) throw new SqlError("attempt to write in a read-only transaction");
     for (const op of ops) this.writeLog.push(op);
+    if (this.stagedRowidMax) {
+      for (const op of ops) this.noteStagedRowid(this.stagedRowidMax, op);
+    }
+  }
+
+  private noteStagedRowid(max: Map<number, bigint>, op: WriteOp): void {
+    if (op.kind !== "put" || op.key.length < 11 || op.key[0] !== KEY_PREFIX_DATA) return;
+    const dv = new DataView(op.key.buffer, op.key.byteOffset, 11);
+    if (dv.getUint32(7, false) !== 0) return;
+    const tableId = dv.getUint32(3, false);
+    const table = this.catalog.tablesById.get(tableId);
+    if (!table || table.rowidMode === "without_rowid") return;
+    const v = decodeFullTableRow(op.value, table)[table.pkColumns[0]!.slotIndex];
+    if (v?.tag === "int" && v.value > (max.get(tableId) ?? INT64_MIN_BIG)) max.set(tableId, v.value);
+  }
+
+  private stagedRowidMaxFor(tableId: number): bigint | undefined {
+    if (!this.stagedRowidMax) {
+      const max = new Map<number, bigint>();
+      for (const op of this.writeLog) this.noteStagedRowid(max, op);
+      this.stagedRowidMax = max;
+    }
+    return this.stagedRowidMax.get(tableId);
   }
 
   createSavepoint(): number {
@@ -966,10 +1018,13 @@ export class InMemTxnHandle implements TxnHandle {
     }
     // WriteOp のみ巻き戻す。ReadSpan は Serializable 保証のため決して切り詰めない。
     this.writeLog.length = marker;
+    this.stagedRowidMax = null;
   }
 
   async allocateRowid(tableId: number): Promise<bigint> {
     const table = this.catalog.tablesById.get(tableId);
+    const staged = this.stagedRowidMaxFor(tableId);
+    if (staged !== undefined) this.client.bumpRowidCounterIfNeeded(tableId, staged);
     for (;;) {
       const candidate = this.client.allocateNextRowid(tableId);
       if (!table) return candidate;
@@ -1062,6 +1117,8 @@ export class InMemTxnHandle implements TxnHandle {
 
     // 仮想 Region を巡回し、要求 spans と交差する領域ごとに
     // クリップ済み・昇順・互いに素な `readSpans` 配列を 1 本にまとめて Coprocessor を実行する。
+    // 契約 (`CoprocessorPlanBase.reverse`): reverse の計画は Region を endKey 降順に巡回する (Region 内の降順は runner が担う)。
+    const targets: { readonly clipped: KeySpan[]; readonly plan: TPlan }[] = [];
     for (const regionSpan of this.client.regionSpans) {
       const clipped: KeySpan[] = [];
       for (const sp of normalizedSpans) {
@@ -1069,9 +1126,15 @@ export class InMemTxnHandle implements TxnHandle {
         if (inter) clipped.push(inter);
       }
       if (clipped.length === 0) continue;
+      targets.push({ clipped, plan: buildPlanForRegion(regionSpan) });
+    }
+    if (targets.some((t) => Boolean(t.plan.reverse) !== Boolean(targets[0]!.plan.reverse))) {
+      throw new Error("execCoprocessor contract violated: plans disagree on reverse");
+    }
+    if (targets[0]?.plan.reverse) targets.reverse();
 
+    for (const { clipped, plan } of targets) {
       this.client.metrics.coprocessorRegionsTouched++;
-      const plan = buildPlanForRegion(regionSpan);
 
       let resumeKey: Uint8Array | null = null;
       for (;;) {
@@ -1120,5 +1183,7 @@ export class InMemTxnHandle implements TxnHandle {
     this.writeLog.length = 0;
   }
 }
+
+const INT64_MIN_BIG = -9223372036854775808n;
 
 export { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX };

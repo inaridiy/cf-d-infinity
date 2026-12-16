@@ -1,11 +1,12 @@
-// 未修正欠陥の再現 (正しい振る舞いを表明する)。
+// 修正済み欠陥の回帰試験 (test/open/ から卒業。Phase 1 ゲート硬化 Track B で修正)。
 //
 // 不変条件 I5 (SQLite 一致)。持ち主: Executor の集約 (`src/sql/aggregates.ts`)。
-// SQLite の sum() は整数でも NULL でもない入力が一つでもあれば REAL を返す。非数値 TEXT だけの列でも 0.0 になる。
+// SQLite の sum() は整数 (INTEGER と、全体が int64 の整数表記の TEXT) でも NULL でもない入力が一つでもあれば
+// REAL を返す。非数値 TEXT だけの列でも 0.0 になる (`classifySumInput`)。
 // 発見元: evidence/slt_lang_aggfunc.test の厳密差分 (InMem・1 Region・4 Region で同一)。
 
 import { expect, it } from "vitest";
-import { onAll } from "./helpers";
+import { onAll } from "./open/helpers";
 
 it("非数値 TEXT への sum() は REAL 0.0 を返す", async () => {
   const r = await onAll(

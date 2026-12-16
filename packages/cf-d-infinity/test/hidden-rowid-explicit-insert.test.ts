@@ -1,12 +1,12 @@
-// 未修正欠陥の再現 (正しい振る舞いを表明する)。
+// 修正済み欠陥の回帰試験 (test/open/ から卒業。Phase 1 ゲート硬化 Track B で修正)。
 //
 // 不変条件 I6 (Binder: 受理するか、静的に `unsupported:` で拒否するか)。持ち主: Binder (`src/sql/binder-dml.ts`)。
-// SQLite は rowid 表へ `INSERT INTO h (rowid, v)` で明示 rowid を与えられる。D∞ は
+// SQLite は rowid 表へ `INSERT INTO h (rowid, v)` で明示 rowid を与えられる。修正前の D∞ は
 // "table h has no column named rowid" で拒否する。拒否するなら `unsupported:` であるべきで、受理するなら
 // 明示値の後の自動採番が SQLite と同じ max(rowid)+1 になること。
 
 import { expect, it } from "vitest";
-import { onAll } from "./helpers";
+import { onAll } from "./open/helpers";
 
 it("hidden rowid 表へ明示 rowid を挿入し、その後の自動採番が SQLite と一致する", async () => {
   const r = await onAll(
