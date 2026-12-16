@@ -101,8 +101,8 @@ function engineFor(client: TxnClient, opts: EngineExecutorOptions) {
 }
 
 /**
- * 実行層の結果の last_insert_rowid (SQLite の sqlite3_last_insert_rowid)。実行層がまだ返さない版では欄がないので null
- * (D1 は meta.last_row_id を 0、Hrana は last_insert_rowid を null にする)。欄を返す実行層と組めば、そのまま届く。
+ * 実行層の結果の last_insert_rowid (SQLite の sqlite3_last_insert_rowid)。
+ * 挿入のない文や WITHOUT ROWID 表では null (D1 は meta.last_row_id を 0、Hrana は last_insert_rowid を null にする)。
  */
 export function lastInsertRowidOf(res: SqlQueryResult): bigint | null {
   const id = (res as { readonly lastInsertRowid?: bigint | number | null }).lastInsertRowid;

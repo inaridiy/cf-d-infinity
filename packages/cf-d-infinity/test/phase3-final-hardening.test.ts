@@ -395,45 +395,75 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
     }
   });
 
-  it("1 回で返すしかない上位 N 件と部分集約は、16 MiB を超えたら運ばずに ResourceLimitError で断る", async () => {
-    const c = cluster();
-    try {
-      const { e, oracle } = await payloads(c, 12, blob(1_500_000));
-      const big = metered(c);
-      // 1 つの Region の出力が 18 MB になる。失敗した検査が行の中身を表示しないよう、行数に直してから比べる。
-      const refused = await big.engine.run("SELECT id, payload FROM t ORDER BY idx LIMIT 12").then((r) => `${r.rows.length} rows`, (x: unknown) => x);
-      stats("[MF-3-1] blocking", big.seen);
-      expect(refused).toBeInstanceOf(ResourceLimitError);
-      expect(big.seen.execCoprocessor?.largest ?? 0).toBeLessThanOrEqual(16 * MIB);
-      // 収まる分は 1 回で返る。
-      const sql = "SELECT id, payload FROM t ORDER BY idx, id LIMIT 8";
-      expect(json((await e.run(sql)).rows)).toEqual(json(oracle.run(sql).rows));
-      oracle.close();
-    } finally {
-      c.close();
-    }
-  }, 60_000);
-
-  it("小さな上限を差し込むと、集約も上位 N 件も、どの配置でも何度でも同じ誤りになる", async () => {
+  it("1 Region の上位 N 件押し下げが 16 MiB を超えても、走査へ切り替えて 1/4 Region とも SQLite と同じ答えを返す (規則 4)", async () => {
     for (const regions of [1, 4] as const) {
       const c = cluster({ regions });
       try {
-        await payloads(c, 40, text(1_000));
+        const { oracle } = await payloads(c, 12, blob(1_500_000));
+        const big = metered(c);
+        // 1 Region では 12 行 = 18 MB でブロッキング押し下げ上限 (16 MiB) を超えるが、1 MiB ページ走査へ自動切替する。
+        const sql = "SELECT id, payload FROM t ORDER BY idx, id LIMIT 12";
+        const res = await big.engine.run(sql);
+        stats(`[MF-3-1] blocking fallback topN r=${regions}`, big.seen);
+        expect(json(res.rows)).toEqual(json(oracle.run(sql).rows));
+        expect(big.seen.execCoprocessor?.largest ?? 0).toBeLessThanOrEqual(16 * MIB);
+        // 収まる分はそのまま押し下げで返る。
+        const small = "SELECT id, payload FROM t ORDER BY idx, id LIMIT 8";
+        expect(json((await big.engine.run(small)).rows)).toEqual(json(oracle.run(small).rows));
+        // Worker 側の配置非依存メモリ上限 (10 MiB) を超えれば、1 Region でも 4 Region でも同じ ResourceLimitError で断る。
+        const capped = new SqlEngine(c.client, { maxMemoryBytes: 10 * MIB });
+        const refused = await capped.run(sql).then((r) => `${r.rows.length} rows`, (x: unknown) => x);
+        expect(refused).toBeInstanceOf(ResourceLimitError);
+        oracle.close();
+      } finally {
+        c.close();
+      }
+    }
+  }, 60_000);
+
+  it("小さなブロッキング上限でも、上位 N 件と部分集約は 1/4 Region ともページ走査へ切り替えて SQLite と一致し、Region 単体の超過は断る", async () => {
+    for (const regions of [1, 4] as const) {
+      const c = cluster({ regions });
+      try {
+        const { oracle } = await payloads(c, 40, text(1_000));
         for (const [sql, maxBlockingBytes] of [
-          ["SELECT id, payload FROM t ORDER BY idx LIMIT 10", 5_000],
-          ["SELECT payload, count(*), max(id) FROM t GROUP BY payload", 2_000],
+          ["SELECT id, payload FROM t ORDER BY idx, id LIMIT 10", 5_000],
+          ["SELECT payload, count(*), max(id) FROM t GROUP BY payload ORDER BY payload", 2_000],
         ] as const) {
-          const limited = new SqlEngine(client(c, (_id, method, req, send) => send(method === "execCoprocessor" ? { ...req, maxBlockingBytes } : req)));
-          const failures = new Set<string>();
-          for (let i = 0; i < 3; i++) {
-            const e = await limited.run(sql).catch((x: unknown) => x);
-            expect(e, `${regions} ${sql}`).toBeInstanceOf(ResourceLimitError);
-            failures.add((e as Error).message);
-          }
-          expect(failures.size).toBe(1);
-          // 走査には 1 回の上限は掛からず、ページに分かれる。
+          let blockingRefused = 0;
+          let largest = 0;
+          const limited = new SqlEngine(
+            client(c, async (_id, method, req, send) => {
+              const forwarded = method === "execCoprocessor" ? { ...req, maxBlockingBytes } : req;
+              try {
+                const res = await send(forwarded);
+                if (method === "execCoprocessor" || method === "scan") {
+                  largest = Math.max(largest, serialize(res).length);
+                }
+                return res;
+              } catch (e) {
+                if (method === "execCoprocessor" && e instanceof ResourceLimitError) blockingRefused++;
+                throw e;
+              }
+            }),
+          );
+          const got = await limited.run(sql);
+          expect(blockingRefused, `${regions} ${sql}`).toBeGreaterThan(0);
+          expect(largest, `${regions} ${sql}`).toBeLessThanOrEqual(RPC_BUDGET);
+          expect(json(got.rows), `${regions} ${sql}`).toEqual(json(oracle.run(sql).rows));
+          // 通常の走査にはブロッキング上限は掛からず、そのまま通る。
           expect((await limited.run(SCAN)).rows).toHaveLength(40);
         }
+        // Worker 側のメモリ上限が足りなければ、どちらの配置でも決定的に ResourceLimitError になる。
+        const tight = new SqlEngine(c.client, { maxMemoryBytes: 8_000 });
+        for (const sql of [
+          "SELECT id, payload FROM t ORDER BY idx, id LIMIT 10",
+          "SELECT payload, count(*), max(id) FROM t GROUP BY payload",
+        ]) {
+          const e = await tight.run(sql).catch((x: unknown) => x);
+          expect(e, `${regions} tight ${sql}`).toBeInstanceOf(ResourceLimitError);
+        }
+        oracle.close();
       } finally {
         c.close();
       }

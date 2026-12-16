@@ -914,15 +914,45 @@ class HashAggOperator implements BatchOperator {
     if (this.emitted || !this.childOp) return null;
     this.emitted = true;
 
-    const state = new SyncHashAggState(
-      this.plan.groupBy,
-      this.plan.groupCollations,
-      this.plan.aggregates,
-      this.plan.bareExprs,
-      this.plan.hasGroupBy,
-      this.maxBytes,
-    );
+    const makeState = () =>
+      new SyncHashAggState(
+        this.plan.groupBy,
+        this.plan.groupCollations,
+        this.plan.aggregates,
+        this.plan.bareExprs,
+        this.plan.hasGroupBy,
+        this.maxBytes,
+      );
 
+    let state = makeState();
+    const canFallback =
+      this.effectiveMode === "final" &&
+      this.plan.input.kind === "coprocessor_scan" &&
+      this.plan.input.coprocessorPlan.partialAgg !== undefined &&
+      this.plan.input.fallbackPlan.kind !== "empty";
+
+    const ok = await this.drainInto(state, canFallback);
+    if (!ok) {
+      // Region 単体の部分集約出力が 1 RPC 上限 (16 MiB) を超えた。
+      // 規則 4 (配置非依存) のため、1 MiB ページ分割走査 (fallbackPlan) へ切り替えて
+      // Worker 側の配置非依存メモリ上限 (32 MiB) で全集約を行う。
+      await this.childOp.close();
+      this.effectiveMode = "full";
+      this.childOp = buildOperator(
+        (this.plan.input as Extract<PhysicalPlan, { kind: "coprocessor_scan" }>).fallbackPlan,
+        this.rt,
+      );
+      await this.childOp.open();
+      state = makeState();
+      await this.drainInto(state, false);
+    }
+
+    const finalBatch = state.emitFinalBatch();
+    return finalBatch.rowCount === 0 ? null : finalBatch;
+  }
+
+  /** childOp を最後まで読み state へ流し込む。押し下げ超過で切替可能なら false を返す。 */
+  private async drainInto(state: SyncHashAggState, allowFallback: boolean): Promise<boolean> {
     const hasSub =
       this.effectiveMode === "full" &&
       (this.plan.groupBy.some(exprContainsSubquery) ||
@@ -934,8 +964,14 @@ class HashAggOperator implements BatchOperator {
         ));
 
     for (;;) {
-      const batch = await this.childOp.next();
-      if (!batch) break;
+      let batch: Batch | null;
+      try {
+        batch = await this.childOp!.next();
+      } catch (e) {
+        if (allowFallback && e instanceof ResourceLimitError) return false;
+        throw e;
+      }
+      if (!batch) return true;
       if (batch.rowCount === 0) continue;
       if (this.effectiveMode === "final") {
         state.mergePartialBatch(batch);
@@ -948,9 +984,6 @@ class HashAggOperator implements BatchOperator {
         }
       }
     }
-
-    const finalBatch = state.emitFinalBatch();
-    return finalBatch.rowCount === 0 ? null : finalBatch;
   }
 
   private async feedRowAsync(state: SyncHashAggState, row: SqlValue[]): Promise<void> {
@@ -1068,15 +1101,17 @@ class SortOperator implements BatchOperator {
 
 class TopNOperator implements BatchOperator {
   private emitted = false;
+  private childOp: BatchOperator;
   private readonly ctx: EvalContext;
   private readonly hasSub: boolean;
   private readonly maxBytes: number;
 
   constructor(
-    private readonly child: BatchOperator,
+    private readonly initialChild: BatchOperator,
     private readonly plan: Extract<PhysicalPlan, { kind: "top_n" }>,
-    rt: ExecRuntime,
+    private readonly rt: ExecRuntime,
   ) {
+    this.childOp = initialChild;
     this.ctx = buildEvalContext(rt);
     this.hasSub = plan.orderBy.some((o) => exprContainsSubquery(o.expr));
     this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
@@ -1084,7 +1119,8 @@ class TopNOperator implements BatchOperator {
 
   async open(): Promise<void> {
     this.emitted = false;
-    await this.child.open();
+    this.childOp = this.initialChild;
+    await this.childOp.open();
   }
 
   async next(): Promise<Batch | null> {
@@ -1092,10 +1128,40 @@ class TopNOperator implements BatchOperator {
     this.emitted = true;
     const cap = this.plan.limit + this.plan.offset;
     if (this.plan.limit <= 0) return null;
-    const state = new SyncTopNState(this.plan.orderBy, cap, this.maxBytes);
+    let state = new SyncTopNState(this.plan.orderBy, cap, this.maxBytes);
+    const canFallback =
+      this.plan.input.kind === "coprocessor_scan" &&
+      this.plan.input.coprocessorPlan.topN !== undefined &&
+      this.plan.input.fallbackPlan.kind !== "empty";
+
+    const ok = await this.drainInto(state, canFallback);
+    if (!ok) {
+      // Region 単体の上位 N 件押し下げ出力が 1 RPC 上限 (16 MiB) を超えた。
+      // 規則 4 (配置非依存) のため、topN を外した 1 MiB ページ分割 Coprocessor 走査へ切り替え、
+      // Worker 側の配置非依存メモリ上限 (32 MiB) で上位 N 件を確定する。
+      await this.childOp.close();
+      const input = this.plan.input as Extract<PhysicalPlan, { kind: "coprocessor_scan" }>;
+      const { topN: _drop, ...streamingCopro } = input.coprocessorPlan;
+      this.childOp = buildOperator({ ...input, coprocessorPlan: streamingCopro }, this.rt);
+      await this.childOp.open();
+      state = new SyncTopNState(this.plan.orderBy, cap, this.maxBytes);
+      await this.drainInto(state, false);
+    }
+
+    const out = state.emitBatch(this.plan.offset, this.plan.schema.length);
+    return out.rowCount === 0 ? null : out;
+  }
+
+  private async drainInto(state: SyncTopNState, allowFallback: boolean): Promise<boolean> {
     for (;;) {
-      const batch = await this.child.next();
-      if (!batch) break;
+      let batch: Batch | null;
+      try {
+        batch = await this.childOp.next();
+      } catch (e) {
+        if (allowFallback && e instanceof ResourceLimitError) return false;
+        throw e;
+      }
+      if (!batch) return true;
       if (batch.rowCount === 0) continue;
       if (!this.hasSub) {
         state.feedBatch(batch, this.ctx);
@@ -1109,12 +1175,10 @@ class TopNOperator implements BatchOperator {
         }
       }
     }
-    const out = state.emitBatch(this.plan.offset, this.plan.schema.length);
-    return out.rowCount === 0 ? null : out;
   }
 
   async close(): Promise<void> {
-    await this.child.close();
+    await this.childOp.close();
   }
 }
 
