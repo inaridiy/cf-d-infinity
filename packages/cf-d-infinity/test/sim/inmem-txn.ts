@@ -53,7 +53,8 @@ import {
 import { ConflictError, ConstraintError, SqlError, StaleSchemaError } from "../../src/errors";
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
 import { applyAffinity, asciiFold, type SqlValue } from "../../src/value";
-import { decodeFullTableRow, matchesDataHeader, runV2Coprocessor } from "../../src/exec/coprocessor";
+import { decodeFullTableRow } from "../../src/codec/index-entry";
+import { matchesDataHeader, runV2Coprocessor } from "../../src/exec/coprocessor";
 import type { V2CoprocessorPlan } from "../../src/sql/plan";
 import { SeededRng } from "./virtual-runtime";
 import { spansFromCuts, tableSlotCuts } from "./region-cuts";
@@ -796,7 +797,7 @@ export class InMemTxnClient implements TxnClient {
             const ent = cur.next();
             if (!ent) break;
             if (!matchesDataHeader(ent.key, table.tableId, 0)) continue;
-            const slots = decodeFullTableRow(ent.value, table);
+            const slots = decodeFullTableRow(table, ent.value);
             const idxVals = keyColumns.map((kc) => slots[kc.slotIndex] ?? null);
             const idxDirs = keyColumns.map((kc) => kc.dir);
             const idxColls = keyColumns.map((kc) => kc.collation);
@@ -1129,7 +1130,7 @@ export class InMemTxnClient implements TxnClient {
       for (;;) {
         const ent = cur.next();
         if (!ent) break;
-        if (matchesDataHeader(ent.key, table.tableId, 0)) out.push(decodeFullTableRow(ent.value, table));
+        if (matchesDataHeader(ent.key, table.tableId, 0)) out.push(decodeFullTableRow(table, ent.value));
       }
     } finally {
       cur.close();
@@ -1220,7 +1221,7 @@ export class InMemTxnClient implements TxnClient {
           if (kind === 0) {
             const table = this.tablesById.get(tableId);
             if (table && (table.rowidMode === "ipk" || table.rowidMode === "hidden_rowid")) {
-              const slots = decodeFullTableRow(op.value, table);
+              const slots = decodeFullTableRow(table, op.value);
               const pkSlot = table.pkColumns[0]!.slotIndex;
               const v = slots[pkSlot];
               if (v !== null && v !== undefined && v.tag === "int") {
@@ -1317,7 +1318,7 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
     const tableId = h.tableId;
     const table = this.catalog.tablesById.get(tableId);
     if (!table || table.rowidMode === "without_rowid") return;
-    const v = decodeFullTableRow(op.value, table)[table.pkColumns[0]!.slotIndex];
+    const v = decodeFullTableRow(table, op.value)[table.pkColumns[0]!.slotIndex];
     if (v?.tag === "int" && v.value > (max.get(tableId) ?? INT64_MIN_BIG)) max.set(tableId, v.value);
   }
 

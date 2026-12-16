@@ -25,10 +25,10 @@ import {
   decodeIndexKeyHeader,
   decodeKeyTuple,
   encodeDataSlotPrefix,
-  encodeKeyValue,
   nextKeyAfter,
   slot16Of,
 } from "../codec/key";
+import { encodeDataKeyForUniquePayload, slotValueOrDefault } from "../codec/index-entry";
 import { decodeRow } from "../codec/row";
 import type {
   CoprocessorExecResult,
@@ -83,28 +83,7 @@ export function decodeTableRowSlots(
   if (outputSlots.length === 0) return [];
   const full = decodeRow(entryValue);
   const out: SqlValue[] = new Array(outputSlots.length);
-  for (let i = 0; i < outputSlots.length; i++) {
-    const slot = outputSlots[i]!;
-    out[i] =
-      slot < full.length
-        ? full[slot]!
-        : (table.physicalSlots[slot]?.defaultValue ?? null);
-  }
-  return out;
-}
-
-/** テーブル行の物理全スロットを復号する (DML の読取・更新用)。 */
-export function decodeFullTableRow(entryValue: Uint8Array, table: TableSchema): SqlValue[] {
-  const decoded = decodeRow(entryValue);
-  const slotCount = table.physicalSlots.length;
-  if (decoded.length === slotCount) return decoded;
-  const out: SqlValue[] = new Array(slotCount);
-  for (let i = 0; i < slotCount; i++) {
-    out[i] =
-      i < decoded.length
-        ? decoded[i]!
-        : (table.physicalSlots[i]?.defaultValue ?? null);
-  }
+  for (let i = 0; i < outputSlots.length; i++) out[i] = slotValueOrDefault(table, full, outputSlots[i]!);
   return out;
 }
 
@@ -134,24 +113,11 @@ export function buildDataRowKeyFromIndexEntry(
   table: TableSchema,
   index: IndexSchema,
 ): Uint8Array {
+  // u/ はキーに主キーが乗らない (NULL を含むときだけ乗る) ので、値側の厳密な主キーから行キーを組み立てる。
+  if (index.kind === "unique") return encodeDataKeyForUniquePayload(table, index, entry.value);
+
   const pkDirs = table.pkColumns.map((c) => c.dir);
   const pkColls = table.pkColumns.map((c) => c.collation);
-
-  if (index.kind === "unique") {
-    // u/ の value は encodeRow([...uniqueValues, ...pkValues])
-    const decoded = decodeRow(entry.value);
-    const pkVals = decoded.slice(index.keyColumns.length, index.keyColumns.length + table.pkColumns.length);
-    const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
-    const hdr = encodeDataSlotPrefix(table.tableId, slot);
-    // キー側ではなく value 側の厳密 PK 値からデータ行キーを組み立てる
-    const pkParts: Uint8Array[] = [];
-    for (let i = 0; i < pkVals.length; i++) {
-      // encodeKeyTuple は key.ts で定義済みだが、ここでは key 側バイト列も同様に使える。
-      // u/ の場合 NULL 非含有時はキーに PK が乗らないため value から符号化する。
-      pkParts.push(encodeKeyValue(pkVals[i]!, pkDirs[i] ?? "ASC", pkColls[i] ?? "BINARY"));
-    }
-    return concatBytes([hdr, ...pkParts]);
-  }
 
   const idxDirs = index.keyColumns.map((c) => c.dir);
   if (index.kind === "local") {

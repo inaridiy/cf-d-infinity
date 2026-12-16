@@ -3,24 +3,20 @@
 // 設計:
 // - すべての列に `applyAffinity`、IPK 型整合チェック、`NOT NULL` 検証、`d/` 主キーおよび `u/` 一意索引の
 //   衝突検査を厳密に実行する。
-// - インデックス KV ペイロード規約:
-//     * データ行 (`d/.../0`): `value = encodeRow(physicalSlots)`
-//     * ローカル/グローバル二次索引 (`d/.../idxId`, `g/`): `value = encodeRow(idxValues)`
-//     * 一意索引 (`u/`): `value = encodeRow([...uniqueValues, ...pkValues])`
+// - 行と索引エントリのキー・値の規約は `codec/index-entry.ts` に 1 か所だけ置き、ここはそれを呼ぶ。
 // - 文単位の原子性 (`ON CONFLICT ABORT`): 文の開始時に `txn.createSavepoint()` を取り、
 //   途中で `ConstraintError` やエラーが発生した場合は `txn.rollbackToSavepoint(sp)` で
 //   その文の未確定書込だけを巻き戻す (明示 BEGIN 取引は開いたまま保たれる)。
 // - `OR IGNORE`, `OR REPLACE`, `ON CONFLICT (...) DO NOTHING / DO UPDATE (excluded.*)`, `RETURNING` に対応。
 
 import {
-  bytesEqual,
-  encodeDataRowKey,
-  encodeGlobalIndexKey,
-  encodeLocalIndexKey,
-  encodeUniqueIndexKey,
-  slot16Of,
-} from "../codec/key";
-import { decodeRow, encodeRow } from "../codec/row";
+  decodeFullTableRow,
+  encodeDataKeyForRow,
+  encodeDataKeyForUniquePayload,
+  encodeIndexKeyAndPayload,
+} from "../codec/index-entry";
+import { bytesEqual } from "../codec/key";
+import { encodeRow } from "../codec/row";
 import type {
   IndexSchema,
   TableSchema,
@@ -62,11 +58,7 @@ import type {
   OutputColumn,
   ScanColumnSpec,
 } from "../sql/plan";
-import {
-  DEFAULT_MAX_OPERATOR_BYTES,
-  decodeFullTableRow,
-  estimateRowBytes,
-} from "./coprocessor";
+import { DEFAULT_MAX_OPERATOR_BYTES, estimateRowBytes } from "./coprocessor";
 import { buildEvalContext, collectPlanRows, type ExecRuntime } from "./operators";
 
 export interface DmlResult {
@@ -75,93 +67,17 @@ export interface DmlResult {
   readonly rows: SqlValue[][];
 }
 
-// ---- キー・インデックス管理ヘルパ ----
-
-function extractPkValues(table: TableSchema, slots: readonly SqlValue[]): SqlValue[] {
-  return table.pkColumns.map((pk) => slots[pk.slotIndex] ?? null);
-}
-
-function encodeRowDataKey(table: TableSchema, slots: readonly SqlValue[]): Uint8Array {
-  const pkVals = extractPkValues(table, slots);
-  const pkDirs = table.pkColumns.map((c) => c.dir);
-  const pkColls = table.pkColumns.map((c) => c.collation);
-  const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
-  return encodeDataRowKey(table.tableId, slot, pkVals, pkDirs, pkColls);
-}
-
-function encodeIndexEntryForRow(
-  table: TableSchema,
-  index: IndexSchema,
-  slots: readonly SqlValue[],
-): { key: Uint8Array; value: Uint8Array; hasNull: boolean } {
-  const idxVals = index.keyColumns.map((ic) => slots[ic.slotIndex] ?? null);
-  const idxDirs = index.keyColumns.map((ic) => ic.dir);
-  const idxColls = index.keyColumns.map((ic) => ic.collation);
-  const pkVals = extractPkValues(table, slots);
-  const pkDirs = table.pkColumns.map((pk) => pk.dir);
-  const pkColls = table.pkColumns.map((pk) => pk.collation);
-
-  if (index.kind === "local") {
-    const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
-    return {
-      key: encodeLocalIndexKey(
-        table.tableId,
-        slot,
-        index.indexId,
-        idxVals,
-        pkVals,
-        idxDirs,
-        pkDirs,
-        idxColls,
-        pkColls,
-      ),
-      value: encodeRow(idxVals),
-      hasNull: idxVals.some((v) => v === null),
-    };
-  }
-  if (index.kind === "global") {
-    return {
-      key: encodeGlobalIndexKey(
-        table.tableId,
-        index.indexId,
-        idxVals,
-        pkVals,
-        idxDirs,
-        pkDirs,
-        idxColls,
-        pkColls,
-      ),
-      value: encodeRow(idxVals),
-      hasNull: idxVals.some((v) => v === null),
-    };
-  }
-  // unique (`u/`): value = encodeRow([...uniqueValues, ...pkValues])
-  const hasNull = idxVals.some((v) => v === null || (v.tag === "real" && Number.isNaN(v.value)));
-  return {
-    key: encodeUniqueIndexKey(
-      table.tableId,
-      index.indexId,
-      idxVals,
-      pkVals,
-      idxDirs,
-      pkDirs,
-      idxColls,
-      pkColls,
-    ),
-    value: encodeRow([...idxVals, ...pkVals]),
-    hasNull,
-  };
-}
+// ---- キー・インデックス管理ヘルパ (符号化規約は `codec/index-entry.ts`) ----
 
 /**
  * 行の削除で積む書込。索引は `delete_only` 以降なら、エントリがまだ無くても墓標 (delete) を積む
  * (Q4: 時刻 S の backfill がこの墓標に負け、消えた行のエントリを書き戻さない)。
  */
 function buildDeleteOpsForRow(table: TableSchema, oldSlots: readonly SqlValue[]): WriteOp[] {
-  const ops: WriteOp[] = [{ kind: "delete", key: encodeRowDataKey(table, oldSlots) }];
+  const ops: WriteOp[] = [{ kind: "delete", key: encodeDataKeyForRow(table, oldSlots) }];
   for (const idx of table.indexes) {
     if (!indexMaintainsDeletes(idx)) continue;
-    const ent = encodeIndexEntryForRow(table, idx, oldSlots);
+    const ent = encodeIndexKeyAndPayload(table, idx, oldSlots);
     ops.push({ kind: "delete", key: ent.key });
   }
   return ops;
@@ -170,11 +86,11 @@ function buildDeleteOpsForRow(table: TableSchema, oldSlots: readonly SqlValue[])
 /** 行の挿入で積む書込。索引エントリは `write_only` 以降だけ書く。 */
 function buildInsertOpsForRow(table: TableSchema, newSlots: readonly SqlValue[]): WriteOp[] {
   const ops: WriteOp[] = [
-    { kind: "put", key: encodeRowDataKey(table, newSlots), value: encodeRow(newSlots) },
+    { kind: "put", key: encodeDataKeyForRow(table, newSlots), value: encodeRow(newSlots) },
   ];
   for (const idx of table.indexes) {
     if (!indexMaintainsPuts(idx)) continue;
-    const ent = encodeIndexEntryForRow(table, idx, newSlots);
+    const ent = encodeIndexKeyAndPayload(table, idx, newSlots);
     ops.push({ kind: "put", key: ent.key, value: ent.value });
   }
   return ops;
@@ -327,7 +243,7 @@ async function detectConflicts(
     const hex = bytesToHex(dataKey);
     if (rowCache.has(hex)) return rowCache.get(hex)!;
     const raw = await txn.getPoint(dataKey);
-    const row = raw === null ? null : decodeFullTableRow(raw, table);
+    const row = raw === null ? null : decodeFullTableRow(table, raw);
     rowCache.set(hex, row);
     return row;
   };
@@ -335,19 +251,14 @@ async function detectConflicts(
   for (const c of order) {
     let targetDataKey: Uint8Array;
     if (!c.index) {
-      targetDataKey = encodeRowDataKey(table, newSlots);
+      targetDataKey = encodeDataKeyForRow(table, newSlots);
     } else {
-      const ent = encodeIndexEntryForRow(table, c.index, newSlots);
+      const ent = encodeIndexKeyAndPayload(table, c.index, newSlots);
       if (ent.hasNull) continue;
       const existingIdxRaw = await txn.getPoint(ent.key);
       if (existingIdxRaw === null) continue;
-      // 一意エントリの値 `[...uniqueValues, ...pkValues]` から対象データ行の主キーを得る。
-      const decoded = decodeRow(existingIdxRaw);
-      const pkVals = decoded.slice(c.index.keyColumns.length, c.index.keyColumns.length + table.pkColumns.length);
-      const pkDirs = table.pkColumns.map((pk) => pk.dir);
-      const pkColls = table.pkColumns.map((pk) => pk.collation);
-      const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
-      targetDataKey = encodeDataRowKey(table.tableId, slot, pkVals, pkDirs, pkColls);
+      // 一意エントリの値 `[...uniqueValues, ...pkValues]` から対象データ行のキーを得る。
+      targetDataKey = encodeDataKeyForUniquePayload(table, c.index, existingIdxRaw);
     }
     if (selfDataKey && bytesEqual(targetDataKey, selfDataKey)) continue;
     const existingSlots = await readRow(targetDataKey);
@@ -683,11 +594,11 @@ export async function executeUpdate(
 
   try {
     for (const targetSlots of matchedRows) {
-      const dataKey = encodeRowDataKey(table, targetSlots);
+      const dataKey = encodeDataKeyForRow(table, targetSlots);
       // OR REPLACE 等で既に削除済みになっていないか確認し、最新の物理スロットを取得
       const stillThere = await txn.getPoint(dataKey);
       if (stillThere === null) continue;
-      const oldSlots = decodeFullTableRow(stillThere, table);
+      const oldSlots = decodeFullTableRow(table, stillThere);
       const newSlots = [...oldSlots];
 
       await applyAssignmentsInPlace(stmt.assignments, oldSlots, newSlots, ctx);
