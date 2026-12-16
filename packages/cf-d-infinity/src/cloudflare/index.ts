@@ -3,6 +3,17 @@ export { DinfDatabase, DinfSqlSession, handleDinfRequest, isolateFor } from "./d
 export type { DinfIsolate } from "./database";
 export { DinfMeta, MetaHost, parseInitialRoutes } from "./meta-do";
 export type { MetaHostDeps } from "./meta-do";
+export {
+  DinfMppExecutor,
+  executorRpcOverStubs,
+  MPP_EXECUTOR_METHODS,
+  MppExecutorHost,
+  mppExecutorServicesFromEnv,
+  mppServicesFromEnv,
+} from "./mpp-executor-do";
+export type { MppExecutorHostDeps } from "./mpp-executor-do";
+export { DinfQuery, QUERY_MAINTAIN_INTERVAL_MS, QUERY_METHODS, QueryHost, queryRpcOverStubs } from "./query-do";
+export type { DinfMppEnv, QueryHostDeps } from "./query-do";
 export { cloudflareR2, isTransientR2Error } from "./r2-bucket-adapter";
 export type { R2AdapterOptions } from "./r2-bucket-adapter";
 export { DinfRegion, doAlarmScheduler, RegionHost } from "./region-do";

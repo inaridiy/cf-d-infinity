@@ -6,7 +6,8 @@
 // - `ScopeColumn.qualifiedOnly` により `excluded.*` を単一スコープ内で表現する。
 // - 集約呼び出しは `opts.aggCollector` へ登録し負インデックスプレースホルダを返すことで、
 //   後段の `BoundExpr` 変換パスに集約出力リライトを委譲する。
-// - パラメータ番号は `MAX_PARAM_INDEX` (10,000) を上限とし、巨大番号 (`?1000000000`) を即座に拒否する。
+// - パラメータ番号は構文解析が文面の順に振ったもの (parameter 節の slot) をそのまま使う。上限 `MAX_PARAM_INDEX`
+//   (10,000) の検査も構文解析が行う (`?1000000000` を即座に拒否する)。
 
 import type { SortDirection } from "../codec/key";
 import type { CatalogSnapshot, TableSchema } from "../contracts/phase1";
@@ -37,7 +38,7 @@ import {
   type BoundExpr,
 } from "./expr-ir";
 import { KNOWN_SCALAR_FUNCS } from "./functions";
-import type { Node } from "./parser";
+import { MAX_PARAM_INDEX, type Node } from "./parser";
 import {
   mapPlanExprsAtDepth,
   subqueryResultColumn,
@@ -48,8 +49,8 @@ import {
 } from "./plan";
 import { bindWindowCall, isWindowOnlyFunc, type WindowCollector } from "./binder-window";
 
-/** SQL パラメータ番号 (`?N` / `?` / `:name`) の安全上限 (配列巨大確保 DoS 防止)。 */
-export const MAX_PARAM_INDEX = 10_000;
+/** SQL パラメータ番号 (`?N` / `?` / `:name`) の安全上限 (配列巨大確保 DoS 防止)。定義は構文解析 (parser.ts) にある。 */
+export { MAX_PARAM_INDEX };
 
 export const ROWID_ALIASES = new Set(["rowid", "_rowid_", "oid"]);
 
@@ -98,12 +99,14 @@ export function extractDeclaredType(dataTypeNode: Node | undefined): {
   hasParams: boolean;
 } {
   if (!dataTypeNode) return { declaredType: "", hasParams: false };
+  const hasParams = dataTypeNode.params !== undefined;
+  // 構文解析が付けた文面 (SQLite と同じく書いたまま。`decimal(10,2)`) を使う。
+  if (typeof dataTypeNode.span === "string") return { declaredType: dataTypeNode.span, hasParams };
   const namePart = dataTypeNode.name;
   const words = Array.isArray(namePart)
     ? namePart.map((w: Node) => String(w.text ?? w.name))
     : [String(namePart.text ?? namePart.name)];
   const base = words.join(" ");
-  const hasParams = dataTypeNode.params !== undefined;
   if (!hasParams) return { declaredType: base, hasParams: false };
   const paramItems = dataTypeNode.params.expr.items as Node[];
   const paramsStr = paramItems
@@ -184,6 +187,8 @@ export function rejectUnsupportedConstraintOnConflict(clauses: readonly Node[] |
 
 export function defaultColumnNameForAst(node: Node): string {
   if (node.type === "alias") return node.alias.name as string;
+  // 構文解析が付けた結果の列の文面 (resultColumnName が列の参照でない式に使う名前)。
+  if (typeof node.span === "string") return node.span;
   if (node.type === "identifier") return node.name as string;
   if (node.type === "member_expr") return node.property.name as string;
   if (node.type === "number_literal") return node.text as string;
@@ -191,6 +196,40 @@ export function defaultColumnNameForAst(node: Node): string {
   if (node.type === "null_literal") return "NULL";
   if (node.type === "func_call") return `${node.name.name}(...)`;
   return "col";
+}
+
+/** 括弧を外した中身。副問い合わせと行の値の括弧は外さない (それ自体が式である)。 */
+function unwrapParens(node: Node): Node {
+  let n = node;
+  while (n?.type === "paren_expr" && n.expr.type !== "select_stmt" && n.expr.type !== "compound_select_stmt" && n.expr.type !== "list_expr") {
+    n = n.expr;
+  }
+  return n;
+}
+
+/**
+ * 別名のない結果列 (SELECT の列と RETURNING) の名前。SQLite の generateColumnNames (short_column_names) と同じ規則:
+ * - 列の参照 (`a`、`t.a`、`"a"`、括弧の中の `(a)`) は、参照先の列の宣言の名前 (導出表なら内側の列の名前)。
+ *   rowid の別名は INTEGER PRIMARY KEY の列の名前、それがなければ "rowid"。
+ * - それ以外の式は、構文解析が付けた文面 (前後の空白を除き、中の空白と注釈は残す)。
+ * 列の参照かどうかは木の形で決め (集約の書き換えの後の形ではない)、名前は束縛した結果の列の位置で引く。
+ */
+export function resultColumnName(node: Node, bound: BoundExpr, scope: BindScope): string {
+  const ref = unwrapParens(node);
+  const colName: string | undefined =
+    ref?.type === "identifier" ? ref.name : ref?.type === "member_expr" && ref.property?.type === "identifier" ? ref.property.name : undefined;
+  if (colName !== undefined && bound.kind === "col") {
+    const depth = bound.outerDepth ?? 0;
+    const sc = depth === 0 ? scope : scope.outerScopes[depth - 1];
+    const folded = asciiFold(colName);
+    const columns = sc?.columns ?? [];
+    const hit =
+      columns.find((c) => c.index === bound.index && c.colName === folded) ??
+      (ROWID_ALIASES.has(folded) ? columns.find((c) => c.index === bound.index) : undefined);
+    if (hit) return hit.origColName;
+    if (ROWID_ALIASES.has(folded)) return "rowid";
+  }
+  return defaultColumnNameForAst(node);
 }
 
 export function astContainsAggregate(node: Node): boolean {
@@ -355,8 +394,8 @@ const DEFAULT_NO_QUERY_HOOKS: QueryBinderHooks = {
 };
 
 export interface ParamCounter {
+  /** 束縛した引数の最大の番号 (1 から)。文の引数の数は構文解析の paramCount と合わせて決める (binder.ts)。 */
   nextParamIdx: number;
-  readonly namedParams: Map<string, number>;
 }
 
 /** パラメータ割当・CTE・クエリフックを共有するバインダ状態。 */
@@ -369,7 +408,7 @@ export class BindState {
     readonly ctes: Map<string, LogicalPlan> = new Map(),
     paramCounter?: ParamCounter,
   ) {
-    this.paramCounter = paramCounter ?? { nextParamIdx: 0, namedParams: new Map() };
+    this.paramCounter = paramCounter ?? { nextParamIdx: 0 };
   }
 
   get nextParamIdx(): number {
@@ -381,35 +420,16 @@ export class BindState {
     return new BindState(this.catalog, this.hooks, ctes, this.paramCounter);
   }
 
-  allocParam(text: string): { index: number; name?: string } {
-    const pc = this.paramCounter;
-    if (text === "?") {
-      if (pc.nextParamIdx >= MAX_PARAM_INDEX) {
-        throw new SqlError(`too many SQL variables (max ${MAX_PARAM_INDEX})`);
-      }
-      return { index: pc.nextParamIdx++ };
-    }
-    if (text.startsWith("?")) {
-      const digits = text.slice(1);
-      if (!/^\d+$/.test(digits) || digits.length > 9) {
-        throw new SqlError(`parameter index out of range: ${text}`);
-      }
-      const num = Number.parseInt(digits, 10);
-      if (!Number.isInteger(num) || num < 1 || num > MAX_PARAM_INDEX) {
-        throw new SqlError(`parameter index out of range: ${text} (max ${MAX_PARAM_INDEX})`);
-      }
-      const idx = num - 1;
-      if (idx + 1 > pc.nextParamIdx) pc.nextParamIdx = idx + 1;
-      return { index: idx };
-    }
-    const existing = pc.namedParams.get(text);
-    if (existing !== undefined) return { index: existing, name: text };
-    if (pc.nextParamIdx >= MAX_PARAM_INDEX) {
-      throw new SqlError(`too many SQL variables (max ${MAX_PARAM_INDEX})`);
-    }
-    const idx = pc.nextParamIdx++;
-    pc.namedParams.set(text, idx);
-    return { index: idx, name: text };
+  /**
+   * parameter 節の番号 (0 から) を返す。番号は構文解析が文面の順に振った slot で、束縛の順や同じ節を 2 回束縛するかに
+   * 依らない (束縛は FROM・WHERE を SELECT の列より先にたどるので、ここで数えると `?` が文面とずれる)。
+   */
+  allocParam(node: Node): { index: number; name?: string } {
+    const slot = node.slot as number | undefined;
+    if (slot === undefined) throw new SqlError(`unnumbered parameter: ${node.text}`);
+    if (slot > this.paramCounter.nextParamIdx) this.paramCounter.nextParamIdx = slot;
+    const text = node.text as string;
+    return text.startsWith("?") ? { index: slot - 1 } : { index: slot - 1, name: text };
   }
 }
 
@@ -581,7 +601,7 @@ export function bindExpr(
       return { kind: "literal", value: sqlBlob(new Uint8Array(node.value)) };
 
     case "parameter": {
-      const p = state.allocParam(node.text);
+      const p = state.allocParam(node);
       return { kind: "param", index: p.index, ...(p.name ? { name: p.name } : {}) };
     }
 

@@ -8,12 +8,13 @@ import { createClient } from "@libsql/client/http";
 import { and, eq, sql as dsql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { blob, integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { D1Database } from "../src/api/d1-api";
-import { EngineExecutor } from "../src/api/executor";
+import { EngineExecutor, lastInsertRowidOf } from "../src/api/executor";
 import { DEFAULT_STREAM_IDLE_TTL_MS, handleHrana, LocalHranaHost } from "../src/api/hrana";
 import { resolveStatement } from "../src/api/params";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
+import { SqlEngine } from "../src/exec/engine";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import { sqlInt, sqlText } from "../src/value";
 import { SimCluster } from "./sim/sim-cluster";
@@ -71,17 +72,66 @@ const stmt = (sql: string, args: unknown[] = [], extra: Record<string, unknown> 
 const exec = (s: unknown) => ({ type: "execute", stmt: s });
 
 describe("引数の番号付け (SQLite の字句の順)", () => {
-  it("? ?NNN :a @a $a を、文面の順に明示の ?N へ直す", () => {
+  it("? ?NNN :a @a $a の番号は構文解析と同じ規則で数え、文面は書き換えずに名前の引数を位置へ置く", () => {
+    const sql = "SELECT ? AS a, ?5 AS b, :x AS c, @x AS d, $y AS e, ? AS f, '?' AS g -- ?\n FROM t WHERE c = ? /* ? */";
     const r = resolveStatement({
-      sql: "SELECT ? AS a, ?5 AS b, :x AS c, @x AS d, $y AS e, ? AS f, '?' AS g -- ?\n FROM t WHERE c = ? /* ? */",
+      sql,
       args: [sqlInt(1), sqlInt(2), null, null, sqlInt(5), sqlInt(6), sqlInt(7)],
       named: { x: sqlText("X") },
     });
-    // 接頭辞は名前の一部 (:x と @x は別の引数)。名前のない ? は、それまでの最大の番号の次。
-    expect(r.sql).toBe("SELECT ?1 AS a, ?5 AS b, ?6 AS c, ?7 AS d, ?8 AS e, ?9 AS f, '?' AS g -- ?\n FROM t WHERE c = ?10 /* ? */");
-    expect(r.names.slice(5, 8)).toEqual([":x", "@x", "$y"]);
+    // 番号は構文解析 (src/sql/parser.ts の ParamNumbering) が振るので、入口は文面をそのまま渡す。
+    expect(r.sql).toBe(sql);
+    // 接頭辞は名前の一部 (:x と @x は別の引数)。名前のない ? は、それまでの最大の番号の次 (?1 ?5 :x=6 @x=7 $y=8 ?=9 ?=10)。
+    expect(r.names).toEqual([null, null, null, null, null, ":x", "@x", "$y", null, null]);
     // 名前の引数は、接頭辞を除いた名前でも引ける。名前で引けない番号は位置の引数、それもなければ NULL。
-    expect(r.params.slice(0, 10)).toEqual([sqlInt(1), sqlInt(2), null, null, sqlInt(5), sqlText("X"), sqlText("X"), null, null, null]);
+    expect(r.params).toEqual([sqlInt(1), sqlInt(2), null, null, sqlInt(5), sqlText("X"), sqlText("X"), null, null, null]);
+  });
+
+  it("D1 の bind は束縛の順でなく文面の順に届く (SELECT の列の ? と FROM の副問い合わせの ?)", async () => {
+    const c = cluster();
+    const { db } = d1(c);
+    const row = await go(c, () => db.prepare("SELECT ? AS p, x FROM (SELECT ? AS x) WHERE ? ORDER BY ? LIMIT ?").bind("first", "second", 1, 1, 5).first());
+    expect(row).toEqual({ p: "first", x: "second" });
+    const named = await go(c, () => db.prepare("SELECT :a AS a, y FROM (SELECT :b AS y)").bind("A", "B").first());
+    expect(named).toEqual({ a: "A", y: "B" });
+  });
+});
+
+describe("last_insert_rowid の配線 (実行層の結果の lastInsertRowid を D1・Hrana へ届ける)", () => {
+  /** 実行層が lastInsertRowid を返すようになった後の形を、SqlEngine.execute の結果に欄を足して作る。 */
+  function withRowid(id: bigint) {
+    const original = SqlEngine.prototype.execute;
+    return vi.spyOn(SqlEngine.prototype, "execute").mockImplementation(async function (this: SqlEngine, ...args) {
+      const res = await original.apply(this, args);
+      return Object.assign({}, res, { lastInsertRowid: id });
+    });
+  }
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("D1 の meta.last_row_id は intMode の形、Hrana の last_insert_rowid は 10 進の文字列", async () => {
+    const c = cluster();
+    const spy = withRowid(9007199254740993n);
+    const { db } = d1(c, { intMode: "bigint" });
+    await go(c, () => db.exec("CREATE TABLE r (id INTEGER PRIMARY KEY)"));
+    const ins = await go(c, () => db.prepare("INSERT INTO r VALUES (1)").run());
+    expect(ins.meta.last_row_id).toBe(9007199254740993n);
+    const asNumber = await go(c, () => d1(c).db.prepare("INSERT INTO r VALUES (2)").run());
+    // number の形に収まらない rowid は丸めず 0 にする (rowidOut)。
+    expect(asNumber.meta.last_row_id).toBe(0);
+    spy.mockRestore();
+    withRowid(7n);
+    expect((await go(c, () => d1(c).db.prepare("INSERT INTO r VALUES (3)").run())).meta.last_row_id).toBe(7);
+    const { post } = hrana(c);
+    const r = await go(c, () => post(2, { baton: null, requests: [exec(stmt("INSERT INTO r VALUES (4)")), { type: "close" }] }));
+    expect(JSON.parse(r.text).results[0].response.result.last_insert_rowid).toBe("7");
+  });
+
+  it("欄のない結果 (lastInsertRowid を返さない実行層) は D1 で 0、Hrana で null", () => {
+    expect(lastInsertRowidOf({ columns: [], rows: [] })).toBeNull();
+    expect(lastInsertRowidOf(Object.assign({ columns: [], rows: [] }, { lastInsertRowid: null }))).toBeNull();
+    expect(lastInsertRowidOf(Object.assign({ columns: [], rows: [] }, { lastInsertRowid: 5n }))).toBe(5n);
   });
 });
 
@@ -95,7 +145,9 @@ describe("D1 互換 API", () => {
     );
     expect(ins.success).toBe(true);
     expect(ins.results).toEqual([]);
-    expect(ins.meta).toMatchObject({ changes: 2, changed_db: true, last_row_id: 0, rows_written: 2, size_after: 0 });
+    expect(ins.meta).toMatchObject({ changes: 2, changed_db: true, rows_written: 2, size_after: 0 });
+    // 実行層が last_insert_rowid を返すまでは 0、返せば最後に入れた行の rowid (2)。
+    expect([0, 2]).toContain(ins.meta.last_row_id);
     expect(typeof ins.meta.duration).toBe("number");
 
     const all = await go(c, () => db.prepare("SELECT id, name, score FROM users ORDER BY id").all());
@@ -418,7 +470,9 @@ describe("Hrana over HTTP (v2・v3)", () => {
     const body = JSON.parse(r.text);
     expect(body.baton).toBeNull();
     const [, ins, , sel, noRows, , dup, syntax, close] = body.results;
-    expect(ins.response.result).toMatchObject({ affected_row_count: 1, last_insert_rowid: null, rows: [] });
+    expect(ins.response.result).toMatchObject({ affected_row_count: 1, rows: [] });
+    // 実行層が last_insert_rowid を返すまでは null、返せば入れた行の rowid ("1")。
+    expect([null, "1"]).toContain(ins.response.result.last_insert_rowid);
     expect(sel.response.result.cols).toEqual(["id", "i", "r", "t", "b"].map((name) => ({ name, decltype: null })));
     expect(sel.response.result.rows).toEqual([
       [

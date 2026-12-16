@@ -339,18 +339,21 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
   // INTEGER PRIMARY KEY になる形) は宣言時には rowid 別名として扱い、表の定義を閉じるときに索引にするため、
   // 全ての UNIQUE の後に作られる。
   let pkConstraintOrder: number | undefined;
+  // 定義を閉じるときに索引にする WITHOUT ROWID の主キー。SQLite は自動索引の番号もそのとき (全ての UNIQUE の後) に振るので、
+  // 宣言の位置では番号を使わない (`k INTEGER PRIMARY KEY, u UNIQUE` の u は sqlite_autoindex_<表>_1)。
+  let pkDeferred = false;
   if (rowidMode === "without_rowid") {
     const pk0 = pkColumns[0]!;
-    const deferred =
+    pkDeferred =
       pkColumns.length === 1 &&
       colMetaMap.get(asciiFold(pk0.columnName))!.isExactIntegerType &&
       (!pkAtColumn || pk0.dir === "ASC");
-    if (deferred) pkConstraintOrder = pending.filter((pc) => pc.kind === "unique").length;
+    if (pkDeferred) pkConstraintOrder = pending.filter((pc) => pc.kind === "unique").length;
   }
   let autoindexCounter = 0;
   for (const pc of pending) {
     if (pc.kind === "pk") {
-      if (rowidMode === "ipk") continue;
+      if (rowidMode === "ipk" || pkDeferred) continue;
       if (rowidMode === "without_rowid" && pkConstraintOrder === undefined) pkConstraintOrder = uniqueIndexes.length;
       const n = ++autoindexCounter;
       if (rowidMode === "hidden_rowid") {

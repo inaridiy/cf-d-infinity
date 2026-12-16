@@ -20,7 +20,7 @@ import {
   BindState,
   astContainsAggregate,
   bindExpr,
-  defaultColumnNameForAst,
+  resultColumnName,
   extractKeywords,
   makePhysicalTableScope,
   parseConflictAction,
@@ -93,11 +93,11 @@ function bindReturningClause(
       }
     } else {
       const exprNode = rc.type === "alias" ? rc.expr : rc;
-      const outName = rc.type === "alias" ? (rc.alias.name as string) : defaultColumnNameForAst(rc);
       if (astContainsAggregate(exprNode)) {
         throw new SqlError("misuse of aggregate in RETURNING clause");
       }
       const bound = bindExpr(exprNode, scope, state, { allowAgg: false });
+      const outName = rc.type === "alias" ? (rc.alias.name as string) : resultColumnName(rc, bound, scope);
       exprs.push(bound);
       schema.push(outputColumnOf(outName, bound));
     }

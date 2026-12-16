@@ -14,6 +14,7 @@ import {
   astContainsAggregate,
   bindExpr,
   defaultColumnNameForAst,
+  resultColumnName,
   extractKeywords,
   parseCollationName,
   parseDirection,
@@ -1116,8 +1117,11 @@ export function bindSingleSelect(
       });
     }
     rawProjExprs.push(bound);
+    // 別名のない式の名前は、束縛した結果で決まる (列の参照なら宣言の名前、それ以外は文面。resultColumnName)。
+    const outputName =
+      it.directCol || it.explicitAlias !== undefined ? it.outputName : resultColumnName(it.exprNode!, bound, fromScope);
     const col: OutputColumn = outputColumnOf(
-      it.outputName,
+      outputName,
       bound,
       it.directCol?.origTableName ??
         (it.exprNode?.type === "member_expr" && it.exprNode.object.type === "identifier"
@@ -1125,7 +1129,7 @@ export function bindSingleSelect(
           : undefined),
     );
     projSchema.push(col);
-    const foldedOut = asciiFold(it.outputName);
+    const foldedOut = asciiFold(outputName);
     if (it.explicitAlias || !aliasMap.has(foldedOut)) {
       aliasMap.set(foldedOut, { index: idx, expr: bound, col });
     }

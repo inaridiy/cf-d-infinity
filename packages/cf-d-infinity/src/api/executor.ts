@@ -100,6 +100,16 @@ function engineFor(client: TxnClient, opts: EngineExecutorOptions) {
   });
 }
 
+/**
+ * 実行層の結果の last_insert_rowid (SQLite の sqlite3_last_insert_rowid)。実行層がまだ返さない版では欄がないので null
+ * (D1 は meta.last_row_id を 0、Hrana は last_insert_rowid を null にする)。欄を返す実行層と組めば、そのまま届く。
+ */
+export function lastInsertRowidOf(res: SqlQueryResult): bigint | null {
+  const id = (res as { readonly lastInsertRowid?: bigint | number | null }).lastInsertRowid;
+  if (id === undefined || id === null) return null;
+  return typeof id === "bigint" ? id : BigInt(id);
+}
+
 async function run(engine: SqlEngine, stmt: WireStatement, session: SessionTxnClient, runtime: Runtime): Promise<WireResult> {
   const started = runtime.now();
   const { sql, params } = resolveStatement(stmt);
@@ -108,7 +118,7 @@ async function run(engine: SqlEngine, stmt: WireStatement, session: SessionTxnCl
     columns: res.columns,
     rows: res.rows,
     changes: res.changes ?? 0,
-    lastInsertRowid: null,
+    lastInsertRowid: lastInsertRowidOf(res),
     durationMs: Math.max(0, runtime.now() - started),
     bookmark: session.bookmark,
   };
@@ -152,8 +162,8 @@ export class EngineSession implements SqlSessionLike {
   /** 文を実行せずに、引数の名前と結果の列を調べる (Hrana の describe)。 */
   async describe(sql: string): Promise<StatementDescription> {
     if (this.closed) throw new DinfError("the session is closed", "SQLITE_MISUSE");
-    const { sql: rewritten, names } = resolveStatement({ sql });
-    const asts = parseSql(rewritten);
+    const { names } = resolveStatement({ sql });
+    const asts = parseSql(sql);
     if (asts.length !== 1) throw new DinfError("describe takes exactly one statement", "SQLITE_MISUSE");
     const { stmt, paramCount } = bindAstStatementWithMeta(asts[0], await this.session.getCatalog());
     const inner = stmt.kind === "explain" ? stmt.inner : stmt;

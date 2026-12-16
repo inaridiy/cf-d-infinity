@@ -1,10 +1,10 @@
 // 本番の Cloudflare の部品 (DO の中身・アラームの多重化・輸送・R2 と DO SQLite の差し替え口・TxRouter) の試験。
 //
-// 「ミニ Cloudflare」(MiniCloud) は、RegionHost・TxHost・MetaHost を DO の名前ごとに作り、本番と同じ worker-rpc の
+// 「ミニ Cloudflare」(MiniCloud) は、RegionHost・TxHost・MetaHost・QueryHost・MppExecutorHost を DO の名前ごとに作り、本番と同じ worker-rpc の
 // stub の上で SQL を流す。stub は引数と結果を structuredClone で運び (Workers の RPC と同じく、クラスと独自の欄は届かない)、
 // アラームは DO と同じく 1 つの予約を仮想時計で鳴らす。再起動は DO の SQLite だけを残してメモリを捨てる。
 // 最後に、束ねた src/worker.ts を手元の workerd (Miniflare) で動かし、本物の DO・RPC・R2 の上で同じ経路を確かめる
-// (Cloudflare へは配備しない)。
+// (分散問い合わせの DinfQuery・DinfMppExecutor を含む。Cloudflare へは配備しない)。
 
 import { DatabaseSync } from "node:sqlite";
 import { build } from "esbuild";
@@ -30,6 +30,8 @@ vi.mock("cloudflare:workers", () => ({
 import { D1Database } from "../src/api/d1-api";
 import { EngineExecutor } from "../src/api/executor";
 import { MetaHost } from "../src/cloudflare/meta-do";
+import { executorRpcOverStubs, MppExecutorHost } from "../src/cloudflare/mpp-executor-do";
+import { QueryHost, queryRpcOverStubs } from "../src/cloudflare/query-do";
 import { cloudflareR2, isTransientR2Error } from "../src/cloudflare/r2-bucket-adapter";
 import { RegionHost } from "../src/cloudflare/region-do";
 import { cloudflareSqlite } from "../src/cloudflare/sqlite-storage-adapter";
@@ -63,6 +65,9 @@ import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { ClockSkewError, encodeHlc, type HlcBytes } from "../src/hlc";
 import type { MetaAlarmOptions, MetaAlarmReport } from "../src/meta/meta-alarm";
 import type { MetaRpc } from "../src/meta/meta-kernel";
+import type { ExecutorRpc } from "../src/mpp/mpp-executor";
+import { MppEngine, type MppOptions } from "../src/mpp/mpp-planner";
+import { QUERY_RETENTION_MS, type QueryRpc } from "../src/mpp/query-do";
 import { OLTP_RETENTION_MS, RegionMaintenance, type MaintenanceReport, type RegionMaintenanceOptions } from "../src/region/maintenance";
 import { COMMIT_RETRY_BUDGET_MS, OUTCOME_RETENTION_MS, type RegionRpc } from "../src/region/region-kernel";
 import { sleep } from "../src/runtime";
@@ -76,11 +81,12 @@ import { R2Memory } from "./sim/r2-memory";
 import { simDataKey, tableSlotSpans } from "./sim/region-cuts";
 import { SqliteBackend } from "./sim/sqlite-backend";
 import { SeededRng, VirtualRuntime } from "./sim/virtual-runtime";
+import { sqlInt } from "../src/value";
 
 // ---- ミニ Cloudflare ----
 
-type Kind = "region" | "tx" | "meta";
-type Host = RegionHost | TxHost | MetaHost;
+type Kind = "region" | "tx" | "meta" | "query" | "mpp";
+type Host = RegionHost | TxHost | MetaHost | QueryHost | MppExecutorHost;
 interface Obj {
   readonly kind: Kind;
   readonly name: string;
@@ -102,6 +108,8 @@ interface CloudOptions {
   readonly genMaxBatches?: number;
   readonly txAlarm?: TxAlarmOptions;
   readonly metaAlarm?: MetaAlarmOptions;
+  /** QueryDO の保守のアラームの間隔。 */
+  readonly queryMaintainIntervalMs?: number;
   /** Region への RPC の差し替え (協調側の死を作る)。 */
   readonly wrapRpc?: (rpc: RegionRpc) => RegionRpc;
 }
@@ -114,9 +122,13 @@ class MiniCloud {
   readonly regionNs: NamespaceLike<RegionStubLike>;
   readonly txNs: NamespaceLike<KernelStubLike>;
   readonly metaNs: NamespaceLike<KernelStubLike>;
+  readonly queryNs: NamespaceLike<KernelStubLike>;
+  readonly mppNs: NamespaceLike<KernelStubLike>;
   readonly rpc: RegionRpc;
   readonly meta: MetaRpc;
   readonly tx: TxRouter;
+  readonly query: QueryRpc;
+  readonly executor: ExecutorRpc;
   /** stub を通った呼び出しの数 (DO の名前ごと)。 */
   readonly calls = new Map<string, number>();
   private workers = 0;
@@ -128,10 +140,14 @@ class MiniCloud {
     this.regionNs = this.namespace("region") as NamespaceLike<RegionStubLike>;
     this.txNs = this.namespace("tx") as NamespaceLike<KernelStubLike>;
     this.metaNs = this.namespace("meta") as NamespaceLike<KernelStubLike>;
+    this.queryNs = this.namespace("query") as NamespaceLike<KernelStubLike>;
+    this.mppNs = this.namespace("mpp") as NamespaceLike<KernelStubLike>;
     const t = { runtime: this.rt };
     this.rpc = regionRpcOverStubs(this.regionNs, t);
     this.meta = metaRpcOverStub(this.metaNs, t);
     this.tx = txRouterOverStubs(this.txNs, t);
+    this.query = queryRpcOverStubs(this.queryNs, t);
+    this.executor = executorRpcOverStubs(this.mppNs, t);
   }
 
   private namespace(kind: Kind) {
@@ -216,6 +232,30 @@ class MiniCloud {
       o.host = host;
       o.ready = Promise.resolve();
       o.recovery = host.recover();
+    } else if (o.kind === "query") {
+      const host = new QueryHost({
+        db: o.db,
+        scheduler,
+        runtime,
+        r2: this.r2,
+        ...(this.opts.queryMaintainIntervalMs !== undefined ? { maintainIntervalMs: this.opts.queryMaintainIntervalMs } : {}),
+      });
+      o.host = host;
+      o.ready = host.start();
+    } else if (o.kind === "mpp") {
+      // タスクごとに新しい DO。経路とカタログの写しは DO ごとに持つ (本番の mppExecutorServicesFromEnv と同じ)。
+      o.host = new MppExecutorHost({
+        services: () => ({
+          runtime,
+          rpc: this.rpc,
+          meta: this.meta,
+          tx: this.tx,
+          r2: this.r2,
+          cache: new WorkerCache(this.meta, runtime, { workerId: `mpp-${o.name}`, catalogLeaseMs: PRODUCTION_CATALOG_LEASE_MS }),
+          query: this.query,
+        }),
+      });
+      o.ready = Promise.resolve();
     } else {
       const host = new MetaHost({
         db: o.db,
@@ -275,6 +315,12 @@ class MiniCloud {
 
   d1(client = this.client()) {
     return new D1Database(new EngineExecutor(client, { runtime: this.rt }));
+  }
+
+  /** Tier 2 の問い合わせを進める Worker の側 (本番の mppServicesFromEnv と同じ一式を stub の上に作る)。 */
+  mpp(options: MppOptions = {}) {
+    const cache = new WorkerCache(this.meta, this.rt, { workerId: "w" + this.workers++, catalogLeaseMs: PRODUCTION_CATALOG_LEASE_MS });
+    return new MppEngine({ runtime: this.rt, rpc: this.rpc, meta: this.meta, tx: this.tx, query: this.query, executor: this.executor, cache }, options);
   }
 
   /** SimCluster.run と同じく、仮想時計を回しながら task の終わりを待つ。 */
@@ -841,6 +887,67 @@ describe("MetaDO のアラーム", () => {
 // ---- 手元の workerd (Miniflare) ----
 
 /** workerd の警告 (要求をまたいだ約束の解決など) を集める。 */
+describe("QueryDO と MppExecutorDO (分散問い合わせの DO)", () => {
+  const TOTALS = "SELECT count(*), sum(v), min(v), max(v) FROM t";
+  const totalsOf = (n: number) => [[sqlInt(BigInt(n)), sqlInt(BigInt((n * (n - 1)) / 2)), sqlInt(0n), sqlInt(BigInt(n - 1))]];
+  const exchangeKeys = (c: MiniCloud, queryId: string) => [...c.r2.objects.keys()].filter((k) => k.startsWith(`mpp/${queryId}/`));
+
+  it("Tier 2 の問い合わせを stub (構造化複製) 越しに実行し、答えは Tier 1 と同じ。QueryDO のアラームが出力を回収し、保持期間の後に忘れて止まる", async () => {
+    const c = cloud({ seed: 7 });
+    const db = c.d1();
+    await seedRows(c, db, 40);
+    await c.wait(3_000);
+    expect(await c.go(() => db.prepare(TOTALS).raw())).toEqual([[40, 780, 0, 39]]);
+    const res = await c.go(() => c.mpp().run(TOTALS, [], { queryId: "q1" }));
+    expect(res.rows).toEqual(totalsOf(40));
+    // Map のタスクごとに別の名前の MppExecutorDO (4 つの Region に 1 つずつと Reduce)。
+    expect([...c.objects.keys()].filter((k) => k.startsWith("mpp:")).length).toBeGreaterThanOrEqual(2);
+    // 問い合わせを始めた QueryDO は保守のアラームを予約する。
+    expect(c.alarmOf("query", "q1")).not.toBeNull();
+    // 同じ queryId で尋ね直すと、最初の答えを返す (行を足しても変わらない)。
+    await c.go(() => db.prepare("INSERT INTO t (id, k, v) VALUES (1000, x'00', 1000)").run());
+    expect((await c.go(() => c.mpp().run(TOTALS, [], { queryId: "q1" }))).rows).toEqual(totalsOf(40));
+    // 保持期間を過ぎると、アラームが Exchange の出力を全て消し、答えを忘れ、何も残らなければ止まる。
+    await c.wait(QUERY_RETENTION_MS + 3 * 60_000);
+    expect(exchangeKeys(c, "q1")).toEqual([]);
+    expect(c.reportsOf<number | null>("query", "q1").at(-1)).toBe(0);
+    expect(c.alarmOf("query", "q1")).toBeNull();
+    expect(c.obj("query", "q1").db.exec("SELECT count(*) AS n FROM queries")[0]!.n).toBe(0);
+  });
+
+  it("QueryDO は再起動しても同じ答えを返し、予約したアラームを読み直す。期限を過ぎた問い合わせはアラームが失敗にする", async () => {
+    const c = cloud({ seed: 8, queryMaintainIntervalMs: 10_000 });
+    const db = c.d1();
+    await seedRows(c, db, 12);
+    const res = await c.go(() => c.mpp().run(TOTALS, [], { queryId: "q2" }));
+    expect(res.rows).toEqual(totalsOf(12));
+    const at = c.alarmOf("query", "q2");
+    c.restart("query", "q2");
+    await c.go(async () => {});
+    expect(c.alarmOf("query", "q2")).toBe(at);
+    expect((await c.go(() => c.query.progress("q2")))?.answer.state).toBe("completed");
+    // 進行役が消えた問い合わせ (始めただけ) は、期限を過ぎるとアラームが失敗にする。
+    await c.go(() => c.query.beginQuery("q3", new Uint8Array([1]), [1], c.rt.now() + 5_000));
+    await c.wait(30_000);
+    const p = await c.go(() => c.query.progress("q3"));
+    expect(p?.answer).toMatchObject({ state: "failed", error: { code: "SQLITE_INTERRUPT" } });
+  });
+
+  it("封筒: 知らないメソッドは断り、実行の誤りはクラスを保ったまま RPC を越えて戻る", async () => {
+    const c = cloud({ seed: 9 });
+    const host = new MppExecutorHost({ services: () => { throw new ResourceLimitError("no services"); } });
+    expect(await host.call("nope", [])).toMatchObject({ ok: false });
+    const env = await host.call("runReduce", ["q"]);
+    expect(env.ok).toBe(false);
+    expect(decodeKernelError((env as { error: Parameters<typeof decodeKernelError>[0] }).error)).toBeInstanceOf(ResourceLimitError);
+    const big = new Uint8Array(25 * 1024 * 1024);
+    await c.go(() => c.query.beginQuery("q4", new Uint8Array([1]), [1], c.rt.now() + 60_000));
+    // QueryDO の誤り (結果が大きすぎる) も ResourceLimitError のまま届く。
+    await expect(c.go(() => c.query.publishResult("q4", "t", big, []))).rejects.toBeInstanceOf(ResourceLimitError);
+    expect(await new QueryHost({ db: new SqliteBackend(), scheduler: { get: async () => null, set: async () => {}, clear: async () => {} }, runtime: c.rt, r2: c.r2 }).call("nope", [])).toMatchObject({ ok: false });
+  });
+});
+
 class CaptureLog extends Log {
   constructor(private readonly into: string[]) {
     super(LogLevel.WARN);
@@ -968,6 +1075,64 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
         objects = (await bucket.list()).objects.length;
       }
       expect(objects).toBeGreaterThan(0);
+    } finally {
+      await mf.dispose();
+    }
+  });
+
+  it("分散問い合わせ (Tier 2): DinfQuery と DinfMppExecutor の本物の DO の上で、答えが Tier 1 と同じになる", { timeout: 120_000 }, async () => {
+    // src/worker.ts の DO をそのまま書き出し、fetch では Tier 1 (D1 互換 API) で行を入れて、同じ表を MppEngine で集計する。
+    const server = await bundle({
+      stdin: {
+        resolveDir: root,
+        loader: "ts",
+        contents: `
+          export { DinfRegion, DinfTx, DinfMeta, DinfSession, DinfQuery, DinfMppExecutor, DinfDatabase } from "./src/worker";
+          import { connectLocal } from "./src/cloudflare";
+          import { mppServicesFromEnv } from "./src/cloudflare/mpp-executor-do";
+          import { catalogLeaseMsOf, servicesFromEnv } from "./src/cloudflare/worker-rpc";
+          import { MppEngine } from "./src/mpp/mpp-planner";
+          import { systemRuntime } from "./src/runtime";
+          import { WorkerCache } from "./src/txn/worker-cache";
+          export default {
+            async fetch(request, env) {
+              const db = connectLocal(env);
+              await db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
+              await db.batch(Array.from({ length: 30 }, (_, i) => db.prepare("INSERT INTO t VALUES (?, ?)").bind(i + 1, i)));
+              const tier1 = await db.prepare("SELECT count(*), sum(v), max(v) FROM t").raw();
+              const base = servicesFromEnv(env, systemRuntime);
+              const cache = new WorkerCache(base.meta, systemRuntime, { workerId: "w-" + systemRuntime.uuid(), catalogLeaseMs: catalogLeaseMsOf(env) });
+              const services = mppServicesFromEnv(env, base, cache);
+              const res = await new MppEngine(services).run("SELECT count(*), sum(v), max(v) FROM t", [], { queryId: "wq" });
+              const tier2 = res.rows.map((r) => r.map((v) => (v === null ? null : Number(v.value))));
+              const progress = await services.query.progress("wq");
+              return Response.json({ tier1, tier2, state: progress && progress.answer.state });
+            },
+          };`,
+      },
+    });
+    const mf = new Miniflare({
+      modules: true,
+      script: server,
+      compatibilityDate: "2026-07-01",
+      durableObjects: {
+        DINF_REGION: { className: "DinfRegion", useSQLite: true },
+        DINF_TX: { className: "DinfTx", useSQLite: true },
+        DINF_META: { className: "DinfMeta", useSQLite: true },
+        DINF_SESSION: { className: "DinfSession", useSQLite: true },
+        DINF_QUERY: { className: "DinfQuery", useSQLite: true },
+        DINF_MPP_EXECUTOR: { className: "DinfMppExecutor", useSQLite: true },
+      },
+      r2Buckets: ["DINF_R2"],
+    });
+    try {
+      const res = await mf.dispatchFetch("http://dinf/");
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ tier1: [[30, 435, 29]], tier2: [[30, 435, 29]], state: "completed" });
+      // Map の出力は R2 Exchange (mpp/<queryId>/...) を通り、Reduce はそこからしか読めない。答えが決まった後は、進行役が
+      // DinfQuery の gcQueryExchange で全ての出力を R2 から消す。
+      const bucket = await mf.getR2Bucket("DINF_R2");
+      expect((await bucket.list({ prefix: "mpp/wq/" })).objects).toEqual([]);
     } finally {
       await mf.dispose();
     }
