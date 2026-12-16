@@ -1173,11 +1173,14 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
       for (let round = 0; round < 2; round++) {
         const tasks = Array.from({ length: 24 }, (_, i) => {
           const ac = new AbortController();
-          if (i % 2 === 0) setTimeout(() => ac.abort(), (i * 7 + round * 3) % 40);
-          return post([ex(`INSERT INTO r VALUES (${++id})`), ex("SELECT count(*) FROM r")], ac.signal).then(
-            (r) => r.text(),
-            (e: Error) => e.name,
-          );
+          const timer = i % 2 === 0 ? setTimeout(() => ac.abort(), (i * 7 + round * 3) % 40) : undefined;
+          // headers 到着後に body の r.text() 読取中で abort された場合も catch で吸収する。
+          return post([ex(`INSERT INTO r VALUES (${++id})`), ex("SELECT count(*) FROM r")], ac.signal)
+            .then((r) => r.text())
+            .catch((e: Error) => e.name)
+            .finally(() => {
+              if (timer !== undefined) clearTimeout(timer);
+            });
         });
         await within(Promise.all(tasks), 30_000, `round ${round}`);
         const probe = await within(post([ex("SELECT count(*) AS n FROM r")]).then((r) => r.json()), 10_000, `probe ${round}`);
