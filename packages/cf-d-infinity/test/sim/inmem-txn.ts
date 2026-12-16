@@ -637,6 +637,7 @@ export class InMemTxnClient implements TxnClient {
           columns,
           physicalSlots,
           indexes,
+          ...(ddlOp.pkConstraintOrder !== undefined ? { pkConstraintOrder: ddlOp.pkConstraintOrder } : {}),
         };
         this.tablesById.set(tableId, tableSchema);
         this.tablesByFoldedName.set(folded, tableSchema);

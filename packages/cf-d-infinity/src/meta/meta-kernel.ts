@@ -129,7 +129,7 @@ function mutate(state: CatalogState, op: CatalogDdlMutation, faults: MetaFaults)
           keyColumns: resolve(columns, index.columns),
         });
       }
-      tables.push({ tableId, name: op.name, rowidMode: op.rowidMode, pkColumns, columns, physicalSlots, indexes });
+      tables.push({ tableId, name: op.name, rowidMode: op.rowidMode, pkColumns, columns, physicalSlots, indexes, ...(op.pkConstraintOrder !== undefined ? { pkConstraintOrder: op.pkConstraintOrder } : {}) });
       break;
     }
     case "drop_table": {

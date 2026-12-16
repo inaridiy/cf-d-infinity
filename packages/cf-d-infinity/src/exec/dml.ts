@@ -272,9 +272,8 @@ function sameSlotSet(a: readonly number[], b: readonly number[]): boolean {
  * - UPSERT の対象になった制約は、ON CONFLICT 句の順に先頭へ出す。
  * - rowid 表の rowid (IPK・hidden rowid) は最初に検査する。ただし最初の ON CONFLICT 句の対象が rowid 以外なら、
  *   対象になった一意索引をすべて検査した後、残りの索引の前に検査する (後の句が rowid を対象にしても同じ位置)。
- * - WITHOUT ROWID の主キーは SQLite では索引の 1 つで、ふつう最初に作られるため、対象でなければ最後に検査する
- *   (主キーを UNIQUE より後に宣言した WITHOUT ROWID 表では SQLite と順が違う。カタログが作成順を持たないため。
- *   test/open/without-rowid-pk-check-order.test.ts)。
+ * - WITHOUT ROWID の主キーは SQLite では索引の 1 つなので、カタログの作成順の位置 (`pkConstraintOrder`) に置き、
+ *   一意索引と一緒に作成の逆順で検査する。
  */
 function constraintCheckOrder(
   table: TableSchema,
@@ -282,13 +281,17 @@ function constraintCheckOrder(
 ): UniqueConstraint[] {
   const pkSlots = table.pkColumns.map((c) => c.slotIndex);
   const pk: UniqueConstraint = { slots: pkSlots, label: constraintLabel(table, pkSlots) };
-  const indexes: UniqueConstraint[] = table.indexes
-    .filter(indexEnforcesUnique)
-    .reverse()
-    .map((idx) => {
-      const slots = idx.keyColumns.map((c) => c.slotIndex);
-      return { index: idx, slots, label: constraintLabel(table, slots) };
-    });
+  const toConstraint = (idx: IndexSchema): UniqueConstraint => {
+    const slots = idx.keyColumns.map((c) => c.slotIndex);
+    return { index: idx, slots, label: constraintLabel(table, slots) };
+  };
+  // 作成順 (WITHOUT ROWID なら主キーを作成位置に挟む) に並べてから逆にする。検査しない索引は位置を数えた後で除く。
+  const created: (UniqueConstraint | undefined)[] = table.indexes.map((idx) =>
+    indexEnforcesUnique(idx) ? toConstraint(idx) : undefined,
+  );
+  if (table.rowidMode === "without_rowid") created.splice(table.pkConstraintOrder ?? 0, 0, pk);
+  const all = created.filter((c): c is UniqueConstraint => c !== undefined).reverse();
+  const indexes = all.filter((c) => c !== pk);
 
   const targeted: UniqueConstraint[] = [];
   for (const u of upserts) {
@@ -296,10 +299,10 @@ function constraintCheckOrder(
     const c = [pk, ...indexes].find((x) => sameSlotSet(x.slots, u.targetSlotIndexes!));
     if (c && !targeted.includes(c)) targeted.push(c);
   }
-  const rest = indexes.filter((c) => !targeted.includes(c));
   if (table.rowidMode === "without_rowid") {
-    return [...targeted, ...rest, ...(targeted.includes(pk) ? [] : [pk])];
+    return [...targeted, ...all.filter((c) => !targeted.includes(c))];
   }
+  const rest = indexes.filter((c) => !targeted.includes(c));
   const targetedIndexes = targeted.filter((c) => c !== pk);
   const first = upserts[0];
   const rowidDeferred = first?.targetSlotIndexes !== undefined && !sameSlotSet(first.targetSlotIndexes, pkSlots);

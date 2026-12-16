@@ -245,6 +245,8 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
   const pending: PendingConstraint[] = [];
   let declaredPk: NewIndexColumnRef[] | null = null;
   let pkAutoIncrement = false;
+  // 主キーを列制約で宣言したか (表制約 `PRIMARY KEY (...)` なら false)。WITHOUT ROWID の主キー作成順に効く。
+  let pkAtColumn = false;
 
   for (const pc of parsedCols) {
     if (pc.isPrimaryKey) {
@@ -259,6 +261,7 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
         },
       ];
       pkAutoIncrement = pc.isAutoIncrement;
+      pkAtColumn = true;
       pending.push({ kind: "pk" });
     } else if (pc.isAutoIncrement) {
       throw new SqlError("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY");
@@ -331,10 +334,24 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
   // WITHOUT ROWID の主キーは d/ キーそのものなので索引は作らないが、SQLite と名前を揃えるため番号は使う。
   const ipkFolded = rowidMode === "ipk" ? asciiFold(pkColumns[0]!.columnName) : undefined;
   const uniqueIndexes: NewInlineIndexSpec[] = [];
+  // WITHOUT ROWID の主キーが作成順で何番目か (`TableSchema.pkConstraintOrder`)。SQLite は主キーを宣言位置で索引に
+  // するが、単一列で型がちょうど INTEGER の主キー (列制約なら DESC 以外、表制約なら向きを問わない。rowid 表で
+  // INTEGER PRIMARY KEY になる形) は宣言時には rowid 別名として扱い、表の定義を閉じるときに索引にするため、
+  // 全ての UNIQUE の後に作られる。
+  let pkConstraintOrder: number | undefined;
+  if (rowidMode === "without_rowid") {
+    const pk0 = pkColumns[0]!;
+    const deferred =
+      pkColumns.length === 1 &&
+      colMetaMap.get(asciiFold(pk0.columnName))!.isExactIntegerType &&
+      (!pkAtColumn || pk0.dir === "ASC");
+    if (deferred) pkConstraintOrder = pending.filter((pc) => pc.kind === "unique").length;
+  }
   let autoindexCounter = 0;
   for (const pc of pending) {
     if (pc.kind === "pk") {
       if (rowidMode === "ipk") continue;
+      if (rowidMode === "without_rowid" && pkConstraintOrder === undefined) pkConstraintOrder = uniqueIndexes.length;
       const n = ++autoindexCounter;
       if (rowidMode === "hidden_rowid") {
         uniqueIndexes.push({
@@ -377,6 +394,7 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
     columns: finalColumns,
     pkColumns,
     uniqueIndexes,
+    ...(pkConstraintOrder !== undefined ? { pkConstraintOrder } : {}),
   };
 }
 

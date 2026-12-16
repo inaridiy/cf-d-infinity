@@ -83,6 +83,13 @@ export interface TableSchema {
   readonly columns: readonly ColumnSchema[];
   readonly physicalSlots: readonly PhysicalSlotSchema[];
   readonly indexes: readonly IndexSchema[];
+  /**
+   * WITHOUT ROWID 表の主キーが一意性検査の作成順で何番目に入るか (`indexes` の先頭から数えて、主キーより先に
+   * 作られた索引の数)。SQLite は WITHOUT ROWID の主キーも索引の 1 つとして作り、一意性を作成の逆順で検査する
+   * ため、UPSERT の対象選択とエラー表示がこの位置に依る。未指定なら 0 (主キーが最初に作られた、つまり最後に検査)。
+   * 表の作成時の索引 (`uniqueIndexes`) は消せず後から作る索引は後ろに付くので、この数は表の生涯を通じて変わらない。
+   */
+  readonly pkConstraintOrder?: number;
 }
 
 export interface CatalogSnapshot {
@@ -126,6 +133,8 @@ export type CatalogDdlMutation =
       /** rowidMode !== "hidden_rowid" のときの主キー列指定 (列名は columns の中から指定)。 */
       readonly pkColumns: readonly NewIndexColumnRef[];
       readonly uniqueIndexes: readonly NewInlineIndexSpec[];
+      /** WITHOUT ROWID 表のときだけ: `uniqueIndexes` のうち主キーより先に作られる数 (`TableSchema.pkConstraintOrder`)。 */
+      readonly pkConstraintOrder?: number;
     }
   | {
       readonly kind: "drop_table";
