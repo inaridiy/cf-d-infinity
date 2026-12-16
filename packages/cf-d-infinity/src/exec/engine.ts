@@ -9,10 +9,10 @@
 //   `sqllogictest` (`runSlt`) をそのまま厳密差分検証できる。
 
 import type { TxnBehavior, TxnClient, TxnHandle } from "../contracts/phase1";
-import { SqlError, StaleSchemaError, UnsupportedError } from "../errors";
+import { ConflictError, SqlError, StaleSchemaError, UnsupportedError } from "../errors";
 import { compareHlc, type HlcBytes } from "../hlc";
 import { asciiFold, sqlText, type SqlValue } from "../value";
-import { bindAstStatement, bindAstStatementWithMeta } from "../sql/binder";
+import { bindAstStatementWithMeta } from "../sql/binder";
 import { optimizeAndPlan, optimizeLogicalPlan, type OptimizeOptions } from "../sql/optimizer";
 import { parseSql } from "../sql/parser";
 import {
@@ -147,7 +147,11 @@ export class SqlEngine {
     const asts = parseSql(sql);
     if (asts.length !== 1) throw new SqlError("explain expects a single SQL statement");
     const catalog = this.activeTxn ? this.activeTxn.catalog : await this.client.getCatalog();
-    const stmt = bindAstStatement(asts[0]!, catalog);
+    const { stmt } = this.activeTxn
+      ? await this.bind(asts[0]!, catalog, (fresh, held) => {
+          throw new StaleSchemaError(held, fresh);
+        })
+      : await this.bind(asts[0]!, catalog);
     return this.formatExplain(stmt, params);
   }
 
@@ -166,7 +170,9 @@ export class SqlEngine {
 
     for (const ast of asts) {
       if (this.activeTxn) {
-        const { stmt, paramCount } = bindAstStatementWithMeta(ast, this.activeTxn.catalog);
+        const { stmt, paramCount } = await this.bind(ast, this.activeTxn.catalog, (fresh, held) => {
+          throw new StaleSchemaError(held, fresh);
+        });
         const stmtParams =
           paramCount === 0 && paramOffset === 0
             ? params
@@ -176,11 +182,11 @@ export class SqlEngine {
         continue;
       }
 
-      // autocommit 文: StaleSchemaError はカタログを再取得・再バインドして有界回数だけ再試行する。
+      // autocommit 文: StaleSchemaError と読取専用の ConflictError を有界回数だけ再試行する。
       let attempt = 0;
+      let conflicts = 0;
       for (;;) {
-        const catalog = await this.client.getCatalog();
-        const { stmt, paramCount } = bindAstStatementWithMeta(ast, catalog);
+        const { stmt, paramCount } = await this.bind(ast, await this.client.getCatalog());
         const stmtParams =
           paramCount === 0 && paramOffset === 0
             ? params
@@ -190,6 +196,7 @@ export class SqlEngine {
           paramOffset += paramCount;
           break;
         } catch (err) {
+          if (stmt.kind === "query" && err instanceof ConflictError && !this.activeTxn && conflicts++ < 16) continue;
           if (
             err instanceof StaleSchemaError &&
             !this.activeTxn &&
@@ -203,6 +210,21 @@ export class SqlEngine {
       }
     }
     return lastResult;
+  }
+
+  private async bind(
+    ast: Parameters<typeof bindAstStatementWithMeta>[0],
+    catalog: Awaited<ReturnType<TxnClient["getCatalog"]>>,
+    onNewer?: (fresh: number, held: number) => never,
+  ) {
+    try {
+      return bindAstStatementWithMeta(ast, catalog);
+    } catch (e) {
+      const fresh = await this.client.getCatalog({ fresh: true });
+      if (fresh.schemaEpoch === catalog.schemaEpoch) throw e;
+      onNewer?.(fresh.schemaEpoch, catalog.schemaEpoch);
+      return bindAstStatementWithMeta(ast, fresh);
+    }
   }
 
   private getOptOptions(params: readonly SqlValue[]): OptimizeOptions {

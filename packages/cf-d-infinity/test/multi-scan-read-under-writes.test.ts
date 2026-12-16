@@ -1,25 +1,16 @@
-// 未修正の欠陥の再現 (正しい振る舞いを表明する)。test/read-non-failure-under-writes.test.ts の範囲の外。
-//
-// 規則 2 (読取は並行する書込に負けて失敗しない)。持ち主: 文をやり直せる `SqlEngine` (`src/exec/engine.ts`)。
-// 1 回の走査は、最初の行を渡す前に全ての Region の窓を調べ終えるので失敗しない。1 文が複数の走査に分かれると
-// (索引引き・JOIN・副問合せ)、先の走査の行を実行器に渡した後で、次の走査が別の Region に初めて触れる。そこで窓の版を
-// 見つけ、先に読んだ区間も変わっていると、"uncertainty refresh failed" になる。実行器に渡した行は取り戻せない。
-// 利用者にはまだ 1 行も返していないので、autocommit の SELECT は文ごとやり直せる。
-// 直し方: autocommit の SELECT が ConflictError を受けたら、新しい取引で有界回数やり直す。
-//
-// 激しい競合 (40 行へ 4 本の書き手) では、索引引きの約 1 割、JOIN の約 4 割が失敗する。MetaDO が時刻を配っていた
-// 変更前 (8482c95) は、どの形でも "live intent" で 3〜5% だった。
+// 規則 2 オラクル: 複数の走査に分かれる autocommit の SELECT (索引引き・JOIN・副問合せ) も、
+// 並行する書込に負けて失敗しないことを検証する (`SqlEngine` での読取専用 ConflictError 有界再試行)。
 
 import { expect, it } from "vitest";
-import { encodeGlobalIndexKey } from "../../src/codec/key";
-import { ConflictError } from "../../src/errors";
-import { runV2Coprocessor } from "../../src/exec/coprocessor";
-import { SqlEngine } from "../../src/exec/engine";
-import { sleep } from "../../src/runtime";
-import type { V2CoprocessorPlan } from "../../src/sql/plan";
-import { sqlInt } from "../../src/value";
-import { SimCluster } from "../sim/sim-cluster";
-import { SeededRng } from "../sim/virtual-runtime";
+import { encodeGlobalIndexKey } from "../src/codec/key";
+import { ConflictError } from "../src/errors";
+import { runV2Coprocessor } from "../src/exec/coprocessor";
+import { SqlEngine } from "../src/exec/engine";
+import { sleep } from "../src/runtime";
+import type { V2CoprocessorPlan } from "../src/sql/plan";
+import { sqlInt } from "../src/value";
+import { SimCluster } from "./sim/sim-cluster";
+import { SeededRng } from "./sim/virtual-runtime";
 
 async function scenario(seed: number, query: string) {
   const c = new SimCluster<V2CoprocessorPlan>({

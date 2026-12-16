@@ -297,7 +297,7 @@ export interface TxnHandle {
 export type TxnBehavior = "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE";
 
 export interface TxnClient {
-  getCatalog(): Promise<CatalogSnapshot>;
+  getCatalog(opts?: { fresh?: boolean }): Promise<CatalogSnapshot>;
   executeDdl(ddlOp: CatalogDdlMutation): Promise<CatalogSnapshot>;
   begin(opts?: {
     readOnly?: boolean;

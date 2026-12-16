@@ -151,8 +151,8 @@ export class DistributedTxnClient implements TxnClient {
     this.cache = services.cache ?? new WorkerCache(services.meta, services.runtime);
   }
   /** Worker の写しを返す。古ければ Region が断るので、正しさは損なわない。 */
-  async getCatalog() {
-    return this.cache.catalog.get();
+  async getCatalog(opts: { fresh?: boolean } = {}) {
+    return opts.fresh ? this.cache.catalog.reload() : this.cache.catalog.get();
   }
 
   // 写しが温まっていれば RPC を 1 つも送らない。読取時刻は、最初に触れた Region がその RPC の中で決める。
