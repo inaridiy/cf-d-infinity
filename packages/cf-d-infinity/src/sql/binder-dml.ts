@@ -28,6 +28,7 @@ import {
   type BindScope,
 } from "./binder-scope";
 import { exprAffinity, exprCollation, exprCollationInfo, type BoundExpr } from "./expr-ir";
+import { indexVisibleToQueries } from "./index-states";
 import type { Node } from "./parser";
 import type {
   BoundAssignment,
@@ -165,7 +166,8 @@ function conflictTargetMatchesConstraint(table: TableSchema, slots: readonly num
   const same = (cs: readonly number[]) => cs.length === target.size && cs.every((s) => target.has(s));
   if (same(table.pkColumns.map((c) => c.slotIndex))) return true;
   return table.indexes.some(
-    (idx) => idx.kind === "unique" && idx.state !== "absent" && same(idx.keyColumns.map((c) => c.slotIndex)),
+    // F1: 構築中 (public 前) の索引は利用者からはまだ存在しないので、ON CONFLICT の対象にならない。
+    (idx) => idx.kind === "unique" && indexVisibleToQueries(idx) && same(idx.keyColumns.map((c) => c.slotIndex)),
   );
 }
 

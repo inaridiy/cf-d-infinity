@@ -43,6 +43,11 @@ import {
   type BoundExpr,
   type EvalContext,
 } from "../sql/expr";
+import {
+  indexEnforcesUnique,
+  indexMaintainsDeletes,
+  indexMaintainsPuts,
+} from "../sql/index-states";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
 import type {
   BoundAssignment,
@@ -148,26 +153,46 @@ function encodeIndexEntryForRow(
   };
 }
 
+/**
+ * 行の削除で積む書込。索引は `delete_only` 以降なら、エントリがまだ無くても墓標 (delete) を積む
+ * (Q4: 時刻 S の backfill がこの墓標に負け、消えた行のエントリを書き戻さない)。
+ */
 function buildDeleteOpsForRow(table: TableSchema, oldSlots: readonly SqlValue[]): WriteOp[] {
   const ops: WriteOp[] = [{ kind: "delete", key: encodeRowDataKey(table, oldSlots) }];
   for (const idx of table.indexes) {
-    if (idx.state === "absent") continue;
+    if (!indexMaintainsDeletes(idx)) continue;
     const ent = encodeIndexEntryForRow(table, idx, oldSlots);
     ops.push({ kind: "delete", key: ent.key });
   }
   return ops;
 }
 
+/** 行の挿入で積む書込。索引エントリは `write_only` 以降だけ書く。 */
 function buildInsertOpsForRow(table: TableSchema, newSlots: readonly SqlValue[]): WriteOp[] {
   const ops: WriteOp[] = [
     { kind: "put", key: encodeRowDataKey(table, newSlots), value: encodeRow(newSlots) },
   ];
   for (const idx of table.indexes) {
-    if (idx.state === "absent" || idx.state === "delete_only") continue;
+    if (!indexMaintainsPuts(idx)) continue;
     const ent = encodeIndexEntryForRow(table, idx, newSlots);
     ops.push({ kind: "put", key: ent.key, value: ent.value });
   }
   return ops;
+}
+
+/**
+ * 行の更新で積む書込 (Q4 `commit`: dels = old.exclude(puts))。旧キーの削除と新キーの書込を積み、
+ * 同じキーを書き直す場合は削除を省いて書込だけにする (データ行の主キー不変、索引列不変の場合)。
+ */
+function buildUpdateOpsForRow(
+  table: TableSchema,
+  oldSlots: readonly SqlValue[],
+  newSlots: readonly SqlValue[],
+): WriteOp[] {
+  const puts = buildInsertOpsForRow(table, newSlots);
+  const putKeys = new Set(puts.map((op) => bytesToHex(op.key)));
+  const dels = buildDeleteOpsForRow(table, oldSlots).filter((op) => !putKeys.has(bytesToHex(op.key)));
+  return [...dels, ...puts];
 }
 
 /** INTEGER PRIMARY KEY 列への厳密整数変換 (SQLite は非整数文字列・小数を datatype mismatch で拒否)。 */
@@ -258,7 +283,7 @@ function constraintCheckOrder(
   const pkSlots = table.pkColumns.map((c) => c.slotIndex);
   const pk: UniqueConstraint = { slots: pkSlots, label: constraintLabel(table, pkSlots) };
   const indexes: UniqueConstraint[] = table.indexes
-    .filter((idx) => idx.kind === "unique" && idx.state !== "absent")
+    .filter(indexEnforcesUnique)
     .reverse()
     .map((idx) => {
       const slots = idx.keyColumns.map((c) => c.slotIndex);
@@ -554,10 +579,7 @@ export async function executeInsert(
               throw new ConstraintError(updateHits[0]!.constraint.label);
             }
           }
-          txn.stageWrites([
-            ...buildDeleteOpsForRow(table, firstHit.existingSlots),
-            ...buildInsertOpsForRow(table, updatedSlots),
-          ]);
+          txn.stageWrites(buildUpdateOpsForRow(table, firstHit.existingSlots, updatedSlots));
           changes++;
           if (stmt.returning) {
             returned.push(await evalReturningRow(stmt.returning, updatedSlots, ctx));
@@ -683,10 +705,7 @@ export async function executeUpdate(
         }
       }
 
-      txn.stageWrites([
-        ...buildDeleteOpsForRow(table, oldSlots),
-        ...buildInsertOpsForRow(table, newSlots),
-      ]);
+      txn.stageWrites(buildUpdateOpsForRow(table, oldSlots, newSlots));
       changes++;
       if (stmt.returning) {
         returned.push(await evalReturningRow(stmt.returning, newSlots, ctx));

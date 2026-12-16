@@ -39,6 +39,7 @@ import {
   type KeySpan,
   type KvEntry,
   type PhysicalSlotSchema,
+  type SchemaState,
   type SyncKvCursor,
   type SyncMvccReadable,
   type TableSchema,
@@ -180,6 +181,77 @@ function intersectSpans(a: KeySpan, b: KeySpan): KeySpan | null {
   return compareBytes(startKey, endKey) < 0 ? { startKey, endKey } : null;
 }
 
+/** 行 `slots` に対する索引エントリ (キーと値) を DML (`src/exec/dml.ts`) と同じ規約で組み立てる。 */
+export function indexEntryForRow(
+  table: TableSchema,
+  index: IndexSchema,
+  slots: readonly SqlValue[],
+): { readonly key: Uint8Array; readonly value: Uint8Array } {
+  const idxVals = index.keyColumns.map((kc) => slots[kc.slotIndex] ?? null);
+  const idxDirs = index.keyColumns.map((kc) => kc.dir);
+  const idxColls = index.keyColumns.map((kc) => kc.collation);
+  const pkVals = table.pkColumns.map((pk) => slots[pk.slotIndex] ?? null);
+  const pkDirs = table.pkColumns.map((pk) => pk.dir);
+  const pkColls = table.pkColumns.map((pk) => pk.collation);
+  if (index.kind === "local") {
+    const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
+    return {
+      key: encodeLocalIndexKey(slot, table.tableId, index.indexId, idxVals, pkVals, idxDirs, pkDirs, idxColls, pkColls),
+      value: encodeRow(idxVals),
+    };
+  }
+  if (index.kind === "global") {
+    return {
+      key: encodeGlobalIndexKey(table.tableId, index.indexId, idxVals, pkVals, idxDirs, pkDirs, idxColls, pkColls),
+      value: encodeRow(idxVals),
+    };
+  }
+  return {
+    key: encodeUniqueIndexKey(table.tableId, index.indexId, idxVals, pkVals, idxDirs, pkDirs, idxColls, pkColls),
+    value: encodeRow([...idxVals, ...pkVals]),
+  };
+}
+
+/** キーが表 `table` の索引 `index` のエントリか。 */
+export function isIndexEntryKey(key: Uint8Array, table: TableSchema, index: IndexSchema): boolean {
+  if (index.kind === "local") return matchesDataHeader(key, table.tableId, index.indexId);
+  const pref =
+    index.kind === "unique"
+      ? encodeUniqueIndexPrefix(table.tableId, index.indexId)
+      : encodeGlobalIndexPrefix(table.tableId, index.indexId);
+  return key.length >= pref.length && bytesEqual(key.subarray(0, pref.length), pref);
+}
+
+/** F1 (Q4) の索引構築順と撤去順。隣り合う状態の間だけを 1 epoch で進める。 */
+const F1_BUILD_ORDER: readonly SchemaState[] = ["absent", "delete_only", "write_only", "reorg", "public"];
+const F1_REMOVE_ORDER: readonly SchemaState[] = ["public", "write_only", "delete_only", "absent"];
+
+function isF1Step(from: SchemaState, to: SchemaState): boolean {
+  const b = F1_BUILD_ORDER.indexOf(from);
+  if (b >= 0 && F1_BUILD_ORDER[b + 1] === to) return true;
+  const r = F1_REMOVE_ORDER.indexOf(from);
+  return r >= 0 && F1_REMOVE_ORDER[r + 1] === to;
+}
+
+/** F1 の epoch を保持する者 (Worker の借用、または未終了の取引)。 */
+interface EpochHolder {
+  readonly heldEpoch: number;
+}
+
+/** 索引 backfill の時刻 S (Q4 `fill`)。 */
+interface BackfillState {
+  readonly snapshotTs: HlcBytes;
+  done: boolean;
+}
+
+/** 索引と全表走査の照合結果 (Q4 `publicIndexExact`)。キーは 16 進。 */
+export interface IndexConsistency {
+  readonly expected: number;
+  readonly actual: number;
+  readonly missing: readonly string[];
+  readonly orphan: readonly string[];
+}
+
 /** MVCC バージョン配列から `<= readTs` の最新値を読み出す。 */
 function readMvccAt(versions: readonly MvccVersion[] | undefined, readTs: HlcBytes): Uint8Array | null {
   if (!versions) return null;
@@ -249,6 +321,22 @@ class InMemMvccStore implements SyncMvccReadable {
     rec.versions.push({ ts: commitTs, value: value ? new Uint8Array(value) : null });
   }
 
+  /**
+   * 時刻 `ts` の版を履歴の時刻順の位置へ差し込む (F1 backfill 用)。`ts` より新しい版 (墓標を含む) が
+   * あればそれが勝つ (Q4: S の版として書くので、S より新しい墓標には負ける)。
+   */
+  putAtTs(key: Uint8Array, value: Uint8Array | null, ts: HlcBytes): void {
+    const hex = keyToHex(key);
+    let rec = this.map.get(hex);
+    if (!rec) {
+      rec = { key: new Uint8Array(key), versions: [] };
+      this.map.set(hex, rec);
+    }
+    let pos = rec.versions.length;
+    while (pos > 0 && compareHlc(rec.versions[pos - 1]!.ts, ts) > 0) pos--;
+    rec.versions.splice(pos, 0, { ts, value: value ? new Uint8Array(value) : null });
+  }
+
   get(key: Uint8Array, readTs: HlcBytes): Uint8Array | null {
     const rec = this.map.get(keyToHex(key));
     const val = readMvccAt(rec?.versions, readTs);
@@ -298,6 +386,8 @@ export interface InMemTxnClientOptions {
   readonly maxBatchRows?: number;
   /** true のとき commit() で並行取引書込との ReadSpan / Write 衝突を検査して ConflictError を投げる。 */
   readonly enforceSerializable?: boolean;
+  /** true のとき確定した書込 (`WriteOp` の種類を含む) を `committedOps` に記録する (F1 墓標の観測用)。 */
+  readonly recordWriteOps?: boolean;
 }
 
 interface CommittedWriteRecord {
@@ -331,6 +421,13 @@ export class InMemTxnClient implements TxnClient {
   }[] = [];
   /** テスト検証用: 残り指定回数の scan/get/coprocessor 呼出で StaleSchemaError を注入する。 */
   private staleSchemaInjectRemaining = 0;
+  /** F1: epoch の保持者 (Worker の借用と未終了の取引)。 */
+  private readonly epochHolders = new Set<EpochHolder>();
+  /** F1: 索引 ID ごとの backfill 状態。 */
+  private readonly backfills = new Map<number, BackfillState>();
+  readonly recordWriteOps: boolean;
+  /** `recordWriteOps` のとき、確定した取引ごとの書込 (確定順)。 */
+  readonly committedOps: { readonly commitTs: HlcBytes; readonly ops: readonly WriteOp[] }[] = [];
 
   readonly metrics: InMemMetrics = {
     coprocessorCalls: 0,
@@ -348,11 +445,13 @@ export class InMemTxnClient implements TxnClient {
       this.regionSpans = VIRTUAL_REGION_SPANS;
       this.maxBatchRows = undefined;
       this.enforceSerializable = false;
+      this.recordWriteOps = false;
     } else {
       this.coprocessorRunner = optsOrRunner.coprocessorRunner ?? runV2Coprocessor;
       this.regionSpans = optsOrRunner.regionSpans ?? VIRTUAL_REGION_SPANS;
       this.maxBatchRows = optsOrRunner.maxBatchRows;
       this.enforceSerializable = Boolean(optsOrRunner.enforceSerializable);
+      this.recordWriteOps = Boolean(optsOrRunner.recordWriteOps);
     }
   }
 
@@ -414,7 +513,7 @@ export class InMemTxnClient implements TxnClient {
     return this.cloneWithMutatedOutsideSpans(SINGLE_REGION_SPANS, "delete").client;
   }
 
-  private snapshotCatalog(): CatalogSnapshot {
+  snapshotCatalog(): CatalogSnapshot {
     return {
       schemaEpoch: this.schemaEpoch,
       tablesById: new Map(this.tablesById),
@@ -841,6 +940,14 @@ export class InMemTxnClient implements TxnClient {
     minReadTs?: HlcBytes;
     behavior?: TxnBehavior;
   }): Promise<TxnHandle> {
+    return this.beginWithCatalog(this.snapshotCatalog(), opts);
+  }
+
+  /** 指定のカタログ版 (Worker が借りている epoch) で取引を始める。取引は終了まで epoch の保持者になる。 */
+  beginWithCatalog(
+    catalog: CatalogSnapshot,
+    opts?: { readOnly?: boolean; minReadTs?: HlcBytes; behavior?: TxnBehavior },
+  ): InMemTxnHandle {
     this.logicalTime++;
     const readTs = opts?.minReadTs ? this.hlc.observe(opts.minReadTs) : this.hlc.issue();
     this.beginCalls.push({
@@ -848,14 +955,215 @@ export class InMemTxnClient implements TxnClient {
       minReadTs: opts?.minReadTs ? new Uint8Array(opts.minReadTs) : undefined,
       behavior: opts?.behavior,
     });
-    return new InMemTxnHandle(
+    const handle = new InMemTxnHandle(
       this,
       this.store,
       readTs,
-      this.snapshotCatalog(),
+      catalog,
       Boolean(opts?.readOnly),
       this.coprocessorRunner,
     );
+    this.epochHolders.add(handle);
+    return handle;
+  }
+
+  /** 内部用: 取引の終了で epoch の保持をやめる。 */
+  releaseEpochHolder(holder: EpochHolder): void {
+    this.epochHolders.delete(holder);
+  }
+
+  // ---- F1 式オンライン索引構築 (Q4 `specs/q4_f1_online_ddl.qnt`) のテスト用ハーネス ----
+
+  /** F1 の Worker を作る。作成時点の最新 epoch を借り、`renew()` まで同じカタログ版で文を実行する。 */
+  f1Worker(): InMemF1Worker {
+    const w = new InMemF1Worker(this);
+    this.epochHolders.add(w);
+    return w;
+  }
+
+  /** 内部用: Worker の借用を登録・解除する。 */
+  registerLease(w: InMemF1Worker, active: boolean): void {
+    if (active) this.epochHolders.add(w);
+    else this.epochHolders.delete(w);
+  }
+
+  /** 現在の epoch より古い版を保持する者がいなければ true (Q4 `publish`: held ⊆ {epoch})。 */
+  canPublishEpoch(): boolean {
+    for (const h of this.epochHolders) {
+      if (h.heldEpoch < this.schemaEpoch) return false;
+    }
+    return true;
+  }
+
+  private assertF1Window(): void {
+    if (!this.canPublishEpoch()) {
+      const held = [...this.epochHolders].map((h) => h.heldEpoch);
+      throw new Error(`F1 window violated: holders at epochs [${held.join(",")}] while publishing past ${this.schemaEpoch}`);
+    }
+  }
+
+  private findUserIndex(name: string): { table: TableSchema; index: IndexSchema } {
+    const owner = this.indexOwners.get(asciiFold(name));
+    if (!owner) throw new SqlError(`no such index: ${name}`);
+    const table = this.tablesById.get(owner.tableId)!;
+    const index = table.indexes.find((i) => i.indexId === owner.indexId)!;
+    return { table, index };
+  }
+
+  /** `CREATE INDEX` を backfill なしの `absent` 状態で公開する (1 epoch)。 */
+  createIndexOnline(op: Extract<CatalogDdlMutation, { kind: "create_index" }>): CatalogSnapshot {
+    this.assertF1Window();
+    const foldedIdx = asciiFold(op.name);
+    if (this.tablesByFoldedName.has(foldedIdx) || this.indexOwners.has(foldedIdx)) {
+      throw new SqlError(`index ${op.name} already exists`);
+    }
+    const table = this.tablesByFoldedName.get(asciiFold(op.tableName));
+    if (!table) throw new SqlError(`no such table: ${op.tableName}`);
+    if (op.kind_ === "unique") {
+      // Q4 は非一意索引 1 本を検査する。UNIQUE 索引の構築 (既存行との重複検出) は specs/README.md で未検証。
+      throw new Error("online build of UNIQUE indexes is outside the Q4 model");
+    }
+    const colByFolded = new Map(table.columns.map((c) => [asciiFold(c.name), c]));
+    const keyColumns: IndexColumnSpec[] = op.columns.map((ref) => {
+      const c = colByFolded.get(asciiFold(ref.columnName));
+      if (!c) throw new SqlError(`no such column: ${ref.columnName}`);
+      return { columnId: c.columnId, slotIndex: c.slotIndex, dir: ref.dir, collation: ref.collation };
+    });
+    const indexId = this.nextIndexId++;
+    const newIndex: IndexSchema = {
+      indexId,
+      name: op.name,
+      tableId: table.tableId,
+      kind: op.kind_,
+      origin: "user",
+      state: "absent",
+      keyColumns,
+    };
+    const updated: TableSchema = { ...table, indexes: [...table.indexes, newIndex] };
+    this.tablesById.set(table.tableId, updated);
+    this.tablesByFoldedName.set(asciiFold(table.name), updated);
+    this.indexOwners.set(foldedIdx, { tableId: table.tableId, indexId });
+    this.schemaEpoch++;
+    return this.snapshotCatalog();
+  }
+
+  /**
+   * 索引を隣の状態へ 1 段進めて新しい epoch を公開する。
+   * - 古い epoch の保持者 (借用・未終了の取引) が残っていれば拒否する (F1 窓、Q4 `f1WindowSafe`)。
+   * - `public` の公開は backfill の完了後だけ (Q4 `publish`: epoch 4 は fill.todo が空)。
+   * `allowSkip` は陰性対照用で、`delete_only` を飛ばすなど隣接しない遷移を許す (Q4 `q4_red_skip_delete_only`)。
+   */
+  publishIndexState(name: string, next: SchemaState, opts?: { allowSkip?: boolean }): CatalogSnapshot {
+    this.assertF1Window();
+    const { table, index } = this.findUserIndex(name);
+    if (!opts?.allowSkip && !isF1Step(index.state, next)) {
+      throw new Error(`illegal F1 transition ${index.state} -> ${next}`);
+    }
+    if (next === "public" && index.state === "reorg" && !this.backfills.get(index.indexId)?.done) {
+      throw new Error(`index ${name}: backfill must finish before public`);
+    }
+    const updatedIndex: IndexSchema = { ...index, state: next };
+    const updated: TableSchema = {
+      ...table,
+      indexes: table.indexes.map((i) => (i.indexId === index.indexId ? updatedIndex : i)),
+    };
+    this.tablesById.set(table.tableId, updated);
+    this.tablesByFoldedName.set(asciiFold(table.name), updated);
+    this.schemaEpoch++;
+    return this.snapshotCatalog();
+  }
+
+  /**
+   * backfill の時刻 S を取る。`reorg` の公開後だけ取れる: その時点で `delete_only` の保持者はいない
+   * (F1 窓により保持者は write_only 以降) ので、S の後の変更はすべて索引にも届く (Q4 `snapshot`)。
+   */
+  takeIndexBackfillSnapshot(name: string): HlcBytes {
+    const { index } = this.findUserIndex(name);
+    if (index.state !== "reorg") throw new Error(`index ${name}: backfill snapshot requires reorg (is ${index.state})`);
+    if (this.backfills.has(index.indexId)) throw new Error(`index ${name}: backfill snapshot already taken`);
+    this.logicalTime++;
+    const snapshotTs = this.hlc.issue();
+    this.backfills.set(index.indexId, { snapshotTs, done: false });
+    return snapshotTs;
+  }
+
+  /**
+   * 時刻 S の行から索引エントリを作り、S の版として書く (Q4 `backfill`)。S より新しい版 (墓標を含む) のある
+   * キーではその版が勝つ。`clobber` は陰性対照用で、最新の版として上書きする (Q4 `q4_red_backfill_clobbers_delete`)。
+   * 書いたエントリ数を返す。
+   */
+  runIndexBackfill(name: string, opts?: { clobber?: boolean }): number {
+    const { table, index } = this.findUserIndex(name);
+    const fill = this.backfills.get(index.indexId);
+    if (!fill) throw new Error(`index ${name}: take the backfill snapshot first`);
+    const rows = this.scanTableRowsAt(table, fill.snapshotTs);
+    let clobberTs: HlcBytes | undefined;
+    if (opts?.clobber) {
+      this.logicalTime++;
+      clobberTs = this.hlc.issue();
+    }
+    for (const slots of rows) {
+      const ent = indexEntryForRow(table, index, slots);
+      if (clobberTs) this.store.putCommitted(ent.key, ent.value, clobberTs);
+      else this.store.putAtTs(ent.key, ent.value, fill.snapshotTs);
+    }
+    fill.done = true;
+    return rows.length;
+  }
+
+  /** 表の全行を時刻 `ts` で読む (全表走査)。 */
+  private scanTableRowsAt(table: TableSchema, ts: HlcBytes): SqlValue[][] {
+    const out: SqlValue[][] = [];
+    const cur = this.store.openCursor(
+      { startKey: new Uint8Array([KEY_PREFIX_DATA]), endKey: new Uint8Array([KEY_PREFIX_DATA + 1]) },
+      ts,
+    );
+    try {
+      for (;;) {
+        const ent = cur.next();
+        if (!ent) break;
+        if (matchesDataHeader(ent.key, table.tableId, 0)) out.push(decodeFullTableRow(ent.value, table));
+      }
+    } finally {
+      cur.close();
+    }
+    return out;
+  }
+
+  /** 最新の確定状態で、索引のエントリ集合を全表走査から求めた集合と照合する (Q4 `publicIndexExact`)。 */
+  checkIndexConsistency(name: string): IndexConsistency {
+    const { table, index } = this.findUserIndex(name);
+    this.logicalTime++;
+    const ts = this.hlc.issue();
+    const expected = new Map<string, string>();
+    for (const slots of this.scanTableRowsAt(table, ts)) {
+      const ent = indexEntryForRow(table, index, slots);
+      expected.set(keyToHex(ent.key), keyToHex(ent.value));
+    }
+    const span: KeySpan =
+      index.kind === "local"
+        ? { startKey: new Uint8Array([KEY_PREFIX_DATA]), endKey: new Uint8Array([KEY_PREFIX_DATA + 1]) }
+        : (() => {
+            const pref =
+              index.kind === "unique"
+                ? encodeUniqueIndexPrefix(table.tableId, index.indexId)
+                : encodeGlobalIndexPrefix(table.tableId, index.indexId);
+            return { startKey: pref, endKey: prefixEnd(pref)! };
+          })();
+    const actual = new Map<string, string>();
+    const cur = this.store.openCursor(span, ts);
+    try {
+      for (;;) {
+        const ent = cur.next();
+        if (!ent) break;
+        if (isIndexEntryKey(ent.key, table, index)) actual.set(keyToHex(ent.key), keyToHex(ent.value));
+      }
+    } finally {
+      cur.close();
+    }
+    const missing = [...expected.keys()].filter((k) => actual.get(k) !== expected.get(k));
+    const orphan = [...actual.keys()].filter((k) => !expected.has(k));
+    return { expected: expected.size, actual: actual.size, missing, orphan };
   }
 
   allocateNextRowid(tableId: number): bigint {
@@ -922,11 +1230,14 @@ export class InMemTxnClient implements TxnClient {
     if (writtenKeys.length > 0) {
       this.commitHistory.push({ commitTs, writtenKeys });
     }
+    if (this.recordWriteOps && ops.length > 0) {
+      this.committedOps.push({ commitTs, ops: ops.map((op) => ({ ...op })) });
+    }
     return commitTs;
   }
 }
 
-export class InMemTxnHandle implements TxnHandle {
+export class InMemTxnHandle implements TxnHandle, EpochHolder {
   private readonly writeLog: WriteOp[] = [];
   private readonly readSpans: KeySpan[] = [];
   private closed = false;
@@ -945,6 +1256,11 @@ export class InMemTxnHandle implements TxnHandle {
     readonly readOnly: boolean,
     private readonly coprocessorRunner: CoprocessorRunner<V2CoprocessorPlan>,
   ) {}
+
+  /** F1: 未終了の取引は、自分のカタログ版の epoch を保持する (Q4: 未決定の intent も保持者に数える)。 */
+  get heldEpoch(): number {
+    return this.catalog.schemaEpoch;
+  }
 
   getReadSpans(): KeySpan[] {
     return normalizeKeySpans(this.readSpans);
@@ -1163,6 +1479,7 @@ export class InMemTxnHandle implements TxnHandle {
   async commit(): Promise<{ commitTs: HlcBytes }> {
     if (this.closed) throw new SqlError("transaction already closed");
     this.closed = true;
+    this.client.releaseEpochHolder(this);
     this.client.setLastReadSpans(this.readSpans);
     if (this.writeLog.length === 0) {
       return { commitTs: this.readTs };
@@ -1179,8 +1496,58 @@ export class InMemTxnHandle implements TxnHandle {
 
   async rollback(): Promise<void> {
     this.closed = true;
+    this.client.releaseEpochHolder(this);
     this.client.setLastReadSpans(this.readSpans);
     this.writeLog.length = 0;
+  }
+}
+
+/**
+ * F1 の Worker (Q4 の `born=0` スロット)。借りた epoch のカタログ版で文をバインド・実行し、
+ * `renew()` で最新版を借り直すまで古い版のまま DML を確定できる (隣接 2 epoch の並行)。
+ */
+export class InMemF1Worker implements TxnClient, EpochHolder {
+  private lease: CatalogSnapshot;
+  private active = true;
+
+  constructor(private readonly base: InMemTxnClient) {
+    this.lease = base.snapshotCatalog();
+  }
+
+  get heldEpoch(): number {
+    return this.lease.schemaEpoch;
+  }
+
+  /** 最新の epoch を借り直す (Q4 `renew`)。 */
+  renew(): void {
+    this.lease = this.base.snapshotCatalog();
+    if (!this.active) {
+      this.active = true;
+      this.base.registerLease(this, true);
+    }
+  }
+
+  /** 借用を手放す (Q4 `expire`)。未終了の取引は引き続き epoch を保持する。 */
+  expire(): void {
+    this.active = false;
+    this.base.registerLease(this, false);
+  }
+
+  async getCatalog(): Promise<CatalogSnapshot> {
+    return this.lease;
+  }
+
+  async executeDdl(): Promise<CatalogSnapshot> {
+    throw new Error("F1 worker does not run DDL");
+  }
+
+  async begin(opts?: {
+    readOnly?: boolean;
+    minReadTs?: HlcBytes;
+    behavior?: TxnBehavior;
+  }): Promise<TxnHandle> {
+    if (!this.active) throw new Error("F1 worker lease expired");
+    return this.base.beginWithCatalog(this.lease, opts);
   }
 }
 
