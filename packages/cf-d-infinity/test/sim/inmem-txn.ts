@@ -391,6 +391,10 @@ export interface InMemMetrics {
   coprocessorRegionsTouched: number;
   kvScans: number;
   pointGets: number;
+  /** batchGet の呼出回数 (束ごとに 1)。 */
+  batchGets: number;
+  /** batchGet で尋ねたキーの延べ数。 */
+  batchGetKeys: number;
 }
 
 export interface InMemTxnClientOptions {
@@ -450,6 +454,8 @@ export class InMemTxnClient implements TxnClient {
     coprocessorRegionsTouched: 0,
     kvScans: 0,
     pointGets: 0,
+    batchGets: 0,
+    batchGetKeys: 0,
   };
 
   constructor(
@@ -476,6 +482,8 @@ export class InMemTxnClient implements TxnClient {
     this.metrics.coprocessorRegionsTouched = 0;
     this.metrics.kvScans = 0;
     this.metrics.pointGets = 0;
+    this.metrics.batchGets = 0;
+    this.metrics.batchGetKeys = 0;
   }
 
   getLastReadSpans(): KeySpan[] {
@@ -1363,6 +1371,25 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
       }
     }
     return this.store.get(key, this.readTs);
+  }
+
+  async batchGet(
+    keys: readonly Uint8Array[],
+    opts?: { recordReadSpan?: boolean },
+  ): Promise<(Uint8Array | null)[]> {
+    this.client.maybeThrowStaleSchema(this.catalog.schemaEpoch);
+    this.client.metrics.batchGets++;
+    this.client.metrics.batchGetKeys += keys.length;
+    if (opts?.recordReadSpan !== false) {
+      for (const key of keys) this.recordSpan({ startKey: key, endKey: nextKeyAfter(key) });
+    }
+    // 自身の未確定書込 (最後の書込が勝つ) を重ね、残りは同じ readTs のストアから読む (RYOW)。
+    const overlay = this.writeLog.length ? this.buildOverlayMap() : undefined;
+    return keys.map((key) => {
+      const staged = overlay?.get(keyToHex(key));
+      if (staged) return staged.value === null ? null : new Uint8Array(staged.value);
+      return this.store.get(key, this.readTs);
+    });
   }
 
   async *scanKv(

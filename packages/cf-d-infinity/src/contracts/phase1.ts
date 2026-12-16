@@ -255,6 +255,12 @@ export interface TxnHandle {
   /** 自身の未確定書込バッファを反映した点読取 (Read-Your-Own-Writes + 必要に応じ ReadSpan 登録)。 */
   getPoint(key: Uint8Array, opts?: { recordReadSpan?: boolean }): Promise<Uint8Array | null>;
 
+  /**
+   * 複数キーの点読取を Region ごとに束ねて一括取得する (RYOW 反映・ReadSpan 登録・入力順保持)。
+   * 返り値の i 番目は `keys[i]` の値 (なければ null)。重複キーはそれぞれの位置に同じ値を返す。
+   */
+  batchGet(keys: readonly Uint8Array[], opts?: { recordReadSpan?: boolean }): Promise<(Uint8Array | null)[]>;
+
   /** 自身の未確定書込バッファに未適用の変更があるか。 */
   hasStagedWrites(): boolean;
 

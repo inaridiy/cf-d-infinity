@@ -250,6 +250,15 @@ export class RegionKernel {
   get(req: Epoch & { readTs: HlcBytes; key: Uint8Array }) {
     return this.read(req, [point(req.key)], () => this.store.get(req.key, req.readTs));
   }
+  /**
+   * 複数キーの点読取。全キーの Write-Intent を get と同じ規則で調べ、1 つでも阻まれれば何も読まずに断る。
+   * readTs の吸収は束全体で 1 回。値は入力の順に返す。
+   */
+  batchGet(req: Epoch & { readTs: HlcBytes; keys: readonly Uint8Array[] }): ReadResult<(Uint8Array | null)[]> {
+    return this.atomic(() =>
+      this.read(req, req.keys.map(point), () => req.keys.map((key) => this.store.get(key, req.readTs))),
+    );
+  }
   scan(req: KvScanReq & Epoch) {
     return this.read(req, [req.span], () => {
       const entries: KvEntry[] = [];
@@ -611,6 +620,7 @@ export class RegionKernel {
 export type RegionMethod =
   | "issue"
   | "get"
+  | "batchGet"
   | "scan"
   | "execCoprocessor"
   | "commit1pc"

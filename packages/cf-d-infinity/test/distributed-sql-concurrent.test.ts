@@ -712,7 +712,9 @@ describe("Acid 2: SQL write skew・SAVEPOINT write skew・空区間ファント�
     const expected = { noReadIntent: /nobody on call/, noEmptyCheck: /double booking/ };
     for (const fault of ["noReadIntent", "noEmptyCheck"] as const) {
       let caught = 0;
-      for (const seed of [1, 2, 3, 4, 5, 6]) {
+      // noReadIntent の違反は 2PC の prepare が重なる時機にしか出ない (Coprocessor を 4 並列にしてからは 40 種中 3 種:
+      // 9, 17, 35)。検出力を保つため種を 20 個まで広げ、最初に捕まえた時点で打ち切る。
+      for (let seed = 1; seed <= 20 && !caught; seed++) {
         const r = await skewScenario(seed, { [fault]: true });
         if (r.violations.some((v) => expected[fault].test(v))) caught++;
       }

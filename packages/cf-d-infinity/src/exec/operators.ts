@@ -320,6 +320,12 @@ class IndexScanOperator implements BatchOperator {
   }
 }
 
+/**
+ * 索引引き 1 回の束で batchGet に渡す行キーの上限。当たり 1 件ごとに点読取の RPC を直列に送らず、
+ * 束ねて Region ごとに 1 RPC で読む (DistributedTxnHandle の 1 RPC あたりの上限と揃える)。
+ */
+export const INDEX_LOOKUP_BATCH_SIZE = 256;
+
 class IndexLookupOperator implements BatchOperator {
   private spanIdx = 0;
   private iter: AsyncIterator<import("../contracts/phase1").KvEntry> | null = null;
@@ -337,9 +343,10 @@ class IndexLookupOperator implements BatchOperator {
     this.iter = null;
   }
 
-  async next(): Promise<Batch | null> {
-    const rows: SqlValue[][] = [];
-    while (rows.length < DEFAULT_BATCH_SIZE) {
+  /** 索引を走査順に進め、当たった行キーを最大 max 件集める。空なら索引の終わり。 */
+  private async pullDataKeys(max: number): Promise<Uint8Array[]> {
+    const keys: Uint8Array[] = [];
+    while (keys.length < max) {
       if (!this.iter) {
         if (this.spanIdx >= this.plan.spans.length) break;
         const sp = this.plan.spans[this.spanIdx++]!;
@@ -358,15 +365,30 @@ class IndexLookupOperator implements BatchOperator {
           continue;
         }
       }
-      const dataKey = buildDataRowKeyFromIndexEntry(entry, this.plan.table, this.plan.index);
-      const rawRow = await this.rt.txn.getPoint(dataKey);
-      if (!rawRow) continue;
-      const decoded = decodeTableRowSlots(rawRow, this.plan.table, this.plan.outputSlots);
-      if (this.plan.residualFilter) {
-        const keep = toSqliteBool(await evalExprAsync(this.plan.residualFilter, decoded, this.ctx));
-        if (keep !== true) continue;
+      keys.push(buildDataRowKeyFromIndexEntry(entry, this.plan.table, this.plan.index));
+    }
+    return keys;
+  }
+
+  async next(): Promise<Batch | null> {
+    const rows: SqlValue[][] = [];
+    while (rows.length < DEFAULT_BATCH_SIZE) {
+      // 出力の束 (DEFAULT_BATCH_SIZE 行) を超えて先読みしない。
+      const dataKeys = await this.pullDataKeys(
+        Math.min(INDEX_LOOKUP_BATCH_SIZE, DEFAULT_BATCH_SIZE - rows.length),
+      );
+      if (dataKeys.length === 0) break;
+      // 値は dataKeys と同じ順 (= 索引の走査順) で返る。束が全て消えた行や条件外でも次の束へ進む。
+      const rawRows = await this.rt.txn.batchGet(dataKeys);
+      for (const rawRow of rawRows) {
+        if (!rawRow) continue;
+        const decoded = decodeTableRowSlots(rawRow, this.plan.table, this.plan.outputSlots);
+        if (this.plan.residualFilter) {
+          const keep = toSqliteBool(await evalExprAsync(this.plan.residualFilter, decoded, this.ctx));
+          if (keep !== true) continue;
+        }
+        rows.push(decoded);
       }
-      rows.push(decoded);
     }
     if (rows.length === 0) return null;
     return fromRows(rows);

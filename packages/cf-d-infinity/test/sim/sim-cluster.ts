@@ -117,6 +117,10 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   private running = 0;
   private closed = false;
   private readonly network: SeededRng;
+  /** Region への RPC の計測 (挙動は変えない)。並行度の上限と呼出回数を試験で確かめる。 */
+  inFlightRegionRpcs = 0;
+  maxInFlightRegionRpcs = 0;
+  readonly regionRpcCounts = new Map<string, number>();
   readonly client: DistributedTxnClient;
   tx: TxDO;
   meta: MetaKernel;
@@ -293,10 +297,27 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     });
   }
 
+  /** Region RPC の計測値を 0 に戻す (いま飛んでいる RPC の数はそのまま)。 */
+  resetRpcStats() {
+    this.maxInFlightRegionRpcs = this.inFlightRegionRpcs;
+    this.regionRpcCounts.clear();
+  }
+
   readonly rpc: RegionRpc = <K extends RegionMethod>(id: string, method: K, ...args: Parameters<RegionKernel[K]>) => {
     const req: unknown = args[0];
+    this.regionRpcCounts.set(method, (this.regionRpcCounts.get(method) ?? 0) + 1);
+    this.maxInFlightRegionRpcs = Math.max(this.maxInFlightRegionRpcs, ++this.inFlightRegionRpcs);
+    // 応答の帰りは仮想時間を使わないので、カーネルが要求を処理した時点で飛行中から外す。
+    // 約束を包むと継続の順序 (= 種ごとの実行) が変わるので、計測のために包まない。
+    let arrived = false;
     return this.dispatch(id, method,
-      () => Reflect.apply(this.region(id)[method], this.region(id), args) as ReturnType<RegionKernel[K]>,
+      () => {
+        if (!arrived) {
+          arrived = true;
+          this.inFlightRegionRpcs--;
+        }
+        return Reflect.apply(this.region(id)[method], this.region(id), args) as ReturnType<RegionKernel[K]>;
+      },
       req && typeof req === "object" && "txId" in req ? String(req.txId) : "");
   };
 

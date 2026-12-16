@@ -30,7 +30,17 @@ export interface TxnServices {
   readonly tx: TxRpc;
   readonly maxBatchRows?: number;
   readonly intentTtlMs?: number;
+  /** batchGet が 1 回の RPC で 1 つの Region に送るキーの上限 (DO の SQLite と応答の大きさを抑える)。既定 256。 */
+  readonly batchGetChunkSize?: number;
+  /**
+   * 1 つの文が同時に待つ Region RPC の上限 (batchGet と Coprocessor)。既定 4、最大 4。
+   * Worker の同時外向き接続は 6 本までなので、MetaDO・TxDO への問い合わせの分を残す。
+   */
+  readonly coprocessorConcurrency?: number;
 }
+
+export const DEFAULT_BATCH_GET_CHUNK_SIZE = 256;
+export const MAX_REGION_CONCURRENCY = 4;
 
 /** 経路の取り直しの上限。待ちは倍々に伸びて頭打ちになり、合計でおよそ 15 秒まで切替を待つ。 */
 const MAX_REROUTES = 64;
@@ -62,11 +72,41 @@ function clip(spans: readonly KeySpan[], region: KeySpan) {
 function maxTs(times: HlcBytes[]) {
   return times.reduce((a, b) => (compareHlc(a, b) > 0 ? a : b));
 }
+const keyId = (key: Uint8Array) => {
+  let s = "";
+  for (const b of key) s += b.toString(16).padStart(2, "0");
+  return s;
+};
+
+/**
+ * 仕事の列を最大 limit 本の作業者で先頭から片付ける。仕事は処理の途中で列へ仕事を足せる (経路の取り直し)。
+ * 1 つが失敗したら新しい仕事は取らず、走っている仕事が全て終わってから最初の誤りを投げる (RPC を置き去りにしない)。
+ */
+async function drainPool<J>(jobs: J[], limit: number, work: (job: J) => Promise<void>): Promise<void> {
+  let failure: { error: unknown } | undefined;
+  const worker = async () => {
+    while (!failure && jobs.length) {
+      try {
+        await work(jobs.shift()!);
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+  };
+  // 足された仕事を拾う作業者が先に抜けていれば、残りの仕事のために作業者を立て直す。
+  while (!failure && jobs.length) await Promise.all(Array.from({ length: Math.min(limit, jobs.length) }, worker));
+  if (failure) throw failure.error;
+}
 
 export class DistributedTxnClient implements TxnClient {
   constructor(private readonly services: TxnServices) {
     const size = services.maxBatchRows ?? DEFAULT_BATCH_SIZE;
     if (!Number.isSafeInteger(size) || size < 1) throw RangeError("maxBatchRows");
+    const chunk = services.batchGetChunkSize ?? DEFAULT_BATCH_GET_CHUNK_SIZE;
+    if (!Number.isSafeInteger(chunk) || chunk < 1) throw RangeError("batchGetChunkSize");
+    const concurrency = services.coprocessorConcurrency ?? MAX_REGION_CONCURRENCY;
+    if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > MAX_REGION_CONCURRENCY)
+      throw RangeError("coprocessorConcurrency");
   }
   async getCatalog() {
     return this.services.meta.getCatalog();
@@ -106,6 +146,8 @@ type Blocked =
 type Reply = { ok: true } | { status: "ok" } | Blocked;
 type ReadOptions = { recordReadSpan?: boolean };
 type Participant = { regionId: string; req: Omit<CommitRequest, "txId"> };
+type Wanted = { key: Uint8Array; at: number[] };
+type BatchGetJob = { r: RegionDescriptor; items: Wanted[]; attempt: number };
 class DistributedTxnHandle implements TxnHandle {
   private readonly writes: WriteOp[] = [];
   private readonly reads: KeySpan[] = [];
@@ -270,6 +312,62 @@ class DistributedTxnHandle implements TxnHandle {
     return value;
   }
 
+  async batchGet(keys: readonly Uint8Array[], opts: ReadOptions = {}) {
+    this.record(keys.map(point), opts);
+    const out: (Uint8Array | null)[] = new Array<Uint8Array | null>(keys.length).fill(null);
+    // 未確定書込は最後の書込が勝つ。削除は null として RPC を送らずに答える。
+    const staged = new Map<string, WriteOp>();
+    for (const w of this.writes) staged.set(keyId(w.key), w);
+    // 同じキーは 1 度だけ尋ね、答えを全ての位置へ配る。
+    const wanted = new Map<string, Wanted>();
+    keys.forEach((key, i) => {
+      const id = keyId(key);
+      const op = staged.get(id);
+      if (op) out[i] = op.kind === "put" ? op.value.slice() : null;
+      else if (wanted.has(id)) wanted.get(id)!.at.push(i);
+      else wanted.set(id, { key, at: [i] });
+    });
+    const { rpc } = this.services;
+    const chunkSize = this.services.batchGetChunkSize ?? DEFAULT_BATCH_GET_CHUNK_SIZE;
+    // 現在の経路で Region ごとに束ね、束を chunkSize 件ずつに切る。Region の順は経路の順 (決定的)。
+    const group = (items: readonly Wanted[], attempt: number) => {
+      const byRegion = new Map<RegionDescriptor, Wanted[]>();
+      for (const item of items) {
+        const r = this.ownerOf(item.key);
+        if (byRegion.has(r)) byRegion.get(r)!.push(item);
+        else byRegion.set(r, [item]);
+      }
+      return this.routes.flatMap((r) => {
+        const all = byRegion.get(r) ?? [];
+        const chunks: BatchGetJob[] = [];
+        for (let i = 0; i < all.length; i += chunkSize) chunks.push({ r, items: all.slice(i, i + chunkSize), attempt });
+        return chunks;
+      });
+    };
+    const jobs = group([...wanted.values()], 0);
+    await drainPool(jobs, this.concurrency(), async (job) => {
+      // 別の束が経路を取り直していれば、送る前にこの束だけを新しい経路で束ね直す。
+      if (!this.routes.includes(job.r)) return void jobs.push(...group(job.items, job.attempt));
+      let values: (Uint8Array | null)[];
+      try {
+        const req = { ...this.request(job.r), keys: job.items.map((w) => w.key) };
+        values = await this.read(() => rpc(job.r.regionId, "batchGet", req));
+      } catch (e) {
+        // Split で断られた束だけを、取り直した経路で束ね直す。他の束は元の宛先のまま進む。
+        await this.reroute(e, job.attempt);
+        return void jobs.push(...group(job.items, job.attempt + 1));
+      }
+      job.items.forEach(({ at }, i) => {
+        const value = values[i] ?? null;
+        at.forEach((pos, k) => (out[pos] = value && k ? value.slice() : value));
+      });
+    });
+    return out;
+  }
+  private concurrency() {
+    return this.services.coprocessorConcurrency ?? MAX_REGION_CONCURRENCY;
+  }
+
   async *scanKv(
     span: KeySpan,
     opts: ReadOptions & { reverse?: boolean; limit?: number } = {},
@@ -327,32 +425,67 @@ class DistributedTxnHandle implements TxnHandle {
   ): AsyncIterable<Batch> {
     const ranges = this.record(spans, opts);
     const { rpc, maxBatchRows } = this.services;
-    type Part = { r: RegionDescriptor; readSpans: KeySpan[]; plan: T; resumeKey: Uint8Array | null };
-    const partition = (within: readonly KeySpan[], resumeKey: Uint8Array | null): Part[] => {
+    type Fetched = { page: CoprocessorExecResult } | { rerouted: true } | { error: unknown };
+    type Part = {
+      r: RegionDescriptor;
+      readSpans: KeySpan[];
+      plan: T;
+      resumeKey: Uint8Array | null;
+      attempt: number;
+      next?: Promise<Fetched>;
+    };
+    const partition = (within: readonly KeySpan[], resumeKey: Uint8Array | null, attempt: number): Part[] => {
       const parts = this.routes.flatMap((r) => {
         const readSpans = clip(within, r.span);
-        return readSpans.length ? [{ r, readSpans, plan: buildPlanForRegion(r.span), resumeKey }] : [];
+        return readSpans.length ? [{ r, readSpans, plan: buildPlanForRegion(r.span), resumeKey, attempt }] : [];
       });
       return parts[0]?.plan.reverse ? parts.reverse() : parts;
     };
-    const queue = partition(ranges, null);
-    for (let attempt = 0; queue.length; ) {
-      const { r, readSpans, plan, resumeKey } = queue[0]!;
-      let page: CoprocessorExecResult;
+    // 1 ページ分の RPC。失敗は投げずに結果として持ち、その Region の番が来たときに直列と同じ位置で扱う。
+    const fetch = async (part: Part): Promise<Fetched> => {
       try {
-        const req = { ...this.request(r), readSpans, plan, resumeKey, maxBatchRows };
-        page = await this.read(() => rpc(r.regionId, "execCoprocessor", req));
+        const req = { ...this.request(part.r), readSpans: part.readSpans, plan: part.plan, resumeKey: part.resumeKey, maxBatchRows };
+        return { page: await this.read(() => rpc(part.r.regionId, "execCoprocessor", req)) };
       } catch (e) {
-        await this.reroute(e, attempt++);
-        // resumeKey は走査順の位置なので、分割後のどちらの子にも渡せる。済んだ側の子は空のページを返して終わる。
-        // まだ始めていない Region の分割は、順番が来て断られたときに切り直す。
-        queue.splice(0, 1, ...partition(readSpans, resumeKey));
-        continue;
+        try {
+          await this.reroute(e, part.attempt);
+          return { rerouted: true };
+        } catch (error) {
+          return { error };
+        }
       }
-      attempt = 0;
-      if (page.nextResumeKey) queue[0] = { r, readSpans, plan, resumeKey: page.nextResumeKey };
-      else queue.shift();
-      if (page.batch.rowCount) yield page.batch;
+    };
+    // 出力の順は Region の順 (reverse なら逆順) のまま、先頭から window 個の Region が 1 ページずつ先読みする。
+    // 先読みは各 Region 1 ページまでなので、手元に溜まるページは window 個を超えない。
+    const window = this.concurrency();
+    const queue = partition(ranges, null, 0);
+    const prefetch = () => {
+      for (let i = 0; i < Math.min(window, queue.length); i++) queue[i]!.next ??= fetch(queue[i]!);
+    };
+    try {
+      while (queue.length) {
+        prefetch();
+        const head = queue[0]!;
+        const got = await head.next!;
+        head.next = undefined;
+        if ("error" in got) throw got.error;
+        if ("rerouted" in got) {
+          // resumeKey は走査順の位置なので、分割後のどちらの子にも渡せる。済んだ側の子は空のページを返して終わる。
+          // 先読みしていた Region の分割も、その Region の番が来たここで切り直す。
+          queue.splice(0, 1, ...partition(head.readSpans, head.resumeKey, head.attempt + 1));
+          continue;
+        }
+        const { page } = got;
+        if (page.nextResumeKey) Object.assign(head, { resumeKey: page.nextResumeKey, attempt: 0 });
+        else queue.shift();
+        if (page.batch.rowCount) {
+          prefetch();
+          yield page.batch;
+        }
+      }
+    } finally {
+      // LIMIT などで途中で閉じられても、先読み中の RPC が終わるまで待ってから返す (取引の後に RPC を残さない)。
+      await Promise.all(queue.map((p) => p.next));
     }
   }
 

@@ -191,7 +191,8 @@ it("複数 Region で上書きと削除を重ね、制限・逆順と複数区�
   const spans = [y, z, x, x].map((key) => ({ startKey: key, endKey: nextKeyAfter(key) }));
   const batches = await collect(a.execCoprocessor(spans, () => ({ kind: "probe", outputTypes: ["int"] })));
   expect(batches.flatMap(toRows)).toEqual([[sqlInt(1n)], [sqlInt(3n)], [sqlInt(200n)]]);
-  expect(calls.map((s) => s.length)).toEqual([2, 2, 1]);
+  // Region は並列に先読みされるので、到着順ではなく Region ごとの呼出 (2 区間 × 2 ページ、1 区間 × 1 ページ) を見る。
+  expect(calls.map((s) => s.length).sort()).toEqual([1, 2, 2]);
   a.stageWrites([{ kind: "delete", key: y }, put(z, 5), put(z, 6)]);
   expect(a.hasStagedWritesIn([span])).toBe(true);
   expect((await collect(a.scanKv(all, { reverse: true, limit: 1 })))[0]?.value[0]).toBe(6);
