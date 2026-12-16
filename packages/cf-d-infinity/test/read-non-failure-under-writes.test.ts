@@ -9,6 +9,9 @@
 // - 不確実性窓に版を見つけて readTs を引き上げるとき、先に渡した行が変わっている。行を 1 つも渡さないうちに全 Region
 //   の窓を調べ終えるので、読み直しで済む。8 Region は、同時に読む 4 つに収まらない場合も同じであることを確かめる。
 // セッションはそれぞれ別の Worker に置き、時計は Region ごとに最大 280 ms ずらす。
+//
+// 保証するのは、1 回の走査で済む文だけ。複数の走査に分かれる文 (索引引き・JOIN・副問合せ) は、先の走査の行を実行器に
+// 渡した後で次の走査が窓に当たると、まだ失敗する。test/open/multi-scan-read-under-writes.test.ts を参照。
 
 import { expect, it } from "vitest";
 import { ConflictError } from "../src/errors";

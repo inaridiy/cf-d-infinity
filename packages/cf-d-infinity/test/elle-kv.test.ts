@@ -305,7 +305,7 @@ async function scenario(seed: number, mode: Mode = {}) {
   }
 
   async function workload() {
-    for (let round = 0; round < (mode.gc ? 20 : 12); round++) {
+    for (let round = 0; round < (mode.gc ? 24 : 12); round++) {
       const tasks = Array.from({ length: 4 }, (_, i) => run(4 * round + i + 1, (i + round) % 6));
       if (round % 3 === 0)
         tasks.push(
