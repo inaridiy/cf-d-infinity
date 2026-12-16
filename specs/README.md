@@ -5,13 +5,13 @@ v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋�
 
 | モデル | 対象 | 状態 |
 |---|---|---|
-| `q1_mvcc_storage_gc.qnt` | `latest` + `undo_<gen>` + `wal_<gen>(seq, c, batch)` の MVCC 可視性、逆順 `c` 適用下の `seq` フラッシュ、`DROP TABLE` 世代 GC | Phase 0 検査対象 |
-| `q2_txdo_2pc_serializable.qnt` | 1PC ＋ 固定 `TxDO` 2PC ＋ 短命永続 `Read-Intent` ＋ `Sync Finalize` ＋ HLC 再起動復旧 | Phase 0 検査対象 |
+| `q1_mvcc_storage_gc.qnt` | `latest` + `undo_<gen>` + `wal_<gen>(seq, c, batch)` の MVCC 可視性、逆順 `c` 適用下の `seq` フラッシュ、`DROP TABLE` 世代 GC、`born_ts`、墓標と `ended_txns` の GC | Phase 0・2 検査対象 |
+| `q2_txdo_2pc_serializable.qnt` | 1PC ＋ 固定 `TxDO` 2PC ＋ 短命永続 `Read-Intent` ＋ `Sync Finalize` ＋ HLC 再起動復旧 ＋ 時計のずれの下での不確実性窓と Read-Refresh | Phase 0・2 検査対象 |
 | `q3_split_lr_cutover.qnt` | `P → L, R` R2 事前水和 ＋ `seq` 追従 ＋ Drain ＋ `MetaDO` 2相 `SPLIT_COMMIT / SPLIT_ABORT` | Phase 0 検査対象 |
 | `q4_f1_online_ddl.qnt` | 不変 ID カタログ ＋ F1 式 4 段階オンライン DDL | Phase 2 検査対象 |
 | `q5_unique_secondary_kv.qnt` | 統一キー空間 (`d/`・`g/`・`u/`) におけるセカンダリ／クロス Region `UNIQUE` 索引 | Phase 2 検査対象 |
 | `q6_r2_snapshot_mpp.qnt` | R2 `.sst` + `.wal` + 未フラッシュ `seq` 末尾の共通スナップショットと GC 非干渉 | Phase 3 予定 |
-| `q7_composite_system.qnt` | **複合モデル**：`TxDO 2PC × Read/Write Intent × P→L,R Split × DDL Epoch × DO 再起動` の同時検証 | Phase 0 検査対象 |
+| `q7_composite_system.qnt` | **複合モデル**：`TxDO 2PC × Read/Write Intent × P→L,R Split × DDL Epoch × DO 再起動 × 1PC の再送` の同時検証 | Phase 0・2 検査対象 |
 | `q8_mpp_exchange.qnt` | MPP の at-least-once 再実行冪等性と結果公開 | Phase 3 予定 |
 
 ## 実行方法
@@ -31,12 +31,14 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
   打ち切るので、表示される状態数はワーカーの実行順で変わる。
 - **test** は `quint test` で各モデル内の決定的な実行列を検査する。検査器の異常終了、反例の欠落、
   テスト 0 件はいずれも失敗となる。
+- 最も重い Q2 は他のモデルと並行して検査し、結果を最後に表示する。
 
 単独で確認する場合は Java と Quint を PATH に置いて次のように実行する。最後の例は反例の手順を表示して非 0 で終了する。
 
 ```sh
 quint test q2_txdo_2pc_serializable.qnt
 quint verify --backend=tlc --verbosity=3 --invariant=compositeSafe q7_composite_system.qnt
+quint verify --backend=tlc --verbosity=3 --main=q2_wide_skew --invariant=safe q2_txdo_2pc_serializable.qnt
 quint verify --backend=tlc --verbosity=3 --main=q2_red_read_through_intent \
   --invariant=serializable q2_txdo_2pc_serializable.qnt
 ```
@@ -49,30 +51,100 @@ quint verify --backend=tlc --verbosity=3 --main=q2_red_read_through_intent \
 
 ### Q1 — I1、RegionDO の MVCC と R2 WAL
 
-2 キー、初期行 1 件、4 バッチ、2 バッチずつの 2 世代、読取 1 件を扱う。同一キー内では `c` 順に適用する。
-別キーへの `c=1` は `c=2,3` より後にも届く。削除と再挿入、複数キーへの 1 バッチを含む。
+3 キー、初期行 1 件、4 バッチ、2 バッチずつの 2 世代、読取 1 件を扱う。同一キー内では `c` 順に適用する。
+別キーへの `c=1` は `c=2,3` より後にも届く。削除と再挿入、複数キーへの 1 バッチ、行が無いキーの削除を含む。
 R2 PUT の直後に応答を失えば同一 `seq` を再送する。世代を落とすには全 WAL の永続化が必要で、
 旧版を**上書きした時刻**の最大値まで `lowWater` を進められることを読取 pin と保持期間から確認する。
 
-`snapshotExact` は GC に依存しない適用履歴に照らして、両キーの `lowWater` 以上の全時刻で値を確認する。
-未適用の確定書込を読取時にどう解決するかは Q2 が扱う。`walComplete` は公開済みの全バッチを R2 と照合し、
-未公開分も含めてローカルと R2 の和から失われていないことを確認する。`noLateRead` の反例は
+`born_ts` は、回収されずに残る履歴の中でキーが最初に現れた時刻である。更新と削除では引き継ぎ、行が無いか
+墓標を回収済みのキーへの書込で新しくなる。`t < born_ts` の読取は `undo` を見ずに不在と答える。
+
+`snapshotExact` は GC に依存しない適用履歴に照らして、全キーの `lowWater` 以上の全時刻を確認する。対象は、
+`latest` から辿る RegionDO の読取、`latest` と `undo` の版を区別せずに集める `.sst`・分析の読取、
+「`t` より後に変更があったか」という確定時の検証の 3 つ。未適用の確定書込を読取時にどう解決するかは Q2 が扱う。
+`walComplete` は公開済みの全バッチを R2 と照合し、未公開分も含めてローカルと R2 の和から失われていないことを確認する。
+`appliedOnce` は、応答を失った確定を再送しても適用が 1 回であることを確認する。`noLateRead` の反例は
 逆順適用、全量フラッシュ、最初の世代の GC 後にも時刻 2 で両キーを読める実行である。
+
+墓標は、`c <= lowWater` で、WAL が R2 に到達してから回収する。
+
+- **`c <= lowWater` は省けない。** `c` より前の時刻の読取は、`latest` の墓標を起点に旧版を探す。先に消すと、
+  見えるはずの行が消え、確定時の検証と Q4 の backfill は削除があったことを見落とす。
+  「墓標を書いた世代を落とした」ことは代わりの条件にならない。行が無いキーの削除 (Q4 の `delete_only` が残す墓標) は
+  旧版を持たず、世代を落としても `lowWater` が `c` に届かないことがある。
+- **墓標が隠していた旧版は、`undo` に残っていてもよい。** `lowWater` は別キーの上書きでも進むので、小さい `c` の
+  削除が遅れて届くと、旧版は後の世代に残る。`latest` から辿る読取では再挿入時の `born_ts` が、版を集める読取では
+  上書きされた時刻 (`until_ts`) が、この旧版を除く。`until_ts` を見ずに版を集めると、消した行が復活する。
+- WAL の条件は、外しても `safe` は保たれる (10,108 状態)。`.sst` と墓標の対応を扱っていないので、条件として残す。
+
+`ended_txns` は、確定時刻が保持期間を外れた分をまとめて消す。モデルは、その前に呼出側が再送を諦めると仮定する。
+実装では、**保持期間を、呼出側が再送を諦めるまでの時間に Region 間の時計のずれを足したものより長くして**
+この仮定を満たす。短いと再送を新しい取引とみなして 2 回適用する。
+R2 到達を待つ条件は `appliedOnce` には要らず、取引 ID が WAL に載る前に結果を捨てないための余裕である。
+対象は確定結果だけで、中止の記録は扱わない。
 
 ### Q2 — I2、固定 TxDO と RegionDO
 
 2 Region を各 1 つのキー範囲で代表する。更新取引 2 件は、互いに別のキーを読む write skew、その一方が
-空範囲のケース、共有読取同士、両行を更新する 2PC と 1 行の 1PC の 4 通り。読取専用の第 3 取引は
-共通時刻 T を両者に伝えて、任意順に 2 回の RPC で読む。HLC は整数に縮約し、発行時刻を都度永続化する。
+空範囲のケース、共有読取同士、両行を更新する 2PC と 1 行の 1PC、別々の Region に閉じた 1PC 2 件の 5 通り。
+読取専用の第 3 取引は両 Region を任意順に 1 つずつ読む。1 つの action が触れる Region は常に 1 つで、
+開始時にも MetaDO や未読の Region へ時刻を配らない。
 
-- `prepare` は空範囲を含む `(T, prep_ts]` の変更を検査し、共有読取・排他書込の intent を永続化する。
-  競合時は即時中止する。**読取時にも対象の Write-Intent を解決するか読取を拒否する必要がある。**
-  先に一方が finalize して T が既に C に達した場合、他方で未適用の C を読み飛ばすと、後の区間検証で拾えない。
-- `serializable` は確定した更新を C 順に再生して各取引の読取値と比べる。読取専用は T 以下の書込の直後に置く。
-  全負荷で更新同士に競合があるので同一 C は許さない。`postCommitVisible` は OK 後、参加者自身の HLC で
-  読める版が確定版以上であることを検査する。`atomicOutcome` は決定と各参加者の結果、実データを照合する。
+HLC は物理部と論理部を 1 つの整数にまとめ、発行のたびに永続化する。物理時計は Region ごとに 1 から 3 まで進み、
+差は `maxOffset = 1` 以下に保つ。`check.sh` では、片方の Region だけで確定できる 2 つの負荷でずれを動かす。
+5 つの負荷の全てで動かす `q2_wide_skew` も、37,559,486 状態 (約 4 分) を探索して違反がないことを確かめた。
+
+1 Region で閉じる読取と 1PC は、その Region の時計だけで決まる。複数 Region の読取は次の手順で進める。
+
+1. 最初に触れた Region の時計で `readTs` を決め、不確実性窓の上端 `maxReadTs` を固定する。
+2. 次の Region では `prep_ts < readTs` の Write-Intent だけを解決する。確定時刻は `prep_ts` より後なので、
+   `prep_ts >= readTs` の書込は `readTs` 以下では確定しない。
+3. `(readTs, maxReadTs]` に版があれば、開始前に OK を返した確定かもしれない。値は返さず、その時刻 `c` を返す。
+4. 読取済みの Region で `(readTs, c]` を検証する。通れば読んだ値を保ったまま `readTs` を `c` に上げ (Read-Refresh)、
+   通らなければ `c` から全てを読み直す。値を利用者に返した後は読み直せない。
+
+`prepare` は空範囲を含む `(readTs, prep_ts]` の変更を検査し、共有読取・排他書込の intent を永続化する。
+競合時は即時中止する。
+
+- `serializable` は確定した更新を C 順に再生して各取引の読取値と比べる。読取専用は `readTs` 以下の書込の直後に置く。
+  Region を共有する更新同士には同一 C を許さない。
+- `strictExternalOrder` は、最初の読取より前に OK を返した取引の書込が、どの Region から読み始めても見えることと、
+  同じ Region に触れた取引の C が実時間の順になることを検査する。
+- `postCommitVisible` は OK 後、参加者自身の HLC で読める版が確定版以上であることを検査する。
+  `atomicOutcome` は決定と各参加者の結果、実データを照合する。
+- `clockBounded` は窓の前提で、どの HLC の物理部も、最も進んだ物理時計を超えないことを検査する。
 - `noVisibleCommit` は ACK 喪失から復旧した 2PC、後続 1PC、両方の結果を含む読取に到達する。
   `noAbort` は両者の prepare 後、決定前に障害が起きて両方が中止する経路を確認する。
+  `noReadRefresh` は、時計の遅れた Region から読み始め、進んだ Region で先に終わった確定を Read-Refresh で読む。
+
+実装は次の条件を満たす必要がある。1 から 5 は、外すと反例が出る。
+
+1. **窓の上端は、物理部に `maxOffset` を足し、論理部を最大値にする。** 論理部の大小は Region 間で比べられない。
+2. **窓の判定には、最新版の下にある旧版と墓標も含める。** 最新版が窓より後でも、窓の中に OK 済みの確定が残り得る。
+   同じ理由で、複数 Region の読取が Q1 の `born_ts` で不在と答えてよいのは `maxReadTs < born_ts` のときに限る。
+   この組合せは 2 つのモデルにまたがるため、直接には検査していない。
+3. **Read-Refresh は、版に加えて `prep_ts < c` の Write-Intent も検査する。** 読取時には無視できた予約も、
+   引き上げた後の時刻以下で確定し得る。
+4. **Read-Refresh は、読取済みの Region の時計を `c` まで進める。** 進めないと、後から `c` 以下の確定が入る。
+   `c` を返した Region は `c` を適用済みなので、改めて進める必要はない。
+5. **HLC が物理時計より先に進む幅を、窓に含める。** 再起動時に余裕を持たせた上限から再開すると、窓を超えた時刻で
+   確定し、OK 済みの書込を見落とす。先行する幅が一定なら、`maxOffset` をその分広げれば足りる (27,755,605 状態)。
+   再起動のたびに幅が積み重なる実装では、どの `maxOffset` でも足りない。
+   このとき破れるのは `strictExternalOrder` で、`serializable` は保たれる (26,595,106 状態)。
+6. **最初の Region では、対象キーの Write-Intent を必ず解決する。** 読取時刻がその Region の全 `prep_ts` より後に
+   なるので、`prep_ts >= readTs` の予約は存在しない。決定前の予約に当たった読取は、決定を待つか中止させる。
+
+次の 2 つの変更は、入れても `safe` が保たれることを、5 の状態数と同じくモデルを一時的に変えて確かめた。
+
+- 窓の上端を、その Region を初めて訪れた時点の時計まで狭める (2,239,400 状態)。それより後の確定は開始後のもので、
+  書込の続くキーでも引き上げは Region ごとに 1 回で済む。
+- 読んでいない書込先では `(readTs, prep_ts]` の検査を省く (1,715,580 状態)。残すと、時計の進んだ Region への書込が、
+  開始前に終わった確定を競合とみなして中止することがある。
+
+**保証するのは直列化可能性と、OK 済みの書込を読み落とさないことであり、実時間順の直列化 (strict serializability) ではない。**
+別々の Region に閉じた取引 A、B では、A の OK 後に B を始めても `C_A > C_B` になり得る。両方と並行する読取には
+B だけが見える。`causalReverseTest` がこの実行である。B の `readTs` を A の確定時刻より後から始めれば、この逆転は
+起こらない (1,263,487 状態)。同じ利用者の取引を順に実行する場合は、前の確定時刻を次の開始時刻の下限として渡す。
 
 ### Q3 — I3、MetaDO による親の退役
 
@@ -144,6 +216,7 @@ REPLACE を 2 つのスロットで並行に実行する。pk は 3 通り、`un
 
 P に x,z、Q に y を置き、P を L(x) と R(z) に分ける。取引 1 は y を読み x,y を書く。
 取引 2 は x を読み y を書く。両取引が Q に書くため C の順序を決定順で表せる。
+取引 3 は z だけを書く 1PC で、決定を覚える TxDO を持たない。
 Q2 の検証区間を読んだ版集合の一致、Q3 の水和と追従を凍結時の最終像のコピーに縮約する。
 DDL は 1 回だけ新規 prepare を止め、既存の intent が解決してから所有者とカタログの epoch を進める。
 予約中の Split と DDL は相互に排除する。F1 の各段階は Q4 で扱う。
@@ -153,14 +226,24 @@ DDL は 1 回だけ新規 prepare を止め、既存の intent が解決して�
 | 条件 | 照合対象 |
 |---|---|
 | `serializable` | 各読取と、それより先に確定した書込の集合 |
-| `atomicOutcome` | 各確定書込の実在、または未適用 intent を解決する元の所有者の存在 |
+| `atomicOutcome` | 各確定書込の実在、または未適用 intent を解決する元の所有者の存在。1PC の適用回数と応答した確定時刻 |
 | `noDuplicateRowOwnership` | 古い経路を含め、各キーの行を返すノードがちょうど 1 つ |
 | `schemaMonotonic` | 所有者とカタログの epoch、取引の開始時と決定時の epoch |
 | `postCommitVisible` | 経路を引き直し、現所有者の時計で読める最新の確定順 |
 
 `noJourney` は取引 1 の ACK 喪失、TxDO と RegionDO の再起動、Split、DDL、子を使う取引 2 の成功を同じ実行で確認する。
-重複 finalize は適用済みの結果を再確認できると仮定する。退役した親のデータを削除する実装では、
-応答喪失時にその結果をどう再確認するかを別途検証する必要がある。
+
+退役した親は `deleteAll()` で行も `ended_txns` も消すので、応答を失った取引の結果は別の場所で確かめる。
+
+- **1PC の結果は子が引き継ぐ。** P は行と結果を同じトランザクションで残し、`.sst` と WAL の取引 ID を通じて、
+  両方の子が `ended_txns` に取り込む。P は凍結後も削除されるまで再送に答え、その後は z の所有者 R が、適用せずに
+  最初の確定時刻を返す。引き継がなければ R は未適用と区別できない。検証で競合として断っても、利用者が実行し直すので
+  2 回適用される。`atomicOutcome` は適用が 1 回以下で、応答が最初の確定時刻であることを検査する。
+- **2PC の重複 finalize には、MetaDO の退役記録が答えになる。** Drain が P の予約を全て解決してから凍結するので、
+  退役は適用済みを意味する。
+
+1PC が L と R の両方のキーを書いていた場合、分割後の再送は 2PC になる。2PC を始める前に、子へ元の取引 ID の結果を
+照会する必要がある。この手順はモデルでは扱っていない。
 
 ## 故障スイッチと反例
 
@@ -169,12 +252,21 @@ DDL は 1 回だけ新規 prepare を止め、既存の intent が解決して�
 | `q1_red_flush_by_c` | `walComplete` | `c` の上限を使い、遅れた小さい `c` を除外 |
 | `q1_red_gc_early` | `snapshotExact` | 古い読取を残して undo 世代を削除 |
 | `q1_red_ignore_tombstone` | `snapshotExact` | 最新版を選ぶ前に削除を除外 |
+| `q1_red_gc_tombstone_early` | `snapshotExact` | `lowWater` より新しい墓標を回収し、まだ読める旧版と削除の記録を失う |
+| `q1_red_wrong_born_ts` | `snapshotExact` | 更新と削除のたびに `born_ts` を上書きし、残っている旧版を不在とみなす |
+| `q1_red_gc_ended_early` | `appliedOnce` | 再送が届き得る間に `ended_txns` を削除 |
 | `q2_red_no_read_intent` | `serializable` | 共有予約を省略 |
 | `q2_red_async_finalize` | `postCommitVisible` | 全参加者の適用前に OK を返す（#77） |
 | `q2_red_no_hlc_ceiling` | `serializable` | 再起動で時計が巻き戻る |
 | `q2_red_gc_before_ack` | `atomicOutcome` | 片側の ACK だけで決定を削除 |
 | `q2_red_no_empty_check` | `serializable` | 空範囲への挿入を検査しない |
-| `q2_red_read_through_intent` | `serializable` | 読取時に未解決の書込を無視 |
+| `q2_red_read_through_intent` | `serializable` | 読取時に `prep_ts < readTs` の未解決の書込も無視 |
+| `q2_red_skip_uncertainty_refresh` | `strictExternalOrder` | 不確実性窓の版を見ても `readTs` のまま読む |
+| `q2_red_window_ignores_logical` | `strictExternalOrder` | 窓の上端を、論理部を残した `readTs + maxOffset` にする |
+| `q2_red_window_latest_only` | `strictExternalOrder` | 最新版だけで窓を判定し、その下にある窓の中の版を見落とす |
+| `q2_red_hlc_ahead_of_wall` | `strictExternalOrder` | 再起動で、物理時計より窓の幅を超えて先の時刻から再開 |
+| `q2_red_refresh_ignores_intent` | `serializable` | Read-Refresh で版だけを検査し、`prep_ts < c` の予約を無視 |
+| `q2_red_refresh_no_clock` | `serializable` | Read-Refresh で読取済みの Region の時計を進めない |
 | `q3_red_parent_self_unfence` | `singleOwner` | 親がタイムアウトだけで再開（CE-1） |
 | `q3_red_drain_skips_read_intent` | `zeroLiveStateMoved` | 共有予約を残して凍結（CE-2） |
 | `q3_red_no_clock_inherit` | `historyAndClockPreserved` | H を子の時計に反映しない（CE-5） |
@@ -191,3 +283,4 @@ DDL は 1 回だけ新規 prepare を止め、既存の intent が解決して�
 | `q7_red_cutover_with_intent` | `atomicOutcome` | 未解決のまま切替。別途 `noLostHalf` で Q だけに書かれた状態も確認（#85） |
 | `q7_red_ddl_ignores_split` | `schemaMonotonic` | 予約中に DDL を公開し古い epoch の子が稼働（CE-7） |
 | `q7_red_stale_route_double_read` | `noDuplicateRowOwnership` | 親と子が同時に行を返す（#83） |
+| `q7_red_lost_1pc_outcome_on_split` | `atomicOutcome` | 子が 1PC の結果を引き継がず、再送を 2 回目として適用 |

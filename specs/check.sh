@@ -30,8 +30,12 @@ bad()  { fail=$((fail+1)); printf '  FAIL %s\n' "$1"; }
 tlc_config=()
 if [ -n "${TLC_CONFIG:-}" ]; then tlc_config=(--tlc-config="$TLC_CONFIG"); fi
 
-port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-server=(--server-endpoint="localhost:$port")
+use_free_port() {
+  local port
+  port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  server=(--server-endpoint="localhost:$port")
+}
+use_free_port
 
 # TLC は invariant 以外のエラーでも [violation] を返す。反例の種類と探索完了を確認する。
 verify_expect() {
@@ -73,20 +77,39 @@ green "$q1.qnt" "$q1" safe
 red "$q1.qnt" q1_red_flush_by_c walComplete
 red "$q1.qnt" q1_red_gc_early snapshotExact
 red "$q1.qnt" q1_red_ignore_tombstone snapshotExact
+red "$q1.qnt" q1_red_gc_tombstone_early snapshotExact
+red "$q1.qnt" q1_red_wrong_born_ts snapshotExact
+red "$q1.qnt" q1_red_gc_ended_early appliedOnce
 witness "$q1.qnt" "$q1" noLateRead
 tests "$q1.qnt" "$q1"
 
 q2=q2_txdo_2pc_serializable
-green "$q2.qnt" "$q2" safe
-red "$q2.qnt" q2_red_no_read_intent serializable
-red "$q2.qnt" q2_red_async_finalize postCommitVisible
-red "$q2.qnt" q2_red_no_hlc_ceiling serializable
-red "$q2.qnt" q2_red_gc_before_ack atomicOutcome
-red "$q2.qnt" q2_red_no_empty_check serializable
-red "$q2.qnt" q2_red_read_through_intent serializable
-witness "$q2.qnt" "$q2" noVisibleCommit
-witness "$q2.qnt" "$q2" noAbort
-tests "$q2.qnt" "$q2"
+# 最も重い Q2 は残りのモデルと並行して検査し、結果を最後に出す。Q1 を先に終えるので、初回の Apalache の取得は重ならない。
+q2_log=$(mktemp)
+(
+  pass=0; fail=0
+  use_free_port
+  green "$q2.qnt" "$q2" safe
+  red "$q2.qnt" q2_red_no_read_intent serializable
+  red "$q2.qnt" q2_red_async_finalize postCommitVisible
+  red "$q2.qnt" q2_red_no_hlc_ceiling serializable
+  red "$q2.qnt" q2_red_gc_before_ack atomicOutcome
+  red "$q2.qnt" q2_red_no_empty_check serializable
+  red "$q2.qnt" q2_red_read_through_intent serializable
+  red "$q2.qnt" q2_red_skip_uncertainty_refresh strictExternalOrder
+  red "$q2.qnt" q2_red_window_ignores_logical strictExternalOrder
+  red "$q2.qnt" q2_red_window_latest_only strictExternalOrder
+  red "$q2.qnt" q2_red_hlc_ahead_of_wall strictExternalOrder
+  red "$q2.qnt" q2_red_refresh_ignores_intent serializable
+  red "$q2.qnt" q2_red_refresh_no_clock serializable
+  witness "$q2.qnt" "$q2" noVisibleCommit
+  witness "$q2.qnt" "$q2" noAbort
+  witness "$q2.qnt" "$q2" noReadRefresh
+  tests "$q2.qnt" "$q2"
+  [ "$fail" -eq 0 ]
+) >"$q2_log" 2>&1 &
+q2_pid=$!
+trap 'kill "$q2_pid" 2>/dev/null; rm -f "$q2_log"' EXIT
 
 q3=q3_split_lr_cutover
 green "$q3.qnt" "$q3" safe
@@ -124,8 +147,15 @@ red "$q7.qnt" q7_red_cutover_with_intent atomicOutcome
 witness "$q7.qnt" q7_red_cutover_with_intent noLostHalf
 red "$q7.qnt" q7_red_ddl_ignores_split schemaMonotonic
 red "$q7.qnt" q7_red_stale_route_double_read noDuplicateRowOwnership
+red "$q7.qnt" q7_red_lost_1pc_outcome_on_split atomicOutcome
 witness "$q7.qnt" "$q7" noJourney
 tests "$q7.qnt" "$q7"
+
+wait "$q2_pid"; q2_rc=$?
+cat "$q2_log"
+pass=$((pass + $(grep -c '^  ok ' "$q2_log")))
+fail=$((fail + $(grep -c '^  FAIL ' "$q2_log")))
+if [ "$q2_rc" -ne 0 ] && ! grep -q '^  FAIL ' "$q2_log"; then bad "$q2 (aborted)"; fi
 
 printf '\nPassed: %d, Failed: %d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
