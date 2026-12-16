@@ -7,6 +7,7 @@
 //   `slot16` 分散・2 段階 Partial/Final 集約・局所 TopN を Lane 1-B 内で実戦検証できる。
 // - Read-Your-Own-Writes (`stageWrites` 重ね合わせ)、Savepoint (`createSavepoint` / `rollbackToSavepoint`)、
 //   HLC MVCC スナップショット、DDL (`CREATE/DROP/ALTER TABLE`, `CREATE/DROP INDEX` バックフィル含む) を完全実装。
+// - 取引の中の DDL (`stageDdl`、Q9) はカタログの変更規則を MetaDO と共有し、commit で書込と一緒に公開する。
 
 import type { Batch } from "../../src/batch";
 import {
@@ -51,6 +52,8 @@ import {
   type WriteOp,
 } from "../../src/contracts/phase1";
 import { ConflictError, ConstraintError, SqlError, StaleSchemaError } from "../../src/errors";
+import { header, stagedIndexWrites, wholeSpace } from "../../src/meta/ddl-kv";
+import { mutate, snapshot, type CatalogState } from "../../src/meta/meta-kernel";
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
 import { applyAffinity, asciiFold, type SqlValue } from "../../src/value";
 import { decodeFullTableRow } from "../../src/codec/index-entry";
@@ -1031,8 +1034,9 @@ export class InMemTxnClient implements TxnClient {
     const table = this.tablesByFoldedName.get(asciiFold(op.tableName));
     if (!table) throw new SqlError(`no such table: ${op.tableName}`);
     if (op.kind_ === "unique") {
-      // Q4 は非一意索引 1 本を検査する。UNIQUE 索引の構築 (既存行との重複検出) は specs/README.md で未検証。
-      throw new Error("online build of UNIQUE indexes is outside the Q4 model");
+      // このハーネスの backfill は S の版を書くだけで、行どうしの重複を見分けない (Q4 の一意索引)。一意索引のオンライン作成は、
+      // 分散実装の試験 (test/q4-unique-online-replays.test.ts) が扱う。
+      throw new Error("this harness does not build UNIQUE indexes online");
     }
     const colByFolded = new Map(table.columns.map((c) => [asciiFold(c.name), c]));
     const keyColumns: IndexColumnSpec[] = op.columns.map((ref) => {
@@ -1185,11 +1189,46 @@ export class InMemTxnClient implements TxnClient {
     if (rowid > cur) this.rowidCounters.set(tableId, rowid);
   }
 
+  /** 取引の手元の版 prev (なければ公開中の版) に op を重ねる。何も変わらなければ null。採番は中止しても戻さない (Q9)。 */
+  stageCatalog(prev: CatalogState | undefined, op: CatalogDdlMutation): CatalogState | null {
+    const { schemaEpoch, nextTableId, nextIndexId } = this;
+    const tables = prev?.tables ?? [...this.tablesById.values()];
+    const state: CatalogState = { schemaEpoch, minSchemaEpoch: schemaEpoch, nextTableId, nextIndexId, tables: [...tables] };
+    if (!mutate(state, op)) return null;
+    state.schemaEpoch = state.minSchemaEpoch = schemaEpoch + 1;
+    this.nextTableId = state.nextTableId;
+    this.nextIndexId = state.nextIndexId;
+    return state;
+  }
+
+  /** 取引の中の DDL を公開する。落とした表と外した索引のキーはその場で消す。 */
+  private publishStaged(state: CatalogState): void {
+    this.schemaEpoch = state.schemaEpoch;
+    for (const map of [this.tablesById, this.tablesByFoldedName, this.indexOwners]) map.clear();
+    for (const t of state.tables) {
+      this.tablesById.set(t.tableId, t);
+      this.tablesByFoldedName.set(asciiFold(t.name), t);
+      for (const idx of t.indexes)
+        if ((idx.origin ?? "user") === "user") this.indexOwners.set(asciiFold(idx.name), { tableId: t.tableId, indexId: idx.indexId });
+    }
+    const ts = this.hlc.issue();
+    const cur = this.store.openCursor(wholeSpace, ts);
+    for (let ent; (ent = cur.next()); ) if (!this.isLive(ent.key)) this.store.putCommitted(ent.key, null, ts);
+  }
+  /** 公開中の表か索引のキーか。 */
+  private isLive(key: Uint8Array): boolean {
+    const h = header(key);
+    const table = h && this.tablesById.get(h.tableId);
+    return !h || (!!table && (h.indexId === 0 || table.indexes.some((i) => i.indexId === h.indexId)));
+  }
+
   commitStagedWrites(
     ops: readonly WriteOp[],
     readTs: HlcBytes,
     readSpans: readonly KeySpan[],
+    staged?: CatalogState,
   ): HlcBytes {
+    if (staged && staged.schemaEpoch !== this.schemaEpoch + 1) throw new StaleSchemaError(staged.schemaEpoch - 1, this.schemaEpoch);
     if (this.enforceSerializable) {
       // Serializable 検証: readTs より後にコミットされた他取引の書込キーが
       // 自身の readSpans または writeSet と交差すれば ConflictError で拒否する。
@@ -1206,6 +1245,10 @@ export class InMemTxnClient implements TxnClient {
           }
         }
       }
+    }
+    if (staged) {
+      this.publishStaged(staged);
+      ops = ops.filter((op) => this.isLive(op.key));
     }
     this.logicalTime++;
     const commitTs = this.hlc.issue();
@@ -1254,19 +1297,37 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
    * (`rollbackToSavepoint` で書込ログを切り詰めた後)。
    */
   private stagedRowidMax: Map<number, bigint> | null = new Map();
+  /** 取引の中の DDL を反映した手元の版 (Q9)。 */
+  private staged?: CatalogState;
+  private readonly ddlLog: { readonly at: number; readonly before: CatalogState | undefined }[] = [];
 
   constructor(
     private readonly client: InMemTxnClient,
     private readonly store: InMemMvccStore,
     readonly readTs: HlcBytes,
-    readonly catalog: CatalogSnapshot,
+    private readonly published: CatalogSnapshot,
     readonly readOnly: boolean,
     private readonly coprocessorRunner: CoprocessorRunner<V2CoprocessorPlan>,
   ) {}
 
   /** F1: 未終了の取引は、自分のカタログ版の epoch を保持する (Q4: 未決定の intent も保持者に数える)。 */
   get heldEpoch(): number {
-    return this.catalog.schemaEpoch;
+    return this.published.schemaEpoch;
+  }
+  get catalog(): CatalogSnapshot {
+    return this.staged ? snapshot(this.staged) : this.published;
+  }
+
+  async stageDdl(op: CatalogDdlMutation): Promise<CatalogSnapshot> {
+    if (this.closed) throw new SqlError("transaction is closed");
+    if (this.readOnly) throw new SqlError("attempt to write in a read-only transaction");
+    const next = this.client.stageCatalog(this.staged, op);
+    if (!next) return this.catalog;
+    const entries = op.kind === "create_index" ? await stagedIndexWrites(this, snapshot(next)) : [];
+    this.ddlLog.push({ at: this.createSavepoint(), before: this.staged });
+    this.staged = next;
+    this.stageWrites(entries);
+    return this.catalog;
   }
 
   getReadSpans(): KeySpan[] {
@@ -1332,15 +1393,16 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
   }
 
   createSavepoint(): number {
-    return this.writeLog.length;
+    return this.writeLog.length + this.ddlLog.length;
   }
 
   rollbackToSavepoint(marker: number): void {
-    if (marker < 0 || marker > this.writeLog.length) {
+    if (marker < 0 || marker > this.writeLog.length + this.ddlLog.length) {
       throw new RangeError(`invalid savepoint marker: ${marker}`);
     }
-    // WriteOp のみ巻き戻す。ReadSpan は Serializable 保証のため決して切り詰めない。
-    this.writeLog.length = marker;
+    for (let last; (last = this.ddlLog.at(-1)) && last.at >= marker; this.ddlLog.pop()) this.staged = last.before;
+    // WriteOp と DDL だけを巻き戻す。ReadSpan は Serializable 保証のため決して切り詰めない。
+    this.writeLog.length = marker - this.ddlLog.length;
     this.stagedRowidMax = null;
   }
 
@@ -1507,11 +1569,11 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
     this.closed = true;
     this.client.releaseEpochHolder(this);
     this.client.setLastReadSpans(this.readSpans);
-    if (this.writeLog.length === 0) {
+    if (this.writeLog.length === 0 && !this.staged) {
       return { commitTs: this.readTs };
     }
     try {
-      const commitTs = this.client.commitStagedWrites(this.writeLog, this.readTs, this.readSpans);
+      const commitTs = this.client.commitStagedWrites(this.writeLog, this.readTs, this.readSpans, this.staged);
       this.writeLog.length = 0;
       return { commitTs };
     } catch (err) {

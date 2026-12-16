@@ -218,6 +218,8 @@ export interface KvScanReq {
   readonly span: KeySpan;                 // 呼び出し側で region.span との交差に切り詰める
   readonly reverse?: boolean;
   readonly limit?: number;
+  /** 応答に載せるキーと値の大きさの上限 (省けば 1 MiB)。1 行だけで超える行も、先頭なら返す。 */
+  readonly maxBytes?: number;
 }
 
 export interface CoprocessorReq<TPlan extends CoprocessorPlanBase = CoprocessorPlanBase> {
@@ -237,6 +239,7 @@ export interface CoprocessorReq<TPlan extends CoprocessorPlanBase = CoprocessorP
  */
 export interface TxnHandle {
   readonly readTs: HlcBytes;
+  /** この取引の文を束縛する版。取引の中で DDL を実行した後は、それを反映した、この取引だけに見える版になる。 */
   readonly catalog: CatalogSnapshot;
   readonly readOnly: boolean;
 
@@ -284,11 +287,18 @@ export interface TxnHandle {
 
   /**
    * SAVEPOINT (文単位ロールバック / 明示 SAVEPOINT 用に現在の書込ログ位置を返す)。
-   * `rollbackToSavepoint(marker)` は未確定の `WriteOp` のみを巻き戻す。
+   * `rollbackToSavepoint(marker)` は未確定の `WriteOp` と、取引の中の DDL (`catalog`) を巻き戻す。
    * 記録済みの `ReadSpan` は Serializable 保証 (Savepoint Write-Skew 防止) のため一切切り詰めず単調保持する。
    */
   createSavepoint(): number;
   rollbackToSavepoint(marker: number): void;
+
+  /**
+   * 取引の中で DDL を実行し、反映した後の `catalog` を返す (Q9)。公開するのは commit() で、それまで他の取引には見えない。
+   * 以後の文は新しい `catalog` に束縛すること。失敗すれば何も変えず、取引は開いたまま続けられる。
+   * 最初の DDL から取引の終わりまで、他の DDL は断られる (ConflictError)。
+   */
+  stageDdl(ddlOp: CatalogDdlMutation): Promise<CatalogSnapshot>;
 
   /** hidden_rowid / INTEGER PRIMARY KEY 自動採番用の単調一意 int64 を割り当てる。 */
   allocateRowid(tableId: number): Promise<bigint>;

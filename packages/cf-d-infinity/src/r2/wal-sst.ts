@@ -1,8 +1,12 @@
 // Region の WAL と単層 .sst の R2 形式、および seq 順フラッシュと水和 (I7、Q1 の walComplete、Q3 の hydrate/catchUp)。
 //
-// - wal/<regionId>/<seq>.wal は 1 バッチ 1 オブジェクト。番号に穴がなく、キーは Region と seq だけで決まる。
+// - wal/<regionId>/<first>-<last>.wal は、連続した seq のバッチをまとめたもの。1 つの seq の中身は Region と seq だけで決まる。
+//   PUT の後、位置を記録する前に落ちると、次の書き手は同じ seq から始めて、もっと先まで載せることがある。だからオブジェクト
+//   どうしの範囲は重なり得るが、重なった seq の中身は必ず同じで、欠けることはない。読む側は LIST から覆うものを選ぶ。
 // - sst/<regionId>/<seq>.sst は seq までの全状態の目録。行は、目録が指すページ (sst-pages/) に分けて置く。多段 LSM は
 //   持たず、常に 1 つの目録で完結する。ページを全て置いた後に目録を置くので、目録があれば全ページが揃っている。
+// - 1 つのページには最新版・旧版・確定結果のどれか 1 種類だけを載せ、その種類とキーの範囲を目録に書く。読む側は、要らない
+//   ページを開かずに飛ばせる。
 // - ページは書き出し 1 回ごとに別の場所に置く。同じ seq の書き出しが重なっても、別の書き出しのページは混ざらず、どちらの
 //   目録が残っても完結している。
 // - どれも同じ内容の再 PUT が無害なので、応答喪失・協調側の再起動・並行したフラッシュを区別しなくてよい。
@@ -13,7 +17,7 @@
 // 書き出しの間も Region は確定を続ける。.sst には seq より後 (through まで) の版も写っていることがあるので、読む側は
 // seq の次から WAL を重ね、同じキーと時刻の版を 1 つとみなす (MvccStore.exportPage)。
 
-import { compareBytes } from "../codec/key";
+import { compareBytes, prefixEnd } from "../codec/key";
 import type { KeySpan } from "../contracts/phase1";
 import type { HlcBytes } from "../hlc";
 import type { MetaRpc } from "../meta/meta-kernel";
@@ -22,8 +26,12 @@ import type { LatestRow, RowVersion, UndoRow, WalEntry } from "../storage/mvcc-s
 import { deliver } from "../txn/txdo";
 import type { R2BucketBackend } from "./r2-backend";
 
-/** 1 回の RPC で運ぶ WAL の件数。1 件は最大 2.2 MB なので、DO RPC の上限 32 MiB に必ず収まる。 */
-const WAL_PAGE = 8;
+/**
+ * WAL のオブジェクト 1 つに載せるバッチの大きさと件数の上限。1 件だけで超えるバッチ (最大 2.2 MB) はその 1 件だけになる。
+ * Region から読む RPC も、子へ再生する RPC も、オブジェクト 1 つにつき 1 回。件数は、子が 1 回の同期実行で適用する量も抑える。
+ */
+const WAL_SEGMENT_BYTES = 4 << 20;
+const WAL_SEGMENT_ENTRIES = 4096;
 const R2_PARALLELISM = 4;
 /**
  * .sst の 1 ページに載せる行の大きさの上限。書き出しと水和は 1 ページずつ 1 回の RPC で運び、協調側も 1 ページしか
@@ -33,7 +41,8 @@ export const DEFAULT_SST_PAGE_BYTES = 1 << 20;
 
 // 辞書順の LIST がそのまま seq 順になる桁数 (2^53 は 16 桁)。
 const seqName = (seq: number) => String(seq).padStart(16, "0");
-export const walKey = (regionId: string, seq: number) => `wal/${regionId}/${seqName(seq)}.wal`;
+export const walKey = (regionId: string, first: number, last: number) =>
+  `wal/${regionId}/${seqName(first)}-${seqName(last)}.wal`;
 export const sstKey = (regionId: string, seq: number) => `sst/${regionId}/${seqName(seq)}.sst`;
 const sstPageKey = (regionId: string, seq: number, snapshotId: string, index: number) =>
   `sst-pages/${regionId}/${seqName(seq)}/${snapshotId}/${seqName(index)}`;
@@ -42,10 +51,10 @@ const sstPageKey = (regionId: string, seq: number, snapshotId: string, index: nu
 // 固定長は Big-Endian、可変長は u32 の長さを前置する。値の null (墓標) は長さ 0xffffffff。
 
 const NULL_LENGTH = 0xffff_ffff;
-const WAL_MAGIC = 0x4457_4c31; // "DWL1"
-const SST_MAGIC = 0x4453_5432; // "DST2"
+const WAL_MAGIC = 0x4457_4c32; // "DWL2"
+const SST_MAGIC = 0x4453_5433; // "DST3"
 const SST_PAGE_MAGIC = 0x4453_5031; // "DSP1"
-const SST_INDEX_MAGIC = 0x4453_4931; // "DSI1"
+const SST_INDEX_MAGIC = 0x4453_4932; // "DSI2"
 const utf8 = new TextEncoder();
 const fromUtf8 = new TextDecoder("utf-8", { fatal: true });
 
@@ -147,23 +156,29 @@ export class BinaryReader {
   }
 }
 
-export function encodeWalObject(e: WalEntry): Uint8Array {
+export function encodeWalObject(entries: readonly WalEntry[]): Uint8Array {
   const w = new BinaryWriter();
   w.u32(WAL_MAGIC);
-  w.seq(e.seq);
-  w.hlc(e.commitTs);
-  w.bytes(e.txId === undefined ? null : utf8.encode(e.txId));
-  w.bytes(e.batch);
+  w.u32(entries.length);
+  for (const e of entries) {
+    w.seq(e.seq);
+    w.hlc(e.commitTs);
+    w.bytes(e.txId === undefined ? null : utf8.encode(e.txId));
+    w.bytes(e.batch);
+  }
   return w.finish();
 }
-export function decodeWalObject(bytes: Uint8Array): WalEntry {
+export function decodeWalObject(bytes: Uint8Array): WalEntry[] {
   const r = new BinaryReader(bytes, WAL_MAGIC);
-  const seq = r.seq(),
-    commitTs = r.hlc(),
-    txId = r.nullable(),
-    batch = r.bytes();
+  const entries = r.list((): WalEntry => {
+    const seq = r.seq(),
+      commitTs = r.hlc(),
+      txId = r.nullable(),
+      batch = r.bytes();
+    return { seq, commitTs, batch, ...(txId ? { txId: fromUtf8.decode(txId) } : {}) };
+  });
   r.end();
-  return { seq, commitTs, batch, ...(txId ? { txId: fromUtf8.decode(txId) } : {}) };
+  return entries;
 }
 
 /** .sst の目録。lowWater・clockFloor・schemaEpoch は、最後のページを写した時点の値。 */
@@ -171,7 +186,8 @@ export interface SstManifest extends Pick<SnapshotPage, "regionId" | "span" | "s
   readonly snapshotId: string;
   /** 最後のページを写した時点の seq。 */
   readonly through: number;
-  readonly pages: number;
+  /** ページの番号順。 */
+  readonly pages: readonly SstPageInfo[];
 }
 export function encodeSstManifest(m: SstManifest): Uint8Array {
   const w = new BinaryWriter();
@@ -185,7 +201,7 @@ export function encodeSstManifest(m: SstManifest): Uint8Array {
   w.hlc(m.clockFloor);
   w.seq(m.schemaEpoch);
   w.text(m.snapshotId);
-  w.u32(m.pages);
+  w.bytes(encodeSstIndex(m.pages));
   return w.finish();
 }
 export function decodeSstManifest(bytes: Uint8Array): SstManifest {
@@ -199,48 +215,63 @@ export function decodeSstManifest(bytes: Uint8Array): SstManifest {
     clockFloor: r.hlc(),
     schemaEpoch: r.seq(),
     snapshotId: r.text(),
-    pages: r.u32(),
+    pages: decodeSstIndex(r.bytes()),
   };
   r.end();
   return manifest;
 }
 
-/** .sst の 1 ページに載る行数と、その行のキーの範囲 (両端を含む)。読まなくてよいページを、開かずに決めるためにある。 */
-export interface SstPageInfo {
-  readonly latest: number;
-  readonly undo: number;
-  /** 版が 1 つも載っていない (確定結果だけの) ページでは null。 */
-  readonly keys: { readonly first: Uint8Array; readonly last: Uint8Array } | null;
+/** ページに載る行の種類。キー順の最新版、世代ごとにキー順の旧版、終わった順の確定結果の順に書き出す。 */
+export type SstSection = keyof SnapshotRows & ("latest" | "undo" | "outcomes");
+const SST_SECTIONS: readonly SstSection[] = ["latest", "undo", "outcomes"];
+/** 目録に書くキーの長さの上限。長いキーの多い Region でも、目録が DO の SQLite の 1 つの値 (2.2 MB) に収まる。 */
+const PAGE_BOUND_BYTES = 64;
+
+/**
+ * .sst の 1 ページの種類と、載っている行のキーの範囲 (両端を含む)。読まなくてよいページを、開かずに決めるためにある。
+ * 長いキーは外側に丸めるので、範囲は実際の行より広いことはあっても、狭いことはない。確定結果のページにキーはない。
+ */
+export type SstPageInfo =
+  | { readonly section: "latest" | "undo"; readonly minKey: Uint8Array; readonly maxKey: Uint8Array }
+  | { readonly section: "outcomes"; readonly minKey: null; readonly maxKey: null };
+
+function describePage(section: SstSection, rows: SnapshotRows): SstPageInfo {
+  if (section === "outcomes") return { section, minKey: null, maxKey: null };
+  let min: Uint8Array | undefined;
+  let max: Uint8Array | undefined;
+  for (const { key } of rows[section]) {
+    if (!min || compareBytes(key, min) < 0) min = key;
+    if (!max || compareBytes(key, max) > 0) max = key;
+  }
+  const head = max!.slice(0, PAGE_BOUND_BYTES);
+  return {
+    section,
+    minKey: min!.slice(0, PAGE_BOUND_BYTES),
+    maxKey: max!.length > PAGE_BOUND_BYTES ? (prefixEnd(head) ?? max!) : head,
+  };
 }
-function describePage({ latest, undo }: SnapshotRows): SstPageInfo {
-  let keys: SstPageInfo["keys"] = null;
-  for (const rows of [latest, undo])
-    for (const { key } of rows)
-      keys = {
-        first: keys && compareBytes(keys.first, key) <= 0 ? keys.first : key,
-        last: keys && compareBytes(keys.last, key) >= 0 ? keys.last : key,
-      };
-  return { latest: latest.length, undo: undo.length, keys };
+/** spans のどれかに掛かる行が、ページに載っているかもしれないか。確定結果のページはどの区間にも掛からない。 */
+export function pageOverlaps({ minKey, maxKey }: SstPageInfo, spans: readonly KeySpan[]): boolean {
+  return !!minKey && spans.some((s) => compareBytes(maxKey, s.startKey) >= 0 && compareBytes(minKey, s.endKey) < 0);
 }
 export function encodeSstIndex(pages: readonly SstPageInfo[]): Uint8Array {
   const w = new BinaryWriter();
   w.u32(SST_INDEX_MAGIC);
   w.u32(pages.length);
-  for (const { latest, undo, keys } of pages) {
-    w.u32(latest);
-    w.u32(undo);
-    w.bytes(keys && keys.first);
-    if (keys) w.bytes(keys.last);
+  for (const { section, minKey, maxKey } of pages) {
+    w.u8(SST_SECTIONS.indexOf(section));
+    if (!minKey) continue;
+    w.bytes(minKey);
+    w.bytes(maxKey);
   }
   return w.finish();
 }
 export function decodeSstIndex(bytes: Uint8Array): SstPageInfo[] {
   const r = new BinaryReader(bytes, SST_INDEX_MAGIC);
   const pages = r.list((): SstPageInfo => {
-    const latest = r.u32(),
-      undo = r.u32(),
-      first = r.nullable();
-    return { latest, undo, keys: first && { first, last: r.bytes() } };
+    const section = SST_SECTIONS[r.u8()];
+    if (!section) throw Error("unknown section in R2 object");
+    return section === "outcomes" ? { section, minKey: null, maxKey: null } : { section, minKey: r.bytes(), maxKey: r.bytes() };
   });
   r.end();
   return pages;
@@ -319,7 +350,7 @@ export async function readSstPage(
 
 /**
  * 未フラッシュの WAL を seq 順に R2 へ流し、永続化済みの位置を返す。
- * 位置を進めるのは、そこまでの全 PUT が OK を返した後だけ。PUT とその記録の間で落ちたら、同じ seq を再 PUT する。
+ * 位置を進めるのは、そこまでの PUT が OK を返した後だけ。PUT とその記録の間で落ちたら、同じ seq から書き直す。
  * until を渡すと、呼び出し時より後の確定を追い続けずにその seq で止まる。
  */
 export async function flushRegionWalToR2(
@@ -332,10 +363,14 @@ export async function flushRegionWalToR2(
   const target = until ?? seq;
   let flushed = flushedSeq;
   while (flushed < target) {
-    const page = await rpc(regionId, "readUnflushedWal", flushed, Math.min(WAL_PAGE, target - flushed));
-    if (!page.length) break;
-    await inChunks(page, (e) => deliver(() => r2.put(walKey(regionId, e.seq), encodeWalObject(e))));
-    flushed = page.at(-1)!.seq;
+    const limit = Math.min(WAL_SEGMENT_ENTRIES, target - flushed);
+    const entries = await rpc(regionId, "readUnflushedWal", flushed, limit, WAL_SEGMENT_BYTES);
+    if (!entries.length) break;
+    const last = entries.at(-1)!.seq;
+    const key = walKey(regionId, entries[0]!.seq, last);
+    const object = encodeWalObject(entries);
+    await deliver(() => r2.put(key, object));
+    flushed = last;
     await rpc(regionId, "markWalFlushed", flushed);
   }
   return flushed;
@@ -353,41 +388,91 @@ export async function buildRegionSst(
   pageBytes = DEFAULT_SST_PAGE_BYTES,
 ): Promise<{ key: string; seq: number }> {
   let manifest: SstManifest | undefined;
-  const index: SstPageInfo[] = [];
-  for (let at: SnapshotCursor | null = null, pages = 1; ; pages++) {
+  const pages: SstPageInfo[] = [];
+  for (let at: SnapshotCursor | null = null; ; ) {
     const { latest, undo, outcomes, next, seq, ...state }: SnapshotPage = await rpc(regionId, "exportSnapshotPage", at, pageBytes, snapshotId);
     manifest = { ...state, snapshotId, seq: manifest?.seq ?? seq, through: seq, pages };
-    const rows = { latest, undo, outcomes };
-    index.push(describePage(rows));
-    const pageKey = sstPageKey(regionId, manifest.seq, snapshotId, pages - 1);
-    const page = encodeSstPage(rows);
-    await deliver(() => r2.put(pageKey, page));
+    // 種類の変わり目の 1 回だけは、Region の応答に 2 種類以上の行が載っている。ここで別々のページに分ける。
+    for (const section of SST_SECTIONS) {
+      const rows = { latest: [], undo: [], outcomes: [], [section]: { latest, undo, outcomes }[section] } as SnapshotRows;
+      if (!rows[section].length) continue;
+      const pageKey = sstPageKey(regionId, manifest.seq, snapshotId, pages.length);
+      const page = encodeSstPage(rows);
+      await deliver(() => r2.put(pageKey, page));
+      pages.push(describePage(section, rows));
+    }
     if (!next) break;
     at = next;
   }
   const key = sstKey(regionId, manifest.seq);
   const object = encodeSstManifest(manifest);
   await deliver(() => r2.put(key, object));
-  await rpc(regionId, "registerSst", { snapshotId, seq: manifest.seq, index: encodeSstIndex(index) });
+  await rpc(regionId, "registerSst", { snapshotId, seq: manifest.seq, index: encodeSstIndex(pages) });
   return { key, seq: manifest.seq };
 }
 
-/** 永続化済みの WAL (after, until] を seq 順に読む。番号に穴がないので LIST は要らない。 */
+/** R2 にある WAL のオブジェクト 1 つ。first から last までの全ての seq が載っている。 */
+export interface WalSegment {
+  readonly key: string;
+  readonly first: number;
+  readonly last: number;
+}
+function walSegmentOf(key: string): WalSegment {
+  const [first, last] = key.slice(key.lastIndexOf("/") + 1, -".wal".length).split("-").map(Number);
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first! > last!) throw Error("not a WAL key: " + key);
+  return { key, first: first!, last: last! };
+}
+/**
+ * 永続化済みの WAL (after, until] を覆うオブジェクトを、seq 順に、なるべく少なく選ぶ。範囲が重なるものは、中身が同じなので
+ * 先まで届く方だけを使う。覆えない seq があれば、行を落とさずに失敗する。
+ */
+export async function walSegments(
+  r2: R2BucketBackend,
+  regionId: string,
+  after: number,
+  until: number,
+): Promise<WalSegment[]> {
+  if (after >= until) return [];
+  const listed = (await listKeys(r2, `wal/${regionId}/`)).map(walSegmentOf).sort((a, b) => a.first - b.first);
+  const chosen: WalSegment[] = [];
+  let i = 0;
+  let best: WalSegment | undefined;
+  for (let seq = after; seq < until; seq = best.last) {
+    for (; i < listed.length && listed[i]!.first <= seq + 1; i++) if (!best || listed[i]!.last > best.last) best = listed[i];
+    if (!best || best.last <= seq) throw new MissingR2ObjectError(`wal/${regionId}/${seqName(seq + 1)}`);
+    chosen.push(best);
+  }
+  return chosen;
+}
+export async function readWalSegment(r2: R2BucketBackend, { key, first, last }: WalSegment): Promise<WalEntry[]> {
+  const entries = decodeWalObject(await readR2Object(r2, key));
+  if (entries.length !== last - first + 1 || entries.some((e, i) => e.seq !== first + i))
+    throw Error("WAL object does not match its key: " + key);
+  return entries;
+}
+/** 永続化済みの WAL (after, until] を seq 順に 1 件ずつ、重なりを除いて返す。 */
 export async function readRegionWal(
   r2: R2BucketBackend,
   regionId: string,
   after: number,
   until: number,
 ): Promise<WalEntry[]> {
-  const seqs = Array.from({ length: Math.max(0, until - after) }, (_, i) => after + i + 1);
-  return inChunks(seqs, async (seq) => {
-    const entry = decodeWalObject(await readR2Object(r2, walKey(regionId, seq)));
-    if (entry.seq !== seq) throw Error("WAL object does not match its key");
-    return entry;
-  });
+  const out: WalEntry[] = [];
+  let seq = after;
+  for (const entries of await inChunks(await walSegments(r2, regionId, after, until), (s) => readWalSegment(r2, s)))
+    for (const e of entries)
+      if (e.seq > seq && e.seq <= until) {
+        out.push(e);
+        seq = e.seq;
+      }
+  return out;
 }
 
-/** 子の初期状態を親の .sst だけから 1 ページずつ作り、子の seq を返す。親には 1 度も問い合わせない。 */
+/**
+ * 子の初期状態を親の .sst だけから 1 ページずつ作り、子の seq を返す。親には 1 度も問い合わせない。
+ * 子の区間に掛からないページは GET もせず、残りに番号を振り直して送る。目録も子の区間も変わらないので、やり直しても同じ番号になる。
+ * 確定結果は、応答を失った確定の再送がどちらの子に届くか分からないので、どちらの子にも全て渡す。
+ */
 export async function hydrateFromSst(
   rpc: RegionRpc,
   r2: R2BucketBackend,
@@ -395,12 +480,16 @@ export async function hydrateFromSst(
   key: string,
 ): Promise<number> {
   const manifest = await readSstManifest(r2, key);
-  const { regionId, snapshotId, seq, through, lowWater, pages } = manifest;
+  const { regionId, snapshotId, seq, through, lowWater } = manifest;
+  const { span } = await rpc(childId, "status");
+  const needed = manifest.pages.flatMap((page, at) => (page.section === "outcomes" || pageOverlaps(page, [span]) ? [at] : []));
+  const step = { snapshotId, seq, through, lowWater };
+  const nothing: SnapshotRows = { latest: [], undo: [], outcomes: [] };
+  if (!needed.length) return rpc(childId, "installSnapshotPage", { ...step, index: 0, last: true, ...nothing });
   let reached = 0;
-  for (let index = 0; index < pages; index++) {
-    const rows = await readSstPage(r2, regionId, manifest, index);
-    const step = { snapshotId, index, last: index === pages - 1, seq, through, lowWater };
-    reached = await rpc(childId, "installSnapshotPage", { ...step, ...rows });
+  for (const [index, at] of needed.entries()) {
+    const rows = await readSstPage(r2, regionId, manifest, at);
+    reached = await rpc(childId, "installSnapshotPage", { ...step, index, last: index === needed.length - 1, ...rows });
   }
   return reached;
 }
@@ -415,8 +504,9 @@ export async function replayFromR2(
   until: number,
 ): Promise<number> {
   let seq = after;
-  while (seq < until) {
-    const entries = await readRegionWal(r2, parentId, seq, Math.min(until, seq + WAL_PAGE));
+  for (const segment of await walSegments(r2, parentId, after, until)) {
+    if (segment.last <= seq) continue;
+    const entries = (await readWalSegment(r2, segment)).filter((e) => e.seq > seq && e.seq <= until);
     seq = await rpc(childId, "applyReplay", entries);
   }
   return seq;
@@ -460,7 +550,7 @@ export async function gcRegionR2Objects(
 ): Promise<R2GcResult> {
   const pages = await listKeys(r2, `sst-pages/${regionId}/`);
   const manifests = await listKeys(r2, `sst/${regionId}/`);
-  const wal = await listKeys(r2, `wal/${regionId}/`, 1);
+  const wal = (await listKeys(r2, `wal/${regionId}/`, 1)).map(walSegmentOf);
   const { ssts, minKeepWalSeq, seq } = await retention();
   const kept = new Set(ssts.map((s) => s.snapshotId));
   // 目録は同じ seq の書き出しどうしで 1 つのキーを使う。今の seq の分は、これから始まる書き出しの目録かもしれない。
@@ -469,7 +559,8 @@ export async function gcRegionR2Objects(
   const dead = [
     ...manifests.filter((key) => Number(part(key, 2)) < seq && !keptSeqs.has(Number(part(key, 2)))),
     ...pages.filter((key) => !kept.has(part(key, 3))),
-    ...wal.filter((key) => Number(part(key, 2)) < minKeepWalSeq),
+    // 残す seq が 1 つでも載っていれば、丸ごと残す。
+    ...wal.filter((s) => s.last < minKeepWalSeq).map((s) => s.key),
   ];
   if (dead.length && (await inUse())) dead.length = 0;
   await inChunks(dead, (key) => deliver(() => r2.delete(key)));

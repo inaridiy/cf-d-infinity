@@ -18,7 +18,7 @@ export const ROWID_BLOCK_SIZE = 1024;
  * カタログを借りる期間の既定値 (ms)。長いほど MetaDO への問い合わせが減り、短いほどオンライン DDL が早く進む。
  * DDL の 1 段は、他の Worker が持つ 1 つ前の版の借用が切れるまで、最長でこの時間を待つ。
  */
-export const DEFAULT_CATALOG_LEASE_MS = 10_000;
+export const DEFAULT_CATALOG_LEASE_MS = 2_000;
 
 /** MetaDO の値 1 つの写し。 */
 class Copy<T> {

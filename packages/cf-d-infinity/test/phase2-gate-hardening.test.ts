@@ -494,13 +494,16 @@ describe("オンライン DDL は、大きな表でも MetaDO への記録を抑
       await c.run((async () => {
         await seedLarge(c);
         for (const sql of [CREATE.global, "DROP INDEX ia", CREATE.local, "DROP INDEX ia"]) {
-          const count = { scan: 0, recordOnlineDdl: 0 } as Record<string, number>;
+          const count = { scan: 0, sweepIndexBatch: 0, recordOnlineDdl: 0 } as Record<string, number>;
           await new SqlEngine(wrapped(c, (method, _args, send) => {
             count[method] = (count[method] ?? 0) + 1;
             return send();
           })).run(sql);
-          expect(count.scan, sql).toBeGreaterThanOrEqual(ROWS / 256);
-          expect(count.recordOnlineDdl! * 6, sql).toBeLessThanOrEqual(count.scan!);
+          // 作成は表を 256 行ずつ読む。削除は Region の中で 1,024 キーずつ見て、キーも値も運ばない。
+          const pages = sql.startsWith("DROP") ? count.sweepIndexBatch! : count.scan!;
+          expect(pages, sql).toBeGreaterThanOrEqual(ROWS / (sql.startsWith("DROP") ? 1024 : 256));
+          expect(count.scan! + count.sweepIndexBatch!, sql).toBe(pages);
+          expect(count.recordOnlineDdl! * 6, sql).toBeLessThanOrEqual(pages);
           expect(strayEntries(c), sql).toBe(0);
         }
       })());
@@ -546,7 +549,7 @@ describe("オンライン DDL は、大きな表でも MetaDO への記録を抑
             if (rng.bool(0.3)) c.restartMeta();
             expect(ticks).toBeLessThan(500);
           }
-          expect(pages, name).toBeGreaterThanOrEqual(ROWS / 256);
+          expect(pages, name).toBeGreaterThanOrEqual(ROWS / (op.kind === "drop_index" ? 1024 : 256));
           expect(ticks, name).toBeGreaterThan(pages / 2);
           expect(pinned, name).toBe(op.kind === "create_index");
           expect(c.meta.activeOnlineDdl(), name).toBeNull();

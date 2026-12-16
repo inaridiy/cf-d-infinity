@@ -9,7 +9,7 @@
 //   `sqllogictest` (`runSlt`) をそのまま厳密差分検証できる。
 
 import type { CatalogSnapshot, TxnBehavior, TxnClient, TxnHandle } from "../contracts/phase1";
-import { ConflictError, SqlError, StaleSchemaError, UnsupportedError } from "../errors";
+import { ConflictError, SqlError, StaleSchemaError } from "../errors";
 import { compareHlc, type HlcBytes } from "../hlc";
 import { asciiFold, sqlText, type SqlValue } from "../value";
 import { bindAstStatementWithMeta } from "../sql/binder";
@@ -30,6 +30,8 @@ export interface SqlQueryResult {
   readonly columns: string[];
   readonly rows: SqlValue[][];
   readonly changes?: number;
+  /** INSERT が最後に入れた行の rowid。INSERT 以外の文では未指定、入れた行がないか rowid のない表なら null。 */
+  readonly lastInsertRowid?: bigint | null;
 }
 
 export interface SqlEngineOptions {
@@ -221,7 +223,8 @@ export class SqlEngine {
       return { ...bindAstStatementWithMeta(ast, catalog), catalog };
     } catch (e) {
       const fresh = await this.client.getCatalog({ fresh: true });
-      if (fresh.schemaEpoch === catalog.schemaEpoch) throw e;
+      // 取引の中で DDL を実行していれば、手元の版は公開中の版より 1 つ先にある。
+      if (fresh.schemaEpoch <= catalog.schemaEpoch) throw e;
       onNewer?.(fresh.schemaEpoch, catalog.schemaEpoch);
       return { ...bindAstStatementWithMeta(ast, fresh), catalog: fresh };
     }
@@ -343,10 +346,9 @@ export class SqlEngine {
       }
 
       case "ddl": {
-        if (this.activeTxn) {
-          throw new UnsupportedError("DDL inside an explicit transaction");
-        }
-        await this.client.executeDdl(stmt.mutation);
+        // 取引の中の DDL は、その取引の手元の版だけを変え、COMMIT で一度に公開する (Q9)。
+        if (this.activeTxn) await this.activeTxn.stageDdl(stmt.mutation);
+        else await this.client.executeDdl(stmt.mutation);
         return { columns: [], rows: [] };
       }
 
@@ -413,7 +415,12 @@ export class SqlEngine {
               : stmt.kind === "update"
                 ? await executeUpdate(stmt, txn, params, optOpts, optOpts.nowMs)
                 : await executeDelete(stmt, txn, params, optOpts, optOpts.nowMs);
-          return { columns: res.columns, rows: res.rows, changes: res.changes };
+          return {
+            columns: res.columns,
+            rows: res.rows,
+            changes: res.changes,
+            ...(res.lastInsertRowid !== undefined ? { lastInsertRowid: res.lastInsertRowid } : {}),
+          };
         };
 
         if (this.activeTxn) {

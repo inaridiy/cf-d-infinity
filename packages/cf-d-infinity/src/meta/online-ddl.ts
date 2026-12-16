@@ -34,16 +34,16 @@ import {
   type KvEntry,
   type RegionDescriptor,
 } from "../contracts/phase1";
-import { ConflictError, NotOwnerError, ResourceLimitError, RetryableSplitError, StaleSchemaError } from "../errors";
+import { ConflictError, ConstraintError, ResourceLimitError, StaleSchemaError } from "../errors";
 import { hlcZero, nextHlcAfter, type HlcBytes } from "../hlc";
-import type { RegionRpc } from "../region/region-kernel";
+import { DEFAULT_SCAN_BYTES, type RegionRpc } from "../region/region-kernel";
 import { sleep, type Runtime } from "../runtime";
 import { encodeBatch } from "../storage/mvcc-store";
 import { assertReroutable, clip, drainPool, maxTs, MAX_REGION_CONCURRENCY, pushToResolve, rerouteDelayMs } from "../txn/fan-out";
 import type { TxRpc } from "../txn/txdo";
 import type { WorkerCache } from "../txn/worker-cache";
-import { header, indexEntry, indexSpan, tableSpans, wholeSpace } from "./ddl-kv";
-import { ddlRequest, needsScan, type MetaRpc, type OnlineDdlJob, type TableSweep } from "./meta-kernel";
+import { header, indexEntry, indexSpan, tableSpans, uniqueViolation, wholeSpace } from "./ddl-kv";
+import { ddlRequest, needsScan, type DdlFailure, type MetaRpc, type OnlineDdlJob, type TableSweep } from "./meta-kernel";
 
 export interface DdlFaults {
   /** Q4: 直前の epoch の保持者を締め切らずに、次の版を開いて公開する。 */
@@ -56,26 +56,23 @@ export interface OnlineDdlServices {
   readonly tx: TxRpc;
   readonly faults?: DdlFaults;
 }
-export type OnlineDdlMutation =
-  | (Extract<CatalogDdlMutation, { kind: "create_index" }> & { readonly kind_: "local" | "global" })
-  | Extract<CatalogDdlMutation, { kind: "drop_index" }>;
+export type OnlineDdlMutation = Extract<CatalogDdlMutation, { kind: "create_index" | "drop_index" }>;
 
-/**
- * F1 の段階で進めてよい変更か。名前を変える DDL は、旧版の書込を新しい版から見えなくするので対象にしない。
- * 一意索引の作成は、既存の行どうしの重複を backfill が見つける手順のモデルがまだないので対象にしない (Q4)。
- */
+/** F1 の段階で進めてよい変更か。名前を変える DDL は、旧版の書込を新しい版から見えなくするので対象にしない。 */
 export function isOnlineDdl(op: CatalogDdlMutation): op is OnlineDdlMutation {
-  return op.kind === "drop_index" || (op.kind === "create_index" && op.kind_ !== "unique");
+  return op.kind === "drop_index" || op.kind === "create_index";
 }
 
-/** backfill と掃除の 1 ページの行数。書込の 1 トランザクションの長さもこれで抑える。 */
+/** backfill と表の掃除の 1 ページの行数。書込の 1 トランザクションの長さもこれで抑える。 */
 const SCAN_ROWS = 256;
+/** 索引の掃除が 1 回に見る行数。ほとんどは消さずに通り過ぎる表の行で、値も読まないので、多めに見てよい。 */
+const INDEX_SWEEP_ROWS = 1024;
 /** 走査の位置を MetaDO に記録する間隔 (ページ数)。協調側が消えると、最後の記録の後のページをやり直す。 */
 const CHECKPOINT_PAGES = 16;
 /** 他の者が先へ進めた版を読み直して続ける回数の上限。 */
 const MAX_STALE = 64;
 /** 1 回の RPC と WAL の 1 バッチに載せるバイト数の目安。 */
-const BATCH_BYTES = 1 << 20;
+const BATCH_BYTES = DEFAULT_SCAN_BYTES;
 /** 借用が切れるのを待つ間に、早く返されていないかを確かめる間隔。 */
 const LEASE_POLL_MS = 100;
 const MAX_WAIT_STEP_MS = 32;
@@ -102,7 +99,12 @@ export class OnlineDdlCoordinator {
       const job = await this.drive(started.job.jobId);
       // 途中で諦めた文の送り直しは、残っていたジョブの結果を自分の結果とする。他の DDL なら、終わったので始め直す。
       if (job.jobId !== jobId && job.request !== ddlRequest(op)) continue;
-      if (job.failure !== undefined) throw new ResourceLimitError(job.failure);
+      const { failure } = job;
+      if (failure) {
+        // この Worker の次の文が、外し終えた索引の途中の版を使い続けないよう、先に取り直す。
+        await this.cache.catalog.reload();
+        throw failure.code === "constraint" ? new ConstraintError(failure.message) : new ResourceLimitError(failure.message);
+      }
       break;
     }
     return this.cache.catalog.reload();
@@ -166,10 +168,15 @@ export class OnlineDdlCoordinator {
     }
     if (job.direction === "remove") return this.sweep(job, maxPages);
     try {
-      return await this.backfill(job, maxPages);
+      return await (job.index.kind === "unique" ? this.backfillUnique(job, maxPages) : this.backfill(job, maxPages));
     } catch (e) {
-      if (!(e instanceof ResourceLimitError)) throw e;
-      await this.services.meta.cancelOnlineDdl(job.jobId, job.epoch, e.message.replace(/^resource limit exceeded: /, ""));
+      // 大きすぎるエントリと値の重複は、何度やり直しても書けない。索引を作るのをやめ、途中まで書いたエントリを消す。
+      const failure: DdlFailure | undefined =
+        e instanceof ConstraintError ? { code: "constraint", message: e.message }
+        : e instanceof ResourceLimitError ? { code: "resource", message: e.message.replace(/^resource limit exceeded: /, "") }
+        : undefined;
+      if (!failure) throw e;
+      await this.services.meta.cancelOnlineDdl(job.jobId, job.epoch, failure);
       return 0;
     }
   }
@@ -213,8 +220,7 @@ export class OnlineDdlCoordinator {
     const { rpc, meta } = this.services;
     const { jobId: backfillId, index, epoch } = job;
     const rows = encodeDataTableSpan(index.tableId);
-    const table = (await meta.getCatalog()).tablesById.get(index.tableId);
-    if (!table) throw new StaleSchemaError(epoch, epoch + 1);
+    const table = await this.tableOf(job);
     let { snapshotTs } = job;
     if (!snapshotTs) {
       const clocks: HlcBytes[] = [];
@@ -225,54 +231,110 @@ export class OnlineDdlCoordinator {
       if (!snapshotTs) return 0;
     }
     const ts = snapshotTs;
-    return this.scan(job, rows, ts, maxPages, async (routes, page) => {
-      // 表の行だけを読む。同じ区間には、その表の他のローカル索引のエントリも並んでいる。
-      const entries = page.filter(({ key }) => header(key)?.indexId === 0).map(({ value }) => indexEntry(table, index, value));
+    return this.scanRows(job, ts, maxPages, async (routes, page) => {
+      const entries = page.map(({ value }) => indexEntry(table, index, value));
       await this.toOwners(routes, entries, (r, entries) =>
         this.unblocked(() => rpc(r.regionId, "applyBackfillBatch", { ...epochs(r, epoch), backfillId, snapshotTs: ts, entries })),
       );
     });
   }
 
+  /**
+   * 一意索引の backfill。u/ のキーは列の値だけなので、複数の行が 1 つのキーを取り合う。時刻 S の版として書いて新しい版に
+   * 負ける backfill では、負けた相手が別の行のエントリや、別の行が残した墓標でも気付けない (Q4 の一意索引)。
+   *
+   * そこで S を固定せず、ページごとに今の行を読み、u/ の Region に「読んだ後にキーが変わっていなければ、今の時刻で書く」と
+   * 頼む。変わっていた行は新しい時刻で読み直す。読み直しは、その行の DML が確定した分だけ起きる。行が消えていれば済んだことに
+   * してよい。以後の INSERT は全て自分でエントリを書く。
+   */
+  private async backfillUnique(job: OnlineDdlJob, maxPages: number): Promise<number> {
+    const { rpc, runtime } = this.services;
+    const { index, epoch } = job;
+    const table = await this.tableOf(job);
+    const keyColumns = index.keyColumns.length;
+    return this.scanRows(job, undefined, maxPages, async (routes, page, pageTs) => {
+      let groups = [{ rows: page, readTs: pageTs }];
+      for (let wait = 0; groups.length; wait++) {
+        const stale: KvEntry[] = [];
+        // 行の Region の時計が遅れていても、読み直す時刻が、変わったキーの版より後になるようにする。
+        const clocks: HlcBytes[] = [pageTs];
+        for (const { rows, readTs } of groups) {
+          const entries = rows.map((row) => ({ ...indexEntry(table, index, row.value), row }));
+          await this.toOwners(routes, entries, async (r, batch) => {
+            const req = { ...epochs(r, epoch), readTs, keyColumns, entries: batch.map(({ key, value }) => ({ key, value })) };
+            const { value } = await this.unblocked(() => rpc(r.regionId, "applyUniqueBackfillBatch", req));
+            if (value.duplicate !== null) throw uniqueViolation(table, index);
+            for (const i of value.stale) stale.push(batch[i]!.row);
+            clocks.push(value.clock);
+          });
+        }
+        if (stale.length && wait) await sleep(runtime, Math.min(2 ** Math.min(wait, 5), MAX_WAIT_STEP_MS));
+        groups = [];
+        await this.toOwners(routes, stale, async (r, rows) => {
+          const keys = rows.map((row) => row.key);
+          const res = await this.unblocked(() => rpc(r.regionId, "batchGet", { ...epochs(r, epoch), keys, minReadTs: maxTs(clocks) }));
+          if (res.status !== "ok") throw Error("a read without an uncertainty window cannot be bumped");
+          const left = keys.flatMap((key, i) => (res.value[i] ? [{ key, value: res.value[i]! }] : []));
+          if (left.length) groups.push({ rows: left, readTs: res.readTs! });
+        });
+      }
+    });
+  }
+  private async tableOf({ index, epoch }: OnlineDdlJob) {
+    const table = (await this.services.meta.getCatalog()).tablesById.get(index.tableId);
+    if (!table) throw new StaleSchemaError(epoch, epoch + 1);
+    return table;
+  }
+
   // absent の公開時点で、エントリを書く版 (write_only) の保持者はいない。増えることはないので 1 回の走査で消し切れる。
-  // 1 つ前の delete_only が後から残す墓標は、通常の GC が回収する。
+  // 1 つ前の delete_only が後から残す墓標は、通常の GC が回収する。走査も選別も Region の中で行い、同じ区間に並ぶ表の行は
+  // 値もキーも運ばない。
   private async sweep(job: OnlineDdlJob, maxPages: number): Promise<number> {
-    const { rpc } = this.services;
     const { index, epoch } = job;
     const sweepTs = job.snapshotTs!;
-    return this.scan(job, indexSpan(index), undefined, maxPages, async (routes, page) => {
-      const dead = page.filter(({ key }) => header(key)?.indexId === index.indexId);
-      await this.toOwners(routes, dead, (r, entries) => {
-        const req = { ...epochs(r, epoch), sweepTs, keys: entries.map((e) => e.key) };
-        return this.unblocked(() => rpc(r.regionId, "sweepIndexBatch", req));
-      });
+    return this.walk(job, indexSpan(index), maxPages, async (r, span) => {
+      const req = { ...epochs(r, epoch), indexId: index.indexId, sweepTs, span, maxRows: INDEX_SWEEP_ROWS, maxBytes: BATCH_BYTES };
+      return (await this.unblocked(() => this.services.rpc(r.regionId, "sweepIndexBatch", req))).value;
     });
   }
 
-  /** span を記録済みの位置から 1 ページずつ読み、work に渡す。 */
-  private async scan(
-    { jobId, epoch, cursor }: OnlineDdlJob,
-    { startKey, endKey }: KeySpan,
+  /**
+   * 索引の表を記録済みの位置から 1 ページずつ読み、表の行だけを work に渡す。readTs を省けば、ページごとに Region が時刻を決め、
+   * その時刻を渡す。どちらの場合も、読む時刻より前の未決定の書込は決着させてから読む。
+   */
+  private scanRows(
+    job: OnlineDdlJob,
     readTs: HlcBytes | undefined,
     maxPages: number,
-    work: (routes: RegionDescriptor[], page: KvEntry[]) => Promise<void>,
+    work: (routes: RegionDescriptor[], rows: KvEntry[], readTs: HlcBytes) => Promise<void>,
   ): Promise<number> {
-    const { rpc, meta } = this.services;
+    return this.walk(job, encodeDataTableSpan(job.index.tableId), maxPages, async (r, span, routes) => {
+      const req = { ...epochs(r, job.epoch), span, limit: SCAN_ROWS, ...(readTs ? { readTs } : {}) };
+      const res = await this.unblocked(() => this.services.rpc(r.regionId, "scan", req));
+      if (res.status !== "ok") throw Error("a scan without an uncertainty window cannot be bumped");
+      // 同じ区間には、その表のローカル索引のエントリも並んでいる。
+      await work(routes, res.value.filter(({ key }) => header(key)?.indexId === 0), readTs ?? res.readTs!);
+      return res.more ? nextKeyAfter(res.value.at(-1)!.key) : null;
+    });
+  }
+  /** span を記録済みの位置から 1 束ずつ進める。step は続きの位置を返し、渡された区間を終えたら null を返す。 */
+  private async walk(
+    { jobId, epoch, cursor }: OnlineDdlJob,
+    { startKey, endKey }: KeySpan,
+    maxPages: number,
+    step: (r: RegionDescriptor, span: KeySpan, routes: RegionDescriptor[]) => Promise<Uint8Array | null>,
+  ): Promise<number> {
     let at = cursor ?? startKey;
     const nextPage = async () => {
       at = await this.routed(async (routes) => {
         const r = ownerOf(routes, at);
         const [span] = clip([{ startKey: at, endKey }], r.span);
-        if (!span) return endKey;
-        const req = { ...epochs(r, epoch), span, limit: SCAN_ROWS, ...(readTs ? { readTs } : {}) };
-        const res = await this.unblocked(() => rpc(r.regionId, "scan", req));
-        if (res.status !== "ok") throw Error("a scan without an uncertainty window cannot be bumped");
-        await work(routes, res.value);
-        return res.value.length < SCAN_ROWS ? span.endKey : nextKeyAfter(res.value.at(-1)!.key);
+        return span ? ((await step(r, span, routes)) ?? span.endKey) : endKey;
       });
       return compareBytes(at, endKey) >= 0;
     };
-    return inPages(maxPages, nextPage, async (scanned) => !!(await meta.recordOnlineDdl(jobId, epoch, { cursor: at, scanned })));
+    const record = (scanned: boolean) => this.services.meta.recordOnlineDdl(jobId, epoch, { cursor: at, scanned });
+    return inPages(maxPages, nextPage, async (scanned) => !!(await record(scanned)));
   }
 
   /**
@@ -314,17 +376,17 @@ export class OnlineDdlCoordinator {
       return true;
     });
   }
-  private async toOwners(
+  private async toOwners<E extends KvEntry>(
     routes: RegionDescriptor[],
-    entries: readonly KvEntry[],
-    send: (r: RegionDescriptor, entries: KvEntry[]) => Promise<unknown>,
+    entries: readonly E[],
+    send: (r: RegionDescriptor, entries: E[]) => Promise<unknown>,
   ) {
-    const jobs: { r: RegionDescriptor; entries: KvEntry[]; bytes: number }[] = [];
+    const jobs: { r: RegionDescriptor; entries: E[]; bytes: number }[] = [];
     for (const entry of entries) {
       const r = ownerOf(routes, entry.key);
       const bytes = entry.key.length + entry.value.length;
       // 1 件だけで上限を超えるエントリは、何度送っても書けない。
-      if (bytes > BATCH_BYTES) encodeBatch([{ kind: "put", ...entry }]);
+      if (bytes > BATCH_BYTES) encodeBatch([{ kind: "put", key: entry.key, value: entry.value }]);
       const open = jobs.findLast((j) => j.r === r);
       if (open && open.bytes + bytes <= BATCH_BYTES) {
         open.entries.push(entry);

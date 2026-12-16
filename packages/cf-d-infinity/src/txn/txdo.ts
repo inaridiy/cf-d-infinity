@@ -83,29 +83,41 @@ export class TxDO {
       .map((row) => row.region_id as string);
   }
 
+  /**
+   * 取引と参加者を登録し、期限を予約する。同じ登録の再送は無害。DDL の取引は、同じ登録を新しい期限で送り直せば延ばせる。対話的な
+   * 移行は MetaDO の予約を持ったまま長く続き、持ち主が消えたことは、延ばされなくなったことでしか分からない (Q9)。
+   */
   register(txId: string, readTs: HlcBytes, participants: readonly string[], expiresAtMs: number, ddl = false) {
-    this.db.transactionSync(() => {
+    const extended = this.db.transactionSync(() => {
       if (!participants.length) throw Error("missing participants");
       const old = this.record(txId);
       if (old) {
         if (
           old.state !== "open" ||
           compareHlc(readTs, old.read_ts as HlcBytes) !== 0 ||
-          old.expires_at_ms !== expiresAtMs ||
+          (!ddl && old.expires_at_ms !== expiresAtMs) ||
           old.ddl_pending !== (ddl ? 1 : null) ||
           JSON.stringify(this.participants(txId)) !== JSON.stringify([...participants].sort())
         ) {
           throw new ConflictError("different registration");
         }
-        return;
+        // 追い越された古い延長の再送で、期限を戻さない。
+        if ((old.expires_at_ms as number) >= expiresAtMs) return false;
+        this.db.exec("UPDATE tx_records SET expires_at_ms=? WHERE tx_id=?", expiresAtMs, txId);
+        return true;
       }
       this.db.exec("INSERT INTO tx_records VALUES(?,?,?,'open',NULL,?)", txId, readTs, expiresAtMs, ddl ? 1 : null);
       for (const id of participants)
         this.db.exec("INSERT INTO participants(tx_id,region_id) VALUES(?,?)", txId, id);
+      return false;
     });
+    const { runtime } = this.alarm;
+    if (extended && this.timers.has(txId)) {
+      runtime.cancel(this.timers.get(txId));
+      this.timers.delete(txId);
+    }
     // 登録と参加者の永続化が成功してから一度だけ予約する。失われても照会と再起動で同じ決定に至る。
     if (this.timers.has(txId)) return;
-    const { runtime } = this.alarm;
     const timer = runtime.after(Math.max(0, expiresAtMs - runtime.now()), () => {
       this.timers.delete(txId);
       const decision = this.inquireOrAbortExpired(txId, runtime.now());

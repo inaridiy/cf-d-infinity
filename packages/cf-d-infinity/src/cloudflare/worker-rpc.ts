@@ -134,8 +134,10 @@ export const REGION_METHODS = [
   "openSchemaEpoch",
   "pinBackfill",
   "applyBackfillBatch",
+  "applyUniqueBackfillBatch",
   "sweepIndexBatch",
   "sweepTableBatch",
+  "stageUnpublishedBatch",
   "readUnflushedWal",
   "markWalFlushed",
   "status",
@@ -168,8 +170,10 @@ export const REGION_WRITE_METHODS: ReadonlySet<string> = new Set<RegionMethod>([
   "prepare2pc",
   "finalize2pc",
   "applyBackfillBatch",
+  "applyUniqueBackfillBatch",
   "sweepIndexBatch",
   "sweepTableBatch",
+  "stageUnpublishedBatch",
   "installSnapshotPage",
   "applyReplay",
   "inheritClockFloor",
@@ -191,6 +195,9 @@ export const META_METHODS = [
   "cancelOnlineDdl",
   "planDdl",
   "reserveDdl",
+  "holdDdl",
+  "stageDdl",
+  "sealDdl",
   "finishDdl",
   "nextTableSweep",
   "recordTableSweep",
@@ -340,8 +347,8 @@ export interface DinfEnv {
 }
 
 /**
- * 本番の Worker がカタログを借りる期間 (ms)。SimCluster の既定 (DEFAULT_CATALOG_LEASE_MS) より短くして、オンライン DDL の
- * 1 段が古い版の借用の切れを待つ時間を縮める。代わりに、Worker ごとに 3 秒に 1 回 MetaDO へ問い合わせる。
+ * 本番の Worker がカタログを借りる期間 (ms)。WorkerCache の既定 (DEFAULT_CATALOG_LEASE_MS) とは別に決める。短いほどオンライン
+ * DDL の 1 段が古い版の借用の切れを待つ時間が縮み、長いほど MetaDO への問い合わせが減る。Worker ごとに 3 秒に 1 回になる。
  */
 export const PRODUCTION_CATALOG_LEASE_MS = 3_000;
 

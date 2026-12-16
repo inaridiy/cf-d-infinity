@@ -19,6 +19,8 @@ export interface StorageFaults {
   windowLatestOnly?: boolean;
   /** Q4: backfill が S より新しい墓標を上書きする。 */
   backfillClobbersDelete?: boolean;
+  /** Q4: 一意索引の backfill が、読んだ後の版には負け、それより前の版は持ち主を確かめずに上書きする。 */
+  uniqueBackfillMissesDup?: boolean;
 }
 export interface StorageOptions {
   genMaxBatches?: number;
@@ -56,7 +58,7 @@ export interface BackfillPin {
 }
 /**
  * R2 にある .sst のうち、この Region が中身を保証しているもの。seq までの確定は全て写っている。
- * index はページごとの行数とキーの範囲 (r2/wal-sst.ts の SstPageInfo)。ここでは中身を解釈せずに運ぶ。
+ * index はページごとの種類とキーの範囲 (r2/wal-sst.ts の SstPageInfo)。ここでは中身を解釈せずに運ぶ。
  */
 export interface SstRef {
   readonly snapshotId: string;
@@ -106,6 +108,10 @@ const ROW_OVERHEAD = 24;
 /** 書き出しで 1 度に大きさを調べる行数。 */
 const EXPORT_ROWS = 256;
 const NO_KEY = new Uint8Array(0);
+/** カーソルが SQLite から 1 度に読む行数の最初の値と上限、値の合計の目安。 */
+const CURSOR_FIRST_ROWS = 8;
+const CURSOR_MAX_ROWS = 128;
+const CURSOR_PAGE_BYTES = 1 << 20;
 
 export function inSpan(span: KeySpan, key: Uint8Array) {
   return compareBytes(key, span.startKey) >= 0 && compareBytes(key, span.endKey) < 0;
@@ -299,6 +305,41 @@ export class MvccStore implements SyncMvccReadable {
     if (ops.length) this.installInTransaction(snapshotTs, ops.map((op) => ({ kind: "put", ...op })));
   }
   /**
+   * 一意索引の backfill の entries を 1 件ずつ見分ける (Q4 の一意索引の条件 1)。entries は、時刻 readTs に表の行から作ったもの。
+   * u/ のキーは列の値だけなので、複数の行が 1 つのキーを取り合う。値の先頭 keyColumns 個の後ろが、持ち主の主キーになる。
+   *
+   * - 自分のエントリが既にあれば、その行は済んでいる。
+   * - readTs より後にキーが変わっていれば、行も変わったかもしれないので、行から読み直させる (stale)。墓標が回収済みで
+   *   変わったかどうか分からない場合と、同じ束の別の行が先にキーを取った場合も同じ。
+   * - 変わっておらず、別の行のエントリが生きていれば、readTs の時点で 2 行が重複している (duplicate)。
+   */
+  planUniqueBackfill(readTs: HlcBytes, entries: readonly KvEntry[], keyColumns: number) {
+    const ownerOf = (value: Uint8Array) => encodeRow(decodeRow(value).slice(keyColumns));
+    const forgotten = compareHlc(readTs, this.lowWater) < 0;
+    const missesDup = this.faults.uniqueBackfillMissesDup;
+    const claimed = new Set<string>();
+    const puts: WriteOp[] = [];
+    const stale: number[] = [];
+    for (const [i, { key, value }] of entries.entries()) {
+      const prev = this.db.exec("SELECT commit_ts,deleted,value FROM latest WHERE key=?", key)[0];
+      const live = prev && !prev.deleted ? (prev.value as Uint8Array) : undefined;
+      if (live && bytesEqual(live, value)) continue;
+      const changed = !!prev && compareHlc(prev.commit_ts as HlcBytes, readTs) > 0;
+      if (missesDup && changed) continue;
+      const id = bytesToHex(key);
+      if (!missesDup) {
+        if (changed || forgotten || claimed.has(id)) {
+          stale.push(i);
+          continue;
+        }
+        if (live && !bytesEqual(ownerOf(live), ownerOf(value))) return { puts: [], stale: [], duplicate: i };
+      }
+      claimed.add(id);
+      puts.push({ kind: "put", key, value });
+    }
+    return { puts, stale, duplicate: null };
+  }
+  /**
    * 外した索引のエントリを、時刻 ts の墓標で消す。ts は、エントリを書く版の DML が全て決着した後の固定の時刻。
    * ローカル索引は表の行と同じ区間に並ぶので、そのつど新しい時刻で消すと、表を全て読んだ取引がその度に競合する。
    */
@@ -310,10 +351,15 @@ export class MvccStore implements SyncMvccReadable {
     if (live.length) this.installInTransaction(ts, live.map((key) => ({ kind: "delete", key })));
   }
   /**
-   * span の先頭から 1 束だけを eraseInTransaction で消し、続きの位置を返す。最後まで済めば null。
-   * 束は maxRows 行まで、かつ墓標にするキーと undo へ移す値を合わせて maxBytes まで。値は読まず、大きさだけを見る。
+   * span の先頭から、掃除の 1 束で消すキーと、続きの位置 (最後まで済めば null) を決める。dead を渡せば、それが認めるキーだけを
+   * 消す。見るのは maxRows 行まで、消すのは墓標にするキーと undo へ移す値を合わせて maxBytes まで。値は読まず、大きさだけを見る。
    */
-  sweepInTransaction(ts: HlcBytes, span: KeySpan, maxRows: number, maxBytes: number): Uint8Array | null {
+  planSweep(
+    span: KeySpan,
+    maxRows: number,
+    maxBytes: number,
+    dead: (key: Uint8Array) => boolean = () => true,
+  ): { keys: Uint8Array[]; next: Uint8Array | null } {
     const rows = this.db.exec(
       `SELECT key,deleted,length(key)+ifnull(length(value),0) AS size FROM latest
        WHERE key>=? AND key<? ORDER BY key LIMIT ?`,
@@ -325,7 +371,7 @@ export class MvccStore implements SyncMvccReadable {
     let bytes = 0;
     let next = rows.length < maxRows ? null : nextKeyAfter(rows.at(-1)!.key as Uint8Array);
     for (const row of rows) {
-      if (row.deleted) continue;
+      if (row.deleted || !dead(row.key as Uint8Array)) continue;
       bytes += row.size as number;
       if (keys.length && bytes > maxBytes) {
         next = row.key as Uint8Array;
@@ -333,8 +379,7 @@ export class MvccStore implements SyncMvccReadable {
       }
       keys.push(row.key as Uint8Array);
     }
-    this.eraseInTransaction(ts, keys);
-    return next;
+    return { keys, next };
   }
 
   private putLatest(r: LatestRow) {
@@ -386,16 +431,21 @@ export class MvccStore implements SyncMvccReadable {
     let page: SqlRow[] = [];
     let i = 0,
       closed = false;
+    // 数件で読み終える走査が多く、値の大きい行もある。小さなページから始め、前のページの大きさを見て伸び縮みさせる。
+    let limit = CURSOR_FIRST_ROWS;
     return {
       next: () => {
         while (!closed) {
           if (i === page.length) {
             page = this.db.exec(
-              `SELECT * FROM latest WHERE key>=? AND key<? ORDER BY key ${reverse ? "DESC" : "ASC"} LIMIT 128`,
+              `SELECT * FROM latest WHERE key>=? AND key<? ORDER BY key ${reverse ? "DESC" : "ASC"} LIMIT ?`,
               startKey,
               endKey,
+              limit,
             );
             if (!page.length) break;
+            const bytes = page.reduce((n, r) => n + ((r.value as Uint8Array | null)?.length ?? 0), 0);
+            limit = bytes > CURSOR_PAGE_BYTES ? Math.max(1, limit >> 2) : Math.min(CURSOR_MAX_ROWS, limit * 4);
             const last = page.at(-1)!.key as Uint8Array;
             if (reverse) endKey = last;
             else startKey = nextKeyAfter(last);
@@ -453,17 +503,28 @@ export class MvccStore implements SyncMvccReadable {
     return found;
   }
 
-  readUnflushedWal(afterSeq: number, limit: number): WalEntry[] {
+  /** after より後の未フラッシュの WAL を、limit 件かつ maxBytes まで返す。1 件で maxBytes を超えるバッチも、先頭なら返す。 */
+  readUnflushedWal(afterSeq: number, limit: number, maxBytes = Infinity): WalEntry[] {
     const entries: WalEntry[] = [];
     let high = this.meta("high_c") as HlcBytes | undefined;
     const end = this.active,
       after = Math.max(afterSeq, this.flushedSeq);
-    for (let g = this.oldest; g <= end && entries.length < limit; g++) {
-      const rows = this.db.exec(
-        `SELECT * FROM wal_${g} WHERE seq>? ORDER BY seq LIMIT ?`,
-        after,
-        limit - entries.length,
-      );
+    let bytes = 0;
+    let full = false;
+    for (let g = this.oldest; g <= end && entries.length < limit && !full; g++) {
+      let count = limit - entries.length;
+      if (maxBytes !== Infinity) {
+        // 大きなバッチを読む前に、載る件数を大きさだけで決める。
+        const sizes = this.db.exec(`SELECT length(batch) AS size FROM wal_${g} WHERE seq>? ORDER BY seq LIMIT ?`, after, count);
+        count = 0;
+        for (const { size } of sizes) {
+          if ((full = bytes > 0 && bytes + (size as number) > maxBytes)) break;
+          bytes += size as number;
+          count++;
+        }
+        if (!count) continue;
+      }
+      const rows = this.db.exec(`SELECT * FROM wal_${g} WHERE seq>? ORDER BY seq LIMIT ?`, after, count);
       for (const row of rows) {
         const commitTs = row.commit_ts as HlcBytes;
         if (this.faults.flushByC && high && compareHlc(commitTs, high) <= 0) continue;

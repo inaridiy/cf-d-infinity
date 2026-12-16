@@ -5,7 +5,7 @@ import { ConflictError, SnapshotTooOldError } from "../src/errors";
 import { compareHlc, hlcToBigInt, hlcZero } from "../src/hlc";
 import { decodeWalObject } from "../src/r2/wal-sst";
 import { sleep } from "../src/runtime";
-import { decodeBatch } from "../src/storage/mvcc-store";
+import { decodeBatch, type WalEntry } from "../src/storage/mvcc-store";
 import { sqlInt } from "../src/value";
 import { simDataKey } from "./sim/region-cuts";
 import { SimCluster, type Faults } from "./sim/sim-cluster";
@@ -332,7 +332,14 @@ async function scenario(seed: number, mode: Mode = {}) {
       const region = c.region(id);
       const prefix = `wal/${id}/`;
       const flushed = [...c.r2.objects].filter(([name]) => name.startsWith(prefix)).sort(([a], [b]) => (a < b ? -1 : 1));
-      const entries = flushed.map(([, bytes]) => decodeWalObject(bytes));
+      // 記録の前に落ちた後の書き直しで、オブジェクトどうしの範囲は重なり得る。重なった seq の中身は同じ。
+      const stored = new Map<number, WalEntry>();
+      for (const entry of flushed.flatMap(([, bytes]) => decodeWalObject(bytes))) {
+        const same = stored.get(entry.seq);
+        if (same) expect(entry).toEqual(same);
+        stored.set(entry.seq, entry);
+      }
+      const entries = [...stored.values()].sort((a, b) => a.seq - b.seq);
       if (region.lifecycle !== "retired") {
         const local = region.store.readUnflushedWal(0, 1000);
         entries.push(...local.filter((e) => e.seq > (entries.at(-1)?.seq ?? 0)));

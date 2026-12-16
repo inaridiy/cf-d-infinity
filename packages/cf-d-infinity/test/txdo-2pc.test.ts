@@ -241,7 +241,7 @@ it.each([1, 2, 4, 8] as const)(
     await a.commit();
     await client.executeDdl({ kind: "rename_table", oldName: "T", newName: "renamed" });
     const tableName = "renamed";
-    const snapshot = await client.executeDdl({
+    await client.executeDdl({
       kind: "add_column",
       tableName,
       column: { ...col, name: "v", defaultValue: sqlText("abc") },
@@ -255,7 +255,8 @@ it.each([1, 2, 4, 8] as const)(
       ifNotExists: false,
     } as const;
     await expect(client.executeDdl(index)).rejects.toThrow(ConstraintError);
-    expect((await client.getCatalog()).schemaEpoch).toBe(snapshot.schemaEpoch);
+    // 一意索引もオンラインで作る。重複が見つかれば作成を取り消し、版は進んでも索引は残らない。
+    expect((await client.getCatalog()).tablesById.get(1)!.indexes.map((i) => i.name)).not.toContain("bad");
     for (const kind_ of ["local", "global", "unique"] as const)
       await client.executeDdl({ ...index, kind_, name: kind_, columns: [ref] });
     const count = async () => (await collect((await client.begin()).scanKv(all))).length;

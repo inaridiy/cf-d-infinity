@@ -418,7 +418,7 @@ describe("書込を止めない CREATE INDEX と DROP INDEX", () => {
     }
   });
 
-  it("CREATE UNIQUE INDEX は非オンラインのまま、DROP INDEX はどの種類の索引でもオンラインで進む", async () => {
+  it("CREATE INDEX と DROP INDEX は、どの種類の索引でもオンラインで進み、他の DDL は残った窓を閉じる", async () => {
     const { c, watch } = cluster();
     try {
       await c.run((async () => {
@@ -426,16 +426,16 @@ describe("書込を止めない CREATE INDEX と DROP INDEX", () => {
         await seedRows(e, 8);
         const base = c.meta.epochWindow().schemaEpoch;
         await e.run("CREATE UNIQUE INDEX ua ON t (a)");
-        expect(c.meta.epochWindow()).toEqual({ schemaEpoch: base + 1, minSchemaEpoch: base + 1 });
-        await e.run("DROP INDEX ua");
         expect(c.meta.epochWindow()).toEqual({ schemaEpoch: base + 4, minSchemaEpoch: base + 3 });
+        await e.run("DROP INDEX ua");
+        expect(c.meta.epochWindow()).toEqual({ schemaEpoch: base + 7, minSchemaEpoch: base + 6 });
         await e.run(CREATE.global);
-        expect(c.meta.epochWindow()).toEqual({ schemaEpoch: base + 8, minSchemaEpoch: base + 7 });
+        expect(c.meta.epochWindow()).toEqual({ schemaEpoch: base + 11, minSchemaEpoch: base + 10 });
         // 非オンライン DDL は残った窓を閉じる。
         await e.run("ALTER TABLE t ADD COLUMN c INTEGER DEFAULT 7");
-        expect(c.meta.epochWindow()).toEqual({ schemaEpoch: base + 9, minSchemaEpoch: base + 9 });
+        expect(c.meta.epochWindow()).toEqual({ schemaEpoch: base + 12, minSchemaEpoch: base + 12 });
         for (const r of c.meta.routes())
-          expect(c.region(r.regionId).schemaWindow()).toEqual({ schemaEpoch: base + 9, minSchemaEpoch: base + 9, backfill: null });
+          expect(c.region(r.regionId).schemaWindow()).toEqual({ schemaEpoch: base + 12, minSchemaEpoch: base + 12, backfill: null });
       })());
       expect(watch.violations).toEqual([]);
       assertExact(c, ["ia"]);

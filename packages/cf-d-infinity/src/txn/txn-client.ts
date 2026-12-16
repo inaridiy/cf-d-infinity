@@ -32,8 +32,8 @@ import {
   uncertaintyLimit,
   type HlcBytes,
 } from "../hlc";
-import { uniqueIndexWrites, wholeSpace } from "../meta/ddl-kv";
-import type { MetaRpc } from "../meta/meta-kernel";
+import { header, stagedIndexWrites, tableSpans, wholeSpace } from "../meta/ddl-kv";
+import type { MetaRpc, StagedCatalog } from "../meta/meta-kernel";
 import { isOnlineDdl, OnlineDdlCoordinator, type DdlFaults } from "../meta/online-ddl";
 import {
   COMMIT_RETRY_BUDGET_MS,
@@ -44,7 +44,7 @@ import {
   type Snapshot,
 } from "../region/region-kernel";
 import { sleep, type Runtime } from "../runtime";
-import { inSpan as contains, lastWrites } from "../storage/mvcc-store";
+import { inSpan as contains } from "../storage/mvcc-store";
 import { sqlInt } from "../value";
 import { assertReroutable, clip, drainPool, maxTs, MAX_REGION_CONCURRENCY, pushToResolve, rerouteDelayMs } from "./fan-out";
 import type { TxRpc } from "./txdo";
@@ -55,6 +55,8 @@ export interface TxnFaults {
   skipUncertaintyRefresh?: boolean;
   /** Q2: 窓の上端に readTs の論理部をそのまま残す。 */
   windowIgnoresLogical?: boolean;
+  /** Q9: 取引の中の DDL の確定で、読んだ区間を検証しない。 */
+  lostConcurrentWrite?: boolean;
 }
 
 export interface TxnServices {
@@ -84,6 +86,8 @@ export const DEFAULT_BATCH_GET_CHUNK_SIZE = 256;
 const DEFAULT_INTENT_TTL_MS = 30_000;
 const DEFAULT_READ_WAIT_BUDGET_MS = 5_000;
 const MAX_READ_WAIT_STEP_MS = 32;
+/** 1 つの Region の書込がこれを超えたら、取引が作った表の行を、この大きさの束に分けて確定の前に書く。WAL の上限より十分小さい。 */
+const STAGE_BATCH_BYTES = 1 << 20;
 
 function normalize(spans: readonly KeySpan[]) {
   const result: KeySpan[] = [];
@@ -136,12 +140,12 @@ export class DistributedTxnClient implements TxnClient {
     const [catalog, routes] = await Promise.all([cache.catalog.get(), cache.routes.get()]);
     const known = [minReadTs, cache.observedTs].filter((ts) => ts !== undefined);
     const floor = known.length ? maxTs(known) : undefined;
-    return new DistributedTxnHandle(this.services, cache, catalog, routes, floor, readOnly);
+    return new DistributedTxnHandle(this.services, cache, this.onlineDdl, catalog, routes, floor, readOnly);
   }
 
   /**
-   * 一意でない索引の作成と索引の削除は、書込を止めずに F1 の段階で進める。それ以外は全 Region の予約と排他にし、
-   * 1 つの epoch で切り替える (Q7)。
+   * 索引の作成と削除は、書込を止めずに F1 の段階で進める。それ以外は全 Region の予約と排他にし、1 つの epoch で切り替える
+   * (Q7)。取引の中の DDL は TxnHandle.stageDdl が受ける。
    */
   async executeDdl(op: CatalogDdlMutation): Promise<CatalogSnapshot> {
     if (isOnlineDdl(op)) return this.onlineDdl.execute(op);
@@ -153,7 +157,6 @@ export class DistributedTxnClient implements TxnClient {
     try {
       const plan = await this.services.meta.planDdl(op, handle.catalog.schemaEpoch);
       if (!plan) return handle.catalog;
-      if (op.kind === "create_index") handle.stageWrites(await uniqueIndexWrites(handle, plan.catalog));
       await handle.commitDdl(plan.candidate);
       // 手元で作った版は借用にならないので、公開された版を借り直す。
       const catalog = await this.cache.catalog.reload();
@@ -181,6 +184,14 @@ type Reply = { ok: true } | { status: "ok" } | Blocked;
 type ReadOptions = { recordReadSpan?: boolean };
 type Participant = { regionId: string; req: Omit<CommitRequest, "txId"> };
 type Wanted = { key: Uint8Array; at: number[] };
+/** 取引の中の DDL のために TxDO と MetaDO に持つ予約 (Q9)。期限の他は、延長のたびに同じ登録を送り直すために覚える。 */
+interface SchemaHold {
+  readonly txId: string;
+  readonly readTs: HlcBytes;
+  readonly regionIds: readonly string[];
+  expiresAtMs: number;
+  renewing?: Promise<void>;
+}
 /** 読取 1 件の宛先。met は、この区間の不確実性窓を調べ終えたこと。 */
 interface Target {
   r: RegionDescriptor;
@@ -213,9 +224,21 @@ interface Part<T> extends Target {
  * - 引き上げる前に、呼出元に渡した全ての区間がその時刻でも同じ値になることを確かめる (Read-Refresh)。まだ渡して
  *   いない値は検証せずに読み直す。変わっていた値を既に渡していれば、取引を競合で終える。
  * - 窓を調べるのは、区間ごとに初めて触れた 1 回だけでよい。その後に現れる版は、開始前に OK を返した確定ではない。
+ *
+ * 取引の中の DDL (Q9)。
+ *
+ * - 最初の DDL で TxDO に全 Region を参加者として登録し、それから MetaDO の pending_ddl を取る。どちらも確定か中止が全 Region に
+ *   行き渡るまで放さない。動いている間は期限を延ばし、持ち主が消えれば TxDO が中止を配って放す。
+ * - DDL は手元の版 (staged) だけを変える。以後の文はそれで名前を引き、他の取引は公開中の版を使い続ける。Region には、
+ *   確定するまで、公開中の版の epoch を名乗る。
+ * - この取引が作った表の中身は、確定を始めるまで手元の書込バッファにしかない。読取は RPC を送らずに答え、検証もしない。
+ * - 確定は Q7 の非オンライン DDL と同じ 2PC で、読んだ区間を全て検証し、行の書込とカタログの公開を 1 つの決定で行う。1 つの
+ *   Region に書く量が WAL の 1 バッチを超える分は、作った表の行に限り、決定の前に分けて書く。まだ誰も tableId を知らない。
  */
 class DistributedTxnHandle implements TxnHandle {
   private readonly writes: WriteOp[] = [];
+  /** writes のうち、キーごとに最後のもの。 */
+  private lastWrite = new Map<string, WriteOp>();
   /** 呼出元に値を渡した区間。確定時に検証する。 */
   private reads: KeySpan[] = [];
   /** 同じく値を渡したが、確定時の検証を求められていない区間。 */
@@ -234,10 +257,18 @@ class DistributedTxnHandle implements TxnHandle {
   /** allocateRowid が最後に空きを確かめたキー。直後の主キーの検査に同じ RPC を送らないために覚える。 */
   private vacant?: string;
 
+  private hold?: SchemaHold;
+  private staged?: StagedCatalog;
+  /** 実行した DDL の、SAVEPOINT の位置と、その前の手元の版。 */
+  private readonly ddlLog: { readonly at: number; readonly before: StagedCatalog | undefined }[] = [];
+  /** この取引が作った表の全区間。確定まで、この取引の他には誰も読み書きしない。 */
+  private readonly created: KeySpan[] = [];
+
   constructor(
     private readonly services: TxnServices,
     private readonly cache: WorkerCache,
-    readonly catalog: CatalogSnapshot,
+    private readonly onlineDdl: OnlineDdlCoordinator,
+    private published: CatalogSnapshot,
     private routeCopy: RegionDescriptor[],
     private readonly floor: HlcBytes | undefined,
     readonly readOnly: boolean,
@@ -249,15 +280,23 @@ class DistributedTxnHandle implements TxnHandle {
   get readTs(): HlcBytes {
     return this.ts ?? this.floor ?? hlcZero;
   }
+  get catalog(): CatalogSnapshot {
+    return this.staged?.catalog ?? this.published;
+  }
 
   private checkOpen() {
     if (this.closed) throw new SqlError("transaction is closed");
   }
   private epochs(r: RegionDescriptor) {
-    return { routeEpoch: r.routeEpoch, schemaEpoch: this.catalog.schemaEpoch };
+    return { routeEpoch: r.routeEpoch, schemaEpoch: this.published.schemaEpoch };
   }
   private handOver(spans: readonly KeySpan[], opts: ReadOptions) {
-    (opts.recordReadSpan === false ? this.unrecorded : this.reads).push(...spans);
+    const shared = this.created.length ? spans.filter((s) => !this.isOwn(s)) : spans;
+    (opts.recordReadSpan === false ? this.unrecorded : this.reads).push(...shared);
+  }
+  /** この取引が作った表の区間か。 */
+  private isOwn(span: KeySpan) {
+    return this.created.some((own) => covers(own, span));
   }
 
   // ---- 阻まれた要求の解決 ----
@@ -280,7 +319,7 @@ class DistributedTxnHandle implements TxnHandle {
     try {
       return await run();
     } catch (e) {
-      if (e instanceof StaleSchemaError && e.actualEpoch > this.catalog.schemaEpoch) {
+      if (e instanceof StaleSchemaError && e.actualEpoch > this.published.schemaEpoch) {
         // Q7 の一部適用中は公開を完了してから、古いハンドルを破棄し SQL 層に再束縛させる。
         // 既に公開済みで後続の別 DDL が open のときは ConflictError を飲み込んで StaleSchemaError を保つ。
         const id = await this.services.meta.pendingDdlTxId();
@@ -381,6 +420,7 @@ class DistributedTxnHandle implements TxnHandle {
     accept?: () => void,
   ): Promise<{ value: T; at: HlcBytes }> {
     for (let blocked = 0; ; ) {
+      if (this.hold) await this.keepAlive(this.hold);
       while (this.gate) await this.gate;
       this.checkOpen();
       const { r } = target;
@@ -458,25 +498,102 @@ class DistributedTxnHandle implements TxnHandle {
     for (const op of ops) if (!contains(wholeSpace, op.key)) throw RangeError("outside keyspace");
     for (const op of ops) {
       this.trackRowid(op);
-      this.writes.push(
+      const copy: WriteOp =
         op.kind === "put"
           ? { kind: "put", key: op.key.slice(), value: op.value.slice() }
-          : { kind: "delete", key: op.key.slice() },
-      );
+          : { kind: "delete", key: op.key.slice() };
+      this.writes.push(copy);
+      this.lastWrite.set(bytesToHex(copy.key), copy);
     }
   }
+  /** 書込と DDL を通した位置。 */
   createSavepoint() {
     this.checkOpen();
-    return this.writes.length;
+    return this.writes.length + this.ddlLog.length;
   }
   rollbackToSavepoint(marker: number) {
     this.checkOpen();
-    if (!Number.isInteger(marker) || marker < 0 || marker > this.writes.length)
+    if (!Number.isInteger(marker) || marker < 0 || marker > this.writes.length + this.ddlLog.length)
       throw RangeError("invalid savepoint");
+    for (let last; (last = this.ddlLog.at(-1)) && last.at >= marker; this.ddlLog.pop()) this.staged = last.before;
     // 読んだ値による分岐は巻き戻せないので検証対象は減らさない。
-    this.writes.length = marker;
+    this.writes.length = marker - this.ddlLog.length;
     this.maxWrittenRowid.clear();
-    for (const op of this.writes) this.trackRowid(op);
+    this.lastWrite.clear();
+    for (const op of this.writes) {
+      this.trackRowid(op);
+      this.lastWrite.set(bytesToHex(op.key), op);
+    }
+  }
+
+  // ---- 取引の中の DDL (Q9) ----
+
+  async stageDdl(op: CatalogDdlMutation): Promise<CatalogSnapshot> {
+    this.checkOpen();
+    if (this.readOnly) throw new SqlError("read-only transaction");
+    const hold = this.hold ?? (await this.acquireSchema());
+    await this.keepAlive(hold);
+    const next = await this.services.meta.stageDdl(hold.txId, op, this.staged?.candidate ?? null);
+    if (!next) return this.catalog;
+    // 既存の行から索引を作れなければ (一意索引の重複など)、手元の版を変えずに投げる。
+    const entries = op.kind === "create_index" ? await stagedIndexWrites(this, next.catalog) : [];
+    this.ddlLog.push({ at: this.createSavepoint(), before: this.staged });
+    for (const { tableId } of next.catalog.tablesById.values())
+      if (!this.catalog.tablesById.has(tableId)) this.created.push(...tableSpans(tableId));
+    this.staged = next;
+    this.stageWrites(entries);
+    return next.catalog;
+  }
+  private get intentTtlMs() {
+    return this.services.intentTtlMs ?? DEFAULT_INTENT_TTL_MS;
+  }
+  /** 最初の DDL。TxDO への登録を先に済ませてから、MetaDO の予約を取る (条件 4)。 */
+  private async acquireSchema(): Promise<SchemaHold> {
+    const { meta, tx, runtime } = this.services;
+    // 取引の外の DDL と同じく、残っているオンライン DDL は終わらせてから始める。
+    await this.onlineDdl.finishJobs();
+    // まだ何も読み書きしていない取引は、最新の版から始めてよい。古い写しのせいで移行が断られずに済む。
+    if (!this.ts && !this.writes.length) this.published = await this.cache.catalog.reload();
+    for (let attempt = 0; ; attempt++) {
+      const hold: SchemaHold = {
+        txId: runtime.uuid(),
+        readTs: this.readTs,
+        regionIds: this.routes.map((r) => r.regionId),
+        expiresAtMs: runtime.now() + this.intentTtlMs,
+      };
+      await tx.register(hold.txId, hold.readTs, hold.regionIds, hold.expiresAtMs, true);
+      try {
+        await this.resolving(() => meta.holdDdl(hold.txId, this.published.schemaEpoch, hold.regionIds));
+        return (this.hold = hold);
+      } catch (e) {
+        await this.abandon(hold.txId);
+        await this.reroute(e, attempt);
+      }
+    }
+  }
+  /** 期限の半分を過ぎていれば延ばす。期限が切れて中止されていれば、ここで ConflictError になる。 */
+  private async keepAlive(hold: SchemaHold) {
+    const { tx, runtime } = this.services;
+    if (runtime.now() < hold.expiresAtMs - this.intentTtlMs / 2) return;
+    hold.renewing ??= (async () => {
+      const expiresAtMs = runtime.now() + this.intentTtlMs;
+      await tx.register(hold.txId, hold.readTs, hold.regionIds, expiresAtMs, true).catch((e: unknown) => {
+        throw e instanceof ConflictError ? new ConflictError("the schema transaction expired") : e;
+      });
+      hold.expiresAtMs = expiresAtMs;
+    })().finally(() => (hold.renewing = undefined));
+    await hold.renewing;
+  }
+  /**
+   * 中止を決め、全参加者に配る。MetaDO の予約と先に書いた行の掃除は、全員が中止を記録した後に TxDO が始める (条件 6)。
+   * 決定の応答だけを失っていて、既に確定していれば、その時刻を返す。
+   */
+  private async abandon(txId: string): Promise<HlcBytes | undefined> {
+    const { tx } = this.services;
+    const outcome = await tx.decideAbort(txId);
+    await tx.driveFinalize(txId);
+    await tx.forget(txId);
+    return outcome.state === "committed" ? outcome.commitTs : undefined;
   }
 
   async allocateRowid(tableId: number) {
@@ -502,9 +619,10 @@ class DistributedTxnHandle implements TxnHandle {
   async getPoint(key: Uint8Array, opts: ReadOptions = {}) {
     this.checkOpen();
     const spans = normalize([point(key)]);
-    const op = this.writes.findLast((w) => compareBytes(w.key, key) === 0);
+    const id = bytesToHex(key);
+    const op = this.lastWrite.get(id);
     if (op) return op.kind === "put" ? op.value.slice() : null;
-    if (this.vacant !== undefined && this.vacant === bytesToHex(key)) return null;
+    if (this.vacant === id || this.isOwn(spans[0]!)) return null;
     for (let attempt = 0; ; attempt++) {
       const r = this.ownerOf(key);
       try {
@@ -523,15 +641,14 @@ class DistributedTxnHandle implements TxnHandle {
   async batchGet(keys: readonly Uint8Array[], opts: ReadOptions = {}) {
     this.checkOpen();
     const out: (Uint8Array | null)[] = new Array<Uint8Array | null>(keys.length).fill(null);
-    // 未確定書込は最後の書込が勝つ。削除は null として RPC を送らずに答える。
-    const staged = new Map<string, WriteOp>();
-    for (const w of this.writes) staged.set(bytesToHex(w.key), w);
     // 同じキーは 1 度だけ尋ね、答えを全ての位置へ配る。
     const wanted = new Map<string, Wanted>();
     keys.forEach((key, i) => {
       const id = bytesToHex(key);
-      const op = staged.get(id);
+      // 未確定書込は最後の書込が勝つ。削除は null として RPC を送らずに答える。この取引が作った表には他に何もない。
+      const op = this.lastWrite.get(id);
       if (op) out[i] = op.kind === "put" ? op.value.slice() : null;
+      else if (this.created.length && this.isOwn(point(key))) out[i] = null;
       else if (wanted.has(id)) wanted.get(id)!.at.push(i);
       else wanted.set(id, { key, at: [i] });
     });
@@ -691,19 +808,28 @@ class DistributedTxnHandle implements TxnHandle {
     const { reverse = false } = opts;
     const limit = this.services.maxBatchRows ?? DEFAULT_BATCH_SIZE;
     const order = (a: Uint8Array, b: Uint8Array) => reverse ? compareBytes(b, a) : compareBytes(a, b);
-    const ops = lastWrites(this.writes)
+    const ops = [...this.lastWrite.values()]
       .filter((w) => contains(span, w.key))
       .sort((a, b) => order(a.key, b.key));
     let j = 0, remaining = opts.limit ?? Infinity;
     if (remaining <= 0) return;
-    const pages = this.pages<KvEntry[]>(
+    if (this.isOwn(span)) {
+      for (const op of ops) {
+        if (op.kind === "put") yield { key: op.key.slice(), value: op.value.slice() };
+        if (op.kind === "put" && --remaining <= 0) return;
+      }
+      return;
+    }
+    const pages = this.pages<{ rows: KvEntry[]; more: boolean }>(
       normalize([span]),
       opts,
       { reverse, eager: false },
-      ({ r, spans }, snapshot) =>
-        this.services.rpc(r.regionId, "scan", { ...this.epochs(r), ...snapshot, span: spans[0]!, reverse, limit }),
-      (part, rows) => {
-        if (rows.length < limit) return false;
+      async ({ r, spans }, snapshot) => {
+        const res = await this.services.rpc(r.regionId, "scan", { ...this.epochs(r), ...snapshot, span: spans[0]!, reverse, limit });
+        return res.status === "ok" ? { ...res, value: { rows: res.value, more: !!res.more } } : res;
+      },
+      (part, { rows, more }) => {
+        if (!more) return false;
         const { startKey, endKey } = part.spans[0]!;
         const last = rows.at(-1)!.key;
         const rest = reverse ? { startKey, endKey: last.slice() } : { startKey: nextKeyAfter(last), endKey };
@@ -711,8 +837,8 @@ class DistributedTxnHandle implements TxnHandle {
         return compareBytes(rest.startKey, rest.endKey) < 0;
       },
     );
-    for await (const { spans, page: rows } of pages) {
-      const done = rows.length < limit;
+    for await (const { spans, page: { rows, more } } of pages) {
+      const done = !more;
       // ページ末尾より先の未確定書込は次のページと比較する。同じキーでは未確定側を優先する。
       let i = 0;
       for (;;) {
@@ -775,16 +901,29 @@ class DistributedTxnHandle implements TxnHandle {
   // ---- 確定 ----
 
   async commit() {
+    const { hold, staged } = this;
+    if (hold && staged) return this.commitStaged(hold, staged);
+    if (hold) {
+      // IF NOT EXISTS などで、どの DDL も何も変えなかった。予約を放し、普通の取引として確定する。放せなくても期限で外れる。
+      this.hold = undefined;
+      await this.abandon(hold.txId).catch(() => {});
+    }
     return this.finish();
   }
   async commitDdl(candidate: string) {
     return this.finish(candidate);
   }
+  /** 取引を閉じ、キーごとに最後の書込を返す。 */
+  private close(): WriteOp[] {
+    const writes = [...this.lastWrite.values()];
+    this.closed = true;
+    this.writes.length = 0;
+    this.lastWrite = new Map();
+    return writes;
+  }
   private async finish(candidate?: string) {
     this.checkOpen();
-    this.closed = true;
-    const writes = lastWrites(this.writes);
-    this.writes.length = 0;
+    const writes = this.close();
     if (!candidate && !writes.length) {
       if (this.ts) this.cache.observe(this.ts);
       return { commitTs: this.readTs };
@@ -852,42 +991,122 @@ class DistributedTxnHandle implements TxnHandle {
     return commitTs;
   }
   private async commitMany(txId: string, parts: Participant[], candidate?: string): Promise<HlcBytes> {
-    const s = this.services;
-    const expiresAtMs = s.runtime.now() + (s.intentTtlMs ?? DEFAULT_INTENT_TTL_MS);
-    const epoch = this.catalog.schemaEpoch;
-    await s.tx.register(
-      txId,
-      this.readTs,
-      parts.map((p) => p.regionId),
-      expiresAtMs,
-      candidate !== undefined,
-    );
+    const { tx, meta, runtime } = this.services;
+    const expiresAtMs = runtime.now() + this.intentTtlMs;
+    const epoch = this.published.schemaEpoch;
+    const ddl = candidate !== undefined;
+    await tx.register(txId, this.readTs, parts.map((p) => p.regionId), expiresAtMs, ddl);
+    return this.settle(txId, async () => {
+      if (ddl) await this.resolving(() => meta.reserveDdl(txId, epoch, candidate));
+      return this.prepareAll(txId, parts, { ddl, expiresAt: async () => expiresAtMs });
+    });
+  }
+  /** 全参加者を予約し、どの予約の時刻よりも後の時刻を返す。 */
+  private async prepareAll(
+    txId: string,
+    parts: readonly Participant[],
+    { ddl, expiresAt, wait = false }: { ddl: boolean; expiresAt: () => Promise<number>; wait?: boolean },
+  ): Promise<HlcBytes> {
+    const newSchemaEpoch = ddl ? this.published.schemaEpoch + 1 : undefined;
+    const prepTimes = [this.readTs];
+    await drainPool([...parts], MAX_REGION_CONCURRENCY, async ({ regionId, req }) => {
+      const expiresAtMs = await expiresAt();
+      const send = () => this.services.rpc(regionId, "prepare2pc", { ...req, txId, expiresAtMs, newSchemaEpoch });
+      prepTimes.push((await this.resolving(send, wait)).prepTs);
+    });
+    return nextHlcAfter(maxTs(prepTimes));
+  }
+  /** 登録済みの取引を、予約から全参加者への適用まで進める。決定の前に失敗すれば、中止を全参加者に配ってから投げる。 */
+  private async settle(txId: string, prepare: () => Promise<HlcBytes>): Promise<HlcBytes> {
+    const { tx } = this.services;
     let commitTs: HlcBytes;
     try {
-      if (candidate) await this.resolving(() => s.meta.reserveDdl(txId, epoch, candidate));
-      const prepTimes = [this.readTs];
-      await drainPool([...parts], MAX_REGION_CONCURRENCY, async ({ regionId, req }) => {
-        const newSchemaEpoch = candidate ? epoch + 1 : undefined;
-        const { prepTs } = await this.resolving(() =>
-          s.rpc(regionId, "prepare2pc", { ...req, txId, expiresAtMs, newSchemaEpoch }),
-        );
-        prepTimes.push(prepTs);
-      });
-      commitTs = await s.tx.decideCommit(txId, nextHlcAfter(maxTs(prepTimes)));
+      commitTs = await tx.decideCommit(txId, await prepare());
     } catch (e) {
-      const outcome = await s.tx.decideAbort(txId);
-      await s.tx.driveFinalize(txId);
-      await s.tx.forget(txId);
-      if (outcome.state === "committed") return outcome.commitTs;
+      const committed = await this.abandon(txId);
+      if (committed) return committed;
       throw e;
     }
     // ここからは不可逆。応答喪失時も abort に戻さず、同じ決定を再送する。
-    await s.tx.driveFinalize(txId, true);
-    await s.tx.forget(txId);
+    await tx.driveFinalize(txId, true);
+    await tx.forget(txId);
     return commitTs;
   }
+
+  /**
+   * 取引の中の DDL を、全ての書込と一緒に 1 つの epoch で公開する (Q9)。1 つ前の版はどの Region も残さないので、確定した後の書込が
+   * 旧表に入ることはない (条件 2)。掃除は、全 Region の適用後に MetaDO が公開と同時に記録したものから始める (条件 3)。
+   */
+  private async commitStaged(hold: SchemaHold, { candidate, catalog }: StagedCatalog) {
+    this.checkOpen();
+    const { meta, rpc, faults } = this.services;
+    const { txId } = hold;
+    this.hold = undefined;
+    // 落とした表・外した索引・SAVEPOINT で消えた表への書込は、もう誰にも読まれない。作った表に墓標は要らない。
+    const writes = this.close().filter((op) => {
+      const h = header(op.key);
+      if (!h) return true;
+      const table = catalog.tablesById.get(h.tableId);
+      const live = table && (h.indexId === 0 || table.indexes.some((i) => i.indexId === h.indexId));
+      return live && !(op.kind === "delete" && this.isOwn(point(op.key)));
+    });
+    // 読んだ区間は、空の範囲も含めて全て検証する (条件 1)。作った表の区間は handOver が除いている。
+    const reads = faults?.lostConcurrentWrite ? [] : normalize(this.reads);
+    const expiresAt = async () => (await this.keepAlive(hold), hold.expiresAtMs);
+    const { parts, early } = this.splitOversized(this.partition(reads, writes, true));
+    const commitTs = await this.settle(txId, async () => {
+      for (const [tableId, last] of this.maxWrittenRowid)
+        if (catalog.tablesById.has(tableId)) await this.cache.rowids.cover(tableId, last);
+      await expiresAt();
+      await meta.sealDdl(txId, candidate, early.length > 0);
+      await drainPool([...early], MAX_REGION_CONCURRENCY, async ({ regionId, ...req }) => {
+        await expiresAt();
+        await this.current(() => rpc(regionId, "stageUnpublishedBatch", { ...req, txId }));
+      });
+      // 予約は全 Region で排他なので、他の取引の短い 2PC に当たりやすい。長い移行を無駄にしないよう、決着を少し待つ。
+      // 相手は待たずに諦めるので、待ち合う輪はできない。
+      return this.prepareAll(txId, parts, { ddl: true, expiresAt, wait: true });
+    }).catch(async (e: unknown) => {
+      // 掃除の記録は、全 Region が中止を記録した後にだけできる。ここで消し切れなくても、MetaDO のアラームが続ける。
+      if (early.length) await this.onlineDdl.sweepDroppedTables().catch(() => {});
+      throw e;
+    });
+    this.cache.observe(commitTs);
+    await this.cache.catalog.reload();
+    // 確定は済んでいる。掃除が途中で失敗しても取引は成功で、残りは MetaDO の記録から続ける。
+    await this.onlineDdl.recover().catch(() => {});
+    return { commitTs };
+  }
+  /** 予約に載せ切れない Region から、この取引が作った表の行を、先に書く束に分ける。他の表の行は分けられない。 */
+  private splitOversized(parts: readonly Participant[]) {
+    const size = (op: WriteOp) => op.key.length + (op.kind === "put" ? op.value.length : 0);
+    const early: ({ regionId: string; batch: number; writeOps: WriteOp[] } & ReturnType<DistributedTxnHandle["epochs"]>)[] = [];
+    const rest = parts.map(({ regionId, req }) => {
+      const { routeEpoch, schemaEpoch, writeOps } = req;
+      if (writeOps.reduce((n, op) => n + size(op), 0) <= STAGE_BATCH_BYTES) return { regionId, req };
+      const kept: WriteOp[] = [];
+      let bytes = Infinity;
+      let batch = 0;
+      for (const op of writeOps) {
+        if (!this.isOwn(point(op.key))) {
+          kept.push(op);
+          continue;
+        }
+        if ((bytes += size(op)) > STAGE_BATCH_BYTES) {
+          early.push({ regionId, routeEpoch, schemaEpoch, batch: batch++, writeOps: [] });
+          bytes = size(op);
+        }
+        early.at(-1)!.writeOps.push(op);
+      }
+      return { regionId, req: { ...req, writeOps: kept } };
+    });
+    return { parts: rest, early };
+  }
   async rollback() {
-    this.closed = true;
-    this.writes.length = 0;
+    this.close();
+    const { hold } = this;
+    this.hold = undefined;
+    // 届かなければ、期限が来たときに TxDO が中止を配り直す。
+    if (hold) await this.abandon(hold.txId).catch(() => {});
   }
 }

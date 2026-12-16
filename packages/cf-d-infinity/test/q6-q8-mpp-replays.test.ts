@@ -31,7 +31,6 @@ import {
   MissingR2ObjectError,
   readSstManifest,
   sstKey,
-  walKey,
 } from "../src/r2/wal-sst";
 import { SST_LEASE_MS, type CapturedSnapshot, type RegionRpc } from "../src/region/region-kernel";
 import { sleep } from "../src/runtime";
@@ -134,11 +133,12 @@ describe("Q6 の故障スイッチ", () => {
 
   replay("gcDropsPinnedSst", async (c) => {
     const sql = await seeded(c);
+    const before = new Set(objects(c, "wal/r0/"));
     await sql.run("UPDATE t SET v = 0 WHERE id <= 3");
     await flushRegionWalToR2(c.rpc, c.r2, "r0");
     const snapshot = await capture(c);
     const expected = keysInRegion(c, "r0", snapshot.pinTs);
-    const pinned = [...objects(c, `sst-pages/r0/`), walKey("r0", snapshot.sst.seq + 1)];
+    const pinned = [...objects(c, `sst-pages/r0/`), ...objects(c, "wal/r0/").filter((k) => !before.has(k))];
     expect(pinned.length).toBeGreaterThan(2);
     // 固定したまま .sst が新しくなり、組み立ての猶予も切れてから GC が走る。
     await sql.run("DELETE FROM t WHERE id > 10");
@@ -379,8 +379,10 @@ describe("スナップショットの固定 (Q6)", () => {
         undo: [1, 2].map((n) => ({ key: key(n), commitTs: at(3), untilTs: at(5), value })).concat([{ key: key(3), commitTs: at(3), untilTs: at(9), value }]),
         outcomes: [],
       };
-      await c.r2.put("sst-pages/r/0000000000000004/s/0000000000000000", encodeSstPage(rows));
-      const index = encodeSstIndex([{ latest: 2, undo: 3, keys: { first: key(1), last: key(3) } }]);
+      await c.r2.put("sst-pages/r/0000000000000004/s/0000000000000000", encodeSstPage({ ...rows, undo: [] }));
+      await c.r2.put("sst-pages/r/0000000000000004/s/0000000000000001", encodeSstPage({ ...rows, latest: [] }));
+      const bounds = { minKey: key(1), maxKey: key(3) };
+      const index = encodeSstIndex([{ section: "latest", ...bounds }, { section: "undo", ...bounds }]);
       const tailEntries = [{ seq: 5, commitTs: at(6), batch: encodeBatch([{ kind: "put", key: key(4), value }]) }];
       const read = (pinTs: HlcBytes) =>
         keysOf(c, { regionId: "r", routeEpoch: 1, schemaEpoch: 1, pinTs, sst: { snapshotId: "s", seq: 4, index }, r2FlushedSeq: 4, tailSeq: 5, tailEntries, lowWater: at(5) });
@@ -432,7 +434,7 @@ describe("スナップショットの固定 (Q6)", () => {
       if (!prep.ok) throw Error("prepare");
       // 時計の進んだ別の Region が決めた時刻。
       const pinTs = encodeHlc(decodeHlc(r.current()).physicalMs + 400, 0);
-      const req = { ...at, pinId: "p", pinTs, expiresAtMs: c.rt.now() + 60_000, spans: [TABLE], maxTailBytes: 1e6, maxWalObjects: 100, buildId: "b" };
+      const req = { ...at, pinId: "p", pinTs, expiresAtMs: c.rt.now() + 60_000, spans: [TABLE], maxTailBytes: 1e6, maxWalEntries: 100, buildId: "b" };
       expect(r.acquireSnapshotPin(req)).toEqual({ status: "blocked_by_intent", blockingTxIds: ["t1"], blockingRegionId: "r0" });
       // 待つ間に増える予約は pinTs より後になるので、待つ相手は増えない。
       const later = r.prepare2pc({ ...at, txId: "t2", readSpans: [], writeOps: [{ kind: "put", key: MIDDLE, value: key }], expiresAtMs: c.rt.now() + 60_000 });
@@ -548,7 +550,7 @@ describe("スナップショットの固定 (Q6)", () => {
   });
 
   it("末尾が大きすぎれば R2 へ流し、WAL が長すぎれば .sst を作り直してから読む", async () => {
-    const c = cluster({ regions: 1, mpp: { maxTailBytes: 200, maxWalObjects: 10, sstPageBytes: 200 } });
+    const c = cluster({ regions: 1, mpp: { maxTailBytes: 200, maxWalEntries: 10, sstPageBytes: 200 } });
     try {
       const sql = await seeded(c);
       const seq = () => c.region("r0").store.currentSst()!.seq;
@@ -598,7 +600,7 @@ describe("スナップショットの固定 (Q6)", () => {
   });
 
   it(".sst を作る間に WAL が上限を超えて伸び続けても 1 回の書き出しで読み始め、同時に来た実行器は書き出しを重ねない", async () => {
-    const c = cluster({ regions: 1, maxDelayMs: 2, mpp: { maxWalObjects: 2, sstPageBytes: 200 } });
+    const c = cluster({ regions: 1, maxDelayMs: 2, mpp: { maxWalEntries: 2, sstPageBytes: 200 } });
     try {
       const sql = await c.run((async () => {
         const sql = new SqlEngine(c.client);
@@ -641,7 +643,7 @@ describe("スナップショットの固定 (Q6)", () => {
       for (const tailEntries of [tail.slice(1), tail.slice(0, 1), [tail[0]!, tail[0]!, tail[1]!]])
         await expect(keysOf(c, { ...snapshot, tailEntries })).rejects.toThrow(/WAL gap/);
       await expect(keysOf(c, { ...snapshot, r2FlushedSeq: snapshot.r2FlushedSeq - 1 })).rejects.toThrow(/WAL gap/);
-      c.r2.objects.delete(walKey("r0", snapshot.sst.seq + 1));
+      for (const key of objects(c, "wal/r0/")) c.r2.objects.delete(key);
       await expect(keysOf(c, snapshot)).rejects.toThrow(MissingR2ObjectError);
     } finally {
       c.close();
@@ -799,8 +801,11 @@ describe("R2 の回収", () => {
     const c = cluster({ regions: 1 });
     try {
       const sql = await seeded(c);
-      for (let i = 0; i < 12; i++) await sql.run("UPDATE t SET v = v + 1 WHERE id = 1");
-      await flushRegionWalToR2(c.rpc, c.r2, "r0");
+      // 1 回のフラッシュごとにオブジェクトが 1 つできる。
+      for (let i = 0; i < 12; i++) {
+        await sql.run("UPDATE t SET v = v + 1 WHERE id = 1");
+        await flushRegionWalToR2(c.rpc, c.r2, "r0");
+      }
       await c.rt.advanceBy(SST_LEASE_MS + 1);
       await buildRegionSst(c.rpc, c.r2, "r0", "good", 200);
       const r2: R2BucketBackend = Object.assign(Object.create(c.r2) as typeof c.r2, {
@@ -1385,7 +1390,7 @@ async function chaos(seed: number, faults?: Faults) {
     catalogLeaseMs: 60,
     sstLeaseMs: 500,
     split: { catchUpLag: 2, drainGraceMs: 30, snapshotPageBytes: 2_000 },
-    mpp: { pinTtlMs: 900, attemptTimeoutMs: 250, maxAttempts: 12, maxTailBytes: 1_500, maxWalObjects: 10, sstPageBytes: seed % 2 ? 1_000 : 5_000 },
+    mpp: { pinTtlMs: 900, attemptTimeoutMs: 250, maxAttempts: 12, maxTailBytes: 1_500, maxWalEntries: 10, sstPageBytes: seed % 2 ? 1_000 : 5_000 },
     faults,
   });
   const rng = new SeededRng(seed * 6151 + 3);
@@ -1693,7 +1698,7 @@ async function chaos(seed: number, faults?: Faults) {
       const current = region?.store.currentSst();
       const kept =
         kind !== "mpp" && !!region &&
-        (kind === "wal" ? !current || Number(seq) > current.seq
+        (kind === "wal" ? !current || Number(seq!.split("-")[1]) > current.seq
           : kind === "sst-pages" ? snapshotId === current?.snapshotId
           : Number(seq) === current?.seq || Number(seq) === region.store.seq);
       if (!kept) violations.push("left in R2: " + key);

@@ -16,7 +16,7 @@ import { ConflictError, ResourceLimitError, RetryableSplitError } from "../error
 import { compareHlc, type HlcBytes } from "../hlc";
 import type { MetaRpc } from "../meta/meta-kernel";
 import type { R2BucketBackend } from "../r2/r2-backend";
-import { buildRegionSst, decodeSstIndex, flushRegionWalToR2, readRegionWal, readSstPage, type SstPageInfo } from "../r2/wal-sst";
+import { buildRegionSst, decodeSstIndex, flushRegionWalToR2, pageOverlaps, readSstPage, readWalSegment, walSegments } from "../r2/wal-sst";
 import type { CapturedSnapshot, RegionRpc, SnapshotPinRequest } from "../region/region-kernel";
 import { sleep, type Runtime } from "../runtime";
 import { decodeBatch, inSpan, type LatestRow } from "../storage/mvcc-store";
@@ -40,8 +40,8 @@ export interface SnapshotOptions {
   readonly pinTtlMs?: number;
   /** 固定の応答に載せる WAL の末尾の上限。DO RPC の上限 32 MiB に、1 件 2.2 MB の WAL を足しても届かない大きさにする。 */
   readonly maxTailBytes?: number;
-  /** .sst の後に重ねる WAL がこの件数を超えたら、.sst を作り直す。1 件につき R2 の GET が 1 回要る。 */
-  readonly maxWalObjects?: number;
+  /** .sst の後に重ねる確定がこの件数を超えたら、.sst を作り直す。R2 では多くの確定を 1 つのオブジェクトにまとめてある。 */
+  readonly maxWalEntries?: number;
   /** 1 つの Region の走査が、行に重ねる版のために持つメモリの上限。超えたら .sst を作り直して重ねる分を減らす。 */
   readonly maxOverlayBytes?: number;
   readonly sstPageBytes?: number;
@@ -50,7 +50,7 @@ export interface SnapshotOptions {
 }
 export const DEFAULT_PIN_TTL_MS = 10 * 60_000;
 const DEFAULT_MAX_TAIL_BYTES = 8 * 1024 * 1024;
-const DEFAULT_MAX_WAL_OBJECTS = 256;
+const DEFAULT_MAX_WAL_ENTRIES = 4096;
 const DEFAULT_INTENT_WAIT_MS = 60_000;
 /** 他の実行器が作っている .sst の完成を確かめる間隔。 */
 const BUILD_POLL_MS = 20;
@@ -163,12 +163,12 @@ export async function captureSnapshot(
   const { rpc, r2, runtime } = services;
   const { regionId } = region;
   const maxTailBytes = options.maxTailBytes ?? DEFAULT_MAX_TAIL_BYTES;
-  let maxWalObjects = repin ? 0 : (options.maxWalObjects ?? DEFAULT_MAX_WAL_OBJECTS);
+  let maxWalEntries = repin ? 0 : (options.maxWalEntries ?? DEFAULT_MAX_WAL_ENTRIES);
   const buildId = runtime.uuid();
   for (let attempt = 0; attempt < 16; attempt++) {
     const res = await unblocked(services, options.intentWaitMs ?? DEFAULT_INTENT_WAIT_MS, () =>
       rpc(regionId, "acquireSnapshotPin", {
-        ...pinRequest(services, region, at, spans, options), maxTailBytes, maxWalObjects, buildId, repin,
+        ...pinRequest(services, region, at, spans, options), maxTailBytes, maxWalEntries, buildId, repin,
       }),
     );
     if (res.status === "ok") return res.snapshot;
@@ -176,11 +176,11 @@ export async function captureSnapshot(
       // 書き手が止まれば Region がそう答えなくなるので、待つ時間はここでは限らない。
       await sleep(runtime, BUILD_POLL_MS);
       attempt--;
-      maxWalObjects = Infinity;
+      maxWalEntries = Infinity;
     } else if (res.status !== "expired") await flushRegionWalToR2(rpc, r2, regionId);
     if (res.status === "needs_sst") {
       await buildRegionSst(rpc, r2, regionId, buildId, options.sstPageBytes);
-      maxWalObjects = Infinity;
+      maxWalEntries = Infinity;
     }
   }
   throw new ConflictError("the region is written faster than it reaches R2");
@@ -310,13 +310,12 @@ export async function* readR2Snapshot(
     }
     return lo < spans.length && inSpan(spans[lo]!, key) && accepts(key);
   };
-  const overlaps = ({ keys }: SstPageInfo) =>
-    !!keys && spans.some((s) => compareBytes(keys.last, s.startKey) >= 0 && compareBytes(keys.first, s.endKey) < 0);
-  const pages = decodeSstIndex(sst.index).map((info, index) => ({ info, index })).filter((p) => overlaps(p.info));
+  // 確定結果のページと、spans に掛からない表や索引のページは開かない。
+  const pages = decodeSstIndex(sst.index).map((info, index) => ({ info, index })).filter((p) => pageOverlaps(p.info, spans));
   const load = ({ index }: { index: number }) => readSstPage(r2, regionId, sst, index);
 
   const overlay = new Overlay(pinTs, maxOverlayBytes, faults);
-  for await (const { undo } of inOrder(pages.filter((p) => p.info.undo > 0), load))
+  for await (const { undo } of inOrder(pages.filter((p) => p.info.section === "undo"), load))
     for (const v of undo) if (wanted(v.key)) overlay.add(v);
 
   let seq = sst.seq;
@@ -327,8 +326,9 @@ export async function* readR2Snapshot(
     for (const op of decodeBatch(entry.batch))
       if (wanted(op.key)) overlay.add({ key: op.key, commitTs: entry.commitTs, value: op.kind === "put" ? op.value : null });
   };
-  const flushed = Array.from({ length: Math.max(0, r2FlushedSeq - sst.seq) }, (_, i) => sst.seq + i + 1);
-  for await (const [entry] of inOrder(flushed, (n) => readRegionWal(r2, regionId, n - 1, n))) apply(entry);
+  // オブジェクトどうしの範囲は重なり得る。重なった seq は中身が同じなので、既に重ねた分を飛ばす。
+  for await (const entries of inOrder(await walSegments(r2, regionId, sst.seq, r2FlushedSeq), (s) => readWalSegment(r2, s)))
+    for (const entry of entries) if (entry.seq > seq && entry.seq <= r2FlushedSeq) apply(entry);
   for (const entry of tailEntries) apply(entry);
   if (seq !== tailSeq) throw Error(`WAL gap in the snapshot of ${regionId}: ends at ${seq}, expected ${tailSeq}`);
 
@@ -350,6 +350,6 @@ export async function* readR2Snapshot(
     for (; at < over.length && (!last || compareBytes(over[at]!.key, last) <= 0); at++) emit(over[at]!.key, overlay.visible(undefined, over[at]));
     return new SnapshotEntries(pinTs, entries);
   };
-  for await (const { latest } of inOrder(pages.filter((p) => p.info.latest > 0), load)) yield merge(latest, latest.at(-1)!.key);
+  for await (const { latest } of inOrder(pages.filter((p) => p.info.section === "latest"), load)) yield merge(latest, latest.at(-1)!.key);
   yield merge([], null);
 }

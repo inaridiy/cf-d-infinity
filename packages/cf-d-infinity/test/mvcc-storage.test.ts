@@ -260,7 +260,7 @@ it.each(STORE_SEEDS)("水和と追従の後の子は、墓標と旧版を含め�
     const db = open();
     let s = hydrate(db, exported, span);
     for (const e of tail) {
-      const object = decodeWalObject(encodeWalObject(e));
+      const [object] = decodeWalObject(encodeWalObject([e])) as [WalEntry];
       expect(object).toEqual({ ...e });
       const apply = () => s.applyReplayWalEntry(object.seq, object.commitTs, decodeBatch(object.batch), span, object.txId);
       expect(apply()).toBe(true);

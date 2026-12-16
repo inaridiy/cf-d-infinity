@@ -757,16 +757,17 @@ describe("R2 への WAL と .sst", () => {
       const crash = hooked(c, { markWalFlushed: () => { throw Error("crash"); } }).rpc;
       await expect(flushRegionWalToR2(crash, c.r2, "r0")).rejects.toThrow("crash");
       expect(r.store.flushedSeq).toBe(0);
-      expect(c.r2.objects.has(walKey("r0", 1))).toBe(true);
+      expect(c.r2.objects.has(walKey("r0", 1, 20))).toBe(true);
       c.restartRegion("r0");
       expect(await flushRegionWalToR2(c.rpc, c.r2, "r0")).toBe(20);
-      expect(c.r2.counts.lost).toBe(20);
+      // 応答を失った PUT は同じキーへの 1 回の再送で済み、落ちた後の書き直しも同じ範囲なら同じキーになる。
+      expect(c.r2.counts).toMatchObject({ lost: 1, put: 3 });
       expect(c.region("r0").store.flushedSeq).toBe(20);
       const wal = await readRegionWal(c.r2, "r0", 0, 20);
       expect(wal.map((e) => [e.seq, decodeBatch(e.batch).map((op) => op.kind === "put" && op.value[0])])).toEqual(
         Array.from({ length: 20 }, (_, i) => [i + 1, [i + 1, i + 1]]),
       );
-      expect((await c.r2.list({ prefix: "wal/r0/" })).objects.map((o) => o.key)).toEqual(wal.map((e) => walKey("r0", e.seq)));
+      expect((await c.r2.list({ prefix: "wal/r0/" })).objects.map((o) => o.key)).toEqual([walKey("r0", 1, 20)]);
     } finally {
       c.close();
     }
@@ -782,8 +783,9 @@ describe("R2 への WAL と .sst", () => {
         const count = counter(c);
         const { left, right } = await split(c);
         expect(c.r2.objects.has(sstKey("r0", 30))).toBe(true);
-        // .sst の目録と 1 ページを子ごとに 1 回読むだけ。凍結までに新しい確定がないので WAL は 1 件も読まない。
-        expect(c.r2.counts.get).toBe(4);
+        // 子ごとに、.sst の目録と、最新版・旧版・確定結果の 1 ページずつを読むだけ。凍結までに新しい確定がないので WAL は
+        // 1 件も読まない。
+        expect(c.r2.counts.get).toBe(8);
         const parentReads = c.trace.filter((t) => / r0 exportSnapshotPage /.test(t));
         expect(parentReads).toHaveLength(1);
         expect(count()[left.regionId]).toBe(count()[right.regionId]);
@@ -793,7 +795,7 @@ describe("R2 への WAL と .sst", () => {
         expect(c.r2.counts.get).toBe(gets);
         // 子の WAL は親の seq に続き、最初の確定から自分の R2 の列に流れる。
         expect(await flushRegionWalToR2(c.rpc, c.r2, left.regionId)).toBe(31);
-        expect(c.r2.objects.has(walKey(left.regionId, 31))).toBe(true);
+        expect(c.r2.objects.has(walKey(left.regionId, 31, 31))).toBe(true);
       })());
     } finally {
       c.close();

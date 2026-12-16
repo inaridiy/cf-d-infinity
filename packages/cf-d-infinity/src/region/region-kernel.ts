@@ -1,4 +1,4 @@
-import { compareBytes, nextKeyAfter } from "../codec/key";
+import { compareBytes, decodeDataKeyHeader, decodeIndexKeyHeader, nextKeyAfter } from "../codec/key";
 import type {
   CoprocessorExecResult,
   CoprocessorReq,
@@ -100,6 +100,8 @@ export const SST_LEASE_MS = 10 * 60_000;
 export const SST_STALL_MS = 30_000;
 /** 書き出しの確定結果 1 件につき、取引 ID の他に数える大きさ。 */
 const OUTCOME_OVERHEAD = 20;
+/** 走査の 1 回の応答に載せる大きさの既定値。DO の RPC の上限 (32 MiB) には、行の大きさに依らず届かない。 */
+export const DEFAULT_SCAN_BYTES = 1 << 20;
 /** 故障 parentSelfUnfence が勝手に再開するまでの時間。 */
 export const SELF_UNFENCE_MS = 100;
 
@@ -171,18 +173,47 @@ export interface BackfillBatch extends Epoch {
   snapshotTs: HlcBytes;
   entries: readonly KvEntry[];
 }
-export interface SweepBatch extends Epoch {
-  /** 掃除の墓標を書く時刻。索引エントリを書く版の DML が確定した全ての時刻より後。 */
-  sweepTs: HlcBytes;
-  keys: readonly Uint8Array[];
+export interface UniqueBackfillBatch extends Epoch {
+  /** entries の元になった行を読んだ時刻。 */
+  readTs: HlcBytes;
+  entries: readonly KvEntry[];
+  /** エントリの値のうち、先頭の索引列の数。その後ろが行の主キーになる。 */
+  keyColumns: number;
 }
-export interface TableSweepBatch extends Epoch {
-  /** DROP TABLE の確定時刻。表の全ての版より後。 */
-  sweepTs: HlcBytes;
-  /** 落とした表の区間のうち、まだ掃除していない部分。 */
+export interface UniqueBackfillResult {
+  /** 行から読み直す entries の位置。 */
+  stale: number[];
+  /** 読んだ時刻に、別の行が同じ値を持っていた entries の位置。 */
+  duplicate: number | null;
+  /** この Region の全ての版より後の時刻。これ以後の時刻で読み直せば、今ある版のせいで stale になることはもうない。 */
+  clock: HlcBytes;
+}
+/** 掃除の 1 束。Region が自分の区間を先頭から走査し、キーも値も外へ出さずに消す。 */
+interface SweepBatch extends Epoch {
+  /** 掃除する区間のうち、まだ済んでいない部分。 */
   span: KeySpan;
   maxRows: number;
   maxBytes: number;
+}
+export interface IndexSweepBatch extends SweepBatch {
+  /** ローカル索引のエントリは表の行と同じ区間に並ぶので、この索引のものだけを消す。 */
+  indexId: number;
+  /** 掃除の墓標を書く時刻。索引エントリを書く版の DML が確定した全ての時刻より後。 */
+  sweepTs: HlcBytes;
+}
+export interface TableSweepBatch extends SweepBatch {
+  /**
+   * DROP TABLE の確定時刻。表の全ての版より後。null なら、公開されないまま中止した表 (Q9)。中止を記録した Region には
+   * 書込がもう届かないので、Region ごとにその時点の時刻で消してよい。
+   */
+  sweepTs: HlcBytes | null;
+}
+export interface StagedBatch extends Epoch {
+  /** 表を作った取引。 */
+  txId: string;
+  /** 同じ Region に送る束の番号。再送は同じ番号を使う。 */
+  batch: number;
+  writeOps: readonly WriteOp[];
 }
 export interface SnapshotPinRequest extends Epoch {
   /** 1 つの問い合わせの 1 つの pinTs につき 1 つ。同じ名前で取り直すと期限が延びる。 */
@@ -196,10 +227,10 @@ export interface SnapshotCaptureRequest extends SnapshotPinRequest {
   /** 応答に載せる WAL の末尾の大きさの上限。超えたら R2 へ流してから取り直させる。 */
   maxTailBytes: number;
   /**
-   * .sst より後の WAL が R2 にこの件数より多ければ、.sst を作り直してから取り直させる。読む量を減らす目安であって、
+   * .sst より後の確定が R2 にこの件数より多ければ、.sst を作り直してから取り直させる。重ねる量を減らす目安であって、
    * 正しさには関わらない。作る間にも WAL は伸びるので、作り直した後の要求では Infinity にする。
    */
-  maxWalObjects: number;
+  maxWalEntries: number;
   /** 固定済みの .sst を手放し、今の最も新しいものから選び直す。前の写しは、以後は読めなくなることがある。 */
   repin?: boolean;
   /** needs_sst と答えられた場合に作る .sst の名前。同じ Region の書き出しを重ねないよう、担当を答えと同時に決める。 */
@@ -411,7 +442,7 @@ export class RegionKernel {
     return [...ids];
   }
 
-  private install(commitTs: HlcBytes, ops: readonly WriteOp[], txId: string) {
+  private install(commitTs: HlcBytes, ops: readonly WriteOp[], txId?: string) {
     this.store.installInTransaction(commitTs, ops, txId);
     this.absorb(commitTs);
   }
@@ -466,14 +497,19 @@ export class RegionKernel {
       this.read(req, req.keys.map(point), (ts) => req.keys.map((key) => this.store.get(key, ts))),
     );
   }
-  scan(req: Omit<KvScanReq, "readTs"> & Epoch & Snapshot) {
-    return this.read(req, [req.span], (ts) => {
+  /** limit 行か maxBytes で切ったときだけ、応答に more を付ける。行数からは続きの有無が分からない。 */
+  scan(req: Omit<KvScanReq, "readTs"> & Epoch & Snapshot): ReadResult<KvEntry[]> & { more?: true } {
+    const { span, reverse, limit = Infinity, maxBytes = DEFAULT_SCAN_BYTES } = req;
+    let more = false;
+    const res = this.read(req, [span], (ts) => {
       const entries: KvEntry[] = [];
-      const cur = this.store.openCursor(req.span, ts, req.reverse);
+      const cur = this.store.openCursor(span, ts, reverse);
       try {
-        while (entries.length < (req.limit ?? Infinity)) {
+        for (let bytes = 0; !(more = entries.length >= limit); ) {
           const row = cur.next();
           if (!row) break;
+          bytes += row.key.length + row.value.length;
+          if ((more = entries.length > 0 && bytes > maxBytes)) break;
           entries.push(row);
         }
       } finally {
@@ -481,6 +517,7 @@ export class RegionKernel {
       }
       return entries;
     });
+    return more ? { ...res, more: true } : res;
   }
   execCoprocessor(req: Omit<CoprocessorReq, "readTs"> & Epoch & Snapshot): ReadResult<CoprocessorExecResult> {
     return this.read(req, req.readSpans, (ts) => {
@@ -741,11 +778,19 @@ export class RegionKernel {
     this.check(req, spans);
     if (req.schemaEpoch !== this.schemaEpoch) throw new StaleSchemaError(req.schemaEpoch, this.schemaEpoch);
   }
-  /** spans のキーへ、過ぎた固定の時刻 ts の版を書く。check は要求の版と所有権を確かめる。 */
-  private installAt<T>(ts: HlcBytes, spans: readonly KeySpan[], check: () => void, install: () => T): WriteResult<{ value: T }> {
+  /**
+   * 過ぎた固定の時刻 at (null なら今) の版を書く。check は要求の版と所有権を確かめ、plan は書くキーの区間と書込を決める。
+   */
+  private installAt<T>(
+    at: HlcBytes | null,
+    check: () => void,
+    plan: (ts: HlcBytes) => { spans: readonly KeySpan[]; install: () => T },
+  ): WriteResult<{ value: T }> {
     return this.atomic(() => {
       this.accept(true);
       check();
+      const ts = at ?? this.issue();
+      const { spans, install } = plan(ts);
       // ts より前に確定し得る予約は先に片付ける。ts 以降の予約は、確定すれば必ず ts より後の版になるので待たない。
       const blockingTxIds = this.blockers(spans, false, ts);
       if (blockingTxIds.length)
@@ -775,15 +820,39 @@ export class RegionKernel {
   applyBackfillBatch(req: BackfillBatch) {
     const { snapshotTs, entries, backfillId } = req;
     const spans = entries.map((e) => point(e.key));
-    return this.installAt(snapshotTs, spans, () => this.checkStage(req, spans), () =>
-      this.store.installBackfillInTransaction(snapshotTs, entries, backfillId),
-    );
+    return this.installAt(snapshotTs, () => this.checkStage(req, spans), () => ({
+      spans,
+      install: () => this.store.installBackfillInTransaction(snapshotTs, entries, backfillId),
+    }));
   }
-  sweepIndexBatch(req: SweepBatch) {
-    const spans = req.keys.map(point);
-    return this.installAt(req.sweepTs, spans, () => this.checkStage(req, spans), () =>
-      this.store.eraseInTransaction(req.sweepTs, req.keys),
-    );
+  /**
+   * 一意索引の backfill の 1 束 (Q4 の一意索引の条件 1・2)。u/ の Region だけで閉じる 1PC で、entries の元になった行を読んだ
+   * 時刻から後にキーが変わっていないことを検証し、新しい確定時刻で書く。過去の時刻で書くと、その間に「キーが空いている」と
+   * 読んだ DML の検証に掛からず、重複に気付かずに上書きされる。共有の予約も待つのは、その DML が先に確定し得るため。
+   * 送り直しには、自分のエントリが既にある行として何もしないので、取引 ID は要らない。
+   */
+  applyUniqueBackfillBatch(req: UniqueBackfillBatch): WriteResult<{ value: UniqueBackfillResult }> {
+    return this.atomic(() => {
+      this.accept(true);
+      const spans = req.entries.map((e) => point(e.key));
+      this.checkStage(req, spans);
+      const blockingTxIds = this.blockers(spans, true);
+      if (blockingTxIds.length)
+        return { ok: false, status: "blocked_by_intent", blockingTxIds, blockingRegionId: this.owner.regionId };
+      const commitTs = this.issue(req.readTs);
+      const { puts, stale, duplicate } = this.store.planUniqueBackfill(req.readTs, req.entries, req.keyColumns);
+      if (puts.length) this.install(commitTs, puts);
+      return { ok: true, value: { stale, duplicate, clock: commitTs } };
+    });
+  }
+  /** 外した索引のエントリを、区間の先頭から 1 束だけ消し、続きの位置を返す。待つ相手は、消すキーを予約した取引だけ。 */
+  sweepIndexBatch(req: IndexSweepBatch) {
+    const { sweepTs, span, indexId, maxRows, maxBytes } = req;
+    const dead = (key: Uint8Array) => (decodeDataKeyHeader(key)?.kind ?? decodeIndexKeyHeader(key)?.indexId) === indexId;
+    return this.installAt(sweepTs, () => this.checkStage(req, [span]), (ts) => {
+      const { keys, next } = this.store.planSweep(span, maxRows, maxBytes, dead);
+      return { spans: keys.map(point), install: () => (this.store.eraseInTransaction(ts, keys), next) };
+    });
   }
   /**
    * DROP TABLE した表の区間を先頭から 1 束だけ消し、続きの位置を返す。tableId は使い回さず、表を知る版は DROP の確定と
@@ -791,9 +860,34 @@ export class RegionKernel {
    */
   sweepTableBatch(req: TableSweepBatch) {
     const { sweepTs, span, maxRows, maxBytes } = req;
-    return this.installAt(sweepTs, [span], () => this.check(req, [span]), () =>
-      this.store.sweepInTransaction(sweepTs, span, maxRows, maxBytes),
-    );
+    return this.installAt(sweepTs, () => this.check(req, [span]), (ts) => {
+      const { keys, next } = this.store.planSweep(span, maxRows, maxBytes);
+      return { spans: [span], install: () => (this.store.eraseInTransaction(ts, keys), next) };
+    });
+  }
+
+  // ---- 取引の中の DDL (Q9) ----
+
+  /**
+   * 取引が作ったばかりで、まだ誰も tableId を知らない表への書込を、確定の前に 1 束だけ書く。1 つの Region に書ける量が WAL の
+   * 1 バッチを超えるときに使う。表は確定まで誰からも引けず、書くのもこの取引だけなので、検証も予約も要らない。
+   * 中止を記録した後に届いた束は断る。受け付けると、掃除の済んだ表に行が残る (条件 6)。確定した後の再送も、新しい版を
+   * 上書きしないよう断る。同じ番号の再送は 1 回だけ適用する。
+   */
+  stageUnpublishedBatch(req: StagedBatch): HlcBytes {
+    return this.atomic(() => {
+      this.alive();
+      if (this.ended(req.txId)) throw new ConflictError("transaction ended");
+      const id = `${req.txId}/${req.batch}`;
+      const prior = this.ended(id);
+      if (prior?.decision === "commit") return prior.commitTs;
+      this.accept(true);
+      this.check(req, req.writeOps.map((op) => point(op.key)));
+      const commitTs = this.issue();
+      this.install(commitTs, req.writeOps, id);
+      this.finish(id, { decision: "commit", commitTs });
+      return commitTs;
+    });
   }
 
   /** 応答を失った 1PC の結果。退役した親に届いていた場合も、F まで再生した子が同じ答えを持つ。 */
@@ -807,9 +901,9 @@ export class RegionKernel {
   // ---- R2 への WAL と .sst ----
 
   // 凍結後に F まで流し切るため、退役前はどの状態でも読める。
-  readUnflushedWal(afterSeq: number, limit: number): WalEntry[] {
+  readUnflushedWal(afterSeq: number, limit: number, maxBytes?: number): WalEntry[] {
     this.present();
-    return this.store.readUnflushedWal(afterSeq, limit);
+    return this.store.readUnflushedWal(afterSeq, limit, maxBytes);
   }
   markWalFlushed(seq: number) {
     this.present();
@@ -819,6 +913,7 @@ export class RegionKernel {
     const retired = this.lifecycle === "retired";
     return {
       lifecycle: this.lifecycle,
+      span: this.owner.span,
       seq: retired ? 0 : this.store.seq,
       flushedSeq: retired ? 0 : this.store.flushedSeq,
     };
@@ -925,7 +1020,7 @@ export class RegionKernel {
       const sst = pinned ?? store.currentSst();
       // 選び直すのは重ねる版を減らすためなので、まだ R2 に届いていない分も数える。
       const newest = req.repin ? store.seq : store.flushedSeq;
-      if (!sst || (!pinned && newest - sst.seq > req.maxWalObjects)) {
+      if (!sst || (!pinned && newest - sst.seq > req.maxWalEntries)) {
         if (store.claimSst(req.buildId, this.sstLeaseMs, Math.min(SST_STALL_MS, this.sstLeaseMs))) return { status: "needs_sst" };
         // 誰かが作っている。使える .sst があれば古いまま読み、なければ終わるのを待たせる。
         if (!sst || req.repin) return { status: "building_sst" };
@@ -1142,8 +1237,10 @@ export type RegionMethod =
   | "openSchemaEpoch"
   | "pinBackfill"
   | "applyBackfillBatch"
+  | "applyUniqueBackfillBatch"
   | "sweepIndexBatch"
   | "sweepTableBatch"
+  | "stageUnpublishedBatch"
   | "readUnflushedWal"
   | "markWalFlushed"
   | "status"

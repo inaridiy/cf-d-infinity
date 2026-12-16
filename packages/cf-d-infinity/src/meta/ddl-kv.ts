@@ -36,16 +36,23 @@ export function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8A
   return { key, value: payload };
 }
 
+/** 一意索引 index の値が 2 行で重なったときの誤り。文面は SQLite と DML の検査 (exec/dml.ts) に揃える。 */
+export function uniqueViolation(table: TableSchema, { keyColumns }: IndexSchema): ConstraintError {
+  const names = keyColumns.map(({ slotIndex }) => `${table.name}.${table.columns.find((c) => c.slotIndex === slotIndex)?.name ?? "rowid"}`);
+  return new ConstraintError("UNIQUE constraint failed: " + names.join(", "));
+}
+
 /** 表の全キー。行とローカル索引 (d/) と、グローバル索引 (g/)・一意索引 (u/) の 3 区間で、キーの順に並ぶ。 */
 export function tableSpans(tableId: number): KeySpan[] {
   return [encodeDataTableSpan(tableId), encodeIndexTableSpan("global", tableId), encodeIndexTableSpan("unique", tableId)];
 }
 
 /**
- * CREATE UNIQUE INDEX が書くエントリ。新しい索引を持つ表の行だけを同一時刻で読み、他の表のキーには触れない (軸 B)。
- * 読み終わるまでに並行した更新は prepare で検出する。一意でない索引の作成と索引の削除は online-ddl.ts が行う。
+ * 取引の中の CREATE INDEX が書くエントリ (Q9)。新しい索引を持つ表の行だけを、取引の未確定の書込も含めて 1 つの時刻で読み、他の
+ * 表のキーには触れない (軸 B)。読んだ区間は確定時に検証されるので、並行した更新を見落とさない。索引は取引の手元の版では
+ * 最初から public で、以後の文が自分で保つ。取引の外の CREATE INDEX と DROP INDEX は online-ddl.ts が行う。
  */
-export async function uniqueIndexWrites(tx: TxnHandle, next: CatalogSnapshot): Promise<WriteOp[]> {
+export async function stagedIndexWrites(tx: TxnHandle, next: CatalogSnapshot): Promise<WriteOp[]> {
   const changes: WriteOp[] = [];
   const unique = new Set<string>();
   for (const table of next.tablesById.values()) {
@@ -57,9 +64,9 @@ export async function uniqueIndexWrites(tx: TxnHandle, next: CatalogSnapshot): P
       if (header(key)?.indexId !== 0) continue;
       for (const index of added) {
         const entry = indexEntry(table, index, value);
-        // NULL を含むキーには既に主キーが付いている。
+        // 一意でない索引のキーと、NULL を含む一意キーには、主キーが付いているので重ならない。
         const token = bytesToHex(entry.key);
-        if (unique.has(token)) throw new ConstraintError("UNIQUE constraint failed: " + table.name);
+        if (unique.has(token)) throw uniqueViolation(table, index);
         unique.add(token);
         changes.push({ kind: "put", ...entry });
       }
