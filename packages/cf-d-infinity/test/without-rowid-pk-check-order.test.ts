@@ -13,8 +13,10 @@
 import { describe, expect, it } from "vitest";
 import { onAll } from "./open/helpers";
 
-async function expectSame(setup: readonly string[], query: string): Promise<void> {
+/** 1 / 4 Region の結果が SQLite と同じで、SQLite の結果が期待した種類 (行かエラー) であることを確かめる。 */
+async function expectSame(setup: readonly string[], query: string, kind: "rows" | "error" = "rows"): Promise<void> {
   const r = await onAll(setup, query);
+  expect(kind === "rows" ? Array.isArray(r.sqlite) : typeof r.sqlite === "string").toBe(true);
   expect(r.oneRegion).toEqual(r.sqlite);
   expect(r.fourRegions).toEqual(r.sqlite);
 }
@@ -40,8 +42,9 @@ const shapes: Record<string, string> = {
     "CREATE TABLE w (a INTEGER, k TEXT, b INTEGER, v, UNIQUE (a), PRIMARY KEY (k), UNIQUE (b)) WITHOUT ROWID",
   "主キーが列の UNIQUE と表の UNIQUE の後 (表制約)":
     "CREATE TABLE w (a INTEGER UNIQUE, k TEXT, b INTEGER, v, UNIQUE (b), PRIMARY KEY (k)) WITHOUT ROWID",
+  // c は既定値 0 のまま入るので、複合主キー (k, c) は k が衝突するときだけ衝突する。
   "複合主キーが UNIQUE の間 (表制約)":
-    "CREATE TABLE w (a INTEGER, k TEXT, b INTEGER, v, UNIQUE (a), PRIMARY KEY (k, v), UNIQUE (b)) WITHOUT ROWID",
+    "CREATE TABLE w (a INTEGER, k TEXT, b INTEGER, v, c INTEGER DEFAULT 0, UNIQUE (a), PRIMARY KEY (k, c), UNIQUE (b)) WITHOUT ROWID",
   // 単一列 INTEGER の主キーは宣言位置に依らず最後に作られ、最初に検査される。
   "INTEGER 主キーが UNIQUE の前 (列制約)": "CREATE TABLE w (k INTEGER PRIMARY KEY, a INTEGER UNIQUE, b INTEGER UNIQUE, v) WITHOUT ROWID",
   "INTEGER 主キー ASC が UNIQUE の前 (列制約)":
@@ -59,10 +62,10 @@ describe.each(Object.entries(shapes))("%s", (_name, ddl) => {
   const key = (n: number) => (integerKey ? String(n) : `'k${n}'`);
   const setup = [ddl, `INSERT INTO w (a, k, b, v) VALUES (10, ${key(1)}, 100, 'r1'), (20, ${key(2)}, 200, 'r2'), (30, ${key(3)}, 300, 'r3')`];
   const triple = `(a, k, b, v) VALUES (20, ${key(1)}, 300, 'x')`;
-  const pkTarget = ddl.includes("PRIMARY KEY (k, v)") ? "k, v" : "k";
+  const pkTarget = ddl.includes("PRIMARY KEY (k, c)") ? "k, c" : "k";
 
   it("ABORT のエラー表示は最初に検査した制約", async () => {
-    await expectSame(setup, `INSERT INTO w ${triple}`);
+    await expectSame(setup, `INSERT INTO w ${triple}`, "error");
   });
 
   it("対象なし DO UPDATE は最初に衝突した行を更新する", async () => {
@@ -88,6 +91,6 @@ describe.each(Object.entries(shapes))("%s", (_name, ddl) => {
   });
 
   it("UPDATE が複数の制約で別々の行と衝突するときのエラー表示", async () => {
-    await expectSame(setup, `UPDATE w SET a = 20, k = ${key(1)}, b = 300 WHERE a = 30`);
+    await expectSame(setup, `UPDATE w SET a = 20, k = ${key(1)}, b = 300 WHERE a = 30`, "error");
   });
 });
