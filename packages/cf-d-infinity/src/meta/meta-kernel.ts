@@ -134,7 +134,13 @@ function mutate(state: CatalogState, op: CatalogDdlMutation): boolean {
       const t = table(op.oldName);
       if (!same(t.name, op.newName) && occupied(op.newName))
         throw new SqlError("table or index already exists: " + op.newName);
-      replace(t, { name: op.newName });
+      const oldPrefix = `sqlite_autoindex_${t.name}_`;
+      const indexes = t.indexes.map((idx) =>
+        !userIndex(idx) && idx.name.startsWith(oldPrefix)
+          ? { ...idx, name: `sqlite_autoindex_${op.newName}_${idx.name.slice(oldPrefix.length)}` }
+          : idx,
+      );
+      replace(t, { name: op.newName, indexes });
       break;
     }
     case "add_column": {

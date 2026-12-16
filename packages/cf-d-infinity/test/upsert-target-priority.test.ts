@@ -20,3 +20,42 @@ it("ON CONFLICT(k, r) は k 単独の UNIQUE も同じ行と衝突するとき�
   expect(r.oneRegion).toEqual(r.sqlite);
   expect(r.fourRegions).toEqual(r.sqlite);
 });
+
+it("ON CONFLICT(uniq) は別行の PK 衝突より対象 UNIQUE を優先して行 1 を更新する (Q5 発見ケース)", async () => {
+  const r = await onAll(
+    [
+      "CREATE TABLE t(pk INTEGER PRIMARY KEY, v INTEGER, uniq INTEGER UNIQUE)",
+      "INSERT INTO t VALUES (1, 1, 1), (2, 1, NULL)",
+      "INSERT INTO t VALUES (2, 1, 1) ON CONFLICT(uniq) DO UPDATE SET v = 2",
+    ],
+    "SELECT pk, v, uniq FROM t ORDER BY pk",
+  );
+  expect(r.oneRegion).toEqual(r.sqlite);
+  expect(r.fourRegions).toEqual(r.sqlite);
+});
+
+it("SimCluster でも RENAME TABLE 後の旧名再作成と改名後 autoindex の DROP 拒否が SQLite と一致する", async () => {
+  const r = await onAll(
+    [
+      "CREATE TABLE t1 (id INTEGER PRIMARY KEY, u TEXT UNIQUE)",
+      "INSERT INTO t1 VALUES (1, 'a')",
+      "ALTER TABLE t1 RENAME TO t2",
+      "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v TEXT UNIQUE)",
+      "INSERT INTO t1 VALUES (1, 'b')",
+    ],
+    "SELECT t2.u, t1.v FROM t2 JOIN t1 ON t2.id = t1.id",
+  );
+  expect(r.oneRegion).toEqual(r.sqlite);
+  expect(r.fourRegions).toEqual(r.sqlite);
+
+  const drop = await onAll(
+    [
+      "CREATE TABLE t1 (id INTEGER PRIMARY KEY, u TEXT UNIQUE)",
+      "ALTER TABLE t1 RENAME TO t2",
+    ],
+    "DROP INDEX sqlite_autoindex_t2_1",
+  );
+  expect(typeof drop.sqlite).toBe("string");
+  expect(drop.oneRegion).toEqual(drop.sqlite);
+  expect(drop.fourRegions).toEqual(drop.sqlite);
+});

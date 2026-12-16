@@ -175,9 +175,8 @@ describe("4 Region SimCluster 上の sqllogictest 厳密差分 (時計ずれ・m
   }, 120_000);
 
   it("slt_lang_aggfunc.test の既知差異は配置に依存せず、InMem・1 Region・4 Region で完全に同じになる", async () => {
-    // 既知差異 (test/open/aggregate-sum-text-real.test.ts 参照):
+    // 既知差異:
     // - 教材側: sum() 整数溢れ・total() の 17 桁表示など、SqliteOracle 自身も教材の期待値と食い違う 4 件。
-    // - エンジン側: 非数値 TEXT への sum() が INTEGER を返す (SQLite は REAL)。
     // - 走査順: ORDER BY のない group_concat() が rowid 順ではなく `d/` キー順 (slot16 ハッシュ順) で連結される。
     const fixture = "evidence/slt_lang_aggfunc.test";
     const inmem = summarize(await runSlt(fixture, new SqlEngine(new InMemTxnClient()), { strict: true }));
@@ -293,7 +292,7 @@ describe("実分散配置等価性: SqliteOracle = 1 Region = 4 Region = 8 Regio
         await s("INSERT INTO ev (k, v, r) VALUES (?, ?, ?)", "nosort", [
           i % 6 === 0 ? null : sqlText("k" + i),
           sqlInt(BigInt((i * 13) % 17)),
-          // 2 進で正確な値のみ使う。非正確な REAL の sum() は配置依存 (test/open/real-sum-placement.test.ts)。
+          // 実数和の配置一致は test/real-sum-placement.test.ts でも非2進値を含めて別途厳密検証している。
           { tag: "real", value: i / 4 },
         ]);
       }
@@ -329,15 +328,14 @@ describe("実分散配置等価性: SqliteOracle = 1 Region = 4 Region = 8 Regio
         ["SELECT k, v FROM ev WHERE k IN ('k1', 'k7', 'nope') ORDER BY k"],
         ["SELECT (SELECT max(bal) FROM acct) - (SELECT min(v) FROM ev)"],
         ["SELECT DISTINCT owner FROM acct ORDER BY owner"],
-        // 途中桁溢れの有無は SQLite では走査順依存のため、端点 2 行だけで型と値を見る (D∞ は全体和で判定)。total/avg の値は補償和の欠如で SQLite と異なる (test/open/real-sum-placement.test.ts)。
-        ["SELECT sum(bal), typeof(sum(bal)), typeof(total(bal)), typeof(avg(bal)) FROM acct WHERE owner IN ('eve', 'frank')"],
+        // 途中桁溢れの有無は SQLite では走査順依存のため、端点 2 行だけで型と値を見る (D∞ は全体和で判定)。
+        ["SELECT sum(bal), typeof(sum(bal)), total(bal), typeof(total(bal)), avg(bal), typeof(avg(bal)) FROM acct WHERE owner IN ('eve', 'frank')"],
       ];
       for (const [q, sort] of queries) await s(q, sort);
       // 以降の合計で途中桁溢れ (SQLite では走査順依存) を起こさないよう端点行を消す。
       await s("DELETE FROM acct WHERE owner IN ('eve', 'frank') RETURNING owner, bal", "rowsort");
 
       // UPSERT / OR REPLACE / RETURNING
-      // 複数の一意制約が同じ行と衝突する場合に対象 (k, r) を優先する規則は既知欠陥 (test/open/upsert-target-priority.test.ts)。
       await s("INSERT INTO ev (k, v, r) VALUES ('k1', 5, 9.5) ON CONFLICT(k) DO UPDATE SET v = v + excluded.v, r = excluded.r RETURNING k, v, r");
       await s("INSERT INTO ev (k, v, r) VALUES ('k4', 1, 0.5) ON CONFLICT DO NOTHING RETURNING k");
       await s("INSERT INTO ev (k, v, r) VALUES ('new', 1, 0.5) ON CONFLICT(k) DO UPDATE SET v = -1 RETURNING k, v");
@@ -546,8 +544,7 @@ describe("セッションと DDL の結合契約", () => {
     }
   });
 
-  // hidden rowid 表への明示 rowid 挿入 (`INSERT INTO h (rowid, v)`) は Binder が受理しない既知欠陥
-  // (test/open/hidden-rowid-explicit-insert.test.ts)。ここでは hidden rowid の自動採番と IPK の明示値を混ぜる。
+  // 明示 hidden rowid 挿入は test/hidden-rowid-explicit-insert.test.ts で別途検証。ここでは自動採番と IPK 明示値を混ぜる。
   it("明示 IPK の後の自動採番は Region をまたいでも衝突せず、SQLite と同じ値を採る (IPK / hidden rowid)", async () => {
     const env = new PlacementEnv();
     try {
