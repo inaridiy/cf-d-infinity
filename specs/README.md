@@ -8,10 +8,10 @@ v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋�
 | `q1_mvcc_storage_gc.qnt` | `latest` + `undo_<gen>` + `wal_<gen>(seq, c, batch)` の MVCC 可視性、逆順 `c` 適用下の `seq` フラッシュ、`DROP TABLE` 世代 GC、`born_ts`、墓標と `ended_txns` の GC | Phase 0・2 検査対象 |
 | `q2_txdo_2pc_serializable.qnt` | 1PC ＋ 固定 `TxDO` 2PC ＋ 短命永続 `Read-Intent` ＋ `Sync Finalize` ＋ HLC 再起動復旧 ＋ 時計のずれの下での不確実性窓と Read-Refresh | Phase 0・2 検査対象 |
 | `q3_split_lr_cutover.qnt` | `P → L, R` R2 事前水和 ＋ `seq` 追従 ＋ Drain ＋ `MetaDO` 2相 `SPLIT_COMMIT / SPLIT_ABORT` | Phase 0 検査対象 |
-| `q4_f1_online_ddl.qnt` | 不変 ID カタログ ＋ F1 式 4 段階オンライン DDL | Phase 2 検査対象 |
+| `q4_f1_online_ddl.qnt` | 不変 ID カタログ ＋ F1 式 4 段階オンライン DDL ＋ backfill の取消 ＋ 外した索引の掃除 | Phase 2 検査対象 |
 | `q5_unique_secondary_kv.qnt` | 統一キー空間 (`d/`・`g/`・`u/`) におけるセカンダリ／クロス Region `UNIQUE` 索引 | Phase 2 検査対象 |
 | `q6_r2_snapshot_mpp.qnt` | R2 `.sst` + `.wal` + 未フラッシュ `seq` 末尾の共通スナップショットと GC 非干渉 | Phase 3 検査対象 |
-| `q7_composite_system.qnt` | **複合モデル**：`TxDO 2PC × Read/Write Intent × P→L,R Split × DDL Epoch × DO 再起動 × 1PC の再送` の同時検証 | Phase 0・2 検査対象 |
+| `q7_composite_system.qnt` | **複合モデル**：`TxDO 2PC × Read/Write Intent × P→L,R Split × DDL (F1 の 2 版の窓と非オンライン) × DO 再起動 × 1PC の再送` の同時検証 | Phase 0・2 検査対象 |
 | `q8_mpp_exchange.qnt` | MPP の再実行時の冪等性、結果の原子的な公開、R2 Exchange の GC | Phase 3 検査対象 |
 
 ## 実行方法
@@ -31,7 +31,7 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
   打ち切るので、表示される状態数はワーカーの実行順で変わる。
 - **test** は `quint test` で各モデル内の決定的な実行列を検査する。検査器の異常終了、反例の欠落、
   テスト 0 件はいずれも失敗となる。
-- 最も重い Q2 は他のモデルと並行して検査し、結果を最後に表示する。
+- 最も重い Q2 と、Q7・Q8 は、残りのモデルと並行して検査し、結果を最後に表示する。
 
 単独で確認する場合は Java と Quint を PATH に置いて次のように実行する。最後の例は反例の手順を表示して非 0 で終了する。
 
@@ -39,6 +39,7 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 quint test q2_txdo_2pc_serializable.qnt
 quint verify --backend=tlc --verbosity=3 --invariant=compositeSafe q7_composite_system.qnt
 quint verify --backend=tlc --verbosity=3 --main=q2_wide_skew --invariant=safe q2_txdo_2pc_serializable.qnt
+quint verify --backend=tlc --verbosity=3 --main=q7_wide --invariant=compositeSafe q7_composite_system.qnt
 quint verify --backend=tlc --verbosity=3 --main=q2_red_read_through_intent \
   --invariant=serializable q2_txdo_2pc_serializable.qnt
 ```
@@ -162,18 +163,26 @@ B だけが見える。`causalReverseTest` がこの実行である。B の `rea
 
 2 行、スロット 2 つ、非一意索引 1 本を扱う。スロットは epoch を借りた Worker か、書込を予約した取引のどちらかを表す。
 epoch 1〜5 で索引を `absent → delete_only → write_only → reorg → public` と進め、その後は次の 3 通りに分かれる。
+`safe` の全探索は **182,908 状態**。
 
 - `rename`：T を U に改名し、次の epoch で新しい T を作る。
 - `recreate`：同名の表の DROP と CREATE を 1 つの epoch で公開する。旧表と新表が F1 の窓の中で隣り合う。
-- `index`：索引を `public → write_only → delete_only → absent` と外す。
+- `index`：索引を `public → write_only → delete_only → absent` と外し、残ったエントリを掃除する。
+
+どの計画でも、`reorg` の backfill を終える前なら `cancel` に移れる。大きすぎるエントリのように、何度やり直しても
+書けない行が見つかった場合である。途中まで書いたエントリを残したまま、`public` にはせずに
+`write_only → delete_only → absent` と外して掃除する。取消を知らない協調側の backfill は、その後も届く。
 
 DML は Q2 により確定時に原子的とみなし、書込集合を作った epoch の版に従って索引を更新する。
 
 `f1WindowSafe` は最新の epoch と、全スロットが持つ epoch の差が 1 以内であることを検査する。
 `publicIndexExact` は最新版か、まだ有効な 1 つ前の版で `public` の索引を、確定済みの行と過不足なく照合する。
 `noCrossTableCorruption` は、現在の名前から引ける表の行が全てその世代の表に向けて書かれたことを、`tableId` とは別の印で確かめる。
+`absentIndexEmpty` は、`absent` の公開後に掃除を終えたら、その索引のエントリが 1 件も残っていないことを検査する。
+その時点では 1 つ前の `delete_only` の保持者がまだ残っていて、後から行を消すことがある。
 `noPublicWithConcurrentDml` は、両方の行をスナップショットに含む backfill と、その後の行の更新・削除、改名、
-同名の表の再作成を 1 回の実行で確認する。
+同名の表の再作成を 1 回の実行で確認する。`noCancelledCleanup` は、取り消した索引のエントリを実際に消して掃除を終えた後に、
+`delete_only` で予約した DELETE がまだ確定を待つ状態に到達する。
 
 実装は次の条件を満たす必要がある。どれを外しても `publicIndexExact` の反例が出ることを、モデルを一時的に変えて確かめた。
 
@@ -184,6 +193,21 @@ DML は Q2 により確定時に原子的とみなし、書込集合を作った
   索引キーの不在だけを見る検査では、消えた行のエントリを書き戻してしまう。
 - **S より新しい墓標は、backfill の再送が止まるまで GC しない。** S を読取 pin と同様に `lowWater` の下限とする。
 
+索引を外して掃除する側の条件は次のとおり。どれを外しても `absentIndexEmpty` の反例が出ることを、同じ方法で確かめた。
+
+- **掃除は `absent` の公開後に始める。** それより前は `write_only` の保持者が残っているので、読み終えた範囲に
+  エントリが増える。`absent` を公開できるのは、その保持者の借用と予約が全て消えた後である。
+- **掃除の時刻 `sweepTs` も、`write_only` の保持者が消えた後に決める。** 走査だけを遅らせても、1 段早く決めた時刻の墓標は、
+  それより新しいエントリに負けて消せない。
+- **外す側でも `delete_only` を省かない。** `write_only` から直接 `absent` に進むと、`absent` の公開後も
+  `write_only` の保持者がエントリを書く。取り消した `reorg` から直接 `absent` に進む場合も同じである。
+- **backfill は `absent` の公開までに閉じる。** 取消を知らない協調側の再送が掃除の後に届くと、まだ書かれたことのない
+  エントリは墓標もないので書き込まれてしまう。公開と同時に閉じれば足りる (238,972 状態)。
+  実装は、各 Region が `reorg` の次の版を開く時点で閉じる。
+
+取消では、`write_only` を省いて `reorg` から `delete_only` に進んでも `safe` は保たれる (216,017 状態)。
+公開したことのない索引を読む版はないためである。実装は段数を減らさず、公開済みの索引を外す場合と同じ道を通る。
+
 失効した epoch の予約・索引読取・backfill の再送は、RegionDO が epoch を見て拒否すると仮定する。次の 3 点は検査していない。
 
 - **DDL を含む直列化。** F1 の窓が保証するのは行と索引の一致だけである。`recreateTest` では、新しい T の公開後に
@@ -191,8 +215,8 @@ DML は Q2 により確定時に原子的とみなし、書込集合を作った
   失わないためには、Q7 の DDL のように旧 epoch の予約を止め、既存の intent を解決してから公開する必要がある。
 - **UNIQUE 索引の構築。** 既存の行と新しい行の重複は、backfill が同じ `u/` キーに別の pk を見つけて初めて分かる。
   墓標と同じ時刻順の適用では新しい版に負けて重複を見落とすので、構築を失敗させる手順を別に検証する。
-- **旧表と外した索引の物理削除。** 索引を外す側の `delete_only` を省いても上の条件は破れない。
-  この段階が要るのは残ったエントリを回収するためで、その手順は扱っていない。
+  一意索引を外す間に、まだ有効な `public` の版が重複を断り続けることも検査していない。
+- **旧表の物理削除。** `DROP TABLE` で外した表の行と索引を回収する手順は扱っていない。
 
 ### Q5 — I5、行と索引の原子的な更新
 
@@ -244,26 +268,77 @@ Q3 の親の凍結から退役までを 1 手にまとめ、`F=2,3` で P から
 4. 親の退役後も `pinSst` と対応する WAL を保護し、`lowWater` は `pinTs` を超えないようにする。
    pin が失効した試行の出力は全て捨て、同じ T で取得し直す。旧経路と新経路の結果を足し合わせない。
 
+**オンライン DDL と並行する走査の契約。** 上の順序は、`tailSeq` を固定した後に `pinTs` 以下の版が届かないことに依存する。
+索引のキーだけは、この前提が成り立たない。F1 の `reorg` の backfill (`installBackfillInTransaction`) は時刻 S の版を、
+`absent` の掃除 (`eraseInTransaction`) は時刻 `sweepTs` の墓標を、どちらも過去の時刻のまま新しい `seq` で書く。
+`tailSeq` の固定より後に届けば、`pinTs` で見えるはずの版が固定した入力から漏れる。
+そこで Tier 2/3 の走査は、必ず次の順で始める。
+
+1. **`CatalogSnapshot(E)` を最初に取る。** 時刻を先に決めると、その後に `public` になった索引を使ってしまう。
+   S が `pinTs` より後なら、backfill したエントリは `pinTs` では見えず、行がないものと取り違える。
+2. **E で `public` の索引と、`d/` の行 (`kind=0`) だけを計画し、読む。** E にある表の行が、過去の時刻で書かれることはない。
+   ローカル索引は行と同じ `d/` の区間に並ぶので、`.sst` と WAL を区間ごと読む場合も `kind` で選り分ける。
+   E で `reorg` や `absent` の索引には、`pinTs` を決めた後も S や `sweepTs` の版が届くので、以下の検査では守れない。
+3. **`pinTs` と `tailSeq` を取る全ての Region で E を検査する。** Region は E を開くときに backfill を閉じ、
+   時計を `drainedTs(E)` まで進める。`drainedTs(E)` は S より後の時刻なので、E を受け付けた Region が発行する時刻は
+   `pinTs >= drainedTs(E) > S` を満たす。E で `public` の索引へ過去の時刻で書く要求は、`tailSeq` を固定した後には届かない。
+   Split の子も、凍結した親の版の範囲と時計を継ぐので同じことが言える (Q7)。
+
+E を締め切った Region は要求を断る。この検査を省くと、外して掃除まで終えた索引を `public` とみなして読み、
+エントリがないことを行がないことと取り違える。1 つの Region でも断れば、取得済みの pin と出力を全て捨て、カタログから取り直す。
+pin を取る Region は自分の時計を `pinTs` まで進める。E の検査を通った後に DDL が進んで索引を外しても、
+`sweepTs` は全 Region の時計より後に決まるので `pinTs < sweepTs` となり、掃除の墓標は `pinTs` の結果を変えない。
+過去の時刻を指定して読む場合は、`pinTs >= drainedTs(E)` を別に確かめ、満たさなければ索引を使わずに行を読む。
+
+この契約は Q4 の段階と Q7 の範囲の継承から導いたもので、索引も DDL も持たない Q6 のモデルでは検査していない。
+
 ### Q7 — I2・I3・I4、取引と保守操作の組合せ
 
 P に x,z、Q に y を置き、P を L(x) と R(z) に分ける。取引 1 は y を読み x,y を書く。
 取引 2 は x を読み y を書く。両取引が Q に書くため C の順序を決定順で表せる。
 取引 3 は z だけを書く 1PC で、決定を覚える TxDO を持たない。
 Q2 の検証区間を読んだ版集合の一致、Q3 の水和と追従を凍結時の最終像のコピーに縮約する。
-DDL は 1 回だけ新規 prepare を止め、既存の intent が解決してから所有者とカタログの epoch を進める。
-予約中の Split と DDL は相互に排除する。F1 の各段階は Q4 で扱う。
+`compositeSafe` の全探索は **2,191,545 状態**。
 
-`compositeSafe` は次の 5 条件を同時に検査する。
+各 Region は、epoch が `[minSchema, schema]` の要求だけを受け付ける。DDL は最大 2 回で、毎回どちらかを選ぶ。
+
+- **非オンライン DDL** は新規 prepare を止め、既存の intent が全て解決してから、所有者とカタログを
+  `minSchema = schema` の新しい版へ一斉に進める。予約中の Split とも、オンライン DDL とも相互に排除する。
+- **オンライン DDL** は F1 の 1 段で、Split のどの時点とも並行する。E から E+1 へは、全区間の `fence`
+  (E より前の版を締め切り、その版の予約が残っていれば応じたことにしない)、全区間の `open` (E+1 を受け付け始める)、
+  カタログの公開の順に進む。索引の中身は Q4 で扱い、ここでは受け付ける版の範囲だけを追う。
+
+Worker は公開済みのどの版でも要求を送れる。借用の期限は仮定せず、古い版を断るのは Region だけとする。
+DDL の協調側が覚えるのは、どの区間が応じたかだけである。凍結前の P の応答は L と R の分も兼ね、子の状態を確かめ直さない。
+
+`compositeSafe` は次の 6 条件を同時に検査する。
 
 | 条件 | 照合対象 |
 |---|---|
 | `serializable` | 各読取と、それより先に確定した書込の集合 |
 | `atomicOutcome` | 各確定書込の実在、または未適用 intent を解決する元の所有者の存在。1PC の適用回数と応答した確定時刻 |
 | `noDuplicateRowOwnership` | 古い経路を含め、各キーの行を返すノードがちょうど 1 つ |
-| `schemaMonotonic` | 所有者とカタログの epoch、取引の開始時と決定時の epoch |
+| `schemaMonotonic` | 公開中の版を全所有者が受け付け、カタログが締め切った版は所有者も受け付けず、その版の予約も残っていない |
+| `f1WindowSafe` | 全所有者が受け付ける版、公開中の版、未解決の予約の版が、隣り合う 2 つに収まる。子の範囲が凍結した親より戻らず、締め切った版の 1PC も確定しない |
 | `postCommitVisible` | 経路を引き直し、現所有者の時計で読める最新の確定順 |
 
-`noJourney` は取引 1 の ACK 喪失、TxDO と RegionDO の再起動、Split、DDL、子を使う取引 2 の成功を同じ実行で確認する。
+`noOnlineSplit` は、P が `[1, 2]` のまま凍結し、子がそれを継いで `[2, 3]` まで進み、カタログが 3 になった後も
+L に版 2 の予約が残る状態に到達する。`noJourney` は取引 1 の ACK 喪失、TxDO と RegionDO の再起動、Split、
+非オンライン DDL、子を使う取引 2 の成功を同じ実行で確認する。状態数を抑えるため、オンライン DDL を除いた
+`q7_offline_ddl` で調べる。この構成だけの `compositeSafe` も常設で全探索する (327,504 状態)。
+
+常設の検査では、以後の動作に影響しない履歴 (再起動の記録、終わった取引の版と経路) を残さず、DDL の協調側の再開も省く。
+両方を含む `q7_wide` も 24,446,965 状態 (約 6 分) を探索して違反がないことを確かめた。
+
+版の範囲について、実装は次の条件を満たす必要がある。1 つずつ外すと、`compositeSafe` の反例が出る。
+
+- **子は、凍結した親の `minSchema` と `schema` の両方を継ぐ。** 子を作るときに渡す予約時の epoch や、水和した時点の値は
+  使えない。その後に P が応じた `fence` と `open` は送り直されないので、子だけが締め切った版を受け付ける。
+  `q7_red_split_loses_f1_window` の `noStaleWrite` では、カタログが 3 になった後に、版 1 の 1PC が R で確定する。
+  片方だけを継いでも破れる。
+- **凍結した親は `fence` も `open` も断る。** 子が範囲を継いだ後に親だけが応じると、その応答は子の分を兼ねられない。
+- **`fence` には、締め切った版の予約が全て解決してから応じる。** 受付を断つだけでは、予約済みの取引が後から確定する。
+- **全区間が `fence` に応じてから `open` を送り、全区間が `open` に応じてからカタログを公開する。**
 
 退役した親は `deleteAll()` で行も `ended_txns` も消すので、応答を失った取引の結果は別の場所で確かめる。
 
@@ -336,6 +411,7 @@ QueryDO の停止中もワーカーは進み、再開時には永続 manifest �
 | `q4_red_two_step_epoch_drift` | `f1WindowSafe`、`publicIndexExact` | 旧 epoch の保持者を待たずに次の版を公開 |
 | `q4_red_backfill_clobbers_delete` | `publicIndexExact` | S より新しい墓標を無視して書き戻す |
 | `q4_red_reuse_table_id` | `noCrossTableCorruption` | 再作成で `tableId` を再利用し、旧版の書込が新しい表に入る |
+| `q4_red_sweep_before_absent` | `absentIndexEmpty` | `write_only` の保持者が残る `delete_only` の公開時に掃除を始め、読み終えた範囲に後からエントリが増える |
 | `q5_red_no_unique_read_check` | `uniqueEnforced` | `u/` の読取を記録も検証もしない |
 | `q5_red_null_collides` | `lookupMatchesScan` | NULL の `u/` キーに pk を付けない |
 | `q5_red_forgot_old_index_delete` | `lookupMatchesScan` | UPDATE が古い `g/`・`u/` を消さない |
@@ -346,6 +422,7 @@ QueryDO の停止中もワーカーは進み、再開時には永続 manifest �
 | `q6_red_split_double_or_miss` | `snapshotEquivalence` | 退役した親の結果に新経路の子の結果を足す |
 | `q7_red_cutover_with_intent` | `atomicOutcome` | 未解決のまま切替。別途 `noLostHalf` で Q だけに書かれた状態も確認（#85） |
 | `q7_red_ddl_ignores_split` | `schemaMonotonic` | 予約中に DDL を公開し古い epoch の子が稼働（CE-7） |
+| `q7_red_split_loses_f1_window` | `f1WindowSafe` | 子が凍結した親の範囲を継がず、予約時の epoch のまま受け付ける。別途 `noStaleWrite` で 2 つ前の版の書込が確定することも確認 |
 | `q7_red_stale_route_double_read` | `noDuplicateRowOwnership` | 親と子が同時に行を返す（#83） |
 | `q7_red_lost_1pc_outcome_on_split` | `atomicOutcome` | 子が 1PC の結果を引き継がず、再送を 2 回目として適用 |
 | `q8_red_unscoped_exchange_path` | `exactlyOnceContribution` | パスから `attemptId` を省き、別試行の PUT が勝者の出力を上書き |

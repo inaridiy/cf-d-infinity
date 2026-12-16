@@ -70,25 +70,25 @@ tests() {
   fi
 }
 
+# 時間のかかるモデルは、残りのモデルと並行して別の組で検査し、結果を最後に出す。
+lane_pids=(); lane_logs=()
+lane() {
+  local log
+  log=$(mktemp)
+  (
+    pass=0; fail=0
+    use_free_port
+    "$1"
+    [ "$fail" -eq 0 ]
+  ) >"$log" 2>&1 &
+  lane_pids+=($!); lane_logs+=("$log")
+}
+trap 'kill "${lane_pids[@]}" 2>/dev/null; rm -f "${lane_logs[@]}"' EXIT
+
 echo "== D∞ v2 Quint/TLC verification =="
 
-q1=q1_mvcc_storage_gc
-green "$q1.qnt" "$q1" safe
-red "$q1.qnt" q1_red_flush_by_c walComplete
-red "$q1.qnt" q1_red_gc_early snapshotExact
-red "$q1.qnt" q1_red_ignore_tombstone snapshotExact
-red "$q1.qnt" q1_red_gc_tombstone_early snapshotExact
-red "$q1.qnt" q1_red_wrong_born_ts snapshotExact
-red "$q1.qnt" q1_red_gc_ended_early appliedOnce
-witness "$q1.qnt" "$q1" noLateRead
-tests "$q1.qnt" "$q1"
-
 q2=q2_txdo_2pc_serializable
-# 最も重い Q2 は残りのモデルと並行して検査し、結果を最後に出す。Q1 を先に終えるので、初回の Apalache の取得は重ならない。
-q2_log=$(mktemp)
-(
-  pass=0; fail=0
-  use_free_port
+check_q2() {
   green "$q2.qnt" "$q2" safe
   red "$q2.qnt" q2_red_no_read_intent serializable
   red "$q2.qnt" q2_red_async_finalize postCommitVisible
@@ -106,10 +106,46 @@ q2_log=$(mktemp)
   witness "$q2.qnt" "$q2" noAbort
   witness "$q2.qnt" "$q2" noReadRefresh
   tests "$q2.qnt" "$q2"
-  [ "$fail" -eq 0 ]
-) >"$q2_log" 2>&1 &
-q2_pid=$!
-trap 'kill "$q2_pid" 2>/dev/null; rm -f "$q2_log"' EXIT
+}
+
+q7=q7_composite_system
+q8=q8_mpp_exchange
+check_q7_q8() {
+  green "$q7.qnt" "$q7" compositeSafe
+  red "$q7.qnt" q7_red_cutover_with_intent atomicOutcome
+  witness "$q7.qnt" q7_red_cutover_with_intent noLostHalf
+  red "$q7.qnt" q7_red_ddl_ignores_split schemaMonotonic
+  red "$q7.qnt" q7_red_split_loses_f1_window f1WindowSafe
+  witness "$q7.qnt" q7_red_split_loses_f1_window noStaleWrite
+  red "$q7.qnt" q7_red_stale_route_double_read noDuplicateRowOwnership
+  red "$q7.qnt" q7_red_lost_1pc_outcome_on_split atomicOutcome
+  witness "$q7.qnt" "$q7" noOnlineSplit
+  green "$q7.qnt" q7_offline_ddl compositeSafe
+  witness "$q7.qnt" q7_offline_ddl noJourney
+  tests "$q7.qnt" q7_wide
+
+  green "$q8.qnt" "$q8" safe
+  red "$q8.qnt" q8_red_unscoped_exchange_path exactlyOnceContribution
+  red "$q8.qnt" q8_red_double_count_retry exactlyOnceContribution
+  red "$q8.qnt" q8_red_publish_before_all_tasks atomicResultPublish
+  red "$q8.qnt" q8_red_gc_active_attempt exchangeSafeGc
+  witness "$q8.qnt" "$q8" noRecovery
+  tests "$q8.qnt" "$q8"
+}
+
+q1=q1_mvcc_storage_gc
+green "$q1.qnt" "$q1" safe
+# 初回の Apalache の取得が重ならないように、最初の 1 件が終わってから始める。
+lane check_q2
+lane check_q7_q8
+red "$q1.qnt" q1_red_flush_by_c walComplete
+red "$q1.qnt" q1_red_gc_early snapshotExact
+red "$q1.qnt" q1_red_ignore_tombstone snapshotExact
+red "$q1.qnt" q1_red_gc_tombstone_early snapshotExact
+red "$q1.qnt" q1_red_wrong_born_ts snapshotExact
+red "$q1.qnt" q1_red_gc_ended_early appliedOnce
+witness "$q1.qnt" "$q1" noLateRead
+tests "$q1.qnt" "$q1"
 
 q3=q3_split_lr_cutover
 green "$q3.qnt" "$q3" safe
@@ -129,7 +165,9 @@ red "$q4.qnt" q4_red_two_step_epoch_drift f1WindowSafe
 red "$q4.qnt" q4_red_two_step_epoch_drift publicIndexExact
 red "$q4.qnt" q4_red_backfill_clobbers_delete publicIndexExact
 red "$q4.qnt" q4_red_reuse_table_id noCrossTableCorruption
+red "$q4.qnt" q4_red_sweep_before_absent absentIndexEmpty
 witness "$q4.qnt" "$q4" noPublicWithConcurrentDml
+witness "$q4.qnt" "$q4" noCancelledCleanup
 tests "$q4.qnt" "$q4"
 
 q5=q5_unique_secondary_kv
@@ -150,30 +188,14 @@ red "$q6.qnt" q6_red_split_double_or_miss snapshotEquivalence
 witness "$q6.qnt" "$q6" noMixedScan
 tests "$q6.qnt" "$q6"
 
-q7=q7_composite_system
-green "$q7.qnt" "$q7" compositeSafe
-red "$q7.qnt" q7_red_cutover_with_intent atomicOutcome
-witness "$q7.qnt" q7_red_cutover_with_intent noLostHalf
-red "$q7.qnt" q7_red_ddl_ignores_split schemaMonotonic
-red "$q7.qnt" q7_red_stale_route_double_read noDuplicateRowOwnership
-red "$q7.qnt" q7_red_lost_1pc_outcome_on_split atomicOutcome
-witness "$q7.qnt" "$q7" noJourney
-tests "$q7.qnt" "$q7"
-
-q8=q8_mpp_exchange
-green "$q8.qnt" "$q8" safe
-red "$q8.qnt" q8_red_unscoped_exchange_path exactlyOnceContribution
-red "$q8.qnt" q8_red_double_count_retry exactlyOnceContribution
-red "$q8.qnt" q8_red_publish_before_all_tasks atomicResultPublish
-red "$q8.qnt" q8_red_gc_active_attempt exchangeSafeGc
-witness "$q8.qnt" "$q8" noRecovery
-tests "$q8.qnt" "$q8"
-
-wait "$q2_pid"; q2_rc=$?
-cat "$q2_log"
-pass=$((pass + $(grep -c '^  ok ' "$q2_log")))
-fail=$((fail + $(grep -c '^  FAIL ' "$q2_log")))
-if [ "$q2_rc" -ne 0 ] && ! grep -q '^  FAIL ' "$q2_log"; then bad "$q2 (aborted)"; fi
+for i in "${!lane_pids[@]}"; do
+  log=${lane_logs[$i]}
+  wait "${lane_pids[$i]}"; rc=$?
+  cat "$log"
+  pass=$((pass + $(grep -c '^  ok ' "$log")))
+  fail=$((fail + $(grep -c '^  FAIL ' "$log")))
+  if [ "$rc" -ne 0 ] && ! grep -q '^  FAIL ' "$log"; then bad "lane $((i+1)) (aborted)"; fi
+done
 
 printf '\nPassed: %d, Failed: %d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
