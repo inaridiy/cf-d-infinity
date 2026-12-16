@@ -21,9 +21,9 @@ module protocol {
   pure val zero = Map(1 -> 0, 2 -> 0)
   type Times = int -> int
   // prior は最初の読取の時点で OK 済みだった取引。実時間の順序の照合だけに使う。
-  type Tx = { state: str, start: int, limit: int, bump: int, seen: Times, prior: Set[int],
+  type Tx = { met: Set[int], state: str, start: int, limit: int, bump: int, seen: Times, prior: Set[int],
               prep: Times, c: int, result: Times, ack: Set[int], retried: bool, ok: bool }
-  pure val fresh = { state: "idle", start: 0, limit: 0, bump: 0, seen: regions.mapBy(r => unread),
+  pure val fresh = { met: Set(), state: "idle", start: 0, limit: 0, bump: 0, seen: regions.mapBy(r => unread),
                      prior: Set(), prep: zero, c: 0, result: zero, ack: Set(), retried: false, ok: false }
   var workload: str
   var tx: int -> Tx
@@ -80,21 +80,42 @@ module protocol {
     val first = x.state == "idle"
     val t = if (first) issue(r) else x.start
     // 窓より後の版が最新でも、その下に窓の中の版があり得る。最新版だけの判定では見落とす。
-    val newest = if (fault == "latestOnly" and rows.get(r).exists(j => tx.get(j).c > x.limit)) 0 else
+    val newest = if (x.met.contains(r)) 0 else if (fault == "latestOnly" and rows.get(r).exists(j => tx.get(j).c > x.limit)) 0 else
       rows.get(r).fold(0, (h, j) =>
         if (tx.get(j).c > t and tx.get(j).c <= x.limit) hi(h, tx.get(j).c) else h)
     all {
       first or x.state == "open", x.bump == 0, reads(i, r), x.seen.get(r) == unread,
       settled(r, t) or fault == "dirtySnapshot",
       if (newest > 0 and fault != "skipUncertain") all {
-        tx' = tx.set(i, { ...x, bump: newest }), clock' = clock,
+        tx' = tx.set(i, { ...x, bump: newest, met: x.met.union(Set(r)) }), clock' = clock,
       } else all {
-        tx' = tx.set(i, { ...x, state: "open", start: t, seen: x.seen.set(r, visible(r, t)),
+        tx' = tx.set(i, { ...x, met: x.met.union(Set(r)), state: "open", start: t, seen: x.seen.set(r, visible(r, t)),
                           limit: if (first) maxReadTs(t) else x.limit,
                           prior: if (first) ids.filter(j => tx.get(j).ok) else x.prior }),
         // 以後この Region で発行する予約と確定を readTs より後にする。
         clock' = clock.set(r, hi(clock.get(r), t)),
       },
+      workload' = workload, rows' = rows, wall' = wall,
+    }
+  }
+  action pinned(i: int, r: int): bool = {
+    val x = tx.get(i)
+    val t = issue(r)
+    all {
+      x.state == "idle", reads(i, r),
+      tx' = tx.set(i, { ...x, state: "open", start: t, limit: maxReadTs(t), met: Set(r),
+                        prior: ids.filter(j => tx.get(j).ok) }),
+      clock' = clock.set(r, t), workload' = workload, rows' = rows, wall' = wall,
+    }
+  }
+  action probe(i: int, r: int): bool = {
+    val x = tx.get(i)
+    val newest = rows.get(r).fold(0, (h, j) =>
+        if (tx.get(j).c > x.start and tx.get(j).c <= x.limit) hi(h, tx.get(j).c) else h)
+    all {
+      x.state == "open", x.bump == 0, reads(i, r), x.seen.get(r) == unread, not(x.met.contains(r)),
+      tx' = tx.set(i, { ...x, bump: newest, met: x.met.union(Set(r)) }),
+      clock' = if (newest > 0) clock else clock.set(r, hi(clock.get(r), x.start)),
       workload' = workload, rows' = rows, wall' = wall,
     }
   }
@@ -129,7 +150,7 @@ module protocol {
   def valid(i, r) = and {
     not(conflict(i, r)),
     (fault == "noEmpty" and reads(i, r) and tx.get(i).seen.get(r) == -1) or
-      not(changed(r, tx.get(i).start, stamp(i, r))),
+      not(reads(i, r)) or not(changed(r, tx.get(i).start, stamp(i, r))),
   }
   def ready(i) = tx.get(i).state == "open" and
     regions.forall(r => not(reads(i, r)) or tx.get(i).seen.get(r) != unread)
@@ -229,7 +250,7 @@ module protocol {
     any {
       refresh(i),
       nondet r = regions.oneOf()
-      read(i, r),
+      any { read(i, r), probe(i, r), pinned(i, r) },
     },
     nondet i = ids.oneOf()
     any {
