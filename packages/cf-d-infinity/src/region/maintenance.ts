@@ -14,8 +14,9 @@
 
 import { NotOwnerError } from "../errors";
 import { decodeHlc, DEFAULT_MAX_CLOCK_OFFSET_MS, encodeHlc, type HlcBytes } from "../hlc";
+import type { MetaRpc } from "../meta/meta-kernel";
 import type { R2BucketBackend } from "../r2/r2-backend";
-import { buildRegionSst, flushRegionWalToR2 } from "../r2/wal-sst";
+import { buildRegionSst, collectRegionGarbage, flushRegionWalToR2 } from "../r2/wal-sst";
 import type { Runtime } from "../runtime";
 import type { SqliteKvBackend } from "../storage/backend";
 import { OUTCOME_RETENTION_MS, type Lifecycle, type RegionKernel, type RegionRpc } from "./region-kernel";
@@ -42,6 +43,8 @@ export interface RegionMaintenanceOptions {
   readonly flushDelayMs?: number;
   readonly idleTickMs?: number;
   readonly gcLimit?: number;
+  /** R2 の古い .sst・WAL・退役済み祖先の回収に使う MetaDO (省略時は DO 内 GC のみ)。 */
+  readonly meta?: () => MetaRpc;
 }
 
 export interface MaintenanceReport {
@@ -52,6 +55,8 @@ export interface MaintenanceReport {
   readonly dropped: number;
   readonly tombstones: number;
   readonly ended: number;
+  /** R2 から回収したオブジェクト数。 */
+  readonly r2Deleted: number;
   /** 次のアラームの時刻 (DO の時計)。null なら止める。 */
   readonly nextAtMs: number | null;
 }
@@ -113,7 +118,7 @@ export class RegionMaintenance {
     const { regionId, r2, runtime } = this;
     const wall = runtime.now();
     const lifecycle = this.kernel().lifecycle;
-    const idle = { flushedSeq: 0, sst: null, dropped: 0, tombstones: 0, ended: 0 };
+    const idle = { flushedSeq: 0, sst: null, dropped: 0, tombstones: 0, ended: 0, r2Deleted: 0 };
     if (lifecycle === "retired") return { lifecycle, ...idle, nextAtMs: null };
     if (lifecycle === "hydrating") return { lifecycle, ...idle, nextAtMs: wall + this.idleTickMs };
 
@@ -123,6 +128,7 @@ export class RegionMaintenance {
     let dropped = 0;
     let tombstones = 0;
     let ended = 0;
+    let r2Deleted = 0;
     try {
       flushedSeq = await flushRegionWalToR2(rpc, r2, regionId);
       if (flushedSeq - (this.get("last_sst_seq") ?? 0) >= this.sstEvery) {
@@ -139,12 +145,15 @@ export class RegionMaintenance {
         while (dropped < this.gcLimit && region.store.gcOldestGeneration(retention, pin)) dropped++;
         tombstones = region.store.gcTombstones(this.gcLimit);
         ended = region.gcEndedTxns(undefined, this.gcLimit);
+        if (this.opts.meta) {
+          r2Deleted = (await collectRegionGarbage({ rpc, meta: this.opts.meta(), r2 }, regionId)).deleted;
+        }
       }
     } catch (e) {
       // 途中で退役したか、まだ公開されていない。次の実行が状態を見直す。
       if (!(e instanceof NotOwnerError)) throw e;
     }
-    return { lifecycle: this.kernel().lifecycle, flushedSeq, sst, dropped, tombstones, ended, nextAtMs: this.nextAt(wall, dropped, tombstones, ended) };
+    return { lifecycle: this.kernel().lifecycle, flushedSeq, sst, dropped, tombstones, ended, r2Deleted, nextAtMs: this.nextAt(wall, dropped, tombstones, ended) };
   }
 
   /** 次のアラームの時刻。tick の後と、tick が失敗したとき (再試行) に使う。 */
@@ -161,9 +170,9 @@ export class RegionMaintenance {
       this.set("last_active_ms", wall);
     }
     const lastActive = this.get("last_active_ms") ?? wall;
-    // 書込から、旧版 (保持期間) と確定結果 (OUTCOME_RETENTION_MS) が回収できるまでは回し続ける。backfill の固定がある間も。
+    // 書込から、旧版 (保持期間) と確定結果 (OUTCOME_RETENTION_MS) が回収できるまでは回し続ける。backfill や R2 祖先の掃除がある間も。
     const horizon = Math.max(this.retentionMs, OUTCOME_RETENTION_MS) + this.idleTickMs;
-    if (wall - lastActive < horizon || region.store.backfillPin) return wall + this.idleTickMs;
+    if (wall - lastActive < horizon || region.store.backfillPin || region.r2Ancestors().length > 0) return wall + this.idleTickMs;
     return null;
   }
 }

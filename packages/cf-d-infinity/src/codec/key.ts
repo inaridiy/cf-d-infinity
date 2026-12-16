@@ -57,7 +57,7 @@ export const KEY_PREFIX_GLOBAL_INDEX = 0x67; // 'g'
 export const KEY_PREFIX_UNIQUE_INDEX = 0x75; // 'u'
 
 const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
+const utf8Decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
 // 単一スレッド同期変換用の共有スクラッチバッファ (float64 ↔ uint64 ビット変換で都度確保を避ける)
 const scratchBuf = new ArrayBuffer(8);

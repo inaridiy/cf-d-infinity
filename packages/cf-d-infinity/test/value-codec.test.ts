@@ -746,4 +746,11 @@ describe("Lossless binary row codec (encodeRow / decodeRow)", () => {
     expect(() => encodeKeyValue({ tag: "int", value: INT64_MAX + 1n })).toThrow(RangeError);
     expect(() => encodeKeyValue({ tag: "int", value: INT64_MIN - 1n })).toThrow(RangeError);
   });
+
+  it("preserves leading UTF-8 BOM (U+FEFF) in row and key codecs", () => {
+    const bom = sqlText("\ufeffabc");
+    expect(decodeRow(encodeRow([bom]))).toEqual([bom]);
+    const enc = encodeKeyTuple([bom], ["ASC"], ["BINARY"]);
+    expect(decodeKeyTuple(enc, 1, 0, ["ASC"]).values).toEqual([bom]);
+  });
 });

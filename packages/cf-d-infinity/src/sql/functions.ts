@@ -27,7 +27,7 @@ import {
 import { EMPTY_EVAL_CTX, comparisonAffinity, type EvalContext } from "./expr-ir";
 
 const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
+const utf8Decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
 export const TWO_POW_63_FLOAT = 9223372036854775808.0;
 export const NEG_TWO_POW_63_FLOAT = -9223372036854775808.0;

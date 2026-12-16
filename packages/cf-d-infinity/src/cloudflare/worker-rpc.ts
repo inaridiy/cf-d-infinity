@@ -140,6 +140,13 @@ export const REGION_METHODS = [
   "markWalFlushed",
   "status",
   "exportSnapshotPage",
+  "registerSst",
+  "holdSnapshot",
+  "acquireSnapshotPin",
+  "releaseSnapshotPin",
+  "r2Retention",
+  "r2Ancestors",
+  "forgetR2Ancestor",
   "installSnapshotPage",
   "applyReplay",
   "inheritClockFloor",
@@ -166,6 +173,9 @@ export const REGION_WRITE_METHODS: ReadonlySet<string> = new Set<RegionMethod>([
   "installSnapshotPage",
   "applyReplay",
   "inheritClockFloor",
+  "registerSst",
+  "holdSnapshot",
+  "acquireSnapshotPin",
 ]);
 
 export const META_METHODS = [

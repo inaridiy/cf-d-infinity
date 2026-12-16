@@ -32,7 +32,7 @@ const ROW_TAG_TEXT = 0x08;
 const ROW_TAG_BLOB = 0x09;
 
 const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
+const utf8Decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
 /** 符号なし LEB128 varint の符号化サイズ (バイト数) を返す。 */
 function uvarintSize(n: number): number {

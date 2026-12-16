@@ -104,7 +104,10 @@ export class RegionHost {
     });
     this.boot = boot;
     const kernel = this.kernel;
-    this.maintenance = new RegionMaintenance(boot.descriptor.regionId, () => kernel, r2, db, runtime, this.deps.maintenance);
+    this.maintenance = new RegionMaintenance(boot.descriptor.regionId, () => kernel, r2, db, runtime, {
+      meta: this.deps.meta,
+      ...this.deps.maintenance,
+    });
   }
 
   private remember(boot: Boot) {
