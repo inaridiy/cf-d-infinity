@@ -110,6 +110,19 @@ export interface WindowCall {
 
 export type CompoundOp = "UNION" | "UNION ALL" | "INTERSECT" | "EXCEPT";
 export type JoinType = "INNER" | "LEFT" | "CROSS";
+/**
+ * 準結合の種類 (相関副問い合わせの非相関化で作る)。出力は左の行だけ。
+ * - SEMI: 鍵の一致する右の行が 1 つでもあれば左の行を 1 回出す (EXISTS / IN)。
+ * - ANTI: 一致する右の行が無ければ出す (NOT EXISTS)。鍵が NULL の左の行は一致しないので出す。
+ * - ANTI_NULL_AWARE: NOT IN。最後の鍵が IN の値で、それ以外は相関の鍵。相関の鍵で一致する右の行の集合を S として、
+ *   S が空なら出す。左の IN 値が NULL・S に一致する値がある・S に NULL がある、のどれかなら出さない (SQLite と同じ 3 値論理)。
+ */
+export type SemiJoinType = "SEMI" | "ANTI" | "ANTI_NULL_AWARE";
+
+export interface HashKeyAffinity {
+  readonly left: Affinity | null;
+  readonly right: Affinity | null;
+}
 export type ConflictAction = "ABORT" | "IGNORE" | "REPLACE";
 
 // ---- 2. 論理計画 IR (LogicalPlan) ----
@@ -153,6 +166,22 @@ export type LogicalPlan =
       readonly left: LogicalPlan;
       readonly right: LogicalPlan;
       readonly condition?: BoundExpr;
+      /** 非相関化で作った結合。左に行が無ければ右を作らない (入れ子評価と同じく内側を評価しない)。 */
+      readonly lazyBuild?: boolean;
+      readonly schema: readonly OutputColumn[];
+    }
+  | {
+      /** 準結合 (EXISTS / NOT EXISTS / IN / NOT IN の非相関化)。鍵の比較は SQLite の `=` と同じ照合・親和性。 */
+      readonly kind: "semi_join";
+      readonly joinType: SemiJoinType;
+      readonly left: LogicalPlan;
+      readonly right: LogicalPlan;
+      readonly leftKeys: readonly BoundExpr[];
+      readonly rightKeys: readonly BoundExpr[];
+      readonly keyCollations: readonly Collation[];
+      readonly keyAffinities: readonly HashKeyAffinity[];
+      /** 鍵以外の相関条件。左の行 ++ 右の行の上で評価する (ANTI_NULL_AWARE では使わない)。 */
+      readonly residual?: BoundExpr;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -316,7 +345,9 @@ export type PhysicalPlan =
     }
   | {
       readonly kind: "hash_join";
-      readonly joinType: "INNER" | "LEFT";
+      readonly joinType: "INNER" | "LEFT" | SemiJoinType;
+      /** true なら左の最初の行を読んでから右を作る (左が空なら右を評価しない)。 */
+      readonly lazyBuild?: boolean;
       readonly left: PhysicalPlan;
       readonly right: PhysicalPlan;
       readonly leftKeys: readonly BoundExpr[];
@@ -487,6 +518,8 @@ export function formatLogicalPlan(plan: LogicalPlan, indent = 0): string {
       return `${pad}LogicalCompound(${plan.op})\n${formatLogicalPlan(plan.left, indent + 1)}\n${formatLogicalPlan(plan.right, indent + 1)}`;
     case "subquery_scan":
       return `${pad}LogicalSubqueryScan(${plan.alias})\n${formatLogicalPlan(plan.input, indent + 1)}`;
+    case "semi_join":
+      return `${pad}LogicalSemiJoin(${plan.joinType}, keys=${plan.leftKeys.length})\n${formatLogicalPlan(plan.left, indent + 1)}\n${formatLogicalPlan(plan.right, indent + 1)}`;
     case "window":
       return `${pad}LogicalWindow(funcs=[${plan.calls.map((c) => c.func).join(",")}])\n${formatLogicalPlan(plan.input, indent + 1)}`;
   }
@@ -520,6 +553,11 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
     case "project":
       return `${pad}Project(cols=${plan.exprs.length})\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "hash_join":
+      if (plan.joinType === "SEMI" || plan.joinType === "ANTI" || plan.joinType === "ANTI_NULL_AWARE") {
+        const name = plan.joinType === "SEMI" ? "HashSemiJoin" : "HashAntiJoin";
+        const na = plan.joinType === "ANTI_NULL_AWARE" ? "null-aware, " : "";
+        return `${pad}${name}(${na}keys=${plan.leftKeys.length}${plan.residualCondition ? ", residual" : ""})\n${formatPhysicalPlan(plan.left, indent + 1)}\n${formatPhysicalPlan(plan.right, indent + 1)}`;
+      }
       return `${pad}HashJoin(${plan.joinType}, keys=${plan.leftKeys.length})\n${formatPhysicalPlan(plan.left, indent + 1)}\n${formatPhysicalPlan(plan.right, indent + 1)}`;
     case "nested_loop_join":
       return `${pad}NestedLoopJoin(${plan.joinType})\n${formatPhysicalPlan(plan.left, indent + 1)}\n${formatPhysicalPlan(plan.right, indent + 1)}`;

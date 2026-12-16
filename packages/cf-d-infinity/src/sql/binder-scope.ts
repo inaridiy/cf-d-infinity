@@ -283,6 +283,14 @@ export function planHasOuterRef(plan: LogicalPlan): boolean {
       return (
         plan.calls.some((c) => windowCallExprs(c).some(exprHasOuterRef)) || planHasOuterRef(plan.input)
       );
+    case "semi_join":
+      return (
+        plan.leftKeys.some(exprHasOuterRef) ||
+        plan.rightKeys.some(exprHasOuterRef) ||
+        (plan.residual !== undefined && exprHasOuterRef(plan.residual)) ||
+        planHasOuterRef(plan.left) ||
+        planHasOuterRef(plan.right)
+      );
   }
 }
 

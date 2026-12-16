@@ -50,6 +50,7 @@ import {
   type BoundExpr,
   type EvalContext,
 } from "./expr";
+import { passDecorrelate } from "./decorrelate";
 import { indexVisibleToQueries } from "./index-states";
 import {
   mapWindowCallExprs,
@@ -307,6 +308,19 @@ export function passConstantFold(
       if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
       return { ...plan, input, calls: plan.calls.map((c) => mapWindowCallExprs(c, f)) };
     }
+    case "semi_join": {
+      const left = passConstantFold(plan.left, evalCtx, foldParams);
+      const right = passConstantFold(plan.right, evalCtx, foldParams);
+      if (left.kind === "empty") return { kind: "empty", schema: plan.schema };
+      return {
+        ...plan,
+        left,
+        right,
+        leftKeys: plan.leftKeys.map(f),
+        rightKeys: plan.rightKeys.map(f),
+        residual: plan.residual ? f(plan.residual) : undefined,
+      };
+    }
   }
 }
 
@@ -542,6 +556,12 @@ export function passPredicatePushdown(plan: LogicalPlan): LogicalPlan {
       };
     case "subquery_scan":
       return { ...plan, input: passPredicatePushdown(plan.input) };
+    case "semi_join":
+      return {
+        ...plan,
+        left: passPredicatePushdown(plan.left),
+        right: passPredicatePushdown(plan.right),
+      };
     case "window":
       // 窓の上の述語は窓の下へ押し下げない (窓関数の値は区分の全行に依存する)。
       return {
@@ -793,6 +813,46 @@ function prunePlan(
 
     case "empty":
       return { plan, indexMap: identityMap(plan.schema.length) };
+
+    case "semi_join": {
+      const leftWidth = plan.left.schema.length;
+      const leftNeeded = new Set<number>([...needed].filter((i) => i >= 0 && i < leftWidth));
+      const rightNeeded = new Set<number>();
+      for (const k of plan.leftKeys) collectColRefs(k, leftNeeded);
+      for (const k of plan.rightKeys) collectColRefs(k, rightNeeded);
+      if (plan.residual) {
+        const refs = new Set<number>();
+        collectColRefs(plan.residual, refs);
+        for (const i of refs) {
+          if (i < leftWidth) leftNeeded.add(i);
+          else rightNeeded.add(i - leftWidth);
+        }
+      }
+      const leftRes = prunePlan(plan.left, leftNeeded);
+      const rightRes = prunePlan(plan.right, rightNeeded);
+      const newLeftWidth = leftRes.plan.schema.length;
+      const remapL = (e: BoundExpr) => remapExprCols(e, (i) => leftRes.indexMap.get(i) ?? i);
+      const remapR = (e: BoundExpr) => remapExprCols(e, (i) => rightRes.indexMap.get(i) ?? i);
+      const residual = plan.residual
+        ? remapExprCols(plan.residual, (i) =>
+            i < leftWidth
+              ? (leftRes.indexMap.get(i) ?? i)
+              : newLeftWidth + (rightRes.indexMap.get(i - leftWidth) ?? i - leftWidth),
+          )
+        : undefined;
+      return {
+        plan: {
+          ...plan,
+          left: leftRes.plan,
+          right: rightRes.plan,
+          leftKeys: plan.leftKeys.map(remapL),
+          rightKeys: plan.rightKeys.map(remapR),
+          residual,
+          schema: leftRes.plan.schema,
+        },
+        indexMap: leftRes.indexMap,
+      };
+    }
 
     case "window": {
       // 窓の結果列はすべて残し、入力列は上が使う列と窓の式が使う列だけ残す。
@@ -1663,7 +1723,8 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
             if (lInRight && rInLeft) {
               leftKeys.push(c.right);
               rightKeys.push(remapExprCols(c.left, (i) => i - leftWidth));
-              keyCollations.push(resolveComparisonCollation(c.right, c.left));
+              // 照合は書かれた向きのまま決める (左の列が優先、SQLite 7.2)。鍵の左右を入れ替えても変えない。
+              keyCollations.push(resolveComparisonCollation(c.left, c.right));
               keyAffinities.push({ left: exprAffinity(c.right), right: exprAffinity(c.left) });
               continue;
             }
@@ -1675,6 +1736,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
           return {
             kind: "hash_join",
             joinType: plan.joinType,
+            ...(plan.lazyBuild ? { lazyBuild: true } : {}),
             left,
             right,
             leftKeys,
@@ -1911,6 +1973,21 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
     case "subquery_scan":
       return lowerToPhysical(plan.input, opts);
 
+    case "semi_join":
+      return {
+        kind: "hash_join",
+        joinType: plan.joinType,
+        lazyBuild: true,
+        left: lowerToPhysical(plan.left, opts),
+        right: lowerToPhysical(plan.right, opts),
+        leftKeys: plan.leftKeys,
+        rightKeys: plan.rightKeys,
+        keyCollations: plan.keyCollations,
+        keyAffinities: plan.keyAffinities,
+        residualCondition: plan.residual ? physExpr(plan.residual) : undefined,
+        schema: plan.schema,
+      };
+
     case "window":
       return {
         kind: "window",
@@ -1931,6 +2008,8 @@ export function optimizeLogicalPlan(
   const foldParams = opts.params !== undefined;
   let cur = passConstantFold(plan, evalCtx, foldParams);
   cur = passPredicatePushdown(cur);
+  // 押し下げの後 (内側の局所条件が走査へ下りた形) で非相関化し、その後で列を刈る。
+  cur = passDecorrelate(cur);
   cur = passColumnPruning(cur);
   return cur;
 }

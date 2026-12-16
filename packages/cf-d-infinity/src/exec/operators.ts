@@ -531,8 +531,17 @@ function coerceHashJoinSide(
   return val;
 }
 
+/** 右 (build) 側の 1 行。`inNull` は ANTI_NULL_AWARE で IN 値が NULL の行。 */
+interface HashBuildEntry {
+  readonly row: SqlValue[] | null;
+  readonly keys: SqlValue[];
+  readonly inNull: boolean;
+}
+
 class HashJoinOperator implements BatchOperator {
-  private hashTable = new Map<string, { row: SqlValue[]; keys: SqlValue[] }[]>();
+  private hashTable = new Map<string, HashBuildEntry[]>();
+  /** ANTI_NULL_AWARE: 相関の鍵だけで引く表 (IN 値が NULL の行も含む)。 */
+  private corrTable = new Map<string, HashBuildEntry[]>();
   private built = false;
   private outBuf: SqlValue[][] = [];
   private outCursor = 0;
@@ -540,6 +549,9 @@ class HashJoinOperator implements BatchOperator {
   private rightOp: BatchOperator;
   private readonly ctx: EvalContext;
   private readonly maxBytes: number;
+  private readonly semi: boolean;
+  /** lazyBuild で先に読んだ左の 1 バッチ。 */
+  private pendingLeft: Batch | null = null;
 
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "hash_join" }>,
@@ -549,13 +561,16 @@ class HashJoinOperator implements BatchOperator {
     this.rightOp = buildOperator(plan.right, rt);
     this.ctx = buildEvalContext(rt);
     this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
+    this.semi = plan.joinType === "SEMI" || plan.joinType === "ANTI" || plan.joinType === "ANTI_NULL_AWARE";
   }
 
   async open(): Promise<void> {
     this.hashTable.clear();
+    this.corrTable.clear();
     this.built = false;
     this.outBuf = [];
     this.outCursor = 0;
+    this.pendingLeft = null;
     await this.leftOp.open();
     await this.rightOp.open();
   }
@@ -564,57 +579,112 @@ class HashJoinOperator implements BatchOperator {
     if (this.built) return;
     this.built = true;
     const kLen = this.plan.rightKeys.length;
+    const nullAware = this.plan.joinType === "ANTI_NULL_AWARE";
+    const corrLen = nullAware ? kLen - 1 : kLen;
+    // 準結合で残差条件が無ければ右の行そのものは要らない (鍵だけ持つ)。
+    const keepRows = !this.semi || this.plan.residualCondition !== undefined;
     let approxBytes = 0;
-    for (;;) {
-      const batch = await this.rightOp.next();
-      if (!batch) break;
-      approxBytes += estimateBytes(batch);
+    const charge = (n: number) => {
+      approxBytes += n;
       if (approxBytes > this.maxBytes) {
         throw new ResourceLimitError(
           `hash join build memory limit exceeded (${approxBytes} > ${this.maxBytes} bytes)`,
         );
       }
+    };
+    for (;;) {
+      const batch = await this.rightOp.next();
+      if (!batch) break;
+      if (keepRows) charge(estimateBytes(batch));
       const rows = toRows(batch);
       for (const rRow of rows) {
         const rawKeys: SqlValue[] = new Array(kLen);
         const normKeys: SqlValue[] = new Array(kLen);
-        let hasNull = false;
+        let corrNull = false;
+        let inNull = false;
         for (let i = 0; i < kLen; i++) {
           const v = evalExprSync(this.plan.rightKeys[i]!, rRow, this.ctx);
           if (v === null) {
-            hasNull = true;
+            if (nullAware && i === kLen - 1) {
+              inNull = true;
+              rawKeys[i] = null;
+              normKeys[i] = null;
+              continue;
+            }
+            corrNull = true;
             break;
           }
           rawKeys[i] = v;
           const aff = this.plan.keyAffinities[i]!;
           normKeys[i] = coerceHashJoinSide(v, aff.right, aff.left);
         }
-        if (hasNull) continue;
+        // 相関の鍵が NULL の行はどの左の行とも一致しない (`=` が NULL)。
+        if (corrNull) continue;
+        const entry: HashBuildEntry = { row: keepRows ? rRow : null, keys: rawKeys, inNull };
+        if (!keepRows) charge(estimateRowBytes(rawKeys));
+        if (nullAware) {
+          const cKey = tupleHashKey(normKeys.slice(0, corrLen), this.plan.keyCollations.slice(0, corrLen));
+          let cb = this.corrTable.get(cKey);
+          if (!cb) {
+            cb = [];
+            this.corrTable.set(cKey, cb);
+            charge(64 + cKey.length * 2);
+          }
+          cb.push(entry);
+          if (inNull) continue;
+        }
         const hKey = tupleHashKey(normKeys, this.plan.keyCollations);
         let bucket = this.hashTable.get(hKey);
         if (!bucket) {
           bucket = [];
           this.hashTable.set(hKey, bucket);
-          approxBytes += 64 + hKey.length * 2;
+          charge(64 + hKey.length * 2);
         }
-        bucket.push({ row: rRow, keys: rawKeys });
-      }
-      if (approxBytes > this.maxBytes) {
-        throw new ResourceLimitError(
-          `hash join build memory limit exceeded (${approxBytes} > ${this.maxBytes} bytes)`,
-        );
+        bucket.push(entry);
       }
     }
   }
 
+  /** 右の候補が左の鍵 (先頭 n 個) と SQLite の `=` で一致するか。 */
+  private keysEqual(lKeys: readonly SqlValue[], cand: HashBuildEntry, n: number): boolean {
+    for (let i = 0; i < n; i++) {
+      const aff = this.plan.keyAffinities[i]!;
+      const rv = cand.keys[i] ?? null;
+      const lv = lKeys[i] ?? null;
+      if (lv === null || rv === null) return false;
+      if (compareWithAffinity(lv, rv, aff.left, aff.right, this.plan.keyCollations[i]!) !== 0) return false;
+    }
+    return true;
+  }
+
+  private async nextLeftBatch(): Promise<Batch | null> {
+    if (this.pendingLeft) {
+      const b = this.pendingLeft;
+      this.pendingLeft = null;
+      return b;
+    }
+    return this.leftOp.next();
+  }
+
   async next(): Promise<Batch | null> {
+    if (!this.built && this.plan.lazyBuild) {
+      // 左が空なら右を評価しない (入れ子の相関評価と同じく、内側の走査・誤り・資源上限を起こさない)。
+      let first: Batch | null;
+      do {
+        first = await this.leftOp.next();
+      } while (first && first.rowCount === 0);
+      if (!first) return null;
+      this.pendingLeft = first;
+    }
     await this.buildRight();
     const kLen = this.plan.leftKeys.length;
     const rightWidth = this.plan.right.schema.length;
     const nullRight: SqlValue[] = Array.from({ length: rightWidth }, () => null);
+    const joinType = this.plan.joinType;
+    const nullAware = joinType === "ANTI_NULL_AWARE";
 
     while (this.outBuf.length - this.outCursor < DEFAULT_BATCH_SIZE) {
-      const batch = await this.leftOp.next();
+      const batch = await this.nextLeftBatch();
       if (!batch) break;
       const leftRows = toRows(batch);
       for (const lRow of leftRows) {
@@ -623,13 +693,19 @@ class HashJoinOperator implements BatchOperator {
         let hasNull = false;
         for (let i = 0; i < kLen; i++) {
           const v = evalExprSync(this.plan.leftKeys[i]!, lRow, this.ctx);
+          rawLKeys[i] = v;
           if (v === null) {
             hasNull = true;
-            break;
+            normLKeys[i] = null;
+            continue;
           }
-          rawLKeys[i] = v;
           const aff = this.plan.keyAffinities[i]!;
           normLKeys[i] = coerceHashJoinSide(v, aff.left, aff.right);
+        }
+
+        if (nullAware) {
+          if (this.passesNotIn(rawLKeys, normLKeys, kLen)) this.outBuf.push(lRow);
+          continue;
         }
 
         let matchedAny = false;
@@ -638,24 +714,8 @@ class HashJoinOperator implements BatchOperator {
           const bucket = this.hashTable.get(hKey);
           if (bucket) {
             for (const cand of bucket) {
-              let eq = true;
-              for (let i = 0; i < kLen; i++) {
-                const aff = this.plan.keyAffinities[i]!;
-                if (
-                  compareWithAffinity(
-                    rawLKeys[i]!,
-                    cand.keys[i]!,
-                    aff.left,
-                    aff.right,
-                    this.plan.keyCollations[i]!,
-                  ) !== 0
-                ) {
-                  eq = false;
-                  break;
-                }
-              }
-              if (!eq) continue;
-              const combined = [...lRow, ...cand.row];
+              if (!this.keysEqual(rawLKeys, cand, kLen)) continue;
+              const combined = cand.row ? [...lRow, ...cand.row] : lRow;
               if (this.plan.residualCondition) {
                 const ok = toSqliteBool(
                   await evalExprAsync(this.plan.residualCondition, combined, this.ctx),
@@ -663,11 +723,16 @@ class HashJoinOperator implements BatchOperator {
                 if (ok !== true) continue;
               }
               matchedAny = true;
+              if (this.semi) break;
               this.outBuf.push(combined);
             }
           }
         }
-        if (!matchedAny && this.plan.joinType === "LEFT") {
+        if (joinType === "SEMI") {
+          if (matchedAny) this.outBuf.push(lRow);
+        } else if (joinType === "ANTI") {
+          if (!matchedAny) this.outBuf.push(lRow);
+        } else if (!matchedAny && joinType === "LEFT") {
           this.outBuf.push([...lRow, ...nullRight]);
         }
       }
@@ -685,10 +750,27 @@ class HashJoinOperator implements BatchOperator {
     return fromRows(chunk);
   }
 
+  /**
+   * `lhs NOT IN (SELECT v ... WHERE corr)` が真か (WHERE で行を残すか)。最後の鍵が IN の値。
+   * S = 相関の鍵で一致する右の行。S が空なら真。lhs が NULL・S に一致する値がある・S に NULL がある、なら偽か NULL。
+   */
+  private passesNotIn(rawLKeys: readonly SqlValue[], normLKeys: readonly SqlValue[], kLen: number): boolean {
+    const corrLen = kLen - 1;
+    for (let i = 0; i < corrLen; i++) if (rawLKeys[i] === null) return true;
+    const cKey = tupleHashKey(normLKeys.slice(0, corrLen), this.plan.keyCollations.slice(0, corrLen));
+    const group = (this.corrTable.get(cKey) ?? []).filter((c) => this.keysEqual(rawLKeys, c, corrLen));
+    if (group.length === 0) return true;
+    if (rawLKeys[kLen - 1] === null) return false;
+    const bucket = this.hashTable.get(tupleHashKey(normLKeys, this.plan.keyCollations)) ?? [];
+    if (bucket.some((c) => this.keysEqual(rawLKeys, c, kLen))) return false;
+    return !group.some((c) => c.inNull);
+  }
+
   async close(): Promise<void> {
     await this.leftOp.close();
     await this.rightOp.close();
     this.hashTable.clear();
+    this.corrTable.clear();
   }
 }
 
