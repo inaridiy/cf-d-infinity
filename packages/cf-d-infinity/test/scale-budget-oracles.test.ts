@@ -52,11 +52,13 @@ function recordingClient(c: Cluster, log: RpcRead[]) {
     const reads =
       method === "get"
         ? [point(req!.key as Uint8Array)]
-        : method === "scan"
-          ? [req!.span as KeySpan]
-          : method === "execCoprocessor" || method === "commit1pc" || method === "prepare2pc"
-            ? (req!.readSpans as KeySpan[])
-            : [];
+        : method === "batchGet"
+          ? (req!.keys as Uint8Array[]).map(point)
+          : method === "scan"
+            ? [req!.span as KeySpan]
+            : method === "execCoprocessor" || method === "commit1pc" || method === "prepare2pc"
+              ? (req!.readSpans as KeySpan[])
+              : [];
     if (reads.length) log.push({ regionId, method, reads });
     return (c.rpc as (...a: unknown[]) => Promise<unknown>)(regionId, method, ...args);
   }) as RegionRpc;
