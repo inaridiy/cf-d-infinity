@@ -11,14 +11,18 @@ import {
   type NewIndexColumnRef,
   type PhysicalSlotSchema,
   type RegionDescriptor,
+  type SchemaState,
   type TableSchema,
 } from "../contracts/phase1";
 import { ConflictError, NotOwnerError, RetryableSplitError, SqlError, StaleSchemaError } from "../errors";
+import type { Clock, HlcBytes } from "../hlc";
 import type { SqliteKvBackend } from "../storage/backend";
 import { applyAffinity, asciiFold, INT64_MAX } from "../value";
 
 interface CatalogState {
   schemaEpoch: number;
+  /** 全 Region がこれより前の版を締め切った epoch。オンライン DDL の間だけ schemaEpoch より 1 小さい (Q4)。 */
+  minSchemaEpoch: number;
   nextTableId: number;
   nextIndexId: number;
   tables: TableSchema[];
@@ -69,7 +73,7 @@ function column(spec: NewColumnSpec, columnId: number, slotIndex: number) {
   };
 }
 
-function mutate(state: CatalogState, op: CatalogDdlMutation): boolean {
+function mutate(state: CatalogState, op: CatalogDdlMutation, faults: MetaFaults): boolean {
   const tables = state.tables;
   const same = (a: string, b: string) => asciiFold(a) === asciiFold(b);
   const find = (name: string) => tables.find((t) => same(t.name, name));
@@ -91,7 +95,10 @@ function mutate(state: CatalogState, op: CatalogDdlMutation): boolean {
         if (op.ifNotExists && find(op.name)) return false;
         throw new SqlError("table already exists: " + op.name);
       }
-      const tableId = state.nextTableId++;
+      const dropped = faults.reuseTableId
+        ? Array.from({ length: state.nextTableId - 1 }, (_, i) => i + 1).find((id) => !tables.some((t) => t.tableId === id))
+        : undefined;
+      const tableId = dropped ?? state.nextTableId++;
       const physicalSlots: PhysicalSlotSchema[] = [];
       if (op.rowidMode === "hidden_rowid")
         physicalSlots.push({ slotIndex: 0, columnId: 0, dropped: false, defaultValue: null });
@@ -191,8 +198,47 @@ function mutate(state: CatalogState, op: CatalogDdlMutation): boolean {
   }
   if (state.nextTableId > 0x1_0000_0000 || state.nextIndexId > 0x1_0000_0000)
     throw new SqlError("catalog ID exhausted");
-  state.schemaEpoch++;
+  state.minSchemaEpoch = ++state.schemaEpoch;
   return true;
+}
+
+/**
+ * 進行中か、終わったオンライン DDL (Q4)。対象の索引 1 本の状態を 1 epoch ずつ進める。
+ * 協調側は何も覚えない。この記録と各 Region の状態だけから、どの協調側がどこからでも続けられる。
+ */
+export interface OnlineDdlJob {
+  readonly jobId: string;
+  /** 依頼された変更。途中で諦めた文が送り直されたことを見分ける。 */
+  readonly request: string;
+  readonly direction: "build" | "remove";
+  readonly index: IndexSchema;
+  /** 公開済みの索引の状態と、それを公開した epoch。 */
+  readonly state: SchemaState;
+  readonly epoch: number;
+  /** 走査が索引のキーへ書く時刻。backfill では読む表の時刻 S、掃除ではエントリを消す時刻。 */
+  readonly snapshotTs?: HlcBytes;
+  /** 走査の続きの位置。これより前のキーは処理を終えている。 */
+  readonly cursor?: Uint8Array;
+  /** この状態で行う走査 (reorg の backfill、absent の掃除) を終えた。 */
+  readonly scanned: boolean;
+  readonly done: boolean;
+  /** 索引を作れないと分かって取りやめた理由。 */
+  readonly failure?: string;
+}
+const NEXT_STATE: Record<OnlineDdlJob["direction"], Partial<Record<SchemaState, SchemaState>>> = {
+  build: { absent: "delete_only", delete_only: "write_only", write_only: "reorg", reorg: "public" },
+  remove: { public: "write_only", reorg: "write_only", write_only: "delete_only", delete_only: "absent" },
+};
+/** 表を走査し終えるまで次へ進めない状態か。 */
+export function needsScan({ direction, state, scanned }: OnlineDdlJob): boolean {
+  return !scanned && (direction === "build" ? state === "reorg" : state === "absent");
+}
+export const ddlRequest = (op: CatalogDdlMutation) => serialize(op);
+
+/** カタログの借用の申請。期限は、申請を受けた MetaDO の時計で測る。 */
+export interface CatalogLeaseRequest {
+  readonly workerId: string;
+  readonly ttlMs: number;
 }
 
 export interface MetaFaults {
@@ -200,8 +246,16 @@ export interface MetaFaults {
   duplicateSplit?: boolean;
   /** Q7: 予約中の Split と DDL を排他しない。 */
   ddlIgnoresSplit?: boolean;
+  /** Q4: 索引を作るとき、absent から write_only へ直接進む。 */
+  skipDeleteOnly?: boolean;
+  /** Q4: 直前の epoch の保持者を待たずに次の版を公開する。 */
+  twoStepEpochDrift?: boolean;
+  /** Q4: DROP した表の tableId を、次に作る表に使う。 */
+  reuseTableId?: boolean;
 }
 export interface MetaOptions {
+  /** カタログの借用の期限を測る時計。取引の時刻には使わない。 */
+  clock: Clock;
   faults?: MetaFaults;
 }
 /** Split の予約。子の経路は SPLIT_COMMIT まで公開しない。 */
@@ -217,15 +271,16 @@ export interface UnfinishedSplit {
   readonly state: "pending" | "committed" | "aborted";
 }
 
-// 経路・カタログ・Split の決定と rowid の採番の唯一の権威。時計は持たない。取引の時刻は触れた Region だけが決める (Q2)
-// ので、取引の開始と確定はここを通らない。Worker は写しを使い続け、Region に古いと断られたときだけ取り直す。
+// 経路・カタログ・Split の決定と rowid の採番の唯一の権威。取引の時刻は触れた Region だけが決める (Q2) ので、取引の
+// 開始と確定はここを通らない。Worker は写しを使い続け、Region に古いと断られたときと、カタログの借用が切れたときだけ
+// 取り直す。時計は借用の期限にだけ使う。
 export class MetaKernel {
   private readonly faults: MetaFaults;
 
   constructor(
     private readonly db: SqliteKvBackend,
-    initialRoutes?: readonly RegionDescriptor[],
-    options: MetaOptions = {},
+    initialRoutes: readonly RegionDescriptor[] | undefined,
+    private readonly options: MetaOptions,
   ) {
     this.faults = options.faults ?? {};
     db.transactionSync(() => {
@@ -233,6 +288,10 @@ export class MetaKernel {
         "CREATE TABLE IF NOT EXISTS catalog(id INTEGER PRIMARY KEY, state TEXT NOT NULL, routes TEXT NOT NULL)",
       );
       db.exec("CREATE TABLE IF NOT EXISTS pending_ddl(tx_id TEXT PRIMARY KEY, candidate TEXT NOT NULL)");
+      // 終わったジョブも消さない。応答を失った開始の再送に、新しいジョブを作らずに答える。
+      db.exec("CREATE TABLE IF NOT EXISTS online_ddl(job_id TEXT PRIMARY KEY, done INTEGER NOT NULL, job TEXT NOT NULL)");
+      db.exec(`CREATE TABLE IF NOT EXISTS catalog_leases(worker_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL)`);
       db.exec("CREATE TABLE IF NOT EXISTS retired_regions(id TEXT PRIMARY KEY)");
       db.exec("CREATE TABLE IF NOT EXISTS pending_split(split_id TEXT PRIMARY KEY, plan TEXT NOT NULL)");
       // 決定は消さない。遅着した予約・確定・中止の再送にも、最初と同じ決定で答える。
@@ -261,7 +320,7 @@ export class MetaKernel {
         if (compareBytes(start, KEYSPACE_END) !== 0) throw Error("incomplete routes");
         db.exec(
           "INSERT INTO catalog VALUES(1,?,?)",
-          serialize({ schemaEpoch: 1, nextTableId: 1, nextIndexId: 1, tables: [] }),
+          serialize({ schemaEpoch: 1, minSchemaEpoch: 1, nextTableId: 1, nextIndexId: 1, tables: [] }),
           serialize(routes),
         );
       }
@@ -271,8 +330,43 @@ export class MetaKernel {
   private state(): CatalogState {
     return deserialize(this.db.exec("SELECT state FROM catalog")[0]!.state as string);
   }
-  getCatalog() {
-    return snapshot(this.state());
+  /** lease を渡した Worker には、期限までこの版を使わせる。期限は永続化し、再起動しても忘れない。 */
+  getCatalog(lease?: CatalogLeaseRequest) {
+    return this.db.transactionSync(() => {
+      const state = this.state();
+      if (lease) {
+        const now = this.options.clock.now();
+        this.db.exec("DELETE FROM catalog_leases WHERE expires_at_ms<=?", now);
+        this.db.exec(
+          "INSERT OR REPLACE INTO catalog_leases VALUES(?,?,?)",
+          lease.workerId, state.schemaEpoch, now + lease.ttlMs,
+        );
+      }
+      return snapshot(state);
+    });
+  }
+  /** 借用を期限前に返す。 */
+  expireCatalogLease(workerId: string) {
+    this.db.exec("DELETE FROM catalog_leases WHERE worker_id=?", workerId);
+  }
+  /**
+   * epoch より前の版の借用が全て切れるまでの時間 (ms)。なければ 0。minSchemaEpoch より前の版は、どの Region も既に
+   * 断るので待たない。新しい借用は常に最新の版になるので、epoch が最新なら 1 度 0 になった後に増えることはない。
+   */
+  catalogLeaseWaitMs(epoch: number): number {
+    const now = this.options.clock.now();
+    const row = this.db.exec(
+      "SELECT max(expires_at_ms) AS t FROM catalog_leases WHERE epoch<? AND epoch>=? AND expires_at_ms>?",
+      epoch, this.epochWindow().minSchemaEpoch, now,
+    )[0];
+    return row?.t ? (row.t as number) - now : 0;
+  }
+  /** 公開中の epoch と、まだ締め切られていない最も古い epoch。DDL の待ちが何度も尋ねるので、表の定義は復元しない。 */
+  epochWindow() {
+    return this.db.exec(
+      `SELECT json_extract(state,'$.schemaEpoch') AS schemaEpoch, json_extract(state,'$.minSchemaEpoch') AS minSchemaEpoch
+       FROM catalog`,
+    )[0] as { schemaEpoch: number; minSchemaEpoch: number };
   }
   routes(): RegionDescriptor[] {
     return deserialize(this.db.exec("SELECT routes FROM catalog")[0]!.routes as string);
@@ -288,7 +382,7 @@ export class MetaKernel {
   planDdl(op: CatalogDdlMutation, epoch: number) {
     const state = this.state();
     if (state.schemaEpoch !== epoch) throw new StaleSchemaError(epoch, state.schemaEpoch);
-    return mutate(state, op) ? { candidate: serialize(state), catalog: snapshot(state) } : null;
+    return mutate(state, op, this.faults) ? { candidate: serialize(state), catalog: snapshot(state) } : null;
   }
   pendingDdlTxId(): string | null {
     return (this.db.exec("SELECT tx_id FROM pending_ddl")[0]?.tx_id as string | undefined) ?? null;
@@ -303,6 +397,7 @@ export class MetaKernel {
         const split = this.pendingSplits()[0];
         if (split) throw new RetryableSplitError(split.parent.regionId);
       }
+      if (this.activeOnlineDdl()) throw new ConflictError("online schema change in progress");
       const blockingTxId = this.pendingDdlTxId();
       if (blockingTxId !== null && blockingTxId !== txId)
         return { ok: false, status: "blocked_by_ddl", blockingTxId } as const;
@@ -316,6 +411,117 @@ export class MetaKernel {
       if (!row) return;
       if (commit) this.db.exec("UPDATE catalog SET state=?", row.candidate!);
       this.db.exec("DELETE FROM pending_ddl WHERE tx_id=?", txId);
+    });
+  }
+
+  // ---- オンライン DDL (Q4) ----
+
+  private setCatalog(state: CatalogState) {
+    this.db.exec("UPDATE catalog SET state=?", serialize(state));
+  }
+  onlineDdl(jobId: string): OnlineDdlJob | null {
+    const row = this.db.exec("SELECT job FROM online_ddl WHERE job_id=?", jobId)[0];
+    return row ? deserialize(row.job as string) : null;
+  }
+  activeOnlineDdl(): OnlineDdlJob | null {
+    const row = this.db.exec("SELECT job FROM online_ddl WHERE done=0")[0];
+    return row ? deserialize(row.job as string) : null;
+  }
+  private putJob(job: OnlineDdlJob) {
+    this.db.exec("INSERT OR REPLACE INTO online_ddl VALUES(?,?,?)", job.jobId, job.done ? 1 : 0, serialize(job));
+    return job;
+  }
+  /** 進行中で、まだ epoch の段階にあるジョブ。別の協調側が先に進めていれば null。 */
+  private jobAt(jobId: string, epoch: number): OnlineDdlJob | null {
+    const job = this.onlineDdl(jobId);
+    return job && !job.done && job.epoch === epoch ? job : null;
+  }
+
+  /**
+   * 索引 1 本のオンライン DDL を始める。名前の検査と indexId の採番だけを行い、カタログはまだ変えない。
+   * DDL は 1 度に 1 つ。予約中の非オンライン DDL か、進行中のオンライン DDL があれば、その相手を返す。
+   */
+  startOnlineDdl(jobId: string, op: Extract<CatalogDdlMutation, { kind: "create_index" | "drop_index" }>) {
+    return this.db.transactionSync(() => {
+      const job = this.onlineDdl(jobId) ?? this.activeOnlineDdl();
+      if (job) return { status: "active", job } as const;
+      const blockingTxId = this.pendingDdlTxId();
+      if (blockingTxId !== null) return { status: "blocked_by_ddl", blockingTxId } as const;
+      const before = this.state();
+      const after = this.state();
+      if (!mutate(after, op, this.faults)) return { status: "unchanged" } as const;
+      const build = op.kind === "create_index";
+      const indexesOf = (s: CatalogState) => s.tables.flatMap((t) => t.indexes);
+      const without = new Set(indexesOf(build ? before : after).map((i) => i.indexId));
+      const index = indexesOf(build ? after : before).find((i) => !without.has(i.indexId))!;
+      this.setCatalog({ ...before, nextIndexId: after.nextIndexId });
+      const started = this.putJob({
+        jobId,
+        request: ddlRequest(op),
+        direction: build ? "build" : "remove",
+        index,
+        state: build ? "absent" : "public",
+        epoch: before.schemaEpoch,
+        scanned: false,
+        done: false,
+      });
+      return { status: "active", job: started } as const;
+    });
+  }
+  /**
+   * 索引の次の状態を epoch + 1 として公開する。epoch が既に進んでいれば何もしない。
+   * drainedTs は、epoch より前の版の DML が確定した全ての時刻より後の時刻。
+   */
+  advanceOnlineDdl(jobId: string, epoch: number, drainedTs: HlcBytes) {
+    this.db.transactionSync(() => {
+      const job = this.jobAt(jobId, epoch);
+      if (!job) return;
+      if (needsScan(job)) throw new ConflictError("the index scan is not finished");
+      if (this.catalogLeaseWaitMs(epoch) > 0 && !this.faults.twoStepEpochDrift)
+        throw new ConflictError("older catalog leases are still live");
+      const skip = this.faults.skipDeleteOnly && job.direction === "build" && job.state === "absent";
+      const next = skip ? "write_only" : NEXT_STATE[job.direction][job.state]!;
+      const state = this.state();
+      const tables = state.tables.map((t) => {
+        if (t.tableId !== job.index.tableId) return t;
+        const index = { ...job.index, state: next };
+        const known = t.indexes.some((i) => i.indexId === index.indexId);
+        const indexes = known ? t.indexes.map((i) => (i.indexId === index.indexId ? index : i)) : [...t.indexes, index];
+        return { ...t, indexes: indexes.filter((i) => i.state !== "absent") };
+      });
+      this.setCatalog({ ...state, tables, schemaEpoch: epoch + 1, minSchemaEpoch: epoch });
+      // 外した索引は、残ったエントリを消し終えるまで (needsScan) ジョブを閉じない。
+      const { snapshotTs: _, cursor: __, ...rest } = job;
+      const sweep = next === "absent" ? { snapshotTs: drainedTs } : {};
+      this.putJob({ ...rest, ...sweep, state: next, epoch: epoch + 1, scanned: false, done: next === "public" });
+    });
+  }
+  /** 走査の進みを記録する。S は最初の値で固定し、位置は戻さない。epoch が既に進んでいれば null。 */
+  recordOnlineDdl(jobId: string, epoch: number, progress: Partial<Pick<OnlineDdlJob, "snapshotTs" | "cursor" | "scanned">>) {
+    return this.db.transactionSync(() => {
+      const job = this.jobAt(jobId, epoch);
+      if (!job) return null;
+      const { cursor } = progress;
+      const ahead = cursor && (!job.cursor || compareBytes(cursor, job.cursor) > 0);
+      const scanned = job.scanned || !!progress.scanned;
+      const snapshotTs = job.snapshotTs ?? progress.snapshotTs;
+      return this.putJob({
+        ...job,
+        ...(ahead ? { cursor } : {}),
+        ...(snapshotTs ? { snapshotTs } : {}),
+        scanned,
+        done: scanned && job.state === "absent",
+      });
+    });
+  }
+  /**
+   * 何度やり直しても索引を作れないと分かったとき (大きすぎるエントリなど)、ジョブを外す向きに変える。
+   * reorg と write_only は DML にとって同じ状態なので、以後は公開済みの索引を外す場合と同じ道を通る。
+   */
+  cancelOnlineDdl(jobId: string, epoch: number, failure: string) {
+    this.db.transactionSync(() => {
+      const job = this.jobAt(jobId, epoch);
+      if (job && job.direction === "build" && needsScan(job)) this.putJob({ ...job, direction: "remove", failure });
     });
   }
 
@@ -389,9 +595,8 @@ export class MetaKernel {
       const plan = this.pendingSplits().find((p) => p.splitId === splitId);
       if (!plan) throw new ConflictError("split is not reserved");
       if (!Number.isSafeInteger(frozenSeq) || frozenSeq < 0) throw RangeError("invalid frozen seq");
-      const { schemaEpoch } = this.state();
-      if (schemaEpoch !== plan.schemaEpoch && !this.faults.ddlIgnoresSplit)
-        throw new StaleSchemaError(plan.schemaEpoch, schemaEpoch);
+      // epoch は見ない。非オンライン DDL は予約の時点で排他になっている。オンライン DDL の段階は予約中にも進むが、
+      // 子は凍結した親の版の窓を継ぎ、次の段階は現在の経路の全 Region に届いてから公開する (Q4)。
       const { parent, left, right } = plan;
       const routes = this.routes();
       if (

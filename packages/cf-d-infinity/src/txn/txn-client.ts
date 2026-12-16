@@ -26,6 +26,7 @@ import {
 } from "../hlc";
 import { ddlWrites, wholeSpace } from "../meta/ddl-kv";
 import type { MetaRpc } from "../meta/meta-kernel";
+import { isOnlineDdl, OnlineDdlCoordinator, type DdlFaults } from "../meta/online-ddl";
 import {
   COMMIT_RETRY_BUDGET_MS,
   point,
@@ -37,6 +38,7 @@ import {
 import { sleep, type Runtime } from "../runtime";
 import { inSpan as contains, lastWrites } from "../storage/mvcc-store";
 import { sqlInt } from "../value";
+import { assertReroutable, clip, drainPool, maxTs, MAX_REGION_CONCURRENCY, rerouteDelayMs } from "./fan-out";
 import type { TxRpc } from "./txdo";
 import { WorkerCache } from "./worker-cache";
 
@@ -67,18 +69,13 @@ export interface TxnServices {
   readonly maxClockOffsetMs?: number;
   /** 読取が、未決定の書込の決着を待つ時間の上限 (ms)。intent の期限の半分を超えない。 */
   readonly readWaitBudgetMs?: number;
-  readonly faults?: TxnFaults;
+  readonly faults?: TxnFaults & DdlFaults;
 }
 
 export const DEFAULT_BATCH_GET_CHUNK_SIZE = 256;
-export const MAX_REGION_CONCURRENCY = 4;
 const DEFAULT_INTENT_TTL_MS = 30_000;
 const DEFAULT_READ_WAIT_BUDGET_MS = 5_000;
 const MAX_READ_WAIT_STEP_MS = 32;
-
-/** 経路の取り直しの上限。待ちは倍々に伸びて頭打ちになり、合計でおよそ 15 秒まで切替を待つ。 */
-const MAX_REROUTES = 64;
-const MAX_REROUTE_DELAY_MS = 250;
 
 function normalize(spans: readonly KeySpan[]) {
   const result: KeySpan[] = [];
@@ -94,18 +91,6 @@ function normalize(spans: readonly KeySpan[]) {
   }
   return result;
 }
-function clip(spans: readonly KeySpan[], region: KeySpan) {
-  const result: KeySpan[] = [];
-  for (const s of spans) {
-    const startKey = compareBytes(region.startKey, s.startKey) > 0 ? region.startKey : s.startKey;
-    const endKey = compareBytes(region.endKey, s.endKey) < 0 ? region.endKey : s.endKey;
-    if (compareBytes(startKey, endKey) < 0) result.push({ startKey, endKey });
-  }
-  return result;
-}
-function maxTs(times: HlcBytes[]) {
-  return times.reduce((a, b) => (compareHlc(a, b) > 0 ? a : b));
-}
 function covers(outer: KeySpan, inner: KeySpan) {
   return compareBytes(outer.startKey, inner.startKey) <= 0 && compareBytes(inner.endKey, outer.endKey) <= 0;
 }
@@ -115,28 +100,9 @@ const keyId = (key: Uint8Array) => {
   return s;
 };
 
-/**
- * 仕事の列を最大 limit 本の作業者で先頭から片付ける。仕事は処理の途中で列へ仕事を足せる (経路の取り直し)。
- * 1 つが失敗したら新しい仕事は取らず、走っている仕事が全て終わってから最初の誤りを投げる (RPC を置き去りにしない)。
- */
-async function drainPool<J>(jobs: J[], limit: number, work: (job: J) => Promise<void>): Promise<void> {
-  let failure: { error: unknown } | undefined;
-  const worker = async () => {
-    while (!failure && jobs.length) {
-      try {
-        await work(jobs.shift()!);
-      } catch (error) {
-        failure ??= { error };
-      }
-    }
-  };
-  // 足された仕事を拾う作業者が先に抜けていれば、残りの仕事のために作業者を立て直す。
-  while (!failure && jobs.length) await Promise.all(Array.from({ length: Math.min(limit, jobs.length) }, worker));
-  if (failure) throw failure.error;
-}
-
 export class DistributedTxnClient implements TxnClient {
   private readonly cache: WorkerCache;
+  private readonly onlineDdl: OnlineDdlCoordinator;
 
   constructor(private readonly services: TxnServices) {
     const size = services.maxBatchRows ?? DEFAULT_BATCH_SIZE;
@@ -149,6 +115,7 @@ export class DistributedTxnClient implements TxnClient {
     const offset = services.maxClockOffsetMs ?? DEFAULT_MAX_CLOCK_OFFSET_MS;
     if (!Number.isSafeInteger(offset) || offset < 0) throw RangeError("maxClockOffsetMs");
     this.cache = services.cache ?? new WorkerCache(services.meta, services.runtime);
+    this.onlineDdl = new OnlineDdlCoordinator(services, this.cache);
   }
   /** Worker の写しを返す。古ければ Region が断るので、正しさは損なわない。 */
   async getCatalog(opts: { fresh?: boolean } = {}) {
@@ -169,21 +136,33 @@ export class DistributedTxnClient implements TxnClient {
     return new DistributedTxnHandle(this.services, cache, catalog, routes, floor, readOnly);
   }
 
+  /**
+   * 一意でない索引の作成と索引の削除は、書込を止めずに F1 の段階で進める。それ以外は全 Region の予約と排他にし、
+   * 1 つの epoch で切り替える (Q7)。
+   */
   async executeDdl(op: CatalogDdlMutation): Promise<CatalogSnapshot> {
+    if (isOnlineDdl(op)) return this.onlineDdl.execute(op);
+    // DDL は 1 度に 1 つ。進行中のオンライン DDL は、その協調側が生きているかに依らず、終わらせてから始める。
+    await this.onlineDdl.recover();
     // カタログの変更は最新の版に対して計画する。古い写しから始めても断られるだけなので、先に取り直す。
     await this.cache.catalog.reload();
     const handle = await this.open(false);
     try {
       const plan = await this.services.meta.planDdl(op, handle.catalog.schemaEpoch);
       if (!plan) return handle.catalog;
-      if (op.kind === "drop_table" || op.kind === "drop_index" || op.kind === "create_index") {
+      if (op.kind === "drop_table" || op.kind === "create_index") {
         handle.stageWrites(await ddlWrites(handle, plan.catalog));
       }
       await handle.commitDdl(plan.candidate);
-      return this.cache.catalog.set(plan.catalog);
+      // 手元で作った版は借用にならないので、公開された版を借り直す。
+      return this.cache.catalog.reload();
     } finally {
       await handle.rollback();
     }
+  }
+  /** 協調側が途中で消えたオンライン DDL があれば、続きを終わらせる。 */
+  recoverOnlineDdl() {
+    return this.onlineDdl.recover();
   }
 }
 
@@ -309,7 +288,7 @@ class DistributedTxnHandle implements TxnHandle {
             if (!(resolveErr instanceof ConflictError)) throw resolveErr;
           }
         }
-        this.cache.catalog.drop((copy) => copy.schemaEpoch < e.actualEpoch);
+        this.cache.catalog.drop(e.actualEpoch);
       }
       throw e;
     }
@@ -327,18 +306,14 @@ class DistributedTxnHandle implements TxnHandle {
 
   // ---- 経路 ----
 
-  // Split による拒否だけを、経路の取り直しで吸収する。それ以外の誤りはそのまま投げる。
   // 読んだ区間と未確定の書込は経路を知らないキー範囲で持つので、取り直した経路へ切り直すだけで検証対象は減らない。
   private async reroute(e: unknown, attempt: number) {
-    if (!(e instanceof RetryableSplitError || e instanceof NotOwnerError)) throw e;
-    if (attempt >= MAX_REROUTES) throw new ConflictError("region split in progress");
+    assertReroutable(e, attempt);
     const { runtime } = this.services;
     const before = this.routes;
     this.adopt(await this.cache.routes.renew(this.routeCopy));
     if (e instanceof NotOwnerError && this.routes.some((r) => !before.includes(r))) return;
-    const base = e instanceof RetryableSplitError ? e.retryAfterMs : 1;
-    const delay = Math.min(MAX_REROUTE_DELAY_MS, base * 2 ** Math.min(attempt, 8));
-    await sleep(runtime, Math.ceil(delay * (0.5 + runtime.random() / 2)));
+    await sleep(runtime, rerouteDelayMs(e, attempt, runtime));
   }
   // 変わっていない Region は同じ記述子のまま残し、飛行中の仕事が自分の宛先の有無を参照で確かめられるようにする。
   private adopt(copy: RegionDescriptor[]) {

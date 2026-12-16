@@ -3,13 +3,16 @@ import {
   decodeIndexKeyHeader,
   encodeDataTableSpan,
   encodeGlobalIndexKey,
+  encodeGlobalIndexPrefix,
   encodeIndexTableSpan,
   encodeLocalIndexKey,
   encodeUniqueIndexKey,
+  encodeUniqueIndexPrefix,
+  prefixSpan,
   slot16Of,
 } from "../codec/key";
 import { decodeRow, encodeRow } from "../codec/row";
-import type { CatalogSnapshot, IndexSchema, KeySpan, TableSchema, TxnHandle, WriteOp } from "../contracts/phase1";
+import type { CatalogSnapshot, IndexSchema, KeySpan, KvEntry, TableSchema, TxnHandle, WriteOp } from "../contracts/phase1";
 import { KEYSPACE_START, KEYSPACE_END } from "../contracts/phase1";
 import { ConstraintError } from "../errors";
 
@@ -24,7 +27,14 @@ export function header(key: Uint8Array) {
   return undefined;
 }
 
-function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8Array): WriteOp {
+/** 索引 1 本のエントリを全て含む最小の連続区間。ローカル索引は行と混ざるので、表の d/ 区間になる。 */
+export function indexSpan({ kind, tableId, indexId }: IndexSchema): KeySpan {
+  if (kind === "local") return encodeDataTableSpan(tableId);
+  return prefixSpan((kind === "global" ? encodeGlobalIndexPrefix : encodeUniqueIndexPrefix)(tableId, indexId));
+}
+
+/** 行の値から作る索引エントリ。 */
+export function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8Array): KvEntry {
   const decoded = decodeRow(value);
   const slots = table.physicalSlots.map((slot, i) => (i < decoded.length ? decoded[i]! : slot.defaultValue));
   const columns = index.keyColumns,
@@ -45,7 +55,7 @@ function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8Array): 
       : index.kind === "global"
         ? encodeGlobalIndexKey(table.tableId, index.indexId, ...tail)
         : encodeLocalIndexKey(table.tableId, slot16Of(ids[0]!, pk[0]!.collation), index.indexId, ...tail);
-  return { kind: "put", key, value: encodeRow(index.kind === "unique" ? [...keys, ...ids] : keys) };
+  return { key, value: encodeRow(index.kind === "unique" ? [...keys, ...ids] : keys) };
 }
 
 // 索引の集合が変わる表、または消える表だけを読む。その表の d/ 区間 (行とローカル索引) と g/・u/ の表区間に限り、
@@ -65,7 +75,8 @@ function affectedSpans(prev: CatalogSnapshot, next: CatalogSnapshot): KeySpan[] 
   return spans;
 }
 
-// 非オンライン DDL。対象の表の区間だけを同一時刻で読み、読み終わるまでに並行した更新を prepare で検出する。
+// 非オンライン DDL (DROP TABLE と CREATE UNIQUE INDEX)。対象の表の区間だけを同一時刻で読み、読み終わるまでに並行した
+// 更新を prepare で検出する。一意でない索引の作成と索引の削除は online-ddl.ts が行う。
 export async function ddlWrites(tx: TxnHandle, next: CatalogSnapshot): Promise<WriteOp[]> {
   const changes: WriteOp[] = [];
   const unique = new Set<string>();
@@ -76,19 +87,18 @@ export async function ddlWrites(tx: TxnHandle, next: CatalogSnapshot): Promise<W
       const prev = tx.catalog.tablesById.get(h.tableId),
         table = next.tablesById.get(h.tableId);
       if (!prev) continue;
-      if (!table || (h.indexId !== 0 && !table.indexes.some((i) => i.indexId === h.indexId))) {
-        changes.push({ kind: "delete", key });
-      } else if (h.indexId === 0) {
+      if (!table) changes.push({ kind: "delete", key });
+      else if (h.indexId === 0) {
         for (const index of table.indexes) {
           if (prev.indexes.some((i) => i.indexId === index.indexId)) continue;
-          const op = indexEntry(table, index, value);
+          const entry = indexEntry(table, index, value);
           if (index.kind === "unique") {
             // NULL を含むキーには既に主キーが付いている。
-            const token = op.key.join(",");
+            const token = entry.key.join(",");
             if (unique.has(token)) throw new ConstraintError("UNIQUE constraint failed: " + table.name);
             unique.add(token);
           }
-          changes.push(op);
+          changes.push({ kind: "put", ...entry });
         }
       }
     }

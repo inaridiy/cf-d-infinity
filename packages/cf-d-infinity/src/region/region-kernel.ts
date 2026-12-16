@@ -17,6 +17,7 @@ import {
   encodeBatch,
   lastWrites,
   MvccStore,
+  type BackfillPin,
   type StorageFaults,
   type StoreSnapshot,
   type WalEntry,
@@ -49,6 +50,10 @@ export interface RegionFaults extends StorageFaults {
   refreshNoClock?: boolean;
   /** Q2: 再起動のたびに HLC が物理時計から離れていく (HlcClockOptions を参照)。 */
   hlcAheadOfWall?: boolean;
+  /** Q7・Q4: 予約中の Split と DDL が互いを見ない。子は、凍結した親が最後に持っていた版の窓を継がない。 */
+  ddlIgnoresSplit?: boolean;
+  /** Q4: 直前の epoch の保持者を締め切らずに次の版を開く。 */
+  twoStepEpochDrift?: boolean;
 }
 /** hydrating は経路表に載る前の Split の子。公開前に誤って要求へ答えないよう active と区別する。 */
 export type Lifecycle = "hydrating" | "active" | "draining" | "frozen" | "retired";
@@ -84,10 +89,18 @@ export interface RegionSnapshot extends StoreSnapshot {
   schemaEpoch: number;
   outcomes: { txId: string; commitTs: HlcBytes; endedAtMs: number }[];
 }
-export interface FreezeResult {
+/**
+ * Region が受け付ける epoch の範囲 [minSchemaEpoch, schemaEpoch] と、進行中の backfill の固定 (Q4)。
+ * 凍結した親では変わらないので、Split の子は FreezeResult の値をそのまま継げば、親が約束したことを守り続けられる。
+ */
+export interface SchemaWindow {
+  schemaEpoch: number;
+  minSchemaEpoch: number;
+  backfill: BackfillPin | null;
+}
+export interface FreezeResult extends SchemaWindow {
   frozenSeq: number;
   clockFloor: HlcBytes;
-  schemaEpoch: number;
   lowWater: HlcBytes;
 }
 interface Epoch {
@@ -113,6 +126,17 @@ export interface CommitRequest extends Epoch {
 export interface PrepareRequest extends CommitRequest {
   expiresAtMs: number;
   newSchemaEpoch?: number;
+}
+export interface BackfillBatch extends Epoch {
+  backfillId: string;
+  /** 索引エントリの元になった表の時刻 S。 */
+  snapshotTs: HlcBytes;
+  entries: readonly KvEntry[];
+}
+export interface SweepBatch extends Epoch {
+  /** 掃除の墓標を書く時刻。索引エントリを書く版の DML が確定した全ての時刻より後。 */
+  sweepTs: HlcBytes;
+  keys: readonly Uint8Array[];
 }
 export type Decision = { decision: "commit"; commitTs: HlcBytes } | { decision: "abort" };
 interface IntentBlockers {
@@ -160,7 +184,7 @@ export class RegionKernel {
         this.store.setMeta("region_span", JSON.stringify([Array.from(startKey), Array.from(endKey)]));
         this.store.setMeta("region_id", descriptor.regionId);
         this.store.setMeta("route_epoch", descriptor.routeEpoch);
-        this.store.setMeta("schema_epoch", options.childOf?.schemaEpoch ?? 1);
+        this.setSchemaEpoch(options.childOf?.schemaEpoch ?? 1);
         if (options.childOf) {
           this.store.setMeta("lifecycle", "hydrating");
           this.store.setMeta("origin_split", options.childOf.splitId);
@@ -168,7 +192,8 @@ export class RegionKernel {
         }
       }
       db.exec(
-        "CREATE TABLE IF NOT EXISTS prepared(tx_id TEXT PRIMARY KEY, prep_ts BLOB NOT NULL, next_epoch INTEGER)",
+        `CREATE TABLE IF NOT EXISTS prepared(tx_id TEXT PRIMARY KEY, prep_ts BLOB NOT NULL, next_epoch INTEGER,
+          req_epoch INTEGER NOT NULL)`,
       );
       db.exec(`CREATE TABLE IF NOT EXISTS intents(tx_id TEXT, kind TEXT, start_key BLOB, end_key BLOB,
         prep_ts BLOB, mutations_blob BLOB, expires_at_ms INTEGER, PRIMARY KEY(tx_id,kind,start_key,end_key))`);
@@ -247,6 +272,21 @@ export class RegionKernel {
   get schemaEpoch() {
     return this.store.meta("schema_epoch") as number;
   }
+  get minSchemaEpoch() {
+    return this.store.meta("min_schema_epoch") as number;
+  }
+  schemaWindow(): SchemaWindow {
+    return { schemaEpoch: this.schemaEpoch, minSchemaEpoch: this.minSchemaEpoch, backfill: this.store.backfillPin };
+  }
+  /** 未決定の予約が作られた版。 */
+  preparedEpochs(): number[] {
+    return this.db.exec("SELECT DISTINCT req_epoch FROM prepared").map((r) => r.req_epoch as number);
+  }
+  /** 非オンライン DDL の切替 (Q7)。前の版は 1 つも受け付けない。 */
+  private setSchemaEpoch(epoch: number) {
+    this.store.setMeta("schema_epoch", epoch);
+    this.store.setMeta("min_schema_epoch", epoch);
+  }
 
   private check(req: Epoch, spans: readonly KeySpan[]) {
     const { span, regionId, routeEpoch } = this.owner;
@@ -261,7 +301,9 @@ export class RegionKernel {
     ) {
       throw new NotOwnerError(regionId, routeEpoch);
     }
-    if (req.schemaEpoch !== this.schemaEpoch) throw new StaleSchemaError(req.schemaEpoch, this.schemaEpoch);
+    // オンライン DDL の間は、公開中の版と 1 つ前の版の両方を受け付ける (Q4 の f1WindowSafe)。
+    if (req.schemaEpoch < this.minSchemaEpoch) throw new StaleSchemaError(req.schemaEpoch, this.minSchemaEpoch);
+    if (req.schemaEpoch > this.schemaEpoch) throw new StaleSchemaError(req.schemaEpoch, this.schemaEpoch);
   }
 
   // 確定時刻は全参加者の prep_ts より必ず後なので、時刻 T の読取は prep_ts が T 以上の書込を待たない。
@@ -502,7 +544,7 @@ export class RegionKernel {
       const prepTs = check.ts;
       // intent 単体が収まっても、確定時の WAL 全体が上限を超えれば決定を配り切れない。
       encodeBatch(ops);
-      this.db.exec("INSERT INTO prepared VALUES(?,?,?)", txId, prepTs, newSchemaEpoch ?? null);
+      this.db.exec("INSERT INTO prepared VALUES(?,?,?,?)", txId, prepTs, newSchemaEpoch ?? null, req.schemaEpoch);
       const reserve = (s: KeySpan, op?: WriteOp) => {
         this.db.exec(
           "INSERT OR IGNORE INTO intents VALUES(?,?,?,?,?,?,?)",
@@ -541,7 +583,7 @@ export class RegionKernel {
           .exec("SELECT mutations_blob FROM intents WHERE tx_id=? AND kind='write' ORDER BY start_key", txId)
           .flatMap((r) => decodeBatch(r.mutations_blob as Uint8Array));
         if (ops.length) this.install(req.commitTs, ops, txId);
-        if (prep.next_epoch !== null) this.store.setMeta("schema_epoch", prep.next_epoch!);
+        if (prep.next_epoch !== null) this.setSchemaEpoch(prep.next_epoch as number);
       }
       // abort が遅延した prepare に先着しても終了印を残す。
       this.db.exec("DELETE FROM intents WHERE tx_id=?", txId);
@@ -563,8 +605,92 @@ export class RegionKernel {
       if (this.hasIntents()) throw new ConflictError("active intents");
       if (!Number.isSafeInteger(newEpoch) || newEpoch < this.schemaEpoch)
         throw new StaleSchemaError(newEpoch, this.schemaEpoch);
-      this.store.setMeta("schema_epoch", newEpoch);
+      this.setSchemaEpoch(newEpoch);
     });
+  }
+
+  // ---- オンライン DDL (Q4)。どの要求も、遅れて届いても二重に届いても、進んだ窓を戻さない ----
+
+  private olderIntents(epoch: number): string[] {
+    const rows = this.db.exec("SELECT tx_id FROM prepared WHERE req_epoch<? ORDER BY tx_id", epoch);
+    return rows.map((r) => r.tx_id as string);
+  }
+  /**
+   * minEpoch より前の版の要求を、これから先ずっと断る。受け付け済みの予約は確定し得るので、まだ残っていれば返す。
+   * 空になるまで呼出側が解決して送り直す。1 度空になれば、その後に増えることはない。
+   */
+  fenceSchemaEpoch(minEpoch: number): { blockingTxIds: string[]; clock: HlcBytes } {
+    return this.atomic(() => {
+      this.accept(false);
+      if (!Number.isSafeInteger(minEpoch) || minEpoch > this.schemaEpoch)
+        throw new StaleSchemaError(minEpoch, this.schemaEpoch);
+      if (minEpoch > this.minSchemaEpoch) this.store.setMeta("min_schema_epoch", minEpoch);
+      return { blockingTxIds: this.olderIntents(minEpoch), clock: this.hlc.current() };
+    });
+  }
+  /**
+   * 次の版を受け付け始める。全 Region が 1 つ前より古い版を締め切った後にだけ呼ぶ。
+   * backfill はここで閉じ、固定も同時に外す。以後に届く再送は epoch が合わずに断られるので、墓標を回収してよい。
+   * drainedTs は、前の版までの DML が確定した全ての時刻と、公開する索引のエントリの時刻 S より後の時刻。時計をそこまで
+   * 進めてから開くので、次の版で始まる取引がそれより前の時刻で索引を読むことはない。
+   */
+  openSchemaEpoch(epoch: number, drainedTs: HlcBytes) {
+    this.atomic(() => {
+      this.accept(false);
+      if (epoch <= this.schemaEpoch) return;
+      const drained = this.minSchemaEpoch === epoch - 1 && !this.olderIntents(epoch - 1).length;
+      if (epoch !== this.schemaEpoch + 1 || !(drained || this.faults.twoStepEpochDrift))
+        throw new ConflictError("older schema epochs are not drained");
+      this.store.setMeta("schema_epoch", epoch);
+      this.store.setBackfillPin(null);
+      this.hlc.witnessCommitted(drainedTs);
+    });
+  }
+  /** 索引の走査に伴う要求は、この Region がまだその段階の版を最新としている間だけ受け付ける。 */
+  private checkStage(req: Epoch, spans: readonly KeySpan[]) {
+    this.check(req, spans);
+    if (req.schemaEpoch !== this.schemaEpoch) throw new StaleSchemaError(req.schemaEpoch, this.schemaEpoch);
+  }
+  /** 索引のキーへ、過ぎた固定の時刻 ts の版を書く。 */
+  private installAt(req: Epoch, ts: HlcBytes, keys: readonly Uint8Array[], install: () => void): WriteResult<object> {
+    return this.atomic(() => {
+      this.accept(true);
+      const spans = keys.map(point);
+      this.checkStage(req, spans);
+      // ts より前に確定し得る予約は先に片付ける。ts 以降の予約は、確定すれば必ず ts より後の版になるので待たない。
+      const blockingTxIds = this.blockers(spans, false, ts);
+      if (blockingTxIds.length)
+        return { ok: false, status: "blocked_by_intent", blockingTxIds, blockingRegionId: this.owner.regionId };
+      // 以後の予約と確定を全て ts より後にしてから書く。
+      this.hlc.observe(ts);
+      install();
+      this.absorb(ts);
+      return { ok: true };
+    });
+  }
+  /**
+   * この Region の現在時刻で版と墓標を固定し、その時刻を返す。S は全 Region の返り値の最大値にする。
+   * reorg の公開後に発行するので、返す時刻は、索引を書かない版の DML が確定した全ての時刻より後になる。
+   */
+  pinBackfill(req: Epoch & { backfillId: string }): HlcBytes {
+    return this.atomic(() => {
+      this.accept(false);
+      this.checkStage(req, []);
+      const pin = this.store.backfillPin;
+      if (pin?.id === req.backfillId) return pin.ts;
+      const ts = this.issue();
+      this.store.setBackfillPin({ id: req.backfillId, ts });
+      return ts;
+    });
+  }
+  applyBackfillBatch(req: BackfillBatch) {
+    const { snapshotTs, entries, backfillId } = req;
+    return this.installAt(req, snapshotTs, entries.map((e) => e.key), () =>
+      this.store.installBackfillInTransaction(snapshotTs, entries, backfillId),
+    );
+  }
+  sweepIndexBatch(req: SweepBatch) {
+    return this.installAt(req, req.sweepTs, req.keys, () => this.store.eraseInTransaction(req.sweepTs, req.keys));
   }
 
   /** 応答を失った 1PC の結果。退役した親に届いていた場合も、F まで再生した子が同じ答えを持つ。 */
@@ -628,8 +754,6 @@ export class RegionKernel {
     return this.atomic(() => {
       this.present();
       if (this.lifecycle !== "hydrating") return this.store.seq;
-      if (snapshot.schemaEpoch !== this.schemaEpoch)
-        throw new StaleSchemaError(this.schemaEpoch, snapshot.schemaEpoch);
       if (this.store.installHydratedSnapshot(snapshot, this.owner.span))
         for (const { txId, commitTs, endedAtMs } of snapshot.outcomes) this.inherit(txId, commitTs, endedAtMs);
       return this.store.seq;
@@ -647,13 +771,20 @@ export class RegionKernel {
     });
   }
   // 親の全発行時刻を吸収し、F まで揃っていることを確かめてから要求を受け付ける。経路の公開はこの後。
-  inheritClockFloor(clockFloor: HlcBytes, frozenSeq: number): HlcBytes {
+  // 版の窓と backfill の固定は、水和した時点の値ではなく、凍結した親の最終値を継ぐ。水和の後に親が締め切った版を、
+  // 子が受け付け直してはならない。
+  inheritClockFloor(clockFloor: HlcBytes, frozenSeq: number, window?: SchemaWindow): HlcBytes {
     return this.atomic(() => {
       if (this.lifecycle === "hydrating") {
         if (this.store.seq !== frozenSeq)
           throw Error(`child is at seq ${this.store.seq}, parent froze at ${frozenSeq}`);
         if (!this.faults.noClockInherit) this.hlc.witnessCommitted(clockFloor);
         this.absorb(clockFloor);
+        if (window && !this.faults.ddlIgnoresSplit) {
+          this.store.setMeta("schema_epoch", window.schemaEpoch);
+          this.store.setMeta("min_schema_epoch", window.minSchemaEpoch);
+          this.store.setBackfillPin(window.backfill);
+        }
         this.store.setMeta("activated_seq", frozenSeq);
         this.store.setMeta("lifecycle", "active");
       }
@@ -720,8 +851,8 @@ export class RegionKernel {
       return {
         frozenSeq: this.store.seq,
         clockFloor: this.store.meta("frozen_clock") as HlcBytes,
-        schemaEpoch: this.schemaEpoch,
         lowWater: this.store.lowWater,
+        ...this.schemaWindow(),
       };
     });
   }
@@ -767,6 +898,11 @@ export type RegionMethod =
   | "prepare2pc"
   | "finalize2pc"
   | "outcome"
+  | "fenceSchemaEpoch"
+  | "openSchemaEpoch"
+  | "pinBackfill"
+  | "applyBackfillBatch"
+  | "sweepIndexBatch"
   | "readUnflushedWal"
   | "markWalFlushed"
   | "status"

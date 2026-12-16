@@ -8,6 +8,7 @@ import {
 import { NotOwnerError } from "../../src/errors";
 import { compareHlc, decodeHlc, encodeHlc, type HlcBytes } from "../../src/hlc";
 import { MetaKernel, type MetaFaults, type MetaRpc } from "../../src/meta/meta-kernel";
+import type { DdlFaults } from "../../src/meta/online-ddl";
 import { buildRegionSst, flushRegionWalToR2 } from "../../src/r2/wal-sst";
 import {
   RegionKernel,
@@ -27,7 +28,7 @@ import type { StorageProbe } from "./storage-probe";
 import { SIM_TABLE_ID, spansFromCuts, tableSlotCuts } from "./region-cuts";
 import { SeededRng, VirtualRuntime, type VirtualClock } from "./virtual-runtime";
 
-export type Faults = RegionFaults & TxFaults & MetaFaults & TxnFaults;
+export type Faults = RegionFaults & TxFaults & MetaFaults & TxnFaults & DdlFaults;
 /** 番号ごとに独立した TxDO を、txId で振り分けて 1 つに見せる。 */
 export type TxRouter = Pick<
   TxDO,
@@ -61,6 +62,10 @@ interface Options<P extends CoprocessorPlanBase> {
   txRestartRate?: number;
   metaRestartRate?: number;
   split?: SplitOptions;
+  /** Worker がカタログを借りる期間 (ms)。既定は本番と同じ DEFAULT_CATALOG_LEASE_MS。 */
+  catalogLeaseMs?: number;
+  /** RPC が宛先のカーネルで処理されるたびに呼ぶ。DDL の各段のような、途中の全ての状態を調べる検査に使う。 */
+  onDelivered?: (id: string, method: string) => void;
   coprocessorRunner?: CoprocessorRunner<P>;
   maxBatchRows?: number;
   genMaxBatches?: number;
@@ -96,6 +101,14 @@ interface Node {
 const META_METHODS: readonly (keyof MetaKernel)[] = [
   "routes",
   "getCatalog",
+  "catalogLeaseWaitMs",
+  "expireCatalogLease",
+  "startOnlineDdl",
+  "onlineDdl",
+  "activeOnlineDdl",
+  "advanceOnlineDdl",
+  "recordOnlineDdl",
+  "cancelOnlineDdl",
   "planDdl",
   "reserveDdl",
   "finishDdl",
@@ -118,7 +131,8 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   // DO と同じく、最初に触れたときに作る。
   private readonly txStripes = new Map<number, { db: SqliteBackend; tx: TxDO }>();
   private readonly metaDb = new SqliteBackend();
-  private readonly worker: WorkerCache;
+  /** これまでに作った Worker の写し。最初の 1 つが client と newClient() のもの。 */
+  readonly workers: WorkerCache[] = [];
   readonly r2: R2Memory;
   private children = 0;
   private running = 0;
@@ -145,7 +159,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     this.meta = new MetaKernel(
       this.metaDb,
       [...this.nodes.values()].map((n) => n.descriptor),
-      { faults: opts.faults },
+      { clock: this.rt, faults: opts.faults },
     );
     this.r2 = new R2Memory({
       rng: new SeededRng((opts.seed ?? 1) ^ 0x5232),
@@ -153,8 +167,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       delay: () => this.delay(),
       onEvent: (e) => this.trace.push(this.rt.now() + " " + e),
     });
-    this.worker = new WorkerCache(this.metaRpc, this.rt);
-    this.client = this.newClient();
+    this.client = this.newWorker();
   }
   private async delay(extra = 0) {
     if (!this.opts.maxDelayMs) return;
@@ -206,6 +219,9 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   splitter(services: SplitServices = this.splitServices()) {
     return new SplitCoordinator(services, this.opts.split);
   }
+  get faults(): Faults | undefined {
+    return this.opts.faults;
+  }
   regionIds() {
     return [...this.nodes.keys()];
   }
@@ -246,7 +262,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     return done;
   }
   /** c.client と同じ Worker の新しいセッション。カタログ・経路・rowid の写しと、見た時刻を共有する。 */
-  newClient(cache = this.worker) {
+  newClient(cache = this.workers[0]!) {
     return new DistributedTxnClient({
       runtime: this.rt,
       rpc: this.rpc,
@@ -261,7 +277,11 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   }
   /** 写しが空の別の Worker のセッション。他の Worker の確定や DDL を、時刻でも写しでも知らされない。 */
   newWorker() {
-    return this.newClient(new WorkerCache(this.metaRpc, this.rt));
+    // 名前は番号で付ける。UUID を引くと、Worker を足しただけで取引の ID の列が変わる。
+    const { catalogLeaseMs } = this.opts;
+    const cache = new WorkerCache(this.metaRpc, this.rt, { workerId: "w" + this.workers.length, catalogLeaseMs });
+    this.workers.push(cache);
+    return this.newClient(cache);
   }
   region(id: string) {
     return this.nodes.get(id)!.kernel;
@@ -274,7 +294,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   }
   restartMeta() {
     this.trace.push("restart meta");
-    this.meta = new MetaKernel(this.metaDb.crashRestart(), undefined, { faults: this.opts.faults });
+    this.meta = new MetaKernel(this.metaDb.crashRestart(), undefined, { clock: this.rt, faults: this.opts.faults });
   }
   txStripeOf(txId: string) {
     return txStripeIndex(txId, this.opts.txStripes ?? 16);
@@ -322,6 +342,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       this.trace.push(rt.now() + " " + token);
       const result = send();
       const response = result instanceof Promise ? await result : result;
+      opts.onDelivered?.(id, method);
       const restartRate = id === "tx" ? opts.txRestartRate : id === "meta" ? (opts.metaRestartRate ?? opts.restartRate) : opts.restartRate;
       if (this.network.bool(restartRate ?? 0)) {
         if (id === "tx") await this.restartTx(this.txStripeOf(txId));

@@ -1,7 +1,7 @@
 import { compareBytes, nextKeyAfter } from "../codec/key";
 import { decodeRow, encodeRow } from "../codec/row";
-import type { KeySpan, SyncKvCursor, SyncMvccReadable, WriteOp } from "../contracts/phase1";
-import { ResourceLimitError, SnapshotTooOldError } from "../errors";
+import type { KeySpan, KvEntry, SyncKvCursor, SyncMvccReadable, WriteOp } from "../contracts/phase1";
+import { ConflictError, ResourceLimitError, SnapshotTooOldError } from "../errors";
 import { compareHlc, hlcMax, hlcZero, type HlcBytes } from "../hlc";
 import { MAX_SQLITE_VALUE_BYTES, type SqlBinding, type SqliteKvBackend, type SqlRow } from "./backend";
 
@@ -17,6 +17,8 @@ export interface StorageFaults {
   wrongBornTs?: boolean;
   /** Q2: 最新版だけで不確実性窓を判定する。 */
   windowLatestOnly?: boolean;
+  /** Q4: backfill が S より新しい墓標を上書きする。 */
+  backfillClobbersDelete?: boolean;
 }
 export interface StorageOptions {
   genMaxBatches?: number;
@@ -41,6 +43,14 @@ export interface LatestRow extends RowVersion {
 }
 export interface UndoRow extends RowVersion {
   untilTs: HlcBytes;
+}
+/**
+ * 進行中の索引 backfill の固定 (Q4)。ts 以降の時刻の読取に要る版と、ts 以降の墓標を、backfill が閉じるまで残す。
+ * 固定がある間だけ、同じ id の backfill を受け付ける。
+ */
+export interface BackfillPin {
+  readonly id: string;
+  readonly ts: HlcBytes;
 }
 /** seq までを適用し終えた一時点の全状態。latest と undo はキー順 (undo は同一キー内で版の時刻順)。 */
 export interface StoreSnapshot {
@@ -204,6 +214,45 @@ export class MvccStore implements SyncMvccReadable {
     return seq;
   }
 
+  // ---- 索引の backfill (Q4) ----
+
+  get backfillPin(): BackfillPin | null {
+    const id = this.meta("backfill_id");
+    return typeof id === "string" ? { id, ts: this.meta("backfill_pin_ts") as HlcBytes } : null;
+  }
+  setBackfillPin(pin: BackfillPin | null) {
+    this.setMeta("backfill_id", pin && pin.id);
+    this.setMeta("backfill_pin_ts", pin && pin.ts);
+  }
+  /**
+   * 時刻 S の表から作った索引エントリを S の版として書く。S 以降の版があるキーには触れない。その版は S より後の DML が
+   * 書いた新しいエントリか墓標か、この backfill が既に書いたもの。墓標は、行が消えたことの唯一の記録でもある。
+   * 実際に書いた分だけを通常の確定と同じ形で WAL に残すので、R2 と Split の子は区別せずに再生できる。
+   */
+  installBackfillInTransaction(snapshotTs: HlcBytes, entries: readonly KvEntry[], backfillId: string) {
+    const pin = this.backfillPin;
+    if (pin?.id !== backfillId || compareHlc(snapshotTs, pin.ts) < 0) throw new ConflictError("backfill is closed");
+    const ops = entries.filter(({ key }) => {
+      const prev = this.db.exec("SELECT commit_ts,deleted FROM latest WHERE key=?", key)[0];
+      const order = prev ? compareHlc(prev.commit_ts as HlcBytes, snapshotTs) : -1;
+      if (order <= 0 || !prev?.deleted || !this.faults.backfillClobbersDelete) return order < 0;
+      this.db.exec("DELETE FROM latest WHERE key=?", key);
+      return true;
+    });
+    if (ops.length) this.installInTransaction(snapshotTs, ops.map((op) => ({ kind: "put", ...op })));
+  }
+  /**
+   * 外した索引のエントリを、時刻 ts の墓標で消す。ts は、エントリを書く版の DML が全て決着した後の固定の時刻。
+   * ローカル索引は表の行と同じ区間に並ぶので、そのつど新しい時刻で消すと、表を全て読んだ取引がその度に競合する。
+   */
+  eraseInTransaction(ts: HlcBytes, keys: readonly Uint8Array[]) {
+    const live = keys.filter((key) => {
+      const prev = this.db.exec("SELECT commit_ts,deleted FROM latest WHERE key=?", key)[0];
+      return prev && !prev.deleted && compareHlc(prev.commit_ts as HlcBytes, ts) < 0;
+    });
+    if (live.length) this.installInTransaction(ts, live.map((key) => ({ kind: "delete", key })));
+  }
+
   private putLatest(r: LatestRow) {
     this.db.exec(
       "INSERT OR REPLACE INTO latest VALUES(?,?,?,?,?)",
@@ -362,6 +411,7 @@ export class MvccStore implements SyncMvccReadable {
 
   // 読取時刻は他の Region の時計で決まることもある。retentionTs は、最も遅れた Region が今から発行する時刻と、
   // 続いている取引の readTs のどちらよりも前に置く。近すぎると、始まったばかりの読取が SnapshotTooOldError になる。
+  // 進行中の backfill が読む時刻も、呼出側が渡す固定と同じく lowWater の上限になる (Q4)。
   gcOldestGeneration(retentionTs: HlcBytes, minActiveReadPin: HlcBytes | null): boolean {
     return this.transact(() => {
       const g = this.oldest;
@@ -371,7 +421,7 @@ export class MvccStore implements SyncMvccReadable {
       const low = this.lowWater;
       const floor = until && compareBytes(until, low) > 0 ? until : low;
       if (compareHlc(floor, retentionTs) > 0) return false;
-      const pinned = minActiveReadPin && compareHlc(floor, minActiveReadPin) > 0;
+      const pinned = [minActiveReadPin, this.backfillPin?.ts].some((pin) => pin && compareHlc(floor, pin) > 0);
       if (pinned && !this.faults.gcEarly) return false;
       this.dropGeneration(g);
       this.setMeta("dropped_gen", g);
@@ -461,7 +511,7 @@ export class MvccStore implements SyncMvccReadable {
    * 長命な Region の墓標を 1 回につき最大 limit 件まで回収する。対象は lowWater 以前の削除だけ。それより前の時刻の
    * 読取は墓標を起点に旧版を探し、検証と Q4 の backfill は墓標を見て削除を知るので、この条件は省けない (Q1)。
    * lowWater は別キーの上書きでも進むので、隠していた旧版が後の世代の undo に残ることはある。再挿入後の born_ts が
-   * それを除く。WAL が R2 に届いていない削除も残す。
+   * それを除く。WAL が R2 に届いていない削除と、進行中の backfill の固定以降の墓標 (Q4) も残す。
    */
   gcTombstones(limit = 1024): number {
     return this.transact(() => {
@@ -469,8 +519,9 @@ export class MvccStore implements SyncMvccReadable {
       for (const { batch } of this.unflushed("batch"))
         for (const op of decodeBatch(batch as Uint8Array)) if (op.kind === "delete") pending.add(op.key.join(","));
       const dead = this.db.exec(
-        "SELECT key FROM latest WHERE deleted=1 AND commit_ts<=? ORDER BY commit_ts LIMIT ?",
+        "SELECT key FROM latest WHERE deleted=1 AND commit_ts<=? AND commit_ts<? ORDER BY commit_ts LIMIT ?",
         this.faults.gcTombstoneEarly ? hlcMax : this.lowWater,
+        this.backfillPin?.ts ?? hlcMax,
         limit + pending.size,
       );
       let removed = 0;

@@ -58,6 +58,8 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number }
     genMaxBatches: 4,
     maxBatchRows: 5,
     intentTtlMs: 400,
+    // 使われていない Worker の借用が切れるまで DDL が待つ時間を、負荷の長さに見合うまで縮める。
+    catalogLeaseMs: 60,
     coprocessorRunner: runV2Coprocessor,
     split: { catchUpLag: 2, drainGraceMs: 30 },
     faults: opts.faults,

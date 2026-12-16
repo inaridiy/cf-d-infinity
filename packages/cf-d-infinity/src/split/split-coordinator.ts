@@ -1,8 +1,9 @@
 // Region の無移動 Split (Q3)。親 P を新しい子 L, R に置き換え、P は再利用せず退役させる。
 //
 // 親の仕事は .sst の書き出しだけで、大量コピーは R2 から子へ流す。親が書込を断るのは Drain から経路の公開までに限る。
-// 生きた intent・ロックは運ばない。運ぶのは確定済みの版・墓標・確定結果・時計の下限だけで、そのため
-// Drain は新しい予約を断り、残った取引を TxDO の決定に従って全て解決してから凍結する。
+// 生きた intent・ロックは運ばない。運ぶのは確定済みの版・墓標・確定結果と、凍結した時点の時計の下限・受け付ける epoch の
+// 範囲・backfill の固定だけで、そのため Drain は新しい予約を断り、残った取引を TxDO の決定に従って全て解決してから
+// 凍結する。オンライン DDL とは排他にしない。段階を進める要求は凍結中の親が断るので、公開後の子へ届け直される。
 //
 // 決定は MetaDO だけが持つ。この協調側はいつ消えてもよい。消えた場合は recover() が、未決定なら中止し、
 // 決定済みならその通知 (親の解除または退役) を配り直す。親は自分の時計では再開しない。
@@ -75,7 +76,7 @@ export class SplitCoordinator {
       await Promise.all(
         [plan.left, plan.right].map(async (child) => {
           await this.replay(child, plan, baseSeq, frozen.frozenSeq);
-          await rpc(child.regionId, "inheritClockFloor", frozen.clockFloor, frozen.frozenSeq);
+          await rpc(child.regionId, "inheritClockFloor", frozen.clockFloor, frozen.frozenSeq, frozen);
         }),
       );
       await meta.commitSplit(splitId, frozen.frozenSeq);
