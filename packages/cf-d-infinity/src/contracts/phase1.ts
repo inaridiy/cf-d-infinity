@@ -35,6 +35,7 @@ export interface KvEntry {
 
 export type RowidMode = "ipk" | "hidden_rowid" | "without_rowid";
 export type IndexKind = "local" | "global" | "unique";
+export type IndexOrigin = "user" | "pk" | "unique_constraint";
 export type SchemaState = "absent" | "delete_only" | "write_only" | "reorg" | "public";
 
 export interface ColumnSchema {
@@ -45,14 +46,14 @@ export interface ColumnSchema {
   readonly affinity: Affinity;
   readonly collation: Collation;
   readonly notNull: boolean;
-  readonly defaultValue: SqlValue; // ADD COLUMN 時の旧行補完値 (式デフォルトは将来拡張)
+  readonly defaultValue: SqlValue; // 列の affinity 適用済み正規化値 (ADD COLUMN 時の旧行補完にもそのまま使う)
 }
 
 export interface PhysicalSlotSchema {
   readonly slotIndex: number;
   readonly columnId: number;       // hidden_rowid スロットの場合は 0
   readonly dropped: boolean;
-  readonly defaultValue: SqlValue;
+  readonly defaultValue: SqlValue; // 列の affinity 適用済み正規化値
 }
 
 export interface IndexColumnSpec {
@@ -67,6 +68,8 @@ export interface IndexSchema {
   readonly name: string;
   readonly tableId: number;
   readonly kind: IndexKind;
+  /** 索引の出自。未指定は "user"。制約由来 ("pk" | "unique_constraint") は DROP INDEX 不可かつユーザ索引名前空間と分離する。 */
+  readonly origin?: IndexOrigin;
   readonly state: SchemaState;     // Phase 1 は "public"、Phase 2 F1 Online DDL で遷移
   readonly keyColumns: readonly IndexColumnSpec[];
 }
@@ -109,6 +112,7 @@ export interface NewIndexColumnRef {
 export interface NewInlineIndexSpec {
   readonly name: string;
   readonly kind: IndexKind;
+  readonly origin?: IndexOrigin;
   readonly columns: readonly NewIndexColumnRef[];
 }
 
@@ -168,6 +172,8 @@ export interface SyncMvccReadable {
 export interface CoprocessorPlanBase {
   readonly kind: string;
   readonly outputTypes: readonly ColumnType[];
+  /** true のとき複数 Region を逆順 (endKey 降順) に巡回し、Region 内も降順走査する。 */
+  readonly reverse?: boolean;
 }
 
 export interface CoprocessorExecResult {
