@@ -2,7 +2,7 @@
 //
 // 特徴:
 // - `src/contracts/phase1.ts` の契約をそのまま実装する。
-// - キー空間 `[0x00, 0xff)` を 4 つの仮想 Region に分割し、`execCoprocessor` で各 Region ごとに
+// - キー空間 `[0x00, 0xff)` を仮想 Region に分割し (既定では表 1..8 をそれぞれ 4 分割)、`execCoprocessor` で各 Region ごとに
 //   `runV2Coprocessor` を `resumeKey` ページング込みで呼び出すことで、複数リージョン間マージ・
 //   `slot16` 分散・2 段階 Partial/Final 集約・局所 TopN を Lane 1-B 内で実戦検証できる。
 // - Read-Your-Own-Writes (`stageWrites` 重ね合わせ)、Savepoint (`createSavepoint` / `rollbackToSavepoint`)、
@@ -10,12 +10,14 @@
 
 import type { Batch } from "../../src/batch";
 import {
-  KEY_PREFIX_DATA,
   KEY_PREFIX_GLOBAL_INDEX,
   KEY_PREFIX_UNIQUE_INDEX,
   bytesEqual,
   compareBytes,
+  decodeDataKeyHeader,
   encodeDataRowKey,
+  encodeDataSlotPrefix,
+  encodeDataTableSpan,
   encodeGlobalIndexKey,
   encodeGlobalIndexPrefix,
   encodeLocalIndexKey,
@@ -54,19 +56,22 @@ import { applyAffinity, asciiFold, type SqlValue } from "../../src/value";
 import { decodeFullTableRow, matchesDataHeader, runV2Coprocessor } from "../../src/exec/coprocessor";
 import type { V2CoprocessorPlan } from "../../src/sql/plan";
 import { SeededRng } from "./virtual-runtime";
+import { spansFromCuts, tableSlotCuts } from "./region-cuts";
 
 /** 単一 Region 境界 (全キー空間 [0x00, 0xff) を 1 リージョンで保持)。 */
 export const SINGLE_REGION_SPANS: readonly KeySpan[] = [
   { startKey: KEYSPACE_START, endKey: KEYSPACE_END },
 ];
 
-/** 4 分割仮想 Region 境界 (`d/` の slot16 を 4 等分し、Region 3 が d/上位 + g/ + u/ を担当)。 */
-export const VIRTUAL_REGION_SPANS: readonly KeySpan[] = [
-  { startKey: KEYSPACE_START, endKey: new Uint8Array([KEY_PREFIX_DATA, 0x40]) },
-  { startKey: new Uint8Array([KEY_PREFIX_DATA, 0x40]), endKey: new Uint8Array([KEY_PREFIX_DATA, 0x80]) },
-  { startKey: new Uint8Array([KEY_PREFIX_DATA, 0x80]), endKey: new Uint8Array([KEY_PREFIX_DATA, 0xc0]) },
-  { startKey: new Uint8Array([KEY_PREFIX_DATA, 0xc0]), endKey: KEYSPACE_END },
-];
+/**
+ * 既定の仮想 Region 境界。表ごとの全キーは連続区間に収まる (軸 B) ので、試験が作る表 1..8 をそれぞれ slot16 で 4 分割し
+ * (どの表も 4 つの Region にまたがる)、g/ と u/ も別の Region に置く。Region 数は 1 + 8 × 3 + 2 = 27。
+ */
+export const VIRTUAL_REGION_SPANS: readonly KeySpan[] = spansFromCuts([
+  ...tableSlotCuts([1, 2, 3, 4, 5, 6, 7, 8], 4),
+  new Uint8Array([KEY_PREFIX_GLOBAL_INDEX]),
+  new Uint8Array([KEY_PREFIX_UNIQUE_INDEX]),
+]);
 
 /** 決定的な乱数シードから N 個 (1..64) の連続・互いに素な仮想 Region 境界列を生成する。 */
 export function buildRandomRegionSpans(seed: number, regionCount: number): KeySpan[] {
@@ -85,20 +90,30 @@ export function buildRandomRegionSpans(seed: number, regionCount: number): KeySp
     splitKeys.push(k);
   };
 
-  // g/ と u/ の境界を一定確率で含めて二次索引も複数 Region にまたがらせる
-  if (needed >= 3) {
-    pushSplit(new Uint8Array([KEY_PREFIX_GLOBAL_INDEX]));
-    pushSplit(new Uint8Array([KEY_PREFIX_UNIQUE_INDEX]));
-  }
+  // d/ は表ごとの区間 (軸 B) なので、d/ の先頭で切っても表は分かれない。少ない Region 数でも試験の主な表が
+  // 複数 Region にまたがるよう、最初の切れ目は表 1・表 2 の slot16 空間の中、g/ の先頭、表 3、u/ の先頭、表 4 の順に置く
+  // (slot16 の位置は中央付近の乱数。十数行の小さな表でも行が両側に分かれる)。残りは表 1..6 の slot16 空間・表の境目・
+  // g/・u/ の索引の境目へ乱数で散らす。
+  const middle = () => rng.int(0x6000, 0xa000);
+  const priority = [
+    () => encodeDataSlotPrefix(1, middle()),
+    () => encodeDataSlotPrefix(2, middle()),
+    () => new Uint8Array([KEY_PREFIX_GLOBAL_INDEX]),
+    () => encodeDataSlotPrefix(3, middle()),
+    () => new Uint8Array([KEY_PREFIX_UNIQUE_INDEX]),
+    () => encodeDataSlotPrefix(4, middle()),
+  ];
+  for (const cut of priority.slice(0, needed)) pushSplit(cut());
   while (splitKeys.length < needed) {
-    const pick = rng.int(0, 9);
-    if (pick < 8) {
-      const slot = rng.int(1, 0xfffe);
-      pushSplit(new Uint8Array([KEY_PREFIX_DATA, (slot >>> 8) & 0xff, slot & 0xff]));
-    } else if (pick === 8) {
-      pushSplit(new Uint8Array([KEY_PREFIX_GLOBAL_INDEX, 0, 0, 0, rng.int(1, 8)]));
+    const pick = rng.int(0, 10);
+    const tableId = rng.int(1, 7);
+    if (pick < 7) {
+      pushSplit(encodeDataSlotPrefix(tableId, rng.int(1, 0xffff)));
+    } else if (pick === 7) {
+      pushSplit(encodeDataTableSpan(tableId).startKey);
     } else {
-      pushSplit(new Uint8Array([KEY_PREFIX_UNIQUE_INDEX, 0, 0, 0, rng.int(1, 8)]));
+      const prefix = pick === 8 ? encodeGlobalIndexPrefix : encodeUniqueIndexPrefix;
+      pushSplit(prefix(tableId, rng.int(1, 8)));
     }
   }
 
@@ -196,7 +211,7 @@ export function indexEntryForRow(
   if (index.kind === "local") {
     const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
     return {
-      key: encodeLocalIndexKey(slot, table.tableId, index.indexId, idxVals, pkVals, idxDirs, pkDirs, idxColls, pkColls),
+      key: encodeLocalIndexKey(table.tableId, slot, index.indexId, idxVals, pkVals, idxDirs, pkDirs, idxColls, pkColls),
       value: encodeRow(idxVals),
     };
   }
@@ -629,21 +644,13 @@ export class InMemTxnClient implements TxnClient {
           throw new SqlError(`no such table: ${ddlOp.name}`);
         }
         const ts = this.hlc.issue();
-        // テーブル行とローカル索引を掃除
-        const cur = this.store.openCursor(
-          { startKey: new Uint8Array([KEY_PREFIX_DATA]), endKey: new Uint8Array([KEY_PREFIX_DATA + 1]) },
-          ts,
-        );
+        // テーブル行とローカル索引を掃除 (表の区間だけを読む)
+        const cur = this.store.openCursor(encodeDataTableSpan(table.tableId), ts);
         const toDelete: Uint8Array[] = [];
         for (;;) {
           const ent = cur.next();
           if (!ent) break;
-          if (ent.key.length >= 11) {
-            const dv = new DataView(ent.key.buffer, ent.key.byteOffset, 11);
-            if (dv.getUint32(3, false) === table.tableId) {
-              toDelete.push(ent.key);
-            }
-          }
+          if (decodeDataKeyHeader(ent.key)?.tableId === table.tableId) toDelete.push(ent.key);
         }
         cur.close();
         for (const idx of table.indexes) {
@@ -772,10 +779,7 @@ export class InMemTxnClient implements TxnClient {
 
         // 既存行をバックフィル (UNIQUE 索引なら一意性違反も同時に検証)
         const readTs = this.hlc.issue();
-        const cur = this.store.openCursor(
-          { startKey: new Uint8Array([KEY_PREFIX_DATA]), endKey: new Uint8Array([KEY_PREFIX_DATA + 1]) },
-          readTs,
-        );
+        const cur = this.store.openCursor(encodeDataTableSpan(table.tableId), readTs);
         const backfillWrites: { key: Uint8Array; value: Uint8Array }[] = [];
         const uniqueSeen = new Set<string>();
         try {
@@ -795,8 +799,8 @@ export class InMemTxnClient implements TxnClient {
               const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
               backfillWrites.push({
                 key: encodeLocalIndexKey(
-                  slot,
                   table.tableId,
+                  slot,
                   indexId,
                   idxVals,
                   pkVals,
@@ -881,10 +885,7 @@ export class InMemTxnClient implements TxnClient {
             const ts = this.hlc.issue();
             const toDelete: Uint8Array[] = [];
             if (idx.kind === "local") {
-              const cur = this.store.openCursor(
-                { startKey: new Uint8Array([KEY_PREFIX_DATA]), endKey: new Uint8Array([KEY_PREFIX_DATA + 1]) },
-                ts,
-              );
+              const cur = this.store.openCursor(encodeDataTableSpan(table.tableId), ts);
               for (;;) {
                 const ent = cur.next();
                 if (!ent) break;
@@ -1114,10 +1115,7 @@ export class InMemTxnClient implements TxnClient {
   /** 表の全行を時刻 `ts` で読む (全表走査)。 */
   private scanTableRowsAt(table: TableSchema, ts: HlcBytes): SqlValue[][] {
     const out: SqlValue[][] = [];
-    const cur = this.store.openCursor(
-      { startKey: new Uint8Array([KEY_PREFIX_DATA]), endKey: new Uint8Array([KEY_PREFIX_DATA + 1]) },
-      ts,
-    );
+    const cur = this.store.openCursor(encodeDataTableSpan(table.tableId), ts);
     try {
       for (;;) {
         const ent = cur.next();
@@ -1142,7 +1140,7 @@ export class InMemTxnClient implements TxnClient {
     }
     const span: KeySpan =
       index.kind === "local"
-        ? { startKey: new Uint8Array([KEY_PREFIX_DATA]), endKey: new Uint8Array([KEY_PREFIX_DATA + 1]) }
+        ? encodeDataTableSpan(table.tableId)
         : (() => {
             const pref =
               index.kind === "unique"
@@ -1207,10 +1205,9 @@ export class InMemTxnClient implements TxnClient {
       if (op.kind === "put") {
         this.store.putCommitted(op.key, op.value, commitTs);
         // IPK / hidden_rowid への明示挿入があったらカウンタを追い越させる
-        if (op.key.length >= 11 && op.key[0] === KEY_PREFIX_DATA) {
-          const dv = new DataView(op.key.buffer, op.key.byteOffset, 11);
-          const tableId = dv.getUint32(3, false);
-          const kind = dv.getUint32(7, false);
+        const h = decodeDataKeyHeader(op.key);
+        if (h) {
+          const { tableId, kind } = h;
           if (kind === 0) {
             const table = this.tablesById.get(tableId);
             if (table && (table.rowidMode === "ipk" || table.rowidMode === "hidden_rowid")) {
@@ -1305,10 +1302,10 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
   }
 
   private noteStagedRowid(max: Map<number, bigint>, op: WriteOp): void {
-    if (op.kind !== "put" || op.key.length < 11 || op.key[0] !== KEY_PREFIX_DATA) return;
-    const dv = new DataView(op.key.buffer, op.key.byteOffset, 11);
-    if (dv.getUint32(7, false) !== 0) return;
-    const tableId = dv.getUint32(3, false);
+    if (op.kind !== "put") return;
+    const h = decodeDataKeyHeader(op.key);
+    if (!h || h.kind !== 0) return;
+    const tableId = h.tableId;
     const table = this.catalog.tablesById.get(tableId);
     if (!table || table.rowidMode === "without_rowid") return;
     const v = decodeFullTableRow(op.value, table)[table.pkColumns[0]!.slotIndex];
@@ -1346,7 +1343,7 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
       if (!table) return candidate;
       // 既に取引内で明示挿入された rowid と衝突しないか確認
       const slot = slot16Of({ tag: "int", value: candidate }, "BINARY");
-      const dataKey = encodeDataRowKey(slot, tableId, [{ tag: "int", value: candidate }]);
+      const dataKey = encodeDataRowKey(tableId, slot, [{ tag: "int", value: candidate }]);
       const existing = await this.getPoint(dataKey);
       if (existing === null) return candidate;
     }

@@ -12,10 +12,10 @@
 
 import type { ColumnType } from "../batch";
 import {
-  KEY_PREFIX_DATA,
   compareBytes,
   concatBytes,
-  encodeDataTablePrefix,
+  encodeDataSlotPrefix,
+  encodeDataTableSpan,
   encodeGlobalIndexPrefix,
   encodeKeyValue,
   encodeLocalIndexPrefix,
@@ -72,11 +72,6 @@ export interface OptimizeOptions {
   /** ブロッキング演算子・Coprocessor 状態のメモリ上限 (バイト)。 */
   readonly maxMemoryBytes?: number;
 }
-
-const DATA_KEYSPACE_SPAN: KeySpan = {
-  startKey: new Uint8Array([KEY_PREFIX_DATA]),
-  endKey: new Uint8Array([KEY_PREFIX_DATA + 1]),
-};
 
 const NON_DETERMINISTIC_FUNCS = new Set([
   "current_date",
@@ -1317,10 +1312,12 @@ function selectAccessPathForScan(
   const outputSlots = scan.columns.map((c) => c.slotIndex);
   const residualFilter = combineConjuncts(scan.predicates);
 
+  // 全表走査も表の区間 `[d|tableId, d|(tableId+1))` だけを読む。区間内にはローカル索引も交互に並ぶので、
+  // 行データ (kind = 0) の選別は Coprocessor のヘッダ検査に任せる (exactHeaderMatched = false)。
   const fullScanPlan: PhysicalPlan = {
     kind: "table_scan",
     table,
-    spans: [DATA_KEYSPACE_SPAN],
+    spans: [encodeDataTableSpan(table.tableId)],
     exactHeaderMatched: false,
     outputSlots,
     residualFilter,
@@ -1370,7 +1367,7 @@ function selectAccessPathForScan(
       let isPoint = true;
       for (const v0 of pk0Values) {
         const slot = slot16Of(v0, pk0.collation);
-        const hdr = encodeDataTablePrefix(slot, table.tableId);
+        const hdr = encodeDataSlotPrefix(table.tableId, slot);
         const prefixWithPk0 = concatBytes([hdr, encodeKeyValue(v0, pk0.dir, pk0.collation)]);
         if (table.pkColumns.length === 1) {
           const endKey = prefixEnd(prefixWithPk0);
@@ -1442,7 +1439,7 @@ function selectAccessPathForScan(
       let matchedCols = 1;
       for (const v0 of c0Vals) {
         const slot = slot16Of(v0, c0.collation);
-        const hdr = encodeLocalIndexPrefix(slot, table.tableId, index.indexId);
+        const hdr = encodeLocalIndexPrefix(table.tableId, slot, index.indexId);
         const prefixWith0 = concatBytes([hdr, encodeKeyValue(v0, c0.dir, c0.collation)]);
         const tailRes = buildSpansForKeySpecs(
           prefixWith0,

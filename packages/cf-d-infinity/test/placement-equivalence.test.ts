@@ -9,7 +9,7 @@
 
 import { describe, expect, it } from "vitest";
 import { getValue } from "../src/batch";
-import { KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX, compareBytes } from "../src/codec/key";
+import { KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX, compareBytes, encodeDataTableSpan } from "../src/codec/key";
 import type { KeySpan } from "../src/contracts/phase1";
 import { ConflictError, ConstraintError, ResourceLimitError, SqlError, StaleSchemaError } from "../src/errors";
 import { compareHlc } from "../src/hlc";
@@ -408,10 +408,8 @@ describe("3-way placement equivalence oracle (SQLite vs 1-Region NoOpt vs 4-16 R
 
     const catalog = await client.getCatalog();
     const table = catalog.tablesByFoldedName.get("lim_t")!;
-    const dataSpan = {
-      startKey: new Uint8Array([KEY_PREFIX_DATA]),
-      endKey: new Uint8Array([KEY_PREFIX_DATA + 1]),
-    };
+    // 計画器と同じく、全表走査は表の区間だけを読む (軸 B)。
+    const dataSpan = encodeDataTableSpan(table.tableId);
 
     // Case 1: plan.limit = 1100 > DEFAULT_BATCH_SIZE (1024), total rows = 1600
     // 正確に 1100 行で停止すること (全 1600 行まで走査し続けてはならない!)

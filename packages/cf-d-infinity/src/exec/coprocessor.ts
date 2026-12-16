@@ -19,11 +19,12 @@ import {
   type ColumnVector,
 } from "../batch";
 import {
-  KEY_PREFIX_DATA,
   compareBytes,
   concatBytes,
+  decodeDataKeyHeader,
+  decodeIndexKeyHeader,
   decodeKeyTuple,
-  encodeDataTablePrefix,
+  encodeDataSlotPrefix,
   encodeKeyValue,
   nextKeyAfter,
   slot16Of,
@@ -63,15 +64,14 @@ import type {
 
 // ---- 1. KV キーヘッダ検査・行復号ユーティリティ (Coprocessor / Operators 共有) ----
 
-/** `d | slot16(2B) | tableId(4B) | kindOrIndexId(4B)` の 11 バイトヘッダが一致するか検査する。 */
+/** `d/` キーの固定ヘッダが表 tableId の kind (0 = 行データ、それ以外はローカル索引 ID) か検査する。 */
 export function matchesDataHeader(
   key: Uint8Array,
   tableId: number,
   kindOrIndexId: number,
 ): boolean {
-  if (key.length < 11 || key[0] !== KEY_PREFIX_DATA) return false;
-  const dv = new DataView(key.buffer, key.byteOffset, 11);
-  return dv.getUint32(3, false) === tableId && dv.getUint32(7, false) === kindOrIndexId;
+  const h = decodeDataKeyHeader(key);
+  return h !== undefined && h.tableId === tableId && h.kind === kindOrIndexId;
 }
 
 /** データ行バイナリから指定物理スロット列を復号する (`ADD COLUMN` 旧行は defaultValue で補完)。 */
@@ -142,7 +142,7 @@ export function buildDataRowKeyFromIndexEntry(
     const decoded = decodeRow(entry.value);
     const pkVals = decoded.slice(index.keyColumns.length, index.keyColumns.length + table.pkColumns.length);
     const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
-    const hdr = encodeDataTablePrefix(slot, table.tableId);
+    const hdr = encodeDataSlotPrefix(table.tableId, slot);
     // キー側ではなく value 側の厳密 PK 値からデータ行キーを組み立てる
     const pkParts: Uint8Array[] = [];
     for (let i = 0; i < pkVals.length; i++) {
@@ -155,21 +155,23 @@ export function buildDataRowKeyFromIndexEntry(
 
   const idxDirs = index.keyColumns.map((c) => c.dir);
   if (index.kind === "local") {
-    // d(1B) | slot16(2B) | tableId(4B) | indexId(4B) | enc(idxValues) | enc(pkValues)
-    const dv = new DataView(entry.key.buffer, entry.key.byteOffset, 11);
-    const slot = dv.getUint16(1, false);
-    const afterIdx = decodeKeyTuple(entry.key, index.keyColumns.length, 11, idxDirs);
+    // ローカル索引: 11 バイトヘッダ (kind = indexId) | enc(idxValues) | enc(pkValues)。同じ slot16 の行キーへ移す。
+    const h = decodeDataKeyHeader(entry.key);
+    if (!h) throw new Error("corrupted key: local index entry without d/ header");
+    const afterIdx = decodeKeyTuple(entry.key, index.keyColumns.length, h.tupleOffset, idxDirs);
     const pkBytes = entry.key.subarray(afterIdx.nextOffset);
-    return concatBytes([encodeDataTablePrefix(slot, table.tableId), pkBytes]);
+    return concatBytes([encodeDataSlotPrefix(table.tableId, h.slot16), pkBytes]);
   }
 
   // global: g(1B) | tableId(4B) | indexId(4B) | enc(idxValues) | enc(pkValues)
-  const afterIdx = decodeKeyTuple(entry.key, index.keyColumns.length, 9, idxDirs);
+  const gh = decodeIndexKeyHeader(entry.key);
+  if (!gh) throw new Error("corrupted key: global index entry without g/ header");
+  const afterIdx = decodeKeyTuple(entry.key, index.keyColumns.length, gh.tupleOffset, idxDirs);
   const pkStart = afterIdx.nextOffset;
   const pkBytes = entry.key.subarray(pkStart);
   const pk0Res = decodeKeyTuple(entry.key, 1, pkStart, [pkDirs[0] ?? "ASC"]);
   const slot = slot16Of(pk0Res.values[0] ?? null, pkColls[0] ?? "BINARY");
-  return concatBytes([encodeDataTablePrefix(slot, table.tableId), pkBytes]);
+  return concatBytes([encodeDataSlotPrefix(table.tableId, slot), pkBytes]);
 }
 
 // ---- 2. 共有同期 Batch カーネル (Filter / Project / HashAgg / TopN) ----

@@ -8,11 +8,15 @@ import {
   KEY_PREFIX_UNIQUE_INDEX,
   bytesEqual,
   compareBytes,
+  decodeDataKeyHeader,
+  decodeIndexKeyHeader,
   decodeKeyTuple,
   decodeKeyValue,
   encodeDataRowKey,
-  encodeDataTablePrefix,
+  encodeDataSlotPrefix,
+  encodeDataTableSpan,
   encodeGlobalIndexKey,
+  encodeIndexTableSpan,
   encodeGlobalIndexPrefix,
   encodeKeyTuple,
   encodeKeyValue,
@@ -571,8 +575,8 @@ describe("Unified v2 keyspace builders (d/, g/, u/)", () => {
   it("constructs non-overlapping d/, g/, u/ keyspaces and accurate half-open prefixEnd ranges", () => {
     const slot = slot16Of(sqlInt(1n));
     const tableId = 7;
-    const dataPrefix = encodeDataTablePrefix(slot, tableId);
-    const localIdxPrefix = encodeLocalIndexPrefix(slot, tableId, 1);
+    const dataPrefix = encodeDataSlotPrefix(tableId, slot);
+    const localIdxPrefix = encodeLocalIndexPrefix(tableId, slot, 1);
     const globalIdxPrefix = encodeGlobalIndexPrefix(tableId, 2);
     const uniqueIdxPrefix = encodeUniqueIndexPrefix(tableId, 3);
 
@@ -581,8 +585,8 @@ describe("Unified v2 keyspace builders (d/, g/, u/)", () => {
     expect(globalIdxPrefix[0]).toBe(KEY_PREFIX_GLOBAL_INDEX);
     expect(uniqueIdxPrefix[0]).toBe(KEY_PREFIX_UNIQUE_INDEX);
 
-    const rowKey = encodeDataRowKey(slot, tableId, [sqlInt(1n)]);
-    const localKey = encodeLocalIndexKey(slot, tableId, 1, [sqlText("alice")], [sqlInt(1n)]);
+    const rowKey = encodeDataRowKey(tableId, slot, [sqlInt(1n)]);
+    const localKey = encodeLocalIndexKey(tableId, slot, 1, [sqlText("alice")], [sqlInt(1n)]);
     const globalKey = encodeGlobalIndexKey(tableId, 2, [sqlInt(42n)], [sqlInt(1n)]);
     const dataEnd = prefixEnd(dataPrefix)!;
 
@@ -596,11 +600,54 @@ describe("Unified v2 keyspace builders (d/, g/, u/)", () => {
     expect(compareBytes(localKey, prefixEnd(localIdxPrefix)!)).toBe(-1);
     expect(compareBytes(localKey, globalKey)).toBe(-1);
 
-    expect(() => encodeLocalIndexPrefix(slot, tableId, 0)).toThrow(RangeError);
+    expect(() => encodeLocalIndexPrefix(tableId, slot, 0)).toThrow(RangeError);
     expect(prefixEnd(new Uint8Array([]))).toBeNull();
     expect(prefixEnd(new Uint8Array([0xff, 0xff]))).toBeNull();
     expect(bytesEqual(prefixEnd(new Uint8Array([0x64, 0xff]))!, new Uint8Array([0x65]))).toBe(true);
     expect(compareBytes(rowKey, nextKeyAfter(rowKey))).toBe(-1);
+  });
+
+  it("軸 B: d/ キーは `d | tableId(4B) | slot16(2B) | kind(4B)` で、表ごとの全キーが 1 つの区間に収まる", () => {
+    const tableId = 0x01020304;
+    const slot = 0xabcd;
+    const row = encodeDataRowKey(tableId, slot, [sqlInt(1n)]);
+    const local = encodeLocalIndexKey(tableId, slot, 9, [sqlText("x")], [sqlInt(1n)]);
+    expect(Array.from(row.subarray(0, 11))).toEqual([0x64, 0x01, 0x02, 0x03, 0x04, 0xab, 0xcd, 0, 0, 0, 0]);
+    expect(Array.from(local.subarray(0, 11))).toEqual([0x64, 0x01, 0x02, 0x03, 0x04, 0xab, 0xcd, 0, 0, 0, 9]);
+    expect(decodeDataKeyHeader(row)).toEqual({ tableId, slot16: slot, kind: 0, tupleOffset: 11 });
+    expect(decodeDataKeyHeader(local)).toEqual({ tableId, slot16: slot, kind: 9, tupleOffset: 11 });
+    expect(decodeDataKeyHeader(encodeGlobalIndexKey(tableId, 2, [sqlInt(1n)], [sqlInt(1n)]))).toBeUndefined();
+    expect(decodeDataKeyHeader(row.subarray(0, 10))).toBeUndefined();
+    expect(decodeIndexKeyHeader(encodeUniqueIndexKey(tableId, 3, [sqlInt(1n)], [sqlInt(1n)]))).toEqual({
+      prefix: KEY_PREFIX_UNIQUE_INDEX,
+      tableId,
+      indexId: 3,
+      tupleOffset: 9,
+    });
+
+    // 表 T の全 slot16 の行とローカル索引は [d|T, d|T+1) に収まり、隣の表の区間とは交わらない。
+    const span = encodeDataTableSpan(tableId);
+    expect(Array.from(span.startKey)).toEqual([0x64, 0x01, 0x02, 0x03, 0x04]);
+    expect(Array.from(span.endKey)).toEqual([0x64, 0x01, 0x02, 0x03, 0x05]);
+    const inSpan = (s: { startKey: Uint8Array; endKey: Uint8Array }, k: Uint8Array) =>
+      compareBytes(s.startKey, k) <= 0 && compareBytes(k, s.endKey) < 0;
+    for (const s16 of [0, 1, 0x7fff, 0xffff]) {
+      expect(inSpan(span, encodeDataRowKey(tableId, s16, [sqlInt(-5n)]))).toBe(true);
+      expect(inSpan(span, encodeLocalIndexKey(tableId, s16, 0xffff_ffff, [null], [sqlText("z")]))).toBe(true);
+      expect(inSpan(encodeDataTableSpan(tableId + 1), encodeDataRowKey(tableId, s16, [sqlInt(1n)]))).toBe(false);
+      expect(inSpan(encodeDataTableSpan(tableId - 1), encodeDataRowKey(tableId, s16, [sqlInt(1n)]))).toBe(false);
+    }
+    expect(bytesEqual(encodeDataTableSpan(tableId).endKey, encodeDataTableSpan(tableId + 1).startKey)).toBe(true);
+    expect(Array.from(encodeDataTableSpan(0xffff_ffff).endKey)).toEqual([0x65]);
+    // g/・u/ の表区間も表ごとに閉じる。
+    const g = encodeIndexTableSpan("global", tableId);
+    expect(inSpan(g, encodeGlobalIndexKey(tableId, 0xffff_ffff, [sqlText("a")], [sqlInt(1n)]))).toBe(true);
+    expect(inSpan(g, encodeGlobalIndexKey(tableId + 1, 1, [sqlText("a")], [sqlInt(1n)]))).toBe(false);
+    expect(inSpan(encodeIndexTableSpan("unique", tableId), encodeUniqueIndexKey(tableId, 1, [null], [sqlInt(1n)]))).toBe(true);
+    // 11 バイトの slot 接頭辞は表の区間の中で slot16 の順に並ぶ。
+    expect(compareBytes(encodeDataSlotPrefix(tableId, 1), encodeDataSlotPrefix(tableId, 2))).toBe(-1);
+    expect(compareBytes(encodeDataSlotPrefix(tableId, 0xffff, 7), span.endKey)).toBe(-1);
+    expect(() => encodeDataSlotPrefix(tableId, 0x1_0000)).toThrow(RangeError);
   });
 
   it("enforces SQLite UNIQUE semantics (non-NULL keys collide; NULLs stay distinct per PK)", () => {

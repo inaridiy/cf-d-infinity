@@ -230,7 +230,7 @@ it.each([1, 2, 4, 8] as const)(
     const a = await client.begin();
     for (let i = 1; i <= 12; i++) {
       const v = sqlInt(BigInt(i));
-      a.stageWrites([{ kind: "put", key: encodeDataRowKey(slot16Of(v), 1, [v]), value: encodeRow([v]) }]);
+      a.stageWrites([{ kind: "put", key: encodeDataRowKey(1, slot16Of(v), [v]), value: encodeRow([v]) }]);
     }
     expect(await a.allocateRowid(1)).toBe(13n);
     await a.commit();
@@ -580,7 +580,7 @@ it("SAVEPOINT で撤回した最大 IPK を除いて、同一取引の次の採�
   const tx = await c.client.begin();
   const row = (n: bigint) => {
     const id = sqlInt(n);
-    return { kind: "put", key: encodeDataRowKey(slot16Of(id), 1, [id]), value: encodeRow([id]) } as const;
+    return { kind: "put", key: encodeDataRowKey(1, slot16Of(id), [id]), value: encodeRow([id]) } as const;
   };
   tx.stageWrites([row(100n)]);
   const marker = tx.createSavepoint();

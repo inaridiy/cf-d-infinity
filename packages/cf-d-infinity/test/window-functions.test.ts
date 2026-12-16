@@ -30,6 +30,8 @@ class Env {
   readonly multi: SqlEngine;
   readonly cluster = new SimCluster<V2CoprocessorPlan>({
     regions: 4,
+    // emp (表 1) と nums (表 2) をどちらも 4 つの Region に分ける (軸 B: 表ごとの区間の中を slot16 で切る)。
+    splitTables: [1, 2],
     skewMs: [160, -80, 40, -120],
     coprocessorRunner: runV2Coprocessor,
     maxBatchRows: 3,

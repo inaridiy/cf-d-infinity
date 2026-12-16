@@ -1,7 +1,5 @@
-import { compareBytes, KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../../src/codec/key";
+import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../../src/codec/key";
 import {
-  KEYSPACE_END,
-  KEYSPACE_START,
   type CoprocessorPlanBase,
   type CoprocessorRunner,
   type KeySpan,
@@ -24,12 +22,19 @@ import { DistributedTxnClient } from "../../src/txn/txn-client";
 import { deliver, ResponseLost, TxDO, type TxFaults, type TxRpc } from "../../src/txn/txdo";
 import { R2Memory } from "./r2-memory";
 import { SqliteBackend } from "./sqlite-backend";
+import type { StorageProbe } from "./storage-probe";
+import { SIM_TABLE_ID, spansFromCuts, tableSlotCuts } from "./region-cuts";
 import { SeededRng, VirtualRuntime, type VirtualClock } from "./virtual-runtime";
 
 export type Faults = RegionFaults & TxFaults & MetaFaults;
 interface Options<P extends CoprocessorPlanBase> {
   seed?: number;
   regions?: 1 | 2 | 4 | 8;
+  /**
+   * `regions` 個に分ける表 (既定は最初に作った表 1 だけ)。表ごとの全キーは連続区間に収まるので、各表の slot16 空間を
+   * それぞれ regions 等分する。Region 数は 1 + splitTables.length × (regions - 1)。
+   */
+  splitTables?: readonly number[];
   regionSpans?: readonly KeySpan[];
   // d/ の分割に加え、g/ と u/ の先頭および指定した索引キーで切る。
   indexCuts?: readonly Uint8Array[];
@@ -51,17 +56,15 @@ interface Options<P extends CoprocessorPlanBase> {
   coprocessorRunner?: CoprocessorRunner<P>;
   maxBatchRows?: number;
   genMaxBatches?: number;
+  /** Region の SQLite 境界で MVCC 表への読取を記録する (I/O 予算オラクル用。挙動は変えない)。 */
+  storageProbe?: StorageProbe;
 }
 
-function splitSpans(n: number, indexCuts?: readonly Uint8Array[]): KeySpan[] {
-  const cuts: Uint8Array[] = [KEYSPACE_START];
-  for (let i = 1; i < n; i++) cuts.push(Uint8Array.of(KEY_PREFIX_DATA, (i * 256) / n));
-  if (indexCuts) {
-    cuts.push(Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX), Uint8Array.of(KEY_PREFIX_UNIQUE_INDEX), ...indexCuts);
-    cuts.sort(compareBytes);
-  }
-  cuts.push(KEYSPACE_END);
-  return cuts.slice(1).map((endKey, i) => ({ startKey: cuts[i]!, endKey }));
+// 表の slot16 空間を n 等分する (軸 B: 表を跨がない切れ目)。索引の切れ目を足すと g/ と u/ の先頭でも切る。
+function splitSpans(n: number, tables: readonly number[], indexCuts?: readonly Uint8Array[]): KeySpan[] {
+  const cuts = tableSlotCuts(tables, n);
+  if (indexCuts) cuts.push(Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX), Uint8Array.of(KEY_PREFIX_UNIQUE_INDEX), ...indexCuts);
+  return spansFromCuts(cuts);
 }
 
 export function success<T extends { ok: boolean }>(result: T): Extract<T, { ok: true }> {
@@ -122,7 +125,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     this.rt = new VirtualRuntime(opts.seed ?? 1);
     // UUID や取引側の乱数消費でネットワークの乱数列を進めない。
     this.network = new SeededRng(this.rt.rng.nextUint32());
-    const spans = opts.regionSpans ?? splitSpans(opts.regions ?? 4, opts.indexCuts);
+    const spans = opts.regionSpans ?? splitSpans(opts.regions ?? 4, opts.splitTables ?? [SIM_TABLE_ID], opts.indexCuts);
     for (const [i, span] of spans.entries()) {
       const descriptor = { regionId: "r" + i, routeEpoch: 1, span };
       const clock = this.rt.makeClock(opts.skewMs?.[i] ?? i * 7);
@@ -151,7 +154,8 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     if (this.running) await sleep(this.rt, this.network.int(0, this.opts.maxDelayMs + 1) + extra);
   }
   private kernel(db: SqliteBackend, descriptor: RegionDescriptor, clock: VirtualClock, childOf?: ChildOrigin) {
-    return new RegionKernel(db, descriptor, clock, {
+    const probe = this.opts.storageProbe;
+    return new RegionKernel(probe ? probe.wrap(descriptor.regionId, db) : db, descriptor, clock, {
       childOf,
       faults: this.opts.faults,
       genMaxBatches: this.opts.genMaxBatches,
@@ -199,6 +203,15 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   /** Region のディスクに実際に残っている表。退役が本当にデータを消したかを見る。 */
   storedTables(id: string) {
     return this.nodes.get(id)!.db.exec("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").map((r) => r.name);
+  }
+  /** Region の latest に残るキー (墓標を含む)。観測器を通さずに直接読む。退役した Region は空。 */
+  storedKeys(id: string, span?: KeySpan): Uint8Array[] {
+    const db = this.nodes.get(id)!.db;
+    if (!db.exec("SELECT 1 FROM sqlite_master WHERE name='latest'").length) return [];
+    const rows = span
+      ? db.exec("SELECT key FROM latest WHERE key>=? AND key<? ORDER BY key", span.startKey, span.endKey)
+      : db.exec("SELECT key FROM latest ORDER BY key");
+    return rows.map((r) => r.key as Uint8Array);
   }
   /**
    * RegionDO のアラームが行う保守の 1 回分: WAL を R2 へ流し、必要なら .sst を置き、読まれなくなった世代と墓標を落とす。

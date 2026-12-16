@@ -9,6 +9,7 @@
 
 import { expect, it } from "vitest";
 import { decodeHlc, HLC_CEILING_STEP_MS } from "../../src/hlc";
+import { simDataKey } from "../sim/region-cuts";
 import { SimCluster } from "../sim/sim-cluster";
 
 it("Region が順に再起動しても、HLC は再起動の回数に比例して物理時刻から離れない", async () => {
@@ -18,7 +19,7 @@ it("Region が順に再起動しても、HLC は再起動の回数に比例し�
       await c.rt.advanceBy(10);
       c.restartRegion("r" + (i % 8));
       const tx = await c.newClient().begin();
-      tx.stageWrites([{ kind: "put", key: Uint8Array.of(0x64, (i % 8) * 32 + 1), value: Uint8Array.of(i) }]);
+      tx.stageWrites([{ kind: "put", key: simDataKey((i % 8) * 32 + 1), value: Uint8Array.of(i) }]);
       await tx.commit();
     }
     const ahead = decodeHlc((await c.client.begin()).readTs).physicalMs - c.rt.now();

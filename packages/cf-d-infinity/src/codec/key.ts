@@ -24,6 +24,7 @@ import {
   type Collation,
   type SqlValue,
 } from "../value";
+import type { KeySpan } from "../contracts/phase1";
 
 export { compareBytes };
 
@@ -44,7 +45,11 @@ const FINITE_ENCODED_LEN = 11;
 const UINT64_MASK = 0xffff_ffff_ffff_ffffn;
 
 // D∞ v2 統一キー空間の接頭辞
-/** 行データおよびローカル索引 (`d / slot16 / table_id / (0=row | index_id) / ...`)。 */
+/**
+ * 行データおよびローカル索引 (`d / table_id(4B) / slot16(2B) / (0=row | index_id)(4B) / ...`)。
+ * 表 ID を slot16 より前に置くので、1 つの表の全キーが連続区間 `[d|table_id, d|(table_id+1))` に収まる (軸 B)。
+ * 大きな表はその区間の中で slot16 により均等に分かれ、連番の主キーでも右端の Region に偏らない。
+ */
 export const KEY_PREFIX_DATA = 0x64; // 'd'
 /** グローバル非一意索引 (`g / table_id / index_id / enc(idx) / enc(pk)`)。 */
 export const KEY_PREFIX_GLOBAL_INDEX = 0x67; // 'g'
@@ -376,23 +381,75 @@ function assertUint32(v: number, name: string): void {
   }
 }
 
-function writeDataHeader(slot16: number, tableId: number, kindOrIndexId: number): Uint8Array {
-  assertUint16(slot16, "slot16");
+/** `d/` キーの固定ヘッダ長 (`d(1B) | tableId(4B) | slot16(2B) | kind(4B)`)。 */
+export const DATA_KEY_HEADER_LEN = 11;
+/** `d/` キーのうち表を決める接頭辞の長さ (`d(1B) | tableId(4B)`)。 */
+const DATA_KEY_TABLE_PREFIX_LEN = 5;
+/** `g/` / `u/` キーの固定ヘッダ長 (`g|u(1B) | tableId(4B) | indexId(4B)`)。 */
+export const INDEX_KEY_HEADER_LEN = 9;
+/** `g/` / `u/` キーのうち表を決める接頭辞の長さ (`g|u(1B) | tableId(4B)`)。 */
+const INDEX_KEY_TABLE_PREFIX_LEN = 5;
+
+/** `d/` キーの固定ヘッダ。kind は 0 = 行データ、それ以外はローカル索引の indexId。 */
+export interface DataKeyHeader {
+  readonly tableId: number;
+  readonly slot16: number;
+  readonly kind: number;
+  /** enc(keys) の開始位置 (常に DATA_KEY_HEADER_LEN)。 */
+  readonly tupleOffset: typeof DATA_KEY_HEADER_LEN;
+}
+
+/** `g/` / `u/` キーの固定ヘッダ。 */
+export interface IndexKeyHeader {
+  readonly prefix: typeof KEY_PREFIX_GLOBAL_INDEX | typeof KEY_PREFIX_UNIQUE_INDEX;
+  readonly tableId: number;
+  readonly indexId: number;
+  /** enc(idx_cols) の開始位置 (常に INDEX_KEY_HEADER_LEN)。 */
+  readonly tupleOffset: typeof INDEX_KEY_HEADER_LEN;
+}
+
+// ---- 固定ヘッダの唯一の符号化・復号箇所 ----
+// バイト位置を知るのは writeDataHeader / decodeDataKeyHeader (`d/`) と writeGlobalHeader / decodeIndexKeyHeader
+// (`g/`・`u/`) だけにする。他のモジュールはバイト位置を書かず、必ず以下の公開関数を通す。
+
+function writeDataHeader(tableId: number, slot16: number, kind: number): Uint8Array {
   assertUint32(tableId, "tableId");
-  assertUint32(kindOrIndexId, "kindOrIndexId");
-  const out = new Uint8Array(11);
+  assertUint16(slot16, "slot16");
+  assertUint32(kind, "kind");
+  const out = new Uint8Array(DATA_KEY_HEADER_LEN);
   const dv = new DataView(out.buffer);
   out[0] = KEY_PREFIX_DATA;
-  dv.setUint16(1, slot16, false);
-  dv.setUint32(3, tableId, false);
-  dv.setUint32(7, kindOrIndexId, false);
+  dv.setUint32(1, tableId, false);
+  dv.setUint16(5, slot16, false);
+  dv.setUint32(7, kind, false);
   return out;
+}
+
+/** `d/` キーの固定ヘッダを復号する。`d/` でない、またはヘッダに満たないキーは undefined。 */
+export function decodeDataKeyHeader(key: Uint8Array): DataKeyHeader | undefined {
+  if (key.length < DATA_KEY_HEADER_LEN || key[0] !== KEY_PREFIX_DATA) return undefined;
+  const dv = new DataView(key.buffer, key.byteOffset, DATA_KEY_HEADER_LEN);
+  return {
+    tableId: dv.getUint32(1, false),
+    slot16: dv.getUint16(5, false),
+    kind: dv.getUint32(7, false),
+    tupleOffset: DATA_KEY_HEADER_LEN,
+  };
+}
+
+/** `g/` / `u/` キーの固定ヘッダを復号する。それ以外の接頭辞やヘッダに満たないキーは undefined。 */
+export function decodeIndexKeyHeader(key: Uint8Array): IndexKeyHeader | undefined {
+  const prefix = key[0];
+  if (key.length < INDEX_KEY_HEADER_LEN) return undefined;
+  if (prefix !== KEY_PREFIX_GLOBAL_INDEX && prefix !== KEY_PREFIX_UNIQUE_INDEX) return undefined;
+  const dv = new DataView(key.buffer, key.byteOffset, INDEX_KEY_HEADER_LEN);
+  return { prefix, tableId: dv.getUint32(1, false), indexId: dv.getUint32(5, false), tupleOffset: INDEX_KEY_HEADER_LEN };
 }
 
 function writeGlobalHeader(prefix: number, tableId: number, indexId: number): Uint8Array {
   assertUint32(tableId, "tableId");
   assertUint32(indexId, "indexId");
-  const out = new Uint8Array(9);
+  const out = new Uint8Array(INDEX_KEY_HEADER_LEN);
   const dv = new DataView(out.buffer);
   out[0] = prefix;
   dv.setUint32(1, tableId, false);
@@ -400,15 +457,36 @@ function writeGlobalHeader(prefix: number, tableId: number, indexId: number): Ui
   return out;
 }
 
-/** データ行キー空間のテーブル接頭辞: `d | slot16(2B) | tableId(4B) | 0(4B)`。 */
-export function encodeDataTablePrefix(slot16: number, tableId: number): Uint8Array {
-  return writeDataHeader(slot16, tableId, 0);
+/** 接頭辞 prefix を持つ全キーの半開区間 `[prefix, prefixEnd(prefix))`。 */
+export function prefixSpan(prefix: Uint8Array): KeySpan {
+  const endKey = prefixEnd(prefix);
+  if (!endKey) throw new RangeError("prefix has no finite upper bound");
+  return { startKey: prefix.slice(), endKey };
 }
 
-/** ローカル索引キー空間の接頭辞: `d | slot16(2B) | tableId(4B) | indexId(4B)`。 */
-export function encodeLocalIndexPrefix(slot16: number, tableId: number, indexId: number): Uint8Array {
+/**
+ * 表 tableId の行データとローカル索引の全体を覆う区間。
+ * 全表走査・ReadSpan・DROP TABLE・索引のバックフィルはこの区間だけを読む。
+ */
+export function encodeDataTableSpan(tableId: number): KeySpan {
+  return prefixSpan(writeDataHeader(tableId, 0, 0).subarray(0, DATA_KEY_TABLE_PREFIX_LEN));
+}
+
+/** 表 tableId の全グローバル索引 (`g/`) または全一意索引 (`u/`) を覆う区間。 */
+export function encodeIndexTableSpan(kind: "global" | "unique", tableId: number): KeySpan {
+  const header = writeGlobalHeader(kind === "global" ? KEY_PREFIX_GLOBAL_INDEX : KEY_PREFIX_UNIQUE_INDEX, tableId, 0);
+  return prefixSpan(header.subarray(0, INDEX_KEY_TABLE_PREFIX_LEN));
+}
+
+/** 1 つの slot16 上の行データ (kind = 0) またはローカル索引 (kind = indexId) の 11 バイト接頭辞。 */
+export function encodeDataSlotPrefix(tableId: number, slot16: number, kind = 0): Uint8Array {
+  return writeDataHeader(tableId, slot16, kind);
+}
+
+/** ローカル索引キー空間の 11 バイト接頭辞 (indexId >= 1)。 */
+export function encodeLocalIndexPrefix(tableId: number, slot16: number, indexId: number): Uint8Array {
   if (indexId === 0) throw new RangeError("local indexId must be >= 1 (0 is reserved for row data)");
-  return writeDataHeader(slot16, tableId, indexId);
+  return writeDataHeader(tableId, slot16, indexId);
 }
 
 /** グローバル索引キー空間の接頭辞: `g | tableId(4B) | indexId(4B)`。 */
@@ -421,30 +499,27 @@ export function encodeUniqueIndexPrefix(tableId: number, indexId: number): Uint8
   return writeGlobalHeader(KEY_PREFIX_UNIQUE_INDEX, tableId, indexId);
 }
 
-/**
- * データ行キーを組み立てる:
- * `d(0x64) | slot16(2B BE) | tableId(4B BE) | kind=0(4B BE) | enc(pkValues)`
- */
+/** データ行キー: 行データの 11 バイト接頭辞 (kind = 0) に enc(pkValues) を続ける。 */
 export function encodeDataRowKey(
-  slot16: number,
   tableId: number,
+  slot16: number,
   pkValues: readonly SqlValue[],
   pkDirs?: readonly SortDirection[],
   pkCollations?: readonly Collation[],
 ): Uint8Array {
   return concatBytes([
-    encodeDataTablePrefix(slot16, tableId),
+    encodeDataSlotPrefix(tableId, slot16, 0),
     encodeKeyTuple(pkValues, pkDirs, pkCollations),
   ]);
 }
 
 /**
- * ローカル索引キーを組み立てる (同一 slot16 上で行データと共置される):
- * `d(0x64) | slot16(2B BE) | tableId(4B BE) | indexId(4B BE) | enc(idxValues) | enc(pkValues)`
+ * ローカル索引キー (同一 slot16 上で行データと共置される):
+ * 11 バイト接頭辞 (kind = indexId) | enc(idxValues) | enc(pkValues)
  */
 export function encodeLocalIndexKey(
-  slot16: number,
   tableId: number,
+  slot16: number,
   indexId: number,
   idxValues: readonly SqlValue[],
   pkValues: readonly SqlValue[],
@@ -454,7 +529,7 @@ export function encodeLocalIndexKey(
   pkCollations?: readonly Collation[],
 ): Uint8Array {
   return concatBytes([
-    encodeLocalIndexPrefix(slot16, tableId, indexId),
+    encodeLocalIndexPrefix(tableId, slot16, indexId),
     encodeKeyTuple(idxValues, idxDirs, idxCollations),
     encodeKeyTuple(pkValues, pkDirs, pkCollations),
   ]);

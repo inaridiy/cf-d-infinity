@@ -1,29 +1,27 @@
 import {
+  decodeDataKeyHeader,
+  decodeIndexKeyHeader,
+  encodeDataTableSpan,
   encodeGlobalIndexKey,
+  encodeIndexTableSpan,
   encodeLocalIndexKey,
   encodeUniqueIndexKey,
-  KEY_PREFIX_DATA,
-  KEY_PREFIX_GLOBAL_INDEX,
-  KEY_PREFIX_UNIQUE_INDEX,
   slot16Of,
 } from "../codec/key";
 import { decodeRow, encodeRow } from "../codec/row";
-import type { CatalogSnapshot, IndexSchema, TableSchema, TxnHandle, WriteOp } from "../contracts/phase1";
+import type { CatalogSnapshot, IndexSchema, KeySpan, TableSchema, TxnHandle, WriteOp } from "../contracts/phase1";
 import { KEYSPACE_START, KEYSPACE_END } from "../contracts/phase1";
 import { ConstraintError } from "../errors";
 
 export const wholeSpace = { startKey: KEYSPACE_START, endKey: KEYSPACE_END };
 
+/** `d/`・`g/`・`u/` キーの表 ID と索引 ID (`d/` の行データは 0)、および符号化タプルの開始位置。 */
 export function header(key: Uint8Array) {
-  const offset =
-    key[0] === KEY_PREFIX_DATA
-      ? 3
-      : key[0] === KEY_PREFIX_GLOBAL_INDEX || key[0] === KEY_PREFIX_UNIQUE_INDEX
-        ? 1
-        : 0;
-  if (!offset || key.length < offset + 8) return;
-  const dv = new DataView(key.buffer, key.byteOffset + offset, 8);
-  return { tableId: dv.getUint32(0), indexId: dv.getUint32(4), tupleOffset: offset + 8 };
+  const d = decodeDataKeyHeader(key);
+  if (d) return { tableId: d.tableId, indexId: d.kind, tupleOffset: d.tupleOffset };
+  const g = decodeIndexKeyHeader(key);
+  if (g) return { tableId: g.tableId, indexId: g.indexId, tupleOffset: g.tupleOffset };
+  return undefined;
 }
 
 function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8Array): WriteOp {
@@ -33,9 +31,7 @@ function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8Array): 
     pk = table.pkColumns;
   const keys = columns.map((c) => slots[c.slotIndex]!),
     ids = pk.map((c) => slots[c.slotIndex]!);
-  const args = [
-    table.tableId,
-    index.indexId,
+  const tail = [
     keys,
     ids,
     columns.map((c) => c.dir),
@@ -45,36 +41,55 @@ function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8Array): 
   ] as const;
   const key =
     index.kind === "unique"
-      ? encodeUniqueIndexKey(...args)
+      ? encodeUniqueIndexKey(table.tableId, index.indexId, ...tail)
       : index.kind === "global"
-        ? encodeGlobalIndexKey(...args)
-        : encodeLocalIndexKey(slot16Of(ids[0]!, pk[0]!.collation), ...args);
+        ? encodeGlobalIndexKey(table.tableId, index.indexId, ...tail)
+        : encodeLocalIndexKey(table.tableId, slot16Of(ids[0]!, pk[0]!.collation), index.indexId, ...tail);
   return { kind: "put", key, value: encodeRow(index.kind === "unique" ? [...keys, ...ids] : keys) };
 }
 
-// 非オンライン DDL。全域を同一時刻で読み、読み終わるまでに並行した更新を prepare で検出する。
+// 索引の集合が変わる表、または消える表だけを読む。その表の d/ 区間 (行とローカル索引) と g/・u/ の表区間に限り、
+// 他の表のキーには一切触れない (軸 B: テーブル隔離)。
+function affectedSpans(prev: CatalogSnapshot, next: CatalogSnapshot): KeySpan[] {
+  const spans: KeySpan[] = [];
+  for (const before of prev.tablesById.values()) {
+    const after = next.tablesById.get(before.tableId);
+    const ids = (t: TableSchema | undefined) => (t?.indexes ?? []).map((i) => i.indexId).sort((a, b) => a - b).join();
+    if (after && ids(before) === ids(after)) continue;
+    spans.push(
+      encodeDataTableSpan(before.tableId),
+      encodeIndexTableSpan("global", before.tableId),
+      encodeIndexTableSpan("unique", before.tableId),
+    );
+  }
+  return spans;
+}
+
+// 非オンライン DDL。対象の表の区間だけを同一時刻で読み、読み終わるまでに並行した更新を prepare で検出する。
 export async function ddlWrites(tx: TxnHandle, next: CatalogSnapshot): Promise<WriteOp[]> {
   const changes: WriteOp[] = [];
   const unique = new Set<string>();
-  for await (const { key, value } of tx.scanKv(wholeSpace)) {
-    const h = header(key);
-    if (!h) continue;
-    const prev = tx.catalog.tablesById.get(h.tableId),
-      table = next.tablesById.get(h.tableId);
-    if (!prev) continue;
-    if (!table || (h.indexId !== 0 && !table.indexes.some((i) => i.indexId === h.indexId))) {
-      changes.push({ kind: "delete", key });
-    } else if (h.indexId === 0) {
-      for (const index of table.indexes) {
-        if (prev.indexes.some((i) => i.indexId === index.indexId)) continue;
-        const op = indexEntry(table, index, value);
-        if (index.kind === "unique") {
-          // NULL を含むキーには既に主キーが付いている。
-          const token = op.key.join(",");
-          if (unique.has(token)) throw new ConstraintError("UNIQUE constraint failed: " + table.name);
-          unique.add(token);
+  for (const span of affectedSpans(tx.catalog, next)) {
+    for await (const { key, value } of tx.scanKv(span)) {
+      const h = header(key);
+      if (!h) continue;
+      const prev = tx.catalog.tablesById.get(h.tableId),
+        table = next.tablesById.get(h.tableId);
+      if (!prev) continue;
+      if (!table || (h.indexId !== 0 && !table.indexes.some((i) => i.indexId === h.indexId))) {
+        changes.push({ kind: "delete", key });
+      } else if (h.indexId === 0) {
+        for (const index of table.indexes) {
+          if (prev.indexes.some((i) => i.indexId === index.indexId)) continue;
+          const op = indexEntry(table, index, value);
+          if (index.kind === "unique") {
+            // NULL を含むキーには既に主キーが付いている。
+            const token = op.key.join(",");
+            if (unique.has(token)) throw new ConstraintError("UNIQUE constraint failed: " + table.name);
+            unique.add(token);
+          }
+          changes.push(op);
         }
-        changes.push(op);
       }
     }
   }

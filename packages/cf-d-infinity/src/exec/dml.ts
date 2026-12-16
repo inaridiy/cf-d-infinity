@@ -86,7 +86,7 @@ function encodeRowDataKey(table: TableSchema, slots: readonly SqlValue[]): Uint8
   const pkDirs = table.pkColumns.map((c) => c.dir);
   const pkColls = table.pkColumns.map((c) => c.collation);
   const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
-  return encodeDataRowKey(slot, table.tableId, pkVals, pkDirs, pkColls);
+  return encodeDataRowKey(table.tableId, slot, pkVals, pkDirs, pkColls);
 }
 
 function encodeIndexEntryForRow(
@@ -105,8 +105,8 @@ function encodeIndexEntryForRow(
     const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
     return {
       key: encodeLocalIndexKey(
-        slot,
         table.tableId,
+        slot,
         index.indexId,
         idxVals,
         pkVals,
@@ -344,7 +344,7 @@ async function detectConflicts(
       const pkDirs = table.pkColumns.map((pk) => pk.dir);
       const pkColls = table.pkColumns.map((pk) => pk.collation);
       const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
-      targetDataKey = encodeDataRowKey(slot, table.tableId, pkVals, pkDirs, pkColls);
+      targetDataKey = encodeDataRowKey(table.tableId, slot, pkVals, pkDirs, pkColls);
     }
     if (selfDataKey && bytesEqual(targetDataKey, selfDataKey)) continue;
     const existingSlots = await readRow(targetDataKey);

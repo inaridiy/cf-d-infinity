@@ -12,7 +12,7 @@
 // seed は SPLIT_SEEDS=1,2,... で差し替えられる。
 
 import { describe, expect, it } from "vitest";
-import { compareBytes, KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../src/codec/key";
+import { compareBytes, encodeDataSlotPrefix, KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../src/codec/key";
 import { ConflictError, SnapshotTooOldError, StaleSchemaError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
@@ -275,9 +275,10 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number }
       }
     });
 
-  // 最初に各名前空間の境目を切り、その後は最も行の多い Region を中央のキーで割る (実際の自動分割と同じ選び方)。
+  // 最初に各名前空間の境目と送金表 accounts (tableId 1) の slot16 の中央を切り、その後は最も行の多い Region を
+  // 中央のキーで割る (実際の自動分割と同じ選び方)。d/ は表ごとの区間なので、表の中を切らないと accounts は分かれない。
   const forced = [
-    Uint8Array.of(KEY_PREFIX_DATA, 0x80),
+    encodeDataSlotPrefix(1, 0x8000),
     Uint8Array.of(KEY_PREFIX_UNIQUE_INDEX),
     Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX),
   ];

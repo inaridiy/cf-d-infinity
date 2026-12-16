@@ -7,6 +7,7 @@ import { decodeWalObject } from "../src/r2/wal-sst";
 import { sleep } from "../src/runtime";
 import { decodeBatch } from "../src/storage/mvcc-store";
 import { sqlInt } from "../src/value";
+import { simDataKey } from "./sim/region-cuts";
 import { SimCluster } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
 
@@ -105,9 +106,9 @@ it("オラクルは実際に write skew の循環と片側だけの適用を区�
   expect(() => checkHistory(pair, wal)).toThrow(/atomicOutcome/);
 });
 
-// d/ を 2 分割し、同じ索引の途中でも g/ と u/ をそれぞれ 2 分割する。
+// d/ (表 1 の slot16 空間) を 2 分割し、同じ索引の途中でも g/ と u/ をそれぞれ 2 分割する。
 const keys = Array.from({ length: 16 }, (_, i) => {
-  if (i < 8) return Uint8Array.of(0x64, 8 + 32 * i);
+  if (i < 8) return simDataKey(8 + 32 * i);
   const tuple = [sqlInt(BigInt(i))];
   return i < 12 ? encodeGlobalIndexKey(1, 1, tuple, tuple) : encodeUniqueIndexKey(1, 2, tuple, []);
 });

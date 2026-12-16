@@ -33,10 +33,13 @@ type Cluster = SimCluster<V2CoprocessorPlan>;
 const REGIONS = ["r0", "r1", "r2", "r3"];
 const SEEDS = process.env.CONC_SEEDS?.split(",").map(Number) ?? [1, 2, 3, 4, 5, 6];
 
-function makeCluster(seed: number, faults?: Faults): Cluster {
+// 既定では最初に作る表 (tableId 1) を r0..r3 の 4 Region に分ける。表ごとの全キーは連続区間に収まる (軸 B) ので、
+// 他の表も複数 Region にまたがらせたい場面は splitTables で表を足す (追加の Region は r4 以降になる)。
+function makeCluster(seed: number, faults?: Faults, splitTables?: readonly number[]): Cluster {
   return new SimCluster<V2CoprocessorPlan>({
     seed,
     regions: 4,
+    ...(splitTables ? { splitTables } : {}),
     skewMs: [160, -80, 40, -120],
     maxDelayMs: 5,
     duplicateRate: 0.1,
@@ -56,7 +59,7 @@ const int = (v: SqlValue): bigint => {
 function regionOfIntPk(c: Cluster, table: string, id: bigint): string {
   const t = c.meta.getCatalog().tablesByFoldedName.get(table)!;
   const v = sqlInt(id);
-  const key = encodeDataRowKey(slot16Of(v), t.tableId, [v]);
+  const key = encodeDataRowKey(t.tableId, slot16Of(v), [v]);
   return c.meta
     .routes()
     .find((r) => compareBytes(key, r.span.startKey) >= 0 && compareBytes(key, r.span.endKey) < 0)!.regionId;
@@ -80,9 +83,9 @@ interface Ctx {
   readonly stats: Record<string, number>;
 }
 
-function newCtx(seed: number, faults?: Faults): Ctx {
+function newCtx(seed: number, faults?: Faults, splitTables?: readonly number[]): Ctx {
   return {
-    c: makeCluster(seed, faults),
+    c: makeCluster(seed, faults, splitTables),
     rng: new SeededRng(seed * 7919 + 17),
     log: [],
     violations: [],
@@ -195,7 +198,7 @@ function faultCoverage(ctx: Ctx) {
 async function finish(ctx: Ctx, admin: SqlEngine) {
   await ctx.c.rt.drain();
   await ctx.c.run(ctx.c.restartTx()); // 残った決定を全て配り終える
-  for (const r of REGIONS) if (ctx.c.region(r).hasIntents()) ctx.violations.push(`${r} に intent が残った`);
+  for (const r of ctx.c.regionIds()) if (ctx.c.region(r).hasIntents()) ctx.violations.push(`${r} に intent が残った`);
   return admin;
 }
 
@@ -323,7 +326,9 @@ async function bankScenario(seed: number, faults?: Faults, opts: { sessions?: nu
 // ---------------------------------------------------------------------------
 
 async function skewScenario(seed: number, faults?: Faults) {
-  const ctx = newCtx(seed, faults);
+  // doctors (表 1) に加え、予約の空区間ファントムを競う res_scan (表 3)・res_idx (表 4) も 4 Region ずつに分け、
+  // 全表走査の読取と挿入が Region を跨ぐ (2PC) ようにする。
+  const ctx = newCtx(seed, faults, [1, 3, 4]);
   const { c } = ctx;
   const admin = new SqlEngine(c.newClient());
   const SHIFTS = 8,

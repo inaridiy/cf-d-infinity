@@ -18,6 +18,7 @@ import type { SplitServices } from "../src/split/split-coordinator";
 import { decodeBatch } from "../src/storage/mvcc-store";
 import { DistributedTxnClient } from "../src/txn/txn-client";
 import { sqlInt } from "../src/value";
+import { simDataKey } from "./sim/region-cuts";
 import { collect, SimCluster, success, type Faults } from "./sim/sim-cluster";
 
 // r0 = P が x と z、r1 = Q が y を持つ。P は cut で L(x) と R(z) に分かれる。
@@ -630,7 +631,7 @@ describe("触れた Region の数だけに比例する取引", () => {
   it("8 Region のうち 1 つに閉じた点読取と 1PC は、その Region にだけ RPC を送る", async () => {
     const c = new SimCluster({ regions: 8, skewMs: [160, -80, 40, -120, 95, -35, 15, -150] });
     try {
-      const key = Uint8Array.of(0x64, 0x70); // r3
+      const key = simDataKey(0x70); // r3
       let count = counter(c);
       const tx = await c.newClient().begin();
       expect(count()).toEqual({ meta: 1 });
@@ -645,7 +646,7 @@ describe("触れた Region の数だけに比例する取引", () => {
       expect(count()).toEqual({ meta: 1, r3: 1 });
       count = counter(c);
       const two = await c.newClient().begin({ readOnly: true });
-      await collect(two.scanKv({ startKey: Uint8Array.of(0x64, 0x70), endKey: Uint8Array.of(0x64, 0x90) }));
+      await collect(two.scanKv({ startKey: simDataKey(0x70), endKey: simDataKey(0x90) }));
       expect(count()).toEqual({ meta: 1, r3: 1, r4: 1 });
     } finally {
       c.close();

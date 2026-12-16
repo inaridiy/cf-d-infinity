@@ -1,5 +1,5 @@
 import { DEFAULT_BATCH_SIZE, type Batch } from "../batch";
-import { compareBytes, decodeKeyValue, encodeDataRowKey, KEY_PREFIX_DATA, nextKeyAfter, slot16Of } from "../codec/key";
+import { compareBytes, decodeDataKeyHeader, decodeKeyValue, encodeDataRowKey, nextKeyAfter, slot16Of } from "../codec/key";
 import type {
   CatalogDdlMutation,
   CatalogSnapshot,
@@ -15,7 +15,7 @@ import type {
 } from "../contracts/phase1";
 import { ConflictError, NotOwnerError, RetryableSplitError, SqlError, StaleSchemaError } from "../errors";
 import { compareHlc, nextHlcAfter, type HlcBytes } from "../hlc";
-import { ddlWrites, header, wholeSpace } from "../meta/ddl-kv";
+import { ddlWrites, wholeSpace } from "../meta/ddl-kv";
 import type { MetaRpc } from "../meta/meta-kernel";
 import { point, type CommitRequest, type ReadResult, type RegionRpc } from "../region/region-kernel";
 import { sleep, type Runtime } from "../runtime";
@@ -254,7 +254,7 @@ class DistributedTxnHandle implements TxnHandle {
       );
       if (!pk) return id;
       const value = sqlInt(id);
-      const key = encodeDataRowKey(slot16Of(value, pk.collation), tableId, [value], [pk.dir], [pk.collation]);
+      const key = encodeDataRowKey(tableId, slot16Of(value, pk.collation), [value], [pk.dir], [pk.collation]);
       if ((await this.getPoint(key)) === null) return id;
     }
   }
@@ -357,9 +357,9 @@ class DistributedTxnHandle implements TxnHandle {
   }
 
   private trackRowid(op: WriteOp) {
-    if (op.kind !== "put" || op.key[0] !== KEY_PREFIX_DATA) return;
-    const h = header(op.key);
-    if (!h || h.indexId !== 0) return;
+    if (op.kind !== "put") return;
+    const h = decodeDataKeyHeader(op.key);
+    if (!h || h.kind !== 0) return;
     const t = this.catalog.tablesById.get(h.tableId);
     if (!t || t.rowidMode === "without_rowid") return;
     const { value } = decodeKeyValue(op.key, h.tupleOffset, t.pkColumns[0]!.dir);
@@ -379,7 +379,9 @@ class DistributedTxnHandle implements TxnHandle {
     const writes = lastWrites(this.writes);
     this.writes.length = 0;
     if (!candidate && !writes.length) return { commitTs: this.readTs };
-    const reads = normalize(candidate ? [wholeSpace] : this.reads);
+    // DDL も検証するのは実際に読んだ区間 (対象の表の区間) だけ。全 Region を参加者にするのは epoch の柵のためで、
+    // 柵は prepare 側で全予約と排他になるので、無関係な表の更新とは競合させない (軸 B)。
+    const reads = normalize(this.reads);
     const { meta, runtime } = this.services;
     // 明示値で採番を追い越した分は不可逆な決定より前に予約する。
     if (!candidate) {
@@ -390,7 +392,7 @@ class DistributedTxnHandle implements TxnHandle {
     let commitTs: HlcBytes | undefined;
     let unknown = false;
     for (let attempt = 0; !commitTs; attempt++) {
-      const parts = this.partition(reads, writes);
+      const parts = this.partition(reads, writes, candidate !== undefined);
       const single = parts.length === 1 && !candidate;
       try {
         if (unknown) {
@@ -411,7 +413,7 @@ class DistributedTxnHandle implements TxnHandle {
     await meta.witnessCommit(commitTs);
     return { commitTs };
   }
-  private partition(reads: readonly KeySpan[], writes: readonly WriteOp[]) {
+  private partition(reads: readonly KeySpan[], writes: readonly WriteOp[], everyRegion = false) {
     return this.routes
       .map((r) => ({
         regionId: r.regionId,
@@ -421,7 +423,7 @@ class DistributedTxnHandle implements TxnHandle {
           writeOps: writes.filter((w) => contains(r.span, w.key)),
         },
       }))
-      .filter((p) => p.req.writeOps.length || p.req.readSpans.length);
+      .filter((p) => everyRegion || p.req.writeOps.length || p.req.readSpans.length);
   }
   // 確定結果は F までの WAL と共に全ての子へ渡るので、どちらの子に尋ねても同じ答えになる。
   private async priorCommit(txId: string, key: Uint8Array): Promise<HlcBytes | undefined> {

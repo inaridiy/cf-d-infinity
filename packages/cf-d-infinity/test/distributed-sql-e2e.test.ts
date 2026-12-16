@@ -29,9 +29,14 @@ import { resolveSltPath, runSlt, type SltReport } from "./slt/runner";
 const FULL = process.env.SLT_FULL === "1";
 const SKEW = [160, -80, 40, -120, 95, -35, 15, -150];
 
+// 表ごとの全キーは連続区間に収まる (軸 B) ので、SLT 教材が作る複数の表 (tableId 1..6) をそれぞれ regions 個の Region に
+// 分ける。最初の表は r0..r(regions-1) に置かれ、Region 数は 1 + 6 × (regions - 1) になる。
+const SPREAD_TABLES = [1, 2, 3, 4, 5, 6];
+
 function cluster(regions: 1 | 2 | 4 | 8, extra: { seed?: number; maxDelayMs?: number } = {}) {
   return new SimCluster<V2CoprocessorPlan>({
     regions,
+    splitTables: SPREAD_TABLES,
     skewMs: SKEW.slice(0, regions),
     coprocessorRunner: runV2Coprocessor,
     maxBatchRows: 3,
@@ -58,7 +63,7 @@ function regionOfIntPk(c: SimCluster<V2CoprocessorPlan>, tableName: string, id: 
   const t = c.meta.getCatalog().tablesByFoldedName.get(tableName.toLowerCase());
   if (!t) throw new Error("no table " + tableName);
   const v = sqlInt(id);
-  return regionOfKey(c, encodeDataRowKey(slot16Of(v), t.tableId, [v]));
+  return regionOfKey(c, encodeDataRowKey(t.tableId, slot16Of(v), [v]));
 }
 
 const tempDirs: string[] = [];
