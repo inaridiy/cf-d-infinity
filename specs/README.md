@@ -8,8 +8,8 @@ v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋�
 | `q1_mvcc_storage_gc.qnt` | `latest` + `undo_<gen>` + `wal_<gen>(seq, c, batch)` の MVCC 可視性、逆順 `c` 適用下の `seq` フラッシュ、`DROP TABLE` 世代 GC | Phase 0 検査対象 |
 | `q2_txdo_2pc_serializable.qnt` | 1PC ＋ 固定 `TxDO` 2PC ＋ 短命永続 `Read-Intent` ＋ `Sync Finalize` ＋ HLC 再起動復旧 | Phase 0 検査対象 |
 | `q3_split_lr_cutover.qnt` | `P → L, R` R2 事前水和 ＋ `seq` 追従 ＋ Drain ＋ `MetaDO` 2相 `SPLIT_COMMIT / SPLIT_ABORT` | Phase 0 検査対象 |
-| `q4_f1_online_ddl.qnt` | 不変 ID カタログ ＋ F1 式 4 段階オンライン DDL | Phase 2 予定 |
-| `q5_unique_secondary_kv.qnt` | 統一キー空間 (`d/`・`g/`・`u/`) におけるセカンダリ／クロス Region `UNIQUE` 索引 | Phase 2 予定 |
+| `q4_f1_online_ddl.qnt` | 不変 ID カタログ ＋ F1 式 4 段階オンライン DDL | Phase 2 検査対象 |
+| `q5_unique_secondary_kv.qnt` | 統一キー空間 (`d/`・`g/`・`u/`) におけるセカンダリ／クロス Region `UNIQUE` 索引 | Phase 2 検査対象 |
 | `q6_r2_snapshot_mpp.qnt` | R2 `.sst` + `.wal` + 未フラッシュ `seq` 末尾の共通スナップショットと GC 非干渉 | Phase 3 予定 |
 | `q7_composite_system.qnt` | **複合モデル**：`TxDO 2PC × Read/Write Intent × P→L,R Split × DDL Epoch × DO 再起動` の同時検証 | Phase 0 検査対象 |
 | `q8_mpp_exchange.qnt` | MPP の at-least-once 再実行冪等性と結果公開 | Phase 3 予定 |
@@ -84,6 +84,62 @@ R2 PUT の直後に応答を失えば同一 `seq` を再送する。世代を落
 `historyAndClockPreserved` は両子で G 以上の履歴・F・H が保たれることを検査する。`noCommit` は
 両書込を含む退役、`noResume` は凍結後の SPLIT_ABORT と親での新規書込を確認する。
 
+### Q4 — I4、MetaDO の epoch と Worker の版
+
+2 行、スロット 2 つ、非一意索引 1 本を扱う。スロットは epoch を借りた Worker か、書込を予約した取引のどちらかを表す。
+epoch 1〜5 で索引を `absent → delete_only → write_only → reorg → public` と進め、その後は次の 3 通りに分かれる。
+
+- `rename`：T を U に改名し、次の epoch で新しい T を作る。
+- `recreate`：同名の表の DROP と CREATE を 1 つの epoch で公開する。旧表と新表が F1 の窓の中で隣り合う。
+- `index`：索引を `public → write_only → delete_only → absent` と外す。
+
+DML は Q2 により確定時に原子的とみなし、書込集合を作った epoch の版に従って索引を更新する。
+
+`f1WindowSafe` は最新の epoch と、全スロットが持つ epoch の差が 1 以内であることを検査する。
+`publicIndexExact` は最新版か、まだ有効な 1 つ前の版で `public` の索引を、確定済みの行と過不足なく照合する。
+`noCrossTableCorruption` は、現在の名前から引ける表の行が全てその世代の表に向けて書かれたことを、`tableId` とは別の印で確かめる。
+`noPublicWithConcurrentDml` は、両方の行をスナップショットに含む backfill と、その後の行の更新・削除、改名、
+同名の表の再作成を 1 回の実行で確認する。
+
+実装は次の条件を満たす必要がある。どれを外しても `publicIndexExact` の反例が出ることを、モデルを一時的に変えて確かめた。
+
+- **epoch の保持者には、Worker の借用だけでなく未決定の intent も数える。** Worker が消えても取引は後から確定できる。
+- **backfill の時刻 S は、`delete_only` の保持者が全て消えた後に取る。** 残っていれば、S の後に行だけを追加できる。
+  ここでは `reorg` の公開を、保持者が消えたことの確認に使う。
+- **索引エントリの削除は、エントリがまだ無くても墓標を残す。** backfill の適用前に行が消えた場合、
+  索引キーの不在だけを見る検査では、消えた行のエントリを書き戻してしまう。
+- **S より新しい墓標は、backfill の再送が止まるまで GC しない。** S を読取 pin と同様に `lowWater` の下限とする。
+
+失効した epoch の予約・索引読取・backfill の再送は、RegionDO が epoch を見て拒否すると仮定する。次の 3 点は検査していない。
+
+- **DDL を含む直列化。** F1 の窓が保証するのは行と索引の一致だけである。`recreateTest` では、新しい T の公開後に
+  旧版の Worker の INSERT が旧表へ確定し、新しい版からは見えない。改名・DROP・CREATE で応答済みの書込を
+  失わないためには、Q7 の DDL のように旧 epoch の予約を止め、既存の intent を解決してから公開する必要がある。
+- **UNIQUE 索引の構築。** 既存の行と新しい行の重複は、backfill が同じ `u/` キーに別の pk を見つけて初めて分かる。
+  墓標と同じ時刻順の適用では新しい版に負けて重複を見落とすので、構築を失敗させる手順を別に検証する。
+- **旧表と外した索引の物理削除。** 索引を外す側の `delete_only` を省いても上の条件は破れない。
+  この段階が要るのは残ったエントリを回収するためで、その手順は扱っていない。
+
+### Q5 — I5、行と索引の原子的な更新
+
+`d/` を Region 1、`g/` と `u/` を Region 2 に置き、INSERT、UPDATE、DELETE、UPSERT (`ON CONFLICT (uniq) DO UPDATE`)、
+REPLACE を 2 つのスロットで並行に実行する。pk は 3 通り、`uniq` は NULL と 2 つの値を取る。
+開始時の表は INSERT だけで作れる 2 行以下の全ての場合で、pk と `uniq` の値の入れ替えで重なるものを除いた 6 通り。
+各スロットは 1 文を確定するまで何度でもやり直せる。文は時刻 T の表から読取集合と書込集合を作り、
+両 Region の予約、決定、Region ごとの適用を任意の順に挟む。応答、再送、時計の復旧は Q2 で扱う。
+
+不変条件は、確定済みで未適用の書込を解決した表について調べる。物理的な `d/` と `g/`・`u/` は、適用の途中では一致しない。
+`indexConsistent` は索引エントリの集合が行から作り直したものと等しいこと、`uniqueEnforced` は NULL を除いて
+`uniq` が重複しないこと、`lookupMatchesScan` は索引で pk を集めて `d/` を点読取した結果が全表走査と等しいことを検査する。
+`noMultiNullAndUpsert` は NULL の 2 行と、UPDATE または UPSERT で更新した非 NULL の行が並ぶ状態に到達する。
+
+- **`u/` に行がないという読取も、予約時に検証する。** 書込同士の競合だけでは、先着の適用が終わった後に
+  届いた予約を防げない。`q5_red_no_unique_read_check` の反例はこの順序である。
+- **旧索引キーを計算するために読んだ `d/` の行も読取集合に含める。** UPSERT と REPLACE が `u/` から見つけた行も同様で、
+  外すと古い値から作ったキーを消し、現在の `g/` エントリが残る。
+- 検証後の共有予約を外しても、ここでの条件は破れない。索引の一致は読取の検証と書込同士の排他で決まる。
+  共有予約を決定まで保持するのは直列化のためで、その反例は `q2_red_no_read_intent` が示す。
+
 ### Q7 — I2・I3・I4、取引と保守操作の組合せ
 
 P に x,z、Q に y を置き、P を L(x) と R(z) に分ける。取引 1 は y を読み x,y を書く。
@@ -124,6 +180,14 @@ DDL は 1 回だけ新規 prepare を止め、既存の intent が解決して�
 | `q3_red_no_clock_inherit` | `historyAndClockPreserved` | H を子の時計に反映しない（CE-5） |
 | `q3_red_no_history_sst` | `historyAndClockPreserved` | 最新版だけを水和 |
 | `q3_red_duplicate_split` | `singleOwner` | 同じ親・epoch に 2 つの splitId を発行（CE-8） |
+| `q4_red_skip_delete_only` | `publicIndexExact` | `absent` から `write_only` に直接進み、旧版の DELETE が索引を残す |
+| `q4_red_two_step_epoch_drift` | `f1WindowSafe`、`publicIndexExact` | 旧 epoch の保持者を待たずに次の版を公開 |
+| `q4_red_backfill_clobbers_delete` | `publicIndexExact` | S より新しい墓標を無視して書き戻す |
+| `q4_red_reuse_table_id` | `noCrossTableCorruption` | 再作成で `tableId` を再利用し、旧版の書込が新しい表に入る |
+| `q5_red_no_unique_read_check` | `uniqueEnforced` | `u/` の読取を記録も検証もしない |
+| `q5_red_null_collides` | `lookupMatchesScan` | NULL の `u/` キーに pk を付けない |
+| `q5_red_forgot_old_index_delete` | `lookupMatchesScan` | UPDATE が古い `g/`・`u/` を消さない |
+| `q5_red_non_atomic_commit` | `indexConsistent` | Region 1 が決定を待たずに `d/` を確定 |
 | `q7_red_cutover_with_intent` | `atomicOutcome` | 未解決のまま切替。別途 `noLostHalf` で Q だけに書かれた状態も確認（#85） |
 | `q7_red_ddl_ignores_split` | `schemaMonotonic` | 予約中に DDL を公開し古い epoch の子が稼働（CE-7） |
 | `q7_red_stale_route_double_read` | `noDuplicateRowOwnership` | 親と子が同時に行を返す（#83） |

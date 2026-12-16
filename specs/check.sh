@@ -99,6 +99,25 @@ witness "$q3.qnt" "$q3" noCommit
 witness "$q3.qnt" "$q3" noResume
 tests "$q3.qnt" "$q3"
 
+q4=q4_f1_online_ddl
+green "$q4.qnt" "$q4" safe
+red "$q4.qnt" q4_red_skip_delete_only publicIndexExact
+red "$q4.qnt" q4_red_two_step_epoch_drift f1WindowSafe
+red "$q4.qnt" q4_red_two_step_epoch_drift publicIndexExact
+red "$q4.qnt" q4_red_backfill_clobbers_delete publicIndexExact
+red "$q4.qnt" q4_red_reuse_table_id noCrossTableCorruption
+witness "$q4.qnt" "$q4" noPublicWithConcurrentDml
+tests "$q4.qnt" "$q4"
+
+q5=q5_unique_secondary_kv
+green "$q5.qnt" "$q5" safe
+red "$q5.qnt" q5_red_no_unique_read_check uniqueEnforced
+red "$q5.qnt" q5_red_null_collides lookupMatchesScan
+red "$q5.qnt" q5_red_forgot_old_index_delete lookupMatchesScan
+red "$q5.qnt" q5_red_non_atomic_commit indexConsistent
+witness "$q5.qnt" "$q5" noMultiNullAndUpsert
+tests "$q5.qnt" "$q5"
+
 q7=q7_composite_system
 green "$q7.qnt" "$q7" compositeSafe
 red "$q7.qnt" q7_red_cutover_with_intent atomicOutcome
