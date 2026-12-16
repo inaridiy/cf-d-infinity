@@ -141,6 +141,15 @@ red "$q5.qnt" q5_red_non_atomic_commit indexConsistent
 witness "$q5.qnt" "$q5" noMultiNullAndUpsert
 tests "$q5.qnt" "$q5"
 
+q6=q6_r2_snapshot_mpp
+green "$q6.qnt" "$q6" safe
+red "$q6.qnt" q6_red_skip_unflushed_tail snapshotEquivalence
+red "$q6.qnt" q6_red_gc_drops_pinned_sst gcNonInterference
+red "$q6.qnt" q6_red_tombstone_ignored_in_merge snapshotEquivalence
+red "$q6.qnt" q6_red_split_double_or_miss snapshotEquivalence
+witness "$q6.qnt" "$q6" noMixedScan
+tests "$q6.qnt" "$q6"
+
 q7=q7_composite_system
 green "$q7.qnt" "$q7" compositeSafe
 red "$q7.qnt" q7_red_cutover_with_intent atomicOutcome
@@ -150,6 +159,15 @@ red "$q7.qnt" q7_red_stale_route_double_read noDuplicateRowOwnership
 red "$q7.qnt" q7_red_lost_1pc_outcome_on_split atomicOutcome
 witness "$q7.qnt" "$q7" noJourney
 tests "$q7.qnt" "$q7"
+
+q8=q8_mpp_exchange
+green "$q8.qnt" "$q8" safe
+red "$q8.qnt" q8_red_unscoped_exchange_path exactlyOnceContribution
+red "$q8.qnt" q8_red_double_count_retry exactlyOnceContribution
+red "$q8.qnt" q8_red_publish_before_all_tasks atomicResultPublish
+red "$q8.qnt" q8_red_gc_active_attempt exchangeSafeGc
+witness "$q8.qnt" "$q8" noRecovery
+tests "$q8.qnt" "$q8"
 
 wait "$q2_pid"; q2_rc=$?
 cat "$q2_log"

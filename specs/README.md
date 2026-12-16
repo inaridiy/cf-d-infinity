@@ -10,9 +10,9 @@ v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋�
 | `q3_split_lr_cutover.qnt` | `P → L, R` R2 事前水和 ＋ `seq` 追従 ＋ Drain ＋ `MetaDO` 2相 `SPLIT_COMMIT / SPLIT_ABORT` | Phase 0 検査対象 |
 | `q4_f1_online_ddl.qnt` | 不変 ID カタログ ＋ F1 式 4 段階オンライン DDL | Phase 2 検査対象 |
 | `q5_unique_secondary_kv.qnt` | 統一キー空間 (`d/`・`g/`・`u/`) におけるセカンダリ／クロス Region `UNIQUE` 索引 | Phase 2 検査対象 |
-| `q6_r2_snapshot_mpp.qnt` | R2 `.sst` + `.wal` + 未フラッシュ `seq` 末尾の共通スナップショットと GC 非干渉 | Phase 3 予定 |
+| `q6_r2_snapshot_mpp.qnt` | R2 `.sst` + `.wal` + 未フラッシュ `seq` 末尾の共通スナップショットと GC 非干渉 | Phase 3 検査対象 |
 | `q7_composite_system.qnt` | **複合モデル**：`TxDO 2PC × Read/Write Intent × P→L,R Split × DDL Epoch × DO 再起動 × 1PC の再送` の同時検証 | Phase 0・2 検査対象 |
-| `q8_mpp_exchange.qnt` | MPP の at-least-once 再実行冪等性と結果公開 | Phase 3 予定 |
+| `q8_mpp_exchange.qnt` | MPP の再実行時の冪等性、結果の原子的な公開、R2 Exchange の GC | Phase 3 検査対象 |
 
 ## 実行方法
 
@@ -214,6 +214,36 @@ REPLACE を 2 つのスロットで並行に実行する。pk は 3 通り、`un
 - 検証後の共有予約を外しても、ここでの条件は破れない。索引の一致は読取の検証と書込同士の排他で決まる。
   共有予約を決定まで保持するのは直列化のためで、その反例は `q2_red_no_read_intent` が示す。
 
+### Q6 — I7-a、Split と GC をまたぐ共通スナップショット
+
+初期行 a, b に対し、a の削除 (`c=1`) と b の更新 (`c=2`) を任意順で適用し、a を再挿入する
+(`c=3`)。Tier 2/3 の走査 1 件が `T=0..3` のいずれかを読む。Q1 の `latest` と `undo` は版の集合で表し、
+先頭 2 バッチを回収すると `lowWater` が 0 から 2 に進む。`safe` の全探索は **92,450 状態**。
+
+Q3 の親の凍結から退役までを 1 手にまとめ、`F=2,3` で P から L(a), R(b) に 1 回切り替えられる。
+両子は親の `.sst` と F までの差分から担当キーの履歴を取り込む。以後の更新は L の再挿入だけなので、
+両子の入力範囲を共通の `seq` で表し、R では担当外の更新を読み飛ばす。子ごとに別の WAL が伸びる場合や、
+複数 Region の pin を順に取得する途中の競合は扱わない。
+
+- `snapshotEquivalence` は GC しない確定履歴から T で見える版を求め、結果の内容と行数を照合する。
+  親と子から同じ行が届いても出所を残す。`SnapshotTooOld` を許すのは `T < lowWater` で出力が空のときだけ。
+- `noSeqGap` は現行の `.sst` 以降の R2 と DO の各区間、固定した入力、読取済みの `seq` に欠番がないことを検査する。
+- `gcNonInterference` は pin 中の全所有者の `.sst`、必要な R2 WAL、読取可能な時刻の下限を検査する。
+  `noMixedScan` の反例では親の `.sst` (`seq=1`)、R2 WAL (2)、DO 末尾 (3) を固定し、
+  親の退役後に GC が不要なオブジェクトを消しても、T=3 で a と b が正しく返る。
+
+実装では次の順序を守る。
+
+1. Q2 で T 以下になり得る書込を解決し、以後 T 以下の確定が増えないようにする。
+   モデルでは既知の全バッチのうち `c <= T` の適用を待つ。最大の適用済み `c` だけでは遅れた確定を見落とす。
+2. 経路の世代、単一階層の `.sst` の識別子 (`sstSeq`, `sstLowWater` を含む)、
+   `r2FlushedSeq` と `tailSeq` を固定する。R2 から `(sstSeq, r2FlushedSeq]` を読み、
+   DO の `(r2FlushedSeq, tailSeq]` は pin 取得時に退避する。PUT 再送は同じ内容を同じキーへ書き、
+   永続化を確認してから連続した範囲だけを公開する。未公開の PUT と末尾を二重に取り込まない。
+3. 再構築では、上書き時刻が下限を超える旧版を残す。読取では墓標も含めて T 以下の最新版を選んだ後に削除を除く。
+4. 親の退役後も `pinSst` と対応する WAL を保護し、`lowWater` は `pinTs` を超えないようにする。
+   pin が失効した試行の出力は全て捨て、同じ T で取得し直す。旧経路と新経路の結果を足し合わせない。
+
 ### Q7 — I2・I3・I4、取引と保守操作の組合せ
 
 P に x,z、Q に y を置き、P を L(x) と R(z) に分ける。取引 1 は y を読み x,y を書く。
@@ -246,6 +276,34 @@ DDL は 1 回だけ新規 prepare を止め、既存の intent が解決して�
 
 1PC が L と R の両方のキーを書いていた場合、分割後の再送は 2PC になる。2PC を始める前に、子へ元の取引 ID の結果を
 照会する必要がある。この手順はモデルでは扱っていない。
+
+### Q8 — I7-b、QueryDO の勝者決定と結果公開
+
+1 クエリ、Map 2 タスク（各 2 試行まで）、Reduce 1 タスクを扱う。入力の値は 10 と 20。
+各 Map 試行は R2 Exchange に 1 オブジェクトを書く。試行 1,2 が前者、3,4 が後者を担当し、
+元の試行と再試行は並行してよい。PUT 送信後に Map が停止しても、書込は取消や GC の後にも届く。
+Reduce は任意順に 1 タスク分ずつ読み、停止後は部分和を捨てて再実行する。同時に動く Reduce は 1 つに限る。
+QueryDO の停止中もワーカーは進み、再開時には永続 manifest から応答を復元する。
+`safe` の全探索は **27,254 状態**。
+
+- `exactlyOnceContribution` は成功結果に各タスクがちょうど 1 回寄与し、出所が勝者と一致し、合計が 30 になることを検査する。
+  値だけでは、同じ入力を処理した別の試行による上書きを区別できない。
+- `atomicResultPublish` は成功時の全タスクの確定と結果への反映、失敗・取消時に部分結果がないこと、
+  復旧した応答と過去に返した全応答が永続結果と一致することを検査する。
+- `exchangeSafeGc` は再実行の可能性がある間は勝者の全パスが存在し、終端では遅着分も含め全件が回収対象になることを検査する。
+  実際に GC がいつか走ることは保証しない。
+- `noRecovery` の反例では、停止した試行 1 の PUT が再試行 2 の勝者登録後に届き、QueryDO も再起動する。
+  試行 2 と 3 の結果だけを集計して利用者に返す。
+
+実装では次の条件が要る。
+
+1. `(queryId, stage, task, attemptId)` ごとに不変の出力を置く。PUT 成功後に QueryDO が空いている勝者枠を
+   原子的に確保する。完了通知の再送や別試行の遅着で勝者を変えない。
+2. 全タスクの勝者が揃ってから、manifest が指定するオブジェクトだけを Reduce に渡す。
+   勝者の確定前には、完了通知だけが遅れているオブジェクトを GC しない。
+3. 成功・取消・上流失敗は同じ未決定状態から一度だけ確定させる。終端状態と結果を一緒に永続化してから応答する。
+   結果を R2 に置く場合は、Exchange の回収後も再応答できるよう結果本体を別に保持する。
+4. 終端への遷移で Reduce の読取・公開権を失効させる。回収後に届く PUT も再び回収できるようにする。
 
 ## 故障スイッチと反例
 
@@ -282,7 +340,15 @@ DDL は 1 回だけ新規 prepare を止め、既存の intent が解決して�
 | `q5_red_null_collides` | `lookupMatchesScan` | NULL の `u/` キーに pk を付けない |
 | `q5_red_forgot_old_index_delete` | `lookupMatchesScan` | UPDATE が古い `g/`・`u/` を消さない |
 | `q5_red_non_atomic_commit` | `indexConsistent` | Region 1 が決定を待たずに `d/` を確定 |
+| `q6_red_skip_unflushed_tail` | `snapshotEquivalence` | DO 末尾を読まず、R2 に未反映の確定を見落とす |
+| `q6_red_gc_drops_pinned_sst` | `gcNonInterference` | pin 中の旧 `.sst` や WAL も回収 |
+| `q6_red_tombstone_ignored_in_merge` | `snapshotEquivalence` | 最新版を選ぶ前に墓標を除外し、削除済みの行を復活させる |
+| `q6_red_split_double_or_miss` | `snapshotEquivalence` | 退役した親の結果に新経路の子の結果を足す |
 | `q7_red_cutover_with_intent` | `atomicOutcome` | 未解決のまま切替。別途 `noLostHalf` で Q だけに書かれた状態も確認（#85） |
 | `q7_red_ddl_ignores_split` | `schemaMonotonic` | 予約中に DDL を公開し古い epoch の子が稼働（CE-7） |
 | `q7_red_stale_route_double_read` | `noDuplicateRowOwnership` | 親と子が同時に行を返す（#83） |
 | `q7_red_lost_1pc_outcome_on_split` | `atomicOutcome` | 子が 1PC の結果を引き継がず、再送を 2 回目として適用 |
+| `q8_red_unscoped_exchange_path` | `exactlyOnceContribution` | パスから `attemptId` を省き、別試行の PUT が勝者の出力を上書き |
+| `q8_red_double_count_retry` | `exactlyOnceContribution` | タスクの全試行の出力を集計 |
+| `q8_red_publish_before_all_tasks` | `atomicResultPublish` | 勝者が揃う前に Reduce を開始し、部分和を公開 |
+| `q8_red_gc_active_attempt` | `exchangeSafeGc` | Reduce がまだ読んでいない勝者の出力を削除 |
