@@ -8,7 +8,7 @@
 // - `run(sql, params)` は `test/oracle/sqlite-oracle.ts` の `SqlEngine` インタフェースを満たし、
 //   `sqllogictest` (`runSlt`) をそのまま厳密差分検証できる。
 
-import type { TxnBehavior, TxnClient, TxnHandle } from "../contracts/phase1";
+import type { CatalogSnapshot, TxnBehavior, TxnClient, TxnHandle } from "../contracts/phase1";
 import { ConflictError, SqlError, StaleSchemaError, UnsupportedError } from "../errors";
 import { compareHlc, type HlcBytes } from "../hlc";
 import { asciiFold, sqlText, type SqlValue } from "../value";
@@ -178,7 +178,7 @@ export class SqlEngine {
             ? params
             : params.slice(paramOffset, paramOffset + paramCount);
         paramOffset += paramCount;
-        lastResult = await this.executeBound(stmt, stmtParams);
+        lastResult = await this.executeBound(stmt, stmtParams, this.activeTxn.catalog);
         continue;
       }
 
@@ -186,13 +186,13 @@ export class SqlEngine {
       let attempt = 0;
       let conflicts = 0;
       for (;;) {
-        const { stmt, paramCount } = await this.bind(ast, await this.client.getCatalog());
+        const { stmt, paramCount, catalog } = await this.bind(ast, await this.client.getCatalog());
         const stmtParams =
           paramCount === 0 && paramOffset === 0
             ? params
             : params.slice(paramOffset, paramOffset + paramCount);
         try {
-          lastResult = await this.executeBound(stmt, stmtParams);
+          lastResult = await this.executeBound(stmt, stmtParams, catalog);
           paramOffset += paramCount;
           break;
         } catch (err) {
@@ -214,17 +214,29 @@ export class SqlEngine {
 
   private async bind(
     ast: Parameters<typeof bindAstStatementWithMeta>[0],
-    catalog: Awaited<ReturnType<TxnClient["getCatalog"]>>,
+    catalog: CatalogSnapshot,
     onNewer?: (fresh: number, held: number) => never,
   ) {
     try {
-      return bindAstStatementWithMeta(ast, catalog);
+      return { ...bindAstStatementWithMeta(ast, catalog), catalog };
     } catch (e) {
       const fresh = await this.client.getCatalog({ fresh: true });
       if (fresh.schemaEpoch === catalog.schemaEpoch) throw e;
       onNewer?.(fresh.schemaEpoch, catalog.schemaEpoch);
-      return bindAstStatementWithMeta(ast, fresh);
+      return { ...bindAstStatementWithMeta(ast, fresh), catalog: fresh };
     }
+  }
+
+  /**
+   * autocommit の 1 文のために取引を始める。束縛の後で同じ Worker のカタログが新しくなっていれば、束縛からやり直させる。
+   * 古い版の索引の一覧から作った書込集合が新しい epoch を名乗ると、Region の検査を通って索引エントリを取りこぼす。
+   */
+  private async beginBound(bound: CatalogSnapshot, readOnly: boolean): Promise<TxnHandle> {
+    const minReadTs = this.effectiveMinReadTs();
+    const txn = await this.client.begin({ readOnly, ...(minReadTs !== undefined ? { minReadTs } : {}) });
+    if (txn.catalog.schemaEpoch === bound.schemaEpoch) return txn;
+    await txn.rollback();
+    throw new StaleSchemaError(bound.schemaEpoch, txn.catalog.schemaEpoch);
   }
 
   private getOptOptions(params: readonly SqlValue[]): OptimizeOptions {
@@ -261,6 +273,7 @@ export class SqlEngine {
   private async executeBound(
     stmt: BoundStatement,
     params: readonly SqlValue[],
+    bound: CatalogSnapshot,
   ): Promise<SqlQueryResult> {
     if (stmt.kind !== "rollback") {
       this.lastCommitFailed = false;
@@ -369,11 +382,7 @@ export class SqlEngine {
           const rows = await collectPlanRows(phys, rt);
           return { columns, rows };
         }
-        const minReadTs = this.effectiveMinReadTs();
-        const txn = await this.client.begin({
-          readOnly: true,
-          ...(minReadTs !== undefined ? { minReadTs } : {}),
-        });
+        const txn = await this.beginBound(bound, true);
         try {
           const rt: ExecRuntime = {
             txn,
@@ -410,11 +419,7 @@ export class SqlEngine {
         if (this.activeTxn) {
           return runDml(this.activeTxn);
         }
-        const minReadTs = this.effectiveMinReadTs();
-        const txn = await this.client.begin({
-          readOnly: false,
-          ...(minReadTs !== undefined ? { minReadTs } : {}),
-        });
+        const txn = await this.beginBound(bound, false);
         try {
           const res = await runDml(txn);
           const commitRes = await txn.commit();
