@@ -1,18 +1,19 @@
 # D∞ v2 Formal Models (Quint + TLC)
 
 v2 (`TiKV-DO + TiFlash-R2`) の中核分散プロトコルを、実装に先立って形式検証する (AGENTS.md 規則 3)。
-v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋複合モデル 1 本（および分析 MPP モデル 1 本）に整理する。
+v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋複合モデル 1 本（および分析 MPP モデル 1 本、取引内 DDL のモデル 1 本）に整理する。
 
 | モデル | 対象 | 状態 |
 |---|---|---|
 | `q1_mvcc_storage_gc.qnt` | `latest` + `undo_<gen>` + `wal_<gen>(seq, c, batch)` の MVCC 可視性、逆順 `c` 適用下の `seq` フラッシュ、`DROP TABLE` 世代 GC、`born_ts`、墓標と `ended_txns` の GC | Phase 0・2 検査対象 |
 | `q2_txdo_2pc_serializable.qnt` | 1PC ＋ 固定 `TxDO` 2PC ＋ 短命永続 `Read-Intent` ＋ `Sync Finalize` ＋ HLC 再起動復旧 ＋ 時計のずれの下での不確実性窓と Read-Refresh | Phase 0・2 検査対象 |
-| `q3_split_lr_cutover.qnt` | `P → L, R` R2 事前水和 ＋ `seq` 追従 ＋ Drain ＋ `MetaDO` 2相 `SPLIT_COMMIT / SPLIT_ABORT` | Phase 0 検査対象 |
-| `q4_f1_online_ddl.qnt` | 不変 ID カタログ ＋ F1 式 4 段階オンライン DDL ＋ backfill の取消 ＋ 外した索引の掃除 | Phase 2 検査対象 |
+| `q3_split_lr_cutover.qnt` | `P → L, R` ページに分けた `.sst` の書き出し ＋ R2 事前水和 ＋ `seq` 追従 ＋ Drain ＋ `MetaDO` 2相 `SPLIT_COMMIT / SPLIT_ABORT` | Phase 0・3 検査対象 |
+| `q4_f1_online_ddl.qnt` | 不変 ID カタログ ＋ F1 式 4 段階オンライン DDL ＋ backfill の取消 ＋ 外した索引と落とした表の掃除 ＋ 一意索引のオンライン作成 | Phase 2・3 検査対象 |
 | `q5_unique_secondary_kv.qnt` | 統一キー空間 (`d/`・`g/`・`u/`) におけるセカンダリ／クロス Region `UNIQUE` 索引 | Phase 2 検査対象 |
-| `q6_r2_snapshot_mpp.qnt` | R2 `.sst` + `.wal` + 未フラッシュ `seq` 末尾の共通スナップショットと GC 非干渉 | Phase 3 検査対象 |
+| `q6_r2_snapshot_mpp.qnt` | R2 `.sst` (ページに分けた書き出しを含む) + `.wal` + 未フラッシュ `seq` 末尾の共通スナップショットと GC 非干渉 | Phase 3 検査対象 |
 | `q7_composite_system.qnt` | **複合モデル**：`TxDO 2PC × Read/Write Intent × P→L,R Split × DDL (F1 の 2 版の窓と非オンライン) × DO 再起動 × 1PC の再送` の同時検証 | Phase 0・2 検査対象 |
 | `q8_mpp_exchange.qnt` | MPP の再実行時の冪等性、結果の原子的な公開、R2 Exchange の GC | Phase 3 検査対象 |
+| `q9_txn_staged_ddl.qnt` | 明示的な取引の中の DDL。Drizzle の表の作り直し (`CREATE → INSERT SELECT → DROP → RENAME`) の確定と中止 | Phase 3 検査対象 |
 
 ## 実行方法
 
@@ -31,7 +32,26 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
   打ち切るので、表示される状態数はワーカーの実行順で変わる。
 - **test** は `quint test` で各モデル内の決定的な実行列を検査する。検査器の異常終了、反例の欠落、
   テスト 0 件はいずれも失敗となる。
-- 最も重い Q2 と、Q7・Q8 は、残りのモデルと並行して検査し、結果を最後に表示する。
+- Q2、Q7 と Q8、Q4 と Q9 の 3 組は、残りのモデルと並行して検査し、結果を最後に表示する。
+  全 108 件は 16 コアで 6 分 49 秒 (他の作業と並行し、負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
+
+全探索の状態数と TLC の実行時間は次のとおり。時間は、上の全件検査の中で他の組と並行して測った。
+
+| green | 状態数 | TLC |
+|---|---|---|
+| `q1_mvcc_storage_gc` | 9,892 | 1.6 秒 |
+| `q2_txdo_2pc_serializable` | 5,895,033 | 154.6 秒 |
+| `q3_split_lr_cutover` | 43,401 | 3.0 秒 |
+| `q4_f1_online_ddl` | 182,908 | 9.5 秒 |
+| `q4_drop_table_sweep` | 14,252 | 3.2 秒 |
+| `q4_unique_index` | 97,383 | 3.2 秒 |
+| `q5_unique_secondary_kv` | 152,433 | 13.0 秒 |
+| `q6_r2_snapshot_mpp` | 92,450 | 2.0 秒 |
+| `q6_paged_sst` | 565,552 | 6.7 秒 |
+| `q7_composite_system` | 2,191,545 | 84.7 秒 |
+| `q7_offline_ddl` | 327,504 | 9.9 秒 |
+| `q8_mpp_exchange` | 27,254 | 2.7 秒 |
+| `q9_txn_staged_ddl` | 105,632 | 4.3 秒 |
 
 単独で確認する場合は Java と Quint を PATH に置いて次のように実行する。最後の例は反例の手順を表示して非 0 で終了する。
 
@@ -151,13 +171,25 @@ B だけが見える。`causalReverseTest` がこの実行である。B の `rea
 
 ### Q3 — I3、MetaDO による親の退役
 
-2 キーを L と R に 1 つずつ分ける。各子は `S=2, G=1` の SST を取り込み、担当外の更新も含めて
-`seq` を追う。親では共有読取 1 件と各キーへの書込 1 件ずつを扱う。Drain 中は既存の intent の解決を続ける。
-凍結時の最終 `F` と時計下限 `H` を両方の子が確認し、MetaDO が経路を公開する。親への通知は遅れてよい。
+2 キーを L と R に 1 つずつ分ける。親は `.sst` を 3 ページに分けて書き出し、ページの間も確定と GC を続ける。
+各子は目録が置かれた `.sst` を取り込み、担当外の更新も含めて `seq` を追う。親では共有読取 1 件と各キーへの書込
+1 件ずつを扱う。Drain 中は既存の intent の解決を続ける。凍結時の最終 `F` と時計下限 `H` を両方の子が確認し、
+MetaDO が経路を公開する。親への通知は遅れてよい。`safe` の全探索は **43,401 状態**。
 
 `singleOwner` は同一キーを受け付ける所有者が最大 1 つ、`zeroLiveStateMoved` は切替時に未解決の intent が 0 件、
-`historyAndClockPreserved` は両子で G 以上の履歴・F・H が保たれることを検査する。`noCommit` は
-両書込を含む退役、`noResume` は凍結後の SPLIT_ABORT と親での新規書込を確認する。
+`historyAndClockPreserved` は両子が F まで追いついて H を継ぎ、自分の `lowWater` 以降のどの時刻でも親の履歴と同じ版を
+返すことを検査する。`noCommit` は両書込を含む退役、`noResume` は凍結後の SPLIT_ABORT と親での新規書込を確認する。
+`noFuzzySplit` は、後から確定した `seq=4` の版が写り、先に確定した `seq=3` の版は写っていない `.sst` から分割を終える。
+
+この `.sst` はどの時点の状態とも一致しない。それでも次の 3 つを守れば、WAL を重ねた子は親と同じ履歴になる。
+どれを外しても反例が出る (`q3_red_fuzzy_sst_*`)。
+
+- **最新版を全て出してから旧版を出す。** 逆にすると、その間に上書きされた版は、旧版のページにも最新版のページにもない。
+  書かれた時刻は再生の始まりより前なので、WAL からも補えない。
+- **再生は、最初のページを写した時点の `seq` の次から始める。** 最後のページの時点の `seq` を使うと、写し終えたキーへの
+  確定が漏れる。`.sst` と WAL の両方にある版は、キーと時刻が同じなので 1 つとみなす。
+- **子の `lowWater` は、最後のページを写した時点の値にする。** 最初のページの値を使うと、途中で GC された旧版を、
+  まだ読めるものとして扱う。
 
 ### Q4 — I4、MetaDO の epoch と Worker の版
 
@@ -208,15 +240,82 @@ DML は Q2 により確定時に原子的とみなし、書込集合を作った
 取消では、`write_only` を省いて `reorg` から `delete_only` に進んでも `safe` は保たれる (216,017 状態)。
 公開したことのない索引を読む版はないためである。実装は段数を減らさず、公開済みの索引を外す場合と同じ道を通る。
 
-失効した epoch の予約・索引読取・backfill の再送は、RegionDO が epoch を見て拒否すると仮定する。次の 3 点は検査していない。
+失効した epoch の予約・索引読取・backfill の再送は、RegionDO が epoch を見て拒否すると仮定する。
 
-- **DDL を含む直列化。** F1 の窓が保証するのは行と索引の一致だけである。`recreateTest` では、新しい T の公開後に
-  旧版の Worker の INSERT が旧表へ確定し、新しい版からは見えない。改名・DROP・CREATE で応答済みの書込を
-  失わないためには、Q7 の DDL のように旧 epoch の予約を止め、既存の intent を解決してから公開する必要がある。
-- **UNIQUE 索引の構築。** 既存の行と新しい行の重複は、backfill が同じ `u/` キーに別の pk を見つけて初めて分かる。
-  墓標と同じ時刻順の適用では新しい版に負けて重複を見落とすので、構築を失敗させる手順を別に検証する。
-  一意索引を外す間に、まだ有効な `public` の版が重複を断り続けることも検査していない。
-- **旧表の物理削除。** `DROP TABLE` で外した表の行と索引を回収する手順は扱っていない。
+F1 の窓が保証するのは行と索引の一致だけで、DDL を含む直列化は保証しない。`recreateTest` では、新しい T の公開後に
+旧版の Worker の INSERT が旧表へ確定し、新しい版からは見えない。改名・DROP・CREATE で応答済みの書込を
+失わないためには、Q7 の DDL のように旧 epoch の予約を止め、既存の intent を解決してから公開する必要がある。
+DROP と CREATE は次の `q4_drop_table_sweep`、改名は Q9 で、この手順に従った場合を検査する。
+
+#### 落とした表の掃除 (`q4_drop_table_sweep`)
+
+`DROP TABLE` は、確定のときに行も索引も消さず、`tableId` を `table_sweeps` に加えるだけで終わる。
+このモジュールは、公開済みの索引を持つ T の DROP、同じ名前の T の CREATE、新しい T への DML を進めながら、
+旧表の行と索引を 1 か所ずつ消す。DROP と CREATE は非オンライン DDL で、予約が全て決着してから公開し、
+1 つ前の版を全て失効させる。`safe` の全探索は **14,252 状態**。
+
+`droppedTableEmpty` は、掃除を終えた表の行と索引が 1 件も残らず、後から増えもしないことを検査する。新しい T に旧表の行が
+現れず、掃除が新しい T を消しもしないことは、`noCrossTableCorruption` と `publicIndexExact` で確かめる。
+`noDropSweepWithDml` は、旧表の行と索引がどちらも一部だけ残り、新しい T の更新が終わって次の書込も予約されている状態に到達する。
+
+- **DROP は F1 の窓で公開しない。** 1 つ前の版の保持者が残ると、読み終えた範囲に行が増え、掃除を終えても残る。
+  非オンラインなら、表を知る版の書込は DROP の確定までに全て決着する。`sweepTs` は DROP の確定時刻でよい。
+- **落とした表の `tableId` は使い回さない。** 確定のときに行を消さないので、使い回すと掃除を終えるまで旧表の行が新しい表に見える。
+  使い回さない限り、掃除は後の DDL がどの版まで進んでいても並行してよい。
+
+#### 一意索引のオンライン作成 (`q4_unique_index`)
+
+一意でない索引のキーには pk が含まれるので、1 つのキーを書くのは 1 つの行だけである。`u/` のキーは列の値だけなので、
+複数の行が 1 つのキーを取り合う。墓標を見ても、どの行が残したものかは分からない。
+そのため、時刻 S の版として書いて新しい版に負ける既存の backfill は、そのままでは使えない。
+
+2 行、値 2 通り、スロット 2 つで、索引を `public` にするまでと、公開後に外すまでを調べる。重複が見つかれば取り消して
+`absent` に戻す。`safe` の全探索は **97,383 状態**。3 行に広げた 1,557,797 状態でも違反がないことを確かめた。
+
+- `uniqueEnforced` は、最新版か、まだ有効な 1 つ前の版で索引が `public` の間、同じ値の行が 2 つないことを検査する。
+  外し始めた後に `public` の版の保持者が残る間も含む。
+- `entriesSound` は、エントリが公開の前でも必ず実在する行を指すことを検査する。DML を制約違反で断るときと作成を取り消すときには、
+  実際に同じ値の行が 2 つあったことになる。
+- `noDuplicateRollback` は、重複で取り消し、途中まで書いたエントリを全て消した後も、2 行がそのまま残っている状態に到達する。
+
+重複を見落とさないための条件は次のとおり。1 と 2 は backfill、3 から 5 は DML が守る。どれを外しても `uniqueEnforced` か
+`publicIndexExact` の反例が出る。
+
+1. **backfill は、行を読んだ時刻の後に `u/` のキーが変わっていないことを、書くときに検証する。** 変わっていれば、
+   その行を新しい時刻で読み直す。変わっておらず、別の pk の生きたエントリがあれば重複なので、作成を取り消す。
+2. **backfill は、`u/` のキーの予約を全て待ち、S ではなく新しい確定時刻で書く。** S の版は、`u/` に行がないことを S より後に
+   読んだ DML の検証 (`commit_ts > readTs`) に掛からない。その DML は重複に気付かずにエントリを上書きする。
+3. **エントリを書く版の DML は、新しいキーに別の pk のエントリがあれば制約違反で断る。** この読取は確定時に検証する。
+   外し始めた `write_only` でも断り続ける。値が変わらない更新では調べなくてよい。
+4. **`write_only` と `reorg` の DML は、旧キーの持ち主を読み、別の pk のエントリなら消さない。** 重複した 2 行の片方だけが
+   エントリを持つことがあり、エントリのない行を消した取引が、残る行のエントリまで消してしまう。この読取も確定時に検証する。
+   `public` では必ず自分のエントリなので、調べずに消してよい。
+5. **旧キーにエントリがなければ、墓標を残す。** 条件 1 の検証は、この墓標で行が変わったことを知る。
+
+条件 1 をより単純な規則で置き換えられるかも、モデルを一時的に変え、重複がないのに取り消したことを記録して調べた
+(`check.sh` には含めていない)。どの規則でも、自分の pk のエントリがあればその行は済んでいる。
+
+| それ以外の場合の規則 | 見落とし | 誤った取消 |
+|---|---|---|
+| 別の pk のエントリなら時刻を問わず取り消し、行を読んだ後の墓標には負ける | あり | あり |
+| 別の pk のエントリなら時刻を問わず取り消し、行を読んだ後の墓標なら読み直す | なし | あり |
+| 行を読んだ後の版なら何であれ読み直し、それより前からある別の pk のエントリなら取り消す (採用) | なし | なし |
+
+- 1 行目の見落としは、読んだ後に別の行が同じ値で加わってから消え、その墓標に負ける実行で起きる。元の行はエントリのないまま
+  公開され、次の重複を断れない。
+- 2 行目の誤った取消は、元の行が値を変えた後に別の行がその値を使う実行で起きる。重複は 1 度も生じていない。
+
+実装に向けて、次の点を補う。
+
+- 条件 1 と 2 は、`u/` の Region に閉じた普通の 1PC で満たせる。読んだ時刻を `readTs`、`u/` のキーを Read-Span とし、
+  別の pk があれば書かずに重複を報告する。`d/` の行を Read-Span に加える必要はない。行を変えた DML は、条件 4 で
+  残す場合を除いて必ず同じ `u/` のキーを書く。残す場合は、読んだ時刻に 2 行が重複していた。
+  Region が `reorg` の次の版を開いた後に遅れて届いても、検証に通る限り書いてよい (105,575 状態)。
+- 検証に使う時刻が `lowWater` を下回れば、通常の取引と同じく断られるので読み直す (Q1)。S を固定して墓標の GC を止める
+  必要はない。
+- 作成中は、まだ公開していない索引のために INSERT や UPDATE が制約違反で断られることがある。作成が後で取り消されても、
+  断った文は戻らない。PostgreSQL の `CREATE UNIQUE INDEX CONCURRENTLY` と同じ振る舞いである。
+- 作成中の `INSERT OR REPLACE` が別の pk のエントリに当たった場合の扱いは、モデルに含めていない。
 
 ### Q5 — I5、行と索引の原子的な更新
 
@@ -249,12 +348,18 @@ Q3 の親の凍結から退役までを 1 手にまとめ、`F=2,3` で P から
 両子の入力範囲を共通の `seq` で表し、R では担当外の更新を読み飛ばす。子ごとに別の WAL が伸びる場合や、
 複数 Region の pin を順に取得する途中の競合は扱わない。
 
+`.sst` の作り方は 2 通りを別々に調べる。`q6_r2_snapshot_mpp` は R2 の `.sst` と WAL から一度に再構築する。
+`q6_paged_sst` は RegionDO が自分の表を 3 ページに分けて書き出し、その間も確定、フラッシュ、GC、走査、Split が進む。
+後者の `safe` の全探索は **565,552 状態**。
+
 - `snapshotEquivalence` は GC しない確定履歴から T で見える版を求め、結果の内容と行数を照合する。
   親と子から同じ行が届いても出所を残す。`SnapshotTooOld` を許すのは `T < lowWater` で出力が空のときだけ。
 - `noSeqGap` は現行の `.sst` 以降の R2 と DO の各区間、固定した入力、読取済みの `seq` に欠番がないことを検査する。
 - `gcNonInterference` は pin 中の全所有者の `.sst`、必要な R2 WAL、読取可能な時刻の下限を検査する。
   `noMixedScan` の反例では親の `.sst` (`seq=1`)、R2 WAL (2)、DO 末尾 (3) を固定し、
   親の退役後に GC が不要なオブジェクトを消しても、T=3 で a と b が正しく返る。
+- `noFuzzyScan` の反例では、a を写した後に a の削除と再挿入が確定し、GC も済む。`.sst` には削除だけが写っているが、
+  最初のページの `seq` から WAL を重ねるので、T=3 で再挿入した a が返る。
 
 実装では次の順序を守る。
 
@@ -267,9 +372,14 @@ Q3 の親の凍結から退役までを 1 手にまとめ、`F=2,3` で P から
 3. 再構築では、上書き時刻が下限を超える旧版を残す。読取では墓標も含めて T 以下の最新版を選んだ後に削除を除く。
 4. 親の退役後も `pinSst` と対応する WAL を保護し、`lowWater` は `pinTs` を超えないようにする。
    pin が失効した試行の出力は全て捨て、同じ T で取得し直す。旧経路と新経路の結果を足し合わせない。
+5. ページに分けた `.sst` では、目録の `seq` (最初のページを写した時点) を `sstSeq` とする。`through` は使わない。
+   WAL を消してよいのも `sstSeq` までである。`.sst` には `sstSeq` より後の版も写っていることがあるので、T で絞り、
+   キーと時刻が同じ版を 1 つとみなす。書き出しはフラッシュを追い越せるので、DO の末尾は
+   `sstSeq` と `r2FlushedSeq` の大きい方の次から退避する。
+   最新版を出し終える前に旧版を出すと、Q3 と同じ理由で `snapshotEquivalence` が破れることも確かめた。
 
 **オンライン DDL と並行する走査の契約。** 上の順序は、`tailSeq` を固定した後に `pinTs` 以下の版が届かないことに依存する。
-索引のキーだけは、この前提が成り立たない。F1 の `reorg` の backfill (`installBackfillInTransaction`) は時刻 S の版を、
+索引のキーだけは、この前提が成り立たない。F1 の `reorg` の backfill (`installBackfillInTransaction`、一意索引を除く) は時刻 S の版を、
 `absent` の掃除 (`eraseInTransaction`) は時刻 `sweepTs` の墓標を、どちらも過去の時刻のまま新しい `seq` で書く。
 `tailSeq` の固定より後に届けば、`pinTs` で見えるはずの版が固定した入力から漏れる。
 そこで Tier 2/3 の走査は、必ず次の順で始める。
@@ -380,6 +490,92 @@ QueryDO の停止中もワーカーは進み、再開時には永続 manifest �
    結果を R2 に置く場合は、Exchange の回収後も再応答できるよう結果本体を別に保持する。
 4. 終端への遷移で Reduce の読取・公開権を失効させる。回収後に届く PUT も再び回収できるようにする。
 
+### Q9 — I2・I4、取引の中の DDL
+
+Drizzle の移行は、SQLite で表の定義を変えるために、次の文を 1 つの取引で実行する。
+
+```sql
+BEGIN;
+CREATE TABLE N (...);
+INSERT INTO N SELECT ... FROM T;
+DROP TABLE T;
+ALTER TABLE N RENAME TO T;
+COMMIT; -- または ROLLBACK
+```
+
+この取引 M を、2 つの Region に 1 行ずつ置いた T で実行する。M と並行して、T の両方の行を書く取引 W、
+1 つの版と時刻で両方の Region を順に読む R、もう 1 つの DDL (取引内の `CREATE TABLE X` か、F1 のオンライン DDL の 1 段)、
+落とした表の掃除を進める。`safe` の全探索は **105,632 状態**。
+
+M は次の順に進む。どの時点で中止しても、Worker が消えてもよい。
+
+1. 最初の DDL で MetaDO の `pending_ddl` を取り、`tableId` を採番する。以後の DDL は手元のカタログだけを変え、
+   取引内の文は手元のカタログで名前を引く。他の取引は公開済みのカタログを使い続ける。
+2. `INSERT SELECT` は T を読み、新しい `tableId` の行を書く。行は予約と一緒に書いても、確定の前に書いてもよい。
+   モデルは Region ごとにどちらも選ぶ。
+3. 確定では、Q7 の非オンライン DDL と同じく、全 Region が全ての予約と排他で応じ、読んだ区間を検証する。
+   決定の後、Region ごとに epoch を E から E+1 へ進めて 1 つ前の版を締め切る。
+4. 全 Region の適用後に、MetaDO がカタログの公開、`pending_ddl` の解放、旧表の `table_sweeps` への追加を 1 度に行う。
+   中止なら、全 Region が中止を記録した後に、採番した `tableId` を `table_sweeps` に加えて解放する。
+
+| 条件 | 照合対象 |
+|---|---|
+| `atomicSchemaAndData` | 公開済みのどの版でも T が引けて N は見えないこと。R がその版の T を欠けずに読むこと。終わった DDL の成果がカタログに全て残り、作ったばかりの X に行がないこと |
+| `noUncommittedVisibility` | 決定前か中止した取引の `tableId` が、公開済みのどの版からも引けないこと |
+| `readYourOwnDdl` | M の新しい表に、M が書いた行だけがあること |
+| `serializableMigration` | 今の T (M の決定後は新しい表) が、確定した全ての書込を含むこと |
+| `cleanRollback` | 終わった DDL が予約を残さないこと。`tableId` を使い回さないこと。どの版からも引けない行が、掃除の対象に必ず入っていること |
+| `schemaMonotonic` | 1 つの epoch を公開する DDL が 1 つだけで、Region の版が戻らないこと |
+
+`noMigration` は、W の書込を引き継いで T を作り直し、オンライン DDL と旧表の掃除も終えて、新しい版の R が両方の行を読む状態に
+到達する。`noRollback` は、新しい表に書いた M が中止し、その行が残っているうちに次の取引内 DDL が別の `tableId` で確定し、
+新しい版の W も書き終えた状態に到達する。
+
+実装は次の条件を満たす必要がある。括弧内は、外したときに破れる条件である。
+
+1. **読んだ T の区間は、空の範囲も含めて全ての Region で検証し、書込の予約とも排他にする** (`serializableMigration`)。
+   書込の多い表では M が競合で中止しやすい。中止すれば T は元のまま残り、利用者は移行を最初からやり直せる。
+2. **確定は非オンライン DDL とし、F1 の 2 版の窓を使わない** (`serializableMigration`)。1 つ前の版を受け付けると、
+   確定後の書込が旧表に入って失われる。
+3. **旧表の掃除は、全 Region の適用後に始める** (`atomicSchemaAndData`)。未適用の Region は E の読取を受け付けているので、
+   先に消すと旧表の行が欠けて見える。
+4. **`pending_ddl` は最初の DDL から持ち続け、オンライン DDL と排他にする** (`atomicSchemaAndData`、`schemaMonotonic`)。
+   オンライン DDL の `openSchemaEpoch` は Region の DDL の予約に妨げられない。両方が E+1 を公開すると、後の方が先の変更を消す。
+5. **`tableId` は採番した時点で永続化し、中止しても戻さない** (`atomicSchemaAndData`)。確定前に書いた行が、
+   次に同じ ID を受け取った表に現れる。中止した側の掃除が、次の表の行を消すこともある。
+6. **中止は全 Region に記録し、記録した Region は遅れて届く書込を断る。`pending_ddl` の解放と掃除はその後に行う**
+   (`cleanRollback`)。先に掃除すると、その後に届いた行がどこからも参照されずに残る。掃除の時刻 `sweepTs` も、
+   全 Region が中止を記録した後に決める。それより前の時刻の墓標は、後から届いた行に負ける。
+   モデルは中止の記録を消さない。実装の `ended_txns` は保持期間を過ぎると回収されるので、書込の再送をそれより前に諦める (Q1)。
+
+相手が取引内の DDL だけなら、条件 4 の排他がなくても安全性は保たれる (335,230 状態)。Region の予約と版の検査により、
+後から確定する側が必ず中止になるためである。この場合の `pending_ddl` の役割は、長い移行が最後に無駄になるのを防ぐことにある。
+
+今の実装 (`planDdl`、`reserveDdl`、`encodeBatch`) からは、次の変更が要る。
+
+- `planDdl` は候補の中でだけ `nextTableId` を進めるので、中止すると同じ ID をまた配る。採番を `pending_ddl` の記録と同じ
+  トランザクションで永続化し、`finishDdl` の中止の経路でその ID を `table_sweeps` に加える。
+- `pending_ddl` は確定の直前ではなく最初の DDL で取る。Split の予約中とオンライン DDL の進行中に断ることは、今の
+  `reserveDdl` と同じである。確定のときは、同じ取引がまだ持っていることを確かめて候補を差し替える。
+- **TxDO への登録は `pending_ddl` より先に済ませる。** `pushToResolve` は、登録のない取引を中止とみなして
+  `finishDdl(txId, null)` を呼ぶので、逆の順では、生きている移行の予約を他の DDL が外せてしまう。
+  参加者が空のまま中止した場合も Region を経ずに `finishDdl` へ進み、条件 6 を満たさない。登録の時点で参加者を
+  全 Region にするか、中止を全 Region に配ってから解放する。
+- 今の `register` は参加者の一覧と期限を後から変えられない。長い対話的な取引のために、期限を延ばせる形にする。
+  持ち主が消えれば、期限切れを TxDO が中止と決め、上の手順で解放する。
+- 1 つの Region に書ける量は WAL の 1 バッチ (約 2 MB) までなので、それより大きな表の `INSERT SELECT` は、新しい `tableId` の行を
+  確定の前に分けて書くしかない。この書込も取引 ID を載せて送り、同じバッチの再送を 1 回だけ適用する。
+- 先に書いた行の確定時刻は M の `readTs` より後になる。M 自身が新しい表を読むときは `readTs` ではなく新しい時刻を使う。
+  この表に書くのは M だけなので、検証は要らない。
+
+次の点は検査していない。
+
+- **Split との並行。** 予約から公開までの Split との排他は、Q7 の非オンライン DDL で検査済みである。今の `reserveSplit` は
+  `pending_ddl` がある間ずっと断るので、長い移行の間は分割できない。確定の段階だけに排他を狭める場合は、Q9 に Split を
+  加えて検証してから変える。
+- **取引内の `CREATE INDEX` と `SAVEPOINT`。** 新しい表の索引は他の取引から見えないので行と同じに扱えるが、公開済みの表への
+  索引作成を同じ取引に含めた場合は扱っていない。
+
 ## 故障スイッチと反例
 
 | モジュール | 破れる条件 | 意図的な変更 |
@@ -407,11 +603,19 @@ QueryDO の停止中もワーカーは進み、再開時には永続 manifest �
 | `q3_red_no_clock_inherit` | `historyAndClockPreserved` | H を子の時計に反映しない（CE-5） |
 | `q3_red_no_history_sst` | `historyAndClockPreserved` | 最新版だけを水和 |
 | `q3_red_duplicate_split` | `singleOwner` | 同じ親・epoch に 2 つの splitId を発行（CE-8） |
+| `q3_red_fuzzy_sst_undo_first` | `historyAndClockPreserved` | 旧版のページを最新版より先に書き出し、その間に上書きされた版を失う |
+| `q3_red_fuzzy_sst_first_low_water` | `historyAndClockPreserved` | 子の `lowWater` に最初のページの値を使い、途中で GC された旧版を読めるものとして扱う |
+| `q3_red_fuzzy_sst_wrong_start_seq` | `historyAndClockPreserved` | 最後のページの `seq` から再生し、写し終えたキーへの確定を失う |
 | `q4_red_skip_delete_only` | `publicIndexExact` | `absent` から `write_only` に直接進み、旧版の DELETE が索引を残す |
 | `q4_red_two_step_epoch_drift` | `f1WindowSafe`、`publicIndexExact` | 旧 epoch の保持者を待たずに次の版を公開 |
 | `q4_red_backfill_clobbers_delete` | `publicIndexExact` | S より新しい墓標を無視して書き戻す |
 | `q4_red_reuse_table_id` | `noCrossTableCorruption` | 再作成で `tableId` を再利用し、旧版の書込が新しい表に入る |
 | `q4_red_sweep_before_absent` | `absentIndexEmpty` | `write_only` の保持者が残る `delete_only` の公開時に掃除を始め、読み終えた範囲に後からエントリが増える |
+| `q4_red_drop_in_f1_window` | `droppedTableEmpty` | DROP TABLE を F1 の 1 段として公開し、1 つ前の版の書込が掃除の済んだ範囲に行を足す |
+| `q4_red_drop_reuses_table_id` | `noCrossTableCorruption` | 掃除が残るうちに `tableId` を使い回し、旧表の行が新しい表に現れる |
+| `q4_red_unique_backfill_misses_dup` | `uniqueEnforced` | 一意でない索引の backfill をそのまま使い、読んだ後に書かれた別の行のエントリや墓標に負ける |
+| `q4_red_unique_backfill_in_the_past` | `uniqueEnforced` | 予約を待たずに S の版を書き、`u/` が空だと読んだ DML の検証に掛からない |
+| `q4_red_unique_deletes_foreign_entry` | `uniqueEnforced` | 旧キーの墓標を、エントリの持ち主を確かめずに書く |
 | `q5_red_no_unique_read_check` | `uniqueEnforced` | `u/` の読取を記録も検証もしない |
 | `q5_red_null_collides` | `lookupMatchesScan` | NULL の `u/` キーに pk を付けない |
 | `q5_red_forgot_old_index_delete` | `lookupMatchesScan` | UPDATE が古い `g/`・`u/` を消さない |
@@ -420,6 +624,7 @@ QueryDO の停止中もワーカーは進み、再開時には永続 manifest �
 | `q6_red_gc_drops_pinned_sst` | `gcNonInterference` | pin 中の旧 `.sst` や WAL も回収 |
 | `q6_red_tombstone_ignored_in_merge` | `snapshotEquivalence` | 最新版を選ぶ前に墓標を除外し、削除済みの行を復活させる |
 | `q6_red_split_double_or_miss` | `snapshotEquivalence` | 退役した親の結果に新経路の子の結果を足す |
+| `q6_red_fuzzy_sst_wrong_start_seq` | `snapshotEquivalence` | 目録に最後のページの `seq` を載せ、写し終えたキーへの確定を WAL から重ねない |
 | `q7_red_cutover_with_intent` | `atomicOutcome` | 未解決のまま切替。別途 `noLostHalf` で Q だけに書かれた状態も確認（#85） |
 | `q7_red_ddl_ignores_split` | `schemaMonotonic` | 予約中に DDL を公開し古い epoch の子が稼働（CE-7） |
 | `q7_red_split_loses_f1_window` | `f1WindowSafe` | 子が凍結した親の範囲を継がず、予約時の epoch のまま受け付ける。別途 `noStaleWrite` で 2 つ前の版の書込が確定することも確認 |
@@ -429,3 +634,8 @@ QueryDO の停止中もワーカーは進み、再開時には永続 manifest �
 | `q8_red_double_count_retry` | `exactlyOnceContribution` | タスクの全試行の出力を集計 |
 | `q8_red_publish_before_all_tasks` | `atomicResultPublish` | 勝者が揃う前に Reduce を開始し、部分和を公開 |
 | `q8_red_gc_active_attempt` | `exchangeSafeGc` | Reduce がまだ読んでいない勝者の出力を削除 |
+| `q9_red_leak_uncommitted_ddl` | `atomicSchemaAndData`、`noUncommittedVisibility` | 取引内の DDL を、確定を待たずにそのつど公開 |
+| `q9_red_lost_concurrent_write` | `serializableMigration` | `INSERT SELECT` が読んだ区間を検証せず、その後に確定した書込が新しい表に入らない |
+| `q9_red_concurrent_ddl_race` | `atomicSchemaAndData`、`schemaMonotonic` | `pending_ddl` の排他だけを外し、オンライン DDL と同じ epoch を公開して一方の変更を失う |
+| `q9_red_reuse_rolled_back_id` | `atomicSchemaAndData` | 中止した取引の `tableId` を次の表に使い、残った行が現れるか、掃除が新しい行を消す |
+| `q9_red_late_staged_write` | `cleanRollback` | 中止を記録した Region が遅れて届いた書込を受け付け、どの表にも属さない行が残る |

@@ -133,11 +133,55 @@ check_q7_q8() {
   tests "$q8.qnt" "$q8"
 }
 
+q4=q4_f1_online_ddl
+check_q4() {
+  green "$q4.qnt" "$q4" safe
+  red "$q4.qnt" q4_red_skip_delete_only publicIndexExact
+  red "$q4.qnt" q4_red_two_step_epoch_drift f1WindowSafe
+  red "$q4.qnt" q4_red_two_step_epoch_drift publicIndexExact
+  red "$q4.qnt" q4_red_backfill_clobbers_delete publicIndexExact
+  red "$q4.qnt" q4_red_reuse_table_id noCrossTableCorruption
+  red "$q4.qnt" q4_red_sweep_before_absent absentIndexEmpty
+  witness "$q4.qnt" "$q4" noPublicWithConcurrentDml
+  witness "$q4.qnt" "$q4" noCancelledCleanup
+  tests "$q4.qnt" "$q4"
+
+  green "$q4.qnt" q4_drop_table_sweep safe
+  red "$q4.qnt" q4_red_drop_in_f1_window droppedTableEmpty
+  red "$q4.qnt" q4_red_drop_reuses_table_id noCrossTableCorruption
+  witness "$q4.qnt" q4_drop_table_sweep noDropSweepWithDml
+  tests "$q4.qnt" q4_drop_table_sweep
+
+  green "$q4.qnt" q4_unique_index safe
+  red "$q4.qnt" q4_red_unique_backfill_misses_dup uniqueEnforced
+  red "$q4.qnt" q4_red_unique_backfill_in_the_past uniqueEnforced
+  red "$q4.qnt" q4_red_unique_deletes_foreign_entry uniqueEnforced
+  witness "$q4.qnt" q4_unique_index noDuplicateRollback
+  tests "$q4.qnt" q4_unique_index
+}
+
+q9=q9_txn_staged_ddl
+check_q9() {
+  green "$q9.qnt" "$q9" safe
+  red "$q9.qnt" q9_red_leak_uncommitted_ddl atomicSchemaAndData
+  red "$q9.qnt" q9_red_leak_uncommitted_ddl noUncommittedVisibility
+  red "$q9.qnt" q9_red_lost_concurrent_write serializableMigration
+  red "$q9.qnt" q9_red_concurrent_ddl_race atomicSchemaAndData
+  red "$q9.qnt" q9_red_concurrent_ddl_race schemaMonotonic
+  red "$q9.qnt" q9_red_reuse_rolled_back_id atomicSchemaAndData
+  red "$q9.qnt" q9_red_late_staged_write cleanRollback
+  witness "$q9.qnt" "$q9" noMigration
+  witness "$q9.qnt" "$q9" noRollback
+  tests "$q9.qnt" "$q9"
+}
+check_q4_q9() { check_q4; check_q9; }
+
 q1=q1_mvcc_storage_gc
 green "$q1.qnt" "$q1" safe
 # 初回の Apalache の取得が重ならないように、最初の 1 件が終わってから始める。
 lane check_q2
 lane check_q7_q8
+lane check_q4_q9
 red "$q1.qnt" q1_red_flush_by_c walComplete
 red "$q1.qnt" q1_red_gc_early snapshotExact
 red "$q1.qnt" q1_red_ignore_tombstone snapshotExact
@@ -154,21 +198,13 @@ red "$q3.qnt" q3_red_drain_skips_read_intent zeroLiveStateMoved
 red "$q3.qnt" q3_red_no_clock_inherit historyAndClockPreserved
 red "$q3.qnt" q3_red_no_history_sst historyAndClockPreserved
 red "$q3.qnt" q3_red_duplicate_split singleOwner
+red "$q3.qnt" q3_red_fuzzy_sst_undo_first historyAndClockPreserved
+red "$q3.qnt" q3_red_fuzzy_sst_first_low_water historyAndClockPreserved
+red "$q3.qnt" q3_red_fuzzy_sst_wrong_start_seq historyAndClockPreserved
 witness "$q3.qnt" "$q3" noCommit
 witness "$q3.qnt" "$q3" noResume
+witness "$q3.qnt" "$q3" noFuzzySplit
 tests "$q3.qnt" "$q3"
-
-q4=q4_f1_online_ddl
-green "$q4.qnt" "$q4" safe
-red "$q4.qnt" q4_red_skip_delete_only publicIndexExact
-red "$q4.qnt" q4_red_two_step_epoch_drift f1WindowSafe
-red "$q4.qnt" q4_red_two_step_epoch_drift publicIndexExact
-red "$q4.qnt" q4_red_backfill_clobbers_delete publicIndexExact
-red "$q4.qnt" q4_red_reuse_table_id noCrossTableCorruption
-red "$q4.qnt" q4_red_sweep_before_absent absentIndexEmpty
-witness "$q4.qnt" "$q4" noPublicWithConcurrentDml
-witness "$q4.qnt" "$q4" noCancelledCleanup
-tests "$q4.qnt" "$q4"
 
 q5=q5_unique_secondary_kv
 green "$q5.qnt" "$q5" safe
@@ -187,6 +223,11 @@ red "$q6.qnt" q6_red_tombstone_ignored_in_merge snapshotEquivalence
 red "$q6.qnt" q6_red_split_double_or_miss snapshotEquivalence
 witness "$q6.qnt" "$q6" noMixedScan
 tests "$q6.qnt" "$q6"
+
+green "$q6.qnt" q6_paged_sst safe
+red "$q6.qnt" q6_red_fuzzy_sst_wrong_start_seq snapshotEquivalence
+witness "$q6.qnt" q6_paged_sst noFuzzyScan
+tests "$q6.qnt" q6_paged_sst
 
 for i in "${!lane_pids[@]}"; do
   log=${lane_logs[$i]}
