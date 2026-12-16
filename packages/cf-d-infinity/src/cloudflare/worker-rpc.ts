@@ -357,7 +357,7 @@ export interface DinfEnv {
   /** Hrana の stream を置く DO。なければ取引を開いたまま返す stream を断る。 */
   readonly DINF_SESSION?: DurableObjectNamespace;
   readonly DINF_R2: R2Bucket;
-  /** 与えれば Hrana の HTTP の入口で Bearer トークンを求める。 */
+  /** Hrana の HTTP の入口で求める Bearer トークン。未設定や空文字のときは既定で 401 を返す (Fail-Closed)。 */
   readonly DINF_AUTH_TOKEN?: string;
   /** 最初の Region の経路 (JSON。省けば全キー空間を 1 つの Region "r0" が持つ)。MetaDO の初回の構築でだけ読む。 */
   readonly DINF_INITIAL_ROUTES?: string;

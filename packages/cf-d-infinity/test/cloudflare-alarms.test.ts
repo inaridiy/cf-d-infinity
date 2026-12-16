@@ -6,6 +6,7 @@
 // 最後に、束ねた src/worker.ts を手元の workerd (Miniflare) で動かし、本物の DO・RPC・R2 の上で同じ経路を確かめる
 // (分散問い合わせの DinfQuery・DinfMppExecutor を含む。Cloudflare へは配備しない)。
 
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { build } from "esbuild";
 import { Log, LogLevel, Miniflare } from "miniflare";
@@ -29,10 +30,10 @@ vi.mock("cloudflare:workers", () => ({
 
 import { D1Database } from "../src/api/d1-api";
 import { EngineExecutor } from "../src/api/executor";
-import { connectLocal, connectMpp } from "../src/cloudflare";
+import { connectLocal, connectMpp, handleDinfRequest } from "../src/cloudflare";
 import { isolateFor } from "../src/cloudflare/database";
-import { MetaHost } from "../src/cloudflare/meta-do";
-import { executorRpcOverStubs, MppExecutorHost } from "../src/cloudflare/mpp-executor-do";
+import { MetaHost, parseInitialRoutes } from "../src/cloudflare/meta-do";
+import { DEFAULT_MPP_EXECUTOR_STRIPES, executorRpcOverStubs, MppExecutorHost } from "../src/cloudflare/mpp-executor-do";
 import { QueryHost, queryRpcOverStubs, type DinfMppEnv } from "../src/cloudflare/query-do";
 import { cloudflareR2, isTransientR2Error } from "../src/cloudflare/r2-bucket-adapter";
 import { RegionHost } from "../src/cloudflare/region-do";
@@ -1133,6 +1134,133 @@ describe("QueryDO と MppExecutorDO (分散問い合わせの DO)", () => {
     await expect(c.go(() => c.query.publishResult("q4", "t", big, []))).rejects.toBeInstanceOf(ResourceLimitError);
     expect(await new QueryHost({ db: new SqliteBackend(), scheduler: { get: async () => null, set: async () => {}, clear: async () => {} }, runtime: c.rt, r2: c.r2 }).call("nope", [])).toMatchObject({ ok: false });
   });
+
+  it("Finding 1: wrangler.jsonc は workers_dev=false で、handleDinfRequest は既定で Fail-Closed (未設定・空文字を 401 で拒否)", async () => {
+    const raw = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8");
+    const cfg = JSON.parse(raw.split("\n").filter((l) => !/^\s*\/\//.test(l)).join("\n")) as { workers_dev?: unknown };
+    expect(cfg.workers_dev).toBe(false);
+
+    const c = cloud({ seed: 11 });
+    const baseEnv = {
+      DINF_REGION: c.regionNs,
+      DINF_TX: c.txNs,
+      DINF_META: c.metaNs,
+      DINF_R2: c.r2,
+    } as unknown as DinfMppEnv;
+    isolateFor(baseEnv, c.rt);
+
+    // 未設定・空文字・空白のみの DINF_AUTH_TOKEN は Hrana 経路を 401 で拒否し、非 Hrana 経路は 404 のままにする。
+    for (const token of [undefined, "", "   "] as const) {
+      const env = token === undefined ? { ...baseEnv } : { ...baseEnv, DINF_AUTH_TOKEN: token };
+      isolateFor(env, c.rt);
+      expect((await handleDinfRequest(new Request("https://dinf.test/v3"), env)).status).toBe(401);
+      expect((await handleDinfRequest(new Request("https://dinf.test/v3", { headers: { authorization: "Bearer " } }), env)).status).toBe(401);
+      expect(
+        (
+          await handleDinfRequest(
+            new Request("https://dinf.test/v2/pipeline", { method: "POST", body: JSON.stringify({ baton: null, requests: [] }) }),
+            env,
+          )
+        ).status,
+      ).toBe(401);
+      expect((await handleDinfRequest(new Request("https://dinf.test/nope"), env)).status).toBe(404);
+    }
+
+    // 有効なトークンがあれば一致する Bearer のみ通す。
+    const authed = { ...baseEnv, DINF_AUTH_TOKEN: "s3cr3t" };
+    isolateFor(authed, c.rt);
+    expect((await handleDinfRequest(new Request("https://dinf.test/v3"), authed)).status).toBe(401);
+    expect((await handleDinfRequest(new Request("https://dinf.test/v3", { headers: { authorization: "Bearer wrong" } }), authed)).status).toBe(401);
+    expect((await handleDinfRequest(new Request("https://dinf.test/v3", { headers: { authorization: "Bearer s3cr3t" } }), authed)).status).toBe(200);
+
+    // 明示的な allowUnauthenticated: true は未設定時だけ無認証を許可し、空文字の誤設定は引き続き 401 で拒否する。
+    const unauthed = { ...baseEnv };
+    isolateFor(unauthed, c.rt);
+    expect((await (handleDinfRequest as (r: Request, e: DinfMppEnv, o?: { allowUnauthenticated?: boolean }) => Promise<Response>)(
+      new Request("https://dinf.test/v3"),
+      unauthed,
+      { allowUnauthenticated: true },
+    )).status).toBe(200);
+    const emptyTok = { ...baseEnv, DINF_AUTH_TOKEN: "" };
+    isolateFor(emptyTok, c.rt);
+    expect((await (handleDinfRequest as (r: Request, e: DinfMppEnv, o?: { allowUnauthenticated?: boolean }) => Promise<Response>)(
+      new Request("https://dinf.test/v3"),
+      emptyTok,
+      { allowUnauthenticated: true },
+    )).status).toBe(401);
+  });
+
+  it("Finding 3: executorRpcOverStubs は有界の固定ストライププールを使い、並列呼び出しと再送で別のストライプを選ぶ", async () => {
+    expect(DEFAULT_MPP_EXECUTOR_STRIPES).toBe(64);
+    const rt = new VirtualRuntime(7);
+    const seen: string[] = [];
+    const ns: NamespaceLike<KernelStubLike> = {
+      idFromName: (name) => name,
+      get: (id) => ({
+        call: async () => {
+          seen.push(String(id));
+          return { ok: true, value: true };
+        },
+      }),
+    };
+    const rpc = executorRpcOverStubs(ns, { runtime: rt });
+    for (let i = 0; i < 200; i++) await rpc.runMap({} as never);
+    expect(seen).toHaveLength(200);
+    for (const name of seen) expect(name).toMatch(/^mpp-stripe-\d+$/);
+    expect(new Set(seen).size).toBeLessThanOrEqual(DEFAULT_MPP_EXECUTOR_STRIPES);
+    expect(new Set(seen).size).toBe(DEFAULT_MPP_EXECUTOR_STRIPES);
+
+    // 再送時は直前の失敗と同じストライプへ並べず、別のストライプへ送る。
+    const attempts: string[] = [];
+    const retryNs: NamespaceLike<KernelStubLike> = {
+      idFromName: (name) => name,
+      get: (id) => ({
+        call: async () => {
+          attempts.push(String(id));
+          if (attempts.length === 1) throw Object.assign(new Error("reset"), { retryable: true });
+          return { ok: true, value: true };
+        },
+      }),
+    };
+    const retryRpc = executorRpcOverStubs(retryNs, { runtime: rt });
+    const run = async <T>(p: Promise<T>) => {
+      let done = false;
+      p.then(() => (done = true), () => (done = true));
+      while (!done) if (!(await rt.step())) await new Promise((r) => setImmediate(r));
+      return p;
+    };
+    await run(retryRpc.runMap({} as never));
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]).not.toBe(attempts[0]);
+    expect(() => (executorRpcOverStubs as (n: NamespaceLike<KernelStubLike>, o: { runtime: VirtualRuntime }, s?: number) => unknown)(ns, { runtime: rt }, 0)).toThrow(RangeError);
+  });
+
+  it("Finding 4: parseInitialRoutes は 0x 接頭辞・奇数桁・非 16 進・不正構造を RangeError で即座に拒否する", () => {
+    expect(parseInitialRoutes(undefined)).toBeUndefined();
+    expect(parseInitialRoutes("")).toBeUndefined();
+    const ok = parseInitialRoutes('[{"regionId":"r0","start":"00","end":"6400aF"},{"regionId":"r1","start":"6400aF","end":"ff"}]');
+    expect(ok?.map((r) => [r.regionId, Array.from(r.span.startKey), Array.from(r.span.endKey)])).toEqual([
+      ["r0", [0x00], [0x64, 0x00, 0xaf]],
+      ["r1", [0x64, 0x00, 0xaf], [0xff]],
+    ]);
+    for (const bad of [
+      "{",
+      "{}",
+      "[]",
+      "[null]",
+      '[{"regionId":"","start":"00","end":"ff"}]',
+      '[{"regionId":"r0","start":"0x00","end":"0xff"}]',
+      '[{"regionId":"r0","start":"00","end":"0x80"}]',
+      '[{"regionId":"r0","start":"0","end":"ff"}]',
+      '[{"regionId":"r0","start":"00","end":"fff"}]',
+      '[{"regionId":"r0","start":"zz","end":"ff"}]',
+      '[{"regionId":"r0","start":" 00 ","end":"ff"}]',
+      '[{"regionId":"r0","start":"","end":"ff"}]',
+      '[{"regionId":"r0","start":0,"end":"ff"}]',
+    ]) {
+      expect(() => parseInitialRoutes(bad), bad).toThrow(RangeError);
+    }
+  });
 });
 
 class CaptureLog extends Log {
@@ -1203,6 +1331,7 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
           modules: true,
           script: server,
           compatibilityDate: "2026-07-01",
+          bindings: { DINF_AUTH_TOKEN: "workerd-test-token" },
           durableObjects: {
             DINF_REGION: { className: "DinfRegion", useSQLite: true },
             DINF_TX: { className: "DinfTx", useSQLite: true },
@@ -1222,16 +1351,18 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
     });
     try {
       const dinf = await mf.getWorker("dinf");
+      const auth = { authorization: "Bearer workerd-test-token" };
       const post = async (body: unknown) => {
         const r = await dinf.fetch("http://dinf/v2/pipeline", {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: { "content-type": "application/json", ...auth },
           body: JSON.stringify(body),
         });
         return { status: r.status, body: (await r.json()) as { baton: string | null; results: { response: { result: { rows: unknown[] } } }[] } };
       };
       const ex = (sql: string) => ({ type: "execute", stmt: { sql, want_rows: true } });
-      expect((await dinf.fetch("http://dinf/v3")).status).toBe(200);
+      expect((await dinf.fetch("http://dinf/v3")).status).toBe(401);
+      expect((await dinf.fetch("http://dinf/v3", { headers: auth })).status).toBe(200);
       expect((await post({ baton: null, requests: [ex("CREATE TABLE h (id INTEGER PRIMARY KEY, v TEXT)"), ex("INSERT INTO h VALUES (1, 'a')"), { type: "close" }] })).status).toBe(200);
       const open = await post({ baton: null, requests: [ex("BEGIN"), ex("INSERT INTO h VALUES (2, 'b')")] });
       expect(open.body.baton).toMatch(/^s[0-9a-f]{32}\./);
@@ -1402,6 +1533,7 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
       modules: true,
       script: server,
       compatibilityDate: "2026-07-01",
+      bindings: { DINF_AUTH_TOKEN: "workerd-cancel-token" },
       durableObjects: {
         DINF_REGION: { className: "DinfRegion", useSQLite: true },
         DINF_TX: { className: "DinfTx", useSQLite: true },
@@ -1417,7 +1549,10 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
       const post = (requests: unknown[], signal?: AbortSignal) =>
         fetch(new URL("/v2/pipeline", base), {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer workerd-cancel-token",
+          },
           body: JSON.stringify({ baton: null, requests: [...requests, { type: "close" }] }),
           ...(signal ? { signal } : {}),
         });

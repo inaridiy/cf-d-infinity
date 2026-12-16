@@ -99,7 +99,7 @@ Everything lives in `wrangler.jsonc`.
 | `DINF_REGION`, `DINF_TX`, `DINF_META`, `DINF_SESSION`, `DINF_QUERY`, `DINF_MPP_EXECUTOR` | Durable Object bindings | Required. Classes `DinfRegion`, `DinfTx`, `DinfMeta`, `DinfSession`, `DinfQuery`, `DinfMppExecutor`, all SQLite-backed |
 | `DINF_R2` | R2 bucket binding | Required. Region WAL and snapshots, and the data of distributed queries |
 | `DINF_DB` | Service Binding to `DinfDatabase` | What your code passes to `connect()`. The name is yours to choose (`init --binding`) |
-| `DINF_AUTH_TOKEN` | secret | Bearer token for the Hrana endpoint. **Without it the endpoint accepts every request.** The Service Binding needs no token |
+| `DINF_AUTH_TOKEN` | secret | Bearer token required by `handleDinfRequest` for the Hrana HTTP endpoint (fail-closed: missing or empty token returns `401`). The Service Binding needs no token |
 | `DINF_INITIAL_ROUTES` | var, optional | Pre-split key ranges, read once when the metadata object first starts (default: one Region) |
 | `DINF_CATALOG_LEASE_MS` | var, optional | How long a Worker reuses its catalog snapshot (default 2000) |
 

@@ -534,7 +534,10 @@ export async function handleHrana(request: Request, opts: HranaHandlerOptions): 
   if (opts.authToken !== undefined) {
     const auth = request.headers.get("authorization") ?? "";
     const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-    if (!sameSecret(token, opts.authToken)) return json(401, { message: "missing or wrong auth token", code: "UNAUTHORIZED" });
+    // 空文字や空白のみのトークンは設定ミスとして常に拒否する (Bearer なしと一致させない)。
+    if (!/\S/.test(opts.authToken) || !auth.startsWith("Bearer ") || !sameSecret(token, opts.authToken)) {
+      return json(401, { message: "missing or wrong auth token", code: "UNAUTHORIZED" });
+    }
   }
   const version = Number(m[1]) as HranaVersion;
   if (!m[2]) return request.method === "GET" ? new Response("", { status: 200 }) : json(405, { message: "use GET" });

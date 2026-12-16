@@ -50,13 +50,27 @@ export function isolateFor(env: DinfEnv, runtime: Runtime = systemRuntime): Dinf
   return iso;
 }
 
-/** Hrana over HTTP (`/v2`, `/v3`, `/v2/pipeline`, `/v3/pipeline`)。それ以外の道は 404。 */
-export async function handleDinfRequest(request: Request, env: DinfEnv): Promise<Response> {
+/** handleDinfRequest の設定。既定は Fail-Closed (空でない DINF_AUTH_TOKEN が必須)。 */
+export interface DinfHttpOptions {
+  /**
+   * DINF_AUTH_TOKEN が未設定 (undefined) のときだけ無認証の HTTP Hrana 要求を許す。
+   * 誤設定を防ぐため、空文字 ("") や空白のみの DINF_AUTH_TOKEN が与えられた場合は true でも拒否する。
+   */
+  readonly allowUnauthenticated?: boolean;
+}
+
+/**
+ * Hrana over HTTP (`/v2`, `/v3`, `/v2/pipeline`, `/v3/pipeline`)。それ以外の道は 404。
+ * 既定で Fail-Closed とし、空でない `DINF_AUTH_TOKEN` がない場合は Hrana 経路を 401 で拒否する。
+ */
+export async function handleDinfRequest(request: Request, env: DinfEnv, opts: DinfHttpOptions = {}): Promise<Response> {
   const iso = isolateFor(env);
+  const rawToken = env.DINF_AUTH_TOKEN;
+  const openAllowed = opts.allowUnauthenticated === true && rawToken === undefined;
   const res = await handleHrana(request, {
     local: iso.local,
     route: sessionRoute(env.DINF_SESSION as unknown as NamespaceLike<SessionStubLike> | undefined, iso.runtime),
-    ...(env.DINF_AUTH_TOKEN ? { authToken: env.DINF_AUTH_TOKEN } : {}),
+    ...(openAllowed ? {} : { authToken: typeof rawToken === "string" ? rawToken : "" }),
   });
   return res ?? new Response("not found", { status: 404 });
 }

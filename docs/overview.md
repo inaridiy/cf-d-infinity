@@ -31,7 +31,7 @@ exception is a documented resource limit.
 | Metadata | `DinfMeta` (`DINF_META`) | one | catalog and schema epochs, routes, splits, online DDL jobs |
 | Hrana session | `DinfSession` (`DINF_SESSION`) | one per open Hrana stream | a SQL connection that stays open across HTTP requests |
 | Distributed query | `DinfQuery` (`DINF_QUERY`) | one per analytical query | task attempts, the winning attempt of each task, the result |
-| MPP executor | `DinfMppExecutor` (`DINF_MPP_EXECUTOR`) | one per task attempt | nothing durable; runs one task over an R2 snapshot |
+| MPP executor | `DinfMppExecutor` (`DINF_MPP_EXECUTOR`) | 64 fixed stripes (`mpp-stripe-0..63`), round-robin across attempts | nothing durable; runs one task over an R2 snapshot and reuses warm route/catalog cache |
 | Object store | R2 bucket (`DINF_R2`) | one | Region WAL segments, `.sst` snapshots, exchange data |
 | SQL layer | `DinfDatabase` (Service Binding entrypoint) and `handleDinfRequest` | each Worker isolate | parser, binder, optimizer, executor, catalog cache |
 

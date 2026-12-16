@@ -2,10 +2,12 @@
   "name": "cf-d-infinity",
   "main": "src/worker.ts",
   "compatibility_date": "2026-07-01",
+  // 既定で公開 URL (*.workers.dev) を閉じる。外部から Hrana over HTTP を受ける場合のみ有効にし、
+  // `npx wrangler secret put DINF_AUTH_TOKEN` で空でないトークンを設定する (未設定・空文字の HTTP 要求は 401 で拒否する)。
+  "workers_dev": false,
   // 束縛の名前は src/cloudflare/worker-rpc.ts の DinfEnv と src/cloudflare/query-do.ts の DinfMppEnv が読む。
   // DINF_INITIAL_ROUTES (JSON) は最初の Region の経路で、省けば全キー空間を 1 つの Region "r0" が持つ (MetaDO の初回の構築でだけ読む)。
-  // DINF_CATALOG_LEASE_MS は Worker がカタログを借りる期間 (既定 2000)。DINF_AUTH_TOKEN を secret で与えれば、Hrana の HTTP の入口で
-  // Bearer トークンを求める (`npx wrangler secret put DINF_AUTH_TOKEN`)。
+  // DINF_CATALOG_LEASE_MS は Worker がカタログを借りる期間 (既定 2000)。
   "durable_objects": {
     "bindings": [
       { "name": "DINF_REGION", "class_name": "DinfRegion" },

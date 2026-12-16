@@ -162,9 +162,9 @@ describe("cf-d-infinity のコマンド (bin/cli.js)", () => {
     const missing = await run(registry, ["sql", "SELECT * FROM nope"]);
     expect(missing.code).toBe(1);
     expect(missing.stderr).toMatch(/no such table: nope/);
-    const open = await run(registry, ["sql", "BEGIN; INSERT INTO e VALUES (2, 'x')"]);
-    expect(open.code).toBe(1);
-    expect(open.stderr).toMatch(/transaction cannot stay open/);
+    // 未確定の取引を残したまま終わると、--help の仕様どおり最後の文の結果を表示し、取引はロールバックする。
+    const open = await run(registry, ["sql", "BEGIN; INSERT INTO e VALUES (2, 'x'); SELECT count(*) AS n FROM e"]);
+    expect(open).toMatchObject({ code: 0, stdout: "n\n-\n1\n(1 row)\n" });
     expect((await run(registry, ["sql", "SELECT count(*) AS n FROM e"])).stdout).toBe("n\n-\n0\n(1 row)\n");
     const none = await run(registry, ["sql", "--file", join(empty, "missing.sql")]);
     expect(none.code).toBe(1);

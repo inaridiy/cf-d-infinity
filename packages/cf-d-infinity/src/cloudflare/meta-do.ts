@@ -36,12 +36,51 @@ import {
 
 const META_METHOD_SET: ReadonlySet<string> = new Set(META_METHODS);
 
-/** DINF_INITIAL_ROUTES (JSON) を読む。[{ regionId, start, end }] で、start と end は 16 進のキー。経路の epoch は 1。 */
+const EVEN_HEX_RE = /^([0-9a-fA-F]{2})+$/;
+
+function parseRouteHex(value: unknown, field: "start" | "end", index: number): Uint8Array {
+  if (typeof value !== "string" || !EVEN_HEX_RE.test(value)) {
+    throw new RangeError(`DINF_INITIAL_ROUTES[${index}].${field} must be a non-empty even-length hex string`);
+  }
+  const out = new Uint8Array(value.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(value.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+/**
+ * DINF_INITIAL_ROUTES (JSON) を読む。`[{ regionId, start, end }]` で、`start` と `end` は偶数桁の純粋な 16 進文字列。
+ * 経路の epoch は 1。壊れた JSON や不正な 16 進表記 (0x 接頭辞・奇数桁・非 16 進文字など) は黙って 0 化せず RangeError で断る。
+ */
 export function parseInitialRoutes(json: string | undefined): RegionDescriptor[] | undefined {
-  if (!json) return undefined;
-  const raw = JSON.parse(json) as { regionId: string; start: string; end: string }[];
-  const hex = (s: string) => Uint8Array.from(s.match(/../g) ?? [], (h) => parseInt(h, 16));
-  return raw.map((r) => ({ regionId: r.regionId, routeEpoch: 1, span: { startKey: hex(r.start), endKey: hex(r.end) } }));
+  if (json === undefined || json === "") return undefined;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(json);
+  } catch (e) {
+    throw new RangeError(`DINF_INITIAL_ROUTES is not valid JSON: ${(e as Error).message}`);
+  }
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new RangeError("DINF_INITIAL_ROUTES must be a non-empty JSON array");
+  }
+  return raw.map((entry, idx) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new RangeError(`DINF_INITIAL_ROUTES[${idx}] must be an object`);
+    }
+    const r = entry as Record<string, unknown>;
+    if (typeof r.regionId !== "string" || r.regionId.length === 0) {
+      throw new RangeError(`DINF_INITIAL_ROUTES[${idx}].regionId must be a non-empty string`);
+    }
+    return {
+      regionId: r.regionId,
+      routeEpoch: 1,
+      span: {
+        startKey: parseRouteHex(r.start, "start", idx),
+        endKey: parseRouteHex(r.end, "end", idx),
+      },
+    };
+  });
 }
 
 export interface MetaHostDeps {

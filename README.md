@@ -128,8 +128,10 @@ export default {
   `cf-d-infinity/client`. That client is a 12 KB module with no SQL engine in it.
 - **`connectMpp(env).run(sql)`** returns `{ columns, rows, queryId, snapshotTs }`. Its cells are tagged values
   (`{ tag: "int", value: 42n }`).
-- **Authentication.** `handleDinfRequest` checks a bearer token only when `DINF_AUTH_TOKEN` is set. Set it as a secret
-  (`npx wrangler secret put DINF_AUTH_TOKEN`) before exposing the Worker; without it, the HTTP endpoint is open.
+- **Authentication.** `handleDinfRequest` is fail-closed: it rejects Hrana HTTP requests with `401` unless a
+  non-empty `DINF_AUTH_TOKEN` secret is set (`npx wrangler secret put DINF_AUTH_TOKEN`). Pass
+  `{ allowUnauthenticated: true }` only when explicitly exposing a private/local endpoint without a token.
+  `wrangler.jsonc` sets `"workers_dev": false` by default.
 
 ## Command line
 

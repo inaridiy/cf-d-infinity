@@ -2,8 +2,10 @@
 //
 // - Workers の 1 つの要求が同時に開ける外への接続は 6 本まで。並列のタスクを 1 つの Worker で回すと、R2 と Region への
 //   読取が 6 本の枠を取り合う。タスクごとに別の DO で実行すれば、それぞれが自分の枠を持つ。
-// - タスクは要求ごとに新しい名前の DO へ送る (executorRpcOverStubs)。同じタスクをやり直すとき、止まった前の試行と同じ DO に
-//   並ばない。MppExecutor は状態を持たないので、DO の SQLite も使わない。いつ消えても、協調側が別の試行を始めればよい。
+// - タスクは有界の固定ストライププール (既定 64 本: mpp-stripe-0..63) へ順に振り分ける (executorRpcOverStubs)。
+//   同じタスクをやり直すときや並列タスクでは別のストライプを選ぶので、止まった前の試行と同じ DO に並ばず、各タスクが
+//   独立した 6 接続枠を持ちつつ、温まった DO と WorkerCache (経路・カタログ) を再利用できる。
+//   MppExecutor は永続状態を持たないので、DO の SQLite も使わない。いつ消えても、協調側が別の試行を始めればよい。
 // - 誤りは封筒 (kernelEnvelope) に包んで返す。
 
 import { DurableObject } from "cloudflare:workers";
@@ -62,15 +64,31 @@ export class MppExecutorHost {
   }
 }
 
+/** MppExecutorDO のストライプ数。並列タスクの独立した接続枠・再試行時の別 DO 逃避・ウォーム再利用を両立する。 */
+export const DEFAULT_MPP_EXECUTOR_STRIPES = 64;
+
 /**
- * MppExecutorDO への RPC。要求ごとに新しい名前の DO へ送るので、並列のタスクはそれぞれ自分の外向きの接続の枠を持つ。
- * runMap と runReduce は何度実行してもよい (試行ごとに名前を作り、勝者の枠は QueryDO が 1 つに決める) ので、輸送の失敗は送り直す。
+ * MppExecutorDO への RPC。有界の固定ストライププール (`mpp-stripe-0..N-1`) へラウンドロビンで振り分ける。
+ * 並列タスクと再送のたびに別のストライプを選ぶため、止まった試行と同じ DO に並ばず、独立した外向き接続枠を保ちながら
+ * 温まった DO と WorkerCache を再利用できる。runMap と runReduce は何度実行してもよいので、輸送の失敗は送り直す。
  */
-export function executorRpcOverStubs(ns: NamespaceLike<KernelStubLike>, opts: TransportOptions): ExecutorRpc {
-  const send = async (method: (typeof MPP_EXECUTOR_METHODS)[number], arg: unknown) => {
-    const name = `mpp-${opts.runtime.uuid()}`;
-    return unwrapKernel(await withRetry(opts, () => ns.get(ns.idFromName(name) as never).call(method, [arg])));
+export function executorRpcOverStubs(
+  ns: NamespaceLike<KernelStubLike>,
+  opts: TransportOptions,
+  stripes = DEFAULT_MPP_EXECUTOR_STRIPES,
+): ExecutorRpc {
+  if (!Number.isSafeInteger(stripes) || stripes < 1) {
+    throw new RangeError(`MPP executor stripes must be a positive safe integer: ${stripes}`);
+  }
+  // isolate ごとの開始位置を散らし、複数 Worker が一斉に 0 番へ寄るのを避ける。
+  let cursor = Math.floor(opts.runtime.random() * stripes);
+  const nextName = () => {
+    const idx = cursor % stripes;
+    cursor = (idx + 1) % stripes;
+    return `mpp-stripe-${idx}`;
   };
+  const send = async (method: (typeof MPP_EXECUTOR_METHODS)[number], arg: unknown) =>
+    unwrapKernel(await withRetry(opts, () => ns.get(ns.idFromName(nextName()) as never).call(method, [arg])));
   return {
     runMap: (task) => send("runMap", task) as Promise<boolean>,
     runReduce: (queryId) => send("runReduce", queryId) as ReturnType<ExecutorRpc["runReduce"]>,

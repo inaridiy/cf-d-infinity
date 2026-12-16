@@ -103,10 +103,19 @@ const dec = (e) => e === null ? null
   : { tag: "blob", value: Uint8Array.from(e.slice(1).match(/../g) ?? [], (h) => parseInt(h, 16)) };
 async function one(env, req) {
   if (req.op === "execute") {
-    const out = await env.DINF_DB.execute({ sql: req.sql, args: req.args.map(dec) });
-    if (!out.ok) return out;
-    const r = out.value;
-    return { ok: true, value: { columns: r.columns, rows: r.rows.map((row) => row.map(enc)), changes: r.changes, lastInsertRowid: r.lastInsertRowid === null ? null : "i" + r.lastInsertRowid } };
+    const session = await env.DINF_DB.openSession();
+    try {
+      const out = await session.execute({ sql: req.sql, args: req.args.map(dec) });
+      if (!out.ok) return out;
+      const r = out.value;
+      return { ok: true, value: { columns: r.columns, rows: r.rows.map((row) => row.map(enc)), changes: r.changes, lastInsertRowid: r.lastInsertRowid === null ? null : "i" + r.lastInsertRowid } };
+    } finally {
+      try {
+        await session.close();
+      } finally {
+        if (typeof session[Symbol.dispose] === "function") session[Symbol.dispose]();
+      }
+    }
   }
   if (req.op === "tables") return env.DINF_DB.tables();
   return { ok: false, error: { message: "unknown operation " + req.op, code: "SQLITE_MISUSE" } };
