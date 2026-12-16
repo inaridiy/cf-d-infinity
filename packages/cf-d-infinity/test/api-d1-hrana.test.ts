@@ -146,8 +146,7 @@ describe("D1 互換 API", () => {
     expect(ins.success).toBe(true);
     expect(ins.results).toEqual([]);
     expect(ins.meta).toMatchObject({ changes: 2, changed_db: true, rows_written: 2, size_after: 0 });
-    // 実行層が last_insert_rowid を返すまでは 0、返せば最後に入れた行の rowid (2)。
-    expect([0, 2]).toContain(ins.meta.last_row_id);
+    expect(ins.meta.last_row_id).toBe(2);
     expect(typeof ins.meta.duration).toBe("number");
 
     const all = await go(c, () => db.prepare("SELECT id, name, score FROM users ORDER BY id").all());
@@ -471,8 +470,7 @@ describe("Hrana over HTTP (v2・v3)", () => {
     expect(body.baton).toBeNull();
     const [, ins, , sel, noRows, , dup, syntax, close] = body.results;
     expect(ins.response.result).toMatchObject({ affected_row_count: 1, rows: [] });
-    // 実行層が last_insert_rowid を返すまでは null、返せば入れた行の rowid ("1")。
-    expect([null, "1"]).toContain(ins.response.result.last_insert_rowid);
+    expect(ins.response.result.last_insert_rowid).toBe("1");
     expect(sel.response.result.cols).toEqual(["id", "i", "r", "t", "b"].map((name) => ({ name, decltype: null })));
     expect(sel.response.result.rows).toEqual([
       [
@@ -627,6 +625,72 @@ describe("Hrana over HTTP (v2・v3)", () => {
 
       const err = await go(c, () => client.execute("INSERT INTO l (id) VALUES (1)")).catch((e: unknown) => e);
       expect((err as { code?: string }).code).toMatch(/^SQLITE_CONSTRAINT/);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("Drizzle の表再構築マイグレーション (PRAGMA foreign_keys + 取引内 CREATE/INSERT SELECT/DROP/RENAME + UNIQUE) が D1 と @libsql/client の両方で通る", async () => {
+    const c = cluster(4);
+    const { db } = d1(c);
+    await go(c, () =>
+      db.exec(`
+        CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL, balance INTEGER NOT NULL);
+        INSERT INTO accounts VALUES (1, 'a@example.com', 100), (2, 'b@example.com', 200);
+      `),
+    );
+
+    // 1. D1 API (exec / batch 経由の Drizzle テーブル再構築)
+    await go(c, () =>
+      db.exec(`
+        PRAGMA foreign_keys=OFF;
+        BEGIN;
+        CREATE TABLE __new_accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL, balance INTEGER NOT NULL, tier TEXT NOT NULL DEFAULT 'std');
+        INSERT INTO __new_accounts (id, email, balance) SELECT id, email, balance FROM accounts;
+        DROP TABLE accounts;
+        ALTER TABLE __new_accounts RENAME TO accounts;
+        CREATE UNIQUE INDEX accounts_email_idx ON accounts (email);
+        COMMIT;
+        PRAGMA foreign_keys=ON;
+      `),
+    );
+    const afterD1 = await go(c, () => db.prepare("SELECT id, email, balance, tier FROM accounts ORDER BY id").all());
+    expect(afterD1.results).toEqual([
+      { id: 1, email: "a@example.com", balance: 100, tier: "std" },
+      { id: 2, email: "b@example.com", balance: 200, tier: "std" },
+    ]);
+    await expect(go(c, () => db.prepare("INSERT INTO accounts (id, email, balance) VALUES (3, 'a@example.com', 50)").run())).rejects.toThrow(/UNIQUE/i);
+
+    // 2. @libsql/client (Hrana HTTP) 経由の対話取引内テーブル再構築と ROLLBACK の巻き戻し
+    const { fetch } = hrana(c, "mig");
+    const client = createClient({ url: "http://dinf.test", authToken: "mig", fetch });
+    try {
+      const txAbort = await go(c, () => client.transaction("write"));
+      await go(c, () => txAbort.execute("CREATE TABLE __abort_accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL)"));
+      await go(c, () => txAbort.execute("INSERT INTO __abort_accounts SELECT id, email FROM accounts"));
+      await go(c, () => txAbort.execute("DROP TABLE accounts"));
+      await go(c, () => txAbort.execute("ALTER TABLE __abort_accounts RENAME TO accounts"));
+      await go(c, () => txAbort.rollback());
+      // ROLLBACK 後は元の accounts と 4 列構成・UNIQUE 索引が無傷。
+      const intact = await go(c, () => client.execute("PRAGMA table_info(accounts)"));
+      expect(intact.rows.map((r) => r.name)).toEqual(["id", "email", "balance", "tier"]);
+
+      await go(c, () => client.execute("PRAGMA foreign_keys=OFF"));
+      const txCommit = await go(c, () => client.transaction("write"));
+      await go(c, () => txCommit.execute("CREATE TABLE __v3_accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, cents INTEGER NOT NULL)"));
+      await go(c, () => txCommit.execute("INSERT INTO __v3_accounts (id, email, cents) SELECT id, email, balance * 100 FROM accounts"));
+      await go(c, () => txCommit.execute("DROP TABLE accounts"));
+      await go(c, () => txCommit.execute("ALTER TABLE __v3_accounts RENAME TO accounts"));
+      await go(c, () => txCommit.commit());
+      await go(c, () => client.execute("PRAGMA foreign_keys=ON"));
+
+      const final = await go(c, () => client.execute("SELECT id, email, cents FROM accounts ORDER BY id"));
+      expect(final.rows.map((r) => [r.id, r.email, r.cents])).toEqual([
+        [1, "a@example.com", 10000],
+        [2, "b@example.com", 20000],
+      ]);
+      const ins = await go(c, () => client.execute({ sql: "INSERT INTO accounts (email, cents) VALUES (?, ?)", args: ["c@example.com", 30000] }));
+      expect(ins.lastInsertRowid).toBeGreaterThanOrEqual(3n);
     } finally {
       client.close();
     }

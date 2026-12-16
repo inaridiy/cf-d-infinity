@@ -347,10 +347,10 @@ export interface DinfEnv {
 }
 
 /**
- * 本番の Worker がカタログを借りる期間 (ms)。WorkerCache の既定 (DEFAULT_CATALOG_LEASE_MS) とは別に決める。短いほどオンライン
- * DDL の 1 段が古い版の借用の切れを待つ時間が縮み、長いほど MetaDO への問い合わせが減る。Worker ごとに 3 秒に 1 回になる。
+ * 本番の Worker がカタログを借りる期間 (ms)。WorkerCache の既定 (DEFAULT_CATALOG_LEASE_MS = 2_000) に揃える。短いほど
+ * オンライン DDL の 1 段が古い版の借用の切れを待つ時間が縮み、長いほど MetaDO への問い合わせが減る。
  */
-export const PRODUCTION_CATALOG_LEASE_MS = 3_000;
+export const PRODUCTION_CATALOG_LEASE_MS = 2_000;
 
 /** 環境から借用の期間を読む。壊れた値は黙って既定に戻さずに断る (設定の誤りを早く見せる)。 */
 export function catalogLeaseMsOf(env: Pick<DinfEnv, "DINF_CATALOG_LEASE_MS">): number {
