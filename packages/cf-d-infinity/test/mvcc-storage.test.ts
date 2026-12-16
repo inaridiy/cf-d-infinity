@@ -1,8 +1,10 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { SnapshotTooOldError } from "../src/errors";
 import { compareHlc, encodeHlc, hlcMax } from "../src/hlc";
-import { MvccStore, decodeBatch } from "../src/storage/mvcc-store";
+import { decodeSstSnapshot, decodeWalObject, encodeSstSnapshot, encodeWalObject } from "../src/r2/wal-sst";
+import { MvccStore, decodeBatch, type WalEntry } from "../src/storage/mvcc-store";
 import { SqliteBackend } from "./sim/sqlite-backend";
+import { SeededRng } from "./sim/virtual-runtime";
 
 const t = (n: number) => encodeHlc(1_700_000_000_000, n);
 const k = (n: number) => Uint8Array.of(n);
@@ -144,4 +146,164 @@ it("DO SQLite の束縛数・SQL 文長・TEXT/BLOB 長の境界はバイト単�
   expect(() => db.exec("SELECT ?", new Uint8Array(2_200_001))).toThrow(/too big/);
   expect(() => db.exec("SELECT ?", "あ".repeat(733_334))).toThrow(/too big/);
   db.close();
+});
+
+it("meta_state はメモリの写しから読み、トランザクションの撤回で古い値を残さない", () => {
+  const db = new SqliteBackend();
+  const s = new MvccStore(db, { genMaxBatches: 2 });
+  s.applyCommitBatch(t(1), [put(1)]);
+  const exec = vi.spyOn(db, "exec");
+  expect(s.get(k(1), t(1))).toEqual(k(1));
+  expect(s.seq + s.flushedSeq).toBe(1);
+  expect(exec.mock.calls.filter(([sql]) => sql.includes("meta_state"))).toEqual([]);
+  exec.mockRestore();
+  // 世代の切替まで進めてから全体を撤回する。seq・active_gen・gen_start の写しも戻らなければならない。
+  expect(() =>
+    s.transact(() => {
+      s.installInTransaction(t(2), [put(2)]);
+      expect(s.seq).toBe(2);
+      throw Error("rolled back");
+    }),
+  ).toThrow("rolled back");
+  expect(s.seq).toBe(1);
+  // 内側だけの撤回でも、外側は内側の前の値から続けられる。
+  s.transact(() => {
+    s.installInTransaction(t(2), [put(1, 2)]);
+    expect(() => s.applyCommitBatch(t(1), [put(1)])).toThrow(/non-monotone/);
+    expect(s.seq).toBe(2);
+    s.installInTransaction(t(3), [put(1, 3)]);
+  });
+  expect(s.readUnflushedWal(0, 10).map((e) => e.seq)).toEqual([1, 2, 3]);
+  expect([1, 2, 3].map((n) => s.get(k(1), t(n))?.[0])).toEqual([1, 2, 3]);
+  db.close();
+});
+
+// 乱択の親を任意の時点で .sst に書き出し、残りを WAL で再生した L と R が、親と同じ読取・検証結果を返すか調べる。
+it.each(Array.from({ length: 20 }, (_, i) => i + 1))("水和と追従の後の子は、墓標と旧版を含めて親と一致する seed %i", (seed) => {
+  const rng = new SeededRng(seed);
+  const open = () => new SqliteBackend();
+  const p = new MvccStore(open(), { genMaxBatches: 3 });
+  const cut = rng.int(2, 9);
+  const whole = { startKey: k(0), endKey: k(10) };
+  const spans = [
+    { startKey: k(0), endKey: k(cut) },
+    { startKey: k(cut), endKey: k(10) },
+  ];
+  // 親にだけ非単調に見える別キーの遅着を混ぜる。同じキーの中では単調に保つ。
+  const lastTs = new Map<number, number>();
+  let clock = 10;
+  const step = () => {
+    clock += 2;
+    const ts = clock - (rng.bool(0.3) ? 3 : 0);
+    const ops = Array.from({ length: rng.int(1, 4) }, () => rng.int(0, 10))
+      .filter((n, i, all) => all.indexOf(n) === i && (lastTs.get(n) ?? 0) < ts)
+      .map((n) => {
+        lastTs.set(n, ts);
+        return rng.bool(0.35) ? ({ kind: "delete", key: k(n) } as const) : put(n, ts & 255);
+      });
+    p.transact(() => p.installInTransaction(t(ts), ops, "tx" + p.seq));
+    const entry = p.readUnflushedWal(p.seq - 1, 1)[0]!;
+    if (rng.bool(0.5)) p.markWalFlushed(rng.int(p.flushedSeq, p.seq + 1));
+    if (rng.bool(0.4)) p.gcOldestGeneration(t(clock - 8), null);
+    if (rng.bool(0.2)) p.gcObsoleteTombstones(rng.int(0, p.seq + 1), p.lowWater);
+    return entry;
+  };
+  for (let i = rng.int(1, 14); i > 0; i--) step();
+  const region = { regionId: "p", span: whole, clockFloor: t(clock), schemaEpoch: 3, outcomes: [{ txId: "a", commitTs: t(1) }] };
+  const snapshot = { ...p.exportSnapshot(), ...region };
+  const decoded = decodeSstSnapshot(encodeSstSnapshot(snapshot));
+  expect(decoded).toEqual(snapshot);
+  const floor = p.lowWater;
+  // 親の世代 GC が手元の WAL を落とした後でも、R2 に流れた分から再生できる。
+  const tail: WalEntry[] = Array.from({ length: rng.int(0, 10) }, step);
+  const children = spans.map((span) => {
+    const db = open();
+    const opts = { genMaxBatches: 3 };
+    let s = new MvccStore(db, opts);
+    expect(s.installHydratedSnapshot(decoded, span)).toBe(true);
+    expect(s.installHydratedSnapshot(decoded, span)).toBe(false);
+    expect([s.seq, s.flushedSeq]).toEqual([snapshot.seq, snapshot.seq]);
+    for (const e of tail) {
+      const object = decodeWalObject(encodeWalObject(e));
+      expect(object).toEqual({ ...e });
+      const apply = () => s.applyReplayWalEntry(object.seq, object.commitTs, decodeBatch(object.batch), span, object.txId);
+      expect(apply()).toBe(true);
+      s = new MvccStore(db.crashRestart(), opts);
+      expect(apply()).toBe(false);
+    }
+    expect(s.seq).toBe(p.seq);
+    if (tail.length) expect(() => s.applyReplayWalEntry(p.seq + 2, t(clock), [], span)).toThrow(/WAL gap/);
+    return s;
+  });
+  // 子が引き継ぐ下限は .sst の時点のもの。親がその後に進めた下限以上の全時刻で比べる。
+  expect(children.map((s) => s.lowWater)).toEqual([floor, floor]);
+  for (let ts = clock + 1; ts >= 0 && compareHlc(t(ts), p.lowWater) >= 0; ts--) {
+    for (const [i, span] of spans.entries()) {
+      const s = children[i]!;
+      for (const reverse of [false, true]) {
+        const rows = (store: MvccStore) => {
+          const cur = store.openCursor(span, t(ts), reverse);
+          const out = [];
+          for (let row; (row = cur.next()); ) out.push([row.key[0], row.value[0]]);
+          return out;
+        };
+        expect(rows(s)).toEqual(rows(p));
+      }
+      for (let n = span.startKey[0]!; n < span.endKey[0]!; n++) {
+        expect(s.get(k(n), t(ts))).toEqual(p.get(k(n), t(ts)));
+        const point = { startKey: k(n), endKey: Uint8Array.of(n, 0) };
+        expect(s.changedSince(point, t(ts))).toBe(p.changedSince(point, t(ts)));
+      }
+    }
+  }
+});
+
+it("回収できる墓標は lowWater 以前かつ .sst に反映済みのものだけで、再挿入後も消えた版を読ませない", () => {
+  const db = new SqliteBackend();
+  const s = new MvccStore(db, { genMaxBatches: 2 });
+  s.applyCommitBatch(t(1), [put(1), put(2)]);
+  s.applyCommitBatch(t(2), [put(1, 2)]);
+  s.applyCommitBatch(t(3), [{ kind: "delete", key: k(1) }]);
+  s.applyCommitBatch(t(4), [{ kind: "delete", key: k(2) }]);
+  s.applyCommitBatch(t(5), [put(3)]);
+  s.markWalFlushed(5);
+  expect(s.gcObsoleteTombstones(5, hlcMax)).toBe(0); // lowWater はまだ 0
+  while (s.gcOldestGeneration(t(5), null));
+  expect(s.lowWater).toEqual(t(4));
+  expect(s.gcObsoleteTombstones(2, hlcMax)).toBe(0); // seq 3 以降の WAL は落ちており、区別できない
+  expect(s.gcObsoleteTombstones(4, t(3))).toBe(1); // 呼び出し側の下限 (t3) までに限る
+  expect(s.gcObsoleteTombstones(4, hlcMax)).toBe(1);
+  expect(s.exportSnapshot().latest.map((r) => r.key)).toEqual([k(3)]);
+  db.close();
+
+  // 時刻は下限以前でも、.sst の後に遅着した墓標 (seq 6) は残す。
+  const db3 = new SqliteBackend();
+  const late = new MvccStore(db3, { genMaxBatches: 2 });
+  for (const n of [1, 3, 5, 7]) late.applyCommitBatch(t(n), [put(1, n)]);
+  late.applyCommitBatch(t(4), [{ kind: "delete", key: k(2) }]);
+  late.markWalFlushed(5);
+  while (late.gcOldestGeneration(hlcMax, null));
+  late.applyCommitBatch(t(6), [{ kind: "delete", key: k(3) }]);
+  expect(late.lowWater).toEqual(t(7));
+  expect(late.gcObsoleteTombstones(5, hlcMax)).toBe(1);
+  expect(late.exportSnapshot().latest.map((r) => r.key)).toEqual([k(1), k(3)]);
+  expect(late.gcObsoleteTombstones(6, hlcMax)).toBe(1);
+  db3.close();
+
+  // 世代を落とす前に下限だけが進んだ形 (子の水和後など) でも、墓標の前の版が生き返らない。
+  const db2 = new SqliteBackend();
+  const c = new MvccStore(db2);
+  c.installHydratedSnapshot(
+    {
+      seq: 3, lowWater: t(3),
+      latest: [{ key: k(1), commitTs: t(3), value: null }],
+      undo: [{ key: k(1), commitTs: t(1), untilTs: t(3), value: k(1) }],
+    },
+    span,
+  );
+  expect(c.gcObsoleteTombstones(3, t(3))).toBe(1);
+  c.applyCommitBatch(t(9), [put(1, 9)]);
+  expect(c.get(k(1), t(5))).toBeNull();
+  expect(c.get(k(1), t(9))).toEqual(k(9));
+  db2.close();
 });

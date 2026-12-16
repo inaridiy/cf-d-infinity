@@ -3,7 +3,7 @@ import { fromRows, toRows } from "../src/batch";
 import { encodeDataRowKey, encodeGlobalIndexKey, encodeUniqueIndexKey, nextKeyAfter, slot16Of } from "../src/codec/key";
 import { encodeRow } from "../src/codec/row";
 import { KEYSPACE_START, KEYSPACE_END, type CatalogDdlMutation, type KeySpan } from "../src/contracts/phase1";
-import { ConflictError, ConstraintError, NotOwnerError, ResourceLimitError, SqlError, StaleSchemaError } from "../src/errors";
+import { ConflictError, ConstraintError, NotOwnerError, ResourceLimitError, RetryableSplitError, SqlError, StaleSchemaError } from "../src/errors";
 import { compareHlc, encodeHlc, hlcMax, nextHlcAfter } from "../src/hlc";
 import { sqlInt, sqlText } from "../src/value";
 import { success, SimCluster, collect } from "./sim/sim-cluster";
@@ -75,17 +75,23 @@ it("共有予約同士だけ共存し、再起動を跨ぐ重複 prepare と期�
   for (const txId of ["a", "b"]) rr.finalize2pc({ txId, decision: "abort" });
   expect(() => rr.prepare2pc(req)).toThrow(ConflictError);
   c.tx.register("w", readTs, ["r0"], expiresAtMs);
-  rr.prepare2pc({ ...base, readTs, expiresAtMs, txId: "w" });
-  expect(rr.get({ ...epoch, readTs, key: x })).toEqual({
+  const { prepTs } = success(rr.prepare2pc({ ...base, readTs, expiresAtMs, txId: "w" }));
+  // 確定時刻は必ず prepTs より後になる。それ以前の時刻の読取は、決定がどちらでも結果が変わらないので待たない。
+  for (const ts of [readTs, prepTs]) {
+    expect(rr.get({ ...epoch, readTs: ts, key: x })).toEqual({ status: "ok", value: null });
+    expect(rr.scan({ ...epoch, readTs: ts, span })).toEqual({ status: "ok", value: [] });
+  }
+  const after = nextHlcAfter(prepTs);
+  expect(rr.get({ ...epoch, readTs: after, key: x })).toEqual({
     status: "blocked_by_intent",
     blockingTxIds: ["w"],
     blockingRegionId: "r0",
   });
-  expect(rr.scan({ ...epoch, readTs, span }).status).toBe("blocked_by_intent");
+  expect(rr.scan({ ...epoch, readTs: after, span }).status).toBe("blocked_by_intent");
   expect(
-    rr.execCoprocessor({ ...epoch, readTs, readSpans: [span], plan: { kind: "never", outputTypes: [] } }).status,
+    rr.execCoprocessor({ ...epoch, readTs: after, readSpans: [span], plan: { kind: "never", outputTypes: [] } }).status,
   ).toBe("blocked_by_intent");
-  const ro = await c.client.begin();
+  const ro = await c.client.begin({ minReadTs: prepTs });
   await expect(ro.getPoint(x)).rejects.toThrow(ConflictError);
   await c.rt.advanceBy(2);
   expect(await ro.getPoint(x)).toBeNull();
@@ -127,7 +133,14 @@ it("退役証明がある参加者だけを ACK 済みとみなす", async () =>
   c.tx.register("a", readTs, ["r0"], expiresAtMs);
   const commitTs = nextHlcAfter(success(r.prepare2pc({ ...base, readTs, expiresAtMs })).prepTs);
   c.tx.decideCommit("a", commitTs);
-  r.finalize2pc({ txId: "a", decision: "commit", commitTs });
+  const decision = { txId: "a", decision: "commit", commitTs } as const;
+  r.finalize2pc(decision);
+  // 切替を経ずに退役させない。凍結後も退役までは、応答を失った finalize に同じ結果を返す。
+  expect(() => r.retireDeleteAll()).toThrow(ConflictError);
+  r.beginDrain("s");
+  r.freeze("s");
+  expect(r.finalize2pc(decision)).toEqual({ decision: "commit", commitTs });
+  expect(() => r.get({ ...epoch, readTs, key: x })).toThrow(RetryableSplitError);
   r.retireDeleteAll();
   c.restartRegion("r0");
   await expect(c.tx.driveFinalize("a", c.rpc, c.metaRpc)).rejects.toMatchObject({ retiredOrUninitialized: true });
@@ -525,7 +538,7 @@ it("逆順走査は d/g/u の途中で分割しても同じ順序で、全 RPC �
       expect(await tx.getPoint(x)).toEqual(put(x, 0).value);
       const batches = await collect(tx.execCoprocessor([all], () => ({ kind: "probe", outputTypes: ["int"], reverse: true })));
       if (split) expect(batches).toHaveLength(5);
-      for (const op of ["meta reserveDdl", "meta finishDdl", "tx register", "tx decideCommit", "tx driveFinalize", "r0 issue", "r0 get", "r0 execCoprocessor"]) {
+      for (const op of ["meta reserveDdl", "meta finishDdl", "tx register", "tx decideCommit", "tx driveFinalize", "meta begin", "meta witnessCommit", "r0 get", "r0 execCoprocessor"]) {
         expect(c.trace.some((s) => s.startsWith("lost " + op)), op).toBe(true);
       }
       expect(c.rt.pendingCount()).toBe(0);

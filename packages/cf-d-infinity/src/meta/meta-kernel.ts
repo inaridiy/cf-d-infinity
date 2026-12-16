@@ -13,7 +13,9 @@ import {
   type RegionDescriptor,
   type TableSchema,
 } from "../contracts/phase1";
-import { SqlError, StaleSchemaError } from "../errors";
+import { ConflictError, NotOwnerError, RetryableSplitError, SqlError, StaleSchemaError } from "../errors";
+import { HlcClock, type Clock, type HlcBytes } from "../hlc";
+import { systemRuntime } from "../runtime";
 import type { SqliteKvBackend } from "../storage/backend";
 import { applyAffinity, asciiFold, INT64_MAX } from "../value";
 
@@ -195,17 +197,51 @@ function mutate(state: CatalogState, op: CatalogDdlMutation): boolean {
   return true;
 }
 
+export interface MetaFaults {
+  /** Q3: 同じ親・epoch への二重予約を拒まない。 */
+  duplicateSplit?: boolean;
+  /** Q7: 予約中の Split と DDL を排他しない。 */
+  ddlIgnoresSplit?: boolean;
+}
+export interface MetaOptions {
+  clock?: Clock;
+  faults?: MetaFaults;
+}
+/** Split の予約。子の経路は SPLIT_COMMIT まで公開しない。 */
+export interface SplitPlan {
+  readonly splitId: string;
+  readonly parent: RegionDescriptor;
+  readonly left: RegionDescriptor;
+  readonly right: RegionDescriptor;
+  readonly schemaEpoch: number;
+}
+export interface UnfinishedSplit {
+  readonly plan: SplitPlan;
+  readonly state: "pending" | "committed" | "aborted";
+}
+
+// 経路・カタログ・Split の決定の唯一の権威。開始時刻の下限も持つが、確定時刻は各 Region と TxDO が決める。
 export class MetaKernel {
+  private readonly hlc: HlcClock;
+  private readonly faults: MetaFaults;
+
   constructor(
     private readonly db: SqliteKvBackend,
     initialRoutes?: readonly RegionDescriptor[],
+    options: MetaOptions = {},
   ) {
+    this.faults = options.faults ?? {};
     db.transactionSync(() => {
       db.exec(
         "CREATE TABLE IF NOT EXISTS catalog(id INTEGER PRIMARY KEY, state TEXT NOT NULL, routes TEXT NOT NULL)",
       );
       db.exec("CREATE TABLE IF NOT EXISTS pending_ddl(tx_id TEXT PRIMARY KEY, candidate TEXT NOT NULL)");
       db.exec("CREATE TABLE IF NOT EXISTS retired_regions(id TEXT PRIMARY KEY)");
+      db.exec("CREATE TABLE IF NOT EXISTS pending_split(split_id TEXT PRIMARY KEY, plan TEXT NOT NULL)");
+      // 決定は消さない。遅着した予約・確定・中止の再送にも、最初と同じ決定で答える。
+      db.exec(`CREATE TABLE IF NOT EXISTS split_decisions(split_id TEXT PRIMARY KEY, state TEXT NOT NULL,
+        plan TEXT, delivered INTEGER NOT NULL)`);
+      db.exec("CREATE TABLE IF NOT EXISTS hlc_ceiling(id INTEGER PRIMARY KEY, ms INTEGER NOT NULL)");
       db.exec("CREATE TABLE IF NOT EXISTS rowids(table_id INTEGER PRIMARY KEY,last_id TEXT NOT NULL,last_request TEXT)");
       if (!db.exec("SELECT 1 FROM catalog").length) {
         const routes = initialRoutes ?? [
@@ -233,7 +269,24 @@ export class MetaKernel {
         );
       }
     });
+    this.hlc = new HlcClock(options.clock ?? systemRuntime, {
+      initialCeilingMs: (db.exec("SELECT ms FROM hlc_ceiling")[0]?.ms as number | undefined) ?? 0,
+      persistCeiling: (ms) => db.exec("INSERT OR REPLACE INTO hlc_ceiling VALUES(1,?)", ms),
+    });
   }
+
+  // 取引の開始に必要なものを 1 往復で返す。readTs は、応答済みの全ての確定時刻 (witnessCommit) と
+  // それまでに発行した全ての readTs より後になる。全 Region へ尋ねずに別セッションの確定が必ず見える。
+  // Q2 の共通 T は、読んだ Region だけが読取時に吸収すれば足りる。触れていない Region は T 以前の読取を持たない。
+  begin(minReadTs?: HlcBytes) {
+    const readTs = minReadTs ? this.hlc.witnessCommitted(minReadTs) : this.hlc.issue();
+    return { readTs, catalog: this.getCatalog(), routes: this.routes() };
+  }
+  // 確定を利用者へ応答する前に必ず呼ぶ。書込は上限を進めるときだけなので、多くは DO のメモリだけで終わる。
+  witnessCommit(commitTs: HlcBytes) {
+    this.hlc.witnessCommitted(commitTs);
+  }
+
   private state(): CatalogState {
     return deserialize(this.db.exec("SELECT state FROM catalog")[0]!.state as string);
   }
@@ -259,10 +312,16 @@ export class MetaKernel {
   pendingDdlTxId(): string | null {
     return (this.db.exec("SELECT tx_id FROM pending_ddl")[0]?.tx_id as string | undefined) ?? null;
   }
+  // 予約が成功した後は Split を始められない。登録から予約までに経路が替わっていた場合、古い参加者には
+  // 凍結か退役した親が必ず含まれ、prepare が断られて新しい経路でやり直しになる。
   reserveDdl(txId: string, epoch: number, candidate: string) {
     return this.db.transactionSync(() => {
       const current = this.state().schemaEpoch;
       if (epoch !== current) throw new StaleSchemaError(epoch, current);
+      if (!this.faults.ddlIgnoresSplit) {
+        const split = this.pendingSplits()[0];
+        if (split) throw new RetryableSplitError(split.parent.regionId);
+      }
       const blockingTxId = this.pendingDdlTxId();
       if (blockingTxId !== null && blockingTxId !== txId)
         return { ok: false, status: "blocked_by_ddl", blockingTxId } as const;
@@ -277,6 +336,120 @@ export class MetaKernel {
       if (commit) this.db.exec("UPDATE catalog SET state=?", row.candidate!);
       this.db.exec("DELETE FROM pending_ddl WHERE tx_id=?", txId);
     });
+  }
+
+  // ---- Split (Q3 の meta.pending / committed / aborted) ----
+
+  private pendingSplits(): SplitPlan[] {
+    return this.db.exec("SELECT plan FROM pending_split ORDER BY split_id").map((r) => deserialize(r.plan as string));
+  }
+  private splitDecision(splitId: string) {
+    return this.db.exec("SELECT state,plan FROM split_decisions WHERE split_id=?", splitId)[0] as
+      { state: "committed" | "aborted"; plan: string | null } | undefined;
+  }
+  private decideSplit(splitId: string, state: "committed" | "aborted", plan: SplitPlan | undefined) {
+    this.db.exec("DELETE FROM pending_split WHERE split_id=?", splitId);
+    this.db.exec(
+      "INSERT INTO split_decisions VALUES(?,?,?,?)",
+      splitId,
+      state,
+      plan ? serialize(plan) : null,
+      plan ? 0 : 1,
+    );
+  }
+
+  reserveSplit(
+    splitId: string,
+    parentRegionId: string,
+    expectedRouteEpoch: number,
+    splitKey: Uint8Array,
+    leftId: string,
+    rightId: string,
+  ): SplitPlan {
+    return this.db.transactionSync(() => {
+      const decided = this.splitDecision(splitId);
+      if (decided) throw new ConflictError("split already " + decided.state);
+      const pending = this.pendingSplits();
+      const same = pending.find((p) => p.splitId === splitId);
+      if (same) return same;
+      if (this.pendingDdlTxId() !== null && !this.faults.ddlIgnoresSplit)
+        throw new ConflictError("schema change in progress");
+      const parent = this.routes().find((r) => r.regionId === parentRegionId);
+      if (!parent || parent.routeEpoch !== expectedRouteEpoch)
+        throw new NotOwnerError(parentRegionId, expectedRouteEpoch);
+      if (pending.some((p) => p.parent.regionId === parentRegionId) && !this.faults.duplicateSplit)
+        throw new ConflictError("another split is in progress");
+      const { startKey, endKey } = parent.span;
+      if (compareBytes(startKey, splitKey) >= 0 || compareBytes(splitKey, endKey) >= 0)
+        throw new RangeError("split key outside the region");
+      const ids = [...this.routes(), ...pending.flatMap((p) => [p.left, p.right])].map((r) => r.regionId);
+      if (leftId === rightId || [leftId, rightId].some((id) => ids.includes(id) || this.isRegionRetired(id)))
+        throw new ConflictError("region id already in use");
+      const routeEpoch = parent.routeEpoch + 1;
+      const plan: SplitPlan = {
+        splitId,
+        parent,
+        left: { regionId: leftId, routeEpoch, span: { startKey, endKey: splitKey } },
+        right: { regionId: rightId, routeEpoch, span: { startKey: splitKey, endKey } },
+        schemaEpoch: this.state().schemaEpoch,
+      };
+      this.db.exec("INSERT INTO pending_split VALUES(?,?)", splitId, serialize(plan));
+      return plan;
+    });
+  }
+
+  // 唯一の切替点。経路の置換と親の退役証明を同じトランザクションで公開する。
+  // 以後は親への通知が届かなくても凍結したままで、二重所有にならない。
+  commitSplit(splitId: string, frozenSeq: number, leftClockFloor: HlcBytes, rightClockFloor: HlcBytes) {
+    this.db.transactionSync(() => {
+      const decided = this.splitDecision(splitId);
+      if (decided?.state === "committed") return;
+      if (decided) throw new ConflictError("split aborted");
+      const plan = this.pendingSplits().find((p) => p.splitId === splitId);
+      if (!plan) throw new ConflictError("split is not reserved");
+      if (!Number.isSafeInteger(frozenSeq) || frozenSeq < 0) throw RangeError("invalid frozen seq");
+      const { schemaEpoch } = this.state();
+      if (schemaEpoch !== plan.schemaEpoch && !this.faults.ddlIgnoresSplit)
+        throw new StaleSchemaError(plan.schemaEpoch, schemaEpoch);
+      const { parent, left, right } = plan;
+      const routes = this.routes();
+      if (
+        !routes.some((r) => r.regionId === parent.regionId && r.routeEpoch === parent.routeEpoch) &&
+        !this.faults.duplicateSplit
+      )
+        throw new NotOwnerError(parent.regionId, parent.routeEpoch);
+      const inParent = (r: RegionDescriptor) =>
+        compareBytes(r.span.startKey, parent.span.startKey) >= 0 && compareBytes(r.span.endKey, parent.span.endKey) <= 0;
+      const at = routes.findIndex(inParent);
+      const next = [...routes.slice(0, at), left, right, ...routes.slice(at).filter((r) => !inParent(r))];
+      this.db.exec("UPDATE catalog SET routes=?", serialize(next));
+      this.markRegionRetired(parent.regionId);
+      this.decideSplit(splitId, "committed", plan);
+    });
+    for (const floor of [leftClockFloor, rightClockFloor]) this.witnessCommit(floor);
+  }
+
+  abortSplit(splitId: string) {
+    this.db.transactionSync(() => {
+      const decided = this.splitDecision(splitId);
+      if (decided?.state === "committed") throw new ConflictError("split already committed");
+      if (decided) return;
+      // 予約の応答を待たずに諦めた場合も記録し、後から届いた予約を拒む。
+      this.decideSplit(splitId, "aborted", this.pendingSplits().find((p) => p.splitId === splitId));
+    });
+  }
+
+  /** 親と子への通知が終わっていない Split。協調側が消えても、ここから決定を配り直せる。 */
+  unfinishedSplits(): UnfinishedSplit[] {
+    return [
+      ...this.pendingSplits().map((plan) => ({ plan, state: "pending" as const })),
+      ...this.db
+        .exec("SELECT state,plan FROM split_decisions WHERE delivered=0 ORDER BY split_id")
+        .map((r) => ({ plan: deserialize<SplitPlan>(r.plan as string), state: r.state as "committed" | "aborted" })),
+    ];
+  }
+  markSplitDelivered(splitId: string) {
+    this.db.exec("UPDATE split_decisions SET delivered=1 WHERE split_id=?", splitId);
   }
 
   private rowid(tableId: number) {

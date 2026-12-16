@@ -9,21 +9,71 @@ import type {
   RegionDescriptor,
   WriteOp,
 } from "../contracts/phase1";
-import { ConflictError, NotOwnerError, StaleSchemaError } from "../errors";
-import { compareHlc, HlcClock, type Clock, type HlcBytes } from "../hlc";
+import { ConflictError, NotOwnerError, RetryableSplitError, StaleSchemaError } from "../errors";
+import { compareHlc, decodeHlc, encodeHlc, HlcClock, type Clock, type HlcBytes } from "../hlc";
 import type { SqliteKvBackend } from "../storage/backend";
-import { decodeBatch, encodeBatch, lastWrites, MvccStore, type StorageFaults } from "../storage/mvcc-store";
+import {
+  decodeBatch,
+  encodeBatch,
+  lastWrites,
+  MvccStore,
+  type StorageFaults,
+  type StoreSnapshot,
+  type WalEntry,
+} from "../storage/mvcc-store";
 
 export interface RegionFaults extends StorageFaults {
   noReadIntent?: boolean;
   noHlcCeiling?: boolean;
   noEmptyCheck?: boolean;
   readThroughIntent?: boolean;
+  /** Q3: 凍結した親が MetaDO の決定を待たず、自分の時計だけで再開する。 */
+  parentSelfUnfence?: boolean;
+  /** Q3: 共有 Read-Intent が残っていても凍結する。 */
+  drainSkipsReadIntent?: boolean;
+  /** Q3: 子が親の時計下限を吸収しない。 */
+  noClockInherit?: boolean;
+  /** Q3: 同じ親・epoch に 2 つの splitId を許す。 */
+  duplicateSplit?: boolean;
+  /** Q7: 未解決の Write-Intent を残したまま凍結・退役する。 */
+  cutoverWithIntent?: boolean;
+  /** Q7: 退役した親がデータを消さず、古い経路の読取に答え続ける。 */
+  staleRouteDoubleRead?: boolean;
+}
+/** hydrating は経路表に載る前の Split の子。公開前に誤って要求へ答えないよう active と区別する。 */
+export type Lifecycle = "hydrating" | "active" | "draining" | "frozen" | "retired";
+export interface ChildOrigin {
+  readonly splitId: string;
+  readonly parentRegionId: string;
+  readonly schemaEpoch: number;
 }
 export interface RegionOptions {
   faults?: RegionFaults;
   genMaxBatches?: number;
   coprocessorRunner?: CoprocessorRunner;
+  /** 初回の構築でだけ使う。指定した Region は水和が終わるまで要求を受け付けない。 */
+  childOf?: ChildOrigin;
+}
+/**
+ * 1PC の応答を失った取引が、退役した親の代わりに子へ結果を尋ねられる期間。
+ * ended_txns を全期間分運ぶと水和がデータ量と無関係に伸び続けるので、再送の期限より長い有限の窓に限る。
+ */
+export const OUTCOME_RETENTION_MS = 10 * 60_000;
+/** 故障 parentSelfUnfence が勝手に再開するまでの時間。 */
+export const SELF_UNFENCE_MS = 100;
+
+export interface RegionSnapshot extends StoreSnapshot {
+  regionId: string;
+  span: KeySpan;
+  clockFloor: HlcBytes;
+  schemaEpoch: number;
+  outcomes: { txId: string; commitTs: HlcBytes }[];
+}
+export interface FreezeResult {
+  frozenSeq: number;
+  clockFloor: HlcBytes;
+  schemaEpoch: number;
+  lowWater: HlcBytes;
 }
 interface Epoch {
   routeEpoch: number;
@@ -65,14 +115,19 @@ export class RegionKernel {
   ) {
     this.store = new MvccStore(db, options);
     this.faults = options.faults ?? {};
-    db.transactionSync(() => {
-      if (this.store.meta("retired")) return;
+    this.store.transact(() => {
+      if (this.lifecycle === "retired") return;
       if (this.store.meta("region_span") === undefined) {
         const { startKey, endKey } = descriptor.span;
         this.store.setMeta("region_span", JSON.stringify([Array.from(startKey), Array.from(endKey)]));
         this.store.setMeta("region_id", descriptor.regionId);
         this.store.setMeta("route_epoch", descriptor.routeEpoch);
-        this.store.setMeta("schema_epoch", 1);
+        this.store.setMeta("schema_epoch", options.childOf?.schemaEpoch ?? 1);
+        if (options.childOf) {
+          this.store.setMeta("lifecycle", "hydrating");
+          this.store.setMeta("origin_split", options.childOf.splitId);
+          this.store.setMeta("origin_region", options.childOf.parentRegionId);
+        }
       }
       db.exec(
         "CREATE TABLE IF NOT EXISTS prepared(tx_id TEXT PRIMARY KEY, prep_ts BLOB NOT NULL, next_epoch INTEGER)",
@@ -110,7 +165,7 @@ export class RegionKernel {
   private atomic<T>(fn: () => T): T {
     const ceiling = this.hlc.ceiling();
     try {
-      return this.db.transactionSync(fn);
+      return this.store.transact(fn);
     } catch (e) {
       // 上限更新も撤回された場合、メモリだけで未永続の上限を再利用しない。
       if (ceiling !== this.hlc.ceiling()) this.hlc = this.loadClock();
@@ -118,16 +173,33 @@ export class RegionKernel {
     }
   }
 
-  private active() {
-    if (this.store.meta("retired") !== 0)
-      throw new NotOwnerError(this.owner.regionId, this.owner.routeEpoch, "region retired", true);
+  get lifecycle(): Lifecycle {
+    return this.store.meta("lifecycle") as Lifecycle;
+  }
+  private alive() {
+    const state = this.lifecycle;
+    if (state === "retired" || state === "hydrating")
+      throw new NotOwnerError(this.owner.regionId, this.owner.routeEpoch, "region " + state, true);
+  }
+  private present() {
+    if (this.lifecycle === "retired") this.alive();
+  }
+  // Drain 中は読取と既存取引の解決だけを続け、凍結中はどちらも新しい所有者が決まるまで待たせる。
+  private accept(write: boolean) {
+    this.alive();
+    if (this.faults.parentSelfUnfence && this.lifecycle === "frozen") {
+      if (this.clock.now() - (this.store.meta("frozen_at") as number) >= SELF_UNFENCE_MS)
+        this.store.setMeta("lifecycle", "active");
+    }
+    if (this.lifecycle === "frozen" || (write && this.lifecycle === "draining"))
+      throw new RetryableSplitError(this.owner.regionId);
   }
   issue(at?: HlcBytes) {
-    this.active();
+    this.alive();
     return at ? this.hlc.observe(at) : this.hlc.issue();
   }
   current() {
-    this.active();
+    this.alive();
     return this.hlc.current();
   }
   get schemaEpoch() {
@@ -135,7 +207,6 @@ export class RegionKernel {
   }
 
   private check(req: Epoch, spans: readonly KeySpan[]) {
-    this.active();
     const { span, regionId, routeEpoch } = this.owner;
     if (
       req.routeEpoch !== routeEpoch ||
@@ -151,13 +222,15 @@ export class RegionKernel {
     if (req.schemaEpoch !== this.schemaEpoch) throw new StaleSchemaError(req.schemaEpoch, this.schemaEpoch);
   }
 
-  private blockers(spans: readonly KeySpan[], exclusive: boolean): string[] {
+  // 確定時刻は全参加者の prep_ts より必ず後なので、時刻 T の読取は prep_ts が T 以上の書込を待たない。
+  private blockers(spans: readonly KeySpan[], exclusive: boolean, readTs?: HlcBytes): string[] {
     const ids = new Set<string>();
     for (const s of spans) {
       const rows = this.db.exec(
-        `SELECT tx_id FROM intents WHERE start_key<? AND end_key>? ${exclusive ? "" : "AND kind='write'"}`,
+        `SELECT tx_id FROM intents WHERE start_key<? AND end_key>? ${exclusive ? "" : "AND kind='write'"} ${readTs ? "AND prep_ts<?" : ""}`,
         s.endKey,
         s.startKey,
+        ...(readTs ? [readTs] : []),
       );
       for (const row of rows) ids.add(row.tx_id as string);
     }
@@ -165,9 +238,10 @@ export class RegionKernel {
   }
 
   private read<T>(req: Epoch & { readTs: HlcBytes }, spans: readonly KeySpan[], fn: () => T): ReadResult<T> {
+    if (!(this.faults.staleRouteDoubleRead && this.lifecycle === "retired")) this.accept(false);
     this.check(req, spans);
     this.store.assertReadable(req.readTs);
-    const blockingTxIds = this.faults.readThroughIntent ? [] : this.blockers(spans, false);
+    const blockingTxIds = this.faults.readThroughIntent ? [] : this.blockers(spans, false, req.readTs);
     if (blockingTxIds.length)
       return { status: "blocked_by_intent", blockingRegionId: this.owner.regionId, blockingTxIds };
     this.hlc.observe(req.readTs);
@@ -251,16 +325,18 @@ export class RegionKernel {
 
   commit1pc(req: CommitRequest): WriteResult<{ commitTs: HlcBytes }> {
     return this.atomic(() => {
-      this.active();
+      this.alive();
+      // 適用済みの再送には Drain・凍結中でも、水和で結果を継いだ子でも、最初と同じ答えを返す。
       const prior = this.ended(req.txId);
       if (prior?.decision === "commit") return { ok: true, commitTs: prior.commitTs };
       if (prior || this.prepared(req.txId)) throw new ConflictError("transaction already registered");
+      this.accept(true);
       const writes = req.writeOps.map((op) => point(op.key));
       this.check(req, [...req.readSpans, ...writes]);
       const check = this.validate(req, writes);
       if (!check.ok) return check;
       const commitTs = check.ts;
-      this.store.installInTransaction(commitTs, req.writeOps);
+      this.store.installInTransaction(commitTs, req.writeOps, req.txId);
       this.finish(req.txId, { decision: "commit", commitTs });
       return { ok: true, commitTs };
     });
@@ -273,12 +349,14 @@ export class RegionKernel {
   prepare2pc(req: PrepareRequest): WriteResult<{ prepTs: HlcBytes }> {
     return this.atomic(() => {
       const { txId, readSpans, newSchemaEpoch } = req;
-      const ops = lastWrites(req.writeOps);
-      const writes = ops.map((op) => point(op.key));
-      this.check(req, [...readSpans, ...writes]);
+      this.alive();
       if (this.ended(txId)) throw new ConflictError("transaction ended");
       const prev = this.prepared(txId);
       if (prev) return { ok: true, prepTs: prev.prep_ts as HlcBytes };
+      this.accept(true);
+      const ops = lastWrites(req.writeOps);
+      const writes = ops.map((op) => point(op.key));
+      this.check(req, [...readSpans, ...writes]);
       // Q7 の DDL は全参加者で排他的に予約する。旧 epoch の予約は運ばない。
       if (newSchemaEpoch !== undefined && newSchemaEpoch !== this.schemaEpoch + 1) {
         throw new ConflictError("schema fence");
@@ -309,11 +387,14 @@ export class RegionKernel {
 
   finalize2pc(req: Decision & { txId: string }): Decision {
     return this.atomic(() => {
-      this.active();
+      this.alive();
       const { txId } = req;
+      // 凍結後も退役までは、応答を失った TxDO に適用済みの結果を返し続ける。
       const prior = this.ended(txId);
       if (prior) return prior;
       const prep = this.prepared(txId);
+      // F を決めた後の適用は子に届かない。予約がなければ中止の記録だけで、運んだデータには触れない。
+      if (prep && this.lifecycle === "frozen") throw new RetryableSplitError(this.owner.regionId);
       if (req.decision === "commit") {
         if (!prep || compareHlc(req.commitTs, prep.prep_ts as HlcBytes) <= 0)
           throw Error("invalid commit decision");
@@ -321,7 +402,7 @@ export class RegionKernel {
         const ops = this.db
           .exec("SELECT mutations_blob FROM intents WHERE tx_id=? AND kind='write' ORDER BY start_key", txId)
           .flatMap((r) => decodeBatch(r.mutations_blob as Uint8Array));
-        if (ops.length) this.store.installInTransaction(req.commitTs, ops);
+        if (ops.length) this.store.installInTransaction(req.commitTs, ops, txId);
         if (prep.next_epoch !== null) this.store.setMeta("schema_epoch", prep.next_epoch!);
       }
       // abort が遅延した prepare に先着しても終了印を残す。
@@ -335,30 +416,220 @@ export class RegionKernel {
   }
 
   hasIntents() {
-    this.active();
+    this.alive();
     return !!this.db.exec("SELECT 1 FROM prepared LIMIT 1").length;
   }
   bumpSchemaEpoch(newEpoch: number) {
-    this.db.transactionSync(() => {
+    this.store.transact(() => {
+      this.accept(true);
       if (this.hasIntents()) throw new ConflictError("active intents");
       if (!Number.isSafeInteger(newEpoch) || newEpoch < this.schemaEpoch)
         throw new StaleSchemaError(newEpoch, this.schemaEpoch);
       this.store.setMeta("schema_epoch", newEpoch);
     });
   }
-  retireDeleteAll() {
-    this.db.transactionSync(() => {
-      if (this.hasIntents()) throw new ConflictError("active intents");
-      this.db.exec("DROP TABLE intents");
-      this.db.exec("DROP TABLE prepared");
-      this.db.exec("DROP TABLE ended_txns");
-      this.store.retireInTransaction();
+
+  /** 応答を失った 1PC の結果。退役した親に届いていた場合も、F まで再生した子が同じ答えを持つ。 */
+  outcome(txId: string): Decision | null {
+    return this.atomic(() => {
+      this.alive();
+      return this.ended(txId) ?? null;
     });
+  }
+
+  // ---- R2 への WAL と .sst ----
+
+  // 凍結後に F まで流し切るため、退役前はどの状態でも読める。
+  readUnflushedWal(afterSeq: number, limit: number): WalEntry[] {
+    this.present();
+    return this.store.readUnflushedWal(afterSeq, limit);
+  }
+  markWalFlushed(seq: number) {
+    this.present();
+    this.store.markWalFlushed(seq);
+  }
+  status() {
+    const retired = this.lifecycle === "retired";
+    return {
+      lifecycle: this.lifecycle,
+      seq: retired ? 0 : this.store.seq,
+      flushedSeq: retired ? 0 : this.store.flushedSeq,
+    };
+  }
+  exportSnapshot(): RegionSnapshot {
+    return this.atomic(() => {
+      this.alive();
+      const clockFloor = this.hlc.current();
+      const horizon = encodeHlc(Math.max(0, decodeHlc(clockFloor).physicalMs - OUTCOME_RETENTION_MS), 0);
+      return {
+        ...this.store.exportSnapshot(),
+        regionId: this.owner.regionId,
+        span: this.owner.span,
+        clockFloor,
+        schemaEpoch: this.schemaEpoch,
+        outcomes: this.db
+          .exec("SELECT tx_id,commit_ts FROM ended_txns WHERE outcome='commit' AND commit_ts>? ORDER BY tx_id", horizon)
+          .map((r) => ({ txId: r.tx_id as string, commitTs: r.commit_ts as HlcBytes })),
+      };
+    });
+  }
+
+  // ---- Split の子 (Q3: hydrate → catchUp → confirm) ----
+
+  private inherit(txId: string, commitTs: HlcBytes) {
+    this.db.exec("INSERT OR IGNORE INTO ended_txns VALUES(?,'commit',?)", txId, commitTs);
+  }
+  installSnapshot(snapshot: RegionSnapshot): number {
+    return this.atomic(() => {
+      this.present();
+      if (this.lifecycle !== "hydrating") return this.store.seq;
+      if (snapshot.schemaEpoch !== this.schemaEpoch)
+        throw new StaleSchemaError(this.schemaEpoch, snapshot.schemaEpoch);
+      if (this.store.installHydratedSnapshot(snapshot, this.owner.span))
+        for (const { txId, commitTs } of snapshot.outcomes) this.inherit(txId, commitTs);
+      return this.store.seq;
+    });
+  }
+  applyReplay(entries: readonly WalEntry[]): number {
+    return this.atomic(() => {
+      this.present();
+      if (this.lifecycle === "hydrating")
+        for (const e of entries)
+          if (this.store.applyReplayWalEntry(e.seq, e.commitTs, decodeBatch(e.batch), this.owner.span, e.txId) && e.txId)
+            this.inherit(e.txId, e.commitTs);
+      return this.store.seq;
+    });
+  }
+  // 親の全発行時刻を吸収し、F まで揃っていることを確かめてから要求を受け付ける。経路の公開はこの後。
+  inheritClockFloor(clockFloor: HlcBytes, frozenSeq: number): HlcBytes {
+    return this.atomic(() => {
+      if (this.lifecycle === "hydrating") {
+        if (this.store.seq !== frozenSeq)
+          throw Error(`child is at seq ${this.store.seq}, parent froze at ${frozenSeq}`);
+        if (!this.faults.noClockInherit) this.hlc.witnessCommitted(clockFloor);
+        this.store.setMeta("activated_seq", frozenSeq);
+        this.store.setMeta("lifecycle", "active");
+      }
+      this.alive();
+      return this.hlc.current();
+    });
+  }
+  // MetaDO が SPLIT_ABORT を決めた後にだけ呼ぶ。経路に載ったことのない子なので、消しても失う確定はない。
+  // 自分の確定か予約を持つ子は公開済みのはずで、呼び出し側の誤りとして断る。
+  discardChild(splitId: string) {
+    this.store.transact(() => {
+      if (this.lifecycle === "retired") return;
+      const ready = this.lifecycle === "active" && this.store.seq === this.store.meta("activated_seq");
+      if (
+        this.store.meta("origin_split") !== splitId ||
+        !(this.lifecycle === "hydrating" || (ready && !this.hasIntents()))
+      )
+        throw new ConflictError("not an unpublished child of this split");
+      this.wipe();
+    });
+  }
+
+  // ---- Split の親 (Q3: drain → freeze → deliver) ----
+
+  private sameSplit(splitId: string) {
+    return this.store.meta("split_id") === splitId || !!this.faults.duplicateSplit;
+  }
+  beginDrain(splitId: string) {
+    this.store.transact(() => {
+      this.alive();
+      // 中止後に遅れて届いた開始要求で、誰も解除しない Drain に入らない。
+      if (this.store.meta("aborted_split:" + splitId)) throw new ConflictError("split aborted");
+      if (this.lifecycle !== "active") {
+        if (!this.sameSplit(splitId)) throw new ConflictError("another split is in progress");
+        return;
+      }
+      this.store.setMeta("split_id", splitId);
+      this.store.setMeta("lifecycle", "draining");
+    });
+  }
+  /** 凍結を妨げている取引。呼び出し側が TxDO に照会して決定を配り、空になるまで繰り返す。 */
+  drainBlockers(): string[] {
+    this.alive();
+    if (this.faults.cutoverWithIntent) return [];
+    const rows = this.db.exec(
+      this.faults.drainSkipsReadIntent
+        ? "SELECT DISTINCT tx_id FROM intents WHERE kind='write' ORDER BY tx_id"
+        : "SELECT tx_id FROM prepared ORDER BY tx_id",
+    );
+    return rows.map((r) => r.tx_id as string);
+  }
+  freeze(splitId: string): FreezeResult {
+    return this.atomic(() => {
+      this.alive();
+      if (this.lifecycle === "active" || !this.sameSplit(splitId))
+        throw new ConflictError("region is not draining for this split");
+      if (this.lifecycle === "draining") {
+        if (this.drainBlockers().length) throw new ConflictError("active intents");
+        // 以後は読取も確定も受けない。再送と再起動の後も同じ下限を返せるよう、この時点の値を残す。
+        this.store.setMeta("frozen_clock", this.hlc.current());
+        if (this.faults.parentSelfUnfence) this.store.setMeta("frozen_at", this.clock.now());
+        this.store.setMeta("lifecycle", "frozen");
+      }
+      return {
+        frozenSeq: this.store.seq,
+        clockFloor: this.store.meta("frozen_clock") as HlcBytes,
+        schemaEpoch: this.schemaEpoch,
+        lowWater: this.store.lowWater,
+      };
+    });
+  }
+  // MetaDO が SPLIT_ABORT を決めた後にだけ呼ぶ。親は自分の時計では決して再開しない (Q3 CE-1)。
+  // 後の Split で退役していれば、再開させるものは残っていない。
+  unfreeze(splitId: string) {
+    this.store.transact(() => {
+      if (this.lifecycle === "retired") return;
+      this.store.setMeta("aborted_split:" + splitId, 1);
+      if (this.lifecycle !== "active" && this.store.meta("split_id") === splitId)
+        this.store.setMeta("lifecycle", "active");
+    });
+  }
+  // MetaDO が SPLIT_COMMIT を決めた後にだけ呼ぶ。
+  retireDeleteAll() {
+    this.store.transact(() => {
+      if (this.lifecycle === "retired") return;
+      if (this.lifecycle !== "frozen" && !this.faults.cutoverWithIntent)
+        throw new ConflictError("region is not frozen");
+      if (this.hasIntents() && !this.faults.cutoverWithIntent && !this.faults.drainSkipsReadIntent)
+        throw new ConflictError("active intents");
+      if (this.faults.staleRouteDoubleRead) this.store.setMeta("lifecycle", "retired");
+      else this.wipe();
+    });
+  }
+  private wipe() {
+    this.db.exec("DROP TABLE intents");
+    this.db.exec("DROP TABLE prepared");
+    this.db.exec("DROP TABLE ended_txns");
+    this.store.retireInTransaction();
   }
 }
 
 export type RegionMethod =
-  "issue" | "get" | "scan" | "execCoprocessor" | "commit1pc" | "prepare2pc" | "finalize2pc";
+  | "issue"
+  | "get"
+  | "scan"
+  | "execCoprocessor"
+  | "commit1pc"
+  | "prepare2pc"
+  | "finalize2pc"
+  | "outcome"
+  | "readUnflushedWal"
+  | "markWalFlushed"
+  | "status"
+  | "exportSnapshot"
+  | "installSnapshot"
+  | "applyReplay"
+  | "inheritClockFloor"
+  | "discardChild"
+  | "beginDrain"
+  | "drainBlockers"
+  | "freeze"
+  | "unfreeze"
+  | "retireDeleteAll";
 export type RegionRpc = <K extends RegionMethod>(
   regionId: string,
   method: K,

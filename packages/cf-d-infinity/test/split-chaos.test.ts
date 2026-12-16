@@ -1,0 +1,442 @@
+// 稼働中の連続 Split (P → L, R) の混沌試験 (I1・I2・I3・I4 の組合せ)。
+//
+// 1 Region から始め、d/・g/・u/ をまたいで 8 Region 以上まで割り続ける。その間ずっと次を並行させる。
+// - 6 セッションの対話的な SQL 送金 (残高 2 行の更新 + UNIQUE・二次索引付きの台帳への追記)
+// - autocommit の 1PC で 1 ずつ増やす計数。成功を応答した回数と最終値が一致しなければならない
+// - Coprocessor 2 段集約による残高監視。全ての読取で総額 32,000・32 件でなければならない
+// - 台帳の行・g/ 索引・u/ 索引を同じスナップショットで突き合わせる監査
+// - WAL の R2 フラッシュ・.sst・DROP TABLE undo_<g>・墓標の回収、DDL
+// - RPC の遅延・重複・応答喪失 (切替より遅い再送を含む)、RegionDO・TxDO・MetaDO の再起動、協調側の消失
+//
+// 違反は例外ではなく violations に集め、故障スイッチを入れると同じ検査器が違反を出すことも確かめる (規則 2)。
+// seed は SPLIT_SEEDS=1,2,... で差し替えられる。
+
+import { describe, expect, it } from "vitest";
+import { compareBytes, KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../src/codec/key";
+import { ConflictError, SnapshotTooOldError, StaleSchemaError } from "../src/errors";
+import { runV2Coprocessor } from "../src/exec/coprocessor";
+import { SqlEngine } from "../src/exec/engine";
+import type { HlcBytes } from "../src/hlc";
+import { sleep } from "../src/runtime";
+import type { SplitServices } from "../src/split/split-coordinator";
+import type { V2CoprocessorPlan } from "../src/sql/plan";
+import { DistributedTxnClient } from "../src/txn/txn-client";
+import { sqlInt, sqlText, type SqlValue } from "../src/value";
+import { SimCluster, type Faults } from "./sim/sim-cluster";
+import { SeededRng } from "./sim/virtual-runtime";
+
+const SEEDS = process.env.SPLIT_SEEDS?.split(",").map(Number) ?? [1, 2, 3, 4, 5, 6];
+const ACCOUNTS = 32;
+const INITIAL = 1000n;
+const TOTAL = BigInt(ACCOUNTS) * INITIAL;
+const SESSIONS = 6;
+const COUNTERS = 24;
+const WATCH = "SELECT SUM(balance), COUNT(*) FROM accounts";
+
+const int = (v: SqlValue | undefined): bigint => {
+  if (!v || v.tag !== "int") throw new Error("expected integer, got " + String(v));
+  return v.value;
+};
+// 利用者が取引ごと再試行してよい誤り。経路の拒否 (NotOwner / RetryableSplit) はここに含めない。漏れれば違反になる。
+const retryable = (e: unknown) =>
+  e instanceof ConflictError || e instanceof StaleSchemaError || e instanceof SnapshotTooOldError;
+
+async function chaos(seed: number, opts: { faults?: Faults; transfers?: number } = {}) {
+  const c = new SimCluster<V2CoprocessorPlan>({
+    seed,
+    regions: 1,
+    skewMs: [160],
+    childSkewMs: [-80, 40, -120, 95, 200, -35, 15, -150],
+    maxDelayMs: 4,
+    duplicateRate: 0.1,
+    dropRate: 0.12,
+    resendDelayMs: 60,
+    restartRate: 0.015,
+    metaRestartRate: 0.01,
+    genMaxBatches: 4,
+    maxBatchRows: 5,
+    intentTtlMs: 400,
+    coprocessorRunner: runV2Coprocessor,
+    split: { catchUpLag: 2, drainGraceMs: 30 },
+    faults: opts.faults,
+  });
+  const rng = new SeededRng(seed * 7919 + 17);
+  const violations: string[] = [];
+  const log: string[] = [];
+  const stats = {
+    commits: 0, hits: 0, retries: 0, watcherReads: 0, holds: 0, audits: 0, splits: 0, aborted: 0, crashed: 0,
+    ddl: 0, ddlWhileSplitting: 0, dropped: 0, tombstones: 0, maxRegions: 1,
+  };
+  const ledger = new Map<bigint, bigint>(Array.from({ length: ACCOUNTS }, (_, i) => [BigInt(i + 1), INITIAL]));
+  const tokens = new Set<string>();
+  const hits = new Map<bigint, bigint>(Array.from({ length: COUNTERS }, (_, i) => [BigInt(i + 1), 0n]));
+
+  // 開いている取引の時刻を GC から守る。begin の応答を待つ間の取引は保持期間が守る。
+  const pins = new Set<HlcBytes>();
+  const newEngine = () => {
+    const inner = c.newClient();
+    const client = Object.create(inner) as DistributedTxnClient;
+    client.begin = async (...args) => {
+      const tx = await inner.begin(...args);
+      pins.add(tx.readTs);
+      for (const end of ["commit", "rollback"] as const) {
+        const original = tx[end].bind(tx) as () => Promise<never>;
+        tx[end] = () => original().finally(() => pins.delete(tx.readTs));
+      }
+      return tx;
+    };
+    // DDL が内部で開く取引の時刻は見えないので、それより前の時刻を代わりに固定する。
+    client.executeDdl = async (op) => {
+      const { readTs } = await inner.begin({ readOnly: true });
+      pins.add(readTs);
+      return inner.executeDdl(op).finally(() => pins.delete(readTs));
+    };
+    return new SqlEngine(client);
+  };
+  const guard = async (name: string, run: () => Promise<void>) => {
+    try {
+      await run();
+    } catch (e) {
+      violations.push(`${name}: unexpected ${(e as Error).name}: ${(e as Error).message}`);
+    }
+  };
+  const retry = async <T>(run: () => Promise<T>, max = 300): Promise<T> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await run();
+      } catch (e) {
+        if (!retryable(e) || attempt >= max) throw e;
+        stats.retries++;
+        await sleep(c.rt, rng.int(1, 8 + Math.min(attempt, 10) * 3));
+      }
+    }
+  };
+  const inTxn = (engine: SqlEngine, body: () => Promise<void>) =>
+    retry(async () => {
+      try {
+        await engine.run("BEGIN");
+        await body();
+        await engine.run("COMMIT");
+      } catch (e) {
+        if (engine.inTransaction()) await engine.run("ROLLBACK");
+        throw e;
+      }
+    });
+
+  // 現在の DDL は全キー空間の読取を検証するので、書込が途切れない間は確定できない。
+  // 何度か負けたら書き手に新しい取引の開始だけを控えさせる。読取・Split・GC・再起動は止めない。
+  let quiet = false;
+  const pace = async (ms: number) => {
+    await sleep(c.rt, ms);
+    while (quiet) await sleep(c.rt, 5);
+  };
+  let working = SESSIONS;
+  let ddlDone = false;
+  let splitDone = false;
+  const busy = () => working > 0 || !ddlDone || !splitDone;
+
+  const transfer = (s: number) =>
+    guard("transfer" + s, async () => {
+      const engine = newEngine();
+      // 割り続けている間は必ず書き続ける。
+      for (let k = 0; k < (opts.transfers ?? 8) || !splitDone; k++) {
+        const from = BigInt(rng.int(1, ACCOUNTS + 1));
+        const to = ((from - 1n + BigInt(rng.int(1, ACCOUNTS))) % BigInt(ACCOUNTS)) + 1n;
+        const amount = BigInt(rng.int(1, 200));
+        const token = `${s}.${k}`;
+        let moved = false;
+        await inTxn(engine, async () => {
+          const balance = async (id: bigint) =>
+            int((await engine.run("SELECT balance FROM accounts WHERE id = ?", [sqlInt(id)])).rows[0]?.[0]);
+          const a = await balance(from),
+            b = await balance(to);
+          moved = a >= amount;
+          if (!moved) return;
+          // 読んだ値から絶対値を書く。適用済みの確定を失敗と誤って応答していれば、再実行が UNIQUE で露見する。
+          await engine.run("UPDATE accounts SET balance = ? WHERE id = ?", [sqlInt(a - amount), sqlInt(from)]);
+          await engine.run("UPDATE accounts SET balance = ? WHERE id = ?", [sqlInt(b + amount), sqlInt(to)]);
+          await engine.run("INSERT INTO journal (token, src, dst, amount) VALUES (?, ?, ?, ?)", [
+            sqlText(token), sqlInt(from), sqlInt(to), sqlInt(amount),
+          ]);
+        });
+        if (moved) {
+          ledger.set(from, ledger.get(from)! - amount);
+          ledger.set(to, ledger.get(to)! + amount);
+          tokens.add(token);
+          stats.commits++;
+          log.push("commit " + token);
+        }
+        await pace(rng.int(0, 6));
+      }
+    }).finally(() => working--);
+
+  // 1 行だけの autocommit は 1PC になる。応答を失った適用を失敗と答えれば、再実行で数が合わなくなる。
+  const counter = (s: number) =>
+    guard("counter" + s, async () => {
+      const engine = newEngine();
+      while (busy()) {
+        const id = BigInt(rng.int(1, COUNTERS + 1));
+        await retry(() => engine.run("UPDATE counters SET n = n + 1 WHERE id = ?", [sqlInt(id)]));
+        hits.set(id, hits.get(id)! + 1n);
+        stats.hits++;
+        await pace(rng.int(0, 8));
+      }
+    });
+
+  const watcher = () =>
+    guard("watcher", async () => {
+      const engine = newEngine();
+      while (busy()) {
+        const [sum, count] = (await retry(() => engine.run(WATCH))).rows[0]!.map(int);
+        stats.watcherReads++;
+        if (sum !== TOTAL || count !== BigInt(ACCOUNTS))
+          violations.push(`watcher read #${stats.watcherReads}: sum=${sum} count=${count}`);
+        await sleep(c.rt, rng.int(0, 4));
+      }
+    });
+
+  // 開いたままの 1 つのスナップショットで、切替を跨いで口座ごとの残高を読み直す。何度読んでも最初と同じでなければならない。
+  const holder = () =>
+    guard("holder", async () => {
+      const engine = newEngine();
+      while (busy()) {
+        await inTxn(engine, async () => {
+          const read = async () =>
+            (await engine.run("SELECT id, balance FROM accounts ORDER BY id")).rows.map((r) => r.map(int).join(":")).join();
+          const first = await read();
+          for (let i = 0; i < 4; i++) {
+            await sleep(c.rt, rng.int(10, 60));
+            if ((await read()) !== first) violations.push(`held snapshot changed (hold #${stats.holds})`);
+          }
+        });
+        stats.holds++;
+      }
+    });
+
+  // 1 つのスナップショットで、台帳の行・src 索引・残高の差分を突き合わせる。
+  const audit = async (engine: SqlEngine, name: string) => {
+    let seen: bigint[] = [];
+    await inTxn(engine, async () => {
+      seen = [];
+      for (const sql of [
+        "SELECT COUNT(*), COUNT(DISTINCT token), COUNT(DISTINCT seq) FROM journal",
+        "SELECT COUNT(*) FROM journal WHERE src BETWEEN 1 AND 32",
+        "SELECT (SELECT SUM(amount) FROM journal WHERE src = 1), (SELECT SUM(amount) FROM journal WHERE dst = 1), balance FROM accounts WHERE id = 1",
+      ])
+        seen.push(...(await engine.run(sql)).rows[0]!.map((v) => (v === null ? 0n : int(v))));
+    });
+    const [rows, distinctTokens, distinctSeqs, indexed, out, into, balance] = seen;
+    if (rows !== distinctTokens || rows !== distinctSeqs || rows !== indexed || balance !== INITIAL - out! + into!)
+      violations.push(`${name}: rows=${rows} tokens=${distinctTokens} seqs=${distinctSeqs} idx=${indexed} out=${out} in=${into} bal=${balance}`);
+    return rows!;
+  };
+  const auditor = () =>
+    guard("auditor", async () => {
+      const engine = newEngine();
+      while (busy()) {
+        await audit(engine, "audit #" + ++stats.audits);
+        await sleep(c.rt, rng.int(5, 25));
+      }
+    });
+
+  const ddl = () =>
+    guard("ddl", async () => {
+      const engine = newEngine();
+      for (const sql of [
+        "ALTER TABLE other ADD COLUMN c1 INTEGER DEFAULT 7",
+        "CREATE INDEX other_v ON other (v)",
+        "ALTER TABLE journal ADD COLUMN memo TEXT DEFAULT 'm'",
+      ]) {
+        await sleep(c.rt, rng.int(20, 60));
+        let attempts = 0;
+        await retry(() => {
+          quiet = ++attempts > 5;
+          return engine.run(sql);
+        });
+        quiet = false;
+        stats.ddl++;
+        if (!splitDone) stats.ddlWhileSplitting++;
+        log.push("ddl " + sql);
+      }
+    }).finally(() => {
+      quiet = false;
+      ddlDone = true;
+    });
+
+  const maintenance = () =>
+    guard("maintenance", async () => {
+      while (busy()) {
+        for (const { regionId } of c.meta.routes()) {
+          const done = await c.maintain(regionId, { sst: rng.bool(0.3), retentionMs: 150, pins });
+          stats.dropped += done.dropped;
+          stats.tombstones += done.tombstones;
+        }
+        await sleep(c.rt, rng.int(5, 20));
+      }
+    });
+
+  // 最初に各名前空間の境目を切り、その後は最も行の多い Region を中央のキーで割る (実際の自動分割と同じ選び方)。
+  const forced = [
+    Uint8Array.of(KEY_PREFIX_DATA, 0x80),
+    Uint8Array.of(KEY_PREFIX_UNIQUE_INDEX),
+    Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX),
+  ];
+  const nextCut = () => {
+    if (forced.length) {
+      const key = forced[0]!;
+      const r = c.meta.routes().find((r) => compareBytes(r.span.startKey, key) < 0 && compareBytes(key, r.span.endKey) < 0);
+      if (r) return { parent: r.regionId, key };
+      forced.shift();
+    }
+    const sized = c.meta.routes().map(({ regionId }) => ({ regionId, rows: c.region(regionId).store.exportSnapshot().latest }));
+    sized.sort((a, b) => b.rows.length - a.rows.length);
+    const pick = sized[rng.int(0, Math.min(2, sized.length))]!;
+    return pick.rows.length < 4 ? undefined : { parent: pick.regionId, key: pick.rows[pick.rows.length >> 1]!.key };
+  };
+  // 4 回に 1 回は協調側が途中の要求で消え、別の協調側が MetaDO の記録から後始末をする。
+  const vanishing = (): SplitServices => {
+    const services = c.splitServices();
+    let left = rng.int(1, 30);
+    const rpc = services.rpc as unknown as (...args: unknown[]) => Promise<unknown>;
+    return {
+      ...services,
+      rpc: ((...args: unknown[]) => (--left > 0 ? rpc(...args) : new Promise(() => {}))) as unknown as SplitServices["rpc"],
+    };
+  };
+  const splitter = () =>
+    guard("splitter", async () => {
+      // 8 Region までは休まず割る。その後も最初の DDL が確定するまでは必ず割り続け、DDL と Split を重ねる。
+      const wanted = () => {
+        const n = c.meta.routes().length;
+        return n < 10 || stats.ddl === 0 || (!ddlDone && n < 16);
+      };
+      for (let attempt = 0; attempt < 200 && wanted(); attempt++) {
+        await sleep(c.rt, c.meta.routes().length < 8 ? rng.int(5, 30) : rng.int(50, 250));
+        const cut = nextCut();
+        if (!cut) continue;
+        const crash = rng.bool(0.25);
+        const run = c.splitter(crash ? vanishing() : undefined).splitRegion(cut.parent, cut.key);
+        const result = await Promise.race([
+          run.then(() => "split", (e: unknown) => {
+            if (retryable(e)) return "aborted";
+            throw e;
+          }),
+          ...(crash ? [sleep(c.rt, 1_500).then(() => "crashed")] : []),
+        ]);
+        log.push(result);
+        stats[result === "split" ? "splits" : result === "aborted" ? "aborted" : "crashed"]++;
+        if (result !== "split") await c.splitter().recover();
+        stats.maxRegions = Math.max(stats.maxRegions, c.meta.routes().length);
+      }
+    }).finally(() => (splitDone = true));
+
+  const txRestarter = () =>
+    guard("restarter", async () => {
+      while (busy()) {
+        await sleep(c.rt, rng.int(150, 400));
+        if (busy()) await c.restartTx();
+      }
+    });
+
+  try {
+    const admin = newEngine();
+    await c.run((async () => {
+      await admin.run("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)");
+      await admin.run("CREATE TABLE journal (seq INTEGER PRIMARY KEY, token TEXT UNIQUE, src INTEGER, dst INTEGER, amount INTEGER)");
+      await admin.run("CREATE INDEX journal_src ON journal (src)");
+      await admin.run("CREATE TABLE other (id INTEGER PRIMARY KEY, v TEXT)");
+      await admin.run(`INSERT INTO accounts VALUES ${[...ledger].map(([id, b]) => `(${id}, ${b})`).join(", ")}`);
+      await admin.run("CREATE TABLE counters (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)");
+      await admin.run(`INSERT INTO counters VALUES ${[...hits.keys()].map((id) => `(${id}, 0)`).join(", ")}`);
+      await admin.run("INSERT INTO other VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+    })());
+    const plan = (await c.run(admin.explain(WATCH))).physical;
+    if (!/CoprocessorScan\(tbl:accounts->partialAgg/.test(plan) || !plan.includes("HashAgg(mode=final"))
+      violations.push("watcher is not a 2-phase pushdown: " + plan);
+
+    await c.run(Promise.all([
+      ...Array.from({ length: SESSIONS }, (_, s) => transfer(s)),
+      counter(0), counter(1), watcher(), holder(), auditor(), ddl(), maintenance(), splitter(), txRestarter(),
+    ]));
+
+    // 残った決定と通知を配り終えてから、静止した全体を調べる。
+    await c.run(c.splitter().recover());
+    await c.rt.drain();
+    await c.run(c.restartTx());
+    const routes = c.meta.routes();
+    if (c.meta.unfinishedSplits().length) violations.push("unfinished splits remain");
+    for (const id of c.regionIds()) {
+      const { lifecycle } = c.region(id);
+      const owner = routes.find((r) => r.regionId === id);
+      if (owner ? lifecycle !== "active" : lifecycle !== "retired") violations.push(`${id} is ${lifecycle}`);
+      if (!owner && c.storedTables(id).join() !== "meta_state") violations.push(`${id} kept ${c.storedTables(id)}`);
+      if (owner && c.region(id).hasIntents()) violations.push(`${id} kept intents`);
+    }
+    const keys: string[] = [];
+    for (const { regionId, span } of routes)
+      for (const { key, value } of c.region(regionId).store.exportSnapshot().latest) {
+        if (compareBytes(key, span.startKey) < 0 || compareBytes(key, span.endKey) >= 0) violations.push("row outside its region");
+        if (value) keys.push(key.join());
+      }
+    if (new Set(keys).size !== keys.length) violations.push("a row is owned by two regions");
+
+    const rows = async (sql: string) => (await c.run(retry(() => admin.run(sql)))).rows;
+    const final = (await rows("SELECT id, balance FROM accounts ORDER BY id")).map((r) => [int(r[0]), int(r[1])] as const);
+    if (final.length !== ACCOUNTS) violations.push("final rows " + final.length);
+    for (const [id, balance] of final)
+      if (ledger.get(id) !== balance) violations.push(`account ${id}: db=${balance} ledger=${ledger.get(id)}`);
+    for (const r of await rows("SELECT id, n FROM counters"))
+      if (hits.get(int(r[0])) !== int(r[1])) violations.push(`counter ${int(r[0])}: db=${int(r[1])} acknowledged=${hits.get(int(r[0]))}`);
+    const recorded = (await rows("SELECT token FROM journal")).map((r) => (r[0] as { value: string }).value);
+    for (const t of tokens) if (!recorded.includes(t)) violations.push("lost commit " + t);
+    for (const t of recorded) if (!tokens.has(t)) violations.push("unacknowledged commit " + t);
+    await c.run(audit(newEngine(), "final audit"));
+    if ((await rows("SELECT id FROM other WHERE v = 'b' AND c1 = 7")).length !== 1) violations.push("DDL result is wrong");
+    return {
+      violations, log, stats,
+      trace: c.trace,
+      cuts: routes.slice(1).map((r) => r.span.startKey[0]!),
+      rowsPerRegion: routes.map((r) => c.region(r.regionId).store.exportSnapshot().latest.length),
+    };
+  } finally {
+    c.close();
+  }
+}
+
+describe("連続 Split 中の 6 並列送金・残高監視・監査・GC・DDL・障害注入", () => {
+  it.each(SEEDS)("seed %i: 全ての読取で 32,000 / 32、確定の喪失・重複行なし、退役した親は空", async (seed) => {
+    const r = await chaos(seed);
+    if (process.env.STATS) console.log(seed, JSON.stringify(r.stats), r.rowsPerRegion.join());
+    expect(r.violations).toEqual([]);
+    expect(r.stats.maxRegions).toBeGreaterThanOrEqual(8);
+    expect(r.stats.commits).toBeGreaterThanOrEqual(SESSIONS * 4);
+    expect(r.stats.hits).toBeGreaterThanOrEqual(30);
+    expect(r.stats.watcherReads).toBeGreaterThanOrEqual(20);
+    expect(r.stats.ddl).toBe(3);
+    expect(r.stats.ddlWhileSplitting).toBeGreaterThan(0);
+    expect(r.stats.dropped).toBeGreaterThan(5);
+    expect(new Set(r.cuts)).toEqual(new Set([KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX]));
+  }, 60_000);
+
+  it("同じ seed は RPC の順序・確定の順序・最終状態まで同じになる", async () => {
+    const [a, b] = [await chaos(11, { transfers: 4 }), await chaos(11, { transfers: 4 })];
+    expect(a.trace.length).toBeGreaterThan(1_000);
+    expect(b).toEqual(a);
+    for (const event of ["duplicate ", "lost ", "lost r2 ", "restart tx", "restart meta", "restart r"])
+      expect(a.trace.some((t) => t.includes(event)), event).toBe(true);
+  }, 60_000);
+
+  // 検査器が実際に欠陥を捕まえること。例外による停止ではなく、利用者から見える食い違いだけを数える。
+  // 残りの故障は起きる窓が狭く乱択では安定して現れないので、q3-q7-split-replays.test.ts の再生だけで確かめる。
+  it.each([
+    ["noHistorySst", /^watcher read|^held snapshot/],
+    ["cutoverWithIntent", /ledger=|^lost commit|^watcher read|^final/],
+  ] as const)("陰性対照: %s では残高・台帳・監視のいずれかが食い違う", async (fault, expected) => {
+    let caught = 0;
+    for (const seed of [1, 2, 3]) {
+      const { violations } = await chaos(seed, { faults: { [fault]: true } });
+      if (violations.some((v) => expected.test(v))) caught++;
+    }
+    expect(caught).toBeGreaterThan(0);
+  }, 60_000);
+});
