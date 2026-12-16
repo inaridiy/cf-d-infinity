@@ -3,7 +3,7 @@ import { expect, it } from "vitest";
 import { ConflictError } from "../src/errors";
 import { compareHlc, encodeHlc, nextHlcAfter } from "../src/hlc";
 import { MvccStore, type StorageFaults } from "../src/storage/mvcc-store";
-import { SimCluster, collect, type Faults } from "./sim/sim-cluster";
+import { success, SimCluster, collect, type Faults } from "./sim/sim-cluster";
 import { SqliteBackend } from "./sim/sqlite-backend";
 
 const x = Uint8Array.of(1),
@@ -66,14 +66,14 @@ function prepared(c: SimCluster) {
   c.tx.register(txId, readTs, ["r0", "r1"], expiresAtMs);
   const times = [x, y].map(
     (key, i) =>
-      c.region("r" + i).prepare2pc({
+      success(c.region("r" + i).prepare2pc({
         ...epoch,
         txId,
         readTs,
         expiresAtMs,
         readSpans: [],
         writeOps: [put(key)],
-      }).prepTs,
+      })).prepTs,
   );
   const commitTs = nextHlcAfter(times.sort(compareHlc)[1]!);
   c.tx.decideCommit(txId, commitTs);
@@ -116,9 +116,9 @@ q2("noHlcCeiling", "serializable", async (c) => {
   const seen = r.get({ ...epoch, key: x, readTs });
   expect(seen).toEqual({ status: "ok", value: null });
   c.restartRegion("r0");
-  const { commitTs } = c
+  const { commitTs } = success(c
     .region("r0")
-    .commit1pc({ ...epoch, txId, readTs: early, readSpans: [], writeOps: [put(x)] });
+    .commit1pc({ ...epoch, txId, readTs: early, readSpans: [], writeOps: [put(x)] }));
   // 読取済みの時刻以下に後から書き込めてはならない。
   return compareHlc(commitTs, readTs) > 0;
 });
@@ -155,8 +155,8 @@ q2("noReadIntent", "serializable", async (c) => {
     throw e;
   }
   const q = c.region("r1").prepare2pc({ ...req, readSpans: [], writeOps: [put(y)] });
-  const commitTs = nextHlcAfter([p.prepTs, q.prepTs].sort(compareHlc)[1]!);
+  const commitTs = nextHlcAfter([success(p).prepTs, success(q).prepTs].sort(compareHlc)[1]!);
   c.tx.decideCommit(txId, commitTs);
-  await c.tx.driveFinalize(txId, c.rpc, c.meta);
+  await c.tx.driveFinalize(txId, c.rpc, c.metaRpc);
   return c.region("r0").store.get(x, commitTs) === null || c.region("r1").store.get(y, commitTs) === null;
 });

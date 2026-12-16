@@ -1,12 +1,13 @@
-import { KEY_PREFIX_DATA } from "../../src/codec/key";
+import { compareBytes, KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../../src/codec/key";
 import {
   KEYSPACE_END,
   KEYSPACE_START,
   type CoprocessorPlanBase,
   type CoprocessorRunner,
+  type KeySpan,
   type RegionDescriptor,
 } from "../../src/contracts/phase1";
-import { MetaKernel } from "../../src/meta/meta-kernel";
+import { MetaKernel, type MetaRpc } from "../../src/meta/meta-kernel";
 import {
   RegionKernel,
   type RegionFaults,
@@ -15,23 +16,44 @@ import {
 } from "../../src/region/region-kernel";
 import { sleep } from "../../src/runtime";
 import { DistributedTxnClient } from "../../src/txn/txn-client";
-import { ResponseLost, TxDO, type TxFaults } from "../../src/txn/txdo";
+import { deliver, ResponseLost, TxDO, type TxFaults, type TxRpc } from "../../src/txn/txdo";
 import { SqliteBackend } from "./sqlite-backend";
-import { VirtualRuntime, type VirtualClock } from "./virtual-runtime";
+import { SeededRng, VirtualRuntime, type VirtualClock } from "./virtual-runtime";
 
 export type Faults = RegionFaults & TxFaults;
 interface Options<P extends CoprocessorPlanBase> {
   seed?: number;
   regions?: 1 | 2 | 4 | 8;
+  regionSpans?: readonly KeySpan[];
+  // d/ の分割に加え、g/ と u/ の先頭および指定した索引キーで切る。
+  indexCuts?: readonly Uint8Array[];
+  intentTtlMs?: number;
   skewMs?: readonly number[];
   faults?: Faults;
   maxDelayMs?: number;
   duplicateRate?: number;
   dropRate?: number;
   restartRate?: number;
+  txRestartRate?: number;
   coprocessorRunner?: CoprocessorRunner<P>;
   maxBatchRows?: number;
   genMaxBatches?: number;
+}
+
+function splitSpans(n: number, indexCuts?: readonly Uint8Array[]): KeySpan[] {
+  const cuts: Uint8Array[] = [KEYSPACE_START];
+  for (let i = 1; i < n; i++) cuts.push(Uint8Array.of(KEY_PREFIX_DATA, (i * 256) / n));
+  if (indexCuts) {
+    cuts.push(Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX), Uint8Array.of(KEY_PREFIX_UNIQUE_INDEX), ...indexCuts);
+    cuts.sort(compareBytes);
+  }
+  cuts.push(KEYSPACE_END);
+  return cuts.slice(1).map((endKey, i) => ({ startKey: cuts[i]!, endKey }));
+}
+
+export function success<T extends { ok: boolean }>(result: T): Extract<T, { ok: true }> {
+  if (!result.ok) throw Error("unexpected blocker: " + JSON.stringify(result));
+  return result as Extract<T, { ok: true }>;
 }
 
 export async function collect<T>(source: AsyncIterable<T>) {
@@ -53,18 +75,20 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   private readonly nodes = new Map<string, Node>();
   private readonly txDb = new SqliteBackend();
   private readonly metaDb = new SqliteBackend();
-  private readonly dropped = new Set<string>();
+  private running = 0;
+  private closed = false;
+  private readonly network: SeededRng;
   readonly client: DistributedTxnClient;
   tx: TxDO;
   meta: MetaKernel;
 
   constructor(private readonly opts: Options<P> = {}) {
     this.rt = new VirtualRuntime(opts.seed ?? 1);
-    const n = opts.regions ?? 4;
-    const cut = (i: number) =>
-      i === 0 ? KEYSPACE_START : i === n ? KEYSPACE_END : Uint8Array.of(KEY_PREFIX_DATA, (i * 256) / n);
-    for (let i = 0; i < n; i++) {
-      const descriptor = { regionId: "r" + i, routeEpoch: 1, span: { startKey: cut(i), endKey: cut(i + 1) } };
+    // UUID や取引側の乱数消費でネットワークの乱数列を進めない。
+    this.network = new SeededRng(this.rt.rng.nextUint32());
+    const spans = opts.regionSpans ?? splitSpans(opts.regions ?? 4, opts.indexCuts);
+    for (const [i, span] of spans.entries()) {
+      const descriptor = { regionId: "r" + i, routeEpoch: 1, span };
       const clock = this.rt.makeClock(opts.skewMs?.[i] ?? i * 7);
       const db = new SqliteBackend();
       this.nodes.set(descriptor.regionId, { descriptor, db, clock, kernel: this.kernel(db, descriptor, clock) });
@@ -73,7 +97,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       this.metaDb,
       [...this.nodes.values()].map((n) => n.descriptor),
     );
-    this.tx = new TxDO(this.txDb, opts.faults);
+    this.tx = this.coordinator(this.txDb);
     this.client = this.newClient();
   }
   private kernel(db: SqliteBackend, descriptor: RegionDescriptor, clock: VirtualClock) {
@@ -83,18 +107,26 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       coprocessorRunner: this.opts.coprocessorRunner as CoprocessorRunner | undefined,
     });
   }
+  private coordinator(db: SqliteBackend) {
+    return new TxDO(db, this.opts.faults, {
+      runtime: this.rt,
+      finalize: (id) => {
+        if (this.closed) return;
+        void this.txRpc
+          .driveFinalize(id)
+          .then(() => (this.closed ? undefined : this.txRpc.forget(id)))
+          .catch(() => {});
+      },
+    });
+  }
   newClient() {
-    const cluster = this;
     return new DistributedTxnClient({
       runtime: this.rt,
       rpc: this.rpc,
       maxBatchRows: this.opts.maxBatchRows,
-      get tx() {
-        return cluster.tx;
-      },
-      get meta() {
-        return cluster.meta;
-      },
+      intentTtlMs: this.opts.intentTtlMs,
+      tx: this.txRpc,
+      meta: this.metaRpc,
     });
   }
   region(id: string) {
@@ -107,40 +139,75 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     node.kernel = this.kernel(node.db, node.descriptor, node.clock);
   }
   restartMeta() {
+    this.trace.push("restart meta");
     this.meta = new MetaKernel(this.metaDb.crashRestart());
   }
   async restartTx() {
     this.trace.push("restart tx");
-    this.tx = new TxDO(this.txDb.crashRestart(), this.opts.faults);
-    await this.tx.recoverOnRestart(this.rpc, this.meta);
+    this.tx.close();
+    this.tx = this.coordinator(this.txDb.crashRestart());
+    await this.tx.recoverOnRestart(this.rpc, this.metaRpc);
   }
 
-  // 遅延後に宛先を引き直す。再起動前の JS インスタンスに配達しない。
-  readonly rpc: RegionRpc = async <K extends RegionMethod>(
-    id: string,
-    method: K,
-    ...args: Parameters<RegionKernel[K]>
-  ) => {
+  // 全宛先で遅延の後にカーネルを引き直す。応答の喪失は論理 RPC ごとに最大 1 回。
+  private dispatch<T>(id: string, method: string, send: () => T | Promise<T>, txId = ""): Promise<T> {
     const { opts, rt } = this;
-    if (opts.maxDelayMs) await sleep(rt, rt.rng.int(0, opts.maxDelayMs + 1));
-    const request = args[0];
-    const token = id + " " + method + " " + (request && "txId" in request ? request.txId : "");
-    this.trace.push(rt.now() + " " + token);
-    const send = () =>
-      Reflect.apply(this.region(id)[method], this.region(id), args) as ReturnType<RegionKernel[K]>;
-    const response = send();
-    if (rt.rng.bool(opts.restartRate ?? 0)) this.restartRegion(id);
-    if (rt.rng.bool(opts.duplicateRate ?? 0)) {
-      this.trace.push("duplicate " + token);
-      send();
-    }
-    // 1 メッセージにつき最初の応答のみ捨て、再送時は必ず応答を返す。
-    if (request && "txId" in request && !this.dropped.has(token) && rt.rng.bool(opts.dropRate ?? 0)) {
-      this.dropped.add(token);
-      this.trace.push("lost " + token);
-      throw new ResponseLost(token);
-    }
-    return response;
+    const token = id + " " + method + " " + txId;
+    let lost = false;
+    return deliver(async () => {
+      if (opts.maxDelayMs) {
+        // run の引数評価が終わってから遅延を入れる。単独の explain などは時計を回さずに実行できる。
+        await Promise.resolve();
+        if (this.running) await sleep(rt, this.network.int(0, opts.maxDelayMs + 1));
+      }
+      this.trace.push(rt.now() + " " + token);
+      const result = send();
+      const response = result instanceof Promise ? await result : result;
+      if (this.network.bool((id === "tx" ? opts.txRestartRate : opts.restartRate) ?? 0)) {
+        if (id === "tx") await this.restartTx();
+        else if (id === "meta") this.restartMeta();
+        else this.restartRegion(id);
+      }
+      if (this.network.bool(opts.duplicateRate ?? 0)) {
+        this.trace.push("duplicate " + token);
+        await send();
+      }
+      if (!lost && this.network.bool(opts.dropRate ?? 0)) {
+        lost = true;
+        this.trace.push("lost " + token);
+        throw new ResponseLost(token);
+      }
+      return response;
+    });
+  }
+
+  readonly rpc: RegionRpc = <K extends RegionMethod>(id: string, method: K, ...args: Parameters<RegionKernel[K]>) => {
+    const req = args[0];
+    return this.dispatch(id, method,
+      () => Reflect.apply(this.region(id)[method], this.region(id), args) as ReturnType<RegionKernel[K]>,
+      req && "txId" in req ? req.txId : "");
+  };
+
+  readonly metaRpc: MetaRpc = {
+    routes: () => this.dispatch("meta", "routes", () => this.meta.routes()),
+    getCatalog: () => this.dispatch("meta", "getCatalog", () => this.meta.getCatalog()),
+    planDdl: (...args) => this.dispatch("meta", "planDdl", () => this.meta.planDdl(...args)),
+    reserveDdl: (...args) => this.dispatch("meta", "reserveDdl", () => this.meta.reserveDdl(...args), args[0]),
+    finishDdl: (...args) => this.dispatch("meta", "finishDdl", () => this.meta.finishDdl(...args), args[0]),
+    pendingDdlTxId: () => this.dispatch("meta", "pendingDdlTxId", () => this.meta.pendingDdlTxId()),
+    allocateRowidBlock: (...args) => this.dispatch("meta", "allocateRowidBlock", () => this.meta.allocateRowidBlock(...args)),
+    bumpRowidCounter: (...args) => this.dispatch("meta", "bumpRowidCounter", () => this.meta.bumpRowidCounter(...args)),
+    isRegionRetired: (id) => this.dispatch("meta", "isRegionRetired", () => this.meta.isRegionRetired(id)),
+    markRegionRetired: (id) => this.dispatch("meta", "markRegionRetired", () => this.meta.markRegionRetired(id)),
+  };
+
+  readonly txRpc: TxRpc = {
+    register: (...args) => this.dispatch("tx", "register", () => this.tx.register(...args), args[0]),
+    decideAbort: (id) => this.dispatch("tx", "decideAbort", () => this.tx.decideAbort(id), id),
+    decideCommit: (id, ts) => this.dispatch("tx", "decideCommit", () => this.tx.decideCommit(id, ts), id),
+    inquireOrAbortExpired: (id, now) => this.dispatch("tx", "inquireOrAbortExpired", () => this.tx.inquireOrAbortExpired(id, now), id),
+    driveFinalize: (id, reply) => this.dispatch("tx", "driveFinalize", () => this.tx.driveFinalize(id, this.rpc, this.metaRpc, reply), id),
+    forget: (id) => this.dispatch("tx", "forget", () => this.tx.forget(id), id),
   };
 
   async run<T>(task: Promise<T>): Promise<T> {
@@ -153,14 +220,23 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
         done = true;
       },
     );
-    for (let i = 0; !done; i++) {
-      if (i >= 100_000) throw Error("simulation stalled");
-      await this.rt.step();
+    this.running++;
+    try {
+      for (let i = 0; !done; i++) {
+        if (i >= 100_000) throw Error("simulation stalled");
+        // RPC の継続を流し切る前に次の期限アラームまで仮想時計を飛ばさない。
+        await new Promise<void>((resolve) => process.nextTick(resolve));
+        if (!done) await this.rt.step();
+      }
+      return await task;
+    } finally {
+      this.running--;
     }
-    return task;
   }
 
   close() {
+    this.closed = true;
+    this.tx.close();
     for (const node of this.nodes.values()) node.db.close();
     this.txDb.close();
     this.metaDb.close();

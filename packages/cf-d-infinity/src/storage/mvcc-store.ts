@@ -1,9 +1,9 @@
 import { compareBytes, nextKeyAfter } from "../codec/key";
 import { decodeRow, encodeRow } from "../codec/row";
 import type { KeySpan, SyncKvCursor, SyncMvccReadable, WriteOp } from "../contracts/phase1";
-import { SnapshotTooOldError } from "../errors";
+import { ResourceLimitError, SnapshotTooOldError } from "../errors";
 import { compareHlc, hlcZero, type HlcBytes } from "../hlc";
-import type { SqlBinding, SqliteKvBackend, SqlRow } from "./backend";
+import { MAX_SQLITE_VALUE_BYTES, type SqlBinding, type SqliteKvBackend, type SqlRow } from "./backend";
 
 export interface StorageFaults {
   flushByC?: boolean;
@@ -22,12 +22,15 @@ export interface WalEntry {
 
 // 既存の行形式でキーと値を交互に格納する。削除は NULL、長さ 0 の値は BLOB。
 export function encodeBatch(ops: readonly WriteOp[]): Uint8Array {
-  return encodeRow(
+  const batch = encodeRow(
     ops.flatMap((op) => [
       { tag: "blob" as const, value: op.key },
       op.kind === "put" ? { tag: "blob" as const, value: op.value } : null,
     ]),
   );
+  if (batch.byteLength > MAX_SQLITE_VALUE_BYTES)
+    throw new ResourceLimitError("Region WAL batch exceeds SQLite BLOB limit");
+  return batch;
 }
 
 export function decodeBatch(bytes: Uint8Array): WriteOp[] {
@@ -119,6 +122,7 @@ export class MvccStore implements SyncMvccReadable {
       g = this.active;
     if (!Number.isSafeInteger(seq)) throw RangeError("seq overflow");
     const batch = lastWrites(ops);
+    const encoded = encodeBatch(batch);
     for (const op of batch) {
       const prev = this.db.exec("SELECT commit_ts FROM latest WHERE key=?", op.key)[0];
       if (prev) {
@@ -137,7 +141,7 @@ export class MvccStore implements SyncMvccReadable {
         op.kind === "put" ? op.value : null,
       );
     }
-    this.db.exec(`INSERT INTO wal_${g} VALUES(?,?,?)`, seq, commitTs, encodeBatch(batch));
+    this.db.exec(`INSERT INTO wal_${g} VALUES(?,?,?)`, seq, commitTs, encoded);
     this.setMeta("seq", seq);
     if (seq - this.number("gen_start") + 1 >= this.genMax) this.createGeneration(g + 1);
     return seq;

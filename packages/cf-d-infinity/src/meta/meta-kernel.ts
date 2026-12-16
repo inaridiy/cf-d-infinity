@@ -7,14 +7,15 @@ import {
   type ColumnSchema,
   type IndexColumnSpec,
   type IndexSchema,
+  type NewColumnSpec,
   type NewIndexColumnRef,
   type PhysicalSlotSchema,
   type RegionDescriptor,
   type TableSchema,
 } from "../contracts/phase1";
-import { ConflictError, SqlError, StaleSchemaError } from "../errors";
+import { SqlError, StaleSchemaError } from "../errors";
 import type { SqliteKvBackend } from "../storage/backend";
-import { asciiFold, INT64_MAX } from "../value";
+import { applyAffinity, asciiFold, INT64_MAX } from "../value";
 
 interface CatalogState {
   schemaEpoch: number;
@@ -59,11 +60,22 @@ function resolve(columns: readonly ColumnSchema[], refs: readonly NewIndexColumn
   });
 }
 
+function column(spec: NewColumnSpec, columnId: number, slotIndex: number) {
+  if (columnId > 0xffff_ffff) throw new SqlError("catalog ID exhausted");
+  const defaultValue = applyAffinity(spec.defaultValue, spec.affinity);
+  return {
+    logical: { ...spec, columnId, slotIndex, defaultValue },
+    physical: { columnId, slotIndex, dropped: false, defaultValue },
+  };
+}
+
 function mutate(state: CatalogState, op: CatalogDdlMutation): boolean {
   const tables = state.tables;
   const same = (a: string, b: string) => asciiFold(a) === asciiFold(b);
   const find = (name: string) => tables.find((t) => same(t.name, name));
-  const owner = (name: string) => tables.find((t) => t.indexes.some((i) => same(i.name, name)));
+  // 制約索引は不変 ID で識別する。改名前の表名を含む内部名は利用者の名前を占有しない。
+  const userIndex = (i: IndexSchema) => (i.origin ?? "user") === "user";
+  const owner = (name: string) => tables.find((t) => t.indexes.some((i) => userIndex(i) && same(i.name, name)));
   const occupied = (name: string) => find(name) || owner(name);
   const table = (name: string) => {
     const match = find(name);
@@ -84,10 +96,9 @@ function mutate(state: CatalogState, op: CatalogDdlMutation): boolean {
       if (op.rowidMode === "hidden_rowid")
         physicalSlots.push({ slotIndex: 0, columnId: 0, dropped: false, defaultValue: null });
       const columns = op.columns.map((col, i) => {
-        const slotIndex = physicalSlots.length,
-          columnId = i + 1;
-        physicalSlots.push({ slotIndex, columnId, dropped: false, defaultValue: col.defaultValue });
-        return { ...col, columnId, slotIndex };
+        const { logical, physical } = column(col, i + 1, physicalSlots.length);
+        physicalSlots.push(physical);
+        return logical;
       });
       if (new Set(columns.map((c) => asciiFold(c.name))).size !== columns.length)
         throw new SqlError("duplicate column name");
@@ -97,13 +108,16 @@ function mutate(state: CatalogState, op: CatalogDdlMutation): boolean {
           : resolve(columns, op.pkColumns);
       const indexes: IndexSchema[] = [];
       for (const index of op.uniqueIndexes) {
-        if (occupied(index.name) || same(index.name, op.name) || indexes.some((i) => same(i.name, index.name)))
+        const origin = index.origin ?? "user";
+        if (origin === "user" && (occupied(index.name) || same(index.name, op.name) ||
+            indexes.some((i) => userIndex(i) && same(i.name, index.name))))
           throw new SqlError("duplicate index name");
         indexes.push({
           indexId: state.nextIndexId++,
           tableId,
           name: index.name,
           kind: index.kind,
+          origin,
           state: "public",
           keyColumns: resolve(columns, index.columns),
         });
@@ -127,20 +141,17 @@ function mutate(state: CatalogState, op: CatalogDdlMutation): boolean {
       const t = table(op.tableName);
       if (t.columns.some((c) => same(c.name, op.column.name)))
         throw new SqlError("duplicate column name: " + op.column.name);
-      const slotIndex = t.physicalSlots.length,
-        columnId = t.columns.length + 1;
+      const columnId = t.physicalSlots.reduce((max, slot) => Math.max(max, slot.columnId), 0) + 1;
+      const { logical, physical } = column(op.column, columnId, t.physicalSlots.length);
       replace(t, {
-        columns: [...t.columns, { ...op.column, columnId, slotIndex }],
-        physicalSlots: [
-          ...t.physicalSlots,
-          { columnId, slotIndex, dropped: false, defaultValue: op.column.defaultValue },
-        ],
+        columns: [...t.columns, logical],
+        physicalSlots: [...t.physicalSlots, physical],
       });
       break;
     }
     case "create_index": {
       if (occupied(op.name)) {
-        if (op.ifNotExists) return false;
+        if (op.ifNotExists && owner(op.name)) return false;
         throw new SqlError("index already exists: " + op.name);
       }
       const t = table(op.tableName);
@@ -152,6 +163,7 @@ function mutate(state: CatalogState, op: CatalogDdlMutation): boolean {
             tableId: t.tableId,
             name: op.name,
             kind: op.kind_,
+            origin: "user",
             state: "public",
             keyColumns: resolve(t.columns, op.columns),
           },
@@ -162,10 +174,12 @@ function mutate(state: CatalogState, op: CatalogDdlMutation): boolean {
     case "drop_index": {
       const t = owner(op.name);
       if (!t) {
+        if (tables.some((t) => t.indexes.some((i) => !userIndex(i) && same(i.name, op.name))))
+          throw new SqlError("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped");
         if (op.ifExists) return false;
         throw new SqlError("no such index: " + op.name);
       }
-      replace(t, { indexes: t.indexes.filter((i) => !same(i.name, op.name)) });
+      replace(t, { indexes: t.indexes.filter((i) => !userIndex(i) || !same(i.name, op.name)) });
       break;
     }
   }
@@ -186,7 +200,7 @@ export class MetaKernel {
       );
       db.exec("CREATE TABLE IF NOT EXISTS pending_ddl(tx_id TEXT PRIMARY KEY, candidate TEXT NOT NULL)");
       db.exec("CREATE TABLE IF NOT EXISTS retired_regions(id TEXT PRIMARY KEY)");
-      db.exec("CREATE TABLE IF NOT EXISTS rowids(table_id INTEGER PRIMARY KEY,last_id TEXT NOT NULL)");
+      db.exec("CREATE TABLE IF NOT EXISTS rowids(table_id INTEGER PRIMARY KEY,last_id TEXT NOT NULL,last_request TEXT)");
       if (!db.exec("SELECT 1 FROM catalog").length) {
         const routes = initialRoutes ?? [
           { regionId: "r0", routeEpoch: 1, span: { startKey: KEYSPACE_START, endKey: KEYSPACE_END } },
@@ -236,12 +250,18 @@ export class MetaKernel {
     if (state.schemaEpoch !== epoch) throw new StaleSchemaError(epoch, state.schemaEpoch);
     return mutate(state, op) ? { candidate: serialize(state), catalog: snapshot(state) } : null;
   }
+  pendingDdlTxId(): string | null {
+    return (this.db.exec("SELECT tx_id FROM pending_ddl")[0]?.tx_id as string | undefined) ?? null;
+  }
   reserveDdl(txId: string, epoch: number, candidate: string) {
-    this.db.transactionSync(() => {
+    return this.db.transactionSync(() => {
       const current = this.state().schemaEpoch;
       if (epoch !== current) throw new StaleSchemaError(epoch, current);
-      if (this.db.exec("SELECT 1 FROM pending_ddl").length) throw new ConflictError("concurrent DDL");
-      this.db.exec("INSERT INTO pending_ddl VALUES(?,?)", txId, candidate);
+      const blockingTxId = this.pendingDdlTxId();
+      if (blockingTxId !== null && blockingTxId !== txId)
+        return { ok: false, status: "blocked_by_ddl", blockingTxId } as const;
+      if (blockingTxId === null) this.db.exec("INSERT INTO pending_ddl VALUES(?,?)", txId, candidate);
+      return { ok: true } as const;
     });
   }
   finishDdl(txId: string, commit: boolean) {
@@ -254,25 +274,31 @@ export class MetaKernel {
   }
 
   private rowid(tableId: number) {
-    return BigInt(
-      (this.db.exec("SELECT last_id FROM rowids WHERE table_id=?", tableId)[0]?.last_id as string) ?? "0",
-    );
+    const row = this.db.exec("SELECT * FROM rowids WHERE table_id=?", tableId)[0];
+    return { last: BigInt((row?.last_id as string) ?? "0"), request: row?.last_request };
   }
-  private setRowid(tableId: number, last: bigint) {
+  private setRowid(tableId: number, last: bigint, request?: string) {
     if (last > INT64_MAX) throw new SqlError("rowid overflow", "SQLITE_FULL");
-    this.db.exec("INSERT OR REPLACE INTO rowids VALUES(?,?)", tableId, String(last));
+    this.db.exec("INSERT OR REPLACE INTO rowids VALUES(?,?,?)", tableId, String(last), request ?? null);
   }
-  allocateRowidBlock(tableId: number, count: number): bigint {
+  allocateRowidBlock(tableId: number, count: number, floor = 0n, request?: string): bigint {
     if (!Number.isSafeInteger(count) || count <= 0) throw RangeError("invalid rowid count");
     return this.db.transactionSync(() => {
-      const last = this.rowid(tableId);
-      this.setRowid(tableId, last + BigInt(count));
+      const current = this.rowid(tableId);
+      // 直前の採番の応答喪失では同じ範囲を返す。他の採番が進んでいれば欠番を許して新たに確保する。
+      if (request !== undefined && current.request === request) return current.last - BigInt(count) + 1n;
+      const last = current.last > floor ? current.last : floor;
+      this.setRowid(tableId, last + BigInt(count), request);
       return last + 1n;
     });
   }
   bumpRowidCounter(tableId: number, rowid: bigint) {
     this.db.transactionSync(() => {
-      if (rowid > this.rowid(tableId)) this.setRowid(tableId, rowid);
+      if (rowid > this.rowid(tableId).last) this.setRowid(tableId, rowid);
     });
   }
 }
+
+export type MetaRpc = {
+  [K in keyof MetaKernel]: (...args: Parameters<MetaKernel[K]>) => Promise<ReturnType<MetaKernel[K]>>;
+};

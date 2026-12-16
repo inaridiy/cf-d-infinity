@@ -1,23 +1,14 @@
-// 未修正欠陥の再現 (正しい振る舞いを表明する)。
-//
-// 不変条件 I4 (DDL の公開) と SqlEngine のセッション契約 (autocommit 文は StaleSchemaError を内部で再試行する)。
-// 持ち主: `DistributedTxnClient` / `MetaDO` のカタログ公開と `SqlEngine` の再試行の境界 (Lane 1-A ⇔ 1-B)。
-//
-// Q7 は DDL を「全 Region の ACK 後に MetaDO が公開」する。その間、確定済みの Region は新 epoch を名乗るが、
-// `getCatalog()` は旧 epoch を返し続ける。SqlEngine は待たずに 3 回だけ再取得するため、全て同じ旧 epoch で失敗し、
-// autocommit 文に StaleSchemaError が漏れる。並行試験 (distributed-sql-concurrent.test.ts の DDL シナリオ) で
-// seed 1 から見つかった。読取が intent に阻まれたときに TxDO の決定を引いて確定を配り切るのと同じく、
-// 新しい epoch の DDL が決定済みなら公開まで進めてから再束縛するのが正しい振る舞い。
-// 直し方 (クライアントによる DDL の解決か、再試行の待ち) は Q7 に触れるため持ち主の判断が要る。
+// I4 / Q7。並行試験の seed 1 で、Region の部分確定と MetaDO の公開の間に
+// 古いカタログだけで再試行を使い切っていた。新しい epoch を見たら決定を公開まで進める。
 
 import { expect, it } from "vitest";
-import type { CatalogDdlMutation } from "../../src/contracts/phase1";
-import { runV2Coprocessor } from "../../src/exec/coprocessor";
-import { SqlEngine } from "../../src/exec/engine";
-import { compareHlc, nextHlcAfter } from "../../src/hlc";
-import type { V2CoprocessorPlan } from "../../src/sql/plan";
-import { sqlInt } from "../../src/value";
-import { SimCluster } from "../sim/sim-cluster";
+import type { CatalogDdlMutation } from "../src/contracts/phase1";
+import { runV2Coprocessor } from "../src/exec/coprocessor";
+import { SqlEngine } from "../src/exec/engine";
+import { compareHlc, nextHlcAfter } from "../src/hlc";
+import type { V2CoprocessorPlan } from "../src/sql/plan";
+import { sqlInt } from "../src/value";
+import { success, SimCluster } from "./sim/sim-cluster";
 
 const addColumn: CatalogDdlMutation = {
   kind: "add_column",
@@ -44,7 +35,7 @@ it("DDL が一方の Region で確定し MetaDO の公開前でも、autocommit 
     c.meta.reserveDdl(txId, epoch, plan.candidate);
     const prepTs = routes.map(
       (r) =>
-        c.region(r.regionId).prepare2pc({
+        success(c.region(r.regionId).prepare2pc({
           txId,
           readTs,
           routeEpoch: r.routeEpoch,
@@ -53,7 +44,7 @@ it("DDL が一方の Region で確定し MetaDO の公開前でも、autocommit 
           newSchemaEpoch: epoch + 1,
           readSpans: [r.span],
           writeOps: [],
-        }).prepTs,
+        })).prepTs,
     );
     const commitTs = nextHlcAfter(prepTs.sort(compareHlc)[1]!);
     c.tx.decideCommit(txId, commitTs);

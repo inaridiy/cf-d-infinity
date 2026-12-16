@@ -40,13 +40,13 @@ export interface PrepareRequest extends CommitRequest {
   newSchemaEpoch?: number;
 }
 export type Decision = { decision: "commit"; commitTs: HlcBytes } | { decision: "abort" };
-export type ReadResult<T> =
-  | { status: "ok"; value: T }
-  | {
-      status: "blocked_by_intent";
-      blockingTxIds: string[];
-      blockingRegionId: string;
-    };
+interface IntentBlockers {
+  status: "blocked_by_intent";
+  blockingTxIds: string[];
+  blockingRegionId: string;
+}
+export type ReadResult<T> = { status: "ok"; value: T } | IntentBlockers;
+type WriteResult<T> = ({ ok: true } & T) | ({ ok: false } & IntentBlockers);
 
 export const point = (key: Uint8Array): KeySpan => ({ startKey: key, endKey: nextKeyAfter(key) });
 
@@ -202,14 +202,16 @@ export class RegionKernel {
     });
   }
 
-  private validate(req: CommitRequest, writes: KeySpan[]) {
-    if (
-      this.db.exec("SELECT 1 FROM prepared WHERE next_epoch IS NOT NULL LIMIT 1").length ||
-      this.blockers(writes, true).length ||
-      this.blockers(req.readSpans, false).length
-    ) {
-      throw new ConflictError("conflicting intent");
+  private validate(req: CommitRequest, writes: KeySpan[], ddl = false): WriteResult<{ ts: HlcBytes }> {
+    // DDL は全予約と排他。空の DDL も next_epoch だけで後続の書込を止める。
+    const fences = this.db.exec("SELECT tx_id FROM prepared" + (ddl ? "" : " WHERE next_epoch IS NOT NULL"));
+    const ids = new Set(fences.map((r) => r.tx_id as string));
+    if (!ddl) {
+      for (const id of this.blockers(writes, true)) ids.add(id);
+      for (const id of this.blockers(req.readSpans, false)) ids.add(id);
     }
+    if (ids.size)
+      return { ok: false, status: "blocked_by_intent", blockingTxIds: [...ids], blockingRegionId: this.owner.regionId };
     const ts = this.hlc.observe(req.readTs);
     for (const span of req.readSpans) {
       if (this.faults.noEmptyCheck) {
@@ -225,7 +227,7 @@ export class RegionKernel {
     for (const span of writes) {
       if (this.store.changedSince(span, req.readTs)) throw new ConflictError("write key changed");
     }
-    return ts;
+    return { ok: true, ts };
   }
 
   private ended(txId: string): Decision | undefined {
@@ -247,18 +249,20 @@ export class RegionKernel {
     return result;
   }
 
-  commit1pc(req: CommitRequest) {
+  commit1pc(req: CommitRequest): WriteResult<{ commitTs: HlcBytes }> {
     return this.atomic(() => {
       this.active();
       const prior = this.ended(req.txId);
-      if (prior?.decision === "commit") return { commitTs: prior.commitTs };
+      if (prior?.decision === "commit") return { ok: true, commitTs: prior.commitTs };
       if (prior || this.prepared(req.txId)) throw new ConflictError("transaction already registered");
       const writes = req.writeOps.map((op) => point(op.key));
       this.check(req, [...req.readSpans, ...writes]);
-      const commitTs = this.validate(req, writes);
+      const check = this.validate(req, writes);
+      if (!check.ok) return check;
+      const commitTs = check.ts;
       this.store.installInTransaction(commitTs, req.writeOps);
       this.finish(req.txId, { decision: "commit", commitTs });
-      return { commitTs };
+      return { ok: true, commitTs };
     });
   }
 
@@ -266,7 +270,7 @@ export class RegionKernel {
     return this.db.exec("SELECT * FROM prepared WHERE tx_id=?", txId)[0];
   }
 
-  prepare2pc(req: PrepareRequest) {
+  prepare2pc(req: PrepareRequest): WriteResult<{ prepTs: HlcBytes }> {
     return this.atomic(() => {
       const { txId, readSpans, newSchemaEpoch } = req;
       const ops = lastWrites(req.writeOps);
@@ -274,12 +278,16 @@ export class RegionKernel {
       this.check(req, [...readSpans, ...writes]);
       if (this.ended(txId)) throw new ConflictError("transaction ended");
       const prev = this.prepared(txId);
-      if (prev) return { prepTs: prev.prep_ts as HlcBytes };
+      if (prev) return { ok: true, prepTs: prev.prep_ts as HlcBytes };
       // Q7 の DDL は全参加者で排他的に予約する。旧 epoch の予約は運ばない。
-      if (newSchemaEpoch !== undefined && (newSchemaEpoch !== this.schemaEpoch + 1 || this.hasIntents())) {
+      if (newSchemaEpoch !== undefined && newSchemaEpoch !== this.schemaEpoch + 1) {
         throw new ConflictError("schema fence");
       }
-      const prepTs = this.validate(req, writes);
+      const check = this.validate(req, writes, newSchemaEpoch !== undefined);
+      if (!check.ok) return check;
+      const prepTs = check.ts;
+      // intent 単体が収まっても、確定時の WAL 全体が上限を超えれば決定を配り切れない。
+      encodeBatch(ops);
       this.db.exec("INSERT INTO prepared VALUES(?,?,?)", txId, prepTs, newSchemaEpoch ?? null);
       const reserve = (s: KeySpan, op?: WriteOp) => {
         this.db.exec(
@@ -295,7 +303,7 @@ export class RegionKernel {
       };
       if (!this.faults.noReadIntent) for (const s of readSpans) reserve(s);
       ops.forEach((op, i) => reserve(writes[i]!, op));
-      return { prepTs };
+      return { ok: true, prepTs };
     });
   }
 

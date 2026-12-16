@@ -131,3 +131,17 @@ it("Q1 の参照履歴と GC 境界以上の全時刻を照合する", () => {
     db.close();
   }
 });
+
+it("DO SQLite の束縛数・SQL 文長・TEXT/BLOB 長の境界はバイト単位", () => {
+  const db = new SqliteBackend();
+  const query = (n: number) => db.exec("SELECT " + Array(n).fill("?").join(","), ...Array(n).fill(0));
+  expect(query(100)).toHaveLength(1);
+  expect(() => query(101)).toThrow(/100/);
+  const sql = "SELECT 1 --".padEnd(100_000);
+  expect(db.exec(sql)).toHaveLength(1);
+  expect(() => db.exec(sql.slice(0, -1) + "あ")).toThrow(/100000/);
+  expect(db.exec("SELECT length(?) AS n", new Uint8Array(2_200_000))[0]?.n).toBe(2_200_000);
+  expect(() => db.exec("SELECT ?", new Uint8Array(2_200_001))).toThrow(/too big/);
+  expect(() => db.exec("SELECT ?", "あ".repeat(733_334))).toThrow(/too big/);
+  db.close();
+});

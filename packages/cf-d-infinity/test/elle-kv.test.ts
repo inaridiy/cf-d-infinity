@@ -1,9 +1,10 @@
 import { expect, it } from "vitest";
-import { nextKeyAfter } from "../src/codec/key";
+import { compareBytes, encodeGlobalIndexKey, encodeUniqueIndexKey, nextKeyAfter } from "../src/codec/key";
 import type { WriteOp } from "../src/contracts/phase1";
 import { ConflictError } from "../src/errors";
 import { hlcToBigInt } from "../src/hlc";
 import { decodeBatch } from "../src/storage/mvcc-store";
+import { sqlInt } from "../src/value";
 import { SimCluster } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
 
@@ -102,7 +103,15 @@ it("オラクルは実際に write skew の循環と片側だけの適用を区�
   expect(() => checkHistory(pair, wal)).toThrow(/atomicOutcome/);
 });
 
-const key = (i: number) => Uint8Array.of(0x64, 8 + 16 * i);
+// d/ を 2 分割し、同じ索引の途中でも g/ と u/ をそれぞれ 2 分割する。
+const keys = Array.from({ length: 16 }, (_, i) => {
+  if (i < 8) return Uint8Array.of(0x64, 8 + 32 * i);
+  const tuple = [sqlInt(BigInt(i))];
+  return i < 12 ? encodeGlobalIndexKey(1, 1, tuple, tuple) : encodeUniqueIndexKey(1, 2, tuple, []);
+});
+const key = (i: number) => keys[i]!;
+const indexOf = (k: Uint8Array) => keys.findIndex((b) => compareBytes(b, k) === 0);
+const owner = (i: number) => i < 8 ? Math.floor(i / 4) : 2 + Math.floor((i - 8) / 2);
 const cell = (v: Uint8Array | null) => (v === null ? null : v[0]! * 256 + v[1]!);
 const encode = (i: number, v: Cell): WriteOp =>
   v === null
@@ -112,12 +121,15 @@ const encode = (i: number, v: Cell): WriteOp =>
 async function scenario(seed: number) {
   const c = new SimCluster({
     seed,
-    regions: 4,
+    regions: 2,
+    indexCuts: [key(10), key(14)],
+    maxBatchRows: 2,
     skewMs: [160, -80, 40, -120],
     maxDelayMs: 5,
     duplicateRate: 0.15,
     dropRate: 0.25,
     restartRate: 0.04,
+    txRestartRate: 0.04,
     genMaxBatches: 4,
   });
   const rng = new SeededRng(seed + 1000);
@@ -161,7 +173,7 @@ async function scenario(seed: number) {
             { startKey: key(lo), endKey: nextKeyAfter(key(hi)) },
             { reverse: rng.bool() },
           )) {
-            const n = (row.key[1]! - 8) / 16;
+            const n = indexOf(row.key);
             if (!reads.has(n) || reads.get(n) !== null) throw Error("invalid scan");
             reads.set(n, cell(row.value));
           }
@@ -183,7 +195,7 @@ async function scenario(seed: number) {
       });
       // 応答直後に解決 RPC を経ず参加者を直接調べる。後続上書きがあっても確定時点は読める。
       for (const [i, value] of writes) {
-        const r = c.region("r" + Math.floor(i / 4));
+        const r = c.region("r" + owner(i));
         if (hlcToBigInt(r.current()) < hlcToBigInt(commitTs) || cell(r.store.get(key(i), commitTs)) !== value) {
           throw Error("postCommitVisible " + id);
         }
@@ -212,16 +224,16 @@ async function scenario(seed: number) {
     await c.run(workload());
     await c.rt.drain();
     const wal = new Map<number, Version[]>();
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 6; i++) {
       const region = c.region("r" + i);
       expect(region.hasIntents()).toBe(false);
       const entries = region.store.readUnflushedWal(0, 1000);
       for (const [pos, entry] of entries.entries()) {
         expect(entry.seq).toBe(pos + 1);
         for (const op of decodeBatch(entry.batch)) {
-          const k = (op.key[1]! - 8) / 16,
+          const k = indexOf(op.key),
             ts = hlcToBigInt(entry.commitTs);
-          expect(Math.floor(k / 4)).toBe(i);
+          expect(owner(k)).toBe(i);
           const writer = history.find((h) => h.commitTs === ts && h.writes.has(k))?.id;
           if (writer === undefined) throw Error("unacknowledged write");
           if (!wal.has(k)) wal.set(k, []);
@@ -233,7 +245,7 @@ async function scenario(seed: number) {
     const graph = checkHistory(history, wal);
     const edges = new Set([...graph.values()].flatMap((g) => [...g.values()]));
     expect(edges).toEqual(new Set(["ww", "wr", "rw"]));
-    for (const label of ["duplicate", "lost", "restart r", "restart tx"])
+    for (const label of ["duplicate", "lost r", "lost tx", "lost meta", "restart r", "restart tx"])
       expect(c.trace.some((t) => t.startsWith(label))).toBe(true);
     return { history, trace: c.trace };
   } finally {
@@ -242,7 +254,7 @@ async function scenario(seed: number) {
 }
 
 const seeds = process.env.ELLE_SEEDS?.split(",").map(Number) ?? [1, 2, 3, 4, 5, 6, 7, 8];
-it.each(seeds)("4 Region の決定的並行履歴 seed %i", async (seed) => {
+it.each(seeds)("d/g/u にまたがる 6 Region の決定的並行履歴 seed %i", async (seed) => {
   const result = await scenario(seed);
   if (seed === 1) expect(await scenario(seed)).toEqual(result);
 });

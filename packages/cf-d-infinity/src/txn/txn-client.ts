@@ -1,6 +1,5 @@
-import type { Batch } from "../batch";
-import { compareBytes, encodeDataRowKey, slot16Of } from "../codec/key";
-import { decodeRow } from "../codec/row";
+import { DEFAULT_BATCH_SIZE, type Batch } from "../batch";
+import { compareBytes, decodeKeyValue, encodeDataRowKey, KEY_PREFIX_DATA, nextKeyAfter, slot16Of } from "../codec/key";
 import type {
   CatalogDdlMutation,
   CatalogSnapshot,
@@ -14,21 +13,21 @@ import type {
   TxnHandle,
   WriteOp,
 } from "../contracts/phase1";
-import { ConflictError, SqlError } from "../errors";
+import { ConflictError, SqlError, StaleSchemaError } from "../errors";
 import { compareHlc, nextHlcAfter, type HlcBytes } from "../hlc";
 import { ddlWrites, header, wholeSpace } from "../meta/ddl-kv";
-import type { MetaKernel } from "../meta/meta-kernel";
+import type { MetaRpc } from "../meta/meta-kernel";
 import { point, type ReadResult, type RegionRpc } from "../region/region-kernel";
 import type { Runtime } from "../runtime";
 import { lastWrites } from "../storage/mvcc-store";
 import { sqlInt } from "../value";
-import { deliver, type TxDO } from "./txdo";
+import type { TxRpc } from "./txdo";
 
 export interface TxnServices {
   readonly runtime: Runtime;
   readonly rpc: RegionRpc;
-  readonly meta: MetaKernel;
-  readonly tx: TxDO;
+  readonly meta: MetaRpc;
+  readonly tx: TxRpc;
   readonly maxBatchRows?: number;
   readonly intentTtlMs?: number;
 }
@@ -64,7 +63,10 @@ function maxTs(times: HlcBytes[]) {
 }
 
 export class DistributedTxnClient implements TxnClient {
-  constructor(private readonly services: TxnServices) {}
+  constructor(private readonly services: TxnServices) {
+    const size = services.maxBatchRows ?? DEFAULT_BATCH_SIZE;
+    if (!Number.isSafeInteger(size) || size < 1) throw RangeError("maxBatchRows");
+  }
   async getCatalog() {
     return this.services.meta.getCatalog();
   }
@@ -76,20 +78,19 @@ export class DistributedTxnClient implements TxnClient {
   }
   private async open(readOnly: boolean, minReadTs?: HlcBytes) {
     const { meta, rpc } = this.services;
-    const catalog = meta.getCatalog(),
-      routes = meta.routes();
+    const [catalog, routes] = await Promise.all([meta.getCatalog(), meta.routes()]);
     // Q2 の共通 T を全所有者に伝える。中央 TSO を置かず、直前の別セッションの確定も含める。
-    const times = await Promise.all(routes.map((r) => deliver(() => rpc(r.regionId, "issue"))));
+    const times = await Promise.all(routes.map((r) => rpc(r.regionId, "issue")));
     if (minReadTs) times.push(nextHlcAfter(minReadTs));
     const readTs = maxTs(times);
-    await Promise.all(routes.map((r) => deliver(() => rpc(r.regionId, "issue", readTs))));
+    await Promise.all(routes.map((r) => rpc(r.regionId, "issue", readTs)));
     return new DistributedTxnHandle(this.services, catalog, routes, readTs, readOnly);
   }
 
   async executeDdl(op: CatalogDdlMutation): Promise<CatalogSnapshot> {
     const handle = await this.open(false);
     try {
-      const plan = this.services.meta.planDdl(op, handle.catalog.schemaEpoch);
+      const plan = await this.services.meta.planDdl(op, handle.catalog.schemaEpoch);
       if (!plan) return handle.catalog;
       if (op.kind === "drop_table" || op.kind === "drop_index" || op.kind === "create_index") {
         handle.stageWrites(await ddlWrites(handle, plan.catalog));
@@ -102,10 +103,15 @@ export class DistributedTxnClient implements TxnClient {
   }
 }
 
+type Blocked =
+  | Extract<ReadResult<never>, { status: "blocked_by_intent" }>
+  | Extract<Awaited<ReturnType<MetaRpc["reserveDdl"]>>, { ok: false }>;
+type Reply = { ok: true } | { status: "ok" } | Blocked;
 type ReadOptions = { recordReadSpan?: boolean };
 class DistributedTxnHandle implements TxnHandle {
   private readonly writes: WriteOp[] = [];
   private readonly reads: KeySpan[] = [];
+  private readonly maxWrittenRowid = new Map<number, bigint>();
   private closed = false;
 
   constructor(
@@ -129,20 +135,52 @@ class DistributedTxnHandle implements TxnHandle {
     return { readTs: this.readTs, routeEpoch: r.routeEpoch, schemaEpoch: this.catalog.schemaEpoch };
   }
 
-  private async read<T>(run: () => Promise<ReadResult<T>>): Promise<T> {
-    const s = this.services;
-    for (let retry = 0; retry < 4; retry++) {
-      this.checkOpen();
-      const result = await deliver(run);
-      if (result.status === "ok") return result.value;
-      for (const txId of result.blockingTxIds) {
-        const out = s.tx.inquireOrAbortExpired(txId, s.runtime.now());
-        if (out.state === "open") throw new ConflictError("live write intent");
-        if (out.participants.length) await s.tx.driveFinalize(txId, s.rpc, s.meta);
-        else await deliver(() => s.rpc(result.blockingRegionId, "finalize2pc", { txId, decision: "abort" }));
-      }
+  // Q2 の no-wait。生きた取引を待たず、決定済みなら全参加者とカタログまで確定を進める。
+  private async resolveBlockers(ids: readonly string[], regionId?: string) {
+    const { tx, rpc, runtime } = this.services;
+    for (const txId of ids) {
+      const out = await tx.inquireOrAbortExpired(txId, runtime.now());
+      if (out.state === "open") throw new ConflictError("live intent");
+      if (out.participants.length) await tx.driveFinalize(txId);
+      else if (regionId) await rpc(regionId, "finalize2pc", { txId, decision: "abort" });
+      else await this.services.meta.finishDdl(txId, false);
     }
-    throw new ConflictError("read repeatedly blocked");
+  }
+
+  private async resolving<T extends Reply>(run: () => Promise<T>): Promise<Exclude<T, Blocked>>;
+  private async resolving(run: () => Promise<Reply>): Promise<Exclude<Reply, Blocked>> {
+    for (let attempt = 0; attempt < 32; attempt++) {
+      let result;
+      try {
+        result = await run();
+      } catch (e) {
+        if (e instanceof StaleSchemaError && e.actualEpoch > this.catalog.schemaEpoch) {
+          // Q7 の一部適用中は公開を完了してから、古いハンドルを破棄し SQL 層に再束縛させる。
+          // 既に公開済みで後続の別 DDL が open のときは ConflictError を飲み込んで StaleSchemaError を保つ。
+          const id = await this.services.meta.pendingDdlTxId();
+          if (id !== null) {
+            try {
+              await this.resolveBlockers([id]);
+            } catch (resolveErr) {
+              if (!(resolveErr instanceof ConflictError)) throw resolveErr;
+            }
+          }
+        }
+        throw e;
+      }
+      if ("blockingTxIds" in result) await this.resolveBlockers(result.blockingTxIds, result.blockingRegionId);
+      else if ("blockingTxId" in result) await this.resolveBlockers([result.blockingTxId]);
+      else return result;
+    }
+    throw new ConflictError("repeatedly blocked by intents");
+  }
+
+  private async read<T>(run: () => Promise<ReadResult<T>>): Promise<T> {
+    const result = await this.resolving(() => {
+      this.checkOpen();
+      return run();
+    });
+    return result.value;
   }
 
   hasStagedWrites() {
@@ -155,12 +193,14 @@ class DistributedTxnHandle implements TxnHandle {
     this.checkOpen();
     if (this.readOnly) throw new SqlError("read-only transaction");
     for (const op of ops) if (!contains(wholeSpace, op.key)) throw RangeError("outside keyspace");
-    for (const op of ops)
+    for (const op of ops) {
+      this.trackRowid(op);
       this.writes.push(
         op.kind === "put"
           ? { kind: "put", key: op.key.slice(), value: op.value.slice() }
           : { kind: "delete", key: op.key.slice() },
       );
+    }
   }
   createSavepoint() {
     this.checkOpen();
@@ -172,13 +212,17 @@ class DistributedTxnHandle implements TxnHandle {
       throw RangeError("invalid savepoint");
     // 読んだ値による分岐は巻き戻せないので検証対象は減らさない。
     this.writes.length = marker;
+    this.maxWrittenRowid.clear();
+    for (const op of this.writes) this.trackRowid(op);
   }
 
   async allocateRowid(tableId: number) {
     this.checkOpen();
     const pk = this.catalog.tablesById.get(tableId)?.pkColumns[0];
     for (;;) {
-      const id = this.services.meta.allocateRowidBlock(tableId, 1);
+      const id = await this.services.meta.allocateRowidBlock(
+        tableId, 1, this.maxWrittenRowid.get(tableId), this.services.runtime.uuid(),
+      );
       if (!pk) return id;
       const value = sqlInt(id);
       const key = encodeDataRowKey(slot16Of(value, pk.collation), tableId, [value], [pk.dir], [pk.collation]);
@@ -199,29 +243,40 @@ class DistributedTxnHandle implements TxnHandle {
     opts: ReadOptions & { reverse?: boolean; limit?: number } = {},
   ): AsyncIterable<KvEntry> {
     const ranges = this.record([span], opts);
-    const overlay = lastWrites(this.writes);
+    const { reverse } = opts;
+    const limit = this.services.maxBatchRows ?? DEFAULT_BATCH_SIZE;
+    const order = (a: Uint8Array, b: Uint8Array) => reverse ? compareBytes(b, a) : compareBytes(a, b);
+    const overlay = lastWrites(this.writes).sort((a, b) => order(a.key, b.key));
     let remaining = opts.limit ?? Infinity;
-    const routes = opts.reverse ? [...this.routes].reverse() : this.routes;
-    for (const r of routes) {
+    for (const r of reverse ? [...this.routes].reverse() : this.routes) {
       if (remaining <= 0) return;
       const [part] = clip(ranges, r.span);
       if (!part) continue;
       const ops = overlay.filter((w) => contains(part, w.key));
-      // 削除で穴が開く分を余計に読む。上限を適用するのは重ね合わせた後。
-      const limit = opts.limit === undefined ? undefined : remaining + ops.length;
-      const rows = await this.read(() =>
-        this.services.rpc(r.regionId, "scan", { ...this.request(r), span: part, reverse: opts.reverse, limit }),
-      );
-      const merged = new Map(rows.map((row) => [row.key.join(","), row]));
-      for (const op of ops) {
-        const k = op.key.join(",");
-        if (op.kind === "delete") merged.delete(k);
-        else merged.set(k, { key: op.key.slice(), value: op.value.slice() });
-      }
-      const sorted = [...merged.values()].sort((a, b) => compareBytes(a.key, b.key));
-      for (const row of opts.reverse ? sorted.reverse() : sorted) {
-        if (remaining-- <= 0) return;
-        yield row;
+      let j = 0, { startKey, endKey } = part;
+      for (;;) {
+        const req = { ...this.request(r), span: { startKey, endKey }, reverse, limit };
+        const rows = await this.read(() => this.services.rpc(r.regionId, "scan", req));
+        if (rows.length) {
+          const last = rows.at(-1)!.key;
+          if (reverse) endKey = last.slice();
+          else startKey = nextKeyAfter(last);
+        }
+        const done = rows.length < limit || compareBytes(startKey, endKey) >= 0;
+        // ページ末尾より先の未確定書込は次のページと比較する。同じキーでは未確定側を優先する。
+        let i = 0;
+        while (i < rows.length || (done && j < ops.length)) {
+          const row = rows[i], op = ops[j];
+          const cmp = !row ? -1 : !op ? 1 : order(op.key, row.key);
+          if (cmp >= 0) i++;
+          if (cmp <= 0 && op) {
+            j++;
+            if (op.kind === "delete") continue;
+            yield { key: op.key.slice(), value: op.value.slice() };
+          } else yield row!;
+          if (--remaining <= 0) return;
+        }
+        if (done) break;
       }
     }
   }
@@ -232,10 +287,12 @@ class DistributedTxnHandle implements TxnHandle {
     opts: ReadOptions = {},
   ): AsyncIterable<Batch> {
     const ranges = this.record(spans, opts);
-    for (const r of this.routes) {
+    const parts = this.routes.flatMap((r) => {
       const readSpans = clip(ranges, r.span);
-      if (!readSpans.length) continue;
-      const plan = buildPlanForRegion(r.span);
+      return readSpans.length ? [{ r, readSpans, plan: buildPlanForRegion(r.span) }] : [];
+    });
+    if (parts[0]?.plan.reverse) parts.reverse();
+    for (const { r, readSpans, plan } of parts) {
       let resumeKey: Uint8Array | null = null;
       do {
         const req = { ...this.request(r), readSpans, plan, resumeKey, maxBatchRows: this.services.maxBatchRows };
@@ -248,19 +305,15 @@ class DistributedTxnHandle implements TxnHandle {
     }
   }
 
-  // 明示 IPK で採番を追い越すときも、決定後の例外で確定結果を曖昧にしないよう先に予約する。
-  private reserveRowids(ops: readonly WriteOp[]) {
-    const max = new Map<number, bigint>();
-    for (const op of ops) {
-      if (op.kind !== "put") continue;
-      const h = header(op.key);
-      if (!h || h.indexId !== 0) continue;
-      const t = this.catalog.tablesById.get(h.tableId);
-      if (!t || t.rowidMode === "without_rowid") continue;
-      const v = decodeRow(op.value)[t.pkColumns[0]!.slotIndex];
-      if (v?.tag === "int" && v.value > (max.get(t.tableId) ?? 0n)) max.set(t.tableId, v.value);
-    }
-    for (const [tableId, last] of max) this.services.meta.bumpRowidCounter(tableId, last);
+  private trackRowid(op: WriteOp) {
+    if (op.kind !== "put" || op.key[0] !== KEY_PREFIX_DATA) return;
+    const h = header(op.key);
+    if (!h || h.indexId !== 0) return;
+    const t = this.catalog.tablesById.get(h.tableId);
+    if (!t || t.rowidMode === "without_rowid") return;
+    const { value } = decodeKeyValue(op.key, h.tupleOffset, t.pkColumns[0]!.dir);
+    if (value?.tag === "int" && value.value > (this.maxWrittenRowid.get(t.tableId) ?? 0n))
+      this.maxWrittenRowid.set(t.tableId, value.value);
   }
 
   async commit() {
@@ -289,14 +342,18 @@ class DistributedTxnHandle implements TxnHandle {
         },
       }))
       .filter((p) => p.req.writeOps.length || p.req.readSpans.length);
-    if (!candidate) this.reserveRowids(writes);
+    // 明示値で採番を追い越した分は不可逆な決定より前に予約する。
+    if (!candidate) {
+      for (const [tableId, last] of this.maxWrittenRowid) await s.meta.bumpRowidCounter(tableId, last);
+    }
     if (parts.length === 1 && !candidate) {
       const p = parts[0]!;
-      return deliver(() => s.rpc(p.regionId, "commit1pc", p.req));
+      const { commitTs } = await this.resolving(() => s.rpc(p.regionId, "commit1pc", p.req));
+      return { commitTs };
     }
     const expiresAtMs = s.runtime.now() + (s.intentTtlMs ?? 30_000);
     const epoch = this.catalog.schemaEpoch;
-    s.tx.register(
+    await s.tx.register(
       txId,
       this.readTs,
       parts.map((p) => p.regionId),
@@ -305,10 +362,10 @@ class DistributedTxnHandle implements TxnHandle {
     );
     let commitTs: HlcBytes;
     try {
-      if (candidate) s.meta.reserveDdl(txId, epoch, candidate);
+      if (candidate) await this.resolving(() => s.meta.reserveDdl(txId, epoch, candidate));
       const prepared = await Promise.all(
         parts.map((p) =>
-          deliver(() =>
+          this.resolving(() =>
             s.rpc(p.regionId, "prepare2pc", {
               ...p.req,
               expiresAtMs,
@@ -318,17 +375,17 @@ class DistributedTxnHandle implements TxnHandle {
         ),
       );
       commitTs = nextHlcAfter(maxTs([this.readTs, ...prepared.map((p) => p.prepTs)]));
-      s.tx.decideCommit(txId, commitTs);
+      await s.tx.decideCommit(txId, commitTs);
     } catch (e) {
-      const outcome = s.tx.decideAbort(txId);
-      await s.tx.driveFinalize(txId, s.rpc, s.meta);
-      s.tx.forget(txId);
+      const outcome = await s.tx.decideAbort(txId);
+      await s.tx.driveFinalize(txId);
+      await s.tx.forget(txId);
       if (outcome.state === "committed") return { commitTs: outcome.commitTs };
       throw e;
     }
     // ここからは不可逆。応答喪失時も abort に戻さず、同じ決定を再送する。
-    await s.tx.driveFinalize(txId, s.rpc, s.meta, true);
-    s.tx.forget(txId);
+    await s.tx.driveFinalize(txId, true);
+    await s.tx.forget(txId);
     return { commitTs };
   }
   async rollback() {

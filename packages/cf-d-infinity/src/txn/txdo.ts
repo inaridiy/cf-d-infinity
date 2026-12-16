@@ -1,5 +1,7 @@
 import { ConflictError, NotOwnerError } from "../errors";
 import { compareHlc, type HlcBytes } from "../hlc";
+import type { MetaRpc } from "../meta/meta-kernel";
+import type { Runtime } from "../runtime";
 import type { Decision, RegionRpc } from "../region/region-kernel";
 import type { SqliteKvBackend } from "../storage/backend";
 
@@ -11,10 +13,17 @@ type Outcome =
   | { state: "committed"; commitTs: HlcBytes; participants: string[] }
   | { state: "aborted"; participants: string[] };
 type Inquiry = Outcome | { state: "open" };
-interface RecoveryMeta {
-  isRegionRetired(regionId: string): boolean;
-  finishDdl(txId: string, commit: boolean): void;
+interface TxAlarm {
+  runtime: Runtime;
+  finalize(txId: string): void;
 }
+
+type TxMethod = "register" | "decideCommit" | "decideAbort" | "inquireOrAbortExpired" | "forget";
+export type TxRpc = {
+  [K in TxMethod]: (...args: Parameters<TxDO[K]>) => Promise<ReturnType<TxDO[K]>>;
+} & {
+  driveFinalize(txId: string, replyToClient?: boolean): Promise<void>;
+};
 
 // 適用後に応答だけを失った RPC は同じ ID のまま再送する。
 export class ResponseLost extends Error {}
@@ -30,13 +39,16 @@ export async function deliver<T>(send: () => Promise<T>): Promise<T> {
 
 // tx_id ごとに移動しない決定を一つだけ持つ。ACK は決定と同じ SQLite に記録する。
 export class TxDO {
+  private readonly timers = new Map<string, unknown>();
+
   constructor(
     private readonly db: SqliteKvBackend,
     readonly faults: TxFaults = {},
+    private readonly alarm: TxAlarm,
   ) {
     db.transactionSync(() => {
       db.exec(`CREATE TABLE IF NOT EXISTS tx_records(tx_id TEXT PRIMARY KEY,read_ts BLOB NOT NULL,
-        expires_at_ms INTEGER NOT NULL,state TEXT NOT NULL,commit_ts BLOB,ddl_pending INTEGER NOT NULL)`);
+        expires_at_ms INTEGER NOT NULL,state TEXT NOT NULL,commit_ts BLOB,ddl_pending INTEGER)`);
       db.exec(`CREATE TABLE IF NOT EXISTS participants(tx_id TEXT,region_id TEXT,acked INTEGER DEFAULT 0,
         PRIMARY KEY(tx_id,region_id))`);
     });
@@ -63,17 +75,31 @@ export class TxDO {
           old.state !== "open" ||
           compareHlc(readTs, old.read_ts as HlcBytes) !== 0 ||
           old.expires_at_ms !== expiresAtMs ||
-          old.ddl_pending !== Number(ddl) ||
+          old.ddl_pending !== (ddl ? 1 : null) ||
           JSON.stringify(this.participants(txId)) !== JSON.stringify([...participants].sort())
         ) {
           throw new ConflictError("different registration");
         }
         return;
       }
-      this.db.exec("INSERT INTO tx_records VALUES(?,?,?,'open',NULL,?)", txId, readTs, expiresAtMs, Number(ddl));
+      this.db.exec("INSERT INTO tx_records VALUES(?,?,?,'open',NULL,?)", txId, readTs, expiresAtMs, ddl ? 1 : null);
       for (const id of participants)
         this.db.exec("INSERT INTO participants(tx_id,region_id) VALUES(?,?)", txId, id);
     });
+    // 登録と参加者の永続化が成功してから一度だけ予約する。失われても照会と再起動で同じ決定に至る。
+    if (this.timers.has(txId)) return;
+    const { runtime } = this.alarm;
+    const timer = runtime.after(Math.max(0, expiresAtMs - runtime.now()), () => {
+      this.timers.delete(txId);
+      const decision = this.inquireOrAbortExpired(txId, runtime.now());
+      if (decision.state !== "open") this.alarm.finalize(txId);
+    });
+    this.timers.set(txId, timer);
+  }
+
+  close() {
+    for (const timer of this.timers.values()) this.alarm.runtime.cancel(timer);
+    this.timers.clear();
   }
 
   decideCommit(txId: string, commitTs: HlcBytes) {
@@ -117,7 +143,7 @@ export class TxDO {
   }
 
   forget(txId: string): boolean {
-    return this.db.transactionSync(() => {
+    const forgotten = this.db.transactionSync(() => {
       const row = this.record(txId);
       if (!row) return true;
       const pending = this.participants(txId, true);
@@ -131,9 +157,14 @@ export class TxDO {
       this.db.exec("DELETE FROM tx_records WHERE tx_id=?", txId);
       return true;
     });
+    if (forgotten && this.timers.has(txId)) {
+      this.alarm.runtime.cancel(this.timers.get(txId));
+      this.timers.delete(txId);
+    }
+    return forgotten;
   }
 
-  async driveFinalize(txId: string, rpc: RegionRpc, meta: RecoveryMeta, replyToClient = false) {
+  async driveFinalize(txId: string, rpc: RegionRpc, meta: MetaRpc, replyToClient = false) {
     const outcome = this.inquireOrAbortExpired(txId, -Infinity);
     if (outcome.state === "open") throw new ConflictError("undecided");
     if (replyToClient && this.faults.asyncFinalize && outcome.state === "committed") return;
@@ -157,7 +188,7 @@ export class TxDO {
             e instanceof NotOwnerError &&
             e.retiredOrUninitialized &&
             e.regionId === id &&
-            meta.isRegionRetired(id)
+            await meta.isRegionRetired(id)
           ))
             throw e;
         }
@@ -165,13 +196,14 @@ export class TxDO {
       }),
     );
     // Q7 の公開までが DDL の確定。全 Region の ACK 後に再起動しても公開を再送する。
-    if (this.record(txId)?.ddl_pending) {
-      meta.finishDdl(txId, outcome.state === "committed");
+    // NULL は通常取引。中止の通知が予約に先着した場合も DDL なら再送して遅着した予約を解く。
+    if (this.record(txId)?.ddl_pending != null) {
+      await meta.finishDdl(txId, outcome.state === "committed");
       this.db.exec("UPDATE tx_records SET ddl_pending=0 WHERE tx_id=?", txId);
     }
   }
 
-  async recoverOnRestart(rpc: RegionRpc, meta: RecoveryMeta) {
+  async recoverOnRestart(rpc: RegionRpc, meta: MetaRpc) {
     const ids = this.db.transactionSync(() => {
       this.db.exec("UPDATE tx_records SET state='aborted' WHERE state='open'");
       return this.db.exec("SELECT tx_id FROM tx_records ORDER BY tx_id").map((r) => r.tx_id as string);

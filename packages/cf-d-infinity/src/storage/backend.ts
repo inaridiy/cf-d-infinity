@@ -1,3 +1,6 @@
+// docs/platform-facts.md の workerd 実測値。WAL は 1 バッチを 1 BLOB に束縛する。
+export const MAX_SQLITE_VALUE_BYTES = 2_200_000;
+
 export type SqlBinding = Uint8Array | number | string | null;
 export type SqlRow = Record<string, SqlBinding>;
 

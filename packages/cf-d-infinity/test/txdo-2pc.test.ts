@@ -1,12 +1,12 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { fromRows, toRows } from "../src/batch";
-import { encodeDataRowKey, nextKeyAfter, slot16Of } from "../src/codec/key";
+import { encodeDataRowKey, encodeGlobalIndexKey, encodeUniqueIndexKey, nextKeyAfter, slot16Of } from "../src/codec/key";
 import { encodeRow } from "../src/codec/row";
 import { KEYSPACE_START, KEYSPACE_END, type CatalogDdlMutation, type KeySpan } from "../src/contracts/phase1";
-import { ConflictError, ConstraintError, NotOwnerError, StaleSchemaError } from "../src/errors";
+import { ConflictError, ConstraintError, NotOwnerError, ResourceLimitError, SqlError, StaleSchemaError } from "../src/errors";
 import { compareHlc, encodeHlc, hlcMax, nextHlcAfter } from "../src/hlc";
 import { sqlInt, sqlText } from "../src/value";
-import { SimCluster, collect } from "./sim/sim-cluster";
+import { success, SimCluster, collect } from "./sim/sim-cluster";
 
 const x = Uint8Array.of(1),
   y = Uint8Array.of(200);
@@ -64,7 +64,9 @@ it("共有予約同士だけ共存し、再起動を跨ぐ重複 prepare と期�
   const req = { ...base, readTs, expiresAtMs, readSpans: [span], writeOps: [] };
   const p = r.prepare2pc(req);
   r.prepare2pc({ ...req, txId: "b" });
-  expect(() => r.commit1pc({ ...base, txId: "w", readTs })).toThrow(ConflictError);
+  expect(r.commit1pc({ ...base, txId: "w", readTs })).toEqual({
+    ok: false, status: "blocked_by_intent", blockingTxIds: ["a", "b"], blockingRegionId: "r0",
+  });
   expect(() => r.bumpSchemaEpoch(2)).toThrow(ConflictError);
   expect(() => r.retireDeleteAll()).toThrow(ConflictError);
   c.restartRegion("r0");
@@ -98,7 +100,7 @@ it.each([false, true])("再起動で未決定を中止し、決定済みなら�
   const expiresAtMs = c.rt.now() + 100;
   c.tx.register("a", readTs, ["r0", "r1"], expiresAtMs);
   const times = [x, y].map(
-    (key, i) => c.region("r" + i).prepare2pc({ ...base, readTs, expiresAtMs, writeOps: [put(key)] }).prepTs,
+    (key, i) => success(c.region("r" + i).prepare2pc({ ...base, readTs, expiresAtMs, writeOps: [put(key)] })).prepTs,
   );
   const commitTs = nextHlcAfter(times.sort(compareHlc)[1]!);
   if (commit) {
@@ -123,15 +125,15 @@ it("退役証明がある参加者だけを ACK 済みとみなす", async () =>
     readTs = r.issue(),
     expiresAtMs = c.rt.now() + 1;
   c.tx.register("a", readTs, ["r0"], expiresAtMs);
-  const commitTs = nextHlcAfter(r.prepare2pc({ ...base, readTs, expiresAtMs }).prepTs);
+  const commitTs = nextHlcAfter(success(r.prepare2pc({ ...base, readTs, expiresAtMs })).prepTs);
   c.tx.decideCommit("a", commitTs);
   r.finalize2pc({ txId: "a", decision: "commit", commitTs });
   r.retireDeleteAll();
   c.restartRegion("r0");
-  await expect(c.tx.driveFinalize("a", c.rpc, c.meta)).rejects.toMatchObject({ retiredOrUninitialized: true });
+  await expect(c.tx.driveFinalize("a", c.rpc, c.metaRpc)).rejects.toMatchObject({ retiredOrUninitialized: true });
   expect(c.tx.forget("a")).toBe(false);
   c.meta.markRegionRetired("r0");
-  await c.tx.driveFinalize("a", c.rpc, c.meta);
+  await c.tx.driveFinalize("a", c.rpc, c.metaRpc);
   expect(c.tx.forget("a")).toBe(true);
   c.close();
 });
@@ -270,7 +272,7 @@ it.each([false, true])("DDL の予約中および片側適用後の障害で全 
   c.meta.reserveDdl(txId, 1, plan.candidate);
   const times = routes.map(
     (r) =>
-      c.region(r.regionId).prepare2pc({
+      success(c.region(r.regionId).prepare2pc({
         ...epoch,
         txId,
         readTs,
@@ -278,9 +280,11 @@ it.each([false, true])("DDL の予約中および片側適用後の障害で全 
         newSchemaEpoch: 2,
         readSpans: [r.span],
         writeOps: [],
-      }).prepTs,
+      })).prepTs,
   );
-  expect(() => c.region("r0").commit1pc({ ...base, readTs })).toThrow(ConflictError);
+  expect(c.region("r0").commit1pc({ ...base, readTs })).toMatchObject({
+    ok: false, status: "blocked_by_intent", blockingTxIds: [txId], blockingRegionId: "r0",
+  });
   if (commit) {
     const commitTs = nextHlcAfter(times.sort(compareHlc)[1]!);
     c.tx.decideCommit(txId, commitTs);
@@ -319,6 +323,7 @@ it("DDL と交差した準備失敗では全予約を解き、古い prepare の
   const r = c.region("r1");
   const readTs = r.issue();
   const req = { ...base, readTs, writeOps: [put(y)], expiresAtMs: c.rt.now() + 100 };
+  c.tx.register(req.txId, readTs, ["r1"], req.expiresAtMs);
   r.prepare2pc(req);
   await expect(c.client.executeDdl(create)).rejects.toThrow(ConflictError);
   expect(c.meta.getCatalog().schemaEpoch).toBe(1);
@@ -341,7 +346,7 @@ it("旧 epoch のカタログが残っている間は全 ACK 後でも DDL の�
   const { candidate } = c.meta.planDdl(create, 1)!;
   c.tx.register(txId, readTs, ["r0"], expiresAtMs, true);
   c.meta.reserveDdl(txId, 1, candidate);
-  const { prepTs } = r.prepare2pc({
+  const { prepTs } = success(r.prepare2pc({
     ...epoch,
     txId,
     readTs,
@@ -349,7 +354,7 @@ it("旧 epoch のカタログが残っている間は全 ACK 後でも DDL の�
     readSpans: [all],
     writeOps: [],
     newSchemaEpoch: 2,
-  });
+  }));
   const commitTs = nextHlcAfter(prepTs);
   c.tx.decideCommit(txId, commitTs);
   r.finalize2pc({ txId, decision: "commit", commitTs });
@@ -374,4 +379,215 @@ it("上限更新を伴う検証失敗後も次の発行時刻を再起動で失�
     expect(compareHlc(c.region("r0").issue(), issued)).toBeGreaterThan(0);
     c.close();
   });
+});
+
+function abandon(c: SimCluster, ddl: boolean) {
+  const r = c.region("r0");
+  const readTs = r.issue(), expiresAtMs = c.rt.now() + 10, txId = "abandoned";
+  c.tx.register(txId, readTs, ["r0"], expiresAtMs, ddl);
+  if (ddl) c.meta.reserveDdl(txId, 1, c.meta.planDdl(create, 1)!.candidate);
+  r.prepare2pc({
+    ...epoch, readTs, expiresAtMs, txId, writeOps: [],
+    readSpans: ddl ? [] : [span], newSchemaEpoch: ddl ? 2 : undefined,
+  });
+  return txId;
+}
+
+it.each([false, true])("期限切れの予約は後続の要求がなくても解放する DDL=%s", async (ddl) => {
+  const c = new SimCluster({ regions: 1 });
+  try {
+    abandon(c, ddl);
+    expect(c.rt.pendingCount()).toBe(1);
+    await c.rt.advanceBy(11);
+    expect(c.region("r0").hasIntents()).toBe(false);
+    expect(c.meta.pendingDdlTxId()).toBeNull();
+    expect(c.rt.pendingCount()).toBe(0);
+    c.tx.register("other", c.region("r0").issue(), ["r0"], c.rt.now() + 10);
+    expect(c.rt.pendingCount()).toBe(1);
+  } finally {
+    c.close();
+  }
+  expect(c.rt.pendingCount()).toBe(0);
+});
+
+for (const ddl of [false, true]) {
+  it.each(["1pc", "2pc", "ddl"])(
+    `%s は生きた予約を待たずに断り、アラーム未配送でも期限後に解決する DDL=${ddl}`,
+    async (kind) => {
+      const c = new SimCluster({ regions: 2 });
+      try {
+        const id = abandon(c, ddl);
+        const run = async () => {
+          if (kind === "ddl") return c.client.executeDdl(create);
+          const tx = await c.client.begin();
+          tx.stageWrites(kind === "1pc" ? [put(x)] : [put(x), put(y)]);
+          return tx.commit();
+        };
+        await expect(run()).rejects.toThrow(ConflictError);
+        expect(c.region("r0").hasIntents()).toBe(true);
+        // 期限通知だけを失わせ、次の要求自身が解決することを調べる。
+        c.tx.close();
+        await c.rt.advanceBy(11);
+        expect(c.region("r0").hasIntents()).toBe(true);
+        await run();
+        expect(c.tx.inquireOrAbortExpired(id, c.rt.now()).state).toBe("aborted");
+        expect(c.meta.pendingDdlTxId()).toBeNull();
+        for (const r of c.meta.routes()) expect(c.region(r.regionId).hasIntents()).toBe(false);
+        if (kind === "ddl") expect(c.meta.getCatalog().schemaEpoch).toBe(2);
+        else expect(await (await c.client.begin()).getPoint(x)).toEqual(put(x).value);
+      } finally {
+        c.close();
+      }
+    },
+  );
+}
+
+it("DDL の予約は同じ取引の再送を許し、他の取引に保持者を返す", () => {
+  const c = new SimCluster();
+  const { candidate } = c.meta.planDdl(create, 1)!;
+  expect(c.meta.reserveDdl("a", 1, candidate)).toEqual({ ok: true });
+  c.restartMeta();
+  expect(c.meta.reserveDdl("a", 1, candidate)).toEqual({ ok: true });
+  expect(c.meta.reserveDdl("b", 1, candidate)).toEqual({ ok: false, status: "blocked_by_ddl", blockingTxId: "a" });
+  expect(() => c.meta.reserveDdl("a", 2, candidate)).toThrow(StaleSchemaError);
+  c.meta.finishDdl("a", true);
+  expect(c.meta.getCatalog().schemaEpoch).toBe(2);
+  c.close();
+});
+
+it.each(["pk", "unique_constraint"] as const)("表の改名で %s の内部名が残っても制約と利用者索引を区別する", async (origin) => {
+  const c = new SimCluster({ regions: 1 });
+  try {
+    const name = "sqlite_autoindex_t_1";
+    const op = {
+      ...create, rowidMode: "hidden_rowid", pkColumns: [],
+      columns: [{ ...col, declaredType: "TEXT", affinity: "TEXT", defaultValue: sqlInt(7n) }],
+      uniqueIndexes: [{ name, origin, kind: "unique", columns: [ref] }],
+    } as const;
+    await c.client.executeDdl(op);
+    await c.client.executeDdl({ kind: "rename_table", oldName: "t", newName: "t2" });
+    const catalog = await c.client.executeDdl(op);
+    const table = catalog.tablesById.get(2)!;
+    expect(table.indexes[0]?.origin).toBe(origin);
+    expect(table.columns[0]?.defaultValue).toEqual(sqlText("7"));
+    expect(table.physicalSlots[1]?.defaultValue).toEqual(sqlText("7"));
+    const drop = { kind: "drop_index", name, ifExists: true } as const;
+    await expect(c.client.executeDdl(drop)).rejects.toThrow("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped");
+    const index = { kind: "create_index", tableName: "t", ifNotExists: true, kind_: "global", columns: [ref] } as const;
+    await expect(c.client.executeDdl({ ...index, name: "T2" })).rejects.toThrow(SqlError);
+    const added = await c.client.executeDdl({ ...index, name });
+    expect((await c.client.executeDdl({ ...index, name })).schemaEpoch).toBe(added.schemaEpoch);
+    expect((await c.client.executeDdl(drop)).tablesById.get(2)?.indexes).toEqual(table.indexes);
+  } finally {
+    c.close();
+  }
+});
+
+it("ADD COLUMN は旧行補完と新規行に同じ親和性を適用し、削除済み列の ID を再利用しない", async () => {
+  const c = new SimCluster({ regions: 1 });
+  const state = JSON.parse(c.meta.planDdl(create, 1)!.candidate);
+  state.tables[0].physicalSlots.push({ slotIndex: 1, columnId: 8, dropped: true, defaultValue: null });
+  c.meta.reserveDdl("old", 1, JSON.stringify(state));
+  c.meta.finishDdl("old", true);
+  c.region("r0").bumpSchemaEpoch(2);
+  const catalog = await c.client.executeDdl({
+    kind: "add_column", tableName: "t", column: { ...col, name: "v", defaultValue: sqlText("42") },
+  });
+  const t = catalog.tablesById.get(1)!;
+  for (const entry of [t.columns.at(-1), t.physicalSlots.at(-1)]) {
+    expect(entry).toMatchObject({ columnId: 9, slotIndex: 2, defaultValue: sqlInt(42n) });
+  }
+  c.close();
+});
+
+it("逆順走査は d/g/u の途中で分割しても同じ順序で、全 RPC の再送に耐える", async () => {
+  const g = (n: number) => encodeGlobalIndexKey(1, 1, [sqlInt(BigInt(n))], [sqlInt(1n)]);
+  const u = (n: number) => encodeUniqueIndexKey(1, 2, [sqlInt(BigInt(n))], []);
+  const keys = [x, g(1), g(2), u(1), u(2)];
+  const run = async (split: boolean) => {
+    const c = new SimCluster({
+      regions: 1, indexCuts: split ? [g(2), u(2)] : undefined,
+      duplicateRate: 1, dropRate: 1,
+      coprocessorRunner(store, spans, ts, plan) {
+        const cur = store.openCursor(spans[0]!, ts, plan.reverse);
+        const rows = [];
+        for (let row; (row = cur.next()); ) rows.push([sqlInt(BigInt(row.value[0]!))]);
+        cur.close();
+        return { batch: fromRows(rows), nextResumeKey: null };
+      },
+    });
+    try {
+      await c.client.executeDdl(create);
+      const w = await c.client.begin();
+      w.stageWrites(keys.map((k, i) => put(k, i)));
+      await w.commit();
+      const tx = await c.client.begin();
+      expect(await tx.getPoint(x)).toEqual(put(x, 0).value);
+      const batches = await collect(tx.execCoprocessor([all], () => ({ kind: "probe", outputTypes: ["int"], reverse: true })));
+      if (split) expect(batches).toHaveLength(5);
+      for (const op of ["meta reserveDdl", "meta finishDdl", "tx register", "tx decideCommit", "tx driveFinalize", "r0 issue", "r0 get", "r0 execCoprocessor"]) {
+        expect(c.trace.some((s) => s.startsWith("lost " + op)), op).toBe(true);
+      }
+      expect(c.rt.pendingCount()).toBe(0);
+      return batches.flatMap(toRows);
+    } finally {
+      c.close();
+    }
+  };
+  expect(await run(false)).toEqual([4n, 3n, 2n, 1n, 0n].map((n) => [sqlInt(n)]));
+  expect(await run(true)).toEqual(await run(false));
+});
+
+it.each([false, true])("LIMIT は最初のページで止まり、複数ページにまたがる変更と削除を併合する reverse=%s", async (reverse) => {
+  const c = new SimCluster({ maxBatchRows: 8, regionSpans: [all] });
+  const scan = vi.spyOn(c.region("r0"), "scan");
+  const w = await c.client.begin();
+  const rows = Array.from({ length: 200 }, (_, i) => put(Uint8Array.of(i + 1), i + 1));
+  w.stageWrites(rows);
+  await w.commit();
+  const r = await c.client.begin();
+  const values = async (limit?: number) => (await collect(r.scanKv(all, { limit, reverse }))).map((e) => e.value[0]);
+  const ordered = (xs: number[]) => reverse ? xs.reverse() : xs;
+  expect(await values(3)).toEqual(ordered(rows.map((r) => r.value[0]!)).slice(0, 3));
+  expect(scan).toHaveBeenCalledTimes(1);
+  r.stageWrites([
+    ...rows.slice(2, 16).map(({ key }) => ({ kind: "delete" as const, key })),
+    put(Uint8Array.of(17), 71), put(Uint8Array.of(17, 0), 72), put(Uint8Array.of(201), 73),
+  ]);
+  const expected = ordered([1, 2, 71, 72, ...rows.slice(17).map((r) => r.value[0]!), 73]);
+  expect(await values(9)).toEqual(expected.slice(0, 9));
+  expect(await values()).toEqual(expected);
+  for (const [req] of scan.mock.calls) expect(req.limit).toBeLessThanOrEqual(8);
+  c.close();
+});
+
+it("SAVEPOINT で撤回した最大 IPK を除いて、同一取引の次の採番を決める", async () => {
+  const c = new SimCluster({ regions: 1, dropRate: 1, duplicateRate: 1 });
+  await c.client.executeDdl(create);
+  const tx = await c.client.begin();
+  const row = (n: bigint) => {
+    const id = sqlInt(n);
+    return { kind: "put", key: encodeDataRowKey(slot16Of(id), 1, [id]), value: encodeRow([id]) } as const;
+  };
+  tx.stageWrites([row(100n)]);
+  const marker = tx.createSavepoint();
+  tx.stageWrites([row(500n)]);
+  tx.rollbackToSavepoint(marker);
+  expect(await tx.allocateRowid(1)).toBe(101n);
+  expect(await tx.allocateRowid(1)).toBe(102n);
+  await tx.commit();
+  c.close();
+});
+
+it("WAL が束縛の上限を超える 2PC を決定前に中止する", async () => {
+  const c = new SimCluster({ regions: 2 });
+  const tx = await c.client.begin();
+  const value = new Uint8Array(1_100_000);
+  tx.stageWrites([put(y), { kind: "put", key: x, value }, { kind: "put", key: Uint8Array.of(2), value }]);
+  await expect(tx.commit()).rejects.toThrow(ResourceLimitError);
+  for (const id of ["r0","r1"]) {
+    expect(c.region(id).hasIntents()).toBe(false);
+    expect(c.region(id).store.seq).toBe(0);
+  }
+  c.close();
 });

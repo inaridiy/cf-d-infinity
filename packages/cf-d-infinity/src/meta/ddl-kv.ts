@@ -23,7 +23,7 @@ export function header(key: Uint8Array) {
         : 0;
   if (!offset || key.length < offset + 8) return;
   const dv = new DataView(key.buffer, key.byteOffset + offset, 8);
-  return { tableId: dv.getUint32(0), indexId: dv.getUint32(4) };
+  return { tableId: dv.getUint32(0), indexId: dv.getUint32(4), tupleOffset: offset + 8 };
 }
 
 function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8Array): WriteOp {
