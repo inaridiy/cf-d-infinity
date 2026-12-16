@@ -474,7 +474,7 @@ it("DDL の予約は同じ取引の再送を許し、他の取引に保持者を
   expect(c.meta.reserveDdl("a", 1, candidate)).toEqual({ ok: true });
   expect(c.meta.reserveDdl("b", 1, candidate)).toEqual({ ok: false, status: "blocked_by_ddl", blockingTxId: "a" });
   expect(() => c.meta.reserveDdl("a", 2, candidate)).toThrow(StaleSchemaError);
-  c.meta.finishDdl("a", true);
+  c.meta.finishDdl("a", c.region("r0").issue());
   expect(c.meta.getCatalog().schemaEpoch).toBe(2);
   c.close();
 });
@@ -512,7 +512,7 @@ it("ADD COLUMN は旧行補完と新規行に同じ親和性を適用し、削�
   const state = JSON.parse(c.meta.planDdl(create, 1)!.candidate);
   state.tables[0].physicalSlots.push({ slotIndex: 1, columnId: 8, dropped: true, defaultValue: null });
   c.meta.reserveDdl("old", 1, JSON.stringify(state));
-  c.meta.finishDdl("old", true);
+  c.meta.finishDdl("old", c.region("r0").issue());
   c.region("r0").bumpSchemaEpoch(2);
   const catalog = await c.client.executeDdl({
     kind: "add_column", tableName: "t", column: { ...col, name: "v", defaultValue: sqlText("42") },

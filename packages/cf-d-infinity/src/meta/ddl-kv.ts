@@ -1,4 +1,5 @@
 import {
+  bytesToHex,
   decodeDataKeyHeader,
   decodeIndexKeyHeader,
   encodeDataTableSpan,
@@ -58,48 +59,32 @@ export function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8A
   return { key, value: encodeRow(index.kind === "unique" ? [...keys, ...ids] : keys) };
 }
 
-// 索引の集合が変わる表、または消える表だけを読む。その表の d/ 区間 (行とローカル索引) と g/・u/ の表区間に限り、
-// 他の表のキーには一切触れない (軸 B: テーブル隔離)。
-function affectedSpans(prev: CatalogSnapshot, next: CatalogSnapshot): KeySpan[] {
-  const spans: KeySpan[] = [];
-  for (const before of prev.tablesById.values()) {
-    const after = next.tablesById.get(before.tableId);
-    const ids = (t: TableSchema | undefined) => (t?.indexes ?? []).map((i) => i.indexId).sort((a, b) => a - b).join();
-    if (after && ids(before) === ids(after)) continue;
-    spans.push(
-      encodeDataTableSpan(before.tableId),
-      encodeIndexTableSpan("global", before.tableId),
-      encodeIndexTableSpan("unique", before.tableId),
-    );
-  }
-  return spans;
+/** 表の全キー。行とローカル索引 (d/) と、グローバル索引 (g/)・一意索引 (u/) の 3 区間で、キーの順に並ぶ。 */
+export function tableSpans(tableId: number): KeySpan[] {
+  return [encodeDataTableSpan(tableId), encodeIndexTableSpan("global", tableId), encodeIndexTableSpan("unique", tableId)];
 }
 
-// 非オンライン DDL (DROP TABLE と CREATE UNIQUE INDEX)。対象の表の区間だけを同一時刻で読み、読み終わるまでに並行した
-// 更新を prepare で検出する。一意でない索引の作成と索引の削除は online-ddl.ts が行う。
-export async function ddlWrites(tx: TxnHandle, next: CatalogSnapshot): Promise<WriteOp[]> {
+/**
+ * CREATE UNIQUE INDEX が書くエントリ。新しい索引を持つ表の行だけを同一時刻で読み、他の表のキーには触れない (軸 B)。
+ * 読み終わるまでに並行した更新は prepare で検出する。一意でない索引の作成と索引の削除は online-ddl.ts が行う。
+ */
+export async function uniqueIndexWrites(tx: TxnHandle, next: CatalogSnapshot): Promise<WriteOp[]> {
   const changes: WriteOp[] = [];
   const unique = new Set<string>();
-  for (const span of affectedSpans(tx.catalog, next)) {
-    for await (const { key, value } of tx.scanKv(span)) {
-      const h = header(key);
-      if (!h) continue;
-      const prev = tx.catalog.tablesById.get(h.tableId),
-        table = next.tablesById.get(h.tableId);
-      if (!prev) continue;
-      if (!table) changes.push({ kind: "delete", key });
-      else if (h.indexId === 0) {
-        for (const index of table.indexes) {
-          if (prev.indexes.some((i) => i.indexId === index.indexId)) continue;
-          const entry = indexEntry(table, index, value);
-          if (index.kind === "unique") {
-            // NULL を含むキーには既に主キーが付いている。
-            const token = entry.key.join(",");
-            if (unique.has(token)) throw new ConstraintError("UNIQUE constraint failed: " + table.name);
-            unique.add(token);
-          }
-          changes.push({ kind: "put", ...entry });
-        }
+  for (const table of next.tablesById.values()) {
+    const known = tx.catalog.tablesById.get(table.tableId)?.indexes.map((i) => i.indexId);
+    const added = known ? table.indexes.filter((i) => !known.includes(i.indexId)) : [];
+    if (!added.length) continue;
+    for await (const { key, value } of tx.scanKv(encodeDataTableSpan(table.tableId))) {
+      // 同じ区間には、その表のローカル索引のエントリも並んでいる。
+      if (header(key)?.indexId !== 0) continue;
+      for (const index of added) {
+        const entry = indexEntry(table, index, value);
+        // NULL を含むキーには既に主キーが付いている。
+        const token = bytesToHex(entry.key);
+        if (unique.has(token)) throw new ConstraintError("UNIQUE constraint failed: " + table.name);
+        unique.add(token);
+        changes.push({ kind: "put", ...entry });
       }
     }
   }

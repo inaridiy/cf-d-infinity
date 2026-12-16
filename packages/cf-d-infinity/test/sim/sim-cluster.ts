@@ -32,7 +32,7 @@ export type Faults = RegionFaults & TxFaults & MetaFaults & TxnFaults & DdlFault
 /** 番号ごとに独立した TxDO を、txId で振り分けて 1 つに見せる。 */
 export type TxRouter = Pick<
   TxDO,
-  "register" | "decideCommit" | "decideAbort" | "inquireOrAbortExpired" | "recordParticipantAck" | "forget" | "driveFinalize" | "close"
+  "register" | "decideCommit" | "decideAbort" | "inquireOrAbortExpired" | "recordParticipantAck" | "forget" | "gcDecidedTxns" | "driveFinalize" | "close"
 >;
 interface Options<P extends CoprocessorPlanBase> {
   seed?: number;
@@ -112,6 +112,9 @@ const META_METHODS: readonly (keyof MetaKernel)[] = [
   "planDdl",
   "reserveDdl",
   "finishDdl",
+  "nextTableSweep",
+  "recordTableSweep",
+  "epochWindow",
   "pendingDdlTxId",
   "allocateRowidBlock",
   "bumpRowidCounter",
@@ -188,11 +191,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     return new TxDO(db, this.opts.faults, {
       runtime: this.rt,
       finalize: (id) => {
-        if (this.closed) return;
-        void this.txRpc
-          .driveFinalize(id)
-          .then(() => (this.closed ? undefined : this.txRpc.forget(id)))
-          .catch(() => {});
+        if (!this.closed) void this.txRpc.driveFinalize(id).catch(() => {});
       },
     });
   }
@@ -247,7 +246,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     const done = { dropped: 0, tombstones: 0, ended: 0 };
     try {
       await flushRegionWalToR2(this.rpc, this.r2, id);
-      if (opts.sst) await buildRegionSst(this.rpc, this.r2, id);
+      if (opts.sst) await buildRegionSst(this.rpc, this.r2, id, this.rt.uuid(), this.opts.split?.snapshotPageBytes);
       const region = this.region(id);
       if (region.lifecycle === "retired") return done;
       // GC は DO の中の 1 回の同期実行なので RPC を挟まない。
@@ -307,6 +306,12 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     }
     return stripe.tx;
   }
+  /** 全ての TxDO のディスクに残る取引の記録と参加者の行の数。 */
+  storedTxRows() {
+    const count = (table: string) =>
+      [...this.txStripes.values()].reduce((n, { db }) => n + (db.exec(`SELECT count(*) AS n FROM ${table}`)[0]!.n as number), 0);
+    return { records: count("tx_records"), participants: count("participants") };
+  }
   /** 1 つの TxDO を再起動する。番号を省けば、これまでに使われた全ての TxDO を順に再起動する。 */
   async restartTx(index?: number) {
     for (const i of index === undefined ? [...this.txStripes.keys()].sort((a, b) => a - b) : [index]) {
@@ -326,6 +331,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     inquireOrAbortExpired: (id, now) => this.txFor(id).inquireOrAbortExpired(id, now),
     recordParticipantAck: (id, region) => this.txFor(id).recordParticipantAck(id, region),
     forget: (id) => this.txFor(id).forget(id),
+    gcDecidedTxns: (...args) => [...this.txStripes.values()].reduce((n, { tx }) => n + tx.gcDecidedTxns(...args), 0),
     driveFinalize: (id, ...args) => this.txFor(id).driveFinalize(id, ...args),
     close: () => {
       for (const { tx } of this.txStripes.values()) tx.close();

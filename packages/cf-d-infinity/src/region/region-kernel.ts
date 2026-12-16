@@ -18,8 +18,10 @@ import {
   lastWrites,
   MvccStore,
   type BackfillPin,
+  type HydrationStep,
   type StorageFaults,
-  type StoreSnapshot,
+  type StoreCursor,
+  type StoreRows,
   type WalEntry,
 } from "../storage/mvcc-store";
 
@@ -79,15 +81,25 @@ export const COMMIT_RETRY_BUDGET_MS = 60_000;
  * 再送を新しい取引とみなして 2 回適用してしまう (Q1 の appliedOnce)。
  */
 export const OUTCOME_RETENTION_MS = 10 * 60_000;
+/** 書き出しの確定結果 1 件につき、取引 ID の他に数える大きさ。 */
+const OUTCOME_OVERHEAD = 20;
 /** 故障 parentSelfUnfence が勝手に再開するまでの時間。 */
 export const SELF_UNFENCE_MS = 100;
 
-export interface RegionSnapshot extends StoreSnapshot {
+/** 書き出しの続きの位置。版を全て出した後に、確定結果を終わった順に、出し始めた時点の最後 (end) まで出す。 */
+export type SnapshotCursor = StoreCursor | { readonly in: "outcomes"; readonly after: number; readonly end: number };
+export interface SnapshotRows extends StoreRows {
+  outcomes: { txId: string; commitTs: HlcBytes; endedAtMs: number }[];
+}
+/** 書き出しの 1 ページと、それを写した時点の Region の状態。 */
+export interface SnapshotPage extends SnapshotRows {
   regionId: string;
   span: KeySpan;
+  seq: number;
+  lowWater: HlcBytes;
   clockFloor: HlcBytes;
   schemaEpoch: number;
-  outcomes: { txId: string; commitTs: HlcBytes; endedAtMs: number }[];
+  next: SnapshotCursor | null;
 }
 /**
  * Region が受け付ける epoch の範囲 [minSchemaEpoch, schemaEpoch] と、進行中の backfill の固定 (Q4)。
@@ -137,6 +149,14 @@ export interface SweepBatch extends Epoch {
   /** 掃除の墓標を書く時刻。索引エントリを書く版の DML が確定した全ての時刻より後。 */
   sweepTs: HlcBytes;
   keys: readonly Uint8Array[];
+}
+export interface TableSweepBatch extends Epoch {
+  /** DROP TABLE の確定時刻。表の全ての版より後。 */
+  sweepTs: HlcBytes;
+  /** 落とした表の区間のうち、まだ掃除していない部分。 */
+  span: KeySpan;
+  maxRows: number;
+  maxBytes: number;
 }
 export type Decision = { decision: "commit"; commitTs: HlcBytes } | { decision: "abort" };
 interface IntentBlockers {
@@ -651,21 +671,20 @@ export class RegionKernel {
     this.check(req, spans);
     if (req.schemaEpoch !== this.schemaEpoch) throw new StaleSchemaError(req.schemaEpoch, this.schemaEpoch);
   }
-  /** 索引のキーへ、過ぎた固定の時刻 ts の版を書く。 */
-  private installAt(req: Epoch, ts: HlcBytes, keys: readonly Uint8Array[], install: () => void): WriteResult<object> {
+  /** spans のキーへ、過ぎた固定の時刻 ts の版を書く。check は要求の版と所有権を確かめる。 */
+  private installAt<T>(ts: HlcBytes, spans: readonly KeySpan[], check: () => void, install: () => T): WriteResult<{ value: T }> {
     return this.atomic(() => {
       this.accept(true);
-      const spans = keys.map(point);
-      this.checkStage(req, spans);
+      check();
       // ts より前に確定し得る予約は先に片付ける。ts 以降の予約は、確定すれば必ず ts より後の版になるので待たない。
       const blockingTxIds = this.blockers(spans, false, ts);
       if (blockingTxIds.length)
         return { ok: false, status: "blocked_by_intent", blockingTxIds, blockingRegionId: this.owner.regionId };
       // 以後の予約と確定を全て ts より後にしてから書く。
       this.hlc.observe(ts);
-      install();
+      const value = install();
       this.absorb(ts);
-      return { ok: true };
+      return { ok: true, value };
     });
   }
   /**
@@ -685,12 +704,26 @@ export class RegionKernel {
   }
   applyBackfillBatch(req: BackfillBatch) {
     const { snapshotTs, entries, backfillId } = req;
-    return this.installAt(req, snapshotTs, entries.map((e) => e.key), () =>
+    const spans = entries.map((e) => point(e.key));
+    return this.installAt(snapshotTs, spans, () => this.checkStage(req, spans), () =>
       this.store.installBackfillInTransaction(snapshotTs, entries, backfillId),
     );
   }
   sweepIndexBatch(req: SweepBatch) {
-    return this.installAt(req, req.sweepTs, req.keys, () => this.store.eraseInTransaction(req.sweepTs, req.keys));
+    const spans = req.keys.map(point);
+    return this.installAt(req.sweepTs, spans, () => this.checkStage(req, spans), () =>
+      this.store.eraseInTransaction(req.sweepTs, req.keys),
+    );
+  }
+  /**
+   * DROP TABLE した表の区間を先頭から 1 束だけ消し、続きの位置を返す。tableId は使い回さず、表を知る版は DROP の確定と
+   * 同時に締め切ってあるので、この区間を読み書きする取引はもう現れない。だから後の DDL がどの版まで進んでいてもよい。
+   */
+  sweepTableBatch(req: TableSweepBatch) {
+    const { sweepTs, span, maxRows, maxBytes } = req;
+    return this.installAt(sweepTs, [span], () => this.check(req, [span]), () =>
+      this.store.sweepInTransaction(sweepTs, span, maxRows, maxBytes),
+    );
   }
 
   /** 応答を失った 1PC の結果。退役した親に届いていた場合も、F まで再生した子が同じ答えを持つ。 */
@@ -720,28 +753,46 @@ export class RegionKernel {
       flushedSeq: retired ? 0 : this.store.flushedSeq,
     };
   }
-  exportSnapshot(): RegionSnapshot {
-    return this.atomic(() => {
-      this.alive();
-      const clockFloor = this.hlc.current();
-      return {
-        ...this.store.exportSnapshot(),
-        regionId: this.owner.regionId,
-        span: this.owner.span,
-        clockFloor,
-        schemaEpoch: this.schemaEpoch,
-        outcomes: this.db
-          .exec(
-            "SELECT * FROM ended_txns WHERE outcome='commit' AND ended_at_ms>=? ORDER BY rowid",
-            this.nowMs() - this.endedRetentionMs,
-          )
-          .map((r) => ({
-            txId: r.tx_id as string,
-            commitTs: r.commit_ts as HlcBytes,
-            endedAtMs: r.ended_at_ms as number,
-          })),
-      };
-    });
+  /**
+   * .sst の材料を from の続きから maxBytes に収まるだけ返す。ページの間も確定は続けてよい (MvccStore.exportPage)。
+   * 確定結果は最後に出す。書き出しを始めた後の確定の結果は WAL の再生でも渡るので、写っていてもいなくてもよい。
+   */
+  exportSnapshotPage(from: SnapshotCursor | null, maxBytes: number): SnapshotPage {
+    this.alive();
+    if (!(maxBytes > 0)) throw RangeError("maxBytes");
+    const { store } = this;
+    const state = {
+      regionId: this.owner.regionId,
+      span: this.owner.span,
+      seq: store.seq,
+      lowWater: store.lowWater,
+      clockFloor: this.hlc.current(),
+      schemaEpoch: this.schemaEpoch,
+    };
+    const rows = from?.in === "outcomes" ? { latest: [], undo: [], bytes: 0, next: null } : store.exportPage(from, maxBytes);
+    const { latest, undo, next } = rows;
+    const outcomes: SnapshotRows["outcomes"] = [];
+    if (next) return { ...state, latest, undo, outcomes, next };
+    let { bytes } = rows;
+    const end = from?.in === "outcomes" ? from.end : (this.db.exec("SELECT ifnull(max(rowid),0) AS n FROM ended_txns")[0]!.n as number);
+    for (let after = from?.in === "outcomes" ? from.after : 0; ; ) {
+      const ended = this.db.exec(
+        `SELECT rowid AS at,* FROM ended_txns WHERE rowid>? AND rowid<=? AND outcome='commit' AND ended_at_ms>=?
+         ORDER BY rowid LIMIT 256`,
+        after,
+        end,
+        this.nowMs() - this.endedRetentionMs,
+      );
+      for (const r of ended) {
+        const txId = r.tx_id as string;
+        const size = txId.length + OUTCOME_OVERHEAD;
+        if (bytes && bytes + size > maxBytes) return { ...state, latest, undo, outcomes, next: { in: "outcomes", after, end } };
+        bytes += size;
+        outcomes.push({ txId, commitTs: r.commit_ts as HlcBytes, endedAtMs: r.ended_at_ms as number });
+        after = r.at as number;
+      }
+      if (!ended.length) return { ...state, latest, undo, outcomes, next: null };
+    }
   }
 
   // ---- Split の子 (Q3: hydrate → catchUp → confirm) ----
@@ -750,12 +801,11 @@ export class RegionKernel {
     if (this.faults.lost1pcOutcomeOnSplit) return;
     this.db.exec("INSERT OR IGNORE INTO ended_txns VALUES(?,'commit',?,?)", txId, commitTs, endedAtMs);
   }
-  installSnapshot(snapshot: RegionSnapshot): number {
+  installSnapshotPage(page: HydrationStep & SnapshotRows): number {
     return this.atomic(() => {
       this.present();
-      if (this.lifecycle !== "hydrating") return this.store.seq;
-      if (this.store.installHydratedSnapshot(snapshot, this.owner.span))
-        for (const { txId, commitTs, endedAtMs } of snapshot.outcomes) this.inherit(txId, commitTs, endedAtMs);
+      if (this.lifecycle === "hydrating" && this.store.installHydratedPage(page, this.owner.span))
+        for (const { txId, commitTs, endedAtMs } of page.outcomes) this.inherit(txId, commitTs, endedAtMs);
       return this.store.seq;
     });
   }
@@ -903,11 +953,12 @@ export type RegionMethod =
   | "pinBackfill"
   | "applyBackfillBatch"
   | "sweepIndexBatch"
+  | "sweepTableBatch"
   | "readUnflushedWal"
   | "markWalFlushed"
   | "status"
-  | "exportSnapshot"
-  | "installSnapshot"
+  | "exportSnapshotPage"
+  | "installSnapshotPage"
   | "applyReplay"
   | "inheritClockFloor"
   | "discardChild"

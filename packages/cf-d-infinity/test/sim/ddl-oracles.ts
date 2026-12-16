@@ -13,7 +13,7 @@ const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 
 /** 全 Region の latest に残る行。墓標は value が null。 */
 function latest<P extends CoprocessorPlanBase>(c: SimCluster<P>) {
-  return c.meta.routes().flatMap((r) => c.region(r.regionId).store.exportSnapshot().latest);
+  return c.meta.routes().flatMap((r) => c.region(r.regionId).store.exportPage(null, Infinity).latest);
 }
 
 /** Q4 の publicIndexExact。表の行から作り直した索引エントリと、実際に並ぶエントリを、値まで含めて突き合わせる。 */

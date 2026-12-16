@@ -72,6 +72,14 @@ export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
+const HEX = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, "0"));
+/** バイト列を Map や Set の鍵にするための 16 進表記。 */
+export function bytesToHex(bytes: Uint8Array): string {
+  let s = "";
+  for (const b of bytes) s += HEX[b]!;
+  return s;
+}
+
 /** 複数の Uint8Array を 1 つに連結する。 */
 export function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
   let total = 0;

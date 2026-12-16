@@ -1,4 +1,4 @@
-import { compareBytes, nextKeyAfter } from "../codec/key";
+import { bytesEqual, bytesToHex, compareBytes, nextKeyAfter } from "../codec/key";
 import { decodeRow, encodeRow } from "../codec/row";
 import type { KeySpan, KvEntry, SyncKvCursor, SyncMvccReadable, WriteOp } from "../contracts/phase1";
 import { ConflictError, ResourceLimitError, SnapshotTooOldError } from "../errors";
@@ -52,13 +52,37 @@ export interface BackfillPin {
   readonly id: string;
   readonly ts: HlcBytes;
 }
-/** seq までを適用し終えた一時点の全状態。latest と undo はキー順 (undo は同一キー内で版の時刻順)。 */
-export interface StoreSnapshot {
-  seq: number;
-  lowWater: HlcBytes;
+export interface StoreRows {
   latest: LatestRow[];
   undo: UndoRow[];
 }
+/** 書き出しの続きの位置。最新版をキー順に全て出してから、旧版を世代 end まで世代の順に出す。 */
+export type StoreCursor =
+  | { readonly in: "latest"; readonly from: Uint8Array }
+  | { readonly in: "undo"; readonly gen: number; readonly end: number; readonly key: Uint8Array; readonly commitTs: HlcBytes };
+export interface StorePage extends StoreRows {
+  /** 載せた行の大きさの合計。 */
+  bytes: number;
+  next: StoreCursor | null;
+}
+/** 水和の 1 ページの素性。index は 0 から続き、last のページで子の状態が揃う。 */
+export interface HydrationStep {
+  /** 書き出し 1 回ごとに違う名前。別の書き出しのページを混ぜない。 */
+  snapshotId: string;
+  index: number;
+  last: boolean;
+  /** 書き出しを始めた時点の seq。ここまでの確定は全て写っている。再生はこの次から始める。 */
+  seq: number;
+  /** 書き出しを終えた時点の seq。(seq, through] の確定は、写っているキーと写っていないキーがある。 */
+  through: number;
+  lowWater: HlcBytes;
+}
+
+/** 書き出しの 1 行につき、キーと値の他に数える大きさ (時刻 2 つと長さ 2 つ)。 */
+const ROW_OVERHEAD = 24;
+/** 書き出しで 1 度に大きさを調べる行数。 */
+const EXPORT_ROWS = 256;
+const NO_KEY = new Uint8Array(0);
 
 export function inSpan(span: KeySpan, key: Uint8Array) {
   return compareBytes(key, span.startKey) >= 0 && compareBytes(key, span.endKey) < 0;
@@ -90,7 +114,7 @@ export function decodeBatch(bytes: Uint8Array): WriteOp[] {
 }
 
 export function lastWrites(ops: readonly WriteOp[]): WriteOp[] {
-  return [...new Map(ops.map((op) => [op.key.join(","), op])).values()];
+  return [...new Map(ops.map((op) => [bytesToHex(op.key), op])).values()];
 }
 
 export class MvccStore implements SyncMvccReadable {
@@ -187,7 +211,8 @@ export class MvccStore implements SyncMvccReadable {
   }
 
   // Region の確定記録と同じトランザクションに含める。世代は満杯になった時点で閉じる。
-  installInTransaction(commitTs: HlcBytes, ops: readonly WriteOp[], txId?: string): number {
+  // overlapping は、水和のページに既に写っているかもしれないバッチの再生。写っている版は飛ばし、WAL には全て残す。
+  installInTransaction(commitTs: HlcBytes, ops: readonly WriteOp[], txId?: string, overlapping = false): number {
     if (commitTs.length !== 8) throw RangeError("invalid commit timestamp");
     const seq = this.seq + 1,
       g = this.active;
@@ -197,9 +222,12 @@ export class MvccStore implements SyncMvccReadable {
     for (const op of batch) {
       const prev = this.db.exec("SELECT commit_ts,born_ts FROM latest WHERE key=?", op.key)[0];
       if (prev) {
-        if (compareHlc(prev.commit_ts as HlcBytes, commitTs) >= 0) throw Error("non-monotone commit on key");
+        if (compareHlc(prev.commit_ts as HlcBytes, commitTs) >= 0) {
+          if (overlapping) continue;
+          throw Error("non-monotone commit on key");
+        }
         this.db.exec(
-          `INSERT INTO undo_${g} SELECT key,commit_ts,?,deleted,value FROM latest WHERE key=?`,
+          `INSERT ${overlapping ? "OR IGNORE " : ""}INTO undo_${g} SELECT key,commit_ts,?,deleted,value FROM latest WHERE key=?`,
           commitTs,
           op.key,
         );
@@ -227,15 +255,17 @@ export class MvccStore implements SyncMvccReadable {
   /**
    * 時刻 S の表から作った索引エントリを S の版として書く。S 以降の版があるキーには触れない。その版は S より後の DML が
    * 書いた新しいエントリか墓標か、この backfill が既に書いたもの。墓標は、行が消えたことの唯一の記録でもある。
+   * S より前から同じ値のエントリがあるキー (write_only の間の DML が書いたもの) も、S で読む値は変わらないので書かない。
    * 実際に書いた分だけを通常の確定と同じ形で WAL に残すので、R2 と Split の子は区別せずに再生できる。
    */
   installBackfillInTransaction(snapshotTs: HlcBytes, entries: readonly KvEntry[], backfillId: string) {
     const pin = this.backfillPin;
     if (pin?.id !== backfillId || compareHlc(snapshotTs, pin.ts) < 0) throw new ConflictError("backfill is closed");
-    const ops = entries.filter(({ key }) => {
-      const prev = this.db.exec("SELECT commit_ts,deleted FROM latest WHERE key=?", key)[0];
+    const ops = entries.filter(({ key, value }) => {
+      const prev = this.db.exec("SELECT commit_ts,deleted,value FROM latest WHERE key=?", key)[0];
       const order = prev ? compareHlc(prev.commit_ts as HlcBytes, snapshotTs) : -1;
-      if (order <= 0 || !prev?.deleted || !this.faults.backfillClobbersDelete) return order < 0;
+      if (order < 0) return !prev || !!prev.deleted || !bytesEqual(prev.value as Uint8Array, value);
+      if (order === 0 || !prev?.deleted || !this.faults.backfillClobbersDelete) return false;
       this.db.exec("DELETE FROM latest WHERE key=?", key);
       return true;
     });
@@ -251,6 +281,33 @@ export class MvccStore implements SyncMvccReadable {
       return prev && !prev.deleted && compareHlc(prev.commit_ts as HlcBytes, ts) < 0;
     });
     if (live.length) this.installInTransaction(ts, live.map((key) => ({ kind: "delete", key })));
+  }
+  /**
+   * span の先頭から 1 束だけを eraseInTransaction で消し、続きの位置を返す。最後まで済めば null。
+   * 束は maxRows 行まで、かつ墓標にするキーと undo へ移す値を合わせて maxBytes まで。値は読まず、大きさだけを見る。
+   */
+  sweepInTransaction(ts: HlcBytes, span: KeySpan, maxRows: number, maxBytes: number): Uint8Array | null {
+    const rows = this.db.exec(
+      `SELECT key,deleted,length(key)+ifnull(length(value),0) AS size FROM latest
+       WHERE key>=? AND key<? ORDER BY key LIMIT ?`,
+      span.startKey,
+      span.endKey,
+      maxRows,
+    );
+    const keys: Uint8Array[] = [];
+    let bytes = 0;
+    let next = rows.length < maxRows ? null : nextKeyAfter(rows.at(-1)!.key as Uint8Array);
+    for (const row of rows) {
+      if (row.deleted) continue;
+      bytes += row.size as number;
+      if (keys.length && bytes > maxBytes) {
+        next = row.key as Uint8Array;
+        break;
+      }
+      keys.push(row.key as Uint8Array);
+    }
+    this.eraseInTransaction(ts, keys);
+    return next;
   }
 
   private putLatest(r: LatestRow) {
@@ -430,52 +487,109 @@ export class MvccStore implements SyncMvccReadable {
     });
   }
 
-  // .sst の元になる一時点の全状態。lowWater 以上の時刻から見える旧版だけを残す。
-  exportSnapshot(): StoreSnapshot {
-    const lowWater = this.lowWater;
-    const row = (r: SqlRow): RowVersion => ({
+  // ---- .sst の書き出しと水和 ----
+  //
+  // ページの間も確定は続くので、書き出した全体は一時点の状態ではない。それでも、始めた時点の seq の次から WAL を
+  // 再生すれば親と同じ状態になる。1 つのキーの版は時刻順に増えるだけで、書かれた旧版は変わらないので、
+  // - 最新版 v を写した後の版は、全て seq より後の WAL にある。v 以前の版は写した時点で undo に揃っている。
+  //   だから最新版を先に、旧版を後に出す。逆にすると、その間に undo へ移った版がどちらからも漏れる。
+  // - 最新版を出し終えた後に閉じた版は再生でも undo に入るので、旧版はその時点の世代までで足りる。書込がどれだけ
+  //   速くても、書き出しが増え続ける旧版を追いかけることはない。
+  // - 写した版と WAL の版は同じキーと時刻を持つので、再生で重なれば飛ばせる (installInTransaction の overlapping)。
+  // - 途中で GC された旧版と墓標は、その時点の lowWater 以前のもの。子の lowWater には最後のページの値を使う。
+
+  /** from の続きを maxBytes に収まるだけ返す。1 行で上限を超える行は、その行だけのページになる。 */
+  exportPage(from: StoreCursor | null, maxBytes: number): StorePage {
+    const page: StorePage = { latest: [], undo: [], bytes: 0, next: null };
+    const version = (r: SqlRow): RowVersion => ({
       key: r.key as Uint8Array,
       commitTs: r.commit_ts as HlcBytes,
       value: r.value as Uint8Array | null,
     });
-    const undo: UndoRow[] = [];
-    if (!this.faults.noHistorySst) {
-      for (let g = this.oldest, end = this.active; g <= end; g++)
-        for (const r of this.db.exec(`SELECT * FROM undo_${g} WHERE until_ts>?`, lowWater))
-          undo.push({ ...row(r), untilTs: r.until_ts as HlcBytes });
-      undo.sort((a, b) => compareBytes(a.key, b.key) || compareHlc(a.commitTs, b.commitTs));
+    // 大きな値を読む前に、載る行数を大きさだけで決める。full は、続きの行があるのに載らなかったこと。
+    const take = (source: string, ...bindings: SqlBinding[]): { rows: SqlRow[]; full: boolean } => {
+      const sizes = this.db.exec(
+        `SELECT length(key)+ifnull(length(value),0) AS size FROM ${source} LIMIT ${EXPORT_ROWS}`,
+        ...bindings,
+      );
+      let count = 0;
+      for (const { size } of sizes) {
+        const bytes = page.bytes + (size as number) + ROW_OVERHEAD;
+        if (page.bytes && bytes > maxBytes) break;
+        page.bytes = bytes;
+        count++;
+      }
+      const rows = count ? this.db.exec(`SELECT * FROM ${source} LIMIT ?`, ...bindings, count) : [];
+      return { rows, full: count < sizes.length };
+    };
+
+    if (from?.in !== "undo") {
+      for (let at = from?.from ?? NO_KEY; ; ) {
+        const { rows, full } = take("latest WHERE key>=? ORDER BY key", at);
+        for (const r of rows) page.latest.push({ ...version(r), bornTs: r.born_ts as HlcBytes });
+        if (rows.length) at = nextKeyAfter(rows.at(-1)!.key as Uint8Array);
+        if (full) return { ...page, next: { in: "latest", from: at } };
+        if (!rows.length) break;
+      }
     }
-    const latest = this.db
-      .exec("SELECT * FROM latest ORDER BY key")
-      .map((r) => ({ ...row(r), bornTs: r.born_ts as HlcBytes }));
-    return { seq: this.seq, lowWater, latest, undo };
+    if (this.faults.noHistorySst) return page;
+    const lowWater = this.lowWater;
+    const start: StoreCursor = { in: "undo", gen: this.oldest, end: this.active, key: NO_KEY, commitTs: hlcZero };
+    let at: typeof start = from?.in === "undo" ? from : start;
+    // 位置の世代が既に落ちていれば、残っている最も古い世代から続ける。
+    if (at.gen < start.gen) at = { ...start, end: at.end };
+    while (at.gen <= at.end) {
+      const { rows, full } = take(
+        `undo_${at.gen} WHERE (key,commit_ts)>(?,?) AND until_ts>? ORDER BY key,commit_ts`,
+        at.key,
+        at.commitTs,
+        lowWater,
+      );
+      for (const r of rows) page.undo.push({ ...version(r), untilTs: r.until_ts as HlcBytes });
+      const last = rows.length ? page.undo.at(-1)! : undefined;
+      if (last) at = { ...at, key: last.key, commitTs: last.commitTs };
+      if (full) return { ...page, next: at };
+      if (!last) at = { ...start, gen: at.gen + 1, end: at.end };
+    }
+    return page;
   }
 
-  // 子の初期状態。版の時刻と墓標を親のまま残し、以後の WAL だけを子の seq 列として R2 へ流す。
-  // 同じ .sst の再送は無視する。途中まで再生した子を巻き戻さないため、空の子以外には入れない。
-  installHydratedSnapshot(snapshot: StoreSnapshot, clipSpan: KeySpan): boolean {
+  /**
+   * 空の子に .sst の 1 ページを入れる。版の時刻と墓標は親のまま残し、以後の WAL だけを子の seq 列として R2 へ流す。
+   * 届いたページの再送は無視する。途中まで再生した子を巻き戻さないため、揃った後はどのページも入れない。
+   */
+  installHydratedPage(step: HydrationStep & StoreRows, clipSpan: KeySpan): boolean {
     return this.transact(() => {
       if (this.meta("base_seq") !== undefined) {
-        if ((this.meta("base_seq") as number) > snapshot.seq) throw Error("snapshot older than the hydrated base");
+        if ((this.meta("base_seq") as number) > step.seq) throw Error("snapshot older than the hydrated base");
         return false;
       }
       if (this.seq !== 0) throw Error("hydration target is not empty");
-      for (const r of snapshot.latest)
-        if (inSpan(clipSpan, r.key)) this.putLatest(r);
+      const expected = (this.meta("hydrated_pages") as number | undefined) ?? 0;
+      if (expected && this.meta("hydrated_from") !== step.snapshotId)
+        throw new ConflictError("another snapshot is being hydrated");
+      if (step.index < expected) return false;
+      if (step.index !== expected) throw Error(`snapshot page gap: expected ${expected}, got ${step.index}`);
+      for (const r of step.latest) if (inSpan(clipSpan, r.key)) this.putLatest(r);
+      // 親も Split の子なら、水和と再生で重なった同じ旧版を 2 つの世代に持つことがある。
       const g = this.active;
-      for (const r of snapshot.undo)
+      for (const r of step.undo)
         if (inSpan(clipSpan, r.key))
           this.db.exec(
-            `INSERT INTO undo_${g} VALUES(?,?,?,?,?)`,
+            `INSERT OR IGNORE INTO undo_${g} VALUES(?,?,?,?,?)`,
             r.key,
             r.commitTs,
             r.untilTs,
             r.value === null ? 1 : 0,
             r.value,
           );
-      for (const k of ["seq", "flushed_seq", "base_seq"]) this.setMeta(k, snapshot.seq);
-      this.setMeta("gen_start", snapshot.seq + 1);
-      this.setMeta("low_water_ts", snapshot.lowWater);
+      this.setMeta("hydrated_from", step.snapshotId);
+      this.setMeta("hydrated_pages", step.index + 1);
+      if (!step.last) return true;
+      for (const k of ["seq", "flushed_seq", "base_seq"]) this.setMeta(k, step.seq);
+      this.setMeta("base_through", step.through);
+      this.setMeta("gen_start", step.seq + 1);
+      this.setMeta("low_water_ts", step.lowWater);
       return true;
     });
   }
@@ -491,7 +605,8 @@ export class MvccStore implements SyncMvccReadable {
     return this.transact(() => {
       if (seq <= this.seq) return false;
       if (seq !== this.seq + 1) throw Error(`WAL gap: expected ${this.seq + 1}, got ${seq}`);
-      this.installInTransaction(commitTs, ops.filter((op) => inSpan(clipSpan, op.key)), txId);
+      const overlapping = seq <= ((this.meta("base_through") as number | undefined) ?? 0);
+      this.installInTransaction(commitTs, ops.filter((op) => inSpan(clipSpan, op.key)), txId, overlapping);
       return true;
     });
   }
@@ -517,7 +632,7 @@ export class MvccStore implements SyncMvccReadable {
     return this.transact(() => {
       const pending = new Set<string>();
       for (const { batch } of this.unflushed("batch"))
-        for (const op of decodeBatch(batch as Uint8Array)) if (op.kind === "delete") pending.add(op.key.join(","));
+        for (const op of decodeBatch(batch as Uint8Array)) if (op.kind === "delete") pending.add(bytesToHex(op.key));
       const dead = this.db.exec(
         "SELECT key FROM latest WHERE deleted=1 AND commit_ts<=? AND commit_ts<? ORDER BY commit_ts LIMIT ?",
         this.faults.gcTombstoneEarly ? hlcMax : this.lowWater,
@@ -527,7 +642,7 @@ export class MvccStore implements SyncMvccReadable {
       let removed = 0;
       for (const { key } of dead) {
         if (removed === limit) break;
-        if (pending.has((key as Uint8Array).join(","))) continue;
+        if (pending.has(bytesToHex(key as Uint8Array))) continue;
         this.db.exec("DELETE FROM latest WHERE key=?", key!);
         removed++;
       }

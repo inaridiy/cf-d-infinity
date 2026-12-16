@@ -1,8 +1,9 @@
 import { expect, it, vi } from "vitest";
-import { SnapshotTooOldError } from "../src/errors";
+import type { KeySpan } from "../src/contracts/phase1";
+import { ConflictError, SnapshotTooOldError } from "../src/errors";
 import { compareHlc, encodeHlc, hlcMax } from "../src/hlc";
-import { decodeSstSnapshot, decodeWalObject, encodeSstSnapshot, encodeWalObject } from "../src/r2/wal-sst";
-import { MvccStore, decodeBatch, type WalEntry } from "../src/storage/mvcc-store";
+import { decodeSstPage, decodeWalObject, encodeSstPage, encodeWalObject } from "../src/r2/wal-sst";
+import { MvccStore, decodeBatch, inSpan, type StorePage, type WalEntry } from "../src/storage/mvcc-store";
 import { SqliteBackend } from "./sim/sqlite-backend";
 import { StorageProbe } from "./sim/storage-probe";
 import { SeededRng } from "./sim/virtual-runtime";
@@ -11,6 +12,8 @@ const t = (n: number) => encodeHlc(1_700_000_000_000, n);
 const k = (n: number) => Uint8Array.of(n);
 const put = (n: number, v = n) => ({ kind: "put", key: k(n), value: k(v) }) as const;
 const span = { startKey: k(1), endKey: k(3) };
+/** 水和の乱択の seed。STORE_SEEDS=1,2,... で差し替えられる。 */
+const STORE_SEEDS = process.env.STORE_SEEDS?.split(",").map(Number) ?? Array.from({ length: 40 }, (_, i) => i + 1);
 
 it("DO の束縛制約と DDL を含む同期ロールバック", () => {
   const db = new SqliteBackend();
@@ -179,8 +182,9 @@ it("meta_state はメモリの写しから読み、トランザクションの�
   db.close();
 });
 
-// 乱択の親を任意の時点で .sst に書き出し、残りを WAL で再生した L と R が、親と同じ読取・検証結果を返すか調べる。
-it.each(Array.from({ length: 20 }, (_, i) => i + 1))("水和と追従の後の子は、墓標と旧版を含めて親と一致する seed %i", (seed) => {
+// 乱択の親を任意の時点から .sst に書き出し、残りを WAL で再生した L と R が、親と同じ読取・検証結果を返すか調べる。
+// ページの間にも親は確定・フラッシュ・世代と墓標の GC を続ける。子をさらに割った孫も同じでなければならない。
+it.each(STORE_SEEDS)("水和と追従の後の子は、墓標と旧版を含めて親と一致する seed %i", (seed) => {
   const rng = new SeededRng(seed);
   const open = () => new SqliteBackend();
   const p = new MvccStore(open(), { genMaxBatches: 3 });
@@ -213,20 +217,48 @@ it.each(Array.from({ length: 20 }, (_, i) => i + 1))("水和と追従の後の�
     return entry;
   };
   for (let i = rng.int(1, 14); i > 0; i--) step();
-  const region = { regionId: "p", span: whole, clockFloor: t(clock), schemaEpoch: 3, outcomes: [{ txId: "a", commitTs: t(1), endedAtMs: 1_700_000_000_000 }] };
-  const snapshot = { ...p.exportSnapshot(), ...region };
-  const decoded = decodeSstSnapshot(encodeSstSnapshot(snapshot));
-  expect(decoded).toEqual(snapshot);
-  const floor = p.lowWater;
   // 親の世代 GC が手元の WAL を落とした後でも、R2 に流れた分から再生できる。
-  const tail: WalEntry[] = Array.from({ length: rng.int(0, 10) }, step);
+  const tail: WalEntry[] = [];
+  const exportFrom = (store: MvccStore, between: () => void) => {
+    const maxBytes = rng.pick([1, 60, 150, 400, Infinity]);
+    const pages: StorePage[] = [];
+    const seq = store.seq;
+    for (let at: StorePage["next"] = null; ; between()) {
+      // 1 行ずつのページより書込の方が速くても、必ず終わる (10 キーの最新版と、高々数世代の旧版)。
+      expect(pages.length).toBeLessThan(200);
+      const page = store.exportPage(at, maxBytes);
+      expect(page.latest.length + page.undo.length <= 1 || page.bytes <= maxBytes).toBe(true);
+      pages.push(page);
+      if (!(at = page.next)) return { seq, through: store.seq, lowWater: store.lowWater, pages };
+    }
+  };
+  const hydrate = (db: SqliteBackend, from: ReturnType<typeof exportFrom>, span: KeySpan) => {
+    let s = new MvccStore(db, opts);
+    const { pages, ...state } = from;
+    for (const [index, { latest, undo }] of pages.entries()) {
+      const outcomes = [{ txId: "a", commitTs: t(1), endedAtMs: 1_700_000_000_000 }];
+      const rows = decodeSstPage(encodeSstPage({ latest, undo, outcomes }));
+      expect(rows).toEqual({ latest, undo, outcomes });
+      const step = { ...state, snapshotId: "x", index, last: index === pages.length - 1, ...rows };
+      if (!step.last) expect(() => s.installHydratedPage({ ...step, index: index + 1 }, span)).toThrow(/page gap/);
+      expect(s.installHydratedPage(step, span)).toBe(true);
+      s = new MvccStore(db.crashRestart(), opts);
+      expect(s.installHydratedPage(step, span)).toBe(false);
+      if (!step.last)
+        expect(() => s.installHydratedPage({ ...step, snapshotId: "y" }, span)).toThrow(ConflictError);
+    }
+    expect([s.seq, s.flushedSeq]).toEqual([from.seq, from.seq]);
+    return s;
+  };
+  const opts = { genMaxBatches: 3 };
+  const exported = exportFrom(p, () => {
+    while (rng.bool(0.5)) tail.push(step());
+  });
+  const floor = exported.lowWater;
+  for (let i = rng.int(0, 10); i > 0; i--) tail.push(step());
   const children = spans.map((span) => {
     const db = open();
-    const opts = { genMaxBatches: 3 };
-    let s = new MvccStore(db, opts);
-    expect(s.installHydratedSnapshot(decoded, span)).toBe(true);
-    expect(s.installHydratedSnapshot(decoded, span)).toBe(false);
-    expect([s.seq, s.flushedSeq]).toEqual([snapshot.seq, snapshot.seq]);
+    let s = hydrate(db, exported, span);
     for (const e of tail) {
       const object = decodeWalObject(encodeWalObject(e));
       expect(object).toEqual({ ...e });
@@ -237,13 +269,16 @@ it.each(Array.from({ length: 20 }, (_, i) => i + 1))("水和と追従の後の�
     }
     expect(s.seq).toBe(p.seq);
     if (tail.length) expect(() => s.applyReplayWalEntry(p.seq + 2, t(clock), [], span)).toThrow(/WAL gap/);
+    // 再生で重なった版も、子の WAL には全て残る。
+    const wal = s.readUnflushedWal(exported.seq, 1_000).map((e) => [e.seq, decodeBatch(e.batch).length]);
+    expect(wal).toEqual(tail.map((e) => [e.seq, decodeBatch(e.batch).filter((op) => inSpan(span, op.key)).length]));
     return s;
   });
   // 子が引き継ぐ下限は .sst の時点のもの。親がその後に進めた下限以上の全時刻で比べる。
   expect(children.map((s) => s.lowWater)).toEqual([floor, floor]);
+  const grandchildren = spans.map((span, i) => hydrate(open(), exportFrom(children[i]!, () => {}), span));
   for (let ts = clock + 1; ts >= 0 && compareHlc(t(ts), p.lowWater) >= 0; ts--) {
-    for (const [i, span] of spans.entries()) {
-      const s = children[i]!;
+    for (const { span, s } of [children, grandchildren].flatMap((stores) => stores.map((s, i) => ({ s, span: spans[i]! })))) {
       for (const reverse of [false, true]) {
         const rows = (store: MvccStore) => {
           const cur = store.openCursor(span, t(ts), reverse);
@@ -271,7 +306,7 @@ it.each(Array.from({ length: 20 }, (_, i) => i + 1))("水和と追従の後の�
 it("回収できる墓標は lowWater 以前かつ WAL が R2 に届いたものだけで、再挿入後も消えた版を読ませない", () => {
   const db = new SqliteBackend();
   const s = new MvccStore(db, { genMaxBatches: 2 });
-  const keys = (store: MvccStore) => store.exportSnapshot().latest.map((r) => r.key);
+  const keys = (store: MvccStore) => store.exportPage(null, Infinity).latest.map((r) => r.key);
   s.applyCommitBatch(t(1), [put(1), put(2)]);
   s.applyCommitBatch(t(2), [put(1, 2)]);
   s.applyCommitBatch(t(3), [{ kind: "delete", key: k(1) }]);
@@ -309,9 +344,9 @@ it("回収できる墓標は lowWater 以前かつ WAL が R2 に届いたもの
   // Q1 の survivorTest: 墓標が隠していた旧版が undo に残っていても、再挿入の前も後も生き返らない。
   const db2 = new SqliteBackend();
   const c = new MvccStore(db2);
-  c.installHydratedSnapshot(
+  c.installHydratedPage(
     {
-      seq: 3, lowWater: t(3),
+      snapshotId: "x", index: 0, last: true, seq: 3, through: 3, lowWater: t(3),
       latest: [{ key: k(1), commitTs: t(3), bornTs: t(1), value: null }],
       undo: [{ key: k(1), commitTs: t(1), untilTs: t(3), value: k(1) }],
     },
@@ -320,7 +355,7 @@ it("回収できる墓標は lowWater 以前かつ WAL が R2 に届いたもの
   expect(c.gcTombstones()).toBe(1);
   expect(c.get(k(1), t(5))).toBeNull();
   c.applyCommitBatch(t(9), [put(1, 9)]);
-  expect(c.exportSnapshot().latest[0]?.bornTs).toEqual(t(9));
+  expect(c.exportPage(null, Infinity).latest[0]?.bornTs).toEqual(t(9));
   expect(c.get(k(1), t(5))).toBeNull();
   expect(c.get(k(1), t(9))).toEqual(k(9));
   db2.close();
@@ -335,7 +370,7 @@ it("born_ts は更新と削除で引き継がれ、生まれる前の時刻の�
   s.applyCommitBatch(t(2), [{ kind: "delete", key: k(1) }]);
   s.applyCommitBatch(t(20), [put(2)]);
   for (let n = 21; n <= 32; n++) s.applyCommitBatch(t(n), [put(1, n), put(2, n)]);
-  const born = () => Object.fromEntries(s.exportSnapshot().latest.map((r) => [r.key[0]!, r.bornTs]));
+  const born = () => Object.fromEntries(s.exportPage(null, Infinity).latest.map((r) => [r.key[0]!, r.bornTs]));
   expect(born()).toEqual({ 1: t(1), 2: t(20) });
   const generations = db.exec("SELECT name FROM sqlite_master WHERE name GLOB 'undo_*'").length;
   expect(generations).toBeGreaterThanOrEqual(6);

@@ -1,5 +1,13 @@
 import { DEFAULT_BATCH_SIZE, type Batch } from "../batch";
-import { compareBytes, decodeDataKeyHeader, decodeKeyValue, encodeDataRowKey, nextKeyAfter, slot16Of } from "../codec/key";
+import {
+  bytesToHex,
+  compareBytes,
+  decodeDataKeyHeader,
+  decodeKeyValue,
+  encodeDataRowKey,
+  nextKeyAfter,
+  slot16Of,
+} from "../codec/key";
 import type {
   CatalogDdlMutation,
   CatalogSnapshot,
@@ -24,7 +32,7 @@ import {
   uncertaintyLimit,
   type HlcBytes,
 } from "../hlc";
-import { ddlWrites, wholeSpace } from "../meta/ddl-kv";
+import { uniqueIndexWrites, wholeSpace } from "../meta/ddl-kv";
 import type { MetaRpc } from "../meta/meta-kernel";
 import { isOnlineDdl, OnlineDdlCoordinator, type DdlFaults } from "../meta/online-ddl";
 import {
@@ -38,7 +46,7 @@ import {
 import { sleep, type Runtime } from "../runtime";
 import { inSpan as contains, lastWrites } from "../storage/mvcc-store";
 import { sqlInt } from "../value";
-import { assertReroutable, clip, drainPool, maxTs, MAX_REGION_CONCURRENCY, rerouteDelayMs } from "./fan-out";
+import { assertReroutable, clip, drainPool, maxTs, MAX_REGION_CONCURRENCY, pushToResolve, rerouteDelayMs } from "./fan-out";
 import type { TxRpc } from "./txdo";
 import { WorkerCache } from "./worker-cache";
 
@@ -94,11 +102,6 @@ function normalize(spans: readonly KeySpan[]) {
 function covers(outer: KeySpan, inner: KeySpan) {
   return compareBytes(outer.startKey, inner.startKey) <= 0 && compareBytes(inner.endKey, outer.endKey) <= 0;
 }
-const keyId = (key: Uint8Array) => {
-  let s = "";
-  for (const b of key) s += b.toString(16).padStart(2, "0");
-  return s;
-};
 
 export class DistributedTxnClient implements TxnClient {
   private readonly cache: WorkerCache;
@@ -143,26 +146,31 @@ export class DistributedTxnClient implements TxnClient {
   async executeDdl(op: CatalogDdlMutation): Promise<CatalogSnapshot> {
     if (isOnlineDdl(op)) return this.onlineDdl.execute(op);
     // DDL は 1 度に 1 つ。進行中のオンライン DDL は、その協調側が生きているかに依らず、終わらせてから始める。
-    await this.onlineDdl.recover();
+    await this.onlineDdl.finishJobs();
     // カタログの変更は最新の版に対して計画する。古い写しから始めても断られるだけなので、先に取り直す。
     await this.cache.catalog.reload();
     const handle = await this.open(false);
     try {
       const plan = await this.services.meta.planDdl(op, handle.catalog.schemaEpoch);
       if (!plan) return handle.catalog;
-      if (op.kind === "drop_table" || op.kind === "create_index") {
-        handle.stageWrites(await ddlWrites(handle, plan.catalog));
-      }
+      if (op.kind === "create_index") handle.stageWrites(await uniqueIndexWrites(handle, plan.catalog));
       await handle.commitDdl(plan.candidate);
       // 手元で作った版は借用にならないので、公開された版を借り直す。
-      return this.cache.catalog.reload();
+      const catalog = await this.cache.catalog.reload();
+      // 落とした表はもう誰にも見えず、DROP は確定している。掃除が途中で失敗しても文は成功で、残りは MetaDO の記録から続ける。
+      if (op.kind === "drop_table") await this.onlineDdl.sweepDroppedTables().catch(() => {});
+      return catalog;
     } finally {
       await handle.rollback();
     }
   }
-  /** 協調側が途中で消えたオンライン DDL があれば、続きを終わらせる。 */
+  /** 協調側が途中で消えたオンライン DDL か、落とした表の掃除があれば、続きを終わらせる。 */
   recoverOnlineDdl() {
     return this.onlineDdl.recover();
+  }
+  /** recoverOnlineDdl の仕事を 1 回分だけ進める。アラームから done になるまで呼べば、1 回の実行の RPC 数を抑えられる。 */
+  stepOnlineDdl(maxPages: number) {
+    return this.onlineDdl.step(maxPages);
   }
 }
 
@@ -257,19 +265,14 @@ class DistributedTxnHandle implements TxnHandle {
   // 確定と予約は Q2 の no-wait のまま、生きた取引に当たれば即座に中止する。待つのは読取だけで、読取は予約を持たずに
   // 待つので、互いに待ち合う輪はできない。決定済みなら、全参加者とカタログまで確定を進める。
   private async resolveBlockers(ids: readonly string[], regionId?: string, wait = false) {
-    const { tx, rpc, runtime, intentTtlMs = DEFAULT_INTENT_TTL_MS } = this.services;
+    const { runtime, intentTtlMs = DEFAULT_INTENT_TTL_MS } = this.services;
     const budget = Math.min(this.services.readWaitBudgetMs ?? DEFAULT_READ_WAIT_BUDGET_MS, intentTtlMs / 2);
     const giveUpAt = runtime.now() + (wait ? budget : 0);
     for (const txId of ids) {
-      let out = await tx.inquireOrAbortExpired(txId, runtime.now());
-      for (let step = 1; out.state === "open"; step = Math.min(step * 2, MAX_READ_WAIT_STEP_MS)) {
+      for (let step = 1; !(await pushToResolve(this.services, txId, { regionId })); step = Math.min(step * 2, MAX_READ_WAIT_STEP_MS)) {
         if (runtime.now() >= giveUpAt) throw new ConflictError("live intent");
         await sleep(runtime, Math.ceil(step * (0.5 + runtime.random() / 2)));
-        out = await tx.inquireOrAbortExpired(txId, runtime.now());
       }
-      if (out.participants.length) await tx.driveFinalize(txId);
-      else if (regionId) await rpc(regionId, "finalize2pc", { txId, decision: "abort" });
-      else await this.services.meta.finishDdl(txId, false);
     }
   }
 
@@ -487,7 +490,7 @@ class DistributedTxnHandle implements TxnHandle {
       const value = sqlInt(id);
       const key = encodeDataRowKey(tableId, slot16Of(value, pk.collation), [value], [pk.dir], [pk.collation]);
       if ((await this.getPoint(key)) === null) {
-        this.vacant = keyId(key);
+        this.vacant = bytesToHex(key);
         return id;
       }
       rowids.discard(tableId, id);
@@ -501,7 +504,7 @@ class DistributedTxnHandle implements TxnHandle {
     const spans = normalize([point(key)]);
     const op = this.writes.findLast((w) => compareBytes(w.key, key) === 0);
     if (op) return op.kind === "put" ? op.value.slice() : null;
-    if (this.vacant !== undefined && this.vacant === keyId(key)) return null;
+    if (this.vacant !== undefined && this.vacant === bytesToHex(key)) return null;
     for (let attempt = 0; ; attempt++) {
       const r = this.ownerOf(key);
       try {
@@ -522,11 +525,11 @@ class DistributedTxnHandle implements TxnHandle {
     const out: (Uint8Array | null)[] = new Array<Uint8Array | null>(keys.length).fill(null);
     // 未確定書込は最後の書込が勝つ。削除は null として RPC を送らずに答える。
     const staged = new Map<string, WriteOp>();
-    for (const w of this.writes) staged.set(keyId(w.key), w);
+    for (const w of this.writes) staged.set(bytesToHex(w.key), w);
     // 同じキーは 1 度だけ尋ね、答えを全ての位置へ配る。
     const wanted = new Map<string, Wanted>();
     keys.forEach((key, i) => {
-      const id = keyId(key);
+      const id = bytesToHex(key);
       const op = staged.get(id);
       if (op) out[i] = op.kind === "put" ? op.value.slice() : null;
       else if (wanted.has(id)) wanted.get(id)!.at.push(i);
@@ -862,20 +865,15 @@ class DistributedTxnHandle implements TxnHandle {
     let commitTs: HlcBytes;
     try {
       if (candidate) await this.resolving(() => s.meta.reserveDdl(txId, epoch, candidate));
-      const prepared = await Promise.all(
-        parts.map((p) =>
-          this.resolving(() =>
-            s.rpc(p.regionId, "prepare2pc", {
-              ...p.req,
-              txId,
-              expiresAtMs,
-              newSchemaEpoch: candidate ? epoch + 1 : undefined,
-            }),
-          ),
-        ),
-      );
-      commitTs = nextHlcAfter(maxTs([this.readTs, ...prepared.map((p) => p.prepTs)]));
-      await s.tx.decideCommit(txId, commitTs);
+      const prepTimes = [this.readTs];
+      await drainPool([...parts], MAX_REGION_CONCURRENCY, async ({ regionId, req }) => {
+        const newSchemaEpoch = candidate ? epoch + 1 : undefined;
+        const { prepTs } = await this.resolving(() =>
+          s.rpc(regionId, "prepare2pc", { ...req, txId, expiresAtMs, newSchemaEpoch }),
+        );
+        prepTimes.push(prepTs);
+      });
+      commitTs = await s.tx.decideCommit(txId, nextHlcAfter(maxTs(prepTimes)));
     } catch (e) {
       const outcome = await s.tx.decideAbort(txId);
       await s.tx.driveFinalize(txId);

@@ -152,7 +152,7 @@ describe("Q4 の故障スイッチ", () => {
     await expect(b.run("COMMIT")).rejects.toThrow(StaleSchemaError);
     const { tableId } = c.meta.getCatalog().tablesByFoldedName.get("u")!;
     const inherited = c.meta.routes().flatMap((r) => {
-      const { latest, undo } = c.region(r.regionId).store.exportSnapshot();
+      const { latest, undo } = c.region(r.regionId).store.exportPage(null, Infinity);
       return [...latest, ...undo].filter((v) => header(v.key)?.tableId === tableId && compareHlc(v.commitTs, dropped) <= 0);
     });
     await a.run("INSERT INTO u (v) VALUES ('new')");

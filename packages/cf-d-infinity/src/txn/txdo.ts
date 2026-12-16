@@ -2,8 +2,9 @@ import { ConflictError, NotOwnerError } from "../errors";
 import { compareHlc, type HlcBytes } from "../hlc";
 import type { MetaRpc } from "../meta/meta-kernel";
 import type { Runtime } from "../runtime";
-import type { Decision, RegionRpc } from "../region/region-kernel";
+import { COMMIT_RETRY_BUDGET_MS, type Decision, type RegionRpc } from "../region/region-kernel";
 import type { SqliteKvBackend } from "../storage/backend";
+import { drainPool, MAX_REGION_CONCURRENCY } from "./fan-out";
 
 export interface TxFaults {
   asyncFinalize?: boolean;
@@ -15,6 +16,7 @@ type Outcome =
 type Inquiry = Outcome | { state: "open" };
 interface TxAlarm {
   runtime: Runtime;
+  /** 期限の来た取引の決定を全参加者へ配る。記録は消さない (gcDecidedTxns)。 */
   finalize(txId: string): void;
 }
 
@@ -117,17 +119,19 @@ export class TxDO {
     this.timers.clear();
   }
 
-  decideCommit(txId: string, commitTs: HlcBytes) {
-    this.db.transactionSync(() => {
+  /** 確定を決め、その時刻を返す。応答を失った再送にも、記録がある間は同じ時刻を返す。 */
+  decideCommit(txId: string, commitTs: HlcBytes): HlcBytes {
+    return this.db.transactionSync(() => {
       const row = this.record(txId);
       if (!row || row.state === "aborted") throw new ConflictError("transaction aborted");
       if (row.state === "committed") {
         if (compareHlc(row.commit_ts as HlcBytes, commitTs) !== 0)
           throw new ConflictError("different commit timestamp");
-        return;
+        return commitTs;
       }
       if (compareHlc(commitTs, row.read_ts as HlcBytes) <= 0) throw RangeError("invalid commit timestamp");
       this.db.exec("UPDATE tx_records SET state='committed',commit_ts=? WHERE tx_id=?", commitTs, txId);
+      return commitTs;
     });
   }
 
@@ -157,6 +161,11 @@ export class TxDO {
     });
   }
 
+  private erase(txId: string) {
+    this.db.exec("DELETE FROM participants WHERE tx_id=?", txId);
+    this.db.exec("DELETE FROM tx_records WHERE tx_id=?", txId);
+  }
+  /** 決定の応答を受け取った本人だけが呼ぶ。他の者が消すと、応答を失った本人の再送に中止と答えてしまう。 */
   forget(txId: string): boolean {
     const forgotten = this.db.transactionSync(() => {
       const row = this.record(txId);
@@ -168,8 +177,7 @@ export class TxDO {
         (pending.length && !(this.faults.gcBeforeAck && this.participants(txId).length > pending.length))
       )
         return false;
-      this.db.exec("DELETE FROM participants WHERE tx_id=?", txId);
-      this.db.exec("DELETE FROM tx_records WHERE tx_id=?", txId);
+      this.erase(txId);
       return true;
     });
     if (forgotten && this.timers.has(txId)) {
@@ -179,43 +187,30 @@ export class TxDO {
     return forgotten;
   }
 
+  /**
+   * 本人が消えて forget されなかった決定を、最大 limit 件まで回収する。TxDO のアラームが呼ぶ。
+   * 記録のない取引は中止と答えるので、予約が残り得る間 (ACK していない参加者がいるか、カタログが未公開) と、decideCommit の
+   * 再送が届き得る間は残す。再送は確定の試みを始めてから COMMIT_RETRY_BUDGET_MS までで、予約の期限はその始まりより後にある。
+   */
+  gcDecidedTxns(nowMs: number, limit = 1024): number {
+    return this.db.transactionSync(() => {
+      const done = this.db.exec(
+        `SELECT tx_id FROM tx_records t WHERE state<>'open' AND ifnull(ddl_pending,0)=0 AND expires_at_ms<?
+          AND NOT EXISTS (SELECT 1 FROM participants p WHERE p.tx_id=t.tx_id AND p.acked=0) LIMIT ?`,
+        nowMs - COMMIT_RETRY_BUDGET_MS,
+        limit,
+      );
+      for (const { tx_id } of done) this.erase(tx_id as string);
+      return done.length;
+    });
+  }
+
   async driveFinalize(txId: string, rpc: RegionRpc, meta: MetaRpc, replyToClient = false) {
     const outcome = this.inquireOrAbortExpired(txId, -Infinity);
     if (outcome.state === "open") throw new ConflictError("undecided");
     if (replyToClient && this.faults.asyncFinalize && outcome.state === "committed") return;
-    const decision: Decision =
-      outcome.state === "committed" ? { decision: "commit", commitTs: outcome.commitTs } : { decision: "abort" };
-    const pending = this.participants(txId, true);
-    await Promise.all(
-      pending.map(async (id) => {
-        try {
-          const result = await deliver(() => rpc(id, "finalize2pc", { txId, ...decision }));
-          if (
-            result.decision !== decision.decision ||
-            (result.decision === "commit" &&
-              decision.decision === "commit" &&
-              compareHlc(result.commitTs, decision.commitTs) !== 0)
-          )
-            throw Error("inconsistent participant decision");
-        } catch (e) {
-          // Drain 後に親が削除されたときだけ、失われた適用応答を退役証明で置き換える。
-          if (!(
-            e instanceof NotOwnerError &&
-            e.retiredOrUninitialized &&
-            e.regionId === id &&
-            await meta.isRegionRetired(id)
-          ))
-            throw e;
-        }
-        this.recordParticipantAck(txId, id);
-      }),
-    );
-    // Q7 の公開までが DDL の確定。全 Region の ACK 後に再起動しても公開を再送する。
-    // NULL は通常取引。中止の通知が予約に先着した場合も DDL なら再送して遅着した予約を解く。
-    if (this.record(txId)?.ddl_pending != null) {
-      await meta.finishDdl(txId, outcome.state === "committed");
-      this.db.exec("UPDATE tx_records SET ddl_pending=0 WHERE tx_id=?", txId);
-    }
+    // 参加者のない決定は、記録が既に消えている。配る相手は残っていない。
+    if (outcome.participants.length) await this.deliverDecisions([txId], rpc, meta);
   }
 
   async recoverOnRestart(rpc: RegionRpc, meta: MetaRpc) {
@@ -223,6 +218,58 @@ export class TxDO {
       this.db.exec("UPDATE tx_records SET state='aborted' WHERE state='open'");
       return this.db.exec("SELECT tx_id FROM tx_records ORDER BY tx_id").map((r) => r.tx_id as string);
     });
-    await Promise.all(ids.map((id) => this.driveFinalize(id, rpc, meta)));
+    await this.deliverDecisions(ids, rpc, meta);
+  }
+
+  /**
+   * 決定済みの取引を、まだ適用していない全ての参加者へ配る。同時に待つ Region の数は、取引がいくつあっても全体で抑える。
+   * 届かない参加者があっても残りには配り終え、最後に最初の誤りを投げる。途中で止めると、届く Region にまで予約が残る。
+   * 順番を待つ間に他の者が配り終えて記録を消すことがあるので、決定は始めに写しておく。記録のない取引は中止に見える。
+   */
+  private async deliverDecisions(txIds: readonly string[], rpc: RegionRpc, meta: MetaRpc) {
+    const decided = txIds.map((txId) => ({ txId, decision: this.decisionOf(txId) }));
+    const jobs = decided.flatMap((tx) => this.participants(tx.txId, true).map((regionId) => ({ ...tx, regionId })));
+    const failures = new Map<string, unknown>();
+    await drainPool(jobs, MAX_REGION_CONCURRENCY, async ({ txId, decision, regionId }) => {
+      try {
+        await this.deliverTo(regionId, txId, decision, rpc, meta);
+      } catch (e) {
+        if (!failures.has(txId)) failures.set(txId, e);
+      }
+    });
+    // Q7 の公開までが DDL の確定。全 Region の ACK 後に再起動しても公開を再送する。
+    // NULL は通常取引。中止の通知が予約に先着した場合も DDL なら再送して遅着した予約を解く。
+    for (const { txId, decision } of decided) {
+      if (failures.has(txId) || this.record(txId)?.ddl_pending == null) continue;
+      await meta.finishDdl(txId, decision.decision === "commit" ? decision.commitTs : null);
+      this.db.exec("UPDATE tx_records SET ddl_pending=0 WHERE tx_id=?", txId);
+    }
+    for (const e of failures.values()) throw e;
+  }
+  private decisionOf(txId: string): Decision {
+    const { state, commit_ts } = this.record(txId)!;
+    return state === "committed" ? { decision: "commit", commitTs: commit_ts as HlcBytes } : { decision: "abort" };
+  }
+  private async deliverTo(regionId: string, txId: string, decision: Decision, rpc: RegionRpc, meta: MetaRpc) {
+    try {
+      const result = await deliver(() => rpc(regionId, "finalize2pc", { txId, ...decision }));
+      if (
+        result.decision !== decision.decision ||
+        (result.decision === "commit" &&
+          decision.decision === "commit" &&
+          compareHlc(result.commitTs, decision.commitTs) !== 0)
+      )
+        throw Error("inconsistent participant decision");
+    } catch (e) {
+      // Drain 後に親が削除されたときだけ、失われた適用応答を退役証明で置き換える。
+      if (!(
+        e instanceof NotOwnerError &&
+        e.retiredOrUninitialized &&
+        e.regionId === regionId &&
+        await meta.isRegionRetired(regionId)
+      ))
+        throw e;
+    }
+    this.recordParticipantAck(txId, regionId);
   }
 }

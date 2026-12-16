@@ -18,20 +18,32 @@
 // 普通の長さの取引が StaleSchemaError を受け取らずに済むようにするため。
 //
 // 進みは MetaDO のジョブと各 Region だけが持つ。どの手順も二重に実行して構わないので、協調側はいつ消えてもよく、
-// 複数が同時に進めてもよい。消えた場合は recover() か、次に DDL を実行した誰かが続きを終える。
+// 複数が同時に進めてもよい。消えた場合は recover() か step() か、次に DDL を実行した誰かが続きを終える。走査の位置は
+// 何ページかごとにしか記録しないので、続きを終える者は、済んだページを少しだけやり直す。
+//
+// DROP TABLE の後始末 (落とした表の全キーの掃除) もここで行う。DROP 自体は Q7 の非オンライン DDL で、全 Region が表を
+// 知る版を締め切ってから確定する。tableId は使い回さないので、掃除は F1 の段階に数えず、後の DDL も待たせない。掃除の
+// 途中で協調側が消えた分は、recover() か step() か、次の DROP TABLE が消す。
 
 import { compareBytes, encodeDataTableSpan, nextKeyAfter } from "../codec/key";
-import type { CatalogDdlMutation, CatalogSnapshot, KeySpan, KvEntry, RegionDescriptor } from "../contracts/phase1";
+import {
+  KEYSPACE_END,
+  type CatalogDdlMutation,
+  type CatalogSnapshot,
+  type KeySpan,
+  type KvEntry,
+  type RegionDescriptor,
+} from "../contracts/phase1";
 import { ConflictError, NotOwnerError, ResourceLimitError, RetryableSplitError, StaleSchemaError } from "../errors";
 import { hlcZero, nextHlcAfter, type HlcBytes } from "../hlc";
 import type { RegionRpc } from "../region/region-kernel";
 import { sleep, type Runtime } from "../runtime";
 import { encodeBatch } from "../storage/mvcc-store";
-import { assertReroutable, clip, drainPool, maxTs, MAX_REGION_CONCURRENCY, rerouteDelayMs } from "../txn/fan-out";
+import { assertReroutable, clip, drainPool, maxTs, MAX_REGION_CONCURRENCY, pushToResolve, rerouteDelayMs } from "../txn/fan-out";
 import type { TxRpc } from "../txn/txdo";
 import type { WorkerCache } from "../txn/worker-cache";
-import { header, indexEntry, indexSpan, wholeSpace } from "./ddl-kv";
-import { ddlRequest, needsScan, type MetaRpc, type OnlineDdlJob } from "./meta-kernel";
+import { header, indexEntry, indexSpan, tableSpans, wholeSpace } from "./ddl-kv";
+import { ddlRequest, needsScan, type MetaRpc, type OnlineDdlJob, type TableSweep } from "./meta-kernel";
 
 export interface DdlFaults {
   /** Q4: 直前の epoch の保持者を締め切らずに、次の版を開いて公開する。 */
@@ -56,8 +68,12 @@ export function isOnlineDdl(op: CatalogDdlMutation): op is OnlineDdlMutation {
   return op.kind === "drop_index" || (op.kind === "create_index" && op.kind_ !== "unique");
 }
 
-/** backfill と掃除が 1 回に読む行数。書込の 1 トランザクションの長さもこれで抑える。 */
+/** backfill と掃除の 1 ページの行数。書込の 1 トランザクションの長さもこれで抑える。 */
 const SCAN_ROWS = 256;
+/** 走査の位置を MetaDO に記録する間隔 (ページ数)。協調側が消えると、最後の記録の後のページをやり直す。 */
+const CHECKPOINT_PAGES = 16;
+/** 他の者が先へ進めた版を読み直して続ける回数の上限。 */
+const MAX_STALE = 64;
 /** 1 回の RPC と WAL の 1 バッチに載せるバイト数の目安。 */
 const BATCH_BYTES = 1 << 20;
 /** 借用が切れるのを待つ間に、早く返されていないかを確かめる間隔。 */
@@ -92,9 +108,38 @@ export class OnlineDdlCoordinator {
     return this.cache.catalog.reload();
   }
 
-  /** 協調側が途中で消えたジョブがあれば、最後まで進める。 */
+  /** 協調側が途中で消えたジョブと掃除があれば、最後まで進める。 */
   async recover(): Promise<void> {
+    await this.finishJobs();
+    await this.sweepDroppedTables();
+  }
+  /** 次の DDL を妨げるジョブだけを最後まで進める。 */
+  async finishJobs(): Promise<void> {
     for (let job; (job = await this.services.meta.activeOnlineDdl()); ) await this.drive(job.jobId);
+  }
+  async sweepDroppedTables(): Promise<void> {
+    for (let sweep; (sweep = await this.services.meta.nextTableSweep()); ) await this.sweepTable(sweep, Infinity);
+  }
+
+  /**
+   * 残った仕事を 1 回分だけ進める。段階の公開なら 1 段、走査なら最大 maxPages ページ。1 回の実行で送れる RPC の数に
+   * 限りがあるので、DO のアラームは done になるまでこれを繰り返す。何も覚えていない別の協調側が続けてよい。
+   */
+  async step(maxPages: number): Promise<{ done: boolean; pagesProcessed: number }> {
+    if (!Number.isSafeInteger(maxPages) || maxPages < 1) throw new RangeError("maxPages");
+    const { meta } = this.services;
+    const job = await meta.activeOnlineDdl();
+    const sweep = job ? null : await meta.nextTableSweep();
+    if (!job && !sweep) return { done: true, pagesProcessed: 0 };
+    let pagesProcessed = 0;
+    try {
+      pagesProcessed = job ? await this.advanceJob(job, maxPages) : await this.sweepTable(sweep!, maxPages);
+    } catch (e) {
+      // 他の協調側が同じジョブを先へ進めた。次の回が、進んだ記録から続ける。
+      if (!(e instanceof StaleSchemaError)) throw e;
+    }
+    const left = (await meta.activeOnlineDdl()) ?? (await meta.nextTableSweep());
+    return { done: !left, pagesProcessed };
   }
 
   private async drive(jobId: string): Promise<OnlineDdlJob> {
@@ -104,17 +149,28 @@ export class OnlineDdlCoordinator {
       if (!job) throw Error("unknown online DDL job");
       if (job.done) return job;
       try {
-        if (!needsScan(job)) await this.advance(job);
-        else if (job.direction === "build") await this.backfill(job);
-        else await this.sweep(job);
+        await this.advanceJob(job, Infinity);
         stale = 0;
       } catch (e) {
-        if (e instanceof ResourceLimitError && job.direction === "build" && needsScan(job))
-          await meta.cancelOnlineDdl(jobId, job.epoch, e.message.replace(/^resource limit exceeded: /, ""));
         // 他の協調側が同じジョブを先へ進め、Region がこの版の要求を断った。進んだ記録を読み直して続ける。
-        else if (e instanceof StaleSchemaError && ++stale <= 64) await sleep(runtime, Math.min(stale, MAX_WAIT_STEP_MS));
-        else throw e;
+        if (!(e instanceof StaleSchemaError) || ++stale > MAX_STALE) throw e;
+        await sleep(runtime, Math.min(stale, MAX_WAIT_STEP_MS));
       }
+    }
+  }
+  /** ジョブを 1 段進めるか、走査を最大 maxPages ページ進め、進めたページ数を返す。 */
+  private async advanceJob(job: OnlineDdlJob, maxPages: number): Promise<number> {
+    if (!needsScan(job)) {
+      await this.advance(job);
+      return 0;
+    }
+    if (job.direction === "remove") return this.sweep(job, maxPages);
+    try {
+      return await this.backfill(job, maxPages);
+    } catch (e) {
+      if (!(e instanceof ResourceLimitError)) throw e;
+      await this.services.meta.cancelOnlineDdl(job.jobId, job.epoch, e.message.replace(/^resource limit exceeded: /, ""));
+      return 0;
     }
   }
 
@@ -153,7 +209,7 @@ export class OnlineDdlCoordinator {
 
   // S は、reorg の公開後に各 Region が発行した時刻の最大値。それより前の版で書いた DML は、公開の前に全て決着している
   // ので必ず S 以前の行として読め、S より後の変更は全て DML 自身が索引にも書く。
-  private async backfill(job: OnlineDdlJob) {
+  private async backfill(job: OnlineDdlJob, maxPages: number): Promise<number> {
     const { rpc, meta } = this.services;
     const { jobId: backfillId, index, epoch } = job;
     const rows = encodeDataTableSpan(index.tableId);
@@ -166,10 +222,10 @@ export class OnlineDdlCoordinator {
         void clocks.push(await rpc(r.regionId, "pinBackfill", { ...epochs(r, epoch), backfillId })),
       );
       snapshotTs = (await meta.recordOnlineDdl(backfillId, epoch, { snapshotTs: maxTs(clocks) }))?.snapshotTs;
-      if (!snapshotTs) return;
+      if (!snapshotTs) return 0;
     }
     const ts = snapshotTs;
-    await this.scan(job, rows, ts, async (routes, page) => {
+    return this.scan(job, rows, ts, maxPages, async (routes, page) => {
       // 表の行だけを読む。同じ区間には、その表の他のローカル索引のエントリも並んでいる。
       const entries = page.filter(({ key }) => header(key)?.indexId === 0).map(({ value }) => indexEntry(table, index, value));
       await this.toOwners(routes, entries, (r, entries) =>
@@ -180,11 +236,11 @@ export class OnlineDdlCoordinator {
 
   // absent の公開時点で、エントリを書く版 (write_only) の保持者はいない。増えることはないので 1 回の走査で消し切れる。
   // 1 つ前の delete_only が後から残す墓標は、通常の GC が回収する。
-  private async sweep(job: OnlineDdlJob) {
+  private async sweep(job: OnlineDdlJob, maxPages: number): Promise<number> {
     const { rpc } = this.services;
     const { index, epoch } = job;
     const sweepTs = job.snapshotTs!;
-    await this.scan(job, indexSpan(index), undefined, async (routes, page) => {
+    return this.scan(job, indexSpan(index), undefined, maxPages, async (routes, page) => {
       const dead = page.filter(({ key }) => header(key)?.indexId === index.indexId);
       await this.toOwners(routes, dead, (r, entries) => {
         const req = { ...epochs(r, epoch), sweepTs, keys: entries.map((e) => e.key) };
@@ -193,16 +249,18 @@ export class OnlineDdlCoordinator {
     });
   }
 
-  /** span を記録済みの位置から最後まで 1 ページずつ読み、work を終えたページまでを記録する。 */
+  /** span を記録済みの位置から 1 ページずつ読み、work に渡す。 */
   private async scan(
     { jobId, epoch, cursor }: OnlineDdlJob,
     { startKey, endKey }: KeySpan,
     readTs: HlcBytes | undefined,
+    maxPages: number,
     work: (routes: RegionDescriptor[], page: KvEntry[]) => Promise<void>,
-  ) {
+  ): Promise<number> {
     const { rpc, meta } = this.services;
-    for (let at = cursor ?? startKey; ; ) {
-      const next = await this.routed(async (routes) => {
+    let at = cursor ?? startKey;
+    const nextPage = async () => {
+      at = await this.routed(async (routes) => {
         const r = ownerOf(routes, at);
         const [span] = clip([{ startKey: at, endKey }], r.span);
         if (!span) return endKey;
@@ -212,10 +270,49 @@ export class OnlineDdlCoordinator {
         await work(routes, res.value);
         return res.value.length < SCAN_ROWS ? span.endKey : nextKeyAfter(res.value.at(-1)!.key);
       });
-      const scanned = compareBytes(next, endKey) >= 0;
-      if (!(await meta.recordOnlineDdl(jobId, epoch, { cursor: next, scanned })) || scanned) return;
-      at = next;
-    }
+      return compareBytes(at, endKey) >= 0;
+    };
+    return inPages(maxPages, nextPage, async (scanned) => !!(await meta.recordOnlineDdl(jobId, epoch, { cursor: at, scanned })));
+  }
+
+  /**
+   * 落とした表の全キーを、DROP の確定時刻の墓標で消す。キーを手元へ運ばず、Region が自分の区間を 1 束ずつ消す。
+   * ジョブの版は持たない。後の DDL に追い越されて断られたら、公開中の版で送り直す。
+   */
+  private async sweepTable({ tableId, sweepTs, cursor }: TableSweep, maxPages: number): Promise<number> {
+    const { rpc, meta, runtime } = this.services;
+    const from = (key: Uint8Array | null) =>
+      key ? clip(tableSpans(tableId), { startKey: key, endKey: KEYSPACE_END }) : tableSpans(tableId);
+    let todo = from(cursor);
+    let { schemaEpoch } = await meta.epochWindow();
+    let stale = 0;
+    const sweepNext = () =>
+      this.routed(async (routes) => {
+        const r = ownerOf(routes, todo[0]!.startKey);
+        const span = clip([todo[0]!], r.span)[0]!;
+        const req = { ...epochs(r, schemaEpoch), sweepTs, span, maxRows: SCAN_ROWS, maxBytes: BATCH_BYTES };
+        return (await this.unblocked(() => rpc(r.regionId, "sweepTableBatch", req))).value ?? span.endKey;
+      });
+    const nextPage = async () => {
+      for (;;) {
+        try {
+          todo = from(await sweepNext());
+          stale = 0;
+          return !todo.length;
+        } catch (e) {
+          if (!(e instanceof StaleSchemaError) || ++stale > MAX_STALE) throw e;
+          // 確定した非オンライン DDL の公開だけが残っていることがある。協調側が消えていれば、ここで公開する。
+          const pending = await meta.pendingDdlTxId();
+          if (pending !== null) await pushToResolve(this.services, pending);
+          await sleep(runtime, Math.min(stale, MAX_WAIT_STEP_MS));
+          ({ schemaEpoch } = await meta.epochWindow());
+        }
+      }
+    };
+    return inPages(maxPages, nextPage, async () => {
+      await meta.recordTableSweep(tableId, todo[0]?.startKey ?? null);
+      return true;
+    });
   }
   private async toOwners(
     routes: RegionDescriptor[],
@@ -283,28 +380,33 @@ export class OnlineDdlCoordinator {
       await this.settle(blockingTxIds, blockingRegionId, wait);
     }
   }
-  /** 決定済みの取引は適用まで進める。生きている取引は中止させずに少し待つ。期限が過ぎれば TxDO が中止する。 */
+  /** 生きている取引は中止させずに少し待つ。期限が過ぎれば TxDO が中止する。 */
   private async settle(txIds: readonly string[], regionId: string, wait: number) {
-    const { tx, rpc, runtime } = this.services;
     let open = false;
-    for (const txId of txIds) {
-      const out = await tx.inquireOrAbortExpired(txId, runtime.now());
-      if (out.state === "open") open = true;
-      else if (out.participants.length) await tx.driveFinalize(txId);
-      else await rpc(regionId, "finalize2pc", { txId, decision: "abort" });
-    }
-    if (open) await sleep(runtime, Math.min(2 ** Math.min(wait, 5), MAX_WAIT_STEP_MS));
+    for (const txId of txIds) if (!(await pushToResolve(this.services, txId, { regionId }))) open = true;
+    if (open) await sleep(this.services.runtime, Math.min(2 ** Math.min(wait, 5), MAX_WAIT_STEP_MS));
   }
   /** 協調側の消えた非オンライン DDL を片付ける。生きていれば、DDL どうしの競合として断る。 */
   private async finishOffline(txId: string) {
-    const { tx, meta, runtime } = this.services;
-    const out = await tx.inquireOrAbortExpired(txId, runtime.now());
-    if (out.state === "open") throw new ConflictError("schema change in progress");
-    if (out.participants.length) await tx.driveFinalize(txId);
-    else await meta.finishDdl(txId, false);
+    if (!(await pushToResolve(this.services, txId))) throw new ConflictError("schema change in progress");
   }
 }
 
+/**
+ * next が true (最後まで済んだ) を返すか maxPages に達するまで繰り返し、進めたページ数を返す。位置の記録は、止まるときと
+ * CHECKPOINT_PAGES ごとだけ。どのページもやり直してよいので、毎回は記録しない。record が false なら他の者に追い越されている。
+ */
+async function inPages(
+  maxPages: number,
+  next: () => Promise<boolean>,
+  record: (finished: boolean) => Promise<boolean>,
+): Promise<number> {
+  for (let pages = 1; ; pages++) {
+    const finished = await next();
+    const stop = finished || pages >= maxPages;
+    if ((stop || pages % CHECKPOINT_PAGES === 0) && (!(await record(finished)) || stop)) return pages;
+  }
+}
 const epochs = ({ routeEpoch }: RegionDescriptor, schemaEpoch: number) => ({ routeEpoch, schemaEpoch });
 const ownerOf = (routes: RegionDescriptor[], key: Uint8Array) =>
   routes.find((r) => compareBytes(r.span.startKey, key) <= 0 && compareBytes(key, r.span.endKey) < 0)!;

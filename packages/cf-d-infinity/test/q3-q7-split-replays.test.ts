@@ -222,7 +222,7 @@ describe("Q7 の故障スイッチ", () => {
     tx.stageWrites([put(z, 5)]);
     const { commitTs } = await tx.commit();
     expect(c.region("r0").lifecycle).toBe("retired");
-    const { latest, undo } = c.region(ownerId(c, z)).store.exportSnapshot();
+    const { latest, undo } = c.region(ownerId(c, z)).store.exportPage(null, Infinity);
     return {
       appliedOnce: [...latest, ...undo].filter((r) => compareBytes(r.key, z) === 0).length === 1,
       firstOutcome: compareHlc(commitTs, applied!) === 0,
@@ -368,7 +368,9 @@ describe("RegionDO の切替状態", () => {
       const commit = (txId: string, key: Uint8Array) =>
         p.commit1pc({ ...epoch, txId, readTs: freshTs(c), readSpans: [], writeOps: [put(key)] });
       commit("a", x);
-      const snapshot = p.exportSnapshot();
+      const { next, ...page } = p.exportSnapshotPage(null, Infinity);
+      expect(next).toBeNull();
+      const snapshot = { ...page, snapshotId: "x", index: 0, last: true, through: page.seq };
       commit("b", z);
       const [entry] = p.readUnflushedWal(1, 1);
       const span = { startKey: KEYSPACE_START, endKey: cut };
@@ -377,8 +379,8 @@ describe("RegionDO の切替状態", () => {
       const child = c.region("L");
       const get = () => child.get({ ...epoch, routeEpoch: 2, readTs: freshTs(c), key: x });
       expect(get).toThrow(NotOwnerError);
-      expect(child.installSnapshot(snapshot)).toBe(1);
-      expect(child.installSnapshot(snapshot)).toBe(1);
+      expect(child.installSnapshotPage(snapshot)).toBe(1);
+      expect(child.installSnapshotPage(snapshot)).toBe(1);
       expect(get).toThrow(NotOwnerError);
       expect(() => child.inheritClockFloor(p.current(), 2)).toThrow(/parent froze at 2/);
       expect(() => child.applyReplay([{ ...entry!, seq: 3 }])).toThrow(/WAL gap/);
@@ -539,7 +541,7 @@ describe("切替を跨ぐ取引", () => {
           for (const key of [x, z]) {
             expect(await read(c, key)).toBe(keys.includes(key) ? 2 : 1);
             const owner = c.region(ownerId(c, key));
-            const versions = owner.store.exportSnapshot();
+            const versions = owner.store.exportPage(null, Infinity);
             expect([...versions.undo, ...versions.latest].filter((r) => compareBytes(r.key, key) === 0)).toHaveLength(
               keys.includes(key) ? 2 : 1,
             );
@@ -780,9 +782,9 @@ describe("R2 への WAL と .sst", () => {
         const count = counter(c);
         const { left, right } = await split(c);
         expect(c.r2.objects.has(sstKey("r0", 30))).toBe(true);
-        // .sst を子ごとに 1 回読むだけ。凍結までに新しい確定がないので WAL は 1 件も読まない。
-        expect(c.r2.counts.get).toBe(2);
-        const parentReads = c.trace.filter((t) => / r0 exportSnapshot /.test(t));
+        // .sst の目録と 1 ページを子ごとに 1 回読むだけ。凍結までに新しい確定がないので WAL は 1 件も読まない。
+        expect(c.r2.counts.get).toBe(4);
+        const parentReads = c.trace.filter((t) => / r0 exportSnapshotPage /.test(t));
         expect(parentReads).toHaveLength(1);
         expect(count()[left.regionId]).toBe(count()[right.regionId]);
         const gets = c.r2.counts.get;

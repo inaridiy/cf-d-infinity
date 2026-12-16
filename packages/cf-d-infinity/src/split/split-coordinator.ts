@@ -15,6 +15,7 @@ import type { R2BucketBackend } from "../r2/r2-backend";
 import { buildRegionSst, flushRegionWalToR2, hydrateFromSst, replayFromR2 } from "../r2/wal-sst";
 import type { ChildOrigin, RegionRpc } from "../region/region-kernel";
 import { sleep, type Runtime } from "../runtime";
+import { pushToResolve } from "../txn/fan-out";
 import type { TxRpc } from "../txn/txdo";
 
 export interface SplitServices {
@@ -33,12 +34,15 @@ export interface SplitOptions {
   readonly maxCatchUpRounds?: number;
   /** Drain が生きた取引の決定を待つ時間。過ぎたら TxDO に中止させる。 */
   readonly drainGraceMs?: number;
+  /** .sst の 1 ページの大きさの上限。書き出しと水和の 1 回の RPC に載る量になる。 */
+  readonly snapshotPageBytes?: number;
 }
 
 export class SplitCoordinator {
   private readonly catchUpLag: number;
   private readonly maxCatchUpRounds: number;
   private readonly drainGraceMs: number;
+  private readonly snapshotPageBytes?: number;
 
   constructor(
     private readonly services: SplitServices,
@@ -47,6 +51,7 @@ export class SplitCoordinator {
     this.catchUpLag = options.catchUpLag ?? 8;
     this.maxCatchUpRounds = options.maxCatchUpRounds ?? 16;
     this.drainGraceMs = options.drainGraceMs ?? 100;
+    this.snapshotPageBytes = options.snapshotPageBytes;
   }
 
   async splitRegion(
@@ -98,10 +103,10 @@ export class SplitCoordinator {
 
   // 水和と追従。親の WAL と .sst を先に R2 へ置き、両方の子が並行してそこから読む。返り値は両者が揃った seq。
   private async prepareChildren(plan: SplitPlan): Promise<number> {
-    const { rpc, r2, provision } = this.services;
+    const { rpc, r2, provision, runtime } = this.services;
     const { parent, left, right, splitId, schemaEpoch } = plan;
     await flushRegionWalToR2(rpc, r2, parent.regionId);
-    const sst = await buildRegionSst(rpc, r2, parent.regionId);
+    const sst = await buildRegionSst(rpc, r2, parent.regionId, runtime.uuid(), this.snapshotPageBytes);
     const origin = { splitId, schemaEpoch, parentRegionId: parent.regionId };
     await Promise.all(
       [left, right].map(async (child) => {
@@ -127,19 +132,15 @@ export class SplitCoordinator {
   // Push-to-Resolve。決定済みは適用まで進め、生きた取引は猶予の後に TxDO で中止する。
   // Drain 中は新しい予約が増えないので、対象は減る一方になる。
   private async resolveIntents(parentId: string) {
-    const { rpc, tx, runtime } = this.services;
+    const { rpc, runtime } = this.services;
     const deadline = runtime.now() + this.drainGraceMs;
     for (;;) {
       const ids = await rpc(parentId, "drainBlockers");
       if (!ids.length) return;
       let open = false;
       for (const txId of ids) {
-        const now = runtime.now();
-        const outcome =
-          now < deadline ? await tx.inquireOrAbortExpired(txId, now) : await tx.decideAbort(txId);
-        if (outcome.state === "open") open = true;
-        else if (outcome.participants.length) await tx.driveFinalize(txId);
-        else await rpc(parentId, "finalize2pc", { txId, decision: "abort" });
+        const abort = runtime.now() >= deadline;
+        if (!(await pushToResolve(this.services, txId, { regionId: parentId, abort }))) open = true;
       }
       if (open) await sleep(runtime, Math.max(1, Math.ceil(this.drainGraceMs / 10)));
     }

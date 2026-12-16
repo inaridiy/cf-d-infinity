@@ -241,6 +241,16 @@ export interface CatalogLeaseRequest {
   readonly ttlMs: number;
 }
 
+/**
+ * DROP TABLE の確定後に残った、表 tableId の全キーの掃除。tableId は使い回さないので、どの DDL とも並行してよい。
+ * sweepTs は DROP の確定時刻で、表の全ての版より後。cursor より前のキーは消し終えている。
+ */
+export interface TableSweep {
+  readonly tableId: number;
+  readonly sweepTs: HlcBytes;
+  readonly cursor: Uint8Array | null;
+}
+
 export interface MetaFaults {
   /** Q3: 同じ親・epoch への二重予約を拒まない。 */
   duplicateSplit?: boolean;
@@ -290,6 +300,7 @@ export class MetaKernel {
       db.exec("CREATE TABLE IF NOT EXISTS pending_ddl(tx_id TEXT PRIMARY KEY, candidate TEXT NOT NULL)");
       // 終わったジョブも消さない。応答を失った開始の再送に、新しいジョブを作らずに答える。
       db.exec("CREATE TABLE IF NOT EXISTS online_ddl(job_id TEXT PRIMARY KEY, done INTEGER NOT NULL, job TEXT NOT NULL)");
+      db.exec("CREATE TABLE IF NOT EXISTS table_sweeps(table_id INTEGER PRIMARY KEY, sweep_ts BLOB NOT NULL, cursor BLOB)");
       db.exec(`CREATE TABLE IF NOT EXISTS catalog_leases(worker_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL,
         expires_at_ms INTEGER NOT NULL)`);
       db.exec("CREATE TABLE IF NOT EXISTS retired_regions(id TEXT PRIMARY KEY)");
@@ -405,13 +416,38 @@ export class MetaKernel {
       return { ok: true } as const;
     });
   }
-  finishDdl(txId: string, commit: boolean) {
+  /**
+   * 予約した DDL を、確定なら commitTs とともに公開し、中止 (null) なら捨てる。公開した候補から表が消えていれば、同じ
+   * トランザクションで掃除を記録する。確定の時点で KV を消さないので、DROP TABLE の費用は表の大きさに依らない。
+   */
+  finishDdl(txId: string, commitTs: HlcBytes | null) {
     this.db.transactionSync(() => {
       const row = this.db.exec("SELECT candidate FROM pending_ddl WHERE tx_id=?", txId)[0];
       if (!row) return;
-      if (commit) this.db.exec("UPDATE catalog SET state=?", row.candidate!);
+      if (commitTs) {
+        const before = this.state().tables;
+        this.db.exec("UPDATE catalog SET state=?", row.candidate!);
+        const kept = new Set(this.state().tables.map((t) => t.tableId));
+        for (const { tableId } of before)
+          if (!kept.has(tableId)) this.db.exec("INSERT OR REPLACE INTO table_sweeps VALUES(?,?,NULL)", tableId, commitTs);
+      }
       this.db.exec("DELETE FROM pending_ddl WHERE tx_id=?", txId);
     });
+  }
+  nextTableSweep(): TableSweep | null {
+    const row = this.db.exec("SELECT * FROM table_sweeps ORDER BY table_id LIMIT 1")[0];
+    return row
+      ? { tableId: row.table_id as number, sweepTs: row.sweep_ts as HlcBytes, cursor: row.cursor as Uint8Array | null }
+      : null;
+  }
+  /** 掃除の進みを記録する。位置は戻さない。cursor が null なら、消し終えたので忘れる。 */
+  recordTableSweep(tableId: number, cursor: Uint8Array | null) {
+    if (cursor)
+      this.db.exec(
+        "UPDATE table_sweeps SET cursor=? WHERE table_id=? AND (cursor IS NULL OR cursor<?)",
+        cursor, tableId, cursor,
+      );
+    else this.db.exec("DELETE FROM table_sweeps WHERE table_id=?", tableId);
   }
 
   // ---- オンライン DDL (Q4) ----

@@ -9,7 +9,8 @@
 // - RPC の遅延・重複・応答喪失 (切替より遅い再送を含む)、RegionDO・TxDO・MetaDO の再起動、協調側の消失
 //
 // 違反は例外ではなく violations に集め、故障スイッチを入れると同じ検査器が違反を出すことも確かめる (規則 2)。
-// seed は SPLIT_SEEDS=1,2,... で差し替えられる。
+// seed は SPLIT_SEEDS=1,2,... で差し替えられる。奇数の seed では .sst を SST_PAGE_BYTES (既定 4,000) の小さなページに分け、
+// 書き出しと水和の途中に書込・GC・再起動・協調側の消失を入れる。
 
 import { describe, expect, it } from "vitest";
 import { compareBytes, encodeDataSlotPrefix, KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../src/codec/key";
@@ -17,6 +18,7 @@ import { ConflictError, SnapshotTooOldError, StaleSchemaError } from "../src/err
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
 import { compareHlc, hlcZero, type HlcBytes } from "../src/hlc";
+import { COMMIT_RETRY_BUDGET_MS } from "../src/region/region-kernel";
 import { sleep } from "../src/runtime";
 import type { SplitServices } from "../src/split/split-coordinator";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
@@ -25,6 +27,7 @@ import { sqlInt, sqlText, type SqlValue } from "../src/value";
 import { SimCluster, type Faults } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
 
+const PAGE_BYTES = Number(process.env.SST_PAGE_BYTES ?? 4_000);
 const SEEDS = process.env.SPLIT_SEEDS?.split(",").map(Number) ?? [1, 2, 3, 4, 5, 6];
 const ACCOUNTS = 32;
 const INITIAL = 1000n;
@@ -61,7 +64,7 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number }
     // 使われていない Worker の借用が切れるまで DDL が待つ時間を、負荷の長さに見合うまで縮める。
     catalogLeaseMs: 60,
     coprocessorRunner: runV2Coprocessor,
-    split: { catchUpLag: 2, drainGraceMs: 30 },
+    split: { catchUpLag: 2, drainGraceMs: 30, snapshotPageBytes: seed % 2 ? PAGE_BYTES : undefined },
     faults: opts.faults,
   });
   const rng = new SeededRng(seed * 7919 + 17);
@@ -295,7 +298,7 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number }
       if (r) return { parent: r.regionId, key };
       forced.shift();
     }
-    const sized = c.meta.routes().map(({ regionId }) => ({ regionId, rows: c.region(regionId).store.exportSnapshot().latest }));
+    const sized = c.meta.routes().map(({ regionId }) => ({ regionId, rows: c.region(regionId).store.exportPage(null, Infinity).latest }));
     sized.sort((a, b) => b.rows.length - a.rows.length);
     const pick = sized[rng.int(0, Math.min(2, sized.length))]!;
     return pick.rows.length < 4 ? undefined : { parent: pick.regionId, key: pick.rows[pick.rows.length >> 1]!.key };
@@ -303,7 +306,7 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number }
   // 4 回に 1 回は協調側が途中の要求で消え、別の協調側が MetaDO の記録から後始末をする。
   const vanishing = (): SplitServices => {
     const services = c.splitServices();
-    let left = rng.int(1, 30);
+    let left = rng.int(1, seed % 2 ? 80 : 30);
     const rpc = services.rpc as unknown as (...args: unknown[]) => Promise<unknown>;
     return {
       ...services,
@@ -381,7 +384,7 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number }
     }
     const keys: string[] = [];
     for (const { regionId, span } of routes)
-      for (const { key, value } of c.region(regionId).store.exportSnapshot().latest) {
+      for (const { key, value } of c.region(regionId).store.exportPage(null, Infinity).latest) {
         if (compareBytes(key, span.startKey) < 0 || compareBytes(key, span.endKey) >= 0) violations.push("row outside its region");
         if (value) keys.push(key.join());
       }
@@ -399,11 +402,14 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number }
     for (const t of recorded) if (!tokens.has(t)) violations.push("unacknowledged commit " + t);
     await c.run(audit(newEngine(), "final audit"));
     if ((await rows("SELECT id FROM other WHERE v = 'b' AND c1 = 7")).length !== 1) violations.push("DDL result is wrong");
+    await c.rt.advanceBy(COMMIT_RETRY_BUDGET_MS + 1_000);
+    c.tx.gcDecidedTxns(c.rt.now());
+    if (c.storedTxRows().records) violations.push("transaction records leaked: " + c.storedTxRows().records);
     return {
       violations, log, stats,
       trace: c.trace,
       cuts: routes.slice(1).map((r) => r.span.startKey[0]!),
-      rowsPerRegion: routes.map((r) => c.region(r.regionId).store.exportSnapshot().latest.length),
+      rowsPerRegion: routes.map((r) => c.region(r.regionId).store.exportPage(null, Infinity).latest.length),
     };
   } finally {
     c.close();
