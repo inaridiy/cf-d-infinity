@@ -19,6 +19,7 @@ import {
   encodeDataRowKey,
   encodeDataSlotPrefix,
   encodeDataTableSpan,
+  encodeFtsTableSpan,
   encodeGlobalIndexKey,
   encodeGlobalIndexPrefix,
   encodeLocalIndexKey,
@@ -643,6 +644,7 @@ export class InMemTxnClient implements TxnClient {
           physicalSlots,
           indexes,
           ...(ddlOp.pkConstraintOrder !== undefined ? { pkConstraintOrder: ddlOp.pkConstraintOrder } : {}),
+          ...(ddlOp.fts !== undefined ? { fts: ddlOp.fts } : {}),
         };
         this.tablesById.set(tableId, tableSchema);
         this.tablesByFoldedName.set(folded, tableSchema);
@@ -667,6 +669,15 @@ export class InMemTxnClient implements TxnClient {
           if (decodeDataKeyHeader(ent.key)?.tableId === table.tableId) toDelete.push(ent.key);
         }
         cur.close();
+        if (table.fts) {
+          const fc = this.store.openCursor(encodeFtsTableSpan(table.tableId), ts);
+          for (;;) {
+            const ent = fc.next();
+            if (!ent) break;
+            toDelete.push(ent.key);
+          }
+          fc.close();
+        }
         for (const idx of table.indexes) {
           if ((idx.origin ?? "user") === "user") this.indexOwners.delete(asciiFold(idx.name));
           if (idx.kind === "global" || idx.kind === "unique") {
@@ -698,6 +709,9 @@ export class InMemTxnClient implements TxnClient {
         const newFolded = asciiFold(ddlOp.newName);
         const table = this.tablesByFoldedName.get(oldFolded);
         if (!table) throw new SqlError(`no such table: ${ddlOp.oldName}`);
+        if (table.fts && table.columns.some((c) => asciiFold(c.name) === newFolded)) {
+          throw new SqlError(`vtable constructor failed: ${ddlOp.newName}`);
+        }
         if (oldFolded !== newFolded && (this.tablesByFoldedName.has(newFolded) || this.indexOwners.has(newFolded))) {
           throw new SqlError(`there is already another table or index with this name: ${ddlOp.newName}`);
         }
@@ -724,6 +738,7 @@ export class InMemTxnClient implements TxnClient {
         const folded = asciiFold(ddlOp.tableName);
         const table = this.tablesByFoldedName.get(folded);
         if (!table) throw new SqlError(`no such table: ${ddlOp.tableName}`);
+        if (table.fts) throw new SqlError("virtual tables may not be altered");
         if (table.columns.some((c) => asciiFold(c.name) === asciiFold(ddlOp.column.name))) {
           throw new SqlError(`duplicate column name: ${ddlOp.column.name}`);
         }
@@ -769,6 +784,7 @@ export class InMemTxnClient implements TxnClient {
         }
         const table = this.tablesByFoldedName.get(asciiFold(ddlOp.tableName));
         if (!table) throw new SqlError(`no such table: ${ddlOp.tableName}`);
+        if (table.fts) throw new SqlError("virtual tables may not be indexed");
         if ((ddlOp.tableId !== undefined || ddlOp.whereExpr !== undefined) && table.tableId !== ddlOp.tableId) {
           throw new StaleSchemaError(Math.max(0, this.schemaEpoch - 1), this.schemaEpoch);
         }
@@ -1232,7 +1248,7 @@ export class InMemTxnClient implements TxnClient {
   private isLive(key: Uint8Array): boolean {
     const h = header(key);
     const table = h && this.tablesById.get(h.tableId);
-    return !h || (!!table && (h.indexId === 0 || table.indexes.some((i) => i.indexId === h.indexId)));
+    return !h || (!!table && (h.space === "f" || h.indexId === 0 || table.indexes.some((i) => i.indexId === h.indexId)));
   }
 
   commitStagedWrites(

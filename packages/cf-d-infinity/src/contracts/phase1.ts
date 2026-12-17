@@ -14,7 +14,7 @@ import type { Affinity, Collation, SqlValue } from "../value";
 
 // ---- 1. キー区間と KV 書込プリミティブ ----
 
-/** 全ユーザキー空間 ('d' | 'g' | 'u') を覆う固定下限・排他上限 [0x00, 0xff)。 */
+/** 全ユーザキー空間 ('d' | 'f' | 'g' | 'u') を覆う固定下限・排他上限 [0x00, 0xff)。 */
 export const KEYSPACE_START = new Uint8Array([0x00]);
 export const KEYSPACE_END = new Uint8Array([0xff]);
 /** R2 キーの区切り (`/`) と衝突しない Region ID の書式。 */
@@ -80,6 +80,16 @@ export interface IndexSchema {
   readonly whereExpr?: BoundExpr;
 }
 
+export interface FtsTableSpec {
+  readonly tokenizer: "unicode61" | "trigram";
+  /** unicode61 用: 0 = 保持、1 = 除去 (既定 1)。 */
+  readonly removeDiacritics?: 0 | 1;
+  /** trigram 用: 0 = 大文字小文字を畳み込む (既定 0)、1 = 区別。 */
+  readonly caseSensitive?: 0 | 1;
+  /** `TableSchema.columns` の各列が索引対象か (UNINDEXED は false)。 */
+  readonly indexedColumns: readonly boolean[];
+}
+
 export interface TableSchema {
   readonly tableId: number;        // 不変 uint32 (>= 1)
   readonly name: string;
@@ -89,6 +99,8 @@ export interface TableSchema {
   readonly columns: readonly ColumnSchema[];
   readonly physicalSlots: readonly PhysicalSlotSchema[];
   readonly indexes: readonly IndexSchema[];
+  /** FTS5 仮想表 (`CREATE VIRTUAL TABLE ... USING fts5(...)`) のメタデータ。通常表では未指定。 */
+  readonly fts?: FtsTableSpec;
   /**
    * WITHOUT ROWID 表の主キーが一意性検査の作成順で何番目に入るか (`indexes` の先頭から数えて、主キーより先に
    * 作られた索引の数)。SQLite は WITHOUT ROWID の主キーも索引の 1 つとして作り、一意性を作成の逆順で検査する
@@ -141,6 +153,8 @@ export type CatalogDdlMutation =
       readonly uniqueIndexes: readonly NewInlineIndexSpec[];
       /** WITHOUT ROWID 表のときだけ: `uniqueIndexes` のうち主キーより先に作られる数 (`TableSchema.pkConstraintOrder`)。 */
       readonly pkConstraintOrder?: number;
+      /** FTS5 仮想表のときだけ設定される。 */
+      readonly fts?: FtsTableSpec;
     }
   | {
       readonly kind: "drop_table";

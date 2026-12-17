@@ -33,6 +33,7 @@ import {
   forEachExpr,
   exprHasOuterRef,
   isAggregateFuncName,
+  someExpr,
   type BoundAggCall,
   type BoundCaseWhen,
   type BoundExpr,
@@ -43,11 +44,107 @@ import {
   mapPlanExprsAtDepth,
   subqueryResultColumn,
   windowCallExprs,
+  type BoundFtsMatch,
+  type BoundFtsScore,
   type ConflictAction,
   type LogicalPlan,
   type OutputColumn,
 } from "./plan";
-import { bindWindowCall, isWindowOnlyFunc, type WindowCollector } from "./binder-window";
+import { WINDOW_REF_BASE, bindWindowCall, isWindowOnlyFunc, type WindowCollector } from "./binder-window";
+
+/** FTS5 スコア疑似列プレースホルダの基準 index。集約 (-(i+1)) と窓 (<= -1e9) の両方と非重複。 */
+export const FTS_REF_BASE = -500_000_000;
+
+export function isFtsRefIndex(index: number): boolean {
+  return index <= FTS_REF_BASE && index > WINDOW_REF_BASE;
+}
+
+export function ftsRefOrdinal(index: number): number {
+  return FTS_REF_BASE - index;
+}
+
+const FTS_NON_DETERMINISTIC_FUNCS = new Set([
+  "current_date",
+  "current_time",
+  "current_timestamp",
+]);
+
+/** FTS5 の MATCH 右辺や `bm25()` 重みに許される純定数・パラメータ式か判定する。 */
+export function isPureFtsConstExpr(expr: BoundExpr): boolean {
+  return !someExpr(expr, (e) => {
+    if (
+      e.kind === "col" ||
+      e.kind === "scalar_subquery" ||
+      e.kind === "exists_subquery" ||
+      e.kind === "in_subquery"
+    ) {
+      return true;
+    }
+    if (e.kind === "func") return FTS_NON_DETERMINISTIC_FUNCS.has(e.name);
+    return false;
+  });
+}
+
+export interface FtsScoreEntry {
+  readonly sourceId: number;
+  readonly spec: BoundFtsScore;
+}
+
+export class FtsCollector {
+  private readonly matchesBySource = new Map<number, BoundFtsMatch[]>();
+  readonly scores: FtsScoreEntry[] = [];
+  usedBm25 = false;
+
+  addMatch(sourceId: number, columnIndex: number | null, query: BoundExpr): void {
+    let list = this.matchesBySource.get(sourceId);
+    if (!list) {
+      list = [];
+      this.matchesBySource.set(sourceId, list);
+    }
+    list.push({ columnIndex, query });
+  }
+
+  addScore(sourceId: number, weights: readonly BoundExpr[], isRank: boolean): BoundExpr {
+    if (!isRank) this.usedBm25 = true;
+    let idx = this.scores.findIndex(
+      (s) =>
+        s.sourceId === sourceId &&
+        s.spec.isRank === isRank &&
+        s.spec.weights.length === weights.length &&
+        s.spec.weights.every((w, i) => exprEquals(w, weights[i]!)),
+    );
+    if (idx < 0) {
+      idx = this.scores.length;
+      this.scores.push({ sourceId, spec: { isRank, weights } });
+    }
+    return {
+      kind: "col",
+      index: FTS_REF_BASE - idx,
+      affinity: null,
+      collation: "BINARY",
+      noCollation: true,
+      ...(isRank ? { name: "rank" } : {}),
+    };
+  }
+
+  hasAny(): boolean {
+    return this.matchesBySource.size > 0 || this.scores.length > 0;
+  }
+
+  matchesFor(sourceId: number | undefined): readonly BoundFtsMatch[] {
+    return sourceId === undefined ? [] : (this.matchesBySource.get(sourceId) ?? []);
+  }
+
+  scoresFor(sourceId: number | undefined): { readonly scoreIdx: number; readonly spec: BoundFtsScore }[] {
+    if (sourceId === undefined) return [];
+    const out: { scoreIdx: number; spec: BoundFtsScore }[] = [];
+    for (let i = 0; i < this.scores.length; i++) {
+      const s = this.scores[i]!;
+      if (s.sourceId === sourceId) out.push({ scoreIdx: i, spec: s.spec });
+    }
+    return out;
+  }
+}
 
 /** SQL パラメータ番号 (`?N` / `?` / `:name`) の安全上限 (配列巨大確保 DoS 防止)。定義は構文解析 (parser.ts) にある。 */
 export { MAX_PARAM_INDEX };
@@ -219,6 +316,9 @@ export function resultColumnName(node: Node, bound: BoundExpr, scope: BindScope)
   const colName: string | undefined =
     ref?.type === "identifier" ? ref.name : ref?.type === "member_expr" && ref.property?.type === "identifier" ? ref.property.name : undefined;
   if (colName !== undefined && bound.kind === "col") {
+    if (isFtsRefIndex(bound.index) && bound.name !== undefined) {
+      return bound.name;
+    }
     const depth = bound.outerDepth ?? 0;
     const sc = depth === 0 ? scope : scope.outerScopes[depth - 1];
     const folded = asciiFold(colName);
@@ -371,6 +471,14 @@ export interface ScopeColumn {
   readonly hiddenFromStar?: boolean;
   /** true のとき修飾付き (`table.col`) でのみ解決可能 (`ON CONFLICT DO UPDATE` の `excluded.*` 用)。 */
   readonly qualifiedOnly?: boolean;
+  /** FTS5 の隠し列種別 (表名列または `rank`)。`*` / `t.*` / `NATURAL JOIN` / `USING` / `IN` から除外。 */
+  readonly ftsHidden?: "table" | "rank";
+  /** FTS5 スキャンの識別 ID (同じ表の自己結合を区別)。 */
+  readonly ftsSourceId?: number;
+  /** FTS5 表のユーザ列の 0 始まり列位置。 */
+  readonly ftsColumnIndex?: number;
+  /** `LEFT JOIN` 右側の NULL 補完対象なら true (`WHERE ... MATCH` を拒否)。 */
+  readonly nullableFromLeftJoin?: boolean;
 }
 
 export interface RowidSource {
@@ -412,6 +520,8 @@ const DEFAULT_NO_QUERY_HOOKS: QueryBinderHooks = {
 export interface ParamCounter {
   /** 束縛した引数の最大の番号 (1 から)。文の引数の数は構文解析の paramCount と合わせて決める (binder.ts)。 */
   nextParamIdx: number;
+  /** FTS5 FROM スキャンの一意 ID 採番。 */
+  nextFtsSourceId?: number;
 }
 
 /** パラメータ割当・CTE・クエリフックを共有するバインダ状態。 */
@@ -429,6 +539,12 @@ export class BindState {
 
   get nextParamIdx(): number {
     return this.paramCounter.nextParamIdx;
+  }
+
+  allocFtsSourceId(): number {
+    const next = (this.paramCounter.nextFtsSourceId ?? 0) + 1;
+    this.paramCounter.nextFtsSourceId = next;
+    return next;
   }
 
   /** パラメータ割当カウンタを共有しつつ CTE スコープだけを派生させる。 */
@@ -467,6 +583,12 @@ export interface BindExprOptions {
   readonly preferAliasOverFrom?: boolean;
   /** 窓関数の登録先。SELECT の出力式と ORDER BY だけが持つ (他の場所の窓関数は誤用)。 */
   readonly windowCollector?: WindowCollector;
+  /** FTS5 `rank` / `bm25()` の登録先。 */
+  readonly ftsCollector?: FtsCollector;
+  /** 集約関数の引数 / FILTER 内なら true (`bm25()` を拒否、P2-4)。 */
+  readonly inAggregate?: boolean;
+  /** 集約クエリ (`GROUP BY` / `HAVING` / 集約関数あり) なら true (`bm25()` を拒否、P2-4)。 */
+  readonly isAggQuery?: boolean;
 }
 
 /** テーブルの物理スロット (0..physicalSlots.length-1) をそのまま指すスコープを作る。 */
@@ -509,6 +631,65 @@ export function makePhysicalTableScope(
     });
   }
   return { columns, rowidSources };
+}
+
+export interface ResolvedScopeColumn {
+  readonly col: ScopeColumn;
+  readonly depth: number;
+}
+
+export function resolveScopeColumnInScope(
+  tableQual: string | undefined,
+  colName: string,
+  scope: BindScope,
+): ResolvedScopeColumn | null {
+  const foldedCol = asciiFold(colName);
+  const foldedTable = tableQual !== undefined ? asciiFold(tableQual) : undefined;
+  const search = (sc: BindScope, depth: number): ResolvedScopeColumn | null => {
+    const matches: ScopeColumn[] = [];
+    for (const c of sc.columns) {
+      if (c.colName !== foldedCol) continue;
+      if (foldedTable === undefined) {
+        if (c.qualifiedOnly) continue;
+      } else if (c.tableAlias !== foldedTable) {
+        continue;
+      }
+      matches.push(c);
+    }
+    if (matches.length === 1) return { col: matches[0]!, depth };
+    if (matches.length > 1) {
+      throw new SqlError(
+        `ambiguous column name: ${tableQual ? `${tableQual}.${colName}` : colName}`,
+      );
+    }
+    return null;
+  };
+  const local = search(scope, 0);
+  if (local) return local;
+  for (let d = 0; d < scope.outerScopes.length; d++) {
+    const outer = search(scope.outerScopes[d]!, d + 1);
+    if (outer) return outer;
+  }
+  return null;
+}
+
+function bindFtsHiddenOrCol(
+  tableQual: string | undefined,
+  colName: string,
+  scope: BindScope,
+  opts: BindExprOptions,
+): BoundExpr | null {
+  const hit = resolveScopeColumnInScope(tableQual, colName, scope);
+  if (hit?.col.ftsHidden === "rank") {
+    if (hit.depth > 0 || !opts.ftsCollector || hit.col.ftsSourceId === undefined) {
+      throw new UnsupportedError("FTS5 rank outside direct SELECT scope");
+    }
+    return opts.ftsCollector.addScore(hit.col.ftsSourceId, [], true);
+  }
+  if (hit?.col.ftsHidden === "table") {
+    throw new UnsupportedError("direct reference to FTS5 hidden table column");
+  }
+  return resolveIdentifierInScope(tableQual, colName, scope);
 }
 
 export function resolveIdentifierInScope(
@@ -626,7 +807,7 @@ export function bindExpr(
       if (opts.preferAliasOverFrom && opts.selectAliases?.has(folded)) {
         return opts.selectAliases.get(folded)!.expr;
       }
-      const resolved = resolveIdentifierInScope(undefined, node.name, scope);
+      const resolved = bindFtsHiddenOrCol(undefined, node.name, scope, opts);
       if (resolved) return resolved;
       if (opts.selectAliases?.has(folded)) {
         return opts.selectAliases.get(folded)!.expr;
@@ -648,7 +829,7 @@ export function bindExpr(
         tableName = node.object.name;
         colName = node.property.name;
       }
-      const resolved = resolveIdentifierInScope(tableName, colName, scope);
+      const resolved = bindFtsHiddenOrCol(tableName, colName, scope, opts);
       if (resolved) return resolved;
       throw new SqlError(`no such column: ${tableName}.${colName}`);
     }
@@ -844,15 +1025,21 @@ export function bindExpr(
             throw new SqlError(`wrong number of arguments to function ${fnName}()`);
           }
         }
+        const aggInnerOpts: BindExprOptions = {
+          allowAgg: false,
+          ...(opts.ftsCollector ? { ftsCollector: opts.ftsCollector } : {}),
+          inAggregate: true,
+          isAggQuery: true,
+        };
         const boundArgs = isStar
           ? []
-          : rawItems.map((it) => bindExpr(it, scope, state, { allowAgg: false }));
+          : rawItems.map((it) => bindExpr(it, scope, state, aggInnerOpts));
 
         let filterExpr: BoundExpr | undefined;
         if (node.filter) {
           const whereClauseNode =
             node.filter.where.type === "paren_expr" ? node.filter.where.expr : node.filter.where;
-          filterExpr = bindExpr(whereClauseNode.expr, scope, state, { allowAgg: false });
+          filterExpr = bindExpr(whereClauseNode.expr, scope, state, aggInnerOpts);
         }
         rejectOuterOwnedAggregate(fnName, [...boundArgs, ...(filterExpr ? [filterExpr] : [])]);
         if (!opts.allowAgg || !opts.aggCollector) {
@@ -893,6 +1080,44 @@ export function bindExpr(
       }
       if (node.filter) {
         throw new SqlError("FILTER clause may only be used with aggregate functions");
+      }
+      if (fnName === "bm25") {
+        if (isStar || rawItems.length === 0 || !opts.ftsCollector || opts.inAggregate || opts.isAggQuery) {
+          throw new SqlError("unable to use function bm25 in the requested context");
+        }
+        const arg0 = unwrapParens(rawItems[0]!);
+        let qual: string | undefined;
+        let targetName: string;
+        if (arg0?.type === "identifier") {
+          targetName = arg0.name as string;
+        } else if (arg0?.type === "member_expr" && arg0.property?.type === "identifier") {
+          if (arg0.object.type === "member_expr") {
+            if (asciiFold(arg0.object.object.name) !== "main") {
+              throw new UnsupportedError(`schema qualifier "${arg0.object.object.name}"`);
+            }
+            qual = arg0.object.property.name as string;
+          } else {
+            qual = arg0.object.name as string;
+          }
+          targetName = arg0.property.name as string;
+        } else {
+          throw new SqlError("unable to use function bm25 in the requested context");
+        }
+        const hit = resolveScopeColumnInScope(qual, targetName, scope);
+        if (!hit) {
+          throw new SqlError(`no such column: ${qual ? `${qual}.${targetName}` : targetName}`);
+        }
+        if (hit.depth > 0 || hit.col.ftsHidden !== "table" || hit.col.ftsSourceId === undefined) {
+          throw new SqlError("unable to use function bm25 in the requested context");
+        }
+        const weights = rawItems.slice(1).map((wNode) => {
+          const boundW = bindExpr(wNode, scope, state, { allowAgg: false });
+          if (!isPureFtsConstExpr(boundW)) {
+            throw new UnsupportedError("non-constant weight in bm25()");
+          }
+          return boundW;
+        });
+        return opts.ftsCollector.addScore(hit.col.ftsSourceId, weights, false);
       }
       if (!KNOWN_SCALAR_FUNCS.has(fnName)) {
         throw new SqlError(`no such function: ${node.name.name}`);
@@ -994,7 +1219,7 @@ function bindInRhs(
     const { name } = unwrapSchemaObject(rhsNode);
     let subPlan = state.hooks.bindTableRefToScan(name, name, state);
     if (subPlan.kind === "scan" && subPlan.table.rowidMode === "hidden_rowid") {
-      const userCols = subPlan.columns.filter((c) => !c.isRowid);
+      const userCols = subPlan.columns.filter((c) => !c.isRowid && c.ftsScore === undefined);
       const userSchema = userCols.map((c) => ({
         name: c.name,
         tableName: name,

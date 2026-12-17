@@ -1101,7 +1101,7 @@ class DistributedTxnHandle implements TxnHandle {
       const h = header(op.key);
       if (!h) return true;
       const table = catalog.tablesById.get(h.tableId);
-      const live = table && (h.indexId === 0 || table.indexes.some((i) => i.indexId === h.indexId));
+      const live = table && (h.space === "f" || h.indexId === 0 || table.indexes.some((i) => i.indexId === h.indexId));
       return live && !(op.kind === "delete" && this.isOwn(point(op.key)));
     });
     // 読んだ区間は、空の範囲も含めて全て検証する (条件 1)。作った表の区間は handOver が除いている。

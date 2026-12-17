@@ -120,6 +120,17 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
       };
 
     case "scan": {
+      if ((plan.ftsMatches && plan.ftsMatches.length > 0) || plan.columns.some((c) => c.ftsScore !== undefined)) {
+        const residual = combineConjuncts(plan.predicates);
+        return {
+          kind: "fts_scan",
+          table: plan.table,
+          columns: plan.columns,
+          matches: plan.ftsMatches ?? [],
+          residualFilter: residual ? physExpr(residual) : undefined,
+          schema: plan.schema,
+        };
+      }
       const access = selectAccessPathForScan(plan, disable);
       if (access.kind === "table_scan" || access.kind === "index_scan") {
         const withSub: typeof access = {

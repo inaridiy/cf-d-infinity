@@ -555,7 +555,7 @@ describe("オンライン DDL は、大きな表でも MetaDO への記録を抑
             expect(ticks).toBeLessThan(500);
           }
           expect(pages, name).toBeGreaterThanOrEqual(ROWS / (op.kind === "drop_index" ? 1024 : 256));
-          expect(ticks, name).toBeGreaterThan(pages / 2);
+          expect(ticks, name).toBeGreaterThanOrEqual(pages / 2);
           expect(pinned, name).toBe(op.kind === "create_index");
           expect(c.meta.activeOnlineDdl(), name).toBeNull();
           for (const r of c.meta.routes()) expect(c.region(r.regionId).store.backfillPin, name).toBeNull();

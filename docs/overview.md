@@ -197,14 +197,14 @@ refused every time, including in development on one Region.
 
 | Area | Refused |
 |---|---|
-| Statements | `CREATE`/`DROP VIEW`, `CREATE`/`DROP TRIGGER`, `CREATE VIRTUAL TABLE`, `ATTACH`/`DETACH`, `VACUUM`, `ANALYZE`, `REINDEX`; the `temp` schema and attached schemas |
+| Statements | `CREATE`/`DROP VIEW`, `CREATE`/`DROP TRIGGER`, `CREATE VIRTUAL TABLE` (except `fts5` with `unicode61 [remove_diacritics 0\|1]` or `trigram [case_sensitive 0\|1]` and optional `UNINDEXED` columns), `ATTACH`/`DETACH`, `VACUUM`, `ANALYZE`, `REINDEX`; the `temp` schema and attached schemas |
 | Table definitions | `CHECK`, `FOREIGN KEY`/`REFERENCES`, `GENERATED ALWAYS` columns, `STRICT` and table options other than `WITHOUT ROWID`, `CREATE TABLE … AS SELECT`, `DEFAULT CURRENT_TIME`/`CURRENT_DATE`/`CURRENT_TIMESTAMP`, `ON CONFLICT` clauses on column and table constraints |
 | Indexes | expression indexes; partial-index `WHERE` predicates outside the allowlist (functions, `LIKE`, `CAST`, `CASE`, `->`/`->>`, arithmetic/`||`/bitwise, `~`, and implicit `rowid`/`_rowid_`/`oid` — unlike SQLite, which allows `rowid` and functions) |
 | `ALTER TABLE` | `RENAME COLUMN`, `DROP COLUMN` (`ADD COLUMN` and `RENAME TO` work) |
-| Queries | `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `REGEXP` and `MATCH`, table-valued functions such as `json_each`, `GROUPS` frames, frame `EXCLUDE`, `DISTINCT` in window functions, `ORDER BY` inside an aggregate, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
+| Queries | `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions such as `json_each`, `GROUPS` frames, frame `EXCLUDE`, `DISTINCT` in window functions, `ORDER BY` inside an aggregate, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
 | DML | `UPDATE … FROM`, `SET (a, b) = (…)`, expression conflict targets, subqueries in `ON CONFLICT (…) WHERE` targets (SQLite ignores them on non-partial constraints), `RAISE()` |
 | `PRAGMA` | everything except `table_info`, `index_list`, `index_info`, `foreign_keys` and `defer_foreign_keys` (the last two read as 0, and setting them is accepted and has no effect, since foreign keys are refused at `CREATE TABLE`) |
-| Distributed queries | anything but a single `SELECT` |
+| Distributed queries | anything but a single `SELECT` (and `fts5` scans, which run in Tier 1 only) |
 | D1 API | `dump()` (deprecated in D1 too) |
 
 D∞ has no `sqlite_master`. List the tables with `DinfDatabase.tables()` (the CLI's `tables` command); describe a table
@@ -231,13 +231,26 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 | Snapshot pin of a distributed query | 10 min (`DEFAULT_PIN_TTL_MS`) | `src/mpp/r2-snapshot.ts` |
 | Distributed query results kept by `DinfQuery` | 1 hour (`QUERY_RETENTION_MS`), then its storage is wiped | `src/mpp/query-do.ts`, `src/cloudflare/query-do.ts` |
 | Idle Hrana stream | rolled back after 60 s (`DEFAULT_STREAM_IDLE_TTL_MS`) | `src/api/hrana.ts` |
+| FTS5 distinct terms per row / total tokens per row | 8,192 / 65,536 (`MAX_FTS_DISTINCT_TERMS_PER_ROW`, `MAX_FTS_TOTAL_TOKENS_PER_ROW`) | `src/codec/fts.ts` |
+| FTS5 encoded term length / index write bytes per row | 1,024 bytes / 512 KiB (`MAX_FTS_TERM_BYTES`, `MAX_FTS_OPS_BYTES_PER_ROW`) | `src/codec/fts.ts` |
+| FTS5 distinct term/prefix scans per query | 64 (`MAX_FTS_QUERY_TERMS`) | `src/codec/fts.ts` |
 
 Parameter numbers run from `?1` to `?10000` (`MAX_PARAM_INDEX`, the counterpart of SQLite's
 `SQLITE_MAX_VARIABLE_NUMBER`); a larger number is an ordinary SQL error, decided by the text.
 
 Creating an index on an existing table inside a transaction counts its backfill against the first limit; outside a
 transaction the backfill runs in pages and has no such limit. A new table filled inside a transaction is written in
-batches before the commit, so the Drizzle table rebuild has no such limit either.
+batches before the commit, so the Drizzle table rebuild has no such limit either. FTS5 `f/` writes (postings, doclen,
+and stats stripes) also count against the 2,200,000-byte per-commit per-Region limit; bulk-loading an FTS5 table should
+batch commits (for example, keep each commit well under ~1 MB of indexed text, and a single full-replacement `UPDATE`
+stays under ~1.1 MB because of `MAX_FTS_OPS_BYTES_PER_ROW`).
+
+Three intentional SQLite differences apply to FTS5 (none depends on placement): (1) `ALTER TABLE <fts> RENAME TO <col>`
+when `<col>` matches an existing column is rejected up front with `vtable constructor failed` rather than succeeding and
+breaking subsequent queries; (2) `bm25()` scores only phrases in matching subtrees, so it does not reproduce SQLite's
+`fts5ExprPopulatePoslists` residue when an unmatched `NEAR(...)` appears under `OR`/`NOT` or when `NOT` has an empty
+left-hand side; and (3) `Math.log` vs C `log()` can differ by up to `~2.2e-16` relative error (D∞ stays bit-identical
+across Region counts).
 
 ## Known differences from SQLite
 
@@ -290,10 +303,10 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
-- **Formal models.** Nine Quint models (`specs/`, Q1–Q9) are checked on every run with 121 checks: 107 TLC runs and 14
-  `quint test` runs. The TLC runs are exhaustive green runs, 67 red runs against 64 seeded bugs, and reachability
-  witnesses. For 45 of the 64 bugs, a fault switch puts the same bug into the code, and a deterministic simulator test
-  replays the model's counterexample with the switch off and on. For the other 19, a test drives the same ordering on
+- **Formal models.** Ten Quint models (`specs/`, Q1–Q10) are checked on every run with 136 checks: 120 TLC runs and 16
+  `quint test` runs. The TLC runs are exhaustive green runs, 75 red runs against 72 seeded bugs, and reachability
+  witnesses. For 45 of the 72 bugs, a fault switch puts the same bug into the code, and a deterministic simulator test
+  replays the model's counterexample with the switch off and on. For the other 27, a test drives the same ordering on
   the fixed code only. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives
   every RPC delay, duplicate, drop and restart from a seed, so a failing seed reproduces exactly.

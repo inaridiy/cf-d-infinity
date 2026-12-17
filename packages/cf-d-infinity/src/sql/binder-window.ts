@@ -292,6 +292,9 @@ export function bindWindowCall(
   const innerOpts: BindExprOptions = {
     allowAgg: opts.allowAgg,
     ...(opts.aggCollector ? { aggCollector: opts.aggCollector } : {}),
+    ...(opts.ftsCollector ? { ftsCollector: opts.ftsCollector } : {}),
+    ...(opts.inAggregate ? { inAggregate: true } : {}),
+    ...(opts.isAggQuery ? { isAggQuery: true } : {}),
   };
   const bindInner = (n: Node) => bindExpr(n, scope, state, innerOpts);
   const args = isStar ? [] : rawItems.map(bindInner);

@@ -184,12 +184,33 @@ check_q9() {
 }
 check_q4_q9() { check_q4; check_q9; }
 
+q10=q10_fts_bm25
+check_q10() {
+  green "$q10.qnt" q10_fts_drop_sweep droppedTableEmpty
+  red "$q10.qnt" q10_red_drop_omits_f_span droppedTableEmpty
+  red "$q10.qnt" q10_red_staged_drop_leaks_f droppedTableEmpty
+  witness "$q10.qnt" q10_fts_drop_sweep noDropSweepAcrossSplit
+  tests "$q10.qnt" q10_fts_drop_sweep
+
+  green "$q10.qnt" q10_fts_bm25 safe
+  red "$q10.qnt" q10_red_forgot_old_posting_delete postingsConsistent
+  red "$q10.qnt" q10_red_stats_no_read_intent statsConsistent
+  red "$q10.qnt" q10_red_stats_skips_empty_doc statsConsistent
+  red "$q10.qnt" q10_red_replace_double_counts_stats statsConsistent
+  red "$q10.qnt" q10_red_non_atomic_commit postingsConsistent
+  red "$q10.qnt" q10_red_query_skips_stats_read querySnapshotExact
+  witness "$q10.qnt" q10_fts_bm25 noParallelCrossStripe
+  witness "$q10.qnt" q10_fts_bm25 noUpdateAndReplace
+  tests "$q10.qnt" q10_fts_bm25
+}
+
 q1=q1_mvcc_storage_gc
 green "$q1.qnt" "$q1" safe
 # 初回の Apalache の取得が重ならないように、最初の 1 件が終わってから始める。
 lane check_q2
 lane check_q7_q8
 lane check_q4_q9
+lane check_q10
 red "$q1.qnt" q1_red_flush_by_c walComplete
 red "$q1.qnt" q1_red_gc_early snapshotExact
 red "$q1.qnt" q1_red_ignore_tombstone snapshotExact

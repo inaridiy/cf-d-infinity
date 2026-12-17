@@ -51,6 +51,8 @@ const UINT64_MASK = 0xffff_ffff_ffff_ffffn;
  * 大きな表はその区間の中で slot16 により均等に分かれ、連番の主キーでも右端の Region に偏らない。
  */
 export const KEY_PREFIX_DATA = 0x64; // 'd'
+/** FTS5 転置索引・文書長・コーパス統計 (`f / table_id(4B) / subkind(1B) / ...`)。 */
+export const KEY_PREFIX_FTS = 0x66; // 'f'
 /** グローバル非一意索引 (`g / table_id / index_id / enc(idx) / enc(pk)`)。 */
 export const KEY_PREFIX_GLOBAL_INDEX = 0x67; // 'g'
 /** グローバル一意索引 (`u / table_id / index_id / enc(unique) / (0x00 | 0x01+enc(pk))`)。 */
@@ -397,6 +399,10 @@ const DATA_KEY_TABLE_PREFIX_LEN = 5;
 export const INDEX_KEY_HEADER_LEN = 9;
 /** `g/` / `u/` キーのうち表を決める接頭辞の長さ (`g|u(1B) | tableId(4B)`)。 */
 const INDEX_KEY_TABLE_PREFIX_LEN = 5;
+/** `f/` キーの固定ヘッダ長 (`f(1B) | tableId(4B) | subkind(1B)`)。 */
+export const FTS_KEY_HEADER_LEN = 6;
+/** `f/` キーのうち表を決める接頭辞の長さ (`f(1B) | tableId(4B)`)。 */
+export const FTS_KEY_TABLE_PREFIX_LEN = 5;
 
 /** `d/` キーの固定ヘッダ。kind は 0 = 行データ、それ以外はローカル索引の indexId。 */
 export interface DataKeyHeader {
@@ -405,6 +411,48 @@ export interface DataKeyHeader {
   readonly kind: number;
   /** enc(keys) の開始位置 (常に DATA_KEY_HEADER_LEN)。 */
   readonly tupleOffset: typeof DATA_KEY_HEADER_LEN;
+}
+
+/** `f/` (FTS5) キーの固定ヘッダ。subkind: 1=posting, 2=doclen, 3=stats stripe。 */
+export interface FtsKeyHeader {
+  readonly tableId: number;
+  readonly subkind: number;
+  readonly tupleOffset: typeof FTS_KEY_HEADER_LEN;
+}
+
+/** `f/` キーの固定ヘッダ (`f(1B) | tableId(4B BE) | subkind(1B)`) を符号化する。 */
+export function encodeFtsHeader(tableId: number, subkind: number): Uint8Array {
+  assertUint32(tableId, "tableId");
+  if (!Number.isInteger(subkind) || subkind < 0 || subkind > 0xff) {
+    throw new RangeError(`subkind must be uint8 (0..255), got ${subkind}`);
+  }
+  const out = new Uint8Array(FTS_KEY_HEADER_LEN);
+  const dv = new DataView(out.buffer);
+  out[0] = KEY_PREFIX_FTS;
+  dv.setUint32(1, tableId, false);
+  out[5] = subkind;
+  return out;
+}
+
+/** `f/` キーの固定ヘッダを復号する。`f/` でない、またはヘッダに満たないキーは undefined。 */
+export function decodeFtsKeyHeader(key: Uint8Array): FtsKeyHeader | undefined {
+  if (key.length < FTS_KEY_HEADER_LEN || key[0] !== KEY_PREFIX_FTS) return undefined;
+  const dv = new DataView(key.buffer, key.byteOffset, FTS_KEY_HEADER_LEN);
+  return { tableId: dv.getUint32(1, false), subkind: key[5]!, tupleOffset: FTS_KEY_HEADER_LEN };
+}
+
+/** 表 tableId の全 FTS5 キー (`f/`) を覆う半開区間。 */
+export function encodeFtsTableSpan(tableId: number): KeySpan {
+  return prefixSpan(encodeFtsHeader(tableId, 0).subarray(0, FTS_KEY_TABLE_PREFIX_LEN));
+}
+
+/**
+ * FTS5 語 (UTF-8 バイト列) を `encodeKeyValue(sqlText(...))` と同じタグ・NUL エスケープで符号化する。
+ * `withTerminator = false` のときは末尾の `0x00 0x00` を省き、接頭辞検索 (`x*`) の `prefixSpan` に使う。
+ */
+export function encodeFtsTermBytes(utf8: Uint8Array, withTerminator = true): Uint8Array {
+  const full = encodeEscapedBytesAsc(TAG_TEXT, utf8);
+  return withTerminator ? full : full.subarray(0, full.length - 2);
 }
 
 /** `g/` / `u/` キーの固定ヘッダ。 */

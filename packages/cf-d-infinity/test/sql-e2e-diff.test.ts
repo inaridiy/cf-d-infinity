@@ -222,7 +222,8 @@ describe("SQL E2E differential tests vs strict SqliteOracle", () => {
 
     const unsupportedSqls = [
       "CREATE TEMP TABLE tmp (x INT)",
-      "CREATE VIRTUAL TABLE vt USING fts5(x)",
+      "CREATE VIRTUAL TABLE vt USING rtree(id, minX, maxX)",
+      "CREATE VIRTUAL TABLE vt USING fts5(x, tokenize='porter')",
       "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END",
       "CREATE VIEW v AS SELECT * FROM t",
       "ATTACH DATABASE ':memory:' AS aux",

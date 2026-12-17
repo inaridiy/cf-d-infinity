@@ -480,7 +480,7 @@ export function selectAccessPathForScan(
 
   const slotToScanIdx = new Map<number, number>();
   for (let i = 0; i < scan.columns.length; i++) {
-    slotToScanIdx.set(scan.columns[i]!.slotIndex, i);
+    if (scan.columns[i]!.slotIndex >= 0) slotToScanIdx.set(scan.columns[i]!.slotIndex, i);
   }
 
   const candidates: AccessPlanCandidate[] = [{ score: 10, plan: fullScanPlan }];

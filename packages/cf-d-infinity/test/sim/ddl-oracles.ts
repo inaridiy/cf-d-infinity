@@ -24,7 +24,7 @@ function diff(t: TableSchema, index: IndexSchema, entries: Iterable<{ key: Uint8
     const h = header(key);
     if (!value || h?.tableId !== t.tableId) continue;
     if (h.indexId === index.indexId) actual.set(hex(key), hex(value));
-    if (h.indexId !== 0) continue;
+    if (h.space !== "d" || h.indexId !== 0) continue;
     const entry = indexEntry(t, index, value);
     if (entry) expected.set(hex(entry.key), hex(entry.value));
   }
@@ -71,7 +71,7 @@ export function strayEntries<P extends CoprocessorPlanBase>(c: SimCluster<P>) {
     const h = header(key);
     if (!value || !h) return false;
     const t = tables.get(h.tableId);
-    return !t || (h.indexId !== 0 && !t.indexes.some((i: IndexSchema) => i.indexId === h.indexId));
+    return !t || (h.space !== "f" && h.indexId !== 0 && !t.indexes.some((i: IndexSchema) => i.indexId === h.indexId));
   }).length;
 }
 

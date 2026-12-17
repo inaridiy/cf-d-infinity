@@ -57,6 +57,17 @@ export interface OrderByItem {
   readonly nulls?: "FIRST" | "LAST";
 }
 
+export interface BoundFtsMatch {
+  /** null のときは表全体 (`docs MATCH q`)、非負整数のときは `TableSchema.columns[columnIndex]` 限定。 */
+  readonly columnIndex: number | null;
+  readonly query: BoundExpr;
+}
+
+export interface BoundFtsScore {
+  readonly isRank: boolean;
+  readonly weights: readonly BoundExpr[];
+}
+
 export interface ScanColumnSpec {
   readonly slotIndex: number;
   readonly columnId: number;
@@ -64,6 +75,8 @@ export interface ScanColumnSpec {
   readonly affinity: Affinity;
   readonly collation: Collation;
   readonly isRowid: boolean;
+  /** FTS5 スコア疑似列 (`bm25()` / `rank`)。設定時は `slotIndex = -1`。 */
+  readonly ftsScore?: BoundFtsScore;
 }
 
 // ---- 1b. ウィンドウ関数 ----
@@ -156,6 +169,10 @@ export type LogicalPlan =
       readonly columns: readonly ScanColumnSpec[];
       /** 述語押し下げパスにより付与される単一テーブル条件 (すべて AND 結合)。 */
       readonly predicates: readonly BoundExpr[];
+      /** FTS5 `WHERE ... MATCH` 条件 (AND 結合)。 */
+      readonly ftsMatches?: readonly BoundFtsMatch[];
+      /** バインド中に FTS5 スキャンを識別する一時 ID。 */
+      readonly ftsSourceId?: number;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -301,6 +318,14 @@ export interface V2CoprocessorPlan extends CoprocessorPlanBase {
 // ---- 4. 物理計画 IR (PhysicalPlan) ----
 
 export type PhysicalPlan =
+  | {
+      readonly kind: "fts_scan";
+      readonly table: TableSchema;
+      readonly columns: readonly ScanColumnSpec[];
+      readonly matches: readonly BoundFtsMatch[];
+      readonly residualFilter?: BoundExpr;
+      readonly schema: readonly OutputColumn[];
+    }
   | {
       readonly kind: "table_scan";
       readonly table: TableSchema;
@@ -519,7 +544,7 @@ export function formatLogicalPlan(plan: LogicalPlan, indent = 0): string {
   const pad = "  ".repeat(indent);
   switch (plan.kind) {
     case "scan":
-      return `${pad}LogicalScan(${plan.tableName}${plan.alias !== plan.tableName ? ` AS ${plan.alias}` : ""}, cols=[${plan.columns.map((c) => c.name).join(",")}], preds=${plan.predicates.length})`;
+      return `${pad}LogicalScan(${plan.tableName}${plan.alias !== plan.tableName ? ` AS ${plan.alias}` : ""}, cols=[${plan.columns.map((c) => c.name).join(",")}], preds=${plan.predicates.length}${plan.ftsMatches?.length ? `, fts=${plan.ftsMatches.length}` : ""})`;
     case "values":
       return `${pad}LogicalValues(rows=${plan.rows.length}, cols=${plan.schema.length})`;
     case "empty":
@@ -552,6 +577,8 @@ export function formatLogicalPlan(plan: LogicalPlan, indent = 0): string {
 export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
   const pad = "  ".repeat(indent);
   switch (plan.kind) {
+    case "fts_scan":
+      return `${pad}FtsScan(${plan.table.name}, matches=${plan.matches.length}, cols=[${plan.columns.map((c) => c.name).join(",")}]${plan.residualFilter ? ", filter" : ""})`;
     case "table_scan":
       return `${pad}TableScan(${plan.table.name}, spans=${plan.spans.length}, exact=${plan.exactHeaderMatched}, slots=[${plan.outputSlots.join(",")}]${plan.residualFilter ? ", filter" : ""})`;
     case "index_scan":

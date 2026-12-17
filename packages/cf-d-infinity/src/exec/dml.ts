@@ -16,6 +16,7 @@ import {
   encodeIndexKeyAndPayload,
   type IndexEntryEncoding,
 } from "../codec/index-entry";
+import { buildFtsDeleteOps, buildFtsInsertOps, buildFtsUpdateOps } from "../codec/fts";
 import { bytesEqual } from "../codec/key";
 import { encodeRow } from "../codec/row";
 import type {
@@ -183,13 +184,20 @@ async function buildUpdateOpsForRow(
   const puts = buildInsertOpsForRow(table, newSlots, foreign);
   const putKeys = new Set(puts.map((op) => bytesToHex(op.key)));
   const dels = buildDeleteOpsForRow(table, oldSlots, foreign).filter((op) => !putKeys.has(bytesToHex(op.key)));
-  return [...dels, ...puts];
+  const ftsOps = table.fts ? await buildFtsUpdateOps(txn, table, oldSlots, newSlots) : [];
+  return [...dels, ...puts, ...ftsOps];
 }
 
 /** `OR REPLACE` で衝突した既存行を消す。 */
 async function stageRowDeletes(txn: TxnHandle, table: TableSchema, rows: readonly SqlValue[][]): Promise<void> {
   const foreign = await foreignEntryKeys(txn, table, rows);
-  rows.forEach((row, i) => txn.stageWrites(buildDeleteOpsForRow(table, row, foreign[i]!)));
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    txn.stageWrites(buildDeleteOpsForRow(table, row, foreign[i]!));
+    if (table.fts) {
+      txn.stageWrites(await buildFtsDeleteOps(txn, table, row));
+    }
+  }
 }
 
 /** INTEGER PRIMARY KEY 列への厳密整数変換 (SQLite は非整数文字列・小数を datatype mismatch で拒否)。 */
@@ -250,6 +258,7 @@ interface ConflictHit {
 }
 
 function constraintLabel(table: TableSchema, slots: readonly number[]): string {
+  if (table.fts) return "constraint failed";
   const names = slots.map(
     (slot) => `${table.name}.${table.columns.find((c) => c.slotIndex === slot)?.name ?? "rowid"}`,
   );
@@ -594,6 +603,9 @@ export async function executeInsert(
       }
 
       txn.stageWrites(buildInsertOpsForRow(table, slots));
+      if (table.fts) {
+        txn.stageWrites(await buildFtsInsertOps(txn, table, slots));
+      }
       changes++;
       if (table.rowidMode !== "without_rowid") {
         const rowid = slots[table.pkColumns[0]!.slotIndex];
@@ -770,6 +782,9 @@ export async function executeDelete(
   try {
     for (const [i, targetSlots] of matchedRows.entries()) {
       txn.stageWrites(buildDeleteOpsForRow(table, targetSlots, foreign[i]!));
+      if (table.fts) {
+        txn.stageWrites(await buildFtsDeleteOps(txn, table, targetSlots));
+      }
       changes++;
       if (stmt.returning) {
         returned.push(await evalReturningRow(stmt.returning, targetSlots, ctx));

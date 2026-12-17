@@ -120,6 +120,15 @@ function bindSetAssignments(
       throw new UnsupportedError("multi-column SET (a, b) = (...)");
     }
     const colName = item.column.name as string;
+    if (table.fts) {
+      const folded = asciiFold(colName);
+      if (folded === asciiFold(table.name)) {
+        throw new UnsupportedError("FTS5 special commands");
+      }
+      if (folded === "rank") {
+        throw new SqlError(`cannot modify FTS5 hidden column: ${colName}`);
+      }
+    }
     const col = table.columns.find((c) => asciiFold(c.name) === asciiFold(colName));
     if (!col) throw new SqlError(`no such column: ${colName}`);
     if (astContainsAggregate(item.expr)) {
@@ -284,12 +293,24 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
   const { name: tableName } = unwrapSchemaObject(targetTableNode);
   const table = activeState.catalog.tablesByFoldedName.get(asciiFold(tableName));
   if (!table) throw new SqlError(`no such table: ${tableName}`);
+  if (table.fts && upsertNodes.length > 0) {
+    throw new SqlError(`UPSERT not implemented for virtual table "${table.name}"`);
+  }
   const effectiveAlias = aliasName ?? table.name;
 
   let targetColumns: ColumnSchema[];
   if (insertClause.columns) {
     const colIds = insertClause.columns.expr.items as Node[];
     targetColumns = colIds.map((id) => {
+      if (table.fts) {
+        const folded = asciiFold(id.name as string);
+        if (folded === asciiFold(table.name)) {
+          throw new UnsupportedError("FTS5 special commands");
+        }
+        if (folded === "rank") {
+          throw new SqlError(`cannot INSERT into FTS5 hidden column: ${id.name}`);
+        }
+      }
       const col = resolveInsertColumn(table, id.name as string);
       if (!col) throw new SqlError(`table ${table.name} has no column named ${id.name}`);
       return col;
@@ -465,6 +486,9 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
   const { name: tableName } = unwrapSchemaObject(targetNode);
   const table = activeState.catalog.tablesByFoldedName.get(asciiFold(tableName));
   if (!table) throw new SqlError(`no such table: ${tableName}`);
+  if (table.fts && returningClause) {
+    throw new SqlError("UPDATE RETURNING is not available on virtual tables");
+  }
   const effectiveAlias = aliasName ?? table.name;
 
   const { columns, rowidSources } = makePhysicalTableScope(table, effectiveAlias);
@@ -554,6 +578,9 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
   const { name: tableName } = unwrapSchemaObject(targetNode);
   const table = activeState.catalog.tablesByFoldedName.get(asciiFold(tableName));
   if (!table) throw new SqlError(`no such table: ${tableName}`);
+  if (table.fts && returningClause) {
+    throw new SqlError("DELETE RETURNING is not available on virtual tables");
+  }
   const effectiveAlias = aliasName ?? table.name;
 
   const { columns, rowidSources } = makePhysicalTableScope(table, effectiveAlias);

@@ -7,6 +7,7 @@ import type { SortDirection } from "../codec/key";
 import type {
   CatalogDdlMutation,
   CatalogSnapshot,
+  FtsTableSpec,
   IndexKind,
   NewColumnSpec,
   NewIndexColumnRef,
@@ -44,6 +45,7 @@ import {
 import { astContainsWindow } from "./binder-window";
 import { evalExprSync } from "./expr";
 import { validatePartialIndexPredicate, type BoundExpr } from "./expr-ir";
+import { tokenize, unquote, type Token } from "./lexer";
 import type { Node } from "./parser";
 
 function bindColumnDefinition(colNode: Node): {
@@ -192,9 +194,189 @@ function parseIndexedColumnSpec(
   };
 }
 
+function tokenValue(t: Token): string {
+  return t.kind === "quoted" || t.kind === "string" ? unquote(t.text) : t.text;
+}
+
+function parseFts5TokenizerOption(rawTokens: readonly Token[]): {
+  tokenizer: "unicode61" | "trigram";
+  removeDiacritics?: 0 | 1;
+  caseSensitive?: 0 | 1;
+} {
+  if (rawTokens.length === 0) throw new SqlError("fts5: empty tokenize option");
+  const args: string[] = [];
+  if (rawTokens.length === 1 && (rawTokens[0]!.kind === "string" || rawTokens[0]!.kind === "quoted")) {
+    const inner = tokenize(unquote(rawTokens[0]!.text)).filter((t) => t.kind !== "eof");
+    for (const t of inner) {
+      if (t.kind === "op") throw new UnsupportedError(`fts5 tokenize syntax "${t.text}"`);
+      args.push(tokenValue(t));
+    }
+  } else {
+    for (const t of rawTokens) {
+      if (t.kind === "op") throw new UnsupportedError(`fts5 tokenize syntax "${t.text}"`);
+      args.push(tokenValue(t));
+    }
+  }
+  if (args.length === 0) throw new SqlError("fts5: empty tokenize option");
+  const tokName = asciiFold(args[0]!);
+  if (tokName === "unicode61") {
+    let removeDiacritics: 0 | 1 = 1;
+    for (let i = 1; i < args.length; i += 2) {
+      const key = asciiFold(args[i]!);
+      const val = args[i + 1];
+      if (key === "remove_diacritics") {
+        if (val === "0" || val === "1") {
+          removeDiacritics = val === "0" ? 0 : 1;
+        } else {
+          throw new UnsupportedError(`fts5 unicode61 remove_diacritics "${val ?? ""}"`);
+        }
+      } else {
+        throw new UnsupportedError(`fts5 unicode61 option "${args[i]}"`);
+      }
+    }
+    return { tokenizer: "unicode61", removeDiacritics };
+  }
+  if (tokName === "trigram") {
+    let caseSensitive: 0 | 1 = 0;
+    for (let i = 1; i < args.length; i += 2) {
+      const key = asciiFold(args[i]!);
+      const val = args[i + 1];
+      if (key === "case_sensitive") {
+        if (val === "0" || val === "1") {
+          caseSensitive = val === "0" ? 0 : 1;
+        } else {
+          throw new UnsupportedError(`fts5 trigram case_sensitive "${val ?? ""}"`);
+        }
+      } else {
+        throw new UnsupportedError(`fts5 trigram option "${args[i]}"`);
+      }
+    }
+    return { tokenizer: "trigram", caseSensitive };
+  }
+  throw new UnsupportedError(`fts5 tokenizer "${args[0]}"`);
+}
+
+function bindCreateVirtualTable(stmt: Node): CatalogDdlMutation {
+  const { name } = unwrapSchemaObject(stmt.name);
+  rejectReservedName(name);
+  const ifNotExists = Boolean(stmt.ifNotExistsKw);
+  const clauses = (stmt.clauses ?? []) as Node[];
+  if (clauses.length !== 1 || clauses[0]!.type !== "create_table_using_clause") {
+    throw new UnsupportedError("CREATE VIRTUAL TABLE without USING clause");
+  }
+  const mod = clauses[0]!.module as Node;
+  let modName: string;
+  let rawText = "";
+  if (mod.type === "func_call") {
+    modName = String(mod.name?.name ?? "");
+    rawText = typeof mod.args?.expr?.text === "string" ? mod.args.expr.text : "";
+  } else if (mod.type === "identifier") {
+    modName = String(mod.name ?? "");
+  } else {
+    throw new UnsupportedError(`virtual table module "${mod.type}"`);
+  }
+  if (asciiFold(modName) !== "fts5") {
+    throw new UnsupportedError(`CREATE VIRTUAL TABLE USING ${modName}`);
+  }
+
+  const allTokens = tokenize(rawText).filter((t) => t.kind !== "eof");
+  if (allTokens.length === 0) {
+    throw new SqlError(`vtable constructor failed: ${name}`);
+  }
+  const segments: Token[][] = [];
+  let cur: Token[] = [];
+  let depth = 0;
+  for (const t of allTokens) {
+    if (t.kind === "op" && t.text === "(") depth++;
+    else if (t.kind === "op" && t.text === ")") depth = Math.max(0, depth - 1);
+    if (depth === 0 && t.kind === "op" && t.text === ",") {
+      if (cur.length === 0) throw new SqlError(`vtable constructor failed: ${name}`);
+      segments.push(cur);
+      cur = [];
+      continue;
+    }
+    cur.push(t);
+  }
+  if (cur.length === 0) throw new SqlError(`vtable constructor failed: ${name}`);
+  segments.push(cur);
+
+  const foldedTable = asciiFold(name);
+  const seenCols = new Set<string>();
+  const columns: NewColumnSpec[] = [];
+  const indexedColumns: boolean[] = [];
+  let tokSpec: ReturnType<typeof parseFts5TokenizerOption> = { tokenizer: "unicode61", removeDiacritics: 1 };
+  let seenTokenize = false;
+
+  for (const seg of segments) {
+    const eqIdx = seg.findIndex((t) => t.kind === "op" && t.text === "=");
+    if (eqIdx >= 0) {
+      if (eqIdx !== 1 || (seg[0]!.kind !== "word" && seg[0]!.kind !== "quoted" && seg[0]!.kind !== "string")) {
+        throw new SqlError(`vtable constructor failed: ${name}`);
+      }
+      const optKey = asciiFold(tokenValue(seg[0]!));
+      if (optKey !== "tokenize") {
+        throw new UnsupportedError(`fts5 option "${tokenValue(seg[0]!)}"`);
+      }
+      if (seenTokenize) {
+        throw new SqlError(`vtable constructor failed: ${name}`);
+      }
+      seenTokenize = true;
+      tokSpec = parseFts5TokenizerOption(seg.slice(2));
+      continue;
+    }
+    const first = seg[0]!;
+    if (first.kind !== "word" && first.kind !== "quoted" && first.kind !== "string") {
+      throw new SqlError(`vtable constructor failed: ${name}`);
+    }
+    const colName = tokenValue(first);
+    const foldedCol = asciiFold(colName);
+    if (foldedCol === "rank" || foldedCol === "rowid") {
+      throw new SqlError(`reserved fts5 column name: ${colName}`);
+    }
+    if (foldedCol === foldedTable || seenCols.has(foldedCol)) {
+      throw new SqlError(`vtable constructor failed: ${name}`);
+    }
+    let indexed = true;
+    if (seg.length === 2 && seg[1]!.kind === "word" && seg[1]!.upper === "UNINDEXED") {
+      indexed = false;
+    } else if (seg.length > 1) {
+      throw new UnsupportedError(`fts5 column option "${seg.slice(1).map((t) => t.text).join(" ")}"`);
+    }
+    seenCols.add(foldedCol);
+    indexedColumns.push(indexed);
+    // SQLite の FTS5 列は PRAGMA table_info で type='' / notnull=0 / dflt_value=NULL / pk=0 (NONE/BLOB 親和性)。
+    columns.push({
+      name: colName,
+      declaredType: "",
+      affinity: "BLOB",
+      collation: "BINARY",
+      notNull: false,
+      defaultValue: null,
+    });
+  }
+
+  if (columns.length === 0) {
+    throw new SqlError(`vtable constructor failed: ${name}`);
+  }
+  const fts: FtsTableSpec = { ...tokSpec, indexedColumns };
+  return {
+    kind: "create_table",
+    name,
+    ifNotExists,
+    rowidMode: "hidden_rowid",
+    columns,
+    pkColumns: [],
+    uniqueIndexes: [],
+    fts,
+  };
+}
+
 export function bindCreateTable(stmt: Node): CatalogDdlMutation {
   if (stmt.kind) {
     const kw = String(stmt.kind.kindKw?.name ?? "").toUpperCase();
+    if (kw === "VIRTUAL") {
+      return bindCreateVirtualTable(stmt);
+    }
     throw new UnsupportedError(`CREATE ${kw} TABLE`);
   }
   if (stmt.clauses && stmt.clauses.length > 0) {
@@ -425,6 +607,9 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDd
   const table = catalog.tablesByFoldedName.get(asciiFold(tableName));
   if (!table) {
     throw new SqlError(`no such table: main.${tableName}`);
+  }
+  if (table.fts) {
+    throw new SqlError("virtual tables may not be indexed");
   }
 
   const colMap = new Map<string, NewColumnSpec>();

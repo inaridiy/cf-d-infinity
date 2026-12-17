@@ -20,10 +20,29 @@ import {
   type Batch,
   type BatchOperator,
 } from "../batch";
+import {
+  collectQueryScanSpecs,
+  computeBm25Score,
+  decodeFtsDoclenValue,
+  decodeFtsPostingKeyRowid,
+  decodeFtsPostingValue,
+  decodeFtsStatsValue,
+  encodeFtsDoclenKey,
+  encodeFtsPostingScanSpan,
+  encodeFtsStatsSpan,
+  evaluateFtsQueries,
+  parseFtsQuery,
+  sqlValueToFtsText,
+  type FtsPostingCache,
+} from "../codec/fts";
+import { encodeDataRowKey, encodeDataTableSpan, slot16Of } from "../codec/key";
 import type { TxnHandle } from "../contracts/phase1";
-import { ResourceLimitError } from "../errors";
+import { ResourceLimitError, SqlError } from "../errors";
 import {
   compareValues,
+  sqlInt,
+  sqlNull,
+  sqlReal,
   type Affinity,
   type Collation,
   type SqlValue,
@@ -42,6 +61,7 @@ import {
   type EvalContext,
   type SubqueryRunner,
 } from "../sql/expr";
+import { castToRealValue } from "../sql/functions";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
 import type { LogicalPlan, OrderByItem, PhysicalPlan } from "../sql/plan";
 import {
@@ -213,6 +233,240 @@ class ValuesOperator implements BatchOperator {
     return fromRows(outRows);
   }
   close(): void {}
+}
+
+class FtsScanOperator implements BatchOperator {
+  private readonly ctx: EvalContext;
+  private initialized = false;
+  private iter: AsyncIterator<import("../contracts/phase1").KvEntry> | null = null;
+  private matchedDocs: readonly bigint[] = [];
+  private matchedPhrases: ReadonlyMap<bigint, readonly Parameters<typeof computeBm25Score>[4][number][]> = new Map();
+  private totalDocs = 0;
+  private avgdl = 0;
+  private scoreWeights: readonly (readonly number[] | null)[] = [];
+  private cursor = 0;
+  private readonly hasScore: boolean;
+  private readonly needDataRow: boolean;
+  private readonly physicalSlotIndices: number[] = [];
+  private readonly physicalOutputPos: number[] = [];
+
+  constructor(
+    private readonly plan: Extract<PhysicalPlan, { kind: "fts_scan" }>,
+    private readonly rt: ExecRuntime,
+  ) {
+    this.ctx = buildEvalContext(rt);
+    let hasScore = false;
+    let needData = false;
+    for (let i = 0; i < plan.columns.length; i++) {
+      const c = plan.columns[i]!;
+      if (c.ftsScore) {
+        hasScore = true;
+      } else {
+        this.physicalSlotIndices.push(c.slotIndex);
+        this.physicalOutputPos.push(i);
+        if (c.slotIndex > 0) needData = true;
+      }
+    }
+    this.hasScore = hasScore;
+    this.needDataRow = needData;
+  }
+
+  open(): void {
+    this.initialized = false;
+    this.iter = null;
+    this.matchedDocs = [];
+    this.matchedPhrases = new Map();
+    this.totalDocs = 0;
+    this.avgdl = 0;
+    this.scoreWeights = [];
+    this.cursor = 0;
+  }
+
+  private async evalResidual(row: SqlValue[]): Promise<boolean> {
+    if (!this.plan.residualFilter) return true;
+    const v = exprContainsSubquery(this.plan.residualFilter)
+      ? await evalExprAsync(this.plan.residualFilter, row, this.ctx)
+      : evalExprSync(this.plan.residualFilter, row, this.ctx);
+    return toSqliteBool(v) === true;
+  }
+
+  private async initMatches(): Promise<void> {
+    const { table, matches, columns } = this.plan;
+    const roots = matches.map((m) => {
+      const qv = evalExprSync(m.query, [], this.ctx);
+      if (qv === null) throw new SqlError('fts5: syntax error near ""');
+      const text = sqlValueToFtsText(qv) ?? "";
+      return parseFtsQuery(text, table, m.columnIndex);
+    });
+    const scanSpecs = collectQueryScanSpecs(roots);
+    const maxBytes = this.rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
+    const cache: FtsPostingCache = new Map();
+    let approxBytes = 0;
+
+    for (const spec of scanSpecs) {
+      const byDoc = new Map<bigint, Map<number, number[]>>();
+      const span = encodeFtsPostingScanSpan(table.tableId, spec.termUtf8, spec.prefix);
+      for await (const entry of this.rt.txn.scanKv(span)) {
+        approxBytes += entry.key.length + entry.value.length + 64;
+        if (approxBytes > maxBytes) {
+          throw new ResourceLimitError(
+            `FTS5 posting scan exceeded memory limit (${approxBytes} > ${maxBytes} bytes)`,
+          );
+        }
+        const rowid = decodeFtsPostingKeyRowid(entry.key);
+        const colEntries = decodeFtsPostingValue(entry.value);
+        let docMap = byDoc.get(rowid);
+        if (!docMap) {
+          docMap = new Map();
+          byDoc.set(rowid, docMap);
+        }
+        for (const ce of colEntries) {
+          const existing = docMap.get(ce.colIdx);
+          if (!existing) {
+            docMap.set(ce.colIdx, [...ce.positions]);
+          } else {
+            for (const p of ce.positions) existing.push(p);
+          }
+        }
+      }
+      if (spec.prefix) {
+        // 接頭辞走査は複数語の posting を合流するため、同一 (rowid, colIdx) の位置を昇順に整列する。
+        for (const docMap of byDoc.values()) {
+          for (const positions of docMap.values()) {
+            positions.sort((a, b) => a - b);
+          }
+        }
+      }
+      cache.set(spec.scanKey, byDoc);
+    }
+
+    const evaluated = evaluateFtsQueries(roots, cache, this.hasScore);
+    this.matchedDocs = evaluated.matchedDocs;
+    this.matchedPhrases = evaluated.matchedPhrasesByDoc;
+
+    if (this.hasScore && this.matchedDocs.length > 0) {
+      let docs = 0n;
+      let toks = 0n;
+      for await (const entry of this.rt.txn.scanKv(encodeFtsStatsSpan(table.tableId))) {
+        const st = decodeFtsStatsValue(entry.value);
+        docs += st.docCount;
+        toks += st.totalTokens;
+      }
+      this.totalDocs = Number(docs);
+      this.avgdl = this.totalDocs > 0 ? Number(toks) / this.totalDocs : 0;
+      this.scoreWeights = columns.map((c) => {
+        if (!c.ftsScore || c.ftsScore.isRank || c.ftsScore.weights.length === 0) return null;
+        return c.ftsScore.weights.map((we) => {
+          const wv = evalExprSync(we, [], this.ctx);
+          return wv === null ? 0.0 : castToRealValue(wv);
+        });
+      });
+    }
+  }
+
+  async next(): Promise<Batch | null> {
+    const { table, columns, matches } = this.plan;
+    if (matches.length === 0) {
+      // MATCH なし走査: bm25() は -0.0、rank は NULL (SQLite 3.51.3 実測準拠)。
+      if (!this.initialized) {
+        this.initialized = true;
+        this.iter = this.rt.txn.scanKv(encodeDataTableSpan(table.tableId))[Symbol.asyncIterator]();
+      }
+      const rows: SqlValue[][] = [];
+      while (rows.length < DEFAULT_BATCH_SIZE && this.iter) {
+        const step = await this.iter.next();
+        if (step.done) {
+          this.iter = null;
+          break;
+        }
+        if (!matchesDataHeader(step.value.key, table.tableId, 0)) continue;
+        const decoded =
+          this.physicalSlotIndices.length > 0
+            ? decodeTableRowSlots(step.value.value, table, this.physicalSlotIndices)
+            : [];
+        const outRow: SqlValue[] = new Array(columns.length);
+        for (let i = 0; i < this.physicalOutputPos.length; i++) {
+          outRow[this.physicalOutputPos[i]!] = decoded[i]!;
+        }
+        for (let i = 0; i < columns.length; i++) {
+          const sc = columns[i]!.ftsScore;
+          if (sc) outRow[i] = sc.isRank ? sqlNull() : sqlReal(-0.0);
+        }
+        if (await this.evalResidual(outRow)) rows.push(outRow);
+      }
+      if (rows.length === 0) return null;
+      return columns.length === 0 ? { rowCount: rows.length, columns: [] } : fromRows(rows);
+    }
+
+    if (!this.initialized) {
+      this.initialized = true;
+      await this.initMatches();
+    }
+
+    // 列 0 本かつ残差条件なし (`SELECT count(*) ... WHERE docs MATCH ?`)。
+    if (columns.length === 0 && !this.plan.residualFilter) {
+      if (this.cursor >= this.matchedDocs.length) return null;
+      const count = Math.min(DEFAULT_BATCH_SIZE, this.matchedDocs.length - this.cursor);
+      this.cursor += count;
+      return { rowCount: count, columns: [] };
+    }
+
+    const CHUNK = 256;
+    const rows: SqlValue[][] = [];
+    while (rows.length < DEFAULT_BATCH_SIZE && this.cursor < this.matchedDocs.length) {
+      const sliceIds = this.matchedDocs.slice(this.cursor, this.cursor + CHUNK);
+      this.cursor += sliceIds.length;
+
+      const doclens = this.hasScore
+        ? await this.rt.txn.batchGet(sliceIds.map((id) => encodeFtsDoclenKey(table.tableId, id)))
+        : null;
+      const dataRaws = this.needDataRow
+        ? await this.rt.txn.batchGet(
+            sliceIds.map((id) => encodeDataRowKey(table.tableId, slot16Of(sqlInt(id), "BINARY"), [sqlInt(id)])),
+          )
+        : null;
+
+      for (let k = 0; k < sliceIds.length; k++) {
+        const rowid = sliceIds[k]!;
+        let decoded: SqlValue[] | null = null;
+        if (this.needDataRow) {
+          const raw = dataRaws![k];
+          if (raw === null || raw === undefined) {
+            throw new Error(`FTS5 index/data mismatch: missing rowid ${rowid} on table ${table.name}`);
+          }
+          decoded = decodeTableRowSlots(raw, table, this.physicalSlotIndices);
+        }
+        const outRow: SqlValue[] = new Array(columns.length);
+        for (let i = 0; i < this.physicalOutputPos.length; i++) {
+          const outIdx = this.physicalOutputPos[i]!;
+          const slot = this.physicalSlotIndices[i]!;
+          outRow[outIdx] = decoded ? decoded[i]! : slot === 0 ? sqlInt(rowid) : sqlNull();
+        }
+        if (this.hasScore) {
+          const rawDl = doclens![k];
+          const dl = rawDl ? decodeFtsDoclenValue(rawDl) : 0;
+          const phrases = this.matchedPhrases.get(rowid) ?? [];
+          for (let i = 0; i < columns.length; i++) {
+            if (!columns[i]!.ftsScore) continue;
+            const weights = this.scoreWeights[i] ?? [];
+            outRow[i] = sqlReal(
+              computeBm25Score(rowid, dl, this.totalDocs, this.avgdl, phrases, weights),
+            );
+          }
+        }
+        if (await this.evalResidual(outRow)) rows.push(outRow);
+      }
+    }
+    if (rows.length === 0) return null;
+    return columns.length === 0 ? { rowCount: rows.length, columns: [] } : fromRows(rows);
+  }
+
+  async close(): Promise<void> {
+    if (this.iter?.return) await this.iter.return();
+    this.iter = null;
+    this.matchedDocs = [];
+    this.matchedPhrases = new Map();
+  }
 }
 
 class TableScanOperator implements BatchOperator {
@@ -1421,6 +1675,8 @@ export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime): BatchOperato
       return new EmptyOperator();
     case "values":
       return new ValuesOperator(plan, rt);
+    case "fts_scan":
+      return new FtsScanOperator(plan, rt);
     case "table_scan":
       return new TableScanOperator(plan, rt);
     case "index_scan":
