@@ -7,12 +7,13 @@ const HELP = `create-cf-d-infinity ${version}
 
 Usage: create-cf-d-infinity [init] [options]
 
-In a directory with a wrangler.jsonc, init adds cf-d-infinity to that Worker: three Durable Object
-bindings, their migration, a Service Binding to the DinfDatabase entrypoint, DINF_SHARD_COUNT and a
-one-minute Cron Trigger for the autoscaler. Comments in the file are kept. It also writes the module
-that re-exports the classes and adds the dependency to package.json. If the configuration already
-declares Durable Object classes with "exports", the three classes are declared there and no migration
-is added: Cloudflare rejects a Worker that uses both.
+In a directory with a wrangler.jsonc, init adds cf-d-infinity to that Worker: six Durable Object
+bindings (DINF_REGION, DINF_TX, DINF_META, DINF_SESSION, DINF_QUERY, DINF_MPP_EXECUTOR), their
+migration, the R2 bucket binding DINF_R2 and a Service Binding to the DinfDatabase entrypoint.
+Comments in the file are kept. It also writes the module that re-exports the classes and adds the
+dependency to package.json. If the configuration already declares Durable Object classes with
+"exports", the six classes are declared there and no migration is added: Cloudflare rejects a Worker
+that uses both. No Cron Trigger or variable is needed: maintenance runs on Durable Object alarms.
 
 In a directory without a wrangler config, init creates a database-only Worker that other Workers bind to.
 
@@ -20,8 +21,7 @@ Nothing is written if any step would conflict with what is already there. A seco
 
 Options:
   --binding <NAME>   name of the Service Binding (default DINF_DB)
-  --shards <N>       number of shards to start with (default 8)
-  --no-autoscale     do not add the Cron Trigger
+  --bucket <NAME>    R2 bucket for DINF_R2 (default: the Worker's name followed by -dinf)
   --name <NAME>      Worker name for a new database Worker (default: the directory name)
   --dry-run          print the plan and write nothing
   -h, --help         show this help
@@ -42,9 +42,8 @@ function main(argv) {
     if (a === "-h" || a === "--help") return console.log(HELP);
     if (a === "-v" || a === "--version") return console.log(version);
     if (a === "--binding") options.binding = value();
-    else if (a === "--shards") options.shards = Number(value());
+    else if (a === "--bucket") options.bucket = value();
     else if (a === "--name") options.name = value();
-    else if (a === "--no-autoscale") options.autoscale = false;
     else if (a === "--dry-run") dryRun = true;
     // 公開前の版を試すための指定 (例: file:../cf-d-infinity-0.1.0.tgz)。
     else if (a === "--package-spec") options.packageSpec = value();

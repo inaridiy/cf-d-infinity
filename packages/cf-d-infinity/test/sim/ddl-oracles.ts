@@ -1,0 +1,107 @@
+// オンライン DDL (Q4) の不変条件を、クラスタの物理状態から直接調べる照合器。
+//
+// 索引の照合は DML の索引書込 (src/exec/dml.ts) とは別の実装 (src/meta/ddl-kv.ts の indexEntry) で期待値を作るので、
+// 2 つの実装の食い違いも見つける。物理状態を直接読む照合は途中の適用を見ないよう、予約の残っていない静止した時点で呼ぶ。
+// 書込の途中では、1 つの取引のスナップショットで同じ照合を行う (snapshotIndexDiffs)。
+
+import type { CoprocessorPlanBase, IndexSchema, KvEntry, TableSchema, TxnHandle } from "../../src/contracts/phase1";
+import { encodeDataTableSpan, encodeIndexTableSpan } from "../../src/codec/key";
+import { header, indexEntry } from "../../src/meta/ddl-kv";
+import type { SimCluster } from "./sim-cluster";
+
+const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
+
+/** 全 Region の latest に残る行。墓標は value が null。 */
+function latest<P extends CoprocessorPlanBase>(c: SimCluster<P>) {
+  return c.meta.routes().flatMap((r) => c.region(r.regionId).store.exportPage(null, Infinity).latest);
+}
+
+/** Q4 の publicIndexExact。表の行から作り直した索引エントリと、実際に並ぶエントリを、値まで含めて突き合わせる。 */
+function diff(t: TableSchema, index: IndexSchema, entries: Iterable<{ key: Uint8Array; value: Uint8Array | null }>) {
+  const expected = new Map<string, string>();
+  const actual = new Map<string, string>();
+  for (const { key, value } of entries) {
+    const h = header(key);
+    if (!value || h?.tableId !== t.tableId) continue;
+    if (h.indexId === index.indexId) actual.set(hex(key), hex(value));
+    if (h.indexId !== 0) continue;
+    const entry = indexEntry(t, index, value);
+    expected.set(hex(entry.key), hex(entry.value));
+  }
+  return {
+    entries: expected.size,
+    missing: [...expected].filter(([k, v]) => actual.get(k) !== v).length,
+    orphans: [...actual].filter(([k]) => !expected.has(k)).length,
+  };
+}
+export function indexDiff<P extends CoprocessorPlanBase>(c: SimCluster<P>, table: string, name: string) {
+  const t = c.meta.getCatalog().tablesByFoldedName.get(table)!;
+  return diff(t, t.indexes.find((i) => i.name === name)!, latest(c));
+}
+/**
+ * 取引のスナップショットに見える行と、その版で公開中の全ての索引 (local・global) を、1 件ずつ照合する。
+ * d/ の行から g/ の索引までを 1 回の走査で読む。走査を分けると、書込が続く間は Read-Refresh に負け続けて終わらない。
+ */
+export async function snapshotIndexDiffs(tx: TxnHandle, table: string) {
+  const t = tx.catalog.tablesByFoldedName.get(table)!;
+  const entries: KvEntry[] = [];
+  const span = { startKey: encodeDataTableSpan(t.tableId).startKey, endKey: encodeIndexTableSpan("global", t.tableId).endKey };
+  for await (const e of tx.scanKv(span)) entries.push(e);
+  return t.indexes.filter((i) => i.state === "public").map((i) => ({ name: i.name, ...diff(t, i, entries) }));
+}
+export function publicIndexExact<P extends CoprocessorPlanBase>(c: SimCluster<P>, table: string, name: string) {
+  const { missing, orphans } = indexDiff(c, table, name);
+  return missing === 0 && orphans === 0;
+}
+/** カタログにない表か索引のエントリ。DROP INDEX の掃除の後に残ってはならない。 */
+export function strayEntries<P extends CoprocessorPlanBase>(c: SimCluster<P>) {
+  const tables = c.meta.getCatalog().tablesById;
+  return latest(c).filter(({ key, value }) => {
+    const h = header(key);
+    if (!value || !h) return false;
+    const t = tables.get(h.tableId);
+    return !t || (h.indexId !== 0 && !t.indexes.some((i: IndexSchema) => i.indexId === h.indexId));
+  }).length;
+}
+
+/**
+ * Q4 の f1WindowSafe を、RPC が 1 つ処理されるたびに調べる。SimCluster の onDelivered に渡して使う。
+ *
+ * 保持者は、公開中のカタログ、期限の内側にある Worker の写し、未決定の予約と、所有者の Region がまだ断らない最も古い版
+ * (開いたままの取引がそこで読み書きし得る)。Region が先に開いた次の版は、公開されるまで誰も使えないので保持者ではない。
+ * 非オンライン DDL は全 Region に前の版を一斉に締め切らせるので、それより前の版の写しは数えない。
+ * あわせて、どの Region も公開中の版を受け付け、公開中の版より 2 つ以上先を開いていないことを確かめる。
+ */
+export class F1Watch {
+  readonly violations: string[] = [];
+  checks = 0;
+  private floor = 0;
+  private published?: { schemaEpoch: number; regionIds: string[] };
+
+  check<P extends CoprocessorPlanBase>(c: SimCluster<P>, id: string, method: string) {
+    const at = `${id} ${method}`;
+    // カタログと経路が変わるのは MetaDO への要求のときだけ。
+    if (id === "meta" || !this.published) {
+      const { schemaEpoch, minSchemaEpoch } = c.meta.epochWindow();
+      if (schemaEpoch === minSchemaEpoch) this.floor = schemaEpoch;
+      this.published = { schemaEpoch, regionIds: c.meta.routes().map((r) => r.regionId) };
+    }
+    const { schemaEpoch, regionIds } = this.published;
+    const held = [schemaEpoch];
+    for (const regionId of regionIds) {
+      const region = c.region(regionId);
+      if (region.lifecycle === "retired" || region.lifecycle === "hydrating") continue;
+      held.push(Math.min(region.minSchemaEpoch, schemaEpoch), ...region.preparedEpochs());
+      if (region.schemaEpoch < schemaEpoch || region.schemaEpoch > schemaEpoch + 1)
+        this.violations.push(`${at}: ${regionId} is at epoch ${region.schemaEpoch}, published ${schemaEpoch}`);
+    }
+    for (const w of c.workers) held.push(w.catalog.heldEpoch() ?? schemaEpoch);
+    const live = held.filter((e) => e >= this.floor);
+    const spread = Math.max(...live) - Math.min(...live);
+    this.checks++;
+    if (spread > 1) this.violations.push(`${at}: epochs ${[...new Set(live)].sort((a, b) => a - b).join()}`);
+  }
+  get safe() {
+    return this.violations.length === 0;
+  }
+}

@@ -1,19 +1,18 @@
 # cf-d-infinity
 
-**D∞: an unofficial, experimental SQLite database for Cloudflare Workers that scales past one Durable Object.**
+**D∞: an unofficial, experimental, SQLite-compatible database for Cloudflare Workers, with serializable transactions
+across many Durable Objects.**
 
-Tables are spread over many Durable Objects, each holding ordinary SQLite. Your Worker reaches the database through a
-Service Binding with a D1-compatible API, and gets what D1 does not have: interactive, serializable transactions that
-span shards. Not affiliated with Cloudflare.
+Rows live in Durable Objects called Regions, each a contiguous range of keys held in that object's SQLite. Write-ahead
+logs and snapshots go to R2. Your Worker runs the SQL and offers a D1-compatible API, a Service Binding entrypoint
+and a Hrana endpoint for `@libsql/client`. Not affiliated with Cloudflare.
 
-> **Experimental.** Do not put data you cannot afford to lose in it. Storage format, protocol and API may change
-> between alpha releases. Read the [limitations](https://github.com/inaridiy/cf-d-infinity#limitations) first.
+> **Experimental, and not on npm yet.** Storage formats, protocol and API will change. Do not put data in it that you
+> cannot afford to lose. Read the [limitations](https://github.com/inaridiy/cf-d-infinity#limitations) first.
 
 ## Install
 
-> **Not on npm yet.** This package and `create-cf-d-infinity` are reserved on npm with an empty 0.0.0 placeholder. The command below works after the first real release, which will be announced in the [repository](https://github.com/inaridiy/cf-d-infinity).
-
-After the first release, run this in a Workers project (the directory with your `wrangler.jsonc`):
+Not published yet. After the first release, run this in a Workers project (the directory with `wrangler.jsonc`):
 
 ```sh
 # after the first npm release:
@@ -21,93 +20,94 @@ After the first release, run this in a Workers project (the directory with your 
 # npm install
 ```
 
-`init` adds the Durable Object bindings, their migration, a Service Binding named `DINF_DB`, and a one-minute Cron
-Trigger for the autoscaler. It writes `src/dinf.ts` and re-exports the Durable Object classes from your main module.
-If the configuration already declares Durable Object classes with `exports`, the classes are declared there instead
-of in a migration.
+`init` adds to `wrangler.jsonc`:
+
+- six Durable Object bindings and their SQLite migration;
+- the R2 bucket binding `DINF_R2`;
+- a Service Binding `DINF_DB` to this Worker's `DinfDatabase` entrypoint.
+
+It also writes `src/dinf.ts` and re-exports the classes from your main module. No Cron Trigger is needed. See
+[create-cf-d-infinity](../create-cf-d-infinity/README.md).
 
 ## Use
 
 ```ts
-import { autoscale, connect } from "./dinf";
+import { connectLocal, connectMpp, handleDinfRequest, type DinfMppEnv } from "cf-d-infinity/cloudflare";
+export { DinfDatabase, DinfMeta, DinfMppExecutor, DinfQuery, DinfRegion, DinfSession, DinfTx } from "cf-d-infinity/cloudflare";
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const db = connect(env.DINF_DB);   // D1-compatible: prepare, bind, batch, first, all, run, raw
+  async fetch(request: Request, env: DinfMppEnv): Promise<Response> {
+    if (new URL(request.url).pathname.startsWith("/v3")) return handleDinfRequest(request, env); // @libsql/client
 
-    const tx = await db.begin();       // BEGIN IMMEDIATE, across shards
-    try {
-      await tx.execute("UPDATE accounts SET balance = balance - 30 WHERE id = ?", [1]);
-      await tx.execute("UPDATE accounts SET balance = balance + 30 WHERE id = ?", [2]);
-      await tx.commit();
-    } catch (e) {
-      await tx.rollback();
-      throw e;
-    }
-    return Response.json((await db.prepare("SELECT id, balance FROM accounts ORDER BY id").all()).results);
+    const db = connectLocal(env); // D1-compatible: prepare, bind, first, all, run, raw, batch, exec, withSession
+    await db.transaction(async (tx) => {
+      await tx.prepare("UPDATE accounts SET balance = balance - ? WHERE id = ?").bind(30, 1).run();
+      await tx.prepare("UPDATE accounts SET balance = balance + ? WHERE id = ?").bind(30, 2).run();
+    });
+    const { results } = await db.prepare("SELECT id, balance FROM accounts ORDER BY id").all();
+    return Response.json(results);
   },
-  scheduled: (_controller: ScheduledController, env: Env) => autoscale(env),   // called by the Cron Trigger
 };
-
-export { DinfAutoscaler, DinfDatabase, DinfMeta, DinfShard } from "./dinf";
 ```
 
-Drizzle's D1 driver takes the same object: `drizzle(connect(env.DINF_DB))`.
-
-Before Drizzle's `migrate()`, create its journal table once. Drizzle would create it with a `SERIAL` key that it leaves
-`NULL`, and the database refuses `NULL` in a primary key:
-
-```ts
-import { connect, drizzleMigrationsTable } from "cf-d-infinity/client";
-const db = connect(env.DINF_DB);
-await db.prepare(drizzleMigrationsTable()).run();
-await migrate(drizzle(db), { migrationsFolder: "./drizzle" });
-```
-
-A schema change inside a transaction or a `batch` first commits what came before it, as in MySQL.
+- **Transactions.** They are serializable across Regions. A conflict fails with `SQLITE_BUSY`; retry the transaction.
+  Plain `BEGIN … COMMIT` statements work too, through `prepare(…).run()`: the database object keeps one connection
+  open until the transaction ends. They also work over `@libsql/client`.
+- **From another Worker.** Bind `DINF_DB` to the database Worker's `DinfDatabase` entrypoint and call
+  `connect(env.DINF_DB)` from `cf-d-infinity/client`.
+- **Drizzle.** `drizzle(connectLocal(env))` and `drizzle(connect(env.DINF_DB))` use `drizzle-orm/d1`. Over HTTP use
+  `drizzle-orm/libsql`; its `migrate()` runs against the Hrana endpoint. Schemas must not declare foreign keys
+  (`.references()`): `REFERENCES` is refused.
+- **Analytical queries.** `connectMpp(env).run(sql)` runs one `SELECT` over a consistent R2 snapshot on executor Durable
+  Objects. It returns `{ columns, rows, queryId, snapshotTs }`, with each cell a tagged value such as
+  `{ tag: "int", value: 42n }`.
+- **Integers.** Results hold INTEGERs as JavaScript numbers and fail on one beyond ±(2^53 − 1). Pass
+  `{ intMode: "bigint" }` or `"string"` to `connectLocal` or `connect` to get exact values.
 
 ## Command line
 
-With `wrangler dev` or `cf dev` running:
+With `wrangler dev` running in the project directory:
 
 ```sh
 npx cf-d-infinity sql "SELECT id, balance FROM accounts ORDER BY id"
 npx cf-d-infinity sql --file schema.sql
-npx cf-d-infinity slow          # slow statements: SQL, duration, where it ran, shards touched
-npx cf-d-infinity status        # shards, their health, and anything that needs attention (exit code 2)
-npx cf-d-infinity export --out dump.sql   # schema and rows as SQL; import <file> loads it
+npx cf-d-infinity sql "SELECT * FROM accounts WHERE id = ?" --param 1 --json
+npx cf-d-infinity tables
+npx cf-d-infinity schema accounts
 ```
 
-The command starts a throwaway local Worker bound to your Worker's `DinfDatabase` and calls it; no HTTP endpoint or
-token is involved. Add `--remote` to reach the deployed Worker through a remote binding (needs Wrangler and
-`wrangler login`; the SQL then runs on production data).
+The command finds the dev server through wrangler's dev registry and calls the Worker's `DinfDatabase` entrypoint; no
+HTTP endpoint or token is involved. `--local` (the default) connects to the already-running local dev server
+(`wrangler dev` or `cf dev`) via a throwaway console Worker and the dev registry's Service Binding. `--remote` reaches
+the deployed Worker through a Wrangler remote Service Binding (`remote: true`): it needs `wrangler login`, and the SQL
+runs on production data.
 
 ## Entry points
 
 | Import | Contents |
 |---|---|
-| `cf-d-infinity/cloudflare` | `DinfShard`, `DinfMeta`, `DinfAutoscaler` (Durable Objects), `DinfDatabase` (the Service Binding entrypoint), `autoscale(env)`, and a default export with `fetch` (Hrana for `@libsql/client`, token-protected) and `scheduled` |
-| `cf-d-infinity/client` | `connect(binding)`. A few kilobytes; this is all an application Worker needs when the database lives in another Worker |
+| `cf-d-infinity/cloudflare` | The Durable Object classes `DinfRegion`, `DinfTx`, `DinfMeta`, `DinfSession`, `DinfQuery`, `DinfMppExecutor`; the Service Binding entrypoint `DinfDatabase`; `connectLocal(env)`, `connectMpp(env)`, `handleDinfRequest(request, env)` |
+| `cf-d-infinity/client` | `connect(binding)`, the D1-compatible client for a database in another Worker. About 12 KB, with no SQL engine in it |
+
+`lib/cloudflare.js` imports only `cloudflare:workers`. It bundles no WebAssembly and no SQLite: the SQL engine is
+plain TypeScript, and the only SQLite involved is the Durable Objects' own storage.
 
 ## Configuration
 
-All of it lives in `wrangler.jsonc`, or in `cloudflare.config.ts` if you use the `cf` CLI (the repository README shows that form).
+Everything lives in `wrangler.jsonc`.
 
 | Name | Kind | Meaning |
 |---|---|---|
-| `DINF_SHARD`, `DINF_META`, `DINF_AUTOSCALER` | Durable Object bindings | Required. The class names are `DinfShard`, `DinfMeta`, `DinfAutoscaler` |
+| `DINF_REGION`, `DINF_TX`, `DINF_META`, `DINF_SESSION`, `DINF_QUERY`, `DINF_MPP_EXECUTOR` | Durable Object bindings | Required. Classes `DinfRegion`, `DinfTx`, `DinfMeta`, `DinfSession`, `DinfQuery`, `DinfMppExecutor`, all SQLite-backed |
+| `DINF_R2` | R2 bucket binding | Required. Region WAL and snapshots, and the data of distributed queries |
 | `DINF_DB` | Service Binding to `DinfDatabase` | What your code passes to `connect()`. The name is yours to choose (`init --binding`) |
-| `DINF_SHARD_COUNT` | var | Number of shards the database starts with (default 8) |
-| `triggers.crons` | Cron Trigger | `* * * * *` wakes the autoscaler, which watches the shards |
-| `DINF_AUTOSCALE` | var | `"split"` lets the autoscaler split shards. Unset, it only records that a shard should be split (splits cannot be undone) |
-| `DINF_AUTOSCALE_TICK_MS`, `DINF_AUTOSCALE_THRESHOLDS` | vars | Optional overrides for the autoscaler |
-| `DINF_SLOW_QUERY_MS` | var | Statements slower than this are recorded (default 500; `0` records all; `off` disables). Bound parameters are never recorded |
-| `DINF_API_TOKEN`, `DINF_ADMIN_TOKEN` | secrets | Only for the HTTP endpoint: SQL over Hrana, and `/admin/*`. A route whose token is not set rejects every request. The binding needs no token |
+| `DINF_AUTH_TOKEN` | secret | Bearer token required by `handleDinfRequest` for the Hrana HTTP endpoint (fail-closed: missing or empty token returns `401`). The Service Binding needs no token |
+| `DINF_INITIAL_ROUTES` | var, optional | Pre-split key ranges, parsed only once on first initialization when the catalog is empty (default: one Region `r0` covering `00`–`ff`). Format: JSON array `[{"regionId":"r0","start":"00","end":"80"},{"regionId":"r1","start":"80","end":"ff"}]` where `regionId` matches `[A-Za-z0-9_-]+` and `start`/`end` are even-length hex bytes covering `00` to `ff` without gaps |
+| `DINF_CATALOG_LEASE_MS` | var, optional | How long a Worker reuses its catalog snapshot (default 2000) |
 
 ## License
 
-MIT. This package bundles [sql.js](https://github.com/sql-js/sql.js) (MIT), which contains SQLite (public domain); see
-`NOTICE`. It has no runtime dependencies: the SQL parser is its own code.
+MIT. No runtime dependencies, and nothing third-party is bundled.
 
-Documentation, design notes, benchmarks and the verification story are in the
-[repository](https://github.com/inaridiy/cf-d-infinity).
+The design, the refused SQL, the resource limits and how everything is checked are in the
+[repository](https://github.com/inaridiy/cf-d-infinity), starting with `docs/overview.md`.

@@ -1,0 +1,503 @@
+// DDL AST → `CatalogDdlMutation` バインダ (`CREATE/DROP/ALTER TABLE`, `CREATE/DROP INDEX`)。
+//
+// 規則 4 静的ゲート: TEMP/VIRTUAL TABLE, STRICT, GENERATED ALWAYS, CHECK, FOREIGN KEY,
+// ON CONFLICT FAIL/ROLLBACK, ALTER DROP/RENAME COLUMN, 部分索引・式索引を構文のみで決定的に拒否する。
+
+import type { SortDirection } from "../codec/key";
+import type {
+  CatalogDdlMutation,
+  CatalogSnapshot,
+  IndexKind,
+  NewColumnSpec,
+  NewIndexColumnRef,
+  NewInlineIndexSpec,
+  RowidMode,
+} from "../contracts/phase1";
+import { SqlError, UnsupportedError } from "../errors";
+import {
+  applyAffinity,
+  asciiFold,
+  columnAffinity,
+  sqlBlob,
+  sqlInt,
+  sqlNull,
+  sqlText,
+  type Affinity,
+  type Collation,
+  type SqlValue,
+} from "../value";
+import {
+  BindState,
+  bindExpr,
+  extractDeclaredType,
+  extractKeywords,
+  parseCollationName,
+  parseDirection,
+  parseNumberLiteralText,
+  rejectUnsupportedConstraintOnConflict,
+  unwrapSchemaObject,
+  type BindScope,
+} from "./binder-scope";
+import { evalExprSync } from "./expr";
+import type { Node } from "./parser";
+
+function bindColumnDefinition(colNode: Node): {
+  spec: NewColumnSpec;
+  isPrimaryKey: boolean;
+  pkDir: SortDirection;
+  isAutoIncrement: boolean;
+  isUnique: boolean;
+  isExactIntegerType: boolean;
+} {
+  const name = colNode.name.name as string;
+  const { declaredType, hasParams } = extractDeclaredType(colNode.dataType);
+  const affinity = columnAffinity(declaredType);
+  const isExactIntegerType = !hasParams && asciiFold(declaredType) === "integer";
+
+  let collation: Collation = "BINARY";
+  let notNull = false;
+  let defaultValue: SqlValue = null;
+  let isPrimaryKey = false;
+  let pkDir: SortDirection = "ASC";
+  let isAutoIncrement = false;
+  let isUnique = false;
+
+  for (const rawC of colNode.constraints as Node[]) {
+    const c = rawC.type === "constraint" ? rawC.constraint : rawC;
+    switch (c.type) {
+      case "constraint_not_null":
+        rejectUnsupportedConstraintOnConflict(c.clauses);
+        notNull = true;
+        break;
+      case "constraint_null":
+        break;
+      case "constraint_collate":
+        collation = parseCollationName(c.collation.name);
+        break;
+      case "constraint_primary_key":
+        rejectUnsupportedConstraintOnConflict(c.clauses);
+        isPrimaryKey = true;
+        pkDir = parseDirection(c.direction);
+        break;
+      case "constraint_auto_increment":
+        isAutoIncrement = true;
+        break;
+      case "constraint_unique":
+        rejectUnsupportedConstraintOnConflict(c.clauses);
+        isUnique = true;
+        break;
+      case "constraint_default": {
+        const exprNode = c.expr.type === "paren_expr" ? c.expr.expr : c.expr;
+        defaultValue = evalConstantDefault(exprNode, affinity);
+        break;
+      }
+      case "constraint_generated":
+        throw new UnsupportedError("GENERATED ALWAYS columns");
+      case "constraint_check":
+        throw new UnsupportedError("CHECK constraints");
+      case "references_specification":
+        throw new UnsupportedError("FOREIGN KEY / REFERENCES constraints");
+      default:
+        throw new UnsupportedError(`column constraint "${c.type}"`);
+    }
+  }
+
+  return {
+    spec: { name, declaredType, affinity, collation, notNull, defaultValue },
+    isPrimaryKey,
+    pkDir,
+    isAutoIncrement,
+    isUnique,
+    isExactIntegerType,
+  };
+}
+
+/**
+ * 列の DEFAULT 定数式を評価し、列の親和性を適用した正規化値を返す。
+ * SQLite は短い (列追加前の) 行の既定値にも親和性を適用して読むため (`INTEGER DEFAULT '42'` は INTEGER 42)、
+ * カタログの `defaultValue` は常に親和性適用済みとし、ADD COLUMN の旧行補完・索引バックフィル・INSERT で同じ値を使う。
+ */
+function evalConstantDefault(exprNode: Node, affinity: Affinity): SqlValue {
+  return applyAffinity(evalConstantDefaultRaw(exprNode), affinity);
+}
+
+function evalConstantDefaultRaw(exprNode: Node): SqlValue {
+  if (exprNode.type === "null_literal") return sqlNull();
+  if (exprNode.type === "boolean_literal") return sqlInt(exprNode.value ? 1n : 0n);
+  if (exprNode.type === "string_literal") return sqlText(exprNode.value);
+  if (exprNode.type === "blob_literal") return sqlBlob(new Uint8Array(exprNode.value));
+  if (exprNode.type === "number_literal") return parseNumberLiteralText(exprNode.text, false);
+  if (
+    exprNode.type === "prefix_op_expr" &&
+    (exprNode.operator === "-" || exprNode.operator === "+") &&
+    exprNode.expr.type === "number_literal"
+  ) {
+    return parseNumberLiteralText(exprNode.expr.text, exprNode.operator === "-");
+  }
+  if (exprNode.type === "identifier") {
+    return sqlText(exprNode.name);
+  }
+  if (exprNode.type === "func_call" && !exprNode.args) {
+    const fn = asciiFold(exprNode.name.name);
+    if (fn === "current_date" || fn === "current_time" || fn === "current_timestamp") {
+      throw new UnsupportedError(`non-constant DEFAULT ${exprNode.name.name}`);
+    }
+  }
+  const emptyScope: BindScope = { columns: [], rowidSources: [], outerScopes: [] };
+  const emptyCatalog: CatalogSnapshot = {
+    schemaEpoch: 0,
+    tablesById: new Map(),
+    tablesByFoldedName: new Map(),
+  };
+  const bound = bindExpr(exprNode, emptyScope, new BindState(emptyCatalog), { allowAgg: false });
+  return evalExprSync(bound, []);
+}
+
+/** SQLite と同じく `sqlite_` で始まる表・索引名 (ASCII 大文字小文字無視) は内部用として拒否する。 */
+function rejectReservedName(name: string): void {
+  if (asciiFold(name).startsWith("sqlite_")) {
+    throw new SqlError(`object name reserved for internal use: ${name}`);
+  }
+}
+
+function parseIndexedColumnSpec(
+  idxSpec: Node,
+  colMap: ReadonlyMap<string, NewColumnSpec>,
+): NewIndexColumnRef {
+  const dir = parseDirection(idxSpec.direction);
+  let expr = idxSpec.expr;
+  let explicitCollation: Collation | undefined;
+  while (expr.type === "paren_expr") expr = expr.expr;
+  if (expr.type === "binary_expr" && extractKeywords(expr.operator)[0] === "COLLATE") {
+    explicitCollation = parseCollationName(expr.right.name);
+    expr = expr.left;
+    while (expr.type === "paren_expr") expr = expr.expr;
+  }
+  if (expr.type !== "identifier") {
+    throw new UnsupportedError("expression indexes");
+  }
+  const col = colMap.get(asciiFold(expr.name));
+  if (!col) {
+    throw new SqlError(`no such column: ${expr.name}`);
+  }
+  return {
+    columnName: col.name,
+    dir,
+    collation: explicitCollation ?? col.collation,
+  };
+}
+
+export function bindCreateTable(stmt: Node): CatalogDdlMutation {
+  if (stmt.kind) {
+    const kw = String(stmt.kind.kindKw?.name ?? "").toUpperCase();
+    throw new UnsupportedError(`CREATE ${kw} TABLE`);
+  }
+  if (stmt.clauses && stmt.clauses.length > 0) {
+    throw new UnsupportedError("CREATE TABLE AS SELECT / USING");
+  }
+  const { name } = unwrapSchemaObject(stmt.name);
+  rejectReservedName(name);
+  const ifNotExists = Boolean(stmt.ifNotExistsKw);
+
+  let withoutRowid = false;
+  if (stmt.options) {
+    for (const opt of stmt.options.items as Node[]) {
+      const kws = extractKeywords(opt.name);
+      if (kws[0] === "WITHOUT" && kws[1] === "ROWID") {
+        withoutRowid = true;
+      } else if (kws[0] === "STRICT") {
+        throw new UnsupportedError("STRICT tables");
+      } else {
+        throw new UnsupportedError(`table option ${kws.join(" ")}`);
+      }
+    }
+  }
+
+  const elements = stmt.columns.expr.items as Node[];
+  const parsedCols: ReturnType<typeof bindColumnDefinition>[] = [];
+  const colMap = new Map<string, NewColumnSpec>();
+  const colMetaMap = new Map<string, ReturnType<typeof bindColumnDefinition>>();
+  const tableConstraints: Node[] = [];
+
+  for (const el of elements) {
+    if (el.type === "column_definition") {
+      const parsed = bindColumnDefinition(el);
+      const folded = asciiFold(parsed.spec.name);
+      if (colMap.has(folded)) {
+        throw new SqlError(`duplicate column name: ${parsed.spec.name}`);
+      }
+      parsedCols.push(parsed);
+      colMap.set(folded, parsed.spec);
+      colMetaMap.set(folded, parsed);
+    } else {
+      tableConstraints.push(el);
+    }
+  }
+
+  if (parsedCols.length === 0) {
+    throw new SqlError(`table "${name}" must have at least one column`);
+  }
+
+  // 制約は SQLite が自動索引を作る順 (列定義の制約を列順に、続けて表制約を宣言順に) で並べる。
+  // SQLite は一意性の検査をこの作成順の逆順で行い、UPSERT・エラー表示・OR REPLACE の対象がそれに従うため、
+  // `uniqueIndexes` の並びはこの作成順をそのまま保つ (主キーの位置は "pk" で印を付け、後で索引か d/ キーに決める)。
+  type PendingConstraint = { readonly kind: "pk" } | { readonly kind: "unique"; readonly columns: NewIndexColumnRef[] };
+  const pending: PendingConstraint[] = [];
+  let declaredPk: NewIndexColumnRef[] | null = null;
+  let pkAutoIncrement = false;
+  // 主キーを列制約で宣言したか (表制約 `PRIMARY KEY (...)` なら false)。WITHOUT ROWID の主キー作成順に効く。
+  let pkAtColumn = false;
+
+  for (const pc of parsedCols) {
+    if (pc.isPrimaryKey) {
+      if (declaredPk !== null) {
+        throw new SqlError(`table "${name}" has more than one primary key`);
+      }
+      declaredPk = [
+        {
+          columnName: pc.spec.name,
+          dir: pc.pkDir,
+          collation: pc.spec.collation,
+        },
+      ];
+      pkAutoIncrement = pc.isAutoIncrement;
+      pkAtColumn = true;
+      pending.push({ kind: "pk" });
+    } else if (pc.isAutoIncrement) {
+      throw new SqlError("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY");
+    }
+    if (pc.isUnique) {
+      pending.push({
+        kind: "unique",
+        columns: [{ columnName: pc.spec.name, dir: "ASC", collation: pc.spec.collation }],
+      });
+    }
+  }
+
+  for (const rawC of tableConstraints) {
+    const c = rawC.type === "constraint" ? rawC.constraint : rawC;
+    switch (c.type) {
+      case "constraint_primary_key": {
+        rejectUnsupportedConstraintOnConflict(c.clauses);
+        if (declaredPk !== null) {
+          throw new SqlError(`table "${name}" has more than one primary key`);
+        }
+        const items = c.columns.expr.items as Node[];
+        declaredPk = items.map((it) => parseIndexedColumnSpec(it, colMap));
+        pending.push({ kind: "pk" });
+        break;
+      }
+      case "constraint_unique": {
+        rejectUnsupportedConstraintOnConflict(c.clauses);
+        const items = c.columns.expr.items as Node[];
+        pending.push({ kind: "unique", columns: items.map((it) => parseIndexedColumnSpec(it, colMap)) });
+        break;
+      }
+      case "constraint_check":
+        throw new UnsupportedError("CHECK constraints");
+      case "constraint_foreign_key":
+        throw new UnsupportedError("FOREIGN KEY constraints");
+      default:
+        throw new UnsupportedError(`table constraint "${c.type}"`);
+    }
+  }
+
+  let rowidMode: RowidMode;
+  let pkColumns: NewIndexColumnRef[] = [];
+
+  if (withoutRowid) {
+    if (!declaredPk || declaredPk.length === 0) {
+      throw new SqlError(`PRIMARY KEY missing on table ${name}`);
+    }
+    if (pkAutoIncrement) {
+      throw new SqlError("AUTOINCREMENT not allowed on WITHOUT ROWID tables");
+    }
+    rowidMode = "without_rowid";
+    pkColumns = declaredPk;
+  } else if (declaredPk && declaredPk.length === 1) {
+    const pkCol = declaredPk[0]!;
+    const meta = colMetaMap.get(asciiFold(pkCol.columnName))!;
+    if (meta.isExactIntegerType && pkCol.dir === "ASC") {
+      rowidMode = "ipk";
+      pkColumns = [{ columnName: pkCol.columnName, dir: "ASC", collation: "BINARY" }];
+    } else {
+      if (pkAutoIncrement) {
+        throw new SqlError("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY");
+      }
+      rowidMode = "hidden_rowid";
+    }
+  } else {
+    rowidMode = "hidden_rowid";
+  }
+
+  // 自動索引名は SQLite と同じく作成順の通し番号 (INTEGER PRIMARY KEY は索引を作らないので番号を使わない)。
+  // WITHOUT ROWID の主キーは d/ キーそのものなので索引は作らないが、SQLite と名前を揃えるため番号は使う。
+  const ipkFolded = rowidMode === "ipk" ? asciiFold(pkColumns[0]!.columnName) : undefined;
+  const uniqueIndexes: NewInlineIndexSpec[] = [];
+  // WITHOUT ROWID の主キーが作成順で何番目か (`TableSchema.pkConstraintOrder`)。SQLite は主キーを宣言位置で索引に
+  // するが、単一列で型がちょうど INTEGER の主キー (列制約なら DESC 以外、表制約なら向きを問わない。rowid 表で
+  // INTEGER PRIMARY KEY になる形) は宣言時には rowid 別名として扱い、表の定義を閉じるときに索引にするため、
+  // 全ての UNIQUE の後に作られる。
+  let pkConstraintOrder: number | undefined;
+  // 定義を閉じるときに索引にする WITHOUT ROWID の主キー。SQLite は自動索引の番号もそのとき (全ての UNIQUE の後) に振るので、
+  // 宣言の位置では番号を使わない (`k INTEGER PRIMARY KEY, u UNIQUE` の u は sqlite_autoindex_<表>_1)。
+  let pkDeferred = false;
+  if (rowidMode === "without_rowid") {
+    const pk0 = pkColumns[0]!;
+    pkDeferred =
+      pkColumns.length === 1 &&
+      colMetaMap.get(asciiFold(pk0.columnName))!.isExactIntegerType &&
+      (!pkAtColumn || pk0.dir === "ASC");
+    if (pkDeferred) pkConstraintOrder = pending.filter((pc) => pc.kind === "unique").length;
+  }
+  let autoindexCounter = 0;
+  for (const pc of pending) {
+    if (pc.kind === "pk") {
+      if (rowidMode === "ipk" || pkDeferred) continue;
+      if (rowidMode === "without_rowid" && pkConstraintOrder === undefined) pkConstraintOrder = uniqueIndexes.length;
+      const n = ++autoindexCounter;
+      if (rowidMode === "hidden_rowid") {
+        uniqueIndexes.push({
+          name: `sqlite_autoindex_${name}_${n}`,
+          kind: "unique",
+          origin: "pk",
+          columns: declaredPk!,
+        });
+      }
+      continue;
+    }
+    // INTEGER PRIMARY KEY 列単独の UNIQUE は d/ キーと同じ制約なので索引を作らない。
+    if (ipkFolded !== undefined && pc.columns.length === 1 && asciiFold(pc.columns[0]!.columnName) === ipkFolded) {
+      continue;
+    }
+    uniqueIndexes.push({
+      name: `sqlite_autoindex_${name}_${++autoindexCounter}`,
+      kind: "unique",
+      origin: "unique_constraint",
+      columns: pc.columns,
+    });
+  }
+
+  const pkFoldedSet =
+    rowidMode === "without_rowid"
+      ? new Set(pkColumns.map((c) => asciiFold(c.columnName)))
+      : new Set<string>();
+  const finalColumns: NewColumnSpec[] = parsedCols.map((pc) => {
+    if (pkFoldedSet.has(asciiFold(pc.spec.name)) && !pc.spec.notNull) {
+      return { ...pc.spec, notNull: true };
+    }
+    return pc.spec;
+  });
+
+  return {
+    kind: "create_table",
+    name,
+    ifNotExists,
+    rowidMode,
+    columns: finalColumns,
+    pkColumns,
+    uniqueIndexes,
+    ...(pkConstraintOrder !== undefined ? { pkConstraintOrder } : {}),
+  };
+}
+
+export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDdlMutation {
+  if (stmt.clauses && stmt.clauses.length > 0) {
+    throw new UnsupportedError("partial indexes (CREATE INDEX ... WHERE)");
+  }
+  const { name } = unwrapSchemaObject(stmt.name);
+  rejectReservedName(name);
+  const tableName = stmt.table.name as string;
+  const ifNotExists = Boolean(stmt.ifNotExistsKw);
+  const isUnique = Boolean(stmt.indexTypeKw);
+
+  const table = catalog.tablesByFoldedName.get(asciiFold(tableName));
+  if (!table) {
+    throw new SqlError(`no such table: main.${tableName}`);
+  }
+
+  const colMap = new Map<string, NewColumnSpec>();
+  for (const col of table.columns) {
+    colMap.set(asciiFold(col.name), {
+      name: col.name,
+      declaredType: col.declaredType,
+      affinity: col.affinity,
+      collation: col.collation,
+      notNull: col.notNull,
+      defaultValue: col.defaultValue,
+    });
+  }
+
+  const items = stmt.columns.expr.items as Node[];
+  const cols = items.map((it) => parseIndexedColumnSpec(it, colMap));
+  if (cols.length === 0) {
+    throw new SqlError("index must specify at least one column");
+  }
+
+  let kind_: IndexKind;
+  if (isUnique) {
+    kind_ = "unique";
+  } else {
+    const firstIdxCol = cols[0]!;
+    const tableCol = table.columns.find(
+      (c) => asciiFold(c.name) === asciiFold(firstIdxCol.columnName),
+    )!;
+    const pk0 = table.pkColumns[0];
+    if (
+      table.rowidMode !== "hidden_rowid" &&
+      pk0 !== undefined &&
+      pk0.columnId === tableCol.columnId &&
+      pk0.collation === firstIdxCol.collation
+    ) {
+      kind_ = "local";
+    } else {
+      kind_ = "global";
+    }
+  }
+
+  return {
+    kind: "create_index",
+    name,
+    tableName: table.name,
+    ifNotExists,
+    kind_,
+    columns: cols,
+  };
+}
+
+export function bindAlterTable(stmt: Node): CatalogDdlMutation {
+  const { name: tableName } = unwrapSchemaObject(stmt.table);
+  const action = stmt.actions.items[0] as Node;
+  switch (action.type) {
+    case "alter_action_rename":
+      rejectReservedName(action.newName.name as string);
+      return {
+        kind: "rename_table",
+        oldName: tableName,
+        newName: action.newName.name as string,
+      };
+    case "alter_action_add_column": {
+      const parsed = bindColumnDefinition(action.column);
+      if (parsed.isPrimaryKey) {
+        throw new SqlError("Cannot add a PRIMARY KEY column");
+      }
+      if (parsed.isUnique) {
+        throw new SqlError("Cannot add a UNIQUE column");
+      }
+      if (parsed.spec.notNull && parsed.spec.defaultValue === null) {
+        throw new SqlError("Cannot add a NOT NULL column with default value NULL");
+      }
+      return {
+        kind: "add_column",
+        tableName,
+        column: parsed.spec,
+      };
+    }
+    case "alter_action_drop_column":
+      throw new UnsupportedError("ALTER TABLE DROP COLUMN");
+    case "alter_action_rename_column":
+      throw new UnsupportedError("ALTER TABLE RENAME COLUMN");
+    default:
+      throw new UnsupportedError(`ALTER TABLE action "${action.type}"`);
+  }
+}

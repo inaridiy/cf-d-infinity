@@ -1,0 +1,866 @@
+// 最適化器の論理書換え (Pass 1-3) と、論理計画に全論理パスを掛ける入口 `optimizeLogicalPlan`。
+//
+//   1. 定数畳み込み & 簡約 (Constant Folding & Simplification)
+//   2. 述語押し下げ (Predicate Pushdown — LEFT JOIN の NULL 補完意味論を厳密保存)
+//   3. 列プルーニング (Column Pruning — 相関サブクエリの外側参照を破壊しない)
+//
+// 押し下げの後に非相関化 (`decorrelate.ts`) を挟む。索引選択は `optimizer-spans.ts`、物理化は
+// `optimizer-physical.ts`、外から使う名前は `optimizer.ts` がまとめて公開する。
+
+import {
+  sqlInt,
+  type SqlValue,
+} from "../value";
+import {
+  collectColRefs,
+  evalExprSync,
+  exprContainsSubquery,
+  exprHasOuterRef,
+  mapChildExprs,
+  mapExpr,
+  remapExprCols,
+  someExpr,
+  toSqliteBool,
+  type BoundAggCall,
+  type BoundExpr,
+  type EvalContext,
+} from "./expr";
+import { passDecorrelate } from "./decorrelate";
+import {
+  mapWindowCallExprs,
+  windowCallExprs,
+  type LogicalPlan,
+  type OutputColumn,
+  type ScanColumnSpec,
+} from "./plan";
+
+export interface OptimizeOptions {
+  readonly params?: readonly SqlValue[];
+  readonly nowMs?: number;
+  /** true のとき全最適化 (索引・Coprocessor・押し下げ・HashJoin・TopN) を無効化する。 */
+  readonly disableOptimizations?: boolean;
+  /** ブロッキング演算子・Coprocessor 状態のメモリ上限 (バイト)。 */
+  readonly maxMemoryBytes?: number;
+}
+
+const NON_DETERMINISTIC_FUNCS = new Set([
+  "current_date",
+  "current_time",
+  "current_timestamp",
+]);
+
+// ---- 補助ユーティリティ ----
+
+export function splitConjuncts(expr: BoundExpr): BoundExpr[] {
+  if (expr.kind === "binary" && expr.op === "AND") {
+    return [...splitConjuncts(expr.left), ...splitConjuncts(expr.right)];
+  }
+  return [expr];
+}
+
+export function combineConjuncts(exprs: readonly BoundExpr[]): BoundExpr | undefined {
+  if (exprs.length === 0) return undefined;
+  let acc = exprs[0]!;
+  for (let i = 1; i < exprs.length; i++) {
+    acc = { kind: "binary", op: "AND", left: acc, right: exprs[i]! };
+  }
+  return acc;
+}
+
+function isPureConstantExpr(expr: BoundExpr, foldParams: boolean): boolean {
+  return !someExpr(expr, (e) => {
+    if (e.kind === "param") return !foldParams;
+    if (
+      e.kind === "col" ||
+      e.kind === "scalar_subquery" ||
+      e.kind === "exists_subquery" ||
+      e.kind === "in_subquery"
+    ) {
+      return true;
+    }
+    if (e.kind === "func") return NON_DETERMINISTIC_FUNCS.has(e.name);
+    return false;
+  });
+}
+
+function exprHasCorrelatedSubquery(expr: BoundExpr): boolean {
+  return someExpr(
+    expr,
+    (e) =>
+      (e.kind === "scalar_subquery" ||
+        e.kind === "exists_subquery" ||
+        e.kind === "in_subquery") &&
+      e.correlated,
+  );
+}
+
+function mapExprSubqueries(
+  expr: BoundExpr,
+  fn: (sub: LogicalPlan) => LogicalPlan,
+): BoundExpr {
+  return mapExpr(expr, (e) => {
+    if (e.kind === "scalar_subquery" || e.kind === "exists_subquery" || e.kind === "in_subquery") {
+      return { ...e, query: fn(e.query) };
+    }
+    return e;
+  });
+}
+
+// ---- Pass 1: 定数畳み込み & 簡約 ----
+
+function foldConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: boolean): BoundExpr {
+  if (expr.kind === "literal" || expr.kind === "col") return expr;
+  if (expr.kind === "param") {
+    return foldParams ? { kind: "literal", value: evalCtx.params[expr.index] ?? null } : expr;
+  }
+  if (expr.kind === "scalar_subquery" || expr.kind === "exists_subquery") {
+    return { ...expr, query: passConstantFold(expr.query, evalCtx, foldParams) };
+  }
+  if (expr.kind === "in_subquery") {
+    return {
+      ...expr,
+      expr: foldConstantExpr(expr.expr, evalCtx, foldParams),
+      query: passConstantFold(expr.query, evalCtx, foldParams),
+    };
+  }
+
+  let cur = mapChildExprs(expr, (child) => foldConstantExpr(child, evalCtx, foldParams));
+
+  if (cur.kind === "binary") {
+    const { left, right } = cur;
+    if (cur.op === "AND") {
+      if (left.kind === "literal") {
+        const lb = toSqliteBool(left.value);
+        if (lb === false) return { kind: "literal", value: sqlInt(0n) };
+        if (lb === true && right.kind === "literal") {
+          const rb = toSqliteBool(right.value);
+          return { kind: "literal", value: rb === null ? null : sqlInt(rb ? 1n : 0n) };
+        }
+      }
+      if (right.kind === "literal" && toSqliteBool(right.value) === false) {
+        return { kind: "literal", value: sqlInt(0n) };
+      }
+    } else if (cur.op === "OR") {
+      if (left.kind === "literal" && toSqliteBool(left.value) === true) {
+        return { kind: "literal", value: sqlInt(1n) };
+      }
+      if (right.kind === "literal" && toSqliteBool(right.value) === true) {
+        return { kind: "literal", value: sqlInt(1n) };
+      }
+    }
+  }
+
+  // CAST / COLLATE は親和性・照合順序メタデータを保持するため単独リテラル化しない。
+  if (cur.kind === "cast" || cur.kind === "collate") {
+    return cur;
+  }
+
+  if (isPureConstantExpr(cur, foldParams)) {
+    try {
+      const val = evalExprSync(cur, [], evalCtx);
+      return { kind: "literal", value: val };
+    } catch {
+      return cur;
+    }
+  }
+  return cur;
+}
+
+export function passConstantFold(
+  plan: LogicalPlan,
+  evalCtx: EvalContext,
+  foldParams: boolean,
+): LogicalPlan {
+  const f = (e: BoundExpr) => foldConstantExpr(e, evalCtx, foldParams);
+
+  switch (plan.kind) {
+    case "empty":
+      return plan;
+    case "values":
+      return { ...plan, rows: plan.rows.map((r) => r.map(f)) };
+    case "scan": {
+      const preds = plan.predicates.map(f);
+      const kept: BoundExpr[] = [];
+      for (const p of preds) {
+        if (p.kind === "literal") {
+          const b = toSqliteBool(p.value);
+          if (b !== true) return { kind: "empty", schema: plan.schema };
+          continue;
+        }
+        kept.push(p);
+      }
+      return { ...plan, predicates: kept };
+    }
+    case "filter": {
+      const input = passConstantFold(plan.input, evalCtx, foldParams);
+      if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
+      const pred = f(plan.predicate);
+      if (pred.kind === "literal") {
+        const b = toSqliteBool(pred.value);
+        return b === true ? input : { kind: "empty", schema: plan.schema };
+      }
+      return { ...plan, input, predicate: pred };
+    }
+    case "project": {
+      const input = passConstantFold(plan.input, evalCtx, foldParams);
+      if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
+      return { ...plan, input, exprs: plan.exprs.map(f) };
+    }
+    case "join": {
+      const left = passConstantFold(plan.left, evalCtx, foldParams);
+      const right = passConstantFold(plan.right, evalCtx, foldParams);
+      const cond = plan.condition ? f(plan.condition) : undefined;
+      if (left.kind === "empty") return { kind: "empty", schema: plan.schema };
+      if (right.kind === "empty" && plan.joinType !== "LEFT") {
+        return { kind: "empty", schema: plan.schema };
+      }
+      if (cond && cond.kind === "literal" && toSqliteBool(cond.value) !== true && plan.joinType !== "LEFT") {
+        return { kind: "empty", schema: plan.schema };
+      }
+      return { ...plan, left, right, condition: cond };
+    }
+    case "aggregate": {
+      const input = passConstantFold(plan.input, evalCtx, foldParams);
+      const groupBy = plan.groupBy.map(f);
+      const aggregates: BoundAggCall[] = plan.aggregates.map((a) => ({
+        ...a,
+        args: a.args.map(f),
+        filter: a.filter ? f(a.filter) : undefined,
+      }));
+      const bareExprs = plan.bareExprs.map(f);
+      if (input.kind === "empty" && plan.hasGroupBy) {
+        return { kind: "empty", schema: plan.schema };
+      }
+      return { ...plan, input, groupBy, aggregates, bareExprs };
+    }
+    case "sort": {
+      const input = passConstantFold(plan.input, evalCtx, foldParams);
+      if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
+      return {
+        ...plan,
+        input,
+        orderBy: plan.orderBy.map((o) => ({ ...o, expr: f(o.expr) })),
+      };
+    }
+    case "limit": {
+      const input = passConstantFold(plan.input, evalCtx, foldParams);
+      const limit = f(plan.limit);
+      const offset = plan.offset ? f(plan.offset) : undefined;
+      if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
+      if (limit.kind === "literal" && limit.value !== null && limit.value.tag === "int" && limit.value.value === 0n) {
+        return { kind: "empty", schema: plan.schema };
+      }
+      return { ...plan, input, limit, offset };
+    }
+    case "distinct": {
+      const input = passConstantFold(plan.input, evalCtx, foldParams);
+      if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
+      return { ...plan, input };
+    }
+    case "compound":
+      return {
+        ...plan,
+        left: passConstantFold(plan.left, evalCtx, foldParams),
+        right: passConstantFold(plan.right, evalCtx, foldParams),
+      };
+    case "subquery_scan": {
+      const input = passConstantFold(plan.input, evalCtx, foldParams);
+      if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
+      return { ...plan, input };
+    }
+    case "window": {
+      const input = passConstantFold(plan.input, evalCtx, foldParams);
+      if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
+      return { ...plan, input, calls: plan.calls.map((c) => mapWindowCallExprs(c, f)) };
+    }
+    case "semi_join": {
+      const left = passConstantFold(plan.left, evalCtx, foldParams);
+      const right = passConstantFold(plan.right, evalCtx, foldParams);
+      if (left.kind === "empty") return { kind: "empty", schema: plan.schema };
+      return {
+        ...plan,
+        left,
+        right,
+        leftKeys: plan.leftKeys.map(f),
+        rightKeys: plan.rightKeys.map(f),
+        residual: plan.residual ? f(plan.residual) : undefined,
+      };
+    }
+  }
+}
+
+// ---- Pass 2: 述語押し下げ (LEFT JOIN 厳密保全) ----
+
+export function isPushableSimplePred(expr: BoundExpr): boolean {
+  return !exprContainsSubquery(expr) && !exprHasOuterRef(expr);
+}
+
+function pushFilterIntoPlan(plan: LogicalPlan, conjuncts: readonly BoundExpr[]): LogicalPlan {
+  if (conjuncts.length === 0) return plan;
+
+  switch (plan.kind) {
+    case "scan": {
+      const pushable: BoundExpr[] = [];
+      const stay: BoundExpr[] = [];
+      for (const c of conjuncts) {
+        if (isPushableSimplePred(c)) pushable.push(c);
+        else stay.push(c);
+      }
+      const nextScan: LogicalPlan =
+        pushable.length > 0 ? { ...plan, predicates: [...plan.predicates, ...pushable] } : plan;
+      const rem = combineConjuncts(stay);
+      return rem ? { kind: "filter", input: nextScan, predicate: rem, schema: plan.schema } : nextScan;
+    }
+
+    case "filter":
+      return pushFilterIntoPlan(plan.input, [...splitConjuncts(plan.predicate), ...conjuncts]);
+
+    case "join": {
+      const leftWidth = plan.left.schema.length;
+      const leftPush: BoundExpr[] = [];
+      const rightPush: BoundExpr[] = [];
+      const joinCondAdd: BoundExpr[] = [];
+      const stayAbove: BoundExpr[] = [];
+
+      for (const c of conjuncts) {
+        if (!isPushableSimplePred(c)) {
+          stayAbove.push(c);
+          continue;
+        }
+        const refs = new Set<number>();
+        collectColRefs(c, refs);
+        let touchesLeft = false;
+        let touchesRight = false;
+        for (const r of refs) {
+          if (r < leftWidth) touchesLeft = true;
+          else touchesRight = true;
+        }
+
+        if (plan.joinType === "LEFT") {
+          // 重要: LEFT JOIN の上 (WHERE) の条件は、左辺単独の述語のみ左子へ押し下げ可能。
+          // 右辺単独 (`b.x IS NULL` 等) や両辺参照は絶対に下ろしてはならない。
+          if (touchesLeft && !touchesRight) {
+            leftPush.push(c);
+          } else {
+            stayAbove.push(c);
+          }
+        } else {
+          // INNER / CROSS JOIN: 左単独→左子、右単独→右子、両辺→JOIN 条件
+          if (touchesLeft && !touchesRight) {
+            leftPush.push(c);
+          } else if (touchesRight && !touchesLeft) {
+            rightPush.push(remapExprCols(c, (i) => i - leftWidth));
+          } else if (touchesLeft && touchesRight) {
+            joinCondAdd.push(c);
+          } else {
+            // 定数・無列参照述語は上に残す
+            stayAbove.push(c);
+          }
+        }
+      }
+
+      const newLeft = pushFilterIntoPlan(plan.left, leftPush);
+      const newRight = pushFilterIntoPlan(plan.right, rightPush);
+      const mergedCond = combineConjuncts([
+        ...(plan.condition ? splitConjuncts(plan.condition) : []),
+        ...joinCondAdd,
+      ]);
+      const nextJoinType =
+        plan.joinType === "CROSS" && mergedCond !== undefined ? "INNER" : plan.joinType;
+      let nextPlan: LogicalPlan = {
+        ...plan,
+        joinType: nextJoinType,
+        left: newLeft,
+        right: newRight,
+        condition: mergedCond,
+      };
+      const rem = combineConjuncts(stayAbove);
+      if (rem) {
+        nextPlan = { kind: "filter", input: nextPlan, predicate: rem, schema: plan.schema };
+      }
+      return nextPlan;
+    }
+
+    case "project": {
+      // すべての参照列が単純列参照に写る述語のみ Project の下へ押し下げる。
+      const pushDown: BoundExpr[] = [];
+      const stay: BoundExpr[] = [];
+      for (const c of conjuncts) {
+        if (!isPushableSimplePred(c)) {
+          stay.push(c);
+          continue;
+        }
+        const refs = new Set<number>();
+        collectColRefs(c, refs);
+        let canPush = refs.size > 0;
+        for (const r of refs) {
+          const target = plan.exprs[r];
+          if (!target || target.kind !== "col" || (target.outerDepth ?? 0) > 0) {
+            canPush = false;
+            break;
+          }
+        }
+        if (canPush) {
+          const remapped = remapExprCols(c, (r) => (plan.exprs[r] as Extract<BoundExpr, { kind: "col" }>).index);
+          pushDown.push(remapped);
+        } else {
+          stay.push(c);
+        }
+      }
+      const nextInput = pushFilterIntoPlan(plan.input, pushDown);
+      let next: LogicalPlan = { ...plan, input: nextInput };
+      const rem = combineConjuncts(stay);
+      if (rem) {
+        next = { kind: "filter", input: next, predicate: rem, schema: plan.schema };
+      }
+      return next;
+    }
+
+    default: {
+      const pred = combineConjuncts(conjuncts)!;
+      return { kind: "filter", input: plan, predicate: pred, schema: plan.schema };
+    }
+  }
+}
+
+export function passPredicatePushdown(plan: LogicalPlan): LogicalPlan {
+  const pushSub = (e: BoundExpr) => mapExprSubqueries(e, passPredicatePushdown);
+
+  switch (plan.kind) {
+    case "scan":
+    case "empty":
+      return plan;
+    case "values":
+      return { ...plan, rows: plan.rows.map((r) => r.map(pushSub)) };
+    case "filter": {
+      const optInput = passPredicatePushdown(plan.input);
+      const pred = pushSub(plan.predicate);
+      return pushFilterIntoPlan(optInput, splitConjuncts(pred));
+    }
+    case "project":
+      return {
+        ...plan,
+        input: passPredicatePushdown(plan.input),
+        exprs: plan.exprs.map(pushSub),
+      };
+    case "join": {
+      let left = passPredicatePushdown(plan.left);
+      let right = passPredicatePushdown(plan.right);
+      let cond = plan.condition ? pushSub(plan.condition) : undefined;
+      // JOIN 自身の ON 句の単一側述語を子へ押し下げ (LEFT JOIN は右辺のみ可、左辺は不可!)
+      if (cond) {
+        const leftWidth = left.schema.length;
+        const leftPush: BoundExpr[] = [];
+        const rightPush: BoundExpr[] = [];
+        const keepInOn: BoundExpr[] = [];
+        for (const c of splitConjuncts(cond)) {
+          if (!isPushableSimplePred(c)) {
+            keepInOn.push(c);
+            continue;
+          }
+          const refs = new Set<number>();
+          collectColRefs(c, refs);
+          let touchesLeft = false;
+          let touchesRight = false;
+          for (const r of refs) {
+            if (r < leftWidth) touchesLeft = true;
+            else touchesRight = true;
+          }
+          if (plan.joinType === "LEFT") {
+            // LEFT JOIN ON 句の右単独述語は右表に押し下げて完全に等価。左単独は ON に残す。
+            if (touchesRight && !touchesLeft) {
+              rightPush.push(remapExprCols(c, (i) => i - leftWidth));
+            } else {
+              keepInOn.push(c);
+            }
+          } else {
+            if (touchesLeft && !touchesRight) leftPush.push(c);
+            else if (touchesRight && !touchesLeft) {
+              rightPush.push(remapExprCols(c, (i) => i - leftWidth));
+            } else keepInOn.push(c);
+          }
+        }
+        left = pushFilterIntoPlan(left, leftPush);
+        right = pushFilterIntoPlan(right, rightPush);
+        cond = combineConjuncts(keepInOn);
+      }
+      return { ...plan, left, right, condition: cond };
+    }
+    case "aggregate":
+      return {
+        ...plan,
+        input: passPredicatePushdown(plan.input),
+        groupBy: plan.groupBy.map(pushSub),
+        aggregates: plan.aggregates.map((a) => ({
+          ...a,
+          args: a.args.map(pushSub),
+          filter: a.filter ? pushSub(a.filter) : undefined,
+        })),
+        bareExprs: plan.bareExprs.map(pushSub),
+      };
+    case "sort":
+      return {
+        ...plan,
+        input: passPredicatePushdown(plan.input),
+        orderBy: plan.orderBy.map((o) => ({ ...o, expr: pushSub(o.expr) })),
+      };
+    case "limit":
+      return {
+        ...plan,
+        input: passPredicatePushdown(plan.input),
+        limit: pushSub(plan.limit),
+        offset: plan.offset ? pushSub(plan.offset) : undefined,
+      };
+    case "distinct":
+      return { ...plan, input: passPredicatePushdown(plan.input) };
+    case "compound":
+      return {
+        ...plan,
+        left: passPredicatePushdown(plan.left),
+        right: passPredicatePushdown(plan.right),
+      };
+    case "subquery_scan":
+      return { ...plan, input: passPredicatePushdown(plan.input) };
+    case "semi_join":
+      return {
+        ...plan,
+        left: passPredicatePushdown(plan.left),
+        right: passPredicatePushdown(plan.right),
+      };
+    case "window":
+      // 窓の上の述語は窓の下へ押し下げない (窓関数の値は区分の全行に依存する)。
+      return {
+        ...plan,
+        input: passPredicatePushdown(plan.input),
+        calls: plan.calls.map((c) => mapWindowCallExprs(c, pushSub)),
+      };
+  }
+}
+
+// ---- Pass 3: 列プルーニング ----
+
+function fullColSet(width: number): Set<number> {
+  const s = new Set<number>();
+  for (let i = 0; i < width; i++) s.add(i);
+  return s;
+}
+
+function identityMap(width: number): Map<number, number> {
+  const m = new Map<number, number>();
+  for (let i = 0; i < width; i++) m.set(i, i);
+  return m;
+}
+
+function prunePlan(
+  plan: LogicalPlan,
+  needed: Set<number>,
+): { plan: LogicalPlan; indexMap: Map<number, number> } {
+  const pruneSub = (e: BoundExpr) => mapExprSubqueries(e, passColumnPruning);
+
+  switch (plan.kind) {
+    case "scan": {
+      const keepSet = new Set<number>(needed);
+      for (const p of plan.predicates) collectColRefs(p, keepSet);
+      const keptIndices = [...keepSet].filter((i) => i >= 0 && i < plan.columns.length).sort((a, b) => a - b);
+      const indexMap = new Map<number, number>();
+      const newCols: ScanColumnSpec[] = [];
+      const newSchema: OutputColumn[] = [];
+      for (let newIdx = 0; newIdx < keptIndices.length; newIdx++) {
+        const oldIdx = keptIndices[newIdx]!;
+        indexMap.set(oldIdx, newIdx);
+        newCols.push(plan.columns[oldIdx]!);
+        newSchema.push(plan.schema[oldIdx]!);
+      }
+      const newPreds = plan.predicates.map((p) =>
+        remapExprCols(pruneSub(p), (i) => indexMap.get(i) ?? i),
+      );
+      return {
+        plan: { ...plan, columns: newCols, predicates: newPreds, schema: newSchema },
+        indexMap,
+      };
+    }
+
+    case "filter": {
+      const pred = pruneSub(plan.predicate);
+      const childNeeded = exprHasCorrelatedSubquery(pred)
+        ? fullColSet(plan.input.schema.length)
+        : new Set<number>(needed);
+      collectColRefs(pred, childNeeded);
+      const childRes = prunePlan(plan.input, childNeeded);
+      const remappedPred = remapExprCols(pred, (i) => childRes.indexMap.get(i) ?? i);
+      return {
+        plan: {
+          ...plan,
+          input: childRes.plan,
+          predicate: remappedPred,
+          schema: childRes.plan.schema,
+        },
+        indexMap: childRes.indexMap,
+      };
+    }
+
+    case "project": {
+      const exprs = plan.exprs.map(pruneSub);
+      const keptIndices = [...needed]
+        .filter((i) => i >= 0 && i < exprs.length)
+        .sort((a, b) => a - b);
+      const keptExprs = keptIndices.map((i) => exprs[i]!);
+      const hasCorr = keptExprs.some(exprHasCorrelatedSubquery);
+      const childNeeded = hasCorr ? fullColSet(plan.input.schema.length) : new Set<number>();
+      for (const e of keptExprs) collectColRefs(e, childNeeded);
+      const childRes = prunePlan(plan.input, childNeeded);
+      const remappedExprs = keptExprs.map((e) =>
+        remapExprCols(e, (i) => childRes.indexMap.get(i) ?? i),
+      );
+      const newSchema = keptIndices.map((i) => plan.schema[i]!);
+      const outMap = new Map<number, number>();
+      for (let pos = 0; pos < keptIndices.length; pos++) {
+        outMap.set(keptIndices[pos]!, pos);
+      }
+      return {
+        plan: {
+          ...plan,
+          input: childRes.plan,
+          exprs: remappedExprs,
+          schema: newSchema,
+        },
+        indexMap: outMap,
+      };
+    }
+
+    case "join": {
+      const cond = plan.condition ? pruneSub(plan.condition) : undefined;
+      const leftWidth = plan.left.schema.length;
+      const rightWidth = plan.right.schema.length;
+      const allNeeded =
+        cond && exprHasCorrelatedSubquery(cond)
+          ? fullColSet(leftWidth + rightWidth)
+          : new Set<number>(needed);
+      if (cond) collectColRefs(cond, allNeeded);
+
+      const leftNeeded = new Set<number>();
+      const rightNeeded = new Set<number>();
+      for (const i of allNeeded) {
+        if (i < leftWidth) leftNeeded.add(i);
+        else rightNeeded.add(i - leftWidth);
+      }
+
+      const leftRes = prunePlan(plan.left, leftNeeded);
+      const rightRes = prunePlan(plan.right, rightNeeded);
+      const newLeftWidth = leftRes.plan.schema.length;
+      const combinedMap = new Map<number, number>();
+      for (const [oldI, newI] of leftRes.indexMap) combinedMap.set(oldI, newI);
+      for (const [oldR, newR] of rightRes.indexMap) {
+        combinedMap.set(leftWidth + oldR, newLeftWidth + newR);
+      }
+      const remappedCond = cond
+        ? remapExprCols(cond, (i) => combinedMap.get(i) ?? i)
+        : undefined;
+      return {
+        plan: {
+          ...plan,
+          left: leftRes.plan,
+          right: rightRes.plan,
+          condition: remappedCond,
+          schema: [...leftRes.plan.schema, ...rightRes.plan.schema],
+        },
+        indexMap: combinedMap,
+      };
+    }
+
+    case "aggregate": {
+      const groupBy = plan.groupBy.map(pruneSub);
+      const aggregates = plan.aggregates.map((a) => ({
+        ...a,
+        args: a.args.map(pruneSub),
+        filter: a.filter ? pruneSub(a.filter) : undefined,
+      }));
+      const bareExprs = plan.bareExprs.map(pruneSub);
+      const hasCorr =
+        groupBy.some(exprHasCorrelatedSubquery) ||
+        aggregates.some(
+          (a) =>
+            a.args.some(exprHasCorrelatedSubquery) ||
+            (a.filter !== undefined && exprHasCorrelatedSubquery(a.filter)),
+        ) ||
+        bareExprs.some(exprHasCorrelatedSubquery);
+      const childNeeded = hasCorr ? fullColSet(plan.input.schema.length) : new Set<number>();
+      for (const g of groupBy) collectColRefs(g, childNeeded);
+      for (const a of aggregates) {
+        for (const arg of a.args) collectColRefs(arg, childNeeded);
+        if (a.filter) collectColRefs(a.filter, childNeeded);
+      }
+      for (const b of bareExprs) collectColRefs(b, childNeeded);
+
+      const childRes = prunePlan(plan.input, childNeeded);
+      const remap = (e: BoundExpr) => remapExprCols(e, (i) => childRes.indexMap.get(i) ?? i);
+      return {
+        plan: {
+          ...plan,
+          input: childRes.plan,
+          groupBy: groupBy.map(remap),
+          aggregates: aggregates.map((a) => ({
+            ...a,
+            args: a.args.map(remap),
+            filter: a.filter ? remap(a.filter) : undefined,
+          })),
+          bareExprs: bareExprs.map(remap),
+        },
+        indexMap: identityMap(plan.schema.length),
+      };
+    }
+
+    case "sort": {
+      const orderBy = plan.orderBy.map((o) => ({ ...o, expr: pruneSub(o.expr) }));
+      const childNeeded = orderBy.some((o) => exprHasCorrelatedSubquery(o.expr))
+        ? fullColSet(plan.input.schema.length)
+        : new Set<number>(needed);
+      for (const o of orderBy) collectColRefs(o.expr, childNeeded);
+      const childRes = prunePlan(plan.input, childNeeded);
+      const remappedOrder = orderBy.map((o) => ({
+        ...o,
+        expr: remapExprCols(o.expr, (i) => childRes.indexMap.get(i) ?? i),
+      }));
+      return {
+        plan: { ...plan, input: childRes.plan, orderBy: remappedOrder, schema: childRes.plan.schema },
+        indexMap: childRes.indexMap,
+      };
+    }
+
+    case "limit": {
+      const childRes = prunePlan(plan.input, needed);
+      return {
+        plan: {
+          ...plan,
+          input: childRes.plan,
+          limit: pruneSub(plan.limit),
+          offset: plan.offset ? pruneSub(plan.offset) : undefined,
+          schema: childRes.plan.schema,
+        },
+        indexMap: childRes.indexMap,
+      };
+    }
+
+    case "distinct": {
+      const childRes = prunePlan(plan.input, fullColSet(plan.input.schema.length));
+      return {
+        plan: { ...plan, input: childRes.plan, schema: childRes.plan.schema },
+        indexMap: childRes.indexMap,
+      };
+    }
+
+    case "compound": {
+      const leftRes = prunePlan(plan.left, fullColSet(plan.left.schema.length));
+      const rightRes = prunePlan(plan.right, fullColSet(plan.right.schema.length));
+      return {
+        plan: { ...plan, left: leftRes.plan, right: rightRes.plan },
+        indexMap: identityMap(plan.schema.length),
+      };
+    }
+
+    case "subquery_scan": {
+      const childRes = prunePlan(plan.input, needed);
+      return {
+        plan: {
+          ...plan,
+          input: childRes.plan,
+          schema: childRes.plan.schema.map((c) => ({ ...c, tableName: plan.alias || c.tableName })),
+        },
+        indexMap: childRes.indexMap,
+      };
+    }
+
+    case "values":
+      return {
+        plan: { ...plan, rows: plan.rows.map((r) => r.map(pruneSub)) },
+        indexMap: identityMap(plan.schema.length),
+      };
+
+    case "empty":
+      return { plan, indexMap: identityMap(plan.schema.length) };
+
+    case "semi_join": {
+      const leftWidth = plan.left.schema.length;
+      const leftNeeded = new Set<number>([...needed].filter((i) => i >= 0 && i < leftWidth));
+      const rightNeeded = new Set<number>();
+      for (const k of plan.leftKeys) collectColRefs(k, leftNeeded);
+      for (const k of plan.rightKeys) collectColRefs(k, rightNeeded);
+      if (plan.residual) {
+        const refs = new Set<number>();
+        collectColRefs(plan.residual, refs);
+        for (const i of refs) {
+          if (i < leftWidth) leftNeeded.add(i);
+          else rightNeeded.add(i - leftWidth);
+        }
+      }
+      const leftRes = prunePlan(plan.left, leftNeeded);
+      const rightRes = prunePlan(plan.right, rightNeeded);
+      const newLeftWidth = leftRes.plan.schema.length;
+      const remapL = (e: BoundExpr) => remapExprCols(e, (i) => leftRes.indexMap.get(i) ?? i);
+      const remapR = (e: BoundExpr) => remapExprCols(e, (i) => rightRes.indexMap.get(i) ?? i);
+      const residual = plan.residual
+        ? remapExprCols(plan.residual, (i) =>
+            i < leftWidth
+              ? (leftRes.indexMap.get(i) ?? i)
+              : newLeftWidth + (rightRes.indexMap.get(i - leftWidth) ?? i - leftWidth),
+          )
+        : undefined;
+      return {
+        plan: {
+          ...plan,
+          left: leftRes.plan,
+          right: rightRes.plan,
+          leftKeys: plan.leftKeys.map(remapL),
+          rightKeys: plan.rightKeys.map(remapR),
+          residual,
+          schema: leftRes.plan.schema,
+        },
+        indexMap: leftRes.indexMap,
+      };
+    }
+
+    case "window": {
+      // 窓の結果列はすべて残し、入力列は上が使う列と窓の式が使う列だけ残す。
+      const calls = plan.calls.map((c) => mapWindowCallExprs(c, pruneSub));
+      const inputWidth = plan.input.schema.length;
+      const exprs = calls.flatMap(windowCallExprs);
+      const childNeeded = exprs.some(exprHasCorrelatedSubquery)
+        ? fullColSet(inputWidth)
+        : new Set<number>([...needed].filter((i) => i >= 0 && i < inputWidth));
+      for (const e of exprs) collectColRefs(e, childNeeded);
+      const childRes = prunePlan(plan.input, childNeeded);
+      const newInputWidth = childRes.plan.schema.length;
+      const remap = (e: BoundExpr) => remapExprCols(e, (i) => childRes.indexMap.get(i) ?? i);
+      const indexMap = new Map<number, number>(childRes.indexMap);
+      for (let k = 0; k < calls.length; k++) indexMap.set(inputWidth + k, newInputWidth + k);
+      return {
+        plan: {
+          ...plan,
+          input: childRes.plan,
+          calls: calls.map((c) => mapWindowCallExprs(c, remap)),
+          schema: [...childRes.plan.schema, ...plan.schema.slice(inputWidth)],
+        },
+        indexMap,
+      };
+    }
+  }
+}
+
+export function passColumnPruning(plan: LogicalPlan): LogicalPlan {
+  return prunePlan(plan, fullColSet(plan.schema.length)).plan;
+}
+/** 論理計画に全最適化パスを適用して論理計画を返す (EXPLAIN / テスト用)。 */
+export function optimizeLogicalPlan(
+  plan: LogicalPlan,
+  opts: OptimizeOptions = {},
+): LogicalPlan {
+  if (opts.disableOptimizations) return plan;
+  const evalCtx: EvalContext = { params: opts.params ?? [], nowMs: opts.nowMs };
+  const foldParams = opts.params !== undefined;
+  let cur = passConstantFold(plan, evalCtx, foldParams);
+  cur = passPredicatePushdown(cur);
+  // 押し下げの後 (内側の局所条件が走査へ下りた形) で非相関化し、その後で列を刈る。
+  cur = passDecorrelate(cur);
+  cur = passColumnPruning(cur);
+  return cur;
+}

@@ -1,0 +1,339 @@
+// D∞ v2 Phase 1 共有境界契約 (Lane 1-A Storage/Txn/Meta ⇔ Lane 1-B SQL/Optimizer/Executor)。
+//
+// 設計原則:
+// - Lane 1-A (RegionDO / TxDO / MetaDO) は SQL AST・式・プランの具象型を一切知らない。
+// - Lane 1-B (Binder / Optimizer / Expr / Batch Executor) は DO RPC・2PC・WAL の内部を一切知らない。
+// - 両レーンはこのファイルの型だけで疎結合に繋ぐ。
+
+import type { Batch, ColumnType } from "../batch";
+import type { SortDirection } from "../codec/key";
+import type { HlcBytes } from "../hlc";
+import type { Affinity, Collation, SqlValue } from "../value";
+
+// ---- 1. キー区間と KV 書込プリミティブ ----
+
+/** 全ユーザキー空間 ('d' | 'g' | 'u') を覆う固定下限・排他上限 [0x00, 0xff)。 */
+export const KEYSPACE_START = new Uint8Array([0x00]);
+export const KEYSPACE_END = new Uint8Array([0xff]);
+/** R2 キーの区切り (`/`) と衝突しない Region ID の書式。 */
+export const REGION_ID_RE = /^[A-Za-z0-9_-]+$/;
+
+/** 半開区間 [startKey, endKey) (常に compareBytes(startKey, endKey) < 0)。点 k は [k, nextKeyAfter(k))。 */
+export interface KeySpan {
+  readonly startKey: Uint8Array;
+  readonly endKey: Uint8Array;
+}
+
+export type WriteOp =
+  | { readonly kind: "put"; readonly key: Uint8Array; readonly value: Uint8Array }
+  | { readonly kind: "delete"; readonly key: Uint8Array };
+
+export interface KvEntry {
+  readonly key: Uint8Array;
+  readonly value: Uint8Array;
+}
+
+// ---- 2. 不変整数 ID カタログスナップショット (MetaDO 発行 → Binder/Planner 参照) ----
+
+export type RowidMode = "ipk" | "hidden_rowid" | "without_rowid";
+export type IndexKind = "local" | "global" | "unique";
+export type IndexOrigin = "user" | "pk" | "unique_constraint";
+export type SchemaState = "absent" | "delete_only" | "write_only" | "reorg" | "public";
+
+export interface ColumnSchema {
+  readonly columnId: number;       // 不変 uint32 (>= 1)
+  readonly name: string;           // 表示名 (照合は asciiFold(name))
+  readonly slotIndex: number;      // encodeRow / decodeRow 内の不変物理位置
+  readonly declaredType: string;
+  readonly affinity: Affinity;
+  readonly collation: Collation;
+  readonly notNull: boolean;
+  readonly defaultValue: SqlValue; // 列の affinity 適用済み正規化値 (ADD COLUMN 時の旧行補完にもそのまま使う)
+}
+
+export interface PhysicalSlotSchema {
+  readonly slotIndex: number;
+  readonly columnId: number;       // hidden_rowid スロットの場合は 0
+  readonly dropped: boolean;
+  readonly defaultValue: SqlValue; // 列の affinity 適用済み正規化値
+}
+
+export interface IndexColumnSpec {
+  readonly columnId: number;       // hidden_rowid の場合は 0
+  readonly slotIndex: number;
+  readonly dir: SortDirection;
+  readonly collation: Collation;
+}
+
+export interface IndexSchema {
+  readonly indexId: number;        // 不変 uint32 (>= 1)
+  readonly name: string;
+  readonly tableId: number;
+  readonly kind: IndexKind;
+  /** 索引の出自。未指定は "user"。制約由来 ("pk" | "unique_constraint") は DROP INDEX 不可かつユーザ索引名前空間と分離する。 */
+  readonly origin?: IndexOrigin;
+  readonly state: SchemaState;     // Phase 1 は "public"、Phase 2 F1 Online DDL で遷移
+  readonly keyColumns: readonly IndexColumnSpec[];
+}
+
+export interface TableSchema {
+  readonly tableId: number;        // 不変 uint32 (>= 1)
+  readonly name: string;
+  readonly rowidMode: RowidMode;
+  /** d/ キーを構成する主キー列 (hidden_rowid 時は slotIndex=0, BINARY, ASC)。 */
+  readonly pkColumns: readonly IndexColumnSpec[];
+  readonly columns: readonly ColumnSchema[];
+  readonly physicalSlots: readonly PhysicalSlotSchema[];
+  readonly indexes: readonly IndexSchema[];
+  /**
+   * WITHOUT ROWID 表の主キーが一意性検査の作成順で何番目に入るか (`indexes` の先頭から数えて、主キーより先に
+   * 作られた索引の数)。SQLite は WITHOUT ROWID の主キーも索引の 1 つとして作り、一意性を作成の逆順で検査する
+   * ため、UPSERT の対象選択とエラー表示がこの位置に依る。未指定なら 0 (主キーが最初に作られた、つまり最後に検査)。
+   * 表の作成時の索引 (`uniqueIndexes`) は消せず後から作る索引は後ろに付くので、この数は表の生涯を通じて変わらない。
+   */
+  readonly pkConstraintOrder?: number;
+}
+
+export interface CatalogSnapshot {
+  readonly schemaEpoch: number;
+  readonly tablesById: ReadonlyMap<number, TableSchema>;
+  /** key は asciiFold(tableName) */
+  readonly tablesByFoldedName: ReadonlyMap<string, TableSchema>;
+}
+
+// ---- 2b. MetaDO への型付き DDL ミューテーション ----
+
+export interface NewColumnSpec {
+  readonly name: string;
+  readonly declaredType: string;
+  readonly affinity: Affinity;
+  readonly collation: Collation;
+  readonly notNull: boolean;
+  readonly defaultValue: SqlValue;
+}
+
+export interface NewIndexColumnRef {
+  readonly columnName: string;
+  readonly dir: SortDirection;
+  readonly collation: Collation;
+}
+
+export interface NewInlineIndexSpec {
+  readonly name: string;
+  readonly kind: IndexKind;
+  readonly origin?: IndexOrigin;
+  readonly columns: readonly NewIndexColumnRef[];
+}
+
+export type CatalogDdlMutation =
+  | {
+      readonly kind: "create_table";
+      readonly name: string;
+      readonly ifNotExists: boolean;
+      readonly rowidMode: RowidMode;
+      readonly columns: readonly NewColumnSpec[];
+      /** rowidMode !== "hidden_rowid" のときの主キー列指定 (列名は columns の中から指定)。 */
+      readonly pkColumns: readonly NewIndexColumnRef[];
+      readonly uniqueIndexes: readonly NewInlineIndexSpec[];
+      /** WITHOUT ROWID 表のときだけ: `uniqueIndexes` のうち主キーより先に作られる数 (`TableSchema.pkConstraintOrder`)。 */
+      readonly pkConstraintOrder?: number;
+    }
+  | {
+      readonly kind: "drop_table";
+      readonly name: string;
+      readonly ifExists: boolean;
+    }
+  | {
+      readonly kind: "rename_table";
+      readonly oldName: string;
+      readonly newName: string;
+    }
+  | {
+      readonly kind: "add_column";
+      readonly tableName: string;
+      readonly column: NewColumnSpec;
+    }
+  | {
+      readonly kind: "create_index";
+      readonly name: string;
+      readonly tableName: string;
+      readonly ifNotExists: boolean;
+      readonly kind_: IndexKind;
+      readonly columns: readonly NewIndexColumnRef[];
+    }
+  | {
+      readonly kind: "drop_index";
+      readonly name: string;
+      readonly ifExists: boolean;
+    };
+
+// ---- 3. RegionDO 同期 MVCC 読取面 & Coprocessor 拡張点 ----
+
+export interface SyncKvCursor {
+  next(): KvEntry | null;
+  close(): void;
+}
+
+export interface SyncMvccReadable {
+  get(key: Uint8Array, readTs: HlcBytes): Uint8Array | null;
+  openCursor(span: KeySpan, readTs: HlcBytes, reverse?: boolean): SyncKvCursor;
+}
+
+/** Lane 1-B が具体的な判別共用体として定義し、Lane 1-A は不透明ペイロードとして運ぶ。 */
+export interface CoprocessorPlanBase {
+  readonly kind: string;
+  readonly outputTypes: readonly ColumnType[];
+  /** true のとき複数 Region を逆順 (endKey 降順) に巡回し、Region 内も降順走査する。 */
+  readonly reverse?: boolean;
+}
+
+export interface CoprocessorExecResult {
+  readonly batch: Batch;                  // 必ず compact() 済み
+  readonly nextResumeKey: Uint8Array | null;
+}
+
+/**
+ * RegionDO 上の同期 Coprocessor 実行関数。
+ * `readSpans` は呼び出し側で対象 Region の所有区間へ事前クリップ済み・startKey 昇順・互いに素であること。
+ * `maxBatchRows` は 1 ページあたりの最大出力行数 (未指定時は DEFAULT_BATCH_SIZE)。
+ * `maxBatchBytes` と `maxBlockingBytes` は `CoprocessorReq` と同じ。1 回の RPC に載せる大きさは RegionDO が決めて渡すので、
+ * RPC を通さずに呼ぶ側 (R2 から読む MPP) では、省けば上限なしになる。
+ */
+export type CoprocessorRunner<TPlan extends CoprocessorPlanBase = CoprocessorPlanBase> = (
+  store: SyncMvccReadable,
+  readSpans: readonly KeySpan[],
+  readTs: HlcBytes,
+  plan: TPlan,
+  resumeKey: Uint8Array | null,
+  maxBatchRows?: number,
+  maxBatchBytes?: number,
+  maxBlockingBytes?: number,
+) => CoprocessorExecResult;
+
+// ---- 4. ルーティング & RegionClient / TxnClient ----
+
+export interface RegionDescriptor {
+  readonly regionId: string;
+  readonly routeEpoch: number;
+  readonly span: KeySpan;
+}
+
+export interface KvScanReq {
+  readonly schemaEpoch: number;
+  readonly readTs: HlcBytes;
+  readonly span: KeySpan;                 // 呼び出し側で region.span との交差に切り詰める
+  readonly reverse?: boolean;
+  readonly limit?: number;
+  /** 応答に載せるキーと値の大きさの上限 (省けば 1 MiB)。1 行だけで超える行も、先頭なら返す。 */
+  readonly maxBytes?: number;
+}
+
+export interface CoprocessorReq<TPlan extends CoprocessorPlanBase = CoprocessorPlanBase> {
+  readonly schemaEpoch: number;
+  readonly readTs: HlcBytes;
+  readonly readSpans: readonly KeySpan[]; // Write-Intent 衝突検査対象 (全て region.span 内、昇順・互いに素)
+  readonly plan: TPlan;
+  readonly resumeKey?: Uint8Array | null;
+  /** 1 ページあたりの最大出力行数 (未指定時は DEFAULT_BATCH_SIZE)。 */
+  readonly maxBatchRows?: number;
+  /** 1 ページに載せる行の大きさの上限 (省けば 1 MiB)。1 行だけで超える行も、先頭なら返す。 */
+  readonly maxBatchBytes?: number;
+  /**
+   * ページに分けられない出力 (partialAgg と topN) の大きさの上限 (省けば 16 MiB)。超えれば ResourceLimitError。
+   * 1 つの Region の出力に掛かる、規則 4 の例外としての資源の上限で、行が少ない Region に集まっているほど先に届く。
+   */
+  readonly maxBlockingBytes?: number;
+}
+
+/**
+ * 1 取引 (暗黙 autocommit / 明示 BEGIN..COMMIT 共通) のクライアントハンドル。
+ * Lane 1-A が分散実装 (1PC/TxDO 2PC + Read-Intent + Write-Intent 解決 + 再ルーティング) を提供し、
+ * Lane 1-B は自身の単体テストで軽量インメモリ実装を差し替えられる。
+ */
+export interface TxnHandle {
+  readonly readTs: HlcBytes;
+  /** この取引の文を束縛する版。取引の中で DDL を実行した後は、それを反映した、この取引だけに見える版になる。 */
+  readonly catalog: CatalogSnapshot;
+  readonly readOnly: boolean;
+
+  /**
+   * 指定区間の可視 KV 行を走査する。
+   * 自身の stageWrites バッファ (Read-Your-Own-Writes) を重ねた結果を返し、
+   * recordReadSpan=true (既定) なら Read-Intent 検証区間に登録する。
+   */
+  scanKv(
+    span: KeySpan,
+    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean },
+  ): AsyncIterable<KvEntry>;
+
+  /**
+   * 指定区間群をカバーする各 Region 上で CoprocessorPlan を実行し Batch ストリームを返す。
+   * 未確定書込バッファを持つ場合は呼び出し側 (Executor) が scanKv 経路を選ぶか、
+   * バッファ非重複を確認して呼ぶ。
+   */
+  execCoprocessor<TPlan extends CoprocessorPlanBase>(
+    spans: readonly KeySpan[],
+    buildPlanForRegion: (regionSpan: KeySpan) => TPlan,
+    opts?: { recordReadSpan?: boolean },
+  ): AsyncIterable<Batch>;
+
+  /** 自身の未確定書込バッファを反映した点読取 (Read-Your-Own-Writes + 必要に応じ ReadSpan 登録)。 */
+  getPoint(key: Uint8Array, opts?: { recordReadSpan?: boolean }): Promise<Uint8Array | null>;
+
+  /**
+   * 複数キーの点読取を Region ごとに束ねて一括取得する (RYOW 反映・ReadSpan 登録・入力順保持)。
+   * 返り値の i 番目は `keys[i]` の値 (なければ null)。重複キーはそれぞれの位置に同じ値を返す。
+   */
+  batchGet(keys: readonly Uint8Array[], opts?: { recordReadSpan?: boolean }): Promise<(Uint8Array | null)[]>;
+
+  /** 自身の未確定書込バッファに未適用の変更があるか。 */
+  hasStagedWrites(): boolean;
+
+  /**
+   * 自身の未確定書込バッファ内に、指定 `spans` のいずれかと交差するキーへの変更があるか判定する。
+   * Coprocessor 押し下げ可否の細粒度判定に使用する (無関係な表への書込で他表の押し下げを阻害しない)。
+   */
+  hasStagedWritesIn(spans: readonly KeySpan[]): boolean;
+
+  /** 書込バッファへ put/delete を積む (COMMIT 時に 1PC または TxDO 2PC で原子適用)。 */
+  stageWrites(ops: readonly WriteOp[]): void;
+
+  /**
+   * SAVEPOINT (文単位ロールバック / 明示 SAVEPOINT 用に現在の書込ログ位置を返す)。
+   * `rollbackToSavepoint(marker)` は未確定の `WriteOp` と、取引の中の DDL (`catalog`) を巻き戻す。
+   * 記録済みの `ReadSpan` は Serializable 保証 (Savepoint Write-Skew 防止) のため一切切り詰めず単調保持する。
+   */
+  createSavepoint(): number;
+  rollbackToSavepoint(marker: number): void;
+
+  /**
+   * 取引の中で DDL を実行し、反映した後の `catalog` を返す (Q9)。公開するのは commit() で、それまで他の取引には見えない。
+   * 以後の文は新しい `catalog` に束縛すること。失敗すれば何も変えず、取引は開いたまま続けられる。
+   * 最初の DDL から取引の終わりまで、他の DDL は断られる (ConflictError)。
+   */
+  stageDdl(ddlOp: CatalogDdlMutation): Promise<CatalogSnapshot>;
+
+  /** hidden_rowid / INTEGER PRIMARY KEY 自動採番用の単調一意 int64 を割り当てる。 */
+  allocateRowid(tableId: number): Promise<bigint>;
+
+  /**
+   * 未確定書込を 1PC または TxDO 2PC で原子コミットする。
+   * 失敗 (ConflictError / StaleSchemaError 等) で reject した場合、ハンドルは内部の未確定書込と
+   * ロックを破棄して終了状態 (アボート済み) へ遷移する。
+   */
+  commit(): Promise<{ commitTs: HlcBytes }>;
+  /** 取引を破棄して終了する。すでに終了済みのハンドルに対しても冪等に成功する。 */
+  rollback(): Promise<void>;
+}
+
+export type TxnBehavior = "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE";
+
+export interface TxnClient {
+  getCatalog(opts?: { fresh?: boolean }): Promise<CatalogSnapshot>;
+  executeDdl(ddlOp: CatalogDdlMutation): Promise<CatalogSnapshot>;
+  begin(opts?: {
+    readOnly?: boolean;
+    minReadTs?: HlcBytes;
+    behavior?: TxnBehavior;
+  }): Promise<TxnHandle>;
+}

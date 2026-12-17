@@ -1,0 +1,1275 @@
+// SELECT / FROM / JOIN / CTE / Compound / 集約リライト / 統一 ORDER BY バインダ。
+//
+// 設計原則 (規則 1):
+// - 集約クエリも非集約クエリも単一の `bindExpr` で式をバインドし、集約クエリのみ後段パス
+//   `rewriteForAggregateOutput` (`mapExprTopDown`) で `LogicalAggregate` 出力スロットへ写像する。
+// - `SELECT DISTINCT` と通常 `SELECT` (および集約/非集約) で `ORDER BY` 解決を単一関数
+//   `applyProjectionDistinctOrderLimit` に統一し、`SELECT DISTINCT a AS col1 FROM t ORDER BY a` や
+//   `ORDER BY t.a`・非選択列 ORDER BY を SQLite 互換で一貫処理する。
+
+import { SqlError, UnsupportedError } from "../errors";
+import { asciiFold, sqlInt, type Collation } from "../value";
+import {
+  BindState,
+  astContainsAggregate,
+  bindExpr,
+  defaultColumnNameForAst,
+  resultColumnName,
+  extractKeywords,
+  parseCollationName,
+  parseDirection,
+  unwrapSchemaObject,
+  type AggCollector,
+  type BindScope,
+  type QueryBinderHooks,
+  type RowidSource,
+  type ScopeColumn,
+  type SelectAliasEntry,
+} from "./binder-scope";
+import {
+  colRefPreserving,
+  exprCollation,
+  exprEquals,
+  mapExpr,
+  mapExprTopDown,
+  someExpr,
+  type BoundExpr,
+} from "./expr-ir";
+import type { Node } from "./parser";
+import {
+  colRefOfOutput,
+  derivedTableColumns,
+  mapPlanExprsAtDepth,
+  mapWindowCallExprs,
+  outputColumnOf,
+  type CompoundOp,
+  type JoinType,
+  type LogicalPlan,
+  type OrderByItem,
+  type OutputColumn,
+  type ScanColumnSpec,
+  type WindowCall,
+} from "./plan";
+import {
+  astContainsWindow,
+  collectNamedWindows,
+  isWindowRefIndex,
+  windowRefOrdinal,
+  type WindowCollector,
+} from "./binder-window";
+
+// ---- 1. FROM / JOIN バインディング ----
+
+export function bindTableRefToScan(tableName: string, alias: string, state: BindState): LogicalPlan {
+  const folded = asciiFold(tableName);
+  const ctePlan = state.ctes.get(folded);
+  if (ctePlan) {
+    return {
+      kind: "subquery_scan",
+      input: ctePlan,
+      alias,
+      schema: derivedTableColumns(ctePlan, alias),
+    };
+  }
+  const table = state.catalog.tablesByFoldedName.get(folded);
+  if (!table) {
+    throw new SqlError(`no such table: ${tableName}`);
+  }
+  const columns: ScanColumnSpec[] = table.columns.map((c) => ({
+    slotIndex: c.slotIndex,
+    columnId: c.columnId,
+    name: c.name,
+    affinity: c.affinity,
+    collation: c.collation,
+    isRowid: table.rowidMode === "ipk" && table.pkColumns[0]?.columnId === c.columnId,
+  }));
+  // hidden_rowid 表はスロット 0 を末尾に不変確保しておき、JOIN 後の列オフセットずれを防ぐ。
+  if (table.rowidMode === "hidden_rowid") {
+    columns.push({
+      slotIndex: 0,
+      columnId: 0,
+      name: "__hidden_rowid",
+      affinity: "INTEGER",
+      collation: "BINARY",
+      isRowid: true,
+    });
+  }
+  const schema: OutputColumn[] = columns.map((c) => ({
+    name: c.name,
+    tableName: alias,
+    affinity: c.affinity,
+    collation: c.collation,
+    hasCollation: true,
+  }));
+  return {
+    kind: "scan",
+    tableId: table.tableId,
+    tableName: table.name,
+    alias,
+    table,
+    columns,
+    predicates: [],
+    schema,
+  };
+}
+
+interface BoundFromResult {
+  plan: LogicalPlan;
+  scope: BindScope;
+}
+
+function bindFromItem(
+  node: Node,
+  state: BindState,
+  outerScopes: readonly BindScope[],
+): BoundFromResult {
+  if (node.type === "indexed_table" || node.type === "not_indexed_table") {
+    return bindFromItem(node.table, state, outerScopes);
+  }
+
+  if (node.type === "join_expr") {
+    const leftRes = bindFromItem(node.left, state, outerScopes);
+    const rightRes = bindFromItem(node.right, state, outerScopes);
+
+    let joinType: JoinType = "INNER";
+    let isNatural = false;
+    if (node.operator === ",") {
+      joinType = "CROSS";
+    } else {
+      const kws = extractKeywords(node.operator);
+      if (kws.includes("RIGHT") || kws.includes("FULL")) {
+        throw new UnsupportedError(`${kws.join(" ")} is not supported`);
+      }
+      if (kws.includes("NATURAL")) isNatural = true;
+      if (kws.includes("LEFT")) joinType = "LEFT";
+      else if (kws.includes("CROSS")) joinType = "CROSS";
+      else joinType = "INNER";
+    }
+
+    const leftWidth = leftRes.plan.schema.length;
+    const rightShiftedCols: ScopeColumn[] = rightRes.scope.columns.map((c) => ({
+      ...c,
+      index: c.index + leftWidth,
+    }));
+    const rightShiftedRowids: RowidSource[] = rightRes.scope.rowidSources.map((rs) => ({
+      ...rs,
+      materialize: () => rs.materialize() + leftWidth,
+    }));
+
+    const combinedScope: BindScope = {
+      columns: [...leftRes.scope.columns, ...rightShiftedCols],
+      rowidSources: [...leftRes.scope.rowidSources, ...rightShiftedRowids],
+      outerScopes,
+    };
+
+    let condition: BoundExpr | undefined;
+    const hiddenRightIndexes = new Set<number>();
+
+    if (isNatural) {
+      if (node.specification) {
+        throw new SqlError("a NATURAL join may not have an ON or USING clause");
+      }
+      const leftByCol = new Map<string, ScopeColumn>();
+      for (const c of leftRes.scope.columns) {
+        if (!leftByCol.has(c.colName)) leftByCol.set(c.colName, c);
+      }
+      const eqs: BoundExpr[] = [];
+      for (const rc of rightShiftedCols) {
+        const lc = leftByCol.get(rc.colName);
+        if (lc) {
+          hiddenRightIndexes.add(rc.index);
+          eqs.push({
+            kind: "binary",
+            op: "=",
+            left: {
+              kind: "col",
+              index: lc.index,
+              affinity: lc.affinity,
+              collation: lc.collation,
+              name: lc.origColName,
+            },
+            right: {
+              kind: "col",
+              index: rc.index,
+              affinity: rc.affinity,
+              collation: rc.collation,
+              name: rc.origColName,
+            },
+          });
+        }
+      }
+      if (eqs.length > 0) {
+        condition = eqs.reduce((acc, cur) => ({ kind: "binary", op: "AND", left: acc, right: cur }));
+      }
+    } else if (node.specification) {
+      if (node.specification.type === "join_on_specification") {
+        condition = bindExpr(node.specification.expr, combinedScope, state, { allowAgg: false });
+      } else if (node.specification.type === "join_using_specification") {
+        const usingNames = (node.specification.expr.expr.items as Node[]).map(
+          (id) => id.name as string,
+        );
+        const eqs: BoundExpr[] = [];
+        for (const uName of usingNames) {
+          const folded = asciiFold(uName);
+          const lc = leftRes.scope.columns.find((c) => c.colName === folded);
+          const rc = rightShiftedCols.find((c) => c.colName === folded);
+          if (!lc || !rc) {
+            throw new SqlError(
+              `cannot join using column ${uName} - column not present in both tables`,
+            );
+          }
+          hiddenRightIndexes.add(rc.index);
+          eqs.push({
+            kind: "binary",
+            op: "=",
+            left: {
+              kind: "col",
+              index: lc.index,
+              affinity: lc.affinity,
+              collation: lc.collation,
+              name: lc.origColName,
+            },
+            right: {
+              kind: "col",
+              index: rc.index,
+              affinity: rc.affinity,
+              collation: rc.collation,
+              name: rc.origColName,
+            },
+          });
+        }
+        if (eqs.length > 0) {
+          condition = eqs.reduce((acc, cur) => ({ kind: "binary", op: "AND", left: acc, right: cur }));
+        }
+      }
+    }
+
+    if (joinType === "CROSS" && condition !== undefined) {
+      joinType = "INNER";
+    }
+    if (joinType === "LEFT" && condition === undefined) {
+      condition = { kind: "literal", value: sqlInt(1n) };
+    }
+
+    const finalCols = combinedScope.columns.map((c) =>
+      hiddenRightIndexes.has(c.index) ? { ...c, hiddenFromStar: true } : c,
+    );
+
+    const joinPlan: LogicalPlan = {
+      kind: "join",
+      joinType,
+      left: leftRes.plan,
+      right: rightRes.plan,
+      condition,
+      schema: [...leftRes.plan.schema, ...rightRes.plan.schema],
+    };
+
+    return {
+      plan: joinPlan,
+      scope: {
+        columns: finalCols,
+        rowidSources: combinedScope.rowidSources,
+        outerScopes,
+      },
+    };
+  }
+
+  let aliasName: string | undefined;
+  let source = node;
+  if (source.type === "alias") {
+    aliasName = source.alias.name as string;
+    source = source.expr;
+  }
+
+  if (source.type === "paren_expr") {
+    const inner = source.expr;
+    if (inner.type === "select_stmt" || inner.type === "compound_select_stmt") {
+      const subPlan = bindQueryNode(inner, state, outerScopes);
+      const effectiveAlias = aliasName ?? "";
+      const wrapped: LogicalPlan = {
+        kind: "subquery_scan",
+        input: subPlan,
+        alias: effectiveAlias,
+        schema: derivedTableColumns(subPlan, effectiveAlias || undefined),
+      };
+      const cols: ScopeColumn[] = wrapped.schema.map((c, idx) => ({
+        tableAlias: asciiFold(effectiveAlias),
+        origTableName: effectiveAlias || undefined,
+        colName: asciiFold(c.name),
+        origColName: c.name,
+        index: idx,
+        affinity: c.affinity,
+        collation: c.collation,
+      }));
+      return {
+        plan: wrapped,
+        scope: { columns: cols, rowidSources: [], outerScopes },
+      };
+    }
+    return bindFromItem(inner, state, outerScopes);
+  }
+
+  if (source.type === "func_call") {
+    throw new UnsupportedError(`table-valued function ${source.name.name}()`);
+  }
+
+  const { name } = unwrapSchemaObject(source);
+  const effectiveAlias = aliasName ?? name;
+  const plan = bindTableRefToScan(name, effectiveAlias, state);
+  const foldedAlias = asciiFold(effectiveAlias);
+  const cols: ScopeColumn[] = [];
+  const rowidSources: RowidSource[] = [];
+
+  if (plan.kind === "scan") {
+    const userColSet = new Set(plan.table.columns.map((c) => asciiFold(c.name)));
+    const hasCollision =
+      userColSet.has("rowid") || userColSet.has("_rowid_") || userColSet.has("oid");
+    for (let idx = 0; idx < plan.columns.length; idx++) {
+      const sc = plan.columns[idx]!;
+      if (sc.isRowid && plan.table.rowidMode === "hidden_rowid") {
+        const rowidIdx = idx;
+        rowidSources.push({
+          tableAlias: foldedAlias,
+          hasCollision,
+          materialize: () => rowidIdx,
+        });
+        continue;
+      }
+      cols.push({
+        tableAlias: foldedAlias,
+        origTableName: effectiveAlias,
+        colName: asciiFold(sc.name),
+        origColName: sc.name,
+        index: idx,
+        affinity: sc.affinity,
+        collation: sc.collation,
+      });
+    }
+    if (plan.table.rowidMode === "ipk") {
+      const pkColId = plan.table.pkColumns[0]!.columnId;
+      const pkIdx = plan.columns.findIndex((c) => c.columnId === pkColId);
+      rowidSources.push({
+        tableAlias: foldedAlias,
+        hasCollision,
+        materialize: () => pkIdx,
+      });
+    }
+  } else {
+    for (let idx = 0; idx < plan.schema.length; idx++) {
+      const c = plan.schema[idx]!;
+      cols.push({
+        tableAlias: foldedAlias,
+        origTableName: effectiveAlias,
+        colName: asciiFold(c.name),
+        origColName: c.name,
+        index: idx,
+        affinity: c.affinity,
+        collation: c.collation,
+      });
+    }
+  }
+
+  return {
+    plan,
+    scope: { columns: cols, rowidSources, outerScopes },
+  };
+}
+
+// ---- 2. CTE / ORDER BY / LIMIT 共通ヘルパ ----
+
+export function bindWithClause(
+  withNode: Node,
+  state: BindState,
+  outerScopes: readonly BindScope[],
+): BindState {
+  if (withNode.recursiveKw) {
+    throw new UnsupportedError("WITH RECURSIVE CTEs");
+  }
+  const childCtes = new Map(state.ctes);
+  const childState = state.withCtes(childCtes);
+
+  for (const cte of withNode.tables.items as Node[]) {
+    const cteName = cte.table.name as string;
+    const folded = asciiFold(cteName);
+    let ctePlan = bindQueryNode(cte.expr.expr, childState, outerScopes);
+    if (cte.columns) {
+      const colNames = (cte.columns.expr.items as Node[]).map((id) => id.name as string);
+      if (colNames.length !== ctePlan.schema.length) {
+        throw new SqlError(
+          `table ${cteName} has ${ctePlan.schema.length} values for ${colNames.length} columns`,
+        );
+      }
+      ctePlan = {
+        ...ctePlan,
+        schema: ctePlan.schema.map((c, idx) => ({ ...c, name: colNames[idx]! })),
+      };
+    }
+    childCtes.set(folded, ctePlan);
+  }
+  return childState;
+}
+
+export function parseSortSpec(spec: Node): {
+  rawExpr: Node;
+  dir: "ASC" | "DESC";
+  nulls?: "FIRST" | "LAST";
+} {
+  const isSortSpec = spec.type === "sort_specification";
+  const rawExpr = isSortSpec ? spec.expr : spec;
+  const dir = isSortSpec ? parseDirection(spec.direction) : "ASC";
+  let nulls: "FIRST" | "LAST" | undefined;
+  if (isSortSpec && spec.nullHandlingKw) {
+    const nkws = extractKeywords(spec.nullHandlingKw);
+    if (nkws[1] === "FIRST") nulls = "FIRST";
+    else if (nkws[1] === "LAST") nulls = "LAST";
+  }
+  return { rawExpr, dir, nulls };
+}
+
+/** 複合クエリ / DML 向けの ORDER BY 解決 (番号指定 + 任意式)。 */
+export function bindSimpleOrderByClause(
+  orderByNode: Node,
+  bindTermExpr: (exprNode: Node) => BoundExpr,
+  outputSchema: readonly OutputColumn[],
+): OrderByItem[] {
+  const items = orderByNode.specifications.items as Node[];
+  return items.map((spec) => {
+    const { rawExpr, dir, nulls } = parseSortSpec(spec);
+    let bound: BoundExpr;
+    if (rawExpr.type === "number_literal") {
+      const cleaned = String(rawExpr.text).replaceAll("_", "");
+      if (!/^\d+$/.test(cleaned)) {
+        throw new SqlError(`ORDER BY term out of range: ${rawExpr.text}`);
+      }
+      const pos = Number.parseInt(cleaned, 10);
+      if (pos < 1 || pos > outputSchema.length) {
+        throw new SqlError(
+          `1st ORDER BY term out of range - should be between 1 and ${outputSchema.length}`,
+        );
+      }
+      bound = colRefOfOutput(pos - 1, outputSchema[pos - 1]!);
+    } else {
+      bound = bindTermExpr(rawExpr);
+    }
+    return {
+      expr: bound,
+      dir,
+      collation: exprCollation(bound),
+      ...(nulls ? { nulls } : {}),
+    };
+  });
+}
+
+export function bindLimitClause(
+  limitNode: Node,
+  scope: BindScope,
+  state: BindState,
+): { limit: BoundExpr; offset?: BoundExpr } {
+  const limit = bindExpr(limitNode.count, scope, state, { allowAgg: false });
+  const offset = limitNode.offset
+    ? bindExpr(limitNode.offset, scope, state, { allowAgg: false })
+    : undefined;
+  return { limit, offset };
+}
+
+// ---- 3. 集約後段リライトパス (`BoundExpr` 汎用ビジタによる単一パス) ----
+
+/**
+ * 単一 `bindExpr` が生成した集約クエリ内の `BoundExpr` を、
+ * `LogicalAggregate` の出力スロット (`[...groupBy, ...aggregates, ...bareExprs]`) 参照へ書き換える。
+ * - 負インデックス `-(aggIdx + 1)` → `groupBy.length + aggIdx`
+ * - `groupByExprs[g]` と構造一致する部分式 → `g` (親和性・照合はその式のものを引き継ぐ)
+ * - 残る現在スコープの裸列参照 → `bareExprs` に登録し `groupBy.length + aggCount + bareIdx`
+ * - 相関副問い合わせの中の、集約の段の列への外側参照 (副問い合わせの深さ k で `outerDepth === k`) も同じ規則で
+ *   書き換える。副問い合わせは集約の後の行を外側の行として評価されるので、外側参照は集約の出力を指さねばならない
+ *   (SQLite では TK_AGG_COLUMN になる)。
+ */
+function rewriteForAggregateOutput(
+  expr: BoundExpr,
+  groupByExprs: readonly BoundExpr[],
+  aggCount: number,
+  bareExprs: BoundExpr[],
+): BoundExpr {
+  const gLen = groupByExprs.length;
+  const atDepth = (e: BoundExpr, depth: number): BoundExpr =>
+    depth > 0 ? ({ ...e, outerDepth: depth } as BoundExpr) : e;
+
+  const rewriteCol = (node: Extract<BoundExpr, { kind: "col" }>, depth: number): BoundExpr => {
+    const { outerDepth: _d, ...local } = node;
+    // 窓関数の結果は集約の後に計算されるので、集約出力へは写さない (窓ノードの出力列へ後で確定する)。
+    if (depth === 0 && isWindowRefIndex(node.index)) return node;
+    if (node.index < 0) {
+      const aggIdx = -node.index - 1;
+      return atDepth({ ...local, index: gLen + aggIdx }, depth);
+    }
+    const gIdx = groupByExprs.findIndex((g) => exprEquals(g, local));
+    if (gIdx >= 0) return atDepth(colRefPreserving(gIdx, groupByExprs[gIdx]!), depth);
+    let bareIdx = bareExprs.findIndex((b) => exprEquals(b, local));
+    if (bareIdx < 0) {
+      bareIdx = bareExprs.length;
+      bareExprs.push(local);
+    }
+    return atDepth({ ...local, index: gLen + aggCount + bareIdx }, depth);
+  };
+
+  const rewritePlan = (plan: LogicalPlan, depth: number): LogicalPlan =>
+    mapPlanExprsAtDepth(plan, depth, (e, d) => rewriteExpr(e, d));
+
+  const rewriteExpr = (e: BoundExpr, depth: number): BoundExpr =>
+    mapExprTopDown(e, (node) => {
+      if (node.kind === "col") {
+        return (node.outerDepth ?? 0) === depth ? rewriteCol(node, depth) : node;
+      }
+      if (depth === 0) {
+        const gIdx = groupByExprs.findIndex((g) => exprEquals(g, node));
+        if (gIdx >= 0) return colRefPreserving(gIdx, groupByExprs[gIdx]!);
+      }
+      if (node.kind === "scalar_subquery" || node.kind === "exists_subquery") {
+        return node.correlated ? { ...node, query: rewritePlan(node.query, depth + 1) } : node;
+      }
+      if (node.kind === "in_subquery") {
+        return {
+          ...node,
+          expr: rewriteExpr(node.expr, depth),
+          ...(node.correlated ? { query: rewritePlan(node.query, depth + 1) } : {}),
+        };
+      }
+      return null;
+    });
+
+  return rewriteExpr(expr, 0);
+}
+
+// ---- 4. 統一 Project + Distinct + OrderBy + Limit 構築 (集約/非集約・DISTINCT/非DISTINCT 共通) ----
+
+type PreboundOrderSpec =
+  | {
+      readonly kind: "output_col";
+      readonly index: number;
+      readonly dir: "ASC" | "DESC";
+      readonly collation: Collation;
+      readonly nulls?: "FIRST" | "LAST";
+    }
+  | {
+      readonly kind: "expr";
+      readonly expr: BoundExpr;
+      readonly dir: "ASC" | "DESC";
+      readonly nulls?: "FIRST" | "LAST";
+    };
+
+/** `rawExpr` がトップレベル `identifier` または `identifier COLLATE C` の場合に別名解決を試みる。 */
+function matchOrderByAlias(
+  rawExpr: Node,
+  aliasMap: ReadonlyMap<string, SelectAliasEntry>,
+): { index: number; col: OutputColumn; collation: Collation } | null {
+  if (rawExpr.type === "identifier") {
+    const hit = aliasMap.get(asciiFold(rawExpr.name));
+    if (hit) return { index: hit.index, col: hit.col, collation: hit.col.collation };
+    return null;
+  }
+  if (
+    rawExpr.type === "binary_expr" &&
+    extractKeywords(rawExpr.operator)[0] === "COLLATE" &&
+    rawExpr.left.type === "identifier"
+  ) {
+    const hit = aliasMap.get(asciiFold(rawExpr.left.name));
+    if (hit) {
+      return {
+        index: hit.index,
+        col: hit.col,
+        collation: parseCollationName(rawExpr.right.name),
+      };
+    }
+  }
+  return null;
+}
+
+function prebindOrderBySpecs(
+  orderByClause: Node,
+  projSchema: readonly OutputColumn[],
+  aliasMap: ReadonlyMap<string, SelectAliasEntry>,
+  bindTermExpr: (rawExpr: Node) => BoundExpr,
+): PreboundOrderSpec[] {
+  const specs = orderByClause.specifications.items as Node[];
+  const out: PreboundOrderSpec[] = [];
+
+  for (const spec of specs) {
+    const { rawExpr, dir, nulls } = parseSortSpec(spec);
+
+    if (rawExpr.type === "number_literal") {
+      const cleaned = String(rawExpr.text).replaceAll("_", "");
+      const pos = /^\d+$/.test(cleaned) ? Number.parseInt(cleaned, 10) : -1;
+      if (pos < 1 || pos > projSchema.length) {
+        throw new SqlError(`ORDER BY term out of range: ${rawExpr.text}`);
+      }
+      const col = projSchema[pos - 1]!;
+      out.push({ kind: "output_col", index: pos - 1, dir, collation: col.collation, nulls });
+      continue;
+    }
+
+    const aliasHit = matchOrderByAlias(rawExpr, aliasMap);
+    if (aliasHit) {
+      out.push({
+        kind: "output_col",
+        index: aliasHit.index,
+        dir,
+        collation: aliasHit.collation,
+        nulls,
+      });
+      continue;
+    }
+
+    out.push({ kind: "expr", expr: bindTermExpr(rawExpr), dir, nulls });
+  }
+  return out;
+}
+
+function applyProjectionDistinctOrderLimit(
+  inputPlan: LogicalPlan,
+  projExprs: readonly BoundExpr[],
+  projSchema: readonly OutputColumn[],
+  isDistinct: boolean,
+  orderSpecs: readonly PreboundOrderSpec[] | undefined,
+  limitClause: Node | undefined,
+  limitScope: BindScope,
+  state: BindState,
+): LogicalPlan {
+  if (!orderSpecs || orderSpecs.length === 0) {
+    let plan: LogicalPlan = { kind: "project", input: inputPlan, exprs: projExprs, schema: projSchema };
+    if (isDistinct) {
+      plan = { kind: "distinct", input: plan, schema: projSchema };
+    }
+    if (limitClause) {
+      const lim = bindLimitClause(limitClause, limitScope, state);
+      plan = { kind: "limit", input: plan, limit: lim.limit, offset: lim.offset, schema: projSchema };
+    }
+    return plan;
+  }
+
+  const extraOrderExprs: BoundExpr[] = [];
+  const orderItems: OrderByItem[] = [];
+
+  for (const item of orderSpecs) {
+    if (item.kind === "output_col") {
+      orderItems.push({
+        expr: colRefOfOutput(item.index, projSchema[item.index]!),
+        dir: item.dir,
+        collation: item.collation,
+        ...(item.nulls ? { nulls: item.nulls } : {}),
+      });
+      continue;
+    }
+
+    const expr = item.expr;
+    // 既存の SELECT 出力式 (またはその外側に COLLATE を付けた形) と一致すれば追加列不要!
+    const exactIdx = projExprs.findIndex((pe) => exprEquals(pe, expr));
+    if (exactIdx >= 0) {
+      orderItems.push({
+        expr: colRefOfOutput(exactIdx, projSchema[exactIdx]!),
+        dir: item.dir,
+        collation: exprCollation(expr),
+        ...(item.nulls ? { nulls: item.nulls } : {}),
+      });
+      continue;
+    }
+    if (expr.kind === "collate") {
+      const innerIdx = projExprs.findIndex((pe) => exprEquals(pe, expr.expr));
+      if (innerIdx >= 0) {
+        orderItems.push({
+          expr: colRefOfOutput(innerIdx, projSchema[innerIdx]!),
+          dir: item.dir,
+          collation: expr.collation,
+          ...(item.nulls ? { nulls: item.nulls } : {}),
+        });
+        continue;
+      }
+    }
+
+    const extraIdx = projSchema.length + extraOrderExprs.length;
+    extraOrderExprs.push(expr);
+    orderItems.push({
+      expr: colRefPreserving(extraIdx, expr),
+      dir: item.dir,
+      collation: exprCollation(expr),
+      ...(item.nulls ? { nulls: item.nulls } : {}),
+    });
+  }
+
+  if (extraOrderExprs.length === 0) {
+    let plan: LogicalPlan = { kind: "project", input: inputPlan, exprs: projExprs, schema: projSchema };
+    if (isDistinct) {
+      plan = { kind: "distinct", input: plan, schema: projSchema };
+    }
+    plan = { kind: "sort", input: plan, orderBy: orderItems, schema: projSchema };
+    if (limitClause) {
+      const lim = bindLimitClause(limitClause, limitScope, state);
+      plan = { kind: "limit", input: plan, limit: lim.limit, offset: lim.offset, schema: projSchema };
+    }
+    return plan;
+  }
+
+  const wideSchema: OutputColumn[] = [
+    ...projSchema,
+    ...extraOrderExprs.map((e, i) => outputColumnOf(`__ord_${i}`, e)),
+  ];
+  let plan: LogicalPlan = {
+    kind: "project",
+    input: inputPlan,
+    exprs: [...projExprs, ...extraOrderExprs],
+    schema: wideSchema,
+  };
+  if (isDistinct) {
+    // 非選択 ORDER BY 列を保持しつつ SELECT 出力列 (先頭 projSchema.length 列) のみで重複排除する。
+    plan = { kind: "distinct", input: plan, keyCount: projSchema.length, schema: wideSchema };
+  }
+  plan = { kind: "sort", input: plan, orderBy: orderItems, schema: wideSchema };
+  if (limitClause) {
+    const lim = bindLimitClause(limitClause, limitScope, state);
+    plan = { kind: "limit", input: plan, limit: lim.limit, offset: lim.offset, schema: wideSchema };
+  }
+  return {
+    kind: "project",
+    input: plan,
+    exprs: projSchema.map((c, idx) => colRefOfOutput(idx, c)),
+    schema: projSchema,
+  };
+}
+
+// ---- 5. SELECT / VALUES / COMPOUND バインディング ----
+
+function extractCompoundTailClauses(node: Node): {
+  orderBy?: Node;
+  limit?: Node;
+  stripped: Node;
+} {
+  if (node.type === "compound_select_stmt") {
+    const rightRes = extractCompoundTailClauses(node.right);
+    return {
+      orderBy: rightRes.orderBy,
+      limit: rightRes.limit,
+      stripped: { ...node, right: rightRes.stripped },
+    };
+  }
+  const clauses = node.clauses as Node[];
+  let orderBy: Node | undefined;
+  let limit: Node | undefined;
+  const kept: Node[] = [];
+  for (const cl of clauses) {
+    if (cl.type === "order_by_clause") orderBy = cl;
+    else if (cl.type === "limit_clause") limit = cl;
+    else kept.push(cl);
+  }
+  return { orderBy, limit, stripped: { ...node, clauses: kept } };
+}
+
+function extractLeadingWith(node: Node): { withClause?: Node; stripped: Node } {
+  if (node.type === "compound_select_stmt") {
+    const leftRes = extractLeadingWith(node.left);
+    return {
+      withClause: leftRes.withClause,
+      stripped: { ...node, left: leftRes.stripped },
+    };
+  }
+  const clauses = node.clauses as Node[];
+  if (clauses.length > 0 && clauses[0]!.type === "with_clause") {
+    return {
+      withClause: clauses[0],
+      stripped: { ...node, clauses: clauses.slice(1) },
+    };
+  }
+  return { stripped: node };
+}
+
+function bindCompoundTree(
+  node: Node,
+  state: BindState,
+  outerScopes: readonly BindScope[],
+): LogicalPlan {
+  if (node.type !== "compound_select_stmt") {
+    return bindSingleSelect(node, state, outerScopes);
+  }
+  const left = bindCompoundTree(node.left, state, outerScopes);
+  const right = bindCompoundTree(node.right, state, outerScopes);
+  if (left.schema.length !== right.schema.length) {
+    const opStr = extractKeywords(node.operator).join(" ");
+    throw new SqlError(
+      `SELECTs to the left and right of ${opStr} do not have the same number of result columns`,
+    );
+  }
+  const kws = extractKeywords(node.operator);
+  let op: CompoundOp;
+  if (kws[0] === "UNION" && kws[1] === "ALL") op = "UNION ALL";
+  else if (kws[0] === "UNION") op = "UNION";
+  else if (kws[0] === "INTERSECT") op = "INTERSECT";
+  else if (kws[0] === "EXCEPT") op = "EXCEPT";
+  else throw new SqlError(`unknown compound operator: ${kws.join(" ")}`);
+
+  // SQLite 互換: 左辺列に照合順序 (列または明示 COLLATE) があれば左辺、なければ右辺を採用。
+  const mergedSchema: OutputColumn[] = left.schema.map((lc, i) => {
+    const rc = right.schema[i]!;
+    if (lc.hasCollation) return lc;
+    if (rc.hasCollation) return { ...lc, collation: rc.collation, hasCollation: true };
+    return lc;
+  });
+
+  return {
+    kind: "compound",
+    op,
+    left,
+    right,
+    schema: mergedSchema,
+  };
+}
+
+export function bindQueryNode(
+  node: Node,
+  state: BindState,
+  outerScopes: readonly BindScope[],
+): LogicalPlan {
+  if (node.type === "compound_select_stmt") {
+    const { withClause, stripped: withoutWith } = extractLeadingWith(node);
+    const activeState = withClause ? bindWithClause(withClause, state, outerScopes) : state;
+    const { orderBy, limit, stripped } = extractCompoundTailClauses(withoutWith);
+    let plan = bindCompoundTree(stripped, activeState, outerScopes);
+
+    const outScope: BindScope = {
+      columns: plan.schema.map((c, idx) => ({
+        tableAlias: "",
+        colName: asciiFold(c.name),
+        origColName: c.name,
+        index: idx,
+        affinity: c.affinity,
+        collation: c.collation,
+      })),
+      rowidSources: [],
+      outerScopes,
+    };
+    if (orderBy) {
+      const orderItems = bindSimpleOrderByClause(
+        orderBy,
+        (exprNode) => bindExpr(exprNode, outScope, activeState, { allowAgg: false }),
+        plan.schema,
+      );
+      plan = { kind: "sort", input: plan, orderBy: orderItems, schema: plan.schema };
+    }
+    if (limit) {
+      const lim = bindLimitClause(limit, outScope, activeState);
+      plan = {
+        kind: "limit",
+        input: plan,
+        limit: lim.limit,
+        offset: lim.offset,
+        schema: plan.schema,
+      };
+    }
+    return plan;
+  }
+
+  return bindSingleSelect(node, state, outerScopes);
+}
+
+export function bindSingleSelect(
+  stmt: Node,
+  state: BindState,
+  outerScopes: readonly BindScope[],
+): LogicalPlan {
+  const clauses = stmt.clauses as Node[];
+  let activeState = state;
+  let selectClause: Node | undefined;
+  let valuesClause: Node | undefined;
+  let fromClause: Node | undefined;
+  let whereClause: Node | undefined;
+  let groupByClause: Node | undefined;
+  let havingClause: Node | undefined;
+  let orderByClause: Node | undefined;
+  let limitClause: Node | undefined;
+  let windowClause: Node | undefined;
+
+  for (const cl of clauses) {
+    switch (cl.type) {
+      case "with_clause":
+        activeState = bindWithClause(cl, state, outerScopes);
+        break;
+      case "values_clause":
+        valuesClause = cl;
+        break;
+      case "select_clause":
+        selectClause = cl;
+        break;
+      case "from_clause":
+        fromClause = cl;
+        break;
+      case "where_clause":
+        whereClause = cl;
+        break;
+      case "group_by_clause":
+        groupByClause = cl;
+        break;
+      case "having_clause":
+        havingClause = cl;
+        break;
+      case "window_clause":
+        windowClause = cl;
+        break;
+      case "order_by_clause":
+        orderByClause = cl;
+        break;
+      case "limit_clause":
+        limitClause = cl;
+        break;
+      default:
+        throw new UnsupportedError(`SELECT clause "${cl.type}"`);
+    }
+  }
+
+  // VALUES (...), (...)
+  if (valuesClause) {
+    const emptyScope: BindScope = { columns: [], rowidSources: [], outerScopes };
+    const tupleNodes = valuesClause.values.items as Node[];
+    if (tupleNodes.length === 0) throw new SqlError("VALUES requires at least one row");
+    const rows: BoundExpr[][] = [];
+    let colCount = -1;
+    for (const tup of tupleNodes) {
+      const exprs = (tup.expr.items as Node[]).map((e) =>
+        bindExpr(e, emptyScope, activeState, { allowAgg: false }),
+      );
+      if (colCount < 0) colCount = exprs.length;
+      else if (exprs.length !== colCount) {
+        throw new SqlError("all VALUES must have the same number of terms");
+      }
+      rows.push(exprs);
+    }
+    // 列の性質は 1 行目の式から取る (導出表として見たときは `derivedTableColumns` が全行を腕として扱う)。
+    const schema: OutputColumn[] = Array.from({ length: colCount }, (_, idx) =>
+      outputColumnOf(`column${idx + 1}`, rows[0]![idx]!),
+    );
+    return { kind: "values", rows, schema };
+  }
+
+  if (!selectClause) {
+    throw new SqlError("missing SELECT clause");
+  }
+
+  // 1. FROM
+  let plan: LogicalPlan;
+  let fromScope: BindScope;
+  if (fromClause) {
+    const fromRes = bindFromItem(fromClause.expr, activeState, outerScopes);
+    plan = fromRes.plan;
+    fromScope = fromRes.scope;
+  } else {
+    plan = { kind: "values", rows: [[]], schema: [] };
+    fromScope = { columns: [], rowidSources: [], outerScopes };
+  }
+
+  // 2. WHERE (集約禁止)
+  if (whereClause) {
+    if (astContainsAggregate(whereClause.expr)) {
+      // 外側の列だけを引数に持つ集約 (外側の問い合わせの集約) なら bindExpr が UnsupportedError を投げる。
+      try {
+        bindExpr(whereClause.expr, fromScope, activeState, { allowAgg: false });
+      } catch (e) {
+        if (e instanceof UnsupportedError) throw e;
+      }
+      throw new SqlError("misuse of aggregate in WHERE clause");
+    }
+    const pred = bindExpr(whereClause.expr, fromScope, activeState, { allowAgg: false });
+    plan = { kind: "filter", input: plan, predicate: pred, schema: plan.schema };
+  }
+
+  // 3. SELECT 項目展開 (* / table.*) と集約クエリ判定
+  const isDistinct = (selectClause.modifiers as Node[]).some((m) => m.type === "select_distinct");
+  const rawResultCols = selectClause.columns.items as Node[];
+  const expandedItems: {
+    readonly exprNode?: Node;
+    readonly directCol?: ScopeColumn;
+    readonly outputName: string;
+    readonly explicitAlias?: string;
+  }[] = [];
+
+  for (const rc of rawResultCols) {
+    if (rc.type === "all_columns") {
+      if (!fromClause) throw new SqlError("no tables specified");
+      for (const c of fromScope.columns) {
+        if (c.hiddenFromStar) continue;
+        expandedItems.push({ directCol: c, outputName: c.origColName });
+      }
+    } else if (rc.type === "member_expr" && rc.property.type === "all_columns") {
+      const targetTable = asciiFold(rc.object.name);
+      const matched = fromScope.columns.filter((c) => c.tableAlias === targetTable);
+      if (matched.length === 0) {
+        throw new SqlError(`no such table: ${rc.object.name}`);
+      }
+      for (const c of matched) {
+        expandedItems.push({ directCol: c, outputName: c.origColName });
+      }
+    } else if (rc.type === "alias") {
+      expandedItems.push({
+        exprNode: rc.expr,
+        outputName: rc.alias.name as string,
+        explicitAlias: rc.alias.name as string,
+      });
+    } else {
+      expandedItems.push({
+        exprNode: rc,
+        outputName: defaultColumnNameForAst(rc),
+      });
+    }
+  }
+
+  const isAggQuery =
+    Boolean(groupByClause) ||
+    Boolean(havingClause) ||
+    expandedItems.some((it) => it.exprNode !== undefined && astContainsAggregate(it.exprNode)) ||
+    (orderByClause !== undefined && astContainsAggregate(orderByClause));
+
+  // 窓関数は SELECT の出力式と ORDER BY だけに書ける。名前付き窓は使われなくても検査する。
+  const namedWindows = collectNamedWindows(windowClause);
+  const hasWindowCall =
+    expandedItems.some((it) => it.exprNode !== undefined && astContainsWindow(it.exprNode)) ||
+    (orderByClause !== undefined && astContainsWindow(orderByClause));
+  const windowCollector: WindowCollector | undefined = hasWindowCall
+    ? { calls: [], named: namedWindows }
+    : undefined;
+
+  // 4. GROUP BY バインド (集約クエリのみ)
+  const groupByExprs: BoundExpr[] = [];
+  const groupCollations: Collation[] = [];
+  if (isAggQuery && groupByClause) {
+    const aliasFallback = new Map<string, SelectAliasEntry>();
+    for (let idx = 0; idx < expandedItems.length; idx++) {
+      const it = expandedItems[idx]!;
+      if (it.explicitAlias && it.exprNode && !astContainsAggregate(it.exprNode)) {
+        try {
+          const e = bindExpr(it.exprNode, fromScope, activeState, { allowAgg: false });
+          aliasFallback.set(asciiFold(it.explicitAlias), {
+            index: idx,
+            expr: e,
+            col: outputColumnOf(it.outputName, e),
+          });
+        } catch {
+          // 別名フォールバック候補の作成失敗は無視 (参照された場合に本解決側でエラー化する)
+        }
+      }
+    }
+
+    for (const gNode of groupByClause.columns.items as Node[]) {
+      if (astContainsAggregate(gNode)) {
+        throw new SqlError("aggregate functions are not allowed in GROUP BY");
+      }
+      let gExpr: BoundExpr;
+      if (gNode.type === "number_literal") {
+        const cleaned = String(gNode.text).replaceAll("_", "");
+        const pos = /^\d+$/.test(cleaned) ? Number.parseInt(cleaned, 10) : -1;
+        if (pos >= 1 && pos <= expandedItems.length) {
+          const target = expandedItems[pos - 1]!;
+          if (target.directCol) {
+            gExpr = {
+              kind: "col",
+              index: target.directCol.index,
+              affinity: target.directCol.affinity,
+              collation: target.directCol.collation,
+              name: target.directCol.origColName,
+            };
+          } else {
+            if (astContainsAggregate(target.exprNode!)) {
+              throw new SqlError("aggregate functions are not allowed in GROUP BY");
+            }
+            gExpr = bindExpr(target.exprNode!, fromScope, activeState, { allowAgg: false });
+          }
+        } else {
+          throw new SqlError(`GROUP BY term out of range: ${gNode.text}`);
+        }
+      } else {
+        gExpr = bindExpr(gNode, fromScope, activeState, {
+          allowAgg: false,
+          selectAliases: aliasFallback,
+          preferAliasOverFrom: false,
+        });
+      }
+      groupByExprs.push(gExpr);
+      groupCollations.push(exprCollation(gExpr));
+    }
+  }
+
+  // 5. SELECT / HAVING / ORDER BY 式を単一 `bindExpr` でバインド
+  const aggCollector: AggCollector | undefined = isAggQuery ? { aggregates: [] } : undefined;
+  const rawProjExprs: BoundExpr[] = [];
+  const projSchema: OutputColumn[] = [];
+  const aliasMap = new Map<string, SelectAliasEntry>();
+
+  for (let idx = 0; idx < expandedItems.length; idx++) {
+    const it = expandedItems[idx]!;
+    let bound: BoundExpr;
+    if (it.directCol) {
+      bound = {
+        kind: "col",
+        index: it.directCol.index,
+        affinity: it.directCol.affinity,
+        collation: it.directCol.collation,
+        name: it.directCol.origColName,
+      };
+    } else {
+      bound = bindExpr(it.exprNode!, fromScope, activeState, {
+        allowAgg: isAggQuery,
+        aggCollector,
+        windowCollector,
+      });
+    }
+    rawProjExprs.push(bound);
+    // 別名のない式の名前は、束縛した結果で決まる (列の参照なら宣言の名前、それ以外は文面。resultColumnName)。
+    const outputName =
+      it.directCol || it.explicitAlias !== undefined ? it.outputName : resultColumnName(it.exprNode!, bound, fromScope);
+    const col: OutputColumn = outputColumnOf(
+      outputName,
+      bound,
+      it.directCol?.origTableName ??
+        (it.exprNode?.type === "member_expr" && it.exprNode.object.type === "identifier"
+          ? (it.exprNode.object.name as string)
+          : undefined),
+    );
+    projSchema.push(col);
+    const foldedOut = asciiFold(outputName);
+    if (it.explicitAlias || !aliasMap.has(foldedOut)) {
+      aliasMap.set(foldedOut, { index: idx, expr: bound, col });
+    }
+  }
+
+  const rawHaving =
+    isAggQuery && havingClause
+      ? bindExpr(havingClause.expr, fromScope, activeState, {
+          allowAgg: true,
+          aggCollector,
+          selectAliases: aliasMap,
+          preferAliasOverFrom: false,
+        })
+      : undefined;
+  if (rawHaving && someExpr(rawHaving, isWindowPlaceholder)) {
+    // HAVING は窓関数より先に評価されるので、窓関数を指す出力別名は使えない (SQLite と同じく誤用)。
+    throw new SqlError("misuse of aliased window function");
+  }
+
+  const rawOrderSpecs = orderByClause
+    ? prebindOrderBySpecs(orderByClause, projSchema, aliasMap, (rawExpr) =>
+        bindExpr(rawExpr, fromScope, activeState, {
+          allowAgg: isAggQuery,
+          aggCollector,
+          selectAliases: aliasMap,
+          preferAliasOverFrom: false,
+          windowCollector,
+        }),
+      )
+    : undefined;
+
+  // 6. 集約クエリなら後段リライトパスで `LogicalAggregate` ノードを構築
+  if (isAggQuery && aggCollector) {
+    const aggCount = aggCollector.aggregates.length;
+    const bareExprs: BoundExpr[] = [];
+    const rewrite = (e: BoundExpr) =>
+      rewriteForAggregateOutput(e, groupByExprs, aggCount, bareExprs);
+
+    const finalProjExprs = rawProjExprs.map(rewrite);
+    const finalHaving = rawHaving ? rewrite(rawHaving) : undefined;
+    const finalOrderSpecs: PreboundOrderSpec[] | undefined = rawOrderSpecs?.map((s) =>
+      s.kind === "output_col" ? s : { ...s, expr: rewrite(s.expr) },
+    );
+    // 窓の引数・区分・順序も集約出力を指すよう書き換える (bareExprs が増えうるので aggSchema より前)。
+    const finalWindowCalls = (windowCollector?.calls ?? []).map((c) => mapWindowCallExprs(c, rewrite));
+
+    // 集約の結果は親和性も照合も持たない (引数の明示 COLLATE だけが伝わる)。関数呼出しとして式の性質を取る。
+    const aggSchema: OutputColumn[] = [
+      ...groupByExprs.map((g, i) => outputColumnOf(`__grp_${i}`, g)),
+      ...aggCollector.aggregates.map((a, i) =>
+        outputColumnOf(`__agg_${i}`, { kind: "func", name: a.func, args: a.args }),
+      ),
+      ...bareExprs.map((b, i) => outputColumnOf(`__bare_${i}`, b)),
+    ];
+
+    plan = {
+      kind: "aggregate",
+      input: plan,
+      groupBy: groupByExprs,
+      groupCollations,
+      aggregates: aggCollector.aggregates,
+      bareExprs,
+      hasGroupBy: Boolean(groupByClause),
+      schema: aggSchema,
+    };
+    if (finalHaving) {
+      plan = { kind: "filter", input: plan, predicate: finalHaving, schema: aggSchema };
+    }
+
+    const win = attachWindowNode(plan, finalWindowCalls, finalProjExprs, finalOrderSpecs);
+    return applyProjectionDistinctOrderLimit(
+      win.plan,
+      win.projExprs,
+      projSchema,
+      isDistinct,
+      win.orderSpecs,
+      limitClause,
+      fromScope,
+      activeState,
+    );
+  }
+
+  const win = attachWindowNode(plan, windowCollector?.calls ?? [], rawProjExprs, rawOrderSpecs);
+  return applyProjectionDistinctOrderLimit(
+    win.plan,
+    win.projExprs,
+    projSchema,
+    isDistinct,
+    win.orderSpecs,
+    limitClause,
+    fromScope,
+    activeState,
+  );
+}
+
+function isWindowPlaceholder(e: BoundExpr): boolean {
+  return e.kind === "col" && (e.outerDepth ?? 0) === 0 && isWindowRefIndex(e.index);
+}
+
+/**
+ * 窓関数があれば `plan` の上に窓ノードを置き、出力式と ORDER BY のプレースホルダを窓ノードの出力列
+ * (入力列の後ろ、呼出し順) へ確定させる。窓は WHERE・GROUP BY・HAVING の後、射影・DISTINCT・ORDER BY の前に走る。
+ */
+function attachWindowNode(
+  plan: LogicalPlan,
+  calls: readonly WindowCall[],
+  projExprs: readonly BoundExpr[],
+  orderSpecs: readonly PreboundOrderSpec[] | undefined,
+): { plan: LogicalPlan; projExprs: readonly BoundExpr[]; orderSpecs: readonly PreboundOrderSpec[] | undefined } {
+  if (calls.length === 0) return { plan, projExprs, orderSpecs };
+  const width = plan.schema.length;
+  const remap = (e: BoundExpr): BoundExpr =>
+    mapExpr(e, (n) =>
+      isWindowPlaceholder(n) && n.kind === "col" ? { ...n, index: width + windowRefOrdinal(n.index) } : n,
+    );
+  const windowPlan: LogicalPlan = {
+    kind: "window",
+    input: plan,
+    calls,
+    schema: [
+      ...plan.schema,
+      // 窓関数の結果は親和性も照合も持たない。
+      ...calls.map((_c, k) => ({
+        name: `__win_${k}`,
+        affinity: null,
+        collation: "BINARY" as Collation,
+        hasCollation: false,
+        typeMask: 0x07,
+      })),
+    ],
+  };
+  return {
+    plan: windowPlan,
+    projExprs: projExprs.map(remap),
+    orderSpecs: orderSpecs?.map((s) => (s.kind === "output_col" ? s : { ...s, expr: remap(s.expr) })),
+  };
+}
+
+/** `BindState` に渡すクエリバインドフック。 */
+export const QUERY_BINDER_HOOKS: QueryBinderHooks = {
+  bindQueryNode,
+  bindTableRefToScan,
+};

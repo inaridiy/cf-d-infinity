@@ -1,0 +1,442 @@
+// D∞ v2 SQL 実行エンジンファサード (`SqlEngine`)。
+//
+// 設計:
+// - `contracts/phase1.ts` の `TxnClient` / `TxnHandle` だけを通して動作し、
+//   DO RPC / 2PC / WAL の内部を一切知らない (Lane 1-A との完全な疎結合)。
+// - 暗黙 autocommit 文、明示 `BEGIN .. COMMIT / ROLLBACK`、`SAVEPOINT / ROLLBACK TO / RELEASE`、
+//   DDL、`EXPLAIN / EXPLAIN QUERY PLAN`、複数文バッチ実行をサポートする。
+// - `run(sql, params)` は `test/oracle/sqlite-oracle.ts` の `SqlEngine` インタフェースを満たし、
+//   `sqllogictest` (`runSlt`) をそのまま厳密差分検証できる。
+
+import type { CatalogSnapshot, TxnBehavior, TxnClient, TxnHandle } from "../contracts/phase1";
+import { ConflictError, SqlError, StaleSchemaError } from "../errors";
+import { compareHlc, type HlcBytes } from "../hlc";
+import { asciiFold, sqlText, type SqlValue } from "../value";
+import { bindAstStatementWithMeta } from "../sql/binder";
+import { optimizeAndPlan, optimizeLogicalPlan, type OptimizeOptions } from "../sql/optimizer";
+import { parseSql } from "../sql/parser";
+import {
+  formatLogicalPlan,
+  formatPhysicalPlan,
+  type BoundStatement,
+} from "../sql/plan";
+import { executeDelete, executeInsert, executeUpdate } from "./dml";
+import { collectPlanRows, type ExecRuntime } from "./operators";
+
+/** autocommit 文で StaleSchemaError を受けた際の最大自動再試行回数。 */
+const MAX_STALE_SCHEMA_RETRIES = 3;
+
+export interface SqlQueryResult {
+  readonly columns: string[];
+  readonly rows: SqlValue[][];
+  readonly changes?: number;
+  /** INSERT が最後に入れた行の rowid。INSERT 以外の文では未指定、入れた行がないか rowid のない表なら null。 */
+  readonly lastInsertRowid?: bigint | null;
+}
+
+export interface SqlEngineOptions {
+  /** true のときオプティマイザの全最適化を無効化する (等価性テスト用)。 */
+  readonly disableOptimizations?: boolean;
+  /** 決定的な時刻供給源 (CURRENT_DATE/TIME/TIMESTAMP 用)。 */
+  readonly nowMs?: () => number;
+  /** ブロッキング演算子・Coprocessor 状態・DML バッファのメモリ上限 (バイト)。 */
+  readonly maxMemoryBytes?: number;
+}
+
+interface NamedSavepoint {
+  readonly foldedName: string;
+  readonly marker: number;
+}
+
+export class SqlEngine {
+  private activeTxn: TxnHandle | null = null;
+  private readonly savepoints: NamedSavepoint[] = [];
+  private disableOptimizations: boolean;
+  private readonly nowMsProvider?: () => number;
+  private readonly maxMemoryBytes?: number;
+  /** セッション内の直近確定時刻 (causal read-your-own-commits 用 minReadTs)。 */
+  private lastCommitTs?: HlcBytes;
+  /** 直前の明示 COMMIT が失敗して自動ロールバック済みである場合 true。 */
+  private lastCommitFailed = false;
+
+  constructor(
+    private readonly client: TxnClient,
+    opts: SqlEngineOptions = {},
+  ) {
+    this.disableOptimizations = Boolean(opts.disableOptimizations);
+    this.nowMsProvider = opts.nowMs;
+    this.maxMemoryBytes = opts.maxMemoryBytes;
+  }
+
+  /** テスト用: 最適化の有効/無効を動的に切り替える。 */
+  setDisableOptimizations(disabled: boolean): void {
+    this.disableOptimizations = disabled;
+  }
+
+  inTransaction(): boolean {
+    return this.activeTxn !== null;
+  }
+
+  private recordCommitTs(ts: HlcBytes): void {
+    if (!this.lastCommitTs || compareHlc(ts, this.lastCommitTs) > 0) {
+      this.lastCommitTs = ts;
+    }
+  }
+
+  private effectiveMinReadTs(requested?: HlcBytes): HlcBytes | undefined {
+    if (!requested) return this.lastCommitTs;
+    if (!this.lastCommitTs) return requested;
+    return compareHlc(requested, this.lastCommitTs) >= 0 ? requested : this.lastCommitTs;
+  }
+
+  async begin(opts?: {
+    readOnly?: boolean;
+    behavior?: TxnBehavior;
+    minReadTs?: HlcBytes;
+  }): Promise<void> {
+    if (this.activeTxn) {
+      throw new SqlError("cannot start a transaction within a transaction");
+    }
+    this.lastCommitFailed = false;
+    const minReadTs = this.effectiveMinReadTs(opts?.minReadTs);
+    this.activeTxn = await this.client.begin({
+      ...(opts?.readOnly !== undefined ? { readOnly: opts.readOnly } : {}),
+      ...(opts?.behavior !== undefined ? { behavior: opts.behavior } : {}),
+      ...(minReadTs !== undefined ? { minReadTs } : {}),
+    });
+    this.savepoints.length = 0;
+  }
+
+  async commit(): Promise<void> {
+    if (!this.activeTxn) {
+      throw new SqlError("cannot commit - no transaction is active");
+    }
+    const txn = this.activeTxn;
+    this.activeTxn = null;
+    this.savepoints.length = 0;
+    try {
+      const res = await txn.commit();
+      this.lastCommitFailed = false;
+      this.recordCommitTs(res.commitTs);
+    } catch (err) {
+      // 契約: TxnHandle.commit() が失敗した場合は内部で自動的にロールバック済み。
+      // 直後にアプリケーションが定型エラー処理で `ROLLBACK` を送っても安全に受理する。
+      this.lastCommitFailed = true;
+      throw err;
+    }
+  }
+
+  async rollback(): Promise<void> {
+    if (!this.activeTxn) {
+      if (this.lastCommitFailed) {
+        this.lastCommitFailed = false;
+        return;
+      }
+      throw new SqlError("cannot rollback - no transaction is active");
+    }
+    const txn = this.activeTxn;
+    this.activeTxn = null;
+    this.savepoints.length = 0;
+    this.lastCommitFailed = false;
+    await txn.rollback();
+  }
+
+  /** 論理計画・物理計画の人間可読なダンプを返す (デバッグ・テスト用)。 */
+  async explain(
+    sql: string,
+    params: readonly SqlValue[] = [],
+  ): Promise<{ logical: string; physical: string }> {
+    const asts = parseSql(sql);
+    if (asts.length !== 1) throw new SqlError("explain expects a single SQL statement");
+    const catalog = this.activeTxn ? this.activeTxn.catalog : await this.client.getCatalog();
+    const { stmt } = this.activeTxn
+      ? await this.bind(asts[0]!, catalog, (fresh, held) => {
+          throw new StaleSchemaError(held, fresh);
+        })
+      : await this.bind(asts[0]!, catalog);
+    return this.formatExplain(stmt, params);
+  }
+
+  /** `test/oracle/sqlite-oracle.ts` の `SqlEngine.run` 互換入口。 */
+  async run(sql: string, params: readonly SqlValue[] = []): Promise<SqlQueryResult> {
+    return this.execute(sql, params);
+  }
+
+  /** 1 本以上の SQL 文を実行し、最後の文の結果を返す。 */
+  async execute(sql: string, params: readonly SqlValue[] = []): Promise<SqlQueryResult> {
+    const asts = parseSql(sql);
+    if (asts.length === 0) return { columns: [], rows: [] };
+
+    let lastResult: SqlQueryResult = { columns: [], rows: [] };
+    let paramOffset = 0;
+
+    for (const ast of asts) {
+      if (this.activeTxn) {
+        const { stmt, paramCount } = await this.bind(ast, this.activeTxn.catalog, (fresh, held) => {
+          throw new StaleSchemaError(held, fresh);
+        });
+        const stmtParams =
+          paramCount === 0 && paramOffset === 0
+            ? params
+            : params.slice(paramOffset, paramOffset + paramCount);
+        paramOffset += paramCount;
+        lastResult = await this.executeBound(stmt, stmtParams, this.activeTxn.catalog);
+        continue;
+      }
+
+      // autocommit 文: StaleSchemaError と読取専用の ConflictError を有界回数だけ再試行する。
+      let attempt = 0;
+      let conflicts = 0;
+      for (;;) {
+        const { stmt, paramCount, catalog } = await this.bind(ast, await this.client.getCatalog());
+        const stmtParams =
+          paramCount === 0 && paramOffset === 0
+            ? params
+            : params.slice(paramOffset, paramOffset + paramCount);
+        try {
+          lastResult = await this.executeBound(stmt, stmtParams, catalog);
+          paramOffset += paramCount;
+          break;
+        } catch (err) {
+          if (stmt.kind === "query" && err instanceof ConflictError && !this.activeTxn && conflicts++ < 16) continue;
+          if (
+            err instanceof StaleSchemaError &&
+            !this.activeTxn &&
+            attempt < MAX_STALE_SCHEMA_RETRIES
+          ) {
+            attempt++;
+            continue;
+          }
+          throw err;
+        }
+      }
+    }
+    return lastResult;
+  }
+
+  private async bind(
+    ast: Parameters<typeof bindAstStatementWithMeta>[0],
+    catalog: CatalogSnapshot,
+    onNewer?: (fresh: number, held: number) => never,
+  ) {
+    try {
+      return { ...bindAstStatementWithMeta(ast, catalog), catalog };
+    } catch (e) {
+      const fresh = await this.client.getCatalog({ fresh: true });
+      // 取引の中で DDL を実行していれば、手元の版は公開中の版より 1 つ先にある。
+      if (fresh.schemaEpoch <= catalog.schemaEpoch) throw e;
+      onNewer?.(fresh.schemaEpoch, catalog.schemaEpoch);
+      return { ...bindAstStatementWithMeta(ast, fresh), catalog: fresh };
+    }
+  }
+
+  /**
+   * autocommit の 1 文のために取引を始める。束縛の後で同じ Worker のカタログが新しくなっていれば、束縛からやり直させる。
+   * 古い版の索引の一覧から作った書込集合が新しい epoch を名乗ると、Region の検査を通って索引エントリを取りこぼす。
+   */
+  private async beginBound(bound: CatalogSnapshot, readOnly: boolean): Promise<TxnHandle> {
+    const minReadTs = this.effectiveMinReadTs();
+    const txn = await this.client.begin({ readOnly, ...(minReadTs !== undefined ? { minReadTs } : {}) });
+    if (txn.catalog.schemaEpoch === bound.schemaEpoch) return txn;
+    await txn.rollback();
+    throw new StaleSchemaError(bound.schemaEpoch, txn.catalog.schemaEpoch);
+  }
+
+  private getOptOptions(params: readonly SqlValue[]): OptimizeOptions {
+    return {
+      params,
+      nowMs: this.nowMsProvider?.(),
+      disableOptimizations: this.disableOptimizations,
+      ...(this.maxMemoryBytes !== undefined ? { maxMemoryBytes: this.maxMemoryBytes } : {}),
+    };
+  }
+
+  private formatExplain(
+    stmt: BoundStatement,
+    params: readonly SqlValue[],
+  ): { logical: string; physical: string } {
+    const optOpts = this.getOptOptions(params);
+    if (stmt.kind === "explain") {
+      return this.formatExplain(stmt.inner, params);
+    }
+    if (stmt.kind === "query") {
+      const optLogical = optimizeLogicalPlan(stmt.plan, optOpts);
+      const phys = optimizeAndPlan(stmt.plan, optOpts);
+      return {
+        logical: formatLogicalPlan(optLogical),
+        physical: formatPhysicalPlan(phys),
+      };
+    }
+    return {
+      logical: `${stmt.kind.toUpperCase()}`,
+      physical: `${stmt.kind.toUpperCase()}`,
+    };
+  }
+
+  private async executeBound(
+    stmt: BoundStatement,
+    params: readonly SqlValue[],
+    bound: CatalogSnapshot,
+  ): Promise<SqlQueryResult> {
+    if (stmt.kind !== "rollback") {
+      this.lastCommitFailed = false;
+    }
+
+    switch (stmt.kind) {
+      case "begin":
+        await this.begin({ behavior: stmt.behavior });
+        return { columns: [], rows: [] };
+
+      case "commit":
+        await this.commit();
+        return { columns: [], rows: [] };
+
+      case "rollback": {
+        if (stmt.savepoint !== undefined) {
+          this.lastCommitFailed = false;
+          if (!this.activeTxn) {
+            throw new SqlError(`no such savepoint: ${stmt.savepoint}`);
+          }
+          const target = asciiFold(stmt.savepoint);
+          let idx = -1;
+          for (let i = this.savepoints.length - 1; i >= 0; i--) {
+            if (this.savepoints[i]!.foldedName === target) {
+              idx = i;
+              break;
+            }
+          }
+          if (idx < 0) throw new SqlError(`no such savepoint: ${stmt.savepoint}`);
+          const sp = this.savepoints[idx]!;
+          this.activeTxn.rollbackToSavepoint(sp.marker);
+          // SQLite: ROLLBACK TO sp は sp 自身は残し、それより内側の savepoint を破棄する。
+          this.savepoints.length = idx + 1;
+          return { columns: [], rows: [] };
+        }
+        await this.rollback();
+        return { columns: [], rows: [] };
+      }
+
+      case "savepoint": {
+        if (!this.activeTxn) {
+          const minReadTs = this.effectiveMinReadTs();
+          this.activeTxn = await this.client.begin(
+            minReadTs !== undefined ? { minReadTs } : undefined,
+          );
+        }
+        const marker = this.activeTxn.createSavepoint();
+        this.savepoints.push({ foldedName: asciiFold(stmt.name), marker });
+        return { columns: [], rows: [] };
+      }
+
+      case "release": {
+        if (!this.activeTxn) {
+          throw new SqlError(`no such savepoint: ${stmt.name}`);
+        }
+        const target = asciiFold(stmt.name);
+        let idx = -1;
+        for (let i = this.savepoints.length - 1; i >= 0; i--) {
+          if (this.savepoints[i]!.foldedName === target) {
+            idx = i;
+            break;
+          }
+        }
+        if (idx < 0) throw new SqlError(`no such savepoint: ${stmt.name}`);
+        this.savepoints.length = idx;
+        return { columns: [], rows: [] };
+      }
+
+      case "ddl": {
+        // 取引の中の DDL は、その取引の手元の版だけを変え、COMMIT で一度に公開する (Q9)。
+        if (this.activeTxn) await this.activeTxn.stageDdl(stmt.mutation);
+        else await this.client.executeDdl(stmt.mutation);
+        return { columns: [], rows: [] };
+      }
+
+      case "explain": {
+        const exp = this.formatExplain(stmt.inner, params);
+        const lines = stmt.queryPlan
+          ? exp.physical.split("\n")
+          : [
+              "-- LOGICAL --",
+              ...exp.logical.split("\n"),
+              "-- PHYSICAL --",
+              ...exp.physical.split("\n"),
+            ];
+        return {
+          columns: ["plan"],
+          rows: lines.map((line) => [sqlText(line)]),
+        };
+      }
+
+      case "query": {
+        const optOpts = this.getOptOptions(params);
+        const phys = optimizeAndPlan(stmt.plan, optOpts);
+        const columns = phys.schema.map((c) => c.name);
+        if (this.activeTxn) {
+          const rt: ExecRuntime = {
+            txn: this.activeTxn,
+            params,
+            nowMs: optOpts.nowMs,
+            optOptions: optOpts,
+            maxMemoryBytes: this.maxMemoryBytes,
+            uncorrelatedCache: new Map(),
+          };
+          const rows = await collectPlanRows(phys, rt);
+          return { columns, rows };
+        }
+        const txn = await this.beginBound(bound, true);
+        try {
+          const rt: ExecRuntime = {
+            txn,
+            params,
+            nowMs: optOpts.nowMs,
+            optOptions: optOpts,
+            maxMemoryBytes: this.maxMemoryBytes,
+            uncorrelatedCache: new Map(),
+          };
+          const rows = await collectPlanRows(phys, rt);
+          const res = await txn.commit();
+          this.recordCommitTs(res.commitTs);
+          return { columns, rows };
+        } catch (err) {
+          await txn.rollback().catch(() => {});
+          throw err;
+        }
+      }
+
+      case "insert":
+      case "update":
+      case "delete": {
+        const optOpts = this.getOptOptions(params);
+        const runDml = async (txn: TxnHandle): Promise<SqlQueryResult> => {
+          const res =
+            stmt.kind === "insert"
+              ? await executeInsert(stmt, txn, params, optOpts, optOpts.nowMs)
+              : stmt.kind === "update"
+                ? await executeUpdate(stmt, txn, params, optOpts, optOpts.nowMs)
+                : await executeDelete(stmt, txn, params, optOpts, optOpts.nowMs);
+          return {
+            columns: res.columns,
+            rows: res.rows,
+            changes: res.changes,
+            ...(res.lastInsertRowid !== undefined ? { lastInsertRowid: res.lastInsertRowid } : {}),
+          };
+        };
+
+        if (this.activeTxn) {
+          return runDml(this.activeTxn);
+        }
+        const txn = await this.beginBound(bound, false);
+        try {
+          const res = await runDml(txn);
+          const commitRes = await txn.commit();
+          this.recordCommitTs(commitRes.commitTs);
+          return res;
+        } catch (err) {
+          await txn.rollback().catch(() => {});
+          throw err;
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,1462 @@
+// SQL Worker 非同期 BatchOperator 実行層。
+//
+// 設計:
+// - `coprocessor.ts` の共有同期カーネル (`filterBatchSync`, `projectBatchSync`, `SyncHashAggState`,
+//   `SyncTopNState`, `compareOrderByKeys`) をそのまま再利用し、非同期サブクエリを含む場合のみ
+//   `evalExprAsync` へフォールバックする。
+// - `PhysicalCoprocessorScan` は `txn.hasStagedWritesIn(spans)` が false のとき `txn.execCoprocessor` で
+//   RegionDO へ押し下げ実行し、対象区間内に未確定書込があるとき (RYOW) のみ `fallbackPlan` へ切替える。
+// - 非相関サブクエリは 1 クエリ実行内でメモ化し、相関サブクエリは `outerRows` を渡して行ごとに評価する。
+
+import {
+  DEFAULT_BATCH_SIZE,
+  emptyBatch,
+  estimateBytes,
+  fromRows,
+  getColumnValue,
+  slice,
+  toRows,
+  withSelection,
+  type Batch,
+  type BatchOperator,
+} from "../batch";
+import type { TxnHandle } from "../contracts/phase1";
+import { ResourceLimitError } from "../errors";
+import {
+  compareValues,
+  type Affinity,
+  type Collation,
+  type SqlValue,
+} from "../value";
+import {
+  applyComparisonAffinity,
+  castToInt64,
+  comparisonAffinity,
+  compareWithAffinity,
+  evalExprAsync,
+  evalExprSync,
+  exprContainsSubquery,
+  toSqliteBool,
+  tupleHashKey,
+  type BoundExpr,
+  type EvalContext,
+  type SubqueryRunner,
+} from "../sql/expr";
+import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
+import type { LogicalPlan, OrderByItem, PhysicalPlan } from "../sql/plan";
+import {
+  DEFAULT_MAX_OPERATOR_BYTES,
+  SyncHashAggState,
+  SyncTopNState,
+  buildDataRowKeyFromIndexEntry,
+  compareOrderByKeys,
+  decodeIndexCoveringRow,
+  decodeTableRowSlots,
+  estimateRowBytes,
+  filterBatchSync,
+  matchesDataHeader,
+  projectBatchSync,
+} from "./coprocessor";
+import { WindowOperator } from "./window";
+
+export interface UncorrelatedCacheEntry {
+  readonly rows: SqlValue[][];
+  readonly complete: boolean;
+}
+
+export interface ExecRuntime {
+  readonly txn: TxnHandle;
+  readonly params: readonly SqlValue[];
+  readonly nowMs?: number;
+  readonly outerRows?: readonly (readonly SqlValue[])[];
+  readonly optOptions?: OptimizeOptions;
+  readonly maxMemoryBytes?: number;
+  readonly uncorrelatedCache?: Map<LogicalPlan, UncorrelatedCacheEntry>;
+}
+
+/** `ExecRuntime` から `EvalContext` (非相関サブクエリキャッシュ統合済み) を構築する。 */
+export function buildEvalContext(rt: ExecRuntime): EvalContext {
+  const cache = rt.uncorrelatedCache ?? new Map<LogicalPlan, UncorrelatedCacheEntry>();
+  const subqueryRunner: SubqueryRunner = {
+    async runSubquery(
+      query: LogicalPlan,
+      physical: PhysicalPlan | undefined,
+      outerRows: readonly (readonly SqlValue[])[],
+      maxRows?: number,
+      correlated = false,
+    ): Promise<SqlValue[][]> {
+      if (!correlated) {
+        const hit = cache.get(query);
+        if (hit) {
+          if (maxRows === undefined && hit.complete) return hit.rows;
+          if (maxRows !== undefined && (hit.complete || hit.rows.length >= maxRows)) {
+            return hit.rows.slice(0, maxRows);
+          }
+        }
+      }
+      const plan =
+        physical ??
+        optimizeAndPlan(query, {
+          ...rt.optOptions,
+          params: rt.params,
+          nowMs: rt.nowMs,
+          maxMemoryBytes: rt.maxMemoryBytes,
+        });
+      const subRt: ExecRuntime = {
+        ...rt,
+        outerRows,
+        uncorrelatedCache: cache,
+      };
+      const rows = await collectPlanRows(plan, subRt, maxRows);
+      if (!correlated) {
+        const complete = maxRows === undefined || rows.length < maxRows;
+        const prev = cache.get(query);
+        if (!prev || (!prev.complete && (complete || rows.length > prev.rows.length))) {
+          cache.set(query, { rows, complete });
+        }
+      }
+      return rows;
+    },
+  };
+  return {
+    params: rt.params,
+    outerRows: rt.outerRows,
+    nowMs: rt.nowMs,
+    subqueryRunner,
+  };
+}
+
+/** 物理計画から全行を収集する (クエリ最終結果・サブクエリ評価・DML 対象実体化用)。 */
+export async function collectPlanRows(
+  plan: PhysicalPlan,
+  rt: ExecRuntime,
+  maxRows?: number,
+): Promise<SqlValue[][]> {
+  const op = buildOperator(plan, rt);
+  await op.open();
+  const out: SqlValue[][] = [];
+  const maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
+  let approxBytes = 0;
+  try {
+    for (;;) {
+      const batch = await op.next();
+      if (!batch) break;
+      if (batch.rowCount === 0) continue;
+      const rows = toRows(batch);
+      if (maxRows !== undefined && out.length + rows.length >= maxRows) {
+        const need = maxRows - out.length;
+        for (let i = 0; i < need; i++) {
+          const r = rows[i]!;
+          approxBytes += estimateRowBytes(r);
+          if (approxBytes > maxBytes) {
+            throw new ResourceLimitError(
+              `materialized result memory limit exceeded (${approxBytes} > ${maxBytes} bytes)`,
+            );
+          }
+          out.push(r);
+        }
+        break;
+      }
+      approxBytes += estimateBytes(batch);
+      if (approxBytes > maxBytes) {
+        throw new ResourceLimitError(
+          `materialized result memory limit exceeded (${approxBytes} > ${maxBytes} bytes)`,
+        );
+      }
+      for (const r of rows) out.push(r);
+    }
+  } finally {
+    await op.close();
+  }
+  return out;
+}
+
+function readRowInto(batch: Batch, logicalRow: number, out: SqlValue[]): void {
+  const phys = batch.selection ? batch.selection[logicalRow]! : logicalRow;
+  for (let c = 0; c < batch.columns.length; c++) {
+    out[c] = getColumnValue(batch.columns[c]!, phys);
+  }
+}
+
+// ---- 個別 BatchOperator 実装 ----
+
+class EmptyOperator implements BatchOperator {
+  open(): void {}
+  async next(): Promise<Batch | null> {
+    return null;
+  }
+  close(): void {}
+}
+
+class ValuesOperator implements BatchOperator {
+  private emitted = false;
+  constructor(
+    private readonly plan: Extract<PhysicalPlan, { kind: "values" }>,
+    private readonly rt: ExecRuntime,
+  ) {}
+  open(): void {
+    this.emitted = false;
+  }
+  async next(): Promise<Batch | null> {
+    if (this.emitted) return null;
+    this.emitted = true;
+    if (this.plan.rows.length === 0) return null;
+    const ctx = buildEvalContext(this.rt);
+    const outRows: SqlValue[][] = [];
+    for (const exprRow of this.plan.rows) {
+      const vals: SqlValue[] = new Array(exprRow.length);
+      for (let c = 0; c < exprRow.length; c++) {
+        vals[c] = await evalExprAsync(exprRow[c]!, [], ctx);
+      }
+      outRows.push(vals);
+    }
+    return fromRows(outRows);
+  }
+  close(): void {}
+}
+
+class TableScanOperator implements BatchOperator {
+  private spanIdx = 0;
+  private iter: AsyncIterator<import("../contracts/phase1").KvEntry> | null = null;
+  private readonly ctx: EvalContext;
+
+  constructor(
+    private readonly plan: Extract<PhysicalPlan, { kind: "table_scan" }>,
+    private readonly rt: ExecRuntime,
+  ) {
+    this.ctx = buildEvalContext(rt);
+  }
+
+  open(): void {
+    this.spanIdx = 0;
+    this.iter = null;
+  }
+
+  async next(): Promise<Batch | null> {
+    const rows: SqlValue[][] = [];
+    while (rows.length < DEFAULT_BATCH_SIZE) {
+      if (!this.iter) {
+        if (this.spanIdx >= this.plan.spans.length) break;
+        const sp = this.plan.spans[this.spanIdx++]!;
+        this.iter = this.rt.txn.scanKv(sp)[Symbol.asyncIterator]();
+      }
+      const step = await this.iter.next();
+      if (step.done) {
+        this.iter = null;
+        continue;
+      }
+      const entry = step.value;
+      if (!this.plan.exactHeaderMatched) {
+        if (!matchesDataHeader(entry.key, this.plan.table.tableId, 0)) continue;
+      }
+      const decoded = decodeTableRowSlots(entry.value, this.plan.table, this.plan.outputSlots);
+      if (this.plan.residualFilter) {
+        const keep = toSqliteBool(await evalExprAsync(this.plan.residualFilter, decoded, this.ctx));
+        if (keep !== true) continue;
+      }
+      rows.push(decoded);
+    }
+    if (rows.length === 0) return null;
+    return fromRows(rows);
+  }
+
+  async close(): Promise<void> {
+    if (this.iter?.return) await this.iter.return();
+    this.iter = null;
+  }
+}
+
+class IndexScanOperator implements BatchOperator {
+  private spanIdx = 0;
+  private iter: AsyncIterator<import("../contracts/phase1").KvEntry> | null = null;
+  private readonly ctx: EvalContext;
+
+  constructor(
+    private readonly plan: Extract<PhysicalPlan, { kind: "index_scan" }>,
+    private readonly rt: ExecRuntime,
+  ) {
+    this.ctx = buildEvalContext(rt);
+  }
+
+  open(): void {
+    this.spanIdx = 0;
+    this.iter = null;
+  }
+
+  async next(): Promise<Batch | null> {
+    const rows: SqlValue[][] = [];
+    while (rows.length < DEFAULT_BATCH_SIZE) {
+      if (!this.iter) {
+        if (this.spanIdx >= this.plan.spans.length) break;
+        const sp = this.plan.spans[this.spanIdx++]!;
+        this.iter = this.rt.txn
+          .scanKv(sp, { reverse: this.plan.reverse })
+          [Symbol.asyncIterator]();
+      }
+      const step = await this.iter.next();
+      if (step.done) {
+        this.iter = null;
+        continue;
+      }
+      const entry = step.value;
+      if (!this.plan.exactHeaderMatched && this.plan.index.kind === "local") {
+        if (!matchesDataHeader(entry.key, this.plan.table.tableId, this.plan.index.indexId)) {
+          continue;
+        }
+      }
+      const decoded = decodeIndexCoveringRow(entry.value, this.plan.index, this.plan.outputMap);
+      if (this.plan.residualFilter) {
+        const keep = toSqliteBool(await evalExprAsync(this.plan.residualFilter, decoded, this.ctx));
+        if (keep !== true) continue;
+      }
+      rows.push(decoded);
+    }
+    if (rows.length === 0) return null;
+    return fromRows(rows);
+  }
+
+  async close(): Promise<void> {
+    if (this.iter?.return) await this.iter.return();
+    this.iter = null;
+  }
+}
+
+/**
+ * 索引引き 1 回の束で batchGet に渡す行キーの上限。当たり 1 件ごとに点読取の RPC を直列に送らず、
+ * 束ねて Region ごとに 1 RPC で読む (DistributedTxnHandle の 1 RPC あたりの上限と揃える)。
+ */
+export const INDEX_LOOKUP_BATCH_SIZE = 256;
+
+class IndexLookupOperator implements BatchOperator {
+  private spanIdx = 0;
+  private iter: AsyncIterator<import("../contracts/phase1").KvEntry> | null = null;
+  private readonly ctx: EvalContext;
+
+  constructor(
+    private readonly plan: Extract<PhysicalPlan, { kind: "index_lookup" }>,
+    private readonly rt: ExecRuntime,
+  ) {
+    this.ctx = buildEvalContext(rt);
+  }
+
+  open(): void {
+    this.spanIdx = 0;
+    this.iter = null;
+  }
+
+  /** 索引を走査順に進め、当たった行キーを最大 max 件集める。空なら索引の終わり。 */
+  private async pullDataKeys(max: number): Promise<Uint8Array[]> {
+    const keys: Uint8Array[] = [];
+    while (keys.length < max) {
+      if (!this.iter) {
+        if (this.spanIdx >= this.plan.spans.length) break;
+        const sp = this.plan.spans[this.spanIdx++]!;
+        this.iter = this.rt.txn
+          .scanKv(sp, { reverse: this.plan.reverse })
+          [Symbol.asyncIterator]();
+      }
+      const step = await this.iter.next();
+      if (step.done) {
+        this.iter = null;
+        continue;
+      }
+      const entry = step.value;
+      if (!this.plan.exactHeaderMatched && this.plan.index.kind === "local") {
+        if (!matchesDataHeader(entry.key, this.plan.table.tableId, this.plan.index.indexId)) {
+          continue;
+        }
+      }
+      keys.push(buildDataRowKeyFromIndexEntry(entry, this.plan.table, this.plan.index));
+    }
+    return keys;
+  }
+
+  async next(): Promise<Batch | null> {
+    const rows: SqlValue[][] = [];
+    while (rows.length < DEFAULT_BATCH_SIZE) {
+      // 出力の束 (DEFAULT_BATCH_SIZE 行) を超えて先読みしない。
+      const dataKeys = await this.pullDataKeys(
+        Math.min(INDEX_LOOKUP_BATCH_SIZE, DEFAULT_BATCH_SIZE - rows.length),
+      );
+      if (dataKeys.length === 0) break;
+      // 値は dataKeys と同じ順 (= 索引の走査順) で返る。束が全て消えた行や条件外でも次の束へ進む。
+      const rawRows = await this.rt.txn.batchGet(dataKeys);
+      for (const rawRow of rawRows) {
+        if (!rawRow) continue;
+        const decoded = decodeTableRowSlots(rawRow, this.plan.table, this.plan.outputSlots);
+        if (this.plan.residualFilter) {
+          const keep = toSqliteBool(await evalExprAsync(this.plan.residualFilter, decoded, this.ctx));
+          if (keep !== true) continue;
+        }
+        rows.push(decoded);
+      }
+    }
+    if (rows.length === 0) return null;
+    return fromRows(rows);
+  }
+
+  async close(): Promise<void> {
+    if (this.iter?.return) await this.iter.return();
+    this.iter = null;
+  }
+}
+
+class CoprocessorScanOperator implements BatchOperator {
+  private iter: AsyncIterator<Batch> | null = null;
+  private fallbackOp: BatchOperator | null = null;
+
+  constructor(
+    private readonly plan: Extract<PhysicalPlan, { kind: "coprocessor_scan" }>,
+    private readonly rt: ExecRuntime,
+  ) {}
+
+  async open(): Promise<void> {
+    // 対象 spans に交差する未確定書込がある場合のみ RYOW 保証のため fallbackPlan へ切替える。
+    if (this.rt.txn.hasStagedWritesIn(this.plan.spans)) {
+      this.fallbackOp = buildOperator(this.plan.fallbackPlan, this.rt);
+      await this.fallbackOp.open();
+      return;
+    }
+    const coproPlan = {
+      ...this.plan.coprocessorPlan,
+      params: this.rt.params,
+      nowMs: this.rt.nowMs,
+      maxMemoryBytes: this.rt.maxMemoryBytes ?? this.plan.coprocessorPlan.maxMemoryBytes,
+    };
+    this.iter = this.rt.txn
+      .execCoprocessor(this.plan.spans, () => coproPlan)
+      [Symbol.asyncIterator]();
+  }
+
+  async next(): Promise<Batch | null> {
+    if (this.fallbackOp) {
+      return this.fallbackOp.next();
+    }
+    if (!this.iter) return null;
+    for (;;) {
+      const step = await this.iter.next();
+      if (step.done) return null;
+      if (step.value.rowCount > 0) return step.value;
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.fallbackOp) {
+      await this.fallbackOp.close();
+      this.fallbackOp = null;
+    }
+    if (this.iter?.return) await this.iter.return();
+    this.iter = null;
+  }
+}
+
+class FilterOperator implements BatchOperator {
+  private readonly ctx: EvalContext;
+  private readonly hasSub: boolean;
+
+  constructor(
+    private readonly child: BatchOperator,
+    private readonly predicate: BoundExpr,
+    rt: ExecRuntime,
+  ) {
+    this.ctx = buildEvalContext(rt);
+    this.hasSub = exprContainsSubquery(predicate);
+  }
+
+  async open(): Promise<void> {
+    await this.child.open();
+  }
+
+  async next(): Promise<Batch | null> {
+    for (;;) {
+      const batch = await this.child.next();
+      if (!batch) return null;
+      if (batch.rowCount === 0) continue;
+      if (!this.hasSub) {
+        const filtered = filterBatchSync(batch, this.predicate, this.ctx);
+        if (filtered.rowCount > 0) return filtered;
+        continue;
+      }
+      const passed: number[] = [];
+      const scratch: SqlValue[] = new Array(batch.columns.length);
+      for (let r = 0; r < batch.rowCount; r++) {
+        readRowInto(batch, r, scratch);
+        const v = await evalExprAsync(this.predicate, scratch, this.ctx);
+        if (toSqliteBool(v) === true) passed.push(r);
+      }
+      if (passed.length > 0) {
+        return withSelection(batch, new Uint32Array(passed));
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.child.close();
+  }
+}
+
+class ProjectOperator implements BatchOperator {
+  private readonly ctx: EvalContext;
+  private readonly hasSub: boolean;
+
+  constructor(
+    private readonly child: BatchOperator,
+    private readonly exprs: readonly BoundExpr[],
+    rt: ExecRuntime,
+  ) {
+    this.ctx = buildEvalContext(rt);
+    this.hasSub = exprs.some(exprContainsSubquery);
+  }
+
+  async open(): Promise<void> {
+    await this.child.open();
+  }
+
+  async next(): Promise<Batch | null> {
+    const batch = await this.child.next();
+    if (!batch) return null;
+    if (!this.hasSub) {
+      return projectBatchSync(batch, this.exprs, this.ctx);
+    }
+    const rows: SqlValue[][] = new Array(batch.rowCount);
+    const scratch: SqlValue[] = new Array(batch.columns.length);
+    for (let r = 0; r < batch.rowCount; r++) {
+      readRowInto(batch, r, scratch);
+      const outRow: SqlValue[] = new Array(this.exprs.length);
+      for (let c = 0; c < this.exprs.length; c++) {
+        outRow[c] = await evalExprAsync(this.exprs[c]!, scratch, this.ctx);
+      }
+      rows[r] = outRow;
+    }
+    return fromRows(rows);
+  }
+
+  async close(): Promise<void> {
+    await this.child.close();
+  }
+}
+
+/** HashJoin キーの SQLite 親和性正規化 (左右両側に同じ比較親和性 `comparisonAffinity` を適用)。 */
+function coerceHashJoinSide(
+  val: SqlValue,
+  myAff: Affinity | null,
+  otherAff: Affinity | null,
+): SqlValue {
+  return applyComparisonAffinity(val, comparisonAffinity(myAff, otherAff));
+}
+
+/** 右 (build) 側の 1 行。`inNull` は ANTI_NULL_AWARE で IN 値が NULL の行。 */
+interface HashBuildEntry {
+  readonly row: SqlValue[] | null;
+  readonly keys: SqlValue[];
+  readonly inNull: boolean;
+}
+
+class HashJoinOperator implements BatchOperator {
+  private hashTable = new Map<string, HashBuildEntry[]>();
+  /** ANTI_NULL_AWARE: 相関の鍵だけで引く表 (IN 値が NULL の行も含む)。 */
+  private corrTable = new Map<string, HashBuildEntry[]>();
+  private built = false;
+  private outBuf: SqlValue[][] = [];
+  private outCursor = 0;
+  private leftOp: BatchOperator;
+  private rightOp: BatchOperator;
+  private readonly ctx: EvalContext;
+  private readonly maxBytes: number;
+  private readonly semi: boolean;
+  /** lazyBuild で先に読んだ左の 1 バッチ。 */
+  private pendingLeft: Batch | null = null;
+
+  constructor(
+    private readonly plan: Extract<PhysicalPlan, { kind: "hash_join" }>,
+    rt: ExecRuntime,
+  ) {
+    this.leftOp = buildOperator(plan.left, rt);
+    this.rightOp = buildOperator(plan.right, rt);
+    this.ctx = buildEvalContext(rt);
+    this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
+    this.semi = plan.joinType === "SEMI" || plan.joinType === "ANTI" || plan.joinType === "ANTI_NULL_AWARE";
+  }
+
+  async open(): Promise<void> {
+    this.hashTable.clear();
+    this.corrTable.clear();
+    this.built = false;
+    this.outBuf = [];
+    this.outCursor = 0;
+    this.pendingLeft = null;
+    await this.leftOp.open();
+    await this.rightOp.open();
+  }
+
+  private async buildRight(): Promise<void> {
+    if (this.built) return;
+    this.built = true;
+    const kLen = this.plan.rightKeys.length;
+    const nullAware = this.plan.joinType === "ANTI_NULL_AWARE";
+    const corrLen = nullAware ? kLen - 1 : kLen;
+    // 準結合で残差条件が無ければ右の行そのものは要らない (鍵だけ持つ)。
+    const keepRows = !this.semi || this.plan.residualCondition !== undefined;
+    let approxBytes = 0;
+    const charge = (n: number) => {
+      approxBytes += n;
+      if (approxBytes > this.maxBytes) {
+        throw new ResourceLimitError(
+          `hash join build memory limit exceeded (${approxBytes} > ${this.maxBytes} bytes)`,
+        );
+      }
+    };
+    for (;;) {
+      const batch = await this.rightOp.next();
+      if (!batch) break;
+      if (keepRows) charge(estimateBytes(batch));
+      const rows = toRows(batch);
+      for (const rRow of rows) {
+        const rawKeys: SqlValue[] = new Array(kLen);
+        const normKeys: SqlValue[] = new Array(kLen);
+        let corrNull = false;
+        let inNull = false;
+        for (let i = 0; i < kLen; i++) {
+          const v = evalExprSync(this.plan.rightKeys[i]!, rRow, this.ctx);
+          if (v === null) {
+            if (nullAware && i === kLen - 1) {
+              inNull = true;
+              rawKeys[i] = null;
+              normKeys[i] = null;
+              continue;
+            }
+            corrNull = true;
+            break;
+          }
+          rawKeys[i] = v;
+          const aff = this.plan.keyAffinities[i]!;
+          normKeys[i] = coerceHashJoinSide(v, aff.right, aff.left);
+        }
+        // 相関の鍵が NULL の行はどの左の行とも一致しない (`=` が NULL)。
+        if (corrNull) continue;
+        const entry: HashBuildEntry = { row: keepRows ? rRow : null, keys: rawKeys, inNull };
+        if (!keepRows) charge(estimateRowBytes(rawKeys));
+        if (nullAware) {
+          const cKey = tupleHashKey(normKeys.slice(0, corrLen), this.plan.keyCollations.slice(0, corrLen));
+          let cb = this.corrTable.get(cKey);
+          if (!cb) {
+            cb = [];
+            this.corrTable.set(cKey, cb);
+            charge(64 + cKey.length * 2);
+          }
+          cb.push(entry);
+          if (inNull) continue;
+        }
+        const hKey = tupleHashKey(normKeys, this.plan.keyCollations);
+        let bucket = this.hashTable.get(hKey);
+        if (!bucket) {
+          bucket = [];
+          this.hashTable.set(hKey, bucket);
+          charge(64 + hKey.length * 2);
+        }
+        bucket.push(entry);
+      }
+    }
+  }
+
+  /** 右の候補が左の鍵 (先頭 n 個) と SQLite の `=` で一致するか。 */
+  private keysEqual(lKeys: readonly SqlValue[], cand: HashBuildEntry, n: number): boolean {
+    for (let i = 0; i < n; i++) {
+      const aff = this.plan.keyAffinities[i]!;
+      const rv = cand.keys[i] ?? null;
+      const lv = lKeys[i] ?? null;
+      if (lv === null || rv === null) return false;
+      if (compareWithAffinity(lv, rv, aff.left, aff.right, this.plan.keyCollations[i]!) !== 0) return false;
+    }
+    return true;
+  }
+
+  private async nextLeftBatch(): Promise<Batch | null> {
+    if (this.pendingLeft) {
+      const b = this.pendingLeft;
+      this.pendingLeft = null;
+      return b;
+    }
+    return this.leftOp.next();
+  }
+
+  async next(): Promise<Batch | null> {
+    if (!this.built && this.plan.lazyBuild) {
+      // 左が空なら右を評価しない (入れ子の相関評価と同じく、内側の走査・誤り・資源上限を起こさない)。
+      let first: Batch | null;
+      do {
+        first = await this.leftOp.next();
+      } while (first && first.rowCount === 0);
+      if (!first) return null;
+      this.pendingLeft = first;
+    }
+    await this.buildRight();
+    const kLen = this.plan.leftKeys.length;
+    const rightWidth = this.plan.right.schema.length;
+    const nullRight: SqlValue[] = Array.from({ length: rightWidth }, () => null);
+    const joinType = this.plan.joinType;
+    const nullAware = joinType === "ANTI_NULL_AWARE";
+
+    while (this.outBuf.length - this.outCursor < DEFAULT_BATCH_SIZE) {
+      const batch = await this.nextLeftBatch();
+      if (!batch) break;
+      const leftRows = toRows(batch);
+      for (const lRow of leftRows) {
+        const rawLKeys: SqlValue[] = new Array(kLen);
+        const normLKeys: SqlValue[] = new Array(kLen);
+        let hasNull = false;
+        for (let i = 0; i < kLen; i++) {
+          const v = evalExprSync(this.plan.leftKeys[i]!, lRow, this.ctx);
+          rawLKeys[i] = v;
+          if (v === null) {
+            hasNull = true;
+            normLKeys[i] = null;
+            continue;
+          }
+          const aff = this.plan.keyAffinities[i]!;
+          normLKeys[i] = coerceHashJoinSide(v, aff.left, aff.right);
+        }
+
+        if (nullAware) {
+          if (this.passesNotIn(rawLKeys, normLKeys, kLen)) this.outBuf.push(lRow);
+          continue;
+        }
+
+        let matchedAny = false;
+        if (!hasNull) {
+          const hKey = tupleHashKey(normLKeys, this.plan.keyCollations);
+          const bucket = this.hashTable.get(hKey);
+          if (bucket) {
+            for (const cand of bucket) {
+              if (!this.keysEqual(rawLKeys, cand, kLen)) continue;
+              const combined = cand.row ? [...lRow, ...cand.row] : lRow;
+              if (this.plan.residualCondition) {
+                const ok = toSqliteBool(
+                  await evalExprAsync(this.plan.residualCondition, combined, this.ctx),
+                );
+                if (ok !== true) continue;
+              }
+              matchedAny = true;
+              if (this.semi) break;
+              this.outBuf.push(combined);
+            }
+          }
+        }
+        if (joinType === "SEMI") {
+          if (matchedAny) this.outBuf.push(lRow);
+        } else if (joinType === "ANTI") {
+          if (!matchedAny) this.outBuf.push(lRow);
+        } else if (!matchedAny && joinType === "LEFT") {
+          this.outBuf.push([...lRow, ...nullRight]);
+        }
+      }
+    }
+
+    const avail = this.outBuf.length - this.outCursor;
+    if (avail <= 0) return null;
+    const take = Math.min(avail, DEFAULT_BATCH_SIZE);
+    const chunk = this.outBuf.slice(this.outCursor, this.outCursor + take);
+    this.outCursor += take;
+    if (this.outCursor >= this.outBuf.length) {
+      this.outBuf = [];
+      this.outCursor = 0;
+    }
+    return fromRows(chunk);
+  }
+
+  /**
+   * `lhs NOT IN (SELECT v ... WHERE corr)` が真か (WHERE で行を残すか)。最後の鍵が IN の値。
+   * S = 相関の鍵で一致する右の行。S が空なら真。lhs が NULL・S に一致する値がある・S に NULL がある、なら偽か NULL。
+   */
+  private passesNotIn(rawLKeys: readonly SqlValue[], normLKeys: readonly SqlValue[], kLen: number): boolean {
+    const corrLen = kLen - 1;
+    for (let i = 0; i < corrLen; i++) if (rawLKeys[i] === null) return true;
+    const cKey = tupleHashKey(normLKeys.slice(0, corrLen), this.plan.keyCollations.slice(0, corrLen));
+    const group = (this.corrTable.get(cKey) ?? []).filter((c) => this.keysEqual(rawLKeys, c, corrLen));
+    if (group.length === 0) return true;
+    if (rawLKeys[kLen - 1] === null) return false;
+    const bucket = this.hashTable.get(tupleHashKey(normLKeys, this.plan.keyCollations)) ?? [];
+    if (bucket.some((c) => this.keysEqual(rawLKeys, c, kLen))) return false;
+    return !group.some((c) => c.inNull);
+  }
+
+  async close(): Promise<void> {
+    await this.leftOp.close();
+    await this.rightOp.close();
+    this.hashTable.clear();
+    this.corrTable.clear();
+  }
+}
+
+class NestedLoopJoinOperator implements BatchOperator {
+  private rightRows: SqlValue[][] = [];
+  private rightLoaded = false;
+  private leftOp: BatchOperator;
+  private rightOp: BatchOperator;
+  private outBuf: SqlValue[][] = [];
+  private outCursor = 0;
+  private readonly ctx: EvalContext;
+  private readonly maxBytes: number;
+
+  constructor(
+    private readonly plan: Extract<PhysicalPlan, { kind: "nested_loop_join" }>,
+    rt: ExecRuntime,
+  ) {
+    this.leftOp = buildOperator(plan.left, rt);
+    this.rightOp = buildOperator(plan.right, rt);
+    this.ctx = buildEvalContext(rt);
+    this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
+  }
+
+  async open(): Promise<void> {
+    this.rightRows = [];
+    this.rightLoaded = false;
+    this.outBuf = [];
+    this.outCursor = 0;
+    await this.leftOp.open();
+    await this.rightOp.open();
+  }
+
+  async next(): Promise<Batch | null> {
+    if (!this.rightLoaded) {
+      this.rightLoaded = true;
+      let approxBytes = 0;
+      for (;;) {
+        const rb = await this.rightOp.next();
+        if (!rb) break;
+        approxBytes += estimateBytes(rb);
+        if (approxBytes > this.maxBytes) {
+          throw new ResourceLimitError(
+            `nested loop join memory limit exceeded (${approxBytes} > ${this.maxBytes} bytes)`,
+          );
+        }
+        for (const r of toRows(rb)) this.rightRows.push(r);
+      }
+    }
+
+    const rightWidth = this.plan.right.schema.length;
+    const nullRight: SqlValue[] = Array.from({ length: rightWidth }, () => null);
+
+    while (this.outBuf.length - this.outCursor < DEFAULT_BATCH_SIZE) {
+      const lb = await this.leftOp.next();
+      if (!lb) break;
+      const leftRows = toRows(lb);
+      for (const lRow of leftRows) {
+        let matchedAny = false;
+        for (const rRow of this.rightRows) {
+          const combined = [...lRow, ...rRow];
+          if (this.plan.condition) {
+            const ok = toSqliteBool(await evalExprAsync(this.plan.condition, combined, this.ctx));
+            if (ok !== true) continue;
+          }
+          matchedAny = true;
+          this.outBuf.push(combined);
+        }
+        if (!matchedAny && this.plan.joinType === "LEFT") {
+          this.outBuf.push([...lRow, ...nullRight]);
+        }
+      }
+    }
+
+    const avail = this.outBuf.length - this.outCursor;
+    if (avail <= 0) return null;
+    const take = Math.min(avail, DEFAULT_BATCH_SIZE);
+    const chunk = this.outBuf.slice(this.outCursor, this.outCursor + take);
+    this.outCursor += take;
+    if (this.outCursor >= this.outBuf.length) {
+      this.outBuf = [];
+      this.outCursor = 0;
+    }
+    return fromRows(chunk);
+  }
+
+  async close(): Promise<void> {
+    await this.leftOp.close();
+    await this.rightOp.close();
+    this.rightRows = [];
+  }
+}
+
+class HashAggOperator implements BatchOperator {
+  private childOp: BatchOperator | null = null;
+  private effectiveMode: "full" | "final" = "full";
+  private emitted = false;
+  private readonly ctx: EvalContext;
+  private readonly maxBytes: number;
+
+  constructor(
+    private readonly plan: Extract<PhysicalPlan, { kind: "hash_agg" }>,
+    private readonly rt: ExecRuntime,
+  ) {
+    this.ctx = buildEvalContext(rt);
+    this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
+  }
+
+  async open(): Promise<void> {
+    this.emitted = false;
+    // 2 段階集約 (mode === "final") でも対象 spans に未確定書込がある場合のみ
+    // RYOW 確保のため fallbackPlan から生行を受け取って full 集約へ切替える。
+    if (
+      this.plan.mode === "final" &&
+      this.plan.input.kind === "coprocessor_scan" &&
+      this.rt.txn.hasStagedWritesIn(this.plan.input.spans)
+    ) {
+      this.effectiveMode = "full";
+      this.childOp = buildOperator(this.plan.input.fallbackPlan, this.rt);
+    } else {
+      this.effectiveMode = this.plan.mode;
+      this.childOp = buildOperator(this.plan.input, this.rt);
+    }
+    await this.childOp.open();
+  }
+
+  async next(): Promise<Batch | null> {
+    if (this.emitted || !this.childOp) return null;
+    this.emitted = true;
+
+    const makeState = () =>
+      new SyncHashAggState(
+        this.plan.groupBy,
+        this.plan.groupCollations,
+        this.plan.aggregates,
+        this.plan.bareExprs,
+        this.plan.hasGroupBy,
+        this.maxBytes,
+      );
+
+    let state = makeState();
+    const canFallback =
+      this.effectiveMode === "final" &&
+      this.plan.input.kind === "coprocessor_scan" &&
+      this.plan.input.coprocessorPlan.partialAgg !== undefined &&
+      this.plan.input.fallbackPlan.kind !== "empty";
+
+    const ok = await this.drainInto(state, canFallback);
+    if (!ok) {
+      // Region 単体の部分集約出力が 1 RPC 上限 (16 MiB) を超えた。
+      // 規則 4 (配置非依存) のため、1 MiB ページ分割走査 (fallbackPlan) へ切り替えて
+      // Worker 側の配置非依存メモリ上限 (32 MiB) で全集約を行う。
+      await this.childOp.close();
+      this.effectiveMode = "full";
+      this.childOp = buildOperator(
+        (this.plan.input as Extract<PhysicalPlan, { kind: "coprocessor_scan" }>).fallbackPlan,
+        this.rt,
+      );
+      await this.childOp.open();
+      state = makeState();
+      await this.drainInto(state, false);
+    }
+
+    const finalBatch = state.emitFinalBatch();
+    return finalBatch.rowCount === 0 ? null : finalBatch;
+  }
+
+  /** childOp を最後まで読み state へ流し込む。押し下げ超過で切替可能なら false を返す。 */
+  private async drainInto(state: SyncHashAggState, allowFallback: boolean): Promise<boolean> {
+    const hasSub =
+      this.effectiveMode === "full" &&
+      (this.plan.groupBy.some(exprContainsSubquery) ||
+        this.plan.bareExprs.some(exprContainsSubquery) ||
+        this.plan.aggregates.some(
+          (a) =>
+            a.args.some(exprContainsSubquery) ||
+            (a.filter !== undefined && exprContainsSubquery(a.filter)),
+        ));
+
+    for (;;) {
+      let batch: Batch | null;
+      try {
+        batch = await this.childOp!.next();
+      } catch (e) {
+        if (allowFallback && e instanceof ResourceLimitError) return false;
+        throw e;
+      }
+      if (!batch) return true;
+      if (batch.rowCount === 0) continue;
+      if (this.effectiveMode === "final") {
+        state.mergePartialBatch(batch);
+      } else if (!hasSub) {
+        state.feedBatch(batch, this.ctx);
+      } else {
+        const rows = toRows(batch);
+        for (const row of rows) {
+          await this.feedRowAsync(state, row);
+        }
+      }
+    }
+  }
+
+  private async feedRowAsync(state: SyncHashAggState, row: SqlValue[]): Promise<void> {
+    const gVals: SqlValue[] = new Array(this.plan.groupBy.length);
+    for (let i = 0; i < this.plan.groupBy.length; i++) {
+      gVals[i] = await evalExprAsync(this.plan.groupBy[i]!, row, this.ctx);
+    }
+    const bareVals: SqlValue[] = new Array(this.plan.bareExprs.length);
+    for (let i = 0; i < this.plan.bareExprs.length; i++) {
+      bareVals[i] = await evalExprAsync(this.plan.bareExprs[i]!, row, this.ctx);
+    }
+    const evaledArgs: SqlValue[][] = [];
+    const filterPassed: boolean[] = [];
+    for (const agg of this.plan.aggregates) {
+      if (agg.filter) {
+        const ok = toSqliteBool(await evalExprAsync(agg.filter, row, this.ctx));
+        filterPassed.push(ok === true);
+      } else {
+        filterPassed.push(true);
+      }
+      if (agg.isStar) {
+        evaledArgs.push([]);
+      } else {
+        const vals: SqlValue[] = new Array(agg.args.length);
+        for (let a = 0; a < agg.args.length; a++) {
+          vals[a] = await evalExprAsync(agg.args[a]!, row, this.ctx);
+        }
+        evaledArgs.push(vals);
+      }
+    }
+    state.feedResolvedRow(gVals, bareVals, evaledArgs, filterPassed);
+  }
+
+  async close(): Promise<void> {
+    if (this.childOp) await this.childOp.close();
+    this.childOp = null;
+  }
+}
+
+class SortOperator implements BatchOperator {
+  private sortedRows: SqlValue[][] = [];
+  private cursor = 0;
+  private loaded = false;
+  private readonly ctx: EvalContext;
+  private readonly hasSub: boolean;
+  private readonly maxBytes: number;
+
+  constructor(
+    private readonly child: BatchOperator,
+    private readonly orderBy: readonly OrderByItem[],
+    rt: ExecRuntime,
+  ) {
+    this.ctx = buildEvalContext(rt);
+    this.hasSub = orderBy.some((o) => exprContainsSubquery(o.expr));
+    this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
+  }
+
+  async open(): Promise<void> {
+    this.sortedRows = [];
+    this.cursor = 0;
+    this.loaded = false;
+    await this.child.open();
+  }
+
+  async next(): Promise<Batch | null> {
+    if (!this.loaded) {
+      this.loaded = true;
+      const entries: { row: SqlValue[]; keys: SqlValue[]; seq: number }[] = [];
+      let seq = 0;
+      let approxBytes = 0;
+      for (;;) {
+        const batch = await this.child.next();
+        if (!batch) break;
+        approxBytes += estimateBytes(batch);
+        if (approxBytes > this.maxBytes) {
+          throw new ResourceLimitError(
+            `sort memory limit exceeded (${approxBytes} > ${this.maxBytes} bytes)`,
+          );
+        }
+        const rows = toRows(batch);
+        for (const row of rows) {
+          const keys: SqlValue[] = new Array(this.orderBy.length);
+          for (let k = 0; k < this.orderBy.length; k++) {
+            keys[k] = this.hasSub
+              ? await evalExprAsync(this.orderBy[k]!.expr, row, this.ctx)
+              : evalExprSync(this.orderBy[k]!.expr, row, this.ctx);
+          }
+          approxBytes += estimateRowBytes(keys);
+          entries.push({ row, keys, seq: seq++ });
+        }
+        if (approxBytes > this.maxBytes) {
+          throw new ResourceLimitError(
+            `sort memory limit exceeded (${approxBytes} > ${this.maxBytes} bytes)`,
+          );
+        }
+      }
+      entries.sort((a, b) => {
+        const cmp = compareOrderByKeys(a.keys, b.keys, this.orderBy);
+        return cmp !== 0 ? cmp : a.seq - b.seq;
+      });
+      this.sortedRows = entries.map((e) => e.row);
+    }
+
+    if (this.cursor >= this.sortedRows.length) return null;
+    const chunk = this.sortedRows.slice(this.cursor, this.cursor + DEFAULT_BATCH_SIZE);
+    this.cursor += chunk.length;
+    return fromRows(chunk);
+  }
+
+  async close(): Promise<void> {
+    await this.child.close();
+    this.sortedRows = [];
+  }
+}
+
+class TopNOperator implements BatchOperator {
+  private emitted = false;
+  private childOp: BatchOperator;
+  private readonly ctx: EvalContext;
+  private readonly hasSub: boolean;
+  private readonly maxBytes: number;
+
+  constructor(
+    private readonly initialChild: BatchOperator,
+    private readonly plan: Extract<PhysicalPlan, { kind: "top_n" }>,
+    private readonly rt: ExecRuntime,
+  ) {
+    this.childOp = initialChild;
+    this.ctx = buildEvalContext(rt);
+    this.hasSub = plan.orderBy.some((o) => exprContainsSubquery(o.expr));
+    this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
+  }
+
+  async open(): Promise<void> {
+    this.emitted = false;
+    this.childOp = this.initialChild;
+    await this.childOp.open();
+  }
+
+  async next(): Promise<Batch | null> {
+    if (this.emitted) return null;
+    this.emitted = true;
+    const cap = this.plan.limit + this.plan.offset;
+    if (this.plan.limit <= 0) return null;
+    let state = new SyncTopNState(this.plan.orderBy, cap, this.maxBytes);
+    const canFallback =
+      this.plan.input.kind === "coprocessor_scan" &&
+      this.plan.input.coprocessorPlan.topN !== undefined &&
+      this.plan.input.fallbackPlan.kind !== "empty";
+
+    const ok = await this.drainInto(state, canFallback);
+    if (!ok) {
+      // Region 単体の上位 N 件押し下げ出力が 1 RPC 上限 (16 MiB) を超えた。
+      // 規則 4 (配置非依存) のため、topN を外した 1 MiB ページ分割 Coprocessor 走査へ切り替え、
+      // Worker 側の配置非依存メモリ上限 (32 MiB) で上位 N 件を確定する。
+      await this.childOp.close();
+      const input = this.plan.input as Extract<PhysicalPlan, { kind: "coprocessor_scan" }>;
+      const { topN: _drop, ...streamingCopro } = input.coprocessorPlan;
+      this.childOp = buildOperator({ ...input, coprocessorPlan: streamingCopro }, this.rt);
+      await this.childOp.open();
+      state = new SyncTopNState(this.plan.orderBy, cap, this.maxBytes);
+      await this.drainInto(state, false);
+    }
+
+    const out = state.emitBatch(this.plan.offset, this.plan.schema.length);
+    return out.rowCount === 0 ? null : out;
+  }
+
+  private async drainInto(state: SyncTopNState, allowFallback: boolean): Promise<boolean> {
+    for (;;) {
+      let batch: Batch | null;
+      try {
+        batch = await this.childOp.next();
+      } catch (e) {
+        if (allowFallback && e instanceof ResourceLimitError) return false;
+        throw e;
+      }
+      if (!batch) return true;
+      if (batch.rowCount === 0) continue;
+      if (!this.hasSub) {
+        state.feedBatch(batch, this.ctx);
+      } else {
+        for (const row of toRows(batch)) {
+          const keys: SqlValue[] = new Array(this.plan.orderBy.length);
+          for (let k = 0; k < this.plan.orderBy.length; k++) {
+            keys[k] = await evalExprAsync(this.plan.orderBy[k]!.expr, row, this.ctx);
+          }
+          state.feedRow(row, keys);
+        }
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.childOp.close();
+  }
+}
+
+class LimitOperator implements BatchOperator {
+  private limitNum = -1;
+  private offsetNum = 0;
+  private skipped = 0;
+  private emitted = 0;
+  private initialized = false;
+  private readonly ctx: EvalContext;
+
+  constructor(
+    private readonly child: BatchOperator,
+    private readonly limitExpr: BoundExpr,
+    private readonly offsetExpr: BoundExpr | undefined,
+    rt: ExecRuntime,
+  ) {
+    this.ctx = buildEvalContext(rt);
+  }
+
+  async open(): Promise<void> {
+    this.skipped = 0;
+    this.emitted = 0;
+    this.initialized = false;
+    await this.child.open();
+  }
+
+  private async initBounds(): Promise<void> {
+    if (this.initialized) return;
+    this.initialized = true;
+    const lv = await evalExprAsync(this.limitExpr, [], this.ctx);
+    if (lv === null) {
+      this.limitNum = -1;
+    } else {
+      const n = Number(castToInt64(lv));
+      this.limitNum = n < 0 ? -1 : n;
+    }
+    if (this.offsetExpr) {
+      const ov = await evalExprAsync(this.offsetExpr, [], this.ctx);
+      if (ov === null) {
+        this.offsetNum = 0;
+      } else {
+        const n = Number(castToInt64(ov));
+        this.offsetNum = n < 0 ? 0 : n;
+      }
+    } else {
+      this.offsetNum = 0;
+    }
+  }
+
+  async next(): Promise<Batch | null> {
+    await this.initBounds();
+    if (this.limitNum === 0) return null;
+    if (this.limitNum > 0 && this.emitted >= this.limitNum) return null;
+
+    for (;;) {
+      const batch = await this.child.next();
+      if (!batch) return null;
+      if (batch.rowCount === 0) continue;
+
+      let start = 0;
+      if (this.skipped < this.offsetNum) {
+        const needSkip = this.offsetNum - this.skipped;
+        if (batch.rowCount <= needSkip) {
+          this.skipped += batch.rowCount;
+          continue;
+        }
+        start = needSkip;
+        this.skipped = this.offsetNum;
+      }
+
+      const avail = batch.rowCount - start;
+      const take =
+        this.limitNum < 0 ? avail : Math.min(avail, this.limitNum - this.emitted);
+      if (take <= 0) return null;
+      this.emitted += take;
+      return slice(batch, start, take);
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.child.close();
+  }
+}
+
+class DistinctOperator implements BatchOperator {
+  private readonly seen = new Set<string>();
+  private readonly collations: readonly Collation[];
+  private readonly keyCount: number;
+  private readonly maxBytes: number;
+  private approxBytes = 0;
+
+  constructor(
+    private readonly child: BatchOperator,
+    plan: Extract<PhysicalPlan, { kind: "distinct" }>,
+    rt: ExecRuntime,
+  ) {
+    this.keyCount = plan.keyCount ?? plan.schema.length;
+    this.collations = plan.schema.slice(0, this.keyCount).map((c) => c.collation);
+    this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
+  }
+
+  async open(): Promise<void> {
+    this.seen.clear();
+    this.approxBytes = 0;
+    await this.child.open();
+  }
+
+  async next(): Promise<Batch | null> {
+    for (;;) {
+      const batch = await this.child.next();
+      if (!batch) return null;
+      if (batch.rowCount === 0) continue;
+      const keep: number[] = [];
+      const scratch: SqlValue[] = new Array(batch.columns.length);
+      const keyWidth = Math.min(this.keyCount, batch.columns.length);
+      for (let r = 0; r < batch.rowCount; r++) {
+        readRowInto(batch, r, scratch);
+        const keyVals = keyWidth === scratch.length ? scratch : scratch.slice(0, keyWidth);
+        const key = tupleHashKey(keyVals, this.collations);
+        if (!this.seen.has(key)) {
+          this.seen.add(key);
+          this.approxBytes += 48 + key.length * 2;
+          if (this.approxBytes > this.maxBytes) {
+            throw new ResourceLimitError(
+              `distinct memory limit exceeded (${this.approxBytes} > ${this.maxBytes} bytes)`,
+            );
+          }
+          keep.push(r);
+        }
+      }
+      if (keep.length > 0) return withSelection(batch, new Uint32Array(keep));
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.child.close();
+    this.seen.clear();
+  }
+}
+
+class CompoundOperator implements BatchOperator {
+  private leftOp: BatchOperator;
+  private rightOp: BatchOperator;
+  private rows: SqlValue[][] | null = null;
+  private cursor = 0;
+  private readonly collations: readonly Collation[];
+  private readonly maxBytes: number;
+
+  constructor(
+    private readonly plan: Extract<PhysicalPlan, { kind: "compound" }>,
+    rt: ExecRuntime,
+  ) {
+    this.leftOp = buildOperator(plan.left, rt);
+    this.rightOp = buildOperator(plan.right, rt);
+    this.collations = plan.schema.map((c) => c.collation);
+    this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
+  }
+
+  async open(): Promise<void> {
+    this.rows = null;
+    this.cursor = 0;
+    await this.leftOp.open();
+    await this.rightOp.open();
+  }
+
+  /** 照合で等しい行を 1 つにまとめ、後から来た行を残す (位置は最初に現れたところ)。 */
+  private lastByKey(rows: readonly SqlValue[][]): Map<string, SqlValue[]> {
+    const kept = new Map<string, SqlValue[]>();
+    for (const r of rows) kept.set(tupleHashKey(r, this.collations), r);
+    return kept;
+  }
+
+  private async drain(op: BatchOperator, budget: { bytes: number }): Promise<SqlValue[][]> {
+    const out: SqlValue[][] = [];
+    for (;;) {
+      const b = await op.next();
+      if (!b) break;
+      budget.bytes += estimateBytes(b);
+      if (budget.bytes > this.maxBytes) {
+        throw new ResourceLimitError(
+          `compound memory limit exceeded (${budget.bytes} > ${this.maxBytes} bytes)`,
+        );
+      }
+      for (const r of toRows(b)) out.push(r);
+    }
+    return out;
+  }
+
+  async next(): Promise<Batch | null> {
+    if (this.rows === null) {
+      const budget = { bytes: 0 };
+      const leftRows = await this.drain(this.leftOp, budget);
+      const rightRows = await this.drain(this.rightOp, budget);
+
+      switch (this.plan.op) {
+        case "UNION ALL":
+          this.rows = [...leftRows, ...rightRows];
+          break;
+        // UNION / INTERSECT / EXCEPT の重複排除は SQLite と同じく、照合で等しい行のうち後から来た行を残す
+        // (SQLite は一時索引へ上書き挿入する)。順序は最初に現れた位置のまま (ORDER BY が無ければ順序は任意)。
+        case "UNION": {
+          const kept = this.lastByKey(leftRows);
+          for (const r of rightRows) kept.set(tupleHashKey(r, this.collations), r);
+          this.rows = [...kept.values()];
+          break;
+        }
+        case "INTERSECT":
+        case "EXCEPT": {
+          const rightKeys = new Set<string>(rightRows.map((r) => tupleHashKey(r, this.collations)));
+          const wantInRight = this.plan.op === "INTERSECT";
+          const out: SqlValue[][] = [];
+          for (const [k, r] of this.lastByKey(leftRows)) {
+            if (rightKeys.has(k) === wantInRight) out.push(r);
+          }
+          this.rows = out;
+          break;
+        }
+      }
+    }
+
+    if (this.cursor >= this.rows.length) return null;
+    const chunk = this.rows.slice(this.cursor, this.cursor + DEFAULT_BATCH_SIZE);
+    this.cursor += chunk.length;
+    return fromRows(chunk);
+  }
+
+  async close(): Promise<void> {
+    await this.leftOp.close();
+    await this.rightOp.close();
+    this.rows = null;
+  }
+}
+
+// ---- 演算子ツリービルダー ----
+
+export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime): BatchOperator {
+  switch (plan.kind) {
+    case "empty":
+      return new EmptyOperator();
+    case "values":
+      return new ValuesOperator(plan, rt);
+    case "table_scan":
+      return new TableScanOperator(plan, rt);
+    case "index_scan":
+      return new IndexScanOperator(plan, rt);
+    case "index_lookup":
+      return new IndexLookupOperator(plan, rt);
+    case "coprocessor_scan":
+      return new CoprocessorScanOperator(plan, rt);
+    case "filter":
+      return new FilterOperator(buildOperator(plan.input, rt), plan.predicate, rt);
+    case "project":
+      return new ProjectOperator(buildOperator(plan.input, rt), plan.exprs, rt);
+    case "hash_join":
+      return new HashJoinOperator(plan, rt);
+    case "nested_loop_join":
+      return new NestedLoopJoinOperator(plan, rt);
+    case "hash_agg":
+      return new HashAggOperator(plan, rt);
+    case "sort":
+      return new SortOperator(buildOperator(plan.input, rt), plan.orderBy, rt);
+    case "top_n":
+      return new TopNOperator(buildOperator(plan.input, rt), plan, rt);
+    case "limit":
+      return new LimitOperator(buildOperator(plan.input, rt), plan.limit, plan.offset, rt);
+    case "distinct":
+      return new DistinctOperator(buildOperator(plan.input, rt), plan, rt);
+    case "compound":
+      return new CompoundOperator(plan, rt);
+    case "window":
+      return new WindowOperator(
+        buildOperator(plan.input, rt),
+        plan,
+        buildEvalContext(rt),
+        rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES,
+      );
+  }
+}
+
+export { compareValues, emptyBatch };

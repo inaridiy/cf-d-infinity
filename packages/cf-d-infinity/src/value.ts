@@ -1,374 +1,428 @@
-// 値の格納の型 (計画書の不変条件 11) と、その符号 (docs/design-values.md の「値の型と符号」)。
+// SQLite 厳密 5 記憶クラス (NULL / INTEGER / REAL / TEXT / BLOB) と比較・照合順序・型親和性。
 //
-// Value (src/types.ts) の JS の型が、SQLite の格納の型である。bigint は INTEGER (-2^63 から 2^63 - 1)、number は REAL
-// (整数の値でも REAL)、string は TEXT、Uint8Array は BLOB、null は NULL。
-//
-// 束縛するときは、SQLite ごとに数の束縛の仕方が違う。DO の SQLite (と、シミュレータの node:sqlite) は JS の数をすべて REAL として
-// 束縛し、BigInt は束縛できない。sql.js (Worker の SQLite) は 32 ビットに収まる整数の値の数を INTEGER として束縛し、BigInt を TEXT と
-// して束縛する。どちらでも値の型が保たれるように、文の中の引数の位置を字句 (src/sql/lexer.ts) で見つけ、型を変える式で包む (bindTyped)。包む式は型の
-// 親和性を持たない形にする。`CAST(? AS INTEGER)` だけだと列と同じ親和性を持ち、`'05' = ...` の比べ方が変わる。`(CAST(? AS INTEGER)+0)`
-// は、比べ方、typeof、文字列への変換のどれも、素の INTEGER の引数と同じに振る舞う (2026-11-12 に node:sqlite で確かめた)。
-// 2^53 以上の INTEGER は、10 進の文字列を束縛して同じ式で包む。±2^63 の端まで正確な INTEGER になる (3 つのエンジンで確かめた)。
-//
-// 内部の表 (`__meta`、`__log_g*`、`__intents` など) の値は、時刻、版、token、カウンタで、どれも 2^53 に収まる。内部の表の読み書きは、
-// 整数の値の JS の数を INTEGER として束縛する (bindPlain)。利用者の値を内部の入口へ渡すと、型 (Plain は bigint を受け付けない) で落ちる。
-import { Scanner } from "./sql/lexer";
-import type { Plain, Value } from "./types";
+// 設計原則:
+// - 実行時 SQLite WASM に依存せず、SQLite 3 の仕様 (Datatypes In SQLite Version 3) を
+//   Pure TypeScript で厳密に再現する。
+// - INTEGER は符号付き 64-bit BigInt [-2^63, 2^63 - 1] として保持し、2^53 超での丸めを許さない。
+// - REAL は IEEE-754 float64 として保持する。NaN は SQLite と同じく常に NULL に正規化する。
+// - TEXT は埋め込み NUL (\0) を含む任意の文字列を保持し、BINARY 比較は UTF-16 コード単位ではなく
+//   厳密な UTF-8 バイト順 (memcmp 相当) で行う。
 
-/**
- * 数を束縛する仕方。"real": すべての数を REAL として束縛する (DO、node:sqlite)。
- * "integer": 32 ビットに収まる整数の値を INTEGER、ほかの数を REAL として束縛する (sql.js の `val === (val | 0)`)。
- */
-export type NumberBinding = "real" | "integer";
+/** 符号付き 64-bit 整数の最小値 (-2^63)。 */
+export const INT64_MIN = -9223372036854775808n;
 
-interface Placeholder {
-  start: number;
-  end: number;
-  /** 引数の番号 (1 から)。 */
-  index: number;
+/** 符号付き 64-bit 整数の最大値 (2^63 - 1)。 */
+export const INT64_MAX = 9223372036854775807n;
+
+/** float64 で厳密に表現できる 2^63 (9223372036854775808.0)。 */
+const TWO_POW_63_FLOAT = 9223372036854775808.0;
+
+/** float64 で厳密に表現できる -2^63 (-9223372036854775808.0)。 */
+const NEG_TWO_POW_63_FLOAT = -9223372036854775808.0;
+
+const utf8Encoder = new TextEncoder();
+
+export type SqlNull = null;
+export interface SqlInt {
+  readonly tag: "int";
+  readonly value: bigint;
+}
+export interface SqlReal {
+  readonly tag: "real";
+  readonly value: number;
+}
+export interface SqlText {
+  readonly tag: "text";
+  readonly value: string;
+}
+export interface SqlBlob {
+  readonly tag: "blob";
+  readonly value: Uint8Array;
+}
+
+/** SQLite の 5 記憶クラスを表す判別可能共用体。 */
+export type SqlValue = SqlNull | SqlInt | SqlReal | SqlText | SqlBlob;
+
+/** 内部タグ名。 */
+export type StorageClass = "null" | "int" | "real" | "text" | "blob";
+
+/** SQLite の `typeof(x)` 関数が返す型名。 */
+export type SqlTypeof = "null" | "integer" | "real" | "text" | "blob";
+
+/** SQLite の組み込み照合順序。 */
+export type Collation = "BINARY" | "NOCASE" | "RTRIM";
+
+/** SQLite Section 3.1 の 5 種類の列親和性。 */
+export type Affinity = "INTEGER" | "TEXT" | "BLOB" | "REAL" | "NUMERIC";
+
+/** NULL 値を生成する。 */
+export function sqlNull(): SqlNull {
+  return null;
+}
+
+/** 符号付き 64-bit INTEGER 値を生成する。範囲外や非整数は RangeError を投げる。 */
+export function sqlInt(value: bigint | number): SqlInt {
+  let b: bigint;
+  if (typeof value === "bigint") {
+    b = value;
+  } else {
+    if (!Number.isInteger(value)) {
+      throw new RangeError(`sqlInt requires an integer, got ${value}`);
+    }
+    b = BigInt(value);
+  }
+  if (b < INT64_MIN || b > INT64_MAX) {
+    throw new RangeError(`sqlInt out of signed 64-bit range: ${b}`);
+  }
+  return { tag: "int", value: b };
 }
 
 /**
- * 文の中の引数の位置を、SQLite の番号の付け方で返す。`?` は、それまでに付いた最大の番号の次。`?NNN` は NNN。
- * `:name`、`@name`、`$name` は、初めて現れたときに次の番号が付き、同じ名前は同じ番号である。
- * 引数は字句解析 (src/sql/lexer.ts の Scanner) の param の字句である。文字列、識別子の引用、注釈の中は字句にならない。
- * 前は手書きの走査で、識別子の文字の直後の名前つきの引数 (`THEN:b`、`1 AND@c`) を見落とした。SQLite はそれも引数として読む。
- * 利用者の文の引数は、計画の前に `?` に書き換わる (src/sql/cst.ts の bindParams) ので、利用者の文には現れなかった
- * (2026-11-16、test/lexical-scans.test.ts)。
+ * IEEE-754 float64 の REAL 値を生成する。
+ * SQLite と同じく NaN は格納せず NULL に正規化する。-0.0 と ±Infinity はそのまま保持する。
  */
-export function placeholders(sql: string): Placeholder[] {
-  const out: Placeholder[] = [];
-  const names = new Map<string, number>();
-  let max = 0;
-  const s = new Scanner(sql);
-  while (s.next()) {
-    if (s.kind !== "param") continue;
-    const { start, end } = s;
-    let index: number;
-    if (sql.charCodeAt(start) === 63) {
-      // ? と ?NNN
-      index = end > start + 1 ? Number(sql.slice(start + 1, end)) : max + 1;
-      max = Math.max(max, index);
+export function sqlReal(value: number): SqlReal | SqlNull {
+  if (Number.isNaN(value)) return null;
+  return { tag: "real", value };
+}
+
+/** UTF-8 TEXT 値を生成する (埋め込み NUL を保持する)。 */
+export function sqlText(value: string): SqlText {
+  return { tag: "text", value };
+}
+
+/** BLOB 値を生成する。 */
+export function sqlBlob(value: Uint8Array): SqlBlob {
+  return { tag: "blob", value };
+}
+
+/** 値の内部記憶クラスを返す。 */
+export function storageClassOf(v: SqlValue): StorageClass {
+  return v === null ? "null" : v.tag;
+}
+
+/** SQLite の `typeof(v)` と同じ文字列を返す。 */
+export function typeofValue(v: SqlValue): SqlTypeof {
+  if (v === null) return "null";
+  return v.tag === "int" ? "integer" : v.tag;
+}
+
+/**
+ * SQLite の識別子照合および NOCASE で用いる ASCII 限定の小文字化 (A-Z -> a-z)。
+ * JS の toLowerCase() は非 ASCII Unicode まで畳んでしまい SQLite と不一致になるため使わない。
+ */
+export function asciiFold(s: string): string {
+  let out: string | null = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 65 && c <= 90) {
+      if (out === null) out = s.slice(0, i);
+      out += String.fromCharCode(c + 32);
+    } else if (out !== null) {
+      out += s[i]!;
+    }
+  }
+  return out ?? s;
+}
+
+/** ASCII 限定の大文字化 (a-z -> A-Z)。型名の親和性判定で使う。 */
+function asciiUpper(s: string): string {
+  let out: string | null = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 97 && c <= 122) {
+      if (out === null) out = s.slice(0, i);
+      out += String.fromCharCode(c - 32);
+    } else if (out !== null) {
+      out += s[i]!;
+    }
+  }
+  return out ?? s;
+}
+
+/** RTRIM 照合順序向けに末尾の ASCII 空白 (0x20) のみを取り除く。 */
+export function stripTrailingAsciiSpaces(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 0x20) end--;
+  return end === s.length ? s : s.slice(0, end);
+}
+
+/** 2 つのバイト列を符号なしバイト辞書順で比較する。 */
+export function compareBytes(a: Uint8Array, b: Uint8Array): -1 | 0 | 1 {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    const ba = a[i]!;
+    const bb = b[i]!;
+    if (ba !== bb) return ba < bb ? -1 : 1;
+  }
+  if (a.length === b.length) return 0;
+  return a.length < b.length ? -1 : 1;
+}
+
+/**
+ * 2 つの文字列を SQLite の BINARY 照合順序 (= UTF-8 バイト列の memcmp) で比較する。
+ * サロゲート (0xD800..0xDFFF) が出現するまでは配列確保なしで UTF-16 コード単位を直接比較し、
+ * サロゲートが出た箇所から UTF-8 バイト列比較へ切り替えることで、補助面文字 (U+10000+) と
+ * 私用領域 (U+E000..U+FFFF) の順序を SQLite と完全一致させる。
+ */
+export function compareTextBinary(a: string, b: string): -1 | 0 | 1 {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    const ca = a.charCodeAt(i);
+    const cb = b.charCodeAt(i);
+    if ((ca >= 0xd800 && ca <= 0xdfff) || (cb >= 0xd800 && cb <= 0xdfff)) {
+      return compareBytes(utf8Encoder.encode(a.slice(i)), utf8Encoder.encode(b.slice(i)));
+    }
+    if (ca !== cb) return ca < cb ? -1 : 1;
+  }
+  if (a.length === b.length) return 0;
+  return a.length < b.length ? -1 : 1;
+}
+
+/** 2 つの文字列を指定した SQLite 照合順序で比較する。 */
+export function compareText(a: string, b: string, collation: Collation = "BINARY"): -1 | 0 | 1 {
+  switch (collation) {
+    case "BINARY":
+      return compareTextBinary(a, b);
+    case "NOCASE": {
+      const n = Math.min(a.length, b.length);
+      for (let i = 0; i < n; i++) {
+        let ca = a.charCodeAt(i);
+        let cb = b.charCodeAt(i);
+        if ((ca >= 0xd800 && ca <= 0xdfff) || (cb >= 0xd800 && cb <= 0xdfff)) {
+          return compareBytes(
+            utf8Encoder.encode(asciiFold(a.slice(i))),
+            utf8Encoder.encode(asciiFold(b.slice(i))),
+          );
+        }
+        if (ca >= 65 && ca <= 90) ca += 32;
+        if (cb >= 65 && cb <= 90) cb += 32;
+        if (ca !== cb) return ca < cb ? -1 : 1;
+      }
+      if (a.length === b.length) return 0;
+      return a.length < b.length ? -1 : 1;
+    }
+    case "RTRIM":
+      return compareTextBinary(stripTrailingAsciiSpaces(a), stripTrailingAsciiSpaces(b));
+  }
+}
+
+/**
+ * 符号付き 64-bit 整数 i と IEEE-754 float64 r (非 NaN) を丸め誤差なしで厳密比較する。
+ * SQLite の sqlite3IntFloatCompare と同等の全順序を与える:
+ * - 9007199254740993n > 9007199254740992.0
+ * - 9223372036854775807n < 9223372036854775808.0 (2^63)
+ * - -9223372036854775808n == -9223372036854775808.0 (-2^63)
+ */
+export function compareIntReal(i: bigint, r: number): -1 | 0 | 1 {
+  if (r >= TWO_POW_63_FLOAT) return -1;
+  if (r < NEG_TWO_POW_63_FLOAT) return 1;
+  // ここで -2^63 <= r < 2^63。Math.floor(r) は常に float64 で厳密な整数かつ int64 範囲内。
+  const fl = Math.floor(r);
+  const flBig = BigInt(fl);
+  if (i < flBig) return -1;
+  if (i > flBig) return 1;
+  // i === floor(r)。r に小数部があれば i < r、なければ等しい (-0.0 === Math.floor(-0.0) も真)。
+  return r === fl ? 0 : -1;
+}
+
+/** SQLite ソート順序における記憶クラスの順位 (NULL < 数値 < TEXT < BLOB)。 */
+function sortClassRank(v: SqlValue): number {
+  if (v === null) return 0;
+  switch (v.tag) {
+    case "int":
+    case "real":
+      return 1;
+    case "text":
+      return 2;
+    case "blob":
+      return 3;
+  }
+}
+
+/**
+ * 2 つの SqlValue を SQLite の全順序で比較する。
+ * NULL < (INTEGER / REAL の統一数値順序) < TEXT < BLOB。
+ * NaN が不正に渡された場合も SQLite 同様 NULL として扱う。
+ */
+export function compareValues(a: SqlValue, b: SqlValue, collation: Collation = "BINARY"): -1 | 0 | 1 {
+  const na: SqlValue = a !== null && a.tag === "real" && Number.isNaN(a.value) ? null : a;
+  const nb: SqlValue = b !== null && b.tag === "real" && Number.isNaN(b.value) ? null : b;
+
+  const ra = sortClassRank(na);
+  const rb = sortClassRank(nb);
+  if (ra !== rb) return ra < rb ? -1 : 1;
+  if (na === null || nb === null) return 0;
+
+  if (na.tag === "int" && nb.tag === "int") {
+    return na.value < nb.value ? -1 : na.value > nb.value ? 1 : 0;
+  }
+  if (na.tag === "real" && nb.tag === "real") {
+    return na.value < nb.value ? -1 : na.value > nb.value ? 1 : 0;
+  }
+  if (na.tag === "int" && nb.tag === "real") {
+    return compareIntReal(na.value, nb.value);
+  }
+  if (na.tag === "real" && nb.tag === "int") {
+    return -compareIntReal(nb.value, na.value) as -1 | 0 | 1;
+  }
+  if (na.tag === "text" && nb.tag === "text") {
+    return compareText(na.value, nb.value, collation);
+  }
+  if (na.tag === "blob" && nb.tag === "blob") {
+    return compareBytes(na.value, nb.value);
+  }
+  return 0;
+}
+
+/**
+ * SQLite Section 3.1 (Determination Of Column Affinity) に従い、
+ * 宣言された型名から列親和性を決定する。
+ */
+export function columnAffinity(declaredType: string): Affinity {
+  const upper = asciiUpper(declaredType);
+  if (upper.includes("INT")) return "INTEGER";
+  if (upper.includes("CHAR") || upper.includes("CLOB") || upper.includes("TEXT")) return "TEXT";
+  if (upper === "" || upper.includes("BLOB")) return "BLOB";
+  if (upper.includes("REAL") || upper.includes("FLOA") || upper.includes("DOUB")) return "REAL";
+  return "NUMERIC";
+}
+
+/**
+ * REAL 値を SQLite の `CAST(r AS TEXT)` / TEXT 親和性と同じ書式 (`%!.15g` 相当) で文字列化する。
+ */
+export function formatSqliteReal(r: number): string {
+  if (r === Infinity) return "Inf";
+  if (r === -Infinity) return "-Inf";
+  if (r === 0) return "0.0";
+
+  const neg = r < 0;
+  const abs = neg ? -r : r;
+  const expStr = abs.toExponential(14);
+  const eIdx = expStr.indexOf("e");
+  const mantRaw = expStr.slice(0, eIdx);
+  const exp = Number(expStr.slice(eIdx + 1));
+  const digits = mantRaw.replace(".", "");
+
+  let end = digits.length;
+  while (end > 1 && digits.charCodeAt(end - 1) === 48 /* '0' */) end--;
+  const trimmed = digits.slice(0, end);
+
+  let body: string;
+  if (exp < -4 || exp >= 15) {
+    const frac = trimmed.length === 1 ? "0" : trimmed.slice(1);
+    const sign = exp >= 0 ? "+" : "-";
+    const absExp = Math.abs(exp);
+    const expPad = absExp < 10 ? `0${absExp}` : String(absExp);
+    body = `${trimmed[0]}.${frac}e${sign}${expPad}`;
+  } else if (exp >= 0) {
+    const intLen = exp + 1;
+    if (trimmed.length <= intLen) {
+      body = `${trimmed}${"0".repeat(intLen - trimmed.length)}.0`;
     } else {
-      const name = sql.slice(start, end);
-      const seen = names.get(name);
-      if (seen === undefined) {
-        index = max + 1;
-        names.set(name, index);
-        max = index;
-      } else index = seen;
+      body = `${trimmed.slice(0, intLen)}.${trimmed.slice(intLen)}`;
     }
-    out.push({ start, end, index });
+  } else {
+    body = `0.${"0".repeat(-exp - 1)}${trimmed}`;
   }
-  return out;
+  return neg ? `-${body}` : body;
 }
 
-const INTEGER_WRAP = (p: string) => `(CAST(${p} AS INTEGER)+0)`;
-const REAL_WRAP = (p: string) => `(CAST(${p} AS REAL)+0.0)`;
-const INT32 = (n: number) => (n | 0) === n;
-const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
-const INT64_MIN = -(2n ** 63n);
-const INT64_MAX = 2n ** 63n - 1n;
-
-/** 値 1 つの束縛。wrap は包む式 ("i": INTEGER へ、"r": REAL へ)、bound は束縛する値である。 */
-function typedBinding(v: Value, binding: NumberBinding): { wrap: "i" | "r" | null; bound: Plain } {
-  if (typeof v === "bigint") {
-    if (v < INT64_MIN || v > INT64_MAX) throw new RangeError(`the integer ${v} does not fit in 64 bits`);
-    if (v >= -MAX_SAFE && v <= MAX_SAFE) {
-      const n = Number(v);
-      // sql.js は、32 ビットに収まる整数の値の数を、そのまま INTEGER として束縛する。
-      return { wrap: binding === "integer" && INT32(n) ? null : "i", bound: n };
-    }
-    // 2^53 以上の INTEGER は、JS の数では運べない。10 進の文字列を束縛して、INTEGER に戻す。
-    return { wrap: "i", bound: String(v) };
-  }
-  // number は REAL である。sql.js は 32 ビットに収まる整数の値を INTEGER として束縛するので、REAL に戻す。
-  if (typeof v === "number") return { wrap: binding === "integer" && Number.isInteger(v) && INT32(v) ? "r" : null, bound: v };
-  return { wrap: null, bound: v };
+/** ASCII 空白文字 (SQLite の sqlite3Isspace: space, \t, \n, \v, \f, \r)。 */
+function isAsciiSpace(code: number): boolean {
+  return code === 0x20 || (code >= 0x09 && code <= 0x0d);
 }
 
-/** 内部の表の値 1 つの束縛。整数の値の number は INTEGER として束縛する。 */
-function plainBinding(v: Plain, binding: NumberBinding): { wrap: "i" | "r" | null; bound: Plain } {
-  if (typeof v === "number" && Number.isInteger(v) && Math.abs(v) < 2 ** 63) {
-    return { wrap: binding === "integer" && INT32(v) ? null : "i", bound: v };
-  }
-  return { wrap: null, bound: v };
+/** 文字列の両端から ASCII 空白のみを取り除く (非 ASCII 空白は残す)。 */
+function trimAsciiSpace(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && isAsciiSpace(s.charCodeAt(start))) start++;
+  while (end > start && isAsciiSpace(s.charCodeAt(end - 1))) end--;
+  return start === 0 && end === s.length ? s : s.slice(start, end);
 }
 
-/** 包んだ文。文ごとに、包む引数の並び (mask) ごとに覚える。キーに文の全体をつなげた文字列を作ると、呼び出しのたびに費用がかかる。 */
-const cache = new Map<string, Map<string, Rewritten>>();
-interface Rewritten { sql: string; columns: Map<string, string> }
-const CACHE_MAX = 512;
+const PURE_INT_RE = /^[+-]?[0-9]+$/;
+const NUMERIC_REAL_RE = /^[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+|[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
 
-function rewrite(sql: string, mask: string): Rewritten {
-  let byMask = cache.get(sql);
-  if (!byMask) {
-    if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value!);
-    byMask = new Map();
-    cache.set(sql, byMask);
+/**
+ * SQLite の sqlite3VdbeIntegerAffinity と同一規則で REAL を INTEGER へ損失なく変換する。
+ * SQLite は厳密不等式 `-2^63 < r < 2^63` を使うため、REAL の `-9223372036854775808.0` は
+ * INTEGER へ変換されず REAL のまま残る点も一致させる。
+ */
+function realToIntIfLossless(r: number): SqlInt | SqlReal {
+  if (Number.isFinite(r) && r > NEG_TWO_POW_63_FLOAT && r < TWO_POW_63_FLOAT && Math.trunc(r) === r) {
+    return { tag: "int", value: BigInt(r) };
   }
-  let hit = byMask.get(mask);
-  if (!hit) {
-    let out = "";
-    let at = 0;
-    const columns = new Map<string, string>();
-    for (const p of placeholders(sql)) {
-      const w = mask[p.index - 1];
-      if (w !== "i" && w !== "r") continue;
-      const token = sql.slice(p.start, p.end);
-      const wrapped = w === "i" ? INTEGER_WRAP(token) : REAL_WRAP(token);
-      out += sql.slice(at, p.start) + wrapped;
-      at = p.end;
-      columns.set(wrapped, token);
-    }
-    out += sql.slice(at);
-    hit = { sql: out, columns };
-    if (byMask.size >= 16) byMask.delete(byMask.keys().next().value!);
-    byMask.set(mask, hit);
-  }
-  return hit;
-}
-
-function bind<T>(sql: string, params: readonly T[], one: (v: T) => { wrap: "i" | "r" | null; bound: Plain }): { sql: string; params: Plain[]; columns: Map<string, string> | null } {
-  if (params.length === 0) return { sql, params: [], columns: null };
-  let mask: string | null = null;
-  const bound: Plain[] = new Array(params.length);
-  for (let i = 0; i < params.length; i++) {
-    const b = one(params[i]!);
-    bound[i] = b.bound;
-    if (b.wrap !== null) {
-      mask ??= "-".repeat(i);
-      mask += b.wrap;
-    } else if (mask !== null) mask += "-";
-  }
-  if (mask === null) return { sql, params: bound, columns: null };
-  const hit = rewrite(sql, mask);
-  return { sql: hit.sql, params: bound, columns: hit.columns };
+  return { tag: "real", value: r };
 }
 
 /**
- * 値の型が保たれるように、文と引数を、束縛する SQLite に合わせて書き換える (docs/design-values.md の「束縛」の表)。
- * 返す columns は、包む前の文での列名への写しである。包んだ引数が結果の列の式に入ると、SQLite は書き換えた後の文面を
- * 列名にする。呼び出し側は、結果の列名をこれで戻す (`SELECT ?` の列名は `?` のまま)。
+ * 文字列が SQLite の数値表記として完全に解釈できる場合のみ数値へ変換する (NUMERIC/INTEGER 親和性用)。
+ * 解釈できない文字 (末尾のごみ・埋め込み NUL・16 進接頭辞・非 ASCII 空白等) が含まれれば null を返す。
  */
-export function bindTyped(sql: string, params: readonly Value[], binding: NumberBinding): { sql: string; params: Plain[]; columns: Map<string, string> | null } {
-  return bind(sql, params, (v) => typedBinding(v, binding));
+function parseSqliteNumericText(s: string): SqlInt | SqlReal | null {
+  const trimmed = trimAsciiSpace(s);
+  if (trimmed.length === 0) return null;
+
+  if (PURE_INT_RE.test(trimmed)) {
+    // 符号と先頭ゼロを除いて 20 桁以上なら必ず int64 を超えるため巨大な BigInt 生成を避ける。
+    let p = trimmed.charCodeAt(0) === 43 || trimmed.charCodeAt(0) === 45 ? 1 : 0;
+    while (p < trimmed.length && trimmed.charCodeAt(p) === 48) p++;
+    if (trimmed.length - p <= 19) {
+      const bi = BigInt(trimmed);
+      if (bi >= INT64_MIN && bi <= INT64_MAX) {
+        return { tag: "int", value: bi };
+      }
+    }
+    // int64 を超える整数文字列は float64 に昇格する (さらに溢れれば ±Infinity)。
+    return { tag: "real", value: Number(trimmed) };
+  }
+
+  if (NUMERIC_REAL_RE.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isNaN(num)) return null;
+    return realToIntIfLossless(num);
+  }
+
+  return null;
 }
-
-/** 内部の表の文の束縛。整数の値の number を INTEGER として束縛する (それ以外は bindTyped と同じ)。 */
-export function bindPlain(sql: string, params: readonly Plain[], binding: NumberBinding): { sql: string; params: Plain[]; columns: Map<string, string> | null } {
-  return bind(sql, params, (v) => plainBinding(v, binding));
-}
-
-/** bindTyped が包んだ引数の文面を、結果の列名から戻す。 */
-export function restoreColumns(columns: string[], map: Map<string, string> | null): string[] {
-  if (!map || map.size === 0) return columns;
-  return columns.map((c) => {
-    let name = c;
-    for (const [wrapped, token] of map) if (name.includes(wrapped)) name = name.split(wrapped).join(token);
-    return name;
-  });
-}
-
-// ---- 要素とタプル (docs/design-values.md の「値の型と符号」) ----
-//
-// 値 1 つを、JSON にもドライバの結果にも置ける形にしたものを「要素」と呼ぶ。先頭の 1 文字が格納の型で、後ろがその値である。
-// INTEGER は 10 進の数字 (`i9223372036854775807`)、TEXT はその文字列 (`tabc`)、REAL は quote() の文字列 (`r5.0`)、
-// BLOB は 16 進 (`b00FF`)、NULL は null。SQL の式でも JS でも同じ形に作れるので、DO の SQLite が INTEGER を丸めた数で返しても、
-// 64 ビットの整数を失わない。行を、表定義の列の順に並べた要素の配列にしたものが「タプル」である。
-
-/** 要素。値 1 つを文字列にしたもの。NULL は null。 */
-export type Elem = string | null;
-
-/** タプル。表定義の列の順に並べた要素。列名は持たない。 */
-export type Tuple = Elem[];
-
-const upperHex = (b: Uint8Array) => {
-  let s = "";
-  for (const x of b) s += (x < 16 ? "0" : "") + x.toString(16).toUpperCase();
-  return s;
-};
-export const fromHex = (s: string): Uint8Array => {
-  if (s.length % 2 !== 0 || /[^0-9A-Fa-f]/.test(s)) throw new Error(`not an element: the BLOB ${s.slice(0, 20)} is not hexadecimal`);
-  const out = new Uint8Array(s.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(s.slice(2 * i, 2 * i + 2), 16);
-  return out;
-};
 
 /**
- * REAL を、SQLite が REAL の literal として読む文字列にする。JS の最短の表記に、小数点も指数もなければ `.0` を足す。
- * 無限大は、quote() と同じ `9.0e+999` にする。SQL が作る要素 (quote() の表記) とは文字が違うことがあるが、どちらも
- * `Number()` で同じ double に戻る。-0.0 は 0.0 と区別しない (quote() も `0.0` と書く)。
+ * SQLite Section 3.4 (Type Affinity) に従い、値に列親和性を適用する。
  */
-export function realText(x: number): string {
-  if (x === Infinity) return "9.0e+999";
-  if (x === -Infinity) return "-9.0e+999";
-  const s = String(x === 0 ? 0 : x);
-  return /[.e]/.test(s) ? s : `${s}.0`;
-}
-
-/** 値を要素にする。NaN は、SQLite が NULL として束縛するので、NULL にする。 */
-export function encodeElem(v: Value): Elem {
+export function applyAffinity(v: SqlValue, affinity: Affinity): SqlValue {
   if (v === null) return null;
-  if (typeof v === "bigint") {
-    if (v < INT64_MIN || v > INT64_MAX) throw new RangeError(`the integer ${v} does not fit in 64 bits`);
-    return `i${v}`;
-  }
-  if (typeof v === "number") return Number.isNaN(v) ? null : `r${realText(v)}`;
-  if (typeof v === "string") return `t${v}`;
-  return `b${upperHex(v)}`;
-}
+  if (v.tag === "real" && Number.isNaN(v.value)) return null;
 
-/**
- * 要素を値に戻す。型つきの読みの結果の列も、これで読む。そこでは、REAL と BLOB がドライバの値のまま届く
- * (JS の数は REAL、BLOB は BLOB)。印のない文字列は要素ではないので、投げる。包み忘れた文の結果を、黙って TEXT として読まない。
- */
-export function decodeElem(e: Elem | number | Uint8Array | ArrayBuffer): Value {
-  if (e === null) return null;
-  if (typeof e === "number") return e;
-  if (typeof e !== "string") return e instanceof Uint8Array ? e : new Uint8Array(e);
-  const rest = e.slice(1);
-  switch (e[0]) {
-    case "i":
-      // BigInt() は、空の文字列を 0 に、16 進や前後の空白のある文字列も数に読む。要素の INTEGER は 10 進の数字だけである。
-      if (!INTEGER_TEXT.test(rest)) break;
-      return BigInt(rest);
-    case "t": return rest;
-    case "r": {
-      // quote() は、元の double に戻せる桁数で書く。JS の Number() は正確に丸めるので、同じ double になる
-      // (test/workerd-limits.test.ts が、3 つのエンジンで 2 万個の double を確かめている)。`9.0e+999` は Infinity になる。
-      // Number() は、空の文字列を 0 に、16 進や前後の空白のある文字列も数に読む。要素の REAL は 10 進の小数か指数の表記だけである。
-      if (!REAL_TEXT.test(rest)) break;
-      return Number(rest);
+  switch (affinity) {
+    case "BLOB":
+      return v;
+
+    case "TEXT":
+      if (v.tag === "int") return { tag: "text", value: v.value.toString() };
+      if (v.tag === "real") return { tag: "text", value: formatSqliteReal(v.value) };
+      return v;
+
+    case "INTEGER":
+    case "NUMERIC":
+      if (v.tag === "int" || v.tag === "blob") return v;
+      if (v.tag === "real") return realToIntIfLossless(v.value);
+      // TEXT: 文字列全体が妥当な数値表記なら INTEGER または REAL に変換する。
+      return parseSqliteNumericText(v.value) ?? v;
+
+    case "REAL": {
+      if (v.tag === "blob") return v;
+      if (v.tag === "int") return { tag: "real", value: Number(v.value) };
+      if (v.tag === "real") {
+        // SQLite は REAL 親和性適用時に整数値 -0.0 を一度整数化して +0.0 へ正規化する。
+        return { tag: "real", value: v.value === 0 ? 0.0 : v.value };
+      }
+      // TEXT: 数値表記なら REAL へ変換 (-0.0 は +0.0 に正規化)。
+      const parsed = parseSqliteNumericText(v.value);
+      if (parsed === null) return v;
+      if (parsed.tag === "int") return { tag: "real", value: Number(parsed.value) };
+      return { tag: "real", value: parsed.value === 0 ? 0.0 : parsed.value };
     }
-    case "b": return fromHex(rest);
   }
-  throw new Error(`not an element: ${JSON.stringify(e.slice(0, 20))}`);
 }
-const INTEGER_TEXT = /^-?[0-9]+$/;
-const REAL_TEXT = /^-?[0-9]+(\.[0-9]+)?(e[+-]?[0-9]+)?$/;
-
-// 要素を作る SQL の式。c は列の参照である (`"c0"`、`new."a"`)。式の中で 2 回以上参照するので、評価のたびに値が変わる式
-// (`random()` など) を渡してはならない。そういう式は、呼ぶ側が `FROM (SELECT e AS "x" LIMIT -1 OFFSET 0)` で 1 回の評価に
-// 固めてから、その列を渡す (設計書の「シャードからの読み」と「利用者の RETURNING」)。
-
-/**
- * 結果の列 (DO の SQLite の SELECT) の要素の式。INTEGER と TEXT に印を付け、REAL と BLOB は素のまま返す。ドライバが返す JS の型は
- * 4 つ (null、数、文字列、BLOB) なので、INTEGER と TEXT を印つきの文字列にすれば、残りは JS の型で見分けられる。
- * node:sqlite と sql.js のドライバは、結果の TEXT を最初の NUL で切って返す (DO のドライバは切らない)。sql.js からは、
- * scratchElemSql で読む。シミュレータ (test/sim.ts) は、DO のドライバと同じ値を返すように、読みの文を包み直す。
- */
-export const selectElemSql = (c: string): string =>
-  `CASE typeof(${c}) WHEN 'integer' THEN 'i'||${c} WHEN 'text' THEN 't'||${c} ELSE ${c} END`;
-
-/**
- * 利用者の RETURNING の項の要素の式 (src/sql/returning.ts が使う)。DO、シミュレータの node:sqlite、sql.js の 3 つで同じ式を使う。
- * どの格納の型にも印を付け、TEXT は BLOB にして運ぶ。
- *   - REAL にも印を付ける。INSERT の RETURNING で、整数を入れた REAL の列を `ELSE c` で素のまま返すと、ドライバには INTEGER の 5
- *     として届く (typeof は real と答える)。`'r' || quote(c)` は `r5.0` を返す。
- *   - TEXT は `CAST(c AS BLOB)` で運ぶ。`'t' || c` の文字列は、node:sqlite と sql.js のドライバが最初の NUL で切る。DML は包めないので、
- *     SELECT のように読み直すことができない。BLOB で運べば、どのドライバも全部のバイトを返す。
- *   - BLOB は `'b' || hex(c)` の文字列で運ぶ。TEXT と BLOB を、どちらもバイトで運ぶと見分けられないからである。
- * 設計書の初めの形は TEXT を `'t' || c` で運んでいた。シミュレータが DO のドライバと同じに TEXT を全部読むために、段 3 で変えた。
- * 読む側は decodeReturned である。
- */
-export const returningElemSql = (c: string): string =>
-  `CASE typeof(${c}) WHEN 'integer' THEN 'i'||${c} WHEN 'text' THEN CAST(${c} AS BLOB) WHEN 'real' THEN 'r'||quote(${c}) WHEN 'blob' THEN 'b'||hex(${c}) END`;
-
-const utf8 = new TextDecoder();
-
-/** RETURNING の要素 (returningElemSql) を値に戻す。バイトは TEXT、文字列は印つきの要素である。 */
-export function decodeReturned(v: Plain | ArrayBuffer): Value {
-  if (v === null) return null;
-  if (v instanceof Uint8Array) return utf8.decode(v);
-  if (v instanceof ArrayBuffer) return utf8.decode(new Uint8Array(v));
-  if (typeof v === "string" && v[0] !== "t") return decodeElem(v);
-  throw new Error(`not a RETURNING element: ${JSON.stringify(v).slice(0, 40)}`);
-}
-
-/**
- * Worker の SQLite (sql.js) の結果の列の式。TEXT を BLOB で、BLOB を 16 進の文字列で運ぶ。INTEGER と REAL は素のまま返し、
- * `useBigInt` で読む (INTEGER は bigint、REAL は number で届く)。sql.js のドライバは TEXT を最初の NUL で切るので、TEXT を
- * バイトで運ぶ (docs/design-values.md の「Worker の SQLite」の 2 つの候補のうち、CAST(... AS BLOB) で読む形)。
- * 読む側は decodeScratch である。RETURNING には使えない (INSERT の RETURNING の、整数を入れた REAL の列が INTEGER で届く)。
- */
-export const scratchElemSql = (c: string): string =>
-  `CASE typeof(${c}) WHEN 'text' THEN CAST(${c} AS BLOB) WHEN 'blob' THEN hex(${c}) ELSE ${c} END`;
-
-/** scratchElemSql で読んだ値を戻す。バイトは TEXT、文字列は BLOB の 16 進である。 */
-export function decodeScratch(v: unknown): Value {
-  if (v === null || v === undefined) return null;
-  if (v instanceof Uint8Array) return utf8.decode(v);
-  if (typeof v === "string") return fromHex(v);
-  if (typeof v === "bigint" || typeof v === "number") return v;
-  throw new Error(`not a value read by scratchElemSql: ${String(v).slice(0, 40)}`);
-}
-
-/**
- * 結果を返す文 (SELECT、VALUES、WITH で始まる文) を、型つきの読みに包む (docs/design-values.md の「シャードからの読み」)。
- * n は文の結果の列の数、elem は列ごとに掛ける要素の式である。
- *   - CTE の列の並び `("c0", ...)` は、結果の列に位置で名前を付ける。利用者の列名が重なっていても、式でも参照できる。
- *   - `LIMIT -1 OFFSET 0` は、SQLite が文を外の文へ展開するのを止める。止めないと、要素の式が列を何度も参照するので、
- *     `random()` やサブクエリが参照のたびに評価され、typeof と値が食い違う。fenced を false にするのは、欠陥のスイッチ
- *     (Faults の unfencedRead) だけである。
- *   - 文の前後に改行を置く。文末の `--` の注釈が閉じ括弧を飲まない。
- */
-export function typedReadSql(sql: string, n: number, elem: (c: string) => string = selectElemSql, fenced = true): string {
-  const cols = Array.from({ length: n }, (_v, i) => `"c${i}"`);
-  const from = fenced ? `(SELECT * FROM "__dinf_r" LIMIT -1 OFFSET 0)` : `"__dinf_r"`;
-  return `WITH "__dinf_r"(${cols.join(", ")}) AS (\n${sql}\n) SELECT ${cols.map(elem).join(", ")} FROM ${from}`;
-}
-
-/**
- * JSON の中 (タプル) の要素の式。印は typeof の先頭の 1 文字である。NULL は `'n' || NULL` で NULL になる。
- * REAL は quote() で書く (json_array は REAL を 15 桁に丸める)。TEXT は印を前に付けてそのまま運ぶ (quote() は TEXT を最初の NUL で切る)。
- */
-export const jsonElemSql = (c: string): string =>
-  `substr(typeof(${c}),1,1) || CASE typeof(${c}) WHEN 'real' THEN quote(${c}) WHEN 'blob' THEN hex(${c}) ELSE ${c} END`;
-
-/**
- * SQL 関数の引数の上限。DO の SQLite の公式の表の値である。手元の workerd は 127 個まで受け付けるが (test/workerd-limits.test.ts)、
- * 本番が 32 で断るかは確かめられないので、公式の値に合わせる。
- */
-export const MAX_FUNCTION_ARGS = 32;
-
-/**
- * タプルを作る SQL の式。cols は、表定義の列の順に並べた列の参照である。
- * 列が 32 を超えると、32 個ずつの json_array を json_array で包む。読む側 (parseTuple) が 1 段だけ平らにする。
- * 入れ子は SQL から JS へ渡す間だけの形で、保存する形はいつも平らな配列である。
- */
-export function tupleSql(cols: string[]): string {
-  const array = (items: string[]) => `json_array(${items.join(", ")})`;
-  if (cols.length <= MAX_FUNCTION_ARGS) return array(cols.map(jsonElemSql));
-  // 入れ子は 1 段だけにする。表の列の上限は 100 なので、足りる。
-  if (cols.length > MAX_FUNCTION_ARGS * MAX_FUNCTION_ARGS) throw new Error(`a tuple of ${cols.length} elements has too many columns`);
-  const chunks: string[] = [];
-  for (let i = 0; i < cols.length; i += MAX_FUNCTION_ARGS) chunks.push(array(cols.slice(i, i + MAX_FUNCTION_ARGS).map(jsonElemSql)));
-  return array(chunks);
-}
-
-/**
- * SQL が作ったタプルの JSON を読む。tupleSql の入れ子を 1 段だけ平らにする。
- * 要素は文字列か null なので、配列が混ざっていれば入れ子である。それ以外の形は、タプルではないので投げる。
- */
-export function parseTuple(json: string): Tuple {
-  const x: unknown = JSON.parse(json);
-  if (!Array.isArray(x)) throw new Error(`not a tuple: ${json.slice(0, 40)}`);
-  const isElem = (e: unknown): e is Elem => e === null || typeof e === "string";
-  const out: Tuple = [];
-  for (const item of x as unknown[]) {
-    if (isElem(item)) out.push(item);
-    else if (Array.isArray(item) && item.every(isElem)) out.push(...(item as Elem[]));
-    else throw new Error(`not a tuple: ${json.slice(0, 40)}`);
-  }
-  return out;
-}
-
-/** 値の並びをタプルにする。 */
-export const encodeTuple = (values: readonly Value[]): Tuple => values.map(encodeElem);
-
-/** タプルを値の並びに戻す。 */
-export const decodeTuple = (t: Tuple): Value[] => t.map(decodeElem);
-
-/** 値を JS の安全な整数として読む (D1 互換の結果の行、採番の比較)。INTEGER でなければ、そのまま返す。 */
-export const isSafeInteger = (v: Value): v is bigint => typeof v === "bigint" && v >= -MAX_SAFE && v <= MAX_SAFE;

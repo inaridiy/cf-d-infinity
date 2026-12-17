@@ -6,7 +6,7 @@
 // (src/sql/scratch.ts の namesPragmaFunction) は、どれもこれで文面を読む。前は後ろの 3 つが、それぞれ手書きで文字列と注釈を
 // 飛ばしていた (計画書の未解決の問題 48)。文面の読み手が 2 つあると、片方だけが注釈や引用を読み違える (構文解析の前に文面を
 // 書き換えていた前の経路は、注釈を読み違えた)。
-import { SqlError } from "../types";
+import { SqlError } from "../errors";
 
 export type TokenKind =
   /** 引用していない語。予約語か識別子かは、構文解析が位置で決める。 */

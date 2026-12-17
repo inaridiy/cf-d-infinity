@@ -7,7 +7,7 @@
 // 欄は、文面に現れる順に作る。出し直し (printer.ts) が、欄を作った順にたどるからである。
 // 空白と注釈は、次のトークンが葉 (予約語、識別子、literal、引数) ならその葉の leading に、記号 (`(` `)` `,` `.` と
 // 記号の演算子) なら、直前に読み終えた節の trailing に付ける。節を配列から外すと、その節の前後の空白も一緒に消える。
-import { SqlError } from "../types";
+import { SqlError } from "../errors";
 import { tokenize, unquote, type Token } from "./lexer";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -52,9 +52,61 @@ const SYMBOL_PREC: Record<string, number> = {
 /** 語が 1 つならその節、2 つ以上なら節の配列 (`IS` と `IS NOT`、`JOIN` と `LEFT JOIN`)。 */
 const one = <T>(xs: T[]): T | T[] => (xs.length === 1 ? xs[0]! : xs);
 
+/** 引数の番号の上限 (SQLite の SQLITE_MAX_VARIABLE_NUMBER に当たる)。`?1000000000` のような巨大な番号を早く断る。 */
+export const MAX_PARAM_INDEX = 10_000;
+
+/**
+ * 1 つの文の引数に、SQLite と同じ規則 (expr.c の sqlite3ExprAssignVarNumber) で文面の順に番号を振る。
+ * `?` は「それまでに振った最大の番号 + 1」、`?NNN` はその番号、`:a`・`@a`・`$a` は初出で「最大 + 1」、2 回目からは同じ番号。
+ *
+ * 番号は構文解析の時に決める。束縛 (Binder) は式を文面と違う順 (FROM・WHERE が SELECT の列より先) にたどり、同じ式を
+ * 2 回たどることもあるので、束縛の順に数えると `?` の番号が文面とずれる。入口の名前つき引数の解決
+ * (src/api/params.ts) もこれで数え、番号の読み手を 1 つにする。
+ */
+export class ParamNumbering {
+  /** これまでに振った最大の番号 (sqlite3_bind_parameter_count)。 */
+  private maxSlot = 0;
+  private readonly byName = new Map<string, number>();
+
+  get max(): number {
+    return this.maxSlot;
+  }
+
+  /** 引数の文面 (`?`、`?3`、`:a` など) に番号 (1 から) を振る。範囲の外の番号は SqlError。 */
+  assign(text: string): number {
+    let slot: number;
+    if (text === "?") slot = this.maxSlot + 1;
+    else if (text.startsWith("?")) {
+      const digits = text.slice(1);
+      slot = /^\d{1,9}$/.test(digits) ? Number(digits) : NaN;
+      if (!(slot >= 1 && slot <= MAX_PARAM_INDEX)) throw new SqlError(`variable number must be between ?1 and ?${MAX_PARAM_INDEX}`);
+    } else {
+      slot = this.byName.get(text) ?? this.maxSlot + 1;
+      this.byName.set(text, slot);
+    }
+    if (slot > MAX_PARAM_INDEX) throw new SqlError(`too many SQL variables (max ${MAX_PARAM_INDEX})`);
+    if (slot > this.maxSlot) this.maxSlot = slot;
+    return slot;
+  }
+}
+
+/** SQLite の sqlite3Isspace (空白・タブ・改行・垂直タブ・改頁・復帰)。 */
+const isSqlSpace = (c: number): boolean => c === 32 || (c >= 9 && c <= 13);
+
+/** 文面の切れ端の前後の空白を除く (SQLite の sqlite3DbSpanDupe と同じく、注釈は残す)。 */
+function trimSqlSpace(s: string): string {
+  let a = 0;
+  let b = s.length;
+  while (a < b && isSqlSpace(s.charCodeAt(a))) a++;
+  while (b > a && isSqlSpace(s.charCodeAt(b - 1))) b--;
+  return s.slice(a, b);
+}
+
 class Parser {
   private i = 0;
   private readonly toks: Token[];
+  /** いま読んでいる文の引数の番号。文ごとに作り直す (program)。 */
+  private params = new ParamNumbering();
 
   constructor(private readonly source: string) {
     this.toks = tokenize(source);
@@ -309,8 +361,9 @@ class Parser {
         return this.leaf("blob_literal", t, { text: t.text, value });
       }
       case "param":
+        // 引数を読むのはここだけで、解析は後戻りしないので、この順が文面の順である。slot は SQLite の番号 (1 から)。
         this.i++;
-        return this.leaf("parameter", t, { text: t.text });
+        return this.leaf("parameter", t, { text: t.text, slot: this.params.assign(t.text) });
       case "op":
         if (t.text === "(") {
           // 括弧の中は、サブクエリ、1 つの式、行の値 (式の並び) のどれかである。
@@ -502,7 +555,10 @@ class Parser {
     while (this.isTypeWord()) words.push(this.kw());
     if (words.length === 0) this.fail();
     const params = this.isOp("(") ? this.paren(() => this.list(() => this.signedNumber())) : undefined;
-    return params ? this.node("named_data_type", start, { name: one(words), params }) : this.node("named_data_type", start, { name: one(words) });
+    const node = params ? this.node("named_data_type", start, { name: one(words), params }) : this.node("named_data_type", start, { name: one(words) });
+    // 型の名前は、SQLite と同じく書いたままの文面で持つ (`decimal(10,2)`、`varchar( 20 )`。PRAGMA table_info が返す)。
+    node.span = this.source.slice(start, this.last);
+    return node;
   }
 
   /** 数と、符号を 1 つ付けた数。 */
@@ -589,7 +645,11 @@ class Parser {
     return this.isKw("WINDOW") && this.isName(1) && this.isKw("AS", 2);
   }
 
-  /** 結果の列。`*`、`表.*`、式とその別名。 */
+  /**
+   * 結果の列。`*`、`表.*`、式とその別名。
+   * 別名のない式には、列の名前に使う文面 (span) を付ける。SQLite (parse.y の selcollist と sqlite3ExprListSetSpan) と同じく、
+   * 式の最初のトークンから次のトークンの手前までで、前後の空白だけを除く (`a /* c *\/ + b` の注釈は残る)。
+   */
   private resultColumn(): Node {
     if (this.isOp("*")) return this.star();
     if (this.isName() && this.isOp(".", 1) && this.isOp("*", 2)) {
@@ -598,7 +658,12 @@ class Parser {
       const property = this.star();
       return { type: "member_expr", object, property, range: [object.range[0], property.range[1]] };
     }
-    return this.aliased(this.expr(), true);
+    const start = this.t.start;
+    const expr = this.expr();
+    const span = trimSqlSpace(this.source.slice(start, this.t.start));
+    const col = this.aliased(expr, true);
+    if (col === expr) expr.span = span;
+    return col;
   }
 
   /**
@@ -1020,10 +1085,11 @@ class Parser {
       }
       case "UNIQUE": {
         const uniqueKw = this.kw();
-        // 表の UNIQUE の列は、名前だけを読む。照合順序や方向の付いた列 (`UNIQUE (a COLLATE NOCASE)`) は、SQLite は読むが、
-        // ここでは読まない。ddl.ts は列の名前だけを取り出すので、読むと、照合順序を知らない UNIQUE を記録してしまう。
+        // 表の UNIQUE の列は、PRIMARY KEY と同じく index の列 (`式 [COLLATE 名前] [ASC | DESC]`) として読む (SQLite の文法のとおり)。
+        // 列の名前と照合順序は、DDL の解釈 (ddl.ts) が SQLite に解かせる。照合順序を書いた列は、ddl.ts が unsupported: で断る
+        // (UNIQUE の段 2 まで)。2026-11-18 まで、ここで名前だけを読み、照合順序、方向、文字列の literal の付いた列を構文の誤りにしていた。
         constraint = table
-          ? this.node("constraint_unique", s, { uniqueKw, columns: this.paren(() => this.list(() => this.identifier())), clauses: onConflict() })
+          ? this.node("constraint_unique", s, { uniqueKw, columns: this.paren(() => this.list(() => this.indexedColumn())), clauses: onConflict() })
           : this.node("constraint_unique", s, { uniqueKw, clauses: onConflict() });
         break;
       }
@@ -1306,13 +1372,18 @@ class Parser {
     return this.isName() && !this.isKw("TO") ? [k, this.identifier()] : k;
   }
 
-  /** `;` で区切った文の並び。空の文は返さない。 */
+  /**
+   * `;` で区切った文の並び。空の文は返さない。
+   * 引数の番号は文ごとに 1 から振り直し (SQLite は文を 1 つずつ準備する)、文の最大の番号を paramCount に置く。
+   */
   program(): Node[] {
     const out: Node[] = [];
     for (;;) {
       while (this.isOp(";")) this.i++;
       if (this.at(0).kind === "eof") return out;
+      this.params = new ParamNumbering();
       const st = this.statement();
+      st.paramCount = this.params.max;
       out.push(st);
       if (this.at(0).kind === "eof") return out;
       this.op(";", st);

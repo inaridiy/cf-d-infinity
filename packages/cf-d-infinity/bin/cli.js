@@ -1,13 +1,12 @@
 #!/usr/bin/env node
-// cf-d-infinity のコマンド。手元で動いている dev サーバ (wrangler dev でも cf dev でも) の DB を、binding 越しに呼ぶ。
-//   sql     文を実行して結果を表で出す
-//   slow    遅い文の記録を見る
-//   status  シャードと範囲表、Autoscaler の履歴を見る
-// 使い捨ての Worker を miniflare で立て、DinfDatabase への Service Binding を dev registry 経由で張る。
-// HTTP の入口もトークンも使わない。binding を張れることが権限である。
-import { EXPORT_FORMAT, exportHeader, fileFormat, importBatches, insertLines, parseInsert } from "./dump.js";
+// cf-d-infinity のコマンド。手元で動いている dev サーバ (wrangler dev でも cf dev でも) の D∞ を、Service Binding 越しに呼ぶ。
+//   sql      文を実行して結果を表か JSON で出す (DinfDatabase.execute)
+//   tables   表の名前を出す (DinfDatabase.tables)
+//   schema   表ごとの列と索引を出す (PRAGMA table_info・index_list・index_info を DinfDatabase.execute で読む)
+// 使い捨ての Worker を miniflare で立て、DinfDatabase への Service Binding を dev registry 経由で張る (--remote では、
+// Wrangler の remote binding で配備済みの Worker へ張る)。HTTP の入口もトークンも使わない。binding を張れることが権限である。
 import { spawn } from "node:child_process";
-import { createWriteStream, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -17,13 +16,11 @@ import { pathToFileURL } from "node:url";
 const HELP = `cf-d-infinity <command> [options]
 
 Commands:
-  sql [SQL]     run SQL and print the result. SQL comes from the argument, --file, or standard input.
-                Several statements separated by ";" run in order; the last result is printed.
-  slow          list recorded slow statements, newest first (threshold: DINF_SLOW_QUERY_MS, default 500 ms)
-  status        list the shards with their health, and anything that needs attention; exits 2 if there is a problem
-  export        write the schema and every row as SQL to standard output or --out. It is not a consistent
-                snapshot: stop writes first if you need one. It refuses while a shard split is moving data.
-  import <FILE> run a file written by export, one statement per line, in batches
+  sql [SQL]       run SQL and print the result. The SQL comes from the argument, --file, or standard input.
+                  Several statements separated by ";" run in order on one connection (BEGIN ... COMMIT may span
+                  them); the result of the last one is printed. A transaction left open is rolled back and exits with 1.
+  tables          list the tables
+  schema [TABLE]  print the columns and indexes of one table, or of every table
 
 Options:
   --local         target the dev server running on this machine (the default)
@@ -31,11 +28,10 @@ Options:
   --worker <NAME> the Worker that exports DinfDatabase (default: "name" in ./wrangler.jsonc or ./cloudflare.config.ts)
   --file <PATH>   sql: read the statements from a file
   --param <V>     sql: a bound parameter for "?" placeholders; repeat for more. Digits are an INTEGER (exact to
-                  64 bits), digits with a decimal point a number, null is NULL, anything else is TEXT
-  --limit <N>     slow: number of entries (default 20)
-  --out <PATH>    export: write to this file instead of standard output
+                  64 bits), digits with a decimal point a REAL, null is NULL, anything else is TEXT
   --json          print JSON instead of a table
   -h, --help      show this help
+  -v, --version   show the version
 
 Without --remote, start the project with \`wrangler dev\` or \`cf dev\` first. The command starts a throwaway
 local Worker with a Service Binding to DinfDatabase, calls it, and exits. With --remote the binding is a remote
@@ -46,8 +42,8 @@ endpoint or token is involved either way.
 class Fail extends Error {}
 
 function parseArgs(argv) {
-  const out = { command: argv[0], positional: [], params: [], json: false, limit: 20 };
-  for (let i = 1; i < argv.length; i++) {
+  const out = { positional: [], params: [], json: false };
+  for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const value = () => {
       if (i + 1 >= argv.length) throw new Fail(`${a} needs a value`);
@@ -56,28 +52,33 @@ function parseArgs(argv) {
     if (a === "--worker") out.worker = value();
     else if (a === "--file") out.file = value();
     else if (a === "--param") out.params.push(typed(value()));
-    else if (a === "--limit") out.limit = Number(value());
-    else if (a === "--out") out.out = value();
     else if (a === "--json") out.json = true;
     else if (a === "--local") out.local = true;
     else if (a === "--remote") out.remote = true;
     else if (a === "-h" || a === "--help") out.help = true;
+    else if (a === "-v" || a === "--version") out.version = true;
     else if (a.startsWith("--")) throw new Fail(`unknown option ${a}; see --help`);
+    else if (out.command === undefined) out.command = a;
     else out.positional.push(a);
   }
   if (out.local && out.remote) throw new Fail("--local and --remote exclude each other");
   return out;
 }
 
+// ---- 値の受け渡し ----
+//
+// 使い捨ての Worker とコマンドのあいだは JSON なので、値は要素 (1 文字の型と文面) で運ぶ。JSON は bigint を書けず、
+// 2^53 を超える整数を丸めるからである。INTEGER は "i" と 10 進の数字、REAL は "r" と 10 進の小数か指数の表記、TEXT は
+// "t" と文字列、BLOB は "b" と 16 進、NULL は null。使い捨ての Worker は要素と SqlValue (src/value.ts) を相互に変える。
+
 const INT64_MIN = -(2n ** 63n);
 const INT64_MAX = 2n ** 63n - 1n;
-/** REAL を要素の文字列にする (src/value.ts の realText と同じ)。 */
+/** REAL を要素の文字列にする。小数点も指数もなければ `.0` を足す。無限大は `9.0e+999`。 */
 const realText = (x) => (x === Infinity ? "9.0e+999" : x === -Infinity ? "-9.0e+999" : ((s) => (/[.e]/.test(s) ? s : `${s}.0`))(String(x === 0 ? 0 : x)));
 
 /**
- * --param の値を要素 (src/value.ts) にする。使い捨ての Worker とのあいだは JSON なので、64 ビットの整数を数字のまま運ぶ。
- * 数字だけなら INTEGER (64 ビットに収まらなければ、SQLite の literal と同じく REAL)、小数点のある数字は JS の数、null は NULL、
- * ほかは TEXT である。値は Service Binding の引数として束縛される (JS の数は、安全な整数なら INTEGER、ほかは REAL)。
+ * --param の値を要素にする。数字だけなら INTEGER (64 ビットに収まらなければ、SQLite の literal と同じく REAL)、
+ * 小数点のある数字は REAL、null は NULL、ほかは TEXT である。
  */
 function typed(v) {
   if (v === "null") return null;
@@ -85,6 +86,57 @@ function typed(v) {
   if (/^-?\d+\.\d+$/.test(v)) return `r${realText(Number(v))}`;
   return `t${v}`;
 }
+
+// 使い捨ての Worker。要求 1 つで命令の列を順に実行し、最初の誤りで止める。
+const CONSOLE_WORKER = `
+const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("").toUpperCase();
+const real = (x) => x === Infinity ? "9.0e+999" : x === -Infinity ? "-9.0e+999" : ((s) => /[.e]/.test(s) ? s : s + ".0")(String(x === 0 ? 0 : x));
+const enc = (v) => v === null || v === undefined ? null
+  : v.tag === "int" ? "i" + v.value
+  : v.tag === "real" ? "r" + real(v.value)
+  : v.tag === "text" ? "t" + v.value
+  : "b" + hex(v.value);
+const dec = (e) => e === null ? null
+  : e[0] === "i" ? { tag: "int", value: BigInt(e.slice(1)) }
+  : e[0] === "r" ? { tag: "real", value: Number(e.slice(1)) }
+  : e[0] === "t" ? { tag: "text", value: e.slice(1) }
+  : { tag: "blob", value: Uint8Array.from(e.slice(1).match(/../g) ?? [], (h) => parseInt(h, 16)) };
+async function one(env, req) {
+  if (req.op === "execute") {
+    const session = await env.DINF_DB.openSession();
+    try {
+      const out = await session.execute({ sql: req.sql, args: req.args.map(dec) });
+      if (!out.ok) return out;
+      const r = out.value;
+      return { ok: true, value: { columns: r.columns, rows: r.rows.map((row) => row.map(enc)), changes: r.changes, lastInsertRowid: r.lastInsertRowid === null ? null : "i" + r.lastInsertRowid, inTransaction: Boolean(r.inTransaction) } };
+    } finally {
+      try {
+        await session.close();
+      } finally {
+        if (typeof session[Symbol.dispose] === "function") session[Symbol.dispose]();
+      }
+    }
+  }
+  if (req.op === "tables") return env.DINF_DB.tables();
+  return { ok: false, error: { message: "unknown operation " + req.op, code: "SQLITE_MISUSE" } };
+}
+export default {
+  async fetch(request, env) {
+    const results = [];
+    try {
+      for (const req of await request.json()) {
+        const out = await one(env, req);
+        if (!out.ok) return Response.json({ error: out.error.message, code: out.error.code, results });
+        results.push(out.value);
+      }
+      return Response.json({ results });
+    } catch (e) {
+      return Response.json({ error: String((e && e.message) || e), results });
+    }
+  },
+};`;
+
+// ---- dev サーバを探して繋ぐ ----
 
 /** コメントと末尾のカンマを許す JSON を読む。wrangler.jsonc から Worker の名前を取るためだけに使う。 */
 function parseJsonc(text) {
@@ -117,8 +169,8 @@ function workerName(opts, cwd) {
   }
   if (existsSync(join(cwd, "cloudflare.config.ts"))) {
     // TypeScript の設定は評価せず、文字列で書かれた名前だけを拾う。式で組み立てているなら --worker で渡す。
-    const m = /\bname\s*:\s*(["'`])([A-Za-z0-9_-]+)\1/.exec(readFileSync(join(cwd, "cloudflare.config.ts"), "utf8"))
-      ?? /\bconst\s+name\s*=\s*(["'`])([A-Za-z0-9_-]+)\1/.exec(readFileSync(join(cwd, "cloudflare.config.ts"), "utf8"));
+    const text = readFileSync(join(cwd, "cloudflare.config.ts"), "utf8");
+    const m = /\bname\s*:\s*(["'`])([A-Za-z0-9_-]+)\1/.exec(text) ?? /\bconst\s+name\s*=\s*(["'`])([A-Za-z0-9_-]+)\1/.exec(text);
     if (m) return m[2];
   }
   throw new Fail("cannot tell which Worker to reach: run this in the project directory, or pass --worker <NAME>");
@@ -145,40 +197,12 @@ async function loadMiniflare(cwd, tool) {
     try {
       const base = pkg === null ? from : createRequire(from.resolve(pkg));
       return await import(pathToFileURL(base.resolve("miniflare")).href);
-    } catch (e) {
+    } catch {
       tried.push(pkg ?? "miniflare");
     }
   }
   throw new Fail(`cannot find miniflare in this project (looked through ${tried.join(", ")}). Install wrangler or cf here; the command uses the same local runtime as your dev server.`);
 }
-
-// 使い捨ての Worker。CLI とのあいだは JSON なので、query の引数と結果の値は要素 (src/value.ts) で運ぶ。JSON は bigint を書けず、
-// 2^53 を超える整数を丸めるからである。結果は intMode "bigint" で受け取り、INTEGER を要素の数字にする。exportRows と importRows の
-// 行は、はじめから要素のタプルである (src/transfer.ts)。
-const CONSOLE_WORKER = `
-const OPS = new Set(["query", "slowQueries", "status", "schemaSql", "tables", "exportRows", "importRows"]);
-const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("").toUpperCase();
-const real = (x) => x === Infinity ? "9.0e+999" : x === -Infinity ? "-9.0e+999" : ((s) => /[.e]/.test(s) ? s : s + ".0")(String(x === 0 ? 0 : x));
-const enc = (v) => v === null || v === undefined ? null
-  : typeof v === "bigint" ? "i" + v
-  : typeof v === "number" ? (Number.isNaN(v) ? null : "r" + real(v))
-  : typeof v === "string" ? "t" + v
-  : "b" + hex(v instanceof ArrayBuffer ? new Uint8Array(v) : v);
-export default {
-  async fetch(request, env) {
-    const { op, args } = await request.json();
-    if (!OPS.has(op)) return Response.json({ error: "unknown operation " + op });
-    try {
-      if (op === "query") {
-        const r = await env.DINF_DB.queryElements(args[0], args[1], 0, "bigint");
-        return Response.json({ ok: { columns: r.columns, values: r.values.map((row) => row.map(enc)), changes: r.changes, lastInsertRowid: enc(r.lastInsertRowid) } });
-      }
-      return Response.json({ ok: await env.DINF_DB[op](...args) });
-    } catch (e) {
-      return Response.json({ error: String((e && e.message) || e) });
-    }
-  },
-};`;
 
 const freePort = () => new Promise((resolve, reject) => {
   const server = createServer();
@@ -201,11 +225,23 @@ function wranglerBin(cwd) {
   throw new Fail("--remote needs Wrangler in this project (npm i -D wrangler) and `wrangler login`. It uses Wrangler's remote bindings to reach the deployed Worker.");
 }
 
+/** 使い捨ての Worker の答えを読む。誤りなら code を添えて Fail にする。 */
+function answer(json, worker) {
+  if (json.error === undefined) return json.results;
+  if (/not found\. Make sure it is running locally/.test(json.error)) {
+    throw new Fail(`the dev server for "${worker}" is registered but does not answer. Restart \`wrangler dev\` or \`cf dev\`.`);
+  }
+  if (/does not export|no such entrypoint|DinfDatabase|does not (have|implement) a method/i.test(json.error)) {
+    throw new Fail(`${json.error}\nThe Worker "${worker}" must export DinfDatabase from cf-d-infinity/cloudflare (v2) in its main module.`);
+  }
+  throw new Fail(json.code ? `${json.error} (${json.code})` : json.error);
+}
+
 /**
- * デプロイ済みの Worker の DinfDatabase を呼ぶ。
- * 使い捨ての Worker を手元の Wrangler の開発サーバで立て、Service Binding だけを remote にする。何もデプロイしない。
+ * 配備済みの Worker の DinfDatabase へ繋ぐ。使い捨ての Worker を手元の Wrangler の開発サーバで立て、Service Binding だけを
+ * remote にする。何も配備しない。
  */
-async function callRemote(opts, op, args) {
+async function connectRemote(opts) {
   const cwd = process.cwd();
   const worker = workerName(opts, cwd);
   const bin = wranglerBin(cwd);
@@ -221,6 +257,11 @@ async function callRemote(opts, op, args) {
   });
   let log = "";
   const exited = new Promise((resolve) => child.once("exit", resolve));
+  const close = async () => {
+    child.kill("SIGTERM");
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 5000))]);
+    rmSync(dir, { recursive: true, force: true });
+  };
   try {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Fail(`timed out waiting for the remote binding to "${worker}".\n${log.slice(-600)}`)), 90_000);
@@ -238,20 +279,23 @@ async function callRemote(opts, op, args) {
         reject(new Fail(`Wrangler could not open a remote binding to "${worker}" (exit ${code}). Is the Worker deployed, and are you logged in (\`wrangler login\`)?\n${log.slice(-600)}`));
       });
     });
-    const res = await fetch(`http://127.0.0.1:${port}/`, { method: "POST", body: JSON.stringify({ op, args }) });
-    const json = await res.json().catch(() => ({ error: `the throwaway Worker answered ${res.status} without JSON.\n${log.slice(-600)}` }));
-    if (json.error !== undefined) throw new Fail(json.error);
-    return json.ok;
-  } finally {
-    child.kill("SIGTERM");
-    await Promise.race([exited, new Promise((r) => setTimeout(r, 5000))]);
-    rmSync(dir, { recursive: true, force: true });
+  } catch (e) {
+    await close();
+    throw e;
   }
+  return {
+    async send(requests) {
+      const res = await fetch(`http://127.0.0.1:${port}/`, { method: "POST", body: JSON.stringify(requests) });
+      const json = await res.json().catch(() => ({ error: `the throwaway Worker answered ${res.status} without JSON.\n${log.slice(-600)}` }));
+      return answer(json, worker);
+    },
+    close,
+  };
 }
 
-/** 使い捨ての Worker を立て、DinfDatabase を 1 回呼ぶ。 */
-async function call(opts, op, args) {
-  if (opts.remote) return callRemote(opts, op, args);
+/** 手元の dev サーバの DinfDatabase へ繋ぐ。使い捨ての Worker を 1 つ立て、閉じるまで使い回す。 */
+async function connect(opts) {
+  if (opts.remote) return connectRemote(opts);
   const cwd = process.cwd();
   const worker = workerName(opts, cwd);
   const found = registryCandidates().find((c) => existsSync(join(c.path, worker)));
@@ -270,27 +314,30 @@ async function call(opts, op, args) {
   };
   // miniflare 5 (cf が使う) は設定の形が変わった。4 の形から変換する関数を持っている。
   const mf = new m.Miniflare(m.convertV4MiniflareOptions ? m.convertV4MiniflareOptions(v4) : v4);
+  return {
+    async send(requests) {
+      const res = await mf.dispatchFetch("http://dinf.internal/", { method: "POST", body: JSON.stringify(requests) });
+      return answer(await res.json(), worker);
+    },
+    close: () => mf.dispose(),
+  };
+}
+
+/** 繋いで fn を実行し、必ず閉じる。 */
+async function withConnection(opts, fn) {
+  const conn = await connect(opts);
   try {
-    const res = await mf.dispatchFetch("http://dinf.internal/", { method: "POST", body: JSON.stringify({ op, args }) });
-    const json = await res.json();
-    if (json.error !== undefined) {
-      if (/not found\. Make sure it is running locally/.test(json.error)) {
-        throw new Fail(`the dev server for "${worker}" is registered but does not answer. Restart \`wrangler dev\` or \`cf dev\`.`);
-      }
-      if (/does not export|no such entrypoint|DinfDatabase/i.test(json.error)) {
-        throw new Fail(`${json.error}\nThe Worker "${worker}" must export DinfDatabase from its main module.`);
-      }
-      throw new Fail(json.error);
-    }
-    return json.ok;
+    return await fn(conn);
   } finally {
-    await mf.dispose();
+    await conn.close();
   }
 }
 
+// ---- 出力 ----
+
 const hexOf = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("").toUpperCase();
 
-/** 使い捨ての Worker が返した要素を値に戻す。INTEGER は bigint、REAL は JS の数、BLOB は Uint8Array。 */
+/** 要素を値に戻す。INTEGER は bigint、REAL は JS の数、BLOB は Uint8Array。 */
 function value(e) {
   if (e === null || e === undefined) return null;
   const rest = e.slice(1);
@@ -304,12 +351,12 @@ function value(e) {
 }
 
 const cell = (v) => (v === null || v === undefined ? "NULL"
-  : v instanceof Uint8Array ? `X'${hexOf(v)}'` : typeof v === "object" ? JSON.stringify(v) : String(v));
+  : v instanceof Uint8Array ? `X'${hexOf(v)}'` : typeof v === "number" ? (Number.isInteger(v) ? realText(v) : String(v)) : String(v));
 
 /**
  * JSON.stringify(v, null, 2) と同じ形で書く。ただし INTEGER (bigint) は数字を全部書いた JSON の数にする (JSON の数は桁に上限がない。
  * JS で読み戻すと 2^53 を超える整数は丸まるので、正確に読むには reviver の context.source を使う)。REAL の無限大は `9.0e+999`、
- * BLOB は `{"$b": "16 進"}` (docs/storage-format.md の、値を JSON にする形) である。
+ * BLOB は `{"$b": "16 進"}` である。
  */
 function exactJson(v, indent = "") {
   const next = `${indent}  `;
@@ -338,14 +385,27 @@ async function readStdin() {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+const execute = (sql, args = []) => ({ op: "execute", sql, args });
+const quoted = (name) => `'${name.replaceAll("'", "''")}'`;
+
+// ---- 命令 ----
+
 async function sql(opts) {
   if (opts.file && opts.positional.length > 0) throw new Fail("give the SQL as an argument or with --file, not both");
-  const text = opts.file ? readFileSync(opts.file, "utf8")
-    : opts.positional.length > 0 ? opts.positional.join(" ")
-    : process.stdin.isTTY ? "" : await readStdin();
+  let text;
+  if (opts.file) {
+    try {
+      text = readFileSync(opts.file, "utf8");
+    } catch (e) {
+      throw new Fail(`cannot read ${opts.file}: ${e.message}`);
+    }
+  } else text = opts.positional.length > 0 ? opts.positional.join(" ") : process.stdin.isTTY ? "" : await readStdin();
   if (text.trim() === "") throw new Fail("no SQL: pass it as an argument, with --file, or on standard input");
-  const r = await call(opts, "query", [text, opts.params]);
-  const values = r.values.map((row) => row.map(value));
+  const [r] = await withConnection(opts, (conn) => conn.send([execute(text, opts.params)]));
+  if (r.inTransaction) {
+    throw new Fail("transaction left open; rolled back (end with COMMIT to keep changes)");
+  }
+  const values = r.rows.map((row) => row.map(value));
   if (opts.json) {
     // 同名の列は後の列が勝つ (D1 と同じ)。
     const rows = values.map((row) => Object.fromEntries(r.columns.map((c, i) => [c, row[i]])));
@@ -359,126 +419,60 @@ async function sql(opts) {
   }
 }
 
-async function slow(opts) {
-  if (!Number.isInteger(opts.limit) || opts.limit < 1) throw new Fail("--limit must be a positive integer");
-  const list = await call(opts, "slowQueries", [opts.limit]);
-  if (opts.json) return console.log(JSON.stringify(list, null, 2));
-  if (list.length === 0) return console.log("No slow statements recorded. The threshold is the var DINF_SLOW_QUERY_MS (default 500 ms; 0 records every statement).");
-  const oneLine = (s) => s.replace(/\s+/g, " ").trim();
-  console.log(table(
-    ["time", "ms", "plan", "shards", "rows", "tries", "statement"],
-    list.map((e) => [
-      new Date(e.at).toISOString().replace("T", " ").slice(0, 19), e.ms, e.plan || "-", e.shards,
-      e.changes > 0 ? `${e.changes} changed` : e.rows, e.attempts,
-      (e.error ? `[failed: ${oneLine(e.error).slice(0, 60)}] ` : "") + oneLine(e.sql).slice(0, 100),
-    ]),
-  ));
+async function tables(opts) {
+  if (opts.positional.length > 0) throw new Fail("tables takes no argument");
+  const [names] = await withConnection(opts, (conn) => conn.send([{ op: "tables" }]));
+  console.log(opts.json ? JSON.stringify(names, null, 2) : names.join("\n"));
 }
 
-const bytes = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.ceil(n / 1e3)} kB`);
-
-async function status(opts) {
-  const s = await call(opts, "status", []);
-  if (opts.json) console.log(JSON.stringify(s, null, 2));
-  else {
-    const slots = new Map();
-    // 範囲表の区間は token (slot × 65536 + subslot) である。両端が slot の境目にある区間は、slot の番号で出す。
-    const SUBSLOTS = 65536;
-    const range = (r) => (r.start % SUBSLOTS === 0 && r.end % SUBSLOTS === 0
-      ? `${r.start / SUBSLOTS}-${r.end / SUBSLOTS - 1}` : `tokens ${r.start}-${r.end - 1}`);
-    for (const r of s.routing.ranges) slots.set(r.shard, [...(slots.get(r.shard) ?? []), range(r)]);
-    const health = new Map(s.health.map((h) => [h.id, h]));
-    console.log(`${s.shards.length} shards, schema epoch ${s.schema}, routing version ${s.routing.version}`);
-    console.log(table(["shard", "slots", "size", "waiting", "unapplied", "moving"], s.shards.map((id) => {
-      const h = health.get(id);
-      return [id, (slots.get(id) ?? []).join(", "), h ? bytes(h.bytes) : "?", h?.intents ?? "?", h?.unapplied ?? "?",
-        h && h.incoming + h.outgoing > 0 ? `in ${h.incoming}, out ${h.outgoing}` : "-"];
-    })));
-    const events = s.scaler.events.filter((e) => e.kind !== "tick").slice(-10);
-    const ticks = s.scaler.events.filter((e) => e.kind === "tick");
-    console.log(ticks.length === 0 ? "\nAutoscaler: no tick recorded yet (it runs on the Cron Trigger)."
-      : `\nAutoscaler: last tick ${new Date(ticks.at(-1).at).toISOString()}`);
-    if (events.length > 0) {
-      console.log(table(["time", "event", "detail"], events.map((e) => [
-        new Date(e.at).toISOString().replace("T", " ").slice(0, 19), e.kind, JSON.stringify(e.detail).slice(0, 100),
-      ])));
-    }
-    console.log(s.problems.length === 0 ? "\nNo problems found." : `\nProblems:\n${s.problems.map((p) => `  - ${p}`).join("\n")}`);
-  }
-  // 問題があれば終了コードで知らせる。監視のスクリプトから使える。
-  if (s.problems.length > 0) process.exitCode = 2;
+/** 表の列 (PRAGMA table_info) と索引 (PRAGMA index_list と index_info) を読む。索引は SQLite と同じく作った順の逆。 */
+async function describe(conn, names) {
+  const pragmas = await conn.send(names.flatMap((t) => [execute(`PRAGMA table_info(${quoted(t)})`), execute(`PRAGMA index_list(${quoted(t)})`)]));
+  const out = names.map((name, i) => {
+    const info = pragmas[2 * i];
+    if (info.rows.length === 0) throw new Fail(`no such table: ${name}`);
+    const rows = (r) => r.rows.map((row) => Object.fromEntries(r.columns.map((c, j) => [c, value(row[j])])));
+    return { table: name, columns: rows(info), indexes: rows(pragmas[2 * i + 1]) };
+  });
+  const indexes = out.flatMap((t) => t.indexes);
+  const keys = indexes.length === 0 ? [] : await conn.send(indexes.map((x) => execute(`PRAGMA index_info(${quoted(x.name)})`)));
+  indexes.forEach((x, i) => {
+    x.columns = keys[i].rows.map((row) => value(row[keys[i].columns.indexOf("name")]));
+  });
+  return out.map((t) => ({
+    table: t.table,
+    columns: t.columns,
+    indexes: t.indexes.map((x) => ({ name: x.name, unique: x.unique === 1n, origin: x.origin, partial: x.partial === 1n, columns: x.columns })),
+  }));
 }
 
-/**
- * 表定義と全部の行を SQL にする。1 行目は形式の版で (bin/dump.js の exportHeader)、import が確かめる。行は要素のタプルで受け取り、
- * literal にする。1 文が 1 行に収まるよう、改行と NUL は char() の連結にする。
- */
-async function exportAll(opts) {
-  const s = await call(opts, "status", []);
-  const moving = s.health.filter((h) => h.incoming + h.outgoing > 0).map((h) => h.id);
-  if (moving.length > 0) throw new Fail(`a shard split is moving data (${moving.join(", ")}); rows would be exported twice or missed. Try again when it has finished.`);
-  const out = opts.out ? createWriteStream(opts.out) : process.stdout;
-  const write = (line) => new Promise((resolve, reject) => out.write(`${line}\n`, (e) => (e ? reject(e) : resolve())));
-  for (const line of exportHeader()) await write(line);
-  for (const ddl of await call(opts, "schemaSql", [])) await write(`${ddl.replace(/\s*\n\s*/g, " ").replace(/;\s*$/, "")};`);
-  let total = 0;
-  for (const name of await call(opts, "tables", [])) {
-    let cursor = null;
-    do {
-      const page = await call(opts, "exportRows", [name, cursor, 1000]);
-      if (page.format !== EXPORT_FORMAT) {
-        throw new Fail(`the Worker returns rows in export format ${page.format ?? "(none)"}, and this command writes export format ${EXPORT_FORMAT}; use the cf-d-infinity command of the same version as the Worker`);
-      }
-      cursor = page.cursor;
-      for (const line of insertLines(name, page.columns, page.rows)) await write(line);
-      total += page.rows.length;
-    } while (cursor !== null);
-  }
-  if (opts.out) {
-    await new Promise((resolve) => out.end(resolve));
-    console.log(`Exported ${total} rows to ${opts.out}`);
-  }
-}
+const ORIGINS = { u: ", from a UNIQUE constraint", pk: ", from the PRIMARY KEY" };
 
-async function importFile(opts) {
-  const file = opts.positional[0];
-  if (!file) throw new Fail("import needs a file written by export");
-  const all = readFileSync(file, "utf8").split("\n").map((l) => l.trim());
-  // 形式の版の行を、何かを実行する前に確かめる。
-  let format;
-  try {
-    format = fileFormat(all);
-  } catch (e) {
-    throw new Fail(`${file}: ${e.message}`);
-  }
-  const lines = all.filter((l) => l !== "" && !l.startsWith("--"));
-  let statements = 0;
-  let rows = 0;
-  for (const line of lines) {
-    if (!line.endsWith(";")) throw new Fail(`import expects one complete statement per line (as export writes); line starts: ${line.slice(0, 60)}`);
-    // export が書いた INSERT は、値を取り出して引数で渡す。それ以外の文 (DDL、手で書き足した文) は、そのまま 1 文ずつ送る。
-    const insert = parseInsert(line);
-    if (!insert) {
-      await call(opts, "query", [line, []]);
-      statements++;
-      continue;
-    }
-    for (const batch of importBatches(insert.rows)) {
-      await call(opts, "importRows", [insert.table, insert.columns, batch, format]);
-      rows += batch.length;
-    }
-  }
-  console.log(`Imported ${rows} rows and ${statements} other statements from ${file}`);
+async function schema(opts) {
+  if (opts.positional.length > 1) throw new Fail("schema takes at most one table name");
+  const described = await withConnection(opts, async (conn) => {
+    const names = opts.positional.length === 1 ? opts.positional : (await conn.send([{ op: "tables" }]))[0];
+    return describe(conn, names);
+  });
+  if (opts.json) return console.log(exactJson(described));
+  const blocks = described.map((t) => [
+    `table ${t.table}`,
+    table(["cid", "name", "type", "notnull", "dflt_value", "pk"], t.columns.map((c) => [c.cid, c.name, c.type, c.notnull, c.dflt_value, c.pk])),
+    ...t.indexes.map((x) => `${x.unique ? "unique " : ""}index ${x.name} (${x.columns.join(", ")})${ORIGINS[x.origin] ?? ""}`),
+  ].join("\n"));
+  console.log(blocks.join("\n\n"));
 }
 
 async function main(argv) {
   const opts = parseArgs(argv);
-  if (opts.help || !opts.command || opts.command === "-h" || opts.command === "--help") return console.log(HELP);
+  if (opts.version) {
+    const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+    return console.log(version);
+  }
+  if (opts.help || opts.command === undefined) return console.log(HELP);
   if (opts.command === "sql") return sql(opts);
-  if (opts.command === "slow") return slow(opts);
-  if (opts.command === "status") return status(opts);
-  if (opts.command === "export") return exportAll(opts);
-  if (opts.command === "import") return importFile(opts);
+  if (opts.command === "tables") return tables(opts);
+  if (opts.command === "schema") return schema(opts);
   throw new Fail(`unknown command ${opts.command}; see --help`);
 }
 

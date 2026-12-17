@@ -2,18 +2,30 @@
   "name": "cf-d-infinity",
   "main": "src/worker.ts",
   "compatibility_date": "2026-07-01",
-  // sql.js の Node 向けの分岐が参照するだけで、Workers では実行されない。
-  "alias": { "fs": "./src/empty.js", "path": "./src/empty.js", "crypto": "./src/empty.js" },
-  // DINF_SHARD_COUNT は最初のシャード数。閾値は DINF_AUTOSCALE_THRESHOLDS (JSON)、追いかける周期は DINF_AUTOSCALE_TICK_MS で上書きできる。
-  "vars": { "DINF_SHARD_COUNT": "8" },
-  // 毎分 Autoscaler を起こす。既定では割るべきシャードを記録するだけで、vars に "DINF_AUTOSCALE": "split" を足すと実際に割る。
-  "triggers": { "crons": ["* * * * *"] },
+  // 既定で公開 URL (*.workers.dev) を閉じる。外部から Hrana over HTTP を受ける場合のみ有効にし、
+  // `npx wrangler secret put DINF_AUTH_TOKEN` で空でないトークンを設定する (未設定・空文字の HTTP 要求は 401 で拒否する)。
+  "workers_dev": false,
+  // 束縛の名前は src/cloudflare/worker-rpc.ts の DinfEnv と src/cloudflare/query-do.ts の DinfMppEnv が読む。
+  // DINF_INITIAL_ROUTES (JSON) は最初の Region の経路で、省けば全キー空間を 1 つの Region "r0" が持つ (MetaDO の初回の構築でだけ読む)。
+  // DINF_CATALOG_LEASE_MS は Worker がカタログを借りる期間 (既定 2000)。
   "durable_objects": {
     "bindings": [
-      { "name": "DINF_SHARD", "class_name": "DinfShard" },
+      { "name": "DINF_REGION", "class_name": "DinfRegion" },
+      { "name": "DINF_TX", "class_name": "DinfTx" },
       { "name": "DINF_META", "class_name": "DinfMeta" },
-      { "name": "DINF_AUTOSCALER", "class_name": "DinfAutoscaler" }
+      { "name": "DINF_SESSION", "class_name": "DinfSession" },
+      { "name": "DINF_QUERY", "class_name": "DinfQuery" },
+      { "name": "DINF_MPP_EXECUTOR", "class_name": "DinfMppExecutor" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DinfShard", "DinfMeta", "DinfAutoscaler"] }]
+  // Region の WAL と .sst、分散問い合わせのスナップショットと Exchange を置く。先に `npx wrangler r2 bucket create cf-d-infinity` で作る。
+  "r2_buckets": [{ "binding": "DINF_R2", "bucket_name": "cf-d-infinity" }],
+  // 全ての DO は SQLite の記憶を持つ。保守 (WAL のフラッシュ・GC・取引の期限・オンライン DDL・Exchange の回収) は各 DO のアラームが行うので、
+  // Cron Trigger は置かない。
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["DinfRegion", "DinfTx", "DinfMeta", "DinfSession", "DinfQuery", "DinfMppExecutor"]
+    }
+  ]
 }

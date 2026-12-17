@@ -1,0 +1,688 @@
+// 最適化器の Pass 4: Memcomparable 索引選択と厳密な `KeySpan[]` 範囲抽出
+// (Carbon Gate ASC/DESC NULL・接頭辞上限規則準拠)。
+//
+// 走査 1 つの述語から列ごとの等値・範囲・IN・IS NULL 制約を取り出し、主キー (`d/` の `slot16Of` で決まる
+// スロット) と公開済みの索引 (local / global / unique) の候補から読む区間の最も狭いものを選ぶ。
+
+import {
+  compareBytes,
+  concatBytes,
+  encodeDataSlotPrefix,
+  encodeDataTableSpan,
+  encodeGlobalIndexPrefix,
+  encodeKeyValue,
+  encodeLocalIndexPrefix,
+  encodeUniqueIndexPrefix,
+  prefixEnd,
+  slot16Of,
+} from "../codec/key";
+import type { IndexColumnSpec, IndexSchema, KeySpan } from "../contracts/phase1";
+import {
+  applyAffinity,
+  compareValues,
+  type Collation,
+  type SqlValue,
+} from "../value";
+import {
+  exprCollation,
+  resolveComparisonCollation,
+  type BoundExpr,
+} from "./expr";
+import { indexVisibleToQueries } from "./index-states";
+import type { IndexOutputSource, LogicalPlan, PhysicalPlan, ScanColumnSpec } from "./plan";
+import { combineConjuncts } from "./optimizer-logical";
+
+// ---- Pass 4: Memcomparable 索引選択 & KeySpan 範囲抽出 ----
+
+interface ColConstraint {
+  eq?: SqlValue;
+  isNull?: boolean;
+  inValues?: SqlValue[];
+  lowers: { value: SqlValue; inclusive: boolean }[];
+  uppers: { value: SqlValue; inclusive: boolean }[];
+  impossible?: boolean;
+}
+
+/** `(scanColIdx, collation)` ペアの正規マップキー (多照合複合索引での上書き衝突を防止)。 */
+function constraintKey(colIdx: number, collation: Collation): string {
+  return `${colIdx}:${collation}`;
+}
+
+/** 述語リストから `(scanColIdx, collation)` ペアごとの等値/範囲/IN/IS NULL 制約を抽出する。 */
+function extractColumnConstraints(
+  predicates: readonly BoundExpr[],
+  scanCols: readonly ScanColumnSpec[],
+  targetKeySpecs: readonly IndexColumnSpec[],
+  slotToScanIdx: ReadonlyMap<number, number>,
+): Map<string, ColConstraint> {
+  // 対象索引が参照する (scanColIdx -> collations[]) を構築 (同一列が複数照合で現れても保持!)
+  const targetCollationsByCol = new Map<number, Set<Collation>>();
+  for (const spec of targetKeySpecs) {
+    const si = slotToScanIdx.get(spec.slotIndex);
+    if (si === undefined) continue;
+    let set = targetCollationsByCol.get(si);
+    if (!set) {
+      set = new Set<Collation>();
+      targetCollationsByCol.set(si, set);
+    }
+    set.add(spec.collation);
+  }
+
+  const byKey = new Map<string, ColConstraint>();
+  const get = (idx: number, coll: Collation): ColConstraint => {
+    const k = constraintKey(idx, coll);
+    let c = byKey.get(k);
+    if (!c) {
+      c = { lowers: [], uppers: [] };
+      byKey.set(k, c);
+    }
+    return c;
+  };
+
+  const coerceLiteralForCol = (col: ScanColumnSpec, val: SqlValue): SqlValue => {
+    if (val === null) return null;
+    if (col.affinity === "INTEGER" || col.affinity === "REAL" || col.affinity === "NUMERIC") {
+      return applyAffinity(val, "NUMERIC");
+    }
+    if (col.affinity === "TEXT") {
+      return applyAffinity(val, "TEXT");
+    }
+    return val;
+  };
+
+  const flipOp = (op: string): string => {
+    switch (op) {
+      case "<":
+        return ">";
+      case "<=":
+        return ">=";
+      case ">":
+        return "<";
+      case ">=":
+        return "<=";
+      default:
+        return op;
+    }
+  };
+
+  const applyBound = (
+    colIdx: number,
+    op: "=" | "<" | "<=" | ">" | ">=" | "IS",
+    litVal: SqlValue,
+    cmpCollation: Collation,
+  ) => {
+    const allowedColls = targetCollationsByCol.get(colIdx);
+    if (!allowedColls) return;
+
+    if (op === "IS" && litVal === null) {
+      // IS NULL は照合順序に依存しないため、対象列のすべての照合スロットへ登録する。
+      for (const coll of allowedColls) {
+        get(colIdx, coll).isNull = true;
+      }
+      return;
+    }
+
+    if (!allowedColls.has(cmpCollation)) return;
+    const col = scanCols[colIdx]!;
+    const c = get(colIdx, cmpCollation);
+
+    if (op === "IS") {
+      const coerced = coerceLiteralForCol(col, litVal);
+      if (c.eq !== undefined && compareValues(c.eq, coerced, cmpCollation) !== 0) {
+        c.impossible = true;
+      } else {
+        c.eq = coerced;
+      }
+      return;
+    }
+    if (litVal === null) {
+      c.impossible = true;
+      return;
+    }
+    const coerced = coerceLiteralForCol(col, litVal);
+    if (op === "=") {
+      if (c.eq !== undefined && compareValues(c.eq, coerced, cmpCollation) !== 0) {
+        c.impossible = true;
+      } else {
+        c.eq = coerced;
+      }
+    } else if (op === ">" || op === ">=") {
+      c.lowers.push({ value: coerced, inclusive: op === ">=" });
+    } else if (op === "<" || op === "<=") {
+      c.uppers.push({ value: coerced, inclusive: op === "<=" });
+    }
+  };
+
+  for (const pred of predicates) {
+    if (
+      pred.kind === "is_null" &&
+      !pred.negated &&
+      pred.expr.kind === "col" &&
+      (pred.expr.outerDepth ?? 0) === 0
+    ) {
+      const colIdx = pred.expr.index;
+      const allowedColls = targetCollationsByCol.get(colIdx);
+      if (allowedColls) {
+        for (const coll of allowedColls) {
+          get(colIdx, coll).isNull = true;
+        }
+      }
+      continue;
+    }
+
+    if (
+      pred.kind === "between" &&
+      !pred.negated &&
+      pred.expr.kind === "col" &&
+      (pred.expr.outerDepth ?? 0) === 0
+    ) {
+      const colIdx = pred.expr.index;
+      if (pred.low.kind === "literal" && pred.high.kind === "literal") {
+        const collL = resolveComparisonCollation(pred.expr, pred.low);
+        const collH = resolveComparisonCollation(pred.expr, pred.high);
+        applyBound(colIdx, ">=", pred.low.value, collL);
+        applyBound(colIdx, "<=", pred.high.value, collH);
+      }
+      continue;
+    }
+
+    if (
+      pred.kind === "in_list" &&
+      !pred.negated &&
+      pred.expr.kind === "col" &&
+      (pred.expr.outerDepth ?? 0) === 0
+    ) {
+      const colIdx = pred.expr.index;
+      const allowedColls = targetCollationsByCol.get(colIdx);
+      const cmpColl = exprCollation(pred.expr);
+      if (allowedColls && allowedColls.has(cmpColl)) {
+        const col = scanCols[colIdx]!;
+        if (pred.list.every((it) => it.kind === "literal")) {
+          const vals: SqlValue[] = [];
+          for (const it of pred.list) {
+            const v = (it as Extract<BoundExpr, { kind: "literal" }>).value;
+            if (v !== null) vals.push(coerceLiteralForCol(col, v));
+          }
+          if (vals.length === 0) get(colIdx, cmpColl).impossible = true;
+          else get(colIdx, cmpColl).inValues = vals;
+        }
+      }
+      continue;
+    }
+
+    if (pred.kind === "binary") {
+      const op = pred.op;
+      if (op === "=" || op === "<" || op === "<=" || op === ">" || op === ">=" || op === "IS") {
+        const coll = resolveComparisonCollation(pred.left, pred.right);
+        if (
+          pred.left.kind === "col" &&
+          (pred.left.outerDepth ?? 0) === 0 &&
+          pred.right.kind === "literal"
+        ) {
+          applyBound(pred.left.index, op, pred.right.value, coll);
+        } else if (
+          pred.right.kind === "col" &&
+          (pred.right.outerDepth ?? 0) === 0 &&
+          pred.left.kind === "literal"
+        ) {
+          applyBound(
+            pred.right.index,
+            flipOp(op) as "=" | "<" | "<=" | ">" | ">=" | "IS",
+            pred.left.value,
+            coll,
+          );
+        }
+      }
+    }
+  }
+
+  return byKey;
+}
+
+function maxBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  return compareBytes(a, b) >= 0 ? a : b;
+}
+
+function minBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  return compareBytes(a, b) <= 0 ? a : b;
+}
+
+/**
+ * 接頭辞 `prefix` に対し、単一列 (dir, collation) の範囲制約から Memcomparable 半開区間 [startKey, endKey) を構成する。
+ *
+ * Carbon Gate 境界規則を厳密に適用:
+ * - ASC: `<` / `<=` では NULL (`0x00`) を除外するため下限を `prefixEnd(concat(prefix, [0x00]))` に引き上げる。
+ * - DESC: `<` / `<=` では NULL (`0xff`) を除外するため排他上限を `concat(prefix, [0xff])` に制限する。
+ * - DESC: `>=` (`enc(a, DESC) <= enc(v, DESC)`) では後続列を切り捨てないよう排他上限に `prefixEnd(concat(prefix, enc(v, DESC)))` を使う。
+ */
+function buildSingleColSpan(
+  prefix: Uint8Array,
+  spec: IndexColumnSpec,
+  c: ColConstraint,
+): KeySpan | null {
+  const defaultUpper = prefixEnd(prefix);
+  if (!defaultUpper) return null;
+  if (c.impossible) return null;
+
+  if (c.isNull) {
+    const nullBytes = encodeKeyValue(null, spec.dir, spec.collation);
+    const startKey = concatBytes([prefix, nullBytes]);
+    const endKey = spec.dir === "DESC" ? defaultUpper : (prefixEnd(startKey) ?? defaultUpper);
+    return compareBytes(startKey, endKey) < 0 ? { startKey, endKey } : null;
+  }
+
+  if (c.eq !== undefined) {
+    const ev = encodeKeyValue(c.eq, spec.dir, spec.collation);
+    const startKey = concatBytes([prefix, ev]);
+    const endKey = prefixEnd(startKey);
+    if (!endKey || compareBytes(startKey, endKey) >= 0) return null;
+    return { startKey, endKey };
+  }
+
+  let lo: Uint8Array = prefix;
+  let hi: Uint8Array = defaultUpper;
+
+  if (spec.dir === "ASC") {
+    const nonNullLo = prefixEnd(concatBytes([prefix, new Uint8Array([0x00])]))!;
+    for (const lower of c.lowers) {
+      const ev = encodeKeyValue(lower.value, "ASC", spec.collation);
+      const bound = concatBytes([prefix, ev]);
+      lo = maxBytes(lo, lower.inclusive ? bound : (prefixEnd(bound) ?? defaultUpper));
+    }
+    for (const upper of c.uppers) {
+      // ASC の < / <= は NULL (0x00) を除外する。
+      lo = maxBytes(lo, nonNullLo);
+      const ev = encodeKeyValue(upper.value, "ASC", spec.collation);
+      const bound = concatBytes([prefix, ev]);
+      hi = minBytes(hi, upper.inclusive ? (prefixEnd(bound) ?? defaultUpper) : bound);
+    }
+  } else {
+    // DESC: NULL は 0xff (上限側) に位置し、値の順序が反転する。
+    const nonNullHi = concatBytes([prefix, new Uint8Array([0xff])]);
+    for (const lower of c.lowers) {
+      // a >= v  <=>  enc(a, DESC) <= enc(v, DESC) -> 排他上限は prefixEnd(prefix + enc(v, DESC))
+      // a >  v  <=>  enc(a, DESC) <  enc(v, DESC) -> 排他上限は prefix + enc(v, DESC)
+      const ev = encodeKeyValue(lower.value, "DESC", spec.collation);
+      const bound = concatBytes([prefix, ev]);
+      hi = minBytes(hi, lower.inclusive ? (prefixEnd(bound) ?? defaultUpper) : bound);
+    }
+    for (const upper of c.uppers) {
+      // a <= v  <=>  enc(a, DESC) >= enc(v, DESC) かつ a IS NOT NULL (< 0xff)
+      // a <  v  <=>  enc(a, DESC) >  enc(v, DESC) かつ a IS NOT NULL (< 0xff)
+      const ev = encodeKeyValue(upper.value, "DESC", spec.collation);
+      const bound = concatBytes([prefix, ev]);
+      lo = maxBytes(lo, upper.inclusive ? bound : (prefixEnd(bound) ?? defaultUpper));
+      hi = minBytes(hi, nonNullHi);
+    }
+  }
+
+  return compareBytes(lo, hi) < 0 ? { startKey: lo, endKey: hi } : null;
+}
+
+/** 複数列キー仕様と制約マップから、ソート・重複排除済みの半開区間列 `KeySpan[]` を生成する。 */
+function buildSpansForKeySpecs(
+  basePrefix: Uint8Array,
+  keySpecs: readonly IndexColumnSpec[],
+  slotToScanIdx: ReadonlyMap<number, number>,
+  constraints: ReadonlyMap<string, ColConstraint>,
+): { spans: KeySpan[]; matchedCols: number; isPoint: boolean; impossible: boolean } {
+  const defaultUpper = prefixEnd(basePrefix);
+  if (!defaultUpper) return { spans: [], matchedCols: 0, isPoint: false, impossible: true };
+
+  // 先頭列から連続する等値 (および最大 1 列の IN リスト展開) を辿り、最後の列で範囲制約を適用する。
+  let prefixes: Uint8Array[] = [basePrefix];
+  let matchedCols = 0;
+
+  for (let i = 0; i < keySpecs.length; i++) {
+    const spec = keySpecs[i]!;
+    const scanIdx = slotToScanIdx.get(spec.slotIndex);
+    if (scanIdx === undefined) break;
+    const c = constraints.get(constraintKey(scanIdx, spec.collation));
+    if (!c) break;
+    if (c.impossible) return { spans: [], matchedCols: i + 1, isPoint: false, impossible: true };
+
+    if (c.eq !== undefined && !c.isNull) {
+      const ev = encodeKeyValue(c.eq, spec.dir, spec.collation);
+      prefixes = prefixes.map((p) => concatBytes([p, ev]));
+      matchedCols++;
+      continue;
+    }
+    if (c.isNull) {
+      const ev = encodeKeyValue(null, spec.dir, spec.collation);
+      prefixes = prefixes.map((p) => concatBytes([p, ev]));
+      matchedCols++;
+      continue;
+    }
+    if (c.inValues && c.inValues.length > 0 && prefixes.length * c.inValues.length <= 64) {
+      const next: Uint8Array[] = [];
+      for (const p of prefixes) {
+        for (const v of c.inValues) {
+          next.push(concatBytes([p, encodeKeyValue(v, spec.dir, spec.collation)]));
+        }
+      }
+      prefixes = next;
+      matchedCols++;
+      continue;
+    }
+    if (c.lowers.length > 0 || c.uppers.length > 0) {
+      const spans: KeySpan[] = [];
+      for (const p of prefixes) {
+        const sp = buildSingleColSpan(p, spec, c);
+        if (sp) spans.push(sp);
+      }
+      return {
+        spans: normalizeSpans(spans),
+        matchedCols: matchedCols + 1,
+        isPoint: false,
+        impossible: spans.length === 0,
+      };
+    }
+    break;
+  }
+
+  const spans: KeySpan[] = [];
+  for (const p of prefixes) {
+    const endKey = prefixEnd(p);
+    if (endKey && compareBytes(p, endKey) < 0) {
+      spans.push({ startKey: p, endKey });
+    }
+  }
+  const isPoint = matchedCols === keySpecs.length && spans.length === 1;
+  return {
+    spans: normalizeSpans(spans),
+    matchedCols,
+    isPoint,
+    impossible: spans.length === 0,
+  };
+}
+
+/** 区間列を startKey 順に整列し、重なり・隣接区間を統合する。 */
+function normalizeSpans(spans: readonly KeySpan[]): KeySpan[] {
+  if (spans.length <= 1) return [...spans];
+  const sorted = [...spans].sort((a, b) => compareBytes(a.startKey, b.startKey));
+  const merged: KeySpan[] = [sorted[0]!];
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i]!;
+    const prev = merged[merged.length - 1]!;
+    if (compareBytes(cur.startKey, prev.endKey) <= 0) {
+      if (compareBytes(cur.endKey, prev.endKey) > 0) {
+        merged[merged.length - 1] = { startKey: prev.startKey, endKey: cur.endKey };
+      }
+    } else {
+      merged.push(cur);
+    }
+  }
+  return merged;
+}
+
+/** 索引が scan の必要全列を無損失カバーできるか判定し、出力マッピングを返す。 */
+function buildCoveringOutputMap(
+  scan: Extract<LogicalPlan, { kind: "scan" }>,
+  index: IndexSchema,
+): IndexOutputSource[] | null {
+  const idxSlotPos = new Map<number, number>();
+  for (let i = 0; i < index.keyColumns.length; i++) {
+    const slot = index.keyColumns[i]!.slotIndex;
+    if (!idxSlotPos.has(slot)) idxSlotPos.set(slot, i);
+  }
+  // unique 索引 (`u/`) は value = encodeRow([...uniqueValues, ...pkValues]) のため PK 列も無損失カバー可能。
+  const pkSlotPos = new Map<number, number>();
+  if (index.kind === "unique") {
+    for (let i = 0; i < scan.table.pkColumns.length; i++) {
+      const slot = scan.table.pkColumns[i]!.slotIndex;
+      if (!pkSlotPos.has(slot)) pkSlotPos.set(slot, i);
+    }
+  }
+
+  const out: IndexOutputSource[] = [];
+  for (const col of scan.columns) {
+    const ip = idxSlotPos.get(col.slotIndex);
+    if (ip !== undefined) {
+      out.push({ source: "index_value", index: ip });
+      continue;
+    }
+    const pp = pkSlotPos.get(col.slotIndex);
+    if (pp !== undefined) {
+      out.push({ source: "pk_value", index: pp });
+      continue;
+    }
+    return null;
+  }
+  return out;
+}
+
+interface AccessPlanCandidate {
+  readonly score: number;
+  readonly plan: PhysicalPlan;
+}
+
+export function selectAccessPathForScan(
+  scan: Extract<LogicalPlan, { kind: "scan" }>,
+  disableOptimizations: boolean,
+): PhysicalPlan {
+  const table = scan.table;
+  const outputSlots = scan.columns.map((c) => c.slotIndex);
+  const residualFilter = combineConjuncts(scan.predicates);
+
+  // 全表走査も表の区間 `[d|tableId, d|(tableId+1))` だけを読む。区間内にはローカル索引も交互に並ぶので、
+  // 行データ (kind = 0) の選別は Coprocessor のヘッダ検査に任せる (exactHeaderMatched = false)。
+  const fullScanPlan: PhysicalPlan = {
+    kind: "table_scan",
+    table,
+    spans: [encodeDataTableSpan(table.tableId)],
+    exactHeaderMatched: false,
+    outputSlots,
+    residualFilter,
+    schema: scan.schema,
+  };
+
+  if (disableOptimizations) return fullScanPlan;
+
+  const slotToScanIdx = new Map<number, number>();
+  for (let i = 0; i < scan.columns.length; i++) {
+    slotToScanIdx.set(scan.columns[i]!.slotIndex, i);
+  }
+
+  const candidates: AccessPlanCandidate[] = [{ score: 10, plan: fullScanPlan }];
+
+  // 1. 主キー (`d/`) アクセス候補 (pk[0] の等値または IN が揃うときのみ exact slot16 を特定可能)
+  if (table.pkColumns.length > 0 && scan.predicates.length > 0) {
+    const pkConstraints = extractColumnConstraints(
+      scan.predicates,
+      scan.columns,
+      table.pkColumns,
+      slotToScanIdx,
+    );
+    const pk0 = table.pkColumns[0]!;
+    const pk0ScanIdx = slotToScanIdx.get(pk0.slotIndex);
+    const pk0Con =
+      pk0ScanIdx !== undefined
+        ? pkConstraints.get(constraintKey(pk0ScanIdx, pk0.collation))
+        : undefined;
+
+    if (pk0Con?.impossible) {
+      return { kind: "empty", schema: scan.schema };
+    }
+
+    const pk0Values: SqlValue[] | null =
+      pk0Con?.eq !== undefined
+        ? [pk0Con.eq]
+        : pk0Con?.isNull
+          ? [null]
+          : pk0Con?.inValues && pk0Con.inValues.length <= 64
+            ? pk0Con.inValues
+            : null;
+
+    if (pk0Values !== null) {
+      const spans: KeySpan[] = [];
+      let totalMatched = 1;
+      let isPoint = true;
+      for (const v0 of pk0Values) {
+        const slot = slot16Of(v0, pk0.collation);
+        const hdr = encodeDataSlotPrefix(table.tableId, slot);
+        const prefixWithPk0 = concatBytes([hdr, encodeKeyValue(v0, pk0.dir, pk0.collation)]);
+        if (table.pkColumns.length === 1) {
+          const endKey = prefixEnd(prefixWithPk0);
+          if (endKey && compareBytes(prefixWithPk0, endKey) < 0) {
+            spans.push({ startKey: prefixWithPk0, endKey });
+          }
+        } else {
+          const tailRes = buildSpansForKeySpecs(
+            prefixWithPk0,
+            table.pkColumns.slice(1),
+            slotToScanIdx,
+            pkConstraints,
+          );
+          if (!tailRes.impossible) {
+            spans.push(...tailRes.spans);
+            totalMatched = Math.max(totalMatched, 1 + tailRes.matchedCols);
+            if (!tailRes.isPoint) isPoint = false;
+          }
+        }
+      }
+      const norm = normalizeSpans(spans);
+      if (norm.length === 0) return { kind: "empty", schema: scan.schema };
+      const score = isPoint && norm.length === 1 ? 100 : 75 + totalMatched * 5;
+      candidates.push({
+        score,
+        plan: {
+          kind: "table_scan",
+          table,
+          spans: norm,
+          exactHeaderMatched: true,
+          outputSlots,
+          residualFilter,
+          schema: scan.schema,
+        },
+      });
+    }
+  }
+
+  // 2. 二次索引 (`u/` / `g/` / `local d/`) アクセス候補
+  for (const index of table.indexes) {
+    // F1 (Q4): public 以外の索引は投入途中・撤去途中なので、計画から見えない。
+    if (!indexVisibleToQueries(index) || index.keyColumns.length === 0) continue;
+    const idxConstraints = extractColumnConstraints(
+      scan.predicates,
+      scan.columns,
+      index.keyColumns,
+      slotToScanIdx,
+    );
+    const coveringMap = buildCoveringOutputMap(scan, index);
+
+    if (index.kind === "local") {
+      // ローカル索引は先頭列 (= pk[0]) の等値/IN が必要
+      const c0 = index.keyColumns[0]!;
+      const c0Idx = slotToScanIdx.get(c0.slotIndex);
+      const c0Con =
+        c0Idx !== undefined ? idxConstraints.get(constraintKey(c0Idx, c0.collation)) : undefined;
+      if (c0Con?.impossible) return { kind: "empty", schema: scan.schema };
+      const c0Vals: SqlValue[] | null =
+        c0Con?.eq !== undefined
+          ? [c0Con.eq]
+          : c0Con?.isNull
+            ? [null]
+            : c0Con?.inValues && c0Con.inValues.length <= 64
+              ? c0Con.inValues
+              : null;
+      if (!c0Vals) continue;
+
+      const spans: KeySpan[] = [];
+      let matchedCols = 1;
+      for (const v0 of c0Vals) {
+        const slot = slot16Of(v0, c0.collation);
+        const hdr = encodeLocalIndexPrefix(table.tableId, slot, index.indexId);
+        const prefixWith0 = concatBytes([hdr, encodeKeyValue(v0, c0.dir, c0.collation)]);
+        const tailRes = buildSpansForKeySpecs(
+          prefixWith0,
+          index.keyColumns.slice(1),
+          slotToScanIdx,
+          idxConstraints,
+        );
+        if (!tailRes.impossible) {
+          spans.push(...tailRes.spans);
+          matchedCols = Math.max(matchedCols, 1 + tailRes.matchedCols);
+        }
+      }
+      const norm = normalizeSpans(spans);
+      if (norm.length === 0) return { kind: "empty", schema: scan.schema };
+      const baseScore = coveringMap ? 82 : 68;
+      candidates.push({
+        score: baseScore + matchedCols * 3,
+        plan: coveringMap
+          ? {
+              kind: "index_scan",
+              table,
+              index,
+              spans: norm,
+              reverse: false,
+              exactHeaderMatched: true,
+              outputMap: coveringMap,
+              residualFilter,
+              schema: scan.schema,
+            }
+          : {
+              kind: "index_lookup",
+              table,
+              index,
+              spans: norm,
+              reverse: false,
+              exactHeaderMatched: true,
+              outputSlots,
+              residualFilter,
+              schema: scan.schema,
+            },
+      });
+      continue;
+    }
+
+    // グローバル索引 (`g/`) または 一意索引 (`u/`)
+    const hdr =
+      index.kind === "unique"
+        ? encodeUniqueIndexPrefix(table.tableId, index.indexId)
+        : encodeGlobalIndexPrefix(table.tableId, index.indexId);
+    const spanRes = buildSpansForKeySpecs(hdr, index.keyColumns, slotToScanIdx, idxConstraints);
+    if (spanRes.impossible) return { kind: "empty", schema: scan.schema };
+    if (spanRes.matchedCols === 0 && !coveringMap) continue;
+
+    let score: number;
+    if (index.kind === "unique" && spanRes.isPoint) {
+      score = coveringMap ? 98 : 94;
+    } else if (spanRes.matchedCols > 0) {
+      score = (coveringMap ? 85 : 70) + spanRes.matchedCols * 3;
+    } else {
+      // 全件カバーリング索引走査 (d/ 広域走査より g/u の単一テーブル範囲のほうが有利)
+      score = 25;
+    }
+
+    candidates.push({
+      score,
+      plan: coveringMap
+        ? {
+            kind: "index_scan",
+            table,
+            index,
+            spans: spanRes.spans,
+            reverse: false,
+            exactHeaderMatched: true,
+            outputMap: coveringMap,
+            residualFilter,
+            schema: scan.schema,
+          }
+        : {
+            kind: "index_lookup",
+            table,
+            index,
+            spans: spanRes.spans,
+            reverse: false,
+            exactHeaderMatched: true,
+            outputSlots,
+            residualFilter,
+            schema: scan.schema,
+          },
+    });
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0]!.plan;
+}

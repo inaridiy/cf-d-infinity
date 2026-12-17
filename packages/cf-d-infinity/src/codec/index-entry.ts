@@ -1,0 +1,123 @@
+// 行データと索引エントリの符号化規約を 1 か所に集める (規則 1 / 不変条件 I5)。
+//
+// DML (行の書込と一意性検査)・Coprocessor (行の復号と索引からの行キー復元)・DDL (索引の backfill) は、同じ行から
+// 同じバイト列を作らなければならない。どこか 1 か所だけ規約が変わると、索引と行が食い違ったまま気付かれない。
+// そこで規約をここに置き、各層はこの関数だけを呼ぶ。
+//
+// 規約:
+// - データ行 (`d/<tableId><slot16>/0` + enc(pk)): `value = encodeRow(physicalSlots)`。
+//   `slot16` は主キー第 1 列の値 (その列の照合で正規化) から決める。
+//   `ADD COLUMN` より前に書いた行は末尾のスロットを持たないので、復号時にカタログの既定値で補う。
+// - ローカル索引 (`d/<tableId><slot16>/<indexId>` + enc(idx) + enc(pk)): 行と同じ `slot16` に置く。
+//   `value = encodeRow(idxValues)`。
+// - グローバル索引 (`g/<tableId><indexId>` + enc(idx) + enc(pk)): `value = encodeRow(idxValues)`。
+// - 一意索引 (`u/<tableId><indexId>` + enc(idx) + 0x00、NULL か NaN を含むときは 0x01 + enc(pk)):
+//   `value = encodeRow([...idxValues, ...pkValues])`。値側の主キーから対象の行キーを組み立てる。
+
+import {
+  encodeDataRowKey,
+  encodeGlobalIndexKey,
+  encodeLocalIndexKey,
+  encodeUniqueIndexKey,
+  slot16Of,
+} from "./key";
+import { decodeRow, encodeRow } from "./row";
+import type { IndexSchema, TableSchema, WriteOp } from "../contracts/phase1";
+import type { SqlValue } from "../value";
+
+/** 索引エントリ 1 件のキーと値。 */
+export interface IndexEntryEncoding {
+  readonly key: Uint8Array;
+  readonly value: Uint8Array;
+  /**
+   * 索引列の値が NULL か NaN を含むか。一意索引ではこのエントリが一意性を課さない (SQLite と同じく衝突しない)
+   * ことを表す。
+   */
+  readonly hasNull: boolean;
+}
+
+/** 物理スロット `slot` の値。行がそのスロットを持たなければ (`ADD COLUMN` 前の行) カタログの既定値。 */
+export function slotValueOrDefault(table: TableSchema, decoded: readonly SqlValue[], slot: number): SqlValue {
+  return slot < decoded.length ? decoded[slot]! : (table.physicalSlots[slot]?.defaultValue ?? null);
+}
+
+/** データ行の値を物理全スロットへ復号する。末尾の欠けたスロットは `physicalSlots[i].defaultValue` で補う。 */
+export function decodeFullTableRow(table: TableSchema, encodedRow: Uint8Array): SqlValue[] {
+  const decoded = decodeRow(encodedRow);
+  const slotCount = table.physicalSlots.length;
+  if (decoded.length === slotCount) return decoded;
+  const out: SqlValue[] = new Array(slotCount);
+  for (let i = 0; i < slotCount; i++) out[i] = slotValueOrDefault(table, decoded, i);
+  return out;
+}
+
+/** 主キーの値の並びからデータ行キー (`d/.../0` + enc(pk)) を作る。 */
+export function encodeDataKeyForPk(table: TableSchema, pkValues: readonly SqlValue[]): Uint8Array {
+  const pkDirs = table.pkColumns.map((c) => c.dir);
+  const pkColls = table.pkColumns.map((c) => c.collation);
+  const slot = slot16Of(pkValues[0] ?? null, pkColls[0] ?? "BINARY");
+  return encodeDataRowKey(table.tableId, slot, pkValues, pkDirs, pkColls);
+}
+
+/** 行の物理スロットからデータ行キーを作る。 */
+export function encodeDataKeyForRow(table: TableSchema, rowSlots: readonly SqlValue[]): Uint8Array {
+  return encodeDataKeyForPk(table, pkValuesOf(table, rowSlots));
+}
+
+/** 一意索引エントリの値 `[...uniqueValues, ...pkValues]` から、対象のデータ行キーを作る。 */
+export function encodeDataKeyForUniquePayload(
+  table: TableSchema,
+  index: IndexSchema,
+  payload: Uint8Array,
+): Uint8Array {
+  const decoded = decodeRow(payload);
+  const start = index.keyColumns.length;
+  return encodeDataKeyForPk(table, decoded.slice(start, start + table.pkColumns.length));
+}
+
+/** 行の物理スロットから索引 `index` のエントリを作る (`local`・`global`・`unique` のいずれも)。 */
+export function encodeIndexKeyAndPayload(
+  table: TableSchema,
+  index: IndexSchema,
+  rowSlots: readonly SqlValue[],
+): IndexEntryEncoding {
+  const idxVals = index.keyColumns.map((ic) => rowSlots[ic.slotIndex] ?? null);
+  const idxDirs = index.keyColumns.map((ic) => ic.dir);
+  const idxColls = index.keyColumns.map((ic) => ic.collation);
+  const pkVals = pkValuesOf(table, rowSlots);
+  const pkDirs = table.pkColumns.map((pk) => pk.dir);
+  const pkColls = table.pkColumns.map((pk) => pk.collation);
+  const hasNull = idxVals.some((v) => v === null || (v.tag === "real" && Number.isNaN(v.value)));
+  const tail = [idxVals, pkVals, idxDirs, pkDirs, idxColls, pkColls] as const;
+
+  if (index.kind === "local") {
+    const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
+    return {
+      key: encodeLocalIndexKey(table.tableId, slot, index.indexId, ...tail),
+      value: encodeRow(idxVals),
+      hasNull,
+    };
+  }
+  if (index.kind === "global") {
+    return { key: encodeGlobalIndexKey(table.tableId, index.indexId, ...tail), value: encodeRow(idxVals), hasNull };
+  }
+  return {
+    key: encodeUniqueIndexKey(table.tableId, index.indexId, ...tail),
+    value: encodeRow([...idxVals, ...pkVals]),
+    hasNull,
+  };
+}
+
+/** 符号化済みのデータ行から、索引 `index` のエントリを書く `put` を作る (索引の backfill 用)。 */
+export function encodeIndexPutForEncodedRow(
+  table: TableSchema,
+  index: IndexSchema,
+  encodedRow: Uint8Array,
+): WriteOp {
+  const { key, value } = encodeIndexKeyAndPayload(table, index, decodeFullTableRow(table, encodedRow));
+  return { kind: "put", key, value };
+}
+
+function pkValuesOf(table: TableSchema, rowSlots: readonly SqlValue[]): SqlValue[] {
+  return table.pkColumns.map((pk) => rowSlots[pk.slotIndex] ?? null);
+}
