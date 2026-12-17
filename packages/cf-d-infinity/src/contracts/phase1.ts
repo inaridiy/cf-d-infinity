@@ -15,6 +15,8 @@ import type { Affinity, Collation, SqlValue } from "../value";
 /** 全ユーザキー空間 ('d' | 'g' | 'u') を覆う固定下限・排他上限 [0x00, 0xff)。 */
 export const KEYSPACE_START = new Uint8Array([0x00]);
 export const KEYSPACE_END = new Uint8Array([0xff]);
+/** R2 キーの区切り (`/`) と衝突しない Region ID の書式。 */
+export const REGION_ID_RE = /^[A-Za-z0-9_-]+$/;
 
 /** 半開区間 [startKey, endKey) (常に compareBytes(startKey, endKey) < 0)。点 k は [k, nextKeyAfter(k))。 */
 export interface KeySpan {

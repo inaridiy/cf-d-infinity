@@ -60,8 +60,10 @@ versions are kept for at least 120 seconds (`OLTP_RETENTION_MS`). After that the
 snapshot pin or an index backfill still needs them. A read below the collected horizon fails with `SnapshotTooOldError`
 instead of returning a wrong answer.
 
-A fresh deployment starts with a single Region, `r0`, covering the whole key space. `DINF_INITIAL_ROUTES` can pre-split
-the key space when the metadata object first starts.
+A fresh deployment starts with a single Region, `r0`, covering the whole key space (`00` to `ff`). `DINF_INITIAL_ROUTES`
+can pre-split the key space on first initialization (parsed only when `DinfMeta`'s catalog is empty; a JSON array of
+`{ regionId, start, end }` where `regionId` matches `[A-Za-z0-9_-]+` and `start`/`end` are even-length hex bytes
+covering `00` to `ff` contiguously).
 
 ## Time
 
@@ -92,8 +94,13 @@ real time (`strictExternalOrder` in the Q2 model). The SQL surface supports `BEG
   (`DEFAULT_READ_WAIT_BUDGET_MS`). A write conflict does not wait: it returns `ConflictError` (`SQLITE_BUSY`), so
   there are no deadlocks, and the application retries the transaction.
 - **Leases**: the intents written at commit expire after 30 seconds (`DEFAULT_INTENT_TTL_MS`), and a commit whose
-  coordinator disappears is aborted by its `DinfTx` stripe. Only a transaction that holds the DDL slot renews its
-  lease while it runs (see [Schema changes](#schema-changes)).
+  coordinator disappears is aborted by its `DinfTx` stripe once its lease expires. Cold boot (including idle Durable
+  Object eviction) keeps unexpired open transactions alive and re-arms the alarm at their persisted expiry. Only a
+  transaction that holds the DDL slot renews its lease while it runs (see [Schema changes](#schema-changes)).
+- **Unknown commit outcome**: if transport fails after a commit is submitted (`commit1pc`, `decideCommit`, or
+  `driveFinalize`) and the final decision or participant delivery cannot be confirmed, D∞ returns
+  `CommitOutcomeUnknownError` (`code: "COMMIT_OUTCOME_UNKNOWN"`). The transaction may have committed, so callers must
+  not blindly retry non-idempotent writes without checking state first.
 - **How long a transaction may stay open**: an open transaction holds no locks and pins nothing. Old versions are kept
   for 120 seconds, so a read more than about 120 seconds after the transaction's read timestamp can fail with
   `SnapshotTooOldError` (`SQLITE_BUSY`), and the transaction is retried. The design assumes interactive transactions

@@ -1,7 +1,8 @@
 // TxDO: 取引の決定を持つ DO。名前は tx-stripe-<n> (src/txn/tx-router.ts) で、数は 64 に固定。
 //
-// - 冷えた起動では、前の実行で開いていた取引を全て中止して決定を配る (TxDO.recoverOnRestart)。中止の印付けは同期で、
-//   blockConcurrencyWhile の中で最初の要求より前に終わる。決定の配達は後ろで続け、失敗はアラームが配り直す。
+// - 冷えた起動では、既に期限を過ぎた未決定の取引だけを中止し、未配達の決定を配る (TxDO.prepareRecoveryOnRestart)。
+//   未期限の open 取引は残し、アラームで期限を監視する (Cloudflare DO の無通信退避で生存中の取引内 DDL を殺さない)。
+//   blockConcurrencyWhile の中で最初の要求より前に同期部分とアラーム予約を終え、残件の配達は waitUntil へ回す。
 // - 取引の期限・配り直し・記録の回収は 1 つのアラームに多重化する (src/txn/tx-alarm.ts)。アラームは forget を呼ばない。
 
 import { DurableObject } from "cloudflare:workers";
@@ -38,8 +39,8 @@ export class TxHost {
   }
 
   /**
-   * 冷えた起動の回復を始める。開いていた取引の中止は同期に終わり、残件がないときは ready でアラーム確認まで終える。
-   * 残件の配達 (delivery) は DinfTx が ctx.waitUntil へ渡して後ろで続ける。
+   * 冷えた起動の回復を始める。期限切れ取引の中止は同期に終わり、未期限の取引はアラームで保持する。
+   * 残件がないときは ready でアラーム整頓まで終え、残件の配達 (delivery) だけ DinfTx が ctx.waitUntil で後ろへ回す。
    */
   startOnColdBoot(): { readonly ready: Promise<void>; readonly delivery: Promise<void> } {
     return this.mux.startOnColdBoot();

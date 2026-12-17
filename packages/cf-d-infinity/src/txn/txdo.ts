@@ -119,7 +119,12 @@ export class TxDO {
       this.timers.delete(txId);
     }
     // 登録と参加者の永続化が成功してから一度だけ予約する。失われても照会と再起動で同じ決定に至る。
+    this.scheduleExpiry(txId, expiresAtMs);
+  }
+
+  private scheduleExpiry(txId: string, expiresAtMs: number) {
     if (this.timers.has(txId)) return;
+    const { runtime } = this.alarm;
     const timer = runtime.after(Math.max(0, expiresAtMs - runtime.now()), () => {
       this.timers.delete(txId);
       const decision = this.inquireOrAbortExpired(txId, runtime.now());
@@ -255,22 +260,40 @@ export class TxDO {
     if (outcome.participants.length) await this.deliverDecisions([txId], rpc, meta);
   }
 
-  /** 冷えた起動の同期部分: 前の実行で開いていた取引を全て中止にし、配達が必要な取引 ID を返す。 */
-  abortOpenOnRestart(): string[] {
+  /**
+   * 冷えた起動の同期部分: 既に期限を過ぎた未決定の取引だけを中止にし、配達が必要な決定済みの取引 ID を返す。
+   * 未期限の open 取引は残す (Cloudflare DO は無通信の退避でも同じ冷起動が走るため、生存中の取引内 DDL 等を殺さない)。
+   */
+  prepareRecoveryOnRestart(nowMs: number): string[] {
     return this.db.transactionSync(() => {
-      this.db.exec("UPDATE tx_records SET state='aborted' WHERE state='open'");
-      return this.db.exec("SELECT tx_id FROM tx_records ORDER BY tx_id").map((r) => r.tx_id as string);
+      this.db.exec("UPDATE tx_records SET state='aborted' WHERE state='open' AND expires_at_ms<=?", nowMs);
+      return this.db
+        .exec(
+          `SELECT t.tx_id FROM tx_records t WHERE t.state<>'open'
+             AND (ifnull(t.ddl_pending,0)<>0
+                  OR EXISTS (SELECT 1 FROM participants p WHERE p.tx_id=t.tx_id AND p.acked=0))
+             ORDER BY t.tx_id`,
+        )
+        .map((r) => r.tx_id as string);
     });
   }
 
-  /** abortOpenOnRestart が返した決定済みの取引を全参加者へ配る。 */
+  /** 冷えた起動後に、永続化されている未期限の open 取引の期限タイマーを張り直す (TxAlarmMultiplexer を使わない環境用)。 */
+  rescheduleOpenTimers(): void {
+    for (const r of this.db.exec("SELECT tx_id, expires_at_ms FROM tx_records WHERE state='open'")) {
+      this.scheduleExpiry(r.tx_id as string, r.expires_at_ms as number);
+    }
+  }
+
+  /** prepareRecoveryOnRestart が返した決定済みの取引を全参加者へ配る。 */
   async deliverRecoveredDecisions(ids: readonly string[], rpc: RegionRpc, meta: MetaRpc): Promise<void> {
     if (!ids.length) return;
     await this.deliverDecisions(ids, rpc, meta);
   }
 
   async recoverOnRestart(rpc: RegionRpc, meta: MetaRpc) {
-    const ids = this.abortOpenOnRestart();
+    const ids = this.prepareRecoveryOnRestart(this.alarm.runtime.now());
+    this.rescheduleOpenTimers();
     await this.deliverRecoveredDecisions(ids, rpc, meta);
   }
 

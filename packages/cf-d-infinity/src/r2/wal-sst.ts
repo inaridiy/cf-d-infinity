@@ -554,22 +554,31 @@ export async function gcRegionR2Objects(
   inUse: () => Promise<boolean> = async () => false,
   maxDeletes = MAX_R2_DELETES_PER_TICK,
 ): Promise<R2GcResult> {
-  const { keys: pages } = await listKeys(r2, `sst-pages/${regionId}/`);
-  const { keys: manifests } = await listKeys(r2, `sst/${regionId}/`);
-  const walPage = await listKeys(r2, `wal/${regionId}/`, 1);
-  const wal = walPage.keys.map(walSegmentOf);
+  const pagePrefix = `sst-pages/${regionId}/`;
+  const manifestPrefix = `sst/${regionId}/`;
+  const walPrefix = `wal/${regionId}/`;
+  const { keys: pages } = await listKeys(r2, pagePrefix);
+  const { keys: manifests } = await listKeys(r2, manifestPrefix);
+  const walPage = await listKeys(r2, walPrefix, 1);
+  // regionId に `/` が混入したり、親接頭辞に別 Region がぶら下がったりしても誤削除しないよう接頭辞長で切る。
+  const wal = walPage.keys.filter((key) => !key.slice(walPrefix.length).includes("/")).map(walSegmentOf);
   const { ssts, minKeepWalSeq, seq } = await retention();
   const kept = new Set(ssts.map((s) => s.snapshotId));
   // 目録は同じ seq の書き出しどうしで 1 つのキーを使う。今の seq の分は、これから始まる書き出しの目録かもしれない。
   const keptSeqs = new Set(ssts.map((s) => s.seq));
-  const part = (key: string, i: number) => key.slice(0, /\.\w+$/.exec(key)?.index).split("/")[i]!;
   // 残す seq が 1 つでも載っていれば、丸ごと残す。
   const deadWal = wal.filter((s) => s.last < minKeepWalSeq);
-  const dead = [
-    ...manifests.filter((key) => Number(part(key, 2)) < seq && !keptSeqs.has(Number(part(key, 2)))),
-    ...pages.filter((key) => !kept.has(part(key, 3))),
-    ...deadWal.map((s) => s.key),
-  ];
+  const deadManifest = (key: string) => {
+    const rel = key.slice(manifestPrefix.length);
+    if (!rel.endsWith(".sst") || rel.includes("/")) return false;
+    const n = Number(rel.slice(0, -".sst".length));
+    return Number.isSafeInteger(n) && n < seq && !keptSeqs.has(n);
+  };
+  const deadPage = (key: string) => {
+    const segs = key.slice(pagePrefix.length).split("/");
+    return segs.length === 3 && !kept.has(segs[1]!);
+  };
+  const dead = [...manifests.filter(deadManifest), ...pages.filter(deadPage), ...deadWal.map((s) => s.key)];
   const empty = !pages.length && !manifests.length && !wal.length;
   if (dead.length && (await inUse())) return { deleted: 0, empty, hasMore: false };
   const doomed = dead.slice(0, maxDeletes);

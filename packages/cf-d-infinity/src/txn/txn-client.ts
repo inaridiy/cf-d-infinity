@@ -21,7 +21,7 @@ import type {
   TxnHandle,
   WriteOp,
 } from "../contracts/phase1";
-import { ConflictError, NotOwnerError, RetryableSplitError, SqlError, StaleSchemaError } from "../errors";
+import { CommitOutcomeUnknownError, ConflictError, NotOwnerError, RetryableSplitError, SqlError, StaleSchemaError } from "../errors";
 import {
   compareHlc,
   decodeHlc,
@@ -103,6 +103,15 @@ function normalize(spans: readonly KeySpan[]) {
   }
   return result;
 }
+function isDefinitelyNotCommitted(e: unknown): boolean {
+  return (
+    (e instanceof SqlError && !(e instanceof CommitOutcomeUnknownError)) ||
+    e instanceof StaleSchemaError ||
+    e instanceof RangeError ||
+    e instanceof TypeError
+  );
+}
+
 function covers(outer: KeySpan, inner: KeySpan) {
   return compareBytes(outer.startKey, inner.startKey) <= 0 && compareBytes(inner.endKey, outer.endKey) <= 0;
 }
@@ -961,12 +970,23 @@ class DistributedTxnHandle implements TxnHandle {
           ? await this.commitOne(txId, parts[0]!)
           : await this.commitMany(runtime.uuid(), parts, candidate);
       } catch (e) {
+        if (e instanceof CommitOutcomeUnknownError) throw e;
         // 退役した親は結果も消している。適用後に応答を失ったのか、届く前に退役したのかは子だけが知っている。
         if (single && e instanceof NotOwnerError && e.retiredOrUninitialized) unknown = true;
-        await this.reroute(e, attempt);
+        // 1PC は commit1pc 送出後に確定的な拒否以外の障害が起きたら結果不明として返す (二重適用の再試行を防ぐ)。
+        const reroutable = e instanceof NotOwnerError || e instanceof RetryableSplitError;
+        if (single && !reroutable && !isDefinitelyNotCommitted(e)) {
+          throw new CommitOutcomeUnknownError("commit outcome is unknown", { cause: e });
+        }
+        try {
+          await this.reroute(e, attempt);
+        } catch (re) {
+          if (unknown) throw new CommitOutcomeUnknownError("commit outcome is unknown", { cause: re });
+          throw re;
+        }
         // Region が結果を残している間に限って送り直す。それを過ぎた再送は、新しい取引として 2 回目を適用し得る (Q1)。
         if (runtime.now() >= giveUpAt)
-          throw unknown ? new SqlError("commit outcome is unknown", "SQLITE_IOERR") : new ConflictError("commit timed out");
+          throw unknown ? new CommitOutcomeUnknownError("commit outcome is unknown") : new ConflictError("commit timed out");
       }
     }
     // 他の Region や Worker には時刻を配らない。この確定より後に始まる取引は、書込先の Region に最初に触れればその
@@ -1027,16 +1047,37 @@ class DistributedTxnHandle implements TxnHandle {
   private async settle(txId: string, prepare: () => Promise<HlcBytes>): Promise<HlcBytes> {
     const { tx } = this.services;
     let commitTs: HlcBytes;
+    let decisionSent = false;
     try {
-      commitTs = await tx.decideCommit(txId, await prepare());
+      const proposed = await prepare();
+      decisionSent = true;
+      commitTs = await tx.decideCommit(txId, proposed);
     } catch (e) {
-      const committed = await this.abandon(txId);
+      let committed: HlcBytes | undefined;
+      try {
+        committed = await this.abandon(txId);
+      } catch (abandonErr) {
+        if (decisionSent && !isDefinitelyNotCommitted(e)) {
+          throw new CommitOutcomeUnknownError("commit outcome is unknown", { cause: e });
+        }
+        throw isDefinitelyNotCommitted(e) ? e : abandonErr;
+      }
       if (committed) return committed;
       throw e;
     }
     // ここからは不可逆。応答喪失時も abort に戻さず、同じ決定を再送する。
-    await tx.driveFinalize(txId, true);
-    await tx.forget(txId);
+    // finalize の完了を確認できなかった場合は結果不明として返し、残りの配達は TxDO のアラームに委ねる。
+    try {
+      await tx.driveFinalize(txId, true);
+    } catch (e) {
+      throw new CommitOutcomeUnknownError("commit outcome is unknown", { cause: e });
+    }
+    // forget は決定記録の早期回収に過ぎない (失敗しても TxDO のアラームが COMMIT_RETRY_BUDGET_MS 後に回収する)。
+    try {
+      await tx.forget(txId);
+    } catch {
+      // ignore
+    }
     return commitTs;
   }
 
@@ -1079,7 +1120,7 @@ class DistributedTxnHandle implements TxnHandle {
       throw e;
     });
     this.cache.observe(commitTs);
-    await this.cache.catalog.reload();
+    await this.cache.catalog.reload().catch(() => this.cache.catalog.drop(this.published.schemaEpoch + 1));
     // 確定は済んでいる。掃除が途中で失敗しても取引は成功で、残りは MetaDO の記録から続ける。
     await this.onlineDdl.recover().catch(() => {});
     return { commitTs };

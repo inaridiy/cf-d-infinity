@@ -18,7 +18,7 @@ const HELP = `cf-d-infinity <command> [options]
 Commands:
   sql [SQL]       run SQL and print the result. The SQL comes from the argument, --file, or standard input.
                   Several statements separated by ";" run in order on one connection (BEGIN ... COMMIT may span
-                  them); the result of the last one is printed. A transaction left open is rolled back.
+                  them); the result of the last one is printed. A transaction left open is rolled back and exits with 1.
   tables          list the tables
   schema [TABLE]  print the columns and indexes of one table, or of every table
 
@@ -108,7 +108,7 @@ async function one(env, req) {
       const out = await session.execute({ sql: req.sql, args: req.args.map(dec) });
       if (!out.ok) return out;
       const r = out.value;
-      return { ok: true, value: { columns: r.columns, rows: r.rows.map((row) => row.map(enc)), changes: r.changes, lastInsertRowid: r.lastInsertRowid === null ? null : "i" + r.lastInsertRowid } };
+      return { ok: true, value: { columns: r.columns, rows: r.rows.map((row) => row.map(enc)), changes: r.changes, lastInsertRowid: r.lastInsertRowid === null ? null : "i" + r.lastInsertRowid, inTransaction: Boolean(r.inTransaction) } };
     } finally {
       try {
         await session.close();
@@ -402,6 +402,9 @@ async function sql(opts) {
   } else text = opts.positional.length > 0 ? opts.positional.join(" ") : process.stdin.isTTY ? "" : await readStdin();
   if (text.trim() === "") throw new Fail("no SQL: pass it as an argument, with --file, or on standard input");
   const [r] = await withConnection(opts, (conn) => conn.send([execute(text, opts.params)]));
+  if (r.inTransaction) {
+    throw new Fail("transaction left open; rolled back (end with COMMIT to keep changes)");
+  }
   const values = r.rows.map((row) => row.map(value));
   if (opts.json) {
     // 同名の列は後の列が勝つ (D1 と同じ)。

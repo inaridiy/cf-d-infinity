@@ -9,7 +9,8 @@
 //   - アラームは forget を決して呼ばない。決定の記録を消すのは、決定の応答を受け取った本人 (forget) か、確定の再送が
 //     届き得る期間 (COMMIT_RETRY_BUDGET_MS) を過ぎた後の gcDecidedTxns だけである。早く消すと、応答を失った decideCommit
 //     の再送に「記録なし = 中止」と答えてしまう。
-//   - recoverOnRestart (開いた取引を全て中止する) は冷えた起動のときだけ呼ぶ。温かいアラームから呼ぶと、生きた取引を殺す。
+//   - 冷えた起動でも未期限の開いた取引は中止しない (Cloudflare DO は無通信の退避でも同じ冷起動が走る)。
+//     期限の来た取引だけは即座に中止し、未期限の取引は SQLite の expires_at_ms とアラームで管理する。
 //
 // 記録の表は TxDO だけが読み書きする。ここは TxDO の問い合わせで次の仕事を探し、いつ何をするかだけを決める。
 
@@ -161,28 +162,34 @@ export class TxAlarmMultiplexer {
   }
 
   /**
-   * 冷えた起動で 1 度だけ呼ぶ。開いていた取引の中止は同期に終える。
+   * 冷えた起動で 1 度だけ呼ぶ。既に期限切れの取引だけを同期に中止し、未期限の open 取引はアラームに委ねて残す。
    * 配る決定が 0 件なら ready の中でアラーム整頓まで終えて即座に完了し、残件があるときだけ delivery を後ろで続ける。
    */
   startOnColdBoot(): { readonly ready: Promise<void>; readonly delivery: Promise<void> } {
     const { tx, rpc, meta } = this.kernel();
-    const ids = tx.abortOpenOnRestart();
+    const now = this.base.now();
+    const ids = tx.prepareRecoveryOnRestart(now);
     if (!ids.length) {
       return { ready: this.rearm().then(() => undefined), delivery: Promise.resolve() };
     }
+    // 配達中に退避しても未期限の open 取引の期限アラームを落とさないよう、ready で先に予約を確定する。
+    const open = tx.earliestOpenExpiryMs();
+    if (open !== null) this.arm(Math.max(now, open));
+    const ready = this.flushAlarm();
     const delivery = (async () => {
       try {
         await tx.deliverRecoveredDecisions(ids, rpc, meta);
       } catch {
+        for (const id of ids) this.failed.add(id);
         this.arm(this.base.now() + this.retryIntervalMs);
       }
       await this.flushAlarm();
       await this.rearm();
     })();
-    return { ready: Promise.resolve(), delivery };
+    return { ready, delivery };
   }
 
-  /** 冷えた起動で 1 度だけ呼ぶ。前の実行で開いていた取引を中止し、全ての決定を配る。失敗は次のアラームで配り直す。 */
+  /** 冷えた起動で 1 度だけ呼ぶ。期限切れの取引を中止し、未配達の決定を配り、未期限の取引のアラームを整える。 */
   async recoverOnRestart(): Promise<void> {
     const { ready, delivery } = this.startOnColdBoot();
     await ready;

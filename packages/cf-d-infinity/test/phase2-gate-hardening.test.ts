@@ -273,6 +273,9 @@ describe("Region への RPC は、Region の数に依らず同時に 4 本まで
     const c = wide();
     try {
       await strand(c, 6);
+      // 奇数番の未決定取引の期限切れ後に再起動して、確定済み 3 件 + 期限切れ 3 件を 1 回で復旧させる。
+      c.txStripe(0).close();
+      await c.rt.advanceBy(60_000);
       const { calls, max } = await peak(c, "finalize2pc", () => c.restartTx(0));
       expect(calls).toBe(N * 6);
       expect(max).toBeLessThanOrEqual(MAX_REGION_CONCURRENCY);
@@ -315,7 +318,9 @@ describe("Region への RPC は、Region の数に依らず同時に 4 本まで
       await expect(c.run(c.tx.driveFinalize(committed!, broken, c.metaRpc))).rejects.toThrow("unreachable");
       const pending = () => c.meta.routes().filter((r) => c.region(r.regionId).drainBlockers().includes(committed!)).map((r) => r.regionId);
       expect(pending()).toEqual(["r0"]);
-      // 復旧でも、片付かない取引が他の取引を巻き込まない。
+      // 復旧でも、片付かない取引が他の取引を巻き込まない (奇数番の未決定取引は期限切れ後に復旧対象になる)。
+      c.txStripe(0).close();
+      await c.rt.advanceBy(60_000);
       await expect(c.run(c.txStripe(0).recoverOnRestart(broken, c.metaRpc))).rejects.toThrow("unreachable");
       for (const r of c.meta.routes().slice(1)) expect(c.region(r.regionId).hasIntents()).toBe(false);
       await c.run(c.txStripe(0).recoverOnRestart(c.rpc, c.metaRpc));

@@ -87,3 +87,15 @@ export class ResourceLimitError extends SqlError {
     this.name = "ResourceLimitError";
   }
 }
+
+/**
+ * 確定点 (commit1pc / decideCommit) 以降に輸送障害などで成否を確認できなかった誤り。
+ * 確定済みの可能性があるため、冪等でない書込をそのまま再試行してはならない。
+ */
+export class CommitOutcomeUnknownError extends SqlError {
+  constructor(detail = "commit outcome is unknown", options?: { readonly cause?: unknown }) {
+    super(detail, "COMMIT_OUTCOME_UNKNOWN");
+    this.name = "CommitOutcomeUnknownError";
+    if (options?.cause !== undefined) this.cause = options.cause;
+  }
+}

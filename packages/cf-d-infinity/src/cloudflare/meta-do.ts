@@ -4,7 +4,7 @@
 // (src/meta/meta-alarm.ts)。DDL と Split の状態を変える要求を受けるたびに、片付ける仕事があればアラームを予約する。
 
 import { DurableObject } from "cloudflare:workers";
-import type { RegionDescriptor } from "../contracts/phase1";
+import { REGION_ID_RE, type RegionDescriptor } from "../contracts/phase1";
 import { MetaAlarmMultiplexer, type MetaAlarmOptions, type MetaAlarmReport } from "../meta/meta-alarm";
 import { MetaKernel, type MetaRpc } from "../meta/meta-kernel";
 import type { R2BucketBackend } from "../r2/r2-backend";
@@ -69,8 +69,8 @@ export function parseInitialRoutes(json: string | undefined): RegionDescriptor[]
       throw new RangeError(`DINF_INITIAL_ROUTES[${idx}] must be an object`);
     }
     const r = entry as Record<string, unknown>;
-    if (typeof r.regionId !== "string" || r.regionId.length === 0) {
-      throw new RangeError(`DINF_INITIAL_ROUTES[${idx}].regionId must be a non-empty string`);
+    if (typeof r.regionId !== "string" || !REGION_ID_RE.test(r.regionId)) {
+      throw new RangeError(`DINF_INITIAL_ROUTES[${idx}].regionId must match [A-Za-z0-9_-]+`);
     }
     return {
       regionId: r.regionId,
@@ -91,7 +91,7 @@ export interface MetaHostDeps {
   readonly tx: TxRpc;
   readonly r2: R2BucketBackend;
   readonly provision: SplitServices["provision"];
-  readonly initialRoutes?: readonly RegionDescriptor[];
+  readonly initialRoutes?: readonly RegionDescriptor[] | (() => readonly RegionDescriptor[] | undefined);
   readonly alarm?: MetaAlarmOptions;
   readonly catalogLeaseMs?: number;
 }
@@ -173,7 +173,8 @@ export class DinfMeta extends DurableObject<DinfEnv> {
       r2: cloudflareR2(env.DINF_R2, { runtime }),
       provision: provisionOverStubs(env.DINF_REGION as unknown as NamespaceLike<RegionStubLike>, { runtime }),
       catalogLeaseMs: catalogLeaseMsOf(env),
-      ...(env.DINF_INITIAL_ROUTES ? { initialRoutes: parseInitialRoutes(env.DINF_INITIAL_ROUTES) } : {}),
+      // 既存 DB の再起動時に壊れた環境変数で MetaDO が起動不能にならないよう、初回初期化時だけ解析する。
+      initialRoutes: () => parseInitialRoutes(env.DINF_INITIAL_ROUTES),
     });
     // 予約の有無を読むのは最初の要求の前に済ませる (再起動の後もアラームが残っていれば、それに任せる)。
     void ctx.blockConcurrencyWhile(() => this.host.mux.ensureArmed());

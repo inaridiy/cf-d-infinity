@@ -1100,7 +1100,11 @@ describe("進行役 MppEngine", () => {
       c.meta.finishDdl = () => {
         throw Error("crash before publishing");
       };
-      await expect(c.run(sql.run("ALTER TABLE t ADD COLUMN w INTEGER DEFAULT 3"))).rejects.toThrow(/crash/);
+      await expect(c.run(sql.run("ALTER TABLE t ADD COLUMN w INTEGER DEFAULT 3"))).rejects.toMatchObject({
+        name: "CommitOutcomeUnknownError",
+        code: "COMMIT_OUTCOME_UNKNOWN",
+        cause: expect.objectContaining({ message: expect.stringMatching(/crash/) }),
+      });
       c.meta.finishDdl = finishDdl;
       expect(c.region("r0").schemaEpoch).toBe(c.meta.getCatalog().schemaEpoch + 1);
       c.newWorker();

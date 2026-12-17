@@ -3,11 +3,16 @@
 // 同じ Worker の全セッションで 1 つを使い回す。写しは古くてよい。経路と epoch は Region が要求ごとに確かめ、
 // 合わなければ NotOwnerError か StaleSchemaError で断るので、断られたときに取り直す。
 // カタログだけは MetaDO から期限付きで借り、期限が過ぎても取り直す。オンライン DDL の協調側が、どの版を使う Worker が
-// まだいるかを知るため (Q4)。取り直しは Worker ごとに期限 1 回につき 1 回で、取引や文の数には依らない。
+// まだいるかを知るため (Q4)。
+//
+// 不変条件: 要求間で飛行中の Promise を決して共有しない (完了した値だけを共有する)。
+// Cloudflare Workers では、発行元の要求がクライアント切断などで取り消されると、その I/O コンテキストの Promise が
+// 永久に決着しない。別の要求がそれを待つと isolate 全体の DB アクセスが止まる。各要求は自分の I/O コンテキストで
+// 問い合わせ、世代番号 (seq) と単調増加する版・範囲の比較で追い越しによる巻き戻りを防ぐ。
 
 import type { CatalogSnapshot, RegionDescriptor } from "../contracts/phase1";
-import { compareHlc, type HlcBytes } from "../hlc";
 import { SqlError } from "../errors";
+import { compareHlc, type HlcBytes } from "../hlc";
 import type { MetaRpc } from "../meta/meta-kernel";
 import type { Runtime } from "../runtime";
 import { INT64_MAX } from "../value";
@@ -20,36 +25,41 @@ export const ROWID_BLOCK_SIZE = 1024;
  */
 export const DEFAULT_CATALOG_LEASE_MS = 2_000;
 
-/** MetaDO の値 1 つの写し。 */
+/** MetaDO の値 1 つの写し。飛行中の Promise は共有せず、完了した値だけを単調に保つ。 */
 class Copy<T> {
   private value?: T;
-  private loading?: Promise<T>;
-  constructor(private readonly fetch: () => Promise<T>) {}
+  private seq = 0;
+  constructor(
+    private readonly fetch: () => Promise<T>,
+    private readonly compare: (a: T, b: T) => number = () => 0,
+  ) {}
 
   async get(): Promise<T> {
-    return this.value ?? this.loading ?? this.reload();
+    return this.value !== undefined ? this.value : this.reload();
   }
-  /** stale が断られた。他の取引が先に取り直した値か、取り直している途中の問い合わせがあれば、それを使う。 */
+  /** stale が断られた。他の取引が先に取り直した値があればそれを使い、なければ自分の要求内で取り直す。 */
   async renew(stale: T): Promise<T> {
-    return this.value && this.value !== stale ? this.value : (this.loading ?? this.reload());
+    return this.value !== undefined && this.value !== stale ? this.value : this.reload();
   }
-  private reload(): Promise<T> {
-    const request = this.fetch().then((value) => (this.value = value));
-    this.loading = request;
-    const done = () => {
-      if (this.loading === request) this.loading = undefined;
-    };
-    request.then(done, done);
-    return request;
+  private async reload(): Promise<T> {
+    const seq = ++this.seq;
+    const next = await this.fetch();
+    const cur = this.value;
+    // 厳密に新しい値は追い越し順に関わらず採用し、同順位の値は最新世代の応答だけを採用する。
+    if (cur === undefined || this.compare(next, cur) > 0 || (this.seq === seq && this.compare(next, cur) >= 0)) {
+      this.value = next;
+    }
+    return this.value !== undefined && this.compare(this.value, next) > 0 ? this.value : next;
   }
 }
 
 /** 期限付きで借りたカタログ。新しい取引には、期限の内側にある版だけを渡す。 */
 class CatalogLease {
   private held?: { readonly catalog: CatalogSnapshot; readonly until: number };
-  private loading?: Promise<CatalogSnapshot>;
-  /** MetaDO へ最後に送った要求。答えを使わないことにしたものも含む。 */
-  private last?: Promise<unknown>;
+  /** これまで観測した、または drop で下限とされた最大の schemaEpoch。 */
+  private minEpoch = 0;
+  /** reload / expire / drop のたびに進める世代番号。追い越しや expire 後に決着した古い応答を弾く。 */
+  private seq = 0;
   constructor(
     private readonly meta: MetaRpc,
     private readonly runtime: Runtime,
@@ -62,55 +72,46 @@ class CatalogLease {
     return this.held && this.runtime.now() < this.held.until ? this.held.catalog.schemaEpoch : undefined;
   }
   async get(): Promise<CatalogSnapshot> {
-    return this.heldEpoch() !== undefined ? this.held!.catalog : (this.loading ?? this.reload());
+    return this.heldEpoch() !== undefined ? this.held!.catalog : this.reload();
   }
   /**
    * 必ず新しく尋ねる。MetaDO は返事が届く前にこの Worker の借用を新しい版へ書き換えるので、尋ねる前に手元の版を手放す。
    * 期限は尋ねる前の時刻から測る。MetaDO が受けてから測る期限より必ず先に切れ、時計が合っている必要はない。
-   * 借用の要求は 1 つずつ送る。並べて送って追い越されると、MetaDO が覚える版より古い版が手元に残り得る。
+   * 並行する要求は Promise を連鎖せず、seq と minEpoch で追い越しによる古い版の格納を防ぐ。
    */
-  reload(): Promise<CatalogSnapshot> {
+  async reload(): Promise<CatalogSnapshot> {
     this.held = undefined;
+    const seq = ++this.seq;
     const { workerId, ttlMs } = this;
-    const request: Promise<CatalogSnapshot> = this.inOrder(async () => {
-      const until = this.runtime.now() + ttlMs;
-      const catalog = await this.meta.getCatalog({ workerId, ttlMs });
-      // 後から出した問い合わせがあれば、そちらの答えだけを手元に置く。
-      if (this.loading === request) this.held = { catalog, until };
-      return catalog;
-    });
-    this.loading = request;
-    const done = () => {
-      if (this.loading === request) this.loading = undefined;
-    };
-    request.then(done, done);
-    return request;
+    const until = this.runtime.now() + ttlMs;
+    const catalog = await this.meta.getCatalog({ workerId, ttlMs });
+    if (catalog.schemaEpoch > this.minEpoch) this.minEpoch = catalog.schemaEpoch;
+    if (this.seq === seq && catalog.schemaEpoch === this.minEpoch && this.runtime.now() < until) {
+      this.held = { catalog, until };
+    }
+    if (this.held && this.runtime.now() < this.held.until && this.held.catalog.schemaEpoch > catalog.schemaEpoch) {
+      return this.held.catalog;
+    }
+    return catalog;
   }
   /** 借用を期限前に返す。しばらく使わない Worker が、オンライン DDL を期限まで待たせずに済む。次の get は借り直す。 */
-  expire(): Promise<void> {
-    this.held = this.loading = undefined;
-    return this.inOrder(() => this.meta.expireCatalogLease(this.workerId));
+  async expire(): Promise<void> {
+    this.seq++;
+    this.held = undefined;
+    await this.meta.expireCatalogLease(this.workerId);
   }
-  private inOrder<T>(send: () => Promise<T>): Promise<T> {
-    const before = this.last;
-    const request = (async () => {
-      await before?.catch(() => {});
-      return send();
-    })();
-    this.last = request;
-    return request;
-  }
-  /** minEpoch より前の版を捨てる。飛んでいる問い合わせも古い版を運んでいることがあるので、次の get は尋ね直す。 */
+  /** minEpoch より前の版を捨てる。飛んでいる問い合わせも古い版を運んでいることがあるので、世代を進めて無視する。 */
   drop(minEpoch: number) {
-    if (this.held && this.held.catalog.schemaEpoch >= minEpoch) return;
-    this.held = this.loading = undefined;
+    if (minEpoch > this.minEpoch) this.minEpoch = minEpoch;
+    if (this.held && this.held.catalog.schemaEpoch >= this.minEpoch) return;
+    this.seq++;
+    this.held = undefined;
   }
 }
 
 /** 表ごとに予約した rowid の範囲 [next, end]。他の Worker には渡らないので、採番のたびに MetaDO へ尋ねずに済む。 */
 class RowidBlocks {
   private readonly blocks = new Map<number, { next: bigint; end: bigint }>();
-  private readonly pending = new Map<number, Promise<void>>();
   constructor(
     private readonly meta: MetaRpc,
     private readonly runtime: Runtime,
@@ -148,16 +149,11 @@ class RowidBlocks {
   discard(tableId: number, id: bigint) {
     if (id <= (this.blocks.get(tableId)?.end ?? -1n)) this.blocks.delete(tableId);
   }
-  private reserve(tableId: number, floor: bigint): Promise<void> {
-    let request = this.pending.get(tableId);
-    if (!request) {
-      request = this.meta
-        .allocateRowidBlock(tableId, ROWID_BLOCK_SIZE, floor, this.runtime.uuid())
-        .then(({ first, last }) => void this.blocks.set(tableId, { next: first, end: last }))
-        .finally(() => this.pending.delete(tableId));
-      this.pending.set(tableId, request);
-    }
-    return request;
+  private async reserve(tableId: number, floor: bigint): Promise<void> {
+    const { first, last } = await this.meta.allocateRowidBlock(tableId, ROWID_BLOCK_SIZE, floor, this.runtime.uuid());
+    const cur = this.blocks.get(tableId);
+    // 並行して先着した新しい範囲 (または上限到達の印) を古い範囲で巻き戻さない。
+    if (!cur || last > cur.end) this.blocks.set(tableId, { next: first, end: last });
   }
 }
 
@@ -165,6 +161,12 @@ export interface WorkerCacheOptions {
   /** 借用の持ち主の名前。Worker ごとに違うこと。 */
   readonly workerId?: string;
   readonly catalogLeaseMs?: number;
+}
+
+function routeOrder(rs: readonly RegionDescriptor[]): number {
+  let sum = 0;
+  for (const r of rs) sum += r.routeEpoch;
+  return sum;
 }
 
 export class WorkerCache {
@@ -177,7 +179,10 @@ export class WorkerCache {
     const ttlMs = options.catalogLeaseMs ?? DEFAULT_CATALOG_LEASE_MS;
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1) throw RangeError("catalogLeaseMs");
     this.catalog = new CatalogLease(meta, runtime, options.workerId ?? runtime.uuid(), ttlMs);
-    this.routes = new Copy(() => meta.routes());
+    this.routes = new Copy(
+      () => meta.routes(),
+      (a, b) => routeOrder(a) - routeOrder(b) || a.length - b.length,
+    );
     this.rowids = new RowidBlocks(meta, runtime);
   }
 

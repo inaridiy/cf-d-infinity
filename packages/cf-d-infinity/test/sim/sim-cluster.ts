@@ -386,6 +386,17 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       await tx.recoverOnRestart(this.rpc, this.metaRpc);
     }
   }
+  /** Cloudflare DO の無通信退避 (メモリ破棄→永続 SQLite から冷起動) を模擬する。 */
+  async evictTx(index?: number) {
+    for (const i of index === undefined ? [...this.txStripes.keys()].sort((a, b) => a - b) : [index]) {
+      this.trace.push("evict tx " + i);
+      this.txStripe(i).close();
+      const { db } = this.txStripes.get(i)!;
+      const tx = this.coordinator(db);
+      this.txStripes.set(i, { db, tx });
+      await tx.recoverOnRestart(this.rpc, this.metaRpc);
+    }
+  }
   private readonly txFor = (txId: string) => this.txStripe(this.txStripeOf(txId));
   readonly tx: TxRouter = {
     register: (id, ...args) => this.txFor(id).register(id, ...args),

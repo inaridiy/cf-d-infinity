@@ -7,9 +7,10 @@
 // (分散問い合わせの DinfQuery・DinfMppExecutor を含む。Cloudflare へは配備しない)。
 
 import { readFileSync } from "node:fs";
+import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { build } from "esbuild";
-import { Log, LogLevel, Miniflare } from "miniflare";
+import { Miniflare } from "miniflare";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("cloudflare:workers", () => ({
@@ -801,7 +802,7 @@ describe("TxDO のアラーム", () => {
     expect(c.alarmOf("tx", stripe)).toBeNull();
   });
 
-  it("期限の来た開いた取引をアラームが中止し、冷えた起動は開いていた取引を中止する", async () => {
+  it("期限の来た開いた取引をアラームが中止し、冷えた起動は未期限の取引を保って期限切れだけを中止する", async () => {
     const c = cloud();
     const db = c.d1();
     await seedRows(c, db, 8);
@@ -814,12 +815,19 @@ describe("TxDO のアラーム", () => {
     const host = c.obj("tx", stripe).host as TxHost;
     expect(host.tx.inquireOrAbortExpired(expiring, -Infinity)).toMatchObject({ state: "aborted" });
 
-    const open = "open-at-crash";
-    await c.go(() => c.tx.register(open, ts(c.rt.now()), ["r3"], c.rt.now() + 600_000));
+    const open = "open-at-eviction";
+    const expiry = c.rt.now() + 30_000;
+    await c.go(() => c.tx.register(open, ts(c.rt.now()), ["r3"], expiry));
     const s2 = c.tx.stripeOf(open);
+    await c.wait(10_000);
     c.restart("tx", s2);
     await c.wait(10);
     const after = c.obj("tx", s2).host as TxHost;
+    // 未期限なので冷起動直後も open のまま残り、アラームは期限時刻に張り直される。
+    expect(after.tx.inquireOrAbortExpired(open, -Infinity)).toMatchObject({ state: "open" });
+    expect(c.alarmOf("tx", s2)).toBe(expiry);
+    // 延長されずに期限を過ぎればアラームが中止する。
+    await c.wait(25_000);
     expect(after.tx.inquireOrAbortExpired(open, -Infinity)).toMatchObject({ state: "aborted" });
     await expect(c.go(() => c.tx.decideCommit(open, ts(c.rt.now())))).rejects.toBeInstanceOf(ConflictError);
   });
@@ -1249,6 +1257,8 @@ describe("QueryDO と MppExecutorDO (分散問い合わせの DO)", () => {
       "[]",
       "[null]",
       '[{"regionId":"","start":"00","end":"ff"}]',
+      '[{"regionId":"eu/1","start":"00","end":"ff"}]',
+      '[{"regionId":"..","start":"00","end":"ff"}]',
       '[{"regionId":"r0","start":"0x00","end":"0xff"}]',
       '[{"regionId":"r0","start":"00","end":"0x80"}]',
       '[{"regionId":"r0","start":"0","end":"ff"}]',
@@ -1262,15 +1272,6 @@ describe("QueryDO と MppExecutorDO (分散問い合わせの DO)", () => {
     }
   });
 });
-
-class CaptureLog extends Log {
-  constructor(private readonly into: string[]) {
-    super(LogLevel.WARN);
-  }
-  override log(message: string) {
-    this.into.push(message);
-  }
-}
 
 describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => {
   const root = new URL("..", import.meta.url).pathname;
@@ -1524,11 +1525,39 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
     }
   });
 
-  it("isolate で共有する写し (WorkerCache) は、途中で切られた要求があっても後の要求を止めない", { timeout: 120_000 }, async () => {
-    // 写しは取り直しの問い合わせを要求をまたいで共有する。始めた要求が切られても、後の要求が待ち続けないことを見る
-    // (冷えた isolate の最初の取り直しと、借用 (PRODUCTION_CATALOG_LEASE_MS、2 秒) が切れた後の取り直しの 2 回)。
-    const server = await bundle({ entryPoints: [`${root}src/worker.ts`] });
-    const warnings: string[] = [];
+  it("P1-1: isolate で共有する写し (WorkerCache) は、実 TCP RST による要求取消があっても後の要求を止めない", { timeout: 120_000 }, async () => {
+    // Fable 5.2 指摘: 通常の Miniflare 入口への fetch abort では Worker 要求が取り消されず偽の緑になる。
+    // unsafeDirectSockets + net.connect + resetAndDestroy() で workerd の要求取消を実際に起こし、
+    // getCatalog / allocateRowidBlock の遅延中に切断しても後続要求が止まらないことを確かめる。
+    const server = await bundle({
+      stdin: {
+        resolveDir: root,
+        loader: "ts",
+        contents: `
+          import { DinfMeta as BaseMeta, handleDinfRequest } from "./src/cloudflare";
+          export { DinfDatabase, DinfMppExecutor, DinfQuery, DinfRegion, DinfSession, DinfTx } from "./src/cloudflare";
+          let delayMethod = "";
+          let delayMs = 0;
+          export class DinfMeta extends BaseMeta {
+            override async call(method: string, args: unknown[]) {
+              if (method === delayMethod && delayMs > 0) await scheduler.wait(delayMs);
+              return super.call(method, args);
+            }
+          }
+          export default {
+            async fetch(request: Request, env: Parameters<typeof handleDinfRequest>[1]) {
+              const url = new URL(request.url);
+              if (url.pathname === "/__delay") {
+                delayMethod = url.searchParams.get("method") ?? "";
+                delayMs = Number(url.searchParams.get("ms") ?? "0");
+                return new Response("ok");
+              }
+              return handleDinfRequest(request, env);
+            },
+          };
+        `,
+      },
+    });
     const mf = new Miniflare({
       modules: true,
       script: server,
@@ -1541,43 +1570,96 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
         DINF_SESSION: { className: "DinfSession", useSQLite: true },
       },
       r2Buckets: ["DINF_R2"],
-      log: new CaptureLog(warnings),
+      unsafeDirectSockets: [{ host: "127.0.0.1", port: 0 }],
     });
     try {
-      const base = await mf.ready;
-      const ex = (sql: string) => ({ type: "execute", stmt: { sql, want_rows: true } });
-      const post = (requests: unknown[], signal?: AbortSignal) =>
-        fetch(new URL("/v2/pipeline", base), {
+      await mf.ready;
+      const base = new URL(String(await mf.unsafeGetDirectURL()));
+      const bodyOf = (sql: string) =>
+        JSON.stringify({ baton: null, requests: [{ type: "execute", stmt: { sql, want_rows: true } }, { type: "close" }] });
+      const post = async (sql: string, timeoutMs = 6_000) => {
+        const res = await fetch(new URL("/v3/pipeline", base), {
           method: "POST",
-          headers: {
-            "content-type": "application/json",
-            authorization: "Bearer workerd-cancel-token",
-          },
-          body: JSON.stringify({ baton: null, requests: [...requests, { type: "close" }] }),
-          ...(signal ? { signal } : {}),
+          headers: { "content-type": "application/json", authorization: "Bearer workerd-cancel-token" },
+          body: bodyOf(sql),
+          signal: AbortSignal.timeout(timeoutMs),
         });
-      const within = <T>(p: Promise<T>, ms: number, what: string) =>
-        Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`hung: ${what}`)), ms))]);
-      expect((await post([ex("CREATE TABLE r (id INTEGER PRIMARY KEY)")])).status).toBe(200);
-      let id = 0;
-      for (let round = 0; round < 2; round++) {
-        const tasks = Array.from({ length: 24 }, (_, i) => {
-          const ac = new AbortController();
-          const timer = i % 2 === 0 ? setTimeout(() => ac.abort(), (i * 7 + round * 3) % 40) : undefined;
-          // headers 到着後に body の r.text() 読取中で abort された場合も catch で吸収する。
-          return post([ex(`INSERT INTO r VALUES (${++id})`), ex("SELECT count(*) FROM r")], ac.signal)
-            .then((r) => r.text())
-            .catch((e: Error) => e.name)
-            .finally(() => {
-              if (timer !== undefined) clearTimeout(timer);
-            });
-        });
-        await within(Promise.all(tasks), 30_000, `round ${round}`);
-        const probe = await within(post([ex("SELECT count(*) AS n FROM r")]).then((r) => r.json()), 10_000, `probe ${round}`);
-        expect((probe as { results: { type: string }[] }).results[0]!.type).toBe("ok");
-        await new Promise((r) => setTimeout(r, 3_500));
-      }
-      expect(warnings.filter((w) => /promise|request context|I\/O/i.test(w))).toEqual([]);
+        expect(res.status).toBe(200);
+        return (await res.json()) as { results: { type: string }[] };
+      };
+      const sendAndRst = async (sql: string, afterMs = 150) => {
+        const body = bodyOf(sql);
+        const sock = net.connect(Number(base.port), base.hostname);
+        await new Promise<void>((r) => sock.once("connect", r));
+        sock.write(
+          `POST /v3/pipeline HTTP/1.1\r\nhost: x\r\nauthorization: Bearer workerd-cancel-token\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+        );
+        await new Promise((r) => setTimeout(r, afterMs));
+        sock.resetAndDestroy();
+      };
+      const setDelay = (method: string, ms: number) =>
+        fetch(new URL(`/__delay?method=${method}&ms=${ms}`, base)).then((r) => expect(r.status).toBe(200));
+
+      expect((await post("CREATE TABLE r (id INTEGER PRIMARY KEY, v INTEGER)")).results[0]!.type).toBe("ok");
+      expect((await post("INSERT INTO r(v) VALUES (1)")).results[0]!.type).toBe("ok");
+
+      // 1. getCatalog 遅延中に借用切れ (2 秒) からの最初の要求を TCP RST で切る。
+      await new Promise((r) => setTimeout(r, 2_200));
+      await setDelay("getCatalog", 600);
+      await sendAndRst("INSERT INTO r(v) VALUES (2)", 150);
+      expect((await post("INSERT INTO r(v) VALUES (3)")).results[0]!.type).toBe("ok");
+      expect((await post("SELECT count(*) FROM r")).results[0]!.type).toBe("ok");
+
+      // 2. allocateRowidBlock 遅延中に新しい表の自動採番要求を TCP RST で切る。
+      await setDelay("", 0);
+      expect((await post("CREATE TABLE r2 (id INTEGER PRIMARY KEY, v INTEGER)")).results[0]!.type).toBe("ok");
+      await setDelay("allocateRowidBlock", 600);
+      await sendAndRst("INSERT INTO r2(v) VALUES (1)", 150);
+      expect((await post("INSERT INTO r2(v) VALUES (2)")).results[0]!.type).toBe("ok");
+    } finally {
+      await mf.dispose();
+    }
+  });
+
+  it("P1-2: 取引内 DDL は約 10 秒の無通信退避を跨いだ 16 秒待機後も keepAlive で確定できる", { timeout: 60_000 }, async () => {
+    const server = await bundle({
+      stdin: {
+        resolveDir: root,
+        loader: "ts",
+        contents: `
+          import { connectLocal } from "./src/cloudflare";
+          export { DinfDatabase, DinfMeta, DinfMppExecutor, DinfQuery, DinfRegion, DinfSession, DinfTx } from "./src/cloudflare";
+          export default {
+            async fetch(_req: Request, env: Parameters<typeof connectLocal>[0]) {
+              const db = connectLocal(env);
+              await db.transaction(async (tx) => {
+                await tx.prepare("CREATE TABLE m_evict (id INTEGER PRIMARY KEY, v TEXT)").run();
+                await scheduler.wait(16_000);
+                await tx.prepare("INSERT INTO m_evict VALUES (1, 'survived')").run();
+              });
+              const row = await db.prepare("SELECT v FROM m_evict WHERE id = 1").first("v");
+              return Response.json({ row });
+            },
+          };
+        `,
+      },
+    });
+    const mf = new Miniflare({
+      modules: true,
+      script: server,
+      compatibilityDate: "2026-07-01",
+      durableObjects: {
+        DINF_REGION: { className: "DinfRegion", useSQLite: true },
+        DINF_TX: { className: "DinfTx", useSQLite: true },
+        DINF_META: { className: "DinfMeta", useSQLite: true },
+        DINF_SESSION: { className: "DinfSession", useSQLite: true },
+      },
+      r2Buckets: ["DINF_R2"],
+    });
+    try {
+      const res = await mf.dispatchFetch("http://dinf.test/");
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ row: "survived" });
     } finally {
       await mf.dispose();
     }

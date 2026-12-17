@@ -104,7 +104,7 @@ it("共有予約同士だけ共存し、再起動を跨ぐ重複 prepare と期�
   c.close();
 });
 
-it.each([false, true])("再起動で未決定を中止し、決定済みなら未 ACK を再送する commit=%s", async (commit) => {
+it.each([false, true])("再起動で決定済みは即座に再送し、未期限の未決定は期限到来で中止する commit=%s", async (commit) => {
   const c = new SimCluster({ regions: 2 });
   const { readTs } = await c.client.begin();
   const expiresAtMs = c.rt.now() + 100;
@@ -120,6 +120,12 @@ it.each([false, true])("再起動で未決定を中止し、決定済みなら�
   c.restartRegion("r0");
   c.restartRegion("r1");
   await c.restartTx();
+  if (!commit) {
+    // Cloudflare DO の無通信退避と冷起動は区別できないため、未期限の open 取引は再起動直後には中止しない。
+    expect(c.tx.inquireOrAbortExpired("a", c.rt.now())).toEqual({ state: "open" });
+    await c.rt.advanceBy(150);
+    await c.rt.drain();
+  }
   for (const [i, key] of [x, y].entries()) {
     const r = c.region("r" + i);
     expect(r.hasIntents()).toBe(false);
@@ -314,6 +320,7 @@ it.each([false, true])("DDL の予約中および片側適用後の障害で全 
   c.restartMeta();
   expect(c.meta.getCatalog().schemaEpoch).toBe(1);
   c.restartRegion("r0");
+  if (!commit) await c.rt.advanceBy(10);
   await c.restartTx();
   expect(c.meta.getCatalog().tablesById.has(1)).toBe(commit);
   for (const r of routes) expect(c.region(r.regionId).schemaEpoch).toBe(commit ? 2 : 1);
@@ -650,17 +657,22 @@ it("txId は 64 の TxDO に均等に散り、1 つの再起動はその TxDO �
       ["r0", "r1"].map((id) => c.region(id).drainBlockers().map((txId) => ids.indexOf(txId)).sort());
     expect(prepared()).toEqual([[0, 1, 2], [0, 1, 2]]);
 
+    // 未期限の open は再起動直後には生き残り、決定済みは即座に配られる。
     await c.restartTx(c.txStripeOf(open));
-    expect(prepared()).toEqual([[1, 2], [1, 2]]);
-    expect(() => c.tx.decideCommit(open, nextHlcAfter(prep[0]!))).toThrow(ConflictError);
+    expect(prepared()).toEqual([[0, 1, 2], [0, 1, 2]]);
     await c.restartTx(c.txStripeOf(decided));
-    expect(prepared()).toEqual([[2], [2]]);
+    expect(prepared()).toEqual([[0, 2], [0, 2]]);
     for (const [n, key] of keyOf(1).entries()) expect(c.region("r" + n).store.get(key, hlcMax)).toEqual(Uint8Array.of(1));
     // 再起動していない TxDO の取引は、決定も期限も失わずに続けられる。
     expect(c.tx.inquireOrAbortExpired(other, c.rt.now())).toEqual({ state: "open" });
     c.tx.decideCommit(other, nextHlcAfter(prep[2]!));
     await c.txRpc.driveFinalize(other);
+    expect(prepared()).toEqual([[0], [0]]);
+    // 期限が過ぎれば、再起動後に張り直されたタイマー (または次回の再起動) で open も中止・回収される。
+    await c.rt.advanceBy(60_000);
+    await c.rt.drain();
     expect(prepared()).toEqual([[], []]);
+    expect(() => c.tx.decideCommit(open, nextHlcAfter(prep[0]!))).toThrow(ConflictError);
     for (const [n, key] of keyOf(2).entries()) expect(c.region("r" + n).store.get(key, hlcMax)).toEqual(Uint8Array.of(1));
   } finally {
     c.close();

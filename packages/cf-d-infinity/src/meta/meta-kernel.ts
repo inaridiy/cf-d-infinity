@@ -2,6 +2,7 @@ import { compareBytes } from "../codec/key";
 import {
   KEYSPACE_END,
   KEYSPACE_START,
+  REGION_ID_RE,
   type CatalogDdlMutation,
   type CatalogSnapshot,
   type ColumnSchema,
@@ -308,7 +309,7 @@ export class MetaKernel {
 
   constructor(
     private readonly db: SqliteKvBackend,
-    initialRoutes: readonly RegionDescriptor[] | undefined,
+    initialRoutes: readonly RegionDescriptor[] | (() => readonly RegionDescriptor[] | undefined) | undefined,
     private readonly options: MetaOptions,
   ) {
     this.faults = options.faults ?? {};
@@ -335,13 +336,15 @@ export class MetaKernel {
       db.exec(`CREATE TABLE IF NOT EXISTS rowids(table_id INTEGER PRIMARY KEY, last_id TEXT NOT NULL,
         last_request TEXT, first_id TEXT)`);
       if (!db.exec("SELECT 1 FROM catalog").length) {
-        const routes = initialRoutes ?? [
+        const resolved = typeof initialRoutes === "function" ? initialRoutes() : initialRoutes;
+        const routes = resolved ?? [
           { regionId: "r0", routeEpoch: 1, span: { startKey: KEYSPACE_START, endKey: KEYSPACE_END } },
         ];
         let start: Uint8Array = KEYSPACE_START;
         const seen = new Set<string>();
         for (const { span, regionId, routeEpoch } of routes) {
           if (
+            !REGION_ID_RE.test(regionId) ||
             compareBytes(start, span.startKey) !== 0 ||
             compareBytes(start, span.endKey) >= 0 ||
             seen.has(regionId) ||
@@ -735,6 +738,8 @@ export class MetaKernel {
       const { startKey, endKey } = parent.span;
       if (compareBytes(startKey, splitKey) >= 0 || compareBytes(splitKey, endKey) >= 0)
         throw new RangeError("split key outside the region");
+      if (!REGION_ID_RE.test(leftId) || !REGION_ID_RE.test(rightId))
+        throw new RangeError("invalid regionId");
       const ids = [...this.routes(), ...pending.flatMap((p) => [p.left, p.right])].map((r) => r.regionId);
       if (leftId === rightId || [leftId, rightId].some((id) => ids.includes(id) || this.isRegionRetired(id)))
         throw new ConflictError("region id already in use");

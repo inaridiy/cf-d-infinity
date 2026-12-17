@@ -77,8 +77,10 @@ npx cf-d-infinity schema accounts
 ```
 
 The command finds the dev server through wrangler's dev registry and calls the Worker's `DinfDatabase` entrypoint; no
-HTTP endpoint or token is involved. `--local` starts a throwaway local instance instead. `--remote` reaches the
-deployed Worker through `wrangler dev --remote`: it needs `wrangler login`, and the SQL runs on production data.
+HTTP endpoint or token is involved. `--local` (the default) connects to the already-running local dev server
+(`wrangler dev` or `cf dev`) via a throwaway console Worker and the dev registry's Service Binding. `--remote` reaches
+the deployed Worker through a Wrangler remote Service Binding (`remote: true`): it needs `wrangler login`, and the SQL
+runs on production data.
 
 ## Entry points
 
@@ -100,7 +102,7 @@ Everything lives in `wrangler.jsonc`.
 | `DINF_R2` | R2 bucket binding | Required. Region WAL and snapshots, and the data of distributed queries |
 | `DINF_DB` | Service Binding to `DinfDatabase` | What your code passes to `connect()`. The name is yours to choose (`init --binding`) |
 | `DINF_AUTH_TOKEN` | secret | Bearer token required by `handleDinfRequest` for the Hrana HTTP endpoint (fail-closed: missing or empty token returns `401`). The Service Binding needs no token |
-| `DINF_INITIAL_ROUTES` | var, optional | Pre-split key ranges, read once when the metadata object first starts (default: one Region) |
+| `DINF_INITIAL_ROUTES` | var, optional | Pre-split key ranges, parsed only once on first initialization when the catalog is empty (default: one Region `r0` covering `00`–`ff`). Format: JSON array `[{"regionId":"r0","start":"00","end":"80"},{"regionId":"r1","start":"80","end":"ff"}]` where `regionId` matches `[A-Za-z0-9_-]+` and `start`/`end` are even-length hex bytes covering `00` to `ff` without gaps |
 | `DINF_CATALOG_LEASE_MS` | var, optional | How long a Worker reuses its catalog snapshot (default 2000) |
 
 ## License

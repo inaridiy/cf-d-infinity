@@ -141,11 +141,13 @@ cf-d-infinity tables
 cf-d-infinity schema [TABLE]
 ```
 
-It reads the Worker's name from `wrangler.jsonc` in the current directory. Pass `--worker NAME` to name another,
-`--local` to start a throwaway local instance, or `--remote` to use the deployed Worker through `wrangler dev
---remote`. SQL comes from the argument, `--file` or standard input, and may hold several statements. `--param` binds
-`?` in order, as 64-bit integers, reals, `NULL` or text. An error prints `cf-d-infinity: <message> (<code>)` and exits
-with 1. `node bin/cli.js --help` lists every option.
+It reads the Worker's name from `wrangler.jsonc` in the current directory. Pass `--worker NAME` to name another.
+By default (`--local`), it connects to the already-running local dev server (`wrangler dev` or `cf dev`) via a throwaway
+console Worker and the dev registry's Service Binding. Pass `--remote` to connect to the deployed Worker through a
+Wrangler remote Service Binding (`remote: true`, requiring `wrangler login`). SQL comes from the argument, `--file` or
+standard input, and may hold several statements. `--param` binds `?` in order, as 64-bit integers, reals, `NULL` or
+text. A transaction left open at the end of `sql` is rolled back and exits with 1. An error prints
+`cf-d-infinity: <message> (<code>)` and exits with 1. `node bin/cli.js --help` lists every option.
 
 ## Limitations
 
