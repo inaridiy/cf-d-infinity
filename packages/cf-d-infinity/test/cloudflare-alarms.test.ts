@@ -1664,4 +1664,41 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
       await mf.dispose();
     }
   });
+
+  it("bindingExecutor は close 成功時・失敗時のどちらでも session stub の Symbol.dispose を呼ぶ", async () => {
+    const { bindingExecutor } = await import("../src/binding");
+    let disposedOk = 0;
+    let disposedErr = 0;
+    let shouldFail = false;
+    const emptyResult = {
+      columns: [],
+      rows: [],
+      changes: 0,
+      lastInsertRowid: null,
+      durationMs: 0,
+      bookmark: null,
+    };
+    const exec = bindingExecutor({
+      execute: async () => ({ ok: true, value: emptyResult }),
+      batch: async () => ({ ok: true, value: [] }),
+      openSession: async () => ({
+        execute: async () => ({ ok: true, value: { ...emptyResult, inTransaction: false } }),
+        close: async () => {
+          if (shouldFail) throw new Error("remote close failed");
+        },
+        [Symbol.dispose]() {
+          if (shouldFail) disposedErr += 1;
+          else disposedOk += 1;
+        },
+      }),
+    });
+    const s1 = await exec.openSession();
+    await s1.close();
+    expect(disposedOk).toBe(1);
+
+    shouldFail = true;
+    const s2 = await exec.openSession();
+    await expect(s2.close()).rejects.toThrow("remote close failed");
+    expect(disposedErr).toBe(1);
+  });
 });
