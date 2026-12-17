@@ -77,7 +77,7 @@ function keyFor(client: InMemTxnClient, id: number, a: number, b: string): strin
     b: sqlText(b),
   };
   for (const c of table.columns) slots[c.slotIndex] = byName[c.name]!;
-  return hex(indexEntryForRow(table, index, slots).key);
+  return hex(indexEntryForRow(table, index, slots)!.key);
 }
 
 function summarizeOps(ops: readonly WriteOp[]): string[] {

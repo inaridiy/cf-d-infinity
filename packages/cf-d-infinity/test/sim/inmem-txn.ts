@@ -56,7 +56,7 @@ import { header, stagedIndexWrites, wholeSpace } from "../../src/meta/ddl-kv";
 import { mutate, snapshot, type CatalogState } from "../../src/meta/meta-kernel";
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
 import { applyAffinity, asciiFold, type SqlValue } from "../../src/value";
-import { decodeFullTableRow } from "../../src/codec/index-entry";
+import { decodeFullTableRow, indexMatchesRow } from "../../src/codec/index-entry";
 import { matchesDataHeader, runV2Coprocessor } from "../../src/exec/coprocessor";
 import type { V2CoprocessorPlan } from "../../src/sql/plan";
 import { SeededRng } from "./virtual-runtime";
@@ -205,7 +205,8 @@ export function indexEntryForRow(
   table: TableSchema,
   index: IndexSchema,
   slots: readonly SqlValue[],
-): { readonly key: Uint8Array; readonly value: Uint8Array } {
+): { readonly key: Uint8Array; readonly value: Uint8Array } | null {
+  if (!indexMatchesRow(table, index, slots)) return null;
   const idxVals = index.keyColumns.map((kc) => slots[kc.slotIndex] ?? null);
   const idxDirs = index.keyColumns.map((kc) => kc.dir);
   const idxColls = index.keyColumns.map((kc) => kc.collation);
@@ -768,6 +769,9 @@ export class InMemTxnClient implements TxnClient {
         }
         const table = this.tablesByFoldedName.get(asciiFold(ddlOp.tableName));
         if (!table) throw new SqlError(`no such table: ${ddlOp.tableName}`);
+        if ((ddlOp.tableId !== undefined || ddlOp.whereExpr !== undefined) && table.tableId !== ddlOp.tableId) {
+          throw new StaleSchemaError(Math.max(0, this.schemaEpoch - 1), this.schemaEpoch);
+        }
         const colByFolded = new Map(table.columns.map((c) => [asciiFold(c.name), c]));
         const keyColumns: IndexColumnSpec[] = ddlOp.columns.map((ref) => {
           const c = colByFolded.get(asciiFold(ref.columnName));
@@ -788,6 +792,7 @@ export class InMemTxnClient implements TxnClient {
           origin: "user",
           state: "public",
           keyColumns,
+          ...(ddlOp.whereExpr !== undefined ? { whereExpr: ddlOp.whereExpr } : {}),
         };
 
         // 既存行をバックフィル (UNIQUE 索引なら一意性違反も同時に検証)
@@ -801,6 +806,7 @@ export class InMemTxnClient implements TxnClient {
             if (!ent) break;
             if (!matchesDataHeader(ent.key, table.tableId, 0)) continue;
             const slots = decodeFullTableRow(table, ent.value);
+            if (!indexMatchesRow(table, newIndex, slots)) continue;
             const idxVals = keyColumns.map((kc) => slots[kc.slotIndex] ?? null);
             const idxDirs = keyColumns.map((kc) => kc.dir);
             const idxColls = keyColumns.map((kc) => kc.collation);
@@ -1033,6 +1039,9 @@ export class InMemTxnClient implements TxnClient {
     }
     const table = this.tablesByFoldedName.get(asciiFold(op.tableName));
     if (!table) throw new SqlError(`no such table: ${op.tableName}`);
+    if ((op.tableId !== undefined || op.whereExpr !== undefined) && table.tableId !== op.tableId) {
+      throw new StaleSchemaError(Math.max(0, this.schemaEpoch - 1), this.schemaEpoch);
+    }
     if (op.kind_ === "unique") {
       // このハーネスの backfill は S の版を書くだけで、行どうしの重複を見分けない (Q4 の一意索引)。一意索引のオンライン作成は、
       // 分散実装の試験 (test/q4-unique-online-replays.test.ts) が扱う。
@@ -1053,6 +1062,7 @@ export class InMemTxnClient implements TxnClient {
       origin: "user",
       state: "absent",
       keyColumns,
+      ...(op.whereExpr !== undefined ? { whereExpr: op.whereExpr } : {}),
     };
     const updated: TableSchema = { ...table, indexes: [...table.indexes, newIndex] };
     this.tablesById.set(table.tableId, updated);
@@ -1117,13 +1127,16 @@ export class InMemTxnClient implements TxnClient {
       this.logicalTime++;
       clobberTs = this.hlc.issue();
     }
+    let written = 0;
     for (const slots of rows) {
       const ent = indexEntryForRow(table, index, slots);
+      if (!ent) continue;
       if (clobberTs) this.store.putCommitted(ent.key, ent.value, clobberTs);
       else this.store.putAtTs(ent.key, ent.value, fill.snapshotTs);
+      written++;
     }
     fill.done = true;
-    return rows.length;
+    return written;
   }
 
   /** 表の全行を時刻 `ts` で読む (全表走査)。 */
@@ -1150,7 +1163,7 @@ export class InMemTxnClient implements TxnClient {
     const expected = new Map<string, string>();
     for (const slots of this.scanTableRowsAt(table, ts)) {
       const ent = indexEntryForRow(table, index, slots);
-      expected.set(keyToHex(ent.key), keyToHex(ent.value));
+      if (ent) expected.set(keyToHex(ent.key), keyToHex(ent.value));
     }
     const span: KeySpan =
       index.kind === "local"

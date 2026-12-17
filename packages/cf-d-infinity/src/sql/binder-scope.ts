@@ -232,6 +232,22 @@ export function resultColumnName(node: Node, bound: BoundExpr, scope: BindScope)
   return defaultColumnNameForAst(node);
 }
 
+/** AST に副問い合わせ (`SELECT` / 複合 `SELECT`) が含まれるか。 */
+export function astContainsSubquery(node: Node): boolean {
+  if (!node || typeof node !== "object") return false;
+  if (node.type === "select_stmt" || node.type === "compound_select_stmt") return true;
+  for (const key of Object.keys(node)) {
+    if (key === "range" || key === "leading" || key === "trailing") continue;
+    const val = node[key];
+    if (Array.isArray(val)) {
+      if (val.some(astContainsSubquery)) return true;
+    } else if (val && typeof val === "object") {
+      if (astContainsSubquery(val)) return true;
+    }
+  }
+  return false;
+}
+
 export function astContainsAggregate(node: Node): boolean {
   if (!node || typeof node !== "object") return false;
   if (node.type === "select_stmt" || node.type === "compound_select_stmt") {

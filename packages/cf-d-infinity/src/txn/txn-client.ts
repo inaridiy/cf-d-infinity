@@ -542,7 +542,13 @@ class DistributedTxnHandle implements TxnHandle {
     if (this.readOnly) throw new SqlError("read-only transaction");
     const hold = this.hold ?? (await this.acquireSchema());
     await this.keepAlive(hold);
-    const next = await this.services.meta.stageDdl(hold.txId, op, this.staged?.candidate ?? null);
+    let next: Awaited<ReturnType<MetaRpc["stageDdl"]>>;
+    try {
+      next = await this.services.meta.stageDdl(hold.txId, op, this.staged?.candidate ?? null);
+    } catch (e) {
+      if (e instanceof StaleSchemaError) await this.cache.catalog.reload();
+      throw e;
+    }
     if (!next) return this.catalog;
     // 既存の行から索引を作れなければ (一意索引の重複など)、手元の版を変えずに投げる。
     const entries = op.kind === "create_index" ? await stagedIndexWrites(this, next.catalog) : [];

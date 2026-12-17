@@ -158,6 +158,14 @@ check_q4() {
   red "$q4.qnt" q4_red_unique_deletes_foreign_entry uniqueEnforced
   witness "$q4.qnt" q4_unique_index noDuplicateRollback
   tests "$q4.qnt" q4_unique_index
+
+  green "$q4.qnt" q4_unique_partial_index safe
+  red "$q4.qnt" q4_red_partial_backfill_includes_excluded entriesSound
+  red "$q4.qnt" q4_red_partial_write_only_skips_delete_on_flip entriesSound
+  red "$q4.qnt" q4_red_partial_same_value_skips_check uniqueEnforced
+  witness "$q4.qnt" q4_unique_partial_index noPublicWithFlip
+  witness "$q4.qnt" q4_unique_partial_index noPartialDupCancel
+  tests "$q4.qnt" q4_unique_partial_index
 }
 
 q9=q9_txn_staged_ddl
@@ -214,6 +222,13 @@ red "$q5.qnt" q5_red_forgot_old_index_delete lookupMatchesScan
 red "$q5.qnt" q5_red_non_atomic_commit indexConsistent
 witness "$q5.qnt" "$q5" noMultiNullAndUpsert
 tests "$q5.qnt" "$q5"
+
+green "$q5.qnt" q5_partial_unique_kv safe
+red "$q5.qnt" q5_red_partial_forgot_delete_on_false indexConsistent
+red "$q5.qnt" q5_red_partial_checks_excluded_row conflictMatchesScan
+witness "$q5.qnt" q5_partial_unique_kv noFlipAndReuse
+witness "$q5.qnt" q5_partial_unique_kv noPartialUpsert
+tests "$q5.qnt" q5_partial_unique_kv
 
 q6=q6_r2_snapshot_mpp
 green "$q6.qnt" "$q6" safe

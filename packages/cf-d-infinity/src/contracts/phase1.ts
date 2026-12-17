@@ -1,13 +1,15 @@
 // D∞ v2 Phase 1 共有境界契約 (Lane 1-A Storage/Txn/Meta ⇔ Lane 1-B SQL/Optimizer/Executor)。
 //
 // 設計原則:
-// - Lane 1-A (RegionDO / TxDO / MetaDO) は SQL AST・式・プランの具象型を一切知らない。
+// - Lane 1-A (RegionDO / TxDO / MetaDO) は SQL AST・式・プランの具象型を解釈・評価しない
+//   (例外として部分索引の `whereExpr` は `BoundExpr` 型のまま不透明データとして MetaDO に保存・往復させる)。
 // - Lane 1-B (Binder / Optimizer / Expr / Batch Executor) は DO RPC・2PC・WAL の内部を一切知らない。
 // - 両レーンはこのファイルの型だけで疎結合に繋ぐ。
 
 import type { Batch, ColumnType } from "../batch";
 import type { SortDirection } from "../codec/key";
 import type { HlcBytes } from "../hlc";
+import type { BoundExpr } from "../sql/expr-ir";
 import type { Affinity, Collation, SqlValue } from "../value";
 
 // ---- 1. キー区間と KV 書込プリミティブ ----
@@ -74,6 +76,8 @@ export interface IndexSchema {
   readonly origin?: IndexOrigin;
   readonly state: SchemaState;     // Phase 1 は "public"、Phase 2 F1 Online DDL で遷移
   readonly keyColumns: readonly IndexColumnSpec[];
+  /** 部分索引 (`CREATE [UNIQUE] INDEX ... WHERE`) の束縛済み述語 (対象表の物理 `slotIndex` を参照)。 */
+  readonly whereExpr?: BoundExpr;
 }
 
 export interface TableSchema {
@@ -157,9 +161,12 @@ export type CatalogDdlMutation =
       readonly kind: "create_index";
       readonly name: string;
       readonly tableName: string;
+      /** 束縛時に対象表だった不変 `tableId`。適用時に同名で作り直された別表への `whereExpr` 誤束縛を防ぐ。 */
+      readonly tableId?: number;
       readonly ifNotExists: boolean;
       readonly kind_: IndexKind;
       readonly columns: readonly NewIndexColumnRef[];
+      readonly whereExpr?: BoundExpr;
     }
   | {
       readonly kind: "drop_index";

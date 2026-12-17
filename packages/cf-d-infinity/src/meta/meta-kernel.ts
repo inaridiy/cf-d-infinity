@@ -170,6 +170,9 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
         throw new SqlError("index already exists: " + op.name);
       }
       const t = table(op.tableName);
+      if ((op.tableId !== undefined || op.whereExpr !== undefined) && t.tableId !== op.tableId) {
+        throw new StaleSchemaError(Math.max(0, state.schemaEpoch - 1), state.schemaEpoch);
+      }
       replace(t, {
         indexes: [
           ...t.indexes,
@@ -181,6 +184,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
             origin: "user",
             state: "public",
             keyColumns: resolve(t.columns, op.columns),
+            ...(op.whereExpr !== undefined ? { whereExpr: op.whereExpr } : {}),
           },
         ],
       });
@@ -227,9 +231,9 @@ export interface OnlineDdlJob {
   /** 索引を作れないと分かって取りやめた理由。 */
   readonly failure?: DdlFailure;
 }
-/** 何度やり直しても索引を作れない理由。大きすぎるエントリか、一意索引の値の重複。 */
+/** 何度やり直しても索引を作れない理由。大きすぎるエントリ、一意索引の値の重複、または部分索引述語の評価誤り。 */
 export interface DdlFailure {
-  readonly code: "resource" | "constraint";
+  readonly code: "resource" | "constraint" | "eval";
   readonly message: string;
 }
 const NEXT_STATE: Record<OnlineDdlJob["direction"], Partial<Record<SchemaState, SchemaState>>> = {

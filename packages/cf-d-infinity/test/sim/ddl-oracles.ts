@@ -26,7 +26,7 @@ function diff(t: TableSchema, index: IndexSchema, entries: Iterable<{ key: Uint8
     if (h.indexId === index.indexId) actual.set(hex(key), hex(value));
     if (h.indexId !== 0) continue;
     const entry = indexEntry(t, index, value);
-    expected.set(hex(entry.key), hex(entry.value));
+    if (entry) expected.set(hex(entry.key), hex(entry.value));
   }
   return {
     entries: expected.size,
@@ -52,6 +52,17 @@ export async function snapshotIndexDiffs(tx: TxnHandle, table: string) {
 export function publicIndexExact<P extends CoprocessorPlanBase>(c: SimCluster<P>, table: string, name: string) {
   const { missing, orphans } = indexDiff(c, table, name);
   return missing === 0 && orphans === 0;
+}
+/** 静止したクラスタで、指定した索引が物理的に持つエントリの (hex(key), hex(value)) 一覧を返す (SELECT との独立照合用)。 */
+export function actualIndexEntries<P extends CoprocessorPlanBase>(c: SimCluster<P>, table: string, name: string): Map<string, string> {
+  const t = c.meta.getCatalog().tablesByFoldedName.get(table)!;
+  const index = t.indexes.find((i) => i.name === name)!;
+  const out = new Map<string, string>();
+  for (const { key, value } of latest(c)) {
+    const h = header(key);
+    if (value && h?.tableId === t.tableId && h.indexId === index.indexId) out.set(hex(key), hex(value));
+  }
+  return out;
 }
 /** カタログにない表か索引のエントリ。DROP INDEX の掃除の後に残ってはならない。 */
 export function strayEntries<P extends CoprocessorPlanBase>(c: SimCluster<P>) {

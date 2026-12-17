@@ -19,25 +19,25 @@ from it.
 | `q1_mvcc_storage_gc` | I1 | MVCC visibility in `latest` + `undo` + WAL, `seq`-ordered WAL flush under out-of-order commit timestamps, garbage collection of versions, tombstones and transaction outcomes | 9,892 |
 | `q2_txdo_2pc_serializable` | I2 | 1PC, 2PC through `TxDO`, read intents, synchronous finalize, HLC restart, uncertainty window and read refresh under clock skew | 5,895,033 |
 | `q3_split_lr_cutover` | I3 | `P → L, R` split: paged `.sst` export, hydration from R2, `seq` catch-up, drain, two-phase `SPLIT_COMMIT` / `SPLIT_ABORT` | 43,401 |
-| `q4_f1_online_ddl` | I4 | Immutable table IDs, F1 four-state online index DDL, backfill cancellation, cleanup of dropped indexes and tables, online `UNIQUE` index build | 182,908 / 14,252 (`q4_drop_table_sweep`) / 97,383 (`q4_unique_index`) |
-| `q5_unique_secondary_kv` | I5 | Secondary and cross-Region `UNIQUE` indexes in the `d`/`g`/`u` key space | 152,433 |
+| `q4_f1_online_ddl` | I4 | Immutable table IDs, F1 four-state online index DDL, backfill cancellation, cleanup of dropped indexes and tables, online `UNIQUE` and partial `UNIQUE` index build (non-unique partial indexes reduce to `ddl` with `p=false` read as row absent) | 182,908 / 14,252 (`q4_drop_table_sweep`) / 97,383 (`q4_unique_index`) / 564,871 (`q4_unique_partial_index`) |
+| `q5_unique_secondary_kv` | I5 | Secondary, cross-Region `UNIQUE`, and partial `UNIQUE` indexes in the `d`/`g`/`u` key space | 152,433 / 654,096 (`q5_partial_unique_kv`) |
 | `q6_r2_snapshot_mpp` | I7-a | A consistent snapshot over R2 `.sst` + R2 WAL + the unflushed tail, across splits and GC | 92,450 / 565,552 (`q6_paged_sst`) |
 | `q7_composite_system` | I2–I4 | 2PC × read/write intents × split × DDL (F1 two-version window and non-online) × restarts × 1PC retries, all at once | 2,191,545 / 327,504 (`q7_offline_ddl`) |
 | `q8_mpp_exchange` | I7-b | Idempotent task retries, atomic result publication, GC of R2 exchange data | 27,254 |
 | `q9_txn_staged_ddl` | I2, I4 | DDL inside an explicit transaction: Drizzle's table rebuild (`CREATE → INSERT SELECT → DROP → RENAME`), commit and abort | 105,632 |
 
-## The 108 checks
+## The 121 checks
 
-`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 108 checks, and all must pass:
+`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 121 checks, and all must pass:
 
 | Kind | Count | Passes when |
 |---|---|---|
-| green | 13 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
-| red | 62 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 59 variants: three are checked against two invariants each |
-| witness | 21 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
-| test | 12 | `quint test` passes the deterministic scenarios written in a model |
+| green | 15 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
+| red | 67 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 64 variants: three are checked against two invariants each |
+| witness | 25 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
+| test | 14 | `quint test` passes the deterministic scenarios written in a model |
 
-So 96 of the checks are TLC runs and 12 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
+So 107 of the checks are TLC runs and 14 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
 `scripts/check.sh` (2026-12-16). `specs/README.md` records 6 min 49 s on 16 cores for an earlier run, measured while
 other work ran.
 
@@ -104,7 +104,7 @@ the switch on and off.
 | `q9_red_lost_concurrent_write` | `serializableMigration` | `lostConcurrentWrite` (Txn) | `q9-txn-staged-ddl-replays` › `Q9 の故障スイッチ` › `lostConcurrentWrite=…` |
 | `q9_red_concurrent_ddl_race` | `atomicSchemaAndData`, `schemaMonotonic` | `concurrentDdlRace` (Meta) | `q9-txn-staged-ddl-replays` › `Q9 の故障スイッチ` › `concurrentDdlRace=…` |
 
-## Red variants without a fault switch (14)
+## Red variants without a fault switch (19)
 
 For these, the code has no switch that puts the bug back. A test drives the model's ordering on the fixed code and
 checks the invariant. It shows that the implementation handles the ordering, but not that the check would catch the
@@ -119,6 +119,11 @@ bug. Adding the missing switches is open work.
 | `q4_red_drop_reuses_table_id` | `noCrossTableCorruption` | `phase2-gate-hardening` › `掃除が残っていても後続の DDL と DML は待たされず、同じ名前の新しい表に古い行が混ざらない` |
 | `q4_red_unique_backfill_in_the_past` | `uniqueEnforced` | `q4-unique-online-replays` › `条件 2: 「キーが空いている」と読んだ DML は、その後に backfill が書いたキーへ確定できない` and `条件 2: backfill は、u/ のキーを読んだだけの未決定の予約も待つ` |
 | `q4_red_unique_deletes_foreign_entry` | `uniqueEnforced` | `q4-unique-online-replays` › `条件 4: まだ索引に入っていない重複行を消しても、同じ値の別の行のエントリは残る` |
+| `q4_red_partial_backfill_includes_excluded` | `entriesSound` | `partial-index` › `Q4 部分一意索引: backfill が p=false 行を含めない・write_only の true->false 反転で旧エントリを消す` |
+| `q4_red_partial_write_only_skips_delete_on_flip` | `entriesSound` | same as above |
+| `q4_red_partial_same_value_skips_check` | `uniqueEnforced` | `partial-index` › `Q4 部分一意索引: reorg 中に false->true へ同値反転しても一意制約をすり抜けない (q4_red_partial_same_value_skips_check)` |
+| `q5_red_partial_forgot_delete_on_false` | `indexConsistent` | `partial-index` › `Q5 部分一意索引: true->false で旧エントリが消え、p=false 行の挿入で過剰衝突しない` |
+| `q5_red_partial_checks_excluded_row` | `conflictMatchesScan` | same as above |
 | `q5_red_no_unique_read_check` | `uniqueEnforced` | `distributed-sql-concurrent` › `Acid 3` › `seed %i: 非 NULL email の重複 0・NULL は共存・UPSERT 計数が一致・u/ 索引と行が 1 対 1` |
 | `q5_red_null_collides` | `lookupMatchesScan` | same `Acid 3` case (six NULL values coexist, and every row has its `u` key) |
 | `q5_red_forgot_old_index_delete` | `lookupMatchesScan` | `online-ddl-chaos` (`UPDATE` and primary-key moves on indexed tables; index lookups are compared with full scans, and index entries with rows, at one snapshot) |
@@ -148,7 +153,7 @@ checked by the replays above and not by `elle-kv`.
 ## Running them
 
 ```sh
-cd specs && ./check.sh                                    # all 108 model checks (Quint 0.33.1, JDK 21)
+cd specs && ./check.sh                                    # all 121 model checks (Quint 0.33.1, JDK 21)
 cd packages/cf-d-infinity
 npx vitest run test/q1-q2-replays.test.ts                 # one replay file
 npx vitest run test/q3-q7-split-replays.test.ts -t "Q3"   # one model's switches

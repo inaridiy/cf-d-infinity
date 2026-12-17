@@ -131,11 +131,13 @@ export interface StatementDescription {
   readonly isReadonly: boolean;
 }
 
-/** SqlEngine 1 つを接続として貸す。 */
+/** SqlEngine 1 つを接続として貸す。接続内の操作は単一の FIFO キューで直列化する (I2)。 */
 export class EngineSession implements SqlSessionLike {
   private readonly engine: SqlEngine;
   private readonly session: SessionTxnClient;
+  private queue: Promise<void> = Promise.resolve();
   private closed = false;
+  private closePromise: Promise<void> | null = null;
 
   constructor(
     client: TxnClient,
@@ -153,36 +155,62 @@ export class EngineSession implements SqlSessionLike {
     return this.session.bookmark;
   }
 
-  async execute(stmt: WireStatement) {
-    if (this.closed) throw new DinfError("the session is closed", "SQLITE_MISUSE");
-    const result = await run(this.engine, stmt, this.session, this.opts.runtime);
-    return { ...result, inTransaction: this.engine.inTransaction() };
+  /**
+   * 到着時点でのみ `closed` を検査して FIFO キューへ積む。
+   * `close()` 前に投入済みの操作は最後まで実行し、途中の失敗は呼び出し元だけに返して後続を止めない。
+   */
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.closed) return Promise.reject(new DinfError("the session is closed", "SQLITE_MISUSE"));
+    const pending = this.queue.then(fn, fn);
+    this.queue = pending.then(
+      () => undefined,
+      () => undefined,
+    );
+    return pending;
+  }
+
+  execute(stmt: WireStatement) {
+    return this.enqueue(async () => {
+      const result = await run(this.engine, stmt, this.session, this.opts.runtime);
+      return { ...result, inTransaction: this.engine.inTransaction() };
+    });
   }
 
   /** 文を実行せずに、引数の名前と結果の列を調べる (Hrana の describe)。 */
-  async describe(sql: string): Promise<StatementDescription> {
-    if (this.closed) throw new DinfError("the session is closed", "SQLITE_MISUSE");
-    const { names } = resolveStatement({ sql });
-    const asts = parseSql(sql);
-    if (asts.length !== 1) throw new DinfError("describe takes exactly one statement", "SQLITE_MISUSE");
-    const { stmt, paramCount } = bindAstStatementWithMeta(asts[0], await this.session.getCatalog());
-    const inner = stmt.kind === "explain" ? stmt.inner : stmt;
-    const columns =
-      stmt.kind === "explain" ? ["plan"] : inner.kind === "query" ? optimizeAndPlan(inner.plan, {}).schema.map((c) => c.name) : [];
-    const params = Array.from({ length: Math.max(paramCount, names.length) }, (_, i) => names[i] ?? null);
-    return { params, columns, isExplain: stmt.kind === "explain", isReadonly: stmt.kind === "query" || stmt.kind === "explain" };
+  describe(sql: string): Promise<StatementDescription> {
+    return this.enqueue(async () => {
+      const { names } = resolveStatement({ sql });
+      const asts = parseSql(sql);
+      if (asts.length !== 1) throw new DinfError("describe takes exactly one statement", "SQLITE_MISUSE");
+      const { stmt, paramCount } = bindAstStatementWithMeta(asts[0], await this.engine.currentCatalog());
+      const inner = stmt.kind === "explain" ? stmt.inner : stmt;
+      const columns =
+        stmt.kind === "explain" ? ["plan"] : inner.kind === "query" ? optimizeAndPlan(inner.plan, {}).schema.map((c) => c.name) : [];
+      const params = Array.from({ length: Math.max(paramCount, names.length) }, (_, i) => names[i] ?? null);
+      return { params, columns, isExplain: stmt.kind === "explain", isReadonly: stmt.kind === "query" || stmt.kind === "explain" };
+    });
   }
 
   /** 文面に引数がない複数の文を順に流す (Hrana の sequence)。 */
-  async sequence(sql: string) {
-    if (this.closed) throw new DinfError("the session is closed", "SQLITE_MISUSE");
-    await this.engine.execute(sql);
+  sequence(sql: string) {
+    return this.enqueue(async () => {
+      await this.engine.execute(sql);
+    });
   }
 
-  async close() {
-    if (this.closed) return;
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
     this.closed = true;
-    if (this.engine.inTransaction()) await this.engine.rollback().catch(() => {});
+    const finish = async () => {
+      if (this.engine.inTransaction()) await this.engine.rollback().catch(() => {});
+    };
+    const pending = this.queue.then(finish, finish);
+    this.queue = pending.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.closePromise = pending;
+    return pending;
   }
 }
 

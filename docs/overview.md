@@ -199,16 +199,22 @@ refused every time, including in development on one Region.
 |---|---|
 | Statements | `CREATE`/`DROP VIEW`, `CREATE`/`DROP TRIGGER`, `CREATE VIRTUAL TABLE`, `ATTACH`/`DETACH`, `VACUUM`, `ANALYZE`, `REINDEX`; the `temp` schema and attached schemas |
 | Table definitions | `CHECK`, `FOREIGN KEY`/`REFERENCES`, `GENERATED ALWAYS` columns, `STRICT` and table options other than `WITHOUT ROWID`, `CREATE TABLE … AS SELECT`, `DEFAULT CURRENT_TIME`/`CURRENT_DATE`/`CURRENT_TIMESTAMP`, `ON CONFLICT` clauses on column and table constraints |
-| Indexes | partial indexes (`CREATE INDEX … WHERE`), expression indexes |
+| Indexes | expression indexes; partial-index `WHERE` predicates outside the allowlist (functions, `LIKE`, `CAST`, `CASE`, `->`/`->>`, arithmetic/`||`/bitwise, `~`, and implicit `rowid`/`_rowid_`/`oid` — unlike SQLite, which allows `rowid` and functions) |
 | `ALTER TABLE` | `RENAME COLUMN`, `DROP COLUMN` (`ADD COLUMN` and `RENAME TO` work) |
 | Queries | `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `REGEXP` and `MATCH`, table-valued functions such as `json_each`, `GROUPS` frames, frame `EXCLUDE`, `DISTINCT` in window functions, `ORDER BY` inside an aggregate, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
-| DML | `UPDATE … FROM`, `SET (a, b) = (…)`, expression and partial-index (`WHERE`) conflict targets, `RAISE()` |
+| DML | `UPDATE … FROM`, `SET (a, b) = (…)`, expression conflict targets, subqueries in `ON CONFLICT (…) WHERE` targets (SQLite ignores them on non-partial constraints), `RAISE()` |
 | `PRAGMA` | everything except `table_info`, `index_list`, `index_info`, `foreign_keys` and `defer_foreign_keys` (the last two read as 0, and setting them is accepted and has no effect, since foreign keys are refused at `CREATE TABLE`) |
 | Distributed queries | anything but a single `SELECT` |
 | D1 API | `dump()` (deprecated in D1 too) |
 
 D∞ has no `sqlite_master`. List the tables with `DinfDatabase.tables()` (the CLI's `tables` command); describe a table
 with `PRAGMA table_info`, `index_list` and `index_info`.
+
+Partial indexes (`CREATE [UNIQUE] INDEX … WHERE`) enforce uniqueness and match `ON CONFLICT (…) WHERE` targets, but are
+not yet selected as query scan paths. Consistent with SQLite, `ON CONFLICT` target `WHERE` is matched by structural
+equality (not implication) against partial unique indexes and ignored against non-partial `PRIMARY KEY` / `UNIQUE`
+constraints; the one slight relaxation is that D∞ binds `TRUE` and `1` (and `FALSE` and `0`) to the same integer
+literal, so `ON CONFLICT` treats them as equal where SQLite distinguishes them.
 
 ## Resource limits
 
@@ -284,10 +290,10 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
-- **Formal models.** Nine Quint models (`specs/`, Q1–Q9) are checked on every run with 108 checks: 96 TLC runs and 12
-  `quint test` runs. The TLC runs are exhaustive green runs, 62 red runs against 59 seeded bugs, and reachability
-  witnesses. For 45 of the 59 bugs, a fault switch puts the same bug into the code, and a deterministic simulator test
-  replays the model's counterexample with the switch off and on. For the other 14, a test drives the same ordering on
+- **Formal models.** Nine Quint models (`specs/`, Q1–Q9) are checked on every run with 121 checks: 107 TLC runs and 14
+  `quint test` runs. The TLC runs are exhaustive green runs, 67 red runs against 64 seeded bugs, and reachability
+  witnesses. For 45 of the 64 bugs, a fault switch puts the same bug into the code, and a deterministic simulator test
+  replays the model's counterexample with the switch off and on. For the other 19, a test drives the same ordering on
   the fixed code only. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives
   every RPC delay, duplicate, drop and restart from a seed, so a failing seed reproduces exactly.

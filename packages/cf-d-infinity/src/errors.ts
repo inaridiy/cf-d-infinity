@@ -37,6 +37,14 @@ export class ConstraintError extends SqlError {
   }
 }
 
+/** 部分索引の WHERE 述語評価で起きた決定的な誤り。オンライン DDL の取消経路だけに使う (ConflictError 等と区別する)。 */
+export class PredicateEvalError extends SqlError {
+  constructor(detail: string) {
+    super(detail, "SQLITE_ERROR");
+    this.name = "PredicateEvalError";
+  }
+}
+
 /** 要求の readTs が GC 済み (lowWater 未満) のためスナップショット読取不可。 */
 export class SnapshotTooOldError extends SqlError {
   constructor(detail: string) {

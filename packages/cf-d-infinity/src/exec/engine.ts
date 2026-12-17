@@ -77,6 +77,11 @@ export class SqlEngine {
     return this.activeTxn !== null;
   }
 
+  /** 開いた取引があればその未確定カタログ (staged DDL を含む)、なければ公開中のカタログを返す。 */
+  currentCatalog(): Promise<CatalogSnapshot> {
+    return this.activeTxn ? Promise.resolve(this.activeTxn.catalog) : this.client.getCatalog();
+  }
+
   private recordCommitTs(ts: HlcBytes): void {
     if (!this.lastCommitTs || compareHlc(ts, this.lastCommitTs) > 0) {
       this.lastCommitTs = ts;

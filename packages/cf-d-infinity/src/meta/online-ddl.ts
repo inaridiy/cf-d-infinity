@@ -34,7 +34,7 @@ import {
   type KvEntry,
   type RegionDescriptor,
 } from "../contracts/phase1";
-import { ConflictError, ConstraintError, ResourceLimitError, StaleSchemaError } from "../errors";
+import { ConflictError, ConstraintError, PredicateEvalError, ResourceLimitError, SqlError, StaleSchemaError } from "../errors";
 import { hlcZero, nextHlcAfter, type HlcBytes } from "../hlc";
 import { DEFAULT_SCAN_BYTES, type RegionRpc } from "../region/region-kernel";
 import { sleep, type Runtime } from "../runtime";
@@ -90,7 +90,14 @@ export class OnlineDdlCoordinator {
     const { meta, runtime } = this.services;
     const jobId = runtime.uuid();
     for (;;) {
-      const started = await meta.startOnlineDdl(jobId, op);
+      let started: Awaited<ReturnType<MetaRpc["startOnlineDdl"]>>;
+      try {
+        started = await meta.startOnlineDdl(jobId, op);
+      } catch (e) {
+        // `create_index` の `tableId` 不一致など: 自動確定の再試行 (engine.ts) が新しい写しで再束縛できるよう先に取り直す。
+        if (e instanceof StaleSchemaError) await this.cache.catalog.reload();
+        throw e;
+      }
       if (started.status === "unchanged") break;
       if (started.status === "blocked_by_ddl") {
         await this.finishOffline(started.blockingTxId);
@@ -103,7 +110,11 @@ export class OnlineDdlCoordinator {
       if (failure) {
         // この Worker の次の文が、外し終えた索引の途中の版を使い続けないよう、先に取り直す。
         await this.cache.catalog.reload();
-        throw failure.code === "constraint" ? new ConstraintError(failure.message) : new ResourceLimitError(failure.message);
+        throw failure.code === "constraint"
+          ? new ConstraintError(failure.message)
+          : failure.code === "eval"
+            ? new SqlError(failure.message)
+            : new ResourceLimitError(failure.message);
       }
       break;
     }
@@ -170,9 +181,11 @@ export class OnlineDdlCoordinator {
     try {
       return await (job.index.kind === "unique" ? this.backfillUnique(job, maxPages) : this.backfill(job, maxPages));
     } catch (e) {
-      // 大きすぎるエントリと値の重複は、何度やり直しても書けない。索引を作るのをやめ、途中まで書いたエントリを消す。
+      // 大きすぎるエントリ・値の重複・部分索引述語の評価誤りは何度やり直しても書けない。索引作成をやめ、途中まで書いたエントリを消す。
+      // ConflictError / SnapshotTooOldError を巻き込まないよう、評価誤りは専用の PredicateEvalError だけを捕捉する。
       const failure: DdlFailure | undefined =
         e instanceof ConstraintError ? { code: "constraint", message: e.message }
+        : e instanceof PredicateEvalError ? { code: "eval", message: e.message }
         : e instanceof ResourceLimitError ? { code: "resource", message: e.message.replace(/^resource limit exceeded: /, "") }
         : undefined;
       if (!failure) throw e;
@@ -232,7 +245,12 @@ export class OnlineDdlCoordinator {
     }
     const ts = snapshotTs;
     return this.scanRows(job, ts, maxPages, async (routes, page) => {
-      const entries = page.map(({ value }) => indexEntry(table, index, value));
+      const entries: KvEntry[] = [];
+      for (const { value } of page) {
+        const ent = indexEntry(table, index, value);
+        if (ent) entries.push(ent);
+      }
+      if (entries.length === 0) return;
       await this.toOwners(routes, entries, (r, entries) =>
         this.unblocked(() => rpc(r.regionId, "applyBackfillBatch", { ...epochs(r, epoch), backfillId, snapshotTs: ts, entries })),
       );
@@ -259,7 +277,12 @@ export class OnlineDdlCoordinator {
         // 行の Region の時計が遅れていても、読み直す時刻が、変わったキーの版より後になるようにする。
         const clocks: HlcBytes[] = [pageTs];
         for (const { rows, readTs } of groups) {
-          const entries = rows.map((row) => ({ ...indexEntry(table, index, row.value), row }));
+          const entries: (KvEntry & { readonly row: KvEntry })[] = [];
+          for (const row of rows) {
+            const ent = indexEntry(table, index, row.value);
+            if (ent) entries.push({ ...ent, row });
+          }
+          if (entries.length === 0) continue;
           await this.toOwners(routes, entries, async (r, batch) => {
             const req = { ...epochs(r, epoch), readTs, keyColumns, entries: batch.map(({ key, value }) => ({ key, value })) };
             const { value } = await this.unblocked(() => rpc(r.regionId, "applyUniqueBackfillBatch", req));

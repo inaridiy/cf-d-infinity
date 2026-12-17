@@ -561,7 +561,8 @@ export function selectAccessPathForScan(
   // 2. 二次索引 (`u/` / `g/` / `local d/`) アクセス候補
   for (const index of table.indexes) {
     // F1 (Q4): public 以外の索引は投入途中・撤去途中なので、計画から見えない。
-    if (!indexVisibleToQueries(index) || index.keyColumns.length === 0) continue;
+    // 部分索引も当面はアクセスパスに選ばず (UNIQUE 強制と ON CONFLICT 照合には機能する)、健全性を優先する。
+    if (!indexVisibleToQueries(index) || index.keyColumns.length === 0 || index.whereExpr !== undefined) continue;
     const idxConstraints = extractColumnConstraints(
       scan.predicates,
       scan.columns,

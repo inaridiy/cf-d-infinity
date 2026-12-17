@@ -30,10 +30,10 @@ export function indexSpan({ kind, tableId, indexId }: IndexSchema): KeySpan {
   return prefixSpan((kind === "global" ? encodeGlobalIndexPrefix : encodeUniqueIndexPrefix)(tableId, indexId));
 }
 
-/** 行の値から作る索引エントリ (`src/codec/index-entry.ts` の単一規約へ委譲)。 */
-export function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8Array): KvEntry {
-  const { key, value: payload } = encodeIndexKeyAndPayload(table, index, decodeFullTableRow(table, value));
-  return { key, value: payload };
+/** 行の値から作る索引エントリ (`src/codec/index-entry.ts` の単一規約へ委譲)。部分索引の非該当行は `null`。 */
+export function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8Array): KvEntry | null {
+  const ent = encodeIndexKeyAndPayload(table, index, decodeFullTableRow(table, value));
+  return ent ? { key: ent.key, value: ent.value } : null;
 }
 
 /** 一意索引 index の値が 2 行で重なったときの誤り。文面は SQLite と DML の検査 (exec/dml.ts) に揃える。 */
@@ -64,6 +64,7 @@ export async function stagedIndexWrites(tx: TxnHandle, next: CatalogSnapshot): P
       if (header(key)?.indexId !== 0) continue;
       for (const index of added) {
         const entry = indexEntry(table, index, value);
+        if (!entry) continue;
         // 一意でない索引のキーと、NULL を含む一意キーには、主キーが付いているので重ならない。
         const token = bytesToHex(entry.key);
         if (unique.has(token)) throw uniqueViolation(table, index);

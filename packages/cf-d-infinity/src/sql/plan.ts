@@ -444,9 +444,14 @@ export interface BoundAssignment {
   readonly expr: BoundExpr;
 }
 
+/** 束縛時に解決済みの `ON CONFLICT` 対象制約 (実行層は ID のみ比較し `WHERE` 式を持たない、規則 1)。 */
+export type BoundUpsertTarget =
+  | { readonly kind: "pk" }
+  | { readonly kind: "index"; readonly indexId: number };
+
 export interface BoundUpsertClause {
-  /** ON CONFLICT (cols...) の対象スロット位置 (省略時は任意の一意/PK 衝突に一致)。 */
-  readonly targetSlotIndexes?: readonly number[];
+  /** 解決済みの対象制約 (省略時は任意の一意/PK 衝突に一致する catch-all)。 */
+  readonly targetConstraint?: BoundUpsertTarget;
   readonly action: "NOTHING" | "UPDATE";
   /** DO UPDATE 時の代入式。列インデックス 0..S-1 が既存行、S..2S-1 が excluded 行。 */
   readonly assignments?: readonly BoundAssignment[];

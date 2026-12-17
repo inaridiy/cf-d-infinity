@@ -233,7 +233,7 @@ describe("SQL E2E differential tests vs strict SqliteOracle", () => {
       "INSERT OR ROLLBACK INTO t VALUES (1, 2)",
       "ALTER TABLE t DROP COLUMN a",
       "ALTER TABLE t RENAME COLUMN a TO b",
-      "CREATE INDEX idx_partial ON t(a) WHERE a > 0",
+      "CREATE INDEX idx_partial_fn ON t(a) WHERE abs(a) > 0",
       "CREATE INDEX idx_expr ON t(a + 1)",
       // 窓関数は対応した (test/window-functions.test.ts)。形で拒否するのは GROUPS 枠・EXCLUDE・窓集約の DISTINCT。
       "SELECT id, sum(id) OVER (ORDER BY id GROUPS 1 PRECEDING) FROM t",
