@@ -19,6 +19,7 @@ import {
   encodeDataRowKey,
   encodeDataSlotPrefix,
   encodeDataTableSpan,
+  encodeFtsTableSpan,
   encodeGlobalIndexKey,
   encodeGlobalIndexPrefix,
   encodeLocalIndexKey,
@@ -56,7 +57,7 @@ import { header, stagedIndexWrites, wholeSpace } from "../../src/meta/ddl-kv";
 import { mutate, snapshot, type CatalogState } from "../../src/meta/meta-kernel";
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
 import { applyAffinity, asciiFold, type SqlValue } from "../../src/value";
-import { decodeFullTableRow } from "../../src/codec/index-entry";
+import { decodeFullTableRow, indexMatchesRow } from "../../src/codec/index-entry";
 import { matchesDataHeader, runV2Coprocessor } from "../../src/exec/coprocessor";
 import type { V2CoprocessorPlan } from "../../src/sql/plan";
 import { SeededRng } from "./virtual-runtime";
@@ -205,7 +206,8 @@ export function indexEntryForRow(
   table: TableSchema,
   index: IndexSchema,
   slots: readonly SqlValue[],
-): { readonly key: Uint8Array; readonly value: Uint8Array } {
+): { readonly key: Uint8Array; readonly value: Uint8Array } | null {
+  if (!indexMatchesRow(table, index, slots)) return null;
   const idxVals = index.keyColumns.map((kc) => slots[kc.slotIndex] ?? null);
   const idxDirs = index.keyColumns.map((kc) => kc.dir);
   const idxColls = index.keyColumns.map((kc) => kc.collation);
@@ -642,6 +644,7 @@ export class InMemTxnClient implements TxnClient {
           physicalSlots,
           indexes,
           ...(ddlOp.pkConstraintOrder !== undefined ? { pkConstraintOrder: ddlOp.pkConstraintOrder } : {}),
+          ...(ddlOp.fts !== undefined ? { fts: ddlOp.fts } : {}),
         };
         this.tablesById.set(tableId, tableSchema);
         this.tablesByFoldedName.set(folded, tableSchema);
@@ -666,6 +669,15 @@ export class InMemTxnClient implements TxnClient {
           if (decodeDataKeyHeader(ent.key)?.tableId === table.tableId) toDelete.push(ent.key);
         }
         cur.close();
+        if (table.fts) {
+          const fc = this.store.openCursor(encodeFtsTableSpan(table.tableId), ts);
+          for (;;) {
+            const ent = fc.next();
+            if (!ent) break;
+            toDelete.push(ent.key);
+          }
+          fc.close();
+        }
         for (const idx of table.indexes) {
           if ((idx.origin ?? "user") === "user") this.indexOwners.delete(asciiFold(idx.name));
           if (idx.kind === "global" || idx.kind === "unique") {
@@ -697,6 +709,9 @@ export class InMemTxnClient implements TxnClient {
         const newFolded = asciiFold(ddlOp.newName);
         const table = this.tablesByFoldedName.get(oldFolded);
         if (!table) throw new SqlError(`no such table: ${ddlOp.oldName}`);
+        if (table.fts && table.columns.some((c) => asciiFold(c.name) === newFolded)) {
+          throw new SqlError(`vtable constructor failed: ${ddlOp.newName}`);
+        }
         if (oldFolded !== newFolded && (this.tablesByFoldedName.has(newFolded) || this.indexOwners.has(newFolded))) {
           throw new SqlError(`there is already another table or index with this name: ${ddlOp.newName}`);
         }
@@ -723,6 +738,7 @@ export class InMemTxnClient implements TxnClient {
         const folded = asciiFold(ddlOp.tableName);
         const table = this.tablesByFoldedName.get(folded);
         if (!table) throw new SqlError(`no such table: ${ddlOp.tableName}`);
+        if (table.fts) throw new SqlError("virtual tables may not be altered");
         if (table.columns.some((c) => asciiFold(c.name) === asciiFold(ddlOp.column.name))) {
           throw new SqlError(`duplicate column name: ${ddlOp.column.name}`);
         }
@@ -768,6 +784,10 @@ export class InMemTxnClient implements TxnClient {
         }
         const table = this.tablesByFoldedName.get(asciiFold(ddlOp.tableName));
         if (!table) throw new SqlError(`no such table: ${ddlOp.tableName}`);
+        if (table.fts) throw new SqlError("virtual tables may not be indexed");
+        if ((ddlOp.tableId !== undefined || ddlOp.whereExpr !== undefined) && table.tableId !== ddlOp.tableId) {
+          throw new StaleSchemaError(Math.max(0, this.schemaEpoch - 1), this.schemaEpoch);
+        }
         const colByFolded = new Map(table.columns.map((c) => [asciiFold(c.name), c]));
         const keyColumns: IndexColumnSpec[] = ddlOp.columns.map((ref) => {
           const c = colByFolded.get(asciiFold(ref.columnName));
@@ -788,6 +808,7 @@ export class InMemTxnClient implements TxnClient {
           origin: "user",
           state: "public",
           keyColumns,
+          ...(ddlOp.whereExpr !== undefined ? { whereExpr: ddlOp.whereExpr } : {}),
         };
 
         // 既存行をバックフィル (UNIQUE 索引なら一意性違反も同時に検証)
@@ -801,6 +822,7 @@ export class InMemTxnClient implements TxnClient {
             if (!ent) break;
             if (!matchesDataHeader(ent.key, table.tableId, 0)) continue;
             const slots = decodeFullTableRow(table, ent.value);
+            if (!indexMatchesRow(table, newIndex, slots)) continue;
             const idxVals = keyColumns.map((kc) => slots[kc.slotIndex] ?? null);
             const idxDirs = keyColumns.map((kc) => kc.dir);
             const idxColls = keyColumns.map((kc) => kc.collation);
@@ -1033,6 +1055,9 @@ export class InMemTxnClient implements TxnClient {
     }
     const table = this.tablesByFoldedName.get(asciiFold(op.tableName));
     if (!table) throw new SqlError(`no such table: ${op.tableName}`);
+    if ((op.tableId !== undefined || op.whereExpr !== undefined) && table.tableId !== op.tableId) {
+      throw new StaleSchemaError(Math.max(0, this.schemaEpoch - 1), this.schemaEpoch);
+    }
     if (op.kind_ === "unique") {
       // このハーネスの backfill は S の版を書くだけで、行どうしの重複を見分けない (Q4 の一意索引)。一意索引のオンライン作成は、
       // 分散実装の試験 (test/q4-unique-online-replays.test.ts) が扱う。
@@ -1053,6 +1078,7 @@ export class InMemTxnClient implements TxnClient {
       origin: "user",
       state: "absent",
       keyColumns,
+      ...(op.whereExpr !== undefined ? { whereExpr: op.whereExpr } : {}),
     };
     const updated: TableSchema = { ...table, indexes: [...table.indexes, newIndex] };
     this.tablesById.set(table.tableId, updated);
@@ -1117,13 +1143,16 @@ export class InMemTxnClient implements TxnClient {
       this.logicalTime++;
       clobberTs = this.hlc.issue();
     }
+    let written = 0;
     for (const slots of rows) {
       const ent = indexEntryForRow(table, index, slots);
+      if (!ent) continue;
       if (clobberTs) this.store.putCommitted(ent.key, ent.value, clobberTs);
       else this.store.putAtTs(ent.key, ent.value, fill.snapshotTs);
+      written++;
     }
     fill.done = true;
-    return rows.length;
+    return written;
   }
 
   /** 表の全行を時刻 `ts` で読む (全表走査)。 */
@@ -1150,7 +1179,7 @@ export class InMemTxnClient implements TxnClient {
     const expected = new Map<string, string>();
     for (const slots of this.scanTableRowsAt(table, ts)) {
       const ent = indexEntryForRow(table, index, slots);
-      expected.set(keyToHex(ent.key), keyToHex(ent.value));
+      if (ent) expected.set(keyToHex(ent.key), keyToHex(ent.value));
     }
     const span: KeySpan =
       index.kind === "local"
@@ -1219,7 +1248,7 @@ export class InMemTxnClient implements TxnClient {
   private isLive(key: Uint8Array): boolean {
     const h = header(key);
     const table = h && this.tablesById.get(h.tableId);
-    return !h || (!!table && (h.indexId === 0 || table.indexes.some((i) => i.indexId === h.indexId)));
+    return !h || (!!table && (h.space === "f" || h.indexId === 0 || table.indexes.some((i) => i.indexId === h.indexId)));
   }
 
   commitStagedWrites(

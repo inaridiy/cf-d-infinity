@@ -14,7 +14,9 @@ import {
   encodeDataKeyForRow,
   encodeDataKeyForUniquePayload,
   encodeIndexKeyAndPayload,
+  type IndexEntryEncoding,
 } from "../codec/index-entry";
+import { buildFtsDeleteOps, buildFtsInsertOps, buildFtsUpdateOps } from "../codec/fts";
 import { bytesEqual } from "../codec/key";
 import { encodeRow } from "../codec/row";
 import type {
@@ -23,7 +25,7 @@ import type {
   TxnHandle,
   WriteOp,
 } from "../contracts/phase1";
-import { ConstraintError, ResourceLimitError, SqlError } from "../errors";
+import { ConstraintError, PredicateEvalError, ResourceLimitError, SqlError } from "../errors";
 import {
   INT64_MAX,
   INT64_MIN,
@@ -52,6 +54,7 @@ import type {
   BoundReturningSpec,
   BoundUpdateStmt,
   BoundUpsertClause,
+  BoundUpsertTarget,
   ConflictAction,
   LogicalPlan,
   OrderByItem,
@@ -92,6 +95,20 @@ const isForeign = (foreign: ForeignKeys, key: Uint8Array) => foreign.size > 0 &&
  * 行ごとに返す。そのキーは消しても上書きしてもならない。消すと、残った行のエントリまで失われ、索引の公開後に重複を断れない。
  * 読取は他の読取と同じく確定時に検証される。エントリが無ければ自分のものと同じに扱い、墓標を残す (条件 5)。
  */
+/** 旧行の索引エントリを計算する。公開前の部分索引で述語評価に失敗する行は一度も書かれ得ないため非該当扱いにする。 */
+function encodeOldIndexEntry(
+  table: TableSchema,
+  index: IndexSchema,
+  oldSlots: readonly SqlValue[],
+): IndexEntryEncoding | null {
+  try {
+    return encodeIndexKeyAndPayload(table, index, oldSlots);
+  } catch (e) {
+    if (e instanceof PredicateEvalError && index.state !== "public") return null;
+    throw e;
+  }
+}
+
 async function foreignEntryKeys(
   txn: TxnHandle,
   table: TableSchema,
@@ -102,9 +119,9 @@ async function foreignEntryKeys(
   const wanted: { row: number; index: IndexSchema; key: Uint8Array }[] = [];
   rows.forEach((slots, row) => {
     for (const index of building) {
-      const ent = encodeIndexKeyAndPayload(table, index, slots);
+      const ent = encodeOldIndexEntry(table, index, slots);
       // NULL を含むキーには主キーが付いているので、必ず自分のもの。
-      if (!ent.hasNull) wanted.push({ row, index, key: ent.key });
+      if (ent && !ent.hasNull) wanted.push({ row, index, key: ent.key });
     }
   });
   const foreign = rows.map(() => new Set<string>());
@@ -129,8 +146,8 @@ function buildDeleteOpsForRow(table: TableSchema, oldSlots: readonly SqlValue[],
   const ops: WriteOp[] = [{ kind: "delete", key: encodeDataKeyForRow(table, oldSlots) }];
   for (const idx of table.indexes) {
     if (!indexMaintainsDeletes(idx)) continue;
-    const ent = encodeIndexKeyAndPayload(table, idx, oldSlots);
-    if (!isForeign(foreign, ent.key)) ops.push({ kind: "delete", key: ent.key });
+    const ent = encodeOldIndexEntry(table, idx, oldSlots);
+    if (ent && !isForeign(foreign, ent.key)) ops.push({ kind: "delete", key: ent.key });
   }
   return ops;
 }
@@ -147,7 +164,7 @@ function buildInsertOpsForRow(
   for (const idx of table.indexes) {
     if (!indexMaintainsPuts(idx)) continue;
     const ent = encodeIndexKeyAndPayload(table, idx, newSlots);
-    if (!isForeign(foreign, ent.key)) ops.push({ kind: "put", key: ent.key, value: ent.value });
+    if (ent && !isForeign(foreign, ent.key)) ops.push({ kind: "put", key: ent.key, value: ent.value });
   }
   return ops;
 }
@@ -167,13 +184,20 @@ async function buildUpdateOpsForRow(
   const puts = buildInsertOpsForRow(table, newSlots, foreign);
   const putKeys = new Set(puts.map((op) => bytesToHex(op.key)));
   const dels = buildDeleteOpsForRow(table, oldSlots, foreign).filter((op) => !putKeys.has(bytesToHex(op.key)));
-  return [...dels, ...puts];
+  const ftsOps = table.fts ? await buildFtsUpdateOps(txn, table, oldSlots, newSlots) : [];
+  return [...dels, ...puts, ...ftsOps];
 }
 
 /** `OR REPLACE` で衝突した既存行を消す。 */
 async function stageRowDeletes(txn: TxnHandle, table: TableSchema, rows: readonly SqlValue[][]): Promise<void> {
   const foreign = await foreignEntryKeys(txn, table, rows);
-  rows.forEach((row, i) => txn.stageWrites(buildDeleteOpsForRow(table, row, foreign[i]!)));
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    txn.stageWrites(buildDeleteOpsForRow(table, row, foreign[i]!));
+    if (table.fts) {
+      txn.stageWrites(await buildFtsDeleteOps(txn, table, row));
+    }
+  }
 }
 
 /** INTEGER PRIMARY KEY 列への厳密整数変換 (SQLite は非整数文字列・小数を datatype mismatch で拒否)。 */
@@ -234,16 +258,15 @@ interface ConflictHit {
 }
 
 function constraintLabel(table: TableSchema, slots: readonly number[]): string {
+  if (table.fts) return "constraint failed";
   const names = slots.map(
     (slot) => `${table.name}.${table.columns.find((c) => c.slotIndex === slot)?.name ?? "rowid"}`,
   );
   return `UNIQUE constraint failed: ${names.join(", ")}`;
 }
 
-function sameSlotSet(a: readonly number[], b: readonly number[]): boolean {
-  if (a.length !== b.length) return false;
-  const set = new Set(a);
-  return b.every((s) => set.has(s));
+function matchesConflictTarget(c: UniqueConstraint, target: BoundUpsertTarget): boolean {
+  return target.kind === "pk" ? !c.index : c.index?.indexId === target.indexId;
 }
 
 /**
@@ -276,8 +299,8 @@ function constraintCheckOrder(
 
   const targeted: UniqueConstraint[] = [];
   for (const u of upserts) {
-    if (!u.targetSlotIndexes) continue;
-    const c = [pk, ...indexes].find((x) => sameSlotSet(x.slots, u.targetSlotIndexes!));
+    if (!u.targetConstraint) continue;
+    const c = [pk, ...indexes].find((x) => matchesConflictTarget(x, u.targetConstraint!));
     if (c && !targeted.includes(c)) targeted.push(c);
   }
   if (table.rowidMode === "without_rowid") {
@@ -286,7 +309,7 @@ function constraintCheckOrder(
   const rest = indexes.filter((c) => !targeted.includes(c));
   const targetedIndexes = targeted.filter((c) => c !== pk);
   const first = upserts[0];
-  const rowidDeferred = first?.targetSlotIndexes !== undefined && !sameSlotSet(first.targetSlotIndexes, pkSlots);
+  const rowidDeferred = first?.targetConstraint !== undefined && first.targetConstraint.kind !== "pk";
   return rowidDeferred ? [...targetedIndexes, pk, ...rest] : [pk, ...targetedIndexes, ...rest];
 }
 
@@ -321,9 +344,11 @@ async function detectConflicts(
       targetDataKey = encodeDataKeyForRow(table, newSlots);
     } else {
       const ent = encodeIndexKeyAndPayload(table, c.index, newSlots);
-      if (ent.hasNull) continue;
-      if (oldSlots && mayHoldForeignEntry(c.index) && bytesEqual(ent.key, encodeIndexKeyAndPayload(table, c.index, oldSlots).key))
-        continue;
+      if (!ent || ent.hasNull) continue;
+      if (oldSlots && mayHoldForeignEntry(c.index)) {
+        const oldEnt = encodeOldIndexEntry(table, c.index, oldSlots);
+        if (oldEnt && bytesEqual(ent.key, oldEnt.key)) continue;
+      }
       const existingIdxRaw = await txn.getPoint(ent.key);
       if (existingIdxRaw === null) continue;
       // 一意エントリの値 `[...uniqueValues, ...pkValues]` から対象データ行のキーを得る。
@@ -361,7 +386,7 @@ function upsertForConstraint(
   upserts: readonly BoundUpsertClause[],
   c: UniqueConstraint,
 ): BoundUpsertClause | undefined {
-  return upserts.find((u) => !u.targetSlotIndexes || sameSlotSet(u.targetSlotIndexes, c.slots));
+  return upserts.find((u) => !u.targetConstraint || matchesConflictTarget(c, u.targetConstraint));
 }
 
 async function evalReturningRow(
@@ -578,6 +603,9 @@ export async function executeInsert(
       }
 
       txn.stageWrites(buildInsertOpsForRow(table, slots));
+      if (table.fts) {
+        txn.stageWrites(await buildFtsInsertOps(txn, table, slots));
+      }
       changes++;
       if (table.rowidMode !== "without_rowid") {
         const rowid = slots[table.pkColumns[0]!.slotIndex];
@@ -754,6 +782,9 @@ export async function executeDelete(
   try {
     for (const [i, targetSlots] of matchedRows.entries()) {
       txn.stageWrites(buildDeleteOpsForRow(table, targetSlots, foreign[i]!));
+      if (table.fts) {
+        txn.stageWrites(await buildFtsDeleteOps(txn, table, targetSlots));
+      }
       changes++;
       if (stmt.returning) {
         returned.push(await evalReturningRow(stmt.returning, targetSlots, ctx));

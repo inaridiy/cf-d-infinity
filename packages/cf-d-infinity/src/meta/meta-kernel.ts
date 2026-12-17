@@ -131,7 +131,17 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
           keyColumns: resolve(columns, index.columns),
         });
       }
-      tables.push({ tableId, name: op.name, rowidMode: op.rowidMode, pkColumns, columns, physicalSlots, indexes, ...(op.pkConstraintOrder !== undefined ? { pkConstraintOrder: op.pkConstraintOrder } : {}) });
+      tables.push({
+        tableId,
+        name: op.name,
+        rowidMode: op.rowidMode,
+        pkColumns,
+        columns,
+        physicalSlots,
+        indexes,
+        ...(op.pkConstraintOrder !== undefined ? { pkConstraintOrder: op.pkConstraintOrder } : {}),
+        ...(op.fts !== undefined ? { fts: op.fts } : {}),
+      });
       break;
     }
     case "drop_table": {
@@ -141,6 +151,9 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
     }
     case "rename_table": {
       const t = table(op.oldName);
+      if (t.fts && t.columns.some((c) => same(c.name, op.newName))) {
+        throw new SqlError("vtable constructor failed: " + op.newName);
+      }
       if (!same(t.name, op.newName) && occupied(op.newName))
         throw new SqlError("table or index already exists: " + op.newName);
       const oldPrefix = `sqlite_autoindex_${t.name}_`;
@@ -154,6 +167,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
     }
     case "add_column": {
       const t = table(op.tableName);
+      if (t.fts) throw new SqlError("virtual tables may not be altered");
       if (t.columns.some((c) => same(c.name, op.column.name)))
         throw new SqlError("duplicate column name: " + op.column.name);
       const columnId = t.physicalSlots.reduce((max, slot) => Math.max(max, slot.columnId), 0) + 1;
@@ -170,6 +184,10 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
         throw new SqlError("index already exists: " + op.name);
       }
       const t = table(op.tableName);
+      if (t.fts) throw new SqlError("virtual tables may not be indexed");
+      if ((op.tableId !== undefined || op.whereExpr !== undefined) && t.tableId !== op.tableId) {
+        throw new StaleSchemaError(Math.max(0, state.schemaEpoch - 1), state.schemaEpoch);
+      }
       replace(t, {
         indexes: [
           ...t.indexes,
@@ -181,6 +199,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
             origin: "user",
             state: "public",
             keyColumns: resolve(t.columns, op.columns),
+            ...(op.whereExpr !== undefined ? { whereExpr: op.whereExpr } : {}),
           },
         ],
       });
@@ -227,9 +246,9 @@ export interface OnlineDdlJob {
   /** 索引を作れないと分かって取りやめた理由。 */
   readonly failure?: DdlFailure;
 }
-/** 何度やり直しても索引を作れない理由。大きすぎるエントリか、一意索引の値の重複。 */
+/** 何度やり直しても索引を作れない理由。大きすぎるエントリ、一意索引の値の重複、または部分索引述語の評価誤り。 */
 export interface DdlFailure {
-  readonly code: "resource" | "constraint";
+  readonly code: "resource" | "constraint" | "eval";
   readonly message: string;
 }
 const NEXT_STATE: Record<OnlineDdlJob["direction"], Partial<Record<SchemaState, SchemaState>>> = {

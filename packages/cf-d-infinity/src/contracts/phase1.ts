@@ -1,18 +1,20 @@
 // D∞ v2 Phase 1 共有境界契約 (Lane 1-A Storage/Txn/Meta ⇔ Lane 1-B SQL/Optimizer/Executor)。
 //
 // 設計原則:
-// - Lane 1-A (RegionDO / TxDO / MetaDO) は SQL AST・式・プランの具象型を一切知らない。
+// - Lane 1-A (RegionDO / TxDO / MetaDO) は SQL AST・式・プランの具象型を解釈・評価しない
+//   (例外として部分索引の `whereExpr` は `BoundExpr` 型のまま不透明データとして MetaDO に保存・往復させる)。
 // - Lane 1-B (Binder / Optimizer / Expr / Batch Executor) は DO RPC・2PC・WAL の内部を一切知らない。
 // - 両レーンはこのファイルの型だけで疎結合に繋ぐ。
 
 import type { Batch, ColumnType } from "../batch";
 import type { SortDirection } from "../codec/key";
 import type { HlcBytes } from "../hlc";
+import type { BoundExpr } from "../sql/expr-ir";
 import type { Affinity, Collation, SqlValue } from "../value";
 
 // ---- 1. キー区間と KV 書込プリミティブ ----
 
-/** 全ユーザキー空間 ('d' | 'g' | 'u') を覆う固定下限・排他上限 [0x00, 0xff)。 */
+/** 全ユーザキー空間 ('d' | 'f' | 'g' | 'u') を覆う固定下限・排他上限 [0x00, 0xff)。 */
 export const KEYSPACE_START = new Uint8Array([0x00]);
 export const KEYSPACE_END = new Uint8Array([0xff]);
 /** R2 キーの区切り (`/`) と衝突しない Region ID の書式。 */
@@ -74,6 +76,18 @@ export interface IndexSchema {
   readonly origin?: IndexOrigin;
   readonly state: SchemaState;     // Phase 1 は "public"、Phase 2 F1 Online DDL で遷移
   readonly keyColumns: readonly IndexColumnSpec[];
+  /** 部分索引 (`CREATE [UNIQUE] INDEX ... WHERE`) の束縛済み述語 (対象表の物理 `slotIndex` を参照)。 */
+  readonly whereExpr?: BoundExpr;
+}
+
+export interface FtsTableSpec {
+  readonly tokenizer: "unicode61" | "trigram";
+  /** unicode61 用: 0 = 保持、1 = 除去 (既定 1)。 */
+  readonly removeDiacritics?: 0 | 1;
+  /** trigram 用: 0 = 大文字小文字を畳み込む (既定 0)、1 = 区別。 */
+  readonly caseSensitive?: 0 | 1;
+  /** `TableSchema.columns` の各列が索引対象か (UNINDEXED は false)。 */
+  readonly indexedColumns: readonly boolean[];
 }
 
 export interface TableSchema {
@@ -85,6 +99,8 @@ export interface TableSchema {
   readonly columns: readonly ColumnSchema[];
   readonly physicalSlots: readonly PhysicalSlotSchema[];
   readonly indexes: readonly IndexSchema[];
+  /** FTS5 仮想表 (`CREATE VIRTUAL TABLE ... USING fts5(...)`) のメタデータ。通常表では未指定。 */
+  readonly fts?: FtsTableSpec;
   /**
    * WITHOUT ROWID 表の主キーが一意性検査の作成順で何番目に入るか (`indexes` の先頭から数えて、主キーより先に
    * 作られた索引の数)。SQLite は WITHOUT ROWID の主キーも索引の 1 つとして作り、一意性を作成の逆順で検査する
@@ -137,6 +153,8 @@ export type CatalogDdlMutation =
       readonly uniqueIndexes: readonly NewInlineIndexSpec[];
       /** WITHOUT ROWID 表のときだけ: `uniqueIndexes` のうち主キーより先に作られる数 (`TableSchema.pkConstraintOrder`)。 */
       readonly pkConstraintOrder?: number;
+      /** FTS5 仮想表のときだけ設定される。 */
+      readonly fts?: FtsTableSpec;
     }
   | {
       readonly kind: "drop_table";
@@ -157,9 +175,12 @@ export type CatalogDdlMutation =
       readonly kind: "create_index";
       readonly name: string;
       readonly tableName: string;
+      /** 束縛時に対象表だった不変 `tableId`。適用時に同名で作り直された別表への `whereExpr` 誤束縛を防ぐ。 */
+      readonly tableId?: number;
       readonly ifNotExists: boolean;
       readonly kind_: IndexKind;
       readonly columns: readonly NewIndexColumnRef[];
+      readonly whereExpr?: BoundExpr;
     }
   | {
       readonly kind: "drop_index";

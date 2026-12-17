@@ -10,7 +10,6 @@ import {
   encodeDataKeyForRow,
   encodeDataKeyForUniquePayload,
   encodeIndexKeyAndPayload,
-  encodeIndexPutForEncodedRow,
 } from "../src/codec/index-entry";
 import {
   encodeDataRowKey,
@@ -132,12 +131,13 @@ describe.each(Object.entries(tables))("%s", (_name, table) => {
         const slots = decodeFullTableRow(table, encoded);
         const want = expected(table, index, slots);
         const got = encodeIndexKeyAndPayload(table, index, slots);
-        expect(got.key).toEqual(want.key);
-        expect(got.value).toEqual(want.value);
-        expect(encodeIndexPutForEncodedRow(table, index, encoded)).toEqual({ kind: "put", ...want });
+        expect(got).not.toBeNull();
+        expect(got!.key).toEqual(want.key);
+        expect(got!.value).toEqual(want.value);
         const ddl = indexEntry(table, index, encoded);
-        expect(ddl.key).toEqual(want.key);
-        expect(ddl.value).toEqual(want.value);
+        expect(ddl).not.toBeNull();
+        expect(ddl!.key).toEqual(want.key);
+        expect(ddl!.value).toEqual(want.value);
       }
     },
   );
@@ -156,9 +156,32 @@ describe.each(Object.entries(tables))("%s", (_name, table) => {
       expect(encodeDataKeyForRow(table, slots)).toEqual(dataKey);
       for (const index of table.indexes.filter((i) => i.kind === "unique")) {
         const ent = encodeIndexKeyAndPayload(table, index, slots);
-        expect(encodeDataKeyForUniquePayload(table, index, ent.value)).toEqual(dataKey);
-        expect(ent.hasNull).toBe(index.keyColumns.some((c) => slots[c.slotIndex] === null));
+        expect(ent).not.toBeNull();
+        expect(encodeDataKeyForUniquePayload(table, index, ent!.value)).toEqual(dataKey);
+        expect(ent!.hasNull).toBe(index.keyColumns.some((c) => slots[c.slotIndex] === null));
       }
     }
+  });
+
+  it("部分索引: 述語を満たさない行では encodeIndexKeyAndPayload / indexEntry が null を返す", () => {
+    const base = table.indexes[0]!;
+    const partial = {
+      ...base,
+      whereExpr: {
+        kind: "binary" as const,
+        op: "=" as const,
+        left: { kind: "col" as const, index: 1, affinity: "INTEGER" as const, collation: "BINARY" as const },
+        right: { kind: "literal" as const, value: sqlInt(1) },
+      },
+    };
+    const [r0, r1] = encodedRows;
+    const s0 = decodeFullTableRow(table, r0!);
+    const s1 = decodeFullTableRow(table, r1!);
+    const match0 = s0[1]?.tag === "int" && s0[1].value === 1n;
+    const match1 = s1[1]?.tag === "int" && s1[1].value === 1n;
+    expect(encodeIndexKeyAndPayload(table, partial, s0) !== null).toBe(match0);
+    expect(indexEntry(table, partial, r0!) !== null).toBe(match0);
+    expect(encodeIndexKeyAndPayload(table, partial, s1) !== null).toBe(match1);
+    expect(indexEntry(table, partial, r1!) !== null).toBe(match1);
   });
 });

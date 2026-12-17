@@ -158,6 +158,14 @@ check_q4() {
   red "$q4.qnt" q4_red_unique_deletes_foreign_entry uniqueEnforced
   witness "$q4.qnt" q4_unique_index noDuplicateRollback
   tests "$q4.qnt" q4_unique_index
+
+  green "$q4.qnt" q4_unique_partial_index safe
+  red "$q4.qnt" q4_red_partial_backfill_includes_excluded entriesSound
+  red "$q4.qnt" q4_red_partial_write_only_skips_delete_on_flip entriesSound
+  red "$q4.qnt" q4_red_partial_same_value_skips_check uniqueEnforced
+  witness "$q4.qnt" q4_unique_partial_index noPublicWithFlip
+  witness "$q4.qnt" q4_unique_partial_index noPartialDupCancel
+  tests "$q4.qnt" q4_unique_partial_index
 }
 
 q9=q9_txn_staged_ddl
@@ -176,12 +184,33 @@ check_q9() {
 }
 check_q4_q9() { check_q4; check_q9; }
 
+q10=q10_fts_bm25
+check_q10() {
+  green "$q10.qnt" q10_fts_drop_sweep droppedTableEmpty
+  red "$q10.qnt" q10_red_drop_omits_f_span droppedTableEmpty
+  red "$q10.qnt" q10_red_staged_drop_leaks_f droppedTableEmpty
+  witness "$q10.qnt" q10_fts_drop_sweep noDropSweepAcrossSplit
+  tests "$q10.qnt" q10_fts_drop_sweep
+
+  green "$q10.qnt" q10_fts_bm25 safe
+  red "$q10.qnt" q10_red_forgot_old_posting_delete postingsConsistent
+  red "$q10.qnt" q10_red_stats_no_read_intent statsConsistent
+  red "$q10.qnt" q10_red_stats_skips_empty_doc statsConsistent
+  red "$q10.qnt" q10_red_replace_double_counts_stats statsConsistent
+  red "$q10.qnt" q10_red_non_atomic_commit postingsConsistent
+  red "$q10.qnt" q10_red_query_skips_stats_read querySnapshotExact
+  witness "$q10.qnt" q10_fts_bm25 noParallelCrossStripe
+  witness "$q10.qnt" q10_fts_bm25 noUpdateAndReplace
+  tests "$q10.qnt" q10_fts_bm25
+}
+
 q1=q1_mvcc_storage_gc
 green "$q1.qnt" "$q1" safe
 # 初回の Apalache の取得が重ならないように、最初の 1 件が終わってから始める。
 lane check_q2
 lane check_q7_q8
 lane check_q4_q9
+lane check_q10
 red "$q1.qnt" q1_red_flush_by_c walComplete
 red "$q1.qnt" q1_red_gc_early snapshotExact
 red "$q1.qnt" q1_red_ignore_tombstone snapshotExact
@@ -214,6 +243,13 @@ red "$q5.qnt" q5_red_forgot_old_index_delete lookupMatchesScan
 red "$q5.qnt" q5_red_non_atomic_commit indexConsistent
 witness "$q5.qnt" "$q5" noMultiNullAndUpsert
 tests "$q5.qnt" "$q5"
+
+green "$q5.qnt" q5_partial_unique_kv safe
+red "$q5.qnt" q5_red_partial_forgot_delete_on_false indexConsistent
+red "$q5.qnt" q5_red_partial_checks_excluded_row conflictMatchesScan
+witness "$q5.qnt" q5_partial_unique_kv noFlipAndReuse
+witness "$q5.qnt" q5_partial_unique_kv noPartialUpsert
+tests "$q5.qnt" q5_partial_unique_kv
 
 q6=q6_r2_snapshot_mpp
 green "$q6.qnt" "$q6" safe

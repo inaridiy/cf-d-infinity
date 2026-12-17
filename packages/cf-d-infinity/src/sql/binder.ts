@@ -269,6 +269,7 @@ interface PragmaIndex {
   readonly name: string;
   readonly unique: boolean;
   readonly origin: "c" | "u" | "pk";
+  readonly partial: boolean;
   readonly keyColumns: readonly IndexColumnSpec[];
 }
 
@@ -283,11 +284,12 @@ function indexesInCreationOrder(table: TableSchema): PragmaIndex[] {
     name: i.name,
     unique: i.kind === "unique",
     origin: i.origin === "pk" ? "pk" : i.origin === "unique_constraint" ? "u" : "c",
+    partial: i.whereExpr !== undefined,
     keyColumns: i.keyColumns,
   });
   const out: (PragmaIndex | null)[] = table.indexes.map((i) => (i.state === "public" ? of(i) : null));
   if (table.rowidMode === "without_rowid") {
-    const pk: PragmaIndex = { name: withoutRowidPkName(table), unique: true, origin: "pk", keyColumns: table.pkColumns };
+    const pk: PragmaIndex = { name: withoutRowidPkName(table), unique: true, origin: "pk", partial: false, keyColumns: table.pkColumns };
     out.splice(Math.min(table.pkConstraintOrder ?? 0, out.length), 0, pk);
   }
   return out.filter((i): i is PragmaIndex => i !== null);
@@ -311,7 +313,7 @@ function tableInfoRows(table: TableSchema): PragmaCell[][] {
 function indexListRows(table: TableSchema): PragmaCell[][] {
   return indexesInCreationOrder(table)
     .reverse()
-    .map((i, seq) => [sqlInt(BigInt(seq)), sqlText(i.name), sqlInt(i.unique ? 1n : 0n), sqlText(i.origin), sqlInt(0n)]);
+    .map((i, seq) => [sqlInt(BigInt(seq)), sqlText(i.name), sqlInt(i.unique ? 1n : 0n), sqlText(i.origin), sqlInt(i.partial ? 1n : 0n)]);
 }
 
 function indexInfoRows(catalog: CatalogSnapshot, name: string): PragmaCell[][] {

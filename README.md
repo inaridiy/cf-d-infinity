@@ -31,9 +31,9 @@ One rule shapes the SQL surface: **where a row lives never changes what a statem
 the same on one Region or on many, or it is refused with an `unsupported:` error every time, decided by its text and
 the schema. The only exception is a documented resource limit.
 
-The protocols are specified in nine Quint models and checked exhaustively with TLC. For 45 of the 59 bugs seeded into
+The protocols are specified in ten Quint models and checked exhaustively with TLC. For 45 of the 72 bugs seeded into
 the models, a fault switch puts the same bug into the code, and a deterministic simulator test replays the model's
-counterexample against it. The other 14 orderings are exercised on the fixed code only. [docs/overview.md](docs/overview.md) explains the design;
+counterexample against it. The other 27 orderings are exercised on the fixed code only. [docs/overview.md](docs/overview.md) explains the design;
 [docs/model-coverage.md](docs/model-coverage.md) maps every model counterexample to its test.
 
 ## What works
@@ -41,6 +41,10 @@ counterexample against it. The other 14 orderings are exercised on the fixed cod
 - **Interactive, serializable transactions across Regions.** `BEGIN … COMMIT`, `ROLLBACK`, savepoints, read-your-writes.
   Conflicts return `SQLITE_BUSY` for the application to retry; there are no deadlocks.
 - **`UNIQUE` and secondary indexes that hold across Regions**, written in the same commit as the row.
+- **Full-text search (FTS5 subset + `bm25()` / `rank`)**, supporting `unicode61` (`remove_diacritics 0|1`) and
+  `trigram` (`case_sensitive 0|1`) with fixed SQLite 3.51.3 tables, `UNINDEXED` columns, boolean/phrase/prefix
+  (`*`)/initial (`^`)/concatenation (`+`)/column-filter (`col:`, `{...}:`, `-col:`)/`NEAR(..., N)` queries, written
+  atomically in the same 2PC commit as the row across `f/` keys (with 16 striped corpus-stats counters).
 - **Online schema changes.** `CREATE INDEX` and `DROP INDEX` (including `UNIQUE`) run without stopping writes.
   `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE ADD COLUMN` and `ALTER TABLE RENAME TO` are published atomically.
 - **DDL inside transactions**, including Drizzle's table-rebuild migration (`CREATE`, `INSERT … SELECT`, `DROP`,
@@ -155,9 +159,9 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   build has no size or load policy and no admin call that starts one. A deployment runs on the Regions it started
   with: one, unless `DINF_INITIAL_ROUTES` pre-splits the key space at first start.
 - **SQL that is refused**, always and with an `unsupported:` error:
-  - views, triggers, virtual tables (FTS), `ATTACH`, `TEMP` tables;
+  - views, triggers, virtual tables other than the `fts5` subset (`rtree`, external-content/prefix `fts5` options, and other tokenizers such as `porter`), `ATTACH`, `TEMP` tables;
   - `CHECK` and `FOREIGN KEY` constraints, `GENERATED` and `STRICT`;
-  - partial and expression indexes, `ALTER TABLE RENAME COLUMN` and `DROP COLUMN`;
+  - expression indexes, and partial-index predicates outside the allowlist (functions, `LIKE`, `CAST`, `CASE`, `->`/`->>`, arithmetic/concat/bitwise, `~`, and implicit `rowid`), `ALTER TABLE RENAME COLUMN` and `DROP COLUMN`;
   - `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `UPDATE … FROM`;
   - most `PRAGMA`s, including `sqlite_master`.
 
@@ -187,7 +191,7 @@ From the repository root:
 - `scripts/check.sh` runs every check before a change goes to `main`: typecheck, build, tests, the full
   sqllogictest set, and package checks for both packages.
 - `scripts/check.sh --quick` runs only the typecheck, the build and the tests.
-- `scripts/check.sh --models` adds the 108 formal-model checks in `specs/`, which need Java and Quint.
+- `scripts/check.sh --models` adds the 136 formal-model checks in `specs/`, which need Java and Quint.
 
 `scripts/nightly.sh` sweeps more seeds through the randomized tests. Checks run on the developer's machine; GitHub
 Actions runs only when started by hand.

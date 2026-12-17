@@ -8,8 +8,8 @@ v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋�
 | `q1_mvcc_storage_gc.qnt` | `latest` + `undo_<gen>` + `wal_<gen>(seq, c, batch)` の MVCC 可視性、逆順 `c` 適用下の `seq` フラッシュ、`DROP TABLE` 世代 GC、`born_ts`、墓標と `ended_txns` の GC | Phase 0・2 検査対象 |
 | `q2_txdo_2pc_serializable.qnt` | 1PC ＋ 固定 `TxDO` 2PC ＋ 短命永続 `Read-Intent` ＋ `Sync Finalize` ＋ HLC 再起動復旧 ＋ 時計のずれの下での不確実性窓と Read-Refresh | Phase 0・2 検査対象 |
 | `q3_split_lr_cutover.qnt` | `P → L, R` ページに分けた `.sst` の書き出し ＋ R2 事前水和 ＋ `seq` 追従 ＋ Drain ＋ `MetaDO` 2相 `SPLIT_COMMIT / SPLIT_ABORT` | Phase 0・3 検査対象 |
-| `q4_f1_online_ddl.qnt` | 不変 ID カタログ ＋ F1 式 4 段階オンライン DDL ＋ backfill の取消 ＋ 外した索引と落とした表の掃除 ＋ 一意索引のオンライン作成 | Phase 2・3 検査対象 |
-| `q5_unique_secondary_kv.qnt` | 統一キー空間 (`d/`・`g/`・`u/`) におけるセカンダリ／クロス Region `UNIQUE` 索引 | Phase 2 検査対象 |
+| `q4_f1_online_ddl.qnt` | 不変 ID カタログ ＋ F1 式 4 段階オンライン DDL ＋ backfill の取消 ＋ 外した索引と落とした表の掃除 ＋ 一意索引および部分一意索引のオンライン作成 (非一意の部分索引は `p=false` を「索引から見て行なし」と読めば `ddl` に帰着する) | Phase 2・3 検査対象 |
+| `q5_unique_secondary_kv.qnt` | 統一キー空間 (`d/`・`g/`・`u/`) におけるセカンダリ／クロス Region `UNIQUE` 索引および部分一意索引 | Phase 2 検査対象 |
 | `q6_r2_snapshot_mpp.qnt` | R2 `.sst` (ページに分けた書き出しを含む) + `.wal` + 未フラッシュ `seq` 末尾の共通スナップショットと GC 非干渉 | Phase 3 検査対象 |
 | `q7_composite_system.qnt` | **複合モデル**：`TxDO 2PC × Read/Write Intent × P→L,R Split × DDL (F1 の 2 版の窓と非オンライン) × DO 再起動 × 1PC の再送` の同時検証 | Phase 0・2 検査対象 |
 | `q8_mpp_exchange.qnt` | MPP の再実行時の冪等性、結果の原子的な公開、R2 Exchange の GC | Phase 3 検査対象 |
@@ -32,8 +32,8 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
   打ち切るので、表示される状態数はワーカーの実行順で変わる。
 - **test** は `quint test` で各モデル内の決定的な実行列を検査する。検査器の異常終了、反例の欠落、
   テスト 0 件はいずれも失敗となる。
-- Q2、Q7 と Q8、Q4 と Q9 の 3 組は、残りのモデルと並行して検査し、結果を最後に表示する。
-  全 108 件は 16 コアで 6 分 49 秒 (他の作業と並行し、負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
+- Q2、Q7 と Q8、Q4 と Q9、Q10 の 4 組は、残りのモデルと並行して検査し、結果を最後に表示する。
+  全 136 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
 
 全探索の状態数と TLC の実行時間は次のとおり。時間は、上の全件検査の中で他の組と並行して測った。
 
@@ -45,13 +45,17 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 | `q4_f1_online_ddl` | 182,908 | 9.5 秒 |
 | `q4_drop_table_sweep` | 14,252 | 3.2 秒 |
 | `q4_unique_index` | 97,383 | 3.2 秒 |
+| `q4_unique_partial_index` | 564,871 | 25.9 秒 |
 | `q5_unique_secondary_kv` | 152,433 | 13.0 秒 |
+| `q5_partial_unique_kv` | 654,096 | 28.5 秒 |
 | `q6_r2_snapshot_mpp` | 92,450 | 2.0 秒 |
 | `q6_paged_sst` | 565,552 | 6.7 秒 |
 | `q7_composite_system` | 2,191,545 | 84.7 秒 |
 | `q7_offline_ddl` | 327,504 | 9.9 秒 |
 | `q8_mpp_exchange` | 27,254 | 2.7 秒 |
 | `q9_txn_staged_ddl` | 105,632 | 4.3 秒 |
+| `q10_fts_bm25` | 84,447 | 11 秒 |
+| `q10_fts_drop_sweep` | 300 | 6 秒 |
 
 単独で確認する場合は Java と Quint を PATH に置いて次のように実行する。最後の例は反例の手順を表示して非 0 で終了する。
 

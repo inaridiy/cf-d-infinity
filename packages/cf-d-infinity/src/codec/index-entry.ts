@@ -22,7 +22,9 @@ import {
   slot16Of,
 } from "./key";
 import { decodeRow, encodeRow } from "./row";
-import type { IndexSchema, TableSchema, WriteOp } from "../contracts/phase1";
+import type { IndexSchema, TableSchema } from "../contracts/phase1";
+import { ConflictError, PredicateEvalError, SnapshotTooOldError } from "../errors";
+import { evalExprSync, toSqliteBool } from "../sql/expr";
 import type { SqlValue } from "../value";
 
 /** 索引エントリ 1 件のキーと値。 */
@@ -75,12 +77,35 @@ export function encodeDataKeyForUniquePayload(
   return encodeDataKeyForPk(table, decoded.slice(start, start + table.pkColumns.length));
 }
 
-/** 行の物理スロットから索引 `index` のエントリを作る (`local`・`global`・`unique` のいずれも)。 */
+/** 行 `rowSlots` が部分索引 `index` の `WHERE` 述語を満たすか (非部分索引なら常に true)。 */
+export function indexMatchesRow(
+  table: TableSchema,
+  index: IndexSchema,
+  rowSlots: readonly SqlValue[],
+): boolean {
+  if (!index.whereExpr) return true;
+  const slotCount = table.physicalSlots.length;
+  let padded: readonly SqlValue[] = rowSlots;
+  if (rowSlots.length < slotCount) {
+    const out: SqlValue[] = new Array(slotCount);
+    for (let i = 0; i < slotCount; i++) out[i] = slotValueOrDefault(table, rowSlots, i);
+    padded = out;
+  }
+  try {
+    return toSqliteBool(evalExprSync(index.whereExpr, padded)) === true;
+  } catch (e) {
+    if (e instanceof ConflictError || e instanceof SnapshotTooOldError || e instanceof PredicateEvalError) throw e;
+    throw new PredicateEvalError(e instanceof Error ? e.message : String(e));
+  }
+}
+
+/** 行の物理スロットから索引 `index` のエントリを作る (`local`・`global`・`unique` のいずれも)。部分索引の非該当行は `null`。 */
 export function encodeIndexKeyAndPayload(
   table: TableSchema,
   index: IndexSchema,
   rowSlots: readonly SqlValue[],
-): IndexEntryEncoding {
+): IndexEntryEncoding | null {
+  if (!indexMatchesRow(table, index, rowSlots)) return null;
   const idxVals = index.keyColumns.map((ic) => rowSlots[ic.slotIndex] ?? null);
   const idxDirs = index.keyColumns.map((ic) => ic.dir);
   const idxColls = index.keyColumns.map((ic) => ic.collation);
@@ -106,16 +131,6 @@ export function encodeIndexKeyAndPayload(
     value: encodeRow([...idxVals, ...pkVals]),
     hasNull,
   };
-}
-
-/** 符号化済みのデータ行から、索引 `index` のエントリを書く `put` を作る (索引の backfill 用)。 */
-export function encodeIndexPutForEncodedRow(
-  table: TableSchema,
-  index: IndexSchema,
-  encodedRow: Uint8Array,
-): WriteOp {
-  const { key, value } = encodeIndexKeyAndPayload(table, index, decodeFullTableRow(table, encodedRow));
-  return { kind: "put", key, value };
 }
 
 function pkValuesOf(table: TableSchema, rowSlots: readonly SqlValue[]): SqlValue[] {

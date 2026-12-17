@@ -542,7 +542,13 @@ class DistributedTxnHandle implements TxnHandle {
     if (this.readOnly) throw new SqlError("read-only transaction");
     const hold = this.hold ?? (await this.acquireSchema());
     await this.keepAlive(hold);
-    const next = await this.services.meta.stageDdl(hold.txId, op, this.staged?.candidate ?? null);
+    let next: Awaited<ReturnType<MetaRpc["stageDdl"]>>;
+    try {
+      next = await this.services.meta.stageDdl(hold.txId, op, this.staged?.candidate ?? null);
+    } catch (e) {
+      if (e instanceof StaleSchemaError) await this.cache.catalog.reload();
+      throw e;
+    }
     if (!next) return this.catalog;
     // 既存の行から索引を作れなければ (一意索引の重複など)、手元の版を変えずに投げる。
     const entries = op.kind === "create_index" ? await stagedIndexWrites(this, next.catalog) : [];
@@ -1095,7 +1101,7 @@ class DistributedTxnHandle implements TxnHandle {
       const h = header(op.key);
       if (!h) return true;
       const table = catalog.tablesById.get(h.tableId);
-      const live = table && (h.indexId === 0 || table.indexes.some((i) => i.indexId === h.indexId));
+      const live = table && (h.space === "f" || h.indexId === 0 || table.indexes.some((i) => i.indexId === h.indexId));
       return live && !(op.kind === "delete" && this.isOwn(point(op.key)));
     });
     // 読んだ区間は、空の範囲も含めて全て検証する (条件 1)。作った表の区間は handOver が除いている。

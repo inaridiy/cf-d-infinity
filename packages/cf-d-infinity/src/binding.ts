@@ -22,6 +22,7 @@ import {
 export interface DinfSessionStub {
   execute(stmt: WireStatement): Promise<Envelope<WireResult & { readonly inTransaction: boolean }>>;
   close(): Promise<void>;
+  [Symbol.dispose]?(): void;
 }
 
 /** DinfDatabase を指す Service Binding (env.DB) の、ここで使う部分。 */
@@ -40,7 +41,15 @@ export function bindingExecutor(binding: DinfBinding): SqlExecutorLike {
       const session = await binding.openSession(opts);
       return {
         execute: async (stmt) => unwrap(await session.execute(stmt)),
-        close: () => session.close(),
+        close: async () => {
+          // DinfSqlSession は Workers JS RPC の RpcTarget なので、リモート close 後に
+          // RpcStub 本体のハンドルも必ず破棄してリークを防ぐ。
+          try {
+            await session.close();
+          } finally {
+            session[Symbol.dispose]?.();
+          }
+        },
       };
     },
   };

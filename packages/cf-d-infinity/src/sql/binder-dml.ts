@@ -6,9 +6,9 @@
 //   これにより `IS DISTINCT FROM`, `BETWEEN`, `IN`, `LIKE`, 相関サブクエリ等の全構文で
 //   `excluded.*` が漏れなく正しく解決される。
 
-import type { ColumnSchema, TableSchema } from "../contracts/phase1";
+import type { ColumnSchema, IndexColumnSpec, IndexSchema, TableSchema } from "../contracts/phase1";
 import { SqlError, UnsupportedError } from "../errors";
-import { asciiFold } from "../value";
+import { asciiFold, type Collation } from "../value";
 import {
   bindLimitClause,
   bindQueryNode,
@@ -19,15 +19,18 @@ import {
 import {
   BindState,
   astContainsAggregate,
+  astContainsSubquery,
   bindExpr,
   resultColumnName,
   extractKeywords,
   makePhysicalTableScope,
+  parseCollationName,
   parseConflictAction,
   unwrapSchemaObject,
   type BindScope,
 } from "./binder-scope";
-import type { BoundExpr } from "./expr-ir";
+import { astContainsWindow } from "./binder-window";
+import { exprEquals, type BoundExpr } from "./expr-ir";
 import { indexVisibleToQueries } from "./index-states";
 import type { Node } from "./parser";
 import {
@@ -38,6 +41,7 @@ import {
   type BoundReturningSpec,
   type BoundUpdateStmt,
   type BoundUpsertClause,
+  type BoundUpsertTarget,
   type LogicalPlan,
   type OutputColumn,
 } from "./plan";
@@ -116,6 +120,15 @@ function bindSetAssignments(
       throw new UnsupportedError("multi-column SET (a, b) = (...)");
     }
     const colName = item.column.name as string;
+    if (table.fts) {
+      const folded = asciiFold(colName);
+      if (folded === asciiFold(table.name)) {
+        throw new UnsupportedError("FTS5 special commands");
+      }
+      if (folded === "rank") {
+        throw new SqlError(`cannot modify FTS5 hidden column: ${colName}`);
+      }
+    }
     const col = table.columns.find((c) => asciiFold(c.name) === asciiFold(colName));
     if (!col) throw new SqlError(`no such column: ${colName}`);
     if (astContainsAggregate(item.expr)) {
@@ -156,15 +169,79 @@ function resolveInsertColumn(table: TableSchema, name: string): ColumnSchema | u
   return undefined;
 }
 
-/** ON CONFLICT の対象列集合が主キー (d/ キー) か一意索引のどれかと一致するか (SQLite は一致しなければ準備時に拒否する)。 */
-function conflictTargetMatchesConstraint(table: TableSchema, slots: readonly number[]): boolean {
-  const target = new Set(slots);
-  const same = (cs: readonly number[]) => cs.length === target.size && cs.every((s) => target.has(s));
-  if (same(table.pkColumns.map((c) => c.slotIndex))) return true;
-  return table.indexes.some(
-    // F1: 構築中 (public 前) の索引は利用者からはまだ存在しないので、ON CONFLICT の対象にならない。
-    (idx) => idx.kind === "unique" && indexVisibleToQueries(idx) && same(idx.keyColumns.map((c) => c.slotIndex)),
-  );
+interface ConflictTargetColumn {
+  readonly slotIndex: number;
+  readonly collation?: Collation;
+}
+
+function targetMatchesColumns(
+  target: readonly ConflictTargetColumn[],
+  cols: readonly IndexColumnSpec[],
+): boolean {
+  if (target.length !== cols.length) return false;
+  const bySlot = new Map<number, Collation | undefined>();
+  for (const t of target) {
+    if (bySlot.has(t.slotIndex)) return false;
+    bySlot.set(t.slotIndex, t.collation);
+  }
+  return cols.every((c) => {
+    if (!bySlot.has(c.slotIndex)) return false;
+    const req = bySlot.get(c.slotIndex);
+    return req === undefined || req === c.collation;
+  });
+}
+
+/**
+ * ON CONFLICT ターゲットを束縛時に 1 つの制約 (`pk` か `indexId`) へ解決する (規則 1)。
+ * - rowid 表 (`ipk` / `hidden_rowid`): rowid/IPK を先頭に検査し (明示 COLLATE がある場合は SQLite と同じく不一致)、
+ *   続いて可視な一意索引を作成の逆順 (新しい順) に検査する (`hidden_rowid` の TEXT PK は索引配列に作成順で並ぶ)。
+ * - WITHOUT ROWID: `pkConstraintOrder` 位置に PK を差し込んだ後、一意かつ可視な候補だけを残して逆順に検査する。
+ * - 非部分の PK / 一意索引では `targetWhereExpr` を無視し (SQLite 互換)、部分一意索引のみ `exprEquals` を要求する。
+ */
+function resolveConflictTarget(
+  table: TableSchema,
+  target: readonly ConflictTargetColumn[],
+  targetWhereExpr: BoundExpr | undefined,
+): BoundUpsertTarget | undefined {
+  const indexMatches = (idx: IndexSchema): boolean => {
+    if (!targetMatchesColumns(target, idx.keyColumns)) return false;
+    if (idx.whereExpr === undefined) return true;
+    return targetWhereExpr !== undefined && exprEquals(idx.whereExpr, targetWhereExpr);
+  };
+
+  if (table.rowidMode === "without_rowid") {
+    type Candidate = { readonly kind: "pk" } | { readonly kind: "index"; readonly idx: IndexSchema };
+    const created: (Candidate | undefined)[] = table.indexes.map((idx) =>
+      // F1: 構築中 (public 前) の索引は利用者からはまだ存在しないので、ON CONFLICT の対象にならない。
+      idx.kind === "unique" && indexVisibleToQueries(idx) ? { kind: "index", idx } : undefined,
+    );
+    created.splice(Math.min(table.pkConstraintOrder ?? 0, created.length), 0, { kind: "pk" });
+    for (let i = created.length - 1; i >= 0; i--) {
+      const c = created[i];
+      if (!c) continue;
+      if (c.kind === "pk") {
+        if (targetMatchesColumns(target, table.pkColumns)) return { kind: "pk" };
+      } else if (indexMatches(c.idx)) {
+        return { kind: "index", indexId: c.idx.indexId };
+      }
+    }
+    return undefined;
+  }
+
+  // INTEGER PRIMARY KEY / 暗黙 rowid は明示 COLLATE を付けたターゲットには一致しない (SQLite 実測)。
+  if (
+    target.every((t) => t.collation === undefined) &&
+    targetMatchesColumns(target, table.pkColumns)
+  ) {
+    return { kind: "pk" };
+  }
+  for (let i = table.indexes.length - 1; i >= 0; i--) {
+    const idx = table.indexes[i]!;
+    if (idx.kind === "unique" && indexVisibleToQueries(idx) && indexMatches(idx)) {
+      return { kind: "index", indexId: idx.indexId };
+    }
+  }
+  return undefined;
 }
 
 export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
@@ -216,12 +293,24 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
   const { name: tableName } = unwrapSchemaObject(targetTableNode);
   const table = activeState.catalog.tablesByFoldedName.get(asciiFold(tableName));
   if (!table) throw new SqlError(`no such table: ${tableName}`);
+  if (table.fts && upsertNodes.length > 0) {
+    throw new SqlError(`UPSERT not implemented for virtual table "${table.name}"`);
+  }
   const effectiveAlias = aliasName ?? table.name;
 
   let targetColumns: ColumnSchema[];
   if (insertClause.columns) {
     const colIds = insertClause.columns.expr.items as Node[];
     targetColumns = colIds.map((id) => {
+      if (table.fts) {
+        const folded = asciiFold(id.name as string);
+        if (folded === asciiFold(table.name)) {
+          throw new UnsupportedError("FTS5 special commands");
+        }
+        if (folded === "rank") {
+          throw new SqlError(`cannot INSERT into FTS5 hidden column: ${id.name}`);
+        }
+      }
       const col = resolveInsertColumn(table, id.name as string);
       if (!col) throw new SqlError(`table ${table.name} has no column named ${id.name}`);
       return col;
@@ -244,35 +333,61 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
   }
 
   // ON CONFLICT (UPSERT): `excluded.*` を `qualifiedOnly: true` として単一スコープに載せ `bindExpr` を直接使う。
+  const slotCount = table.physicalSlots.length;
+  const targetScope = makePhysicalTableScope(table, effectiveAlias, 0, false);
   const upserts: BoundUpsertClause[] = upsertNodes.map((u) => {
-    if (u.where) {
-      throw new UnsupportedError("partial index ON CONFLICT target WHERE");
+    if (u.where && !u.conflictTarget) {
+      throw new SqlError("ON CONFLICT WHERE requires a conflict target");
     }
-    let targetSlotIndexes: number[] | undefined;
+    let targetConstraint: BoundUpsertTarget | undefined;
     if (u.conflictTarget) {
-      targetSlotIndexes = (u.conflictTarget.expr.items as Node[]).map((it) => {
+      const targetCols: ConflictTargetColumn[] = (u.conflictTarget.expr.items as Node[]).map((it) => {
+        let explicitCollation: Collation | undefined;
         let e = it.expr;
         while (e.type === "paren_expr") e = e.expr;
         if (e.type === "binary_expr" && extractKeywords(e.operator)[0] === "COLLATE") {
+          explicitCollation = parseCollationName(e.right.name);
           e = e.left;
+          while (e.type === "paren_expr") e = e.expr;
         }
         if (e.type !== "identifier") {
           throw new UnsupportedError("expression conflict target in ON CONFLICT");
         }
         const col = resolveInsertColumn(table, e.name as string);
         if (!col) throw new SqlError(`no such column: ${e.name}`);
-        return col.slotIndex;
+        return explicitCollation !== undefined
+          ? { slotIndex: col.slotIndex, collation: explicitCollation }
+          : { slotIndex: col.slotIndex };
       });
-      if (!conflictTargetMatchesConstraint(table, targetSlotIndexes)) {
+      let targetWhereExpr: BoundExpr | undefined;
+      if (u.where) {
+        const whereExprNode = u.where.expr as Node;
+        // 完全な UNIQUE に対して SQLite はターゲット WHERE 内の副問い合わせも受理して無視するが、D∞ では静的に拒否する。
+        if (astContainsSubquery(whereExprNode)) {
+          throw new UnsupportedError("subquery in ON CONFLICT target WHERE clause");
+        }
+        if (astContainsAggregate(whereExprNode)) {
+          throw new SqlError("misuse of aggregate in WHERE clause");
+        }
+        if (astContainsWindow(whereExprNode)) {
+          throw new SqlError("misuse of window function in WHERE clause");
+        }
+        const conflictWhereScope: BindScope = {
+          columns: targetScope.columns,
+          rowidSources: targetScope.rowidSources,
+          outerScopes: [],
+        };
+        targetWhereExpr = bindExpr(whereExprNode, conflictWhereScope, activeState, { allowAgg: false });
+      }
+      targetConstraint = resolveConflictTarget(table, targetCols, targetWhereExpr);
+      if (!targetConstraint) {
         throw new SqlError("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint");
       }
     }
     if (u.action.type === "upsert_action_nothing") {
-      return { targetSlotIndexes, action: "NOTHING" };
+      return { ...(targetConstraint ? { targetConstraint } : {}), action: "NOTHING" };
     }
 
-    const slotCount = table.physicalSlots.length;
-    const targetScope = makePhysicalTableScope(table, effectiveAlias, 0, false);
     const excludedScope = makePhysicalTableScope(table, "excluded", slotCount, true);
     const upsertScope: BindScope = {
       columns: [...targetScope.columns, ...excludedScope.columns],
@@ -286,7 +401,7 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
       throw new SqlError("misuse of aggregate in WHERE clause");
     }
     const where = u.action.where ? bindUpsertExpr(u.action.where.expr) : undefined;
-    return { targetSlotIndexes, action: "UPDATE", assignments, where };
+    return { ...(targetConstraint ? { targetConstraint } : {}), action: "UPDATE", assignments, where };
   });
 
   const returning = returningNode
@@ -371,6 +486,9 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
   const { name: tableName } = unwrapSchemaObject(targetNode);
   const table = activeState.catalog.tablesByFoldedName.get(asciiFold(tableName));
   if (!table) throw new SqlError(`no such table: ${tableName}`);
+  if (table.fts && returningClause) {
+    throw new SqlError("UPDATE RETURNING is not available on virtual tables");
+  }
   const effectiveAlias = aliasName ?? table.name;
 
   const { columns, rowidSources } = makePhysicalTableScope(table, effectiveAlias);
@@ -460,6 +578,9 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
   const { name: tableName } = unwrapSchemaObject(targetNode);
   const table = activeState.catalog.tablesByFoldedName.get(asciiFold(tableName));
   if (!table) throw new SqlError(`no such table: ${tableName}`);
+  if (table.fts && returningClause) {
+    throw new SqlError("DELETE RETURNING is not available on virtual tables");
+  }
   const effectiveAlias = aliasName ?? table.name;
 
   const { columns, rowidSources } = makePhysicalTableScope(table, effectiveAlias);

@@ -1,0 +1,1196 @@
+// SQLite 3.51.3 互換 FTS5 トークナイザ・`f/` 転置索引符号化・クエリ構文解析・BM25 スコアラ (Q10)。
+//
+// 設計原則 (規則 1):
+// - トークナイザは `fts-tables.ts` (SQLite 3.51.3 抽出の固定表) のみを使い、V8/ICU 版差による
+//   再トークン化のずれ (I5 破損) を防ぐ。
+// - 語の重複排除は UTF-8 符号化後に行い、孤立サロゲート同士の衝突を防ぐ。
+// - `f/` キー空間は `[KEYSPACE_START, KEYSPACE_END)` に収まり Region Split に完全透過。
+//   - `0x01` (posting): `f | tableId(4B) | 0x01 | encText(term) | encInt(rowid)` -> LEB128 位置配列
+//   - `0x02` (doclen):  `f | tableId(4B) | 0x02 | encInt(rowid)` -> LEB128 総トークン数 (0 長は欠損)
+//   - `0x03` (stats):   `f | tableId(4B) | 0x03 | stripe(1B)` -> BigInt64 BE (docCount, totalTokens)
+// - ストライプは `slot16Of(sqlInt(rowid), "BINARY") & 15` を使い、Worker 間の連番 rowid 衝突を避ける。
+
+import type { FtsTableSpec, KeySpan, TableSchema, TxnHandle, WriteOp } from "../contracts/phase1";
+import { ResourceLimitError, SqlError } from "../errors";
+import { asciiFold, formatSqliteReal, sqlInt, type SqlValue } from "../value";
+import { FTS_FOLD0, FTS_FOLD1, U61_DIACRITICS, isU61Separator } from "./fts-tables";
+import {
+  FTS_KEY_HEADER_LEN,
+  bytesEqual,
+  bytesToHex,
+  concatBytes,
+  decodeKeyValue,
+  encodeFtsHeader,
+  encodeFtsTermBytes,
+  encodeKeyValue,
+  prefixSpan,
+  slot16Of,
+} from "./key";
+
+export const FTS_SUBKIND_POSTING = 0x01;
+export const FTS_SUBKIND_DOCLEN = 0x02;
+export const FTS_SUBKIND_STATS = 0x03;
+export const FTS_STATS_STRIPES = 16;
+
+// 資源上限 (規則 4 例外、`docs/overview.md` に明記)。
+// 最悪の全面置換 UPDATE でも旧 dels + 新 puts が ~1 MiB となり MAX_SQLITE_VALUE_BYTES (2.2 MB) に収まる。
+export const MAX_FTS_DISTINCT_TERMS_PER_ROW = 8_192;
+export const MAX_FTS_TOTAL_TOKENS_PER_ROW = 65_536;
+export const MAX_FTS_TERM_BYTES = 1_024;
+export const MAX_FTS_OPS_BYTES_PER_ROW = 524_288;
+export const MAX_FTS_QUERY_TERMS = 64;
+
+const BM25_K1 = 1.2;
+const BM25_B = 0.75;
+const BM25_IDF_FLOOR = 1e-6;
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
+
+// ---- 1. LEB128 符号化 & キー/値コーデック ----
+
+function pushVaruint(out: number[], n: number): void {
+  let v = n >>> 0;
+  while (v >= 0x80) {
+    out.push((v & 0x7f) | 0x80);
+    v >>>= 7;
+  }
+  out.push(v);
+}
+
+function readVaruint(bytes: Uint8Array, offset: number): { value: number; nextOffset: number } {
+  let result = 0;
+  let shift = 0;
+  let pos = offset;
+  while (pos < bytes.length) {
+    const b = bytes[pos++]!;
+    result |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return { value: result >>> 0, nextOffset: pos };
+    shift += 7;
+    if (shift > 35) break;
+  }
+  throw new Error("corrupted FTS5 varint");
+}
+
+export interface FtsColumnPositions {
+  readonly colIdx: number;
+  readonly positions: readonly number[];
+}
+
+export function encodeFtsPostingValue(cols: readonly FtsColumnPositions[]): Uint8Array {
+  const out: number[] = [];
+  pushVaruint(out, cols.length);
+  for (const col of cols) {
+    pushVaruint(out, col.colIdx);
+    pushVaruint(out, col.positions.length);
+    let prev = 0;
+    for (const pos of col.positions) {
+      pushVaruint(out, pos - prev);
+      prev = pos;
+    }
+  }
+  return Uint8Array.from(out);
+}
+
+export function decodeFtsPostingValue(bytes: Uint8Array): FtsColumnPositions[] {
+  let pos = 0;
+  const header = readVaruint(bytes, pos);
+  pos = header.nextOffset;
+  const cols: FtsColumnPositions[] = new Array(header.value);
+  for (let i = 0; i < header.value; i++) {
+    const c = readVaruint(bytes, pos);
+    pos = c.nextOffset;
+    const cnt = readVaruint(bytes, pos);
+    pos = cnt.nextOffset;
+    const positions: number[] = new Array(cnt.value);
+    let cur = 0;
+    for (let j = 0; j < cnt.value; j++) {
+      const d = readVaruint(bytes, pos);
+      pos = d.nextOffset;
+      cur += d.value;
+      positions[j] = cur;
+    }
+    cols[i] = { colIdx: c.value, positions };
+  }
+  return cols;
+}
+
+export function encodeFtsDoclenValue(totalTokens: number): Uint8Array {
+  const out: number[] = [];
+  pushVaruint(out, totalTokens);
+  return Uint8Array.from(out);
+}
+
+export function decodeFtsDoclenValue(bytes: Uint8Array): number {
+  return readVaruint(bytes, 0).value;
+}
+
+export function encodeFtsStatsValue(docCount: bigint, totalTokens: bigint): Uint8Array {
+  const out = new Uint8Array(16);
+  const dv = new DataView(out.buffer);
+  dv.setBigInt64(0, docCount, false);
+  dv.setBigInt64(8, totalTokens, false);
+  return out;
+}
+
+export function decodeFtsStatsValue(bytes: Uint8Array): { docCount: bigint; totalTokens: bigint } {
+  if (bytes.length !== 16) throw new Error(`corrupted FTS5 stats value length: ${bytes.length}`);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, 16);
+  return { docCount: dv.getBigInt64(0, false), totalTokens: dv.getBigInt64(8, false) };
+}
+
+export function ftsStripeOf(rowid: bigint): number {
+  return slot16Of(sqlInt(rowid), "BINARY") & (FTS_STATS_STRIPES - 1);
+}
+
+export function encodeFtsPostingKey(tableId: number, termUtf8: Uint8Array, rowid: bigint): Uint8Array {
+  return concatBytes([
+    encodeFtsHeader(tableId, FTS_SUBKIND_POSTING),
+    encodeFtsTermBytes(termUtf8, true),
+    encodeKeyValue(sqlInt(rowid)),
+  ]);
+}
+
+export function encodeFtsPostingScanSpan(
+  tableId: number,
+  termUtf8: Uint8Array,
+  isPrefix: boolean,
+): KeySpan {
+  const prefix = concatBytes([
+    encodeFtsHeader(tableId, FTS_SUBKIND_POSTING),
+    encodeFtsTermBytes(termUtf8, !isPrefix),
+  ]);
+  return prefixSpan(prefix);
+}
+
+export function decodeFtsPostingKeyRowid(key: Uint8Array): bigint {
+  const termRes = decodeKeyValue(key, FTS_KEY_HEADER_LEN);
+  const rowidRes = decodeKeyValue(key, termRes.nextOffset);
+  if (rowidRes.value === null || rowidRes.value.tag !== "int") {
+    throw new Error("corrupted FTS5 posting key rowid");
+  }
+  return rowidRes.value.value;
+}
+
+export function encodeFtsDoclenKey(tableId: number, rowid: bigint): Uint8Array {
+  return concatBytes([encodeFtsHeader(tableId, FTS_SUBKIND_DOCLEN), encodeKeyValue(sqlInt(rowid))]);
+}
+
+export function encodeFtsStatsKey(tableId: number, stripe: number): Uint8Array {
+  const out = new Uint8Array(FTS_KEY_HEADER_LEN + 1);
+  out.set(encodeFtsHeader(tableId, FTS_SUBKIND_STATS), 0);
+  out[FTS_KEY_HEADER_LEN] = stripe & 0xff;
+  return out;
+}
+
+export function encodeFtsStatsSpan(tableId: number): KeySpan {
+  return prefixSpan(encodeFtsHeader(tableId, FTS_SUBKIND_STATS));
+}
+
+// ---- 2. SQLite 3.51.3 互換トークナイザ ----
+
+export function sqlValueToFtsText(v: SqlValue): string | null {
+  if (v === null) return null;
+  switch (v.tag) {
+    case "text":
+      return v.value;
+    case "int":
+      return v.value.toString();
+    case "real":
+      return formatSqliteReal(v.value);
+    case "blob":
+      return utf8Decoder.decode(v.value);
+  }
+}
+
+/** SQLite 3.51.3 の `unicode61` / `trigram` と 1 対 1 で一致するトークン列を返す。 */
+export function tokenizeFtsText(text: string, spec: FtsTableSpec): string[] {
+  const tokens: string[] = [];
+  if (spec.tokenizer === "unicode61") {
+    const removeDiacritics = (spec.removeDiacritics ?? 1) === 1;
+    const fold = removeDiacritics ? FTS_FOLD1 : FTS_FOLD0;
+    let buf = "";
+    for (let i = 0; i < text.length; ) {
+      const cp = text.codePointAt(i)!;
+      i += cp > 0xffff ? 2 : 1;
+      if (U61_DIACRITICS.has(cp)) {
+        // 発音区別符号は語頭では開始文字にならず、語中では remove_diacritics 0 のときだけ保持する。
+        if (buf.length > 0 && !removeDiacritics) {
+          buf += String.fromCodePoint(cp);
+        }
+      } else if (isU61Separator(cp)) {
+        if (buf.length > 0) {
+          tokens.push(buf);
+          buf = "";
+        }
+      } else {
+        buf += String.fromCodePoint(fold.get(cp) ?? cp);
+      }
+    }
+    if (buf.length > 0) tokens.push(buf);
+    return tokens;
+  }
+
+  // trigram: NUL (0x00) を読み飛ばし、case_sensitive 0 は FTS_FOLD0 で畳み込む。
+  const caseSensitive = (spec.caseSensitive ?? 0) === 1;
+  const chars: string[] = [];
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i)!;
+    i += cp > 0xffff ? 2 : 1;
+    if (cp === 0) continue;
+    chars.push(String.fromCodePoint(caseSensitive ? cp : (FTS_FOLD0.get(cp) ?? cp)));
+  }
+  for (let i = 0; i + 2 < chars.length; i++) {
+    tokens.push(chars[i]! + chars[i + 1]! + chars[i + 2]!);
+  }
+  return tokens;
+}
+
+interface EncodedRowFts {
+  readonly rowid: bigint;
+  readonly totalTokens: number;
+  /** key = hex(termUtf8) */
+  readonly postings: Map<string, { readonly termUtf8: Uint8Array; readonly key: Uint8Array; readonly value: Uint8Array }>;
+  readonly doclenKey: Uint8Array;
+  readonly doclenValue: Uint8Array | null;
+}
+
+function rowidOfFtsSlots(slots: readonly SqlValue[]): bigint {
+  const v = slots[0];
+  if (v === null || v === undefined || v.tag !== "int") {
+    throw new Error("FTS5 row missing integer rowid at slot 0");
+  }
+  return v.value;
+}
+
+function encodeFtsRow(table: TableSchema, slots: readonly SqlValue[], enforceLimits: boolean): EncodedRowFts {
+  const fts = table.fts!;
+  const rowid = rowidOfFtsSlots(slots);
+  const byTerm = new Map<string, { termUtf8: Uint8Array; cols: Map<number, number[]> }>();
+  let totalTokens = 0;
+
+  for (let colIdx = 0; colIdx < table.columns.length; colIdx++) {
+    if (!fts.indexedColumns[colIdx]) continue;
+    const col = table.columns[colIdx]!;
+    const text = sqlValueToFtsText(slots[col.slotIndex] ?? null);
+    if (text === null || text.length === 0) continue;
+    const tokens = tokenizeFtsText(text, fts);
+    for (let pos = 0; pos < tokens.length; pos++) {
+      totalTokens++;
+      if (enforceLimits && totalTokens > MAX_FTS_TOTAL_TOKENS_PER_ROW) {
+        throw new ResourceLimitError(
+          `FTS5 row token count exceeded limit (${MAX_FTS_TOTAL_TOKENS_PER_ROW})`,
+        );
+      }
+      const utf8 = utf8Encoder.encode(tokens[pos]!);
+      if (enforceLimits && utf8.length > MAX_FTS_TERM_BYTES) {
+        throw new ResourceLimitError(`FTS5 term byte length exceeded limit (${MAX_FTS_TERM_BYTES})`);
+      }
+      // 孤立サロゲートが U+FFFD へ正規化された後に重複排除する。
+      const hex = bytesToHex(utf8);
+      let entry = byTerm.get(hex);
+      if (!entry) {
+        if (enforceLimits && byTerm.size >= MAX_FTS_DISTINCT_TERMS_PER_ROW) {
+          throw new ResourceLimitError(
+            `FTS5 row distinct term count exceeded limit (${MAX_FTS_DISTINCT_TERMS_PER_ROW})`,
+          );
+        }
+        entry = { termUtf8: utf8, cols: new Map() };
+        byTerm.set(hex, entry);
+      }
+      let positions = entry.cols.get(colIdx);
+      if (!positions) {
+        positions = [];
+        entry.cols.set(colIdx, positions);
+      }
+      positions.push(pos);
+    }
+  }
+
+  const postings = new Map<string, { termUtf8: Uint8Array; key: Uint8Array; value: Uint8Array }>();
+  let opsBytes = 0;
+  for (const [hex, entry] of byTerm) {
+    const colList: FtsColumnPositions[] = [];
+    for (const [colIdx, positions] of entry.cols) {
+      colList.push({ colIdx, positions });
+    }
+    colList.sort((a, b) => a.colIdx - b.colIdx);
+    const key = encodeFtsPostingKey(table.tableId, entry.termUtf8, rowid);
+    const value = encodeFtsPostingValue(colList);
+    opsBytes += key.length + value.length;
+    postings.set(hex, { termUtf8: entry.termUtf8, key, value });
+  }
+
+  const doclenKey = encodeFtsDoclenKey(table.tableId, rowid);
+  const doclenValue = totalTokens > 0 ? encodeFtsDoclenValue(totalTokens) : null;
+  if (doclenValue) opsBytes += doclenKey.length + doclenValue.length;
+  // 統計ストライプ 1 本分 (キー 7B + 値 16B) も見込む。
+  opsBytes += FTS_KEY_HEADER_LEN + 1 + 16;
+  if (enforceLimits && opsBytes > MAX_FTS_OPS_BYTES_PER_ROW) {
+    throw new ResourceLimitError(
+      `FTS5 row index write size exceeded limit (${opsBytes} > ${MAX_FTS_OPS_BYTES_PER_ROW} bytes)`,
+    );
+  }
+
+  return { rowid, totalTokens, postings, doclenKey, doclenValue };
+}
+
+async function applyStripeDelta(
+  txn: TxnHandle,
+  tableId: number,
+  stripe: number,
+  deltaDocs: bigint,
+  deltaTokens: bigint,
+  ops: WriteOp[],
+): Promise<void> {
+  if (deltaDocs === 0n && deltaTokens === 0n) return;
+  const key = encodeFtsStatsKey(tableId, stripe);
+  // ReadSpan 登録 + RYOW のため必ず getPoint を通して更新する (Q10)。
+  const raw = await txn.getPoint(key);
+  const cur = raw ? decodeFtsStatsValue(raw) : { docCount: 0n, totalTokens: 0n };
+  const nextDocs = cur.docCount + deltaDocs;
+  const nextTokens = cur.totalTokens + deltaTokens;
+  if (nextDocs < 0n || nextTokens < 0n) {
+    throw new Error(`FTS5 stats underflow on table ${tableId} stripe ${stripe}`);
+  }
+  if (nextDocs === 0n && nextTokens === 0n) {
+    ops.push({ kind: "delete", key });
+  } else {
+    ops.push({ kind: "put", key, value: encodeFtsStatsValue(nextDocs, nextTokens) });
+  }
+}
+
+export async function buildFtsInsertOps(
+  txn: TxnHandle,
+  table: TableSchema,
+  newSlots: readonly SqlValue[],
+): Promise<WriteOp[]> {
+  const enc = encodeFtsRow(table, newSlots, true);
+  const ops: WriteOp[] = [];
+  for (const p of enc.postings.values()) {
+    ops.push({ kind: "put", key: p.key, value: p.value });
+  }
+  if (enc.doclenValue) {
+    ops.push({ kind: "put", key: enc.doclenKey, value: enc.doclenValue });
+  }
+  await applyStripeDelta(txn, table.tableId, ftsStripeOf(enc.rowid), 1n, BigInt(enc.totalTokens), ops);
+  return ops;
+}
+
+export async function buildFtsDeleteOps(
+  txn: TxnHandle,
+  table: TableSchema,
+  oldSlots: readonly SqlValue[],
+): Promise<WriteOp[]> {
+  const enc = encodeFtsRow(table, oldSlots, false);
+  const ops: WriteOp[] = [];
+  for (const p of enc.postings.values()) {
+    ops.push({ kind: "delete", key: p.key });
+  }
+  if (enc.doclenValue) {
+    ops.push({ kind: "delete", key: enc.doclenKey });
+  }
+  await applyStripeDelta(txn, table.tableId, ftsStripeOf(enc.rowid), -1n, -BigInt(enc.totalTokens), ops);
+  return ops;
+}
+
+export async function buildFtsUpdateOps(
+  txn: TxnHandle,
+  table: TableSchema,
+  oldSlots: readonly SqlValue[],
+  newSlots: readonly SqlValue[],
+): Promise<WriteOp[]> {
+  const oldEnc = encodeFtsRow(table, oldSlots, false);
+  const newEnc = encodeFtsRow(table, newSlots, true);
+  const ops: WriteOp[] = [];
+  const sameRowid = oldEnc.rowid === newEnc.rowid;
+
+  for (const [hex, oldP] of oldEnc.postings) {
+    if (!sameRowid) {
+      ops.push({ kind: "delete", key: oldP.key });
+      continue;
+    }
+    const newP = newEnc.postings.get(hex);
+    if (!newP) {
+      ops.push({ kind: "delete", key: oldP.key });
+    }
+  }
+  for (const [hex, newP] of newEnc.postings) {
+    if (sameRowid) {
+      const oldP = oldEnc.postings.get(hex);
+      // バイト列が不変なら書き直さない (UNINDEXED 列のみの UPDATE で無用な競合を避ける)。
+      if (oldP && bytesEqual(oldP.value, newP.value)) continue;
+    }
+    ops.push({ kind: "put", key: newP.key, value: newP.value });
+  }
+
+  if (sameRowid) {
+    if (oldEnc.totalTokens !== newEnc.totalTokens) {
+      if (newEnc.doclenValue) {
+        ops.push({ kind: "put", key: newEnc.doclenKey, value: newEnc.doclenValue });
+      } else {
+        ops.push({ kind: "delete", key: oldEnc.doclenKey });
+      }
+    }
+  } else {
+    if (oldEnc.doclenValue) ops.push({ kind: "delete", key: oldEnc.doclenKey });
+    if (newEnc.doclenValue) ops.push({ kind: "put", key: newEnc.doclenKey, value: newEnc.doclenValue });
+  }
+
+  const oldStripe = ftsStripeOf(oldEnc.rowid);
+  const newStripe = ftsStripeOf(newEnc.rowid);
+  if (oldStripe === newStripe) {
+    // rowid が変わっても同一ストライプなら 1 回の正味差分に統合する。
+    await applyStripeDelta(
+      txn,
+      table.tableId,
+      oldStripe,
+      0n,
+      BigInt(newEnc.totalTokens - oldEnc.totalTokens),
+      ops,
+    );
+  } else {
+    const deltas: [number, bigint, bigint][] = [
+      [oldStripe, -1n, -BigInt(oldEnc.totalTokens)],
+      [newStripe, 1n, BigInt(newEnc.totalTokens)],
+    ];
+    deltas.sort((a, b) => a[0] - b[0]);
+    for (const [stripe, dd, dt] of deltas) {
+      await applyStripeDelta(txn, table.tableId, stripe, dd, dt, ops);
+    }
+  }
+  return ops;
+}
+
+// ---- 3. FTS5 MATCH クエリ字句解析 & 構文解析 ----
+
+export interface FtsQueryTokenSpec {
+  readonly termUtf8: Uint8Array;
+  readonly scanKey: string;
+  readonly prefix: boolean;
+}
+
+export interface FtsPhraseNode {
+  readonly kind: "phrase";
+  readonly tokens: readonly FtsQueryTokenSpec[];
+  readonly initial: boolean;
+  readonly colMask: readonly boolean[];
+}
+
+export type FtsQueryNode =
+  | { readonly kind: "empty" }
+  | FtsPhraseNode
+  | { readonly kind: "near"; readonly phrases: readonly FtsPhraseNode[]; readonly maxDist: number; readonly colMask: readonly boolean[] }
+  | { readonly kind: "and"; readonly left: FtsQueryNode; readonly right: FtsQueryNode }
+  | { readonly kind: "or"; readonly left: FtsQueryNode; readonly right: FtsQueryNode }
+  | { readonly kind: "not"; readonly left: FtsQueryNode; readonly right: FtsQueryNode };
+
+type FtsLexKind =
+  | "str"
+  | "quoted"
+  | "AND"
+  | "OR"
+  | "NOT"
+  | "NEAR"
+  | "("
+  | ")"
+  | ":"
+  | "{"
+  | "}"
+  | ","
+  | "+"
+  | "^"
+  | "*"
+  | "-"
+  | "eof";
+
+interface FtsLexToken {
+  readonly kind: FtsLexKind;
+  readonly text: string;
+}
+
+function syntaxErr(near: string): SqlError {
+  return new SqlError(`fts5: syntax error near "${near}"`);
+}
+
+function isFtsBareChar(cp: number): boolean {
+  return (
+    (cp >= 0x30 && cp <= 0x39) ||
+    (cp >= 0x41 && cp <= 0x5a) ||
+    (cp >= 0x61 && cp <= 0x7a) ||
+    cp === 0x5f ||
+    cp === 0x1a ||
+    cp >= 0x80
+  );
+}
+
+function isFtsSpace(cp: number): boolean {
+  return cp === 0x20 || cp === 0x09 || cp === 0x0a || cp === 0x0d || cp === 0x0c || cp === 0x0b;
+}
+
+function lexFtsQuery(src: string): FtsLexToken[] {
+  const out: FtsLexToken[] = [];
+  let i = 0;
+  while (i < src.length) {
+    const cp = src.codePointAt(i)!;
+    if (isFtsSpace(cp)) {
+      i++;
+      continue;
+    }
+    const ch = String.fromCodePoint(cp);
+    if (
+      ch === "(" ||
+      ch === ")" ||
+      ch === ":" ||
+      ch === "{" ||
+      ch === "}" ||
+      ch === "," ||
+      ch === "+" ||
+      ch === "^" ||
+      ch === "*" ||
+      ch === "-"
+    ) {
+      out.push({ kind: ch, text: ch });
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      let val = "";
+      let closed = false;
+      while (i < src.length) {
+        const c = src[i++]!;
+        if (c === '"') {
+          if (src[i] === '"') {
+            val += '"';
+            i++;
+          } else {
+            closed = true;
+            break;
+          }
+        } else {
+          val += c;
+        }
+      }
+      if (!closed) throw syntaxErr("");
+      out.push({ kind: "quoted", text: val });
+      continue;
+    }
+    if (isFtsBareChar(cp)) {
+      const start = i;
+      while (i < src.length) {
+        const c = src.codePointAt(i)!;
+        if (!isFtsBareChar(c)) break;
+        i += c > 0xffff ? 2 : 1;
+      }
+      const text = src.slice(start, i);
+      if (text === "AND" || text === "OR" || text === "NOT" || text === "NEAR") {
+        out.push({ kind: text, text });
+      } else {
+        out.push({ kind: "str", text });
+      }
+      continue;
+    }
+    throw syntaxErr(ch);
+  }
+  out.push({ kind: "eof", text: "" });
+  return out;
+}
+
+function isStringish(t: FtsLexToken): boolean {
+  return t.kind === "str" || t.kind === "quoted";
+}
+
+function canStartCnearset(t: FtsLexToken): boolean {
+  return isStringish(t) || t.kind === "-" || t.kind === "{" || t.kind === "NEAR" || t.kind === "^";
+}
+
+function makeTokenSpec(term: string, prefix: boolean): FtsQueryTokenSpec {
+  const termUtf8 = utf8Encoder.encode(term);
+  return { termUtf8, scanKey: `${prefix ? "p" : "e"}:${bytesToHex(termUtf8)}`, prefix };
+}
+
+/**
+ * SQLite 3.51.3 `fts5parse.y` 準拠の優先順位 (`col_filter > 暗黙隣接 > NOT > AND > OR`) で
+ * FTS5 クエリを解析する。
+ */
+export function parseFtsQuery(
+  queryText: string,
+  table: TableSchema,
+  columnIndex: number | null,
+): FtsQueryNode {
+  const fts = table.fts!;
+  const colCount = table.columns.length;
+  const colByFolded = new Map<string, number>();
+  for (let i = 0; i < colCount; i++) {
+    colByFolded.set(asciiFold(table.columns[i]!.name), i);
+  }
+  const rootMask = new Array<boolean>(colCount).fill(columnIndex === null);
+  if (columnIndex !== null) rootMask[columnIndex] = true;
+
+  const tokens = lexFtsQuery(queryText);
+  if (tokens.length === 1) throw syntaxErr("");
+  let pos = 0;
+  const peek = (offset = 0): FtsLexToken => tokens[Math.min(pos + offset, tokens.length - 1)]!;
+  const next = (): FtsLexToken => {
+    const t = peek();
+    if (pos < tokens.length - 1) pos++;
+    return t;
+  };
+  const expect = (kind: FtsLexKind): FtsLexToken => {
+    const t = peek();
+    if (t.kind !== kind) throw syntaxErr(t.kind === "eof" ? "" : t.text);
+    return next();
+  };
+
+  function parseOr(mask: readonly boolean[]): FtsQueryNode {
+    let left = parseAnd(mask);
+    while (peek().kind === "OR") {
+      next();
+      const right = parseAnd(mask);
+      left = { kind: "or", left, right };
+    }
+    return left;
+  }
+
+  function parseAnd(mask: readonly boolean[]): FtsQueryNode {
+    let left = parseNot(mask);
+    while (peek().kind === "AND") {
+      next();
+      const right = parseNot(mask);
+      left = { kind: "and", left, right };
+    }
+    return left;
+  }
+
+  function parseNot(mask: readonly boolean[]): FtsQueryNode {
+    let left = parseImplicitOrGroup(mask);
+    while (peek().kind === "NOT") {
+      next();
+      const right = parseImplicitOrGroup(mask);
+      left = { kind: "not", left, right };
+    }
+    return left;
+  }
+
+  function parseImplicitOrGroup(mask: readonly boolean[]): FtsQueryNode {
+    if (peek().kind === "(") {
+      next();
+      const inner = parseOr(mask);
+      expect(")");
+      return inner;
+    }
+    const items: FtsQueryNode[] = [];
+    const first = parseCnearset(mask);
+    if (first.isParenGroup) return first.node;
+    items.push(first.node);
+    // 括弧で囲んだ式は暗黙隣接の要素になれない (`(a OR b) c`・`a (b OR c)` は構文エラー)。
+    while (canStartCnearset(peek())) {
+      const item = parseCnearset(mask);
+      items.push(item.node);
+    }
+    const nonEmpty = items.filter((n) => n.kind !== "empty");
+    if (nonEmpty.length === 0) return { kind: "empty" };
+    let acc = nonEmpty[0]!;
+    for (let i = 1; i < nonEmpty.length; i++) {
+      acc = { kind: "and", left: acc, right: nonEmpty[i]! };
+    }
+    return acc;
+  }
+
+  function resolveColIndex(name: string): number {
+    const idx = colByFolded.get(asciiFold(name));
+    if (idx === undefined) throw new SqlError(`no such column: ${name}`);
+    return idx;
+  }
+
+  function parseCnearset(mask: readonly boolean[]): { node: FtsQueryNode; isParenGroup: boolean } {
+    const t0 = peek();
+    const t1 = peek(1);
+    const hasColFilter =
+      t0.kind === "-" || t0.kind === "{" || (isStringish(t0) && t1.kind === ":");
+    if (hasColFilter) {
+      let negated = false;
+      if (peek().kind === "-") {
+        next();
+        negated = true;
+      }
+      const listed = new Set<number>();
+      if (peek().kind === "{") {
+        next();
+        if (peek().kind === "}") throw syntaxErr("}");
+        while (isStringish(peek())) {
+          listed.add(resolveColIndex(next().text));
+        }
+        expect("}");
+      } else if (isStringish(peek())) {
+        listed.add(resolveColIndex(next().text));
+      } else {
+        const bad = peek();
+        throw syntaxErr(bad.kind === "eof" ? "" : bad.text);
+      }
+      expect(":");
+      const subMask = mask.map((allowed, i) => allowed && (negated ? !listed.has(i) : listed.has(i)));
+      if (peek().kind === "(") {
+        next();
+        const inner = parseOr(subMask);
+        expect(")");
+        return { node: inner, isParenGroup: true };
+      }
+      return { node: parseNearset(subMask), isParenGroup: false };
+    }
+    return { node: parseNearset(mask), isParenGroup: false };
+  }
+
+  function parseNearset(mask: readonly boolean[]): FtsQueryNode {
+    if (peek().kind === "NEAR" && peek(1).kind === "(") {
+      next();
+      next();
+      const phrases: FtsPhraseNode[] = [];
+      if (peek().kind === ")") throw syntaxErr(")");
+      while (peek().kind !== "," && peek().kind !== ")" && peek().kind !== "eof") {
+        const p = parsePhrase(mask, false);
+        if (p.kind === "phrase") phrases.push(p);
+      }
+      let maxDist = 10;
+      if (peek().kind === ",") {
+        next();
+        const numTok = peek();
+        if (numTok.kind !== "str") {
+          throw syntaxErr(numTok.kind === "eof" ? "" : numTok.text);
+        }
+        next();
+        if (!/^\d+$/.test(numTok.text)) {
+          throw new SqlError(`expected integer, got "${numTok.text}"`);
+        }
+        maxDist = Number.parseInt(numTok.text, 10);
+      }
+      expect(")");
+      if (phrases.length === 0) return { kind: "empty" };
+      if (phrases.length === 1) return phrases[0]!;
+      return { kind: "near", phrases, maxDist, colMask: mask };
+    }
+    let initial = false;
+    if (peek().kind === "^") {
+      next();
+      initial = true;
+    }
+    return parsePhrase(mask, initial);
+  }
+
+  function parsePhrase(mask: readonly boolean[], initial: boolean): FtsPhraseNode | { kind: "empty" } {
+    const specs: FtsQueryTokenSpec[] = [];
+    const appendAtom = (): void => {
+      const t = peek();
+      if (!isStringish(t)) throw syntaxErr(t.kind === "eof" ? "" : t.text);
+      next();
+      let hasStar = false;
+      if (peek().kind === "*") {
+        next();
+        hasStar = true;
+      }
+      const toks = tokenizeFtsText(t.text, fts);
+      for (let i = 0; i < toks.length; i++) {
+        specs.push(makeTokenSpec(toks[i]!, hasStar && i === toks.length - 1));
+      }
+    };
+    appendAtom();
+    while (peek().kind === "+") {
+      next();
+      appendAtom();
+    }
+    if (specs.length === 0) return { kind: "empty" };
+    return { kind: "phrase", tokens: specs, initial, colMask: mask };
+  }
+
+  const root = parseOr(rootMask);
+  if (peek().kind !== "eof") {
+    throw syntaxErr(peek().text);
+  }
+  return root;
+}
+
+// ---- 4. 評価 & BM25 スコアラ ----
+
+/** scanKey -> (rowid -> (colIdx -> sorted positions[])) */
+export type FtsPostingCache = Map<string, Map<bigint, Map<number, number[]>>>;
+
+interface PhraseOccurrences {
+  readonly df: number;
+  readonly len: number;
+  /** rowid -> (colIdx -> sorted start positions[]) */
+  readonly byDoc: Map<bigint, Map<number, number[]>>;
+}
+
+export function collectQueryScanSpecs(nodes: readonly FtsQueryNode[]): FtsQueryTokenSpec[] {
+  const byKey = new Map<string, FtsQueryTokenSpec>();
+  const visit = (n: FtsQueryNode): void => {
+    switch (n.kind) {
+      case "empty":
+        return;
+      case "phrase":
+        for (const t of n.tokens) {
+          if (!byKey.has(t.scanKey)) {
+            if (byKey.size >= MAX_FTS_QUERY_TERMS) {
+              throw new ResourceLimitError(
+                `FTS5 query term count exceeded limit (${MAX_FTS_QUERY_TERMS})`,
+              );
+            }
+            byKey.set(t.scanKey, t);
+          }
+        }
+        return;
+      case "near":
+        for (const p of n.phrases) visit(p);
+        return;
+      case "and":
+      case "or":
+      case "not":
+        visit(n.left);
+        visit(n.right);
+        return;
+    }
+  };
+  for (const n of nodes) visit(n);
+  return [...byKey.values()];
+}
+
+function hasNumberSorted(arr: readonly number[], target: number): boolean {
+  let lo = 0;
+  let hi = arr.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const v = arr[mid]!;
+    if (v === target) return true;
+    if (v < target) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return false;
+}
+
+function evalPhrase(phrase: FtsPhraseNode, cache: FtsPostingCache): PhraseOccurrences {
+  const byDoc = new Map<bigint, Map<number, number[]>>();
+  const len = phrase.tokens.length;
+  if (len === 0 || !phrase.colMask.some(Boolean)) {
+    return { df: 0, len, byDoc };
+  }
+  const maps = phrase.tokens.map((t) => cache.get(t.scanKey));
+  if (maps.some((m) => !m || m.size === 0)) {
+    return { df: 0, len, byDoc };
+  }
+  const firstMap = maps[0]!;
+  for (const [rowid, firstCols] of firstMap) {
+    let docHits: Map<number, number[]> | null = null;
+    for (const [colIdx, p0s] of firstCols) {
+      if (!phrase.colMask[colIdx]) continue;
+      let restCols: readonly (readonly number[])[] | null = null;
+      if (len > 1) {
+        const arr: (readonly number[])[] = [];
+        let ok = true;
+        for (let k = 1; k < len; k++) {
+          const pk = maps[k]!.get(rowid)?.get(colIdx);
+          if (!pk || pk.length === 0) {
+            ok = false;
+            break;
+          }
+          arr.push(pk);
+        }
+        if (!ok) continue;
+        restCols = arr;
+      }
+      const starts: number[] = [];
+      for (const p0 of p0s) {
+        if (phrase.initial && p0 !== 0) break;
+        let ok = true;
+        if (restCols) {
+          for (let k = 0; k < restCols.length; k++) {
+            if (!hasNumberSorted(restCols[k]!, p0 + k + 1)) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (ok) starts.push(p0);
+      }
+      if (starts.length > 0) {
+        if (!docHits) docHits = new Map();
+        docHits.set(colIdx, starts);
+      }
+    }
+    if (docHits) byDoc.set(rowid, docHits);
+  }
+  return { df: byDoc.size, len, byDoc };
+}
+
+/**
+ * 同一列内で `max(start_i) - min(end_excl_i) <= maxDist` を満たす組が存在するか判定する。
+ * `countOnly = false` のときは各フレーズごとに少なくとも 1 つの有効な組に参加する出現位置集合を返す
+ * (SQLite `fts5NearTrimmer` と同じく、NEAR に参加した出現だけを `bm25()` の `tf` に数える)。
+ */
+function evalNearInColumn(
+  lists: readonly { readonly starts: readonly number[]; readonly len: number }[],
+  maxDist: number,
+  collectCounts: boolean,
+): number[] | boolean {
+  const k = lists.length;
+  const ptr = new Array<number>(k).fill(0);
+  const marks = collectCounts ? lists.map((l) => new Uint8Array(l.starts.length)) : null;
+  let anyMatch = false;
+  for (;;) {
+    let maxStart = -Infinity;
+    let minEnd = Infinity;
+    let minIdx = 0;
+    for (let i = 0; i < k; i++) {
+      const item = lists[i]!;
+      const p = ptr[i]!;
+      if (p >= item.starts.length) {
+        if (!collectCounts) return anyMatch;
+        if (!anyMatch) return false;
+        return marks!.map((m) => {
+          let cnt = 0;
+          for (let q = 0; q < m.length; q++) cnt += m[q]!;
+          return cnt;
+        });
+      }
+      const s = item.starts[p]!;
+      const e = s + item.len;
+      if (s > maxStart) maxStart = s;
+      if (e < minEnd || (e === minEnd && s < lists[minIdx]!.starts[ptr[minIdx]!]!)) {
+        minEnd = e;
+        minIdx = i;
+      }
+    }
+    if (maxStart - minEnd <= maxDist) {
+      if (!collectCounts) return true;
+      anyMatch = true;
+      // minEnd を最小の end_excl とする組では、各フレーズの `s_j <= minEnd + maxDist` かつ `e_j >= minEnd`
+      // の全出現が有効な組に参加できる。
+      for (let i = 0; i < k; i++) {
+        const starts = lists[i]!.starts;
+        const m = marks![i]!;
+        for (let q = ptr[i]!; q < starts.length && starts[q]! <= minEnd + maxDist; q++) {
+          m[q] = 1;
+        }
+      }
+    }
+    ptr[minIdx] = ptr[minIdx]! + 1;
+  }
+}
+
+export interface EvaluatedFtsQuery {
+  /** 一致した rowid (昇順) ごとの、一致部分木に含まれるフレーズ出現一覧 (BM25 計算用)。 */
+  readonly matchedDocs: readonly bigint[];
+  readonly matchedPhrasesByDoc: ReadonlyMap<bigint, readonly PhraseOccurrences[]>;
+}
+
+/**
+ * 複数のトップレベル `MATCH` AST (AND 結合) を評価し、一致文書集合と
+ * 各文書で実際に一致した部分木のフレーズ出現一覧 (P1-2) を返す。
+ */
+export function evaluateFtsQueries(
+  roots: readonly FtsQueryNode[],
+  cache: FtsPostingCache,
+  collectScores: boolean,
+): EvaluatedFtsQuery {
+  const phraseOccs = new Map<FtsPhraseNode, PhraseOccurrences>();
+  const candidates = new Set<bigint>();
+
+  const prepare = (n: FtsQueryNode): void => {
+    switch (n.kind) {
+      case "empty":
+        return;
+      case "phrase": {
+        const occ = evalPhrase(n, cache);
+        phraseOccs.set(n, occ);
+        return;
+      }
+      case "near":
+        for (const p of n.phrases) prepare(p);
+        return;
+      case "and":
+      case "or":
+      case "not":
+        prepare(n.left);
+        prepare(n.right);
+        return;
+    }
+  };
+  for (const r of roots) prepare(r);
+
+  // 候補文書は最初の root の陽性フレーズ集合から集める。
+  const collectCandidates = (n: FtsQueryNode, out: Set<bigint>): void => {
+    switch (n.kind) {
+      case "empty":
+        return;
+      case "phrase":
+        for (const id of phraseOccs.get(n)!.byDoc.keys()) out.add(id);
+        return;
+      case "near": {
+        // 最少 df のフレーズを候補にする。
+        let smallest: PhraseOccurrences | undefined;
+        for (const p of n.phrases) {
+          const occ = phraseOccs.get(p)!;
+          if (!smallest || occ.byDoc.size < smallest.byDoc.size) smallest = occ;
+        }
+        if (smallest) for (const id of smallest.byDoc.keys()) out.add(id);
+        return;
+      }
+      case "and": {
+        const ls = new Set<bigint>();
+        const rs = new Set<bigint>();
+        collectCandidates(n.left, ls);
+        collectCandidates(n.right, rs);
+        const [small, big] = ls.size <= rs.size ? [ls, rs] : [rs, ls];
+        for (const id of small) if (big.has(id)) out.add(id);
+        return;
+      }
+      case "or":
+        collectCandidates(n.left, out);
+        collectCandidates(n.right, out);
+        return;
+      case "not":
+        collectCandidates(n.left, out);
+        return;
+    }
+  };
+
+  if (roots.length > 0) {
+    collectCandidates(roots[0]!, candidates);
+    for (let i = 1; i < roots.length && candidates.size > 0; i++) {
+      const nextSet = new Set<bigint>();
+      collectCandidates(roots[i]!, nextSet);
+      for (const id of candidates) if (!nextSet.has(id)) candidates.delete(id);
+    }
+  }
+
+  const evalDoc = (
+    n: FtsQueryNode,
+    rowid: bigint,
+    out: PhraseOccurrences[] | null,
+  ): boolean => {
+    switch (n.kind) {
+      case "empty":
+        return false;
+      case "phrase": {
+        const occ = phraseOccs.get(n)!;
+        if (!occ.byDoc.has(rowid)) return false;
+        if (out) out.push(occ);
+        return true;
+      }
+      case "near": {
+        const occs = n.phrases.map((p) => phraseOccs.get(p)!);
+        if (occs.some((o) => !o.byDoc.has(rowid))) return false;
+        let matched = false;
+        const perPhraseCounts = out ? occs.map(() => new Map<number, number[]>()) : null;
+        for (let colIdx = 0; colIdx < n.colMask.length; colIdx++) {
+          if (!n.colMask[colIdx]) continue;
+          const lists: { starts: readonly number[]; len: number }[] = [];
+          let allInCol = true;
+          for (const o of occs) {
+            const starts = o.byDoc.get(rowid)?.get(colIdx);
+            if (!starts || starts.length === 0) {
+              allInCol = false;
+              break;
+            }
+            lists.push({ starts, len: o.len });
+          }
+          if (!allInCol) continue;
+          const res = evalNearInColumn(lists, n.maxDist, out !== null);
+          if (res !== false) {
+            matched = true;
+            if (!out) break;
+            const counts = res as number[];
+            for (let i = 0; i < counts.length; i++) {
+              const cnt = counts[i]!;
+              if (cnt > 0) perPhraseCounts![i]!.set(colIdx, new Array<number>(cnt).fill(0));
+            }
+          }
+        }
+        if (matched && out) {
+          for (let i = 0; i < occs.length; i++) {
+            const byDoc = new Map<bigint, Map<number, number[]>>();
+            byDoc.set(rowid, perPhraseCounts![i]!);
+            out.push({ df: occs[i]!.df, len: occs[i]!.len, byDoc });
+          }
+        }
+        return matched;
+      }
+      case "and": {
+        const lBuf = out ? [] : null;
+        if (!evalDoc(n.left, rowid, lBuf)) return false;
+        const rBuf = out ? [] : null;
+        if (!evalDoc(n.right, rowid, rBuf)) return false;
+        if (out) {
+          for (const p of lBuf!) out.push(p);
+          for (const p of rBuf!) out.push(p);
+        }
+        return true;
+      }
+      case "or": {
+        const lBuf = out ? [] : null;
+        const lOk = evalDoc(n.left, rowid, lBuf);
+        const rBuf = out ? [] : null;
+        const rOk = evalDoc(n.right, rowid, rBuf);
+        if (!lOk && !rOk) return false;
+        if (out) {
+          if (lOk) for (const p of lBuf!) out.push(p);
+          if (rOk) for (const p of rBuf!) out.push(p);
+        }
+        return true;
+      }
+      case "not": {
+        const lBuf = out ? [] : null;
+        if (!evalDoc(n.left, rowid, lBuf)) return false;
+        if (evalDoc(n.right, rowid, null)) return false;
+        if (out) for (const p of lBuf!) out.push(p);
+        return true;
+      }
+    }
+  };
+
+  const matchedDocs: bigint[] = [];
+  const matchedPhrasesByDoc = new Map<bigint, PhraseOccurrences[]>();
+  for (const rowid of candidates) {
+    const scored = collectScores ? [] : null;
+    let ok = true;
+    for (const r of roots) {
+      if (!evalDoc(r, rowid, scored)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      matchedDocs.push(rowid);
+      if (scored) matchedPhrasesByDoc.set(rowid, scored);
+    }
+  }
+  matchedDocs.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return { matchedDocs, matchedPhrasesByDoc };
+}
+
+/** SQLite 3.51.3 `fts5Bm25Function` 互換の BM25 スコア (負値、小さいほど高関連度)。 */
+export function computeBm25Score(
+  rowid: bigint,
+  docLen: number,
+  totalDocs: number,
+  avgdl: number,
+  phrases: readonly PhraseOccurrences[],
+  weights: readonly number[],
+): number {
+  const denomBase = BM25_K1 * (1 - BM25_B + BM25_B * (avgdl > 0 ? docLen / avgdl : 0));
+  let score = 0;
+  for (const p of phrases) {
+    const colMap = p.byDoc.get(rowid);
+    if (!colMap) continue;
+    // 重みは `w * tf` ではなく出現ごとに加算して SQLite の浮動小数丸めに寄せる (P2-3)。
+    let f = 0;
+    for (const [colIdx, starts] of colMap) {
+      const w = colIdx < weights.length ? weights[colIdx]! : 1.0;
+      for (let k = 0; k < starts.length; k++) f += w;
+    }
+    if (f === 0) continue;
+    const idf = Math.max(BM25_IDF_FLOOR, Math.log((totalDocs - p.df + 0.5) / (p.df + 0.5)));
+    score += (idf * (f * (BM25_K1 + 1))) / (f + denomBase);
+  }
+  return -score;
+}

@@ -46,6 +46,8 @@ function mapScans(plan: PhysicalPlan, onScan: (scan: ScanPlan) => PhysicalPlan, 
       return plan;
     case "coprocessor_scan":
       return onScan(plan);
+    case "fts_scan":
+      throw new UnsupportedError("FTS5 queries in MPP mode");
     case "table_scan":
     case "index_scan":
     case "index_lookup":

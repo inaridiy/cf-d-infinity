@@ -2,8 +2,10 @@ import { decodeFullTableRow, encodeIndexKeyAndPayload } from "../codec/index-ent
 import {
   bytesToHex,
   decodeDataKeyHeader,
+  decodeFtsKeyHeader,
   decodeIndexKeyHeader,
   encodeDataTableSpan,
+  encodeFtsTableSpan,
   encodeGlobalIndexPrefix,
   encodeIndexTableSpan,
   encodeUniqueIndexPrefix,
@@ -15,12 +17,16 @@ import { ConstraintError } from "../errors";
 
 export const wholeSpace = { startKey: KEYSPACE_START, endKey: KEYSPACE_END };
 
-/** `d/`・`g/`・`u/` キーの表 ID と索引 ID (`d/` の行データは 0)、および符号化タプルの開始位置。 */
-export function header(key: Uint8Array) {
+/** `d/`・`f/`・`g/`・`u/` キーの表 ID・空間種別・索引 ID (`d/` の行データは 0、`f/` は -1)、およびタプル開始位置。 */
+export function header(key: Uint8Array):
+  | { readonly space: "d" | "f" | "g" | "u"; readonly tableId: number; readonly indexId: number; readonly tupleOffset: number }
+  | undefined {
   const d = decodeDataKeyHeader(key);
-  if (d) return { tableId: d.tableId, indexId: d.kind, tupleOffset: d.tupleOffset };
+  if (d) return { space: "d", tableId: d.tableId, indexId: d.kind, tupleOffset: d.tupleOffset };
+  const f = decodeFtsKeyHeader(key);
+  if (f) return { space: "f", tableId: f.tableId, indexId: -1, tupleOffset: f.tupleOffset };
   const g = decodeIndexKeyHeader(key);
-  if (g) return { tableId: g.tableId, indexId: g.indexId, tupleOffset: g.tupleOffset };
+  if (g) return { space: g.prefix === 0x67 ? "g" : "u", tableId: g.tableId, indexId: g.indexId, tupleOffset: g.tupleOffset };
   return undefined;
 }
 
@@ -30,10 +36,10 @@ export function indexSpan({ kind, tableId, indexId }: IndexSchema): KeySpan {
   return prefixSpan((kind === "global" ? encodeGlobalIndexPrefix : encodeUniqueIndexPrefix)(tableId, indexId));
 }
 
-/** 行の値から作る索引エントリ (`src/codec/index-entry.ts` の単一規約へ委譲)。 */
-export function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8Array): KvEntry {
-  const { key, value: payload } = encodeIndexKeyAndPayload(table, index, decodeFullTableRow(table, value));
-  return { key, value: payload };
+/** 行の値から作る索引エントリ (`src/codec/index-entry.ts` の単一規約へ委譲)。部分索引の非該当行は `null`。 */
+export function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8Array): KvEntry | null {
+  const ent = encodeIndexKeyAndPayload(table, index, decodeFullTableRow(table, value));
+  return ent ? { key: ent.key, value: ent.value } : null;
 }
 
 /** 一意索引 index の値が 2 行で重なったときの誤り。文面は SQLite と DML の検査 (exec/dml.ts) に揃える。 */
@@ -42,9 +48,14 @@ export function uniqueViolation(table: TableSchema, { keyColumns }: IndexSchema)
   return new ConstraintError("UNIQUE constraint failed: " + names.join(", "));
 }
 
-/** 表の全キー。行とローカル索引 (d/) と、グローバル索引 (g/)・一意索引 (u/) の 3 区間で、キーの順に並ぶ。 */
+/** 表の全キー。行とローカル索引 (d/)、FTS5 (f/)、グローバル索引 (g/)、一意索引 (u/) の 4 区間で、キーの順に並ぶ。 */
 export function tableSpans(tableId: number): KeySpan[] {
-  return [encodeDataTableSpan(tableId), encodeIndexTableSpan("global", tableId), encodeIndexTableSpan("unique", tableId)];
+  return [
+    encodeDataTableSpan(tableId),
+    encodeFtsTableSpan(tableId),
+    encodeIndexTableSpan("global", tableId),
+    encodeIndexTableSpan("unique", tableId),
+  ];
 }
 
 /**
@@ -64,6 +75,7 @@ export async function stagedIndexWrites(tx: TxnHandle, next: CatalogSnapshot): P
       if (header(key)?.indexId !== 0) continue;
       for (const index of added) {
         const entry = indexEntry(table, index, value);
+        if (!entry) continue;
         // 一意でない索引のキーと、NULL を含む一意キーには、主キーが付いているので重ならない。
         const token = bytesToHex(entry.key);
         if (unique.has(token)) throw uniqueViolation(table, index);

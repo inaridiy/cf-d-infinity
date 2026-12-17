@@ -517,3 +517,205 @@ module q4_red_unique_backfill_misses_dup { import uniqueDdl(fault = "timeOrder")
 module q4_red_unique_backfill_in_the_past { import uniqueDdl(fault = "past").* }
 // 旧キーの墓標を、エントリの持ち主を確かめずに書く。
 module q4_red_unique_deletes_foreign_entry { import uniqueDdl(fault = "foreign").* }
+
+// 部分一意索引 1 本のオンライン作成と取消・削除。
+// uniqueDdl の各行に述語真偽 p を加える (v=0 は行なしで p=false に正規化)。
+// 非一意の部分索引は p=false を「索引から見て行なし」と読めば上の ddl モジュールに帰着する。
+module uniquePartialDdl {
+  import phases.*
+  const fault: str
+  pure val workers = Set(1, 2)
+  pure val pks = Set(1, 2)
+  pure val vals = Set(1, 2)
+  type RowState = { v: int, p: bool }
+  type FillRow = { pk: int, v: int }
+  type Slot = { epoch: int, pk: int, v: int, p: bool }
+  pure val absentRow: RowState = { v: 0, p: false }
+  pure def lease(e: int): Slot = { epoch: e, pk: 0, v: 0, p: false }
+  pure def enforces(s: str): bool = Set("write_only", "reorg", "public").contains(s)
+  // 索引に入るキー (0 は非該当または行なし)。
+  pure def keyOf(v: int, p: bool): int = if (v > 0 and p) v else 0
+
+  var epoch: int
+  var cancelled: bool
+  var slots: int -> Slot
+  var rows: int -> RowState
+  var entries: int -> int
+  var fill: { todo: Set[int], page: Set[FillRow] }
+  var sweep: { todo: Set[int], hit: bool }
+  def stage(e) = phaseAt(e, cancelled)
+
+  action init = all {
+    epoch' = 1, cancelled' = false, slots' = workers.mapBy(w => lease(1)),
+    rows' = Map(0 -> absentRow, 1 -> { v: 1, p: true }, 2 -> absentRow),
+    entries' = 0.to(2).mapBy(k => 0),
+    fill' = { todo: Set(), page: Set() }, sweep' = { todo: vals, hit: false },
+  }
+  action renew(w: int, e: int): bool = all {
+    slots.get(w).pk == 0, slots' = slots.set(w, lease(e)),
+    epoch' = epoch, cancelled' = cancelled, rows' = rows, entries' = entries, fill' = fill, sweep' = sweep,
+  }
+  pure def touched(s, oldK, newK) =
+    (if (s == "absent") Set() else if (s == "delete_only") Set(oldK) else Set(oldK, newK)).exclude(Set(0))
+  def locks(w) = {
+    val op = slots.get(w)
+    val old = rows.get(op.pk)
+    if (op.pk == 0) Set() else touched(stage(op.epoch), keyOf(old.v, old.p), keyOf(op.v, op.p))
+  }
+  action prepare(w: int, pk: int, v: int, p: bool): bool = {
+    val s = stage(slots.get(w).epoch)
+    val old = rows.get(pk)
+    val oldK = keyOf(old.v, old.p)
+    val newK = keyOf(v, p)
+    // dml.ts:325 の自己同一キー除外ガード。故障時は old.p を確認せず v == old.v だけでスキップする。
+    val sameKeySkip =
+      if (s != "public" and fault == "sameValueSkipsCheck") (v == old.v)
+      else (newK == oldK)
+    all {
+      slots.get(w).epoch > 0, slots.get(w).pk == 0,
+      v > 0 or not(p),
+      v > 0 or old.v > 0,
+      workers.forall(o => slots.get(o).pk != pk and locks(o).intersect(touched(s, oldK, newK)) == Set()),
+      not(enforces(s)) or newK == 0 or sameKeySkip or entries.get(newK) == 0,
+      slots' = slots.set(w, { epoch: slots.get(w).epoch, pk: pk, v: v, p: p }),
+      epoch' = epoch, cancelled' = cancelled, rows' = rows, entries' = entries, fill' = fill, sweep' = sweep,
+    }
+  }
+  def overwritten(ks) = {
+    val stale = fill.page.filter(x => ks.contains(x.v))
+    { page: fill.page.exclude(stale), todo: fill.todo }
+  }
+  action commit(w: int): bool = {
+    val op = slots.get(w)
+    val s = stage(op.epoch)
+    val old = rows.get(op.pk)
+    val oldK = keyOf(old.v, old.p)
+    val newK = keyOf(op.v, op.p)
+    def own(k) = entries.get(k) == 0 or entries.get(k) == op.pk
+    val puts = Set(newK).filter(k => k > 0 and enforces(s) and own(k))
+    val skipDel = fault == "writeOnlySkipDel" and (s == "write_only" or s == "reorg") and
+      old.p and not(op.p) and op.v == old.v
+    val dels = Set(oldK).filter(k =>
+      k > 0 and not(skipDel) and (s == "delete_only" or (enforces(s) and k != newK and own(k))))
+    all {
+      op.pk > 0, slots' = slots.set(w, lease(op.epoch)),
+      rows' = rows.set(op.pk, { v: op.v, p: op.p }),
+      entries' = 0.to(2).mapBy(k => if (puts.contains(k)) op.pk else if (dels.contains(k)) 0 else entries.get(k)),
+      fill' = overwritten(puts.union(dels)), epoch' = epoch, cancelled' = cancelled, sweep' = sweep,
+    }
+  }
+  action abort(w: int): bool = all {
+    slots.get(w).pk > 0, slots' = slots.set(w, lease(slots.get(w).epoch)),
+    epoch' = epoch, cancelled' = cancelled, rows' = rows, entries' = entries, fill' = fill, sweep' = sweep,
+  }
+  action read(pk: int): bool = {
+    val r = rows.get(pk)
+    val include = r.v > 0 and (r.p or fault == "backfillExcluded")
+    all {
+      epoch == 4, fill.todo.contains(pk),
+      fill' = if (not(include)) { ...fill, todo: fill.todo.exclude(Set(pk)) }
+              else { ...fill, page: fill.page.union(Set({ pk: pk, v: r.v })) },
+      epoch' = epoch, cancelled' = cancelled, slots' = slots, rows' = rows, entries' = entries, sweep' = sweep,
+    }
+  }
+  action install(x: FillRow): bool = {
+    val now = entries.get(x.v)
+    val clash = now != 0 and now != x.pk
+    val done = if (now == x.pk) fill else overwritten(Set(x.v))
+    all {
+      epoch == 4, fill.page.contains(x),
+      workers.forall(w => not(locks(w).contains(x.v))),
+      cancelled' = (cancelled or clash), entries' = if (clash) entries else entries.set(x.v, x.pk),
+      fill' = if (clash) fill else { ...done, todo: done.todo.exclude(Set(x.pk)) },
+      epoch' = epoch, slots' = slots, rows' = rows, sweep' = sweep,
+    }
+  }
+  val sweeping = epoch >= 6 and stage(epoch) == "absent"
+  action clean(k: int): bool = all {
+    sweeping, entries' = entries.set(k, 0),
+    sweep' = { todo: sweep.todo.exclude(Set(k)), hit: sweep.hit or entries.get(k) != 0 },
+    epoch' = epoch, cancelled' = cancelled, slots' = slots, rows' = rows, fill' = fill,
+  }
+  val held = workers.map(w => slots.get(w).epoch).filter(e => e > 0)
+  action publish = {
+    val n = epoch + 1
+    all {
+      n <= (if (cancelled) 7 else 8), held.subseteq(Set(epoch)),
+      epoch != 4 or cancelled or fill.todo == Set(),
+      epoch' = n, fill' = { todo: if (n == 4) pks else Set(), page: Set() },
+      cancelled' = cancelled, slots' = slots, rows' = rows, entries' = entries, sweep' = sweep,
+    }
+  }
+  action step = any {
+    publish,
+    nondet k = vals.oneOf()
+    clean(k),
+    nondet pk = pks.oneOf()
+    nondet v = vals.oneOf()
+    any { read(pk), install({ pk: pk, v: v }) },
+    nondet w = workers.oneOf()
+    any {
+      renew(w, epoch), renew(w, 0), commit(w), abort(w),
+      nondet pk = pks.oneOf()
+      nondet v = 0.to(2).oneOf()
+      nondet p = Bool.oneOf()
+      prepare(w, pk, v, p),
+    },
+  }
+
+  def valid(s) = held.union(Set(epoch)).exists(e => stage(e) == s)
+  val duplicated = pks.exists(p => pks.exists(q =>
+    p < q and keyOf(rows.get(p).v, rows.get(p).p) > 0 and
+    keyOf(rows.get(p).v, rows.get(p).p) == keyOf(rows.get(q).v, rows.get(q).p)))
+  val uniqueEnforced = not(valid("public") and duplicated)
+  val entriesSound = stage(epoch) == "absent" or
+    vals.forall(k => entries.get(k) == 0 or
+      keyOf(rows.get(entries.get(k)).v, rows.get(entries.get(k)).p) == k)
+  val publicIndexExact = not(valid("public")) or
+    (entriesSound and pks.forall(pk =>
+      keyOf(rows.get(pk).v, rows.get(pk).p) == 0 or
+      entries.get(keyOf(rows.get(pk).v, rows.get(pk).p)) == pk))
+  val closed = sweeping and sweep.todo == Set()
+  val absentIndexEmpty = not(closed) or vals.forall(k => entries.get(k) == 0)
+  val safe = uniqueEnforced and entriesSound and publicIndexExact and absentIndexEmpty
+  // witness: 同じ値 v を持つ p=true 行と p=false 行が共存したまま public に到達する。
+  val noPublicWithFlip = not(stage(epoch) == "public" and not(cancelled) and
+    rows.get(1).v > 0 and rows.get(1).v == rows.get(2).v and rows.get(1).p != rows.get(2).p)
+  // witness: p=true 同士の重複で取り消し、掃除後に 2 行が残る。
+  val noPartialDupCancel = not(cancelled and closed and sweep.hit and duplicated)
+}
+
+module q4_unique_partial_index {
+  import uniquePartialDdl(fault = "none").*
+  action lead(n: int): bool = all { epoch == n - 1, publish }
+  // reorg 中に行 1 を読んだ後、行 1 が true->false に反転し、行 2 が同じ v=1 で p=true に入る。
+  // 行 1 の墓標で page が無効化され、読み直しで行 1 はスキップされて public に到達する。
+  run flipDuringReorgTest = init.then(renew(2, 0)).then(lead(2)).then(renew(1, 2)).then(lead(3))
+    .then(renew(1, 3)).then(lead(4)).then(renew(1, 4)).then(read(1))
+    .then(prepare(1, 1, 1, false)).then(commit(1))
+    .expect(fill.page == Set() and entries.get(1) == 0)
+    .then(prepare(1, 2, 1, true)).then(commit(1))
+    .expect(entries.get(1) == 2)
+    .then(read(1)).then(read(2)).then(install({ pk: 2, v: 1 })).then(lead(5))
+    .expect(safe and not(noPublicWithFlip) and entries.get(1) == 2)
+  // p=true 同士の重複は cancel され、掃除後に 2 行とも残る。
+  run partialDupCancelTest = init.then(prepare(1, 2, 1, true)).then(commit(1))
+    .then(renew(2, 0)).then(lead(2)).then(renew(1, 2)).then(lead(3)).then(renew(1, 3))
+    .then(lead(4)).then(renew(1, 0)).then(read(1)).then(read(2))
+    .then(install({ pk: 1, v: 1 })).then(read(2)).then(install({ pk: 2, v: 1 }))
+    .expect(safe and cancelled).then(lead(5)).then(lead(6)).then(lead(7))
+    .then(clean(1)).then(clean(2)).expect(safe and not(noPartialDupCancel))
+  // write_only 中に同値の p=true 行が既にあるとき、p=false 行の false->true 反転は一意制約で断られる。
+  run flipToTrueRejectedTest = init.then(prepare(1, 2, 1, false)).then(commit(1))
+    .then(renew(2, 0)).then(lead(2)).then(renew(1, 2)).then(lead(3)).then(renew(1, 3))
+    .then(lead(4)).then(renew(1, 4)).then(read(1)).then(install({ pk: 1, v: 1 }))
+    .expect(entries.get(1) == 1)
+    .then(read(2)).then(lead(5))
+    .expect(safe and not(noPublicWithFlip))
+}
+// backfill が p=false の行を索引に入れてしまう。
+module q4_red_partial_backfill_includes_excluded { import uniquePartialDdl(fault = "backfillExcluded").* }
+// write_only/reorg 中の true->false 反転で旧エントリの削除を落とす。
+module q4_red_partial_write_only_skips_delete_on_flip { import uniquePartialDdl(fault = "writeOnlySkipDel").* }
+// dml.ts:325 の自己同一キー除外が old.p を確認せず、false->true の同値反転で一意検査を飛ばす。
+module q4_red_partial_same_value_skips_check { import uniquePartialDdl(fault = "sameValueSkipsCheck").* }
