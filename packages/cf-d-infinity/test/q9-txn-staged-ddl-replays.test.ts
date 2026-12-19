@@ -419,14 +419,18 @@ describe("Drizzle の表の作り直し", () => {
     }
   });
 
-  it("公開済みの表への索引作成が WAL の 1 バッチを超えれば資源の上限として断り、取引の外なら作れる", async () => {
+  it("公開済みの表への索引作成が 16 MiB コミット上限を超えれば資源の上限として断り、取引の外なら作れる", async () => {
     const { c } = cluster({ regions: 1 });
     try {
       await c.run((async () => {
         const e = worker(c);
         await e.run("CREATE TABLE u (id INTEGER PRIMARY KEY, v INTEGER, tag TEXT)");
-        for (let at = 0; at < 300; at += 100)
-          await e.run(`INSERT INTO u VALUES ${Array.from({ length: 100 }, (_, i) => `(${at + i}, 0, ?)`).join(", ")}`, Array.from({ length: 100 }, (_, i) => sqlText(String(at + i).padStart(5_000, "t"))));
+        // 300 行 × 30 KB (索引キー+値で約 18 MiB > MAX_REGION_COMMIT_BYTES 16 MiB)
+        for (let at = 0; at < 300; at += 50)
+          await e.run(
+            `INSERT INTO u VALUES ${Array.from({ length: 50 }, (_, i) => `(${at + i}, 0, ?)`).join(", ")}`,
+            Array.from({ length: 50 }, (_, i) => sqlText(String(at + i).padStart(30_000, "t"))),
+          );
         const m = worker(c);
         await m.run("BEGIN");
         await m.run("CREATE INDEX ut ON u (tag)");

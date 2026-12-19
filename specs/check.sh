@@ -202,6 +202,16 @@ check_q10() {
   witness "$q10.qnt" q10_fts_bm25 noParallelCrossStripe
   witness "$q10.qnt" q10_fts_bm25 noUpdateAndReplace
   tests "$q10.qnt" q10_fts_bm25
+
+  q11=q11_multipart_wal_toast
+  green "$q11.qnt" q11_multipart_wal safe
+  red "$q11.qnt" q11_red_partial_wal_part_flush walPartsComplete
+  red "$q11.qnt" q11_red_commit_missing_staged_chunk atomicMultiPartApply
+  red "$q11.qnt" q11_red_gc_prepared_staged_chunk atomicMultiPartApply
+  red "$q11.qnt" q11_red_gc_unflushed_tombstone tombstoneFlushedBeforeGc
+  witness "$q11.qnt" q11_multipart_wal noFullJourney
+  witness "$q11.qnt" q11_multipart_wal noIdempotentRetry
+  tests "$q11.qnt" q11_multipart_wal
 }
 
 q1=q1_mvcc_storage_gc

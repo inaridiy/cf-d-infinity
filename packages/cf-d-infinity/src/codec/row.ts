@@ -35,7 +35,7 @@ const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
 /** 符号なし LEB128 varint の符号化サイズ (バイト数) を返す。 */
-function uvarintSize(n: number): number {
+export function uvarintSize(n: number): number {
   let v = n >>> 0;
   let size = 1;
   while (v >= 0x80) {
@@ -246,6 +246,34 @@ export function decodeRow(bytes: Uint8Array): SqlValue[] {
 
   if (pos !== bytes.length) {
     throw new Error(`corrupted row: ${bytes.length - pos} trailing byte(s)`);
+  }
+  return out;
+}
+
+/**
+ * 複数の `encodeRow` 出力を 1 つの `encodeRow` バイナリへ結合する (multi-part WAL のパート統合用)。
+ * パートが 1 つだけなら追加コピーなしでそのまま返す。
+ */
+export function mergeEncodedRows(parts: readonly Uint8Array[]): Uint8Array {
+  if (parts.length === 0) return Uint8Array.of(0);
+  if (parts.length === 1) return parts[0]!;
+  let totalCols = 0;
+  let totalPayloadBytes = 0;
+  const payloads: Uint8Array[] = new Array(parts.length);
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    const header = readUvarint(part, 0);
+    totalCols += header.value;
+    const payload = part.subarray(header.nextOffset);
+    payloads[i] = payload;
+    totalPayloadBytes += payload.byteLength;
+  }
+  const out = new Uint8Array(uvarintSize(totalCols) + totalPayloadBytes);
+  let pos = writeUvarint(out, 0, totalCols);
+  for (let i = 0; i < payloads.length; i++) {
+    const p = payloads[i]!;
+    out.set(p, pos);
+    pos += p.byteLength;
   }
   return out;
 }

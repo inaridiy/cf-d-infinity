@@ -611,13 +611,17 @@ it("SAVEPOINT で撤回した最大 IPK を除いて、同一取引の次の採�
   c.close();
 });
 
-it("WAL が束縛の上限を超える 2PC を決定前に中止する", async () => {
+it("コミット合計が 16 MiB 上限を超える 2PC を決定前に中止する", async () => {
   const c = new SimCluster({ regions: 2 });
   const tx = await c.client.begin();
-  const value = new Uint8Array(1_100_000);
-  tx.stageWrites([put(y), { kind: "put", key: x, value }, { kind: "put", key: Uint8Array.of(2), value }]);
+  const value = new Uint8Array(1_000_000);
+  // r0 に 17 MiB (> MAX_REGION_COMMIT_BYTES = 16 MiB) + r1 に 1 行の 2PC
+  tx.stageWrites([
+    put(y),
+    ...Array.from({ length: 17 }, (_, i) => ({ kind: "put" as const, key: Uint8Array.of(0, i + 1), value })),
+  ]);
   await expect(tx.commit()).rejects.toThrow(ResourceLimitError);
-  for (const id of ["r0","r1"]) {
+  for (const id of ["r0", "r1"]) {
     expect(c.region(id).hasIntents()).toBe(false);
     expect(c.region(id).store.seq).toBe(0);
   }

@@ -283,6 +283,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       while (region.store.gcOldestGeneration(retention, pin)) done.dropped++;
       done.tombstones = region.store.gcTombstones();
       done.ended = region.gcEndedTxns();
+      region.gcStagedWrites();
     } catch (e) {
       if (!(e instanceof NotOwnerError)) throw e;
     }

@@ -157,6 +157,7 @@ export class RegionMaintenance {
         while (dropped < this.gcLimit && region.store.gcOldestGeneration(retention, pin)) dropped++;
         tombstones = region.store.gcTombstones(this.gcLimit);
         ended = region.gcEndedTxns(undefined, this.gcLimit);
+        region.gcStagedWrites();
         if (this.opts.meta && (sst !== null || wall >= (this.get("r2_gc_due_ms") ?? wall) || this.settled(wall))) {
           const collected = await collectRegionGarbage({ rpc, meta: this.opts.meta(), r2 }, regionId);
           r2Deleted = collected.deleted;
@@ -186,7 +187,7 @@ export class RegionMaintenance {
     }
     const lastActive = this.get("last_active_ms") ?? wall;
     const horizon = Math.max(this.retentionMs, OUTCOME_RETENTION_MS) + this.idleTickMs;
-    return wall - lastActive >= horizon && !region.store.backfillPin && !region.r2Ancestors().length;
+    return wall - lastActive >= horizon && !region.store.backfillPin && !region.r2Ancestors().length && !region.hasStagedWrites();
   }
 
   /** 次のアラームの時刻。tick の後と、tick が失敗したとき (再試行) に使う。 */
