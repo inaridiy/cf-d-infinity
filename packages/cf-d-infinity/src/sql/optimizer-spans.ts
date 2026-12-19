@@ -54,6 +54,31 @@ import { combineConjuncts, splitConjuncts } from "./optimizer-logical";
 
 /** `IN (...)` リストから展開する区間/点キーの上限 (単一 RPC サイズと複数列直積を安全に抑える)。 */
 const MAX_IN_SPAN_EXPANSION = 2_048;
+/** IN リスト展開で生成するスパン/キーの合計バイト数上限 (256 KiB)。長大 TEXT の IN によるメモリ膨張を防ぐ (Audit 1 P3-5)。 */
+const MAX_IN_SPAN_BYTES = 256 * 1024;
+
+function estimateSqlValueKeyBytes(v: SqlValue): number {
+  if (v === null) return 2;
+  if (v.tag === "text") return v.value.length * 3 + 4;
+  if (v.tag === "blob") return v.value.byteLength + 4;
+  return 12;
+}
+
+function canExpandInValues(
+  values: readonly SqlValue[] | undefined,
+  existingPrefixes: readonly Uint8Array[],
+  maxSpans: number,
+  maxBytes: number = MAX_IN_SPAN_BYTES,
+): values is SqlValue[] {
+  if (!values || values.length === 0) return false;
+  if (existingPrefixes.length * values.length > maxSpans) return false;
+  let prefixBytes = 0;
+  for (const p of existingPrefixes) prefixBytes += p.byteLength;
+  let valBytes = 0;
+  for (const v of values) valBytes += estimateSqlValueKeyBytes(v);
+  // 各スパンは startKey / endKey の 2 本分のバイト列を持つ。
+  return (prefixBytes * values.length + valBytes * existingPrefixes.length) * 2 <= maxBytes;
+}
 
 interface ColConstraint {
   eq?: SqlValue;
@@ -722,6 +747,7 @@ function buildSpansForKeySpecs(
   slotToScanIdx: ReadonlyMap<number, number>,
   constraints: ReadonlyMap<string, ColConstraint>,
   maxSpans: number = MAX_IN_SPAN_EXPANSION,
+  maxBytes: number = MAX_IN_SPAN_BYTES,
 ): {
   spans: KeySpan[];
   matchedCols: number;
@@ -761,7 +787,7 @@ function buildSpansForKeySpecs(
       matchedCols++;
       continue;
     }
-    if (c.inValues && c.inValues.length > 0 && prefixes.length * c.inValues.length <= maxSpans) {
+    if (canExpandInValues(c.inValues, prefixes, maxSpans, maxBytes)) {
       const next: Uint8Array[] = [];
       const nextTuples: SqlValue[][] | null = tuples && !c.inValues.some(isNullOrNaN) ? [] : null;
       for (let pi = 0; pi < prefixes.length; pi++) {
@@ -923,8 +949,8 @@ export function selectAccessPathForScan(
         ? [pk0Con.eq]
         : pk0Con?.isNull
           ? [null]
-          : pk0Con?.inValues && pk0Con.inValues.length <= MAX_IN_SPAN_EXPANSION
-            ? pk0Con.inValues
+          : canExpandInValues(pk0Con?.inValues, [new Uint8Array(16)], MAX_IN_SPAN_EXPANSION, MAX_IN_SPAN_BYTES)
+            ? pk0Con!.inValues
             : null;
 
     if (pk0Values !== null) {
@@ -932,6 +958,7 @@ export function selectAccessPathForScan(
       let totalMatched = 1;
       let isPoint = true;
       const tailMaxSpans = Math.max(1, Math.floor(MAX_IN_SPAN_EXPANSION / pk0Values.length));
+      const tailMaxBytes = Math.max(1024, Math.floor(MAX_IN_SPAN_BYTES / pk0Values.length));
       for (const v0 of pk0Values) {
         const slot = slot16Of(v0, pk0.collation);
         const hdr = encodeDataSlotPrefix(table.tableId, slot);
@@ -948,6 +975,7 @@ export function selectAccessPathForScan(
             slotToScanIdx,
             pkConstraints,
             tailMaxSpans,
+            tailMaxBytes,
           );
           if (!tailRes.impossible) {
             spans.push(...tailRes.spans);
@@ -1002,14 +1030,15 @@ export function selectAccessPathForScan(
           ? [c0Con.eq]
           : c0Con?.isNull
             ? [null]
-            : c0Con?.inValues && c0Con.inValues.length <= MAX_IN_SPAN_EXPANSION
-              ? c0Con.inValues
+            : canExpandInValues(c0Con?.inValues, [new Uint8Array(16)], MAX_IN_SPAN_EXPANSION, MAX_IN_SPAN_BYTES)
+              ? c0Con!.inValues
               : null;
       if (!c0Vals) continue;
 
       const spans: KeySpan[] = [];
       let matchedCols = 1;
       const tailMaxSpans = Math.max(1, Math.floor(MAX_IN_SPAN_EXPANSION / c0Vals.length));
+      const tailMaxBytes = Math.max(1024, Math.floor(MAX_IN_SPAN_BYTES / c0Vals.length));
       for (const v0 of c0Vals) {
         const slot = slot16Of(v0, c0.collation);
         const hdr = encodeLocalIndexPrefix(table.tableId, slot, index.indexId);
@@ -1020,6 +1049,7 @@ export function selectAccessPathForScan(
           slotToScanIdx,
           idxConstraints,
           tailMaxSpans,
+          tailMaxBytes,
         );
         if (!tailRes.impossible) {
           spans.push(...tailRes.spans);
@@ -1156,7 +1186,8 @@ function canProbeColumnWithAffinity(colAff: Affinity, cmpAff: "NUMERIC" | "TEXT"
 }
 
 /**
- * 等値結合の右側ベース表スキャンに対して、`IndexLookupJoin` で使える最も選択的な PK / 公開済み非部分索引を選ぶ。
+ * 等値結合の右側ベース表スキャンに対して、`IndexLookupJoin` で使える最も選択的な PK / 公開済み索引を選ぶ
+ * (部分索引は右側の静的述語が `index.whereExpr` を含意するときのみ候補にする)。
  * 右側単体の定数述語で既に 1 点 PK/一意索引引きが決まっている場合は null を返し、既存の HashJoin を維持する。
  */
 export function selectLookupAccessForJoin(

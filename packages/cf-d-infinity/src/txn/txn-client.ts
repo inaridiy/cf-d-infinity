@@ -99,6 +99,8 @@ export interface TxnServices {
   readonly maxClockOffsetMs?: number;
   /** 読取が、未決定の書込の決着を待つ時間の上限 (ms)。intent の期限の半分を超えない。 */
   readonly readWaitBudgetMs?: number;
+  /** true のとき取引内点読取キャッシュ (pointCache) を無効化する (再読取検証・テスト用)。 */
+  readonly disablePointCache?: boolean;
   readonly faults?: TxnFaults & DdlFaults;
 }
 
@@ -430,13 +432,27 @@ class DistributedTxnHandle implements TxnHandle {
     this.pointCacheBytes = 0;
   }
   private cachePoint(id: string, value: Uint8Array | null, recorded: boolean) {
+    if (this.services.disablePointCache) return;
     const existing = this.pointCache.get(id);
     if (existing) {
       if (recorded) existing.recorded = true;
+      // LRU: 参照済みエントリを末尾へ昇格する。
+      this.pointCache.delete(id);
+      this.pointCache.set(id, existing);
       return;
     }
     const sz = value?.byteLength ?? 0;
     if (sz > MAX_POINT_CACHE_VALUE_BYTES) return;
+    // LRU 退去: 古い外側走査行を追い出して直近のホットキーを保持する (Audit 1 P3-1)。
+    while (
+      this.pointCache.size > 0 &&
+      (this.pointCache.size >= MAX_POINT_CACHE_ENTRIES || this.pointCacheBytes + sz > MAX_POINT_CACHE_BYTES)
+    ) {
+      const oldest = this.pointCache.entries().next().value;
+      if (!oldest) break;
+      this.pointCache.delete(oldest[0]);
+      this.pointCacheBytes -= oldest[1].value?.byteLength ?? 0;
+    }
     if (this.pointCache.size >= MAX_POINT_CACHE_ENTRIES || this.pointCacheBytes + sz > MAX_POINT_CACHE_BYTES) return;
     this.pointCache.set(id, { value: value ? value.slice() : null, recorded });
     this.pointCacheBytes += sz;
@@ -446,8 +462,11 @@ class DistributedTxnHandle implements TxnHandle {
     key: Uint8Array,
     opts: ReadOptions,
   ): { readonly hit: true; readonly value: Uint8Array | null } | undefined {
+    if (this.services.disablePointCache) return undefined;
     const entry = this.pointCache.get(id);
     if (!entry) return undefined;
+    this.pointCache.delete(id);
+    this.pointCache.set(id, entry);
     if (!entry.recorded && opts.recordReadSpan !== false) {
       this.handOver([point(key)], opts);
       entry.recorded = true;

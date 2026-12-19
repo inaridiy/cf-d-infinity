@@ -305,7 +305,7 @@ export interface CoprocessorTopNSpec {
   readonly limit: number;
 }
 
-/** IndexLookupJoin の探索先 (PK または公開済み非部分索引) の先頭キー列への束縛元。 */
+/** IndexLookupJoin の探索先 (PK または公開済み索引。部分索引は静的述語含意時のみ) の先頭キー列への束縛元。 */
 export type LookupKeySource =
   | { readonly kind: "join_key"; readonly joinKeyIdx: number }
   | { readonly kind: "const"; readonly value: SqlValue };
@@ -313,7 +313,7 @@ export type LookupKeySource =
 /** IndexLookupJoin の右側探索計画。 */
 export interface JoinLookupTarget {
   readonly table: TableSchema;
-  /** 未指定なら主キー (`d/`)、指定時は公開済み非部分索引 (`local` / `global` / `unique`)。 */
+  /** 未指定なら主キー (`d/`)、指定時は公開済み索引 (`local` / `global` / `unique`。部分索引は静的述語含意時のみ)。 */
   readonly index?: IndexSchema;
   /** 索引または PK の先頭から連続するキー列の束縛元 (最低 1 つは `join_key`)。 */
   readonly keySources: readonly LookupKeySource[];

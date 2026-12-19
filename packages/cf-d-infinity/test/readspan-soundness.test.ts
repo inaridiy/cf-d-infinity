@@ -345,4 +345,84 @@ describe("ReadSpan soundness, minimal DML spans, and Savepoint write-skew oracle
 
     await engine.run("COMMIT");
   });
+
+  it("verifies ReadSpan soundness for IndexLookupJoin, IN > 64, partial index, FTS5 Top-K, and UPSERT/DML paths (Audit 1 P3-2)", async () => {
+    const baseClient = new InMemTxnClient({ regionSpans: VIRTUAL_REGION_SPANS, maxBatchRows: 3 });
+    const setup = new SqlEngine(baseClient);
+    for (const sql of [
+      "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, tag TEXT, grp INTEGER)",
+      "CREATE INDEX a_grp ON a (grp)",
+      "CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, u TEXT UNIQUE, v INTEGER, st TEXT)",
+      "CREATE INDEX b_k ON b (k)",
+      "CREATE INDEX b_part ON b (v) WHERE st = 'on'",
+      "CREATE TABLE c (t TEXT NOT NULL, s INTEGER NOT NULL, lbl TEXT, PRIMARY KEY (t, s)) WITHOUT ROWID",
+      "CREATE INDEX c_lbl ON c (t, lbl)",
+      "CREATE TABLE h (a TEXT UNIQUE, b TEXT UNIQUE, c INTEGER)",
+      "CREATE VIRTUAL TABLE f USING fts5(title, body, tag UNINDEXED)",
+    ]) {
+      await setup.run(sql);
+    }
+    const rowsA: string[] = [];
+    const rowsB: string[] = [];
+    const rowsC: string[] = [];
+    const rowsF: string[] = [];
+    const rowsH: string[] = [];
+    for (let i = 1; i <= 40; i++) {
+      rowsA.push(`(${i}, ${i % 12}, 'u${i % 15}', ${i % 5})`);
+      rowsB.push(`(${i}, ${i % 10}, 'u${i}', ${i % 4}, '${i % 3 === 0 ? "on" : "off"}')`);
+      rowsC.push(`('u${i % 8}', ${i}, 'l${i % 6}')`);
+      rowsF.push(
+        `(${i}, '${["alpha", "beta", "gamma"][i % 3]} doc', '${["alpha beta", "beta gamma delta", "alpha alpha", "delta"][i % 4]}', 'u${i % 15}')`,
+      );
+      rowsH.push(`('a${i}', 'b${i}', ${i})`);
+    }
+    await setup.run(`INSERT INTO a VALUES ${rowsA.join(",")}`);
+    await setup.run(`INSERT INTO b VALUES ${rowsB.join(",")}`);
+    await setup.run(`INSERT INTO c VALUES ${rowsC.join(",")}`);
+    await setup.run(`INSERT INTO f (rowid, title, body, tag) VALUES ${rowsF.join(",")}`);
+    await setup.run(`INSERT INTO h VALUES ${rowsH.join(",")}`);
+
+    const stmts: string[] = [
+      // IndexLookupJoin: PK 厳密点 / unique 厳密点 / global 接頭辞 / 複合 PK 接頭辞 / local 索引 / LEFT / 残余
+      "SELECT a.id, b.v FROM a JOIN b ON b.id = a.x WHERE a.grp = 1 ORDER BY a.id",
+      "SELECT a.id, b.v FROM a LEFT JOIN b ON b.id = a.x + 100 WHERE a.grp = 1 ORDER BY a.id",
+      "SELECT a.id, b.id FROM a JOIN b ON b.u = a.tag WHERE a.grp = 2 ORDER BY a.id",
+      "SELECT a.id, b.id FROM a LEFT JOIN b ON b.u = a.tag || 'zz' WHERE a.grp = 2 ORDER BY a.id",
+      "SELECT a.id, b.id FROM a JOIN b ON b.k = a.x WHERE a.grp = 3 ORDER BY a.id, b.id",
+      "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.x + 50 WHERE a.grp = 3 ORDER BY a.id, b.id",
+      "SELECT a.id, c.s FROM a JOIN c ON c.t = a.tag WHERE a.grp = 4 ORDER BY a.id, c.s",
+      "SELECT a.id, c.s FROM a JOIN c ON c.t = a.tag AND c.lbl = 'l1' WHERE a.grp = 4 ORDER BY a.id, c.s",
+      "SELECT a.id, c.s FROM a LEFT JOIN c ON c.t = a.tag AND c.s = a.id WHERE a.id IN (3, 9, 27) ORDER BY a.id",
+      "SELECT a.id, b.id FROM a JOIN b ON b.k = a.x AND b.v > a.grp WHERE a.id BETWEEN 5 AND 9 ORDER BY 1, 2",
+      "SELECT a.id, b.v FROM a JOIN b ON b.v = a.grp AND b.st = 'on' WHERE a.id IN (1, 2) ORDER BY 1, 2",
+      // IN > 64 / unique 点キー / 部分索引
+      `SELECT id, v FROM b WHERE u IN (${Array.from({ length: 80 }, (_, i) => `'u${i * 3}'`).join(",")}) ORDER BY id`,
+      `SELECT id FROM b WHERE k IN (${Array.from({ length: 70 }, (_, i) => i * 7).join(",")}) ORDER BY id`,
+      `SELECT t, s FROM c WHERE t IN (${Array.from({ length: 66 }, (_, i) => `'u${i * 5}'`).join(",")}) AND s > 20 ORDER BY t, s`,
+      "SELECT id, v FROM b WHERE st = 'on' AND v >= 2 ORDER BY id",
+      "SELECT id FROM b WHERE st = 'on' ORDER BY id",
+      // FTS5 Top-K
+      "SELECT rowid, tag FROM f WHERE f MATCH 'alpha OR delta' ORDER BY rank, rowid LIMIT 3",
+      "SELECT rowid, tag FROM f WHERE f MATCH 'beta' AND tag IN ('u1','u2','u3') ORDER BY bm25(f), rowid LIMIT 2 OFFSET 1",
+      "SELECT f.rowid, a.id FROM f JOIN a ON a.id = f.rowid WHERE f MATCH 'gamma' ORDER BY rank, f.rowid LIMIT 4",
+      "SELECT f.rowid, b.id FROM f LEFT JOIN b ON b.u = f.tag WHERE f MATCH 'alpha' ORDER BY rank, f.rowid LIMIT 5",
+      // DML: 遅延採番 / DO NOTHING 行読取省略 / 短絡 / 未変更索引省略
+      "INSERT INTO h (a, b, c) VALUES ('a3', 'zz', 0) ON CONFLICT (a) DO NOTHING",
+      "INSERT INTO h (a, b, c) VALUES ('new', 'b7', 0) ON CONFLICT (b) DO NOTHING",
+      "INSERT INTO h (a, b, c) VALUES ('new', 'new', 0) ON CONFLICT (a) DO NOTHING RETURNING a, b",
+      "INSERT OR IGNORE INTO h (a, b, c) VALUES ('a3', 'b9', 0), ('q', 'q', 1)",
+      "INSERT INTO h (a, b, c) VALUES ('a3', 'b9', 0) ON CONFLICT (a) DO UPDATE SET c = c + 1 RETURNING a, c",
+      "INSERT INTO h (a, b, c) VALUES ('a3', 'b9', 0)",
+      "INSERT INTO b (k, u, v, st) VALUES (1, 'u5', 1, 'on') ON CONFLICT (u) DO NOTHING",
+      "INSERT INTO b (k, u, v, st) VALUES (1, 'u5', 1, 'on') ON CONFLICT (u) DO UPDATE SET v = excluded.v + b.id RETURNING id, v",
+      "UPDATE b SET st = 'on' WHERE id = 4 RETURNING id, st",
+      "UPDATE b SET k = k WHERE id = 4 RETURNING id",
+      "UPDATE h SET c = c + 1 WHERE a = 'a5' RETURNING a, c",
+      "UPDATE OR REPLACE h SET b = 'b6' WHERE a = 'a5'",
+      "UPDATE OR IGNORE h SET b = 'b6' WHERE a IN ('a5','a7')",
+    ];
+    for (const sql of stmts) {
+      await assertReadSpanSoundness(baseClient, sql, { sortMode: "rowsort" });
+    }
+  });
 });
