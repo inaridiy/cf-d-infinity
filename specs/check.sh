@@ -223,6 +223,30 @@ check_q10() {
   witness "$q11.qnt" q11_toast_overflow noToastFullJourney
   witness "$q11.qnt" q11_toast_overflow noHistoricalReadAfterUpdate
   tests "$q11.qnt" q11_toast_overflow
+
+  q2b=q2b_single_writer_fence
+  green "$q2b.qnt" "$q2b" safe
+  red "$q2b.qnt" q2b_red_sw_commit_at_prep_ts serializable
+  red "$q2b.qnt" q2b_red_sw_validate_ignores_intent serializable
+  red "$q2b.qnt" q2b_red_sw_validate_skips_clock serializable
+  red "$q2b.qnt" q2b_red_sw_ignores_observed_clock strictExternalOrder
+  red "$q2b.qnt" q2b_red_sw_commit_after_abort atomicOutcome
+  red "$q2b.qnt" q2b_red_sw_refresh_ignores_ddl_fence ddlFenceSafe
+  witness "$q2b.qnt" "$q2b" noSwCommit
+  witness "$q2b.qnt" "$q2b" noSwAbortRace
+  witness "$q2b.qnt" "$q2b" noDisjointStrict
+  tests "$q2b.qnt" "$q2b"
+
+  q2c=q2c_implicit_txdo_reg
+  green "$q2c.qnt" "$q2c" safe
+  red "$q2c.qnt" q2c_red_forget_inside_commit_and_finalize idempotentCommitReply
+  red "$q2c.qnt" q2c_red_commit_ignores_expiry atomicOutcome
+  red "$q2c.qnt" q2c_red_gc_abort_tombstone_early atomicOutcome
+  red "$q2c.qnt" q2c_red_trust_caller_clock atomicOutcome
+  red "$q2c.qnt" q2c_red_non_monotonic_tx_clock atomicOutcome
+  witness "$q2c.qnt" "$q2c" noLostReplyRecovery
+  witness "$q2c.qnt" "$q2c" noEarlyDrainAbort
+  tests "$q2c.qnt" "$q2c"
 }
 
 q1=q1_mvcc_storage_gc

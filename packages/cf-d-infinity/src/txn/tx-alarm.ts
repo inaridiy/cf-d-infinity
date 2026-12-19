@@ -140,6 +140,10 @@ export class TxAlarmMultiplexer {
     this.failed.add(txId);
     this.arm(this.base.now() + this.retryIntervalMs);
   }
+  /** 暗黙登録の commitAndFinalize / aborted 墓標など、register を経ずに tx_records が増えた際に GC アラームを起こす。 */
+  noteDecidedRecord() {
+    this.arm(this.base.now() + this.gcIntervalMs);
+  }
 
   private drive(txId: string): Promise<boolean> {
     const running = this.inflight.get(txId);

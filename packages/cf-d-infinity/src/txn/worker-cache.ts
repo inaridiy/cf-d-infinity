@@ -16,6 +16,10 @@ import { compareHlc, type HlcBytes } from "../hlc";
 import type { MetaRpc } from "../meta/meta-kernel";
 import type { Runtime } from "../runtime";
 import { INT64_MAX } from "../value";
+import { DEFAULT_TX_STRIPES, txStripeIndex } from "./txdo";
+
+/** ストライプあたりピギーバック forget 待ちリングバッファ上限。溢れた端数は TxDO アラームの gcDecidedTxns が回収する。 */
+const MAX_PENDING_FORGETS_PER_STRIPE = 64;
 
 /** 自動採番のために 1 回で予約する rowid の数。 */
 export const ROWID_BLOCK_SIZE = 1024;
@@ -161,6 +165,8 @@ export interface WorkerCacheOptions {
   /** 借用の持ち主の名前。Worker ごとに違うこと。 */
   readonly workerId?: string;
   readonly catalogLeaseMs?: number;
+  /** TxDO ストライプ数 (既定 DEFAULT_TX_STRIPES = 64)。ピギーバック forget のバケット分割に使う。 */
+  readonly txStripes?: number;
 }
 
 function routeOrder(rs: readonly RegionDescriptor[]): number {
@@ -174,10 +180,14 @@ export class WorkerCache {
   readonly routes: Copy<RegionDescriptor[]>;
   readonly rowids: RowidBlocks;
   private seen?: HlcBytes;
+  private readonly txStripes: number;
+  private readonly pendingForgets = new Map<number, string[]>();
 
   constructor(meta: MetaRpc, runtime: Runtime, options: WorkerCacheOptions = {}) {
     const ttlMs = options.catalogLeaseMs ?? DEFAULT_CATALOG_LEASE_MS;
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1) throw RangeError("catalogLeaseMs");
+    this.txStripes = options.txStripes ?? DEFAULT_TX_STRIPES;
+    if (!Number.isSafeInteger(this.txStripes) || this.txStripes < 1) throw RangeError("txStripes");
     this.catalog = new CatalogLease(meta, runtime, options.workerId ?? runtime.uuid(), ttlMs);
     this.routes = new Copy(
       () => meta.routes(),
@@ -196,5 +206,23 @@ export class WorkerCache {
   }
   observe(ts: HlcBytes) {
     if (!this.seen || compareHlc(ts, this.seen) > 0) this.seen = ts;
+  }
+  /** commitAndFinalize の応答を受領した txId を同一ストライプの次回呼出に相乗り回収させるため控える (Q2c)。 */
+  queueForget(txId: string) {
+    const stripe = txStripeIndex(txId, this.txStripes);
+    let q = this.pendingForgets.get(stripe);
+    if (!q) {
+      q = [];
+      this.pendingForgets.set(stripe, q);
+    }
+    if (q.length >= MAX_PENDING_FORGETS_PER_STRIPE) q.shift();
+    q.push(txId);
+  }
+  /** txId と同一ストライプに溜まった回収待ち txId を最大 max 件取り出す。 */
+  takeForgets(txId: string, max = 32): string[] {
+    const stripe = txStripeIndex(txId, this.txStripes);
+    const q = this.pendingForgets.get(stripe);
+    if (!q || !q.length) return [];
+    return q.splice(0, max);
   }
 }

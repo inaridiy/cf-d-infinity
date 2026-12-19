@@ -4,7 +4,7 @@
 // txId だけから同じ宛先 (`tx-stripe-<n>`) を計算できることが、予約に宛先を書き残さない前提である。呼び出し側ごとに数が
 // 食い違うと、決定済みの取引を尋ねられた別の TxDO が「記録なし = 中止」と答え、確定した取引が中止に見える (推定中止)。
 
-import { DEFAULT_TX_STRIPES, txStripeIndex, type TxDO, type TxRpc } from "./txdo";
+import { DEFAULT_TX_STRIPES, txStripeIndex, type CommitAndFinalizeRequest, type InquireOptions, type TxDO, type TxRpc } from "./txdo";
 
 /** TxDO の名前の接頭辞。DO の名前 (idFromName) にそのまま使う。 */
 export const TX_STRIPE_PREFIX = "tx-stripe-";
@@ -21,6 +21,7 @@ export type TxStripeTarget = {
   ) => Promise<ReturnType<TxDO[K]>>;
 } & {
   driveFinalize(txId: string, replyToClient?: boolean): Promise<void>;
+  commitAndFinalize(req: CommitAndFinalizeRequest): Promise<ReturnType<TxDO["decideCommit"]>>;
 };
 
 /** txId を固定数の TxDO へ振り分ける TxRpc。作った後は何も変えられない。 */
@@ -47,17 +48,20 @@ export class TxRouter implements TxRpc {
   decideCommit(txId: string, commitTs: Parameters<TxDO["decideCommit"]>[1]) {
     return this.to(txId).decideCommit(txId, commitTs);
   }
-  decideAbort(txId: string) {
-    return this.to(txId).decideAbort(txId);
+  decideAbort(txId: string, expiresAtMs?: number) {
+    return this.to(txId).decideAbort(txId, expiresAtMs);
   }
-  inquireOrAbortExpired(txId: string, nowMs: number) {
-    return this.to(txId).inquireOrAbortExpired(txId, nowMs);
+  inquireOrAbortExpired(txId: string, nowMs: number, opts?: InquireOptions) {
+    return this.to(txId).inquireOrAbortExpired(txId, nowMs, opts);
   }
   forget(txId: string) {
     return this.to(txId).forget(txId);
   }
   driveFinalize(txId: string, replyToClient?: boolean) {
     return this.to(txId).driveFinalize(txId, replyToClient);
+  }
+  commitAndFinalize(req: CommitAndFinalizeRequest) {
+    return this.to(req.txId).commitAndFinalize(req);
   }
 }
 Object.freeze(TxRouter);

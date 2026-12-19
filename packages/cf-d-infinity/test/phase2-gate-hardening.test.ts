@@ -15,7 +15,7 @@ import type { CatalogDdlMutation } from "../src/contracts/phase1";
 import { ConflictError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
-import { compareHlc, encodeHlc, nextHlcAfter, type HlcBytes } from "../src/hlc";
+import { compareHlc, DEFAULT_MAX_CLOCK_OFFSET_MS, encodeHlc, nextHlcAfter, type HlcBytes } from "../src/hlc";
 import type { MetaRpc } from "../src/meta/meta-kernel";
 import { buildRegionSst, hydrateFromSst } from "../src/r2/wal-sst";
 import { COMMIT_RETRY_BUDGET_MS, point, type PrepareRequest, type RegionKernel, type RegionRpc } from "../src/region/region-kernel";
@@ -627,7 +627,7 @@ describe("TxDO は、確定の再送が届き得る間だけ決定を残す", ()
         expect(await c.run(c.txRpc.decideCommit("a", commitTs))).toEqual(commitTs);
         await expect(c.run(c.txRpc.decideCommit("a", nextHlcAfter(commitTs)))).rejects.toThrow(ConflictError);
       }
-      await c.rt.advanceBy(TTL);
+      await c.rt.advanceBy(TTL + DEFAULT_MAX_CLOCK_OFFSET_MS);
       expect(c.tx.gcDecidedTxns(c.rt.now())).toBe(1);
       expect(c.storedTxRows()).toEqual({ records: 0, participants: 0 });
     } finally {
@@ -681,7 +681,7 @@ describe("TxDO は、確定の再送が届き得る間だけ決定を残す", ()
       })());
       await c.rt.drain();
       await c.run(c.restartTx());
-      await c.rt.advanceBy(COMMIT_RETRY_BUDGET_MS + 1_000);
+      await c.rt.advanceBy(COMMIT_RETRY_BUDGET_MS + DEFAULT_MAX_CLOCK_OFFSET_MS + 1_000);
       c.tx.gcDecidedTxns(c.rt.now());
       expect(c.storedTxRows()).toEqual({ records: 0, participants: 0 });
     } finally {

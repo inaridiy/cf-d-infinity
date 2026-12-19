@@ -191,10 +191,17 @@ describe("一意索引の作成と DML の交差", () => {
       const key = Uint8Array.of(0x75, 1);
       const value = encodeRow([sqlInt(10n), sqlInt(1n)]);
       const readTs = r.issue();
-      const prep = r.prepare2pc({ ...at, txId: "w", readTs, expiresAtMs: c.rt.now() + 1_000, readSpans: [{ startKey: key, endKey: Uint8Array.of(0x75, 2) }], writeOps: [] });
+      const expiresAtMs = c.rt.now() + 1_000;
+      const prep = r.prepare2pc({ ...at, txId: "w", readTs, expiresAtMs, readSpans: [{ startKey: key, endKey: Uint8Array.of(0x75, 2) }], writeOps: [] });
       expect(prep.ok).toBe(true);
       const batch = { ...at, readTs, entries: [{ key, value }], keyColumns: 1 };
-      expect(r.applyUniqueBackfillBatch(batch)).toEqual({ ok: false, status: "blocked_by_intent", blockingTxIds: ["w"], blockingRegionId: "r0" });
+      expect(r.applyUniqueBackfillBatch(batch)).toEqual({
+        ok: false,
+        status: "blocked_by_intent",
+        blockingTxIds: ["w"],
+        blockingRegionId: "r0",
+        blockingExpiresAtMs: { w: expiresAtMs },
+      });
       r.finalize2pc({ txId: "w", decision: "abort" });
       expect(r.applyUniqueBackfillBatch(batch)).toMatchObject({ ok: true, value: { stale: [], duplicate: null } });
       const { seq } = r.store;

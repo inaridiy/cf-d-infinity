@@ -51,7 +51,7 @@ import { sleep, type Runtime } from "../runtime";
 import { MAX_REGION_COMMIT_BYTES, MAX_SINGLE_KV_OP_BYTES } from "../storage/backend";
 import { encodedWriteOpBytes, inSpan as contains } from "../storage/mvcc-store";
 import { sqlInt } from "../value";
-import { assertReroutable, clip, drainPool, maxTs, MAX_REGION_CONCURRENCY, pushToResolve, rerouteDelayMs } from "./fan-out";
+import { assertReroutable, clip, drainPool, maxTs, MAX_REGION_CONCURRENCY, pushToResolve, rerouteDelayMs, SW_TX_PREFIX } from "./fan-out";
 import type { TxRpc } from "./txdo";
 import { WorkerCache } from "./worker-cache";
 
@@ -62,6 +62,8 @@ export interface TxnFaults {
   windowIgnoresLogical?: boolean;
   /** Q9: 取引の中の DDL の確定で、読んだ区間を検証しない。 */
   lostConcurrentWrite?: boolean;
+  /** Q2b: Single-Writer の prepareSingleWriter に、読取先で観測した最大時計を渡さない。 */
+  swIgnoresObservedClock?: boolean;
 }
 
 export interface TxnServices {
@@ -270,6 +272,8 @@ class DistributedTxnHandle implements TxnHandle {
   private limit?: HlcBytes;
   /** 初めて触れた時点の Region の時計。それより後の確定は取引の開始より後なので、以後の窓をここで打ち切る。 */
   private readonly clocks = new Map<string, HlcBytes>();
+  /** この取引が読取先で観測した HLC の最大値。Single-Writer の commitTs が先行確定を下回らないよう下限に渡す (Q2b)。 */
+  private maxSeenClock?: HlcBytes;
   /** readTs を決めるか引き上げる間だけ閉じる。その間は、新しい読取も値の受け渡しも始めない。 */
   private gate?: Promise<void>;
   /** allocateRowid が最後に空きを確かめたキー。直後の主キーの検査に同じ RPC を送らないために覚える。 */
@@ -353,12 +357,22 @@ class DistributedTxnHandle implements TxnHandle {
 
   // 確定と予約は Q2 の no-wait のまま、生きた取引に当たれば即座に中止する。待つのは読取だけで、読取は予約を持たずに
   // 待つので、互いに待ち合う輪はできない。決定済みなら、全参加者とカタログまで確定を進める。
-  private async resolveBlockers(ids: readonly string[], regionId?: string, wait = false) {
+  private async resolveBlockers(
+    ids: readonly string[],
+    regionId?: string,
+    wait = false,
+    expiresAtByTx?: Readonly<Record<string, number>>,
+  ) {
     const { runtime, intentTtlMs = DEFAULT_INTENT_TTL_MS } = this.services;
     const budget = Math.min(this.services.readWaitBudgetMs ?? DEFAULT_READ_WAIT_BUDGET_MS, intentTtlMs / 2);
     const giveUpAt = runtime.now() + (wait ? budget : 0);
     for (const txId of ids) {
-      for (let step = 1; !(await pushToResolve(this.services, txId, { regionId })); step = Math.min(step * 2, MAX_READ_WAIT_STEP_MS)) {
+      const expiresAtMs = expiresAtByTx?.[txId];
+      for (
+        let step = 1;
+        !(await pushToResolve(this.services, txId, { regionId, ...(expiresAtMs !== undefined ? { expiresAtMs } : {}) }));
+        step = Math.min(step * 2, MAX_READ_WAIT_STEP_MS)
+      ) {
         if (runtime.now() >= giveUpAt) throw new ConflictError("live intent");
         await sleep(runtime, Math.ceil(step * (0.5 + runtime.random() / 2)));
       }
@@ -389,7 +403,8 @@ class DistributedTxnHandle implements TxnHandle {
   private async resolving(run: () => Promise<Reply>, wait = false): Promise<Exclude<Reply, Blocked>> {
     for (let attempt = 0; attempt < 32; attempt++) {
       const result = await this.current(run);
-      if ("blockingTxIds" in result) await this.resolveBlockers(result.blockingTxIds, result.blockingRegionId, wait);
+      if ("blockingTxIds" in result)
+        await this.resolveBlockers(result.blockingTxIds, result.blockingRegionId, wait, result.blockingExpiresAtMs);
       else if ("blockingTxId" in result) await this.resolveBlockers([result.blockingTxId]);
       else return result;
     }
@@ -441,6 +456,10 @@ class DistributedTxnHandle implements TxnHandle {
       open();
     }
   }
+  private observeClock(ts?: HlcBytes) {
+    if (!ts) return;
+    if (!this.maxSeenClock || compareHlc(ts, this.maxSeenClock) > 0) this.maxSeenClock = ts;
+  }
   private start({ regionId }: RegionDescriptor, ts: HlcBytes) {
     const offset = this.services.maxClockOffsetMs ?? DEFAULT_MAX_CLOCK_OFFSET_MS;
     this.ts = ts;
@@ -450,6 +469,7 @@ class DistributedTxnHandle implements TxnHandle {
       this.limit = encodeHlc(physicalMs + offset, logical);
     }
     this.clocks.set(regionId, ts);
+    this.observeClock(ts);
   }
   /** target に初めて触れる読取が調べる窓の上端。窓が空なら undefined。 */
   private window({ r, met }: Target, at: HlcBytes): HlcBytes | undefined {
@@ -476,19 +496,22 @@ class DistributedTxnHandle implements TxnHandle {
       const { r } = target;
       const at = this.ts;
       const res = at
-        ? await this.current(() => send({ readTs: at, maxReadTs: this.window(target, at) }))
+        ? await this.current(() => send({ readTs: at, maxReadTs: this.window(target, at), wantClock: true }))
         : await this.exclusively(async () => {
-            const first = await this.current(() => send({ minReadTs: this.floor }));
+            const first = await this.current(() => send({ minReadTs: this.floor, wantClock: true }));
             // 予約に阻まれた場合も、この時刻で送り直す。待つのは最初に見た予約だけになる。
             this.start(r, first.readTs!);
             return first;
           });
       target.met = true;
-      if (res.clockTs && !this.clocks.has(r.regionId)) this.clocks.set(r.regionId, res.clockTs);
+      if (res.clockTs) {
+        if (!this.clocks.has(r.regionId)) this.clocks.set(r.regionId, res.clockTs);
+        this.observeClock(res.clockTs);
+      }
       if (res.status === "uncertainty_bump") await this.raise(res.bumpTs);
       else if (res.status === "blocked_by_intent") {
         if (++blocked > 32) throw new ConflictError("repeatedly blocked by intents");
-        await this.resolveBlockers(res.blockingTxIds, res.blockingRegionId, true);
+        await this.resolveBlockers(res.blockingTxIds, res.blockingRegionId, true, res.blockingExpiresAtMs);
       } else {
         while (this.gate) await this.gate;
         const readAt = at ?? res.readTs!;
@@ -510,29 +533,33 @@ class DistributedTxnHandle implements TxnHandle {
       this.clearPointCache();
     });
   }
-  // 呼出元に渡した区間を、読んだ全ての Region で検証する。
-  private async refresh(from: HlcBytes, to: HlcBytes): Promise<boolean> {
-    this.reads = normalize(this.reads);
-    this.unrecorded = normalize(this.unrecorded);
+  // 指定された区間を、所有する全 Region で [from, to] の不変性と時計の進行を検証する。
+  private async refreshSpans(from: HlcBytes, to: HlcBytes, spans: readonly KeySpan[]): Promise<boolean> {
     const split = (within: readonly KeySpan[], attempt: number) =>
       this.routes.flatMap((r) => {
-        const spans = clip(within, r.span);
-        return spans.length ? [{ r, spans, attempt }] : [];
+        const clipped = clip(within, r.span);
+        return clipped.length ? [{ r, spans: clipped, attempt }] : [];
       });
-    const jobs = split(normalize([...this.reads, ...this.unrecorded]), 0);
+    const jobs = split(spans, 0);
     let clean = true;
-    await drainPool(jobs, this.concurrency(), async ({ r, spans, attempt }) => {
+    await drainPool(jobs, this.concurrency(), async ({ r, spans: partSpans, attempt }) => {
       if (!clean) return;
-      const req = { ...this.epochs(r), readTs: from, bumpTs: to, spans };
+      const req = { ...this.epochs(r), readTs: from, bumpTs: to, spans: partSpans };
       try {
         const { value } = await this.resolving(() => this.services.rpc(r.regionId, "refresh", req), true);
         clean &&= value;
       } catch (e) {
         await this.reroute(e, attempt);
-        jobs.push(...split(spans, attempt + 1));
+        jobs.push(...split(partSpans, attempt + 1));
       }
     });
     return clean;
+  }
+  // 呼出元に渡した区間を、読んだ全ての Region で検証する。
+  private async refresh(from: HlcBytes, to: HlcBytes): Promise<boolean> {
+    this.reads = normalize(this.reads);
+    this.unrecorded = normalize(this.unrecorded);
+    return this.refreshSpans(from, to, normalize([...this.reads, ...this.unrecorded]));
   }
 
   // ---- 書込バッファ ----
@@ -1022,25 +1049,47 @@ class DistributedTxnHandle implements TxnHandle {
     const giveUpAt = runtime.now() + COMMIT_RETRY_BUDGET_MS;
     let commitTs: HlcBytes | undefined;
     let unknown = false;
+    let pendingOutcomeTxId = txId;
     for (let attempt = 0; !commitTs; attempt++) {
       const parts = this.partition(reads, writes, candidate !== undefined);
       const single = parts.length === 1 && !candidate;
+      const writeParts = parts.filter((p) => p.req.writeOps.length > 0);
+      const readOnlyParts = parts.filter((p) => p.req.writeOps.length === 0);
+      const singleWriter = !candidate && !single && writeParts.length === 1 && readOnlyParts.length > 0 && this.ts !== undefined;
+      let commitSent = single;
+      let attemptTxId = single ? txId : "";
       try {
         if (unknown) {
-          commitTs = await this.priorCommit(txId, writes[0]!.key);
+          commitTs = await this.priorCommit(pendingOutcomeTxId, writes[0]!.key);
           unknown = false;
           if (commitTs) break;
         }
-        commitTs = single
-          ? await this.commitOne(txId, parts[0]!)
-          : await this.commitMany(runtime.uuid(), parts, candidate);
+        if (single) {
+          commitTs = await this.commitOne(txId, parts[0]!);
+        } else if (singleWriter) {
+          attemptTxId = SW_TX_PREFIX + runtime.uuid();
+          commitTs = await this.commitSingleWriterPath(attemptTxId, writeParts[0]!, readOnlyParts, () => {
+            commitSent = true;
+          });
+        } else if (candidate !== undefined) {
+          commitTs = await this.commitMany(runtime.uuid(), parts, candidate);
+        } else {
+          commitTs = await this.commitManyFast(runtime.uuid(), parts);
+        }
       } catch (e) {
         if (e instanceof CommitOutcomeUnknownError) throw e;
         // 退役した親は結果も消している。適用後に応答を失ったのか、届く前に退役したのかは子だけが知っている。
-        if (single && e instanceof NotOwnerError && e.retiredOrUninitialized) unknown = true;
-        // 1PC は commit1pc 送出後に確定的な拒否以外の障害が起きたら結果不明として返す (二重適用の再試行を防ぐ)。
+        const singlePath = single || (singleWriter && commitSent);
+        if (singlePath && e instanceof NotOwnerError && e.retiredOrUninitialized) {
+          unknown = true;
+          pendingOutcomeTxId = attemptTxId;
+        } else if (singleWriter && commitSent && e instanceof RetryableSplitError) {
+          unknown = true;
+          pendingOutcomeTxId = attemptTxId;
+        }
+        // 1PC / Single-Writer 確定点送出後に確定的な拒否以外の障害が起きたら結果不明として返す (二重適用の再試行を防ぐ)。
         const reroutable = e instanceof NotOwnerError || e instanceof RetryableSplitError;
-        if (single && !reroutable && !isDefinitelyNotCommitted(e)) {
+        if (singlePath && !reroutable && !isDefinitelyNotCommitted(e)) {
           throw new CommitOutcomeUnknownError("commit outcome is unknown", { cause: e });
         }
         try {
@@ -1157,6 +1206,96 @@ class DistributedTxnHandle implements TxnHandle {
     const [staged] = await this.stageLargeParticipants(txId, [part], expiresAtMs);
     const { commitTs } = await this.resolving(() => this.services.rpc(staged!.regionId, "commit1pc", { ...staged!.req, txId }));
     return commitTs;
+  }
+  /**
+   * Single-Writer HLC Read-Fence (Q2b): 書込先が単一 Region W に閉じ、他は読取専用 R_i だけの分散取引。
+   * 1. W.prepareSingleWriter (W 自身の readSpans 検証 + commitTs = nextHlcAfter(prepTs) 固定 + W.HLC >= commitTs)
+   * 2. R_i.refresh(readTs, commitTs) を並列実行 (R_i 読取区間検証 + R_i.HLC >= commitTs + 非オンライン DDL 柵検査)
+   * 3. W.commitSingleWriter(commitTs) で単一合意点確定 (TxDO RPC 0 回・R_i 書込 0 回・3 RTT)
+   */
+  private async commitSingleWriterPath(
+    txId: string,
+    writePart: Participant,
+    readOnlyParts: readonly Participant[],
+    onCommitSent: () => void,
+  ): Promise<HlcBytes> {
+    const { rpc, runtime, faults } = this.services;
+    const expiresAtMs = runtime.now() + this.intentTtlMs;
+    const [stagedW] = await this.stageLargeParticipants(txId, [writePart], expiresAtMs);
+    const observedFloor =
+      faults?.swIgnoresObservedClock || !this.maxSeenClock
+        ? this.readTs
+        : maxTs([this.readTs, this.maxSeenClock]);
+    const minReadTs = stagedW!.req.minReadTs ? maxTs([stagedW!.req.minReadTs, observedFloor]) : observedFloor;
+    const { commitTs } = await this.resolving(() =>
+      rpc(stagedW!.regionId, "prepareSingleWriter", {
+        ...stagedW!.req,
+        minReadTs,
+        txId,
+        expiresAtMs,
+      }),
+    );
+    const readOnlySpans = normalize(readOnlyParts.flatMap((p) => p.req.readSpans));
+    let clean: boolean;
+    try {
+      clean = await this.refreshSpans(this.ts!, commitTs, readOnlySpans);
+    } catch (e) {
+      await rpc(stagedW!.regionId, "resolveSingleWriter", { txId, abort: true }).catch(() => {});
+      throw e;
+    }
+    if (!clean) {
+      await rpc(stagedW!.regionId, "resolveSingleWriter", { txId, abort: true }).catch(() => {});
+      throw new ConflictError("read span changed");
+    }
+    onCommitSent();
+    const res = await rpc(stagedW!.regionId, "commitSingleWriter", { txId, commitTs });
+    if (res.decision !== "commit") throw new ConflictError("single-writer transaction aborted");
+    return res.commitTs;
+  }
+  /**
+   * 通常 Multi-Writer 2PC (Q2c): 事前の tx.register を省き、全参加者 prepare2pc のあと
+   * 1 回の tx.commitAndFinalize で登録・確定・全参加者 finalize2pc 配達・前回分のピギーバック forget を行う (3 RTT)。
+   */
+  private async commitManyFast(txId: string, parts: Participant[]): Promise<HlcBytes> {
+    const { tx, runtime } = this.services;
+    const expiresAtMs = runtime.now() + this.intentTtlMs;
+    const stagedParts = await this.stageLargeParticipants(txId, parts, expiresAtMs);
+    let proposed: HlcBytes;
+    try {
+      proposed = await this.prepareAll(txId, stagedParts, { ddl: false, expiresAt: async () => expiresAtMs });
+    } catch (e) {
+      await this.abandonFast(txId, expiresAtMs, stagedParts).catch(() => {});
+      throw e;
+    }
+    const forgetTxIds = this.cache.takeForgets(txId);
+    try {
+      const commitTs = await tx.commitAndFinalize({
+        txId,
+        readTs: this.readTs,
+        commitTs: proposed,
+        participants: stagedParts.map((p) => p.regionId),
+        expiresAtMs,
+        ...(forgetTxIds.length ? { forgetTxIds } : {}),
+      });
+      this.cache.queueForget(txId);
+      return commitTs;
+    } catch (e) {
+      // 確定的な拒否 (ConflictError 等) なら未確定が保証されるので参加者の予約を掃除してから元エラーを返す。
+      if (isDefinitelyNotCommitted(e)) {
+        await this.abandonFast(txId, expiresAtMs, stagedParts).catch(() => {});
+        throw e;
+      }
+      // 確定点 (commitAndFinalize) 送出後の不明障害: 既に確定済みの可能性があるため結果不明とする。
+      throw new CommitOutcomeUnknownError("commit outcome is unknown", { cause: e });
+    }
+  }
+  /** 暗黙登録 2PC が未確定のまま中止された際、aborted 墓標を TxDO に立てて全参加者の予約を即時解放する。 */
+  private async abandonFast(txId: string, expiresAtMs: number, parts: readonly Participant[]): Promise<void> {
+    const { tx, rpc } = this.services;
+    await tx.decideAbort(txId, expiresAtMs);
+    await drainPool([...parts], MAX_REGION_CONCURRENCY, async ({ regionId }) => {
+      await rpc(regionId, "finalize2pc", { txId, decision: "abort" }).catch(() => {});
+    });
   }
   private async commitMany(txId: string, parts: Participant[], candidate?: string): Promise<HlcBytes> {
     const { tx, meta, runtime } = this.services;

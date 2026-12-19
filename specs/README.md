@@ -7,6 +7,8 @@ v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋�
 |---|---|---|
 | `q1_mvcc_storage_gc.qnt` | `latest` + `undo_<gen>` + `wal_<gen>(seq, c, batch)` の MVCC 可視性、逆順 `c` 適用下の `seq` フラッシュ、`DROP TABLE` 世代 GC、`born_ts`、墓標と `ended_txns` の GC | Phase 0・2 検査対象 |
 | `q2_txdo_2pc_serializable.qnt` | 1PC ＋ 固定 `TxDO` 2PC ＋ 短命永続 `Read-Intent` ＋ `Sync Finalize` ＋ HLC 再起動復旧 ＋ 時計のずれの下での不確実性窓と Read-Refresh | Phase 0・2 検査対象 |
+| `q2b_single_writer_fence.qnt` | 単一書込 Region (W) ＋ 複数読取専用 Region (R_i) の HLC Read-Fence (`prepareSingleWriter` → `R_i.refresh` → `commitSingleWriter`, `TxDO` RPC 0 回) と Split Drain / 非オンライン DDL 柵 | 検査対象 |
+| `q2c_implicit_txdo_reg.qnt` | 3-RTT 2PC (`TxDO` 暗黙登録・`commitAndFinalize` 統合・ピギーバック `forget`・永続単調時計による期限合意・`aborted` 墓標保持) | 検査対象 |
 | `q3_split_lr_cutover.qnt` | `P → L, R` ページに分けた `.sst` の書き出し ＋ R2 事前水和 ＋ `seq` 追従 ＋ Drain ＋ `MetaDO` 2相 `SPLIT_COMMIT / SPLIT_ABORT` | Phase 0・3 検査対象 |
 | `q4_f1_online_ddl.qnt` | 不変 ID カタログ ＋ F1 式 4 段階オンライン DDL ＋ backfill の取消 ＋ 外した索引と落とした表の掃除 ＋ 一意索引および部分一意索引のオンライン作成 (非一意の部分索引は `p=false` を「索引から見て行なし」と読めば `ddl` に帰着する) | Phase 2・3 検査対象 |
 | `q5_unique_secondary_kv.qnt` | 統一キー空間 (`d/`・`g/`・`u/`) におけるセカンダリ／クロス Region `UNIQUE` 索引および部分一意索引 | Phase 2 検査対象 |
@@ -35,7 +37,7 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 - **test** は `quint test` で各モデル内の決定的な実行列を検査する。検査器の異常終了、反例の欠落、
   テスト 0 件はいずれも失敗となる。
 - Q2、Q7 と Q8、Q4 と Q9、Q10 と Q11 の 4 組は、残りのモデルと並行して検査し、結果を最後に表示する。
-  全 154 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
+  全 174 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
 
 全探索の状態数と TLC の実行時間は次のとおり。時間は、上の全件検査の中で他の組と並行して測った。
 
@@ -60,6 +62,8 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 | `q10_fts_drop_sweep` | 300 | 6 秒 |
 | `q11_multipart_wal` | 1,300 | 0.7 秒 |
 | `q11_toast_overflow` | 565 | 0.7 秒 |
+| `q2b_single_writer_fence` | 4,141 | 0.8 秒 |
+| `q2c_implicit_txdo_reg` | 10,173 | 0.7 秒 |
 
 単独で確認する場合は Java と Quint を PATH に置いて次のように実行する。最後の例は反例の手順を表示して非 0 で終了する。
 

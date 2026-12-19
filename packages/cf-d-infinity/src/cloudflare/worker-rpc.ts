@@ -129,6 +129,9 @@ export const REGION_METHODS = [
   "commit1pc",
   "prepare2pc",
   "finalize2pc",
+  "prepareSingleWriter",
+  "commitSingleWriter",
+  "resolveSingleWriter",
   "stageWriteChunk",
   "outcome",
   "fenceSchemaEpoch",
@@ -156,6 +159,8 @@ export const REGION_METHODS = [
   "discardChild",
   "beginDrain",
   "drainBlockers",
+  "drainBlockerExpiries",
+  "listExpiredPrepared",
   "freeze",
   "unfreeze",
   "retireDeleteAll",
@@ -170,6 +175,9 @@ export const REGION_WRITE_METHODS: ReadonlySet<string> = new Set<RegionMethod>([
   "commit1pc",
   "prepare2pc",
   "finalize2pc",
+  "prepareSingleWriter",
+  "commitSingleWriter",
+  "resolveSingleWriter",
   "stageWriteChunk",
   "applyBackfillBatch",
   "applyUniqueBackfillBatch",
@@ -234,7 +242,15 @@ export const META_WORK_METHODS: ReadonlySet<string> = new Set<string>([
   "markSplitDelivered",
 ]);
 
-export const TX_METHODS = ["register", "decideCommit", "decideAbort", "inquireOrAbortExpired", "forget", "driveFinalize"] as const;
+export const TX_METHODS = [
+  "register",
+  "decideCommit",
+  "decideAbort",
+  "inquireOrAbortExpired",
+  "forget",
+  "driveFinalize",
+  "commitAndFinalize",
+] as const;
 
 /** 同じ DO の MetaKernel を MetaRpc として呼ぶ (自分自身への RPC を送らない)。 */
 export function localMetaRpc(kernel: () => MetaKernel): MetaRpc {

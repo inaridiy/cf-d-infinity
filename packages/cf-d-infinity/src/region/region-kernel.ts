@@ -10,7 +10,7 @@ import type {
   WriteOp,
 } from "../contracts/phase1";
 import { ConflictError, NotOwnerError, ResourceLimitError, RetryableSplitError, StaleSchemaError } from "../errors";
-import { compareHlc, decodeHlc, DEFAULT_MAX_CLOCK_OFFSET_MS, HlcClock, type Clock, type HlcBytes } from "../hlc";
+import { compareHlc, decodeHlc, DEFAULT_MAX_CLOCK_OFFSET_MS, HlcClock, nextHlcAfter, type Clock, type HlcBytes } from "../hlc";
 import { MAX_REGION_COMMIT_BYTES, type SqliteKvBackend } from "../storage/backend";
 import {
   decodeBatch,
@@ -69,6 +69,10 @@ export interface RegionFaults extends StorageFaults {
   commitMissingStagedChunk?: boolean;
   /** Q11: staged_writes の TTL GC で prepared 保護を外し、2PC 予約中のチャンクも回収する。 */
   gcPreparedStagedChunk?: boolean;
+  /** Q2b: Single-Writer の commitTs を prepTs のまま (次 HLC に進めず) 発行する。 */
+  swCommitAtPrepTs?: boolean;
+  /** Q2b: Read-Refresh が未解決の非オンライン DDL 柵 (next_epoch IS NOT NULL) を無視する。 */
+  refreshIgnoresDdlFence?: boolean;
 }
 /** hydrating は経路表に載る前の Split の子。公開前に誤って要求へ答えないよう active と区別する。 */
 export type Lifecycle = "hydrating" | "active" | "draining" | "frozen" | "retired";
@@ -168,6 +172,8 @@ export interface Snapshot {
   minReadTs?: HlcBytes;
   /** 不確実性窓の上端。(readTs, maxReadTs] に版があれば、値を返さずにその時刻を返す。窓を調べ終えた読取は省く。 */
   maxReadTs?: HlcBytes;
+  /** 真のとき、不確実性窓を調べない読取でもこの Region の現在時計 clockTs を応答に載せる (Single-Writer Read-Fence 用)。 */
+  wantClock?: boolean;
 }
 export interface CommitRequest extends Epoch {
   txId: string;
@@ -286,6 +292,8 @@ interface IntentBlockers {
   status: "blocked_by_intent";
   blockingTxIds: string[];
   blockingRegionId: string;
+  /** 各 blockingTxId の期限 (prepared.expires_at_ms)。暗黙登録 2PC の Push-to-Resolve が TxDO へ渡す。 */
+  blockingExpiresAtMs?: Readonly<Record<string, number>>;
 }
 interface Stamp {
   /** この Region が発行した readTs。 */
@@ -336,8 +344,12 @@ export class RegionKernel {
       }
       db.exec(
         `CREATE TABLE IF NOT EXISTS prepared(tx_id TEXT PRIMARY KEY, prep_ts BLOB NOT NULL, next_epoch INTEGER,
-          req_epoch INTEGER NOT NULL)`,
+          req_epoch INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL DEFAULT 0, sw_commit_ts BLOB)`,
       );
+      // 既存 DO の prepared 表に expires_at_ms / sw_commit_ts 列が無ければ自動補完する (Q2b/Q2c)。
+      const prepCols = new Set(db.exec("PRAGMA table_info(prepared)").map((r) => r.name as string));
+      if (!prepCols.has("expires_at_ms")) db.exec("ALTER TABLE prepared ADD COLUMN expires_at_ms INTEGER NOT NULL DEFAULT 0");
+      if (!prepCols.has("sw_commit_ts")) db.exec("ALTER TABLE prepared ADD COLUMN sw_commit_ts BLOB");
       db.exec(`CREATE TABLE IF NOT EXISTS intents(tx_id TEXT, kind TEXT, start_key BLOB, end_key BLOB,
         prep_ts BLOB, mutations_blob BLOB, expires_at_ms INTEGER, PRIMARY KEY(tx_id,kind,start_key,end_key))`);
       db.exec("CREATE INDEX IF NOT EXISTS by_span ON intents(start_key,end_key)");
@@ -467,6 +479,30 @@ export class RegionKernel {
     return [...ids];
   }
 
+  private expiryMap(txIds: readonly string[]): Record<string, number> | undefined {
+    const out: Record<string, number> = {};
+    let any = false;
+    for (const txId of txIds) {
+      const row = this.db.exec("SELECT expires_at_ms FROM prepared WHERE tx_id=?", txId)[0];
+      const ms = row?.expires_at_ms as number | undefined;
+      if (ms !== undefined && ms > 0) {
+        out[txId] = ms;
+        any = true;
+      }
+    }
+    return any ? out : undefined;
+  }
+
+  private blocked(blockingTxIds: string[]): IntentBlockers {
+    const blockingExpiresAtMs = this.expiryMap(blockingTxIds);
+    return {
+      status: "blocked_by_intent",
+      blockingRegionId: this.owner.regionId,
+      blockingTxIds,
+      ...(blockingExpiresAtMs ? { blockingExpiresAtMs } : {}),
+    };
+  }
+
   private install(commitTs: HlcBytes, ops: readonly WriteOp[], txId?: string) {
     this.store.installInTransaction(commitTs, ops, txId);
     this.absorb(commitTs);
@@ -509,9 +545,12 @@ export class RegionKernel {
     }
     const covered = covers(ts);
     const blockingTxIds = this.faults.readThroughIntent ? [] : this.blockers(covered, false, ts);
-    if (blockingTxIds.length)
-      return { status: "blocked_by_intent", blockingRegionId: this.owner.regionId, blockingTxIds, ...stamp };
+    if (blockingTxIds.length) {
+      if (req.wantClock && !stamp.clockTs) stamp.clockTs = this.hlc.current();
+      return { ...this.blocked(blockingTxIds), ...stamp };
+    }
     if (req.readTs) this.hlc.observe(ts);
+    if (req.wantClock && !stamp.clockTs) stamp.clockTs = this.hlc.current();
     return { status: "ok", value: fn(ts), ...stamp };
   }
   get(req: Epoch & Snapshot & { key: Uint8Array }) {
@@ -590,11 +629,27 @@ export class RegionKernel {
     this.accept(false);
     const { readTs, bumpTs, spans } = req;
     this.check(req, spans);
-    if (compareHlc(readTs, this.store.lowWater) < 0 || this.newestIn(spans, readTs, bumpTs))
+    const checked = this.faults.noEmptyCheck
+      ? spans.filter((span) => {
+          const cur = this.store.openCursor(span, readTs);
+          try {
+            return Boolean(cur.next());
+          } finally {
+            cur.close();
+          }
+        })
+      : spans;
+    if (compareHlc(readTs, this.store.lowWater) < 0 || this.newestIn(checked, readTs, bumpTs))
       return { status: "ok", value: false };
-    const blockingTxIds = this.faults.refreshIgnoresIntent ? [] : this.blockers(spans, false, bumpTs);
-    if (blockingTxIds.length)
-      return { status: "blocked_by_intent", blockingRegionId: this.owner.regionId, blockingTxIds };
+    const ids = new Set(this.faults.refreshIgnoresIntent ? [] : this.blockers(checked, false, bumpTs));
+    // 非オンライン DDL (Q7/Q9) は空の spans でも next_epoch の柵を持つ。Single-Writer の Read-Fence が
+    // これをすり抜けて DDL の手前で確定しないよう、prep_ts < bumpTs の DDL 予約も解決させる (Q2b)。
+    if (!this.faults.refreshIgnoresDdlFence) {
+      for (const row of this.db.exec("SELECT tx_id FROM prepared WHERE next_epoch IS NOT NULL AND prep_ts<?", bumpTs)) {
+        ids.add(row.tx_id as string);
+      }
+    }
+    if (ids.size) return this.blocked([...ids]);
     if (!this.faults.refreshNoClock) this.hlc.observe(bumpTs);
     return { status: "ok", value: true };
   }
@@ -607,10 +662,15 @@ export class RegionKernel {
       for (const id of this.blockers(writes, true)) ids.add(id);
       for (const id of this.blockers(req.readSpans, false)) ids.add(id);
     }
-    if (ids.size)
-      return { ok: false, status: "blocked_by_intent", blockingTxIds: [...ids], blockingRegionId: this.owner.regionId };
+    if (ids.size) return { ok: false, ...this.blocked([...ids]) };
     const { readTs } = req;
-    const ts = this.issue(readTs ?? req.minReadTs);
+    const floor =
+      readTs && req.minReadTs
+        ? compareHlc(readTs, req.minReadTs) >= 0
+          ? readTs
+          : req.minReadTs
+        : (readTs ?? req.minReadTs);
+    const ts = this.issue(floor);
     if (!readTs && req.readSpans.length) throw RangeError("read spans without a read timestamp");
     // 読んでいない書込先の版は検査しない。確定時刻はこの Region の全ての版より後なので順序は崩れず、検査すると、
     // 時計の進んだ Region への書込が、開始前に終わった確定を競合とみなして中止する (Q2)。
@@ -799,7 +859,14 @@ export class RegionKernel {
       const prepTs = check.ts;
       // 確定時の multi-part WAL が単一 Op 上限および 16 MiB コミット上限に収まることを予約時に検証する。
       encodeBatchParts(ops);
-      this.db.exec("INSERT INTO prepared VALUES(?,?,?,?)", txId, prepTs, newSchemaEpoch ?? null, req.schemaEpoch);
+      this.db.exec(
+        "INSERT INTO prepared VALUES(?,?,?,?,?,NULL)",
+        txId,
+        prepTs,
+        newSchemaEpoch ?? null,
+        req.schemaEpoch,
+        req.expiresAtMs,
+      );
       const inlineKeys = stagedOps.length && inlineOps.length ? new Set(inlineOps.map((op) => bytesToHex(op.key))) : null;
       const reserve = (s: KeySpan, op?: WriteOp, storeInline = true) => {
         this.db.exec(
@@ -860,6 +927,120 @@ export class RegionKernel {
     });
   }
 
+  /**
+   * Single-Writer HLC Read-Fence (Q2b): 書込先が単一 Region W に閉じる分散取引の予約。
+   * W 自身の readSpans を検証し、commitTs = nextHlcAfter(prepTs) を確定候補として固定し、
+   * W の HLC を commitTs まで進めてから Write-Intent のみを永続化する (TxDO RPC 0 回・R_i 書込 0 回)。
+   */
+  prepareSingleWriter(req: PrepareRequest): WriteResult<{ prepTs: HlcBytes; commitTs: HlcBytes }> {
+    return this.atomic(() => {
+      const { txId, readSpans } = req;
+      this.alive();
+      if (this.ended(txId)) throw new ConflictError("transaction ended");
+      const prev = this.prepared(txId);
+      if (prev) {
+        const prepTs = prev.prep_ts as HlcBytes;
+        const commitTs = (prev.sw_commit_ts as HlcBytes | null) ?? nextHlcAfter(prepTs);
+        return { ok: true, prepTs, commitTs };
+      }
+      this.accept(true);
+      const stagedOps = req.stagedChunkCount ? this.loadStagedOps(txId, req.stagedChunkCount) : [];
+      const inlineOps = lastWrites(req.writeOps);
+      const ops = stagedOps.length ? lastWrites([...stagedOps, ...inlineOps]) : inlineOps;
+      const writes = ops.map((op) => point(op.key));
+      this.check(req, [...readSpans, ...writes]);
+      const check = this.validate(req, writes, false);
+      if (!check.ok) return check;
+      const prepTs = check.ts;
+      const commitTs = this.faults.swCommitAtPrepTs ? prepTs : nextHlcAfter(prepTs);
+      // W の時計を commitTs まで進め、以降に W 上で確定する別取引 (1PC 含む) が commitTs 以下に入り込まないようにする。
+      this.hlc.observe(commitTs);
+      encodeBatchParts(ops);
+      this.db.exec(
+        "INSERT INTO prepared VALUES(?,?,NULL,?,?,?)",
+        txId,
+        prepTs,
+        req.schemaEpoch,
+        req.expiresAtMs,
+        commitTs,
+      );
+      const inlineKeys = stagedOps.length && inlineOps.length ? new Set(inlineOps.map((op) => bytesToHex(op.key))) : null;
+      const reserve = (s: KeySpan, op: WriteOp, storeInline: boolean) => {
+        this.db.exec(
+          "INSERT OR IGNORE INTO intents VALUES(?,?,?,?,?,?,?)",
+          txId,
+          "write",
+          s.startKey,
+          s.endKey,
+          prepTs,
+          storeInline ? encodeBatch([op]) : null,
+          req.expiresAtMs,
+        );
+      };
+      ops.forEach((op, i) => {
+        const storeInline = !stagedOps.length || (inlineKeys !== null && inlineKeys.has(bytesToHex(op.key)));
+        reserve(writes[i]!, op, storeInline);
+      });
+      return { ok: true, prepTs, commitTs };
+    });
+  }
+
+  /**
+   * Single-Writer HLC Read-Fence (Q2b): 全読取先 R_i の Read-Refresh 通過後に W へ確定適用する。
+   * 先に resolveSingleWriter で中止されていれば ended_txns の abort を返し、二重結果にしない。
+   */
+  commitSingleWriter(req: { txId: string; commitTs: HlcBytes }): Decision {
+    return this.atomic(() => {
+      this.alive();
+      const { txId } = req;
+      const prior = this.ended(txId);
+      if (prior) return prior;
+      const prep = this.prepared(txId);
+      if (prep && this.lifecycle === "frozen") throw new RetryableSplitError(this.owner.regionId);
+      if (!prep) return { decision: "abort" };
+      const expected = prep.sw_commit_ts as HlcBytes | null;
+      if (expected && compareHlc(req.commitTs, expected) !== 0) throw Error("invalid single-writer commit timestamp");
+      if (!this.faults.swCommitAtPrepTs && compareHlc(req.commitTs, prep.prep_ts as HlcBytes) <= 0)
+        throw Error("invalid single-writer commit timestamp");
+      this.hlc.witnessCommitted(req.commitTs);
+      const stagedOps = this.db
+        .exec("SELECT batch FROM staged_writes WHERE tx_id=? ORDER BY chunk_idx", txId)
+        .flatMap((r) => decodeBatch(r.batch as Uint8Array));
+      const inlineOps = this.db
+        .exec("SELECT mutations_blob FROM intents WHERE tx_id=? AND kind='write' AND mutations_blob IS NOT NULL ORDER BY start_key", txId)
+        .flatMap((r) => decodeBatch(r.mutations_blob as Uint8Array));
+      const ops = stagedOps.length && inlineOps.length ? [...stagedOps, ...inlineOps] : stagedOps.length ? stagedOps : inlineOps;
+      if (ops.length) this.install(req.commitTs, ops, txId);
+      this.db.exec("DELETE FROM staged_writes WHERE tx_id=?", txId);
+      this.db.exec("DELETE FROM intents WHERE tx_id=?", txId);
+      this.db.exec("DELETE FROM prepared WHERE tx_id=?", txId);
+      return this.finish(txId, { decision: "commit", commitTs: req.commitTs });
+    });
+  }
+
+  /**
+   * Single-Writer HLC Read-Fence (Q2b) の Push-to-Resolve / 保守回収。
+   * 期限内かつ強制中止でなければ open を返し、期限切れまたは強制中止 (Worker 中止・Split Drain) なら
+   * 予約と staged_writes を消して ended_txns に abort を刻み、以後の遅着 commitSingleWriter を永久に弾く。
+   */
+  resolveSingleWriter(req: { txId: string; abort?: boolean }): { state: "open" } | Decision {
+    return this.atomic(() => {
+      this.alive();
+      const { txId, abort = false } = req;
+      const prior = this.ended(txId);
+      if (prior) return prior;
+      const prep = this.prepared(txId);
+      if (prep && this.lifecycle === "frozen") throw new RetryableSplitError(this.owner.regionId);
+      if (!prep) return abort ? this.finish(txId, { decision: "abort" }) : { decision: "abort" };
+      const expiresAtMs = prep.expires_at_ms as number;
+      if (!abort && expiresAtMs > 0 && Math.max(this.clock.now(), this.nowMs()) < expiresAtMs) return { state: "open" };
+      this.db.exec("DELETE FROM staged_writes WHERE tx_id=?", txId);
+      this.db.exec("DELETE FROM intents WHERE tx_id=?", txId);
+      this.db.exec("DELETE FROM prepared WHERE tx_id=?", txId);
+      return this.finish(txId, { decision: "abort" });
+    });
+  }
+
   hasIntents() {
     this.alive();
     return !!this.db.exec("SELECT 1 FROM prepared LIMIT 1").length;
@@ -884,13 +1065,23 @@ export class RegionKernel {
    * minEpoch より前の版の要求を、これから先ずっと断る。受け付け済みの予約は確定し得るので、まだ残っていれば返す。
    * 空になるまで呼出側が解決して送り直す。1 度空になれば、その後に増えることはない。
    */
-  fenceSchemaEpoch(minEpoch: number): { blockingTxIds: string[]; clock: HlcBytes } {
+  fenceSchemaEpoch(minEpoch: number): {
+    blockingTxIds: string[];
+    blockingExpiresAtMs?: Readonly<Record<string, number>>;
+    clock: HlcBytes;
+  } {
     return this.atomic(() => {
       this.accept(false);
       if (!Number.isSafeInteger(minEpoch) || minEpoch > this.schemaEpoch)
         throw new StaleSchemaError(minEpoch, this.schemaEpoch);
       if (minEpoch > this.minSchemaEpoch) this.store.setMeta("min_schema_epoch", minEpoch);
-      return { blockingTxIds: this.olderIntents(minEpoch), clock: this.hlc.current() };
+      const blockingTxIds = this.olderIntents(minEpoch);
+      const blockingExpiresAtMs = blockingTxIds.length ? this.expiryMap(blockingTxIds) : undefined;
+      return {
+        blockingTxIds,
+        ...(blockingExpiresAtMs ? { blockingExpiresAtMs } : {}),
+        clock: this.hlc.current(),
+      };
     });
   }
   /**
@@ -931,8 +1122,7 @@ export class RegionKernel {
       const { spans, install } = plan(ts);
       // ts より前に確定し得る予約は先に片付ける。ts 以降の予約は、確定すれば必ず ts より後の版になるので待たない。
       const blockingTxIds = this.blockers(spans, false, ts);
-      if (blockingTxIds.length)
-        return { ok: false, status: "blocked_by_intent", blockingTxIds, blockingRegionId: this.owner.regionId };
+      if (blockingTxIds.length) return { ok: false, ...this.blocked(blockingTxIds) };
       // 以後の予約と確定を全て ts より後にしてから書く。
       this.hlc.observe(ts);
       const value = install();
@@ -975,8 +1165,7 @@ export class RegionKernel {
       const spans = req.entries.map((e) => point(e.key));
       this.checkStage(req, spans);
       const blockingTxIds = this.blockers(spans, true);
-      if (blockingTxIds.length)
-        return { ok: false, status: "blocked_by_intent", blockingTxIds, blockingRegionId: this.owner.regionId };
+      if (blockingTxIds.length) return { ok: false, ...this.blocked(blockingTxIds) };
       const commitTs = this.issue(req.readTs);
       const { puts, stale, duplicate } = this.store.planUniqueBackfill(req.readTs, req.entries, req.keyColumns);
       if (puts.length) this.install(commitTs, puts);
@@ -1135,7 +1324,7 @@ export class RegionKernel {
     const expiresAtMs = Math.max(req.expiresAtMs, own?.expiresAtMs ?? 0);
     this.store.putSnapshotPin({ pinId, regionId, pinTs, expiresAtMs, sst: own?.sst ?? null });
     const blockingTxIds = this.blockers(spans, false, pinTs);
-    return blockingTxIds.length ? { status: "blocked_by_intent", blockingTxIds, blockingRegionId: regionId } : null;
+    return blockingTxIds.length ? this.blocked(blockingTxIds) : null;
   }
   /** pinTs だけを固定する。多くの Region を読む問い合わせが、順番を待つ間に版を回収されないために先に取る。 */
   holdSnapshot(req: SnapshotPinRequest): { status: "ok" } | IntentBlockers {
@@ -1300,16 +1489,32 @@ export class RegionKernel {
       this.store.setMeta("lifecycle", "draining");
     });
   }
-  /** 凍結を妨げている取引。呼び出し側が TxDO に照会して決定を配り、空になるまで繰り返す。 */
-  drainBlockers(): string[] {
+  /** 凍結を妨げている取引と期限。暗黙登録 2PC (Q2c) の Push-to-Resolve が期限を TxDO へ渡すために使う。 */
+  drainBlockerExpiries(): { txId: string; expiresAtMs: number }[] {
     this.alive();
     if (this.faults.cutoverWithIntent) return [];
     const rows = this.db.exec(
       this.faults.drainSkipsReadIntent
-        ? "SELECT DISTINCT tx_id FROM intents WHERE kind='write' ORDER BY tx_id"
-        : "SELECT tx_id FROM prepared ORDER BY tx_id",
+        ? "SELECT DISTINCT i.tx_id AS tx_id, ifnull(p.expires_at_ms, 0) AS expires_at_ms FROM intents i LEFT JOIN prepared p ON p.tx_id=i.tx_id WHERE i.kind='write' ORDER BY i.tx_id"
+        : "SELECT tx_id, expires_at_ms FROM prepared ORDER BY tx_id",
     );
-    return rows.map((r) => r.tx_id as string);
+    return rows.map((r) => ({ txId: r.tx_id as string, expiresAtMs: r.expires_at_ms as number }));
+  }
+  /** 凍結を妨げている取引。呼び出し側が TxDO に照会して決定を配り、空になるまで繰り返す。 */
+  drainBlockers(): string[] {
+    return this.drainBlockerExpiries().map((b) => b.txId);
+  }
+  /** 期限を過ぎた未決の prepared 予約 (暗黙登録 2PC・Single-Writer の孤児回収用)。 */
+  listExpiredPrepared(nowMs = Math.max(this.clock.now(), this.nowMs()), limit = 64): { txId: string; expiresAtMs: number }[] {
+    this.alive();
+    if (this.lifecycle === "frozen") return [];
+    return this.db
+      .exec(
+        "SELECT tx_id, expires_at_ms FROM prepared WHERE expires_at_ms>0 AND expires_at_ms<=? ORDER BY expires_at_ms, tx_id LIMIT ?",
+        nowMs,
+        limit,
+      )
+      .map((r) => ({ txId: r.tx_id as string, expiresAtMs: r.expires_at_ms as number }));
   }
   freeze(splitId: string): FreezeResult {
     return this.atomic(() => {
@@ -1377,6 +1582,9 @@ export type RegionMethod =
   | "commit1pc"
   | "prepare2pc"
   | "finalize2pc"
+  | "prepareSingleWriter"
+  | "commitSingleWriter"
+  | "resolveSingleWriter"
   | "stageWriteChunk"
   | "outcome"
   | "fenceSchemaEpoch"
@@ -1404,6 +1612,8 @@ export type RegionMethod =
   | "discardChild"
   | "beginDrain"
   | "drainBlockers"
+  | "drainBlockerExpiries"
+  | "listExpiredPrepared"
   | "freeze"
   | "unfreeze"
   | "retireDeleteAll";

@@ -22,6 +22,8 @@ import type { R2BucketBackend } from "../r2/r2-backend";
 import { buildRegionSst, collectRegionGarbage, flushRegionWalToR2 } from "../r2/wal-sst";
 import type { Runtime } from "../runtime";
 import type { SqliteKvBackend } from "../storage/backend";
+import { isSingleWriterTxId, pushToResolve } from "../txn/fan-out";
+import type { TxRpc } from "../txn/txdo";
 import { OUTCOME_RETENTION_MS, type Lifecycle, type RegionKernel, type RegionRpc } from "./region-kernel";
 
 /** OLTP の読取を守る保持期間の既定値 (ms)。 */
@@ -51,6 +53,8 @@ export interface RegionMaintenanceOptions {
   readonly r2GcIntervalMs?: number;
   /** R2 の古い .sst・WAL・退役済み祖先の回収に使う MetaDO (省略時は DO 内 GC のみ)。 */
   readonly meta?: () => MetaRpc;
+  /** 暗黙登録 2PC (Q2c) の期限切れ孤児予約を TxDO へ照会・決着させるための TxRpc (省略時は Single-Writer のみ回収)。 */
+  readonly tx?: () => TxRpc;
 }
 
 export interface MaintenanceReport {
@@ -141,12 +145,31 @@ export class RegionMaintenance {
     let ended = 0;
     let r2Deleted = 0;
     let r2HasMore = false;
+    let expiredHasMore = false;
     try {
       flushedSeq = await flushRegionWalToR2(rpc, r2, regionId);
       if (flushedSeq - (this.get("last_sst_seq") ?? 0) >= this.sstEvery) {
         const built = await buildRegionSst(rpc, r2, regionId, runtime.uuid(), this.opts.snapshotPageBytes);
         this.set("last_sst_seq", built.seq);
         sst = built.key;
+      }
+      // 期限を過ぎた孤立予約 (Single-Writer と暗黙登録 2PC) を解放する (Q2b/Q2c)。
+      const preRegion = this.kernel();
+      if (preRegion.lifecycle !== "retired") {
+        const expiredNowMs = decodeHlc(preRegion.issue()).physicalMs;
+        const expired = preRegion.listExpiredPrepared(expiredNowMs, 64);
+        expiredHasMore = expired.length >= 64;
+        for (const { txId, expiresAtMs } of expired) {
+          if (isSingleWriterTxId(txId)) {
+            this.kernel().resolveSingleWriter({ txId, abort: false });
+          } else if (this.opts.tx && this.opts.meta) {
+            await pushToResolve(
+              { tx: this.opts.tx(), rpc, meta: this.opts.meta(), runtime },
+              txId,
+              { regionId, expiresAtMs },
+            );
+          }
+        }
       }
       // GC は DO の中の同期実行なので、間に他の要求は入らない。
       const region = this.kernel();
@@ -170,7 +193,7 @@ export class RegionMaintenance {
       // 途中で退役したか、まだ公開されていない。次の実行が状態を見直す。
       if (!(e instanceof NotOwnerError)) throw e;
     }
-    const nextAtMs = this.nextAt(wall, dropped, tombstones, ended, r2HasMore);
+    const nextAtMs = this.nextAt(wall, dropped, tombstones, ended, r2HasMore || expiredHasMore);
     return { lifecycle: this.kernel().lifecycle, flushedSeq, sst, dropped, tombstones, ended, r2Deleted, nextAtMs };
   }
 
@@ -187,7 +210,13 @@ export class RegionMaintenance {
     }
     const lastActive = this.get("last_active_ms") ?? wall;
     const horizon = Math.max(this.retentionMs, OUTCOME_RETENTION_MS) + this.idleTickMs;
-    return wall - lastActive >= horizon && !region.store.backfillPin && !region.r2Ancestors().length && !region.hasStagedWrites();
+    return (
+      wall - lastActive >= horizon &&
+      !region.store.backfillPin &&
+      !region.r2Ancestors().length &&
+      !region.hasStagedWrites() &&
+      !region.hasIntents()
+    );
   }
 
   /** 次のアラームの時刻。tick の後と、tick が失敗したとき (再試行) に使う。 */

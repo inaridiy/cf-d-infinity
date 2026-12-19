@@ -11,7 +11,7 @@ import type { RegionRpc } from "../region/region-kernel";
 import { systemRuntime, type Runtime } from "../runtime";
 import type { SqliteKvBackend } from "../storage/backend";
 import { TxAlarmMultiplexer, type AlarmScheduler, type TxAlarmOptions, type TxAlarmReport } from "../txn/tx-alarm";
-import { TxDO } from "../txn/txdo";
+import { TxDO, type CommitAndFinalizeRequest } from "../txn/txdo";
 import { doAlarmScheduler } from "./region-do";
 import { cloudflareSqlite } from "./sqlite-storage-adapter";
 import { kernelEnvelope, servicesFromEnv, TX_METHODS, type DinfEnv, type KernelEnvelope } from "./worker-rpc";
@@ -61,12 +61,32 @@ export class TxHost {
             return tx.register(...(args as Parameters<TxDO["register"]>));
           case "decideCommit":
             return tx.decideCommit(...(args as Parameters<TxDO["decideCommit"]>));
-          case "decideAbort":
-            return tx.decideAbort(...(args as Parameters<TxDO["decideAbort"]>));
-          case "inquireOrAbortExpired":
-            return tx.inquireOrAbortExpired(...(args as Parameters<TxDO["inquireOrAbortExpired"]>));
+          case "decideAbort": {
+            const out = tx.decideAbort(...(args as Parameters<TxDO["decideAbort"]>));
+            if (tx.hasAnyTxRecords()) this.mux.noteDecidedRecord();
+            return out;
+          }
+          case "inquireOrAbortExpired": {
+            const out = tx.inquireOrAbortExpired(...(args as Parameters<TxDO["inquireOrAbortExpired"]>));
+            if (out.state === "aborted" && tx.hasAnyTxRecords()) this.mux.noteDecidedRecord();
+            return out;
+          }
           case "forget":
             return tx.forget(...(args as Parameters<TxDO["forget"]>));
+          case "commitAndFinalize": {
+            const [req] = args as [CommitAndFinalizeRequest];
+            try {
+              const commitTs = await tx.commitAndFinalize(req, this.deps.rpc, this.deps.meta);
+              if (tx.hasAnyTxRecords()) this.mux.noteDecidedRecord();
+              return commitTs;
+            } catch (e) {
+              // 確定永続化後に配達失敗した場合もアラームで配り直し、さらに gcDecidedTxns を確実に起動する。
+              if (tx.inquireOrAbortExpired(req.txId, -Infinity).state !== "open") {
+                this.mux.noteUndelivered(req.txId);
+              }
+              throw e;
+            }
+          }
           default: {
             const [txId, replyToClient] = args as [string, boolean | undefined];
             try {

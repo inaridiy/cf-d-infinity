@@ -430,12 +430,18 @@ describe("スナップショットの固定 (Q6)", () => {
       const at = { ...epochs(c, "r0") };
       const row = (await keysOf(c, await capture(c, "r0", "before")))[0]!;
       const key = Buffer.from(row.split("=")[0]!, "hex");
-      const prep = r.prepare2pc({ ...at, txId: "t1", readSpans: [], writeOps: [{ kind: "delete", key }], expiresAtMs: c.rt.now() + 60_000 });
+      const t1ExpiresAtMs = c.rt.now() + 60_000;
+      const prep = r.prepare2pc({ ...at, txId: "t1", readSpans: [], writeOps: [{ kind: "delete", key }], expiresAtMs: t1ExpiresAtMs });
       if (!prep.ok) throw Error("prepare");
       // 時計の進んだ別の Region が決めた時刻。
       const pinTs = encodeHlc(decodeHlc(r.current()).physicalMs + 400, 0);
       const req = { ...at, pinId: "p", pinTs, expiresAtMs: c.rt.now() + 60_000, spans: [TABLE], maxTailBytes: 1e6, maxWalEntries: 100, buildId: "b" };
-      expect(r.acquireSnapshotPin(req)).toEqual({ status: "blocked_by_intent", blockingTxIds: ["t1"], blockingRegionId: "r0" });
+      expect(r.acquireSnapshotPin(req)).toEqual({
+        status: "blocked_by_intent",
+        blockingTxIds: ["t1"],
+        blockingRegionId: "r0",
+        blockingExpiresAtMs: { t1: t1ExpiresAtMs },
+      });
       // 待つ間に増える予約は pinTs より後になるので、待つ相手は増えない。
       const later = r.prepare2pc({ ...at, txId: "t2", readSpans: [], writeOps: [{ kind: "put", key: MIDDLE, value: key }], expiresAtMs: c.rt.now() + 60_000 });
       if (!later.ok) throw Error("prepare");

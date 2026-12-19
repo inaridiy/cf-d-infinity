@@ -86,7 +86,11 @@ const BATCH_BYTES = DEFAULT_SCAN_BYTES;
 const LEASE_POLL_MS = 100;
 const MAX_WAIT_STEP_MS = 32;
 
-type Blocked = { blockingTxIds: string[]; blockingRegionId: string };
+type Blocked = {
+  blockingTxIds: string[];
+  blockingRegionId: string;
+  blockingExpiresAtMs?: Readonly<Record<string, number>>;
+};
 
 export class OnlineDdlCoordinator {
   constructor(
@@ -228,9 +232,9 @@ export class OnlineDdlCoordinator {
   }
   private async fence({ regionId }: RegionDescriptor, epoch: number): Promise<HlcBytes> {
     for (let wait = 0; ; wait++) {
-      const { blockingTxIds, clock } = await this.services.rpc(regionId, "fenceSchemaEpoch", epoch);
+      const { blockingTxIds, blockingExpiresAtMs, clock } = await this.services.rpc(regionId, "fenceSchemaEpoch", epoch);
       if (!blockingTxIds.length) return clock;
-      await this.settle(blockingTxIds, regionId, wait);
+      await this.settle(blockingTxIds, regionId, wait, blockingExpiresAtMs);
     }
   }
 
@@ -546,14 +550,23 @@ export class OnlineDdlCoordinator {
     for (let wait = 0; ; wait++) {
       const res = await send();
       if (!("blockingTxIds" in res)) return res as Exclude<T, Blocked>;
-      const { blockingTxIds, blockingRegionId } = res as unknown as Blocked;
-      await this.settle(blockingTxIds, blockingRegionId, wait);
+      const { blockingTxIds, blockingRegionId, blockingExpiresAtMs } = res as unknown as Blocked;
+      await this.settle(blockingTxIds, blockingRegionId, wait, blockingExpiresAtMs);
     }
   }
   /** 生きている取引は中止させずに少し待つ。期限が過ぎれば TxDO が中止する。 */
-  private async settle(txIds: readonly string[], regionId: string, wait: number) {
+  private async settle(
+    txIds: readonly string[],
+    regionId: string,
+    wait: number,
+    expiresAtByTx?: Readonly<Record<string, number>>,
+  ) {
     let open = false;
-    for (const txId of txIds) if (!(await pushToResolve(this.services, txId, { regionId }))) open = true;
+    for (const txId of txIds) {
+      const expiresAtMs = expiresAtByTx?.[txId];
+      if (!(await pushToResolve(this.services, txId, { regionId, ...(expiresAtMs !== undefined ? { expiresAtMs } : {}) })))
+        open = true;
+    }
     if (open) await sleep(this.services.runtime, Math.min(2 ** Math.min(wait, 5), MAX_WAIT_STEP_MS));
   }
   /** 協調側の消えた非オンライン DDL を片付ける。生きていれば、DDL どうしの競合として断る。 */

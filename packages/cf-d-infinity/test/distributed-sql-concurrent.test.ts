@@ -708,12 +708,10 @@ describe("Acid 2: SQL write skew・SAVEPOINT write skew・空区間ファント�
     expect(r.coverage.prepare2pc).toBe(true);
   });
 
-  it("陰性対照: 読取 intent を残さない故障 (noReadIntent) と空区間検査を省く故障 (noEmptyCheck) は違反を出す", async () => {
-    const expected = { noReadIntent: /nobody on call/, noEmptyCheck: /double booking/ };
-    for (const fault of ["noReadIntent", "noEmptyCheck"] as const) {
+  it("陰性対照: Read-Refresh 予約検査を省く故障 (refreshIgnoresIntent) と空区間検査を省く故障 (noEmptyCheck) は違反を出す", async () => {
+    const expected = { refreshIgnoresIntent: /nobody on call/, noEmptyCheck: /double booking/ };
+    for (const fault of ["refreshIgnoresIntent", "noEmptyCheck"] as const) {
       let caught = 0;
-      // noReadIntent の違反は 2PC の prepare が重なる時機にしか出ない (Coprocessor を 4 並列にしてからは 40 種中 3 種:
-      // 9, 17, 35)。検出力を保つため種を 20 個まで広げ、最初に捕まえた時点で打ち切る。
       for (let seed = 1; seed <= 20 && !caught; seed++) {
         const r = await skewScenario(seed, { [fault]: true });
         if (r.violations.some((v) => expected[fault].test(v))) caught++;

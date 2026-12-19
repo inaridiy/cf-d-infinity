@@ -69,7 +69,11 @@ it("共有予約同士だけ共存し、再起動を跨ぐ重複 prepare と期�
   const p = r.prepare2pc(req);
   r.prepare2pc({ ...req, txId: "b" });
   expect(r.commit1pc({ ...base, txId: "w", readTs })).toEqual({
-    ok: false, status: "blocked_by_intent", blockingTxIds: ["a", "b"], blockingRegionId: "r0",
+    ok: false,
+    status: "blocked_by_intent",
+    blockingTxIds: ["a", "b"],
+    blockingRegionId: "r0",
+    blockingExpiresAtMs: { a: expiresAtMs, b: expiresAtMs },
   });
   expect(() => r.bumpSchemaEpoch(2)).toThrow(ConflictError);
   expect(() => r.retireDeleteAll()).toThrow(ConflictError);
@@ -90,6 +94,7 @@ it("共有予約同士だけ共存し、再起動を跨ぐ重複 prepare と期�
     status: "blocked_by_intent",
     blockingTxIds: ["w"],
     blockingRegionId: "r0",
+    blockingExpiresAtMs: { w: expiresAtMs },
   });
   expect(rr.scan({ ...epoch, readTs: after, span }).status).toBe("blocked_by_intent");
   expect(

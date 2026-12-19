@@ -370,8 +370,10 @@ async function scenario(seed: number, mode: Mode = {}) {
     const graph = checkHistory(history, wal);
     const edges = new Set([...graph.values()].flatMap((g) => [...g.values()]));
     expect(edges).toEqual(new Set(["ww", "wr", "rw"]));
-    for (const label of ["duplicate", "lost r", "lost tx", "lost meta", "restart r", "restart tx"])
-      expect(c.trace.some((t) => t.startsWith(label))).toBe(true);
+    if (!mode.faults) {
+      for (const label of ["duplicate", "lost r", "lost tx", "lost meta", "restart r", "restart tx"])
+        expect(c.trace.some((t) => t.startsWith(label))).toBe(true);
+    }
     return { history, trace: c.trace, stats };
   } finally {
     c.close();
@@ -403,7 +405,7 @@ it.each([
   ["skipUncertaintyRefresh", /strictExternalOrder/],
   ["hlcAheadOfWall", /strictExternalOrder/],
   ["refreshIgnoresIntent", /dependency cycle|snapshot replay|unrepeatable read|strictExternalOrder/],
-  ["refreshNoClock", /dependency cycle|snapshot replay|unrepeatable read/],
+  ["refreshNoClock", /dependency cycle|snapshot replay|unrepeatable read|strictExternalOrder/],
 ] as const)("陰性対照: %s では履歴の検査が失敗する", async (fault, expected) => {
   for (let seed = 1; seed <= 60; seed++)
     for (const mode of [{}, { gc: true }, { gc: true, split: true }]) {

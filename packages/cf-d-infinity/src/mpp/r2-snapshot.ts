@@ -106,7 +106,12 @@ export interface SnapshotAt {
   readonly pinTs: HlcBytes;
   readonly schemaEpoch: number;
 }
-type Blocked = { status: "blocked_by_intent"; blockingTxIds: string[]; blockingRegionId: string };
+type Blocked = {
+  status: "blocked_by_intent";
+  blockingTxIds: string[];
+  blockingRegionId: string;
+  blockingExpiresAtMs?: Readonly<Record<string, number>>;
+};
 
 /** pinTs より前に予約された書込を決着させながら送る。時計は先に進んでいるので、待つ相手は増えない。 */
 async function unblocked<T extends { status: string }>(
@@ -119,11 +124,20 @@ async function unblocked<T extends { status: string }>(
   for (;;) {
     const res = await send();
     if (!("blockingTxIds" in res)) return res as Exclude<T, Blocked>;
-    for (const txId of res.blockingTxIds)
-      for (let step = 1; !(await pushToResolve(services, txId, { regionId: res.blockingRegionId })); step = Math.min(step * 2, 64)) {
+    for (const txId of res.blockingTxIds) {
+      const expiresAtMs = res.blockingExpiresAtMs?.[txId];
+      for (
+        let step = 1;
+        !(await pushToResolve(services, txId, {
+          regionId: res.blockingRegionId,
+          ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+        }));
+        step = Math.min(step * 2, 64)
+      ) {
         if (runtime.now() >= giveUpAt) throw new ConflictError("live intent");
         await sleep(runtime, Math.ceil(step * (0.5 + runtime.random() / 2)));
       }
+    }
   }
 }
 function pinRequest(

@@ -225,6 +225,7 @@ class MiniCloud {
         runtime,
         r2: this.r2,
         meta: () => this.meta,
+        tx: () => this.tx,
         coprocessorRunner: runV2Coprocessor as never,
         ...(this.opts.genMaxBatches !== undefined ? { genMaxBatches: this.opts.genMaxBatches } : {}),
         ...(this.opts.maintenance ? { maintenance: this.opts.maintenance } : {}),
@@ -426,7 +427,7 @@ describe("TxRouter", () => {
     const seen: string[] = [];
     const router = new TxRouter((name) => {
       const target = Object.fromEntries(
-        ["register", "decideCommit", "decideAbort", "inquireOrAbortExpired", "forget", "driveFinalize"].map((m) => [
+        ["register", "decideCommit", "decideAbort", "inquireOrAbortExpired", "forget", "driveFinalize", "commitAndFinalize"].map((m) => [
           m,
           (...args: unknown[]) => {
             seen.push(`${name} ${m} ${String(args[0])}`);

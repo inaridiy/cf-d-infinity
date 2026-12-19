@@ -1,14 +1,39 @@
 import { ConflictError, NotOwnerError } from "../errors";
-import { compareHlc, type HlcBytes } from "../hlc";
+import { compareHlc, DEFAULT_MAX_CLOCK_OFFSET_MS, encodeHlc, type HlcBytes } from "../hlc";
 import type { MetaRpc } from "../meta/meta-kernel";
 import type { Runtime } from "../runtime";
 import { COMMIT_RETRY_BUDGET_MS, type Decision, type RegionRpc } from "../region/region-kernel";
 import type { SqliteKvBackend } from "../storage/backend";
 import { drainPool, MAX_REGION_CONCURRENCY } from "./fan-out";
 
+const HLC_ZERO: HlcBytes = encodeHlc(0, 0);
+
 export interface TxFaults {
   asyncFinalize?: boolean;
   gcBeforeAck?: boolean;
+  /** Q2c: commitAndFinalize の応答返却前に tx_records を即時消去する。 */
+  forgetInsideCommitAndFinalize?: boolean;
+  /** Q2c: 未登録 (!row) の commitAndFinalize で期限超過を検査しない。 */
+  commitIgnoresExpiry?: boolean;
+  /** Q2c: aborted 墓標を期限＋再送猶予前に GC する。 */
+  gcAbortTombstoneEarly?: boolean;
+  /** Q2c: inquireOrAbortExpired で TxDO 自身の時計でなく呼出側時計を信用し、墓標を残さず abort を返す。 */
+  trustCallerClock?: boolean;
+  /** Q2c: TxDO の単調時計 (persisted max_now_ms) を使わず生 runtime.now() を使う。 */
+  nonMonotonicTxClock?: boolean;
+}
+export interface CommitAndFinalizeRequest {
+  readonly txId: string;
+  readonly readTs: HlcBytes;
+  readonly commitTs: HlcBytes;
+  readonly participants: readonly string[];
+  readonly expiresAtMs: number;
+  /** 前回確定応答を受領済みの同一ストライプ取引 ID を相乗りで回収する (0 RTT ピギーバック forget)。 */
+  readonly forgetTxIds?: readonly string[];
+}
+export interface InquireOptions {
+  readonly expiresAtMs?: number;
+  readonly abort?: boolean;
 }
 type Outcome =
   | { state: "committed"; commitTs: HlcBytes; participants: string[] }
@@ -25,6 +50,7 @@ export type TxRpc = {
   [K in TxMethod]: (...args: Parameters<TxDO[K]>) => Promise<ReturnType<TxDO[K]>>;
 } & {
   driveFinalize(txId: string, replyToClient?: boolean): Promise<void>;
+  commitAndFinalize(req: CommitAndFinalizeRequest): Promise<HlcBytes>;
 };
 
 // 適用後に応答だけを失った RPC は同じ ID のまま再送する。
@@ -57,6 +83,7 @@ export function txStripeIndex(txId: string, stripes = DEFAULT_TX_STRIPES): numbe
 // 取引は txStripeIndex で固定数の TxDO に分かれる。TxDO どうしは何も共有せず、再起動と復旧も互いに独立している。
 export class TxDO {
   private readonly timers = new Map<string, unknown>();
+  private maxNowMs = 0;
 
   constructor(
     private readonly db: SqliteKvBackend,
@@ -64,13 +91,26 @@ export class TxDO {
     private readonly alarm: TxAlarm,
   ) {
     db.transactionSync(() => {
+      db.exec(`CREATE TABLE IF NOT EXISTS tx_meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL)`);
       db.exec(`CREATE TABLE IF NOT EXISTS tx_records(tx_id TEXT PRIMARY KEY,read_ts BLOB NOT NULL,
         expires_at_ms INTEGER NOT NULL,state TEXT NOT NULL,commit_ts BLOB,ddl_pending INTEGER)`);
       db.exec(`CREATE TABLE IF NOT EXISTS participants(tx_id TEXT,region_id TEXT,acked INTEGER DEFAULT 0,
         PRIMARY KEY(tx_id,region_id))`);
       // 決定済みの記録は再送の期間だけ残るので、開いた取引はその中に埋もれる。期限を探すたびに全てを読まないようにする。
       db.exec("CREATE INDEX IF NOT EXISTS tx_records_open ON tx_records(expires_at_ms) WHERE state='open'");
+      const saved = db.exec("SELECT v FROM tx_meta WHERE k='max_now_ms'")[0]?.v as number | undefined;
+      if (saved !== undefined) this.maxNowMs = saved;
     });
+  }
+
+  /** 再起動・NTP 時計逆行を跨いで単調な TxDO 自身の現在時刻 (ms)。 */
+  private txNow(rawNowMs = this.alarm.runtime.now()): number {
+    if (this.faults.nonMonotonicTxClock) return rawNowMs;
+    if (rawNowMs > this.maxNowMs) {
+      this.maxNowMs = rawNowMs;
+      this.db.exec("INSERT INTO tx_meta(k,v) VALUES('max_now_ms',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", rawNowMs);
+    }
+    return this.maxNowMs;
   }
 
   private record(txId: string) {
@@ -154,11 +194,30 @@ export class TxDO {
     });
   }
 
-  private inquire(txId: string, nowMs: number): Inquiry {
+  private inquire(txId: string, nowMs: number, opts?: InquireOptions): Inquiry {
     const row = this.record(txId);
-    if (!row) return { state: "aborted", participants: [] };
+    const forceAbort = opts?.abort === true || nowMs === Infinity;
+    const readOnlyProbe = nowMs === -Infinity && !forceAbort;
+    if (!row) {
+      if (opts?.expiresAtMs === undefined) return { state: "aborted", participants: [] };
+      const txClock = this.txNow();
+      const clock = this.faults.trustCallerClock ? nowMs : txClock;
+      if (!forceAbort && clock < opts.expiresAtMs) return { state: "open" };
+      // 暗黙登録 2PC の期限切れ・Split Drain 強制中止は aborted 墓標を永続化して遅着 commitAndFinalize を永久に防ぐ (Q2c)。
+      if (!(this.faults.trustCallerClock && !forceAbort && txClock < opts.expiresAtMs)) {
+        this.db.exec(
+          "INSERT OR IGNORE INTO tx_records VALUES(?,?,?,'aborted',NULL,NULL)",
+          txId,
+          HLC_ZERO,
+          opts.expiresAtMs,
+        );
+      }
+      return { state: "aborted", participants: [] };
+    }
     if (row.state === "open") {
-      if (nowMs < (row.expires_at_ms as number)) return { state: "open" };
+      if (readOnlyProbe) return { state: "open" };
+      const clock = forceAbort ? Infinity : this.faults.trustCallerClock ? nowMs : this.txNow();
+      if (clock < (row.expires_at_ms as number)) return { state: "open" };
       this.db.exec("UPDATE tx_records SET state='aborted' WHERE tx_id=?", txId);
     }
     const participants = this.participants(txId);
@@ -166,11 +225,66 @@ export class TxDO {
       ? { state: "committed", commitTs: row.commit_ts as HlcBytes, participants }
       : { state: "aborted", participants };
   }
-  decideAbort(txId: string): Outcome {
-    return this.inquireOrAbortExpired(txId, Infinity) as Outcome;
+  decideAbort(txId: string, expiresAtMs?: number): Outcome {
+    return this.inquireOrAbortExpired(
+      txId,
+      Infinity,
+      expiresAtMs !== undefined ? { expiresAtMs, abort: true } : { abort: true },
+    ) as Outcome;
   }
-  inquireOrAbortExpired(txId: string, nowMs: number): Inquiry {
-    return this.db.transactionSync(() => this.inquire(txId, nowMs));
+  inquireOrAbortExpired(txId: string, nowMs: number, opts?: InquireOptions): Inquiry {
+    return this.db.transactionSync(() => this.inquire(txId, nowMs, opts));
+  }
+
+  /**
+   * 3-RTT 2PC (Q2c): 暗黙登録・確定永続化・全参加者 finalize2pc 配達・前回確定分のピギーバック forget を 1 RPC にまとめる。
+   * 自身の tx_records は応答返却前に消さず (応答喪失再送の冪等性保証)、次回同ストライプ呼び出しの forgetTxIds で回収する。
+   */
+  async commitAndFinalize(req: CommitAndFinalizeRequest, rpc: RegionRpc, meta: MetaRpc): Promise<HlcBytes> {
+    const { commitTs, hasParticipants } = this.db.transactionSync(() => {
+      if (req.forgetTxIds?.length) {
+        for (const id of req.forgetTxIds) {
+          if (id !== req.txId) this.forgetInTx(id, true);
+        }
+      }
+      const now = this.txNow();
+      const row = this.record(req.txId);
+      if (row) {
+        if (row.state === "aborted") throw new ConflictError("transaction aborted");
+        if (row.state === "committed") {
+          const existingTs = row.commit_ts as HlcBytes;
+          if (compareHlc(existingTs, req.commitTs) !== 0) throw new ConflictError("different commit timestamp");
+          return { commitTs: existingTs, hasParticipants: this.participants(req.txId, true).length > 0 };
+        }
+        if (compareHlc(req.commitTs, row.read_ts as HlcBytes) <= 0) throw RangeError("invalid commit timestamp");
+        this.db.exec("UPDATE tx_records SET state='committed',commit_ts=? WHERE tx_id=?", req.commitTs, req.txId);
+        return { commitTs: req.commitTs, hasParticipants: this.participants(req.txId, true).length > 0 };
+      }
+      if (!this.faults.commitIgnoresExpiry && now >= req.expiresAtMs) {
+        throw new ConflictError("transaction lease expired");
+      }
+      if (!req.participants.length) throw Error("missing participants");
+      if (compareHlc(req.commitTs, req.readTs) <= 0) throw RangeError("invalid commit timestamp");
+      this.db.exec(
+        "INSERT INTO tx_records VALUES(?,?,?,'committed',?,NULL)",
+        req.txId,
+        req.readTs,
+        req.expiresAtMs,
+        req.commitTs,
+      );
+      for (const regionId of req.participants) {
+        this.db.exec("INSERT INTO participants(tx_id,region_id) VALUES(?,?)", req.txId, regionId);
+      }
+      return { commitTs: req.commitTs, hasParticipants: true };
+    });
+
+    if (hasParticipants && !this.faults.asyncFinalize) {
+      await this.deliverDecisions([req.txId], rpc, meta);
+    }
+    if (this.faults.forgetInsideCommitAndFinalize) {
+      this.db.transactionSync(() => this.erase(req.txId));
+    }
+    return commitTs;
   }
 
   recordParticipantAck(txId: string, regionId: string) {
@@ -184,21 +298,24 @@ export class TxDO {
     this.db.exec("DELETE FROM participants WHERE tx_id=?", txId);
     this.db.exec("DELETE FROM tx_records WHERE tx_id=?", txId);
   }
+  private forgetInTx(txId: string, committedOnly = false): boolean {
+    const row = this.record(txId);
+    if (!row) return true;
+    if (committedOnly && row.state !== "committed") return false;
+    const pending = this.participants(txId, true);
+    if (
+      row.state === "open" ||
+      row.ddl_pending ||
+      (pending.length && !(this.faults.gcBeforeAck && this.participants(txId).length > pending.length))
+    )
+      return false;
+    this.erase(txId);
+    return true;
+  }
+
   /** 決定の応答を受け取った本人だけが呼ぶ。他の者が消すと、応答を失った本人の再送に中止と答えてしまう。 */
   forget(txId: string): boolean {
-    const forgotten = this.db.transactionSync(() => {
-      const row = this.record(txId);
-      if (!row) return true;
-      const pending = this.participants(txId, true);
-      if (
-        row.state === "open" ||
-        row.ddl_pending ||
-        (pending.length && !(this.faults.gcBeforeAck && this.participants(txId).length > pending.length))
-      )
-        return false;
-      this.erase(txId);
-      return true;
-    });
+    const forgotten = this.db.transactionSync(() => this.forgetInTx(txId, false));
     if (forgotten && this.timers.has(txId)) {
       this.alarm.runtime.cancel(this.timers.get(txId));
       this.timers.delete(txId);
@@ -207,18 +324,28 @@ export class TxDO {
   }
 
   /**
-   * 本人が消えて forget されなかった決定を、最大 limit 件まで回収する。TxDO のアラームが呼ぶ。
-   * 記録のない取引は中止と答えるので、予約が残り得る間 (ACK していない参加者がいるか、カタログが未公開) と、decideCommit の
-   * 再送が届き得る間は残す。再送は確定の試みを始めてから COMMIT_RETRY_BUDGET_MS までで、予約の期限はその始まりより後にある。
+   * 本人が消えて forget されなかった決定および aborted 墓標を、最大 limit 件まで回収する。TxDO のアラームが呼ぶ。
+   * 暗黙登録 2PC (Q2c) では aborted 墓標も期限＋再送予算＋時計ずれ分だけ保持し、それ以降に到達する遅着 commitAndFinalize は
+   * 単調時計 txNow >= expiresAtMs で確実に拒否される。
    */
   gcDecidedTxns(nowMs: number, limit = 1024): number {
     return this.db.transactionSync(() => {
-      const done = this.db.exec(
-        `SELECT tx_id FROM tx_records t WHERE state<>'open' AND ifnull(ddl_pending,0)=0 AND expires_at_ms<?
-          AND NOT EXISTS (SELECT 1 FROM participants p WHERE p.tx_id=t.tx_id AND p.acked=0) LIMIT ?`,
-        nowMs - COMMIT_RETRY_BUDGET_MS,
-        limit,
-      );
+      const now = this.txNow(nowMs);
+      const safeCutoff = now - COMMIT_RETRY_BUDGET_MS - DEFAULT_MAX_CLOCK_OFFSET_MS;
+      const done = this.faults.gcAbortTombstoneEarly
+        ? this.db.exec(
+            `SELECT tx_id FROM tx_records t WHERE state<>'open' AND ifnull(ddl_pending,0)=0
+              AND (state='aborted' OR expires_at_ms<?)
+              AND NOT EXISTS (SELECT 1 FROM participants p WHERE p.tx_id=t.tx_id AND p.acked=0) LIMIT ?`,
+            safeCutoff,
+            limit,
+          )
+        : this.db.exec(
+            `SELECT tx_id FROM tx_records t WHERE state<>'open' AND ifnull(ddl_pending,0)=0 AND expires_at_ms<?
+              AND NOT EXISTS (SELECT 1 FROM participants p WHERE p.tx_id=t.tx_id AND p.acked=0) LIMIT ?`,
+            safeCutoff,
+            limit,
+          );
       for (const { tx_id } of done) this.erase(tx_id as string);
       return done.length;
     });
@@ -251,6 +378,10 @@ export class TxDO {
   hasAnyTxRecords(): boolean {
     return this.db.exec("SELECT 1 FROM tx_records LIMIT 1").length > 0;
   }
+  /** 現在の tx_records 行数。 */
+  countTxRecords(): number {
+    return this.db.exec("SELECT count(*) AS n FROM tx_records")[0]!.n as number;
+  }
 
   async driveFinalize(txId: string, rpc: RegionRpc, meta: MetaRpc, replyToClient = false) {
     const outcome = this.inquireOrAbortExpired(txId, -Infinity);
@@ -266,7 +397,8 @@ export class TxDO {
    */
   prepareRecoveryOnRestart(nowMs: number): string[] {
     return this.db.transactionSync(() => {
-      this.db.exec("UPDATE tx_records SET state='aborted' WHERE state='open' AND expires_at_ms<=?", nowMs);
+      const now = this.txNow(nowMs);
+      this.db.exec("UPDATE tx_records SET state='aborted' WHERE state='open' AND expires_at_ms<=?", now);
       return this.db
         .exec(
           `SELECT t.tx_id FROM tx_records t WHERE t.state<>'open'
