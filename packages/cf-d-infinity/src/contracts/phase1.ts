@@ -9,6 +9,7 @@
 import type { Batch, ColumnType } from "../batch";
 import type { SortDirection } from "../codec/key";
 import type { HlcBytes } from "../hlc";
+import type { Runtime } from "../runtime";
 import type { BoundExpr } from "../sql/expr-ir";
 import type { Affinity, Collation, SqlValue } from "../value";
 
@@ -354,11 +355,15 @@ export interface TxnHandle {
 export type TxnBehavior = "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE";
 
 export interface TxnClient {
+  /** 仮想時計・タイマー・乱数の供給源 (autocommit DML 有界再試行の予算計測に使う)。 */
+  readonly runtime?: Runtime;
   getCatalog(opts?: { fresh?: boolean }): Promise<CatalogSnapshot>;
   executeDdl(ddlOp: CatalogDdlMutation): Promise<CatalogSnapshot>;
   begin(opts?: {
     readOnly?: boolean;
     minReadTs?: HlcBytes;
     behavior?: TxnBehavior;
+    /** 読取開始前に正規キー順で事前取得する揮発ロック対象キー (Q2d)。 */
+    lockKeys?: readonly Uint8Array[];
   }): Promise<TxnHandle>;
 }

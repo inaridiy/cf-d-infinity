@@ -1784,4 +1784,63 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
       await mf.dispose();
     }
   });
+
+  it("DINF-R2B-1/R2B-2 (workerd): 実 DinfRegion 上の 16 並行 autocommit UPDATE が FIFO 揮発ロック＋有界再試行で 16/16 正確に完了する", async () => {
+    const server = await bundle({
+      stdin: {
+        resolveDir: process.cwd(),
+        loader: "ts",
+        contents: `
+          import { connectLocal } from "./src/cloudflare";
+          export { DinfDatabase, DinfMeta, DinfMppExecutor, DinfQuery, DinfRegion, DinfSession, DinfTx } from "./src/cloudflare";
+          export default {
+            async fetch(req: Request, env: Parameters<typeof connectLocal>[0]) {
+              const url = new URL(req.url);
+              const db = connectLocal(env);
+              if (url.pathname === "/setup") {
+                await db.prepare("CREATE TABLE counters (id INTEGER PRIMARY KEY, u TEXT UNIQUE, c INTEGER NOT NULL)").run();
+                await db.prepare("INSERT INTO counters VALUES (1, 'hot', 0)").run();
+                return Response.json({ ok: true });
+              }
+              if (url.pathname === "/inc") {
+                await db.prepare("UPDATE counters SET c = c + 1 WHERE u = 'hot'").run();
+                return Response.json({ ok: true });
+              }
+              const row = await db.prepare("SELECT c FROM counters WHERE id = 1").first<{ c: number }>();
+              return Response.json({ c: row?.c ?? -1 });
+            },
+          };
+        `,
+      },
+    });
+    // d/・g/・u/ 分離経路で Single-Writer Read-Fence + FIFO 揮発ロックを実 workerd で検証する。
+    const initialRoutes = JSON.stringify([
+      { regionId: "r0", start: "00", end: "67" },
+      { regionId: "r1", start: "67", end: "75" },
+      { regionId: "r2", start: "75", end: "ff" },
+    ]);
+    const mf = new Miniflare({
+      modules: true,
+      script: server,
+      compatibilityDate: "2026-07-01",
+      bindings: { DINF_INITIAL_ROUTES: initialRoutes },
+      durableObjects: {
+        DINF_REGION: { className: "DinfRegion", useSQLite: true },
+        DINF_TX: { className: "DinfTx", useSQLite: true },
+        DINF_META: { className: "DinfMeta", useSQLite: true },
+        DINF_SESSION: { className: "DinfSession", useSQLite: true },
+      },
+      r2Buckets: ["DINF_R2"],
+    });
+    try {
+      expect((await mf.dispatchFetch("http://dinf.test/setup")).status).toBe(200);
+      const responses = await Promise.all(Array.from({ length: 16 }, () => mf.dispatchFetch("http://dinf.test/inc")));
+      for (const r of responses) expect(r.status).toBe(200);
+      const check = await mf.dispatchFetch("http://dinf.test/check");
+      expect(check.status).toBe(200);
+      expect(await check.json()).toEqual({ c: 16 });
+    } finally {
+      await mf.dispose();
+    }
+  });
 });

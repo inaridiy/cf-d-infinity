@@ -47,6 +47,7 @@ import {
   type RegionRpc,
   type Snapshot,
 } from "../region/region-kernel";
+import type { AdvisoryLockHint } from "../region/volatile-lock";
 import { sleep, type Runtime } from "../runtime";
 import { MAX_REGION_COMMIT_BYTES, MAX_SINGLE_KV_OP_BYTES } from "../storage/backend";
 import { encodedWriteOpBytes, inSpan as contains } from "../storage/mvcc-store";
@@ -64,6 +65,8 @@ export interface TxnFaults {
   lostConcurrentWrite?: boolean;
   /** Q2b: Single-Writer の prepareSingleWriter に、読取先で観測した最大時計を渡さない。 */
   swIgnoresObservedClock?: boolean;
+  /** Q2d: 複数キーの揮発ロックを正規キー昇順に並べず要求順のまま取得する (デッドロック反例用)。 */
+  lockUnorderedAcquire?: boolean;
 }
 
 export interface TxnServices {
@@ -144,6 +147,9 @@ export class DistributedTxnClient implements TxnClient {
     this.cache = services.cache ?? new WorkerCache(services.meta, services.runtime);
     this.onlineDdl = new OnlineDdlCoordinator(services, this.cache);
   }
+  get runtime(): Runtime {
+    return this.services.runtime;
+  }
   /** Worker の写しを返す。古ければ Region が断るので、正しさは損なわない。 */
   async getCatalog(opts: { fresh?: boolean } = {}) {
     return opts.fresh ? this.cache.catalog.reload() : this.cache.catalog.get();
@@ -151,16 +157,82 @@ export class DistributedTxnClient implements TxnClient {
 
   // 写しが温まっていれば RPC を 1 つも送らない。読取時刻は、最初に触れた Region がその RPC の中で決める。
   async begin(
-    opts: { readOnly?: boolean; minReadTs?: HlcBytes; behavior?: TxnBehavior } = {},
+    opts: { readOnly?: boolean; minReadTs?: HlcBytes; behavior?: TxnBehavior; lockKeys?: readonly Uint8Array[] } = {},
   ): Promise<TxnHandle> {
-    return this.open(opts.readOnly ?? false, opts.minReadTs);
+    return this.open(opts.readOnly ?? false, opts.minReadTs, opts.lockKeys);
   }
-  private async open(readOnly: boolean, minReadTs?: HlcBytes) {
+  private async open(readOnly: boolean, minReadTs?: HlcBytes, lockKeys?: readonly Uint8Array[]) {
     const { cache } = this;
-    const [catalog, routes] = await Promise.all([cache.catalog.get(), cache.routes.get()]);
-    const known = [minReadTs, cache.observedTs].filter((ts) => ts !== undefined);
+    const [catalog, initialRoutes] = await Promise.all([cache.catalog.get(), cache.routes.get()]);
+    let routes = initialRoutes;
+    let lockFloor: HlcBytes | undefined;
+    let preLocks: PreAcquiredLocks | undefined;
+    if (!readOnly && lockKeys && lockKeys.length > 0) {
+      // 重複キーを除き、正常系は正規バイト昇順 (K1 < K2) で取得してデッドロックを構造的に防ぐ (Q2d)。
+      const seen = new Set<string>();
+      const uniqueKeys: Uint8Array[] = [];
+      for (const k of lockKeys) {
+        if (!contains(wholeSpace, k)) continue;
+        const hex = bytesToHex(k);
+        if (seen.has(hex)) continue;
+        seen.add(hex);
+        uniqueKeys.push(k.slice());
+      }
+      if (!this.services.faults?.lockUnorderedAcquire) {
+        uniqueKeys.sort(compareBytes);
+      }
+      if (uniqueKeys.length > 0) {
+        const ownerId = this.services.runtime.uuid();
+        const lockedRegions = new Set<string>();
+        const lockedKeys = new Set<string>();
+        let maxLockedKey: Uint8Array | undefined;
+        try {
+          for (const key of uniqueKeys) {
+            for (let attempt = 0; ; attempt++) {
+              const r = routes.find((rt) => contains(rt.span, key));
+              if (!r) break;
+              try {
+                const res = await this.services.rpc(r.regionId, "acquireVolatileLock", {
+                  routeEpoch: r.routeEpoch,
+                  schemaEpoch: catalog.schemaEpoch,
+                  key,
+                  ownerId,
+                });
+                if (res.granted) {
+                  lockedRegions.add(r.regionId);
+                  lockedKeys.add(bytesToHex(key));
+                  if (!maxLockedKey || compareBytes(key, maxLockedKey) > 0) maxLockedKey = key.slice();
+                  if (res.lockFloorTs && (!lockFloor || compareHlc(res.lockFloorTs, lockFloor) > 0)) {
+                    lockFloor = res.lockFloorTs;
+                  }
+                }
+                break;
+              } catch (e) {
+                if (e instanceof NotOwnerError || e instanceof RetryableSplitError) {
+                  assertReroutable(e, attempt);
+                  routes = await cache.routes.renew(routes);
+                  await sleep(this.services.runtime, rerouteDelayMs(e, attempt, this.services.runtime));
+                  continue;
+                }
+                // StaleSchemaError 等は助言ロック取得を諦め、後続の通常読取・再束縛へ委ねる。
+                break;
+              }
+            }
+          }
+        } catch (e) {
+          await Promise.all(
+            [...lockedRegions].map((rid) =>
+              this.services.rpc(rid, "releaseVolatileLocks", { ownerId }).catch(() => {}),
+            ),
+          );
+          throw e;
+        }
+        preLocks = { ownerId, lockedRegions, lockedKeys, maxLockedKey };
+      }
+    }
+    const known = [minReadTs, cache.observedTs, lockFloor].filter((ts) => ts !== undefined);
     const floor = known.length ? maxTs(known) : undefined;
-    return new DistributedTxnHandle(this.services, cache, this.onlineDdl, catalog, routes, floor, readOnly);
+    return new DistributedTxnHandle(this.services, cache, this.onlineDdl, catalog, routes, floor, readOnly, preLocks);
   }
 
   /**
@@ -211,6 +283,12 @@ interface SchemaHold {
   readonly regionIds: readonly string[];
   expiresAtMs: number;
   renewing?: Promise<void>;
+}
+interface PreAcquiredLocks {
+  readonly ownerId: string;
+  readonly lockedRegions: Set<string>;
+  readonly lockedKeys: Set<string>;
+  readonly maxLockedKey?: Uint8Array;
 }
 /** 読取 1 件の宛先。met は、この区間の不確実性窓を調べ終えたこと。 */
 interface Target {
@@ -288,6 +366,11 @@ class DistributedTxnHandle implements TxnHandle {
   private readonly ddlLog: { readonly at: number; readonly before: StagedCatalog | undefined }[] = [];
   /** この取引が作った表の全区間。確定まで、この取引の他には誰も読み書きしない。 */
   private readonly created: KeySpan[] = [];
+  /** この取引が Region DO 上に保持する揮発ロックの所有者 ID・保持 Region・保持キー・最大キー (Q2d)。 */
+  private readonly lockOwnerId: string;
+  private readonly lockedRegions: Set<string>;
+  private readonly lockedKeys: Set<string>;
+  private maxLockedKey?: Uint8Array;
 
   constructor(
     private readonly services: TxnServices,
@@ -297,8 +380,13 @@ class DistributedTxnHandle implements TxnHandle {
     private routeCopy: RegionDescriptor[],
     private readonly floor: HlcBytes | undefined,
     readonly readOnly: boolean,
+    preLocks?: PreAcquiredLocks,
   ) {
     this.routes = routeCopy;
+    this.lockOwnerId = preLocks?.ownerId ?? services.runtime.uuid();
+    this.lockedRegions = preLocks?.lockedRegions ?? new Set();
+    this.lockedKeys = preLocks?.lockedKeys ?? new Set();
+    this.maxLockedKey = preLocks?.maxLockedKey;
   }
 
   /** どの Region にも触れていない間は、これから決まる readTs の下限を返す。 */
@@ -353,6 +441,39 @@ class DistributedTxnHandle implements TxnHandle {
     return this.created.some((own) => covers(own, span));
   }
 
+  private advisoryLockFor(key: Uint8Array): AdvisoryLockHint | undefined {
+    if (this.readOnly || !this.cache.isHotKey(key)) return undefined;
+    const hex = bytesToHex(key);
+    if (this.lockedKeys.has(hex)) return undefined;
+    // すでに取得済みの最大キーより厳密に大きいキーだけを相乗り取得し、待機循環を構造的に防ぐ (Q2d)。
+    if (!this.services.faults?.lockUnorderedAcquire && this.maxLockedKey && compareBytes(this.maxLockedKey, key) >= 0) {
+      return undefined;
+    }
+    return { ownerId: this.lockOwnerId, key };
+  }
+  private recordGrantedLock(regionId: string, key: Uint8Array) {
+    this.lockedRegions.add(regionId);
+    this.lockedKeys.add(bytesToHex(key));
+    if (!this.maxLockedKey || compareBytes(key, this.maxLockedKey) > 0) this.maxLockedKey = key.slice();
+    // ホットキーを実使用したら TTL を延長し、連続バースト中に学習が切れないようにする。
+    if (this.cache.isHotKey(key)) this.cache.markHotKeys([key]);
+  }
+  private learnConflict(e: unknown) {
+    if (e instanceof ConflictError && e.conflictKeys?.length) this.cache.markHotKeys(e.conflictKeys);
+  }
+  private async releaseHeldLocks() {
+    if (this.lockedRegions.size === 0) return;
+    const regions = [...this.lockedRegions];
+    this.lockedRegions.clear();
+    this.lockedKeys.clear();
+    this.maxLockedKey = undefined;
+    await Promise.all(
+      regions.map((regionId) =>
+        this.services.rpc(regionId, "releaseVolatileLocks", { ownerId: this.lockOwnerId }).catch(() => {}),
+      ),
+    );
+  }
+
   // ---- 阻まれた要求の解決 ----
 
   // 確定と予約は Q2 の no-wait のまま、生きた取引に当たれば即座に中止する。待つのは読取だけで、読取は予約を持たずに
@@ -362,6 +483,7 @@ class DistributedTxnHandle implements TxnHandle {
     regionId?: string,
     wait = false,
     expiresAtByTx?: Readonly<Record<string, number>>,
+    conflictKeys?: readonly Uint8Array[],
   ) {
     const { runtime, intentTtlMs = DEFAULT_INTENT_TTL_MS } = this.services;
     const budget = Math.min(this.services.readWaitBudgetMs ?? DEFAULT_READ_WAIT_BUDGET_MS, intentTtlMs / 2);
@@ -373,7 +495,7 @@ class DistributedTxnHandle implements TxnHandle {
         !(await pushToResolve(this.services, txId, { regionId, ...(expiresAtMs !== undefined ? { expiresAtMs } : {}) }));
         step = Math.min(step * 2, MAX_READ_WAIT_STEP_MS)
       ) {
-        if (runtime.now() >= giveUpAt) throw new ConflictError("live intent");
+        if (runtime.now() >= giveUpAt) throw new ConflictError("live intent", conflictKeys);
         await sleep(runtime, Math.ceil(step * (0.5 + runtime.random() / 2)));
       }
     }
@@ -399,16 +521,30 @@ class DistributedTxnHandle implements TxnHandle {
       throw e;
     }
   }
-  private async resolving<T extends Reply>(run: () => Promise<T>, wait?: boolean): Promise<Exclude<T, Blocked>>;
-  private async resolving(run: () => Promise<Reply>, wait = false): Promise<Exclude<Reply, Blocked>> {
+  private async resolving<T extends Reply>(
+    run: () => Promise<T>,
+    wait?: boolean,
+    conflictKeys?: readonly Uint8Array[],
+  ): Promise<Exclude<T, Blocked>>;
+  private async resolving(
+    run: () => Promise<Reply>,
+    wait = false,
+    conflictKeys?: readonly Uint8Array[],
+  ): Promise<Exclude<Reply, Blocked>> {
     for (let attempt = 0; attempt < 32; attempt++) {
       const result = await this.current(run);
       if ("blockingTxIds" in result)
-        await this.resolveBlockers(result.blockingTxIds, result.blockingRegionId, wait, result.blockingExpiresAtMs);
-      else if ("blockingTxId" in result) await this.resolveBlockers([result.blockingTxId]);
+        await this.resolveBlockers(
+          result.blockingTxIds,
+          result.blockingRegionId,
+          wait,
+          result.blockingExpiresAtMs,
+          conflictKeys,
+        );
+      else if ("blockingTxId" in result) await this.resolveBlockers([result.blockingTxId], undefined, false, undefined, conflictKeys);
       else return result;
     }
-    throw new ConflictError("repeatedly blocked by intents");
+    throw new ConflictError("repeatedly blocked by intents", conflictKeys);
   }
 
   // ---- 経路 ----
@@ -508,8 +644,17 @@ class DistributedTxnHandle implements TxnHandle {
         if (!this.clocks.has(r.regionId)) this.clocks.set(r.regionId, res.clockTs);
         this.observeClock(res.clockTs);
       }
-      if (res.status === "uncertainty_bump") await this.raise(res.bumpTs);
-      else if (res.status === "blocked_by_intent") {
+      if (res.status === "uncertainty_bump") {
+        await this.raise(res.bumpTs);
+        if ("bumpedValue" in res && res.bumpedValue !== undefined) {
+          while (this.gate) await this.gate;
+          if (this.ts && compareHlc(this.ts, res.bumpTs) === 0) {
+            this.checkOpen();
+            accept?.();
+            return { value: res.bumpedValue, at: this.ts };
+          }
+        }
+      } else if (res.status === "blocked_by_intent") {
         if (++blocked > 32) throw new ConflictError("repeatedly blocked by intents");
         await this.resolveBlockers(res.blockingTxIds, res.blockingRegionId, true, res.blockingExpiresAtMs);
       } else {
@@ -528,13 +673,22 @@ class DistributedTxnHandle implements TxnHandle {
     const from = this.ts!;
     if (compareHlc(from, to) >= 0) return;
     await this.exclusively(async () => {
-      if (!(await this.refresh(from, to))) throw new ConflictError("uncertainty refresh failed");
+      const { clean, conflictKeys } = await this.refresh(from, to);
+      if (!clean) {
+        const err = new ConflictError("uncertainty refresh failed", conflictKeys);
+        this.learnConflict(err);
+        throw err;
+      }
       this.ts = to;
       this.clearPointCache();
     });
   }
   // 指定された区間を、所有する全 Region で [from, to] の不変性と時計の進行を検証する。
-  private async refreshSpans(from: HlcBytes, to: HlcBytes, spans: readonly KeySpan[]): Promise<boolean> {
+  private async refreshSpans(
+    from: HlcBytes,
+    to: HlcBytes,
+    spans: readonly KeySpan[],
+  ): Promise<{ readonly clean: boolean; readonly conflictKeys?: readonly Uint8Array[] }> {
     const split = (within: readonly KeySpan[], attempt: number) =>
       this.routes.flatMap((r) => {
         const clipped = clip(within, r.span);
@@ -542,21 +696,25 @@ class DistributedTxnHandle implements TxnHandle {
       });
     const jobs = split(spans, 0);
     let clean = true;
+    let conflictKeys: readonly Uint8Array[] | undefined;
     await drainPool(jobs, this.concurrency(), async ({ r, spans: partSpans, attempt }) => {
       if (!clean) return;
       const req = { ...this.epochs(r), readTs: from, bumpTs: to, spans: partSpans };
       try {
-        const { value } = await this.resolving(() => this.services.rpc(r.regionId, "refresh", req), true);
-        clean &&= value;
+        const res = await this.resolving(() => this.services.rpc(r.regionId, "refresh", req), true);
+        if (!res.value) {
+          clean = false;
+          if (!conflictKeys && res.conflictKeys?.length) conflictKeys = res.conflictKeys;
+        }
       } catch (e) {
         await this.reroute(e, attempt);
         jobs.push(...split(partSpans, attempt + 1));
       }
     });
-    return clean;
+    return conflictKeys ? { clean, conflictKeys } : { clean };
   }
   // 呼出元に渡した区間を、読んだ全ての Region で検証する。
-  private async refresh(from: HlcBytes, to: HlcBytes): Promise<boolean> {
+  private async refresh(from: HlcBytes, to: HlcBytes) {
     this.reads = normalize(this.reads);
     this.unrecorded = normalize(this.unrecorded);
     return this.refreshSpans(from, to, normalize([...this.reads, ...this.unrecorded]));
@@ -720,12 +878,23 @@ class DistributedTxnHandle implements TxnHandle {
       try {
         const { value, at } = await this.visit(
           { r, met: false },
-          (snapshot) => this.services.rpc(r.regionId, "get", { ...this.epochs(r), ...snapshot, key }),
+          async (snapshot) => {
+            const advisoryLock = this.advisoryLockFor(key);
+            const res = await this.services.rpc(r.regionId, "get", {
+              ...this.epochs(r),
+              ...snapshot,
+              key,
+              ...(advisoryLock ? { advisoryLock } : {}),
+            });
+            if (advisoryLock && res.lockGranted) this.recordGrantedLock(r.regionId, key);
+            return res;
+          },
           () => this.handOver(spans, opts),
         );
         if (at === this.ts) this.cachePoint(id, value, opts.recordReadSpan !== false);
         return value;
       } catch (e) {
+        this.learnConflict(e);
         await this.reroute(e, attempt);
       }
     }
@@ -785,7 +954,20 @@ class DistributedTxnHandle implements TxnHandle {
         if (!this.routes.includes(b.r)) return regroup(b, b.attempt);
         const req = { ...this.epochs(b.r), keys: b.items.map((w) => w.key) };
         try {
-          const { value, at } = await this.visit(b, (snapshot) => rpc(b.r.regionId, "batchGet", { ...req, ...snapshot }));
+          const { value, at } = await this.visit(b, async (snapshot) => {
+            let advisoryLock: AdvisoryLockHint | undefined;
+            for (const w of b.items) {
+              const cand = this.advisoryLockFor(w.key);
+              if (cand && (!advisoryLock || compareBytes(cand.key, advisoryLock.key) < 0)) advisoryLock = cand;
+            }
+            const res = await rpc(b.r.regionId, "batchGet", {
+              ...req,
+              ...snapshot,
+              ...(advisoryLock ? { advisoryLock } : {}),
+            });
+            if (advisoryLock && res.lockGranted) this.recordGrantedLock(b.r.regionId, advisoryLock.key);
+            return res;
+          });
           // 応答は大きさの上限で切れる。読めた分だけをこの束に残し、続きは同じ宛先の新しい束にして同じ時刻で読む。
           // 窓は、応答に載らなかったキーも含めて Region が調べ終えている (met)。
           if (value.length < b.items.length) {
@@ -933,7 +1115,9 @@ class DistributedTxnHandle implements TxnHandle {
       { reverse, eager: false },
       async ({ r, spans }, snapshot) => {
         const res = await this.services.rpc(r.regionId, "scan", { ...this.epochs(r), ...snapshot, span: spans[0]!, reverse, limit });
-        return res.status === "ok" ? { ...res, value: { rows: res.value, more: !!res.more } } : res;
+        if (res.status === "ok") return { ...res, value: { rows: res.value, more: !!res.more } };
+        if (res.status === "uncertainty_bump") return { ...res, bumpedValue: undefined };
+        return res;
       },
       (part, { rows, more }) => {
         if (!more) return false;
@@ -1034,6 +1218,7 @@ class DistributedTxnHandle implements TxnHandle {
     const writes = this.close();
     if (!candidate && !writes.length) {
       if (this.ts) this.cache.observe(this.ts);
+      await this.releaseHeldLocks();
       return { commitTs: this.readTs };
     }
     // DDL も検証するのは実際に読んだ区間 (対象の表の区間) だけ。全 Region を参加者にするのは epoch の柵のためで、
@@ -1077,7 +1262,11 @@ class DistributedTxnHandle implements TxnHandle {
           commitTs = await this.commitManyFast(runtime.uuid(), parts);
         }
       } catch (e) {
-        if (e instanceof CommitOutcomeUnknownError) throw e;
+        this.learnConflict(e);
+        if (e instanceof CommitOutcomeUnknownError) {
+          await this.releaseHeldLocks();
+          throw e;
+        }
         // 退役した親は結果も消している。適用後に応答を失ったのか、届く前に退役したのかは子だけが知っている。
         const singlePath = single || (singleWriter && commitSent);
         if (singlePath && e instanceof NotOwnerError && e.retiredOrUninitialized) {
@@ -1090,21 +1279,26 @@ class DistributedTxnHandle implements TxnHandle {
         // 1PC / Single-Writer 確定点送出後に確定的な拒否以外の障害が起きたら結果不明として返す (二重適用の再試行を防ぐ)。
         const reroutable = e instanceof NotOwnerError || e instanceof RetryableSplitError;
         if (singlePath && !reroutable && !isDefinitelyNotCommitted(e)) {
+          await this.releaseHeldLocks();
           throw new CommitOutcomeUnknownError("commit outcome is unknown", { cause: e });
         }
         try {
           await this.reroute(e, attempt);
         } catch (re) {
+          await this.releaseHeldLocks();
           if (unknown) throw new CommitOutcomeUnknownError("commit outcome is unknown", { cause: re });
           throw re;
         }
         // Region が結果を残している間に限って送り直す。それを過ぎた再送は、新しい取引として 2 回目を適用し得る (Q1)。
-        if (runtime.now() >= giveUpAt)
+        if (runtime.now() >= giveUpAt) {
+          await this.releaseHeldLocks();
           throw unknown ? new CommitOutcomeUnknownError("commit outcome is unknown") : new ConflictError("commit timed out");
+        }
       }
     }
     // 他の Region や Worker には時刻を配らない。この確定より後に始まる取引は、書込先の Region に最初に触れればその
     // 時計で、後から触れれば不確実性窓で、必ずこの確定を見る。
+    await this.releaseHeldLocks();
     this.cache.observe(commitTs);
     return { commitTs };
   }
@@ -1204,7 +1398,19 @@ class DistributedTxnHandle implements TxnHandle {
   private async commitOne(txId: string, part: Participant): Promise<HlcBytes> {
     const expiresAtMs = this.services.runtime.now() + this.intentTtlMs;
     const [staged] = await this.stageLargeParticipants(txId, [part], expiresAtMs);
-    const { commitTs } = await this.resolving(() => this.services.rpc(staged!.regionId, "commit1pc", { ...staged!.req, txId }));
+    const lockOwnerId = this.lockedRegions.has(staged!.regionId) ? this.lockOwnerId : undefined;
+    const conflictKeys = part.req.writeOps.slice(0, 4).map((o) => o.key);
+    const { commitTs } = await this.resolving(
+      () =>
+        this.services.rpc(staged!.regionId, "commit1pc", {
+          ...staged!.req,
+          txId,
+          ...(lockOwnerId ? { lockOwnerId } : {}),
+        }),
+      false,
+      conflictKeys,
+    );
+    if (lockOwnerId) this.lockedRegions.delete(staged!.regionId);
     return commitTs;
   }
   /**
@@ -1222,34 +1428,55 @@ class DistributedTxnHandle implements TxnHandle {
     const { rpc, runtime, faults } = this.services;
     const expiresAtMs = runtime.now() + this.intentTtlMs;
     const [stagedW] = await this.stageLargeParticipants(txId, [writePart], expiresAtMs);
+    const lockOwnerId = this.lockedRegions.has(stagedW!.regionId) ? this.lockOwnerId : undefined;
+    const writeConflictKeys = writePart.req.writeOps.slice(0, 4).map((o) => o.key);
     const observedFloor =
       faults?.swIgnoresObservedClock || !this.maxSeenClock
         ? this.readTs
         : maxTs([this.readTs, this.maxSeenClock]);
     const minReadTs = stagedW!.req.minReadTs ? maxTs([stagedW!.req.minReadTs, observedFloor]) : observedFloor;
-    const { commitTs } = await this.resolving(() =>
-      rpc(stagedW!.regionId, "prepareSingleWriter", {
-        ...stagedW!.req,
-        minReadTs,
-        txId,
-        expiresAtMs,
-      }),
+    const { commitTs } = await this.resolving(
+      () =>
+        rpc(stagedW!.regionId, "prepareSingleWriter", {
+          ...stagedW!.req,
+          minReadTs,
+          txId,
+          expiresAtMs,
+          ...(lockOwnerId ? { lockOwnerId } : {}),
+        }),
+      false,
+      writeConflictKeys,
     );
     const readOnlySpans = normalize(readOnlyParts.flatMap((p) => p.req.readSpans));
-    let clean: boolean;
+    let refreshed: { readonly clean: boolean; readonly conflictKeys?: readonly Uint8Array[] };
     try {
-      clean = await this.refreshSpans(this.ts!, commitTs, readOnlySpans);
+      refreshed = await this.refreshSpans(this.ts!, commitTs, readOnlySpans);
     } catch (e) {
-      await rpc(stagedW!.regionId, "resolveSingleWriter", { txId, abort: true }).catch(() => {});
+      await rpc(stagedW!.regionId, "resolveSingleWriter", {
+        txId,
+        abort: true,
+        ...(lockOwnerId ? { lockOwnerId } : {}),
+      }).catch(() => {});
+      if (lockOwnerId) this.lockedRegions.delete(stagedW!.regionId);
       throw e;
     }
-    if (!clean) {
-      await rpc(stagedW!.regionId, "resolveSingleWriter", { txId, abort: true }).catch(() => {});
-      throw new ConflictError("read span changed");
+    if (!refreshed.clean) {
+      await rpc(stagedW!.regionId, "resolveSingleWriter", {
+        txId,
+        abort: true,
+        ...(lockOwnerId ? { lockOwnerId } : {}),
+      }).catch(() => {});
+      if (lockOwnerId) this.lockedRegions.delete(stagedW!.regionId);
+      throw new ConflictError("read span changed", refreshed.conflictKeys ?? writeConflictKeys);
     }
     onCommitSent();
-    const res = await rpc(stagedW!.regionId, "commitSingleWriter", { txId, commitTs });
-    if (res.decision !== "commit") throw new ConflictError("single-writer transaction aborted");
+    const res = await rpc(stagedW!.regionId, "commitSingleWriter", {
+      txId,
+      commitTs,
+      ...(lockOwnerId ? { lockOwnerId } : {}),
+    });
+    if (lockOwnerId) this.lockedRegions.delete(stagedW!.regionId);
+    if (res.decision !== "commit") throw new ConflictError("single-writer transaction aborted", writeConflictKeys);
     return res.commitTs;
   }
   /**
@@ -1277,6 +1504,7 @@ class DistributedTxnHandle implements TxnHandle {
         expiresAtMs,
         ...(forgetTxIds.length ? { forgetTxIds } : {}),
       });
+      for (const p of stagedParts) this.lockedRegions.delete(p.regionId);
       this.cache.queueForget(txId);
       return commitTs;
     } catch (e) {
@@ -1294,7 +1522,13 @@ class DistributedTxnHandle implements TxnHandle {
     const { tx, rpc } = this.services;
     await tx.decideAbort(txId, expiresAtMs);
     await drainPool([...parts], MAX_REGION_CONCURRENCY, async ({ regionId }) => {
-      await rpc(regionId, "finalize2pc", { txId, decision: "abort" }).catch(() => {});
+      const lockOwnerId = this.lockedRegions.has(regionId) ? this.lockOwnerId : undefined;
+      await rpc(regionId, "finalize2pc", {
+        txId,
+        decision: "abort",
+        ...(lockOwnerId ? { lockOwnerId } : {}),
+      }).catch(() => {});
+      if (lockOwnerId) this.lockedRegions.delete(regionId);
     });
   }
   private async commitMany(txId: string, parts: Participant[], candidate?: string): Promise<HlcBytes> {
@@ -1319,8 +1553,17 @@ class DistributedTxnHandle implements TxnHandle {
     const prepTimes = [this.readTs];
     await drainPool([...parts], MAX_REGION_CONCURRENCY, async ({ regionId, req }) => {
       const expiresAtMs = await expiresAt();
-      const send = () => this.services.rpc(regionId, "prepare2pc", { ...req, txId, expiresAtMs, newSchemaEpoch });
-      prepTimes.push((await this.resolving(send, wait)).prepTs);
+      const lockOwnerId = this.lockedRegions.has(regionId) ? this.lockOwnerId : undefined;
+      const conflictKeys = req.writeOps.slice(0, 4).map((o) => o.key);
+      const send = () =>
+        this.services.rpc(regionId, "prepare2pc", {
+          ...req,
+          txId,
+          expiresAtMs,
+          newSchemaEpoch,
+          ...(lockOwnerId ? { lockOwnerId } : {}),
+        });
+      prepTimes.push((await this.resolving(send, wait, conflictKeys)).prepTs);
     });
     return nextHlcAfter(maxTs(prepTimes));
   }
@@ -1442,6 +1685,7 @@ class DistributedTxnHandle implements TxnHandle {
     this.close();
     const { hold } = this;
     this.hold = undefined;
+    await this.releaseHeldLocks();
     // 届かなければ、期限が来たときに TxDO が中止を配り直す。
     if (hold) await this.abandon(hold.txId).catch(() => {});
   }

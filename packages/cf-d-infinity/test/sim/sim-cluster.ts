@@ -21,6 +21,7 @@ import {
   type RegionMethod,
   type RegionRpc,
 } from "../../src/region/region-kernel";
+import { executeRegionRpc, VolatileLockManager } from "../../src/region/volatile-lock";
 import { sleep } from "../../src/runtime";
 import { SplitCoordinator, type SplitOptions, type SplitServices } from "../../src/split/split-coordinator";
 import { DistributedTxnClient, type TxnFaults } from "../../src/txn/txn-client";
@@ -117,6 +118,7 @@ interface Node {
   descriptor: RegionDescriptor;
   clock: VirtualClock;
   kernel: RegionKernel;
+  locks: VolatileLockManager;
 }
 
 const META_METHODS: readonly (keyof MetaKernel)[] = [
@@ -194,7 +196,13 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       const descriptor = { regionId: "r" + i, routeEpoch: 1, span };
       const clock = this.rt.makeClock(opts.skewMs?.[i] ?? i * 7);
       const db = new SqliteBackend();
-      this.nodes.set(descriptor.regionId, { descriptor, db, clock, kernel: this.kernel(db, descriptor, clock) });
+      this.nodes.set(descriptor.regionId, {
+        descriptor,
+        db,
+        clock,
+        kernel: this.kernel(db, descriptor, clock),
+        locks: new VolatileLockManager(this.rt, opts.faults),
+      });
     }
     this.meta = new MetaKernel(
       this.metaDb,
@@ -240,7 +248,13 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     const skews = this.opts.childSkewMs ?? [35, -60, 90, -15];
     const clock = this.rt.makeClock(skews[this.children++ % skews.length]!);
     const db = new SqliteBackend();
-    this.nodes.set(descriptor.regionId, { descriptor, db, clock, kernel: this.kernel(db, descriptor, clock, origin) });
+    this.nodes.set(descriptor.regionId, {
+      descriptor,
+      db,
+      clock,
+      kernel: this.kernel(db, descriptor, clock, origin),
+      locks: new VolatileLockManager(this.rt, this.opts.faults),
+    });
   }
   /** wrap で一部の RPC を差し替えると、協調側の手順の任意の境目に割り込み・遅延・消失を入れられる。 */
   splitServices(): SplitServices {
@@ -338,9 +352,14 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   region(id: string) {
     return this.nodes.get(id)!.kernel;
   }
+  regionLockStats(id: string) {
+    return this.nodes.get(id)!.locks.stats();
+  }
   restartRegion(id: string) {
     this.trace.push("restart " + id);
     const node = this.nodes.get(id)!;
+    node.locks.clearAll("closed");
+    node.locks = new VolatileLockManager(this.rt, this.opts.faults);
     node.db = node.db.crashRestart();
     node.kernel = this.kernel(node.db, node.descriptor, node.clock);
   }
@@ -469,23 +488,27 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     this.regionRpcCounts.clear();
   }
 
-  readonly rpc: RegionRpc = <K extends RegionMethod>(id: string, method: K, ...args: Parameters<RegionKernel[K]>) => {
+  readonly rpc: RegionRpc = ((id: string, method: RegionMethod, ...args: unknown[]) => {
     const req: unknown = args[0];
     this.regionRpcCounts.set(method, (this.regionRpcCounts.get(method) ?? 0) + 1);
     this.maxInFlightRegionRpcs = Math.max(this.maxInFlightRegionRpcs, ++this.inFlightRegionRpcs);
     // 応答の帰りは仮想時間を使わないので、カーネルが要求を処理した時点で飛行中から外す。
     // 約束を包むと継続の順序 (= 種ごとの実行) が変わるので、計測のために包まない。
     let arrived = false;
-    return this.dispatch(id, method,
+    return this.dispatch(
+      id,
+      method,
       () => {
         if (!arrived) {
           arrived = true;
           this.inFlightRegionRpcs--;
         }
-        return Reflect.apply(this.region(id)[method], this.region(id), args) as ReturnType<RegionKernel[K]>;
+        const node = this.nodes.get(id)!;
+        return executeRegionRpc(() => this.region(id), node.locks, method, args);
       },
-      req && typeof req === "object" && "txId" in req ? String(req.txId) : "");
-  };
+      req && typeof req === "object" && "txId" in req ? String(req.txId) : "",
+    );
+  }) as RegionRpc;
 
   readonly metaRpc = Object.fromEntries(
     META_METHODS.map((method) => [
@@ -553,7 +576,10 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   close() {
     this.closed = true;
     this.tx.close();
-    for (const node of this.nodes.values()) node.db.close();
+    for (const node of this.nodes.values()) {
+      node.locks.clearAll("closed");
+      node.db.close();
+    }
     for (const { db } of this.txStripes.values()) db.close();
     this.metaDb.close();
     this.queryDb.close();

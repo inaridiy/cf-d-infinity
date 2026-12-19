@@ -9,7 +9,14 @@ import type {
   RegionDescriptor,
   WriteOp,
 } from "../contracts/phase1";
-import { ConflictError, NotOwnerError, ResourceLimitError, RetryableSplitError, StaleSchemaError } from "../errors";
+import {
+  ConflictError,
+  MAX_CONFLICT_KEYS,
+  NotOwnerError,
+  ResourceLimitError,
+  RetryableSplitError,
+  StaleSchemaError,
+} from "../errors";
 import { compareHlc, decodeHlc, DEFAULT_MAX_CLOCK_OFFSET_MS, HlcClock, nextHlcAfter, type Clock, type HlcBytes } from "../hlc";
 import { MAX_REGION_COMMIT_BYTES, type SqliteKvBackend } from "../storage/backend";
 import {
@@ -27,8 +34,15 @@ import {
   type StoreRows,
   type WalEntry,
 } from "../storage/mvcc-store";
+import type {
+  AcquireVolatileLockRequest,
+  AdvisoryLockHint,
+  LockAcquireResult,
+  ReleaseVolatileLocksRequest,
+  VolatileLockFaults,
+} from "./volatile-lock";
 
-export interface RegionFaults extends StorageFaults {
+export interface RegionFaults extends StorageFaults, VolatileLockFaults {
   noReadIntent?: boolean;
   noHlcCeiling?: boolean;
   noEmptyCheck?: boolean;
@@ -174,6 +188,8 @@ export interface Snapshot {
   maxReadTs?: HlcBytes;
   /** 真のとき、不確実性窓を調べない読取でもこの Region の現在時計 clockTs を応答に載せる (Single-Writer Read-Fence 用)。 */
   wantClock?: boolean;
+  /** ホットキーに対する get/batchGet 相乗り揮発ロック要求 (executeRegionRpc が処理する、Q2d)。 */
+  advisoryLock?: AdvisoryLockHint;
 }
 export interface CommitRequest extends Epoch {
   txId: string;
@@ -184,6 +200,8 @@ export interface CommitRequest extends Epoch {
   writeOps: readonly WriteOp[];
   /** `stageWriteChunk` で事前送出したチャンク数 (0 または省略時はインライン `writeOps` のみ)。 */
   stagedChunkCount?: number;
+  /** この取引が保持する揮発ロックの所有者 ID。確定・中止時に executeRegionRpc が即時解放する (Q2d)。 */
+  lockOwnerId?: string;
 }
 export interface PrepareRequest extends CommitRequest {
   expiresAtMs: number;
@@ -300,9 +318,15 @@ interface Stamp {
   readTs?: HlcBytes;
   /** 窓を調べた時点のこの Region の時計。これより後の確定は、取引の開始より後のもの。 */
   clockTs?: HlcBytes;
+  /** 相乗りした advisoryLock の取得に成功したか (Q2d)。 */
+  lockGranted?: boolean;
 }
 export type ReadResult<T> = Stamp &
-  ({ status: "ok"; value: T } | IntentBlockers | { status: "uncertainty_bump"; bumpTs: HlcBytes });
+  (
+    | { status: "ok"; value: T }
+    | IntentBlockers
+    | { status: "uncertainty_bump"; bumpTs: HlcBytes; bumpedValue?: T }
+  );
 type WriteResult<T> = ({ ok: true } & T) | ({ ok: false } & IntentBlockers);
 
 export const point = (key: Uint8Array): KeySpan => ({ startKey: key, endKey: nextKeyAfter(key) });
@@ -444,6 +468,17 @@ export class RegionKernel {
   private setSchemaEpoch(epoch: number) {
     this.store.setMeta("schema_epoch", epoch);
     this.store.setMeta("min_schema_epoch", epoch);
+  }
+
+  /** 揮発ロック取得時の事前検査: active 状態・routeEpoch・schemaEpoch・所有区間を確かめる (Q2d)。 */
+  checkLockTarget(req: Epoch & { key: Uint8Array }): void {
+    this.accept(true);
+    this.check(req, [point(req.key)]);
+  }
+  /** 揮発ロック引き渡し後の uncertainty_bump 返却前に読取側の状態と所有区間を確かめる (Q2d)。 */
+  checkReadEpoch(req: Epoch, spans: readonly KeySpan[]): void {
+    this.accept(false);
+    this.check(req, spans);
   }
 
   private check(req: Epoch, spans: readonly KeySpan[]) {
@@ -625,7 +660,7 @@ export class RegionKernel {
    */
   refresh(
     req: Epoch & { readTs: HlcBytes; bumpTs: HlcBytes; spans: readonly KeySpan[] },
-  ): { status: "ok"; value: boolean } | IntentBlockers {
+  ): { status: "ok"; value: boolean; conflictKeys?: readonly Uint8Array[] } | IntentBlockers {
     this.accept(false);
     const { readTs, bumpTs, spans } = req;
     this.check(req, spans);
@@ -639,8 +674,16 @@ export class RegionKernel {
           }
         })
       : spans;
-    if (compareHlc(readTs, this.store.lowWater) < 0 || this.newestIn(checked, readTs, bumpTs))
-      return { status: "ok", value: false };
+    if (compareHlc(readTs, this.store.lowWater) < 0) return { status: "ok", value: false };
+    if (this.newestIn(checked, readTs, bumpTs)) {
+      const conflictKeys: Uint8Array[] = [];
+      for (const span of checked) {
+        if (conflictKeys.length >= MAX_CONFLICT_KEYS) break;
+        const k = this.store.changedKeySince(span, readTs);
+        if (k) conflictKeys.push(k);
+      }
+      return conflictKeys.length ? { status: "ok", value: false, conflictKeys } : { status: "ok", value: false };
+    }
     const ids = new Set(this.faults.refreshIgnoresIntent ? [] : this.blockers(checked, false, bumpTs));
     // 非オンライン DDL (Q7/Q9) は空の spans でも next_epoch の柵を持つ。Single-Writer の Read-Fence が
     // これをすり抜けて DDL の手前で確定しないよう、prep_ts < bumpTs の DDL 予約も解決させる (Q2b)。
@@ -684,7 +727,8 @@ export class RegionKernel {
           cur.close();
         }
       }
-      if (this.store.changedSince(span, readTs!)) throw new ConflictError("read span changed");
+      const changed = this.store.changedKeySince(span, readTs!);
+      if (changed) throw new ConflictError("read span changed", [changed]);
     }
     return { ok: true, ts };
   }
@@ -890,7 +934,7 @@ export class RegionKernel {
     });
   }
 
-  finalize2pc(req: Decision & { txId: string }): Decision {
+  finalize2pc(req: Decision & { txId: string; lockOwnerId?: string }): Decision {
     return this.atomic(() => {
       this.alive();
       const { txId } = req;
@@ -989,7 +1033,7 @@ export class RegionKernel {
    * Single-Writer HLC Read-Fence (Q2b): 全読取先 R_i の Read-Refresh 通過後に W へ確定適用する。
    * 先に resolveSingleWriter で中止されていれば ended_txns の abort を返し、二重結果にしない。
    */
-  commitSingleWriter(req: { txId: string; commitTs: HlcBytes }): Decision {
+  commitSingleWriter(req: { txId: string; commitTs: HlcBytes; lockOwnerId?: string }): Decision {
     return this.atomic(() => {
       this.alive();
       const { txId } = req;
@@ -1023,7 +1067,7 @@ export class RegionKernel {
    * 期限内かつ強制中止でなければ open を返し、期限切れまたは強制中止 (Worker 中止・Split Drain) なら
    * 予約と staged_writes を消して ended_txns に abort を刻み、以後の遅着 commitSingleWriter を永久に弾く。
    */
-  resolveSingleWriter(req: { txId: string; abort?: boolean }): { state: "open" } | Decision {
+  resolveSingleWriter(req: { txId: string; abort?: boolean; lockOwnerId?: string }): { state: "open" } | Decision {
     return this.atomic(() => {
       this.alive();
       const { txId, abort = false } = req;
@@ -1571,7 +1615,7 @@ export class RegionKernel {
   }
 }
 
-export type RegionMethod =
+export type KernelRegionMethod =
   | "issue"
   | "get"
   | "batchGet"
@@ -1617,8 +1661,27 @@ export type RegionMethod =
   | "freeze"
   | "unfreeze"
   | "retireDeleteAll";
+
+export type RegionMethod = KernelRegionMethod | "acquireVolatileLock" | "releaseVolatileLocks";
+
+type RegionMethodArgs<K extends RegionMethod> = K extends "acquireVolatileLock"
+  ? [req: AcquireVolatileLockRequest]
+  : K extends "releaseVolatileLocks"
+    ? [req: ReleaseVolatileLocksRequest]
+    : K extends KernelRegionMethod
+      ? Parameters<RegionKernel[K]>
+      : never;
+
+type RegionMethodReturn<K extends RegionMethod> = K extends "acquireVolatileLock"
+  ? LockAcquireResult
+  : K extends "releaseVolatileLocks"
+    ? void
+    : K extends KernelRegionMethod
+      ? ReturnType<RegionKernel[K]>
+      : never;
+
 export type RegionRpc = <K extends RegionMethod>(
   regionId: string,
   method: K,
-  ...args: Parameters<RegionKernel[K]>
-) => Promise<ReturnType<RegionKernel[K]>>;
+  ...args: RegionMethodArgs<K>
+) => Promise<RegionMethodReturn<K>>;

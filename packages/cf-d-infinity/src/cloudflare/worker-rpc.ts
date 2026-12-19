@@ -9,6 +9,7 @@
 // (シミュレータの ResponseLost と同じ前提)、送り直してよい。待ちは Runtime で測る。stub は送るたびに namespace から作り直す
 // (誤りを返した stub は使い続けない)。
 
+import { bytesToHex } from "../codec/key";
 import type { RegionDescriptor } from "../contracts/phase1";
 import {
   ConflictError,
@@ -40,11 +41,25 @@ export interface KernelWireError {
 }
 export type KernelEnvelope<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: KernelWireError };
 
+function hexToBytes(hex: string): Uint8Array {
+  if (hex.length % 2 !== 0) return new Uint8Array(0);
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    const byte = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    if (!Number.isFinite(byte)) return new Uint8Array(0);
+    out[i] = byte;
+  }
+  return out;
+}
+
 export function encodeKernelError(e: unknown): KernelWireError {
   if (!(e instanceof Error)) return { name: "Error", message: String(e), fields: {} };
   const fields: Record<string, string | number | boolean | null> = {};
   for (const [k, v] of Object.entries(e))
     if (v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") fields[k] = v;
+  if (e instanceof ConflictError && e.conflictKeys?.length) {
+    fields.conflictKeysHex = e.conflictKeys.map(bytesToHex).join(",");
+  }
   return { name: e.name, message: e.message, fields };
 }
 
@@ -64,9 +79,12 @@ export function decodeKernelError(w: KernelWireError): Error {
     case "RetryableSplitError":
       e = new RetryableSplitError(str("regionId"), num("retryAfterMs"));
       break;
-    case "ConflictError":
-      e = new ConflictError("");
+    case "ConflictError": {
+      const raw = typeof f.conflictKeysHex === "string" && f.conflictKeysHex.length > 0 ? f.conflictKeysHex : "";
+      const keys = raw ? raw.split(",").map(hexToBytes).filter((k) => k.byteLength > 0) : undefined;
+      e = new ConflictError("", keys);
       break;
+    }
     case "ConstraintError":
       e = new ConstraintError("");
       break;
@@ -97,7 +115,10 @@ export function decodeKernelError(w: KernelWireError): Error {
   }
   e.message = w.message;
   // 文面から作り直した欄 (code を含む) を、送った値に揃える。
-  for (const [k, v] of Object.entries(f)) if (!(k in e) || (e as unknown as Record<string, unknown>)[k] !== v) Object.assign(e, { [k]: v });
+  for (const [k, v] of Object.entries(f)) {
+    if (k === "conflictKeysHex") continue;
+    if (!(k in e) || (e as unknown as Record<string, unknown>)[k] !== v) Object.assign(e, { [k]: v });
+  }
   return e;
 }
 
@@ -132,6 +153,8 @@ export const REGION_METHODS = [
   "prepareSingleWriter",
   "commitSingleWriter",
   "resolveSingleWriter",
+  "acquireVolatileLock",
+  "releaseVolatileLocks",
   "stageWriteChunk",
   "outcome",
   "fenceSchemaEpoch",
@@ -178,6 +201,8 @@ export const REGION_WRITE_METHODS: ReadonlySet<string> = new Set<RegionMethod>([
   "prepareSingleWriter",
   "commitSingleWriter",
   "resolveSingleWriter",
+  "acquireVolatileLock",
+  "releaseVolatileLocks",
   "stageWriteChunk",
   "applyBackfillBatch",
   "applyUniqueBackfillBatch",

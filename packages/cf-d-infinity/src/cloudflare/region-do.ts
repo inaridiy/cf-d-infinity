@@ -13,7 +13,8 @@ import { runV2Coprocessor } from "../exec/coprocessor";
 import type { MetaRpc } from "../meta/meta-kernel";
 import type { R2BucketBackend } from "../r2/r2-backend";
 import { RegionMaintenance, type MaintenanceReport, type RegionMaintenanceOptions } from "../region/maintenance";
-import { RegionKernel, type ChildOrigin } from "../region/region-kernel";
+import { RegionKernel, type ChildOrigin, type RegionMethod } from "../region/region-kernel";
+import { executeRegionRpc, VolatileLockManager } from "../region/volatile-lock";
 import { systemRuntime, type Runtime } from "../runtime";
 import type { SqliteKvBackend } from "../storage/backend";
 import type { AlarmScheduler } from "../txn/tx-alarm";
@@ -78,6 +79,7 @@ export interface RegionHostDeps {
 /** RegionDO の中身 (Cloudflare の型に依らない。試験は直接これを使う)。 */
 export class RegionHost {
   private kernel?: RegionKernel;
+  private locks?: VolatileLockManager;
   private maintenance?: RegionMaintenance;
   private boot?: Boot;
   private armedAt: number | null = null;
@@ -105,6 +107,8 @@ export class RegionHost {
       ...(this.deps.genMaxBatches !== undefined ? { genMaxBatches: this.deps.genMaxBatches } : {}),
       coprocessorRunner: (this.deps.coprocessorRunner ?? runV2Coprocessor) as CoprocessorRunner,
     });
+    this.locks?.clearAll("closed");
+    this.locks = new VolatileLockManager(runtime);
     this.boot = boot;
     const kernel = this.kernel;
     this.maintenance = new RegionMaintenance(boot.descriptor.regionId, () => kernel, r2, db, runtime, {
@@ -139,8 +143,8 @@ export class RegionHost {
   call(regionId: string, method: string, args: unknown[]): Promise<KernelEnvelope<unknown>> {
     return kernelEnvelope(async () => {
       if (!REGION_METHOD_SET.has(method)) throw new TypeError(`unknown region method: ${method}`);
-      const kernel = await this.ensure(regionId);
-      const result = Reflect.apply((kernel as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!, kernel, args);
+      await this.ensure(regionId);
+      const result = await executeRegionRpc(() => this.kernel!, this.locks!, method as RegionMethod, args);
       if (REGION_WRITE_METHODS.has(method)) await this.armAfterWrite();
       return result;
     });
