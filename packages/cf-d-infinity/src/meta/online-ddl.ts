@@ -31,8 +31,16 @@ import {
   encodeIndexKeyAndPayload,
   indexMatchesRow,
 } from "../codec/index-entry";
-import { compareBytes, decodeDataKeyHeader, encodeDataTableSpan, encodeOverflowChunkKey, nextKeyAfter } from "../codec/key";
+import {
+  compareBytes,
+  decodeDataKeyHeader,
+  encodeDataTableSpan,
+  encodeOverflowChunkKey,
+  isPureOverflowSpan,
+  nextKeyAfter,
+} from "../codec/key";
 import { isToastPointer, type RawRowValue } from "../codec/row";
+import { assembleToastValue } from "../codec/toast";
 import {
   KEYSPACE_END,
   type CatalogDdlMutation,
@@ -280,7 +288,7 @@ export class OnlineDdlCoordinator {
     row: KvEntry,
   ): Promise<KvEntry | null> {
     const raw: RawRowValue[] = decodeFullRawTableRow(table, row.value);
-    const { whereToastSlots, keyToastSlots, oversizedKey } = precheckToastIndexSlots(raw, index);
+    const { whereToastSlots, keyToastSlots, oversizedKey } = precheckToastIndexSlots(table, raw, index);
     const hydrateSlots = async (slots: readonly number[]) => {
       if (slots.length === 0) return;
       const slot16 = decodeDataKeyHeader(row.key)?.slot16 ?? 0;
@@ -318,16 +326,7 @@ export class OnlineDdlCoordinator {
             done += res.value.length;
           }
         }
-        const buf = new Uint8Array(ptr.byteLen);
-        let pos = 0;
-        for (const ch of chunks) {
-          buf.set(ch, pos);
-          pos += ch.byteLength;
-        }
-        raw[colIdx] =
-          ptr.tag === "toast_text"
-            ? { tag: "text", value: new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(buf) }
-            : { tag: "blob", value: buf };
+        raw[colIdx] = assembleToastValue(ptr, chunks);
       }
     };
     if (whereToastSlots.length > 0) await hydrateSlots(whereToastSlots);
@@ -421,6 +420,7 @@ export class OnlineDdlCoordinator {
     work: (routes: RegionDescriptor[], rows: KvEntry[], readTs: HlcBytes) => Promise<void>,
   ): Promise<number> {
     return this.walk(job, encodeDataTableSpan(job.index.tableId), maxPages, async (r, span, routes) => {
+      if (isPureOverflowSpan(span)) return null;
       const req = { ...epochs(r, job.epoch), span, limit: SCAN_ROWS, ...(readTs ? { readTs } : {}) };
       const res = await this.unblocked(() => this.services.rpc(r.regionId, "scan", req));
       if (res.status !== "ok") throw Error("a scan without an uncertainty window cannot be bumped");

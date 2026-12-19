@@ -44,17 +44,8 @@ export function indexSpan({ kind, tableId, indexId }: IndexSchema): KeySpan {
   return prefixSpan((kind === "global" ? encodeGlobalIndexPrefix : encodeUniqueIndexPrefix)(tableId, indexId));
 }
 
-/** 索引 1 本が参照する物理スロット集合 (キー列 + 部分索引 WHERE 列 + PK 列)。 */
-export function indexNeededSlots(table: TableSchema, index: IndexSchema): number[] {
-  const slots = new Set<number>();
-  for (const pk of table.pkColumns) slots.add(pk.slotIndex);
-  for (const ic of index.keyColumns) slots.add(ic.slotIndex);
-  if (index.whereExpr) collectColRefs(index.whereExpr, slots);
-  return [...slots];
-}
-
-/** 索引の WHERE 述語列とキー列に TOAST ポインタがあれば必要な列だけを水和し、64 KiB 超キーは即座に拒否する。 */
-export function precheckToastIndexSlots(raw: readonly RawRowValue[], index: IndexSchema): {
+/** 索引の WHERE 述語列・キー列・主キー列に TOAST ポインタがあれば必要な列だけを水和し、64 KiB 超キーは即座に拒否する。 */
+export function precheckToastIndexSlots(table: TableSchema, raw: readonly RawRowValue[], index: IndexSchema): {
   readonly whereToastSlots: number[];
   readonly keyToastSlots: number[];
   readonly oversizedKey: boolean;
@@ -63,13 +54,16 @@ export function precheckToastIndexSlots(raw: readonly RawRowValue[], index: Inde
   if (index.whereExpr) collectColRefs(index.whereExpr, whereSlots);
   const whereToastSlots: number[] = [];
   for (const s of whereSlots) if (isToastPointer(raw[s] ?? null)) whereToastSlots.push(s);
+  const keySlotSet = new Set<number>();
+  for (const ic of index.keyColumns) keySlotSet.add(ic.slotIndex);
+  for (const pk of table.pkColumns) keySlotSet.add(pk.slotIndex);
   const keyToastSlots: number[] = [];
   let oversizedKey = false;
-  for (const ic of index.keyColumns) {
-    const v = raw[ic.slotIndex] ?? null;
+  for (const s of keySlotSet) {
+    const v = raw[s] ?? null;
     if (isToastPointer(v)) {
       if (v.byteLen > MAX_INDEX_KEY_BYTES) oversizedKey = true;
-      else keyToastSlots.push(ic.slotIndex);
+      else keyToastSlots.push(s);
     }
   }
   return { whereToastSlots, keyToastSlots, oversizedKey };
@@ -78,7 +72,7 @@ export function precheckToastIndexSlots(raw: readonly RawRowValue[], index: Inde
 /** 行の値から作る索引エントリ (`src/codec/index-entry.ts` の単一規約へ委譲)。部分索引の非該当行は `null`。 */
 export function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8Array): KvEntry | null {
   const raw = decodeFullRawTableRow(table, value);
-  const { whereToastSlots, keyToastSlots, oversizedKey } = precheckToastIndexSlots(raw, index);
+  const { whereToastSlots, keyToastSlots, oversizedKey } = precheckToastIndexSlots(table, raw, index);
   if (whereToastSlots.length > 0 || keyToastSlots.length > 0) {
     throw new Error("unhydrated TOAST column in synchronous indexEntry");
   }
@@ -97,7 +91,7 @@ export async function indexEntryAsync(
   value: Uint8Array,
 ): Promise<KvEntry | null> {
   let raw: RawRowValue[] = decodeFullRawTableRow(table, value);
-  const { whereToastSlots, keyToastSlots, oversizedKey } = precheckToastIndexSlots(raw, index);
+  const { whereToastSlots, keyToastSlots, oversizedKey } = precheckToastIndexSlots(table, raw, index);
   const slot16 = decodeDataKeyHeader(rowKey)?.slot16 ?? 0;
   if (whereToastSlots.length > 0) {
     raw = await hydrateRawRowAsync(txn, table.tableId, slot16, raw, whereToastSlots);

@@ -3,7 +3,14 @@
 // 表ごとの全キーが連続区間に収まるので、`d/` の先頭バイトで切っても表は分かれない。
 // 複数 Region にまたがらせたい表は、その表の区間の中を slot16 で切る。
 
-import { compareBytes, concatBytes, encodeDataSlotPrefix, encodeDataTableSpan } from "../../src/codec/key";
+import {
+  compareBytes,
+  concatBytes,
+  encodeDataSlotPrefix,
+  encodeDataTableSpan,
+  encodeOverflowChunkKey,
+  encodeOverflowSlotSpan,
+} from "../../src/codec/key";
 import { KEYSPACE_END, KEYSPACE_START, type KeySpan } from "../../src/contracts/phase1";
 
 /** 試験で最初に作る表の tableId。生のキーを使う KV 試験もこの表の slot16 空間に置く。 */
@@ -14,6 +21,16 @@ export function tableSlotCuts(tableIds: readonly number[], parts: number): Uint8
   const cuts: Uint8Array[] = [];
   for (const t of tableIds) for (let i = 1; i < parts; i++) cuts.push(encodeDataSlotPrefix(t, Math.floor((i * 0x10000) / parts)));
   return cuts;
+}
+
+/** 敵対的 mid-slot16 分割境界 3 種 (kind=1 / overflow 先頭 / overflow チャンク途中) を生成する (Q11)。 */
+export function adversarialOverflowCuts(tableId: number, slot16: number, blobId?: Uint8Array): Uint8Array[] {
+  const bid = blobId ?? new Uint8Array(16);
+  return [
+    encodeDataSlotPrefix(tableId, slot16, 1),
+    encodeOverflowSlotSpan(tableId, slot16).startKey,
+    encodeOverflowChunkKey(tableId, slot16, bid, 1),
+  ];
 }
 
 /** 切れ目で区切った、キー空間全体を覆う連続・互いに素な Region 区間。 */

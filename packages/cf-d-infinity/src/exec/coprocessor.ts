@@ -26,12 +26,13 @@ import {
   decodeIndexKeyHeader,
   decodeKeyTuple,
   encodeDataSlotPrefix,
+  isPureOverflowSpan,
   nextKeyAfter,
   slot16Of,
 } from "../codec/key";
-import { encodeDataKeyForUniquePayload, slotValueOrDefault } from "../codec/index-entry";
+import { encodeDataKeyForUniquePayload } from "../codec/index-entry";
 import { decodeRow } from "../codec/row";
-import { decodeTableRowSlotsSync } from "../codec/toast";
+import { decodeTableRowSlotsFilteredSync, decodeTableRowSlotsSync } from "../codec/toast";
 import type {
   CoprocessorExecResult,
   CoprocessorRunner,
@@ -49,6 +50,7 @@ import {
   type SqlValue,
 } from "../value";
 import {
+  collectColRefs,
   createAggAccumulator,
   evalExprSync,
   toSqliteBool,
@@ -74,19 +76,6 @@ export function matchesDataHeader(
 ): boolean {
   const h = decodeDataKeyHeader(key);
   return h !== undefined && h.tableId === tableId && h.kind === kindOrIndexId;
-}
-
-/** データ行バイナリから指定物理スロット列を復号する (`ADD COLUMN` 旧行は defaultValue で補完)。 */
-export function decodeTableRowSlots(
-  entryValue: Uint8Array,
-  table: TableSchema,
-  outputSlots: readonly number[],
-): SqlValue[] {
-  if (outputSlots.length === 0) return [];
-  const full = decodeRow(entryValue);
-  const out: SqlValue[] = new Array(outputSlots.length);
-  for (let i = 0; i < outputSlots.length; i++) out[i] = slotValueOrDefault(table, full, outputSlots[i]!);
-  return out;
 }
 
 /** カバーリング索引エントリの value から要求出力列を無損失復号する。 */
@@ -780,11 +769,21 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
       ? Math.min(batchLimit, remainingLimit)
       : batchLimit;
 
+  // WHERE フィルタが参照する出力スロットだけを先に水和し、落ちた行の非参照 TOAST 列は一切読まない (P1-2(c))。
+  let filterOutIndices: number[] | null = null;
+  if (plan.scanKind === "table" && plan.filter && plan.outputSlots.length > 0) {
+    const refs = new Set<number>();
+    collectColRefs(plan.filter, refs);
+    if (refs.size < plan.outputSlots.length) {
+      filterOutIndices = [...refs];
+    }
+  }
+
   const spanCount = readSpans.length;
   for (let idx = 0; idx < spanCount && !stoppedEarly; idx++) {
     const sp = reverse ? readSpans[spanCount - 1 - idx]! : readSpans[idx]!;
     const effectiveSpan = intersectResumeSpan(sp, rawResumeKey, reverse);
-    if (!effectiveSpan) continue;
+    if (!effectiveSpan || isPureOverflowSpan(effectiveSpan)) continue;
 
     const cursor = store.openCursor(effectiveSpan, readTs, reverse);
     try {
@@ -805,19 +804,44 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
           }
         }
 
-        let scanned: SqlValue[];
+        let scanned: SqlValue[] | null = null;
         if (plan.scanKind === "table") {
-          const decoded = decodeTableRowSlotsSync(store, readTs, entry.key, entry.value, plan.table, plan.outputSlots);
-          if (decoded === null) {
-            throw new ConflictError("TOAST overflow chunk not local on region");
+          if (filterOutIndices !== null) {
+            const res = decodeTableRowSlotsFilteredSync(
+              store,
+              readTs,
+              entry.key,
+              entry.value,
+              plan.table,
+              plan.outputSlots,
+              filterOutIndices,
+              (partial) => passesFilter(plan.filter!, partial, evalCtx),
+            );
+            if (res === null) {
+              throw new ConflictError("TOAST overflow chunk not local on region");
+            }
+            if (!res.matched) {
+              lastKey = entry.key;
+              continue;
+            }
+            scanned = res.row;
+          } else {
+            const decoded = decodeTableRowSlotsSync(store, readTs, entry.key, entry.value, plan.table, plan.outputSlots);
+            if (decoded === null) {
+              throw new ConflictError("TOAST overflow chunk not local on region");
+            }
+            if (!plan.filter || passesFilter(plan.filter, decoded, evalCtx)) {
+              scanned = decoded;
+            }
           }
-          scanned = decoded;
         } else if (plan.scanKind === "index_keys") {
-          scanned = [{ tag: "blob", value: buildDataRowKeyFromIndexEntry(entry, plan.table, plan.index!) }];
+          const decoded: SqlValue[] = [{ tag: "blob", value: buildDataRowKeyFromIndexEntry(entry, plan.table, plan.index!) }];
+          if (!plan.filter || passesFilter(plan.filter, decoded, evalCtx)) scanned = decoded;
         } else {
-          scanned = decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? []);
+          const decoded = decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? []);
+          if (!plan.filter || passesFilter(plan.filter, decoded, evalCtx)) scanned = decoded;
         }
-        if (!plan.filter || passesFilter(plan.filter, scanned, evalCtx)) {
+        if (scanned !== null) {
           const row = plan.project ? projectRow(plan.project, scanned, evalCtx) : scanned;
           if (partialAggState) {
             partialAggState.feedRow(row, evalCtx);
