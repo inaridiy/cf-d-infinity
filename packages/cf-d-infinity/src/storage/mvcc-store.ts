@@ -601,15 +601,20 @@ export class MvccStore implements SyncMvccReadable {
   }
 
   // 上限は参加 Region が全確定時刻を吸収してから発行した時計。従って最新だけで十分。
-  changedSince(span: KeySpan, readTs: HlcBytes): boolean {
+  changedKeySince(span: KeySpan, readTs: HlcBytes): Uint8Array | null {
     this.assertReadable(readTs);
     const tbl = isOverflowKey(span.startKey) ? "overflow_latest" : "latest";
-    return !!this.db.exec(
-      `SELECT 1 FROM ${tbl} WHERE key>=? AND key<? AND commit_ts>? LIMIT 1`,
+    const row = this.db.exec(
+      `SELECT key FROM ${tbl} WHERE key>=? AND key<? AND commit_ts>? LIMIT 1`,
       span.startKey,
       span.endKey,
       readTs,
-    ).length;
+    )[0];
+    return row ? (row.key as Uint8Array) : null;
+  }
+
+  changedSince(span: KeySpan, readTs: HlcBytes): boolean {
+    return this.changedKeySince(span, readTs) !== null;
   }
 
   /**

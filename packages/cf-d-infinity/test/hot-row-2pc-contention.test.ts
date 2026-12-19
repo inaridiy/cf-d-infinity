@@ -292,4 +292,76 @@ describe("[DINF-R2] d/・g/・u/ 分離構成の syncUserAndBillingAccount 競�
       c.close();
     }
   });
+
+  it("16 並列の syncUserAndBillingAccount (独立 Worker・片道 maxDelay=40ms) が FIFO ロック + ホットキー学習で 16/16 完走し RPC 増幅 < 1.5x (ウォーム)", async () => {
+    const counters = emptyCounters();
+    const { c, wrapClient } = makeInstrumentedCluster(40, counters);
+    try {
+      await seedOwner(new SqlEngine(c.client));
+      const clients = Array.from({ length: 16 }, () => {
+        c.newWorker();
+        return wrapClient(c.workers[c.workers.length - 1]!);
+      });
+      await Promise.all(clients.map((cl) => cl.getCatalog()));
+      await Promise.all(
+        clients.map((cl) => new SqlEngine(cl).run("SELECT owner_id FROM rebabel_billing_accounts WHERE owner_id = 'u1'")),
+      );
+
+      const runWave = async (wave: string) => {
+        Object.assign(counters, emptyCounters());
+        const baseDelayMs = 15;
+        const maxDelayBackoffMs = 200;
+        const maxRetries = 4;
+        const results = await c.run(
+          Promise.all(
+            clients.map(async (cl, idx) => {
+              const started = c.rt.now();
+              const engine = new SqlEngine(cl);
+              let attempts = 0;
+              for (let attempt = 0; ; attempt++) {
+                attempts++;
+                try {
+                  await runSyncOnce(engine, `2026-12-19T06:41:${wave}.${String(idx).padStart(3, "0")}Z`);
+                  return { idx, ok: true, attempts, elapsedMs: c.rt.now() - started };
+                } catch (e) {
+                  if (e instanceof ConflictError) {
+                    counters.conflicts++;
+                    if (attempt < maxRetries) {
+                      const exp = Math.min(maxDelayBackoffMs, baseDelayMs * 2 ** attempt);
+                      const ms = Math.max(0, Math.round(exp * (0.5 + 0.5 * c.rt.random())));
+                      await sleep(c.rt, ms);
+                      continue;
+                    }
+                  }
+                  return { idx, ok: false, attempts, elapsedMs: c.rt.now() - started, err: (e as Error).message };
+                }
+              }
+            }),
+          ),
+        );
+        const totalDelivered = Object.values(counters.delivered).reduce((a, b) => a + b, 0);
+        if (stats) {
+          console.log(
+            `[DINF-R2B-2 16-parallel wave=${wave} maxDelay=40ms] ok=${results.filter((r) => r.ok).length}/16 conflicts=${counters.conflicts} totalDelivered=${totalDelivered} perTxn=${(totalDelivered / 16).toFixed(2)}`,
+          );
+        }
+        return { results, totalDelivered, conflicts: counters.conflicts };
+      };
+
+      // Wave 1 (コールド 16 独立 Worker): 初回競合からホットキーを学習し全 16 件完走する
+      const w1 = await runWave("01");
+      expect(w1.results.filter((r) => r.ok).length).toBe(16);
+
+      // Wave 2 (ホットキー学習済み 16 並列): FIFO 揮発ロック引き渡しで RPC 増幅が単発基準 (6 RPC) の 1.5x (<= 9 RPC/txn) 未満
+      const w2 = await runWave("02");
+      expect(w2.results.filter((r) => r.ok).length).toBe(16);
+      expect(w2.conflicts).toBeLessThanOrEqual(2);
+      expect(w2.totalDelivered).toBeLessThanOrEqual(16 * 9);
+      for (const id of c.regionIds()) {
+        expect(c.regionLockStats(id)).toEqual({ heldKeys: 0, waitingCount: 0 });
+      }
+    } finally {
+      c.close();
+    }
+  });
 });

@@ -11,6 +11,7 @@
 import type { CatalogSnapshot, TxnBehavior, TxnClient, TxnHandle } from "../contracts/phase1";
 import { ConflictError, SqlError, StaleSchemaError } from "../errors";
 import { compareHlc, type HlcBytes } from "../hlc";
+import { sleep } from "../runtime";
 import { asciiFold, sqlText, type SqlValue } from "../value";
 import { bindAstStatementWithMeta } from "../sql/binder";
 import { optimizeAndPlan, optimizeLogicalPlan, type OptimizeOptions } from "../sql/optimizer";
@@ -25,6 +26,9 @@ import { collectPlanRows, type ExecRuntime } from "./operators";
 
 /** autocommit 文で StaleSchemaError を受けた際の最大自動再試行回数。 */
 const MAX_STALE_SCHEMA_RETRIES = 3;
+/** autocommit DML (INSERT/UPDATE/DELETE) の ConflictError 有界再試行上限と予算 (Q2d)。 */
+const MAX_AUTOCOMMIT_DML_CONFLICT_RETRIES = 8;
+const AUTOCOMMIT_DML_RETRY_BUDGET_MS = 5_000;
 
 export interface SqlQueryResult {
   readonly columns: string[];
@@ -189,9 +193,13 @@ export class SqlEngine {
         continue;
       }
 
-      // autocommit 文: StaleSchemaError と読取専用の ConflictError を有界回数だけ再試行する。
+      // autocommit 文: StaleSchemaError・読取専用 ConflictError・DML ConflictError を有界回数だけ再試行する。
+      // CommitOutcomeUnknownError は ConflictError ではないため決して再試行しない (Q2d)。
       let attempt = 0;
       let conflicts = 0;
+      let dmlConflicts = 0;
+      const dmlStartedAtMs = this.client.runtime?.now() ?? 0;
+      let pendingLockKeys: readonly Uint8Array[] | undefined;
       for (;;) {
         const { stmt, paramCount, catalog } = await this.bind(ast, await this.client.getCatalog());
         const stmtParams =
@@ -199,11 +207,26 @@ export class SqlEngine {
             ? params
             : params.slice(paramOffset, paramOffset + paramCount);
         try {
-          lastResult = await this.executeBound(stmt, stmtParams, catalog);
+          lastResult = await this.executeBound(stmt, stmtParams, catalog, pendingLockKeys);
           paramOffset += paramCount;
           break;
         } catch (err) {
           if (stmt.kind === "query" && err instanceof ConflictError && !this.activeTxn && conflicts++ < 16) continue;
+          const isDml = stmt.kind === "insert" || stmt.kind === "update" || stmt.kind === "delete";
+          if (isDml && err instanceof ConflictError && !this.activeTxn) {
+            const rt = this.client.runtime;
+            const withinBudget = !rt || rt.now() - dmlStartedAtMs < AUTOCOMMIT_DML_RETRY_BUDGET_MS;
+            if (dmlConflicts < MAX_AUTOCOMMIT_DML_CONFLICT_RETRIES && withinBudget) {
+              dmlConflicts++;
+              if (err.conflictKeys?.length) {
+                pendingLockKeys = err.conflictKeys;
+              } else if (rt) {
+                const cap = Math.min(200, 5 * 2 ** Math.min(dmlConflicts, 6));
+                await sleep(rt, Math.max(1, Math.round(cap * (0.5 + 0.5 * rt.random()))));
+              }
+              continue;
+            }
+          }
           if (
             err instanceof StaleSchemaError &&
             !this.activeTxn &&
@@ -239,9 +262,17 @@ export class SqlEngine {
    * autocommit の 1 文のために取引を始める。束縛の後で同じ Worker のカタログが新しくなっていれば、束縛からやり直させる。
    * 古い版の索引の一覧から作った書込集合が新しい epoch を名乗ると、Region の検査を通って索引エントリを取りこぼす。
    */
-  private async beginBound(bound: CatalogSnapshot, readOnly: boolean): Promise<TxnHandle> {
+  private async beginBound(
+    bound: CatalogSnapshot,
+    readOnly: boolean,
+    lockKeys?: readonly Uint8Array[],
+  ): Promise<TxnHandle> {
     const minReadTs = this.effectiveMinReadTs();
-    const txn = await this.client.begin({ readOnly, ...(minReadTs !== undefined ? { minReadTs } : {}) });
+    const txn = await this.client.begin({
+      readOnly,
+      ...(minReadTs !== undefined ? { minReadTs } : {}),
+      ...(lockKeys?.length ? { lockKeys } : {}),
+    });
     if (txn.catalog.schemaEpoch === bound.schemaEpoch) return txn;
     await txn.rollback();
     throw new StaleSchemaError(bound.schemaEpoch, txn.catalog.schemaEpoch);
@@ -282,6 +313,7 @@ export class SqlEngine {
     stmt: BoundStatement,
     params: readonly SqlValue[],
     bound: CatalogSnapshot,
+    lockKeys?: readonly Uint8Array[],
   ): Promise<SqlQueryResult> {
     if (stmt.kind !== "rollback") {
       this.lastCommitFailed = false;
@@ -431,7 +463,7 @@ export class SqlEngine {
         if (this.activeTxn) {
           return runDml(this.activeTxn);
         }
-        const txn = await this.beginBound(bound, false);
+        const txn = await this.beginBound(bound, false, lockKeys);
         try {
           const res = await runDml(txn);
           const commitRes = await txn.commit();

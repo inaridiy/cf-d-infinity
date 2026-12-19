@@ -21,11 +21,26 @@ export class UnsupportedError extends SqlError {
   }
 }
 
+/** ConflictError に添付する競合ホットキーの最大件数 (Worker ホットキー学習用)。 */
+export const MAX_CONFLICT_KEYS = 4;
+/** 単一競合キーの最大バイト長 (封筒サイズ保護)。 */
+export const MAX_CONFLICT_KEY_BYTES = 256;
+
 /** 直列化競合・デッドロック回避 (no-wait)・ロック衝突。呼び出し側で取引ごと再試行できる。 */
 export class ConflictError extends SqlError {
-  constructor(detail: string) {
+  /** 競合が起きた代表的な KV キー (最大 4 件)。WorkerCache がホットキー学習に使う。 */
+  readonly conflictKeys?: readonly Uint8Array[];
+  constructor(detail: string, conflictKeys?: readonly Uint8Array[]) {
     super(`conflict: ${detail}`, "SQLITE_BUSY");
     this.name = "ConflictError";
+    if (conflictKeys && conflictKeys.length > 0) {
+      const kept: Uint8Array[] = [];
+      for (const k of conflictKeys) {
+        if (kept.length >= MAX_CONFLICT_KEYS) break;
+        if (k.byteLength > 0 && k.byteLength <= MAX_CONFLICT_KEY_BYTES) kept.push(k.slice());
+      }
+      if (kept.length > 0) this.conflictKeys = kept;
+    }
   }
 }
 

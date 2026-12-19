@@ -247,6 +247,17 @@ check_q10() {
   witness "$q2c.qnt" "$q2c" noLostReplyRecovery
   witness "$q2c.qnt" "$q2c" noEarlyDrainAbort
   tests "$q2c.qnt" "$q2c"
+
+  q2d=q2d_fifo_lock_queue
+  green "$q2d.qnt" q2d_green inv
+  red "$q2d.qnt" q2d_red_unordered_acquire noDeadlock
+  red "$q2d.qnt" q2d_red_no_floor_ts noStaleReadOnLockedHandoff
+  red "$q2d.qnt" q2d_red_leak_on_commit noLockLeakOnTerminal
+  red "$q2d.qnt" q2d_red_split_leaks_locks splitClearsLocks
+  red "$q2d.qnt" q2d_red_unbounded_queue boundedQueue
+  witness "$q2d.qnt" q2d_green noFifoHandoff
+  witness "$q2d.qnt" q2d_green noSplitWakeup
+  tests "$q2d.qnt" q2d_green
 }
 
 q1=q1_mvcc_storage_gc

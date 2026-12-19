@@ -1,6 +1,6 @@
 # Model coverage
 
-D∞ v2 checks its distributed protocols with thirteen Quint models in `specs/`, explored exhaustively by TLC. Each model
+D∞ v2 checks its distributed protocols with fourteen Quint models in `specs/`, explored exhaustively by TLC. Each model
 is also checked with deliberate bugs seeded into it ("red" variants), so that a model that cannot fail does not pass
 for a correct one.
 
@@ -20,6 +20,7 @@ from it.
 | `q2_txdo_2pc_serializable` | I2 | 1PC, 2PC through `TxDO`, read intents, synchronous finalize, HLC restart, uncertainty window and read refresh under clock skew | 5,895,033 |
 | `q2b_single_writer_fence` | I2, I3 | Single-writer + read-only-regions HLC read-fence (`prepareSingleWriter` → `R_i.refresh` → `commitSingleWriter`, zero `TxDO` RPCs), observed-clock ordering, offline DDL fence, and `resolveSingleWriter` drain | 4,141 |
 | `q2c_implicit_txdo_reg` | I2, I3 | 3-RTT 2PC: implicit `TxDO` registration in `commitAndFinalize`, piggybacked `forgetTxIds`, persisted monotonic `TxDO` clock lease consensus, and `aborted` tombstone retention | 10,173 |
+| `q2d_fifo_lock_queue` | I2 | Canonical-key-order bounded FIFO volatile lock queue: deadlock freedom, `lockFloorTs` handoff freshness, hold/wait TTL expiry, and zero-leak release on commit/abort/Split | 1,042,282 |
 | `q3_split_lr_cutover` | I3 | `P → L, R` split: paged `.sst` export, hydration from R2, `seq` catch-up, drain, two-phase `SPLIT_COMMIT` / `SPLIT_ABORT` | 43,401 |
 | `q4_f1_online_ddl` | I4 | Immutable table IDs, F1 four-state online index DDL, backfill cancellation, cleanup of dropped indexes and tables, online `UNIQUE` and partial `UNIQUE` index build (non-unique partial indexes reduce to `ddl` with `p=false` read as row absent) | 182,908 / 14,252 (`q4_drop_table_sweep`) / 97,383 (`q4_unique_index`) / 564,871 (`q4_unique_partial_index`) |
 | `q5_unique_secondary_kv` | I5 | Secondary, cross-Region `UNIQUE`, and partial `UNIQUE` indexes in the `d`/`g`/`u` key space | 152,433 / 654,096 (`q5_partial_unique_kv`) |
@@ -30,22 +31,22 @@ from it.
 | `q10_fts_bm25` | I2–I5 | FTS5 `f/` inverted index (postings, doclen, striped corpus stats) over 2PC, serializable `MATCH`/`bm25()` snapshot, `DROP TABLE` sweep across splits, and staged DDL cleanup | 84,447 / 300 (`q10_fts_drop_sweep`) |
 | `q11_multipart_wal_toast` | I1–I3, I5–I7 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging, `O(1)` tombstone GC, and co-located `0xffff_ffff` TOAST overflow with `K_main ⊔ K_overflow` physical separation | 1,300 (`q11_multipart_wal`) / 565 (`q11_toast_overflow`) |
 
-## The 174 checks
+## The 183 checks
 
-`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 174 checks, and all must pass:
+`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 183 checks, and all must pass:
 
 | Kind | Count | Passes when |
 |---|---|---|
-| green | 21 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
-| red | 96 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 92 variants: four are checked against two invariants each |
-| witness | 37 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
-| test | 20 | `quint test` passes the deterministic scenarios written in a model |
+| green | 22 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
+| red | 101 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 97 variants: four are checked against two invariants each |
+| witness | 39 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
+| test | 21 | `quint test` passes the deterministic scenarios written in a model |
 
-So 154 of the checks are TLC runs and 20 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
+So 162 of the checks are TLC runs and 21 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
 `scripts/check.sh` (2026-12-16). `specs/README.md` records 6 min 49 s on 16 cores for an earlier run, measured while
 other work ran.
 
-## Red variants with a fault switch (60)
+## Red variants with a fault switch (65)
 
 The switch is a field of a `…Faults` interface:
 
@@ -122,6 +123,11 @@ the switch on and off.
 | `q2c_red_gc_abort_tombstone_early` | `atomicOutcome` | `gcAbortTombstoneEarly` (Tx) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `gcAbortTombstoneEarly=…` |
 | `q2c_red_trust_caller_clock` | `atomicOutcome` | `trustCallerClock` (Tx) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `trustCallerClock=…` |
 | `q2c_red_non_monotonic_tx_clock` | `atomicOutcome` | `nonMonotonicTxClock` (Tx) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `nonMonotonicTxClock=…` |
+| `q2d_red_unordered_acquire` | `noDeadlock` | `lockUnorderedAcquire` (Txn) | `q2d-fifo-lock-replays` › `Q2d の故障スイッチ` › `lockUnorderedAcquire=…` |
+| `q2d_red_no_floor_ts` | `noStaleReadOnLockedHandoff` | `lockIgnoresFloorTs` (Region) | `q2d-fifo-lock-replays` › `Q2d の故障スイッチ` › `lockIgnoresFloorTs=…` |
+| `q2d_red_leak_on_commit` | `noLockLeakOnTerminal` | `lockLeakOnCommit` (Region) | `q2d-fifo-lock-replays` › `Q2d の故障スイッチ` › `lockLeakOnCommit=…` |
+| `q2d_red_split_leaks_locks` | `splitClearsLocks` | `splitLeaksLocks` (Region) | `q2d-fifo-lock-replays` › `Q2d の故障スイッチ` › `splitLeaksLocks=…` |
+| `q2d_red_unbounded_queue` | `boundedQueue` | `lockUnboundedQueue` (Region) | `q2d-fifo-lock-replays` › `Q2d の故障スイッチ` › `lockUnboundedQueue=…` |
 
 ## Red variants without a fault switch (32)
 

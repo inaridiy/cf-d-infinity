@@ -10,6 +10,7 @@
 // 永久に決着しない。別の要求がそれを待つと isolate 全体の DB アクセスが止まる。各要求は自分の I/O コンテキストで
 // 問い合わせ、世代番号 (seq) と単調増加する版・範囲の比較で追い越しによる巻き戻りを防ぐ。
 
+import { bytesToHex } from "../codec/key";
 import type { CatalogSnapshot, RegionDescriptor } from "../contracts/phase1";
 import { SqlError } from "../errors";
 import { compareHlc, type HlcBytes } from "../hlc";
@@ -20,6 +21,10 @@ import { DEFAULT_TX_STRIPES, txStripeIndex } from "./txdo";
 
 /** ストライプあたりピギーバック forget 待ちリングバッファ上限。溢れた端数は TxDO アラームの gcDecidedTxns が回収する。 */
 const MAX_PENDING_FORGETS_PER_STRIPE = 64;
+/** Worker ローカルで記憶するホットキーの上限件数 (Q2d)。 */
+export const MAX_HOT_KEYS = 64;
+/** 学習済みホットキーの有効期限 (ms, Q2d)。高競合バーストを跨いで維持しつつ沈静化後は自動失効する。 */
+export const HOT_KEY_TTL_MS = 5_000;
 
 /** 自動採番のために 1 回で予約する rowid の数。 */
 export const ROWID_BLOCK_SIZE = 1024;
@@ -180,12 +185,16 @@ export class WorkerCache {
   readonly routes: Copy<RegionDescriptor[]>;
   readonly rowids: RowidBlocks;
   private seen?: HlcBytes;
+  private readonly runtime: Runtime;
   private readonly txStripes: number;
   private readonly pendingForgets = new Map<number, string[]>();
+  /** 競合を起こしたホットキーの有界 LRU/TTL マップ (Q2d: 最大 64 件・TTL 5 秒)。 */
+  private readonly hotKeys = new Map<string, number>();
 
   constructor(meta: MetaRpc, runtime: Runtime, options: WorkerCacheOptions = {}) {
     const ttlMs = options.catalogLeaseMs ?? DEFAULT_CATALOG_LEASE_MS;
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1) throw RangeError("catalogLeaseMs");
+    this.runtime = runtime;
     this.txStripes = options.txStripes ?? DEFAULT_TX_STRIPES;
     if (!Number.isSafeInteger(this.txStripes) || this.txStripes < 1) throw RangeError("txStripes");
     this.catalog = new CatalogLease(meta, runtime, options.workerId ?? runtime.uuid(), ttlMs);
@@ -224,5 +233,38 @@ export class WorkerCache {
     const q = this.pendingForgets.get(stripe);
     if (!q || !q.length) return [];
     return q.splice(0, max);
+  }
+  /** 競合したキーをホットキーとして TTL 付きで学習する (上限超過時は最古エントリを破棄)。 */
+  markHotKeys(keys: readonly Uint8Array[] | undefined): void {
+    if (!keys || keys.length === 0) return;
+    const expiresAtMs = this.runtime.now() + HOT_KEY_TTL_MS;
+    for (const key of keys) {
+      const hex = bytesToHex(key);
+      if (this.hotKeys.has(hex)) this.hotKeys.delete(hex);
+      else if (this.hotKeys.size >= MAX_HOT_KEYS) {
+        const oldest = this.hotKeys.keys().next().value;
+        if (oldest !== undefined) this.hotKeys.delete(oldest);
+      }
+      this.hotKeys.set(hex, expiresAtMs);
+    }
+  }
+  /** 指定キーが有効期限内のホットキーとして学習済みか。 */
+  isHotKey(key: Uint8Array): boolean {
+    const hex = bytesToHex(key);
+    const exp = this.hotKeys.get(hex);
+    if (exp === undefined) return false;
+    if (this.runtime.now() >= exp) {
+      this.hotKeys.delete(hex);
+      return false;
+    }
+    return true;
+  }
+  /** 観測用: 現在有効な学習済みホットキー件数。 */
+  hotKeyCount(): number {
+    const now = this.runtime.now();
+    for (const [k, exp] of this.hotKeys) {
+      if (now >= exp) this.hotKeys.delete(k);
+    }
+    return this.hotKeys.size;
   }
 }
