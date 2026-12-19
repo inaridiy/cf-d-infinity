@@ -208,6 +208,11 @@ describe("PR #31 Fable 5.2 指摘の回帰テスト", () => {
           forget: async (...a: Parameters<TxRpc["forget"]>) => (hooks.tx?.forget?.(), c.txRpc.forget(...a)),
           driveFinalize: async (...a: Parameters<TxRpc["driveFinalize"]>) =>
             (hooks.tx?.driveFinalize?.(), c.txRpc.driveFinalize(...a)),
+          commitAndFinalize: async (...a: Parameters<TxRpc["commitAndFinalize"]>) => {
+            const out = await c.txRpc.commitAndFinalize(...a);
+            hooks.tx?.commitAndFinalize?.();
+            return out;
+          },
         };
         const rpc = (async (id: string, m: RegionMethod, ...a: unknown[]) => {
           hooks.rpc?.(m);
@@ -216,14 +221,14 @@ describe("PR #31 Fable 5.2 指摘の回帰テスト", () => {
         return new SqlEngine(new DistributedTxnClient({ runtime: c.rt, rpc, meta: c.metaRpc, tx }));
       };
 
-      // 1. 2PC: decideCommit 後の driveFinalize 輸送障害 -> COMMIT_OUTCOME_UNKNOWN
-      let failFinalize = true;
+      // 1. 3-RTT 2PC: commitAndFinalize 輸送障害 -> COMMIT_OUTCOME_UNKNOWN
+      let failFastCommit = true;
       const e1 = makeClient({
         tx: {
-          driveFinalize: () => {
-            if (failFinalize) {
-              failFinalize = false;
-              throw new Error("internal error; reference = finalize-lost");
+          commitAndFinalize: () => {
+            if (failFastCommit) {
+              failFastCommit = false;
+              throw new Error("internal error; reference = commit-and-finalize-lost");
             }
           },
         },
@@ -235,7 +240,7 @@ describe("PR #31 Fable 5.2 指摘の回帰テスト", () => {
       expect(fromWireError(toWireError(err1))).toMatchObject({ name: "CommitOutcomeUnknownError", code: "COMMIT_OUTCOME_UNKNOWN" });
       await c.run(c.restartTx());
 
-      // 2. 2PC: decideCommit + driveFinalize 後の forget 輸送障害 -> 既に確定・適用済みなので成功を返す
+      // 2. DDL 2PC (明示 settle): decideCommit + driveFinalize 後の forget 輸送障害 -> 既に確定・適用済みなので成功を返す
       let failForget = true;
       const e2 = makeClient({
         tx: {
@@ -247,9 +252,9 @@ describe("PR #31 Fable 5.2 指摘の回帰テスト", () => {
           },
         },
       });
-      await expect(c.run(e2.run("UPDATE a SET n = n + 1"))).resolves.toMatchObject({ changes: 16 });
+      await expect(c.run(e2.run("CREATE TABLE b_forget (id INTEGER PRIMARY KEY)"))).resolves.toBeDefined();
 
-      // 3. 2PC: decideCommit 輸送障害 + abandon も失敗 -> COMMIT_OUTCOME_UNKNOWN
+      // 3. DDL 2PC (明示 settle): decideCommit 輸送障害 + abandon も失敗 -> COMMIT_OUTCOME_UNKNOWN
       const e3 = makeClient({
         tx: {
           decideCommit: () => {
@@ -260,7 +265,7 @@ describe("PR #31 Fable 5.2 指摘の回帰テスト", () => {
           },
         },
       });
-      const err3 = await c.run(e3.run("UPDATE a SET n = n + 1")).then(() => null, (e: unknown) => e);
+      const err3 = await c.run(e3.run("CREATE TABLE b_decide (id INTEGER PRIMARY KEY)")).then(() => null, (e: unknown) => e);
       expect(err3).toMatchObject({ name: "CommitOutcomeUnknownError", code: "COMMIT_OUTCOME_UNKNOWN" });
       await c.rt.drain();
 

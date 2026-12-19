@@ -139,12 +139,17 @@ export class SplitCoordinator {
     const { rpc, runtime } = this.services;
     const deadline = runtime.now() + this.drainGraceMs;
     for (;;) {
-      const ids = await rpc(parentId, "drainBlockers");
-      if (!ids.length) return;
+      const blockers = await rpc(parentId, "drainBlockerExpiries");
+      if (!blockers.length) return;
       let open = false;
-      for (const txId of ids) {
+      for (const { txId, expiresAtMs } of blockers) {
         const abort = runtime.now() >= deadline;
-        if (!(await pushToResolve(this.services, txId, { regionId: parentId, abort }))) open = true;
+        const resolved = await pushToResolve(this.services, txId, {
+          regionId: parentId,
+          ...(expiresAtMs > 0 ? { expiresAtMs } : {}),
+          abort,
+        });
+        if (!resolved) open = true;
       }
       if (open) await sleep(runtime, Math.max(1, Math.ceil(this.drainGraceMs / 10)));
     }

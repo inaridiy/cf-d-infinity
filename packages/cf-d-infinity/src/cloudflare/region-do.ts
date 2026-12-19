@@ -17,6 +17,7 @@ import { RegionKernel, type ChildOrigin } from "../region/region-kernel";
 import { systemRuntime, type Runtime } from "../runtime";
 import type { SqliteKvBackend } from "../storage/backend";
 import type { AlarmScheduler } from "../txn/tx-alarm";
+import type { TxRpc } from "../txn/txdo";
 import { cloudflareR2 } from "./r2-bucket-adapter";
 import { cloudflareSqlite } from "./sqlite-storage-adapter";
 import {
@@ -66,6 +67,8 @@ export interface RegionHostDeps {
   readonly r2: R2BucketBackend;
   /** 最初の Region が自分の経路を引くための MetaDO。 */
   readonly meta: () => MetaRpc;
+  /** 暗黙登録 2PC (Q2c) の期限切れ孤児予約を回収するための TxDO。 */
+  readonly tx?: () => TxRpc;
   readonly coprocessorRunner?: CoprocessorRunner;
   readonly maintenance?: RegionMaintenanceOptions;
   /** MVCC の世代を閉じるまでの WAL の件数 (旧版は閉じた世代ごとに回収する)。既定は MvccStore の既定。 */
@@ -106,6 +109,7 @@ export class RegionHost {
     const kernel = this.kernel;
     this.maintenance = new RegionMaintenance(boot.descriptor.regionId, () => kernel, r2, db, runtime, {
       meta: this.deps.meta,
+      ...(this.deps.tx ? { tx: this.deps.tx } : {}),
       ...this.deps.maintenance,
     });
   }
@@ -206,6 +210,7 @@ export class DinfRegion extends DurableObject<DinfEnv> {
       runtime,
       r2: cloudflareR2(env.DINF_R2, { runtime }),
       meta: () => services.meta,
+      tx: () => services.tx,
     });
     void ctx.blockConcurrencyWhile(() => this.host.start());
   }

@@ -36,7 +36,18 @@ export type Faults = RegionFaults & TxFaults & MetaFaults & TxnFaults & DdlFault
 /** 番号ごとに独立した TxDO を、txId で振り分けて 1 つに見せる。 */
 export type TxRouter = Pick<
   TxDO,
-  "register" | "decideCommit" | "decideAbort" | "inquireOrAbortExpired" | "recordParticipantAck" | "forget" | "gcDecidedTxns" | "driveFinalize" | "close"
+  | "register"
+  | "decideCommit"
+  | "decideAbort"
+  | "inquireOrAbortExpired"
+  | "commitAndFinalize"
+  | "recordParticipantAck"
+  | "forget"
+  | "gcDecidedTxns"
+  | "hasAnyTxRecords"
+  | "countTxRecords"
+  | "driveFinalize"
+  | "close"
 >;
 interface Options<P extends CoprocessorPlanBase> {
   seed?: number;
@@ -316,7 +327,11 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   newWorker() {
     // 名前は番号で付ける。UUID を引くと、Worker を足しただけで取引の ID の列が変わる。
     const { catalogLeaseMs } = this.opts;
-    const cache = new WorkerCache(this.metaRpc, this.rt, { workerId: "w" + this.workers.length, catalogLeaseMs });
+    const cache = new WorkerCache(this.metaRpc, this.rt, {
+      workerId: "w" + this.workers.length,
+      catalogLeaseMs,
+      txStripes: this.opts.txStripes ?? 16,
+    });
     this.workers.push(cache);
     return this.newClient(cache);
   }
@@ -402,11 +417,14 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   readonly tx: TxRouter = {
     register: (id, ...args) => this.txFor(id).register(id, ...args),
     decideCommit: (id, ts) => this.txFor(id).decideCommit(id, ts),
-    decideAbort: (id) => this.txFor(id).decideAbort(id),
-    inquireOrAbortExpired: (id, now) => this.txFor(id).inquireOrAbortExpired(id, now),
+    decideAbort: (id, expiresAtMs) => this.txFor(id).decideAbort(id, expiresAtMs),
+    inquireOrAbortExpired: (id, now, opts) => this.txFor(id).inquireOrAbortExpired(id, now, opts),
+    commitAndFinalize: (req, rpc, meta) => this.txFor(req.txId).commitAndFinalize(req, rpc, meta),
     recordParticipantAck: (id, region) => this.txFor(id).recordParticipantAck(id, region),
     forget: (id) => this.txFor(id).forget(id),
     gcDecidedTxns: (...args) => [...this.txStripes.values()].reduce((n, { tx }) => n + tx.gcDecidedTxns(...args), 0),
+    hasAnyTxRecords: () => [...this.txStripes.values()].some(({ tx }) => tx.hasAnyTxRecords()),
+    countTxRecords: () => [...this.txStripes.values()].reduce((n, { tx }) => n + tx.countTxRecords(), 0),
     driveFinalize: (id, ...args) => this.txFor(id).driveFinalize(id, ...args),
     close: () => {
       for (const { tx } of this.txStripes.values()) tx.close();
@@ -498,10 +516,13 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
 
   readonly txRpc: TxRpc = {
     register: (...args) => this.dispatch("tx", "register", () => this.tx.register(...args), args[0]),
-    decideAbort: (id) => this.dispatch("tx", "decideAbort", () => this.tx.decideAbort(id), id),
+    decideAbort: (id, expiresAtMs) => this.dispatch("tx", "decideAbort", () => this.tx.decideAbort(id, expiresAtMs), id),
     decideCommit: (id, ts) => this.dispatch("tx", "decideCommit", () => this.tx.decideCommit(id, ts), id),
-    inquireOrAbortExpired: (id, now) => this.dispatch("tx", "inquireOrAbortExpired", () => this.tx.inquireOrAbortExpired(id, now), id),
+    inquireOrAbortExpired: (id, now, opts) =>
+      this.dispatch("tx", "inquireOrAbortExpired", () => this.tx.inquireOrAbortExpired(id, now, opts), id),
     driveFinalize: (id, reply) => this.dispatch("tx", "driveFinalize", () => this.tx.driveFinalize(id, this.rpc, this.metaRpc, reply), id),
+    commitAndFinalize: (req) =>
+      this.dispatch("tx", "commitAndFinalize", () => this.tx.commitAndFinalize(req, this.rpc, this.metaRpc), req.txId),
     forget: (id) => this.dispatch("tx", "forget", () => this.tx.forget(id), id),
   };
 

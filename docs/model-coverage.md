@@ -1,6 +1,6 @@
 # Model coverage
 
-D∞ v2 checks its distributed protocols with eleven Quint models in `specs/`, explored exhaustively by TLC. Each model
+D∞ v2 checks its distributed protocols with thirteen Quint models in `specs/`, explored exhaustively by TLC. Each model
 is also checked with deliberate bugs seeded into it ("red" variants), so that a model that cannot fail does not pass
 for a correct one.
 
@@ -18,6 +18,8 @@ from it.
 |---|---|---|---|
 | `q1_mvcc_storage_gc` | I1 | MVCC visibility in `latest` + `undo` + WAL, `seq`-ordered WAL flush under out-of-order commit timestamps, garbage collection of versions, tombstones and transaction outcomes | 9,892 |
 | `q2_txdo_2pc_serializable` | I2 | 1PC, 2PC through `TxDO`, read intents, synchronous finalize, HLC restart, uncertainty window and read refresh under clock skew | 5,895,033 |
+| `q2b_single_writer_fence` | I2, I3 | Single-writer + read-only-regions HLC read-fence (`prepareSingleWriter` → `R_i.refresh` → `commitSingleWriter`, zero `TxDO` RPCs), observed-clock ordering, offline DDL fence, and `resolveSingleWriter` drain | 4,141 |
+| `q2c_implicit_txdo_reg` | I2, I3 | 3-RTT 2PC: implicit `TxDO` registration in `commitAndFinalize`, piggybacked `forgetTxIds`, persisted monotonic `TxDO` clock lease consensus, and `aborted` tombstone retention | 10,173 |
 | `q3_split_lr_cutover` | I3 | `P → L, R` split: paged `.sst` export, hydration from R2, `seq` catch-up, drain, two-phase `SPLIT_COMMIT` / `SPLIT_ABORT` | 43,401 |
 | `q4_f1_online_ddl` | I4 | Immutable table IDs, F1 four-state online index DDL, backfill cancellation, cleanup of dropped indexes and tables, online `UNIQUE` and partial `UNIQUE` index build (non-unique partial indexes reduce to `ddl` with `p=false` read as row absent) | 182,908 / 14,252 (`q4_drop_table_sweep`) / 97,383 (`q4_unique_index`) / 564,871 (`q4_unique_partial_index`) |
 | `q5_unique_secondary_kv` | I5 | Secondary, cross-Region `UNIQUE`, and partial `UNIQUE` indexes in the `d`/`g`/`u` key space | 152,433 / 654,096 (`q5_partial_unique_kv`) |
@@ -28,22 +30,22 @@ from it.
 | `q10_fts_bm25` | I2–I5 | FTS5 `f/` inverted index (postings, doclen, striped corpus stats) over 2PC, serializable `MATCH`/`bm25()` snapshot, `DROP TABLE` sweep across splits, and staged DDL cleanup | 84,447 / 300 (`q10_fts_drop_sweep`) |
 | `q11_multipart_wal_toast` | I1–I3, I5–I7 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging, `O(1)` tombstone GC, and co-located `0xffff_ffff` TOAST overflow with `K_main ⊔ K_overflow` physical separation | 1,300 (`q11_multipart_wal`) / 565 (`q11_toast_overflow`) |
 
-## The 154 checks
+## The 174 checks
 
-`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 154 checks, and all must pass:
+`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 174 checks, and all must pass:
 
 | Kind | Count | Passes when |
 |---|---|---|
-| green | 19 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
-| red | 85 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 81 variants: four are checked against two invariants each |
-| witness | 32 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
-| test | 18 | `quint test` passes the deterministic scenarios written in a model |
+| green | 21 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
+| red | 96 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 92 variants: four are checked against two invariants each |
+| witness | 37 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
+| test | 20 | `quint test` passes the deterministic scenarios written in a model |
 
-So 136 of the checks are TLC runs and 18 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
+So 154 of the checks are TLC runs and 20 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
 `scripts/check.sh` (2026-12-16). `specs/README.md` records 6 min 49 s on 16 cores for an earlier run, measured while
 other work ran.
 
-## Red variants with a fault switch (50)
+## Red variants with a fault switch (60)
 
 The switch is a field of a `…Faults` interface:
 
@@ -110,8 +112,18 @@ the switch on and off.
 | `q11_red_gc_prepared_staged_chunk` | `atomicMultiPartApply` | `gcPreparedStagedChunk` (Region) | `q11-multipart-wal-staging` › `Q11 の故障スイッチ` › `gcPreparedStagedChunk=…` |
 | `q11_red_gc_unflushed_tombstone` | `tombstoneFlushedBeforeGc` | `gcUnflushedTombstone` (Storage) | `q11-multipart-wal-staging` › `Q11 の故障スイッチ` › `gcUnflushedTombstone=…` |
 | `q11_red_toast_drop_skips_overflow` | `noOrphanOverflow` | `dropSkipsOverflow` (Storage) | `q11-toast-overflow` › `Q11 TOAST の故障スイッチ` › `dropSkipsOverflow=…` |
+| `q2b_red_sw_commit_at_prep_ts` | `serializable` | `swCommitAtPrepTs` (Region) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `swCommitAtPrepTs=…` |
+| `q2b_red_sw_validate_ignores_intent` | `serializable` | `refreshIgnoresIntent` (Region) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `refreshIgnoresIntent=…` |
+| `q2b_red_sw_validate_skips_clock` | `serializable` | `refreshNoClock` (Region) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `refreshNoClock=…` |
+| `q2b_red_sw_ignores_observed_clock` | `strictExternalOrder` | `swIgnoresObservedClock` (Txn) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `swIgnoresObservedClock=…` |
+| `q2b_red_sw_refresh_ignores_ddl_fence` | `ddlFenceSafe` | `refreshIgnoresDdlFence` (Region) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `refreshIgnoresDdlFence=…` |
+| `q2c_red_forget_inside_commit_and_finalize` | `idempotentCommitReply` | `forgetInsideCommitAndFinalize` (Tx) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `forgetInsideCommitAndFinalize=…` |
+| `q2c_red_commit_ignores_expiry` | `atomicOutcome` | `commitIgnoresExpiry` (Tx) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `commitIgnoresExpiry=…` |
+| `q2c_red_gc_abort_tombstone_early` | `atomicOutcome` | `gcAbortTombstoneEarly` (Tx) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `gcAbortTombstoneEarly=…` |
+| `q2c_red_trust_caller_clock` | `atomicOutcome` | `trustCallerClock` (Tx) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `trustCallerClock=…` |
+| `q2c_red_non_monotonic_tx_clock` | `atomicOutcome` | `nonMonotonicTxClock` (Tx) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `nonMonotonicTxClock=…` |
 
-## Red variants without a fault switch (31)
+## Red variants without a fault switch (32)
 
 For these, the code has no switch that puts the bug back. A test drives the model's ordering on the fixed code and
 checks the invariant. It shows that the implementation handles the ordering, but not that the check would catch the
@@ -150,6 +162,7 @@ bug. Adding the missing switches is open work.
 | `q11_red_toast_leak_on_delete` | `noOrphanOverflow` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `UPDATE / DELETE / OR REPLACE / DROP TABLE で孤立オーバーフローチャンクを残さない` |
 | `q11_red_toast_stale_slot_move` | `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `slot16 移動を伴う PK UPDATE でチャンクを新 slot16 へ移設し旧チャンクを消す` |
 | `q11_red_toast_no_mid_slot_fallback` | `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `敵対的 mid-slot16 分割下でも Tier-1 Coprocessor / Tier-2 MPP が SQLite と完全一致する` |
+| `q2b_red_sw_commit_after_abort` | `atomicOutcome` | `q2b-q2c-3rtt-2pc-replays` › `DINF-R2B-1 オラクル` › `Single-Writer: resolveSingleWriter(abort) 後の遅着 commitSingleWriter は必ず拒否される` |
 
 ## Negative controls in the randomized checks
 
@@ -172,7 +185,7 @@ checked by the replays above and not by `elle-kv`.
 ## Running them
 
 ```sh
-cd specs && ./check.sh                                    # all 154 model checks (Quint 0.33.1, JDK 21)
+cd specs && ./check.sh                                    # all 174 model checks (Quint 0.33.1, JDK 21)
 cd packages/cf-d-infinity
 npx vitest run test/q1-q2-replays.test.ts                 # one replay file
 npx vitest run test/q3-q7-split-replays.test.ts -t "Q3"   # one model's switches

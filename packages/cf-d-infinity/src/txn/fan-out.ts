@@ -49,17 +49,35 @@ export async function drainPool<J>(jobs: J[], limit: number, work: (job: J) => P
 
 // ---- 阻まれた取引の解決 ----
 
+/** Single-Writer HLC Read-Fence 取引 (Q2b) の ID 接頭辞。合意点は TxDO でなく書込先 Region 自身。 */
+export const SW_TX_PREFIX = "sw:";
+export function isSingleWriterTxId(txId: string): boolean {
+  return txId.startsWith(SW_TX_PREFIX);
+}
+
 /**
- * Push-to-Resolve。TxDO に決定を尋ね、決定済みなら全参加者とカタログまで適用を進めて true を返す。まだ決まっていなければ
- * false を返すので、待つか諦めるかは呼ぶ側が決める。期限の過ぎた取引は TxDO が中止し、abort なら期限を待たずに中止させる。
- * 記録のない取引は中止と決まっている。その予約が残る Region (regionId) か、MetaDO の DDL の予約だけを外す。
+ * Push-to-Resolve。
+ * - `sw:` (Single-Writer Read-Fence, Q2b) は書込先 Region の `resolveSingleWriter` で直接決着させる (TxDO RPC 0 回)。
+ * - 通常 2PC は TxDO に決定を尋ね (暗黙登録 2PC では `expiresAtMs` を渡して期限合意・aborted 墓標永続化を行う)、
+ *   決定済みなら全参加者とカタログまで適用を進めて true を返す。まだ決まっていなければ false を返す。
  */
 export async function pushToResolve(
   { tx, rpc, meta, runtime }: { tx: TxRpc; rpc: RegionRpc; meta: MetaRpc; runtime: Runtime },
   txId: string,
-  { regionId, abort = false }: { regionId?: string; abort?: boolean } = {},
+  { regionId, expiresAtMs, abort = false }: { regionId?: string; expiresAtMs?: number; abort?: boolean } = {},
 ): Promise<boolean> {
-  const out = abort ? await tx.decideAbort(txId) : await tx.inquireOrAbortExpired(txId, runtime.now());
+  if (isSingleWriterTxId(txId)) {
+    if (regionId === undefined) return true;
+    const res = await rpc(regionId, "resolveSingleWriter", { txId, abort });
+    return !("state" in res && res.state === "open");
+  }
+  const out = abort
+    ? await tx.decideAbort(txId, expiresAtMs)
+    : await tx.inquireOrAbortExpired(
+        txId,
+        runtime.now(),
+        expiresAtMs !== undefined ? { expiresAtMs } : undefined,
+      );
   if (out.state === "open") return false;
   if (out.participants.length) await tx.driveFinalize(txId);
   else if (regionId !== undefined) await rpc(regionId, "finalize2pc", { txId, decision: "abort" });

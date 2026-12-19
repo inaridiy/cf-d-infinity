@@ -579,13 +579,13 @@ describe("書込を止めない CREATE INDEX と DROP INDEX", () => {
         // 決定を記録した直後に消える書き手。行の Region にだけ確定が届いている。
         const tx: typeof c.txRpc = {
           ...c.txRpc,
-          driveFinalize: async (id) => {
-            txId = id;
-            const out = c.tx.inquireOrAbortExpired(id, c.rt.now());
-            if (out.state !== "committed") throw new Error("undecided");
+          commitAndFinalize: async (req) => {
+            txId = req.txId;
+            c.tx.register(req.txId, req.readTs, req.participants, req.expiresAtMs);
+            c.tx.decideCommit(req.txId, req.commitTs);
             const index = c.meta.routes().at(-1)!.regionId;
-            for (const r of out.participants)
-              if (r !== index) c.region(r).finalize2pc({ txId: id, decision: "commit", commitTs: out.commitTs });
+            for (const r of req.participants)
+              if (r !== index) c.region(r).finalize2pc({ txId: req.txId, decision: "commit", commitTs: req.commitTs });
             return new Promise(() => {});
           },
         };

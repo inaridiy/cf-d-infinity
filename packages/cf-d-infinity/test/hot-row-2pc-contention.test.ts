@@ -214,14 +214,20 @@ describe("[DINF-R2] d/・g/・u/ 分離構成の syncUserAndBillingAccount 競�
       expect(counters.writeOpsByTarget["g/"] ?? 0).toBe(0);
       expect(counters.writeOpsByTarget["u/"] ?? 0).toBe(0);
       expect(counters.regionByTarget["g/:prepare2pc"] ?? 0).toBe(0);
-      // 読取 RPC は最小 3 回 (SELECT user の u/+d/ と billing DO NOTHING の u/)、総 DO RPC は 11 回。
+      // 読取 RPC は最小 3 回 (SELECT user の u/+d/ と billing DO NOTHING の u/)。
+      // DINF-R2B-1 (Single-Writer HLC Read-Fence) により、TxDO RPC 0 回・u/ 書込 0 回、
+      // 合計 DO RPC は 6 回 (読取 3 + d/:prepareSingleWriter + u/:refresh + d/:commitSingleWriter) となる。
       const readRpcs =
         (counters.regionByMethod.get ?? 0) +
         (counters.regionByMethod.batchGet ?? 0) +
         (counters.regionByMethod.scan ?? 0) +
         (counters.regionByMethod.execCoprocessor ?? 0);
       expect(readRpcs).toBe(3);
-      expect(Object.values(counters.delivered).reduce((a, b) => a + b, 0)).toBe(11);
+      expect(counters.delivered.tx ?? 0).toBe(0);
+      expect(counters.regionByMethod.prepareSingleWriter).toBe(1);
+      expect(counters.regionByMethod.refresh).toBe(1);
+      expect(counters.regionByMethod.commitSingleWriter).toBe(1);
+      expect(Object.values(counters.delivered).reduce((a, b) => a + b, 0)).toBe(6);
     } finally {
       c.close();
     }
