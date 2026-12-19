@@ -1093,6 +1093,14 @@ function adaptiveDataChunkSize(avgHydratedBytes: number, maxBytes: number): numb
   return Math.max(1, Math.min(64, Math.floor(budget / avgHydratedBytes)));
 }
 
+/**
+ * IndexLookupJoin の外側行数がこの閾値を超えても入力が続くとき、`plan.rightFallback` を有界メモリ内で
+ * ハッシュ表化するプローブを試み、収まれば残余の外側行をメモリ内 HashJoin へ切り替えて内側の反復 RPC を止める。
+ * 右表が予算を超える場合はプローブを即座に破棄し、そのままストリーミング ILJ を継続する (Audit 1 P2-2)。
+ */
+const ILJ_HASH_FALLBACK_OUTER_ROWS = 256;
+const ILJ_HASH_FALLBACK_MAX_BUILD_BYTES = 8 * 1024 * 1024;
+
 /** IndexLookupJoin: 外側 (左) を小バッチで読み、右側 PK/索引へ束ねて引き当て、右表全件をメモリに載せない。 */
 class IndexLookupJoinOperator implements BatchOperator {
   private readonly leftOp: BatchOperator;
@@ -1302,10 +1310,69 @@ class IndexLookupJoinOperator implements BatchOperator {
     let leftPos = 0;
     let leftDone = false;
     let targetOuterRows = 16;
+    let outerProcessed = 0;
+    let fallbackHash: Map<string, { readonly row: SqlValue[]; readonly rawKeys: SqlValue[] }[]> | null = null;
+    let fallbackAborted = false;
+
+    const tryBuildRightFallback = async (): Promise<
+      Map<string, { readonly row: SqlValue[]; readonly rawKeys: SqlValue[] }[]> | null
+    > => {
+      const buildBudget = Math.max(
+        64 * 1024,
+        Math.min(Math.floor(this.maxBytes / 2), ILJ_HASH_FALLBACK_MAX_BUILD_BYTES),
+      );
+      const rightOp = buildOperator(this.plan.rightFallback, this.rt);
+      const table = new Map<string, { readonly row: SqlValue[]; readonly rawKeys: SqlValue[] }[]>();
+      let buildBytes = 0;
+      await rightOp.open();
+      try {
+        for (;;) {
+          const batch = await rightOp.next();
+          if (!batch) break;
+          for (const rRow of toRows(batch)) {
+            const rawRKeys: SqlValue[] = new Array(kLen);
+            const normRKeys: SqlValue[] = new Array(kLen);
+            let hasNull = false;
+            for (let k = 0; k < kLen; k++) {
+              const v = evalExprSync(rightKeys[k]!, rRow, this.ctx);
+              rawRKeys[k] = v;
+              if (v === null || (v.tag === "real" && Number.isNaN(v.value))) {
+                hasNull = true;
+                break;
+              }
+              const aff = keyAffinities[k]!;
+              const norm = coerceHashJoinSide(v, aff.right, aff.left);
+              if (norm === null || (norm.tag === "real" && Number.isNaN(norm.value))) {
+                hasNull = true;
+                break;
+              }
+              normRKeys[k] = norm;
+            }
+            if (hasNull) continue;
+            buildBytes += estimateRowBytes(rRow) + 64;
+            if (buildBytes > buildBudget) return null;
+            const hKey = tupleHashKey(normRKeys, keyCollations);
+            let bucket = table.get(hKey);
+            if (!bucket) {
+              bucket = [];
+              table.set(hKey, bucket);
+            }
+            bucket.push({ row: rRow, rawKeys: rawRKeys });
+          }
+        }
+        return table;
+      } catch (e) {
+        if (e instanceof ResourceLimitError) return null;
+        throw e;
+      } finally {
+        await rightOp.close();
+      }
+    };
 
     const pullOuterBatch = async (): Promise<SqlValue[][]> => {
       const batch: SqlValue[][] = [];
       let bytes = 0;
+      const maxOuterBatch = fallbackHash || fallbackAborted ? 256 : 64;
       while (batch.length < targetOuterRows) {
         while (leftPos >= leftBuf.length) {
           // 外側順保持モード (presorted TopN 配下) では下流の小チャンク以上を先読みしない。
@@ -1326,7 +1393,7 @@ class IndexLookupJoinOperator implements BatchOperator {
         batch.push(row);
         bytes += rb;
       }
-      targetOuterRows = Math.min(64, targetOuterRows * 2);
+      targetOuterRows = Math.min(maxOuterBatch, targetOuterRows * 2);
       return batch;
     };
 
@@ -1340,6 +1407,69 @@ class IndexLookupJoinOperator implements BatchOperator {
     for (;;) {
       const outerRows = await pullOuterBatch();
       if (outerRows.length === 0) break;
+
+      if (!fallbackHash && !fallbackAborted && outerProcessed >= ILJ_HASH_FALLBACK_OUTER_ROWS) {
+        const built = await tryBuildRightFallback();
+        if (built) fallbackHash = built;
+        else fallbackAborted = true;
+      }
+      outerProcessed += outerRows.length;
+
+      if (fallbackHash) {
+        for (let i = 0; i < outerRows.length; i++) {
+          const lRow = outerRows[i]!;
+          const rawLKeys: SqlValue[] = new Array(kLen);
+          const normLKeys: SqlValue[] = new Array(kLen);
+          let hasNull = false;
+          for (let k = 0; k < kLen; k++) {
+            const v = evalExprSync(leftKeys[k]!, lRow, this.ctx);
+            rawLKeys[k] = v;
+            if (v === null || (v.tag === "real" && Number.isNaN(v.value))) {
+              hasNull = true;
+              break;
+            }
+            const aff = keyAffinities[k]!;
+            const norm = coerceHashJoinSide(v, aff.left, aff.right);
+            if (norm === null || (norm.tag === "real" && Number.isNaN(norm.value))) {
+              hasNull = true;
+              break;
+            }
+            normLKeys[k] = norm;
+          }
+          let rowMatched = false;
+          if (!hasNull) {
+            const rBucket = fallbackHash.get(tupleHashKey(normLKeys, keyCollations));
+            if (rBucket) {
+              for (const rEntry of rBucket) {
+                if (!joinKeysEqual(rawLKeys, rEntry.rawKeys, keyAffinities, keyCollations, kLen)) continue;
+                const combined = [...lRow, ...rEntry.row];
+                if (residualCondition) {
+                  const ok = toSqliteBool(await evalExprAsync(residualCondition, combined, this.ctx));
+                  if (ok !== true) continue;
+                }
+                rowMatched = true;
+                emit(combined);
+                if (!preserveOuterOrder && (outBuf.length >= DEFAULT_BATCH_SIZE || outBytes >= flushBytes)) {
+                  yield fromRows(outBuf.splice(0, outBuf.length));
+                  outBytes = 0;
+                }
+              }
+            }
+          }
+          if (!rowMatched && joinType === "LEFT") {
+            emit([...lRow, ...nullRight]);
+            if (!preserveOuterOrder && (outBuf.length >= DEFAULT_BATCH_SIZE || outBytes >= flushBytes)) {
+              yield fromRows(outBuf.splice(0, outBuf.length));
+              outBytes = 0;
+            }
+          }
+        }
+        if (preserveOuterOrder && outBuf.length > 0) {
+          yield fromRows(outBuf.splice(0, outBuf.length));
+          outBytes = 0;
+        }
+        continue;
+      }
 
       // 現在の外側小バッチだけをハッシュ表化し、重複する探索キーをまとめて 1 回だけ引く。
       const outerBuckets = new Map<string, { idx: number; row: SqlValue[]; rawKeys: SqlValue[] }[]>();
