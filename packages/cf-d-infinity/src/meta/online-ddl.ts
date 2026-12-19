@@ -25,14 +25,23 @@
 // 知る版を締め切ってから確定する。tableId は使い回さないので、掃除は F1 の段階に数えず、後の DDL も待たせない。掃除の
 // 途中で協調側が消えた分は、recover() か step() か、次の DROP TABLE が消す。
 
-import { compareBytes, encodeDataTableSpan, nextKeyAfter } from "../codec/key";
+import {
+  MAX_INDEX_KEY_BYTES,
+  decodeFullRawTableRow,
+  encodeIndexKeyAndPayload,
+  indexMatchesRow,
+} from "../codec/index-entry";
+import { compareBytes, decodeDataKeyHeader, encodeDataTableSpan, encodeOverflowChunkKey, nextKeyAfter } from "../codec/key";
+import { isToastPointer, type RawRowValue } from "../codec/row";
 import {
   KEYSPACE_END,
   type CatalogDdlMutation,
   type CatalogSnapshot,
+  type IndexSchema,
   type KeySpan,
   type KvEntry,
   type RegionDescriptor,
+  type TableSchema,
 } from "../contracts/phase1";
 import { ConflictError, ConstraintError, PredicateEvalError, ResourceLimitError, SqlError, StaleSchemaError } from "../errors";
 import { hlcZero, nextHlcAfter, type HlcBytes } from "../hlc";
@@ -42,7 +51,7 @@ import { encodeBatch } from "../storage/mvcc-store";
 import { assertReroutable, clip, drainPool, maxTs, MAX_REGION_CONCURRENCY, pushToResolve, rerouteDelayMs } from "../txn/fan-out";
 import type { TxRpc } from "../txn/txdo";
 import type { WorkerCache } from "../txn/worker-cache";
-import { header, indexEntry, indexSpan, tableSpans, uniqueViolation, wholeSpace } from "./ddl-kv";
+import { header, indexSpan, precheckToastIndexSlots, tableSpans, uniqueViolation, wholeSpace } from "./ddl-kv";
 import { ddlRequest, needsScan, type DdlFailure, type MetaRpc, type OnlineDdlJob, type TableSweep } from "./meta-kernel";
 
 export interface DdlFaults {
@@ -246,8 +255,8 @@ export class OnlineDdlCoordinator {
     const ts = snapshotTs;
     return this.scanRows(job, ts, maxPages, async (routes, page) => {
       const entries: KvEntry[] = [];
-      for (const { value } of page) {
-        const ent = indexEntry(table, index, value);
+      for (const row of page) {
+        const ent = await this.indexEntryWithToast(routes, epoch, ts, table, index, row);
         if (ent) entries.push(ent);
       }
       if (entries.length === 0) return;
@@ -255,6 +264,74 @@ export class OnlineDdlCoordinator {
         this.unblocked(() => rpc(r.regionId, "applyBackfillBatch", { ...epochs(r, epoch), backfillId, snapshotTs: ts, entries })),
       );
     });
+  }
+
+  /** オンライン backfill 用: 索引列または部分索引 WHERE 列が TOAST 外部化されている場合のみ該当チャンクを水和する。 */
+  private async indexEntryWithToast(
+    routes: readonly RegionDescriptor[],
+    epoch: number,
+    readTs: HlcBytes,
+    table: TableSchema,
+    index: IndexSchema,
+    row: KvEntry,
+  ): Promise<KvEntry | null> {
+    const raw: RawRowValue[] = decodeFullRawTableRow(table, row.value);
+    const { whereToastSlots, keyToastSlots, oversizedKey } = precheckToastIndexSlots(raw, index);
+    const hydrateSlots = async (slots: readonly number[]) => {
+      if (slots.length === 0) return;
+      const slot16 = decodeDataKeyHeader(row.key)?.slot16 ?? 0;
+      for (const colIdx of slots) {
+        const ptr = raw[colIdx];
+        if (!ptr || !isToastPointer(ptr)) continue;
+        const keys = Array.from({ length: ptr.chunkCount }, (_, c) =>
+          encodeOverflowChunkKey(table.tableId, slot16, ptr.blobId, c),
+        );
+        const chunks: Uint8Array[] = new Array(ptr.chunkCount);
+        const byRegion = new Map<RegionDescriptor, { idx: number; key: Uint8Array }[]>();
+        keys.forEach((k, idx) => {
+          const owner = ownerOf(routes, k);
+          const list = byRegion.get(owner);
+          if (list) list.push({ idx, key: k });
+          else byRegion.set(owner, [{ idx, key: k }]);
+        });
+        for (const [r, items] of byRegion) {
+          let done = 0;
+          while (done < items.length) {
+            const slice = items.slice(done);
+            const res = await this.unblocked(() =>
+              this.services.rpc(r.regionId, "batchGet", {
+                ...epochs(r, epoch),
+                readTs,
+                keys: slice.map((x) => x.key),
+              }),
+            );
+            if (res.status !== "ok") throw Error("a backfill toast read without an uncertainty window cannot be bumped");
+            for (let i = 0; i < res.value.length; i++) {
+              const ch = res.value[i];
+              if (!ch) throw new ConflictError("missing TOAST overflow chunk during backfill");
+              chunks[slice[i]!.idx] = ch;
+            }
+            done += res.value.length;
+          }
+        }
+        const buf = new Uint8Array(ptr.byteLen);
+        let pos = 0;
+        for (const ch of chunks) {
+          buf.set(ch, pos);
+          pos += ch.byteLength;
+        }
+        raw[colIdx] =
+          ptr.tag === "toast_text"
+            ? { tag: "text", value: new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(buf) }
+            : { tag: "blob", value: buf };
+      }
+    };
+    if (whereToastSlots.length > 0) await hydrateSlots(whereToastSlots);
+    if (!indexMatchesRow(table, index, raw as import("../value").SqlValue[])) return null;
+    if (oversizedKey) throw new ResourceLimitError(`index key exceeds ${MAX_INDEX_KEY_BYTES} bytes`);
+    if (keyToastSlots.length > 0) await hydrateSlots(keyToastSlots);
+    const ent = encodeIndexKeyAndPayload(table, index, raw as import("../value").SqlValue[]);
+    return ent ? { key: ent.key, value: ent.value } : null;
   }
 
   /**
@@ -279,7 +356,7 @@ export class OnlineDdlCoordinator {
         for (const { rows, readTs } of groups) {
           const entries: (KvEntry & { readonly row: KvEntry })[] = [];
           for (const row of rows) {
-            const ent = indexEntry(table, index, row.value);
+            const ent = await this.indexEntryWithToast(routes, epoch, readTs, table, index, row);
             if (ent) entries.push({ ...ent, row });
           }
           if (entries.length === 0) continue;
@@ -501,5 +578,5 @@ async function inPages(
   }
 }
 const epochs = ({ routeEpoch }: RegionDescriptor, schemaEpoch: number) => ({ routeEpoch, schemaEpoch });
-const ownerOf = (routes: RegionDescriptor[], key: Uint8Array) =>
+const ownerOf = (routes: readonly RegionDescriptor[], key: Uint8Array) =>
   routes.find((r) => compareBytes(r.span.startKey, key) <= 0 && compareBytes(key, r.span.endKey) < 0)!;

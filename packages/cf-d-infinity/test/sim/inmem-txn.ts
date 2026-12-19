@@ -11,8 +11,10 @@
 
 import type { Batch } from "../../src/batch";
 import {
+  DATA_KIND_OVERFLOW,
   KEY_PREFIX_GLOBAL_INDEX,
   KEY_PREFIX_UNIQUE_INDEX,
+  OVERFLOW_BLOB_ID_BYTES,
   bytesEqual,
   compareBytes,
   decodeDataKeyHeader,
@@ -20,16 +22,15 @@ import {
   encodeDataSlotPrefix,
   encodeDataTableSpan,
   encodeFtsTableSpan,
-  encodeGlobalIndexKey,
   encodeGlobalIndexPrefix,
-  encodeLocalIndexKey,
-  encodeUniqueIndexKey,
   encodeUniqueIndexPrefix,
+  isMidSlotBoundary,
   nextKeyAfter,
   prefixEnd,
   slot16Of,
 } from "../../src/codec/key";
-import { encodeRow } from "../../src/codec/row";
+import { isToastPointer } from "../../src/codec/row";
+import { decodeTableRowSlotsSync } from "../../src/codec/toast";
 import {
   KEYSPACE_END,
   KEYSPACE_START,
@@ -57,7 +58,7 @@ import { header, stagedIndexWrites, wholeSpace } from "../../src/meta/ddl-kv";
 import { mutate, snapshot, type CatalogState } from "../../src/meta/meta-kernel";
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
 import { applyAffinity, asciiFold, type SqlValue } from "../../src/value";
-import { decodeFullTableRow, indexMatchesRow } from "../../src/codec/index-entry";
+import { decodeFullRawTableRow, encodeIndexKeyAndPayload } from "../../src/codec/index-entry";
 import { matchesDataHeader, runV2Coprocessor } from "../../src/exec/coprocessor";
 import type { V2CoprocessorPlan } from "../../src/sql/plan";
 import { SeededRng } from "./virtual-runtime";
@@ -207,30 +208,8 @@ export function indexEntryForRow(
   index: IndexSchema,
   slots: readonly SqlValue[],
 ): { readonly key: Uint8Array; readonly value: Uint8Array } | null {
-  if (!indexMatchesRow(table, index, slots)) return null;
-  const idxVals = index.keyColumns.map((kc) => slots[kc.slotIndex] ?? null);
-  const idxDirs = index.keyColumns.map((kc) => kc.dir);
-  const idxColls = index.keyColumns.map((kc) => kc.collation);
-  const pkVals = table.pkColumns.map((pk) => slots[pk.slotIndex] ?? null);
-  const pkDirs = table.pkColumns.map((pk) => pk.dir);
-  const pkColls = table.pkColumns.map((pk) => pk.collation);
-  if (index.kind === "local") {
-    const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
-    return {
-      key: encodeLocalIndexKey(table.tableId, slot, index.indexId, idxVals, pkVals, idxDirs, pkDirs, idxColls, pkColls),
-      value: encodeRow(idxVals),
-    };
-  }
-  if (index.kind === "global") {
-    return {
-      key: encodeGlobalIndexKey(table.tableId, index.indexId, idxVals, pkVals, idxDirs, pkDirs, idxColls, pkColls),
-      value: encodeRow(idxVals),
-    };
-  }
-  return {
-    key: encodeUniqueIndexKey(table.tableId, index.indexId, idxVals, pkVals, idxDirs, pkDirs, idxColls, pkColls),
-    value: encodeRow([...idxVals, ...pkVals]),
-  };
+  const ent = encodeIndexKeyAndPayload(table, index, slots);
+  return ent ? { key: ent.key, value: ent.value } : null;
 }
 
 /** キーが表 `table` の索引 `index` のエントリか。 */
@@ -821,68 +800,17 @@ export class InMemTxnClient implements TxnClient {
             const ent = cur.next();
             if (!ent) break;
             if (!matchesDataHeader(ent.key, table.tableId, 0)) continue;
-            const slots = decodeFullTableRow(table, ent.value);
-            if (!indexMatchesRow(table, newIndex, slots)) continue;
-            const idxVals = keyColumns.map((kc) => slots[kc.slotIndex] ?? null);
-            const idxDirs = keyColumns.map((kc) => kc.dir);
-            const idxColls = keyColumns.map((kc) => kc.collation);
-            const pkVals = table.pkColumns.map((pk) => slots[pk.slotIndex] ?? null);
-            const pkDirs = table.pkColumns.map((pk) => pk.dir);
-            const pkColls = table.pkColumns.map((pk) => pk.collation);
-
-            if (newIndex.kind === "local") {
-              const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
-              backfillWrites.push({
-                key: encodeLocalIndexKey(
-                  table.tableId,
-                  slot,
-                  indexId,
-                  idxVals,
-                  pkVals,
-                  idxDirs,
-                  pkDirs,
-                  idxColls,
-                  pkColls,
-                ),
-                value: encodeRow(idxVals),
-              });
-            } else if (newIndex.kind === "global") {
-              backfillWrites.push({
-                key: encodeGlobalIndexKey(
-                  table.tableId,
-                  indexId,
-                  idxVals,
-                  pkVals,
-                  idxDirs,
-                  pkDirs,
-                  idxColls,
-                  pkColls,
-                ),
-                value: encodeRow(idxVals),
-              });
-            } else {
-              const hasNull = idxVals.some(
-                (v) => v === null || (v.tag === "real" && Number.isNaN(v.value)),
-              );
-              const uKey = encodeUniqueIndexKey(
-                table.tableId,
-                indexId,
-                idxVals,
-                pkVals,
-                idxDirs,
-                pkDirs,
-                idxColls,
-                pkColls,
-              );
-              if (!hasNull) {
-                const hex = keyToHex(uKey);
-                if (uniqueSeen.has(hex)) {
-                  throw new ConstraintError(`UNIQUE constraint failed: ${table.name}`);
-                }
-                uniqueSeen.add(hex);
+            const slots = this.decodeAllSlotsAt(table, ent.key, ent.value, readTs);
+            const built = encodeIndexKeyAndPayload(table, newIndex, slots);
+            if (!built) continue;
+            if (newIndex.kind === "unique" && !built.hasNull) {
+              const hex = keyToHex(built.key);
+              if (uniqueSeen.has(hex)) {
+                throw new ConstraintError(`UNIQUE constraint failed: ${table.name}`);
               }
-              backfillWrites.push({ key: uKey, value: encodeRow([...idxVals, ...pkVals]) });
+              uniqueSeen.add(hex);
             }
+            backfillWrites.push({ key: built.key, value: built.value });
           }
         } finally {
           cur.close();
@@ -1155,6 +1083,19 @@ export class InMemTxnClient implements TxnClient {
     return written;
   }
 
+  private nextBlobSeq = 1n;
+
+  allocateBlobId(): Uint8Array {
+    const out = new Uint8Array(OVERFLOW_BLOB_ID_BYTES);
+    new DataView(out.buffer).setBigUint64(8, this.nextBlobSeq++, false);
+    return out;
+  }
+
+  private decodeAllSlotsAt(table: TableSchema, key: Uint8Array, value: Uint8Array, ts: HlcBytes): SqlValue[] {
+    const allSlots = table.physicalSlots.map((p) => p.slotIndex);
+    return decodeTableRowSlotsSync(this.store, ts, key, value, table, allSlots)!;
+  }
+
   /** 表の全行を時刻 `ts` で読む (全表走査)。 */
   private scanTableRowsAt(table: TableSchema, ts: HlcBytes): SqlValue[][] {
     const out: SqlValue[][] = [];
@@ -1163,7 +1104,7 @@ export class InMemTxnClient implements TxnClient {
       for (;;) {
         const ent = cur.next();
         if (!ent) break;
-        if (matchesDataHeader(ent.key, table.tableId, 0)) out.push(decodeFullTableRow(table, ent.value));
+        if (matchesDataHeader(ent.key, table.tableId, 0)) out.push(this.decodeAllSlotsAt(table, ent.key, ent.value, ts));
       }
     } finally {
       cur.close();
@@ -1244,11 +1185,18 @@ export class InMemTxnClient implements TxnClient {
     const cur = this.store.openCursor(wholeSpace, ts);
     for (let ent; (ent = cur.next()); ) if (!this.isLive(ent.key)) this.store.putCommitted(ent.key, null, ts);
   }
-  /** 公開中の表か索引のキーか。 */
+  /** 公開中の表か索引 (および TOAST オーバーフロー) のキーか。 */
   private isLive(key: Uint8Array): boolean {
     const h = header(key);
     const table = h && this.tablesById.get(h.tableId);
-    return !h || (!!table && (h.space === "f" || h.indexId === 0 || table.indexes.some((i) => i.indexId === h.indexId)));
+    return (
+      !h ||
+      (!!table &&
+        (h.space === "f" ||
+          h.indexId === 0 ||
+          h.indexId === DATA_KIND_OVERFLOW ||
+          table.indexes.some((i) => i.indexId === h.indexId)))
+    );
   }
 
   commitStagedWrites(
@@ -1293,10 +1241,10 @@ export class InMemTxnClient implements TxnClient {
           if (kind === 0) {
             const table = this.tablesById.get(tableId);
             if (table && (table.rowidMode === "ipk" || table.rowidMode === "hidden_rowid")) {
-              const slots = decodeFullTableRow(table, op.value);
+              const slots = decodeFullRawTableRow(table, op.value);
               const pkSlot = table.pkColumns[0]!.slotIndex;
               const v = slots[pkSlot];
-              if (v !== null && v !== undefined && v.tag === "int") {
+              if (v !== null && v !== undefined && !isToastPointer(v) && v.tag === "int") {
                 this.bumpRowidCounterIfNeeded(tableId, v.value);
               }
             }
@@ -1392,6 +1340,14 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
     return false;
   }
 
+  newBlobId(): Uint8Array {
+    return this.client.allocateBlobId();
+  }
+
+  hasMidSlotBoundary(tableId: number): boolean {
+    return this.client.regionSpans.some((s) => isMidSlotBoundary(s.endKey, tableId) !== null);
+  }
+
   stageWrites(ops: readonly WriteOp[]): void {
     if (this.closed) throw new SqlError("transaction is closed");
     if (this.readOnly) throw new SqlError("attempt to write in a read-only transaction");
@@ -1408,8 +1364,10 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
     const tableId = h.tableId;
     const table = this.catalog.tablesById.get(tableId);
     if (!table || table.rowidMode === "without_rowid") return;
-    const v = decodeFullTableRow(table, op.value)[table.pkColumns[0]!.slotIndex];
-    if (v?.tag === "int" && v.value > (max.get(tableId) ?? INT64_MIN_BIG)) max.set(tableId, v.value);
+    const v = decodeFullRawTableRow(table, op.value)[table.pkColumns[0]!.slotIndex];
+    if (v && !isToastPointer(v) && v.tag === "int" && v.value > (max.get(tableId) ?? INT64_MIN_BIG)) {
+      max.set(tableId, v.value);
+    }
   }
 
   private stagedRowidMaxFor(tableId: number): bigint | undefined {

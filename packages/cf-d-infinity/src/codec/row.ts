@@ -17,8 +17,11 @@
 //     0x07: REAL64 (8B BE IEEE-754 float64)
 //     0x08: TEXT (uvarint byteLen + UTF-8 bytes)
 //     0x09: BLOB (uvarint byteLen + raw bytes)
+//     0x0a: TOAST_TEXT (blobId: 16B + byteLen: u32 BE + charLen: u32 BE + chunkCount: u32 BE)
+//     0x0b: TOAST_BLOB (blobId: 16B + byteLen: u32 BE + chunkCount: u32 BE)
 
 import { INT64_MAX, INT64_MIN, type SqlValue } from "../value";
+import { OVERFLOW_BLOB_ID_BYTES } from "./key";
 
 const ROW_TAG_NULL = 0x00;
 const ROW_TAG_INT_ZERO = 0x01;
@@ -30,6 +33,28 @@ const ROW_TAG_INT64 = 0x06;
 const ROW_TAG_REAL64 = 0x07;
 const ROW_TAG_TEXT = 0x08;
 const ROW_TAG_BLOB = 0x09;
+const ROW_TAG_TOAST_TEXT = 0x0a;
+const ROW_TAG_TOAST_BLOB = 0x0b;
+
+/** 外部化された大列を指す内部ポインタ (`SqlValue` 型は変更しない)。 */
+export interface ToastPointer {
+  readonly tag: "toast_text" | "toast_blob";
+  readonly blobId: Uint8Array;
+  readonly byteLen: number;
+  /** `toast_text` の Unicode コードポイント数 (`length()` 用)。 */
+  readonly charLen?: number;
+  readonly chunkCount: number;
+}
+export type RawRowValue = SqlValue | ToastPointer;
+
+export function isToastPointer(v: RawRowValue): v is ToastPointer {
+  return v !== null && (v.tag === "toast_text" || v.tag === "toast_blob");
+}
+
+export function rowHasToastPointer(values: readonly RawRowValue[]): boolean {
+  for (let i = 0; i < values.length; i++) if (isToastPointer(values[i]!)) return true;
+  return false;
+}
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
@@ -76,8 +101,8 @@ function readUvarint(bytes: Uint8Array, offset: number): { value: number; nextOf
   }
 }
 
-/** 行タプル (SqlValue[]) を無損失バイナリへ符号化する。 */
-export function encodeRow(values: readonly SqlValue[]): Uint8Array {
+/** TOAST ポインタを含み得る生行タプル (`RawRowValue[]`) を無損失バイナリへ符号化する。 */
+export function encodeRawRow(values: readonly RawRowValue[]): Uint8Array {
   const n = values.length;
   // TEXT の UTF-8 エンコード結果を一時保持し、1 回だけの配列確保で全列を書き込む。
   const encodedTexts: (Uint8Array | undefined)[] = new Array(n);
@@ -110,8 +135,14 @@ export function encodeRow(values: readonly SqlValue[]): Uint8Array {
       const utf8 = utf8Encoder.encode(v.value);
       encodedTexts[i] = utf8;
       totalBytes += 1 + uvarintSize(utf8.length) + utf8.length;
-    } else {
+    } else if (v.tag === "blob") {
       totalBytes += 1 + uvarintSize(v.value.length) + v.value.length;
+    } else if (v.tag === "toast_text") {
+      if (v.blobId.length !== OVERFLOW_BLOB_ID_BYTES) throw new RangeError("encodeRawRow: invalid toast blobId");
+      totalBytes += 1 + OVERFLOW_BLOB_ID_BYTES + 12;
+    } else {
+      if (v.blobId.length !== OVERFLOW_BLOB_ID_BYTES) throw new RangeError("encodeRawRow: invalid toast blobId");
+      totalBytes += 1 + OVERFLOW_BLOB_ID_BYTES + 8;
     }
   }
 
@@ -160,24 +191,44 @@ export function encodeRow(values: readonly SqlValue[]): Uint8Array {
       pos = writeUvarint(out, pos, utf8.length);
       out.set(utf8, pos);
       pos += utf8.length;
-    } else {
+    } else if (v.tag === "blob") {
       out[pos++] = ROW_TAG_BLOB;
       pos = writeUvarint(out, pos, v.value.length);
       out.set(v.value, pos);
       pos += v.value.length;
+    } else if (v.tag === "toast_text") {
+      out[pos++] = ROW_TAG_TOAST_TEXT;
+      out.set(v.blobId, pos);
+      pos += OVERFLOW_BLOB_ID_BYTES;
+      dv.setUint32(pos, v.byteLen, false);
+      dv.setUint32(pos + 4, v.charLen ?? 0, false);
+      dv.setUint32(pos + 8, v.chunkCount, false);
+      pos += 12;
+    } else {
+      out[pos++] = ROW_TAG_TOAST_BLOB;
+      out.set(v.blobId, pos);
+      pos += OVERFLOW_BLOB_ID_BYTES;
+      dv.setUint32(pos, v.byteLen, false);
+      dv.setUint32(pos + 4, v.chunkCount, false);
+      pos += 8;
     }
   }
 
   return out;
 }
 
-/** バイナリ表現から行タプル (SqlValue[]) を無損失で復号する。 */
-export function decodeRow(bytes: Uint8Array): SqlValue[] {
+/** 行タプル (SqlValue[]) を無損失バイナリへ符号化する。 */
+export function encodeRow(values: readonly SqlValue[]): Uint8Array {
+  return encodeRawRow(values);
+}
+
+/** バイナリ表現から TOAST ポインタを含み得る生行タプル (`RawRowValue[]`) を無損失で復号する。 */
+export function decodeRawRow(bytes: Uint8Array): RawRowValue[] {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const header = readUvarint(bytes, 0);
   const count = header.value;
   let pos = header.nextOffset;
-  const out: SqlValue[] = new Array(count);
+  const out: RawRowValue[] = new Array(count);
 
   for (let i = 0; i < count; i++) {
     if (pos >= bytes.length) {
@@ -239,6 +290,29 @@ export function decodeRow(bytes: Uint8Array): SqlValue[] {
         pos += lenRes.value;
         break;
       }
+      case ROW_TAG_TOAST_TEXT: {
+        if (pos + OVERFLOW_BLOB_ID_BYTES + 12 > bytes.length)
+          throw new RangeError("corrupted row: truncated toast text");
+        const blobId = bytes.slice(pos, pos + OVERFLOW_BLOB_ID_BYTES);
+        pos += OVERFLOW_BLOB_ID_BYTES;
+        const byteLen = dv.getUint32(pos, false);
+        const charLen = dv.getUint32(pos + 4, false);
+        const chunkCount = dv.getUint32(pos + 8, false);
+        pos += 12;
+        out[i] = { tag: "toast_text", blobId, byteLen, charLen, chunkCount };
+        break;
+      }
+      case ROW_TAG_TOAST_BLOB: {
+        if (pos + OVERFLOW_BLOB_ID_BYTES + 8 > bytes.length)
+          throw new RangeError("corrupted row: truncated toast blob");
+        const blobId = bytes.slice(pos, pos + OVERFLOW_BLOB_ID_BYTES);
+        pos += OVERFLOW_BLOB_ID_BYTES;
+        const byteLen = dv.getUint32(pos, false);
+        const chunkCount = dv.getUint32(pos + 4, false);
+        pos += 8;
+        out[i] = { tag: "toast_blob", blobId, byteLen, chunkCount };
+        break;
+      }
       default:
         throw new Error(`corrupted row: unknown column tag 0x${tag.toString(16)}`);
     }
@@ -248,6 +322,17 @@ export function decodeRow(bytes: Uint8Array): SqlValue[] {
     throw new Error(`corrupted row: ${bytes.length - pos} trailing byte(s)`);
   }
   return out;
+}
+
+/** バイナリ表現から行タプル (SqlValue[]) を無損失で復号する。未水和の TOAST ポインタがあれば例外にする。 */
+export function decodeRow(bytes: Uint8Array): SqlValue[] {
+  const raw = decodeRawRow(bytes);
+  for (let i = 0; i < raw.length; i++) {
+    if (isToastPointer(raw[i]!)) {
+      throw new Error(`corrupted or unhydrated row: TOAST pointer at column ${i}`);
+    }
+  }
+  return raw as SqlValue[];
 }
 
 /**

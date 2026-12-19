@@ -55,20 +55,27 @@ const sstPageKey = (regionId: string, seq: number, snapshotId: string, index: nu
 const NULL_LENGTH = 0xffff_ffff;
 const WAL_MAGIC = 0x4457_4c32; // "DWL2"
 const SST_MAGIC = 0x4453_5433; // "DST3"
-const SST_PAGE_MAGIC = 0x4453_5031; // "DSP1"
+const SST_PAGE_MAGIC = 0x4453_5031; // "DSP1" (旧形式、読取互換用)
+const SST_PAGE_MAGIC_V2 = 0x4453_5032; // "DSP2" (overflow_latest / overflow_undo 対応)
 const SST_INDEX_MAGIC = 0x4453_4932; // "DSI2"
 const utf8 = new TextEncoder();
 const fromUtf8 = new TextDecoder("utf-8", { fatal: true });
 
 /** R2 に置く形式の書き手。MPP の Exchange (src/mpp/exchange.ts) も同じ部品を使う。 */
 export class BinaryWriter {
-  private buf = new Uint8Array(256);
+  private buf: Uint8Array;
+  private view: DataView;
   private pos = 0;
+  constructor(initialCapacity = 256) {
+    this.buf = new Uint8Array(Math.max(16, initialCapacity));
+    this.view = new DataView(this.buf.buffer);
+  }
   private reserve(n: number) {
     if (this.pos + n > this.buf.length) {
       const next = new Uint8Array(Math.max(this.buf.length * 2, this.pos + n));
       next.set(this.buf.subarray(0, this.pos));
       this.buf = next;
+      this.view = new DataView(this.buf.buffer);
     }
     this.pos += n;
     return this.pos - n;
@@ -79,11 +86,11 @@ export class BinaryWriter {
   }
   u32(n: number) {
     const at = this.reserve(4);
-    new DataView(this.buf.buffer).setUint32(at, n);
+    this.view.setUint32(at, n);
   }
   seq(n: number) {
     const at = this.reserve(8);
-    new DataView(this.buf.buffer).setFloat64(at, n);
+    this.view.setFloat64(at, n);
   }
   hlc(ts: HlcBytes) {
     this.raw(ts);
@@ -101,7 +108,8 @@ export class BinaryWriter {
     this.bytes(utf8.encode(s));
   }
   finish() {
-    return this.buf.slice(0, this.pos);
+    // 大容量 WAL/SST 書き出し時に倍増コピー＋最終 slice コピーでピークメモリが膨らむのを防ぐ。
+    return this.pos === this.buf.length ? this.buf : this.buf.subarray(0, this.pos);
   }
 }
 
@@ -159,13 +167,22 @@ export class BinaryReader {
 }
 
 export function encodeWalObject(entries: readonly WalEntry[]): Uint8Array {
-  const w = new BinaryWriter();
+  const txIds = entries.map((e) => (e.txId === undefined ? null : utf8.encode(e.txId)));
+  let exactSize = 8; // magic(4) + count(4)
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]!;
+    const tx = txIds[i]!;
+    // seq(8) + hlc(8) + txId(4 + len) + batch(4 + len)
+    exactSize += 24 + (tx ? tx.byteLength : 0) + e.batch.byteLength;
+  }
+  const w = new BinaryWriter(exactSize);
   w.u32(WAL_MAGIC);
   w.u32(entries.length);
-  for (const e of entries) {
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]!;
     w.seq(e.seq);
     w.hlc(e.commitTs);
-    w.bytes(e.txId === undefined ? null : utf8.encode(e.txId));
+    w.bytes(txIds[i]!);
     w.bytes(e.batch);
   }
   return w.finish();
@@ -223,9 +240,11 @@ export function decodeSstManifest(bytes: Uint8Array): SstManifest {
   return manifest;
 }
 
-/** ページに載る行の種類。キー順の最新版、世代ごとにキー順の旧版、終わった順の確定結果の順に書き出す。 */
-export type SstSection = keyof SnapshotRows & ("latest" | "undo" | "outcomes");
-const SST_SECTIONS: readonly SstSection[] = ["latest", "undo", "outcomes"];
+/** ページに載る行の種類。末尾に overflow_latest / overflow_undo を追加し旧 DSI2 番号 (0..2) と互換を保つ。 */
+export type SstSection = "latest" | "undo" | "outcomes" | "overflow_latest" | "overflow_undo";
+const SST_SECTIONS: readonly SstSection[] = ["latest", "undo", "outcomes", "overflow_latest", "overflow_undo"];
+/** 書き出し順: Q3 不変条件のため全最新版 (latest → overflow_latest) を全旧版 (undo → overflow_undo) より先に出す。 */
+const SST_EXPORT_ORDER: readonly SstSection[] = ["latest", "overflow_latest", "undo", "overflow_undo", "outcomes"];
 /** 目録に書くキーの長さの上限。長いキーの多い Region でも、目録が DO の SQLite の 1 つの値 (2.2 MB) に収まる。 */
 const PAGE_BOUND_BYTES = 64;
 
@@ -234,14 +253,29 @@ const PAGE_BOUND_BYTES = 64;
  * 長いキーは外側に丸めるので、範囲は実際の行より広いことはあっても、狭いことはない。確定結果のページにキーはない。
  */
 export type SstPageInfo =
-  | { readonly section: "latest" | "undo"; readonly minKey: Uint8Array; readonly maxKey: Uint8Array }
+  | { readonly section: "latest" | "undo" | "overflow_latest" | "overflow_undo"; readonly minKey: Uint8Array; readonly maxKey: Uint8Array }
   | { readonly section: "outcomes"; readonly minKey: null; readonly maxKey: null };
+
+function rowsOfSection(section: SstSection, rows: SnapshotRows): readonly RowVersion[] {
+  switch (section) {
+    case "latest":
+      return rows.latest;
+    case "overflow_latest":
+      return rows.overflowLatest ?? [];
+    case "undo":
+      return rows.undo;
+    case "overflow_undo":
+      return rows.overflowUndo ?? [];
+    case "outcomes":
+      return [];
+  }
+}
 
 function describePage(section: SstSection, rows: SnapshotRows): SstPageInfo {
   if (section === "outcomes") return { section, minKey: null, maxKey: null };
   let min: Uint8Array | undefined;
   let max: Uint8Array | undefined;
-  for (const { key } of rows[section]) {
+  for (const { key } of rowsOfSection(section, rows)) {
     if (!min || compareBytes(key, min) < 0) min = key;
     if (!max || compareBytes(key, max) > 0) max = key;
   }
@@ -280,8 +314,21 @@ export function decodeSstIndex(bytes: Uint8Array): SstPageInfo[] {
 }
 
 export function encodeSstPage(rows: SnapshotRows): Uint8Array {
-  const w = new BinaryWriter();
-  w.u32(SST_PAGE_MAGIC);
+  const ovLatest = rows.overflowLatest ?? [];
+  const ovUndo = rows.overflowUndo ?? [];
+  const hasOverflow = ovLatest.length > 0 || ovUndo.length > 0;
+  const encodedOutcomeIds = rows.outcomes.map((o) => utf8.encode(o.txId));
+  const rowSize = (r: RowVersion) => 24 + r.key.byteLength + (r.value ? r.value.byteLength : 0); // key(4+k)+hlc(8)+val(4+v)+born/until(8)
+  let exactSize = 16 + (hasOverflow ? 8 : 0); // magic(4) + 3(or 5) counts(4)
+  for (const r of rows.latest) exactSize += rowSize(r);
+  for (const r of rows.undo) exactSize += rowSize(r);
+  for (const id of encodedOutcomeIds) exactSize += 20 + id.byteLength; // txId(4+len)+hlc(8)+seq(8)
+  if (hasOverflow) {
+    for (const r of ovLatest) exactSize += rowSize(r);
+    for (const r of ovUndo) exactSize += rowSize(r);
+  }
+  const w = new BinaryWriter(exactSize);
+  w.u32(hasOverflow ? SST_PAGE_MAGIC_V2 : SST_PAGE_MAGIC);
   const version = (r: RowVersion) => {
     w.bytes(r.key);
     w.hlc(r.commitTs);
@@ -298,23 +345,44 @@ export function encodeSstPage(rows: SnapshotRows): Uint8Array {
     w.hlc(r.untilTs);
   }
   w.u32(rows.outcomes.length);
-  for (const { txId, commitTs, endedAtMs } of rows.outcomes) {
-    w.text(txId);
+  for (let i = 0; i < rows.outcomes.length; i++) {
+    const { commitTs, endedAtMs } = rows.outcomes[i]!;
+    w.bytes(encodedOutcomeIds[i]!);
     w.hlc(commitTs);
     w.seq(endedAtMs);
+  }
+  if (hasOverflow) {
+    w.u32(ovLatest.length);
+    for (const r of ovLatest) {
+      version(r);
+      w.hlc(r.bornTs);
+    }
+    w.u32(ovUndo.length);
+    for (const r of ovUndo) {
+      version(r);
+      w.hlc(r.untilTs);
+    }
   }
   return w.finish();
 }
 export function decodeSstPage(bytes: Uint8Array): SnapshotRows {
-  const r = new BinaryReader(bytes, SST_PAGE_MAGIC);
+  const magic = bytes.length >= 4 ? new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0) : 0;
+  const isV2 = magic === SST_PAGE_MAGIC_V2;
+  const r = new BinaryReader(bytes, isV2 ? SST_PAGE_MAGIC_V2 : SST_PAGE_MAGIC);
   const version = (): RowVersion => ({ key: r.bytes(), commitTs: r.hlc(), value: r.nullable() });
-  const rows: SnapshotRows = {
-    latest: r.list((): LatestRow => ({ ...version(), bornTs: r.hlc() })),
-    undo: r.list((): UndoRow => ({ ...version(), untilTs: r.hlc() })),
-    outcomes: r.list(() => ({ txId: r.text(), commitTs: r.hlc(), endedAtMs: r.seq() })),
-  };
+  const latest = r.list((): LatestRow => ({ ...version(), bornTs: r.hlc() }));
+  const undo = r.list((): UndoRow => ({ ...version(), untilTs: r.hlc() }));
+  const outcomes = r.list(() => ({ txId: r.text(), commitTs: r.hlc(), endedAtMs: r.seq() }));
+  const overflowLatest = isV2 ? r.list((): LatestRow => ({ ...version(), bornTs: r.hlc() })) : [];
+  const overflowUndo = isV2 ? r.list((): UndoRow => ({ ...version(), untilTs: r.hlc() })) : [];
   r.end();
-  return rows;
+  return {
+    latest,
+    ...(overflowLatest.length ? { overflowLatest } : {}),
+    undo,
+    ...(overflowUndo.length ? { overflowUndo } : {}),
+    outcomes,
+  };
 }
 
 // ---- R2 との入出力 ----
@@ -392,12 +460,26 @@ export async function buildRegionSst(
   let manifest: SstManifest | undefined;
   const pages: SstPageInfo[] = [];
   for (let at: SnapshotCursor | null = null; ; ) {
-    const { latest, undo, outcomes, next, seq, ...state }: SnapshotPage = await rpc(regionId, "exportSnapshotPage", at, pageBytes, snapshotId);
+    const { latest, overflowLatest = [], undo, overflowUndo = [], outcomes, next, seq, ...state }: SnapshotPage = await rpc(
+      regionId,
+      "exportSnapshotPage",
+      at,
+      pageBytes,
+      snapshotId,
+    );
     manifest = { ...state, snapshotId, seq: manifest?.seq ?? seq, through: seq, pages };
+    const bySection: Record<SstSection, SnapshotRows> = {
+      latest: { latest, undo: [], outcomes: [] },
+      overflow_latest: { latest: [], overflowLatest, undo: [], outcomes: [] },
+      undo: { latest: [], undo, outcomes: [] },
+      overflow_undo: { latest: [], undo: [], overflowUndo, outcomes: [] },
+      outcomes: { latest: [], undo: [], outcomes },
+    };
     // 種類の変わり目の 1 回だけは、Region の応答に 2 種類以上の行が載っている。ここで別々のページに分ける。
-    for (const section of SST_SECTIONS) {
-      const rows = { latest: [], undo: [], outcomes: [], [section]: { latest, undo, outcomes }[section] } as SnapshotRows;
-      if (!rows[section].length) continue;
+    for (const section of SST_EXPORT_ORDER) {
+      const rows = bySection[section];
+      const count = section === "outcomes" ? rows.outcomes.length : rowsOfSection(section, rows).length;
+      if (!count) continue;
       const pageKey = sstPageKey(regionId, manifest.seq, snapshotId, pages.length);
       const page = encodeSstPage(rows);
       await deliver(() => r2.put(pageKey, page));

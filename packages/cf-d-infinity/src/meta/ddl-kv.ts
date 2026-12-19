@@ -1,4 +1,9 @@
-import { decodeFullTableRow, encodeIndexKeyAndPayload } from "../codec/index-entry";
+import {
+  MAX_INDEX_KEY_BYTES,
+  decodeFullRawTableRow,
+  encodeIndexKeyAndPayload,
+  indexMatchesRow,
+} from "../codec/index-entry";
 import {
   bytesToHex,
   decodeDataKeyHeader,
@@ -11,9 +16,12 @@ import {
   encodeUniqueIndexPrefix,
   prefixSpan,
 } from "../codec/key";
+import { isToastPointer, type RawRowValue } from "../codec/row";
+import { hydrateRawRowAsync } from "../codec/toast";
 import type { CatalogSnapshot, IndexSchema, KeySpan, KvEntry, TableSchema, TxnHandle, WriteOp } from "../contracts/phase1";
 import { KEYSPACE_START, KEYSPACE_END } from "../contracts/phase1";
-import { ConstraintError } from "../errors";
+import { ConstraintError, ResourceLimitError } from "../errors";
+import { collectColRefs } from "../sql/expr";
 
 export const wholeSpace = { startKey: KEYSPACE_START, endKey: KEYSPACE_END };
 
@@ -36,9 +44,70 @@ export function indexSpan({ kind, tableId, indexId }: IndexSchema): KeySpan {
   return prefixSpan((kind === "global" ? encodeGlobalIndexPrefix : encodeUniqueIndexPrefix)(tableId, indexId));
 }
 
+/** 索引 1 本が参照する物理スロット集合 (キー列 + 部分索引 WHERE 列 + PK 列)。 */
+export function indexNeededSlots(table: TableSchema, index: IndexSchema): number[] {
+  const slots = new Set<number>();
+  for (const pk of table.pkColumns) slots.add(pk.slotIndex);
+  for (const ic of index.keyColumns) slots.add(ic.slotIndex);
+  if (index.whereExpr) collectColRefs(index.whereExpr, slots);
+  return [...slots];
+}
+
+/** 索引の WHERE 述語列とキー列に TOAST ポインタがあれば必要な列だけを水和し、64 KiB 超キーは即座に拒否する。 */
+export function precheckToastIndexSlots(raw: readonly RawRowValue[], index: IndexSchema): {
+  readonly whereToastSlots: number[];
+  readonly keyToastSlots: number[];
+  readonly oversizedKey: boolean;
+} {
+  const whereSlots = new Set<number>();
+  if (index.whereExpr) collectColRefs(index.whereExpr, whereSlots);
+  const whereToastSlots: number[] = [];
+  for (const s of whereSlots) if (isToastPointer(raw[s] ?? null)) whereToastSlots.push(s);
+  const keyToastSlots: number[] = [];
+  let oversizedKey = false;
+  for (const ic of index.keyColumns) {
+    const v = raw[ic.slotIndex] ?? null;
+    if (isToastPointer(v)) {
+      if (v.byteLen > MAX_INDEX_KEY_BYTES) oversizedKey = true;
+      else keyToastSlots.push(ic.slotIndex);
+    }
+  }
+  return { whereToastSlots, keyToastSlots, oversizedKey };
+}
+
 /** 行の値から作る索引エントリ (`src/codec/index-entry.ts` の単一規約へ委譲)。部分索引の非該当行は `null`。 */
 export function indexEntry(table: TableSchema, index: IndexSchema, value: Uint8Array): KvEntry | null {
-  const ent = encodeIndexKeyAndPayload(table, index, decodeFullTableRow(table, value));
+  const raw = decodeFullRawTableRow(table, value);
+  const { whereToastSlots, keyToastSlots, oversizedKey } = precheckToastIndexSlots(raw, index);
+  if (whereToastSlots.length > 0 || keyToastSlots.length > 0) {
+    throw new Error("unhydrated TOAST column in synchronous indexEntry");
+  }
+  if (!indexMatchesRow(table, index, raw as import("../value").SqlValue[])) return null;
+  if (oversizedKey) throw new ResourceLimitError(`index key exceeds ${MAX_INDEX_KEY_BYTES} bytes`);
+  const ent = encodeIndexKeyAndPayload(table, index, raw as import("../value").SqlValue[]);
+  return ent ? { key: ent.key, value: ent.value } : null;
+}
+
+/** `TxnHandle` 経由で TOAST 列を必要に応じて水和しながら索引エントリを作る (Q9 取引内 CREATE INDEX 用)。 */
+export async function indexEntryAsync(
+  txn: TxnHandle,
+  table: TableSchema,
+  index: IndexSchema,
+  rowKey: Uint8Array,
+  value: Uint8Array,
+): Promise<KvEntry | null> {
+  let raw: RawRowValue[] = decodeFullRawTableRow(table, value);
+  const { whereToastSlots, keyToastSlots, oversizedKey } = precheckToastIndexSlots(raw, index);
+  const slot16 = decodeDataKeyHeader(rowKey)?.slot16 ?? 0;
+  if (whereToastSlots.length > 0) {
+    raw = await hydrateRawRowAsync(txn, table.tableId, slot16, raw, whereToastSlots);
+  }
+  if (!indexMatchesRow(table, index, raw as import("../value").SqlValue[])) return null;
+  if (oversizedKey) throw new ResourceLimitError(`index key exceeds ${MAX_INDEX_KEY_BYTES} bytes`);
+  if (keyToastSlots.length > 0) {
+    raw = await hydrateRawRowAsync(txn, table.tableId, slot16, raw, keyToastSlots);
+  }
+  const ent = encodeIndexKeyAndPayload(table, index, raw as import("../value").SqlValue[]);
   return ent ? { key: ent.key, value: ent.value } : null;
 }
 
@@ -74,7 +143,7 @@ export async function stagedIndexWrites(tx: TxnHandle, next: CatalogSnapshot): P
       // 同じ区間には、その表のローカル索引のエントリも並んでいる。
       if (header(key)?.indexId !== 0) continue;
       for (const index of added) {
-        const entry = indexEntry(table, index, value);
+        const entry = await indexEntryAsync(tx, table, index, key, value);
         if (!entry) continue;
         // 一意でない索引のキーと、NULL を含む一意キーには、主キーが付いているので重ならない。
         const token = bytesToHex(entry.key);

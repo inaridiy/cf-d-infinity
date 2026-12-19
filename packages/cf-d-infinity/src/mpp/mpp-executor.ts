@@ -5,6 +5,7 @@
 //   読むことだけなので、集約・結合・窓関数・並べ替えの意味が Tier 1 と分かれることがない (規則 4)。
 
 import { DEFAULT_BATCH_SIZE, estimateBytes, fromRows, type Batch } from "../batch";
+import { encodeOverflowSlotSpan, isMidSlotBoundary } from "../codec/key";
 import type { CoprocessorPlanBase, KeySpan, RegionDescriptor, SyncMvccReadable, TxnHandle } from "../contracts/phase1";
 import { ConflictError, ResourceLimitError, SqlError } from "../errors";
 import { DEFAULT_MAX_OPERATOR_BYTES, matchesDataHeader, runV2Coprocessor, SyncHashAggState, SyncTopNState } from "../exec/coprocessor";
@@ -28,7 +29,16 @@ import {
 } from "./exchange";
 import { decodeQuerySpec, scansOf } from "./mpp-planner";
 import type { ExchangeInput, QueryAnswer, QueryRpc } from "./query-do";
-import { captureSnapshot, readR2Snapshot, SnapshotOverlayError, visitRegions, type SnapshotAt, type SnapshotOptions, type SnapshotServices } from "./r2-snapshot";
+import {
+  captureSnapshot,
+  readR2OverflowMap,
+  readR2Snapshot,
+  SnapshotOverlayError,
+  visitRegions,
+  type SnapshotAt,
+  type SnapshotOptions,
+  type SnapshotServices,
+} from "./r2-snapshot";
 
 export interface MppExecutorServices extends SnapshotServices {
   readonly query: QueryRpc;
@@ -187,16 +197,38 @@ export class MppExecutor implements ExecutorRpc {
     spans: readonly KeySpan[],
   ): Promise<{ batches: Batch[]; failure?: EvalFailure }> {
     const { runtime, r2, faults } = this.services;
-    const kind = plan.scanKind === "table" ? 0 : plan.index!.kind === "local" ? plan.index!.indexId : undefined;
+    const isTable = plan.scanKind === "table";
+    const kind = isTable ? 0 : plan.index!.kind === "local" ? plan.index!.indexId : undefined;
     const accepts = kind === undefined ? undefined : (key: Uint8Array) => matchesDataHeader(key, plan.table.tableId, kind);
     const { maxOverlayBytes } = this.options;
+    // 敵対的 mid-slot16 分割で本体行とオーバーフローが別 Region に分かれた場合、右隣のオーバーフロー区間を同一 pinTs で補完する。
+    let extraOverflow: Map<string, Uint8Array> | undefined;
+    if (isTable) {
+      const mid = isMidSlotBoundary(region.span.endKey, plan.table.tableId);
+      if (mid !== null) {
+        const ovSpan = encodeOverflowSlotSpan(plan.table.tableId, mid.slot16);
+        const neighborParts = await visitRegions(this.services, [ovSpan], 1, async (nbRegion, nbSpans) => {
+          const nbSnap = await captureSnapshot(this.services, nbRegion, at, nbSpans, this.options, false);
+          return readR2OverflowMap(r2, nbSnap, nbSpans, maxOverlayBytes, faults);
+        });
+        extraOverflow = new Map();
+        for (const part of neighborParts) {
+          for (const [k, v] of part.value) extraOverflow.set(k, v);
+        }
+      }
+    }
     let repin = false;
     for (let attempt = 1; ; attempt++) {
       const snapshot = await captureSnapshot(this.services, region, at, spans, this.options, repin);
       const output = new PartitionOutput(plan);
       try {
         let chunks: AsyncIterable<SyncMvccReadable> | SyncMvccReadable[] = readR2Snapshot(r2, snapshot, {
-          spans, accepts, maxOverlayBytes, faults,
+          spans,
+          accepts,
+          includeOverflow: isTable,
+          extraOverflow,
+          maxOverlayBytes,
+          faults,
         });
         if (plan.reverse) {
           const all: SyncMvccReadable[] = [];

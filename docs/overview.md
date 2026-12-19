@@ -223,7 +223,10 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 
 | Limit | Value | Where |
 |---|---|---|
-| One commit's writes to one Region (encoded keys and values) | 2,200,000 bytes, one Durable Object SQLite value (`MAX_SQLITE_VALUE_BYTES`) | `src/storage/mvcc-store.ts` |
+| One commit's writes to one Region (encoded keys and values across multi-part WAL) | 16 MiB (`MAX_REGION_COMMIT_BYTES`) | `src/storage/mvcc-store.ts` |
+| One raw KV entry / WAL part (fits inside one Durable Object SQLite value with headroom) | 2,000,000 bytes (`MAX_SINGLE_KV_OP_BYTES`) | `src/storage/backend.ts` |
+| One TEXT or BLOB column (automatically externalized via co-located TOAST over 64 KiB, or when a row exceeds 512 KiB) | 12 MiB (`MAX_TOAST_VALUE_BYTES`) | `src/codec/toast.ts` |
+| One index key (local, global, or unique) | 64 KiB (`MAX_INDEX_KEY_BYTES`) | `src/codec/index-entry.ts` |
 | Memory of one operator that holds rows: hash aggregate, top-N, window, materialized subquery result, `RETURNING` buffer | 32 MiB (`DEFAULT_MAX_OPERATOR_BYTES`) | `src/exec/` |
 | Result of one distributed query | 24 MiB (`MAX_RESULT_BYTES`) | `src/mpp/query-do.ts` |
 | WAL versions merged onto one Region's `.sst` during a distributed scan | 32 MiB; past it the task rebuilds the `.sst` once and fails if the merge is still too large | `src/mpp/r2-snapshot.ts`, `src/mpp/mpp-executor.ts` |
@@ -238,12 +241,11 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 Parameter numbers run from `?1` to `?10000` (`MAX_PARAM_INDEX`, the counterpart of SQLite's
 `SQLITE_MAX_VARIABLE_NUMBER`); a larger number is an ordinary SQL error, decided by the text.
 
-Creating an index on an existing table inside a transaction counts its backfill against the first limit; outside a
-transaction the backfill runs in pages and has no such limit. A new table filled inside a transaction is written in
-batches before the commit, so the Drizzle table rebuild has no such limit either. FTS5 `f/` writes (postings, doclen,
-and stats stripes) also count against the 2,200,000-byte per-commit per-Region limit; bulk-loading an FTS5 table should
-batch commits (for example, keep each commit well under ~1 MB of indexed text, and a single full-replacement `UPDATE`
-stays under ~1.1 MB because of `MAX_FTS_OPS_BYTES_PER_ROW`).
+Creating an index on an existing table inside a transaction counts its backfill against the 16 MiB per-Region commit
+limit; outside a transaction the backfill runs in pages and has no such limit. A new table filled inside a transaction
+is written in batches before the commit, so the Drizzle table rebuild has no such limit either. FTS5 `f/` writes
+(postings, doclen, and stats stripes) and TOAST overflow chunks also count against the 16 MiB per-commit per-Region
+limit.
 
 Three intentional SQLite differences apply to FTS5 (none depends on placement): (1) `ALTER TABLE <fts> RENAME TO <col>`
 when `<col>` matches an existing column is rejected up front with `vtable constructor failed` rather than succeeding and
@@ -269,7 +271,9 @@ These numbers come from Cloudflare's documentation or were measured on local wor
 local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), not production.
 
 - **Value size.** One Durable Object SQLite value holds 2,200,000 bytes; one byte more fails with `string or blob too
-  big` (local, 2026-11-14). Cloudflare's table lists 2 MB, later 8 MB. D∞ keeps each WAL batch to one value.
+  big` (local, 2026-11-14). Cloudflare's table lists 2 MB, later 8 MB. D∞ splits commits larger than one value across
+  multi-part WAL rows (`wal_<gen>(seq, part)`) and externalizes TEXT/BLOB columns over 64 KiB (or rows over 512 KiB)
+  into 512 KiB co-located TOAST chunks in `overflow_latest`.
 - **Statements.** 100,000 bytes per statement and 100 bound parameters per Durable Object SQLite statement (local and
   documented). D∞ never sends user SQL to the Durable Object SQLite, so these do not limit user statements.
 - **Alarms and input gates.** A Durable Object has one alarm. While a storage operation runs, the input gate holds back
@@ -303,10 +307,10 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
-- **Formal models.** Eleven Quint models (`specs/`, Q1–Q11) are checked on every run with 144 checks: 127 TLC runs and 17
-  `quint test` runs. The TLC runs are exhaustive green runs, 79 red runs against 76 seeded bugs, and reachability
-  witnesses. For 49 of the 76 bugs, a fault switch puts the same bug into the code, and a deterministic simulator test
-  replays the model's counterexample with the switch off and on. For the other 27, a test drives the same ordering on
+- **Formal models.** Eleven Quint models (`specs/`, Q1–Q11) are checked on every run with 154 checks: 136 TLC runs and 18
+  `quint test` runs. The TLC runs are exhaustive green runs, 85 red runs against 81 seeded bugs, and reachability
+  witnesses. For 50 of the 81 bugs, a fault switch puts the same bug into the code, and a deterministic simulator test
+  replays the model's counterexample with the switch off and on. For the other 31, a test drives the same ordering on
   the fixed code only. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives
   every RPC delay, duplicate, drop and restart from a seed, so a failing seed reproduces exactly.

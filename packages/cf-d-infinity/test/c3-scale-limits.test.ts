@@ -357,10 +357,21 @@ describe("[C3-3] 行の値が大きくても、1 回の RPC は約 1 MiB に収�
     const { c } = ddlCluster({ regions: 1 });
     try {
       await c.run(seeded(c, 4, 1_500_000));
-      const { tableId } = c.meta.getCatalog().tablesByFoldedName.get("t")!;
+      // TOAST により SQL 本体行は小さくなるため、1 行で 1 MiB を超える生 KV エントリを別 tableId=99 に書いて scan 上限を直接検証する。
+      const rawSpan = encodeDataTableSpan(99);
+      const rawVal = new Uint8Array(1_500_000).fill(0x78);
+      for (let i = 0; i < 4; i++) {
+        await c.run((async () => {
+          const tx = await c.newWorker().begin();
+          const k = new Uint8Array(rawSpan.startKey.length + 2);
+          k.set(rawSpan.startKey, 0);
+          k[rawSpan.startKey.length + 1] = i + 1;
+          tx.stageWrites([{ kind: "put", key: k, value: rawVal }]);
+          await tx.commit();
+        })());
+      }
       const r = c.region("r0");
-      const span = encodeDataTableSpan(tableId);
-      const req = { routeEpoch: 1, schemaEpoch: r.schemaEpoch, readTs: r.issue(), span };
+      const req = { routeEpoch: 1, schemaEpoch: r.schemaEpoch, readTs: r.issue(), span: rawSpan };
       const page = r.scan(req);
       expect(page.status === "ok" && page.value.length).toBe(1);
       const all = r.scan({ ...req, maxBytes: Infinity });

@@ -1079,9 +1079,13 @@ export class RegionKernel {
       schemaEpoch: this.schemaEpoch,
     };
     const rows = from?.in === "outcomes" ? { latest: [], undo: [], bytes: 0, next: null } : store.exportPage(from, maxBytes);
-    const { latest, undo, next } = rows;
+    const { latest, overflowLatest, undo, overflowUndo, next } = rows;
+    const ov = {
+      ...(overflowLatest?.length ? { overflowLatest } : {}),
+      ...(overflowUndo?.length ? { overflowUndo } : {}),
+    };
     const outcomes: SnapshotRows["outcomes"] = [];
-    if (next) return { ...state, latest, undo, outcomes, next };
+    if (next) return { ...state, latest, undo, ...ov, outcomes, next };
     let { bytes } = rows;
     const end = from?.in === "outcomes" ? from.end : (this.db.exec("SELECT ifnull(max(rowid),0) AS n FROM ended_txns")[0]!.n as number);
     for (let after = from?.in === "outcomes" ? from.after : 0; ; ) {
@@ -1095,12 +1099,12 @@ export class RegionKernel {
       for (const r of ended) {
         const txId = r.tx_id as string;
         const size = txId.length + OUTCOME_OVERHEAD;
-        if (bytes && bytes + size > maxBytes) return { ...state, latest, undo, outcomes, next: { in: "outcomes", after, end } };
+        if (bytes && bytes + size > maxBytes) return { ...state, latest, undo, ...ov, outcomes, next: { in: "outcomes", after, end } };
         bytes += size;
         outcomes.push({ txId, commitTs: r.commit_ts as HlcBytes, endedAtMs: r.ended_at_ms as number });
         after = r.at as number;
       }
-      if (!ended.length) return { ...state, latest, undo, outcomes, next: null };
+      if (!ended.length) return { ...state, latest, undo, ...ov, outcomes, next: null };
     }
   }
 

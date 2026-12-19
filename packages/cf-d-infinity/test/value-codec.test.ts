@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  DATA_KIND_OVERFLOW,
   KEY_PREFIX_DATA,
   KEY_PREFIX_GLOBAL_INDEX,
   KEY_PREFIX_UNIQUE_INDEX,
@@ -22,6 +23,7 @@ import {
   encodeKeyValue,
   encodeLocalIndexKey,
   encodeLocalIndexPrefix,
+  encodeOverflowChunkKey,
   encodeUniqueIndexKey,
   encodeUniqueIndexPrefix,
   nextKeyAfter,
@@ -631,9 +633,12 @@ describe("Unified v2 keyspace builders (d/, g/, u/)", () => {
     expect(Array.from(span.endKey)).toEqual([0x64, 0x01, 0x02, 0x03, 0x05]);
     const inSpan = (s: { startKey: Uint8Array; endKey: Uint8Array }, k: Uint8Array) =>
       compareBytes(s.startKey, k) <= 0 && compareBytes(k, s.endKey) < 0;
+    const sampleBlob = new Uint8Array(16).fill(0xab);
     for (const s16 of [0, 1, 0x7fff, 0xffff]) {
       expect(inSpan(span, encodeDataRowKey(tableId, s16, [sqlInt(-5n)]))).toBe(true);
-      expect(inSpan(span, encodeLocalIndexKey(tableId, s16, 0xffff_ffff, [null], [sqlText("z")]))).toBe(true);
+      expect(inSpan(span, encodeLocalIndexKey(tableId, s16, 0xffff_fffe, [null], [sqlText("z")]))).toBe(true);
+      expect(() => encodeLocalIndexKey(tableId, s16, DATA_KIND_OVERFLOW, [null], [sqlText("z")])).toThrow(RangeError);
+      expect(inSpan(span, encodeOverflowChunkKey(tableId, s16, sampleBlob, 0))).toBe(true);
       expect(inSpan(encodeDataTableSpan(tableId + 1), encodeDataRowKey(tableId, s16, [sqlInt(1n)]))).toBe(false);
       expect(inSpan(encodeDataTableSpan(tableId - 1), encodeDataRowKey(tableId, s16, [sqlInt(1n)]))).toBe(false);
     }

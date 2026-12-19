@@ -286,8 +286,17 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
     const c = cluster();
     try {
       const { e } = await payloads(c, 8, text(300_000));
+      // TOAST 化で SQL 本体行が小さくなった後も、300 KB 生 KV 値に対する batchGet の 1 MiB 分割と予約遮断を直接検証する。
+      const keys = Array.from({ length: 8 }, (_, i) => encodeDataSlotPrefix(99, 0x9000 + i));
+      const bigVal = new Uint8Array(300_005).fill(7);
+      await c.run((async () => {
+        for (const k of keys) {
+          const tx = await c.newWorker().begin();
+          tx.stageWrites([{ kind: "put", key: k, value: bigVal }]);
+          await tx.commit();
+        }
+      })());
       const region = c.region("r0");
-      const keys = Array.from({ length: 8 }, (_, i) => rowKey(c, i + 1));
       const req = { routeEpoch: 1, schemaEpoch: region.schemaEpoch };
       const prepared = region.prepare2pc({
         ...req, txId: "blocker", readSpans: [], expiresAtMs: c.rt.now() + 1e6, writeOps: [{ kind: "delete", key: keys[7]! }, { kind: "put", key: keys[1]!, value: Uint8Array.of(0) }],
@@ -304,7 +313,7 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
       expect(read(keys.slice(5))).toMatchObject({ status: "blocked_by_intent" });
       region.finalize2pc({ txId: "blocker", decision: "abort" });
       // 行のないキーも 1 件として数え、値の位置は尋ねたキーの位置とずれない。
-      const missing = rowKey(c, 999);
+      const missing = encodeDataSlotPrefix(99, 0x9fff);
       const mixed = read([missing, keys[0]!, missing, keys[1]!]);
       expect(mixed.status === "ok" && mixed.value.map((v) => v && v.length > 300_000)).toEqual([null, true, null, true]);
       expect(read([])).toMatchObject({ status: "ok", value: [] });
@@ -320,9 +329,16 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
   it("予約を見ない故障 (readThroughIntent) の下でも、batchGet は少なくとも 1 件を返して必ず先へ進む", async () => {
     const c = cluster({ faults: { readThroughIntent: true } });
     try {
-      await payloads(c, 8, text(300_000));
+      const keys = Array.from({ length: 8 }, (_, i) => encodeDataSlotPrefix(99, 0x9000 + i));
+      const bigVal = new Uint8Array(300_005).fill(7);
+      await c.run((async () => {
+        for (const k of keys) {
+          const tx = await c.newWorker().begin();
+          tx.stageWrites([{ kind: "put", key: k, value: bigVal }]);
+          await tx.commit();
+        }
+      })());
       const region = c.region("r0");
-      const keys = Array.from({ length: 8 }, (_, i) => rowKey(c, i + 1));
       const res = region.batchGet({ routeEpoch: 1, schemaEpoch: region.schemaEpoch, readTs: region.issue(), keys });
       expect(res.status === "ok" && res.value.length).toBe(3);
     } finally {

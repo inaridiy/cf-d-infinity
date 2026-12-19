@@ -21,11 +21,19 @@ import {
   encodeUniqueIndexKey,
   slot16Of,
 } from "./key";
-import { decodeRow, encodeRow } from "./row";
+import {
+  decodeRow,
+  decodeRawRow,
+  encodeRow,
+  type RawRowValue,
+} from "./row";
 import type { IndexSchema, TableSchema } from "../contracts/phase1";
-import { ConflictError, PredicateEvalError, SnapshotTooOldError } from "../errors";
+import { ConflictError, PredicateEvalError, ResourceLimitError, SnapshotTooOldError } from "../errors";
 import { evalExprSync, toSqliteBool } from "../sql/expr";
 import type { SqlValue } from "../value";
+
+/** 索引キー単体の最大バイト数 (64 KiB)。超えれば配置非依存に ResourceLimitError を返す (Q11)。 */
+export const MAX_INDEX_KEY_BYTES = 64 * 1024;
 
 /** 索引エントリ 1 件のキーと値。 */
 export interface IndexEntryEncoding {
@@ -41,6 +49,21 @@ export interface IndexEntryEncoding {
 /** 物理スロット `slot` の値。行がそのスロットを持たなければ (`ADD COLUMN` 前の行) カタログの既定値。 */
 export function slotValueOrDefault(table: TableSchema, decoded: readonly SqlValue[], slot: number): SqlValue {
   return slot < decoded.length ? decoded[slot]! : (table.physicalSlots[slot]?.defaultValue ?? null);
+}
+
+/** 物理スロット `slot` の生値 (`ToastPointer` 含む)。行がそのスロットを持たなければカタログ既定値。 */
+export function rawSlotValueOrDefault(table: TableSchema, decoded: readonly RawRowValue[], slot: number): RawRowValue {
+  return slot < decoded.length ? decoded[slot]! : (table.physicalSlots[slot]?.defaultValue ?? null);
+}
+
+/** データ行の値を物理全スロットへ生復号する (`ToastPointer` を水和せずに保持)。 */
+export function decodeFullRawTableRow(table: TableSchema, encodedRow: Uint8Array): RawRowValue[] {
+  const decoded = decodeRawRow(encodedRow);
+  const slotCount = table.physicalSlots.length;
+  if (decoded.length === slotCount) return decoded;
+  const out: RawRowValue[] = new Array(slotCount);
+  for (let i = 0; i < slotCount; i++) out[i] = rawSlotValueOrDefault(table, decoded, i);
+  return out;
 }
 
 /** データ行の値を物理全スロットへ復号する。末尾の欠けたスロットは `physicalSlots[i].defaultValue` で補う。 */
@@ -115,22 +138,23 @@ export function encodeIndexKeyAndPayload(
   const hasNull = idxVals.some((v) => v === null || (v.tag === "real" && Number.isNaN(v.value)));
   const tail = [idxVals, pkVals, idxDirs, pkDirs, idxColls, pkColls] as const;
 
+  let key: Uint8Array;
+  let value: Uint8Array;
   if (index.kind === "local") {
     const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
-    return {
-      key: encodeLocalIndexKey(table.tableId, slot, index.indexId, ...tail),
-      value: encodeRow(idxVals),
-      hasNull,
-    };
+    key = encodeLocalIndexKey(table.tableId, slot, index.indexId, ...tail);
+    value = encodeRow(idxVals);
+  } else if (index.kind === "global") {
+    key = encodeGlobalIndexKey(table.tableId, index.indexId, ...tail);
+    value = encodeRow(idxVals);
+  } else {
+    key = encodeUniqueIndexKey(table.tableId, index.indexId, ...tail);
+    value = encodeRow([...idxVals, ...pkVals]);
   }
-  if (index.kind === "global") {
-    return { key: encodeGlobalIndexKey(table.tableId, index.indexId, ...tail), value: encodeRow(idxVals), hasNull };
+  if (key.byteLength > MAX_INDEX_KEY_BYTES) {
+    throw new ResourceLimitError(`index key exceeds ${MAX_INDEX_KEY_BYTES} bytes`);
   }
-  return {
-    key: encodeUniqueIndexKey(table.tableId, index.indexId, ...tail),
-    value: encodeRow([...idxVals, ...pkVals]),
-    hasNull,
-  };
+  return { key, value, hasNull };
 }
 
 function pkValuesOf(table: TableSchema, rowSlots: readonly SqlValue[]): SqlValue[] {
