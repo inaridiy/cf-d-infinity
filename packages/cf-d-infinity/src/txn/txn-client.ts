@@ -21,7 +21,8 @@ import type {
   TxnHandle,
   WriteOp,
 } from "../contracts/phase1";
-import { CommitOutcomeUnknownError, ConflictError, NotOwnerError, RetryableSplitError, SqlError, StaleSchemaError } from "../errors";
+import { CommitOutcomeUnknownError, ConflictError, NotOwnerError, ResourceLimitError, RetryableSplitError, SqlError, StaleSchemaError } from "../errors";
+import { uvarintSize } from "../codec/row";
 import {
   compareHlc,
   decodeHlc,
@@ -44,7 +45,8 @@ import {
   type Snapshot,
 } from "../region/region-kernel";
 import { sleep, type Runtime } from "../runtime";
-import { inSpan as contains } from "../storage/mvcc-store";
+import { MAX_REGION_COMMIT_BYTES, MAX_SINGLE_KV_OP_BYTES } from "../storage/backend";
+import { encodedWriteOpBytes, inSpan as contains } from "../storage/mvcc-store";
 import { sqlInt } from "../value";
 import { assertReroutable, clip, drainPool, maxTs, MAX_REGION_CONCURRENCY, pushToResolve, rerouteDelayMs } from "./fan-out";
 import type { TxRpc } from "./txdo";
@@ -1067,8 +1069,84 @@ class DistributedTxnHandle implements TxnHandle {
     const outcome = await this.services.rpc(this.ownerOf(key).regionId, "outcome", txId);
     return outcome?.decision === "commit" ? outcome.commitTs : undefined;
   }
-  private async commitOne(txId: string, { regionId, req }: Participant): Promise<HlcBytes> {
-    const { commitTs } = await this.resolving(() => this.services.rpc(regionId, "commit1pc", { ...req, txId }));
+  /**
+   * 1 Region への書込合計が `STAGE_BATCH_BYTES` (1 MiB) を超え複数チャンクになる参加者だけ、`commit()` 内で事前に
+   * `stageWriteChunk` へ分割送出し、`commit1pc` / `prepare2pc` のペイロードを抑える (Q11)。
+   * `SAVEPOINT` や DML 実行中には呼ばず、16 MiB コミット上限や 2 MB 単一 Op 上限は送出前に決定的に拒否する。
+   */
+  private async stageLargeParticipants(
+    txId: string,
+    parts: readonly Participant[],
+    expiresAtMs: number,
+  ): Promise<Participant[]> {
+    const out: Participant[] = [];
+    const jobs: { regionId: string; routeEpoch: number; schemaEpoch: number; chunkIdx: number; writeOps: WriteOp[] }[] = [];
+    for (const part of parts) {
+      const { writeOps } = part.req;
+      if (!writeOps.length) {
+        out.push(part);
+        continue;
+      }
+      let totalPayload = 0;
+      for (const op of writeOps) {
+        const opBytes = encodedWriteOpBytes(op);
+        if (1 + opBytes > MAX_SINGLE_KV_OP_BYTES)
+          throw new ResourceLimitError("Region KV write exceeds single-value SQLite BLOB limit");
+        totalPayload += opBytes;
+        if (totalPayload > MAX_REGION_COMMIT_BYTES)
+          throw new ResourceLimitError("Region commit batch exceeds 16 MiB limit");
+      }
+      if (uvarintSize(writeOps.length * 2) + totalPayload <= STAGE_BATCH_BYTES) {
+        out.push(part);
+        continue;
+      }
+      const chunks: WriteOp[][] = [];
+      let cur: WriteOp[] = [];
+      let curPayload = 0;
+      for (const op of writeOps) {
+        const opBytes = encodedWriteOpBytes(op);
+        const nextHeader = uvarintSize((cur.length + 1) * 2);
+        if (cur.length > 0 && nextHeader + curPayload + opBytes > STAGE_BATCH_BYTES) {
+          chunks.push(cur);
+          cur = [];
+          curPayload = 0;
+        }
+        cur.push(op);
+        curPayload += opBytes;
+      }
+      if (cur.length > 0) chunks.push(cur);
+      if (chunks.length <= 1) {
+        // 単一 Op が 1 MiB 超〜2 MB 以下の場合は 1 チャンクのままインライン送信する。
+        out.push(part);
+        continue;
+      }
+      chunks.forEach((chunkOps, chunkIdx) => {
+        jobs.push({
+          regionId: part.regionId,
+          routeEpoch: part.req.routeEpoch,
+          schemaEpoch: part.req.schemaEpoch,
+          chunkIdx,
+          writeOps: chunkOps,
+        });
+      });
+      out.push({
+        regionId: part.regionId,
+        req: { ...part.req, writeOps: [], stagedChunkCount: chunks.length },
+      });
+    }
+    if (jobs.length) {
+      await drainPool(jobs, MAX_REGION_CONCURRENCY, async ({ regionId, routeEpoch, schemaEpoch, chunkIdx, writeOps }) => {
+        await this.current(() =>
+          this.services.rpc(regionId, "stageWriteChunk", { routeEpoch, schemaEpoch, txId, chunkIdx, writeOps, expiresAtMs }),
+        );
+      });
+    }
+    return out;
+  }
+  private async commitOne(txId: string, part: Participant): Promise<HlcBytes> {
+    const expiresAtMs = this.services.runtime.now() + this.intentTtlMs;
+    const [staged] = await this.stageLargeParticipants(txId, [part], expiresAtMs);
+    const { commitTs } = await this.resolving(() => this.services.rpc(staged!.regionId, "commit1pc", { ...staged!.req, txId }));
     return commitTs;
   }
   private async commitMany(txId: string, parts: Participant[], candidate?: string): Promise<HlcBytes> {
@@ -1076,10 +1154,11 @@ class DistributedTxnHandle implements TxnHandle {
     const expiresAtMs = runtime.now() + this.intentTtlMs;
     const epoch = this.published.schemaEpoch;
     const ddl = candidate !== undefined;
-    await tx.register(txId, this.readTs, parts.map((p) => p.regionId), expiresAtMs, ddl);
+    const stagedParts = await this.stageLargeParticipants(txId, parts, expiresAtMs);
+    await tx.register(txId, this.readTs, stagedParts.map((p) => p.regionId), expiresAtMs, ddl);
     return this.settle(txId, async () => {
       if (ddl) await this.resolving(() => meta.reserveDdl(txId, epoch, candidate));
-      return this.prepareAll(txId, parts, { ddl, expiresAt: async () => expiresAtMs });
+      return this.prepareAll(txId, stagedParts, { ddl, expiresAt: async () => expiresAtMs });
     });
   }
   /** 全参加者を予約し、どの予約の時刻よりも後の時刻を返す。 */
@@ -1165,9 +1244,11 @@ class DistributedTxnHandle implements TxnHandle {
         await expiresAt();
         await this.current(() => rpc(regionId, "stageUnpublishedBatch", { ...req, txId }));
       });
+      // 公開済みの既存表に対する書込が 1 MiB を超える場合も、commit 内の事前ステージングで 16 MiB まで扱う。
+      const stagedParts = await this.stageLargeParticipants(txId, parts, await expiresAt());
       // 予約は全 Region で排他なので、他の取引の短い 2PC に当たりやすい。長い移行を無駄にしないよう、決着を少し待つ。
       // 相手は待たずに諦めるので、待ち合う輪はできない。
-      return this.prepareAll(txId, parts, { ddl: true, expiresAt, wait: true });
+      return this.prepareAll(txId, stagedParts, { ddl: true, expiresAt, wait: true });
     }).catch(async (e: unknown) => {
       // 掃除の記録は、全 Region が中止を記録した後にだけできる。ここで消し切れなくても、MetaDO のアラームが続ける。
       if (early.length) await this.onlineDdl.sweepDroppedTables().catch(() => {});

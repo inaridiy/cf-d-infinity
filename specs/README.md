@@ -14,6 +14,8 @@ v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋�
 | `q7_composite_system.qnt` | **複合モデル**：`TxDO 2PC × Read/Write Intent × P→L,R Split × DDL (F1 の 2 版の窓と非オンライン) × DO 再起動 × 1PC の再送` の同時検証 | Phase 0・2 検査対象 |
 | `q8_mpp_exchange.qnt` | MPP の再実行時の冪等性、結果の原子的な公開、R2 Exchange の GC | Phase 3 検査対象 |
 | `q9_txn_staged_ddl.qnt` | 明示的な取引の中の DDL。Drizzle の表の作り直し (`CREATE → INSERT SELECT → DROP → RENAME`) の確定と中止 | Phase 3 検査対象 |
+| `q10_fts_bm25.qnt` | FTS5 `f/` 転置索引 (posting・doclen・16 ストライプ統計) の 2PC 原子更新・直列化読取・Split 跨ぎ掃除 | 検査対象 |
+| `q11_multipart_wal_toast.qnt` | Multi-part WAL (`wal_<gen>(seq, part)`)・`commit()` 限定事前ステージ (`staged_writes`)・`latest.seq <= flushedSeq` による定数メモリ墓標回収 | 検査対象 |
 
 ## 実行方法
 
@@ -32,8 +34,8 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
   打ち切るので、表示される状態数はワーカーの実行順で変わる。
 - **test** は `quint test` で各モデル内の決定的な実行列を検査する。検査器の異常終了、反例の欠落、
   テスト 0 件はいずれも失敗となる。
-- Q2、Q7 と Q8、Q4 と Q9、Q10 の 4 組は、残りのモデルと並行して検査し、結果を最後に表示する。
-  全 136 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
+- Q2、Q7 と Q8、Q4 と Q9、Q10 と Q11 の 4 組は、残りのモデルと並行して検査し、結果を最後に表示する。
+  全 144 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
 
 全探索の状態数と TLC の実行時間は次のとおり。時間は、上の全件検査の中で他の組と並行して測った。
 
@@ -56,6 +58,7 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 | `q9_txn_staged_ddl` | 105,632 | 4.3 秒 |
 | `q10_fts_bm25` | 84,447 | 11 秒 |
 | `q10_fts_drop_sweep` | 300 | 6 秒 |
+| `q11_multipart_wal` | 1,300 | 0.7 秒 |
 
 単独で確認する場合は Java と Quint を PATH に置いて次のように実行する。最後の例は反例の手順を表示して非 0 で終了する。
 
@@ -647,3 +650,7 @@ M は次の順に進む。どの時点で中止しても、Worker が消えて�
 | `q9_red_concurrent_ddl_race` | `atomicSchemaAndData`、`schemaMonotonic` | `pending_ddl` の排他だけを外し、オンライン DDL と同じ epoch を公開して一方の変更を失う |
 | `q9_red_reuse_rolled_back_id` | `atomicSchemaAndData` | 中止した取引の `tableId` を次の表に使い、残った行が現れるか、掃除が新しい行を消す |
 | `q9_red_late_staged_write` | `cleanRollback` | 中止を記録した Region が遅れて届いた書込を受け付け、どの表にも属さない行が残る |
+| `q11_red_partial_wal_part_flush` | `walPartsComplete` | R2 フラッシュで `part = 0` だけを読み、後続パートの書込を欠損させる |
+| `q11_red_commit_missing_staged_chunk` | `atomicMultiPartApply` | 事前ステージチャンクの欠損を検査せず部分適用する |
+| `q11_red_gc_prepared_staged_chunk` | `atomicMultiPartApply` | `prepared` 保護中の `staged_writes` を TTL GC で消して `finalize2pc` の書込を欠損させる |
+| `q11_red_gc_unflushed_tombstone` | `tombstoneFlushedBeforeGc` | `latest.seq <= flushedSeq` を検査せず R2 未到達の墓標を回収する |

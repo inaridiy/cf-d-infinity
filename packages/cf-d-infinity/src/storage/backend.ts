@@ -1,5 +1,17 @@
-// docs/overview.md に記した workerd 実測の単一 BLOB 上限。WAL は 1 バッチを 1 BLOB に束縛する。
+// docs/overview.md に記した workerd 実測の単一 BLOB 上限。
 export const MAX_SQLITE_VALUE_BYTES = 2_200_000;
+/**
+ * 単一 KV 書込 (キー + 値) のエンコード上限。SQLite レコードヘッダや他列のオーバヘッドを考慮し、
+ * workerd の 2.2 MB 上限に対して 200 KB の余白を残して決定的に ResourceLimitError を返す。
+ */
+export const MAX_SINGLE_KV_OP_BYTES = 2_000_000;
+/** multi-part WAL (`wal_<gen>(seq, part)`) および `staged_writes` の 1 パートあたりの目安上限 (1 MiB)。 */
+export const WAL_PART_TARGET_BYTES = 1 << 20;
+/**
+ * 1 コミットあたり 1 Region に適用できる書込合計の上限 (16 MiB)。
+ * DO の RPC 上限 (32 MiB) の半分に抑え、`readUnflushedWal` と `applyReplay` を確実に収める。
+ */
+export const MAX_REGION_COMMIT_BYTES = 16 << 20;
 
 export type SqlBinding = Uint8Array | number | string | null;
 export type SqlRow = Record<string, SqlBinding>;

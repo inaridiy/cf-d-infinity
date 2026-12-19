@@ -1701,4 +1701,60 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
     await expect(s2.close()).rejects.toThrow("remote close failed");
     expect(disposedErr).toBe(1);
   });
+
+  it("DINF-R3a (workerd): > 4 MiB 単一トランザクションが成功し、2,199,990 B 単一行は生 SQLITE_TOOBIG でなく ResourceLimitError になる", { timeout: 60_000 }, async () => {
+    const server = await bundle({
+      stdin: {
+        resolveDir: root,
+        loader: "ts",
+        contents: `
+          import { connectLocal } from "./src/cloudflare";
+          import { ResourceLimitError } from "./src/errors";
+          export { DinfDatabase, DinfMeta, DinfMppExecutor, DinfQuery, DinfRegion, DinfSession, DinfTx } from "./src/cloudflare";
+          export default {
+            async fetch(_req: Request, env: Parameters<typeof connectLocal>[0]) {
+              const db = connectLocal(env);
+              await db.prepare("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL)").run();
+              const body500k = "a".repeat(500_000);
+              await db.transaction(async (tx) => {
+                for (let i = 1; i <= 10; i++) {
+                  await tx.prepare("INSERT INTO docs (id, body) VALUES (?, ?)").bind(i, body500k).run();
+                }
+              });
+              const agg = await db.prepare("SELECT count(*) AS cnt, sum(length(body)) AS total FROM docs").first();
+              let boundaryErr = "none";
+              try {
+                await db.prepare("INSERT INTO docs (id, body) VALUES (?, ?)").bind(99, "b".repeat(2_199_990)).run();
+              } catch (e: unknown) {
+                boundaryErr = e instanceof ResourceLimitError ? "ResourceLimitError" : String(e);
+              }
+              return Response.json({ agg, boundaryErr });
+            },
+          };
+        `,
+      },
+    });
+    const mf = new Miniflare({
+      modules: true,
+      script: server,
+      compatibilityDate: "2026-07-01",
+      durableObjects: {
+        DINF_REGION: { className: "DinfRegion", useSQLite: true },
+        DINF_TX: { className: "DinfTx", useSQLite: true },
+        DINF_META: { className: "DinfMeta", useSQLite: true },
+        DINF_SESSION: { className: "DinfSession", useSQLite: true },
+      },
+      r2Buckets: ["DINF_R2"],
+    });
+    try {
+      const res = await mf.dispatchFetch("http://dinf.test/");
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        agg: { cnt: 10, total: 5_000_000 },
+        boundaryErr: "ResourceLimitError",
+      });
+    } finally {
+      await mf.dispose();
+    }
+  });
 });

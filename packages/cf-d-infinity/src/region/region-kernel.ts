@@ -1,4 +1,4 @@
-import { compareBytes, decodeDataKeyHeader, decodeIndexKeyHeader, nextKeyAfter } from "../codec/key";
+import { bytesToHex, compareBytes, decodeDataKeyHeader, decodeIndexKeyHeader, nextKeyAfter } from "../codec/key";
 import type {
   CoprocessorExecResult,
   CoprocessorReq,
@@ -9,12 +9,13 @@ import type {
   RegionDescriptor,
   WriteOp,
 } from "../contracts/phase1";
-import { ConflictError, NotOwnerError, RetryableSplitError, StaleSchemaError } from "../errors";
+import { ConflictError, NotOwnerError, ResourceLimitError, RetryableSplitError, StaleSchemaError } from "../errors";
 import { compareHlc, decodeHlc, DEFAULT_MAX_CLOCK_OFFSET_MS, HlcClock, type Clock, type HlcBytes } from "../hlc";
-import type { SqliteKvBackend } from "../storage/backend";
+import { MAX_REGION_COMMIT_BYTES, type SqliteKvBackend } from "../storage/backend";
 import {
   decodeBatch,
   encodeBatch,
+  encodeBatchParts,
   lastWrites,
   MvccStore,
   type BackfillPin,
@@ -64,6 +65,10 @@ export interface RegionFaults extends StorageFaults {
   skipUnflushedTail?: boolean;
   /** Q6: 固定された .sst と WAL も R2 から回収する。 */
   gcDropsPinnedSst?: boolean;
+  /** Q11: stagedChunkCount 指定時にチャンク欠損の検査を省き、残存チャンクだけで部分適用する。 */
+  commitMissingStagedChunk?: boolean;
+  /** Q11: staged_writes の TTL GC で prepared 保護を外し、2PC 予約中のチャンクも回収する。 */
+  gcPreparedStagedChunk?: boolean;
 }
 /** hydrating は経路表に載る前の Split の子。公開前に誤って要求へ答えないよう active と区別する。 */
 export type Lifecycle = "hydrating" | "active" | "draining" | "frozen" | "retired";
@@ -171,10 +176,19 @@ export interface CommitRequest extends Epoch {
   minReadTs?: HlcBytes;
   readSpans: readonly KeySpan[];
   writeOps: readonly WriteOp[];
+  /** `stageWriteChunk` で事前送出したチャンク数 (0 または省略時はインライン `writeOps` のみ)。 */
+  stagedChunkCount?: number;
 }
 export interface PrepareRequest extends CommitRequest {
   expiresAtMs: number;
   newSchemaEpoch?: number;
+}
+/** `commit()` 開始後に 1 MiB を超える書込を分割して事前送出する 1 チャンク (Q11)。 */
+export interface StagedWriteChunkRequest extends Epoch {
+  txId: string;
+  chunkIdx: number;
+  writeOps: readonly WriteOp[];
+  expiresAtMs: number;
 }
 export interface BackfillBatch extends Epoch {
   backfillId: string;
@@ -329,6 +343,8 @@ export class RegionKernel {
       db.exec("CREATE INDEX IF NOT EXISTS by_span ON intents(start_key,end_key)");
       db.exec(`CREATE TABLE IF NOT EXISTS ended_txns(tx_id TEXT PRIMARY KEY, outcome TEXT, commit_ts BLOB,
         ended_at_ms INTEGER NOT NULL)`);
+      db.exec(`CREATE TABLE IF NOT EXISTS staged_writes(tx_id TEXT NOT NULL, chunk_idx INTEGER NOT NULL,
+        batch BLOB NOT NULL, expires_at_ms INTEGER NOT NULL, PRIMARY KEY(tx_id,chunk_idx))`);
       db.exec("CREATE TABLE IF NOT EXISTS retired_ancestors(region_id TEXT PRIMARY KEY, forget_after_ms INTEGER NOT NULL)");
     });
     const span = this.store.meta("region_span");
@@ -656,20 +672,102 @@ export class RegionKernel {
     });
   }
 
+  /**
+   * 大規模コミットの書込を `commit()` 開始後に分割して `staged_writes` へ事前送出する (Q11)。
+   * - `SAVEPOINT` / DML 中には呼ばず、確定時にだけ使う。
+   * - 同一 `(txId, chunkIdx)` の再送は冪等に上書きする。既に確定済みの再送は無視して後続 `commit1pc` の冪等応答へ譲る。
+   * - Drain / Freeze 中は `RetryableSplitError` で拒否し、未 `prepare` の放置チャンクは Split Drain を止めない。
+   */
+  stageWriteChunk(req: StagedWriteChunkRequest): void {
+    this.atomic(() => {
+      this.alive();
+      const prior = this.ended(req.txId);
+      if (prior?.decision === "commit") return;
+      if (prior) throw new ConflictError("transaction ended");
+      if (this.prepared(req.txId)) throw new ConflictError("transaction already prepared");
+      this.accept(true);
+      if (!Number.isSafeInteger(req.chunkIdx) || req.chunkIdx < 0) throw new RangeError("invalid chunkIdx");
+      if (!req.writeOps.length) throw new RangeError("empty staged write chunk");
+      this.check(req, req.writeOps.map((op) => point(op.key)));
+      const encoded = encodeBatch(req.writeOps);
+      const existingBytes = this.db.exec(
+        "SELECT ifnull(sum(length(batch)),0) AS n FROM staged_writes WHERE tx_id=? AND chunk_idx<>?",
+        req.txId,
+        req.chunkIdx,
+      )[0]!.n as number;
+      if (existingBytes + encoded.byteLength > MAX_REGION_COMMIT_BYTES + 4096)
+        throw new ResourceLimitError("Region commit batch exceeds 16 MiB limit");
+      this.db.exec(
+        "INSERT OR REPLACE INTO staged_writes VALUES(?,?,?,?)",
+        req.txId,
+        req.chunkIdx,
+        encoded,
+        req.expiresAtMs,
+      );
+    });
+  }
+
+  private loadStagedOps(txId: string, stagedChunkCount: number): WriteOp[] {
+    if (!Number.isSafeInteger(stagedChunkCount) || stagedChunkCount < 0)
+      throw new RangeError("invalid stagedChunkCount");
+    if (stagedChunkCount === 0) return [];
+    const rows = this.db.exec(
+      "SELECT chunk_idx, batch FROM staged_writes WHERE tx_id=? ORDER BY chunk_idx",
+      txId,
+    );
+    if (
+      !this.faults.commitMissingStagedChunk &&
+      (rows.length !== stagedChunkCount || rows.some((r, i) => r.chunk_idx !== i))
+    ) {
+      throw new ConflictError("staged write chunk missing");
+    }
+    return rows.flatMap((r) => decodeBatch(r.batch as Uint8Array));
+  }
+
+  /**
+   * 期限切れの未予約 `staged_writes` を回収する (Q11)。
+   * `prepared` に登録済みの取引のチャンクは `finalize2pc` が消費するまで保護する。
+   */
+  gcStagedWrites(nowMs = this.clock.now()): number {
+    this.present();
+    return this.store.transact(() => {
+      const before = this.db.exec("SELECT count(*) AS n FROM staged_writes")[0]!.n as number;
+      if (this.faults.gcPreparedStagedChunk) {
+        this.db.exec("DELETE FROM staged_writes WHERE expires_at_ms<=?", nowMs);
+      } else {
+        this.db.exec(
+          "DELETE FROM staged_writes WHERE expires_at_ms<=? AND tx_id NOT IN (SELECT tx_id FROM prepared)",
+          nowMs,
+        );
+      }
+      const after = this.db.exec("SELECT count(*) AS n FROM staged_writes")[0]!.n as number;
+      return before - after;
+    });
+  }
+
+  hasStagedWrites(): boolean {
+    if (this.lifecycle === "retired") return false;
+    return !!this.db.exec("SELECT 1 FROM staged_writes LIMIT 1").length;
+  }
+
   commit1pc(req: CommitRequest): WriteResult<{ commitTs: HlcBytes }> {
     return this.atomic(() => {
       this.alive();
-      // 適用済みの再送には Drain・凍結中でも、水和で結果を継いだ子でも、最初と同じ答えを返す。
+      // 適用済みの再送には staged_writes 削除後・Drain・凍結中でも、水和で結果を継いだ子でも、最初と同じ答えを返す (Q11)。
       const prior = this.ended(req.txId);
       if (prior?.decision === "commit") return { ok: true, commitTs: prior.commitTs };
       if (prior || this.prepared(req.txId)) throw new ConflictError("transaction already registered");
       this.accept(true);
-      const writes = req.writeOps.map((op) => point(op.key));
+      const stagedOps = req.stagedChunkCount ? this.loadStagedOps(req.txId, req.stagedChunkCount) : [];
+      const allOps = stagedOps.length ? [...stagedOps, ...req.writeOps] : req.writeOps;
+      const ops = lastWrites(allOps);
+      const writes = ops.map((op) => point(op.key));
       this.check(req, [...req.readSpans, ...writes]);
       const check = this.validate(req, writes);
       if (!check.ok) return check;
       const commitTs = check.ts;
-      this.install(commitTs, req.writeOps, req.txId);
+      this.install(commitTs, ops, req.txId);
+      if (req.stagedChunkCount) this.db.exec("DELETE FROM staged_writes WHERE tx_id=?", req.txId);
       this.finish(req.txId, { decision: "commit", commitTs });
       return { ok: true, commitTs };
     });
@@ -687,7 +785,9 @@ export class RegionKernel {
       const prev = this.prepared(txId);
       if (prev) return { ok: true, prepTs: prev.prep_ts as HlcBytes };
       this.accept(true);
-      const ops = lastWrites(req.writeOps);
+      const stagedOps = req.stagedChunkCount ? this.loadStagedOps(txId, req.stagedChunkCount) : [];
+      const inlineOps = lastWrites(req.writeOps);
+      const ops = stagedOps.length ? lastWrites([...stagedOps, ...inlineOps]) : inlineOps;
       const writes = ops.map((op) => point(op.key));
       this.check(req, [...readSpans, ...writes]);
       // Q7 の DDL は全参加者で排他的に予約する。旧 epoch の予約は運ばない。
@@ -697,10 +797,11 @@ export class RegionKernel {
       const check = this.validate(req, writes, newSchemaEpoch !== undefined);
       if (!check.ok) return check;
       const prepTs = check.ts;
-      // intent 単体が収まっても、確定時の WAL 全体が上限を超えれば決定を配り切れない。
-      encodeBatch(ops);
+      // 確定時の multi-part WAL が単一 Op 上限および 16 MiB コミット上限に収まることを予約時に検証する。
+      encodeBatchParts(ops);
       this.db.exec("INSERT INTO prepared VALUES(?,?,?,?)", txId, prepTs, newSchemaEpoch ?? null, req.schemaEpoch);
-      const reserve = (s: KeySpan, op?: WriteOp) => {
+      const inlineKeys = stagedOps.length && inlineOps.length ? new Set(inlineOps.map((op) => bytesToHex(op.key))) : null;
+      const reserve = (s: KeySpan, op?: WriteOp, storeInline = true) => {
         this.db.exec(
           "INSERT OR IGNORE INTO intents VALUES(?,?,?,?,?,?,?)",
           txId,
@@ -708,12 +809,16 @@ export class RegionKernel {
           s.startKey,
           s.endKey,
           prepTs,
-          op ? encodeBatch([op]) : null,
+          op && storeInline ? encodeBatch([op]) : null,
           req.expiresAtMs,
         );
       };
       if (!this.faults.noReadIntent) for (const s of readSpans) reserve(s);
-      ops.forEach((op, i) => reserve(writes[i]!, op));
+      // 事前ステージ済みの書込は staged_writes に既に永続化されており、intents にはロック区間だけを書いて二重書込を避ける (Q11)。
+      ops.forEach((op, i) => {
+        const storeInline = !stagedOps.length || (inlineKeys !== null && inlineKeys.has(bytesToHex(op.key)));
+        reserve(writes[i]!, op, storeInline);
+      });
       return { ok: true, prepTs };
     });
   }
@@ -734,13 +839,18 @@ export class RegionKernel {
         if (!prep) return { decision: "commit", commitTs: req.commitTs };
         if (compareHlc(req.commitTs, prep.prep_ts as HlcBytes) <= 0) throw Error("invalid commit decision");
         this.hlc.witnessCommitted(req.commitTs);
-        const ops = this.db
-          .exec("SELECT mutations_blob FROM intents WHERE tx_id=? AND kind='write' ORDER BY start_key", txId)
+        const stagedOps = this.db
+          .exec("SELECT batch FROM staged_writes WHERE tx_id=? ORDER BY chunk_idx", txId)
+          .flatMap((r) => decodeBatch(r.batch as Uint8Array));
+        const inlineOps = this.db
+          .exec("SELECT mutations_blob FROM intents WHERE tx_id=? AND kind='write' AND mutations_blob IS NOT NULL ORDER BY start_key", txId)
           .flatMap((r) => decodeBatch(r.mutations_blob as Uint8Array));
+        const ops = stagedOps.length && inlineOps.length ? [...stagedOps, ...inlineOps] : stagedOps.length ? stagedOps : inlineOps;
         if (ops.length) this.install(req.commitTs, ops, txId);
         if (prep.next_epoch !== null) this.setSchemaEpoch(prep.next_epoch as number);
       }
-      // abort が遅延した prepare に先着しても終了印を残す。
+      // abort が遅延した prepare に先着しても終了印を残し、staged_writes も同時に解放する。
+      this.db.exec("DELETE FROM staged_writes WHERE tx_id=?", txId);
       this.db.exec("DELETE FROM intents WHERE tx_id=?", txId);
       this.db.exec("DELETE FROM prepared WHERE tx_id=?", txId);
       return this.finish(
@@ -1204,6 +1314,8 @@ export class RegionKernel {
         throw new ConflictError("region is not draining for this split");
       if (this.lifecycle === "draining") {
         if (this.drainBlockers().length) throw new ConflictError("active intents");
+        // 未 prepare の staged_writes は凍結時点で確定不能なので解放する (Q11)。
+        this.db.exec("DELETE FROM staged_writes");
         // 以後は読取も確定も受けない。再送と再起動の後も同じ下限を返せるよう、この時点の値を残す。
         this.store.setMeta("frozen_clock", this.hlc.current());
         if (this.faults.parentSelfUnfence) this.store.setMeta("frozen_at", this.clock.now());
@@ -1244,6 +1356,7 @@ export class RegionKernel {
     this.db.exec("DROP TABLE intents");
     this.db.exec("DROP TABLE prepared");
     this.db.exec("DROP TABLE ended_txns");
+    this.db.exec("DROP TABLE IF EXISTS staged_writes");
     this.db.exec("DROP TABLE retired_ancestors");
     this.store.retireInTransaction();
   }
@@ -1260,6 +1373,7 @@ export type RegionMethod =
   | "commit1pc"
   | "prepare2pc"
   | "finalize2pc"
+  | "stageWriteChunk"
   | "outcome"
   | "fenceSchemaEpoch"
   | "openSchemaEpoch"

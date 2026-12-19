@@ -303,9 +303,9 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
-- **Formal models.** Ten Quint models (`specs/`, Q1–Q10) are checked on every run with 136 checks: 120 TLC runs and 16
-  `quint test` runs. The TLC runs are exhaustive green runs, 75 red runs against 72 seeded bugs, and reachability
-  witnesses. For 45 of the 72 bugs, a fault switch puts the same bug into the code, and a deterministic simulator test
+- **Formal models.** Eleven Quint models (`specs/`, Q1–Q11) are checked on every run with 144 checks: 127 TLC runs and 17
+  `quint test` runs. The TLC runs are exhaustive green runs, 79 red runs against 76 seeded bugs, and reachability
+  witnesses. For 49 of the 76 bugs, a fault switch puts the same bug into the code, and a deterministic simulator test
   replays the model's counterexample with the switch off and on. For the other 27, a test drives the same ordering on
   the fixed code only. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives

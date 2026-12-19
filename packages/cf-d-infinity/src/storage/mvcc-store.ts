@@ -1,9 +1,16 @@
 import { bytesEqual, bytesToHex, compareBytes, nextKeyAfter } from "../codec/key";
-import { decodeRow, encodeRow } from "../codec/row";
+import { decodeRow, encodeRow, mergeEncodedRows, uvarintSize } from "../codec/row";
 import type { KeySpan, KvEntry, SyncKvCursor, SyncMvccReadable, WriteOp } from "../contracts/phase1";
 import { ConflictError, ResourceLimitError, SnapshotTooOldError } from "../errors";
 import { compareHlc, hlcMax, hlcZero, type HlcBytes } from "../hlc";
-import { MAX_SQLITE_VALUE_BYTES, type SqlBinding, type SqliteKvBackend, type SqlRow } from "./backend";
+import {
+  MAX_REGION_COMMIT_BYTES,
+  MAX_SINGLE_KV_OP_BYTES,
+  WAL_PART_TARGET_BYTES,
+  type SqlBinding,
+  type SqliteKvBackend,
+  type SqlRow,
+} from "./backend";
 
 export interface StorageFaults {
   flushByC?: boolean;
@@ -21,6 +28,10 @@ export interface StorageFaults {
   backfillClobbersDelete?: boolean;
   /** Q4: 一意索引の backfill が、読んだ後の版には負け、それより前の版は持ち主を確かめずに上書きする。 */
   uniqueBackfillMissesDup?: boolean;
+  /** Q11: multi-part WAL のフラッシュ読取で part = 0 だけを読み、後続パートを落とす。 */
+  partialWalPartFlush?: boolean;
+  /** Q11: 墓標回収で latest.seq <= flushedSeq の保護を外し、R2 未到達の墓標も回収する。 */
+  gcUnflushedTombstone?: boolean;
 }
 export interface StorageOptions {
   genMaxBatches?: number;
@@ -117,17 +128,60 @@ export function inSpan(span: KeySpan, key: Uint8Array) {
   return compareBytes(key, span.startKey) >= 0 && compareBytes(key, span.endKey) < 0;
 }
 
-// 既存の行形式でキーと値を交互に格納する。削除は NULL、長さ 0 の値は BLOB。
-export function encodeBatch(ops: readonly WriteOp[]): Uint8Array {
-  const batch = encodeRow(
+/** 1 件の WriteOp を `encodeRow` セルペアに符号化したときのバイト数 (先頭 colCount varint を除く)。 */
+export function encodedWriteOpBytes(op: WriteOp): number {
+  const keyBytes = 1 + uvarintSize(op.key.byteLength) + op.key.byteLength;
+  const valBytes = op.kind === "put" ? 1 + uvarintSize(op.value.byteLength) + op.value.byteLength : 1;
+  return keyBytes + valBytes;
+}
+
+function encodeBatchUnchecked(ops: readonly WriteOp[]): Uint8Array {
+  return encodeRow(
     ops.flatMap((op) => [
       { tag: "blob" as const, value: op.key },
       op.kind === "put" ? { tag: "blob" as const, value: op.value } : null,
     ]),
   );
-  if (batch.byteLength > MAX_SQLITE_VALUE_BYTES)
+}
+
+// 既存の行形式でキーと値を交互に格納する。削除は NULL、長さ 0 の値は BLOB。
+// 単一 BLOB 上限 (MAX_SINGLE_KV_OP_BYTES) に収まる小バッチ・単一 Op の符号化に使う。
+export function encodeBatch(ops: readonly WriteOp[]): Uint8Array {
+  const batch = encodeBatchUnchecked(ops);
+  if (batch.byteLength > MAX_SINGLE_KV_OP_BYTES)
     throw new ResourceLimitError("Region WAL batch exceeds SQLite BLOB limit");
   return batch;
+}
+
+/**
+ * 1 コミット分の WriteOp 列を、単一 BLOB 上限以下に収まる複数パート (`wal_<gen>(seq, part)`) へ分割して符号化する (Q11)。
+ * - 空バッチでも 1 パート (`[0x00]`) を返し、全 `seq` に必ず `part = 0` が存在することを保つ。
+ * - 単一 Op が `MAX_SINGLE_KV_OP_BYTES` を超えるか、合計が `MAX_REGION_COMMIT_BYTES` (16 MiB) を超えれば `ResourceLimitError`。
+ */
+export function encodeBatchParts(ops: readonly WriteOp[], targetPartBytes = WAL_PART_TARGET_BYTES): Uint8Array[] {
+  if (ops.length === 0) return [encodeRow([])];
+  const parts: Uint8Array[] = [];
+  let cur: WriteOp[] = [];
+  let curPayload = 0;
+  let totalPayload = 0;
+  for (const op of ops) {
+    const opBytes = encodedWriteOpBytes(op);
+    if (1 + opBytes > MAX_SINGLE_KV_OP_BYTES)
+      throw new ResourceLimitError("Region KV write exceeds single-value SQLite BLOB limit");
+    totalPayload += opBytes;
+    if (totalPayload > MAX_REGION_COMMIT_BYTES)
+      throw new ResourceLimitError("Region commit batch exceeds 16 MiB limit");
+    const nextHeader = uvarintSize((cur.length + 1) * 2);
+    if (cur.length > 0 && nextHeader + curPayload + opBytes > targetPartBytes) {
+      parts.push(encodeBatchUnchecked(cur));
+      cur = [];
+      curPayload = 0;
+    }
+    cur.push(op);
+    curPayload += opBytes;
+  }
+  if (cur.length > 0) parts.push(encodeBatchUnchecked(cur));
+  return parts;
 }
 
 export function decodeBatch(bytes: Uint8Array): WriteOp[] {
@@ -164,14 +218,34 @@ export class MvccStore implements SyncMvccReadable {
       this.reload();
       if (this.meta("lifecycle") === "retired") return;
       db.exec(
-        "CREATE TABLE IF NOT EXISTS latest(key BLOB PRIMARY KEY, commit_ts BLOB NOT NULL, born_ts BLOB NOT NULL, deleted INTEGER NOT NULL, value BLOB)",
+        "CREATE TABLE IF NOT EXISTS latest(key BLOB PRIMARY KEY, commit_ts BLOB NOT NULL, born_ts BLOB NOT NULL, deleted INTEGER NOT NULL, value BLOB, seq INTEGER NOT NULL DEFAULT 0)",
       );
       db.exec(`CREATE TABLE IF NOT EXISTS ssts(snapshot_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, page_index BLOB,
         keep_until_ms INTEGER NOT NULL)`);
       db.exec(`CREATE TABLE IF NOT EXISTS snapshot_pins(pin_id TEXT, region_id TEXT, pin_ts BLOB NOT NULL,
         expires_at_ms INTEGER NOT NULL, sst_id TEXT, sst_seq INTEGER, PRIMARY KEY(pin_id,region_id))`);
+      // 既存 DO の自動移行: 旧 latest (seq 列なし) / 旧 wal_<g> (part 列なし) を原子的かつ無損失で引き上げる。
+      if (this.meta("seq") !== undefined) {
+        const latestCols = db.exec("PRAGMA table_info(latest)");
+        if (!latestCols.some((c) => c.name === "seq")) {
+          db.exec("ALTER TABLE latest ADD COLUMN seq INTEGER NOT NULL DEFAULT 0");
+          // 未フラッシュ墓標を誤回収しないよう、既存の行は保守的に現在の seq 扱いとする。
+          db.exec("UPDATE latest SET seq=?", this.seq);
+        }
+        for (let g = this.oldest, end = this.active; g <= end; g++) {
+          const walCols = db.exec(`PRAGMA table_info(wal_${g})`);
+          if (walCols.length && !walCols.some((c) => c.name === "part")) {
+            db.exec(`ALTER TABLE wal_${g} RENAME TO wal_${g}_v1`);
+            db.exec(
+              `CREATE TABLE wal_${g}(seq INTEGER NOT NULL, part INTEGER NOT NULL, commit_ts BLOB NOT NULL, batch BLOB NOT NULL, tx_id TEXT, PRIMARY KEY(seq,part))`,
+            );
+            db.exec(`INSERT INTO wal_${g} SELECT seq,0,commit_ts,batch,tx_id FROM wal_${g}_v1`);
+            db.exec(`DROP TABLE wal_${g}_v1`);
+          }
+        }
+      }
       // 生きた行は索引に載らないので、通常の書込を増やさずに、回収の対象だけを時刻順に引ける。
-      db.exec("CREATE INDEX IF NOT EXISTS tombstones ON latest(commit_ts) WHERE deleted=1");
+      db.exec("CREATE INDEX IF NOT EXISTS tombstones ON latest(commit_ts,seq) WHERE deleted=1");
       if (this.meta("seq") === undefined) {
         for (const k of ["seq", "flushed_seq", "dropped_gen", "hlc_ceiling_ms"]) this.setMeta(k, 0);
         this.setMeta("lifecycle", "active");
@@ -233,7 +307,7 @@ export class MvccStore implements SyncMvccReadable {
       `CREATE TABLE undo_${g}(key BLOB, commit_ts BLOB, until_ts BLOB, deleted INTEGER, value BLOB, PRIMARY KEY(key,commit_ts))`,
     );
     this.db.exec(
-      `CREATE TABLE wal_${g}(seq INTEGER PRIMARY KEY, commit_ts BLOB NOT NULL, batch BLOB NOT NULL, tx_id TEXT)`,
+      `CREATE TABLE wal_${g}(seq INTEGER NOT NULL, part INTEGER NOT NULL, commit_ts BLOB NOT NULL, batch BLOB NOT NULL, tx_id TEXT, PRIMARY KEY(seq,part))`,
     );
     this.setMeta("active_gen", g);
     this.setMeta("gen_start", this.seq + 1);
@@ -251,7 +325,7 @@ export class MvccStore implements SyncMvccReadable {
       g = this.active;
     if (!Number.isSafeInteger(seq)) throw RangeError("seq overflow");
     const batch = lastWrites(ops);
-    const encoded = encodeBatch(batch);
+    const parts = encodeBatchParts(batch);
     for (const op of batch) {
       const prev = this.db.exec("SELECT commit_ts,born_ts FROM latest WHERE key=?", op.key)[0];
       if (prev) {
@@ -267,9 +341,19 @@ export class MvccStore implements SyncMvccReadable {
       }
       // 墓標を含む先の行があれば born_ts を引き継ぐ。行が無いか墓標を回収済みなら、この確定で生まれる。
       const bornTs = prev && !this.faults.wrongBornTs ? (prev.born_ts as HlcBytes) : commitTs;
-      this.putLatest({ key: op.key, commitTs, bornTs, value: op.kind === "put" ? op.value : null });
+      this.putLatest({ key: op.key, commitTs, bornTs, value: op.kind === "put" ? op.value : null }, seq);
     }
-    this.db.exec(`INSERT INTO wal_${g} VALUES(?,?,?,?)`, seq, commitTs, encoded, txId ?? null);
+    // 同一 seq の全パートを同一トランザクション内で同一世代へ書き、世代境界を跨がせない (Q11)。
+    for (let part = 0; part < parts.length; part++) {
+      this.db.exec(
+        `INSERT INTO wal_${g} VALUES(?,?,?,?,?)`,
+        seq,
+        part,
+        commitTs,
+        parts[part]!,
+        part === 0 ? (txId ?? null) : null,
+      );
+    }
     this.setMeta("seq", seq);
     if (seq - this.number("gen_start") + 1 >= this.genMax) this.createGeneration(g + 1);
     return seq;
@@ -382,14 +466,15 @@ export class MvccStore implements SyncMvccReadable {
     return { keys, next };
   }
 
-  private putLatest(r: LatestRow) {
+  private putLatest(r: LatestRow, seq: number) {
     this.db.exec(
-      "INSERT OR REPLACE INTO latest VALUES(?,?,?,?,?)",
+      "INSERT OR REPLACE INTO latest(key,commit_ts,born_ts,deleted,value,seq) VALUES(?,?,?,?,?,?)",
       r.key,
       r.commitTs,
       r.bornTs,
       r.value === null ? 1 : 0,
       r.value,
+      seq,
     );
   }
 
@@ -512,30 +597,62 @@ export class MvccStore implements SyncMvccReadable {
     let bytes = 0;
     let full = false;
     for (let g = this.oldest; g <= end && entries.length < limit && !full; g++) {
-      let count = limit - entries.length;
+      const remaining = limit - entries.length;
+      const summary = this.db.exec(
+        `SELECT seq, sum(length(batch)) AS size FROM wal_${g} WHERE seq>? GROUP BY seq ORDER BY seq LIMIT ?`,
+        after,
+        remaining,
+      );
+      if (!summary.length) continue;
+      let count = summary.length;
       if (maxBytes !== Infinity) {
-        // 大きなバッチを読む前に、載る件数を大きさだけで決める。
-        const sizes = this.db.exec(`SELECT length(batch) AS size FROM wal_${g} WHERE seq>? ORDER BY seq LIMIT ?`, after, count);
+        // 大きなバッチを読む前に、載る論理 seq 件数をパート合計サイズで決める。
         count = 0;
-        for (const { size } of sizes) {
+        for (const { size } of summary) {
           if ((full = bytes > 0 && bytes + (size as number) > maxBytes)) break;
           bytes += size as number;
           count++;
         }
         if (!count) continue;
       }
-      const rows = this.db.exec(`SELECT * FROM wal_${g} WHERE seq>? ORDER BY seq LIMIT ?`, after, count);
+      const firstSeq = summary[0]!.seq as number;
+      const lastSeq = summary[count - 1]!.seq as number;
+      const rows = this.db.exec(
+        `SELECT seq, part, commit_ts, batch, tx_id FROM wal_${g} WHERE seq>=? AND seq<=? ${this.faults.partialWalPartFlush ? "AND part=0 " : ""}ORDER BY seq, part`,
+        firstSeq,
+        lastSeq,
+      );
+      // 同一 seq の全パートを統合し、呼び出し側へは論理 1 エントリとして返す (R2 DWL2 形式と完全互換)。
+      let curSeq = -1;
+      let curCommitTs: HlcBytes | undefined;
+      let curTxId: string | null = null;
+      let curParts: Uint8Array[] = [];
+      const flushGroup = () => {
+        if (curSeq < 0) return;
+        const commitTs = curCommitTs!;
+        if (!(this.faults.flushByC && high && compareHlc(commitTs, high) <= 0)) {
+          entries.push({
+            seq: curSeq,
+            commitTs,
+            batch: mergeEncodedRows(curParts),
+            ...(curTxId === null ? {} : { txId: curTxId }),
+          });
+          high = commitTs;
+        }
+        curSeq = -1;
+        curParts = [];
+      };
       for (const row of rows) {
-        const commitTs = row.commit_ts as HlcBytes;
-        if (this.faults.flushByC && high && compareHlc(commitTs, high) <= 0) continue;
-        entries.push({
-          seq: row.seq as number,
-          commitTs,
-          batch: row.batch as Uint8Array,
-          ...(row.tx_id === null ? {} : { txId: row.tx_id as string }),
-        });
-        high = commitTs;
+        const seq = row.seq as number;
+        if (seq !== curSeq) {
+          flushGroup();
+          curSeq = seq;
+          curCommitTs = row.commit_ts as HlcBytes;
+          curTxId = row.tx_id as string | null;
+        }
+        curParts.push(row.batch as Uint8Array);
       }
+      flushGroup();
     }
     return entries;
   }
@@ -759,7 +876,7 @@ export class MvccStore implements SyncMvccReadable {
         throw new ConflictError("another snapshot is being hydrated");
       if (step.index < expected) return false;
       if (step.index !== expected) throw Error(`snapshot page gap: expected ${expected}, got ${step.index}`);
-      for (const r of step.latest) if (inSpan(clipSpan, r.key)) this.putLatest(r);
+      for (const r of step.latest) if (inSpan(clipSpan, r.key)) this.putLatest(r, step.seq);
       // 親も Split の子なら、水和と再生で重なった同じ旧版を 2 つの世代に持つことがある。
       const g = this.active;
       for (const r of step.undo)
@@ -800,42 +917,43 @@ export class MvccStore implements SyncMvccReadable {
     });
   }
 
-  private unflushed(columns: string): SqlRow[] {
-    const rows: SqlRow[] = [];
-    for (let g = this.oldest, end = this.active; g <= end; g++)
-      rows.push(...this.db.exec(`SELECT ${columns} FROM wal_${g} WHERE seq>? ORDER BY seq`, this.flushedSeq));
-    return rows;
-  }
   /** WAL がまだ R2 に届いていない取引。結果を捨てると、どこにも記録が残らない。 */
   unflushedTxIds(): Set<string> {
-    return new Set(this.unflushed("tx_id").map((r) => r.tx_id as string));
+    const ids = new Set<string>();
+    for (let g = this.oldest, end = this.active; g <= end; g++) {
+      for (const row of this.db.exec(
+        `SELECT tx_id FROM wal_${g} WHERE seq>? AND part=0 AND tx_id IS NOT NULL`,
+        this.flushedSeq,
+      )) {
+        ids.add(row.tx_id as string);
+      }
+    }
+    return ids;
   }
 
   /**
-   * 長命な Region の墓標を 1 回につき最大 limit 件まで回収する。対象は lowWater 以前の削除だけ。それより前の時刻の
-   * 読取は墓標を起点に旧版を探し、検証と Q4 の backfill は墓標を見て削除を知るので、この条件は省けない (Q1)。
-   * lowWater は別キーの上書きでも進むので、隠していた旧版が後の世代の undo に残ることはある。再挿入後の born_ts が
-   * それを除く。WAL が R2 に届いていない削除と、backfill (Q4) と走査 (Q6) の固定以降の墓標も残す。
+   * 長命な Region の墓標を 1 回につき最大 limit 件まで定数メモリで回収する (Q1・Q11)。
+   * 対象は `lowWater` 以前かつ `oldestPin()` 未満、さらに `latest.seq <= flushedSeq` (R2 到達済み) の削除だけ。
+   * WAL を一切読まずに SQLite の索引だけで判定するため、未フラッシュ multi-part WAL が大きくても DO メモリを圧迫しない。
    */
   gcTombstones(limit = 1024): number {
     return this.transact(() => {
-      const pending = new Set<string>();
-      for (const { batch } of this.unflushed("batch"))
-        for (const op of decodeBatch(batch as Uint8Array)) if (op.kind === "delete") pending.add(bytesToHex(op.key));
-      const dead = this.db.exec(
-        "SELECT key FROM latest WHERE deleted=1 AND commit_ts<=? AND commit_ts<? ORDER BY commit_ts LIMIT ?",
-        this.faults.gcTombstoneEarly ? hlcMax : this.lowWater,
-        this.oldestPin() ?? hlcMax,
-        limit + pending.size,
-      );
-      let removed = 0;
-      for (const { key } of dead) {
-        if (removed === limit) break;
-        if (pending.has(bytesToHex(key as Uint8Array))) continue;
-        this.db.exec("DELETE FROM latest WHERE key=?", key!);
-        removed++;
-      }
-      return removed;
+      const dead = this.faults.gcUnflushedTombstone
+        ? this.db.exec(
+            "SELECT key FROM latest WHERE deleted=1 AND commit_ts<=? AND commit_ts<? ORDER BY commit_ts LIMIT ?",
+            this.faults.gcTombstoneEarly ? hlcMax : this.lowWater,
+            this.oldestPin() ?? hlcMax,
+            limit,
+          )
+        : this.db.exec(
+            "SELECT key FROM latest WHERE deleted=1 AND commit_ts<=? AND commit_ts<? AND seq<=? ORDER BY commit_ts LIMIT ?",
+            this.faults.gcTombstoneEarly ? hlcMax : this.lowWater,
+            this.oldestPin() ?? hlcMax,
+            this.flushedSeq,
+            limit,
+          );
+      for (const { key } of dead) this.db.exec("DELETE FROM latest WHERE key=?", key!);
+      return dead.length;
     });
   }
 
