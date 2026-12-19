@@ -38,7 +38,7 @@ export interface InquireOptions {
 type Outcome =
   | { state: "committed"; commitTs: HlcBytes; participants: string[] }
   | { state: "aborted"; participants: string[] };
-type Inquiry = Outcome | { state: "open" };
+export type Inquiry = Outcome | { state: "open" } | { state: "unknown" };
 interface TxAlarm {
   runtime: Runtime;
   /** 期限の来た取引の決定を全参加者へ配る。記録は消さない (gcDecidedTxns)。 */
@@ -202,7 +202,7 @@ export class TxDO {
       if (opts?.expiresAtMs === undefined) return { state: "aborted", participants: [] };
       const txClock = this.txNow();
       const clock = this.faults.trustCallerClock ? nowMs : txClock;
-      if (!forceAbort && clock < opts.expiresAtMs) return { state: "open" };
+      if (!forceAbort && clock < opts.expiresAtMs) return { state: "unknown" };
       // 暗黙登録 2PC の期限切れ・Split Drain 強制中止は aborted 墓標を永続化して遅着 commitAndFinalize を永久に防ぐ (Q2c)。
       if (!(this.faults.trustCallerClock && !forceAbort && txClock < opts.expiresAtMs)) {
         this.db.exec(
@@ -241,13 +241,15 @@ export class TxDO {
    * 自身の tx_records は応答返却前に消さず (応答喪失再送の冪等性保証)、次回同ストライプ呼び出しの forgetTxIds で回収する。
    */
   async commitAndFinalize(req: CommitAndFinalizeRequest, rpc: RegionRpc, meta: MetaRpc): Promise<HlcBytes> {
+    // 期限超過で ConflictError を投げて transactionSync がロールバックしても、
+    // 観測した現在時刻 max_now_ms は永続化しておく (Q2c: 再起動＋時計逆行後の再送を拒否し続ける)。
+    const now = this.txNow();
     const { commitTs, hasParticipants } = this.db.transactionSync(() => {
       if (req.forgetTxIds?.length) {
         for (const id of req.forgetTxIds) {
           if (id !== req.txId) this.forgetInTx(id, true);
         }
       }
-      const now = this.txNow();
       const row = this.record(req.txId);
       if (row) {
         if (row.state === "aborted") throw new ConflictError("transaction aborted");
@@ -385,7 +387,7 @@ export class TxDO {
 
   async driveFinalize(txId: string, rpc: RegionRpc, meta: MetaRpc, replyToClient = false) {
     const outcome = this.inquireOrAbortExpired(txId, -Infinity);
-    if (outcome.state === "open") throw new ConflictError("undecided");
+    if (outcome.state === "open" || outcome.state === "unknown") throw new ConflictError("undecided");
     if (replyToClient && this.faults.asyncFinalize && outcome.state === "committed") return;
     // 参加者のない決定は、記録が既に消えている。配る相手は残っていない。
     if (outcome.participants.length) await this.deliverDecisions([txId], rpc, meta);

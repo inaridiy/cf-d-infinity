@@ -18,6 +18,7 @@ import {
   StaleSchemaError,
 } from "../errors";
 import { compareHlc, decodeHlc, DEFAULT_MAX_CLOCK_OFFSET_MS, HlcClock, nextHlcAfter, type Clock, type HlcBytes } from "../hlc";
+import { isSingleWriterTxId } from "../txn/fan-out";
 import { MAX_REGION_COMMIT_BYTES, type SqliteKvBackend } from "../storage/backend";
 import {
   decodeBatch,
@@ -980,6 +981,7 @@ export class RegionKernel {
     return this.atomic(() => {
       const { txId, readSpans } = req;
       this.alive();
+      if (!isSingleWriterTxId(txId)) throw new ConflictError("invalid single-writer txId");
       if (this.ended(txId)) throw new ConflictError("transaction ended");
       const prev = this.prepared(txId);
       if (prev) {
@@ -1037,6 +1039,7 @@ export class RegionKernel {
     return this.atomic(() => {
       this.alive();
       const { txId } = req;
+      if (!isSingleWriterTxId(txId)) throw new ConflictError("invalid single-writer txId");
       const prior = this.ended(txId);
       if (prior) return prior;
       const prep = this.prepared(txId);
@@ -1071,6 +1074,7 @@ export class RegionKernel {
     return this.atomic(() => {
       this.alive();
       const { txId, abort = false } = req;
+      if (!isSingleWriterTxId(txId)) throw new ConflictError("invalid single-writer txId");
       const prior = this.ended(txId);
       if (prior) return prior;
       const prep = this.prepared(txId);

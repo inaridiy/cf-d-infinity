@@ -31,9 +31,9 @@ One rule shapes the SQL surface: **where a row lives never changes what a statem
 the same on one Region or on many, or it is refused with an `unsupported:` error every time, decided by its text and
 the schema. The only exception is a documented resource limit.
 
-The protocols are specified in fourteen Quint models and checked exhaustively with TLC. For 66 of the 100 bugs seeded into
+The protocols are specified in fourteen Quint models and checked exhaustively with TLC. For 66 of the 104 bugs seeded into
 the models, a fault switch puts the same bug into the code, and a deterministic simulator test replays the model's
-counterexample against it. The other 34 orderings are exercised on the fixed code only. [docs/overview.md](docs/overview.md) explains the design;
+counterexample against it. The other 38 orderings are exercised on the fixed code only. [docs/overview.md](docs/overview.md) explains the design;
 [docs/model-coverage.md](docs/model-coverage.md) maps every model counterexample to its test.
 
 ## What works

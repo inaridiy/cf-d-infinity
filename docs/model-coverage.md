@@ -18,9 +18,9 @@ from it.
 |---|---|---|---|
 | `q1_mvcc_storage_gc` | I1 | MVCC visibility in `latest` + `undo` + WAL, `seq`-ordered WAL flush under out-of-order commit timestamps, garbage collection of versions, tombstones and transaction outcomes | 9,892 |
 | `q2_txdo_2pc_serializable` | I2 | 1PC, 2PC through `TxDO`, read intents, synchronous finalize, HLC restart, uncertainty window and read refresh under clock skew | 5,895,033 |
-| `q2b_single_writer_fence` | I2, I3 | Single-writer + read-only-regions HLC read-fence (`prepareSingleWriter` → `R_i.refresh` → `commitSingleWriter`, zero `TxDO` RPCs), observed-clock ordering, offline DDL fence, and `resolveSingleWriter` drain | 4,141 |
-| `q2c_implicit_txdo_reg` | I2, I3 | 3-RTT 2PC: implicit `TxDO` registration in `commitAndFinalize`, piggybacked `forgetTxIds`, persisted monotonic `TxDO` clock lease consensus, and `aborted` tombstone retention | 10,173 |
-| `q2d_fifo_lock_queue` | I2 | Canonical-key-order bounded FIFO volatile lock queue: deadlock freedom, `lockFloorTs` handoff freshness, hold/wait TTL expiry, and zero-leak release on commit/abort/Split | 1,042,282 |
+| `q2b_single_writer_fence` | I2, I3 | Single-writer + read-only-regions HLC read-fence (`prepareSingleWriter` → `R_i.refresh` → `commitSingleWriter`, zero `TxDO` RPCs), deterministic wait-die cycle prevention, observed-clock ordering, offline DDL fence, and `resolveSingleWriter` drain | 4,200 |
+| `q2c_implicit_txdo_reg` | I2, I3 | 3-RTT 2PC: implicit `TxDO` registration in `commitAndFinalize`, piggybacked `forgetTxIds` with `unknown` inquiry recheck, persisted monotonic `TxDO` clock across expiry rejects, and `aborted` tombstone retention | 26,410 |
+| `q2d_fifo_lock_queue` | I2 | Canonical-key-order bounded FIFO volatile lock queue: deadlock freedom, `lockFloorTs` handoff freshness, OCC safety on optimistic fallback, hold/wait TTL expiry, and zero-leak release on commit/abort/Split | 1,042,282 |
 | `q3_split_lr_cutover` | I3 | `P → L, R` split: paged `.sst` export, hydration from R2, `seq` catch-up, drain, two-phase `SPLIT_COMMIT` / `SPLIT_ABORT` | 43,401 |
 | `q4_f1_online_ddl` | I4 | Immutable table IDs, F1 four-state online index DDL, backfill cancellation, cleanup of dropped indexes and tables, online `UNIQUE` and partial `UNIQUE` index build (non-unique partial indexes reduce to `ddl` with `p=false` read as row absent) | 182,908 / 14,252 (`q4_drop_table_sweep`) / 97,383 (`q4_unique_index`) / 564,871 (`q4_unique_partial_index`) |
 | `q5_unique_secondary_kv` | I5 | Secondary, cross-Region `UNIQUE`, and partial `UNIQUE` indexes in the `d`/`g`/`u` key space | 152,433 / 654,096 (`q5_partial_unique_kv`) |
@@ -31,18 +31,18 @@ from it.
 | `q10_fts_bm25` | I2–I5 | FTS5 `f/` inverted index (postings, doclen, striped corpus stats) over 2PC, serializable `MATCH`/`bm25()` snapshot, `DROP TABLE` sweep across splits, and staged DDL cleanup | 84,447 / 300 (`q10_fts_drop_sweep`) |
 | `q11_multipart_wal_toast` | I1–I3, I5–I7 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging, `O(1)` tombstone GC, and co-located `0xffff_ffff` TOAST overflow with `K_main ⊔ K_overflow` range-span table selection, narrow-span Tier-2 hydration, and `lowWater` GC | 1,300 (`q11_multipart_wal`) / 3,801 (`q11_toast_overflow`) |
 
-## The 186 checks
+## The 190 checks
 
-`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 186 checks, and all must pass:
+`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 190 checks, and all must pass:
 
 | Kind | Count | Passes when |
 |---|---|---|
 | green | 22 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
-| red | 104 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 100 variants: four are checked against two invariants each |
+| red | 108 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 104 variants: four are checked against two invariants each |
 | witness | 39 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
 | test | 21 | `quint test` passes the deterministic scenarios written in a model |
 
-So 165 of the checks are TLC runs and 21 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
+So 169 of the checks are TLC runs and 21 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
 `scripts/check.sh` (2026-12-16). `specs/README.md` records 6 min 49 s on 16 cores for an earlier run, measured while
 other work ran.
 
@@ -130,7 +130,7 @@ the switch on and off.
 | `q2d_red_split_leaks_locks` | `splitClearsLocks` | `splitLeaksLocks` (Region) | `q2d-fifo-lock-replays` › `Q2d の故障スイッチ` › `splitLeaksLocks=…` |
 | `q2d_red_unbounded_queue` | `boundedQueue` | `lockUnboundedQueue` (Region) | `q2d-fifo-lock-replays` › `Q2d の故障スイッチ` › `lockUnboundedQueue=…` |
 
-## Red variants without a fault switch (34)
+## Red variants without a fault switch (38)
 
 For these, the code has no switch that puts the bug back. A test drives the model's ordering on the fixed code and
 checks the invariant. It shows that the implementation handles the ordering, but not that the check would catch the
@@ -172,6 +172,10 @@ bug. Adding the missing switches is open work.
 | `q11_red_toast_narrow_span_mpp_miss` | `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `Bundle A P1-1 & P1-2(a): Tier-2 MPP が狭域 PK / IN 走査で TOAST を正しく読み、非 TOAST 問合せは overflow .sst ページを 0 回しか読まない` |
 | `q11_red_toast_gc_early_overflow` | `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `既存 DO (overflow_* 表なしの旧スキーマ) を開くと overflow_latest / overflow_undo_<g> が自動補完され GC まで通る` |
 | `q2b_red_sw_commit_after_abort` | `atomicOutcome` | `q2b-q2c-3rtt-2pc-replays` › `DINF-R2B-1 オラクル` › `Single-Writer: resolveSingleWriter(abort) 後の遅着 commitSingleWriter は必ず拒否される` |
+| `q2b_red_sw_wait_cycle` | `noWaitCycle` | `q2b-q2c-3rtt-2pc-replays` › `Bundle B オラクル` › `Bundle B P1-2: 交差する Single-Writer 取引が互いの intent を 5 秒待ち合わず、片方が即時確定し書込スキューも起きない` |
+| `q2c_red_forgotten_looks_open` | `noForgottenOpenStall` | `q2b-q2c-3rtt-2pc-replays` › `Bundle B オラクル` › `Bundle B P1-1: 確定→ピギーバック forget 済み 2PC 取引の古い intent に当たった読取が 5 秒停滞せず即座に読める` |
+| `q2c_red_reject_clock_not_persisted` | `noCommitAfterExpiryReject` | `q2b-q2c-3rtt-2pc-replays` › `Bundle B オラクル` › `Bundle B P3-1: TxDO が lease expired で拒否した後も max_now_ms を永続化し、再起動＋時計逆行後の再送を受理しない` |
+| `q2d_red_skip_occ_on_fallback` | `serializableOk` | `q2d-fifo-lock-replays` › `DINF-R2B-2 オラクル` › `高競合 16 並列ホットキー UPDATE でキュー溢れ・楽観フォールバックを跨いでも直列化可能かつ更新欠落 0 件` |
 
 ## Negative controls in the randomized checks
 
@@ -185,7 +189,7 @@ load. These are not replays of a counterexample. They confirm that a randomized 
 | `q4-unique-online-replays` (chaos) | `uniqueBackfillMissesDup` |
 | `q6-q8-mpp-replays` (chaos) | `skipUnflushedTail`, `tombstoneIgnoredInMerge`, `doubleCountRetry` |
 | `q9-txn-staged-ddl-replays` (chaos) | `lostConcurrentWrite`, `leakUncommittedDdl` |
-| `distributed-sql-concurrent` | `readThroughIntent`, `noReadIntent`, `noEmptyCheck` |
+| `distributed-sql-concurrent` | `readThroughIntent`, `refreshIgnoresIntent`, `noReadIntent`, `noEmptyCheck` |
 | `elle-kv` | `skipUncertaintyRefresh`, `hlcAheadOfWall`, `refreshIgnoresIntent`, `refreshNoClock` |
 
 `windowIgnoresLogical` and `windowLatestOnly` show only when the skew is close to the window's width, so they are
@@ -194,7 +198,7 @@ checked by the replays above and not by `elle-kv`.
 ## Running them
 
 ```sh
-cd specs && ./check.sh                                    # all 186 model checks (Quint 0.33.1, JDK 21)
+cd specs && ./check.sh                                    # all 190 model checks (Quint 0.33.1, JDK 21)
 cd packages/cf-d-infinity
 npx vitest run test/q1-q2-replays.test.ts                 # one replay file
 npx vitest run test/q3-q7-split-replays.test.ts -t "Q3"   # one model's switches

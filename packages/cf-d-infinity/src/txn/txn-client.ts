@@ -52,7 +52,17 @@ import { sleep, type Runtime } from "../runtime";
 import { MAX_REGION_COMMIT_BYTES, MAX_SINGLE_KV_OP_BYTES } from "../storage/backend";
 import { encodedWriteOpBytes, inSpan as contains } from "../storage/mvcc-store";
 import { sqlInt } from "../value";
-import { assertReroutable, clip, drainPool, maxTs, MAX_REGION_CONCURRENCY, pushToResolve, rerouteDelayMs, SW_TX_PREFIX } from "./fan-out";
+import {
+  assertReroutable,
+  clip,
+  drainPool,
+  isSingleWriterTxId,
+  maxTs,
+  MAX_REGION_CONCURRENCY,
+  pushToResolve,
+  rerouteDelayMs,
+  SW_TX_PREFIX,
+} from "./fan-out";
 import type { TxRpc } from "./txdo";
 import { WorkerCache } from "./worker-cache";
 
@@ -290,6 +300,12 @@ interface PreAcquiredLocks {
   readonly lockedKeys: Set<string>;
   readonly maxLockedKey?: Uint8Array;
 }
+/** 読取・refresh の複数回 blocked_by_intent 再試行をまたいで待機予算と unknown 再試行回数を共有する状態 (Q2c)。 */
+interface ResolveWaitState {
+  giveUpAt?: number;
+  readonly unknownSeen: Map<string, number>;
+  unknownStep: number;
+}
 /** 読取 1 件の宛先。met は、この区間の不確実性窓を調べ終えたこと。 */
 interface Target {
   r: RegionDescriptor;
@@ -371,6 +387,8 @@ class DistributedTxnHandle implements TxnHandle {
   private readonly lockedRegions: Set<string>;
   private readonly lockedKeys: Set<string>;
   private maxLockedKey?: Uint8Array;
+  /** 1 取引内の並行 getPoint / batchGet による相乗りロック取得を直列化するゲート (Q2d)。 */
+  private lockGate?: Promise<void>;
 
   constructor(
     private readonly services: TxnServices,
@@ -441,6 +459,17 @@ class DistributedTxnHandle implements TxnHandle {
     return this.created.some((own) => covers(own, span));
   }
 
+  private async withLockOrder<T>(run: () => Promise<T>): Promise<T> {
+    while (this.lockGate) await this.lockGate;
+    let open!: () => void;
+    this.lockGate = new Promise((done) => (open = done));
+    try {
+      return await run();
+    } finally {
+      this.lockGate = undefined;
+      open();
+    }
+  }
   private advisoryLockFor(key: Uint8Array): AdvisoryLockHint | undefined {
     if (this.readOnly || !this.cache.isHotKey(key)) return undefined;
     const hex = bytesToHex(key);
@@ -476,29 +505,56 @@ class DistributedTxnHandle implements TxnHandle {
 
   // ---- 阻まれた要求の解決 ----
 
-  // 確定と予約は Q2 の no-wait のまま、生きた取引に当たれば即座に中止する。待つのは読取だけで、読取は予約を持たずに
-  // 待つので、互いに待ち合う輪はできない。決定済みなら、全参加者とカタログまで確定を進める。
+  // 確定と予約は Q2 の no-wait のまま、生きた取引に当たれば即座に中止する。待つのは読取と Single-Writer の上位 ID だけで、
+  // 読取は予約を持たず、Single-Writer どうしは swTxId < blocker の一方向のみ待つため待機循環は起きない (Q2b)。
+  // 暗黙登録 2PC で TxDO に記録がない期限内応答 (unknown) は即座に Region を再確認させ、forget 済みの 5 秒停滞を防ぐ (Q2c)。
   private async resolveBlockers(
     ids: readonly string[],
     regionId?: string,
     wait = false,
     expiresAtByTx?: Readonly<Record<string, number>>,
     conflictKeys?: readonly Uint8Array[],
-  ) {
+    opts: { swTxId?: string; waitState?: ResolveWaitState } = {},
+  ): Promise<"resolved" | "recheck"> {
     const { runtime, intentTtlMs = DEFAULT_INTENT_TTL_MS } = this.services;
     const budget = Math.min(this.services.readWaitBudgetMs ?? DEFAULT_READ_WAIT_BUDGET_MS, intentTtlMs / 2);
-    const giveUpAt = runtime.now() + (wait ? budget : 0);
+    const state = opts.waitState;
+    const giveUpAt =
+      state !== undefined
+        ? (state.giveUpAt ??= runtime.now() + (wait ? budget : 0))
+        : runtime.now() + (wait ? budget : 0);
+    let needRecheck = false;
+    let shouldSleepUnknown = false;
     for (const txId of ids) {
       const expiresAtMs = expiresAtByTx?.[txId];
-      for (
-        let step = 1;
-        !(await pushToResolve(this.services, txId, { regionId, ...(expiresAtMs !== undefined ? { expiresAtMs } : {}) }));
-        step = Math.min(step * 2, MAX_READ_WAIT_STEP_MS)
-      ) {
-        if (runtime.now() >= giveUpAt) throw new ConflictError("live intent", conflictKeys);
+      const mustDieOnOpen =
+        opts.swTxId !== undefined && isSingleWriterTxId(txId) && opts.swTxId >= txId;
+      for (let step = 1; ; step = Math.min(step * 2, MAX_READ_WAIT_STEP_MS)) {
+        const status = await pushToResolve(this.services, txId, {
+          regionId,
+          ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+        });
+        if (status === "resolved") break;
+        if (status === "unknown") {
+          const seen = (state?.unknownSeen.get(txId) ?? 0) + 1;
+          state?.unknownSeen.set(txId, seen);
+          if (!wait && seen > 1) throw new ConflictError("live intent", conflictKeys);
+          needRecheck = true;
+          if (wait && seen > 1) shouldSleepUnknown = true;
+          break;
+        }
+        if (!wait || mustDieOnOpen || runtime.now() >= giveUpAt) {
+          throw new ConflictError("live intent", conflictKeys);
+        }
         await sleep(runtime, Math.ceil(step * (0.5 + runtime.random() / 2)));
       }
     }
+    if (shouldSleepUnknown && state) {
+      if (runtime.now() >= giveUpAt) throw new ConflictError("live intent", conflictKeys);
+      await sleep(runtime, Math.ceil(state.unknownStep * (0.5 + runtime.random() / 2)));
+      state.unknownStep = Math.min(state.unknownStep * 2, MAX_READ_WAIT_STEP_MS);
+    }
+    return needRecheck ? "recheck" : "resolved";
   }
 
   private async current<T>(run: () => Promise<T>): Promise<T> {
@@ -525,24 +581,31 @@ class DistributedTxnHandle implements TxnHandle {
     run: () => Promise<T>,
     wait?: boolean,
     conflictKeys?: readonly Uint8Array[],
+    swTxId?: string,
   ): Promise<Exclude<T, Blocked>>;
   private async resolving(
     run: () => Promise<Reply>,
     wait = false,
     conflictKeys?: readonly Uint8Array[],
+    swTxId?: string,
   ): Promise<Exclude<Reply, Blocked>> {
-    for (let attempt = 0; attempt < 32; attempt++) {
+    const waitState: ResolveWaitState = { unknownSeen: new Map(), unknownStep: 1 };
+    for (let resolved = 0; resolved < 32; ) {
       const result = await this.current(run);
-      if ("blockingTxIds" in result)
-        await this.resolveBlockers(
+      if ("blockingTxIds" in result) {
+        const outcome = await this.resolveBlockers(
           result.blockingTxIds,
           result.blockingRegionId,
           wait,
           result.blockingExpiresAtMs,
           conflictKeys,
+          { ...(swTxId !== undefined ? { swTxId } : {}), waitState },
         );
-      else if ("blockingTxId" in result) await this.resolveBlockers([result.blockingTxId], undefined, false, undefined, conflictKeys);
-      else return result;
+        if (outcome === "resolved") resolved++;
+      } else if ("blockingTxId" in result) {
+        await this.resolveBlockers([result.blockingTxId], undefined, false, undefined, conflictKeys, { waitState });
+        resolved++;
+      } else return result;
     }
     throw new ConflictError("repeatedly blocked by intents", conflictKeys);
   }
@@ -625,6 +688,7 @@ class DistributedTxnHandle implements TxnHandle {
     send: (snapshot: Snapshot) => Promise<ReadResult<T>>,
     accept?: () => void,
   ): Promise<{ value: T; at: HlcBytes }> {
+    const waitState: ResolveWaitState = { unknownSeen: new Map(), unknownStep: 1 };
     for (let blocked = 0; ; ) {
       if (this.hold) await this.keepAlive(this.hold);
       while (this.gate) await this.gate;
@@ -655,8 +719,15 @@ class DistributedTxnHandle implements TxnHandle {
           }
         }
       } else if (res.status === "blocked_by_intent") {
-        if (++blocked > 32) throw new ConflictError("repeatedly blocked by intents");
-        await this.resolveBlockers(res.blockingTxIds, res.blockingRegionId, true, res.blockingExpiresAtMs);
+        const outcome = await this.resolveBlockers(
+          res.blockingTxIds,
+          res.blockingRegionId,
+          true,
+          res.blockingExpiresAtMs,
+          undefined,
+          { waitState },
+        );
+        if (outcome === "resolved" && ++blocked > 32) throw new ConflictError("repeatedly blocked by intents");
       } else {
         while (this.gate) await this.gate;
         const readAt = at ?? res.readTs!;
@@ -688,6 +759,7 @@ class DistributedTxnHandle implements TxnHandle {
     from: HlcBytes,
     to: HlcBytes,
     spans: readonly KeySpan[],
+    swTxId?: string,
   ): Promise<{ readonly clean: boolean; readonly conflictKeys?: readonly Uint8Array[] }> {
     const split = (within: readonly KeySpan[], attempt: number) =>
       this.routes.flatMap((r) => {
@@ -701,7 +773,7 @@ class DistributedTxnHandle implements TxnHandle {
       if (!clean) return;
       const req = { ...this.epochs(r), readTs: from, bumpTs: to, spans: partSpans };
       try {
-        const res = await this.resolving(() => this.services.rpc(r.regionId, "refresh", req), true);
+        const res = await this.resolving(() => this.services.rpc(r.regionId, "refresh", req), true, undefined, swTxId);
         if (!res.value) {
           clean = false;
           if (!conflictKeys && res.conflictKeys?.length) conflictKeys = res.conflictKeys;
@@ -879,15 +951,18 @@ class DistributedTxnHandle implements TxnHandle {
         const { value, at } = await this.visit(
           { r, met: false },
           async (snapshot) => {
-            const advisoryLock = this.advisoryLockFor(key);
-            const res = await this.services.rpc(r.regionId, "get", {
-              ...this.epochs(r),
-              ...snapshot,
-              key,
-              ...(advisoryLock ? { advisoryLock } : {}),
-            });
-            if (advisoryLock && res.lockGranted) this.recordGrantedLock(r.regionId, key);
-            return res;
+            const sendGet = async () => {
+              const advisoryLock = this.advisoryLockFor(key);
+              const res = await this.services.rpc(r.regionId, "get", {
+                ...this.epochs(r),
+                ...snapshot,
+                key,
+                ...(advisoryLock ? { advisoryLock } : {}),
+              });
+              if (advisoryLock && res.lockGranted) this.recordGrantedLock(r.regionId, key);
+              return res;
+            };
+            return !this.readOnly && this.cache.isHotKey(key) ? this.withLockOrder(sendGet) : sendGet();
           },
           () => this.handOver(spans, opts),
         );
@@ -939,49 +1014,73 @@ class DistributedTxnHandle implements TxnHandle {
       });
     };
     const bundles = group(items, 0);
+    const hasHotBundleKey = (b: Bundle) =>
+      !this.readOnly && b.items.some((w) => this.advisoryLockFor(w.key) !== undefined);
     // 全ての束が同じ readTs で揃うまで読み直す。揃うまで 1 件も返さないので、読み直しは呼出元から見えない。
     for (;;) {
       while (this.gate) await this.gate;
       const stale = bundles.filter((b) => !b.at || b.at !== this.ts);
       if (!stale.length) break;
-      const regroup = (b: Bundle, attempt: number) => {
+      const regroup = (b: Bundle, attempt: number, queue: Bundle[], ordered: boolean) => {
         const next = group(b.items, attempt, b.met);
         bundles.splice(bundles.indexOf(b), 1, ...next);
-        stale.push(...next);
+        if (ordered) queue.unshift(...next);
+        else queue.push(...next);
       };
-      await drainPool(stale, this.concurrency(), async (b) => {
+      const runBundle = async (b: Bundle, queue: Bundle[], ordered: boolean) => {
         // 別の束が経路を取り直していれば、送る前にこの束だけを新しい経路で束ね直す。
-        if (!this.routes.includes(b.r)) return regroup(b, b.attempt);
+        if (!this.routes.includes(b.r)) return regroup(b, b.attempt, queue, ordered);
         const req = { ...this.epochs(b.r), keys: b.items.map((w) => w.key) };
         try {
           const { value, at } = await this.visit(b, async (snapshot) => {
-            let advisoryLock: AdvisoryLockHint | undefined;
-            for (const w of b.items) {
-              const cand = this.advisoryLockFor(w.key);
-              if (cand && (!advisoryLock || compareBytes(cand.key, advisoryLock.key) < 0)) advisoryLock = cand;
-            }
-            const res = await rpc(b.r.regionId, "batchGet", {
-              ...req,
-              ...snapshot,
-              ...(advisoryLock ? { advisoryLock } : {}),
-            });
-            if (advisoryLock && res.lockGranted) this.recordGrantedLock(b.r.regionId, advisoryLock.key);
-            return res;
+            const sendBatch = async () => {
+              let advisoryLock: AdvisoryLockHint | undefined;
+              for (const w of b.items) {
+                const cand = this.advisoryLockFor(w.key);
+                if (cand && (!advisoryLock || compareBytes(cand.key, advisoryLock.key) < 0)) advisoryLock = cand;
+              }
+              const res = await rpc(b.r.regionId, "batchGet", {
+                ...req,
+                ...snapshot,
+                ...(advisoryLock ? { advisoryLock } : {}),
+              });
+              if (advisoryLock && res.lockGranted) this.recordGrantedLock(b.r.regionId, advisoryLock.key);
+              return res;
+            };
+            return !this.readOnly && b.items.some((w) => this.cache.isHotKey(w.key))
+              ? this.withLockOrder(sendBatch)
+              : sendBatch();
           });
           // 応答は大きさの上限で切れる。読めた分だけをこの束に残し、続きは同じ宛先の新しい束にして同じ時刻で読む。
           // 窓は、応答に載らなかったキーも含めて Region が調べ終えている (met)。
           if (value.length < b.items.length) {
             const rest: Bundle = { r: b.r, items: b.items.slice(value.length), attempt: 0, met: b.met };
             bundles.push(rest);
-            stale.push(rest);
+            if (ordered) queue.unshift(rest);
+            else queue.push(rest);
           }
           Object.assign(b, { items: b.items.slice(0, value.length), values: value, at });
         } catch (e) {
           // Split で断られた束だけを、取り直した経路で束ね直す。他の束は元の宛先のまま進む。
           await this.reroute(e, b.attempt);
-          regroup(b, b.attempt + 1);
+          regroup(b, b.attempt + 1, queue, ordered);
         }
-      });
+      };
+      const hotStale = this.services.faults?.lockUnorderedAcquire ? [] : stale.filter(hasHotBundleKey);
+      if (hotStale.length > 1) {
+        const hotSet = new Set(hotStale);
+        const coldStale = stale.filter((b) => !hotSet.has(b));
+        // ホットキーを含む束は正規 Region 昇順 (startKey 昇順) に直列取得し、並行 batchGet での AB-BA デッドロックを防ぐ (Q2d)。
+        hotStale.sort((a, b) => compareBytes(a.r.span.startKey, b.r.span.startKey));
+        await Promise.all([
+          coldStale.length
+            ? drainPool(coldStale, this.concurrency(), (b) => runBundle(b, coldStale, false))
+            : Promise.resolve(),
+          drainPool(hotStale, 1, (b) => runBundle(b, hotStale, true)),
+        ]);
+      } else {
+        await drainPool(stale, this.concurrency(), (b) => runBundle(b, stale, false));
+      }
     }
     this.handOver(spans, opts);
     const recorded = opts.recordReadSpan !== false;
@@ -1435,22 +1534,38 @@ class DistributedTxnHandle implements TxnHandle {
         ? this.readTs
         : maxTs([this.readTs, this.maxSeenClock]);
     const minReadTs = stagedW!.req.minReadTs ? maxTs([stagedW!.req.minReadTs, observedFloor]) : observedFloor;
-    const { commitTs } = await this.resolving(
-      () =>
-        rpc(stagedW!.regionId, "prepareSingleWriter", {
-          ...stagedW!.req,
-          minReadTs,
+    let commitTs: HlcBytes;
+    try {
+      commitTs = (
+        await this.resolving(
+          () =>
+            rpc(stagedW!.regionId, "prepareSingleWriter", {
+              ...stagedW!.req,
+              minReadTs,
+              txId,
+              expiresAtMs,
+              ...(lockOwnerId ? { lockOwnerId } : {}),
+            }),
+          false,
+          writeConflictKeys,
+        )
+      ).commitTs;
+    } catch (e) {
+      // prepareSingleWriter 適用後の応答喪失・事前ステージ済みチャンク残置時は即座に abort して孤立 intent とロックを回収する (Q2b)。
+      if (!isDefinitelyNotCommitted(e) || stagedW!.req.stagedChunkCount) {
+        await rpc(stagedW!.regionId, "resolveSingleWriter", {
           txId,
-          expiresAtMs,
+          abort: true,
           ...(lockOwnerId ? { lockOwnerId } : {}),
-        }),
-      false,
-      writeConflictKeys,
-    );
+        }).catch(() => {});
+        if (lockOwnerId) this.lockedRegions.delete(stagedW!.regionId);
+      }
+      throw e;
+    }
     const readOnlySpans = normalize(readOnlyParts.flatMap((p) => p.req.readSpans));
     let refreshed: { readonly clean: boolean; readonly conflictKeys?: readonly Uint8Array[] };
     try {
-      refreshed = await this.refreshSpans(this.ts!, commitTs, readOnlySpans);
+      refreshed = await this.refreshSpans(this.ts!, commitTs, readOnlySpans, txId);
     } catch (e) {
       await rpc(stagedW!.regionId, "resolveSingleWriter", {
         txId,
@@ -1518,18 +1633,23 @@ class DistributedTxnHandle implements TxnHandle {
     }
   }
   /** 暗黙登録 2PC が未確定のまま中止された際、aborted 墓標を TxDO に立てて全参加者の予約を即時解放する。 */
-  private async abandonFast(txId: string, expiresAtMs: number, parts: readonly Participant[]): Promise<void> {
+  private async abandonFast(txId: string, expiresAtMs: number, parts: readonly Participant[]): Promise<HlcBytes | undefined> {
     const { tx, rpc } = this.services;
-    await tx.decideAbort(txId, expiresAtMs);
+    const outcome = await tx.decideAbort(txId, expiresAtMs);
+    const decision =
+      outcome.state === "committed"
+        ? ({ decision: "commit", commitTs: outcome.commitTs } as const)
+        : ({ decision: "abort" } as const);
     await drainPool([...parts], MAX_REGION_CONCURRENCY, async ({ regionId }) => {
       const lockOwnerId = this.lockedRegions.has(regionId) ? this.lockOwnerId : undefined;
       await rpc(regionId, "finalize2pc", {
         txId,
-        decision: "abort",
+        ...decision,
         ...(lockOwnerId ? { lockOwnerId } : {}),
       }).catch(() => {});
       if (lockOwnerId) this.lockedRegions.delete(regionId);
     });
+    return outcome.state === "committed" ? outcome.commitTs : undefined;
   }
   private async commitMany(txId: string, parts: Participant[], candidate?: string): Promise<HlcBytes> {
     const { tx, meta, runtime } = this.services;

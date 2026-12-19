@@ -54,6 +54,9 @@ export class SessionTxnClient implements TxnClient {
   get bookmark(): string | null {
     return this.floor ? bookmarkOf(this.floor) : null;
   }
+  get runtime(): Runtime {
+    return this.inner.runtime;
+  }
 
   private observe(ts: HlcBytes) {
     if (!this.floor || compareHlc(ts, this.floor) > 0) this.floor = ts;
@@ -65,7 +68,9 @@ export class SessionTxnClient implements TxnClient {
   executeDdl(op: CatalogDdlMutation) {
     return this.inner.executeDdl(op);
   }
-  async begin(opts: { readOnly?: boolean; minReadTs?: HlcBytes; behavior?: TxnBehavior } = {}): Promise<TxnHandle> {
+  async begin(
+    opts: { readOnly?: boolean; minReadTs?: HlcBytes; behavior?: TxnBehavior; lockKeys?: readonly Uint8Array[] } = {},
+  ): Promise<TxnHandle> {
     const { floor } = this;
     const min = opts.minReadTs && floor ? (compareHlc(opts.minReadTs, floor) > 0 ? opts.minReadTs : floor) : (opts.minReadTs ?? floor);
     const handle = await this.inner.begin({ ...opts, ...(min ? { minReadTs: min } : {}) });

@@ -111,9 +111,11 @@ export class RegionHost {
     this.locks = new VolatileLockManager(runtime);
     this.boot = boot;
     const kernel = this.kernel;
+    const locks = this.locks;
     this.maintenance = new RegionMaintenance(boot.descriptor.regionId, () => kernel, r2, db, runtime, {
       meta: this.deps.meta,
       ...(this.deps.tx ? { tx: this.deps.tx } : {}),
+      onFinalizeTx: (txId, ts) => locks.releaseByTx(txId, ts),
       ...this.deps.maintenance,
     });
   }

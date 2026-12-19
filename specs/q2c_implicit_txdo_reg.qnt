@@ -33,7 +33,11 @@ module q2c_protocol {
   var sentCommit: bool      // 1 回でも commitAndFinalize を送った (応答喪失再送対象)
   var clientSawOk: bool
   var everCommitted: bool   // 履歴: 一度でも TxDO が committed を決めたか
+  var everRejectedExpired: bool // 履歴: 一度でも commitAndFinalize を期限切れで拒否したか (P3-1)
   var falseAbortOnRetry: bool
+  // 並行読取の決着状態 (P1-1): 準備中 intent に当たった読取が forget 後に TxDO を照会する筋書き
+  var readerSawBlocked: bool
+  var readerStalled: bool
 
   // Region 状態
   var wallR: int -> int
@@ -53,7 +57,10 @@ module q2c_protocol {
     sentCommit' = false,
     clientSawOk' = false,
     everCommitted' = false,
+    everRejectedExpired' = false,
     falseAbortOnRetry' = false,
+    readerSawBlocked' = false,
+    readerStalled' = false,
     wallR' = Map(1 -> 1, 2 -> 1),
     prepared' = Map(1 -> false, 2 -> false),
     regResult' = Map(1 -> "none", 2 -> "none"),
@@ -68,7 +75,8 @@ module q2c_protocol {
     prepared' = prepared.set(r, true),
     realTime' = realTime, wallTx' = wallTx, persistedMaxNow' = persistedMaxNow, txState' = txState,
     acked' = acked, txForgotten' = txForgotten, workerState' = workerState, sentCommit' = sentCommit,
-    clientSawOk' = clientSawOk, everCommitted' = everCommitted, falseAbortOnRetry' = falseAbortOnRetry,
+    clientSawOk' = clientSawOk, everCommitted' = everCommitted, everRejectedExpired' = everRejectedExpired,
+    falseAbortOnRetry' = falseAbortOnRetry, readerSawBlocked' = readerSawBlocked, readerStalled' = readerStalled,
     wallR' = wallR, regResult' = regResult,
   }
 
@@ -87,6 +95,7 @@ module q2c_protocol {
         txState' = if (fault == "forgetInsideCommit") "none" else "committed",
         txForgotten' = (txForgotten or fault == "forgetInsideCommit"),
         everCommitted' = true,
+        everRejectedExpired' = everRejectedExpired,
         sentCommit' = true,
         workerState' = if (replyDelivered) "confirmed" else "committing",
         clientSawOk' = (clientSawOk or replyDelivered),
@@ -98,18 +107,20 @@ module q2c_protocol {
         txState' = "aborted",
         txForgotten' = txForgotten,
         everCommitted' = everCommitted,
+        everRejectedExpired' = everRejectedExpired,
         sentCommit' = true,
         workerState' = if (replyDelivered) "aborted" else "committing",
         clientSawOk' = clientSawOk,
         falseAbortOnRetry' = (falseAbortOnRetry or everCommitted),
       } else if (now >= expiresAt and fault != "commitIgnoresExpiry") all {
-        // 未登録 (!row) かつ期限切れ -> 新規確定を拒否。過去に committed してから誤消去していたら偽中止を検出！
-        persistedMaxNow' = hi(persistedMaxNow, now),
+        // 未登録 (!row) かつ期限切れ -> 新規確定を拒否。拒否経路でも persistedMaxNow を永続化する (P3-1)。
+        persistedMaxNow' = if (fault == "rejectClockNotPersisted") persistedMaxNow else hi(persistedMaxNow, now),
         regResult' = regResult,
         acked' = acked,
         txState' = "none",
         txForgotten' = txForgotten,
         everCommitted' = everCommitted,
+        everRejectedExpired' = true,
         sentCommit' = true,
         workerState' = if (replyDelivered) "aborted" else "committing",
         clientSawOk' = clientSawOk,
@@ -122,12 +133,14 @@ module q2c_protocol {
         txState' = if (fault == "forgetInsideCommit") "none" else "committed",
         txForgotten' = (txForgotten or fault == "forgetInsideCommit"),
         everCommitted' = true,
+        everRejectedExpired' = everRejectedExpired,
         sentCommit' = true,
         workerState' = if (replyDelivered) "confirmed" else "committing",
         clientSawOk' = (clientSawOk or replyDelivered),
         falseAbortOnRetry' = falseAbortOnRetry,
       },
       realTime' = realTime, wallTx' = wallTx, wallR' = wallR, prepared' = prepared,
+      readerSawBlocked' = readerSawBlocked, readerStalled' = readerStalled,
     }
   }
 
@@ -141,6 +154,49 @@ module q2c_protocol {
     txForgotten' = true,
     realTime' = realTime, wallTx' = wallTx, persistedMaxNow' = persistedMaxNow, workerState' = workerState,
     sentCommit' = sentCommit, clientSawOk' = clientSawOk, everCommitted' = everCommitted,
+    everRejectedExpired' = everRejectedExpired, falseAbortOnRetry' = falseAbortOnRetry,
+    readerSawBlocked' = readerSawBlocked, readerStalled' = readerStalled,
+    wallR' = wallR, prepared' = prepared, regResult' = regResult,
+  }
+
+  // 並行読取が準備中 intent を観測する (その後 A が確定・forget されても TxDO 照会で停滞してはならない, P1-1)。
+  action readerObserveIntent(r: int): bool = all {
+    prepared.get(r),
+    regResult.get(r) == "none",
+    not(readerSawBlocked),
+    readerSawBlocked' = true,
+    realTime' = realTime, wallTx' = wallTx, persistedMaxNow' = persistedMaxNow, txState' = txState,
+    acked' = acked, txForgotten' = txForgotten, workerState' = workerState, sentCommit' = sentCommit,
+    clientSawOk' = clientSawOk, everCommitted' = everCommitted, everRejectedExpired' = everRejectedExpired,
+    falseAbortOnRetry' = falseAbortOnRetry, readerStalled' = readerStalled,
+    wallR' = wallR, prepared' = prepared, regResult' = regResult,
+  }
+
+  // ブロックされた並行読取が TxDO を照会する:
+  //   - txState == "none" かつ txNow < expiresAt のとき、正当実装は "unknown" を返して読取側が Region を再読取する。
+  //   - 故障 forgottenLooksOpen は "open" を返し続け、forget 済み確定取引に対して読取が 5 秒停滞する (P1-1)。
+  action readerInquireTx: bool = all {
+    readerSawBlocked,
+    not(readerStalled),
+    if (txState == "none" and txNow < expiresAt and txForgotten) all {
+      if (fault == "forgottenLooksOpen") all {
+        readerStalled' = true,
+        readerSawBlocked' = true,
+      } else all {
+        // "unknown" を受けて Region を再読取 -> 確定済み (regResult == "commit") を即座に読んで解決。
+        readerStalled' = false,
+        readerSawBlocked' = false,
+      }
+    } else if (txState == "committed" or txState == "aborted") all {
+      readerStalled' = false,
+      readerSawBlocked' = false,
+    } else all {
+      readerStalled' = false,
+      readerSawBlocked' = readerSawBlocked,
+    },
+    realTime' = realTime, wallTx' = wallTx, persistedMaxNow' = persistedMaxNow, txState' = txState,
+    acked' = acked, txForgotten' = txForgotten, workerState' = workerState, sentCommit' = sentCommit,
+    clientSawOk' = clientSawOk, everCommitted' = everCommitted, everRejectedExpired' = everRejectedExpired,
     falseAbortOnRetry' = falseAbortOnRetry, wallR' = wallR, prepared' = prepared, regResult' = regResult,
   }
 
@@ -174,7 +230,8 @@ module q2c_protocol {
       },
       realTime' = realTime, wallTx' = wallTx, txForgotten' = txForgotten, workerState' = workerState,
       sentCommit' = sentCommit, clientSawOk' = clientSawOk, everCommitted' = everCommitted,
-      falseAbortOnRetry' = falseAbortOnRetry, wallR' = wallR, prepared' = prepared,
+      everRejectedExpired' = everRejectedExpired, falseAbortOnRetry' = falseAbortOnRetry,
+      readerSawBlocked' = readerSawBlocked, readerStalled' = readerStalled, wallR' = wallR, prepared' = prepared,
     }
   }
 
@@ -192,7 +249,8 @@ module q2c_protocol {
       acked' = Set(),
       txForgotten' = true,
       realTime' = realTime, wallTx' = wallTx, workerState' = workerState, sentCommit' = sentCommit,
-      clientSawOk' = clientSawOk, everCommitted' = everCommitted, falseAbortOnRetry' = falseAbortOnRetry,
+      clientSawOk' = clientSawOk, everCommitted' = everCommitted, everRejectedExpired' = everRejectedExpired,
+      falseAbortOnRetry' = falseAbortOnRetry, readerSawBlocked' = readerSawBlocked, readerStalled' = readerStalled,
       wallR' = wallR, prepared' = prepared, regResult' = regResult,
     }
   }
@@ -205,7 +263,8 @@ module q2c_protocol {
     wallR' = regions.mapBy(r => hi(wallR.get(r), realTime)),
     persistedMaxNow' = persistedMaxNow, txState' = txState, acked' = acked, txForgotten' = txForgotten,
     workerState' = workerState, sentCommit' = sentCommit, clientSawOk' = clientSawOk,
-    everCommitted' = everCommitted, falseAbortOnRetry' = falseAbortOnRetry,
+    everCommitted' = everCommitted, everRejectedExpired' = everRejectedExpired,
+    falseAbortOnRetry' = falseAbortOnRetry, readerSawBlocked' = readerSawBlocked, readerStalled' = readerStalled,
     prepared' = prepared, regResult' = regResult,
   }
   action skewTxAhead: bool = all {
@@ -214,7 +273,8 @@ module q2c_protocol {
     wallTx' = wallTx + 1,
     realTime' = realTime, persistedMaxNow' = persistedMaxNow, txState' = txState, acked' = acked,
     txForgotten' = txForgotten, workerState' = workerState, sentCommit' = sentCommit,
-    clientSawOk' = clientSawOk, everCommitted' = everCommitted, falseAbortOnRetry' = falseAbortOnRetry,
+    clientSawOk' = clientSawOk, everCommitted' = everCommitted, everRejectedExpired' = everRejectedExpired,
+    falseAbortOnRetry' = falseAbortOnRetry, readerSawBlocked' = readerSawBlocked, readerStalled' = readerStalled,
     wallR' = wallR, prepared' = prepared, regResult' = regResult,
   }
   action skewRegionAhead(r: int): bool = all {
@@ -223,7 +283,8 @@ module q2c_protocol {
     wallR' = wallR.set(r, wallR.get(r) + 1),
     realTime' = realTime, wallTx' = wallTx, persistedMaxNow' = persistedMaxNow, txState' = txState,
     acked' = acked, txForgotten' = txForgotten, workerState' = workerState, sentCommit' = sentCommit,
-    clientSawOk' = clientSawOk, everCommitted' = everCommitted, falseAbortOnRetry' = falseAbortOnRetry,
+    clientSawOk' = clientSawOk, everCommitted' = everCommitted, everRejectedExpired' = everRejectedExpired,
+    falseAbortOnRetry' = falseAbortOnRetry, readerSawBlocked' = readerSawBlocked, readerStalled' = readerStalled,
     prepared' = prepared, regResult' = regResult,
   }
 
@@ -233,7 +294,8 @@ module q2c_protocol {
     wallTx' = 1,
     realTime' = realTime, persistedMaxNow' = persistedMaxNow, txState' = txState, acked' = acked,
     txForgotten' = txForgotten, workerState' = workerState, sentCommit' = sentCommit,
-    clientSawOk' = clientSawOk, everCommitted' = everCommitted, falseAbortOnRetry' = falseAbortOnRetry,
+    clientSawOk' = clientSawOk, everCommitted' = everCommitted, everRejectedExpired' = everRejectedExpired,
+    falseAbortOnRetry' = falseAbortOnRetry, readerSawBlocked' = readerSawBlocked, readerStalled' = readerStalled,
     wallR' = wallR, prepared' = prepared, regResult' = regResult,
   }
 
@@ -245,12 +307,14 @@ module q2c_protocol {
     gcDecided,
     commitAndFinalize(true),
     commitAndFinalize(false),
+    readerInquireTx,
     nondet r = regions.oneOf()
     any {
       prepareRegion(r),
       skewRegionAhead(r),
       inquireOrAbort(r, false),
       inquireOrAbort(r, true),
+      readerObserveIntent(r),
     },
   }
 
@@ -267,7 +331,13 @@ module q2c_protocol {
   // I2: 一度確定した取引の応答喪失再送は、決して偽の中止・期限切れエラーになってはならない。
   val idempotentCommitReply = not(falseAbortOnRetry)
 
-  val safe = and { atomicOutcome, idempotentCommitReply }
+  // I2 (活性, Bundle B P1-1): forget 済み確定取引を照会した読取が "open" 誤認で停滞してはならない。
+  val noForgottenOpenStall = not(readerStalled)
+
+  // I2 (Bundle B P3-1): 一度期限切れで拒否した commitAndFinalize が再起動＋時計逆行後に確定してはならない。
+  val noCommitAfterExpiryReject = not(everRejectedExpired and everCommitted)
+
+  val safe = and { atomicOutcome, idempotentCommitReply, noForgottenOpenStall, noCommitAfterExpiryReject }
 
   // 到達可能性 witness
   val noLostReplyRecovery = not(workerState == "confirmed" and txForgotten and everCommitted)
@@ -300,3 +370,5 @@ module q2c_red_commit_ignores_expiry { import q2c_protocol(fault = "commitIgnore
 module q2c_red_gc_abort_tombstone_early { import q2c_protocol(fault = "gcAbortTombstoneEarly").* }
 module q2c_red_trust_caller_clock { import q2c_protocol(fault = "trustCallerClock").* }
 module q2c_red_non_monotonic_tx_clock { import q2c_protocol(fault = "nonMonotonicTxClock").* }
+module q2c_red_forgotten_looks_open { import q2c_protocol(fault = "forgottenLooksOpen").* }
+module q2c_red_reject_clock_not_persisted { import q2c_protocol(fault = "rejectClockNotPersisted").* }

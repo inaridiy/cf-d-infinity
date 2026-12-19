@@ -476,6 +476,9 @@ describe("セッションと DDL の結合契約", () => {
       private readonly inner: TxnClient,
       private readonly ddl: TxnClient,
     ) {}
+    get runtime() {
+      return this.inner.runtime;
+    }
     getCatalog() {
       return this.inner.getCatalog();
     }

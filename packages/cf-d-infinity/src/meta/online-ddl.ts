@@ -561,17 +561,27 @@ export class OnlineDdlCoordinator {
     wait: number,
     expiresAtByTx?: Readonly<Record<string, number>>,
   ) {
-    let open = false;
+    let unresolved = false;
+    let onlyUnknown = true;
     for (const txId of txIds) {
       const expiresAtMs = expiresAtByTx?.[txId];
-      if (!(await pushToResolve(this.services, txId, { regionId, ...(expiresAtMs !== undefined ? { expiresAtMs } : {}) })))
-        open = true;
+      const state = await pushToResolve(this.services, txId, {
+        regionId,
+        ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+      });
+      if (state !== "resolved") {
+        unresolved = true;
+        if (state !== "unknown") onlyUnknown = false;
+      }
     }
-    if (open) await sleep(this.services.runtime, Math.min(2 ** Math.min(wait, 5), MAX_WAIT_STEP_MS));
+    // 暗黙登録 2PC の forget 済み記録 (unknown) はまず 0ms で Region を再確認する (Q2c)。
+    if (unresolved && !(onlyUnknown && wait === 0)) {
+      await sleep(this.services.runtime, Math.min(2 ** Math.min(wait, 5), MAX_WAIT_STEP_MS));
+    }
   }
   /** 協調側の消えた非オンライン DDL を片付ける。生きていれば、DDL どうしの競合として断る。 */
   private async finishOffline(txId: string) {
-    if (!(await pushToResolve(this.services, txId))) throw new ConflictError("schema change in progress");
+    if ((await pushToResolve(this.services, txId)) !== "resolved") throw new ConflictError("schema change in progress");
   }
 }
 

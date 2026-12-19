@@ -65,9 +65,13 @@ interface Holder {
 
 interface Waiter {
   readonly ownerId: string;
-  readonly holdTtlMs: number;
+  holdTtlMs: number;
   timer: unknown;
-  resolve: (res: LockAcquireResult) => void;
+  readonly resolvers: ((res: LockAcquireResult) => void)[];
+}
+
+function resolveWaiter(w: Waiter, res: LockAcquireResult) {
+  for (const resolve of w.resolvers) resolve(res);
 }
 
 interface KeyEntry {
@@ -134,7 +138,7 @@ export class VolatileLockManager {
       const next = entry.waiters.shift()!;
       this.runtime.cancel(next.timer);
       const res = this.grantTo(keyHex, entry, next.ownerId, next.holdTtlMs);
-      next.resolve(res);
+      resolveWaiter(next, res);
       return;
     }
     entry.holder = null;
@@ -192,6 +196,14 @@ export class VolatileLockManager {
       const floor = this.faults.lockIgnoresFloorTs ? undefined : entry.lastReleaseTs;
       return Promise.resolve(floor ? { granted: true, lockFloorTs: floor } : { granted: true });
     }
+    // 同一 ownerId の重複待機は既存エントリへ統合し、解放後の自己再取得 (幽霊保持) を防ぐ (Q2d)。
+    const existingWaiter = entry.waiters.find((w) => w.ownerId === ownerId);
+    if (existingWaiter) {
+      existingWaiter.holdTtlMs = Math.max(existingWaiter.holdTtlMs, holdTtlMs);
+      return new Promise<LockAcquireResult>((resolve) => {
+        existingWaiter.resolvers.push(resolve);
+      });
+    }
     if (!this.faults.lockUnboundedQueue && entry.waiters.length >= this.maxWaiters) {
       return Promise.resolve({ granted: false, reason: "queue_full" });
     }
@@ -201,7 +213,7 @@ export class VolatileLockManager {
         ownerId,
         holdTtlMs,
         timer: undefined,
-        resolve,
+        resolvers: [resolve],
       };
       waiter.timer = this.runtime.after(waitTtlMs, () => {
         const idx = targetEntry.waiters.indexOf(waiter);
@@ -209,7 +221,7 @@ export class VolatileLockManager {
         if (!targetEntry.holder && targetEntry.waiters.length === 0) {
           this.entries.delete(keyHex);
         }
-        resolve({ granted: false, reason: "timeout" });
+        resolveWaiter(waiter, { granted: false, reason: "timeout" });
       });
       targetEntry.waiters.push(waiter);
     });
@@ -232,6 +244,19 @@ export class VolatileLockManager {
 
   /** ownerId が保持している全ロックと待機エントリを即座に解放し、次の FIFO 待機者へ commitTs を引き渡す。 */
   releaseOwner(ownerId: string, commitTs?: HlcBytes): number {
+    // 先に ownerId 自身の待機エントリを掃除し、直後の handoffOrDelete で自己再取得される余地を断つ (Q2d)。
+    for (const [keyHex, entry] of [...this.entries.entries()]) {
+      for (let i = entry.waiters.length - 1; i >= 0; i--) {
+        const w = entry.waiters[i]!;
+        if (w.ownerId !== ownerId) continue;
+        entry.waiters.splice(i, 1);
+        this.runtime.cancel(w.timer);
+        resolveWaiter(w, { granted: false, reason: "closed" });
+      }
+      if (!entry.holder && entry.waiters.length === 0) {
+        this.entries.delete(keyHex);
+      }
+    }
     let released = 0;
     const held = this.ownerKeys.get(ownerId);
     if (held) {
@@ -247,19 +272,6 @@ export class VolatileLockManager {
         released++;
       }
     }
-    // ownerId が待機中だったエントリも掃除する (中断・早期 abort 時のリーク防止)。
-    for (const [keyHex, entry] of [...this.entries.entries()]) {
-      for (let i = entry.waiters.length - 1; i >= 0; i--) {
-        const w = entry.waiters[i]!;
-        if (w.ownerId !== ownerId) continue;
-        entry.waiters.splice(i, 1);
-        this.runtime.cancel(w.timer);
-        w.resolve({ granted: false, reason: "closed" });
-      }
-      if (!entry.holder && entry.waiters.length === 0) {
-        this.entries.delete(keyHex);
-      }
-    }
     this.unbindOwnerTx(ownerId);
     return released;
   }
@@ -270,7 +282,7 @@ export class VolatileLockManager {
       if (entry.holder) this.runtime.cancel(entry.holder.timer);
       for (const w of entry.waiters) {
         this.runtime.cancel(w.timer);
-        w.resolve({ granted: false, reason });
+        resolveWaiter(w, { granted: false, reason });
       }
     }
     this.entries.clear();
@@ -366,41 +378,47 @@ export async function executeRegionRpc(
         granted = false;
       }
       let patchedReq = req;
-      if (granted && !locks.faults.lockIgnoresFloorTs && lockRes.granted && lockRes.lockFloorTs) {
-        if (!req.readTs) {
-          const minReadTs =
-            req.minReadTs && compareHlc(req.minReadTs, lockRes.lockFloorTs) >= 0
-              ? req.minReadTs
-              : lockRes.lockFloorTs;
-          patchedReq = { ...req, minReadTs };
-        } else if (compareHlc(lockRes.lockFloorTs, req.readTs) > 0) {
-          const spans = method === "get" ? [point(req.key!)] : req.keys!.map(point);
-          kernel.checkReadEpoch(req, spans);
-          // 既にロックを保持しており lockFloorTs 時点の最新値も手元にあるため、残余窓を検査して問題なければ同梱する。
-          const reqMax = (req as { maxReadTs?: HlcBytes }).maxReadTs;
-          const remMax = reqMax && compareHlc(reqMax, lockRes.lockFloorTs) > 0 ? reqMax : undefined;
-          const atFloorReq = { ...req, readTs: lockRes.lockFloorTs, maxReadTs: remMax };
-          const atFloor = Reflect.apply(
-            (kernel as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!,
-            kernel,
-            [atFloorReq],
-          ) as { status?: string; value?: unknown; bumpTs?: HlcBytes };
-          const bumpTs = atFloor.status === "uncertainty_bump" && atFloor.bumpTs ? atFloor.bumpTs : lockRes.lockFloorTs;
-          return {
-            status: "uncertainty_bump",
-            bumpTs,
-            clockTs: kernel.current(),
-            lockGranted: true,
-            ...(atFloor.status === "ok" ? { bumpedValue: atFloor.value } : {}),
-          };
+      try {
+        if (granted && !locks.faults.lockIgnoresFloorTs && lockRes.granted && lockRes.lockFloorTs) {
+          if (!req.readTs) {
+            const minReadTs =
+              req.minReadTs && compareHlc(req.minReadTs, lockRes.lockFloorTs) >= 0
+                ? req.minReadTs
+                : lockRes.lockFloorTs;
+            patchedReq = { ...req, minReadTs };
+          } else if (compareHlc(lockRes.lockFloorTs, req.readTs) > 0) {
+            const spans = method === "get" ? [point(req.key!)] : req.keys!.map(point);
+            kernel.checkReadEpoch(req, spans);
+            // 既にロックを保持しており lockFloorTs 時点の最新値も手元にあるため、残余窓を検査して問題なければ同梱する。
+            const reqMax = (req as { maxReadTs?: HlcBytes }).maxReadTs;
+            const remMax = reqMax && compareHlc(reqMax, lockRes.lockFloorTs) > 0 ? reqMax : undefined;
+            const atFloorReq = { ...req, readTs: lockRes.lockFloorTs, maxReadTs: remMax };
+            const atFloor = Reflect.apply(
+              (kernel as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!,
+              kernel,
+              [atFloorReq],
+            ) as { status?: string; value?: unknown; bumpTs?: HlcBytes };
+            const bumpTs = atFloor.status === "uncertainty_bump" && atFloor.bumpTs ? atFloor.bumpTs : lockRes.lockFloorTs;
+            return {
+              status: "uncertainty_bump",
+              bumpTs,
+              clockTs: kernel.current(),
+              lockGranted: true,
+              ...(atFloor.status === "ok" ? { bumpedValue: atFloor.value } : {}),
+            };
+          }
         }
+        const out = Reflect.apply(
+          (kernel as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!,
+          kernel,
+          [patchedReq],
+        ) as Record<string, unknown>;
+        return granted ? { ...out, lockGranted: true } : out;
+      } catch (e) {
+        // 相乗りロック獲得後の読取が例外を投げた場合、クライアントは lockGranted を受け取れないため即解放する (Q2d)。
+        if (granted) locks.releaseOwner(hint.ownerId);
+        throw e;
       }
-      const out = Reflect.apply(
-        (kernel as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!,
-        kernel,
-        [patchedReq],
-      ) as Record<string, unknown>;
-      return granted ? { ...out, lockGranted: true } : out;
     }
   }
 
@@ -409,8 +427,9 @@ export async function executeRegionRpc(
     const req = args[0] as { lockOwnerId?: string };
     try {
       const res = kernel.commit1pc(args[0] as Parameters<RegionKernel["commit1pc"]>[0]);
-      if (req.lockOwnerId && !locks.faults.lockLeakOnCommit) {
-        locks.releaseOwner(req.lockOwnerId, res.ok ? res.commitTs : kernel.current());
+      // blocked_by_intent の場合は呼出側が解決して再試行するためロックを保持したまま返す。
+      if (req.lockOwnerId && !locks.faults.lockLeakOnCommit && res.ok) {
+        locks.releaseOwner(req.lockOwnerId, res.commitTs);
       }
       return res;
     } catch (e) {
@@ -428,17 +447,28 @@ export async function executeRegionRpc(
     return res;
   }
 
+  if (method === "prepareSingleWriter") {
+    const req = args[0] as Parameters<RegionKernel["prepareSingleWriter"]>[0];
+    const res = kernel.prepareSingleWriter(req);
+    if (res.ok && req.lockOwnerId) locks.bindTx(req.lockOwnerId, req.txId);
+    return res;
+  }
+
   if (method === "commitSingleWriter") {
     const req = args[0] as Parameters<RegionKernel["commitSingleWriter"]>[0];
     try {
       const res = kernel.commitSingleWriter(req);
-      if (req.lockOwnerId && !locks.faults.lockLeakOnCommit) {
-        locks.releaseOwner(req.lockOwnerId, res.decision === "commit" ? res.commitTs : kernel.current());
+      if (!locks.faults.lockLeakOnCommit) {
+        const ts = res.decision === "commit" ? res.commitTs : kernel.current();
+        locks.releaseByTx(req.txId, ts);
+        if (req.lockOwnerId) locks.releaseOwner(req.lockOwnerId, ts);
       }
       return res;
     } catch (e) {
-      if (req.lockOwnerId && !locks.faults.lockLeakOnCommit) {
-        locks.releaseOwner(req.lockOwnerId, kernel.lifecycle === "retired" ? undefined : kernel.current());
+      if (!locks.faults.lockLeakOnCommit) {
+        const ts = kernel.lifecycle === "retired" ? undefined : kernel.current();
+        locks.releaseByTx(req.txId, ts);
+        if (req.lockOwnerId) locks.releaseOwner(req.lockOwnerId, ts);
       }
       throw e;
     }
@@ -447,8 +477,10 @@ export async function executeRegionRpc(
   if (method === "resolveSingleWriter") {
     const req = args[0] as Parameters<RegionKernel["resolveSingleWriter"]>[0];
     const res = kernel.resolveSingleWriter(req);
-    if (req.lockOwnerId && "decision" in res) {
-      locks.releaseOwner(req.lockOwnerId, res.decision === "commit" ? res.commitTs : kernel.current());
+    if ("decision" in res && !locks.faults.lockLeakOnCommit) {
+      const ts = res.decision === "commit" ? res.commitTs : kernel.current();
+      locks.releaseByTx(req.txId, ts);
+      if (req.lockOwnerId) locks.releaseOwner(req.lockOwnerId, ts);
     }
     return res;
   }

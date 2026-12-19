@@ -364,6 +364,7 @@ describe("C1: IndexLookup は行キーを Region ごとに束ねた batchGet で
         // 実際の UPDATE が積む書込を取り出し、決定だけ済ませて参加者へは配らない (2PC の途中で協調者が止まった形)。
         const captured: WriteOp[] = [];
         const capturing: TxnClient = {
+          runtime: c.client.runtime,
           getCatalog: () => c.client.getCatalog(),
           executeDdl: (op) => c.client.executeDdl(op),
           begin: async (o) => {

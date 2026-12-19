@@ -356,7 +356,7 @@ export type TxnBehavior = "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE";
 
 export interface TxnClient {
   /** 仮想時計・タイマー・乱数の供給源 (autocommit DML 有界再試行の予算計測に使う)。 */
-  readonly runtime?: Runtime;
+  readonly runtime: Runtime;
   getCatalog(opts?: { fresh?: boolean }): Promise<CatalogSnapshot>;
   executeDdl(ddlOp: CatalogDdlMutation): Promise<CatalogSnapshot>;
   begin(opts?: {

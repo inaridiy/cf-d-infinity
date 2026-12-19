@@ -48,6 +48,7 @@ module q2b_protocol {
     everAborted: bool,  // 履歴: resolveSingleWriter が一度でも abort を確定し呼出側へ返したか
     validated: bool,    // 読取専用 Region R_i の refresh(readTs, proposedC) を通過済みか
     ddlChecked: bool,   // R_i の非オンライン DDL 柵を通過済みか
+    waitingOn: int,     // Single-Writer refresh で待機中の他 SW 取引 ID (0 = 非待機)
     ok: bool,
     retried: bool,
   }
@@ -55,7 +56,7 @@ module q2b_protocol {
     state: "idle", start: 0, limit: 0, seenClock: 0,
     seen: regions.mapBy(_ => unread), prior: Set(),
     prep: 0, proposedC: 0, c: 0, ended: "none", everAborted: false,
-    validated: false, ddlChecked: false, ok: false, retried: false,
+    validated: false, ddlChecked: false, waitingOn: 0, ok: false, retried: false,
   }
 
   var workload: str
@@ -190,23 +191,32 @@ module q2b_protocol {
   // Step 2 (R_i.refresh(readTs, bumpTs = proposedC, spans_i)):
   //   読取専用 Region R_i 上で (start, proposedC] の書込・prep < proposedC の未決書込・非オンライン DDL 柵を検査し、
   //   時計を proposedC 以上に進める。R_i には一切書込まない。
+  //   交差する他の Single-Writer 取引 j の write-intent に当たった場合、全順序 (i < j なら待機、i > j なら即時中止) で
+  //   待機の輪を構造的に防ぐ (Bundle B P1-2)。
   action validateReadFence(i: int): bool = {
     val x = tx.get(i)
     val r = readReg(i)
     val readingDisjointKey = workload == "disjoint" and i == 2 and r == 1
     val noRowChange = readingDisjointKey or not(changed(r, x.start, x.proposedC))
-    val noBlockingIntent = fault == "validateIgnoresIntent" or settled(r, x.proposedC)
+    val blockers = ids.filter(j => j != i and liveWriteIntent(j, r) and tx.get(j).prep < x.proposedC)
+    val noBlockingIntent = fault == "validateIgnoresIntent" or blockers == Set()
     val noDdlFence = fault == "refreshIgnoresDdlFence" or ddlPrep == 0 or ddlPrep >= x.proposedC or ddlCommitted
     val passed = noRowChange and noBlockingIntent and noDdlFence
+    val blockerId = blockers.fold(0, (acc, j) => if (j > acc) j else acc)
+    // i < blockerId なら待機 (厳密増加 DAG で閉路不能)、i > blockerId なら即時中止 (fault="swWaitCycle" は無条件待機)。
+    val waitForBlocker = noRowChange and noDdlFence and not(noBlockingIntent) and blockerId > 0 and (i < blockerId or fault == "swWaitCycle")
     all {
       isSw(i),
       x.state == "sw_prep",
       if (passed) all {
-        tx' = tx.set(i, { ...x, state: "sw_validated", validated: true, ddlChecked: ddlPrep == 0 or ddlPrep >= x.proposedC }),
+        tx' = tx.set(i, { ...x, state: "sw_validated", validated: true, waitingOn: 0, ddlChecked: ddlPrep == 0 or ddlPrep >= x.proposedC }),
         clock' = if (fault == "validateSkipsClock") clock else clock.set(r, hi(clock.get(r), x.proposedC)),
+      } else if (waitForBlocker) all {
+        tx' = tx.set(i, { ...x, waitingOn: blockerId }),
+        clock' = clock,
       } else all {
-        // 検証失敗: Worker は中止へ進み、後続 resolveSingleWriter で W の予約を掃除する。
-        tx' = tx.set(i, { ...x, state: "aborted" }),
+        // 検証失敗 (または上位 ID の即時中止): Worker は W の予約を resolveSingleWriter(abort) で即時解放する。
+        tx' = tx.set(i, { ...x, state: "aborted", ended: "abort", everAborted: true, waitingOn: 0 }),
         clock' = clock,
       },
       workload' = workload, rows' = rows, wall' = wall, ddlPrep' = ddlPrep, ddlCommitted' = ddlCommitted,
@@ -340,7 +350,10 @@ module q2b_protocol {
     not(x.validated) or ddlPrep == 0 or x.proposedC <= ddlPrep or ddlCommitted or x.ddlChecked
   })
 
-  val safe = and { serializable, strictExternalOrder, atomicOutcome, ddlFenceSafe }
+  // I2 (活性, Bundle B P1-2): 交差する Single-Writer 取引どうしが互いの intent を待ち合う閉路を作らない。
+  val noWaitCycle = not(tx.get(1).waitingOn == 2 and tx.get(2).waitingOn == 1)
+
+  val safe = and { serializable, strictExternalOrder, atomicOutcome, ddlFenceSafe, noWaitCycle }
 
   // 到達可能性 witness
   val noSwCommit = not(workload == "skew" and tx.get(1).ok and tx.get(1).retried)
@@ -383,3 +396,4 @@ module q2b_red_sw_validate_skips_clock { import q2b_protocol(fault = "validateSk
 module q2b_red_sw_ignores_observed_clock { import q2b_protocol(fault = "ignoresObservedClock").* }
 module q2b_red_sw_commit_after_abort { import q2b_protocol(fault = "commitAfterAbort").* }
 module q2b_red_sw_refresh_ignores_ddl_fence { import q2b_protocol(fault = "refreshIgnoresDdlFence").* }
+module q2b_red_sw_wait_cycle { import q2b_protocol(fault = "swWaitCycle").* }

@@ -38,7 +38,7 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 - **test** は `quint test` で各モデル内の決定的な実行列を検査する。検査器の異常終了、反例の欠落、
   テスト 0 件はいずれも失敗となる。
 - Q2、Q7 と Q8、Q4 と Q9、Q10 と Q11 の 4 組は、残りのモデルと並行して検査し、結果を最後に表示する。
-  全 186 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
+  全 190 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
 
 全探索の状態数と TLC の実行時間は次のとおり。時間は、上の全件検査の中で他の組と並行して測った。
 
@@ -63,8 +63,8 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 | `q10_fts_drop_sweep` | 300 | 6 秒 |
 | `q11_multipart_wal` | 1,300 | 0.7 秒 |
 | `q11_toast_overflow` | 3,801 | 0.9 秒 |
-| `q2b_single_writer_fence` | 4,141 | 0.8 秒 |
-| `q2c_implicit_txdo_reg` | 10,173 | 0.7 秒 |
+| `q2b_single_writer_fence` | 4,200 | 0.8 秒 |
+| `q2c_implicit_txdo_reg` | 26,410 | 0.9 秒 |
 | `q2d_fifo_lock_queue` | 1,042,282 | 12 秒 |
 
 単独で確認する場合は Java と Quint を PATH に置いて次のように実行する。最後の例は反例の手順を表示して非 0 で終了する。
@@ -666,3 +666,7 @@ M は次の順に進む。どの時点で中止しても、Worker が消えて�
 | `q11_red_toast_drop_skips_overflow` | `noOrphanOverflow` | `DROP TABLE` 掃除で `overflow_latest` を飛ばしてチャンクを残す |
 | `q11_red_toast_stale_slot_move` | `snapshotExact` | `slot16` 移動を伴う PK UPDATE でチャンクを移動せず不達にする |
 | `q11_red_toast_no_mid_slot_fallback` | `snapshotExact` | 敵対的 mid-`slot16` 分割でローカル読取フォールバックを行わず欠損させる |
+| `q2b_red_sw_wait_cycle` | `noWaitCycle` | 交差 Single-Writer の `refresh` 待機に決定的 ID 優先順を入れず待機循環を起こす |
+| `q2c_red_forgotten_looks_open` | `noForgottenOpenStall` | ピギーバック `forget` 済み取引への照会を `"unknown"` でなく `"open"` で返し読取を 5 秒停滞させる |
+| `q2c_red_reject_clock_not_persisted` | `noCommitAfterExpiryReject` | 期限切れ拒否で `max_now_ms` をロールバックしてしまい再起動＋時計逆行後に遅着確定を通す |
+| `q2d_red_skip_occ_on_fallback` | `serializableOk` | ロック取得失敗の楽観フォールバックで OCC 検証を省き書込を直列化違反させる |

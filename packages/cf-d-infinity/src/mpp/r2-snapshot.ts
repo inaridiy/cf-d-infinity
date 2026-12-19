@@ -121,22 +121,34 @@ async function unblocked<T extends { status: string }>(
 ): Promise<Exclude<T, Blocked>> {
   const { runtime } = services;
   const giveUpAt = runtime.now() + waitMs;
+  const unknownSeen = new Map<string, number>();
+  let unknownStep = 1;
   for (;;) {
     const res = await send();
     if (!("blockingTxIds" in res)) return res as Exclude<T, Blocked>;
+    let shouldSleepUnknown = false;
     for (const txId of res.blockingTxIds) {
       const expiresAtMs = res.blockingExpiresAtMs?.[txId];
-      for (
-        let step = 1;
-        !(await pushToResolve(services, txId, {
+      for (let step = 1; ; step = Math.min(step * 2, 64)) {
+        const state = await pushToResolve(services, txId, {
           regionId: res.blockingRegionId,
           ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
-        }));
-        step = Math.min(step * 2, 64)
-      ) {
+        });
+        if (state === "resolved") break;
+        if (state === "unknown") {
+          const seen = (unknownSeen.get(txId) ?? 0) + 1;
+          unknownSeen.set(txId, seen);
+          if (seen > 1) shouldSleepUnknown = true;
+          break;
+        }
         if (runtime.now() >= giveUpAt) throw new ConflictError("live intent");
         await sleep(runtime, Math.ceil(step * (0.5 + runtime.random() / 2)));
       }
+    }
+    if (shouldSleepUnknown) {
+      if (runtime.now() >= giveUpAt) throw new ConflictError("live intent");
+      await sleep(runtime, Math.ceil(unknownStep * (0.5 + runtime.random() / 2)));
+      unknownStep = Math.min(unknownStep * 2, 64);
     }
   }
 }

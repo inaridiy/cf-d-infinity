@@ -41,6 +41,7 @@ module q2d_fifo_lock_queue {
   const BUG_LEAK_ON_COMMIT: bool
   const BUG_SPLIT_LEAKS_LOCKS: bool
   const BUG_UNBOUNDED_QUEUE: bool
+  const BUG_SKIP_OCC_ON_FALLBACK: bool
 
   pure val TXS: Set[str] = Set("T1", "T2", "T3")
   pure val KEYS: Set[int] = Set(1, 2)
@@ -272,7 +273,7 @@ module q2d_fifo_lock_queue {
     all {
       st.phase == "running",
       val conflict = st.wantKeys.foldl(false, (acc, k) => acc or locks.get(k).lastCommitTs > st.readTs)
-      if (conflict) {
+      if (conflict and not(BUG_SKIP_OCC_ON_FALLBACK)) {
         // OCC 検証が古い読取を必ず弾く (ロック失効・フォールバック時でも I2 直列化を守る)。
         val rel = releaseAllOfTx(locks, txs.set(t, { ...st, phase: "aborted", waitingOn: 0 }), t, globalTs, now)
         all {
@@ -291,6 +292,8 @@ module q2d_fifo_lock_queue {
           acc.set(k, { ...acc.get(k), lastCommitTs: nextTs })
         )
         val committedTxs = txs.set(t, { ...st, phase: "committed", waitingOn: 0 })
+        // 真の I2 検証: どの確定取引も、古い readTs のまま新しい確定を上書き (lost update) してはならない。
+        val commitSafe = not(conflict)
         if (BUG_LEAK_ON_COMMIT) all {
           locks' = updatedLocks,
           txs' = committedTxs,
@@ -299,7 +302,7 @@ module q2d_fifo_lock_queue {
           regionDraining' = regionDraining,
           everFifoHandoff' = everFifoHandoff,
           everSplitWakeup' = everSplitWakeup,
-          serializableOk' = serializableOk,
+          serializableOk' = (serializableOk and commitSafe),
         } else {
           val rel = releaseAllOfTx(updatedLocks, committedTxs, t, nextTs, now)
           all {
@@ -310,7 +313,7 @@ module q2d_fifo_lock_queue {
             regionDraining' = regionDraining,
             everFifoHandoff' = (everFifoHandoff or rel.handedOff),
             everSplitWakeup' = everSplitWakeup,
-            serializableOk' = serializableOk,
+            serializableOk' = (serializableOk and commitSafe),
           }
         }
       }
@@ -508,7 +511,8 @@ module q2d_green {
     BUG_NO_FLOOR_TS = false,
     BUG_LEAK_ON_COMMIT = false,
     BUG_SPLIT_LEAKS_LOCKS = false,
-    BUG_UNBOUNDED_QUEUE = false
+    BUG_UNBOUNDED_QUEUE = false,
+    BUG_SKIP_OCC_ON_FALLBACK = false
   ).*
 
   run fifoHandoffChainTest =
@@ -557,7 +561,8 @@ module q2d_red_unordered_acquire {
     BUG_NO_FLOOR_TS = false,
     BUG_LEAK_ON_COMMIT = false,
     BUG_SPLIT_LEAKS_LOCKS = false,
-    BUG_UNBOUNDED_QUEUE = false
+    BUG_UNBOUNDED_QUEUE = false,
+    BUG_SKIP_OCC_ON_FALLBACK = false
   ).*
 }
 
@@ -567,7 +572,8 @@ module q2d_red_no_floor_ts {
     BUG_NO_FLOOR_TS = true,
     BUG_LEAK_ON_COMMIT = false,
     BUG_SPLIT_LEAKS_LOCKS = false,
-    BUG_UNBOUNDED_QUEUE = false
+    BUG_UNBOUNDED_QUEUE = false,
+    BUG_SKIP_OCC_ON_FALLBACK = false
   ).*
 }
 
@@ -577,7 +583,8 @@ module q2d_red_leak_on_commit {
     BUG_NO_FLOOR_TS = false,
     BUG_LEAK_ON_COMMIT = true,
     BUG_SPLIT_LEAKS_LOCKS = false,
-    BUG_UNBOUNDED_QUEUE = false
+    BUG_UNBOUNDED_QUEUE = false,
+    BUG_SKIP_OCC_ON_FALLBACK = false
   ).*
 }
 
@@ -587,7 +594,8 @@ module q2d_red_split_leaks_locks {
     BUG_NO_FLOOR_TS = false,
     BUG_LEAK_ON_COMMIT = false,
     BUG_SPLIT_LEAKS_LOCKS = true,
-    BUG_UNBOUNDED_QUEUE = false
+    BUG_UNBOUNDED_QUEUE = false,
+    BUG_SKIP_OCC_ON_FALLBACK = false
   ).*
 }
 
@@ -597,6 +605,18 @@ module q2d_red_unbounded_queue {
     BUG_NO_FLOOR_TS = false,
     BUG_LEAK_ON_COMMIT = false,
     BUG_SPLIT_LEAKS_LOCKS = false,
-    BUG_UNBOUNDED_QUEUE = true
+    BUG_UNBOUNDED_QUEUE = true,
+    BUG_SKIP_OCC_ON_FALLBACK = false
+  ).*
+}
+
+module q2d_red_skip_occ_on_fallback {
+  import q2d_fifo_lock_queue(
+    BUG_UNORDERED = false,
+    BUG_NO_FLOOR_TS = false,
+    BUG_LEAK_ON_COMMIT = false,
+    BUG_SPLIT_LEAKS_LOCKS = false,
+    BUG_UNBOUNDED_QUEUE = false,
+    BUG_SKIP_OCC_ON_FALLBACK = true
   ).*
 }

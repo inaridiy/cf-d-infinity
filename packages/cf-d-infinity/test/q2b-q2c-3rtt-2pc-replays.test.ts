@@ -6,10 +6,13 @@ import { encodeDataRowKey, encodeDataSlotPrefix, nextKeyAfter } from "../src/cod
 import { ConflictError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
-import { compareHlc, DEFAULT_MAX_CLOCK_OFFSET_MS, nextHlcAfter, type HlcBytes } from "../src/hlc";
+import { compareHlc, DEFAULT_MAX_CLOCK_OFFSET_MS, encodeHlc, nextHlcAfter, type HlcBytes } from "../src/hlc";
 import { RegionMaintenance } from "../src/region/maintenance";
-import { COMMIT_RETRY_BUDGET_MS } from "../src/region/region-kernel";
+import { COMMIT_RETRY_BUDGET_MS, type RegionMethod, type RegionRpc } from "../src/region/region-kernel";
+import { sleep, type Runtime } from "../src/runtime";
 import { SW_TX_PREFIX } from "../src/txn/fan-out";
+import { TxDO, type TxRpc } from "../src/txn/txdo";
+import { DistributedTxnClient } from "../src/txn/txn-client";
 import { sqlInt, sqlText } from "../src/value";
 import { SimCluster, success, type Faults } from "./sim/sim-cluster";
 import { SqliteBackend } from "./sim/sqlite-backend";
@@ -522,5 +525,312 @@ describe("Q2b/Q2c の故障スイッチ", () => {
     const r0Val = r0.store.get(x, nextHlcAfter(commitTs));
     const r1Val = r1.store.get(y, nextHlcAfter(commitTs));
     return { atomicOutcome: (r0Val === null) === (r1Val === null) };
+  });
+});
+
+describe("Bundle B オラクル (Q2b/Q2c 活性・単調時計・防御検証)", () => {
+  const gate = () => {
+    let open!: () => void;
+    const wait = new Promise<void>((r) => (open = r));
+    return { wait, open };
+  };
+
+  it("Bundle B P1-1: 確定→ピギーバック forget 済み 2PC 取引の古い intent に当たった読取が 5 秒停滞せず即座に読める", async () => {
+    const c = new SimCluster({ regions: 2, txStripes: 1 });
+    try {
+      await c.run(
+        (async () => {
+          const k0 = keyOf(0x1000);
+          const k1 = keyOf(0x9000);
+          const init = await c.client.begin();
+          init.stageWrites([put(k0, 0), put(k1, 0)]);
+          await init.commit();
+
+          const g1 = gate();
+          const sent = gate();
+          const txA: TxRpc = {
+            ...c.txRpc,
+            commitAndFinalize: async (req) => {
+              sent.open();
+              await g1.wait;
+              return c.txRpc.commitAndFinalize(req);
+            },
+          };
+          const writer = new DistributedTxnClient({ runtime: c.rt, rpc: c.rpc, meta: c.metaRpc, tx: txA, cache: c.workers[0]! });
+          const a = await writer.begin();
+          await a.getPoint(k0);
+          await a.getPoint(k1);
+          a.stageWrites([put(k0, 1), put(k1, 1)]);
+          const aDone = a.commit();
+          await sent.wait;
+
+          const g2 = gate();
+          const asked = gate();
+          let inquiries = 0;
+          const txR: TxRpc = {
+            ...c.txRpc,
+            inquireOrAbortExpired: async (...args) => {
+              if (inquiries++ === 0) {
+                asked.open();
+                await g2.wait;
+              }
+              return c.txRpc.inquireOrAbortExpired(...args);
+            },
+          };
+          const reader = new DistributedTxnClient({ runtime: c.rt, rpc: c.rpc, meta: c.metaRpc, tx: txR });
+          const r = await reader.begin({ readOnly: true });
+          const t0 = c.rt.now();
+          const read = r.getPoint(k0);
+          await asked.wait;
+
+          // A を確定し、同じ Worker の次の 2PC (B) で A をピギーバック forget させる。
+          g1.open();
+          await aDone;
+          const b = await c.client.begin();
+          await b.getPoint(k0);
+          await b.getPoint(k1);
+          b.stageWrites([put(k0, 2), put(k1, 2)]);
+          await b.commit();
+
+          g2.open();
+          const val = await read;
+          const elapsed = c.rt.now() - t0;
+          await r.rollback();
+          // r は A 確定前に開始しているため、スナップショット値 0 を停滞ゼロ・TxDO 再照会なしで即座に返せること。
+          expect(val?.[0]).toBe(0);
+          expect(inquiries).toBe(1);
+          expect(elapsed).toBeLessThan(100);
+        })(),
+      );
+    } finally {
+      c.close();
+    }
+  });
+
+  it("Bundle B P1-2: 交差する Single-Writer 取引が互いの intent を 5 秒待ち合わず、片方が即時確定し書込スキューも起きない", async () => {
+    for (const [seed, delay] of [[1, undefined], [2, 3], [7, 3], [19, 3]] as const) {
+      const c = new SimCluster({ regions: 2, seed, skewMs: [0, 7], ...(delay ? { maxDelayMs: delay } : {}) });
+      try {
+        await c.run(
+          (async () => {
+            const k0 = keyOf(0x1000);
+            const k1 = keyOf(0x9000);
+            const init = await c.client.begin();
+            init.stageWrites([put(k0, 0), put(k1, 0)]);
+            await init.commit();
+
+            const w1 = c.newWorker();
+            const w2 = c.newWorker();
+            const t0 = c.rt.now();
+            const run = async (w: typeof w1, readKey: Uint8Array, writeKey: Uint8Array, tag: number) => {
+              try {
+                const tx = await w.begin();
+                const seen = (await tx.getPoint(readKey))?.[0];
+                tx.stageWrites([put(writeKey, tag)]);
+                await tx.commit();
+                return { ok: true as const, seen };
+              } catch {
+                return { ok: false as const, seen: undefined };
+              }
+            };
+            const [a, b] = await Promise.all([run(w1, k1, k0, 1), run(w2, k0, k1, 2)]);
+            const elapsed = c.rt.now() - t0;
+            expect(elapsed, `seed=${seed} must not stall`).toBeLessThan(1_000);
+            expect(a.ok || b.ok, `seed=${seed} at least one should commit`).toBe(true);
+            // I2: 双方が初期値 0 を読んで両方確定 (書込スキュー) してはならない。
+            expect(a.ok && b.ok && a.seen === 0 && b.seen === 0).toBe(false);
+          })(),
+        );
+      } finally {
+        c.close();
+      }
+    }
+  });
+
+  it("Bundle B P2-2: prepareSingleWriter の応答喪失時に resolveSingleWriter(abort) で孤立 intent を即時解放する", async () => {
+    const c = new SimCluster({ regions: 2 });
+    try {
+      await c.run(
+        (async () => {
+          const k0 = keyOf(0x1000);
+          const k1 = keyOf(0x9000);
+          const init = await c.client.begin();
+          init.stageWrites([put(k0, 0), put(k1, 0)]);
+          await init.commit();
+
+          let lost = 0;
+          const rpc = (async (id: string, m: RegionMethod, ...a: unknown[]) => {
+            const out = await (c.rpc as (id: string, m: RegionMethod, ...a: unknown[]) => Promise<unknown>)(id, m, ...a);
+            if (m === "prepareSingleWriter" && id === "r1" && lost++ === 0) throw new Error("Network connection lost.");
+            return out;
+          }) as RegionRpc;
+          const client = new DistributedTxnClient({ runtime: c.rt, rpc, meta: c.metaRpc, tx: c.txRpc });
+          const tx = await client.begin();
+          await tx.getPoint(k0);
+          tx.stageWrites([put(k1, 1)]);
+          await expect(tx.commit()).rejects.toThrow();
+
+          expect(c.region("r1").hasIntents()).toBe(false);
+          const next = await c.client.begin();
+          next.stageWrites([put(k1, 9)]);
+          await next.commit();
+        })(),
+      );
+    } finally {
+      c.close();
+    }
+  });
+
+  it("Bundle B P3-1: TxDO が lease expired で拒否した後も max_now_ms を永続化し、再起動＋時計逆行後の再送を受理しない", async () => {
+    const db = new SqliteBackend();
+    try {
+      const clock = { now: 1_000 };
+      const fakeRuntime: Runtime = {
+        now: () => clock.now,
+        random: () => 0.5,
+        uuid: () => "u",
+        after: () => 0,
+        cancel: () => {},
+      };
+      const mk = (d: SqliteBackend) => new TxDO(d, {}, { runtime: fakeRuntime, finalize: () => {} });
+      const rpc = (async () => ({ decision: "commit", commitTs: encodeHlc(5, 0) })) as never;
+      const meta = {} as never;
+      const req = {
+        txId: "t-exp",
+        readTs: encodeHlc(1, 0),
+        commitTs: encodeHlc(5, 0),
+        participants: ["r0", "r1"],
+        expiresAtMs: 500,
+      };
+      await expect(mk(db).commitAndFinalize(req, rpc, meta)).rejects.toThrow(/lease expired/);
+      clock.now = 100;
+      const restarted = mk(db.crashRestart());
+      await expect(restarted.commitAndFinalize(req, rpc, meta)).rejects.toThrow(/lease expired/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("Bundle B P3-4: RegionKernel の Single-Writer メソッドは sw: 接頭辞のない取引 ID を拒否する", async () => {
+    const c = new SimCluster({ regions: 1 });
+    try {
+      const r0 = c.region("r0");
+      const k0 = keyOf(0x1000);
+      const readTs = r0.issue();
+      expect(() =>
+        r0.prepareSingleWriter({
+          routeEpoch: 1,
+          schemaEpoch: r0.schemaEpoch,
+          txId: "not-sw-id",
+          readTs,
+          readSpans: [],
+          writeOps: [put(k0, 1)],
+          expiresAtMs: c.rt.now() + 30_000,
+        }),
+      ).toThrow(ConflictError);
+      expect(() => r0.commitSingleWriter({ txId: "not-sw-id", commitTs: nextHlcAfter(readTs) })).toThrow(ConflictError);
+      expect(() => r0.resolveSingleWriter({ txId: "not-sw-id", abort: true })).toThrow(ConflictError);
+    } finally {
+      c.close();
+    }
+  });
+
+  it("Bundle B P1-1 負荷: 4 並列 2-Region 書込＋8 並列読取 (1/64 ストライプ) でピギーバック forget 由来の読取失敗・停滞が 0 件", async () => {
+    for (const txStripes of [1, 64] as const) {
+      for (let seed = 1; seed <= 5; seed++) {
+        const c = new SimCluster({ regions: 2, txStripes, seed, maxDelayMs: 10 });
+        try {
+          await c.run(
+            (async () => {
+              const rows = Array.from({ length: 4 }, (_, i) => [keyOf(0x1000, i + 1), keyOf(0x9000, i + 1)] as const);
+              const init = await c.client.begin();
+              init.stageWrites(rows.flatMap(([a, b]) => [put(a, 0), put(b, 0)]));
+              await init.commit();
+
+              // 同一 WorkerCache から 4 並列で 2-Region 書込を流し、ピギーバック forget を高頻度で発火させる。
+              const writerClient = c.newWorker();
+              const readerClient = c.newWorker();
+              const end = c.rt.now() + 1_500;
+              let failedReads = 0;
+              let slowReads = 0;
+              const writerTasks = rows.map(async ([a, b]) => {
+                for (let n = 1; c.rt.now() < end; n++) {
+                  const tx = await writerClient.begin();
+                  try {
+                    tx.stageWrites([put(a, n & 0xff), put(b, n & 0xff)]);
+                    await tx.commit();
+                  } catch (e) {
+                    await tx.rollback().catch(() => {});
+                    if (!(e instanceof ConflictError)) throw e;
+                  }
+                }
+              });
+              const readerTasks = Array.from({ length: 8 }, async (_, idx) => {
+                const [a] = rows[idx % rows.length]!;
+                while (c.rt.now() < end) {
+                  const t0 = c.rt.now();
+                  const tx = await readerClient.begin({ readOnly: true });
+                  try {
+                    await tx.getPoint(a);
+                    await tx.commit();
+                    if (c.rt.now() - t0 >= 1_000) slowReads++;
+                  } catch {
+                    await tx.rollback().catch(() => {});
+                    failedReads++;
+                  }
+                  await sleep(c.rt, 1);
+                }
+              });
+              await Promise.all([...writerTasks, ...readerTasks]);
+              expect({ failedReads, slowReads }, `stripes=${txStripes} seed=${seed}`).toEqual({
+                failedReads: 0,
+                slowReads: 0,
+              });
+            })(),
+          );
+        } finally {
+          c.close();
+        }
+      }
+    }
+  });
+
+  it("Bundle B P3-3: abandonFast は TxDO が committed を返した取引を abort せず commit 決定で全参加者を完了する", async () => {
+    const c = new SimCluster({ regions: 2, txStripes: 1 });
+    try {
+      await c.run(
+        (async () => {
+          const k0 = keyOf(0x1000, 7);
+          const k1 = keyOf(0x9000, 7);
+          const finalized: { regionId: string; decision: string }[] = [];
+          const rpc = (async (id: string, m: RegionMethod, ...a: unknown[]) => {
+            if (m === "finalize2pc") {
+              const req = a[0] as { decision: string };
+              finalized.push({ regionId: id, decision: req.decision });
+            }
+            return (c.rpc as (id: string, m: RegionMethod, ...a: unknown[]) => Promise<unknown>)(id, m, ...a);
+          }) as RegionRpc;
+          // commitAndFinalize が TxDO 上で既に committed になった直後に ConflictError を模した例外が返った最悪ケースでも
+          // abandonFast が decideAbort の committed 応答を尊重し、abort を送らないことを検証。
+          const txRpc: TxRpc = {
+            ...c.txRpc,
+            commitAndFinalize: async (req) => {
+              // TxDO に committed だけ刻んで (finalize せずに) 確定的エラーを投げ、abandonFast 経路を踏ませる。
+              c.tx.register(req.txId, req.readTs, req.participants, req.expiresAtMs);
+              c.tx.decideCommit(req.txId, req.commitTs);
+              throw new ConflictError("simulated late rejection after commit");
+            },
+          };
+          const client = new DistributedTxnClient({ runtime: c.rt, rpc, meta: c.metaRpc, tx: txRpc });
+          const tx = await client.begin();
+          tx.stageWrites([put(k0, 77), put(k1, 88)]);
+          await expect(tx.commit()).rejects.toThrow(ConflictError);
+          expect(finalized.length).toBeGreaterThanOrEqual(2);
+          expect(finalized.every((f) => f.decision === "commit")).toBe(true);
+        })(),
+      );
+    } finally {
+      c.close();
+    }
   });
 });
