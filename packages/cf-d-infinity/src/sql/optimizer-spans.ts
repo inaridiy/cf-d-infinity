@@ -12,6 +12,7 @@ import {
   encodeGlobalIndexPrefix,
   encodeKeyValue,
   encodeLocalIndexPrefix,
+  encodeUniqueIndexKey,
   encodeUniqueIndexPrefix,
   prefixEnd,
   slot16Of,
@@ -20,16 +21,25 @@ import type { IndexColumnSpec, IndexSchema, KeySpan } from "../contracts/phase1"
 import {
   applyAffinity,
   compareValues,
+  type Affinity,
   type Collation,
   type SqlValue,
 } from "../value";
 import {
+  comparisonAffinity,
   exprCollation,
   resolveComparisonCollation,
   type BoundExpr,
 } from "./expr";
 import { indexVisibleToQueries } from "./index-states";
-import type { IndexOutputSource, LogicalPlan, PhysicalPlan, ScanColumnSpec } from "./plan";
+import type {
+  IndexOutputSource,
+  JoinLookupTarget,
+  LogicalPlan,
+  LookupKeySource,
+  PhysicalPlan,
+  ScanColumnSpec,
+} from "./plan";
 import { combineConjuncts } from "./optimizer-logical";
 
 // ---- Pass 4: Memcomparable 索引選択 & KeySpan 範囲抽出 ----
@@ -319,18 +329,30 @@ function buildSingleColSpan(
   return compareBytes(lo, hi) < 0 ? { startKey: lo, endKey: hi } : null;
 }
 
+function isNullOrNaN(v: SqlValue): boolean {
+  return v === null || (v.tag === "real" && Number.isNaN(v.value));
+}
+
 /** 複数列キー仕様と制約マップから、ソート・重複排除済みの半開区間列 `KeySpan[]` を生成する。 */
 function buildSpansForKeySpecs(
   basePrefix: Uint8Array,
   keySpecs: readonly IndexColumnSpec[],
   slotToScanIdx: ReadonlyMap<number, number>,
   constraints: ReadonlyMap<string, ColConstraint>,
-): { spans: KeySpan[]; matchedCols: number; isPoint: boolean; impossible: boolean } {
+): {
+  spans: KeySpan[];
+  matchedCols: number;
+  isPoint: boolean;
+  /** 全列が非 NULL/非 NaN の等値または IN で埋まったときの値タプル列 (厳密点キー符号化用)。 */
+  pointTuples?: SqlValue[][];
+  impossible: boolean;
+} {
   const defaultUpper = prefixEnd(basePrefix);
   if (!defaultUpper) return { spans: [], matchedCols: 0, isPoint: false, impossible: true };
 
   // 先頭列から連続する等値 (および最大 1 列の IN リスト展開) を辿り、最後の列で範囲制約を適用する。
   let prefixes: Uint8Array[] = [basePrefix];
+  let tuples: SqlValue[][] | null = [[]];
   let matchedCols = 0;
 
   for (let i = 0; i < keySpecs.length; i++) {
@@ -344,23 +366,31 @@ function buildSpansForKeySpecs(
     if (c.eq !== undefined && !c.isNull) {
       const ev = encodeKeyValue(c.eq, spec.dir, spec.collation);
       prefixes = prefixes.map((p) => concatBytes([p, ev]));
+      if (isNullOrNaN(c.eq)) tuples = null;
+      else if (tuples) tuples = tuples.map((t) => [...t, c.eq!]);
       matchedCols++;
       continue;
     }
     if (c.isNull) {
       const ev = encodeKeyValue(null, spec.dir, spec.collation);
       prefixes = prefixes.map((p) => concatBytes([p, ev]));
+      tuples = null;
       matchedCols++;
       continue;
     }
     if (c.inValues && c.inValues.length > 0 && prefixes.length * c.inValues.length <= 64) {
       const next: Uint8Array[] = [];
-      for (const p of prefixes) {
+      const nextTuples: SqlValue[][] | null = tuples && !c.inValues.some(isNullOrNaN) ? [] : null;
+      for (let pi = 0; pi < prefixes.length; pi++) {
+        const p = prefixes[pi]!;
+        const t = nextTuples ? tuples![pi]! : null;
         for (const v of c.inValues) {
           next.push(concatBytes([p, encodeKeyValue(v, spec.dir, spec.collation)]));
+          if (nextTuples && t) nextTuples.push([...t, v]);
         }
       }
       prefixes = next;
+      tuples = nextTuples;
       matchedCols++;
       continue;
     }
@@ -392,12 +422,13 @@ function buildSpansForKeySpecs(
     spans: normalizeSpans(spans),
     matchedCols,
     isPoint,
+    ...(matchedCols === keySpecs.length && tuples && tuples.length > 0 ? { pointTuples: tuples } : {}),
     impossible: spans.length === 0,
   };
 }
 
 /** 区間列を startKey 順に整列し、重なり・隣接区間を統合する。 */
-function normalizeSpans(spans: readonly KeySpan[]): KeySpan[] {
+export function normalizeSpans(spans: readonly KeySpan[]): KeySpan[] {
   if (spans.length <= 1) return [...spans];
   const sorted = [...spans].sort((a, b) => compareBytes(a.startKey, b.startKey));
   const merged: KeySpan[] = [sorted[0]!];
@@ -656,6 +687,23 @@ export function selectAccessPathForScan(
       score = 25;
     }
 
+    const uniquePointKeys =
+      !coveringMap && index.kind === "unique" && spanRes.pointTuples && spanRes.pointTuples.length > 0
+        ? dedupeSortedKeys(
+            spanRes.pointTuples.map((vals) =>
+              encodeUniqueIndexKey(
+                table.tableId,
+                index.indexId,
+                vals,
+                [],
+                index.keyColumns.map((k) => k.dir),
+                [],
+                index.keyColumns.map((k) => k.collation),
+              ),
+            ),
+          )
+        : undefined;
+
     candidates.push({
       score,
       plan: coveringMap
@@ -675,6 +723,7 @@ export function selectAccessPathForScan(
             table,
             index,
             spans: spanRes.spans,
+            ...(uniquePointKeys ? { pointKeys: uniquePointKeys } : {}),
             reverse: false,
             exactHeaderMatched: true,
             outputSlots,
@@ -686,4 +735,157 @@ export function selectAccessPathForScan(
 
   candidates.sort((a, b) => b.score - a.score);
   return candidates[0]!.plan;
+}
+
+/** バイトキー列を昇順に並べ、重複を除く。 */
+export function dedupeSortedKeys(keys: readonly Uint8Array[]): Uint8Array[] {
+  if (keys.length <= 1) return [...keys];
+  const sorted = [...keys].sort(compareBytes);
+  const out: Uint8Array[] = [sorted[0]!];
+  for (let i = 1; i < sorted.length; i++) {
+    if (compareBytes(sorted[i]!, out[out.length - 1]!) !== 0) out.push(sorted[i]!);
+  }
+  return out;
+}
+
+/**
+ * 比較親和性 `cmpAff` が右列の保存済み値 (宣言親和性 `colAff` 適用済み) の型を変えないか判定する。
+ * 例: `TEXT` 列に `'1'` が入っていて `INT = TEXT` (`cmpAff = "NUMERIC"`) のときは `encodeKeyValue(1)` で
+ * `'1'` を見落とすため false を返し、HashJoin へフォールバックさせる。
+ */
+function canProbeColumnWithAffinity(colAff: Affinity, cmpAff: "NUMERIC" | "TEXT" | null): boolean {
+  if (cmpAff === null) return true;
+  if (cmpAff === "NUMERIC") return colAff === "INTEGER" || colAff === "REAL" || colAff === "NUMERIC";
+  return colAff === "TEXT";
+}
+
+/**
+ * 等値結合の右側ベース表スキャンに対して、`IndexLookupJoin` で使える最も選択的な PK / 公開済み非部分索引を選ぶ。
+ * 右側単体の定数述語で既に 1 点 PK/一意索引引きが決まっている場合は null を返し、既存の HashJoin を維持する。
+ */
+export function selectLookupAccessForJoin(
+  scan: Extract<LogicalPlan, { kind: "scan" }>,
+  rightKeys: readonly BoundExpr[],
+  keyCollations: readonly Collation[],
+  keyAffinities: readonly { readonly left: Affinity | null; readonly right: Affinity | null }[],
+): JoinLookupTarget | null {
+  const table = scan.table;
+  const outputSlots = scan.columns.map((c) => c.slotIndex);
+  const slotToScanIdx = new Map<number, number>();
+  for (let i = 0; i < scan.columns.length; i++) {
+    if (scan.columns[i]!.slotIndex >= 0) slotToScanIdx.set(scan.columns[i]!.slotIndex, i);
+  }
+
+  // 右側裸列ごとの (slotIndex:collation -> joinKeyIdx) マップを構築 (親和性・照合が厳密に安全な鍵のみ)。
+  const joinKeyBySlotColl = new Map<string, number>();
+  for (let i = 0; i < rightKeys.length; i++) {
+    const rk = rightKeys[i]!;
+    if (rk.kind !== "col" || (rk.outerDepth ?? 0) !== 0) continue;
+    const col = scan.columns[rk.index];
+    if (!col || col.slotIndex < 0) continue;
+    const aff = keyAffinities[i]!;
+    if (!canProbeColumnWithAffinity(col.affinity, comparisonAffinity(aff.left, aff.right))) continue;
+    const k = `${col.slotIndex}:${keyCollations[i]!}`;
+    if (!joinKeyBySlotColl.has(k)) joinKeyBySlotColl.set(k, i);
+  }
+  if (joinKeyBySlotColl.size === 0) return null;
+
+  const matchPrefix = (
+    keySpecs: readonly IndexColumnSpec[],
+    staticConstraints: ReadonlyMap<string, ColConstraint>,
+  ): { sources: LookupKeySource[]; joinCount: number; staticFull: boolean; impossible: boolean } => {
+    const sources: LookupKeySource[] = [];
+    let joinCount = 0;
+    let staticPrefix = 0;
+    let staticBroken = false;
+    for (const spec of keySpecs) {
+      const scanIdx = slotToScanIdx.get(spec.slotIndex);
+      const c = scanIdx !== undefined ? staticConstraints.get(constraintKey(scanIdx, spec.collation)) : undefined;
+      if (c?.impossible) return { sources: [], joinCount: 0, staticFull: false, impossible: true };
+      const jk = joinKeyBySlotColl.get(`${spec.slotIndex}:${spec.collation}`);
+      if (jk !== undefined) {
+        sources.push({ kind: "join_key", joinKeyIdx: jk });
+        joinCount++;
+        if (!staticBroken && c?.eq !== undefined && !c.isNull && !isNullOrNaN(c.eq)) staticPrefix++;
+        else staticBroken = true;
+        continue;
+      }
+      if (c?.eq !== undefined && !c.isNull && !isNullOrNaN(c.eq)) {
+        sources.push({ kind: "const", value: c.eq });
+        if (!staticBroken) staticPrefix++;
+        continue;
+      }
+      break;
+    }
+    return {
+      sources,
+      joinCount,
+      staticFull: keySpecs.length > 0 && staticPrefix === keySpecs.length,
+      impossible: false,
+    };
+  };
+
+  interface LookupCandidate {
+    readonly score: number;
+    readonly joinCount: number;
+    readonly kindRank: number; // pk=3, unique=2, local=1, global=0
+    readonly target: JoinLookupTarget;
+  }
+  const candidates: LookupCandidate[] = [];
+
+  if (table.pkColumns.length > 0) {
+    const pkCons =
+      scan.predicates.length > 0
+        ? extractColumnConstraints(scan.predicates, scan.columns, table.pkColumns, slotToScanIdx)
+        : new Map<string, ColConstraint>();
+    const m = matchPrefix(table.pkColumns, pkCons);
+    if (m.impossible) return null;
+    if (m.staticFull) return null;
+    if (m.joinCount > 0) {
+      const isExactPoint = m.sources.length === table.pkColumns.length;
+      candidates.push({
+        score: isExactPoint ? 100 : 75 + m.sources.length * 5,
+        joinCount: m.joinCount,
+        kindRank: 3,
+        target: { table, keySources: m.sources, isExactPoint, outputSlots, schema: scan.schema },
+      });
+    }
+  }
+
+  for (const index of table.indexes) {
+    if (!indexVisibleToQueries(index) || index.keyColumns.length === 0 || index.whereExpr !== undefined) continue;
+    const idxCons =
+      scan.predicates.length > 0
+        ? extractColumnConstraints(scan.predicates, scan.columns, index.keyColumns, slotToScanIdx)
+        : new Map<string, ColConstraint>();
+    const m = matchPrefix(index.keyColumns, idxCons);
+    if (m.impossible) return null;
+    if (index.kind === "unique" && m.staticFull) return null;
+    if (m.joinCount === 0) continue;
+    const coveringMap = buildCoveringOutputMap(scan, index);
+    const isExactPoint = index.kind === "unique" && m.sources.length === index.keyColumns.length;
+    const score = isExactPoint
+      ? coveringMap
+        ? 98
+        : 94
+      : (index.kind === "local" ? (coveringMap ? 82 : 68) : coveringMap ? 85 : 70) + m.sources.length * 3;
+    candidates.push({
+      score,
+      joinCount: m.joinCount,
+      kindRank: index.kind === "unique" ? 2 : index.kind === "local" ? 1 : 0,
+      target: {
+        table,
+        index,
+        keySources: m.sources,
+        isExactPoint,
+        ...(coveringMap ? { coveringMap } : {}),
+        outputSlots,
+        schema: scan.schema,
+      },
+    });
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.score - a.score || b.joinCount - a.joinCount || b.kindRank - a.kindRank);
+  return candidates[0]!.target;
 }

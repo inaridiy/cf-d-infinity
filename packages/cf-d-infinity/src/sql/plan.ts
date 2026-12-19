@@ -294,11 +294,32 @@ export interface CoprocessorTopNSpec {
   readonly limit: number;
 }
 
+/** IndexLookupJoin の探索先 (PK または公開済み非部分索引) の先頭キー列への束縛元。 */
+export type LookupKeySource =
+  | { readonly kind: "join_key"; readonly joinKeyIdx: number }
+  | { readonly kind: "const"; readonly value: SqlValue };
+
+/** IndexLookupJoin の右側探索計画。 */
+export interface JoinLookupTarget {
+  readonly table: TableSchema;
+  /** 未指定なら主キー (`d/`)、指定時は公開済み非部分索引 (`local` / `global` / `unique`)。 */
+  readonly index?: IndexSchema;
+  /** 索引または PK の先頭から連続するキー列の束縛元 (最低 1 つは `join_key`)。 */
+  readonly keySources: readonly LookupKeySource[];
+  /** PK 全列または unique 索引全列が非 NULL で一意に決まるか (点 `batchGet` 可)。 */
+  readonly isExactPoint: boolean;
+  /** カバーリング索引時の無損失出力マップ。非カバーリングまたは PK 時は未指定。 */
+  readonly coveringMap?: readonly IndexOutputSource[];
+  readonly outputSlots: readonly number[];
+  readonly schema: readonly OutputColumn[];
+}
+
 /** RegionDO の `runV2Coprocessor` が同期実行する押し下げ計画。 */
 export interface V2CoprocessorPlan extends CoprocessorPlanBase {
   readonly kind: "v2_scan";
   readonly outputTypes: readonly ColumnType[];
-  readonly scanKind: "table" | "index_covering";
+  /** `index_keys` は索引エントリから復元した本体行キー (`d/...`) を 1 列の BLOB として返す。 */
+  readonly scanKind: "table" | "index_covering" | "index_keys";
   readonly table: TableSchema;
   readonly index?: IndexSchema;
   readonly exactHeaderMatched: boolean;
@@ -352,6 +373,8 @@ export type PhysicalPlan =
       readonly table: TableSchema;
       readonly index: IndexSchema;
       readonly spans: readonly KeySpan[];
+      /** unique 索引の全列非 NULL 等値/IN 時の厳密点キー列 (`encodeUniqueIndexKey` 済み)。 */
+      readonly pointKeys?: readonly Uint8Array[];
       readonly reverse: boolean;
       readonly exactHeaderMatched: boolean;
       readonly outputSlots: readonly number[];
@@ -394,6 +417,22 @@ export type PhysicalPlan =
       readonly lazyBuild?: boolean;
       readonly left: PhysicalPlan;
       readonly right: PhysicalPlan;
+      readonly leftKeys: readonly BoundExpr[];
+      readonly rightKeys: readonly BoundExpr[];
+      readonly keyCollations: readonly Collation[];
+      readonly keyAffinities: readonly { readonly left: Affinity | null; readonly right: Affinity | null }[];
+      readonly residualCondition?: BoundExpr;
+      readonly schema: readonly OutputColumn[];
+    }
+  | {
+      readonly kind: "index_lookup_join";
+      readonly joinType: "INNER" | "LEFT";
+      readonly left: PhysicalPlan;
+      readonly target: JoinLookupTarget;
+      /** 右側スキャン単体の残差述語 (列番号は `target.schema` 基準)。 */
+      readonly rightResidualFilter?: BoundExpr;
+      /** MPP (Tier 2) 変換用の右側元の物理計画。 */
+      readonly rightFallback: PhysicalPlan;
       readonly leftKeys: readonly BoundExpr[];
       readonly rightKeys: readonly BoundExpr[];
       readonly keyCollations: readonly Collation[];
@@ -587,7 +626,13 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
       return `${pad}IndexLookup(${plan.table.name}.${plan.index.name}[${plan.index.kind}], spans=${plan.spans.length}, rev=${plan.reverse}${plan.residualFilter ? ", filter" : ""})`;
     case "coprocessor_scan": {
       const cp = plan.coprocessorPlan;
-      const stages = [cp.scanKind === "index_covering" ? `idx:${cp.index?.name}` : `tbl:${cp.table.name}`];
+      const stages = [
+        cp.scanKind === "index_covering"
+          ? `idx:${cp.index?.name}`
+          : cp.scanKind === "index_keys"
+            ? `idxkeys:${cp.index?.name}`
+            : `tbl:${cp.table.name}`,
+      ];
       if (cp.filter) stages.push("filter");
       if (cp.project) stages.push("project");
       if (cp.partialAgg) stages.push("partialAgg");
@@ -610,6 +655,15 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
         return `${pad}${name}(${na}keys=${plan.leftKeys.length}${plan.residualCondition ? ", residual" : ""})\n${formatPhysicalPlan(plan.left, indent + 1)}\n${formatPhysicalPlan(plan.right, indent + 1)}`;
       }
       return `${pad}HashJoin(${plan.joinType}, keys=${plan.leftKeys.length})\n${formatPhysicalPlan(plan.left, indent + 1)}\n${formatPhysicalPlan(plan.right, indent + 1)}`;
+    case "index_lookup_join": {
+      const via = plan.target.index
+        ? `${plan.target.table.name}.${plan.target.index.name}[${plan.target.index.kind}]`
+        : `${plan.target.table.name}[pk]`;
+      const mode = plan.target.isExactPoint ? "point" : `prefix=${plan.target.keySources.length}`;
+      const cov = plan.target.coveringMap ? ", covering" : "";
+      const filt = plan.rightResidualFilter || plan.residualCondition ? ", filter" : "";
+      return `${pad}IndexLookupJoin(${plan.joinType}, via=${via}, ${mode}${cov}${filt})\n${formatPhysicalPlan(plan.left, indent + 1)}`;
+    }
     case "nested_loop_join":
       return `${pad}NestedLoopJoin(${plan.joinType})\n${formatPhysicalPlan(plan.left, indent + 1)}\n${formatPhysicalPlan(plan.right, indent + 1)}`;
     case "hash_agg":

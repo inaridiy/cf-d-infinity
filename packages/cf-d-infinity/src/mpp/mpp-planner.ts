@@ -67,6 +67,21 @@ function mapScans(plan: PhysicalPlan, onScan: (scan: ScanPlan) => PhysicalPlan, 
         rightKeys: plan.rightKeys.map(ex),
         residualCondition: opt(plan.residualCondition),
       };
+    case "index_lookup_join":
+      // MPP (R2 走査) では索引の 1 件引きを行わず、右側の元の走査を使った HashJoin へ戻す。
+      return {
+        kind: "hash_join",
+        joinType: plan.joinType,
+        lazyBuild: true,
+        left: go(plan.left),
+        right: go(plan.rightFallback),
+        leftKeys: plan.leftKeys.map(ex),
+        rightKeys: plan.rightKeys.map(ex),
+        keyCollations: plan.keyCollations,
+        keyAffinities: plan.keyAffinities,
+        residualCondition: opt(plan.residualCondition),
+        schema: plan.schema,
+      };
     case "nested_loop_join":
       return { ...plan, left: go(plan.left), right: go(plan.right), condition: opt(plan.condition) };
     case "hash_agg":

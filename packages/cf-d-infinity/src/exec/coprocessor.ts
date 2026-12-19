@@ -794,10 +794,12 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
           }
         }
 
-        const scanned =
+        const scanned: SqlValue[] =
           plan.scanKind === "table"
             ? decodeTableRowSlots(entry.value, plan.table, plan.outputSlots)
-            : decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? []);
+            : plan.scanKind === "index_keys"
+              ? [{ tag: "blob", value: buildDataRowKeyFromIndexEntry(entry, plan.table, plan.index!) }]
+              : decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? []);
         if (!plan.filter || passesFilter(plan.filter, scanned, evalCtx)) {
           const row = plan.project ? projectRow(plan.project, scanned, evalCtx) : scanned;
           if (partialAggState) {

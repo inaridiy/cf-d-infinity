@@ -1,33 +1,30 @@
-// 未修正の構造課題の再現 (正しい振る舞いを表明する)。持ち主の判断待ち。
+// 回帰オラクル (`test/open/` から昇格)。
 //
-// [DINF-R2] 不変条件 I2 (ホット行 2PC + OCC リトライ雪崩と不要な索引書込・RPC 往復数)。
-// 持ち主: `Executor` DML (`src/exec/dml.ts`) + `TxDO` (`src/txn/txdo.ts`) +
-// `RegionDO` (`src/region/region-kernel.ts`) + `DistributedTxnClient` (`src/txn/txn-client.ts`)。
+// [DINF-R2A] 不変条件 I2 (ホット行 2PC + OCC リトライ雪崩と不要な索引書込・RPC 往復数)。
+// 持ち主: `Executor` DML (`src/exec/dml.ts`) + `DistributedTxnClient` (`src/txn/txn-client.ts`) +
+// `Operators` (`src/exec/operators.ts`)。
 //
-// 本番 Step A 後 (`2026-12-18T06:41:12〜15Z`)、`AccountRepo.syncUserAndBillingAccount` が
-// 同一オーナー行に 9 件集中した際、`352 → 747 → 1,437 → 1,783 → 2,000×5 ms` (5 件タイムアウト) を記録した。
-// ここでは `d/`・`g/`・`u/` を別 Region に分離した `SimCluster` で次を再現する。
-// 1. 索引列が不変な `ON CONFLICT (provider, provider_subject) DO UPDATE` (`last_login_at` のみ更新) でも、
-//    `buildUpdateOpsForRow` (`src/exec/dml.ts:184`) が未変更の `public` な `g/`・`u/` へ `put` を積み、
-//    本来 1 読取もしていない `g/` Region まで 2PC 参加者に引き込む。
-// 2. 9 並列の `syncUserAndBillingAccount` 相当取引を `dinf-sql.ts` と同じ `maxRetries = 4`
-//    (equal jitter バックオフ) で走らせたときの RPC 内訳・競合増幅・失敗件数・仮想経過時間を計測する。
-// `STATS=1 OPEN=1 npx vitest run test/open/hot-row-2pc-contention.test.ts` で詳細数値を出力する。
+// 1. 索引列が不変な `ON CONFLICT (provider, provider_subject) DO UPDATE` (`last_login_at` のみ更新) で、
+//    未変更の `public` な `g/`・`u/` へ `writeOp` を積まず、`g/` Region を 2PC に巻き込まないこと、
+//    および読取が最小 3 DO RPC (計 11 DO RPC) に収まることを検証する。
+// 2. 9 並列の `syncUserAndBillingAccount` 相当取引 (`dinf-sql.ts` 準拠 `maxRetries = 4`) が
+//    `maxDelayMs = 20` の `d/`・`g/`・`u/` 分離構成で全件成功することを検証する。
+// `STATS=1 npx vitest run test/hot-row-2pc-contention.test.ts` で詳細数値を出力する。
 
 import { describe, expect, it } from "vitest";
-import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../../src/codec/key";
-import { ConflictError } from "../../src/errors";
-import { runV2Coprocessor } from "../../src/exec/coprocessor";
-import { SqlEngine } from "../../src/exec/engine";
-import type { MetaRpc } from "../../src/meta/meta-kernel";
-import type { RegionMethod, RegionRpc } from "../../src/region/region-kernel";
-import { sleep } from "../../src/runtime";
-import type { V2CoprocessorPlan } from "../../src/sql/plan";
-import { DistributedTxnClient } from "../../src/txn/txn-client";
-import type { TxRpc } from "../../src/txn/txdo";
-import { sqlText } from "../../src/value";
-import { spansFromCuts } from "../sim/region-cuts";
-import { SimCluster } from "../sim/sim-cluster";
+import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../src/codec/key";
+import { ConflictError } from "../src/errors";
+import { runV2Coprocessor } from "../src/exec/coprocessor";
+import { SqlEngine } from "../src/exec/engine";
+import type { MetaRpc } from "../src/meta/meta-kernel";
+import type { RegionMethod, RegionRpc } from "../src/region/region-kernel";
+import { sleep } from "../src/runtime";
+import type { V2CoprocessorPlan } from "../src/sql/plan";
+import { DistributedTxnClient } from "../src/txn/txn-client";
+import type { TxRpc } from "../src/txn/txdo";
+import { sqlText } from "../src/value";
+import { spansFromCuts } from "./sim/region-cuts";
+import { SimCluster } from "./sim/sim-cluster";
 
 const stats = process.env.STATS === "1";
 
@@ -217,6 +214,14 @@ describe("[DINF-R2] d/・g/・u/ 分離構成の syncUserAndBillingAccount 競�
       expect(counters.writeOpsByTarget["g/"] ?? 0).toBe(0);
       expect(counters.writeOpsByTarget["u/"] ?? 0).toBe(0);
       expect(counters.regionByTarget["g/:prepare2pc"] ?? 0).toBe(0);
+      // 読取 RPC は最小 3 回 (SELECT user の u/+d/ と billing DO NOTHING の u/)、総 DO RPC は 11 回。
+      const readRpcs =
+        (counters.regionByMethod.get ?? 0) +
+        (counters.regionByMethod.batchGet ?? 0) +
+        (counters.regionByMethod.scan ?? 0) +
+        (counters.regionByMethod.execCoprocessor ?? 0);
+      expect(readRpcs).toBe(3);
+      expect(Object.values(counters.delivered).reduce((a, b) => a + b, 0)).toBe(11);
     } finally {
       c.close();
     }

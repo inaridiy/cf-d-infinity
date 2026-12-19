@@ -1,29 +1,23 @@
-// 未修正の構造課題の再現 (正しい振る舞いを表明する)。持ち主の判断待ち。
+// 回帰オラクル (`test/open/` から昇格)。
 //
 // [DINF-R1] 不変条件 I6 (配置非依存・選択的 JOIN の実行予算)。
 // 持ち主: Optimizer (`src/sql/optimizer-physical.ts`) + Executor (`src/exec/operators.ts`)。
 //
-// 現行の `lowerToPhysical` (`case "join"`) は等値結合を無条件に `hash_join` へ落とし、
-// `HashJoinOperator.buildRight()` が右表の全行・全要求列をメモリに載せる (`DEFAULT_MAX_OPERATOR_BYTES = 32 MiB`)。
-// また `lazyBuild` は準結合 (`semi_join`) にしか付かないため、左表が 0 行の `INNER JOIN` でも右表を全件構築する。
-// さらに `substr(con.source_markdown, 1, 800)` のような射影は結合の下に押し下がらないため、
-// 長文列の全体が Region から送られハッシュ表に積まれる。
-//
-// 結果として `remake-rebabel` の `TmCorpusReads.listTranslationMemoryPage` や `rebabel_tm_fts` との
-// `INNER JOIN` のように、左表が少数行に絞られ右表の結合キーに索引がある場合でも、右表が 32 MiB を超えると
-// `ResourceLimitError: hash join build memory limit exceeded` で失敗する。
-// `STATS=1 OPEN=1 npx vitest run test/open/selective-join-memory-limit.test.ts` で詳細数値を出力する。
+// `IndexLookupJoin` (選択的な左表から右側 PK / 公開済み非部分索引へ小バッチで引き当て) と
+// `HashJoin` の `lazyBuild` (左 0 行なら右表を走査しない) により、左表が少数行に絞られているとき
+// 右表が 32 MiB を超えても `ResourceLimitError` を起こさず、対象行だけを読んで `SqliteOracle` と一致する。
+// `STATS=1 npx vitest run test/selective-join-memory-limit.test.ts` で詳細数値を出力する。
 
 import { describe, expect, it } from "vitest";
-import { decodeDataKeyHeader, encodeDataTableSpan, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../../src/codec/key";
-import { runV2Coprocessor } from "../../src/exec/coprocessor";
-import { SqlEngine } from "../../src/exec/engine";
-import type { V2CoprocessorPlan } from "../../src/sql/plan";
-import { sqlText } from "../../src/value";
-import { SqliteOracle } from "../oracle/sqlite-oracle";
-import { spansFromCuts, tableSlotCuts } from "../sim/region-cuts";
-import { SimCluster } from "../sim/sim-cluster";
-import { StorageProbe } from "../sim/storage-probe";
+import { decodeDataKeyHeader, encodeDataTableSpan, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../src/codec/key";
+import { runV2Coprocessor } from "../src/exec/coprocessor";
+import { SqlEngine } from "../src/exec/engine";
+import type { V2CoprocessorPlan } from "../src/sql/plan";
+import { sqlText } from "../src/value";
+import { SqliteOracle } from "./oracle/sqlite-oracle";
+import { spansFromCuts, tableSlotCuts } from "./sim/region-cuts";
+import { SimCluster } from "./sim/sim-cluster";
+import { StorageProbe } from "./sim/storage-probe";
 
 const stats = process.env.STATS === "1";
 

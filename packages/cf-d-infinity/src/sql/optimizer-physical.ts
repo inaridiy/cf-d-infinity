@@ -34,12 +34,60 @@ import {
   splitConjuncts,
   type OptimizeOptions,
 } from "./optimizer-logical";
-import { selectAccessPathForScan } from "./optimizer-spans";
+import { selectAccessPathForScan, selectLookupAccessForJoin } from "./optimizer-spans";
 
 // ---- Pass 5: 物理プラン生成 + HashJoin + TopN 融合 + Coprocessor 押し下げ ----
 
 function columnTypesForSchema(schema: readonly OutputColumn[]): ColumnType[] {
   return schema.map(() => "mixed");
+}
+
+function isFtsLogicalScan(scan: Extract<LogicalPlan, { kind: "scan" }>): boolean {
+  return (scan.ftsMatches && scan.ftsMatches.length > 0) || scan.columns.some((c) => c.ftsScore !== undefined);
+}
+
+/**
+ * IndexLookupJoin の外側 (左) として選択的・有界とみなせるか判定する。
+ * 無条件の全表走査 × 全表走査は従来の HashJoin を保つ (全行に対する索引引き増幅を防ぐ)。
+ */
+function isSelectiveOuter(logical: LogicalPlan, physical: PhysicalPlan): boolean {
+  if (
+    physical.kind === "index_lookup_join" ||
+    physical.kind === "fts_scan" ||
+    physical.kind === "empty" ||
+    physical.kind === "values"
+  ) {
+    return true;
+  }
+  switch (logical.kind) {
+    case "empty":
+    case "values":
+    case "filter":
+    case "limit":
+    case "semi_join":
+      return true;
+    case "scan":
+      return isFtsLogicalScan(logical) || logical.predicates.length > 0;
+    case "project":
+    case "sort":
+    case "distinct": {
+      const inner = "input" in physical ? physical.input : physical;
+      return isSelectiveOuter(logical.input, inner);
+    }
+    case "subquery_scan":
+      return isSelectiveOuter(logical.input, physical);
+    case "join":
+      return (
+        logical.condition !== undefined &&
+        (isSelectiveOuter(logical.left, physical.kind === "hash_join" ? physical.left : physical) ||
+          (logical.joinType !== "LEFT" &&
+            isSelectiveOuter(logical.right, physical.kind === "hash_join" ? physical.right : physical)))
+      );
+    case "aggregate":
+    case "window":
+    case "compound":
+      return false;
+  }
 }
 
 function canPushExprToCoprocessor(expr: BoundExpr): boolean {
@@ -242,10 +290,38 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
         }
 
         if (leftKeys.length > 0) {
+          // 右側が通常ベース表スキャンで左が選択的かつ右側 PK/公開非部分索引の先頭を安全に引けるなら、
+          // 右表全件のハッシュ構築を避けて IndexLookupJoin を選ぶ (DINF-R1)。
+          if (
+            plan.right.kind === "scan" &&
+            !isFtsLogicalScan(plan.right) &&
+            right.kind !== "empty" &&
+            isSelectiveOuter(plan.left, left)
+          ) {
+            const target = selectLookupAccessForJoin(plan.right, rightKeys, keyCollations, keyAffinities);
+            if (target) {
+              const rightRes = combineConjuncts(plan.right.predicates);
+              return {
+                kind: "index_lookup_join",
+                joinType: plan.joinType,
+                left,
+                target,
+                rightResidualFilter: rightRes ? physExpr(rightRes) : undefined,
+                rightFallback: right,
+                leftKeys,
+                rightKeys,
+                keyCollations,
+                keyAffinities,
+                residualCondition: combineConjuncts(residuals),
+                schema: plan.schema,
+              };
+            }
+          }
           return {
             kind: "hash_join",
             joinType: plan.joinType,
-            ...(plan.lazyBuild ? { lazyBuild: true } : {}),
+            // INNER / LEFT でも左が空なら右を一切構築・走査しない (DINF-R1)。
+            lazyBuild: true,
             left,
             right,
             leftKeys,
