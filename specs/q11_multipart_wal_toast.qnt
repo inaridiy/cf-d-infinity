@@ -399,3 +399,328 @@ module q11_red_partial_wal_part_flush { import multipartWal(fault = "partialWalP
 module q11_red_commit_missing_staged_chunk { import multipartWal(fault = "missingStagedChunk").* }
 module q11_red_gc_prepared_staged_chunk { import multipartWal(fault = "gcPreparedStaged").* }
 module q11_red_gc_unflushed_tombstone { import multipartWal(fault = "gcUnflushedTombstone").* }
+
+// ===========================================================================
+// Part 2 (DINF-R3b): 同一 slot16 共置 TOAST (`DATA_KIND_OVERFLOW = 0xffff_ffff`) と
+// `MvccStore` の `K_main ⊔ K_overflow` 物理 B-tree 分離。
+//
+// - 本体行は `latest`/`undo`、オーバーフローチャンクは `overflow_latest`/`overflow_undo` へ分離格納する。
+// - 各 `blobId` は 1 対 1 不変所有とし、メタ列のみ UPDATE ではチャンクを読書きせずポインタを維持する。
+// - `INSERT ... SELECT` や `slot16` 変更を伴う PK UPDATE では必ず新規 `blobId` を発番し旧チャンクを削除する。
+// - `DROP TABLE` は `latest` と `overflow_latest` の両方を掃除する。
+// - 敵対的な mid-`slot16` 分割 (本体が L・オーバーフローが R) でもクロス Region フォールバックで同一値を返す。
+// ===========================================================================
+module toastOverflow {
+  const fault: str
+
+  type MainVer = { pk: str, slot: int, c: int, meta: int, ptr: str, deleted: bool }
+  type ChunkVer = { slot: int, blobId: str, chunk: int, c: int, data: str, deleted: bool }
+  type RefVer = { pk: str, c: int, meta: int, body: str, deleted: bool }
+
+  pure val allPks = Set("p1", "p2", "p3")
+  pure def slotOf(pk: str): int = if (pk == "p3") 1 else 0
+  pure def larger(x: int, y: int): int = if (x > y) x else y
+  pure def chunkData(body: str, ch: int): str = if (ch == 0) body else body
+
+  var ts: int
+  var mainVers: Set[MainVer]
+  var overflowVers: Set[ChunkVer]
+  var refHist: Set[RefVer]
+  var splitMidSlot0: bool
+  var dropped: bool
+  var doneOps: Set[str]
+  var metaUpdatedWithoutTouch: bool
+  var readOldAfterUpdate: bool
+
+  action init = all {
+    ts' = 0,
+    mainVers' = Set(),
+    overflowVers' = Set(),
+    refHist' = Set(),
+    splitMidSlot0' = false,
+    dropped' = false,
+    doneOps' = Set(),
+    metaUpdatedWithoutTouch' = false,
+    readOldAfterUpdate' = false,
+  }
+
+  // 時刻 t で見える本体行版 (存在しないか削除済みなら空集合)
+  def visibleMainAt(pk: str, t: int): Set[MainVer] = {
+    val seen = mainVers.filter(m => m.pk == pk and m.c <= t)
+    val maxC = seen.fold(-1, (h, m) => larger(h, m.c))
+    seen.filter(m => m.c == maxC and not(m.deleted))
+  }
+  def visibleChunkAt(sl: int, bid: str, ch: int, t: int): Set[ChunkVer] = {
+    val seen = overflowVers.filter(o => o.slot == sl and o.blobId == bid and o.chunk == ch and o.c <= t)
+    val maxC = seen.fold(-1, (h, o) => larger(h, o.c))
+    seen.filter(o => o.c == maxC and not(o.deleted))
+  }
+  def visibleRefAt(pk: str, t: int): Set[RefVer] = {
+    val seen = refHist.filter(r => r.pk == pk and r.c <= t)
+    val maxC = seen.fold(-1, (h, r) => larger(h, r.c))
+    seen.filter(r => r.c == maxC and not(r.deleted))
+  }
+
+  val liveMainRows: Set[MainVer] = allPks.map(pk => visibleMainAt(pk, ts)).flatten()
+  def liveOverflowAt(t: int): Set[ChunkVer] = {
+    val chunkKeys = overflowVers.map(o => { slot: o.slot, blobId: o.blobId, chunk: o.chunk })
+    chunkKeys.map(k => visibleChunkAt(k.slot, k.blobId, k.chunk, t)).flatten()
+  }
+
+  pure def makeChunks(sl: int, bid: str, c: int, body: str): Set[ChunkVer] =
+    Set(0, 1).map(ch => { slot: sl, blobId: bid, chunk: ch, c: c, data: chunkData(body, ch), deleted: false })
+
+  pure def delChunks(sl: int, bid: str, c: int): Set[ChunkVer] =
+    Set(0, 1).map(ch => { slot: sl, blobId: bid, chunk: ch, c: c, data: "", deleted: true })
+
+  // 1. 大行の初回 INSERT (p1, slot 0, blobId "b1")
+  action insertP1: bool = {
+    val nextTs = ts + 1
+    all {
+      not(dropped),
+      not(doneOps.contains("ins1")),
+      ts' = nextTs,
+      mainVers' = mainVers.union(Set({ pk: "p1", slot: 0, c: nextTs, meta: 1, ptr: "b1", deleted: false })),
+      overflowVers' = overflowVers.union(makeChunks(0, "b1", nextTs, "v1")),
+      refHist' = refHist.union(Set({ pk: "p1", c: nextTs, meta: 1, body: "v1", deleted: false })),
+      doneOps' = doneOps.union(Set("ins1")),
+      splitMidSlot0' = splitMidSlot0, dropped' = dropped,
+      metaUpdatedWithoutTouch' = metaUpdatedWithoutTouch, readOldAfterUpdate' = readOldAfterUpdate,
+    }
+  }
+
+  // 2. 非水和メタ列のみ UPDATE: p1 の meta を更新し、既存 ptr を維持してチャンクには一切触れない。
+  action updateMetaP1: bool = {
+    val cur = visibleMainAt("p1", ts)
+    val refCur = visibleRefAt("p1", ts)
+    val nextTs = ts + 1
+    all {
+      not(dropped),
+      not(doneOps.contains("updMeta")),
+      cur != Set(),
+      refCur != Set(),
+      ts' = nextTs,
+      mainVers' = mainVers.union(cur.map(m => { ...m, c: nextTs, meta: 2 })),
+      overflowVers' = overflowVers, // チャンク書込・削除ゼロ
+      refHist' = refHist.union(refCur.map(r => { ...r, c: nextTs, meta: 2 })),
+      doneOps' = doneOps.union(Set("updMeta")),
+      metaUpdatedWithoutTouch' = true,
+      splitMidSlot0' = splitMidSlot0, dropped' = dropped, readOldAfterUpdate' = readOldAfterUpdate,
+    }
+  }
+
+  // 3. 本体列の置換 UPDATE: 旧 blobId を削除し新 blobId "b2" を発番。
+  action updateBodyP1: bool = {
+    val cur = visibleMainAt("p1", ts)
+    val refCur = visibleRefAt("p1", ts)
+    val nextTs = ts + 1
+    val dels = if (fault == "leakOnDelete") Set() else cur.map(m => delChunks(m.slot, m.ptr, nextTs)).flatten()
+    all {
+      not(dropped),
+      not(doneOps.contains("updBody")),
+      cur != Set(),
+      refCur != Set(),
+      ts' = nextTs,
+      mainVers' = mainVers.union(cur.map(m => { ...m, c: nextTs, ptr: "b2" })),
+      overflowVers' = overflowVers.union(dels).union(makeChunks(0, "b2", nextTs, "v2")),
+      refHist' = refHist.union(refCur.map(r => { ...r, c: nextTs, body: "v2" })),
+      doneOps' = doneOps.union(Set("updBody")),
+      splitMidSlot0' = splitMidSlot0, dropped' = dropped,
+      metaUpdatedWithoutTouch' = metaUpdatedWithoutTouch, readOldAfterUpdate' = readOldAfterUpdate,
+    }
+  }
+
+  // 4. INSERT ... SELECT による大行コピー (p1 -> p2): 新規 blobId "b3" を必ず発番。
+  action copyP1ToP2: bool = {
+    val cur = visibleMainAt("p1", ts)
+    val refCur = visibleRefAt("p1", ts)
+    val nextTs = ts + 1
+    all {
+      not(dropped),
+      not(doneOps.contains("copy")),
+      cur != Set(),
+      refCur != Set(),
+      ts' = nextTs,
+      if (fault == "sharedBlobId") all {
+        mainVers' = mainVers.union(cur.map(m => { pk: "p2", slot: 0, c: nextTs, meta: m.meta, ptr: m.ptr, deleted: false })),
+        overflowVers' = overflowVers,
+      } else all {
+        mainVers' = mainVers.union(cur.map(m => { pk: "p2", slot: 0, c: nextTs, meta: m.meta, ptr: "b3", deleted: false })),
+        overflowVers' = overflowVers.union(refCur.map(r => makeChunks(0, "b3", nextTs, r.body)).flatten()),
+      },
+      refHist' = refHist.union(refCur.map(r => { pk: "p2", c: nextTs, meta: r.meta, body: r.body, deleted: false })),
+      doneOps' = doneOps.union(Set("copy")),
+      splitMidSlot0' = splitMidSlot0, dropped' = dropped,
+      metaUpdatedWithoutTouch' = metaUpdatedWithoutTouch, readOldAfterUpdate' = readOldAfterUpdate,
+    }
+  }
+
+  // 5. p1 の DELETE: 本体と所有チャンクを原子的に削除。
+  action deleteP1: bool = {
+    val cur = visibleMainAt("p1", ts)
+    val nextTs = ts + 1
+    val dels = if (fault == "leakOnDelete") Set() else cur.map(m => delChunks(m.slot, m.ptr, nextTs)).flatten()
+    all {
+      not(dropped),
+      not(doneOps.contains("del1")),
+      cur != Set(),
+      ts' = nextTs,
+      mainVers' = mainVers.union(Set({ pk: "p1", slot: 0, c: nextTs, meta: 0, ptr: "", deleted: true })),
+      overflowVers' = overflowVers.union(dels),
+      refHist' = refHist.union(Set({ pk: "p1", c: nextTs, meta: 0, body: "", deleted: true })),
+      doneOps' = doneOps.union(Set("del1")),
+      splitMidSlot0' = splitMidSlot0, dropped' = dropped,
+      metaUpdatedWithoutTouch' = metaUpdatedWithoutTouch, readOldAfterUpdate' = readOldAfterUpdate,
+    }
+  }
+
+  // 6. slot16 移動を伴う PK UPDATE (p2 @ slot 0 -> p3 @ slot 1): チャンクを slot 1 へ新 blobId "b4" で移し旧チャンクを削除。
+  action moveP2ToP3: bool = {
+    val cur = visibleMainAt("p2", ts)
+    val refCur = visibleRefAt("p2", ts)
+    val nextTs = ts + 1
+    all {
+      not(dropped),
+      not(doneOps.contains("move")),
+      cur != Set(),
+      refCur != Set(),
+      ts' = nextTs,
+      if (fault == "staleSlotMove") all {
+        mainVers' = mainVers
+          .union(Set({ pk: "p2", slot: 0, c: nextTs, meta: 0, ptr: "", deleted: true }))
+          .union(cur.map(m => { pk: "p3", slot: 1, c: nextTs, meta: m.meta, ptr: m.ptr, deleted: false })),
+        overflowVers' = overflowVers,
+      } else all {
+        mainVers' = mainVers
+          .union(Set({ pk: "p2", slot: 0, c: nextTs, meta: 0, ptr: "", deleted: true }))
+          .union(cur.map(m => { pk: "p3", slot: 1, c: nextTs, meta: m.meta, ptr: "b4", deleted: false })),
+        overflowVers' = overflowVers
+          .union(cur.map(m => delChunks(m.slot, m.ptr, nextTs)).flatten())
+          .union(refCur.map(r => makeChunks(1, "b4", nextTs, r.body)).flatten()),
+      },
+      refHist' = refHist
+        .union(Set({ pk: "p2", c: nextTs, meta: 0, body: "", deleted: true }))
+        .union(refCur.map(r => { pk: "p3", c: nextTs, meta: r.meta, body: r.body, deleted: false })),
+      doneOps' = doneOps.union(Set("move")),
+      splitMidSlot0' = splitMidSlot0, dropped' = dropped,
+      metaUpdatedWithoutTouch' = metaUpdatedWithoutTouch, readOldAfterUpdate' = readOldAfterUpdate,
+    }
+  }
+
+  // 7. 敵対的 mid-slot16 分割: slot 0 の本体行と overflow が別 Region に分かれる。
+  action triggerMidSlotSplit: bool = all {
+    not(dropped),
+    not(splitMidSlot0),
+    ts >= 1,
+    splitMidSlot0' = true,
+    ts' = ts, mainVers' = mainVers, overflowVers' = overflowVers, refHist' = refHist,
+    dropped' = dropped, doneOps' = doneOps,
+    metaUpdatedWithoutTouch' = metaUpdatedWithoutTouch, readOldAfterUpdate' = readOldAfterUpdate,
+  }
+
+  // 8. 過去スナップショット読取の到達確認 (updBody 後に旧時刻の v1 を読む)
+  action witnessHistoricalRead: bool = all {
+    doneOps.contains("updBody"),
+    not(readOldAfterUpdate),
+    readOldAfterUpdate' = true,
+    ts' = ts, mainVers' = mainVers, overflowVers' = overflowVers, refHist' = refHist,
+    splitMidSlot0' = splitMidSlot0, dropped' = dropped, doneOps' = doneOps,
+    metaUpdatedWithoutTouch' = metaUpdatedWithoutTouch,
+  }
+
+  // 9. DROP TABLE 掃除: latest と overflow_latest の両方を消す。
+  action dropTableSweep: bool = {
+    val nextTs = ts + 1
+    val mainDels = liveMainRows.map(m => { pk: m.pk, slot: m.slot, c: nextTs, meta: 0, ptr: "", deleted: true })
+    val ovDels =
+      if (fault == "dropSkipsOverflow") Set()
+      else liveOverflowAt(ts).map(o => { slot: o.slot, blobId: o.blobId, chunk: o.chunk, c: nextTs, data: "", deleted: true })
+    val refDels = allPks.filter(pk => visibleRefAt(pk, ts) != Set())
+      .map(pk => { pk: pk, c: nextTs, meta: 0, body: "", deleted: true })
+    all {
+      not(dropped),
+      ts >= 1,
+      ts' = nextTs,
+      dropped' = true,
+      mainVers' = mainVers.union(mainDels),
+      overflowVers' = overflowVers.union(ovDels),
+      refHist' = refHist.union(refDels),
+      splitMidSlot0' = splitMidSlot0, doneOps' = doneOps,
+      metaUpdatedWithoutTouch' = metaUpdatedWithoutTouch, readOldAfterUpdate' = readOldAfterUpdate,
+    }
+  }
+
+  action step = any {
+    insertP1, updateMetaP1, updateBodyP1, copyP1ToP2, deleteP1,
+    moveP2ToP3, triggerMidSlotSplit, witnessHistoricalRead, dropTableSweep,
+  }
+
+  // ---- 読取解像と不変条件 ----
+
+  // 時刻 t に pk を読んだ結果 (meta, body)。mid-slot16 分割時にフォールバックを欠くと L 側の局所読取が失敗する。
+  def resolveRowAt(pk: str, t: int): Set[{ meta: int, body: str }] =
+    visibleMainAt(pk, t).map(m => {
+      val localOnlyFail = splitMidSlot0 and m.slot == 0 and fault == "noMidSlotFallback"
+      val c0 = if (localOnlyFail) Set() else visibleChunkAt(m.slot, m.ptr, 0, t)
+      val c1 = if (localOnlyFail) Set() else visibleChunkAt(m.slot, m.ptr, 1, t)
+      val body =
+        if (c0.size() == 1 and c1.size() == 1)
+          c0.fold("", (_, o) => o.data)
+        else "MISSING"
+      { meta: m.meta, body: body }
+    })
+
+  def expectedRowAt(pk: str, t: int): Set[{ meta: int, body: str }] =
+    visibleRefAt(pk, t).map(r => { meta: r.meta, body: r.body })
+
+  // 1. すべての時刻 t ∈ 1..ts と全 PK で、TOAST 解像結果が論理履歴と完全一致する。
+  val snapshotExact =
+    1.to(ts).forall(t => allPks.forall(pk => resolveRowAt(pk, t) == expectedRowAt(pk, t)))
+
+  // 2. 最新状態において孤立オーバーフローチャンクが存在せず、DROP TABLE 後は空になる。
+  val noOrphanOverflow = and {
+    liveOverflowAt(ts).forall(o => liveMainRows.exists(m => m.slot == o.slot and m.ptr == o.blobId)),
+    not(dropped) or (liveMainRows == Set() and liveOverflowAt(ts) == Set()),
+  }
+
+  // 3. 2 つの生存行が同じ blobId を共有しない (厳格 1 対 1 所有)。
+  val uniqueBlobOwnership =
+    liveMainRows.forall(a => liveMainRows.forall(b => a.pk == b.pk or a.ptr != b.ptr))
+
+  val safe = and {
+    snapshotExact,
+    noOrphanOverflow,
+    uniqueBlobOwnership,
+  }
+
+  // ---- 到達可能性 (witness) ----
+  val noToastFullJourney = not(and {
+    dropped,
+    splitMidSlot0,
+    metaUpdatedWithoutTouch,
+    doneOps == Set("ins1", "updMeta", "updBody", "copy", "del1", "move"),
+  })
+  val noHistoricalReadAfterUpdate = not(readOldAfterUpdate and dropped)
+}
+
+module q11_toast_overflow {
+  import toastOverflow(fault = "none").*
+
+  run toastFullFlowTest = init
+    .then(insertP1)
+    .then(updateMetaP1)
+    .then(copyP1ToP2)
+    .then(updateBodyP1)
+    .then(witnessHistoricalRead)
+    .then(triggerMidSlotSplit)
+    .then(deleteP1)
+    .then(moveP2ToP3)
+    .then(dropTableSweep)
+    .expect(safe and dropped and splitMidSlot0 and metaUpdatedWithoutTouch and readOldAfterUpdate)
+}
+
+module q11_red_toast_shared_blob_id { import toastOverflow(fault = "sharedBlobId").* }
+module q11_red_toast_leak_on_delete { import toastOverflow(fault = "leakOnDelete").* }
+module q11_red_toast_drop_skips_overflow { import toastOverflow(fault = "dropSkipsOverflow").* }
+module q11_red_toast_stale_slot_move { import toastOverflow(fault = "staleSlotMove").* }
+module q11_red_toast_no_mid_slot_fallback { import toastOverflow(fault = "noMidSlotFallback").* }

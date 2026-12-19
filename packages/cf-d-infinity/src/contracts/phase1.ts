@@ -315,6 +315,10 @@ export interface TxnHandle {
    * Coprocessor 押し下げ可否の細粒度判定に使用する (無関係な表への書込で他表の押し下げを阻害しない)。
    */
   hasStagedWritesIn(spans: readonly KeySpan[]): boolean;
+  /** TOAST オーバーフロー用の 16 バイト一意 ID を決定的 Runtime から発番する (Q11)。 */
+  newBlobId?(): Uint8Array;
+  /** 表 `tableId` のいずれかの `slot16` が Region 境界で割れているか (敵対的 mid-slot16 分割検出、Q11)。 */
+  hasMidSlotBoundary?(tableId: number): boolean;
 
   /** 書込バッファへ put/delete を積む (COMMIT 時に 1PC または TxDO 2PC で原子適用)。 */
   stageWrites(ops: readonly WriteOp[]): void;

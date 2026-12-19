@@ -610,9 +610,11 @@ describe("3-way placement equivalence oracle (SQLite vs 1-Region NoOpt vs 4-16 R
     await expect(
       tight.run("SELECT a.id, b.pad FROM big a JOIN big b ON a.id = b.id"),
     ).rejects.toThrow(ResourceLimitError);
-    // DML materialized buffer (UPDATE / DELETE)
-    await expect(tight.run("UPDATE big SET grp = grp + 1")).rejects.toThrow(ResourceLimitError);
-    await expect(tight.run("DELETE FROM big")).rejects.toThrow(ResourceLimitError);
+    // DML materialized buffer (UPDATE / DELETE): 主キー射影 (40行×16B=640B) と RETURNING バッファの両方が上限に従う
+    const tightDml = new SqlEngine(client, { maxMemoryBytes: 512 });
+    await expect(tightDml.run("UPDATE big SET grp = grp + 1")).rejects.toThrow(ResourceLimitError);
+    await expect(tightDml.run("DELETE FROM big")).rejects.toThrow(ResourceLimitError);
+    await expect(tight.run("UPDATE big SET grp = grp + 1 RETURNING pad")).rejects.toThrow(ResourceLimitError);
   });
 });
 

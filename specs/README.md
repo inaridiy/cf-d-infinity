@@ -15,7 +15,7 @@ v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋�
 | `q8_mpp_exchange.qnt` | MPP の再実行時の冪等性、結果の原子的な公開、R2 Exchange の GC | Phase 3 検査対象 |
 | `q9_txn_staged_ddl.qnt` | 明示的な取引の中の DDL。Drizzle の表の作り直し (`CREATE → INSERT SELECT → DROP → RENAME`) の確定と中止 | Phase 3 検査対象 |
 | `q10_fts_bm25.qnt` | FTS5 `f/` 転置索引 (posting・doclen・16 ストライプ統計) の 2PC 原子更新・直列化読取・Split 跨ぎ掃除 | 検査対象 |
-| `q11_multipart_wal_toast.qnt` | Multi-part WAL (`wal_<gen>(seq, part)`)・`commit()` 限定事前ステージ (`staged_writes`)・`latest.seq <= flushedSeq` による定数メモリ墓標回収 | 検査対象 |
+| `q11_multipart_wal_toast.qnt` | Multi-part WAL (`wal_<gen>(seq, part)`)・`commit()` 限定事前ステージ (`staged_writes`)・`latest.seq <= flushedSeq` による定数メモリ墓標回収・同一 `slot16` 共置 TOAST (`0xffff_ffff`) と `K_main ⊔ K_overflow` 物理分離 | 検査対象 |
 
 ## 実行方法
 
@@ -35,7 +35,7 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 - **test** は `quint test` で各モデル内の決定的な実行列を検査する。検査器の異常終了、反例の欠落、
   テスト 0 件はいずれも失敗となる。
 - Q2、Q7 と Q8、Q4 と Q9、Q10 と Q11 の 4 組は、残りのモデルと並行して検査し、結果を最後に表示する。
-  全 144 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
+  全 154 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
 
 全探索の状態数と TLC の実行時間は次のとおり。時間は、上の全件検査の中で他の組と並行して測った。
 
@@ -59,6 +59,7 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 | `q10_fts_bm25` | 84,447 | 11 秒 |
 | `q10_fts_drop_sweep` | 300 | 6 秒 |
 | `q11_multipart_wal` | 1,300 | 0.7 秒 |
+| `q11_toast_overflow` | 565 | 0.7 秒 |
 
 単独で確認する場合は Java と Quint を PATH に置いて次のように実行する。最後の例は反例の手順を表示して非 0 で終了する。
 
@@ -654,3 +655,8 @@ M は次の順に進む。どの時点で中止しても、Worker が消えて�
 | `q11_red_commit_missing_staged_chunk` | `atomicMultiPartApply` | 事前ステージチャンクの欠損を検査せず部分適用する |
 | `q11_red_gc_prepared_staged_chunk` | `atomicMultiPartApply` | `prepared` 保護中の `staged_writes` を TTL GC で消して `finalize2pc` の書込を欠損させる |
 | `q11_red_gc_unflushed_tombstone` | `tombstoneFlushedBeforeGc` | `latest.seq <= flushedSeq` を検査せず R2 未到達の墓標を回収する |
+| `q11_red_toast_shared_blob_id` | `uniqueBlobOwnership`、`snapshotExact` | `INSERT ... SELECT` で既存 `blobId` を使い回し、元行削除でコピー先チャンクを破壊する |
+| `q11_red_toast_leak_on_delete` | `noOrphanOverflow` | 行削除・本文更新で旧オーバーフローチャンクを削除せず孤立させる |
+| `q11_red_toast_drop_skips_overflow` | `noOrphanOverflow` | `DROP TABLE` 掃除で `overflow_latest` を飛ばしてチャンクを残す |
+| `q11_red_toast_stale_slot_move` | `snapshotExact` | `slot16` 移動を伴う PK UPDATE でチャンクを移動せず不達にする |
+| `q11_red_toast_no_mid_slot_fallback` | `snapshotExact` | 敵対的 mid-`slot16` 分割でローカル読取フォールバックを行わず欠損させる |

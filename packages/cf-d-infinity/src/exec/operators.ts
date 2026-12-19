@@ -36,6 +36,7 @@ import {
   type FtsPostingCache,
 } from "../codec/fts";
 import { encodeDataKeyForUniquePayload } from "../codec/index-entry";
+import { decodeTableRowsBatchAsync } from "../codec/toast";
 import {
   concatBytes,
   encodeDataRowKey,
@@ -49,7 +50,7 @@ import {
   prefixEnd,
   slot16Of,
 } from "../codec/key";
-import type { IndexSchema, KeySpan, TableSchema, TxnHandle } from "../contracts/phase1";
+import type { IndexSchema, KeySpan, KvEntry, TableSchema, TxnHandle } from "../contracts/phase1";
 import { ResourceLimitError, SqlError } from "../errors";
 import {
   compareValues,
@@ -87,7 +88,6 @@ import {
   buildDataRowKeyFromIndexEntry,
   compareOrderByKeys,
   decodeIndexCoveringRow,
-  decodeTableRowSlots,
   estimateRowBytes,
   filterBatchSync,
   matchesDataHeader,
@@ -450,27 +450,36 @@ class FtsScanOperator implements BatchOperator {
         this.initialized = true;
         this.iter = this.rt.txn.scanKv(encodeDataTableSpan(table.tableId))[Symbol.asyncIterator]();
       }
+      const rawEntries: KvEntry[] = [];
       const rows: SqlValue[][] = [];
       while (rows.length < DEFAULT_BATCH_SIZE && this.iter) {
-        const step = await this.iter.next();
-        if (step.done) {
-          this.iter = null;
-          break;
+        rawEntries.length = 0;
+        while (rawEntries.length < DEFAULT_BATCH_SIZE - rows.length && this.iter) {
+          const step = await this.iter.next();
+          if (step.done) {
+            this.iter = null;
+            break;
+          }
+          if (!matchesDataHeader(step.value.key, table.tableId, 0)) continue;
+          rawEntries.push(step.value);
         }
-        if (!matchesDataHeader(step.value.key, table.tableId, 0)) continue;
-        const decoded =
+        if (rawEntries.length === 0) break;
+        const decodedBatch =
           this.physicalSlotIndices.length > 0
-            ? decodeTableRowSlots(step.value.value, table, this.physicalSlotIndices)
-            : [];
-        const outRow: SqlValue[] = new Array(columns.length);
-        for (let i = 0; i < this.physicalOutputPos.length; i++) {
-          outRow[this.physicalOutputPos[i]!] = decoded[i]!;
+            ? await decodeTableRowsBatchAsync(this.rt.txn, table, rawEntries, this.physicalSlotIndices)
+            : rawEntries.map(() => []);
+        for (let idx = 0; idx < rawEntries.length; idx++) {
+          const decoded = decodedBatch[idx]!;
+          const outRow: SqlValue[] = new Array(columns.length);
+          for (let i = 0; i < this.physicalOutputPos.length; i++) {
+            outRow[this.physicalOutputPos[i]!] = decoded[i]!;
+          }
+          for (let i = 0; i < columns.length; i++) {
+            const sc = columns[i]!.ftsScore;
+            if (sc) outRow[i] = sc.isRank ? sqlNull() : sqlReal(-0.0);
+          }
+          if (await this.evalResidual(outRow)) rows.push(outRow);
         }
-        for (let i = 0; i < columns.length; i++) {
-          const sc = columns[i]!.ftsScore;
-          if (sc) outRow[i] = sc.isRank ? sqlNull() : sqlReal(-0.0);
-        }
-        if (await this.evalResidual(outRow)) rows.push(outRow);
       }
       if (rows.length === 0) return null;
       return columns.length === 0 ? { rowCount: rows.length, columns: [] } : fromRows(rows);
@@ -498,22 +507,26 @@ class FtsScanOperator implements BatchOperator {
         this.cursor += slice.length;
         this.nextChunkSize = Math.min(256, chunkLen * 2);
 
-        const dataRaws = this.needDataRow
-          ? await this.rt.txn.batchGet(
-              slice.map((d) => encodeDataRowKey(table.tableId, slot16Of(sqlInt(d.rowid), "BINARY"), [sqlInt(d.rowid)])),
-            )
+        const dataKeys = this.needDataRow
+          ? slice.map((d) => encodeDataRowKey(table.tableId, slot16Of(sqlInt(d.rowid), "BINARY"), [sqlInt(d.rowid)]))
           : null;
+        const dataRaws = dataKeys ? await this.rt.txn.batchGet(dataKeys) : null;
+        let decodedBatch: SqlValue[][] | null = null;
+        if (this.needDataRow) {
+          const pairs: { readonly key: Uint8Array; readonly value: Uint8Array }[] = [];
+          for (let k = 0; k < slice.length; k++) {
+            const raw = dataRaws![k];
+            if (raw === null || raw === undefined) {
+              throw new Error(`FTS5 index/data mismatch: missing rowid ${slice[k]!.rowid} on table ${table.name}`);
+            }
+            pairs.push({ key: dataKeys![k]!, value: raw });
+          }
+          decodedBatch = await decodeTableRowsBatchAsync(this.rt.txn, table, pairs, this.physicalSlotIndices);
+        }
 
         for (let k = 0; k < slice.length; k++) {
           const item = slice[k]!;
-          let decoded: SqlValue[] | null = null;
-          if (this.needDataRow) {
-            const raw = dataRaws![k];
-            if (raw === null || raw === undefined) {
-              throw new Error(`FTS5 index/data mismatch: missing rowid ${item.rowid} on table ${table.name}`);
-            }
-            decoded = decodeTableRowSlots(raw, table, this.physicalSlotIndices);
-          }
+          const decoded = decodedBatch ? decodedBatch[k]! : null;
           const outRow: SqlValue[] = new Array(columns.length);
           for (let i = 0; i < this.physicalOutputPos.length; i++) {
             const outIdx = this.physicalOutputPos[i]!;
@@ -548,22 +561,26 @@ class FtsScanOperator implements BatchOperator {
       const doclens = this.hasScore
         ? await this.rt.txn.batchGet(sliceIds.map((id) => encodeFtsDoclenKey(table.tableId, id)))
         : null;
-      const dataRaws = this.needDataRow
-        ? await this.rt.txn.batchGet(
-            sliceIds.map((id) => encodeDataRowKey(table.tableId, slot16Of(sqlInt(id), "BINARY"), [sqlInt(id)])),
-          )
+      const dataKeys = this.needDataRow
+        ? sliceIds.map((id) => encodeDataRowKey(table.tableId, slot16Of(sqlInt(id), "BINARY"), [sqlInt(id)]))
         : null;
+      const dataRaws = dataKeys ? await this.rt.txn.batchGet(dataKeys) : null;
+      let decodedBatch: SqlValue[][] | null = null;
+      if (this.needDataRow) {
+        const pairs: { readonly key: Uint8Array; readonly value: Uint8Array }[] = [];
+        for (let k = 0; k < sliceIds.length; k++) {
+          const raw = dataRaws![k];
+          if (raw === null || raw === undefined) {
+            throw new Error(`FTS5 index/data mismatch: missing rowid ${sliceIds[k]!} on table ${table.name}`);
+          }
+          pairs.push({ key: dataKeys![k]!, value: raw });
+        }
+        decodedBatch = await decodeTableRowsBatchAsync(this.rt.txn, table, pairs, this.physicalSlotIndices);
+      }
 
       for (let k = 0; k < sliceIds.length; k++) {
         const rowid = sliceIds[k]!;
-        let decoded: SqlValue[] | null = null;
-        if (this.needDataRow) {
-          const raw = dataRaws![k];
-          if (raw === null || raw === undefined) {
-            throw new Error(`FTS5 index/data mismatch: missing rowid ${rowid} on table ${table.name}`);
-          }
-          decoded = decodeTableRowSlots(raw, table, this.physicalSlotIndices);
-        }
+        const decoded = decodedBatch ? decodedBatch[k]! : null;
         const outRow: SqlValue[] = new Array(columns.length);
         for (let i = 0; i < this.physicalOutputPos.length; i++) {
           const outIdx = this.physicalOutputPos[i]!;
@@ -618,26 +635,38 @@ class TableScanOperator implements BatchOperator {
   async next(): Promise<Batch | null> {
     const rows: SqlValue[][] = [];
     while (rows.length < DEFAULT_BATCH_SIZE) {
-      if (!this.iter) {
-        if (this.spanIdx >= this.plan.spans.length) break;
-        const sp = this.plan.spans[this.spanIdx++]!;
-        this.iter = this.rt.txn.scanKv(sp)[Symbol.asyncIterator]();
+      const rawEntries: KvEntry[] = [];
+      while (rawEntries.length < DEFAULT_BATCH_SIZE - rows.length) {
+        if (!this.iter) {
+          if (this.spanIdx >= this.plan.spans.length) break;
+          const sp = this.plan.spans[this.spanIdx++]!;
+          this.iter = this.rt.txn.scanKv(sp)[Symbol.asyncIterator]();
+        }
+        const step = await this.iter.next();
+        if (step.done) {
+          this.iter = null;
+          continue;
+        }
+        const entry = step.value;
+        if (!this.plan.exactHeaderMatched) {
+          if (!matchesDataHeader(entry.key, this.plan.table.tableId, 0)) continue;
+        }
+        rawEntries.push(entry);
       }
-      const step = await this.iter.next();
-      if (step.done) {
-        this.iter = null;
-        continue;
+      if (rawEntries.length === 0) break;
+      const decodedBatch = await decodeTableRowsBatchAsync(
+        this.rt.txn,
+        this.plan.table,
+        rawEntries,
+        this.plan.outputSlots,
+      );
+      for (const decoded of decodedBatch) {
+        if (this.plan.residualFilter) {
+          const keep = toSqliteBool(await evalExprAsync(this.plan.residualFilter, decoded, this.ctx));
+          if (keep !== true) continue;
+        }
+        rows.push(decoded);
       }
-      const entry = step.value;
-      if (!this.plan.exactHeaderMatched) {
-        if (!matchesDataHeader(entry.key, this.plan.table.tableId, 0)) continue;
-      }
-      const decoded = decodeTableRowSlots(entry.value, this.plan.table, this.plan.outputSlots);
-      if (this.plan.residualFilter) {
-        const keep = toSqliteBool(await evalExprAsync(this.plan.residualFilter, decoded, this.ctx));
-        if (keep !== true) continue;
-      }
-      rows.push(decoded);
     }
     if (rows.length === 0) return null;
     return fromRows(rows);
@@ -822,9 +851,18 @@ class IndexLookupOperator implements BatchOperator {
       if (dataKeys.length === 0) break;
       // 値は dataKeys と同じ順 (= 索引の走査順) で返る。束が全て消えた行や条件外でも次の束へ進む。
       const rawRows = await this.rt.txn.batchGet(dataKeys);
-      for (const rawRow of rawRows) {
-        if (!rawRow) continue;
-        const decoded = decodeTableRowSlots(rawRow, this.plan.table, this.plan.outputSlots);
+      const pairs: { readonly key: Uint8Array; readonly value: Uint8Array }[] = [];
+      for (let i = 0; i < rawRows.length; i++) {
+        const rawRow = rawRows[i];
+        if (rawRow) pairs.push({ key: dataKeys[i]!, value: rawRow });
+      }
+      const decodedBatch = await decodeTableRowsBatchAsync(
+        this.rt.txn,
+        this.plan.table,
+        pairs,
+        this.plan.outputSlots,
+      );
+      for (const decoded of decodedBatch) {
         if (this.plan.residualFilter) {
           const keep = toSqliteBool(await evalExprAsync(this.plan.residualFilter, decoded, this.ctx));
           if (keep !== true) continue;
@@ -842,6 +880,17 @@ class IndexLookupOperator implements BatchOperator {
   }
 }
 
+/** Coprocessor 押し下げをバイパスして Worker 側 `fallbackPlan` へ切替えるべきか (RYOW / mid-slot16 分割)。 */
+function shouldBypassCoprocessor(
+  plan: Extract<PhysicalPlan, { kind: "coprocessor_scan" }>,
+  txn: TxnHandle,
+): boolean {
+  const midSlotSplit =
+    plan.coprocessorPlan.scanKind === "table" &&
+    txn.hasMidSlotBoundary?.(plan.coprocessorPlan.table.tableId) === true;
+  return midSlotSplit || txn.hasStagedWritesIn(plan.spans);
+}
+
 class CoprocessorScanOperator implements BatchOperator {
   private iter: AsyncIterator<Batch> | null = null;
   private fallbackOp: BatchOperator | null = null;
@@ -852,8 +901,7 @@ class CoprocessorScanOperator implements BatchOperator {
   ) {}
 
   async open(): Promise<void> {
-    // 対象 spans に交差する未確定書込がある場合のみ RYOW 保証のため fallbackPlan へ切替える。
-    if (this.rt.txn.hasStagedWritesIn(this.plan.spans)) {
+    if (shouldBypassCoprocessor(this.plan, this.rt.txn)) {
       this.fallbackOp = buildOperator(this.plan.fallbackPlan, this.rt);
       await this.fallbackOp.open();
       return;
@@ -1052,12 +1100,17 @@ class IndexLookupJoinOperator implements BatchOperator {
       if (pending.length === 0) return [];
       const batchKeys = pending.splice(0, pending.length);
       const rawRows = await this.rt.txn.batchGet(batchKeys);
-      const out: SqlValue[][] = [];
-      for (const raw of rawRows) {
+      const pairs: { readonly key: Uint8Array; readonly value: Uint8Array }[] = [];
+      for (let i = 0; i < rawRows.length; i++) {
+        const raw = rawRows[i];
         if (!raw) continue;
         seenCount++;
         avgRawBytes += (raw.byteLength - avgRawBytes) / seenCount;
-        const decoded = decodeTableRowSlots(raw, table, outputSlots);
+        pairs.push({ key: batchKeys[i]!, value: raw });
+      }
+      const decodedBatch = await decodeTableRowsBatchAsync(this.rt.txn, table, pairs, outputSlots);
+      const out: SqlValue[][] = [];
+      for (const decoded of decodedBatch) {
         if (await this.passesRightFilter(decoded)) out.push(decoded);
       }
       return out;
@@ -1113,7 +1166,8 @@ class IndexLookupJoinOperator implements BatchOperator {
     if (norm.length === 0) return;
 
     if (!index || coveringMap) {
-      if (!this.rt.optOptions?.disableOptimizations && !this.rt.txn.hasStagedWritesIn(norm)) {
+      const midSlotSplit = !index && this.rt.txn.hasMidSlotBoundary?.(table.tableId) === true;
+      if (!midSlotSplit && !this.rt.optOptions?.disableOptimizations && !this.rt.txn.hasStagedWritesIn(norm)) {
         const rf = this.plan.rightResidualFilter;
         const pushFilter = rf !== undefined && !this.rightFilterHasSub && !exprHasOuterRef(rf);
         const coproPlan: V2CoprocessorPlan = index
@@ -1151,11 +1205,22 @@ class IndexLookupJoinOperator implements BatchOperator {
         return;
       }
       for (const sp of norm) {
+        const pendingEntries: KvEntry[] = [];
         for await (const entry of this.rt.txn.scanKv(sp)) {
-          const decoded = index
-            ? decodeIndexCoveringRow(entry.value, index, coveringMap!)
-            : decodeTableRowSlots(entry.value, table, outputSlots);
-          if (await this.passesRightFilter(decoded)) yield decoded;
+          if (index) {
+            const decoded = decodeIndexCoveringRow(entry.value, index, coveringMap!);
+            if (await this.passesRightFilter(decoded)) yield decoded;
+          } else {
+            pendingEntries.push(entry);
+            if (pendingEntries.length >= DEFAULT_BATCH_SIZE) {
+              const batch = await decodeTableRowsBatchAsync(this.rt.txn, table, pendingEntries.splice(0), outputSlots);
+              for (const decoded of batch) if (await this.passesRightFilter(decoded)) yield decoded;
+            }
+          }
+        }
+        if (pendingEntries.length > 0) {
+          const batch = await decodeTableRowsBatchAsync(this.rt.txn, table, pendingEntries, outputSlots);
+          for (const decoded of batch) if (await this.passesRightFilter(decoded)) yield decoded;
         }
       }
       return;
@@ -1721,12 +1786,12 @@ class HashAggOperator implements BatchOperator {
 
   async open(): Promise<void> {
     this.emitted = false;
-    // 2 段階集約 (mode === "final") でも対象 spans に未確定書込がある場合のみ
-    // RYOW 確保のため fallbackPlan から生行を受け取って full 集約へ切替える。
+    // 2 段階集約 (mode === "final") でも、Coprocessor をバイパスする場合 (RYOW / mid-slot16 分割) は
+    // fallbackPlan から生行を受け取って full 集約へ切替える (Q11)。
     if (
       this.plan.mode === "final" &&
       this.plan.input.kind === "coprocessor_scan" &&
-      this.rt.txn.hasStagedWritesIn(this.plan.input.spans)
+      shouldBypassCoprocessor(this.plan.input, this.rt.txn)
     ) {
       this.effectiveMode = "full";
       this.childOp = buildOperator(this.plan.input.fallbackPlan, this.rt);

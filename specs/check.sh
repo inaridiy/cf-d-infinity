@@ -212,6 +212,17 @@ check_q10() {
   witness "$q11.qnt" q11_multipart_wal noFullJourney
   witness "$q11.qnt" q11_multipart_wal noIdempotentRetry
   tests "$q11.qnt" q11_multipart_wal
+
+  green "$q11.qnt" q11_toast_overflow safe
+  red "$q11.qnt" q11_red_toast_shared_blob_id uniqueBlobOwnership
+  red "$q11.qnt" q11_red_toast_shared_blob_id snapshotExact
+  red "$q11.qnt" q11_red_toast_leak_on_delete noOrphanOverflow
+  red "$q11.qnt" q11_red_toast_drop_skips_overflow noOrphanOverflow
+  red "$q11.qnt" q11_red_toast_stale_slot_move snapshotExact
+  red "$q11.qnt" q11_red_toast_no_mid_slot_fallback snapshotExact
+  witness "$q11.qnt" q11_toast_overflow noToastFullJourney
+  witness "$q11.qnt" q11_toast_overflow noHistoricalReadAfterUpdate
+  tests "$q11.qnt" q11_toast_overflow
 }
 
 q1=q1_mvcc_storage_gc

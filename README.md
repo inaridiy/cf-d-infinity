@@ -31,9 +31,9 @@ One rule shapes the SQL surface: **where a row lives never changes what a statem
 the same on one Region or on many, or it is refused with an `unsupported:` error every time, decided by its text and
 the schema. The only exception is a documented resource limit.
 
-The protocols are specified in eleven Quint models and checked exhaustively with TLC. For 49 of the 76 bugs seeded into
+The protocols are specified in eleven Quint models and checked exhaustively with TLC. For 50 of the 81 bugs seeded into
 the models, a fault switch puts the same bug into the code, and a deterministic simulator test replays the model's
-counterexample against it. The other 27 orderings are exercised on the fixed code only. [docs/overview.md](docs/overview.md) explains the design;
+counterexample against it. The other 31 orderings are exercised on the fixed code only. [docs/overview.md](docs/overview.md) explains the design;
 [docs/model-coverage.md](docs/model-coverage.md) maps every model counterexample to its test.
 
 ## What works
@@ -167,9 +167,10 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
 
   [The full list](docs/overview.md#what-is-refused).
 - **Drizzle schemas** must not declare foreign keys (`.references()`), because `REFERENCES` is refused.
-- **Resource limits.** One commit's writes to one Region must fit in one Durable Object SQLite value (2,200,000
-  bytes). One row-holding operator (hash aggregate, top-N, window, `RETURNING`) may use 32 MiB. A distributed query
-  result may be 24 MiB. [All limits](docs/overview.md#resource-limits).
+- **Resource limits.** One commit's writes to one Region may be up to 16 MiB (multi-part WAL), a single TEXT/BLOB
+  column up to 12 MiB (co-located TOAST), and an index key up to 64 KiB. One row-holding operator (hash aggregate,
+  top-N, window, `RETURNING`) may use 32 MiB. A distributed query result may be 24 MiB.
+  [All limits](docs/overview.md#resource-limits).
 - **Rowids are unique, not contiguous.** Each Worker isolate reserves a block of 1,024 automatic rowids at a time, so
   rows inserted through different isolates can get rowids far apart. A failed `INSERT` also consumes one.
 - **Three known differences from SQLite** are kept as failing reproductions in
@@ -191,7 +192,7 @@ From the repository root:
 - `scripts/check.sh` runs every check before a change goes to `main`: typecheck, build, tests, the full
   sqllogictest set, and package checks for both packages.
 - `scripts/check.sh --quick` runs only the typecheck, the build and the tests.
-- `scripts/check.sh --models` adds the 144 formal-model checks in `specs/`, which need Java and Quint.
+- `scripts/check.sh --models` adds the 154 formal-model checks in `specs/`, which need Java and Quint.
 
 `scripts/nightly.sh` sweeps more seeds through the randomized tests. Checks run on the developer's machine; GitHub
 Actions runs only when started by hand.

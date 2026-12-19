@@ -1,13 +1,16 @@
 import { DEFAULT_BATCH_SIZE, type Batch } from "../batch";
 import {
+  DATA_KIND_OVERFLOW,
   bytesToHex,
   compareBytes,
   decodeDataKeyHeader,
   decodeKeyValue,
   encodeDataRowKey,
+  isMidSlotBoundary,
   nextKeyAfter,
   slot16Of,
 } from "../codec/key";
+import { uuidToBytes16 } from "../codec/toast";
 import type {
   CatalogDdlMutation,
   CatalogSnapshot,
@@ -539,6 +542,12 @@ class DistributedTxnHandle implements TxnHandle {
   }
   hasStagedWritesIn(spans: readonly KeySpan[]) {
     return this.writes.some((op) => spans.some((s) => contains(s, op.key)));
+  }
+  newBlobId(): Uint8Array {
+    return uuidToBytes16(this.services.runtime.uuid());
+  }
+  hasMidSlotBoundary(tableId: number): boolean {
+    return this.routes.some((r) => isMidSlotBoundary(r.span.endKey, tableId) !== null);
   }
   stageWrites(ops: readonly WriteOp[]) {
     this.checkOpen();
@@ -1228,7 +1237,12 @@ class DistributedTxnHandle implements TxnHandle {
       const h = header(op.key);
       if (!h) return true;
       const table = catalog.tablesById.get(h.tableId);
-      const live = table && (h.space === "f" || h.indexId === 0 || table.indexes.some((i) => i.indexId === h.indexId));
+      const live =
+        table &&
+        (h.space === "f" ||
+          h.indexId === 0 ||
+          h.indexId === DATA_KIND_OVERFLOW ||
+          table.indexes.some((i) => i.indexId === h.indexId));
       return live && !(op.kind === "delete" && this.isOwn(point(op.key)));
     });
     // 読んだ区間は、空の範囲も含めて全て検証する (条件 1)。作った表の区間は handOver が除いている。

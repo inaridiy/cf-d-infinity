@@ -5,7 +5,7 @@
 // 書込の途中では、1 つの取引のスナップショットで同じ照合を行う (snapshotIndexDiffs)。
 
 import type { CoprocessorPlanBase, IndexSchema, KvEntry, TableSchema, TxnHandle } from "../../src/contracts/phase1";
-import { encodeDataTableSpan, encodeIndexTableSpan } from "../../src/codec/key";
+import { DATA_KIND_OVERFLOW, encodeDataTableSpan, encodeIndexTableSpan } from "../../src/codec/key";
 import { header, indexEntry } from "../../src/meta/ddl-kv";
 import type { SimCluster } from "./sim-cluster";
 
@@ -64,14 +64,24 @@ export function actualIndexEntries<P extends CoprocessorPlanBase>(c: SimCluster<
   }
   return out;
 }
-/** カタログにない表か索引のエントリ。DROP INDEX の掃除の後に残ってはならない。 */
+/** カタログにない表か索引 (および TOAST オーバーフロー) のエントリ。DROP TABLE / DROP INDEX の掃除の後に残ってはならない。 */
 export function strayEntries<P extends CoprocessorPlanBase>(c: SimCluster<P>) {
   const tables = c.meta.getCatalog().tablesById;
-  return latest(c).filter(({ key, value }) => {
+  const all = c.meta.routes().flatMap((r) => {
+    const page = c.region(r.regionId).store.exportPage(null, Infinity);
+    return [...page.latest, ...(page.overflowLatest ?? [])];
+  });
+  return all.filter(({ key, value }) => {
     const h = header(key);
     if (!value || !h) return false;
     const t = tables.get(h.tableId);
-    return !t || (h.space !== "f" && h.indexId !== 0 && !t.indexes.some((i: IndexSchema) => i.indexId === h.indexId));
+    return (
+      !t ||
+      (h.space !== "f" &&
+        h.indexId !== 0 &&
+        h.indexId !== DATA_KIND_OVERFLOW &&
+        !t.indexes.some((i: IndexSchema) => i.indexId === h.indexId))
+    );
   }).length;
 }
 

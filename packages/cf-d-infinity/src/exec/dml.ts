@@ -10,15 +10,23 @@
 // - `OR IGNORE`, `OR REPLACE`, `ON CONFLICT (...) DO NOTHING / DO UPDATE (excluded.*)`, `RETURNING` に対応。
 
 import {
-  decodeFullTableRow,
+  decodeFullRawTableRow,
+  encodeDataKeyForPk,
   encodeDataKeyForRow,
   encodeDataKeyForUniquePayload,
   encodeIndexKeyAndPayload,
   type IndexEntryEncoding,
 } from "../codec/index-entry";
 import { buildFtsDeleteOps, buildFtsInsertOps, buildFtsUpdateOps } from "../codec/fts";
-import { bytesEqual } from "../codec/key";
-import { encodeRow } from "../codec/row";
+import { bytesEqual, decodeDataKeyHeader } from "../codec/key";
+import { isToastPointer, type RawRowValue, type ToastPointer } from "../codec/row";
+import {
+  buildToastDeleteOps,
+  collectToastPointers,
+  encodeRowWithToast,
+  hydrateRawRowAsync,
+  mintFallbackBlobId,
+} from "../codec/toast";
 import type {
   IndexSchema,
   TableSchema,
@@ -139,12 +147,72 @@ async function foreignKeysOf(txn: TxnHandle, table: TableSchema, slots: readonly
   return (await foreignEntryKeys(txn, table, [slots]))[0]!;
 }
 
+function blobIdGenerator(txn: TxnHandle): () => Uint8Array {
+  return txn.newBlobId ? () => txn.newBlobId!() : mintFallbackBlobId;
+}
+
+function slot16OfDataKey(dataKey: Uint8Array): number {
+  const h = decodeDataKeyHeader(dataKey);
+  if (!h) throw new Error("corrupted data key without d/ header");
+  return h.slot16;
+}
+
+function hydratedView(raw: readonly RawRowValue[]): SqlValue[] {
+  return raw.map((v) => (isToastPointer(v) ? null : v));
+}
+
+function overlayHydrated(raw: readonly RawRowValue[], fallback: readonly SqlValue[]): SqlValue[] {
+  return raw.map((v, i) => (isToastPointer(v) ? (fallback[i] ?? null) : v));
+}
+
+/** 索引・PK・FTS・追加式が参照する物理スロット集合を集める (`undefined` は全スロット水和)。 */
+function collectNeededSlots(
+  table: TableSchema,
+  opts?: {
+    readonly includeIndexes?: boolean;
+    readonly exprs?: readonly (BoundExpr | undefined)[];
+    readonly maxSlotIndex?: number;
+  },
+): number[] | undefined {
+  if (table.fts) return undefined;
+  if (opts?.exprs?.some((e) => e !== undefined && exprContainsSubquery(e))) return undefined;
+  const slots = new Set<number>();
+  for (const pk of table.pkColumns) slots.add(pk.slotIndex);
+  if (opts?.includeIndexes !== false) {
+    for (const idx of table.indexes) {
+      for (const ic of idx.keyColumns) slots.add(ic.slotIndex);
+      if (idx.whereExpr) collectColRefs(idx.whereExpr, slots);
+    }
+  }
+  if (opts?.exprs) {
+    const refs = new Set<number>();
+    for (const e of opts.exprs) {
+      if (e) collectColRefs(e, refs);
+    }
+    const limit = opts.maxSlotIndex ?? table.physicalSlots.length;
+    for (const r of refs) {
+      if (r >= 0 && r < limit) slots.add(r);
+    }
+  }
+  return [...slots];
+}
+
 /**
  * 行の削除で積む書込。索引は `delete_only` 以降なら、エントリがまだ無くても墓標 (delete) を積む
  * (Q4: 時刻 S の backfill がこの墓標に負け、消えた行のエントリを書き戻さない)。別の行のエントリ `foreign` には触れない。
+ * TOAST オーバーフローチャンクは本体行の `ToastPointer` から無水和で全チャンク削除を積む (Q11)。
  */
-function buildDeleteOpsForRow(table: TableSchema, oldSlots: readonly SqlValue[], foreign: ForeignKeys): WriteOp[] {
-  const ops: WriteOp[] = [{ kind: "delete", key: encodeDataKeyForRow(table, oldSlots) }];
+function buildDeleteOpsForRow(
+  table: TableSchema,
+  oldDataKey: Uint8Array,
+  oldRaw: readonly RawRowValue[],
+  oldSlots: readonly SqlValue[],
+  foreign: ForeignKeys,
+): WriteOp[] {
+  const ops: WriteOp[] = [
+    { kind: "delete", key: oldDataKey },
+    ...buildToastDeleteOps(table.tableId, slot16OfDataKey(oldDataKey), collectToastPointers(oldRaw)),
+  ];
   for (const idx of table.indexes) {
     if (!indexMaintainsDeletes(idx)) continue;
     const ent = encodeOldIndexEntry(table, idx, oldSlots);
@@ -153,15 +221,21 @@ function buildDeleteOpsForRow(table: TableSchema, oldSlots: readonly SqlValue[],
   return ops;
 }
 
-/** 行の挿入で積む書込。索引エントリは `write_only` 以降だけ書く。 */
+/** 行の挿入で積む書込。索引エントリは `write_only` 以降だけ書く。TOAST 列には常に新規 blobId を発番する。 */
 function buildInsertOpsForRow(
+  txn: TxnHandle,
   table: TableSchema,
   newSlots: readonly SqlValue[],
   foreign: ForeignKeys = NO_FOREIGN_KEYS,
 ): WriteOp[] {
-  const ops: WriteOp[] = [
-    { kind: "put", key: encodeDataKeyForRow(table, newSlots), value: encodeRow(newSlots) },
-  ];
+  const dataKey = encodeDataKeyForRow(table, newSlots);
+  const { mainValue, overflowOps } = encodeRowWithToast({
+    tableId: table.tableId,
+    slot16: slot16OfDataKey(dataKey),
+    values: newSlots,
+    mintBlobId: blobIdGenerator(txn),
+  });
+  const ops: WriteOp[] = [{ kind: "put", key: dataKey, value: mainValue }, ...overflowOps];
   for (const idx of table.indexes) {
     if (!indexMaintainsPuts(idx)) continue;
     const ent = encodeIndexKeyAndPayload(table, idx, newSlots);
@@ -172,6 +246,8 @@ function buildInsertOpsForRow(
 
 /**
  * 行の更新で積む書込 (Q4 `commit`: dels = old.exclude(puts))。
+ * - 同一 `slot16` 上の未変更 TOAST 列は既存ポインタを無水和のまま引き継ぎ、オーバーフローの読取・書換を行わない。
+ * - `slot16` が変わる PK 更新では旧 `slot16` 上のポインタを水和して新 `slot16` へ新規 `blobId` で書き直し、旧チャンクを削除する。
  * - `public` 索引は backfill 完了済みで他行エントリを持たないため、キー・値ともバイト一致で不変なら
  *   冗長な `delete`/`put` を省略し、無関係な索引 Region を 2PC に巻き込まない (DINF-R2A)。
  * - `write_only` / `reorg` / `delete_only` は Q4 backfill との整合のため従来どおり書込を積む。
@@ -180,17 +256,51 @@ function buildInsertOpsForRow(
 async function buildUpdateOpsForRow(
   txn: TxnHandle,
   table: TableSchema,
+  oldDataKey: Uint8Array,
+  oldRaw: readonly RawRowValue[],
   oldSlots: readonly SqlValue[],
+  newRaw: readonly RawRowValue[],
   newSlots: readonly SqlValue[],
 ): Promise<WriteOp[]> {
   const foreign = await foreignKeysOf(txn, table, oldSlots);
   const ops: WriteOp[] = [];
-  const oldDataKey = encodeDataKeyForRow(table, oldSlots);
   const newDataKey = encodeDataKeyForRow(table, newSlots);
+  const oldSlot16 = slot16OfDataKey(oldDataKey);
+  const newSlot16 = slot16OfDataKey(newDataKey);
   if (!bytesEqual(oldDataKey, newDataKey)) {
     ops.push({ kind: "delete", key: oldDataKey });
   }
-  ops.push({ kind: "put", key: newDataKey, value: encodeRow(newSlots) });
+
+  let rowToEncode: readonly RawRowValue[];
+  if (oldSlot16 !== newSlot16) {
+    // slot16 移動: 未水和の残存ポインタだけ旧 slot16 から水和し、旧全チャンクを削除して新 slot16 へ新規発番する。
+    const preHydrated: RawRowValue[] = newRaw.map((v, i) =>
+      isToastPointer(v) && oldSlots[i] !== null ? oldSlots[i]! : v,
+    );
+    rowToEncode = await hydrateRawRowAsync(txn, table.tableId, oldSlot16, preHydrated);
+    ops.push(...buildToastDeleteOps(table.tableId, oldSlot16, collectToastPointers(oldRaw)));
+  } else {
+    // 同一 slot16: 書き換わった列の旧 ToastPointer のみ削除し、未変更列のポインタはそのまま残す。
+    const deletedPtrs: ToastPointer[] = [];
+    for (let i = 0; i < oldRaw.length; i++) {
+      const prev = oldRaw[i]!;
+      if (isToastPointer(prev) && newRaw[i] !== prev) {
+        deletedPtrs.push(prev);
+      }
+    }
+    if (deletedPtrs.length > 0) {
+      ops.push(...buildToastDeleteOps(table.tableId, oldSlot16, deletedPtrs));
+    }
+    rowToEncode = newRaw;
+  }
+
+  const { mainValue, overflowOps } = encodeRowWithToast({
+    tableId: table.tableId,
+    slot16: newSlot16,
+    values: rowToEncode,
+    mintBlobId: blobIdGenerator(txn),
+  });
+  ops.push({ kind: "put", key: newDataKey, value: mainValue }, ...overflowOps);
 
   for (const idx of table.indexes) {
     const del = indexMaintainsDeletes(idx);
@@ -224,13 +334,19 @@ async function buildUpdateOpsForRow(
 }
 
 /** `OR REPLACE` で衝突した既存行を消す。 */
-async function stageRowDeletes(txn: TxnHandle, table: TableSchema, rows: readonly SqlValue[][]): Promise<void> {
-  const foreign = await foreignEntryKeys(txn, table, rows);
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i]!;
-    txn.stageWrites(buildDeleteOpsForRow(table, row, foreign[i]!));
+async function stageRowDeletes(txn: TxnHandle, table: TableSchema, hits: readonly ConflictHit[]): Promise<void> {
+  const foreign = await foreignEntryKeys(
+    txn,
+    table,
+    hits.map((h) => h.existingSlots),
+  );
+  for (let i = 0; i < hits.length; i++) {
+    const hit = hits[i]!;
+    txn.stageWrites(
+      buildDeleteOpsForRow(table, hit.existingDataKey, hit.existingRaw, hit.existingSlots, foreign[i]!),
+    );
     if (table.fts) {
-      txn.stageWrites(await buildFtsDeleteOps(txn, table, row));
+      txn.stageWrites(await buildFtsDeleteOps(txn, table, hit.existingSlots));
     }
   }
 }
@@ -249,16 +365,18 @@ function coerceIpkValue(v: SqlValue): SqlValue {
   throw new SqlError("datatype mismatch");
 }
 
-/** 列の親和性適用 + IPK 非 NULL 検証 + NOT NULL 検証 (INSERT / UPSERT / UPDATE 共通)。 */
+/** 列の親和性適用 + IPK 非 NULL 検証 + NOT NULL 検証 (INSERT / UPSERT / UPDATE 共通)。未変更 ToastPointer はそのまま通す。 */
 function validateAndCoerceRow(
   table: TableSchema,
-  slots: SqlValue[],
+  slots: RawRowValue[],
   conflictAction: ConflictAction,
   skipSlot = -1,
 ): boolean {
   for (const col of table.columns) {
     if (col.slotIndex === skipSlot) continue;
-    let val = slots[col.slotIndex] ?? null;
+    const rawVal = slots[col.slotIndex] ?? null;
+    if (isToastPointer(rawVal)) continue;
+    let val: SqlValue = rawVal;
     const isIpk = table.rowidMode === "ipk" && table.pkColumns[0]?.columnId === col.columnId;
     if (isIpk) {
       val = coerceIpkValue(val);
@@ -291,6 +409,7 @@ interface UniqueConstraint {
 interface ConflictHit {
   readonly constraint: UniqueConstraint;
   readonly existingDataKey: Uint8Array;
+  readonly existingRaw: RawRowValue[];
   readonly existingSlots: SqlValue[];
 }
 
@@ -367,18 +486,31 @@ async function detectConflicts(
     readonly stopAfterFirst?: boolean;
     /** 最初の衝突が `public` 一意索引かつ true のとき、本体 `d/` 行の読取を省く (`DO NOTHING` 用)。 */
     readonly skipRowLoadIf?: (c: UniqueConstraint) => boolean;
+    /** 既存行で水和が必要な物理スロット (`[]` なら無水和、`undefined` なら全スロット水和)。 */
+    readonly hydrateSlots?: readonly number[];
   },
 ): Promise<ConflictHit[]> {
   const hits: ConflictHit[] = [];
   const selfDataKey = oldSlots && encodeDataKeyForRow(table, oldSlots);
-  const rowCache = new Map<string, SqlValue[] | null>();
-  const readRow = async (dataKey: Uint8Array): Promise<SqlValue[] | null> => {
+  const rowCache = new Map<string, { readonly raw: RawRowValue[]; readonly slots: SqlValue[] } | null>();
+  const readRow = async (
+    dataKey: Uint8Array,
+  ): Promise<{ readonly raw: RawRowValue[]; readonly slots: SqlValue[] } | null> => {
     const hex = bytesToHex(dataKey);
     if (rowCache.has(hex)) return rowCache.get(hex)!;
-    const raw = await txn.getPoint(dataKey);
-    const row = raw === null ? null : decodeFullTableRow(table, raw);
-    rowCache.set(hex, row);
-    return row;
+    const rawBytes = await txn.getPoint(dataKey);
+    if (rawBytes === null) {
+      rowCache.set(hex, null);
+      return null;
+    }
+    const existingRaw = decodeFullRawTableRow(table, rawBytes);
+    const hydrated =
+      opts?.hydrateSlots && opts.hydrateSlots.length === 0
+        ? existingRaw
+        : await hydrateRawRowAsync(txn, table.tableId, slot16OfDataKey(dataKey), existingRaw, opts?.hydrateSlots);
+    const entry = { raw: existingRaw, slots: hydratedView(hydrated) };
+    rowCache.set(hex, entry);
+    return entry;
   };
 
   for (const c of order) {
@@ -402,28 +534,33 @@ async function detectConflicts(
     if (selfDataKey && bytesEqual(targetDataKey, selfDataKey)) continue;
     // Q4/Q5: public 一意索引のエントリが存在すれば対応する本体行も必ず存在する。
     if (hits.length === 0 && c.index?.state === "public" && opts?.skipRowLoadIf?.(c)) {
-      hits.push({ constraint: c, existingDataKey: targetDataKey, existingSlots: [] });
+      hits.push({ constraint: c, existingDataKey: targetDataKey, existingRaw: [], existingSlots: [] });
       return hits;
     }
-    const existingSlots = await readRow(targetDataKey);
-    if (existingSlots === null) continue;
-    hits.push({ constraint: c, existingDataKey: targetDataKey, existingSlots });
+    const existing = await readRow(targetDataKey);
+    if (existing === null) continue;
+    hits.push({
+      constraint: c,
+      existingDataKey: targetDataKey,
+      existingRaw: existing.raw,
+      existingSlots: existing.slots,
+    });
     if (opts?.stopAfterFirst) return hits;
   }
   return hits;
 }
 
 /** 衝突した既存行を重複なく返す (OR REPLACE の削除用)。 */
-function distinctHitRows(hits: readonly ConflictHit[]): SqlValue[][] {
+function distinctHits(hits: readonly ConflictHit[]): ConflictHit[] {
   const seen = new Set<string>();
-  const rows: SqlValue[][] = [];
+  const out: ConflictHit[] = [];
   for (const h of hits) {
     const hex = bytesToHex(h.existingDataKey);
     if (seen.has(hex)) continue;
     seen.add(hex);
-    rows.push(h.existingSlots);
+    out.push(h);
   }
-  return rows;
+  return out;
 }
 
 function bytesToHex(b: Uint8Array): string {
@@ -514,7 +651,23 @@ function buildDmlTargetPlan(
   if (limit) {
     plan = { kind: "limit", input: plan, limit, offset, schema };
   }
-  return plan;
+  // 主キー列だけを射影し、オプティマイザの列刈込 (prunePlan) で WHERE/ORDER BY に無関係な TOAST 列の走査・水和を避ける。
+  const pkExprs: BoundExpr[] = [];
+  const pkSchema: OutputColumn[] = [];
+  for (const pk of table.pkColumns) {
+    const pos = columns.findIndex((c) => c.slotIndex === pk.slotIndex);
+    if (pos < 0) throw new Error(`PK slot ${pk.slotIndex} missing from table ${table.name}`);
+    const s = schema[pos]!;
+    pkExprs.push({
+      kind: "col",
+      index: pos,
+      name: s.name,
+      affinity: s.affinity,
+      collation: pk.collation,
+    });
+    pkSchema.push(s);
+  }
+  return { kind: "project", input: plan, exprs: pkExprs, schema: pkSchema };
 }
 
 function makeReturnedCollector(maxBytes: number): {
@@ -609,6 +762,24 @@ export async function executeInsert(
     stmt.upserts.length > 0
       ? (c: UniqueConstraint) => upsertForConstraint(stmt.upserts, c)?.action === "NOTHING"
       : undefined;
+  const deleteNeededSlots = collectNeededSlots(table);
+  const upsertExprs: (BoundExpr | undefined)[] = [];
+  for (const u of stmt.upserts) {
+    if (u.where) upsertExprs.push(u.where);
+    if (u.assignments) {
+      for (const a of u.assignments) upsertExprs.push(a.expr);
+    }
+  }
+  if (stmt.upserts.length > 0 && stmt.returning) {
+    for (const e of stmt.returning.exprs) upsertExprs.push(e);
+  }
+  const insertConflictHydrateSlots =
+    stmt.upserts.length > 0
+      ? collectNeededSlots(table, { exprs: upsertExprs, maxSlotIndex: table.physicalSlots.length })
+      : stmt.conflictAction === "REPLACE"
+        ? deleteNeededSlots
+        : [];
+  const replaceHydrateSlots = stmt.conflictAction === "REPLACE" ? deleteNeededSlots : [];
   const sp = txn.createSavepoint();
   const returned = makeReturnedCollector(maxBytes);
   let changes = 0;
@@ -657,7 +828,7 @@ export async function executeInsert(
         slots,
         deferredRowid ? checkOrderWithoutPk : checkOrder,
         undefined,
-        { stopAfterFirst, skipRowLoadIf },
+        { stopAfterFirst, skipRowLoadIf, hydrateSlots: insertConflictHydrateSlots },
       );
       if (hits.length > 0) {
         const firstHit = hits[0]!;
@@ -673,26 +844,37 @@ export async function executeInsert(
               : evalExprSync(upsert.where, evalRow, ctx);
             if (toSqliteBool(condVal) !== true) continue;
           }
-          const updatedSlots = [...firstHit.existingSlots];
-          await applyAssignmentsInPlace(upsert.assignments ?? [], evalRow, updatedSlots, ctx);
-          if (!validateAndCoerceRow(table, updatedSlots, stmt.conflictAction)) continue;
+          const updatedRaw: RawRowValue[] = [...firstHit.existingRaw];
+          await applyAssignmentsInPlace(upsert.assignments ?? [], evalRow, updatedRaw, ctx);
+          if (!validateAndCoerceRow(table, updatedRaw, stmt.conflictAction)) continue;
+          const updatedSlots = overlayHydrated(updatedRaw, firstHit.existingSlots);
           const updateHits = await detectConflicts(
             txn,
             table,
             updatedSlots,
             updateCheckOrder,
             firstHit.existingSlots,
-            { stopAfterFirst },
+            { stopAfterFirst, hydrateSlots: replaceHydrateSlots },
           );
           if (updateHits.length > 0) {
             if (stmt.conflictAction === "IGNORE") continue;
             if (stmt.conflictAction === "REPLACE") {
-              await stageRowDeletes(txn, table, distinctHitRows(updateHits));
+              await stageRowDeletes(txn, table, distinctHits(updateHits));
             } else {
               throw new ConstraintError(updateHits[0]!.constraint.label);
             }
           }
-          txn.stageWrites(await buildUpdateOpsForRow(txn, table, firstHit.existingSlots, updatedSlots));
+          txn.stageWrites(
+            await buildUpdateOpsForRow(
+              txn,
+              table,
+              firstHit.existingDataKey,
+              firstHit.existingRaw,
+              firstHit.existingSlots,
+              updatedRaw,
+              updatedSlots,
+            ),
+          );
           changes++;
           if (stmt.returning) {
             returned.push(await evalReturningRow(stmt.returning, updatedSlots, ctx));
@@ -702,14 +884,14 @@ export async function executeInsert(
 
         if (stmt.conflictAction === "IGNORE") continue;
         if (stmt.conflictAction === "REPLACE") {
-          await stageRowDeletes(txn, table, distinctHitRows(hits));
+          await stageRowDeletes(txn, table, distinctHits(hits));
         } else {
           throw new ConstraintError(firstHit.constraint.label);
         }
       }
 
       await ensureRowid();
-      txn.stageWrites(buildInsertOpsForRow(table, slots));
+      txn.stageWrites(buildInsertOpsForRow(txn, table, slots));
       if (table.fts) {
         txn.stageWrites(await buildFtsInsertOps(txn, table, slots));
       }
@@ -738,7 +920,7 @@ export async function executeInsert(
 async function applyAssignmentsInPlace(
   assignments: readonly BoundAssignment[],
   evalRow: readonly SqlValue[],
-  targetSlots: SqlValue[],
+  targetSlots: RawRowValue[],
   ctx: EvalContext,
 ): Promise<void> {
   // SQLite 仕様: 全右辺式は更新前の行 (evalRow) で評価し、同一列への重複代入は最右が勝つ。
@@ -775,7 +957,7 @@ export async function executeUpdate(
   const ctx = buildEvalContext(rt);
   const table = stmt.table;
 
-  // 1. オプティマイザ経由で対象行を実体化 (最小 ReadSpan + Halloween 問題防止 + メモリ上限)
+  // 1. オプティマイザ経由で対象行の主キーだけを実体化 (最小 ReadSpan + Halloween 問題防止 + 非参照 TOAST 列の無水和)
   const targetLogical = buildDmlTargetPlan(
     table,
     stmt.alias,
@@ -790,42 +972,58 @@ export async function executeUpdate(
     nowMs,
     maxMemoryBytes: maxBytes,
   });
-  const matchedRows = await collectPlanRows(targetPhys, rt);
+  const matchedPks = await collectPlanRows(targetPhys, rt);
 
   // 2. 文単位 Savepoint の下で更新を適用
   const checkOrder = constraintCheckOrder(table, []);
+  const neededSlots = collectNeededSlots(table, {
+    exprs: [...stmt.assignments.map((a) => a.expr), ...(stmt.returning?.exprs ?? [])],
+  });
+  const replaceHydrateSlots = stmt.conflictAction === "REPLACE" ? collectNeededSlots(table) : [];
   const sp = txn.createSavepoint();
   const returned = makeReturnedCollector(maxBytes);
   let changes = 0;
 
   try {
-    for (const targetSlots of matchedRows) {
-      const dataKey = encodeDataKeyForRow(table, targetSlots);
-      // OR REPLACE 等で既に削除済みになっていないか確認し、最新の物理スロットを取得
+    for (const pkVals of matchedPks) {
+      const dataKey = encodeDataKeyForPk(table, pkVals);
+      // OR REPLACE 等で既に削除済みになっていないか確認し、最新の本体行を取得
       const stillThere = await txn.getPoint(dataKey);
       if (stillThere === null) continue;
-      const oldSlots = decodeFullTableRow(table, stillThere);
-      const newSlots = [...oldSlots];
+      const oldRaw = decodeFullRawTableRow(table, stillThere);
+      const oldHydrated = await hydrateRawRowAsync(
+        txn,
+        table.tableId,
+        slot16OfDataKey(dataKey),
+        oldRaw,
+        neededSlots,
+      );
+      const oldSlots = hydratedView(oldHydrated);
+      const newRaw: RawRowValue[] = [...oldRaw];
 
-      await applyAssignmentsInPlace(stmt.assignments, oldSlots, newSlots, ctx);
+      await applyAssignmentsInPlace(stmt.assignments, oldSlots, newRaw, ctx);
 
-      if (!validateAndCoerceRow(table, newSlots, stmt.conflictAction)) {
+      if (!validateAndCoerceRow(table, newRaw, stmt.conflictAction)) {
         continue;
       }
 
+      const newSlots = overlayHydrated(newRaw, oldSlots);
       const hits = await detectConflicts(txn, table, newSlots, checkOrder, oldSlots, {
         stopAfterFirst: stmt.conflictAction !== "REPLACE",
+        hydrateSlots: replaceHydrateSlots,
       });
       if (hits.length > 0) {
         if (stmt.conflictAction === "IGNORE") continue;
         if (stmt.conflictAction === "REPLACE") {
-          await stageRowDeletes(txn, table, distinctHitRows(hits));
+          await stageRowDeletes(txn, table, distinctHits(hits));
         } else {
           throw new ConstraintError(hits[0]!.constraint.label);
         }
       }
 
-      txn.stageWrites(await buildUpdateOpsForRow(txn, table, oldSlots, newSlots));
+      txn.stageWrites(
+        await buildUpdateOpsForRow(txn, table, dataKey, oldRaw, oldSlots, newRaw, newSlots),
+      );
       changes++;
       if (stmt.returning) {
         returned.push(await evalReturningRow(stmt.returning, newSlots, ctx));
@@ -864,7 +1062,7 @@ export async function executeDelete(
   const ctx = buildEvalContext(rt);
   const table = stmt.table;
 
-  // 1. オプティマイザ経由で対象行を実体化 (最小 ReadSpan + Halloween 問題防止 + メモリ上限)
+  // 1. オプティマイザ経由で対象行の主キーだけを実体化 (最小 ReadSpan + Halloween 問題防止 + 非参照 TOAST 列の無水和)
   const targetLogical = buildDmlTargetPlan(
     table,
     stmt.alias,
@@ -879,24 +1077,51 @@ export async function executeDelete(
     nowMs,
     maxMemoryBytes: maxBytes,
   });
-  const matchedRows = await collectPlanRows(targetPhys, rt);
+  const matchedPks = await collectPlanRows(targetPhys, rt);
+
+  // 2. 本体行だけを 1 回の batchGet で取得し、索引・FTS・RETURNING に必要な列だけを水和する (非参照 TOAST 列は 0 読取)
+  const dataKeys = matchedPks.map((pkVals) => encodeDataKeyForPk(table, pkVals));
+  const rawValues = dataKeys.length > 0 ? await txn.batchGet(dataKeys) : [];
+  const deleteNeededSlots = collectNeededSlots(table, { exprs: stmt.returning?.exprs });
+  const targets: { readonly dataKey: Uint8Array; readonly oldRaw: RawRowValue[]; readonly oldSlots: SqlValue[] }[] = [];
+  for (let i = 0; i < dataKeys.length; i++) {
+    const rawBytes = rawValues[i];
+    if (!rawBytes) continue;
+    const dataKey = dataKeys[i]!;
+    const oldRaw = decodeFullRawTableRow(table, rawBytes);
+    const hydrated = await hydrateRawRowAsync(
+      txn,
+      table.tableId,
+      slot16OfDataKey(dataKey),
+      oldRaw,
+      deleteNeededSlots,
+    );
+    targets.push({ dataKey, oldRaw, oldSlots: hydratedView(hydrated) });
+  }
+
   // 消す行が多くても、持ち主の読取は束ねて 1 回で済ませる。この文が途中で消す行のエントリは、どの行から見ても消える側なので、
   // 先に読んでおいても答えは変わらない。
-  const foreign = await foreignEntryKeys(txn, table, matchedRows);
+  const foreign = await foreignEntryKeys(
+    txn,
+    table,
+    targets.map((t) => t.oldSlots),
+  );
 
   const sp = txn.createSavepoint();
   const returned = makeReturnedCollector(maxBytes);
   let changes = 0;
 
   try {
-    for (const [i, targetSlots] of matchedRows.entries()) {
-      txn.stageWrites(buildDeleteOpsForRow(table, targetSlots, foreign[i]!));
+    for (const [i, target] of targets.entries()) {
+      txn.stageWrites(
+        buildDeleteOpsForRow(table, target.dataKey, target.oldRaw, target.oldSlots, foreign[i]!),
+      );
       if (table.fts) {
-        txn.stageWrites(await buildFtsDeleteOps(txn, table, targetSlots));
+        txn.stageWrites(await buildFtsDeleteOps(txn, table, target.oldSlots));
       }
       changes++;
       if (stmt.returning) {
-        returned.push(await evalReturningRow(stmt.returning, targetSlots, ctx));
+        returned.push(await evalReturningRow(stmt.returning, target.oldSlots, ctx));
       }
     }
   } catch (err) {

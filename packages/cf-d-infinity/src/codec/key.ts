@@ -51,6 +51,10 @@ const UINT64_MASK = 0xffff_ffff_ffff_ffffn;
  * 大きな表はその区間の中で slot16 により均等に分かれ、連番の主キーでも右端の Region に偏らない。
  */
 export const KEY_PREFIX_DATA = 0x64; // 'd'
+/** 同一 slot16 共置 TOAST オーバーフローチャンクの kind (`d | tableId(4B) | slot16(2B) | 0xffff_ffff | blobId(16B) | chunkIdx(4B)`). */
+export const DATA_KIND_OVERFLOW = 0xffff_ffff;
+/** TOAST オーバーフロー blobId の固定長 (16 バイト)。 */
+export const OVERFLOW_BLOB_ID_BYTES = 16;
 /** FTS5 転置索引・文書長・コーパス統計 (`f / table_id(4B) / subkind(1B) / ...`)。 */
 export const KEY_PREFIX_FTS = 0x66; // 'f'
 /** グローバル非一意索引 (`g / table_id / index_id / enc(idx) / enc(pk)`)。 */
@@ -539,10 +543,71 @@ export function encodeDataSlotPrefix(tableId: number, slot16: number, kind = 0):
   return writeDataHeader(tableId, slot16, kind);
 }
 
-/** ローカル索引キー空間の 11 バイト接頭辞 (indexId >= 1)。 */
+/** ローカル索引キー空間の 11 バイト接頭辞 (indexId >= 1、0xffff_ffff は TOAST 予約)。 */
 export function encodeLocalIndexPrefix(tableId: number, slot16: number, indexId: number): Uint8Array {
-  if (indexId === 0) throw new RangeError("local indexId must be >= 1 (0 is reserved for row data)");
+  if (indexId === 0 || indexId === DATA_KIND_OVERFLOW)
+    throw new RangeError("local indexId must be >= 1 and != 0xffffffff");
   return writeDataHeader(tableId, slot16, indexId);
+}
+
+/**
+ * 11 バイト固定ヘッダのみで TOAST オーバーフローチャンクキー (`d | tableId | slot16 | 0xffff_ffff | ...`) か判定する。
+ * `MvccStore` はスキーマを知らずに `K_main ⊔ K_overflow` 物理 B-tree 分離を行える (Q11)。
+ */
+export function isOverflowKey(key: Uint8Array): boolean {
+  return (
+    key.length >= DATA_KEY_HEADER_LEN &&
+    key[0] === KEY_PREFIX_DATA &&
+    key[7] === 0xff &&
+    key[8] === 0xff &&
+    key[9] === 0xff &&
+    key[10] === 0xff
+  );
+}
+
+/** TOAST オーバーフローチャンクキー (31 バイト固定): `d | tableId(4B) | slot16(2B) | 0xffff_ffff(4B) | blobId(16B) | chunkIdx(4B)`。 */
+export function encodeOverflowChunkKey(
+  tableId: number,
+  slot16: number,
+  blobId: Uint8Array,
+  chunkIdx: number,
+): Uint8Array {
+  if (blobId.length !== OVERFLOW_BLOB_ID_BYTES)
+    throw new RangeError(`blobId must be ${OVERFLOW_BLOB_ID_BYTES} bytes`);
+  assertUint32(chunkIdx, "chunkIdx");
+  const out = new Uint8Array(DATA_KEY_HEADER_LEN + OVERFLOW_BLOB_ID_BYTES + 4);
+  out.set(writeDataHeader(tableId, slot16, DATA_KIND_OVERFLOW), 0);
+  out.set(blobId, DATA_KEY_HEADER_LEN);
+  new DataView(out.buffer).setUint32(DATA_KEY_HEADER_LEN + OVERFLOW_BLOB_ID_BYTES, chunkIdx, false);
+  return out;
+}
+
+/** 特定 `(tableId, slot16, blobId)` の全オーバーフローチャンク区間。 */
+export function encodeOverflowBlobSpan(tableId: number, slot16: number, blobId: Uint8Array): KeySpan {
+  if (blobId.length !== OVERFLOW_BLOB_ID_BYTES)
+    throw new RangeError(`blobId must be ${OVERFLOW_BLOB_ID_BYTES} bytes`);
+  const prefix = new Uint8Array(DATA_KEY_HEADER_LEN + OVERFLOW_BLOB_ID_BYTES);
+  prefix.set(writeDataHeader(tableId, slot16, DATA_KIND_OVERFLOW), 0);
+  prefix.set(blobId, DATA_KEY_HEADER_LEN);
+  return prefixSpan(prefix);
+}
+
+/** 特定 `(tableId, slot16)` 上の全オーバーフローチャンク区間 (`d | tableId | slot16 | 0xffff_ffff ...`)。 */
+export function encodeOverflowSlotSpan(tableId: number, slot16: number): KeySpan {
+  return prefixSpan(writeDataHeader(tableId, slot16, DATA_KIND_OVERFLOW));
+}
+
+/**
+ * Region 境界 `key` が表 `tableId` の 1 つの `slot16` の途中 (本体行 `kind=0` とオーバーフロー `kind=0xffff_ffff` の間) を
+ * 割っているかを判定する。slot16 境界 (`length <= 7` または `length === 11 && kind === 0`) なら null。
+ */
+export function isMidSlotBoundary(key: Uint8Array, tableId: number): { readonly slot16: number } | null {
+  if (key.length <= 7 || key[0] !== KEY_PREFIX_DATA) return null;
+  const dv = new DataView(key.buffer, key.byteOffset, key.byteLength);
+  if (dv.getUint32(1, false) !== tableId) return null;
+  const slot16 = dv.getUint16(5, false);
+  if (key.length === DATA_KEY_HEADER_LEN && dv.getUint32(7, false) === 0) return null;
+  return { slot16 };
 }
 
 /** グローバル索引キー空間の接頭辞: `g | tableId(4B) | indexId(4B)`。 */

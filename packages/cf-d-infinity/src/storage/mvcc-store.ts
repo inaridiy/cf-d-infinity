@@ -1,4 +1,4 @@
-import { bytesEqual, bytesToHex, compareBytes, nextKeyAfter } from "../codec/key";
+import { bytesEqual, bytesToHex, compareBytes, isOverflowKey, nextKeyAfter } from "../codec/key";
 import { decodeRow, encodeRow, mergeEncodedRows, uvarintSize } from "../codec/row";
 import type { KeySpan, KvEntry, SyncKvCursor, SyncMvccReadable, WriteOp } from "../contracts/phase1";
 import { ConflictError, ResourceLimitError, SnapshotTooOldError } from "../errors";
@@ -32,6 +32,8 @@ export interface StorageFaults {
   partialWalPartFlush?: boolean;
   /** Q11: 墓標回収で latest.seq <= flushedSeq の保護を外し、R2 未到達の墓標も回収する。 */
   gcUnflushedTombstone?: boolean;
+  /** Q11: DROP TABLE 掃除 (planSweep) で overflow_latest を飛ばす。 */
+  dropSkipsOverflow?: boolean;
 }
 export interface StorageOptions {
   genMaxBatches?: number;
@@ -90,12 +92,16 @@ export interface SnapshotPin {
 }
 export interface StoreRows {
   latest: LatestRow[];
+  overflowLatest?: LatestRow[];
   undo: UndoRow[];
+  overflowUndo?: UndoRow[];
 }
-/** 書き出しの続きの位置。最新版をキー順に全て出してから、旧版を世代 end まで世代の順に出す。 */
+/** 書き出しの続きの位置。最新版 (latest -> overflow_latest) を全て出してから、旧版 (undo -> overflow_undo) を出す (Q3/Q11)。 */
 export type StoreCursor =
   | { readonly in: "latest"; readonly from: Uint8Array }
-  | { readonly in: "undo"; readonly gen: number; readonly end: number; readonly key: Uint8Array; readonly commitTs: HlcBytes };
+  | { readonly in: "overflow_latest"; readonly from: Uint8Array }
+  | { readonly in: "undo"; readonly gen: number; readonly end: number; readonly key: Uint8Array; readonly commitTs: HlcBytes }
+  | { readonly in: "overflow_undo"; readonly gen: number; readonly end: number; readonly key: Uint8Array; readonly commitTs: HlcBytes };
 export interface StorePage extends StoreRows {
   /** 載せた行の大きさの合計。 */
   bytes: number;
@@ -220,11 +226,14 @@ export class MvccStore implements SyncMvccReadable {
       db.exec(
         "CREATE TABLE IF NOT EXISTS latest(key BLOB PRIMARY KEY, commit_ts BLOB NOT NULL, born_ts BLOB NOT NULL, deleted INTEGER NOT NULL, value BLOB, seq INTEGER NOT NULL DEFAULT 0)",
       );
+      db.exec(
+        "CREATE TABLE IF NOT EXISTS overflow_latest(key BLOB PRIMARY KEY, commit_ts BLOB NOT NULL, born_ts BLOB NOT NULL, deleted INTEGER NOT NULL, value BLOB, seq INTEGER NOT NULL DEFAULT 0)",
+      );
       db.exec(`CREATE TABLE IF NOT EXISTS ssts(snapshot_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, page_index BLOB,
         keep_until_ms INTEGER NOT NULL)`);
       db.exec(`CREATE TABLE IF NOT EXISTS snapshot_pins(pin_id TEXT, region_id TEXT, pin_ts BLOB NOT NULL,
         expires_at_ms INTEGER NOT NULL, sst_id TEXT, sst_seq INTEGER, PRIMARY KEY(pin_id,region_id))`);
-      // 既存 DO の自動移行: 旧 latest (seq 列なし) / 旧 wal_<g> (part 列なし) を原子的かつ無損失で引き上げる。
+      // 既存 DO の自動移行: 旧 latest (seq 列なし) / 旧 wal_<g> (part 列なし) / overflow_undo_<g> 欠如を原子的に引き上げる。
       if (this.meta("seq") !== undefined) {
         const latestCols = db.exec("PRAGMA table_info(latest)");
         if (!latestCols.some((c) => c.name === "seq")) {
@@ -242,10 +251,14 @@ export class MvccStore implements SyncMvccReadable {
             db.exec(`INSERT INTO wal_${g} SELECT seq,0,commit_ts,batch,tx_id FROM wal_${g}_v1`);
             db.exec(`DROP TABLE wal_${g}_v1`);
           }
+          db.exec(
+            `CREATE TABLE IF NOT EXISTS overflow_undo_${g}(key BLOB, commit_ts BLOB, until_ts BLOB, deleted INTEGER, value BLOB, PRIMARY KEY(key,commit_ts))`,
+          );
         }
       }
       // 生きた行は索引に載らないので、通常の書込を増やさずに、回収の対象だけを時刻順に引ける。
       db.exec("CREATE INDEX IF NOT EXISTS tombstones ON latest(commit_ts,seq) WHERE deleted=1");
+      db.exec("CREATE INDEX IF NOT EXISTS overflow_tombstones ON overflow_latest(commit_ts,seq) WHERE deleted=1");
       if (this.meta("seq") === undefined) {
         for (const k of ["seq", "flushed_seq", "dropped_gen", "hlc_ceiling_ms"]) this.setMeta(k, 0);
         this.setMeta("lifecycle", "active");
@@ -307,6 +320,9 @@ export class MvccStore implements SyncMvccReadable {
       `CREATE TABLE undo_${g}(key BLOB, commit_ts BLOB, until_ts BLOB, deleted INTEGER, value BLOB, PRIMARY KEY(key,commit_ts))`,
     );
     this.db.exec(
+      `CREATE TABLE overflow_undo_${g}(key BLOB, commit_ts BLOB, until_ts BLOB, deleted INTEGER, value BLOB, PRIMARY KEY(key,commit_ts))`,
+    );
+    this.db.exec(
       `CREATE TABLE wal_${g}(seq INTEGER NOT NULL, part INTEGER NOT NULL, commit_ts BLOB NOT NULL, batch BLOB NOT NULL, tx_id TEXT, PRIMARY KEY(seq,part))`,
     );
     this.setMeta("active_gen", g);
@@ -327,21 +343,24 @@ export class MvccStore implements SyncMvccReadable {
     const batch = lastWrites(ops);
     const parts = encodeBatchParts(batch);
     for (const op of batch) {
-      const prev = this.db.exec("SELECT commit_ts,born_ts FROM latest WHERE key=?", op.key)[0];
+      const ov = isOverflowKey(op.key);
+      const latestTbl = ov ? "overflow_latest" : "latest";
+      const undoTbl = ov ? `overflow_undo_${g}` : `undo_${g}`;
+      const prev = this.db.exec(`SELECT commit_ts,born_ts FROM ${latestTbl} WHERE key=?`, op.key)[0];
       if (prev) {
         if (compareHlc(prev.commit_ts as HlcBytes, commitTs) >= 0) {
           if (overlapping) continue;
           throw Error("non-monotone commit on key");
         }
         this.db.exec(
-          `INSERT ${overlapping ? "OR IGNORE " : ""}INTO undo_${g} SELECT key,commit_ts,?,deleted,value FROM latest WHERE key=?`,
+          `INSERT ${overlapping ? "OR IGNORE " : ""}INTO ${undoTbl} SELECT key,commit_ts,?,deleted,value FROM ${latestTbl} WHERE key=?`,
           commitTs,
           op.key,
         );
       }
       // 墓標を含む先の行があれば born_ts を引き継ぐ。行が無いか墓標を回収済みなら、この確定で生まれる。
       const bornTs = prev && !this.faults.wrongBornTs ? (prev.born_ts as HlcBytes) : commitTs;
-      this.putLatest({ key: op.key, commitTs, bornTs, value: op.kind === "put" ? op.value : null }, seq);
+      this.putLatest({ key: op.key, commitTs, bornTs, value: op.kind === "put" ? op.value : null }, seq, ov);
     }
     // 同一 seq の全パートを同一トランザクション内で同一世代へ書き、世代境界を跨がせない (Q11)。
     for (let part = 0; part < parts.length; part++) {
@@ -429,7 +448,8 @@ export class MvccStore implements SyncMvccReadable {
    */
   eraseInTransaction(ts: HlcBytes, keys: readonly Uint8Array[]) {
     const live = keys.filter((key) => {
-      const prev = this.db.exec("SELECT commit_ts,deleted FROM latest WHERE key=?", key)[0];
+      const tbl = isOverflowKey(key) ? "overflow_latest" : "latest";
+      const prev = this.db.exec(`SELECT commit_ts,deleted FROM ${tbl} WHERE key=?`, key)[0];
       return prev && !prev.deleted && compareHlc(prev.commit_ts as HlcBytes, ts) < 0;
     });
     if (live.length) this.installInTransaction(ts, live.map((key) => ({ kind: "delete", key })));
@@ -437,6 +457,7 @@ export class MvccStore implements SyncMvccReadable {
   /**
    * span の先頭から、掃除の 1 束で消すキーと、続きの位置 (最後まで済めば null) を決める。dead を渡せば、それが認めるキーだけを
    * 消す。見るのは maxRows 行まで、消すのは墓標にするキーと undo へ移す値を合わせて maxBytes まで。値は読まず、大きさだけを見る。
+   * `latest` と `overflow_latest` の両方をキー昇順にマージして掃除し、DROP TABLE 後の孤立チャンクを防ぐ (Q11)。
    */
   planSweep(
     span: KeySpan,
@@ -444,16 +465,40 @@ export class MvccStore implements SyncMvccReadable {
     maxBytes: number,
     dead: (key: Uint8Array) => boolean = () => true,
   ): { keys: Uint8Array[]; next: Uint8Array | null } {
-    const rows = this.db.exec(
+    const mainRows = this.db.exec(
       `SELECT key,deleted,length(key)+ifnull(length(value),0) AS size FROM latest
        WHERE key>=? AND key<? ORDER BY key LIMIT ?`,
       span.startKey,
       span.endKey,
       maxRows,
     );
+    const ovRows = this.faults.dropSkipsOverflow
+      ? []
+      : this.db.exec(
+          `SELECT key,deleted,length(key)+ifnull(length(value),0) AS size FROM overflow_latest
+           WHERE key>=? AND key<? ORDER BY key LIMIT ?`,
+          span.startKey,
+          span.endKey,
+          maxRows,
+        );
+    const rows: SqlRow[] = [];
+    let mi = 0;
+    let oi = 0;
+    while (rows.length < maxRows && (mi < mainRows.length || oi < ovRows.length)) {
+      const mr = mainRows[mi];
+      const or = ovRows[oi];
+      if (!or || (mr && compareBytes(mr.key as Uint8Array, or.key as Uint8Array) <= 0)) {
+        rows.push(mr!);
+        mi++;
+      } else {
+        rows.push(or);
+        oi++;
+      }
+    }
+    const moreExists = mi < mainRows.length || oi < ovRows.length || mainRows.length === maxRows || ovRows.length === maxRows;
     const keys: Uint8Array[] = [];
     let bytes = 0;
-    let next = rows.length < maxRows ? null : nextKeyAfter(rows.at(-1)!.key as Uint8Array);
+    let next = !moreExists || !rows.length ? null : nextKeyAfter(rows.at(-1)!.key as Uint8Array);
     for (const row of rows) {
       if (row.deleted || !dead(row.key as Uint8Array)) continue;
       bytes += row.size as number;
@@ -466,9 +511,10 @@ export class MvccStore implements SyncMvccReadable {
     return { keys, next };
   }
 
-  private putLatest(r: LatestRow, seq: number) {
+  private putLatest(r: LatestRow, seq: number, overflow = isOverflowKey(r.key)) {
+    const tbl = overflow ? "overflow_latest" : "latest";
     this.db.exec(
-      "INSERT OR REPLACE INTO latest(key,commit_ts,born_ts,deleted,value,seq) VALUES(?,?,?,?,?,?)",
+      `INSERT OR REPLACE INTO ${tbl}(key,commit_ts,born_ts,deleted,value,seq) VALUES(?,?,?,?,?,?)`,
       r.key,
       r.commitTs,
       r.bornTs,
@@ -487,15 +533,16 @@ export class MvccStore implements SyncMvccReadable {
   // ts < born_ts なら undo を見ずに不在と答える。墓標の回収と再挿入を挟んで残った旧版も、これで除かれる。
   // 複数 Region の読取では、窓の上端が born_ts より前でなければ不在と決められない (Q2 の条件 2)。窓の中の版は
   // uncertaintyConflict が先に見つけるので、ここへは窓を調べ終えた時刻だけが来る。
-  private visible(row: SqlRow, ts: HlcBytes): Uint8Array | null {
+  private visible(row: SqlRow, ts: HlcBytes, overflow = false): Uint8Array | null {
     const skip = this.faults.ignoreTombstone;
     if (compareHlc(row.commit_ts as HlcBytes, ts) <= 0 && !(skip && row.deleted))
       return row.value as Uint8Array | null;
     if (compareHlc(ts, row.born_ts as HlcBytes) < 0) return null;
     const first = this.oldest;
+    const prefix = overflow ? "overflow_undo_" : "undo_";
     for (let g = this.active; g >= first; g--) {
       const old = this.db.exec(
-        `SELECT value FROM undo_${g} WHERE key=? AND commit_ts<=? ${skip ? "AND deleted=0" : ""} ORDER BY commit_ts DESC LIMIT 1`,
+        `SELECT value FROM ${prefix}${g} WHERE key=? AND commit_ts<=? ${skip ? "AND deleted=0" : ""} ORDER BY commit_ts DESC LIMIT 1`,
         row.key!,
         ts,
       )[0];
@@ -506,12 +553,15 @@ export class MvccStore implements SyncMvccReadable {
 
   get(key: Uint8Array, ts: HlcBytes) {
     this.assertReadable(ts);
-    const row = this.db.exec("SELECT * FROM latest WHERE key=?", key)[0];
-    return row ? this.visible(row, ts) : null;
+    const ov = isOverflowKey(key);
+    const row = this.db.exec(`SELECT * FROM ${ov ? "overflow_latest" : "latest"} WHERE key=?`, key)[0];
+    return row ? this.visible(row, ts, ov) : null;
   }
 
   openCursor(span: KeySpan, ts: HlcBytes, reverse = false): SyncKvCursor {
     this.assertReadable(ts);
+    const ov = isOverflowKey(span.startKey);
+    const tbl = ov ? "overflow_latest" : "latest";
     let { startKey, endKey } = span;
     let page: SqlRow[] = [];
     let i = 0,
@@ -523,7 +573,7 @@ export class MvccStore implements SyncMvccReadable {
         while (!closed) {
           if (i === page.length) {
             page = this.db.exec(
-              `SELECT * FROM latest WHERE key>=? AND key<? ORDER BY key ${reverse ? "DESC" : "ASC"} LIMIT ?`,
+              `SELECT * FROM ${tbl} WHERE key>=? AND key<? ORDER BY key ${reverse ? "DESC" : "ASC"} LIMIT ?`,
               startKey,
               endKey,
               limit,
@@ -537,7 +587,7 @@ export class MvccStore implements SyncMvccReadable {
             i = 0;
           }
           const row = page[i++]!;
-          const value = this.visible(row, ts);
+          const value = this.visible(row, ts, ov);
           if (value !== null) return { key: row.key as Uint8Array, value };
         }
         closed = true;
@@ -553,8 +603,9 @@ export class MvccStore implements SyncMvccReadable {
   // 上限は参加 Region が全確定時刻を吸収してから発行した時計。従って最新だけで十分。
   changedSince(span: KeySpan, readTs: HlcBytes): boolean {
     this.assertReadable(readTs);
+    const tbl = isOverflowKey(span.startKey) ? "overflow_latest" : "latest";
     return !!this.db.exec(
-      "SELECT 1 FROM latest WHERE key>=? AND key<? AND commit_ts>? LIMIT 1",
+      `SELECT 1 FROM ${tbl} WHERE key>=? AND key<? AND commit_ts>? LIMIT 1`,
       span.startKey,
       span.endKey,
       readTs,
@@ -568,18 +619,21 @@ export class MvccStore implements SyncMvccReadable {
    */
   uncertaintyConflict(span: KeySpan, readTs: HlcBytes, maxReadTs: HlcBytes): HlcBytes | null {
     this.assertReadable(readTs);
+    const ov = isOverflowKey(span.startKey);
+    const tbl = ov ? "overflow_latest" : "latest";
+    const undoPrefix = ov ? "overflow_undo_" : "undo_";
     const { startKey, endKey } = span;
     const newest = (sql: string, ...bindings: SqlBinding[]) => this.db.exec(sql, ...bindings)[0]?.t as HlcBytes | null;
     let found = newest(
-      "SELECT max(commit_ts) AS t FROM latest WHERE key>=? AND key<? AND commit_ts>? AND commit_ts<=?",
+      `SELECT max(commit_ts) AS t FROM ${tbl} WHERE key>=? AND key<? AND commit_ts>? AND commit_ts<=?`,
       startKey, endKey, readTs, maxReadTs,
     );
     if (this.faults.windowLatestOnly) return found;
-    const buried = "SELECT 1 FROM latest WHERE key>=? AND key<? AND commit_ts>? AND born_ts<=? LIMIT 1";
+    const buried = `SELECT 1 FROM ${tbl} WHERE key>=? AND key<? AND commit_ts>? AND born_ts<=? LIMIT 1`;
     if (!this.db.exec(buried, startKey, endKey, maxReadTs, maxReadTs).length) return found;
     for (let g = this.active, first = this.oldest; g >= first; g--) {
       const old = newest(
-        `SELECT max(u.commit_ts) AS t FROM latest l JOIN undo_${g} u ON u.key=l.key
+        `SELECT max(u.commit_ts) AS t FROM ${tbl} l JOIN ${undoPrefix}${g} u ON u.key=l.key
          WHERE l.key>=? AND l.key<? AND l.commit_ts>? AND l.born_ts<=? AND u.commit_ts>? AND u.commit_ts<=?`,
         startKey, endKey, maxReadTs, maxReadTs, readTs, maxReadTs,
       );
@@ -780,7 +834,14 @@ export class MvccStore implements SyncMvccReadable {
       const g = this.oldest;
       if (g === this.active || this.db.exec(`SELECT 1 FROM wal_${g} WHERE seq>? LIMIT 1`, this.flushedSeq).length)
         return false;
-      const until = this.db.exec(`SELECT max(until_ts) AS t FROM undo_${g}`)[0]!.t as HlcBytes | null;
+      const mainUntil = this.db.exec(`SELECT max(until_ts) AS t FROM undo_${g}`)[0]!.t as HlcBytes | null;
+      const ovUntil = this.db.exec(`SELECT max(until_ts) AS t FROM overflow_undo_${g}`)[0]!.t as HlcBytes | null;
+      const until =
+        mainUntil && ovUntil
+          ? compareBytes(mainUntil, ovUntil) >= 0
+            ? mainUntil
+            : ovUntil
+          : (mainUntil ?? ovUntil);
       const low = this.lowWater;
       const floor = until && compareBytes(until, low) > 0 ? until : low;
       if (compareHlc(floor, retentionTs) > 0) return false;
@@ -807,6 +868,14 @@ export class MvccStore implements SyncMvccReadable {
   /** from の続きを maxBytes に収まるだけ返す。1 行で上限を超える行は、その行だけのページになる。 */
   exportPage(from: StoreCursor | null, maxBytes: number): StorePage {
     const page: StorePage = { latest: [], undo: [], bytes: 0, next: null };
+    const overflowLatest: LatestRow[] = [];
+    const overflowUndo: UndoRow[] = [];
+    const finish = (next: StoreCursor | null): StorePage => ({
+      ...page,
+      ...(overflowLatest.length ? { overflowLatest } : {}),
+      ...(overflowUndo.length ? { overflowUndo } : {}),
+      next,
+    });
     const version = (r: SqlRow): RowVersion => ({
       key: r.key as Uint8Array,
       commitTs: r.commit_ts as HlcBytes,
@@ -829,35 +898,74 @@ export class MvccStore implements SyncMvccReadable {
       return { rows, full: count < sizes.length };
     };
 
-    if (from?.in !== "undo") {
+    if (!from || from.in === "latest") {
       for (let at = from?.from ?? NO_KEY; ; ) {
         const { rows, full } = take("latest WHERE key>=? ORDER BY key", at);
         for (const r of rows) page.latest.push({ ...version(r), bornTs: r.born_ts as HlcBytes });
         if (rows.length) at = nextKeyAfter(rows.at(-1)!.key as Uint8Array);
-        if (full) return { ...page, next: { in: "latest", from: at } };
+        if (full) return finish({ in: "latest", from: at });
         if (!rows.length) break;
       }
     }
-    if (this.faults.noHistorySst) return page;
+    if (!from || from.in === "latest" || from.in === "overflow_latest") {
+      for (let at = from?.in === "overflow_latest" ? from.from : NO_KEY; ; ) {
+        const { rows, full } = take("overflow_latest WHERE key>=? ORDER BY key", at);
+        for (const r of rows) overflowLatest.push({ ...version(r), bornTs: r.born_ts as HlcBytes });
+        if (rows.length) at = nextKeyAfter(rows.at(-1)!.key as Uint8Array);
+        if (full) return finish({ in: "overflow_latest", from: at });
+        if (!rows.length) break;
+      }
+    }
+    if (this.faults.noHistorySst) return finish(null);
     const lowWater = this.lowWater;
-    const start: StoreCursor = { in: "undo", gen: this.oldest, end: this.active, key: NO_KEY, commitTs: hlcZero };
-    let at: typeof start = from?.in === "undo" ? from : start;
-    // 位置の世代が既に落ちていれば、残っている最も古い世代から続ける。
-    if (at.gen < start.gen) at = { ...start, end: at.end };
-    while (at.gen <= at.end) {
+    if (from?.in !== "overflow_undo") {
+      const start: Extract<StoreCursor, { in: "undo" }> = {
+        in: "undo",
+        gen: this.oldest,
+        end: this.active,
+        key: NO_KEY,
+        commitTs: hlcZero,
+      };
+      let at: typeof start = from?.in === "undo" ? from : start;
+      // 位置の世代が既に落ちていれば、残っている最も古い世代から続ける。
+      if (at.gen < start.gen) at = { ...start, end: at.end };
+      while (at.gen <= at.end) {
+        const { rows, full } = take(
+          `undo_${at.gen} WHERE (key,commit_ts)>(?,?) AND until_ts>? ORDER BY key,commit_ts`,
+          at.key,
+          at.commitTs,
+          lowWater,
+        );
+        for (const r of rows) page.undo.push({ ...version(r), untilTs: r.until_ts as HlcBytes });
+        const last = rows.length ? page.undo.at(-1)! : undefined;
+        if (last) at = { ...at, key: last.key, commitTs: last.commitTs };
+        if (full) return finish(at);
+        if (!last) at = { ...start, gen: at.gen + 1, end: at.end };
+      }
+    }
+    const ovStart: Extract<StoreCursor, { in: "overflow_undo" }> = {
+      in: "overflow_undo",
+      gen: this.oldest,
+      end: this.active,
+      key: NO_KEY,
+      commitTs: hlcZero,
+    };
+    let ovAt: typeof ovStart = from?.in === "overflow_undo" ? from : ovStart;
+    if (ovAt.gen < ovStart.gen) ovAt = { ...ovStart, end: ovAt.end };
+    while (ovAt.gen <= ovAt.end) {
       const { rows, full } = take(
-        `undo_${at.gen} WHERE (key,commit_ts)>(?,?) AND until_ts>? ORDER BY key,commit_ts`,
-        at.key,
-        at.commitTs,
+        `overflow_undo_${ovAt.gen} WHERE (key,commit_ts)>(?,?) AND until_ts>? ORDER BY key,commit_ts`,
+        ovAt.key,
+        ovAt.commitTs,
         lowWater,
       );
-      for (const r of rows) page.undo.push({ ...version(r), untilTs: r.until_ts as HlcBytes });
-      const last = rows.length ? page.undo.at(-1)! : undefined;
-      if (last) at = { ...at, key: last.key, commitTs: last.commitTs };
-      if (full) return { ...page, next: at };
-      if (!last) at = { ...start, gen: at.gen + 1, end: at.end };
+      for (const r of rows) overflowUndo.push({ ...version(r), untilTs: r.until_ts as HlcBytes });
+      const last = rows.length ? overflowUndo.at(-1)! : undefined;
+      if (last) ovAt = { ...ovAt, key: last.key, commitTs: last.commitTs };
+      if (full) return finish(ovAt);
+      if (!last) ovAt = { ...ovStart, gen: ovAt.gen + 1, end: ovAt.end };
     }
-    return page;
+    return finish(null);
   }
 
   /**
@@ -876,13 +984,24 @@ export class MvccStore implements SyncMvccReadable {
         throw new ConflictError("another snapshot is being hydrated");
       if (step.index < expected) return false;
       if (step.index !== expected) throw Error(`snapshot page gap: expected ${expected}, got ${step.index}`);
-      for (const r of step.latest) if (inSpan(clipSpan, r.key)) this.putLatest(r, step.seq);
+      for (const r of step.latest) if (inSpan(clipSpan, r.key)) this.putLatest(r, step.seq, false);
+      for (const r of step.overflowLatest ?? []) if (inSpan(clipSpan, r.key)) this.putLatest(r, step.seq, true);
       // 親も Split の子なら、水和と再生で重なった同じ旧版を 2 つの世代に持つことがある。
       const g = this.active;
       for (const r of step.undo)
         if (inSpan(clipSpan, r.key))
           this.db.exec(
             `INSERT OR IGNORE INTO undo_${g} VALUES(?,?,?,?,?)`,
+            r.key,
+            r.commitTs,
+            r.untilTs,
+            r.value === null ? 1 : 0,
+            r.value,
+          );
+      for (const r of step.overflowUndo ?? [])
+        if (inSpan(clipSpan, r.key))
+          this.db.exec(
+            `INSERT OR IGNORE INTO overflow_undo_${g} VALUES(?,?,?,?,?)`,
             r.key,
             r.commitTs,
             r.untilTs,
@@ -938,34 +1057,44 @@ export class MvccStore implements SyncMvccReadable {
    */
   gcTombstones(limit = 1024): number {
     return this.transact(() => {
-      const dead = this.faults.gcUnflushedTombstone
-        ? this.db.exec(
-            "SELECT key FROM latest WHERE deleted=1 AND commit_ts<=? AND commit_ts<? ORDER BY commit_ts LIMIT ?",
-            this.faults.gcTombstoneEarly ? hlcMax : this.lowWater,
-            this.oldestPin() ?? hlcMax,
-            limit,
-          )
-        : this.db.exec(
-            "SELECT key FROM latest WHERE deleted=1 AND commit_ts<=? AND commit_ts<? AND seq<=? ORDER BY commit_ts LIMIT ?",
-            this.faults.gcTombstoneEarly ? hlcMax : this.lowWater,
-            this.oldestPin() ?? hlcMax,
-            this.flushedSeq,
-            limit,
-          );
-      for (const { key } of dead) this.db.exec("DELETE FROM latest WHERE key=?", key!);
-      return dead.length;
+      const low = this.faults.gcTombstoneEarly ? hlcMax : this.lowWater;
+      const pin = this.oldestPin() ?? hlcMax;
+      const sweep = (tbl: "latest" | "overflow_latest", budget: number): number => {
+        if (budget <= 0) return 0;
+        const dead = this.faults.gcUnflushedTombstone
+          ? this.db.exec(
+              `SELECT key FROM ${tbl} WHERE deleted=1 AND commit_ts<=? AND commit_ts<? ORDER BY commit_ts LIMIT ?`,
+              low,
+              pin,
+              budget,
+            )
+          : this.db.exec(
+              `SELECT key FROM ${tbl} WHERE deleted=1 AND commit_ts<=? AND commit_ts<? AND seq<=? ORDER BY commit_ts LIMIT ?`,
+              low,
+              pin,
+              this.flushedSeq,
+              budget,
+            );
+        for (const { key } of dead) this.db.exec(`DELETE FROM ${tbl} WHERE key=?`, key!);
+        return dead.length;
+      };
+      const mainRemoved = sweep("latest", limit);
+      const ovRemoved = sweep("overflow_latest", limit - mainRemoved);
+      return mainRemoved + ovRemoved;
     });
   }
 
   private dropGeneration(g: number) {
     this.db.exec(`DROP TABLE undo_${g}`);
+    this.db.exec(`DROP TABLE IF EXISTS overflow_undo_${g}`);
     this.db.exec(`DROP TABLE wal_${g}`);
   }
 
   retireInTransaction() {
     const end = this.active;
     for (let g = this.oldest; g <= end; g++) this.dropGeneration(g);
-    for (const table of ["latest", "ssts", "snapshot_pins"]) this.db.exec("DROP TABLE " + table);
+    for (const table of ["latest", "overflow_latest", "ssts", "snapshot_pins"])
+      this.db.exec("DROP TABLE IF EXISTS " + table);
     this.db.exec("DELETE FROM meta_state");
     this.cache.clear();
     this.setMeta("lifecycle", "retired");

@@ -31,6 +31,7 @@ import {
 } from "../codec/key";
 import { encodeDataKeyForUniquePayload, slotValueOrDefault } from "../codec/index-entry";
 import { decodeRow } from "../codec/row";
+import { decodeTableRowSlotsSync } from "../codec/toast";
 import type {
   CoprocessorExecResult,
   CoprocessorRunner,
@@ -40,7 +41,7 @@ import type {
   SyncMvccReadable,
   TableSchema,
 } from "../contracts/phase1";
-import { ResourceLimitError } from "../errors";
+import { ConflictError, ResourceLimitError } from "../errors";
 import type { HlcBytes } from "../hlc";
 import {
   compareValues,
@@ -804,12 +805,18 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
           }
         }
 
-        const scanned: SqlValue[] =
-          plan.scanKind === "table"
-            ? decodeTableRowSlots(entry.value, plan.table, plan.outputSlots)
-            : plan.scanKind === "index_keys"
-              ? [{ tag: "blob", value: buildDataRowKeyFromIndexEntry(entry, plan.table, plan.index!) }]
-              : decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? []);
+        let scanned: SqlValue[];
+        if (plan.scanKind === "table") {
+          const decoded = decodeTableRowSlotsSync(store, readTs, entry.key, entry.value, plan.table, plan.outputSlots);
+          if (decoded === null) {
+            throw new ConflictError("TOAST overflow chunk not local on region");
+          }
+          scanned = decoded;
+        } else if (plan.scanKind === "index_keys") {
+          scanned = [{ tag: "blob", value: buildDataRowKeyFromIndexEntry(entry, plan.table, plan.index!) }];
+        } else {
+          scanned = decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? []);
+        }
         if (!plan.filter || passesFilter(plan.filter, scanned, evalCtx)) {
           const row = plan.project ? projectRow(plan.project, scanned, evalCtx) : scanned;
           if (partialAggState) {

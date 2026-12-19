@@ -26,24 +26,24 @@ from it.
 | `q8_mpp_exchange` | I7-b | Idempotent task retries, atomic result publication, GC of R2 exchange data | 27,254 |
 | `q9_txn_staged_ddl` | I2, I4 | DDL inside an explicit transaction: Drizzle's table rebuild (`CREATE → INSERT SELECT → DROP → RENAME`), commit and abort | 105,632 |
 | `q10_fts_bm25` | I2–I5 | FTS5 `f/` inverted index (postings, doclen, striped corpus stats) over 2PC, serializable `MATCH`/`bm25()` snapshot, `DROP TABLE` sweep across splits, and staged DDL cleanup | 84,447 / 300 (`q10_fts_drop_sweep`) |
-| `q11_multipart_wal_toast` | I1–I3 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging across 1PC/2PC/split drain, and `O(1)` `latest.seq <= flushedSeq` tombstone GC | 1,300 (`q11_multipart_wal`) |
+| `q11_multipart_wal_toast` | I1–I3, I5–I7 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging, `O(1)` tombstone GC, and co-located `0xffff_ffff` TOAST overflow with `K_main ⊔ K_overflow` physical separation | 1,300 (`q11_multipart_wal`) / 565 (`q11_toast_overflow`) |
 
-## The 144 checks
+## The 154 checks
 
-`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 144 checks, and all must pass:
+`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 154 checks, and all must pass:
 
 | Kind | Count | Passes when |
 |---|---|---|
-| green | 18 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
-| red | 79 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 76 variants: three are checked against two invariants each |
-| witness | 30 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
-| test | 17 | `quint test` passes the deterministic scenarios written in a model |
+| green | 19 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
+| red | 85 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 81 variants: four are checked against two invariants each |
+| witness | 32 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
+| test | 18 | `quint test` passes the deterministic scenarios written in a model |
 
-So 127 of the checks are TLC runs and 17 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
+So 136 of the checks are TLC runs and 18 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
 `scripts/check.sh` (2026-12-16). `specs/README.md` records 6 min 49 s on 16 cores for an earlier run, measured while
 other work ran.
 
-## Red variants with a fault switch (49)
+## Red variants with a fault switch (50)
 
 The switch is a field of a `…Faults` interface:
 
@@ -109,8 +109,9 @@ the switch on and off.
 | `q11_red_commit_missing_staged_chunk` | `atomicMultiPartApply` | `commitMissingStagedChunk` (Region) | `q11-multipart-wal-staging` › `Q11 の故障スイッチ` › `commitMissingStagedChunk=…` |
 | `q11_red_gc_prepared_staged_chunk` | `atomicMultiPartApply` | `gcPreparedStagedChunk` (Region) | `q11-multipart-wal-staging` › `Q11 の故障スイッチ` › `gcPreparedStagedChunk=…` |
 | `q11_red_gc_unflushed_tombstone` | `tombstoneFlushedBeforeGc` | `gcUnflushedTombstone` (Storage) | `q11-multipart-wal-staging` › `Q11 の故障スイッチ` › `gcUnflushedTombstone=…` |
+| `q11_red_toast_drop_skips_overflow` | `noOrphanOverflow` | `dropSkipsOverflow` (Storage) | `q11-toast-overflow` › `Q11 TOAST の故障スイッチ` › `dropSkipsOverflow=…` |
 
-## Red variants without a fault switch (27)
+## Red variants without a fault switch (31)
 
 For these, the code has no switch that puts the bug back. A test drives the model's ordering on the fixed code and
 checks the invariant. It shows that the implementation handles the ordering, but not that the check would catch the
@@ -145,6 +146,10 @@ bug. Adding the missing switches is open work.
 | `q10_red_query_skips_stats_read` | `querySnapshotExact` | same as above |
 | `q10_red_drop_omits_f_span` | `droppedTableEmpty` | same as above |
 | `q10_red_staged_drop_leaks_f` | `droppedTableEmpty` | same as above |
+| `q11_red_toast_shared_blob_id` | `uniqueBlobOwnership`, `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `INSERT...SELECT / 自列コピーで新 blobId を発番し元行削除後もコピー先が壊れない` |
+| `q11_red_toast_leak_on_delete` | `noOrphanOverflow` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `UPDATE / DELETE / OR REPLACE / DROP TABLE で孤立オーバーフローチャンクを残さない` |
+| `q11_red_toast_stale_slot_move` | `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `slot16 移動を伴う PK UPDATE でチャンクを新 slot16 へ移設し旧チャンクを消す` |
+| `q11_red_toast_no_mid_slot_fallback` | `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `敵対的 mid-slot16 分割下でも Tier-1 Coprocessor / Tier-2 MPP が SQLite と完全一致する` |
 
 ## Negative controls in the randomized checks
 
@@ -167,7 +172,7 @@ checked by the replays above and not by `elle-kv`.
 ## Running them
 
 ```sh
-cd specs && ./check.sh                                    # all 144 model checks (Quint 0.33.1, JDK 21)
+cd specs && ./check.sh                                    # all 154 model checks (Quint 0.33.1, JDK 21)
 cd packages/cf-d-infinity
 npx vitest run test/q1-q2-replays.test.ts                 # one replay file
 npx vitest run test/q3-q7-split-replays.test.ts -t "Q3"   # one model's switches

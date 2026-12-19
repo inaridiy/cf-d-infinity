@@ -1702,7 +1702,7 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
     expect(disposedErr).toBe(1);
   });
 
-  it("DINF-R3a (workerd): > 4 MiB 単一トランザクションが成功し、2,199,990 B 単一行は生 SQLITE_TOOBIG でなく ResourceLimitError になる", { timeout: 60_000 }, async () => {
+  it("DINF-R3a/R3b (workerd): > 4 MiB 取引と 3.89 MB UTF-8 TOAST 行が成功し、12 MiB 超と 64 KiB 超索引は生 SQLITE_TOOBIG でなく ResourceLimitError になる", { timeout: 60_000 }, async () => {
     const server = await bundle({
       stdin: {
         resolveDir: root,
@@ -1714,21 +1714,44 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
           export default {
             async fetch(_req: Request, env: Parameters<typeof connectLocal>[0]) {
               const db = connectLocal(env);
-              await db.prepare("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL)").run();
+              await db.prepare("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL)").run();
               const body500k = "a".repeat(500_000);
               await db.transaction(async (tx) => {
                 for (let i = 1; i <= 10; i++) {
-                  await tx.prepare("INSERT INTO docs (id, body) VALUES (?, ?)").bind(i, body500k).run();
+                  await tx.prepare("INSERT INTO docs (id, title, body) VALUES (?, ?, ?)").bind(i, "t" + i, body500k).run();
                 }
               });
               const agg = await db.prepare("SELECT count(*) AS cnt, sum(length(body)) AS total FROM docs").first();
-              let boundaryErr = "none";
+
+              // 3.89 MB UTF-8 Markdown 単一列 (実 Rebabel 欠落行サイズ) の INSERT -> メタ UPDATE -> SELECT -> DELETE
+              const unit = "翻訳本文 # Workerd TOAST\\n" + "w".repeat(240) + "\\n";
+              const body389 = unit.repeat(Math.ceil(3_890_000 / new TextEncoder().encode(unit).byteLength)) + "WORKERD_OK";
+              await db.prepare("INSERT INTO docs (id, title, body) VALUES (?, ?, ?)").bind(99, "v1", body389).run();
+              await db.prepare("UPDATE docs SET title = 'v2' WHERE id = 99").run();
+              const fetched = await db.prepare("SELECT title, length(body) AS len, body FROM docs WHERE id = 99").first<{ title: string; len: number; body: string }>();
+              const toastOk = fetched !== null && fetched.title === "v2" && fetched.body === body389 && fetched.len === [...body389].length;
+              await db.prepare("DELETE FROM docs WHERE id = 99").run();
+              const afterDelete = await db.prepare("SELECT count(*) AS cnt FROM docs WHERE id = 99").first<{ cnt: number }>();
+
+              // 12 MiB 超単一列 -> ResourceLimitError
+              let tooBigColErr = "none";
               try {
-                await db.prepare("INSERT INTO docs (id, body) VALUES (?, ?)").bind(99, "b".repeat(2_199_990)).run();
+                await db.prepare("INSERT INTO docs (id, title, body) VALUES (?, ?, ?)").bind(100, "huge", "b".repeat(12 * 1024 * 1024 + 64)).run();
               } catch (e: unknown) {
-                boundaryErr = e instanceof ResourceLimitError ? "ResourceLimitError" : String(e);
+                tooBigColErr = e instanceof ResourceLimitError ? "ResourceLimitError" : String(e);
               }
-              return Response.json({ agg, boundaryErr });
+
+              // 64 KiB 超索引列 -> ResourceLimitError
+              await db.prepare("CREATE TABLE idx_t (id INTEGER PRIMARY KEY, k TEXT)").run();
+              await db.prepare("CREATE INDEX idx_k ON idx_t(k)").run();
+              let tooBigIdxErr = "none";
+              try {
+                await db.prepare("INSERT INTO idx_t VALUES (1, ?)").bind("k".repeat(70_000)).run();
+              } catch (e: unknown) {
+                tooBigIdxErr = e instanceof ResourceLimitError ? "ResourceLimitError" : String(e);
+              }
+
+              return Response.json({ agg, toastOk, afterDeleteCnt: afterDelete?.cnt ?? -1, tooBigColErr, tooBigIdxErr });
             },
           };
         `,
@@ -1751,7 +1774,10 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({
         agg: { cnt: 10, total: 5_000_000 },
-        boundaryErr: "ResourceLimitError",
+        toastOk: true,
+        afterDeleteCnt: 0,
+        tooBigColErr: "ResourceLimitError",
+        tooBigIdxErr: "ResourceLimitError",
       });
     } finally {
       await mf.dispose();
