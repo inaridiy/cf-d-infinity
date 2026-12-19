@@ -633,6 +633,10 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDd
   let kind_: IndexKind;
   if (isUnique) {
     kind_ = "unique";
+  } else if (whereNode) {
+    // 非一意の部分索引は主キー先頭列なし (`WHERE status = 'failed'` 等) でも該当行だけを
+    // 走査できるよう `g/` (global) へ置く (`local` だと `d/` 全行と交互配置され全表走査になる)。
+    kind_ = "global";
   } else {
     const firstIdxCol = cols[0]!;
     const tableCol = table.columns.find(

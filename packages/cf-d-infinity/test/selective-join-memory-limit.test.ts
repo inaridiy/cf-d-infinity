@@ -273,4 +273,47 @@ describe("[DINF-R1] 選択的左表 × 大型長文右表 JOIN の 32 MiB 超過
       cluster.close();
     }
   });
+
+  it("逆順 FROM 大型表 INNER JOIN 選択的小表 でも左右入替 IndexLookupJoin で成功し列順も一致する", async () => {
+    const probe = new StorageProbe();
+    const cluster = makeCluster("multi", probe);
+    const oracle = new SqliteOracle();
+    try {
+      const loader = new SqlEngine(cluster.client);
+      await seed(loader, oracle, {
+        totalReqs: 40,
+        targetReqs: 2,
+        chaptersPerReq: 5,
+        markdownBytesEach: 4_000, // 200 行 × 8 KB ≒ 1.6 MB
+      });
+      const reversedQuery = `
+        SELECT
+          con.display_id,
+          req.display_id,
+          substr(con.source_markdown, 1, 100)
+        FROM con
+        INNER JOIN req ON con.request_display_id = req.display_id
+        WHERE req.owner_id = ?
+          AND req.status = 'completed'
+          AND con.status = 'completed'
+        ORDER BY req.created_at DESC, con.content_index ASC
+        LIMIT 5
+      `;
+      const reader = new SqlEngine(cluster.newClient(), { maxMemoryBytes: 512 * 1024 });
+      const plan = await reader.explain(reversedQuery, [sqlText("owner_target")]);
+      expect(plan.physical).toMatch(/IndexLookupJoin\(INNER, via=con\.sqlite_autoindex_con_1\[unique\], prefix=1/);
+      probe.reset();
+      const conTableId = cluster.meta.getCatalog().tablesByFoldedName.get("con")!.tableId;
+      const actual = (await reader.run(reversedQuery, [sqlText("owner_target")])).rows;
+      const expected = oracle.run(reversedQuery.replace("?", "'owner_target'")).rows;
+      expect(actual).toEqual(expected);
+      const conRowsRead = probe
+        .touching(encodeDataTableSpan(conTableId))
+        .reduce((n, a) => n + a.rows.filter((k) => decodeDataKeyHeader(k)?.tableId === conTableId).length, 0);
+      expect(conRowsRead).toBeLessThanOrEqual(20);
+    } finally {
+      oracle.close();
+      cluster.close();
+    }
+  });
 });

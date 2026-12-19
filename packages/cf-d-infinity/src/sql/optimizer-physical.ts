@@ -47,43 +47,90 @@ function isFtsLogicalScan(scan: Extract<LogicalPlan, { kind: "scan" }>): boolean
 }
 
 /**
- * IndexLookupJoin の外側 (左) として選択的・有界とみなせるか判定する。
- * 無条件の全表走査 × 全表走査は従来の HashJoin を保つ (全行に対する索引引き増幅を防ぐ)。
+ * `TopN` の第 1 ORDER BY キーが FTS5 の `bm25()` / `rank` 列を指すとき、`fts_scan` まで押し下げて
+ * スコア順ストリーム化 (`scoreOrder`) と `exact-point IndexLookupJoin` の外側順保持を有効にする。
  */
-function isSelectiveOuter(logical: LogicalPlan, physical: PhysicalPlan): boolean {
-  if (
-    physical.kind === "index_lookup_join" ||
-    physical.kind === "fts_scan" ||
-    physical.kind === "empty" ||
-    physical.kind === "values"
-  ) {
-    return true;
+function tryPushFtsScoreOrder(
+  plan: PhysicalPlan,
+  colIdx: number,
+  order: {
+    readonly dir: OrderByItem["dir"];
+    readonly collation: Collation;
+    readonly nulls?: OrderByItem["nulls"];
+    readonly topKHint: number;
+  },
+): PhysicalPlan | null {
+  switch (plan.kind) {
+    case "fts_scan": {
+      if (plan.matches.length === 0) return null;
+      const spec = plan.columns[colIdx];
+      if (!spec?.ftsScore) return null;
+      return {
+        ...plan,
+        scoreOrder: {
+          scoreColIdx: colIdx,
+          dir: order.dir,
+          collation: order.collation,
+          ...(order.nulls !== undefined ? { nulls: order.nulls } : {}),
+          topKHint: order.topKHint,
+        },
+      };
+    }
+    case "filter": {
+      const inner = tryPushFtsScoreOrder(plan.input, colIdx, order);
+      return inner ? { ...plan, input: inner } : null;
+    }
+    case "project": {
+      const expr = plan.exprs[colIdx];
+      if (!expr || expr.kind !== "col" || (expr.outerDepth ?? 0) !== 0) return null;
+      const inner = tryPushFtsScoreOrder(plan.input, expr.index, order);
+      return inner ? { ...plan, input: inner } : null;
+    }
+    case "index_lookup_join": {
+      if (!plan.target.isExactPoint || colIdx >= plan.left.schema.length) return null;
+      const inner = tryPushFtsScoreOrder(plan.left, colIdx, order);
+      return inner ? { ...plan, left: inner, preserveOuterOrder: true } : null;
+    }
+    default:
+      return null;
   }
-  switch (logical.kind) {
+}
+
+/**
+ * IndexLookupJoin の外側として選択的・有界とみなせる物理計画か判定する。
+ * 非選択的な残余フィルタだけの全表走査 (例: `WHERE deleted_at IS NULL` で索引なし・上位 LIMIT なし) では
+ * 過剰発火させず、PK/索引スパン絞り込み済み・FTS・定数有界入力・LIMIT/TopN 付きに限定する。
+ */
+function isSelectiveOuter(physical: PhysicalPlan): boolean {
+  switch (physical.kind) {
     case "empty":
     case "values":
-    case "filter":
+    case "fts_scan":
+    case "index_lookup":
+    case "index_lookup_join":
     case "limit":
-    case "semi_join":
+    case "top_n":
       return true;
-    case "scan":
-      return isFtsLogicalScan(logical) || logical.predicates.length > 0;
-    case "project":
-    case "sort":
-    case "distinct": {
-      const inner = "input" in physical ? physical.input : physical;
-      return isSelectiveOuter(logical.input, inner);
+    case "table_scan":
+    case "index_scan":
+      return physical.narrowed === true;
+    case "coprocessor_scan": {
+      const cp = physical.coprocessorPlan;
+      if (cp.limit !== undefined || cp.topN !== undefined) return true;
+      return isSelectiveOuter(physical.fallbackPlan);
     }
-    case "subquery_scan":
-      return isSelectiveOuter(logical.input, physical);
-    case "join":
+    case "project":
+    case "filter":
+    case "sort":
+    case "distinct":
+      return isSelectiveOuter(physical.input);
+    case "hash_join":
       return (
-        logical.condition !== undefined &&
-        (isSelectiveOuter(logical.left, physical.kind === "hash_join" ? physical.left : physical) ||
-          (logical.joinType !== "LEFT" &&
-            isSelectiveOuter(logical.right, physical.kind === "hash_join" ? physical.right : physical)))
+        isSelectiveOuter(physical.left) ||
+        (physical.joinType === "INNER" && isSelectiveOuter(physical.right))
       );
-    case "aggregate":
+    case "nested_loop_join":
+    case "hash_agg":
     case "window":
     case "compound":
       return false;
@@ -152,7 +199,7 @@ function attachPhysicalSubqueries(expr: BoundExpr, opts: OptimizeOptions): Bound
   });
 }
 
-function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan {
+function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = false): PhysicalPlan {
   const disable = Boolean(opts.disableOptimizations);
   const physExpr = (e: BoundExpr) => attachPhysicalSubqueries(e, opts);
 
@@ -197,7 +244,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
     }
 
     case "filter": {
-      const input = lowerToPhysical(plan.input, opts);
+      const input = lowerToPhysical(plan.input, opts, underLimit);
       const pred = physExpr(plan.predicate);
       if (
         !disable &&
@@ -221,7 +268,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
     }
 
     case "project": {
-      const input = lowerToPhysical(plan.input, opts);
+      const input = lowerToPhysical(plan.input, opts, underLimit);
       const exprs = plan.exprs.map(physExpr);
       if (
         !disable &&
@@ -247,8 +294,8 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
     }
 
     case "join": {
-      const left = lowerToPhysical(plan.left, opts);
-      const right = lowerToPhysical(plan.right, opts);
+      const left = lowerToPhysical(plan.left, opts, false);
+      const right = lowerToPhysical(plan.right, opts, false);
       const cond = plan.condition ? physExpr(plan.condition) : undefined;
 
       if (!disable && cond && (plan.joinType === "INNER" || plan.joinType === "LEFT")) {
@@ -290,32 +337,96 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
         }
 
         if (leftKeys.length > 0) {
-          // 右側が通常ベース表スキャンで左が選択的かつ右側 PK/公開非部分索引の先頭を安全に引けるなら、
-          // 右表全件のハッシュ構築を避けて IndexLookupJoin を選ぶ (DINF-R1)。
-          if (
-            plan.right.kind === "scan" &&
-            !isFtsLogicalScan(plan.right) &&
-            right.kind !== "empty" &&
-            isSelectiveOuter(plan.left, left)
-          ) {
+          const tryLookupRight = (): PhysicalPlan | null => {
+            if (plan.right.kind !== "scan" || isFtsLogicalScan(plan.right) || right.kind === "empty") return null;
             const target = selectLookupAccessForJoin(plan.right, rightKeys, keyCollations, keyAffinities);
-            if (target) {
-              const rightRes = combineConjuncts(plan.right.predicates);
-              return {
-                kind: "index_lookup_join",
-                joinType: plan.joinType,
-                left,
-                target,
-                rightResidualFilter: rightRes ? physExpr(rightRes) : undefined,
-                rightFallback: right,
-                leftKeys,
-                rightKeys,
-                keyCollations,
-                keyAffinities,
-                residualCondition: combineConjuncts(residuals),
-                schema: plan.schema,
-              };
+            if (!target) return null;
+            const rightRes = combineConjuncts(plan.right.predicates);
+            return {
+              kind: "index_lookup_join",
+              joinType: plan.joinType as "INNER" | "LEFT",
+              left,
+              target,
+              rightResidualFilter: rightRes ? physExpr(rightRes) : undefined,
+              rightFallback: right,
+              leftKeys,
+              rightKeys,
+              keyCollations,
+              keyAffinities,
+              residualCondition: combineConjuncts(residuals),
+              schema: plan.schema,
+            };
+          };
+          const tryLookupLeftSwapped = (): PhysicalPlan | null => {
+            if (
+              plan.joinType !== "INNER" ||
+              plan.left.kind !== "scan" ||
+              isFtsLogicalScan(plan.left) ||
+              left.kind === "empty"
+            ) {
+              return null;
             }
+            const swappedAffinities = keyAffinities.map((a) => ({ left: a.right, right: a.left }));
+            const target = selectLookupAccessForJoin(plan.left, leftKeys, keyCollations, swappedAffinities);
+            if (!target) return null;
+            const rightWidth = right.schema.length;
+            const leftRes = combineConjuncts(plan.left.predicates);
+            const swappedResiduals = residuals.map((r) =>
+              remapExprCols(r, (i) => (i < leftWidth ? i + rightWidth : i - leftWidth)),
+            );
+            const lookupJoin: PhysicalPlan = {
+              kind: "index_lookup_join",
+              joinType: "INNER",
+              left: right,
+              target,
+              rightResidualFilter: leftRes ? physExpr(leftRes) : undefined,
+              rightFallback: left,
+              leftKeys: rightKeys,
+              rightKeys: leftKeys,
+              keyCollations,
+              keyAffinities: swappedAffinities,
+              residualCondition: combineConjuncts(swappedResiduals),
+              schema: [...right.schema, ...left.schema],
+            };
+            // 元の列順 `[leftCols, rightCols]` を射影で復元する。
+            const restoreExprs: BoundExpr[] = [
+              ...left.schema.map(
+                (col, i): BoundExpr => ({
+                  kind: "col",
+                  index: rightWidth + i,
+                  affinity: col.affinity,
+                  collation: col.collation,
+                  name: col.name,
+                }),
+              ),
+              ...right.schema.map(
+                (col, i): BoundExpr => ({
+                  kind: "col",
+                  index: i,
+                  affinity: col.affinity,
+                  collation: col.collation,
+                  name: col.name,
+                }),
+              ),
+            ];
+            return { kind: "project", input: lookupJoin, exprs: restoreExprs, schema: plan.schema };
+          };
+
+          const leftSelective = isSelectiveOuter(left);
+          const rightSelective = isSelectiveOuter(right);
+          // 1) 真に選択的な側を優先して外側にする (上位 LIMIT がある場合も非選択左より選択右を優先)。
+          if (leftSelective) {
+            const p = tryLookupRight();
+            if (p) return p;
+          }
+          if (rightSelective) {
+            const p = tryLookupLeftSwapped();
+            if (p) return p;
+          }
+          // 2) どちらも非選択でも上位に有界 LIMIT があれば早期終了のため IndexLookupJoin を試す。
+          if (underLimit) {
+            const p = tryLookupRight() ?? tryLookupLeftSwapped();
+            if (p) return p;
           }
           return {
             kind: "hash_join",
@@ -479,6 +590,27 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
           };
         }
 
+        const primary = orderBy[0];
+        if (primary && primary.expr.kind === "col" && (primary.expr.outerDepth ?? 0) === 0) {
+          const ftsPushed = tryPushFtsScoreOrder(sortChild, primary.expr.index, {
+            dir: primary.dir,
+            collation: primary.collation,
+            nulls: primary.nulls,
+            topKHint: limitNum + offsetNum,
+          });
+          if (ftsPushed) {
+            return {
+              kind: "top_n",
+              input: ftsPushed,
+              orderBy,
+              limit: limitNum,
+              offset: offsetNum,
+              primaryKeyPresorted: true,
+              schema: plan.schema,
+            };
+          }
+        }
+
         return {
           kind: "top_n",
           input: sortChild,
@@ -489,7 +621,13 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
         };
       }
 
-      const input = lowerToPhysical(plan.input, opts);
+      const hasBoundedLimit =
+        limitExpr.kind === "literal" &&
+        limitExpr.value !== null &&
+        limitExpr.value.tag === "int" &&
+        limitExpr.value.value >= 0n &&
+        limitExpr.value.value <= 1_000_000n;
+      const input = lowerToPhysical(plan.input, opts, hasBoundedLimit);
       // 単純定数 LIMIT (+ OFFSET) は各 Region Coprocessor にも上限を押し下げ、余分な走査を省く。
       if (
         !disable &&
@@ -556,7 +694,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions): PhysicalPlan
       };
 
     case "subquery_scan":
-      return lowerToPhysical(plan.input, opts);
+      return lowerToPhysical(plan.input, opts, underLimit);
 
     case "semi_join":
       return {

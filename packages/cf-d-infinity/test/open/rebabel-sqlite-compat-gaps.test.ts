@@ -1,98 +1,17 @@
 // 未修正の SQLite 互換ギャップの再現 (SQLite の振る舞いを表明する)。持ち主の判断待ち。
 //
-// [DINF-R4] 不変条件 I6 (SQLite 互換・アクセスパス選択・`OMITTED_DINF_CONSTRAINTS` 群)。
-// 持ち主: `Binder` (`src/sql/binder-*.ts`) + `Expr` (`src/sql/functions.ts`) +
-// `Optimizer` (`src/sql/optimizer-spans.ts`)。
+// [DINF-R4] 不変条件 I6 (SQLite 互換・`OMITTED_DINF_CONSTRAINTS` 群)。
+// 持ち主: `Binder` (`src/sql/binder-*.ts`) + `Expr` (`src/sql/functions.ts`)。
 //
-// `remake-rebabel` の移植 (`sqlite-*.ts` 約 1.2 万行) でアプリ側の手動 64 件分割・重複非部分索引 29 本・
-// JS 側 JSON/日時加工・制約削除 (`OMITTED_DINF_CONSTRAINTS`) で回避していた項目を固定する。
+// `remake-rebabel` の移植 (`sqlite-*.ts` 約 1.2 万行) でアプリ側の JS 側 JSON/日時加工・
+// 制約削除 (`OMITTED_DINF_CONSTRAINTS`) 等で回避していた未実装項目を追跡する
+// (`IN > 64` と部分索引 `SELECT` 選択は `test/in-list-and-partial-index-select.test.ts` へ昇格済み)。
 // 既存の `test/open/returning-table-alias.test.ts` と併せて追跡する。
 
 import { describe, expect, it } from "vitest";
-import { decodeDataKeyHeader, encodeDataTableSpan, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../../src/codec/key";
-import { runV2Coprocessor } from "../../src/exec/coprocessor";
-import { SqlEngine } from "../../src/exec/engine";
-import type { V2CoprocessorPlan } from "../../src/sql/plan";
-import { sqlText } from "../../src/value";
-import { spansFromCuts } from "../sim/region-cuts";
-import { SimCluster } from "../sim/sim-cluster";
-import { StorageProbe } from "../sim/storage-probe";
 import { onAll } from "./helpers";
 
-describe("[DINF-R4] Rebabel 移植で回避した SQLite 互換・最適化ギャップ", () => {
-  it("IN (...) が 65 件以上でも全表走査に落ちず索引/点参照スパンを使う", async () => {
-    const probe = new StorageProbe();
-    const c = new SimCluster<V2CoprocessorPlan>({
-      seed: 1,
-      regions: 1,
-      regionSpans: spansFromCuts([Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX), Uint8Array.of(KEY_PREFIX_UNIQUE_INDEX)]),
-      coprocessorRunner: runV2Coprocessor,
-      storageProbe: probe,
-    });
-    try {
-      const e = new SqlEngine(c.client);
-      await e.run("CREATE TABLE items (id TEXT NOT NULL PRIMARY KEY, k TEXT NOT NULL, v INTEGER)");
-      await e.run("CREATE INDEX items_k_idx ON items (k)");
-      await e.begin();
-      for (let i = 0; i < 1000; i++) {
-        await e.run("INSERT INTO items VALUES (?, ?, ?)", [
-          sqlText(`id_${i}`),
-          sqlText(`k_${i}`),
-          { tag: "int", value: BigInt(i) },
-        ]);
-      }
-      await e.commit();
-      const ids = Array.from({ length: 80 }, (_, i) => `'k_${i}'`).join(",");
-      const sql = `SELECT id FROM items WHERE k IN (${ids})`;
-      probe.reset();
-      const res = await e.run(sql);
-      expect(res.rows.length).toBe(80);
-      const tid = c.meta.getCatalog().tablesByFoldedName.get("items")!.tableId;
-      const rowsRead = probe
-        .touching(encodeDataTableSpan(tid))
-        .reduce((n, a) => n + a.rows.filter((k) => decodeDataKeyHeader(k)?.tableId === tid).length, 0);
-      // 1,000 行全件ではなく 80 件のヒット行だけを読むべき (現行 `optimizer-spans.ts:356,512,586` は 64 件超で全表走査)。
-      expect(rowsRead).toBeLessThanOrEqual(100);
-    } finally {
-      c.close();
-    }
-  });
-
-  it("SELECT の WHERE が部分索引述語を含意するとき部分索引を選択する", async () => {
-    const probe = new StorageProbe();
-    const c = new SimCluster<V2CoprocessorPlan>({
-      seed: 1,
-      regions: 1,
-      regionSpans: spansFromCuts([Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX), Uint8Array.of(KEY_PREFIX_UNIQUE_INDEX)]),
-      coprocessorRunner: runV2Coprocessor,
-      storageProbe: probe,
-    });
-    try {
-      const e = new SqlEngine(c.client);
-      await e.run("CREATE TABLE jobs (id INTEGER PRIMARY KEY, status TEXT NOT NULL, payload TEXT)");
-      await e.run("CREATE INDEX jobs_failed_idx ON jobs (id) WHERE status = 'failed'");
-      await e.begin();
-      for (let i = 0; i < 500; i++) {
-        await e.run("INSERT INTO jobs VALUES (?, ?, 'x')", [
-          { tag: "int", value: BigInt(i) },
-          sqlText(i < 5 ? "failed" : "completed"),
-        ]);
-      }
-      await e.commit();
-      probe.reset();
-      const res = await e.run("SELECT id FROM jobs WHERE status = 'failed'");
-      expect(res.rows.length).toBe(5);
-      const tid = c.meta.getCatalog().tablesByFoldedName.get("jobs")!.tableId;
-      const rowsRead = probe
-        .touching(encodeDataTableSpan(tid))
-        .reduce((n, a) => n + a.rows.filter((k) => decodeDataKeyHeader(k)?.tableId === tid).length, 0);
-      // 現行 `optimizer-spans.ts:565` は `whereExpr !== undefined` を無条件に無視し全表走査する。
-      expect(rowsRead).toBeLessThanOrEqual(10);
-    } finally {
-      c.close();
-    }
-  });
-
+describe("[DINF-R4] Rebabel 移植で回避した SQLite 互換ギャップ (未実装)", () => {
   it("CHECK 制約を強制する", async () => {
     const r = await onAll(
       ["CREATE TABLE t (id INTEGER PRIMARY KEY, status TEXT CHECK (status IN ('a', 'b')))"],

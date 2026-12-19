@@ -79,6 +79,7 @@ import { castToRealValue } from "../sql/functions";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
 import { dedupeSortedKeys, normalizeSpans } from "../sql/optimizer-spans";
 import type { JoinLookupTarget, LogicalPlan, OrderByItem, PhysicalPlan, V2CoprocessorPlan } from "../sql/plan";
+import { drainPool, MAX_REGION_CONCURRENCY } from "../txn/fan-out";
 import {
   DEFAULT_MAX_OPERATOR_BYTES,
   SyncHashAggState,
@@ -250,16 +251,24 @@ class ValuesOperator implements BatchOperator {
   close(): void {}
 }
 
+interface OrderedFtsDoc {
+  readonly rowid: bigint;
+  readonly dl: number;
+  readonly scoreVal: SqlValue;
+}
+
 class FtsScanOperator implements BatchOperator {
   private readonly ctx: EvalContext;
   private initialized = false;
   private iter: AsyncIterator<import("../contracts/phase1").KvEntry> | null = null;
   private matchedDocs: readonly bigint[] = [];
+  private orderedDocs: readonly OrderedFtsDoc[] = [];
   private matchedPhrases: ReadonlyMap<bigint, readonly Parameters<typeof computeBm25Score>[4][number][]> = new Map();
   private totalDocs = 0;
   private avgdl = 0;
   private scoreWeights: readonly (readonly number[] | null)[] = [];
   private cursor = 0;
+  private nextChunkSize = 16;
   private readonly hasScore: boolean;
   private readonly needDataRow: boolean;
   private readonly physicalSlotIndices: number[] = [];
@@ -290,11 +299,13 @@ class FtsScanOperator implements BatchOperator {
     this.initialized = false;
     this.iter = null;
     this.matchedDocs = [];
+    this.orderedDocs = [];
     this.matchedPhrases = new Map();
     this.totalDocs = 0;
     this.avgdl = 0;
     this.scoreWeights = [];
     this.cursor = 0;
+    this.nextChunkSize = 16;
   }
 
   private async evalResidual(row: SqlValue[]): Promise<boolean> {
@@ -306,7 +317,7 @@ class FtsScanOperator implements BatchOperator {
   }
 
   private async initMatches(): Promise<void> {
-    const { table, matches, columns } = this.plan;
+    const { table, matches, columns, scoreOrder } = this.plan;
     const roots = matches.map((m) => {
       const qv = evalExprSync(m.query, [], this.ctx);
       if (qv === null) throw new SqlError('fts5: syntax error near ""');
@@ -318,7 +329,8 @@ class FtsScanOperator implements BatchOperator {
     const cache: FtsPostingCache = new Map();
     let approxBytes = 0;
 
-    for (const spec of scanSpecs) {
+    // 複数語の posting 走査を MAX_REGION_CONCURRENCY 並列で進める (Q10-OPT)。
+    await drainPool([...scanSpecs], MAX_REGION_CONCURRENCY, async (spec) => {
       const byDoc = new Map<bigint, Map<number, number[]>>();
       const span = encodeFtsPostingScanSpan(table.tableId, spec.termUtf8, spec.prefix);
       for await (const entry of this.rt.txn.scanKv(span)) {
@@ -353,22 +365,13 @@ class FtsScanOperator implements BatchOperator {
         }
       }
       cache.set(spec.scanKey, byDoc);
-    }
+    });
 
     const evaluated = evaluateFtsQueries(roots, cache, this.hasScore);
     this.matchedDocs = evaluated.matchedDocs;
     this.matchedPhrases = evaluated.matchedPhrasesByDoc;
 
     if (this.hasScore && this.matchedDocs.length > 0) {
-      let docs = 0n;
-      let toks = 0n;
-      for await (const entry of this.rt.txn.scanKv(encodeFtsStatsSpan(table.tableId))) {
-        const st = decodeFtsStatsValue(entry.value);
-        docs += st.docCount;
-        toks += st.totalTokens;
-      }
-      this.totalDocs = Number(docs);
-      this.avgdl = this.totalDocs > 0 ? Number(toks) / this.totalDocs : 0;
       this.scoreWeights = columns.map((c) => {
         if (!c.ftsScore || c.ftsScore.isRank || c.ftsScore.weights.length === 0) return null;
         return c.ftsScore.weights.map((we) => {
@@ -376,11 +379,71 @@ class FtsScanOperator implements BatchOperator {
           return wv === null ? 0.0 : castToRealValue(wv);
         });
       });
+
+      const loadStats = async (): Promise<void> => {
+        let docs = 0n;
+        let toks = 0n;
+        for await (const entry of this.rt.txn.scanKv(encodeFtsStatsSpan(table.tableId))) {
+          const st = decodeFtsStatsValue(entry.value);
+          docs += st.docCount;
+          toks += st.totalTokens;
+        }
+        this.totalDocs = Number(docs);
+        this.avgdl = this.totalDocs > 0 ? Number(toks) / this.totalDocs : 0;
+      };
+
+      if (scoreOrder) {
+        approxBytes += this.matchedDocs.length * 48;
+        if (approxBytes > maxBytes) {
+          throw new ResourceLimitError(
+            `FTS5 score sort exceeded memory limit (${approxBytes} > ${maxBytes} bytes)`,
+          );
+        }
+        // 軽量な stats と doclen だけを並列一括取得し、重い d/ を読む前にスコア順へ整列する。
+        const loadAllDoclens = async (): Promise<number[]> => {
+          const DOCLEN_CHUNK = 4096;
+          const all = new Array<number>(this.matchedDocs.length);
+          for (let offset = 0; offset < this.matchedDocs.length; offset += DOCLEN_CHUNK) {
+            const slice = this.matchedDocs.slice(offset, offset + DOCLEN_CHUNK);
+            const raws = await this.rt.txn.batchGet(slice.map((id) => encodeFtsDoclenKey(table.tableId, id)));
+            for (let i = 0; i < slice.length; i++) {
+              const raw = raws[i];
+              all[offset + i] = raw ? decodeFtsDoclenValue(raw) : 0;
+            }
+          }
+          return all;
+        };
+        const [, allDoclens] = await Promise.all([loadStats(), loadAllDoclens()]);
+        const sortWeights = this.scoreWeights[scoreOrder.scoreColIdx] ?? [];
+        const ordered: OrderedFtsDoc[] = new Array(this.matchedDocs.length);
+        for (let i = 0; i < this.matchedDocs.length; i++) {
+          const rowid = this.matchedDocs[i]!;
+          const dl = allDoclens[i]!;
+          const phrases = this.matchedPhrases.get(rowid) ?? [];
+          const score = computeBm25Score(rowid, dl, this.totalDocs, this.avgdl, phrases, sortWeights);
+          ordered[i] = { rowid, dl, scoreVal: sqlReal(score) };
+        }
+        const orderItem: OrderByItem = {
+          expr: { kind: "literal", value: null },
+          dir: scoreOrder.dir,
+          collation: scoreOrder.collation,
+          ...(scoreOrder.nulls !== undefined ? { nulls: scoreOrder.nulls } : {}),
+        };
+        ordered.sort((a, b) => {
+          const cmp = compareOrderByKeys([a.scoreVal], [b.scoreVal], [orderItem]);
+          if (cmp !== 0) return cmp;
+          return a.rowid < b.rowid ? -1 : a.rowid > b.rowid ? 1 : 0;
+        });
+        this.orderedDocs = ordered;
+        this.nextChunkSize = Math.max(8, Math.min(32, Math.max(1, scoreOrder.topKHint) * 3));
+      } else {
+        await loadStats();
+      }
     }
   }
 
   async next(): Promise<Batch | null> {
-    const { table, columns, matches } = this.plan;
+    const { table, columns, matches, scoreOrder } = this.plan;
     if (matches.length === 0) {
       // MATCH なし走査: bm25() は -0.0、rank は NULL (SQLite 3.51.3 実測準拠)。
       if (!this.initialized) {
@@ -424,6 +487,56 @@ class FtsScanOperator implements BatchOperator {
       const count = Math.min(DEFAULT_BATCH_SIZE, this.matchedDocs.length - this.cursor);
       this.cursor += count;
       return { rowCount: count, columns: [] };
+    }
+
+    // スコア順押し下げ時: 上位小チャンクごとに d/ を遅延取得し、1 チャンク通過したら即 yield して TopN 早期打切りを効かせる。
+    if (scoreOrder) {
+      const rows: SqlValue[][] = [];
+      while (rows.length === 0 && this.cursor < this.orderedDocs.length) {
+        const chunkLen = this.nextChunkSize;
+        const slice = this.orderedDocs.slice(this.cursor, this.cursor + chunkLen);
+        this.cursor += slice.length;
+        this.nextChunkSize = Math.min(256, chunkLen * 2);
+
+        const dataRaws = this.needDataRow
+          ? await this.rt.txn.batchGet(
+              slice.map((d) => encodeDataRowKey(table.tableId, slot16Of(sqlInt(d.rowid), "BINARY"), [sqlInt(d.rowid)])),
+            )
+          : null;
+
+        for (let k = 0; k < slice.length; k++) {
+          const item = slice[k]!;
+          let decoded: SqlValue[] | null = null;
+          if (this.needDataRow) {
+            const raw = dataRaws![k];
+            if (raw === null || raw === undefined) {
+              throw new Error(`FTS5 index/data mismatch: missing rowid ${item.rowid} on table ${table.name}`);
+            }
+            decoded = decodeTableRowSlots(raw, table, this.physicalSlotIndices);
+          }
+          const outRow: SqlValue[] = new Array(columns.length);
+          for (let i = 0; i < this.physicalOutputPos.length; i++) {
+            const outIdx = this.physicalOutputPos[i]!;
+            const slot = this.physicalSlotIndices[i]!;
+            outRow[outIdx] = decoded ? decoded[i]! : slot === 0 ? sqlInt(item.rowid) : sqlNull();
+          }
+          const phrases = this.matchedPhrases.get(item.rowid) ?? [];
+          for (let i = 0; i < columns.length; i++) {
+            if (!columns[i]!.ftsScore) continue;
+            if (i === scoreOrder.scoreColIdx) {
+              outRow[i] = item.scoreVal;
+            } else {
+              const weights = this.scoreWeights[i] ?? [];
+              outRow[i] = sqlReal(
+                computeBm25Score(item.rowid, item.dl, this.totalDocs, this.avgdl, phrases, weights),
+              );
+            }
+          }
+          if (await this.evalResidual(outRow)) rows.push(outRow);
+        }
+      }
+      if (rows.length === 0) return null;
+      return fromRows(rows);
     }
 
     const CHUNK = 256;
@@ -480,6 +593,7 @@ class FtsScanOperator implements BatchOperator {
     if (this.iter?.return) await this.iter.return();
     this.iter = null;
     this.matchedDocs = [];
+    this.orderedDocs = [];
     this.matchedPhrases = new Map();
   }
 }
@@ -1052,6 +1166,7 @@ class IndexLookupJoinOperator implements BatchOperator {
 
   private async *run(): AsyncGenerator<Batch> {
     const { leftKeys, rightKeys, keyCollations, keyAffinities, joinType, target, residualCondition } = this.plan;
+    const preserveOuterOrder = this.plan.preserveOuterOrder === true;
     const kLen = leftKeys.length;
     const rightWidth = target.schema.length;
     const nullRight: SqlValue[] = Array.from({ length: rightWidth }, () => null);
@@ -1071,7 +1186,8 @@ class IndexLookupJoinOperator implements BatchOperator {
       let bytes = 0;
       while (batch.length < targetOuterRows) {
         while (leftPos >= leftBuf.length) {
-          if (leftDone) return batch;
+          // 外側順保持モード (presorted TopN 配下) では下流の小チャンク以上を先読みしない。
+          if (leftDone || (preserveOuterOrder && batch.length > 0)) return batch;
           const next = await this.leftOp.next();
           if (!next) {
             leftDone = true;
@@ -1170,6 +1286,10 @@ class IndexLookupJoinOperator implements BatchOperator {
         }
       }
 
+      const orderedOut: (SqlValue[][] | null)[] | null = preserveOuterOrder
+        ? new Array<SqlValue[][] | null>(outerRows.length).fill(null)
+        : null;
+
       if (outerBuckets.size > 0) {
         for await (const rRow of this.streamRightRows(pointKeys, spans)) {
           const rawRKeys: SqlValue[] = new Array(kLen);
@@ -1196,16 +1316,39 @@ class IndexLookupJoinOperator implements BatchOperator {
               if (ok !== true) continue;
             }
             if (matched) matched[outer.idx] = 1;
-            emit(combined);
-            if (outBuf.length >= DEFAULT_BATCH_SIZE || outBytes >= flushBytes) {
-              yield fromRows(outBuf.splice(0, outBuf.length));
-              outBytes = 0;
+            if (orderedOut) {
+              let slot = orderedOut[outer.idx];
+              if (!slot) {
+                slot = [];
+                orderedOut[outer.idx] = slot;
+              }
+              slot.push(combined);
+            } else {
+              emit(combined);
+              if (outBuf.length >= DEFAULT_BATCH_SIZE || outBytes >= flushBytes) {
+                yield fromRows(outBuf.splice(0, outBuf.length));
+                outBytes = 0;
+              }
             }
           }
         }
       }
 
-      if (matched) {
+      if (orderedOut) {
+        for (let i = 0; i < outerRows.length; i++) {
+          const hits = orderedOut[i];
+          if (hits && hits.length > 0) {
+            for (const row of hits) emit(row);
+          } else if (joinType === "LEFT") {
+            emit([...outerRows[i]!, ...nullRight]);
+          }
+        }
+        // 外側順保持時は小バッチ単位で即 yield し、上位 TopN が次チャンクを引く前に打ち切れるようにする。
+        if (outBuf.length > 0) {
+          yield fromRows(outBuf.splice(0, outBuf.length));
+          outBytes = 0;
+        }
+      } else if (matched) {
         for (let i = 0; i < outerRows.length; i++) {
           if (matched[i] === 0) {
             emit([...outerRows[i]!, ...nullRight]);
@@ -1837,6 +1980,8 @@ class TopNOperator implements BatchOperator {
   }
 
   private async drainInto(state: SyncTopNState, allowFallback: boolean): Promise<boolean> {
+    const primaryOnly =
+      this.plan.primaryKeyPresorted === true && this.plan.orderBy.length > 0 ? [this.plan.orderBy[0]!] : null;
     for (;;) {
       let batch: Batch | null;
       try {
@@ -1847,13 +1992,26 @@ class TopNOperator implements BatchOperator {
       }
       if (!batch) return true;
       if (batch.rowCount === 0) continue;
-      if (!this.hasSub) {
+      if (!this.hasSub && !primaryOnly) {
         state.feedBatch(batch, this.ctx);
       } else {
-        for (const row of toRows(batch)) {
+        const cols = batch.columns.length;
+        for (let r = 0; r < batch.rowCount; r++) {
+          const row: SqlValue[] = new Array(cols);
+          readRowInto(batch, r, row);
           const keys: SqlValue[] = new Array(this.plan.orderBy.length);
           for (let k = 0; k < this.plan.orderBy.length; k++) {
-            keys[k] = await evalExprAsync(this.plan.orderBy[k]!.expr, row, this.ctx);
+            keys[k] = this.hasSub
+              ? await evalExprAsync(this.plan.orderBy[k]!.expr, row, this.ctx)
+              : evalExprSync(this.plan.orderBy[k]!.expr, row, this.ctx);
+          }
+          if (primaryOnly && state.isFull()) {
+            const worstPrimary = state.worstPrimaryKey()!;
+            if (compareOrderByKeys([keys[0]!], [worstPrimary], primaryOnly) > 0) {
+              // 入力は第 1 キー単調非減少のため、以後の行はすべて現在の最悪エントリより悪い。
+              await this.childOp.close();
+              return true;
+            }
           }
           state.feedRow(row, keys);
         }

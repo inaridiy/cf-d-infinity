@@ -17,7 +17,7 @@ import {
   prefixEnd,
   slot16Of,
 } from "../codec/key";
-import type { IndexColumnSpec, IndexSchema, KeySpan } from "../contracts/phase1";
+import type { IndexColumnSpec, IndexSchema, KeySpan, TableSchema } from "../contracts/phase1";
 import {
   applyAffinity,
   compareValues,
@@ -26,9 +26,17 @@ import {
   type SqlValue,
 } from "../value";
 import {
+  EMPTY_EVAL_CTX,
   comparisonAffinity,
+  evalExprSync,
   exprCollation,
+  exprEquals,
+  mapChildExprs,
+  remapExprCols,
   resolveComparisonCollation,
+  someExpr,
+  tupleHashKey,
+  type BinaryOp,
   type BoundExpr,
 } from "./expr";
 import { indexVisibleToQueries } from "./index-states";
@@ -40,9 +48,12 @@ import type {
   PhysicalPlan,
   ScanColumnSpec,
 } from "./plan";
-import { combineConjuncts } from "./optimizer-logical";
+import { combineConjuncts, splitConjuncts } from "./optimizer-logical";
 
 // ---- Pass 4: Memcomparable 索引選択 & KeySpan 範囲抽出 ----
+
+/** `IN (...)` リストから展開する区間/点キーの上限 (単一 RPC サイズと複数列直積を安全に抑える)。 */
+const MAX_IN_SPAN_EXPANSION = 2_048;
 
 interface ColConstraint {
   eq?: SqlValue;
@@ -89,16 +100,8 @@ function extractColumnConstraints(
     return c;
   };
 
-  const coerceLiteralForCol = (col: ScanColumnSpec, val: SqlValue): SqlValue => {
-    if (val === null) return null;
-    if (col.affinity === "INTEGER" || col.affinity === "REAL" || col.affinity === "NUMERIC") {
-      return applyAffinity(val, "NUMERIC");
-    }
-    if (col.affinity === "TEXT") {
-      return applyAffinity(val, "TEXT");
-    }
-    return val;
-  };
+  const coerceLiteralForCol = (col: ScanColumnSpec, val: SqlValue): SqlValue =>
+    coerceLiteralForAffinity(col.affinity, val);
 
   const flipOp = (op: string): string => {
     switch (op) {
@@ -209,12 +212,28 @@ function extractColumnConstraints(
         const col = scanCols[colIdx]!;
         if (pred.list.every((it) => it.kind === "literal")) {
           const vals: SqlValue[] = [];
+          const seen = new Set<string>();
           for (const it of pred.list) {
             const v = (it as Extract<BoundExpr, { kind: "literal" }>).value;
-            if (v !== null) vals.push(coerceLiteralForCol(col, v));
+            if (v !== null) {
+              const coerced = coerceLiteralForCol(col, v);
+              const hk = tupleHashKey([coerced], [cmpColl]);
+              if (!seen.has(hk)) {
+                seen.add(hk);
+                vals.push(coerced);
+              }
+            }
           }
-          if (vals.length === 0) get(colIdx, cmpColl).impossible = true;
-          else get(colIdx, cmpColl).inValues = vals;
+          const c = get(colIdx, cmpColl);
+          if (vals.length === 0) {
+            c.impossible = true;
+          } else if (c.inValues) {
+            const intersected = c.inValues.filter((v) => seen.has(tupleHashKey([v], [cmpColl])));
+            if (intersected.length === 0) c.impossible = true;
+            else c.inValues = intersected;
+          } else {
+            c.inValues = vals;
+          }
         }
       }
       continue;
@@ -329,8 +348,371 @@ function buildSingleColSpan(
   return compareBytes(lo, hi) < 0 ? { startKey: lo, endKey: hi } : null;
 }
 
+function coerceLiteralForAffinity(affinity: Affinity, val: SqlValue): SqlValue {
+  if (val === null) return null;
+  if (affinity === "INTEGER" || affinity === "REAL" || affinity === "NUMERIC") {
+    return applyAffinity(val, "NUMERIC");
+  }
+  if (affinity === "TEXT") {
+    return applyAffinity(val, "TEXT");
+  }
+  return val;
+}
+
 function isNullOrNaN(v: SqlValue): boolean {
   return v === null || (v.tag === "real" && Number.isNaN(v.value));
+}
+
+// ---- 部分索引 WHERE 述語の健全な含意判定 ----
+
+function flipComparisonOp(op: BinaryOp): BinaryOp | null {
+  switch (op) {
+    case "=":
+    case "!=":
+    case "IS":
+    case "IS NOT":
+      return op;
+    case "<":
+      return ">";
+    case "<=":
+      return ">=";
+    case ">":
+      return "<";
+    case ">=":
+      return "<=";
+    default:
+      return null;
+  }
+}
+
+/** 部分索引 `whereExpr` 側の純定数部分式 (`-5` 等) を `COLLATE` を保ちつつ畳み込む。 */
+function foldPartialWhereConsts(expr: BoundExpr): BoundExpr {
+  if (expr.kind === "literal" || expr.kind === "col") return expr;
+  const cur = mapChildExprs(expr, foldPartialWhereConsts);
+  if (cur.kind === "collate") return cur;
+  if (!someExpr(cur, (e) => e.kind === "col" || e.kind === "collate")) {
+    try {
+      return { kind: "literal", value: evalExprSync(cur, [], EMPTY_EVAL_CTX) };
+    } catch {
+      return cur;
+    }
+  }
+  return cur;
+}
+
+function unwrapColSlot(expr: BoundExpr): number | null {
+  let cur = expr;
+  while (cur.kind === "collate") cur = cur.expr;
+  return cur.kind === "col" && (cur.outerDepth ?? 0) === 0 ? cur.index : null;
+}
+
+function extractIsNullSlot(expr: BoundExpr): { readonly slot: number; readonly negated: boolean } | null {
+  if (expr.kind === "is_null") {
+    const slot = unwrapColSlot(expr.expr);
+    return slot !== null ? { slot, negated: expr.negated } : null;
+  }
+  if (expr.kind === "binary" && (expr.op === "IS" || expr.op === "IS NOT")) {
+    const negated = expr.op === "IS NOT";
+    if (expr.right.kind === "literal" && expr.right.value === null) {
+      const slot = unwrapColSlot(expr.left);
+      return slot !== null ? { slot, negated } : null;
+    }
+    if (expr.left.kind === "literal" && expr.left.value === null) {
+      const slot = unwrapColSlot(expr.right);
+      return slot !== null ? { slot, negated } : null;
+    }
+  }
+  return null;
+}
+
+/** 照合順序の向き (SQLite 7.2) を保ったまま、左右反転比較を含む構造等価性を判定する。 */
+function exprEqualsNormalized(a: BoundExpr, b: BoundExpr): boolean {
+  if (exprEquals(a, b)) return true;
+  const na = extractIsNullSlot(a);
+  const nb = extractIsNullSlot(b);
+  if (na && nb && na.slot === nb.slot && na.negated === nb.negated) return true;
+  if (a.kind === "binary" && b.kind === "binary") {
+    const flipped = flipComparisonOp(a.op);
+    if (
+      flipped !== null &&
+      flipped === b.op &&
+      resolveComparisonCollation(a.left, a.right) === resolveComparisonCollation(b.left, b.right) &&
+      exprEquals(a.left, b.right) &&
+      exprEquals(a.right, b.left)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+type SimpleColPred =
+  | {
+      readonly kind: "cmp";
+      readonly slot: number;
+      readonly op: "=" | "!=" | "<" | "<=" | ">" | ">=";
+      readonly value: SqlValue;
+      readonly collation: Collation;
+    }
+  | {
+      readonly kind: "in";
+      readonly slot: number;
+      readonly values: readonly SqlValue[];
+      readonly collation: Collation;
+    };
+
+function extractSimpleColPred(
+  expr: BoundExpr,
+  affinityBySlot: ReadonlyMap<number, Affinity>,
+): SimpleColPred | null {
+  if (expr.kind === "binary") {
+    const op = expr.op;
+    if (op === "=" || op === "!=" || op === "<" || op === "<=" || op === ">" || op === ">=") {
+      const coll = resolveComparisonCollation(expr.left, expr.right);
+      if (expr.left.kind === "col" && (expr.left.outerDepth ?? 0) === 0 && expr.right.kind === "literal") {
+        const aff = affinityBySlot.get(expr.left.index);
+        if (!aff || isNullOrNaN(expr.right.value)) return null;
+        return {
+          kind: "cmp",
+          slot: expr.left.index,
+          op,
+          value: coerceLiteralForAffinity(aff, expr.right.value),
+          collation: coll,
+        };
+      }
+      if (expr.right.kind === "col" && (expr.right.outerDepth ?? 0) === 0 && expr.left.kind === "literal") {
+        const aff = affinityBySlot.get(expr.right.index);
+        const flipped = flipComparisonOp(op) as "=" | "!=" | "<" | "<=" | ">" | ">=";
+        if (!aff || isNullOrNaN(expr.left.value)) return null;
+        return {
+          kind: "cmp",
+          slot: expr.right.index,
+          op: flipped,
+          value: coerceLiteralForAffinity(aff, expr.left.value),
+          collation: coll,
+        };
+      }
+    }
+    return null;
+  }
+  if (
+    expr.kind === "in_list" &&
+    !expr.negated &&
+    expr.expr.kind === "col" &&
+    (expr.expr.outerDepth ?? 0) === 0 &&
+    expr.list.every((it) => it.kind === "literal")
+  ) {
+    const aff = affinityBySlot.get(expr.expr.index);
+    if (!aff) return null;
+    const coll = exprCollation(expr.expr);
+    const values: SqlValue[] = [];
+    for (const it of expr.list) {
+      const v = (it as Extract<BoundExpr, { kind: "literal" }>).value;
+      if (!isNullOrNaN(v)) values.push(coerceLiteralForAffinity(aff, v));
+    }
+    return { kind: "in", slot: expr.expr.index, values, collation: coll };
+  }
+  return null;
+}
+
+/** 述語 `q` が真のとき列 `slot` が必ず非 NULL になるか判定する。 */
+function predGuaranteesNonNull(q: BoundExpr, slot: number): boolean {
+  const isN = extractIsNullSlot(q);
+  if (isN && isN.slot === slot && isN.negated) return true;
+  if (q.kind === "binary") {
+    const { op, left, right } = q;
+    if (op === "=" || op === "!=" || op === "<" || op === "<=" || op === ">" || op === ">=") {
+      return unwrapColSlot(left) === slot || unwrapColSlot(right) === slot;
+    }
+    if (op === "IS") {
+      if (unwrapColSlot(left) === slot && right.kind === "literal" && right.value !== null) return true;
+      if (unwrapColSlot(right) === slot && left.kind === "literal" && left.value !== null) return true;
+    }
+  }
+  if (q.kind === "between" && !q.negated && unwrapColSlot(q.expr) === slot) return true;
+  if (q.kind === "in_list" && !q.negated && unwrapColSlot(q.expr) === slot) return true;
+  return false;
+}
+
+/** `col = qVal` (照合 `qColl`) が単一列述語 `reqPred` を含意するか。 */
+function eqValueImpliesSimplePred(
+  slot: number,
+  qVal: SqlValue,
+  qColl: Collation,
+  reqPred: SimpleColPred,
+): boolean {
+  if (reqPred.slot !== slot || reqPred.collation !== qColl) return false;
+  if (reqPred.kind === "in") {
+    return reqPred.values.some((rv) => compareValues(qVal, rv, qColl) === 0);
+  }
+  const cmp = compareValues(qVal, reqPred.value, qColl);
+  switch (reqPred.op) {
+    case "=":
+      return cmp === 0;
+    case "!=":
+      return cmp !== 0;
+    case ">":
+      return cmp > 0;
+    case ">=":
+      return cmp >= 0;
+    case "<":
+      return cmp < 0;
+    case "<=":
+      return cmp <= 0;
+  }
+}
+
+/** 単一列述語 `qPred` が単一列述語 `reqPred` を含意するか。 */
+function simplePredImplies(qPred: SimpleColPred, reqPred: SimpleColPred): boolean {
+  if (qPred.slot !== reqPred.slot || qPred.collation !== reqPred.collation) return false;
+  if (qPred.kind === "in") {
+    return qPred.values.length > 0 && qPred.values.every((v) => eqValueImpliesSimplePred(qPred.slot, v, qPred.collation, reqPred));
+  }
+  if (qPred.op === "=") {
+    return eqValueImpliesSimplePred(qPred.slot, qPred.value, qPred.collation, reqPred);
+  }
+  if (reqPred.kind !== "cmp") return false;
+  const cmp = compareValues(qPred.value, reqPred.value, qPred.collation);
+  if (qPred.op === ">" || qPred.op === ">=") {
+    if (reqPred.op === ">") return cmp > 0 || (qPred.op === ">" && cmp === 0);
+    if (reqPred.op === ">=") return cmp >= 0;
+    if (reqPred.op === "!=") return cmp > 0 || (qPred.op === ">" && cmp === 0);
+  }
+  if (qPred.op === "<" || qPred.op === "<=") {
+    if (reqPred.op === "<") return cmp < 0 || (qPred.op === "<" && cmp === 0);
+    if (reqPred.op === "<=") return cmp <= 0;
+    if (reqPred.op === "!=") return cmp < 0 || (qPred.op === "<" && cmp === 0);
+  }
+  return false;
+}
+
+/** クエリ側の非否定 `BETWEEN` を `>=` / `<=` の連言へ展開し、比較含意に参加させる。 */
+function expandQueryConjuncts(preds: readonly BoundExpr[]): BoundExpr[] {
+  const out: BoundExpr[] = [];
+  for (const p of preds) {
+    for (const c of splitConjuncts(p)) {
+      out.push(c);
+      if (c.kind === "between" && !c.negated && c.expr.kind === "col" && (c.expr.outerDepth ?? 0) === 0) {
+        out.push({ kind: "binary", op: ">=", left: c.expr, right: c.low });
+        out.push({ kind: "binary", op: "<=", left: c.expr, right: c.high });
+      }
+    }
+  }
+  return out;
+}
+
+function impliesPartialExpr(
+  queryConjuncts: readonly BoundExpr[],
+  req: BoundExpr,
+  affinityBySlot: ReadonlyMap<number, Affinity>,
+  depth = 0,
+): boolean {
+  if (depth > 8) return false;
+  if (req.kind === "binary" && req.op === "AND") {
+    return (
+      impliesPartialExpr(queryConjuncts, req.left, affinityBySlot, depth + 1) &&
+      impliesPartialExpr(queryConjuncts, req.right, affinityBySlot, depth + 1)
+    );
+  }
+  if (req.kind === "binary" && req.op === "OR") {
+    if (
+      impliesPartialExpr(queryConjuncts, req.left, affinityBySlot, depth + 1) ||
+      impliesPartialExpr(queryConjuncts, req.right, affinityBySlot, depth + 1)
+    ) {
+      return true;
+    }
+  }
+  if (req.kind === "between" && !req.negated && req.expr.kind === "col" && (req.expr.outerDepth ?? 0) === 0) {
+    if (
+      impliesPartialExpr(queryConjuncts, { kind: "binary", op: ">=", left: req.expr, right: req.low }, affinityBySlot, depth + 1) &&
+      impliesPartialExpr(queryConjuncts, { kind: "binary", op: "<=", left: req.expr, right: req.high }, affinityBySlot, depth + 1)
+    ) {
+      return true;
+    }
+  }
+
+  // 1. 直接一致 (左右反転比較・IS NULL 形式差を含む)
+  if (queryConjuncts.some((q) => exprEqualsNormalized(q, req))) return true;
+
+  // 2. `col IS NOT NULL` 要求
+  const reqIsNull = extractIsNullSlot(req);
+  if (reqIsNull && reqIsNull.negated) {
+    if (queryConjuncts.some((q) => predGuaranteesNonNull(q, reqIsNull.slot))) return true;
+  }
+
+  // 3. 単一列リテラル比較・IN リストの含意
+  const reqSimple = extractSimpleColPred(req, affinityBySlot);
+  if (reqSimple) {
+    for (const q of queryConjuncts) {
+      const qSimple = extractSimpleColPred(q, affinityBySlot);
+      if (qSimple && simplePredImplies(qSimple, reqSimple)) return true;
+    }
+  }
+
+  // 4. クエリ側の選言 (`A OR B`) や `col IN (v1, ...)` が全枝で `req` を含意する場合
+  for (const q of queryConjuncts) {
+    if (q.kind === "binary" && q.op === "OR") {
+      if (
+        impliesPartialExpr(expandQueryConjuncts([q.left]), req, affinityBySlot, depth + 1) &&
+        impliesPartialExpr(expandQueryConjuncts([q.right]), req, affinityBySlot, depth + 1)
+      ) {
+        return true;
+      }
+    } else if (
+      q.kind === "in_list" &&
+      !q.negated &&
+      q.expr.kind === "col" &&
+      (q.expr.outerDepth ?? 0) === 0 &&
+      q.list.every((it) => it.kind === "literal")
+    ) {
+      const nonNull = q.list.filter((it) => !isNullOrNaN((it as Extract<BoundExpr, { kind: "literal" }>).value));
+      if (
+        nonNull.length > 0 &&
+        nonNull.every((lit) =>
+          impliesPartialExpr([{ kind: "binary", op: "=", left: q.expr, right: lit }], req, affinityBySlot, depth + 1),
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 走査 `scan` の述語群が、部分索引の `whereExpr` (物理 `slotIndex` 空間) を健全に含意するか判定する。
+ */
+function predicatesImplyPartialWhere(
+  scan: Extract<LogicalPlan, { kind: "scan" }>,
+  table: TableSchema,
+  whereExpr: BoundExpr,
+): boolean {
+  if (scan.predicates.length === 0) return false;
+  const slotPreds: BoundExpr[] = [];
+  for (const pred of scan.predicates) {
+    for (const c of splitConjuncts(pred)) {
+      const hasUnsupportedRef = someExpr(
+        c,
+        (e) =>
+          (e.kind === "col" &&
+            ((e.outerDepth ?? 0) !== 0 || (scan.columns[e.index]?.slotIndex ?? -1) < 0)) ||
+          e.kind === "scalar_subquery" ||
+          e.kind === "exists_subquery" ||
+          e.kind === "in_subquery",
+      );
+      if (hasUnsupportedRef) continue;
+      slotPreds.push(remapExprCols(c, (i) => scan.columns[i]!.slotIndex));
+    }
+  }
+  if (slotPreds.length === 0) return false;
+
+  const affinityBySlot = new Map<number, Affinity>();
+  if (table.rowidMode !== "without_rowid") affinityBySlot.set(0, "INTEGER");
+  for (const col of table.columns) affinityBySlot.set(col.slotIndex, col.affinity);
+
+  const queryConjuncts = expandQueryConjuncts(slotPreds);
+  const foldedWhere = foldPartialWhereConsts(whereExpr);
+  return impliesPartialExpr(queryConjuncts, foldedWhere, affinityBySlot);
 }
 
 /** 複数列キー仕様と制約マップから、ソート・重複排除済みの半開区間列 `KeySpan[]` を生成する。 */
@@ -339,6 +721,7 @@ function buildSpansForKeySpecs(
   keySpecs: readonly IndexColumnSpec[],
   slotToScanIdx: ReadonlyMap<number, number>,
   constraints: ReadonlyMap<string, ColConstraint>,
+  maxSpans: number = MAX_IN_SPAN_EXPANSION,
 ): {
   spans: KeySpan[];
   matchedCols: number;
@@ -378,7 +761,7 @@ function buildSpansForKeySpecs(
       matchedCols++;
       continue;
     }
-    if (c.inValues && c.inValues.length > 0 && prefixes.length * c.inValues.length <= 64) {
+    if (c.inValues && c.inValues.length > 0 && prefixes.length * c.inValues.length <= maxSpans) {
       const next: Uint8Array[] = [];
       const nextTuples: SqlValue[][] | null = tuples && !c.inValues.some(isNullOrNaN) ? [] : null;
       for (let pi = 0; pi < prefixes.length; pi++) {
@@ -540,7 +923,7 @@ export function selectAccessPathForScan(
         ? [pk0Con.eq]
         : pk0Con?.isNull
           ? [null]
-          : pk0Con?.inValues && pk0Con.inValues.length <= 64
+          : pk0Con?.inValues && pk0Con.inValues.length <= MAX_IN_SPAN_EXPANSION
             ? pk0Con.inValues
             : null;
 
@@ -548,6 +931,7 @@ export function selectAccessPathForScan(
       const spans: KeySpan[] = [];
       let totalMatched = 1;
       let isPoint = true;
+      const tailMaxSpans = Math.max(1, Math.floor(MAX_IN_SPAN_EXPANSION / pk0Values.length));
       for (const v0 of pk0Values) {
         const slot = slot16Of(v0, pk0.collation);
         const hdr = encodeDataSlotPrefix(table.tableId, slot);
@@ -563,6 +947,7 @@ export function selectAccessPathForScan(
             table.pkColumns.slice(1),
             slotToScanIdx,
             pkConstraints,
+            tailMaxSpans,
           );
           if (!tailRes.impossible) {
             spans.push(...tailRes.spans);
@@ -581,6 +966,7 @@ export function selectAccessPathForScan(
           table,
           spans: norm,
           exactHeaderMatched: true,
+          narrowed: true,
           outputSlots,
           residualFilter,
           schema: scan.schema,
@@ -592,8 +978,10 @@ export function selectAccessPathForScan(
   // 2. 二次索引 (`u/` / `g/` / `local d/`) アクセス候補
   for (const index of table.indexes) {
     // F1 (Q4): public 以外の索引は投入途中・撤去途中なので、計画から見えない。
-    // 部分索引も当面はアクセスパスに選ばず (UNIQUE 強制と ON CONFLICT 照合には機能する)、健全性を優先する。
-    if (!indexVisibleToQueries(index) || index.keyColumns.length === 0 || index.whereExpr !== undefined) continue;
+    // 部分索引はクエリ述語が `index.whereExpr` を健全に含意するときのみ候補にする。
+    if (!indexVisibleToQueries(index) || index.keyColumns.length === 0) continue;
+    const isPartial = index.whereExpr !== undefined;
+    if (isPartial && !predicatesImplyPartialWhere(scan, table, index.whereExpr!)) continue;
     const idxConstraints = extractColumnConstraints(
       scan.predicates,
       scan.columns,
@@ -614,13 +1002,14 @@ export function selectAccessPathForScan(
           ? [c0Con.eq]
           : c0Con?.isNull
             ? [null]
-            : c0Con?.inValues && c0Con.inValues.length <= 64
+            : c0Con?.inValues && c0Con.inValues.length <= MAX_IN_SPAN_EXPANSION
               ? c0Con.inValues
               : null;
       if (!c0Vals) continue;
 
       const spans: KeySpan[] = [];
       let matchedCols = 1;
+      const tailMaxSpans = Math.max(1, Math.floor(MAX_IN_SPAN_EXPANSION / c0Vals.length));
       for (const v0 of c0Vals) {
         const slot = slot16Of(v0, c0.collation);
         const hdr = encodeLocalIndexPrefix(table.tableId, slot, index.indexId);
@@ -630,6 +1019,7 @@ export function selectAccessPathForScan(
           index.keyColumns.slice(1),
           slotToScanIdx,
           idxConstraints,
+          tailMaxSpans,
         );
         if (!tailRes.impossible) {
           spans.push(...tailRes.spans);
@@ -638,7 +1028,7 @@ export function selectAccessPathForScan(
       }
       const norm = normalizeSpans(spans);
       if (norm.length === 0) return { kind: "empty", schema: scan.schema };
-      const baseScore = coveringMap ? 82 : 68;
+      const baseScore = (coveringMap ? 82 : 68) + (isPartial ? 4 : 0);
       candidates.push({
         score: baseScore + matchedCols * 3,
         plan: coveringMap
@@ -649,6 +1039,7 @@ export function selectAccessPathForScan(
               spans: norm,
               reverse: false,
               exactHeaderMatched: true,
+              narrowed: true,
               outputMap: coveringMap,
               residualFilter,
               schema: scan.schema,
@@ -675,13 +1066,17 @@ export function selectAccessPathForScan(
         : encodeGlobalIndexPrefix(table.tableId, index.indexId);
     const spanRes = buildSpansForKeySpecs(hdr, index.keyColumns, slotToScanIdx, idxConstraints);
     if (spanRes.impossible) return { kind: "empty", schema: scan.schema };
-    if (spanRes.matchedCols === 0 && !coveringMap) continue;
+    // 部分索引はキー列制約 0 本でも `whereExpr` により十分絞り込まれているため非カバーでも候補にする。
+    if (spanRes.matchedCols === 0 && !coveringMap && !isPartial) continue;
 
     let score: number;
     if (index.kind === "unique" && spanRes.isPoint) {
-      score = coveringMap ? 98 : 94;
+      score = (coveringMap ? 98 : 94) + (isPartial ? 1 : 0);
     } else if (spanRes.matchedCols > 0) {
-      score = (coveringMap ? 85 : 70) + spanRes.matchedCols * 3;
+      score = (coveringMap ? 85 : 70) + spanRes.matchedCols * 3 + (isPartial ? 4 : 0);
+    } else if (isPartial) {
+      // 部分索引の絞り込み走査 (全表走査 10・非部分カバー走査 25 より優先し、キー列一致 73+ より下)
+      score = coveringMap ? 60 : 50;
     } else {
       // 全件カバーリング索引走査 (d/ 広域走査より g/u の単一テーブル範囲のほうが有利)
       score = 25;
@@ -714,6 +1109,7 @@ export function selectAccessPathForScan(
             spans: spanRes.spans,
             reverse: false,
             exactHeaderMatched: true,
+            narrowed: spanRes.matchedCols > 0 || index.whereExpr !== undefined,
             outputMap: coveringMap,
             residualFilter,
             schema: scan.schema,
@@ -853,7 +1249,9 @@ export function selectLookupAccessForJoin(
   }
 
   for (const index of table.indexes) {
-    if (!indexVisibleToQueries(index) || index.keyColumns.length === 0 || index.whereExpr !== undefined) continue;
+    if (!indexVisibleToQueries(index) || index.keyColumns.length === 0) continue;
+    const isPartial = index.whereExpr !== undefined;
+    if (isPartial && !predicatesImplyPartialWhere(scan, table, index.whereExpr!)) continue;
     const idxCons =
       scan.predicates.length > 0
         ? extractColumnConstraints(scan.predicates, scan.columns, index.keyColumns, slotToScanIdx)
@@ -864,11 +1262,13 @@ export function selectLookupAccessForJoin(
     if (m.joinCount === 0) continue;
     const coveringMap = buildCoveringOutputMap(scan, index);
     const isExactPoint = index.kind === "unique" && m.sources.length === index.keyColumns.length;
-    const score = isExactPoint
-      ? coveringMap
-        ? 98
-        : 94
-      : (index.kind === "local" ? (coveringMap ? 82 : 68) : coveringMap ? 85 : 70) + m.sources.length * 3;
+    const score =
+      (isExactPoint
+        ? coveringMap
+          ? 98
+          : 94
+        : (index.kind === "local" ? (coveringMap ? 82 : 68) : coveringMap ? 85 : 70) + m.sources.length * 3) +
+      (isPartial ? 4 : 0);
     candidates.push({
       score,
       joinCount: m.joinCount,

@@ -104,6 +104,8 @@ describe("[DINF-R1] IndexLookupJoin / lazyBuild 差分・配置等価テスト",
     const env = await setupFourWay(
       [
         `CREATE TABLE l (id INT PRIMARY KEY, k INT, s TEXT, tag TEXT, active INT)`,
+        `CREATE INDEX l_tag ON l (tag)`,
+        `CREATE INDEX l_active ON l (active)`,
         `CREATE TABLE r_ipk (id INTEGER PRIMARY KEY, val TEXT)`,
         `CREATE TABLE r_wr (a TEXT NOT NULL, b INT NOT NULL, val TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID`,
         `CREATE INDEX r_wr_local ON r_wr (a, val)`,
@@ -219,8 +221,68 @@ describe("[DINF-R1] IndexLookupJoin / lazyBuild 差分・配置等価テスト",
         true,
         /IndexLookupJoin\(LEFT[\s\S]*IndexLookupJoin\(INNER/,
       );
+      // 逆順 INNER JOIN (非選択大表 r_idx × 選択小表 l): 左右入替で IndexLookupJoin になり、SELECT * 列順も一致する
+      await env.check(
+        `SELECT r_idx.id, r_idx.payload, l.id, l.tag
+         FROM r_idx
+         INNER JOIN l ON r_idx.u1 = l.s AND r_idx.u2 = l.k
+         WHERE l.tag = 'x' AND r_idx.active >= 0`,
+        false,
+        /IndexLookupJoin\(INNER, via=r_idx\.sqlite_autoindex_r_idx_2\[unique\], point, filter\)[\s\S]*IndexLookup\(l\.l_tag/,
+      );
+      await env.check(
+        `SELECT * FROM r_idx INNER JOIN l ON r_idx.u1 = l.s AND r_idx.u2 = l.k AND r_idx.id <> l.id WHERE l.tag = 'x'`,
+        false,
+        /IndexLookupJoin\(INNER, via=r_idx\.sqlite_autoindex_r_idx_2\[unique\], point, filter\)/,
+      );
+      // 逆順 INNER JOIN + LIMIT: 上位 LIMIT があっても非選択左ではなく選択右 (l.l_tag) を外側にする
+      await env.check(
+        `SELECT r_idx.id, l.id FROM r_idx INNER JOIN l ON r_idx.u1 = l.s AND r_idx.u2 = l.k WHERE l.tag = 'x' ORDER BY r_idx.id LIMIT 2`,
+        true,
+        /IndexLookupJoin\(INNER, via=r_idx\.sqlite_autoindex_r_idx_2\[unique\], point\)[\s\S]*IndexLookup\(l\.l_tag/,
+      );
+      // 逆順 LEFT JOIN は非対称のため左右入替しない
+      await env.check(
+        `SELECT r_idx.id, l.id FROM r_idx LEFT JOIN l ON r_idx.u1 = l.s AND r_idx.u2 = l.k AND l.tag = 'x'`,
+        false,
+        /HashJoin\(LEFT/,
+      );
     } finally {
       env.close();
+    }
+  });
+
+  it("非選択的な残余フィルタのみの全表走査 (deleted_at IS NULL 等) は LIMIT なしなら HashJoin を保ち、LIMIT ありで IndexLookupJoin に切り替わる", async () => {
+    const probe = new StorageProbe();
+    const c = make4WayCluster(55, probe);
+    try {
+      const e = new SqlEngine(c.client);
+      await e.run(`CREATE TABLE big (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, deleted_at TEXT, note TEXT)`);
+      await e.run(`CREATE TABLE dim (k INTEGER PRIMARY KEY, label TEXT NOT NULL)`);
+      await e.begin();
+      for (let i = 0; i < 30; i++) await e.run(`INSERT INTO dim VALUES (${i}, 'lbl-${i}')`);
+      for (let i = 0; i < 300; i++) {
+        await e.run(`INSERT INTO big VALUES (${i}, ${i % 30}, NULL, 'row-${i}')`);
+      }
+      await e.commit();
+
+      const reader = new SqlEngine(c.newClient());
+      // LIMIT なし: 索引なしの deleted_at IS NULL だけでは HashJoin (300 行を 64 行ずつ直列 lookup しない)
+      const qNoLimit = `SELECT big.id, dim.label FROM big JOIN dim ON dim.k = big.k WHERE big.deleted_at IS NULL`;
+      expect((await reader.explain(qNoLimit)).physical).toContain("HashJoin(INNER");
+      // ORDER BY ... LIMIT (ブロッキング TopN) でも非選択全表走査は HashJoin のまま
+      const qOrderLimit = `SELECT big.id, dim.label FROM big JOIN dim ON dim.k = big.k WHERE big.deleted_at IS NULL ORDER BY big.id LIMIT 5`;
+      expect((await reader.explain(qOrderLimit)).physical).toContain("HashJoin(INNER");
+      // 単純 LIMIT 5: 早期終了できるため IndexLookupJoin
+      const qLimit = `SELECT big.id, dim.label FROM big JOIN dim ON dim.k = big.k WHERE big.deleted_at IS NULL LIMIT 5`;
+      expect((await reader.explain(qLimit)).physical).toContain("IndexLookupJoin(INNER, via=dim[pk], point)");
+
+      // RPC 数も比較: LIMIT なしで 1 波 HashJoin になることを確認
+      c.regionRpcCounts.clear();
+      expect((await reader.run(qNoLimit)).rows).toHaveLength(300);
+      expect(c.regionRpcCounts.get("batchGet") ?? 0).toBe(0);
+    } finally {
+      c.close();
     }
   });
 

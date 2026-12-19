@@ -68,6 +68,17 @@ export interface BoundFtsScore {
   readonly weights: readonly BoundExpr[];
 }
 
+/** FTS5 スコア順ストリーム化ヒント (`ORDER BY bm25()/rank ... LIMIT K` 押し下げ用)。 */
+export interface FtsScoreOrderSpec {
+  /** `columns` 内の `ftsScore` 列インデックス。 */
+  readonly scoreColIdx: number;
+  readonly dir: SortDirection;
+  readonly collation: Collation;
+  readonly nulls?: "FIRST" | "LAST";
+  /** 上位 Top-K (`limit + offset`) の目安件数。初回 `d/` 遅延取得チャンク幅の調整に使う。 */
+  readonly topKHint: number;
+}
+
 export interface ScanColumnSpec {
   readonly slotIndex: number;
   readonly columnId: number;
@@ -345,6 +356,8 @@ export type PhysicalPlan =
       readonly columns: readonly ScanColumnSpec[];
       readonly matches: readonly BoundFtsMatch[];
       readonly residualFilter?: BoundExpr;
+      /** 上位 TopN から押し下げたスコア順出力指定 (`d/` を上位小チャンクから遅延取得する)。 */
+      readonly scoreOrder?: FtsScoreOrderSpec;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -353,6 +366,8 @@ export type PhysicalPlan =
       readonly spans: readonly KeySpan[];
       /** spans が `d|slot16|tableId|0` まで固定済みなら true、広域 `d/` 走査なら false。 */
       readonly exactHeaderMatched: boolean;
+      /** 主キー述語で範囲を絞り込んだ走査なら true (全表走査は false)。 */
+      readonly narrowed?: boolean;
       readonly outputSlots: readonly number[];
       readonly residualFilter?: BoundExpr;
       readonly schema: readonly OutputColumn[];
@@ -364,6 +379,8 @@ export type PhysicalPlan =
       readonly spans: readonly KeySpan[];
       readonly reverse: boolean;
       readonly exactHeaderMatched: boolean;
+      /** 索引キー述語または部分索引で範囲を絞り込んだ走査なら true (全件カバーリング走査は false)。 */
+      readonly narrowed?: boolean;
       readonly outputMap: readonly IndexOutputSource[];
       readonly residualFilter?: BoundExpr;
       readonly schema: readonly OutputColumn[];
@@ -438,6 +455,8 @@ export type PhysicalPlan =
       readonly keyCollations: readonly Collation[];
       readonly keyAffinities: readonly { readonly left: Affinity | null; readonly right: Affinity | null }[];
       readonly residualCondition?: BoundExpr;
+      /** true のとき外側 (`left`) の行順を保って小バッチごとに即 yield する (上位 presorted TopN 用)。 */
+      readonly preserveOuterOrder?: boolean;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -472,6 +491,8 @@ export type PhysicalPlan =
       readonly orderBy: readonly OrderByItem[];
       readonly limit: number;
       readonly offset: number;
+      /** true なら入力が `orderBy[0]` に関して単調非減少であり、満杯かつ第 1 キーが真に悪化したら即打切りできる。 */
+      readonly primaryKeyPresorted?: boolean;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -617,7 +638,7 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
   const pad = "  ".repeat(indent);
   switch (plan.kind) {
     case "fts_scan":
-      return `${pad}FtsScan(${plan.table.name}, matches=${plan.matches.length}, cols=[${plan.columns.map((c) => c.name).join(",")}]${plan.residualFilter ? ", filter" : ""})`;
+      return `${pad}FtsScan(${plan.table.name}, matches=${plan.matches.length}, cols=[${plan.columns.map((c) => c.name).join(",")}]${plan.scoreOrder ? `, scoreOrder=${plan.scoreOrder.dir}` : ""}${plan.residualFilter ? ", filter" : ""})`;
     case "table_scan":
       return `${pad}TableScan(${plan.table.name}, spans=${plan.spans.length}, exact=${plan.exactHeaderMatched}, slots=[${plan.outputSlots.join(",")}]${plan.residualFilter ? ", filter" : ""})`;
     case "index_scan":
@@ -661,8 +682,9 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
         : `${plan.target.table.name}[pk]`;
       const mode = plan.target.isExactPoint ? "point" : `prefix=${plan.target.keySources.length}`;
       const cov = plan.target.coveringMap ? ", covering" : "";
+      const ord = plan.preserveOuterOrder ? ", ordered" : "";
       const filt = plan.rightResidualFilter || plan.residualCondition ? ", filter" : "";
-      return `${pad}IndexLookupJoin(${plan.joinType}, via=${via}, ${mode}${cov}${filt})\n${formatPhysicalPlan(plan.left, indent + 1)}`;
+      return `${pad}IndexLookupJoin(${plan.joinType}, via=${via}, ${mode}${cov}${ord}${filt})\n${formatPhysicalPlan(plan.left, indent + 1)}`;
     }
     case "nested_loop_join":
       return `${pad}NestedLoopJoin(${plan.joinType})\n${formatPhysicalPlan(plan.left, indent + 1)}\n${formatPhysicalPlan(plan.right, indent + 1)}`;
@@ -671,7 +693,7 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
     case "sort":
       return `${pad}Sort(keys=${plan.orderBy.length})\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "top_n":
-      return `${pad}TopN(limit=${plan.limit}, offset=${plan.offset})\n${formatPhysicalPlan(plan.input, indent + 1)}`;
+      return `${pad}TopN(limit=${plan.limit}, offset=${plan.offset}${plan.primaryKeyPresorted ? ", presorted" : ""})\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "limit":
       return `${pad}Limit\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "distinct":
