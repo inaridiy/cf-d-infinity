@@ -36,7 +36,8 @@ import {
   type FtsPostingCache,
 } from "../codec/fts";
 import { encodeDataKeyForUniquePayload } from "../codec/index-entry";
-import { decodeTableRowsBatchAsync } from "../codec/toast";
+import { decodeRawRow } from "../codec/row";
+import { decodeTableRowsBatchAsync, estimateHydratedRowBytes, toastHydrationBudget } from "../codec/toast";
 import {
   concatBytes,
   encodeDataRowKey,
@@ -466,7 +467,9 @@ class FtsScanOperator implements BatchOperator {
         if (rawEntries.length === 0) break;
         const decodedBatch =
           this.physicalSlotIndices.length > 0
-            ? await decodeTableRowsBatchAsync(this.rt.txn, table, rawEntries, this.physicalSlotIndices)
+            ? await decodeTableRowsBatchAsync(this.rt.txn, table, rawEntries, this.physicalSlotIndices, {
+                maxBatchBytes: toastHydrationBudget(this.rt.maxMemoryBytes),
+              })
             : rawEntries.map(() => []);
         for (let idx = 0; idx < rawEntries.length; idx++) {
           const decoded = decodedBatch[idx]!;
@@ -521,7 +524,9 @@ class FtsScanOperator implements BatchOperator {
             }
             pairs.push({ key: dataKeys![k]!, value: raw });
           }
-          decodedBatch = await decodeTableRowsBatchAsync(this.rt.txn, table, pairs, this.physicalSlotIndices);
+          decodedBatch = await decodeTableRowsBatchAsync(this.rt.txn, table, pairs, this.physicalSlotIndices, {
+            maxBatchBytes: toastHydrationBudget(this.rt.maxMemoryBytes),
+          });
         }
 
         for (let k = 0; k < slice.length; k++) {
@@ -575,7 +580,9 @@ class FtsScanOperator implements BatchOperator {
           }
           pairs.push({ key: dataKeys![k]!, value: raw });
         }
-        decodedBatch = await decodeTableRowsBatchAsync(this.rt.txn, table, pairs, this.physicalSlotIndices);
+        decodedBatch = await decodeTableRowsBatchAsync(this.rt.txn, table, pairs, this.physicalSlotIndices, {
+          maxBatchBytes: toastHydrationBudget(this.rt.maxMemoryBytes),
+        });
       }
 
       for (let k = 0; k < sliceIds.length; k++) {
@@ -633,10 +640,14 @@ class TableScanOperator implements BatchOperator {
   }
 
   async next(): Promise<Batch | null> {
+    const budget = toastHydrationBudget(this.rt.maxMemoryBytes);
     const rows: SqlValue[][] = [];
-    while (rows.length < DEFAULT_BATCH_SIZE) {
+    let batchBytes = 0;
+    while (rows.length < DEFAULT_BATCH_SIZE && (rows.length === 0 || batchBytes < budget)) {
       const rawEntries: KvEntry[] = [];
+      let estBytes = 0;
       while (rawEntries.length < DEFAULT_BATCH_SIZE - rows.length) {
+        if (rawEntries.length > 0 && estBytes >= budget) break;
         if (!this.iter) {
           if (this.spanIdx >= this.plan.spans.length) break;
           const sp = this.plan.spans[this.spanIdx++]!;
@@ -651,6 +662,7 @@ class TableScanOperator implements BatchOperator {
         if (!this.plan.exactHeaderMatched) {
           if (!matchesDataHeader(entry.key, this.plan.table.tableId, 0)) continue;
         }
+        estBytes += estimateHydratedRowBytes(decodeRawRow(entry.value), entry.value.byteLength, this.plan.outputSlots);
         rawEntries.push(entry);
       }
       if (rawEntries.length === 0) break;
@@ -659,7 +671,9 @@ class TableScanOperator implements BatchOperator {
         this.plan.table,
         rawEntries,
         this.plan.outputSlots,
+        { maxBatchBytes: budget },
       );
+      batchBytes += estBytes;
       for (const decoded of decodedBatch) {
         if (this.plan.residualFilter) {
           const keep = toSqliteBool(await evalExprAsync(this.plan.residualFilter, decoded, this.ctx));
@@ -805,6 +819,7 @@ async function* streamIndexDataKeys(
 
 class IndexLookupOperator implements BatchOperator {
   private keyIter: AsyncGenerator<Uint8Array> | null = null;
+  private pendingPairs: { readonly key: Uint8Array; readonly value: Uint8Array; readonly estBytes: number }[] = [];
   private readonly ctx: EvalContext;
 
   constructor(
@@ -817,6 +832,7 @@ class IndexLookupOperator implements BatchOperator {
   async open(): Promise<void> {
     if (this.keyIter) await this.keyIter.return(undefined);
     this.keyIter = null;
+    this.pendingPairs = [];
   }
 
   /** 索引を走査順に進め、当たった行キーを最大 max 件集める。空なら索引の終わり。 */
@@ -842,26 +858,43 @@ class IndexLookupOperator implements BatchOperator {
   }
 
   async next(): Promise<Batch | null> {
+    const budget = toastHydrationBudget(this.rt.maxMemoryBytes);
     const rows: SqlValue[][] = [];
-    while (rows.length < DEFAULT_BATCH_SIZE) {
-      // 出力の束 (DEFAULT_BATCH_SIZE 行) を超えて先読みしない。
-      const dataKeys = await this.pullDataKeys(
-        Math.min(INDEX_LOOKUP_BATCH_SIZE, DEFAULT_BATCH_SIZE - rows.length),
-      );
-      if (dataKeys.length === 0) break;
-      // 値は dataKeys と同じ順 (= 索引の走査順) で返る。束が全て消えた行や条件外でも次の束へ進む。
-      const rawRows = await this.rt.txn.batchGet(dataKeys);
-      const pairs: { readonly key: Uint8Array; readonly value: Uint8Array }[] = [];
-      for (let i = 0; i < rawRows.length; i++) {
-        const rawRow = rawRows[i];
-        if (rawRow) pairs.push({ key: dataKeys[i]!, value: rawRow });
+    let emittedBytes = 0;
+    while (rows.length < DEFAULT_BATCH_SIZE && (rows.length === 0 || emittedBytes < budget)) {
+      if (this.pendingPairs.length === 0) {
+        // 本体行の batchGet 自体は Region 側 1 MiB 応答上限と TOAST ポインタ (29B) で小さく収まるため、
+        // 小行 256 件を 1 RPC でまとめ読みしつつ、水和束 (sub) だけを budget 以下に切る。
+        const pullLimit = Math.min(INDEX_LOOKUP_BATCH_SIZE, DEFAULT_BATCH_SIZE - rows.length);
+        const dataKeys = await this.pullDataKeys(pullLimit);
+        if (dataKeys.length === 0) break;
+        const rawRows = await this.rt.txn.batchGet(dataKeys);
+        for (let i = 0; i < rawRows.length; i++) {
+          const rawRow = rawRows[i];
+          if (!rawRow) continue;
+          const estBytes = estimateHydratedRowBytes(decodeRawRow(rawRow), rawRow.byteLength, this.plan.outputSlots);
+          this.pendingPairs.push({ key: dataKeys[i]!, value: rawRow, estBytes });
+        }
+        if (this.pendingPairs.length === 0) continue;
       }
+      // 1 回の水和束が budget を超えない範囲だけ切り出し、LIMIT 早期打切り時の過剰水和を防ぐ。
+      let take = 0;
+      let chunkBytes = 0;
+      while (take < this.pendingPairs.length) {
+        const b = this.pendingPairs[take]!.estBytes;
+        if (take > 0 && chunkBytes + b > budget) break;
+        chunkBytes += b;
+        take++;
+      }
+      const sub = this.pendingPairs.splice(0, take);
       const decodedBatch = await decodeTableRowsBatchAsync(
         this.rt.txn,
         this.plan.table,
-        pairs,
+        sub,
         this.plan.outputSlots,
+        { maxBatchBytes: budget },
       );
+      emittedBytes += chunkBytes;
       for (const decoded of decodedBatch) {
         if (this.plan.residualFilter) {
           const keep = toSqliteBool(await evalExprAsync(this.plan.residualFilter, decoded, this.ctx));
@@ -877,6 +910,7 @@ class IndexLookupOperator implements BatchOperator {
   async close(): Promise<void> {
     if (this.keyIter) await this.keyIter.return(undefined);
     this.keyIter = null;
+    this.pendingPairs = [];
   }
 }
 
@@ -1052,11 +1086,11 @@ function joinKeysEqual(
   return true;
 }
 
-/** 1 回の `batchGet` で読むデータ行キーの束サイズを、観測した行サイズに応じて縮小する (巨大行のメモリ急増防止)。 */
-function adaptiveDataChunkSize(avgRawBytes: number, maxBytes: number): number {
-  const budget = Math.max(64 * 1024, Math.floor(maxBytes / 4));
-  if (avgRawBytes <= 0) return Math.min(64, INDEX_LOOKUP_BATCH_SIZE);
-  return Math.max(1, Math.min(64, Math.floor(budget / avgRawBytes)));
+/** 1 回の `batchGet` で読むデータ行キーの束サイズを、TOAST 水和込みの観測行サイズに応じて縮小する。 */
+function adaptiveDataChunkSize(avgHydratedBytes: number, maxBytes: number): number {
+  const budget = toastHydrationBudget(maxBytes);
+  if (avgHydratedBytes <= 0) return Math.min(16, INDEX_LOOKUP_BATCH_SIZE);
+  return Math.max(1, Math.min(64, Math.floor(budget / avgHydratedBytes)));
 }
 
 /** IndexLookupJoin: 外側 (左) を小バッチで読み、右側 PK/索引へ束ねて引き当て、右表全件をメモリに載せない。 */
@@ -1093,45 +1127,60 @@ class IndexLookupJoinOperator implements BatchOperator {
 
   private async *fetchDataRowsInChunks(keys: AsyncIterable<Uint8Array> | readonly Uint8Array[]): AsyncGenerator<SqlValue[]> {
     const { table, outputSlots } = this.plan.target;
-    let avgRawBytes = 0;
+    const budget = toastHydrationBudget(this.maxBytes);
+    let avgHydratedBytes = 0;
     let seenCount = 0;
     const pending: Uint8Array[] = [];
-    const flush = async (): Promise<SqlValue[][]> => {
-      if (pending.length === 0) return [];
+    const flush = async function* (self: IndexLookupJoinOperator): AsyncGenerator<SqlValue[]> {
+      if (pending.length === 0) return;
       const batchKeys = pending.splice(0, pending.length);
-      const rawRows = await this.rt.txn.batchGet(batchKeys);
-      const pairs: { readonly key: Uint8Array; readonly value: Uint8Array }[] = [];
+      const rawRows = await self.rt.txn.batchGet(batchKeys);
+      const pairs: { readonly key: Uint8Array; readonly value: Uint8Array; readonly estBytes: number }[] = [];
       for (let i = 0; i < rawRows.length; i++) {
         const raw = rawRows[i];
         if (!raw) continue;
+        const estBytes = estimateHydratedRowBytes(decodeRawRow(raw), raw.byteLength, outputSlots);
         seenCount++;
-        avgRawBytes += (raw.byteLength - avgRawBytes) / seenCount;
-        pairs.push({ key: batchKeys[i]!, value: raw });
+        avgHydratedBytes += (estBytes - avgHydratedBytes) / seenCount;
+        pairs.push({ key: batchKeys[i]!, value: raw, estBytes });
       }
-      const decodedBatch = await decodeTableRowsBatchAsync(this.rt.txn, table, pairs, outputSlots);
-      const out: SqlValue[][] = [];
-      for (const decoded of decodedBatch) {
-        if (await this.passesRightFilter(decoded)) out.push(decoded);
+      // TOAST ポインタを持つ初回チャンクでも 1 回の水和束が budget 以下になるよう小分けに yield し、LIMIT 打切りを効かせる。
+      let at = 0;
+      while (at < pairs.length) {
+        let end = at;
+        let sum = 0;
+        while (end < pairs.length) {
+          const b = pairs[end]!.estBytes;
+          if (end > at && sum + b > budget) break;
+          sum += b;
+          end++;
+        }
+        const decodedBatch = await decodeTableRowsBatchAsync(self.rt.txn, table, pairs.slice(at, end), outputSlots, {
+          maxBatchBytes: budget,
+        });
+        for (const decoded of decodedBatch) {
+          if (await self.passesRightFilter(decoded)) yield decoded;
+        }
+        at = end;
       }
-      return out;
     };
     const isSync = Array.isArray(keys);
     if (isSync) {
       let i = 0;
       while (i < keys.length) {
-        const size = adaptiveDataChunkSize(avgRawBytes, this.maxBytes);
+        const size = adaptiveDataChunkSize(avgHydratedBytes, this.maxBytes);
         for (let k = 0; k < size && i < keys.length; k++) pending.push(keys[i++]!);
-        for (const row of await flush()) yield row;
+        yield* flush(this);
       }
       return;
     }
     for await (const key of keys as AsyncIterable<Uint8Array>) {
       pending.push(key);
-      if (pending.length >= adaptiveDataChunkSize(avgRawBytes, this.maxBytes)) {
-        for (const row of await flush()) yield row;
+      if (pending.length >= adaptiveDataChunkSize(avgHydratedBytes, this.maxBytes)) {
+        yield* flush(this);
       }
     }
-    for (const row of await flush()) yield row;
+    yield* flush(this);
   }
 
   private async *streamRightRows(
@@ -1204,22 +1253,30 @@ class IndexLookupJoinOperator implements BatchOperator {
         }
         return;
       }
+      const scanBudget = toastHydrationBudget(this.maxBytes);
       for (const sp of norm) {
         const pendingEntries: KvEntry[] = [];
+        let pendingBytes = 0;
         for await (const entry of this.rt.txn.scanKv(sp)) {
           if (index) {
             const decoded = decodeIndexCoveringRow(entry.value, index, coveringMap!);
             if (await this.passesRightFilter(decoded)) yield decoded;
           } else {
+            pendingBytes += estimateHydratedRowBytes(decodeRawRow(entry.value), entry.value.byteLength, outputSlots);
             pendingEntries.push(entry);
-            if (pendingEntries.length >= DEFAULT_BATCH_SIZE) {
-              const batch = await decodeTableRowsBatchAsync(this.rt.txn, table, pendingEntries.splice(0), outputSlots);
+            if (pendingEntries.length >= DEFAULT_BATCH_SIZE || pendingBytes >= scanBudget) {
+              const batch = await decodeTableRowsBatchAsync(this.rt.txn, table, pendingEntries.splice(0), outputSlots, {
+                maxBatchBytes: scanBudget,
+              });
+              pendingBytes = 0;
               for (const decoded of batch) if (await this.passesRightFilter(decoded)) yield decoded;
             }
           }
         }
         if (pendingEntries.length > 0) {
-          const batch = await decodeTableRowsBatchAsync(this.rt.txn, table, pendingEntries, outputSlots);
+          const batch = await decodeTableRowsBatchAsync(this.rt.txn, table, pendingEntries, outputSlots, {
+            maxBatchBytes: scanBudget,
+          });
           for (const decoded of batch) if (await this.passesRightFilter(decoded)) yield decoded;
         }
       }
@@ -1238,8 +1295,8 @@ class IndexLookupJoinOperator implements BatchOperator {
     const keySpecs = target.index ? target.index.keyColumns : target.table.pkColumns;
     const dirs = target.keySources.map((_, i) => keySpecs[i]!.dir);
     const colls = target.keySources.map((_, i) => keySpecs[i]!.collation);
-    const flushBytes = Math.max(64 * 1024, Math.floor(this.maxBytes / 4));
-    const outerByteBudget = flushBytes;
+    const flushBytes = Math.max(64 * 1024, Math.floor(toastHydrationBudget(this.maxBytes) / 2));
+    const outerByteBudget = Math.max(64 * 1024, Math.floor(this.maxBytes / 4));
 
     let leftBuf: SqlValue[][] = [];
     let leftPos = 0;

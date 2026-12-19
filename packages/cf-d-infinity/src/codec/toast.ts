@@ -35,8 +35,30 @@ export const TOAST_ROW_THRESHOLD_BYTES = 512 * 1024;
 export const TOAST_CHUNK_BYTES = 512 * 1024;
 /** 単一 TEXT/BLOB 列の最大サイズ (12 MiB)。16 MiB コミット上限に対し索引・他列の余白を残す。 */
 export const MAX_TOAST_VALUE_BYTES = 12 * 1024 * 1024;
+/** Worker / Tier-2 側で 1 回の TOAST 水和バッチ (1 回の `batchGet` 等) に載せる既定バイト予算 (4 MiB)。 */
+export const DEFAULT_TOAST_HYDRATION_BATCH_BYTES = 4 * 1024 * 1024;
 /** 行全体縮小時に外部化対象とする最小列サイズ (ポインタ 29B より明らかに大きい列のみ)。 */
 const MIN_ROW_TOAST_BYTES = 128;
+
+/** 演算子メモリ上限 `maxMemoryBytes` に合わせた TOAST 水和 1 回分のバイト予算 (最小 1 チャンク = 512 KiB、最大 4 MiB)。 */
+export function toastHydrationBudget(maxMemoryBytes?: number): number {
+  const cap = maxMemoryBytes !== undefined ? Math.floor(maxMemoryBytes / 4) : DEFAULT_TOAST_HYDRATION_BATCH_BYTES;
+  return Math.max(TOAST_CHUNK_BYTES, Math.min(DEFAULT_TOAST_HYDRATION_BATCH_BYTES, cap));
+}
+
+/** 1 行を `outputSlots` だけ水和したときの推定バイト数 (本体行バイト数 + 対象スロット内の TOAST `byteLen` 合計)。 */
+export function estimateHydratedRowBytes(
+  raw: readonly RawRowValue[],
+  rawBytes: number,
+  outputSlots: readonly number[],
+): number {
+  let total = rawBytes;
+  for (let i = 0; i < outputSlots.length; i++) {
+    const v = raw[outputSlots[i]!];
+    if (v !== undefined && isToastPointer(v)) total += v.byteLen;
+  }
+  return total;
+}
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
@@ -74,15 +96,6 @@ export function countUnicodeCodePoints(s: string): number {
   return count;
 }
 
-/** `ToastPointer` が指す全チャンクキーを `0..chunkCount-1` の順で返す。 */
-export function toastPointerChunkKeys(tableId: number, slot16: number, ptr: ToastPointer): Uint8Array[] {
-  const keys: Uint8Array[] = new Array(ptr.chunkCount);
-  for (let i = 0; i < ptr.chunkCount; i++) {
-    keys[i] = encodeOverflowChunkKey(tableId, slot16, ptr.blobId, i);
-  }
-  return keys;
-}
-
 /** 1 つ以上の `ToastPointer` の全チャンクを削除する `WriteOp` 列を作る。 */
 export function buildToastDeleteOps(tableId: number, slot16: number, ptrs: readonly ToastPointer[]): WriteOp[] {
   const ops: WriteOp[] = [];
@@ -115,8 +128,12 @@ export function encodeRowWithToast(opts: {
   readonly slot16: number;
   readonly values: readonly RawRowValue[];
   readonly mintBlobId: () => Uint8Array;
+  /** 外部化を禁止するスロット集合 (主キー列など。キー側と値を一致させ、索引構築で未水和にならないようにする)。 */
+  readonly inlineOnlySlots?: ReadonlySet<number>;
+  /** 本体行キーのバイト長 (指定時はキー＋値の合計が単一 KV 上限以下かを DML 時点で即座に検証する)。 */
+  readonly keyBytes?: number;
 }): { readonly mainValue: Uint8Array; readonly overflowOps: WriteOp[] } {
-  const { tableId, slot16, values, mintBlobId } = opts;
+  const { tableId, slot16, values, mintBlobId, inlineOnlySlots, keyBytes = 0 } = opts;
   const out: RawRowValue[] = [...values];
   const overflowOps: WriteOp[] = [];
   const encodedInline = new Map<number, { readonly kind: "text" | "blob"; readonly bytes: Uint8Array; readonly text?: string }>();
@@ -150,16 +167,18 @@ export function encodeRowWithToast(opts: {
           };
   };
 
-  // 1. 単一列の上限検証と > 64 KiB 列の即時外部化。
+  // 1. 単一列の上限検証と > 64 KiB 列の即時外部化 (主キー等の保護列は外部化しない)。
   for (let i = 0; i < out.length; i++) {
     const v = out[i]!;
     if (v === null || isToastPointer(v)) continue;
+    const isProtected = inlineOnlySlots?.has(i) === true;
     if (v.tag === "text") {
       // JS UTF-16 長 × 3 が UTF-8 最大長なので、小さい文字列は即時エンコードを省略しないが、12 MiB 上限は正確に測る。
       const bytes = utf8Encoder.encode(v.value);
       if (bytes.byteLength > MAX_TOAST_VALUE_BYTES) {
         throw new ResourceLimitError(`TEXT column exceeds ${MAX_TOAST_VALUE_BYTES} bytes`);
       }
+      if (isProtected) continue;
       if (bytes.byteLength > TOAST_COL_THRESHOLD_BYTES) {
         externalize(i, "text", bytes, v.value);
       } else if (bytes.byteLength > MIN_ROW_TOAST_BYTES) {
@@ -170,6 +189,7 @@ export function encodeRowWithToast(opts: {
       if (bytes.byteLength > MAX_TOAST_VALUE_BYTES) {
         throw new ResourceLimitError(`BLOB column exceeds ${MAX_TOAST_VALUE_BYTES} bytes`);
       }
+      if (isProtected) continue;
       if (bytes.byteLength > TOAST_COL_THRESHOLD_BYTES) {
         externalize(i, "blob", bytes);
       } else if (bytes.byteLength > MIN_ROW_TOAST_BYTES) {
@@ -190,13 +210,15 @@ export function encodeRowWithToast(opts: {
     }
     mainValue = encodeRawRow(out);
   }
-  if (mainValue.byteLength > MAX_SINGLE_KV_OP_BYTES) {
+  // 1 + key + value + varint 余裕が MAX_SINGLE_KV_OP_BYTES を超える行を DML 時点で即拒否する。
+  if (keyBytes + mainValue.byteLength + 16 > MAX_SINGLE_KV_OP_BYTES) {
     throw new ResourceLimitError("row exceeds maximum inline KV value size even after TOAST externalization");
   }
   return { mainValue, overflowOps };
 }
 
-function assembleToastValue(ptr: ToastPointer, chunks: readonly Uint8Array[]): SqlValue {
+/** 収集済みチャンク列から `ToastPointer` の元値を長さ検証付きで復元する (Coprocessor / Worker / Backfill 共通)。 */
+export function assembleToastValue(ptr: ToastPointer, chunks: readonly Uint8Array[]): SqlValue {
   const raw = new Uint8Array(ptr.byteLen);
   let pos = 0;
   for (let i = 0; i < chunks.length; i++) {
@@ -262,8 +284,86 @@ export function decodeTableRowSlotsSync(
 }
 
 /**
+ * 同期読取面上でまず `filterOutIndices` のスロットだけを水和して `passes` を評価し、
+ * 通過した行だけ残りの `outputSlots` を水和する (WHERE 落ち行の無駄な TOAST 読取を防ぐ)。
+ * mid-`slot16` 分割等で必要なチャンクが局所に無い場合は null を返す。
+ */
+export function decodeTableRowSlotsFilteredSync(
+  store: SyncMvccReadable,
+  readTs: HlcBytes,
+  rowKey: Uint8Array,
+  entryValue: Uint8Array,
+  table: TableSchema,
+  outputSlots: readonly number[],
+  filterOutIndices: readonly number[],
+  passes: (partialRow: SqlValue[]) => boolean,
+): { readonly matched: false } | { readonly matched: true; readonly row: SqlValue[] } | null {
+  if (outputSlots.length === 0) return passes([]) ? { matched: true, row: [] } : { matched: false };
+  const raw = decodeRawRow(entryValue);
+  let slot16: number | undefined;
+  const resolveSlot = (outIdx: number): { ok: true; value: SqlValue } | { ok: false } => {
+    const v = rawSlotValueOrDefault(table, raw, outputSlots[outIdx]!);
+    if (!isToastPointer(v)) return { ok: true, value: v };
+    if (slot16 === undefined) {
+      const h = decodeDataKeyHeader(rowKey);
+      if (!h) throw new Error("corrupted row key without d/ header");
+      slot16 = h.slot16;
+    }
+    const hydrated = hydrateToastPointerSync(store, readTs, table.tableId, slot16, v);
+    if (hydrated === null) return { ok: false };
+    return { ok: true, value: hydrated };
+  };
+
+  const out: SqlValue[] = new Array(outputSlots.length).fill(null);
+  const done = new Uint8Array(outputSlots.length);
+  for (let k = 0; k < filterOutIndices.length; k++) {
+    const i = filterOutIndices[k]!;
+    if (i < 0 || i >= outputSlots.length || done[i]) continue;
+    const r = resolveSlot(i);
+    if (!r.ok) return null;
+    out[i] = r.value;
+    done[i] = 1;
+  }
+  if (!passes(out)) return { matched: false };
+  for (let i = 0; i < outputSlots.length; i++) {
+    if (done[i]) continue;
+    const r = resolveSlot(i);
+    if (!r.ok) return null;
+    out[i] = r.value;
+  }
+  return { matched: true, row: out };
+}
+
+/** `chunkKeys` と各チャンクの推定サイズ `chunkBytes` を、1 回の `batchGet` 返却量が `maxBatchBytes` 以下になるよう分割取得する。 */
+async function batchGetChunksBudgeted(
+  txn: TxnHandle,
+  chunkKeys: readonly Uint8Array[],
+  chunkSizes: readonly number[],
+  maxBatchBytes: number,
+): Promise<(Uint8Array | null)[]> {
+  if (chunkKeys.length === 0) return [];
+  const budget = Math.max(TOAST_CHUNK_BYTES, maxBatchBytes);
+  const out: (Uint8Array | null)[] = new Array(chunkKeys.length);
+  let start = 0;
+  while (start < chunkKeys.length) {
+    let end = start;
+    let sum = 0;
+    while (end < chunkKeys.length) {
+      const sz = chunkSizes[end]!;
+      if (end > start && sum + sz > budget) break;
+      sum += sz;
+      end++;
+    }
+    const got = await txn.batchGet(chunkKeys.slice(start, end), { recordReadSpan: false });
+    for (let i = 0; i < got.length; i++) out[start + i] = got[i]!;
+    start = end;
+  }
+  return out;
+}
+
+/**
  * Worker 側 `TxnHandle` 経由で生行タプルの指定スロット (省略時は全スロット) の `ToastPointer` を一括水和する。
- * `recordReadSpan: false` で取得するため、Read-Intent を肥大させない。
+ * `recordReadSpan: false` かつ `maxBatchBytes` 以下の束で取得するため、Read-Intent・メモリとも肥大させない。
  */
 export async function hydrateRawRowAsync(
   txn: TxnHandle,
@@ -271,21 +371,27 @@ export async function hydrateRawRowAsync(
   slot16: number,
   values: readonly RawRowValue[],
   targetIndices?: readonly number[],
+  maxBatchBytes = DEFAULT_TOAST_HYDRATION_BATCH_BYTES,
 ): Promise<RawRowValue[]> {
   const indices = targetIndices ?? values.map((_, i) => i);
   const refs: { readonly colIdx: number; readonly ptr: ToastPointer; readonly offset: number }[] = [];
   const chunkKeys: Uint8Array[] = [];
+  const chunkSizes: number[] = [];
   for (const colIdx of indices) {
     const v = values[colIdx];
     if (v !== undefined && isToastPointer(v)) {
       refs.push({ colIdx, ptr: v, offset: chunkKeys.length });
+      let rem = v.byteLen;
       for (let c = 0; c < v.chunkCount; c++) {
         chunkKeys.push(encodeOverflowChunkKey(tableId, slot16, v.blobId, c));
+        const sz = Math.min(TOAST_CHUNK_BYTES, Math.max(0, rem));
+        chunkSizes.push(sz);
+        rem -= sz;
       }
     }
   }
   if (refs.length === 0) return [...values];
-  const got = await txn.batchGet(chunkKeys, { recordReadSpan: false });
+  const got = await batchGetChunksBudgeted(txn, chunkKeys, chunkSizes, maxBatchBytes);
   const out: RawRowValue[] = [...values];
   for (const { colIdx, ptr, offset } of refs) {
     const chunks: Uint8Array[] = new Array(ptr.chunkCount);
@@ -300,7 +406,7 @@ export async function hydrateRawRowAsync(
 }
 
 /**
- * 複数行の `outputSlots` を 1 回の `txn.batchGet(..., { recordReadSpan: false })` に束ねて水和・復号する。
+ * 複数行の `outputSlots` を 1 回あたり `maxBatchBytes` 以下の `txn.batchGet(..., { recordReadSpan: false })` に束ねて水和・復号する。
  * `outputSlots` 内に TOAST ポインタが無ければ RPC 0 回で完了する。
  */
 export async function decodeTableRowsBatchAsync(
@@ -308,12 +414,14 @@ export async function decodeTableRowsBatchAsync(
   table: TableSchema,
   rows: readonly { readonly key: Uint8Array; readonly value: Uint8Array }[],
   outputSlots: readonly number[],
+  opts: { readonly maxBatchBytes?: number } = {},
 ): Promise<SqlValue[][]> {
   if (rows.length === 0) return [];
   if (outputSlots.length === 0) return rows.map(() => []);
   const decodedRows: RawRowValue[][] = new Array(rows.length);
   const refs: { readonly rowIdx: number; readonly outIdx: number; readonly ptr: ToastPointer; readonly offset: number }[] = [];
   const chunkKeys: Uint8Array[] = [];
+  const chunkSizes: number[] = [];
 
   for (let r = 0; r < rows.length; r++) {
     const { key, value } = rows[r]!;
@@ -330,8 +438,12 @@ export async function decodeTableRowsBatchAsync(
           slot16 = h.slot16;
         }
         refs.push({ rowIdx: r, outIdx: i, ptr: v, offset: chunkKeys.length });
+        let rem = v.byteLen;
         for (let c = 0; c < v.chunkCount; c++) {
           chunkKeys.push(encodeOverflowChunkKey(table.tableId, slot16, v.blobId, c));
+          const sz = Math.min(TOAST_CHUNK_BYTES, Math.max(0, rem));
+          chunkSizes.push(sz);
+          rem -= sz;
         }
       }
     }
@@ -339,7 +451,12 @@ export async function decodeTableRowsBatchAsync(
   }
 
   if (refs.length === 0) return decodedRows as SqlValue[][];
-  const got = await txn.batchGet(chunkKeys, { recordReadSpan: false });
+  const got = await batchGetChunksBudgeted(
+    txn,
+    chunkKeys,
+    chunkSizes,
+    opts.maxBatchBytes ?? DEFAULT_TOAST_HYDRATION_BATCH_BYTES,
+  );
   for (const { rowIdx, outIdx, ptr, offset } of refs) {
     const chunks: Uint8Array[] = new Array(ptr.chunkCount);
     for (let c = 0; c < ptr.chunkCount; c++) {

@@ -5,16 +5,22 @@
 //   読むことだけなので、集約・結合・窓関数・並べ替えの意味が Tier 1 と分かれることがない (規則 4)。
 
 import { DEFAULT_BATCH_SIZE, estimateBytes, fromRows, type Batch } from "../batch";
-import { encodeOverflowSlotSpan, isMidSlotBoundary } from "../codec/key";
-import type { CoprocessorPlanBase, KeySpan, RegionDescriptor, SyncMvccReadable, TxnHandle } from "../contracts/phase1";
+import { compareBytes, decodeDataKeyHeader, encodeOverflowChunkKey, nextKeyAfter } from "../codec/key";
+import { rawSlotValueOrDefault } from "../codec/index-entry";
+import { decodeRawRow, isToastPointer, type RawRowValue } from "../codec/row";
+import { estimateHydratedRowBytes, toastHydrationBudget } from "../codec/toast";
+import type { CoprocessorPlanBase, KeySpan, KvEntry, RegionDescriptor, SyncMvccReadable, TxnHandle } from "../contracts/phase1";
 import { ConflictError, ResourceLimitError, SqlError } from "../errors";
 import { DEFAULT_MAX_OPERATOR_BYTES, matchesDataHeader, runV2Coprocessor, SyncHashAggState, SyncTopNState } from "../exec/coprocessor";
 import { collectPlanRows } from "../exec/operators";
 import type { HlcBytes } from "../hlc";
 import { MissingR2ObjectError } from "../r2/wal-sst";
 import { sleep } from "../runtime";
+import { collectColRefs, evalExprSync, toSqliteBool } from "../sql/expr";
 import type { V2CoprocessorPlan } from "../sql/plan";
 import { clip } from "../txn/fan-out";
+
+const inSpan = (span: KeySpan, key: Uint8Array) => compareBytes(span.startKey, key) <= 0 && compareBytes(key, span.endKey) < 0;
 import {
   encodeExchange,
   evalFailureOf,
@@ -31,8 +37,9 @@ import { decodeQuerySpec, scansOf } from "./mpp-planner";
 import type { ExchangeInput, QueryAnswer, QueryRpc } from "./query-do";
 import {
   captureSnapshot,
-  readR2OverflowMap,
+  R2OverflowReader,
   readR2Snapshot,
+  SnapshotEntries,
   SnapshotOverlayError,
   visitRegions,
   type SnapshotAt,
@@ -201,41 +208,173 @@ export class MppExecutor implements ExecutorRpc {
     const kind = isTable ? 0 : plan.index!.kind === "local" ? plan.index!.indexId : undefined;
     const accepts = kind === undefined ? undefined : (key: Uint8Array) => matchesDataHeader(key, plan.table.tableId, kind);
     const { maxOverlayBytes } = this.options;
-    // 敵対的 mid-slot16 分割で本体行とオーバーフローが別 Region に分かれた場合、右隣のオーバーフロー区間を同一 pinTs で補完する。
-    let extraOverflow: Map<string, Uint8Array> | undefined;
-    if (isTable) {
-      const mid = isMidSlotBoundary(region.span.endKey, plan.table.tableId);
-      if (mid !== null) {
-        const ovSpan = encodeOverflowSlotSpan(plan.table.tableId, mid.slot16);
-        const neighborParts = await visitRegions(this.services, [ovSpan], 1, async (nbRegion, nbSpans) => {
+    const toastBudget = toastHydrationBudget(plan.maxMemoryBytes);
+    const filterOutIndices: number[] | null = (() => {
+      if (!isTable || !plan.filter || plan.outputSlots.length === 0) return null;
+      const refs = new Set<number>();
+      collectColRefs(plan.filter, refs);
+      return [...refs];
+    })();
+    const evalCtx = { params: plan.params, nowMs: plan.nowMs };
+    // 敵対的 mid-slot16 分割で隣接 Region に置かれたチャンクだけを必要時にキャッシュ付きで補完する。
+    const neighborReaders = new Map<string, R2OverflowReader>();
+    const fetchRemoteChunks = async (remoteKeys: readonly Uint8Array[]): Promise<Map<string, Uint8Array>> => {
+      const merged = new Map<string, Uint8Array>();
+      if (remoteKeys.length === 0) return merged;
+      const keySpans = remoteKeys.map((k) => ({ startKey: k, endKey: nextKeyAfter(k) }));
+      const parts = await visitRegions(this.services, keySpans, 1, async (nbRegion, nbSpans) => {
+        let reader = neighborReaders.get(nbRegion.regionId);
+        if (!reader) {
           const nbSnap = await captureSnapshot(this.services, nbRegion, at, nbSpans, this.options, false);
-          return readR2OverflowMap(r2, nbSnap, nbSpans, maxOverlayBytes, faults);
-        });
-        extraOverflow = new Map();
-        for (const part of neighborParts) {
-          for (const [k, v] of part.value) extraOverflow.set(k, v);
+          reader = new R2OverflowReader(r2, nbSnap, maxOverlayBytes, faults);
+          neighborReaders.set(nbRegion.regionId, reader);
+        }
+        const matchedKeys = remoteKeys.filter((k) => inSpan(nbRegion.span, k));
+        return reader.loadChunks(matchedKeys);
+      });
+      for (const part of parts) {
+        for (const [hex, val] of part.value) merged.set(hex, val);
+      }
+      return merged;
+    };
+
+    const collectNeededChunkKeys = (entries: readonly KvEntry[], raws: readonly RawRowValue[][]): Uint8Array[] => {
+      const keys: Uint8Array[] = [];
+      for (let eIdx = 0; eIdx < entries.length; eIdx++) {
+        const entry = entries[eIdx]!;
+        const raw = raws[eIdx]!;
+        // WHERE フィルタが参照する列がすべてインラインなら、落ちる行の TOAST チャンクは R2 から読まない。
+        if (filterOutIndices !== null && plan.filter) {
+          let inlineOnly = true;
+          const partial = new Array<import("../value").SqlValue>(plan.outputSlots.length).fill(null);
+          for (const outIdx of filterOutIndices) {
+            if (outIdx < 0 || outIdx >= plan.outputSlots.length) continue;
+            const v = rawSlotValueOrDefault(plan.table, raw, plan.outputSlots[outIdx]!);
+            if (isToastPointer(v)) {
+              inlineOnly = false;
+              break;
+            }
+            partial[outIdx] = v;
+          }
+          if (inlineOnly) {
+            try {
+              if (toSqliteBool(evalExprSync(plan.filter, partial, evalCtx)) !== true) continue;
+            } catch {
+              // 評価エラーは Coprocessor 側の正規エラー経路 (PartitionOutput) に任せる。
+            }
+          }
+        }
+        let slot16: number | undefined;
+        for (let i = 0; i < plan.outputSlots.length; i++) {
+          const v = rawSlotValueOrDefault(plan.table, raw, plan.outputSlots[i]!);
+          if (!isToastPointer(v)) continue;
+          if (slot16 === undefined) slot16 = decodeDataKeyHeader(entry.key)?.slot16 ?? 0;
+          for (let c = 0; c < v.chunkCount; c++) {
+            keys.push(encodeOverflowChunkKey(plan.table.tableId, slot16, v.blobId, c));
+          }
         }
       }
-    }
+      return keys;
+    };
+
     let repin = false;
     for (let attempt = 1; ; attempt++) {
       const snapshot = await captureSnapshot(this.services, region, at, spans, this.options, repin);
+      const localOverflow = new R2OverflowReader(r2, snapshot, maxOverlayBytes, faults);
       const output = new PartitionOutput(plan);
       try {
-        let chunks: AsyncIterable<SyncMvccReadable> | SyncMvccReadable[] = readR2Snapshot(r2, snapshot, {
+        let chunks: AsyncIterable<SnapshotEntries> | SnapshotEntries[] = readR2Snapshot(r2, snapshot, {
           spans,
           accepts,
-          includeOverflow: isTable,
-          extraOverflow,
           maxOverlayBytes,
           faults,
         });
         if (plan.reverse) {
-          const all: SyncMvccReadable[] = [];
+          const all: SnapshotEntries[] = [];
           for await (const chunk of chunks) all.unshift(chunk);
           chunks = all;
         }
-        for await (const chunk of chunks) if (!output.feed(chunk, spans, at.pinTs)) break;
+        for await (const chunk of chunks) {
+          if (!isTable || plan.outputSlots.length === 0 || chunk.entries.length === 0) {
+            if (!output.feed(chunk, spans, at.pinTs)) break;
+            continue;
+          }
+          // 塊内の本体行に TOAST ポインタが無ければ、overflow ページを 1 回も開かず直接渡す。
+          const raws: RawRowValue[][] = new Array(chunk.entries.length);
+          let hasToast = false;
+          for (let i = 0; i < chunk.entries.length; i++) {
+            const raw = decodeRawRow(chunk.entries[i]!.value);
+            raws[i] = raw;
+            if (!hasToast) {
+              for (let s = 0; s < plan.outputSlots.length; s++) {
+                if (isToastPointer(rawSlotValueOrDefault(plan.table, raw, plan.outputSlots[s]!))) {
+                  hasToast = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (!hasToast) {
+            if (!output.feed(chunk, spans, at.pinTs)) break;
+            continue;
+          }
+          // TOAST を含む塊は推定水和バイト予算 (<= 4 MiB) ごとの小塊に分けて読み込み、ピークメモリを抑える。
+          const slices: { start: number; end: number }[] = [];
+          if (!plan.reverse) {
+            let start = 0;
+            while (start < chunk.entries.length) {
+              let end = start;
+              let bytes = 0;
+              while (end < chunk.entries.length) {
+                const rowBytes = estimateHydratedRowBytes(raws[end]!, chunk.entries[end]!.value.byteLength, plan.outputSlots);
+                if (end > start && bytes + rowBytes > toastBudget) break;
+                bytes += rowBytes;
+                end++;
+              }
+              slices.push({ start, end });
+              start = end;
+            }
+          } else {
+            let end = chunk.entries.length;
+            while (end > 0) {
+              let start = end;
+              let bytes = 0;
+              while (start > 0) {
+                const rowBytes = estimateHydratedRowBytes(raws[start - 1]!, chunk.entries[start - 1]!.value.byteLength, plan.outputSlots);
+                if (start < end && bytes + rowBytes > toastBudget) break;
+                bytes += rowBytes;
+                start--;
+              }
+              slices.push({ start, end });
+              end = start;
+            }
+          }
+          let keepGoing = true;
+          for (const { start, end } of slices) {
+            const subEntries = chunk.entries.slice(start, end);
+            const subRaws = raws.slice(start, end);
+            const neededKeys = collectNeededChunkKeys(subEntries, subRaws);
+            let ovMap: Map<string, Uint8Array> | undefined;
+            if (neededKeys.length > 0) {
+              const localKeys: Uint8Array[] = [];
+              const remoteKeys: Uint8Array[] = [];
+              for (const k of neededKeys) {
+                if (inSpan(region.span, k)) localKeys.push(k);
+                else remoteKeys.push(k);
+              }
+              ovMap = localKeys.length > 0 ? await localOverflow.loadChunks(localKeys) : new Map();
+              if (remoteKeys.length > 0) {
+                const remoteMap = await fetchRemoteChunks(remoteKeys);
+                for (const [hex, val] of remoteMap) ovMap.set(hex, val);
+              }
+            }
+            if (!output.feed(new SnapshotEntries(at.pinTs, subEntries, ovMap), spans, at.pinTs)) {
+              keepGoing = false;
+              break;
+            }
+          }
+          if (!keepGoing) break;
+        }
         return { batches: output.finish() };
       } catch (e) {
         if (e instanceof SnapshotOverlayError && !repin) {

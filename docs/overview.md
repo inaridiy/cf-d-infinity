@@ -225,7 +225,8 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 |---|---|---|
 | One commit's writes to one Region (encoded keys and values across multi-part WAL) | 16 MiB (`MAX_REGION_COMMIT_BYTES`) | `src/storage/mvcc-store.ts` |
 | One raw KV entry / WAL part (fits inside one Durable Object SQLite value with headroom) | 2,000,000 bytes (`MAX_SINGLE_KV_OP_BYTES`) | `src/storage/backend.ts` |
-| One TEXT or BLOB column (automatically externalized via co-located TOAST over 64 KiB, or when a row exceeds 512 KiB) | 12 MiB (`MAX_TOAST_VALUE_BYTES`) | `src/codec/toast.ts` |
+| One TEXT or BLOB column (automatically externalized via co-located TOAST over 64 KiB, or when a row exceeds 512 KiB; primary-key columns stay inline) | 12 MiB (`MAX_TOAST_VALUE_BYTES`) | `src/codec/toast.ts` |
+| One TOAST hydration batch (Worker `batchGet` chunking and Tier-2 sub-batching) | `min(4 MiB, maxMemoryBytes / 4)` (`DEFAULT_TOAST_HYDRATION_BATCH_BYTES`) | `src/codec/toast.ts`, `src/exec/operators.ts`, `src/mpp/mpp-executor.ts` |
 | One index key (local, global, or unique) | 64 KiB (`MAX_INDEX_KEY_BYTES`) | `src/codec/index-entry.ts` |
 | Memory of one operator that holds rows: hash aggregate, top-N, window, materialized subquery result, `RETURNING` buffer | 32 MiB (`DEFAULT_MAX_OPERATOR_BYTES`) | `src/exec/` |
 | Result of one distributed query | 24 MiB (`MAX_RESULT_BYTES`) | `src/mpp/query-do.ts` |

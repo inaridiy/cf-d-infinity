@@ -1,4 +1,4 @@
-import { bytesEqual, bytesToHex, compareBytes, isOverflowKey, nextKeyAfter } from "../codec/key";
+import { bytesEqual, bytesToHex, compareBytes, isOverflowKey, isPureOverflowSpan, nextKeyAfter } from "../codec/key";
 import { decodeRow, encodeRow, mergeEncodedRows, uvarintSize } from "../codec/row";
 import type { KeySpan, KvEntry, SyncKvCursor, SyncMvccReadable, WriteOp } from "../contracts/phase1";
 import { ConflictError, ResourceLimitError, SnapshotTooOldError } from "../errors";
@@ -34,6 +34,8 @@ export interface StorageFaults {
   gcUnflushedTombstone?: boolean;
   /** Q11: DROP TABLE 掃除 (planSweep) で overflow_latest を飛ばす。 */
   dropSkipsOverflow?: boolean;
+  /** Q11 (P0-1): 範囲走査/検証で span.startKey のみで overflow_latest を誤選択する。 */
+  startKeyOnlyTableSelect?: boolean;
 }
 export interface StorageOptions {
   genMaxBatches?: number;
@@ -159,6 +161,19 @@ export function encodeBatch(ops: readonly WriteOp[]): Uint8Array {
   return batch;
 }
 
+/** `encodeBatchParts` と同一の単一 KV Op 上限・16 MiB コミット上限を割当ゼロで事前検証する (prepare 用)。 */
+export function validateBatchSize(ops: readonly WriteOp[]): void {
+  let totalPayload = 0;
+  for (const op of ops) {
+    const opBytes = encodedWriteOpBytes(op);
+    if (1 + opBytes > MAX_SINGLE_KV_OP_BYTES)
+      throw new ResourceLimitError("Region KV write exceeds single-value SQLite BLOB limit");
+    totalPayload += opBytes;
+    if (totalPayload > MAX_REGION_COMMIT_BYTES)
+      throw new ResourceLimitError("Region commit batch exceeds 16 MiB limit");
+  }
+}
+
 /**
  * 1 コミット分の WriteOp 列を、単一 BLOB 上限以下に収まる複数パート (`wal_<gen>(seq, part)`) へ分割して符号化する (Q11)。
  * - 空バッチでも 1 パート (`[0x00]`) を返し、全 `seq` に必ず `part = 0` が存在することを保つ。
@@ -233,13 +248,18 @@ export class MvccStore implements SyncMvccReadable {
         keep_until_ms INTEGER NOT NULL)`);
       db.exec(`CREATE TABLE IF NOT EXISTS snapshot_pins(pin_id TEXT, region_id TEXT, pin_ts BLOB NOT NULL,
         expires_at_ms INTEGER NOT NULL, sst_id TEXT, sst_seq INTEGER, PRIMARY KEY(pin_id,region_id))`);
-      // 既存 DO の自動移行: 旧 latest (seq 列なし) / 旧 wal_<g> (part 列なし) / overflow_undo_<g> 欠如を原子的に引き上げる。
-      if (this.meta("seq") !== undefined) {
+      // 既存 DO の自動移行: スキーマ版 2 未満の初回起動時のみ実行し、毎起動の PRAGMA 走査を避ける。
+      if (this.meta("seq") !== undefined && (this.meta("schema_v") as number | undefined) !== 2) {
         const latestCols = db.exec("PRAGMA table_info(latest)");
         if (!latestCols.some((c) => c.name === "seq")) {
           db.exec("ALTER TABLE latest ADD COLUMN seq INTEGER NOT NULL DEFAULT 0");
           // 未フラッシュ墓標を誤回収しないよう、既存の行は保守的に現在の seq 扱いとする。
           db.exec("UPDATE latest SET seq=?", this.seq);
+        }
+        // 旧版 DO の `tombstones(commit_ts)` 索引を `(commit_ts, seq)` へ張り替える。
+        const idxInfo = db.exec("PRAGMA index_info(tombstones)");
+        if (idxInfo.length > 0 && !idxInfo.some((c) => c.name === "seq")) {
+          db.exec("DROP INDEX tombstones");
         }
         for (let g = this.oldest, end = this.active; g <= end; g++) {
           const walCols = db.exec(`PRAGMA table_info(wal_${g})`);
@@ -255,12 +275,14 @@ export class MvccStore implements SyncMvccReadable {
             `CREATE TABLE IF NOT EXISTS overflow_undo_${g}(key BLOB, commit_ts BLOB, until_ts BLOB, deleted INTEGER, value BLOB, PRIMARY KEY(key,commit_ts))`,
           );
         }
+        this.setMeta("schema_v", 2);
       }
       // 生きた行は索引に載らないので、通常の書込を増やさずに、回収の対象だけを時刻順に引ける。
       db.exec("CREATE INDEX IF NOT EXISTS tombstones ON latest(commit_ts,seq) WHERE deleted=1");
       db.exec("CREATE INDEX IF NOT EXISTS overflow_tombstones ON overflow_latest(commit_ts,seq) WHERE deleted=1");
       if (this.meta("seq") === undefined) {
         for (const k of ["seq", "flushed_seq", "dropped_gen", "hlc_ceiling_ms"]) this.setMeta(k, 0);
+        this.setMeta("schema_v", 2);
         this.setMeta("lifecycle", "active");
         this.setMeta("low_water_ts", hlcZero);
         this.createGeneration(1);
@@ -558,9 +580,13 @@ export class MvccStore implements SyncMvccReadable {
     return row ? this.visible(row, ts, ov) : null;
   }
 
+  private spanUsesOverflowTable(span: KeySpan): boolean {
+    return this.faults.startKeyOnlyTableSelect ? isOverflowKey(span.startKey) : isPureOverflowSpan(span);
+  }
+
   openCursor(span: KeySpan, ts: HlcBytes, reverse = false): SyncKvCursor {
     this.assertReadable(ts);
-    const ov = isOverflowKey(span.startKey);
+    const ov = this.spanUsesOverflowTable(span);
     const tbl = ov ? "overflow_latest" : "latest";
     let { startKey, endKey } = span;
     let page: SqlRow[] = [];
@@ -603,7 +629,7 @@ export class MvccStore implements SyncMvccReadable {
   // 上限は参加 Region が全確定時刻を吸収してから発行した時計。従って最新だけで十分。
   changedKeySince(span: KeySpan, readTs: HlcBytes): Uint8Array | null {
     this.assertReadable(readTs);
-    const tbl = isOverflowKey(span.startKey) ? "overflow_latest" : "latest";
+    const tbl = this.spanUsesOverflowTable(span) ? "overflow_latest" : "latest";
     const row = this.db.exec(
       `SELECT key FROM ${tbl} WHERE key>=? AND key<? AND commit_ts>? LIMIT 1`,
       span.startKey,
@@ -624,7 +650,7 @@ export class MvccStore implements SyncMvccReadable {
    */
   uncertaintyConflict(span: KeySpan, readTs: HlcBytes, maxReadTs: HlcBytes): HlcBytes | null {
     this.assertReadable(readTs);
-    const ov = isOverflowKey(span.startKey);
+    const ov = this.spanUsesOverflowTable(span);
     const tbl = ov ? "overflow_latest" : "latest";
     const undoPrefix = ov ? "overflow_undo_" : "undo_";
     const { startKey, endKey } = span;
@@ -1083,9 +1109,12 @@ export class MvccStore implements SyncMvccReadable {
         for (const { key } of dead) this.db.exec(`DELETE FROM ${tbl} WHERE key=?`, key!);
         return dead.length;
       };
-      const mainRemoved = sweep("latest", limit);
-      const ovRemoved = sweep("overflow_latest", limit - mainRemoved);
-      return mainRemoved + ovRemoved;
+      // 本体と overflow に予算を公平配分し、余った枠を相手側へ回す (overflow 墓標の飢餓防止)。
+      const half = Math.max(1, Math.floor(limit / 2));
+      const mainFirst = sweep("latest", half);
+      const ovRemoved = sweep("overflow_latest", limit - mainFirst);
+      const mainExtra = mainFirst === half && mainFirst + ovRemoved < limit ? sweep("latest", limit - mainFirst - ovRemoved) : 0;
+      return mainFirst + ovRemoved + mainExtra;
     });
   }
 

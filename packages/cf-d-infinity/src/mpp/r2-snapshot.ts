@@ -10,7 +10,7 @@
 // Region 1 つ分の表はメモリに載らないことがある。pinTs で要る旧版と WAL だけを先に集め、最新版のページをキー順に流しながら
 // 重ねる。1 ページ分ずつ SyncMvccReadable として渡すので、Region の中と同じ Coprocessor がそのまま動く。
 
-import { bytesToHex, compareBytes, isOverflowKey } from "../codec/key";
+import { bytesToHex, compareBytes, isOverflowKey, nextKeyAfter } from "../codec/key";
 import type { KeySpan, KvEntry, RegionDescriptor, SyncMvccReadable } from "../contracts/phase1";
 import { ConflictError, ResourceLimitError, RetryableSplitError } from "../errors";
 import { compareHlc, type HlcBytes } from "../hlc";
@@ -208,10 +208,6 @@ export interface SnapshotScan {
   readonly spans: readonly KeySpan[];
   /** 表の区間にはローカル索引のエントリも並ぶ。計画が読まない種類のキーは、版を選ぶ前に除いてよい (Q6 の契約の 2)。 */
   readonly accepts?: (key: Uint8Array) => boolean;
-  /** true のとき spans 内の TOAST オーバーフローチャンク (`overflow_latest` / `overflow_undo` / WAL) も `get()` で解決できるようにする。 */
-  readonly includeOverflow?: boolean;
-  /** 敵対的 mid-slot16 分割で隣接 Region から補完したオーバーフローチャンク (`hex(key) -> bytes`)。 */
-  readonly extraOverflow?: ReadonlyMap<string, Uint8Array>;
   readonly maxOverlayBytes?: number;
   readonly faults?: MppFaults;
 }
@@ -219,10 +215,10 @@ export interface SnapshotScan {
 export class SnapshotOverlayError extends ResourceLimitError {}
 
 /** 可視の行だけをキー順に持つ、pinTs 専用の読取面。 */
-class SnapshotEntries implements SyncMvccReadable {
+export class SnapshotEntries implements SyncMvccReadable {
   constructor(
     private readonly pinTs: HlcBytes,
-    private readonly entries: readonly KvEntry[],
+    readonly entries: readonly KvEntry[],
     private readonly overflow?: ReadonlyMap<string, Uint8Array>,
   ) {}
   /** key 以上の最初の位置。 */
@@ -314,19 +310,17 @@ async function* inOrder<T, R>(items: readonly T[], load: (item: T) => Promise<R>
   }
 }
 
-/** spans の中で pinTs に見える行を、キー順の塊に分けて返す。塊どうしのキーの範囲は重ならない。 */
+/** spans の中で pinTs に見える本体行・索引行を、キー順の塊に分けて返す。塊どうしのキーの範囲は重ならない。 */
 export async function* readR2Snapshot(
   r2: R2BucketBackend,
   { regionId, pinTs, sst, r2FlushedSeq, tailSeq, tailEntries }: CapturedSnapshot,
   {
     spans,
     accepts = () => true,
-    includeOverflow = false,
-    extraOverflow,
     maxOverlayBytes = DEFAULT_MAX_OVERLAY_BYTES,
     faults = {},
   }: SnapshotScan,
-): AsyncGenerator<SyncMvccReadable> {
+): AsyncGenerator<SnapshotEntries> {
   const inAnySpan = (key: Uint8Array) => {
     let lo = 0;
     let hi = spans.length;
@@ -338,19 +332,15 @@ export async function* readR2Snapshot(
     return lo < spans.length && inSpan(spans[lo]!, key);
   };
   const wanted = (key: Uint8Array) => !isOverflowKey(key) && inAnySpan(key) && accepts(key);
-  const wantedOverflow = (key: Uint8Array) => includeOverflow && isOverflowKey(key) && inAnySpan(key);
-  // 確定結果のページと、spans に掛からない表や索引のページは開かない。
-  const pages = decodeSstIndex(sst.index).map((info, index) => ({ info, index })).filter((p) => pageOverlaps(p.info, spans));
+  // 確定結果のページと、spans に掛からない表や索引のページ、および overflow ページは開かない。
+  const pages = decodeSstIndex(sst.index)
+    .map((info, index) => ({ info, index }))
+    .filter((p) => (p.info.section === "latest" || p.info.section === "undo") && pageOverlaps(p.info, spans));
   const load = ({ index }: { index: number }) => readSstPage(r2, regionId, sst, index);
 
   const overlay = new Overlay(pinTs, maxOverlayBytes, faults);
-  const ovOverlay = includeOverflow ? new Overlay(pinTs, maxOverlayBytes, faults) : null;
   for await (const { undo } of inOrder(pages.filter((p) => p.info.section === "undo"), load))
     for (const v of undo) if (wanted(v.key)) overlay.add(v);
-  if (ovOverlay) {
-    for await (const { overflowUndo = [] } of inOrder(pages.filter((p) => p.info.section === "overflow_undo"), load))
-      for (const v of overflowUndo) if (wantedOverflow(v.key)) ovOverlay.add(v);
-  }
 
   let seq = sst.seq;
   const apply = (entry: (typeof tailEntries)[number] | undefined) => {
@@ -359,8 +349,6 @@ export async function* readR2Snapshot(
     if (compareHlc(entry.commitTs, pinTs) > 0) return;
     for (const op of decodeBatch(entry.batch)) {
       if (wanted(op.key)) overlay.add({ key: op.key, commitTs: entry.commitTs, value: op.kind === "put" ? op.value : null });
-      else if (ovOverlay && wantedOverflow(op.key))
-        ovOverlay.add({ key: op.key, commitTs: entry.commitTs, value: op.kind === "put" ? op.value : null });
     }
   };
   // オブジェクトどうしの範囲は重なり得る。重なった seq は中身が同じなので、既に重ねた分を飛ばす。
@@ -368,29 +356,6 @@ export async function* readR2Snapshot(
     for (const entry of entries) if (entry.seq > seq && entry.seq <= r2FlushedSeq) apply(entry);
   for (const entry of tailEntries) apply(entry);
   if (seq !== tailSeq) throw Error(`WAL gap in the snapshot of ${regionId}: ends at ${seq}, expected ${tailSeq}`);
-
-  let overflowMap: Map<string, Uint8Array> | undefined = extraOverflow ? new Map(extraOverflow) : undefined;
-  if (ovOverlay) {
-    const ovOver = ovOverlay.sorted();
-    const ovLatestPages = pages.filter((p) => p.info.section === "overflow_latest");
-    if (ovLatestPages.length || ovOver.length) {
-      overflowMap ??= new Map();
-      let ovAt = 0;
-      const emitOv = (key: Uint8Array, value: Uint8Array | null) => {
-        if (value) overflowMap!.set(bytesToHex(key), value);
-      };
-      for await (const { overflowLatest = [] } of inOrder(ovLatestPages, load)) {
-        for (const row of overflowLatest) {
-          if (!wantedOverflow(row.key)) continue;
-          for (; ovAt < ovOver.length && compareBytes(ovOver[ovAt]!.key, row.key) < 0; ovAt++)
-            emitOv(ovOver[ovAt]!.key, ovOverlay.visible(undefined, ovOver[ovAt]));
-          const same = ovAt < ovOver.length && compareBytes(ovOver[ovAt]!.key, row.key) === 0 ? ovOver[ovAt++] : undefined;
-          emitOv(row.key, ovOverlay.visible(row, same));
-        }
-      }
-      for (; ovAt < ovOver.length; ovAt++) emitOv(ovOver[ovAt]!.key, ovOverlay.visible(undefined, ovOver[ovAt]));
-    }
-  }
 
   const over = overlay.sorted();
   let at = 0;
@@ -408,57 +373,120 @@ export async function* readR2Snapshot(
       emit(row.key, overlay.visible(row, same));
     }
     for (; at < over.length && (!last || compareBytes(over[at]!.key, last) <= 0); at++) emit(over[at]!.key, overlay.visible(undefined, over[at]));
-    return new SnapshotEntries(pinTs, entries, overflowMap);
+    return new SnapshotEntries(pinTs, entries);
   };
   for await (const { latest } of inOrder(pages.filter((p) => p.info.section === "latest"), load)) yield merge(latest, latest.at(-1)!.key);
   yield merge([], null);
 }
 
-/** 敵対的 mid-slot16 分割時に隣接 Region のスナップショットから特定オーバーフロー区間だけを取り出す。 */
-export async function readR2OverflowMap(
-  r2: R2BucketBackend,
-  snapshot: CapturedSnapshot,
-  spans: readonly KeySpan[],
-  maxOverlayBytes = DEFAULT_MAX_OVERLAY_BYTES,
-  faults: MppFaults = {},
-): Promise<Map<string, Uint8Array>> {
-  const { regionId, pinTs, sst, r2FlushedSeq, tailSeq, tailEntries } = snapshot;
-  const inAnySpan = (key: Uint8Array) => isOverflowKey(key) && spans.some((s) => inSpan(s, key));
-  const pages = decodeSstIndex(sst.index).map((info, index) => ({ info, index })).filter((p) => pageOverlaps(p.info, spans));
-  const load = ({ index }: { index: number }) => readSstPage(r2, regionId, sst, index);
+/** `R2OverflowReader` の `.sst` ページキャッシュ上限 (小バッチ間で同一ページを再利用しつつピークメモリを抑える)。 */
+const MAX_CACHED_OVERFLOW_SST_PAGES = 8;
 
-  const ovOverlay = new Overlay(pinTs, maxOverlayBytes, faults);
-  for await (const { overflowUndo = [] } of inOrder(pages.filter((p) => p.info.section === "overflow_undo"), load))
-    for (const v of overflowUndo) if (inAnySpan(v.key)) ovOverlay.add(v);
+/**
+ * Tier-2 MPP 用の遅延・ポインタ駆動オーバーフロー読取器 (P1-1・P1-2(a)・P3-3 統一層)。
+ * - 構築時は R2 GET を 0 回しか行わず、TOAST 列を要求しない問合せでは overflow `.sst` ページを一切開かない。
+ * - `loadChunks(keys)` は本体走査区間ではなく `ToastPointer` が指す正確なチャンクキー群と重なるページだけを読むため、
+ *   狭域 PK / `IN` 走査や敵対的 mid-`slot16` 分割でも同一 `pinTs` で欠損なく解決できる。
+ */
+export class R2OverflowReader {
+  private readonly ovLatestPages: readonly { readonly info: ReturnType<typeof decodeSstIndex>[number]; readonly index: number }[];
+  private readonly ovUndoPages: readonly { readonly info: ReturnType<typeof decodeSstIndex>[number]; readonly index: number }[];
+  private walLoaded = false;
+  private walOverlay: Map<string, Version> | null = null;
+  private readonly latestPageCache = new Map<number, readonly LatestRow[]>();
 
-  let seq = sst.seq;
-  const apply = (entry: (typeof tailEntries)[number] | undefined) => {
-    if (entry?.seq !== seq + 1) throw Error(`WAL gap in the snapshot of ${regionId}: expected ${seq + 1}, got ${entry?.seq}`);
-    seq = entry.seq;
-    if (compareHlc(entry.commitTs, pinTs) > 0) return;
-    for (const op of decodeBatch(entry.batch))
-      if (inAnySpan(op.key)) ovOverlay.add({ key: op.key, commitTs: entry.commitTs, value: op.kind === "put" ? op.value : null });
-  };
-  for await (const entries of inOrder(await walSegments(r2, regionId, sst.seq, r2FlushedSeq), (s) => readWalSegment(r2, s)))
-    for (const entry of entries) if (entry.seq > seq && entry.seq <= r2FlushedSeq) apply(entry);
-  for (const entry of tailEntries) apply(entry);
-  if (seq !== tailSeq) throw Error(`WAL gap in the snapshot of ${regionId}: ends at ${seq}, expected ${tailSeq}`);
+  constructor(
+    private readonly r2: R2BucketBackend,
+    private readonly snapshot: CapturedSnapshot,
+    private readonly maxOverlayBytes = DEFAULT_MAX_OVERLAY_BYTES,
+    private readonly faults: MppFaults = {},
+  ) {
+    const indexed = decodeSstIndex(snapshot.sst.index).map((info, index) => ({ info, index }));
+    this.ovLatestPages = indexed.filter((p) => p.info.section === "overflow_latest");
+    this.ovUndoPages = indexed.filter((p) => p.info.section === "overflow_undo");
+  }
 
-  const out = new Map<string, Uint8Array>();
-  const ovOver = ovOverlay.sorted();
-  let ovAt = 0;
-  const emit = (key: Uint8Array, value: Uint8Array | null) => {
-    if (value) out.set(bytesToHex(key), value);
-  };
-  for await (const { overflowLatest = [] } of inOrder(pages.filter((p) => p.info.section === "overflow_latest"), load)) {
-    for (const row of overflowLatest) {
-      if (!inAnySpan(row.key)) continue;
-      for (; ovAt < ovOver.length && compareBytes(ovOver[ovAt]!.key, row.key) < 0; ovAt++)
-        emit(ovOver[ovAt]!.key, ovOverlay.visible(undefined, ovOver[ovAt]));
-      const same = ovAt < ovOver.length && compareBytes(ovOver[ovAt]!.key, row.key) === 0 ? ovOver[ovAt++] : undefined;
-      emit(row.key, ovOverlay.visible(row, same));
+  private async ensureWalLoaded(): Promise<void> {
+    if (this.walLoaded) return;
+    this.walLoaded = true;
+    const { regionId, pinTs, sst, r2FlushedSeq, tailSeq, tailEntries } = this.snapshot;
+    if (sst.seq === tailSeq) return;
+    const overlay = new Overlay(pinTs, this.maxOverlayBytes, this.faults);
+    let seq = sst.seq;
+    const apply = (entry: (typeof tailEntries)[number] | undefined) => {
+      if (entry?.seq !== seq + 1) throw Error(`WAL gap in the snapshot of ${regionId}: expected ${seq + 1}, got ${entry?.seq}`);
+      seq = entry.seq;
+      if (compareHlc(entry.commitTs, pinTs) > 0) return;
+      for (const op of decodeBatch(entry.batch)) {
+        if (isOverflowKey(op.key)) {
+          overlay.add({ key: op.key, commitTs: entry.commitTs, value: op.kind === "put" ? op.value : null });
+        }
+      }
+    };
+    for await (const entries of inOrder(await walSegments(this.r2, regionId, sst.seq, r2FlushedSeq), (s) => readWalSegment(this.r2, s)))
+      for (const entry of entries) if (entry.seq > seq && entry.seq <= r2FlushedSeq) apply(entry);
+    for (const entry of tailEntries) apply(entry);
+    if (seq !== tailSeq) throw Error(`WAL gap in the snapshot of ${regionId}: ends at ${seq}, expected ${tailSeq}`);
+    const sorted = overlay.sorted();
+    if (sorted.length > 0) {
+      this.walOverlay = new Map(sorted.map((v) => [bytesToHex(v.key), v]));
     }
   }
-  for (; ovAt < ovOver.length; ovAt++) emit(ovOver[ovAt]!.key, ovOverlay.visible(undefined, ovOver[ovAt]));
-  return out;
+
+  private async loadLatestPage(index: number): Promise<readonly LatestRow[]> {
+    const cached = this.latestPageCache.get(index);
+    if (cached) return cached;
+    const page = await readSstPage(this.r2, this.snapshot.regionId, this.snapshot.sst, index);
+    const rows = page.overflowLatest ?? [];
+    if (this.latestPageCache.size >= MAX_CACHED_OVERFLOW_SST_PAGES) {
+      const oldest = this.latestPageCache.keys().next().value;
+      if (oldest !== undefined) this.latestPageCache.delete(oldest);
+    }
+    this.latestPageCache.set(index, rows);
+    return rows;
+  }
+
+  /** 指定されたオーバーフローチャンクキー群だけを `pinTs` 時点で解決して返す。 */
+  async loadChunks(keys: readonly Uint8Array[]): Promise<Map<string, Uint8Array>> {
+    const out = new Map<string, Uint8Array>();
+    if (keys.length === 0) return out;
+    const { regionId, pinTs, sst } = this.snapshot;
+
+    const uniqueByHex = new Map<string, Uint8Array>();
+    for (const k of keys) uniqueByHex.set(bytesToHex(k), k);
+    const sortedKeys = [...uniqueByHex.values()].sort(compareBytes);
+    const keySpans: KeySpan[] = sortedKeys.map((k) => ({ startKey: k, endKey: nextKeyAfter(k) }));
+
+    await this.ensureWalLoaded();
+    const ovOverlay = new Overlay(pinTs, this.maxOverlayBytes, this.faults);
+    if (this.walOverlay) {
+      for (const hex of uniqueByHex.keys()) {
+        const v = this.walOverlay.get(hex);
+        if (v) ovOverlay.add(v);
+      }
+    }
+    const undoPages = this.ovUndoPages.filter((p) => pageOverlaps(p.info, keySpans));
+    for await (const { overflowUndo = [] } of inOrder(undoPages, ({ index }) => readSstPage(this.r2, regionId, sst, index))) {
+      for (const v of overflowUndo) if (uniqueByHex.has(bytesToHex(v.key))) ovOverlay.add(v);
+    }
+
+    const overByHex = new Map<string, Version>(ovOverlay.sorted().map((v) => [bytesToHex(v.key), v]));
+    const latestPages = this.ovLatestPages.filter((p) => pageOverlaps(p.info, keySpans));
+    const seenInLatest = new Set<string>();
+    for await (const rows of inOrder(latestPages, ({ index }) => this.loadLatestPage(index))) {
+      for (const row of rows) {
+        const hex = bytesToHex(row.key);
+        if (!uniqueByHex.has(hex)) continue;
+        seenInLatest.add(hex);
+        const val = ovOverlay.visible(row, overByHex.get(hex));
+        if (val) out.set(hex, val);
+      }
+    }
+    for (const [hex, v] of overByHex) {
+      if (seenInLatest.has(hex)) continue;
+      const val = ovOverlay.visible(undefined, v);
+      if (val) out.set(hex, val);
+    }
+    return out;
+  }
 }

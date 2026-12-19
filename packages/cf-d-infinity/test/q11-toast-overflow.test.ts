@@ -3,16 +3,26 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import type { CoprocessorPlanBase } from "../src/contracts/phase1";
+import type { CoprocessorPlanBase, TxnClient } from "../src/contracts/phase1";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
-import { encodeDataSlotPrefix, encodeOverflowChunkKey, slot16Of } from "../src/codec/key";
+import { fromRows } from "../src/batch";
+import {
+  decodeDataKeyHeader,
+  encodeDataSlotPrefix,
+  encodeOverflowChunkKey,
+  encodeOverflowSlotSpan,
+  slot16Of,
+} from "../src/codec/key";
+import { decodeRawRow, isToastPointer } from "../src/codec/row";
 import { ResourceLimitError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
 import { compareHlc, encodeHlc } from "../src/hlc";
+import { encodeExchange } from "../src/mpp/exchange";
 import { buildRegionSst, flushRegionWalToR2 } from "../src/r2/wal-sst";
 import { MvccStore } from "../src/storage/mvcc-store";
 import { sqlBlob, sqlInt, sqlText, type SqlValue } from "../src/value";
+import { adversarialOverflowCuts } from "./sim/region-cuts";
 import { SimCluster, type Faults } from "./sim/sim-cluster";
 import { SqliteBackend } from "./sim/sqlite-backend";
 
@@ -498,6 +508,339 @@ describe("DINF-R3b TOAST オラクル", () => {
       db.close();
     }
   });
+
+  it("Bundle A P0-1: overflow キー境界 (kind=1 / overflow 先頭 / チャンク途中 / 二重 overflow 分割) でも範囲走査・DML・backfill が SQLite と完全一致する", async () => {
+    const N = 40;
+    for (const cutKind of [0, 1, 2] as const) {
+      const c = new SimCluster({ regions: 1, coprocessorRunner: runV2Coprocessor });
+      try {
+        await c.run(
+          (async () => {
+            const sql = new SqlEngine(c.client);
+            await sql.run("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, body TEXT)");
+            for (let i = 1; i <= N; i++) {
+              await sql.run("INSERT INTO docs VALUES (?, ?, 'small')", [sqlInt(BigInt(i)), sqlText(`t${i}`)]);
+            }
+            const bigBody = "L".repeat(700_000);
+            await sql.run("INSERT INTO docs VALUES (1000, 'big', ?)", [sqlText(bigBody)]);
+            const tableId = c.meta.getCatalog().tablesByFoldedName.get("docs")!.tableId;
+            const slots = Array.from({ length: N }, (_, i) => ({
+              id: i + 1,
+              slot: slot16Of(sqlInt(BigInt(i + 1))),
+            })).sort((a, b) => a.slot - b.slot);
+            const cutSlot = slots[5]!.slot;
+            const cuts = adversarialOverflowCuts(tableId, cutSlot);
+            await c.splitter().splitRegion("r0", cuts[cutKind]!, `split-ov-${cutKind}`);
+            // 二重 overflow 分割 (overflow 先頭とチャンク 1 の両方で切って純粋 overflow Region を作る) も検証。
+            if (cutKind === 1) {
+              const rightRegion = c.meta.routes()[1]!.regionId;
+              await c.splitter().splitRegion(rightRegion, cuts[2]!, "split-ov-double");
+              expect(c.meta.routes().length).toBe(3);
+            }
+
+            expect((await sql.run("SELECT count(*) FROM docs")).rows).toEqual([[sqlInt(BigInt(N + 1))]]);
+            expect((await sql.run("SELECT id FROM docs ORDER BY id")).rows.length).toBe(N + 1);
+            expect((await sql.run("SELECT length(body) FROM docs WHERE id = 1000")).rows).toEqual([[sqlInt(700_000n)]]);
+
+            // UPDATE とオンライン CREATE INDEX backfill も全行に届く。
+            const upd = await sql.run("UPDATE docs SET title = 'updated' WHERE id <= 40");
+            expect(upd.changes).toBe(N);
+            await sql.run("CREATE INDEX idx_docs_title ON docs (title)");
+            expect((await sql.run("SELECT count(*) FROM docs WHERE title = 'updated'")).rows).toEqual([[sqlInt(BigInt(N))]]);
+          })(),
+        );
+      } finally {
+        c.close();
+      }
+    }
+  }, 60_000);
+
+  it("Bundle A P1-1 & P1-2(a): Tier-2 MPP が狭域 PK / IN 走査で TOAST を正しく読み、非 TOAST 問合せは overflow .sst ページを 0 回しか読まない", async () => {
+    const c = new SimCluster({ regions: 1, coprocessorRunner: runV2Coprocessor });
+    try {
+      await c.run(
+        (async () => {
+          const sql = new SqlEngine(c.client);
+          await sql.run("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, body TEXT)");
+          const N = 12;
+          for (let i = 1; i <= N; i++) {
+            await sql.run("INSERT INTO docs VALUES (?, ?, ?)", [
+              sqlInt(BigInt(i)),
+              sqlText(`t${i}`),
+              sqlText(String(i % 10).repeat(1_500_000)),
+            ]);
+          }
+          for (const { regionId } of c.meta.routes()) {
+            await flushRegionWalToR2(c.rpc, c.r2, regionId);
+            await buildRegionSst(c.rpc, c.r2, regionId, c.rt.uuid(), 512 * 1024);
+          }
+          const mpp = c.mpp();
+
+          // 非 TOAST 問合せ: overflow_latest ページ (36+ ページ) を一切読まない (R2 GET <= 4 回程度)。
+          const beforeCount = c.r2.counts.get;
+          expect((await mpp.run("SELECT count(*) FROM docs")).rows).toEqual([[sqlInt(12n)]]);
+          const countGets = c.r2.counts.get - beforeCount;
+          expect(countGets).toBeLessThanOrEqual(4);
+
+          const beforeMeta = c.r2.counts.get;
+          const metaRows = (await mpp.run("SELECT id, title FROM docs ORDER BY id")).rows;
+          expect(metaRows.length).toBe(12);
+          expect(c.r2.counts.get - beforeMeta).toBeLessThanOrEqual(4);
+
+          // 狭域 PK 点読取・IN 走査: 同一 slot16 の overflow チャンクをポインタから引き当て成功する。
+          const beforePoint = c.r2.counts.get;
+          expect((await mpp.run("SELECT id, length(body) FROM docs WHERE id = 3")).rows).toEqual([
+            [sqlInt(3n), sqlInt(1_500_000n)],
+          ]);
+          // 1 行 (3 チャンク) だけ読むので全 36+ ページは開かない。
+          expect(c.r2.counts.get - beforePoint).toBeLessThanOrEqual(8);
+
+          expect((await mpp.run("SELECT id, length(body) FROM docs WHERE id IN (5, 7) ORDER BY id")).rows).toEqual([
+            [sqlInt(5n), sqlInt(1_500_000n)],
+            [sqlInt(7n), sqlInt(1_500_000n)],
+          ]);
+
+          // 全行集約も Tier-1 と一致。
+          expect((await mpp.run("SELECT count(*), sum(length(body)) FROM docs")).rows).toEqual([
+            [sqlInt(12n), sqlInt(18_000_000n)],
+          ]);
+        })(),
+      );
+    } finally {
+      c.close();
+    }
+  }, 120_000);
+
+  it("Bundle A P1-2(b) & Audit 1 P2-1: Worker 側 TOAST 水和 (TableScan / IndexLookup / IndexLookupJoin) は 1 回の batchGet 返却量を予算以下に抑える", async () => {
+    const c = new SimCluster({ regions: 4, coprocessorRunner: runV2Coprocessor });
+    try {
+      await c.run(
+        (async () => {
+          const loader = new SqlEngine(c.client);
+          await loader.run("CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER)");
+          await loader.run("CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, body TEXT)");
+          await loader.run("CREATE INDEX b_k ON b (k)");
+          await loader.run("INSERT INTO a VALUES (1, 7)");
+          const body = "x".repeat(1024 * 1024); // 1 MiB × 24 行 = 24 MiB
+          for (let i = 1; i <= 24; i++) {
+            await loader.run("INSERT INTO b VALUES (?, 7, ?)", [sqlInt(BigInt(i)), sqlText(body)]);
+          }
+
+          const measure = async (q: string, maxMemoryBytes: number, disableOptimizations = false) => {
+            const stat = { maxCallBytes: 0, totalBytes: 0, calls: 0 };
+            const base = c.newClient();
+            const wrapped: TxnClient = new Proxy(base, {
+              get(target, prop) {
+                if (prop === "begin") {
+                  return async (...args: Parameters<TxnClient["begin"]>) => {
+                    const h = await target.begin(...args);
+                    return new Proxy(h, {
+                      get(ht, hp) {
+                        if (hp === "batchGet") {
+                          return async (keys: readonly Uint8Array[], opts?: { readonly recordReadSpan?: boolean }) => {
+                            const res = await ht.batchGet(keys, opts);
+                            let bytes = 0;
+                            for (const v of res) bytes += v?.byteLength ?? 0;
+                            stat.calls++;
+                            stat.totalBytes += bytes;
+                            if (bytes > stat.maxCallBytes) stat.maxCallBytes = bytes;
+                            return res;
+                          };
+                        }
+                        const v = Reflect.get(ht, hp, ht);
+                        return typeof v === "function" ? v.bind(ht) : v;
+                      },
+                    });
+                  };
+                }
+                const v = Reflect.get(target, prop, target);
+                return typeof v === "function" ? v.bind(target) : v;
+              },
+            });
+            const eng = new SqlEngine(wrapped, { maxMemoryBytes, disableOptimizations });
+            const res = await eng.run(q);
+            return { res, stat };
+          };
+
+          // 1. IndexLookupJoin (maxMemoryBytes = 8 MiB -> budget = 2 MiB)
+          const j1 = await measure("SELECT a.id, b.id, length(b.body) FROM a JOIN b ON b.k = a.x WHERE a.id = 1", 8 * 1024 * 1024);
+          expect(j1.res.rows.length).toBe(24);
+          expect(j1.stat.maxCallBytes).toBeLessThanOrEqual(2 * 1024 * 1024 + 64 * 1024);
+
+          // 2. IndexLookupJoin + LIMIT 1: 1 行しか返さないのに 24 MiB 読まない。
+          const jLimit = await measure(
+            "SELECT a.id, b.id, length(b.body) FROM a JOIN b ON b.k = a.x WHERE a.id = 1 LIMIT 1",
+            32 * 1024 * 1024,
+          );
+          expect(jLimit.res.rows.length).toBe(1);
+          expect(jLimit.stat.totalBytes).toBeLessThanOrEqual(4 * 1024 * 1024 + 64 * 1024);
+
+          // 3. 単表 IndexLookup (maxMemoryBytes = 32 MiB -> budget = 4 MiB)
+          const idx = await measure("SELECT id, length(body) FROM b WHERE k = 7", 32 * 1024 * 1024);
+          expect(idx.res.rows.length).toBe(24);
+          expect(idx.stat.maxCallBytes).toBeLessThanOrEqual(4 * 1024 * 1024 + 64 * 1024);
+
+          // 4. Worker TableScan (disableOptimizations = true -> TableScanOperator 経路、LIMIT 1)
+          const scan = await measure("SELECT id, length(body) FROM b LIMIT 1", 8 * 1024 * 1024, true);
+          expect(scan.res.rows.length).toBe(1);
+          expect(scan.stat.maxCallBytes).toBeLessThanOrEqual(2 * 1024 * 1024 + 64 * 1024);
+          expect(scan.stat.totalBytes).toBeLessThanOrEqual(4 * 1024 * 1024 + 64 * 1024);
+        })(),
+      );
+    } finally {
+      c.close();
+    }
+  }, 120_000);
+
+  it("Bundle A P1-2(c): Coprocessor は WHERE フィルタで落ちる行の TOAST チャンクを水和しない", async () => {
+    const c = new SimCluster({ regions: 1, coprocessorRunner: runV2Coprocessor });
+    try {
+      await c.run(
+        (async () => {
+          const sql = new SqlEngine(c.client);
+          await sql.run("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, body TEXT)");
+          for (let i = 1; i <= 12; i++) {
+            await sql.run("INSERT INTO docs VALUES (?, ?, ?)", [
+              sqlInt(BigInt(i)),
+              sqlText(`t${i}`),
+              sqlText(String(i % 10).repeat(1_500_000)),
+            ]);
+          }
+          const db = (c as unknown as { nodes: Map<string, { db: SqliteBackend }> }).nodes.get("r0")!.db;
+          let ovSelects = 0;
+          const origExec = db.exec.bind(db);
+          db.exec = ((q: string, ...args: unknown[]) => {
+            if (q.includes("FROM overflow_latest")) ovSelects++;
+            return origExec(q, ...(args as Parameters<SqliteBackend["exec"]> extends [string, ...infer R] ? R : never));
+          }) as SqliteBackend["exec"];
+          try {
+            const res = await sql.run("SELECT length(body) FROM docs WHERE title = 't7'");
+            expect(res.rows).toEqual([[sqlInt(1_500_000n)]]);
+            // 1.5 MB = 3 チャンクだけ読む (12 行全水和 = 36 チャンクではない)。
+            expect(ovSelects).toBe(3);
+          } finally {
+            db.exec = origExec;
+          }
+        })(),
+      );
+    } finally {
+      c.close();
+    }
+  }, 60_000);
+
+  it("Bundle A P2-1: WITHOUT ROWID 表で行閾値 512 KiB を超えても主キー列は外部化されず CREATE INDEX が SQLite と一致する", async () => {
+    const ref = new DatabaseSync(":memory:");
+    const c = new SimCluster({ regions: 1, coprocessorRunner: runV2Coprocessor });
+    try {
+      await c.run(
+        (async () => {
+          const sql = new SqlEngine(c.client);
+          const cols = Array.from({ length: 14 }, (_, i) => `c${i} TEXT`).join(", ");
+          const ddl = `CREATE TABLE w (k TEXT PRIMARY KEY, meta TEXT, ${cols}) WITHOUT ROWID`;
+          ref.exec(ddl);
+          await sql.run(ddl);
+          const k = "K".repeat(50_000);
+          const vals = [k, "m", ...Array.from({ length: 14 }, (_, i) => String.fromCharCode(97 + i).repeat(40_000))];
+          const ph = vals.map(() => "?").join(",");
+          ref.prepare(`INSERT INTO w VALUES (${ph})`).run(...vals);
+          await sql.run(`INSERT INTO w VALUES (${ph})`, vals.map((v) => sqlText(v)));
+
+          // 主キー列 (slot 0) は本体行にインラインのまま残る。
+          const db = (c as unknown as { nodes: Map<string, { db: SqliteBackend }> }).nodes.get("r0")!.db;
+          for (const r of db.exec("SELECT key, value FROM latest WHERE deleted=0")) {
+            const h = decodeDataKeyHeader(r.key as Uint8Array);
+            if (!h || h.kind !== 0) continue;
+            const raw = decodeRawRow(r.value as Uint8Array);
+            expect(isToastPointer(raw[0]!)).toBe(false);
+          }
+
+          ref.exec("UPDATE w SET meta = 'm2'");
+          await sql.run("UPDATE w SET meta = 'm2'");
+          ref.exec("CREATE INDEX w_meta ON w(meta)");
+          await sql.run("CREATE INDEX w_meta ON w(meta)");
+          ref.exec("CREATE UNIQUE INDEX w_c0 ON w(c0)");
+          await sql.run("CREATE UNIQUE INDEX w_c0 ON w(c0)");
+          expect((await sql.run("SELECT length(k), meta FROM w WHERE meta = 'm2'")).rows).toEqual([
+            [sqlInt(50_000n), sqlText("m2")],
+          ]);
+          expect((await sql.run(`SELECT length(k), meta FROM w WHERE c0 = '${"a".repeat(40_000)}'`)).rows).toEqual([
+            [sqlInt(50_000n), sqlText("m2")],
+          ]);
+        })(),
+      );
+    } finally {
+      c.close();
+      ref.close();
+    }
+  }, 60_000);
+
+  it("Bundle A P2-2: encodeExchange は余剰容量を持たない実寸 Uint8Array を返す (構造化複製での倍増防止)", () => {
+    const big = fromRows([[sqlText("Z".repeat(2_000_000))]]);
+    const encoded = encodeExchange({
+      from: { queryId: "q1", stageId: 0, taskId: 0, attemptId: "a1" },
+      batches: [big],
+    });
+    expect(encoded.byteOffset).toBe(0);
+    expect(encoded.byteLength).toBe(encoded.buffer.byteLength);
+  });
+
+  it("Bundle A P3-1/P3-2: 旧 tombstones(commit_ts) 索引が (commit_ts,seq) へ移行され、gcTombstones は本体連続削除下でも overflow を飢餓させない", () => {
+    const db = new SqliteBackend();
+    try {
+      db.exec("CREATE TABLE meta_state(k TEXT PRIMARY KEY, v BLOB)");
+      db.exec(
+        "CREATE TABLE latest(key BLOB PRIMARY KEY, commit_ts BLOB NOT NULL, born_ts BLOB NOT NULL, deleted INTEGER NOT NULL, value BLOB)",
+      );
+      db.exec("CREATE INDEX tombstones ON latest(commit_ts) WHERE deleted=1");
+      db.exec("CREATE TABLE undo_1(key BLOB, commit_ts BLOB, until_ts BLOB, deleted INTEGER, value BLOB, PRIMARY KEY(key,commit_ts))");
+      db.exec("CREATE TABLE wal_1(seq INTEGER PRIMARY KEY, commit_ts BLOB NOT NULL, batch BLOB NOT NULL, tx_id TEXT)");
+      for (const [k, v] of [
+        ["seq", 0],
+        ["flushed_seq", 0],
+        ["dropped_gen", 0],
+        ["active_gen", 1],
+        ["gen_start", 1],
+        ["hlc_ceiling_ms", 0],
+        ["lifecycle", "active"],
+        ["low_water_ts", encodeHlc(0, 0)],
+      ] as const) {
+        db.exec("INSERT INTO meta_state VALUES(?,?)", k, v);
+      }
+
+      const store = new MvccStore(db, { genMaxBatches: 2 });
+      const idxCols = db.exec("PRAGMA index_info(tombstones)").map((r) => r.name);
+      expect(idxCols).toEqual(["commit_ts", "seq"]);
+
+      // 本体 10 件・overflow 10 件の削除墓標を作り、limit=6 でも両側が公平に回収されることを確認。
+      const blobId = new Uint8Array(16);
+      blobId[15] = 9;
+      const t1 = encodeHlc(100, 0);
+      const t2 = encodeHlc(200, 0);
+      const t3 = encodeHlc(300, 0);
+      const puts = [];
+      const dels = [];
+      for (let i = 0; i < 10; i++) {
+        const mk = new Uint8Array([0x64, 0, 0, 0, 1, 0, i, 0, 0, 0, 0, i]);
+        const ok = encodeOverflowChunkKey(1, 0, blobId, i);
+        puts.push({ kind: "put" as const, key: mk, value: new Uint8Array([i]) });
+        puts.push({ kind: "put" as const, key: ok, value: new Uint8Array([i]) });
+        dels.push({ kind: "delete" as const, key: mk });
+        dels.push({ kind: "delete" as const, key: ok });
+      }
+      store.applyCommitBatch(t1, puts);
+      store.applyCommitBatch(t2, dels);
+      store.applyCommitBatch(t3, [{ kind: "put", key: new Uint8Array([0x64, 0, 0, 0, 1, 0, 99, 0, 0, 0, 0, 1]), value: new Uint8Array([1]) }]);
+      store.markWalFlushed(store.seq);
+      expect(store.gcOldestGeneration(t2, null)).toBe(true);
+      expect(store.gcTombstones(6)).toBe(6);
+      const remMain = db.exec("SELECT count(*) AS n FROM latest WHERE deleted=1")[0]!.n as number;
+      const remOv = db.exec("SELECT count(*) AS n FROM overflow_latest WHERE deleted=1")[0]!.n as number;
+      expect(remMain).toBe(7);
+      expect(remOv).toBe(7);
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("Q11 TOAST の故障スイッチ", () => {
@@ -526,5 +869,16 @@ describe("Q11 TOAST の故障スイッチ", () => {
     expect(liveOverflowCount(c)).toBeGreaterThan(0);
     await sql.run("DROP TABLE big");
     return { noOrphanOverflow: liveOverflowCount(c) === 0 };
+  });
+
+  replay("startKeyOnlyTableSelect", async (c) => {
+    const sql = new SqlEngine(c.client);
+    await sql.run("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT)");
+    for (let i = 1; i <= 20; i++) await sql.run("INSERT INTO docs VALUES (?, ?)", [sqlInt(BigInt(i)), sqlText(`t${i}`)]);
+    const tableId = c.meta.getCatalog().tablesByFoldedName.get("docs")!.tableId;
+    const slots = Array.from({ length: 20 }, (_, i) => slot16Of(sqlInt(BigInt(i + 1)))).sort((a, b) => a - b);
+    await c.splitter().splitRegion("r0", encodeOverflowSlotSpan(tableId, slots[3]!).startKey, "fault-split-ov");
+    const cnt = (await sql.run("SELECT count(*) FROM docs")).rows[0]![0]!;
+    return { rangeScanExact: cnt !== null && cnt.tag === "int" && cnt.value === 20n };
   });
 });

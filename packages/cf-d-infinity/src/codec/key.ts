@@ -598,6 +598,19 @@ export function encodeOverflowSlotSpan(tableId: number, slot16: number): KeySpan
 }
 
 /**
+ * 区間 `[startKey, endKey)` の全キーが単一 `(tableId, slot16)` のオーバーフロー空間 (`kind = 0xffff_ffff`) に
+ * 収まるかを判定する (K_main ⊔ K_overflow の単一判定規則、規則 1 / Q11)。
+ * - Region 境界が overflow キー上に置かれても、後続 slot16 の本体行を含む区間は `false` となり本体表 (`latest`) を読む。
+ * - 単一チャンクの点区間・特定 `blobId` 区間・単一 `slot16` の overflow 区間だけが `true` となる。
+ */
+export function isPureOverflowSpan(span: KeySpan): boolean {
+  const h = decodeDataKeyHeader(span.startKey);
+  if (!h || h.kind !== DATA_KIND_OVERFLOW) return false;
+  const ovEnd = encodeOverflowSlotSpan(h.tableId, h.slot16).endKey;
+  return compareBytes(span.endKey, ovEnd) <= 0;
+}
+
+/**
  * Region 境界 `key` が表 `tableId` の 1 つの `slot16` の途中 (本体行 `kind=0` とオーバーフロー `kind=0xffff_ffff` の間) を
  * 割っているかを判定する。slot16 境界 (`length <= 7` または `length === 11 && kind === 0`) なら null。
  */

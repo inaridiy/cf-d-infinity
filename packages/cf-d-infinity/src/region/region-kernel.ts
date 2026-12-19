@@ -22,7 +22,7 @@ import { MAX_REGION_COMMIT_BYTES, type SqliteKvBackend } from "../storage/backen
 import {
   decodeBatch,
   encodeBatch,
-  encodeBatchParts,
+  validateBatchSize,
   lastWrites,
   MvccStore,
   type BackfillPin,
@@ -901,8 +901,8 @@ export class RegionKernel {
       const check = this.validate(req, writes, newSchemaEpoch !== undefined);
       if (!check.ok) return check;
       const prepTs = check.ts;
-      // 確定時の multi-part WAL が単一 Op 上限および 16 MiB コミット上限に収まることを予約時に検証する。
-      encodeBatchParts(ops);
+      // 確定時の multi-part WAL が単一 Op 上限および 16 MiB コミット上限に収まることを割当ゼロで予約時に検証する。
+      validateBatchSize(ops);
       this.db.exec(
         "INSERT INTO prepared VALUES(?,?,?,?,?,NULL)",
         txId,
@@ -999,7 +999,7 @@ export class RegionKernel {
       const commitTs = this.faults.swCommitAtPrepTs ? prepTs : nextHlcAfter(prepTs);
       // W の時計を commitTs まで進め、以降に W 上で確定する別取引 (1PC 含む) が commitTs 以下に入り込まないようにする。
       this.hlc.observe(commitTs);
-      encodeBatchParts(ops);
+      validateBatchSize(ops);
       this.db.exec(
         "INSERT INTO prepared VALUES(?,?,NULL,?,?,?)",
         txId,

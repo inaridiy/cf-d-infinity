@@ -29,24 +29,24 @@ from it.
 | `q8_mpp_exchange` | I7-b | Idempotent task retries, atomic result publication, GC of R2 exchange data | 27,254 |
 | `q9_txn_staged_ddl` | I2, I4 | DDL inside an explicit transaction: Drizzle's table rebuild (`CREATE → INSERT SELECT → DROP → RENAME`), commit and abort | 105,632 |
 | `q10_fts_bm25` | I2–I5 | FTS5 `f/` inverted index (postings, doclen, striped corpus stats) over 2PC, serializable `MATCH`/`bm25()` snapshot, `DROP TABLE` sweep across splits, and staged DDL cleanup | 84,447 / 300 (`q10_fts_drop_sweep`) |
-| `q11_multipart_wal_toast` | I1–I3, I5–I7 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging, `O(1)` tombstone GC, and co-located `0xffff_ffff` TOAST overflow with `K_main ⊔ K_overflow` physical separation | 1,300 (`q11_multipart_wal`) / 565 (`q11_toast_overflow`) |
+| `q11_multipart_wal_toast` | I1–I3, I5–I7 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging, `O(1)` tombstone GC, and co-located `0xffff_ffff` TOAST overflow with `K_main ⊔ K_overflow` range-span table selection, narrow-span Tier-2 hydration, and `lowWater` GC | 1,300 (`q11_multipart_wal`) / 3,801 (`q11_toast_overflow`) |
 
-## The 183 checks
+## The 186 checks
 
-`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 183 checks, and all must pass:
+`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 186 checks, and all must pass:
 
 | Kind | Count | Passes when |
 |---|---|---|
 | green | 22 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
-| red | 101 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 97 variants: four are checked against two invariants each |
+| red | 104 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 100 variants: four are checked against two invariants each |
 | witness | 39 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
 | test | 21 | `quint test` passes the deterministic scenarios written in a model |
 
-So 162 of the checks are TLC runs and 21 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
+So 165 of the checks are TLC runs and 21 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
 `scripts/check.sh` (2026-12-16). `specs/README.md` records 6 min 49 s on 16 cores for an earlier run, measured while
 other work ran.
 
-## Red variants with a fault switch (65)
+## Red variants with a fault switch (66)
 
 The switch is a field of a `…Faults` interface:
 
@@ -113,6 +113,7 @@ the switch on and off.
 | `q11_red_gc_prepared_staged_chunk` | `atomicMultiPartApply` | `gcPreparedStagedChunk` (Region) | `q11-multipart-wal-staging` › `Q11 の故障スイッチ` › `gcPreparedStagedChunk=…` |
 | `q11_red_gc_unflushed_tombstone` | `tombstoneFlushedBeforeGc` | `gcUnflushedTombstone` (Storage) | `q11-multipart-wal-staging` › `Q11 の故障スイッチ` › `gcUnflushedTombstone=…` |
 | `q11_red_toast_drop_skips_overflow` | `noOrphanOverflow` | `dropSkipsOverflow` (Storage) | `q11-toast-overflow` › `Q11 TOAST の故障スイッチ` › `dropSkipsOverflow=…` |
+| `q11_red_toast_start_key_only_scan` | `rangeScanExact` | `startKeyOnlyTableSelect` (Storage) | `q11-toast-overflow` › `Q11 TOAST の故障スイッチ` › `startKeyOnlyTableSelect=…` |
 | `q2b_red_sw_commit_at_prep_ts` | `serializable` | `swCommitAtPrepTs` (Region) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `swCommitAtPrepTs=…` |
 | `q2b_red_sw_validate_ignores_intent` | `serializable` | `refreshIgnoresIntent` (Region) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `refreshIgnoresIntent=…` |
 | `q2b_red_sw_validate_skips_clock` | `serializable` | `refreshNoClock` (Region) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `refreshNoClock=…` |
@@ -129,7 +130,7 @@ the switch on and off.
 | `q2d_red_split_leaks_locks` | `splitClearsLocks` | `splitLeaksLocks` (Region) | `q2d-fifo-lock-replays` › `Q2d の故障スイッチ` › `splitLeaksLocks=…` |
 | `q2d_red_unbounded_queue` | `boundedQueue` | `lockUnboundedQueue` (Region) | `q2d-fifo-lock-replays` › `Q2d の故障スイッチ` › `lockUnboundedQueue=…` |
 
-## Red variants without a fault switch (32)
+## Red variants without a fault switch (34)
 
 For these, the code has no switch that puts the bug back. A test drives the model's ordering on the fixed code and
 checks the invariant. It shows that the implementation handles the ordering, but not that the check would catch the
@@ -168,6 +169,8 @@ bug. Adding the missing switches is open work.
 | `q11_red_toast_leak_on_delete` | `noOrphanOverflow` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `UPDATE / DELETE / OR REPLACE / DROP TABLE で孤立オーバーフローチャンクを残さない` |
 | `q11_red_toast_stale_slot_move` | `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `slot16 移動を伴う PK UPDATE でチャンクを新 slot16 へ移設し旧チャンクを消す` |
 | `q11_red_toast_no_mid_slot_fallback` | `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `敵対的 mid-slot16 分割下でも Tier-1 Coprocessor / Tier-2 MPP が SQLite と完全一致する` |
+| `q11_red_toast_narrow_span_mpp_miss` | `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `Bundle A P1-1 & P1-2(a): Tier-2 MPP が狭域 PK / IN 走査で TOAST を正しく読み、非 TOAST 問合せは overflow .sst ページを 0 回しか読まない` |
+| `q11_red_toast_gc_early_overflow` | `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `既存 DO (overflow_* 表なしの旧スキーマ) を開くと overflow_latest / overflow_undo_<g> が自動補完され GC まで通る` |
 | `q2b_red_sw_commit_after_abort` | `atomicOutcome` | `q2b-q2c-3rtt-2pc-replays` › `DINF-R2B-1 オラクル` › `Single-Writer: resolveSingleWriter(abort) 後の遅着 commitSingleWriter は必ず拒否される` |
 
 ## Negative controls in the randomized checks
@@ -191,7 +194,7 @@ checked by the replays above and not by `elle-kv`.
 ## Running them
 
 ```sh
-cd specs && ./check.sh                                    # all 174 model checks (Quint 0.33.1, JDK 21)
+cd specs && ./check.sh                                    # all 186 model checks (Quint 0.33.1, JDK 21)
 cd packages/cf-d-infinity
 npx vitest run test/q1-q2-replays.test.ts                 # one replay file
 npx vitest run test/q3-q7-split-replays.test.ts -t "Q3"   # one model's switches

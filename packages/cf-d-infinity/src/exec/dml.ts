@@ -221,6 +221,10 @@ function buildDeleteOpsForRow(
   return ops;
 }
 
+function pkSlotSet(table: TableSchema): ReadonlySet<number> {
+  return new Set(table.pkColumns.map((c) => c.slotIndex));
+}
+
 /** 行の挿入で積む書込。索引エントリは `write_only` 以降だけ書く。TOAST 列には常に新規 blobId を発番する。 */
 function buildInsertOpsForRow(
   txn: TxnHandle,
@@ -234,6 +238,8 @@ function buildInsertOpsForRow(
     slot16: slot16OfDataKey(dataKey),
     values: newSlots,
     mintBlobId: blobIdGenerator(txn),
+    inlineOnlySlots: pkSlotSet(table),
+    keyBytes: dataKey.byteLength,
   });
   const ops: WriteOp[] = [{ kind: "put", key: dataKey, value: mainValue }, ...overflowOps];
   for (const idx of table.indexes) {
@@ -299,6 +305,8 @@ async function buildUpdateOpsForRow(
     slot16: newSlot16,
     values: rowToEncode,
     mintBlobId: blobIdGenerator(txn),
+    inlineOnlySlots: pkSlotSet(table),
+    keyBytes: newDataKey.byteLength,
   });
   ops.push({ kind: "put", key: newDataKey, value: mainValue }, ...overflowOps);
 

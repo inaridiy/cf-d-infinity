@@ -194,16 +194,33 @@ export interface ExchangeObject {
   readonly failure?: EvalFailure;
 }
 export function encodeExchange({ from, batches, failure }: ExchangeObject): Uint8Array {
-  const w = new BinaryWriter();
+  const qidBytes = utf8.encode(from.queryId);
+  const aidBytes = utf8.encode(from.attemptId);
+  const encodedBatches = batches.map((b) => encodeColumnarBatch(b));
+  const failCodeBytes = failure ? utf8.encode(failure.code) : null;
+  const failMsgBytes = failure ? utf8.encode(failure.message) : null;
+  // 構造化複製 RPC は基底 ArrayBuffer 全体を転送するため、実寸を事前計算して余剰容量ゼロで確保する (P2-2)。
+  let total =
+    4 + // magic
+    4 + qidBytes.byteLength +
+    4 + // stageId
+    4 + // taskId
+    4 + aidBytes.byteLength +
+    4; // batches.length
+  for (const b of encodedBatches) total += 4 + b.byteLength;
+  total += 4 + (failCodeBytes ? failCodeBytes.byteLength : 0);
+  if (failMsgBytes) total += 4 + failMsgBytes.byteLength;
+
+  const w = new BinaryWriter(total);
   w.u32(OBJECT_MAGIC);
-  w.text(from.queryId);
+  w.bytes(qidBytes);
   w.u32(from.stageId);
   w.u32(from.taskId);
-  w.text(from.attemptId);
-  w.u32(batches.length);
-  for (const b of batches) w.bytes(encodeColumnarBatch(b));
-  w.bytes(failure ? utf8.encode(failure.code) : null);
-  if (failure) w.text(failure.message);
+  w.bytes(aidBytes);
+  w.u32(encodedBatches.length);
+  for (const b of encodedBatches) w.bytes(b);
+  w.bytes(failCodeBytes);
+  if (failMsgBytes) w.bytes(failMsgBytes);
   return w.finish();
 }
 export function decodeExchange(bytes: Uint8Array): ExchangeObject {
