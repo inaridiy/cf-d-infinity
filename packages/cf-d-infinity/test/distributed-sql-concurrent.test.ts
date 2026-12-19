@@ -386,6 +386,10 @@ async function skewScenario(seed: number, faults?: Faults) {
           }
           if (n < 2n) return "skip";
           await engine.run("UPDATE doctors SET on_call = 0 WHERE id = ?", [sqlInt(who)]);
+          if (variant === 2) {
+            // 別表 (audit) にも同時に書いて Multi-Writer 2PC 経路の Read-Intent (noReadIntent 陰性対照) も踏む。
+            await engine.run("INSERT INTO audit (note) VALUES (?)", [sqlText(`off ${who}`)]);
+          }
           return "commit";
         });
       });
@@ -421,7 +425,7 @@ async function skewScenario(seed: number, faults?: Faults) {
     for (const [shift, n] of onCall) if (int(n!) < 1n) ctx.violations.push(`shift ${int(shift!)} has nobody on call`);
     if (onCall.length !== SHIFTS) ctx.violations.push("shift rows " + onCall.length);
     const offCount = (await c.run(retryAuto(ctx, admin, "SELECT COUNT(*) FROM doctors WHERE on_call = 0"))).rows[0]![0]!;
-    const audits = (await c.run(retryAuto(ctx, admin, "SELECT COUNT(*) FROM audit"))).rows[0]![0]!;
+    const audits = (await c.run(retryAuto(ctx, admin, "SELECT COUNT(*) FROM audit WHERE note LIKE 'try %'"))).rows[0]![0]!;
     if (int(audits) !== 0n) ctx.violations.push("rolled-back audit rows survived: " + int(audits));
     const bookings: string[] = [];
     for (const table of ["res_scan", "res_idx"]) {
@@ -708,9 +712,13 @@ describe("Acid 2: SQL write skew・SAVEPOINT write skew・空区間ファント�
     expect(r.coverage.prepare2pc).toBe(true);
   });
 
-  it("陰性対照: Read-Refresh 予約検査を省く故障 (refreshIgnoresIntent) と空区間検査を省く故障 (noEmptyCheck) は違反を出す", async () => {
-    const expected = { refreshIgnoresIntent: /nobody on call/, noEmptyCheck: /double booking/ };
-    for (const fault of ["refreshIgnoresIntent", "noEmptyCheck"] as const) {
+  it("陰性対照: Read-Refresh 予約検査 (refreshIgnoresIntent)・2PC 共有予約 (noReadIntent)・空区間検査 (noEmptyCheck) は違反を出す", async () => {
+    const expected = {
+      refreshIgnoresIntent: /nobody on call/,
+      noReadIntent: /nobody on call/,
+      noEmptyCheck: /double booking/,
+    };
+    for (const fault of ["refreshIgnoresIntent", "noReadIntent", "noEmptyCheck"] as const) {
       let caught = 0;
       for (let seed = 1; seed <= 20 && !caught; seed++) {
         const r = await skewScenario(seed, { [fault]: true });

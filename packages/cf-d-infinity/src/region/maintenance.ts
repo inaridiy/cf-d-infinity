@@ -55,6 +55,8 @@ export interface RegionMaintenanceOptions {
   readonly meta?: () => MetaRpc;
   /** 暗黙登録 2PC (Q2c) の期限切れ孤児予約を TxDO へ照会・決着させるための TxRpc (省略時は Single-Writer のみ回収)。 */
   readonly tx?: () => TxRpc;
+  /** 保守による孤児 intent 解決 (finalize2pc / resolveSingleWriter) 後に揮発ロックを解放するフック (Q2d)。 */
+  readonly onFinalizeTx?: (txId: string, ts?: HlcBytes) => void;
 }
 
 export interface MaintenanceReport {
@@ -72,11 +74,21 @@ export interface MaintenanceReport {
 }
 
 /** 同じ DO の RegionKernel を RegionRpc として呼ぶ (自分自身への RPC を送らない)。 */
-export function localRegionRpc(regionId: string, kernel: () => RegionKernel): RegionRpc {
+export function localRegionRpc(
+  regionId: string,
+  kernel: () => RegionKernel,
+  onFinalizeTx?: (txId: string, ts?: HlcBytes) => void,
+): RegionRpc {
   const rpc = async (id: string, method: string, ...args: unknown[]) => {
     if (id !== regionId) throw new NotOwnerError(id, 0, `region ${regionId} cannot serve ${id} locally`);
     const k = kernel();
-    return Reflect.apply((k as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!, k, args);
+    const out = Reflect.apply((k as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!, k, args);
+    if (onFinalizeTx && method === "finalize2pc") {
+      const req = args[0] as { txId: string };
+      const res = out as { decision: "commit"; commitTs: HlcBytes } | { decision: "abort" };
+      onFinalizeTx(req.txId, res.decision === "commit" ? res.commitTs : k.current());
+    }
+    return out;
   };
   return rpc as unknown as RegionRpc;
 }
@@ -137,7 +149,7 @@ export class RegionMaintenance {
     if (lifecycle === "retired") return { lifecycle, ...idle, nextAtMs: null };
     if (lifecycle === "hydrating") return { lifecycle, ...idle, nextAtMs: wall + this.idleTickMs };
 
-    const rpc = localRegionRpc(regionId, this.kernel);
+    const rpc = localRegionRpc(regionId, this.kernel, this.opts.onFinalizeTx);
     let flushedSeq = 0;
     let sst: string | null = null;
     let dropped = 0;
@@ -161,7 +173,11 @@ export class RegionMaintenance {
         expiredHasMore = expired.length >= 64;
         for (const { txId, expiresAtMs } of expired) {
           if (isSingleWriterTxId(txId)) {
-            this.kernel().resolveSingleWriter({ txId, abort: false });
+            const k = this.kernel();
+            const res = k.resolveSingleWriter({ txId, abort: false });
+            if ("decision" in res) {
+              this.opts.onFinalizeTx?.(txId, res.decision === "commit" ? res.commitTs : k.current());
+            }
           } else if (this.opts.tx && this.opts.meta) {
             await pushToResolve(
               { tx: this.opts.tx(), rpc, meta: this.opts.meta(), runtime },

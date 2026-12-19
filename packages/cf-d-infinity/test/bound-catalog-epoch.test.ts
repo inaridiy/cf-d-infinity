@@ -24,6 +24,7 @@ it.each(["INSERT INTO t VALUES (9, 90)", "UPDATE t SET a = 90 WHERE id = 1", "DE
       const epochs: [bound: number, run: number][] = [];
       let bound = 0;
       const client: TxnClient = {
+        runtime: inner.runtime,
         async getCatalog(opts) {
           const catalog = await inner.getCatalog(opts);
           bound = catalog.schemaEpoch;

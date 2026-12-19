@@ -55,21 +55,25 @@ export function isSingleWriterTxId(txId: string): boolean {
   return txId.startsWith(SW_TX_PREFIX);
 }
 
+export type PushResolveResult = "resolved" | "open" | "unknown";
+
 /**
  * Push-to-Resolve。
  * - `sw:` (Single-Writer Read-Fence, Q2b) は書込先 Region の `resolveSingleWriter` で直接決着させる (TxDO RPC 0 回)。
  * - 通常 2PC は TxDO に決定を尋ね (暗黙登録 2PC では `expiresAtMs` を渡して期限合意・aborted 墓標永続化を行う)、
- *   決定済みなら全参加者とカタログまで適用を進めて true を返す。まだ決まっていなければ false を返す。
+ *   決定済みなら全参加者とカタログまで適用を進めて `"resolved"` を返す。
+ * - 明示登録済みの生存取引は `"open"`、暗黙登録 2PC で TxDO に記録がない期限内応答 (準備中またはピギーバック forget 済み) は
+ *   `"unknown"` を返し、呼出側が Region を再確認できるようにする (Q2c)。
  */
 export async function pushToResolve(
   { tx, rpc, meta, runtime }: { tx: TxRpc; rpc: RegionRpc; meta: MetaRpc; runtime: Runtime },
   txId: string,
   { regionId, expiresAtMs, abort = false }: { regionId?: string; expiresAtMs?: number; abort?: boolean } = {},
-): Promise<boolean> {
+): Promise<PushResolveResult> {
   if (isSingleWriterTxId(txId)) {
-    if (regionId === undefined) return true;
+    if (regionId === undefined) return "resolved";
     const res = await rpc(regionId, "resolveSingleWriter", { txId, abort });
-    return !("state" in res && res.state === "open");
+    return "state" in res && res.state === "open" ? "open" : "resolved";
   }
   const out = abort
     ? await tx.decideAbort(txId, expiresAtMs)
@@ -78,11 +82,11 @@ export async function pushToResolve(
         runtime.now(),
         expiresAtMs !== undefined ? { expiresAtMs } : undefined,
       );
-  if (out.state === "open") return false;
+  if (out.state === "open" || out.state === "unknown") return out.state;
   if (out.participants.length) await tx.driveFinalize(txId);
   else if (regionId !== undefined) await rpc(regionId, "finalize2pc", { txId, decision: "abort" });
   else await meta.finishDdl(txId, null);
-  return true;
+  return "resolved";
 }
 
 // ---- Split による拒否 ----

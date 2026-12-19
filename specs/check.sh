@@ -235,6 +235,7 @@ check_q10() {
   red "$q2b.qnt" q2b_red_sw_ignores_observed_clock strictExternalOrder
   red "$q2b.qnt" q2b_red_sw_commit_after_abort atomicOutcome
   red "$q2b.qnt" q2b_red_sw_refresh_ignores_ddl_fence ddlFenceSafe
+  red "$q2b.qnt" q2b_red_sw_wait_cycle noWaitCycle
   witness "$q2b.qnt" "$q2b" noSwCommit
   witness "$q2b.qnt" "$q2b" noSwAbortRace
   witness "$q2b.qnt" "$q2b" noDisjointStrict
@@ -247,6 +248,8 @@ check_q10() {
   red "$q2c.qnt" q2c_red_gc_abort_tombstone_early atomicOutcome
   red "$q2c.qnt" q2c_red_trust_caller_clock atomicOutcome
   red "$q2c.qnt" q2c_red_non_monotonic_tx_clock atomicOutcome
+  red "$q2c.qnt" q2c_red_forgotten_looks_open noForgottenOpenStall
+  red "$q2c.qnt" q2c_red_reject_clock_not_persisted noCommitAfterExpiryReject
   witness "$q2c.qnt" "$q2c" noLostReplyRecovery
   witness "$q2c.qnt" "$q2c" noEarlyDrainAbort
   tests "$q2c.qnt" "$q2c"
@@ -258,6 +261,7 @@ check_q10() {
   red "$q2d.qnt" q2d_red_leak_on_commit noLockLeakOnTerminal
   red "$q2d.qnt" q2d_red_split_leaks_locks splitClearsLocks
   red "$q2d.qnt" q2d_red_unbounded_queue boundedQueue
+  red "$q2d.qnt" q2d_red_skip_occ_on_fallback serializableOk
   witness "$q2d.qnt" q2d_green noFifoHandoff
   witness "$q2d.qnt" q2d_green noSplitWakeup
   tests "$q2d.qnt" q2d_green

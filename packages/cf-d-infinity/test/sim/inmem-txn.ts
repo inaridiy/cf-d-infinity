@@ -57,6 +57,7 @@ import { ConflictError, ConstraintError, SqlError, StaleSchemaError } from "../.
 import { header, stagedIndexWrites, wholeSpace } from "../../src/meta/ddl-kv";
 import { mutate, snapshot, type CatalogState } from "../../src/meta/meta-kernel";
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
+import type { Runtime } from "../../src/runtime";
 import { applyAffinity, asciiFold, type SqlValue } from "../../src/value";
 import { decodeFullRawTableRow, encodeIndexKeyAndPayload } from "../../src/codec/index-entry";
 import { matchesDataHeader, runV2Coprocessor } from "../../src/exec/coprocessor";
@@ -402,6 +403,26 @@ interface CommittedWriteRecord {
 export class InMemTxnClient implements TxnClient {
   private store = new InMemMvccStore();
   private logicalTime = 1_000_000;
+  private nextRuntimeUuid = 0;
+  readonly runtime: Runtime = {
+    now: () => this.logicalTime,
+    random: () => 0.5,
+    uuid: () => `inmem-${++this.nextRuntimeUuid}`,
+    after: (ms, fn) => {
+      let cancelled = false;
+      queueMicrotask(() => {
+        if (cancelled) return;
+        if (ms > 0) this.logicalTime += ms;
+        fn();
+      });
+      return {
+        cancel: () => {
+          cancelled = true;
+        },
+      };
+    },
+    cancel: (token) => (token as { cancel?: () => void } | undefined)?.cancel?.(),
+  };
   private hlc = new HlcClock({ now: () => this.logicalTime });
   private schemaEpoch = 1;
   private nextTableId = 1;
@@ -1587,6 +1608,10 @@ export class InMemF1Worker implements TxnClient, EpochHolder {
 
   constructor(private readonly base: InMemTxnClient) {
     this.lease = base.snapshotCatalog();
+  }
+
+  get runtime(): Runtime {
+    return this.base.runtime;
   }
 
   get heldEpoch(): number {

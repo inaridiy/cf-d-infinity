@@ -144,12 +144,12 @@ export class SplitCoordinator {
       let open = false;
       for (const { txId, expiresAtMs } of blockers) {
         const abort = runtime.now() >= deadline;
-        const resolved = await pushToResolve(this.services, txId, {
+        const state = await pushToResolve(this.services, txId, {
           regionId: parentId,
           ...(expiresAtMs > 0 ? { expiresAtMs } : {}),
           abort,
         });
-        if (!resolved) open = true;
+        if (state !== "resolved") open = true;
       }
       if (open) await sleep(runtime, Math.max(1, Math.ceil(this.drainGraceMs / 10)));
     }
