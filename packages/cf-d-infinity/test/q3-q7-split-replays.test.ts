@@ -21,8 +21,9 @@ import { sqlInt } from "../src/value";
 import { simDataKey } from "./sim/region-cuts";
 import { collect, SimCluster, success, type Faults } from "./sim/sim-cluster";
 
-// r0 = P が x と z、r1 = Q が y を持つ。P は cut で L(x) と R(z) に分かれる。
+// r0 = P が x と z、r1 = Q が y を持つ。P は cut で L(x) と R(z) に分かれる。pin は x/z をキャッシュさせず readTs だけ固定する鍵。
 const x = Uint8Array.of(1),
+  pin = Uint8Array.of(2),
   z = Uint8Array.of(0x50),
   y = Uint8Array.of(200),
   cut = Uint8Array.of(0x40);
@@ -164,13 +165,14 @@ describe("Q3 の故障スイッチ", () => {
       const w = await c.client.begin();
       for (let i = 0; i < 3; i++) await c.client.begin();
       const r = await c.client.begin({ readOnly: true });
-      const first = await r.getPoint(x);
+      // x 自身ではなく r0 の別キーで readTs を固定し、Split 後の r.getPoint(x) が子 Region を直接読むようにする。
+      expect(await r.getPoint(pin)).toBeNull();
       let floor: HlcBytes | undefined;
       const { left, right } = await split(c, { inheritClockFloor: (_id: string, h: HlcBytes) => { floor = h; } });
       const clockPreserved = [left, right].every((d) => compareHlc(c.region(d.regionId).current(), floor!) >= 0);
       w.stageWrites([put(x)]);
       await w.commit();
-      return { clockPreserved, snapshotExact: (await r.getPoint(x))?.[0] === first?.[0] };
+      return { clockPreserved, snapshotExact: (await r.getPoint(x)) === null };
     },
     { childSkewMs: [-60_000] },
   );
@@ -178,7 +180,7 @@ describe("Q3 の故障スイッチ", () => {
   replay("noHistorySst", async (c) => {
     await write(c, [x, 1], [z, 1]);
     const r = await c.client.begin({ readOnly: true });
-    expect((await r.getPoint(x))?.[0]).toBe(1); // r0 が readTs を決める
+    expect(await r.getPoint(pin)).toBeNull(); // r0 が readTs を決める (x はキャッシュさせず Split 後に子から直接読む)
     await write(c, [x, 2]);
     const d = await c.client.begin();
     d.stageWrites([{ kind: "delete", key: z }]);

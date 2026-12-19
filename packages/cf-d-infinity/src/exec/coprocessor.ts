@@ -590,6 +590,16 @@ export class SyncTopNState {
     }
   }
 
+  /** ヒープが上限 (limit + offset) に達しているか。 */
+  isFull(): boolean {
+    return this.capacity > 0 && this.heap.length >= this.capacity;
+  }
+
+  /** ヒープ満杯時の最悪エントリの第 1 ORDER BY キー。 */
+  worstPrimaryKey(): SqlValue | undefined {
+    return this.isFull() ? this.heap[0]!.keys[0] : undefined;
+  }
+
   feedRow(row: SqlValue[], keys: SqlValue[]): void {
     if (this.capacity <= 0) return;
     const bytes = 48 + estimateRowBytes(row) + estimateRowBytes(keys);
@@ -794,10 +804,12 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
           }
         }
 
-        const scanned =
+        const scanned: SqlValue[] =
           plan.scanKind === "table"
             ? decodeTableRowSlots(entry.value, plan.table, plan.outputSlots)
-            : decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? []);
+            : plan.scanKind === "index_keys"
+              ? [{ tag: "blob", value: buildDataRowKeyFromIndexEntry(entry, plan.table, plan.index!) }]
+              : decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? []);
         if (!plan.filter || passesFilter(plan.filter, scanned, evalCtx)) {
           const row = plan.project ? projectRow(plan.project, scanned, evalCtx) : scanned;
           if (partialAggState) {

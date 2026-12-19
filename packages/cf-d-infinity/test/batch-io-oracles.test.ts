@@ -200,8 +200,11 @@ describe("C1: IndexLookup は行キーを Region ごとに束ねた batchGet で
       const keys = [11n, 3n, 11n, 999n, 13n, 15n, 3n, 2n].map((id) => dataKey(c, id));
       const results = await c.run(
         (async () => {
+          // tx 自身の取引内点読取キャッシュを温めずに 15n のペイロードだけ借りて 999n の put に使う。
+          const seedTx = await c.client.begin({ readOnly: true });
+          const row15 = await seedTx.getPoint(dataKey(c, 15n));
+          await seedTx.rollback();
           const tx = await c.client.begin();
-          const row15 = await tx.getPoint(dataKey(c, 15n));
           // 13 を消し、15 の値を 999 の行キーへ書く (未確定の put)。2 は確定済みのまま。
           tx.stageWrites([
             { kind: "delete", key: dataKey(c, 13n) },

@@ -177,9 +177,11 @@ describe("F1 索引状態: 段階ごとの索引書込 (delete_only の墓標・
           `delete:${keyFor(client, id, id * 10, "x")}`,
           `put:${keyFor(client, id, id * 10 + 1, "x")}`,
         ]);
-        expect(await run(`UPDATE t SET b = 'z' WHERE id = ${id}`), st).toEqual([
-          `put:${keyFor(client, id, id * 10 + 1, "z")}`,
-        ]);
+        // write_only / reorg は Q4 backfill との整合のためキー不変でも put を積む。
+        // public は backfill 完了済みなのでキー・値とも不変なら冗長 put を省略する (DINF-R2A)。
+        expect(await run(`UPDATE t SET b = 'z' WHERE id = ${id}`), st).toEqual(
+          st === "public" ? [] : [`put:${keyFor(client, id, id * 10 + 1, "z")}`],
+        );
         expect(await run(`DELETE FROM t WHERE id = ${id}`), st).toEqual([
           `delete:${keyFor(client, id, id * 10 + 1, "z")}`,
         ]);

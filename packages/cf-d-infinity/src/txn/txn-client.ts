@@ -88,6 +88,10 @@ const DEFAULT_READ_WAIT_BUDGET_MS = 5_000;
 const MAX_READ_WAIT_STEP_MS = 32;
 /** 1 つの Region の書込がこれを超えたら、取引が作った表の行を、この大きさの束に分けて確定の前に書く。WAL の上限より十分小さい。 */
 const STAGE_BATCH_BYTES = 1 << 20;
+/** 取引内点読取キャッシュの上限 (合計 1 MiB・1,024 件・単一値 64 KiB 超は対象外)。 */
+const MAX_POINT_CACHE_BYTES = 1 << 20;
+const MAX_POINT_CACHE_ENTRIES = 1_024;
+const MAX_POINT_CACHE_VALUE_BYTES = 64 * 1024;
 
 function normalize(spans: readonly KeySpan[]) {
   const result: KeySpan[] = [];
@@ -265,6 +269,9 @@ class DistributedTxnHandle implements TxnHandle {
   private gate?: Promise<void>;
   /** allocateRowid が最後に空きを確かめたキー。直後の主キーの検査に同じ RPC を送らないために覚える。 */
   private vacant?: string;
+  /** 現在の readTs で確定済みの点読取キャッシュ (`lastWrite` が先に勝つ)。`readTs` 昇格時と終了時に全消去する。 */
+  private readonly pointCache = new Map<string, { readonly value: Uint8Array | null; recorded: boolean }>();
+  private pointCacheBytes = 0;
 
   private hold?: SchemaHold;
   private staged?: StagedCatalog;
@@ -302,6 +309,35 @@ class DistributedTxnHandle implements TxnHandle {
   private handOver(spans: readonly KeySpan[], opts: ReadOptions) {
     const shared = this.created.length ? spans.filter((s) => !this.isOwn(s)) : spans;
     (opts.recordReadSpan === false ? this.unrecorded : this.reads).push(...shared);
+  }
+  private clearPointCache() {
+    this.pointCache.clear();
+    this.pointCacheBytes = 0;
+  }
+  private cachePoint(id: string, value: Uint8Array | null, recorded: boolean) {
+    const existing = this.pointCache.get(id);
+    if (existing) {
+      if (recorded) existing.recorded = true;
+      return;
+    }
+    const sz = value?.byteLength ?? 0;
+    if (sz > MAX_POINT_CACHE_VALUE_BYTES) return;
+    if (this.pointCache.size >= MAX_POINT_CACHE_ENTRIES || this.pointCacheBytes + sz > MAX_POINT_CACHE_BYTES) return;
+    this.pointCache.set(id, { value: value ? value.slice() : null, recorded });
+    this.pointCacheBytes += sz;
+  }
+  private readCachedPoint(
+    id: string,
+    key: Uint8Array,
+    opts: ReadOptions,
+  ): { readonly hit: true; readonly value: Uint8Array | null } | undefined {
+    const entry = this.pointCache.get(id);
+    if (!entry) return undefined;
+    if (!entry.recorded && opts.recordReadSpan !== false) {
+      this.handOver([point(key)], opts);
+      entry.recorded = true;
+    }
+    return { hit: true, value: entry.value ? entry.value.slice() : null };
   }
   /** この取引が作った表の区間か。 */
   private isOwn(span: KeySpan) {
@@ -466,6 +502,7 @@ class DistributedTxnHandle implements TxnHandle {
     await this.exclusively(async () => {
       if (!(await this.refresh(from, to))) throw new ConflictError("uncertainty refresh failed");
       this.ts = to;
+      this.clearPointCache();
     });
   }
   // 呼出元に渡した区間を、読んだ全ての Region で検証する。
@@ -638,14 +675,17 @@ class DistributedTxnHandle implements TxnHandle {
     const op = this.lastWrite.get(id);
     if (op) return op.kind === "put" ? op.value.slice() : null;
     if (this.vacant === id || this.isOwn(spans[0]!)) return null;
+    const cached = this.readCachedPoint(id, key, opts);
+    if (cached) return cached.value;
     for (let attempt = 0; ; attempt++) {
       const r = this.ownerOf(key);
       try {
-        const { value } = await this.visit(
+        const { value, at } = await this.visit(
           { r, met: false },
           (snapshot) => this.services.rpc(r.regionId, "get", { ...this.epochs(r), ...snapshot, key }),
           () => this.handOver(spans, opts),
         );
+        if (at === this.ts) this.cachePoint(id, value, opts.recordReadSpan !== false);
         return value;
       } catch (e) {
         await this.reroute(e, attempt);
@@ -664,9 +704,14 @@ class DistributedTxnHandle implements TxnHandle {
       const op = this.lastWrite.get(id);
       if (op) out[i] = op.kind === "put" ? op.value.slice() : null;
       else if (this.created.length && this.isOwn(point(key))) out[i] = null;
-      else if (wanted.has(id)) wanted.get(id)!.at.push(i);
-      else wanted.set(id, { key, at: [i] });
+      else {
+        const cached = this.readCachedPoint(id, key, opts);
+        if (cached) out[i] = cached.value;
+        else if (wanted.has(id)) wanted.get(id)!.at.push(i);
+        else wanted.set(id, { key, at: [i] });
+      }
     });
+    if (wanted.size === 0) return out;
     const items = [...wanted.values()];
     const spans = normalize(items.map(({ key }) => point(key)));
     const { rpc } = this.services;
@@ -719,9 +764,11 @@ class DistributedTxnHandle implements TxnHandle {
       });
     }
     this.handOver(spans, opts);
+    const recorded = opts.recordReadSpan !== false;
     for (const { items, values } of bundles)
-      items.forEach(({ at }, i) => {
+      items.forEach(({ key, at }, i) => {
         const value = values![i] ?? null;
+        this.cachePoint(bytesToHex(key), value, recorded);
         at.forEach((pos, k) => (out[pos] = value && k ? value.slice() : value));
       });
     return out;
@@ -941,6 +988,7 @@ class DistributedTxnHandle implements TxnHandle {
     this.closed = true;
     this.writes.length = 0;
     this.lastWrite = new Map();
+    this.clearPointCache();
     return writes;
   }
   private async finish(candidate?: string) {

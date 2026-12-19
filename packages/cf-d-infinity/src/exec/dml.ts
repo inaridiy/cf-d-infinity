@@ -34,6 +34,7 @@ import {
   type SqlValue,
 } from "../value";
 import {
+  collectColRefs,
   evalExprAsync,
   evalExprSync,
   exprContainsSubquery,
@@ -170,9 +171,11 @@ function buildInsertOpsForRow(
 }
 
 /**
- * 行の更新で積む書込 (Q4 `commit`: dels = old.exclude(puts))。旧キーの削除と新キーの書込を積み、
- * 同じキーを書き直す場合は削除を省いて書込だけにする (データ行の主キー不変、索引列不変の場合)。
- * 旧キーを別の行のエントリが占めていれば、消しも書き直しもしない。新しいキーが変わる場合は、衝突検査を通っている。
+ * 行の更新で積む書込 (Q4 `commit`: dels = old.exclude(puts))。
+ * - `public` 索引は backfill 完了済みで他行エントリを持たないため、キー・値ともバイト一致で不変なら
+ *   冗長な `delete`/`put` を省略し、無関係な索引 Region を 2PC に巻き込まない (DINF-R2A)。
+ * - `write_only` / `reorg` / `delete_only` は Q4 backfill との整合のため従来どおり書込を積む。
+ * - 旧キーを別の行のエントリが占めていれば、消しも書き直しもしない。
  */
 async function buildUpdateOpsForRow(
   txn: TxnHandle,
@@ -181,11 +184,43 @@ async function buildUpdateOpsForRow(
   newSlots: readonly SqlValue[],
 ): Promise<WriteOp[]> {
   const foreign = await foreignKeysOf(txn, table, oldSlots);
-  const puts = buildInsertOpsForRow(table, newSlots, foreign);
-  const putKeys = new Set(puts.map((op) => bytesToHex(op.key)));
-  const dels = buildDeleteOpsForRow(table, oldSlots, foreign).filter((op) => !putKeys.has(bytesToHex(op.key)));
+  const ops: WriteOp[] = [];
+  const oldDataKey = encodeDataKeyForRow(table, oldSlots);
+  const newDataKey = encodeDataKeyForRow(table, newSlots);
+  if (!bytesEqual(oldDataKey, newDataKey)) {
+    ops.push({ kind: "delete", key: oldDataKey });
+  }
+  ops.push({ kind: "put", key: newDataKey, value: encodeRow(newSlots) });
+
+  for (const idx of table.indexes) {
+    const del = indexMaintainsDeletes(idx);
+    const put = indexMaintainsPuts(idx);
+    if (!del && !put) continue;
+    const oldEnt = del ? encodeOldIndexEntry(table, idx, oldSlots) : null;
+    const newEnt = put ? encodeIndexKeyAndPayload(table, idx, newSlots) : null;
+    if (
+      idx.state === "public" &&
+      oldEnt !== null &&
+      newEnt !== null &&
+      bytesEqual(oldEnt.key, newEnt.key) &&
+      bytesEqual(oldEnt.value, newEnt.value)
+    ) {
+      continue;
+    }
+    const emitPut = newEnt !== null && !isForeign(foreign, newEnt.key);
+    if (
+      oldEnt !== null &&
+      !isForeign(foreign, oldEnt.key) &&
+      (!emitPut || !bytesEqual(oldEnt.key, newEnt.key))
+    ) {
+      ops.push({ kind: "delete", key: oldEnt.key });
+    }
+    if (emitPut) {
+      ops.push({ kind: "put", key: newEnt.key, value: newEnt.value });
+    }
+  }
   const ftsOps = table.fts ? await buildFtsUpdateOps(txn, table, oldSlots, newSlots) : [];
-  return [...dels, ...puts, ...ftsOps];
+  return [...ops, ...ftsOps];
 }
 
 /** `OR REPLACE` で衝突した既存行を消す。 */
@@ -219,8 +254,10 @@ function validateAndCoerceRow(
   table: TableSchema,
   slots: SqlValue[],
   conflictAction: ConflictAction,
+  skipSlot = -1,
 ): boolean {
   for (const col of table.columns) {
+    if (col.slotIndex === skipSlot) continue;
     let val = slots[col.slotIndex] ?? null;
     const isIpk = table.rowidMode === "ipk" && table.pkColumns[0]?.columnId === col.columnId;
     if (isIpk) {
@@ -325,6 +362,12 @@ async function detectConflicts(
   newSlots: readonly SqlValue[],
   order: readonly UniqueConstraint[],
   oldSlots?: readonly SqlValue[],
+  opts?: {
+    /** true なら最初の衝突だけで打ち切る (`OR REPLACE` 以外は `hits[0]` のみ参照)。 */
+    readonly stopAfterFirst?: boolean;
+    /** 最初の衝突が `public` 一意索引かつ true のとき、本体 `d/` 行の読取を省く (`DO NOTHING` 用)。 */
+    readonly skipRowLoadIf?: (c: UniqueConstraint) => boolean;
+  },
 ): Promise<ConflictHit[]> {
   const hits: ConflictHit[] = [];
   const selfDataKey = oldSlots && encodeDataKeyForRow(table, oldSlots);
@@ -345,7 +388,9 @@ async function detectConflicts(
     } else {
       const ent = encodeIndexKeyAndPayload(table, c.index, newSlots);
       if (!ent || ent.hasNull) continue;
-      if (oldSlots && mayHoldForeignEntry(c.index)) {
+      // 公開済み一意索引は Q4 条件 4 により必ず自前行 (selfDataKey) のため、キー不変なら再 get 不要。
+      // 公開前の一意索引も、作成前から重複していた行の不変キー更新を断らない。
+      if (oldSlots) {
         const oldEnt = encodeOldIndexEntry(table, c.index, oldSlots);
         if (oldEnt && bytesEqual(ent.key, oldEnt.key)) continue;
       }
@@ -355,9 +400,15 @@ async function detectConflicts(
       targetDataKey = encodeDataKeyForUniquePayload(table, c.index, existingIdxRaw);
     }
     if (selfDataKey && bytesEqual(targetDataKey, selfDataKey)) continue;
+    // Q4/Q5: public 一意索引のエントリが存在すれば対応する本体行も必ず存在する。
+    if (hits.length === 0 && c.index?.state === "public" && opts?.skipRowLoadIf?.(c)) {
+      hits.push({ constraint: c, existingDataKey: targetDataKey, existingSlots: [] });
+      return hits;
+    }
     const existingSlots = await readRow(targetDataKey);
     if (existingSlots === null) continue;
     hits.push({ constraint: c, existingDataKey: targetDataKey, existingSlots });
+    if (opts?.stopAfterFirst) return hits;
   }
   return hits;
 }
@@ -486,6 +537,12 @@ function makeReturnedCollector(maxBytes: number): {
   };
 }
 
+function exprRefsColIndex(expr: BoundExpr, colIdx: number): boolean {
+  const refs = new Set<number>();
+  collectColRefs(expr, refs);
+  return refs.has(colIdx);
+}
+
 // ---- INSERT 実行 ----
 
 export async function executeInsert(
@@ -523,6 +580,35 @@ export async function executeInsert(
 
   const checkOrder = constraintCheckOrder(table, stmt.upserts);
   const updateCheckOrder = constraintCheckOrder(table, []);
+  const hasAutoRowid = table.rowidMode === "hidden_rowid" || table.rowidMode === "ipk";
+  const rowidSlot = hasAutoRowid ? table.pkColumns[0]!.slotIndex : -1;
+  const indexUsesRowid =
+    hasAutoRowid &&
+    table.indexes.some(
+      (idx) =>
+        idx.keyColumns.some((k) => k.slotIndex === rowidSlot) ||
+        (idx.whereExpr !== undefined && exprRefsColIndex(idx.whereExpr, rowidSlot)),
+    );
+  // ON CONFLICT / OR IGNORE では衝突時に挿入しない行が多いため、allocateRowid の空き確認 RPC を
+  // 衝突検査後 (または excluded.rowid 参照時) まで遅延する。allocateRowid は空きを保証するので PK 衝突しない。
+  const canDeferAutoRowid =
+    hasAutoRowid && !indexUsesRowid && (stmt.upserts.length > 0 || stmt.conflictAction === "IGNORE");
+  const checkOrderWithoutPk = canDeferAutoRowid
+    ? checkOrder.filter((c) => c.index !== undefined)
+    : checkOrder;
+  const excludedRowidIdx = table.physicalSlots.length + rowidSlot;
+  const upsertUsesExcludedRowid = (u: BoundUpsertClause): boolean =>
+    (u.where !== undefined &&
+      (exprContainsSubquery(u.where) || exprRefsColIndex(u.where, excludedRowidIdx))) ||
+    (u.assignments?.some(
+      (a) => exprContainsSubquery(a.expr) || exprRefsColIndex(a.expr, excludedRowidIdx),
+    ) ??
+      false);
+  const stopAfterFirst = stmt.conflictAction !== "REPLACE";
+  const skipRowLoadIf =
+    stmt.upserts.length > 0
+      ? (c: UniqueConstraint) => upsertForConstraint(stmt.upserts, c)?.action === "NOTHING"
+      : undefined;
   const sp = txn.createSavepoint();
   const returned = makeReturnedCollector(maxBytes);
   let changes = 0;
@@ -541,25 +627,44 @@ export async function executeInsert(
         }
       }
 
-      // rowid / IPK: 明示値は整数へ厳密変換し (非整数は datatype mismatch)、NULL なら自動採番する。
-      if (table.rowidMode === "hidden_rowid" || table.rowidMode === "ipk") {
-        const rowidSlot = table.pkColumns[0]!.slotIndex;
+      // rowid / IPK: 明示値は整数へ厳密変換し (非整数は datatype mismatch)、NULL なら自動採番 (条件を満たせば遅延) する。
+      let deferredRowid = false;
+      if (hasAutoRowid) {
         const explicit = coerceIpkValue(slots[rowidSlot] ?? null);
-        slots[rowidSlot] = explicit ?? sqlInt(await txn.allocateRowid(table.tableId));
+        if (explicit !== null) {
+          slots[rowidSlot] = explicit;
+        } else if (canDeferAutoRowid) {
+          deferredRowid = true;
+        } else {
+          slots[rowidSlot] = sqlInt(await txn.allocateRowid(table.tableId));
+        }
       }
+      const ensureRowid = async () => {
+        if (!deferredRowid) return;
+        slots[rowidSlot] = sqlInt(await txn.allocateRowid(table.tableId));
+        deferredRowid = false;
+      };
 
       // 型親和性 + IPK 非 NULL + NOT NULL 検証
-      if (!validateAndCoerceRow(table, slots, stmt.conflictAction)) {
+      if (!validateAndCoerceRow(table, slots, stmt.conflictAction, deferredRowid ? rowidSlot : -1)) {
         continue; // OR IGNORE
       }
 
       // PK / UNIQUE 衝突検査 (SQLite と同じ制約順。最初の衝突が UPSERT 句の選択とエラー表示を決める)
-      const hits = await detectConflicts(txn, table, slots, checkOrder);
+      const hits = await detectConflicts(
+        txn,
+        table,
+        slots,
+        deferredRowid ? checkOrderWithoutPk : checkOrder,
+        undefined,
+        { stopAfterFirst, skipRowLoadIf },
+      );
       if (hits.length > 0) {
         const firstHit = hits[0]!;
         const upsert = upsertForConstraint(stmt.upserts, firstHit.constraint);
         if (upsert) {
           if (upsert.action === "NOTHING") continue;
+          if (deferredRowid && upsertUsesExcludedRowid(upsert)) await ensureRowid();
           // DO UPDATE SET ... [WHERE ...]: 衝突した行を UPDATE する (挿入しようとした行は捨てる)。
           const evalRow = [...firstHit.existingSlots, ...slots];
           if (upsert.where) {
@@ -577,6 +682,7 @@ export async function executeInsert(
             updatedSlots,
             updateCheckOrder,
             firstHit.existingSlots,
+            { stopAfterFirst },
           );
           if (updateHits.length > 0) {
             if (stmt.conflictAction === "IGNORE") continue;
@@ -602,6 +708,7 @@ export async function executeInsert(
         }
       }
 
+      await ensureRowid();
       txn.stageWrites(buildInsertOpsForRow(table, slots));
       if (table.fts) {
         txn.stageWrites(await buildFtsInsertOps(txn, table, slots));
@@ -706,7 +813,9 @@ export async function executeUpdate(
         continue;
       }
 
-      const hits = await detectConflicts(txn, table, newSlots, checkOrder, oldSlots);
+      const hits = await detectConflicts(txn, table, newSlots, checkOrder, oldSlots, {
+        stopAfterFirst: stmt.conflictAction !== "REPLACE",
+      });
       if (hits.length > 0) {
         if (stmt.conflictAction === "IGNORE") continue;
         if (stmt.conflictAction === "REPLACE") {

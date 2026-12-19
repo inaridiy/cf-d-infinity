@@ -35,8 +35,21 @@ import {
   sqlValueToFtsText,
   type FtsPostingCache,
 } from "../codec/fts";
-import { encodeDataRowKey, encodeDataTableSpan, slot16Of } from "../codec/key";
-import type { TxnHandle } from "../contracts/phase1";
+import { encodeDataKeyForUniquePayload } from "../codec/index-entry";
+import {
+  concatBytes,
+  encodeDataRowKey,
+  encodeDataSlotPrefix,
+  encodeDataTableSpan,
+  encodeGlobalIndexPrefix,
+  encodeKeyTuple,
+  encodeLocalIndexPrefix,
+  encodeUniqueIndexKey,
+  encodeUniqueIndexPrefix,
+  prefixEnd,
+  slot16Of,
+} from "../codec/key";
+import type { IndexSchema, KeySpan, TableSchema, TxnHandle } from "../contracts/phase1";
 import { ResourceLimitError, SqlError } from "../errors";
 import {
   compareValues,
@@ -55,6 +68,7 @@ import {
   evalExprAsync,
   evalExprSync,
   exprContainsSubquery,
+  exprHasOuterRef,
   toSqliteBool,
   tupleHashKey,
   type BoundExpr,
@@ -63,7 +77,9 @@ import {
 } from "../sql/expr";
 import { castToRealValue } from "../sql/functions";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
-import type { LogicalPlan, OrderByItem, PhysicalPlan } from "../sql/plan";
+import { dedupeSortedKeys, normalizeSpans } from "../sql/optimizer-spans";
+import type { JoinLookupTarget, LogicalPlan, OrderByItem, PhysicalPlan, V2CoprocessorPlan } from "../sql/plan";
+import { drainPool, MAX_REGION_CONCURRENCY } from "../txn/fan-out";
 import {
   DEFAULT_MAX_OPERATOR_BYTES,
   SyncHashAggState,
@@ -235,16 +251,24 @@ class ValuesOperator implements BatchOperator {
   close(): void {}
 }
 
+interface OrderedFtsDoc {
+  readonly rowid: bigint;
+  readonly dl: number;
+  readonly scoreVal: SqlValue;
+}
+
 class FtsScanOperator implements BatchOperator {
   private readonly ctx: EvalContext;
   private initialized = false;
   private iter: AsyncIterator<import("../contracts/phase1").KvEntry> | null = null;
   private matchedDocs: readonly bigint[] = [];
+  private orderedDocs: readonly OrderedFtsDoc[] = [];
   private matchedPhrases: ReadonlyMap<bigint, readonly Parameters<typeof computeBm25Score>[4][number][]> = new Map();
   private totalDocs = 0;
   private avgdl = 0;
   private scoreWeights: readonly (readonly number[] | null)[] = [];
   private cursor = 0;
+  private nextChunkSize = 16;
   private readonly hasScore: boolean;
   private readonly needDataRow: boolean;
   private readonly physicalSlotIndices: number[] = [];
@@ -275,11 +299,13 @@ class FtsScanOperator implements BatchOperator {
     this.initialized = false;
     this.iter = null;
     this.matchedDocs = [];
+    this.orderedDocs = [];
     this.matchedPhrases = new Map();
     this.totalDocs = 0;
     this.avgdl = 0;
     this.scoreWeights = [];
     this.cursor = 0;
+    this.nextChunkSize = 16;
   }
 
   private async evalResidual(row: SqlValue[]): Promise<boolean> {
@@ -291,7 +317,7 @@ class FtsScanOperator implements BatchOperator {
   }
 
   private async initMatches(): Promise<void> {
-    const { table, matches, columns } = this.plan;
+    const { table, matches, columns, scoreOrder } = this.plan;
     const roots = matches.map((m) => {
       const qv = evalExprSync(m.query, [], this.ctx);
       if (qv === null) throw new SqlError('fts5: syntax error near ""');
@@ -303,7 +329,8 @@ class FtsScanOperator implements BatchOperator {
     const cache: FtsPostingCache = new Map();
     let approxBytes = 0;
 
-    for (const spec of scanSpecs) {
+    // 複数語の posting 走査を MAX_REGION_CONCURRENCY 並列で進める (Q10-OPT)。
+    await drainPool([...scanSpecs], MAX_REGION_CONCURRENCY, async (spec) => {
       const byDoc = new Map<bigint, Map<number, number[]>>();
       const span = encodeFtsPostingScanSpan(table.tableId, spec.termUtf8, spec.prefix);
       for await (const entry of this.rt.txn.scanKv(span)) {
@@ -338,22 +365,13 @@ class FtsScanOperator implements BatchOperator {
         }
       }
       cache.set(spec.scanKey, byDoc);
-    }
+    });
 
     const evaluated = evaluateFtsQueries(roots, cache, this.hasScore);
     this.matchedDocs = evaluated.matchedDocs;
     this.matchedPhrases = evaluated.matchedPhrasesByDoc;
 
     if (this.hasScore && this.matchedDocs.length > 0) {
-      let docs = 0n;
-      let toks = 0n;
-      for await (const entry of this.rt.txn.scanKv(encodeFtsStatsSpan(table.tableId))) {
-        const st = decodeFtsStatsValue(entry.value);
-        docs += st.docCount;
-        toks += st.totalTokens;
-      }
-      this.totalDocs = Number(docs);
-      this.avgdl = this.totalDocs > 0 ? Number(toks) / this.totalDocs : 0;
       this.scoreWeights = columns.map((c) => {
         if (!c.ftsScore || c.ftsScore.isRank || c.ftsScore.weights.length === 0) return null;
         return c.ftsScore.weights.map((we) => {
@@ -361,11 +379,71 @@ class FtsScanOperator implements BatchOperator {
           return wv === null ? 0.0 : castToRealValue(wv);
         });
       });
+
+      const loadStats = async (): Promise<void> => {
+        let docs = 0n;
+        let toks = 0n;
+        for await (const entry of this.rt.txn.scanKv(encodeFtsStatsSpan(table.tableId))) {
+          const st = decodeFtsStatsValue(entry.value);
+          docs += st.docCount;
+          toks += st.totalTokens;
+        }
+        this.totalDocs = Number(docs);
+        this.avgdl = this.totalDocs > 0 ? Number(toks) / this.totalDocs : 0;
+      };
+
+      if (scoreOrder) {
+        approxBytes += this.matchedDocs.length * 48;
+        if (approxBytes > maxBytes) {
+          throw new ResourceLimitError(
+            `FTS5 score sort exceeded memory limit (${approxBytes} > ${maxBytes} bytes)`,
+          );
+        }
+        // 軽量な stats と doclen だけを並列一括取得し、重い d/ を読む前にスコア順へ整列する。
+        const loadAllDoclens = async (): Promise<number[]> => {
+          const DOCLEN_CHUNK = 4096;
+          const all = new Array<number>(this.matchedDocs.length);
+          for (let offset = 0; offset < this.matchedDocs.length; offset += DOCLEN_CHUNK) {
+            const slice = this.matchedDocs.slice(offset, offset + DOCLEN_CHUNK);
+            const raws = await this.rt.txn.batchGet(slice.map((id) => encodeFtsDoclenKey(table.tableId, id)));
+            for (let i = 0; i < slice.length; i++) {
+              const raw = raws[i];
+              all[offset + i] = raw ? decodeFtsDoclenValue(raw) : 0;
+            }
+          }
+          return all;
+        };
+        const [, allDoclens] = await Promise.all([loadStats(), loadAllDoclens()]);
+        const sortWeights = this.scoreWeights[scoreOrder.scoreColIdx] ?? [];
+        const ordered: OrderedFtsDoc[] = new Array(this.matchedDocs.length);
+        for (let i = 0; i < this.matchedDocs.length; i++) {
+          const rowid = this.matchedDocs[i]!;
+          const dl = allDoclens[i]!;
+          const phrases = this.matchedPhrases.get(rowid) ?? [];
+          const score = computeBm25Score(rowid, dl, this.totalDocs, this.avgdl, phrases, sortWeights);
+          ordered[i] = { rowid, dl, scoreVal: sqlReal(score) };
+        }
+        const orderItem: OrderByItem = {
+          expr: { kind: "literal", value: null },
+          dir: scoreOrder.dir,
+          collation: scoreOrder.collation,
+          ...(scoreOrder.nulls !== undefined ? { nulls: scoreOrder.nulls } : {}),
+        };
+        ordered.sort((a, b) => {
+          const cmp = compareOrderByKeys([a.scoreVal], [b.scoreVal], [orderItem]);
+          if (cmp !== 0) return cmp;
+          return a.rowid < b.rowid ? -1 : a.rowid > b.rowid ? 1 : 0;
+        });
+        this.orderedDocs = ordered;
+        this.nextChunkSize = Math.max(8, Math.min(32, Math.max(1, scoreOrder.topKHint) * 3));
+      } else {
+        await loadStats();
+      }
     }
   }
 
   async next(): Promise<Batch | null> {
-    const { table, columns, matches } = this.plan;
+    const { table, columns, matches, scoreOrder } = this.plan;
     if (matches.length === 0) {
       // MATCH なし走査: bm25() は -0.0、rank は NULL (SQLite 3.51.3 実測準拠)。
       if (!this.initialized) {
@@ -409,6 +487,56 @@ class FtsScanOperator implements BatchOperator {
       const count = Math.min(DEFAULT_BATCH_SIZE, this.matchedDocs.length - this.cursor);
       this.cursor += count;
       return { rowCount: count, columns: [] };
+    }
+
+    // スコア順押し下げ時: 上位小チャンクごとに d/ を遅延取得し、1 チャンク通過したら即 yield して TopN 早期打切りを効かせる。
+    if (scoreOrder) {
+      const rows: SqlValue[][] = [];
+      while (rows.length === 0 && this.cursor < this.orderedDocs.length) {
+        const chunkLen = this.nextChunkSize;
+        const slice = this.orderedDocs.slice(this.cursor, this.cursor + chunkLen);
+        this.cursor += slice.length;
+        this.nextChunkSize = Math.min(256, chunkLen * 2);
+
+        const dataRaws = this.needDataRow
+          ? await this.rt.txn.batchGet(
+              slice.map((d) => encodeDataRowKey(table.tableId, slot16Of(sqlInt(d.rowid), "BINARY"), [sqlInt(d.rowid)])),
+            )
+          : null;
+
+        for (let k = 0; k < slice.length; k++) {
+          const item = slice[k]!;
+          let decoded: SqlValue[] | null = null;
+          if (this.needDataRow) {
+            const raw = dataRaws![k];
+            if (raw === null || raw === undefined) {
+              throw new Error(`FTS5 index/data mismatch: missing rowid ${item.rowid} on table ${table.name}`);
+            }
+            decoded = decodeTableRowSlots(raw, table, this.physicalSlotIndices);
+          }
+          const outRow: SqlValue[] = new Array(columns.length);
+          for (let i = 0; i < this.physicalOutputPos.length; i++) {
+            const outIdx = this.physicalOutputPos[i]!;
+            const slot = this.physicalSlotIndices[i]!;
+            outRow[outIdx] = decoded ? decoded[i]! : slot === 0 ? sqlInt(item.rowid) : sqlNull();
+          }
+          const phrases = this.matchedPhrases.get(item.rowid) ?? [];
+          for (let i = 0; i < columns.length; i++) {
+            if (!columns[i]!.ftsScore) continue;
+            if (i === scoreOrder.scoreColIdx) {
+              outRow[i] = item.scoreVal;
+            } else {
+              const weights = this.scoreWeights[i] ?? [];
+              outRow[i] = sqlReal(
+                computeBm25Score(item.rowid, item.dl, this.totalDocs, this.avgdl, phrases, weights),
+              );
+            }
+          }
+          if (await this.evalResidual(outRow)) rows.push(outRow);
+        }
+      }
+      if (rows.length === 0) return null;
+      return fromRows(rows);
     }
 
     const CHUNK = 256;
@@ -465,6 +593,7 @@ class FtsScanOperator implements BatchOperator {
     if (this.iter?.return) await this.iter.return();
     this.iter = null;
     this.matchedDocs = [];
+    this.orderedDocs = [];
     this.matchedPhrases = new Map();
   }
 }
@@ -581,9 +710,72 @@ class IndexScanOperator implements BatchOperator {
  */
 export const INDEX_LOOKUP_BATCH_SIZE = 256;
 
+/**
+ * 索引区間群または unique 厳密点キー列から、対応する本体データ行キー (`d/...`) を走査順に返す共有ストリーム。
+ * - unique 点キーが揃っていれば `batchGet` で束ねて読む (取引内点読取キャッシュも効く)。
+ * - 未確定書込と交差しない複数/単一区間は `execCoprocessor` (`scanKind: "index_keys"`) で Region ごとに 1 RPC へ束ねる。
+ * - 未確定書込と交差する場合 (RYOW) または最適化無効時は `scanKv` へフォールバックする。
+ */
+async function* streamIndexDataKeys(
+  table: TableSchema,
+  index: IndexSchema,
+  spans: readonly KeySpan[],
+  pointKeys: readonly Uint8Array[] | undefined,
+  exactHeaderMatched: boolean,
+  reverse: boolean,
+  rt: ExecRuntime,
+): AsyncGenerator<Uint8Array> {
+  if (pointKeys && pointKeys.length > 0 && index.kind === "unique") {
+    const ordered = reverse ? [...pointKeys].reverse() : pointKeys;
+    for (let i = 0; i < ordered.length; i += INDEX_LOOKUP_BATCH_SIZE) {
+      const entries = await rt.txn.batchGet(ordered.slice(i, i + INDEX_LOOKUP_BATCH_SIZE));
+      for (const entry of entries) {
+        if (entry !== null) yield encodeDataKeyForUniquePayload(table, index, entry);
+      }
+    }
+    return;
+  }
+  if (spans.length === 0) return;
+
+  if (!rt.optOptions?.disableOptimizations && !rt.txn.hasStagedWritesIn(spans)) {
+    const coproPlan: V2CoprocessorPlan = {
+      kind: "v2_scan",
+      outputTypes: ["blob"],
+      scanKind: "index_keys",
+      table,
+      index,
+      exactHeaderMatched,
+      outputSlots: [],
+      reverse,
+      maxMemoryBytes: rt.maxMemoryBytes,
+      params: rt.params,
+      nowMs: rt.nowMs,
+    };
+    for await (const batch of rt.txn.execCoprocessor(spans, () => coproPlan)) {
+      const col = batch.columns[0];
+      if (!col) continue;
+      const sel = batch.selection;
+      for (let r = 0; r < batch.rowCount; r++) {
+        const v = getColumnValue(col, sel ? sel[r]! : r);
+        if (v && v.tag === "blob") yield v.value;
+      }
+    }
+    return;
+  }
+
+  for (let i = 0; i < spans.length; i++) {
+    const sp = reverse ? spans[spans.length - 1 - i]! : spans[i]!;
+    for await (const entry of rt.txn.scanKv(sp, { reverse })) {
+      if (!exactHeaderMatched && index.kind === "local") {
+        if (!matchesDataHeader(entry.key, table.tableId, index.indexId)) continue;
+      }
+      yield buildDataRowKeyFromIndexEntry(entry, table, index);
+    }
+  }
+}
+
 class IndexLookupOperator implements BatchOperator {
-  private spanIdx = 0;
-  private iter: AsyncIterator<import("../contracts/phase1").KvEntry> | null = null;
+  private keyIter: AsyncGenerator<Uint8Array> | null = null;
   private readonly ctx: EvalContext;
 
   constructor(
@@ -593,34 +785,29 @@ class IndexLookupOperator implements BatchOperator {
     this.ctx = buildEvalContext(rt);
   }
 
-  open(): void {
-    this.spanIdx = 0;
-    this.iter = null;
+  async open(): Promise<void> {
+    if (this.keyIter) await this.keyIter.return(undefined);
+    this.keyIter = null;
   }
 
   /** 索引を走査順に進め、当たった行キーを最大 max 件集める。空なら索引の終わり。 */
   private async pullDataKeys(max: number): Promise<Uint8Array[]> {
+    if (!this.keyIter) {
+      this.keyIter = streamIndexDataKeys(
+        this.plan.table,
+        this.plan.index,
+        this.plan.spans,
+        this.plan.pointKeys,
+        this.plan.exactHeaderMatched,
+        this.plan.reverse,
+        this.rt,
+      );
+    }
     const keys: Uint8Array[] = [];
     while (keys.length < max) {
-      if (!this.iter) {
-        if (this.spanIdx >= this.plan.spans.length) break;
-        const sp = this.plan.spans[this.spanIdx++]!;
-        this.iter = this.rt.txn
-          .scanKv(sp, { reverse: this.plan.reverse })
-          [Symbol.asyncIterator]();
-      }
-      const step = await this.iter.next();
-      if (step.done) {
-        this.iter = null;
-        continue;
-      }
-      const entry = step.value;
-      if (!this.plan.exactHeaderMatched && this.plan.index.kind === "local") {
-        if (!matchesDataHeader(entry.key, this.plan.table.tableId, this.plan.index.indexId)) {
-          continue;
-        }
-      }
-      keys.push(buildDataRowKeyFromIndexEntry(entry, this.plan.table, this.plan.index));
+      const step = await this.keyIter.next();
+      if (step.done) break;
+      keys.push(step.value);
     }
     return keys;
   }
@@ -650,8 +837,8 @@ class IndexLookupOperator implements BatchOperator {
   }
 
   async close(): Promise<void> {
-    if (this.iter?.return) await this.iter.return();
-    this.iter = null;
+    if (this.keyIter) await this.keyIter.return(undefined);
+    this.keyIter = null;
   }
 }
 
@@ -799,6 +986,399 @@ function coerceHashJoinSide(
   return applyComparisonAffinity(val, comparisonAffinity(myAff, otherAff));
 }
 
+/** 左右の結合鍵 (先頭 n 個) が SQLite の `=` と親和性・照合規則で一致するか判定する (HashJoin / IndexLookupJoin 共有)。 */
+function joinKeysEqual(
+  lKeys: readonly SqlValue[],
+  rKeys: readonly SqlValue[],
+  affinities: readonly { readonly left: Affinity | null; readonly right: Affinity | null }[],
+  collations: readonly Collation[],
+  n: number,
+): boolean {
+  for (let i = 0; i < n; i++) {
+    const lv = lKeys[i] ?? null;
+    const rv = rKeys[i] ?? null;
+    if (lv === null || rv === null) return false;
+    const aff = affinities[i]!;
+    if (compareWithAffinity(lv, rv, aff.left, aff.right, collations[i]!) !== 0) return false;
+  }
+  return true;
+}
+
+/** 1 回の `batchGet` で読むデータ行キーの束サイズを、観測した行サイズに応じて縮小する (巨大行のメモリ急増防止)。 */
+function adaptiveDataChunkSize(avgRawBytes: number, maxBytes: number): number {
+  const budget = Math.max(64 * 1024, Math.floor(maxBytes / 4));
+  if (avgRawBytes <= 0) return Math.min(64, INDEX_LOOKUP_BATCH_SIZE);
+  return Math.max(1, Math.min(64, Math.floor(budget / avgRawBytes)));
+}
+
+/** IndexLookupJoin: 外側 (左) を小バッチで読み、右側 PK/索引へ束ねて引き当て、右表全件をメモリに載せない。 */
+class IndexLookupJoinOperator implements BatchOperator {
+  private readonly leftOp: BatchOperator;
+  private readonly ctx: EvalContext;
+  private readonly maxBytes: number;
+  private readonly rightFilterHasSub: boolean;
+  private stream: AsyncGenerator<Batch> | null = null;
+
+  constructor(
+    private readonly plan: Extract<PhysicalPlan, { kind: "index_lookup_join" }>,
+    private readonly rt: ExecRuntime,
+  ) {
+    this.leftOp = buildOperator(plan.left, rt);
+    this.ctx = buildEvalContext(rt);
+    this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
+    this.rightFilterHasSub =
+      plan.rightResidualFilter !== undefined && exprContainsSubquery(plan.rightResidualFilter);
+  }
+
+  async open(): Promise<void> {
+    if (this.stream) await this.stream.return(undefined);
+    this.stream = null;
+    await this.leftOp.open();
+  }
+
+  private async passesRightFilter(row: SqlValue[]): Promise<boolean> {
+    const f = this.plan.rightResidualFilter;
+    if (!f) return true;
+    const v = this.rightFilterHasSub ? await evalExprAsync(f, row, this.ctx) : evalExprSync(f, row, this.ctx);
+    return toSqliteBool(v) === true;
+  }
+
+  private async *fetchDataRowsInChunks(keys: AsyncIterable<Uint8Array> | readonly Uint8Array[]): AsyncGenerator<SqlValue[]> {
+    const { table, outputSlots } = this.plan.target;
+    let avgRawBytes = 0;
+    let seenCount = 0;
+    const pending: Uint8Array[] = [];
+    const flush = async (): Promise<SqlValue[][]> => {
+      if (pending.length === 0) return [];
+      const batchKeys = pending.splice(0, pending.length);
+      const rawRows = await this.rt.txn.batchGet(batchKeys);
+      const out: SqlValue[][] = [];
+      for (const raw of rawRows) {
+        if (!raw) continue;
+        seenCount++;
+        avgRawBytes += (raw.byteLength - avgRawBytes) / seenCount;
+        const decoded = decodeTableRowSlots(raw, table, outputSlots);
+        if (await this.passesRightFilter(decoded)) out.push(decoded);
+      }
+      return out;
+    };
+    const isSync = Array.isArray(keys);
+    if (isSync) {
+      let i = 0;
+      while (i < keys.length) {
+        const size = adaptiveDataChunkSize(avgRawBytes, this.maxBytes);
+        for (let k = 0; k < size && i < keys.length; k++) pending.push(keys[i++]!);
+        for (const row of await flush()) yield row;
+      }
+      return;
+    }
+    for await (const key of keys as AsyncIterable<Uint8Array>) {
+      pending.push(key);
+      if (pending.length >= adaptiveDataChunkSize(avgRawBytes, this.maxBytes)) {
+        for (const row of await flush()) yield row;
+      }
+    }
+    for (const row of await flush()) yield row;
+  }
+
+  private async *streamRightRows(
+    pointKeys: readonly Uint8Array[],
+    spans: readonly KeySpan[],
+  ): AsyncGenerator<SqlValue[]> {
+    const target: JoinLookupTarget = this.plan.target;
+    const { table, index, isExactPoint, coveringMap, outputSlots, schema } = target;
+    if (isExactPoint) {
+      const deduped = dedupeSortedKeys(pointKeys);
+      if (deduped.length === 0) return;
+      if (!index) {
+        yield* this.fetchDataRowsInChunks(deduped);
+        return;
+      }
+      if (coveringMap) {
+        for (let i = 0; i < deduped.length; i += INDEX_LOOKUP_BATCH_SIZE) {
+          const raw = await this.rt.txn.batchGet(deduped.slice(i, i + INDEX_LOOKUP_BATCH_SIZE));
+          for (const entry of raw) {
+            if (!entry) continue;
+            const decoded = decodeIndexCoveringRow(entry, index, coveringMap);
+            if (await this.passesRightFilter(decoded)) yield decoded;
+          }
+        }
+        return;
+      }
+      yield* this.fetchDataRowsInChunks(streamIndexDataKeys(table, index, [], deduped, true, false, this.rt));
+      return;
+    }
+
+    const norm = normalizeSpans(spans);
+    if (norm.length === 0) return;
+
+    if (!index || coveringMap) {
+      if (!this.rt.optOptions?.disableOptimizations && !this.rt.txn.hasStagedWritesIn(norm)) {
+        const rf = this.plan.rightResidualFilter;
+        const pushFilter = rf !== undefined && !this.rightFilterHasSub && !exprHasOuterRef(rf);
+        const coproPlan: V2CoprocessorPlan = index
+          ? {
+              kind: "v2_scan",
+              outputTypes: schema.map(() => "mixed"),
+              scanKind: "index_covering",
+              table,
+              index,
+              exactHeaderMatched: true,
+              outputSlots: [],
+              indexOutputMap: coveringMap,
+              ...(pushFilter ? { filter: rf } : {}),
+              maxMemoryBytes: this.maxBytes,
+              params: this.rt.params,
+              nowMs: this.rt.nowMs,
+            }
+          : {
+              kind: "v2_scan",
+              outputTypes: schema.map(() => "mixed"),
+              scanKind: "table",
+              table,
+              exactHeaderMatched: true,
+              outputSlots,
+              ...(pushFilter ? { filter: rf } : {}),
+              maxMemoryBytes: this.maxBytes,
+              params: this.rt.params,
+              nowMs: this.rt.nowMs,
+            };
+        for await (const batch of this.rt.txn.execCoprocessor(norm, () => coproPlan)) {
+          for (const row of toRows(batch)) {
+            if (pushFilter || (await this.passesRightFilter(row))) yield row;
+          }
+        }
+        return;
+      }
+      for (const sp of norm) {
+        for await (const entry of this.rt.txn.scanKv(sp)) {
+          const decoded = index
+            ? decodeIndexCoveringRow(entry.value, index, coveringMap!)
+            : decodeTableRowSlots(entry.value, table, outputSlots);
+          if (await this.passesRightFilter(decoded)) yield decoded;
+        }
+      }
+      return;
+    }
+
+    yield* this.fetchDataRowsInChunks(streamIndexDataKeys(table, index, norm, undefined, true, false, this.rt));
+  }
+
+  private async *run(): AsyncGenerator<Batch> {
+    const { leftKeys, rightKeys, keyCollations, keyAffinities, joinType, target, residualCondition } = this.plan;
+    const preserveOuterOrder = this.plan.preserveOuterOrder === true;
+    const kLen = leftKeys.length;
+    const rightWidth = target.schema.length;
+    const nullRight: SqlValue[] = Array.from({ length: rightWidth }, () => null);
+    const keySpecs = target.index ? target.index.keyColumns : target.table.pkColumns;
+    const dirs = target.keySources.map((_, i) => keySpecs[i]!.dir);
+    const colls = target.keySources.map((_, i) => keySpecs[i]!.collation);
+    const flushBytes = Math.max(64 * 1024, Math.floor(this.maxBytes / 4));
+    const outerByteBudget = flushBytes;
+
+    let leftBuf: SqlValue[][] = [];
+    let leftPos = 0;
+    let leftDone = false;
+    let targetOuterRows = 16;
+
+    const pullOuterBatch = async (): Promise<SqlValue[][]> => {
+      const batch: SqlValue[][] = [];
+      let bytes = 0;
+      while (batch.length < targetOuterRows) {
+        while (leftPos >= leftBuf.length) {
+          // 外側順保持モード (presorted TopN 配下) では下流の小チャンク以上を先読みしない。
+          if (leftDone || (preserveOuterOrder && batch.length > 0)) return batch;
+          const next = await this.leftOp.next();
+          if (!next) {
+            leftDone = true;
+            return batch;
+          }
+          if (next.rowCount === 0) continue;
+          leftBuf = toRows(next);
+          leftPos = 0;
+        }
+        const row = leftBuf[leftPos]!;
+        const rb = estimateRowBytes(row);
+        if (batch.length > 0 && bytes + rb > outerByteBudget) break;
+        leftPos++;
+        batch.push(row);
+        bytes += rb;
+      }
+      targetOuterRows = Math.min(64, targetOuterRows * 2);
+      return batch;
+    };
+
+    const outBuf: SqlValue[][] = [];
+    let outBytes = 0;
+    const emit = (row: SqlValue[]) => {
+      outBuf.push(row);
+      outBytes += estimateRowBytes(row);
+    };
+
+    for (;;) {
+      const outerRows = await pullOuterBatch();
+      if (outerRows.length === 0) break;
+
+      // 現在の外側小バッチだけをハッシュ表化し、重複する探索キーをまとめて 1 回だけ引く。
+      const outerBuckets = new Map<string, { idx: number; row: SqlValue[]; rawKeys: SqlValue[] }[]>();
+      const matched = joinType === "LEFT" ? new Uint8Array(outerRows.length) : null;
+      const pointKeys: Uint8Array[] = [];
+      const spans: KeySpan[] = [];
+
+      for (let i = 0; i < outerRows.length; i++) {
+        const lRow = outerRows[i]!;
+        const rawLKeys: SqlValue[] = new Array(kLen);
+        const normLKeys: SqlValue[] = new Array(kLen);
+        let hasNull = false;
+        for (let k = 0; k < kLen; k++) {
+          const v = evalExprSync(leftKeys[k]!, lRow, this.ctx);
+          rawLKeys[k] = v;
+          if (v === null || (v.tag === "real" && Number.isNaN(v.value))) {
+            hasNull = true;
+            break;
+          }
+          const aff = keyAffinities[k]!;
+          const norm = coerceHashJoinSide(v, aff.left, aff.right);
+          if (norm === null || (norm.tag === "real" && Number.isNaN(norm.value))) {
+            hasNull = true;
+            break;
+          }
+          normLKeys[k] = norm;
+        }
+        if (hasNull) continue;
+
+        const hKey = tupleHashKey(normLKeys, keyCollations);
+        let bucket = outerBuckets.get(hKey);
+        if (!bucket) {
+          bucket = [];
+          outerBuckets.set(hKey, bucket);
+        }
+        bucket.push({ idx: i, row: lRow, rawKeys: rawLKeys });
+
+        const probeVals: SqlValue[] = target.keySources.map((src) =>
+          src.kind === "const" ? src.value : normLKeys[src.joinKeyIdx]!,
+        );
+        if (target.isExactPoint) {
+          if (!target.index) {
+            pointKeys.push(
+              encodeDataRowKey(target.table.tableId, slot16Of(probeVals[0]!, colls[0]!), probeVals, dirs, colls),
+            );
+          } else {
+            pointKeys.push(
+              encodeUniqueIndexKey(target.table.tableId, target.index.indexId, probeVals, [], dirs, [], colls),
+            );
+          }
+        } else {
+          const hdr = !target.index
+            ? encodeDataSlotPrefix(target.table.tableId, slot16Of(probeVals[0]!, colls[0]!), 0)
+            : target.index.kind === "local"
+              ? encodeLocalIndexPrefix(
+                  target.table.tableId,
+                  slot16Of(probeVals[0]!, colls[0]!),
+                  target.index.indexId,
+                )
+              : target.index.kind === "unique"
+                ? encodeUniqueIndexPrefix(target.table.tableId, target.index.indexId)
+                : encodeGlobalIndexPrefix(target.table.tableId, target.index.indexId);
+          const prefix = concatBytes([hdr, encodeKeyTuple(probeVals, dirs, colls)]);
+          const endKey = prefixEnd(prefix);
+          if (endKey) spans.push({ startKey: prefix, endKey });
+        }
+      }
+
+      const orderedOut: (SqlValue[][] | null)[] | null = preserveOuterOrder
+        ? new Array<SqlValue[][] | null>(outerRows.length).fill(null)
+        : null;
+
+      if (outerBuckets.size > 0) {
+        for await (const rRow of this.streamRightRows(pointKeys, spans)) {
+          const rawRKeys: SqlValue[] = new Array(kLen);
+          const normRKeys: SqlValue[] = new Array(kLen);
+          let hasNull = false;
+          for (let k = 0; k < kLen; k++) {
+            const v = evalExprSync(rightKeys[k]!, rRow, this.ctx);
+            rawRKeys[k] = v;
+            if (v === null || (v.tag === "real" && Number.isNaN(v.value))) {
+              hasNull = true;
+              break;
+            }
+            const aff = keyAffinities[k]!;
+            normRKeys[k] = coerceHashJoinSide(v, aff.right, aff.left);
+          }
+          if (hasNull) continue;
+          const bucket = outerBuckets.get(tupleHashKey(normRKeys, keyCollations));
+          if (!bucket) continue;
+          for (const outer of bucket) {
+            if (!joinKeysEqual(outer.rawKeys, rawRKeys, keyAffinities, keyCollations, kLen)) continue;
+            const combined = [...outer.row, ...rRow];
+            if (residualCondition) {
+              const ok = toSqliteBool(await evalExprAsync(residualCondition, combined, this.ctx));
+              if (ok !== true) continue;
+            }
+            if (matched) matched[outer.idx] = 1;
+            if (orderedOut) {
+              let slot = orderedOut[outer.idx];
+              if (!slot) {
+                slot = [];
+                orderedOut[outer.idx] = slot;
+              }
+              slot.push(combined);
+            } else {
+              emit(combined);
+              if (outBuf.length >= DEFAULT_BATCH_SIZE || outBytes >= flushBytes) {
+                yield fromRows(outBuf.splice(0, outBuf.length));
+                outBytes = 0;
+              }
+            }
+          }
+        }
+      }
+
+      if (orderedOut) {
+        for (let i = 0; i < outerRows.length; i++) {
+          const hits = orderedOut[i];
+          if (hits && hits.length > 0) {
+            for (const row of hits) emit(row);
+          } else if (joinType === "LEFT") {
+            emit([...outerRows[i]!, ...nullRight]);
+          }
+        }
+        // 外側順保持時は小バッチ単位で即 yield し、上位 TopN が次チャンクを引く前に打ち切れるようにする。
+        if (outBuf.length > 0) {
+          yield fromRows(outBuf.splice(0, outBuf.length));
+          outBytes = 0;
+        }
+      } else if (matched) {
+        for (let i = 0; i < outerRows.length; i++) {
+          if (matched[i] === 0) {
+            emit([...outerRows[i]!, ...nullRight]);
+            if (outBuf.length >= DEFAULT_BATCH_SIZE || outBytes >= flushBytes) {
+              yield fromRows(outBuf.splice(0, outBuf.length));
+              outBytes = 0;
+            }
+          }
+        }
+      }
+    }
+
+    if (outBuf.length > 0) {
+      yield fromRows(outBuf.splice(0, outBuf.length));
+    }
+  }
+
+  async next(): Promise<Batch | null> {
+    if (!this.stream) this.stream = this.run();
+    const step = await this.stream.next();
+    return step.done ? null : step.value;
+  }
+
+  async close(): Promise<void> {
+    if (this.stream) await this.stream.return(undefined);
+    this.stream = null;
+    await this.leftOp.close();
+  }
+}
+
 /** 右 (build) 側の 1 行。`inNull` は ANTI_NULL_AWARE で IN 値が NULL の行。 */
 interface HashBuildEntry {
   readonly row: SqlValue[] | null;
@@ -915,14 +1495,7 @@ class HashJoinOperator implements BatchOperator {
 
   /** 右の候補が左の鍵 (先頭 n 個) と SQLite の `=` で一致するか。 */
   private keysEqual(lKeys: readonly SqlValue[], cand: HashBuildEntry, n: number): boolean {
-    for (let i = 0; i < n; i++) {
-      const aff = this.plan.keyAffinities[i]!;
-      const rv = cand.keys[i] ?? null;
-      const lv = lKeys[i] ?? null;
-      if (lv === null || rv === null) return false;
-      if (compareWithAffinity(lv, rv, aff.left, aff.right, this.plan.keyCollations[i]!) !== 0) return false;
-    }
-    return true;
+    return joinKeysEqual(lKeys, cand.keys, this.plan.keyAffinities, this.plan.keyCollations, n);
   }
 
   private async nextLeftBatch(): Promise<Batch | null> {
@@ -1407,6 +1980,8 @@ class TopNOperator implements BatchOperator {
   }
 
   private async drainInto(state: SyncTopNState, allowFallback: boolean): Promise<boolean> {
+    const primaryOnly =
+      this.plan.primaryKeyPresorted === true && this.plan.orderBy.length > 0 ? [this.plan.orderBy[0]!] : null;
     for (;;) {
       let batch: Batch | null;
       try {
@@ -1417,13 +1992,26 @@ class TopNOperator implements BatchOperator {
       }
       if (!batch) return true;
       if (batch.rowCount === 0) continue;
-      if (!this.hasSub) {
+      if (!this.hasSub && !primaryOnly) {
         state.feedBatch(batch, this.ctx);
       } else {
-        for (const row of toRows(batch)) {
+        const cols = batch.columns.length;
+        for (let r = 0; r < batch.rowCount; r++) {
+          const row: SqlValue[] = new Array(cols);
+          readRowInto(batch, r, row);
           const keys: SqlValue[] = new Array(this.plan.orderBy.length);
           for (let k = 0; k < this.plan.orderBy.length; k++) {
-            keys[k] = await evalExprAsync(this.plan.orderBy[k]!.expr, row, this.ctx);
+            keys[k] = this.hasSub
+              ? await evalExprAsync(this.plan.orderBy[k]!.expr, row, this.ctx)
+              : evalExprSync(this.plan.orderBy[k]!.expr, row, this.ctx);
+          }
+          if (primaryOnly && state.isFull()) {
+            const worstPrimary = state.worstPrimaryKey()!;
+            if (compareOrderByKeys([keys[0]!], [worstPrimary], primaryOnly) > 0) {
+              // 入力は第 1 キー単調非減少のため、以後の行はすべて現在の最悪エントリより悪い。
+              await this.childOp.close();
+              return true;
+            }
           }
           state.feedRow(row, keys);
         }
@@ -1691,6 +2279,8 @@ export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime): BatchOperato
       return new ProjectOperator(buildOperator(plan.input, rt), plan.exprs, rt);
     case "hash_join":
       return new HashJoinOperator(plan, rt);
+    case "index_lookup_join":
+      return new IndexLookupJoinOperator(plan, rt);
     case "nested_loop_join":
       return new NestedLoopJoinOperator(plan, rt);
     case "hash_agg":
