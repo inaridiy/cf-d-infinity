@@ -31,6 +31,7 @@ import {
   type SnapshotPin,
   type SstRef,
   type StorageFaults,
+  type StorageStatsSummary,
   type StoreCursor,
   type StoreRows,
   type WalEntry,
@@ -1293,6 +1294,38 @@ export class RegionKernel {
       flushedSeq: retired ? 0 : this.store.flushedSeq,
     };
   }
+  storageStats(): StorageStatsSummary & {
+    readonly regionId: string;
+    readonly routeEpoch: number;
+    readonly lifecycle: Lifecycle;
+    readonly span: KeySpan;
+    readonly seq: number;
+    readonly flushedSeq: number;
+  } {
+    const retired = this.lifecycle === "retired";
+    const base = {
+      regionId: this.owner.regionId,
+      routeEpoch: this.owner.routeEpoch,
+      lifecycle: this.lifecycle,
+      span: this.owner.span,
+      seq: retired ? 0 : this.store.seq,
+      flushedSeq: retired ? 0 : this.store.flushedSeq,
+    };
+    if (retired) {
+      return {
+        ...base,
+        liveRows: 0,
+        liveBytes: 0,
+        overflowChunks: 0,
+        overflowBytes: 0,
+        tombstones: 0,
+        activeGenerations: 0,
+        databaseBytes: this.db.databaseBytes?.() ?? null,
+        suggestedSplitKey: null,
+      };
+    }
+    return { ...base, ...this.store.storageStats(this.owner.span) };
+  }
   private get sstLeaseMs() {
     return this.options.sstLeaseMs ?? SST_LEASE_MS;
   }
@@ -1646,6 +1679,7 @@ export type KernelRegionMethod =
   | "readUnflushedWal"
   | "markWalFlushed"
   | "status"
+  | "storageStats"
   | "exportSnapshotPage"
   | "registerSst"
   | "holdSnapshot"

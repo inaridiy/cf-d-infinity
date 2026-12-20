@@ -5,7 +5,7 @@ v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋�
 
 | モデル | 対象 | 状態 |
 |---|---|---|
-| `q1_mvcc_storage_gc.qnt` | `latest` + `undo_<gen>` + `wal_<gen>(seq, c, batch)` の MVCC 可視性、逆順 `c` 適用下の `seq` フラッシュ、`DROP TABLE` 世代 GC、`born_ts`、墓標と `ended_txns` の GC | Phase 0・2 検査対象 |
+| `q1_mvcc_storage_gc.qnt` | `latest` + `undo_<gen>` + `wal_<gen>(seq, c, batch)` の MVCC 可視性、逆順 `c` 適用下の `seq` フラッシュ、`DROP TABLE` 世代 GC、`born_ts`、墓標と `ended_txns` の GC、静かな Region の時間有界物理消去 (`q1_bounded_erasure`) | Phase 0・2 検査対象 |
 | `q2_txdo_2pc_serializable.qnt` | 1PC ＋ 固定 `TxDO` 2PC ＋ 短命永続 `Read-Intent` ＋ `Sync Finalize` ＋ HLC 再起動復旧 ＋ 時計のずれの下での不確実性窓と Read-Refresh | Phase 0・2 検査対象 |
 | `q2b_single_writer_fence.qnt` | 単一書込 Region (W) ＋ 複数読取専用 Region (R_i) の HLC Read-Fence (`prepareSingleWriter` → `R_i.refresh` → `commitSingleWriter`, `TxDO` RPC 0 回) と Split Drain / 非オンライン DDL 柵 | 検査対象 |
 | `q2c_implicit_txdo_reg.qnt` | 3-RTT 2PC (`TxDO` 暗黙登録・`commitAndFinalize` 統合・ピギーバック `forget`・永続単調時計による期限合意・`aborted` 墓標保持) | 検査対象 |
@@ -38,13 +38,14 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 - **test** は `quint test` で各モデル内の決定的な実行列を検査する。検査器の異常終了、反例の欠落、
   テスト 0 件はいずれも失敗となる。
 - Q2、Q7 と Q8、Q4 と Q9、Q10 と Q11 の 4 組は、残りのモデルと並行して検査し、結果を最後に表示する。
-  全 190 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
+  全 197 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
 
 全探索の状態数と TLC の実行時間は次のとおり。時間は、上の全件検査の中で他の組と並行して測った。
 
 | green | 状態数 | TLC |
 |---|---|---|
 | `q1_mvcc_storage_gc` | 9,892 | 1.6 秒 |
+| `q1_bounded_erasure` | 4,682 | 1.0 秒 |
 | `q2_txdo_2pc_serializable` | 5,895,033 | 154.6 秒 |
 | `q3_split_lr_cutover` | 43,401 | 3.0 秒 |
 | `q4_f1_online_ddl` | 182,908 | 9.5 秒 |
@@ -117,6 +118,13 @@ R2 PUT の直後に応答を失えば同一 `seq` を再送する。世代を落
 この仮定を満たす。短いと再送を新しい取引とみなして 2 回適用する。
 R2 到達を待つ条件は `appliedOnce` には要らず、取引 ID が WAL に載る前に結果を捨てないための余裕である。
 対象は確定結果だけで、中止の記録は扱わない。
+
+`q1_bounded_erasure` は、上書きや削除の後に件数上限 (`genMax`, `sstEvery`) に達しないまま静まった Region でも、DO SQLite (`latest` 墓標・`undo_<gen>`・`wal_<gen>`) と R2 (`.sst`・`.wal`) の両方から消去済みバイト列が時間有界 (`DEFAULT_ERASE_RETENTION_MS = OLTP_RETENTION_MS` + 非現行 `.sst` 猶予 + アクティブ pin 解放後) に完全消滅すること (`physicalErasureComplete`) を `snapshotExact` と同時に全探索する。実装の 4 条件はすべて外すと赤変種で反例が出る。
+
+1. **時間封鎖 (`sealActiveGeneration`)**: 件数上限未満でも消去期限が来たら稼働中世代 (Split で水和された旧版のみを持つ初期世代を含む) を閉じる (`q1_red_erase_no_time_seal`)。
+2. **盲目墓標の `lowWater` 前進 (`advanceLowWaterForTombstones`)**: 旧版を持たず `undo` を生まない削除墓標だけでも、R2 フラッシュ済みかつ保持期間・pin 未満の墓標時刻まで `lowWater` を進めて `latest` から回収する (`q1_red_erase_undo_only_low_water`)。
+3. **DO 側消去完了後の `.sst` 再構築 (`isDoErasedThrough`)**: DO SQLite 側の対象旧世代と墓標が消え切る前に `.sst` を再構築してはならない (`q1_red_erase_sst_before_do_gc`)。
+4. **非現行 `.sst` 回収完了までの休止抑止**: 新しい `.sst` を登録した後も、旧 `.sst` の猶予 (`keep_until_ms`) と pin が切れて R2 から旧 `.sst` と古い `.wal` を回収し終えるまでは保守アラームを止めない (`q1_red_erase_settle_before_r2_sweep`)。なお Cloudflare DO SQLite 自体にはプラットフォーム側の 30 日 PITR 保持がある。
 
 ### Q2 — I2、固定 TxDO と RegionDO
 

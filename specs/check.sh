@@ -283,6 +283,14 @@ red "$q1.qnt" q1_red_gc_ended_early appliedOnce
 witness "$q1.qnt" "$q1" noLateRead
 tests "$q1.qnt" "$q1"
 
+green "$q1.qnt" q1_bounded_erasure safe
+red "$q1.qnt" q1_red_erase_no_time_seal physicalErasureComplete
+red "$q1.qnt" q1_red_erase_undo_only_low_water physicalErasureComplete
+red "$q1.qnt" q1_red_erase_sst_before_do_gc physicalErasureComplete
+red "$q1.qnt" q1_red_erase_settle_before_r2_sweep physicalErasureComplete
+witness "$q1.qnt" q1_bounded_erasure noQuietFullErasure
+tests "$q1.qnt" q1_bounded_erasure
+
 q3=q3_split_lr_cutover
 green "$q3.qnt" "$q3" safe
 red "$q3.qnt" q3_red_parent_self_unfence singleOwner

@@ -167,8 +167,9 @@ export class RegionHost {
   }
 
   private async armAfterWrite() {
-    if (this.armedAt !== null || !this.maintenance) return;
+    if (!this.maintenance) return;
     const at = this.maintenance.afterWriteAt();
+    if (this.armedAt !== null && this.armedAt <= at) return;
     this.armedAt = at;
     await this.deps.scheduler.set(at);
   }

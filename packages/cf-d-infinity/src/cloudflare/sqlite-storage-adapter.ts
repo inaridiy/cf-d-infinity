@@ -15,6 +15,7 @@ const TRANSACTION_STATEMENT = /^\s*(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)
 export function cloudflareSqlite(storage: DoSqlStorage): SqliteKvBackend {
   const inner = durableSqlite(storage);
   return {
+    ...(inner.databaseBytes ? { databaseBytes: () => inner.databaseBytes!() } : {}),
     exec(sql, ...bindings) {
       if (TRANSACTION_STATEMENT.test(sql)) throw new TypeError("use transactionSync instead of transaction statements on DO SQLite");
       return inner.exec(sql, ...bindings);
