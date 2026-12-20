@@ -1280,10 +1280,17 @@ class DistributedTxnHandle implements TxnHandle {
       if (!plans.has(r)) plans.set(r, buildPlanForRegion(r.span));
       return plans.get(r)!;
     };
+    const firstPlan = planFor(this.ownerOf(ranges[0].startKey)) as CoprocessorPlanBase & {
+      readonly limit?: number;
+      readonly topN?: { readonly primaryKeyPresorted?: boolean };
+    };
     const pages = this.pages<CoprocessorExecResult>(
       ranges,
       opts,
-      { reverse: planFor(this.ownerOf(ranges[0].startKey)).reverse ?? false, eager: true },
+      {
+        reverse: firstPlan.reverse ?? false,
+        eager: firstPlan.limit === undefined && !firstPlan.topN?.primaryKeyPresorted,
+      },
       ({ r, spans: readSpans, resumeKey }, snapshot) =>
         rpc(r.regionId, "execCoprocessor", {
           ...this.epochs(r), ...snapshot, readSpans, plan: planFor(r), resumeKey, maxBatchRows,

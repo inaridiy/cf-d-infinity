@@ -751,18 +751,33 @@ function buildSpansForKeySpecs(
 ): {
   spans: KeySpan[];
   matchedCols: number;
+  /** 先頭から単一定数等値 (`=` / `IS NULL` / 1 要素 `IN`) で連続一致した列数。 */
+  singleValuePrefixCols: number;
+  /** 先頭から等値または `IN (...)` リストで連続一致した列数 (末尾範囲列を含まない)。 */
+  eqOrInCols: number;
   isPoint: boolean;
   /** 全列が非 NULL/非 NaN の等値または IN で埋まったときの値タプル列 (厳密点キー符号化用)。 */
   pointTuples?: SqlValue[][];
   impossible: boolean;
 } {
   const defaultUpper = prefixEnd(basePrefix);
-  if (!defaultUpper) return { spans: [], matchedCols: 0, isPoint: false, impossible: true };
+  if (!defaultUpper) {
+    return {
+      spans: [],
+      matchedCols: 0,
+      singleValuePrefixCols: 0,
+      eqOrInCols: 0,
+      isPoint: false,
+      impossible: true,
+    };
+  }
 
   // 先頭列から連続する等値 (および最大 1 列の IN リスト展開) を辿り、最後の列で範囲制約を適用する。
   let prefixes: Uint8Array[] = [basePrefix];
   let tuples: SqlValue[][] | null = [[]];
   let matchedCols = 0;
+  let singleValuePrefixCols = 0;
+  let sawMultiValue = false;
 
   for (let i = 0; i < keySpecs.length; i++) {
     const spec = keySpecs[i]!;
@@ -770,7 +785,16 @@ function buildSpansForKeySpecs(
     if (scanIdx === undefined) break;
     const c = constraints.get(constraintKey(scanIdx, spec.collation));
     if (!c) break;
-    if (c.impossible) return { spans: [], matchedCols: i + 1, isPoint: false, impossible: true };
+    if (c.impossible) {
+      return {
+        spans: [],
+        matchedCols: i + 1,
+        singleValuePrefixCols,
+        eqOrInCols: matchedCols,
+        isPoint: false,
+        impossible: true,
+      };
+    }
 
     if (c.eq !== undefined && !c.isNull) {
       const ev = encodeKeyValue(c.eq, spec.dir, spec.collation);
@@ -778,6 +802,7 @@ function buildSpansForKeySpecs(
       if (isNullOrNaN(c.eq)) tuples = null;
       else if (tuples) tuples = tuples.map((t) => [...t, c.eq!]);
       matchedCols++;
+      if (!sawMultiValue) singleValuePrefixCols++;
       continue;
     }
     if (c.isNull) {
@@ -785,6 +810,7 @@ function buildSpansForKeySpecs(
       prefixes = prefixes.map((p) => concatBytes([p, ev]));
       tuples = null;
       matchedCols++;
+      if (!sawMultiValue) singleValuePrefixCols++;
       continue;
     }
     if (canExpandInValues(c.inValues, prefixes, maxSpans, maxBytes)) {
@@ -801,6 +827,11 @@ function buildSpansForKeySpecs(
       prefixes = next;
       tuples = nextTuples;
       matchedCols++;
+      if (c.inValues.length === 1 && !sawMultiValue) {
+        singleValuePrefixCols++;
+      } else {
+        sawMultiValue = true;
+      }
       continue;
     }
     if (c.lowers.length > 0 || c.uppers.length > 0) {
@@ -812,6 +843,8 @@ function buildSpansForKeySpecs(
       return {
         spans: normalizeSpans(spans),
         matchedCols: matchedCols + 1,
+        singleValuePrefixCols,
+        eqOrInCols: matchedCols,
         isPoint: false,
         impossible: spans.length === 0,
       };
@@ -830,6 +863,8 @@ function buildSpansForKeySpecs(
   return {
     spans: normalizeSpans(spans),
     matchedCols,
+    singleValuePrefixCols,
+    eqOrInCols: matchedCols,
     isPoint,
     ...(matchedCols === keySpecs.length && tuples && tuples.length > 0 ? { pointTuples: tuples } : {}),
     impossible: spans.length === 0,
@@ -1037,6 +1072,8 @@ export function selectAccessPathForScan(
 
       const spans: KeySpan[] = [];
       let matchedCols = 1;
+      let eqOrInCols = 1;
+      let singlePrefixCols = c0Vals.length === 1 ? 1 : 0;
       const tailMaxSpans = Math.max(1, Math.floor(MAX_IN_SPAN_EXPANSION / c0Vals.length));
       const tailMaxBytes = Math.max(1024, Math.floor(MAX_IN_SPAN_BYTES / c0Vals.length));
       for (const v0 of c0Vals) {
@@ -1054,13 +1091,23 @@ export function selectAccessPathForScan(
         if (!tailRes.impossible) {
           spans.push(...tailRes.spans);
           matchedCols = Math.max(matchedCols, 1 + tailRes.matchedCols);
+          eqOrInCols = Math.max(eqOrInCols, 1 + tailRes.eqOrInCols);
+          if (c0Vals.length === 1) {
+            singlePrefixCols = Math.max(singlePrefixCols, 1 + tailRes.singleValuePrefixCols);
+          }
         }
       }
       const norm = normalizeSpans(spans);
       if (norm.length === 0) return { kind: "empty", schema: scan.schema };
       const baseScore = (coveringMap ? 82 : 68) + (isPartial ? 4 : 0);
+      const colScore = Math.min(
+        13,
+        singlePrefixCols * 5 +
+          (eqOrInCols - singlePrefixCols) * 4 +
+          (matchedCols > eqOrInCols ? 2 : 0),
+      );
       candidates.push({
-        score: baseScore + matchedCols * 3,
+        score: baseScore + colScore,
         plan: coveringMap
           ? {
               kind: "index_scan",
@@ -1069,6 +1116,7 @@ export function selectAccessPathForScan(
               spans: norm,
               reverse: false,
               exactHeaderMatched: true,
+              singleValuePrefixCols: singlePrefixCols,
               narrowed: true,
               outputMap: coveringMap,
               residualFilter,
@@ -1079,6 +1127,7 @@ export function selectAccessPathForScan(
               table,
               index,
               spans: norm,
+              singleValuePrefixCols: singlePrefixCols,
               reverse: false,
               exactHeaderMatched: true,
               outputSlots,
@@ -1103,9 +1152,17 @@ export function selectAccessPathForScan(
     if (index.kind === "unique" && spanRes.isPoint) {
       score = (coveringMap ? 98 : 94) + (isPartial ? 1 : 0);
     } else if (spanRes.matchedCols > 0) {
-      score = (coveringMap ? 85 : 70) + spanRes.matchedCols * 3 + (isPartial ? 4 : 0);
+      // 等値・IN 接頭辞を半開の範囲走査 (`id > ?`) より高く評価し、`WHERE paper_id = ? AND id > ?` で
+      // 全表に近い `id > ?` より選択的な `paper_id = ?` を優先する。
+      const colScore = Math.min(
+        12,
+        spanRes.singleValuePrefixCols * 5 +
+          (spanRes.eqOrInCols - spanRes.singleValuePrefixCols) * 4 +
+          (spanRes.matchedCols > spanRes.eqOrInCols ? 2 : 0),
+      );
+      score = (coveringMap ? 85 : 70) + colScore + (isPartial ? 4 : 0);
     } else if (isPartial) {
-      // 部分索引の絞り込み走査 (全表走査 10・非部分カバー走査 25 より優先し、キー列一致 73+ より下)
+      // 部分索引の絞り込み走査 (全表走査 10・非部分カバー走査 25 より優先し、キー列一致 72+ より下)
       score = coveringMap ? 60 : 50;
     } else {
       // 全件カバーリング索引走査 (d/ 広域走査より g/u の単一テーブル範囲のほうが有利)
@@ -1139,6 +1196,7 @@ export function selectAccessPathForScan(
             spans: spanRes.spans,
             reverse: false,
             exactHeaderMatched: true,
+            singleValuePrefixCols: spanRes.singleValuePrefixCols,
             narrowed: spanRes.matchedCols > 0 || index.whereExpr !== undefined,
             outputMap: coveringMap,
             residualFilter,
@@ -1150,6 +1208,7 @@ export function selectAccessPathForScan(
             index,
             spans: spanRes.spans,
             ...(uniquePointKeys ? { pointKeys: uniquePointKeys } : {}),
+            singleValuePrefixCols: spanRes.singleValuePrefixCols,
             reverse: false,
             exactHeaderMatched: true,
             outputSlots,

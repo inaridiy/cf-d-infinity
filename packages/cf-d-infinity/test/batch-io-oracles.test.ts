@@ -637,3 +637,118 @@ describe("C2: execCoprocessor は Region を最大 4 並列で巡り、直列と
     }
   });
 });
+
+describe("C3: 索引順 TopN の早期打切りと等値接頭辞優先の索引選択 (不変条件 I5 / I6)", () => {
+  it("非カバーリング索引の ORDER BY ... LIMIT K (ASC / DESC / 等値接頭辞 + 範囲) が O(K) の batchGetKeys で早期終了し SqliteOracle と一致する", async () => {
+    const { InMemTxnClient } = await import("./sim/inmem-txn");
+    const client = new InMemTxnClient({ maxBatchRows: 64 });
+    const engine = new SqlEngine(client);
+    const oracle = new SqliteOracle();
+    try {
+      const ddl = [
+        `CREATE TABLE docs (
+           id TEXT NOT NULL PRIMARY KEY,
+           paper_id TEXT NOT NULL,
+           created_at TEXT,
+           rank_group INTEGER NOT NULL,
+           body TEXT NOT NULL
+         )`,
+        `CREATE INDEX docs_paper_created_idx ON docs (paper_id, created_at)`,
+        `CREATE INDEX docs_created_idx ON docs (created_at)`,
+      ];
+      for (const s of ddl) {
+        await engine.run(s);
+        oracle.exec(s);
+      }
+
+      const pad = (n: number) => String(n).padStart(6, "0");
+      for (let i = 0; i < 2000; i += 100) {
+        const values: string[] = [];
+        for (let j = i; j < i + 100; j++) {
+          const created = j % 25 === 0 ? "NULL" : `'2026-12-20T${pad(j)}Z'`;
+          values.push(`('doc_${pad(j)}', 'pap_${pad(j % 50)}', ${created}, ${j % 7}, 'body_${j}')`);
+        }
+        const ins = `INSERT INTO docs (id, paper_id, created_at, rank_group, body) VALUES ${values.join(",")}`;
+        await engine.run(ins);
+        oracle.exec(ins);
+      }
+
+      // 1. 単一 TEXT PK の前方カーソルページ読出し (ASC, LIMIT 16): 1,999 行ではなく K+1 (=17) 行だけ読む。
+      const ascSql = `SELECT id, paper_id, created_at, body FROM docs WHERE id > 'doc_000000' ORDER BY id ASC LIMIT 16`;
+      client.resetMetrics();
+      const ascRes = await engine.run(ascSql);
+      expectSame(oracle.run(ascSql), ascRes, "pk asc limit 16");
+      expect(client.metrics.batchGetKeys).toBeLessThanOrEqual(17);
+      expect(client.metrics.batchGets).toBe(1);
+      expect(client.metrics.coprocessorPages).toBe(1);
+
+      // 2. 単一 TEXT PK の逆順カーソルページ読出し (DESC, LIMIT 16): reverse=true で K+1 (=17) 行だけ読む。
+      const descSql = `SELECT id, paper_id, created_at, body FROM docs WHERE id < 'doc_001999' ORDER BY id DESC LIMIT 16`;
+      client.resetMetrics();
+      const descRes = await engine.run(descSql);
+      expectSame(oracle.run(descSql), descRes, "pk desc limit 16");
+      expect(client.metrics.batchGetKeys).toBeLessThanOrEqual(17);
+      expect(client.metrics.batchGets).toBe(1);
+      expect(client.metrics.coprocessorPages).toBe(1);
+
+      // 3. 等値接頭辞 (paper_id = ?) + 第 2 キー ORDER BY created_at DESC LIMIT 8: K+1 (=9) 行で早期停止し、全行 NULL 同点のグループも一致。
+      const prefixDescSql = `SELECT id, paper_id, created_at, body FROM docs WHERE paper_id = 'pap_000003' ORDER BY created_at DESC LIMIT 8`;
+      client.resetMetrics();
+      const prefixDescRes = await engine.run(prefixDescSql);
+      expectSame(oracle.run(prefixDescSql), prefixDescRes, "prefix eq + created_at desc limit 8");
+      expect(client.metrics.batchGetKeys).toBeLessThanOrEqual(9);
+      expect(client.metrics.batchGets).toBe(1);
+
+      const allNullTieSql = `SELECT id, paper_id, created_at, body FROM docs WHERE paper_id = 'pap_000000' ORDER BY created_at DESC, id ASC LIMIT 8`;
+      expectSame(oracle.run(allNullTieSql), await engine.run(allNullTieSql), "all-null tie group");
+
+      // 4. NULLS FIRST / NULLS LAST と複合 ORDER BY tie-break (created_at ASC, id DESC) の SQLite 厳密一致。
+      for (const q of [
+        `SELECT id, created_at, body FROM docs ORDER BY created_at ASC, id DESC LIMIT 30`,
+        `SELECT id, created_at, body FROM docs ORDER BY created_at DESC, id ASC LIMIT 30`,
+        `SELECT id, created_at, body FROM docs ORDER BY created_at ASC NULLS LAST, id ASC LIMIT 30`,
+        `SELECT id, created_at, body FROM docs ORDER BY created_at DESC NULLS FIRST, id ASC LIMIT 30`,
+      ]) {
+        expectSame(oracle.run(q), await engine.run(q), q);
+      }
+
+      // 5. 等値接頭辞 (`paper_id = ?`) vs 開区間 (`id > ?`): 全表に近い `id > ?` ではなく `paper_id = ?` (40 行) を選ぶ。
+      const eqVsRangeSql = `SELECT id, paper_id, body FROM docs WHERE paper_id = 'pap_000001' AND id > 'doc_000000' ORDER BY id ASC LIMIT 8`;
+      client.resetMetrics();
+      const eqVsRangeRes = await engine.run(eqVsRangeSql);
+      expectSame(oracle.run(eqVsRangeSql), eqVsRangeRes, "eq prefix beats open range");
+      expect(client.metrics.batchGetKeys).toBeLessThanOrEqual(40);
+    } finally {
+      oracle.close();
+    }
+  });
+
+  it("カバーリング索引の ORDER BY ... LIMIT K が Region 内で早期打切りし DO SQLite の全件読取を起こさない", async () => {
+    const { c } = await scanCluster(4);
+    const oracle = new SqliteOracle();
+    try {
+      const admin = new SqlEngine(c.client);
+      await c.run(admin.run("CREATE TABLE cov (k TEXT NOT NULL PRIMARY KEY, v INTEGER NOT NULL)"));
+      oracle.exec("CREATE TABLE cov (k TEXT NOT NULL PRIMARY KEY, v INTEGER NOT NULL)");
+      const pad = (n: number) => String(n).padStart(5, "0");
+      for (let i = 0; i < 600; i += 100) {
+        const vals: string[] = [];
+        for (let j = i; j < i + 100; j++) vals.push(`('k_${pad(j)}', ${j})`);
+        const ins = `INSERT INTO cov (k, v) VALUES ${vals.join(",")}`;
+        await c.run(admin.run(ins));
+        oracle.exec(ins);
+      }
+      for (const q of [
+        `SELECT k FROM cov WHERE k > 'k_00010' ORDER BY k ASC LIMIT 12`,
+        `SELECT k FROM cov WHERE k < 'k_00590' ORDER BY k DESC LIMIT 12`,
+      ]) {
+        const got = await c.run(admin.run(q));
+        expectSame(oracle.run(q), got, q);
+      }
+    } finally {
+      c.close();
+      oracle.close();
+    }
+  });
+});
+

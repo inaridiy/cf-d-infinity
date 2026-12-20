@@ -25,6 +25,7 @@ import {
 import { ClockSkewError } from "../hlc";
 import type { MetaKernel, MetaRpc } from "../meta/meta-kernel";
 import type { R2BucketBackend } from "../r2/r2-backend";
+import { OLTP_RETENTION_MS } from "../region/maintenance";
 import { COMMIT_RETRY_BUDGET_MS, type ChildOrigin, type RegionMethod, type RegionRpc } from "../region/region-kernel";
 import { sleep, type Runtime } from "../runtime";
 import type { SplitServices } from "../split/split-coordinator";
@@ -426,12 +427,16 @@ export function catalogLeaseMsOf(env: Pick<DinfEnv, "DINF_CATALOG_LEASE_MS">): n
   return ms;
 }
 
-/** 環境から物理消去の保持期間を読む。未設定なら RegionMaintenance の既定に委ねる。 */
+/** 環境から物理消去の保持期間を読む (>= OLTP_RETENTION_MS)。未設定なら RegionMaintenance の既定に委ねる。 */
 export function eraseRetentionMsOf(env: Pick<DinfEnv, "DINF_ERASE_RETENTION_MS">): number | undefined {
   const raw = env.DINF_ERASE_RETENTION_MS;
   if (raw === undefined || raw === "") return undefined;
   const ms = Number(raw);
-  if (!Number.isSafeInteger(ms) || ms <= 0) throw new RangeError(`DINF_ERASE_RETENTION_MS must be a positive integer: ${raw}`);
+  if (!Number.isSafeInteger(ms) || ms < OLTP_RETENTION_MS) {
+    throw new RangeError(
+      `DINF_ERASE_RETENTION_MS must be an integer >= ${OLTP_RETENTION_MS}: ${raw}`,
+    );
+  }
   return ms;
 }
 

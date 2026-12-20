@@ -767,13 +767,20 @@ async function* streamIndexDataKeys(
   exactHeaderMatched: boolean,
   reverse: boolean,
   rt: ExecRuntime,
+  exactLimit?: number,
 ): AsyncGenerator<Uint8Array> {
+  if (exactLimit !== undefined && exactLimit <= 0) return;
+  let remaining = exactLimit;
+
   if (pointKeys && pointKeys.length > 0 && index.kind === "unique") {
     const ordered = reverse ? [...pointKeys].reverse() : pointKeys;
     for (let i = 0; i < ordered.length; i += INDEX_LOOKUP_BATCH_SIZE) {
       const entries = await rt.txn.batchGet(ordered.slice(i, i + INDEX_LOOKUP_BATCH_SIZE));
       for (const entry of entries) {
-        if (entry !== null) yield encodeDataKeyForUniquePayload(table, index, entry);
+        if (entry !== null) {
+          yield encodeDataKeyForUniquePayload(table, index, entry);
+          if (remaining !== undefined && --remaining <= 0) return;
+        }
       }
     }
     return;
@@ -790,6 +797,7 @@ async function* streamIndexDataKeys(
       exactHeaderMatched,
       outputSlots: [],
       reverse,
+      ...(exactLimit !== undefined ? { limit: exactLimit } : {}),
       maxMemoryBytes: rt.maxMemoryBytes,
       params: rt.params,
       nowMs: rt.nowMs,
@@ -800,7 +808,10 @@ async function* streamIndexDataKeys(
       const sel = batch.selection;
       for (let r = 0; r < batch.rowCount; r++) {
         const v = getColumnValue(col, sel ? sel[r]! : r);
-        if (v && v.tag === "blob") yield v.value;
+        if (v && v.tag === "blob") {
+          yield v.value;
+          if (remaining !== undefined && --remaining <= 0) return;
+        }
       }
     }
     return;
@@ -808,11 +819,14 @@ async function* streamIndexDataKeys(
 
   for (let i = 0; i < spans.length; i++) {
     const sp = reverse ? spans[spans.length - 1 - i]! : spans[i]!;
-    for await (const entry of rt.txn.scanKv(sp, { reverse })) {
+    const scanOpts =
+      remaining !== undefined && exactHeaderMatched ? { reverse, limit: remaining } : { reverse };
+    for await (const entry of rt.txn.scanKv(sp, scanOpts)) {
       if (!exactHeaderMatched && index.kind === "local") {
         if (!matchesDataHeader(entry.key, table.tableId, index.indexId)) continue;
       }
       yield buildDataRowKeyFromIndexEntry(entry, table, index);
+      if (remaining !== undefined && --remaining <= 0) return;
     }
   }
 }
@@ -846,6 +860,7 @@ class IndexLookupOperator implements BatchOperator {
         this.plan.exactHeaderMatched,
         this.plan.reverse,
         this.rt,
+        this.plan.exactLimit,
       );
     }
     const keys: Uint8Array[] = [];
@@ -861,11 +876,17 @@ class IndexLookupOperator implements BatchOperator {
     const budget = toastHydrationBudget(this.rt.maxMemoryBytes);
     const rows: SqlValue[][] = [];
     let emittedBytes = 0;
-    while (rows.length < DEFAULT_BATCH_SIZE && (rows.length === 0 || emittedBytes < budget)) {
+    const hintBatchCap =
+      this.plan.exactLimit ??
+      (this.plan.topKHint !== undefined
+        ? Math.max(1, this.plan.topKHint + 1)
+        : INDEX_LOOKUP_BATCH_SIZE);
+    const batchTarget = Math.min(DEFAULT_BATCH_SIZE, hintBatchCap);
+    while (rows.length < batchTarget && (rows.length === 0 || emittedBytes < budget)) {
       if (this.pendingPairs.length === 0) {
         // 本体行の batchGet 自体は Region 側 1 MiB 応答上限と TOAST ポインタ (29B) で小さく収まるため、
-        // 小行 256 件を 1 RPC でまとめ読みしつつ、水和束 (sub) だけを budget 以下に切る。
-        const pullLimit = Math.min(INDEX_LOOKUP_BATCH_SIZE, DEFAULT_BATCH_SIZE - rows.length);
+        // 小行 256 件 (または上位 TopN の有界ヒント幅) を 1 RPC でまとめ読みしつつ、水和束 (sub) だけを budget 以下に切る。
+        const pullLimit = Math.min(INDEX_LOOKUP_BATCH_SIZE, hintBatchCap, batchTarget - rows.length);
         const dataKeys = await this.pullDataKeys(pullLimit);
         if (dataKeys.length === 0) break;
         const rawRows = await this.rt.txn.batchGet(dataKeys);

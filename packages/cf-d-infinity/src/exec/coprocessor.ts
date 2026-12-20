@@ -755,9 +755,18 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
         maxMemBytes,
       )
     : undefined;
+  if (plan.topN && plan.topN.limit <= 0) {
+    return { batch: emptyBatch(plan.outputTypes), nextResumeKey: null };
+  }
+
   const topNState = plan.topN
     ? new SyncTopNState(plan.topN.orderBy, plan.topN.limit, maxMemBytes)
     : undefined;
+  const presortedPrimary =
+    plan.topN?.primaryKeyPresorted === true && plan.topN.orderBy.length > 0
+      ? [plan.topN.orderBy[0]!]
+      : null;
+  let topNExhausted = false;
 
   const outRows: SqlValue[][] = [];
   let outBytes = 0;
@@ -780,7 +789,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   }
 
   const spanCount = readSpans.length;
-  for (let idx = 0; idx < spanCount && !stoppedEarly; idx++) {
+  for (let idx = 0; idx < spanCount && !stoppedEarly && !topNExhausted; idx++) {
     const sp = reverse ? readSpans[spanCount - 1 - idx]! : readSpans[idx]!;
     const effectiveSpan = intersectResumeSpan(sp, rawResumeKey, reverse);
     if (!effectiveSpan || isPureOverflowSpan(effectiveSpan)) continue;
@@ -846,7 +855,23 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
           if (partialAggState) {
             partialAggState.feedRow(row, evalCtx);
           } else if (topNState) {
-            topNState.feedUnsorted(row, evalCtx);
+            if (presortedPrimary) {
+              const orderBy = plan.topN!.orderBy;
+              const keys: SqlValue[] = new Array(orderBy.length);
+              for (let k = 0; k < orderBy.length; k++) {
+                keys[k] = evalExprSync(orderBy[k]!.expr, row, evalCtx);
+              }
+              if (topNState.isFull()) {
+                const worstPrimary = topNState.worstPrimaryKey()!;
+                if (compareOrderByKeys([keys[0]!], [worstPrimary], presortedPrimary) > 0) {
+                  topNExhausted = true;
+                  break;
+                }
+              }
+              topNState.feedRow(row, keys);
+            } else {
+              topNState.feedUnsorted(row, evalCtx);
+            }
           } else {
             const bytes = transferRowBytes(row);
             if (outRows.length > 0 && outBytes + bytes > maxBatchBytes) {
