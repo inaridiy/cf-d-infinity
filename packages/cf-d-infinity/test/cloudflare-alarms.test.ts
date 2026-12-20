@@ -1998,6 +1998,8 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
     expect(eraseRetentionMsOf({})).toBeUndefined();
     expect(eraseRetentionMsOf({ DINF_ERASE_RETENTION_MS: "" })).toBeUndefined();
     expect(eraseRetentionMsOf({ DINF_ERASE_RETENTION_MS: "3600000" })).toBe(3_600_000);
+    expect(eraseRetentionMsOf({ DINF_ERASE_RETENTION_MS: "120000" })).toBe(120_000);
+    expect(() => eraseRetentionMsOf({ DINF_ERASE_RETENTION_MS: "119999" })).toThrow(RangeError);
     expect(() => eraseRetentionMsOf({ DINF_ERASE_RETENTION_MS: "0" })).toThrow(RangeError);
     expect(() => eraseRetentionMsOf({ DINF_ERASE_RETENTION_MS: "-5" })).toThrow(RangeError);
     expect(() => eraseRetentionMsOf({ DINF_ERASE_RETENTION_MS: "abc" })).toThrow(RangeError);

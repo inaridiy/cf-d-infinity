@@ -303,6 +303,8 @@ export interface CoprocessorPartialAggSpec {
 export interface CoprocessorTopNSpec {
   readonly orderBy: readonly OrderByItem[];
   readonly limit: number;
+  /** 入力が `orderBy[0]` に関して単調非減少であるとき true (Region 内カーソルを早期打切り可能)。 */
+  readonly primaryKeyPresorted?: boolean;
 }
 
 /** IndexLookupJoin の探索先 (PK または公開済み索引。部分索引は静的述語含意時のみ) の先頭キー列への束縛元。 */
@@ -379,6 +381,8 @@ export type PhysicalPlan =
       readonly spans: readonly KeySpan[];
       readonly reverse: boolean;
       readonly exactHeaderMatched: boolean;
+      /** 先頭から連続して単一定数等値 (`=` / `IS NULL`) で固定された索引キー列数。 */
+      readonly singleValuePrefixCols?: number;
       /** 索引キー述語または部分索引で範囲を絞り込んだ走査なら true (全件カバーリング走査は false)。 */
       readonly narrowed?: boolean;
       readonly outputMap: readonly IndexOutputSource[];
@@ -392,6 +396,12 @@ export type PhysicalPlan =
       readonly spans: readonly KeySpan[];
       /** unique 索引の全列非 NULL 等値/IN 時の厳密点キー列 (`encodeUniqueIndexKey` 済み)。 */
       readonly pointKeys?: readonly Uint8Array[];
+      /** 先頭から連続して単一定数等値 (`=` / `IS NULL`) で固定された索引キー列数。 */
+      readonly singleValuePrefixCols?: number;
+      /** 上位 `TopN` が第 1 ORDER BY キー単調順を利用できるときの読取バッチ縮小ヒント (`limit + offset`)。 */
+      readonly topKHint?: number;
+      /** 残差フィルタがなく単一 ORDER BY キー順と完全一致するときの厳密読取上限 (`limit + offset`)。 */
+      readonly exactLimit?: number;
       readonly reverse: boolean;
       readonly exactHeaderMatched: boolean;
       readonly outputSlots: readonly number[];

@@ -97,6 +97,110 @@ function tryPushFtsScoreOrder(
 }
 
 /**
+ * `TopN` の第 1 ORDER BY キーが索引走査 (`index_lookup` / `index_scan` / `coprocessor_scan(index_covering)`)
+ * の単調キー順と一致するとき、走査方向 (`reverse`) と読取上限ヒントを押し下げて `O(limit + offset)` 早期打切りを有効化する。
+ */
+function tryPushIndexOrderToScan(
+  plan: PhysicalPlan,
+  colIdx: number,
+  order: {
+    readonly dir: OrderByItem["dir"];
+    readonly collation: Collation;
+    readonly nulls?: OrderByItem["nulls"];
+    readonly topKHint: number;
+    readonly singleOrderKey: boolean;
+  },
+  hasFilterAbove = false,
+): { readonly plan: PhysicalPlan; readonly reverse: boolean } | null {
+  // Memcomparable キー符号化は ASC で NULL 先頭 (`0x00`)、DESC (または reverse) で NULL 末尾になる (SQLite 既定と同一)。
+  if (order.dir === "ASC" && order.nulls === "LAST") return null;
+  if (order.dir === "DESC" && order.nulls === "FIRST") return null;
+
+  switch (plan.kind) {
+    case "filter": {
+      const inner = tryPushIndexOrderToScan(plan.input, colIdx, order, true);
+      return inner ? { plan: { ...plan, input: inner.plan }, reverse: inner.reverse } : null;
+    }
+    case "project": {
+      const expr = plan.exprs[colIdx];
+      if (!expr || expr.kind !== "col" || (expr.outerDepth ?? 0) !== 0) return null;
+      const inner = tryPushIndexOrderToScan(plan.input, expr.index, order, hasFilterAbove);
+      return inner ? { plan: { ...plan, input: inner.plan }, reverse: inner.reverse } : null;
+    }
+    case "index_scan": {
+      if (plan.spans.length > 1) return null;
+      const outSrc = plan.outputMap[colIdx];
+      if (outSrc?.source !== "index_value") return null;
+      const targetSlot = plan.index.keyColumns[outSrc.index]?.slotIndex;
+      if (targetSlot === undefined || targetSlot < 0) return null;
+      const singlePrefix = plan.singleValuePrefixCols ?? 0;
+      const maxK = Math.min(singlePrefix, plan.index.keyColumns.length - 1);
+      for (let k = plan.index.kind === "local" ? 1 : 0; k <= maxK; k++) {
+        const keySpec = plan.index.keyColumns[k]!;
+        if (keySpec.slotIndex === targetSlot && keySpec.collation === order.collation) {
+          const wantReverse = order.dir !== keySpec.dir;
+          return { plan: { ...plan, reverse: wantReverse }, reverse: wantReverse };
+        }
+      }
+      return null;
+    }
+    case "index_lookup": {
+      if ((plan.pointKeys && plan.pointKeys.length > 0) || plan.spans.length > 1) return null;
+      const targetSlot = plan.outputSlots[colIdx];
+      if (targetSlot === undefined || targetSlot < 0) return null;
+      const singlePrefix = plan.singleValuePrefixCols ?? 0;
+      const maxK = Math.min(singlePrefix, plan.index.keyColumns.length - 1);
+      for (let k = plan.index.kind === "local" ? 1 : 0; k <= maxK; k++) {
+        const keySpec = plan.index.keyColumns[k]!;
+        if (keySpec.slotIndex === targetSlot && keySpec.collation === order.collation) {
+          const wantReverse = order.dir !== keySpec.dir;
+          const canExactLimit =
+            order.singleOrderKey && !hasFilterAbove && plan.residualFilter === undefined;
+          return {
+            plan: {
+              ...plan,
+              reverse: wantReverse,
+              topKHint: order.topKHint,
+              ...(canExactLimit ? { exactLimit: order.topKHint } : {}),
+            },
+            reverse: wantReverse,
+          };
+        }
+      }
+      return null;
+    }
+    case "coprocessor_scan": {
+      if (
+        plan.coprocessorPlan.scanKind !== "index_covering" ||
+        plan.spans.length > 1 ||
+        plan.coprocessorPlan.partialAgg !== undefined ||
+        plan.coprocessorPlan.topN !== undefined ||
+        plan.coprocessorPlan.limit !== undefined
+      ) {
+        return null;
+      }
+      const fbRes = tryPushIndexOrderToScan(
+        plan.fallbackPlan,
+        colIdx,
+        order,
+        hasFilterAbove || plan.coprocessorPlan.filter !== undefined,
+      );
+      if (!fbRes) return null;
+      return {
+        plan: {
+          ...plan,
+          coprocessorPlan: { ...plan.coprocessorPlan, reverse: fbRes.reverse },
+          fallbackPlan: fbRes.plan,
+        },
+        reverse: fbRes.reverse,
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+/**
  * IndexLookupJoin の外側として選択的・有界とみなせる物理計画か判定する。
  * 非選択的な残余フィルタだけの全表走査 (例: `WHERE deleted_at IS NULL` で索引なし・上位 LIMIT なし) では
  * 過剰発火させず、PK/索引スパン絞り込み済み・FTS・定数有界入力・LIMIT/TopN 付きに限定する。
@@ -564,6 +668,19 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
           expr: physExpr(o.expr),
         }));
 
+        const primary = orderBy[0];
+        const primaryColOrder =
+          primary && primary.expr.kind === "col" && (primary.expr.outerDepth ?? 0) === 0
+            ? {
+                colIdx: primary.expr.index,
+                dir: primary.dir,
+                collation: primary.collation,
+                nulls: primary.nulls,
+                topKHint: limitNum + offsetNum,
+                singleOrderKey: orderBy.length === 1,
+              }
+            : null;
+
         if (
           sortChild.kind === "coprocessor_scan" &&
           !sortChild.coprocessorPlan.partialAgg &&
@@ -572,13 +689,25 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
           orderBy.every((o) => canPushExprToCoprocessor(o.expr))
         ) {
           const regionCap = limitNum + offsetNum;
+          const idxOriented = primaryColOrder
+            ? tryPushIndexOrderToScan(sortChild, primaryColOrder.colIdx, primaryColOrder)
+            : null;
+          const baseCopro = (idxOriented?.plan ?? sortChild) as Extract<
+            PhysicalPlan,
+            { kind: "coprocessor_scan" }
+          >;
+          const presorted = idxOriented !== null;
           const pushed: PhysicalPlan = {
-            ...sortChild,
+            ...baseCopro,
             coprocessorPlan: {
-              ...sortChild.coprocessorPlan,
-              topN: { orderBy, limit: regionCap },
+              ...baseCopro.coprocessorPlan,
+              topN: {
+                orderBy,
+                limit: regionCap,
+                ...(presorted ? { primaryKeyPresorted: true } : {}),
+              },
             },
-            fallbackPlan: sortChild.fallbackPlan,
+            fallbackPlan: baseCopro.fallbackPlan,
           };
           return {
             kind: "top_n",
@@ -586,22 +715,38 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
             orderBy,
             limit: limitNum,
             offset: offsetNum,
+            ...(presorted ? { primaryKeyPresorted: true } : {}),
             schema: plan.schema,
           };
         }
 
-        const primary = orderBy[0];
-        if (primary && primary.expr.kind === "col" && (primary.expr.outerDepth ?? 0) === 0) {
-          const ftsPushed = tryPushFtsScoreOrder(sortChild, primary.expr.index, {
-            dir: primary.dir,
-            collation: primary.collation,
-            nulls: primary.nulls,
-            topKHint: limitNum + offsetNum,
+        if (primaryColOrder) {
+          const ftsPushed = tryPushFtsScoreOrder(sortChild, primaryColOrder.colIdx, {
+            dir: primaryColOrder.dir,
+            collation: primaryColOrder.collation,
+            nulls: primaryColOrder.nulls,
+            topKHint: primaryColOrder.topKHint,
           });
           if (ftsPushed) {
             return {
               kind: "top_n",
               input: ftsPushed,
+              orderBy,
+              limit: limitNum,
+              offset: offsetNum,
+              primaryKeyPresorted: true,
+              schema: plan.schema,
+            };
+          }
+          const idxPushed = tryPushIndexOrderToScan(
+            sortChild,
+            primaryColOrder.colIdx,
+            primaryColOrder,
+          );
+          if (idxPushed) {
+            return {
+              kind: "top_n",
+              input: idxPushed.plan,
               orderBy,
               limit: limitNum,
               offset: offsetNum,
