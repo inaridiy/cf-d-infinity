@@ -1294,7 +1294,7 @@ export class RegionKernel {
       flushedSeq: retired ? 0 : this.store.flushedSeq,
     };
   }
-  storageStats(): StorageStatsSummary & {
+  storageStats(opts?: { readonly fast?: boolean }): StorageStatsSummary & {
     readonly regionId: string;
     readonly routeEpoch: number;
     readonly lifecycle: Lifecycle;
@@ -1324,7 +1324,7 @@ export class RegionKernel {
         suggestedSplitKey: null,
       };
     }
-    return { ...base, ...this.store.storageStats(this.owner.span) };
+    return { ...base, ...this.store.storageStats(this.owner.span, opts) };
   }
   private get sstLeaseMs() {
     return this.options.sstLeaseMs ?? SST_LEASE_MS;

@@ -139,9 +139,10 @@ export class DinfDatabase extends WorkerEntrypoint<DinfEnv> {
   }
   /**
    * 現在の全 Region の行数・容量・推奨分割キーの統計を返す (Service Binding 運用観測 API)。
+   * fast=true のときは DO SQLite の行走査を行わず databaseBytes のみを O(1) で取得する。
    * 同時 Region RPC 数は最大 4 に制限する。
    */
-  regions(): Promise<Envelope<WireRegionStats[]>> {
+  regions(opts?: { readonly fast?: boolean }): Promise<Envelope<WireRegionStats[]>> {
     return enveloped(async () => {
       const iso = isolateFor(this.env);
       const routes = await iso.services.meta.routes();
@@ -150,7 +151,7 @@ export class DinfDatabase extends WorkerEntrypoint<DinfEnv> {
         routes.map((route, idx) => ({ route, idx })),
         4,
         async ({ route, idx }) => {
-          const s = await iso.services.rpc(route.regionId, "storageStats");
+          const s = await iso.services.rpc(route.regionId, "storageStats", opts);
           out[idx] = {
             ...wireRouteOf(route),
             lifecycle: s.lifecycle,

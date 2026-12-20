@@ -407,6 +407,8 @@ export interface DinfEnv {
   readonly DINF_INITIAL_ROUTES?: string;
   /** Worker がカタログを借りる期間 (ms、10 進の文字列)。省けば PRODUCTION_CATALOG_LEASE_MS。 */
   readonly DINF_CATALOG_LEASE_MS?: string;
+  /** 上書き・削除された旧版と墓標を物理消去するまでの保持期間 (ms、10 進の文字列)。省けば DEFAULT_ERASE_RETENTION_MS。 */
+  readonly DINF_ERASE_RETENTION_MS?: string;
 }
 
 /**
@@ -421,6 +423,15 @@ export function catalogLeaseMsOf(env: Pick<DinfEnv, "DINF_CATALOG_LEASE_MS">): n
   if (raw === undefined || raw === "") return PRODUCTION_CATALOG_LEASE_MS;
   const ms = Number(raw);
   if (!Number.isSafeInteger(ms) || ms <= 0) throw new RangeError(`DINF_CATALOG_LEASE_MS must be a positive integer: ${raw}`);
+  return ms;
+}
+
+/** 環境から物理消去の保持期間を読む。未設定なら RegionMaintenance の既定に委ねる。 */
+export function eraseRetentionMsOf(env: Pick<DinfEnv, "DINF_ERASE_RETENTION_MS">): number | undefined {
+  const raw = env.DINF_ERASE_RETENTION_MS;
+  if (raw === undefined || raw === "") return undefined;
+  const ms = Number(raw);
+  if (!Number.isSafeInteger(ms) || ms <= 0) throw new RangeError(`DINF_ERASE_RETENTION_MS must be a positive integer: ${raw}`);
   return ms;
 }
 

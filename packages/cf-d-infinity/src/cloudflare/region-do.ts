@@ -22,6 +22,7 @@ import type { TxRpc } from "../txn/txdo";
 import { cloudflareR2 } from "./r2-bucket-adapter";
 import { cloudflareSqlite } from "./sqlite-storage-adapter";
 import {
+  eraseRetentionMsOf,
   kernelEnvelope,
   REGION_METHODS,
   REGION_WRITE_METHODS,
@@ -211,6 +212,7 @@ export class DinfRegion extends DurableObject<DinfEnv> {
     super(ctx, env);
     const runtime = systemRuntime;
     const services = servicesFromEnv(env, runtime);
+    const eraseRetentionMs = eraseRetentionMsOf(env);
     this.host = new RegionHost({
       db: cloudflareSqlite(ctx.storage),
       scheduler: doAlarmScheduler(ctx.storage),
@@ -218,6 +220,7 @@ export class DinfRegion extends DurableObject<DinfEnv> {
       r2: cloudflareR2(env.DINF_R2, { runtime }),
       meta: () => services.meta,
       tx: () => services.tx,
+      ...(eraseRetentionMs !== undefined ? { maintenance: { eraseRetentionMs } } : {}),
     });
     void ctx.blockConcurrencyWhile(() => this.host.start());
   }
