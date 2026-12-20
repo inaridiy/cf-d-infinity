@@ -19,13 +19,19 @@ export type SqlRow = Record<string, SqlBinding>;
 export interface SqliteKvBackend {
   exec(sql: string, ...bindings: readonly SqlBinding[]): SqlRow[];
   transactionSync<T>(fn: () => T): T;
+  /** SQLite ストレージの現在の物理バイト数 (DO SQLite の databaseSize 等)。未対応環境では省略。 */
+  databaseBytes?(): number;
 }
 
 // DO が返す ArrayBuffer と内部の Uint8Array の違いを境界で吸収する。
 // ビューの前後にあるバイトを束縛しないよう、入力も対象範囲だけ写す。
 export function durableSqlite(storage: Pick<DurableObjectStorage, "sql" | "transactionSync">): SqliteKvBackend {
+  const sqlWithSize = storage.sql as unknown as { readonly databaseSize?: unknown };
   return {
     transactionSync: (fn) => storage.transactionSync(fn),
+    ...(typeof sqlWithSize.databaseSize === "number"
+      ? { databaseBytes: () => (storage.sql as unknown as { readonly databaseSize: number }).databaseSize }
+      : {}),
     exec(sql, ...bindings) {
       const args = bindings.map((b) => (b instanceof Uint8Array ? new Uint8Array(b).buffer : b));
       return storage.sql

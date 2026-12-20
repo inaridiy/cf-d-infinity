@@ -1843,4 +1843,140 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
       await mf.dispose();
     }
   });
+
+  it("Service Binding 専用構成 (workerd): DinfDatabase.regions() の容量観測と splitRegion() の自動中央値分割が TOAST 行ごと無停止で完了する", { timeout: 60_000 }, async () => {
+    // 公開 HTTP 入口を持たない D∞ Worker (fetch は常に 404) と、Service Binding のみで接続する運用・アプリ Worker。
+    const server = await bundle({
+      stdin: {
+        resolveDir: root,
+        loader: "ts",
+        contents: `
+          export { DinfDatabase, DinfMeta, DinfMppExecutor, DinfQuery, DinfRegion, DinfSession, DinfTx } from "./src/cloudflare";
+          export default {
+            async fetch() {
+              return new Response("not found", { status: 404 });
+            },
+          };
+        `,
+      },
+    });
+    const app = await bundle({
+      stdin: {
+        resolveDir: root,
+        loader: "ts",
+        contents: `
+          import { connect, type DinfBinding } from "./src/binding";
+          export default {
+            async fetch(_req: Request, env: { DB: DinfBinding }) {
+              const db = connect(env.DB);
+              await db.prepare("CREATE TABLE articles (id TEXT NOT NULL PRIMARY KEY, body TEXT NOT NULL)").run();
+              const bigToast = "T".repeat(120_000);
+              for (const [id, body] of [
+                ["a-01", "alpha".repeat(400)],
+                ["b-02", "bravo".repeat(400)],
+                ["c-03", bigToast],
+                ["m-04", "mike".repeat(400)],
+                ["t-05", "tango".repeat(400)],
+                ["z-06", "zulu".repeat(400)],
+              ] as const) {
+                await db.prepare("INSERT INTO articles VALUES (?, ?)").bind(id, body).run();
+              }
+
+              const beforeEnv = await env.DB.regions!();
+              if (!beforeEnv.ok) throw new Error(beforeEnv.error.message);
+              const splitEnv = await env.DB.splitRegion!("r0", undefined, "ops-split");
+              if (!splitEnv.ok) throw new Error(splitEnv.error.message);
+              const afterEnv = await env.DB.regions!();
+              if (!afterEnv.ok) throw new Error(afterEnv.error.message);
+
+              // 分割後の両子 Region を跨ぐ書込と TOAST 読取がそのまま通ること。
+              await db.prepare("INSERT INTO articles VALUES ('a-00', 'left-child'), ('zz-99', 'right-child')").run();
+              const rows = (await db.prepare("SELECT id, length(body) AS len FROM articles ORDER BY id").all<{ id: string; len: number }>()).results;
+              const toastRow = await db.prepare("SELECT body FROM articles WHERE id = 'c-03'").first<{ body: string }>();
+
+              return Response.json({
+                before: beforeEnv.value,
+                split: splitEnv.value,
+                after: afterEnv.value,
+                rows,
+                toastExact: toastRow?.body === bigToast,
+              });
+            },
+          };
+        `,
+      },
+    });
+    const mf = new Miniflare({
+      workers: [
+        {
+          name: "dinf",
+          modules: true,
+          script: server,
+          compatibilityDate: "2026-07-01",
+          durableObjects: {
+            DINF_REGION: { className: "DinfRegion", useSQLite: true },
+            DINF_TX: { className: "DinfTx", useSQLite: true },
+            DINF_META: { className: "DinfMeta", useSQLite: true },
+            DINF_SESSION: { className: "DinfSession", useSQLite: true },
+          },
+          r2Buckets: ["DINF_R2"],
+        },
+        {
+          name: "app",
+          modules: true,
+          script: app,
+          compatibilityDate: "2026-07-01",
+          serviceBindings: { DB: { name: "dinf", entrypoint: "DinfDatabase" } },
+        },
+      ],
+    });
+    try {
+      const dinf = await mf.getWorker("dinf");
+      expect((await dinf.fetch("http://dinf/v3/pipeline", { method: "POST" })).status).toBe(404);
+
+      const res = await (await mf.getWorker("app")).fetch("http://app/");
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        before: {
+          regionId: string;
+          liveRows: number;
+          overflowChunks: number;
+          databaseBytes: number | null;
+          suggestedSplitKeyHex: string | null;
+        }[];
+        split: { left: { regionId: string }; right: { regionId: string } };
+        after: { regionId: string; liveRows: number; databaseBytes: number | null }[];
+        rows: { id: string; len: number }[];
+        toastExact: boolean;
+      };
+      expect(body.before).toHaveLength(1);
+      expect(body.before[0]!.regionId).toBe("r0");
+      // rowid 表 + TEXT PRIMARY KEY の u/ 一意索引で 6 行 × 2 KV = 12 エントリ。
+      expect(body.before[0]!.liveRows).toBe(12);
+      expect(body.before[0]!.overflowChunks).toBeGreaterThan(0);
+      expect(body.before[0]!.databaseBytes).toBeGreaterThan(0);
+      expect(body.before[0]!.suggestedSplitKeyHex).toMatch(/^[0-9a-f]+$/);
+
+      expect(body.split.left.regionId).toBe("ops-split-L");
+      expect(body.split.right.regionId).toBe("ops-split-R");
+      expect(body.after.map((r) => r.regionId)).toEqual(["ops-split-L", "ops-split-R"]);
+      expect(body.after[0]!.liveRows + body.after[1]!.liveRows).toBe(12);
+      expect(body.after[0]!.databaseBytes).toBeGreaterThan(0);
+      expect(body.after[1]!.databaseBytes).toBeGreaterThan(0);
+
+      expect(body.toastExact).toBe(true);
+      expect(body.rows).toEqual([
+        { id: "a-00", len: 10 },
+        { id: "a-01", len: 2000 },
+        { id: "b-02", len: 2000 },
+        { id: "c-03", len: 120_000 },
+        { id: "m-04", len: 1600 },
+        { id: "t-05", len: 2000 },
+        { id: "z-06", len: 1600 },
+        { id: "zz-99", len: 11 },
+      ]);
+    } finally {
+      await mf.dispose();
+    }
+  });
 });

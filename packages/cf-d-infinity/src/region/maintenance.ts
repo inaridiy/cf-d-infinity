@@ -40,9 +40,16 @@ export const DEFAULT_IDLE_TICK_MS = 30_000;
 export const DEFAULT_R2_GC_INTERVAL_MS = 60_000;
 /** 1 回の実行で回収する件数の上限 (DO の 1 回の実行を短く保つ)。 */
 export const DEFAULT_GC_LIMIT = 1024;
+/**
+ * 上書き・削除された旧版と墓標を、件数閾値未満の静かな Region でも DO SQLite と R2 から物理消去するまでの既定待ち (既定は OLTP_RETENTION_MS = 2 分)。
+ * 期限が来たら稼働中世代を時間閉鎖して旧世代と墓標を回収し、DO 側が綺麗になった後に新しい .sst を作って、旧 .sst の猶予満了後に R2 から回収する。
+ */
+export const DEFAULT_ERASE_RETENTION_MS = OLTP_RETENTION_MS;
 
 export interface RegionMaintenanceOptions {
   readonly retentionMs?: number;
+  /** 時間有界の物理消去を開始するまでの待ち (ms)。既定は DEFAULT_ERASE_RETENTION_MS。 */
+  readonly eraseRetentionMs?: number;
   /** 追加の読取の固定 (Q6 の snapshotPin など)。null なら固定なし。 */
   readonly extraPinTs?: () => HlcBytes | null;
   readonly sstRebuildWalEntries?: number;
@@ -101,6 +108,7 @@ const STATE_TABLE = "dinf_region_maintenance";
  */
 export class RegionMaintenance {
   private readonly retentionMs: number;
+  private readonly eraseRetentionMs: number;
   private readonly sstEvery: number;
   private readonly flushDelayMs: number;
   private readonly idleTickMs: number;
@@ -118,12 +126,20 @@ export class RegionMaintenance {
     this.retentionMs = opts.retentionMs ?? OLTP_RETENTION_MS;
     if (!(this.retentionMs > MAX_OLTP_TXN_MS + DEFAULT_MAX_CLOCK_OFFSET_MS))
       throw new RangeError("retentionMs must outlast OLTP transactions and clock skew");
+    this.eraseRetentionMs = opts.eraseRetentionMs ?? this.retentionMs;
     this.sstEvery = opts.sstRebuildWalEntries ?? DEFAULT_SST_REBUILD_WAL_ENTRIES;
     this.flushDelayMs = opts.flushDelayMs ?? DEFAULT_FLUSH_DELAY_MS;
     this.idleTickMs = opts.idleTickMs ?? DEFAULT_IDLE_TICK_MS;
     this.gcLimit = opts.gcLimit ?? DEFAULT_GC_LIMIT;
     this.r2GcIntervalMs = opts.r2GcIntervalMs ?? DEFAULT_R2_GC_INTERVAL_MS;
-    for (const n of [this.sstEvery, this.flushDelayMs, this.idleTickMs, this.gcLimit, this.r2GcIntervalMs])
+    for (const n of [
+      this.eraseRetentionMs,
+      this.sstEvery,
+      this.flushDelayMs,
+      this.idleTickMs,
+      this.gcLimit,
+      this.r2GcIntervalMs,
+    ])
       if (!Number.isSafeInteger(n) || n < 1) throw new RangeError("maintenance option");
     db.exec(`CREATE TABLE IF NOT EXISTS ${STATE_TABLE}(k TEXT PRIMARY KEY, v INTEGER NOT NULL)`);
   }
@@ -133,6 +149,9 @@ export class RegionMaintenance {
   }
   private set(k: string, v: number) {
     this.db.exec(`INSERT INTO ${STATE_TABLE}(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, k, v);
+  }
+  private del(k: string) {
+    this.db.exec(`DELETE FROM ${STATE_TABLE} WHERE k=?`, k);
   }
 
   /** 書込を受けた後のアラームの時刻 (まだ予約がなければこれで予約する)。 */
@@ -161,8 +180,37 @@ export class RegionMaintenance {
     try {
       flushedSeq = await flushRegionWalToR2(rpc, r2, regionId);
       if (flushedSeq - (this.get("last_sst_seq") ?? 0) >= this.sstEvery) {
+        const preStore = this.kernel().lifecycle !== "retired" ? this.kernel().store : null;
+        const preDirty = preStore ? preStore.dirtyEraseSeq : 0;
+        const preClean = preStore !== null && preStore.isDoErasedThrough(preDirty);
+        const preTarget = this.get("erase_target_seq");
+        const preTargetClean =
+          preStore !== null && preTarget !== undefined && preStore.isDoErasedThrough(preTarget);
         const built = await buildRegionSst(rpc, r2, regionId, runtime.uuid(), this.opts.snapshotPageBytes);
         this.set("last_sst_seq", built.seq);
+        if (preClean && built.seq >= preDirty) {
+          if (this.kernel().lifecycle !== "retired") this.kernel().store.markErasedSstSeq(built.seq);
+          const postDirty = this.kernel().lifecycle !== "retired" ? this.kernel().store.dirtyEraseSeq : 0;
+          if (postDirty > built.seq) {
+            this.set("erase_target_seq", postDirty);
+            this.set("erase_due_ms", wall + this.eraseRetentionMs);
+          } else {
+            this.del("erase_target_seq");
+            this.del("erase_due_ms");
+          }
+        } else if (preTargetClean && preTarget !== undefined && built.seq >= preTarget) {
+          const prevErased = this.kernel().lifecycle !== "retired" ? this.kernel().store.erasedSstSeq : 0;
+          const newErased = Math.max(prevErased, preTarget);
+          if (this.kernel().lifecycle !== "retired") this.kernel().store.markErasedSstSeq(newErased);
+          const postDirty = this.kernel().lifecycle !== "retired" ? this.kernel().store.dirtyEraseSeq : 0;
+          if (postDirty > newErased) {
+            this.set("erase_target_seq", postDirty);
+            this.set("erase_due_ms", wall + this.eraseRetentionMs);
+          } else {
+            this.del("erase_target_seq");
+            this.del("erase_due_ms");
+          }
+        }
         sst = built.key;
       }
       // 期限を過ぎた孤立予約 (Single-Writer と暗黙登録 2PC) を解放する (Q2b/Q2c)。
@@ -190,19 +238,84 @@ export class RegionMaintenance {
       // GC は DO の中の同期実行なので、間に他の要求は入らない。
       const region = this.kernel();
       if (region.lifecycle !== "retired") {
+        const dirtySeq = region.store.dirtyEraseSeq;
+        const erasedSstSeq = region.store.erasedSstSeq;
+        let targetSeq = this.get("erase_target_seq");
+        let eraseDueMs = this.get("erase_due_ms");
+        if (dirtySeq > erasedSstSeq) {
+          if (targetSeq === undefined || targetSeq <= erasedSstSeq || eraseDueMs === undefined) {
+            targetSeq = dirtySeq;
+            eraseDueMs = wall + this.eraseRetentionMs;
+            this.set("erase_target_seq", targetSeq);
+            this.set("erase_due_ms", eraseDueMs);
+          }
+          if (wall >= eraseDueMs && region.store.activeHasErasableThrough(targetSeq)) {
+            region.store.sealActiveGeneration();
+          }
+        } else {
+          if (targetSeq !== undefined) this.del("erase_target_seq");
+          if (eraseDueMs !== undefined) this.del("erase_due_ms");
+          targetSeq = undefined;
+          eraseDueMs = undefined;
+        }
+
         const nowMs = decodeHlc(region.issue()).physicalMs;
         const retention = encodeHlc(Math.max(0, nowMs - this.retentionMs), 0);
         const pin = this.opts.extraPinTs?.() ?? null;
         while (dropped < this.gcLimit && region.store.gcOldestGeneration(retention, pin)) dropped++;
+        if (targetSeq !== undefined && eraseDueMs !== undefined && wall >= eraseDueMs) {
+          region.store.advanceLowWaterForTombstones(retention, pin, targetSeq);
+        }
         tombstones = region.store.gcTombstones(this.gcLimit);
         ended = region.gcEndedTxns(undefined, this.gcLimit);
         region.gcStagedWrites();
-        if (this.opts.meta && (sst !== null || wall >= (this.get("r2_gc_due_ms") ?? wall) || this.settled(wall))) {
-          const collected = await collectRegionGarbage({ rpc, meta: this.opts.meta(), r2 }, regionId);
-          r2Deleted = collected.deleted;
-          r2HasMore = collected.hasMore;
-          // 消し残しがあれば、周期を待たずに次の回で続ける。
-          this.set("r2_gc_due_ms", r2HasMore ? wall : wall + this.r2GcIntervalMs);
+
+        // Q1 boundedErasure 条件 3: 対象コホート targetSeq の旧世代と墓標が DO SQLite から消え切ってから消去用 .sst を再構築する。
+        if (
+          sst === null &&
+          targetSeq !== undefined &&
+          eraseDueMs !== undefined &&
+          wall >= eraseDueMs &&
+          flushedSeq >= targetSeq
+        ) {
+          const ready = region.store.faultSwitches.eraseSstBeforeDoGc ? true : region.store.isDoErasedThrough(targetSeq);
+          if (ready) {
+            const preAllDirty = region.store.dirtyEraseSeq;
+            const allClean = !region.store.faultSwitches.eraseSstBeforeDoGc && region.store.isDoErasedThrough(preAllDirty);
+            const built = await buildRegionSst(rpc, r2, regionId, runtime.uuid(), this.opts.snapshotPageBytes);
+            this.set("last_sst_seq", built.seq);
+            const newErased = allClean && built.seq >= preAllDirty ? built.seq : Math.max(erasedSstSeq, targetSeq);
+            const postRegion = this.kernel();
+            if (postRegion.lifecycle !== "retired") postRegion.store.markErasedSstSeq(newErased);
+            const postDirty = postRegion.lifecycle !== "retired" ? postRegion.store.dirtyEraseSeq : 0;
+            if (postDirty > newErased) {
+              this.set("erase_target_seq", postDirty);
+              this.set("erase_due_ms", wall + this.eraseRetentionMs);
+            } else {
+              this.del("erase_target_seq");
+              this.del("erase_due_ms");
+            }
+            sst = built.key;
+          }
+        }
+
+        const curRegion = this.kernel();
+        if (curRegion.lifecycle !== "retired") {
+          const baseIdle = this.baseSettled(wall) && !this.erasePending();
+          const expiredOldSst =
+            baseIdle &&
+            !curRegion.store.faultSwitches.eraseSettleBeforeR2Sweep &&
+            curRegion.store.hasExpiredNonCurrentSsts();
+          if (
+            this.opts.meta &&
+            (sst !== null || expiredOldSst || wall >= (this.get("r2_gc_due_ms") ?? wall) || this.settled(wall))
+          ) {
+            const collected = await collectRegionGarbage({ rpc, meta: this.opts.meta(), r2 }, regionId);
+            r2Deleted = collected.deleted;
+            r2HasMore = collected.hasMore;
+            // 消し残しがあれば、周期を待たずに次の回で続ける。
+            this.set("r2_gc_due_ms", r2HasMore ? wall : wall + this.r2GcIntervalMs);
+          }
         }
       }
     } catch (e) {
@@ -213,11 +326,7 @@ export class RegionMaintenance {
     return { lifecycle: this.kernel().lifecycle, flushedSeq, sst, dropped, tombstones, ended, r2Deleted, nextAtMs };
   }
 
-  /**
-   * 最後の書込から、旧版 (保持期間) と確定結果 (OUTCOME_RETENTION_MS) を回収できるだけの時間が過ぎ、進行中の backfill も、片付ける
-   * 祖先もない。これが真になった回を最後に、次の書込までアラームを止める。
-   */
-  private settled(wall: number): boolean {
+  private baseSettled(wall: number): boolean {
     const region = this.kernel();
     const { seq } = region.status();
     if (seq !== this.get("last_seq")) {
@@ -235,6 +344,25 @@ export class RegionMaintenance {
     );
   }
 
+  private erasePending(): boolean {
+    const region = this.kernel();
+    return region.store.dirtyEraseSeq > region.store.erasedSstSeq;
+  }
+
+  private sstCleanupPending(): boolean {
+    if (!this.opts.meta) return false;
+    const region = this.kernel();
+    return !region.store.faultSwitches.eraseSettleBeforeR2Sweep && region.store.hasNonCurrentSsts();
+  }
+
+  /**
+   * 最後の書込から、旧版 (保持期間) と確定結果 (OUTCOME_RETENTION_MS) を回収できるだけの時間が過ぎ、進行中の backfill も、片付ける
+   * 祖先も、時間有界の物理消去や非現行 .sst の回収待ちもない。これが真になった回を最後に、次の書込までアラームを止める。
+   */
+  private settled(wall: number): boolean {
+    return this.baseSettled(wall) && !this.erasePending() && !this.sstCleanupPending();
+  }
+
   /** 次のアラームの時刻。tick の後と、tick が失敗したとき (再試行) に使う。 */
   nextAt(wall = this.runtime.now(), dropped = 0, tombstones = 0, ended = 0, r2HasMore = false): number | null {
     const region = this.kernel();
@@ -244,6 +372,20 @@ export class RegionMaintenance {
     // 流し切れなかった WAL か、上限まで回収した (まだ残っている) なら、すぐにもう一度。
     if (seq > flushedSeq || dropped >= this.gcLimit || tombstones >= this.gcLimit || ended >= this.gcLimit || r2HasMore)
       return wall + this.flushDelayMs;
-    return this.settled(wall) ? null : wall + this.idleTickMs;
+    if (!this.baseSettled(wall)) return wall + this.idleTickMs;
+    if (this.erasePending()) {
+      const due = this.get("erase_due_ms");
+      if (due === undefined) {
+        const nextDue = wall + this.eraseRetentionMs;
+        this.set("erase_due_ms", nextDue);
+        return nextDue;
+      }
+      return due > wall ? due : wall + this.idleTickMs;
+    }
+    if (this.sstCleanupPending()) {
+      const releaseAt = region.store.nextNonCurrentSstReleaseMs();
+      return releaseAt !== null && releaseAt > wall ? releaseAt : wall + this.idleTickMs;
+    }
+    return null;
   }
 }

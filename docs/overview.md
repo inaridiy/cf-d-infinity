@@ -148,10 +148,16 @@ the next query through the other.
   its key range, so a reader skips pages outside its span.
 - **Writes continue during an export.** An export may therefore contain versions newer than its `seq`. Readers replay
   the WAL from `seq` and treat identical versions as one.
-- **Garbage collection**: the Region decides what to keep (`r2Retention`), and the collector deletes the rest. An
-  export registers a 10-minute lease (`SST_LEASE_MS`) before its first page and registers the manifest at the end. The
-  collector lists R2 first and asks the Region what to keep second, so a page written by a newer export is never
-  deleted by mistake.
+- **Garbage collection and bounded physical erasure**: the Region decides what to keep (`r2Retention`), and the
+  collector deletes the rest. An export registers a 10-minute lease (`SST_LEASE_MS`) before its first page and registers
+  the manifest at the end. The collector lists R2 first and asks the Region what to keep second, so a page written by a
+  newer export is never deleted by mistake. Even when a Region goes quiet below the batch-count thresholds (`1,024`
+  batches per generation, `4,096` WAL entries per `.sst`), `RegionMaintenance` seals open generations with pending
+  overwrites or tombstones after `DEFAULT_ERASE_RETENTION_MS` (defaulting to `OLTP_RETENTION_MS`, 2 minutes), advances
+  `lowWater` across blind tombstones, rebuilds the `.sst` only after DO SQLite has dropped the target cohort's historical
+  generations and tombstones, and schedules a final R2 sweep once the previous `.sst`'s lease (`SST_LEASE_MS`, 10 minutes)
+  and any active snapshot pins expire (`q1_bounded_erasure`). (Cloudflare's Durable Object SQLite platform retains its own
+  30-day point-in-time recovery window underneath.)
 
 ## Splits
 
@@ -166,9 +172,12 @@ parent's Durable Object.
 The children inherit the parent's clock floor, transaction outcomes, accepted schema-epoch window and backfill pins. A
 split coordinator may disappear at any point: `DinfMeta`'s alarm recovers or aborts the split.
 
-**Current gap.** The split protocol is implemented and checked (Quint Q3 and Q7, simulator replays and chaos tests).
-However, the Cloudflare build does not start a split by itself yet: there is no size or load policy and no admin call.
-A deployment therefore runs on the Regions it started with.
+**Operations and automatic splits.** The Service Binding entrypoint `DinfDatabase` exposes `regions()` (per-Region row,
+TOAST overflow, tombstone, DO SQLite `databaseSize` and byte-weighted `suggestedSplitKeyHex` statistics) and
+`splitRegion(regionId, splitKeyHex?, splitId?)` (online `P → L, R` split, defaulting to the Region's byte-weighted
+midpoint key when `splitKeyHex` is omitted). Automatic background split triggering by size or load policy is not wired
+yet, so splits run when invoked by an operator or internal management Worker (or at initialization via
+`DINF_INITIAL_ROUTES`).
 
 ## Schema changes
 
@@ -308,10 +317,10 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
-- **Formal models.** Fourteen Quint models (`specs/`, Q1–Q11 plus Q2b, Q2c and Q2d) are checked on every run with 183 checks:
-  162 TLC runs and 21 `quint test` runs. The TLC runs are exhaustive green runs, 101 red runs against 97 seeded bugs, and
-  reachability witnesses. For 65 of the 97 bugs, a fault switch puts the same bug into the code, and a deterministic
-  simulator test replays the model's counterexample with the switch off and on. For the other 32, a test drives the same
+- **Formal models.** Fourteen Quint models (`specs/`, Q1–Q11 plus Q2b, Q2c and Q2d) are checked on every run with 197 checks:
+  175 TLC runs and 22 `quint test` runs. The TLC runs are exhaustive green runs, 112 red runs against 108 seeded bugs, and
+  reachability witnesses. For 70 of the 108 bugs, a fault switch puts the same bug into the code, and a deterministic
+  simulator test replays the model's counterexample with the switch off and on. For the other 38, a test drives the same
   ordering on the fixed code only. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives
   every RPC delay, duplicate, drop and restart from a seed, so a failing seed reproduces exactly.

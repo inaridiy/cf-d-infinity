@@ -168,6 +168,7 @@ export const REGION_METHODS = [
   "readUnflushedWal",
   "markWalFlushed",
   "status",
+  "storageStats",
   "exportSnapshotPage",
   "registerSst",
   "holdSnapshot",

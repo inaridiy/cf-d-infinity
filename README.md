@@ -31,7 +31,7 @@ One rule shapes the SQL surface: **where a row lives never changes what a statem
 the same on one Region or on many, or it is refused with an `unsupported:` error every time, decided by its text and
 the schema. The only exception is a documented resource limit.
 
-The protocols are specified in fourteen Quint models and checked exhaustively with TLC. For 66 of the 104 bugs seeded into
+The protocols are specified in fourteen Quint models and checked exhaustively with TLC. For 70 of the 108 bugs seeded into
 the models, a fault switch puts the same bug into the code, and a deterministic simulator test replays the model's
 counterexample against it. The other 38 orderings are exercised on the fixed code only. [docs/overview.md](docs/overview.md) explains the design;
 [docs/model-coverage.md](docs/model-coverage.md) maps every model counterexample to its test.
@@ -155,9 +155,10 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
 
 ## Limitations
 
-- **Splits are not started automatically yet.** The split protocol is implemented and checked, but the Cloudflare
-  build has no size or load policy and no admin call that starts one. A deployment runs on the Regions it started
-  with: one, unless `DINF_INITIAL_ROUTES` pre-splits the key space at first start.
+- **Splits are operator-triggered, not automatic yet.** `DinfDatabase.regions()` reports per-Region storage statistics
+  and a byte-weighted midpoint split key, and `DinfDatabase.splitRegion(regionId, splitKeyHex?)` runs an online
+  `P → L, R` split over the Service Binding, but automatic background split triggering by size or load is not wired yet
+  (`DINF_INITIAL_ROUTES` can also pre-split the key space at first start).
 - **SQL that is refused**, always and with an `unsupported:` error:
   - views, triggers, virtual tables other than the `fts5` subset (`rtree`, external-content/prefix `fts5` options, and other tokenizers such as `porter`), `ATTACH`, `TEMP` tables;
   - `CHECK` and `FOREIGN KEY` constraints, `GENERATED` and `STRICT`;
@@ -192,7 +193,7 @@ From the repository root:
 - `scripts/check.sh` runs every check before a change goes to `main`: typecheck, build, tests, the full
   sqllogictest set, and package checks for both packages.
 - `scripts/check.sh --quick` runs only the typecheck, the build and the tests.
-- `scripts/check.sh --models` adds the 186 formal-model checks in `specs/`, which need Java and Quint.
+- `scripts/check.sh --models` adds the 197 formal-model checks in `specs/`, which need Java and Quint.
 
 `scripts/nightly.sh` sweeps more seeds through the randomized tests. Checks run on the developer's machine; GitHub
 Actions runs only when started by hand.

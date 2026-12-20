@@ -14,6 +14,8 @@ import {
   type ExecOptions,
   type SqlExecutorLike,
   type SqlSessionLike,
+  type WireRegionRoute,
+  type WireRegionStats,
   type WireResult,
   type WireStatement,
 } from "./api/wire";
@@ -30,6 +32,13 @@ export interface DinfBinding {
   execute(stmt: WireStatement, opts?: ExecOptions): Promise<Envelope<WireResult>>;
   batch(stmts: WireStatement[], opts?: ExecOptions): Promise<Envelope<WireResult[]>>;
   openSession(opts?: ExecOptions): Promise<DinfSessionStub>;
+  tables?(): Promise<Envelope<string[]>>;
+  regions?(): Promise<Envelope<WireRegionStats[]>>;
+  splitRegion?(
+    regionId: string,
+    splitKeyHex?: string,
+    splitId?: string,
+  ): Promise<Envelope<{ readonly left: WireRegionRoute; readonly right: WireRegionRoute }>>;
 }
 
 /** Service Binding の上の実行者。 */
@@ -66,4 +75,15 @@ export function connect(binding: DinfBinding, opts: D1Options = {}): D1Database 
 export { D1Database, D1DatabaseSession, D1PreparedStatement } from "./api/d1-api";
 export type { D1ExecResult, D1Meta, D1Options, D1Result, D1SessionConstraint } from "./api/d1-api";
 export { DinfError } from "./api/wire";
-export type { Envelope, ExecOptions, IntMode, JsValue, SqlExecutorLike, WireError, WireResult, WireStatement } from "./api/wire";
+export type {
+  Envelope,
+  ExecOptions,
+  IntMode,
+  JsValue,
+  SqlExecutorLike,
+  WireError,
+  WireRegionRoute,
+  WireRegionStats,
+  WireResult,
+  WireStatement,
+} from "./api/wire";

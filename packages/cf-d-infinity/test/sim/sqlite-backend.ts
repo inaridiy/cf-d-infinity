@@ -42,6 +42,13 @@ export class SqliteBackend implements SqliteKvBackend {
     }
   }
 
+  databaseBytes(): number {
+    const pageCount = (this.db.prepare("PRAGMA page_count").get() as { page_count?: number } | undefined)?.page_count ?? 0;
+    const freeCount = (this.db.prepare("PRAGMA freelist_count").get() as { freelist_count?: number } | undefined)?.freelist_count ?? 0;
+    const pageSize = (this.db.prepare("PRAGMA page_size").get() as { page_size?: number } | undefined)?.page_size ?? 4096;
+    return Math.max(0, pageCount - freeCount) * pageSize;
+  }
+
   // RPC 間で再起動する。接続はディスク役なので JS のカーネルだけを捨てる。
   crashRestart(): SqliteBackend {
     if (this.depth) throw new Error("crash during transaction");

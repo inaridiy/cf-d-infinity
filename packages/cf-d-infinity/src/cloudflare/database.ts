@@ -7,12 +7,33 @@
 import { RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
 import { EngineExecutor, type EngineSession } from "../api/executor";
 import { handleHrana, LocalHranaHost } from "../api/hrana";
-import { enveloped, type Envelope, type ExecOptions, type WireResult, type WireStatement } from "../api/wire";
+import {
+  enveloped,
+  type Envelope,
+  type ExecOptions,
+  type WireRegionRoute,
+  type WireRegionStats,
+  type WireResult,
+  type WireStatement,
+} from "../api/wire";
+import { bytesToHex } from "../codec/key";
+import type { RegionDescriptor } from "../contracts/phase1";
+import { ConflictError } from "../errors";
 import { systemRuntime, type Runtime } from "../runtime";
+import { SplitCoordinator } from "../split/split-coordinator";
+import { drainPool } from "../txn/fan-out";
 import { DistributedTxnClient } from "../txn/txn-client";
 import { WorkerCache } from "../txn/worker-cache";
+import { cloudflareR2 } from "./r2-bucket-adapter";
 import { sessionRoute, type SessionStubLike } from "./session-do";
-import { catalogLeaseMsOf, servicesFromEnv, type DinfEnv, type DinfServices, type NamespaceLike } from "./worker-rpc";
+import {
+  catalogLeaseMsOf,
+  servicesFromEnv,
+  splitServicesFromEnv,
+  type DinfEnv,
+  type DinfServices,
+  type NamespaceLike,
+} from "./worker-rpc";
 
 /** isolate に 1 つの実行の一式。 */
 export interface DinfIsolate {
@@ -116,7 +137,89 @@ export class DinfDatabase extends WorkerEntrypoint<DinfEnv> {
       return [...catalog.tablesById.values()].map((t) => t.name).sort();
     });
   }
+  /**
+   * 現在の全 Region の行数・容量・推奨分割キーの統計を返す (Service Binding 運用観測 API)。
+   * 同時 Region RPC 数は最大 4 に制限する。
+   */
+  regions(): Promise<Envelope<WireRegionStats[]>> {
+    return enveloped(async () => {
+      const iso = isolateFor(this.env);
+      const routes = await iso.services.meta.routes();
+      const out: WireRegionStats[] = new Array(routes.length);
+      await drainPool(
+        routes.map((route, idx) => ({ route, idx })),
+        4,
+        async ({ route, idx }) => {
+          const s = await iso.services.rpc(route.regionId, "storageStats");
+          out[idx] = {
+            ...wireRouteOf(route),
+            lifecycle: s.lifecycle,
+            seq: s.seq,
+            flushedSeq: s.flushedSeq,
+            liveRows: s.liveRows,
+            liveBytes: s.liveBytes,
+            overflowChunks: s.overflowChunks,
+            overflowBytes: s.overflowBytes,
+            tombstones: s.tombstones,
+            activeGenerations: s.activeGenerations,
+            databaseBytes: s.databaseBytes,
+            suggestedSplitKeyHex: s.suggestedSplitKey ? bytesToHex(s.suggestedSplitKey) : null,
+          };
+        },
+      );
+      return out;
+    });
+  }
+  /**
+   * 指定 Region を無停止 Split (P -> L, R) する (Service Binding 運用 Split API)。
+   * splitKeyHex を省略した場合は Region のバイト重み中央値キーを自動採用する。
+   */
+  splitRegion(
+    regionId: string,
+    splitKeyHex?: string,
+    splitId?: string,
+  ): Promise<Envelope<{ readonly left: WireRegionRoute; readonly right: WireRegionRoute }>> {
+    return enveloped(async () => {
+      const iso = isolateFor(this.env);
+      let splitKey: Uint8Array;
+      if (splitKeyHex !== undefined) {
+        splitKey = parseStrictHexKey(splitKeyHex);
+      } else {
+        const stats = await iso.services.rpc(regionId, "storageStats");
+        if (!stats.suggestedSplitKey) {
+          throw new ConflictError(`region ${regionId} has no interior split key`);
+        }
+        splitKey = stats.suggestedSplitKey;
+      }
+      const r2 = cloudflareR2(this.env.DINF_R2, { runtime: iso.runtime });
+      const coordinator = new SplitCoordinator(splitServicesFromEnv(this.env, iso.services, r2));
+      const { left, right } = await coordinator.splitRegion(regionId, splitKey, splitId);
+      const stale = await iso.cache.routes.get().catch(() => undefined);
+      if (stale) await iso.cache.routes.renew(stale).catch(() => undefined);
+      return { left: wireRouteOf(left), right: wireRouteOf(right) };
+    });
+  }
   override fetch(request: Request): Promise<Response> {
     return handleDinfRequest(request, this.env);
   }
+}
+
+function wireRouteOf(r: RegionDescriptor): WireRegionRoute {
+  return {
+    regionId: r.regionId,
+    routeEpoch: r.routeEpoch,
+    startKeyHex: bytesToHex(r.span.startKey),
+    endKeyHex: bytesToHex(r.span.endKey),
+  };
+}
+
+function parseStrictHexKey(hex: string): Uint8Array {
+  if (hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) {
+    throw new RangeError(`splitKeyHex must be a non-empty even-length hex string: ${hex}`);
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
 }

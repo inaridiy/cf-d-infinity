@@ -36,6 +36,25 @@ export interface StorageFaults {
   dropSkipsOverflow?: boolean;
   /** Q11 (P0-1): 範囲走査/検証で span.startKey のみで overflow_latest を誤選択する。 */
   startKeyOnlyTableSelect?: boolean;
+  /** Q1 boundedErasure: 消去期限が来ても件数未満の稼働中世代を時間閉鎖しない。 */
+  eraseNoTimeSeal?: boolean;
+  /** Q1 boundedErasure: 旧版を持たない盲目墓標のために lowWater を前進させない。 */
+  eraseUndoOnlyLowWater?: boolean;
+  /** Q1 boundedErasure: DO SQLite の旧世代・墓標回収が完了する前に消去用 .sst を再構築する。 */
+  eraseSstBeforeDoGc?: boolean;
+  /** Q1 boundedErasure: 非現行 .sst の猶予が残っていても保守を停止し R2 回収を打ち切る。 */
+  eraseSettleBeforeR2Sweep?: boolean;
+}
+
+export interface StorageStatsSummary {
+  readonly liveRows: number;
+  readonly liveBytes: number;
+  readonly overflowChunks: number;
+  readonly overflowBytes: number;
+  readonly tombstones: number;
+  readonly activeGenerations: number;
+  readonly databaseBytes: number | null;
+  readonly suggestedSplitKey: Uint8Array | null;
 }
 export interface StorageOptions {
   genMaxBatches?: number;
@@ -330,6 +349,23 @@ export class MvccStore implements SyncMvccReadable {
   get flushedSeq() {
     return this.number("flushed_seq");
   }
+  get dirtyEraseSeq(): number {
+    const v = this.meta("dirty_erase_seq");
+    return typeof v === "number" ? v : 0;
+  }
+  get erasedSstSeq(): number {
+    const v = this.meta("erased_sst_seq");
+    return typeof v === "number" ? v : 0;
+  }
+  markErasedSstSeq(seq: number) {
+    if (seq > this.erasedSstSeq) this.setMeta("erased_sst_seq", seq);
+  }
+  get activeGenStart(): number {
+    return this.number("gen_start");
+  }
+  get faultSwitches(): Readonly<StorageFaults> {
+    return this.faults;
+  }
   private get oldest() {
     return this.number("dropped_gen") + 1;
   }
@@ -364,11 +400,13 @@ export class MvccStore implements SyncMvccReadable {
     if (!Number.isSafeInteger(seq)) throw RangeError("seq overflow");
     const batch = lastWrites(ops);
     const parts = encodeBatchParts(batch);
+    let destructive = false;
     for (const op of batch) {
       const ov = isOverflowKey(op.key);
       const latestTbl = ov ? "overflow_latest" : "latest";
       const undoTbl = ov ? `overflow_undo_${g}` : `undo_${g}`;
       const prev = this.db.exec(`SELECT commit_ts,born_ts FROM ${latestTbl} WHERE key=?`, op.key)[0];
+      if (prev || op.kind === "delete") destructive = true;
       if (prev) {
         if (compareHlc(prev.commit_ts as HlcBytes, commitTs) >= 0) {
           if (overlapping) continue;
@@ -396,6 +434,7 @@ export class MvccStore implements SyncMvccReadable {
       );
     }
     this.setMeta("seq", seq);
+    if (destructive) this.setMeta("dirty_erase_seq", seq);
     if (seq - this.number("gen_start") + 1 >= this.genMax) this.createGeneration(g + 1);
     return seq;
   }
@@ -848,6 +887,187 @@ export class MvccStore implements SyncMvccReadable {
         .map((r) => ({ snapshotId: r.snapshot_id as string, seq: r.seq as number }));
     });
   }
+
+  /** current_sst 以外の旧 .sst がまだ ssts 表に残っているか (猶予または pin 待ち)。 */
+  hasNonCurrentSsts(): boolean {
+    const cur = (this.meta("current_sst") as string | undefined) ?? "";
+    return this.db.exec("SELECT 1 FROM ssts WHERE snapshot_id<>? LIMIT 1", cur).length > 0;
+  }
+
+  /** 猶予と pin が切れて今すぐ retainSsts で回収できる非現行 .sst があるか。 */
+  hasExpiredNonCurrentSsts(): boolean {
+    const cur = (this.meta("current_sst") as string | undefined) ?? "";
+    const now = this.nowMs();
+    return (
+      this.db.exec(
+        `SELECT 1 FROM ssts WHERE snapshot_id<>? AND keep_until_ms<=?
+         AND snapshot_id NOT IN (SELECT sst_id FROM snapshot_pins WHERE sst_id IS NOT NULL AND expires_at_ms>?) LIMIT 1`,
+        cur,
+        now,
+        now,
+      ).length > 0
+    );
+  }
+
+  /** 残っている非現行 .sst が次に回収可能になる最早時刻 (ms)。無ければ null。 */
+  nextNonCurrentSstReleaseMs(): number | null {
+    const cur = (this.meta("current_sst") as string | undefined) ?? "";
+    const now = this.nowMs();
+    const rows = this.db.exec("SELECT snapshot_id, keep_until_ms FROM ssts WHERE snapshot_id<>?", cur);
+    if (!rows.length) return null;
+    let earliest = Infinity;
+    for (const r of rows) {
+      let releaseAt = r.keep_until_ms as number;
+      const pinRow = this.db.exec(
+        "SELECT max(expires_at_ms) AS m FROM snapshot_pins WHERE sst_id=? AND expires_at_ms>?",
+        r.snapshot_id as string,
+        now,
+      )[0];
+      if (typeof pinRow?.m === "number" && pinRow.m > releaseAt) releaseAt = pinRow.m;
+      if (releaseAt < earliest) earliest = releaseAt;
+    }
+    return Number.isFinite(earliest) ? earliest : null;
+  }
+
+  private hasUndoInGen(g: number): boolean {
+    return (
+      this.db.exec(`SELECT 1 FROM undo_${g} LIMIT 1`).length > 0 ||
+      this.db.exec(`SELECT 1 FROM overflow_undo_${g} LIMIT 1`).length > 0
+    );
+  }
+
+  private hasHydratedUndoThrough(g: number, targetSeq: number): boolean {
+    if (g !== 1) return false;
+    const baseSeq = (this.meta("base_seq") as number | undefined) ?? 0;
+    return baseSeq > 0 && baseSeq <= targetSeq && this.hasUndoInGen(1);
+  }
+
+  /** 稼働中世代が targetSeq 以下の消去対象データ (自前の WAL/undo または水和された旧版) を保持しているか。 */
+  activeHasErasableThrough(targetSeq: number): boolean {
+    if (targetSeq <= 0) return false;
+    if (this.number("gen_start") <= targetSeq && this.seq >= this.number("gen_start")) return true;
+    return this.hasHydratedUndoThrough(this.active, targetSeq);
+  }
+
+  /** 件数上限 genMax 未満でも、消去期限が来た非空の稼働中世代 (水和された旧版のみの初期世代を含む) を閉じる (Q1 boundedErasure 条件 1)。 */
+  sealActiveGeneration(): boolean {
+    if (this.faults.eraseNoTimeSeal) return false;
+    return this.transact(() => {
+      if (this.seq < this.number("gen_start") && !this.hasUndoInGen(this.active)) return false;
+      this.createGeneration(this.active + 1);
+      return true;
+    });
+  }
+
+  /**
+   * 旧版を持たない盲目墓標も回収できるよう、R2 フラッシュ済みかつ保持期間・pin 未満の墓標時刻まで
+   * lowWater を前進させる (Q1 boundedErasure 条件 2)。
+   */
+  advanceLowWaterForTombstones(
+    retentionTs: HlcBytes,
+    minActiveReadPin: HlcBytes | null,
+    maxSeq = this.flushedSeq,
+  ): boolean {
+    if (this.faults.eraseUndoOnlyLowWater) return false;
+    return this.transact(() => {
+      const upto = Math.min(maxSeq, this.flushedSeq);
+      const pins = [minActiveReadPin, this.oldestPin()].filter((p): p is HlcBytes => p !== null);
+      const pinBound = pins.reduce<HlcBytes>((a, b) => (compareHlc(a, b) <= 0 ? a : b), hlcMax);
+      const low = this.lowWater;
+      let target = low;
+      for (const tbl of ["latest", "overflow_latest"] as const) {
+        const row = this.db.exec(
+          `SELECT max(commit_ts) AS t FROM ${tbl}
+           WHERE deleted=1 AND seq<=? AND commit_ts>? AND commit_ts<=? AND commit_ts<?`,
+          upto,
+          low,
+          retentionTs,
+          pinBound,
+        )[0];
+        const cand = row?.t as HlcBytes | null;
+        if (cand && compareHlc(cand, target) > 0) target = cand;
+      }
+      if (compareHlc(target, low) <= 0) return false;
+      this.setMeta("low_water_ts", target);
+      return true;
+    });
+  }
+
+  /** targetSeq 以下の全世代表 (undo/wal・水和された初期世代旧版を含む) と全墓標が DO SQLite から消えているか (Q1 boundedErasure 条件 3)。 */
+  isDoErasedThrough(targetSeq: number): boolean {
+    if (targetSeq <= 0) return true;
+    if (this.flushedSeq < targetSeq) return false;
+    if (this.activeHasErasableThrough(targetSeq)) return false;
+    for (let g = this.oldest; g < this.active; g++) {
+      if (this.hasHydratedUndoThrough(g, targetSeq)) return false;
+      if (this.db.exec(`SELECT 1 FROM wal_${g} WHERE seq<=? LIMIT 1`, targetSeq).length) return false;
+    }
+    if (this.db.exec("SELECT 1 FROM latest WHERE deleted=1 AND seq<=? LIMIT 1", targetSeq).length) return false;
+    if (this.db.exec("SELECT 1 FROM overflow_latest WHERE deleted=1 AND seq<=? LIMIT 1", targetSeq).length) return false;
+    return true;
+  }
+
+  /** Region の行数・バイト量・推奨分割キーを値を読み込まずに集計する (運用観測 & Split 用)。 */
+  storageStats(span: KeySpan): StorageStatsSummary {
+    const mainLive = this.db.exec(
+      "SELECT count(*) AS n, ifnull(sum(length(key)+ifnull(length(value),0)),0) AS b FROM latest WHERE deleted=0",
+    )[0]!;
+    const ovLive = this.db.exec(
+      "SELECT count(*) AS n, ifnull(sum(length(key)+ifnull(length(value),0)),0) AS b FROM overflow_latest WHERE deleted=0",
+    )[0]!;
+    const mainTomb = this.db.exec("SELECT count(*) AS n FROM latest WHERE deleted=1")[0]!.n as number;
+    const ovTomb = this.db.exec("SELECT count(*) AS n FROM overflow_latest WHERE deleted=1")[0]!.n as number;
+    const liveRows = mainLive.n as number;
+    const liveBytes = mainLive.b as number;
+    const overflowChunks = ovLive.n as number;
+    const overflowBytes = ovLive.b as number;
+    const suggestedSplitKey = this.findByteWeightedMidpointKey(
+      span,
+      liveRows >= 2 ? "latest" : overflowChunks >= 2 ? "overflow_latest" : null,
+      liveRows >= 2 ? liveBytes : overflowBytes,
+    );
+    return {
+      liveRows,
+      liveBytes,
+      overflowChunks,
+      overflowBytes,
+      tombstones: mainTomb + ovTomb,
+      activeGenerations: Math.max(0, this.active - this.oldest + 1),
+      databaseBytes: this.db.databaseBytes?.() ?? null,
+      suggestedSplitKey,
+    };
+  }
+
+  private findByteWeightedMidpointKey(
+    span: KeySpan,
+    tbl: "latest" | "overflow_latest" | null,
+    totalBytes: number,
+  ): Uint8Array | null {
+    if (!tbl || totalBytes <= 0) return null;
+    const half = totalBytes / 2;
+    let cursor = span.startKey;
+    let acc = 0;
+    let firstInterior: Uint8Array | null = null;
+    for (;;) {
+      const rows = this.db.exec(
+        `SELECT key, length(key)+ifnull(length(value),0) AS size FROM ${tbl}
+         WHERE deleted=0 AND key>=? AND key<? ORDER BY key LIMIT 512`,
+        cursor,
+        span.endKey,
+      );
+      if (!rows.length) break;
+      for (const r of rows) {
+        const k = r.key as Uint8Array;
+        const interior = compareBytes(k, span.startKey) > 0 && compareBytes(k, span.endKey) < 0;
+        if (interior && !firstInterior) firstInterior = k;
+        if (acc >= half && interior) return k;
+        acc += (r.size as number) || 1;
+      }
+      cursor = nextKeyAfter(rows.at(-1)!.key as Uint8Array);
+      if (compareBytes(cursor, span.endKey) >= 0) break;
+    }
+    return firstInterior;
+  }
   /** after より後の、まだ R2 に無い WAL の全体。大きさの合計が maxBytes を超えるなら、値を読まずに null を返す。 */
   walTail(after: number, maxBytes: number): WalEntry[] | null {
     const from = Math.max(after, this.flushedSeq);
@@ -1015,12 +1235,24 @@ export class MvccStore implements SyncMvccReadable {
         throw new ConflictError("another snapshot is being hydrated");
       if (step.index < expected) return false;
       if (step.index !== expected) throw Error(`snapshot page gap: expected ${expected}, got ${step.index}`);
-      for (const r of step.latest) if (inSpan(clipSpan, r.key)) this.putLatest(r, step.seq, false);
-      for (const r of step.overflowLatest ?? []) if (inSpan(clipSpan, r.key)) this.putLatest(r, step.seq, true);
+      let pageDirty = false;
+      for (const r of step.latest) {
+        if (inSpan(clipSpan, r.key)) {
+          if (r.value === null) pageDirty = true;
+          this.putLatest(r, step.seq, false);
+        }
+      }
+      for (const r of step.overflowLatest ?? []) {
+        if (inSpan(clipSpan, r.key)) {
+          if (r.value === null) pageDirty = true;
+          this.putLatest(r, step.seq, true);
+        }
+      }
       // 親も Split の子なら、水和と再生で重なった同じ旧版を 2 つの世代に持つことがある。
       const g = this.active;
       for (const r of step.undo)
-        if (inSpan(clipSpan, r.key))
+        if (inSpan(clipSpan, r.key)) {
+          pageDirty = true;
           this.db.exec(
             `INSERT OR IGNORE INTO undo_${g} VALUES(?,?,?,?,?)`,
             r.key,
@@ -1029,8 +1261,10 @@ export class MvccStore implements SyncMvccReadable {
             r.value === null ? 1 : 0,
             r.value,
           );
+        }
       for (const r of step.overflowUndo ?? [])
-        if (inSpan(clipSpan, r.key))
+        if (inSpan(clipSpan, r.key)) {
+          pageDirty = true;
           this.db.exec(
             `INSERT OR IGNORE INTO overflow_undo_${g} VALUES(?,?,?,?,?)`,
             r.key,
@@ -1039,10 +1273,16 @@ export class MvccStore implements SyncMvccReadable {
             r.value === null ? 1 : 0,
             r.value,
           );
+        }
+      if (pageDirty) this.setMeta("hydrated_dirty", 1);
       this.setMeta("hydrated_from", step.snapshotId);
       this.setMeta("hydrated_pages", step.index + 1);
       if (!step.last) return true;
       for (const k of ["seq", "flushed_seq", "base_seq"]) this.setMeta(k, step.seq);
+      if (this.meta("hydrated_dirty") === 1) {
+        this.setMeta("dirty_erase_seq", Math.max(this.dirtyEraseSeq, step.seq));
+        this.setMeta("hydrated_dirty", null);
+      }
       this.setMeta("base_through", step.through);
       this.setMeta("gen_start", step.seq + 1);
       this.setMeta("low_water_ts", step.lowWater);

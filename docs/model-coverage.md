@@ -16,7 +16,7 @@ from it.
 
 | Model | Invariant (`I`) | What it covers | Exhaustive runs (distinct states) |
 |---|---|---|---|
-| `q1_mvcc_storage_gc` | I1 | MVCC visibility in `latest` + `undo` + WAL, `seq`-ordered WAL flush under out-of-order commit timestamps, garbage collection of versions, tombstones and transaction outcomes | 9,892 |
+| `q1_mvcc_storage_gc` | I1 | MVCC visibility in `latest` + `undo` + WAL, `seq`-ordered WAL flush under out-of-order commit timestamps, garbage collection of versions, tombstones and transaction outcomes, and time-bounded physical erasure across DO SQLite and R2 `.sst`/`.wal` | 9,892 / 4,682 (`q1_bounded_erasure`) |
 | `q2_txdo_2pc_serializable` | I2 | 1PC, 2PC through `TxDO`, read intents, synchronous finalize, HLC restart, uncertainty window and read refresh under clock skew | 5,895,033 |
 | `q2b_single_writer_fence` | I2, I3 | Single-writer + read-only-regions HLC read-fence (`prepareSingleWriter` → `R_i.refresh` → `commitSingleWriter`, zero `TxDO` RPCs), deterministic wait-die cycle prevention, observed-clock ordering, offline DDL fence, and `resolveSingleWriter` drain | 4,200 |
 | `q2c_implicit_txdo_reg` | I2, I3 | 3-RTT 2PC: implicit `TxDO` registration in `commitAndFinalize`, piggybacked `forgetTxIds` with `unknown` inquiry recheck, persisted monotonic `TxDO` clock across expiry rejects, and `aborted` tombstone retention | 26,410 |
@@ -31,22 +31,22 @@ from it.
 | `q10_fts_bm25` | I2–I5 | FTS5 `f/` inverted index (postings, doclen, striped corpus stats) over 2PC, serializable `MATCH`/`bm25()` snapshot, `DROP TABLE` sweep across splits, and staged DDL cleanup | 84,447 / 300 (`q10_fts_drop_sweep`) |
 | `q11_multipart_wal_toast` | I1–I3, I5–I7 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging, `O(1)` tombstone GC, and co-located `0xffff_ffff` TOAST overflow with `K_main ⊔ K_overflow` range-span table selection, narrow-span Tier-2 hydration, and `lowWater` GC | 1,300 (`q11_multipart_wal`) / 3,801 (`q11_toast_overflow`) |
 
-## The 190 checks
+## The 197 checks
 
-`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 190 checks, and all must pass:
+`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 197 checks, and all must pass:
 
 | Kind | Count | Passes when |
 |---|---|---|
-| green | 22 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
-| red | 108 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 104 variants: four are checked against two invariants each |
-| witness | 39 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
-| test | 21 | `quint test` passes the deterministic scenarios written in a model |
+| green | 23 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
+| red | 112 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 108 variants: four are checked against two invariants each |
+| witness | 40 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
+| test | 22 | `quint test` passes the deterministic scenarios written in a model |
 
-So 169 of the checks are TLC runs and 21 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
+So 175 of the checks are TLC runs and 22 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
 `scripts/check.sh` (2026-12-16). `specs/README.md` records 6 min 49 s on 16 cores for an earlier run, measured while
 other work ran.
 
-## Red variants with a fault switch (66)
+## Red variants with a fault switch (70)
 
 The switch is a field of a `…Faults` interface:
 
@@ -69,6 +69,10 @@ the switch on and off.
 | `q1_red_gc_tombstone_early` | `snapshotExact` | `gcTombstoneEarly` (Storage) | `q1-q2-replays` › `Q1 gcTombstoneEarly → snapshotExact` |
 | `q1_red_wrong_born_ts` | `snapshotExact` | `wrongBornTs` (Storage) | `q1-q2-replays` › `Q1 wrongBornTs → snapshotExact` |
 | `q1_red_gc_ended_early` | `appliedOnce` | `gcEndedEarly` (Region) | `q1-q2-replays` › `Q1 gcEndedEarly → appliedOnce` |
+| `q1_red_erase_no_time_seal` | `physicalErasureComplete` | `eraseNoTimeSeal` (Storage) | `bounded-physical-erasure` › `Q1 boundedErasure の故障スイッチ` › `Q1 eraseNoTimeSeal → physicalErasureComplete` |
+| `q1_red_erase_undo_only_low_water` | `physicalErasureComplete` | `eraseUndoOnlyLowWater` (Storage) | `bounded-physical-erasure` › `Q1 boundedErasure の故障スイッチ` › `Q1 eraseUndoOnlyLowWater → physicalErasureComplete` |
+| `q1_red_erase_sst_before_do_gc` | `physicalErasureComplete` | `eraseSstBeforeDoGc` (Storage) | `bounded-physical-erasure` › `Q1 boundedErasure の故障スイッチ` › `Q1 eraseSstBeforeDoGc → physicalErasureComplete` |
+| `q1_red_erase_settle_before_r2_sweep` | `physicalErasureComplete` | `eraseSettleBeforeR2Sweep` (Storage) | `bounded-physical-erasure` › `Q1 boundedErasure の故障スイッチ` › `Q1 eraseSettleBeforeR2Sweep → physicalErasureComplete` |
 | `q2_red_no_read_intent` | `serializable` | `noReadIntent` (Region) | `q1-q2-replays` › `Q2 noReadIntent → serializable` |
 | `q2_red_async_finalize` | `postCommitVisible` | `asyncFinalize` (Tx) | `q1-q2-replays` › `Q2 asyncFinalize → postCommitVisible` |
 | `q2_red_no_hlc_ceiling` | `serializable` | `noHlcCeiling` (Region) | `q1-q2-replays` › `Q2 noHlcCeiling → serializable` |
@@ -198,7 +202,7 @@ checked by the replays above and not by `elle-kv`.
 ## Running them
 
 ```sh
-cd specs && ./check.sh                                    # all 190 model checks (Quint 0.33.1, JDK 21)
+cd specs && ./check.sh                                    # all 197 model checks (Quint 0.33.1, JDK 21)
 cd packages/cf-d-infinity
 npx vitest run test/q1-q2-replays.test.ts                 # one replay file
 npx vitest run test/q3-q7-split-replays.test.ts -t "Q3"   # one model's switches

@@ -55,6 +55,29 @@ export interface ExecOptions {
   readonly bookmark?: string | null;
 }
 
+/** Region の経路と範囲 (16 進文字列)。 */
+export interface WireRegionRoute {
+  readonly regionId: string;
+  readonly routeEpoch: number;
+  readonly startKeyHex: string;
+  readonly endKeyHex: string;
+}
+
+/** Region 1 つの行数・容量・推奨分割キーの統計 (Service Binding 運用 API 用)。 */
+export interface WireRegionStats extends WireRegionRoute {
+  readonly lifecycle: string;
+  readonly seq: number;
+  readonly flushedSeq: number;
+  readonly liveRows: number;
+  readonly liveBytes: number;
+  readonly overflowChunks: number;
+  readonly overflowBytes: number;
+  readonly tombstones: number;
+  readonly activeGenerations: number;
+  readonly databaseBytes: number | null;
+  readonly suggestedSplitKeyHex: string | null;
+}
+
 // ---- 誤りの運搬 ----
 
 /** RPC を越える誤り。クラスは届かないので、名前と SQLite の誤りの種類 (code) を値で運ぶ。 */
