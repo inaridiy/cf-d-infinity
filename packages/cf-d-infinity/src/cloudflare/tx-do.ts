@@ -14,7 +14,14 @@ import { TxAlarmMultiplexer, type AlarmScheduler, type TxAlarmOptions, type TxAl
 import { TxDO, type CommitAndFinalizeRequest } from "../txn/txdo";
 import { doAlarmScheduler } from "./region-do";
 import { cloudflareSqlite } from "./sqlite-storage-adapter";
-import { kernelEnvelope, servicesFromEnv, TX_METHODS, type DinfEnv, type KernelEnvelope } from "./worker-rpc";
+import {
+  isActiveTxDoId,
+  kernelEnvelope,
+  servicesFromEnv,
+  TX_METHODS,
+  type DinfEnv,
+  type KernelEnvelope,
+} from "./worker-rpc";
 
 const TX_METHOD_SET: ReadonlySet<string> = new Set(TX_METHODS);
 
@@ -113,17 +120,30 @@ export class TxHost {
 
 /** TxDO の DO (wrangler.jsonc の class_name)。 */
 export class DinfTx extends DurableObject<DinfEnv> {
-  private readonly host: TxHost;
+  private readonly host?: TxHost;
+  private readonly activeInPrefix: boolean;
   private recovery: Promise<void> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: DinfEnv) {
     super(ctx, env);
+    this.activeInPrefix = isActiveTxDoId(ctx.id, env);
+    if (!this.activeInPrefix) {
+      void ctx.blockConcurrencyWhile(() => ctx.storage.deleteAlarm());
+      return;
+    }
     const runtime = systemRuntime;
     const { rpc, meta } = servicesFromEnv(env, runtime);
-    this.host = new TxHost({ db: cloudflareSqlite(ctx.storage), scheduler: doAlarmScheduler(ctx.storage), runtime, rpc, meta });
+    const host = new TxHost({
+      db: cloudflareSqlite(ctx.storage),
+      scheduler: doAlarmScheduler(ctx.storage),
+      runtime,
+      rpc,
+      meta,
+    });
+    this.host = host;
     void ctx.blockConcurrencyWhile(async () => {
       // 開いていた取引の中止と空起動時のアラーム整頓はここで終える。残件の配達だけは 30 秒上限を避けて waitUntil で後ろへ回す。
-      const { ready, delivery } = this.host.startOnColdBoot();
+      const { ready, delivery } = host.startOnColdBoot();
       await ready;
       this.recovery = delivery;
       ctx.waitUntil(delivery);
@@ -131,9 +151,18 @@ export class DinfTx extends DurableObject<DinfEnv> {
   }
 
   call(method: string, args: unknown[]) {
+    if (!this.host) {
+      return kernelEnvelope(() => {
+        throw new Error("TxDO belongs to a retired DINF_DO_NAME_PREFIX");
+      });
+    }
     return this.host.call(method, args);
   }
   async alarm() {
+    if (!this.activeInPrefix || !this.host) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
     await this.recovery.catch(() => {});
     await this.host.alarm();
   }

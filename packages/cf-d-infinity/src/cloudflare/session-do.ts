@@ -102,10 +102,12 @@ export class RemoteHranaHost implements HranaStreamHost {
   constructor(
     private readonly ns: NamespaceLike<SessionStubLike>,
     private readonly hostKey: string,
+    private readonly locationHint?: DurableObjectLocationHint,
   ) {}
 
   async pipeline(body: PipelineRequestBody, version: HranaVersion): Promise<PipelineResponseBody> {
-    const stub = this.ns.get(this.ns.idFromName(this.hostKey) as never);
+    const id = this.ns.idFromName(this.hostKey) as never;
+    const stub = this.locationHint ? this.ns.get(id, { locationHint: this.locationHint }) : this.ns.get(id);
     const res = await stub.pipeline(this.hostKey, body, version);
     if (res.ok) return res.value;
     throw new HranaHttpError(res.status, res.error.message, res.error.code);
@@ -113,7 +115,11 @@ export class RemoteHranaHost implements HranaStreamHost {
 }
 
 /** stream を開いたまま返す pipeline の置き場所を baton から決める。 */
-export function sessionRoute(ns: NamespaceLike<SessionStubLike> | undefined, runtime: Runtime) {
+export function sessionRoute(
+  ns: NamespaceLike<SessionStubLike> | undefined,
+  runtime: Runtime,
+  opts?: { readonly locationHint?: DurableObjectLocationHint },
+) {
   return (baton: string | null): HranaStreamHost => {
     if (!ns)
       throw new HranaHttpError(
@@ -121,9 +127,9 @@ export function sessionRoute(ns: NamespaceLike<SessionStubLike> | undefined, run
         "unsupported: streams that stay open across requests need the DINF_SESSION Durable Object binding",
         "UNSUPPORTED",
       );
-    if (baton === null) return new RemoteHranaHost(ns, `s${runtime.uuid().replaceAll("-", "")}`);
+    if (baton === null) return new RemoteHranaHost(ns, `s${runtime.uuid().replaceAll("-", "")}`, opts?.locationHint);
     const name = baton.split(".")[0];
     if (!name || !/^s[0-9a-f]{32}$/.test(name)) throw new HranaHttpError(400, "the baton is not valid here", "BATON_INVALID");
-    return new RemoteHranaHost(ns, name);
+    return new RemoteHranaHost(ns, name, opts?.locationHint);
   };
 }

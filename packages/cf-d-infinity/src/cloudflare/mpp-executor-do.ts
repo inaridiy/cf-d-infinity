@@ -19,7 +19,10 @@ import { cloudflareR2 } from "./r2-bucket-adapter";
 import {
   catalogLeaseMsOf,
   kernelEnvelope,
+  r2KeyPrefixOf,
   servicesFromEnv,
+  stubOf,
+  transportOptionsFromEnv,
   unwrapKernel,
   withRetry,
   type DinfServices,
@@ -88,7 +91,7 @@ export function executorRpcOverStubs(
     return `mpp-stripe-${idx}`;
   };
   const send = async (method: (typeof MPP_EXECUTOR_METHODS)[number], arg: unknown) =>
-    unwrapKernel(await withRetry(opts, () => ns.get(ns.idFromName(nextName()) as never).call(method, [arg])));
+    unwrapKernel(await withRetry(opts, () => stubOf(ns, nextName(), opts).call(method, [arg])));
   return {
     runMap: (task) => send("runMap", task) as Promise<boolean>,
     runReduce: (queryId) => send("runReduce", queryId) as ReturnType<ExecutorRpc["runReduce"]>,
@@ -97,7 +100,7 @@ export function executorRpcOverStubs(
 
 /** 環境の束縛から、Tier 2 の問い合わせを進める側 (MppEngine) の一式を作る。cache は Worker の写し (isolate に 1 つ)。 */
 export function mppServicesFromEnv(env: DinfMppEnv, base: DinfServices, cache: WorkerCache): MppServices {
-  const opts = { runtime: base.runtime };
+  const opts = transportOptionsFromEnv(env, base.runtime);
   return {
     ...base,
     cache,
@@ -111,9 +114,9 @@ export function mppExecutorServicesFromEnv(env: DinfMppEnv, runtime: Runtime): M
   const base = servicesFromEnv(env, runtime);
   return {
     ...base,
-    r2: cloudflareR2(env.DINF_R2, { runtime }),
+    r2: cloudflareR2(env.DINF_R2, { runtime, keyPrefix: r2KeyPrefixOf(env) }),
     cache: new WorkerCache(base.meta, runtime, { workerId: `mpp-${runtime.uuid()}`, catalogLeaseMs: catalogLeaseMsOf(env) }),
-    query: queryRpcOverStubs(env.DINF_QUERY as unknown as NamespaceLike<KernelStubLike>, { runtime }),
+    query: queryRpcOverStubs(env.DINF_QUERY as unknown as NamespaceLike<KernelStubLike>, transportOptionsFromEnv(env, runtime)),
   };
 }
 

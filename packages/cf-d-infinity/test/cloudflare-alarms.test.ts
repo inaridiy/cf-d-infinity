@@ -6,7 +6,9 @@
 // 最後に、束ねた src/worker.ts を手元の workerd (Miniflare) で動かし、本物の DO・RPC・R2 の上で同じ経路を確かめる
 // (分散問い合わせの DinfQuery・DinfMppExecutor を含む。Cloudflare へは配備しない)。
 
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { build } from "esbuild";
@@ -42,11 +44,15 @@ import { cloudflareSqlite } from "../src/cloudflare/sqlite-storage-adapter";
 import { TxHost } from "../src/cloudflare/tx-do";
 import {
   decodeKernelError,
+  doNamePrefixOf,
   encodeKernelError,
   eraseRetentionMsOf,
+  locationHintOf,
   metaRpcOverStub,
+  prefixedDoName,
   PRODUCTION_CATALOG_LEASE_MS,
   provisionOverStubs,
+  r2KeyPrefixOf,
   regionRpcOverStubs,
   txRouterOverStubs,
   withRetry,
@@ -2032,5 +2038,241 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
     expect(r0.alarmAt).not.toBeNull();
     expect(r0.alarmAt!).toBeLessThan(farFutureAlarm!);
     expect(r0.alarmAt! - c.rt.now()).toBeLessThanOrEqual(2_000);
+  });
+
+  it("DINF_LOCATION_HINT・DINF_DO_NAME_PREFIX・cloudflareR2 keyPrefix の検証と stub / R2 名前空間分離", async () => {
+    expect(locationHintOf({})).toBeUndefined();
+    expect(locationHintOf({ DINF_LOCATION_HINT: "" })).toBeUndefined();
+    expect(locationHintOf({ DINF_LOCATION_HINT: "apac" })).toBe("apac");
+    expect(locationHintOf({ DINF_LOCATION_HINT: "apac-ne" })).toBe("apac-ne");
+    expect(() => locationHintOf({ DINF_LOCATION_HINT: "tokyo" })).toThrow(RangeError);
+
+    expect(doNamePrefixOf({})).toBeUndefined();
+    expect(doNamePrefixOf({ DINF_DO_NAME_PREFIX: "" })).toBeUndefined();
+    expect(doNamePrefixOf({ DINF_DO_NAME_PREFIX: "apac1:" })).toBe("apac1:");
+    expect(doNamePrefixOf({ DINF_DO_NAME_PREFIX: "apac_2" })).toBe("apac_2");
+    expect(() => doNamePrefixOf({ DINF_DO_NAME_PREFIX: "bad/prefix" })).toThrow(RangeError);
+    expect(() => doNamePrefixOf({ DINF_DO_NAME_PREFIX: "a:b:" })).toThrow(RangeError);
+
+    expect(prefixedDoName({ DINF_DO_NAME_PREFIX: "apac1:" }, "r0")).toBe("apac1:r0");
+    expect(prefixedDoName({}, "r0")).toBe("r0");
+    expect(r2KeyPrefixOf({ DINF_DO_NAME_PREFIX: "apac1:" })).toBe("ns/apac1/");
+    expect(r2KeyPrefixOf({})).toBe("");
+
+    // stub 層が idFromName に接頭辞を付け、ns.get に { locationHint } を渡すこと (未指定時は 1 引数)。
+    const seenCalls: { readonly name: string; readonly getArgs: unknown[] }[] = [];
+    const makeSpyNs = <T>(target: T) => ({
+      idFromName: (name: string) => ({ __id: name }),
+      get: (...args: unknown[]) => {
+        const idObj = args[0] as { __id: string };
+        seenCalls.push({ name: idObj.__id, getArgs: args });
+        return target;
+      },
+    });
+    const rt = new VirtualRuntime(1);
+    const regionNs = makeSpyNs({
+      call: async () => ({ ok: true as const, value: "ok" }),
+      provision: async () => ({ ok: true as const, value: undefined }),
+    });
+    const metaNs = makeSpyNs({
+      call: async () => ({ ok: true as const, value: [] }),
+    });
+    const txNs = makeSpyNs({
+      call: async () => ({ ok: true as const, value: undefined }),
+    });
+    const queryNs = makeSpyNs({
+      call: async () => ({ ok: true as const, value: undefined }),
+    });
+    const execNs = makeSpyNs({
+      call: async () => ({ ok: true as const, value: true }),
+    });
+
+    const opts = { runtime: rt, locationHint: "apac" as const, doNamePrefix: "apac1:" };
+    await regionRpcOverStubs(regionNs as never, opts)("r7", "status");
+    await provisionOverStubs(regionNs as never, opts)(
+      { regionId: "r7-L", routeEpoch: 2, span: { startKey: new Uint8Array([0]), endKey: new Uint8Array([255]) } },
+      { parentRegionId: "r7", splitId: "sp1", schemaEpoch: 1 },
+    );
+    await metaRpcOverStub(metaNs as never, opts).routes();
+    await txRouterOverStubs(txNs as never, opts).forget("tx-123");
+    await queryRpcOverStubs(queryNs as never, opts).cancelQuery("q-99");
+    await executorRpcOverStubs(execNs as never, opts, 4).runMap({} as never);
+
+    expect(seenCalls.map((c) => c.name)).toEqual([
+      "apac1:r7",
+      "apac1:r7-L",
+      "apac1:meta",
+      expect.stringMatching(/^apac1:tx-stripe-\d+$/),
+      "apac1:q-99",
+      expect.stringMatching(/^apac1:mpp-stripe-\d+$/),
+    ]);
+    for (const call of seenCalls) {
+      expect(call.getArgs).toHaveLength(2);
+      expect(call.getArgs[1]).toEqual({ locationHint: "apac" });
+    }
+
+    // 未指定時は ns.get(id) の 1 引数呼出を維持する。
+    seenCalls.length = 0;
+    await metaRpcOverStub(metaNs as never, { runtime: rt }).routes();
+    expect(seenCalls).toHaveLength(1);
+    expect(seenCalls[0]!.name).toBe("meta");
+    expect(seenCalls[0]!.getArgs).toHaveLength(1);
+
+    // cloudflareR2 の keyPrefix が物理キーに接頭辞を付け、論理キーを剥がして返すこと。
+    const rawStore = new Map<string, Uint8Array>();
+    const fakeBucket = {
+      put: async (k: string, v: Uint8Array) => {
+        rawStore.set(k, new Uint8Array(v));
+      },
+      get: async (k: string) => {
+        const v = rawStore.get(k);
+        return v ? { arrayBuffer: async () => v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength) } : null;
+      },
+      head: async (k: string) => {
+        const v = rawStore.get(k);
+        return v ? { key: k, size: v.byteLength } : null;
+      },
+      list: async ({ prefix }: { prefix?: string }) => {
+        const p = prefix ?? "";
+        const objects = [...rawStore.entries()]
+          .filter(([k]) => k.startsWith(p))
+          .map(([k, v]) => ({ key: k, size: v.byteLength }));
+        return { objects, truncated: false };
+      },
+      delete: async (k: string) => {
+        rawStore.delete(k);
+      },
+    } as unknown as R2Bucket;
+
+    rawStore.set("regions/r0/legacy.sst", new Uint8Array([9, 9]));
+    const prefixedR2 = cloudflareR2(fakeBucket, { runtime: rt, keyPrefix: "ns/apac1/" });
+    await prefixedR2.put("regions/r0/001.wal", new Uint8Array([1, 2, 3]));
+    expect(rawStore.has("ns/apac1/regions/r0/001.wal")).toBe(true);
+    expect(await prefixedR2.head("regions/r0/001.wal")).toEqual({ key: "regions/r0/001.wal", size: 3 });
+    const listed = await prefixedR2.list({ prefix: "regions/r0/" });
+    expect(listed.objects).toEqual([{ key: "regions/r0/001.wal", size: 3 }]);
+    await prefixedR2.delete("regions/r0/001.wal");
+    expect(rawStore.has("ns/apac1/regions/r0/001.wal")).toBe(false);
+    expect(rawStore.has("regions/r0/legacy.sst")).toBe(true);
+  });
+
+  it("workerd 実機検証: DINF_LOCATION_HINT=apac と DINF_DO_NAME_PREFIX=apac1: への切替で同一 DO/R2 永続領域上に独立クラスタと R2 名前空間が立ち、旧世代 DO は退役保護される", { timeout: 60_000 }, async () => {
+    const server = await bundle({
+      stdin: {
+        resolveDir: root,
+        loader: "ts",
+        contents: `
+          export { DinfDatabase, DinfMeta, DinfMppExecutor, DinfQuery, DinfRegion, DinfSession, DinfTx } from "./src/cloudflare";
+          export default {
+            async fetch(req: Request, env: { DINF_R2: R2Bucket; DINF_REGION: DurableObjectNamespace }) {
+              const url = new URL(req.url);
+              if (url.pathname === "/probe-legacy-r0") {
+                const stub = env.DINF_REGION.get(env.DINF_REGION.idFromName("r0")) as unknown as {
+                  call(regionId: string, method: string, args: unknown[]): Promise<unknown>;
+                };
+                return Response.json(await stub.call("r0", "status", []));
+              }
+              const listed = await env.DINF_R2.list();
+              return Response.json({ keys: listed.objects.map((o) => o.key).sort() });
+            },
+          };
+        `,
+      },
+    });
+    const app = await bundle({
+      stdin: {
+        resolveDir: root,
+        loader: "ts",
+        contents: `
+          import { connect, type DinfBinding } from "./src/binding";
+          export default {
+            async fetch(req: Request, env: { DB: DinfBinding }) {
+              const url = new URL(req.url);
+              const label = url.searchParams.get("cluster") ?? "apac";
+              const db = connect(env.DB);
+              await db.prepare("CREATE TABLE items (id TEXT NOT NULL PRIMARY KEY, val TEXT NOT NULL)").run();
+              const tuples = Array.from({ length: 16 }, (_, i) => \`('\${label}-\${String(i).padStart(2, "0")}', 'v-\${label}-\${i}')\`).join(", ");
+              await db.prepare(\`INSERT INTO items VALUES \${tuples}\`).run();
+              const splitRes = await env.DB.splitRegion!("r0", undefined, \`split-\${label}\`);
+              if (!splitRes.ok) throw new Error(splitRes.error.message);
+              const rows = (await db.prepare("SELECT id, val FROM items ORDER BY id").all<{ id: string; val: string }>()).results;
+              return Response.json({ count: rows.length, first: rows[0]?.id, split: splitRes.value });
+            },
+          };
+        `,
+      },
+    });
+
+    const persistDir = mkdtempSync(join(tmpdir(), "dinf-prefix-mf-"));
+    const doPersist = join(persistDir, "do");
+    const r2Persist = join(persistDir, "r2");
+    const makeMf = (bindings: Record<string, string>) =>
+      new Miniflare({
+        durableObjectsPersist: doPersist,
+        r2Persist,
+        workers: [
+          {
+            name: "dinf",
+            modules: true,
+            script: server,
+            compatibilityDate: "2026-07-01",
+            bindings,
+            durableObjects: {
+              DINF_REGION: { className: "DinfRegion", useSQLite: true },
+              DINF_TX: { className: "DinfTx", useSQLite: true },
+              DINF_META: { className: "DinfMeta", useSQLite: true },
+              DINF_SESSION: { className: "DinfSession", useSQLite: true },
+            },
+            r2Buckets: { DINF_R2: "shared-r2" },
+          },
+          {
+            name: "app",
+            modules: true,
+            script: app,
+            compatibilityDate: "2026-07-01",
+            serviceBindings: { DB: { name: "dinf", entrypoint: "DinfDatabase" } },
+          },
+        ],
+      });
+
+    try {
+      // 第 1 配備 (接頭辞なし): 表作成・一括 INSERT・Split で DO SQLite と R2 `regions/...` に永続状態を作る。
+      const mf1 = makeMf({});
+      try {
+        const rLegacy = await (await mf1.getWorker("app")).fetch("http://app/?cluster=legacy");
+        expect(rLegacy.status).toBe(200);
+        expect(await rLegacy.json()).toMatchObject({ count: 16, first: "legacy-00" });
+      } finally {
+        await mf1.dispose();
+      }
+
+      // 第 2 配備 (`DINF_LOCATION_HINT=apac`, `DINF_DO_NAME_PREFIX=apac1:`):
+      // 同一永続ディレクトリ上で新しい `apac1:*` クラスタが空から起動し、R2 も `ns/apac1/regions/...` に分離される。
+      const mf2 = makeMf({ DINF_LOCATION_HINT: "apac", DINF_DO_NAME_PREFIX: "apac1:" });
+      try {
+        const rApac = await (await mf2.getWorker("app")).fetch("http://app/?cluster=apac");
+        expect(rApac.status).toBe(200);
+        expect(await rApac.json()).toMatchObject({ count: 16, first: "apac-00" });
+
+        const dinfWorker = await mf2.getWorker("dinf");
+        const r2KeysRes = await dinfWorker.fetch("http://dinf/");
+        const { keys } = (await r2KeysRes.json()) as { keys: string[] };
+        expect(keys.some((k) => k.startsWith("wal/r0/"))).toBe(true);
+        expect(keys.some((k) => k.startsWith("ns/apac1/wal/r0/"))).toBe(true);
+
+        // 旧世代の無接頭辞 DO ("r0") が呼ばれても退役保護で NotOwnerError を返し新世代を汚染しない。
+        const legacyProbe = (await (await dinfWorker.fetch("http://dinf/probe-legacy-r0")).json()) as {
+          ok: boolean;
+          error?: { name: string; fields?: { retiredOrUninitialized?: boolean } };
+        };
+        expect(legacyProbe.ok).toBe(false);
+        expect(legacyProbe.error?.name).toBe("NotOwnerError");
+        expect(legacyProbe.error?.fields?.retiredOrUninitialized).toBe(true);
+      } finally {
+        await mf2.dispose();
+      }
+    } finally {
+      rmSync(persistDir, { recursive: true, force: true });
+    }
   });
 });

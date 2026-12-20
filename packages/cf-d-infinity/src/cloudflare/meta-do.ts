@@ -24,10 +24,14 @@ import {
   kernelEnvelope,
   localMetaRpc,
   META_METHODS,
+  META_OBJECT_NAME,
   META_WORK_METHODS,
+  prefixedDoName,
   PRODUCTION_CATALOG_LEASE_MS,
   provisionOverStubs,
+  r2KeyPrefixOf,
   servicesFromEnv,
+  transportOptionsFromEnv,
   type DinfEnv,
   type KernelEnvelope,
   type NamespaceLike,
@@ -158,10 +162,16 @@ export class MetaHost {
 
 /** MetaDO の DO (wrangler.jsonc の class_name)。 */
 export class DinfMeta extends DurableObject<DinfEnv> {
-  private readonly host: MetaHost;
+  private readonly host?: MetaHost;
+  private readonly activeInPrefix: boolean;
 
   constructor(ctx: DurableObjectState, env: DinfEnv) {
     super(ctx, env);
+    this.activeInPrefix = ctx.id.equals(env.DINF_META.idFromName(prefixedDoName(env, META_OBJECT_NAME)));
+    if (!this.activeInPrefix) {
+      void ctx.blockConcurrencyWhile(() => ctx.storage.deleteAlarm());
+      return;
+    }
     const runtime = systemRuntime;
     const { rpc, tx } = servicesFromEnv(env, runtime);
     this.host = new MetaHost({
@@ -170,20 +180,32 @@ export class DinfMeta extends DurableObject<DinfEnv> {
       runtime,
       rpc,
       tx,
-      r2: cloudflareR2(env.DINF_R2, { runtime }),
-      provision: provisionOverStubs(env.DINF_REGION as unknown as NamespaceLike<RegionStubLike>, { runtime }),
+      r2: cloudflareR2(env.DINF_R2, { runtime, keyPrefix: r2KeyPrefixOf(env) }),
+      provision: provisionOverStubs(
+        env.DINF_REGION as unknown as NamespaceLike<RegionStubLike>,
+        transportOptionsFromEnv(env, runtime),
+      ),
       catalogLeaseMs: catalogLeaseMsOf(env),
       // 既存 DB の再起動時に壊れた環境変数で MetaDO が起動不能にならないよう、初回初期化時だけ解析する。
       initialRoutes: () => parseInitialRoutes(env.DINF_INITIAL_ROUTES),
     });
     // 予約の有無を読むのは最初の要求の前に済ませる (再起動の後もアラームが残っていれば、それに任せる)。
-    void ctx.blockConcurrencyWhile(() => this.host.mux.ensureArmed());
+    void ctx.blockConcurrencyWhile(() => this.host!.mux.ensureArmed());
   }
 
   call(method: string, args: unknown[]) {
+    if (!this.host) {
+      return kernelEnvelope(() => {
+        throw new Error("MetaDO belongs to a retired DINF_DO_NAME_PREFIX");
+      });
+    }
     return this.host.call(method, args);
   }
   async alarm() {
+    if (!this.activeInPrefix || !this.host) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
     await this.host.alarm();
   }
 }
