@@ -1007,8 +1007,23 @@ export class MvccStore implements SyncMvccReadable {
     return true;
   }
 
-  /** Region の行数・バイト量・推奨分割キーを値を読み込まずに集計する (運用観測 & Split 用)。 */
-  storageStats(span: KeySpan): StorageStatsSummary {
+  /**
+   * Region の行数・バイト量・推奨分割キーを集計する (運用観測 & Split 用)。
+   * fast=true のときは SQLite の行を一切読まず (DO SQLite 読取課金ゼロ)、databaseBytes のみを O(1) で返す。
+   */
+  storageStats(span: KeySpan, opts?: { readonly fast?: boolean }): StorageStatsSummary {
+    if (opts?.fast) {
+      return {
+        liveRows: 0,
+        liveBytes: 0,
+        overflowChunks: 0,
+        overflowBytes: 0,
+        tombstones: 0,
+        activeGenerations: Math.max(0, this.active - this.oldest + 1),
+        databaseBytes: this.db.databaseBytes?.() ?? null,
+        suggestedSplitKey: null,
+      };
+    }
     const mainLive = this.db.exec(
       "SELECT count(*) AS n, ifnull(sum(length(key)+ifnull(length(value),0)),0) AS b FROM latest WHERE deleted=0",
     )[0]!;

@@ -33,7 +33,7 @@ export interface DinfBinding {
   batch(stmts: WireStatement[], opts?: ExecOptions): Promise<Envelope<WireResult[]>>;
   openSession(opts?: ExecOptions): Promise<DinfSessionStub>;
   tables?(): Promise<Envelope<string[]>>;
-  regions?(): Promise<Envelope<WireRegionStats[]>>;
+  regions?(opts?: { readonly fast?: boolean }): Promise<Envelope<WireRegionStats[]>>;
   splitRegion?(
     regionId: string,
     splitKeyHex?: string,

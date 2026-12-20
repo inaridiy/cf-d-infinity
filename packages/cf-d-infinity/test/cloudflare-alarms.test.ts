@@ -43,6 +43,7 @@ import { TxHost } from "../src/cloudflare/tx-do";
 import {
   decodeKernelError,
   encodeKernelError,
+  eraseRetentionMsOf,
   metaRpcOverStub,
   PRODUCTION_CATALOG_LEASE_MS,
   provisionOverStubs,
@@ -1882,6 +1883,8 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
                 await db.prepare("INSERT INTO articles VALUES (?, ?)").bind(id, body).run();
               }
 
+              const fastEnv = await env.DB.regions!({ fast: true });
+              if (!fastEnv.ok) throw new Error(fastEnv.error.message);
               const beforeEnv = await env.DB.regions!();
               if (!beforeEnv.ok) throw new Error(beforeEnv.error.message);
               const splitEnv = await env.DB.splitRegion!("r0", undefined, "ops-split");
@@ -1895,6 +1898,7 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
               const toastRow = await db.prepare("SELECT body FROM articles WHERE id = 'c-03'").first<{ body: string }>();
 
               return Response.json({
+                fast: fastEnv.value,
                 before: beforeEnv.value,
                 split: splitEnv.value,
                 after: afterEnv.value,
@@ -1937,6 +1941,12 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
       const res = await (await mf.getWorker("app")).fetch("http://app/");
       expect(res.status).toBe(200);
       const body = (await res.json()) as {
+        fast: {
+          regionId: string;
+          liveRows: number;
+          databaseBytes: number | null;
+          suggestedSplitKeyHex: string | null;
+        }[];
         before: {
           regionId: string;
           liveRows: number;
@@ -1949,6 +1959,10 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
         rows: { id: string; len: number }[];
         toastExact: boolean;
       };
+      expect(body.fast).toHaveLength(1);
+      expect(body.fast[0]!.databaseBytes).toBeGreaterThan(0);
+      expect(body.fast[0]!.liveRows).toBe(0);
+      expect(body.fast[0]!.suggestedSplitKeyHex).toBeNull();
       expect(body.before).toHaveLength(1);
       expect(body.before[0]!.regionId).toBe("r0");
       // rowid 表 + TEXT PRIMARY KEY の u/ 一意索引で 6 行 × 2 KV = 12 エントリ。
@@ -1978,5 +1992,43 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
     } finally {
       await mf.dispose();
     }
+  });
+
+  it("eraseRetentionMsOf の検証と、RegionHost.armAfterWrite による遠未来アラームの前倒し", async () => {
+    expect(eraseRetentionMsOf({})).toBeUndefined();
+    expect(eraseRetentionMsOf({ DINF_ERASE_RETENTION_MS: "" })).toBeUndefined();
+    expect(eraseRetentionMsOf({ DINF_ERASE_RETENTION_MS: "3600000" })).toBe(3_600_000);
+    expect(() => eraseRetentionMsOf({ DINF_ERASE_RETENTION_MS: "0" })).toThrow(RangeError);
+    expect(() => eraseRetentionMsOf({ DINF_ERASE_RETENTION_MS: "-5" })).toThrow(RangeError);
+    expect(() => eraseRetentionMsOf({ DINF_ERASE_RETENTION_MS: "abc" })).toThrow(RangeError);
+
+    // 60 分の物理消去保持期間を設定し、遠未来のアラームが残っている状態で新規書込が入ると
+    // WAL_FLUSH_DELAY_MS (2_000 ms) へ即座に前倒しされることを検証する。
+    const c = new MiniCloud({
+      spans: tableSlotSpans(1),
+      maintenance: { eraseRetentionMs: 3_600_000 },
+    });
+    const db = c.d1();
+    await c.run(db.prepare("CREATE TABLE secrets (id INTEGER PRIMARY KEY, val TEXT NOT NULL)").run());
+    await c.run(db.prepare("INSERT INTO secrets VALUES (1, 'v1')").run());
+    const r0 = c.obj("region", "r0");
+
+    // 最初の WAL フラッシュ (2s) を走らせ、上書きで 60 分先の消去アラームを予約させる。
+    await c.run(sleep(c.rt, 2_500));
+    await c.run(db.prepare("UPDATE secrets SET val = 'v2' WHERE id = 1").run());
+    expect(r0.alarmAt).not.toBeNull();
+    expect(r0.alarmAt! - c.rt.now()).toBeLessThanOrEqual(2_000);
+
+    // WAL フラッシュと outcome 回収 (10 分) を終えた 15 分時点では、残るアラームは 60 分先の物理消去 (~45 分後) を指す。
+    await c.run(sleep(c.rt, 15 * 60_000));
+    const farFutureAlarm = r0.alarmAt;
+    expect(farFutureAlarm).not.toBeNull();
+    expect(farFutureAlarm! - c.rt.now()).toBeGreaterThan(40 * 60_000);
+
+    // ここで新たな削除が入ると、RegionHost.armAfterWrite が ~45 分先のアラームを 2 秒後へ前倒しすること。
+    await c.run(db.prepare("DELETE FROM secrets WHERE id = 1").run());
+    expect(r0.alarmAt).not.toBeNull();
+    expect(r0.alarmAt!).toBeLessThan(farFutureAlarm!);
+    expect(r0.alarmAt! - c.rt.now()).toBeLessThanOrEqual(2_000);
   });
 });
