@@ -22,6 +22,8 @@ import { doAlarmScheduler } from "./region-do";
 import { cloudflareSqlite } from "./sqlite-storage-adapter";
 import {
   kernelEnvelope,
+  r2KeyPrefixOf,
+  stubOf,
   unwrapKernel,
   withRetry,
   type DinfEnv,
@@ -167,17 +169,12 @@ export class QueryHost {
   }
 }
 
-/** 名前の決まった DO の stub。 */
-function stubOf<S>(ns: NamespaceLike<S>, name: string): S {
-  return ns.get(ns.idFromName(name) as never);
-}
-
 /** QueryDO への RPC。問い合わせごとに queryId の名前の DO へ送る。どのメソッドも何度届いてもよいので、輸送の失敗は送り直す。 */
 export function queryRpcOverStubs(ns: NamespaceLike<KernelStubLike>, opts: TransportOptions): QueryRpc {
   return Object.fromEntries(
     QUERY_METHODS.map((m) => [
       m,
-      async (...args: unknown[]) => unwrapKernel(await withRetry(opts, () => stubOf(ns, String(args[0])).call(m, args))),
+      async (...args: unknown[]) => unwrapKernel(await withRetry(opts, () => stubOf(ns, String(args[0]), opts).call(m, args))),
     ]),
   ) as unknown as QueryRpc;
 }
@@ -193,7 +190,7 @@ export class DinfQuery extends DurableObject<DinfMppEnv> {
       db: cloudflareSqlite(ctx.storage),
       scheduler: doAlarmScheduler(ctx.storage),
       runtime,
-      r2: cloudflareR2(env.DINF_R2, { runtime }),
+      r2: cloudflareR2(env.DINF_R2, { runtime, keyPrefix: r2KeyPrefixOf(env) }),
       // 保持期間を過ぎて何も残らなくなった DO の記憶 (4 つの表) を残さない。
       wipe: () => ctx.storage.deleteAll(),
     });

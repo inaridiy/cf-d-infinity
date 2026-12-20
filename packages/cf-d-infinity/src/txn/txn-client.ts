@@ -953,6 +953,17 @@ class DistributedTxnHandle implements TxnHandle {
     }
   }
 
+  async peekRowidKeys(tableId: number, steps: readonly (bigint | null)[]): Promise<Uint8Array[]> {
+    this.checkOpen();
+    const pk = this.catalog.tablesById.get(tableId)?.pkColumns[0];
+    if (!pk) return [];
+    const ids = await this.cache.rowids.peekSequence(tableId, steps, this.maxWrittenRowid.get(tableId) ?? 0n);
+    return ids.map((id) => {
+      const value = sqlInt(id);
+      return encodeDataRowKey(tableId, slot16Of(value, pk.collation), [value], [pk.dir], [pk.collation]);
+    });
+  }
+
   // ---- 読取 ----
 
   async getPoint(key: Uint8Array, opts: ReadOptions = {}) {

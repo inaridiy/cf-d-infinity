@@ -29,8 +29,8 @@ import { OLTP_RETENTION_MS } from "../region/maintenance";
 import { COMMIT_RETRY_BUDGET_MS, type ChildOrigin, type RegionMethod, type RegionRpc } from "../region/region-kernel";
 import { sleep, type Runtime } from "../runtime";
 import type { SplitServices } from "../split/split-coordinator";
-import { TxRouter, type TxStripeTarget } from "../txn/tx-router";
-import type { TxRpc } from "../txn/txdo";
+import { TX_STRIPE_PREFIX, TxRouter, type TxStripeTarget } from "../txn/tx-router";
+import { DEFAULT_TX_STRIPES, type TxRpc } from "../txn/txdo";
 
 // ---- 誤りの封筒 ----
 
@@ -294,10 +294,28 @@ export function localMetaRpc(kernel: () => MetaKernel): MetaRpc {
 
 // ---- stub の形 ----
 
+/** Cloudflare Durable Objects が受け付ける地理配置ヒント。 */
+export const DINF_LOCATION_HINTS = [
+  "wnam",
+  "enam",
+  "sam",
+  "weur",
+  "eeur",
+  "apac",
+  "apac-ne",
+  "apac-se",
+  "oc",
+  "afr",
+  "me",
+] as const satisfies readonly DurableObjectLocationHint[];
+
+const LOCATION_HINT_SET: ReadonlySet<string> = new Set(DINF_LOCATION_HINTS);
+const DO_NAME_PREFIX_RE = /^[A-Za-z0-9_-]+:?$/;
+
 /** DurableObjectNamespace の、ここで使う部分。 */
 export interface NamespaceLike<S> {
   idFromName(name: string): unknown;
-  get(id: never): S;
+  get(id: never, options?: { readonly locationHint?: DurableObjectLocationHint }): S;
 }
 export interface RegionStubLike {
   call(regionId: string, method: string, args: unknown[]): Promise<KernelEnvelope<unknown>>;
@@ -307,8 +325,15 @@ export interface KernelStubLike {
   call(method: string, args: unknown[]): Promise<KernelEnvelope<unknown>>;
 }
 
-function stub<S>(ns: NamespaceLike<S>, name: string): S {
-  return ns.get(ns.idFromName(name) as never);
+export interface StubPlacementOptions {
+  readonly locationHint?: DurableObjectLocationHint;
+  readonly doNamePrefix?: string;
+}
+
+export function stubOf<S>(ns: NamespaceLike<S>, name: string, opts?: StubPlacementOptions): S {
+  const fullName = opts?.doNamePrefix ? `${opts.doNamePrefix}${name}` : name;
+  const id = ns.idFromName(fullName) as never;
+  return opts?.locationHint ? ns.get(id, { locationHint: opts.locationHint }) : ns.get(id);
 }
 
 /** MetaDO の名前 (クラスタに 1 つ)。 */
@@ -336,7 +361,7 @@ export function isTransientInternalError(e: unknown): boolean {
   return x.overloaded !== true && INTERNAL_ERROR_REF_RE.test(e.message);
 }
 
-export interface TransportOptions {
+export interface TransportOptions extends StubPlacementOptions {
   readonly runtime: Runtime;
   /** 送り直しを続ける時間の上限。既定 COMMIT_RETRY_BUDGET_MS (確定の再送が届き得る期間)。 */
   readonly budgetMs?: number;
@@ -369,7 +394,7 @@ export async function withRetry<T>(opts: TransportOptions, send: () => Promise<T
 
 export function regionRpcOverStubs(ns: NamespaceLike<RegionStubLike>, opts: TransportOptions): RegionRpc {
   const rpc = async (regionId: string, method: string, ...args: unknown[]) =>
-    unwrapKernel(await withRetry(opts, () => stub(ns, regionId).call(regionId, method, args)));
+    unwrapKernel(await withRetry(opts, () => stubOf(ns, regionId, opts).call(regionId, method, args)));
   return rpc as unknown as RegionRpc;
 }
 
@@ -377,7 +402,7 @@ export function metaRpcOverStub(ns: NamespaceLike<KernelStubLike>, opts: Transpo
   return Object.fromEntries(
     META_METHODS.map((m) => [
       m,
-      async (...args: unknown[]) => unwrapKernel(await withRetry(opts, () => stub(ns, META_OBJECT_NAME).call(m, args))),
+      async (...args: unknown[]) => unwrapKernel(await withRetry(opts, () => stubOf(ns, META_OBJECT_NAME, opts).call(m, args))),
     ]),
   ) as unknown as MetaRpc;
 }
@@ -385,13 +410,13 @@ export function metaRpcOverStub(ns: NamespaceLike<KernelStubLike>, opts: Transpo
 export function txRouterOverStubs(ns: NamespaceLike<KernelStubLike>, opts: TransportOptions): TxRouter {
   return new TxRouter((name) => {
     const call = async (method: string, args: unknown[]) =>
-      unwrapKernel(await withRetry(opts, () => stub(ns, name).call(method, args)));
+      unwrapKernel(await withRetry(opts, () => stubOf(ns, name, opts).call(method, args)));
     return Object.fromEntries(TX_METHODS.map((m) => [m, (...args: unknown[]) => call(m, args)])) as unknown as TxStripeTarget;
   });
 }
 
 export function provisionOverStubs(ns: NamespaceLike<RegionStubLike>, opts: TransportOptions): SplitServices["provision"] {
-  return async (child, origin) => unwrapKernel(await withRetry(opts, () => stub(ns, child.regionId).provision(child, origin)));
+  return async (child, origin) => unwrapKernel(await withRetry(opts, () => stubOf(ns, child.regionId, opts).provision(child, origin)));
 }
 
 /** Worker と各 DO の環境 (wrangler.jsonc の束縛)。名前は DINF_ で始める。 */
@@ -410,6 +435,13 @@ export interface DinfEnv {
   readonly DINF_CATALOG_LEASE_MS?: string;
   /** 上書き・削除された旧版と墓標を物理消去するまでの保持期間 (ms、10 進の文字列)。省けば DEFAULT_ERASE_RETENTION_MS。 */
   readonly DINF_ERASE_RETENTION_MS?: string;
+  /** DO 新規生成時に渡す地理配置ヒント ("apac" など)。省けば Cloudflare の既定配置に委ねる。 */
+  readonly DINF_LOCATION_HINT?: string;
+  /**
+   * DO 名と R2 オブジェクトキーの名前空間を分離する接頭辞 (`[A-Za-z0-9_-]+:?`、例: `"apac1:"`)。
+   * 既存の DO 群と R2 データを壊さずに別リージョンへ新しいクラスタ世代を立ち上げるときに設定する。
+   */
+  readonly DINF_DO_NAME_PREFIX?: string;
 }
 
 /**
@@ -440,6 +472,65 @@ export function eraseRetentionMsOf(env: Pick<DinfEnv, "DINF_ERASE_RETENTION_MS">
   return ms;
 }
 
+/** 環境から DO の地理配置ヒントを読む。壊れた値は RangeError で断る。 */
+export function locationHintOf(env: Pick<DinfEnv, "DINF_LOCATION_HINT">): DurableObjectLocationHint | undefined {
+  const raw = env.DINF_LOCATION_HINT;
+  if (raw === undefined || raw === "") return undefined;
+  if (!LOCATION_HINT_SET.has(raw)) {
+    throw new RangeError(`DINF_LOCATION_HINT must be one of ${DINF_LOCATION_HINTS.join(", ")}: ${raw}`);
+  }
+  return raw as DurableObjectLocationHint;
+}
+
+/** 環境から DO 名の接頭辞を読む。壊れた値は RangeError で断る。 */
+export function doNamePrefixOf(env: Pick<DinfEnv, "DINF_DO_NAME_PREFIX">): string | undefined {
+  const raw = env.DINF_DO_NAME_PREFIX;
+  if (raw === undefined || raw === "") return undefined;
+  if (!DO_NAME_PREFIX_RE.test(raw)) {
+    throw new RangeError(`DINF_DO_NAME_PREFIX must match [A-Za-z0-9_-]+:?: ${raw}`);
+  }
+  return raw;
+}
+
+/** 論理 DO 名に `DINF_DO_NAME_PREFIX` を付けた実 DO 名を返す。 */
+export function prefixedDoName(env: Pick<DinfEnv, "DINF_DO_NAME_PREFIX">, logicalName: string): string {
+  const prefix = doNamePrefixOf(env);
+  return prefix ? `${prefix}${logicalName}` : logicalName;
+}
+
+/** `DINF_DO_NAME_PREFIX` に対応する R2 キー接頭辞を返す (未設定時は空文字 `""` で後方互換)。 */
+export function r2KeyPrefixOf(env: Pick<DinfEnv, "DINF_DO_NAME_PREFIX">): string {
+  const prefix = doNamePrefixOf(env);
+  if (!prefix) return "";
+  return `ns/${prefix.replace(/:+$/, "")}/`;
+}
+
+/** `DinfTx` の `DurableObjectId` が現在の `DINF_DO_NAME_PREFIX` 世代の 64 ストライプのいずれかに属するか検査する。 */
+export function isActiveTxDoId(
+  id: DurableObjectId,
+  env: Pick<DinfEnv, "DINF_TX" | "DINF_DO_NAME_PREFIX">,
+): boolean {
+  for (let i = 0; i < DEFAULT_TX_STRIPES; i++) {
+    if (id.equals(env.DINF_TX.idFromName(prefixedDoName(env, `${TX_STRIPE_PREFIX}${i}`)))) return true;
+  }
+  return false;
+}
+
+export function transportOptionsFromEnv(
+  env: Pick<DinfEnv, "DINF_LOCATION_HINT" | "DINF_DO_NAME_PREFIX">,
+  runtime: Runtime,
+  budgetMs?: number,
+): TransportOptions {
+  const locationHint = locationHintOf(env);
+  const doNamePrefix = doNamePrefixOf(env);
+  return {
+    runtime,
+    ...(budgetMs !== undefined ? { budgetMs } : {}),
+    ...(locationHint !== undefined ? { locationHint } : {}),
+    ...(doNamePrefix !== undefined ? { doNamePrefix } : {}),
+  };
+}
+
 export interface DinfServices {
   readonly runtime: Runtime;
   readonly rpc: RegionRpc;
@@ -449,7 +540,7 @@ export interface DinfServices {
 
 /** 環境の束縛から RPC の一式を作る。stub は呼ぶたびに作るので、要求をまたいで持ってよい。 */
 export function servicesFromEnv(env: DinfEnv, runtime: Runtime, budgetMs?: number): DinfServices {
-  const opts = { runtime, ...(budgetMs !== undefined ? { budgetMs } : {}) };
+  const opts = transportOptionsFromEnv(env, runtime, budgetMs);
   return {
     runtime,
     rpc: regionRpcOverStubs(env.DINF_REGION as unknown as NamespaceLike<RegionStubLike>, opts),
@@ -462,6 +553,9 @@ export function splitServicesFromEnv(env: DinfEnv, base: DinfServices, r2: R2Buc
   return {
     ...base,
     r2,
-    provision: provisionOverStubs(env.DINF_REGION as unknown as NamespaceLike<RegionStubLike>, { runtime: base.runtime }),
+    provision: provisionOverStubs(
+      env.DINF_REGION as unknown as NamespaceLike<RegionStubLike>,
+      transportOptionsFromEnv(env, base.runtime),
+    ),
   };
 }

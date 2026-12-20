@@ -17,7 +17,13 @@ import {
   encodeIndexKeyAndPayload,
   type IndexEntryEncoding,
 } from "../codec/index-entry";
-import { buildFtsDeleteOps, buildFtsInsertOps, buildFtsUpdateOps } from "../codec/fts";
+import {
+  FTS_STATS_STRIPES,
+  buildFtsDeleteOps,
+  buildFtsInsertOps,
+  buildFtsUpdateOps,
+  encodeFtsStatsKey,
+} from "../codec/fts";
 import { bytesEqual, decodeDataKeyHeader } from "../codec/key";
 import { isToastPointer, type RawRowValue, type ToastPointer } from "../codec/row";
 import {
@@ -704,6 +710,22 @@ function exprRefsColIndex(expr: BoundExpr, colIdx: number): boolean {
   return refs.has(colIdx);
 }
 
+const DML_PREFETCH_ROW_WINDOW = 64;
+const DML_PREFETCH_MAX_KEYS = 256;
+
+function ftsStatsKeysOf(tableId: number): Uint8Array[] {
+  const out: Uint8Array[] = new Array(FTS_STATS_STRIPES);
+  for (let s = 0; s < FTS_STATS_STRIPES; s++) out[s] = encodeFtsStatsKey(tableId, s);
+  return out;
+}
+
+function indexUsesSlot(idx: IndexSchema, slot: number): boolean {
+  return (
+    idx.keyColumns.some((k) => k.slotIndex === slot) ||
+    (idx.whereExpr !== undefined && exprRefsColIndex(idx.whereExpr, slot))
+  );
+}
+
 // ---- INSERT 実行 ----
 
 export async function executeInsert(
@@ -793,8 +815,165 @@ export async function executeInsert(
   let changes = 0;
   let lastInsertRowid: bigint | null = null;
 
+  /**
+   * 複数行 INSERT の 1 窓分 (最大 64 行・256 キー) の衝突検査キーと自動採番 rowid キーを
+   * `recordReadSpan: false` で `pointCache` に先読みし、直列 `get` RPC を `O(Regions)` の並列 `batchGet` に束ねる。
+   * - 先読みの試算中に型エラー・制約エラーが出た行の手前で窓を切り、例外順序と SAVEPOINT 意味論を 100% 保つ。
+   * - `ReadSpan` は本ループの `detectConflicts` / `allocateRowid` が実際に `getPoint` したキーだけが昇格記録される。
+   */
+  const prefetchInsertWindow = async (startRow: number): Promise<number> => {
+    const maxEnd = Math.min(sourceRows.length, startRow + DML_PREFETCH_ROW_WINDOW);
+    interface PreviewCheck {
+      readonly constraint: UniqueConstraint;
+      readonly keyIdx: number;
+    }
+    interface PreviewRow {
+      readonly ignoredBeforeCheck: boolean;
+      readonly autoRowid: boolean;
+      readonly explicitIpk: bigint | null;
+      readonly checks: readonly PreviewCheck[];
+    }
+    const wave1Keys: Uint8Array[] = [];
+    const wave1IndexByHex = new Map<string, number>();
+    const addWave1Key = (key: Uint8Array): number => {
+      const hex = bytesToHex(key);
+      const existing = wave1IndexByHex.get(hex);
+      if (existing !== undefined) return existing;
+      const idx = wave1Keys.length;
+      wave1Keys.push(key);
+      wave1IndexByHex.set(hex, idx);
+      return idx;
+    };
+
+    const previews: PreviewRow[] = [];
+    let endRow = startRow;
+    for (let r = startRow; r < maxEnd; r++) {
+      const srcRow = sourceRows[r]!;
+      try {
+        const previewSlots: SqlValue[] = table.physicalSlots.map((ps) => ps.defaultValue);
+        if (!stmt.defaultValues) {
+          for (let i = 0; i < stmt.targetColumns.length; i++) {
+            const col = stmt.targetColumns[i]!;
+            previewSlots[col.slotIndex] = srcRow[i] ?? null;
+          }
+        }
+        let autoRowid = false;
+        let explicitIpk: bigint | null = null;
+        if (hasAutoRowid) {
+          const explicit = coerceIpkValue(previewSlots[rowidSlot] ?? null);
+          if (explicit !== null) {
+            previewSlots[rowidSlot] = explicit;
+            if (explicit.tag === "int") explicitIpk = explicit.value;
+          } else {
+            autoRowid = true;
+          }
+        }
+        if (!validateAndCoerceRow(table, previewSlots, stmt.conflictAction, autoRowid ? rowidSlot : -1)) {
+          previews.push({ ignoredBeforeCheck: true, autoRowid: false, explicitIpk: null, checks: [] });
+          endRow = r + 1;
+          continue;
+        }
+        const candidateKeys: { readonly constraint: UniqueConstraint; readonly key: Uint8Array }[] = [];
+        const activeOrder = autoRowid && canDeferAutoRowid ? checkOrderWithoutPk : checkOrder;
+        for (const c of activeOrder) {
+          if (!c.index) {
+            if (autoRowid) continue;
+            candidateKeys.push({ constraint: c, key: encodeDataKeyForRow(table, previewSlots) });
+          } else {
+            if (autoRowid && indexUsesSlot(c.index, rowidSlot)) continue;
+            const ent = encodeIndexKeyAndPayload(table, c.index, previewSlots);
+            if (!ent || ent.hasNull) continue;
+            candidateKeys.push({ constraint: c, key: ent.key });
+          }
+        }
+        if (r > startRow && wave1Keys.length + candidateKeys.length > DML_PREFETCH_MAX_KEYS) {
+          break;
+        }
+        const checks: PreviewCheck[] = candidateKeys.map(({ constraint, key }) => ({
+          constraint,
+          keyIdx: addWave1Key(key),
+        }));
+        previews.push({ ignoredBeforeCheck: false, autoRowid, explicitIpk, checks });
+        endRow = r + 1;
+      } catch {
+        break;
+      }
+    }
+
+    if (previews.length > 0) {
+      const wave1Vals = wave1Keys.length > 0 ? await txn.batchGet(wave1Keys, { recordReadSpan: false }) : [];
+      const wave2Keys: Uint8Array[] = [];
+      const wave2Seen = new Set<string>(wave1IndexByHex.keys());
+      const pushWave2 = (key: Uint8Array) => {
+        const hex = bytesToHex(key);
+        if (wave2Seen.has(hex)) return;
+        wave2Seen.add(hex);
+        wave2Keys.push(key);
+      };
+
+      const rowidSteps: (bigint | null)[] = [];
+      for (const p of previews) {
+        if (p.ignoredBeforeCheck) continue;
+        let rowHadHit = false;
+        let firstHitConstraint: UniqueConstraint | undefined;
+        for (const chk of p.checks) {
+          const val = wave1Vals[chk.keyIdx] ?? null;
+          if (val === null) continue;
+          const isFirst = !rowHadHit;
+          rowHadHit = true;
+          if (isFirst) firstHitConstraint = chk.constraint;
+          if (chk.constraint.index) {
+            const skipLoad =
+              isFirst &&
+              chk.constraint.index.state === "public" &&
+              (skipRowLoadIf?.(chk.constraint) ?? false);
+            if (!skipLoad) {
+              try {
+                pushWave2(encodeDataKeyForUniquePayload(table, chk.constraint.index, val));
+              } catch {
+                // 壊れたペイロードは本ループ側の復号に委ねる
+              }
+            }
+          }
+          if (stopAfterFirst) break;
+        }
+
+        if (p.explicitIpk !== null) {
+          rowidSteps.push(p.explicitIpk);
+        } else if (p.autoRowid) {
+          let needsRowid = !canDeferAutoRowid || !rowHadHit;
+          if (!needsRowid && firstHitConstraint) {
+            const u = upsertForConstraint(stmt.upserts, firstHitConstraint);
+            if (u && u.action !== "NOTHING" && upsertUsesExcludedRowid(u)) {
+              needsRowid = true;
+            }
+          }
+          if (needsRowid) rowidSteps.push(null);
+        }
+      }
+
+      if (rowidSteps.some((s) => s === null) && txn.peekRowidKeys) {
+        const rowidKeys = await txn.peekRowidKeys(table.tableId, rowidSteps);
+        for (const k of rowidKeys) pushWave2(k);
+      }
+      if (table.fts) {
+        for (const k of ftsStatsKeysOf(table.tableId)) pushWave2(k);
+      }
+      if (wave2Keys.length > 0) {
+        await txn.batchGet(wave2Keys, { recordReadSpan: false });
+      }
+    }
+
+    return Math.max(startRow + 1, endRow);
+  };
+
   try {
-    for (const srcRow of sourceRows) {
+    let prefetchedUntil = 0;
+    for (let rowIdx = 0; rowIdx < sourceRows.length; rowIdx++) {
+      if (sourceRows.length > 1 && rowIdx >= prefetchedUntil) {
+        prefetchedUntil = await prefetchInsertWindow(rowIdx);
+      }
+      const srcRow = sourceRows[rowIdx]!;
       // デフォルト値で全物理スロットを初期化
       const slots: SqlValue[] = table.physicalSlots.map((ps) => ps.defaultValue);
 
@@ -991,9 +1170,79 @@ export async function executeUpdate(
   const sp = txn.createSavepoint();
   const returned = makeReturnedCollector(maxBytes);
   let changes = 0;
+  const assignmentsHaveSubquery = stmt.assignments.some((a) => exprContainsSubquery(a.expr));
+  const buildingUniqueIndexes = table.indexes.filter(mayHoldForeignEntry);
+
+  const prefetchUpdateWindow = async (startIdx: number): Promise<number> => {
+    const endIdx = Math.min(matchedPks.length, startIdx + DML_PREFETCH_ROW_WINDOW);
+    const winDataKeys = matchedPks.slice(startIdx, endIdx).map((pkVals) => encodeDataKeyForPk(table, pkVals));
+    const rawValues = winDataKeys.length > 0 ? await txn.batchGet(winDataKeys, { recordReadSpan: false }) : [];
+
+    const wave2Keys: Uint8Array[] = [];
+    const wave2Seen = new Set<string>(winDataKeys.map(bytesToHex));
+    const pushWave2 = (key: Uint8Array) => {
+      const hex = bytesToHex(key);
+      if (wave2Seen.has(hex)) return;
+      wave2Seen.add(hex);
+      wave2Keys.push(key);
+    };
+
+    if (!assignmentsHaveSubquery) {
+      for (let i = 0; i < winDataKeys.length; i++) {
+        const rawBytes = rawValues[i];
+        if (!rawBytes) continue;
+        try {
+          const oldDataKey = winDataKeys[i]!;
+          const oldRaw = decodeFullRawTableRow(table, rawBytes);
+          const hasUnhydratedNeededToast =
+            neededSlots === undefined
+              ? oldRaw.some(isToastPointer)
+              : neededSlots.some((slot) => isToastPointer(oldRaw[slot] ?? null));
+          if (hasUnhydratedNeededToast) continue;
+          const oldSlots = hydratedView(oldRaw);
+          for (const idx of buildingUniqueIndexes) {
+            const ent = encodeOldIndexEntry(table, idx, oldSlots);
+            if (ent && !ent.hasNull) pushWave2(ent.key);
+          }
+          const previewRaw: RawRowValue[] = [...oldRaw];
+          for (let a = 0; a < stmt.assignments.length; a++) {
+            previewRaw[stmt.assignments[a]!.column.slotIndex] = evalExprSync(stmt.assignments[a]!.expr, oldSlots, ctx);
+          }
+          if (!validateAndCoerceRow(table, previewRaw, stmt.conflictAction)) continue;
+          const previewSlots = overlayHydrated(previewRaw, oldSlots);
+          for (const c of checkOrder) {
+            if (!c.index) {
+              const targetKey = encodeDataKeyForRow(table, previewSlots);
+              if (!bytesEqual(targetKey, oldDataKey)) pushWave2(targetKey);
+            } else {
+              const ent = encodeIndexKeyAndPayload(table, c.index, previewSlots);
+              if (!ent || ent.hasNull) continue;
+              const oldEnt = encodeOldIndexEntry(table, c.index, oldSlots);
+              if (oldEnt && bytesEqual(ent.key, oldEnt.key)) continue;
+              pushWave2(ent.key);
+            }
+          }
+        } catch {
+          // 評価失敗は本ループ側の実行順序に委ねる
+        }
+      }
+    }
+    if (table.fts) {
+      for (const k of ftsStatsKeysOf(table.tableId)) pushWave2(k);
+    }
+    if (wave2Keys.length > 0) {
+      await txn.batchGet(wave2Keys, { recordReadSpan: false });
+    }
+    return Math.max(startIdx + 1, endIdx);
+  };
 
   try {
-    for (const pkVals of matchedPks) {
+    let prefetchedUntil = 0;
+    for (let rowIdx = 0; rowIdx < matchedPks.length; rowIdx++) {
+      if (matchedPks.length > 1 && rowIdx >= prefetchedUntil) {
+        prefetchedUntil = await prefetchUpdateWindow(rowIdx);
+      }
+      const pkVals = matchedPks[rowIdx]!;
       const dataKey = encodeDataKeyForPk(table, pkVals);
       // OR REPLACE 等で既に削除済みになっていないか確認し、最新の本体行を取得
       const stillThere = await txn.getPoint(dataKey);
@@ -1114,6 +1363,9 @@ export async function executeDelete(
     table,
     targets.map((t) => t.oldSlots),
   );
+  if (table.fts && targets.length > 1) {
+    await txn.batchGet(ftsStatsKeysOf(table.tableId), { recordReadSpan: false });
+  }
 
   const sp = txn.createSavepoint();
   const returned = makeReturnedCollector(maxBytes);

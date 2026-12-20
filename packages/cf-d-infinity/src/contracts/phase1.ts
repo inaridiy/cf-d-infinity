@@ -341,6 +341,11 @@ export interface TxnHandle {
 
   /** hidden_rowid / INTEGER PRIMARY KEY 自動採番用の単調一意 int64 を割り当てる。 */
   allocateRowid(tableId: number): Promise<bigint>;
+  /**
+   * 複数行 INSERT の事前一括空き確認用: 予約範囲を消費せずに後続の自動採番候補の `d/` キー列を返す。
+   * `steps` の各要素は `null` (自動採番 1 件) または明示 IPK 値 (`maxWrittenRowid` の下限更新)。
+   */
+  peekRowidKeys?(tableId: number, steps: readonly (bigint | null)[]): Promise<Uint8Array[]>;
 
   /**
    * 未確定書込を 1PC または TxDO 2PC で原子コミットする。

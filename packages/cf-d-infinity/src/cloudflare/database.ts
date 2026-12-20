@@ -28,6 +28,8 @@ import { cloudflareR2 } from "./r2-bucket-adapter";
 import { sessionRoute, type SessionStubLike } from "./session-do";
 import {
   catalogLeaseMsOf,
+  locationHintOf,
+  r2KeyPrefixOf,
   servicesFromEnv,
   splitServicesFromEnv,
   type DinfEnv,
@@ -90,7 +92,9 @@ export async function handleDinfRequest(request: Request, env: DinfEnv, opts: Di
   const openAllowed = opts.allowUnauthenticated === true && rawToken === undefined;
   const res = await handleHrana(request, {
     local: iso.local,
-    route: sessionRoute(env.DINF_SESSION as unknown as NamespaceLike<SessionStubLike> | undefined, iso.runtime),
+    route: sessionRoute(env.DINF_SESSION as unknown as NamespaceLike<SessionStubLike> | undefined, iso.runtime, {
+      locationHint: locationHintOf(env),
+    }),
     ...(openAllowed ? {} : { authToken: typeof rawToken === "string" ? rawToken : "" }),
   });
   return res ?? new Response("not found", { status: 404 });
@@ -192,7 +196,10 @@ export class DinfDatabase extends WorkerEntrypoint<DinfEnv> {
         }
         splitKey = stats.suggestedSplitKey;
       }
-      const r2 = cloudflareR2(this.env.DINF_R2, { runtime: iso.runtime });
+      const r2 = cloudflareR2(this.env.DINF_R2, {
+        runtime: iso.runtime,
+        keyPrefix: r2KeyPrefixOf(this.env),
+      });
       const coordinator = new SplitCoordinator(splitServicesFromEnv(this.env, iso.services, r2));
       const { left, right } = await coordinator.splitRegion(regionId, splitKey, splitId);
       const stale = await iso.cache.routes.get().catch(() => undefined);

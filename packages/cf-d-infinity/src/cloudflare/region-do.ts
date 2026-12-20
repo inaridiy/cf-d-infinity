@@ -24,6 +24,8 @@ import { cloudflareSqlite } from "./sqlite-storage-adapter";
 import {
   eraseRetentionMsOf,
   kernelEnvelope,
+  prefixedDoName,
+  r2KeyPrefixOf,
   REGION_METHODS,
   REGION_WRITE_METHODS,
   servicesFromEnv,
@@ -207,6 +209,7 @@ export function doAlarmScheduler(storage: DurableObjectStorage): AlarmScheduler 
 /** Region の DO (wrangler.jsonc の class_name)。 */
 export class DinfRegion extends DurableObject<DinfEnv> {
   private readonly host: RegionHost;
+  private retiredPrefix = false;
 
   constructor(ctx: DurableObjectState, env: DinfEnv) {
     super(ctx, env);
@@ -217,21 +220,47 @@ export class DinfRegion extends DurableObject<DinfEnv> {
       db: cloudflareSqlite(ctx.storage),
       scheduler: doAlarmScheduler(ctx.storage),
       runtime,
-      r2: cloudflareR2(env.DINF_R2, { runtime }),
+      r2: cloudflareR2(env.DINF_R2, { runtime, keyPrefix: r2KeyPrefixOf(env) }),
       meta: () => services.meta,
       tx: () => services.tx,
       ...(eraseRetentionMs !== undefined ? { maintenance: { eraseRetentionMs } } : {}),
     });
-    void ctx.blockConcurrencyWhile(() => this.host.start());
+    void ctx.blockConcurrencyWhile(async () => {
+      await this.host.start();
+      const regionId = this.host.regionId;
+      if (regionId !== undefined && !ctx.id.equals(env.DINF_REGION.idFromName(prefixedDoName(env, regionId)))) {
+        this.retiredPrefix = true;
+        await ctx.storage.deleteAlarm();
+      }
+    });
   }
 
   call(regionId: string, method: string, args: unknown[]) {
+    if (this.retiredPrefix) {
+      return kernelEnvelope(() => {
+        throw new NotOwnerError(regionId, 0, "region DO belongs to a retired DINF_DO_NAME_PREFIX", true);
+      });
+    }
     return this.host.call(regionId, method, args);
   }
   provision(child: RegionDescriptor, origin: ChildOrigin) {
+    if (this.retiredPrefix) {
+      return kernelEnvelope(() => {
+        throw new NotOwnerError(child.regionId, 0, "region DO belongs to a retired DINF_DO_NAME_PREFIX", true);
+      });
+    }
     return this.host.provision(child, origin);
   }
   async alarm() {
+    const regionId = this.host.regionId;
+    if (
+      this.retiredPrefix ||
+      regionId === undefined ||
+      !this.ctx.id.equals(this.env.DINF_REGION.idFromName(prefixedDoName(this.env, regionId)))
+    ) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
     await this.host.alarm();
   }
 }

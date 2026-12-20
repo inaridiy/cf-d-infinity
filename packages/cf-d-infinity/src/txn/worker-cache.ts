@@ -138,6 +138,42 @@ class RowidBlocks {
       await this.reserve(tableId, floor);
     }
   }
+  /**
+   * 予約位置 (`next`) を進めずに、これからの複数行 INSERT が順に `take` する自動採番候補 ID 列を見積もる。
+   * `steps` の `null` は自動採番 1 件、`bigint` はその行の明示 IPK による `floor` 引き上げを表す。
+   * 途中で `INT64_MAX` 到達や現ブロック超過が起きた場合は、現ブロックで賄える先頭分だけを安全に返す (例外は投げない)。
+   */
+  async peekSequence(tableId: number, steps: readonly (bigint | null)[], initialFloor = 0n): Promise<bigint[]> {
+    if (!steps.some((s) => s === null)) return [];
+    let block = this.blocks.get(tableId);
+    const firstFloor = steps[0] !== null && steps[0]! > initialFloor ? steps[0]! : initialFloor;
+    const initialCandidate = block && (block.next > firstFloor ? block.next : firstFloor + 1n);
+    if (initialCandidate === undefined || initialCandidate > block!.end) {
+      try {
+        await this.reserve(tableId, firstFloor);
+      } catch {
+        return [];
+      }
+      block = this.blocks.get(tableId);
+    }
+    if (!block) return [];
+    const out: bigint[] = [];
+    let simNext = block.next;
+    const simEnd = block.end;
+    let simFloor = initialFloor;
+    for (const step of steps) {
+      if (step !== null) {
+        if (step > simFloor) simFloor = step;
+        continue;
+      }
+      if (simFloor >= INT64_MAX) break;
+      const id = simNext > simFloor ? simNext : simFloor + 1n;
+      if (id > simEnd) break;
+      out.push(id);
+      simNext = id + 1n;
+    }
+    return out;
+  }
   /** 明示された rowid を確定する前に呼ぶ。以後の採番は、どの Worker が新しく予約する範囲も含めて id より後になる。 */
   async cover(tableId: number, id: bigint) {
     for (;;) {
