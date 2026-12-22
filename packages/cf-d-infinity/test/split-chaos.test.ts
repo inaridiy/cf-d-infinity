@@ -17,7 +17,7 @@ import { compareBytes, encodeDataSlotPrefix, KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_
 import { ConflictError, SnapshotTooOldError, StaleSchemaError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
-import { compareHlc, hlcZero, type HlcBytes } from "../src/hlc";
+import { compareHlc, DEFAULT_MAX_CLOCK_OFFSET_MS, hlcZero, type HlcBytes } from "../src/hlc";
 import { COMMIT_RETRY_BUDGET_MS } from "../src/region/region-kernel";
 import { sleep } from "../src/runtime";
 import type { SplitServices } from "../src/split/split-coordinator";
@@ -402,7 +402,8 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number }
     for (const t of recorded) if (!tokens.has(t)) violations.push("unacknowledged commit " + t);
     await c.run(audit(newEngine(), "final audit"));
     if ((await rows("SELECT id FROM other WHERE v = 'b' AND c1 = 7")).length !== 1) violations.push("DDL result is wrong");
-    await c.rt.advanceBy(COMMIT_RETRY_BUDGET_MS + 1_000);
+    // 確定の記録は、再送の予算に時計のずれの上限を足した時間が過ぎてから消える (TxDO.gcDecidedTxns)。
+    await c.rt.advanceBy(COMMIT_RETRY_BUDGET_MS + DEFAULT_MAX_CLOCK_OFFSET_MS + 1_000);
     c.tx.gcDecidedTxns(c.rt.now());
     if (c.storedTxRows().records) violations.push("transaction records leaked: " + c.storedTxRows().records);
     return {

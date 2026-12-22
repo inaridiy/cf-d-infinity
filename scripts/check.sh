@@ -7,7 +7,7 @@
 #   scripts/check.sh            型検査、束ね (WASM と node_modules がないことの確認)、全テスト、sqllogictest の全件、
 #                               パッケージの作成確認、create-cf-d-infinity の試験と作成確認 (4 分ほど)
 #   scripts/check.sh --quick    型検査、束ね、全テストだけ (2 分ほど)
-#   scripts/check.sh --models   加えて、形式モデルの検査 (specs/check.sh。Q1 から Q11 の 186 件、10 分ほど)
+#   scripts/check.sh --models   加えて、形式モデルの検査 (specs/check.sh。Q1 から Q11 の 197 件、10 分ほど)
 # 時間は 16 コアの計算機で 2026-12-16 に測った値 (型検査 5 秒、束ね 3 秒、全テスト 94 秒、sqllogictest の全件 121 秒、
 # パッケージ 6 秒、形式モデル 536 秒)。
 #

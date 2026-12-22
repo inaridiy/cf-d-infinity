@@ -219,8 +219,8 @@ refused every time, including in development on one Region.
 D∞ has no `sqlite_master`. List the tables with `DinfDatabase.tables()` (the CLI's `tables` command); describe a table
 with `PRAGMA table_info`, `index_list` and `index_info`.
 
-Partial indexes (`CREATE [UNIQUE] INDEX … WHERE`) enforce uniqueness and match `ON CONFLICT (…) WHERE` targets, but are
-not yet selected as query scan paths. Consistent with SQLite, `ON CONFLICT` target `WHERE` is matched by structural
+Partial indexes (`CREATE [UNIQUE] INDEX … WHERE`) enforce uniqueness, match `ON CONFLICT (…) WHERE` targets, and are
+selected as scan paths when the query's predicates imply the index's `WHERE`. Consistent with SQLite, `ON CONFLICT` target `WHERE` is matched by structural
 equality (not implication) against partial unique indexes and ignored against non-partial `PRIMARY KEY` / `UNIQUE`
 constraints; the one slight relaxation is that D∞ binds `TRUE` and `1` (and `FALSE` and `0`) to the same integer
 literal, so `ON CONFLICT` treats them as equal where SQLite distinguishes them.
@@ -266,13 +266,15 @@ across Region counts).
 
 ## Known differences from SQLite
 
-The three reproductions in `packages/cf-d-infinity/test/open/` assert SQLite's behaviour and fail today. `OPEN=1 npx
+The reproductions in `packages/cf-d-infinity/test/open/` assert SQLite's behaviour and fail today. `OPEN=1 npx
 vitest run test/open` runs them. None depends on placement.
 
 | Test | Difference |
 |---|---|
 | `outer-aggregate-in-subquery` | SQLite treats `sum(o.v)` inside a subquery as an aggregate of the outer query when it refers only to outer columns. D∞ refuses the statement (`unsupported:`). |
-| `rowid-consumed-by-failed-insert` | An `INSERT` that fails a `UNIQUE` constraint still consumes a rowid in D∞, so the next automatic rowid skips one (SQLite: 3, D∞: 4). Rowids are unique, not contiguous. |
+| `rebabel-sqlite-compat-gaps` | Refused in D∞: `CHECK` constraints, `DEFAULT CURRENT_TIMESTAMP`, `json_object` / `json_set` / `json_patch`, `strftime` / `unixepoch` / `datetime`, `UPDATE … FROM`, and indexes on expressions. |
+| `returning-table-alias` | `UPDATE t AS r … RETURNING r.id` works in D∞; SQLite rejects it (`no such column: r.id`). |
+| `upsert-or-replace-do-update` | When `INSERT OR IGNORE` / `OR REPLACE … ON CONFLICT (a) DO UPDATE` violates another `UNIQUE` constraint in its update, SQLite fails the statement; D∞ applies the `OR` action. |
 | `upsert-unmatched-target-ordinal` | With two or more `ON CONFLICT` clauses, SQLite names the clause that matches no constraint ("1st ON CONFLICT clause …"); D∞ reports it without the ordinal. |
 
 ## Platform facts this relies on
