@@ -768,14 +768,15 @@ async function* streamIndexDataKeys(
   reverse: boolean,
   rt: ExecRuntime,
   exactLimit?: number,
+  pointWindow = INDEX_LOOKUP_BATCH_SIZE,
 ): AsyncGenerator<Uint8Array> {
   if (exactLimit !== undefined && exactLimit <= 0) return;
   let remaining = exactLimit;
 
   if (pointKeys && pointKeys.length > 0 && index.kind === "unique") {
     const ordered = reverse ? [...pointKeys].reverse() : pointKeys;
-    for (let i = 0; i < ordered.length; i += INDEX_LOOKUP_BATCH_SIZE) {
-      const entries = await rt.txn.batchGet(ordered.slice(i, i + INDEX_LOOKUP_BATCH_SIZE));
+    for (let i = 0; i < ordered.length; i += pointWindow) {
+      const entries = await rt.txn.batchGet(ordered.slice(i, i + pointWindow));
       for (const entry of entries) {
         if (entry !== null) {
           yield encodeDataKeyForUniquePayload(table, index, entry);
@@ -1107,19 +1108,23 @@ function joinKeysEqual(
   return true;
 }
 
-/** 1 回の `batchGet` で読むデータ行キーの束サイズを、TOAST 水和込みの観測行サイズに応じて縮小する。 */
-function adaptiveDataChunkSize(avgHydratedBytes: number, maxBytes: number): number {
-  const budget = toastHydrationBudget(maxBytes);
-  if (avgHydratedBytes <= 0) return Math.min(16, INDEX_LOOKUP_BATCH_SIZE);
-  return Math.max(1, Math.min(64, Math.floor(budget / avgHydratedBytes)));
-}
+/**
+ * IndexLookupJoin の読取窓。1 往復で読む行数を 16 から 8 倍ずつ 1,024 まで広げる。
+ * 往復の数は、読む行数に比例させず、はじめは対数で、その後も 1,024 行に 1 回に抑える (batchGet は窓の中を Region ごとに
+ * 256 件ずつ、最大 MAX_REGION_CONCURRENCY 本で並べて送る)。小さく始めるのは、LIMIT で早く止まる文に読み過ぎをさせず、
+ * 行の大きさを知らないまま大きな行を束ねないためである。
+ */
+const ILJ_WINDOW_START = 16;
+const ILJ_WINDOW_GROWTH = 8;
+const ILJ_WINDOW_MAX = MAX_REGION_CONCURRENCY * INDEX_LOOKUP_BATCH_SIZE;
 
 /**
- * IndexLookupJoin の外側行数がこの閾値を超えても入力が続くとき、`plan.rightFallback` を有界メモリ内で
+ * IndexLookupJoin が内側をこの回数だけ往復しても入力が続くとき、`plan.rightFallback` を有界メモリ内で
  * ハッシュ表化するプローブを試み、収まれば残余の外側行をメモリ内 HashJoin へ切り替えて内側の反復 RPC を止める。
+ * 外側の行数ではなく往復で決めるのは、1 対多の結合では外側が小さくても内側の読取が続くためである。
  * 右表が予算を超える場合はプローブを即座に破棄し、そのままストリーミング ILJ を継続する (Audit 1 P2-2)。
  */
-const ILJ_HASH_FALLBACK_OUTER_ROWS = 256;
+const ILJ_HASH_FALLBACK_INNER_TRIPS = 8;
 const ILJ_HASH_FALLBACK_MAX_BUILD_BYTES = 8 * 1024 * 1024;
 
 /** IndexLookupJoin: 外側 (左) を小バッチで読み、右側 PK/索引へ束ねて引き当て、右表全件をメモリに載せない。 */
@@ -1129,12 +1134,24 @@ class IndexLookupJoinOperator implements BatchOperator {
   private readonly maxBytes: number;
   private readonly rightFilterHasSub: boolean;
   private stream: AsyncGenerator<Batch> | null = null;
+  /** 次の 1 往復で読む本体行の上限 (ILJ_WINDOW_*)。観測した行の大きさでさらに絞る。 */
+  private window: number;
+  /** 上の演算子が出力を必ず最後まで読むか (buildOperator の drained)。 */
+  private readonly drained: boolean;
+  /** これまでに読んだ本体行の、水和込みの平均の大きさ。 */
+  private avgRowBytes = 0;
+  private rowsSeen = 0;
+  private innerTrips = 0;
 
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "index_lookup_join" }>,
     private readonly rt: ExecRuntime,
+    drained: boolean,
   ) {
-    this.leftOp = buildOperator(plan.left, rt);
+    // 外側順を保つ結合の上には、早く止まる TopN がいる。
+    this.drained = drained && plan.preserveOuterOrder !== true;
+    this.window = this.initialWindow();
+    this.leftOp = buildOperator(plan.left, rt, this.drained);
     this.ctx = buildEvalContext(rt);
     this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
     this.rightFilterHasSub =
@@ -1144,7 +1161,20 @@ class IndexLookupJoinOperator implements BatchOperator {
   async open(): Promise<void> {
     if (this.stream) await this.stream.return(undefined);
     this.stream = null;
+    this.window = this.initialWindow();
+    this.avgRowBytes = this.rowsSeen = this.innerTrips = 0;
     await this.leftOp.open();
+  }
+
+  /** 最後まで読むと決まっている結合は、小さく始めても往復が増えるだけなので、はじめから最大の窓で読む。 */
+  private initialWindow(): number {
+    return this.drained ? ILJ_WINDOW_MAX : ILJ_WINDOW_START;
+  }
+
+  /** 次に束ねる本体行の数。大きさを知る前は窓の初期値、知った後は 1 往復分が水和の予算に収まる数を超えない。 */
+  private dataWindow(budget: number): number {
+    if (this.rowsSeen === 0) return ILJ_WINDOW_START;
+    return Math.max(1, Math.min(this.window, Math.floor(budget / this.avgRowBytes)));
   }
 
   private async passesRightFilter(row: SqlValue[]): Promise<boolean> {
@@ -1157,20 +1187,19 @@ class IndexLookupJoinOperator implements BatchOperator {
   private async *fetchDataRowsInChunks(keys: AsyncIterable<Uint8Array> | readonly Uint8Array[]): AsyncGenerator<SqlValue[]> {
     const { table, outputSlots } = this.plan.target;
     const budget = toastHydrationBudget(this.maxBytes);
-    let avgHydratedBytes = 0;
-    let seenCount = 0;
     const pending: Uint8Array[] = [];
     const flush = async function* (self: IndexLookupJoinOperator): AsyncGenerator<SqlValue[]> {
       if (pending.length === 0) return;
       const batchKeys = pending.splice(0, pending.length);
       const rawRows = await self.rt.txn.batchGet(batchKeys);
+      self.innerTrips++;
+      self.window = Math.min(ILJ_WINDOW_MAX, self.window * ILJ_WINDOW_GROWTH);
       const pairs: { readonly key: Uint8Array; readonly value: Uint8Array; readonly estBytes: number }[] = [];
       for (let i = 0; i < rawRows.length; i++) {
         const raw = rawRows[i];
         if (!raw) continue;
         const estBytes = estimateHydratedRowBytes(decodeRawRow(raw), raw.byteLength, outputSlots);
-        seenCount++;
-        avgHydratedBytes += (estBytes - avgHydratedBytes) / seenCount;
+        self.avgRowBytes += (estBytes - self.avgRowBytes) / ++self.rowsSeen;
         pairs.push({ key: batchKeys[i]!, value: raw, estBytes });
       }
       // TOAST ポインタを持つ初回チャンクでも 1 回の水和束が budget 以下になるよう小分けに yield し、LIMIT 打切りを効かせる。
@@ -1197,7 +1226,7 @@ class IndexLookupJoinOperator implements BatchOperator {
     if (isSync) {
       let i = 0;
       while (i < keys.length) {
-        const size = adaptiveDataChunkSize(avgHydratedBytes, this.maxBytes);
+        const size = this.dataWindow(budget);
         for (let k = 0; k < size && i < keys.length; k++) pending.push(keys[i++]!);
         yield* flush(this);
       }
@@ -1205,7 +1234,7 @@ class IndexLookupJoinOperator implements BatchOperator {
     }
     for await (const key of keys as AsyncIterable<Uint8Array>) {
       pending.push(key);
-      if (pending.length >= adaptiveDataChunkSize(avgHydratedBytes, this.maxBytes)) {
+      if (pending.length >= this.dataWindow(budget)) {
         yield* flush(this);
       }
     }
@@ -1226,8 +1255,9 @@ class IndexLookupJoinOperator implements BatchOperator {
         return;
       }
       if (coveringMap) {
-        for (let i = 0; i < deduped.length; i += INDEX_LOOKUP_BATCH_SIZE) {
-          const raw = await this.rt.txn.batchGet(deduped.slice(i, i + INDEX_LOOKUP_BATCH_SIZE));
+        for (let i = 0; i < deduped.length; i += ILJ_WINDOW_MAX) {
+          const raw = await this.rt.txn.batchGet(deduped.slice(i, i + ILJ_WINDOW_MAX));
+          this.innerTrips++;
           for (const entry of raw) {
             if (!entry) continue;
             const decoded = decodeIndexCoveringRow(entry, index, coveringMap);
@@ -1236,12 +1266,13 @@ class IndexLookupJoinOperator implements BatchOperator {
         }
         return;
       }
-      yield* this.fetchDataRowsInChunks(streamIndexDataKeys(table, index, [], deduped, true, false, this.rt));
+      yield* this.fetchDataRowsInChunks(streamIndexDataKeys(table, index, [], deduped, true, false, this.rt, undefined, ILJ_WINDOW_MAX));
       return;
     }
 
     const norm = normalizeSpans(spans);
     if (norm.length === 0) return;
+    this.innerTrips++;
 
     if (!index || coveringMap) {
       const midSlotSplit = !index && this.rt.txn.hasMidSlotBoundary?.(table.tableId) === true;
@@ -1330,8 +1361,7 @@ class IndexLookupJoinOperator implements BatchOperator {
     let leftBuf: SqlValue[][] = [];
     let leftPos = 0;
     let leftDone = false;
-    let targetOuterRows = 16;
-    let outerProcessed = 0;
+    let targetOuterRows = this.initialWindow();
     let fallbackHash: Map<string, { readonly row: SqlValue[]; readonly rawKeys: SqlValue[] }[]> | null = null;
     let fallbackAborted = false;
 
@@ -1342,7 +1372,7 @@ class IndexLookupJoinOperator implements BatchOperator {
         64 * 1024,
         Math.min(Math.floor(this.maxBytes / 2), ILJ_HASH_FALLBACK_MAX_BUILD_BYTES),
       );
-      const rightOp = buildOperator(this.plan.rightFallback, this.rt);
+      const rightOp = buildOperator(this.plan.rightFallback, this.rt, true);
       const table = new Map<string, { readonly row: SqlValue[]; readonly rawKeys: SqlValue[] }[]>();
       let buildBytes = 0;
       await rightOp.open();
@@ -1393,7 +1423,6 @@ class IndexLookupJoinOperator implements BatchOperator {
     const pullOuterBatch = async (): Promise<SqlValue[][]> => {
       const batch: SqlValue[][] = [];
       let bytes = 0;
-      const maxOuterBatch = fallbackHash || fallbackAborted ? 256 : 64;
       while (batch.length < targetOuterRows) {
         while (leftPos >= leftBuf.length) {
           // 外側順保持モード (presorted TopN 配下) では下流の小チャンク以上を先読みしない。
@@ -1414,7 +1443,7 @@ class IndexLookupJoinOperator implements BatchOperator {
         batch.push(row);
         bytes += rb;
       }
-      targetOuterRows = Math.min(maxOuterBatch, targetOuterRows * 2);
+      targetOuterRows = Math.min(ILJ_WINDOW_MAX, targetOuterRows * ILJ_WINDOW_GROWTH);
       return batch;
     };
 
@@ -1429,12 +1458,11 @@ class IndexLookupJoinOperator implements BatchOperator {
       const outerRows = await pullOuterBatch();
       if (outerRows.length === 0) break;
 
-      if (!fallbackHash && !fallbackAborted && outerProcessed >= ILJ_HASH_FALLBACK_OUTER_ROWS) {
+      if (!fallbackHash && !fallbackAborted && this.innerTrips >= ILJ_HASH_FALLBACK_INNER_TRIPS) {
         const built = await tryBuildRightFallback();
         if (built) fallbackHash = built;
         else fallbackAborted = true;
       }
-      outerProcessed += outerRows.length;
 
       if (fallbackHash) {
         for (let i = 0; i < outerRows.length; i++) {
@@ -1677,9 +1705,10 @@ class HashJoinOperator implements BatchOperator {
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "hash_join" }>,
     rt: ExecRuntime,
+    drained: boolean,
   ) {
-    this.leftOp = buildOperator(plan.left, rt);
-    this.rightOp = buildOperator(plan.right, rt);
+    this.leftOp = buildOperator(plan.left, rt, drained);
+    this.rightOp = buildOperator(plan.right, rt, true);
     this.ctx = buildEvalContext(rt);
     this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
     this.semi = plan.joinType === "SEMI" || plan.joinType === "ANTI" || plan.joinType === "ANTI_NULL_AWARE";
@@ -1901,9 +1930,10 @@ class NestedLoopJoinOperator implements BatchOperator {
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "nested_loop_join" }>,
     rt: ExecRuntime,
+    drained: boolean,
   ) {
-    this.leftOp = buildOperator(plan.left, rt);
-    this.rightOp = buildOperator(plan.right, rt);
+    this.leftOp = buildOperator(plan.left, rt, drained);
+    this.rightOp = buildOperator(plan.right, rt, true);
     this.ctx = buildEvalContext(rt);
     this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   }
@@ -2002,10 +2032,10 @@ class HashAggOperator implements BatchOperator {
       shouldBypassCoprocessor(this.plan.input, this.rt.txn)
     ) {
       this.effectiveMode = "full";
-      this.childOp = buildOperator(this.plan.input.fallbackPlan, this.rt);
+      this.childOp = buildOperator(this.plan.input.fallbackPlan, this.rt, true);
     } else {
       this.effectiveMode = this.plan.mode;
-      this.childOp = buildOperator(this.plan.input, this.rt);
+      this.childOp = buildOperator(this.plan.input, this.rt, true);
     }
     await this.childOp.open();
   }
@@ -2041,6 +2071,7 @@ class HashAggOperator implements BatchOperator {
       this.childOp = buildOperator(
         (this.plan.input as Extract<PhysicalPlan, { kind: "coprocessor_scan" }>).fallbackPlan,
         this.rt,
+        true,
       );
       await this.childOp.open();
       state = makeState();
@@ -2447,8 +2478,8 @@ class CompoundOperator implements BatchOperator {
     private readonly plan: Extract<PhysicalPlan, { kind: "compound" }>,
     rt: ExecRuntime,
   ) {
-    this.leftOp = buildOperator(plan.left, rt);
-    this.rightOp = buildOperator(plan.right, rt);
+    this.leftOp = buildOperator(plan.left, rt, true);
+    this.rightOp = buildOperator(plan.right, rt, true);
     this.collations = plan.schema.map((c) => c.collation);
     this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   }
@@ -2530,7 +2561,12 @@ class CompoundOperator implements BatchOperator {
 
 // ---- 演算子ツリービルダー ----
 
-export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime): BatchOperator {
+/**
+ * `drained` は「呼び手がこの演算子の出力を必ず最後まで読む」ことを表す。集約・整列・ハッシュ表の構築のように
+ * 入力を読み切る演算子が子へ真を渡し、行を通すだけの演算子は受け取った値をそのまま渡す。LIMIT と、途中で
+ * 打ち切れる TopN は偽を渡す。真なら IndexLookupJoin は読み過ぎを心配せず、はじめから広い窓で読む。
+ */
+export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime, drained = false): BatchOperator {
   switch (plan.kind) {
     case "empty":
       return new EmptyOperator();
@@ -2547,30 +2583,30 @@ export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime): BatchOperato
     case "coprocessor_scan":
       return new CoprocessorScanOperator(plan, rt);
     case "filter":
-      return new FilterOperator(buildOperator(plan.input, rt), plan.predicate, rt);
+      return new FilterOperator(buildOperator(plan.input, rt, drained), plan.predicate, rt);
     case "project":
-      return new ProjectOperator(buildOperator(plan.input, rt), plan.exprs, rt);
+      return new ProjectOperator(buildOperator(plan.input, rt, drained), plan.exprs, rt);
     case "hash_join":
-      return new HashJoinOperator(plan, rt);
+      return new HashJoinOperator(plan, rt, drained);
     case "index_lookup_join":
-      return new IndexLookupJoinOperator(plan, rt);
+      return new IndexLookupJoinOperator(plan, rt, drained);
     case "nested_loop_join":
-      return new NestedLoopJoinOperator(plan, rt);
+      return new NestedLoopJoinOperator(plan, rt, drained);
     case "hash_agg":
       return new HashAggOperator(plan, rt);
     case "sort":
-      return new SortOperator(buildOperator(plan.input, rt), plan.orderBy, rt);
+      return new SortOperator(buildOperator(plan.input, rt, true), plan.orderBy, rt);
     case "top_n":
-      return new TopNOperator(buildOperator(plan.input, rt), plan, rt);
+      return new TopNOperator(buildOperator(plan.input, rt, plan.primaryKeyPresorted !== true), plan, rt);
     case "limit":
       return new LimitOperator(buildOperator(plan.input, rt), plan.limit, plan.offset, rt);
     case "distinct":
-      return new DistinctOperator(buildOperator(plan.input, rt), plan, rt);
+      return new DistinctOperator(buildOperator(plan.input, rt, drained), plan, rt);
     case "compound":
       return new CompoundOperator(plan, rt);
     case "window":
       return new WindowOperator(
-        buildOperator(plan.input, rt),
+        buildOperator(plan.input, rt, true),
         plan,
         buildEvalContext(rt),
         rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES,
