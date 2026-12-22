@@ -290,6 +290,20 @@ function extractColumnConstraints(
     }
   }
 
+  // 同じ列の範囲や等値で外れる IN の値は、区間に展開しない (ページ送りの `id IN (...) AND id >= ?` で読み終えた値を読み直さない)。
+  for (const [key, c] of byKey) {
+    if (!c.inValues || c.impossible) continue;
+    const coll = key.slice(key.indexOf(":") + 1) as Collation;
+    const kept = c.inValues.filter(
+      (v) =>
+        (c.eq === undefined || compareValues(v, c.eq, coll) === 0) &&
+        c.lowers.every((b) => compareValues(v, b.value, coll) >= (b.inclusive ? 0 : 1)) &&
+        c.uppers.every((b) => compareValues(v, b.value, coll) <= (b.inclusive ? 0 : -1)),
+    );
+    if (kept.length === 0) c.impossible = true;
+    else c.inValues = kept;
+  }
+
   return byKey;
 }
 

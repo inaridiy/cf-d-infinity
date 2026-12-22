@@ -99,6 +99,7 @@ function tryPushFtsScoreOrder(
 /**
  * `TopN` の第 1 ORDER BY キーが索引走査 (`index_lookup` / `index_scan` / `coprocessor_scan(index_covering)`)
  * の単調キー順と一致するとき、走査方向 (`reverse`) と読取上限ヒントを押し下げて `O(limit + offset)` 早期打切りを有効化する。
+ * 区間は昇順で互いに素 (`normalizeSpans`) なので、`IN` で複数に分かれていても、つなげて読めば索引順のままである。
  */
 function tryPushIndexOrderToScan(
   plan: PhysicalPlan,
@@ -128,7 +129,6 @@ function tryPushIndexOrderToScan(
       return inner ? { plan: { ...plan, input: inner.plan }, reverse: inner.reverse } : null;
     }
     case "index_scan": {
-      if (plan.spans.length > 1) return null;
       const outSrc = plan.outputMap[colIdx];
       if (outSrc?.source !== "index_value") return null;
       const targetSlot = plan.index.keyColumns[outSrc.index]?.slotIndex;
@@ -145,7 +145,7 @@ function tryPushIndexOrderToScan(
       return null;
     }
     case "index_lookup": {
-      if ((plan.pointKeys && plan.pointKeys.length > 0) || plan.spans.length > 1) return null;
+      if (plan.pointKeys && plan.pointKeys.length > 0) return null;
       const targetSlot = plan.outputSlots[colIdx];
       if (targetSlot === undefined || targetSlot < 0) return null;
       const singlePrefix = plan.singleValuePrefixCols ?? 0;
@@ -172,7 +172,6 @@ function tryPushIndexOrderToScan(
     case "coprocessor_scan": {
       if (
         plan.coprocessorPlan.scanKind !== "index_covering" ||
-        plan.spans.length > 1 ||
         plan.coprocessorPlan.partialAgg !== undefined ||
         plan.coprocessorPlan.topN !== undefined ||
         plan.coprocessorPlan.limit !== undefined
