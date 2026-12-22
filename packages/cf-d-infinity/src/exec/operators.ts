@@ -714,9 +714,11 @@ class IndexScanOperator implements BatchOperator {
     while (rows.length < DEFAULT_BATCH_SIZE) {
       if (!this.iter) {
         if (this.spanIdx >= this.plan.spans.length) break;
-        const sp = this.plan.spans[this.spanIdx++]!;
+        const { spans, reverse } = this.plan;
+        const at = this.spanIdx++;
+        const sp = spans[reverse ? spans.length - 1 - at : at]!;
         this.iter = this.rt.txn
-          .scanKv(sp, { reverse: this.plan.reverse })
+          .scanKv(sp, { reverse })
           [Symbol.asyncIterator]();
       }
       const step = await this.iter.next();
