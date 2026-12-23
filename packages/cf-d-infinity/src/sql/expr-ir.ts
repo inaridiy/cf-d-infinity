@@ -6,6 +6,7 @@
 // - 親和性・照合順序 (`exprAffinity`, `exprCollationInfo`, `resolveComparisonCollation`, `resolveFuncCollation`) の
 //   単一正規実装をここに置く。
 
+import { TIME_FUNCS } from "./datetime";
 import { SqlError, UnsupportedError } from "../errors";
 import type { LogicalPlan, PhysicalPlan } from "./plan";
 import type { Affinity, Collation, SqlValue } from "../value";
@@ -721,6 +722,20 @@ const ALLOWED_PARTIAL_BINARY_OPS: ReadonlySet<BinaryOp> = new Set([
   "AND",
   "OR",
 ]);
+
+/** 束縛の時に値が決まる式か。引数・列・副問い合わせと、文の時刻を読み得る日時関数は、束縛の時には決まらない。 */
+export function isBindTimeConstant(expr: BoundExpr): boolean {
+  return !someExpr(
+    expr,
+    (e) =>
+      e.kind === "param" ||
+      e.kind === "col" ||
+      e.kind === "scalar_subquery" ||
+      e.kind === "exists_subquery" ||
+      e.kind === "in_subquery" ||
+      (e.kind === "func" && TIME_FUNCS.has(e.name)),
+  );
+}
 
 /**
  * 部分索引の `WHERE` 述語を許可リストで静的に検証する (規則 4)。

@@ -600,15 +600,17 @@ function makeInitialSlots(table: TableSchema, stmt: BoundInsertStmt, ctx: EvalCo
   let initial: SqlValue[] | undefined;
   return () => {
     if (!initial) {
-      initial = table.physicalSlots.map((ps) => ps.defaultValue);
+      // 評価が途中で失敗したとき、作りかけの値を次の行に使わないように、揃ってから覚える。
+      const slots = table.physicalSlots.map((ps) => ps.defaultValue);
       // INTEGER PRIMARY KEY の DEFAULT は使わない。書かなければ必ず自動採番になる (SQLite と同じ)。
       const ipkSlot = table.rowidMode === "ipk" ? table.pkColumns[0]!.slotIndex : -1;
-      if (ipkSlot >= 0) initial[ipkSlot] = null;
+      if (ipkSlot >= 0) slots[ipkSlot] = null;
       for (const col of table.columns) {
         if (!col.defaultExpr || col.slotIndex === ipkSlot) continue;
         if (!stmt.defaultValues && stmt.targetColumns.some((t) => t.slotIndex === col.slotIndex)) continue;
-        initial[col.slotIndex] = applyAffinity(evalExprSync(col.defaultExpr.expr, [], ctx), col.affinity);
+        slots[col.slotIndex] = applyAffinity(evalExprSync(col.defaultExpr.expr, [], ctx), col.affinity);
       }
+      initial = slots;
     }
     return initial.slice();
   };

@@ -1310,10 +1310,10 @@ export function evalScalarFunc(
     case "julianday":
     case "unixepoch":
     case "strftime":
-      return evalTimeFunc(name, args, ctx.nowMs ?? 0);
+      return evalTimeFunc(name, args, ctx.nowMs);
     case "timediff": {
       if (args.length !== 2) throw new SqlError("wrong number of arguments to function timediff()");
-      return evalTimeFunc(name, args, ctx.nowMs ?? 0);
+      return evalTimeFunc(name, args, ctx.nowMs);
     }
 
     case "ceil":

@@ -44,9 +44,8 @@ import {
   type BindScope,
 } from "./binder-scope";
 import { astContainsWindow } from "./binder-window";
-import { TIME_FUNCS } from "./datetime";
 import { evalExprSync } from "./expr";
-import { someExpr, validatePartialIndexPredicate, type BoundExpr } from "./expr-ir";
+import { isBindTimeConstant, someExpr, validatePartialIndexPredicate, type BoundExpr } from "./expr-ir";
 import { tokenize, unquote, type Token } from "./lexer";
 import type { Node } from "./parser";
 
@@ -152,7 +151,7 @@ function evalConstantDefaultRaw(exprNode: Node): SqlValue {
   return evalExprSync(bindDefaultExpr(exprNode), []);
 }
 
-/** 列も表も見えない所で DEFAULT の式を束縛する。 */
+/** 列も表も見えない所で DEFAULT の式を束縛する。引数 (`?`) は、後の INSERT の引数を読まないように断る (SQLite も断る)。 */
 function bindDefaultExpr(exprNode: Node): BoundExpr {
   const emptyScope: BindScope = { columns: [], rowidSources: [], outerScopes: [] };
   const emptyCatalog: CatalogSnapshot = {
@@ -160,14 +159,16 @@ function bindDefaultExpr(exprNode: Node): BoundExpr {
     tablesById: new Map(),
     tablesByFoldedName: new Map(),
   };
-  return bindExpr(exprNode, emptyScope, new BindState(emptyCatalog), { allowAgg: false });
+  const expr = bindExpr(exprNode, emptyScope, new BindState(emptyCatalog), { allowAgg: false });
+  if (someExpr(expr, (e) => e.kind === "param")) throw new SqlError("default value of column is not constant");
+  return expr;
 }
 
 /** 日時関数を含む DEFAULT は、値にせず式のまま持つ。含まなければ undefined (定数として扱う)。 */
 function bindTimeDefault(exprNode: Node, text: string): DefaultExprSpec | undefined {
   if (exprNode.type === "identifier" || exprNode.type.endsWith("_literal")) return undefined;
   const expr = bindDefaultExpr(exprNode);
-  return someExpr(expr, (e) => e.kind === "func" && TIME_FUNCS.has(e.name)) ? { expr, text } : undefined;
+  return isBindTimeConstant(expr) ? undefined : { expr, text };
 }
 
 /** SQLite と同じく `sqlite_` で始まる表・索引名 (ASCII 大文字小文字無視) は内部用として拒否する。 */

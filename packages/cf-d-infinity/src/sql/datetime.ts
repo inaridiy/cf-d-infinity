@@ -243,7 +243,9 @@ function parseYyyyMmDd(z: string, p: DateTime): boolean {
   return true;
 }
 
-function setToCurrent(p: DateTime, nowMs: number): boolean {
+function setToCurrent(p: DateTime, nowMs: number | undefined): boolean {
+  // 時計なしで評価する経路があれば、黙って 1970 年にせず誤りにする。
+  if (nowMs === undefined) throw new Error("internal: the current time was read without a statement clock");
   p.iJD = Math.trunc(nowMs) + UNIX_EPOCH_JD_MS;
   if (p.iJD <= 0) return false;
   p.validJD = true;
@@ -263,7 +265,7 @@ function setRawNumber(p: DateTime, r: number): void {
   }
 }
 
-function parseDateOrTime(z: string, p: DateTime, nowMs: number): boolean {
+function parseDateOrTime(z: string, p: DateTime, nowMs: number | undefined): boolean {
   if (parseYyyyMmDd(z, p) || parseHhMmSs(z, 0, p)) return true;
   if (equalsCi(z, "now")) return setToCurrent(p, nowMs);
   const r = wholeNumber(z);
@@ -546,7 +548,7 @@ function textArg(v: SqlValue): string | null {
 }
 
 /** 時刻の引数と修飾子を読む。NULL・読めない文字列・範囲外は null (関数の結果は NULL)。 */
-function parseArgs(args: readonly SqlValue[], nowMs: number): DateTime | null {
+function parseArgs(args: readonly SqlValue[], nowMs: number | undefined): DateTime | null {
   const p = newDateTime();
   if (args.length === 0) return setToCurrent(p, nowMs) ? p : null;
   const first = args[0]!;
@@ -718,7 +720,7 @@ function timediff(d1: DateTime, d2: DateTime): string {
 }
 
 /** 日時関数を評価する。`name` は `TIME_FUNCS` の 1 つで、引数の個数は呼び出し側が確かめる。 */
-export function evalTimeFunc(name: string, args: readonly SqlValue[], nowMs: number): SqlValue {
+export function evalTimeFunc(name: string, args: readonly SqlValue[], nowMs: number | undefined): SqlValue {
   if (name === "strftime") {
     const fmt = args.length === 0 ? null : textArg(args[0]!);
     const x = fmt === null ? null : parseArgs(args.slice(1), nowMs);

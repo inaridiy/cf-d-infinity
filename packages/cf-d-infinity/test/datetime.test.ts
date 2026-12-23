@@ -165,6 +165,18 @@ describe("日時関数", () => {
     expect(await plan("datetime('now', '-7 days')")).toBe(await plan("'2026-12-16 09:08:07'"));
   });
 
+  it("窓の枠の幅には使えない (SQLite と同じ)", async () => {
+    const oracle = new SqliteOracle();
+    const engine = new SqlEngine(new InMemTxnClient(), { nowMs: () => NOW_MS });
+    const sql = "WITH t(x) AS (VALUES (1), (2)) SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN unixepoch() PRECEDING AND CURRENT ROW) FROM t";
+    try {
+      expect(() => oracle.run(sql)).toThrow(/must be a non-negative integer/);
+      await expect(engine.run(sql)).rejects.toThrow(/must be a non-negative integer/);
+    } finally {
+      oracle.close();
+    }
+  });
+
   it("部分索引の述語には使えない", async () => {
     const engine = new SqlEngine(new InMemTxnClient(), { nowMs: () => NOW_MS });
     await engine.run("CREATE TABLE t (id INTEGER PRIMARY KEY, at TEXT)");
@@ -251,6 +263,20 @@ describe("時刻に依る DEFAULT", () => {
       }
     } finally {
       oracle.close();
+    }
+  });
+
+  it("DEFAULT の評価が失敗したら、複数行の INSERT も丸ごと失敗する", async () => {
+    const engine = new SqlEngine(new InMemTxnClient(), { nowMs: () => NOW_MS });
+    await engine.run("CREATE TABLE u (a, b DEFAULT (unixepoch() + abs(-9223372036854775808)), c DEFAULT CURRENT_TIMESTAMP)");
+    await expect(engine.run("INSERT INTO u (a) VALUES (1), (2)")).rejects.toThrow("integer overflow");
+    expect((await engine.run("SELECT * FROM u")).rows).toEqual([]);
+  });
+
+  it("DEFAULT に引数は書けない", async () => {
+    const engine = new SqlEngine(new InMemTxnClient(), { nowMs: () => NOW_MS });
+    for (const dflt of ["(unixepoch(?1))", "(?1)"]) {
+      await expect(engine.run(`CREATE TABLE p (a, b DEFAULT ${dflt})`, [{ tag: "text", value: "2000-01-01" }])).rejects.toThrow(/not constant/);
     }
   });
 
