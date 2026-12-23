@@ -7,6 +7,7 @@ import type { SortDirection } from "../codec/key";
 import type {
   CatalogDdlMutation,
   CatalogSnapshot,
+  DefaultExprSpec,
   FtsTableSpec,
   IndexKind,
   NewColumnSpec,
@@ -44,7 +45,7 @@ import {
 } from "./binder-scope";
 import { astContainsWindow } from "./binder-window";
 import { evalExprSync } from "./expr";
-import { validatePartialIndexPredicate, type BoundExpr } from "./expr-ir";
+import { isBindTimeConstant, someExpr, validatePartialIndexPredicate, type BoundExpr } from "./expr-ir";
 import { tokenize, unquote, type Token } from "./lexer";
 import type { Node } from "./parser";
 
@@ -64,6 +65,7 @@ function bindColumnDefinition(colNode: Node): {
   let collation: Collation = "BINARY";
   let notNull = false;
   let defaultValue: SqlValue = null;
+  let defaultExpr: DefaultExprSpec | undefined;
   let isPrimaryKey = false;
   let pkDir: SortDirection = "ASC";
   let isAutoIncrement = false;
@@ -95,7 +97,9 @@ function bindColumnDefinition(colNode: Node): {
         break;
       case "constraint_default": {
         const exprNode = c.expr.type === "paren_expr" ? c.expr.expr : c.expr;
-        defaultValue = evalConstantDefault(exprNode, affinity);
+        // DEFAULT を 2 度書けば、後が勝つ (SQLite と同じ)。
+        defaultExpr = bindTimeDefault(exprNode, c.span as string);
+        defaultValue = defaultExpr ? null : evalConstantDefault(exprNode, affinity);
         break;
       }
       case "constraint_generated":
@@ -110,7 +114,7 @@ function bindColumnDefinition(colNode: Node): {
   }
 
   return {
-    spec: { name, declaredType, affinity, collation, notNull, defaultValue },
+    spec: { name, declaredType, affinity, collation, notNull, defaultValue, ...(defaultExpr ? { defaultExpr } : {}) },
     isPrimaryKey,
     pkDir,
     isAutoIncrement,
@@ -144,20 +148,27 @@ function evalConstantDefaultRaw(exprNode: Node): SqlValue {
   if (exprNode.type === "identifier") {
     return sqlText(exprNode.name);
   }
-  if (exprNode.type === "func_call" && !exprNode.args) {
-    const fn = asciiFold(exprNode.name.name);
-    if (fn === "current_date" || fn === "current_time" || fn === "current_timestamp") {
-      throw new UnsupportedError(`non-constant DEFAULT ${exprNode.name.name}`);
-    }
-  }
+  return evalExprSync(bindDefaultExpr(exprNode), []);
+}
+
+/** 列も表も見えない所で DEFAULT の式を束縛する。引数 (`?`) は、後の INSERT の引数を読まないように断る (SQLite も断る)。 */
+function bindDefaultExpr(exprNode: Node): BoundExpr {
   const emptyScope: BindScope = { columns: [], rowidSources: [], outerScopes: [] };
   const emptyCatalog: CatalogSnapshot = {
     schemaEpoch: 0,
     tablesById: new Map(),
     tablesByFoldedName: new Map(),
   };
-  const bound = bindExpr(exprNode, emptyScope, new BindState(emptyCatalog), { allowAgg: false });
-  return evalExprSync(bound, []);
+  const expr = bindExpr(exprNode, emptyScope, new BindState(emptyCatalog), { allowAgg: false });
+  if (someExpr(expr, (e) => e.kind === "param")) throw new SqlError("default value of column is not constant");
+  return expr;
+}
+
+/** 日時関数を含む DEFAULT は、値にせず式のまま持つ。含まなければ undefined (定数として扱う)。 */
+function bindTimeDefault(exprNode: Node, text: string): DefaultExprSpec | undefined {
+  if (exprNode.type === "identifier" || exprNode.type.endsWith("_literal")) return undefined;
+  const expr = bindDefaultExpr(exprNode);
+  return isBindTimeConstant(expr) ? undefined : { expr, text };
 }
 
 /** SQLite と同じく `sqlite_` で始まる表・索引名 (ASCII 大文字小文字無視) は内部用として拒否する。 */
@@ -714,6 +725,10 @@ export function bindAlterTable(stmt: Node): CatalogDdlMutation {
       }
       if (parsed.isUnique) {
         throw new SqlError("Cannot add a UNIQUE column");
+      }
+      if (parsed.spec.defaultExpr) {
+        // SQLite は表が空のときだけ許すが、行の有無で変わらないように形で断る。
+        throw new SqlError("Cannot add a column with non-constant default");
       }
       if (parsed.spec.notNull && parsed.spec.defaultValue === null) {
         throw new SqlError("Cannot add a NOT NULL column with default value NULL");

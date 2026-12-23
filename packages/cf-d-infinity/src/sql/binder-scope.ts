@@ -38,6 +38,7 @@ import {
   type BoundCaseWhen,
   type BoundExpr,
 } from "./expr-ir";
+import { TIME_FUNCS } from "./datetime";
 import { KNOWN_SCALAR_FUNCS } from "./functions";
 import { MAX_PARAM_INDEX, type Node } from "./parser";
 import {
@@ -63,12 +64,6 @@ export function ftsRefOrdinal(index: number): number {
   return FTS_REF_BASE - index;
 }
 
-const FTS_NON_DETERMINISTIC_FUNCS = new Set([
-  "current_date",
-  "current_time",
-  "current_timestamp",
-]);
-
 /** FTS5 の MATCH 右辺や `bm25()` 重みに許される純定数・パラメータ式か判定する。 */
 export function isPureFtsConstExpr(expr: BoundExpr): boolean {
   return !someExpr(expr, (e) => {
@@ -80,7 +75,7 @@ export function isPureFtsConstExpr(expr: BoundExpr): boolean {
     ) {
       return true;
     }
-    if (e.kind === "func") return FTS_NON_DETERMINISTIC_FUNCS.has(e.name);
+    if (e.kind === "func") return TIME_FUNCS.has(e.name);
     return false;
   });
 }

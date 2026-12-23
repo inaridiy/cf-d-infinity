@@ -11,7 +11,8 @@
 
 import { SqlError, UnsupportedError } from "../errors";
 import { applyAffinity, asciiFold, sqlInt, type Collation, type SqlValue } from "../value";
-import { evalExprSync, exprCollation, isAggregateFuncName, someExpr, type BoundExpr } from "./expr";
+import { evalExprSync, exprCollation, isAggregateFuncName, type BoundExpr } from "./expr";
+import { isBindTimeConstant } from "./expr-ir";
 import { KNOWN_SCALAR_FUNCS } from "./functions";
 import type { Node } from "./parser";
 import type {
@@ -159,16 +160,7 @@ function bindFrameOffset(
   } catch {
     throw new SqlError(errMsg);
   }
-  const notConstant = someExpr(
-    bound,
-    (e) =>
-      e.kind === "param" ||
-      e.kind === "col" ||
-      e.kind === "scalar_subquery" ||
-      e.kind === "exists_subquery" ||
-      e.kind === "in_subquery",
-  );
-  if (notConstant) throw new SqlError(errMsg);
+  if (!isBindTimeConstant(bound)) throw new SqlError(errMsg);
   const v = evalExprSync(bound, []);
   if (units === "ROWS") {
     const n = toLosslessInt(v);

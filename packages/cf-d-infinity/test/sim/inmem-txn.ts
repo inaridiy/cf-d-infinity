@@ -590,6 +590,7 @@ export class InMemTxnClient implements TxnClient {
             collation: spec.collation,
             notNull: spec.notNull,
             defaultValue,
+            ...(spec.defaultExpr ? { defaultExpr: spec.defaultExpr } : {}),
           });
         }
 

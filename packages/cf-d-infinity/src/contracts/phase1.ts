@@ -2,7 +2,8 @@
 //
 // 設計原則:
 // - Lane 1-A (RegionDO / TxDO / MetaDO) は SQL AST・式・プランの具象型を解釈・評価しない
-//   (例外として部分索引の `whereExpr` は `BoundExpr` 型のまま不透明データとして MetaDO に保存・往復させる)。
+//   (例外として部分索引の `whereExpr` と列の `defaultExpr` は `BoundExpr` 型のまま不透明データとして MetaDO に
+//   保存・往復させる)。
 // - Lane 1-B (Binder / Optimizer / Expr / Batch Executor) は DO RPC・2PC・WAL の内部を一切知らない。
 // - 両レーンはこのファイルの型だけで疎結合に繋ぐ。
 
@@ -43,6 +44,13 @@ export type IndexKind = "local" | "global" | "unique";
 export type IndexOrigin = "user" | "pk" | "unique_constraint";
 export type SchemaState = "absent" | "delete_only" | "write_only" | "reorg" | "public";
 
+/** 時刻に依る DEFAULT (`CURRENT_TIMESTAMP`・`(unixepoch())` など)。INSERT のたびに、文の時刻で評価する。 */
+export interface DefaultExprSpec {
+  readonly expr: BoundExpr;
+  /** 書いたままの文面 (外側の括弧を除く)。PRAGMA table_info の dflt_value に出す。 */
+  readonly text: string;
+}
+
 export interface ColumnSchema {
   readonly columnId: number;       // 不変 uint32 (>= 1)
   readonly name: string;           // 表示名 (照合は asciiFold(name))
@@ -52,6 +60,7 @@ export interface ColumnSchema {
   readonly collation: Collation;
   readonly notNull: boolean;
   readonly defaultValue: SqlValue; // 列の affinity 適用済み正規化値 (ADD COLUMN 時の旧行補完にもそのまま使う)
+  readonly defaultExpr?: DefaultExprSpec; // あれば defaultValue は NULL (ADD COLUMN では付けられない)
 }
 
 export interface PhysicalSlotSchema {
@@ -127,6 +136,7 @@ export interface NewColumnSpec {
   readonly collation: Collation;
   readonly notNull: boolean;
   readonly defaultValue: SqlValue;
+  readonly defaultExpr?: DefaultExprSpec;
 }
 
 export interface NewIndexColumnRef {

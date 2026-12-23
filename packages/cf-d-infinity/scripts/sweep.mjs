@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 // seed を大量に流して、乱択の検査が落ちる seed を集める。
 //
-//   node scripts/sweep.mjs test/replay.test.ts 1 2000
-//   node scripts/sweep.mjs test/ddl-concurrent.test.ts 1 300 -t "CREATE UNIQUE INDEX"
-//   node scripts/sweep.mjs test/history.test.ts 1 500 --procs 8
+//   node scripts/sweep.mjs test/elle-kv.test.ts 1 200
+//   node scripts/sweep.mjs test/split-chaos.test.ts 1 500 --procs 8
+//   node scripts/sweep.mjs test/datetime.test.ts 1 300 -t "書式"
 //
-// seed の範囲を等分し、プロセスごとに SEEDS=a..b を与えて vitest を起動する。シミュレータは決定的なので、
-// ここで落ちた seed は、同じ seed を 1 つ指定すれば同じように落ちる。
+// seed の範囲を等分し、プロセスごとに、試験が読む環境変数 (ELLE_SEEDS など。試験のファイルから見つける) へ seed の並びを
+// コンマ区切りで与えて vitest を起動する。シミュレータは決定的なので、ここで落ちた seed は、同じ seed を 1 つ指定すれば
+// 同じように落ちる。
 //
-//   SEEDS=1234 npx vitest run test/replay.test.ts -t "seed 1234"
+//   ELLE_SEEDS=1234 npx vitest run test/elle-kv.test.ts -t "seed 1234"
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
@@ -28,6 +29,13 @@ const from = Number(fromArg);
 const to = Number(toArg);
 if (!file || !Number.isInteger(from) || !Number.isInteger(to) || to < from) {
   console.error("usage: node scripts/sweep.mjs <test file> <first seed> <last seed> [-t <test name pattern>] [--procs <n>]");
+  process.exit(2);
+}
+
+// 試験が seed を読む環境変数。見つからなければ断る (黙って既定の seed を繰り返し流すと、検査した範囲を誤って伝える)。
+const seedVar = /process\.env\.(\w+_SEEDS)\b/.exec(readFileSync(file, "utf8"))?.[1];
+if (!seedVar) {
+  console.error(`${file} does not read its seeds from a *_SEEDS environment variable`);
   process.exit(2);
 }
 
@@ -52,7 +60,7 @@ const runs = Array.from({ length: chunks }, (_, i) => {
   // vitest を npx を介さずに起動する。介すと、この道具を止めたときに、vitest のプロセスが残る。
   const argv = ["node_modules/vitest/vitest.mjs", "run", file, "--reporter=json", `--outputFile=${json}`, "-t", names];
   return new Promise((done) => {
-    const child = spawn(process.execPath, argv, { env: { ...process.env, SEEDS: `${a}..${b}` }, stdio: "ignore" });
+    const child = spawn(process.execPath, argv, { env: { ...process.env, [seedVar]: Array.from({ length: b - a + 1 }, (_, k) => a + k).join(",") }, stdio: "ignore" });
     children.push(child);
     child.on("exit", () => done(json));
   });
@@ -90,4 +98,5 @@ console.log(`${file} seeds ${from}..${to}${pattern ? ` -t "${pattern}"` : ""}: $
 for (const [title, g] of groups) {
   console.log(`\n  ${title}\n  seeds: ${g.seeds.join(", ")}\n    ${g.sample}`);
 }
-process.exit(failed.length > 0 ? 1 : 0);
+if (passed + failed.length === 0) console.log("no test ran: the names of seeded tests must contain \"seed <number>\"");
+process.exit(failed.length > 0 || passed === 0 ? 1 : 0);
