@@ -24,6 +24,7 @@ import {
   type SqlReal,
   type SqlValue,
 } from "../value";
+import { TIME_FUNCS, evalTimeFunc } from "./datetime";
 import { EMPTY_EVAL_CTX, comparisonAffinity, type EvalContext } from "./expr-ir";
 
 const utf8Encoder = new TextEncoder();
@@ -582,34 +583,7 @@ export function evalJsonArrow(op: "->" | "->>", lv: SqlValue, rv: SqlValue): Sql
   return jsonValueToSql(res.value);
 }
 
-// ---- 4. UTC カレンダー変換 (Date 禁止のため Howard Hinnant アルゴリズムで純粋計算) ----
-
-function formatUtcFromMs(ms: number): { date: string; time: string; timestamp: string } {
-  const totalSec = Math.floor(ms / 1000);
-  const secOfDay = ((totalSec % 86400) + 86400) % 86400;
-  let z = Math.floor(totalSec / 86400) + 719468;
-  const era = Math.floor((z >= 0 ? z : z - 146096) / 146097);
-  const doe = z - era * 146097;
-  const yoe = Math.floor(
-    (doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365,
-  );
-  let y = yoe + era * 400;
-  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
-  const mp = Math.floor((5 * doy + 2) / 153);
-  const d = doy - Math.floor((153 * mp + 2) / 5) + 1;
-  const m = mp + (mp < 10 ? 3 : -9);
-  if (m <= 2) y += 1;
-  const hh = Math.floor(secOfDay / 3600);
-  const mm = Math.floor((secOfDay % 3600) / 60);
-  const ss = secOfDay % 60;
-  const pad2 = (n: number) => String(n).padStart(2, "0");
-  const pad4 = (n: number) => String(n).padStart(4, "0");
-  const date = `${pad4(y)}-${pad2(m)}-${pad2(d)}`;
-  const time = `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}`;
-  return { date, time, timestamp: `${date} ${time}` };
-}
-
-// ---- 5. スカラー組み込み関数 (約 55 関数) ----
+// ---- 4. スカラー組み込み関数 (約 55 関数) ----
 
 function formatPrintf(fmt: string, args: readonly SqlValue[]): string {
   let out = "";
@@ -1328,11 +1302,19 @@ export function evalScalarFunc(
     }
 
     case "current_date":
-      return sqlText(formatUtcFromMs(ctx.nowMs ?? 0).date);
     case "current_time":
-      return sqlText(formatUtcFromMs(ctx.nowMs ?? 0).time);
     case "current_timestamp":
-      return sqlText(formatUtcFromMs(ctx.nowMs ?? 0).timestamp);
+    case "date":
+    case "time":
+    case "datetime":
+    case "julianday":
+    case "unixepoch":
+    case "strftime":
+      return evalTimeFunc(name, args, ctx.nowMs ?? 0);
+    case "timediff": {
+      if (args.length !== 2) throw new SqlError("wrong number of arguments to function timediff()");
+      return evalTimeFunc(name, args, ctx.nowMs ?? 0);
+    }
 
     case "ceil":
     case "ceiling": {
@@ -1495,9 +1477,7 @@ export const KNOWN_SCALAR_FUNCS = new Set<string>([
   "json_type",
   "json_valid",
   "json_array_length",
-  "current_date",
-  "current_time",
-  "current_timestamp",
+  ...TIME_FUNCS,
   "ceil",
   "ceiling",
   "floor",

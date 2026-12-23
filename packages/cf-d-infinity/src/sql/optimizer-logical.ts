@@ -25,6 +25,7 @@ import {
   type BoundExpr,
   type EvalContext,
 } from "./expr";
+import { TIME_FUNCS } from "./datetime";
 import { passDecorrelate } from "./decorrelate";
 import {
   mapWindowCallExprs,
@@ -42,12 +43,6 @@ export interface OptimizeOptions {
   /** ブロッキング演算子・Coprocessor 状態のメモリ上限 (バイト)。 */
   readonly maxMemoryBytes?: number;
 }
-
-const NON_DETERMINISTIC_FUNCS = new Set([
-  "current_date",
-  "current_time",
-  "current_timestamp",
-]);
 
 // ---- 補助ユーティリティ ----
 
@@ -67,7 +62,11 @@ export function combineConjuncts(exprs: readonly BoundExpr[]): BoundExpr | undef
   return acc;
 }
 
-function isPureConstantExpr(expr: BoundExpr, foldParams: boolean): boolean {
+/**
+ * 列にも副問い合わせにも依らない式か。日時関数は文の時刻 (`nowMs`) が決まっていれば定数である。
+ * 実行も同じ `nowMs` を使うので、畳み込むと `created_at > datetime('now', '-7 days')` が索引の範囲になる。
+ */
+function isPureConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: boolean): boolean {
   return !someExpr(expr, (e) => {
     if (e.kind === "param") return !foldParams;
     if (
@@ -78,7 +77,7 @@ function isPureConstantExpr(expr: BoundExpr, foldParams: boolean): boolean {
     ) {
       return true;
     }
-    if (e.kind === "func") return NON_DETERMINISTIC_FUNCS.has(e.name);
+    if (e.kind === "func") return evalCtx.nowMs === undefined && TIME_FUNCS.has(e.name);
     return false;
   });
 }
@@ -155,7 +154,7 @@ function foldConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: boo
     return cur;
   }
 
-  if (isPureConstantExpr(cur, foldParams)) {
+  if (isPureConstantExpr(cur, evalCtx, foldParams)) {
     try {
       const val = evalExprSync(cur, [], evalCtx);
       return { kind: "literal", value: val };

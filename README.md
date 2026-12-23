@@ -167,14 +167,18 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   - most `PRAGMA`s, including `sqlite_master`.
 
   [The full list](docs/overview.md#what-is-refused).
-- **Drizzle schemas** must not declare foreign keys (`.references()`), because `REFERENCES` is refused.
+- **Drizzle schemas** must not declare foreign keys (`.references()`) or `check()`, because `REFERENCES` and `CHECK` are
+  refused. Defaults such as `` sql`CURRENT_TIMESTAMP` `` and `` sql`(unixepoch())` `` work.
+- **Row order.** Without `ORDER BY`, rows come back in no useful order, even from a small table on one Region: rows are
+  spread by a hash of the primary key so that sequential keys do not pile up at one end of the key space. SQLite makes
+  no promise here either, but in practice returns rowid order, and code sometimes relies on it. Write the `ORDER BY`.
 - **Resource limits.** One commit's writes to one Region may be up to 16 MiB (multi-part WAL), a single TEXT/BLOB
   column up to 12 MiB (co-located TOAST), and an index key up to 64 KiB. One row-holding operator (hash aggregate,
   top-N, window, `RETURNING`) may use 32 MiB. A distributed query result may be 24 MiB.
   [All limits](docs/overview.md#resource-limits).
 - **Rowids are unique, not contiguous.** Each Worker isolate reserves a block of 1,024 automatic rowids at a time, so
   rows inserted through different isolates can get rowids far apart. A failed `INSERT` also consumes one.
-- **Three known differences from SQLite** are kept as failing reproductions in
+- **Known differences from SQLite** are kept as failing reproductions in
   [`test/open/`](packages/cf-d-infinity/test/open); see [docs/overview.md](docs/overview.md#known-differences-from-sqlite).
 - **No backups or point-in-time recovery** across Regions yet.
 

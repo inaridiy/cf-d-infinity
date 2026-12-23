@@ -45,8 +45,10 @@ All data lives in one ordered key space, encoded so that byte order equals SQLit
 `src/codec/key.ts`). Equal SQLite numbers encode to identical bytes, so `5` and `5.0` are the same key, as they are in
 SQLite. There are three prefixes:
 
-- `d | tableId | primary key`: rows. An index whose first column is the primary key's first column is local: its
-  entries live in the table's `d` range, next to the rows they index.
+- `d | tableId | slot | kind | primary key`: rows. `slot` is a 16-bit hash of the primary key's first column. It spreads
+  sequential keys over the table's range, so that inserts do not all land on the last Region. A scan without `ORDER BY`
+  therefore returns rows in hash order, not in rowid order. An index whose first column is the primary key's first
+  column is local: its entries live in the same slot, next to the rows they index.
 - `g | tableId | indexId | index values | primary key`: entries of the other secondary indexes.
 - `u | tableId | indexId | unique values`: entries of `UNIQUE` indexes. A key that contains a NULL also carries the
   primary key, so any number of NULLs can coexist, as in SQLite.
@@ -211,9 +213,9 @@ refused every time, including in development on one Region.
 | Area | Refused |
 |---|---|
 | Statements | `CREATE`/`DROP VIEW`, `CREATE`/`DROP TRIGGER`, `CREATE VIRTUAL TABLE` (except `fts5` with `unicode61 [remove_diacritics 0\|1]` or `trigram [case_sensitive 0\|1]` and optional `UNINDEXED` columns), `ATTACH`/`DETACH`, `VACUUM`, `ANALYZE`, `REINDEX`; the `temp` schema and attached schemas |
-| Table definitions | `CHECK`, `FOREIGN KEY`/`REFERENCES`, `GENERATED ALWAYS` columns, `STRICT` and table options other than `WITHOUT ROWID`, `CREATE TABLE … AS SELECT`, `DEFAULT CURRENT_TIME`/`CURRENT_DATE`/`CURRENT_TIMESTAMP`, `ON CONFLICT` clauses on column and table constraints |
+| Table definitions | `CHECK`, `FOREIGN KEY`/`REFERENCES`, `GENERATED ALWAYS` columns, `STRICT` and table options other than `WITHOUT ROWID`, `CREATE TABLE … AS SELECT`, `ON CONFLICT` clauses on column and table constraints |
 | Indexes | expression indexes; partial-index `WHERE` predicates outside the allowlist (functions, `LIKE`, `CAST`, `CASE`, `->`/`->>`, arithmetic/`||`/bitwise, `~`, and implicit `rowid`/`_rowid_`/`oid` — unlike SQLite, which allows `rowid` and functions) |
-| `ALTER TABLE` | `RENAME COLUMN`, `DROP COLUMN` (`ADD COLUMN` and `RENAME TO` work) |
+| `ALTER TABLE` | `RENAME COLUMN`, `DROP COLUMN` (`ADD COLUMN` and `RENAME TO` work; `ADD COLUMN` with a date or time function in its `DEFAULT` is an error even on an empty table, where SQLite accepts it) |
 | Queries | `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions such as `json_each`, `GROUPS` frames, frame `EXCLUDE`, `DISTINCT` in window functions, `ORDER BY` inside an aggregate, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
 | DML | `UPDATE … FROM`, `SET (a, b) = (…)`, expression conflict targets, subqueries in `ON CONFLICT (…) WHERE` targets (SQLite ignores them on non-partial constraints), `RAISE()` |
 | `PRAGMA` | everything except `table_info`, `index_list`, `index_info`, `foreign_keys` and `defer_foreign_keys` (the last two read as 0, and setting them is accepted and has no effect, since foreign keys are refused at `CREATE TABLE`) |
@@ -276,10 +278,15 @@ vitest run test/open` runs them. None depends on placement.
 | Test | Difference |
 |---|---|
 | `outer-aggregate-in-subquery` | SQLite treats `sum(o.v)` inside a subquery as an aggregate of the outer query when it refers only to outer columns. D∞ refuses the statement (`unsupported:`). |
-| `rebabel-sqlite-compat-gaps` | Refused in D∞: `CHECK` constraints, `DEFAULT CURRENT_TIMESTAMP`, `json_object` / `json_set` / `json_patch`, `strftime` / `unixepoch` / `datetime`, `UPDATE … FROM`, and indexes on expressions. |
+| `rebabel-sqlite-compat-gaps` | Refused in D∞: `CHECK` constraints, `json_object` / `json_set` / `json_patch`, `UPDATE … FROM`, and indexes on expressions. |
 | `returning-table-alias` | `UPDATE t AS r … RETURNING r.id` works in D∞; SQLite rejects it (`no such column: r.id`). |
 | `upsert-or-replace-do-update` | When `INSERT OR IGNORE` / `OR REPLACE … ON CONFLICT (a) DO UPDATE` violates another `UNIQUE` constraint in its update, SQLite fails the statement; D∞ applies the `OR` action. |
 | `upsert-unmatched-target-ordinal` | With two or more `ON CONFLICT` clauses, SQLite names the clause that matches no constraint ("1st ON CONFLICT clause …"); D∞ reports it without the ordinal. |
+
+The date and time functions (`date`, `time`, `datetime`, `julianday`, `unixepoch`, `strftime`, `timediff` and
+`CURRENT_*`) follow SQLite 3.51 and are compared with it on generated arguments. Three details differ. `'now'` is the
+Worker's clock when the statement starts, and stays the same for the whole statement on every Region. `localtime` is
+always UTC. The 16th digit of `strftime('%J')` is rounded exactly, where SQLite is very rarely off by one.
 
 ## Platform facts this relies on
 

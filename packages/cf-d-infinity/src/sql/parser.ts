@@ -1114,6 +1114,12 @@ class Parser {
       case "DEFAULT":
         if (table) this.fail();
         constraint = this.node("constraint_default", s, { defaultKw: this.kw(), expr: this.defaultValue() });
+        {
+          const e = constraint.expr as Node;
+          constraint.span = trimSqlSpace(
+            e.type === "paren_expr" ? this.source.slice(e.range[0] + 1, e.range[1] - 1) : this.source.slice(e.range[0], e.range[1]),
+          );
+        }
         break;
       case "COLLATE":
         if (table) this.fail();

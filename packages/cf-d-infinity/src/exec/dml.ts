@@ -591,6 +591,29 @@ function upsertForConstraint(
   return upserts.find((u) => !u.targetConstraint || matchesConflictTarget(c, u.targetConstraint));
 }
 
+/**
+ * INSERT の 1 行の初期値 (全物理スロットの DEFAULT) を作る関数を返す。
+ * 時刻に依る DEFAULT は、文の時刻で 1 度だけ評価する (SQLite でも 'now' は文の中で変わらない)。値を書いた列の式は
+ * 評価しない。
+ */
+function makeInitialSlots(table: TableSchema, stmt: BoundInsertStmt, ctx: EvalContext): () => SqlValue[] {
+  let initial: SqlValue[] | undefined;
+  return () => {
+    if (!initial) {
+      initial = table.physicalSlots.map((ps) => ps.defaultValue);
+      // INTEGER PRIMARY KEY の DEFAULT は使わない。書かなければ必ず自動採番になる (SQLite と同じ)。
+      const ipkSlot = table.rowidMode === "ipk" ? table.pkColumns[0]!.slotIndex : -1;
+      if (ipkSlot >= 0) initial[ipkSlot] = null;
+      for (const col of table.columns) {
+        if (!col.defaultExpr || col.slotIndex === ipkSlot) continue;
+        if (!stmt.defaultValues && stmt.targetColumns.some((t) => t.slotIndex === col.slotIndex)) continue;
+        initial[col.slotIndex] = applyAffinity(evalExprSync(col.defaultExpr.expr, [], ctx), col.affinity);
+      }
+    }
+    return initial.slice();
+  };
+}
+
 async function evalReturningRow(
   returning: BoundReturningSpec,
   slots: readonly SqlValue[],
@@ -761,6 +784,7 @@ export async function executeInsert(
     sourceRows = await collectPlanRows(phys, rt);
   }
 
+  const initialSlots = makeInitialSlots(table, stmt, ctx);
   const checkOrder = constraintCheckOrder(table, stmt.upserts);
   const updateCheckOrder = constraintCheckOrder(table, []);
   const hasAutoRowid = table.rowidMode === "hidden_rowid" || table.rowidMode === "ipk";
@@ -850,7 +874,7 @@ export async function executeInsert(
     for (let r = startRow; r < maxEnd; r++) {
       const srcRow = sourceRows[r]!;
       try {
-        const previewSlots: SqlValue[] = table.physicalSlots.map((ps) => ps.defaultValue);
+        const previewSlots: SqlValue[] = initialSlots();
         if (!stmt.defaultValues) {
           for (let i = 0; i < stmt.targetColumns.length; i++) {
             const col = stmt.targetColumns[i]!;
@@ -975,7 +999,7 @@ export async function executeInsert(
       }
       const srcRow = sourceRows[rowIdx]!;
       // デフォルト値で全物理スロットを初期化
-      const slots: SqlValue[] = table.physicalSlots.map((ps) => ps.defaultValue);
+      const slots: SqlValue[] = initialSlots();
 
       // ターゲット列を埋める
       if (!stmt.defaultValues) {

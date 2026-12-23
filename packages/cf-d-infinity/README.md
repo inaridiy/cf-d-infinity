@@ -57,7 +57,8 @@ export default {
   `connect(env.DINF_DB)` from `cf-d-infinity/client`.
 - **Drizzle.** `drizzle(connectLocal(env))` and `drizzle(connect(env.DINF_DB))` use `drizzle-orm/d1`. Over HTTP use
   `drizzle-orm/libsql`; its `migrate()` runs against the Hrana endpoint. Schemas must not declare foreign keys
-  (`.references()`): `REFERENCES` is refused.
+  (`.references()`) or `check()`: `REFERENCES` and `CHECK` are refused.
+- **Row order.** Always write `ORDER BY` when order matters. Without it, rows do not come back in rowid order.
 - **Analytical queries.** `connectMpp(env).run(sql)` runs one `SELECT` over a consistent R2 snapshot on executor Durable
   Objects. It returns `{ columns, rows, queryId, snapshotTs }`, with each cell a tagged value such as
   `{ tag: "int", value: 42n }`.
@@ -104,6 +105,9 @@ Everything lives in `wrangler.jsonc`.
 | `DINF_AUTH_TOKEN` | secret | Bearer token required by `handleDinfRequest` for the Hrana HTTP endpoint (fail-closed: missing or empty token returns `401`). The Service Binding needs no token |
 | `DINF_INITIAL_ROUTES` | var, optional | Pre-split key ranges, parsed only once on first initialization when the catalog is empty (default: one Region `r0` covering `00`–`ff`). Format: JSON array `[{"regionId":"r0","start":"00","end":"80"},{"regionId":"r1","start":"80","end":"ff"}]` where `regionId` matches `[A-Za-z0-9_-]+` and `start`/`end` are even-length hex bytes covering `00` to `ff` without gaps |
 | `DINF_CATALOG_LEASE_MS` | var, optional | How long a Worker reuses its catalog snapshot (default 2000) |
+| `DINF_ERASE_RETENTION_MS` | var, optional | How long overwritten and deleted versions are kept before they are physically erased from Durable Object storage and R2 (default and minimum 120000) |
+| `DINF_LOCATION_HINT` | var, optional | Durable Object [location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/) used when an object is first created: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr` or `me`. It does not move existing objects. Set it before the first deploy, near your users |
+| `DINF_DO_NAME_PREFIX` | var, optional | Prefix for Durable Object names and R2 keys (`[A-Za-z0-9_-]+:?`). Changing it starts an empty database beside the old one, whose data stays where it is |
 
 ## License
 

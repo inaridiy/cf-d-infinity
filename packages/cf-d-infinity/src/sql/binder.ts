@@ -178,7 +178,8 @@ export const bindStatements = bindSql;
 // SQLite と違うところ (カタログが持たないもの):
 // - dflt_value は DEFAULT の文面ではなく、列の親和性を当てた後の値を SQL の literal に書いたもの。`DEFAULT 0`・
 //   `DEFAULT 'x'`・`DEFAULT 1.5`・`DEFAULT -3` は SQLite と同じになるが、`DEFAULT 1e3` は 1000.0、`DEFAULT true` は 1、
-//   `INTEGER DEFAULT '5'` は 5、`DEFAULT NULL` は NULL (SQLite は文字列 "NULL") になる。
+//   `INTEGER DEFAULT '5'` は 5、`DEFAULT NULL` は NULL (SQLite は文字列 "NULL") になる。日時関数を含む DEFAULT
+//   (`CURRENT_TIMESTAMP`・`(unixepoch())`) は、SQLite と同じく書いたままの文面を返す。
 // - foreign_keys を ON にしても読めば 0 のまま (制約がないので、検査するものがない)。
 // - 問い合わせは束縛した時のカタログの写し (Worker の借用) を読む。他の Worker の DDL は借用が切れるまで見えない
 //   (同じ接続の DDL の後は新しい写しを読む)。
@@ -304,7 +305,7 @@ function tableInfoRows(table: TableSchema): PragmaCell[][] {
       sqlText(c.name),
       sqlText(pragmaTypeName(c.declaredType)),
       sqlInt(c.notNull ? 1n : 0n),
-      defaultValueText(c.defaultValue),
+      c.defaultExpr ? sqlText(c.defaultExpr.text) : defaultValueText(c.defaultValue),
       sqlInt(BigInt(pkPos + 1)),
     ];
   });
