@@ -1351,6 +1351,8 @@ class IndexLookupJoinOperator implements BatchOperator {
   private async *run(): AsyncGenerator<Batch> {
     const { leftKeys, rightKeys, keyCollations, keyAffinities, joinType, target, residualCondition } = this.plan;
     const preserveOuterOrder = this.plan.preserveOuterOrder === true;
+    // 準結合は、一致した左の行 (SEMI) か、一致しなかった左の行 (ANTI) だけを 1 回ずつ出す。
+    const semi = joinType === "SEMI" || joinType === "ANTI";
     const kLen = leftKeys.length;
     const rightWidth = target.schema.length;
     const nullRight: SqlValue[] = Array.from({ length: rightWidth }, () => null);
@@ -1499,6 +1501,7 @@ class IndexLookupJoinOperator implements BatchOperator {
                   if (ok !== true) continue;
                 }
                 rowMatched = true;
+                if (semi) break;
                 emit(combined);
                 if (!preserveOuterOrder && (outBuf.length >= DEFAULT_BATCH_SIZE || outBytes >= flushBytes)) {
                   yield fromRows(outBuf.splice(0, outBuf.length));
@@ -1507,8 +1510,8 @@ class IndexLookupJoinOperator implements BatchOperator {
               }
             }
           }
-          if (!rowMatched && joinType === "LEFT") {
-            emit([...lRow, ...nullRight]);
+          if (semi ? rowMatched === (joinType === "SEMI") : !rowMatched && joinType === "LEFT") {
+            emit(semi ? lRow : [...lRow, ...nullRight]);
             if (!preserveOuterOrder && (outBuf.length >= DEFAULT_BATCH_SIZE || outBytes >= flushBytes)) {
               yield fromRows(outBuf.splice(0, outBuf.length));
               outBytes = 0;
@@ -1524,7 +1527,9 @@ class IndexLookupJoinOperator implements BatchOperator {
 
       // 現在の外側小バッチだけをハッシュ表化し、重複する探索キーをまとめて 1 回だけ引く。
       const outerBuckets = new Map<string, { idx: number; row: SqlValue[]; rawKeys: SqlValue[] }[]>();
-      const matched = joinType === "LEFT" ? new Uint8Array(outerRows.length) : null;
+      const matched = joinType === "LEFT" || semi ? new Uint8Array(outerRows.length) : null;
+      /** 準結合で、まだ一致を見つけていない左の行の数。0 になれば右の残りは読まない。 */
+      let undecided = 0;
       const pointKeys: Uint8Array[] = [];
       const spans: KeySpan[] = [];
 
@@ -1557,6 +1562,7 @@ class IndexLookupJoinOperator implements BatchOperator {
           outerBuckets.set(hKey, bucket);
         }
         bucket.push({ idx: i, row: lRow, rawKeys: rawLKeys });
+        undecided++;
 
         const probeVals: SqlValue[] = target.keySources.map((src) =>
           src.kind === "const" ? src.value : normLKeys[src.joinKeyIdx]!,
@@ -1589,7 +1595,7 @@ class IndexLookupJoinOperator implements BatchOperator {
         }
       }
 
-      const orderedOut: (SqlValue[][] | null)[] | null = preserveOuterOrder
+      const orderedOut: (SqlValue[][] | null)[] | null = preserveOuterOrder && !semi
         ? new Array<SqlValue[][] | null>(outerRows.length).fill(null)
         : null;
 
@@ -1612,6 +1618,7 @@ class IndexLookupJoinOperator implements BatchOperator {
           const bucket = outerBuckets.get(tupleHashKey(normRKeys, keyCollations));
           if (!bucket) continue;
           for (const outer of bucket) {
+            if (semi && matched![outer.idx] === 1) continue;
             if (!joinKeysEqual(outer.rawKeys, rawRKeys, keyAffinities, keyCollations, kLen)) continue;
             const combined = [...outer.row, ...rRow];
             if (residualCondition) {
@@ -1619,6 +1626,10 @@ class IndexLookupJoinOperator implements BatchOperator {
               if (ok !== true) continue;
             }
             if (matched) matched[outer.idx] = 1;
+            if (semi) {
+              undecided--;
+              continue;
+            }
             if (orderedOut) {
               let slot = orderedOut[outer.idx];
               if (!slot) {
@@ -1634,6 +1645,7 @@ class IndexLookupJoinOperator implements BatchOperator {
               }
             }
           }
+          if (semi && undecided === 0) break;
         }
       }
 
@@ -1652,14 +1664,19 @@ class IndexLookupJoinOperator implements BatchOperator {
           outBytes = 0;
         }
       } else if (matched) {
+        const wanted = joinType === "SEMI" ? 1 : 0;
         for (let i = 0; i < outerRows.length; i++) {
-          if (matched[i] === 0) {
-            emit([...outerRows[i]!, ...nullRight]);
+          if (matched[i] === wanted) {
+            emit(semi ? outerRows[i]! : [...outerRows[i]!, ...nullRight]);
             if (outBuf.length >= DEFAULT_BATCH_SIZE || outBytes >= flushBytes) {
               yield fromRows(outBuf.splice(0, outBuf.length));
               outBytes = 0;
             }
           }
+        }
+        if (preserveOuterOrder && outBuf.length > 0) {
+          yield fromRows(outBuf.splice(0, outBuf.length));
+          outBytes = 0;
         }
       }
     }

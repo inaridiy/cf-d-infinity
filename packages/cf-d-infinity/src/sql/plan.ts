@@ -453,7 +453,8 @@ export type PhysicalPlan =
     }
   | {
       readonly kind: "index_lookup_join";
-      readonly joinType: "INNER" | "LEFT";
+      /** SEMI / ANTI は左の行だけを出す (`schema` は左と同じ)。NULL を数える ANTI_NULL_AWARE は索引で引けない。 */
+      readonly joinType: "INNER" | "LEFT" | Exclude<SemiJoinType, "ANTI_NULL_AWARE">;
       readonly left: PhysicalPlan;
       readonly target: JoinLookupTarget;
       /** 右側スキャン単体の残差述語 (列番号は `target.schema` 基準)。 */
