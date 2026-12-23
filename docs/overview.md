@@ -158,6 +158,10 @@ the next query through the other.
   generations and tombstones, and schedules a final R2 sweep once the previous `.sst`'s lease (`SST_LEASE_MS`, 10 minutes)
   and any active snapshot pins expire (`q1_bounded_erasure`). (Cloudflare's Durable Object SQLite platform retains its own
   30-day point-in-time recovery window underneath.)
+  The retention setting is when erasure may start, not a deadline for finishing it. It can take a second retention period
+  when newer overwrites share the generation or the delete arrives just after a deadline was set. Each step also waits
+  for a maintenance tick, and the last R2 copy for the 10-minute `.sst` lease, which dominates short retentions. Expect
+  up to about twice the retention plus a few ticks.
 
 ## Splits
 
