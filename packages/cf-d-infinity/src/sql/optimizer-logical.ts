@@ -26,6 +26,7 @@ import {
   type EvalContext,
 } from "./expr";
 import { TIME_FUNCS } from "./datetime";
+import { keepNestedForLookup, passCorrelatedLookup } from "./correlated-lookup";
 import { passDecorrelate } from "./decorrelate";
 import {
   mapWindowCallExprs,
@@ -859,7 +860,9 @@ export function optimizeLogicalPlan(
   let cur = passConstantFold(plan, evalCtx, foldParams);
   cur = passPredicatePushdown(cur);
   // 押し下げの後 (内側の局所条件が走査へ下りた形) で非相関化し、その後で列を刈る。
-  cur = passDecorrelate(cur);
+  cur = passDecorrelate(cur, keepNestedForLookup);
+  // 自分が相関副問い合わせの中身なら、入れ子のまま評価される。外側の値で内側を索引引きする形に直す。
+  cur = passCorrelatedLookup(cur);
   cur = passColumnPruning(cur);
   return cur;
 }

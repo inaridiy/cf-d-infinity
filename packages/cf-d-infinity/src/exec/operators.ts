@@ -1173,6 +1173,14 @@ class IndexLookupJoinOperator implements BatchOperator {
     return this.drained ? ILJ_WINDOW_MAX : ILJ_WINDOW_START;
   }
 
+  /**
+   * 上へ渡す行の束の大きさ。早く止まりうる文では、直前に読んだ窓 (読むたびに広がるので、今の窓の 1 段前) の大きさで渡す。
+   * 1,024 行たまるまで待つと、1 行で足りる EXISTS や LIMIT のために、当たった行を 1,024 行まで読み進めてしまう。
+   */
+  private flushRows(): number {
+    return this.window >= ILJ_WINDOW_MAX ? DEFAULT_BATCH_SIZE : Math.max(1, Math.floor(this.window / ILJ_WINDOW_GROWTH));
+  }
+
   /** 次に束ねる本体行の数。大きさを知る前は窓の初期値、知った後は 1 往復分が水和の予算に収まる数を超えない。 */
   private dataWindow(budget: number): number {
     if (this.rowsSeen === 0) return ILJ_WINDOW_START;
@@ -1503,7 +1511,7 @@ class IndexLookupJoinOperator implements BatchOperator {
                 rowMatched = true;
                 if (semi) break;
                 emit(combined);
-                if (!preserveOuterOrder && (outBuf.length >= DEFAULT_BATCH_SIZE || outBytes >= flushBytes)) {
+                if (!preserveOuterOrder && (outBuf.length >= this.flushRows() || outBytes >= flushBytes)) {
                   yield fromRows(outBuf.splice(0, outBuf.length));
                   outBytes = 0;
                 }
@@ -1512,7 +1520,7 @@ class IndexLookupJoinOperator implements BatchOperator {
           }
           if (semi ? rowMatched === (joinType === "SEMI") : !rowMatched && joinType === "LEFT") {
             emit(semi ? lRow : [...lRow, ...nullRight]);
-            if (!preserveOuterOrder && (outBuf.length >= DEFAULT_BATCH_SIZE || outBytes >= flushBytes)) {
+            if (!preserveOuterOrder && (outBuf.length >= this.flushRows() || outBytes >= flushBytes)) {
               yield fromRows(outBuf.splice(0, outBuf.length));
               outBytes = 0;
             }
@@ -1639,7 +1647,7 @@ class IndexLookupJoinOperator implements BatchOperator {
               slot.push(combined);
             } else {
               emit(combined);
-              if (outBuf.length >= DEFAULT_BATCH_SIZE || outBytes >= flushBytes) {
+              if (outBuf.length >= this.flushRows() || outBytes >= flushBytes) {
                 yield fromRows(outBuf.splice(0, outBuf.length));
                 outBytes = 0;
               }
@@ -1668,7 +1676,7 @@ class IndexLookupJoinOperator implements BatchOperator {
         for (let i = 0; i < outerRows.length; i++) {
           if (matched[i] === wanted) {
             emit(semi ? outerRows[i]! : [...outerRows[i]!, ...nullRight]);
-            if (outBuf.length >= DEFAULT_BATCH_SIZE || outBytes >= flushBytes) {
+            if (outBuf.length >= this.flushRows() || outBytes >= flushBytes) {
               yield fromRows(outBuf.splice(0, outBuf.length));
               outBytes = 0;
             }

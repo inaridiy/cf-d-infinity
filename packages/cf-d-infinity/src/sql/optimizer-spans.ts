@@ -940,6 +940,34 @@ function buildCoveringOutputMap(
   return out;
 }
 
+/** 主キーか一意索引の全列が等値か IN で決まる走査の、行数の上限。決まらなければ null。 */
+export function pointRowBound(scan: Extract<LogicalPlan, { kind: "scan" }>): number | null {
+  const slotToScanIdx = new Map<number, number>();
+  scan.columns.forEach((c, i) => {
+    if (c.slotIndex >= 0) slotToScanIdx.set(c.slotIndex, i);
+  });
+  const uniqueKeys = [
+    scan.table.pkColumns,
+    ...scan.table.indexes
+      .filter((ix) => ix.kind === "unique" && ix.whereExpr === undefined && indexVisibleToQueries(ix))
+      .map((ix) => ix.keyColumns),
+  ];
+  let best: number | null = null;
+  for (const specs of uniqueKeys) {
+    if (specs.length === 0) continue;
+    const cons = extractColumnConstraints(scan.predicates, scan.columns, specs, slotToScanIdx);
+    let rows = 1;
+    for (const spec of specs) {
+      const si = slotToScanIdx.get(spec.slotIndex);
+      const c = si === undefined ? undefined : cons.get(constraintKey(si, spec.collation));
+      if (c?.impossible) return 0;
+      rows *= c?.eq !== undefined ? 1 : (c?.inValues?.length ?? Infinity);
+    }
+    if (Number.isFinite(rows)) best = Math.min(best ?? rows, rows);
+  }
+  return best;
+}
+
 interface AccessPlanCandidate {
   readonly score: number;
   readonly plan: PhysicalPlan;
@@ -1261,7 +1289,7 @@ function canProbeColumnWithAffinity(colAff: Affinity, cmpAff: "NUMERIC" | "TEXT"
 /**
  * 等値結合の右側ベース表スキャンに対して、`IndexLookupJoin` で使える最も選択的な PK / 公開済み索引を選ぶ
  * (部分索引は右側の静的述語が `index.whereExpr` を含意するときのみ候補にする)。
- * 右側単体の定数述語で既に 1 点 PK/一意索引引きが決まっている場合は null を返し、既存の HashJoin を維持する。
+ * 右側単体の定数述語で既に PK/一意索引の点引きが決まっている場合は null を返し、既存の HashJoin を維持する。
  */
 export function selectLookupAccessForJoin(
   scan: Extract<LogicalPlan, { kind: "scan" }>,
@@ -1391,5 +1419,7 @@ export function selectLookupAccessForJoin(
 
   if (candidates.length === 0) return null;
   candidates.sort((a, b) => b.score - a.score || b.joinCount - a.joinCount || b.kindRank - a.kindRank);
-  return candidates[0]!.target;
+  const { target } = candidates[0]!;
+  // 右側が定数の条件だけで数行に決まっている (主キーの IN など) なら、何行当たるか分からない索引では引かない。
+  return target.isExactPoint || pointRowBound(scan) === null ? target : null;
 }
