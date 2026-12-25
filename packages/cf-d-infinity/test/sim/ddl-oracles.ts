@@ -5,7 +5,9 @@
 // 書込の途中では、1 つの取引のスナップショットで同じ照合を行う (snapshotIndexDiffs)。
 
 import type { CoprocessorPlanBase, IndexSchema, KvEntry, TableSchema, TxnHandle } from "../../src/contracts/phase1";
-import { DATA_KIND_OVERFLOW, encodeDataTableSpan, encodeIndexTableSpan } from "../../src/codec/key";
+import { DATA_KIND_OVERFLOW, decodeDataKeyHeader, encodeDataTableSpan, encodeIndexTableSpan, encodeOverflowChunkKey } from "../../src/codec/key";
+import { decodeRawRow, encodeRow, isToastPointer } from "../../src/codec/row";
+import { assembleToastValue } from "../../src/codec/toast";
 import { header, indexEntry } from "../../src/meta/ddl-kv";
 import type { SimCluster } from "./sim-cluster";
 
@@ -16,8 +18,27 @@ function latest<P extends CoprocessorPlanBase>(c: SimCluster<P>) {
   return c.meta.routes().flatMap((r) => c.region(r.regionId).store.exportPage(null, Infinity).latest);
 }
 
+/** 行の外に置かれた大きな値 (TOAST) を埋め戻した行。 */
+function inlined(t: TableSchema, key: Uint8Array, value: Uint8Array, overflow: ReadonlyMap<string, Uint8Array>): Uint8Array {
+  const raw = decodeRawRow(value);
+  if (!raw.some(isToastPointer)) return value;
+  const slot16 = decodeDataKeyHeader(key)!.slot16;
+  return encodeRow(
+    raw.map((v) =>
+      isToastPointer(v)
+        ? assembleToastValue(v, Array.from({ length: v.chunkCount }, (_, i) => overflow.get(hex(encodeOverflowChunkKey(t.tableId, slot16, v.blobId, i)))!))
+        : v,
+    ),
+  );
+}
+
 /** Q4 の publicIndexExact。表の行から作り直した索引エントリと、実際に並ぶエントリを、値まで含めて突き合わせる。 */
-function diff(t: TableSchema, index: IndexSchema, entries: Iterable<{ key: Uint8Array; value: Uint8Array | null }>) {
+function diff(
+  t: TableSchema,
+  index: IndexSchema,
+  entries: Iterable<{ key: Uint8Array; value: Uint8Array | null }>,
+  overflow: ReadonlyMap<string, Uint8Array> = new Map(),
+) {
   const expected = new Map<string, string>();
   const actual = new Map<string, string>();
   for (const { key, value } of entries) {
@@ -25,7 +46,7 @@ function diff(t: TableSchema, index: IndexSchema, entries: Iterable<{ key: Uint8
     if (!value || h?.tableId !== t.tableId) continue;
     if (h.indexId === index.indexId) actual.set(hex(key), hex(value));
     if (h.space !== "d" || h.indexId !== 0) continue;
-    const entry = indexEntry(t, index, value);
+    const entry = indexEntry(t, index, inlined(t, key, value, overflow));
     if (entry) expected.set(hex(entry.key), hex(entry.value));
   }
   return {
@@ -36,7 +57,11 @@ function diff(t: TableSchema, index: IndexSchema, entries: Iterable<{ key: Uint8
 }
 export function indexDiff<P extends CoprocessorPlanBase>(c: SimCluster<P>, table: string, name: string) {
   const t = c.meta.getCatalog().tablesByFoldedName.get(table)!;
-  return diff(t, t.indexes.find((i) => i.name === name)!, latest(c));
+  const overflow = new Map<string, Uint8Array>();
+  for (const r of c.meta.routes())
+    for (const { key, value } of c.region(r.regionId).store.exportPage(null, Infinity).overflowLatest ?? [])
+      if (value) overflow.set(hex(key), value);
+  return diff(t, t.indexes.find((i) => i.name === name)!, latest(c), overflow);
 }
 /**
  * 取引のスナップショットに見える行と、その版で公開中の全ての索引 (local・global) を、1 件ずつ照合する。

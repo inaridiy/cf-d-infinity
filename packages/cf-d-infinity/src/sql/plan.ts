@@ -8,8 +8,8 @@
 
 import { asciiFold } from "../value";
 import type { ColumnType } from "../batch";
-import type { SortDirection } from "../codec/key";
 import type {
+  ConflictAction,
   CatalogDdlMutation,
   ColumnSchema,
   CoprocessorPlanBase,
@@ -17,7 +17,7 @@ import type {
   KeySpan,
   TableSchema,
 } from "../contracts/phase1";
-import type { Affinity, Collation, SqlValue } from "../value";
+import type { Affinity, Collation, SortKeySpec, SqlValue } from "../value";
 import type { BoundAggCall, BoundExpr } from "./expr";
 import {
   compoundColumnAffinity,
@@ -25,6 +25,7 @@ import {
   exprCollationInfo,
   exprEquals,
   exprTypeMask,
+  mapAggCallExprs,
   typeMaskOfAffinity,
   type CollationInfo,
   type CompoundArmColumn,
@@ -51,11 +52,8 @@ export interface OutputColumn {
   readonly typeMask?: number;
 }
 
-export interface OrderByItem {
+export interface OrderByItem extends SortKeySpec {
   readonly expr: BoundExpr;
-  readonly dir: SortDirection;
-  readonly collation: Collation;
-  readonly nulls?: "FIRST" | "LAST";
 }
 
 export interface BoundFtsMatch {
@@ -73,7 +71,7 @@ export interface BoundFtsScore {
 export interface FtsScoreOrderSpec {
   /** `columns` 内の `ftsScore` 列インデックス。 */
   readonly scoreColIdx: number;
-  readonly dir: SortDirection;
+  readonly dir: SortKeySpec["dir"];
   readonly collation: Collation;
   readonly nulls?: "FIRST" | "LAST";
   /** 上位 Top-K (`limit + offset`) の目安件数。初回 `d/` 遅延取得チャンク幅の調整に使う。 */
@@ -112,7 +110,11 @@ export type WindowFuncName =
   | "avg"
   | "min"
   | "max"
-  | "group_concat";
+  | "group_concat"
+  | "json_group_array"
+  | "json_group_object"
+  | "jsonb_group_array"
+  | "jsonb_group_object";
 
 /**
  * 枠の端。`offset` はバインド時に定数へ評価済みの値 (ROWS は非負整数、RANGE は非負の数値)。
@@ -173,7 +175,7 @@ export interface HashKeyAffinity {
   readonly left: Affinity | null;
   readonly right: Affinity | null;
 }
-export type ConflictAction = "ABORT" | "IGNORE" | "REPLACE";
+export type { ConflictAction };
 
 // ---- 2. 論理計画 IR (LogicalPlan) ----
 
@@ -282,6 +284,23 @@ export type LogicalPlan =
       readonly alias: string;
       readonly schema: readonly OutputColumn[];
     }
+  | Shared<LogicalPlan>
+  | {
+      /**
+       * 表値関数 (json_each / json_tree)。入力の 1 行ごとに引数を評価し、その行に関数の行をつなぐ。引数は入力の列を指せるので、
+       * `FROM t, json_each(t.tags)` が 1 つの節になる。引数が左の表に依らなければ、入力は列のない 1 行である。
+       * LEFT は、condition (出力の列の上の式) を満たす行がない入力の行を、NULL で補って残す。
+       */
+      readonly kind: "table_func";
+      readonly input: LogicalPlan;
+      readonly func: string;
+      readonly args: readonly BoundExpr[];
+      readonly joinType: "INNER" | "LEFT";
+      readonly condition?: BoundExpr;
+      /** 入力の列の後ろに出す、関数の列の番号 (JSON_EACH_COLUMNS)。使わない列は列の刈り込みで落ちる。 */
+      readonly columns: readonly number[];
+      readonly schema: readonly OutputColumn[];
+    }
   | {
       /** 窓関数。出力は入力の全列に続けて `calls` の結果列を並べる。入力行の並びと行数は変えない。 */
       readonly kind: "window";
@@ -307,6 +326,18 @@ interface RecursiveSpec<P> {
   readonly orderBy?: readonly OrderByItem[];
   readonly limit?: BoundExpr;
   readonly offset?: BoundExpr;
+  readonly schema: readonly OutputColumn[];
+}
+
+/**
+ * 乱数を含む CTE の中身。文の中で 1 度だけ実行し、`key` の同じ節 (同じ CTE の別の参照) は覚えた行を読む。SQLite も、2 度以上
+ * 読まれる CTE は一時表に書く。参照ごとに実行すると、`WITH pick AS (SELECT id FROM t ORDER BY random() LIMIT 1)` を 2 か所で
+ * 読む文が、別々の行を見てしまう。乱数のない CTE は何度実行しても同じなので、この節を挟まず、条件を中へ下ろせるままにする。
+ */
+export interface Shared<P> {
+  readonly kind: "shared";
+  readonly key: number;
+  readonly input: P;
   readonly schema: readonly OutputColumn[];
 }
 
@@ -380,8 +411,6 @@ export interface V2CoprocessorPlan extends CoprocessorPlanBase {
   readonly partialAgg?: CoprocessorPartialAggSpec;
   readonly topN?: CoprocessorTopNSpec;
   readonly limit?: number;
-  /** 最初のページで返す行数の上限。上位の LIMIT で早く止まる見込みのとき、要らない先読みをしない (続きのページは普通の大きさ)。 */
-  readonly firstPageRows?: number;
   readonly maxMemoryBytes?: number;
   readonly params: readonly SqlValue[];
   readonly nowMs?: number;
@@ -572,6 +601,16 @@ export type PhysicalPlan =
       readonly schema: readonly OutputColumn[];
     }
   | {
+      readonly kind: "table_func";
+      readonly input: PhysicalPlan;
+      readonly func: string;
+      readonly args: readonly BoundExpr[];
+      readonly joinType: "INNER" | "LEFT";
+      readonly condition?: BoundExpr;
+      readonly columns: readonly number[];
+      readonly schema: readonly OutputColumn[];
+    }
+  | {
       readonly kind: "window";
       readonly input: PhysicalPlan;
       readonly calls: readonly WindowCall[];
@@ -579,6 +618,7 @@ export type PhysicalPlan =
     }
   | ({ readonly kind: "recursive" } & RecursiveSpec<PhysicalPlan>)
   | WorkingScan
+  | Shared<PhysicalPlan>
   | {
       /** 再帰の腕の中で作業表に依らない部分。最初の 1 回だけ読み、以後の展開では覚えた行を返す。 */
       readonly kind: "step_cache";
@@ -620,7 +660,8 @@ export interface BoundInsertStmt {
   readonly defaultValues: boolean;
   /** defaultValues=false のときの供給元クエリ (VALUES または SELECT)。 */
   readonly source?: LogicalPlan;
-  readonly conflictAction: ConflictAction;
+  /** 文の OR 句。書かなければ undefined で、制約ごとの ON CONFLICT 句 (なければ ABORT) に従う。 */
+  readonly conflictAction?: ConflictAction;
   readonly upserts: readonly BoundUpsertClause[];
   readonly returning?: BoundReturningSpec;
 }
@@ -629,7 +670,8 @@ export interface BoundUpdateStmt {
   readonly kind: "update";
   readonly table: TableSchema;
   readonly alias: string;
-  readonly conflictAction: ConflictAction;
+  /** 文の OR 句。書かなければ undefined で、制約ごとの ON CONFLICT 句 (なければ ABORT) に従う。 */
+  readonly conflictAction?: ConflictAction;
   /**
    * `UPDATE … FROM` の相手の表 (結合・副問い合わせを含む 1 つの計画)。あるとき、代入式と WHERE の列は
    * [対象の物理スロット 0..S-1, 相手の列 S..] の順に並ぶ。RETURNING は対象の物理スロットだけを見る。
@@ -657,6 +699,8 @@ export interface BoundDeleteStmt {
 export type BoundStatement =
   | { readonly kind: "query"; readonly plan: LogicalPlan }
   | { readonly kind: "ddl"; readonly mutation: CatalogDdlMutation }
+  /** 受けるだけの保守の文 (maintenance-statements.ts)。vacuum は取引の中で誤りになる。 */
+  | { readonly kind: "maintenance"; readonly vacuum: boolean }
   | BoundInsertStmt
   | BoundUpdateStmt
   | BoundDeleteStmt
@@ -696,8 +740,12 @@ export function formatLogicalPlan(plan: LogicalPlan, indent = 0): string {
       return `${pad}LogicalCompound(${plan.op})\n${formatLogicalPlan(plan.left, indent + 1)}\n${formatLogicalPlan(plan.right, indent + 1)}`;
     case "subquery_scan":
       return `${pad}LogicalSubqueryScan(${plan.alias})\n${formatLogicalPlan(plan.input, indent + 1)}`;
+    case "shared":
+      return `${pad}LogicalShared\n${formatLogicalPlan(plan.input, indent + 1)}`;
     case "semi_join":
       return `${pad}LogicalSemiJoin(${plan.joinType}, keys=${plan.leftKeys.length})\n${formatLogicalPlan(plan.left, indent + 1)}\n${formatLogicalPlan(plan.right, indent + 1)}`;
+    case "table_func":
+      return `${pad}LogicalTableFunc(${plan.func}, ${plan.joinType})\n${formatLogicalPlan(plan.input, indent + 1)}`;
     case "window":
       return `${pad}LogicalWindow(funcs=[${plan.calls.map((c) => c.func).join(",")}])\n${formatLogicalPlan(plan.input, indent + 1)}`;
     case "recursive":
@@ -773,6 +821,8 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
       return `${pad}Distinct\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "compound":
       return `${pad}Compound(${plan.op})\n${formatPhysicalPlan(plan.left, indent + 1)}\n${formatPhysicalPlan(plan.right, indent + 1)}`;
+    case "table_func":
+      return `${pad}TableFunc(${plan.func}, ${plan.joinType}${plan.condition ? ", filter" : ""})\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "window":
       return `${pad}Window(specs=${countDistinctWindowSpecs(plan.calls)}, funcs=[${plan.calls.map((c) => c.func).join(",")}])\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "recursive":
@@ -782,6 +832,8 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
       ].join("\n");
     case "working_scan":
       return `${pad}WorkingScan`;
+    case "shared":
+      return `${pad}Shared\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "step_cache":
       return `${pad}StepCache\n${formatPhysicalPlan(plan.input, indent + 1)}`;
   }
@@ -989,11 +1041,7 @@ export function mapPlanExprsAtDepth(
         ...plan,
         input: sub(plan.input),
         groupBy: plan.groupBy.map(m),
-        aggregates: plan.aggregates.map((a) => ({
-          ...a,
-          args: a.args.map(m),
-          ...(a.filter ? { filter: m(a.filter) } : {}),
-        })),
+        aggregates: plan.aggregates.map((a) => mapAggCallExprs(a, m)),
         bareExprs: plan.bareExprs.map(m),
       };
     case "sort":
@@ -1007,9 +1055,12 @@ export function mapPlanExprsAtDepth(
       };
     case "distinct":
     case "subquery_scan":
+    case "shared":
       return { ...plan, input: sub(plan.input) };
     case "compound":
       return { ...plan, left: sub(plan.left), right: sub(plan.right) };
+    case "table_func":
+      return { ...plan, input: sub(plan.input), args: plan.args.map(m), ...(plan.condition ? { condition: m(plan.condition) } : {}) };
     case "window":
       return { ...plan, input: sub(plan.input), calls: plan.calls.map((c) => mapWindowCallExprs(c, m)) };
     case "recursive":

@@ -5,18 +5,20 @@
 // `disableOptimizations: true` を渡すと全パスを無効化し、全表走査 + NestedLoopJoin の素朴な物理計画を
 // 出力する (最適化等価性テストでオラクル突合に使う)。
 
+import { canEvalOnRegion } from "./connection-funcs";
 import type { ColumnType } from "../batch";
 import type { Affinity, Collation } from "../value";
 import {
+  aggCallExprs,
   collectColRefs,
   exprAffinity,
   exprContainsSubquery,
   exprHasOuterRef,
   isDecomposableAgg,
+  mapAggCallExprs,
   mapExpr,
   remapExprCols,
   resolveComparisonCollation,
-  type BoundAggCall,
   type BoundExpr,
 } from "./expr";
 import {
@@ -252,6 +254,8 @@ function isSelectiveOuter(physical: PhysicalPlan): boolean {
     case "filter":
     case "sort":
     case "distinct":
+    // 1 つの文書の行は、表の大きさに依らない。
+    case "table_func":
       return isSelectiveOuter(physical.input);
     case "hash_join":
       if (physical.joinType === "FULL") return isSelectiveOuter(physical.left) && isSelectiveOuter(physical.right);
@@ -259,36 +263,31 @@ function isSelectiveOuter(physical: PhysicalPlan): boolean {
         isSelectiveOuter(physical.left) ||
         (physical.joinType === "INNER" && isSelectiveOuter(physical.right))
       );
-    case "nested_loop_join":
+    // 集約と窓は、入力より多くの行を出さない。GROUP BY のない集約は、いつも 1 行。
     case "hash_agg":
+      return !physical.hasGroupBy || isSelectiveOuter(physical.input);
     case "window":
+      return isSelectiveOuter(physical.input);
     case "compound":
+      return isSelectiveOuter(physical.left) && (physical.op === "INTERSECT" || physical.op === "EXCEPT" || isSelectiveOuter(physical.right));
+    case "nested_loop_join":
       return false;
     // 展開する行は少しずつ来る。再帰の全体は、始まりが絞れていれば木の一部だけを辿る。
     case "working_scan":
       return true;
     case "recursive":
     case "step_cache":
+    case "shared":
       return isSelectiveOuter(physical.input);
   }
 }
 
+/** 計画の種類を問わず下まで見る。見落とすと、作業表に依る部分を使い回して、答えが黙って変わる。 */
 function readsWorkingTable(plan: PhysicalPlan): boolean {
-  switch (plan.kind) {
-    case "working_scan":
-      return true;
-    case "filter":
-    case "project":
-    case "distinct":
-      return readsWorkingTable(plan.input);
-    case "hash_join":
-    case "nested_loop_join":
-      return readsWorkingTable(plan.left) || readsWorkingTable(plan.right);
-    case "index_lookup_join":
-      return readsWorkingTable(plan.left);
-    default:
-      return false;
-  }
+  if (plan.kind === "working_scan") return true;
+  if ("input" in plan && readsWorkingTable(plan.input)) return true;
+  if ("left" in plan && readsWorkingTable(plan.left)) return true;
+  return "right" in plan && readsWorkingTable(plan.right);
 }
 
 /** 再帰の腕のうち、作業表に依らない部分を、展開のたびに読み直さない形にする。 */
@@ -298,6 +297,7 @@ function reuseAcrossSteps(plan: PhysicalPlan): PhysicalPlan {
     case "filter":
     case "project":
     case "distinct":
+    case "table_func":
       return { ...plan, input: reuseAcrossSteps(plan.input) };
     case "hash_join":
     case "nested_loop_join":
@@ -333,16 +333,12 @@ function lookupRightScan(
   };
 }
 
-function canPushExprToCoprocessor(expr: BoundExpr): boolean {
-  return !exprContainsSubquery(expr) && !exprHasOuterRef(expr);
-}
-
 function wrapInCoprocessorIfEligible(
   scan: Extract<PhysicalPlan, { kind: "table_scan" | "index_scan" }>,
   opts: OptimizeOptions,
 ): PhysicalPlan {
   if (opts.disableOptimizations) return scan;
-  if (scan.residualFilter && !canPushExprToCoprocessor(scan.residualFilter)) {
+  if (scan.residualFilter && !canEvalOnRegion(scan.residualFilter)) {
     return scan;
   }
 
@@ -449,7 +445,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
         !input.coprocessorPlan.partialAgg &&
         !input.coprocessorPlan.topN &&
         input.coprocessorPlan.limit === undefined &&
-        canPushExprToCoprocessor(pred)
+        canEvalOnRegion(pred)
       ) {
         const mergedFilter = combineConjuncts(
           input.coprocessorPlan.filter ? [input.coprocessorPlan.filter, pred] : [pred],
@@ -473,7 +469,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
         !input.coprocessorPlan.partialAgg &&
         !input.coprocessorPlan.topN &&
         input.coprocessorPlan.limit === undefined &&
-        exprs.every(canPushExprToCoprocessor)
+        exprs.every(canEvalOnRegion)
       ) {
         return {
           ...input,
@@ -645,11 +641,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
     case "aggregate": {
       const input = lowerToPhysical(plan.input, opts);
       const groupBy = plan.groupBy.map(physExpr);
-      const aggregates: BoundAggCall[] = plan.aggregates.map((a) => ({
-        ...a,
-        args: a.args.map(physExpr),
-        filter: a.filter ? physExpr(a.filter) : undefined,
-      }));
+      const aggregates = plan.aggregates.map((a) => mapAggCallExprs(a, physExpr));
       const bareExprs = plan.bareExprs.map(physExpr);
 
       // 2 段階 Partial/Final 集約の Coprocessor 押し下げ判定
@@ -660,14 +652,9 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
         !input.coprocessorPlan.partialAgg &&
         !input.coprocessorPlan.topN &&
         input.coprocessorPlan.limit === undefined &&
-        bareExprs.every(canPushExprToCoprocessor) &&
-        groupBy.every(canPushExprToCoprocessor) &&
-        aggregates.every(
-          (a) =>
-            isDecomposableAgg(a) &&
-            a.args.every(canPushExprToCoprocessor) &&
-            (a.filter === undefined || canPushExprToCoprocessor(a.filter)),
-        );
+        bareExprs.every(canEvalOnRegion) &&
+        groupBy.every(canEvalOnRegion) &&
+        aggregates.every((a) => isDecomposableAgg(a) && aggCallExprs(a).every(canEvalOnRegion));
 
       if (canPushPartialAgg) {
         const partialSchema: readonly OutputColumn[] = plan.schema;
@@ -770,7 +757,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
           !sortChild.coprocessorPlan.partialAgg &&
           !sortChild.coprocessorPlan.topN &&
           sortChild.coprocessorPlan.limit === undefined &&
-          orderBy.every((o) => canPushExprToCoprocessor(o.expr))
+          orderBy.every((o) => canEvalOnRegion(o.expr))
         ) {
           const regionCap = limitNum + offsetNum;
           const idxOriented = tryPushIndexOrderToScan(sortChild, columnOrder, top);
@@ -922,6 +909,9 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
     case "subquery_scan":
       return lowerToPhysical(plan.input, opts, underLimit);
 
+    case "shared":
+      return { ...plan, input: lowerToPhysical(plan.input, opts) };
+
     case "semi_join": {
       const { joinType, leftKeys, rightKeys, keyCollations, keyAffinities, schema } = plan;
       const left = lowerToPhysical(plan.left, opts);
@@ -935,6 +925,14 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
       }
       return { kind: "hash_join", joinType, lazyBuild: true, right, ...keys };
     }
+
+    case "table_func":
+      return {
+        ...plan,
+        input: lowerToPhysical(plan.input, opts, underLimit),
+        args: plan.args.map(physExpr),
+        ...(plan.condition ? { condition: physExpr(plan.condition) } : {}),
+      };
 
     case "window":
       return {

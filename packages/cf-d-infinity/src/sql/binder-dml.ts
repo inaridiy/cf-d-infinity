@@ -23,11 +23,10 @@ import {
   bindExpr,
   ordinal,
   resultColumnName,
-  extractKeywords,
   makePhysicalTableScope,
-  parseCollationName,
   parseConflictAction,
   unwrapSchemaObject,
+  stripCollate,
   type BindScope,
 } from "./binder-scope";
 import { bindRowOperand, rowValueItems } from "./binder-row-values";
@@ -35,6 +34,7 @@ import { astContainsWindow } from "./binder-window";
 import { exprEquals, type BoundExpr } from "./expr-ir";
 import { indexVisibleToQueries } from "./index-states";
 import { bindWithClause } from "./binder-cte";
+import { dropJsonSubtype } from "./json-subtype";
 import type { Node } from "./parser";
 import {
   outputColumnOf,
@@ -48,6 +48,7 @@ import {
   type LogicalPlan,
   type OutputColumn,
 } from "./plan";
+import { writableTable } from "./schema-relations";
 
 /** RETURNING の列は、文が付けた別名ではなく実際の表名で修飾する (SQLite と同じ)。 */
 function bindReturningClause(returningNode: Node, table: TableSchema, state: BindState): BoundReturningSpec {
@@ -106,6 +107,7 @@ function bindSetAssignments(setClause: Node, table: TableSchema, scope: BindScop
     }
     const col = resolveWritableColumn(table, colName);
     if (!col) throw new SqlError(`no such column: ${colName}`);
+    if (col.generated) throw new SqlError(`cannot UPDATE generated column "${col.name}"`);
     return col;
   };
   for (const item of setClause.assignments.items as Node[]) {
@@ -164,26 +166,19 @@ function resolveWritableColumn(table: TableSchema, name: string): ColumnSchema |
   return undefined;
 }
 
-interface ConflictTargetColumn {
-  readonly slotIndex: number;
-  readonly collation?: Collation;
-}
+/** ON CONFLICT の対象の 1 項。列か、式索引のキーに当てる式。 */
+type ConflictTargetColumn = { readonly collation?: Collation } & ({ readonly slotIndex: number } | { readonly expr: BoundExpr });
 
 function targetMatchesColumns(
   target: readonly ConflictTargetColumn[],
   cols: readonly IndexColumnSpec[],
 ): boolean {
   if (target.length !== cols.length) return false;
-  const bySlot = new Map<number, Collation | undefined>();
-  for (const t of target) {
-    if (bySlot.has(t.slotIndex)) return false;
-    bySlot.set(t.slotIndex, t.collation);
-  }
-  return cols.every((c) => {
-    if (!bySlot.has(c.slotIndex)) return false;
-    const req = bySlot.get(c.slotIndex);
-    return req === undefined || req === c.collation;
-  });
+  const matches = (t: ConflictTargetColumn, c: IndexColumnSpec) =>
+    ("expr" in t ? c.expr !== undefined && exprEquals(t.expr, c.expr.expr) : c.expr === undefined && t.slotIndex === c.slotIndex) &&
+    (t.collation === undefined || t.collation === c.collation);
+  // 対象の項は、索引の列と 1 対 1 に、順を問わず当たること。
+  return cols.every((c) => target.some((t) => matches(t, c))) && target.every((t) => cols.some((c) => matches(t, c)));
 }
 
 /**
@@ -286,8 +281,7 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
     targetTableNode = targetTableNode.expr;
   }
   const { name: tableName } = unwrapSchemaObject(targetTableNode);
-  const table = activeState.catalog.tablesByFoldedName.get(asciiFold(tableName));
-  if (!table) throw new SqlError(`no such table: ${tableName}`);
+  const table = writableTable(tableName, activeState.catalog);
   if (table.fts && upsertNodes.length > 0) {
     throw new SqlError(`UPSERT not implemented for virtual table "${table.name}"`);
   }
@@ -308,10 +302,11 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
       }
       const col = resolveWritableColumn(table, id.name as string);
       if (!col) throw new SqlError(`table ${table.name} has no column named ${id.name}`);
+      if (col.generated) throw new SqlError(`cannot INSERT into generated column "${col.name}"`);
       return col;
     });
   } else {
-    targetColumns = [...table.columns];
+    targetColumns = table.columns.filter((c) => !c.generated);
   }
 
   let sourcePlan: LogicalPlan | undefined;
@@ -322,8 +317,14 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
     } else {
       sourcePlan = bindQueryNode(sourceNode, activeState, []);
     }
+    // 1 行の VALUES のほかは、値を一度書いてから入れるので、RETURNING の式に JSON の印は届かない。
+    if (sourcePlan.kind !== "values" || sourcePlan.rows.length > 1) sourcePlan = dropJsonSubtype(sourcePlan, true);
     if (sourcePlan.schema.length !== targetColumns.length) {
-      throw new SqlError(`${sourcePlan.schema.length} values for ${targetColumns.length} columns`);
+      throw new SqlError(
+        insertClause.columns
+          ? `${sourcePlan.schema.length} values for ${targetColumns.length} columns`
+          : `table ${table.name} has ${targetColumns.length} columns but ${sourcePlan.schema.length} values were supplied`,
+      );
     }
   }
 
@@ -337,22 +338,18 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
     let targetConstraint: BoundUpsertTarget | undefined;
     if (u.conflictTarget) {
       const targetCols: ConflictTargetColumn[] = (u.conflictTarget.expr.items as Node[]).map((it) => {
-        let explicitCollation: Collation | undefined;
-        let e = it.expr;
-        while (e.type === "paren_expr") e = e.expr;
-        if (e.type === "binary_expr" && extractKeywords(e.operator)[0] === "COLLATE") {
-          explicitCollation = parseCollationName(e.right.name);
-          e = e.left;
-          while (e.type === "paren_expr") e = e.expr;
+        const { expr: e, collation } = stripCollate(it.expr);
+        const withCollation = collation !== undefined ? { collation } : {};
+        if (e.type === "identifier") {
+          const col = resolveWritableColumn(table, e.name as string);
+          if (!col) throw new SqlError(`no such column: ${e.name}`);
+          return { slotIndex: col.slotIndex, ...withCollation };
         }
-        if (e.type !== "identifier") {
-          throw new UnsupportedError("expression conflict target in ON CONFLICT");
-        }
-        const col = resolveWritableColumn(table, e.name as string);
-        if (!col) throw new SqlError(`no such column: ${e.name}`);
-        return explicitCollation !== undefined
-          ? { slotIndex: col.slotIndex, collation: explicitCollation }
-          : { slotIndex: col.slotIndex };
+        if (astContainsSubquery(e)) throw new UnsupportedError("subquery in ON CONFLICT target");
+        const scope: BindScope = { columns: targetScope.columns, rowidSources: targetScope.rowidSources, outerScopes: [] };
+        const expr = bindExpr(e, scope, activeState, { allowAgg: false });
+        // `t.a` のように表の名前を付けた列も、列である。
+        return expr.kind === "col" ? { slotIndex: expr.index, ...withCollation } : { expr, ...withCollation };
       });
       let targetWhereExpr: BoundExpr | undefined;
       if (u.where) {
@@ -483,8 +480,7 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
     targetNode = targetNode.expr;
   }
   const { name: tableName } = unwrapSchemaObject(targetNode);
-  const table = activeState.catalog.tablesByFoldedName.get(asciiFold(tableName));
-  if (!table) throw new SqlError(`no such table: ${tableName}`);
+  const table = writableTable(tableName, activeState.catalog);
   if (table.fts && returningClause) {
     throw new SqlError("UPDATE RETURNING is not available on virtual tables");
   }
@@ -596,8 +592,7 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
     targetNode = targetNode.expr;
   }
   const { name: tableName } = unwrapSchemaObject(targetNode);
-  const table = activeState.catalog.tablesByFoldedName.get(asciiFold(tableName));
-  if (!table) throw new SqlError(`no such table: ${tableName}`);
+  const table = writableTable(tableName, activeState.catalog);
   if (table.fts && returningClause) {
     throw new SqlError("DELETE RETURNING is not available on virtual tables");
   }

@@ -1,5 +1,5 @@
 // SQLite 厳密型変換 (CAST / numerify / 真理値 / 比較親和性)・パターン照合 (LIKE / GLOB)・
-// JSON パス抽出・組み込みスカラー関数 (約 55 関数)。
+// 組み込みスカラー関数。JSON の関数は json.ts、日時の関数は datetime.ts にある。
 //
 // 設計原則:
 // - `Date.now` / `new Date` / `Math.random` 等の非決定 API を一切使用しない。
@@ -24,8 +24,11 @@ import {
   type SqlReal,
   type SqlValue,
 } from "../value";
+import { evalConnectionFunc } from "./connection-funcs";
 import { TIME_FUNCS, evalTimeFunc } from "./datetime";
+import { JSON_SCALAR_FUNCS, PLAIN_TEXT_FUNC, evalJsonFunc, jsonFuncArity, withoutSubtype } from "./json";
 import { EMPTY_EVAL_CTX, comparisonAffinity, type EvalContext } from "./expr-ir";
+import { formatPrintf, quoteReal, roundReal } from "./printf";
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
@@ -253,6 +256,17 @@ export function numerifyForArithmetic(v: Exclude<SqlValue, null>): SqlInt | SqlR
   return { tag: "real", value: parsed.value };
 }
 
+/** 数学関数の引数 (sqlite3_value_numeric_type)。数でも、全体が数として読める TEXT でもなければ NULL。 */
+function numericArg(v: SqlValue): SqlInt | SqlReal | null {
+  if (v === null || v.tag === "blob") return null;
+  // `'1e3'` は、列の親和性と違って REAL のままになる。
+  return v.tag === "text" && applyAffinity(v, "NUMERIC")?.tag === "text" ? null : numerifyForArithmetic(v);
+}
+const mathArg = (v: SqlValue): number | null => {
+  const n = numericArg(v);
+  return n === null ? null : Number(n.value);
+};
+
 /** SQLite の明示 `CAST(expr AS type)`。 */
 export function castSqlValue(v: SqlValue, targetAffinity: Affinity): SqlValue {
   if (v === null) return null;
@@ -262,7 +276,8 @@ export function castSqlValue(v: SqlValue, targetAffinity: Affinity): SqlValue {
     case "BLOB":
       return sqlBlob(castToBlobValue(v));
     case "TEXT":
-      return sqlText(castToTextValue(v));
+      // TEXT から TEXT への CAST は値をそのまま渡す (JSON の印も残る)。
+      return v.tag === "text" ? v : sqlText(castToTextValue(v));
     case "INTEGER":
       return sqlInt(castToInt64(v));
     case "REAL":
@@ -272,7 +287,8 @@ export function castSqlValue(v: SqlValue, targetAffinity: Affinity): SqlValue {
       const num = numerifyForArithmetic(v);
       if (num.tag === "int") return num;
       const r = num.value;
-      if (Number.isFinite(r) && r > NEG_TWO_POW_63_FLOAT && r < TWO_POW_63_FLOAT && Math.trunc(r) === r) {
+      // 列の親和性 (int64 に収まる整数値ならすべて) より狭く、±2^51 の内側だけを INTEGER にする (sqlite3RealSameAsInt)。
+      if (Math.trunc(r) === r && r >= -2251799813685248 && r < 2251799813685248) {
         return { tag: "int", value: BigInt(r) };
       }
       return num;
@@ -343,7 +359,8 @@ export function matchSqliteLike(text: string, pattern: string, escapeChar?: stri
       if (i + 1 < pRaw.length) {
         tokens.push({ kind: "lit", ch: pRaw[++i]! });
       } else {
-        tokens.push({ kind: "lit", ch });
+        // ESCAPE の文字で終わるパターンは、何にも一致しない。
+        return false;
       }
     } else if (ch === "%") {
       if (tokens.length === 0 || tokens[tokens.length - 1]!.kind !== "any") {
@@ -484,302 +501,7 @@ export function matchSqliteGlob(text: string, pattern: string): boolean {
   return pi === tokens.length;
 }
 
-// ---- 3. JSON パス抽出 (`json_extract` / `->` / `->>`) ----
-
-type JsonPathStep = { kind: "key"; key: string } | { kind: "index"; index: number };
-
-function parseJsonPath(pathStr: string, allowShorthand: boolean): JsonPathStep[] | null {
-  if (pathStr === "$") return [];
-  if (!pathStr.startsWith("$")) {
-    if (!allowShorthand) return null;
-    if (/^-?\d+$/.test(pathStr)) return [{ kind: "index", index: Number(pathStr) }];
-    return [{ kind: "key", key: pathStr }];
-  }
-  const steps: JsonPathStep[] = [];
-  let i = 1;
-  while (i < pathStr.length) {
-    const ch = pathStr[i]!;
-    if (ch === ".") {
-      i++;
-      if (i < pathStr.length && pathStr[i] === '"') {
-        i++;
-        let key = "";
-        while (i < pathStr.length && pathStr[i] !== '"') {
-          if (pathStr[i] === "\\" && i + 1 < pathStr.length) {
-            i++;
-          }
-          key += pathStr[i++];
-        }
-        if (i >= pathStr.length) return null;
-        i++;
-        steps.push({ kind: "key", key });
-      } else {
-        const start = i;
-        while (i < pathStr.length && pathStr[i] !== "." && pathStr[i] !== "[") i++;
-        if (i === start) return null;
-        steps.push({ kind: "key", key: pathStr.slice(start, i) });
-      }
-    } else if (ch === "[") {
-      i++;
-      const close = pathStr.indexOf("]", i);
-      if (close < 0) return null;
-      const inside = pathStr.slice(i, close).trim();
-      if (inside === "#") {
-        steps.push({ kind: "index", index: -1 });
-      } else if (/^#-\d+$/.test(inside)) {
-        steps.push({ kind: "index", index: Number(inside.slice(1)) });
-      } else if (/^\d+$/.test(inside)) {
-        steps.push({ kind: "index", index: Number(inside) });
-      } else {
-        return null;
-      }
-      i = close + 1;
-    } else {
-      return null;
-    }
-  }
-  return steps;
-}
-
-function traverseJson(root: unknown, steps: readonly JsonPathStep[]): { found: boolean; value: unknown } {
-  let cur: unknown = root;
-  for (const step of steps) {
-    if (cur === null || cur === undefined) return { found: false, value: undefined };
-    if (step.kind === "key") {
-      if (typeof cur !== "object" || Array.isArray(cur)) return { found: false, value: undefined };
-      const obj = cur as Record<string, unknown>;
-      if (!Object.prototype.hasOwnProperty.call(obj, step.key)) return { found: false, value: undefined };
-      cur = obj[step.key];
-    } else {
-      if (!Array.isArray(cur)) return { found: false, value: undefined };
-      const idx = step.index < 0 ? cur.length + step.index : step.index;
-      if (idx < 0 || idx >= cur.length) return { found: false, value: undefined };
-      cur = cur[idx];
-    }
-  }
-  return { found: true, value: cur };
-}
-
-function jsonValueToSql(v: unknown): SqlValue {
-  if (v === null || v === undefined) return null;
-  if (typeof v === "boolean") return sqlInt(v ? 1n : 0n);
-  if (typeof v === "number") {
-    if (Number.isInteger(v) && v >= -9007199254740991 && v <= 9007199254740991) {
-      return sqlInt(BigInt(v));
-    }
-    return sqlReal(v);
-  }
-  if (typeof v === "string") return sqlText(v);
-  return sqlText(JSON.stringify(v));
-}
-
-export function evalJsonArrow(op: "->" | "->>", lv: SqlValue, rv: SqlValue): SqlValue {
-  if (lv === null || rv === null) return null;
-  const jsonText = castToTextValue(lv);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch {
-    throw new SqlError("malformed JSON");
-  }
-  const pathStr = rv.tag === "int" ? `$[${rv.value.toString()}]` : castToTextValue(rv);
-  const steps = parseJsonPath(pathStr, true);
-  if (steps === null) throw new SqlError(`JSON path error near '${pathStr}'`);
-  const res = traverseJson(parsed, steps);
-  if (!res.found) return null;
-  if (op === "->") {
-    return sqlText(JSON.stringify(res.value));
-  }
-  return jsonValueToSql(res.value);
-}
-
-// ---- 4. スカラー組み込み関数 (約 55 関数) ----
-
-function formatPrintf(fmt: string, args: readonly SqlValue[]): string {
-  let out = "";
-  let argIdx = 0;
-  let i = 0;
-  const nextArg = (): SqlValue => (argIdx < args.length ? args[argIdx++]! : null);
-
-  while (i < fmt.length) {
-    if (fmt[i] !== "%") {
-      out += fmt[i++];
-      continue;
-    }
-    i++;
-    if (i >= fmt.length) break;
-    if (fmt[i] === "%") {
-      out += "%";
-      i++;
-      continue;
-    }
-    let leftAlign = false;
-    let plusSign = false;
-    let spaceSign = false;
-    let zeroPad = false;
-    let altForm = false;
-    while (i < fmt.length) {
-      const f = fmt[i]!;
-      if (f === "-") leftAlign = true;
-      else if (f === "+") plusSign = true;
-      else if (f === " ") spaceSign = true;
-      else if (f === "0") zeroPad = true;
-      else if (f === "#") altForm = true;
-      else break;
-      i++;
-    }
-    let width = 0;
-    if (fmt[i] === "*") {
-      const wv = nextArg();
-      width = wv === null ? 0 : Number(castToInt64(wv));
-      if (width < 0) {
-        leftAlign = true;
-        width = -width;
-      }
-      i++;
-    } else {
-      while (i < fmt.length && isAsciiDigit(fmt.charCodeAt(i))) {
-        width = width * 10 + (fmt.charCodeAt(i++) - 48);
-      }
-    }
-    let precision = -1;
-    if (fmt[i] === ".") {
-      i++;
-      if (fmt[i] === "*") {
-        const pv = nextArg();
-        precision = pv === null ? 0 : Number(castToInt64(pv));
-        i++;
-      } else {
-        precision = 0;
-        while (i < fmt.length && isAsciiDigit(fmt.charCodeAt(i))) {
-          precision = precision * 10 + (fmt.charCodeAt(i++) - 48);
-        }
-      }
-    }
-    while (i < fmt.length && (fmt[i] === "l" || fmt[i] === "h")) i++;
-    const spec = fmt[i++];
-    if (!spec) break;
-
-    const val = nextArg();
-    let formatted = "";
-
-    switch (spec) {
-      case "d":
-      case "i":
-      case "u": {
-        const iv = val === null ? 0n : castToInt64(val);
-        let digits: string;
-        let sign = "";
-        if (spec === "u") {
-          digits = BigInt.asUintN(64, iv).toString();
-        } else if (iv < 0n) {
-          sign = "-";
-          digits = (-iv).toString();
-        } else {
-          if (plusSign) sign = "+";
-          else if (spaceSign) sign = " ";
-          digits = iv.toString();
-        }
-        if (precision >= 0) {
-          digits = digits.padStart(precision, "0");
-          zeroPad = false;
-        }
-        if (zeroPad && !leftAlign && width > sign.length + digits.length) {
-          formatted = sign + digits.padStart(width - sign.length, "0");
-        } else {
-          formatted = sign + digits;
-        }
-        break;
-      }
-      case "x":
-      case "X":
-      case "o": {
-        const iv = val === null ? 0n : BigInt.asUintN(64, castToInt64(val));
-        const base = spec === "o" ? 8 : 16;
-        let digits = iv.toString(base);
-        if (spec === "X") digits = digits.toUpperCase();
-        const prefix =
-          altForm && iv !== 0n ? (spec === "o" ? "0" : spec === "X" ? "0X" : "0x") : "";
-        if (precision >= 0) {
-          digits = digits.padStart(precision, "0");
-          zeroPad = false;
-        }
-        if (zeroPad && !leftAlign && width > prefix.length + digits.length) {
-          formatted = prefix + digits.padStart(width - prefix.length, "0");
-        } else {
-          formatted = prefix + digits;
-        }
-        break;
-      }
-      case "f":
-      case "e":
-      case "E":
-      case "g":
-      case "G": {
-        const rv = val === null ? 0.0 : castToRealValue(val);
-        const prec = precision >= 0 ? precision : 6;
-        let body: string;
-        if (!Number.isFinite(rv)) {
-          body = rv === Infinity ? "Inf" : rv === -Infinity ? "-Inf" : "NaN";
-        } else if (spec === "f") {
-          body = rv.toFixed(Math.min(prec, 100));
-        } else if (spec === "e" || spec === "E") {
-          body = rv.toExponential(Math.min(prec, 100));
-          if (spec === "E") body = body.toUpperCase();
-        } else {
-          const p = Math.max(1, Math.min(prec, 100));
-          body = rv.toPrecision(p);
-          if (spec === "G") body = body.toUpperCase();
-        }
-        if (rv >= 0 && !body.startsWith("-")) {
-          if (plusSign) body = "+" + body;
-          else if (spaceSign) body = " " + body;
-        }
-        formatted = body;
-        break;
-      }
-      case "s":
-      case "z": {
-        let s = val === null ? "" : castToTextValue(val);
-        if (precision >= 0) s = Array.from(s).slice(0, precision).join("");
-        formatted = s;
-        break;
-      }
-      case "q":
-      case "Q": {
-        if (val === null) {
-          formatted = spec === "Q" ? "NULL" : "(NULL)";
-        } else {
-          const s = castToTextValue(val).replaceAll("'", "''");
-          formatted = spec === "Q" ? `'${s}'` : s;
-        }
-        break;
-      }
-      case "w": {
-        const s = val === null ? "" : castToTextValue(val).replaceAll('"', '""');
-        formatted = s;
-        break;
-      }
-      case "c": {
-        const s = val === null ? "" : castToTextValue(val);
-        formatted = Array.from(s)[0] ?? "";
-        break;
-      }
-      default:
-        formatted = `%${spec}`;
-        break;
-    }
-
-    if (width > formatted.length) {
-      const padChar =
-        zeroPad && !leftAlign && (spec === "f" || spec === "d" || spec === "i") ? "0" : " ";
-      const pad = padChar.repeat(width - formatted.length);
-      formatted = leftAlign ? formatted + pad : pad + formatted;
-    }
-    out += formatted;
-  }
-  return out;
-}
+// ---- 3. スカラー組み込み関数 ----
 
 /**
  * SQLite 組み込みスカラー関数を評価する。
@@ -794,7 +516,6 @@ export function evalScalarFunc(
 ): SqlValue {
   switch (name) {
     case "abs": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function abs()");
       const v = args[0]!;
       if (v === null) return null;
       if (v.tag === "int") {
@@ -808,7 +529,6 @@ export function evalScalarFunc(
     }
 
     case "sign": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function sign()");
       const v = args[0]!;
       if (v === null) return null;
       const num = applyAffinity(v, "NUMERIC");
@@ -819,9 +539,6 @@ export function evalScalarFunc(
     }
 
     case "round": {
-      if (args.length < 1 || args.length > 2) {
-        throw new SqlError("wrong number of arguments to function round()");
-      }
       const v = args[0]!;
       if (v === null) return null;
       let digits = 0;
@@ -831,20 +548,16 @@ export function evalScalarFunc(
         digits = Math.max(0, Math.min(30, Number(castToInt64(d))));
       }
       const r = castToRealValue(v);
-      if (!Number.isFinite(r)) return sqlReal(r);
+      // これより大きい値には小数部がない。
+      if (Math.abs(r) > 4503599627370496) return sqlReal(r);
       if (digits === 0) {
         const res = r >= 0 ? Math.floor(r + 0.5) : Math.ceil(r - 0.5);
         return sqlReal(res === 0 ? 0.0 : res);
       }
-      if (Math.abs(r) > 4.503599627370496e15) return sqlReal(r);
-      const factor = Math.pow(10, digits);
-      const scaled = r * factor;
-      const rounded = scaled >= 0 ? Math.floor(scaled + 0.5) : Math.ceil(scaled - 0.5);
-      return sqlReal(rounded / factor);
+      return sqlReal(roundReal(r, digits));
     }
 
     case "coalesce": {
-      if (args.length < 2) throw new SqlError("wrong number of arguments to function coalesce()");
       for (const a of args) {
         if (a !== null) return a;
       }
@@ -852,12 +565,10 @@ export function evalScalarFunc(
     }
 
     case "ifnull": {
-      if (args.length !== 2) throw new SqlError("wrong number of arguments to function ifnull()");
       return args[0] !== null ? args[0]! : args[1]!;
     }
 
     case "nullif": {
-      if (args.length !== 2) throw new SqlError("wrong number of arguments to function nullif()");
       const a = args[0]!;
       const b = args[1]!;
       if (a === null) return null;
@@ -865,19 +576,17 @@ export function evalScalarFunc(
       return compareValues(a, b, collation) === 0 ? null : a;
     }
 
+    case "if":
     case "iif": {
-      if (args.length !== 3) throw new SqlError("wrong number of arguments to function iif()");
-      const cond = toSqliteBool(args[0]!);
-      return cond === true ? args[1]! : args[2]!;
+      for (let i = 0; i + 1 < args.length; i += 2) if (toSqliteBool(args[i]!) === true) return args[i + 1]!;
+      return args.length % 2 === 1 ? args[args.length - 1]! : null;
     }
 
     case "typeof": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function typeof()");
       return sqlText(typeofValue(args[0]!));
     }
 
     case "length": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function length()");
       const v = args[0]!;
       if (v === null) return null;
       if (v.tag === "blob") return sqlInt(BigInt(v.value.byteLength));
@@ -895,7 +604,6 @@ export function evalScalarFunc(
     }
 
     case "octet_length": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function octet_length()");
       const v = args[0]!;
       if (v === null) return null;
       if (v.tag === "blob") return sqlInt(BigInt(v.value.byteLength));
@@ -903,14 +611,12 @@ export function evalScalarFunc(
     }
 
     case "lower": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function lower()");
       const v = args[0]!;
       if (v === null) return null;
       return sqlText(asciiFold(castToTextValue(v)));
     }
 
     case "upper": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function upper()");
       const v = args[0]!;
       if (v === null) return null;
       return sqlText(asciiUpper(castToTextValue(v)));
@@ -918,9 +624,6 @@ export function evalScalarFunc(
 
     case "substr":
     case "substring": {
-      if (args.length < 2 || args.length > 3) {
-        throw new SqlError(`wrong number of arguments to function ${name}()`);
-      }
       const v = args[0]!;
       const startArg = args[1]!;
       const lenArg = args.length === 3 ? args[2]! : undefined;
@@ -985,9 +688,6 @@ export function evalScalarFunc(
     case "trim":
     case "ltrim":
     case "rtrim": {
-      if (args.length < 1 || args.length > 2) {
-        throw new SqlError(`wrong number of arguments to function ${name}()`);
-      }
       const v = args[0]!;
       if (v === null) return null;
       if (args.length === 2 && args[1] === null) return null;
@@ -1005,7 +705,6 @@ export function evalScalarFunc(
     }
 
     case "replace": {
-      if (args.length !== 3) throw new SqlError("wrong number of arguments to function replace()");
       if (args[0] === null || args[1] === null || args[2] === null) return null;
       const src = castToTextValue(args[0]!);
       const find = castToTextValue(args[1]!);
@@ -1015,7 +714,6 @@ export function evalScalarFunc(
     }
 
     case "instr": {
-      if (args.length !== 2) throw new SqlError("wrong number of arguments to function instr()");
       const hay = args[0]!;
       const needle = args[1]!;
       if (hay === null || needle === null) return null;
@@ -1050,23 +748,19 @@ export function evalScalarFunc(
 
     case "printf":
     case "format": {
-      if (args.length < 1) throw new SqlError(`wrong number of arguments to function ${name}()`);
-      const fmtArg = args[0]!;
+      const fmtArg = args[0] ?? null;
       if (fmtArg === null) return null;
-      return sqlText(formatPrintf(castToTextValue(fmtArg), args.slice(1)));
+      const text = formatPrintf(castToTextValue(fmtArg), args.slice(1));
+      return text === null ? null : sqlText(text);
     }
 
     case "hex": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function hex()");
       const v = args[0]!;
       if (v === null) return sqlText("");
       return sqlText(bytesToUpperHex(castToBlobValue(v)));
     }
 
     case "unhex": {
-      if (args.length < 1 || args.length > 2) {
-        throw new SqlError("wrong number of arguments to function unhex()");
-      }
       if (args[0] === null || (args.length === 2 && args[1] === null)) return null;
       const src = castToTextValue(args[0]!);
       const ignore = args.length === 2 ? new Set(castToTextValue(args[1]!)) : null;
@@ -1097,16 +791,13 @@ export function evalScalarFunc(
     }
 
     case "quote": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function quote()");
       const v = args[0]!;
       if (v === null) return sqlText("NULL");
       switch (v.tag) {
         case "int":
           return sqlText(v.value.toString());
         case "real":
-          if (v.value === Infinity) return sqlText("9.0e+999");
-          if (v.value === -Infinity) return sqlText("-9.0e+999");
-          return sqlText(formatSqliteReal(v.value));
+          return sqlText(quoteReal(v.value));
         case "text":
           return sqlText(`'${v.value.replaceAll("'", "''")}'`);
         case "blob":
@@ -1115,7 +806,6 @@ export function evalScalarFunc(
     }
 
     case "unicode": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function unicode()");
       const v = args[0]!;
       if (v === null) return null;
       const s = castToTextValue(v);
@@ -1139,8 +829,14 @@ export function evalScalarFunc(
       return sqlText(out);
     }
 
+    case "random":
+    case "randomblob":
+    case "changes":
+    case "total_changes":
+    case "last_insert_rowid":
+      return evalConnectionFunc(name, args, ctx, castToInt64);
+
     case "zeroblob": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function zeroblob()");
       const v = args[0]!;
       if (v === null) return sqlBlob(new Uint8Array(0));
       const n = Number(castToInt64(v));
@@ -1153,7 +849,6 @@ export function evalScalarFunc(
     case "max": {
       // スカラー版の min(a, b, ...) / max(a, b, ...): いずれかが NULL なら NULL。
       // SQLite func.c の (cmp ^ mask) < 0 規則により、同値タイ時は min が後続採用 (cmp <= 0)、max が先頭維持 (cmp > 0)。
-      if (args.length < 2) throw new SqlError(`wrong number of arguments to function ${name}()`);
       let best = args[0]!;
       if (best === null) return null;
       for (let i = 1; i < args.length; i++) {
@@ -1166,9 +861,6 @@ export function evalScalarFunc(
     }
 
     case "like": {
-      if (args.length < 2 || args.length > 3) {
-        throw new SqlError("wrong number of arguments to function like()");
-      }
       const pat = args[0]!;
       const txt = args[1]!;
       const esc = args.length === 3 ? args[2]! : undefined;
@@ -1185,7 +877,6 @@ export function evalScalarFunc(
     }
 
     case "glob": {
-      if (args.length !== 2) throw new SqlError("wrong number of arguments to function glob()");
       const pat = args[0]!;
       const txt = args[1]!;
       if (pat === null || txt === null) return null;
@@ -1193,6 +884,7 @@ export function evalScalarFunc(
     }
 
     case "concat": {
+      if (args.length < 1) throw new SqlError("wrong number of arguments to function concat()");
       let out = "";
       for (const a of args) {
         if (a !== null) out += castToTextValue(a);
@@ -1201,7 +893,6 @@ export function evalScalarFunc(
     }
 
     case "concat_ws": {
-      if (args.length < 1) throw new SqlError("wrong number of arguments to function concat_ws()");
       const sepArg = args[0]!;
       if (sepArg === null) return null;
       const sep = castToTextValue(sepArg);
@@ -1213,104 +904,6 @@ export function evalScalarFunc(
       return sqlText(parts.join(sep));
     }
 
-    case "json_extract": {
-      if (args.length < 2) throw new SqlError("wrong number of arguments to function json_extract()");
-      const docArg = args[0]!;
-      if (docArg === null) return null;
-      let root: unknown;
-      try {
-        root = JSON.parse(castToTextValue(docArg));
-      } catch {
-        throw new SqlError("malformed JSON");
-      }
-      if (args.length === 2) {
-        const pArg = args[1]!;
-        if (pArg === null) return null;
-        const pathStr = castToTextValue(pArg);
-        const steps = parseJsonPath(pathStr, false);
-        if (steps === null) throw new SqlError(`JSON path error near '${pathStr}'`);
-        const res = traverseJson(root, steps);
-        return res.found ? jsonValueToSql(res.value) : null;
-      }
-      const arr: unknown[] = [];
-      for (let i = 1; i < args.length; i++) {
-        const pArg = args[i]!;
-        if (pArg === null) {
-          arr.push(null);
-          continue;
-        }
-        const pathStr = castToTextValue(pArg);
-        const steps = parseJsonPath(pathStr, false);
-        if (steps === null) throw new SqlError(`JSON path error near '${pathStr}'`);
-        const res = traverseJson(root, steps);
-        arr.push(res.found ? res.value : null);
-      }
-      return sqlText(JSON.stringify(arr));
-    }
-
-    case "json_type": {
-      if (args.length < 1 || args.length > 2) {
-        throw new SqlError("wrong number of arguments to function json_type()");
-      }
-      if (args[0] === null) return null;
-      let root: unknown;
-      try {
-        root = JSON.parse(castToTextValue(args[0]!));
-      } catch {
-        throw new SqlError("malformed JSON");
-      }
-      let target = root;
-      if (args.length === 2) {
-        if (args[1] === null) return null;
-        const steps = parseJsonPath(castToTextValue(args[1]!), false);
-        if (steps === null) throw new SqlError("JSON path error");
-        const res = traverseJson(root, steps);
-        if (!res.found) return null;
-        target = res.value;
-      }
-      if (target === null) return sqlText("null");
-      if (typeof target === "boolean") return sqlText(target ? "true" : "false");
-      if (typeof target === "number") return sqlText(Number.isInteger(target) ? "integer" : "real");
-      if (typeof target === "string") return sqlText("text");
-      if (Array.isArray(target)) return sqlText("array");
-      return sqlText("object");
-    }
-
-    case "json_valid": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function json_valid()");
-      if (args[0] === null) return null;
-      try {
-        JSON.parse(castToTextValue(args[0]!));
-        return sqlInt(1n);
-      } catch {
-        return sqlInt(0n);
-      }
-    }
-
-    case "json_array_length": {
-      if (args.length < 1 || args.length > 2) {
-        throw new SqlError("wrong number of arguments to function json_array_length()");
-      }
-      if (args[0] === null) return null;
-      let root: unknown;
-      try {
-        root = JSON.parse(castToTextValue(args[0]!));
-      } catch {
-        throw new SqlError("malformed JSON");
-      }
-      let target = root;
-      if (args.length === 2) {
-        if (args[1] === null) return null;
-        const steps = parseJsonPath(castToTextValue(args[1]!), false);
-        if (steps === null) throw new SqlError("JSON path error");
-        const res = traverseJson(root, steps);
-        if (!res.found) return null;
-        target = res.value;
-      }
-      if (!Array.isArray(target)) return sqlInt(0n);
-      return sqlInt(BigInt(target.length));
-    }
-
     case "current_date":
     case "current_time":
     case "current_timestamp":
@@ -1320,84 +913,47 @@ export function evalScalarFunc(
     case "julianday":
     case "unixepoch":
     case "strftime":
-      return evalTimeFunc(name, args, ctx.nowMs);
+      return evalTimeFunc(name, args, ctx.nowMs, ctx.pureIn);
     case "timediff": {
-      if (args.length !== 2) throw new SqlError("wrong number of arguments to function timediff()");
-      return evalTimeFunc(name, args, ctx.nowMs);
+      return evalTimeFunc(name, args, ctx.nowMs, ctx.pureIn);
     }
 
     case "ceil":
-    case "ceiling": {
-      if (args.length !== 1) throw new SqlError(`wrong number of arguments to function ${name}()`);
-      if (args[0] === null) return null;
-      return sqlReal(Math.ceil(castToRealValue(args[0]!)));
-    }
-    case "floor": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function floor()");
-      if (args[0] === null) return null;
-      return sqlReal(Math.floor(castToRealValue(args[0]!)));
-    }
+    case "ceiling":
+    case "floor":
     case "trunc": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function trunc()");
-      if (args[0] === null) return null;
-      return sqlReal(Math.trunc(castToRealValue(args[0]!)));
-    }
-    case "sqrt": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function sqrt()");
-      if (args[0] === null) return null;
-      const r = castToRealValue(args[0]!);
-      return r < 0 ? null : sqlReal(Math.sqrt(r));
+      const v = numericArg(args[0]!);
+      // INTEGER は REAL にせずそのまま返す。
+      if (v === null || v.tag === "int") return v;
+      return sqlReal((name === "floor" ? Math.floor : name === "trunc" ? Math.trunc : Math.ceil)(v.value));
     }
     case "pow":
-    case "power": {
-      if (args.length !== 2) throw new SqlError(`wrong number of arguments to function ${name}()`);
-      if (args[0] === null || args[1] === null) return null;
-      return sqlReal(Math.pow(castToRealValue(args[0]!), castToRealValue(args[1]!)));
+    case "power":
+    case "mod":
+    case "atan2": {
+      const x = mathArg(args[0]!);
+      const y = mathArg(args[1]!);
+      if (x === null || y === null) return null;
+      if (name === "mod") return sqlReal(x % y);
+      if (name === "atan2") return sqlReal(Math.atan2(x, y));
+      // C の pow() は、1 の累乗と、-1 の ±∞ 乗を 1 にする。JS は NaN にする。
+      return sqlReal(x === 1 || (x === -1 && Math.abs(y) === Infinity) ? 1 : Math.pow(x, y));
     }
-    case "mod": {
-      if (args.length !== 2) throw new SqlError("wrong number of arguments to function mod()");
-      if (args[0] === null || args[1] === null) return null;
-      const b = castToRealValue(args[1]!);
-      if (b === 0) return null;
-      return sqlReal(castToRealValue(args[0]!) % b);
-    }
-    case "ln": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function ln()");
-      if (args[0] === null) return null;
-      const r = castToRealValue(args[0]!);
-      return r <= 0 ? null : sqlReal(Math.log(r));
-    }
-    case "log10": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function log10()");
-      if (args[0] === null) return null;
-      const r = castToRealValue(args[0]!);
-      return r <= 0 ? null : sqlReal(Math.log10(r));
-    }
-    case "log2": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function log2()");
-      if (args[0] === null) return null;
-      const r = castToRealValue(args[0]!);
-      return r <= 0 ? null : sqlReal(Math.log2(r));
-    }
+    case "ln":
+    case "log10":
+    case "log2":
     case "log": {
-      if (args.length < 1 || args.length > 2) {
-        throw new SqlError("wrong number of arguments to function log()");
-      }
-      if (args[0] === null || (args.length === 2 && args[1] === null)) return null;
-      if (args.length === 1) {
-        const r = castToRealValue(args[0]!);
-        return r <= 0 ? null : sqlReal(Math.log10(r));
-      }
-      const base = castToRealValue(args[0]!);
-      const x = castToRealValue(args[1]!);
-      if (base <= 0 || base === 1 || x <= 0) return null;
-      return sqlReal(Math.log(x) / Math.log(base));
+      const two = name === "log" && args.length === 2;
+      const x = mathArg(args[0]!);
+      if (x === null || x <= 0) return null;
+      if (!two) return sqlReal((name === "ln" ? Math.log : name === "log2" ? Math.log2 : Math.log10)(x));
+      // log(B, X)。SQLite は B が 1 以下なら NULL を返す。
+      const base = Math.log(x);
+      const y = args[1] === null ? 0 : castToRealValue(args[1]!);
+      return base <= 0 || y <= 0 ? null : sqlReal(Math.log(y) / base);
     }
-    case "exp": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function exp()");
-      if (args[0] === null) return null;
-      return sqlReal(Math.exp(castToRealValue(args[0]!)));
-    }
+    case "sqrt":
+    case "exp":
     case "sin":
     case "cos":
     case "tan":
@@ -1410,115 +966,117 @@ export function evalScalarFunc(
     case "asinh":
     case "acosh":
     case "atanh": {
-      if (args.length !== 1) throw new SqlError(`wrong number of arguments to function ${name}()`);
-      if (args[0] === null) return null;
-      const r = castToRealValue(args[0]!);
-      return sqlReal((Math[name as "sin"] as (x: number) => number)(r));
-    }
-    case "atan2": {
-      if (args.length !== 2) throw new SqlError("wrong number of arguments to function atan2()");
-      if (args[0] === null || args[1] === null) return null;
-      return sqlReal(Math.atan2(castToRealValue(args[0]!), castToRealValue(args[1]!)));
+      const x = mathArg(args[0]!);
+      return x === null ? null : sqlReal(Math[name](x));
     }
     case "pi": {
-      if (args.length !== 0) throw new SqlError("wrong number of arguments to function pi()");
       return sqlReal(Math.PI);
     }
-    case "radians": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function radians()");
-      if (args[0] === null) return null;
-      return sqlReal((castToRealValue(args[0]!) * Math.PI) / 180);
-    }
+    case "radians":
     case "degrees": {
-      if (args.length !== 1) throw new SqlError("wrong number of arguments to function degrees()");
-      if (args[0] === null) return null;
-      return sqlReal((castToRealValue(args[0]!) * 180) / Math.PI);
+      const x = mathArg(args[0]!);
+      return x === null ? null : sqlReal(x * (name === "radians" ? Math.PI / 180 : 180 / Math.PI));
     }
     case "likelihood":
     case "likely":
     case "unlikely": {
-      if (args.length < 1) throw new SqlError(`wrong number of arguments to function ${name}()`);
       return args[0]!;
     }
     case "sqlite_version":
       return sqlText("3.46.0");
 
+    case PLAIN_TEXT_FUNC:
+      return withoutSubtype(args[0]!);
+
     default:
+      if (jsonFuncArity(name)) return evalJsonFunc(name, args, castToInt64);
       throw new SqlError(`no such function: ${name}`);
   }
 }
 
+/** 引数の数。[最小, 最大]。SQLite は数の違いを、行を読む前 (文の準備) に誤りとする。 */
+const SCALAR_FUNC_ARITY: Readonly<Record<string, readonly [number, number]>> = {
+  abs: [1, 1],
+  sign: [1, 1],
+  round: [1, 2],
+  coalesce: [2, Infinity],
+  ifnull: [2, 2],
+  nullif: [2, 2],
+  if: [2, Infinity],
+  iif: [2, Infinity],
+  typeof: [1, 1],
+  length: [1, 1],
+  octet_length: [1, 1],
+  lower: [1, 1],
+  upper: [1, 1],
+  substr: [2, 3],
+  substring: [2, 3],
+  trim: [1, 2],
+  ltrim: [1, 2],
+  rtrim: [1, 2],
+  replace: [3, 3],
+  instr: [2, 2],
+  printf: [0, Infinity],
+  format: [0, Infinity],
+  hex: [1, 1],
+  unhex: [1, 2],
+  quote: [1, 1],
+  unicode: [1, 1],
+  char: [0, Infinity],
+  zeroblob: [1, 1],
+  random: [0, 0],
+  randomblob: [1, 1],
+  changes: [0, 0],
+  total_changes: [0, 0],
+  last_insert_rowid: [0, 0],
+  min: [1, Infinity],
+  max: [1, Infinity],
+  like: [2, 3],
+  glob: [2, 2],
+  concat: [1, Infinity],
+  concat_ws: [2, Infinity],
+  ...Object.fromEntries(JSON_SCALAR_FUNCS.map((n) => [n, jsonFuncArity(n)!])),
+  ...Object.fromEntries([...TIME_FUNCS].map((n) => [n, n === "timediff" ? ([2, 2] as const) : ([0, Infinity] as const)])),
+  ceil: [1, 1],
+  ceiling: [1, 1],
+  floor: [1, 1],
+  trunc: [1, 1],
+  sqrt: [1, 1],
+  pow: [2, 2],
+  power: [2, 2],
+  mod: [2, 2],
+  ln: [1, 1],
+  log10: [1, 1],
+  log2: [1, 1],
+  log: [1, 2],
+  exp: [1, 1],
+  sin: [1, 1],
+  cos: [1, 1],
+  tan: [1, 1],
+  asin: [1, 1],
+  acos: [1, 1],
+  atan: [1, 1],
+  sinh: [1, 1],
+  cosh: [1, 1],
+  tanh: [1, 1],
+  asinh: [1, 1],
+  acosh: [1, 1],
+  atanh: [1, 1],
+  atan2: [2, 2],
+  pi: [0, 0],
+  radians: [1, 1],
+  degrees: [1, 1],
+  likelihood: [2, 2],
+  likely: [1, 1],
+  unlikely: [1, 1],
+  sqlite_version: [0, 0],
+};
+
 /** サポート済みスカラー関数名セット (Binder の静的検査でも参照できる)。 */
-export const KNOWN_SCALAR_FUNCS = new Set<string>([
-  "abs",
-  "sign",
-  "round",
-  "coalesce",
-  "ifnull",
-  "nullif",
-  "iif",
-  "typeof",
-  "length",
-  "octet_length",
-  "lower",
-  "upper",
-  "substr",
-  "substring",
-  "trim",
-  "ltrim",
-  "rtrim",
-  "replace",
-  "instr",
-  "printf",
-  "format",
-  "hex",
-  "unhex",
-  "quote",
-  "unicode",
-  "char",
-  "zeroblob",
-  "min",
-  "max",
-  "like",
-  "glob",
-  "concat",
-  "concat_ws",
-  "json_extract",
-  "json_type",
-  "json_valid",
-  "json_array_length",
-  ...TIME_FUNCS,
-  "ceil",
-  "ceiling",
-  "floor",
-  "trunc",
-  "sqrt",
-  "pow",
-  "power",
-  "mod",
-  "ln",
-  "log10",
-  "log2",
-  "log",
-  "exp",
-  "sin",
-  "cos",
-  "tan",
-  "asin",
-  "acos",
-  "atan",
-  "sinh",
-  "cosh",
-  "tanh",
-  "asinh",
-  "acosh",
-  "atanh",
-  "atan2",
-  "pi",
-  "radians",
-  "degrees",
-  "likelihood",
-  "likely",
-  "unlikely",
-  "sqlite_version",
-]);
+export const KNOWN_SCALAR_FUNCS: ReadonlySet<string> = new Set(Object.keys(SCALAR_FUNC_ARITY));
+
+/** 引数の数が合うか。知らない関数は false。 */
+export function acceptsArgCount(name: string, count: number): boolean {
+  const range = Object.hasOwn(SCALAR_FUNC_ARITY, name) ? SCALAR_FUNC_ARITY[name] : undefined;
+  return range !== undefined && count >= range[0] && count <= range[1];
+}

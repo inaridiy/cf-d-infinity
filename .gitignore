@@ -6,6 +6,8 @@ lib/
 specs/.tools
 specs/traces/
 packages/cf-d-infinity/test/slt/**/*.test
+packages/cf-d-infinity/test/sqlite-tcl/.src/
+packages/cf-d-infinity/test/sqlite-tcl/.cache/
 specs/_apalache-out/
 specs/tmp/
 packages/cf-d-infinity/bench/results/*.history.json.gz

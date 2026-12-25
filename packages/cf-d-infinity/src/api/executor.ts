@@ -106,8 +106,7 @@ function engineFor(client: TxnClient, opts: EngineExecutorOptions) {
 }
 
 /**
- * 実行層の結果の last_insert_rowid (SQLite の sqlite3_last_insert_rowid)。
- * 挿入のない文や WITHOUT ROWID 表では null (D1 は meta.last_row_id を 0、Hrana は last_insert_rowid を null にする)。
+ * この文が最後に入れた行の rowid。挿入のない文や WITHOUT ROWID 表では null。
  */
 export function lastInsertRowidOf(res: SqlQueryResult): bigint | null {
   const id = (res as { readonly lastInsertRowid?: bigint | number | null }).lastInsertRowid;
@@ -123,7 +122,8 @@ async function run(engine: SqlEngine, stmt: WireStatement, session: SessionTxnCl
     columns: res.columns,
     rows: res.rows,
     changes: res.changes ?? 0,
-    lastInsertRowid: lastInsertRowidOf(res),
+    // 行を入れなかった文は、同じ接続の前の値を持ち越す (SQL の last_insert_rowid() と同じ値)。
+    lastInsertRowid: lastInsertRowidOf(res) ?? engine.lastInsertRowid,
     durationMs: Math.max(0, runtime.now() - started),
     bookmark: session.bookmark,
   };

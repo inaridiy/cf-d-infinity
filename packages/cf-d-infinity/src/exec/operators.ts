@@ -2,12 +2,13 @@
 //
 // 設計:
 // - `coprocessor.ts` の共有同期カーネル (`filterBatchSync`, `projectBatchSync`, `SyncHashAggState`,
-//   `SyncTopNState`, `compareOrderByKeys`) をそのまま再利用し、非同期サブクエリを含む場合のみ
+//   `SyncTopNState`) をそのまま再利用し、非同期サブクエリを含む場合のみ
 //   `evalExprAsync` へフォールバックする。
 // - `PhysicalCoprocessorScan` は `txn.hasStagedWritesIn(spans)` が false のとき `txn.execCoprocessor` で
 //   RegionDO へ押し下げ実行し、対象区間内に未確定書込があるとき (RYOW) のみ `fallbackPlan` へ切替える。
 // - 非相関サブクエリは 1 クエリ実行内でメモ化し、相関サブクエリは `outerRows` を渡して行ごとに評価する。
 
+import { canEvalOnRegion } from "../sql/connection-funcs";
 import {
   DEFAULT_BATCH_SIZE,
   emptyBatch,
@@ -54,6 +55,7 @@ import {
 import type { IndexSchema, KeySpan, KvEntry, TableSchema, TxnHandle } from "../contracts/phase1";
 import { ResourceLimitError, SqlError } from "../errors";
 import {
+  compareOrderByKeys,
   compareValues,
   sqlInt,
   sqlNull,
@@ -63,6 +65,8 @@ import {
   type SqlValue,
 } from "../value";
 import {
+  aggCallExprs,
+  aggInputExprs,
   applyComparisonAffinity,
   comparisonAffinity,
   compareWithAffinity,
@@ -78,6 +82,7 @@ import {
   type SubqueryRunner,
 } from "../sql/expr";
 import { castToRealValue } from "../sql/functions";
+import { jsonTableRows } from "../sql/json";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
 import { dedupeSortedKeys, normalizeSpans } from "../sql/optimizer-spans";
 import type { JoinLookupTarget, LogicalPlan, OrderByItem, PhysicalPlan, V2CoprocessorPlan } from "../sql/plan";
@@ -87,7 +92,6 @@ import {
   SyncHashAggState,
   SyncTopNState,
   buildDataRowKeyFromIndexEntry,
-  compareOrderByKeys,
   decodeIndexCoveringRow,
   estimateRowBytes,
   filterBatchSync,
@@ -109,7 +113,8 @@ export interface ExecRuntime {
   readonly outerRows?: readonly (readonly SqlValue[])[];
   readonly optOptions?: OptimizeOptions;
   readonly maxMemoryBytes?: number;
-  readonly uncorrelatedCache?: Map<LogicalPlan, UncorrelatedCacheEntry>;
+  /** 文の中で 1 度だけ実行するものの結果。相関のない副問い合わせは計画で、乱数を含む CTE は番号 (`Shared.key`) で引く。 */
+  readonly uncorrelatedCache?: Map<LogicalPlan | number, UncorrelatedCacheEntry>;
   /** 再帰 CTE の腕が読む作業表の行 (`workId` ごと)。 */
   readonly workTables?: ReadonlyMap<number, readonly SqlValue[][]>;
   /** 再帰 CTE の腕の中で、展開をまたいで使い回すもの (計画の節ごとのハッシュ表や行)。 */
@@ -118,7 +123,7 @@ export interface ExecRuntime {
 
 /** `ExecRuntime` から `EvalContext` (非相関サブクエリキャッシュ統合済み) を構築する。 */
 export function buildEvalContext(rt: ExecRuntime): EvalContext {
-  const cache = rt.uncorrelatedCache ?? new Map<LogicalPlan, UncorrelatedCacheEntry>();
+  const cache = rt.uncorrelatedCache ?? new Map<LogicalPlan | number, UncorrelatedCacheEntry>();
   const subqueryRunner: SubqueryRunner = {
     async runSubquery(
       query: LogicalPlan,
@@ -166,6 +171,7 @@ export function buildEvalContext(rt: ExecRuntime): EvalContext {
     params: rt.params,
     outerRows: rt.outerRows,
     nowMs: rt.nowMs,
+    connection: rt.optOptions?.connection,
     subqueryRunner,
   };
 }
@@ -669,7 +675,7 @@ class TableScanOperator implements BatchOperator {
         if (!this.plan.exactHeaderMatched) {
           if (!matchesDataHeader(entry.key, this.plan.table.tableId, 0)) continue;
         }
-        estBytes += estimateHydratedRowBytes(decodeRawRow(entry.value), entry.value.byteLength, this.plan.outputSlots);
+        estBytes += estimateHydratedRowBytes(this.plan.table, decodeRawRow(entry.value), entry.value.byteLength, this.plan.outputSlots);
         rawEntries.push(entry);
       }
       if (rawEntries.length === 0) break;
@@ -761,6 +767,8 @@ class IndexScanOperator implements BatchOperator {
  * 束ねて Region ごとに 1 RPC で読む (DistributedTxnHandle の 1 RPC あたりの上限と揃える)。
  */
 export const INDEX_LOOKUP_BATCH_SIZE = 256;
+/** 上位 K 件で止まる索引引きが、索引の項目を K より余分に読む行数の下限。 */
+const INDEX_LOOKUP_SPARE_ROWS = 4;
 
 /**
  * 索引区間群または unique 厳密点キー列から、対応する本体データ行キー (`d/...`) を走査順に返す共有ストリーム。
@@ -778,8 +786,8 @@ async function* streamIndexDataKeys(
   rt: ExecRuntime,
   exactLimit?: number,
   pointWindow = INDEX_LOOKUP_BATCH_SIZE,
-  /** 上位がこの行数で止まる見込み。残余条件で落ちる行があれば、続きを普通のページで読む。 */
-  firstPageRows?: number,
+  /** 途中で止まることの多い走査の、最初のページの行数 (CoprocessorPlanBase.pageRows)。 */
+  pageRows?: number,
 ): AsyncGenerator<Uint8Array> {
   if (exactLimit !== undefined && exactLimit <= 0) return;
   let remaining = exactLimit;
@@ -809,8 +817,7 @@ async function* streamIndexDataKeys(
       exactHeaderMatched,
       outputSlots: [],
       reverse,
-      ...(exactLimit !== undefined ? { limit: exactLimit } : {}),
-      ...(firstPageRows !== undefined ? { firstPageRows } : {}),
+      ...(exactLimit !== undefined ? { limit: exactLimit } : pageRows !== undefined ? { pageRows } : {}),
       maxMemoryBytes: rt.maxMemoryBytes,
       params: rt.params,
       nowMs: rt.nowMs,
@@ -833,7 +840,7 @@ async function* streamIndexDataKeys(
   for (let i = 0; i < spans.length; i++) {
     const sp = reverse ? spans[spans.length - 1 - i]! : spans[i]!;
     const scanOpts =
-      remaining !== undefined && exactHeaderMatched ? { reverse, limit: remaining } : { reverse };
+      remaining !== undefined && exactHeaderMatched ? { reverse, limit: remaining } : { reverse, ...(pageRows !== undefined ? { pageRows } : {}) };
     for await (const entry of rt.txn.scanKv(sp, scanOpts)) {
       if (!exactHeaderMatched && index.kind === "local") {
         if (!matchesDataHeader(entry.key, table.tableId, index.indexId)) continue;
@@ -848,6 +855,8 @@ class IndexLookupOperator implements BatchOperator {
   private keyIter: AsyncGenerator<Uint8Array> | null = null;
   private pendingPairs: { readonly key: Uint8Array; readonly value: Uint8Array; readonly estBytes: number }[] = [];
   private readonly ctx: EvalContext;
+  /** これまでに本体を読んだ回数。上位 K 件のヒントで束を小さく始めたとき、束を広げるのに使う。 */
+  private pulls = 0;
 
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "index_lookup" }>,
@@ -860,6 +869,7 @@ class IndexLookupOperator implements BatchOperator {
     if (this.keyIter) await this.keyIter.return(undefined);
     this.keyIter = null;
     this.pendingPairs = [];
+    this.pulls = 0;
   }
 
   /** 索引を走査順に進め、当たった行キーを最大 max 件集める。空なら索引の終わり。 */
@@ -874,9 +884,10 @@ class IndexLookupOperator implements BatchOperator {
         this.plan.reverse,
         this.rt,
         this.plan.exactLimit,
-        undefined,
-        // 残余条件で数行落ちても 1 ページで済むように、要る数より少し多く取る。
-        this.plan.topKHint !== undefined ? this.plan.topKHint + (this.plan.topKHint >> 2) + 4 : undefined,
+        INDEX_LOOKUP_BATCH_SIZE,
+        // 上位 K 件で止まる走査は、索引の項目を先読みしない。残余の条件で数行落ちても 1 ページで済むように少し多く取り、
+        // 足りなければ続きのページを 4 倍ずつ大きくするので、読む行は K に比例する。
+        this.plan.topKHint !== undefined ? this.plan.topKHint + (this.plan.topKHint >> 2) + INDEX_LOOKUP_SPARE_ROWS : undefined,
       );
     }
     const keys: Uint8Array[] = [];
@@ -897,19 +908,26 @@ class IndexLookupOperator implements BatchOperator {
       (this.plan.topKHint !== undefined
         ? Math.max(1, this.plan.topKHint + 1)
         : INDEX_LOOKUP_BATCH_SIZE);
-    const batchTarget = Math.min(DEFAULT_BATCH_SIZE, hintBatchCap);
+    // 上位 K 件のヒントがあれば、K 行そろったところで一度返す (上の TopN が、足りるかどうかを決める)。
+    const batchTarget = Math.min(DEFAULT_BATCH_SIZE, this.plan.exactLimit ?? Math.max(1, this.plan.topKHint ?? INDEX_LOOKUP_BATCH_SIZE));
     while (rows.length < batchTarget && (rows.length === 0 || emittedBytes < budget)) {
       if (this.pendingPairs.length === 0) {
         // 本体行の batchGet 自体は Region 側 1 MiB 応答上限と TOAST ポインタ (29B) で小さく収まるため、
         // 小行 256 件 (または上位 TopN の有界ヒント幅) を 1 RPC でまとめ読みしつつ、水和束 (sub) だけを budget 以下に切る。
-        const pullLimit = Math.min(INDEX_LOOKUP_BATCH_SIZE, hintBatchCap, batchTarget - rows.length);
+        // 残余の条件が行を落とすと、ヒントの件数ちょうどでは足りず、足りない分を 1 件ずつ読み足す往復が続く。
+        // 読むたびに束を倍にして、往復の数を、読む行の数の対数に抑える (読み過ぎは高々 2 倍)。
+        const pullLimit =
+          this.plan.exactLimit !== undefined || this.plan.topKHint === undefined
+            ? Math.min(INDEX_LOOKUP_BATCH_SIZE, hintBatchCap, batchTarget - rows.length)
+            : Math.min(INDEX_LOOKUP_BATCH_SIZE, hintBatchCap * 2 ** Math.min(this.pulls, 8));
+        this.pulls++;
         const dataKeys = await this.pullDataKeys(pullLimit);
         if (dataKeys.length === 0) break;
         const rawRows = await this.rt.txn.batchGet(dataKeys);
         for (let i = 0; i < rawRows.length; i++) {
           const rawRow = rawRows[i];
           if (!rawRow) continue;
-          const estBytes = estimateHydratedRowBytes(decodeRawRow(rawRow), rawRow.byteLength, this.plan.outputSlots);
+          const estBytes = estimateHydratedRowBytes(this.plan.table, decodeRawRow(rawRow), rawRow.byteLength, this.plan.outputSlots);
           this.pendingPairs.push({ key: dataKeys[i]!, value: rawRow, estBytes });
         }
         if (this.pendingPairs.length === 0) continue;
@@ -1221,7 +1239,7 @@ class IndexLookupJoinOperator implements BatchOperator {
       for (let i = 0; i < rawRows.length; i++) {
         const raw = rawRows[i];
         if (!raw) continue;
-        const estBytes = estimateHydratedRowBytes(decodeRawRow(raw), raw.byteLength, outputSlots);
+        const estBytes = estimateHydratedRowBytes(table, decodeRawRow(raw), raw.byteLength, outputSlots);
         self.avgRowBytes += (estBytes - self.avgRowBytes) / ++self.rowsSeen;
         pairs.push({ key: batchKeys[i]!, value: raw, estBytes });
       }
@@ -1301,7 +1319,7 @@ class IndexLookupJoinOperator implements BatchOperator {
       const midSlotSplit = !index && this.rt.txn.hasMidSlotBoundary?.(table.tableId) === true;
       if (!midSlotSplit && !this.rt.optOptions?.disableOptimizations && !this.rt.txn.hasStagedWritesIn(norm)) {
         const rf = this.plan.rightResidualFilter;
-        const pushFilter = rf !== undefined && !this.rightFilterHasSub && !exprHasOuterRef(rf);
+        const pushFilter = rf !== undefined && canEvalOnRegion(rf);
         const coproPlan: V2CoprocessorPlan = index
           ? {
               kind: "v2_scan",
@@ -1345,7 +1363,7 @@ class IndexLookupJoinOperator implements BatchOperator {
             const decoded = decodeIndexCoveringRow(entry.value, index, coveringMap!);
             if (await this.passesRightFilter(decoded)) yield decoded;
           } else {
-            pendingBytes += estimateHydratedRowBytes(decodeRawRow(entry.value), entry.value.byteLength, outputSlots);
+            pendingBytes += estimateHydratedRowBytes(table, decodeRawRow(entry.value), entry.value.byteLength, outputSlots);
             pendingEntries.push(entry);
             if (pendingEntries.length >= DEFAULT_BATCH_SIZE || pendingBytes >= scanBudget) {
               const batch = await decodeTableRowsBatchAsync(this.rt.txn, table, pendingEntries.splice(0), outputSlots, {
@@ -2021,30 +2039,34 @@ class NestedLoopJoinOperator implements BatchOperator {
     await this.rightOp.open();
   }
 
-  async next(): Promise<Batch | null> {
-    if (!this.rightLoaded) {
-      this.rightLoaded = true;
-      let approxBytes = 0;
-      for (;;) {
-        const rb = await this.rightOp.next();
-        if (!rb) break;
-        approxBytes += estimateBytes(rb);
-        if (approxBytes > this.maxBytes) {
-          throw new ResourceLimitError(
-            `nested loop join memory limit exceeded (${approxBytes} > ${this.maxBytes} bytes)`,
-          );
-        }
-        for (const r of toRows(rb)) this.rightRows.push(r);
+  private async loadRight(): Promise<void> {
+    if (this.rightLoaded) return;
+    this.rightLoaded = true;
+    let approxBytes = 0;
+    for (;;) {
+      const rb = await this.rightOp.next();
+      if (!rb) break;
+      approxBytes += estimateBytes(rb);
+      if (approxBytes > this.maxBytes) {
+        throw new ResourceLimitError(
+          `nested loop join memory limit exceeded (${approxBytes} > ${this.maxBytes} bytes)`,
+        );
       }
-      this.shared?.set(this.plan, this.rightRows);
+      for (const r of toRows(rb)) this.rightRows.push(r);
     }
+    this.shared?.set(this.plan, this.rightRows);
+  }
 
+  async next(): Promise<Batch | null> {
     const rightWidth = this.plan.right.schema.length;
     const nullRight: SqlValue[] = Array.from({ length: rightWidth }, () => null);
 
     while (this.outBuf.length - this.outCursor < DEFAULT_BATCH_SIZE) {
       const lb = await this.leftOp.next();
       if (!lb) break;
+      if (lb.rowCount === 0) continue;
+      // 左に行がなければ右は読まない。右の式の誤りも、SQLite と同じく出ない (HashJoin の lazyBuild と同じ)。
+      await this.loadRight();
       const leftRows = toRows(lb);
       for (const lRow of leftRows) {
         let matchedAny = false;
@@ -2065,6 +2087,7 @@ class NestedLoopJoinOperator implements BatchOperator {
     }
     if (this.plan.joinType === "FULL" && !this.rightEmitted && this.outBuf.length - this.outCursor < DEFAULT_BATCH_SIZE) {
       this.rightEmitted = true;
+      await this.loadRight(); // 左に行がなくても、右の行は全て出る。
       const nullLeft: SqlValue[] = Array.from({ length: this.plan.left.schema.length }, () => null);
       for (const r of this.rightRows) if (!this.matchedRight.has(r)) this.outBuf.push([...nullLeft, ...r]);
     }
@@ -2085,6 +2108,74 @@ class NestedLoopJoinOperator implements BatchOperator {
     await this.leftOp.close();
     await this.rightOp.close();
     this.rightRows = [];
+  }
+}
+
+/**
+ * 表値関数 (json_each / json_tree)。入力の 1 行ごとに引数を評価し、関数の行をつなぐ。関数の行は 1 つずつ作るので、
+ * 上の LIMIT が満ちれば残りは作らない。
+ */
+class TableFuncOperator implements BatchOperator {
+  private readonly ctx: EvalContext;
+  private readonly needed: ReadonlySet<number>;
+  private input: SqlValue[][] = [];
+  private cursor = 0;
+  private current: { readonly left: SqlValue[]; readonly rows: Iterator<SqlValue[]>; matched: boolean } | null = null;
+
+  constructor(
+    private readonly child: BatchOperator,
+    private readonly plan: Extract<PhysicalPlan, { kind: "table_func" }>,
+    rt: ExecRuntime,
+  ) {
+    this.ctx = buildEvalContext(rt);
+    this.needed = new Set(plan.columns);
+  }
+
+  async open(): Promise<void> {
+    this.input = [];
+    this.cursor = 0;
+    this.current = null;
+    await this.child.open();
+  }
+
+  /** 次の入力の行へ進む。入力が尽きたら false。 */
+  private async advance(): Promise<boolean> {
+    while (this.cursor >= this.input.length) {
+      const batch = await this.child.next();
+      if (!batch) return false;
+      this.input = toRows(batch);
+      this.cursor = 0;
+    }
+    const left = this.input[this.cursor++]!;
+    const args: SqlValue[] = [];
+    for (const a of this.plan.args) args.push(await evalExprAsync(a, left, this.ctx));
+    this.current = { left, rows: jsonTableRows(this.plan.func, args[0] ?? null, args[1], this.needed), matched: false };
+    return true;
+  }
+
+  async next(): Promise<Batch | null> {
+    const out: SqlValue[][] = [];
+    while (out.length < DEFAULT_BATCH_SIZE) {
+      if (!this.current && !(await this.advance())) break;
+      const cur = this.current!;
+      const r = cur.rows.next();
+      if (r.done) {
+        if (!cur.matched && this.plan.joinType === "LEFT") out.push([...cur.left, ...this.plan.columns.map(() => null)]);
+        this.current = null;
+        continue;
+      }
+      const row = [...cur.left, ...this.plan.columns.map((c) => r.value[c]!)];
+      if (this.plan.condition && toSqliteBool(await evalExprAsync(this.plan.condition, row, this.ctx)) !== true) continue;
+      cur.matched = true;
+      out.push(row);
+    }
+    return out.length === 0 ? null : fromRows(out);
+  }
+
+  async close(): Promise<void> {
+    this.input = [];
+    this.current = null;
+    await this.child.close();
   }
 }
 
@@ -2169,11 +2260,7 @@ class HashAggOperator implements BatchOperator {
       this.effectiveMode === "full" &&
       (this.plan.groupBy.some(exprContainsSubquery) ||
         this.plan.bareExprs.some(exprContainsSubquery) ||
-        this.plan.aggregates.some(
-          (a) =>
-            a.args.some(exprContainsSubquery) ||
-            (a.filter !== undefined && exprContainsSubquery(a.filter)),
-        ));
+        this.plan.aggregates.some((a) => aggCallExprs(a).some(exprContainsSubquery)));
 
     for (;;) {
       let batch: Batch | null;
@@ -2219,9 +2306,9 @@ class HashAggOperator implements BatchOperator {
       if (agg.isStar) {
         evaledArgs.push([]);
       } else {
-        const vals: SqlValue[] = new Array(agg.args.length);
-        for (let a = 0; a < agg.args.length; a++) {
-          vals[a] = await evalExprAsync(agg.args[a]!, row, this.ctx);
+        const vals: SqlValue[] = [];
+        if (filterPassed[filterPassed.length - 1]) {
+          for (const e of aggInputExprs(agg)) vals.push(await evalExprAsync(e, row, this.ctx));
         }
         evaledArgs.push(vals);
       }
@@ -2395,6 +2482,11 @@ class TopNOperator implements BatchOperator {
             return true;
           }
           state.feedRow(row, keys);
+          if (presortedKeys === this.plan.orderBy.length && state.isFull()) {
+            // 全ての項の順に並んだ入力では、上位が埋まった時点で答えが決まる。次の行を見るために読み足さない。
+            await this.childOp.close();
+            return true;
+          }
         }
       }
     }
@@ -2646,6 +2738,30 @@ class StepCacheOperator implements BatchOperator {
   close(): void {}
 }
 
+/** 乱数を含む CTE の中身。最初に読まれたときに全部の行を作り、文の終わりまで覚える。 */
+class SharedOperator implements BatchOperator {
+  private cursor = 0;
+  constructor(
+    private readonly plan: Extract<PhysicalPlan, { kind: "shared" }>,
+    private readonly rt: ExecRuntime,
+  ) {}
+  open(): void {
+    this.cursor = 0;
+  }
+  async next(): Promise<Batch | null> {
+    const cache = this.rt.uncorrelatedCache!;
+    let entry = cache.get(this.plan.key);
+    if (!entry) {
+      entry = { rows: await collectPlanRows(this.plan.input, this.rt), complete: true };
+      cache.set(this.plan.key, entry);
+    }
+    const chunk = entry.rows.slice(this.cursor, this.cursor + DEFAULT_BATCH_SIZE);
+    this.cursor += chunk.length;
+    return chunk.length > 0 ? fromRows(chunk) : null;
+  }
+  close(): void {}
+}
+
 // ---- 演算子ツリービルダー ----
 
 /**
@@ -2679,6 +2795,8 @@ export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime, drained = fal
       return new IndexLookupJoinOperator(plan, rt, drained);
     case "nested_loop_join":
       return new NestedLoopJoinOperator(plan, rt, drained);
+    case "table_func":
+      return new TableFuncOperator(buildOperator(plan.input, rt, drained), plan, rt);
     case "hash_agg":
       return new HashAggOperator(plan, rt);
     case "sort":
@@ -2710,6 +2828,8 @@ export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime, drained = fal
       return new WorkingScanOperator(rt.workTables?.get(plan.workId) ?? []);
     case "step_cache":
       return new StepCacheOperator(plan, rt);
+    case "shared":
+      return new SharedOperator(plan, rt);
   }
 }
 

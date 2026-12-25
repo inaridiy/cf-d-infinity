@@ -32,6 +32,9 @@ import {
   exprEquals,
   forEachExpr,
   exprHasOuterRef,
+  aggAcceptsArgCount,
+  aggCallExprs,
+  aggFuncOf,
   isAggregateFuncName,
   someExpr,
   type BoundAggCall,
@@ -39,8 +42,10 @@ import {
   type BoundExpr,
   type BinaryOp,
 } from "./expr-ir";
-import { TIME_FUNCS } from "./datetime";
-import { KNOWN_SCALAR_FUNCS } from "./functions";
+import { isLateFunc } from "./connection-funcs";
+import { KNOWN_SCALAR_FUNCS, acceptsArgCount } from "./functions";
+import { JSON_EACH_VISIBLE_COLUMNS, JSON_TABLE_FUNCS } from "./json";
+import { dropSortedSubtype } from "./json-subtype";
 import type { CteDef } from "./binder-cte";
 import { MAX_PARAM_INDEX, type Node } from "./parser";
 import {
@@ -51,6 +56,7 @@ import {
   type BoundFtsScore,
   type ConflictAction,
   type LogicalPlan,
+  type OrderByItem,
   type OutputColumn,
 } from "./plan";
 import {
@@ -86,7 +92,7 @@ export function isPureFtsConstExpr(expr: BoundExpr): boolean {
     ) {
       return true;
     }
-    if (e.kind === "func") return TIME_FUNCS.has(e.name);
+    if (e.kind === "func") return isLateFunc(e.name);
     return false;
   });
 }
@@ -183,6 +189,17 @@ export function unwrapSchemaObject(node: Node): { schema?: string; name: string 
   throw new SqlError(`invalid object name node: ${node.type}`);
 }
 
+/** 外側の括弧と COLLATE を剥がした式と、その照合順序。COLLATE が重なれば、外側 (後に書いた方) が勝つ。 */
+export function stripCollate(node: Node): { readonly expr: Node; readonly collation?: Collation } {
+  let expr = unwrapParens(node);
+  let collation: Collation | undefined;
+  while (expr.type === "binary_expr" && extractKeywords(expr.operator)[0] === "COLLATE") {
+    collation ??= parseCollationName(expr.right.name);
+    expr = unwrapParens(expr.left);
+  }
+  return collation === undefined ? { expr } : { expr, collation };
+}
+
 /** 1st, 2nd, 3rd, 4th … (SQLite の %r)。 */
 export function ordinal(n: number): string {
   const teen = n % 100 >= 11 && n % 100 <= 13;
@@ -228,14 +245,15 @@ export function extractDeclaredType(dataTypeNode: Node | undefined): {
 export function parseNumberLiteralText(rawText: string, negated = false): SqlValue {
   const cleaned = rawText.replaceAll("_", "");
   if (cleaned.startsWith("0x") || cleaned.startsWith("0X")) {
-    const hex = cleaned.slice(2);
+    const hex = cleaned.slice(2).replace(/^0+(?=.)/, "");
     if (hex.length > 16) {
       throw new SqlError(`hex literal too big: ${rawText}`);
     }
     const u = BigInt("0x" + hex);
     const signed = BigInt.asIntN(64, u);
     if (!negated) return sqlInt(signed);
-    if (signed === INT64_MIN) return sqlReal(9223372036854775808.0);
+    // 10 進と違い、SQLite は符号を反転できない 16 進を REAL にせず拒む。
+    if (signed === INT64_MIN) throw new SqlError(`hex literal too big: -${rawText}`);
     return sqlInt(-signed);
   }
   const hasFloatMarker =
@@ -263,9 +281,9 @@ export function parseNumberLiteralText(rawText: string, negated = false): SqlVal
 export function parseConflictAction(
   orActionNode: Node | undefined,
   isReplaceStmt = false,
-): ConflictAction {
+): ConflictAction | undefined {
   if (isReplaceStmt) return "REPLACE";
-  if (!orActionNode) return "ABORT";
+  if (!orActionNode) return undefined;
   const kw = String(orActionNode.actionKw?.name ?? "").toUpperCase();
   switch (kw) {
     case "ABORT":
@@ -282,16 +300,16 @@ export function parseConflictAction(
   }
 }
 
-export function rejectUnsupportedConstraintOnConflict(clauses: readonly Node[] | undefined): void {
-  if (!clauses || clauses.length === 0) return;
-  for (const cl of clauses) {
-    if (cl.type === "on_conflict_clause") {
-      const res = String(cl.resolutionKw?.name ?? "").toUpperCase();
-      if (res !== "ABORT") {
-        throw new UnsupportedError(`column/table constraint ON CONFLICT ${res}`);
-      }
-    }
-  }
+/**
+ * 制約の ON CONFLICT 句。書いていなければ undefined。FAIL は失敗した文の途中までを残し、ROLLBACK は利用者の取引ごと終わらせるので、
+ * 文の OR 句と同じく形で断る。
+ */
+export function parseConstraintConflict(clauses: readonly Node[] | undefined): ConflictAction | undefined {
+  const clause = clauses?.find((cl) => cl.type === "on_conflict_clause");
+  if (!clause) return undefined;
+  const action = String(clause.resolutionKw?.name ?? "").toUpperCase();
+  if (action === "ABORT" || action === "IGNORE" || action === "REPLACE") return action;
+  throw new UnsupportedError(`column/table constraint ON CONFLICT ${action}`);
 }
 
 export function defaultColumnNameForAst(node: Node): string {
@@ -398,6 +416,36 @@ export function astContainsAggregate(node: Node): boolean {
   return false;
 }
 
+export function parseSortSpec(spec: Node): {
+  rawExpr: Node;
+  dir: "ASC" | "DESC";
+  nulls?: "FIRST" | "LAST";
+} {
+  const isSortSpec = spec.type === "sort_specification";
+  const rawExpr = isSortSpec ? spec.expr : spec;
+  const dir = isSortSpec ? parseDirection(spec.direction) : "ASC";
+  let nulls: "FIRST" | "LAST" | undefined;
+  if (isSortSpec && spec.nullHandlingKw) {
+    const nkws = extractKeywords(spec.nullHandlingKw);
+    if (nkws[1] === "FIRST") nulls = "FIRST";
+    else if (nkws[1] === "LAST") nulls = "LAST";
+  }
+  return { rawExpr, dir, nulls };
+}
+
+/**
+ * 窓の ORDER BY と、集約の中の ORDER BY の項をバインドする。
+ * どちらでも、項に書いた整数は列の番号ではなく定数である (SQLite と同じ)。
+ */
+export function bindSortTerms(orderByNode: Node | undefined, bindTerm: (n: Node) => BoundExpr): OrderByItem[] {
+  if (!orderByNode) return [];
+  return (orderByNode.specifications.items as Node[]).map((spec) => {
+    const { rawExpr, dir, nulls } = parseSortSpec(spec);
+    const expr = bindTerm(rawExpr);
+    return { expr, dir, collation: exprCollation(expr), ...(nulls ? { nulls } : {}) };
+  });
+}
+
 export function aggCallEquals(a: BoundAggCall, b: BoundAggCall): boolean {
   if (
     a.func !== b.func ||
@@ -410,6 +458,10 @@ export function aggCallEquals(a: BoundAggCall, b: BoundAggCall): boolean {
   }
   if ((a.filter === undefined) !== (b.filter === undefined)) return false;
   if (a.filter && b.filter && !exprEquals(a.filter, b.filter)) return false;
+  const ao = a.orderBy ?? [];
+  const bo = b.orderBy ?? [];
+  if (ao.length !== bo.length) return false;
+  if (!ao.every((o, i) => o.dir === bo[i]!.dir && o.nulls === bo[i]!.nulls && o.collation === bo[i]!.collation && exprEquals(o.expr, bo[i]!.expr))) return false;
   return a.args.every((arg, i) => exprEquals(arg, b.args[i]!));
 }
 
@@ -445,7 +497,7 @@ export function planHasOuterRef(plan: LogicalPlan): boolean {
         plan.groupBy.some(exprHasOuterRef) ||
         plan.aggregates.some(
           (a) =>
-            a.args.some(exprHasOuterRef) || (a.filter !== undefined && exprHasOuterRef(a.filter)),
+            aggCallExprs(a).some(exprHasOuterRef),
         ) ||
         plan.bareExprs.some(exprHasOuterRef) ||
         planHasOuterRef(plan.input)
@@ -460,9 +512,16 @@ export function planHasOuterRef(plan: LogicalPlan): boolean {
       );
     case "distinct":
     case "subquery_scan":
+    case "shared":
       return planHasOuterRef(plan.input);
     case "compound":
       return planHasOuterRef(plan.left) || planHasOuterRef(plan.right);
+    case "table_func":
+      return (
+        plan.args.some(exprHasOuterRef) ||
+        (plan.condition !== undefined && exprHasOuterRef(plan.condition)) ||
+        planHasOuterRef(plan.input)
+      );
     case "window":
       return (
         plan.calls.some((c) => windowCallExprs(c).some(exprHasOuterRef)) || planHasOuterRef(plan.input)
@@ -480,7 +539,26 @@ export function planHasOuterRef(plan: LogicalPlan): boolean {
 
 // ---- 2. スコープ・バインダ状態 ----
 
+/** 見える名前が、表の列そのものを指すときの、その列。導出表・CTE・VIEW の列にはない。 */
+export interface NameSource {
+  readonly tableId: number;
+  /** 隠れた rowid は 0。INTEGER PRIMARY KEY の表の rowid は、その列。 */
+  readonly columnId: number;
+  /** 表に別名がなく、修飾 (`t.a` の `t`) が表の名前そのものであるか。 */
+  readonly named: boolean;
+}
+
+/**
+ * 束縛が解いた名前の字句の控え。ALTER TABLE が、VIEW と索引の文面のどの字句を書き換えるかを知るために使う (alter-schema.ts)。
+ * 名前の解決の規則を 2 つ持たないように、普段の束縛そのものに控えさせる。
+ */
+export interface NameRecorder {
+  column(id: Node, source: NameSource): void;
+  table(id: Node, tableId: number): void;
+}
+
 export interface ScopeColumn {
+  readonly source?: NameSource;
   readonly tableAlias: string; // folded (空文字は所属表なし)
   readonly origTableName?: string;
   readonly colName: string; // folded
@@ -490,6 +568,8 @@ export interface ScopeColumn {
   readonly affinity: Affinity | null;
   readonly collation: Collation;
   readonly hiddenFromStar?: boolean;
+  /** 宣言が HIDDEN の列 (json_each の json と root)。`*` のほか、`t.*` と NATURAL JOIN からも除く。 */
+  readonly declaredHidden?: boolean;
   /** true のとき修飾付き (`table.col`) でのみ解決可能 (`ON CONFLICT DO UPDATE` の `excluded.*` 用)。 */
   readonly qualifiedOnly?: boolean;
   /** FTS5 の隠し列種別 (表名列または `rank`)。`*` / `t.*` / `NATURAL JOIN` / `USING` / `IN` から除外。 */
@@ -507,6 +587,7 @@ export interface ScopeColumn {
 }
 
 export interface RowidSource {
+  readonly source?: NameSource;
   readonly tableAlias: string; // folded
   readonly hasCollision: boolean;
   readonly qualifiedOnly?: boolean;
@@ -573,6 +654,10 @@ export class BindState {
     readonly hooks: QueryBinderHooks = DEFAULT_NO_QUERY_HOOKS,
     readonly ctes: Map<string, CteDef> = new Map(),
     paramCounter?: ParamCounter,
+    /** 今束縛している VIEW の名前 (外から順)。空でなければ VIEW の中身を束縛している。 */
+    readonly views: readonly string[] = [],
+    /** 解いた名前を控える先。入れ子の VIEW の中身は別の文面なので、引き継がない。 */
+    readonly names?: NameRecorder,
   ) {
     this.paramCounter = paramCounter ?? { nextParamIdx: 0 };
   }
@@ -595,7 +680,7 @@ export class BindState {
 
   /** パラメータ割当カウンタを共有しつつ CTE スコープだけを派生させる。 */
   withCtes(ctes: Map<string, CteDef>): BindState {
-    return new BindState(this.catalog, this.hooks, ctes, this.paramCounter);
+    return new BindState(this.catalog, this.hooks, ctes, this.paramCounter, this.views, this.names);
   }
 
   /**
@@ -636,7 +721,9 @@ export function makePhysicalTableScope(
   qualifiedOnly = false,
 ): { columns: ScopeColumn[]; rowidSources: RowidSource[] } {
   const foldedAlias = asciiFold(alias);
+  const source = (columnId: number): NameSource => ({ tableId: table.tableId, columnId, named: foldedAlias === asciiFold(table.name) });
   const columns: ScopeColumn[] = table.columns.map((c) => ({
+    source: source(c.columnId),
     tableAlias: foldedAlias,
     origTableName: alias,
     colName: asciiFold(c.name),
@@ -654,6 +741,7 @@ export function makePhysicalTableScope(
   if (table.rowidMode === "ipk") {
     const pkSlot = table.pkColumns[0]!.slotIndex;
     rowidSources.push({
+      source: source(table.pkColumns[0]!.columnId),
       tableAlias: foldedAlias,
       hasCollision,
       ...(qualifiedOnly ? { qualifiedOnly: true } : {}),
@@ -661,6 +749,7 @@ export function makePhysicalTableScope(
     });
   } else if (table.rowidMode === "hidden_rowid") {
     rowidSources.push({
+      source: source(0),
       tableAlias: foldedAlias,
       hasCollision,
       ...(qualifiedOnly ? { qualifiedOnly: true } : {}),
@@ -735,7 +824,16 @@ export function resolveScopeColumnInScope(
   return null;
 }
 
+/** 列の参照 (`a`・`t.a`・`main.t.a`) が指す列を控える。 */
+export function noteName(node: Node, source: NameSource | undefined, state: BindState): void {
+  if (!state.names || !source) return;
+  const qualified = node.type === "member_expr";
+  state.names.column(qualified ? node.property : node, source);
+  if (qualified && source.named) state.names.table(node.object.type === "member_expr" ? node.object.property : node.object, source.tableId);
+}
+
 function bindFtsHiddenOrCol(
+  node: Node,
   tableQual: string | undefined,
   colName: string,
   scope: BindScope,
@@ -747,12 +845,19 @@ function bindFtsHiddenOrCol(
     if (hit.depth > 0 || !opts.ftsCollector || hit.col.ftsSourceId === undefined) {
       throw new UnsupportedError("FTS5 rank outside direct SELECT scope");
     }
+    noteName(node, hit.col.source, state);
     return opts.ftsCollector.addScore(hit.col.ftsSourceId, [], true);
   }
   if (hit?.col.ftsHidden === "table") {
     throw new UnsupportedError("direct reference to FTS5 hidden table column");
   }
-  return resolveIdentifierInScope(tableQual, colName, scope, (alias, depth) => bindSelectAlias(alias, colName, depth, scope, state, opts));
+  return resolveIdentifierInScope(
+    tableQual,
+    colName,
+    scope,
+    (alias, depth) => bindSelectAlias(alias, colName, depth, scope, state, opts),
+    (source) => noteName(node, source, state),
+  );
 }
 
 /** `scope` から `depth` 段外の SELECT の別名を、その段の列で束縛する。別名の式からは、同じ SELECT の別名は見えない。 */
@@ -796,6 +901,7 @@ function resolveIdentifierInScope(
   colName: string,
   scope: BindScope,
   bindAlias: (alias: SelectAlias, depth: number) => BoundExpr,
+  found: (source: NameSource | undefined) => void,
 ): BoundExpr | null {
   const foldedCol = asciiFold(colName);
   const foldedTable = tableQual !== undefined ? asciiFold(tableQual) : undefined;
@@ -807,7 +913,10 @@ function resolveIdentifierInScope(
         `ambiguous column name: ${tableQual ? `${tableQual}.${colName}` : colName}`,
       );
     }
-    if (columns.length > 0) return mergedExpr(columns, depth);
+    if (columns.length > 0) {
+      found(columns[0]!.source);
+      return mergedExpr(columns, depth);
+    }
 
     if (ROWID_ALIASES.has(foldedCol)) {
       const rowidMatches = sc.rowidSources.filter((rs) => {
@@ -817,6 +926,7 @@ function resolveIdentifierInScope(
       });
       if (rowidMatches.length === 1) {
         const idx = rowidMatches[0]!.materialize();
+        found(rowidMatches[0]!.source);
         return {
           kind: "col",
           index: idx,
@@ -892,7 +1002,7 @@ export function bindExpr(
     }
 
     case "identifier": {
-      const resolved = bindFtsHiddenOrCol(undefined, node.name, scope, state, opts);
+      const resolved = bindFtsHiddenOrCol(node, undefined, node.name, scope, state, opts);
       if (resolved) return resolved;
       // 二重引用符の名前は、列にも別名にも当たらなければ文字列になる (SQLITE_DBCONFIG_DQS_DML。D1 も同じ)。
       if ((node.text as string).startsWith('"')) return { kind: "literal", value: sqlText(node.name) };
@@ -913,7 +1023,7 @@ export function bindExpr(
         tableName = node.object.name;
         colName = node.property.name;
       }
-      const resolved = bindFtsHiddenOrCol(tableName, colName, scope, state, opts);
+      const resolved = bindFtsHiddenOrCol(node, tableName, colName, scope, state, opts);
       if (resolved) return resolved;
       throw new SqlError(`no such column: ${tableName}.${colName}`);
     }
@@ -983,19 +1093,29 @@ export function bindExpr(
           right: bindExpr(node.right, scope, state, opts),
         };
       }
-      if (joined === "IS" || joined === "IS NOT DISTINCT FROM") {
+      if (
+        joined === "IS" || joined === "IS NOT DISTINCT FROM" ||
+        joined === "IS NOT" || joined === "IS DISTINCT FROM"
+      ) {
+        const negated = joined === "IS NOT" || joined === "IS DISTINCT FROM";
+        const op = negated ? "IS NOT" : "IS";
         if (node.right.type === "null_literal") {
-          return { kind: "is_null", expr: bindExpr(node.left, scope, state, opts), negated: false };
+          return { kind: "is_null", expr: bindExpr(node.left, scope, state, opts), negated };
         }
-        const left = bindRowOperand(node.left, scope, state, opts);
-        return compareRows("IS", left, bindRowOperand(node.right, scope, state, opts));
-      }
-      if (joined === "IS NOT" || joined === "IS DISTINCT FROM") {
-        if (node.right.type === "null_literal") {
-          return { kind: "is_null", expr: bindExpr(node.left, scope, state, opts), negated: true };
+        let bare = node.right;
+        // SQLite は右辺の COLLATE を読み飛ばして TRUE / FALSE を探す。
+        for (;;) {
+          if (bare.type === "paren_expr") bare = bare.expr;
+          else if (bare.type === "binary_expr" && extractKeywords(bare.operator)[0] === "COLLATE") bare = bare.left;
+          else break;
         }
-        const left = bindRowOperand(node.left, scope, state, opts);
-        return compareRows("IS NOT", left, bindRowOperand(node.right, scope, state, opts));
+        if (bare.type === "boolean_literal") {
+          // `x IS TRUE` は 1 との比較ではなく真偽の検査。x を真偽 (1 / 0 / NULL) にしてから比べる。
+          const not: BoundExpr = { kind: "unary", op: "NOT", expr: bindExpr(node.left, scope, state, opts) };
+          const truth: BoundExpr = bare.value ? { kind: "unary", op: "NOT", expr: not } : not;
+          return { kind: "binary", op, left: truth, right: { kind: "literal", value: sqlInt(1n) } };
+        }
+        return compareRows(op, bindRowOperand(node.left, scope, state, opts), bindRowOperand(node.right, scope, state, opts));
       }
       if (joined === "IN" || joined === "NOT IN") {
         const negated = joined === "NOT IN";
@@ -1094,26 +1214,14 @@ export function bindExpr(
       const rawItems: Node[] = funcArgs ? funcArgs.args.items : [];
       const isStar = rawItems.length === 1 && rawItems[0]!.type === "all_columns";
       const distinct = Boolean(funcArgs?.distinctKw);
-      if (funcArgs?.orderBy) {
-        throw new UnsupportedError("aggregate ORDER BY clause");
-      }
-
       if (isAggregateFuncName(fnName, isStar ? 1 : rawItems.length)) {
-        if (isStar && fnName !== "count") {
-          throw new SqlError(`wrong number of arguments to function ${fnName}()`);
+        if (!aggAcceptsArgCount(fnName, rawItems.length, isStar)) {
+          throw new SqlError(`wrong number of arguments to function ${node.name.name}()`);
         }
-        if (!isStar) {
-          if (fnName === "group_concat") {
-            if (rawItems.length < 1 || rawItems.length > 2) {
-              throw new SqlError("wrong number of arguments to function group_concat()");
-            }
-            if (distinct && rawItems.length !== 1) {
-              throw new SqlError("DISTINCT aggregates must have exactly one argument");
-            }
-          } else if (rawItems.length !== 1) {
-            throw new SqlError(`wrong number of arguments to function ${fnName}()`);
-          }
+        if (distinct && (isStar || rawItems.length !== 1)) {
+          throw new SqlError("DISTINCT aggregates must have exactly one argument");
         }
+        const func = aggFuncOf(fnName);
         const aggInnerOpts: BindExprOptions = {
           allowAgg: false,
           ...(opts.ftsCollector ? { ftsCollector: opts.ftsCollector } : {}),
@@ -1130,17 +1238,21 @@ export function bindExpr(
             node.filter.where.type === "paren_expr" ? node.filter.where.expr : node.filter.where;
           filterExpr = bindExpr(whereClauseNode.expr, scope, state, aggInnerOpts);
         }
-        rejectOuterOwnedAggregate(fnName, [...boundArgs, ...(filterExpr ? [filterExpr] : [])]);
+        // 引数のない集約 (`count(ORDER BY x)`) の ORDER BY を、SQLite は読み飛ばす。
+        const orderBy = rawItems.length > 0 && !isStar ? bindSortTerms(funcArgs?.orderBy, (n) => bindExpr(n, scope, state, aggInnerOpts)) : [];
+        rejectOuterOwnedAggregate(fnName, [...boundArgs, ...(filterExpr ? [filterExpr] : []), ...orderBy.map((o) => o.expr)]);
         if (!opts.allowAgg || !opts.aggCollector) {
           throw new SqlError(`misuse of aggregate function ${fnName}()`);
         }
         const collation = boundArgs.length > 0 ? exprCollation(boundArgs[0]!) : "BINARY";
         const call: BoundAggCall = {
-          func: fnName,
-          isStar,
+          func,
+          isStar: isStar || rawItems.length === 0,
           distinct,
           args: boundArgs,
           filter: filterExpr,
+          // min / max の ORDER BY は名前だけ調べ、評価しない (SQLite は NEEDCOLL の集約で読み飛ばす)。
+          ...(orderBy.length > 0 && func !== "min" && func !== "max" ? { orderBy } : {}),
           collation,
         };
         let aggIdx = opts.aggCollector.aggregates.findIndex((existing) =>
@@ -1154,7 +1266,7 @@ export function bindExpr(
         // あればそれが上へ伝わる (EP_Collate)。min / max の勝者を決める照合 (`call.collation`) とは別。
         // 負のインデックス -(aggIdx + 1) を仮プレースホルダとして返し、
         // バインド完了後の `rewriteForAggregateOutput` で `groupBy.length + aggIdx` へ確定解決する。
-        const explicitArgColl = exprCollationInfo({ kind: "func", name: fnName, args: boundArgs });
+        const explicitArgColl = exprCollationInfo({ kind: "func", name: func, args: boundArgs });
         return {
           kind: "col",
           index: -(aggIdx + 1),
@@ -1199,6 +1311,7 @@ export function bindExpr(
         if (hit.depth > 0 || hit.col.ftsHidden !== "table" || hit.col.ftsSourceId === undefined) {
           throw new SqlError("unable to use function bm25 in the requested context");
         }
+        noteName(arg0, hit.col.source, state);
         const weights = rawItems.slice(1).map((wNode) => {
           const boundW = bindExpr(wNode, scope, state, { allowAgg: false });
           if (!isPureFtsConstExpr(boundW)) {
@@ -1211,10 +1324,18 @@ export function bindExpr(
       if (!KNOWN_SCALAR_FUNCS.has(fnName)) {
         throw new SqlError(`no such function: ${node.name.name}`);
       }
-      if (isStar) {
-        throw new SqlError(`wrong number of arguments to function ${fnName}()`);
+      if (isStar || !acceptsArgCount(fnName, rawItems.length)) {
+        throw new SqlError(`wrong number of arguments to function ${node.name.name}()`);
+      }
+      if (funcArgs?.orderBy) {
+        throw new SqlError(`ORDER BY may not be used with non-aggregate ${node.name.name}()`);
       }
       const boundArgs = rawItems.map((a) => bindExpr(a, scope, state, opts));
+      if (fnName === "likelihood" && boundArgs.length === 2) {
+        const p = boundArgs[1]!;
+        const v = p.kind === "literal" && p.value?.tag === "real" ? p.value.value : -1;
+        if (v < 0 || v > 1) throw new SqlError("second argument to likelihood() must be a constant between 0.0 and 1.0");
+      }
       return { kind: "func", name: fnName, args: boundArgs };
     }
 
@@ -1330,5 +1451,11 @@ function bindInRhs(
       rhsCollation: { collation: col.collation, explicit: false },
     };
   }
-  throw new UnsupportedError("table-valued function in IN clause");
+  // 表値関数を括弧なしで書く形。json_each は 8 列なので、SQLite でもどの引数でも誤りになる。
+  const func = rhsNode.type === "func_call" ? (rhsNode.name.name as string) : undefined;
+  if (func !== undefined && JSON_TABLE_FUNCS.has(asciiFold(func))) {
+    throw new SqlError(`sub-select returns ${JSON_EACH_VISIBLE_COLUMNS} columns - expected 1`);
+  }
+  if (func !== undefined) throw new SqlError(`no such table: ${func}`);
+  throw new UnsupportedError(`IN with a ${rhsNode.type} on the right`);
 }

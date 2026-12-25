@@ -46,7 +46,8 @@ counterexample against it. The other 38 orderings are exercised on the fixed cod
   (`*`)/initial (`^`)/concatenation (`+`)/column-filter (`col:`, `{...}:`, `-col:`)/`NEAR(..., N)` queries, written
   atomically in the same 2PC commit as the row across `f/` keys (with 16 striped corpus-stats counters).
 - **Online schema changes.** `CREATE INDEX` and `DROP INDEX` (including `UNIQUE`) run without stopping writes.
-  `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE ADD COLUMN` and `ALTER TABLE RENAME TO` are published atomically.
+  `CREATE TABLE`, `DROP TABLE`, `CREATE VIEW`, `DROP VIEW` and `ALTER TABLE` (`ADD`, `RENAME` and `DROP COLUMN`, `RENAME TO`)
+  are published atomically and never rewrite rows.
 - **DDL inside transactions**, including Drizzle's table-rebuild migration (`CREATE`, `INSERT … SELECT`, `DROP`,
   `RENAME` in one transaction).
 - **Clients**:
@@ -160,15 +161,13 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   `P → L, R` split over the Service Binding, but automatic background split triggering by size or load is not wired yet
   (`DINF_INITIAL_ROUTES` can also pre-split the key space at first start).
 - **SQL that is refused**, always and with an `unsupported:` error:
-  - views, triggers, virtual tables other than the `fts5` subset (`rtree`, external-content/prefix `fts5` options, and other tokenizers such as `porter`), `ATTACH`, `TEMP` tables;
-  - `CHECK` and `FOREIGN KEY` constraints, `GENERATED` and `STRICT`;
-  - expression indexes, and partial-index predicates outside the allowlist (functions, `LIKE`, `CAST`, `CASE`, `->`/`->>`, arithmetic/concat/bitwise, `~`, and implicit `rowid`), `ALTER TABLE RENAME COLUMN` and `DROP COLUMN`;
+  - triggers, `TEMP` views, virtual tables other than the `fts5` subset (`rtree`, external-content/prefix `fts5` options, and other tokenizers such as `porter`), `ATTACH`, `TEMP` tables;
+  - `FOREIGN KEY` constraints;
   - `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `UPDATE … FROM`;
-  - most `PRAGMA`s, including `sqlite_master`.
+  - `PRAGMA`s whose silent acceptance would mislead, such as `integrity_check` ([the table](docs/overview.md#schema-introspection-and-pragma)).
 
   [The full list](docs/overview.md#what-is-refused).
-- **Drizzle schemas** must not declare foreign keys (`.references()`) or `check()`, because `REFERENCES` and `CHECK` are
-  refused. Defaults such as `` sql`CURRENT_TIMESTAMP` `` and `` sql`(unixepoch())` `` work.
+- **Drizzle schemas** must not declare foreign keys (`.references()`), because `REFERENCES` is refused. Defaults such as `` sql`CURRENT_TIMESTAMP` `` and `` sql`(unixepoch())` `` work.
 - **Row order.** Without `ORDER BY`, rows come back in no useful order, even from a small table on one Region: rows are
   spread by a hash of the primary key so that sequential keys do not pile up at one end of the key space. SQLite makes
   no promise here either, but in practice returns rowid order, and code sometimes relies on it. Write the `ORDER BY`.

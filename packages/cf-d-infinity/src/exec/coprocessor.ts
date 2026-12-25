@@ -45,11 +45,13 @@ import type {
 import { ConflictError, ResourceLimitError } from "../errors";
 import type { HlcBytes } from "../hlc";
 import {
+  compareOrderByKeys,
   compareValues,
   type Collation,
   type SqlValue,
 } from "../value";
 import {
+  aggInputExprs,
   collectColRefs,
   createAggAccumulator,
   evalExprSync,
@@ -208,30 +210,6 @@ export function projectBatchSync(
   return fromRows(rows);
 }
 
-/** 同期ソート比較: ORDER BY 指定 (ASC/DESC, collation, NULLS FIRST/LAST) で 2 キー配列を比較する。 */
-export function compareOrderByKeys(
-  a: readonly SqlValue[],
-  b: readonly SqlValue[],
-  orderBy: readonly OrderByItem[],
-): number {
-  for (let i = 0; i < orderBy.length; i++) {
-    const item = orderBy[i]!;
-    const va = a[i] ?? null;
-    const vb = b[i] ?? null;
-    if (va === null && vb === null) continue;
-    if (va === null || vb === null) {
-      if (item.nulls === "FIRST") return va === null ? -1 : 1;
-      if (item.nulls === "LAST") return va === null ? 1 : -1;
-      // SQLite 既定: ASC では NULL 先頭、DESC では NULL 末尾
-      const cmpNull = va === null ? -1 : 1;
-      return item.dir === "DESC" ? -cmpNull : cmpNull;
-    }
-    const cmp = compareValues(va, vb, item.collation);
-    if (cmp !== 0) return item.dir === "DESC" ? -cmp : cmp;
-  }
-  return 0;
-}
-
 /** ブロッキング演算子・Coprocessor・DML バッファの既定メモリ上限 (32 MiB)。 */
 export const DEFAULT_MAX_OPERATOR_BYTES = 32 * 1024 * 1024;
 
@@ -292,6 +270,8 @@ export class SyncHashAggState {
   >();
   /** 単一 MIN / MAX 集約のインデックス (ちょうど 1 つある場合のみ >= 0、なければ -1)。 */
   private readonly minMaxDriverIdx: number;
+  /** 集約ごとの、1 行分の値を出す式 (引数と、集約の中の ORDER BY)。 */
+  private readonly aggInputs: readonly (readonly BoundExpr[])[];
   private approxBytes = 0;
 
   constructor(
@@ -302,6 +282,7 @@ export class SyncHashAggState {
     private readonly hasGroupBy: boolean,
     private readonly maxMemoryBytes: number = DEFAULT_MAX_OPERATOR_BYTES,
   ) {
+    this.aggInputs = aggregates.map(aggInputExprs);
     let found = -1;
     let count = 0;
     for (let i = 0; i < aggregates.length; i++) {
@@ -380,9 +361,10 @@ export class SyncHashAggState {
       if (call.isStar) {
         won = acc.step([]);
       } else {
-        const argVals: SqlValue[] = new Array(call.args.length);
-        for (let a = 0; a < call.args.length; a++) {
-          argVals[a] = evalExprSync(call.args[a]!, row, ctx);
+        const inputs = this.aggInputs[i]!;
+        const argVals: SqlValue[] = new Array(inputs.length);
+        for (let a = 0; a < inputs.length; a++) {
+          argVals[a] = evalExprSync(inputs[a]!, row, ctx);
         }
         won = acc.step(argVals);
       }
@@ -778,9 +760,6 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   let stoppedEarly = false;
   let maxStreamRows = batchLimit;
   if (!isBlocking && remainingLimit !== undefined) maxStreamRows = Math.min(maxStreamRows, remainingLimit);
-  if (!isBlocking && resumeKey === null && plan.firstPageRows !== undefined) {
-    maxStreamRows = Math.min(maxStreamRows, plan.firstPageRows);
-  }
 
   // WHERE フィルタが参照する出力スロットだけを先に水和し、落ちた行の非参照 TOAST 列は一切読まない (P1-2(c))。
   let filterOutIndices: number[] | null = null;

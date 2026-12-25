@@ -9,7 +9,7 @@
 //     * BLOB バイト列をそのまま保持する
 // - テスト専用 (`src/` からは決して参照しない)。
 
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { DatabaseSync, type DatabaseSyncOptions, type SQLInputValue } from "node:sqlite";
 import { bytesEqual } from "../../src/codec/key";
 import { Scanner } from "../../src/sql/lexer";
 import { compareValues, storageClassOf, typeofValue, type SqlValue } from "../../src/value";
@@ -117,9 +117,9 @@ function hasMultipleStatements(sql: string): boolean {
 export class SqliteOracle implements SqlEngine {
   readonly db: DatabaseSync;
 
-  constructor(filename = ":memory:") {
+  constructor(filename = ":memory:", options: DatabaseSyncOptions = {}) {
     // D1 と同じく、列に当たらない二重引用符の名前を文字列として読む (node:sqlite の既定では誤りになる)。
-    this.db = new DatabaseSync(filename, { readBigInts: true, enableDoubleQuotedStringLiterals: true });
+    this.db = new DatabaseSync(filename, { enableDoubleQuotedStringLiterals: true, ...options, readBigInts: true });
   }
 
   close(): void {
@@ -180,6 +180,15 @@ export class SqliteOracle implements SqlEngine {
       const rows: SqlValue[][] = rawRows.map((rawRow) => rawRow.map(fromRawNodeSqliteValue));
       return { columns, rows };
     }
+  }
+
+  /** ラッパなしで 1 文を実行する。走査の順を見る検査 (`reverse_unordered_selects`) で、外側のラッパの走査まで逆になるのを避ける。 */
+  runPlain(sql: string, params: readonly SqlValue[] = []): OracleResult {
+    const stmt = this.db.prepare(sql);
+    const columns = stmt.columns().map((c) => c.name);
+    stmt.setReturnArrays(true);
+    const rawRows = stmt.all(...params.map(toNodeSqliteParam)) as unknown as unknown[][];
+    return { columns, rows: rawRows.map((rawRow) => rawRow.map(fromRawNodeSqliteValue)) };
   }
 
   /** 読み取りクエリの実行 (run の別名)。 */

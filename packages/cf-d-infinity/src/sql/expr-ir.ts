@@ -6,9 +6,8 @@
 // - 親和性・照合順序 (`exprAffinity`, `exprCollationInfo`, `resolveComparisonCollation`, `resolveFuncCollation`) の
 //   単一正規実装をここに置く。
 
-import { TIME_FUNCS } from "./datetime";
-import { SqlError, UnsupportedError } from "../errors";
-import type { LogicalPlan, PhysicalPlan } from "./plan";
+import { isLateFunc } from "./connection-funcs";
+import type { LogicalPlan, OrderByItem, PhysicalPlan } from "./plan";
 import type { Affinity, Collation, SqlValue } from "../value";
 
 // ---- 1. BoundExpr IR 型定義 ----
@@ -46,7 +45,11 @@ export type AggFuncName =
   | "avg"
   | "min"
   | "max"
-  | "group_concat";
+  | "group_concat"
+  | "json_group_array"
+  | "json_group_object"
+  | "jsonb_group_array"
+  | "jsonb_group_object";
 
 export interface BoundAggCall {
   readonly func: AggFuncName;
@@ -54,7 +57,29 @@ export interface BoundAggCall {
   readonly distinct: boolean;
   readonly args: readonly BoundExpr[];
   readonly filter?: BoundExpr;
+  /** 集約の中の ORDER BY。count や sum のように結果が並びに依らない集約でも、式の誤りは出すので残す。 */
+  readonly orderBy?: readonly OrderByItem[];
   readonly collation: Collation;
+}
+
+/** 集約に入る 1 行分の値を出す式。引数、ORDER BY の項の順。アキュムレータの step はこの並びの値を受け取る。 */
+export function aggInputExprs(call: BoundAggCall): readonly BoundExpr[] {
+  return call.orderBy ? [...call.args, ...call.orderBy.map((o) => o.expr)] : call.args;
+}
+
+/** 集約の呼び出しが持つ式のすべて。 */
+export function aggCallExprs(call: BoundAggCall): readonly BoundExpr[] {
+  return call.filter ? [...aggInputExprs(call), call.filter] : aggInputExprs(call);
+}
+
+/** 集約の呼び出しが持つ式を書き換える。 */
+export function mapAggCallExprs(call: BoundAggCall, fn: (e: BoundExpr) => BoundExpr): BoundAggCall {
+  return {
+    ...call,
+    args: call.args.map(fn),
+    ...(call.filter ? { filter: fn(call.filter) } : {}),
+    ...(call.orderBy ? { orderBy: call.orderBy.map((o) => ({ ...o, expr: fn(o.expr) })) } : {}),
+  };
 }
 
 export interface BoundCaseWhen {
@@ -101,6 +126,16 @@ export type BoundExpr =
       readonly escape?: BoundExpr;
     }
   | { readonly kind: "collate"; readonly expr: BoundExpr; readonly collation: Collation }
+  | {
+      /**
+       * 導出表 (FROM の副問い合わせ・CTE・VIEW) の列を、その元の式で置き換えたもの (flatten.ts)。値は expr の値で、比較で使う
+       * 親和性と照合だけを、置き換える前の列のまま残す (式そのものは、列と違って照合を持たない)。
+       */
+      readonly kind: "derived_col";
+      readonly expr: BoundExpr;
+      readonly affinity: Affinity | null;
+      readonly collation: Collation;
+    }
   | { readonly kind: "is_null"; readonly expr: BoundExpr; readonly negated: boolean }
   | {
       readonly kind: "between";
@@ -199,6 +234,21 @@ export interface EvalContext {
   readonly subqueryRunner?: SubqueryRunner;
   /** 決定的な基準時刻 (UTC エポック ms)。CURRENT_DATE/TIME/TIMESTAMP 用。 */
   readonly nowMs?: number;
+  /**
+   * 行に束縛した式の中で評価しているなら、その場所 ("a CHECK constraint" など)。日時関数が今の時刻や現地時刻を読むと誤りになる
+   * (SQLite の sqlite3NotPureFunc)。
+   */
+  readonly pureIn?: string;
+  /** 接続の状態と乱数。Worker の評価だけが持つ (`connection-funcs.ts`)。 */
+  readonly connection?: ConnectionView;
+}
+
+/** 式の評価から見える、接続の状態と乱数の出どころ。 */
+export interface ConnectionView {
+  readonly changes: bigint;
+  readonly totalChanges: bigint;
+  readonly lastInsertRowid: bigint | null;
+  randomBytes(n: number): Uint8Array;
 }
 
 export const EMPTY_EVAL_CTX: EvalContext = { params: [] };
@@ -216,6 +266,7 @@ export function forEachChildExpr(expr: BoundExpr, fn: (child: BoundExpr) => void
       return;
     case "unary":
     case "collate":
+    case "derived_col":
     case "is_null":
     case "cast":
       fn(expr.expr);
@@ -267,6 +318,7 @@ export function mapChildExprs(expr: BoundExpr, fn: (child: BoundExpr) => BoundEx
       return expr;
     case "unary":
     case "collate":
+    case "derived_col":
     case "is_null":
     case "cast": {
       const next = fn(expr.expr);
@@ -399,6 +451,7 @@ export function someExpr(expr: BoundExpr, pred: (e: BoundExpr) => boolean): bool
 export function exprAffinity(expr: BoundExpr): Affinity | null {
   switch (expr.kind) {
     case "col":
+    case "derived_col":
       return expr.affinity;
     case "cast":
       return expr.targetAffinity;
@@ -453,6 +506,7 @@ export function exprTypeMask(expr: BoundExpr): number {
     case "func":
       return 0x07;
     case "col":
+    case "derived_col":
     case "cast":
     case "scalar_subquery":
       return typeMaskOfAffinity(exprAffinity(expr));
@@ -515,6 +569,8 @@ export function exprCollationInfo(expr: BoundExpr): CollationInfo | null {
       return { collation: expr.collation, explicit: true };
     case "col":
       return expr.noCollation ? null : { collation: expr.collation, explicit: expr.collationExplicit === true };
+    case "derived_col":
+      return { collation: expr.collation, explicit: false };
     case "cast":
       return exprCollationInfo(expr.expr);
     case "unary":
@@ -552,6 +608,7 @@ function explicitCollationIn(expr: BoundExpr): CollationInfo | null {
   if (expr.kind === "col") {
     return expr.collationExplicit && !expr.noCollation ? { collation: expr.collation, explicit: true } : null;
   }
+  if (expr.kind === "derived_col") return null;
   if (expr.kind === "cast" || (expr.kind === "unary" && expr.op === "+")) return explicitCollationIn(expr.expr);
   if (expr.kind === "scalar_subquery" || expr.kind === "exists_subquery") return null;
   return findExplicitCollation(expr);
@@ -693,6 +750,10 @@ export function exprEquals(a: BoundExpr, b: BoundExpr): boolean {
       const bc = b as typeof a;
       return a.collation === bc.collation && exprEquals(a.expr, bc.expr);
     }
+    case "derived_col": {
+      const bd = b as typeof a;
+      return a.affinity === bd.affinity && a.collation === bd.collation && exprEquals(a.expr, bd.expr);
+    }
     case "is_null": {
       const bi = b as typeof a;
       return a.negated === bi.negated && exprEquals(a.expr, bi.expr);
@@ -743,21 +804,7 @@ export function exprEquals(a: BoundExpr, b: BoundExpr): boolean {
   }
 }
 
-const ALLOWED_PARTIAL_UNARY_OPS: ReadonlySet<UnaryOp> = new Set(["NOT", "-", "+"]);
-const ALLOWED_PARTIAL_BINARY_OPS: ReadonlySet<BinaryOp> = new Set([
-  "=",
-  "!=",
-  "<",
-  "<=",
-  ">",
-  ">=",
-  "IS",
-  "IS NOT",
-  "AND",
-  "OR",
-]);
-
-/** 束縛の時に値が決まる式か。引数・列・副問い合わせと、文の時刻を読み得る日時関数は、束縛の時には決まらない。 */
+/** 束縛の時に値が決まる式か。引数・列・副問い合わせと、文の時刻・接続の状態・乱数を読む関数は、束縛の時には決まらない。 */
 export function isBindTimeConstant(expr: BoundExpr): boolean {
   return !someExpr(
     expr,
@@ -767,73 +814,42 @@ export function isBindTimeConstant(expr: BoundExpr): boolean {
       e.kind === "scalar_subquery" ||
       e.kind === "exists_subquery" ||
       e.kind === "in_subquery" ||
-      (e.kind === "func" && TIME_FUNCS.has(e.name)),
+      (e.kind === "func" && isLateFunc(e.name)),
   );
 }
 
 /**
- * 部分索引の `WHERE` 述語を許可リストで静的に検証する (規則 4)。
- * 評価時エラーを起こし得る関数 (`json_extract` や引数数検査が実行時の `abs` 等)・`LIKE` (`ESCAPE`)・
- * `CAST`・`->`/`->>`・算術/連結/ビット演算は `UnsupportedError` で拒否し、
- * SQLite 自体が禁止するパラメータ・副問い合わせは `SqlError` で拒否する。
+ * 組み込みの集約と、受け取る引数の数。string_agg は、区切りを省けない group_concat。
+ * min / max は引数が 1 つのときだけ集約で、2 つ以上ならスカラー関数。count は引数がなければ行を数える。
  */
-export function validatePartialIndexPredicate(expr: BoundExpr): void {
-  forEachExpr(expr, (e) => {
-    switch (e.kind) {
-      case "literal":
-      case "is_null":
-      case "in_list":
-      case "between":
-      case "collate":
-        return;
-      case "col":
-        if ((e.outerDepth ?? 0) !== 0) {
-          throw new SqlError("outer column reference prohibited in partial index WHERE clause");
-        }
-        return;
-      case "unary":
-        if (!ALLOWED_PARTIAL_UNARY_OPS.has(e.op)) {
-          throw new UnsupportedError(`operator "${e.op}" in partial index WHERE clause`);
-        }
-        return;
-      case "binary":
-        if (!ALLOWED_PARTIAL_BINARY_OPS.has(e.op)) {
-          throw new UnsupportedError(`operator "${e.op}" in partial index WHERE clause`);
-        }
-        return;
-      case "param":
-        throw new SqlError("parameters prohibited in partial index WHERE clauses");
-      case "scalar_subquery":
-      case "in_subquery":
-      case "exists_subquery":
-        throw new SqlError("subqueries prohibited in partial index WHERE clauses");
-      case "func":
-        throw new UnsupportedError(`function "${e.name}" in partial index WHERE clause`);
-      case "like":
-        throw new UnsupportedError(`${e.op} in partial index WHERE clause`);
-      case "cast":
-        throw new UnsupportedError("CAST in partial index WHERE clause");
-      case "case":
-        throw new UnsupportedError("CASE in partial index WHERE clause");
-      default:
-        throw new UnsupportedError(`expression "${(e as BoundExpr).kind}" in partial index WHERE clause`);
-    }
-  });
+const AGG_FUNCS: ReadonlyMap<string, { readonly func: AggFuncName; readonly min: number; readonly max: number }> = new Map([
+  ["count", { func: "count", min: 0, max: 1 }],
+  ["sum", { func: "sum", min: 1, max: 1 }],
+  ["total", { func: "total", min: 1, max: 1 }],
+  ["avg", { func: "avg", min: 1, max: 1 }],
+  ["min", { func: "min", min: 1, max: 1 }],
+  ["max", { func: "max", min: 1, max: 1 }],
+  ["group_concat", { func: "group_concat", min: 1, max: 2 }],
+  ["string_agg", { func: "group_concat", min: 2, max: 2 }],
+  ["json_group_array", { func: "json_group_array", min: 1, max: 1 }],
+  ["json_group_object", { func: "json_group_object", min: 2, max: 2 }],
+  ["jsonb_group_array", { func: "jsonb_group_array", min: 1, max: 1 }],
+  ["jsonb_group_object", { func: "jsonb_group_object", min: 2, max: 2 }],
+]);
+
+/** 組み込みの集約の名前か。引数の数が合わない呼び出しも、集約の誤りとして扱うために true を返す。 */
+export function isAggregateFuncName(foldedName: string, argCount: number): boolean {
+  if (foldedName === "min" || foldedName === "max") return argCount === 1;
+  return AGG_FUNCS.has(foldedName);
 }
 
-/** 組み込み集約関数名か判定する (引数が 1 つなら min/max は集約、2 つ以上ならスカラー)。 */
-export function isAggregateFuncName(foldedName: string, argCount: number): foldedName is AggFuncName {
-  switch (foldedName) {
-    case "count":
-    case "sum":
-    case "total":
-    case "avg":
-    case "group_concat":
-      return true;
-    case "min":
-    case "max":
-      return argCount === 1;
-    default:
-      return false;
-  }
+export function aggAcceptsArgCount(foldedName: string, argCount: number, isStar: boolean): boolean {
+  if (isStar) return foldedName === "count";
+  const def = AGG_FUNCS.get(foldedName);
+  return def !== undefined && argCount >= def.min && argCount <= def.max;
+}
+
+/** 集約の名前を、実行する集約に直す。 */
+export function aggFuncOf(foldedName: string): AggFuncName {
+  return AGG_FUNCS.get(foldedName)!.func;
 }

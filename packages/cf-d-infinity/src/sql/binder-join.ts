@@ -6,7 +6,7 @@
 // 修飾のない名前を解くとき (`mergedColumns`) と `*` を開くときに、SQLite の lookupName と同じ規則で決める:
 // INNER / LEFT なら左の列、RIGHT なら右の列、FULL なら両方の coalesce。
 
-import { SqlError } from "../errors";
+import { SqlError, UnsupportedError } from "../errors";
 import { asciiFold, sqlInt } from "../value";
 import {
   bindExpr,
@@ -27,6 +27,11 @@ import { colRefOfOutput, type JoinType, type LogicalPlan } from "./plan";
 export interface BoundFromResult {
   readonly plan: LogicalPlan;
   readonly scope: BindScope;
+  /**
+   * 表値関数で、引数が左の行に依る。input なら左の計画を関数の入力にする。on なら `引数の列 = value` を結合の条件に足す
+   * (value は左の表の列の上の式)。
+   */
+  readonly lateral?: { readonly kind: "input" } | { readonly kind: "on"; readonly argColumn: number; readonly value: BoundExpr };
 }
 
 /** FROM の全体に関わる事柄。 */
@@ -36,6 +41,14 @@ export interface FromContext {
   /** ON から見える SELECT の別名。 */
   readonly aliases?: ReadonlyMap<string, SelectAlias>;
 }
+
+/** 表の形の PRAGMA の、引数の列が引数と同じ名前かの条件。 */
+export const pragmaArgEquals = (argColumn: number, value: BoundExpr): BoundExpr => ({
+  kind: "binary",
+  op: "=",
+  left: { kind: "col", index: argColumn, affinity: "TEXT", collation: "NOCASE", name: "arg" },
+  right: value,
+});
 
 export type JoinKind = JoinType | "RIGHT";
 
@@ -82,7 +95,7 @@ function usingNames(node: Node, natural: boolean, left: BindScope, right: BindSc
     const names = new Map<string, string>();
     for (const c of right.columns) {
       if (c.ftsHidden !== undefined || c.hiddenFromStar || names.has(c.colName)) continue;
-      if (left.columns.some((l) => l.ftsHidden === undefined && l.colName === c.colName)) names.set(c.colName, c.origColName);
+      if (left.columns.some((l) => l.ftsHidden === undefined && !l.declaredHidden && l.colName === c.colName)) names.set(c.colName, c.origColName);
     }
     return [...names.values()];
   }
@@ -156,6 +169,11 @@ export function bindJoin(
     node.specification?.type === "join_on_specification"
       ? bindExpr(node.specification.expr, aliases ? { ...on, aliases } : on, state, { allowAgg: false })
       : combineConjuncts(equalities);
+  // 左の行がない出力 (RIGHT / FULL) では、引数の値が決まらない。
+  if (right.lateral && outerLeft) throw new UnsupportedError(`${kind} JOIN with a table-valued function that refers to the table on its left`);
+  if (right.lateral?.kind === "on") {
+    condition = combineConjuncts([...(condition ? [condition] : []), pragmaArgEquals(leftWidth + right.lateral.argColumn, right.lateral.value)]);
+  }
 
   let joinType: JoinType = kind === "RIGHT" ? "LEFT" : kind;
   if (joinType === "CROSS" && condition !== undefined) joinType = "INNER";
@@ -165,7 +183,12 @@ export function bindJoin(
 
   const schema = [...left.plan.schema, ...right.plan.schema];
   let plan: LogicalPlan;
-  if (swapped) {
+  if (right.lateral?.kind === "input" && right.plan.kind === "table_func") {
+    // 引数が左の表の列を指す表値関数は、左の行を入力にする 1 つの節になる。
+    const outer = joinType === "LEFT";
+    plan = { ...right.plan, input: left.plan, joinType: outer ? "LEFT" : "INNER", ...(outer && condition ? { condition } : {}), schema };
+    if (!outer && condition) plan = { kind: "filter", input: plan, predicate: condition, schema };
+  } else if (swapped) {
     const joined: LogicalPlan = {
       kind: "join",
       joinType,
