@@ -464,7 +464,8 @@ describe("連続 Split 中の 6 並列送金・残高監視・監査・GC・DDL�
     expect(b).toEqual(a);
     for (const event of ["duplicate ", "lost ", "lost r2 ", "restart tx", "restart meta", "restart r"])
       expect(a.trace.some((t) => t.includes(event)), event).toBe(true);
-  }, 60_000);
+    // 同じ乱択を 2 回流すので、seed 1 つの試験の 2 倍の時間を取る。送金は分割が終わるまで続くので、文の往復が減ると確定の数が増える。
+  }, 120_000);
 
   // 検査器が実際に欠陥を捕まえること。例外による停止ではなく、利用者から見える食い違いだけを数える。
   // 残りの故障は起きる窓が狭く乱択では安定して現れないので、q3-q7-split-replays.test.ts の再生だけで確かめる。

@@ -65,6 +65,27 @@ export interface WireRegionRoute {
   readonly endKeyHex: string;
 }
 
+/** バックアップ 1 件 (Service Binding 運用 API 用)。incomplete は目録が無い。deleted は消した後に部品が残っている。 */
+export interface WireBackupInfo {
+  readonly id: string;
+  readonly state: "complete" | "incomplete" | "deleted";
+  /** 表が表す時刻 (HLC の 16 進)。 */
+  readonly pinTs?: string;
+  readonly createdAtMs?: number;
+  readonly rows?: number;
+  readonly bytes?: number;
+  readonly parts?: number;
+  /** 取った側の DINF_DO_NAME_PREFIX (無ければ空)。 */
+  readonly sourcePrefix?: string;
+}
+export interface WireRestoreResult {
+  readonly backupId: string;
+  readonly pinTs: string;
+  readonly regions: number;
+  readonly rows: number;
+  readonly bytes: number;
+}
+
 /** Region 1 つの行数・容量・推奨分割キーの統計 (Service Binding 運用 API 用)。 */
 export interface WireRegionStats extends WireRegionRoute {
   readonly lifecycle: string;
@@ -78,6 +99,20 @@ export interface WireRegionStats extends WireRegionRoute {
   readonly activeGenerations: number;
   readonly databaseBytes: number | null;
   readonly suggestedSplitKeyHex: string | null;
+  /** 自動 Split の希望があれば、その状態 (無ければ欄ごと無い)。 */
+  readonly split?: WireSplitWish;
+}
+
+/**
+ * Region の分割の希望 (MetaDO の記録)。open は順番か待ちの明けるのを待っている、cool は試行を使い切った後の冷却、dropped は
+ * 条件を満たさなくなって捨てた記録。reason は直近の失敗か、捨てた理由。
+ */
+export interface WireSplitWish {
+  readonly state: "open" | "cool" | "dropped";
+  readonly tries: number;
+  readonly reason: string | null;
+  /** 次に試す時刻 (ms)。dropped では意味を持たない。 */
+  readonly nextAtMs: number;
 }
 
 // ---- 誤りの運搬 ----
@@ -106,7 +141,8 @@ export function errorCode(e: unknown): string {
     const code = (e as { code?: unknown }).code;
     if (typeof code === "string" && code) return code;
     const name = (e as { name?: unknown }).name;
-    if (name === "StaleSchemaError" || name === "RetryableSplitError" || name === "NotOwnerError") return "SQLITE_BUSY";
+    if (name === "StaleSchemaError" || name === "RetryableSplitError" || name === "NotOwnerError" || name === "SplitYieldError")
+      return "SQLITE_BUSY";
     if (name === "RangeError" || name === "TypeError") return "SQLITE_MISUSE";
   }
   return "SQLITE_ERROR";

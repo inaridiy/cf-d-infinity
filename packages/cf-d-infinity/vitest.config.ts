@@ -34,6 +34,7 @@ export default defineConfig({
         extends: true,
         test: {
           name: "sim",
+          setupFiles: ["./test/sim/yield-between-tests.ts"],
           include: ["test/**/*.test.ts"],
           exclude: ["node_modules/**", "test/slt/**", ...workerd, ...open],
           sequence: { groupOrder: 0 },

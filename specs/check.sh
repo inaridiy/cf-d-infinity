@@ -289,6 +289,43 @@ check_q10() {
   tests "$q2e.qnt" q2e_online_ddl
 }
 
+q12=q12_backup_restore
+check_q12() {
+  green "$q12.qnt" q12_backup_cut safe
+  red "$q12.qnt" q12_red_export_ignores_intent exactCut
+  red "$q12.qnt" q12_red_own_clock_only ackedIncluded
+  red "$q12.qnt" q12_red_counter_before_pin counterCovers
+  red "$q12.qnt" q12_red_write_only_index_as_public indexExact
+  red "$q12.qnt" q12_red_catalog_after_pin indexExact
+  red "$q12.qnt" q12_red_pin_skips_epoch_check indexExact
+  witness "$q12.qnt" q12_backup_cut noWaitedCut
+  witness "$q12.qnt" q12_backup_cut noCutAcrossDrop
+  witness "$q12.qnt" q12_backup_cut noCutBeforePublic
+  tests "$q12.qnt" q12_backup_cut
+
+  green "$q12.qnt" q12_backup_store safe
+  red "$q12.qnt" q12_red_manifest_before_parts completeOnly
+  red "$q12.qnt" q12_red_unscoped_part_path completeOnly
+  red "$q12.qnt" q12_red_part_path_by_start_key completeOnly
+  red "$q12.qnt" q12_red_manifest_lists_all_parts completeOnly
+  red "$q12.qnt" q12_red_unconditional_manifest oneManifest
+  red "$q12.qnt" q12_red_delete_without_tombstone completeOnly
+  witness "$q12.qnt" q12_backup_store noLateLoser
+  witness "$q12.qnt" q12_backup_store noMixedLayout
+  witness "$q12.qnt" q12_backup_store noDeleteRace
+  tests "$q12.qnt" q12_backup_store
+
+  green "$q12.qnt" q12_restore safe
+  red "$q12.qnt" q12_red_routes_before_hydration restoreAtomic
+  red "$q12.qnt" q12_red_restore_skips_missing_part restoreAtomic
+  red "$q12.qnt" q12_red_restore_into_used_prefix restoreAtomic
+  red "$q12.qnt" q12_red_no_clock_floor afterRestore
+  red "$q12.qnt" q12_red_restore_drops_counter afterRestore
+  witness "$q12.qnt" q12_restore noResumedRestore
+  witness "$q12.qnt" q12_restore noDeletedMidway
+  tests "$q12.qnt" q12_restore
+}
+
 q1=q1_mvcc_storage_gc
 green "$q1.qnt" "$q1" safe
 # 初回の Apalache の取得が重ならないように、最初の 1 件が終わってから始める。
@@ -296,6 +333,7 @@ lane check_q2
 lane check_q7_q8
 lane check_q4_q9
 lane check_q10
+lane check_q12
 red "$q1.qnt" q1_red_flush_by_c walComplete
 red "$q1.qnt" q1_red_gc_early snapshotExact
 red "$q1.qnt" q1_red_ignore_tombstone snapshotExact
@@ -327,6 +365,30 @@ witness "$q3.qnt" "$q3" noCommit
 witness "$q3.qnt" "$q3" noResume
 witness "$q3.qnt" "$q3" noFuzzySplit
 tests "$q3.qnt" "$q3"
+
+q3b=q3b_split_trigger
+green "$q3b.qnt" "$q3b" safe
+red "$q3b.qnt" q3b_red_rewish_resets_backoff noSpin
+red "$q3b.qnt" q3b_red_yield_not_counted noSpin
+red "$q3b.qnt" q3b_red_alarm_ignores_waiting_ddl ddlNotStarved
+red "$q3b.qnt" q3b_red_keep_wish_of_retired noStaleWish
+red "$q3b.qnt" q3b_red_wish_does_not_arm alarmOnTime
+red "$q3b.qnt" q3b_red_alarm_stays_late alarmOnTime
+red "$q3b.qnt" q3b_red_resume_without_recover deadSplitRecovered
+red "$q3b.qnt" q3b_red_operator_retries_same_id operatorOnce
+red "$q3b.qnt" q3b_red_trigger_on_total_only noSplitBelowFloor
+red "$q3b.qnt" q3b_red_border_at_edge childrenSmaller
+witness "$q3b.qnt" "$q3b" noServedAfterCrash
+witness "$q3b.qnt" "$q3b" noDdlWaitsCutover
+witness "$q3b.qnt" "$q3b" noOperatorCommit
+witness "$q3b.qnt" "$q3b" noOperatorAbortInCooldown
+witness "$q3b.qnt" "$q3b" noCooldownAlarm
+witness "$q3b.qnt" "$q3b" noOnlineAcrossSplit
+tests "$q3b.qnt" "$q3b"
+
+green "$q3b.qnt" q3b_second_generation safe
+witness "$q3b.qnt" q3b_second_generation noSecondSplit
+tests "$q3b.qnt" q3b_second_generation
 
 q5=q5_unique_secondary_kv
 green "$q5.qnt" "$q5" safe

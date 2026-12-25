@@ -31,7 +31,8 @@ import {
   type SnapshotPin,
   type SstRef,
   type StorageFaults,
-  type StorageStatsSummary,
+  type StatsPage,
+  type StatsTable,
   type StoreCursor,
   type StoreRows,
   type WalEntry,
@@ -53,8 +54,10 @@ export interface RegionFaults extends StorageFaults, VolatileLockFaults {
   parentSelfUnfence?: boolean;
   /** Q3: 共有 Read-Intent が残っていても凍結する。 */
   drainSkipsReadIntent?: boolean;
-  /** Q3: 子が親の時計下限を吸収しない。 */
+  /** Q3・Q12: 子が親の時計下限を吸収しない。復元した Region は、バックアップの時刻を下限として継がない。 */
   noClockInherit?: boolean;
+  /** Q12: 時刻の固定が、その時刻より前の未決定の予約を待たない。バックアップは、後で確定する取引の片方だけを写す。 */
+  pinIgnoresIntent?: boolean;
   /** Q3: 同じ親・epoch に 2 つの splitId を許す。 */
   duplicateSplit?: boolean;
   /** Q7: 未解決の Write-Intent を残したまま凍結・退役する。 */
@@ -94,6 +97,17 @@ export interface RegionFaults extends StorageFaults, VolatileLockFaults {
 }
 /** hydrating は経路表に載る前の Split の子。公開前に誤って要求へ答えないよう active と区別する。 */
 export type Lifecycle = "hydrating" | "active" | "draining" | "frozen" | "retired";
+/** Region の状態と、行を読まずに分かる大きさ。 */
+export interface RegionSizeSummary {
+  readonly regionId: string;
+  readonly routeEpoch: number;
+  readonly lifecycle: Lifecycle;
+  readonly span: KeySpan;
+  readonly seq: number;
+  readonly flushedSeq: number;
+  readonly activeGenerations: number;
+  readonly databaseBytes: number | null;
+}
 export interface ChildOrigin {
   readonly splitId: string;
   readonly parentRegionId: string;
@@ -1294,39 +1308,29 @@ export class RegionKernel {
       span: this.owner.span,
       seq: retired ? 0 : this.store.seq,
       flushedSeq: retired ? 0 : this.store.flushedSeq,
+      /** 水和で入れ終えたページの数。復元 (Q12) の続きを進める者が、次に入れるページを知る。 */
+      hydratedPages: retired ? 0 : ((this.store.meta("hydrated_pages") as number | undefined) ?? 0),
+      /** 水和の最後のページまで入れ終えたか。 */
+      hydrated: !retired && this.store.meta("base_seq") !== undefined,
     };
   }
-  storageStats(opts?: { readonly fast?: boolean }): StorageStatsSummary & {
-    readonly regionId: string;
-    readonly routeEpoch: number;
-    readonly lifecycle: Lifecycle;
-    readonly span: KeySpan;
-    readonly seq: number;
-    readonly flushedSeq: number;
-  } {
+  /** 行を読まずに分かる状態と大きさ (O(1))。行数・バイト数・分割キーは、呼ぶ側が storageStatsPage を回して数える。 */
+  storageStats(): RegionSizeSummary {
     const retired = this.lifecycle === "retired";
-    const base = {
+    return {
       regionId: this.owner.regionId,
       routeEpoch: this.owner.routeEpoch,
       lifecycle: this.lifecycle,
       span: this.owner.span,
       seq: retired ? 0 : this.store.seq,
       flushedSeq: retired ? 0 : this.store.flushedSeq,
+      ...(retired ? { activeGenerations: 0, databaseBytes: this.db.databaseBytes?.() ?? null } : this.store.storageStats()),
     };
-    if (retired) {
-      return {
-        ...base,
-        liveRows: 0,
-        liveBytes: 0,
-        overflowChunks: 0,
-        overflowBytes: 0,
-        tombstones: 0,
-        activeGenerations: 0,
-        databaseBytes: this.db.databaseBytes?.() ?? null,
-        suggestedSplitKey: null,
-      };
-    }
-    return { ...base, ...this.store.storageStats(this.owner.span, opts) };
+  }
+  /** 自分の区間の生きた行を、from から 1 ページ分だけ数える (MvccStore.statsPage)。退役した Region は空を返す。 */
+  storageStatsPage(table: StatsTable, from: Uint8Array | null, maxRows: number): StatsPage {
+    if (this.lifecycle === "retired") return { rows: 0, bytes: 0, tombstones: 0, checkpoints: [], next: null };
+    return this.store.statsPage(this.owner.span, table, from, maxRows);
   }
   private get sstLeaseMs() {
     return this.options.sstLeaseMs ?? SST_LEASE_MS;
@@ -1406,7 +1410,7 @@ export class RegionKernel {
     const own = held.find((pin) => pin.regionId === regionId);
     const expiresAtMs = Math.max(req.expiresAtMs, own?.expiresAtMs ?? 0);
     this.store.putSnapshotPin({ pinId, regionId, pinTs, expiresAtMs, sst: own?.sst ?? null });
-    const blockingTxIds = this.blockers(spans, false, pinTs);
+    const blockingTxIds = this.faults.pinIgnoresIntent ? [] : this.blockers(spans, false, pinTs);
     return blockingTxIds.length ? this.blocked(blockingTxIds) : null;
   }
   /** pinTs だけを固定する。多くの Region を読む問い合わせが、順番を待つ間に版を回収されないために先に取る。 */
@@ -1682,6 +1686,7 @@ export type KernelRegionMethod =
   | "markWalFlushed"
   | "status"
   | "storageStats"
+  | "storageStatsPage"
   | "exportSnapshotPage"
   | "registerSst"
   | "holdSnapshot"

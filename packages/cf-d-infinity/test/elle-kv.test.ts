@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { compareBytes, encodeGlobalIndexKey, encodeUniqueIndexKey, nextKeyAfter } from "../src/codec/key";
+import { compareBytes, encodeGlobalIndexKey, encodeUniqueIndexKey, isMidSlotBoundary, nextKeyAfter } from "../src/codec/key";
 import type { TxnHandle, WriteOp } from "../src/contracts/phase1";
 import { ConflictError, SnapshotTooOldError, StaleSchemaError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
@@ -158,8 +158,17 @@ interface Mode {
    * 進めるので、履歴の取引は隣り合う 2 つの版の境目を跨ぐ。
    */
   ddl?: boolean;
+  /**
+   * 自動 Split (Q3b)。1 つの Region から始め、とても小さい閾値で、保守が望み MetaDO のアラームが分割する。アラームの実行は
+   * 4 回に 1 回、途中の乱数で選んだ呼び出しで消える。やり直しと冷却の間隔は、短い実行の中で起きるように縮める。
+   */
+  auto?: boolean;
   faults?: Faults;
 }
+
+/** 自動 Split の閾値 (バイト)。生きた行の下限は 40 バイトで、3 行ほどの Region が割れ、1〜2 行の Region は割れない。 */
+const AUTO_THRESHOLD = 64;
+const AUTO_DELAYS_MS = [30, 120];
 
 /** 保守の保持期間 (ms)。最も遅れた Region が発行した readTs を、最も進んだ Region の GC が追い越さない長さにする。 */
 const RETENTION_MS = 320;
@@ -168,8 +177,16 @@ async function scenario(seed: number, mode: Mode = {}) {
   const c = new SimCluster({
     faults: mode.faults,
     seed,
-    regions: 2,
-    indexCuts: [key(10), key(14)],
+    ...(mode.auto
+      ? {
+          regions: 1 as const,
+          autoSplit: {
+            thresholdBytes: AUTO_THRESHOLD,
+            alarm: { recoveryDelayMs: 40, intervalMs: 10 },
+            timing: { retryDelaysMs: AUTO_DELAYS_MS, cooldownMs: 1_500, blockedRecheckMs: 20, ddlWaitingTtlMs: 300 },
+          },
+        }
+      : { regions: 2 as const, indexCuts: [key(10), key(14)] }),
     maxBatchRows: 2,
     skewMs: [160, -80, 40, -120],
     maxDelayMs: 5,
@@ -184,7 +201,12 @@ async function scenario(seed: number, mode: Mode = {}) {
   });
   const rng = new SeededRng(seed + 1000);
   const history: History[] = [];
-  const stats = { dropped: 0, tombstones: 0, tooOld: 0, splits: 0, stale: 0, ddl: 0 };
+  const stats = {
+    dropped: 0, tombstones: 0, tooOld: 0, splits: 0, stale: 0, ddl: 0,
+    // 自動 Split: 分割した数、始めた後に捨てた数、そのうち DDL に譲った数、消えたアラーム、DDL に阻まれて始めなかった回、
+    // 条件を満たさず捨てた希望、冷却に入った Region、1 つの Region が使った試行の最大。
+    auto: { committed: 0, aborted: 0, yielded: 0, lost: 0, blocked: 0, dropped: 0, cooled: 0, maxTries: 0 },
+  };
   // 開いている取引の時刻。GC はこれと保持期間の両方を守る。まだどの Region にも触れていない取引は保持期間だけが守る。
   const open = new Map<number, TxnHandle>();
   const pins = () => [...open.values()].map((tx) => tx.readTs).filter((ts) => ts !== hlcZero);
@@ -330,6 +352,46 @@ async function scenario(seed: number, mode: Mode = {}) {
     }
   }
 
+  // MetaDO のアラーム。期限が来ていれば鳴らす。
+  const alarmRng = new SeededRng(seed + 5000);
+  const cooled = new Set<string>();
+  async function fireAlarm(lossy: boolean) {
+    const at = alarmRng.int(0, 40);
+    const fired = await c.fireMetaAlarm(lossy && alarmRng.bool(0.4) ? (_point, n) => n === at : undefined);
+    if (fired === "lost") stats.auto.lost++;
+    else if (fired?.splits.job) {
+      const { outcome, yielded } = fired.splits.job;
+      stats.auto[outcome]++;
+      if (yielded) stats.auto.yielded++;
+    }
+    for (const w of c.meta.splitWishes()) {
+      stats.auto.maxTries = Math.max(stats.auto.maxTries, w.tries);
+      if (w.state === "cool") cooled.add(w.regionId);
+    }
+    stats.auto.cooled = cooled.size;
+  }
+  async function alarms() {
+    // 負荷が終わった後も、決着していない Split が残る間は鳴らし続ける (本番のアラームは止まらない)。途中の DDL がそれを待っている。
+    while (!done || c.meta.unfinishedSplits().length) {
+      await sleep(c.rt, alarmRng.int(3, 12));
+      await fireAlarm(!done);
+    }
+  }
+  /** 負荷が終わった後、アラームを消さずに鳴らし、決着していない Split と、断ったままの Region が残らないことを確かめる。 */
+  async function settleAuto() {
+    const refusing = () => c.meta.routes().filter((r) => c.region(r.regionId).lifecycle !== "active").map((r) => r.regionId);
+    for (let i = 0; i < 400 && (c.meta.unfinishedSplits().length || refusing().length); i++) {
+      await sleep(c.rt, 20);
+      await fireAlarm(false);
+    }
+    expect(c.meta.unfinishedSplits(), "unfinished splits").toEqual([]);
+    // 自動 Split の境目は slot の境にある。履歴のキーは 1 つずつ別の slot にあるので、slot の途中で分ける理由が無い。
+    expect(c.meta.routes().slice(1).filter((r) => isMidSlotBoundary(r.span.startKey, 1) !== null).map((r) => r.regionId), "mid-slot boundaries").toEqual([]);
+    expect(refusing(), "regions left refusing").toEqual([]);
+    // 1 つの Region が、冷却が明けるまでに捨てる書き出しは、待ちの数 + 1 回まで。
+    expect(stats.auto.maxTries).toBeLessThanOrEqual(AUTO_DELAYS_MS.length + 1);
+  }
+
   const ddlRng = new SeededRng(seed + 4000);
   const statement = async (e: SqlEngine, sql: string) => {
     while (true) {
@@ -376,8 +438,9 @@ async function scenario(seed: number, mode: Mode = {}) {
         const e = new SqlEngine(c.newWorker());
         for (const sql of ["CREATE TABLE history (id INTEGER PRIMARY KEY)", "CREATE TABLE x (id INTEGER PRIMARY KEY, a INTEGER, g INTEGER AS (a % 3))", "CREATE TABLE y (id INTEGER PRIMARY KEY, x INTEGER, g INTEGER)", "INSERT INTO x VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)"]) await statement(e, sql);
       })());
-    const background = () => [mode.gc ? collector() : undefined, mode.split ? splitter() : undefined, mode.ddl ? designer() : undefined];
+    const background = () => [mode.gc ? collector() : undefined, mode.split ? splitter() : undefined, mode.ddl ? designer() : undefined, mode.auto ? alarms() : undefined];
     await c.run(Promise.all([workload().finally(() => (done = true)), ...background()]));
+    if (mode.auto) await c.run(settleAuto());
     await c.run(c.splitter().recover());
     await c.rt.drain();
     for (const { regionId } of c.meta.routes()) expect(c.region(regionId).hasIntents()).toBe(false);
@@ -427,7 +490,8 @@ async function scenario(seed: number, mode: Mode = {}) {
     const graph = checkHistory(history, wal);
     const edges = new Set([...graph.values()].flatMap((g) => [...g.values()]));
     expect(edges).toEqual(new Set(["ww", "wr", "rw"]));
-    if (!mode.faults && seed <= 8) {
+    // 自動 Split の回は 1 つの Region から始めるので、TxDO を通る取引が少ない。この確かめは、決まった配置の回だけに掛ける。
+    if (!mode.faults && !mode.auto && seed <= 8) {
       for (const label of ["duplicate", "lost r", "lost tx", "lost meta", "restart r", "restart tx"])
         expect(c.trace.some((t) => t.startsWith(label)), label).toBe(true);
     }
@@ -462,6 +526,20 @@ it.each(seeds)("別の表の索引・列・TRIGGER の定義を変え続けて�
   if (process.env.STATS) console.log(seed, result.history.length, JSON.stringify(result.stats));
   expect(result.stats.ddl).toBeGreaterThanOrEqual(3);
   if (seed === 1) expect(await scenario(seed, mode)).toEqual(result);
+});
+
+it.each(seeds)("自動 Split: 小さい閾値で保守が望み、アラームが分割し続け、アラームが途中で消えても履歴は直列化可能 seed %i", async (seed) => {
+  const mode = { gc: true, auto: true };
+  const result = await scenario(seed, mode);
+  if (process.env.STATS) console.log("auto", seed, result.history.length, JSON.stringify(result.stats.auto));
+  if (seed === 1) expect(await scenario(seed, mode)).toEqual(result);
+});
+
+it.each(seeds)("自動 Split: 別の表の定義を変え続ける DDL と譲り合っても履歴は直列化可能 seed %i", async (seed) => {
+  const mode = { gc: true, auto: true, ddl: true };
+  const result = await scenario(seed, mode);
+  if (process.env.STATS) console.log("auto+ddl", seed, result.history.length, JSON.stringify(result.stats.auto));
+  expect(result.stats.ddl).toBeGreaterThanOrEqual(3);
 });
 
 // 軸 A の手順を 1 つずつ外すと、同じ検査器が違反を出すこと。窓の上端の論理部と最新版だけの判定 (windowIgnoresLogical、

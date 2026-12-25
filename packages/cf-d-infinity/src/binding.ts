@@ -14,8 +14,10 @@ import {
   type ExecOptions,
   type SqlExecutorLike,
   type SqlSessionLike,
+  type WireBackupInfo,
   type WireRegionRoute,
   type WireRegionStats,
+  type WireRestoreResult,
   type WireResult,
   type WireStatement,
 } from "./api/wire";
@@ -40,6 +42,13 @@ export interface DinfBinding {
     splitKeyHex?: string,
     splitId?: string,
   ): Promise<Envelope<{ readonly left: WireRegionRoute; readonly right: WireRegionRoute }>>;
+  /** ある 1 つの時刻のデータベース全体を R2 に置く。id を省けば時刻から名前を作る。同じ id の呼び直しは同じ答えを返す。 */
+  backup?(id?: string): Promise<Envelope<WireBackupInfo>>;
+  backups?(): Promise<Envelope<WireBackupInfo[]>>;
+  /** more が true なら、消すものがまだ残っている。もう一度呼ぶ。 */
+  deleteBackup?(id: string): Promise<Envelope<{ readonly deleted: number; readonly more: boolean }>>;
+  /** 1 度も使われていないデータベースに、バックアップを戻す。 */
+  restore?(id: string, opts?: { readonly regions?: number }): Promise<Envelope<WireRestoreResult>>;
 }
 
 /** Service Binding の上の実行者。 */
@@ -83,9 +92,11 @@ export type {
   IntMode,
   JsValue,
   SqlExecutorLike,
+  WireBackupInfo,
   WireError,
   WireRegionRoute,
   WireRegionStats,
+  WireRestoreResult,
   WireResult,
   WireStatement,
 } from "./api/wire";

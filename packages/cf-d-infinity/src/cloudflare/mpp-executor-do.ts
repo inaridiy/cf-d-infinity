@@ -9,7 +9,8 @@
 // - 誤りは封筒 (kernelEnvelope) に包んで返す。
 
 import { DurableObject } from "cloudflare:workers";
-import { MppExecutor, type ExecutorRpc, type MapTask, type MppExecutorServices } from "../mpp/mpp-executor";
+import type { BackupExportTask, RestoreHydrateTask } from "../backup/parts";
+import { MppExecutor, type BackupExecutorRpc, type ExecutorRpc, type MapTask, type MppExecutorServices } from "../mpp/mpp-executor";
 import type { MppServices } from "../mpp/mpp-planner";
 import type { SnapshotOptions } from "../mpp/r2-snapshot";
 import { systemRuntime, type Runtime } from "../runtime";
@@ -33,7 +34,10 @@ import {
 } from "./worker-rpc";
 
 /** MppExecutorDO の RPC のメソッド。 */
-export const MPP_EXECUTOR_METHODS = ["runMap", "runReduce"] as const satisfies readonly (keyof ExecutorRpc)[];
+export const MPP_EXECUTOR_METHODS = ["runMap", "runReduce", "runBackup", "runRestore"] as const satisfies readonly (
+  | keyof ExecutorRpc
+  | keyof BackupExecutorRpc
+)[];
 
 export interface MppExecutorHostDeps {
   /** 実行に使う一式。最初のタスクが届いたときに 1 度だけ作る (Workers は大域の評価中と構築中の乱数を嫌う)。 */
@@ -60,6 +64,10 @@ export class MppExecutorHost {
           return this.exec.runMap(args[0] as MapTask);
         case "runReduce":
           return this.exec.runReduce(args[0] as string);
+        case "runBackup":
+          return this.exec.runBackup(args[0] as BackupExportTask);
+        case "runRestore":
+          return this.exec.runRestore(args[0] as RestoreHydrateTask);
         default:
           throw new TypeError(`unknown executor method: ${method}`);
       }
@@ -79,7 +87,7 @@ export function executorRpcOverStubs(
   ns: NamespaceLike<KernelStubLike>,
   opts: TransportOptions,
   stripes = DEFAULT_MPP_EXECUTOR_STRIPES,
-): ExecutorRpc {
+): ExecutorRpc & BackupExecutorRpc {
   if (!Number.isSafeInteger(stripes) || stripes < 1) {
     throw new RangeError(`MPP executor stripes must be a positive safe integer: ${stripes}`);
   }
@@ -95,6 +103,9 @@ export function executorRpcOverStubs(
   return {
     runMap: (task) => send("runMap", task) as Promise<boolean>,
     runReduce: (queryId) => send("runReduce", queryId) as ReturnType<ExecutorRpc["runReduce"]>,
+    // バックアップと復元の実行も、同じ DO の集まりへ振り分ける。どちらも何度実行してもよい。
+    runBackup: (task) => send("runBackup", task) as ReturnType<BackupExecutorRpc["runBackup"]>,
+    runRestore: (task) => send("runRestore", task) as Promise<number>,
   };
 }
 
@@ -115,6 +126,8 @@ export function mppExecutorServicesFromEnv(env: DinfMppEnv, runtime: Runtime): M
   return {
     ...base,
     r2: cloudflareR2(env.DINF_R2, { runtime, keyPrefix: r2KeyPrefixOf(env) }),
+    // バックアップの置き場は接頭辞の外にある。別の接頭辞で配置した Worker が読める。
+    backups: cloudflareR2(env.DINF_R2, { runtime }),
     cache: new WorkerCache(base.meta, runtime, { workerId: `mpp-${runtime.uuid()}`, catalogLeaseMs: catalogLeaseMsOf(env) }),
     query: queryRpcOverStubs(env.DINF_QUERY as unknown as NamespaceLike<KernelStubLike>, transportOptionsFromEnv(env, runtime)),
   };

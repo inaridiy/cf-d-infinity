@@ -31,7 +31,7 @@ One rule shapes the SQL surface: **where a row lives never changes what a statem
 the same on one Region or on many, or it is refused with an `unsupported:` error every time, decided by its text and
 the schema. The only exception is a documented resource limit.
 
-The protocols are specified in fifteen Quint models and checked exhaustively with TLC. For 79 of the 118 bugs seeded into
+The protocols are specified in seventeen Quint models and checked exhaustively with TLC. For 106 of the 145 bugs seeded into
 the models, a fault switch puts the same bug into the code, and a deterministic simulator test replays the model's
 counterexample against it. The other 39 orderings are exercised on the fixed code only. [docs/overview.md](docs/overview.md) explains the design;
 [docs/model-coverage.md](docs/model-coverage.md) maps every model counterexample to its test.
@@ -159,10 +159,12 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
 
 ## Limitations
 
-- **Splits are operator-triggered, not automatic yet.** `DinfDatabase.regions()` reports per-Region storage statistics
-  and a byte-weighted midpoint split key, and `DinfDatabase.splitRegion(regionId, splitKeyHex?)` runs an online
-  `P → L, R` split over the Service Binding, but automatic background split triggering by size or load is not wired yet
-  (`DINF_INITIAL_ROUTES` can also pre-split the key space at first start).
+- **Splits are by size only.** A Region splits by itself when its storage passes `DINF_SPLIT_THRESHOLD_BYTES` (default
+  256 MiB) and at least half of that is live rows; `DinfDatabase.splitRegion(regionId, splitKeyHex?)` asks for one
+  split, and `DinfDatabase.regions()` shows sizes and the state of each Region's split. There is no splitting by load,
+  and Regions are never merged. One split moves at most about 2 GiB of live rows; a table so large that one of its
+  slots fills a Region is split inside the slot and its scans then run in the Worker
+  ([docs/overview.md](docs/overview.md#who-starts-a-split)).
 - **SQL that is refused**, always and with an `unsupported:` error:
   - `INSTEAD OF` triggers, `TEMP` tables, views and triggers, `ATTACH`, and virtual tables other than `fts5`;
   - the FTS5 options `prefix`, `columnsize` and `detail`, and the functions `snippet()` and `highlight()`;
@@ -179,9 +181,9 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   includes `LIMIT 1` (Drizzle's `findFirst()` returns some matching row, not the oldest), the lists that
   `json_group_array` and `group_concat` build, and so the related rows that Drizzle's `with:` returns: give the relation
   an `orderBy`.
-- **Some statements read the whole table although SQLite would use an index.** The common ones are `ORDER BY created_at DESC
-  LIMIT 20` with no condition, `max(id)`, `id > ?` or `BETWEEN` on a one-column primary key, and `a = ? OR b = ?`. The
-  answer is right and only the result crosses the network, but the cost grows with the table.
+- **Some statements read the whole table although SQLite would use an index.** The common ones are `a = ? OR b = ?` over
+  two indexes, and `WHERE status = ? ORDER BY a LIMIT 20` when no index starts with both columns. The answer is right and
+  only the result crosses the network, but the cost grows with the table.
   [Which shapes, and how to write them](docs/overview.md#statements-that-read-the-whole-table).
 - **`DROP COLUMN` hides the values, it does not erase them.** They stay in storage until each row is next updated or
   deleted. To erase them, run `UPDATE t SET a = a` over the table as well.
@@ -193,7 +195,11 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   rows inserted through different isolates can get rowids far apart. A failed `INSERT` also consumes one.
 - **Known differences from SQLite** are kept as failing reproductions in
   [`test/open/`](packages/cf-d-infinity/test/open); see [docs/overview.md](docs/overview.md#known-differences-from-sqlite).
-- **No backups or point-in-time recovery** across Regions yet.
+- **Backups are whole-database snapshots, restored into a new deployment.** `backup()` stores the database as of one
+  timestamp in R2; `restore()` loads it into a deployment that has never been used (a new `DINF_DO_NAME_PREFIX`).
+  There are no incremental backups and no restore to an arbitrary point in time, and a backup runs inside the call that
+  starts it. A deleted row stays in older backups until they are deleted.
+  [How it works, how to go back, costs](docs/overview.md#backup-and-restore).
 
 ## Develop
 
@@ -210,7 +216,7 @@ From the repository root:
 - `scripts/check.sh` runs every check before a change goes to `main`: typecheck, build, tests, the full
   sqllogictest set, and package checks for both packages.
 - `scripts/check.sh --quick` runs only the typecheck, the build and the tests.
-- `scripts/check.sh --models` adds the 217 formal-model checks in `specs/`, which need Java and Quint.
+- `scripts/check.sh --models` adds the 269 formal-model checks in `specs/`, which need Java and Quint.
 
 `scripts/nightly.sh` sweeps more seeds through the randomized tests. Checks run on the developer's machine; GitHub
 Actions runs only when started by hand.

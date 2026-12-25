@@ -3,6 +3,7 @@
 //   sql      文を実行して結果を表か JSON で出す (DinfDatabase.execute)
 //   tables   表の名前を出す (DinfDatabase.tables)
 //   schema   表ごとの列と索引を出す (PRAGMA table_info・index_list・index_info を DinfDatabase.execute で読む)
+//   backup・backups・delete-backup・restore   バックアップを取る・並べる・消す・戻す (DinfDatabase の同じ名前の RPC)
 // 使い捨ての Worker を miniflare で立て、DinfDatabase への Service Binding を dev registry 経由で張る (--remote では、
 // Wrangler の remote binding で配備済みの Worker へ張る)。HTTP の入口もトークンも使わない。binding を張れることが権限である。
 import { spawn } from "node:child_process";
@@ -21,6 +22,14 @@ Commands:
                   them); the result of the last one is printed. A transaction left open is rolled back and exits with 1.
   tables          list the tables
   schema [TABLE]  print the columns and indexes of one table, or of every table
+  backup [ID]     take a backup of the whole database at one point in time into R2. Without ID a name is made
+                  from the time. Running it again with the same ID returns the finished backup, or starts over
+  backups         list the backups. "incomplete" ones have no manifest: still running, or stopped half way
+  delete-backup ID
+                  delete a backup. Its ID cannot be used again
+  restore ID      load a backup into this database, which must never have been used (deploy the Worker with a
+                  new DINF_DO_NAME_PREFIX). Until it finishes, the database answers DINF_RESTORING. If it
+                  stops half way, run it again with the same ID
 
 Options:
   --local         target the dev server running on this machine (the default)
@@ -29,6 +38,7 @@ Options:
   --file <PATH>   sql: read the statements from a file
   --param <V>     sql: a bound parameter for "?" placeholders; repeat for more. Digits are an INTEGER (exact to
                   64 bits), digits with a decimal point a REAL, null is NULL, anything else is TEXT
+  --regions <N>   restore: the number of Regions to restore into (default: from the size of the backup)
   --json          print JSON instead of a table
   -h, --help      show this help
   -v, --version   show the version
@@ -52,6 +62,7 @@ function parseArgs(argv) {
     if (a === "--worker") out.worker = value();
     else if (a === "--file") out.file = value();
     else if (a === "--param") out.params.push(typed(value()));
+    else if (a === "--regions") out.regions = Number(value());
     else if (a === "--json") out.json = true;
     else if (a === "--local") out.local = true;
     else if (a === "--remote") out.remote = true;
@@ -118,6 +129,10 @@ async function one(env, req) {
     }
   }
   if (req.op === "tables") return env.DINF_DB.tables();
+  if (req.op === "backup") return env.DINF_DB.backup(req.id);
+  if (req.op === "backups") return env.DINF_DB.backups();
+  if (req.op === "deleteBackup") return env.DINF_DB.deleteBackup(req.id);
+  if (req.op === "restore") return env.DINF_DB.restore(req.id, req.regions === undefined ? {} : { regions: req.regions });
   return { ok: false, error: { message: "unknown operation " + req.op, code: "SQLITE_MISUSE" } };
 }
 export default {
@@ -425,6 +440,45 @@ async function tables(opts) {
   console.log(opts.json ? JSON.stringify(names, null, 2) : names.join("\n"));
 }
 
+// ---- バックアップ ----
+
+const when = (ms) => (ms === undefined ? null : new Date(ms).toISOString());
+const backupRow = (b) => [b.id, b.state, when(b.createdAtMs), b.rows ?? null, b.bytes ?? null, b.parts ?? null];
+const BACKUP_COLUMNS = ["id", "state", "taken", "rows", "bytes", "parts"];
+
+async function backup(opts) {
+  if (opts.positional.length > 1) throw new Fail("backup takes at most one ID");
+  const [info] = await withConnection(opts, (conn) => conn.send([{ op: "backup", id: opts.positional[0] }]));
+  console.log(opts.json ? JSON.stringify(info, null, 2) : table(BACKUP_COLUMNS, [backupRow(info)]));
+}
+
+async function backups(opts) {
+  if (opts.positional.length > 0) throw new Fail("backups takes no argument");
+  const [list] = await withConnection(opts, (conn) => conn.send([{ op: "backups" }]));
+  console.log(opts.json ? JSON.stringify(list, null, 2) : list.length === 0 ? "(no backups)" : table(BACKUP_COLUMNS, list.map(backupRow)));
+}
+
+async function deleteBackup(opts) {
+  if (opts.positional.length !== 1) throw new Fail("delete-backup takes one ID");
+  const id = opts.positional[0];
+  // 1 回の呼び出しが消す数には上限がある。残りがあれば続けて呼ぶ。
+  const deleted = await withConnection(opts, async (conn) => {
+    for (let total = 0; ; ) {
+      const [r] = await conn.send([{ op: "deleteBackup", id }]);
+      total += r.deleted;
+      if (!r.more) return total;
+    }
+  });
+  console.log(opts.json ? JSON.stringify({ id, deleted }, null, 2) : `deleted backup ${id} (${deleted} ${deleted === 1 ? "object" : "objects"})`);
+}
+
+async function restore(opts) {
+  if (opts.positional.length !== 1) throw new Fail("restore takes one ID");
+  if (opts.regions !== undefined && (!Number.isSafeInteger(opts.regions) || opts.regions < 1)) throw new Fail("--regions needs a positive integer");
+  const [r] = await withConnection(opts, (conn) => conn.send([{ op: "restore", id: opts.positional[0], regions: opts.regions }]));
+  console.log(opts.json ? JSON.stringify(r, null, 2) : `restored backup ${r.backupId}: ${r.rows} rows, ${r.bytes} bytes, into ${r.regions} ${r.regions === 1 ? "Region" : "Regions"}`);
+}
+
 /** 表の列 (PRAGMA table_info) と索引 (PRAGMA index_list と index_info) を読む。索引は SQLite と同じく作った順の逆。 */
 async function describe(conn, names) {
   const pragmas = await conn.send(names.flatMap((t) => [execute(`PRAGMA table_info(${quoted(t)})`), execute(`PRAGMA index_list(${quoted(t)})`)]));
@@ -473,6 +527,10 @@ async function main(argv) {
   if (opts.command === "sql") return sql(opts);
   if (opts.command === "tables") return tables(opts);
   if (opts.command === "schema") return schema(opts);
+  if (opts.command === "backup") return backup(opts);
+  if (opts.command === "backups") return backups(opts);
+  if (opts.command === "delete-backup") return deleteBackup(opts);
+  if (opts.command === "restore") return restore(opts);
   throw new Fail(`unknown command ${opts.command}; see --help`);
 }
 

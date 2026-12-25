@@ -80,13 +80,15 @@ describe("SAVEPOINT で開いた取引", () => {
     await expect(c.run(b.run("SAVEPOINT s"))).resolves.toBeDefined();
     await c.run(b.run("RELEASE s"));
     expect(ints((await c.run(a.run("SELECT v FROM t ORDER BY id"))).rows)).toEqual([5, 0]);
+    // 2 回目は別の行で競合させる。id = 1 は上の競合で「取り合いの多いキー」として覚えられ、次に鍵で読む取引が助言ロックを取る
+    // (Q2d) ので、b の書込はそれを待ち、競合にならない。
     await c.run(a.run("SAVEPOINT s"));
-    await c.run(a.run("SELECT v FROM t WHERE id = 1"));
-    await c.run(b.run("UPDATE t SET v = 6 WHERE id = 1"));
-    await c.run(a.run("UPDATE t SET v = 9 WHERE id = 2"));
+    await c.run(a.run("SELECT v FROM t WHERE id = 2"));
+    await c.run(b.run("UPDATE t SET v = 6 WHERE id = 2"));
+    await c.run(a.run("UPDATE t SET v = 9 WHERE id = 1"));
     await expect(c.run(a.run("RELEASE s"))).rejects.toBeInstanceOf(ConflictError);
     await c.run(a.run("ROLLBACK"));
-    expect(ints((await c.run(a.run("SELECT v FROM t ORDER BY id"))).rows)).toEqual([6, 0]);
+    expect(ints((await c.run(a.run("SELECT v FROM t ORDER BY id"))).rows)).toEqual([5, 6]);
   });
 });
 

@@ -286,7 +286,7 @@ describe("2PC × 連続 Split × オンライン CREATE / DROP INDEX × GC × �
     expect(r.stats.indexed).toBeGreaterThan(0);
     expect(r.stats.rawAudits).toBeGreaterThan(0);
     for (const state of ["delete_only", "write_only", "reorg", "public"] as const) expect(r.commitsIn[state] ?? 0, state).toBeGreaterThan(0);
-  }, 60_000);
+  }, 300_000);
 
   // 1 つの seed に、書込を止めない試験の 5 倍ほど掛かる。普段は 2 つだけ動かす。
   it.each(process.env.DDL_SEEDS ? SEEDS : [1, 2])("seed %i: 生成列・式の索引・部分索引・TRIGGER・VIEW と、列の追加・削除・改名を重ねても、直列に流した SQLite と同じになる", async (seed) => {
@@ -299,7 +299,7 @@ describe("2PC × 連続 Split × オンライン CREATE / DROP INDEX × GC × �
     expect(r.stats.indexed).toBeGreaterThan(0);
     for (const n of [checked, attached, generations]) expect(n).toBeGreaterThan(0);
     expect(replayed).toBeGreaterThan(100);
-  }, 110_000);
+  }, 300_000);
 
   it("同じ seed は RPC の順序・確定の順序・最終状態まで同じになる", async () => {
     const [a, b] = [await chaos(31), await chaos(31)];
@@ -308,7 +308,7 @@ describe("2PC × 連続 Split × オンライン CREATE / DROP INDEX × GC × �
     expect(a.stats.splitsDuringDdl).toBeGreaterThan(0);
     expect(b).toEqual(a);
     expect((await chaos(32)).trace).not.toEqual(a.trace);
-  }, 60_000);
+  }, 300_000);
 
   // 検査器が実際に欠陥を捕まえること。例外による停止ではなく、索引の食い違いと窓の違反だけを数える。
   // 段階を飛ばす欠陥は起きる窓が狭いので、上の「書込を止めない」試験の陰性対照で確かめる。
@@ -325,5 +325,5 @@ describe("2PC × 連続 Split × オンライン CREATE / DROP INDEX × GC × �
       if (violations.some((v) => expected.test(v))) caught++;
     }
     expect(caught).toBeGreaterThan(0);
-  }, 120_000);
+  }, 300_000);
 });

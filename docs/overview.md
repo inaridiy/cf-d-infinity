@@ -92,6 +92,12 @@ a `SAVEPOINT` outside a transaction opens one, and releasing it commits.
 - **Reads** see a snapshot at the transaction's read timestamp and take no locks. The Worker remembers every span it
   read, including empty ranges.
 - **Writes** are buffered in the Worker until commit, and the transaction keeps its own writes visible to itself.
+- **Reads by key** are kept by the transaction. A statement that fixes every column of the primary key or of a unique
+  index reads its row by key, and a later read of the same key in the same transaction is answered in the Worker
+  without an RPC: `SELECT … WHERE id = ?` followed by `UPDATE … WHERE id = ?` reads the row once. A read answered this
+  way is still validated at commit. The transaction keeps at most 1,024 keys and 1 MiB, and no value over 64 KiB; a
+  key it has dropped is read again. If the read timestamp has to move (the uncertainty window, see [Time](#time)),
+  everything read so far is first checked to be unchanged at the new timestamp, and the kept values are discarded.
 - **Commit** validates every span the transaction read. A version committed there after the read timestamp fails the
   commit (`ConflictError`), so no phantom gets through. Write intents and short-lived, persisted
   read intents are written only now. A read intent keeps other writers out of the span until the decision is known.
@@ -135,6 +141,9 @@ the Worker, pushing work down to the Regions (Tier 1):
 - **Coprocessor pushdown.** Filters without subqueries, projections, partial aggregates and top-N run inside the
   Region Durable Objects. Each Region returns pages of about 1 MiB.
 - **Indexes.** Point reads, range scans and index lookups use the primary key and secondary indexes in `public` state.
+  Inside a transaction that can write, a statement that reads at most 256 rows by key is not pushed down: the Worker
+  reads the keys itself, so that the transaction can use them again (see [Transactions](#transactions)). A column
+  value over 64 KiB then takes one more round trip, which a pushed-down read does not need.
 - **DML** writes the row together with every index entry in the same commit.
 
 The catalog snapshot is leased for 2 seconds (`PRODUCTION_CATALOG_LEASE_MS`; override with `DINF_CATALOG_LEASE_MS`). A
@@ -211,15 +220,216 @@ parent's Durable Object.
 3. `P` drains: it refuses new intents and resolves the remaining ones through their `DinfTx` decisions.
 4. `P` freezes. `DinfMeta` commits or aborts the split in two phases.
 
-The children inherit the parent's clock floor, transaction outcomes, accepted schema-epoch window and backfill pins. A
-split coordinator may disappear at any point: `DinfMeta`'s alarm recovers or aborts the split.
+The children inherit the parent's clock floor, transaction outcomes, accepted schema-epoch window and backfill pins.
 
-**Operations and automatic splits.** The Service Binding entrypoint `DinfDatabase` exposes `regions()` (per-Region row,
-TOAST overflow, tombstone, DO SQLite `databaseSize` and byte-weighted `suggestedSplitKeyHex` statistics) and
-`splitRegion(regionId, splitKeyHex?, splitId?)` (online `P → L, R` split, defaulting to the Region's byte-weighted
-midpoint key when `splitKeyHex` is omitted). Automatic background split triggering by size or load policy is not wired
-yet, so splits run when invoked by an operator or internal management Worker (or at initialization via
-`DINF_INITIAL_ROUTES`).
+`P` refuses reads and writes only from the freeze until the children's routes are public. That window does not depend
+on the Region's size (4 to 56 ms on local workerd for 8 MiB to 527 MiB), and the Worker's own retry of a refused
+statement hides it from autocommit statements. A transaction that is in the middle of its commit on `P` when the drain
+starts is aborted after 100 ms and sees an ordinary retryable conflict.
+
+### Who starts a split
+
+Only `DinfMeta`'s alarm starts a split, one at a time. It runs the split coordinator inside the alarm, so the work does
+not depend on any Worker request staying alive. If the alarm run is lost at any step, the next alarm first settles the
+split it left behind (abort if undecided, redeliver if decided) and then goes on. Two kinds of wish reach the alarm:
+
+- **Automatic.** A Region's maintenance sends a wish when all three hold: its storage (`databaseSize`) is at least the
+  threshold `T`, its live bytes (rows and TOAST chunks) are at least `T/2 + 16 MiB`, and it has an interior split key.
+  `T` is `DINF_SPLIT_THRESHOLD_BYTES`, default 256 MiB, at most 2 GiB; `0` turns automatic splitting off. The live-byte
+  floor is what stops repeated splitting: `databaseSize` can be 1.3 to 2.8 times the live bytes (already-flushed WAL,
+  old versions, tombstones), so a Region that is large only by its history is not split. The Region counts its rows
+  only when its storage is over `T` and has grown by `T/4` since the last count, or once an hour.
+- **Operator.** `DinfDatabase.splitRegion(regionId, splitKeyHex?, splitId?)` records a wish and waits for its outcome.
+  It bypasses the threshold, the floor and the cooldown, is tried once, and its outcome (the two children, or the
+  reason it was aborted) is kept by `splitId`: a repeated call with the same `splitId` returns the same outcome, and
+  the split finishes even if the caller goes away.
+
+The alarm checks the conditions again with the Region just before it starts. A wish for a Region that has shrunk, lost
+its interior key or been retired is dropped with the reason recorded.
+
+**Where the key is.** Each child must keep at least 10% of the parent's live bytes (rows and TOAST chunks together), so
+a child is at most 90% of its parent and repeated splitting ends. Within that range the split key is the start of a
+slot (`d | table | slot`) nearest to the middle, so a row, its local index entries and its TOAST chunks stay in one
+Region and table scans keep being pushed down to the Regions. Usually that is close to half; when slots are large a
+child can be off by up to one slot, and a child that still has more than the floor splits once more when its storage
+reaches `T`. Only when no slot start lies in the range (one slot holds more than 90% of the Region) is the key a key
+inside that slot; statements on that table then still answer correctly, also when a row and some of its TOAST chunks
+end up in different Regions, but read the rows into the Worker. Index entries in the `g`, `u` and `f` key spaces are
+independent of each other and are split at any key. An operator's explicit `splitKeyHex` is used as given.
+
+**Failures and retries.** An attempt that has started exporting and is then abandoned (an error, a lost alarm run, or
+yielding to a schema change) counts against the Region: the next attempt comes after 30 s, then after 2 min, and after
+the third the Region cools down for 1 hour with the reason kept. After the cooldown `DinfMeta` tries again by itself.
+`regions()` shows each Region's wish, its attempts and the last reason.
+
+**Schema changes.** A split and a non-online schema change (including DDL inside a transaction) exclude each other, as
+before. Two rules keep a schema change from waiting for a whole split: while a schema change is waiting, the alarm does
+not start a split (this costs nothing and is not counted), and a split that has not yet started its drain aborts in
+favour of the waiting schema change (this is counted as an attempt). A schema change therefore waits at most for one
+cutover. An operator's split yields in the same way and returns a retryable error (`SQLITE_BUSY`); call again with a new
+`splitId`. Online index builds do not exclude splits.
+
+`regions()` also returns per-Region rows, bytes, TOAST chunks, tombstones, `databaseSize` and the suggested split key.
+The counts are read in pages of bounded size, so one call never holds a Region for long; they are not from one instant.
+
+## Backup and restore
+
+A backup is the whole database as it was at one timestamp `T`: every table of the catalog, every index that was public,
+the rowid counters and the catalog itself. It is stored in R2 under `backups/`, outside `DINF_DO_NAME_PREFIX`, and is
+restored into a deployment that has never been used. The protocol is model Q12 (`specs/q12_backup_restore.qnt`); the
+code is `src/backup/`.
+
+The four operations are methods of the Service Binding entrypoint `DinfDatabase` and commands of `cf-d-infinity`. They
+are not reachable over the Hrana HTTP endpoint.
+
+| `DinfDatabase` | Command | What it does |
+|---|---|---|
+| `backup(id?)` | `backup [ID]` | Takes a backup. Without an id, one is made from the time (`20261225T153000123Z-1a2b3c4d`) |
+| `backups()` | `backups` | Lists finished backups, and ids that have parts but no manifest (`incomplete`) |
+| `deleteBackup(id)` | `delete-backup ID` | Deletes a backup. The id cannot be used again |
+| `restore(id, { regions? })` | `restore ID [--regions N]` | Loads a backup into this database, which must never have been used |
+
+### Taking a backup
+
+1. The driver reads the catalog version `E`.
+2. It asks every Region for a timestamp and takes the largest as `T`. Every commit acknowledged before the call is at or
+   before `T` on its Region.
+3. It pins `T` on every Region. A Region refuses when it no longer accepts `E`; the driver then starts over. The pin
+   waits until every write prepared before `T` is decided, and from then on the Region commits only after `T`.
+4. It copies the rowid counters. A rowid is covered by its counter before the row commits, so counters read after the
+   pins cover every row at `T`.
+5. `DinfMppExecutor` tasks read each Region's R2 snapshot at `T` (the reader of distributed queries) and write
+   **parts**: objects in the `.sst` page format, about 4 MiB each, holding the rows, index entries, FTS5 entries and
+   TOAST chunks of the tables in `E`. Entries of an index that is not public in `E` are left out, and so is the index in
+   the copied catalog. A task stops after about 600 R2 requests or 256 MiB and returns the key to continue from.
+6. When the parts cover the key space exactly once, the driver writes the manifest `backups/<id>.manifest` with a
+   conditional PUT. **A backup exists when its manifest exists.**
+
+Writes continue during a backup. A transaction that spans Regions is in the backup entirely or not at all. An index
+that was being built or dropped is absent after a restore; create it again.
+
+Every database that uses the same R2 bucket shares `backups/`, so ids are shared too: `backup(id)` refuses an id that a
+database with another prefix has used.
+
+Calling `backup(id)` again returns the same backup if it is finished. If the earlier call died, the new call starts
+over with a new `T`; the parts of the dead attempt stay in R2, and `backups()` lists the id as `incomplete` until a
+later call finishes it or `deleteBackup` removes it. Finishing a backup deletes nothing.
+
+`deleteBackup(id)` replaces the manifest with an empty marker and then deletes everything under `backups/<id>/`. The
+marker stays, so an attempt that is still running cannot publish the id afterwards. One call deletes up to 20,000
+objects and answers `more: true` when some are left; call it again.
+
+**A row deleted from the database stays in every older backup until that backup is deleted.** If you promise to erase
+data, delete the backups that hold it.
+
+### Restoring
+
+`restore(id)` needs a database that has never been used: no table, view or trigger was ever created (the catalog is at
+its first version and no table or index number was handed out), no `PRAGMA user_version` or `application_id` was set,
+no Split and no schema change ever ran, and no rowid was allocated. `DinfMeta` checks this and records the restore in
+one transaction. A database is restored at most once.
+
+1. `DinfMeta` records the restore and the layout of the new Regions. From here until step 4 it hands out no catalog
+   and no routes: every other request fails at once with code `DINF_RESTORING` and is not retried by D∞.
+2. The Regions are created the way split children are. `DinfMppExecutor` tasks read the parts, verify their SHA-256 and
+   row count, and install the rows that fall into each Region's span.
+3. Each Region takes `T` as its clock floor and low-water mark and starts accepting requests. Everything it commits
+   afterwards is later than `T`.
+4. `DinfMeta` publishes the catalog, the rowid counters and the routes in one transaction.
+5. The Regions that existed before the restore are retired, so a Worker with old routes fetches the new ones.
+
+The number of Regions follows from the size of the parts, or from `regions`. By default a Region receives half of
+`DINF_SPLIT_THRESHOLD_BYTES` (128 MiB with the default threshold), so a restored Region does not split again at once; there
+are at most 1,024 Regions, and a larger database continues to split by itself afterwards. Borders are chosen by the same
+rule as split keys: the start of a slot when one lies near the wanted size, so table scans on the restored database
+are pushed down to the Regions. A backup with few parts restores into few Regions. `splitRegion` is refused until the restore
+is finished.
+
+If the caller dies, call `restore(id)` again: it continues from the record and from what each Region already holds.
+If a part is missing or does not match its manifest, or the backup is deleted half way, the restore fails and the
+database stays in `DINF_RESTORING` for good. Deploy with another prefix and restore there.
+
+Not restored: older versions of rows (the restored database starts at `T`), transaction outcomes (a retry of a commit
+never spans a restore), and schema changes that were in progress.
+
+### Going back to a backup
+
+D∞ never restores over a live database. To go back:
+
+1. Stop the application's writes. Anything committed after `T` is not in the backup.
+2. Set `DINF_DO_NAME_PREFIX` to a new value and deploy. The deployment now addresses new, empty Durable Objects and a
+   new R2 prefix. The Durable Objects of the old prefix refuse requests from then on; their data is untouched.
+3. Run `cf-d-infinity restore <id> --remote`, or call `env.DB.restore(id)`.
+4. Let the application write again.
+
+To return to the old data, set the variable back and deploy. Nothing deletes the old prefix; remove its R2 objects
+(`ns/<old prefix>/`) yourself when you no longer need them.
+
+### Scheduled backups
+
+D∞ has no scheduler of its own. Call `backup()` from a Cron Trigger of the application Worker:
+
+```ts
+// wrangler.jsonc: "triggers": { "crons": ["0 3 * * *"] },
+//                 "services": [{ "binding": "DB", "service": "<the D∞ Worker>", "entrypoint": "DinfDatabase" }]
+import type { DinfBinding } from "cf-d-infinity/client";
+
+export default {
+  async scheduled(_controller: ScheduledController, env: { DB: DinfBinding }) {
+    const taken = await env.DB.backup!();
+    if (!taken.ok) throw new Error(taken.error.message);
+    // Keep the seven newest backups. Ids made from the time sort by age.
+    const all = await env.DB.backups!();
+    if (!all.ok) throw new Error(all.error.message);
+    const old = all.value.filter((b) => b.state === "complete").map((b) => b.id).sort().slice(0, -7);
+    for (const id of old) {
+      for (;;) {
+        const res = await env.DB.deleteBackup!(id);
+        if (!res.ok) throw new Error(res.error.message);
+        if (!res.value.more) break;
+      }
+    }
+  },
+};
+```
+
+### Cost and limits
+
+Measured with `test/backup-measure.test.ts` (simulator: real SQLite Regions and the production driver and tasks, with
+in-memory R2 and RPCs, so the times show the cost of the code, not of the network) and with
+`test/backup-restore-workerd.test.ts` (local workerd, one Region). Rows of about 1 kB with one secondary index, four
+Regions in the simulator. Not measured on Cloudflare.
+
+| Data | Parts | Backup | Backup, first `.sst` | Restore | R2 requests for a backup | Region RPCs | Largest task (R2 requests) |
+|---|---|---|---|---|---|---|---|
+| 10 MB | 4 | 0.2 s | 0.4 s | 0.1 s | 13 GET, 5 PUT | 16 | 5 |
+| 100 MB | 29 | 1.3 s | 3.1 s | 1.3 s | 107 GET, 30 PUT | 16 | 39 |
+| 1 GB | 271 | 10.7 s | 20.1 s | 9.8 s | 1,086 GET, 272 PUT | 17 | 324 |
+
+- **R2.** A backup reads the Regions' `.sst` pages (one GET per MiB) and writes about 1.05 times the data (one PUT per
+  4 MiB, plus the manifest). A restore issues one GET per part.
+- **Load on the Regions.** A Region answers four small RPCs per backup (timestamp, pin, snapshot pointer, release) and
+  one more per extra task; it reads no rows for the backup. The pins keep the versions at `T` until the backup ends
+  (10-minute pins, renewed), so a Region under heavy writes holds more old versions for that time.
+- **First `.sst`.** When a Region has no `.sst` yet, or its `.sst` is more than 4,096 commits behind, the first task
+  builds one: one Region RPC and one PUT per MiB ("first `.sst`" above; 1,085 extra RPCs and 1,097 extra PUTs at 1 GB).
+- **Memory.** The driver holds the list of parts. A task holds one part, a few `.sst` pages of read-ahead and the
+  versions newer than the `.sst` (at most 32 MiB). Sampled after a forced GC, the JS memory of a run stayed between 9
+  and 47 MB while exporting and did not grow from 10 MB to 1 GB; it did not grow across restore tasks either.
+- **Local workerd, one Region.** 10 MB: backup 0.15 s (0.5 s with the first `.sst`), restore 0.2 s. 100 MB: 1.2 s
+  (3.4 s), restore 1.6 s. 1 GB: 21.7 s (54.8 s), restore 28.4 s into two Regions. In the 1 GB run the single Region's
+  first `.sst` took more than 2,000 outgoing requests in one task, which the Workers Free plan would refuse (see below).
+
+Where a platform limit stops it, and what happens then:
+
+| Limit | When it is reached | What happens |
+|---|---|---|
+| Outgoing requests of one invocation (Workers Paid: 10,000, configurable with `limits.subrequests`; Workers Free: 1,000 to Cloudflare services) | A task that must first build the `.sst` of a large Region: the build alone takes two requests per MiB (measured: 602 R2 requests and 271 Region RPCs for a 250 MB Region), so a Region above roughly 4.5 GB on the paid plan and 450 MB on the free plan. Local workerd does not enforce the limit, so this was not observed. Distributed queries and Splits build the `.sst` the same way and meet the same bound | The task fails and is retried five times; `backup()` then throws. No manifest is written, the parts stay as an `incomplete` backup, and the pins expire. Keep Regions small, or raise the limit |
+| Outgoing requests of the driver | Three per Region plus one per task: about 20 for 1 GB in four Regions | Not reached below hundreds of gigabytes |
+| Wall time of the caller (15 minutes for a Cron Trigger) | The backup runs inside the caller's call | The call ends without a manifest. The next `backup(id)` starts over from the beginning, with a new `T` |
+| Durable Object RPC payload (32 MiB) | Parts are about 4 MiB; a row larger than that is a part of its own (a TOAST chunk is at most 512 KiB) | Not reached |
+| Pin lifetime (10 minutes, renewed between tasks) | A Region loses its pin while the versions at `T` have been collected | The task fails with `snapshot too old`, and `backup()` throws |
+| Restore, same request limits | 64 parts per task: one GET and one Region RPC each | A failed task is retried; a failed `restore()` is continued by calling it again |
 
 ## Schema changes
 
@@ -423,10 +633,16 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 | Nesting of one expression: parentheses, function calls, subqueries, `CASE` and prefix operators, plus chains of comparison, `IS`, `IN`, `LIKE`, `BETWEEN` and `COLLATE` (each link is one level) | 250 levels (`MAX_NESTING`) | `src/sql/parser.ts` |
 | Width, precision or result of one `printf()` / `format()` call | 16 Mi characters (`MAX_FIELD_CHARS`) | `src/sql/printf.ts` |
 | Result of one distributed query | 24 MiB (`MAX_RESULT_BYTES`) | `src/mpp/query-do.ts` |
+| Live rows of a Region that one split can move. A split runs inside one alarm invocation and needs about 4.2 requests (Region RPC and R2) per MiB of live rows; 10,000 subrequests per invocation allow about 2 GiB. A larger Region (possible when rows arrive faster than splits finish) fails to split, cools down and is retried hourly. On Workers Paid, raise `limits.subrequests` in the Wrangler configuration (up to 10,000,000) before a bulk load; the next bound is the 15 minutes one alarm may run | about 2 GiB with the default limit; the threshold itself is capped at 2 GiB (`MAX_SPLIT_THRESHOLD_BYTES`) | `src/split/split-policy.ts` |
+| One slot of one table within a Region. When a single slot holds more than 90% of the live bytes of a Region that must split (a table far larger than the number of slots times the threshold, or a composite primary key whose first column has few values), the Region is split inside the slot, and scans of that table are no longer pushed down: the Worker reads the rows | answers stay correct; cost grows | `src/split/boundary.ts`, `src/exec/operators.ts` |
 | WAL versions merged onto one Region's `.sst` during a distributed scan | 32 MiB; past it the task rebuilds the `.sst` once and fails if the merge is still too large | `src/mpp/r2-snapshot.ts`, `src/mpp/mpp-executor.ts` |
 | Distributed query timeout / one task attempt / attempts per task | 30 min / 5 min / 5 | `src/mpp/mpp-planner.ts` |
 | Snapshot pin of a distributed query | 10 min (`DEFAULT_PIN_TTL_MS`) | `src/mpp/r2-snapshot.ts` |
 | Distributed query results kept by `DinfQuery` | 1 hour (`QUERY_RETENTION_MS`), then its storage is wiped | `src/mpp/query-do.ts`, `src/cloudflare/query-do.ts` |
+| Backup: one part / one task / snapshot pin / attempts per task | about 4 MiB (`DEFAULT_PART_BYTES`) / about 600 R2 requests or 256 MiB (`DEFAULT_TASK_R2_OPS`, `DEFAULT_TASK_BYTES`) / 10 min, renewed / 5. [What stops a backup](#cost-and-limits) | `src/backup/parts.ts`, `src/backup/backup.ts` |
+| Backup id | `[A-Za-z0-9_-]`, 1 to 64 characters; never reusable after `deleteBackup` | `src/backup/format.ts` |
+| Objects deleted by one `deleteBackup` call | 20,000, then `more: true` | `src/backup/backup.ts` |
+| Regions created by one restore | 4,096 on request; by default one per half split threshold of parts, at most 1,024 | `src/backup/restore.ts` |
 | Idle Hrana stream | rolled back after 60 s (`DEFAULT_STREAM_IDLE_TTL_MS`) | `src/api/hrana.ts` |
 | FTS5 distinct terms per row / total tokens per row | 8,192 / 65,536 (`MAX_FTS_DISTINCT_TERMS_PER_ROW`, `MAX_FTS_TOTAL_TOKENS_PER_ROW`) | `src/codec/fts.ts` |
 | FTS5 encoded term length / index write bytes per row | 1,024 bytes / 512 KiB (`MAX_FTS_TERM_BYTES`, `MAX_FTS_OPS_BYTES_PER_ROW`) | `src/codec/fts.ts` |
@@ -635,9 +851,9 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
-- **Formal models.** Fifteen Quint models (`specs/`, Q1–Q11 plus Q2b to Q2e) are checked on every run with 217 checks:
-  193 TLC runs and 24 `quint test` runs. The TLC runs are exhaustive green runs, 122 red runs against 118 seeded bugs, and
-  reachability witnesses. For 79 of the 118 bugs, a fault switch puts the same bug into the code, and a deterministic
+- **Formal models.** Seventeen Quint models (`specs/`, Q1–Q12 plus Q2b to Q2e and Q3b) are checked on every run with 269 checks:
+  240 TLC runs and 29 `quint test` runs. The TLC runs are exhaustive green runs, 149 red runs against 145 seeded bugs, and
+  reachability witnesses. For 106 of the 145 bugs, a fault switch puts the same bug into the code, and a deterministic
   simulator test replays the model's counterexample with the switch off and on. For the other 39, a test drives the same
   ordering on the fixed code only. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives
@@ -646,7 +862,10 @@ The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI
   injection over concurrent SQL workloads. They check balances, indexes against rows, F1 windows, Elle-style
   serializability of key-value histories, and analytical answers against Tier 1. One workload gives its table triggers,
   generated columns, a view and expression, partial and unique indexes, changes those definitions while writers run, and
-  then replays every committed transaction in commit order on real SQLite: both must end with the same rows. Each checker also runs with a fault
+  then replays every committed transaction in commit order on real SQLite: both must end with the same rows. Another
+  takes backups at random moments under writes, Splits, online index builds, `DROP TABLE`, restarts and lost RPCs,
+  restores each into a cluster with a different number of Regions, and compares every table, view, index lookup and FTS5
+  search with a real SQLite that replays the acknowledged commits up to the backup's timestamp. Each checker also runs with a fault
   switch on, to show that it catches the bug. `scripts/nightly.sh` sweeps more seeds.
 - **SQLite oracles.** Differential tests compare results, storage classes and errors with real SQLite. They include
   sqllogictest (`select1`–`select5`, the full set with `SLT_FULL=1`), a SQL compatibility audit and ORM tests
@@ -659,6 +878,15 @@ The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI
   `node scripts/sweep.mjs test/cost-oracle.test.ts 1 200`). The answers are compared with SQLite as well, on several
   Regions and inside transactions with uncommitted writes. The causes it found that are not fixed are named in
   `test/cost/oracle.ts` and reproduced in `test/open/cost-index-access.test.ts`.
+- **Round trips.** An ORM awaits each statement, so an interactive transaction takes (statements) × (sequential RPC
+  steps per statement) × (one round trip). `test/txn-round-trips.test.ts` fixes the steps of the common statement shapes
+  inside an open transaction: 2 for a first read, update or delete by a `TEXT` or composite primary key (the key's
+  index entry, then the row), 1 by an `INTEGER PRIMARY KEY`, 0 for a row the transaction has already read by key, and
+  1 for a single-row `INSERT` that fails on a conflict. The first read of a transaction that touches two Regions takes
+  one step more, because one Region fixes the read timestamp before the other is asked.
+  `test/point-read-serial.test.ts` runs such transactions concurrently under splits, lost RPCs and clock skew, and
+  replays the committed ones in commit order on SQLite; with a switch that leaves reads by key out of the read set, it
+  finds transactions that are not serializable.
 - **workerd.** The Durable Objects, alarms, R2 and Service Bindings are exercised on real workerd through Miniflare.
   `scripts/cloudflare-check.sh` deploys a throwaway Worker and runs a smoke test against it; it is run only when the
   owner asks.

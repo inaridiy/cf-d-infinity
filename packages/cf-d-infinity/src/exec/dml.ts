@@ -1306,12 +1306,17 @@ export async function executeInsert(
         : NOTHING_NEEDED;
   const writer = new RowWriter(txn, table, rt, stmt.returning, maxBytes, new TriggerRunner(txn, optOptions, nowMs, active));
   let lastInsertRowid: bigint | null = null;
+  // 衝突が誤りになるか、行を置き換える INSERT は、成功するなら全ての制約を確かめる。先に全部を並べて読んでも読み過ぎにならないので、
+  // 1 行でも先読みする (制約の数だけ直列に並んでいた往復が 1 つになる)。最初の衝突で止まる文 (DO UPDATE・DO NOTHING・OR IGNORE) の
+  // 1 行は、今までどおり順に確かめる: 先に読んだ行に当たれば、往復なしで終わる。
+  const checksEveryConstraint = !checkOrder.some((c) => c.upsert || c.action === "IGNORE");
 
   /**
-   * 複数行 INSERT の 1 窓分 (最大 64 行・256 キー) の衝突検査キーと自動採番 rowid キーを
+   * INSERT の 1 窓分 (最大 64 行・256 キー) の衝突検査キーと自動採番 rowid キーを
    * `recordReadSpan: false` で `pointCache` に先読みし、直列 `get` RPC を `O(Regions)` の並列 `batchGet` に束ねる。
    * - 先読みの試算中に型エラー・制約エラーが出た行の手前で窓を切り、例外順序と SAVEPOINT 意味論を 100% 保つ。
    * - `ReadSpan` は本ループの `detectConflicts` / `allocateRowid` が実際に `getPoint` したキーだけが昇格記録される。
+   * - rowid の空きは、どの行も衝突しないものとして 1 回目に並べて読む。衝突で採番が変わった分だけを 2 回目に読み足す。
    */
   const prefetchInsertWindow = async (startRow: number): Promise<number> => {
     const maxEnd = Math.min(sourceRows.length, startRow + DML_PREFETCH_ROW_WINDOW);
@@ -1399,6 +1404,10 @@ export async function executeInsert(
     }
 
     if (previews.length > 0) {
+      const hopedSteps = previews.flatMap((p) => (p.ignoredBeforeCheck ? [] : p.explicitIpk !== null ? [p.explicitIpk] : p.autoRowid ? [null] : []));
+      if (hopedSteps.some((s) => s === null) && txn.peekRowidKeys) {
+        for (const k of await txn.peekRowidKeys(table.tableId, hopedSteps)) addWave1Key(k);
+      }
       const wave1Vals = wave1Keys.length > 0 ? await txn.batchGet(wave1Keys, { recordReadSpan: false }) : [];
       const wave2Keys: Uint8Array[] = [];
       const wave2Seen = new Set<string>(wave1IndexByHex.keys());
@@ -1457,7 +1466,7 @@ export async function executeInsert(
     let prefetchedUntil = 0;
     for (let rowIdx = 0; rowIdx < sourceRows.length; rowIdx++) {
       // 前の行の rowid に依る値は、先に作れない。
-      if (sourceRows.length > 1 && rowIdx >= prefetchedUntil && !rowByRow && !movesWithRowid) {
+      if ((sourceRows.length > 1 || checksEveryConstraint) && rowIdx >= prefetchedUntil && !rowByRow && !movesWithRowid) {
         prefetchedUntil = await prefetchInsertWindow(rowIdx);
       }
       let srcRow = sourceRows[rowIdx]!;

@@ -204,7 +204,8 @@ describe("TRIGGER が保つ外部コンテンツの索引は、分割と障害�
   // 並行制御・再起動・分割の欠陥を 1 つずつ入れる。例外で止まることではなく、索引の食い違いだけを数える。
   it.each(["refreshIgnoresIntent", "noHlcCeiling", "staleRouteDoubleRead", "cutoverWithIntent"] as const)("陰性対照: %s なら、同じ検査器が違反を出す", async (fault) => {
     let caught = 0;
-    for (let seed = 1; seed <= 6 && !caught; seed++) if ((await chaos(seed, { [fault]: true })).violations.some((v) => /malformed|MATCH/.test(v))) caught++;
+    // 欠陥が現れる seed は、文の往復の数が変わるたびに動く (cutoverWithIntent は 24 個のうち 5〜9 個で現れる)。
+    for (let seed = 1; seed <= 12 && !caught; seed++) if ((await chaos(seed, { [fault]: true })).violations.some((v) => /malformed|MATCH/.test(v))) caught++;
     expect(caught).toBeGreaterThan(0);
   }, 120_000);
 });

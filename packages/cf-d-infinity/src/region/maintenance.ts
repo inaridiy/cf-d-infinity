@@ -7,6 +7,7 @@
 //   (d) R2 の古い .sst・WAL と、退役した祖先の列を片付ける (collectRegionGarbage)。1 回につき LIST を 3 つ以上出すので、フラッシュの
 //       たびには行わない。新しく要らなくなるものが出るのは .sst を作り直したときなので、その回と、猶予や固定の期限が切れたものを
 //       拾うための一定の周期 (r2GcIntervalMs)、消し残しがあるとき、アラームを止める前の最後の回にだけ行う。
+//   (f) 大きくなっていれば、分割の希望を MetaDO へ送る (Q3b)。Region は自分では分割しない。
 //   (e) 次のアラームの時刻を決める。仕事が残っていればすぐ、書込から保持期間が過ぎるまでは間をあけて、その後は止める
 //       (次の書込が改めて起こす)。
 //
@@ -20,7 +21,9 @@ import { decodeHlc, DEFAULT_MAX_CLOCK_OFFSET_MS, encodeHlc, type HlcBytes } from
 import type { MetaRpc } from "../meta/meta-kernel";
 import type { R2BucketBackend } from "../r2/r2-backend";
 import { buildRegionSst, collectRegionGarbage, flushRegionWalToR2 } from "../r2/wal-sst";
-import type { Runtime } from "../runtime";
+import { sleep, type Runtime } from "../runtime";
+import { scanRegionStats } from "../split/region-probe";
+import { SPLIT_PROBE_INTERVAL_MS, splitRefusal, type SplitPolicyFaults } from "../split/split-policy";
 import type { SqliteKvBackend } from "../storage/backend";
 import { isSingleWriterTxId, pushToResolve } from "../txn/fan-out";
 import type { TxRpc } from "../txn/txdo";
@@ -64,6 +67,9 @@ export interface RegionMaintenanceOptions {
   readonly tx?: () => TxRpc;
   /** 保守による孤児 intent 解決 (finalize2pc / resolveSingleWriter) 後に揮発ロックを解放するフック (Q2d)。 */
   readonly onFinalizeTx?: (txId: string, ts?: HlcBytes) => void;
+  /** 自動 Split の閾値 (バイト)。0 か省略なら、分割を望まない。meta が要る。 */
+  readonly splitThresholdBytes?: number;
+  readonly faults?: SplitPolicyFaults;
 }
 
 export interface MaintenanceReport {
@@ -78,6 +84,8 @@ export interface MaintenanceReport {
   readonly r2Deleted: number;
   /** 次のアラームの時刻 (DO の時計)。null なら止める。 */
   readonly nextAtMs: number | null;
+  /** この回に大きさを調べ直したか。wished は、分割の希望を送ったか。 */
+  readonly split?: { readonly wished: boolean; readonly refusal: string | null };
 }
 
 /** 同じ DO の RegionKernel を RegionRpc として呼ぶ (自分自身への RPC を送らない)。 */
@@ -98,6 +106,67 @@ export function localRegionRpc(
     return out;
   };
   return rpc as unknown as RegionRpc;
+}
+
+/** 大きさを調べ直した記録の置き場 (本番は Region の SQLite)。 */
+export interface SplitWishState {
+  get(k: string): number | undefined;
+  set(k: string, v: number): void;
+  del(k: string): void;
+}
+export interface SplitWishDeps {
+  readonly regionId: string;
+  readonly kernel: () => RegionKernel;
+  readonly meta: () => MetaRpc;
+  /** 自動 Split の閾値 (バイト)。0 なら望まない。 */
+  readonly thresholdBytes: number;
+  readonly state: SplitWishState;
+  /** 統計のページの間に呼ぶ。同じ DO の中で数えるので、ここで実行を手放す。 */
+  readonly pause?: () => Promise<void>;
+  readonly faults?: SplitPolicyFaults;
+}
+
+/**
+ * 大きくなっていれば、分割の希望を MetaDO へ送る (Q3b)。物理の大きさ (O(1)) が閾値以上になったら、生きた行の大きさと
+ * 分割キーをページに分けて数え、条件を満たせば望む。数え直すのは、前に数えたときから T / 4 育ったときか、
+ * SPLIT_PROBE_INTERVAL_MS が過ぎたときだけ。やり直し・待ち・冷却は MetaDO が持つので、ここでは送り直さない。
+ */
+export async function wishSplitIfLarge(deps: SplitWishDeps, wall: number): Promise<MaintenanceReport["split"]> {
+  const { regionId, state, thresholdBytes: threshold } = deps;
+  if (threshold <= 0) return undefined;
+  const region = deps.kernel();
+  if (region.lifecycle !== "active") return undefined;
+  const { databaseBytes, routeEpoch } = region.storageStats();
+  if (databaseBytes === null || databaseBytes < threshold) {
+    // 閾値を下回ったら、次に超えたときに改めて数える。
+    if (state.get("split_probe_bytes") !== undefined) {
+      state.del("split_probe_bytes");
+      state.del("split_probe_ms");
+    }
+    return undefined;
+  }
+  let lastBytes = state.get("split_probe_bytes");
+  const lastMs = state.get("split_probe_ms");
+  // 前に数えた後に物理の大きさが縮んでいれば (世代や WAL の回収)、育った分はそこから測る。縮んだ後に生きた行が増えて下限を
+  // 超えても、前に数えたときの大きさに届くまで数え直さない、ということが無いようにする。
+  if (lastBytes !== undefined && databaseBytes < lastBytes - threshold / 16) {
+    lastBytes = databaseBytes;
+    state.set("split_probe_bytes", databaseBytes);
+  }
+  if (
+    lastBytes !== undefined && lastMs !== undefined &&
+    databaseBytes < lastBytes + threshold / 4 && wall < lastMs + SPLIT_PROBE_INTERVAL_MS
+  )
+    return undefined;
+  const stats = await scanRegionStats(localRegionRpc(regionId, deps.kernel), regionId, {
+    ...(deps.pause ? { pause: deps.pause } : {}),
+    ...(deps.faults ? { faults: deps.faults } : {}),
+  });
+  const refusal = splitRefusal(stats, threshold, deps.faults);
+  if (refusal === null) await deps.meta().recordSplitWish(regionId, routeEpoch);
+  state.set("split_probe_bytes", databaseBytes);
+  state.set("split_probe_ms", wall);
+  return { wished: refusal === null, refusal };
 }
 
 const STATE_TABLE = "dinf_region_maintenance";
@@ -322,8 +391,30 @@ export class RegionMaintenance {
       // 途中で退役したか、まだ公開されていない。次の実行が状態を見直す。
       if (!(e instanceof NotOwnerError)) throw e;
     }
+    // 希望を送れなくても、保守は失敗にしない。調べ直した記録を残さないので、次の回がもう一度試す。
+    const split = await this.considerSplit(wall).catch(() => undefined);
     const nextAtMs = this.nextAt(wall, dropped, tombstones, ended, r2HasMore || expiredHasMore);
-    return { lifecycle: this.kernel().lifecycle, flushedSeq, sst, dropped, tombstones, ended, r2Deleted, nextAtMs };
+    return {
+      lifecycle: this.kernel().lifecycle, flushedSeq, sst, dropped, tombstones, ended, r2Deleted, nextAtMs,
+      ...(split ? { split } : {}),
+    };
+  }
+
+  private considerSplit(wall: number): Promise<MaintenanceReport["split"]> {
+    if (!this.opts.meta) return Promise.resolve(undefined);
+    return wishSplitIfLarge(
+      {
+        regionId: this.regionId,
+        kernel: this.kernel,
+        meta: this.opts.meta,
+        thresholdBytes: this.opts.splitThresholdBytes ?? 0,
+        state: { get: (k) => this.get(k), set: (k, v) => this.set(k, v), del: (k) => this.del(k) },
+        // ページの間で実行を手放し、利用者の文を通す。
+        pause: () => sleep(this.runtime, 0),
+        ...(this.opts.faults ? { faults: this.opts.faults } : {}),
+      },
+      wall,
+    );
   }
 
   private baseSettled(wall: number): boolean {

@@ -88,7 +88,7 @@ runs on production data.
 
 | Import | Contents |
 |---|---|
-| `cf-d-infinity/cloudflare` | The Durable Object classes `DinfRegion`, `DinfTx`, `DinfMeta`, `DinfSession`, `DinfQuery`, `DinfMppExecutor`; the Service Binding entrypoint `DinfDatabase` (`execute`, `batch`, `openSession`, `tables`, `regions`, `splitRegion`); `connectLocal(env)`, `connectMpp(env)`, `handleDinfRequest(request, env)` |
+| `cf-d-infinity/cloudflare` | The Durable Object classes `DinfRegion`, `DinfTx`, `DinfMeta`, `DinfSession`, `DinfQuery`, `DinfMppExecutor`; the Service Binding entrypoint `DinfDatabase` (`execute`, `batch`, `openSession`, `tables`, `regions`, `splitRegion`, `backup`, `backups`, `deleteBackup`, `restore`); `connectLocal(env)`, `connectMpp(env)`, `handleDinfRequest(request, env)` |
 | `cf-d-infinity/client` | `connect(binding)`, the D1-compatible client for a database in another Worker. About 14 KB, with no SQL engine in it |
 
 `lib/cloudflare.js` imports only `cloudflare:workers`. It bundles no WebAssembly and no SQLite: the SQL engine is
@@ -106,6 +106,7 @@ Everything lives in `wrangler.jsonc`.
 | `DINF_AUTH_TOKEN` | secret | Bearer token required by `handleDinfRequest` for the Hrana HTTP endpoint (fail-closed: missing or empty token returns `401`). The Service Binding needs no token |
 | `DINF_INITIAL_ROUTES` | var, optional | Pre-split key ranges, parsed only once on first initialization when the catalog is empty (default: one Region `r0` covering `00`–`ff`). Format: JSON array `[{"regionId":"r0","start":"00","end":"80"},{"regionId":"r1","start":"80","end":"ff"}]` where `regionId` matches `[A-Za-z0-9_-]+` and `start`/`end` are even-length hex bytes covering `00` to `ff` without gaps |
 | `DINF_CATALOG_LEASE_MS` | var, optional | How long a Worker reuses its catalog snapshot (default 2000) |
+| `DINF_SPLIT_THRESHOLD_BYTES` | var, optional | A Region splits by itself when its storage reaches this many bytes and its live rows are at least half of it plus 16 MiB (default 268435456, 256 MiB; from 1048576 to 2147483648; `0` turns automatic splitting off). An invalid value stops the Durable Objects from starting |
 | `DINF_ERASE_RETENTION_MS` | var, optional | How long overwritten and deleted versions are kept before they are physically erased from Durable Object storage and R2 (default and minimum 120000) |
 | `DINF_LOCATION_HINT` | var, optional | Durable Object [location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/) used when an object is first created: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr` or `me`. It does not move existing objects. Set it before the first deploy, near your users |
 | `DINF_DO_NAME_PREFIX` | var, optional | Prefix for Durable Object names and R2 keys (`[A-Za-z0-9_-]+:?`). Changing it starts an empty database beside the old one, whose data stays where it is |

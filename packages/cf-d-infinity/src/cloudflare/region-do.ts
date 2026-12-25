@@ -29,6 +29,7 @@ import {
   REGION_METHODS,
   REGION_WRITE_METHODS,
   servicesFromEnv,
+  splitThresholdBytesOf,
   type DinfEnv,
   type KernelEnvelope,
 } from "./worker-rpc";
@@ -216,6 +217,8 @@ export class DinfRegion extends DurableObject<DinfEnv> {
     const runtime = systemRuntime;
     const services = servicesFromEnv(env, runtime);
     const eraseRetentionMs = eraseRetentionMsOf(env);
+    // 壊れた値は、ここで (DO の構築で) 断る。MetaDO も同じ値を読む。
+    const splitThresholdBytes = splitThresholdBytesOf(env);
     this.host = new RegionHost({
       db: cloudflareSqlite(ctx.storage),
       scheduler: doAlarmScheduler(ctx.storage),
@@ -223,7 +226,7 @@ export class DinfRegion extends DurableObject<DinfEnv> {
       r2: cloudflareR2(env.DINF_R2, { runtime, keyPrefix: r2KeyPrefixOf(env) }),
       meta: () => services.meta,
       tx: () => services.tx,
-      ...(eraseRetentionMs !== undefined ? { maintenance: { eraseRetentionMs } } : {}),
+      maintenance: { splitThresholdBytes, ...(eraseRetentionMs !== undefined ? { eraseRetentionMs } : {}) },
     });
     void ctx.blockConcurrencyWhile(async () => {
       await this.host.start();
