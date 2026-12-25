@@ -337,7 +337,7 @@ valid, so it can miss another Worker's DDL for as long as the lease lasts; `Dinf
 newest catalog.
 
 Differences from SQLite: `rootpage` is only a distinct positive number (D∞ has no pages); there is no
-`sqlite_sequence` table and no rows for FTS5 shadow tables; a table created before the catalog stored the text shows a
+`sqlite_sequence` table (a statement that names it is refused) and there are no rows for FTS5 shadow tables; a table created before the catalog stored the text shows a
 statement rebuilt from its definition.
 
 A `PRAGMA` is one of three kinds. A real answer comes from the catalog and matches SQLite's columns and values. An
@@ -423,7 +423,8 @@ nothing, when the index is larger than the 32 MiB operator limit; that is about 
 one entry for each distinct term. For a larger table, run `'delete-all'` and then insert the rows in ranges, each in its
 own transaction: `INSERT INTO f(rowid, a, b) SELECT id, a, b FROM t WHERE id > ? AND id <= ?`.
 
-The options `contentless_unindexed=1`, `locale=1` and `tokendata=1` are refused, and so is `RETURNING` on a command.
+The options `prefix`, `columnsize`, `detail`, `contentless_unindexed=1`, `locale=1` and `tokendata=1` are refused, and so
+are the functions `snippet()` and `highlight()`, a change of the `rank` configuration, and `RETURNING` on a command.
 
 Intentional SQLite differences (none depends on placement): (1) `ALTER TABLE <fts> RENAME TO <col>`
 when `<col>` matches an existing column is rejected up front with `vtable constructor failed` rather than succeeding and

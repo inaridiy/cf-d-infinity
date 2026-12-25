@@ -1407,6 +1407,8 @@ function bindExprNode(
         return opts.ftsCollector.addScore(hit.col.ftsSourceId, weights, false);
       }
       if (!KNOWN_SCALAR_FUNCS.has(fnName)) {
+        // FTS5 の補助関数。「関数がない」では書き間違いに見えるので、対応していないと言う。
+        if (fnName === "snippet" || fnName === "highlight") throw new UnsupportedError(`the FTS5 function ${fnName}()`);
         throw new SqlError(`no such function: ${node.name.name}`);
       }
       if (isStar || !acceptsArgCount(fnName, rawItems.length)) {

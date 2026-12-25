@@ -4,7 +4,7 @@
 // 同じ演算子がそのまま行うので、どの問い合わせにも書ける。取引の中では、写しはその取引の DDL を含む (txn.catalog)。
 
 import type { CatalogSnapshot, TableSchema } from "../contracts/phase1";
-import { SqlError } from "../errors";
+import { SqlError, UnsupportedError } from "../errors";
 import { asciiFold, sqlInt, sqlNull, sqlText, type Affinity, type SqlValue } from "../value";
 import type { LogicalPlan, OutputColumn } from "./plan";
 import { SCHEMA_TABLE_COLUMNS, isSchemaTable, pragmaRelation } from "./pragma";
@@ -56,6 +56,7 @@ function schemaTable(name: string, alias: string, catalog: CatalogSnapshot): Cat
 
 /** 名前の指すカタログの表。どれでもなければ undefined (利用者の表が先に引かれていること)。 */
 export function catalogRelation(name: string, alias: string, catalog: CatalogSnapshot, hasArg = false): CatalogRelation | undefined {
+  rejectSequenceTable(name);
   if (isSchemaTable(name)) return hasArg ? undefined : schemaTable(name, alias, catalog);
   const pragma = pragmaRelation(name, catalog, hasArg);
   if (!pragma) return undefined;
@@ -77,11 +78,17 @@ export function rejectSchemaTable(name: string, what: "modified" | "dropped" | "
     throw new SqlError(`table ${asciiFold(name).startsWith("sqlite_temp_") ? "sqlite_temp_master" : "sqlite_master"} may not be ${what}`);
 }
 
+/** AUTOINCREMENT の番号の表は持たない。「表がない」では書き間違いに見えるので、対応していないと言う。 */
+function rejectSequenceTable(name: string): void {
+  if (asciiFold(name) === "sqlite_sequence") throw new UnsupportedError("the sqlite_sequence table");
+}
+
 /** INSERT・UPDATE・DELETE の書き込み先の表。書けないものなら、SQLite と同じ文言で投げる。 */
 export function writableTable(name: string, catalog: CatalogSnapshot, inTrigger = false): TableSchema {
   const table = catalog.tablesByFoldedName.get(asciiFold(name));
   if (table) return table;
   rejectSchemaTable(name, "modified");
+  rejectSequenceTable(name);
   const view = catalog.viewsByFoldedName?.get(asciiFold(name));
   if (view) {
     // SQLite は、書けないことより先に、VIEW の中身の誤りを知らせる。
