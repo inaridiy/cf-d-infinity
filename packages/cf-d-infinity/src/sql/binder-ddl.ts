@@ -55,6 +55,7 @@ import { orderGeneratedColumns } from "../codec/generated";
 import { bindRowExpr, type RowExprTable } from "./binder-row-expr";
 import { checkHoldsForDefaults } from "./row-expr";
 import { foreignKeysOf, foreignKeysOfColumn } from "./foreign-keys";
+import { boundTableOf } from "./bound-table";
 import { declaredAffinity, fitsStrictType, strictTypeProblem } from "./strict";
 
 /** まだ束縛していない CHECK。列が全て出揃ってから束縛する (後ろの列も参照できる)。 */
@@ -719,7 +720,7 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot, names?: Na
     kind: "create_index",
     name,
     tableName: table.name,
-    tableId: table.tableId,
+    boundTo: boundTableOf(table),
     ifNotExists,
     kind_,
     columns: cols,
@@ -770,7 +771,7 @@ function bindAddedColumn(
   }
   return {
     column,
-    boundTo: { tableId: table.tableId, slotCount: slotIndex },
+    boundTo: boundTableOf(table),
     ...(checks.length > 0 ? { checks } : {}),
     ...(verifyRows || requireEmpty !== undefined ? { verifyRows: true } : {}),
     ...(requireEmpty !== undefined ? { requireEmpty } : {}),

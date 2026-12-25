@@ -249,6 +249,18 @@ export interface NewInlineIndexSpec {
   readonly onConflict?: ConflictAction;
 }
 
+/**
+ * 式や文面を列に束縛した DDL が、束縛した時に見た表の形。列の番号が同じなら、型・照合・置き場所も同じなので、番号と名前の並びで
+ * 決まる。適用する時に違っていれば、式は別の列を指し、文面は今ない名前を残し得るので、束縛からやり直させる
+ * (StaleSchemaError、src/sql/bound-table.ts)。
+ */
+export interface BoundTable {
+  readonly tableId: number;
+  /** 外した列も含む、物理の列の数。 */
+  readonly slotCount: number;
+  readonly columns: readonly { readonly columnId: number; readonly name: string }[];
+}
+
 export type CatalogDdlMutation =
   | {
       readonly kind: "create_table";
@@ -301,11 +313,8 @@ export type CatalogDdlMutation =
       readonly column: NewColumnSpec;
       /** 足す列の定義の文面。省けば表の文面を定義から作り直す。 */
       readonly columnSql?: string;
-      /**
-       * 行に束縛した式を持つときだけ: 束縛した時の表。適用する時に別の表になっていたり列が増えていたりすれば、`slotIndex` が
-       * ずれるので、束縛からやり直させる (StaleSchemaError)。
-       */
-      readonly boundTo?: { readonly tableId: number; readonly slotCount: number };
+      /** 行に束縛した式を持つときに要る。 */
+      readonly boundTo?: BoundTable;
       readonly checks?: readonly CheckConstraintSpec[];
       /** 既にある行が新しい制約を満たすかを、行を読んで確かめること。式だけで決まるなら付けない。 */
       readonly verifyRows?: boolean;
@@ -319,8 +328,8 @@ export type CatalogDdlMutation =
       readonly kind: "create_index";
       readonly name: string;
       readonly tableName: string;
-      /** 束縛時に対象表だった不変 `tableId`。適用時に同名で作り直された別表への `whereExpr` 誤束縛を防ぐ。 */
-      readonly tableId?: number;
+      /** 式か WHERE を持つときに要る。 */
+      readonly boundTo?: BoundTable;
       readonly ifNotExists: boolean;
       readonly kind_: IndexKind;
       readonly columns: readonly NewIndexColumnRef[];

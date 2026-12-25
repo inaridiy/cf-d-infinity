@@ -59,6 +59,7 @@ import type { Runtime } from "../../src/runtime";
 import { asciiFold, type SqlValue } from "../../src/value";
 import { decodeFullRawTableRow, encodeIndexKeyAndPayload } from "../../src/codec/index-entry";
 import { matchesDataHeader, runV2Coprocessor } from "../../src/exec/coprocessor";
+import { isStillBound } from "../../src/sql/bound-table";
 import type { V2CoprocessorPlan } from "../../src/sql/plan";
 import { SeededRng } from "./virtual-runtime";
 import { spansFromCuts, tableSlotCuts } from "./region-cuts";
@@ -701,7 +702,7 @@ export class InMemTxnClient implements TxnClient {
     }
     const table = this.tablesByFoldedName.get(asciiFold(op.tableName));
     if (!table) throw new SqlError(`no such table: ${op.tableName}`);
-    if ((op.tableId !== undefined || op.whereExpr !== undefined) && table.tableId !== op.tableId) {
+    if (op.boundTo ? !isStillBound(table, op.boundTo) : op.whereExpr !== undefined || op.columns.some((c) => c.expr !== undefined)) {
       throw new StaleSchemaError(Math.max(0, this.schemaEpoch - 1), this.schemaEpoch);
     }
     if (op.kind_ === "unique") {
