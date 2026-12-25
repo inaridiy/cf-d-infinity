@@ -747,6 +747,8 @@ export interface BindExprOptions {
   readonly inAggregate?: boolean;
   /** 集約クエリ (`GROUP BY` / `HAVING` / 集約関数あり) なら true (`bm25()` を拒否、P2-4)。 */
   readonly isAggQuery?: boolean;
+  /** ORDER BY の項なら true。集約のない問い合わせの ORDER BY の集約だけ、SQLite は名前の解決を通し、後で別の文言で断る。 */
+  readonly orderByTerm?: boolean;
 }
 
 /** テーブルの物理スロット (0..physicalSlots.length-1) をそのまま指すスコープを作る。 */
@@ -1277,7 +1279,7 @@ export function bindExpr(
         const orderBy = rawItems.length > 0 && !isStar ? bindSortTerms(funcArgs?.orderBy, (n) => bindExpr(n, scope, state, aggInnerOpts)) : [];
         rejectOuterOwnedAggregate(fnName, [...boundArgs, ...(filterExpr ? [filterExpr] : []), ...orderBy.map((o) => o.expr)]);
         if (!opts.allowAgg || !opts.aggCollector) {
-          throw new SqlError(`misuse of aggregate: ${node.name.name}()`);
+          throw new SqlError(opts.orderByTerm ? `misuse of aggregate: ${node.name.name}()` : `misuse of aggregate function ${node.name.name}()`);
         }
         const collation = boundArgs.length > 0 ? exprCollation(boundArgs[0]!) : "BINARY";
         const call: BoundAggCall = {

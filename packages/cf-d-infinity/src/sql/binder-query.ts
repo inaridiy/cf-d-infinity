@@ -1242,6 +1242,7 @@ export function bindSingleSelect(
           windowCollector,
           ftsCollector,
           isAggQuery,
+          orderByTerm: true,
         }),
       )
     : undefined;
