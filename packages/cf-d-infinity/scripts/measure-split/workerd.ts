@@ -617,10 +617,14 @@ export async function measureAuto(root: string, totalMiB: number, thresholdBytes
     const largest = [...list].sort((a, b) => b.liveBytes - a.liveBytes)[0]!;
     const statsPages = await must(`/statsPages?region=${largest.regionId}`);
     const count = await must("/count");
-    const of = (kind: Op["kind"]) => {
-      const xs = ops.filter((o) => o.kind === kind);
+    const of = (kind: Op["kind"], from = ops) => {
+      const xs = from.filter((o) => o.kind === kind);
       return { ...summarize(xs.map((o) => o.ms)), failed: xs.filter((o) => !o.ok).length, errors: [...new Set(xs.filter((o) => !o.ok).map((o) => o.error!))].slice(0, 5) };
     };
+    // 積み終えた後の文。大きい INSERT が同じスレッドを使わなくなるので、残りの分割の影響だけが見える。
+    const settled = ops.filter((o) => o.startedAt > loadedAt);
+    const lastSplitAt = (timeline.at(-1)?.atMs ?? 0) + started;
+    const whileSplitting = settled.filter((o) => o.startedAt <= lastSplitAt);
     const slow = ops.filter((o) => o.kind !== "noop").sort((a, b) => b.ms - a.ms)[0];
     return {
       totalMiB,
@@ -641,6 +645,15 @@ export async function measureAuto(root: string, totalMiB: number, thresholdBytes
         read: of("read"),
         noop: of("noop"),
         slowest: slow ? { kind: slow.kind, ms: slow.ms, atMs: slow.startedAt - started } : null,
+        afterLoad: {
+          splitsAfterLoad: timeline.filter((t) => t.atMs + started > loadedAt).length,
+          untilLastSplit: { write: of("write", whileSplitting), read: of("read", whileSplitting), noop: of("noop", whileSplitting) },
+          afterLastSplit: {
+            write: of("write", settled.filter((o) => o.startedAt > lastSplitAt)),
+            read: of("read", settled.filter((o) => o.startedAt > lastSplitAt)),
+            noop: of("noop", settled.filter((o) => o.startedAt > lastSplitAt)),
+          },
+        },
       },
       // MetaDO への読みの往復。idle は何も積む前、quiet は積んでいる間で分割が進んでいないとき、busy は分割を進めているとき。
       metaMs: {
