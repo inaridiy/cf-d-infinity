@@ -23,6 +23,7 @@ import {
 } from "./expr";
 import {
   mapWindowCallExprs,
+  readsFtsIndex,
   type LogicalPlan,
   type OrderByItem,
   type OutputColumn,
@@ -42,10 +43,6 @@ import { indexKeySpecs, selectAccessPathForScan, selectLookupAccessForJoin } fro
 
 function columnTypesForSchema(schema: readonly OutputColumn[]): ColumnType[] {
   return schema.map(() => "mixed");
-}
-
-function isFtsLogicalScan(scan: Extract<LogicalPlan, { kind: "scan" }>): boolean {
-  return (scan.ftsMatches && scan.ftsMatches.length > 0) || scan.columns.some((c) => c.ftsScore !== undefined);
 }
 
 /**
@@ -320,7 +317,7 @@ function lookupRightScan(
   physExpr: (e: BoundExpr) => BoundExpr,
   join: Omit<Extract<PhysicalPlan, { kind: "index_lookup_join" }>, "kind" | "target" | "rightResidualFilter" | "rightFallback">,
 ): PhysicalPlan | null {
-  if (scan.kind !== "scan" || isFtsLogicalScan(scan) || right.kind === "empty") return null;
+  if (scan.kind !== "scan" || readsFtsIndex(scan) || right.kind === "empty") return null;
   const target = selectLookupAccessForJoin(scan, join.rightKeys, join.keyCollations, join.keyAffinities);
   if (!target) return null;
   const rightRes = combineConjuncts(scan.predicates);
@@ -407,13 +404,14 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
       };
 
     case "scan": {
-      if ((plan.ftsMatches && plan.ftsMatches.length > 0) || plan.columns.some((c) => c.ftsScore !== undefined)) {
+      if (readsFtsIndex(plan)) {
         const residual = combineConjuncts(plan.predicates);
         return {
           kind: "fts_scan",
           table: plan.table,
           columns: plan.columns,
           matches: plan.ftsMatches ?? [],
+          ...(plan.ftsContent ? { content: { source: plan.ftsContent, read: plan.ftsReadColumns ?? new Set() } } : {}),
           residualFilter: residual ? physExpr(residual) : undefined,
           schema: plan.schema,
         };
@@ -544,7 +542,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
             if (
               plan.joinType !== "INNER" ||
               plan.left.kind !== "scan" ||
-              isFtsLogicalScan(plan.left) ||
+              readsFtsIndex(plan.left) ||
               left.kind === "empty"
             ) {
               return null;

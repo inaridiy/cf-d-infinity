@@ -150,6 +150,7 @@ export class D1Database {
   /** @internal 1 文を実行する。開いた取引があればその接続で、取引を開く文なら新しい接続で、ほかは自動確定で。 */
   async runStatement(stmt: WireStatement): Promise<WireResult> {
     let pinned = this.pinned;
+    const opened = !pinned;
     if (!pinned && opensTransaction(stmt.sql)) {
       pinned = this.pinned = { session: await this.executor.openSession({ bookmark: this.bookmark }) };
     }
@@ -159,8 +160,8 @@ export class D1Database {
       if (!r.inTransaction) await this.unpin(pinned);
       return this.seen(r);
     } catch (e) {
-      // 取引を開く文自体が失敗した接続は、何も持たないので返す。
-      if (this.pinned === pinned && opensTransaction(stmt.sql)) await this.unpin(pinned);
+      // 取引を開く文自体が失敗した接続は、何も持たないので返す。開いた取引の中の BEGIN の誤りは、その取引を終わらせない。
+      if (opened) await this.unpin(pinned);
       throw e;
     }
   }

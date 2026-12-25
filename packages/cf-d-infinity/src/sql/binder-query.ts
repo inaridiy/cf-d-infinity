@@ -51,6 +51,7 @@ import {
   someExpr,
   type BoundExpr,
 } from "./expr-ir";
+import { bindFtsContent, isExternalContent, scanFtsContent } from "./fts-content";
 import { bindWithClause } from "./binder-cte";
 import { indexVisibleToQueries } from "./index-states";
 import { JSON_EACH_COLUMNS, JSON_EACH_ROWID, JSON_EACH_VISIBLE_COLUMNS, JSON_TABLE_FUNCS } from "./json";
@@ -268,7 +269,7 @@ export function bindFromItem(
     state.names?.table(source.type === "member_expr" ? source.property : source, tableId);
     const ftsSourceId = plan.table.fts ? state.allocFtsSourceId() : undefined;
     if (ftsSourceId !== undefined) {
-      plan = { ...plan, ftsSourceId };
+      plan = { ...plan, ftsSourceId, ...(isExternalContent(plan.table) ? { ftsReadColumns: new Set<number>() } : {}) };
     }
     let ftsColCursor = 0;
     for (let idx = 0; idx < plan.columns.length; idx++) {
@@ -293,6 +294,7 @@ export function bindFromItem(
         affinity: sc.affinity,
         collation: sc.collation,
         ...(ftsSourceId !== undefined ? { ftsSourceId, ftsColumnIndex } : {}),
+        ...(plan.ftsReadColumns ? { ftsReadColumns: plan.ftsReadColumns } : {}),
       });
     }
     if (ftsSourceId !== undefined) {
@@ -1244,7 +1246,7 @@ export function bindSingleSelect(
   // 5b. FTS5 MATCH / スコア列 (`bm25()` / `rank`) を各 scan に差し込み、JOIN 各段と全式をリマップ
   let resolvedHaving = rawHaving;
   let resolvedOrderSpecs = rawOrderSpecs;
-  if (ftsCollector.hasAny()) {
+  if (ftsCollector.hasAny() || scansExternalContent(plan)) {
     if (isAggQuery && ftsCollector.usedBm25) {
       throw new SqlError("unable to use function bm25 in the requested context");
     }
@@ -1292,8 +1294,9 @@ export function bindSingleSelect(
         const scores = ftsCollector.scoresFor(p.ftsSourceId);
         const colMap = Array.from({ length: p.columns.length }, (_, i) => i);
         const scoreToCol = new Map<number, number>();
+        const content = isExternalContent(p.table) ? bindFtsContent(p.table, activeState) : undefined;
         if (matches.length === 0 && scores.length === 0) {
-          return { plan: p, colMap, scoreToCol };
+          return { plan: content ? scanFtsContent(p, content) : p, colMap, scoreToCol };
         }
         const extraCols: ScanColumnSpec[] = [];
         const extraSchema: OutputColumn[] = [];
@@ -1319,13 +1322,14 @@ export function bindSingleSelect(
           });
           scoreToCol.set(scoreIdx, base + k);
         }
+        const scan: Extract<LogicalPlan, { kind: "scan" }> = {
+          ...p,
+          columns: [...p.columns, ...extraCols],
+          schema: [...p.schema, ...extraSchema],
+          ...(matches.length > 0 ? { ftsMatches: matches } : {}),
+        };
         return {
-          plan: {
-            ...p,
-            columns: [...p.columns, ...extraCols],
-            schema: [...p.schema, ...extraSchema],
-            ...(matches.length > 0 ? { ftsMatches: matches } : {}),
-          },
+          plan: !content ? scan : matches.length > 0 ? { ...scan, ftsContent: content } : scanFtsContent(scan, content),
           colMap,
           scoreToCol,
         };
@@ -1471,6 +1475,13 @@ export function bindSingleSelect(
   );
 }
 
+/** FROM に外部コンテンツ表の走査があるか。副問い合わせの中は、その問い合わせの束縛が受け持つ。 */
+function scansExternalContent(p: LogicalPlan): boolean {
+  if (p.kind === "scan") return isExternalContent(p.table);
+  if (p.kind === "join") return scansExternalContent(p.left) || scansExternalContent(p.right);
+  return p.kind === "filter" && scansExternalContent(p.input);
+}
+
 function isWindowPlaceholder(e: BoundExpr): boolean {
   return e.kind === "col" && (e.outerDepth ?? 0) === 0 && isWindowRefIndex(e.index);
 }
@@ -1517,5 +1528,11 @@ function attachWindowNode(
 /** `BindState` に渡すクエリバインドフック。 */
 export const QUERY_BINDER_HOOKS: QueryBinderHooks = {
   bindQueryNode,
-  bindTableRefToScan,
+  bindInTable(ref, alias, state, outerScopes) {
+    const plan = bindTableRefToScan(ref, alias, state, outerScopes);
+    if (plan.kind !== "scan" || plan.table.rowidMode !== "hidden_rowid") return plan;
+    const columns = plan.columns.filter((c) => !c.isRowid);
+    const scan = { ...plan, columns, schema: plan.schema.filter((_, i) => !plan.columns[i]!.isRowid) };
+    return isExternalContent(plan.table) ? scanFtsContent(scan, bindFtsContent(plan.table, state)) : scan;
+  },
 };

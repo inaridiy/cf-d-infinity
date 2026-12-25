@@ -105,6 +105,7 @@ import type {
   TriggerValueRef,
 } from "../sql/plan";
 import { DEFAULT_MAX_OPERATOR_BYTES, estimateRowBytes } from "./coprocessor";
+import { executeFtsDelete, executeFtsInsert, executeFtsUpdate, ftsUpdatedRowid } from "./fts-dml";
 import { buildEvalContext, collectPlanRows, type ExecRuntime } from "./operators";
 
 export interface DmlResult {
@@ -426,7 +427,7 @@ async function stageRowDeletes(txn: TxnHandle, table: TableSchema, hits: readonl
 }
 
 /** INTEGER PRIMARY KEY 列への厳密整数変換。NULL は「振ってもらう」なのでそのまま返す。 */
-const coerceIpkValue = (v: SqlValue): SqlValue => (v === null ? null : sqlInt(requireInt64(v)));
+export const coerceIpkValue = (v: SqlValue): SqlValue => (v === null ? null : sqlInt(requireInt64(v)));
 
 /**
  * 1 つの文が書く行の仕上げと検査。SQLite と同じ順に、親和性・生成列の計算・NOT NULL・CHECK を掛ける (一意性はこの後)。
@@ -828,7 +829,7 @@ function planReadsTable(plan: LogicalPlan, tableId: number): boolean {
   return found;
 }
 
-async function evalReturningRow(
+export async function evalReturningRow(
   returning: BoundReturningSpec,
   slots: readonly SqlValue[],
   rt: ExecRuntime,
@@ -937,7 +938,7 @@ function buildDmlTargetPlan(
   return { kind: "project", input: plan, exprs: pkExprs, schema: pkSchema };
 }
 
-function makeReturnedCollector(maxBytes: number): {
+export function makeReturnedCollector(maxBytes: number): {
   rows: SqlValue[][];
   push: (row: SqlValue[]) => void;
 } {
@@ -1161,7 +1162,7 @@ class TriggerRunner {
 const DML_PREFETCH_ROW_WINDOW = 64;
 const DML_PREFETCH_MAX_KEYS = 256;
 
-function ftsStatsKeysOf(tableId: number): Uint8Array[] {
+export function ftsStatsKeysOf(tableId: number): Uint8Array[] {
   const out: Uint8Array[] = new Array(FTS_STATS_STRIPES);
   for (let s = 0; s < FTS_STATS_STRIPES; s++) out[s] = encodeFtsStatsKey(tableId, s);
   return out;
@@ -1182,6 +1183,7 @@ export async function executeInsert(
   /** この文を本体に持つ、動いている TRIGGER の名前。 */
   active: readonly string[] = [],
 ): Promise<DmlResult> {
+  if (stmt.table.fts?.content || stmt.ftsHidden) return executeFtsInsert(stmt, txn, params, optOptions, nowMs);
   const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   const rt: ExecRuntime = {
     txn,
@@ -1510,7 +1512,7 @@ export async function executeInsert(
  * 代入を施した行を targetSlots に作る。DROP COLUMN で欠番になったスロットには NULL を書く。消した列の値はここで行から
  * 落ち、TOAST に置いた値のチャンクも、値の替わった列と同じ道で消える。
  */
-async function applyAssignmentsInPlace(
+export async function applyAssignmentsInPlace(
   table: TableSchema,
   assignments: readonly BoundAssignment[],
   evalRow: readonly SqlValue[],
@@ -1572,6 +1574,7 @@ export async function executeUpdate(
   /** この文を本体に持つ、動いている TRIGGER の名前。 */
   active: readonly string[] = [],
 ): Promise<DmlResult> {
+  if (stmt.table.fts?.content) return executeFtsUpdate(stmt, txn, params, optOptions, nowMs);
   const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   const rt: ExecRuntime = {
     txn,
@@ -1588,18 +1591,20 @@ export async function executeUpdate(
   // 計画の中でまとめて求めるほうが速く、答えは同じになる (update-values.ts)。TRIGGER は他の表も書くので、行ごとに走らせる。
   const planValues =
     stmt.from !== undefined ||
-    (!stmt.triggers && !stmt.orderBy && !stmt.limit && values.some(exprContainsSubquery) && valuesFixedBeforeWrites(values, table.tableId));
+    (!stmt.triggers && !stmt.targetPlan && !stmt.orderBy && !stmt.limit && values.some(exprContainsSubquery) && valuesFixedBeforeWrites(values, table.tableId));
 
   // 1. オプティマイザ経由で対象行の主キーだけを実体化 (最小 ReadSpan + Halloween 問題防止 + 非参照 TOAST 列の無水和)
-  const targetLogical = buildDmlTargetPlan(
-    table,
-    stmt.alias,
-    stmt.where,
-    stmt.orderBy,
-    stmt.limit,
-    stmt.offset,
-    planValues ? { from: stmt.from, values } : undefined,
-  );
+  const targetLogical =
+    stmt.targetPlan ??
+    buildDmlTargetPlan(
+      table,
+      stmt.alias,
+      stmt.where,
+      stmt.orderBy,
+      stmt.limit,
+      stmt.offset,
+      planValues ? { from: stmt.from, values } : undefined,
+    );
   const targetPhys = optimizeAndPlan(targetLogical, {
     ...optOptions,
     params,
@@ -1710,6 +1715,7 @@ export async function executeUpdate(
       const assign = async (target: RawRowValue[]) => {
         if (planned) stmt.assignments.forEach((a, i) => (target[a.column.slotIndex] = planned[i]!));
         else await applyAssignmentsInPlace(table, stmt.assignments, old.slots, target, draws.final(rowIdx));
+        if (table.fts) target[0] = sqlInt(ftsUpdatedRowid(target[0] as SqlValue));
       };
       await writer.update(old, assign, how);
     }
@@ -1727,6 +1733,7 @@ export async function executeDelete(
   /** この文を本体に持つ、動いている TRIGGER の名前。 */
   active: readonly string[] = [],
 ): Promise<DmlResult> {
+  if (stmt.table.fts?.content) return executeFtsDelete(stmt, txn, params, optOptions, nowMs);
   const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   const rt: ExecRuntime = {
     txn,
@@ -1740,14 +1747,8 @@ export async function executeDelete(
   const table = stmt.table;
 
   // 1. オプティマイザ経由で対象行の主キーだけを実体化 (最小 ReadSpan + Halloween 問題防止 + 非参照 TOAST 列の無水和)
-  const targetLogical = buildDmlTargetPlan(
-    table,
-    stmt.alias,
-    stmt.where,
-    stmt.orderBy,
-    stmt.limit,
-    stmt.offset,
-  );
+  const targetLogical =
+    stmt.targetPlan ?? buildDmlTargetPlan(table, stmt.alias, stmt.where, stmt.orderBy, stmt.limit, stmt.offset);
   const targetPhys = optimizeAndPlan(targetLogical, {
     ...optOptions,
     params,

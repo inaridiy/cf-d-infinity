@@ -99,6 +99,12 @@ export function addColumnText(sql: string, columnSql: string): string {
   return `${sql.slice(0, at)}, ${columnSql}${sql.slice(at)}`;
 }
 
+/** 表の文面のうち、列の定義に書いた CHECK の数。検査は文面の順なので、足した列の CHECK はこの後、表の制約の前に入る。 */
+export function columnCheckCount(sql: string): number {
+  const constraints = (parseSchemaText(sql).columns.expr.items as Node[]).flatMap((el) => (el.type === "column_definition" ? (el.constraints as Node[]) : []));
+  return constraints.filter((c) => (c.type === "constraint" ? c.constraint : c).type === "constraint_check").length;
+}
+
 /** index 番目 (0 から) の列を消した後の、表の文面。次の列の手前まで、最後の列なら前の `,` から消す (SQLite の dropColumnFunc)。 */
 export function dropColumnText(sql: string, index: number): string {
   const create = parseSchemaText(sql);
@@ -163,11 +169,17 @@ export function tableText(table: TableSchema): string {
   if (table.fts) {
     const { fts } = table;
     const args = table.columns.map((c, i) => quoteIdent(c.name) + (fts.indexedColumns[i] === false ? " UNINDEXED" : ""));
-    args.push(
-      fts.tokenizer === "trigram"
-        ? `tokenize = 'trigram case_sensitive ${fts.caseSensitive ?? 0}'`
-        : `tokenize = 'unicode61 remove_diacritics ${fts.removeDiacritics ?? 1}'`,
-    );
+    const text = (s: string) => `'${s.replaceAll("'", "''")}'`;
+    if (fts.tokenize?.length) args.push(`tokenize = ${quoteIdent(fts.tokenize.map((t) => (/^\w+$/.test(t) ? t : text(t))).join(" "))}`);
+    else if (!fts.tokenize) {
+      args.push(
+        fts.tokenizer === "trigram"
+          ? `tokenize = 'trigram case_sensitive ${fts.caseSensitive ?? 0}'`
+          : `tokenize = 'unicode61 remove_diacritics ${fts.removeDiacritics ?? 1}'`,
+      );
+    }
+    if (fts.content) args.push(`content = ${text(fts.content.table)}`, ...(fts.content.table ? [`content_rowid = ${text(fts.content.rowid)}`] : []));
+    if (fts.contentlessDelete) args.push("contentless_delete = 1");
     return `CREATE VIRTUAL TABLE ${quoteIdent(table.name)} USING fts5(${args.join(", ")})`;
   }
   const parts = table.columns.map((c) => columnText(c, false));
