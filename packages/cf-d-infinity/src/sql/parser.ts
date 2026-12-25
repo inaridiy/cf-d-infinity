@@ -1159,7 +1159,6 @@ class Parser {
         return this.fail();
     }
     // 外部キーの後ろの `[NOT] DEFERRABLE [INITIALLY DEFERRED | IMMEDIATE]`。列の制約では、繰り返し書ける。
-    // 外部キーの句は、シャードへ送る文から外す (ddl.ts)。ここで SQLite より緩く読むと、SQLite が断る文が表定義の履歴に残る。
     const modifiers: Node[] = [];
     if (constraint.type === "references_specification" || constraint.type === "constraint_foreign_key") {
       while (this.isKw("DEFERRABLE") || (this.isKw("NOT") && this.isKw("DEFERRABLE", 1))) {

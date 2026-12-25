@@ -56,8 +56,8 @@ export default {
 - **From another Worker.** Bind `DINF_DB` to the database Worker's `DinfDatabase` entrypoint and call
   `connect(env.DINF_DB)` from `cf-d-infinity/client`.
 - **Drizzle.** `drizzle(connectLocal(env))` and `drizzle(connect(env.DINF_DB))` use `drizzle-orm/d1`. Over HTTP use
-  `drizzle-orm/libsql`; its `migrate()` runs against the Hrana endpoint. Schemas must not declare foreign keys
-  (`.references()`): `REFERENCES` is refused.
+  `drizzle-orm/libsql`; its `migrate()` runs against the Hrana endpoint. Foreign keys (`.references()`) are
+  recorded but not enforced, and `onDelete: "cascade"` deletes nothing: delete the children yourself.
 - **Row order.** Always write `ORDER BY` when order matters. Without it, rows do not come back in rowid order.
 - **Analytical queries.** `connectMpp(env).run(sql)` runs one `SELECT` over a consistent R2 snapshot on executor Durable
   Objects. It returns `{ columns, rows, queryId, snapshotTs }`, with each cell a tagged value such as

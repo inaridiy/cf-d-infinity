@@ -164,7 +164,7 @@ function bindCatalogRelation(relation: CatalogRelation, alias: string, outerScop
   );
   return {
     plan: relation.plan,
-    scope: { columns, rowidSources: [{ tableAlias, hasCollision: false, materialize: () => relation.width }], outerScopes },
+    scope: { columns, rowidSources: [{ tableAlias, materialize: () => relation.width }], outerScopes },
   };
 }
 
@@ -248,9 +248,6 @@ export function bindFromItem(
     if (ftsSourceId !== undefined) {
       plan = { ...plan, ftsSourceId };
     }
-    const userColSet = new Set(plan.table.columns.map((c) => asciiFold(c.name)));
-    const hasCollision =
-      userColSet.has("rowid") || userColSet.has("_rowid_") || userColSet.has("oid");
     let ftsColCursor = 0;
     for (let idx = 0; idx < plan.columns.length; idx++) {
       const sc = plan.columns[idx]!;
@@ -259,7 +256,6 @@ export function bindFromItem(
         rowidSources.push({
           source: nameSource(0),
           tableAlias: foldedAlias,
-          hasCollision,
           materialize: () => rowidIdx,
         });
         continue;
@@ -313,7 +309,6 @@ export function bindFromItem(
       rowidSources.push({
         source: nameSource(pkColId),
         tableAlias: foldedAlias,
-        hasCollision,
         materialize: () => pkIdx,
       });
     }
@@ -418,7 +413,7 @@ function bindTableFunc(call: Node, alias: string | undefined, state: BindState, 
     },
     scope: {
       columns: cols,
-      rowidSources: [{ tableAlias: asciiFold(effectiveAlias), hasCollision: false, materialize: () => JSON_EACH_ROWID }],
+      rowidSources: [{ tableAlias: asciiFold(effectiveAlias), materialize: () => JSON_EACH_ROWID }],
       outerScopes: scope.outerScopes,
     },
     ...(lateral ? { lateral: { kind: "input" } } : {}),

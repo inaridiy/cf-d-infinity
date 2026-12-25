@@ -17,6 +17,7 @@ import { asciiFold, sqlInt, sqlNull, sqlText, type Affinity, type SqlValue } fro
 import { constraintListOrder } from "./index-states";
 import type { Node } from "./parser";
 import type { BoundStatement, LogicalPlan, OutputColumn } from "./plan";
+import { foreignKeyCheckSql, tableForeignKeys } from "./foreign-keys";
 import { literalText } from "./schema-text";
 import { viewColumns } from "./views";
 
@@ -225,6 +226,23 @@ function indexColumnRows(catalog: CatalogSnapshot, name: string): Row[] {
   return [...keys.map((k, i) => row(k, i, true)), ...rest.map((k, i) => row(k, keys.length + i, false))];
 }
 
+/** 外部キーの列 [id, seq, table, from, to, on_update, on_delete, match]。MATCH は、SQLite と同じく読み捨てて NONE と答える。 */
+function foreignKeyRows(catalog: CatalogSnapshot, name: string): Row[] {
+  const table = catalog.tablesByFoldedName.get(asciiFold(name));
+  return (table ? tableForeignKeys(table) : []).flatMap((fk, id) =>
+    fk.columns.map((column, seq) => [
+      int(id),
+      int(seq),
+      sqlText(fk.parent.name),
+      sqlText(table!.columns.find((c) => asciiFold(c.name) === asciiFold(column.name))!.name),
+      fk.parentColumns ? sqlText(fk.parentColumns[seq]!.name) : sqlNull(),
+      sqlText(fk.onUpdate),
+      sqlText(fk.onDelete),
+      sqlText("NONE"),
+    ]),
+  );
+}
+
 const TABLE_INFO = ["cid", "name", "type", "notnull", "dflt_value", "pk"];
 
 const CATALOG_PRAGMAS: Readonly<Record<string, CatalogPragma>> = {
@@ -264,13 +282,11 @@ const CATALOG_PRAGMAS: Readonly<Record<string, CatalogPragma>> = {
     names: indexNames,
   },
   index_xinfo: { columns: ["seqno", "cid", "name", "desc", "coll", "key"], rows: indexColumnRows, names: indexNames },
-  // 外部キーは CREATE TABLE が形で断るので、どちらも行はない。
   foreign_key_list: {
     columns: ["id", "seq", "table", "from", "to", "on_update", "on_delete", "match"],
-    rows: () => [],
+    rows: foreignKeyRows,
     names: tableNames,
   },
-  foreign_key_check: { columns: ["table", "rowid", "parent", "fkid"], rows: () => [], names: tableNames },
 };
 
 // ---- 3. 値 1 つの PRAGMA と、設定 ----
@@ -299,7 +315,7 @@ const booleanNoop = { accept: (value: Node, pragma: string) => (pragmaBoolean(va
 const OFF_ONLY = { accept: only(false), returns: "none" } as const;
 
 const VALUE_PRAGMAS: Readonly<Record<string, ValuePragma>> = {
-  // D∞ は外部キー制約を持てない (CREATE TABLE が形で断る) ので、読めば常に 0、代入は何もしない。drizzle-kit の移行が文の
+  // 外部キーの宣言は覚えるだけで効かせない (foreign-keys.ts) ので、読めば常に 0、代入は何もしない。drizzle-kit の移行が文の
   // 前後に書く `PRAGMA foreign_keys=OFF/ON` をそのまま流せる。
   foreign_keys: constant(int(0), booleanNoop),
   defer_foreign_keys: constant(int(0), booleanNoop),
@@ -366,6 +382,8 @@ const refuse = (pragma: string): never => {
 
 // ---- 4. 文 ----
 
+const FOREIGN_KEY_CHECK = ["table", "rowid", "parent", "fkid"];
+
 /** 真偽の値として読む語 (SQLite の sqlite3GetBoolean)。 */
 const BOOLEAN_WORDS: ReadonlyMap<string, boolean> = new Map([
   ["on", true], ["yes", true], ["true", true], ["off", false], ["no", false], ["false", false],
@@ -404,7 +422,8 @@ function pragmaInt32(node: Node): number {
   return Number.isSafeInteger(n) && n >= -0x8000_0000 && n <= 0x7fff_ffff ? n : 0;
 }
 
-export function bindPragma(ast: Node, catalog: CatalogSnapshot): BoundStatement {
+/** 表を読む PRAGMA (foreign_key_check) は、問い合わせの文面を作って bindSql に束縛させる。 */
+export function bindPragma(ast: Node, catalog: CatalogSnapshot, bindSql: (sql: string) => BoundStatement): BoundStatement {
   const p = ast.pragma as Node;
   const [nameNode, value]: [Node, Node | undefined] =
     p.type === "pragma_assignment" ? [p.name, p.value] : p.type === "pragma_func_call" ? [p.name, p.args.expr] : [p, undefined];
@@ -425,6 +444,14 @@ export function bindPragma(ast: Node, catalog: CatalogSnapshot): BoundStatement 
     // temp は表を持たない。
     if (schema === "temp") return query(lookup.columns, []);
     return query(lookup.columns, value === undefined ? (lookup.all?.(catalog) ?? []) : lookup.rows(catalog, pragmaValueText(value)));
+  }
+
+  if (pragma === "foreign_key_check") {
+    const named = value && catalog.tablesByFoldedName.get(asciiFold(pragmaValueText(value)));
+    if (value && !named) throw new SqlError(`no such table: ${pragmaValueText(value)}`);
+    const tables = schema === "temp" ? [] : named ? [named] : [...catalog.tablesById.values()].reverse();
+    const sql = foreignKeyCheckSql(tables, catalog);
+    return sql === undefined ? query(FOREIGN_KEY_CHECK, []) : bindSql(sql);
   }
 
   if (value !== undefined && (pragma === "user_version" || pragma === "application_id"))
@@ -458,6 +485,7 @@ export function pragmaRelation(name: string, catalog: CatalogSnapshot, hasArg: b
   const folded = asciiFold(name);
   if (!folded.startsWith("pragma_")) return undefined;
   const pragma = folded.slice("pragma_".length);
+  if (pragma === "foreign_key_check") throw new UnsupportedError("pragma_foreign_key_check() in FROM (run PRAGMA foreign_key_check)");
   const lookup = Object.hasOwn(CATALOG_PRAGMAS, pragma) ? CATALOG_PRAGMAS[pragma]! : undefined;
   if (lookup) {
     if (!hasArg) return { columns: lookup.columns, rows: lookup.all?.(catalog) ?? [] };

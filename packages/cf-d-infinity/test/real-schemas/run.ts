@@ -109,13 +109,15 @@ function hideNewIds(r: OracleResult, column: string | undefined, before: bigint)
 
 const STARTED_MS = Date.now();
 
-/** SQLite の時計は止められないので、このプロセスが動いている間の時刻を指す値を、同じ物に置き換えてから比べる。 */
+/** SQLite の時計と乱数は止められないので、このプロセスが動いている間の時刻を指す値と乱数を、同じ物に置き換えてから比べる。 */
 function clockless(r: OracleResult): OracleResult {
   const now = Date.now();
   const near = (ms: number): boolean => ms > STARTED_MS - 2000 && ms < now + 2000;
   const cell = (v: SqlValue): SqlValue => {
     if (v === null || v.tag === "blob") return v;
     if (v.tag === "text") {
+      // `hex(randomblob(16))` のような乱数の ID も、両方で同じにはならない。
+      if (/[0-9a-f]{24}/i.test(v.value)) return sqlText(v.value.replace(/[0-9a-f]{24,}/gi, "<random>"));
       return /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d/.test(v.value) && near(Date.parse(`${v.value.slice(0, 19).replace(" ", "T")}Z`)) ? sqlText("<now>") : v;
     }
     const n = Number(v.value);
@@ -127,13 +129,22 @@ function clockless(r: OracleResult): OracleResult {
 const q = (name: string): string => `"${name.replaceAll('"', '""')}"`;
 const show = (v: SqlValue): string => (v === null ? "NULL" : v.tag === "blob" ? "x''" : JSON.stringify(typeof v.value === "bigint" ? Number(v.value) : v.value));
 
-class App {
-  readonly orig = new SqliteOracle(":memory:", { enableDoubleQuotedStringLiterals: true });
-  readonly mirror = new SqliteOracle(":memory:", { enableDoubleQuotedStringLiterals: true });
-  readonly engine = new SqlEngine(new InMemTxnClient(), { nowMs: () => Date.now() });
+/** 正解の SQLite。D∞ は外部キーを覚えるだけで効かせないので、文が `PRAGMA foreign_keys = ON` と書いても切ったままにする。 */
+class Sqlite extends SqliteOracle {
   constructor() {
-    this.orig.db.exec("PRAGMA foreign_keys = OFF");
+    super(":memory:", { enableDoubleQuotedStringLiterals: true, enableForeignKeyConstraints: false });
   }
+  override run(sql: string, params: readonly SqlValue[] = []): OracleResult {
+    const result = super.run(sql, params);
+    if (/foreign_keys/i.test(sql)) this.db.exec("PRAGMA foreign_keys = OFF");
+    return result;
+  }
+}
+
+class App {
+  readonly orig = new Sqlite();
+  readonly mirror = new Sqlite();
+  readonly engine = new SqlEngine(new InMemTxnClient(), { nowMs: () => Date.now() });
 
   readonly functions = new Set<string>(
     (this.orig.db.prepare("SELECT DISTINCT lower(name) AS n FROM pragma_function_list").all() as { n: string }[]).map((r) => r.n),
@@ -207,8 +218,6 @@ class App {
   /** 移行の 1 文。元のまま両方で通れば true。 */
   async migrate(sql: string): Promise<"accepted" | "sqlite-refused" | "refused"> {
     const o = await attempt(() => this.orig.run(sql));
-    // 外部キーは強制しない。アプリの移行の道具が切って流す物があり、D∞ は外部キーの句を外して比べるため。
-    this.orig.db.exec("PRAGMA foreign_keys = OFF");
     const block = (label: string): void => {
       this.blockers[label] = (this.blockers[label] ?? 0) + 1;
     };

@@ -23,7 +23,7 @@ describe("答える PRAGMA", () => {
       await env.same(...SETUP);
       const cases: string[] = [];
       for (const [pragmas, names] of [
-        [["table_info", "table_xinfo", "index_list", "table_list", "foreign_key_list", "foreign_key_check"], [...TABLES, "USERS", "sqlite_master", "sqlite_schema"]],
+        [["table_info", "table_xinfo", "index_list", "table_list", "foreign_key_list"], [...TABLES, "USERS", "sqlite_master", "sqlite_schema"]],
         [["index_info", "index_xinfo"], [...INDEXES, "USERS_AGE"]],
       ] as const)
         for (const p of pragmas)
@@ -33,9 +33,9 @@ describe("答える PRAGMA", () => {
           }
       for (const p of ["table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list", "table_list"])
         cases.push(`PRAGMA ${p}(nope)`, `SELECT * FROM pragma_${p}('nope')`);
-      for (const p of ["table_info", "index_list", "foreign_key_list", "table_list", "foreign_key_check"])
+      for (const p of ["table_info", "index_list", "foreign_key_list", "table_list"])
         cases.push(`PRAGMA ${p}`, `SELECT * FROM pragma_${p}`, `SELECT * FROM pragma_${p}()`);
-      await env.same(...cases.filter((c) => c !== "PRAGMA foreign_key_check(nope)"));
+      await env.same(...cases);
     }));
 
   it("表の形は、前の表の列を引数に取れて、LEFT JOIN・副問い合わせ・集約でも使える", () =>

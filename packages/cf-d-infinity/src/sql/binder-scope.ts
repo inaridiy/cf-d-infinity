@@ -591,7 +591,6 @@ export interface ScopeColumn {
 export interface RowidSource {
   readonly source?: NameSource;
   readonly tableAlias: string; // folded
-  readonly hasCollision: boolean;
   readonly qualifiedOnly?: boolean;
   /** 該当 Scan ノードの rowid 列位置を返す。 */
   readonly materialize: () => number;
@@ -736,15 +735,11 @@ export function makePhysicalTableScope(
   }));
 
   const rowidSources: RowidSource[] = [];
-  const userColSet = new Set(table.columns.map((c) => asciiFold(c.name)));
-  const hasCollision =
-    userColSet.has("rowid") || userColSet.has("_rowid_") || userColSet.has("oid");
   if (table.rowidMode === "ipk") {
     const pkSlot = table.pkColumns[0]!.slotIndex;
     rowidSources.push({
       source: source(table.pkColumns[0]!.columnId),
       tableAlias: foldedAlias,
-      hasCollision,
       ...(qualifiedOnly ? { qualifiedOnly: true } : {}),
       materialize: () => slotOffset + pkSlot,
     });
@@ -752,7 +747,6 @@ export function makePhysicalTableScope(
     rowidSources.push({
       source: source(0),
       tableAlias: foldedAlias,
-      hasCollision,
       ...(qualifiedOnly ? { qualifiedOnly: true } : {}),
       materialize: () => slotOffset + 0,
     });
@@ -886,7 +880,6 @@ function resolveIdentifierInScope(
 
     if (ROWID_ALIASES.has(foldedCol)) {
       const rowidMatches = sc.rowidSources.filter((rs) => {
-        if (rs.hasCollision) return false;
         if (foldedTable === undefined) return !rs.qualifiedOnly;
         return rs.tableAlias === foldedTable;
       });

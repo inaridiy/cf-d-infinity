@@ -142,7 +142,7 @@ function bindAstWithState(
     case "detach_database_stmt":
       throw new UnsupportedError("ATTACH / DETACH DATABASE");
     case "pragma_stmt":
-      return bindPragma(ast, catalog);
+      return bindPragma(ast, catalog, (sql) => bindSingleStatement(sql, catalog));
     case "vacuum_stmt":
     case "analyze_stmt":
     case "reindex_stmt":
