@@ -25,6 +25,7 @@
 
 import { createAggAccumulator } from "./aggregates";
 import {
+  aggCallExprs,
   colRefPreserving,
   comparisonAffinity,
   exprAffinity,
@@ -339,7 +340,7 @@ function tryScalarAggregate(
   if (agg.kind !== "aggregate" || agg.hasGroupBy || agg.groupBy.length > 0 || agg.bareExprs.length > 0) return null;
   const call: BoundAggCall | undefined = agg.aggregates[out.index];
   if (!call || !PREGROUPABLE_AGGS.has(call.func)) return null;
-  const callExprs = [...call.args, ...(call.filter ? [call.filter] : [])];
+  const callExprs = aggCallExprs(call);
   if (callExprs.some((a) => exprHasOuterRef(a) || exprContainsSubquery(a) || !isNonThrowing(a))) return null;
   const shape = analyzeFilterChain(agg.input);
   if (!shape || shape.keys.length === 0 || shape.residual.length > 0) return null;

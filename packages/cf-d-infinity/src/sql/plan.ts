@@ -7,7 +7,6 @@
 // - `formatLogicalPlan` / `formatPhysicalPlan` は `EXPLAIN` / `EXPLAIN QUERY PLAN` およびテスト診断に使う。
 
 import type { ColumnType } from "../batch";
-import type { SortDirection } from "../codec/key";
 import type {
   CatalogDdlMutation,
   ColumnSchema,
@@ -16,7 +15,7 @@ import type {
   KeySpan,
   TableSchema,
 } from "../contracts/phase1";
-import type { Affinity, Collation, SqlValue } from "../value";
+import type { Affinity, Collation, SortKeySpec, SqlValue } from "../value";
 import type { BoundAggCall, BoundExpr } from "./expr";
 import {
   compoundColumnAffinity,
@@ -24,6 +23,7 @@ import {
   exprCollationInfo,
   exprEquals,
   exprTypeMask,
+  mapAggCallExprs,
   typeMaskOfAffinity,
   type CollationInfo,
   type CompoundArmColumn,
@@ -50,11 +50,8 @@ export interface OutputColumn {
   readonly typeMask?: number;
 }
 
-export interface OrderByItem {
+export interface OrderByItem extends SortKeySpec {
   readonly expr: BoundExpr;
-  readonly dir: SortDirection;
-  readonly collation: Collation;
-  readonly nulls?: "FIRST" | "LAST";
 }
 
 export interface BoundFtsMatch {
@@ -72,7 +69,7 @@ export interface BoundFtsScore {
 export interface FtsScoreOrderSpec {
   /** `columns` 内の `ftsScore` 列インデックス。 */
   readonly scoreColIdx: number;
-  readonly dir: SortDirection;
+  readonly dir: SortKeySpec["dir"];
   readonly collation: Collation;
   readonly nulls?: "FIRST" | "LAST";
   /** 上位 Top-K (`limit + offset`) の目安件数。初回 `d/` 遅延取得チャンク幅の調整に使う。 */
@@ -111,7 +108,11 @@ export type WindowFuncName =
   | "avg"
   | "min"
   | "max"
-  | "group_concat";
+  | "group_concat"
+  | "json_group_array"
+  | "json_group_object"
+  | "jsonb_group_array"
+  | "jsonb_group_object";
 
 /**
  * 枠の端。`offset` はバインド時に定数へ評価済みの値 (ROWS は非負整数、RANGE は非負の数値)。
@@ -902,11 +903,7 @@ export function mapPlanExprsAtDepth(
         ...plan,
         input: sub(plan.input),
         groupBy: plan.groupBy.map(m),
-        aggregates: plan.aggregates.map((a) => ({
-          ...a,
-          args: a.args.map(m),
-          ...(a.filter ? { filter: m(a.filter) } : {}),
-        })),
+        aggregates: plan.aggregates.map((a) => mapAggCallExprs(a, m)),
         bareExprs: plan.bareExprs.map(m),
       };
     case "sort":

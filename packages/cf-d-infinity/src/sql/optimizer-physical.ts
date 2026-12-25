@@ -8,15 +8,16 @@
 import type { ColumnType } from "../batch";
 import type { Affinity, Collation } from "../value";
 import {
+  aggCallExprs,
   collectColRefs,
   exprAffinity,
   exprContainsSubquery,
   exprHasOuterRef,
   isDecomposableAgg,
+  mapAggCallExprs,
   mapExpr,
   remapExprCols,
   resolveComparisonCollation,
-  type BoundAggCall,
   type BoundExpr,
 } from "./expr";
 import {
@@ -572,11 +573,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
     case "aggregate": {
       const input = lowerToPhysical(plan.input, opts);
       const groupBy = plan.groupBy.map(physExpr);
-      const aggregates: BoundAggCall[] = plan.aggregates.map((a) => ({
-        ...a,
-        args: a.args.map(physExpr),
-        filter: a.filter ? physExpr(a.filter) : undefined,
-      }));
+      const aggregates = plan.aggregates.map((a) => mapAggCallExprs(a, physExpr));
       const bareExprs = plan.bareExprs.map(physExpr);
 
       // 2 段階 Partial/Final 集約の Coprocessor 押し下げ判定
@@ -589,12 +586,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
         input.coprocessorPlan.limit === undefined &&
         bareExprs.every(canPushExprToCoprocessor) &&
         groupBy.every(canPushExprToCoprocessor) &&
-        aggregates.every(
-          (a) =>
-            isDecomposableAgg(a) &&
-            a.args.every(canPushExprToCoprocessor) &&
-            (a.filter === undefined || canPushExprToCoprocessor(a.filter)),
-        );
+        aggregates.every((a) => isDecomposableAgg(a) && aggCallExprs(a).every(canPushExprToCoprocessor));
 
       if (canPushPartialAgg) {
         const partialSchema: readonly OutputColumn[] = plan.schema;

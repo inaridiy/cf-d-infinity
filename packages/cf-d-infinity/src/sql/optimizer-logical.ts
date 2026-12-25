@@ -12,16 +12,17 @@ import {
   type SqlValue,
 } from "../value";
 import {
+  aggCallExprs,
   collectColRefs,
   evalExprSync,
   exprContainsSubquery,
   exprHasOuterRef,
+  mapAggCallExprs,
   mapChildExprs,
   mapExpr,
   remapExprCols,
   someExpr,
   toSqliteBool,
-  type BoundAggCall,
   type BoundExpr,
   type EvalContext,
 } from "./expr";
@@ -222,11 +223,7 @@ export function passConstantFold(
     case "aggregate": {
       const input = passConstantFold(plan.input, evalCtx, foldParams);
       const groupBy = plan.groupBy.map(f);
-      const aggregates: BoundAggCall[] = plan.aggregates.map((a) => ({
-        ...a,
-        args: a.args.map(f),
-        filter: a.filter ? f(a.filter) : undefined,
-      }));
+      const aggregates = plan.aggregates.map((a) => mapAggCallExprs(a, f));
       const bareExprs = plan.bareExprs.map(f);
       if (input.kind === "empty" && plan.hasGroupBy) {
         return { kind: "empty", schema: plan.schema };
@@ -491,11 +488,7 @@ export function passPredicatePushdown(plan: LogicalPlan): LogicalPlan {
         ...plan,
         input: passPredicatePushdown(plan.input),
         groupBy: plan.groupBy.map(pushSub),
-        aggregates: plan.aggregates.map((a) => ({
-          ...a,
-          args: a.args.map(pushSub),
-          filter: a.filter ? pushSub(a.filter) : undefined,
-        })),
+        aggregates: plan.aggregates.map((a) => mapAggCallExprs(a, pushSub)),
         bareExprs: plan.bareExprs.map(pushSub),
       };
     case "sort":
@@ -670,26 +663,15 @@ function prunePlan(
 
     case "aggregate": {
       const groupBy = plan.groupBy.map(pruneSub);
-      const aggregates = plan.aggregates.map((a) => ({
-        ...a,
-        args: a.args.map(pruneSub),
-        filter: a.filter ? pruneSub(a.filter) : undefined,
-      }));
+      const aggregates = plan.aggregates.map((a) => mapAggCallExprs(a, pruneSub));
       const bareExprs = plan.bareExprs.map(pruneSub);
       const hasCorr =
         groupBy.some(exprHasCorrelatedSubquery) ||
-        aggregates.some(
-          (a) =>
-            a.args.some(exprHasCorrelatedSubquery) ||
-            (a.filter !== undefined && exprHasCorrelatedSubquery(a.filter)),
-        ) ||
+        aggregates.some((a) => aggCallExprs(a).some(exprHasCorrelatedSubquery)) ||
         bareExprs.some(exprHasCorrelatedSubquery);
       const childNeeded = hasCorr ? fullColSet(plan.input.schema.length) : new Set<number>();
       for (const g of groupBy) collectColRefs(g, childNeeded);
-      for (const a of aggregates) {
-        for (const arg of a.args) collectColRefs(arg, childNeeded);
-        if (a.filter) collectColRefs(a.filter, childNeeded);
-      }
+      for (const a of aggregates) for (const e of aggCallExprs(a)) collectColRefs(e, childNeeded);
       for (const b of bareExprs) collectColRefs(b, childNeeded);
 
       const childRes = prunePlan(plan.input, childNeeded);
@@ -699,11 +681,7 @@ function prunePlan(
           ...plan,
           input: childRes.plan,
           groupBy: groupBy.map(remap),
-          aggregates: aggregates.map((a) => ({
-            ...a,
-            args: a.args.map(remap),
-            filter: a.filter ? remap(a.filter) : undefined,
-          })),
+          aggregates: aggregates.map((a) => mapAggCallExprs(a, remap)),
           bareExprs: bareExprs.map(remap),
         },
         indexMap: identityMap(plan.schema.length),

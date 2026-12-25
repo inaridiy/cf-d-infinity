@@ -2,7 +2,7 @@
 //
 // 設計:
 // - `coprocessor.ts` の共有同期カーネル (`filterBatchSync`, `projectBatchSync`, `SyncHashAggState`,
-//   `SyncTopNState`, `compareOrderByKeys`) をそのまま再利用し、非同期サブクエリを含む場合のみ
+//   `SyncTopNState`) をそのまま再利用し、非同期サブクエリを含む場合のみ
 //   `evalExprAsync` へフォールバックする。
 // - `PhysicalCoprocessorScan` は `txn.hasStagedWritesIn(spans)` が false のとき `txn.execCoprocessor` で
 //   RegionDO へ押し下げ実行し、対象区間内に未確定書込があるとき (RYOW) のみ `fallbackPlan` へ切替える。
@@ -54,6 +54,7 @@ import {
 import type { IndexSchema, KeySpan, KvEntry, TableSchema, TxnHandle } from "../contracts/phase1";
 import { ResourceLimitError, SqlError } from "../errors";
 import {
+  compareOrderByKeys,
   compareValues,
   sqlInt,
   sqlNull,
@@ -63,6 +64,8 @@ import {
   type SqlValue,
 } from "../value";
 import {
+  aggCallExprs,
+  aggInputExprs,
   applyComparisonAffinity,
   castToInt64,
   comparisonAffinity,
@@ -87,7 +90,6 @@ import {
   SyncHashAggState,
   SyncTopNState,
   buildDataRowKeyFromIndexEntry,
-  compareOrderByKeys,
   decodeIndexCoveringRow,
   estimateRowBytes,
   filterBatchSync,
@@ -2115,11 +2117,7 @@ class HashAggOperator implements BatchOperator {
       this.effectiveMode === "full" &&
       (this.plan.groupBy.some(exprContainsSubquery) ||
         this.plan.bareExprs.some(exprContainsSubquery) ||
-        this.plan.aggregates.some(
-          (a) =>
-            a.args.some(exprContainsSubquery) ||
-            (a.filter !== undefined && exprContainsSubquery(a.filter)),
-        ));
+        this.plan.aggregates.some((a) => aggCallExprs(a).some(exprContainsSubquery)));
 
     for (;;) {
       let batch: Batch | null;
@@ -2165,9 +2163,9 @@ class HashAggOperator implements BatchOperator {
       if (agg.isStar) {
         evaledArgs.push([]);
       } else {
-        const vals: SqlValue[] = new Array(agg.args.length);
-        for (let a = 0; a < agg.args.length; a++) {
-          vals[a] = await evalExprAsync(agg.args[a]!, row, this.ctx);
+        const vals: SqlValue[] = [];
+        if (filterPassed[filterPassed.length - 1]) {
+          for (const e of aggInputExprs(agg)) vals.push(await evalExprAsync(e, row, this.ctx));
         }
         evaledArgs.push(vals);
       }

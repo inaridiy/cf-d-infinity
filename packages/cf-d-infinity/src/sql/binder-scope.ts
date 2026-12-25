@@ -32,6 +32,9 @@ import {
   exprEquals,
   forEachExpr,
   exprHasOuterRef,
+  aggAcceptsArgCount,
+  aggCallExprs,
+  aggFuncOf,
   isAggregateFuncName,
   someExpr,
   type BoundAggCall,
@@ -50,6 +53,7 @@ import {
   type BoundFtsScore,
   type ConflictAction,
   type LogicalPlan,
+  type OrderByItem,
   type OutputColumn,
 } from "./plan";
 import { WINDOW_REF_BASE, bindWindowCall, isWindowOnlyFunc, type WindowCollector } from "./binder-window";
@@ -381,6 +385,36 @@ export function astContainsAggregate(node: Node): boolean {
   return false;
 }
 
+export function parseSortSpec(spec: Node): {
+  rawExpr: Node;
+  dir: "ASC" | "DESC";
+  nulls?: "FIRST" | "LAST";
+} {
+  const isSortSpec = spec.type === "sort_specification";
+  const rawExpr = isSortSpec ? spec.expr : spec;
+  const dir = isSortSpec ? parseDirection(spec.direction) : "ASC";
+  let nulls: "FIRST" | "LAST" | undefined;
+  if (isSortSpec && spec.nullHandlingKw) {
+    const nkws = extractKeywords(spec.nullHandlingKw);
+    if (nkws[1] === "FIRST") nulls = "FIRST";
+    else if (nkws[1] === "LAST") nulls = "LAST";
+  }
+  return { rawExpr, dir, nulls };
+}
+
+/**
+ * 窓の ORDER BY と、集約の中の ORDER BY の項をバインドする。
+ * どちらでも、項に書いた整数は列の番号ではなく定数である (SQLite と同じ)。
+ */
+export function bindSortTerms(orderByNode: Node | undefined, bindTerm: (n: Node) => BoundExpr): OrderByItem[] {
+  if (!orderByNode) return [];
+  return (orderByNode.specifications.items as Node[]).map((spec) => {
+    const { rawExpr, dir, nulls } = parseSortSpec(spec);
+    const expr = bindTerm(rawExpr);
+    return { expr, dir, collation: exprCollation(expr), ...(nulls ? { nulls } : {}) };
+  });
+}
+
 export function aggCallEquals(a: BoundAggCall, b: BoundAggCall): boolean {
   if (
     a.func !== b.func ||
@@ -393,6 +427,10 @@ export function aggCallEquals(a: BoundAggCall, b: BoundAggCall): boolean {
   }
   if ((a.filter === undefined) !== (b.filter === undefined)) return false;
   if (a.filter && b.filter && !exprEquals(a.filter, b.filter)) return false;
+  const ao = a.orderBy ?? [];
+  const bo = b.orderBy ?? [];
+  if (ao.length !== bo.length) return false;
+  if (!ao.every((o, i) => o.dir === bo[i]!.dir && o.nulls === bo[i]!.nulls && o.collation === bo[i]!.collation && exprEquals(o.expr, bo[i]!.expr))) return false;
   return a.args.every((arg, i) => exprEquals(arg, b.args[i]!));
 }
 
@@ -420,7 +458,7 @@ export function planHasOuterRef(plan: LogicalPlan): boolean {
         plan.groupBy.some(exprHasOuterRef) ||
         plan.aggregates.some(
           (a) =>
-            a.args.some(exprHasOuterRef) || (a.filter !== undefined && exprHasOuterRef(a.filter)),
+            aggCallExprs(a).some(exprHasOuterRef),
         ) ||
         plan.bareExprs.some(exprHasOuterRef) ||
         planHasOuterRef(plan.input)
@@ -1001,26 +1039,14 @@ export function bindExpr(
       const rawItems: Node[] = funcArgs ? funcArgs.args.items : [];
       const isStar = rawItems.length === 1 && rawItems[0]!.type === "all_columns";
       const distinct = Boolean(funcArgs?.distinctKw);
-      if (funcArgs?.orderBy) {
-        throw new UnsupportedError("aggregate ORDER BY clause");
-      }
-
       if (isAggregateFuncName(fnName, isStar ? 1 : rawItems.length)) {
-        if (isStar && fnName !== "count") {
-          throw new SqlError(`wrong number of arguments to function ${fnName}()`);
+        if (!aggAcceptsArgCount(fnName, rawItems.length, isStar)) {
+          throw new SqlError(`wrong number of arguments to function ${node.name.name}()`);
         }
-        if (!isStar) {
-          if (fnName === "group_concat") {
-            if (rawItems.length < 1 || rawItems.length > 2) {
-              throw new SqlError("wrong number of arguments to function group_concat()");
-            }
-            if (distinct && rawItems.length !== 1) {
-              throw new SqlError("DISTINCT aggregates must have exactly one argument");
-            }
-          } else if (rawItems.length !== 1) {
-            throw new SqlError(`wrong number of arguments to function ${fnName}()`);
-          }
+        if (distinct && (isStar || rawItems.length !== 1)) {
+          throw new SqlError("DISTINCT aggregates must have exactly one argument");
         }
+        const func = aggFuncOf(fnName);
         const aggInnerOpts: BindExprOptions = {
           allowAgg: false,
           ...(opts.ftsCollector ? { ftsCollector: opts.ftsCollector } : {}),
@@ -1037,17 +1063,21 @@ export function bindExpr(
             node.filter.where.type === "paren_expr" ? node.filter.where.expr : node.filter.where;
           filterExpr = bindExpr(whereClauseNode.expr, scope, state, aggInnerOpts);
         }
-        rejectOuterOwnedAggregate(fnName, [...boundArgs, ...(filterExpr ? [filterExpr] : [])]);
+        // 引数のない集約 (`count(ORDER BY x)`) の ORDER BY を、SQLite は読み飛ばす。
+        const orderBy = rawItems.length > 0 && !isStar ? bindSortTerms(funcArgs?.orderBy, (n) => bindExpr(n, scope, state, aggInnerOpts)) : [];
+        rejectOuterOwnedAggregate(fnName, [...boundArgs, ...(filterExpr ? [filterExpr] : []), ...orderBy.map((o) => o.expr)]);
         if (!opts.allowAgg || !opts.aggCollector) {
           throw new SqlError(`misuse of aggregate function ${fnName}()`);
         }
         const collation = boundArgs.length > 0 ? exprCollation(boundArgs[0]!) : "BINARY";
         const call: BoundAggCall = {
-          func: fnName,
-          isStar,
+          func,
+          isStar: isStar || rawItems.length === 0,
           distinct,
           args: boundArgs,
           filter: filterExpr,
+          // min / max の ORDER BY は名前だけ調べ、評価しない (SQLite は NEEDCOLL の集約で読み飛ばす)。
+          ...(orderBy.length > 0 && func !== "min" && func !== "max" ? { orderBy } : {}),
           collation,
         };
         let aggIdx = opts.aggCollector.aggregates.findIndex((existing) =>
@@ -1061,7 +1091,7 @@ export function bindExpr(
         // あればそれが上へ伝わる (EP_Collate)。min / max の勝者を決める照合 (`call.collation`) とは別。
         // 負のインデックス -(aggIdx + 1) を仮プレースホルダとして返し、
         // バインド完了後の `rewriteForAggregateOutput` で `groupBy.length + aggIdx` へ確定解決する。
-        const explicitArgColl = exprCollationInfo({ kind: "func", name: fnName, args: boundArgs });
+        const explicitArgColl = exprCollationInfo({ kind: "func", name: func, args: boundArgs });
         return {
           kind: "col",
           index: -(aggIdx + 1),
@@ -1120,6 +1150,9 @@ export function bindExpr(
       }
       if (isStar || !acceptsArgCount(fnName, rawItems.length)) {
         throw new SqlError(`wrong number of arguments to function ${node.name.name}()`);
+      }
+      if (funcArgs?.orderBy) {
+        throw new SqlError(`ORDER BY may not be used with non-aggregate ${node.name.name}()`);
       }
       const boundArgs = rawItems.map((a) => bindExpr(a, scope, state, opts));
       return { kind: "func", name: fnName, args: boundArgs };

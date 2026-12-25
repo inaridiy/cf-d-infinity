@@ -21,6 +21,7 @@ import {
   isPureFtsConstExpr,
   parseCollationName,
   parseDirection,
+  parseSortSpec,
   resolveScopeColumnInScope,
   resultColumnName,
   unwrapSchemaObject,
@@ -35,6 +36,7 @@ import {
   colRefPreserving,
   exprCollation,
   exprEquals,
+  mapAggCallExprs,
   mapExpr,
   mapExprTopDown,
   someExpr,
@@ -450,23 +452,6 @@ export function bindWithClause(
     childCtes.set(folded, ctePlan);
   }
   return childState;
-}
-
-export function parseSortSpec(spec: Node): {
-  rawExpr: Node;
-  dir: "ASC" | "DESC";
-  nulls?: "FIRST" | "LAST";
-} {
-  const isSortSpec = spec.type === "sort_specification";
-  const rawExpr = isSortSpec ? spec.expr : spec;
-  const dir = isSortSpec ? parseDirection(spec.direction) : "ASC";
-  let nulls: "FIRST" | "LAST" | undefined;
-  if (isSortSpec && spec.nullHandlingKw) {
-    const nkws = extractKeywords(spec.nullHandlingKw);
-    if (nkws[1] === "FIRST") nulls = "FIRST";
-    else if (nkws[1] === "LAST") nulls = "LAST";
-  }
-  return { rawExpr, dir, nulls };
 }
 
 /** 複合クエリ / DML 向けの ORDER BY 解決 (番号指定 + 任意式)。 */
@@ -1422,12 +1407,7 @@ export function bindSingleSelect(
     for (let i = 0; i < groupByExprs.length; i++) groupByExprs[i] = remapRoot(groupByExprs[i]!);
     if (aggCollector) {
       for (let i = 0; i < aggCollector.aggregates.length; i++) {
-        const a = aggCollector.aggregates[i]!;
-        aggCollector.aggregates[i] = {
-          ...a,
-          args: a.args.map(remapRoot),
-          ...(a.filter ? { filter: remapRoot(a.filter) } : {}),
-        };
+        aggCollector.aggregates[i] = mapAggCallExprs(aggCollector.aggregates[i]!, remapRoot);
       }
     }
     for (let i = 0; i < rawProjExprs.length; i++) rawProjExprs[i] = remapRoot(rawProjExprs[i]!);

@@ -14,7 +14,7 @@
 
 import { estimateBytes, fromRows, toRows, DEFAULT_BATCH_SIZE, type Batch, type BatchOperator } from "../batch";
 import { ResourceLimitError, SqlError } from "../errors";
-import { INT64_MAX, INT64_MIN, sqlInt, sqlReal, type SqlValue } from "../value";
+import { INT64_MAX, INT64_MIN, compareOrderByKeys, sqlInt, sqlReal, type SqlValue } from "../value";
 import {
   castToInt64,
   createAggAccumulator,
@@ -38,7 +38,7 @@ import {
   type WindowFrameBound,
   type WindowSpec,
 } from "../sql/plan";
-import { compareOrderByKeys, estimateRowBytes } from "./coprocessor";
+import { estimateRowBytes } from "./coprocessor";
 
 type WindowPlan = Extract<PhysicalPlan, { kind: "window" }>;
 
@@ -294,6 +294,10 @@ export class WindowOperator implements BatchOperator {
       case "min":
       case "max":
       case "group_concat":
+      case "json_group_array":
+      case "json_group_object":
+      case "jsonb_group_array":
+      case "jsonb_group_object":
         return this.computeAggregate(call, rows, part);
     }
   }
