@@ -127,7 +127,7 @@ describe("受けるだけの PRAGMA", () => {
         "busy_timeout", "busy_timeout = 5000", "busy_timeout(100)", "cache_size", "cache_size = -20000", "temp_store", "temp_store = MEMORY",
         "page_size", "page_size = 8192", "auto_vacuum", "auto_vacuum = INCREMENTAL", "incremental_vacuum(10)", "incremental_vacuum", "journal_mode", "journal_mode = WAL", "journal_mode = DELETE",
         "journal_size_limit", "journal_size_limit = 1000", "wal_autocheckpoint = 100", "wal_checkpoint", "wal_checkpoint(TRUNCATE)", "locking_mode", "locking_mode = NORMAL",
-        "read_uncommitted", "read_uncommitted = 1", "secure_delete", "secure_delete = 1", "recursive_triggers", "recursive_triggers = ON", "cell_size_check", "fullfsync = 1",
+        "read_uncommitted", "read_uncommitted = 1", "secure_delete", "secure_delete = 1", "recursive_triggers", "recursive_triggers = ON", "trusted_schema", "trusted_schema = OFF", "cell_size_check", "fullfsync = 1",
         "checkpoint_fullfsync", "automatic_index", "automatic_index = off", "foreign_keys = ON", "defer_foreign_keys = ON", "encoding", "encoding = 'UTF-8'", "collation_list", "shrink_memory",
         "case_sensitive_like = OFF", "ignore_check_constraints", "legacy_alter_table = 0", "query_only", "query_only = false", "reverse_unordered_selects = no", "writable_schema",
       ].map((p) => `PRAGMA ${p}`)) {

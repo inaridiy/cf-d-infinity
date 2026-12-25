@@ -823,16 +823,23 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot, names?: Na
 }
 
 /**
- * ADD COLUMN の、行に束縛する式 (CHECK と生成列)。SQLite は既にある行が満たすかも確かめる。新しい列だけに依る式なら、どの行でも値は DEFAULT で同じなので、
- * 行を読まずに 1 度の評価で決まる (満たさなければ、行の有無で変わらないように形で断る)。他の列にも依るなら行を読む。
- * 生成列の値は行ごとに違うので、その NOT NULL も行を読んで確かめる。
+ * ADD COLUMN の列と、その行に束縛する式 (CHECK と生成列)。SQLite は、既にある行がその列を持てるかも確かめる。
+ * - 新しい列だけに依る CHECK なら、どの行でも値は DEFAULT で同じなので、行を読まずに 1 度の評価で決まる。満たさなければ、表が
+ *   空のときだけ足せる
+ * - 他の列にも依る CHECK と、生成列の NOT NULL は、行を読んで確かめる
  */
 function bindAddedColumn(
   { spec, checks: pending, generated }: ReturnType<typeof bindColumnDefinition>,
   tableName: string,
   catalog: CatalogSnapshot,
-): Pick<Extract<CatalogDdlMutation, { kind: "add_column" }>, "column" | "boundTo" | "checks" | "verifyRows"> {
-  if (pending.length === 0 && !generated) return { column: spec };
+): Pick<Extract<CatalogDdlMutation, { kind: "add_column" }>, "column" | "boundTo" | "checks" | "verifyRows" | "requireEmpty"> {
+  // 既にある行に入れる値がない列は、SQLite と同じく、表が空のときだけ足せる。
+  let requireEmpty: string | undefined;
+  if (spec.notNull && spec.defaultValue === null && !spec.defaultExpr && !generated) requireEmpty = "Cannot add a NOT NULL column with default value NULL";
+  else if (spec.defaultExpr) requireEmpty = "Cannot add a column with non-constant default";
+  else if (generated?.stored) requireEmpty = "cannot add a STORED column";
+  if (pending.length === 0 && !generated && requireEmpty === undefined) return { column: spec };
+  if (catalog.viewsByFoldedName?.has(asciiFold(tableName))) throw new SqlError("Cannot add a column to a view");
   const table = catalog.tablesByFoldedName.get(asciiFold(tableName));
   if (!table) throw new SqlError(`no such table: ${tableName}`);
   const slotIndex = table.physicalSlots.length;
@@ -846,14 +853,15 @@ function bindAddedColumn(
   let verifyRows = generated !== undefined && spec.notNull;
   for (const check of checks) {
     const verdict = checkHoldsForDefaults(check, new Map(generated ? [] : [[slotIndex, spec.defaultValue]]));
-    if (verdict === false) throw new SqlError("CHECK constraint failed");
+    if (verdict === false) requireEmpty ??= "CHECK constraint failed";
     if (verdict === "depends_on_row") verifyRows = true;
   }
   return {
     column,
     boundTo: { tableId: table.tableId, slotCount: slotIndex },
     ...(checks.length > 0 ? { checks } : {}),
-    ...(verifyRows ? { verifyRows: true } : {}),
+    ...(verifyRows || requireEmpty !== undefined ? { verifyRows: true } : {}),
+    ...(requireEmpty !== undefined ? { requireEmpty } : {}),
   };
 }
 
@@ -876,14 +884,6 @@ export function bindAlterTable(stmt: Node, catalog: CatalogSnapshot): CatalogDdl
       }
       if (parsed.isUnique) {
         throw new SqlError("Cannot add a UNIQUE column");
-      }
-      if (parsed.spec.defaultExpr) {
-        // SQLite は表が空のときだけ許すが、行の有無で変わらないように形で断る。
-        throw new SqlError("Cannot add a column with non-constant default");
-      }
-      if (parsed.generated?.stored) throw new SqlError("cannot add a STORED column");
-      if (parsed.spec.notNull && parsed.spec.defaultValue === null && !parsed.generated) {
-        throw new SqlError("Cannot add a NOT NULL column with default value NULL");
       }
       return {
         kind: "add_column",

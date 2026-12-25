@@ -85,7 +85,7 @@ export interface ColumnSchema {
   readonly collation: Collation;
   readonly notNull: boolean;
   readonly defaultValue: SqlValue; // 列の affinity 適用済み正規化値 (ADD COLUMN 時の旧行補完にもそのまま使う)
-  readonly defaultExpr?: DefaultExprSpec; // あれば defaultValue は NULL (ADD COLUMN では付けられない)
+  readonly defaultExpr?: DefaultExprSpec; // あれば defaultValue は NULL (ADD COLUMN では、空の表にだけ付けられる)
   /** DEFAULT を書いたままの文面 (PRAGMA table_info の dflt_value)。この欄ができる前の版のカタログにはない。 */
   readonly defaultText?: string;
   readonly generated?: GeneratedColumnSpec; // あれば defaultValue は NULL
@@ -268,6 +268,11 @@ export type CatalogDdlMutation =
       readonly checks?: readonly CheckConstraintSpec[];
       /** 既にある行が新しい制約を満たすかを、行を読んで確かめること。式だけで決まるなら付けない。 */
       readonly verifyRows?: boolean;
+      /**
+       * 表が空のときだけ足せる列 (既定値のない NOT NULL、時刻に依る DEFAULT など) を、行のある表で断る文言。空かどうかも行を読んで
+       * 決めるので、verifyRows と一緒に付ける。
+       */
+      readonly requireEmpty?: string;
     }
   | {
       readonly kind: "create_index";

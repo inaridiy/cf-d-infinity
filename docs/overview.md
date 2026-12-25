@@ -193,7 +193,7 @@ yet, so splits run when invoked by an operator or internal management Worker (or
   steps back has gone. A `UNIQUE` build that finds duplicates fails with SQLite's constraint message and leaves nothing
   behind.
 - **Other schema changes** are published in one commit that closes the previous schema version. These are `CREATE
-  TABLE`, `DROP TABLE`, `ALTER TABLE ADD COLUMN` and `ALTER TABLE RENAME TO`. An open transaction that used the old
+  TABLE`, `DROP TABLE`, `CREATE`/`DROP VIEW` and every form of `ALTER TABLE`. An open transaction that used the old
   version fails with `SQLITE_BUSY` and is retried by the application. An autocommit statement is rebound and retried
   automatically, up to 3 times. `DROP TABLE` commits without touching the table's keys; they are swept later in
   batches of 256 rows.
@@ -203,6 +203,37 @@ yet, so splits run when invoked by an operator or internal management Worker (or
   - The first DDL statement registers every Region with `DinfTx` and takes the metadata object's DDL slot. Until the
     transaction ends, other DDL and splits wait.
   - A `ROLLBACK` leaves nothing behind, and the table IDs it used are not reused.
+
+### `ALTER TABLE`
+
+The text of a definition is its source; bound forms (`CHECK`, generated columns, index expressions, partial-index
+predicates) are derived from it. `RENAME TO`, `RENAME COLUMN` and `DROP COLUMN` therefore share one procedure
+(`src/sql/alter-schema.ts`), run by `DinfMeta` on the newest catalog:
+
+1. Bind the table, its indexes and all views, and note which token refers to which table or column.
+2. Replace those tokens only. Aliases, comments and spacing stay as written.
+3. Bind the new texts. If one cannot be read any more, the statement fails with SQLite's message, as in
+   `error in view v after rename: no such column: a`, and nothing changes. As in SQLite, a view that was already broken
+   blocks the statement too, even if it has nothing to do with the table.
+
+Rows are never rewritten. A renamed column keeps its ID and its place in the row. A dropped column leaves its place
+unused: the other places do not move, so rows written before the change are read as they are, and a column added later
+under the same name gets a new place and never shows the old values. The dropped value stays in storage until the row
+is next updated or deleted.
+
+Two adjacent catalog versions never serve these changes together: they are published in one commit that every Region
+prepares and that closes the older version. A Worker that still holds the older version is refused, takes the new one and
+binds its statement again.
+
+`ADD COLUMN` with no value for existing rows (`NOT NULL` without a `DEFAULT`, a `DEFAULT` that reads the clock, a
+`STORED` generated column, a `CHECK` its own default fails) works on an empty table only, as in SQLite. The statement
+reads the table's key range inside a transaction and stops at the first row. That read is validated at commit, so a row
+inserted at the same time makes one of the two statements fail or retry. `ADD COLUMN` with a `CHECK` that refers to other
+columns, or a `NOT NULL` generated column, reads all rows the same way.
+
+`ANALYZE`, `REINDEX` and `VACUUM` are accepted and do nothing: the planner keeps no statistics, indexes change in the
+same transaction as their rows, and space is reclaimed in the background. As in SQLite, unknown names are errors and
+`VACUUM` fails inside a transaction.
 
 ### Views
 
@@ -228,7 +259,7 @@ refused every time, including in development on one Region.
 |---|---|
 | Statements | `CREATE`/`DROP TRIGGER`, `CREATE TEMP VIEW`, `CREATE VIRTUAL TABLE` (except `fts5` with `unicode61 [remove_diacritics 0\|1]` or `trigram [case_sensitive 0\|1]` and optional `UNINDEXED` columns), `ATTACH`/`DETACH`, `VACUUM INTO`; the `temp` schema and attached schemas |
 | Table definitions | `FOREIGN KEY`/`REFERENCES`, `STRICT` and table options other than `WITHOUT ROWID`, `CREATE TABLE … AS SELECT`, `ON CONFLICT` clauses on column and table constraints |
-| `ALTER TABLE` | `RENAME COLUMN` and `DROP COLUMN` on an `fts5` table (SQLite refuses them too) |
+| `ALTER TABLE` | nothing that SQLite accepts, except that a generated column added with a reference to itself is an error (SQLite accepts it and fails on reading) |
 | Queries | `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions such as `json_each` (the `pragma_…()` ones work), `GROUPS` frames, frame `EXCLUDE`, `DISTINCT` in window functions, `ORDER BY` inside an aggregate, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
 | DML | `UPDATE … FROM`, `SET (a, b) = (…)`, subqueries in `ON CONFLICT` targets and their `WHERE` (SQLite ignores them on non-partial constraints), `RAISE()` |
 | `PRAGMA` | see [Schema introspection and `PRAGMA`](#schema-introspection-and-pragma) |
@@ -237,9 +268,7 @@ refused every time, including in development on one Region.
 
 `CHECK` constraints behave as in SQLite 3.51, including the order of evaluation (after `NOT NULL`, before uniqueness),
 the name in the error message, and the refusal of subqueries. A `CHECK` that reads the clock through a date function
-(`date('now')`) fails when a row is written, as in SQLite. `ADD COLUMN … CHECK` verifies the rows already there: when the
-expression refers to other columns, the statement reads the whole table inside a transaction, so it can fail with
-`SQLITE_BUSY` if rows are written meanwhile.
+(`date('now')`) fails when a row is written, as in SQLite.
 
 Indexes on expressions (`CREATE [UNIQUE] INDEX … ON t (lower(email), a)`) follow SQLite 3.51: what may be written, the
 error messages, `ON CONFLICT (lower(email))` targets, and `BINARY` as the default collation of an expression. A query uses
@@ -277,7 +306,7 @@ refused, because silence would mislead. SQLite ignores an unknown `PRAGMA`; D∞
 | Real answer | `table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, `database_list`, `collation_list`, `encoding`; `foreign_key_list` and `foreign_key_check` (always empty: foreign keys are refused at `CREATE TABLE`) |
 | Real answer, can be set | `user_version`, `application_id`. Setting one is a schema change: it is transactional, and it costs as much as other DDL |
 | Real answer, read only | `schema_version` (the catalog's version number) |
-| No-op, reads a fixed value | `journal_mode` (`wal`), `synchronous` (2), `foreign_keys` and `defer_foreign_keys` (0), `busy_timeout` (0: a write conflict fails at once with `SQLITE_BUSY`), `locking_mode` (`normal`), `cache_size`, `mmap_size`, `page_size`, `temp_store`, `auto_vacuum`, `secure_delete`, `journal_size_limit`, `wal_autocheckpoint`, `wal_checkpoint`, `analysis_limit`, `read_uncommitted`, `recursive_triggers`, `automatic_index`, `cell_size_check`, `fullfsync`, `checkpoint_fullfsync` |
+| No-op, reads a fixed value | `journal_mode` (`wal`), `synchronous` (2), `foreign_keys` and `defer_foreign_keys` (0), `busy_timeout` (0: a write conflict fails at once with `SQLITE_BUSY`), `locking_mode` (`normal`), `cache_size`, `mmap_size`, `page_size`, `temp_store`, `auto_vacuum`, `secure_delete`, `journal_size_limit`, `wal_autocheckpoint`, `wal_checkpoint`, `analysis_limit`, `read_uncommitted`, `recursive_triggers`, `trusted_schema` (1: no SQL function here has side effects), `automatic_index`, `cell_size_check`, `fullfsync`, `checkpoint_fullfsync` |
 | No-op, returns nothing | `optimize`, `incremental_vacuum`, `shrink_memory` |
 | Accepted only with the default value | `case_sensitive_like`, `ignore_check_constraints`, `legacy_alter_table`, `query_only`, `reverse_unordered_selects`, `writable_schema` (all off), `locking_mode = NORMAL`, `encoding = 'UTF-8'` |
 | Refused | `integrity_check` and `quick_check` (D∞ checks nothing on request, so `ok` would be a false statement), `page_count` and `freelist_count` (use `DinfDatabase.regions()`), setting `schema_version`, and every other name |

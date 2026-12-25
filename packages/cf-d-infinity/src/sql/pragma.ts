@@ -341,6 +341,8 @@ const VALUE_PRAGMAS: Readonly<Record<string, ValuePragma>> = {
   automatic_index: constant(int(1), booleanNoop),
   // TRIGGER がないので、再帰もない。
   recursive_triggers: constant(int(0), booleanNoop),
+  // スキーマの中で使える関数に、副作用のあるものはない。
+  trusted_schema: constant(int(1), booleanNoop),
   // 効かないと答えや書込が変わる設定は、既定の側だけを受ける。
   case_sensitive_like: { columns: [], rows: () => [], set: OFF_ONLY },
   ignore_check_constraints: constant(int(0), OFF_ONLY),

@@ -46,7 +46,8 @@ counterexample against it. The other 38 orderings are exercised on the fixed cod
   (`*`)/initial (`^`)/concatenation (`+`)/column-filter (`col:`, `{...}:`, `-col:`)/`NEAR(..., N)` queries, written
   atomically in the same 2PC commit as the row across `f/` keys (with 16 striped corpus-stats counters).
 - **Online schema changes.** `CREATE INDEX` and `DROP INDEX` (including `UNIQUE`) run without stopping writes.
-  `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE ADD COLUMN` and `ALTER TABLE RENAME TO` are published atomically.
+  `CREATE TABLE`, `DROP TABLE`, `CREATE VIEW`, `DROP VIEW` and `ALTER TABLE` (`ADD`, `RENAME` and `DROP COLUMN`, `RENAME TO`)
+  are published atomically and never rewrite rows.
 - **DDL inside transactions**, including Drizzle's table-rebuild migration (`CREATE`, `INSERT … SELECT`, `DROP`,
   `RENAME` in one transaction).
 - **Clients**:

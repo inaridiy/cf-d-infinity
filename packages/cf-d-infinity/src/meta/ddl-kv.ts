@@ -134,6 +134,8 @@ export function tableSpans(tableId: number): KeySpan[] {
  */
 export async function verifyAddedColumn(tx: TxnHandle, next: CatalogSnapshot, op: CatalogDdlMutation, nowMs: number): Promise<void> {
   if (op.kind !== "add_column" || !op.verifyRows) return;
+  // 空かどうかの判断も、表の区間を読んだことが確定時に検証される。古い版の Worker が先に行を確定していれば、この取引は
+  // 確定できない。後なら、その書込は締め切られた版として断られ、新しい列を知ってから書き直す。
   const table = next.tablesById.get(op.boundTo!.tableId)!;
   const added = op.column.generated && op.column.notNull ? op.boundTo!.slotCount : undefined;
   const refs = new Set<number>(added === undefined ? [] : [added]);
@@ -142,6 +144,7 @@ export async function verifyAddedColumn(tx: TxnHandle, next: CatalogSnapshot, op
   const ctx = rowExprContext("check", nowMs);
   for await (const { key, value } of tx.scanKv(encodeDataTableSpan(table.tableId))) {
     if (header(key)?.indexId !== 0) continue;
+    if (op.requireEmpty !== undefined) throw new SqlError(op.requireEmpty);
     const raw = await hydrateRawRowAsync(
       tx, table.tableId, decodeDataKeyHeader(key)?.slot16 ?? 0, decodeFullRawTableRow(table, value), stored,
     );

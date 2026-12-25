@@ -4,7 +4,11 @@
 import { describe, expect, it } from "vitest";
 import { sqlInt, sqlText } from "../src/value";
 import { withEnv } from "./schema-env";
+import { SqlEngine } from "../src/exec/engine";
+import { ConflictError, StaleSchemaError } from "../src/errors";
 import { cluster, worker } from "./sim/ddl-workload";
+import { SeededRng } from "./sim/virtual-runtime";
+import { sleep } from "../src/runtime";
 
 const MASTER = "SELECT rowid, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid";
 const ROWS = "SELECT * FROM t ORDER BY id";
@@ -206,3 +210,101 @@ it("ANALYZE・REINDEX・VACUUM は受けて何もせず、名前の誤りは SQL
     );
     await env.refused(/VACUUM INTO/, "VACUUM INTO 'x.db'", "VACUUM main INTO 'x.db'");
   }));
+
+describe("表の行に束縛する式 (CHECK・生成列・式索引・部分索引の述語)", () => {
+  const EXPR = [
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT CHECK (a <> 13), b TEXT CONSTRAINT bb CHECK (length(b) < 9 AND t.a > 0), g INT GENERATED ALWAYS AS (a * 2) VIRTUAL, s TEXT AS (upper(b) || '-' || g) STORED, x, CONSTRAINT \"t c\" CHECK (a > id OR [b] IS NULL), CHECK (x IS NULL OR x <> 'a'))",
+    "CREATE INDEX e1 ON t(lower(b) COLLATE NOCASE DESC, a + 1) WHERE g > 2 AND t.a IS NOT NULL",
+    "CREATE UNIQUE INDEX e2 ON t(abs(a), id)",
+    "CREATE INDEX e3 ON t(s)",
+    "INSERT INTO t(id, a, b, x) VALUES (1, 10, 'Foo', 'q'), (2, 20, NULL, NULL), (3, 5, 'bar', 7)",
+  ];
+  const READ = ["SELECT * FROM t ORDER BY 1", MASTER, "PRAGMA table_xinfo(t)", "PRAGMA table_info(t)", "PRAGMA index_xinfo(e1)", "PRAGMA index_list(t)", "PRAGMA table_list(t)"];
+
+  it("RENAME COLUMN と RENAME TO は式の中も書き換え、制約と索引はそのまま効く", () =>
+    withEnv(9530, async (env) => {
+      await env.same(...EXPR, ...READ);
+      await env.same("ALTER TABLE t RENAME a TO \"n n\"", ...READ, "ALTER TABLE t RENAME b TO txt", "ALTER TABLE t RENAME g TO dbl", "ALTER TABLE t RENAME x TO txt", "ALTER TABLE t RENAME id TO key", ...READ);
+      await env.same(
+        "INSERT INTO t(key, \"n n\", txt) VALUES (4, 13, 'z')", "INSERT INTO t(key, \"n n\", txt) VALUES (9, 8, 'z')", "INSERT INTO t(key, \"n n\", txt) VALUES (4, 40, 'waytoolong')", "INSERT INTO t(key, x) VALUES (5, 'a')",
+        "UPDATE t SET \"n n\" = \"n n\" + 1 WHERE lower(txt) = 'foo' RETURNING *", "SELECT key FROM t WHERE lower(txt) = 'bar' AND dbl > 2 AND \"n n\" IS NOT NULL", "SELECT key FROM t WHERE s = 'BAR-10'",
+        "ALTER TABLE t RENAME TO \"t 2\"", MASTER, "INSERT INTO \"t 2\"(key, \"n n\", txt) VALUES (4, -1, 'z')", "UPDATE \"t 2\" SET txt = 'new' WHERE key = 1 RETURNING *", "SELECT * FROM \"t 2\" ORDER BY 1",
+      );
+    }));
+
+  it("式の使う列は消せず、列に書いた CHECK は列と一緒に消える", () =>
+    withEnv(9532, async (env) => {
+      await env.same(...EXPR, ...["a", "b", "g", "s", "x", "id"].map((c) => `ALTER TABLE t DROP ${c}`), "DROP INDEX e3", "ALTER TABLE t DROP s", ...READ, "DROP INDEX e1", "ALTER TABLE t DROP g", "ALTER TABLE t DROP b", ...READ);
+      await env.same(
+        "CREATE TABLE u(a, b CHECK (b > 0), c AS (a + 1), d CHECK (d > 0) DEFAULT 4, e AS (d) STORED)", "INSERT INTO u(a, b) VALUES (1, 2), (3, 4)", "ALTER TABLE u DROP b", "ALTER TABLE u DROP d", "ALTER TABLE u DROP e", "ALTER TABLE u DROP d",
+        "SELECT * FROM u ORDER BY a", "INSERT INTO u VALUES (5)", "INSERT INTO u VALUES (5, 6)", "ALTER TABLE u ADD COLUMN z INT CHECK (z IS NULL OR z > a)", "UPDATE u SET z = a", "UPDATE u SET z = a + 1", "SELECT * FROM u ORDER BY a",
+        "ALTER TABLE u DROP a", "ALTER TABLE u DROP c", "ALTER TABLE u DROP z", "SELECT * FROM u ORDER BY a", "SELECT sql FROM sqlite_master WHERE name = 'u'",
+        "CREATE TABLE w(a, b AS (1))", "ALTER TABLE w DROP a", "SELECT sql FROM sqlite_master WHERE name = 'w'",
+      );
+    }));
+});
+
+describe("表が空のときだけ足せる列", () => {
+  const COLUMNS = [
+    "c INTEGER NOT NULL", "c INTEGER NOT NULL DEFAULT NULL", "c TEXT DEFAULT CURRENT_TIMESTAMP", "c INT NOT NULL DEFAULT (unixepoch())", "c INT NOT NULL CHECK (c > 0)",
+    "c INT DEFAULT 0 CHECK (c > 0)", "c AS (a + 1) STORED", "c INT AS (a) STORED NOT NULL", "c INT NOT NULL UNIQUE", "c INT NOT NULL PRIMARY KEY",
+  ];
+  it.each(["", " WITHOUT ROWID"])("行の有無で SQLite と同じに決まり、足した列の制約は後の行に効く (%s)", (option) =>
+    withEnv(9540, async (env) => {
+      for (const column of COLUMNS) {
+        const failures: (string | null)[] = [];
+        for (const sql of [
+          `CREATE TABLE t(id INTEGER PRIMARY KEY, a INT)${option}`, "INSERT INTO t VALUES (1, 1)", `ALTER TABLE t ADD COLUMN ${column}`, "SELECT * FROM t",
+          "BEGIN", "DELETE FROM t", `ALTER TABLE t ADD COLUMN ${column}`, "PRAGMA table_xinfo(t)", "ROLLBACK", "SELECT * FROM t", "DELETE FROM t",
+          "BEGIN", "INSERT INTO t VALUES (2, 2)", `ALTER TABLE t ADD COLUMN ${column}`, "ROLLBACK", `ALTER TABLE t ADD COLUMN ${column}`, MASTER, "PRAGMA table_info(t)",
+          "INSERT INTO t(id, a) VALUES (3, NULL)", "INSERT INTO t(id, a) VALUES (4, 4)", "INSERT INTO t(id, a, c) VALUES (5, 5, 5)", "INSERT INTO t(id, a, c) VALUES (6, 6, NULL)", "SELECT id, a, typeof(c) FROM t ORDER BY id", "DROP TABLE t",
+        ])
+          failures.push(await env.diff(sql));
+        expect(failures.filter(Boolean), column).toEqual([]);
+      }
+      await env.same("CREATE VIEW v AS SELECT 1 AS a", "ALTER TABLE v ADD COLUMN c INT NOT NULL", "ALTER TABLE nope ADD COLUMN c INT NOT NULL");
+    }));
+
+  it("古い版の Worker が同時に行を足しても、NOT NULL の列に値のない行は残らない", async () => {
+    const seen = { added: 0, writtenFirst: 0 };
+    const retryable = (e: unknown) => e instanceof ConflictError || e instanceof StaleSchemaError;
+    const settle = (p: Promise<unknown>) => p.then(() => null, (e: unknown) => e);
+    for (let seed = 1; seed <= 60; seed++) {
+      const { c } = cluster({ seed, splitTables: [1], maxDelayMs: 4 });
+      try {
+        const rng = new SeededRng(seed);
+        const [ddl, dml] = [new SqlEngine(c.newWorker()), new SqlEngine(c.newWorker())];
+        await c.run(ddl.run("CREATE TABLE t(id INTEGER PRIMARY KEY, a INT)"));
+        await c.run(dml.run("SELECT * FROM t"));
+        const write = async () => {
+          await sleep(c.rt, rng.int(0, 40));
+          for (let i = 0; i < 20; i++) {
+            const e = await settle(dml.run(`INSERT INTO t(id, a) VALUES (${seed * 7919}, 50)`));
+            if (!retryable(e)) return e;
+            await sleep(c.rt, 5);
+          }
+          return expect.fail("書き手が進まない");
+        };
+        const alter = async () => {
+          await sleep(c.rt, rng.int(0, 10));
+          return settle(ddl.run("ALTER TABLE t ADD COLUMN c INT NOT NULL"));
+        };
+        const [added, written] = await c.run(Promise.all([alter(), write()]));
+        const rows = (await c.run(new SqlEngine(c.newWorker()).run("SELECT * FROM t"))).rows.length;
+        if (added === null) {
+          seen.added++;
+          expect(rows, `seed ${seed}: NULL の行が残った`).toBe(0);
+          expect(String(written)).toContain("NOT NULL constraint failed: t.c");
+        } else {
+          seen.writtenFirst++;
+          expect(retryable(added) || (added as Error).message === "Cannot add a NOT NULL column with default value NULL", String(added)).toBe(true);
+          expect([written, rows]).toEqual([null, 1]);
+        }
+      } finally {
+        c.close();
+      }
+    }
+    // どちらの順も実際に起きていなければ、この試験は何も確かめていない。
+    expect(Math.min(seen.added, seen.writtenFirst), JSON.stringify(seen)).toBeGreaterThan(5);
+  });
+});

@@ -8,6 +8,7 @@ import { sqlInt, sqlText, type SqlValue } from "../src/value";
 import { SqliteOracle, compareStrictResults, type OracleResult } from "./oracle/sqlite-oracle";
 import { InMemTxnClient, buildRandomRegionSpans } from "./sim/inmem-txn";
 
+const NOW_MS = Date.UTC(2026, 0, 2, 3, 4, 5);
 export type P = number | string | null;
 const v = (x: P): SqlValue => (x === null ? null : typeof x === "number" ? sqlInt(BigInt(x)) : sqlText(x));
 
@@ -21,8 +22,8 @@ export class SchemaEnv {
   constructor(seed: number) {
     this.clients = [0, 1].map((i) => new InMemTxnClient({ regionSpans: buildRandomRegionSpans(seed + i, 4), maxBatchRows: 3 }));
     this.engines = [
-      ["off", new SqlEngine(this.clients[0]!, { disableOptimizations: true })],
-      ["on", new SqlEngine(this.clients[1]!)],
+      ["off", new SqlEngine(this.clients[0]!, { disableOptimizations: true, nowMs: () => NOW_MS })],
+      ["on", new SqlEngine(this.clients[1]!, { nowMs: () => NOW_MS })],
     ];
   }
 
@@ -43,10 +44,12 @@ export class SchemaEnv {
   async diff(sql: string, params: readonly P[] = []): Promise<string | null> {
     const [[, expected], ...actuals] = await this.outcomes(sql, params) as [[string, Outcome], ...[string, Outcome][]];
     const sortMode = /ORDER BY[^)]*$/i.test(sql) ? "nosort" : "rowsort";
+    // SQLite の ALTER TABLE ADD COLUMN は、内部で動かす検査の問い合わせの列の名前を漏らす。
+    const checkColumnNames = !/^ALTER/i.test(sql);
     const out: string[] = [];
     for (const [label, actual] of actuals) {
       if ("ok" in expected && "ok" in actual) {
-        const cmp = compareStrictResults(expected.ok, actual.ok, { sortMode, checkColumnNames: true });
+        const cmp = compareStrictResults(expected.ok, actual.ok, { sortMode, checkColumnNames });
         if (!cmp.ok) out.push(`[${label}] ${cmp.diff}`);
       } else if (show(expected) !== show(actual)) out.push(`[${label}] ${show(actual)}  (sqlite: ${show(expected)})`);
     }
