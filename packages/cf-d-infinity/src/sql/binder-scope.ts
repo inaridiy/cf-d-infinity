@@ -738,14 +738,27 @@ export interface AggCollector {
   readonly aggregates: BoundAggCall[];
 }
 
+export interface ClauseAggregate {
+  readonly name: string;
+  /** この段の集約か。 */
+  readonly own: boolean;
+}
+
+/** WHERE と ON に書いた集約の誤りを、SQLite と同じ文言で投げる。 */
+export function checkClauseAggregates(found: readonly ClauseAggregate[], isAggQuery: boolean): void {
+  if (!isAggQuery && found[0]) throw new SqlError(`misuse of aggregate function ${found[0].name}()`);
+  const own = found.find((a) => a.own);
+  if (own) throw new SqlError(`misuse of aggregate: ${own.name}()`);
+}
+
 export interface BindExprOptions {
   readonly allowAgg: boolean;
   readonly aggCollector?: AggCollector;
   /**
-   * WHERE と ON に書いた、外側の問い合わせの集約の名前の控え。SQLite は、この段が集約の問い合わせのときだけ許す。それは SELECT の
-   * 列を束縛するまで決まらないので、控えておいて後で確かめる。
+   * WHERE と ON に書いた集約の控え。SQLite は、この段が集約の問い合わせなら、外側の問い合わせの集約をここに書くことを許す。
+   * それは SELECT の列を束縛するまで決まらないので、控えておいて後で確かめる (`checkClauseAggregates`)。
    */
-  readonly outerAggregates?: string[];
+  readonly clauseAggregates?: ClauseAggregate[];
   /** 窓関数の登録先。SELECT の出力式と ORDER BY だけが持つ (他の場所の窓関数は誤用)。 */
   readonly windowCollector?: WindowCollector;
   /** FTS5 `rank` / `bm25()` の登録先。 */
@@ -754,8 +767,6 @@ export interface BindExprOptions {
   readonly inAggregate?: boolean;
   /** 集約クエリ (`GROUP BY` / `HAVING` / 集約関数あり) なら true (`bm25()` を拒否、P2-4)。 */
   readonly isAggQuery?: boolean;
-  /** 集約を書ける場所 (結果列・HAVING・ORDER BY) なら true。持ち主が集約問い合わせでないとき、SQLite の誤りの文言は他の場所と違う。 */
-  readonly aggPlace?: boolean;
 }
 
 /** テーブルの物理スロット (0..physicalSlots.length-1) をそのまま指すスコープを作る。 */
@@ -1324,11 +1335,17 @@ function bindExprNode(
         const orderBy = rawItems.length > 0 && !isStar ? bindSortTerms(funcArgs?.orderBy, (n) => bindExpr(n, scope, state, aggInnerOpts)) : [];
         // 引数が外側の段の列だけなら、集約はその段のもの。
         const owner = aggregateOwner([...boundArgs, ...(filterExpr ? [filterExpr] : []), ...orderBy.map((o) => o.expr)]);
-        const collector = owner === 0 ? opts.aggCollector : scope.outerScopes[owner - 1]!.aggregates;
-        if (!collector || !(opts.allowAgg || (owner > 0 && opts.outerAggregates))) {
-          throw new SqlError(opts.aggPlace ? `misuse of aggregate: ${node.name.name}()` : `misuse of aggregate function ${node.name.name}()`);
+        const name = node.name.name as string;
+        if (opts.clauseAggregates) {
+          opts.clauseAggregates.push({ name, own: owner === 0 });
+          // 後で必ず誤りになる。
+          if (owner === 0) return { kind: "literal", value: null };
+        } else if (!opts.allowAgg) {
+          // 登録先があるのに書けないのは、集約でない問い合わせの ORDER BY。SQLite は別の段階で断り、文言が違う。
+          throw new SqlError(opts.aggCollector ? `misuse of aggregate: ${name}()` : `misuse of aggregate function ${name}()`);
         }
-        if (!opts.allowAgg) opts.outerAggregates!.push(node.name.name);
+        const collector = owner === 0 ? opts.aggCollector : scope.outerScopes[owner - 1]!.aggregates;
+        if (!collector) throw new SqlError(`misuse of aggregate: ${name}()`);
         const collation = boundArgs.length > 0 ? exprCollation(boundArgs[0]!) : "BINARY";
         const written: BoundAggCall = {
           func,

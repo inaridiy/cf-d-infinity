@@ -456,6 +456,12 @@ Where SQL leaves the choice of a row open, SQLite takes the first one its plan h
 - `INSERT … SELECT` without `ORDER BY` gives automatic rowids in the order of the source table's primary key, or of the
   index that narrows it. SQLite sometimes reads a covering index instead.
 
+A window `sum()` of integers fails with `integer overflow` when the sum of a frame does not fit in 64 bits. SQLite also
+fails when only its running sum does not fit, for example on rows it passes before the first frame starts.
+
+When `(a, b) IN (…)` finds no equal row and the right side brings its own collation (`COLLATE`, or a column), SQLite
+decides between 0 and `NULL` with the left side's collation. D∞ uses the collation of the comparison for both.
+
 `UPDATE t SET n = (SELECT r FROM numbered WHERE numbered.id = t.id)`, where `numbered` is a derived table or CTE with a
 window function, an aggregate, `DISTINCT` or `LIMIT` over `t`, computes `numbered` once, before the first row changes.
 SQLite computes it again after each changed row when the statement has `RETURNING`, uses an index on the changed column,

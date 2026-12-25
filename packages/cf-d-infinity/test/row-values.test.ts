@@ -171,6 +171,47 @@ describe("乱数で作った行値の述語", () => {
       }));
 });
 
+describe("行値の IN の一覧は、IN (VALUES …) と同じ", () => {
+  // 右辺の列の親和性と照合は、列を並べた式ではなく VALUES の列のもの。左辺は 1 度だけ評価し、右辺は当たった後の組も評価する。
+  for (const seed of seedRange(12))
+    it(`seed ${seed}`, () =>
+      world(seed, async (w) => {
+        const rng = new SeededRng(seed * 29 + 3);
+        const pick = <T>(xs: readonly T[]): T => xs[rng.int(0, xs.length)]!;
+        const val = () => pick(["NULL", "0", "1", "2", "1.0", "'1'", "'a'", "'A'", "'b'", "x'61'", "-1"]);
+        await w.checkAll([
+          "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT COLLATE NOCASE, c, d REAL)",
+          "CREATE INDEX t_ab ON t (a, b)",
+          "CREATE TABLE s (x INTEGER, y TEXT)",
+          `INSERT INTO t VALUES ${Array.from({ length: 12 }, (_, i) => `(${i}, ${val()}, ${val()}, ${val()}, ${val()})`).join(", ")}`,
+          `INSERT INTO s VALUES ${Array.from({ length: 5 }, () => `(${val()}, ${val()})`).join(", ")}`,
+        ]);
+        const plain = (): string =>
+          pick([val, val, val, () => pick(["a", "c", "d", "id"]), () => `CAST(${val()} AS ${pick(["TEXT", "INTEGER"])})`, () => pick(["abs(a)", "a + 1", "lower(b)", "(SELECT max(x) FROM s)", "(SELECT y FROM s WHERE x = t.id ORDER BY y LIMIT 1)", "abs(-1)"])])();
+        const collated = (): string => pick([plain, () => "b", () => `${val()} COLLATE ${pick(["NOCASE", "BINARY"])}`])();
+        // 桁あふれの誤りになる項。当たった組より後ろにあっても誤りになる。
+        const fails = () => (rng.int(0, 12) === 0 ? "abs(-9223372036854775807 - 1)" : plain());
+        const list = (n: number, of: () => string) => `(${Array.from({ length: rng.int(1, 5) }, () => `(${Array.from({ length: n }, of).join(", ")})`).join(", ")})`;
+        for (let i = 0; i < 40; i++) {
+          if (i === 25) await w.checkAll(["BEGIN", "INSERT INTO t VALUES (100, 1, 'a', 1, 1)", "DELETE FROM t WHERE id = 3"]);
+          const n = rng.int(2, 4);
+          const lhs = `(${Array.from({ length: n }, () => pick([() => pick(["a", "b", "c", "d", "id"]), collated])()).join(", ")})`;
+          const not = pick(["", "", "NOT "]);
+          await w.check(`SELECT id, ${lhs} ${not}IN ${list(n, i % 3 ? plain : fails)} AS r FROM t ORDER BY id`);
+          await w.check(`SELECT id FROM t WHERE (a, b) ${not}IN ${list(2, pick([val, plain]))} ORDER BY id`);
+          // 右辺が照合を持つとき、SQLite は当たるかどうかを右辺の照合で、当たらない答えが NULL か 0 かを左辺の照合で決める。
+          // D∞ はどちらも同じ照合で決めるので、当たるかどうかだけを比べる。
+          await w.check(`SELECT id, (${lhs} IN ${list(n, collated)}) IS TRUE AS r FROM t ORDER BY id`);
+          await w.check(`SELECT id FROM t WHERE (a, b) IN ${list(2, collated)} ORDER BY id`);
+          await w.check(`SELECT a, (a, count(*)) ${not}IN ((1, ${pick(["1", "sum(id)", "max(id)"])}), (${pick(["min(a)", "2"])}, 2)) FROM t GROUP BY a ORDER BY a`, [], { ignoreColumnNames: true });
+        }
+        await w.check("ROLLBACK");
+        await w.check("SELECT ('1', 1) IN ((a, 1), (2, 2)) AS r, ('A', 1) IN (('a' COLLATE NOCASE, 1), ('b', 1)) AS q FROM t WHERE id = 1");
+        // 左辺の乱数は 1 度だけ引く。項ごとに引き直すと、どちらにも当たらない行が出る。
+        await w.check("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) SELECT sum((random() & 1, 1) IN ((0, 1), (1, 1))) AS r FROM n");
+      }));
+});
+
 describe("組の境界のページ送りは、複合索引で約 n 行だけを読む", () => {
   const ROWS = 3000;
   const setup = async (index: string[]) => {
@@ -204,6 +245,7 @@ describe("組の境界のページ送りは、複合索引で約 n 行だけを�
     ["索引の後ろに付く主キー", ["CREATE INDEX i ON ev (created_at)"], "SELECT * FROM ev WHERE (created_at, id) < (?1, ?2) ORDER BY created_at DESC, id DESC LIMIT 20"],
     ["最初のページ", ["CREATE INDEX i ON ev (created_at, id)"], "SELECT * FROM ev WHERE created_at <= ?1 AND id <> ?2 ORDER BY created_at DESC, id DESC LIMIT 20"],
     ["組の IN", ["CREATE INDEX i ON ev (created_at, id)"], "SELECT * FROM ev WHERE (created_at, id) IN ((?1, ?2), (?1, 700), (3, 3), (?1, 9999)) ORDER BY id"],
+    ["組の IN、負の数と関数", ["CREATE INDEX i ON ev (created_at, id)"], "SELECT * FROM ev WHERE (created_at, id) IN ((?1, ?2), (-1, 700), (abs(-3), 3)) ORDER BY id"],
     ["組の IN (VALUES)、主キー先頭", [], "SELECT * FROM ev WHERE (id, org) IN (VALUES (?2, 0), (?1, 2), (7, 1), (8, 0)) ORDER BY id"],
   ];
   for (const [name, index, sql] of cases)
