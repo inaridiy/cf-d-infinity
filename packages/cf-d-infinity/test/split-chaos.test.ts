@@ -88,6 +88,8 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number; 
   const stats = {
     commits: 0, hits: 0, retries: 0, watcherReads: 0, holds: 0, audits: 0, splits: 0, aborted: 0, crashed: 0,
     ddl: 0, ddlWhileSplitting: 0, dropped: 0, tombstones: 0, maxRegions: 1,
+    // DDL の文を送ってから、それが確定するまでの間に終わった Split の数。
+    splitsDuringDdl: 0,
     // 宣言した主キーの形: rowid を明示した行、token を書き換えた行、TOAST の行の数。
     explicit: 0, renamed: 0, big: 0,
   };
@@ -150,8 +152,15 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number; 
     });
 
   // 現在の DDL は全キー空間の読取を検証するので、書込が途切れない間は確定できない。
-  // 何度か負けたら書き手に新しい取引の開始だけを控えさせる。読取・Split・GC・再起動は止めない。
+  // 2 回負けたら書き手に新しい取引の開始だけを控えさせる。読取・Split・GC・再起動は止めない。
+  // 「1 回負ける」は 1 回の拒否ではない: エンジンが 15 秒の予算 (仮想時間で約 20 秒) をやり直しに使い切ってから返す。その間も
+  // 分割する側は休まず割り続ける (下の wanted) ので、DDL と重なる Split の数は、負けを待つ回数を減らしても足りる
+  // (STATS=1 で出る splitsDuringDdl。種 1〜39 と 1005 の 40 種で、5 回まで待ったときが合わせて 617、2 回で 569、種ごとの中央値は
+  // どちらも 14)。5 回まで待つと、書き手が勝ち続ける種で、最初の DDL だけに仮想時間で 100 秒を超えて待ち、その間に Region が 70 を
+  // 超えるまで割れて、試験の時間の大半がそこに掛かった (種 1005 で 30 秒。2 回なら 4 秒で、ほかの種は 5 秒前後)。
   let quiet = false;
+  /** DDL の文が今、確定を待っているか。 */
+  let ddlRunning = false;
   const pace = async (ms: number) => {
     await sleep(c.rt, ms);
     while (quiet) await sleep(c.rt, 5);
@@ -299,10 +308,11 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number; 
       ]) {
         await sleep(c.rt, rng.int(20, 60));
         let attempts = 0;
+        ddlRunning = true;
         await retry(() => {
-          quiet = ++attempts > 5;
+          quiet = ++attempts > 2;
           return engine.run(sql);
-        });
+        }).finally(() => (ddlRunning = false));
         quiet = false;
         stats.ddl++;
         if (!splitDone) stats.ddlWhileSplitting++;
@@ -376,6 +386,7 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number; 
         ]);
         log.push(result);
         stats[result === "split" ? "splits" : result === "aborted" ? "aborted" : "crashed"]++;
+        if (result === "split" && ddlRunning) stats.splitsDuringDdl++;
         if (result !== "split") await c.splitter().recover();
         stats.maxRegions = Math.max(stats.maxRegions, c.meta.routes().length);
       }
