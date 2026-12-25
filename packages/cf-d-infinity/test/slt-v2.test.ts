@@ -35,6 +35,15 @@ describe("D∞ v2 sqllogictest strict differential verification", () => {
     expect(report.strictMismatches).toBe(0);
   });
 
+  it.each(["createview", "dropview"])("passes evidence/slt_lang_%s.test except for TEMP views", async (name) => {
+    const engine = new SqlEngine(new InMemTxnClient());
+    const report = await runSlt(resolveSltPath(`evidence/slt_lang_${name}.test`), engine, { strict: true });
+    // TEMP の VIEW は作れないので、それを消す文も失敗する。
+    expect([...report.errors.keys()].filter((why) => !/unsupported: .*TEMP|no such view: view/.test(why))).toEqual([]);
+    expect(report.strictMismatches).toBe(0);
+    expect(report.queries).toBeGreaterThan(0);
+  });
+
   it("passes evidence/slt_lang_update.test with 0 failures and 0 strict oracle mismatches", async () => {
     const client = new InMemTxnClient();
     const engine = new SqlEngine(client);

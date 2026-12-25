@@ -217,3 +217,20 @@ export function unquote(text: string): string {
   if (q === "[") return text.slice(1, -1);
   return text.slice(1, -1).replaceAll(q + q, q);
 }
+
+/**
+ * SQLite の sqlite3Dequote。引用符で始まる文面なら、対になる引用符までの中身だけを返し、その後ろは捨てる。引用符で始まら
+ * なければそのまま返す。
+ */
+export function dequoteLeading(text: string): string {
+  const open = text[0];
+  if (open !== "'" && open !== '"' && open !== "`" && open !== "[") return text;
+  const q = open === "[" ? "]" : open;
+  let out = "";
+  for (let i = 1; i < text.length; i++) {
+    if (text[i] !== q) out += text[i]!;
+    else if (text[i + 1] === q) out += text[i++]!;
+    else break;
+  }
+  return out;
+}

@@ -225,21 +225,10 @@ describe("SQL E2E differential tests vs strict SqliteOracle", () => {
       "CREATE VIRTUAL TABLE vt USING rtree(id, minX, maxX)",
       "CREATE VIRTUAL TABLE vt USING fts5(x, tokenize='porter')",
       "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END",
-      "CREATE VIEW v AS SELECT * FROM t",
+      "CREATE TEMP VIEW v AS SELECT * FROM t",
       "ATTACH DATABASE ':memory:' AS aux",
-      "CREATE TABLE g (a INT, b INT GENERATED ALWAYS AS (a + 1) STORED)",
-      "CREATE TABLE ck (a INT CHECK (a > 0))",
-      "CREATE TABLE fk (a INT REFERENCES t(id))",
       "INSERT OR FAIL INTO t VALUES (1, 2)",
       "INSERT OR ROLLBACK INTO t VALUES (1, 2)",
-      "ALTER TABLE t DROP COLUMN a",
-      "ALTER TABLE t RENAME COLUMN a TO b",
-      "CREATE INDEX idx_partial_fn ON t(a) WHERE abs(a) > 0",
-      "CREATE INDEX idx_expr ON t(a + 1)",
-      // 窓関数は対応した (test/window-functions.test.ts)。形で拒否するのは GROUPS 枠・EXCLUDE・窓集約の DISTINCT。
-      "SELECT id, sum(id) OVER (ORDER BY id GROUPS 1 PRECEDING) FROM t",
-      "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x < 5) SELECT * FROM r",
-      "SELECT * FROM t a RIGHT JOIN t b ON a.id = b.id",
     ];
     for (const sql of unsupportedSqls) {
       await expect(engine.run(sql), sql).rejects.toThrow(UnsupportedError);

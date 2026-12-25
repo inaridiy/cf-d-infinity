@@ -106,8 +106,7 @@ function engineFor(client: TxnClient, opts: EngineExecutorOptions) {
 }
 
 /**
- * 実行層の結果の last_insert_rowid (SQLite の sqlite3_last_insert_rowid)。
- * 挿入のない文や WITHOUT ROWID 表では null (D1 は meta.last_row_id を 0、Hrana は last_insert_rowid を null にする)。
+ * この文が最後に入れた行の rowid。挿入のない文や WITHOUT ROWID 表では null。
  */
 export function lastInsertRowidOf(res: SqlQueryResult): bigint | null {
   const id = (res as { readonly lastInsertRowid?: bigint | number | null }).lastInsertRowid;
@@ -123,22 +122,11 @@ async function run(engine: SqlEngine, stmt: WireStatement, session: SessionTxnCl
     columns: res.columns,
     rows: res.rows,
     changes: res.changes ?? 0,
-    lastInsertRowid: lastInsertRowidOf(res),
+    // 行を入れなかった文は、同じ接続の前の値を持ち越す (SQL の last_insert_rowid() と同じ値)。
+    lastInsertRowid: lastInsertRowidOf(res) ?? engine.lastInsertRowid,
     durationMs: Math.max(0, runtime.now() - started),
     bookmark: session.bookmark,
   };
-}
-
-/**
- * 接続 1 本の last_insert_rowid。SQLite と同じく、行を入れなかった文は前の値を変えずに返す (libSQL・D1 の結果もそうなって
- * いて、Drizzle は batch の UPDATE の結果にこの値を見る)。まだ 1 行も入れていない接続では null のままにする。
- */
-class LastInsertRowid {
-  private last: bigint | null = null;
-  carry(r: WireResult): WireResult {
-    if (r.lastInsertRowid !== null) this.last = r.lastInsertRowid;
-    return this.last === r.lastInsertRowid ? r : { ...r, lastInsertRowid: this.last };
-  }
 }
 
 export interface StatementDescription {
@@ -152,7 +140,6 @@ export interface StatementDescription {
 export class EngineSession implements SqlSessionLike {
   private readonly engine: SqlEngine;
   private readonly session: SessionTxnClient;
-  private readonly rowid = new LastInsertRowid();
   private queue: Promise<void> = Promise.resolve();
   private closed = false;
   private closePromise: Promise<void> | null = null;
@@ -189,7 +176,7 @@ export class EngineSession implements SqlSessionLike {
 
   execute(stmt: WireStatement) {
     return this.enqueue(async () => {
-      const result = this.rowid.carry(await run(this.engine, stmt, this.session, this.opts.runtime));
+      const result = await run(this.engine, stmt, this.session, this.opts.runtime);
       return { ...result, inTransaction: this.engine.inTransaction() };
     });
   }
@@ -259,13 +246,12 @@ export class EngineExecutor implements SqlExecutorLike {
     const session = new SessionTxnClient(this.client, opts.bookmark);
     const engine = engineFor(session, this.opts);
     const out: WireResult[] = [];
-    const rowid = new LastInsertRowid();
     await engine.begin();
     try {
       for (const stmt of stmts) {
         const r = await run(engine, stmt, session, this.opts.runtime);
         if (!engine.inTransaction()) throw new DinfError("a batch statement ended the batch transaction", "SQLITE_MISUSE");
-        out.push(rowid.carry(r));
+        out.push(r);
       }
       await engine.commit();
     } catch (e) {

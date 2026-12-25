@@ -14,6 +14,8 @@ export interface Runtime {
   cancel(handle: unknown): void;
   /** [0, 1) の乱数。 */
   random(): number;
+  /** n バイトの乱数。SQL の random() と randomblob() が使う。鍵や合言葉を作るのに使われるので、本番では推測できないものにする。 */
+  randomBytes(n: number): Uint8Array;
   /** ほかと衝突しない文字列。取引の ID に使う。 */
   uuid(): string;
 }
@@ -23,6 +25,12 @@ export const systemRuntime: Runtime = {
   after: (ms, fn) => setTimeout(fn, ms),
   cancel: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
   random: () => Math.random(),
+  randomBytes: (n) => {
+    const out = new Uint8Array(n);
+    // getRandomValues が 1 度に埋められるのは 65,536 バイトまで。
+    for (let at = 0; at < n; at += 65_536) crypto.getRandomValues(out.subarray(at, at + 65_536));
+    return out;
+  },
   uuid: () => crypto.randomUUID(),
 };
 

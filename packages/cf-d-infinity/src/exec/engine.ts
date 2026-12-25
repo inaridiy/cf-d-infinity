@@ -11,10 +11,12 @@
 import type { CatalogSnapshot, TxnBehavior, TxnClient, TxnHandle } from "../contracts/phase1";
 import { ConflictError, SqlError, StaleSchemaError } from "../errors";
 import { compareHlc, type HlcBytes } from "../hlc";
-import { sleep } from "../runtime";
+import { sleep, systemRuntime } from "../runtime";
 import { asciiFold, sqlText, type SqlValue } from "../value";
 import { bindAstStatementWithMeta } from "../sql/binder";
+import { ConnectionState } from "../sql/connection-funcs";
 import { optimizeAndPlan, optimizeLogicalPlan, type OptimizeOptions } from "../sql/optimizer";
+import { withoutSubtype } from "../sql/json";
 import { parseSql } from "../sql/parser";
 import {
   formatLogicalPlan,
@@ -60,6 +62,8 @@ export class SqlEngine {
   private readonly maxMemoryBytes?: number;
   /** セッション内の直近確定時刻 (causal read-your-own-commits 用 minReadTs)。 */
   private lastCommitTs?: HlcBytes;
+  /** changes()・last_insert_rowid()・random() の見るもの。この SqlEngine が 1 本の接続である。 */
+  private readonly connection: ConnectionState;
   /** 直前の明示 COMMIT が失敗して自動ロールバック済みである場合 true。 */
   private lastCommitFailed = false;
 
@@ -70,6 +74,12 @@ export class SqlEngine {
     this.disableOptimizations = Boolean(opts.disableOptimizations);
     this.nowMsProvider = opts.nowMs;
     this.maxMemoryBytes = opts.maxMemoryBytes;
+    this.connection = new ConnectionState(client.runtime ?? systemRuntime);
+  }
+
+  /** この接続が最後に入れた行の rowid (SQLite の sqlite3_last_insert_rowid)。まだ 1 行も入れていなければ null。 */
+  get lastInsertRowid(): bigint | null {
+    return this.connection.lastInsertRowid;
   }
 
   /** テスト用: 最適化の有効/無効を動的に切り替える。 */
@@ -200,7 +210,10 @@ export class SqlEngine {
       let dmlConflicts = 0;
       const dmlStartedAtMs = this.client.runtime?.now() ?? 0;
       let pendingLockKeys: readonly Uint8Array[] | undefined;
+      // やり直す文は、接続の状態も始めの値から見る。
+      const connectionBefore = this.connection.save();
       for (;;) {
+        connectionBefore.restore();
         const { stmt, paramCount, catalog } = await this.bind(ast, await this.client.getCatalog());
         const stmtParams =
           paramCount === 0 && paramOffset === 0
@@ -239,7 +252,8 @@ export class SqlEngine {
         }
       }
     }
-    return lastResult;
+    // JSON の印は文の中だけのもので、結果には出さない。
+    return { ...lastResult, rows: lastResult.rows.map((r) => r.map(withoutSubtype)) };
   }
 
   private async bind(
@@ -282,6 +296,7 @@ export class SqlEngine {
     return {
       params,
       nowMs: this.nowMsProvider?.(),
+      connection: this.connection,
       disableOptimizations: this.disableOptimizations,
       ...(this.maxMemoryBytes !== undefined ? { maxMemoryBytes: this.maxMemoryBytes } : {}),
     };
@@ -389,6 +404,10 @@ export class SqlEngine {
         return { columns: [], rows: [] };
       }
 
+      case "maintenance":
+        if (stmt.vacuum && this.activeTxn) throw new SqlError("cannot VACUUM from within a transaction");
+        return { columns: [], rows: [] };
+
       case "explain": {
         const exp = this.formatExplain(stmt.inner, params);
         const lines = stmt.queryPlan
@@ -460,17 +479,27 @@ export class SqlEngine {
           };
         };
 
-        if (this.activeTxn) {
-          return runDml(this.activeTxn);
-        }
-        const txn = await this.beginBound(bound, false, lockKeys);
-        try {
-          const res = await runDml(txn);
-          const commitRes = await txn.commit();
-          this.recordCommitTs(commitRes.commitTs);
+        const { connection } = this;
+        // SQLite と同じく、文が終わってから数を替える (RETURNING の中の changes() は前の文の数)。失敗した文では 0 になる。
+        const counted = (res: SqlQueryResult): SqlQueryResult => {
+          connection.changes = BigInt(res.changes ?? 0);
+          connection.totalChanges += connection.changes;
           return res;
+        };
+        try {
+          if (this.activeTxn) return counted(await runDml(this.activeTxn));
+          const txn = await this.beginBound(bound, false, lockKeys);
+          try {
+            const res = await runDml(txn);
+            const commitRes = await txn.commit();
+            this.recordCommitTs(commitRes.commitTs);
+            return counted(res);
+          } catch (err) {
+            await txn.rollback().catch(() => {});
+            throw err;
+          }
         } catch (err) {
-          await txn.rollback().catch(() => {});
+          connection.changes = 0n;
           throw err;
         }
       }

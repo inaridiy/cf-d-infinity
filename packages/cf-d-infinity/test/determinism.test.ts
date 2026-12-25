@@ -72,6 +72,7 @@ const FORBIDDEN_PATTERNS: readonly { label: string; regex: RegExp }[] = [
   { label: "clearInterval", regex: /\bclearInterval\b/ },
   { label: "Math.random", regex: /\bMath\s*\.\s*random\b/ },
   { label: "crypto.randomUUID", regex: /\bcrypto\s*\.\s*randomUUID\b/ },
+  { label: "crypto.getRandomValues", regex: /\bgetRandomValues\b/ },
   { label: "performance.now", regex: /\bperformance\s*\.\s*now\b/ },
 ];
 

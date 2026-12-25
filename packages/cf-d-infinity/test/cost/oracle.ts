@@ -1,0 +1,384 @@
+// 費用オラクル (規則 2, I6): SQLite が索引で引く文は、D∞ でも読む行と往復が表の大きさに依らない。
+//
+// seed ごとに表定義を 1 つ作り、同じ熱い行に詰め物を N 行と 4N 行足した 2 つのデータで、生成した文を 1 つずつ測る。
+// 当たる行は 2 つのデータで同じなので、SQLite の計画が「読む行は詰め物の数に依らない」形なら、D∞ の読む行と RPC も
+// 増えてはならない。増え方を見るのは、絶対値の上限より強い: ページの先読みのような一定の余分は通し、表を読み切る計画だけを
+// 捕まえる。絶対値の上限も併せて見る (熱い行を何度も読み直す計画は、増え方には出ない)。
+//
+// 答えも毎回 SQLite と比べる。最後に、費用の増えなかった文を 1 つの取引で続けて流し、未確定の書込が積み重なった中でも
+// 答えが合い、費用が単独のときから膨らまないことを確かめる。
+
+import { runV2Coprocessor } from "../../src/exec/coprocessor";
+import { SqlEngine } from "../../src/exec/engine";
+import { UnsupportedError } from "../../src/errors";
+import { SqliteOracle } from "../oracle/sqlite-oracle";
+import { InMemTxnClient, buildRandomRegionSpans } from "../sim/inmem-txn";
+import { SeededRng } from "../sim/virtual-runtime";
+import { Draws, ddlOf, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
+import { CostBed, answerDiff, sqliteVerdict, type Layout, type Measure, type Mode, type Outcome } from "./harness";
+
+export interface Options {
+  /** 文の数。 */
+  statements: number;
+  /** 小さい方のデータの詰め物の数。大きい方は 4 倍。 */
+  rows: number;
+  /** 取引で続けて流す文の数の上限。 */
+  txnStatements: number;
+  /** 落ちた文を小さくする。 */
+  shrink: boolean;
+  /** 最適化を止めた D∞ で測る (オラクルが、索引を使わない計画を見つけることの確認用)。 */
+  disableOptimizations?: boolean;
+}
+
+export const DEFAULTS: Options = { statements: 60, rows: 300, txnStatements: 100, shrink: true };
+
+export type Kind = "answer" | "refused" | "rows-grow" | "rpcs-grow" | "rows-over" | "txn-answer" | "txn-cost";
+
+export interface Finding {
+  kind: Kind;
+  /** 原因の分類。既知のものは KNOWN に名前がある。 */
+  cause: string;
+  seed: number;
+  index: number;
+  sql: string;
+  tags: string[];
+  detail: string;
+}
+
+export interface StatementCost {
+  index: number;
+  sql: string;
+  tags: string[];
+  bounded: boolean;
+  small: Pick<Measure, "rows" | "rpcs" | "trips" | "methods">;
+  large?: Pick<Measure, "rows" | "rpcs" | "trips" | "methods">;
+}
+
+export interface TxnCost {
+  statements: number;
+  rpcs: number;
+  trips: number;
+  rows: number;
+  /** 同じ文を単独で流したときの合計。 */
+  aloneRpcs: number;
+  aloneTrips: number;
+  commit: { rpcs: number; trips: number };
+}
+
+export interface SeedReport {
+  seed: number;
+  layout: Layout;
+  ddl: string[];
+  findings: Finding[];
+  costs: StatementCost[];
+  txn: TxnCost[];
+  /** 落ちた文を小さくした再現。 */
+  repro: string[];
+}
+
+/** 読む行の増え方: 詰め物を 4 倍にしたとき、1.5 倍と少しを超えたら、表の大きさに比例している。 */
+const rowsGrow = (small: number, large: number) => large > small * 1.5 + 32;
+/** RPC の増え方: ページが 1 つ増える分は通す。 */
+const rpcsGrow = (small: number, large: number) => large > small + 2;
+/** 読む行の上限。熱い行は全部で百数十行で、索引の項目と本体を別に数えても、1 文がこれを超えて読む理由はない。 */
+const ROWS_BUDGET = 2_000;
+
+/**
+ * 原因の分類。文の形と SQLite の計画から決める。上にあるものを先に当てる。
+ * 1 つの文が複数の原因を持つことがあるので、分類は入口の目安である。
+ */
+export function causeOf(stmt: Stmt, plan: readonly string[]): string {
+  const text = plan.join(" / ");
+  // 1 列の主キーを、範囲か順序で読んでいる。D∞ は行を主キーのハッシュで散らすので、主キーの順に読む道がない。
+  if (/PRIMARY KEY \((rowid|id)[<>]\?/.test(text) || /sqlite_autoindex_t\d_1 \(id[<>]\?/.test(text)) return "pk-order";
+  if (stmt.tags.includes("minmax") && /SEARCH \S+ USING (COVERING INDEX sqlite_autoindex_t\d_1|INTEGER PRIMARY KEY)$/m.test(plan.join("\n"))) return "pk-order";
+  if (/MULTI-INDEX OR/.test(text)) return "or-across-columns";
+  if (stmt.tags.includes("corr-range-only") && /CORRELATED|EXISTS/.test(text) && /\(c[<>]\?( AND c[<>]\?)?\)/.test(text)) return "correlated-range";
+  if (stmt.tags.includes("corr-range") && /\(c[<>]\?/.test(text)) return "correlated-range";
+  if (stmt.tags.includes("paging")) return "paging";
+  if (/\(n>\? AND n<\?\)/.test(text) && / LIKE '/.test(stmt.sql)) return "like-prefix";
+  if (stmt.tags.includes("derived") || stmt.tags.includes("cte")) return "derived-table";
+  if (stmt.tags.includes("minmax")) return "min-max";
+  if (/LIST SUBQUERY/.test(text)) return "in-subquery-driver";
+  // 形からは原因を決められないもの。文のいちばん特徴のある形を名前にする。
+  const shape = ["sub-in-having", "sub-in-order", "sub-in-set", "sub-in-select", "subquery", "union", "group-join", "join", "group", "distinct", "count", "update", "delete", "insert-select", "upsert", "insert"].find((t) => stmt.tags.includes(t));
+  return `other:${shape ?? "single"}`;
+}
+
+/**
+ * 直していない原因と、その再現。ここにある分類の費用の検出は落とさない。答えの違いと拒否は、常に落とす。
+ * 形から原因を決められない `other:*` は、下の原因のどれかが別の形で出たものである。
+ */
+export const KNOWN: Record<string, string> = {
+  "correlated-range": "相関の条件が範囲だけ (`i.c < o.c`) のとき、内側を索引で引かない",
+  "or-across-columns": "列をまたぐ OR を、索引ごとの読取の和にしない",
+  "like-prefix": "NOCASE の列への `LIKE 'abc%'` を、索引の範囲にしない",
+  "pk-order": "行を主キーのハッシュで散らすので、主キーの範囲・主キーの順の LIMIT・主キーの min / max は表を読み切る",
+  "in-subquery-driver": "IN (副問い合わせ) の結果から外側を索引で引かない",
+};
+const known = (cause: string) => cause in KNOWN || cause.startsWith("other:");
+
+const cost = (m: Measure) => ({ rows: m.rows, rpcs: m.rpcs, trips: m.trips, methods: m.methods });
+const modeOf = (stmt: Stmt): Mode => (stmt.kind === "select" ? "auto" : "rollback");
+const statementAt = (schema: Schema, seed: number, index: number) => generateStatement(new Draws(new SeededRng(seed * 100_003 + index)), schema, index);
+
+interface Beds {
+  small: CostBed;
+  large: CostBed;
+}
+
+async function buildBeds(schema: Schema, opts: Options, layout: Layout, seed: number): Promise<Beds> {
+  const engine = { disableOptimizations: Boolean(opts.disableOptimizations) };
+  return { small: await CostBed.build(schema, opts.rows, layout, seed, engine), large: await CostBed.build(schema, opts.rows * 4, layout, seed, engine) };
+}
+
+interface Checked {
+  bounded: boolean;
+  plan: string[];
+  small: Measure;
+  large?: Measure;
+  problems: { kind: Kind; detail: string }[];
+}
+
+/** 1 文を 2 つのデータで測り、答えと費用を確かめる。 */
+async function check(beds: Beds, stmt: Stmt, schema: Schema): Promise<Checked> {
+  const mode = modeOf(stmt);
+  // SQLite が受け付けない文は生成器の誤り。
+  const plan = beds.small.queryPlan(stmt.sql);
+  const verdict = sqliteVerdict(plan, stmt, schema);
+  const problems: Checked["problems"] = [];
+  const small = await beds.small.measure(stmt.sql, mode);
+  if ("error" in small.outcome && small.outcome.unsupported) problems.push({ kind: "refused", detail: small.outcome.error });
+  const diff = answerDiff(stmt, beds.small.sqlite(stmt.sql, mode), small.outcome);
+  if (diff) problems.push({ kind: "answer", detail: `詰め物 ${beds.small.n} 行: ${diff}` });
+  // SQLite も表の大きさに比例して読む文は、大きい方では流さない (相関のある文は 2 乗で遅くなる)。
+  if (!verdict.bounded) return { bounded: false, plan, small, problems };
+  const large = await beds.large.measure(stmt.sql, mode);
+  const diffLarge = answerDiff(stmt, beds.large.sqlite(stmt.sql, mode), large.outcome);
+  if (diffLarge) problems.push({ kind: "answer", detail: `詰め物 ${beds.large.n} 行: ${diffLarge}` });
+  const numbers = `読む行 ${small.rows} → ${large.rows}、RPC ${small.rpcs} → ${large.rpcs} (${large.methods})、直列の往復 ${small.trips} → ${large.trips}`;
+  if (rowsGrow(small.rows, large.rows)) problems.push({ kind: "rows-grow", detail: numbers });
+  else if (rpcsGrow(small.rpcs, large.rpcs)) problems.push({ kind: "rpcs-grow", detail: numbers });
+  else if (small.rows > ROWS_BUDGET) problems.push({ kind: "rows-over", detail: numbers });
+  return { bounded: true, plan, small, large, problems };
+}
+
+/**
+ * 落ちる文を作る乱数の列を小さくする。列の一部を 0 にする・削る・値を減らす、を、同じ種類の落ち方が残る限り続ける。
+ * 0 はどの選択でもいちばん単純な形なので、列が小さくなるほど文も短くなる。
+ */
+async function shrinkDraws(schema: Schema, serial: number, draws: readonly number[], fails: (stmt: Stmt) => Promise<boolean>): Promise<Stmt> {
+  let best = [...draws];
+  let bestStmt = generateStatement(new Draws(best), schema, serial);
+  let budget = 250;
+  const attempt = async (candidate: number[]): Promise<boolean> => {
+    if (budget-- <= 0) return false;
+    let stmt: Stmt;
+    try {
+      stmt = generateStatement(new Draws(candidate), schema, serial);
+    } catch {
+      return false;
+    }
+    // 使われた分だけを残す。文が同じか、長くなるものは試さない。
+    const used = stmt.draws;
+    if (stmt.sql === bestStmt.sql || stmt.sql.length > bestStmt.sql.length) return false;
+    if (!(await fails(stmt))) return false;
+    best = used;
+    bestStmt = stmt;
+    return true;
+  };
+  for (let improved = true; improved && budget > 0; ) {
+    improved = false;
+    for (let size = Math.max(1, best.length >> 1); size >= 1; size >>= 1) {
+      for (let at = 0; at + size <= best.length; ) {
+        const zeroed = best.map((v, i) => (i >= at && i < at + size ? 0 : v));
+        const removed = [...best.slice(0, at), ...best.slice(at + size)];
+        if ((best.slice(at, at + size).some((v) => v !== 0) && (await attempt(zeroed))) || (await attempt(removed))) improved = true;
+        else at += size;
+      }
+    }
+    for (let at = 0; at < best.length; at++) {
+      const v = best[at]!;
+      if (v > 1 && (await attempt(best.map((x, i) => (i === at ? v >> 1 : x))))) improved = true;
+      else if (v > 0 && (await attempt(best.map((x, i) => (i === at ? v - 1 : x))))) improved = true;
+    }
+  }
+  return bestStmt;
+}
+
+/** 文が触れない表と、なくても落ちる索引を落とす。 */
+async function shrinkSchema(schema: Schema, stmt: Stmt, opts: Options, layout: Layout, seed: number, kind: Kind): Promise<Schema> {
+  const mentioned = new Set([...stmt.sql.matchAll(/\bt[1-9]\b/g)].map((m) => m[0]));
+  // 親の表は、子の鍵の型を決めるので残す。
+  const keep = new Set<string>();
+  const visit = (name: string) => {
+    if (keep.has(name)) return;
+    keep.add(name);
+    const t = schema.tables.find((x) => x.name === name)!;
+    for (const p of [t.parent, t.parent2]) if (p) visit(p);
+  };
+  for (const name of mentioned) visit(name);
+  let best: Schema = { tables: schema.tables.filter((t) => keep.has(t.name)) };
+  const stillFails = async (candidate: Schema) => {
+    const beds = await buildBeds(candidate, opts, layout, seed);
+    try {
+      return (await check(beds, stmt, candidate)).problems.some((p) => p.kind === kind);
+    } catch {
+      return false;
+    } finally {
+      beds.small.close();
+      beds.large.close();
+    }
+  };
+  if (!(await stillFails(best))) return schema;
+  for (const t of best.tables)
+    for (const ix of t.indexes) {
+      const candidate: Schema = { tables: best.tables.map((x) => (x === best.tables.find((y) => y.name === t.name) ? { ...x, indexes: x.indexes.filter((i) => i.name !== ix.name) } : x)) };
+      if (await stillFails(candidate)) best = candidate;
+    }
+  return best;
+}
+
+export async function runSeed(seed: number, options: Partial<Options> = {}): Promise<SeedReport> {
+  const opts = { ...DEFAULTS, ...options };
+  const schema = generateSchema(new Draws(new SeededRng(seed)));
+  const layout: Layout = (["dgu", "1R", "split"] as const)[seed % 3]!;
+  const report: SeedReport = { seed, layout, ddl: ddlOf(schema), findings: [], costs: [], txn: [], repro: [] };
+  const beds = await buildBeds(schema, opts, layout, seed);
+  try {
+    const clean: { stmt: Stmt; alone: Measure }[] = [];
+    const shrunk = new Set<string>();
+    for (let index = 0; index < opts.statements; index++) {
+      const stmt = statementAt(schema, seed, index);
+      const res = await check(beds, stmt, schema);
+      report.costs.push({ index, sql: stmt.sql, tags: stmt.tags, bounded: res.bounded, small: cost(res.small), ...(res.large ? { large: cost(res.large) } : {}) });
+      const cause = causeOf(stmt, res.plan);
+      for (const p of res.problems) {
+        report.findings.push({ kind: p.kind, cause, seed, index, sql: stmt.sql, tags: stmt.tags, detail: `${p.detail}\n  SQLite: ${res.plan.join(" / ")}` });
+        // 同じ種類・同じ原因の落ち方は、seed ごとに最初の 1 つだけを小さくする。
+        const tolerated = p.kind !== "answer" && p.kind !== "refused" && known(cause);
+        if (!opts.shrink || tolerated || shrunk.has(`${p.kind}/${cause}`)) continue;
+        shrunk.add(`${p.kind}/${cause}`);
+        const small = await shrinkDraws(schema, index, stmt.draws, async (s) => {
+          try {
+            return (await check(beds, s, schema)).problems.some((q) => q.kind === p.kind);
+          } catch {
+            return false;
+          }
+        });
+        const less = await shrinkSchema(schema, small, opts, layout, seed, p.kind);
+        const again = await buildBeds(less, opts, layout, seed);
+        try {
+          const final = await check(again, small, less);
+          report.repro.push(
+            [
+              `${p.kind} (${cause}) seed ${seed} の ${index} 番目の文を小さくしたもの:`,
+              ...ddlOf(less).map((s) => `  ${s};`),
+              `  ${small.sql};`,
+              ...final.problems.map((q) => `  ${q.kind}: ${q.detail}`),
+              `  SQLite: ${final.plan.join(" / ")}`,
+              `  D∞:\n${(await again.small.explain(small.sql)).replace(/^/gm, "    ")}`,
+            ].join("\n"),
+          );
+        } finally {
+          again.small.close();
+          again.large.close();
+        }
+      }
+      if (res.bounded && res.problems.length === 0 && !("error" in res.small.outcome)) clean.push({ stmt, alone: res.small });
+    }
+
+    // 対話の取引: 費用の増えなかった文を、1 つの取引で続けて流す。
+    const picked = clean.slice(0, opts.txnStatements);
+    if (picked.length >= 5)
+      for (const bed of [beds.small, beds.large]) {
+        const total: TxnCost = { statements: picked.length, rpcs: 0, trips: 0, rows: 0, aloneRpcs: 0, aloneTrips: 0, commit: { rpcs: 0, trips: 0 } };
+        await bed.begin();
+        for (const [k, { stmt, alone }] of picked.entries()) {
+          const got = await bed.measure(stmt.sql, "txn");
+          const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "txn"), got.outcome);
+          const where = { cause: causeOf(stmt, []), seed, index: k, sql: stmt.sql, tags: stmt.tags };
+          if (diff) report.findings.push({ kind: "txn-answer", ...where, detail: `取引の ${k} 文目 (詰め物 ${bed.n} 行): ${diff}` });
+          // 取引の中では、自分の書込を重ねて読む分だけ余分が要る。単独のときの数倍を超えたら、読み方が変わっている。
+          if (got.rows > alone.rows * 3 + 64 + bed.n / 4 || got.rpcs > alone.rpcs * 2 + 4)
+            report.findings.push({
+              kind: "txn-cost",
+              ...where,
+              detail: `取引の ${k} 文目 (詰め物 ${bed.n} 行): 読む行 単独 ${alone.rows} → 取引 ${got.rows}、RPC ${alone.rpcs} → ${got.rpcs} (${got.methods})、直列の往復 ${alone.trips} → ${got.trips}`,
+            });
+          total.rpcs += got.rpcs;
+          total.trips += got.trips;
+          total.rows += got.rows;
+          total.aloneRpcs += alone.rpcs;
+          total.aloneTrips += alone.trips;
+        }
+        const commit = await bed.end("COMMIT");
+        total.commit = { rpcs: commit.rpcs, trips: commit.trips };
+        report.txn.push(total);
+      }
+  } finally {
+    beds.small.close();
+    beds.large.close();
+  }
+  return report;
+}
+
+/** 落とす検出: 答えの違い・拒否と、既知でない原因の費用。 */
+export function failures(report: SeedReport): Finding[] {
+  return report.findings.filter((f) => f.kind === "answer" || f.kind === "refused" || f.kind === "txn-answer" || !known(f.cause));
+}
+
+export function formatFinding(f: Finding): string {
+  return `${f.kind} (${f.cause}) seed ${f.seed} #${f.index} [${f.tags.join(",")}]\n  ${f.sql}\n  ${f.detail}`;
+}
+
+/**
+ * 答えのオラクル: 同じ生成器の文を、書込を実際に積み重ねながら流し、1 文ごとに SQLite と比べる。
+ * 表は乱数で切った複数の Region に分かれ、1 ページは 3 行。前半は単独の文、後半は 1 つの取引の中で流す
+ * (未確定の書込が、後の文の読取に重なる)。書込の後は、表の中身も丸ごと比べる。
+ */
+export async function runAnswers(seed: number, statements: number): Promise<string[]> {
+  const schema = generateSchema(new Draws(new SeededRng(seed)));
+  const client = new InMemTxnClient({ regionSpans: buildRandomRegionSpans(seed, 4 + (seed % 5)), maxBatchRows: 3, coprocessorRunner: runV2Coprocessor });
+  const engine = new SqlEngine(client);
+  const oracle = new SqliteOracle();
+  const problems: string[] = [];
+  const both = async (stmt: Pick<Stmt, "sql" | "ordered">, label: string) => {
+    let want: Outcome;
+    let got: Outcome;
+    try {
+      want = { rows: oracle.run(stmt.sql).rows };
+    } catch (e) {
+      want = { error: (e as Error).message, unsupported: false };
+    }
+    try {
+      got = { rows: (await engine.run(stmt.sql)).rows };
+    } catch (e) {
+      got = { error: (e as Error).message, unsupported: e instanceof UnsupportedError };
+    }
+    if ("error" in got && got.unsupported) problems.push(`${label}: 拒否 ${got.error}\n  ${stmt.sql}`);
+    const diff = answerDiff(stmt as Stmt, want, got);
+    if (diff) problems.push(`${label}: ${diff}\n  ${stmt.sql}`);
+  };
+  try {
+    for (const sql of [...ddlOf(schema), ...loadStatements(schema, 0, 40)]) {
+      oracle.db.exec(sql);
+      await engine.run(sql);
+    }
+    const order = (name: string) => schema.tables.find((t) => t.name === name)!.pkCols.join(", ");
+    for (let index = 0; index < statements && problems.length < 5; index++) {
+      if (index === statements >> 1) await both({ sql: "BEGIN", ordered: false }, "BEGIN");
+      const stmt = statementAt(schema, seed + 7_000_000, index);
+      const label = `seed ${seed} の ${index} 番目 (${index >= statements >> 1 ? "取引の中" : "単独"})`;
+      await both(stmt, label);
+      if (stmt.kind === "select") continue;
+      const table = /\b(?:INTO|UPDATE|FROM) (t[1-9])\b/.exec(stmt.sql)![1]!;
+      await both({ sql: `SELECT * FROM ${table} ORDER BY ${order(table)}`, ordered: true }, `${label} の後の ${table}`);
+    }
+    await both({ sql: seed % 2 ? "COMMIT" : "ROLLBACK", ordered: false }, "取引の終わり");
+    for (const t of schema.tables) await both({ sql: `SELECT * FROM ${t.name} ORDER BY ${order(t.name)}`, ordered: true }, `最後の ${t.name}`);
+  } finally {
+    oracle.close();
+  }
+  return problems;
+}

@@ -2,13 +2,14 @@
 //   BEGIN; CREATE N; INSERT INTO N SELECT ... FROM T; DROP T; ALTER N RENAME TO T; COMMIT または ROLLBACK
 // 取引の中の DDL は、手元のカタログだけを変える。確定は Q7 の非オンライン DDL と同じ 2PC で、全 Region が予約し、
 // 決定が下り、Region ごとに適用し、最後に MetaDO がカタログを公開する。その途中に、他の取引の読み書き、
-// もう 1 つの DDL、落とした表の掃除を挟む。
+// もう 1 つの DDL、落とした表の掃除を挟む。もう 1 つの DDL は T の TRIGGER も作るので、W の書く中身が版で変わる。
 module stagedDdl {
   const fault: str
   // Region n は、どの表でも pk = n の行を持つ。
   pure val regions = Set(1, 2)
-  // 表の名前 T と N が指す tableId。0 は表なし。x はもう 1 つの DDL の成果で、CREATE TABLE X なら tableId、
-  // オンライン DDL の 1 段なら -1 になる。
+  // 表の名前 T と N が指す tableId。0 は表なし。x はもう 1 つの DDL の成果で、オンライン DDL の 1 段なら -1 になる。
+  // 取引なら CREATE TABLE X と「T に 1 行書くたびに X へ 1 行書く」CREATE TRIGGER で、x は X の tableId を表す。
+  // その TRIGGER は、表の作り直し M も引き継ぐ (作り直しの手順は、最後に TRIGGER を作り直す)。
   type Catalog = { t: int, n: int, x: int }
   // v=0 は最初からある行、v=3 は取引 W の書込。同じ表と pk に両方あれば、3 の方が新しい版になる。
   type Row = { table: int, pk: int, v: int }
@@ -19,7 +20,7 @@ module stagedDdl {
   var local: int -> { min: int, max: int }
   var kv: Set[Row]
 
-  // 1 は表の作り直し M、2 はもう 1 つの DDL で、取引内の CREATE TABLE X か、F1 のオンライン DDL の 1 段のどちらか。
+  // 1 は表の作り直し M、2 はもう 1 つの DDL で、取引内の CREATE TABLE X と CREATE TRIGGER か、F1 のオンライン DDL の 1 段のどちらか。
   // step は M では 1 (CREATE)、2 (DROP)、3 (RENAME) まで済んだこと、オンライン DDL では 1 (fence)、2 (open)。
   // read は T を読み終えた Region と、読んだ行 seen。put は新しい表の行を確定前に書き終えた Region。
   // held は予約した Region、ended は決定を適用した Region。オンライン DDL では ended が段階ごとの応答を表す。
@@ -29,12 +30,13 @@ module stagedDdl {
   pure val noDdl: Ddl = { state: "idle", base: 0, cat: noTable, step: 0, id: 0, read: Set(), seen: Set(),
                           put: Set(), held: Set(), ended: Set(), order: 0 }
   var ddl: int -> Ddl
-  // 取引 W は T の両方の行を書く (pk=1 は更新、pk=2 は挿入)。名前は、借りている版のカタログで引く。
-  var w: { state: str, epoch: int, table: int, held: Set[int], order: int }
+  // 取引 W は T の両方の行を書く (pk=1 は更新、pk=2 は挿入)。名前も TRIGGER も、借りている版のカタログで引く。
+  // audit は TRIGGER が書く先の X で、借りている版に TRIGGER がなければ 0 になる。
+  var w: { state: str, epoch: int, table: int, audit: int, held: Set[int], order: int }
   // 読取 R は、1 つの版と 1 つの時刻で両方の Region を順に読む。
   var r: { epoch: int, ts: int, visited: Set[int], rows: Set[(int, int)] }
   pure val noRead = { epoch: 0, ts: 0, visited: Set(), rows: Set() }
-  pure val noWrite = { state: "idle", epoch: 0, table: 0, held: Set(), order: 0 }
+  pure val noWrite = { state: "idle", epoch: 0, table: 0, audit: 0, held: Set(), order: 0 }
 
   action init = all {
     meta' = { epoch: 1, cats: Map(1 -> { ...noTable, t: 1 }, 2 -> noTable, 3 -> noTable), nextId: 2,
@@ -140,14 +142,15 @@ module stagedDdl {
       meta' = meta, local' = local, kv' = kv, w' = w, r' = r,
     }
   }
-  // Region ごとに決定を適用する。確定なら 1 つ前の版を締め切る。中止なら予約を解き、遅れて届く書込を断る印を残す。
+  // Region ごとに決定を適用する。確定なら 1 つ前の版を締め切る (故障時は、オンライン DDL のように残す)。中止なら予約を解き、遅れて届く書込を断る印を残す。
   action finish(i: int, n: int): bool = {
     val d = ddl.get(i)
     val commit = d.state == "committed"
     all {
       commit or d.state == "aborted", not(d.ended.contains(n)),
       ddl' = ddl.set(i, { ...d, held: d.held.exclude(Set(n)), ended: d.ended.union(Set(n)) }),
-      local' = if (commit) local.set(n, { min: d.base + 1, max: d.base + 1 }) else local,
+      local' = if (commit) local.set(n, { min: if (fault == "triggerOnline" and i == 2) d.base else d.base + 1, max: d.base + 1 })
+               else local,
       kv' = if (commit and i == 1 and not(d.put.contains(n))) kv.union(copies(n)) else kv,
       meta' = meta, w' = w, r' = r,
     }
@@ -214,7 +217,8 @@ module stagedDdl {
   // 公開済みのどの版を持っていてもよい。古い版を断るのは Region だけとする。中止した取引は何度でもやり直せる。
   action beginWrite(e: int): bool = all {
     w.state == "idle", e <= meta.epoch, meta.cats.get(e).t > 0,
-    w' = { ...noWrite, state: "open", epoch: e, table: meta.cats.get(e).t },
+    w' = { ...noWrite, state: "open", epoch: e, table: meta.cats.get(e).t,
+           audit: if (meta.cats.get(e).x > 0) meta.cats.get(e).x else 0 },
     meta' = meta, local' = local, kv' = kv, ddl' = ddl, r' = r,
   }
   action prepareWrite(n: int): bool = all {
@@ -227,8 +231,9 @@ module stagedDdl {
     w' = if (commit) { ...w, state: "committed", order: now + 1 } else noWrite,
     meta' = meta, local' = local, kv' = kv, ddl' = ddl, r' = r,
   }
+  def written(n) = Set(w.table, w.audit).filter(t => t > 0).map(t => { table: t, pk: n, v: 3 })
   action finishWrite(n: int): bool = all {
-    w.state == "committed", w.held.contains(n), kv' = kv.union(Set({ table: w.table, pk: n, v: 3 })),
+    w.state == "committed", w.held.contains(n), kv' = kv.union(written(n)),
     w' = { ...w, held: w.held.exclude(Set(n)) }, meta' = meta, local' = local, ddl' = ddl, r' = r,
   }
 
@@ -274,12 +279,13 @@ module stagedDdl {
   // C が ts 以下の取引だけを実行した後の T の内容。M は中身を変えない。
   def truth(ts) = if (w.order > 0 and w.order <= ts) Set((1, 3), (2, 3)) else Set((1, 0))
   // どの版のカタログでも T が引け、作りかけの N は見えない。読取は、その版の T を欠けずに読む。公開中のカタログは、
-  // 終わった DDL の成果を全て含み、終わっていない DDL の成果を含まない。X には誰も書かないので、空のままである。
+  // 終わった DDL の成果を全て含み、終わっていない DDL の成果を含まない。X には TRIGGER の行しかない。
   val atomicSchemaAndData = and {
     1.to(meta.epoch).forall(e => meta.cats.get(e).t > 0 and meta.cats.get(e).n == 0),
     r.rows == truth(r.ts).filter(x => r.visited.contains(x._1)),
     catalog.t == (if (ddl.get(1).state == "done") ddl.get(1).id else 1),
-    catalog.x == (if (ddl.get(2).state == "done") ddl.get(2).id else 0), kv.forall(x => x.table != catalog.x),
+    catalog.x == (if (ddl.get(2).state == "done") ddl.get(2).id else 0), 
+    kv.forall(x => x.table != catalog.x or (x.v == 3 and w.audit == catalog.x)),
   }
   // 決定前か中止した取引の tableId は、公開済みのどの版からも引けない。
   val noUncommittedVisibility = both.forall(i => ddl.get(i).order > 0 or ddl.get(i).state == "done" or
@@ -296,7 +302,7 @@ module stagedDdl {
   val serializableMigration = {
     val m = ddl.get(1)
     val table = if (m.order > 0) m.id else 1
-    val waiting = (if (w.state == "committed") w.held.map(n => { table: w.table, pk: n, v: 3 }) else Set())
+    val waiting = (if (w.state == "committed") w.held.map(n => written(n)).flatten() else Set())
       .union(if (m.state == "committed") m.held.filter(n => not(m.put.contains(n))).map(n => copies(n)).flatten()
              else Set())
     newest(kv.union(waiting).filter(x => x.table == table)).map(x => (x.pk, x.v)) == truth(now)
@@ -306,8 +312,16 @@ module stagedDdl {
   val cleanRollback = and {
     meta.pending.forall(i => not(Set("done", "rolledback").contains(ddl.get(i).state))),
     ddl.get(1).id == 0 or ddl.get(1).id != ddl.get(2).id,
-    kv.forall(x => x.table == catalog.t or meta.sweeps.contains((x.table, x.pk)) or
+    kv.forall(x => x.table == catalog.t or x.table == catalog.x or meta.sweeps.contains((x.table, x.pk)) or
       both.exists(i => ddl.get(i).id == x.table and not(Set("done", "rolledback").contains(ddl.get(i).state)))),
+  }
+  // TRIGGER を作った後に確定した W は、書いた行の全てについて X の行を伴う。それより前に確定した W は 1 行も伴わない。
+  // 欠けた行を後から補う仕組みはないので、適用待ちの分を解決すれば、どの時点でもちょうどこうなっていなければならない。
+  val triggerComplete = {
+    val d = ddl.get(2)
+    val fired = 0 < d.order and d.order < w.order
+    val waiting = if (w.state == "committed") w.held.map(n => written(n)).flatten() else Set()
+    d.id <= 0 or kv.union(waiting).filter(x => x.table == d.id).map(x => x.pk) == (if (fired) regions else Set())
   }
   // 1 つの epoch を公開する DDL は 1 つだけ。Region の版は公開中の版より 1 つまで先に進み、戻らない。
   val schemaMonotonic = and {
@@ -317,7 +331,7 @@ module stagedDdl {
   }
   val safe = and {
     atomicSchemaAndData, noUncommittedVisibility, readYourOwnDdl, serializableMigration, cleanRollback,
-    schemaMonotonic,
+    schemaMonotonic, triggerComplete,
   }
   // W の書込を引き継いだ表へ作り直し、新しい版の読取が両方の行を読み、旧表の掃除とオンライン DDL も終えた状態。
   val noMigration = not(and {
@@ -330,6 +344,11 @@ module stagedDdl {
   val noRollback = not(and {
     ddl.get(1).state == "rolledback", kv.exists(x => x.table == 2), ddl.get(2).state == "done", catalog.x == 3,
     w.order > ddl.get(2).order, w.epoch == 2, w.held == Set(),
+  })
+  // TRIGGER を作った後に W が書き、その行と X の行を残したまま、T を作り直した状態。
+  val noTrigger = not(and {
+    ddl.get(2).state == "done", 0 < ddl.get(2).order, ddl.get(2).order < w.order, w.order < ddl.get(1).order,
+    ddl.get(1).state == "done", regions.forall(n => kv.contains({ table: catalog.x, pk: n, v: 3 })),
   })
 }
 module q9_txn_staged_ddl {
@@ -357,7 +376,7 @@ module q9_txn_staged_ddl {
     .expect(meta.pending == Set(1)).then(settle(1)).expect(safe and catalog == { t: 1, n: 0, x: 0 })
     .then(begin(2)).then(commitAll(2)).then(writeAll(2)).expect(safe and not(noRollback))
     .then(sweep(2, 2)).then(sweep(2, 1)).then(readRow(2, 1)).then(readRow(2, 2))
-    .expect(safe and r.rows == Set((1, 3), (2, 3)) and kv.forall(x => x.table == 1))
+    .expect(safe and r.rows == Set((1, 3), (2, 3)) and kv.forall(x => Set(1, 3).contains(x.table)))
   // 読み終えた範囲が変わった後では、M は予約できない。空だった範囲への挿入も同じ。
   run conflictTest = init.then(begin(1)).then(scanOld(1)).then(scanOld(2)).then(dropOld).then(renameNew)
     .then(writeAll(1)).expect(safe).then(prepare(1, 2).fail())
@@ -365,6 +384,13 @@ module q9_txn_staged_ddl {
   run staleWriteTest = init.then(begin(1)).then(scanOld(1)).then(scanOld(2)).then(dropOld).then(renameNew)
     .then(beginWrite(1)).then(commitAll(1)).expect(not(admits(1, w.epoch)) and not(admits(2, w.epoch)))
     .then(decideWrite(false)).then(writeAll(2)).expect(safe and w.table == 2)
+  // CREATE TRIGGER の後では、TRIGGER を知らない版で始めた取引は予約できない。新しい版でやり直せば、X にも書く。
+  // CREATE TRIGGER より先に予約した取引は、DDL の予約を待たせ、先に確定するので、X に書かなくてよい。
+  run triggerTest = init.then(begin(2)).then(beginWrite(1)).then(commitAll(2))
+    .expect(not(admits(1, w.epoch)) and not(admits(2, w.epoch))).then(decideWrite(false)).then(writeAll(2))
+    .expect(safe and w.audit == 2 and Set(1, 2).forall(n => kv.contains({ table: 2, pk: n, v: 3 })))
+  run writeBeforeTriggerTest = init.then(begin(2)).then(beginWrite(1)).then(prepareWrite(1)).then(prepare(2, 2))
+    .expect(safe).then(prepare(2, 1).fail())
 }
 // 取引内の DDL を、確定を待たずにそのつど公開する。
 module q9_red_leak_uncommitted_ddl { import stagedDdl(fault = "leak").* }
@@ -376,3 +402,5 @@ module q9_red_concurrent_ddl_race { import stagedDdl(fault = "race").* }
 module q9_red_reuse_rolled_back_id { import stagedDdl(fault = "reuseId").* }
 // 中止を記録した Region が、遅れて届いた書込を受け付ける。掃除の後に、どの表にも属さない行が残る。
 module q9_red_late_staged_write { import stagedDdl(fault = "lateWrite").* }
+// CREATE TRIGGER を、1 つ前の版も受け付ける 2 版の窓で公開する。TRIGGER を知らない書込が、その後に確定する。
+module q9_red_trigger_online { import stagedDdl(fault = "triggerOnline").* }

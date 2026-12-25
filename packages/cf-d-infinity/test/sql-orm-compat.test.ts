@@ -6,7 +6,7 @@
 // 2. 別名のない結果列の名前: 列の参照 (括弧の中も) は宣言の名前、rowid の別名は INTEGER PRIMARY KEY の名前か "rowid"、
 //    それ以外は式の文面 (前後の空白を除き、中の空白と注釈は残す)。RETURNING も同じ規則。
 // 3. ORM が使う PRAGMA: table_info・index_list・index_info を列の名前と値の型まで一致させる。foreign_keys と
-//    defer_foreign_keys は D∞ が外部キーを持たないので常に 0 を返し、代入は何もしない。ほかの PRAGMA は形で断る。
+//    defer_foreign_keys は D∞ が外部キーを持たないので常に 0 を返し、代入は何もしない (ほかの PRAGMA は pragma.test.ts)。
 
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
@@ -338,16 +338,15 @@ describe("ORM が使う PRAGMA", () => {
     }
   });
 
-  it("ほかの PRAGMA と、引数の形の誤りは、どの配置でも同じく形で断る", async () => {
+  it("断る PRAGMA と、引数の形の誤りは、どの配置でも同じく形で断る", async () => {
     const env = new Env(324);
     try {
       for (const [, e] of env.engines) {
         for (const sql of [
-          "PRAGMA journal_mode",
-          "PRAGMA journal_mode = WAL",
-          "PRAGMA table_xinfo(t)",
-          "PRAGMA user_version = 3",
-          "PRAGMA foreign_key_list(t)",
+          "PRAGMA integrity_check",
+          "PRAGMA page_count",
+          "PRAGMA query_only = 1",
+          "PRAGMA nope",
           "PRAGMA foreign_keys = maybe",
           "PRAGMA defer_foreign_keys = 'x'",
         ])
