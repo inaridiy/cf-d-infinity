@@ -26,9 +26,20 @@ import { colRefOfOutput, type JoinType, type LogicalPlan } from "./plan";
 export interface BoundFromResult {
   readonly plan: LogicalPlan;
   readonly scope: BindScope;
-  /** 表値関数で、引数が左の行に依る。計画の入力を左の計画に差し替えて使う。 */
-  readonly lateral?: boolean;
+  /**
+   * 表値関数で、引数が左の行に依る。input なら左の計画を関数の入力にする。on なら `引数の列 = value` を結合の条件に足す
+   * (value は左の表の列の上の式)。
+   */
+  readonly lateral?: { readonly kind: "input" } | { readonly kind: "on"; readonly argColumn: number; readonly value: BoundExpr };
 }
+
+/** 表の形の PRAGMA の、引数の列が引数と同じ名前かの条件。 */
+export const pragmaArgEquals = (argColumn: number, value: BoundExpr): BoundExpr => ({
+  kind: "binary",
+  op: "=",
+  left: { kind: "col", index: argColumn, affinity: "TEXT", collation: "NOCASE", name: "arg" },
+  right: value,
+});
 
 export type JoinKind = JoinType | "RIGHT";
 
@@ -149,6 +160,11 @@ export function bindJoin(
     node.specification?.type === "join_on_specification"
       ? bindExpr(node.specification.expr, on, state, { allowAgg: false })
       : combineConjuncts(equalities);
+  // 左の行がない出力 (RIGHT / FULL) では、引数の値が決まらない。
+  if (right.lateral && outerLeft) throw new UnsupportedError(`${kind} JOIN with a table-valued function that refers to the table on its left`);
+  if (right.lateral?.kind === "on") {
+    condition = combineConjuncts([...(condition ? [condition] : []), pragmaArgEquals(leftWidth + right.lateral.argColumn, right.lateral.value)]);
+  }
 
   let joinType: JoinType = kind === "RIGHT" ? "LEFT" : kind;
   if (joinType === "CROSS" && condition !== undefined) joinType = "INNER";
@@ -158,9 +174,8 @@ export function bindJoin(
 
   const schema = [...left.plan.schema, ...right.plan.schema];
   let plan: LogicalPlan;
-  if (right.lateral && right.plan.kind === "table_func") {
-    // 引数が左の表の列を指す表値関数は、左の行を入力にする 1 つの節になる。左の行がない出力は作れない。
-    if (outerLeft) throw new UnsupportedError(`${kind} JOIN with a table-valued function that refers to the table on its left`);
+  if (right.lateral?.kind === "input" && right.plan.kind === "table_func") {
+    // 引数が左の表の列を指す表値関数は、左の行を入力にする 1 つの節になる。
     const outer = joinType === "LEFT";
     plan = { ...right.plan, input: left.plan, joinType: outer ? "LEFT" : "INNER", ...(outer && condition ? { condition } : {}), schema };
     if (!outer && condition) plan = { kind: "filter", input: plan, predicate: condition, schema };

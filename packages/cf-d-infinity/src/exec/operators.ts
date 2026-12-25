@@ -764,8 +764,8 @@ class IndexScanOperator implements BatchOperator {
  * 束ねて Region ごとに 1 RPC で読む (DistributedTxnHandle の 1 RPC あたりの上限と揃える)。
  */
 export const INDEX_LOOKUP_BATCH_SIZE = 256;
-/** 上位 K 件で止まる索引引きが、索引の項目を読む最初のページの行数の下限。 */
-const INDEX_LOOKUP_MIN_PAGE_ROWS = 32;
+/** 上位 K 件で止まる索引引きが、索引の項目を K より余分に読む行数の下限。 */
+const INDEX_LOOKUP_SPARE_ROWS = 4;
 
 /**
  * 索引区間群または unique 厳密点キー列から、対応する本体データ行キー (`d/...`) を走査順に返す共有ストリーム。
@@ -882,8 +882,9 @@ class IndexLookupOperator implements BatchOperator {
         this.rt,
         this.plan.exactLimit,
         INDEX_LOOKUP_BATCH_SIZE,
-        // 上位 K 件で止まる走査は、索引の項目を先読みしない。残余の条件が行を落としても、読む行は K に比例する。
-        this.plan.topKHint !== undefined ? Math.max(INDEX_LOOKUP_MIN_PAGE_ROWS, 4 * (this.plan.topKHint + 1)) : undefined,
+        // 上位 K 件で止まる走査は、索引の項目を先読みしない。残余の条件で数行落ちても 1 ページで済むように少し多く取り、
+        // 足りなければ続きのページを 4 倍ずつ大きくするので、読む行は K に比例する。
+        this.plan.topKHint !== undefined ? this.plan.topKHint + (this.plan.topKHint >> 2) + INDEX_LOOKUP_SPARE_ROWS : undefined,
       );
     }
     const keys: Uint8Array[] = [];
@@ -904,7 +905,8 @@ class IndexLookupOperator implements BatchOperator {
       (this.plan.topKHint !== undefined
         ? Math.max(1, this.plan.topKHint + 1)
         : INDEX_LOOKUP_BATCH_SIZE);
-    const batchTarget = Math.min(DEFAULT_BATCH_SIZE, hintBatchCap);
+    // 上位 K 件のヒントがあれば、K 行そろったところで一度返す (上の TopN が、足りるかどうかを決める)。
+    const batchTarget = Math.min(DEFAULT_BATCH_SIZE, this.plan.exactLimit ?? Math.max(1, this.plan.topKHint ?? INDEX_LOOKUP_BATCH_SIZE));
     while (rows.length < batchTarget && (rows.length === 0 || emittedBytes < budget)) {
       if (this.pendingPairs.length === 0) {
         // 本体行の batchGet 自体は Region 側 1 MiB 応答上限と TOAST ポインタ (29B) で小さく収まるため、
@@ -2082,6 +2084,7 @@ class NestedLoopJoinOperator implements BatchOperator {
     }
     if (this.plan.joinType === "FULL" && !this.rightEmitted && this.outBuf.length - this.outCursor < DEFAULT_BATCH_SIZE) {
       this.rightEmitted = true;
+      await this.loadRight(); // 左に行がなくても、右の行は全て出る。
       const nullLeft: SqlValue[] = Array.from({ length: this.plan.left.schema.length }, () => null);
       for (const r of this.rightRows) if (!this.matchedRight.has(r)) this.outBuf.push([...nullLeft, ...r]);
     }
@@ -2476,6 +2479,11 @@ class TopNOperator implements BatchOperator {
             return true;
           }
           state.feedRow(row, keys);
+          if (presortedKeys === this.plan.orderBy.length && state.isFull()) {
+            // 全ての項の順に並んだ入力では、上位が埋まった時点で答えが決まる。次の行を見るために読み足さない。
+            await this.childOp.close();
+            return true;
+          }
         }
       }
     }

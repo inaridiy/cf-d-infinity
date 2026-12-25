@@ -4,7 +4,7 @@
 //   2. 述語押し下げ (Predicate Pushdown — LEFT JOIN の NULL 補完意味論を厳密保存)
 //   3. 列プルーニング (Column Pruning — 相関サブクエリの外側参照を破壊しない)
 //
-// 押し下げの後に非相関化 (`decorrelate.ts`) を挟む。索引選択は `optimizer-spans.ts`、物理化は
+// 最初に導出表と VIEW を外側へ溶かし (`flatten.ts`)、押し下げの後に非相関化 (`decorrelate.ts`) を挟む。索引選択は `optimizer-spans.ts`、物理化は
 // `optimizer-physical.ts`、外から使う名前は `optimizer.ts` がまとめて公開する。
 
 import {
@@ -32,6 +32,7 @@ import { keepNestedForLookup, passCorrelatedLookup } from "./correlated-lookup";
 import { foldInSubquery } from "./constant-rows";
 import { passDecorrelate } from "./decorrelate";
 import { passRecursiveJoinOrder } from "./recursive-join-order";
+import { passFlatten, through } from "./flatten";
 import {
   colRefOfOutput,
   mapRecursive,
@@ -153,8 +154,8 @@ function foldConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: boo
     }
   }
 
-  // CAST / COLLATE は親和性・照合順序メタデータを保持するため単独リテラル化しない。
-  if (cur.kind === "cast" || cur.kind === "collate") {
+  // CAST / COLLATE / 導出表の列は、親和性・照合順序メタデータを保持するため単独リテラル化しない。
+  if (cur.kind === "cast" || cur.kind === "collate" || cur.kind === "derived_col") {
     return cur;
   }
 
@@ -455,38 +456,15 @@ function pushFilterIntoPlan(plan: LogicalPlan, conjuncts: readonly BoundExpr[]):
     }
 
     case "project": {
-      // すべての参照列が単純列参照に写る述語のみ Project の下へ押し下げる。
-      const pushDown: BoundExpr[] = [];
+      // 射影の式で書き直せる述語を、射影の下へ押し下げる。
       const stay: BoundExpr[] = [];
+      const down: BoundExpr[] = [];
       for (const c of conjuncts) {
-        if (!isPushableSimplePred(c)) {
-          stay.push(c);
-          continue;
-        }
-        const refs = new Set<number>();
-        collectColRefs(c, refs);
-        let canPush = refs.size > 0;
-        for (const r of refs) {
-          const target = plan.exprs[r];
-          if (!target || target.kind !== "col" || (target.outerDepth ?? 0) > 0) {
-            canPush = false;
-            break;
-          }
-        }
-        if (canPush) {
-          const remapped = remapExprCols(c, (r) => (plan.exprs[r] as Extract<BoundExpr, { kind: "col" }>).index);
-          pushDown.push(remapped);
-        } else {
-          stay.push(c);
-        }
+        const moved = isPushableSimplePred(c) && colsOf(c).length > 0 ? through(c, plan.exprs) : null;
+        if (moved && isPushableSimplePred(moved)) down.push(moved);
+        else stay.push(c);
       }
-      const nextInput = pushFilterIntoPlan(plan.input, pushDown);
-      let next: LogicalPlan = { ...plan, input: nextInput };
-      const rem = combineConjuncts(stay);
-      if (rem) {
-        next = { kind: "filter", input: next, predicate: rem, schema: plan.schema };
-      }
-      return next;
+      return pushFilterAbove({ ...plan, input: pushFilterIntoPlan(plan.input, down) }, stay);
     }
 
     // 導出表・CTE (ビューを書き下したもの) の外に書いた条件は、中へ下ろす。中身が射影なら、列をそのまま通す条件が
@@ -501,11 +479,49 @@ function pushFilterIntoPlan(plan: LogicalPlan, conjuncts: readonly BoundExpr[]):
       if (plan.keyCount !== undefined) return { kind: "filter", input: plan, predicate: combineConjuncts(conjuncts)!, schema: plan.schema };
       return { ...plan, input: pushFilterIntoPlan(plan.input, conjuncts) };
 
-    default: {
-      const pred = combineConjuncts(conjuncts)!;
-      return { kind: "filter", input: plan, predicate: pred, schema: plan.schema };
+    // 集約の上の条件のうち、GROUP BY の列だけを見るものは、集約の前に掛けても残る組は同じである (照合で違う値が 1 組に
+    // まとまる列では、組の代表の値が変わるので下ろさない)。
+    case "aggregate": {
+      if (!plan.hasGroupBy) break;
+      const keys = plan.groupBy.map((g, i) => (plan.groupCollations[i] === "BINARY" ? plainCol(g) : null));
+      const [down, stay] = partition(conjuncts, (c) => isPushableSimplePred(c) && colsOf(c).every((i) => keys[i]));
+      if (down.length === 0) break;
+      const input = pushFilterIntoPlan(plan.input, down.map((c) => remapExprCols(c, (i) => keys[i]!.index)));
+      return pushFilterAbove({ ...plan, input }, stay);
+    }
+
+    // 複合問い合わせでは、両方の腕に掛ける。重複を除く複合では、照合で違う値が 1 行にまとまる列の条件は下ろさない。
+    case "compound": {
+      const merges = (c: BoundExpr) => plan.op !== "UNION ALL" && someExpr(c, (e) => e.kind === "col" && e.collation !== "BINARY");
+      const [down, stay] = partition(conjuncts, (c) => isPushableSimplePred(c) && colsOf(c).length > 0 && !merges(c));
+      if (down.length === 0) break;
+      const next = { ...plan, left: pushFilterIntoPlan(plan.left, down), right: pushFilterIntoPlan(plan.right, down) };
+      return pushFilterAbove(next, stay);
     }
   }
+  return pushFilterAbove(plan, conjuncts);
+}
+
+function pushFilterAbove(plan: LogicalPlan, conjuncts: readonly BoundExpr[]): LogicalPlan {
+  const predicate = combineConjuncts(conjuncts);
+  return predicate ? { kind: "filter", input: plan, predicate, schema: plan.schema } : plan;
+}
+
+type ColExpr = Extract<BoundExpr, { kind: "col" }>;
+/** この計画の入力の列そのものなら、その列参照。 */
+const plainCol = (e: BoundExpr | undefined): ColExpr | null => (e?.kind === "col" && (e.outerDepth ?? 0) === 0 ? e : null);
+
+function colsOf(e: BoundExpr): number[] {
+  const refs = new Set<number>();
+  collectColRefs(e, refs);
+  return [...refs];
+}
+
+function partition<T>(items: readonly T[], pred: (x: T) => boolean): [T[], T[]] {
+  const yes: T[] = [];
+  const no: T[] = [];
+  for (const x of items) (pred(x) ? yes : no).push(x);
+  return [yes, no];
 }
 
 export function passPredicatePushdown(plan: LogicalPlan): LogicalPlan {
@@ -973,8 +989,11 @@ export function optimizeLogicalPlan(
   if (opts.disableOptimizations) return plan;
   const evalCtx: EvalContext = { params: opts.params ?? [], nowMs: opts.nowMs };
   const foldParams = opts.params !== undefined;
-  let cur = passConstantFold(plan, evalCtx, foldParams);
-  cur = passPredicatePushdown(cur);
+  // 導出表と VIEW を外側の問い合わせに溶かす。後のパスは、書き下した問い合わせと同じ形を見る。
+  const flat = passFlatten(plan, passColumnPruning);
+  let cur = passPredicatePushdown(passConstantFold(flat, evalCtx, foldParams));
+  // 導出表の定数の列 (`'old' AS src`) への条件は、腕の中へ下りて初めて定数になる。決して成り立たない腕は、ここで落ちる。
+  if (flat !== plan) cur = passConstantFold(cur, evalCtx, foldParams);
   cur = passRecursiveJoinOrder(cur);
   // 押し下げの後 (内側の局所条件が走査へ下りた形) で非相関化し、その後で列を刈る。
   cur = passDecorrelate(cur, keepNestedForLookup);

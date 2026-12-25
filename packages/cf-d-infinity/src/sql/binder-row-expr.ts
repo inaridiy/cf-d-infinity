@@ -6,7 +6,7 @@
 import type { CatalogSnapshot, RowExprSpec, TableSchema } from "../contracts/phase1";
 import { SqlError } from "../errors";
 import { asciiFold } from "../value";
-import { BindState, astContainsSubquery, bindExpr, makePhysicalTableScope, type BindScope } from "./binder-scope";
+import { BindState, astContainsSubquery, bindExpr, makePhysicalTableScope, type BindScope, type NameRecorder } from "./binder-scope";
 import { evalExprSync } from "./expr";
 import { forEachExpr, type BoundExpr } from "./expr-ir";
 import type { Node } from "./parser";
@@ -26,8 +26,11 @@ export type RowExprTable = Pick<TableSchema, "name" | "rowidMode"> & {
   readonly pkColumns: readonly Pick<TableSchema["pkColumns"][number], "slotIndex">[];
 };
 
-/** 式 `node` を表 `table` の行に束縛する。`text` は書いたままの文面。 */
-export function bindRowExpr(node: Node, text: string, table: RowExprTable, use: RowExprUse): RowExprSpec {
+/**
+ * 式 `node` を表 `table` の行に束縛する。`text` は書いたままの文面。`names` を渡せば、式の中の列の名前を控える (ALTER TABLE の
+ * 改名が使う。そのときの `table` は、列の番号も揃った既にある表であること)。
+ */
+export function bindRowExpr(node: Node, text: string, table: RowExprTable, use: RowExprUse, names?: NameRecorder): RowExprSpec {
   const { prohibited, deterministic, bareColumns } = ROW_EXPR_USES[use];
   const noSubquery = (): never => {
     throw new SqlError(`subqueries prohibited in ${prohibited}`);
@@ -41,7 +44,7 @@ export function bindRowExpr(node: Node, text: string, table: RowExprTable, use: 
   const physical = makePhysicalTableScope(table as TableSchema, table.name);
   const scope: BindScope = { columns: physical.columns, rowidSources: bareColumns ? [] : physical.rowidSources, outerScopes: [] };
   // `a IN 表名` も副問い合わせである。
-  const state = new BindState(EMPTY_CATALOG, { bindQueryNode: noSubquery, bindTableRefToScan: noSubquery });
+  const state = new BindState(EMPTY_CATALOG, { bindQueryNode: noSubquery, bindTableRefToScan: noSubquery }, undefined, undefined, undefined, names);
   const expr = bindExpr(node, scope, state, { allowAgg: false });
   forEachExpr(expr, (e) => {
     if (e.kind === "param") throw new SqlError(`parameters prohibited in ${prohibited}`);

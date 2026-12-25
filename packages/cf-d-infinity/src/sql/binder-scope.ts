@@ -537,7 +537,28 @@ export function planHasOuterRef(plan: LogicalPlan): boolean {
 
 // ---- 2. スコープ・バインダ状態 ----
 
+/** 見える名前が、表の列そのものを指すときの、その列。導出表・CTE・VIEW の列にはない。 */
+export interface NameSource {
+  readonly tableId: number;
+  /** 隠れた rowid は 0。INTEGER PRIMARY KEY の表の rowid は、その列。 */
+  readonly columnId: number;
+  /** 表に別名がなく、修飾 (`t.a` の `t`) が表の名前そのものであるか。 */
+  readonly named: boolean;
+}
+
+/**
+ * 束縛が解いた名前の字句の控え。ALTER TABLE が、VIEW と索引の文面のどの字句を書き換えるかを知るために使う (alter-schema.ts)。
+ * 名前の解決の規則を 2 つ持たないように、普段の束縛そのものに控えさせる。
+ */
+export interface NameRecorder {
+  column(id: Node, source: NameSource): void;
+  table(id: Node, tableId: number): void;
+  /** 列の参照 node を控えてあれば、その列。 */
+  sourceOf(node: Node): NameSource | undefined;
+}
+
 export interface ScopeColumn {
+  readonly source?: NameSource;
   readonly tableAlias: string; // folded (空文字は所属表なし)
   readonly origTableName?: string;
   readonly colName: string; // folded
@@ -566,6 +587,7 @@ export interface ScopeColumn {
 }
 
 export interface RowidSource {
+  readonly source?: NameSource;
   readonly tableAlias: string; // folded
   readonly hasCollision: boolean;
   readonly qualifiedOnly?: boolean;
@@ -620,6 +642,10 @@ export class BindState {
     readonly hooks: QueryBinderHooks = DEFAULT_NO_QUERY_HOOKS,
     readonly ctes: Map<string, CteDef> = new Map(),
     paramCounter?: ParamCounter,
+    /** 今束縛している VIEW の名前 (外から順)。空でなければ VIEW の中身を束縛している。 */
+    readonly views: readonly string[] = [],
+    /** 解いた名前を控える先。入れ子の VIEW の中身は別の文面なので、引き継がない。 */
+    readonly names?: NameRecorder,
   ) {
     this.paramCounter = paramCounter ?? { nextParamIdx: 0 };
   }
@@ -642,7 +668,7 @@ export class BindState {
 
   /** パラメータ割当カウンタを共有しつつ CTE スコープだけを派生させる。 */
   withCtes(ctes: Map<string, CteDef>): BindState {
-    return new BindState(this.catalog, this.hooks, ctes, this.paramCounter);
+    return new BindState(this.catalog, this.hooks, ctes, this.paramCounter, this.views, this.names);
   }
 
   /**
@@ -659,6 +685,8 @@ export class BindState {
 }
 
 export interface SelectAliasEntry {
+  /** 別名ではなく、表の列の名前がそのまま出力の名前になったものなら、その列。NameRecorder があるときだけ持つ。 */
+  readonly source?: NameSource;
   readonly index: number;
   readonly expr: BoundExpr;
   readonly col: OutputColumn;
@@ -692,7 +720,9 @@ export function makePhysicalTableScope(
   qualifiedOnly = false,
 ): { columns: ScopeColumn[]; rowidSources: RowidSource[] } {
   const foldedAlias = asciiFold(alias);
+  const source = (columnId: number): NameSource => ({ tableId: table.tableId, columnId, named: foldedAlias === asciiFold(table.name) });
   const columns: ScopeColumn[] = table.columns.map((c) => ({
+    source: source(c.columnId),
     tableAlias: foldedAlias,
     origTableName: alias,
     colName: asciiFold(c.name),
@@ -710,6 +740,7 @@ export function makePhysicalTableScope(
   if (table.rowidMode === "ipk") {
     const pkSlot = table.pkColumns[0]!.slotIndex;
     rowidSources.push({
+      source: source(table.pkColumns[0]!.columnId),
       tableAlias: foldedAlias,
       hasCollision,
       ...(qualifiedOnly ? { qualifiedOnly: true } : {}),
@@ -717,6 +748,7 @@ export function makePhysicalTableScope(
     });
   } else if (table.rowidMode === "hidden_rowid") {
     rowidSources.push({
+      source: source(0),
       tableAlias: foldedAlias,
       hasCollision,
       ...(qualifiedOnly ? { qualifiedOnly: true } : {}),
@@ -799,10 +831,20 @@ export function resolveScopeColumnInScope(
   return null;
 }
 
+/** 列の参照 (`a`・`t.a`・`main.t.a`) が指す列を控える。 */
+export function noteName(node: Node, source: NameSource | undefined, state: BindState): void {
+  if (!state.names || !source) return;
+  const qualified = node.type === "member_expr";
+  state.names.column(qualified ? node.property : node, source);
+  if (qualified && source.named) state.names.table(node.object.type === "member_expr" ? node.object.property : node.object, source.tableId);
+}
+
 function bindFtsHiddenOrCol(
+  node: Node,
   tableQual: string | undefined,
   colName: string,
   scope: BindScope,
+  state: BindState,
   opts: BindExprOptions,
 ): BoundExpr | null {
   const hit = resolveScopeColumnInScope(tableQual, colName, scope);
@@ -810,18 +852,20 @@ function bindFtsHiddenOrCol(
     if (hit.depth > 0 || !opts.ftsCollector || hit.col.ftsSourceId === undefined) {
       throw new UnsupportedError("FTS5 rank outside direct SELECT scope");
     }
+    noteName(node, hit.col.source, state);
     return opts.ftsCollector.addScore(hit.col.ftsSourceId, [], true);
   }
   if (hit?.col.ftsHidden === "table") {
     throw new UnsupportedError("direct reference to FTS5 hidden table column");
   }
-  return resolveIdentifierInScope(tableQual, colName, scope);
+  return resolveIdentifierInScope(tableQual, colName, scope, (source) => noteName(node, source, state));
 }
 
-export function resolveIdentifierInScope(
+function resolveIdentifierInScope(
   tableQual: string | undefined,
   colName: string,
   scope: BindScope,
+  found: (source: NameSource | undefined) => void,
 ): BoundExpr | null {
   const foldedCol = asciiFold(colName);
   const foldedTable = tableQual !== undefined ? asciiFold(tableQual) : undefined;
@@ -833,7 +877,10 @@ export function resolveIdentifierInScope(
         `ambiguous column name: ${tableQual ? `${tableQual}.${colName}` : colName}`,
       );
     }
-    if (columns.length > 0) return mergedExpr(columns, depth);
+    if (columns.length > 0) {
+      found(columns[0]!.source);
+      return mergedExpr(columns, depth);
+    }
 
     if (ROWID_ALIASES.has(foldedCol)) {
       const rowidMatches = sc.rowidSources.filter((rs) => {
@@ -843,6 +890,7 @@ export function resolveIdentifierInScope(
       });
       if (rowidMatches.length === 1) {
         const idx = rowidMatches[0]!.materialize();
+        found(rowidMatches[0]!.source);
         return {
           kind: "col",
           index: idx,
@@ -921,7 +969,7 @@ export function bindExpr(
       if (opts.preferAliasOverFrom && opts.selectAliases?.has(folded)) {
         return opts.selectAliases.get(folded)!.expr;
       }
-      const resolved = bindFtsHiddenOrCol(undefined, node.name, scope, opts);
+      const resolved = bindFtsHiddenOrCol(node, undefined, node.name, scope, state, opts);
       if (resolved) return resolved;
       if (opts.selectAliases?.has(folded)) {
         return opts.selectAliases.get(folded)!.expr;
@@ -943,7 +991,7 @@ export function bindExpr(
         tableName = node.object.name;
         colName = node.property.name;
       }
-      const resolved = bindFtsHiddenOrCol(tableName, colName, scope, opts);
+      const resolved = bindFtsHiddenOrCol(node, tableName, colName, scope, state, opts);
       if (resolved) return resolved;
       throw new SqlError(`no such column: ${tableName}.${colName}`);
     }
@@ -1231,6 +1279,7 @@ export function bindExpr(
         if (hit.depth > 0 || hit.col.ftsHidden !== "table" || hit.col.ftsSourceId === undefined) {
           throw new SqlError("unable to use function bm25 in the requested context");
         }
+        noteName(arg0, hit.col.source, state);
         const weights = rawItems.slice(1).map((wNode) => {
           const boundW = bindExpr(wNode, scope, state, { allowAgg: false });
           if (!isPureFtsConstExpr(boundW)) {

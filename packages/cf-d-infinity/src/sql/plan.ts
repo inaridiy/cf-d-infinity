@@ -676,6 +676,8 @@ export interface BoundDeleteStmt {
 export type BoundStatement =
   | { readonly kind: "query"; readonly plan: LogicalPlan }
   | { readonly kind: "ddl"; readonly mutation: CatalogDdlMutation }
+  /** 受けるだけの保守の文 (maintenance-statements.ts)。vacuum は取引の中で誤りになる。 */
+  | { readonly kind: "maintenance"; readonly vacuum: boolean }
   | BoundInsertStmt
   | BoundUpdateStmt
   | BoundDeleteStmt
