@@ -47,8 +47,6 @@ describe("SQLite が索引で引き、D∞ が表を読み切る形", () => {
     ["in-subquery-driver", "IN (副問い合わせ) から外側を引く", "SELECT name FROM p WHERE id IN (SELECT p FROM c WHERE tag = 't7')"],
     // SQLite は外側の `p.id = 7` をビューの中の `c.p = 7` に移す。
     ["derived-aggregate", "集約したビューとの結合", "SELECT p.name, v.n FROM p JOIN (SELECT c.p AS pid, count(*) AS n FROM c GROUP BY c.p) v ON v.pid = p.id WHERE p.id = 7"],
-    // 並びの等しい行がありうると、索引の順に読まない (表を読んで並べ替える計画と、違う行を取らないため)。
-    ["order-ties", "新しい順の先頭 (主キーで順を決めていない)", "SELECT name FROM p ORDER BY at DESC LIMIT 5"],
   ];
   for (const [cause, name, sql] of cases)
     it(`${cause}: ${name}`, async () => {

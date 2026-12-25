@@ -146,7 +146,7 @@ enters the read set, so a concurrent write to the table is a conflict. The shape
 
 | Shape | Why | What reads less today |
 |---|---|---|
-| `ORDER BY a LIMIT n` with an index on `a` and no condition on it; `max(a)`, `min(a)` | rows with equal `a` need one order that every plan agrees on | a condition on the index: `WHERE a < ? ORDER BY a DESC LIMIT n`, or `WHERE owner = ? ORDER BY a DESC LIMIT n` with an index on `(owner, a)` |
+| `WHERE status = ? ORDER BY a LIMIT n` with an index on `a` only | an index is read in order, and stops after `n` rows, only when it also takes every condition as an equality on its leading columns; with a condition left over, how far the scan must go is unknown | an index on `(status, a)`, or a partial index `ON t (a) WHERE …` that the conditions imply |
 | a range, the order, or `max()` of a one-column primary key: `id > ? ORDER BY id LIMIT n` | rows are spread by a hash of the first key column, so that sequential keys do not pile up in one Region | a primary key `(owner, id)` with `owner = ?`, or another indexed column, such as the creation time, with a condition on it |
 | `a = ? OR b = ?` over two indexes | one statement uses one index per table | two statements, or `UNION` |
 | `LIKE 'x%'` on a `COLLATE NOCASE` column, `GLOB 'x*'` on any other | the prefix is not turned into an index range | a range condition: `name >= 'x' AND name < 'y'` |
@@ -492,6 +492,14 @@ Where SQL leaves the choice of a row open, SQLite takes the first one its plan h
 
 - A query without `ORDER BY` returns rows in no promised order. SQLite's order usually follows the rowid; D∞'s follows
   its key layout and Regions (see [Data layout](#data-layout)) and is not made to look like SQLite's.
+- Rows that are equal in every `ORDER BY` term. When the query reads one table (also through a view, a derived table or a
+  `WHERE`), D∞ orders them by the table's primary key, in the direction of the last written term: `ORDER BY created_at
+  DESC` means `ORDER BY created_at DESC, id DESC` (the rowid, when the table has no primary key or one that is not an
+  `INTEGER`). Every plan returns this order, so `LIMIT` and `OFFSET` pages do not overlap, whatever index is added or
+  dropped later (`src/sql/tie-order.ts`). SQLite returns the same order when it reads an ascending index in the direction
+  of the `ORDER BY`. It returns another when it sorts without an index (primary key ascending, also under `DESC`), when it
+  reads an index declared `DESC` against its direction, and when an index gives only the first terms. Joins, `GROUP BY`,
+  `DISTINCT`, compound queries and window functions keep the order their plan happens to produce.
 - A column outside the aggregates and `GROUP BY` (`SELECT k, v, count(*) … GROUP BY k`) comes from some row of the group,
   and so does the value shown for a group of equal but not identical values (`'a'` and `'A'` under `NOCASE`, `1` and
   `1.0`). A bare column next to one `min()` or `max()` comes from that row, as in SQLite.

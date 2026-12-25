@@ -37,7 +37,8 @@ import {
   splitConjuncts,
   type OptimizeOptions,
 } from "./optimizer-logical";
-import { indexKeySpecs, selectAccessPathForScan, selectLookupAccessForJoin } from "./optimizer-spans";
+import { indexVisibleToQueries } from "./index-states";
+import { indexKeySpecs, selectAccessPathForScan, selectLookupAccessForJoin, type OrderHint } from "./optimizer-spans";
 
 // ---- Pass 5: 物理プラン生成 + HashJoin + TopN 融合 + Coprocessor 押し下げ ----
 
@@ -177,7 +178,7 @@ function tryPushIndexOrderToScan(
         return src ? plan.table.pkColumns[src.index]?.slotIndex : undefined;
       };
       const m = matchIndexOrder(plan, slotOf, order);
-      return m && { ...m, plan: { ...plan, reverse: m.reverse } };
+      return m && { ...m, plan: { ...plan, reverse: m.reverse, topKHint: top.topKHint } };
     }
     case "index_lookup": {
       if (plan.pointKeys && plan.pointKeys.length > 0) return null;
@@ -379,6 +380,47 @@ function wrapInCoprocessorIfEligible(
   };
 }
 
+type ScanPlan = Extract<LogicalPlan, { kind: "scan" }>;
+
+/** TopN が、下の走査に伝える欲しい並び。走査の論理計画を鍵にして、物理化の間だけ持つ。 */
+const ORDER_HINTS = new WeakMap<ScanPlan, OrderHint>();
+
+/** ORDER BY の列が、1 つの表の主キーか、NULL を持てない一意索引の全列を含むか (並びが行を 1 つに決める)。 */
+function orderIsTotal(input: LogicalPlan, orderBy: readonly OrderByItem[]): boolean {
+  let scan: ScanPlan | null = null;
+  const slots = new Set<number>();
+  for (const o of orderBy) {
+    if (o.expr.kind !== "col" || (o.expr.outerDepth ?? 0) !== 0) continue;
+    const at = orderedScanOf(input, o.expr.index);
+    if (!at || (scan && at.scan !== scan)) continue;
+    scan = at.scan;
+    slots.add(at.slotIndex);
+  }
+  if (!scan) return false;
+  const table = scan.table;
+  const notNull = (slot: number) => table.columns.find((c) => c.slotIndex === slot)?.notNull === true;
+  if (table.pkColumns.length > 0 && table.pkColumns.every((k) => slots.has(k.slotIndex))) return true;
+  return table.indexes.some(
+    (ix) =>
+      ix.kind === "unique" &&
+      ix.whereExpr === undefined &&
+      indexVisibleToQueries(ix) &&
+      ix.keyColumns.every((k) => slots.has(k.slotIndex) && notNull(k.slotIndex)),
+  );
+}
+
+/** 出力の列 colIdx が、射影をそのまま通って走査の列に行き着くなら、その走査と列。 */
+function orderedScanOf(plan: LogicalPlan, colIdx: number): { scan: ScanPlan; slotIndex: number } | null {
+  if (plan.kind === "project") {
+    const e = plan.exprs[colIdx];
+    return e?.kind === "col" && (e.outerDepth ?? 0) === 0 ? orderedScanOf(plan.input, e.index) : null;
+  }
+  if (plan.kind === "subquery_scan") return orderedScanOf(plan.input, colIdx);
+  if (plan.kind !== "scan" || readsFtsIndex(plan)) return null;
+  const col = plan.columns[colIdx];
+  return col && col.slotIndex >= 0 && col.ftsScore === undefined ? { scan: plan, slotIndex: col.slotIndex } : null;
+}
+
 /** 式内のサブクエリに対しても物理計画を添付する (単一汎用ビジタ `mapExpr` 経由)。 */
 function attachPhysicalSubqueries(expr: BoundExpr, opts: OptimizeOptions): BoundExpr {
   return mapExpr(expr, (e) => {
@@ -417,7 +459,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
           schema: plan.schema,
         };
       }
-      const access = selectAccessPathForScan(plan, disable);
+      const access = selectAccessPathForScan(plan, disable, ORDER_HINTS.get(plan));
       if (access.kind === "table_scan" || access.kind === "index_scan") {
         const withSub: typeof access = {
           ...access,
@@ -731,13 +773,29 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
           offsetExpr && offsetExpr.kind === "literal" && offsetExpr.value?.tag === "int"
             ? Number(offsetExpr.value.value)
             : 0;
-        const sortChild = lowerToPhysical(plan.input.input, opts);
         const orderBy: OrderByItem[] = plan.input.orderBy.map((o) => ({
           ...o,
           expr: physExpr(o.expr),
         }));
 
         const primary = orderBy[0];
+        // 最初の ORDER BY の列を持つ走査に、欲しい並びを伝える。その並びで読める索引があれば、LIMIT の行数で止まれる
+        // (`ORDER BY created_at DESC LIMIT 20` が、表を読み切って上位を選ぶのをやめる)。
+        // 索引の順に読むと、並びの等しい行は索引の順 (その後ろの列と主キーの順) で出てくる。表を読んで並べ替える計画
+        // (分散問い合わせを含む) と違う行を取らないのは、並びが行を 1 つに決めるときだけなので、そのときだけ伝える。
+        // 1 つの表を読む並べ替えは、主キーの項が足されている (tie-order.ts) ので、いつも 1 つに決まる。
+        const orderedScan =
+          primary?.expr.kind === "col" &&
+          (primary.expr.outerDepth ?? 0) === 0 &&
+          !(primary.dir === "ASC" && primary.nulls === "LAST") &&
+          !(primary.dir === "DESC" && primary.nulls === "FIRST") &&
+          (plan.input.anyOrderAmongTies || orderIsTotal(plan.input.input, orderBy))
+            ? orderedScanOf(plan.input.input, primary.expr.index)
+            : null;
+        if (orderedScan) ORDER_HINTS.set(orderedScan.scan, { slotIndex: orderedScan.slotIndex, collation: primary!.collation });
+        const sortChild = lowerToPhysical(plan.input.input, opts);
+        if (orderedScan) ORDER_HINTS.delete(orderedScan.scan);
+
         const primaryColOrder =
           primary && primary.expr.kind === "col" && (primary.expr.outerDepth ?? 0) === 0
             ? {

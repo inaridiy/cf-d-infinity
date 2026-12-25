@@ -323,6 +323,8 @@ class TableScanOperator implements BatchOperator {
 
 class IndexScanOperator implements BatchOperator {
   private spanIdx = 0;
+  /** これまでに返した束の数。 */
+  private batches = 0;
   private iter: AsyncIterator<import("../contracts/phase1").KvEntry> | null = null;
   private readonly ctx: EvalContext;
 
@@ -336,18 +338,25 @@ class IndexScanOperator implements BatchOperator {
   open(): void {
     this.spanIdx = 0;
     this.iter = null;
+    this.batches = 0;
   }
 
   async next(): Promise<Batch | null> {
     const rows: SqlValue[][] = [];
-    while (rows.length < DEFAULT_BATCH_SIZE) {
+    // 上位 K 件で止まる走査は、小さい束から返す (読み切る前に、上の TopN が止められるように)。束は返すたびに倍にする。
+    const target =
+      this.plan.topKHint === undefined
+        ? DEFAULT_BATCH_SIZE
+        : Math.min(DEFAULT_BATCH_SIZE, orderedPageRows(this.plan.topKHint) * 2 ** Math.min(this.batches++, 8));
+    while (rows.length < target) {
       if (!this.iter) {
         if (this.spanIdx >= this.plan.spans.length) break;
         const { spans, reverse } = this.plan;
         const at = this.spanIdx++;
         const sp = spans[reverse ? spans.length - 1 - at : at]!;
         this.iter = this.rt.txn
-          .scanKv(sp, { reverse })
+          // 上位 K 件で止まる走査 (取引の中で、Region の TopN を使えないとき) は、小さいページから読む。
+          .scanKv(sp, { reverse, ...(this.plan.topKHint !== undefined ? { pageRows: orderedPageRows(this.plan.topKHint) } : {}) })
           [Symbol.asyncIterator]();
       }
       const step = await this.iter.next();
@@ -382,6 +391,11 @@ class IndexScanOperator implements BatchOperator {
 export const INDEX_LOOKUP_BATCH_SIZE = 256;
 /** 上位 K 件で止まる索引引きが、索引の項目を K より余分に読む行数の下限。 */
 const INDEX_LOOKUP_SPARE_ROWS = 4;
+/**
+ * 上位 K 件で止まる索引の走査が読む、最初のページの行数。残余の条件で数行落ちても 1 ページで済むように少し多く取る。
+ * 足りなければ続きのページを 4 倍ずつ大きくするので、読む行は K に比例する。
+ */
+const orderedPageRows = (topK: number) => topK + (topK >> 2) + INDEX_LOOKUP_SPARE_ROWS;
 
 /**
  * 索引区間群または unique 厳密点キー列から、対応する本体データ行キー (`d/...`) を走査順に返す共有ストリーム。
@@ -452,8 +466,11 @@ async function* streamIndexDataKeys(
 
   for (let i = 0; i < spans.length; i++) {
     const sp = reverse ? spans[spans.length - 1 - i]! : spans[i]!;
+    // 読む行数が決まっていれば、それを最初のページの行数にする (未確定の削除で足りなければ、次のページを読む)。
     const scanOpts =
-      remaining !== undefined && exactHeaderMatched ? { reverse, limit: remaining } : { reverse, ...(pageRows !== undefined ? { pageRows } : {}) };
+      remaining !== undefined && exactHeaderMatched
+        ? { reverse, limit: remaining, pageRows: remaining }
+        : { reverse, ...(pageRows !== undefined ? { pageRows } : {}) };
     for await (const entry of rt.txn.scanKv(sp, scanOpts)) {
       if (!exactHeaderMatched && index.kind === "local") {
         if (!matchesDataHeader(entry.key, table.tableId, index.indexId)) continue;
@@ -498,9 +515,8 @@ class IndexLookupOperator implements BatchOperator {
         this.rt,
         this.plan.exactLimit,
         INDEX_LOOKUP_BATCH_SIZE,
-        // 上位 K 件で止まる走査は、索引の項目を先読みしない。残余の条件で数行落ちても 1 ページで済むように少し多く取り、
-        // 足りなければ続きのページを 4 倍ずつ大きくするので、読む行は K に比例する。
-        this.plan.topKHint !== undefined ? this.plan.topKHint + (this.plan.topKHint >> 2) + INDEX_LOOKUP_SPARE_ROWS : undefined,
+        // 上位 K 件で止まる走査は、索引の項目を先読みしない。残余の条件が行を落としても、読む行は K に比例する。
+        this.plan.topKHint !== undefined ? orderedPageRows(this.plan.topKHint) : undefined,
       );
     }
     const keys: Uint8Array[] = [];

@@ -282,6 +282,8 @@ export type LogicalPlan =
       readonly kind: "sort";
       readonly input: LogicalPlan;
       readonly orderBy: readonly OrderByItem[];
+      /** 並びの等しい行のどれが先でも、結果が変わらない (1 つの min / max を先頭の 1 行にしたもの)。 */
+      readonly anyOrderAmongTies?: boolean;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -482,6 +484,8 @@ export type PhysicalPlan =
       readonly exactHeaderMatched: boolean;
       /** 先頭から連続して単一定数等値 (`=` / `IS NULL`) で固定された索引キー列数。 */
       readonly singleValuePrefixCols?: number;
+      /** 上位 `TopN` が第 1 ORDER BY キー単調順を利用できるときの読取バッチ縮小ヒント (`limit + offset`)。 */
+      readonly topKHint?: number;
       /** 索引キー述語または部分索引で範囲を絞り込んだ走査なら true (全件カバーリング走査は false)。 */
       readonly narrowed?: boolean;
       readonly outputMap: readonly IndexOutputSource[];

@@ -98,7 +98,7 @@ export function causeOf(stmt: Stmt, plan: readonly string[]): string {
   if (/\(n>\? AND n<\?\)/.test(text) && / LIKE '/.test(stmt.sql)) return "like-prefix";
   if (/LIST SUBQUERY/.test(text)) return "in-subquery-driver";
   if (stmt.tags.includes("derived-agg")) return "derived-aggregate";
-  // 並びが行を 1 つに決めない ORDER BY ... LIMIT (主キーを含まない)。
+  // 主キーを書いていない ORDER BY ... LIMIT。同じ順位の行の順は主キーで決まる (tie-order.ts) ので、索引の順に読める。
   if ((stmt.tags.includes("latest") || stmt.tags.includes("paging")) && /ORDER BY a\.c( DESC)? LIMIT/.test(stmt.sql)) return "order-ties";
   // 書換えが直す原因 (PENDING)。
   if (/MULTI-INDEX OR/.test(text)) return "or-across-columns";
@@ -119,7 +119,6 @@ export const KNOWN: Record<string, string> = {
   "like-prefix": "NOCASE の列への `LIKE 'abc%'` を、索引の範囲にしない",
   "in-subquery-driver": "IN (副問い合わせ) の結果から外側を索引で引かない",
   "derived-aggregate": "集約したビューとの結合で、外側の等値をビューの中へ伝えない",
-  "order-ties": "並びの等しい行がありうる ORDER BY ... LIMIT は、索引の順に読まない (読み方で違う行を返さないため)",
 };
 /**
  * まだ入れていない計画の書換えが直す原因。書換えを入れたコミットが、ここから外す。`other:*` は、形から原因を
@@ -129,8 +128,6 @@ export const PENDING: Record<string, string> = {
   "other:*": "相関スカラー集約の内側を外側の鍵で絞る、内部結合の順序 (絞れる表から読み始める)",
   "or-across-columns": "列をまたぐ OR を、索引ごとの読取の和にする",
   "correlated-range": "相関の条件が範囲のとき、内側を外側の値で索引の区間にする",
-  "min-max": "1 つの min / max を、索引の端の 1 行で答える",
-  "ordered-limit": "並びが行を 1 つに決める ORDER BY ... LIMIT を、その並びの索引で読む",
 };
 const known = (cause: string) => cause in KNOWN || cause in PENDING || ("other:*" in PENDING && cause.startsWith("other:"));
 /** 取引の中で、行ごとの副問い合わせの評価が直列に並ぶ形。費用は増えないが、往復が外側の行の数だけ続く。 */

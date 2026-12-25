@@ -93,6 +93,8 @@ interface ColConstraint {
   inValues?: SqlValue[];
   lowers: { value: SqlValue; inclusive: boolean }[];
   uppers: { value: SqlValue; inclusive: boolean }[];
+  /** NULL を区間から外す。並びを使う索引の、並びの列への `IS NOT NULL` だけが立てる (それだけでは索引を選ばない)。 */
+  notNull?: boolean;
   impossible?: boolean;
 }
 
@@ -434,6 +436,7 @@ function buildSingleColSpan(
 
   if (spec.dir === "ASC") {
     const nonNullLo = prefixEnd(concatBytes([prefix, new Uint8Array([0x00])]))!;
+    if (c.notNull) lo = maxBytes(lo, nonNullLo);
     for (const lower of c.lowers) {
       const ev = encodeKeyValue(lower.value, "ASC", spec.collation);
       const bound = concatBytes([prefix, ev]);
@@ -449,6 +452,7 @@ function buildSingleColSpan(
   } else {
     // DESC: NULL は 0xff (上限側) に位置し、値の順序が反転する。
     const nonNullHi = concatBytes([prefix, new Uint8Array([0xff])]);
+    if (c.notNull) hi = minBytes(hi, nonNullHi);
     for (const lower of c.lowers) {
       // a >= v  <=>  enc(a, DESC) <= enc(v, DESC) -> 排他上限は prefixEnd(prefix + enc(v, DESC))
       // a >  v  <=>  enc(a, DESC) <  enc(v, DESC) -> 排他上限は prefix + enc(v, DESC)
@@ -930,7 +934,7 @@ function buildSpansForKeySpecs(
       }
       continue;
     }
-    if (c.lowers.length > 0 || c.uppers.length > 0) {
+    if (c.lowers.length > 0 || c.uppers.length > 0 || c.notNull) {
       const spans: KeySpan[] = [];
       for (const p of prefixes) {
         const sp = buildSingleColSpan(p, spec, c);
@@ -1246,9 +1250,23 @@ function mergeAlternatives(
   return merged;
 }
 
-export function selectAccessPathForScan(scan: LogicalScan, disableOptimizations: boolean): PhysicalPlan {
+/** 上位の TopN が欲しい並び: 最初の ORDER BY の列と、その照合。 */
+export interface OrderHint {
+  readonly slotIndex: number;
+  readonly collation: Collation;
+}
+
+export function selectAccessPathForScan(
+  scan: LogicalScan,
+  disableOptimizations: boolean,
+  /**
+   * 指定があれば、その並びで読める索引を優先する。ただし、条件が索引の等値の接頭辞で使い切られているときだけ
+   * (残る条件があると、当たる行に行き着くまでに索引をどれだけ進むか分からない)。
+   */
+  orderHint?: OrderHint,
+): PhysicalPlan {
   const empty: PhysicalPlan = { kind: "empty", schema: scan.schema };
-  const base = accessCandidates(scan, disableOptimizations);
+  const base = accessCandidates(scan, disableOptimizations, orderHint);
   if (base === "empty") return empty;
   let candidates = base;
   const alternatives = disableOptimizations ? null : scanAlternatives(scan);
@@ -1273,7 +1291,7 @@ export function indexKeySpecs(
 }
 
 /** 走査 1 つの、読む場所の候補を集める。条件が矛盾していて 1 行も当たらないなら "empty"。 */
-function accessCandidates(scan: LogicalScan, disableOptimizations: boolean): AccessPlanCandidate[] | "empty" {
+function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orderHint?: OrderHint): AccessPlanCandidate[] | "empty" {
   const table = scan.table;
   const outputSlots = scan.columns.map((c) => c.slotIndex);
   const residualFilter = combineConjuncts(scan.predicates);
@@ -1297,6 +1315,35 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean): Acc
   const { slotToScanIdx } = view;
 
   const candidates: AccessPlanCandidate[] = [full];
+
+  /**
+   * 索引が、欲しい並びで読めて、条件を使い切っているか。使い切っている、とは: どの条件も、等値で決まる接頭辞の列への
+   * 等値・IS NULL か、並びの列への IS NOT NULL であること。そのとき、索引の順に読んだ行はどれも答えの行になる。
+   */
+  const providesOrder = (keySpecs: readonly IndexColumnSpec[], prefixCols: number): boolean => {
+    const next = keySpecs[prefixCols];
+    if (!orderHint || !next || next.slotIndex !== orderHint.slotIndex || next.collation !== orderHint.collation) return false;
+    const prefix = keySpecs.slice(0, prefixCols);
+    return scan.predicates.every((p) => {
+      if (p.kind === "is_null" && p.negated) {
+        return p.expr.kind === "col" && (p.expr.outerDepth ?? 0) === 0 && scan.columns[p.expr.index]?.slotIndex === next.slotIndex;
+      }
+      const alone = extractColumnConstraints([p], scan.columns, prefix, slotToScanIdx);
+      return [...alone.values()].some((c) => (c.eq !== undefined || c.isNull) && !c.impossible);
+    });
+  };
+  /** 並びの列への IS NOT NULL を、区間から NULL を外す制約にする。 */
+  const withOrderNotNull = (constraints: Map<string, ColConstraint>, spec: IndexColumnSpec): Map<string, ColConstraint> => {
+    const idx = slotToScanIdx.get(spec.slotIndex);
+    const asked = scan.predicates.some(
+      (p) => p.kind === "is_null" && p.negated && p.expr.kind === "col" && (p.expr.outerDepth ?? 0) === 0 && p.expr.index === idx,
+    );
+    if (!asked || idx === undefined) return constraints;
+    const key = constraintKey(idx, spec.collation);
+    const out = new Map(constraints);
+    out.set(key, { ...(out.get(key) ?? { lowers: [], uppers: [] }), notNull: true });
+    return out;
+  };
 
   // 1. 主キー (`d/`) アクセス候補 (pk[0] の等値または IN が揃うときのみ exact slot16 を特定可能)
   if (table.pkColumns.length > 0 && scan.predicates.length > 0) {
@@ -1484,13 +1531,23 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean): Acc
       index.kind === "unique"
         ? encodeUniqueIndexPrefix(table.tableId, index.indexId)
         : encodeGlobalIndexPrefix(table.tableId, index.indexId);
-    const spanRes = buildSpansForKeySpecs(hdr, keySpecs, slotToScanIdx, idxConstraints);
+    let spanRes = buildSpansForKeySpecs(hdr, keySpecs, slotToScanIdx, idxConstraints);
     if (spanRes.impossible) return "empty";
+    // 欲しい並びで読める索引。等値で決まる接頭辞の次の列が並びの列で、条件を使い切っている。
+    const ordered = !isPartial && spanRes.eqOrInCols === spanRes.singleValuePrefixCols && providesOrder(keySpecs, spanRes.singleValuePrefixCols);
+    if (ordered) {
+      const next = keySpecs[spanRes.singleValuePrefixCols]!;
+      const narrowed = buildSpansForKeySpecs(hdr, keySpecs, slotToScanIdx, withOrderNotNull(idxConstraints, next));
+      if (!narrowed.impossible) spanRes = { ...narrowed, matchedCols: Math.max(narrowed.matchedCols, spanRes.matchedCols) };
+    }
     // 部分索引はキー列制約 0 本でも `whereExpr` により十分絞り込まれているため非カバーでも候補にする。
-    if (spanRes.matchedCols === 0 && !coveringMap && !isPartial) continue;
+    if (spanRes.matchedCols === 0 && !coveringMap && !isPartial && !ordered) continue;
 
     let score: number;
-    if (index.kind === "unique" && spanRes.isPoint) {
+    if (ordered && !(index.kind === "unique" && spanRes.isPoint)) {
+      // 索引の順に読んだ行がそのまま答えなので、LIMIT の行数だけ読めば止まる。行数の上限が分かる読み方の次に良い。
+      score = coveringMap ? 96.5 : 96;
+    } else if (index.kind === "unique" && spanRes.isPoint) {
       score = (coveringMap ? 98 : 94) + (isPartial ? 1 : 0);
     } else if (index.kind === "unique" && spanRes.pointTuples) {
       // 一意索引の全列が IN で決まっている。当たる行は、値の組の数までと分かっている。

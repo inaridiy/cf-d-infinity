@@ -418,13 +418,14 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
         const { oracle } = await payloads(c, 12, blob(1_500_000));
         const big = metered(c);
         // 1 Region では 12 行 = 18 MB でブロッキング押し下げ上限 (16 MiB) を超えるが、1 MiB ページ走査へ自動切替する。
-        const sql = "SELECT id, payload FROM t ORDER BY idx, id LIMIT 12";
+        // `+idx` は索引 ia の順を使わせない。`ORDER BY idx, id` は索引の順に 12 行だけ読むので、Region の上位 N 件を通らない。
+        const sql = "SELECT id, payload FROM t ORDER BY +idx, id LIMIT 12";
         const res = await big.engine.run(sql);
         stats(`[MF-3-1] blocking fallback topN r=${regions}`, big.seen);
         expect(json(res.rows)).toEqual(json(oracle.run(sql).rows));
         expect(big.seen.execCoprocessor?.largest ?? 0).toBeLessThanOrEqual(16 * MIB);
         // 収まる分はそのまま押し下げで返る。
-        const small = "SELECT id, payload FROM t ORDER BY idx, id LIMIT 8";
+        const small = "SELECT id, payload FROM t ORDER BY +idx, id LIMIT 8";
         expect(json((await big.engine.run(small)).rows)).toEqual(json(oracle.run(small).rows));
         // Worker 側の配置非依存メモリ上限 (10 MiB) を超えれば、1 Region でも 4 Region でも同じ ResourceLimitError で断る。
         const capped = new SqlEngine(c.client, { maxMemoryBytes: 10 * MIB });
@@ -443,7 +444,7 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
       try {
         const { oracle } = await payloads(c, 40, text(1_000));
         for (const [sql, maxBlockingBytes] of [
-          ["SELECT id, payload FROM t ORDER BY idx, id LIMIT 10", 5_000],
+          ["SELECT id, payload FROM t ORDER BY +idx, id LIMIT 10", 5_000],
           ["SELECT payload, count(*), max(id) FROM t GROUP BY payload ORDER BY payload", 2_000],
         ] as const) {
           let blockingRefused = 0;
@@ -473,7 +474,7 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
         // Worker 側のメモリ上限が足りなければ、どちらの配置でも決定的に ResourceLimitError になる。
         const tight = new SqlEngine(c.client, { maxMemoryBytes: 8_000 });
         for (const sql of [
-          "SELECT id, payload FROM t ORDER BY idx, id LIMIT 10",
+          "SELECT id, payload FROM t ORDER BY +idx, id LIMIT 10",
           "SELECT payload, count(*), max(id) FROM t GROUP BY payload",
         ]) {
           const e = await tight.run(sql).catch((x: unknown) => x);
