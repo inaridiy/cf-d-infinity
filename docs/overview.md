@@ -278,7 +278,7 @@ vitest run test/open` runs them. None depends on placement.
 | Test | Difference |
 |---|---|
 | `outer-aggregate-in-subquery` | SQLite treats `sum(o.v)` inside a subquery as an aggregate of the outer query when it refers only to outer columns. D∞ refuses the statement (`unsupported:`). |
-| `rebabel-sqlite-compat-gaps` | Refused in D∞: `CHECK` constraints, `json_object` / `json_set` / `json_patch`, `UPDATE … FROM`, and indexes on expressions. |
+| `rebabel-sqlite-compat-gaps` | Refused in D∞: `CHECK` constraints, `UPDATE … FROM`, and indexes on expressions. |
 | `returning-table-alias` | `UPDATE t AS r … RETURNING r.id` works in D∞; SQLite rejects it (`no such column: r.id`). |
 | `upsert-or-replace-do-update` | When `INSERT OR IGNORE` / `OR REPLACE … ON CONFLICT (a) DO UPDATE` violates another `UNIQUE` constraint in its update, SQLite fails the statement; D∞ applies the `OR` action. |
 | `upsert-unmatched-target-ordinal` | With two or more `ON CONFLICT` clauses, SQLite names the clause that matches no constraint ("1st ON CONFLICT clause …"); D∞ reports it without the ordinal. |

@@ -55,6 +55,7 @@ import {
   type ScanColumnSpec,
   type WindowCall,
 } from "./plan";
+import { dropJsonSubtype } from "./json-subtype";
 import {
   astContainsWindow,
   collectNamedWindows,
@@ -71,7 +72,7 @@ export function bindTableRefToScan(tableName: string, alias: string, state: Bind
   if (ctePlan) {
     return {
       kind: "subquery_scan",
-      input: ctePlan,
+      input: dropJsonSubtype(ctePlan),
       alias,
       schema: derivedTableColumns(ctePlan, alias),
     };
@@ -296,7 +297,7 @@ function bindFromItem(
       const effectiveAlias = aliasName ?? "";
       const wrapped: LogicalPlan = {
         kind: "subquery_scan",
-        input: subPlan,
+        input: dropJsonSubtype(subPlan),
         alias: effectiveAlias,
         schema: derivedTableColumns(subPlan, effectiveAlias || undefined),
       };

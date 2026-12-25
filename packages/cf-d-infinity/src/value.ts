@@ -34,6 +34,11 @@ export interface SqlReal {
 export interface SqlText {
   readonly tag: "text";
   readonly value: string;
+  /**
+   * SQLite の JSON の印 (subtype)。JSON 関数の結果であることを、式の中で次の関数に伝える。
+   * 値そのものではないので、比較・格納・重複の判定には使わない。導出表の列を越えるときに消える。
+   */
+  readonly json?: true;
 }
 export interface SqlBlob {
   readonly tag: "blob";
@@ -89,6 +94,11 @@ export function sqlReal(value: number): SqlReal | SqlNull {
 /** UTF-8 TEXT 値を生成する (埋め込み NUL を保持する)。 */
 export function sqlText(value: string): SqlText {
   return { tag: "text", value };
+}
+
+/** JSON の印の付いた TEXT 値を生成する。 */
+export function sqlJsonText(value: string): SqlText {
+  return { tag: "text", value, json: true };
 }
 
 /** BLOB 値を生成する。 */

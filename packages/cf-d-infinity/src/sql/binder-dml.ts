@@ -32,6 +32,7 @@ import {
 import { astContainsWindow } from "./binder-window";
 import { exprEquals, type BoundExpr } from "./expr-ir";
 import { indexVisibleToQueries } from "./index-states";
+import { dropJsonSubtype } from "./json-subtype";
 import type { Node } from "./parser";
 import {
   outputColumnOf,
@@ -327,6 +328,8 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
     } else {
       sourcePlan = bindQueryNode(sourceNode, activeState, []);
     }
+    // 1 行の VALUES のほかは、値を一度書いてから入れるので、RETURNING の式に JSON の印は届かない。
+    if (sourcePlan.kind !== "values" || sourcePlan.rows.length > 1) sourcePlan = dropJsonSubtype(sourcePlan, true);
     if (sourcePlan.schema.length !== targetColumns.length) {
       throw new SqlError(`${sourcePlan.schema.length} values for ${targetColumns.length} columns`);
     }

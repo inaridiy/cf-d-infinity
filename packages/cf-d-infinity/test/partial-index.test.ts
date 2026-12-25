@@ -310,7 +310,6 @@ describe("partial-index", () => {
 
     const unsupported = [
       "CREATE INDEX i1 ON t (a) WHERE abs(a) > 0",
-      "CREATE INDEX i2 ON t (a) WHERE abs(a, 1) > 0",
       "CREATE INDEX i3 ON t (a) WHERE json_extract(s, '$.a') = 1",
       "CREATE INDEX i4 ON t (a) WHERE lower(s) = 'a'",
       "CREATE INDEX i5 ON t (a) WHERE s = current_timestamp",
@@ -331,6 +330,8 @@ describe("partial-index", () => {
     }
 
     const sqlErrors = [
+      // 引数の数の誤りは、SQLite と同じく許可リストより先に出る。
+      "CREATE INDEX i2 ON t (a) WHERE abs(a, 1) > 0",
       "CREATE INDEX s1 ON t (a) WHERE a = ?",
       "CREATE INDEX s2 ON t (a) WHERE a = (SELECT 1)",
       "CREATE INDEX s3 ON t (a) WHERE EXISTS (SELECT 1)",

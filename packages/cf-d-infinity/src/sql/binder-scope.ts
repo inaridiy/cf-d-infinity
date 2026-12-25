@@ -39,7 +39,8 @@ import {
   type BoundExpr,
 } from "./expr-ir";
 import { TIME_FUNCS } from "./datetime";
-import { KNOWN_SCALAR_FUNCS } from "./functions";
+import { KNOWN_SCALAR_FUNCS, acceptsArgCount } from "./functions";
+import { dropSortedSubtype } from "./json-subtype";
 import { MAX_PARAM_INDEX, type Node } from "./parser";
 import {
   mapPlanExprsAtDepth,
@@ -1117,8 +1118,8 @@ export function bindExpr(
       if (!KNOWN_SCALAR_FUNCS.has(fnName)) {
         throw new SqlError(`no such function: ${node.name.name}`);
       }
-      if (isStar) {
-        throw new SqlError(`wrong number of arguments to function ${fnName}()`);
+      if (isStar || !acceptsArgCount(fnName, rawItems.length)) {
+        throw new SqlError(`wrong number of arguments to function ${node.name.name}()`);
       }
       const boundArgs = rawItems.map((a) => bindExpr(a, scope, state, opts));
       return { kind: "func", name: fnName, args: boundArgs };
@@ -1172,7 +1173,7 @@ function bindScalarSubquery(selectNode: Node, scope: BindScope, state: BindState
   }
   return {
     kind: "scalar_subquery",
-    query: subPlan,
+    query: dropSortedSubtype(subPlan),
     correlated: planHasOuterRef(subPlan),
     outputAffinity: subqueryResultColumn(subPlan).affinity,
   };
