@@ -40,6 +40,8 @@ export interface FromContext {
   readonly rightJoins: boolean;
   /** ON から見える SELECT の別名。 */
   readonly aliases?: ReadonlyMap<string, SelectAlias>;
+  /** ON に書いた、外側の問い合わせの集約の控え (BindExprOptions.outerAggregates)。 */
+  readonly outerAggregates?: string[];
 }
 
 /** 表の形の PRAGMA の、引数の列が引数と同じ名前かの条件。 */
@@ -121,7 +123,7 @@ export function bindJoin(
   right: BoundFromResult,
   state: BindState,
   outerScopes: readonly BindScope[],
-  { rightJoins, aliases }: FromContext,
+  { rightJoins, aliases, outerAggregates }: FromContext,
 ): BoundFromResult {
   const { kind, natural } = parseJoinOperator(node.operator);
   const leftWidth = left.plan.schema.length;
@@ -167,7 +169,7 @@ export function bindJoin(
   });
   let condition: BoundExpr | undefined =
     node.specification?.type === "join_on_specification"
-      ? bindExpr(node.specification.expr, aliases ? { ...on, aliases } : on, state, { allowAgg: false })
+      ? bindExpr(node.specification.expr, aliases ? { ...on, aliases } : on, state, { allowAgg: false, outerAggregates })
       : combineConjuncts(equalities);
   // 左の行がない出力 (RIGHT / FULL) では、引数の値が決まらない。
   if (right.lateral && outerLeft) throw new UnsupportedError(`${kind} JOIN with a table-valued function that refers to the table on its left`);

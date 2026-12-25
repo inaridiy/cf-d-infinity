@@ -282,7 +282,7 @@ refused every time, including in development on one Region.
 | Statements | `CREATE TEMP TRIGGER`, `INSTEAD OF` triggers, `RAISE(FAIL, …)` and `RAISE(ROLLBACK, …)`, `CREATE TEMP VIEW`, `CREATE VIRTUAL TABLE` (except `fts5`; see [Full-text search](#full-text-search-fts5) for its options), `ATTACH`/`DETACH`, `VACUUM INTO`; the `temp` schema and attached schemas |
 | Table definitions | table options other than `WITHOUT ROWID` and `STRICT`, `CREATE TABLE … AS SELECT`, `ON CONFLICT FAIL` and `ON CONFLICT ROLLBACK` on a constraint (`ABORT`, `IGNORE` and `REPLACE` work; `OR FAIL` and `OR ROLLBACK` are refused in statements too) |
 | `ALTER TABLE` | nothing that SQLite accepts, except that a generated column added with a reference to itself is an error (SQLite accepts it and fails on reading) |
-| Queries | an inner join's `ON` clause that names a table further to the right (write it in `WHERE`), a `RIGHT` or `FULL` join with a table-valued function that refers to the table on its left, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions other than `json_each`, `json_tree`, `jsonb_each`, `jsonb_tree` and the `pragma_…()` ones, the first four without arguments, any of them with an argument that refers to a table on their right, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
+| Queries | an inner join's `ON` clause that names a table further to the right (write it in `WHERE`), a `RIGHT` or `FULL` join with a table-valued function that refers to the table on its left, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions other than `json_each`, `json_tree`, `jsonb_each`, `jsonb_tree` and the `pragma_…()` ones, the first four without arguments, and any of them with an argument that refers to a table on their right |
 | DML | an `fts5` table as the target or a direct source of `UPDATE … FROM` (wrap the source in a subquery), an aggregate in its `SET`, and `ORDER BY`/`LIMIT` with it; subqueries in `ON CONFLICT` targets and their `WHERE` (SQLite ignores them on non-partial constraints) |
 | `PRAGMA` | see [Schema introspection and `PRAGMA`](#schema-introspection-and-pragma) |
 | Distributed queries | anything but a single `SELECT` (and `fts5` scans, which run in Tier 1 only) |
@@ -436,13 +436,24 @@ vitest run test/open` runs them. None depends on placement.
 
 | Test | Difference |
 |---|---|
-| `outer-aggregate-in-subquery` | SQLite treats `sum(o.v)` inside a subquery as an aggregate of the outer query when it refers only to outer columns. D∞ refuses the statement (`unsupported:`). |
 | `compound-real-column` | When a derived table, CTE or view is a compound query and its column has `REAL` affinity, SQLite reads the integers of the other arms as reals. D∞ keeps them integers (equal value, other `typeof`). |
-| `returning-table-alias` | `UPDATE t AS r … RETURNING r.id` works in D∞; SQLite rejects it (`no such column: r.id`). |
-| `upsert-unmatched-target-ordinal` | With two or more `ON CONFLICT` clauses, SQLite names the clause that matches no constraint ("1st ON CONFLICT clause …"); D∞ reports it without the ordinal. |
 
 In a recursive CTE whose recursive part has the CTE on the right of a `LEFT JOIN`, SQLite 3.51 reads the CTE's columns
 as the current row's values even on an unmatched row. D∞ reads them as `NULL`, as in any other `LEFT JOIN`.
+
+Where SQL leaves the choice of a row open, SQLite takes the first one its plan happens to read. D∞ may take another:
+
+- A column outside the aggregates and `GROUP BY` (`SELECT k, v, count(*) … GROUP BY k`) comes from some row of the group,
+  and so does the value shown for a group of equal but not identical values (`'a'` and `'A'` under `NOCASE`, `1` and
+  `1.0`). A bare column next to one `min()` or `max()` comes from that row, as in SQLite.
+- A scalar subquery without `ORDER BY` that matches several rows returns one of them.
+- `INSERT … SELECT` without `ORDER BY` gives automatic rowids in the order of the source table's primary key, or of the
+  index that narrows it. SQLite sometimes reads a covering index instead.
+
+`UPDATE t SET n = (SELECT r FROM numbered WHERE numbered.id = t.id)`, where `numbered` is a derived table or CTE with a
+window function, an aggregate, `DISTINCT` or `LIMIT` over `t`, computes `numbered` once, before the first row changes.
+SQLite computes it again after each changed row when the statement has `RETURNING`, uses an index on the changed column,
+or `t` is `WITHOUT ROWID`, so the numbers come out different there.
 
 The date and time functions (`date`, `time`, `datetime`, `julianday`, `unixepoch`, `strftime`, `timediff` and
 `CURRENT_*`) follow SQLite 3.51 and are compared with it on generated arguments. Three details differ. `'now'` is the
