@@ -203,6 +203,15 @@ export type CatalogDdlMutation =
       readonly newName: string;
     }
   | {
+      readonly kind: "rename_column";
+      readonly tableName: string;
+      readonly oldName: string;
+      readonly newName: string;
+      /** newName を引用符で囲んで書いたか。書き換えた文面でも同じに書く。 */
+      readonly quoted: boolean;
+    }
+  | { readonly kind: "drop_column"; readonly tableName: string; readonly columnName: string }
+  | {
       readonly kind: "add_column";
       readonly tableName: string;
       readonly column: NewColumnSpec;

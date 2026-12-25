@@ -193,11 +193,8 @@ describe("4 Region SimCluster 上の sqllogictest 厳密差分 (時計ずれ・m
     expect(four.queries).toBe(67);
   });
 
-  it("TRIGGER / REINDEX は構文だけで静的に unsupported: となり、1 Region と 4 Region で同じ", async () => {
-    for (const fixture of [
-      "evidence/slt_lang_createtrigger.test",
-      "evidence/slt_lang_reindex.test",
-    ]) {
+  it("TRIGGER は構文だけで静的に unsupported: となり、1 Region と 4 Region で同じ", async () => {
+    for (const fixture of ["evidence/slt_lang_createtrigger.test"]) {
       const one = summarize((await sltOnCluster(fixture, 1)).report);
       const four = summarize((await sltOnCluster(fixture, 4)).report);
       expect(four, fixture).toEqual(one);

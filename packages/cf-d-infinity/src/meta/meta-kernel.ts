@@ -18,12 +18,11 @@ import {
 } from "../contracts/phase1";
 import { ConflictError, NotOwnerError, RetryableSplitError, SqlError, StaleSchemaError } from "../errors";
 import type { Clock, HlcBytes } from "../hlc";
+import { dropColumn, renameColumn, renameTable, type SchemaDefinitions } from "../sql/alter-schema";
 import {
   addColumnText,
   completeDefinitions,
   nextSchemaRowid,
-  renameIndexedTableText,
-  renameTableText,
   tableText,
 } from "../sql/schema-text";
 import type { SqliteKvBackend } from "../storage/backend";
@@ -113,6 +112,11 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
   const replace = (t: TableSchema, patch: Partial<TableSchema>) => {
     tables[tables.indexOf(t)] = { ...t, ...patch };
   };
+  /** 他の定義にも及ぶ変更の結果を取り込む。 */
+  const redefine = (defs: SchemaDefinitions) => {
+    tables.splice(0, tables.length, ...defs.tables);
+    if (views.length > 0) state.views = defs.views;
+  };
   switch (op.kind) {
     case "create_table": {
       if (op.ifNotExists && (find(op.name) || findView(op.name))) return false;
@@ -185,15 +189,19 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       // SQLite と同じく、大文字小文字だけを替える改名も断る。
       if (find(op.newName) || owner(op.newName) || findView(op.newName))
         throw new SqlError("there is already another table or index with this name: " + op.newName);
-      const oldPrefix = `sqlite_autoindex_${t.name}_`;
-      const indexes = t.indexes.map((idx) =>
-        !userIndex(idx) && idx.name.startsWith(oldPrefix)
-          ? { ...idx, name: `sqlite_autoindex_${op.newName}_${idx.name.slice(oldPrefix.length)}` }
-          : idx.sql !== undefined
-            ? { ...idx, sql: renameIndexedTableText(idx.sql, op.newName) }
-            : idx,
-      );
-      replace(t, { name: op.newName, indexes, sql: renameTableText(t.sql!, op.newName) });
+      redefine(renameTable({ tables, views }, t, op.newName));
+      break;
+    }
+    case "rename_column": {
+      const view = findView(op.tableName);
+      if (view) throw new SqlError(`cannot rename columns of view "${view.name}"`);
+      redefine(renameColumn({ tables, views }, table(op.tableName), op.oldName, op.newName, op.quoted));
+      break;
+    }
+    case "drop_column": {
+      const view = findView(op.tableName);
+      if (view) throw new SqlError(`cannot drop column from view "${view.name}"`);
+      redefine(dropColumn({ tables, views }, table(op.tableName), op.columnName));
       break;
     }
     case "add_column": {

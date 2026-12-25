@@ -8,7 +8,7 @@ import type { CatalogSnapshot, ViewSchema } from "../contracts/phase1";
 import { SqlError, UnsupportedError } from "../errors";
 import { asciiFold, columnAffinity, type Affinity } from "../value";
 import { QUERY_BINDER_HOOKS } from "./binder-query";
-import { BindState } from "./binder-scope";
+import { BindState, type NameRecorder } from "./binder-scope";
 import type { BoundExpr } from "./expr-ir";
 import type { Node } from "./parser";
 import { parseSchemaText } from "./schema-text";
@@ -35,12 +35,15 @@ function uniqueNames(names: readonly string[]): string[] {
   });
 }
 
-/** VIEW の中身の計画。出力の列の名前は、列の名前の並びがあればそれ、なければ中身の列の名前になる。 */
-export function bindView(view: ViewSchema, state: BindState): LogicalPlan {
+/**
+ * VIEW の中身の計画。出力の列の名前は、列の名前の並びがあればそれ、なければ中身の列の名前になる。
+ * recorder を渡せば、文面の中の名前が指す表と列を控える (ALTER TABLE の改名が使う)。
+ */
+export function bindView(view: ViewSchema, state: BindState, recorder?: NameRecorder): LogicalPlan {
   const folded = asciiFold(view.name);
   if (state.views.includes(folded)) throw new SqlError(`view ${view.name} is circularly defined`);
   const create = definition(view);
-  const inner = new BindState(state.catalog, state.hooks, new Map(), state.paramCounter, [...state.views, folded]);
+  const inner = new BindState(state.catalog, state.hooks, new Map(), state.paramCounter, [...state.views, folded], recorder);
   const plan = state.hooks.bindQueryNode(viewQuery(create), inner, []);
   const names = (create.columns?.expr.items as Node[] | undefined)?.map((c) => c.name.name as string);
   if (names && names.length !== plan.schema.length)

@@ -16,6 +16,7 @@ import { QUERY_BINDER_HOOKS, bindQueryNode } from "./binder-query";
 import { BindState, MAX_PARAM_INDEX, unwrapSchemaObject } from "./binder-scope";
 import { parseSql, type Node } from "./parser";
 import type { BoundStatement } from "./plan";
+import { bindMaintenance } from "./maintenance-statements";
 import { bindPragma } from "./pragma";
 import { rejectSchemaTable } from "./schema-relations";
 import { checkNewView } from "./views";
@@ -142,11 +143,9 @@ function bindAstWithState(
     case "pragma_stmt":
       return bindPragma(ast, catalog);
     case "vacuum_stmt":
-      throw new UnsupportedError("VACUUM");
     case "analyze_stmt":
-      throw new UnsupportedError("ANALYZE");
     case "reindex_stmt":
-      throw new UnsupportedError("REINDEX");
+      return bindMaintenance(ast, catalog);
 
     default:
       throw new UnsupportedError(`statement "${ast.type}"`);

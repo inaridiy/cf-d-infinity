@@ -99,14 +99,13 @@ export function addColumnText(sql: string, columnSql: string): string {
   return `${sql.slice(0, at)}, ${columnSql}${sql.slice(at)}`;
 }
 
-/** 表の名前を替えた後の、表自身の文面。 */
-export function renameTableText(sql: string, newName: string): string {
-  return applyEdits(sql, [renameToken(sql, nameNode(parseSchemaText(sql).name), newName, true)]);
-}
-
-/** 表の名前を替えた後の、その表の索引の文面。 */
-export function renameIndexedTableText(sql: string, newName: string): string {
-  return applyEdits(sql, [renameToken(sql, parseSchemaText(sql).table, newName, true)]);
+/** index 番目 (0 から) の列を消した後の、表の文面。次の列の手前まで、最後の列なら前の `,` から消す (SQLite の dropColumnFunc)。 */
+export function dropColumnText(sql: string, index: number): string {
+  const create = parseSchemaText(sql);
+  const columns = (create.columns.expr.items as Node[]).filter((el) => el.type === "column_definition");
+  const start = columns[index]!.name.range[0] as number;
+  if (index < columns.length - 1) return sql.slice(0, start) + sql.slice(columns[index + 1]!.name.range[0]);
+  return sql.slice(0, sql.lastIndexOf(",", start)) + sql.slice(columnsEnd(sql, create));
 }
 
 // ---- 定義から文面を作る ----

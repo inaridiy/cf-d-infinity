@@ -21,11 +21,13 @@ import {
   isPureFtsConstExpr,
   parseCollationName,
   parseDirection,
+  noteName,
   resolveScopeColumnInScope,
   resultColumnName,
   unwrapSchemaObject,
   type AggCollector,
   type BindScope,
+  type NameSource,
   type QueryBinderHooks,
   type RowidSource,
   type ScopeColumn,
@@ -458,6 +460,9 @@ function bindFromItem(
   const rowidSources: RowidSource[] = [];
 
   if (plan.kind === "scan") {
+    const { tableId } = plan;
+    const nameSource = (columnId: number): NameSource => ({ tableId, columnId, named: aliasName === undefined });
+    state.names?.table(source.type === "member_expr" ? source.property : source, tableId);
     const ftsSourceId = plan.table.fts ? state.allocFtsSourceId() : undefined;
     if (ftsSourceId !== undefined) {
       plan = { ...plan, ftsSourceId };
@@ -471,6 +476,7 @@ function bindFromItem(
       if (sc.isRowid && plan.table.rowidMode === "hidden_rowid") {
         const rowidIdx = idx;
         rowidSources.push({
+          source: nameSource(0),
           tableAlias: foldedAlias,
           hasCollision,
           materialize: () => rowidIdx,
@@ -479,6 +485,7 @@ function bindFromItem(
       }
       const ftsColumnIndex = ftsSourceId !== undefined ? ftsColCursor++ : undefined;
       cols.push({
+        source: nameSource(sc.columnId),
         tableAlias: foldedAlias,
         origTableName: effectiveAlias,
         colName: asciiFold(sc.name),
@@ -490,8 +497,10 @@ function bindFromItem(
       });
     }
     if (ftsSourceId !== undefined) {
+      // 隠し列は宣言した列ではないので、名前を控えるときは修飾の表の名前だけが効くように、列の番号を -1 にする。
       // エイリアス d が付いても隠し表名列は宣言表名のまま (`docs MATCH ?` / `d.docs MATCH ?` / `bm25(d.docs)`)。
       cols.push({
+        source: nameSource(-1),
         tableAlias: foldedAlias,
         origTableName: effectiveAlias,
         colName: asciiFold(plan.table.name),
@@ -504,6 +513,7 @@ function bindFromItem(
         ftsSourceId,
       });
       cols.push({
+        source: nameSource(-1),
         tableAlias: foldedAlias,
         origTableName: effectiveAlias,
         colName: "rank",
@@ -520,6 +530,7 @@ function bindFromItem(
       const pkColId = plan.table.pkColumns[0]!.columnId;
       const pkIdx = plan.columns.findIndex((c) => c.columnId === pkColId);
       rowidSources.push({
+        source: nameSource(pkColId),
         tableAlias: foldedAlias,
         hasCollision,
         materialize: () => pkIdx,
@@ -732,9 +743,11 @@ type PreboundOrderSpec =
 function matchOrderByAlias(
   rawExpr: Node,
   aliasMap: ReadonlyMap<string, SelectAliasEntry>,
+  state: BindState,
 ): { index: number; col: OutputColumn; collation: Collation } | null {
   if (rawExpr.type === "identifier") {
     const hit = aliasMap.get(asciiFold(rawExpr.name));
+    if (hit) noteName(rawExpr, hit.source, state);
     if (hit) return { index: hit.index, col: hit.col, collation: hit.col.collation };
     return null;
   }
@@ -745,6 +758,7 @@ function matchOrderByAlias(
   ) {
     const hit = aliasMap.get(asciiFold(rawExpr.left.name));
     if (hit) {
+      noteName(rawExpr.left, hit.source, state);
       return {
         index: hit.index,
         col: hit.col,
@@ -759,6 +773,7 @@ function prebindOrderBySpecs(
   orderByClause: Node,
   projSchema: readonly OutputColumn[],
   aliasMap: ReadonlyMap<string, SelectAliasEntry>,
+  state: BindState,
   bindTermExpr: (rawExpr: Node) => BoundExpr,
 ): PreboundOrderSpec[] {
   const specs = orderByClause.specifications.items as Node[];
@@ -778,7 +793,7 @@ function prebindOrderBySpecs(
       continue;
     }
 
-    const aliasHit = matchOrderByAlias(rawExpr, aliasMap);
+    const aliasHit = matchOrderByAlias(rawExpr, aliasMap, state);
     if (aliasHit) {
       out.push({
         kind: "output_col",
@@ -992,6 +1007,13 @@ function bindCompoundTree(
   };
 }
 
+/** 複合 SELECT の最初の腕の結果の列。`*` があれば、位置が木から分からないので undefined (SQLite もこの場合は書き換えない)。 */
+function firstArmColumns(node: Node): Node[] | undefined {
+  if (node.type === "compound_select_stmt") return firstArmColumns(node.left);
+  const items = (node.clauses as Node[]).find((c) => c.type === "select_clause")?.columns.items as Node[] | undefined;
+  return items?.some((i) => i.type === "all_columns" || i.property?.type === "all_columns") ? undefined : items;
+}
+
 export function bindQueryNode(
   node: Node,
   state: BindState,
@@ -1003,8 +1025,11 @@ export function bindQueryNode(
     const { orderBy, limit, stripped } = extractCompoundTailClauses(withoutWith);
     let plan = bindCompoundTree(stripped, activeState, outerScopes);
 
+    // ORDER BY の `a` は最初の腕の結果の列 `a` を指す。それが別名のない列の参照なら、名前は表の列から来ている。
+    const direct = activeState.names ? firstArmColumns(stripped) : undefined;
     const outScope: BindScope = {
       columns: plan.schema.map((c, idx) => ({
+        ...(direct?.[idx] ? { source: activeState.names!.sourceOf(direct[idx]) } : {}),
         tableAlias: "",
         colName: asciiFold(c.name),
         origColName: c.name,
@@ -1206,6 +1231,7 @@ export function bindSingleSelect(
             if (astContainsWindow(cNode.right)) {
               throw new UnsupportedError("window function in FTS5 MATCH query");
             }
+            noteName(lhs, hit.col.source, activeState);
             const boundQuery = bindExpr(cNode.right, fromScope, activeState, { allowAgg: false });
             if (!isPureFtsConstExpr(boundQuery)) {
               throw new UnsupportedError("non-constant FTS5 MATCH query");
@@ -1250,6 +1276,8 @@ export function bindSingleSelect(
       if (matched.length === 0) {
         throw new SqlError(`no such table: ${rc.object.name}`);
       }
+      const source = matched[0]!.source;
+      if (source?.named) activeState.names?.table(rc.object, source.tableId);
       for (const c of matched) {
         expandedItems.push({ directCol: c, outputName: c.origColName });
       }
@@ -1385,7 +1413,9 @@ export function bindSingleSelect(
     projSchema.push(col);
     const foldedOut = asciiFold(outputName);
     if (it.explicitAlias || !aliasMap.has(foldedOut)) {
-      aliasMap.set(foldedOut, { index: idx, expr: bound, col });
+      const source =
+        !activeState.names || it.explicitAlias !== undefined ? undefined : it.directCol ? it.directCol.source : activeState.names.sourceOf(it.exprNode!);
+      aliasMap.set(foldedOut, { index: idx, expr: bound, col, ...(source ? { source } : {}) });
     }
   }
 
@@ -1406,7 +1436,7 @@ export function bindSingleSelect(
   }
 
   const rawOrderSpecs = orderByClause
-    ? prebindOrderBySpecs(orderByClause, projSchema, aliasMap, (rawExpr) =>
+    ? prebindOrderBySpecs(orderByClause, projSchema, aliasMap, activeState, (rawExpr) =>
         bindExpr(rawExpr, fromScope, activeState, {
           allowAgg: isAggQuery,
           aggCollector,

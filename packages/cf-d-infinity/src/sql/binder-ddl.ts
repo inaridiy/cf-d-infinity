@@ -42,6 +42,7 @@ import {
   rejectUnsupportedConstraintOnConflict,
   unwrapSchemaObject,
   type BindScope,
+  type NameRecorder,
 } from "./binder-scope";
 import { astContainsWindow } from "./binder-window";
 import { evalExprSync } from "./expr";
@@ -190,30 +191,35 @@ export function rejectReservedName(name: string): void {
   }
 }
 
-function parseIndexedColumnSpec(
-  idxSpec: Node,
-  colMap: ReadonlyMap<string, NewColumnSpec>,
-): NewIndexColumnRef {
-  const dir = parseDirection(idxSpec.direction);
+/** 索引・主キー・UNIQUE のキー 1 つの、列の名前の節と、明示した照合順序。 */
+export function indexedColumn(idxSpec: Node): { id: Node; collation?: Collation } {
   let expr = idxSpec.expr;
-  let explicitCollation: Collation | undefined;
+  let collation: Collation | undefined;
   while (expr.type === "paren_expr") expr = expr.expr;
   if (expr.type === "binary_expr" && extractKeywords(expr.operator)[0] === "COLLATE") {
-    explicitCollation = parseCollationName(expr.right.name);
+    collation = parseCollationName(expr.right.name);
     expr = expr.left;
     while (expr.type === "paren_expr") expr = expr.expr;
   }
   if (expr.type !== "identifier") {
     throw new UnsupportedError("expression indexes");
   }
-  const col = colMap.get(asciiFold(expr.name));
+  return { id: expr, ...(collation ? { collation } : {}) };
+}
+
+function parseIndexedColumnSpec(
+  idxSpec: Node,
+  colMap: ReadonlyMap<string, NewColumnSpec>,
+): NewIndexColumnRef {
+  const { id, collation } = indexedColumn(idxSpec);
+  const col = colMap.get(asciiFold(id.name));
   if (!col) {
-    throw new SqlError(`no such column: ${expr.name}`);
+    throw new SqlError(`no such column: ${id.name}`);
   }
   return {
     columnName: col.name,
-    dir,
-    collation: explicitCollation ?? col.collation,
+    dir: parseDirection(idxSpec.direction),
+    collation: collation ?? col.collation,
   };
 }
 
@@ -613,7 +619,8 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
   };
 }
 
-export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDdlMutation {
+/** names を渡せば、文面の中の列の名前を控える (ALTER TABLE の改名が使う)。 */
+export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot, names?: NameRecorder): CatalogDdlMutation {
   const clauses = (stmt.clauses ?? []) as Node[];
   let whereNode: Node | undefined;
   for (const cl of clauses) {
@@ -655,6 +662,13 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDd
   const cols = items.map((it) => parseIndexedColumnSpec(it, colMap));
   if (cols.length === 0) {
     throw new SqlError("index must specify at least one column");
+  }
+  if (names) {
+    for (const it of items) {
+      const { id } = indexedColumn(it);
+      const { columnId } = table.columns.find((c) => asciiFold(c.name) === asciiFold(id.name))!;
+      names.column(id, { tableId: table.tableId, columnId, named: true });
+    }
   }
 
   let kind_: IndexKind;
@@ -707,7 +721,7 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDd
       })),
       outerScopes: [],
     };
-    whereExpr = bindExpr(exprNode, scope, new BindState(catalog), { allowAgg: false });
+    whereExpr = bindExpr(exprNode, scope, new BindState(catalog, undefined, undefined, undefined, undefined, names), { allowAgg: false });
     validatePartialIndexPredicate(whereExpr);
   }
 
@@ -759,9 +773,16 @@ export function bindAlterTable(stmt: Node): CatalogDdlMutation {
       };
     }
     case "alter_action_drop_column":
-      throw new UnsupportedError("ALTER TABLE DROP COLUMN");
+      return { kind: "drop_column", tableName, columnName: action.column.name as string };
     case "alter_action_rename_column":
-      throw new UnsupportedError("ALTER TABLE RENAME COLUMN");
+      return {
+        kind: "rename_column",
+        tableName,
+        oldName: action.oldName.name as string,
+        newName: action.newName.name as string,
+        // SQLite は、書き換える文面でも、新しい名前を文で引用したかどうかに倣う。
+        quoted: (action.newName.range[1] as number) - (action.newName.range[0] as number) !== (action.newName.name as string).length,
+      };
     default:
       throw new UnsupportedError(`ALTER TABLE action "${action.type}"`);
   }

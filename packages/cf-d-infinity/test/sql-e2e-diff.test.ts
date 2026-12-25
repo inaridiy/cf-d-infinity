@@ -232,8 +232,6 @@ describe("SQL E2E differential tests vs strict SqliteOracle", () => {
       "CREATE TABLE fk (a INT REFERENCES t(id))",
       "INSERT OR FAIL INTO t VALUES (1, 2)",
       "INSERT OR ROLLBACK INTO t VALUES (1, 2)",
-      "ALTER TABLE t DROP COLUMN a",
-      "ALTER TABLE t RENAME COLUMN a TO b",
       "CREATE INDEX idx_partial_fn ON t(a) WHERE abs(a) > 0",
       "CREATE INDEX idx_expr ON t(a + 1)",
       // 窓関数は対応した (test/window-functions.test.ts)。形で拒否するのは GROUPS 枠・EXCLUDE・窓集約の DISTINCT。

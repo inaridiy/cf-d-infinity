@@ -1058,7 +1058,7 @@ export async function executeInsert(
             if (toSqliteBool(condVal) !== true) continue;
           }
           const updatedRaw: RawRowValue[] = [...firstHit.existingRaw];
-          await applyAssignmentsInPlace(upsert.assignments ?? [], evalRow, updatedRaw, ctx);
+          await applyAssignmentsInPlace(table, upsert.assignments ?? [], evalRow, updatedRaw, ctx);
           if (!validateAndCoerceRow(table, updatedRaw, stmt.conflictAction)) continue;
           const updatedSlots = overlayHydrated(updatedRaw, firstHit.existingSlots);
           const updateHits = await detectConflicts(
@@ -1130,7 +1130,12 @@ export async function executeInsert(
   };
 }
 
+/**
+ * 代入を施した行を targetSlots に作る。DROP COLUMN で欠番になったスロットには NULL を書く。消した列の値はここで行から
+ * 落ち、TOAST に置いた値のチャンクも、値の替わった列と同じ道で消える。
+ */
 async function applyAssignmentsInPlace(
+  table: TableSchema,
   assignments: readonly BoundAssignment[],
   evalRow: readonly SqlValue[],
   targetSlots: RawRowValue[],
@@ -1147,6 +1152,7 @@ async function applyAssignmentsInPlace(
   for (let i = 0; i < assignments.length; i++) {
     targetSlots[assignments[i]!.column.slotIndex] = evaluated[i]!;
   }
+  for (const s of table.physicalSlots) if (s.dropped) targetSlots[s.slotIndex] = null;
 }
 
 // ---- UPDATE 実行 ----
@@ -1284,7 +1290,7 @@ export async function executeUpdate(
       const oldSlots = hydratedView(oldHydrated);
       const newRaw: RawRowValue[] = [...oldRaw];
 
-      await applyAssignmentsInPlace(stmt.assignments, oldSlots, newRaw, ctx);
+      await applyAssignmentsInPlace(table, stmt.assignments, oldSlots, newRaw, ctx);
 
       if (!validateAndCoerceRow(table, newRaw, stmt.conflictAction)) {
         continue;

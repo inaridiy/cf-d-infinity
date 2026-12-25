@@ -27,6 +27,7 @@ import {
   nextKeyAfter,
   prefixEnd,
   slot16Of,
+  isOverflowKey,
 } from "../../src/codec/key";
 import { isToastPointer } from "../../src/codec/row";
 import { decodeTableRowSlotsSync } from "../../src/codec/toast";
@@ -280,6 +281,11 @@ class InMemMvccStore implements SyncMvccReadable {
     return copy;
   }
 
+  /** 今見える値のある、TOAST のチャンクの数。 */
+  toastChunkCount(): number {
+    return [...this.map.values()].filter((r) => isOverflowKey(r.key) && r.versions.at(-1)?.value).length;
+  }
+
   mutateOutsideSpans(spans: readonly KeySpan[], mode: "delete" | "corrupt"): number {
     let mutated = 0;
     const toDelete: string[] = [];
@@ -401,6 +407,9 @@ export class InMemTxnClient implements TxnClient {
   private store = new InMemMvccStore();
   private logicalTime = 1_000_000;
   private nextRuntimeUuid = 0;
+  toastChunkCount(): number {
+    return this.store.toastChunkCount();
+  }
   readonly runtime: Runtime = {
     now: () => this.logicalTime,
     random: () => 0.5,
