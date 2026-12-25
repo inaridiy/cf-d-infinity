@@ -760,9 +760,6 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   let stoppedEarly = false;
   let maxStreamRows = batchLimit;
   if (!isBlocking && remainingLimit !== undefined) maxStreamRows = Math.min(maxStreamRows, remainingLimit);
-  if (!isBlocking && resumeKey === null && plan.firstPageRows !== undefined) {
-    maxStreamRows = Math.min(maxStreamRows, plan.firstPageRows);
-  }
 
   // WHERE フィルタが参照する出力スロットだけを先に水和し、落ちた行の非参照 TOAST 列は一切読まない (P1-2(c))。
   let filterOutIndices: number[] | null = null;

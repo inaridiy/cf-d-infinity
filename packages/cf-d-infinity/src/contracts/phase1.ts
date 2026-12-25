@@ -269,6 +269,11 @@ export interface CoprocessorPlanBase {
   readonly outputTypes: readonly ColumnType[];
   /** true のとき複数 Region を逆順 (endKey 降順) に巡回し、Region 内も降順走査する。 */
   readonly reverse?: boolean;
+  /**
+   * 読む側が途中で止めることの多い走査 (索引の順に読み、上位 K 件が揃えば止まる) の、最初のページの行数。
+   * 指定があれば、先読みをせず、ページを 4 倍ずつ大きくしながら読む。読み過ぎを最初のページまでに抑える。
+   */
+  readonly pageRows?: number;
 }
 
 export interface CoprocessorExecResult {
@@ -347,7 +352,8 @@ export interface TxnHandle {
    */
   scanKv(
     span: KeySpan,
-    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean },
+    /** pageRows: 途中で止まることの多い走査の、最初のページの行数 (`CoprocessorPlanBase.pageRows` と同じ)。 */
+    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean; pageRows?: number },
   ): AsyncIterable<KvEntry>;
 
   /**

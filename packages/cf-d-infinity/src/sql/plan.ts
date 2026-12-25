@@ -391,8 +391,6 @@ export interface V2CoprocessorPlan extends CoprocessorPlanBase {
   readonly partialAgg?: CoprocessorPartialAggSpec;
   readonly topN?: CoprocessorTopNSpec;
   readonly limit?: number;
-  /** 最初のページで返す行数の上限。上位の LIMIT で早く止まる見込みのとき、要らない先読みをしない (続きのページは普通の大きさ)。 */
-  readonly firstPageRows?: number;
   readonly maxMemoryBytes?: number;
   readonly params: readonly SqlValue[];
   readonly nowMs?: number;

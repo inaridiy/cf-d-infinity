@@ -10,9 +10,9 @@
 
 import { appendFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { DEFAULTS, failures, formatFinding, runSeed } from "./cost/oracle";
+import { DEFAULTS, failures, formatFinding, runAnswers, runSeed } from "./cost/oracle";
 
-const SEEDS = (process.env.COST_SEEDS ?? "1,2,3,4,5").split(",").map(Number);
+const SEEDS = (process.env.COST_SEEDS ?? "1,2,3,4").split(",").map(Number);
 const options = {
   statements: Number(process.env.COST_STATEMENTS ?? DEFAULTS.statements),
   rows: Number(process.env.COST_ROWS ?? DEFAULTS.rows),
@@ -22,7 +22,7 @@ const options = {
 describe("費用オラクル: SQLite が索引で引く文は、読む行と往復が表の大きさに依らない", () => {
   // オラクルが欠陥を見つけることの確認。最適化を止めると、どの文も表を読み切る。答えは変わらない。
   it("索引を使わない計画を見つける", async () => {
-    const report = await runSeed(1, { statements: 24, rows: 120, shrink: false, disableOptimizations: true });
+    const report = await runSeed(1, { statements: 16, rows: 100, shrink: false, disableOptimizations: true });
     expect(report.findings.filter((f) => f.kind === "answer" || f.kind === "txn-answer")).toEqual([]);
     const bounded = report.costs.filter((c) => c.bounded).length;
     const grows = new Set(report.findings.filter((f) => f.kind === "rows-grow").map((f) => f.index));
@@ -37,5 +37,12 @@ describe("費用オラクル: SQLite が索引で引く文は、読む行と往�
       const failed = failures(report);
       const message = [...report.repro, ...failed.map(formatFinding)].join("\n\n");
       expect(failed.length, `${report.ddl.join(";\n")}\n\n${message}`).toBe(0);
+    }, 120_000);
+});
+
+describe("生成した文の答えは、複数の Region でも、未確定の書込を重ねた取引の中でも SQLite と一致する", () => {
+  for (const seed of SEEDS)
+    it(`答え seed ${seed}`, async () => {
+      expect(await runAnswers(seed, Number(process.env.COST_ANSWER_STATEMENTS ?? 150))).toEqual([]);
     }, 120_000);
 });

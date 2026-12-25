@@ -262,10 +262,14 @@ function isSelectiveOuter(physical: PhysicalPlan): boolean {
         isSelectiveOuter(physical.left) ||
         (physical.joinType === "INNER" && isSelectiveOuter(physical.right))
       );
-    case "nested_loop_join":
+    // 集約と窓は、入力より多くの行を出さない。GROUP BY のない集約は、いつも 1 行。
     case "hash_agg":
+      return !physical.hasGroupBy || isSelectiveOuter(physical.input);
     case "window":
+      return isSelectiveOuter(physical.input);
     case "compound":
+      return isSelectiveOuter(physical.left) && (physical.op === "INTERSECT" || physical.op === "EXCEPT" || isSelectiveOuter(physical.right));
+    case "nested_loop_join":
       return false;
     // 展開する行は少しずつ来る。再帰の全体は、始まりが絞れていれば木の一部だけを辿る。
     case "working_scan":

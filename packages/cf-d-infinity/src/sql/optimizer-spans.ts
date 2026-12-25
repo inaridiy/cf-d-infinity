@@ -96,6 +96,9 @@ interface ColConstraint {
   impossible?: boolean;
 }
 
+/** 列の制約を導く OR の項の数の上限。 */
+const MAX_OR_DISJUNCTS = 16;
+
 /** `(scanColIdx, collation)` ペアの正規マップキー (多照合複合索引での上書き衝突を防止)。 */
 function constraintKey(colIdx: number, collation: Collation): string {
   return `${colIdx}:${collation}`;
@@ -198,6 +201,73 @@ function extractColumnConstraints(
     }
   };
 
+  /**
+   * OR は、どの項も同じ列を縛っているときだけ、その列の制約になる。項ごとの制約の和を取る:
+   * - どの項も値の集まり (`=` / IN) なら、その和の IN。`a = 1 OR a = 2` は `a IN (1, 2)` と同じ区間になる。
+   * - そうでなければ、項ごとの下限のうち最小と、上限のうち最大。ページ送りのカーソル
+   *   `c < ? OR (c = ? AND id < ?)` からは `c <= ?` が出る (SQLite も同じ範囲を導く)。
+   * OR そのものは残余の条件として行ごとに確かめられるので、ここで出す制約は広すぎてもよく、狭すぎてはならない。
+   */
+  const applyDisjunction = (or: BoundExpr) => {
+    const disjuncts: BoundExpr[] = [];
+    const flatten = (e: BoundExpr) => {
+      if (e.kind === "binary" && e.op === "OR") {
+        flatten(e.left);
+        flatten(e.right);
+      } else disjuncts.push(e);
+    };
+    flatten(or);
+    if (disjuncts.length > MAX_OR_DISJUNCTS) return;
+    const perDisjunct = disjuncts.map((d) => extractColumnConstraints(splitConjuncts(d), scanCols, targetKeySpecs, slotToScanIdx));
+    // 当たる行のない項は、和に何も足さない。
+    const live = perDisjunct.filter((m) => ![...m.values()].some((c) => c.impossible));
+    if (live.length === 0) return;
+    for (const key of live[0]!.keys()) {
+      const parts = live.map((m) => m.get(key));
+      if (parts.some((c) => c === undefined || c.isNull)) continue;
+      const cs = parts as ColConstraint[];
+      const sep = key.indexOf(":");
+      const colIdx = Number(key.slice(0, sep));
+      const coll = key.slice(sep + 1) as Collation;
+      const target = get(colIdx, coll);
+      const valuesOf = (c: ColConstraint) => (c.eq !== undefined ? [c.eq] : c.inValues);
+      if (cs.every((c) => valuesOf(c) !== undefined)) {
+        const union = new Map<string, SqlValue>();
+        for (const c of cs) for (const v of valuesOf(c)!) union.set(tupleHashKey([v], [coll]), v);
+        if (union.size > MAX_IN_SPAN_EXPANSION) continue;
+        const kept = target.inValues ? target.inValues.filter((v) => union.has(tupleHashKey([v], [coll]))) : [...union.values()];
+        if (kept.length === 0) target.impossible = true;
+        else target.inValues = kept;
+        continue;
+      }
+      type Bound = { value: SqlValue; inclusive: boolean };
+      // 項の中でいちばんきつい下限 (上限)。値の集まりは、いちばん外の値を含む境界になる。
+      const boundOf = (c: ColConstraint, side: "lower" | "upper"): Bound | null => {
+        const sign = side === "lower" ? 1 : -1;
+        let bound: Bound | null = null;
+        const tighten = (b: Bound) => {
+          const cmp = bound ? compareValues(b.value, bound.value, coll) * sign : 1;
+          if (cmp > 0 || (cmp === 0 && !b.inclusive)) bound = b;
+        };
+        for (const b of side === "lower" ? c.lowers : c.uppers) tighten(b);
+        const values = valuesOf(c);
+        if (values) tighten({ value: values.reduce((m, v) => (compareValues(v, m, coll) * sign < 0 ? v : m)), inclusive: true });
+        return bound;
+      };
+      for (const side of ["lower", "upper"] as const) {
+        const sign = side === "lower" ? 1 : -1;
+        const bounds = cs.map((c) => boundOf(c, side));
+        if (bounds.some((b) => b === null)) continue;
+        // 和の境界は、いちばんゆるい項の境界。
+        const loosest = (bounds as Bound[]).reduce((m, b) => {
+          const cmp = compareValues(b.value, m.value, coll) * sign;
+          return cmp < 0 || (cmp === 0 && b.inclusive) ? b : m;
+        });
+        (side === "lower" ? target.lowers : target.uppers).push(loosest);
+      }
+    }
+  };
+
   for (const pred of predicates) {
     if (
       pred.kind === "is_null" &&
@@ -268,6 +338,11 @@ function extractColumnConstraints(
           }
         }
       }
+      continue;
+    }
+
+    if (pred.kind === "binary" && pred.op === "OR") {
+      applyDisjunction(pred);
       continue;
     }
 
@@ -1238,6 +1313,8 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean): Acc
       const spans: KeySpan[] = [];
       let totalMatched = 1;
       let isPoint = true;
+      // 主キーの全列が等値か IN で決まっている。当たる行は、区間の数までと分かっている。
+      let allPoints = true;
       const tailMaxSpans = Math.max(1, Math.floor(MAX_IN_SPAN_EXPANSION / pk0Values.length));
       const tailMaxBytes = Math.max(1024, Math.floor(MAX_IN_SPAN_BYTES / pk0Values.length));
       for (const v0 of pk0Values) {
@@ -1262,12 +1339,15 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean): Acc
             spans.push(...tailRes.spans);
             totalMatched = Math.max(totalMatched, 1 + tailRes.matchedCols);
             if (!tailRes.isPoint) isPoint = false;
+            if (tailRes.eqOrInCols !== table.pkColumns.length - 1 || tailRes.matchedCols !== tailRes.eqOrInCols) allPoints = false;
           }
         }
       }
       const norm = normalizeSpans(spans);
       if (norm.length === 0) return "empty";
-      const score = isPoint && norm.length === 1 ? 100 : 75 + totalMatched * 5;
+      // 行数の上限が分かっている読み方は、何行当たるか分からない索引の区間より先に選ぶ
+      // (`id IN (...) AND status = ?` で、当たりの多い status の索引を読まない)。
+      const score = isPoint && norm.length === 1 ? 100 : allPoints ? 99 : 75 + totalMatched * 5;
       candidates.push({
         path: "pk",
         score,
@@ -1395,6 +1475,9 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean): Acc
     let score: number;
     if (index.kind === "unique" && spanRes.isPoint) {
       score = (coveringMap ? 98 : 94) + (isPartial ? 1 : 0);
+    } else if (index.kind === "unique" && spanRes.pointTuples) {
+      // 一意索引の全列が IN で決まっている。当たる行は、値の組の数までと分かっている。
+      score = coveringMap ? 97.5 : 93.5;
     } else if (spanRes.matchedCols > 0) {
       // 等値・IN 接頭辞を半開の範囲走査 (`id > ?`) より高く評価し、`WHERE paper_id = ? AND id > ?` で
       // 全表に近い `id > ?` より選択的な `paper_id = ?` を優先する。
