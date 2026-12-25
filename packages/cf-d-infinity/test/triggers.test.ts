@@ -53,6 +53,20 @@ describe("行ごとの TRIGGER", () => {
         READ_LOG, "SELECT * FROM t ORDER BY id",
       )));
 
+  it("自動の rowid は BEFORE の後に決まり、UPDATE OF は SET に書いた綴りと比べる", () =>
+    withEnv(9720, (env) =>
+      env.same(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, x)", LOG,
+        "CREATE TRIGGER z BEFORE INSERT ON t WHEN new.x = 1 BEGIN INSERT INTO t VALUES (1, 2); END",
+        "INSERT OR REPLACE INTO t(x) VALUES (1)", "SELECT * FROM t ORDER BY id", COUNTS, "DROP TRIGGER z",
+        // 採番の範囲 (1,024 件ずつ) を越える番号を、本体が明示して入れる。
+        "CREATE TRIGGER z BEFORE INSERT ON t WHEN new.x = 3 BEGIN INSERT INTO t VALUES (5000, 4); END",
+        "INSERT INTO t(x) VALUES (9), (3), (8)", "SELECT * FROM t ORDER BY id", COUNTS, "DROP TRIGGER z", "DELETE FROM t WHERE id > 1",
+        ...["id", "rowid", "oid", "_ROWID_"].map((c) => `CREATE TRIGGER of${c} AFTER UPDATE OF ${c} ON t BEGIN INSERT INTO log(m) VALUES ('${c} ' || old.id || '>' || new.id); END`),
+        ...["id", "rowid", "OID", "_rowid_"].map((c, i) => `UPDATE t SET ${c} = ${i + 10}`), "UPDATE t SET (x, rowid) = (1, 20)",
+        "INSERT INTO t VALUES (20, 0) ON CONFLICT(id) DO UPDATE SET rowid = 30", READ_LOG,
+      )));
+
   it("OLD と NEW の比較は、照合だけを元の列から取る", () =>
     withEnv(9703, (env) =>
       env.same(

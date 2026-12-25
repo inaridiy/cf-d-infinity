@@ -14,7 +14,7 @@ import { buildRegionSst, flushRegionWalToR2 } from "../src/r2/wal-sst";
 import { RegionMaintenance, type RegionMaintenanceOptions } from "../src/region/maintenance";
 import type { SqliteKvBackend } from "../src/storage/backend";
 import type { StorageFaults } from "../src/storage/mvcc-store";
-import { sqlText } from "../src/value";
+import { sqlInt, sqlText } from "../src/value";
 import { collect, SimCluster } from "./sim/sim-cluster";
 import { SqliteBackend } from "./sim/sqlite-backend";
 
@@ -184,6 +184,35 @@ describe("時間有界の物理消去 (Q1 boundedErasure)", () => {
 
       const mppRes = await c.mpp().run("SELECT id, email, token, notes FROM users ORDER BY id");
       expect(mppRes.rows).toEqual(expectedRows);
+    } finally {
+      for (const mdb of maintDbs.values()) mdb.close();
+      c.close();
+    }
+  });
+
+  it("DROP COLUMN は消した列の値を消さない。全ての行を 1 度更新すれば、そこから有界に消える", async () => {
+    const c = new SimCluster({ regions: 2, indexCuts: [], genMaxBatches: 1024, sstLeaseMs: 60_000, coprocessorRunner: runV2Coprocessor });
+    const maintDbs = new Map<string, SqliteBackend>();
+    try {
+      const engine = new SqlEngine(c.client);
+      const inline = "CANARY_DROPPED_COLUMN_INLINE_4b1d";
+      const chunk = "CANARY_DROPPED_COLUMN_CHUNK_9e27";
+      await engine.run("CREATE TABLE t (id INTEGER PRIMARY KEY, secret TEXT, big TEXT, n INTEGER)");
+      await engine.run("INSERT INTO t VALUES (1, ?1, ?2, 1), (2, ?1, 'b', 1), (3, 'c', ?2, 1)", [sqlText(inline), sqlText(chunk + "X".repeat(90_000))]);
+      await engine.run("ALTER TABLE t DROP COLUMN secret");
+      await engine.run("ALTER TABLE t DROP COLUMN big");
+
+      // 文書に書いた制限: 行を書き直さない限り、保守がどれだけ進んでも値は残る。
+      await drainAllMaintenance(c, maintDbs, 60 * 60_000);
+      expect(findCanaryLocations(c, inline).length).toBeGreaterThan(0);
+      expect(findCanaryLocations(c, chunk).length).toBeGreaterThan(0);
+
+      // 文書に書いた手順: 値の変わらない UPDATE でも行は書き直され、消した列の値とチャンクが前の版になる。
+      await engine.run("UPDATE t SET n = n");
+      await drainAllMaintenance(c, maintDbs, 120 * 60_000);
+      expect(findCanaryLocations(c, inline)).toEqual([]);
+      expect(findCanaryLocations(c, chunk)).toEqual([]);
+      expect((await engine.run("SELECT * FROM t ORDER BY id")).rows).toEqual([1n, 2n, 3n].map((id) => [sqlInt(id), sqlInt(1n)]));
     } finally {
       for (const mdb of maintDbs.values()) mdb.close();
       c.close();
