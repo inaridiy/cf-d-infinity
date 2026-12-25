@@ -17,6 +17,8 @@ import {
   BindState,
   FtsCollector,
   astContainsAggregate,
+  checkClauseAggregates,
+  type ClauseAggregate,
   bindExpr,
   ordinal,
   defaultColumnNameForAst,
@@ -973,12 +975,12 @@ export function bindSingleSelect(
   }
 
   // 1. FROM
-  const outerAggregates: string[] = [];
+  const clauseAggregates: ClauseAggregate[] = [];
   let plan: LogicalPlan;
   let fromScope: BindScope;
   if (fromClause) {
     if (tableCount(fromClause.expr) > MAX_JOIN_TABLES) throw new SqlError(`at most ${MAX_JOIN_TABLES} tables in a join`);
-    const fromRes = bindFromItem(fromClause.expr, activeState, outerScopes, { rightJoins: hasRightJoin(fromClause.expr), aliases, outerAggregates });
+    const fromRes = bindFromItem(fromClause.expr, activeState, outerScopes, { rightJoins: hasRightJoin(fromClause.expr), aliases, clauseAggregates });
     plan = fromRes.plan;
     fromScope = fromRes.scope;
   } else {
@@ -1066,7 +1068,7 @@ export function bindSingleSelect(
           }
         }
       }
-      residualPreds.push(bindExpr(cNode, clauseScope, activeState, { allowAgg: false, outerAggregates, ftsCollector }));
+      residualPreds.push(bindExpr(cNode, clauseScope, activeState, { allowAgg: false, clauseAggregates, ftsCollector }));
     }
     if (residualPreds.length > 0) {
       const pred = residualPreds.reduce((acc, cur) => ({ kind: "binary", op: "AND", left: acc, right: cur }));
@@ -1204,7 +1206,7 @@ export function bindSingleSelect(
   // 列の副問い合わせに書いた集約が、この段のものになることもある。
   const isAggQuery = Boolean(groupByClause) || aggCollector.aggregates.length > 0;
   if (havingClause && !isAggQuery) throw new SqlError("HAVING clause on a non-aggregate query");
-  if (!isAggQuery && outerAggregates.length > 0) throw new SqlError(`misuse of aggregate: ${outerAggregates[0]}()`);
+  checkClauseAggregates(clauseAggregates, isAggQuery);
 
   if (arms) {
     const aggregates = [...aggCollector.aggregates];
