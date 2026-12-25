@@ -122,3 +122,14 @@ export class CommitOutcomeUnknownError extends SqlError {
     if (options?.cause !== undefined) this.cause = options.cause;
   }
 }
+
+/**
+ * データベースがバックアップから復元されている途中 (Q12 の restoreAtomic)。MetaDO はカタログも経路も貸さない。
+ * 取引の競合ではないので、実行層は自分ではやり直さない。復元が終われば、同じ要求がそのまま通る。
+ */
+export class DatabaseRestoringError extends SqlError {
+  constructor(readonly backupId: string) {
+    super(`the database is being restored from backup "${backupId}" and cannot be used until the restore completes`, "DINF_RESTORING");
+    this.name = "DatabaseRestoringError";
+  }
+}

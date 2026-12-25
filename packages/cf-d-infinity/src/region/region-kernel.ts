@@ -53,8 +53,10 @@ export interface RegionFaults extends StorageFaults, VolatileLockFaults {
   parentSelfUnfence?: boolean;
   /** Q3: 共有 Read-Intent が残っていても凍結する。 */
   drainSkipsReadIntent?: boolean;
-  /** Q3: 子が親の時計下限を吸収しない。 */
+  /** Q3・Q12: 子が親の時計下限を吸収しない。復元した Region は、バックアップの時刻を下限として継がない。 */
   noClockInherit?: boolean;
+  /** Q12: 時刻の固定が、その時刻より前の未決定の予約を待たない。バックアップは、後で確定する取引の片方だけを写す。 */
+  pinIgnoresIntent?: boolean;
   /** Q3: 同じ親・epoch に 2 つの splitId を許す。 */
   duplicateSplit?: boolean;
   /** Q7: 未解決の Write-Intent を残したまま凍結・退役する。 */
@@ -1294,6 +1296,10 @@ export class RegionKernel {
       span: this.owner.span,
       seq: retired ? 0 : this.store.seq,
       flushedSeq: retired ? 0 : this.store.flushedSeq,
+      /** 水和で入れ終えたページの数。復元 (Q12) の続きを進める者が、次に入れるページを知る。 */
+      hydratedPages: retired ? 0 : ((this.store.meta("hydrated_pages") as number | undefined) ?? 0),
+      /** 水和の最後のページまで入れ終えたか。 */
+      hydrated: !retired && this.store.meta("base_seq") !== undefined,
     };
   }
   storageStats(opts?: { readonly fast?: boolean }): StorageStatsSummary & {
@@ -1406,7 +1412,7 @@ export class RegionKernel {
     const own = held.find((pin) => pin.regionId === regionId);
     const expiresAtMs = Math.max(req.expiresAtMs, own?.expiresAtMs ?? 0);
     this.store.putSnapshotPin({ pinId, regionId, pinTs, expiresAtMs, sst: own?.sst ?? null });
-    const blockingTxIds = this.blockers(spans, false, pinTs);
+    const blockingTxIds = this.faults.pinIgnoresIntent ? [] : this.blockers(spans, false, pinTs);
     return blockingTxIds.length ? this.blocked(blockingTxIds) : null;
   }
   /** pinTs だけを固定する。多くの Region を読む問い合わせが、順番を待つ間に版を回収されないために先に取る。 */

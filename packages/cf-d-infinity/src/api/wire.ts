@@ -65,6 +65,27 @@ export interface WireRegionRoute {
   readonly endKeyHex: string;
 }
 
+/** バックアップ 1 件 (Service Binding 運用 API 用)。incomplete は目録が無い。deleted は消した後に部品が残っている。 */
+export interface WireBackupInfo {
+  readonly id: string;
+  readonly state: "complete" | "incomplete" | "deleted";
+  /** 表が表す時刻 (HLC の 16 進)。 */
+  readonly pinTs?: string;
+  readonly createdAtMs?: number;
+  readonly rows?: number;
+  readonly bytes?: number;
+  readonly parts?: number;
+  /** 取った側の DINF_DO_NAME_PREFIX (無ければ空)。 */
+  readonly sourcePrefix?: string;
+}
+export interface WireRestoreResult {
+  readonly backupId: string;
+  readonly pinTs: string;
+  readonly regions: number;
+  readonly rows: number;
+  readonly bytes: number;
+}
+
 /** Region 1 つの行数・容量・推奨分割キーの統計 (Service Binding 運用 API 用)。 */
 export interface WireRegionStats extends WireRegionRoute {
   readonly lifecycle: string;

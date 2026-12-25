@@ -13,10 +13,20 @@ import type { SqlValue } from "../value";
 import { decodeRawRow, isToastPointer, type RawRowValue } from "../codec/row";
 import { estimateHydratedRowBytes, toastHydrationBudget } from "../codec/toast";
 import type { CoprocessorPlanBase, KeySpan, KvEntry, RegionDescriptor, SyncMvccReadable, TxnHandle } from "../contracts/phase1";
-import { ConflictError, ResourceLimitError, SqlError } from "../errors";
+import type { BackupFaults, Digest } from "../backup/format";
+import {
+  exportBackupRange,
+  hydrateRestoredRegion,
+  type BackupExportResult,
+  type BackupExportTask,
+  type BackupPartServices,
+  type RestoreHydrateTask,
+} from "../backup/parts";
+import { ConflictError, ResourceLimitError, SqlError, UnsupportedError } from "../errors";
 import { DEFAULT_MAX_OPERATOR_BYTES, matchesDataHeader, runV2Coprocessor, SyncHashAggState, SyncTopNState } from "../exec/coprocessor";
 import { collectPlanRows } from "../exec/operators";
 import type { HlcBytes } from "../hlc";
+import type { BackupBucket } from "../r2/r2-backend";
 import { MissingR2ObjectError } from "../r2/wal-sst";
 import { sleep } from "../runtime";
 import { collectColRefs, passesSync } from "../sql/expr";
@@ -53,6 +63,10 @@ import {
 export interface MppExecutorServices extends SnapshotServices {
   readonly query: QueryRpc;
   readonly faults?: MppFaults;
+  /** バックアップの置き場 (Q12)。無ければ、バックアップと復元の実行を断る。 */
+  readonly backups?: BackupBucket;
+  readonly backupFaults?: BackupFaults;
+  readonly digest?: Digest;
 }
 export interface MapTask extends TaskId {
   readonly at: SnapshotAt;
@@ -64,6 +78,13 @@ export interface ExecutorRpc {
   /** 終わったときに、このタスクに勝者がいるか、問い合わせが既に終わっていれば true。 */
   runMap(task: MapTask): Promise<boolean>;
   runReduce(queryId: string): Promise<QueryAnswer>;
+}
+/** バックアップと復元 (Q12) の 1 回の実行。分散問い合わせと同じ実行器の上で走る。 */
+export interface BackupExecutorRpc {
+  /** バックアップの部品を、区間の先頭から、1 回の実行の上限まで写す (backup/parts.ts)。 */
+  runBackup(task: BackupExportTask): Promise<BackupExportResult>;
+  /** 復元先の Region に部品を入れる。入れ終えたページの数を返す。 */
+  runRestore(task: RestoreHydrateTask): Promise<number>;
 }
 
 /** 同じ時刻で固定を取り直す回数の上限。 */
@@ -165,7 +186,7 @@ class ExchangeSource {
   }
 }
 
-export class MppExecutor implements ExecutorRpc {
+export class MppExecutor implements ExecutorRpc, BackupExecutorRpc {
   constructor(
     private readonly services: MppExecutorServices,
     private readonly options: SnapshotOptions = {},
@@ -389,6 +410,18 @@ export class MppExecutor implements ExecutorRpc {
         await sleep(runtime, attempt);
       }
     }
+  }
+
+  private backupServices(): BackupPartServices {
+    const { backups } = this.services;
+    if (!backups) throw new UnsupportedError("this executor has no place for backups");
+    return { ...this.services, backups };
+  }
+  runBackup(task: BackupExportTask): Promise<BackupExportResult> {
+    return exportBackupRange(this.backupServices(), task, this.options);
+  }
+  runRestore(task: RestoreHydrateTask): Promise<number> {
+    return hydrateRestoredRegion(this.backupServices(), task);
   }
 
   async runReduce(queryId: string): Promise<QueryAnswer> {

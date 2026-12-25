@@ -76,6 +76,8 @@ describe("cf-d-infinity のコマンド (bin/cli.js)", () => {
         DINF_TX: { className: "DinfTx", useSQLite: true },
         DINF_META: { className: "DinfMeta", useSQLite: true },
         DINF_SESSION: { className: "DinfSession", useSQLite: true },
+        DINF_QUERY: { className: "DinfQuery", useSQLite: true },
+        DINF_MPP_EXECUTOR: { className: "DinfMppExecutor", useSQLite: true },
       },
       r2Buckets: ["DINF_R2"],
     });
@@ -218,5 +220,37 @@ describe("cf-d-infinity のコマンド (bin/cli.js)", () => {
     const nope = await run(registry, ["schema", "nope"]);
     expect(nope.code).toBe(1);
     expect(nope.stderr).toMatch(/no such table: nope/);
+  });
+
+  it("backup・backups・delete-backup・restore: バックアップを取り、並べ、消す。使われたデータベースへは戻せない", { timeout: 180_000 }, async () => {
+    expect((await run(registry, ["sql", "CREATE TABLE IF NOT EXISTS bk (id INTEGER PRIMARY KEY, v TEXT)"])).code).toBe(0);
+    expect((await run(registry, ["sql", "INSERT INTO bk (v) VALUES ('a'), ('b'), ('c')"])).code).toBe(0);
+    const taken = await run(registry, ["backup", "cli-1", "--json"]);
+    expect(taken.code, taken.stderr).toBe(0);
+    const info = JSON.parse(taken.stdout) as { id: string; state: string; rows: number; parts: number };
+    expect(info).toMatchObject({ id: "cli-1", state: "complete" });
+    expect(info.rows).toBeGreaterThanOrEqual(3);
+    // id を省くと、時刻から名前を作る。表で出す。
+    const auto = await run(registry, ["backup"]);
+    expect(auto.code, auto.stderr).toBe(0);
+    expect(auto.stdout).toMatch(/^id\s+state\s+taken\s+rows\s+bytes\s+parts\n-+.*\n\d{8}T\d{9}Z-[0-9a-f]{8}\s+complete\s+\d{4}-/);
+    const listed = JSON.parse((await run(registry, ["backups", "--json"])).stdout) as { id: string; state: string }[];
+    expect(listed.map((b) => b.state)).toEqual(["complete", "complete"]);
+    expect(listed.map((b) => b.id)).toContain("cli-1");
+
+    // このデータベースには表があるので、戻せない。
+    const refused = await run(registry, ["restore", "cli-1"]);
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toMatch(/never been used/);
+    expect((await run(registry, ["restore", "cli-1", "--regions", "0"])).stderr).toMatch(/--regions needs a positive integer/);
+    expect((await run(registry, ["restore"])).stderr).toMatch(/restore takes one ID/);
+
+    const deleted = await run(registry, ["delete-backup", "cli-1"]);
+    expect(deleted).toMatchObject({ code: 0, stdout: `deleted backup cli-1 (${info.parts} ${info.parts === 1 ? "object" : "objects"})\n` });
+    expect((JSON.parse((await run(registry, ["backups", "--json"])).stdout) as unknown[]).length).toBe(1);
+    const again = await run(registry, ["backup", "cli-1"]);
+    expect(again.code).toBe(1);
+    expect(again.stderr).toMatch(/was deleted/);
+    expect((await run(registry, ["delete-backup", "nope"])).stderr).toMatch(/no such backup: nope/);
   });
 });

@@ -1,5 +1,5 @@
 // Cloudflare の上の D∞ の部品: DO のクラス、Worker の入口、輸送、R2 と DO SQLite の差し替え口。
-export { DinfDatabase, DinfSqlSession, handleDinfRequest, isolateFor } from "./database";
+export { backupServicesFromEnv, DinfDatabase, DinfSqlSession, handleDinfRequest, isolateFor } from "./database";
 export type { DinfHttpOptions, DinfIsolate } from "./database";
 export { DinfMeta, MetaHost, parseInitialRoutes } from "./meta-do";
 export type { MetaHostDeps } from "./meta-do";

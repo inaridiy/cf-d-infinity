@@ -220,6 +220,11 @@ export interface SnapshotScan {
   readonly spans: readonly KeySpan[];
   /** 表の区間にはローカル索引のエントリも並ぶ。計画が読まない種類のキーは、版を選ぶ前に除いてよい (Q6 の契約の 2)。 */
   readonly accepts?: (key: Uint8Array) => boolean;
+  /**
+   * true なら、本体の行の代わりに TOAST のチャンク (K_overflow) を読む。同じ区間の同じ時刻を、別の .sst のページから同じ規則で
+   * 組み立てる。バックアップ (Q12) が、行と並べてチャンクを写すのに使う。
+   */
+  readonly overflow?: boolean;
   readonly maxOverlayBytes?: number;
   readonly faults?: MppFaults;
 }
@@ -329,10 +334,13 @@ export async function* readR2Snapshot(
   {
     spans,
     accepts = () => true,
+    overflow = false,
     maxOverlayBytes = DEFAULT_MAX_OVERLAY_BYTES,
     faults = {},
   }: SnapshotScan,
 ): AsyncGenerator<SnapshotEntries> {
+  const latestSection = overflow ? "overflow_latest" : "latest";
+  const undoSection = overflow ? "overflow_undo" : "undo";
   const inAnySpan = (key: Uint8Array) => {
     let lo = 0;
     let hi = spans.length;
@@ -343,16 +351,16 @@ export async function* readR2Snapshot(
     }
     return lo < spans.length && inSpan(spans[lo]!, key);
   };
-  const wanted = (key: Uint8Array) => !isOverflowKey(key) && inAnySpan(key) && accepts(key);
-  // 確定結果のページと、spans に掛からない表や索引のページ、および overflow ページは開かない。
+  const wanted = (key: Uint8Array) => isOverflowKey(key) === overflow && inAnySpan(key) && accepts(key);
+  // 確定結果のページと、spans に掛からない表や索引のページ、および読まない側 (本体か overflow) のページは開かない。
   const pages = decodeSstIndex(sst.index)
     .map((info, index) => ({ info, index }))
-    .filter((p) => (p.info.section === "latest" || p.info.section === "undo") && pageOverlaps(p.info, spans));
+    .filter((p) => (p.info.section === latestSection || p.info.section === undoSection) && pageOverlaps(p.info, spans));
   const load = ({ index }: { index: number }) => readSstPage(r2, regionId, sst, index);
 
   const overlay = new Overlay(pinTs, maxOverlayBytes, faults);
-  for await (const { undo } of inOrder(pages.filter((p) => p.info.section === "undo"), load))
-    for (const v of undo) if (wanted(v.key)) overlay.add(v);
+  for await (const page of inOrder(pages.filter((p) => p.info.section === undoSection), load))
+    for (const v of (overflow ? page.overflowUndo : page.undo) ?? []) if (wanted(v.key)) overlay.add(v);
 
   let seq = sst.seq;
   const apply = (entry: (typeof tailEntries)[number] | undefined) => {
@@ -387,7 +395,10 @@ export async function* readR2Snapshot(
     for (; at < over.length && (!last || compareBytes(over[at]!.key, last) <= 0); at++) emit(over[at]!.key, overlay.visible(undefined, over[at]));
     return new SnapshotEntries(pinTs, entries);
   };
-  for await (const { latest } of inOrder(pages.filter((p) => p.info.section === "latest"), load)) yield merge(latest, latest.at(-1)!.key);
+  for await (const page of inOrder(pages.filter((p) => p.info.section === latestSection), load)) {
+    const latest = (overflow ? page.overflowLatest : page.latest) ?? [];
+    yield merge(latest, latest.at(-1)!.key);
+  }
   yield merge([], null);
 }
 

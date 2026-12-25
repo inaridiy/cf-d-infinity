@@ -11,30 +11,41 @@ import {
   enveloped,
   type Envelope,
   type ExecOptions,
+  type WireBackupInfo,
   type WireRegionRoute,
   type WireRegionStats,
+  type WireRestoreResult,
   type WireResult,
   type WireStatement,
 } from "../api/wire";
+import { BackupDriver, type BackupOptions } from "../backup/backup";
+import { RestoreDriver, type RestoreOptions, type RestoreServices } from "../backup/restore";
 import { bytesToHex } from "../codec/key";
 import type { RegionDescriptor } from "../contracts/phase1";
-import { ConflictError } from "../errors";
+import { ConflictError, UnsupportedError } from "../errors";
 import { systemRuntime, type Runtime } from "../runtime";
 import { SplitCoordinator } from "../split/split-coordinator";
 import { drainPool } from "../txn/fan-out";
 import { DistributedTxnClient } from "../txn/txn-client";
 import { WorkerCache } from "../txn/worker-cache";
+import { executorRpcOverStubs } from "./mpp-executor-do";
+import type { DinfMppEnv } from "./query-do";
 import { cloudflareR2 } from "./r2-bucket-adapter";
 import { sessionRoute, type SessionStubLike } from "./session-do";
 import {
   catalogLeaseMsOf,
+  doNamePrefixOf,
   locationHintOf,
+  provisionOverStubs,
   r2KeyPrefixOf,
   servicesFromEnv,
   splitServicesFromEnv,
+  transportOptionsFromEnv,
   type DinfEnv,
   type DinfServices,
+  type KernelStubLike,
   type NamespaceLike,
+  type RegionStubLike,
 } from "./worker-rpc";
 
 /** isolate に 1 つの実行の一式。 */
@@ -71,6 +82,24 @@ export function isolateFor(env: DinfEnv, runtime: Runtime = systemRuntime): Dinf
     isolates.set(env, iso);
   }
   return iso;
+}
+
+/**
+ * 環境の束縛から、バックアップと復元の進行役が使う一式を作る。部品を写す実行と入れる実行は DinfMppExecutor に頼むので、
+ * その束縛 (DINF_MPP_EXECUTOR) が要る。置き場は DINF_R2 の、DINF_DO_NAME_PREFIX を付けない場所である。
+ */
+export function backupServicesFromEnv(env: DinfEnv, iso: DinfIsolate): RestoreServices {
+  const ns = (env as Partial<DinfMppEnv>).DINF_MPP_EXECUTOR;
+  if (!ns) throw new UnsupportedError("backup and restore need the DINF_MPP_EXECUTOR binding (DinfMppExecutor)");
+  const opts = transportOptionsFromEnv(env, iso.runtime);
+  return {
+    ...iso.services,
+    cache: iso.cache,
+    backups: cloudflareR2(env.DINF_R2, { runtime: iso.runtime }),
+    executor: executorRpcOverStubs(ns as unknown as NamespaceLike<KernelStubLike>, opts),
+    sourcePrefix: doNamePrefixOf(env) ?? "",
+    provision: provisionOverStubs(env.DINF_REGION as unknown as NamespaceLike<RegionStubLike>, opts),
+  };
 }
 
 /** handleDinfRequest の設定。既定は Fail-Closed (空でない DINF_AUTH_TOKEN が必須)。 */
@@ -209,6 +238,28 @@ export class DinfDatabase extends WorkerEntrypoint<DinfEnv> {
       if (stale) await iso.cache.routes.renew(stale).catch(() => undefined);
       return { left: wireRouteOf(left), right: wireRouteOf(right) };
     });
+  }
+  /**
+   * ある 1 つの時刻のデータベース全体を R2 (backups/<id>/) に置く (Service Binding 運用 API)。HTTP の入口からは呼べない。
+   * id を省けば時刻から名前を作る。同じ id で呼び直すと、終わっていれば同じ答えを返し、途中で止まっていれば最初から取り直す。
+   */
+  backup(id?: string, opts?: BackupOptions): Promise<Envelope<WireBackupInfo>> {
+    return enveloped(() => new BackupDriver(backupServicesFromEnv(this.env, isolateFor(this.env)), opts).backup(id));
+  }
+  /** 終わったバックアップと、目録の無いもの (進行中か、途中で止まった)。 */
+  backups(): Promise<Envelope<WireBackupInfo[]>> {
+    return enveloped(() => new BackupDriver(backupServicesFromEnv(this.env, isolateFor(this.env))).list());
+  }
+  /** バックアップを消す。消した id は二度と使えない。more が true なら、残りを消すためにもう一度呼ぶ。 */
+  deleteBackup(id: string): Promise<Envelope<{ readonly deleted: number; readonly more: boolean }>> {
+    return enveloped(() => new BackupDriver(backupServicesFromEnv(this.env, isolateFor(this.env))).delete(id));
+  }
+  /**
+   * 1 度も使われていないデータベース (新しい DINF_DO_NAME_PREFIX で配置したもの) に、バックアップを戻す。終わるまで、
+   * このデータベースへの他の要求は DINF_RESTORING の誤りになる。途中で止まったら、同じ id で呼び直せば続きを進める。
+   */
+  restore(id: string, opts?: RestoreOptions): Promise<Envelope<WireRestoreResult>> {
+    return enveloped(() => new RestoreDriver(backupServicesFromEnv(this.env, isolateFor(this.env)), opts).restore(id));
   }
   override fetch(request: Request): Promise<Response> {
     return handleDinfRequest(request, this.env);
