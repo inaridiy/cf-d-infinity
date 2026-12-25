@@ -283,9 +283,12 @@ describe("時刻に依る DEFAULT", () => {
     }
   });
 
-  it("ADD COLUMN では、行の有無によらず断る", async () => {
+  it("ADD COLUMN では、表が空のときだけ足せる", async () => {
     const engine = new SqlEngine(new InMemTxnClient(), { nowMs: () => NOW_MS });
     await engine.run("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    await engine.run("ALTER TABLE t ADD COLUMN made TEXT DEFAULT CURRENT_TIMESTAMP");
+    await engine.run("INSERT INTO t (id) VALUES (1)");
+    expect((await engine.run("SELECT typeof(made), length(made) FROM t")).rows).toEqual([[{ tag: "text", value: "text" }, { tag: "int", value: 19n }]]);
     await expect(engine.run("ALTER TABLE t ADD COLUMN at TEXT DEFAULT CURRENT_TIMESTAMP")).rejects.toThrow(
       "Cannot add a column with non-constant default",
     );

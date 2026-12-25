@@ -8,9 +8,14 @@
 // 答えも毎回 SQLite と比べる。最後に、費用の増えなかった文を 1 つの取引で続けて流し、未確定の書込が積み重なった中でも
 // 答えが合い、費用が単独のときから膨らまないことを確かめる。
 
+import { runV2Coprocessor } from "../../src/exec/coprocessor";
+import { SqlEngine } from "../../src/exec/engine";
+import { UnsupportedError } from "../../src/errors";
+import { SqliteOracle } from "../oracle/sqlite-oracle";
+import { InMemTxnClient, buildRandomRegionSpans } from "../sim/inmem-txn";
 import { SeededRng } from "../sim/virtual-runtime";
-import { Draws, ddlOf, generateSchema, generateStatement, type Schema, type Stmt } from "./generator";
-import { CostBed, answerDiff, sqliteVerdict, type Layout, type Measure, type Mode } from "./harness";
+import { Draws, ddlOf, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
+import { CostBed, answerDiff, sqliteVerdict, type Layout, type Measure, type Mode, type Outcome } from "./harness";
 
 export interface Options {
   /** 文の数。 */
@@ -84,6 +89,9 @@ const ROWS_BUDGET = 2_000;
  */
 export function causeOf(stmt: Stmt, plan: readonly string[]): string {
   const text = plan.join(" / ");
+  // 1 列の主キーを、範囲か順序で読んでいる。D∞ は行を主キーのハッシュで散らすので、主キーの順に読む道がない。
+  if (/PRIMARY KEY \((rowid|id)[<>]\?/.test(text) || /sqlite_autoindex_t\d_1 \(id[<>]\?/.test(text)) return "pk-order";
+  if (stmt.tags.includes("minmax") && /SEARCH \S+ USING (COVERING INDEX sqlite_autoindex_t\d_1|INTEGER PRIMARY KEY)$/m.test(plan.join("\n"))) return "pk-order";
   if (/MULTI-INDEX OR/.test(text)) return "or-across-columns";
   if (stmt.tags.includes("corr-range-only") && /CORRELATED|EXISTS/.test(text) && /\(c[<>]\?( AND c[<>]\?)?\)/.test(text)) return "correlated-range";
   if (stmt.tags.includes("corr-range") && /\(c[<>]\?/.test(text)) return "correlated-range";
@@ -104,10 +112,8 @@ export function causeOf(stmt: Stmt, plan: readonly string[]): string {
 export const KNOWN: Record<string, string> = {
   "correlated-range": "相関の条件が範囲だけ (`i.c < o.c`) のとき、内側を索引で引かない",
   "or-across-columns": "列をまたぐ OR を、索引ごとの読取の和にしない",
-  "derived-table": "導出表・CTE の外に書いた条件を、中の走査へ下ろさない",
-  paging: "OR で書いたカーソルから、先頭の列の範囲を導かない",
   "like-prefix": "NOCASE の列への `LIKE 'abc%'` を、索引の範囲にしない",
-  "min-max": "主キーの順に並んだ索引がないので、主キーの min / max は表を読み切る",
+  "pk-order": "行を主キーのハッシュで散らすので、主キーの範囲・主キーの順の LIMIT・主キーの min / max は表を読み切る",
   "in-subquery-driver": "IN (副問い合わせ) の結果から外側を索引で引かない",
 };
 const known = (cause: string) => cause in KNOWN || cause.startsWith("other:");
@@ -324,4 +330,55 @@ export function failures(report: SeedReport): Finding[] {
 
 export function formatFinding(f: Finding): string {
   return `${f.kind} (${f.cause}) seed ${f.seed} #${f.index} [${f.tags.join(",")}]\n  ${f.sql}\n  ${f.detail}`;
+}
+
+/**
+ * 答えのオラクル: 同じ生成器の文を、書込を実際に積み重ねながら流し、1 文ごとに SQLite と比べる。
+ * 表は乱数で切った複数の Region に分かれ、1 ページは 3 行。前半は単独の文、後半は 1 つの取引の中で流す
+ * (未確定の書込が、後の文の読取に重なる)。書込の後は、表の中身も丸ごと比べる。
+ */
+export async function runAnswers(seed: number, statements: number): Promise<string[]> {
+  const schema = generateSchema(new Draws(new SeededRng(seed)));
+  const client = new InMemTxnClient({ regionSpans: buildRandomRegionSpans(seed, 4 + (seed % 5)), maxBatchRows: 3, coprocessorRunner: runV2Coprocessor });
+  const engine = new SqlEngine(client);
+  const oracle = new SqliteOracle();
+  const problems: string[] = [];
+  const both = async (stmt: Pick<Stmt, "sql" | "ordered">, label: string) => {
+    let want: Outcome;
+    let got: Outcome;
+    try {
+      want = { rows: oracle.run(stmt.sql).rows };
+    } catch (e) {
+      want = { error: (e as Error).message, unsupported: false };
+    }
+    try {
+      got = { rows: (await engine.run(stmt.sql)).rows };
+    } catch (e) {
+      got = { error: (e as Error).message, unsupported: e instanceof UnsupportedError };
+    }
+    if ("error" in got && got.unsupported) problems.push(`${label}: 拒否 ${got.error}\n  ${stmt.sql}`);
+    const diff = answerDiff(stmt as Stmt, want, got);
+    if (diff) problems.push(`${label}: ${diff}\n  ${stmt.sql}`);
+  };
+  try {
+    for (const sql of [...ddlOf(schema), ...loadStatements(schema, 0, 40)]) {
+      oracle.db.exec(sql);
+      await engine.run(sql);
+    }
+    const order = (name: string) => schema.tables.find((t) => t.name === name)!.pkCols.join(", ");
+    for (let index = 0; index < statements && problems.length < 5; index++) {
+      if (index === statements >> 1) await both({ sql: "BEGIN", ordered: false }, "BEGIN");
+      const stmt = statementAt(schema, seed + 7_000_000, index);
+      const label = `seed ${seed} の ${index} 番目 (${index >= statements >> 1 ? "取引の中" : "単独"})`;
+      await both(stmt, label);
+      if (stmt.kind === "select") continue;
+      const table = /\b(?:INTO|UPDATE|FROM) (t[1-9])\b/.exec(stmt.sql)![1]!;
+      await both({ sql: `SELECT * FROM ${table} ORDER BY ${order(table)}`, ordered: true }, `${label} の後の ${table}`);
+    }
+    await both({ sql: seed % 2 ? "COMMIT" : "ROLLBACK", ordered: false }, "取引の終わり");
+    for (const t of schema.tables) await both({ sql: `SELECT * FROM ${t.name} ORDER BY ${order(t.name)}`, ordered: true }, `最後の ${t.name}`);
+  } finally {
+    oracle.close();
+  }
+  return problems;
 }

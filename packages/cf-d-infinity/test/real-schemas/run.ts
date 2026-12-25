@@ -128,8 +128,8 @@ const q = (name: string): string => `"${name.replaceAll('"', '""')}"`;
 const show = (v: SqlValue): string => (v === null ? "NULL" : v.tag === "blob" ? "x''" : JSON.stringify(typeof v.value === "bigint" ? Number(v.value) : v.value));
 
 class App {
-  readonly orig = new SqliteOracle(":memory:", { doubleQuotedStrings: true });
-  readonly mirror = new SqliteOracle(":memory:", { doubleQuotedStrings: true });
+  readonly orig = new SqliteOracle(":memory:", { enableDoubleQuotedStringLiterals: true });
+  readonly mirror = new SqliteOracle(":memory:", { enableDoubleQuotedStringLiterals: true });
   readonly engine = new SqlEngine(new InMemTxnClient(), { nowMs: () => Date.now() });
   constructor() {
     this.orig.db.exec("PRAGMA foreign_keys = OFF");

@@ -90,6 +90,7 @@ const NON_THROWING_FUNCS = new Set([
   "coalesce",
   "ifnull",
   "nullif",
+  "if",
   "iif",
   "typeof",
   "length",
@@ -112,6 +113,7 @@ export function isNonThrowing(e: BoundExpr): boolean {
       case "col":
       case "unary":
       case "collate":
+      case "derived_col":
       case "is_null":
       case "between":
       case "in_list":

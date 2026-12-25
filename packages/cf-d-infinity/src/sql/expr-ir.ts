@@ -126,6 +126,16 @@ export type BoundExpr =
       readonly escape?: BoundExpr;
     }
   | { readonly kind: "collate"; readonly expr: BoundExpr; readonly collation: Collation }
+  | {
+      /**
+       * 導出表 (FROM の副問い合わせ・CTE・VIEW) の列を、その元の式で置き換えたもの (flatten.ts)。値は expr の値で、比較で使う
+       * 親和性と照合だけを、置き換える前の列のまま残す (式そのものは、列と違って照合を持たない)。
+       */
+      readonly kind: "derived_col";
+      readonly expr: BoundExpr;
+      readonly affinity: Affinity | null;
+      readonly collation: Collation;
+    }
   | { readonly kind: "is_null"; readonly expr: BoundExpr; readonly negated: boolean }
   | {
       readonly kind: "between";
@@ -152,7 +162,13 @@ export type BoundExpr =
       readonly targetType: string;
       readonly targetAffinity: Affinity;
     }
-  | { readonly kind: "func"; readonly name: string; readonly args: readonly BoundExpr[] }
+  | {
+      readonly kind: "func";
+      readonly name: string;
+      readonly args: readonly BoundExpr[];
+      /** USING の比較の中の、前の USING で 1 つになった列 (coalesce)。親和性と照合は最初の引数のもの (SQLITE_AFF_DEFER)。 */
+      readonly usingColumn?: boolean;
+    }
   | {
       readonly kind: "scalar_subquery";
       readonly query: LogicalPlan;
@@ -250,6 +266,7 @@ export function forEachChildExpr(expr: BoundExpr, fn: (child: BoundExpr) => void
       return;
     case "unary":
     case "collate":
+    case "derived_col":
     case "is_null":
     case "cast":
       fn(expr.expr);
@@ -301,6 +318,7 @@ export function mapChildExprs(expr: BoundExpr, fn: (child: BoundExpr) => BoundEx
       return expr;
     case "unary":
     case "collate":
+    case "derived_col":
     case "is_null":
     case "cast": {
       const next = fn(expr.expr);
@@ -433,6 +451,7 @@ export function someExpr(expr: BoundExpr, pred: (e: BoundExpr) => boolean): bool
 export function exprAffinity(expr: BoundExpr): Affinity | null {
   switch (expr.kind) {
     case "col":
+    case "derived_col":
       return expr.affinity;
     case "cast":
       return expr.targetAffinity;
@@ -440,6 +459,8 @@ export function exprAffinity(expr: BoundExpr): Affinity | null {
       return exprAffinity(expr.expr);
     case "scalar_subquery":
       return expr.outputAffinity;
+    case "func":
+      return expr.usingColumn ? exprAffinity(expr.args[0]!) : null;
     default:
       return null;
   }
@@ -485,6 +506,7 @@ export function exprTypeMask(expr: BoundExpr): number {
     case "func":
       return 0x07;
     case "col":
+    case "derived_col":
     case "cast":
     case "scalar_subquery":
       return typeMaskOfAffinity(exprAffinity(expr));
@@ -547,6 +569,8 @@ export function exprCollationInfo(expr: BoundExpr): CollationInfo | null {
       return { collation: expr.collation, explicit: true };
     case "col":
       return expr.noCollation ? null : { collation: expr.collation, explicit: expr.collationExplicit === true };
+    case "derived_col":
+      return { collation: expr.collation, explicit: false };
     case "cast":
       return exprCollationInfo(expr.expr);
     case "unary":
@@ -555,6 +579,8 @@ export function exprCollationInfo(expr: BoundExpr): CollationInfo | null {
     case "scalar_subquery":
     case "exists_subquery":
       return null;
+    case "func":
+      return expr.usingColumn ? exprCollationInfo(expr.args[0]!) : findExplicitCollation(expr);
     default:
       return findExplicitCollation(expr);
   }
@@ -582,6 +608,7 @@ function explicitCollationIn(expr: BoundExpr): CollationInfo | null {
   if (expr.kind === "col") {
     return expr.collationExplicit && !expr.noCollation ? { collation: expr.collation, explicit: true } : null;
   }
+  if (expr.kind === "derived_col") return null;
   if (expr.kind === "cast" || (expr.kind === "unary" && expr.op === "+")) return explicitCollationIn(expr.expr);
   if (expr.kind === "scalar_subquery" || expr.kind === "exists_subquery") return null;
   return findExplicitCollation(expr);
@@ -722,6 +749,10 @@ export function exprEquals(a: BoundExpr, b: BoundExpr): boolean {
     case "collate": {
       const bc = b as typeof a;
       return a.collation === bc.collation && exprEquals(a.expr, bc.expr);
+    }
+    case "derived_col": {
+      const bd = b as typeof a;
+      return a.affinity === bd.affinity && a.collation === bd.collation && exprEquals(a.expr, bd.expr);
     }
     case "is_null": {
       const bi = b as typeof a;

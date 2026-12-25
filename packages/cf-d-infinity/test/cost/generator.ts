@@ -797,7 +797,8 @@ class Gen {
 
   /** まだない鍵。文ごとに違い、詰め物とも重ならない。 */
   freshKey(t: Table, k: number): Row {
-    const n = 200 + this.serial * 10 + k;
+    // 整数の鍵は詰め物より上に置く。詰め物の鍵は 1000 から続くので、下に置くと文の番号が大きくなったときに重なる。
+    const n = 500_000 + this.serial * 10 + k;
     if (t.pkCols.length === 1)
       return { id: t.keyKind === "int" ? String(n) : quote(`m${pad(n, 7)}`), ...(t.parent ? { p: this.value(t, "p") } : {}) };
     if (t.parent2)
@@ -857,7 +858,9 @@ class Gen {
     return this.done(`INSERT INTO ${t.name} (${cols.join(", ")}) SELECT ${exprs.join(", ")} FROM ${t.name} ${a} WHERE ${w.sql}`, "insert", false);
   }
 
-  done(sql: string, kind: Stmt["kind"], ordered: boolean, earlyStop?: Stmt["earlyStop"]): Stmt {
+  done(text: string, kind: Stmt["kind"], ordered: boolean, earlyStop?: Stmt["earlyStop"]): Stmt {
+    // 手元の SQLite (3.51 系) は、WHERE の EXISTS を結合に直すとき OFFSET を読み飛ばさない誤りがある。その組合せは作らない。
+    const sql = / EXISTS \(/.test(text) ? text.replace(/ OFFSET \d+$/, "") : text;
     return { sql, kind, ordered, ...(earlyStop ? { earlyStop } : {}), tags: [...this.tags].sort(), draws: [...this.d.used] };
   }
 }

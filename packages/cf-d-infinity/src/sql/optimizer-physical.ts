@@ -258,14 +258,19 @@ function isSelectiveOuter(physical: PhysicalPlan): boolean {
     case "table_func":
       return isSelectiveOuter(physical.input);
     case "hash_join":
+      if (physical.joinType === "FULL") return isSelectiveOuter(physical.left) && isSelectiveOuter(physical.right);
       return (
         isSelectiveOuter(physical.left) ||
         (physical.joinType === "INNER" && isSelectiveOuter(physical.right))
       );
-    case "nested_loop_join":
+    // 集約と窓は、入力より多くの行を出さない。GROUP BY のない集約は、いつも 1 行。
     case "hash_agg":
+      return !physical.hasGroupBy || isSelectiveOuter(physical.input);
     case "window":
+      return isSelectiveOuter(physical.input);
     case "compound":
+      return isSelectiveOuter(physical.left) && (physical.op === "INTERSECT" || physical.op === "EXCEPT" || isSelectiveOuter(physical.right));
+    case "nested_loop_join":
       return false;
     // 展開する行は少しずつ来る。再帰の全体は、始まりが絞れていれば木の一部だけを辿る。
     case "working_scan":
@@ -485,7 +490,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
       const right = lowerToPhysical(plan.right, opts, false);
       const cond = plan.condition ? physExpr(plan.condition) : undefined;
 
-      if (!disable && cond && (plan.joinType === "INNER" || plan.joinType === "LEFT")) {
+      if (!disable && cond && plan.joinType !== "CROSS") {
         const leftWidth = left.schema.length;
         const leftKeys: BoundExpr[] = [];
         const rightKeys: BoundExpr[] = [];
@@ -525,7 +530,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
 
         if (leftKeys.length > 0) {
           const tryLookupRight = (): PhysicalPlan | null =>
-            lookupRightScan(plan.right, right, physExpr, {
+            plan.joinType === "FULL" ? null : lookupRightScan(plan.right, right, physExpr, {
               joinType: plan.joinType as "INNER" | "LEFT",
               left,
               leftKeys,
@@ -609,8 +614,8 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
           return {
             kind: "hash_join",
             joinType: plan.joinType,
-            // INNER / LEFT でも左が空なら右を一切構築・走査しない (DINF-R1)。
-            lazyBuild: true,
+            // INNER / LEFT でも左が空なら右を一切構築・走査しない (DINF-R1)。FULL は左が空でも右の行を出す。
+            lazyBuild: plan.joinType !== "FULL",
             left,
             right,
             leftKeys,

@@ -404,6 +404,10 @@ export class SqlEngine {
         return { columns: [], rows: [] };
       }
 
+      case "maintenance":
+        if (stmt.vacuum && this.activeTxn) throw new SqlError("cannot VACUUM from within a transaction");
+        return { columns: [], rows: [] };
+
       case "explain": {
         const exp = this.formatExplain(stmt.inner, params);
         const lines = stmt.queryPlan

@@ -85,7 +85,9 @@ export interface ColumnSchema {
   readonly collation: Collation;
   readonly notNull: boolean;
   readonly defaultValue: SqlValue; // 列の affinity 適用済み正規化値 (ADD COLUMN 時の旧行補完にもそのまま使う)
-  readonly defaultExpr?: DefaultExprSpec; // あれば defaultValue は NULL (ADD COLUMN では付けられない)
+  readonly defaultExpr?: DefaultExprSpec; // あれば defaultValue は NULL (ADD COLUMN では、空の表にだけ付けられる)
+  /** DEFAULT を書いたままの文面 (PRAGMA table_info の dflt_value)。この欄ができる前の版のカタログにはない。 */
+  readonly defaultText?: string;
   readonly generated?: GeneratedColumnSpec; // あれば defaultValue は NULL
 }
 
@@ -119,6 +121,10 @@ export interface IndexSchema {
   readonly keyColumns: readonly IndexColumnSpec[];
   /** 部分索引 (`CREATE [UNIQUE] INDEX ... WHERE`) の束縛済み述語 (対象表の物理 `slotIndex` を参照)。 */
   readonly whereExpr?: BoundExpr;
+  /** `sqlite_master` の sql。自動索引と、この欄ができる前の版のカタログにはない (sql/schema-text.ts が定義から作る)。 */
+  readonly sql?: string;
+  /** `sqlite_master` の rowid。表・索引・VIEW を通した作成の順 (SQLite と同じく、今ある最大 + 1)。 */
+  readonly schemaRowid?: number;
   /** `whereExpr` の、書いたままの文面。この項目ができる前に作った索引にはない。 */
   readonly whereText?: string;
 }
@@ -151,7 +157,18 @@ export interface TableSchema {
    * 表の作成時の索引 (`uniqueIndexes`) は消せず後から作る索引は後ろに付くので、この数は表の生涯を通じて変わらない。
    */
   readonly pkConstraintOrder?: number;
+  /** `sqlite_master` の sql と rowid。`IndexSchema` の同じ欄と同じ。 */
+  readonly sql?: string;
+  readonly schemaRowid?: number;
   readonly checks?: readonly CheckConstraintSpec[];
+}
+
+/** VIEW。定義は文面だけを持ち、読む文を束縛するたびに、その時点のカタログで展開する (SQLite と同じ)。 */
+export interface ViewSchema {
+  readonly name: string;
+  /** `CREATE VIEW ...`。 */
+  readonly sql: string;
+  readonly schemaRowid: number;
 }
 
 export interface CatalogSnapshot {
@@ -159,6 +176,11 @@ export interface CatalogSnapshot {
   readonly tablesById: ReadonlyMap<number, TableSchema>;
   /** key は asciiFold(tableName) */
   readonly tablesByFoldedName: ReadonlyMap<string, TableSchema>;
+  /** key は asciiFold(viewName)。VIEW が 1 つもなければ省く。 */
+  readonly viewsByFoldedName?: ReadonlyMap<string, ViewSchema>;
+  /** `PRAGMA user_version` と `PRAGMA application_id` の値。書いていなければ 0。 */
+  readonly userVersion?: number;
+  readonly applicationId?: number;
 }
 
 // ---- 2b. MetaDO への型付き DDL ミューテーション ----
@@ -171,6 +193,7 @@ export interface NewColumnSpec {
   readonly notNull: boolean;
   readonly defaultValue: SqlValue;
   readonly defaultExpr?: DefaultExprSpec;
+  readonly defaultText?: string;
   readonly generated?: GeneratedColumnSpec;
 }
 
@@ -209,6 +232,8 @@ export type CatalogDdlMutation =
       readonly checks?: readonly CheckConstraintSpec[];
       /** FTS5 仮想表のときだけ設定される。 */
       readonly fts?: FtsTableSpec;
+      /** SQLite が `sqlite_master` に持つ形の文面。省けば定義から作る。create_index の sql も同じ。 */
+      readonly sql?: string;
     }
   | {
       readonly kind: "drop_table";
@@ -221,9 +246,20 @@ export type CatalogDdlMutation =
       readonly newName: string;
     }
   | {
+      readonly kind: "rename_column";
+      readonly tableName: string;
+      readonly oldName: string;
+      readonly newName: string;
+      /** newName を引用符で囲んで書いたか。書き換えた文面でも同じに書く。 */
+      readonly quoted: boolean;
+    }
+  | { readonly kind: "drop_column"; readonly tableName: string; readonly columnName: string }
+  | {
       readonly kind: "add_column";
       readonly tableName: string;
       readonly column: NewColumnSpec;
+      /** 足す列の定義の文面。省けば表の文面を定義から作り直す。 */
+      readonly columnSql?: string;
       /**
        * 行に束縛した式を持つときだけ: 束縛した時の表。適用する時に別の表になっていたり列が増えていたりすれば、`slotIndex` が
        * ずれるので、束縛からやり直させる (StaleSchemaError)。
@@ -232,6 +268,11 @@ export type CatalogDdlMutation =
       readonly checks?: readonly CheckConstraintSpec[];
       /** 既にある行が新しい制約を満たすかを、行を読んで確かめること。式だけで決まるなら付けない。 */
       readonly verifyRows?: boolean;
+      /**
+       * 表が空のときだけ足せる列 (既定値のない NOT NULL、時刻に依る DEFAULT など) を、行のある表で断る文言。空かどうかも行を読んで
+       * 決めるので、verifyRows と一緒に付ける。
+       */
+      readonly requireEmpty?: string;
     }
   | {
       readonly kind: "create_index";
@@ -243,12 +284,21 @@ export type CatalogDdlMutation =
       readonly kind_: IndexKind;
       readonly columns: readonly NewIndexColumnRef[];
       readonly whereExpr?: BoundExpr;
+      readonly sql?: string;
       readonly whereText?: string;
     }
   | {
       readonly kind: "drop_index";
       readonly name: string;
       readonly ifExists: boolean;
+    }
+  | { readonly kind: "create_view"; readonly name: string; readonly ifNotExists: boolean; readonly sql: string }
+  | { readonly kind: "drop_view"; readonly name: string; readonly ifExists: boolean }
+  | {
+      /** `PRAGMA user_version = N` と `PRAGMA application_id = N`。SQLite と同じく取引に従い、ROLLBACK で戻る。 */
+      readonly kind: "set_header";
+      readonly field: "userVersion" | "applicationId";
+      readonly value: number;
     };
 
 // ---- 3. RegionDO 同期 MVCC 読取面 & Coprocessor 拡張点 ----
@@ -269,6 +319,11 @@ export interface CoprocessorPlanBase {
   readonly outputTypes: readonly ColumnType[];
   /** true のとき複数 Region を逆順 (endKey 降順) に巡回し、Region 内も降順走査する。 */
   readonly reverse?: boolean;
+  /**
+   * 読む側が途中で止めることの多い走査 (索引の順に読み、上位 K 件が揃えば止まる) の、最初のページの行数。
+   * 指定があれば、先読みをせず、ページを 4 倍ずつ大きくしながら読む。読み過ぎを最初のページまでに抑える。
+   */
+  readonly pageRows?: number;
 }
 
 export interface CoprocessorExecResult {
@@ -347,7 +402,8 @@ export interface TxnHandle {
    */
   scanKv(
     span: KeySpan,
-    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean },
+    /** pageRows: 途中で止まることの多い走査の、最初のページの行数 (`CoprocessorPlanBase.pageRows` と同じ)。 */
+    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean; pageRows?: number },
   ): AsyncIterable<KvEntry>;
 
   /**

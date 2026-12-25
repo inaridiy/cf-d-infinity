@@ -48,6 +48,7 @@ import {
   type LogicalPlan,
   type OutputColumn,
 } from "./plan";
+import { writableTable } from "./schema-relations";
 
 /** RETURNING の列は、文が付けた別名ではなく実際の表名で修飾する (SQLite と同じ)。 */
 function bindReturningClause(returningNode: Node, table: TableSchema, state: BindState): BoundReturningSpec {
@@ -280,8 +281,7 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
     targetTableNode = targetTableNode.expr;
   }
   const { name: tableName } = unwrapSchemaObject(targetTableNode);
-  const table = activeState.catalog.tablesByFoldedName.get(asciiFold(tableName));
-  if (!table) throw new SqlError(`no such table: ${tableName}`);
+  const table = writableTable(tableName, activeState.catalog);
   if (table.fts && upsertNodes.length > 0) {
     throw new SqlError(`UPSERT not implemented for virtual table "${table.name}"`);
   }
@@ -480,8 +480,7 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
     targetNode = targetNode.expr;
   }
   const { name: tableName } = unwrapSchemaObject(targetNode);
-  const table = activeState.catalog.tablesByFoldedName.get(asciiFold(tableName));
-  if (!table) throw new SqlError(`no such table: ${tableName}`);
+  const table = writableTable(tableName, activeState.catalog);
   if (table.fts && returningClause) {
     throw new SqlError("UPDATE RETURNING is not available on virtual tables");
   }
@@ -593,8 +592,7 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
     targetNode = targetNode.expr;
   }
   const { name: tableName } = unwrapSchemaObject(targetNode);
-  const table = activeState.catalog.tablesByFoldedName.get(asciiFold(tableName));
-  if (!table) throw new SqlError(`no such table: ${tableName}`);
+  const table = writableTable(tableName, activeState.catalog);
   if (table.fts && returningClause) {
     throw new SqlError("DELETE RETURNING is not available on virtual tables");
   }

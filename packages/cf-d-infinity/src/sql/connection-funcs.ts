@@ -33,7 +33,7 @@ export function isFixedInStatement(name: string, ctx: EvalContext): boolean {
 /** 呼ぶたびに値の変わる関数を、副問い合わせの外に持つ式か。 */
 export const isVolatile = (e: BoundExpr): boolean => someExpr(e, (n) => n.kind === "func" && VOLATILE_FUNCS.has(n.name));
 
-const readsConnection = (e: BoundExpr): boolean =>
+export const readsConnection = (e: BoundExpr): boolean =>
   someExpr(e, (n) => n.kind === "func" && (VOLATILE_FUNCS.has(n.name) || CONNECTION_FUNCS.has(n.name)));
 
 /** Region (Coprocessor) が、行と引数だけから評価できる式か。副問い合わせ・外側の行・接続の状態・乱数は Worker にしかない。 */

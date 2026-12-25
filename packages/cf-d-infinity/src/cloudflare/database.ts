@@ -133,7 +133,7 @@ export class DinfDatabase extends WorkerEntrypoint<DinfEnv> {
   }
   /**
    * 表の名前 (名前の順)。MetaDO から読み直したカタログを使うので、他の Worker の DDL も借用の期限を待たずに見える。
-   * D∞ は sqlite_master を持たないので、表の一覧はここで返す (`cf-d-infinity tables`。列と索引は PRAGMA で読める)。
+   * `SELECT name FROM sqlite_master` は借用中の写しを読むので、他の Worker の直前の DDL を見落とすことがある。
    */
   tables(): Promise<Envelope<string[]>> {
     return enveloped(async () => {

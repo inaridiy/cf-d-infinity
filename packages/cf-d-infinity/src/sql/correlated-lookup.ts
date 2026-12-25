@@ -116,6 +116,7 @@ function bindKeys(plan: LogicalPlan, allKeys: readonly OuterKey[], bound: Set<Bo
     case "filter":
       return { ...plan, input: bindKeys(plan.input, keys, bound) };
     case "join": {
+      if (plan.joinType === "FULL") return plan;
       const w = plan.left.schema.length;
       const left = bindKeys(plan.left, keys.filter((k) => readsOnly(k, (i) => i < w)), bound);
       if (plan.joinType === "LEFT") return { ...plan, left };
@@ -155,7 +156,7 @@ function bindFilter(plan: Extract<LogicalPlan, { kind: "filter" }>): LogicalPlan
 }
 
 function bindJoin(plan: Extract<LogicalPlan, { kind: "join" }>): LogicalPlan {
-  if (!plan.condition) return plan;
+  if (!plan.condition || plan.joinType === "FULL") return plan;
   const conjuncts = splitConjuncts(plan.condition);
   const keys = outerKeysOf(conjuncts);
   const w = plan.left.schema.length;
@@ -227,6 +228,7 @@ function outerRowBound(plan: LogicalPlan): number {
     case "aggregate":
       return plan.hasGroupBy ? outerRowBound(plan.input) : 1;
     case "join":
+      if (plan.joinType === "FULL") return Infinity;
       // LEFT JOIN は、右が 0 行でも左の行を残す。
       return outerRowBound(plan.left) * Math.max(1, outerRowBound(plan.right));
     case "table_func":

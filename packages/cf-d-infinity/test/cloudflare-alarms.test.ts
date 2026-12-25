@@ -578,7 +578,7 @@ describe("DO SQLite と R2 の差し替え口", () => {
     const db = c.d1();
     await seedRows(c, db, 40);
     expect(await c.go(() => db.prepare("SELECT count(*) AS n, sum(v) AS s FROM t").first())).toEqual({ n: 40, s: 780 });
-    expect(await c.go(() => db.prepare("SELECT k FROM t WHERE id = 3").first("k"))).toEqual(new Uint8Array([2]));
+    expect(await c.go(() => db.prepare("SELECT k FROM t WHERE id = 3").first("k"))).toEqual([2]); // D1 は BLOB を数の配列で返す
   });
 
   it("cloudflareR2: 一時的な失敗だけを送り直し、尽きたら retryable を付けて投げる", async () => {

@@ -295,6 +295,7 @@ export function evalExprSync(
       return readColumnFromRow(expr, row, ctx);
 
     case "collate":
+    case "derived_col":
       return evalExprSync(expr.expr, row, ctx);
 
     case "is_null": {
@@ -479,6 +480,7 @@ export async function evalExprAsync(
 
   switch (expr.kind) {
     case "collate":
+    case "derived_col":
       return evalExprAsync(expr.expr, row, ctx);
 
     case "is_null": {

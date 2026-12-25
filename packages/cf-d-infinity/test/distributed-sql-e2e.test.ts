@@ -193,19 +193,15 @@ describe("4 Region SimCluster 上の sqllogictest 厳密差分 (時計ずれ・m
     expect(four.queries).toBe(67);
   });
 
-  it("VIEW / TRIGGER / REINDEX は構文だけで静的に unsupported: となり、1 Region と 4 Region で同じ", async () => {
-    for (const fixture of [
-      "evidence/slt_lang_createview.test",
-      "evidence/slt_lang_createtrigger.test",
-      "evidence/slt_lang_reindex.test",
-    ]) {
+  it("TRIGGER は構文だけで静的に unsupported: となり、1 Region と 4 Region で同じ", async () => {
+    for (const fixture of ["evidence/slt_lang_createtrigger.test"]) {
       const one = summarize((await sltOnCluster(fixture, 1)).report);
       const four = summarize((await sltOnCluster(fixture, 4)).report);
       expect(four, fixture).toEqual(one);
       expect(four.statementFailures, fixture).toBeGreaterThan(0);
       expect(four.strictMismatches, fixture).toBe(0);
       for (const [why] of four.errors)
-        expect(why, fixture).toMatch(/^statement failed unexpectedly: unsupported: |^query error: no such table: view/);
+        expect(why, fixture).toMatch(/^statement failed unexpectedly: unsupported: /);
     }
   });
 });

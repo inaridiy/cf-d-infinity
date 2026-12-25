@@ -9,7 +9,7 @@
 //     * BLOB バイト列をそのまま保持する
 // - テスト専用 (`src/` からは決して参照しない)。
 
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { DatabaseSync, type DatabaseSyncOptions, type SQLInputValue } from "node:sqlite";
 import { bytesEqual } from "../../src/codec/key";
 import { Scanner } from "../../src/sql/lexer";
 import { compareValues, storageClassOf, typeofValue, type SqlValue } from "../../src/value";
@@ -117,12 +117,8 @@ function hasMultipleStatements(sql: string): boolean {
 export class SqliteOracle implements SqlEngine {
   readonly db: DatabaseSync;
 
-  /** `doubleQuotedStrings` は、二重引用符の文字列を受ける SQLite (libSQL と CLI の既定) に合わせるとき true にする。 */
-  constructor(filename = ":memory:", opts: { readonly doubleQuotedStrings?: boolean } = {}) {
-    this.db = new DatabaseSync(filename, {
-      readBigInts: true,
-      enableDoubleQuotedStringLiterals: opts.doubleQuotedStrings ?? false,
-    });
+  constructor(filename = ":memory:", options: DatabaseSyncOptions = {}) {
+    this.db = new DatabaseSync(filename, { ...options, readBigInts: true });
   }
 
   close(): void {

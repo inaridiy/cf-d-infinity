@@ -767,6 +767,8 @@ class IndexScanOperator implements BatchOperator {
  * 束ねて Region ごとに 1 RPC で読む (DistributedTxnHandle の 1 RPC あたりの上限と揃える)。
  */
 export const INDEX_LOOKUP_BATCH_SIZE = 256;
+/** 上位 K 件で止まる索引引きが、索引の項目を K より余分に読む行数の下限。 */
+const INDEX_LOOKUP_SPARE_ROWS = 4;
 
 /**
  * 索引区間群または unique 厳密点キー列から、対応する本体データ行キー (`d/...`) を走査順に返す共有ストリーム。
@@ -784,8 +786,8 @@ async function* streamIndexDataKeys(
   rt: ExecRuntime,
   exactLimit?: number,
   pointWindow = INDEX_LOOKUP_BATCH_SIZE,
-  /** 上位がこの行数で止まる見込み。残余条件で落ちる行があれば、続きを普通のページで読む。 */
-  firstPageRows?: number,
+  /** 途中で止まることの多い走査の、最初のページの行数 (CoprocessorPlanBase.pageRows)。 */
+  pageRows?: number,
 ): AsyncGenerator<Uint8Array> {
   if (exactLimit !== undefined && exactLimit <= 0) return;
   let remaining = exactLimit;
@@ -815,8 +817,7 @@ async function* streamIndexDataKeys(
       exactHeaderMatched,
       outputSlots: [],
       reverse,
-      ...(exactLimit !== undefined ? { limit: exactLimit } : {}),
-      ...(firstPageRows !== undefined ? { firstPageRows } : {}),
+      ...(exactLimit !== undefined ? { limit: exactLimit } : pageRows !== undefined ? { pageRows } : {}),
       maxMemoryBytes: rt.maxMemoryBytes,
       params: rt.params,
       nowMs: rt.nowMs,
@@ -839,7 +840,7 @@ async function* streamIndexDataKeys(
   for (let i = 0; i < spans.length; i++) {
     const sp = reverse ? spans[spans.length - 1 - i]! : spans[i]!;
     const scanOpts =
-      remaining !== undefined && exactHeaderMatched ? { reverse, limit: remaining } : { reverse };
+      remaining !== undefined && exactHeaderMatched ? { reverse, limit: remaining } : { reverse, ...(pageRows !== undefined ? { pageRows } : {}) };
     for await (const entry of rt.txn.scanKv(sp, scanOpts)) {
       if (!exactHeaderMatched && index.kind === "local") {
         if (!matchesDataHeader(entry.key, table.tableId, index.indexId)) continue;
@@ -854,6 +855,8 @@ class IndexLookupOperator implements BatchOperator {
   private keyIter: AsyncGenerator<Uint8Array> | null = null;
   private pendingPairs: { readonly key: Uint8Array; readonly value: Uint8Array; readonly estBytes: number }[] = [];
   private readonly ctx: EvalContext;
+  /** これまでに本体を読んだ回数。上位 K 件のヒントで束を小さく始めたとき、束を広げるのに使う。 */
+  private pulls = 0;
 
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "index_lookup" }>,
@@ -866,6 +869,7 @@ class IndexLookupOperator implements BatchOperator {
     if (this.keyIter) await this.keyIter.return(undefined);
     this.keyIter = null;
     this.pendingPairs = [];
+    this.pulls = 0;
   }
 
   /** 索引を走査順に進め、当たった行キーを最大 max 件集める。空なら索引の終わり。 */
@@ -880,9 +884,10 @@ class IndexLookupOperator implements BatchOperator {
         this.plan.reverse,
         this.rt,
         this.plan.exactLimit,
-        undefined,
-        // 残余条件で数行落ちても 1 ページで済むように、要る数より少し多く取る。
-        this.plan.topKHint !== undefined ? this.plan.topKHint + (this.plan.topKHint >> 2) + 4 : undefined,
+        INDEX_LOOKUP_BATCH_SIZE,
+        // 上位 K 件で止まる走査は、索引の項目を先読みしない。残余の条件で数行落ちても 1 ページで済むように少し多く取り、
+        // 足りなければ続きのページを 4 倍ずつ大きくするので、読む行は K に比例する。
+        this.plan.topKHint !== undefined ? this.plan.topKHint + (this.plan.topKHint >> 2) + INDEX_LOOKUP_SPARE_ROWS : undefined,
       );
     }
     const keys: Uint8Array[] = [];
@@ -903,12 +908,19 @@ class IndexLookupOperator implements BatchOperator {
       (this.plan.topKHint !== undefined
         ? Math.max(1, this.plan.topKHint + 1)
         : INDEX_LOOKUP_BATCH_SIZE);
-    const batchTarget = Math.min(DEFAULT_BATCH_SIZE, hintBatchCap);
+    // 上位 K 件のヒントがあれば、K 行そろったところで一度返す (上の TopN が、足りるかどうかを決める)。
+    const batchTarget = Math.min(DEFAULT_BATCH_SIZE, this.plan.exactLimit ?? Math.max(1, this.plan.topKHint ?? INDEX_LOOKUP_BATCH_SIZE));
     while (rows.length < batchTarget && (rows.length === 0 || emittedBytes < budget)) {
       if (this.pendingPairs.length === 0) {
         // 本体行の batchGet 自体は Region 側 1 MiB 応答上限と TOAST ポインタ (29B) で小さく収まるため、
         // 小行 256 件 (または上位 TopN の有界ヒント幅) を 1 RPC でまとめ読みしつつ、水和束 (sub) だけを budget 以下に切る。
-        const pullLimit = Math.min(INDEX_LOOKUP_BATCH_SIZE, hintBatchCap, batchTarget - rows.length);
+        // 残余の条件が行を落とすと、ヒントの件数ちょうどでは足りず、足りない分を 1 件ずつ読み足す往復が続く。
+        // 読むたびに束を倍にして、往復の数を、読む行の数の対数に抑える (読み過ぎは高々 2 倍)。
+        const pullLimit =
+          this.plan.exactLimit !== undefined || this.plan.topKHint === undefined
+            ? Math.min(INDEX_LOOKUP_BATCH_SIZE, hintBatchCap, batchTarget - rows.length)
+            : Math.min(INDEX_LOOKUP_BATCH_SIZE, hintBatchCap * 2 ** Math.min(this.pulls, 8));
+        this.pulls++;
         const dataKeys = await this.pullDataKeys(pullLimit);
         if (dataKeys.length === 0) break;
         const rawRows = await this.rt.txn.batchGet(dataKeys);
@@ -1738,6 +1750,8 @@ class HashBuild {
   readonly hashTable = new Map<string, HashBuildEntry[]>();
   /** ANTI_NULL_AWARE: 相関の鍵だけで引く表 (IN 値が NULL の行も含む)。 */
   readonly corrTable = new Map<string, HashBuildEntry[]>();
+  /** FULL: 鍵が NULL で表に入らない行も含む、右の全部の行。 */
+  readonly all: HashBuildEntry[] = [];
 }
 
 class HashJoinOperator implements BatchOperator {
@@ -1752,6 +1766,9 @@ class HashJoinOperator implements BatchOperator {
   private readonly ctx: EvalContext;
   private readonly maxBytes: number;
   private readonly semi: boolean;
+  /** FULL: 左のどれかの行と一致した右の行。左を読み切ったら、残りを左を NULL にして出す。 */
+  private readonly matchedRight = new Set<HashBuildEntry>();
+  private rightEmitted = false;
   /** lazyBuild で先に読んだ左の 1 バッチ。 */
   private pendingLeft: Batch | null = null;
 
@@ -1774,6 +1791,8 @@ class HashJoinOperator implements BatchOperator {
     this.built = kept !== undefined;
     this.outBuf = [];
     this.outCursor = 0;
+    this.matchedRight.clear();
+    this.rightEmitted = false;
     this.pendingLeft = null;
     await this.leftOp.open();
     await this.rightOp.open();
@@ -1822,9 +1841,13 @@ class HashJoinOperator implements BatchOperator {
           const aff = this.plan.keyAffinities[i]!;
           normKeys[i] = coerceHashJoinSide(v, aff.right, aff.left);
         }
-        // 相関の鍵が NULL の行はどの左の行とも一致しない (`=` が NULL)。
-        if (corrNull) continue;
+        // 鍵が NULL の行はどの左の行とも一致しない (`=` が NULL)。
+        if (corrNull) {
+          if (this.plan.joinType === "FULL") this.build.all.push({ row: rRow, keys: [], inNull: false });
+          continue;
+        }
         const entry: HashBuildEntry = { row: keepRows ? rRow : null, keys: rawKeys, inNull };
+        if (this.plan.joinType === "FULL") this.build.all.push(entry);
         if (!keepRows) charge(estimateRowBytes(rawKeys));
         if (nullAware) {
           const cKey = tupleHashKey(normKeys.slice(0, corrLen), this.plan.keyCollations.slice(0, corrLen));
@@ -1921,6 +1944,7 @@ class HashJoinOperator implements BatchOperator {
                 if (ok !== true) continue;
               }
               matchedAny = true;
+              if (joinType === "FULL") this.matchedRight.add(cand);
               if (this.semi) break;
               this.outBuf.push(combined);
             }
@@ -1930,10 +1954,15 @@ class HashJoinOperator implements BatchOperator {
           if (matchedAny) this.outBuf.push(lRow);
         } else if (joinType === "ANTI") {
           if (!matchedAny) this.outBuf.push(lRow);
-        } else if (!matchedAny && joinType === "LEFT") {
+        } else if (!matchedAny && (joinType === "LEFT" || joinType === "FULL")) {
           this.outBuf.push([...lRow, ...nullRight]);
         }
       }
+    }
+    if (joinType === "FULL" && !this.rightEmitted && this.outBuf.length - this.outCursor < DEFAULT_BATCH_SIZE) {
+      this.rightEmitted = true;
+      const nullLeft: SqlValue[] = Array.from({ length: this.plan.left.schema.length }, () => null);
+      for (const e of this.build.all) if (!this.matchedRight.has(e)) this.outBuf.push([...nullLeft, ...e.row!]);
     }
 
     const avail = this.outBuf.length - this.outCursor;
@@ -1974,6 +2003,9 @@ class HashJoinOperator implements BatchOperator {
 class NestedLoopJoinOperator implements BatchOperator {
   private rightRows: SqlValue[][] = [];
   private rightLoaded = false;
+  /** FULL: 左のどれかの行と一致した右の行。左を読み切ったら、残りを左を NULL にして出す。 */
+  private readonly matchedRight = new Set<SqlValue[]>();
+  private rightEmitted = false;
   private leftOp: BatchOperator;
   private rightOp: BatchOperator;
   private outBuf: SqlValue[][] = [];
@@ -1999,6 +2031,8 @@ class NestedLoopJoinOperator implements BatchOperator {
     const kept = this.shared?.get(this.plan) as SqlValue[][] | undefined;
     this.rightRows = kept ?? [];
     this.rightLoaded = kept !== undefined;
+    this.matchedRight.clear();
+    this.rightEmitted = false;
     this.outBuf = [];
     this.outCursor = 0;
     await this.leftOp.open();
@@ -2043,12 +2077,19 @@ class NestedLoopJoinOperator implements BatchOperator {
             if (ok !== true) continue;
           }
           matchedAny = true;
+          if (this.plan.joinType === "FULL") this.matchedRight.add(rRow);
           this.outBuf.push(combined);
         }
-        if (!matchedAny && this.plan.joinType === "LEFT") {
+        if (!matchedAny && (this.plan.joinType === "LEFT" || this.plan.joinType === "FULL")) {
           this.outBuf.push([...lRow, ...nullRight]);
         }
       }
+    }
+    if (this.plan.joinType === "FULL" && !this.rightEmitted && this.outBuf.length - this.outCursor < DEFAULT_BATCH_SIZE) {
+      this.rightEmitted = true;
+      await this.loadRight(); // 左に行がなくても、右の行は全て出る。
+      const nullLeft: SqlValue[] = Array.from({ length: this.plan.left.schema.length }, () => null);
+      for (const r of this.rightRows) if (!this.matchedRight.has(r)) this.outBuf.push([...nullLeft, ...r]);
     }
 
     const avail = this.outBuf.length - this.outCursor;
@@ -2441,6 +2482,11 @@ class TopNOperator implements BatchOperator {
             return true;
           }
           state.feedRow(row, keys);
+          if (presortedKeys === this.plan.orderBy.length && state.isFull()) {
+            // 全ての項の順に並んだ入力では、上位が埋まった時点で答えが決まる。次の行を見るために読み足さない。
+            await this.childOp.close();
+            return true;
+          }
         }
       }
     }

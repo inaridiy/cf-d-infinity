@@ -153,7 +153,8 @@ export interface WindowCall {
 }
 
 export type CompoundOp = "UNION" | "UNION ALL" | "INTERSECT" | "EXCEPT";
-export type JoinType = "INNER" | "LEFT" | "CROSS";
+/** RIGHT は左右を入れ替えた LEFT になる (binder-join.ts)。 */
+export type JoinType = "INNER" | "LEFT" | "CROSS" | "FULL";
 /**
  * 準結合の種類 (相関副問い合わせの非相関化で作る)。出力は左の行だけ。
  * - SEMI: 鍵の一致する右の行が 1 つでもあれば左の行を 1 回出す (EXISTS / IN)。
@@ -403,8 +404,6 @@ export interface V2CoprocessorPlan extends CoprocessorPlanBase {
   readonly partialAgg?: CoprocessorPartialAggSpec;
   readonly topN?: CoprocessorTopNSpec;
   readonly limit?: number;
-  /** 最初のページで返す行数の上限。上位の LIMIT で早く止まる見込みのとき、要らない先読みをしない (続きのページは普通の大きさ)。 */
-  readonly firstPageRows?: number;
   readonly maxMemoryBytes?: number;
   readonly params: readonly SqlValue[];
   readonly nowMs?: number;
@@ -500,7 +499,7 @@ export type PhysicalPlan =
     }
   | {
       readonly kind: "hash_join";
-      readonly joinType: "INNER" | "LEFT" | SemiJoinType;
+      readonly joinType: "INNER" | "LEFT" | "FULL" | SemiJoinType;
       /** true なら左の最初の行を読んでから右を作る (左が空なら右を評価しない)。 */
       readonly lazyBuild?: boolean;
       readonly left: PhysicalPlan;
@@ -691,6 +690,8 @@ export interface BoundDeleteStmt {
 export type BoundStatement =
   | { readonly kind: "query"; readonly plan: LogicalPlan }
   | { readonly kind: "ddl"; readonly mutation: CatalogDdlMutation }
+  /** 受けるだけの保守の文 (maintenance-statements.ts)。vacuum は取引の中で誤りになる。 */
+  | { readonly kind: "maintenance"; readonly vacuum: boolean }
   | BoundInsertStmt
   | BoundUpdateStmt
   | BoundDeleteStmt
