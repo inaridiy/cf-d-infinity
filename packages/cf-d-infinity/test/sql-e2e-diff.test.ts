@@ -219,8 +219,23 @@ describe("SQL E2E differential tests vs strict SqliteOracle", () => {
     const client = new InMemTxnClient();
     const engine = new SqlEngine(client);
     await engine.run("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)");
+    await engine.run("CREATE VIEW w AS SELECT a FROM t");
+    await engine.run("CREATE VIRTUAL TABLE f USING fts5(a)");
 
+    // README の「断る SQL」と docs/overview.md の表に書いたもの。
     const unsupportedSqls = [
+      "CREATE TABLE c AS SELECT * FROM t",
+      "CREATE TRIGGER tr INSTEAD OF INSERT ON w BEGIN SELECT 1; END",
+      "SELECT * FROM sqlite_sequence",
+      "DELETE FROM sqlite_sequence WHERE name = 't'",
+      "UPDATE sqlite_sequence SET seq = 0",
+      "CREATE VIRTUAL TABLE vt USING fts5(x, prefix='2 3')",
+      "CREATE VIRTUAL TABLE vt USING fts5(x, columnsize=0)",
+      "CREATE VIRTUAL TABLE vt USING fts5(x, detail=none)",
+      "SELECT snippet(f, 0, '<', '>', '…', 8) FROM f WHERE f MATCH 'x'",
+      "SELECT highlight(f, 0, '<', '>') FROM f WHERE f MATCH 'x'",
+      "INSERT INTO f(f, rank) VALUES ('rank', 'bm25(10.0)')",
+      "VACUUM INTO 'x.db'",
       "CREATE TEMP TABLE tmp (x INT)",
       "CREATE VIRTUAL TABLE vt USING rtree(id, minX, maxX)",
       "CREATE VIRTUAL TABLE vt USING fts5(x, locale=1)",

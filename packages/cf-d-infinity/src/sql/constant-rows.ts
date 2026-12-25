@@ -8,7 +8,7 @@
 
 import type { Collation, SqlValue } from "../value";
 import { comparisonAffinity, exprAffinity, exprCollationInfo, exprContainsSubquery, exprHasOuterRef, resolveCollationPair, someExpr, type BoundExpr } from "./expr-ir";
-import { evalExprSync, toSqliteBool, type EvalContext } from "./expr";
+import { evalExprSync, passesSync, type EvalContext } from "./expr";
 import { isFixedInStatement } from "./connection-funcs";
 import { applyComparisonAffinity } from "./functions";
 import { valueHashKey } from "./aggregates";
@@ -37,7 +37,7 @@ function constantRows(plan: LogicalPlan, ctx: EvalContext, foldParams: boolean):
       return ok(plan.exprs) ? (constantRows(plan.input, ctx, foldParams)?.map((r) => evalRow(plan.exprs, r)) ?? null) : null;
     case "filter":
       return ok([plan.predicate])
-        ? (constantRows(plan.input, ctx, foldParams)?.filter((r) => toSqliteBool(evalExprSync(plan.predicate, r, ctx)) === true) ?? null)
+        ? (constantRows(plan.input, ctx, foldParams)?.filter((r) => passesSync(plan.predicate, r, ctx)) ?? null)
         : null;
     case "table_func": {
       if (plan.joinType === "LEFT" || !ok(plan.args)) return null;

@@ -42,10 +42,12 @@ counterexample against it. The other 39 orderings are exercised on the fixed cod
   There are no deadlocks. D∞ itself retries a conflict in an autocommit statement, a D1 or libSQL `batch`, and any other
   transaction that arrives in one request. An interactive transaction gets `SQLITE_BUSY`, and the application retries it.
 - **`UNIQUE` and secondary indexes that hold across Regions**, written in the same commit as the row.
-- **Full-text search (FTS5 subset + `bm25()` / `rank`)**, supporting `unicode61` (`remove_diacritics 0|1`) and
-  `trigram` (`case_sensitive 0|1`) with fixed SQLite 3.51.3 tables, `UNINDEXED` columns, boolean/phrase/prefix
-  (`*`)/initial (`^`)/concatenation (`+`)/column-filter (`col:`, `{...}:`, `-col:`)/`NEAR(..., N)` queries, written
-  atomically in the same 2PC commit as the row across `f/` keys (with 16 striped corpus-stats counters).
+- **The SQL that applications send.** `CHECK`, generated columns, `STRICT`, indexes on expressions, partial indexes,
+  views, `BEFORE` and `AFTER` triggers, upserts, `UPDATE … FROM`, recursive CTEs, window functions, row values, `RIGHT` and
+  `FULL` joins, the JSON and date functions, `sqlite_master` and the common `PRAGMA`s. The reference is SQLite 3.51,
+  down to the error messages.
+- **Full-text search**: FTS5 tables with every built-in tokenizer, external-content and contentless tables, `bm25()` and
+  `rank`. The index changes in the same commit as the row ([details](docs/overview.md#full-text-search-fts5)).
 - **Online schema changes.** `CREATE INDEX` and `DROP INDEX` (including `UNIQUE`) run without stopping writes.
   `CREATE TABLE`, `DROP TABLE`, `CREATE VIEW`, `DROP VIEW` and `ALTER TABLE` (`ADD`, `RENAME` and `DROP COLUMN`, `RENAME TO`)
   are published atomically and never rewrite rows.
@@ -162,7 +164,9 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   `P → L, R` split over the Service Binding, but automatic background split triggering by size or load is not wired yet
   (`DINF_INITIAL_ROUTES` can also pre-split the key space at first start).
 - **SQL that is refused**, always and with an `unsupported:` error:
-  - `INSTEAD OF` and `TEMP` triggers, `TEMP` views, virtual tables other than the `fts5` subset (`rtree`, external-content/prefix `fts5` options, and other tokenizers such as `porter`), `ATTACH`, `TEMP` tables;
+  - `INSTEAD OF` triggers, `TEMP` tables, views and triggers, `ATTACH`, and virtual tables other than `fts5`;
+  - the FTS5 options `prefix`, `columnsize` and `detail`, and the functions `snippet()` and `highlight()`;
+  - `OR FAIL` and `OR ROLLBACK`, and the `sqlite_sequence` table (`AUTOINCREMENT` itself works);
   - `CREATE TABLE … AS SELECT`;
   - `PRAGMA`s whose silent acceptance would mislead, such as `integrity_check` ([the table](docs/overview.md#schema-introspection-and-pragma)).
 
@@ -172,7 +176,12 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   D1, delete the children yourself in the same `batch()`. `PRAGMA foreign_key_check` lists rows without a parent.
 - **Row order.** Without `ORDER BY`, rows come back in no useful order, even from a small table on one Region: rows are
   spread by a hash of the primary key so that sequential keys do not pile up at one end of the key space. SQLite makes
-  no promise here either, but in practice returns rowid order, and code sometimes relies on it. Write the `ORDER BY`.
+  no promise here either, but in practice returns rowid order, and code sometimes relies on it. Write the `ORDER BY`. This
+  includes `LIMIT 1` (Drizzle's `findFirst()` returns some matching row, not the oldest), the lists that
+  `json_group_array` and `group_concat` build, and so the related rows that Drizzle's `with:` returns: give the relation
+  an `orderBy`.
+- **`DROP COLUMN` hides the values, it does not erase them.** They stay in storage until each row is next updated or
+  deleted. To erase them, run `UPDATE t SET a = a` over the table as well.
 - **Resource limits.** One commit's writes to one Region may be up to 16 MiB (multi-part WAL), a single TEXT/BLOB
   column up to 12 MiB (co-located TOAST), and an index key up to 64 KiB. One row-holding operator (hash aggregate,
   top-N, window, `RETURNING`) may use 32 MiB. A distributed query result may be 24 MiB.

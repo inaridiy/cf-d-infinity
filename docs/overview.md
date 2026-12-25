@@ -230,8 +230,13 @@ predicates) are derived from it. `RENAME TO`, `RENAME COLUMN` and `DROP COLUMN` 
 
 Rows are never rewritten. A renamed column keeps its ID and its place in the row. A dropped column leaves its place
 unused: the other places do not move, so rows written before the change are read as they are, and a column added later
-under the same name gets a new place and never shows the old values. The dropped value stays in storage until the row
-is next updated or deleted.
+under the same name gets a new place and never shows the old values.
+
+**`DROP COLUMN` does not erase the values.** It is a logical change, outside the bounded physical erasure described under
+[Storage on R2](#storage-on-r2): the dropped values, including those of large columns, stay in
+Durable Object storage and in R2 until each row is next updated or deleted. To erase them, rewrite every row after (or
+before) the `ALTER TABLE`, for example with `UPDATE t SET a = a`, in portions for a large table. The old versions are
+then erased within the usual bound. SQLite rewrites the table as part of `DROP COLUMN`.
 
 Two adjacent catalog versions never serve these changes together: they are published in one commit that every Region
 prepares and that closes the older version. A Worker that still holds the older version is refused, takes the new one and
@@ -277,8 +282,8 @@ and `ALTER TABLE` renames tables and columns inside trigger bodies.
 A trigger that updates one shared row (a counter, say) makes every writer of the table conflict on that row. SQLite has
 one writer at a time and does not show this.
 
-Differences from SQLite: a statement that fails uses up the automatic rowids it took, so later ones have gaps, as without
-triggers. `ALTER TABLE … RENAME TO` keeps `excluded.` in an `ON CONFLICT` clause of a trigger (SQLite replaces it with the
+Differences from SQLite: a row that is not inserted (the statement fails, or `DO UPDATE` runs instead) may use up an automatic
+rowid, so later ones have gaps, as without triggers. `ALTER TABLE … RENAME TO` keeps `excluded.` in an `ON CONFLICT` clause of a trigger (SQLite replaces it with the
 new table name, which changes what the trigger does).
 
 ## What is refused
@@ -342,7 +347,7 @@ valid, so it can miss another Worker's DDL for as long as the lease lasts; `Dinf
 newest catalog.
 
 Differences from SQLite: `rootpage` is only a distinct positive number (D∞ has no pages); there is no
-`sqlite_sequence` table and no rows for FTS5 shadow tables; a table created before the catalog stored the text shows a
+`sqlite_sequence` table (a statement that names it is refused) and there are no rows for FTS5 shadow tables; a table created before the catalog stored the text shows a
 statement rebuilt from its definition.
 
 A `PRAGMA` is one of three kinds. A real answer comes from the catalog and matches SQLite's columns and values. An
@@ -428,16 +433,21 @@ nothing, when the index is larger than the 32 MiB operator limit; that is about 
 one entry for each distinct term. For a larger table, run `'delete-all'` and then insert the rows in ranges, each in its
 own transaction: `INSERT INTO f(rowid, a, b) SELECT id, a, b FROM t WHERE id > ? AND id <= ?`.
 
-The options `contentless_unindexed=1`, `locale=1` and `tokendata=1` are refused, and so is `RETURNING` on a command.
+`'rebuild'` and `'delete-all'` are refused inside a trigger: the statement that fired it would go on writing to the old
+index. `CREATE TRIGGER` refuses a constant command, and the firing statement refuses one that is computed.
+
+The options `prefix`, `columnsize`, `detail`, `contentless_unindexed=1`, `locale=1` and `tokendata=1` are refused, and so
+are the functions `snippet()` and `highlight()`, a change of the `rank` configuration, and `RETURNING` on a command.
 
 Intentional SQLite differences (none depends on placement): (1) `ALTER TABLE <fts> RENAME TO <col>`
 when `<col>` matches an existing column is rejected up front with `vtable constructor failed` rather than succeeding and
 breaking subsequent queries; (2) `bm25()` scores only phrases in matching subtrees, so it does not reproduce SQLite's
 `fts5ExprPopulatePoslists` residue when an unmatched `NEAR(...)` appears under `OR`/`NOT` or when `NOT` has an empty
-left-hand side; (3) `Math.log` vs C `log()` can differ by up to `~2.2e-16` relative error (D∞ stays bit-identical
-across Region counts); and (4) when a statement removes values that were never indexed, SQLite's `database disk image is
+left-hand side, and a few other queries that combine `NEAR` or a prefix with `OR` or `NOT` get other scores too (the
+matching rows are the same); (3) `Math.log` vs C `log()` can differ by up to `~2.2e-16` relative error (D∞ stays bit-identical
+across Region counts); (4) when a statement removes values that were never indexed, SQLite's `database disk image is
 malformed` comes when the totals of the whole table fall below zero, while D∞ looks at those totals only when the counter
-of that row's stripe does.
+of that row's stripe does; and (5) `RETURNING rowid` of a rowid that the table chose gives that rowid, not SQLite's `-1`.
 
 ## Known differences from SQLite
 
@@ -461,6 +471,12 @@ Where SQL leaves the choice of a row open, SQLite takes the first one its plan h
 - A scalar subquery without `ORDER BY` that matches several rows returns one of them.
 - `INSERT … SELECT` without `ORDER BY` gives automatic rowids in the order of the source table's primary key, or of the
   index that narrows it. SQLite sometimes reads a covering index instead.
+
+A window `sum()` of integers fails with `integer overflow` when the sum of a frame does not fit in 64 bits. SQLite also
+fails when only its running sum does not fit, for example on rows it passes before the first frame starts.
+
+When `(a, b) IN (…)` finds no equal row and the right side brings its own collation (`COLLATE`, or a column), SQLite
+decides between 0 and `NULL` with the left side's collation. D∞ uses the collation of the comparison for both.
 
 `UPDATE t SET n = (SELECT r FROM numbered WHERE numbered.id = t.id)`, where `numbered` is a derived table or CTE with a
 window function, an aggregate, `DISTINCT` or `LIMIT` over `t`, computes `numbered` once, before the first row changes.
@@ -493,11 +509,26 @@ last digit of `sin`, `ln`, `pow` and other transcendental functions can differ, 
 is always valid Unicode, so bytes that are not valid UTF-8 become U+FFFD. Functions that stop at a NUL character inside a
 `TEXT` in SQLite may read past it.
 
-An expression can fail on some rows only, as `json_extract` does on a value that is not JSON. Which rows are evaluated
-depends on the plan in both databases. `AND` terms of one table are evaluated as written, and constant terms (a bound
-`NULL`, for example) before any row is read, as in SQLite. In a join, D∞ filters each table before joining it, and it
-computes the result columns before `LIMIT` cuts the rows, so it can report an error for a row that SQLite did not reach.
-Guard such a call with `CASE WHEN json_valid(x) THEN … END`.
+An expression can fail on some rows only, as `json_extract` does on a value that is not JSON. Conditions are evaluated from
+left to right and stop as in SQLite, so a guard written first (`json_valid(x) AND json_extract(x, …)`) protects the rest. A
+condition on one table that can fail does not fail a join for a row that the join or the other tables' conditions remove,
+and `json_each(x)` is not evaluated when a condition that does not depend on its rows (`json_valid(x)`) is false. A row that
+is written gets every error of its `CHECK`, index and generated-column expressions, except inside an `IN` list: D∞ stops at
+the first match, and does not read the list when the left side is `NULL`. Whether a statement fails does not depend on the
+number of Regions. Which rows reach an expression depends on the plan in SQLite too, so some differences remain.
+Write the guard first, or inside `CASE WHEN json_valid(x) THEN … END`. D∞ can fail where SQLite answers:
+
+- `LIMIT` with `ORDER BY`: a row that `LIMIT` cuts off can still fail in an output column.
+- A condition on the rowid does not come first by itself: SQLite uses `id = 1` in `json_extract(x, …) = 2 AND id = 1` to
+  find the row, D∞ evaluates the terms as written.
+- An expression in a condition between two tables (`b.id = json_extract(a.x, …)`), or in a correlated subquery, can be
+  evaluated for a row of its table that matches no row of the other one. The same holds for `json_each(?) JOIN t` with an
+  empty `t`, and for `LEFT JOIN` where SQLite turns it into an inner join and reads the right table first.
+- `x BETWEEN a AND b` evaluates both bounds, also when the first comparison already decides it. A generated column written with
+  a constant (`0 AND f(x)`) evaluates `f(x)`.
+
+SQLite can fail where D∞ answers: it copies the value of `k = 'json'` into the other terms, which removes the guard in
+`iif(k = 'json', json_extract(x, …), 0)`.
 
 A `DEFAULT` expression that calls a function SQLite does not have (`DEFAULT (now())`) is refused at `CREATE TABLE`.
 SQLite accepts the table and fails at the first `INSERT` that needs the default. `PRAGMA read_uncommitted = 1` is accepted
@@ -559,7 +590,9 @@ The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI
   every RPC delay, duplicate, drop and restart from a seed, so a failing seed reproduces exactly.
 - **Chaos and history checkers.** Simulated runs layer splits, online DDL, staged DDL, distributed queries and fault
   injection over concurrent SQL workloads. They check balances, indexes against rows, F1 windows, Elle-style
-  serializability of key-value histories, and analytical answers against Tier 1. Each checker also runs with a fault
+  serializability of key-value histories, and analytical answers against Tier 1. One workload gives its table triggers,
+  generated columns, a view and expression, partial and unique indexes, changes those definitions while writers run, and
+  then replays every committed transaction in commit order on real SQLite: both must end with the same rows. Each checker also runs with a fault
   switch on, to show that it catches the bug. `scripts/nightly.sh` sweeps more seeds.
 - **SQLite oracles.** Differential tests compare results, storage classes and errors with real SQLite. They include
   sqllogictest (`select1`–`select5`, the full set with `SLT_FULL=1`), a SQL compatibility audit and ORM tests

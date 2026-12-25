@@ -19,7 +19,7 @@ import { collectPlanRows } from "../exec/operators";
 import type { HlcBytes } from "../hlc";
 import { MissingR2ObjectError } from "../r2/wal-sst";
 import { sleep } from "../runtime";
-import { collectColRefs, evalExprSync, toSqliteBool } from "../sql/expr";
+import { collectColRefs, passesSync } from "../sql/expr";
 import type { V2CoprocessorPlan } from "../sql/plan";
 import { clip } from "../txn/fan-out";
 
@@ -264,7 +264,7 @@ export class MppExecutor implements ExecutorRpc {
             try {
               const wanted = projectOutputSlots(plan.table, filterStoredSlots, values, filterSlots);
               filterIndices.forEach((i, k) => (partial[i] = wanted[k]!));
-              if (toSqliteBool(evalExprSync(plan.filter, partial, evalCtx)) !== true) continue;
+              if (!passesSync(plan.filter, partial, evalCtx)) continue;
             } catch {
               // 評価エラーは Coprocessor 側の正規エラー経路 (PartitionOutput) に任せる。
             }

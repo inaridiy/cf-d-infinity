@@ -17,6 +17,8 @@ import {
   BindState,
   FtsCollector,
   astContainsAggregate,
+  checkClauseAggregates,
+  type ClauseAggregate,
   bindExpr,
   ordinal,
   defaultColumnNameForAst,
@@ -926,8 +928,8 @@ export function bindSingleSelect(
     const emptyScope: BindScope = { columns: [], rowidSources: [], outerScopes };
     const tupleNodes = valuesClause.values.items as Node[];
     if (tupleNodes.length === 0) throw new SqlError("VALUES requires at least one row");
-    if (tupleNodes.some((t) => astContainsWindow(t.expr))) {
-      // 窓関数のある VALUES は、行ごとの SELECT を UNION ALL でつないだもの (SQLite でも同じ)。
+    if (tupleNodes.some((t) => astContainsWindow(t.expr) || astContainsAggregate(t.expr))) {
+      // 窓関数や集約のある VALUES は、行ごとの SELECT を UNION ALL でつないだもの (SQLite でも同じ)。
       const plan = tupleNodes
         .map((t) => {
           const items = (t.expr.items as Node[]).map((expr, i): Node => ({ type: "alias", expr, alias: { type: "identifier", name: `column${i + 1}` } }));
@@ -975,12 +977,12 @@ export function bindSingleSelect(
   }
 
   // 1. FROM
-  const outerAggregates: string[] = [];
+  const clauseAggregates: ClauseAggregate[] = [];
   let plan: LogicalPlan;
   let fromScope: BindScope;
   if (fromClause) {
     if (tableCount(fromClause.expr) > MAX_JOIN_TABLES) throw new SqlError(`at most ${MAX_JOIN_TABLES} tables in a join`);
-    const fromRes = bindFromItem(fromClause.expr, activeState, outerScopes, { rightJoins: hasRightJoin(fromClause.expr), aliases, outerAggregates });
+    const fromRes = bindFromItem(fromClause.expr, activeState, outerScopes, { rightJoins: hasRightJoin(fromClause.expr), aliases, clauseAggregates });
     plan = fromRes.plan;
     fromScope = fromRes.scope;
   } else {
@@ -1068,7 +1070,7 @@ export function bindSingleSelect(
           }
         }
       }
-      residualPreds.push(bindExpr(cNode, clauseScope, activeState, { allowAgg: false, outerAggregates, ftsCollector }));
+      residualPreds.push(bindExpr(cNode, clauseScope, activeState, { allowAgg: false, clauseAggregates, ftsCollector }));
     }
     if (residualPreds.length > 0) {
       const pred = residualPreds.reduce((acc, cur) => ({ kind: "binary", op: "AND", left: acc, right: cur }));
@@ -1171,7 +1173,6 @@ export function bindSingleSelect(
       bound = it.star.expr;
     } else {
       bound = bindExpr(it.exprNode!, fromScope, activeState, {
-        aggPlace: true,
         allowAgg: true,
         aggCollector,
         windowCollector,
@@ -1196,26 +1197,24 @@ export function bindSingleSelect(
     while (bare.kind === "collate") bare = bare.expr;
     const renamed = bare !== bound && bare.kind === "col" && it.exprNode !== undefined && it.explicitAlias === undefined;
     projSchema.push(renamed ? { ...col, derivedName: resultColumnName(bareTerm(it.exprNode!).term, bare, fromScope) } : col);
+    // ORDER BY から見える名前。SQLite は `*` を展開した列にも、`AS` で付けた名前と同じ印を付ける。
+    const named = it.star ? it.outputName : it.explicitAlias;
+    if (named !== undefined && !aliasMap.has(asciiFold(named))) aliasMap.set(asciiFold(named), idx);
     if (it.explicitAlias === undefined) continue;
-    const foldedOut = asciiFold(it.explicitAlias);
-    if (aliasMap.has(foldedOut)) continue;
-    aliasMap.set(foldedOut, idx);
-    aliases.get(foldedOut)!.bound = bound;
+    aliases.get(asciiFold(it.explicitAlias))!.bound ??= bound;
   }
 
   // 集約の問い合わせかどうかは、列の中の集約の持ち主で決まる。列に書いた集約が外側の問い合わせのものなら、この段は集約しない。
   // 列の副問い合わせに書いた集約が、この段のものになることもある。
   const isAggQuery = Boolean(groupByClause) || aggCollector.aggregates.length > 0;
   if (havingClause && !isAggQuery) throw new SqlError("HAVING clause on a non-aggregate query");
-  if (!isAggQuery && outerAggregates.length > 0) throw new SqlError(`misuse of aggregate: ${outerAggregates[0]}()`);
+  checkClauseAggregates(clauseAggregates, isAggQuery);
 
   if (arms) {
     const aggregates = [...aggCollector.aggregates];
     arms.push({
       exprs: [...rawProjExprs],
-      aliases: new Map(
-        expandedItems.flatMap((it, i) => (it.explicitAlias ? [[asciiFold(it.explicitAlias), i] as const] : [])).reverse(),
-      ),
+      aliases: aliasMap,
       bindTerm: (e) => bindExpr(e, fromScope, activeState, { allowAgg: isAggQuery, aggCollector: { aggregates }, isAggQuery }),
     });
   }
@@ -1223,7 +1222,6 @@ export function bindSingleSelect(
   const rawHaving =
     havingClause
       ? bindExpr(havingClause.expr, clauseScope, activeState, {
-          aggPlace: true,
           allowAgg: true,
           aggCollector,
           ftsCollector,
@@ -1239,7 +1237,6 @@ export function bindSingleSelect(
           windowCollector,
           ftsCollector,
           isAggQuery,
-          aggPlace: true,
         }),
       )
     : undefined;

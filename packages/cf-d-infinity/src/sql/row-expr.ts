@@ -6,7 +6,7 @@
 import type { CheckConstraintSpec, RowExprSpec } from "../contracts/phase1";
 import type { SqlValue } from "../value";
 import { isLateFunc } from "./connection-funcs";
-import { evalExprSync, toSqliteBool } from "./expr";
+import { evalExprSync, passesSync } from "./expr";
 import { someExpr, type ConnectionView, type EvalContext } from "./expr-ir";
 import { dequoteLeading } from "./lexer";
 
@@ -40,7 +40,7 @@ export function checkLabel(check: CheckConstraintSpec): string {
 
 /** CHECK を満たすか。NULL は満たす。 */
 export function checkPasses(check: CheckConstraintSpec, slots: readonly SqlValue[], ctx: EvalContext): boolean {
-  return toSqliteBool(evalRowExpr(check, slots, ctx)) !== false;
+  return passesSync(check.expr, slots, ctx, true);
 }
 
 /**

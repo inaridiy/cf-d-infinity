@@ -7,7 +7,7 @@
 //   ORDER BY 値で決める。EXCLUDE はその範囲から行を除く。
 // - 集約は `createAggAccumulator` (SUM / TOTAL / AVG は ExactSumState) を使う。始端が前の行と同じなら差分だけ積み、
 //   そうでなければ枠を数え直す。SQLite の sum() は区分の中で一度でも実数を積むと以後の結果が REAL になるので、
-//   区分の先頭から枠の終端までに実数があったかを別に追う。
+//   区分の先頭から枠の終端までに実数があったかを別に追い、あれば total() として数える。
 // - 同順位の行の並びと ORDER BY の無い区分の並びは入力の並び (走査ならキー順) で、SQLite の rowid 順とは限らない。
 //   SQL としては不定で、行の配置には依らない。
 // - lag / lead / nth_value の offset と ntile の引数は SQLite (window.c) と同じ規則で数に直す。
@@ -23,7 +23,7 @@ import {
   evalExprSync,
   exprContainsSubquery,
   numerifyForArithmetic,
-  toSqliteBool,
+  passes,
   type AggAccumulator,
   type BoundAggCall,
   type BoundExpr,
@@ -312,13 +312,14 @@ export class WindowOperator implements BatchOperator {
       case "nth_value": {
         const values = await argColumn(0);
         for (let p = 0; p < n; p++) {
+          const ranges = frameRanges(call.spec, frame, p, part);
           let nth = 1n;
-          if (call.func === "nth_value") {
+          // EXCLUDE の書かれた枠を、SQLite は集約として 1 行ずつ数える。枠が空なら、番号は調べない。
+          if (call.func === "nth_value" && !(frame.exclude && ranges.length === 0)) {
             const v = toLosslessInt(await argAt(1, p));
             if (v === null || v <= 0n) throw new SqlError("second argument to nth_value must be a positive integer");
             nth = v;
           }
-          const ranges = frameRanges(call.spec, frame, p, part);
           if (ranges.length === 0) continue;
           if (call.func === "last_value") {
             out[p] = values[ranges[ranges.length - 1]![1]]!;
@@ -377,7 +378,7 @@ export class WindowOperator implements BatchOperator {
       const a: SqlValue[] = new Array(call.args.length);
       for (let j = 0; j < call.args.length; j++) a[j] = await this.evalAt(call.args[j]!, row);
       args[p] = a;
-      pass[p] = call.filter ? toSqliteBool(await this.evalAt(call.filter, row)) === true : true;
+      pass[p] = !call.filter || (await passes(call.filter, row, this.ctx));
       this.charge(estimateRowBytes(a));
     }
 
@@ -389,6 +390,7 @@ export class WindowOperator implements BatchOperator {
     // (始端より前の行は逆関数で外す)、一度立った approx フラグは戻らないので、結果はそれ以後 REAL になる。
     let realSeen = false;
     let maxEndSeen = -1;
+    let summed = aggCall;
     const stepRange = (a: AggAccumulator, from: number, to: number) => {
       for (let r = from; r <= to; r++) if (pass[r]) a.step(args[r]!);
     };
@@ -405,7 +407,11 @@ export class WindowOperator implements BatchOperator {
       if (call.func === "sum" && e > maxEndSeen) {
         for (let r = maxEndSeen + 1; r <= e; r++) {
           const v = args[r]![0] ?? null;
-          if (pass[r] && v !== null && !classifySumInput(v).isInt) realSeen = true;
+          if (realSeen || !pass[r] || v === null || classifySumInput(v).isInt) continue;
+          // 枠に残った整数の和が int64 を超えても、誤りにせず実数で返す。
+          realSeen = true;
+          acc = null;
+          summed = { ...aggCall, func: "total" };
         }
         maxEndSeen = e;
       }
@@ -417,16 +423,14 @@ export class WindowOperator implements BatchOperator {
         if (acc && s === accStart && e >= accEnd) {
           stepRange(acc, accEnd + 1, e);
         } else {
-          acc = createAggAccumulator(aggCall);
+          acc = createAggAccumulator(summed);
           accStart = s;
           stepRange(acc, s, e);
         }
         accEnd = e;
         this.checkAccumulator(acc);
-        value = acc.finalize();
-      }
-      if (call.func === "sum" && realSeen && value !== null && value.tag === "int") {
-        value = sqlReal(Number(value.value));
+        // 数えた行がなければ、total() は 0.0、sum() は NULL。
+        value = summed !== aggCall && !args.slice(s, e + 1).some((a, i) => pass[s + i] && a[0] !== null) ? null : acc.finalize();
       }
       out[p] = value;
     }

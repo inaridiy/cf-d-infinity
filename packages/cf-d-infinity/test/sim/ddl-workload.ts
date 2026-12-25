@@ -36,7 +36,10 @@ export function cluster(opts: Options = {}) {
     catalogLeaseMs: LEASE_MS,
     coprocessorRunner: runV2Coprocessor,
     ...opts,
-    onDelivered: (id, method) => watch.check(c, id, method),
+    onDelivered: (id, method) => {
+      watch.check(c, id, method);
+      opts.onDelivered?.(id, method);
+    },
   });
   return { c, watch };
 }
@@ -90,6 +93,20 @@ export async function inTxn(engine: SqlEngine, body: () => Promise<void>) {
   }
 }
 
+export type Statement = readonly [label: string, sql: readonly string[]];
+/** 表 t に機能を足した試験が、負荷に差し込むもの (ddl-features.ts)。 */
+export interface WorkloadHooks {
+  /** 4 回に 1 回、普段の文の代わりに流す文。 */
+  statement(): Statement;
+  onCommit(engine: SqlEngine): void;
+  /** 正しい失敗か。やり直さずに次の文へ進む。 */
+  expected(e: unknown): boolean;
+  /** audit が比べる問い合わせと、その計画が索引を使っているかを見分ける形。 */
+  readonly indexed: { readonly plan: RegExp; queries(from: number): readonly string[] };
+  /** 真の間は、次の文を始めない。 */
+  readonly quiet: boolean;
+}
+
 /** 表 t への途切れない DML。stop が真になるまで、休まずに INSERT・UPDATE・DELETE・UPSERT と複数行の 2PC を流す。 */
 export class Workload {
   readonly commitsIn: Partial<Record<SchemaState | "none", number>> = {};
@@ -107,6 +124,7 @@ export class Workload {
     private readonly rng: SeededRng,
     private readonly indexes: readonly string[] = ["ia"],
     private readonly newEngine = () => worker(c),
+    private readonly hooks?: WorkloadHooks,
   ) {}
   private state(): SchemaState | "none" {
     const job = this.c.meta.activeOnlineDdl();
@@ -114,15 +132,16 @@ export class Workload {
     const t = this.c.meta.getCatalog().tablesByFoldedName.get("t")!;
     return t.indexes.some((i) => this.indexes.includes(i.name)) ? "public" : "none";
   }
-  private statement(): [label: string, sql: string[]] {
-    const { rng } = this;
+  private statement(): Statement {
+    const { rng, hooks } = this;
+    if (hooks && rng.bool(0.25)) return hooks.statement();
     // 半分は少数の行に集める。版の違う Worker が同じ行を続けて書かなければ、段階を飛ばす欠陥は現れない。
     const id = rng.bool(0.5) ? rng.int(1, 9) : rng.int(1, 60);
     const a = rng.int(0, 400);
     switch (rng.int(0, 7)) {
       case 0: {
         const fresh = this.nextId++;
-        return ["insert", [`INSERT INTO t VALUES (${fresh % 8}, ${fresh}, ${a}, 'n')`]];
+        return ["insert", [`INSERT INTO t(g, id, a, b) VALUES (${fresh % 8}, ${fresh}, ${a}, 'n')`]];
       }
       case 1:
         return ["update a", [`UPDATE t SET a = ${a} WHERE ${pk(id)}`]];
@@ -131,10 +150,10 @@ export class Workload {
       case 3:
         return ["delete", [`DELETE FROM t WHERE ${pk(id)}`]];
       case 4:
-        return ["upsert", [`INSERT INTO t VALUES (${id % 8}, ${id}, ${a}, 'u') ON CONFLICT (g, id) DO UPDATE SET a = excluded.a`]];
+        return ["upsert", [`INSERT INTO t(g, id, a, b) VALUES (${id % 8}, ${id}, ${a}, 'u') ON CONFLICT (g, id) DO UPDATE SET a = excluded.a`]];
       case 5: {
         const other = (id % 59) + 1;
-        return ["2pc", [`UPDATE t SET a = a + 1 WHERE ${pk(id)}`, `INSERT OR REPLACE INTO t VALUES (${other % 8}, ${other}, ${a}, '2')`]];
+        return ["2pc", [`UPDATE t SET a = a + 1 WHERE ${pk(id)}`, `INSERT OR REPLACE INTO t(g, id, a, b) VALUES (${other % 8}, ${other}, ${a}, '2')`]];
       }
       default: {
         const to = this.nextId++;
@@ -143,16 +162,23 @@ export class Workload {
     }
   }
   async writer(stop: () => boolean) {
-    const { c, rng } = this;
+    const { c, rng, hooks } = this;
     const engine = this.newEngine();
     this.lastCommitAt ??= c.rt.now();
     try {
       while (!stop()) {
         const [label, sql] = this.statement();
-        await retry(c, rng, async () => {
+        const done = await retry(c, rng, async () => {
           if (sql.length === 1) await engine.run(sql[0]!);
           else await inTxn(engine, async () => { for (const s of sql) await engine.run(s); });
-        }, () => this.retries++);
+          return true;
+        }, () => this.retries++).catch((e: unknown) => {
+          if (hooks?.expected(e)) return false;
+          throw e;
+        });
+        while (hooks?.quiet && !stop()) await sleep(c.rt, 5);
+        if (!done) continue;
+        hooks?.onCommit(engine);
         const state = this.state();
         this.commitsIn[state] = (this.commitsIn[state] ?? 0) + 1;
         this.maxGapMs = Math.max(this.maxGapMs, c.rt.now() - this.lastCommitAt!);
@@ -167,20 +193,21 @@ export class Workload {
   }
   /** 1 つのスナップショットの中で、索引を使う問い合わせと全表走査を比べる。返り値は、実際に索引を使った回数。 */
   async audit(engine: SqlEngine): Promise<number> {
-    const { c, rng } = this;
+    const { c, rng, hooks } = this;
     const from = rng.int(0, 300);
+    const queries = hooks?.indexed.queries(from) ?? [
+      `SELECT g, id, a, b FROM t WHERE a = ${from} ORDER BY g, id`,
+      `SELECT id, a FROM t WHERE a BETWEEN ${from} AND ${from + 60} ORDER BY a, id`,
+      `SELECT g, a FROM t WHERE g = ${from % 8} ORDER BY a`,
+    ];
     let used = 0;
     await retry(c, rng, async () => {
       used = 0;
       const found: string[] = [];
       await inTxn(engine, async () => {
         found.length = 0;
-        for (const sql of [
-          `SELECT g, id, a, b FROM t WHERE a = ${from} ORDER BY g, id`,
-          `SELECT id, a FROM t WHERE a BETWEEN ${from} AND ${from + 60} ORDER BY a, id`,
-          `SELECT g, a FROM t WHERE g = ${from % 8} ORDER BY a`,
-        ]) {
-          if (INDEX_PLAN.test((await engine.explain(sql)).physical)) used++;
+        for (const sql of queries) {
+          if ((hooks?.indexed.plan ?? INDEX_PLAN).test((await engine.explain(sql)).physical)) used++;
           const viaIndex = json((await engine.run(sql)).rows);
           engine.setDisableOptimizations(true);
           const viaScan = json((await engine.run(sql)).rows);

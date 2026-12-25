@@ -69,7 +69,7 @@ import {
   exprContainsSubquery,
   requireInt64,
   someExpr,
-  toSqliteBool,
+  passes,
   type BoundExpr,
   type EvalContext,
 } from "../sql/expr";
@@ -623,7 +623,7 @@ function matchesConflictTarget(c: Pick<UniqueConstraint, "index">, target: Bound
  * - 一意索引は `constraintListOrder` の順。
  * - UPSERT の対象になった制約は、ON CONFLICT 句の順に先頭へ出す。
  * - rowid 表の rowid (IPK・hidden rowid) は最初に検査する。ただし最初の ON CONFLICT 句の対象が rowid 以外なら、
- *   対象になった一意索引をすべて検査した後、残りの索引の前に検査する (後の句が rowid を対象にしても同じ位置)。
+ *   rowid を対象にする句の順番で、そういう句がなければ対象になった一意索引をすべて検査した後に検査する。残りの索引はその後。
  * - SQLite は、自分の句が REPLACE の rowid を全ての索引の後に検査するが、ここでは分けない。`detectConflicts` は REPLACE の衝突を
  *   集めるだけで、消すのは他の制約を全て調べた後なので、結果は同じになる。
  * - WITHOUT ROWID の主キーは SQLite では索引の 1 つなので、カタログの作成順の位置 (`pkConstraintOrder`) に置き、
@@ -661,10 +661,11 @@ function constraintCheckOrder(
     return [...targeted, ...all.filter((c) => !targeted.includes(c))];
   }
   const rest = indexes.filter((c) => !targeted.includes(c));
-  const targetedIndexes = targeted.filter((c) => c !== pk);
-  const first = upserts[0];
-  const rowidDeferred = first?.targetConstraint !== undefined && first.targetConstraint.kind !== "pk";
-  return rowidDeferred ? [...targetedIndexes, pk, ...rest] : [pk, ...targetedIndexes, ...rest];
+  if (!targeted.includes(pk)) {
+    if (upserts[0]?.targetConstraint) targeted.push(pk);
+    else targeted.unshift(pk);
+  }
+  return [...targeted, ...rest];
 }
 
 /**
@@ -991,6 +992,8 @@ class RowWriter {
     } catch (err) {
       this.txn.rollbackToSavepoint(sp);
       throw err;
+    } finally {
+      this.txn.releaseSavepoint(sp);
     }
     return { changes: this.changes, columns: this.returning?.schema.map((c) => c.name) ?? [], rows: this.returned.rows };
   }
@@ -1129,7 +1132,7 @@ class TriggerRunner {
       maxMemoryBytes: optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES,
       uncorrelatedCache: new Map(),
     });
-    if (trigger.when && toSqliteBool(await evalExprAsync(trigger.when.expr, [], buildEvalContext(runtime(valuesOf(trigger.when.refs))))) !== true) return;
+    if (trigger.when && !(await passes(trigger.when.expr, [], buildEvalContext(runtime(valuesOf(trigger.when.refs)))))) return;
     const connection = optOptions?.connection;
     const outer = connection && { changes: connection.changes, lastInsertRowid: connection.lastInsertRowid };
     const active = [...this.active, trigger.name];
@@ -1183,7 +1186,7 @@ export async function executeInsert(
   /** この文を本体に持つ、動いている TRIGGER の名前。 */
   active: readonly string[] = [],
 ): Promise<DmlResult> {
-  if (stmt.table.fts?.content || stmt.ftsHidden) return executeFtsInsert(stmt, txn, params, optOptions, nowMs);
+  if (stmt.table.fts?.content || stmt.ftsHidden) return executeFtsInsert(stmt, txn, params, optOptions, nowMs, active.length > 0);
   const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   const rt: ExecRuntime = {
     txn,
@@ -1438,30 +1441,20 @@ export async function executeInsert(
       }
 
       // rowid / IPK: 明示値は整数へ厳密変換し (非整数は datatype mismatch)、NULL なら自動採番 (条件を満たせば遅延) する。
-      let deferredRowid = false;
-      let autoRowid = false;
-      if (hasAutoRowid) {
-        const explicit = coerceIpkValue(slots[rowidSlot] ?? null);
-        autoRowid = explicit === null;
-        if (explicit !== null) {
-          slots[rowidSlot] = explicit;
-        } else if (canDeferAutoRowid) {
-          deferredRowid = true;
-        } else {
-          slots[rowidSlot] = sqlInt(await txn.allocateRowid(table.tableId));
-        }
+      if (hasAutoRowid) slots[rowidSlot] = coerceIpkValue(slots[rowidSlot] ?? null);
+      const autoRowid = hasAutoRowid && slots[rowidSlot] === null;
+      // 採番は BEFORE の TRIGGER の後。本体が同じ表に行を入れれば、その後の番号になる。
+      if (stmt.triggers && stmt.triggers.before.length > 0) {
+        if (!(await writer.beforeInsert(slots, insertRules, autoRowid ? rowidSlot : undefined, stmt.triggers))) continue;
       }
+      let deferredRowid = autoRowid && canDeferAutoRowid;
+      if (autoRowid && !deferredRowid) slots[rowidSlot] = sqlInt(await txn.allocateRowid(table.tableId));
       const ensureRowid = async () => {
         if (!deferredRowid) return;
         slots[rowidSlot] = sqlInt(await txn.allocateRowid(table.tableId));
         deferredRowid = false;
       };
 
-      if (stmt.triggers && stmt.triggers.before.length > 0) {
-        // 採番を先に済ませた行でも、BEFORE からは決まっていないように見せる。
-        const auto = hasAutoRowid && autoRowid ? rowidSlot : undefined;
-        if (!(await writer.beforeInsert(slots, insertRules, auto, stmt.triggers))) continue;
-      }
       const finished = insertRules.finish(slots, deferredRowid ? { skipSlot: rowidSlot } : {});
       if (!finished) continue; // 動作が IGNORE の制約を破った
       slots = finished;
@@ -1483,12 +1476,7 @@ export async function executeInsert(
         if (deferredRowid && upsertUsesExcludedRowid(upsert)) await ensureRowid();
         // DO UPDATE SET ... [WHERE ...]: 衝突した行を UPDATE する (挿入しようとした行は捨てる)。
         const evalRow = [...stop.row.slots, ...slots];
-        if (upsert.where) {
-          const condVal = exprContainsSubquery(upsert.where)
-            ? await evalExprAsync(upsert.where, evalRow, ctx)
-            : evalExprSync(upsert.where, evalRow, ctx);
-          if (toSqliteBool(condVal) !== true) continue;
-        }
+        if (upsert.where && !(await passes(upsert.where, evalRow, ctx))) continue;
         const assign = (target: RawRowValue[]) => applyAssignmentsInPlace(table, upsert.assignments ?? [], evalRow, target, ctx);
         await writer.update(stop.row, assign, { ...upsertRules.get(upsert)!, reads: conflictNeeded, replaceReads: NOTHING_NEEDED });
         continue;

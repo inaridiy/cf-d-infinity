@@ -6,7 +6,9 @@
 //
 // - `=` は AND、`!=` は OR。`(1, NULL) = (2, NULL)` は、先頭が違うので NULL ではなく 0 (3 値論理の AND がそのまま表す)。
 // - `(a, b) < (x, y)` は `a < x OR (a = x AND b < y)`。NULL が混ざるときの値も SQLite と同じになる。
-// - `IN (SELECT …)` だけは相手の行が文面にないので、`in_subquery` の `rest` に 2 列目以降を持たせる。
+// - `IN (SELECT …)` は、`in_subquery` の `rest` に 2 列目以降を持たせる。`IN ((1, 2), …)` は `IN (VALUES (1, 2), …)` と同じもの
+//   (SQLite の sqlite3ExprListToValues)。左辺は 1 度だけ評価し、右辺は全部の組を評価して、列の親和性と照合は VALUES の列から取る。
+//   定数だけの一覧は、答えが変わらないときに限って比較の OR に開き、索引で引けるようにする。
 
 import { SqlError } from "../errors";
 import {
@@ -17,7 +19,10 @@ import {
   type BindScope,
   subqueryScopes,
 } from "./binder-scope";
-import type { BinaryOp, BoundExpr } from "./expr-ir";
+import { isVolatile } from "./connection-funcs";
+import { evalExprSync } from "./expr";
+import { exprAffinity, exprCollationInfo, isBindTimeConstant, type BinaryOp, type BoundExpr } from "./expr-ir";
+import { canFail } from "./fallible";
 import { dropSortedSubtype } from "./json-subtype";
 import type { Node } from "./parser";
 import { subqueryResultColumn, type LogicalPlan } from "./plan";
@@ -114,7 +119,7 @@ export function compareRows(op: BinaryOp, left: readonly BoundExpr[], right: rea
   }
 }
 
-/** `left [NOT] IN (行値のリスト)`。`IN (VALUES …)` で全部が定数のときも、これで表す。 */
+/** `left [NOT] IN (定数の組のリスト)` を比較の OR に開く。 */
 function inRowList(left: readonly BoundExpr[], rows: readonly (readonly BoundExpr[])[], negated: boolean): BoundExpr {
   if (rows.length === 0) return { kind: "in_list", expr: left[0]!, list: [], negated };
   const any = combineBalanced("OR", rows.map((r) => compareRows("=", left, r)));
@@ -124,15 +129,28 @@ function inRowList(left: readonly BoundExpr[], rows: readonly (readonly BoundExp
 /** 文面に並んだ組は、これを超えると OR に展開せず、副問い合わせとして突き合わせる。 */
 const MAX_EXPANDED_ROWS = 1_000;
 
-const isConstant = (e: BoundExpr): boolean => e.kind === "literal" || e.kind === "param";
+/** 親和性も照合も持たない定数なら、その値 (引数はそのまま)。他の式と、評価が誤りになる式は null。 */
+function constantOf(e: BoundExpr): BoundExpr | null {
+  if (e.kind === "literal" || e.kind === "param") return e;
+  if (!isBindTimeConstant(e) || exprAffinity(e) !== null || exprCollationInfo(e)) return null;
+  try {
+    return { kind: "literal", value: evalExprSync(e, []) };
+  } catch {
+    return null;
+  }
+}
+
+/** `left` を組ごとに評価し直しても、読み飛ばしても、答えが変わらないか。 */
+const repeatable = (left: readonly BoundExpr[]): boolean => left.every((e) => !canFail(e) && !isVolatile(e));
 
 /** 2 列以上の行値を左辺に持つ `IN (副問い合わせ)`。 */
 export function inRowSubquery(left: readonly BoundExpr[], query: LogicalPlan, negated: boolean): BoundExpr {
   if (query.schema.length !== left.length) {
     throw new SqlError(`sub-select returns ${query.schema.length} columns - expected ${left.length}`);
   }
-  if (query.kind === "values" && query.rows.length <= MAX_EXPANDED_ROWS && query.rows.every((r) => r.every(isConstant))) {
-    return inRowList(left, query.rows, negated);
+  if (query.kind === "values" && query.rows.length <= MAX_EXPANDED_ROWS && repeatable(left)) {
+    const rows = query.rows.map((r) => r.map(constantOf));
+    if (rows.every((r): r is BoundExpr[] => r.every((e) => e !== null))) return inRowList(left, rows, negated);
   }
   const [first, ...rest] = left.map((expr, i) => {
     const rhs = subqueryResultColumn(query, i);
@@ -150,13 +168,15 @@ export function bindInRowList(
   state: BindState,
   opts: BindExprOptions,
 ): BoundExpr {
-  const rows = elements.map((el) => {
+  if (elements.length === 0) return inRowList(left, [], negated);
+  const rows = elements.map((el): Node => {
     const items = rowValueItems(el);
     const n = items?.length ?? 1;
     if (n !== left.length) {
       throw new SqlError(`IN(...) element has ${n} term${n === 1 ? "" : "s"} - expected ${left.length}`);
     }
-    return items!.map((it) => bindExpr(it, scope, state, opts));
+    return { type: "paren_expr", expr: { type: "list_expr", items: items! } };
   });
-  return inRowList(left, rows, negated);
+  const values: Node = { type: "select_stmt", clauses: [{ type: "values_clause", values: { type: "list_expr", items: rows } }] };
+  return inRowSubquery(left, state.hooks.bindQueryNode(values, state, subqueryScopes(scope, opts)), negated);
 }

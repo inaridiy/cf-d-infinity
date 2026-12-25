@@ -1,7 +1,9 @@
 import { expect, it } from "vitest";
 import { compareBytes, encodeGlobalIndexKey, encodeUniqueIndexKey, nextKeyAfter } from "../src/codec/key";
 import type { TxnHandle, WriteOp } from "../src/contracts/phase1";
-import { ConflictError, SnapshotTooOldError } from "../src/errors";
+import { ConflictError, SnapshotTooOldError, StaleSchemaError } from "../src/errors";
+import { runV2Coprocessor } from "../src/exec/coprocessor";
+import { SqlEngine } from "../src/exec/engine";
 import { compareHlc, hlcToBigInt, hlcZero } from "../src/hlc";
 import { decodeWalObject } from "../src/r2/wal-sst";
 import { sleep } from "../src/runtime";
@@ -151,6 +153,11 @@ interface Mode {
   gc?: boolean;
   /** d/・g/・u/ のどこでも切る Split を並行させる。 */
   split?: boolean;
+  /**
+   * 別の表で、オンラインの索引作成・列の追加と削除・TRIGGER の作成と、TRIGGER を動かす書込を並行させる。どの段も全 Region の版を
+   * 進めるので、履歴の取引は隣り合う 2 つの版の境目を跨ぐ。
+   */
+  ddl?: boolean;
   faults?: Faults;
 }
 
@@ -173,10 +180,11 @@ async function scenario(seed: number, mode: Mode = {}) {
     genMaxBatches: mode.gc ? 2 : 4,
     resendDelayMs: mode.split ? 60 : 0,
     split: { catchUpLag: 1, drainGraceMs: 20 },
+    ...(mode.ddl ? { coprocessorRunner: runV2Coprocessor, catalogLeaseMs: 30 } : {}),
   });
   const rng = new SeededRng(seed + 1000);
   const history: History[] = [];
-  const stats = { dropped: 0, tombstones: 0, tooOld: 0, splits: 0 };
+  const stats = { dropped: 0, tombstones: 0, tooOld: 0, splits: 0, stale: 0, ddl: 0 };
   // 開いている取引の時刻。GC はこれと保持期間の両方を守る。まだどの Region にも触れていない取引は保持期間だけが守る。
   const open = new Map<number, TxnHandle>();
   const pins = () => [...open.values()].map((tx) => tx.readTs).filter((ts) => ts !== hlcZero);
@@ -227,6 +235,7 @@ async function scenario(seed: number, mode: Mode = {}) {
             { reverse: rng.bool() },
           )) {
             const n = indexOf(row.key);
+            if (mode.ddl && n < 0) continue;
             if (!reads.has(n) || reads.get(n) !== null) throw Error("invalid scan");
             reads.set(n, cell(row.value));
           }
@@ -285,6 +294,7 @@ async function scenario(seed: number, mode: Mode = {}) {
     } catch (e) {
       await tx.rollback();
       if (e instanceof SnapshotTooOldError) stats.tooOld++;
+      else if (mode.ddl && e instanceof StaleSchemaError) stats.stale++;
       else if (!(e instanceof ConflictError)) throw e;
     } finally {
       open.delete(id);
@@ -309,9 +319,39 @@ async function scenario(seed: number, mode: Mode = {}) {
       const at = key(splitRng.int(1, 16));
       const parent = c.meta.routes().find((r) => compareBytes(r.span.startKey, at) < 0 && compareBytes(at, r.span.endKey) < 0);
       if (!parent) continue;
-      await c.splitter().splitRegion(parent.regionId, at);
-      stats.splits++;
+      try {
+        await c.splitter().splitRegion(parent.regionId, at);
+        stats.splits++;
+      } catch (e) {
+        // 定義の変更と Split は、互いに断り合う。
+        if (!mode.ddl || !(e instanceof ConflictError)) throw e;
+        await c.splitter().recover();
+      }
     }
+  }
+
+  const ddlRng = new SeededRng(seed + 4000);
+  const statement = async (e: SqlEngine, sql: string) => {
+    while (true) {
+      try {
+        return void (await e.run(sql));
+      } catch (err) {
+        if (!(err instanceof ConflictError || err instanceof StaleSchemaError || err instanceof SnapshotTooOldError)) throw err;
+        await sleep(c.rt, ddlRng.int(1, 12));
+      }
+    }
+  };
+  async function designer() {
+    while (!done)
+      for (const sql of [
+        "CREATE INDEX xg ON x (g, a) WHERE a > 1", "CREATE TRIGGER xt AFTER UPDATE ON x BEGIN INSERT INTO y VALUES (NULL, new.id, new.g); END", "UPDATE x SET a = a + 1",
+        "ALTER TABLE x ADD COLUMN c INTEGER DEFAULT 1 CHECK (c < 5)", "UPDATE x SET c = 2 WHERE id < 4", "DROP TRIGGER xt", "DROP INDEX xg", "ALTER TABLE x DROP COLUMN c",
+      ]) {
+        if (done) return;
+        await statement(new SqlEngine(c.newWorker()), sql);
+        stats.ddl++;
+        await sleep(c.rt, ddlRng.int(0, 20));
+      }
   }
 
   async function workload() {
@@ -330,8 +370,14 @@ async function scenario(seed: number, mode: Mode = {}) {
     await c.restartTx();
   }
   try {
-    const background = [mode.gc ? collector() : undefined, mode.split ? splitter() : undefined];
-    await c.run(Promise.all([workload().finally(() => (done = true)), ...background]));
+    // 履歴のキーは表 1 のもの。定義を変える表は別に作る。
+    if (mode.ddl)
+      await c.run((async () => {
+        const e = new SqlEngine(c.newWorker());
+        for (const sql of ["CREATE TABLE history (id INTEGER PRIMARY KEY)", "CREATE TABLE x (id INTEGER PRIMARY KEY, a INTEGER, g INTEGER AS (a % 3))", "CREATE TABLE y (id INTEGER PRIMARY KEY, x INTEGER, g INTEGER)", "INSERT INTO x VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)"]) await statement(e, sql);
+      })());
+    const background = () => [mode.gc ? collector() : undefined, mode.split ? splitter() : undefined, mode.ddl ? designer() : undefined];
+    await c.run(Promise.all([workload().finally(() => (done = true)), ...background()]));
     await c.run(c.splitter().recover());
     await c.rt.drain();
     for (const { regionId } of c.meta.routes()) expect(c.region(regionId).hasIntents()).toBe(false);
@@ -359,6 +405,7 @@ async function scenario(seed: number, mode: Mode = {}) {
         expect(entry.seq).toBe((id.startsWith("r") ? 1 : entries[0]!.seq) + pos);
         for (const op of decodeBatch(entry.batch)) {
           const k = indexOf(op.key);
+          if (mode.ddl && k < 0) continue;
           const version = { ts: hlcToBigInt(entry.commitTs), value: op.kind === "delete" ? null : cell(op.value) };
           if (!bySeq.has(k)) bySeq.set(k, new Map());
           const prior = bySeq.get(k)!.get(entry.seq);
@@ -409,6 +456,14 @@ it.each(seeds)("さらに d/・g/・u/ を切る連続 Split を並行させて�
   if (seed === 1) expect(await scenario(seed, mode)).toEqual(result);
 });
 
+it.each(seeds)("別の表の索引・列・TRIGGER の定義を変え続けても履歴は直列化可能 seed %i", async (seed) => {
+  const mode = { gc: true, split: true, ddl: true };
+  const result = await scenario(seed, mode);
+  if (process.env.STATS) console.log(seed, result.history.length, JSON.stringify(result.stats));
+  expect(result.stats.ddl).toBeGreaterThanOrEqual(3);
+  if (seed === 1) expect(await scenario(seed, mode)).toEqual(result);
+});
+
 // 軸 A の手順を 1 つずつ外すと、同じ検査器が違反を出すこと。窓の上端の論理部と最新版だけの判定 (windowIgnoresLogical、
 // windowLatestOnly) は、ずれが窓の幅に近い時にしか現れないので、q1-q2-replays.test.ts の再生だけで確かめる。
 it.each([
@@ -416,9 +471,10 @@ it.each([
   ["hlcAheadOfWall", /strictExternalOrder/],
   ["refreshIgnoresIntent", /dependency cycle|snapshot replay|unrepeatable read|strictExternalOrder/],
   ["refreshNoClock", /dependency cycle|snapshot replay|unrepeatable read|strictExternalOrder/],
-] as const)("陰性対照: %s では履歴の検査が失敗する", async (fault, expected) => {
+  ["refreshNoClock", /dependency cycle|snapshot replay|unrepeatable read|strictExternalOrder/, { gc: true, split: true, ddl: true }],
+] as [keyof Faults, RegExp, Mode?][])("陰性対照: %s では履歴の検査が失敗する", async (fault, expected, only) => {
   for (let seed = 1; seed <= 60; seed++)
-    for (const mode of [{}, { gc: true }, { gc: true, split: true }]) {
+    for (const mode of only ? [only] : [{}, { gc: true }, { gc: true, split: true }]) {
       const error = await scenario(seed, { ...mode, faults: { [fault]: true } }).then(
         () => undefined,
         (e: Error) => e,
