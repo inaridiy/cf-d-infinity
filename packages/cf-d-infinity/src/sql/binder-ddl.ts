@@ -1,12 +1,13 @@
 // DDL AST → `CatalogDdlMutation` バインダ (`CREATE/DROP/ALTER TABLE`, `CREATE/DROP INDEX`)。
 //
-// 規則 4 静的ゲート: TEMP/VIRTUAL TABLE, STRICT, GENERATED ALWAYS, CHECK, FOREIGN KEY,
+// 規則 4 静的ゲート: TEMP/VIRTUAL TABLE, STRICT, GENERATED ALWAYS, FOREIGN KEY,
 // ON CONFLICT FAIL/ROLLBACK, ALTER DROP/RENAME COLUMN, 部分索引の許可リスト外述語・暗黙 rowid・式索引を構文のみで決定的に拒否する。
 
 import type { SortDirection } from "../codec/key";
 import type {
   CatalogDdlMutation,
   CatalogSnapshot,
+  CheckConstraintSpec,
   DefaultExprSpec,
   FtsTableSpec,
   IndexKind,
@@ -48,6 +49,30 @@ import { evalExprSync } from "./expr";
 import { isBindTimeConstant, someExpr, validatePartialIndexPredicate, type BoundExpr } from "./expr-ir";
 import { tokenize, unquote, type Token } from "./lexer";
 import type { Node } from "./parser";
+import { bindRowExpr, checkHoldsForDefaults, type RowExprTable } from "./row-expr";
+
+/** まだ束縛していない CHECK。列が全て出揃ってから束縛する (後ろの列も参照できる)。 */
+interface PendingCheck {
+  readonly name?: string;
+  readonly node: Node;
+  readonly text: string;
+}
+
+function pendingCheck(c: Node, name: string | undefined): PendingCheck {
+  return { node: c.expr, text: c.span as string, ...(name !== undefined ? { name } : {}) };
+}
+
+function bindChecks(pending: readonly PendingCheck[], table: RowExprTable): CheckConstraintSpec[] {
+  return pending.map((c) => ({
+    ...bindRowExpr(c.node, c.text, table, "check"),
+    ...(c.name !== undefined ? { name: c.name } : {}),
+  }));
+}
+
+/** 制約の節から `CONSTRAINT <名前>` の名前を取り出す。 */
+function constraintName(rawC: Node): string | undefined {
+  return rawC.type === "constraint" ? (rawC.name?.name.name as string | undefined) : undefined;
+}
 
 function bindColumnDefinition(colNode: Node): {
   spec: NewColumnSpec;
@@ -56,6 +81,7 @@ function bindColumnDefinition(colNode: Node): {
   isAutoIncrement: boolean;
   isUnique: boolean;
   isExactIntegerType: boolean;
+  checks: readonly PendingCheck[];
 } {
   const name = colNode.name.name as string;
   const { declaredType, hasParams } = extractDeclaredType(colNode.dataType);
@@ -70,9 +96,13 @@ function bindColumnDefinition(colNode: Node): {
   let pkDir: SortDirection = "ASC";
   let isAutoIncrement = false;
   let isUnique = false;
+  const checks: PendingCheck[] = [];
+  // SQLite は列の中で最後に書かれた CONSTRAINT の名前を、次の名前が来るまで後ろの制約にも使う。
+  let currentName: string | undefined;
 
   for (const rawC of colNode.constraints as Node[]) {
     const c = rawC.type === "constraint" ? rawC.constraint : rawC;
+    currentName = constraintName(rawC) ?? currentName;
     switch (c.type) {
       case "constraint_not_null":
         rejectUnsupportedConstraintOnConflict(c.clauses);
@@ -105,7 +135,8 @@ function bindColumnDefinition(colNode: Node): {
       case "constraint_generated":
         throw new UnsupportedError("GENERATED ALWAYS columns");
       case "constraint_check":
-        throw new UnsupportedError("CHECK constraints");
+        checks.push(pendingCheck(c, currentName));
+        break;
       case "references_specification":
         throw new UnsupportedError("FOREIGN KEY / REFERENCES constraints");
       default:
@@ -120,6 +151,7 @@ function bindColumnDefinition(colNode: Node): {
     isAutoIncrement,
     isUnique,
     isExactIntegerType,
+    checks,
   };
 }
 
@@ -445,6 +477,8 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
   let pkAutoIncrement = false;
   // 主キーを列制約で宣言したか (表制約 `PRIMARY KEY (...)` なら false)。WITHOUT ROWID の主キー作成順に効く。
   let pkAtColumn = false;
+  // 列の CHECK が先で、表の CHECK が後 (宣言の順)。ON CONFLICT 句は、SQLite と同じく読んで捨てる。
+  const pendingChecks: PendingCheck[] = parsedCols.flatMap((pc) => pc.checks);
 
   for (const pc of parsedCols) {
     if (pc.isPrimaryKey) {
@@ -492,7 +526,8 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
         break;
       }
       case "constraint_check":
-        throw new UnsupportedError("CHECK constraints");
+        pendingChecks.push(pendingCheck(c, constraintName(rawC)));
+        break;
       case "constraint_foreign_key":
         throw new UnsupportedError("FOREIGN KEY constraints");
       default:
@@ -587,6 +622,17 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
     return pc.spec;
   });
 
+  // 物理スロットの割り当ては MetaDO (`mutate` の create_table) と同じ: 隠し rowid があれば先頭がそれで、後は宣言の順。
+  const firstSlot = rowidMode === "hidden_rowid" ? 1 : 0;
+  const slotOf = (columnName: string) =>
+    firstSlot + finalColumns.findIndex((c) => asciiFold(c.name) === asciiFold(columnName));
+  const checks = bindChecks(pendingChecks, {
+    name,
+    rowidMode,
+    columns: finalColumns.map((c, i) => ({ ...c, slotIndex: firstSlot + i })),
+    pkColumns: pkColumns.map((c) => ({ slotIndex: slotOf(c.columnName) })),
+  });
+
   return {
     kind: "create_table",
     name,
@@ -596,6 +642,7 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
     pkColumns,
     uniqueIndexes,
     ...(pkConstraintOrder !== undefined ? { pkConstraintOrder } : {}),
+    ...(checks.length > 0 ? { checks } : {}),
   };
 }
 
@@ -707,7 +754,35 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDd
   };
 }
 
-export function bindAlterTable(stmt: Node): CatalogDdlMutation {
+/**
+ * ADD COLUMN の CHECK。SQLite は既にある行が満たすかも確かめる。新しい列だけに依る式なら、どの行でも値は DEFAULT で同じなので、
+ * 行を読まずに 1 度の評価で決まる (満たさなければ、行の有無で変わらないように形で断る)。他の列にも依るなら行を読む。
+ */
+function bindAddedChecks(
+  pending: readonly PendingCheck[],
+  column: NewColumnSpec,
+  tableName: string,
+  catalog: CatalogSnapshot,
+): Pick<Extract<CatalogDdlMutation, { kind: "add_column" }>, "boundTo" | "checks" | "verifyRows"> {
+  if (pending.length === 0) return {};
+  const table = catalog.tablesByFoldedName.get(asciiFold(tableName));
+  if (!table) throw new SqlError(`no such table: ${tableName}`);
+  const slotIndex = table.physicalSlots.length;
+  const checks = bindChecks(pending, { ...table, columns: [...table.columns, { ...column, slotIndex }] });
+  let verifyRows = false;
+  for (const check of checks) {
+    const verdict = checkHoldsForDefaults(check, new Map([[slotIndex, column.defaultValue]]));
+    if (verdict === false) throw new SqlError("CHECK constraint failed");
+    if (verdict === "depends_on_row") verifyRows = true;
+  }
+  return {
+    boundTo: { tableId: table.tableId, slotCount: slotIndex },
+    checks,
+    ...(verifyRows ? { verifyRows: true } : {}),
+  };
+}
+
+export function bindAlterTable(stmt: Node, catalog: CatalogSnapshot): CatalogDdlMutation {
   const { name: tableName } = unwrapSchemaObject(stmt.table);
   const action = stmt.actions.items[0] as Node;
   switch (action.type) {
@@ -737,6 +812,7 @@ export function bindAlterTable(stmt: Node): CatalogDdlMutation {
         kind: "add_column",
         tableName,
         column: parsed.spec,
+        ...bindAddedChecks(parsed.checks, parsed.spec, tableName, catalog),
       };
     }
     case "alter_action_drop_column":

@@ -182,6 +182,11 @@ export interface EvalContext {
   readonly subqueryRunner?: SubqueryRunner;
   /** 決定的な基準時刻 (UTC エポック ms)。CURRENT_DATE/TIME/TIMESTAMP 用。 */
   readonly nowMs?: number;
+  /**
+   * 行に束縛した式の中で評価しているなら、その場所 ("a CHECK constraint" など)。日時関数が今の時刻や現地時刻を読むと誤りになる
+   * (SQLite の sqlite3NotPureFunc)。
+   */
+  readonly pureIn?: string;
 }
 
 export const EMPTY_EVAL_CTX: EvalContext = { params: [] };

@@ -51,6 +51,23 @@ export interface DefaultExprSpec {
   readonly text: string;
 }
 
+/**
+ * 表の 1 行に束縛した式 (`CHECK` など)。行を書くときに、その行だけから評価する (`sql/row-expr.ts`)。
+ * 列参照の `index` は表の物理 `slotIndex` で、列の名前を変えても変わらない。文面 `text` は列の名前を含むので、
+ * 名前を変える ALTER は `text` も書き直すこと。
+ */
+export interface RowExprSpec {
+  readonly expr: BoundExpr;
+  /** 書いたままの文面 (外側の括弧と前後の空白を除く)。 */
+  readonly text: string;
+}
+
+/** `CHECK` 制約 1 つ。並びは宣言の順で、その順に評価する。 */
+export interface CheckConstraintSpec extends RowExprSpec {
+  /** `CONSTRAINT <名前>`。なければ、誤りの文言には文面を使う。 */
+  readonly name?: string;
+}
+
 export interface ColumnSchema {
   readonly columnId: number;       // 不変 uint32 (>= 1)
   readonly name: string;           // 表示名 (照合は asciiFold(name))
@@ -118,6 +135,7 @@ export interface TableSchema {
    * 表の作成時の索引 (`uniqueIndexes`) は消せず後から作る索引は後ろに付くので、この数は表の生涯を通じて変わらない。
    */
   readonly pkConstraintOrder?: number;
+  readonly checks?: readonly CheckConstraintSpec[];
 }
 
 export interface CatalogSnapshot {
@@ -164,6 +182,7 @@ export type CatalogDdlMutation =
       readonly uniqueIndexes: readonly NewInlineIndexSpec[];
       /** WITHOUT ROWID 表のときだけ: `uniqueIndexes` のうち主キーより先に作られる数 (`TableSchema.pkConstraintOrder`)。 */
       readonly pkConstraintOrder?: number;
+      readonly checks?: readonly CheckConstraintSpec[];
       /** FTS5 仮想表のときだけ設定される。 */
       readonly fts?: FtsTableSpec;
     }
@@ -181,6 +200,14 @@ export type CatalogDdlMutation =
       readonly kind: "add_column";
       readonly tableName: string;
       readonly column: NewColumnSpec;
+      /**
+       * 行に束縛した式を持つときだけ: 束縛した時の表。適用する時に別の表になっていたり列が増えていたりすれば、`slotIndex` が
+       * ずれるので、束縛からやり直させる (StaleSchemaError)。
+       */
+      readonly boundTo?: { readonly tableId: number; readonly slotCount: number };
+      readonly checks?: readonly CheckConstraintSpec[];
+      /** 既にある行が新しい制約を満たすかを、行を読んで確かめること。式だけで決まるなら付けない。 */
+      readonly verifyRows?: boolean;
     }
   | {
       readonly kind: "create_index";

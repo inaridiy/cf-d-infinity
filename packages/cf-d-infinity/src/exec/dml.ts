@@ -34,6 +34,7 @@ import {
   mintFallbackBlobId,
 } from "../codec/toast";
 import type {
+  CheckConstraintSpec,
   IndexSchema,
   TableSchema,
   TxnHandle,
@@ -62,6 +63,7 @@ import {
   indexMaintainsPuts,
 } from "../sql/index-states";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
+import { checkLabel, checkPasses, rowExprContext } from "../sql/row-expr";
 import type {
   BoundAssignment,
   BoundDeleteStmt,
@@ -411,6 +413,45 @@ function validateAndCoerceRow(
   }
   return true;
 }
+
+/**
+ * 1 つの文が書く行に掛ける CHECK。SQLite と同じく、親和性と NOT NULL の後、一意性の前に、宣言の順で評価する。
+ * 更新では、代入する列に依らない CHECK は評価しない (`changed` に代入する列のスロットを渡す)。
+ */
+class RowChecks {
+  private readonly checks: readonly CheckConstraintSpec[];
+  private readonly ctx: EvalContext;
+  constructor(table: TableSchema, nowMs: number | undefined, changed?: ReadonlySet<number>) {
+    const all = table.checks ?? [];
+    this.checks = changed ? all.filter((c) => refsAnySlot(c.expr, changed)) : all;
+    this.ctx = rowExprContext("check", nowMs);
+  }
+  /** 評価に値が要る式 (TOAST の水和のため)。 */
+  get exprs(): readonly BoundExpr[] {
+    return this.checks.map((c) => c.expr);
+  }
+  refsSlot(slot: number): boolean {
+    return this.checks.some((c) => exprRefsColIndex(c.expr, slot));
+  }
+  /** 満たせば true。満たさなければ、OR IGNORE の文ではこの行を飛ばす印の false、他の文では誤り。 */
+  accept(slots: readonly SqlValue[], conflictAction: ConflictAction): boolean {
+    for (const check of this.checks) {
+      if (checkPasses(check, slots, this.ctx)) continue;
+      if (conflictAction === "IGNORE") return false;
+      throw new ConstraintError(`CHECK constraint failed: ${checkLabel(check)}`);
+    }
+    return true;
+  }
+}
+
+function refsAnySlot(expr: BoundExpr, slots: ReadonlySet<number>): boolean {
+  const refs = new Set<number>();
+  collectColRefs(expr, refs);
+  return [...refs].some((r) => slots.has(r));
+}
+
+const assignedSlots = (assignments: readonly BoundAssignment[]): ReadonlySet<number> =>
+  new Set(assignments.map((a) => a.column.slotIndex));
 
 /** 一意性を課す制約 1 つ (d/ キーの主キーか、一意索引)。 */
 interface UniqueConstraint {
@@ -800,8 +841,12 @@ export async function executeInsert(
     );
   // ON CONFLICT / OR IGNORE では衝突時に挿入しない行が多いため、allocateRowid の空き確認 RPC を
   // 衝突検査後 (または excluded.rowid 参照時) まで遅延する。allocateRowid は空きを保証するので PK 衝突しない。
+  const insertChecks = new RowChecks(table, nowMs);
+  const upsertChecks = new Map(
+    stmt.upserts.map((u) => [u, new RowChecks(table, nowMs, assignedSlots(u.assignments ?? []))]),
+  );
   const canDeferAutoRowid =
-    hasAutoRowid && !indexUsesRowid && (stmt.upserts.length > 0 || stmt.conflictAction === "IGNORE");
+    hasAutoRowid && !indexUsesRowid && !insertChecks.refsSlot(rowidSlot) && (stmt.upserts.length > 0 || stmt.conflictAction === "IGNORE");
   const checkOrderWithoutPk = canDeferAutoRowid
     ? checkOrder.filter((c) => c.index !== undefined)
     : checkOrder;
@@ -824,6 +869,7 @@ export async function executeInsert(
     if (u.where) upsertExprs.push(u.where);
     if (u.assignments) {
       for (const a of u.assignments) upsertExprs.push(a.expr);
+      upsertExprs.push(...upsertChecks.get(u)!.exprs);
     }
   }
   if (stmt.upserts.length > 0 && stmt.returning) {
@@ -895,6 +941,16 @@ export async function executeInsert(
           }
         }
         if (!validateAndCoerceRow(table, previewSlots, stmt.conflictAction, autoRowid ? rowidSlot : -1)) {
+          previews.push({ ignoredBeforeCheck: true, autoRowid: false, explicitIpk: null, checks: [] });
+          endRow = r + 1;
+          continue;
+        }
+        // rowid をまだ採番していない行で rowid に依る CHECK を評価すると、本ループと違う答えになり得る。その行の手前で窓を切る。
+        if (autoRowid && insertChecks.refsSlot(rowidSlot)) {
+          if (r === startRow) endRow = r + 1;
+          break;
+        }
+        if (!insertChecks.accept(previewSlots, stmt.conflictAction)) {
           previews.push({ ignoredBeforeCheck: true, autoRowid: false, explicitIpk: null, checks: [] });
           endRow = r + 1;
           continue;
@@ -1033,6 +1089,7 @@ export async function executeInsert(
       if (!validateAndCoerceRow(table, slots, stmt.conflictAction, deferredRowid ? rowidSlot : -1)) {
         continue; // OR IGNORE
       }
+      if (!insertChecks.accept(slots, stmt.conflictAction)) continue;
 
       // PK / UNIQUE 衝突検査 (SQLite と同じ制約順。最初の衝突が UPSERT 句の選択とエラー表示を決める)
       const hits = await detectConflicts(
@@ -1061,6 +1118,8 @@ export async function executeInsert(
           await applyAssignmentsInPlace(upsert.assignments ?? [], evalRow, updatedRaw, ctx);
           if (!validateAndCoerceRow(table, updatedRaw, stmt.conflictAction)) continue;
           const updatedSlots = overlayHydrated(updatedRaw, firstHit.existingSlots);
+          // DO UPDATE の CHECK は、文頭が OR IGNORE でも誤りになる (SQLite は OE_Abort で更新する)。
+          upsertChecks.get(upsert)!.accept(updatedSlots, "ABORT");
           const updateHits = await detectConflicts(
             txn,
             table,
@@ -1189,8 +1248,9 @@ export async function executeUpdate(
 
   // 2. 文単位 Savepoint の下で更新を適用
   const checkOrder = constraintCheckOrder(table, []);
+  const checks = new RowChecks(table, nowMs, assignedSlots(stmt.assignments));
   const neededSlots = collectNeededSlots(table, {
-    exprs: [...stmt.assignments.map((a) => a.expr), ...(stmt.returning?.exprs ?? [])],
+    exprs: [...stmt.assignments.map((a) => a.expr), ...checks.exprs, ...(stmt.returning?.exprs ?? [])],
   });
   const replaceHydrateSlots = stmt.conflictAction === "REPLACE" ? collectNeededSlots(table) : [];
   const sp = txn.createSavepoint();
@@ -1236,6 +1296,7 @@ export async function executeUpdate(
           }
           if (!validateAndCoerceRow(table, previewRaw, stmt.conflictAction)) continue;
           const previewSlots = overlayHydrated(previewRaw, oldSlots);
+          if (!checks.accept(previewSlots, stmt.conflictAction)) continue;
           for (const c of checkOrder) {
             if (!c.index) {
               const targetKey = encodeDataKeyForRow(table, previewSlots);
@@ -1291,6 +1352,7 @@ export async function executeUpdate(
       }
 
       const newSlots = overlayHydrated(newRaw, oldSlots);
+      if (!checks.accept(newSlots, stmt.conflictAction)) continue;
       const hits = await detectConflicts(txn, table, newSlots, checkOrder, oldSlots, {
         stopAfterFirst: stmt.conflictAction !== "REPLACE",
         hydrateSlots: replaceHydrateSlots,

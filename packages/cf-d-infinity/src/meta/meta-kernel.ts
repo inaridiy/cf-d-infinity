@@ -140,6 +140,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
         physicalSlots,
         indexes,
         ...(op.pkConstraintOrder !== undefined ? { pkConstraintOrder: op.pkConstraintOrder } : {}),
+        ...(op.checks?.length ? { checks: op.checks } : {}),
         ...(op.fts !== undefined ? { fts: op.fts } : {}),
       });
       break;
@@ -168,6 +169,8 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
     case "add_column": {
       const t = table(op.tableName);
       if (t.fts) throw new SqlError("virtual tables may not be altered");
+      if (op.boundTo && (op.boundTo.tableId !== t.tableId || op.boundTo.slotCount !== t.physicalSlots.length))
+        throw new StaleSchemaError(Math.max(0, state.schemaEpoch - 1), state.schemaEpoch);
       if (t.columns.some((c) => same(c.name, op.column.name)))
         throw new SqlError("duplicate column name: " + op.column.name);
       const columnId = t.physicalSlots.reduce((max, slot) => Math.max(max, slot.columnId), 0) + 1;
@@ -175,6 +178,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       replace(t, {
         columns: [...t.columns, logical],
         physicalSlots: [...t.physicalSlots, physical],
+        ...(op.checks?.length ? { checks: [...(t.checks ?? []), ...op.checks] } : {}),
       });
       break;
     }

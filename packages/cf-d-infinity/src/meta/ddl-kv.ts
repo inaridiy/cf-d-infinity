@@ -18,10 +18,12 @@ import {
 } from "../codec/key";
 import { isToastPointer, type RawRowValue } from "../codec/row";
 import { hydrateRawRowAsync } from "../codec/toast";
-import type { CatalogSnapshot, IndexSchema, KeySpan, KvEntry, TableSchema, TxnHandle, WriteOp } from "../contracts/phase1";
+import type { CatalogDdlMutation, CatalogSnapshot, IndexSchema, KeySpan, KvEntry, TableSchema, TxnHandle, WriteOp } from "../contracts/phase1";
 import { KEYSPACE_START, KEYSPACE_END } from "../contracts/phase1";
-import { ConstraintError, ResourceLimitError } from "../errors";
+import { ConstraintError, ResourceLimitError, SqlError } from "../errors";
 import { collectColRefs } from "../sql/expr";
+import { checkPasses, rowExprContext } from "../sql/row-expr";
+import type { SqlValue } from "../value";
 
 export const wholeSpace = { startKey: KEYSPACE_START, endKey: KEYSPACE_END };
 
@@ -119,6 +121,26 @@ export function tableSpans(tableId: number): KeySpan[] {
     encodeIndexTableSpan("global", tableId),
     encodeIndexTableSpan("unique", tableId),
   ];
+}
+
+/**
+ * ADD COLUMN が足した制約を、既にある行が満たすかを確かめる。取引の中の CREATE INDEX と同じく、表の行を 1 つの時刻で読み、読んだ
+ * 区間が確定時に検証されるので、並行して書かれた行も見落とさない。
+ */
+export async function verifyAddedChecks(tx: TxnHandle, next: CatalogSnapshot, op: CatalogDdlMutation, nowMs: number): Promise<void> {
+  if (op.kind !== "add_column" || !op.verifyRows || !op.checks?.length) return;
+  const table = next.tablesById.get(op.boundTo!.tableId)!;
+  const refs = new Set<number>();
+  for (const check of op.checks) collectColRefs(check.expr, refs);
+  const ctx = rowExprContext("check", nowMs);
+  for await (const { key, value } of tx.scanKv(encodeDataTableSpan(table.tableId))) {
+    if (header(key)?.indexId !== 0) continue;
+    const slots = await hydrateRawRowAsync(
+      tx, table.tableId, decodeDataKeyHeader(key)?.slot16 ?? 0, decodeFullRawTableRow(table, value), [...refs],
+    );
+    // 文言と種類は SQLite (sqlite3AlterFinishAddColumn) に揃える。制約の名前は出ない。
+    if (op.checks.some((c) => !checkPasses(c, slots as SqlValue[], ctx))) throw new SqlError("CHECK constraint failed");
+  }
 }
 
 /**

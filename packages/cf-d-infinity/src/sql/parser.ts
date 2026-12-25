@@ -1095,6 +1095,7 @@ class Parser {
       }
       case "CHECK":
         constraint = this.node("constraint_check", s, { checkKw: this.kw(), expr: this.paren(() => this.expr()), clauses: table ? onConflict() : [] });
+        constraint.span = this.innerSpan(constraint.expr);
         break;
       case "FOREIGN": {
         if (!table) this.fail();
@@ -1114,12 +1115,7 @@ class Parser {
       case "DEFAULT":
         if (table) this.fail();
         constraint = this.node("constraint_default", s, { defaultKw: this.kw(), expr: this.defaultValue() });
-        {
-          const e = constraint.expr as Node;
-          constraint.span = trimSqlSpace(
-            e.type === "paren_expr" ? this.source.slice(e.range[0] + 1, e.range[1] - 1) : this.source.slice(e.range[0], e.range[1]),
-          );
-        }
+        constraint.span = this.innerSpan(constraint.expr);
         break;
       case "COLLATE":
         if (table) this.fail();
@@ -1159,6 +1155,12 @@ class Parser {
     }
     const out = name || modifiers.length ? this.node("constraint", start, { name, constraint, modifiers }) : constraint;
     return out;
+  }
+
+  /** 制約の式の文面。外側の括弧と、その内側の前後の空白を除く。 */
+  private innerSpan(e: Node): string {
+    const inner = e.type === "paren_expr" ? 1 : 0;
+    return trimSqlSpace(this.source.slice(e.range[0] + inner, e.range[1] - inner));
   }
 
   /** DEFAULT の値。SQLite では、literal、符号つきの数、括弧の式、識別子だけである。式の続きは読まない (次の制約である)。 */
