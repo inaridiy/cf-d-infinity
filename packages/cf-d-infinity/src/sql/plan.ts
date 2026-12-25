@@ -276,6 +276,7 @@ export type LogicalPlan =
       readonly alias: string;
       readonly schema: readonly OutputColumn[];
     }
+  | Shared<LogicalPlan>
   | {
       /**
        * 表値関数 (json_each / json_tree)。入力の 1 行ごとに引数を評価し、その行に関数の行をつなぐ。引数は入力の列を指せるので、
@@ -317,6 +318,18 @@ interface RecursiveSpec<P> {
   readonly orderBy?: readonly OrderByItem[];
   readonly limit?: BoundExpr;
   readonly offset?: BoundExpr;
+  readonly schema: readonly OutputColumn[];
+}
+
+/**
+ * 乱数を含む CTE の中身。文の中で 1 度だけ実行し、`key` の同じ節 (同じ CTE の別の参照) は覚えた行を読む。SQLite も、2 度以上
+ * 読まれる CTE は一時表に書く。参照ごとに実行すると、`WITH pick AS (SELECT id FROM t ORDER BY random() LIMIT 1)` を 2 か所で
+ * 読む文が、別々の行を見てしまう。乱数のない CTE は何度実行しても同じなので、この節を挟まず、条件を中へ下ろせるままにする。
+ */
+export interface Shared<P> {
+  readonly kind: "shared";
+  readonly key: number;
+  readonly input: P;
   readonly schema: readonly OutputColumn[];
 }
 
@@ -599,6 +612,7 @@ export type PhysicalPlan =
     }
   | ({ readonly kind: "recursive" } & RecursiveSpec<PhysicalPlan>)
   | WorkingScan
+  | Shared<PhysicalPlan>
   | {
       /** 再帰の腕の中で作業表に依らない部分。最初の 1 回だけ読み、以後の展開では覚えた行を返す。 */
       readonly kind: "step_cache";
@@ -716,6 +730,8 @@ export function formatLogicalPlan(plan: LogicalPlan, indent = 0): string {
       return `${pad}LogicalCompound(${plan.op})\n${formatLogicalPlan(plan.left, indent + 1)}\n${formatLogicalPlan(plan.right, indent + 1)}`;
     case "subquery_scan":
       return `${pad}LogicalSubqueryScan(${plan.alias})\n${formatLogicalPlan(plan.input, indent + 1)}`;
+    case "shared":
+      return `${pad}LogicalShared\n${formatLogicalPlan(plan.input, indent + 1)}`;
     case "semi_join":
       return `${pad}LogicalSemiJoin(${plan.joinType}, keys=${plan.leftKeys.length})\n${formatLogicalPlan(plan.left, indent + 1)}\n${formatLogicalPlan(plan.right, indent + 1)}`;
     case "table_func":
@@ -806,6 +822,8 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
       ].join("\n");
     case "working_scan":
       return `${pad}WorkingScan`;
+    case "shared":
+      return `${pad}Shared\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "step_cache":
       return `${pad}StepCache\n${formatPhysicalPlan(plan.input, indent + 1)}`;
   }
@@ -1015,6 +1033,7 @@ export function mapPlanExprsAtDepth(
       };
     case "distinct":
     case "subquery_scan":
+    case "shared":
       return { ...plan, input: sub(plan.input) };
     case "compound":
       return { ...plan, left: sub(plan.left), right: sub(plan.right) };

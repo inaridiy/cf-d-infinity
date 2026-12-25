@@ -215,7 +215,7 @@ refused every time, including in development on one Region.
 |---|---|
 | Statements | `CREATE`/`DROP VIEW`, `CREATE`/`DROP TRIGGER`, `CREATE VIRTUAL TABLE` (except `fts5` with `unicode61 [remove_diacritics 0\|1]` or `trigram [case_sensitive 0\|1]` and optional `UNINDEXED` columns), `ATTACH`/`DETACH`, `VACUUM`, `ANALYZE`, `REINDEX`; the `temp` schema and attached schemas |
 | Table definitions | `FOREIGN KEY`/`REFERENCES`, `STRICT` and table options other than `WITHOUT ROWID`, `CREATE TABLE … AS SELECT`, `ON CONFLICT` clauses on column and table constraints |
-| `ALTER TABLE` | `RENAME COLUMN`, `DROP COLUMN` (`ADD COLUMN` and `RENAME TO` work; `ADD COLUMN` with a date or time function in its `DEFAULT` is an error even on an empty table, where SQLite accepts it, and so is a `CHECK` that the new column's own default does not satisfy; a generated column that refers to itself is refused here too, where SQLite accepts it and fails on reading) |
+| `ALTER TABLE` | `RENAME COLUMN`, `DROP COLUMN` (`ADD COLUMN` and `RENAME TO` work; `ADD COLUMN` with a date or time function, `random()`, `randomblob()`, `changes()` or `last_insert_rowid()` in its `DEFAULT` is an error even on an empty table, where SQLite accepts it, and so is a `CHECK` that the new column's own default does not satisfy; a generated column that refers to itself is refused here too, where SQLite accepts it and fails on reading) |
 | Queries | `RIGHT` and `FULL` joins, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions other than `json_each`, `json_tree`, `jsonb_each` and `jsonb_tree`, those four without arguments or with an argument that refers to a table on their right, `GROUPS` frames, frame `EXCLUDE`, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
 | DML | an `fts5` table as the target or a direct source of `UPDATE … FROM` (wrap the source in a subquery), an aggregate in its `SET`, and `ORDER BY`/`LIMIT` with it; subqueries in `ON CONFLICT` targets and their `WHERE` (SQLite ignores them on non-partial constraints), `RAISE()` |
 | `PRAGMA` | everything except `table_info`, `table_xinfo`, `index_list`, `index_info`, `foreign_keys` and `defer_foreign_keys` (the last two read as 0, and setting them is accepted and has no effect, since foreign keys are refused at `CREATE TABLE`) |
@@ -292,6 +292,7 @@ vitest run test/open` runs them. None depends on placement.
 | Test | Difference |
 |---|---|
 | `outer-aggregate-in-subquery` | SQLite treats `sum(o.v)` inside a subquery as an aggregate of the outer query when it refers only to outer columns. D∞ refuses the statement (`unsupported:`). |
+
 In a recursive CTE whose recursive part has the CTE on the right of a `LEFT JOIN`, SQLite 3.51 reads the CTE's columns
 as the current row's values even on an unmatched row. D∞ reads them as `NULL`, as in any other `LEFT JOIN`.
 
@@ -299,6 +300,17 @@ The date and time functions (`date`, `time`, `datetime`, `julianday`, `unixepoch
 `CURRENT_*`) follow SQLite 3.51 and are compared with it on generated arguments. Three details differ. `'now'` is the
 Worker's clock when the statement starts, and stays the same for the whole statement on every Region. `localtime` is
 always UTC. The 16th digit of `strftime('%J')` is rounded exactly, where SQLite is very rarely off by one.
+
+`random()` and `randomblob()` run only in the Worker, once per row and per call, with random bytes from the platform's
+cryptographic source. A condition that compares them with the leading column of a primary key or an index
+(`WHERE id = abs(random()) % 100 + 1`) draws once per statement and uses the index, as in SQLite. A column of a derived
+table or CTE is computed once per row, and a CTE that uses them is computed once per statement; SQLite sometimes
+computes such a column again at each reference, so `WHERE r < 0 AND r >= 0` over `(SELECT random() AS r …)` can find
+rows there. `randomblob()` and `zeroblob()` return at most 16 MiB.
+
+`changes()`, `total_changes()` and `last_insert_rowid()` belong to one connection: an interactive transaction, a Hrana
+stream, a D1 `batch()`, or one autocommit call. An autocommit call starts with 0, so read the rowid in the same batch or
+transaction, or from `meta.last_row_id` or `RETURNING`. In D1, separate calls usually share a connection.
 
 Generated columns follow SQLite 3.51 and are compared with it on generated definitions and rows, except where SQLite
 loses a type. SQLite gives `excluded.a` the affinity of another column, or none, when the conflict is on the rowid, and

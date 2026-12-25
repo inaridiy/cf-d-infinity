@@ -688,6 +688,7 @@ describe("Bundle B オラクル (Q2b/Q2c 活性・単調時計・防御検証)",
       const fakeRuntime: Runtime = {
         now: () => clock.now,
         random: () => 0.5,
+        randomBytes: (n) => new Uint8Array(n),
         uuid: () => "u",
         after: () => 0,
         cancel: () => {},

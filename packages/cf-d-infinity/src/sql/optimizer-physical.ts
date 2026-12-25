@@ -5,6 +5,7 @@
 // `disableOptimizations: true` を渡すと全パスを無効化し、全表走査 + NestedLoopJoin の素朴な物理計画を
 // 出力する (最適化等価性テストでオラクル突合に使う)。
 
+import { canEvalOnRegion } from "./connection-funcs";
 import type { ColumnType } from "../batch";
 import type { Affinity, Collation } from "../value";
 import {
@@ -271,6 +272,7 @@ function isSelectiveOuter(physical: PhysicalPlan): boolean {
       return true;
     case "recursive":
     case "step_cache":
+    case "shared":
       return isSelectiveOuter(physical.input);
   }
 }
@@ -326,16 +328,12 @@ function lookupRightScan(
   };
 }
 
-function canPushExprToCoprocessor(expr: BoundExpr): boolean {
-  return !exprContainsSubquery(expr) && !exprHasOuterRef(expr);
-}
-
 function wrapInCoprocessorIfEligible(
   scan: Extract<PhysicalPlan, { kind: "table_scan" | "index_scan" }>,
   opts: OptimizeOptions,
 ): PhysicalPlan {
   if (opts.disableOptimizations) return scan;
-  if (scan.residualFilter && !canPushExprToCoprocessor(scan.residualFilter)) {
+  if (scan.residualFilter && !canEvalOnRegion(scan.residualFilter)) {
     return scan;
   }
 
@@ -442,7 +440,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
         !input.coprocessorPlan.partialAgg &&
         !input.coprocessorPlan.topN &&
         input.coprocessorPlan.limit === undefined &&
-        canPushExprToCoprocessor(pred)
+        canEvalOnRegion(pred)
       ) {
         const mergedFilter = combineConjuncts(
           input.coprocessorPlan.filter ? [input.coprocessorPlan.filter, pred] : [pred],
@@ -466,7 +464,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
         !input.coprocessorPlan.partialAgg &&
         !input.coprocessorPlan.topN &&
         input.coprocessorPlan.limit === undefined &&
-        exprs.every(canPushExprToCoprocessor)
+        exprs.every(canEvalOnRegion)
       ) {
         return {
           ...input,
@@ -649,9 +647,9 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
         !input.coprocessorPlan.partialAgg &&
         !input.coprocessorPlan.topN &&
         input.coprocessorPlan.limit === undefined &&
-        bareExprs.every(canPushExprToCoprocessor) &&
-        groupBy.every(canPushExprToCoprocessor) &&
-        aggregates.every((a) => isDecomposableAgg(a) && aggCallExprs(a).every(canPushExprToCoprocessor));
+        bareExprs.every(canEvalOnRegion) &&
+        groupBy.every(canEvalOnRegion) &&
+        aggregates.every((a) => isDecomposableAgg(a) && aggCallExprs(a).every(canEvalOnRegion));
 
       if (canPushPartialAgg) {
         const partialSchema: readonly OutputColumn[] = plan.schema;
@@ -754,7 +752,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
           !sortChild.coprocessorPlan.partialAgg &&
           !sortChild.coprocessorPlan.topN &&
           sortChild.coprocessorPlan.limit === undefined &&
-          orderBy.every((o) => canPushExprToCoprocessor(o.expr))
+          orderBy.every((o) => canEvalOnRegion(o.expr))
         ) {
           const regionCap = limitNum + offsetNum;
           const idxOriented = tryPushIndexOrderToScan(sortChild, columnOrder, top);
@@ -905,6 +903,9 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
 
     case "subquery_scan":
       return lowerToPhysical(plan.input, opts, underLimit);
+
+    case "shared":
+      return { ...plan, input: lowerToPhysical(plan.input, opts) };
 
     case "semi_join": {
       const { joinType, leftKeys, rightKeys, keyCollations, keyAffinities, schema } = plan;

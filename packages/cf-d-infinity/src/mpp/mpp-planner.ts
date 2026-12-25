@@ -7,6 +7,7 @@
 //
 // ここにあるのは進行役だけで、答えは持たない。消えても、同じ queryId で呼び直せば QueryDO の記録から続きを進められる。
 
+import { ConnectionState, canEvalOnRegion } from "../sql/connection-funcs";
 import type { CatalogSnapshot, KeySpan } from "../contracts/phase1";
 import { toRows } from "../batch";
 import { encodeDataTableSpan } from "../codec/key";
@@ -109,6 +110,7 @@ function mapScans(plan: PhysicalPlan, onScan: (scan: ScanPlan) => PhysicalPlan, 
     case "recursive":
       return mapRecursive<PhysicalPlan>(plan, go, ex);
     case "step_cache":
+    case "shared":
       return { ...plan, input: go(plan.input) };
     case "working_scan":
       return plan;
@@ -125,7 +127,7 @@ export function toExchangePlan(plan: PhysicalPlan, opts: OptimizeOptions): Physi
     const { schema } = scan;
     if (scan.kind === "coprocessor_scan") return { ...scan, fallbackPlan: empty(schema) };
     const { residualFilter: filter, table } = scan;
-    const pushable = filter && !exprContainsSubquery(filter) && !exprHasOuterRef(filter);
+    const pushable = filter && canEvalOnRegion(filter);
     const covering = scan.kind === "index_scan";
     const coprocessorPlan: V2CoprocessorPlan = {
       kind: "v2_scan",
@@ -324,7 +326,7 @@ export class MppEngine {
     const { plan: logical, catalog } = await this.bind(sql);
     const { schemaEpoch } = catalog;
     const nowMs = runtime.now();
-    const opts: OptimizeOptions = { params, nowMs, maxMemoryBytes };
+    const opts: OptimizeOptions = { params, nowMs, maxMemoryBytes, connection: new ConnectionState(runtime) };
     const plan = toExchangePlan(optimizeAndPlan(logical, opts), opts);
     const scans = scansOf(plan);
     const spans = scans.flatMap((s) => s.spans);

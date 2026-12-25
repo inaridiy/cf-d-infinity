@@ -43,6 +43,7 @@ import {
   type BoundExpr,
 } from "./expr-ir";
 import { planHasOuterRef } from "./binder-scope";
+import { planIsVolatile } from "./connection-funcs";
 import type { Affinity, Collation, SqlValue } from "../value";
 import { mapRecursive, type HashKeyAffinity, type LogicalPlan, type OutputColumn, type SemiJoinType } from "./plan";
 
@@ -161,6 +162,8 @@ function analyzeFilterChain(node: LogicalPlan): InnerShape | null {
     cur = cur.input;
   }
   const base = cur;
+  // 相関する副問い合わせは外側の行ごとに乱数を引き直す。結合に直すと、内側の行ごとに 1 度しか引かない。
+  if (planHasOuterRef(node) && planIsVolatile(node)) return null;
   if (planHasOuterRef(base)) return null;
   const local: BoundExpr[] = [];
   const keys: KeyPair[] = [];
@@ -522,6 +525,7 @@ export function passDecorrelate(plan: LogicalPlan, keepNested: KeepNested): Logi
     case "limit":
     case "distinct":
     case "subquery_scan":
+    case "shared":
     case "table_func":
     case "window":
       return { ...plan, input: sub(plan.input) };

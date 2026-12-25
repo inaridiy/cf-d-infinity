@@ -404,9 +404,11 @@ export class InMemTxnClient implements TxnClient {
   private store = new InMemMvccStore();
   private logicalTime = 1_000_000;
   private nextRuntimeUuid = 0;
+  private readonly rng = new SeededRng(1);
   readonly runtime: Runtime = {
     now: () => this.logicalTime,
     random: () => 0.5,
+    randomBytes: (n) => this.rng.bytes(n),
     uuid: () => `inmem-${++this.nextRuntimeUuid}`,
     after: (ms, fn) => {
       let cancelled = false;
@@ -1325,7 +1327,7 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
     const next = this.client.stageCatalog(this.staged, op);
     if (!next) return this.catalog;
     const entries = op.kind === "create_index" ? await stagedIndexWrites(this, snapshot(next)) : [];
-    await verifyAddedColumn(this, snapshot(next), op, this.client.runtime.now());
+    await verifyAddedColumn(this, snapshot(next), op, this.client.runtime);
     this.ddlLog.push({ at: this.createSavepoint(), before: this.staged });
     this.staged = next;
     this.stageWrites(entries);

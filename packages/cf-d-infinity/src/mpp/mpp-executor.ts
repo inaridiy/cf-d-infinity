@@ -4,6 +4,7 @@
 // - Reduce は、Region が答える場合と同じ物理計画を同じ演算子で実行する。違うのは、走査の葉が Region ではなく Exchange から
 //   読むことだけなので、集約・結合・窓関数・並べ替えの意味が Tier 1 と分かれることがない (規則 4)。
 
+import { ConnectionState } from "../sql/connection-funcs";
 import { DEFAULT_BATCH_SIZE, estimateBytes, fromRows, type Batch } from "../batch";
 import { compareBytes, decodeDataKeyHeader, encodeOverflowChunkKey, nextKeyAfter } from "../codec/key";
 import { projectOutputSlots, storedSlotsFor } from "../codec/generated";
@@ -405,6 +406,8 @@ export class MppExecutor implements ExecutorRpc {
       nowMs,
       maxMemoryBytes,
       uncorrelatedCache: new Map(),
+      // 分散実行は 1 つの SELECT だけの接続なので、changes() などは 0 になる。
+      optOptions: { connection: new ConnectionState(runtime) },
     });
     const inputs = [...source.used.values()];
     const from = { queryId, stageId: 0, taskId: 0, attemptId: token };

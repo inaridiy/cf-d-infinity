@@ -42,7 +42,7 @@ import {
   type BoundExpr,
   type BinaryOp,
 } from "./expr-ir";
-import { TIME_FUNCS } from "./datetime";
+import { isLateFunc } from "./connection-funcs";
 import { KNOWN_SCALAR_FUNCS, acceptsArgCount } from "./functions";
 import { JSON_EACH_VISIBLE_COLUMNS, JSON_TABLE_FUNCS } from "./json";
 import { dropSortedSubtype } from "./json-subtype";
@@ -92,7 +92,7 @@ export function isPureFtsConstExpr(expr: BoundExpr): boolean {
     ) {
       return true;
     }
-    if (e.kind === "func") return TIME_FUNCS.has(e.name);
+    if (e.kind === "func") return isLateFunc(e.name);
     return false;
   });
 }
@@ -510,6 +510,7 @@ export function planHasOuterRef(plan: LogicalPlan): boolean {
       );
     case "distinct":
     case "subquery_scan":
+    case "shared":
       return planHasOuterRef(plan.input);
     case "compound":
       return planHasOuterRef(plan.left) || planHasOuterRef(plan.right);

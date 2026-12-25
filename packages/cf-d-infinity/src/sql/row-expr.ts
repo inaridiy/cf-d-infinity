@@ -5,9 +5,9 @@
 
 import type { CheckConstraintSpec, RowExprSpec } from "../contracts/phase1";
 import type { SqlValue } from "../value";
-import { TIME_FUNCS } from "./datetime";
+import { isLateFunc } from "./connection-funcs";
 import { evalExprSync, toSqliteBool } from "./expr";
-import { someExpr, type EvalContext } from "./expr-ir";
+import { someExpr, type ConnectionView, type EvalContext } from "./expr-ir";
 import { dequoteLeading } from "./lexer";
 
 /** 行の式を書ける場所。prohibited と pureIn は SQLite の誤りの文言に出る名前。 */
@@ -20,9 +20,9 @@ export const ROW_EXPR_USES = {
 } as const;
 export type RowExprUse = keyof typeof ROW_EXPR_USES;
 
-/** 行の式を評価する文脈。`nowMs` は CHECK の中の CURRENT_* だけが読む。 */
-export function rowExprContext(use: RowExprUse, nowMs?: number): EvalContext {
-  return { params: [], pureIn: ROW_EXPR_USES[use].pureIn, ...(nowMs !== undefined ? { nowMs } : {}) };
+/** 行の式を評価する文脈。`nowMs` と `connection` は CHECK だけが読む (SQLite は CHECK に CURRENT_* も random() も許す)。 */
+export function rowExprContext(use: RowExprUse, nowMs?: number, connection?: ConnectionView): EvalContext {
+  return { params: [], pureIn: ROW_EXPR_USES[use].pureIn, ...(nowMs !== undefined ? { nowMs } : {}), ...(connection ? { connection } : {}) };
 }
 
 /** 行の式の値。`slots` は表の全物理スロットの値。 */
@@ -45,7 +45,7 @@ export function checkPasses(check: CheckConstraintSpec, slots: readonly SqlValue
 
 /**
  * `known` にある列の値だけで CHECK が決まるなら、満たすかどうかを返す。他の列にも依るなら "depends_on_row"。
- * 時刻に依る CHECK も行ごとに確かめる。
+ * 時刻や乱数に依る CHECK も行ごとに確かめる。
  */
 export function checkHoldsForDefaults(
   check: CheckConstraintSpec,
@@ -55,7 +55,7 @@ export function checkHoldsForDefaults(
   for (const [slot, value] of known) slots[slot] = value;
   const depends = someExpr(
     check.expr,
-    (e) => (e.kind === "col" && !known.has(e.index)) || (e.kind === "func" && TIME_FUNCS.has(e.name)),
+    (e) => (e.kind === "col" && !known.has(e.index)) || (e.kind === "func" && isLateFunc(e.name)),
   );
   return depends ? "depends_on_row" : checkPasses(check, slots, rowExprContext("check"));
 }

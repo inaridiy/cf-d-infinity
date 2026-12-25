@@ -191,6 +191,7 @@ export function passCorrelatedLookup(plan: LogicalPlan): LogicalPlan {
     case "limit":
     case "distinct":
     case "subquery_scan":
+    case "shared":
     case "table_func":
     case "window":
       return { ...plan, input: passCorrelatedLookup(plan.input) };
@@ -220,6 +221,7 @@ function outerRowBound(plan: LogicalPlan): number {
     case "sort":
     case "distinct":
     case "subquery_scan":
+    case "shared":
     case "window":
       return outerRowBound(plan.input);
     case "aggregate":
