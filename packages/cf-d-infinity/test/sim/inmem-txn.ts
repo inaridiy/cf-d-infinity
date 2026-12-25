@@ -53,9 +53,9 @@ import {
   type TxnHandle,
   type WriteOp,
 } from "../../src/contracts/phase1";
-import { ConflictError, ConstraintError, SqlError, StaleSchemaError } from "../../src/errors";
-import { header, stagedIndexWrites, wholeSpace } from "../../src/meta/ddl-kv";
-import { mutate, snapshot, type CatalogState } from "../../src/meta/meta-kernel";
+import { ConflictError, SqlError, StaleSchemaError } from "../../src/errors";
+import { header, stagedIndexWrites, uniqueViolation, verifyAddedColumn, wholeSpace } from "../../src/meta/ddl-kv";
+import { mutate, resolveIndexColumns, snapshot, type CatalogState } from "../../src/meta/meta-kernel";
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
 import type { Runtime } from "../../src/runtime";
 import { applyAffinity, asciiFold, type SqlValue } from "../../src/value";
@@ -555,6 +555,17 @@ export class InMemTxnClient implements TxnClient {
   }
 
   async executeDdl(ddlOp: CatalogDdlMutation): Promise<CatalogSnapshot> {
+    // 既にある行を確かめる変更は、本物 (DistributedTxnClient) と同じく取引の中の DDL として行う。
+    if (ddlOp.kind === "add_column" && ddlOp.verifyRows) {
+      const tx = await this.begin();
+      try {
+        await tx.stageDdl(ddlOp);
+        await tx.commit();
+      } finally {
+        await tx.rollback();
+      }
+      return this.snapshotCatalog();
+    }
     switch (ddlOp.kind) {
       case "create_table": {
         const folded = asciiFold(ddlOp.name);
@@ -591,6 +602,7 @@ export class InMemTxnClient implements TxnClient {
             notNull: spec.notNull,
             defaultValue,
             ...(spec.defaultExpr ? { defaultExpr: spec.defaultExpr } : {}),
+            ...(spec.generated ? { generated: spec.generated } : {}),
           });
         }
 
@@ -645,6 +657,7 @@ export class InMemTxnClient implements TxnClient {
           physicalSlots,
           indexes,
           ...(ddlOp.pkConstraintOrder !== undefined ? { pkConstraintOrder: ddlOp.pkConstraintOrder } : {}),
+          ...(ddlOp.checks?.length ? { checks: ddlOp.checks } : {}),
           ...(ddlOp.fts !== undefined ? { fts: ddlOp.fts } : {}),
         };
         this.tablesById.set(tableId, tableSchema);
@@ -755,6 +768,7 @@ export class InMemTxnClient implements TxnClient {
           collation: ddlOp.column.collation,
           notNull: ddlOp.column.notNull,
           defaultValue,
+          ...(ddlOp.column.generated ? { generated: ddlOp.column.generated } : {}),
         };
         const newSlot: PhysicalSlotSchema = {
           slotIndex,
@@ -766,6 +780,7 @@ export class InMemTxnClient implements TxnClient {
           ...table,
           columns: [...table.columns, newCol],
           physicalSlots: [...table.physicalSlots, newSlot],
+          ...(ddlOp.checks?.length ? { checks: [...(table.checks ?? []), ...ddlOp.checks] } : {}),
         };
         this.tablesById.set(table.tableId, updated);
         this.tablesByFoldedName.set(folded, updated);
@@ -789,17 +804,7 @@ export class InMemTxnClient implements TxnClient {
         if ((ddlOp.tableId !== undefined || ddlOp.whereExpr !== undefined) && table.tableId !== ddlOp.tableId) {
           throw new StaleSchemaError(Math.max(0, this.schemaEpoch - 1), this.schemaEpoch);
         }
-        const colByFolded = new Map(table.columns.map((c) => [asciiFold(c.name), c]));
-        const keyColumns: IndexColumnSpec[] = ddlOp.columns.map((ref) => {
-          const c = colByFolded.get(asciiFold(ref.columnName));
-          if (!c) throw new SqlError(`no such column: ${ref.columnName}`);
-          return {
-            columnId: c.columnId,
-            slotIndex: c.slotIndex,
-            dir: ref.dir,
-            collation: ref.collation,
-          };
-        });
+        const keyColumns = resolveIndexColumns(table.columns, ddlOp.columns);
         const indexId = this.nextIndexId++;
         const newIndex: IndexSchema = {
           indexId,
@@ -810,6 +815,7 @@ export class InMemTxnClient implements TxnClient {
           state: "public",
           keyColumns,
           ...(ddlOp.whereExpr !== undefined ? { whereExpr: ddlOp.whereExpr } : {}),
+            ...(ddlOp.whereText !== undefined ? { whereText: ddlOp.whereText } : {}),
         };
 
         // 既存行をバックフィル (UNIQUE 索引なら一意性違反も同時に検証)
@@ -828,7 +834,7 @@ export class InMemTxnClient implements TxnClient {
             if (newIndex.kind === "unique" && !built.hasNull) {
               const hex = keyToHex(built.key);
               if (uniqueSeen.has(hex)) {
-                throw new ConstraintError(`UNIQUE constraint failed: ${table.name}`);
+                throw uniqueViolation(table, newIndex);
               }
               uniqueSeen.add(hex);
             }
@@ -1013,12 +1019,7 @@ export class InMemTxnClient implements TxnClient {
       // 分散実装の試験 (test/q4-unique-online-replays.test.ts) が扱う。
       throw new Error("this harness does not build UNIQUE indexes online");
     }
-    const colByFolded = new Map(table.columns.map((c) => [asciiFold(c.name), c]));
-    const keyColumns: IndexColumnSpec[] = op.columns.map((ref) => {
-      const c = colByFolded.get(asciiFold(ref.columnName));
-      if (!c) throw new SqlError(`no such column: ${ref.columnName}`);
-      return { columnId: c.columnId, slotIndex: c.slotIndex, dir: ref.dir, collation: ref.collation };
-    });
+    const keyColumns = resolveIndexColumns(table.columns, op.columns);
     const indexId = this.nextIndexId++;
     const newIndex: IndexSchema = {
       indexId,
@@ -1029,6 +1030,7 @@ export class InMemTxnClient implements TxnClient {
       state: "absent",
       keyColumns,
       ...(op.whereExpr !== undefined ? { whereExpr: op.whereExpr } : {}),
+            ...(op.whereText !== undefined ? { whereText: op.whereText } : {}),
     };
     const updated: TableSchema = { ...table, indexes: [...table.indexes, newIndex] };
     this.tablesById.set(table.tableId, updated);
@@ -1323,6 +1325,7 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
     const next = this.client.stageCatalog(this.staged, op);
     if (!next) return this.catalog;
     const entries = op.kind === "create_index" ? await stagedIndexWrites(this, snapshot(next)) : [];
+    await verifyAddedColumn(this, snapshot(next), op, this.client.runtime.now());
     this.ddlLog.push({ at: this.createSavepoint(), before: this.staged });
     this.staged = next;
     this.stageWrites(entries);

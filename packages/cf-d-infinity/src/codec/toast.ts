@@ -13,6 +13,7 @@ import { ResourceLimitError } from "../errors";
 import type { HlcBytes } from "../hlc";
 import { MAX_SINGLE_KV_OP_BYTES } from "../storage/backend";
 import type { SqlValue } from "../value";
+import { projectOutputSlots, storedSlotsFor } from "./generated";
 import { rawSlotValueOrDefault } from "./index-entry";
 import {
   OVERFLOW_BLOB_ID_BYTES,
@@ -46,15 +47,17 @@ export function toastHydrationBudget(maxMemoryBytes?: number): number {
   return Math.max(TOAST_CHUNK_BYTES, Math.min(DEFAULT_TOAST_HYDRATION_BATCH_BYTES, cap));
 }
 
-/** 1 行を `outputSlots` だけ水和したときの推定バイト数 (本体行バイト数 + 対象スロット内の TOAST `byteLen` 合計)。 */
+/** 1 行を `outputSlots` だけ水和したときの推定バイト数 (本体行バイト数 + それを得るのに読む TOAST の `byteLen` 合計)。 */
 export function estimateHydratedRowBytes(
+  table: TableSchema,
   raw: readonly RawRowValue[],
   rawBytes: number,
   outputSlots: readonly number[],
 ): number {
   let total = rawBytes;
-  for (let i = 0; i < outputSlots.length; i++) {
-    const v = raw[outputSlots[i]!];
+  const slots = storedSlotsFor(table, outputSlots);
+  for (let i = 0; i < slots.length; i++) {
+    const v = raw[slots[i]!];
     if (v !== undefined && isToastPointer(v)) total += v.byteLen;
   }
   return total;
@@ -262,6 +265,11 @@ export function decodeTableRowSlotsSync(
   outputSlots: readonly number[],
 ): SqlValue[] | null {
   if (outputSlots.length === 0) return [];
+  const stored = storedSlotsFor(table, outputSlots);
+  if (stored !== outputSlots) {
+    const values = decodeTableRowSlotsSync(store, readTs, rowKey, entryValue, table, stored);
+    return values && projectOutputSlots(table, stored, values, outputSlots);
+  }
   const raw = decodeRawRow(entryValue);
   let slot16: number | undefined;
   const out: SqlValue[] = new Array(outputSlots.length);
@@ -299,6 +307,19 @@ export function decodeTableRowSlotsFilteredSync(
   passes: (partialRow: SqlValue[]) => boolean,
 ): { readonly matched: false } | { readonly matched: true; readonly row: SqlValue[] } | null {
   if (outputSlots.length === 0) return passes([]) ? { matched: true, row: [] } : { matched: false };
+  if (storedSlotsFor(table, outputSlots) !== outputSlots) {
+    // VIRTUAL 列を含む行も、条件に要る列だけを先に計算し、落ちた行の他の列は水和も計算もしない。
+    const row: SqlValue[] = new Array(outputSlots.length).fill(null);
+    const load = (indices: readonly number[]): boolean => {
+      const values = decodeTableRowSlotsSync(store, readTs, rowKey, entryValue, table, indices.map((i) => outputSlots[i]!));
+      values?.forEach((v, k) => (row[indices[k]!] = v));
+      return values !== null;
+    };
+    const first = filterOutIndices.filter((i) => i >= 0 && i < outputSlots.length);
+    if (!load(first)) return null;
+    if (!passes(row)) return { matched: false };
+    return load(outputSlots.flatMap((_, i) => (first.includes(i) ? [] : [i]))) ? { matched: true, row } : null;
+  }
   const raw = decodeRawRow(entryValue);
   let slot16: number | undefined;
   const resolveSlot = (outIdx: number): { ok: true; value: SqlValue } | { ok: false } => {
@@ -418,6 +439,11 @@ export async function decodeTableRowsBatchAsync(
 ): Promise<SqlValue[][]> {
   if (rows.length === 0) return [];
   if (outputSlots.length === 0) return rows.map(() => []);
+  const stored = storedSlotsFor(table, outputSlots);
+  if (stored !== outputSlots) {
+    const decoded = await decodeTableRowsBatchAsync(txn, table, rows, stored, opts);
+    return decoded.map((values) => projectOutputSlots(table, stored, values, outputSlots));
+  }
   const decodedRows: RawRowValue[][] = new Array(rows.length);
   const refs: { readonly rowIdx: number; readonly outIdx: number; readonly ptr: ToastPointer; readonly offset: number }[] = [];
   const chunkKeys: Uint8Array[] = [];

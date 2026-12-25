@@ -51,6 +51,31 @@ export interface DefaultExprSpec {
   readonly text: string;
 }
 
+/**
+ * 表の 1 行に束縛した式 (`CHECK` など)。行を書くときに、その行だけから評価する (`sql/row-expr.ts`)。
+ * 列参照の `index` は表の物理 `slotIndex` で、列の名前を変えても変わらない。文面 `text` は列の名前を含むので、
+ * 名前を変える ALTER は `text` も書き直すこと。
+ */
+export interface RowExprSpec {
+  readonly expr: BoundExpr;
+  /** 書いたままの文面 (外側の括弧と前後の空白を除く)。 */
+  readonly text: string;
+}
+
+/** `CHECK` 制約 1 つ。並びは宣言の順で、その順に評価する。 */
+export interface CheckConstraintSpec extends RowExprSpec {
+  /** `CONSTRAINT <名前>`。なければ、誤りの文言には文面を使う。 */
+  readonly name?: string;
+}
+
+/**
+ * 生成列 (`GENERATED ALWAYS AS`)。`stored` なら行と一緒に書き、そうでなければ (VIRTUAL) 行には NULL を置いて読むたびに計算する。
+ * 値には列の親和性を掛ける。計算の順と、読むのに要る列は `codec/generated.ts` が決める。
+ */
+export interface GeneratedColumnSpec extends RowExprSpec {
+  readonly stored: boolean;
+}
+
 export interface ColumnSchema {
   readonly columnId: number;       // 不変 uint32 (>= 1)
   readonly name: string;           // 表示名 (照合は asciiFold(name))
@@ -61,6 +86,7 @@ export interface ColumnSchema {
   readonly notNull: boolean;
   readonly defaultValue: SqlValue; // 列の affinity 適用済み正規化値 (ADD COLUMN 時の旧行補完にもそのまま使う)
   readonly defaultExpr?: DefaultExprSpec; // あれば defaultValue は NULL (ADD COLUMN では付けられない)
+  readonly generated?: GeneratedColumnSpec; // あれば defaultValue は NULL
 }
 
 export interface PhysicalSlotSchema {
@@ -70,11 +96,16 @@ export interface PhysicalSlotSchema {
   readonly defaultValue: SqlValue; // 列の affinity 適用済み正規化値
 }
 
+/** 式索引のキー列の `columnId` (SQLite の XN_EXPR。PRAGMA index_info の cid にもなる)。 */
+export const EXPR_COLUMN_ID = -2;
+
 export interface IndexColumnSpec {
-  readonly columnId: number;       // hidden_rowid の場合は 0
-  readonly slotIndex: number;
+  readonly columnId: number;       // hidden_rowid の場合は 0、式なら EXPR_COLUMN_ID
+  readonly slotIndex: number;      // 式なら -1
   readonly dir: SortDirection;
   readonly collation: Collation;
+  /** 式索引のキー列。値は行からこの式で決まる (`indexKeyValue`)。`expr` は外側の COLLATE を除いたもの、`text` は書いたまま。 */
+  readonly expr?: RowExprSpec;
 }
 
 export interface IndexSchema {
@@ -88,6 +119,8 @@ export interface IndexSchema {
   readonly keyColumns: readonly IndexColumnSpec[];
   /** 部分索引 (`CREATE [UNIQUE] INDEX ... WHERE`) の束縛済み述語 (対象表の物理 `slotIndex` を参照)。 */
   readonly whereExpr?: BoundExpr;
+  /** `whereExpr` の、書いたままの文面。この項目ができる前に作った索引にはない。 */
+  readonly whereText?: string;
 }
 
 export interface FtsTableSpec {
@@ -118,6 +151,7 @@ export interface TableSchema {
    * 表の作成時の索引 (`uniqueIndexes`) は消せず後から作る索引は後ろに付くので、この数は表の生涯を通じて変わらない。
    */
   readonly pkConstraintOrder?: number;
+  readonly checks?: readonly CheckConstraintSpec[];
 }
 
 export interface CatalogSnapshot {
@@ -137,19 +171,27 @@ export interface NewColumnSpec {
   readonly notNull: boolean;
   readonly defaultValue: SqlValue;
   readonly defaultExpr?: DefaultExprSpec;
+  readonly generated?: GeneratedColumnSpec;
 }
 
-export interface NewIndexColumnRef {
+/** 主キーと UNIQUE 制約の列。式は書けない。 */
+export interface NewKeyColumnRef {
   readonly columnName: string;
   readonly dir: SortDirection;
   readonly collation: Collation;
+  readonly expr?: undefined;
 }
+
+/** CREATE INDEX の列。列の名前か、表の行に束縛した式。 */
+export type NewIndexColumnRef =
+  | NewKeyColumnRef
+  | { readonly expr: RowExprSpec; readonly dir: SortDirection; readonly collation: Collation; readonly columnName?: undefined };
 
 export interface NewInlineIndexSpec {
   readonly name: string;
   readonly kind: IndexKind;
   readonly origin?: IndexOrigin;
-  readonly columns: readonly NewIndexColumnRef[];
+  readonly columns: readonly NewKeyColumnRef[];
 }
 
 export type CatalogDdlMutation =
@@ -160,10 +202,11 @@ export type CatalogDdlMutation =
       readonly rowidMode: RowidMode;
       readonly columns: readonly NewColumnSpec[];
       /** rowidMode !== "hidden_rowid" のときの主キー列指定 (列名は columns の中から指定)。 */
-      readonly pkColumns: readonly NewIndexColumnRef[];
+      readonly pkColumns: readonly NewKeyColumnRef[];
       readonly uniqueIndexes: readonly NewInlineIndexSpec[];
       /** WITHOUT ROWID 表のときだけ: `uniqueIndexes` のうち主キーより先に作られる数 (`TableSchema.pkConstraintOrder`)。 */
       readonly pkConstraintOrder?: number;
+      readonly checks?: readonly CheckConstraintSpec[];
       /** FTS5 仮想表のときだけ設定される。 */
       readonly fts?: FtsTableSpec;
     }
@@ -181,6 +224,14 @@ export type CatalogDdlMutation =
       readonly kind: "add_column";
       readonly tableName: string;
       readonly column: NewColumnSpec;
+      /**
+       * 行に束縛した式を持つときだけ: 束縛した時の表。適用する時に別の表になっていたり列が増えていたりすれば、`slotIndex` が
+       * ずれるので、束縛からやり直させる (StaleSchemaError)。
+       */
+      readonly boundTo?: { readonly tableId: number; readonly slotCount: number };
+      readonly checks?: readonly CheckConstraintSpec[];
+      /** 既にある行が新しい制約を満たすかを、行を読んで確かめること。式だけで決まるなら付けない。 */
+      readonly verifyRows?: boolean;
     }
   | {
       readonly kind: "create_index";
@@ -192,6 +243,7 @@ export type CatalogDdlMutation =
       readonly kind_: IndexKind;
       readonly columns: readonly NewIndexColumnRef[];
       readonly whereExpr?: BoundExpr;
+      readonly whereText?: string;
     }
   | {
       readonly kind: "drop_index";

@@ -6,24 +6,14 @@
 // `remake-rebabel` の移植 (`sqlite-*.ts` 約 1.2 万行) でアプリ側の JS 側 JSON 加工・
 // 制約削除 (`OMITTED_DINF_CONSTRAINTS`) 等で回避していた未実装項目を追跡する
 // (`IN > 64` と部分索引 `SELECT` 選択は `test/in-list-and-partial-index-select.test.ts`、日時関数と
-// 時刻に依る DEFAULT は `test/datetime.test.ts` へ昇格済み)。
+// 時刻に依る DEFAULT は `test/datetime.test.ts`、CHECK は `test/check-constraints.test.ts`、
+// 式索引は `test/expression-indexes.test.ts` へ昇格済み)。
 // 既存の `test/open/returning-table-alias.test.ts` と併せて追跡する。
 
 import { describe, expect, it } from "vitest";
 import { onAll } from "./helpers";
 
 describe("[DINF-R4] Rebabel 移植で回避した SQLite 互換ギャップ (未実装)", () => {
-  it("CHECK 制約を強制する", async () => {
-    const r = await onAll(
-      ["CREATE TABLE t (id INTEGER PRIMARY KEY, status TEXT CHECK (status IN ('a', 'b')))"],
-      "INSERT INTO t VALUES (1, 'c')",
-    );
-    expect(typeof r.sqlite).toBe("string");
-    expect(String(r.sqlite)).toMatch(/CHECK constraint failed/i);
-    expect(r.oneRegion).toEqual(r.sqlite);
-    expect(r.fourRegions).toEqual(r.sqlite);
-  });
-
   it("標準 JSON 生成・更新関数 (json_object / json_set / json_patch) を SQLite と同じに評価する", async () => {
     const r = await onAll(
       [],
@@ -44,20 +34,6 @@ describe("[DINF-R4] Rebabel 移植で回避した SQLite 互換ギャップ (未
       ],
       "SELECT id, v FROM dst ORDER BY id",
     );
-    expect(r.oneRegion).toEqual(r.sqlite);
-    expect(r.fourRegions).toEqual(r.sqlite);
-  });
-
-  it("式一意索引 (CREATE UNIQUE INDEX ... ON t(a, coalesce(b, ''))) を強制する", async () => {
-    const r = await onAll(
-      [
-        "CREATE TABLE va (id INTEGER PRIMARY KEY, alias_key TEXT NOT NULL, scope_owner_id TEXT)",
-        "CREATE UNIQUE INDEX va_u ON va (alias_key, coalesce(scope_owner_id, ''))",
-        "INSERT INTO va VALUES (1, 'neurips', NULL)",
-      ],
-      "INSERT INTO va VALUES (2, 'neurips', NULL)",
-    );
-    expect(typeof r.sqlite).toBe("string");
     expect(r.oneRegion).toEqual(r.sqlite);
     expect(r.fourRegions).toEqual(r.sqlite);
   });

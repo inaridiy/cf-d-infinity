@@ -36,7 +36,7 @@ import {
   uncertaintyLimit,
   type HlcBytes,
 } from "../hlc";
-import { header, stagedIndexWrites, tableSpans, wholeSpace } from "../meta/ddl-kv";
+import { header, verifyAddedColumn, stagedIndexWrites, tableSpans, wholeSpace } from "../meta/ddl-kv";
 import type { MetaRpc, StagedCatalog } from "../meta/meta-kernel";
 import { isOnlineDdl, OnlineDdlCoordinator, type DdlFaults } from "../meta/online-ddl";
 import {
@@ -253,6 +253,17 @@ export class DistributedTxnClient implements TxnClient {
    */
   async executeDdl(op: CatalogDdlMutation): Promise<CatalogSnapshot> {
     if (isOnlineDdl(op)) return this.onlineDdl.execute(op);
+    // 既にある行を確かめる変更は、行を読む取引の中の DDL として行い、読んだ行と一緒に確定時に検証する (Q9)。
+    if (op.kind === "add_column" && op.verifyRows) {
+      const tx = await this.begin();
+      try {
+        await tx.stageDdl(op);
+        await tx.commit();
+      } finally {
+        await tx.rollback();
+      }
+      return this.cache.catalog.reload();
+    }
     // DDL は 1 度に 1 つ。進行中のオンライン DDL は、その協調側が生きているかに依らず、終わらせてから始める。
     await this.onlineDdl.finishJobs();
     // カタログの変更は最新の版に対して計画する。古い写しから始めても断られるだけなので、先に取り直す。
@@ -876,6 +887,7 @@ class DistributedTxnHandle implements TxnHandle {
     if (!next) return this.catalog;
     // 既存の行から索引を作れなければ (一意索引の重複など)、手元の版を変えずに投げる。
     const entries = op.kind === "create_index" ? await stagedIndexWrites(this, next.catalog) : [];
+    await verifyAddedColumn(this, next.catalog, op, this.services.runtime.now());
     this.ddlLog.push({ at: this.createSavepoint(), before: this.staged });
     for (const { tableId } of next.catalog.tablesById.values())
       if (!this.catalog.tablesById.has(tableId)) this.created.push(...tableSpans(tableId));
