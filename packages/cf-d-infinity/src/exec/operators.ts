@@ -673,7 +673,8 @@ function scanOfFallback(plan: PhysicalPlan): Extract<PhysicalPlan, { kind: "tabl
 }
 
 /**
- * Coprocessor 押し下げをバイパスして Worker 側 `fallbackPlan` へ切替えるべきか (RYOW / mid-slot16 分割 / 点読取)。
+ * Coprocessor 押し下げをバイパスして Worker 側 `fallbackPlan` へ切替えるべきか (RYOW / 点読取)。
+ * Region の境目が slot の途中にあっても押し下げる: 行とその TOAST のチャンクは、必ず同じ Region にある。
  *
  * 書ける取引の中で、走査がキーを数個の点で読めるなら、Region に計画を送らず、Worker が点読取で読む (pointKeysOfScan)。読む行は
  * 同じで、RPC も増えない。ただし 64 KiB を超える値 (TOAST) を持つ行は、値を取りに行く往復が 1 つ増える。
@@ -683,10 +684,7 @@ function shouldBypassCoprocessor(
   plan: Extract<PhysicalPlan, { kind: "coprocessor_scan" }>,
   txn: TxnHandle,
 ): boolean {
-  const midSlotSplit =
-    plan.coprocessorPlan.scanKind === "table" &&
-    txn.hasMidSlotBoundary?.(plan.coprocessorPlan.table.tableId) === true;
-  if (midSlotSplit || txn.hasStagedWritesIn(plan.spans)) return true;
+  if (txn.hasStagedWritesIn(plan.spans)) return true;
   // 書かない取引 (autocommit の SELECT) では、読んだ値を後で使う文がない。Region に任せれば、大きい値 (TOAST) も同じ往復で組み立てる。
   if (txn.readOnly) return false;
   const scan = scanOfFallback(plan.fallbackPlan);
@@ -1047,8 +1045,7 @@ class IndexLookupJoinOperator implements BatchOperator {
     this.innerTrips++;
 
     if (!index || coveringMap) {
-      const midSlotSplit = !index && this.rt.txn.hasMidSlotBoundary?.(table.tableId) === true;
-      if (!midSlotSplit && !this.rt.optOptions?.disableOptimizations && !this.rt.txn.hasStagedWritesIn(norm)) {
+      if (!this.rt.optOptions?.disableOptimizations && !this.rt.txn.hasStagedWritesIn(norm)) {
         const rf = this.plan.rightResidualFilter;
         const pushFilter = rf !== undefined && canEvalOnRegion(rf);
         const coproPlan: V2CoprocessorPlan = index
@@ -1913,8 +1910,8 @@ class HashAggOperator implements BatchOperator {
 
   async open(): Promise<void> {
     this.emitted = false;
-    // 2 段階集約 (mode === "final") でも、Coprocessor をバイパスする場合 (RYOW / mid-slot16 分割) は
-    // fallbackPlan から生行を受け取って full 集約へ切替える (Q11)。
+    // 2 段階集約 (mode === "final") でも、Coprocessor をバイパスする場合 (RYOW / 点読取) は
+    // fallbackPlan から生行を受け取って full 集約へ切替える。
     if (
       this.plan.mode === "final" &&
       this.plan.input.kind === "coprocessor_scan" &&

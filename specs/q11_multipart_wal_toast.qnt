@@ -407,27 +407,26 @@ module q11_red_gc_prepared_staged_chunk { import multipartWal(fault = "gcPrepare
 module q11_red_gc_unflushed_tombstone { import multipartWal(fault = "gcUnflushedTombstone").* }
 
 // ===========================================================================
-// Part 2 (DINF-R3b + Bundle A): 同一 slot16 共置 TOAST (`DATA_KIND_OVERFLOW = 0xffff_ffff`) と
-// `MvccStore` の `K_main ⊔ K_overflow` 物理 B-tree 分離・区間表選択・Tier-2 狭域水和・GC。
+// Part 2 (DINF-R3b + Bundle A): 行のキーの下に置く TOAST (`行のキー | 0x80 | blobId | chunk`) と
+// `MvccStore` の `K_main ⊔ K_overflow` 物理 B-tree 分離・Tier-2 狭域水和・GC。
 //
 // - 本体行は `latest`/`undo`、オーバーフローチャンクは `overflow_latest`/`overflow_undo` へ分離格納する。
+// - チャンクのキーは行のキーを接頭辞に持つので、キーの順では行のすぐ後ろに並ぶ。
 // - 各 `blobId` は 1 対 1 不変所有とし、メタ列のみ UPDATE ではチャンクを読書きせずポインタを維持する。
-// - `INSERT ... SELECT` や `slot16` 変更を伴う PK UPDATE では必ず新規 `blobId` を発番し旧チャンクを削除する。
+// - `INSERT ... SELECT` や行のキーが変わる PK UPDATE では必ず新規 `blobId` を発番し旧チャンクを削除する。
 // - `DROP TABLE` は `latest` と `overflow_latest` の両方を掃除する。
-// - 敵対的な mid-`slot16` 分割 (kind=1 / overflow 先頭 / チャンク途中) でも:
-//   (1) 区間全体が単一 slot16 の overflow に収まるときのみ `overflow_latest` を選ぶ (`isPureOverflowSpan`)。
-//   (2) Tier-2 の狭域 PK 走査は本体区間ではなくポインタが指すチャンクキーで水和する。
-//   (3) クロス Region フォールバックと lowWater GC の下で全スナップショット読取が一致する。
+// - Region の境目は、行とそのチャンクの間にも、チャンクの間にも置かない。そこを指されたら、行の頭へ切り下げる。
+//   行を持つ Region は必ずそのチャンクも持つので、読取は他の Region へ取りに行かない。
+// - Tier-2 の狭域 PK 走査は本体区間ではなくポインタが指すチャンクキーで水和する。
 // ===========================================================================
 module toastOverflow {
   const fault: str
 
-  type MainVer = { pk: str, slot: int, c: int, meta: int, ptr: str, deleted: bool }
-  type ChunkVer = { slot: int, blobId: str, chunk: int, c: int, data: str, deleted: bool }
+  type MainVer = { pk: str, c: int, meta: int, ptr: str, deleted: bool }
+  type ChunkVer = { pk: str, blobId: str, chunk: int, c: int, data: str, deleted: bool }
   type RefVer = { pk: str, c: int, meta: int, body: str, deleted: bool }
 
   pure val allPks = Set("p1", "p2", "p3")
-  pure def slotOf(pk: str): int = if (pk == "p3") 1 else 0
   pure def larger(x: int, y: int): int = if (x > y) x else y
 
   // チャンク 0 とチャンク 1 で異なるペイロードを持ち、順序入れ替え・欠損を検出する。
@@ -440,19 +439,27 @@ module toastOverflow {
     else if (c0 == "v2a" and c1 == "v2b") "v2"
     else "CORRUPT"
 
-  // 統一キー空間の数値モデル:
-  //   slot 0: main p1=10, p2=11, local kind=1=15, overflow [20, 30) (ch0=20, ch1=25)
-  //   slot 1: main p3=30, overflow [40, 50) (ch0=40, ch1=45)
-  pure def mainKeyOf(pk: str): int = if (pk == "p1") 10 else if (pk == "p2") 11 else 30
-  pure def chunkKeyOf(sl: int, ch: int): int = if (sl == 0) (if (ch == 0) 20 else 25) else (if (ch == 0) 40 else 45)
-  pure def isOvKey(k: int): bool = (k >= 20 and k < 30) or (k >= 40 and k < 50)
-  pure def ovSlotEnd(k: int): int = if (k >= 20 and k < 30) 30 else 50
-  pure def isPureOverflowSpan(s: int, e: int): bool = isOvKey(s) and e <= ovSlotEnd(s)
+  // 統一キー空間の数値モデル。チャンクは行のキーを接頭辞に持ち、行のすぐ後ろに並ぶ:
+  //   slot 0: p1 = 100 (チャンク 101, 102)、p2 = 110 (チャンク 111, 112)、ローカル索引 kind=1 = 150
+  //   slot 1: p3 = 300 (チャンク 301, 302)
+  pure def mainKeyOf(pk: str): int = if (pk == "p1") 100 else if (pk == "p2") 110 else 300
+  pure def chunkKeyOf(pk: str, ch: int): int = mainKeyOf(pk) + 1 + ch
+  // 境目に指されるキー: 行の頭、行とチャンクの間、チャンクの間、ローカル索引のエントリ。
+  pure def requestedCutOf(cut: str): int =
+    if (cut == "rowP2") 110
+    else if (cut == "p2RowAndChunk") 111
+    else if (cut == "p2BetweenChunks") 112
+    else if (cut == "kind1") 150
+    else 400
+  // 行の中 (行のキーより後ろで、そのチャンクまで) を指すキーの、行の頭。
+  pure def rowStartOf(k: int): int =
+    if (k == 111 or k == 112) 110
+    else if (k == 101 or k == 102) 100
+    else if (k == 301 or k == 302) 300
+    else k
+  // 実際に置く境目。行の頭へ切り下げる。fault == "splitInsideRow" は、指されたキーをそのまま使う。
   pure def cutKeyOf(cut: str): int =
-    if (cut == "midSlot0Kind1") 15
-    else if (cut == "midSlot0OvStart") 20
-    else if (cut == "midSlot0OvChunk1") 25
-    else 50
+    if (fault == "splitInsideRow") requestedCutOf(cut) else rowStartOf(requestedCutOf(cut))
 
   var ts: int
   var lowWater: int
@@ -484,8 +491,8 @@ module toastOverflow {
     val maxC = seen.fold(-1, (h, m) => larger(h, m.c))
     seen.filter(m => m.c == maxC and not(m.deleted))
   }
-  def visibleChunkAt(sl: int, bid: str, ch: int, t: int): Set[ChunkVer] = {
-    val seen = overflowVers.filter(o => o.slot == sl and o.blobId == bid and o.chunk == ch and o.c <= t)
+  def visibleChunkAt(pk: str, bid: str, ch: int, t: int): Set[ChunkVer] = {
+    val seen = overflowVers.filter(o => o.pk == pk and o.blobId == bid and o.chunk == ch and o.c <= t)
     val maxC = seen.fold(-1, (h, o) => larger(h, o.c))
     seen.filter(o => o.c == maxC and not(o.deleted))
   }
@@ -497,17 +504,17 @@ module toastOverflow {
 
   val liveMainRows: Set[MainVer] = allPks.map(pk => visibleMainAt(pk, ts)).flatten()
   def liveOverflowAt(t: int): Set[ChunkVer] = {
-    val chunkKeys = overflowVers.map(o => { slot: o.slot, blobId: o.blobId, chunk: o.chunk })
-    chunkKeys.map(k => visibleChunkAt(k.slot, k.blobId, k.chunk, t)).flatten()
+    val chunkKeys = overflowVers.map(o => { pk: o.pk, blobId: o.blobId, chunk: o.chunk })
+    chunkKeys.map(k => visibleChunkAt(k.pk, k.blobId, k.chunk, t)).flatten()
   }
 
-  pure def makeChunks(sl: int, bid: str, c: int, body: str): Set[ChunkVer] =
-    Set(0, 1).map(ch => { slot: sl, blobId: bid, chunk: ch, c: c, data: chunkData(body, ch), deleted: false })
+  pure def makeChunks(pk: str, bid: str, c: int, body: str): Set[ChunkVer] =
+    Set(0, 1).map(ch => { pk: pk, blobId: bid, chunk: ch, c: c, data: chunkData(body, ch), deleted: false })
 
-  pure def delChunks(sl: int, bid: str, c: int): Set[ChunkVer] =
-    Set(0, 1).map(ch => { slot: sl, blobId: bid, chunk: ch, c: c, data: "", deleted: true })
+  pure def delChunks(pk: str, bid: str, c: int): Set[ChunkVer] =
+    Set(0, 1).map(ch => { pk: pk, blobId: bid, chunk: ch, c: c, data: "", deleted: true })
 
-  // 1. 大行の初回 INSERT (p1, slot 0, blobId "b1")
+  // 1. 大行の初回 INSERT (p1, blobId "b1")
   action insertP1: bool = {
     val nextTs = ts + 1
     all {
@@ -515,8 +522,8 @@ module toastOverflow {
       not(doneOps.contains("ins1")),
       ts' = nextTs,
       lowWater' = lowWater,
-      mainVers' = mainVers.union(Set({ pk: "p1", slot: 0, c: nextTs, meta: 1, ptr: "b1", deleted: false })),
-      overflowVers' = overflowVers.union(makeChunks(0, "b1", nextTs, "v1")),
+      mainVers' = mainVers.union(Set({ pk: "p1", c: nextTs, meta: 1, ptr: "b1", deleted: false })),
+      overflowVers' = overflowVers.union(makeChunks("p1", "b1", nextTs, "v1")),
       refHist' = refHist.union(Set({ pk: "p1", c: nextTs, meta: 1, body: "v1", deleted: false })),
       doneOps' = doneOps.union(Set("ins1")),
       splitCut' = splitCut, dropped' = dropped,
@@ -550,7 +557,7 @@ module toastOverflow {
     val cur = visibleMainAt("p1", ts)
     val refCur = visibleRefAt("p1", ts)
     val nextTs = ts + 1
-    val dels = if (fault == "leakOnDelete") Set() else cur.map(m => delChunks(m.slot, m.ptr, nextTs)).flatten()
+    val dels = if (fault == "leakOnDelete") Set() else cur.map(m => delChunks(m.pk, m.ptr, nextTs)).flatten()
     all {
       not(dropped),
       not(doneOps.contains("updBody")),
@@ -559,7 +566,7 @@ module toastOverflow {
       ts' = nextTs,
       lowWater' = lowWater,
       mainVers' = mainVers.union(cur.map(m => { ...m, c: nextTs, ptr: "b2" })),
-      overflowVers' = overflowVers.union(dels).union(makeChunks(0, "b2", nextTs, "v2")),
+      overflowVers' = overflowVers.union(dels).union(makeChunks("p1", "b2", nextTs, "v2")),
       refHist' = refHist.union(refCur.map(r => { ...r, c: nextTs, body: "v2" })),
       doneOps' = doneOps.union(Set("updBody")),
       splitCut' = splitCut, dropped' = dropped,
@@ -580,11 +587,11 @@ module toastOverflow {
       ts' = nextTs,
       lowWater' = lowWater,
       if (fault == "sharedBlobId") all {
-        mainVers' = mainVers.union(cur.map(m => { pk: "p2", slot: 0, c: nextTs, meta: m.meta, ptr: m.ptr, deleted: false })),
+        mainVers' = mainVers.union(cur.map(m => { pk: "p2", c: nextTs, meta: m.meta, ptr: m.ptr, deleted: false })),
         overflowVers' = overflowVers,
       } else all {
-        mainVers' = mainVers.union(cur.map(m => { pk: "p2", slot: 0, c: nextTs, meta: m.meta, ptr: "b3", deleted: false })),
-        overflowVers' = overflowVers.union(refCur.map(r => makeChunks(0, "b3", nextTs, r.body)).flatten()),
+        mainVers' = mainVers.union(cur.map(m => { pk: "p2", c: nextTs, meta: m.meta, ptr: "b3", deleted: false })),
+        overflowVers' = overflowVers.union(refCur.map(r => makeChunks("p2", "b3", nextTs, r.body)).flatten()),
       },
       refHist' = refHist.union(refCur.map(r => { pk: "p2", c: nextTs, meta: r.meta, body: r.body, deleted: false })),
       doneOps' = doneOps.union(Set("copy")),
@@ -597,14 +604,14 @@ module toastOverflow {
   action deleteP1: bool = {
     val cur = visibleMainAt("p1", ts)
     val nextTs = ts + 1
-    val dels = if (fault == "leakOnDelete") Set() else cur.map(m => delChunks(m.slot, m.ptr, nextTs)).flatten()
+    val dels = if (fault == "leakOnDelete") Set() else cur.map(m => delChunks(m.pk, m.ptr, nextTs)).flatten()
     all {
       not(dropped),
       not(doneOps.contains("del1")),
       cur != Set(),
       ts' = nextTs,
       lowWater' = lowWater,
-      mainVers' = mainVers.union(Set({ pk: "p1", slot: 0, c: nextTs, meta: 0, ptr: "", deleted: true })),
+      mainVers' = mainVers.union(Set({ pk: "p1", c: nextTs, meta: 0, ptr: "", deleted: true })),
       overflowVers' = overflowVers.union(dels),
       refHist' = refHist.union(Set({ pk: "p1", c: nextTs, meta: 0, body: "", deleted: true })),
       doneOps' = doneOps.union(Set("del1")),
@@ -613,7 +620,7 @@ module toastOverflow {
     }
   }
 
-  // 6. slot16 移動を伴う PK UPDATE (p2 @ slot 0 -> p3 @ slot 1): チャンクを slot 1 へ新 blobId "b4" で移し旧チャンクを削除。
+  // 6. 行のキーが変わる PK UPDATE (p2 -> p3): チャンクを新しい行のキーの下へ新 blobId "b4" で移し、旧チャンクを削除。
   action moveP2ToP3: bool = {
     val cur = visibleMainAt("p2", ts)
     val refCur = visibleRefAt("p2", ts)
@@ -625,18 +632,18 @@ module toastOverflow {
       refCur != Set(),
       ts' = nextTs,
       lowWater' = lowWater,
-      if (fault == "staleSlotMove") all {
+      if (fault == "staleKeyMove") all {
         mainVers' = mainVers
-          .union(Set({ pk: "p2", slot: 0, c: nextTs, meta: 0, ptr: "", deleted: true }))
-          .union(cur.map(m => { pk: "p3", slot: 1, c: nextTs, meta: m.meta, ptr: m.ptr, deleted: false })),
+          .union(Set({ pk: "p2", c: nextTs, meta: 0, ptr: "", deleted: true }))
+          .union(cur.map(m => { pk: "p3", c: nextTs, meta: m.meta, ptr: m.ptr, deleted: false })),
         overflowVers' = overflowVers,
       } else all {
         mainVers' = mainVers
-          .union(Set({ pk: "p2", slot: 0, c: nextTs, meta: 0, ptr: "", deleted: true }))
-          .union(cur.map(m => { pk: "p3", slot: 1, c: nextTs, meta: m.meta, ptr: "b4", deleted: false })),
+          .union(Set({ pk: "p2", c: nextTs, meta: 0, ptr: "", deleted: true }))
+          .union(cur.map(m => { pk: "p3", c: nextTs, meta: m.meta, ptr: "b4", deleted: false })),
         overflowVers' = overflowVers
-          .union(cur.map(m => delChunks(m.slot, m.ptr, nextTs)).flatten())
-          .union(refCur.map(r => makeChunks(1, "b4", nextTs, r.body)).flatten()),
+          .union(cur.map(m => delChunks(m.pk, m.ptr, nextTs)).flatten())
+          .union(refCur.map(r => makeChunks("p3", "b4", nextTs, r.body)).flatten()),
       },
       refHist' = refHist
         .union(Set({ pk: "p2", c: nextTs, meta: 0, body: "", deleted: true }))
@@ -647,8 +654,8 @@ module toastOverflow {
     }
   }
 
-  // 7. 敵対的 mid-slot16 分割: kind=1・overflow 先頭・overflow チャンク途中の 3 境界のいずれかで切る。
-  action triggerMidSlotSplit(cut: str): bool = all {
+  // 7. slot の途中の分割: 行の頭・行とチャンクの間・チャンクの間・ローカル索引のエントリのどれかを指す。
+  action triggerSplit(cut: str): bool = all {
     not(dropped),
     splitCut == "none",
     ts >= 1,
@@ -676,7 +683,7 @@ module toastOverflow {
     val effectiveLow = if (fault == "gcEarlyOverflow") lowWater else nextLow
     val deadChunks = overflowVers.filter(o =>
       overflowVers.exists(newer =>
-        newer.slot == o.slot and newer.blobId == o.blobId and newer.chunk == o.chunk
+        newer.pk == o.pk and newer.blobId == o.blobId and newer.chunk == o.chunk
           and newer.c > o.c and newer.c <= nextLow
       )
     )
@@ -697,10 +704,10 @@ module toastOverflow {
   // 10. DROP TABLE 掃除: latest と overflow_latest の両方を消す。
   action dropTableSweep: bool = {
     val nextTs = ts + 1
-    val mainDels = liveMainRows.map(m => { pk: m.pk, slot: m.slot, c: nextTs, meta: 0, ptr: "", deleted: true })
+    val mainDels = liveMainRows.map(m => { pk: m.pk, c: nextTs, meta: 0, ptr: "", deleted: true })
     val ovDels =
       if (fault == "dropSkipsOverflow") Set()
-      else liveOverflowAt(ts).map(o => { slot: o.slot, blobId: o.blobId, chunk: o.chunk, c: nextTs, data: "", deleted: true })
+      else liveOverflowAt(ts).map(o => { pk: o.pk, blobId: o.blobId, chunk: o.chunk, c: nextTs, data: "", deleted: true })
     val refDels = allPks.filter(pk => visibleRefAt(pk, ts) != Set())
       .map(pk => { pk: pk, c: nextTs, meta: 0, body: "", deleted: true })
     all {
@@ -720,45 +727,27 @@ module toastOverflow {
   action step = any {
     insertP1, updateMetaP1, updateBodyP1, copyP1ToP2, deleteP1,
     moveP2ToP3, witnessHistoricalRead, gcOldOverflow, dropTableSweep,
-    nondet cut = Set("midSlot0Kind1", "midSlot0OvStart", "midSlot0OvChunk1").oneOf()
-    triggerMidSlotSplit(cut),
+    nondet cut = Set("rowP2", "p2RowAndChunk", "p2BetweenChunks", "kind1").oneOf()
+    triggerSplit(cut),
   }
 
-  // ---- 読取解像・区間表選択・Tier-2 狭域水和と不変条件 ----
-
-  // Region の区間 [rStart, rEnd) に対するテーブル範囲走査 (本体行 PK 集合)。
-  def regionMainScanAt(rStart: int, rEnd: int, t: int): Set[str] = {
-    val readsOverflow =
-      if (fault == "startKeyOnlyTableSelect") isOvKey(rStart)
-      else isPureOverflowSpan(rStart, rEnd)
-    if (readsOverflow) Set()
-    else allPks.filter(pk =>
-      mainKeyOf(pk) >= rStart and mainKeyOf(pk) < rEnd and visibleMainAt(pk, t) != Set()
-    )
-  }
-
-  def fullRangeScanAt(t: int): Set[str] =
-    if (splitCut == "none") regionMainScanAt(10, 50, t)
-    else {
-      val cut = cutKeyOf(splitCut)
-      regionMainScanAt(10, cut, t).union(regionMainScanAt(cut, 50, t))
-    }
+  // ---- 読取解像・Tier-2 狭域水和と不変条件 ----
 
   // 時刻 t に pk を読んだ結果 (meta, body)。
-  // - mid-slot 分割時にフォールバックを欠くと L 側の局所読取で R 側のチャンクを取りこぼす。
+  // - 行を持つ Region は、自分の区間の中のチャンクだけを読む。境目が行とチャンクの間にあれば、取りこぼす。
   // - Tier-2 狭域 PK 走査で本体区間 [k, k+1) でチャンクを絞ると常に欠損する (narrowSpanOverflowMiss)。
   def resolveRowAt(pk: str, t: int): Set[{ meta: int, body: str }] =
     visibleMainAt(pk, t).map(m => {
       val cut = cutKeyOf(splitCut)
       val pkKey = mainKeyOf(pk)
-      val c0Key = chunkKeyOf(m.slot, 0)
-      val c1Key = chunkKeyOf(m.slot, 1)
-      val c0LocalFail = splitCut != "none" and fault == "noMidSlotFallback" and ((pkKey < cut) != (c0Key < cut))
-      val c1LocalFail = splitCut != "none" and fault == "noMidSlotFallback" and ((pkKey < cut) != (c1Key < cut))
+      val c0Key = chunkKeyOf(pk, 0)
+      val c1Key = chunkKeyOf(pk, 1)
+      val c0Away = splitCut != "none" and ((pkKey < cut) != (c0Key < cut))
+      val c1Away = splitCut != "none" and ((pkKey < cut) != (c1Key < cut))
       val c0NarrowFail = fault == "narrowSpanOverflowMiss" and not(c0Key >= pkKey and c0Key < pkKey + 1)
       val c1NarrowFail = fault == "narrowSpanOverflowMiss" and not(c1Key >= pkKey and c1Key < pkKey + 1)
-      val c0 = if (c0LocalFail or c0NarrowFail) Set() else visibleChunkAt(m.slot, m.ptr, 0, t)
-      val c1 = if (c1LocalFail or c1NarrowFail) Set() else visibleChunkAt(m.slot, m.ptr, 1, t)
+      val c0 = if (c0Away or c0NarrowFail) Set() else visibleChunkAt(pk, m.ptr, 0, t)
+      val c1 = if (c1Away or c1NarrowFail) Set() else visibleChunkAt(pk, m.ptr, 1, t)
       val body =
         if (c0.size() == 1 and c1.size() == 1)
           assembleBody(c0.fold("", (_, o) => o.data), c1.fold("", (_, o) => o.data))
@@ -770,16 +759,18 @@ module toastOverflow {
     visibleRefAt(pk, t).map(r => { meta: r.meta, body: r.body })
 
   // 1. lowWater..ts の全時刻・全 PK で、TOAST 解像結果 (点読取 & Tier-2 狭域読取) が論理履歴と完全一致する。
+  //    境目にどのキーを指されても成り立つ (行の頭へ切り下げるので、行とチャンクは同じ Region にある)。
   val snapshotExact =
     lowWater.to(ts).forall(t => allPks.forall(pk => resolveRowAt(pk, t) == expectedRowAt(pk, t)))
 
-  // 2. 分割位置 (kind=1 / overflow 先頭 / チャンク途中) を問わず、全表範囲走査が正しい生存 PK 集合を返す (P0-1)。
-  val rangeScanExact =
-    lowWater.to(ts).forall(t => fullRangeScanAt(t) == allPks.filter(pk => visibleRefAt(pk, t) != Set()))
+  // 2. 境目は、どの行についても、行とそのチャンクを同じ側に置く。
+  val rowAndChunksTogether =
+    splitCut == "none" or allPks.forall(pk =>
+      Set(0, 1).forall(ch => (mainKeyOf(pk) < cutKeyOf(splitCut)) == (chunkKeyOf(pk, ch) < cutKeyOf(splitCut))))
 
   // 3. 最新状態において孤立オーバーフローチャンクが存在せず、DROP TABLE 後は空になる。
   val noOrphanOverflow = and {
-    liveOverflowAt(ts).forall(o => liveMainRows.exists(m => m.slot == o.slot and m.ptr == o.blobId)),
+    liveOverflowAt(ts).forall(o => liveMainRows.exists(m => m.pk == o.pk and m.ptr == o.blobId)),
     not(dropped) or (liveMainRows == Set() and liveOverflowAt(ts) == Set()),
   }
 
@@ -789,7 +780,7 @@ module toastOverflow {
 
   val safe = and {
     snapshotExact,
-    rangeScanExact,
+    rowAndChunksTogether,
     noOrphanOverflow,
     uniqueBlobOwnership,
   }
@@ -797,7 +788,7 @@ module toastOverflow {
   // ---- 到達可能性 (witness) ----
   val noToastFullJourney = not(and {
     dropped,
-    splitCut == "midSlot0OvStart",
+    splitCut == "p2RowAndChunk",
     metaUpdatedWithoutTouch,
     doneOps == Set("ins1", "updMeta", "updBody", "copy", "del1", "move", "gc"),
   })
@@ -813,19 +804,18 @@ module q11_toast_overflow {
     .then(copyP1ToP2)
     .then(updateBodyP1)
     .then(witnessHistoricalRead)
-    .then(triggerMidSlotSplit("midSlot0OvStart"))
+    .then(triggerSplit("p2RowAndChunk"))
     .then(deleteP1)
     .then(moveP2ToP3)
     .then(gcOldOverflow)
     .then(dropTableSweep)
-    .expect(safe and dropped and splitCut == "midSlot0OvStart" and metaUpdatedWithoutTouch and readOldAfterUpdate)
+    .expect(safe and dropped and splitCut == "p2RowAndChunk" and cutKeyOf(splitCut) == 110 and metaUpdatedWithoutTouch and readOldAfterUpdate)
 }
 
 module q11_red_toast_shared_blob_id { import toastOverflow(fault = "sharedBlobId").* }
 module q11_red_toast_leak_on_delete { import toastOverflow(fault = "leakOnDelete").* }
 module q11_red_toast_drop_skips_overflow { import toastOverflow(fault = "dropSkipsOverflow").* }
-module q11_red_toast_stale_slot_move { import toastOverflow(fault = "staleSlotMove").* }
-module q11_red_toast_no_mid_slot_fallback { import toastOverflow(fault = "noMidSlotFallback").* }
-module q11_red_toast_start_key_only_scan { import toastOverflow(fault = "startKeyOnlyTableSelect").* }
+module q11_red_toast_stale_key_move { import toastOverflow(fault = "staleKeyMove").* }
+module q11_red_toast_split_inside_row { import toastOverflow(fault = "splitInsideRow").* }
 module q11_red_toast_narrow_span_mpp_miss { import toastOverflow(fault = "narrowSpanOverflowMiss").* }
 module q11_red_toast_gc_early_overflow { import toastOverflow(fault = "gcEarlyOverflow").* }

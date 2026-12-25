@@ -3,7 +3,6 @@
 
 import { describe, expect, it } from "vitest";
 import {
-  DATA_KIND_OVERFLOW,
   KEY_PREFIX_DATA,
   KEY_PREFIX_GLOBAL_INDEX,
   KEY_PREFIX_UNIQUE_INDEX,
@@ -637,8 +636,8 @@ describe("Unified v2 keyspace builders (d/, g/, u/)", () => {
     for (const s16 of [0, 1, 0x7fff, 0xffff]) {
       expect(inSpan(span, encodeDataRowKey(tableId, s16, [sqlInt(-5n)]))).toBe(true);
       expect(inSpan(span, encodeLocalIndexKey(tableId, s16, 0xffff_fffe, [null], [sqlText("z")]))).toBe(true);
-      expect(() => encodeLocalIndexKey(tableId, s16, DATA_KIND_OVERFLOW, [null], [sqlText("z")])).toThrow(RangeError);
-      expect(inSpan(span, encodeOverflowChunkKey(tableId, s16, sampleBlob, 0))).toBe(true);
+      expect(() => encodeLocalIndexKey(tableId, s16, 0, [null], [sqlText("z")])).toThrow(RangeError);
+      expect(inSpan(span, encodeOverflowChunkKey(encodeDataRowKey(tableId, s16, [sqlInt(-5n)]), sampleBlob, 0))).toBe(true);
       expect(inSpan(encodeDataTableSpan(tableId + 1), encodeDataRowKey(tableId, s16, [sqlInt(1n)]))).toBe(false);
       expect(inSpan(encodeDataTableSpan(tableId - 1), encodeDataRowKey(tableId, s16, [sqlInt(1n)]))).toBe(false);
     }

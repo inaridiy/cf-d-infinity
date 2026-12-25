@@ -220,9 +220,9 @@ check_q10() {
   red "$q11.qnt" q11_red_toast_shared_blob_id snapshotExact
   red "$q11.qnt" q11_red_toast_leak_on_delete noOrphanOverflow
   red "$q11.qnt" q11_red_toast_drop_skips_overflow noOrphanOverflow
-  red "$q11.qnt" q11_red_toast_stale_slot_move snapshotExact
-  red "$q11.qnt" q11_red_toast_no_mid_slot_fallback snapshotExact
-  red "$q11.qnt" q11_red_toast_start_key_only_scan rangeScanExact
+  red "$q11.qnt" q11_red_toast_stale_key_move snapshotExact
+  red "$q11.qnt" q11_red_toast_split_inside_row snapshotExact
+  red "$q11.qnt" q11_red_toast_split_inside_row rowAndChunksTogether
   red "$q11.qnt" q11_red_toast_narrow_span_mpp_miss snapshotExact
   red "$q11.qnt" q11_red_toast_gc_early_overflow snapshotExact
   witness "$q11.qnt" q11_toast_overflow noToastFullJourney

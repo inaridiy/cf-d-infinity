@@ -28,6 +28,8 @@ export interface Options {
   shrink: boolean;
   /** 最適化を止めた D∞ で測る (オラクルが、索引を使わない計画を見つけることの確認用)。 */
   disableOptimizations?: boolean;
+  /** Region の分け方。省けば seed で決める。 */
+  layout?: Layout;
 }
 
 export const DEFAULTS: Options = { statements: 60, rows: 300, txnStatements: 100, shrink: true };
@@ -287,7 +289,7 @@ async function shrinkSchema(schema: Schema, stmt: Stmt, opts: Options, layout: L
 export async function runSeed(seed: number, options: Partial<Options> = {}): Promise<SeedReport> {
   const opts = { ...DEFAULTS, ...options };
   const schema = generateSchema(new Draws(new SeededRng(seed)));
-  const layout: Layout = (["dgu", "1R", "split"] as const)[seed % 3]!;
+  const layout: Layout = opts.layout ?? (["dgu", "1R", "split"] as const)[seed % 3]!;
   const report: SeedReport = { seed, layout, ddl: ddlOf(schema), findings: [], costs: [], txn: [], repro: [] };
   const beds = await buildBeds(schema, opts, layout, seed);
   try {

@@ -1,12 +1,12 @@
 import { DEFAULT_BATCH_SIZE, type Batch } from "../batch";
 import {
-  DATA_KIND_OVERFLOW,
   bytesToHex,
   compareBytes,
   decodeDataKeyHeader,
   decodeKeyValue,
   encodeDataRowKey,
-  isMidSlotBoundary,
+  isOverflowKey,
+  isPureOverflowSpan,
   nextKeyAfter,
   slotOf,
 } from "../codec/key";
@@ -868,9 +868,6 @@ class DistributedTxnHandle implements TxnHandle {
   newBlobId(): Uint8Array {
     return uuidToBytes16(this.services.runtime.uuid());
   }
-  hasMidSlotBoundary(tableId: number): boolean {
-    return this.routes.some((r) => isMidSlotBoundary(r.span.endKey, tableId) !== null);
-  }
   stageWrites(ops: readonly WriteOp[]) {
     this.checkOpen();
     if (this.readOnly) throw new SqlError("read-only transaction");
@@ -1298,8 +1295,11 @@ class DistributedTxnHandle implements TxnHandle {
     // 途中で止まることの多い走査は、小さいページから始めて 4 倍ずつ大きくする。
     const pageSize = (read: number) => (pageRows === undefined ? maxRows : Math.min(maxRows, pageRows * 4 ** Math.min(read, 8)));
     const order = (a: Uint8Array, b: Uint8Array) => reverse ? compareBytes(b, a) : compareBytes(a, b);
+    // Region は行と TOAST のチャンクを別の表に持ち、行の区間の走査はチャンクを返さない。自分の書込も同じに見せる
+    // (チャンクのキーは行のキーの下にあるので、行の区間の中に並んでいる)。
+    const overflow = isPureOverflowSpan(span);
     const ops = [...this.lastWrite.values()]
-      .filter((w) => contains(span, w.key))
+      .filter((w) => contains(span, w.key) && isOverflowKey(w.key) === overflow)
       .sort((a, b) => order(a.key, b.key));
     let j = 0, remaining = opts.limit ?? Infinity;
     if (remaining <= 0) return;
@@ -1861,7 +1861,6 @@ class DistributedTxnHandle implements TxnHandle {
         table &&
         (h.space === "f" ||
           h.indexId === 0 ||
-          h.indexId === DATA_KIND_OVERFLOW ||
           table.indexes.some((i) => i.indexId === h.indexId));
       return live && !(op.kind === "delete" && this.isOwn(point(op.key)));
     });

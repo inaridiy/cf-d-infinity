@@ -35,7 +35,7 @@ import {
   buildFtsUpdateOps,
   encodeFtsStatsKey,
 } from "../codec/fts";
-import { bytesEqual, decodeDataKeyHeader } from "../codec/key";
+import { bytesEqual } from "../codec/key";
 import { isToastPointer, type RawRowValue, type ToastPointer } from "../codec/row";
 import {
   buildToastDeleteOps,
@@ -214,12 +214,6 @@ function blobIdGenerator(txn: TxnHandle): () => Uint8Array {
   return txn.newBlobId ? () => txn.newBlobId!() : mintFallbackBlobId;
 }
 
-function slot16OfDataKey(dataKey: Uint8Array): number {
-  const h = decodeDataKeyHeader(dataKey);
-  if (!h) throw new Error("corrupted data key without d/ header");
-  return h.slot16;
-}
-
 /** 水和していない列を NULL と見た行に、`needed` の VIRTUAL 列の値を埋めたもの。 */
 function readableRow(table: TableSchema, raw: readonly RawRowValue[], needed: NeededSlots): SqlValue[] {
   const row = raw.map((v) => (isToastPointer(v) ? null : v));
@@ -284,7 +278,7 @@ function buildDeleteOpsForRow(
 ): WriteOp[] {
   const ops: WriteOp[] = [
     { kind: "delete", key: oldDataKey },
-    ...buildToastDeleteOps(table.tableId, slot16OfDataKey(oldDataKey), collectToastPointers(oldRaw)),
+    ...buildToastDeleteOps(oldDataKey, collectToastPointers(oldRaw)),
   ];
   for (const idx of table.indexes) {
     if (!indexMaintainsDeletes(idx)) continue;
@@ -307,12 +301,10 @@ function buildInsertOpsForRow(
 ): WriteOp[] {
   const dataKey = encodeDataKeyForRow(table, newSlots);
   const { mainValue, overflowOps } = encodeRowWithToast({
-    tableId: table.tableId,
-    slot16: slot16OfDataKey(dataKey),
+    rowKey: dataKey,
     values: withoutVirtualValues(table, newSlots),
     mintBlobId: blobIdGenerator(txn),
     inlineOnlySlots: pkSlotSet(table),
-    keyBytes: dataKey.byteLength,
   });
   const ops: WriteOp[] = [{ kind: "put", key: dataKey, value: mainValue }, ...overflowOps];
   for (const idx of table.indexes) {
@@ -325,8 +317,9 @@ function buildInsertOpsForRow(
 
 /**
  * 行の更新で積む書込 (Q4 `commit`: dels = old.exclude(puts))。
- * - 同一 `slot16` 上の未変更 TOAST 列は既存ポインタを無水和のまま引き継ぎ、オーバーフローの読取・書換を行わない。
- * - `slot16` が変わる PK 更新では旧 `slot16` 上のポインタを水和して新 `slot16` へ新規 `blobId` で書き直し、旧チャンクを削除する。
+ * - 行のキーが変わらなければ、未変更の TOAST 列は既存ポインタを無水和のまま引き継ぎ、オーバーフローの読取・書換を行わない。
+ * - 行のキーが変わる PK 更新では、チャンクは古い行のキーの下にある。ポインタを水和して新しい行のキーの下へ新規 `blobId` で
+ *   書き直し、旧チャンクを削除する。
  * - `public` 索引は backfill 完了済みで他行エントリを持たないため、キー・値ともバイト一致で不変なら
  *   冗長な `delete`/`put` を省略し、無関係な索引 Region を 2PC に巻き込まない (DINF-R2A)。
  * - `write_only` / `reorg` / `delete_only` は Q4 backfill との整合のため従来どおり書込を積む。
@@ -344,22 +337,21 @@ async function buildUpdateOpsForRow(
   const foreign = await foreignKeysOf(txn, table, oldSlots);
   const ops: WriteOp[] = [];
   const newDataKey = encodeDataKeyForRow(table, newSlots);
-  const oldSlot16 = slot16OfDataKey(oldDataKey);
-  const newSlot16 = slot16OfDataKey(newDataKey);
-  if (!bytesEqual(oldDataKey, newDataKey)) {
+  const moved = !bytesEqual(oldDataKey, newDataKey);
+  if (moved) {
     ops.push({ kind: "delete", key: oldDataKey });
   }
 
   let rowToEncode: readonly RawRowValue[];
-  if (oldSlot16 !== newSlot16) {
-    // slot16 移動: 未水和の残存ポインタだけ旧 slot16 から水和し、旧全チャンクを削除して新 slot16 へ新規発番する。
+  if (moved) {
+    // 行のキーが変わった: 未水和の残存ポインタだけ古い行のキーの下から水和し、旧全チャンクを削除して新しい行の下へ新規発番する。
     const preHydrated: RawRowValue[] = newRaw.map((v, i) =>
       isToastPointer(v) && oldSlots[i] !== null ? oldSlots[i]! : v,
     );
-    rowToEncode = await hydrateRawRowAsync(txn, table.tableId, oldSlot16, preHydrated);
-    ops.push(...buildToastDeleteOps(table.tableId, oldSlot16, collectToastPointers(oldRaw)));
+    rowToEncode = await hydrateRawRowAsync(txn, oldDataKey, preHydrated);
+    ops.push(...buildToastDeleteOps(oldDataKey, collectToastPointers(oldRaw)));
   } else {
-    // 同一 slot16: 書き換わった列の旧 ToastPointer のみ削除し、未変更列のポインタはそのまま残す。
+    // 行のキーは同じ: 書き換わった列の旧 ToastPointer のみ削除し、未変更列のポインタはそのまま残す。
     const deletedPtrs: ToastPointer[] = [];
     for (let i = 0; i < oldRaw.length; i++) {
       const prev = oldRaw[i]!;
@@ -368,18 +360,16 @@ async function buildUpdateOpsForRow(
       }
     }
     if (deletedPtrs.length > 0) {
-      ops.push(...buildToastDeleteOps(table.tableId, oldSlot16, deletedPtrs));
+      ops.push(...buildToastDeleteOps(oldDataKey, deletedPtrs));
     }
     rowToEncode = newRaw;
   }
 
   const { mainValue, overflowOps } = encodeRowWithToast({
-    tableId: table.tableId,
-    slot16: newSlot16,
+    rowKey: newDataKey,
     values: withoutVirtualValues(table, rowToEncode),
     mintBlobId: blobIdGenerator(txn),
     inlineOnlySlots: pkSlotSet(table),
-    keyBytes: newDataKey.byteLength,
   });
   ops.push({ kind: "put", key: newDataKey, value: mainValue }, ...overflowOps);
 
@@ -608,7 +598,7 @@ async function loadRow(txn: TxnHandle, table: TableSchema, dataKey: Uint8Array, 
 
 async function decodeRow(txn: TxnHandle, table: TableSchema, dataKey: Uint8Array, bytes: Uint8Array, needed: NeededSlots): Promise<StoredRow> {
   const raw = decodeFullRawTableRow(table, bytes);
-  const hydrated = await hydrateRawRowAsync(txn, table.tableId, slot16OfDataKey(dataKey), raw, needed.stored);
+  const hydrated = await hydrateRawRowAsync(txn, dataKey, raw, needed.stored);
   return { dataKey, raw, slots: readableRow(table, hydrated, needed) };
 }
 

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { compareBytes, encodeGlobalIndexKey, encodeUniqueIndexKey, isMidSlotBoundary, nextKeyAfter } from "../src/codec/key";
+import { compareBytes, encodeGlobalIndexKey, encodeUniqueIndexKey, nextKeyAfter } from "../src/codec/key";
 import type { TxnHandle, WriteOp } from "../src/contracts/phase1";
 import { ConflictError, SnapshotTooOldError, StaleSchemaError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
@@ -9,7 +9,7 @@ import { decodeWalObject } from "../src/r2/wal-sst";
 import { sleep } from "../src/runtime";
 import { decodeBatch, type WalEntry } from "../src/storage/mvcc-store";
 import { sqlInt } from "../src/value";
-import { simDataKey } from "./sim/region-cuts";
+import { insideSlot, simDataKey } from "./sim/region-cuts";
 import { SimCluster, type Faults } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
 
@@ -386,7 +386,7 @@ async function scenario(seed: number, mode: Mode = {}) {
     }
     expect(c.meta.unfinishedSplits(), "unfinished splits").toEqual([]);
     // 自動 Split の境目は slot の境にある。履歴のキーは 1 つずつ別の slot にあるので、slot の途中で分ける理由が無い。
-    expect(c.meta.routes().slice(1).filter((r) => isMidSlotBoundary(r.span.startKey, 1) !== null).map((r) => r.regionId), "mid-slot boundaries").toEqual([]);
+    expect(c.meta.routes().slice(1).filter((r) => insideSlot(r.span.startKey, 1)).map((r) => r.regionId), "mid-slot boundaries").toEqual([]);
     expect(refusing(), "regions left refusing").toEqual([]);
     // 1 つの Region が、冷却が明けるまでに捨てる書き出しは、待ちの数 + 1 回まで。
     expect(stats.auto.maxTries).toBeLessThanOrEqual(AUTO_DELAYS_MS.length + 1);

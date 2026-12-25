@@ -1,4 +1,4 @@
-// Q11 Part 2 (DINF-R3b): 同一 slot16 共置 TOAST (`DATA_KIND_OVERFLOW = 0xffff_ffff`) と
+// Q11 Part 2 (DINF-R3b): 行のキーの下に置く TOAST (`行のキー | 0x80 | blobId | chunk`) と
 // `MvccStore` の `K_main ⊔ K_overflow` 物理分離のオラクルおよび故障スイッチ再生テスト。
 
 import { DatabaseSync } from "node:sqlite";
@@ -6,14 +6,9 @@ import { describe, expect, it } from "vitest";
 import type { CoprocessorPlanBase, TxnClient } from "../src/contracts/phase1";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import { fromRows } from "../src/batch";
-import {
-  decodeDataKeyHeader,
-  encodeDataSlotPrefix,
-  encodeOverflowChunkKey,
-  encodeOverflowSlotSpan,
-  slot16Of,
-} from "../src/codec/key";
-import { decodeRawRow, isToastPointer } from "../src/codec/row";
+import { encodeDataKeyForPk } from "../src/codec/index-entry";
+import { bytesToHex, decodeDataKeyHeader, encodeDataRowKey, encodeDataSlotPrefix, encodeOverflowChunkKey, slot16Of } from "../src/codec/key";
+import { decodeRawRow, isToastPointer, type ToastPointer } from "../src/codec/row";
 import { ResourceLimitError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
@@ -22,7 +17,7 @@ import { encodeExchange } from "../src/mpp/exchange";
 import { buildRegionSst, flushRegionWalToR2 } from "../src/r2/wal-sst";
 import { MvccStore } from "../src/storage/mvcc-store";
 import { sqlBlob, sqlInt, sqlText, type SqlValue } from "../src/value";
-import { adversarialOverflowCuts } from "./sim/region-cuts";
+import { insideRowKeys } from "./sim/region-cuts";
 import { SimCluster, type Faults } from "./sim/sim-cluster";
 import { SqliteBackend } from "./sim/sqlite-backend";
 
@@ -32,6 +27,18 @@ function toJs(v: SqlValue): unknown {
   if (v.tag === "real") return v.value;
   if (v.tag === "text") return v.value;
   return new Uint8Array(v.value);
+}
+
+/** 表 name の主キー id の行のキーと、その行の最初の TOAST の blobId。 */
+function bigRowOf<P extends CoprocessorPlanBase>(c: SimCluster<P>, name: string, id: bigint): { rowKey: Uint8Array; blobId: Uint8Array } {
+  const rowKey = encodeDataKeyForPk(c.meta.getCatalog().tablesByFoldedName.get(name)!, [sqlInt(id)]);
+  for (const { regionId, span } of c.meta.routes()) {
+    if (bytesToHex(span.startKey) > bytesToHex(rowKey) || bytesToHex(rowKey) >= bytesToHex(span.endKey)) continue;
+    const region = c.region(regionId);
+    const ptr = decodeRawRow(region.store.get(rowKey, region.issue())!).find(isToastPointer) as ToastPointer;
+    return { rowKey, blobId: ptr.blobId };
+  }
+  throw Error("row not found");
 }
 
 /** SimCluster 内の全ライブ Region の `overflow_latest` 生存行数 (deleted=0) を数える。 */
@@ -277,7 +284,37 @@ describe("DINF-R3b TOAST オラクル", () => {
     }
   });
 
-  it("slot16 移動を伴う PK UPDATE と Q9 取引内テーブル再構築でチャンクを新 slot16 / 新表へ正しく移設する", async () => {
+  it("取引の中で書いた大きい値のチャンクは、同じ取引の表の走査に行として現れない (チャンクのキーは行の区間の中にある)", async () => {
+    for (const regions of [1, 4] as const) {
+      const c = new SimCluster({ regions, coprocessorRunner: runV2Coprocessor });
+      try {
+        await c.run(
+          (async () => {
+            const sql = new SqlEngine(c.client);
+            await sql.run("CREATE TABLE t (id INTEGER PRIMARY KEY, n INT, body TEXT)");
+            await sql.run("INSERT INTO t VALUES (1, 1, ?)", [sqlText("a".repeat(700_000))]);
+            await sql.run("BEGIN");
+            await sql.run("INSERT INTO t VALUES (2, 2, ?), (3, 3, 'small')", [sqlText("b".repeat(1_300_000))]);
+            await sql.run("UPDATE t SET body = ? WHERE id = 1", [sqlText("c".repeat(600_001))]);
+            // 未確定の書込があるので、Worker が表を読んで自分の書込を重ねる。
+            const scan = "SELECT id, n, length(body) FROM t WHERE n > 0 ORDER BY id";
+            const want = [[sqlInt(1n), sqlInt(1n), sqlInt(600_001n)], [sqlInt(2n), sqlInt(2n), sqlInt(1_300_000n)], [sqlInt(3n), sqlInt(3n), sqlInt(5n)]];
+            expect((await sql.run(scan)).rows).toEqual(want);
+            expect((await sql.run("SELECT count(*), sum(n) FROM t")).rows).toEqual([[sqlInt(3n), sqlInt(6n)]]);
+            // 取引の中の索引の作成も、行だけを読む。
+            await sql.run("CREATE INDEX t_n ON t (n)");
+            expect((await sql.run("SELECT id FROM t WHERE n = 2")).rows).toEqual([[sqlInt(2n)]]);
+            await sql.run("COMMIT");
+            expect((await sql.run(scan)).rows).toEqual(want);
+          })(),
+        );
+      } finally {
+        c.close();
+      }
+    }
+  });
+
+  it("行のキーが変わる PK UPDATE と Q9 取引内テーブル再構築でチャンクを新しい行のキーの下 / 新表へ正しく移設する", async () => {
     const c = new SimCluster({ regions: 4, coprocessorRunner: runV2Coprocessor });
     try {
       await c.run(
@@ -292,8 +329,16 @@ describe("DINF-R3b TOAST オラクル", () => {
           await sql.run("INSERT INTO t VALUES (1, ?)", [sqlText(body)]);
           expect(liveOverflowCount(c)).toBe(2);
 
+          // 同じ slot の中で主キーを変える。チャンクは古い行のキーの下にあるので、slot が同じでも移す。
+          let sameSlotId = 2n;
+          while (slot16Of(sqlInt(sameSlotId)) !== s1) sameSlotId++;
+          await sql.run("UPDATE t SET id = ? WHERE id = 1", [sqlInt(sameSlotId)]);
+          expect(liveOverflowCount(c)).toBe(2);
+          expect((await sql.run("SELECT id, body FROM t")).rows).toEqual([[sqlInt(sameSlotId), sqlText(body)]]);
+          expect(bigRowOf(c, "t", sameSlotId).rowKey).toHaveLength(encodeDataRowKey(1, s1, [sqlInt(sameSlotId)]).length);
+
           // slot16 が変わる PK UPDATE
-          await sql.run("UPDATE t SET id = ? WHERE id = 1", [sqlInt(dstId)]);
+          await sql.run("UPDATE t SET id = ? WHERE id = ?", [sqlInt(dstId), sqlInt(sameSlotId)]);
           expect(liveOverflowCount(c)).toBe(2);
           expect((await sql.run("SELECT id, body FROM t")).rows).toEqual([[sqlInt(dstId), sqlText(body)]]);
 
@@ -316,55 +361,63 @@ describe("DINF-R3b TOAST オラクル", () => {
     }
   });
 
-  it("敵対的 mid-slot16 分割下でも Tier-1 Coprocessor / Tier-2 MPP が SQLite と完全一致する", async () => {
-    const c = new SimCluster({ regions: 1, coprocessorRunner: runV2Coprocessor });
-    try {
-      await c.run(
-        (async () => {
-          const sql = new SqlEngine(c.client);
-          await sql.run("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, body TEXT)");
-          const body1 = "L".repeat(2_500_000) + "-TAIL1";
-          const body2 = "R".repeat(2_100_000) + "-TAIL2";
-          await sql.run("INSERT INTO docs VALUES (1, 'one', ?)", [sqlText(body1)]);
-          await sql.run("INSERT INTO docs VALUES (2, 'two', ?)", [sqlText(body2)]);
-          expect(liveOverflowCount(c)).toBeGreaterThanOrEqual(5);
+  it("行の中を指されても行の頭で分かれ、Tier-1 は Region が自分のチャンクで答え、Tier-2 MPP も SQLite と完全一致する", async () => {
+    const body1 = "L".repeat(2_500_000) + "-TAIL1";
+    const body2 = "R".repeat(2_100_000) + "-TAIL2";
+    // 指すキー: 行とチャンクの間、最初のチャンク、チャンクとチャンクの間。
+    for (const kind of [0, 1, 2] as const) {
+      const c = new SimCluster({ regions: 1, coprocessorRunner: runV2Coprocessor });
+      try {
+        await c.run(
+          (async () => {
+            const sql = new SqlEngine(c.client);
+            await sql.run("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, body TEXT)");
+            await sql.run("INSERT INTO docs VALUES (1, 'one', ?)", [sqlText(body1)]);
+            await sql.run("INSERT INTO docs VALUES (2, 'two', ?)", [sqlText(body2)]);
+            expect(liveOverflowCount(c)).toBeGreaterThanOrEqual(5);
 
-          // id=1 の slot16 のど真ん中 (kind=0 の本体と kind=0xffff_ffff の overflow の間!) で強制 Split!
-          const tableId = c.meta.getCatalog().tablesByFoldedName.get("docs")!.tableId;
-          const slot1 = slot16Of(sqlInt(1n));
-          const midSlotCut = encodeDataSlotPrefix(tableId, slot1, 1);
-          await c.splitter().splitRegion("r0", midSlotCut, "mid-slot-split");
-          expect(c.meta.routes().length).toBe(2);
+            // キーの順で後ろにある方の行の中を指す (前の行の中を指すと、左の子に行が残らない)。
+            const [first, second] = [bigRowOf(c, "docs", 1n), bigRowOf(c, "docs", 2n)].sort((a, b) => (bytesToHex(a.rowKey) < bytesToHex(b.rowKey) ? -1 : 1));
+            const { left, right } = await c.splitter().splitRegion("r0", insideRowKeys(second!.rowKey, second!.blobId)[kind]!, "inside-row-split");
+            // 境目は、指された行の頭。行とそのチャンクは、同じ Region にある。
+            expect(bytesToHex(right.span.startKey)).toBe(bytesToHex(second!.rowKey));
+            expect(bytesToHex(left.span.endKey)).toBe(bytesToHex(second!.rowKey));
+            expect(bytesToHex(first!.rowKey) < bytesToHex(second!.rowKey)).toBe(true);
 
-          // Tier-1 読取 (Coprocessor フォールバック経由) で本文・集計・フィルタが完全一致
-          expect((await sql.run("SELECT id, body FROM docs ORDER BY id")).rows).toEqual([
-            [sqlInt(1n), sqlText(body1)],
-            [sqlInt(2n), sqlText(body2)],
-          ]);
-          expect((await sql.run("SELECT id FROM docs WHERE body LIKE '%TAIL1%'")).rows).toEqual([[sqlInt(1n)]]);
-          expect((await sql.run("SELECT count(*), sum(length(body)) FROM docs")).rows).toEqual([
-            [sqlInt(2n), sqlInt(BigInt(body1.length + body2.length))],
-          ]);
+            // Tier-1: 条件と集約は Region の Coprocessor が、自分の持つチャンクだけで答える (Worker は行を読みに行かない)。
+            c.resetRpcStats();
+            expect((await sql.run("SELECT id, body FROM docs ORDER BY id")).rows).toEqual([
+              [sqlInt(1n), sqlText(body1)],
+              [sqlInt(2n), sqlText(body2)],
+            ]);
+            expect((await sql.run("SELECT id FROM docs WHERE body LIKE '%TAIL1%'")).rows).toEqual([[sqlInt(1n)]]);
+            expect((await sql.run("SELECT count(*), sum(length(body)) FROM docs")).rows).toEqual([
+              [sqlInt(2n), sqlInt(BigInt(body1.length + body2.length))],
+            ]);
+            expect(c.regionRpcCounts.get("execCoprocessor") ?? 0).toBeGreaterThanOrEqual(3);
+            expect(c.regionRpcCounts.get("scan") ?? 0).toBe(0);
+            expect(c.regionRpcCounts.get("batchGet") ?? 0).toBe(0);
 
-          // Tier-2 MPP でも同一スナップショットで完全一致する
-          for (const { regionId } of c.meta.routes()) {
-            await flushRegionWalToR2(c.rpc, c.r2, regionId);
-            await buildRegionSst(c.rpc, c.r2, regionId, c.rt.uuid(), 512 * 1024);
-          }
-          const mpp = c.mpp();
-          expect((await mpp.run("SELECT id, substr(body, -6) FROM docs ORDER BY id")).rows).toEqual([
-            [sqlInt(1n), sqlText("-TAIL1")],
-            [sqlInt(2n), sqlText("-TAIL2")],
-          ]);
-          expect((await mpp.run("SELECT count(*), sum(length(body)) FROM docs")).rows).toEqual([
-            [sqlInt(2n), sqlInt(BigInt(body1.length + body2.length))],
-          ]);
-        })(),
-      );
-    } finally {
-      c.close();
+            // Tier-2 MPP でも同一スナップショットで完全一致する
+            for (const { regionId } of c.meta.routes()) {
+              await flushRegionWalToR2(c.rpc, c.r2, regionId);
+              await buildRegionSst(c.rpc, c.r2, regionId, c.rt.uuid(), 512 * 1024);
+            }
+            const mpp = c.mpp();
+            expect((await mpp.run("SELECT id, substr(body, -6) FROM docs ORDER BY id")).rows).toEqual([
+              [sqlInt(1n), sqlText("-TAIL1")],
+              [sqlInt(2n), sqlText("-TAIL2")],
+            ]);
+            expect((await mpp.run("SELECT count(*), sum(length(body)) FROM docs")).rows).toEqual([
+              [sqlInt(2n), sqlInt(BigInt(body1.length + body2.length))],
+            ]);
+          })(),
+        );
+      } finally {
+        c.close();
+      }
     }
-  }, 60_000);
+  }, 120_000);
 
   it("WAL 世代・overflow_undo・overflow 墓標 GC 後の .sst 単体水和 Split 子と Tier-2 MPP でも 3.89 MB TOAST 行が欠損なく読める", async () => {
     // genMaxBatches=4 にして gen 1 自体に INSERT + UPDATE (overflow_undo_1 あり) を収め、後続書込で gen 2 へローテートさせる。
@@ -484,14 +537,15 @@ describe("DINF-R3b TOAST オラクル", () => {
 
       const blobId = new Uint8Array(16);
       blobId[15] = 7;
-      const ovKey = encodeOverflowChunkKey(1, 42, blobId, 0);
+      const rowKey = encodeDataRowKey(1, 42, [sqlInt(1n)]);
+      const ovKey = encodeOverflowChunkKey(rowKey, blobId, 0);
       const t1 = encodeHlc(100, 0);
       const t2 = encodeHlc(200, 0);
       const t3 = encodeHlc(300, 0);
 
       store.applyCommitBatch(t1, [{ kind: "put", key: ovKey, value: new Uint8Array([1, 2, 3]) }]);
       store.applyCommitBatch(t2, [{ kind: "delete", key: ovKey }]); // overflow_undo_1 へ旧版退避 (until_ts = t2) + 世代ローテート
-      store.applyCommitBatch(t3, [{ kind: "put", key: encodeOverflowChunkKey(1, 42, blobId, 1), value: new Uint8Array([9]) }]);
+      store.applyCommitBatch(t3, [{ kind: "put", key: encodeOverflowChunkKey(rowKey, blobId, 1), value: new Uint8Array([9]) }]);
 
       expect(store.get(ovKey, t1)).toEqual(new Uint8Array([1, 2, 3]));
       expect(store.get(ovKey, t2)).toBeNull();
@@ -509,7 +563,7 @@ describe("DINF-R3b TOAST オラクル", () => {
     }
   });
 
-  it("Bundle A P0-1: overflow キー境界 (kind=1 / overflow 先頭 / チャンク途中 / 二重 overflow 分割) でも範囲走査・DML・backfill が SQLite と完全一致する", async () => {
+  it("Bundle A P0-1: 行の中を指す境目 (行とチャンクの間 / 最初のチャンク / チャンクの間 / 2 度の分割) でも範囲走査・DML・backfill が SQLite と完全一致する", async () => {
     const N = 40;
     for (const cutKind of [0, 1, 2] as const) {
       const c = new SimCluster({ regions: 1, coprocessorRunner: runV2Coprocessor });
@@ -523,24 +577,21 @@ describe("DINF-R3b TOAST オラクル", () => {
             }
             const bigBody = "L".repeat(700_000);
             await sql.run("INSERT INTO docs VALUES (1000, 'big', ?)", [sqlText(bigBody)]);
-            const tableId = c.meta.getCatalog().tablesByFoldedName.get("docs")!.tableId;
-            const slots = Array.from({ length: N }, (_, i) => ({
-              id: i + 1,
-              slot: slot16Of(sqlInt(BigInt(i + 1))),
-            })).sort((a, b) => a.slot - b.slot);
-            const cutSlot = slots[5]!.slot;
-            const cuts = adversarialOverflowCuts(tableId, cutSlot);
-            await c.splitter().splitRegion("r0", cuts[cutKind]!, `split-ov-${cutKind}`);
-            // 二重 overflow 分割 (overflow 先頭とチャンク 1 の両方で切って純粋 overflow Region を作る) も検証。
+            await sql.run("INSERT INTO docs VALUES (2000, 'big2', ?)", [sqlText(bigBody + "2")]);
+            const big = bigRowOf(c, "docs", 1000n);
+            await c.splitter().splitRegion("r0", insideRowKeys(big.rowKey, big.blobId)[cutKind]!, `split-ov-${cutKind}`);
+            // もう 1 つの大きい行の中も指して、2 度分ける。
             if (cutKind === 1) {
-              const rightRegion = c.meta.routes()[1]!.regionId;
-              await c.splitter().splitRegion(rightRegion, cuts[2]!, "split-ov-double");
+              const other = bigRowOf(c, "docs", 2000n);
+              const holder = c.meta.routes().find((r) => bytesToHex(r.span.startKey) <= bytesToHex(other.rowKey) && bytesToHex(other.rowKey) < bytesToHex(r.span.endKey))!;
+              await c.splitter().splitRegion(holder.regionId, insideRowKeys(other.rowKey, other.blobId)[2]!, "split-ov-double");
               expect(c.meta.routes().length).toBe(3);
             }
 
-            expect((await sql.run("SELECT count(*) FROM docs")).rows).toEqual([[sqlInt(BigInt(N + 1))]]);
-            expect((await sql.run("SELECT id FROM docs ORDER BY id")).rows.length).toBe(N + 1);
+            expect((await sql.run("SELECT count(*) FROM docs")).rows).toEqual([[sqlInt(BigInt(N + 2))]]);
+            expect((await sql.run("SELECT id FROM docs ORDER BY id")).rows.length).toBe(N + 2);
             expect((await sql.run("SELECT length(body) FROM docs WHERE id = 1000")).rows).toEqual([[sqlInt(700_000n)]]);
+            expect((await sql.run("SELECT length(body) FROM docs WHERE id = 2000")).rows).toEqual([[sqlInt(700_001n)]]);
 
             // UPDATE とオンライン CREATE INDEX backfill も全行に届く。
             const upd = await sql.run("UPDATE docs SET title = 'updated' WHERE id <= 40");
@@ -821,7 +872,7 @@ describe("DINF-R3b TOAST オラクル", () => {
       const dels = [];
       for (let i = 0; i < 10; i++) {
         const mk = new Uint8Array([0x64, 0, 0, 0, 1, 0, i, 0, 0, 0, 0, i]);
-        const ok = encodeOverflowChunkKey(1, 0, blobId, i);
+        const ok = encodeOverflowChunkKey(encodeDataRowKey(1, 0, [sqlInt(BigInt(i + 1))]), blobId, 0);
         puts.push({ kind: "put" as const, key: mk, value: new Uint8Array([i]) });
         puts.push({ kind: "put" as const, key: ok, value: new Uint8Array([i]) });
         dels.push({ kind: "delete" as const, key: mk });
@@ -871,14 +922,22 @@ describe("Q11 TOAST の故障スイッチ", () => {
     return { noOrphanOverflow: liveOverflowCount(c) === 0 };
   });
 
-  replay("startKeyOnlyTableSelect", async (c) => {
+  // 指されたキーを行の頭へ切り下げなければ、行とそのチャンクが別の Region に分かれ、行を持つ Region は値を組み立てられない。
+  replay("splitInsideRow", async (c) => {
     const sql = new SqlEngine(c.client);
-    await sql.run("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT)");
-    for (let i = 1; i <= 20; i++) await sql.run("INSERT INTO docs VALUES (?, ?)", [sqlInt(BigInt(i)), sqlText(`t${i}`)]);
-    const tableId = c.meta.getCatalog().tablesByFoldedName.get("docs")!.tableId;
-    const slots = Array.from({ length: 20 }, (_, i) => slot16Of(sqlInt(BigInt(i + 1)))).sort((a, b) => a - b);
-    await c.splitter().splitRegion("r0", encodeOverflowSlotSpan(tableId, slots[3]!).startKey, "fault-split-ov");
-    const cnt = (await sql.run("SELECT count(*) FROM docs")).rows[0]![0]!;
-    return { rangeScanExact: cnt !== null && cnt.tag === "int" && cnt.value === 20n };
+    await sql.run("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, body TEXT)");
+    for (let i = 1; i <= 20; i++) await sql.run("INSERT INTO docs VALUES (?, ?, ?)", [sqlInt(BigInt(i)), sqlText(`t${i}`), sqlText("B".repeat(700_000) + i)]);
+    // キーの順で 2 番目より後ろの行の、チャンクとチャンクの間を指す。
+    const rows = Array.from({ length: 20 }, (_, i) => bigRowOf(c, "docs", BigInt(i + 1))).sort((a, b) => (bytesToHex(a.rowKey) < bytesToHex(b.rowKey) ? -1 : 1));
+    const target = rows[7]!;
+    const { right } = await c.splitter().splitRegion("r0", insideRowKeys(target.rowKey, target.blobId)[2]!, "fault-split-inside-row");
+    const read = await sql.run("SELECT count(*), sum(length(body)) FROM docs").then(
+      (r) => r.rows[0]!.map((v) => (v as { value: bigint }).value),
+      () => null,
+    );
+    return {
+      rowAndChunksTogether: bytesToHex(right.span.startKey) === bytesToHex(target.rowKey),
+      snapshotExact: read !== null && read[0] === 20n && read[1] === BigInt(20 * 700_000 + 9 + 11 * 2),
+    };
   });
 });

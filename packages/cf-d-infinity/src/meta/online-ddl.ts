@@ -33,10 +33,8 @@ import {
 } from "../codec/index-entry";
 import {
   compareBytes,
-  decodeDataKeyHeader,
   encodeDataTableSpan,
   encodeOverflowChunkKey,
-  isPureOverflowSpan,
   nextKeyAfter,
 } from "../codec/key";
 import { isToastPointer, type RawRowValue } from "../codec/row";
@@ -290,12 +288,11 @@ export class OnlineDdlCoordinator {
     const { whereToastSlots, keyToastSlots, oversizedKey } = precheckToastIndexSlots(table, raw, index);
     const hydrateSlots = async (slots: readonly number[]) => {
       if (slots.length === 0) return;
-      const slot16 = decodeDataKeyHeader(row.key)?.slot16 ?? 0;
       for (const colIdx of slots) {
         const ptr = raw[colIdx];
         if (!ptr || !isToastPointer(ptr)) continue;
         const keys = Array.from({ length: ptr.chunkCount }, (_, c) =>
-          encodeOverflowChunkKey(table.tableId, slot16, ptr.blobId, c),
+          encodeOverflowChunkKey(row.key, ptr.blobId, c),
         );
         const chunks: Uint8Array[] = new Array(ptr.chunkCount);
         const byRegion = new Map<RegionDescriptor, { idx: number; key: Uint8Array }[]>();
@@ -419,7 +416,6 @@ export class OnlineDdlCoordinator {
     work: (routes: RegionDescriptor[], rows: KvEntry[], readTs: HlcBytes) => Promise<void>,
   ): Promise<number> {
     return this.walk(job, encodeDataTableSpan(job.index.tableId), maxPages, async (r, span, routes) => {
-      if (isPureOverflowSpan(span)) return null;
       const req = { ...epochs(r, job.epoch), span, limit: SCAN_ROWS, ...(readTs ? { readTs } : {}) };
       const res = await this.unblocked(() => this.services.rpc(r.regionId, "scan", req));
       if (res.status !== "ok") throw Error("a scan without an uncertainty window cannot be bumped");

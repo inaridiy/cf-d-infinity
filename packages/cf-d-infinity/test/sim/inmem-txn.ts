@@ -11,7 +11,6 @@
 
 import type { Batch } from "../../src/batch";
 import {
-  DATA_KIND_OVERFLOW,
   KEY_PREFIX_GLOBAL_INDEX,
   KEY_PREFIX_UNIQUE_INDEX,
   OVERFLOW_BLOB_ID_BYTES,
@@ -23,11 +22,11 @@ import {
   encodeDataTableSpan,
   encodeGlobalIndexPrefix,
   encodeUniqueIndexPrefix,
-  isMidSlotBoundary,
   nextKeyAfter,
   prefixEnd,
   slot16Of,
   isOverflowKey,
+  isPureOverflowSpan,
 } from "../../src/codec/key";
 import { isToastPointer } from "../../src/codec/row";
 import { decodeTableRowSlotsSync } from "../../src/codec/toast";
@@ -348,20 +347,35 @@ class InMemMvccStore implements SyncMvccReadable {
     return val ? new Uint8Array(val) : null;
   }
 
+  /** 区間にある行の数 (limit まで)。MvccStore と同じく、行の表だけを数える (TOAST のチャンクは数えない)。 */
   countUpTo(span: KeySpan, limit: number): number {
     let n = 0;
     for (const rec of this.map.values()) {
+      if (isOverflowKey(rec.key)) continue;
       if (compareBytes(rec.key, span.startKey) >= 0 && compareBytes(rec.key, span.endKey) < 0 && ++n >= limit) break;
     }
     return n;
   }
 
+  /**
+   * 区間を読む。MvccStore と同じく、行と TOAST のチャンクは別の表にあるものとして扱う: 行の区間はチャンクを返さず、1 つの行の
+   * チャンクの中に収まる区間だけがチャンクを返す (チャンクのキーは行のキーの下にあるので、行の区間の中に並んでいる)。
+   * 両方を読むのは everything (落とした表の掃除)。
+   */
   openCursor(span: KeySpan, readTs: HlcBytes, reverse = false): SyncKvCursor {
+    return this.cursor(span, readTs, reverse, false);
+  }
+  everything(span: KeySpan, readTs: HlcBytes): SyncKvCursor {
+    return this.cursor(span, readTs, false, true);
+  }
+  private cursor(span: KeySpan, readTs: HlcBytes, reverse: boolean, everything: boolean): SyncKvCursor {
     const entries: KvEntry[] = [];
+    const overflow = isPureOverflowSpan(span);
     for (const rec of this.map.values()) {
       if (compareBytes(rec.key, span.startKey) < 0 || compareBytes(rec.key, span.endKey) >= 0) {
         continue;
       }
+      if (!everything && isOverflowKey(rec.key) !== overflow) continue;
       const val = readMvccAt(rec.versions, readTs);
       if (val !== null) {
         entries.push({ key: rec.key, value: val });
@@ -916,7 +930,7 @@ export class InMemTxnClient implements TxnClient {
     }
     if (!sweep) return;
     const ts = this.hlc.issue();
-    const cur = this.store.openCursor(wholeSpace, ts);
+    const cur = this.store.everything(wholeSpace, ts);
     for (let ent; (ent = cur.next()); ) if (!this.isLive(ent.key)) this.store.putCommitted(ent.key, null, ts);
   }
   /** 公開中の表か索引 (および TOAST オーバーフロー) のキーか。 */
@@ -928,7 +942,6 @@ export class InMemTxnClient implements TxnClient {
       (!!table &&
         (h.space === "f" ||
           h.indexId === 0 ||
-          h.indexId === DATA_KIND_OVERFLOW ||
           table.indexes.some((i) => i.indexId === h.indexId)))
     );
   }
@@ -972,7 +985,7 @@ export class InMemTxnClient implements TxnClient {
         const h = decodeDataKeyHeader(op.key);
         if (h) {
           const { tableId, kind } = h;
-          if (kind === 0) {
+          if (kind === 0 && !isOverflowKey(op.key)) {
             const table = this.tablesById.get(tableId);
             if (table && (table.rowidMode === "ipk" || table.rowidMode === "hidden_rowid")) {
               const slots = decodeFullRawTableRow(table, op.value);
@@ -1085,10 +1098,6 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
     return this.client.allocateBlobId();
   }
 
-  hasMidSlotBoundary(tableId: number): boolean {
-    return this.client.regionSpans.some((s) => isMidSlotBoundary(s.endKey, tableId) !== null);
-  }
-
   stageWrites(ops: readonly WriteOp[]): void {
     if (this.closed) throw new SqlError("transaction is closed");
     if (this.readOnly) throw new SqlError("attempt to write in a read-only transaction");
@@ -1101,7 +1110,7 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
   private noteStagedRowid(max: Map<number, bigint>, op: WriteOp): void {
     if (op.kind !== "put") return;
     const h = decodeDataKeyHeader(op.key);
-    if (!h || h.kind !== 0) return;
+    if (!h || h.kind !== 0 || isOverflowKey(op.key)) return;
     const tableId = h.tableId;
     const table = this.catalog.tablesById.get(tableId);
     if (!table || table.rowidMode === "without_rowid") return;
@@ -1210,13 +1219,15 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
       cur.close();
     }
 
-    // 未確定書込を重ねる (RYOW)
+    // 未確定書込を重ねる (RYOW)。行の区間には、TOAST のチャンクの書込を重ねない (Region も、行の走査ではチャンクを返さない)。
     if (this.writeLog.length > 0) {
       const overlay = this.buildOverlayMap();
+      const overflow = isPureOverflowSpan(span);
       for (const [hex, rec] of overlay) {
         if (compareBytes(rec.key, span.startKey) < 0 || compareBytes(rec.key, span.endKey) >= 0) {
           continue;
         }
+        if (isOverflowKey(rec.key) !== overflow) continue;
         if (rec.value === null) {
           merged.delete(hex);
         } else {

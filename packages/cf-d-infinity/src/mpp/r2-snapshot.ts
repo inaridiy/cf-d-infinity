@@ -409,7 +409,7 @@ const MAX_CACHED_OVERFLOW_SST_PAGES = 8;
  * Tier-2 MPP 用の遅延・ポインタ駆動オーバーフロー読取器 (P1-1・P1-2(a)・P3-3 統一層)。
  * - 構築時は R2 GET を 0 回しか行わず、TOAST 列を要求しない問合せでは overflow `.sst` ページを一切開かない。
  * - `loadChunks(keys)` は本体走査区間ではなく `ToastPointer` が指す正確なチャンクキー群と重なるページだけを読むため、
- *   狭域 PK / `IN` 走査や敵対的 mid-`slot16` 分割でも同一 `pinTs` で欠損なく解決できる。
+ *   狭域 PK / `IN` 走査でも同一 `pinTs` で欠損なく解決できる (チャンクは、行を持つ Region のスナップショットに必ずある)。
  */
 export class R2OverflowReader {
   private readonly ovLatestPages: readonly { readonly info: ReturnType<typeof decodeSstIndex>[number]; readonly index: number }[];

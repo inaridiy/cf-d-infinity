@@ -51,8 +51,11 @@ const UINT64_MASK = 0xffff_ffff_ffff_ffffn;
  * 大きな表はその区間の中で slot16 により均等に分かれ、連番の主キーでも右端の Region に偏らない。
  */
 export const KEY_PREFIX_DATA = 0x64; // 'd'
-/** 同一 slot16 共置 TOAST オーバーフローチャンクの kind (`d | tableId(4B) | slot16(2B) | 0xffff_ffff | blobId(16B) | chunkIdx(4B)`). */
-export const DATA_KIND_OVERFLOW = 0xffff_ffff;
+/**
+ * TOAST オーバーフローチャンクのキーで、行のキーの直後に置く印 (`行のキー | 0x80 | blobId(16B) | chunkIdx(4B)`)。
+ * 鍵の値のタグ (昇順 0x00〜0x20、降順はその反転 0xdf〜0xff) のどれとも違うので、行のキーの後ろに値が続いているのとは見分けられる。
+ */
+export const OVERFLOW_MARK = 0x80;
 /** TOAST オーバーフロー blobId の固定長 (16 バイト)。 */
 export const OVERFLOW_BLOB_ID_BYTES = 16;
 /** FTS5 転置索引・文書長・コーパス統計 (`f / table_id(4B) / subkind(1B) / ...`)。 */
@@ -375,6 +378,37 @@ export function decodeKeyTuple(
 }
 
 /**
+ * offset にある 1 つの値の符号の、次の位置。向き (昇順・降順) は先頭のタグで分かるので、表の定義は要らない。
+ * 値の符号として読めなければ (途中で切れている、タグでない) -1。
+ */
+export function skipKeyValue(bytes: Uint8Array, offset: number): number {
+  if (offset >= bytes.length) return -1;
+  const first = bytes[offset]!;
+  const xor = first <= TAG_BLOB ? 0x00 : 0xff;
+  switch (first ^ xor) {
+    case TAG_NULL:
+    case TAG_NEG_INF:
+    case TAG_ZERO:
+    case TAG_POS_INF:
+      return offset + 1;
+    case TAG_NEG_FINITE:
+    case TAG_POS_FINITE:
+      return offset + FINITE_ENCODED_LEN <= bytes.length ? offset + FINITE_ENCODED_LEN : -1;
+    case TAG_TEXT:
+    case TAG_BLOB:
+      for (let p = offset + 1; p + 1 < bytes.length; p++) {
+        if ((bytes[p]! ^ xor) !== 0x00) continue;
+        const next = bytes[++p]! ^ xor;
+        if (next === 0x00) return p + 1;
+        if (next !== 0xff) return -1;
+      }
+      return -1;
+    default:
+      return -1;
+  }
+}
+
+/**
  * pk[0] の正規 Memcomparable 表現から決定的な 16-bit スロット番号 (0..65535) を計算する。
  * 正規表現上でハッシュするため、SQLite で等しい値 (5n と 5.0、0n と -0.0) は必ず同一スロットに入る。
  * FNV-1a 32-bit + Murmur3 fmix32 により連番キーでも 65,536 スロットに一様分散する。
@@ -591,84 +625,107 @@ export function encodeDataSlotPrefix(tableId: number, slot16: number, kind = 0):
   return writeDataHeader(tableId, slot16, kind);
 }
 
-/** ローカル索引キー空間の 11 バイト接頭辞 (indexId >= 1、0xffff_ffff は TOAST 予約)。 */
+/** ローカル索引キー空間の 11 バイト接頭辞 (indexId >= 1。0 は行データ)。 */
 export function encodeLocalIndexPrefix(tableId: number, slot16: number, indexId: number): Uint8Array {
-  if (indexId === 0 || indexId === DATA_KIND_OVERFLOW)
-    throw new RangeError("local indexId must be >= 1 and != 0xffffffff");
+  if (indexId === 0) throw new RangeError("local indexId must be >= 1");
   return writeDataHeader(tableId, slot16, indexId);
 }
 
-/**
- * 11 バイト固定ヘッダのみで TOAST オーバーフローチャンクキー (`d | tableId | slot16 | 0xffff_ffff | ...`) か判定する。
- * `MvccStore` はスキーマを知らずに `K_main ⊔ K_overflow` 物理 B-tree 分離を行える (Q11)。
- */
-export function isOverflowKey(key: Uint8Array): boolean {
-  return (
-    key.length >= DATA_KEY_HEADER_LEN &&
-    key[0] === KEY_PREFIX_DATA &&
-    key[7] === 0xff &&
-    key[8] === 0xff &&
-    key[9] === 0xff &&
-    key[10] === 0xff
-  );
+/** チャンクのキーで、行のキーの後ろに付く長さ (印 1B + blobId 16B + chunkIdx 4B)。 */
+const OVERFLOW_SUFFIX_LEN = 1 + OVERFLOW_BLOB_ID_BYTES + 4;
+
+/** key が行データ (`d | tableId | slot16 | 0 | …`) のキー空間にあるか。 */
+function isRowSpaceKey(key: Uint8Array): boolean {
+  return key.length > DATA_KEY_HEADER_LEN && key[0] === KEY_PREFIX_DATA && (key[7]! | key[8]! | key[9]! | key[10]!) === 0;
 }
 
-/** TOAST オーバーフローチャンクキー (31 バイト固定): `d | tableId(4B) | slot16(2B) | 0xffff_ffff(4B) | blobId(16B) | chunkIdx(4B)`。 */
-export function encodeOverflowChunkKey(
-  tableId: number,
-  slot16: number,
-  blobId: Uint8Array,
-  chunkIdx: number,
-): Uint8Array {
+/**
+ * 行データのキー空間のキーを、鍵の値を 1 つずつ読み飛ばしていき、値でないバイトに当たった位置を返す。最後まで値なら key.length。
+ * 値の途中で切れていれば -1。行のキーは値だけでできているので、途中で止まるのは、その後ろに TOAST の印が続くキーだけである。
+ */
+function endOfKeyValues(key: Uint8Array): number {
+  let at: number = DATA_KEY_HEADER_LEN;
+  while (at < key.length) {
+    const next = skipKeyValue(key, at);
+    if (next < 0) return key[at] === OVERFLOW_MARK ? at : -1;
+    at = next;
+  }
+  return at;
+}
+
+/**
+ * key が TOAST オーバーフローチャンクのキー (`行のキー | 0x80 | blobId(16B) | chunkIdx(4B)`) なら、その行のキーの長さ。違えば -1。
+ *
+ * キーのバイト列だけで決まる (`MvccStore` は表の定義を知らずに `K_main ⊔ K_overflow` を別の B-tree に分ける。Q11)。書込のたびに
+ * 呼ばれるので、ほとんどのキーは、印があるはずの位置の 1 バイトを見るだけで違うと分かる。その位置がたまたま 0x80 の行のキーは、
+ * 鍵の値を読み飛ばして確かめる: 行のキーは最後まで値が続き、チャンクのキーは印の位置でちょうど値が終わる。
+ */
+function overflowRowKeyLength(key: Uint8Array): number {
+  const mark = key.length - OVERFLOW_SUFFIX_LEN;
+  if (mark <= DATA_KEY_HEADER_LEN || key[mark] !== OVERFLOW_MARK || !isRowSpaceKey(key)) return -1;
+  return endOfKeyValues(key) === mark ? mark : -1;
+}
+
+/** key が TOAST オーバーフローチャンクのキーか。 */
+export function isOverflowKey(key: Uint8Array): boolean {
+  return overflowRowKeyLength(key) >= 0;
+}
+
+/** チャンクのキーが属する行のキー。チャンクのキーでなければ null。 */
+export function rowKeyOfOverflowKey(key: Uint8Array): Uint8Array | null {
+  const length = overflowRowKeyLength(key);
+  return length < 0 ? null : key.subarray(0, length);
+}
+
+/** TOAST オーバーフローチャンクのキー: `行のキー | 0x80 | blobId(16B) | chunkIdx(4B)`。行のすぐ後ろ、次の行の手前に並ぶ。 */
+export function encodeOverflowChunkKey(rowKey: Uint8Array, blobId: Uint8Array, chunkIdx: number): Uint8Array {
   if (blobId.length !== OVERFLOW_BLOB_ID_BYTES)
     throw new RangeError(`blobId must be ${OVERFLOW_BLOB_ID_BYTES} bytes`);
   assertUint32(chunkIdx, "chunkIdx");
-  const out = new Uint8Array(DATA_KEY_HEADER_LEN + OVERFLOW_BLOB_ID_BYTES + 4);
-  out.set(writeDataHeader(tableId, slot16, DATA_KIND_OVERFLOW), 0);
-  out.set(blobId, DATA_KEY_HEADER_LEN);
-  new DataView(out.buffer).setUint32(DATA_KEY_HEADER_LEN + OVERFLOW_BLOB_ID_BYTES, chunkIdx, false);
+  const out = new Uint8Array(rowKey.length + OVERFLOW_SUFFIX_LEN);
+  out.set(rowKey, 0);
+  out[rowKey.length] = OVERFLOW_MARK;
+  out.set(blobId, rowKey.length + 1);
+  new DataView(out.buffer).setUint32(rowKey.length + 1 + OVERFLOW_BLOB_ID_BYTES, chunkIdx, false);
   return out;
 }
 
-/** 特定 `(tableId, slot16, blobId)` の全オーバーフローチャンク区間。 */
-export function encodeOverflowBlobSpan(tableId: number, slot16: number, blobId: Uint8Array): KeySpan {
-  if (blobId.length !== OVERFLOW_BLOB_ID_BYTES)
-    throw new RangeError(`blobId must be ${OVERFLOW_BLOB_ID_BYTES} bytes`);
-  const prefix = new Uint8Array(DATA_KEY_HEADER_LEN + OVERFLOW_BLOB_ID_BYTES);
-  prefix.set(writeDataHeader(tableId, slot16, DATA_KIND_OVERFLOW), 0);
-  prefix.set(blobId, DATA_KEY_HEADER_LEN);
+/** 1 つの行の全オーバーフローチャンクの区間 (`行のキー | 0x80 …`)。 */
+export function encodeOverflowRowSpan(rowKey: Uint8Array): KeySpan {
+  const prefix = new Uint8Array(rowKey.length + 1);
+  prefix.set(rowKey, 0);
+  prefix[rowKey.length] = OVERFLOW_MARK;
   return prefixSpan(prefix);
 }
 
-/** 特定 `(tableId, slot16)` 上の全オーバーフローチャンク区間 (`d | tableId | slot16 | 0xffff_ffff ...`)。 */
-export function encodeOverflowSlotSpan(tableId: number, slot16: number): KeySpan {
-  return prefixSpan(writeDataHeader(tableId, slot16, DATA_KIND_OVERFLOW));
-}
-
 /**
- * 区間 `[startKey, endKey)` の全キーが単一 `(tableId, slot16)` のオーバーフロー空間 (`kind = 0xffff_ffff`) に
- * 収まるかを判定する (K_main ⊔ K_overflow の単一判定規則、規則 1 / Q11)。
- * - Region 境界が overflow キー上に置かれても、後続 slot16 の本体行を含む区間は `false` となり本体表 (`latest`) を読む。
- * - 単一チャンクの点区間・特定 `blobId` 区間・単一 `slot16` の overflow 区間だけが `true` となる。
+ * 区間 `[startKey, endKey)` の全キーが、1 つの行のオーバーフローチャンクの中に収まるかを判定する
+ * (K_main ⊔ K_overflow の単一判定規則、規則 1 / Q11)。チャンク 1 つの点区間と、1 つの行のチャンクの区間が `true` になる。
+ * チャンクのキーから始まっても、次の行まで届く区間は `false` で、本体表 (`latest`) を読む。
  */
 export function isPureOverflowSpan(span: KeySpan): boolean {
-  const h = decodeDataKeyHeader(span.startKey);
-  if (!h || h.kind !== DATA_KIND_OVERFLOW) return false;
-  const ovEnd = encodeOverflowSlotSpan(h.tableId, h.slot16).endKey;
-  return compareBytes(span.endKey, ovEnd) <= 0;
+  const start = span.startKey;
+  if (!isRowSpaceKey(start)) return false;
+  const mark = endOfKeyValues(start);
+  if (mark < 0 || mark >= start.length) return false;
+  return compareBytes(span.endKey, encodeOverflowRowSpan(start.subarray(0, mark)).endKey) <= 0;
 }
 
 /**
- * Region 境界 `key` が表 `tableId` の 1 つの `slot16` の途中 (本体行 `kind=0` とオーバーフロー `kind=0xffff_ffff` の間) を
- * 割っているかを判定する。slot16 境界 (`length <= 7` または `length === 11 && kind === 0`) なら null。
+ * 境目に指されたキーを、行の頭へ切り下げる。行とその TOAST のチャンクの間、チャンクとチャンクの間には境目を置かない。
+ *
+ * 行のキーは `d | tableId | slot16 | 0` の後ろに主キーの値が pkColumns 個並んだもの。key がその後ろにさらにバイトを持つなら、
+ * その行のキーまで切り詰める。主キーの列の数が分からないとき (表がまだない) は 1 と見る: 値 1 つの後ろで切れば、主キーが
+ * 何列の表でも、行の途中にはならない。行データでないキー (ローカル索引、`g/`・`u/`・`f/`) と、値が揃う前で終わるキーはそのまま返す。
  */
-export function isMidSlotBoundary(key: Uint8Array, tableId: number): { readonly slot16: number } | null {
-  if (key.length <= 7 || key[0] !== KEY_PREFIX_DATA) return null;
-  const dv = new DataView(key.buffer, key.byteOffset, key.byteLength);
-  if (dv.getUint32(1, false) !== tableId) return null;
-  const slot16 = dv.getUint16(5, false);
-  if (key.length === DATA_KEY_HEADER_LEN && dv.getUint32(7, false) === 0) return null;
-  return { slot16 };
+export function rowStartOf(key: Uint8Array, pkColumns = 1): Uint8Array {
+  if (!isRowSpaceKey(key)) return key;
+  let at: number = DATA_KEY_HEADER_LEN;
+  for (let i = 0; i < pkColumns; i++) {
+    at = skipKeyValue(key, at);
+    if (at < 0) return key;
+  }
+  return at < key.length ? key.subarray(0, at) : key;
 }
 
 /** グローバル索引キー空間の接頭辞: `g | tableId(4B) | indexId(4B)`。 */

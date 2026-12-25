@@ -34,8 +34,6 @@ export interface StorageFaults {
   gcUnflushedTombstone?: boolean;
   /** Q11: DROP TABLE 掃除 (planSweep) で overflow_latest を飛ばす。 */
   dropSkipsOverflow?: boolean;
-  /** Q11 (P0-1): 範囲走査/検証で span.startKey のみで overflow_latest を誤選択する。 */
-  startKeyOnlyTableSelect?: boolean;
   /** Q1 boundedErasure: 消去期限が来ても件数未満の稼働中世代を時間閉鎖しない。 */
   eraseNoTimeSeal?: boolean;
   /** Q1 boundedErasure: 旧版を持たない盲目墓標のために lowWater を前進させない。 */
@@ -640,7 +638,7 @@ export class MvccStore implements SyncMvccReadable {
   }
 
   private spanUsesOverflowTable(span: KeySpan): boolean {
-    return this.faults.startKeyOnlyTableSelect ? isOverflowKey(span.startKey) : isPureOverflowSpan(span);
+    return isPureOverflowSpan(span);
   }
 
   /**

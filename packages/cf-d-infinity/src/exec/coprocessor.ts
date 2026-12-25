@@ -27,7 +27,6 @@ import {
   decodeIndexKeyHeader,
   decodeKeyTuple,
   encodeDataSlotPrefix,
-  isPureOverflowSpan,
   nextKeyAfter,
   slotOf,
 } from "../codec/key";
@@ -804,7 +803,7 @@ function mergeSlotRuns(store: SyncMvccReadable, spans: readonly KeySpan[], readT
     }
   };
   // 区間の数だけページを同時に持つ。全部を合わせた予算を、区間の数で割って渡す (Region の記憶は 128 MiB)。
-  const runs = spans.filter((span) => !isPureOverflowSpan(span));
+  const runs = spans;
   const pageBytes = Math.floor(MERGE_PAGE_BYTES / Math.max(1, runs.length));
   for (const span of runs) {
     const cursor = store.openCursor(span, readTs, reverse, { firstRows: 1, pageBytes });
@@ -934,7 +933,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
     } else {
       const sp = reverse ? readSpans[spanCount - 1 - idx]! : readSpans[idx]!;
       const effectiveSpan = intersectResumeSpan(sp, rawResumeKey, reverse);
-      if (!effectiveSpan || isPureOverflowSpan(effectiveSpan)) continue;
+      if (!effectiveSpan) continue;
       cursor = store.openCursor(effectiveSpan, readTs, reverse);
     }
     try {
@@ -968,8 +967,9 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
               filterOutIndices,
               (partial) => passesFilter(plan.filter!, partial, evalCtx),
             );
+            // 行を持つ Region は、そのチャンクも持つ (境目は行とチャンクの間に置かれない)。無いのは壊れているとき。
             if (res === null) {
-              throw new ConflictError("TOAST overflow chunk not local on region");
+              throw new ConflictError("TOAST overflow chunk missing on the region that holds its row");
             }
             if (!res.matched) {
               lastKey = entry.key;
@@ -979,7 +979,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
           } else {
             const decoded = decodeTableRowSlotsSync(store, readTs, entry.key, entry.value, plan.table, plan.outputSlots);
             if (decoded === null) {
-              throw new ConflictError("TOAST overflow chunk not local on region");
+              throw new ConflictError("TOAST overflow chunk missing on the region that holds its row");
             }
             if (!plan.filter || passesFilter(plan.filter, decoded, evalCtx)) {
               scanned = decoded;

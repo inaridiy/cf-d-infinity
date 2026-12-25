@@ -16,7 +16,6 @@
 // `AUTO_SPLIT_OFF=1` は、同じ負荷を自動 Split なしで流す対照 (利用者に見えたやり直しの数を比べる)。
 
 import { describe, expect, it } from "vitest";
-import { isMidSlotBoundary } from "../src/codec/key";
 import { SqlEngine } from "../src/exec/engine";
 import { sleep } from "../src/runtime";
 import { scanRegionStats } from "../src/split/region-probe";
@@ -24,6 +23,7 @@ import { sqlInt, sqlText, type SqlValue } from "../src/value";
 import { SqliteOracle } from "./oracle/sqlite-oracle";
 import { indexDiff, strayEntries } from "./sim/ddl-oracles";
 import { cluster, inTxn, json, retry, worker } from "./sim/ddl-workload";
+import { insideSlot } from "./sim/region-cuts";
 import type { Faults } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
 
@@ -277,7 +277,7 @@ async function chaos(seed: number, faults?: Faults) {
       }
       // 分割の境目は slot の途中に無く、表 a の走査は Coprocessor に渡る。
       for (const t of catalog.tablesById.values()) {
-        const mid = c.meta.routes().slice(1).filter((r) => isMidSlotBoundary(r.span.startKey, t.tableId) !== null);
+        const mid = c.meta.routes().slice(1).filter((r) => insideSlot(r.span.startKey, t.tableId));
         if (mid.length) violations.push(`mid-slot boundaries in ${t.name}: ${mid.map((r) => r.regionId)}`);
       }
       c.resetRpcStats();

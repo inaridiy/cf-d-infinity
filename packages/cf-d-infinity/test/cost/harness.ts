@@ -5,7 +5,7 @@
 // 直列の往復は仮想時計で数える。Region と TxDO への RPC を 1 回 1 ms にし、Worker の中の計算は 0 ms なので、
 // 文の所要時間 (ms) が、前の応答を待ってから送った RPC の最長の列の長さになる。同時に送った RPC は 1 回分にしかならない。
 
-import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../../src/codec/key";
+import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX, concatBytes, encodeDataSlotPrefix } from "../../src/codec/key";
 import type { KeySpan } from "../../src/contracts/phase1";
 import { UnsupportedError } from "../../src/errors";
 import { runV2Coprocessor } from "../../src/exec/coprocessor";
@@ -22,7 +22,8 @@ import { SimCluster } from "../sim/sim-cluster";
 import { StorageProbe } from "../sim/storage-probe";
 import { ddlOf, loadStatements, type Schema, type Stmt } from "./generator";
 
-export type Layout = "1R" | "dgu" | "split";
+/** mid は split に加えて、どの表にも slot の途中の境目を 2 つ置く (1 つの slot が Region より大きくなった表の形)。 */
+export type Layout = "1R" | "dgu" | "split" | "mid";
 export type Outcome = { rows: SqlValue[][] } | { error: string; unsupported: boolean };
 
 export interface Measure {
@@ -53,7 +54,10 @@ function regionSpans(layout: Layout, tables: number) {
   if (layout === "1R") return spansFromCuts([]);
   const index = [Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX), Uint8Array.of(KEY_PREFIX_UNIQUE_INDEX)];
   if (layout === "dgu") return spansFromCuts(index);
-  return spansFromCuts([...tableSlotCuts(Array.from({ length: tables }, (_, i) => i + 1), 2), ...index]);
+  const ids = Array.from({ length: tables }, (_, i) => i + 1);
+  // slot の頭の後ろに、鍵の値の途中までのバイトを足したキー。その slot の行は、鍵の符号がこれより小さいか大きいかで両側に分かれる。
+  const inside = layout === "mid" ? ids.flatMap((t) => [0x4000, 0xc000].map((slot) => concatBytes([encodeDataSlotPrefix(t, slot), Uint8Array.of(0x04, 0x04)]))) : [];
+  return spansFromCuts([...tableSlotCuts(ids, 2), ...inside, ...index]);
 }
 
 /** RPC の応答に載っている値の大きさ。文字列は文字の数、数は 8、バイト列は長さで数える。 */

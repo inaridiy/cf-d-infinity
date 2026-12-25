@@ -7,18 +7,19 @@
 //   4. 分割の希望があるデータベースは「使われている」ので、復元しない。
 import { describe, expect, it } from "vitest";
 import { planRestoreLayout } from "../src/backup/restore";
-import { bytesToHex, compareBytes, encodeDataRowKey, encodeOverflowChunkKey, isMidSlotBoundary } from "../src/codec/key";
+import { bytesToHex, compareBytes, encodeDataRowKey, encodeOverflowChunkKey } from "../src/codec/key";
 import type { BackupPart } from "../src/backup/format";
 import { KEYSPACE_END, KEYSPACE_START } from "../src/contracts/phase1";
 import { SqlEngine } from "../src/exec/engine";
 import { sqlInt } from "../src/value";
 import { cluster, emptyCluster, same } from "./sim/backup-fixtures";
+import { insideSlot } from "./sim/region-cuts";
 import { SqliteOracle } from "./oracle/sqlite-oracle";
 import { SeededRng } from "./sim/virtual-runtime";
 
 const MIB = 1 << 20;
 
-/** 表の slot ごとの大きさから、バックアップが作るのと同じ切り方 (4 MiB ごとの行かチャンクのキー) の部品を作る。slot の中は、行の後にチャンクが並ぶ。 */
+/** 表の slot ごとの大きさから、バックアップが作るのと同じ切り方 (4 MiB ごとの行かチャンクのキー) の部品を作る。 */
 function partsOf(tables: readonly { readonly tableId: number; readonly slots: readonly { readonly slot: number; readonly bytes: number }[] }[], rowBytes = 512 * 1024): BackupPart[] {
   const parts: BackupPart[] = [];
   let start: Uint8Array = KEYSPACE_START;
@@ -31,7 +32,11 @@ function partsOf(tables: readonly { readonly tableId: number; readonly slots: re
   for (const { tableId, slots } of tables)
     for (const { slot, bytes: size } of slots)
       for (let at = 0, pk = 0; at < size; at += rowBytes, pk++) {
-        if (bytes >= 4 * MIB) cut(at >= 0.8 * size ? encodeOverflowChunkKey(tableId, slot, new Uint8Array(16).fill(1), pk) : encodeDataRowKey(tableId, slot, [sqlInt(pk)]));
+        if (bytes >= 4 * MIB) {
+          // 部品の境目は、行のキーか、その行のチャンクのキー (チャンクは行のキーの下にある)。
+          const row = encodeDataRowKey(tableId, slot, [sqlInt(pk)]);
+          cut(pk % 3 === 2 ? encodeOverflowChunkKey(row, new Uint8Array(16).fill(1), pk) : row);
+        }
         bytes += Math.min(rowBytes, size - at);
       }
   cut(KEYSPACE_END);
@@ -60,7 +65,7 @@ describe("復元した Region の境", () => {
         at = endKey;
       }
       expect(compareBytes(at, KEYSPACE_END)).toBe(0);
-      for (const { endKey } of spans) for (const { tableId } of tables) expect(isMidSlotBoundary(endKey, tableId)).toBeNull();
+      for (const { endKey } of spans) for (const { tableId } of tables) expect(insideSlot(endKey, tableId)).toBe(false);
       // 部品の境目と slot の頭のずれは、部品 1 つと slot 1 つまで。
       for (const size of sizesOf(parts, spans)) expect(Math.abs(size - total / wanted)).toBeLessThan(0.25 * (total / wanted) + 16 * MIB);
     });
@@ -107,7 +112,7 @@ describe("復元と自動 Split", () => {
       expect(regions).toBeGreaterThan(3);
       const engine = new SqlEngine(target.newWorker());
       const table = (await target.client.getCatalog()).tablesByFoldedName.get("t")!;
-      for (const r of target.meta.routes()) expect(isMidSlotBoundary(r.span.endKey, table.tableId)).toBeNull();
+      for (const r of target.meta.routes()) expect(insideSlot(r.span.endKey, table.tableId)).toBe(false);
       await same(engine, oracle, "SELECT n, count(*), sum(id) FROM t GROUP BY n ORDER BY n");
       for (let round = 0; round < 3; round++) {
         for (const { regionId } of target.meta.routes()) await target.run(target.maintain(regionId, { sst: true, retentionMs: 0, pins: [] }));

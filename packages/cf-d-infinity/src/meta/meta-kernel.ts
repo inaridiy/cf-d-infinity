@@ -1,4 +1,4 @@
-import { compareBytes, MAX_HASH_SLOTS, NEW_TABLE_HASH_SLOTS } from "../codec/key";
+import { compareBytes, decodeDataKeyHeader, MAX_HASH_SLOTS, NEW_TABLE_HASH_SLOTS, rowStartOf } from "../codec/key";
 import {
   type BoundTable,
   EXPR_COLUMN_ID,
@@ -427,6 +427,8 @@ export interface StagedCatalog {
 export interface MetaFaults {
   /** Q3: 同じ親・epoch への二重予約を拒まない。 */
   duplicateSplit?: boolean;
+  /** Q11: 境目に指されたキーを、行の頭へ切り下げない (行とその TOAST のチャンクの間に境目が入る)。 */
+  splitInsideRow?: boolean;
   /** Q7: 予約中の Split と DDL を排他しない。 */
   ddlIgnoresSplit?: boolean;
   /** Q4: 索引を作るとき、absent から write_only へ直接進む。 */
@@ -595,6 +597,8 @@ export class MetaKernel {
             routeEpoch < 1
           )
             throw Error("invalid routes");
+          // 表はまだ無い。境目は、主キーが何列の表でも行の途中にならない所にだけ置ける (rowStartOf)。
+          if (rowStartOf(span.endKey).length !== span.endKey.length) throw Error("invalid routes: a border inside a row");
           seen.add(regionId);
           start = span.endKey;
         }
@@ -975,11 +979,23 @@ export class MetaKernel {
     );
   }
 
+  /**
+   * 境目に指されたキーを、行の頭へ切り下げる。行とその TOAST のチャンクは、必ず同じ Region に置く (Q11 の rowAndChunksTogether)。
+   * 主キーの列の数は、表が分かればその定義から取る。分からなければ (落とした表の掃除の残り)、値 1 つの後ろで切る。
+   */
+  private rowStart(key: Uint8Array): Uint8Array {
+    if (this.faults.splitInsideRow) return key;
+    const tableId = decodeDataKeyHeader(key)?.tableId;
+    const table = tableId === undefined ? undefined : this.state().tables.find((t) => t.tableId === tableId);
+    return rowStartOf(key, table?.pkColumns.length);
+  }
+
+  /** 分割を予約する。境目は requestedKey を行の頭へ切り下げたもので、返す計画の区間がそれを持つ。 */
   reserveSplit(
     splitId: string,
     parentRegionId: string,
     expectedRouteEpoch: number,
-    splitKey: Uint8Array,
+    requestedKey: Uint8Array,
     leftId: string,
     rightId: string,
   ): SplitPlan {
@@ -998,6 +1014,7 @@ export class MetaKernel {
       if (pending.some((p) => p.parent.regionId === parentRegionId) && !this.faults.duplicateSplit)
         throw new ConflictError("another split is in progress");
       const { startKey, endKey } = parent.span;
+      const splitKey = this.rowStart(requestedKey);
       if (compareBytes(startKey, splitKey) >= 0 || compareBytes(splitKey, endKey) >= 0)
         throw new RangeError("split key outside the region");
       if (!REGION_ID_RE.test(leftId) || !REGION_ID_RE.test(rightId))

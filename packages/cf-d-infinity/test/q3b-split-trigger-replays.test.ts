@@ -7,7 +7,7 @@
 // (例外や再現の失敗は、欠陥を見つけたことにしない)。
 
 import { describe, expect, it } from "vitest";
-import { decodeDataKeyHeader, isMidSlotBoundary } from "../src/codec/key";
+import { decodeDataKeyHeader } from "../src/codec/key";
 import { ConflictError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
@@ -17,6 +17,7 @@ import { scanRegionStats } from "../src/split/region-probe";
 import { SPLIT_COOLDOWN_MS, SPLIT_MAX_TRIES, splitLiveFloor } from "../src/split/split-policy";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import { sqlBlob, sqlInt, type SqlValue } from "../src/value";
+import { insideSlot } from "./sim/region-cuts";
 import { SimCluster, type Faults } from "./sim/sim-cluster";
 
 type Cluster = SimCluster<V2CoprocessorPlan>;
@@ -233,7 +234,7 @@ describe("Q3b: 自動 Split の筋書き", () => {
 describe("Q3b: 分割キーは slot の境に置く", () => {
   /** 経路の境目のうち、表 tableId の slot の途中にあるもの。 */
   const midSlot = (c: Cluster, tableId: number) =>
-    c.meta.routes().slice(1).filter((r) => isMidSlotBoundary(r.span.startKey, tableId) !== null).map((r) => r.regionId);
+    c.meta.routes().slice(1).filter((r) => insideSlot(r.span.startKey, tableId)).map((r) => r.regionId);
   const tableId = async (c: Cluster, name: string) => (await c.client.getCatalog()).tablesByFoldedName.get(name)!.tableId;
 
   it("何度自動で割れても、2 つ以上の slot を持つ Region の境目は slot の途中にならず、表の走査は Coprocessor に渡る", async () => {
@@ -242,16 +243,13 @@ describe("Q3b: 分割キーは slot の境に置く", () => {
       const t = await tableId(c, "t");
       // 勧める分割キーは slot の頭 (行のキーではない)。
       const suggested = (await scanRegionStats(c.rpc, "r0")).suggestedSplitKey!;
-      expect(isMidSlotBoundary(suggested, t)).toBeNull();
+      expect(insideSlot(suggested, t)).toBe(false);
       expect(decodeDataKeyHeader(suggested)).toMatchObject({ tableId: t, kind: 0 });
       expect(suggested).toHaveLength(11);
       await drive(c, 120_000, { maintain: true, stepMs: 2_000 });
       expect(routes(c).length).toBeGreaterThanOrEqual(4);
       expect(midSlot(c, t)).toEqual([]);
       // 押し下げが使われている: 条件つきの集約が Region の Coprocessor で実行される。
-      const tx = await c.newWorker().begin({ readOnly: true });
-      expect(tx.hasMidSlotBoundary!(t)).toBe(false);
-      await tx.rollback();
       c.resetRpcStats();
       const fresh = new SqlEngine(c.newWorker());
       expect((await fresh.execute("SELECT count(*) FROM t WHERE length(v) > 10")).rows[0]![0]).toMatchObject({ value: 900n });
@@ -271,7 +269,7 @@ describe("Q3b: 分割キーは slot の境に置く", () => {
       expect(before.overflowBytes).toBeGreaterThan(20 * before.liveBytes);
       const t = await tableId(c, "doc");
       // 勧められたキーで 1 度分ける。どちらの子にも、行と TOAST を合わせた大きさの 10% 以上がある。境目は slot の頭。
-      expect(isMidSlotBoundary(before.suggestedSplitKey!, t)).toBeNull();
+      expect(insideSlot(before.suggestedSplitKey!, t)).toBe(false);
       const { left, right } = await c.splitter().splitRegion("r0", before.suggestedSplitKey!);
       const sizes = await Promise.all([left, right].map(async (r) => {
         const s = await scanRegionStats(c.rpc, r.regionId);
@@ -288,9 +286,9 @@ describe("Q3b: 分割キーは slot の境に置く", () => {
     });
   });
 
-  it("1 行の TOAST のチャンクの間に境目が来ても、その行は元の通りに読め、書き換えられる", async () => {
+  it("1 行とその TOAST だけの Region は分かれない。行が増えれば行の頭で分かれ、どの行もチャンクと同じ Region にある", async () => {
     await scenario(undefined, async (c, engine) => {
-      // 3 MiB の 1 行。チャンクは 6 つで、行の本体と同じ slot にある。境目は、チャンクの間にしか置けない。
+      // 3 MiB の 1 行。チャンクは 6 つで、行のキーの下にある。境目は、行とチャンクの間にも、チャンクの間にも置けない。
       await engine.execute("CREATE TABLE big (id INTEGER PRIMARY KEY, body BLOB)");
       const body = blob(3 * 1024 * KIB, 5);
       await engine.execute("INSERT INTO big (id, body) VALUES (1, ?)", [sqlBlob(body)]);
@@ -298,28 +296,33 @@ describe("Q3b: 分割キーは slot の境に置く", () => {
       const s = await scanRegionStats(c.rpc, "r0");
       expect(s.liveRows).toBe(1);
       expect(s.overflowChunks).toBeGreaterThanOrEqual(2);
-      expect(isMidSlotBoundary(s.suggestedSplitKey!, t)).not.toBeNull();
+      expect(s.suggestedSplitKey).toBeNull();
       await drive(c, 20_000, { maintain: true });
-      expect(routes(c).length).toBeGreaterThanOrEqual(2);
-      expect(midSlot(c, t).length).toBeGreaterThanOrEqual(1);
+      expect(routes(c)).toHaveLength(1);
       expect(refusing(c)).toEqual([]);
-      // 行の本体と、そのチャンクの一部が、別の Region にある。
-      const chunks = await Promise.all(routes(c).map(async (id) => (await scanRegionStats(c.rpc, id)).overflowChunks));
-      expect(chunks.filter((n) => n > 0).length).toBeGreaterThanOrEqual(2);
-      const fresh = new SqlEngine(c.newWorker());
-      const read = async () => ((await fresh.execute("SELECT body FROM big WHERE id = 1")).rows[0]![0] as { value: Uint8Array }).value;
-      expect(Buffer.compare(await read(), body)).toBe(0);
-      // 押し下げは使わないが、条件つきの集約も同じ答えになる。
-      expect((await fresh.execute("SELECT count(*) FROM big WHERE length(body) = ?", [sqlInt(body.length)])).rows[0]![0]).toMatchObject({ value: 1n });
+      // 同じ slot に、もう 1 行。境目は 2 行目の頭にしか置けない (slot の途中)。
       const next = blob(2 * 1024 * KIB + 17, 9);
+      await engine.execute("INSERT INTO big (id, body) VALUES (1 + 256 * 65536, ?)", [sqlBlob(next)]);
+      await drive(c, 40_000, { maintain: true });
+      expect(refusing(c)).toEqual([]);
+      const fresh = new SqlEngine(c.newWorker());
+      const read = async (id: string) => ((await fresh.execute(`SELECT body FROM big WHERE id = ${id}`)).rows[0]![0] as { value: Uint8Array }).value;
+      expect(Buffer.compare(await read("1"), body)).toBe(0);
+      expect(Buffer.compare(await read("1 + 256 * 65536"), next)).toBe(0);
+      // 条件つきの集約は、Region が自分のチャンクだけで答える。
+      c.resetRpcStats();
+      expect((await fresh.execute("SELECT count(*) FROM big WHERE length(body) > 1000")).rows[0]![0]).toMatchObject({ value: 2n });
+      expect(c.regionRpcCounts.get("execCoprocessor") ?? 0).toBeGreaterThanOrEqual(1);
+      expect(c.regionRpcCounts.get("scan") ?? 0).toBe(0);
+      void t;
       await fresh.execute("UPDATE big SET body = ? WHERE id = 1", [sqlBlob(next)]);
-      expect(Buffer.compare(await read(), next)).toBe(0);
+      expect(Buffer.compare(await read("1"), next)).toBe(0);
       await fresh.execute("DELETE FROM big WHERE id = 1");
-      expect((await fresh.execute("SELECT count(*) FROM big")).rows[0]![0]).toMatchObject({ value: 0n });
+      expect((await fresh.execute("SELECT count(*) FROM big")).rows[0]![0]).toMatchObject({ value: 1n });
     });
   });
 
-  it("生きた行が全て 1 つの slot にある Region だけは、slot の途中で分ける (文書化した制限。答えは変わらない)", async () => {
+  it("生きた行が全て 1 つの slot にある Region は、slot の途中 (行の頭) で分かれ、その表の走査は押し下げたまま", async () => {
     await scenario(undefined, async (c, engine) => {
       // 主キーの先頭の列が同じ行は、同じ slot に入る。
       await engine.execute("CREATE TABLE s (g INTEGER, id INTEGER, v BLOB, PRIMARY KEY (g, id)) WITHOUT ROWID");
@@ -334,7 +337,10 @@ describe("Q3b: 分割キーは slot の境に置く", () => {
       expect(midSlot(c, s)).toHaveLength(1);
       expect(refusing(c)).toEqual([]);
       const fresh = new SqlEngine(c.newWorker());
+      c.resetRpcStats();
       expect((await fresh.execute("SELECT count(*), min(id), max(id) FROM s WHERE length(v) > 10")).rows[0]!.map((v) => (v as { value: bigint }).value)).toEqual([200n, 0n, 199n]);
+      expect(c.regionRpcCounts.get("execCoprocessor") ?? 0).toBeGreaterThanOrEqual(2);
+      expect(c.regionRpcCounts.get("scan") ?? 0).toBe(0);
     });
   });
 });

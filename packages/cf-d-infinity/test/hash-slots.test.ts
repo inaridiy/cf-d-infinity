@@ -6,7 +6,8 @@
 //   結合の探索、FTS5 の行) が、全て表の slot の数に従う。両方の配置で、同じ文が SQLite と同じ答えを返す。
 
 import { describe, expect, it } from "vitest";
-import { MAX_HASH_SLOTS, NEW_TABLE_HASH_SLOTS, decodeDataKeyHeader, encodeDataTableSpan, encodeOverflowSlotSpan, slot16Of, slotOf } from "../src/codec/key";
+import { encodeDataKeyForPk } from "../src/codec/index-entry";
+import { MAX_HASH_SLOTS, NEW_TABLE_HASH_SLOTS, decodeDataKeyHeader, encodeDataTableSpan, encodeOverflowRowSpan, slot16Of, slotOf } from "../src/codec/key";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
 import { bindSingleStatement } from "../src/sql/binder";
@@ -103,9 +104,9 @@ describe("表ごとの slot の数", () => {
           // 行と一緒に置くものは、行のある slot にしかない。
           expect(keys.filter((k) => k.kind !== 0 && !rowSlots.has(k.slot16))).toEqual([]);
           if (table.name === "t") {
-            // 大きい値のチャンクは、行が今ある slot に置かれ、主キーを変える前の slot には残らない。
+            // 大きい値のチャンクは、行が今あるキーの下に置かれ、主キーを変える前のキーの下には残らない。
             const chunks = (id: bigint) => {
-              const span = encodeOverflowSlotSpan(table.tableId, slotOf(table, sqlInt(id)));
+              const span = encodeOverflowRowSpan(encodeDataKeyForPk(table, [sqlInt(id)]));
               let n = 0;
               for (const { regionId } of c.meta.routes()) {
                 const region = c.region(regionId);

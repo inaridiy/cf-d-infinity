@@ -103,14 +103,13 @@ export async function indexEntryAsync(
 ): Promise<KvEntry | null> {
   let raw: RawRowValue[] = decodeFullRawTableRow(table, value);
   const { whereToastSlots, keyToastSlots, oversizedKey } = precheckToastIndexSlots(table, raw, index);
-  const slot16 = decodeDataKeyHeader(rowKey)?.slot16 ?? 0;
   if (whereToastSlots.length > 0) {
-    raw = await hydrateRawRowAsync(txn, table.tableId, slot16, raw, whereToastSlots);
+    raw = await hydrateRawRowAsync(txn, rowKey, raw, whereToastSlots);
   }
   if (!indexMatchesRow(table, index, raw as import("../value").SqlValue[])) return null;
   if (oversizedKey) throw new ResourceLimitError(`index key exceeds ${MAX_INDEX_KEY_BYTES} bytes`);
   if (keyToastSlots.length > 0) {
-    raw = await hydrateRawRowAsync(txn, table.tableId, slot16, raw, keyToastSlots);
+    raw = await hydrateRawRowAsync(txn, rowKey, raw, keyToastSlots);
   }
   const ent = encodeIndexKeyAndPayload(table, index, raw as import("../value").SqlValue[]);
   return ent ? { key: ent.key, value: ent.value } : null;
@@ -149,9 +148,7 @@ export async function verifyAddedColumn(tx: TxnHandle, next: CatalogSnapshot, op
   for await (const { key, value } of tx.scanKv(encodeDataTableSpan(table.tableId))) {
     if (header(key)?.indexId !== 0) continue;
     if (op.requireEmpty !== undefined) throw new SqlError(op.requireEmpty);
-    const raw = await hydrateRawRowAsync(
-      tx, table.tableId, decodeDataKeyHeader(key)?.slot16 ?? 0, decodeFullRawTableRow(table, value), stored,
-    );
+    const raw = await hydrateRawRowAsync(tx, key, decodeFullRawTableRow(table, value), stored);
     const slots = fillVirtualColumns(table, raw as SqlValue[], refs);
     // 文言と種類は SQLite (sqlite3AlterFinishAddColumn) に揃える。制約の名前は出ない。
     if (added !== undefined) {

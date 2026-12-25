@@ -53,7 +53,9 @@ SQLite. There are three prefixes:
   Worker merges the Regions. A scan without `ORDER BY`
   returns rows in slot order, not in rowid order. The same holds for the rows that
   `group_concat` or `json_group_array` collects: give the aggregate an `ORDER BY`, or read from an ordered subquery. An index whose first column is the primary key's first
-  column is local: its entries live in the same slot, next to the rows they index.
+  column is local: its entries live in the same slot, next to the rows they index. A column value over 64 KiB is stored
+  in chunks under the key of its row (`row key | 0x80 | value id | chunk number`), so the chunks follow their row
+  directly in key order, and a Region that holds a row always holds its chunks.
 - `g | tableId | indexId | index values | primary key`: entries of the other secondary indexes.
 - `u | tableId | indexId | unique values`: entries of `UNIQUE` indexes. A key that contains a NULL also carries the
   primary key, so any number of NULLs can coexist, as in SQLite.
@@ -250,13 +252,15 @@ its interior key or been retired is dropped with the reason recorded.
 
 **Where the key is.** Each child must keep at least 10% of the parent's live bytes (rows and TOAST chunks together), so
 a child is at most 90% of its parent and repeated splitting ends. Within that range the split key is the start of a
-slot (`d | table | slot`) nearest to the middle, so a row, its local index entries and its TOAST chunks stay in one
-Region and table scans keep being pushed down to the Regions. Usually that is close to half; when slots are large a
-child can be off by up to one slot, and a child that still has more than the floor splits once more when its storage
-reaches `T`. Only when no slot start lies in the range (one slot holds more than 90% of the Region) is the key a key
-inside that slot; statements on that table then still answer correctly, also when a row and some of its TOAST chunks
-end up in different Regions, but read the rows into the Worker. Index entries in the `g`, `u` and `f` key spaces are
-independent of each other and are split at any key. An operator's explicit `splitKeyHex` is used as given.
+slot (`d | table | slot`) nearest to the middle, so a row and its local index entries stay in one Region. Usually
+that is close to half; when slots are large a child can be off by up to one slot, and a child that still has more than
+the floor splits once more when its storage reaches `T`. Only when no slot start lies in the range (one slot holds
+more than 90% of the Region) is the key inside that slot, and then it is the start of a row. A border is never put
+between a row and its TOAST chunks or between two chunks: a key that points there, also an operator's explicit
+`splitKeyHex`, is rounded down to the start of that row, and a Region that consists of one row and its chunks is not
+split. So wherever the borders are, a Region holds every row it owns in full, and scans of the table keep being
+pushed down to the Regions. Index entries in the `g`, `u` and `f` key spaces are independent of each other and are
+split at any key.
 
 **Failures and retries.** An attempt that has started exporting and is then abandoned (an error, a lost alarm run, or
 yielding to a schema change) counts against the Region: the next attempt comes after 30 s, then after 2 min, and after
@@ -342,8 +346,8 @@ one transaction. A database is restored at most once.
 The number of Regions follows from the size of the parts, or from `regions`. By default a Region receives half of
 `DINF_SPLIT_THRESHOLD_BYTES` (128 MiB with the default threshold), so a restored Region does not split again at once; there
 are at most 1,024 Regions, and a larger database continues to split by itself afterwards. Borders are chosen by the same
-rule as split keys: the start of a slot when one lies near the wanted size, so table scans on the restored database
-are pushed down to the Regions. A backup with few parts restores into few Regions. `splitRegion` is refused until the restore
+rule as split keys: the start of a slot when one lies near the wanted size, otherwise the start of a row, and never
+between a row and its TOAST chunks. A backup with few parts restores into few Regions. `splitRegion` is refused until the restore
 is finished.
 
 If the caller dies, call `restore(id)` again: it continues from the record and from what each Region already holds.
@@ -635,7 +639,7 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 | Width, precision or result of one `printf()` / `format()` call | 16 Mi characters (`MAX_FIELD_CHARS`) | `src/sql/printf.ts` |
 | Result of one distributed query | 24 MiB (`MAX_RESULT_BYTES`) | `src/mpp/query-do.ts` |
 | Live rows of a Region that one split can move. A split runs inside one alarm invocation and needs about 4.2 requests (Region RPC and R2) per MiB of live rows; 10,000 subrequests per invocation allow about 2 GiB. A larger Region (possible when rows arrive faster than splits finish) fails to split, cools down and is retried hourly. On Workers Paid, raise `limits.subrequests` in the Wrangler configuration (up to 10,000,000) before a bulk load; the next bound is the 15 minutes one alarm may run | about 2 GiB with the default limit; the threshold itself is capped at 2 GiB (`MAX_SPLIT_THRESHOLD_BYTES`) | `src/split/split-policy.ts` |
-| One slot of one table within a Region. When a single slot holds more than 90% of the live bytes of a Region that must split (a table far larger than the number of slots times the threshold, or a composite primary key whose first column has few values), the Region is split inside the slot, and scans of that table are no longer pushed down: the Worker reads the rows | answers stay correct; cost grows | `src/split/boundary.ts`, `src/exec/operators.ts` |
+| One row and its TOAST chunks within a Region. A border is never put inside them, so a Region that consists of one row is not split | one row with all its large values: at most 16 MiB (one commit) | `src/split/boundary.ts`, `src/codec/key.ts` |
 | WAL versions merged onto one Region's `.sst` during a distributed scan | 32 MiB; past it the task rebuilds the `.sst` once and fails if the merge is still too large | `src/mpp/r2-snapshot.ts`, `src/mpp/mpp-executor.ts` |
 | Distributed query timeout / one task attempt / attempts per task | 30 min / 5 min / 5 | `src/mpp/mpp-planner.ts` |
 | Snapshot pin of a distributed query | 10 min (`DEFAULT_PIN_TTL_MS`) | `src/mpp/r2-snapshot.ts` |
@@ -853,9 +857,9 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
 - **Formal models.** Seventeen Quint models (`specs/`, Q1–Q12 plus Q2b to Q2e and Q3b) are checked on every run with 269 checks:
-  240 TLC runs and 29 `quint test` runs. The TLC runs are exhaustive green runs, 149 red runs against 145 seeded bugs, and
-  reachability witnesses. For 106 of the 145 bugs, a fault switch puts the same bug into the code, and a deterministic
-  simulator test replays the model's counterexample with the switch off and on. For the other 39, a test drives the same
+  240 TLC runs and 29 `quint test` runs. The TLC runs are exhaustive green runs, 149 red runs against 144 seeded bugs, and
+  reachability witnesses. For 106 of the 144 bugs, a fault switch puts the same bug into the code, and a deterministic
+  simulator test replays the model's counterexample with the switch off and on. For the other 38, a test drives the same
   ordering on the fixed code only. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives
   every RPC delay, duplicate, drop and restart from a seed, so a failing seed reproduces exactly.

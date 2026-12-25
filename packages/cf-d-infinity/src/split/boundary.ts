@@ -3,16 +3,20 @@
 // 入力は、キーの順に並んだ目印と、それぞれの「そのキーより前にある大きさ」。目印は全てのキーである必要はない (行の一部でよい)。
 // 境目 K の左には K より小さいキーが、右には K 以上のキーが入る。
 //
+// 境目は、行とその TOAST のチャンクの間にも、チャンクとチャンクの間にも置かない。チャンクのキーは行のキーを接頭辞に持ち、行のすぐ
+// 後ろに並ぶ (`行のキー | 0x80 | …`)。チャンクの目印は、その行の頭を候補にする。行を持つ Region は必ずそのチャンクも持つので、
+// どこで分けても、表の走査を Coprocessor に渡せる (Q11 の rowAndChunksTogether)。運用者が指したキーは MetaKernel.reserveSplit が、
+// 最初の経路は MetaKernel が、同じ規則 (`rowStartOf`) で確かめる。
+//
 // 選び方:
 //   1. slot の頭 (`d | 表 | slot | 0`) か、`d/` の外のキーのうち、位置が [min, max] に入り、at に最も近いもの。
-//      slot の頭で分ければ、行・ローカル索引・TOAST のチャンクが同じ側に残り、表の走査を Coprocessor に渡せる。`g/`・`u/`・`f/` の
-//      エントリは 1 つずつ独立していて、同じ側に揃える必要が無い。
-//   2. それが無ければ、どんなキーでも、位置が [min, max] に入り、at に最も近いもの。slot の途中になる。行と TOAST のチャンクが
-//      別の側に分かれても読めるが (Q11)、その表の走査は Worker が行を読んで評価する (shouldBypassCoprocessor)。
-//   3. それも無ければ、at に最も近いキー (1 つのエントリが大きさのほとんどを占めるとき)。
+//      slot の頭で分ければ、行とローカル索引のエントリも同じ側に残る (鍵のエントリから行を、1 つの Region の中で引ける)。
+//      `g/`・`u/`・`f/` のエントリは 1 つずつ独立していて、同じ側に揃える必要が無い。
+//   2. それが無ければ、行の頭かローカル索引のエントリで、位置が [min, max] に入り、at に最も近いもの。slot の途中になる。
+//   3. それも無ければ、at に最も近い候補 (1 つの行が大きさのほとんどを占めるとき)。
 // どの場合も、左の側が空になる境目 (最初のキー以下) は選ばない。
 
-import { decodeDataKeyHeader, encodeDataSlotPrefix, DATA_KEY_HEADER_LEN } from "../codec/key";
+import { decodeDataKeyHeader, encodeDataSlotPrefix, rowKeyOfOverflowKey, DATA_KEY_HEADER_LEN } from "../codec/key";
 import { compareBytes } from "../value";
 
 export interface BoundaryMark {
@@ -63,10 +67,13 @@ export function nearestBoundary(marks: readonly BoundaryMark[], target: Boundary
   };
   let table = -1;
   let slot = -1;
+  /** 直前に候補にした行の頭。同じ行のチャンクの目印が続いても、候補は増えない。 */
+  let row: Uint8Array | null = null;
   for (const m of marks) {
     const h = decodeDataKeyHeader(m.key);
     if (!h) {
       table = slot = -1;
+      row = null;
       offer({ key: m.key, before: m.before, slotStart: true });
       continue;
     }
@@ -75,7 +82,11 @@ export function nearestBoundary(marks: readonly BoundaryMark[], target: Boundary
       slot = h.slot16;
       offer({ key: encodeDataSlotPrefix(table, slot), before: m.before, slotStart: true });
     }
-    if (!isSlotStart(m.key)) offer({ key: m.key, before: m.before, slotStart: false });
+    // チャンクの目印は、その行の頭に切り下げる。位置は、その行の最初の目印の位置 (行そのものの目印が無ければ、最初のチャンク)。
+    const key = rowKeyOfOverflowKey(m.key) ?? m.key;
+    if (row && compareBytes(key, row) === 0) continue;
+    row = key;
+    if (!isSlotStart(key)) offer({ key, before: m.before, slotStart: false });
   }
   return best;
 }
