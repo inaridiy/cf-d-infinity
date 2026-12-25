@@ -207,6 +207,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
             state: "public",
             keyColumns: resolveIndexColumns(t.columns, op.columns),
             ...(op.whereExpr !== undefined ? { whereExpr: op.whereExpr } : {}),
+            ...(op.whereText !== undefined ? { whereText: op.whereText } : {}),
           },
         ],
       });

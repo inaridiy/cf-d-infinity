@@ -680,7 +680,9 @@ class Parser {
 
   private where(): Node {
     const s = this.t.start;
-    return this.node("where_clause", s, { whereKw: this.kw("WHERE"), expr: this.expr() });
+    const whereKw = this.kw("WHERE");
+    const expr = this.expr();
+    return this.node("where_clause", s, { whereKw, expr, span: trimSqlSpace(this.source.slice(expr.range[0], expr.range[1])) });
   }
 
   private valuesClause(): Node {

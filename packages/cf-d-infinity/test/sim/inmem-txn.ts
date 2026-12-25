@@ -53,7 +53,7 @@ import {
   type TxnHandle,
   type WriteOp,
 } from "../../src/contracts/phase1";
-import { ConflictError, ConstraintError, SqlError, StaleSchemaError } from "../../src/errors";
+import { ConflictError, SqlError, StaleSchemaError } from "../../src/errors";
 import { header, stagedIndexWrites, uniqueViolation, verifyAddedChecks, wholeSpace } from "../../src/meta/ddl-kv";
 import { mutate, resolveIndexColumns, snapshot, type CatalogState } from "../../src/meta/meta-kernel";
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
@@ -813,6 +813,7 @@ export class InMemTxnClient implements TxnClient {
           state: "public",
           keyColumns,
           ...(ddlOp.whereExpr !== undefined ? { whereExpr: ddlOp.whereExpr } : {}),
+            ...(ddlOp.whereText !== undefined ? { whereText: ddlOp.whereText } : {}),
         };
 
         // 既存行をバックフィル (UNIQUE 索引なら一意性違反も同時に検証)
@@ -1027,6 +1028,7 @@ export class InMemTxnClient implements TxnClient {
       state: "absent",
       keyColumns,
       ...(op.whereExpr !== undefined ? { whereExpr: op.whereExpr } : {}),
+            ...(op.whereText !== undefined ? { whereText: op.whereText } : {}),
     };
     const updated: TableSchema = { ...table, indexes: [...table.indexes, newIndex] };
     this.tablesById.set(table.tableId, updated);

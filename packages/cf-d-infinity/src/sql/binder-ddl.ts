@@ -1,7 +1,7 @@
 // DDL AST → `CatalogDdlMutation` バインダ (`CREATE/DROP/ALTER TABLE`, `CREATE/DROP INDEX`)。
 //
 // 規則 4 静的ゲート: TEMP/VIRTUAL TABLE, STRICT, GENERATED ALWAYS, FOREIGN KEY,
-// ON CONFLICT FAIL/ROLLBACK, ALTER DROP/RENAME COLUMN, 部分索引の許可リスト外述語・暗黙 rowid・式索引を構文のみで決定的に拒否する。
+// ON CONFLICT FAIL/ROLLBACK, ALTER DROP/RENAME COLUMN を構文のみで決定的に拒否する。
 
 import type { SortDirection } from "../codec/key";
 import type {
@@ -32,12 +32,9 @@ import {
 } from "../value";
 import {
   BindState,
-  astContainsAggregate,
-  astContainsSubquery,
   bindExpr,
   extractDeclaredType,
   extractKeywords,
-  makePhysicalTableScope,
   parseCollationName,
   parseDirection,
   parseNumberLiteralText,
@@ -46,9 +43,8 @@ import {
   unwrapSchemaObject,
   type BindScope,
 } from "./binder-scope";
-import { astContainsWindow } from "./binder-window";
 import { evalExprSync } from "./expr";
-import { isBindTimeConstant, someExpr, validatePartialIndexPredicate, type BoundExpr } from "./expr-ir";
+import { isBindTimeConstant, someExpr, type BoundExpr } from "./expr-ir";
 import { tokenize, unquote, type Token } from "./lexer";
 import type { Node } from "./parser";
 import { bindRowExpr, type RowExprTable } from "./binder-row-expr";
@@ -725,34 +721,7 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDd
     }
   }
 
-  let whereExpr: BoundExpr | undefined;
-  if (whereNode) {
-    const exprNode = whereNode.expr as Node;
-    // DEFAULT_NO_QUERY_HOOKS は UnsupportedError を投げるため、SQLite 自体が禁止する副問い合わせ等は束縛前に SqlError で弾く。
-    if (astContainsSubquery(exprNode)) {
-      throw new SqlError("subqueries prohibited in partial index WHERE clauses");
-    }
-    if (astContainsAggregate(exprNode)) {
-      throw new SqlError("misuse of aggregate in partial index WHERE clause");
-    }
-    if (astContainsWindow(exprNode)) {
-      throw new SqlError("misuse of window function in partial index WHERE clause");
-    }
-    const baseScope = makePhysicalTableScope(table, table.name, 0, false);
-    const scope: BindScope = {
-      columns: baseScope.columns,
-      // SQLite は部分索引述語で rowid を許すが、D∞ では暗黙 rowid を静的制限として UnsupportedError にする。
-      rowidSources: baseScope.rowidSources.map((rs) => ({
-        ...rs,
-        materialize: () => {
-          throw new UnsupportedError("rowid in partial index WHERE clause");
-        },
-      })),
-      outerScopes: [],
-    };
-    whereExpr = bindExpr(exprNode, scope, new BindState(catalog), { allowAgg: false });
-    validatePartialIndexPredicate(whereExpr);
-  }
+  const where = whereNode ? bindRowExpr(whereNode.expr, whereNode.span as string, table, "partial_index") : undefined;
 
   return {
     kind: "create_index",
@@ -762,7 +731,7 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDd
     ifNotExists,
     kind_,
     columns: cols,
-    ...(whereExpr !== undefined ? { whereExpr } : {}),
+    ...(where !== undefined ? { whereExpr: where.expr, whereText: where.text } : {}),
   };
 }
 

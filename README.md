@@ -162,7 +162,7 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
 - **SQL that is refused**, always and with an `unsupported:` error:
   - views, triggers, virtual tables other than the `fts5` subset (`rtree`, external-content/prefix `fts5` options, and other tokenizers such as `porter`), `ATTACH`, `TEMP` tables;
   - `FOREIGN KEY` constraints, `GENERATED` and `STRICT`;
-  - partial-index predicates outside the allowlist (functions, `LIKE`, `CAST`, `CASE`, `->`/`->>`, arithmetic/concat/bitwise, `~`, and implicit `rowid`), `ALTER TABLE RENAME COLUMN` and `DROP COLUMN`;
+  - `ALTER TABLE RENAME COLUMN` and `DROP COLUMN`;
   - `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `UPDATE … FROM`;
   - most `PRAGMA`s, including `sqlite_master`.
 

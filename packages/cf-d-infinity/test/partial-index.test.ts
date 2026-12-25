@@ -2,7 +2,8 @@
 //
 // 検証範囲:
 // - `node:sqlite` vs D∞ (1 Region) vs D∞ (4 Regions, `splitTables`) の配置等価と `PRAGMA index_list`
-// - P0-1 / S2a-1: 許可リストによる静的拒否 + `PredicateEvalError` によるオンライン DDL 取消・後続復旧・公開前 `oldSlots` 保護
+// - P0-1 / S2a-1: `PredicateEvalError` によるオンライン DDL 取消・後続復旧・公開前 `oldSlots` 保護
+// - 述語には、行の値だけで決まる式なら何でも書ける。書けない式は SQLite と同じ文言で断る
 // - P0-2: 古いカタログ借用中の `DROP/CREATE` 表再作成に対する自動確定・明示取引内（再実行含む）の `tableId` 検証
 // - P1-1 / 再チェック P2: `ON CONFLICT` ターゲット照合（3 種 `rowidMode`、非部分での `WHERE` 無視、作成順、`COLLATE` 行列、`0.0` vs `-0.0`、`?`）
 // - P1-3 / P1-2: Q4/Q5 新規 red 5 変種の決定的反例順序テスト (`docs/model-coverage.md` 対応)
@@ -17,15 +18,15 @@ import {
   ConflictError,
   ConstraintError,
   SnapshotTooOldError,
-  SqlError,
   StaleSchemaError,
-  UnsupportedError,
 } from "../src/errors";
 import { SqlEngine } from "../src/exec/engine";
 import type { UniqueBackfillBatch } from "../src/region/region-kernel";
 import { sleep } from "../src/runtime";
 import type { BoundExpr } from "../src/sql/expr-ir";
 import { sqlInt, sqlText, type SqlValue } from "../src/value";
+import { expectSameEverywhere } from "./oracle/placement-diff";
+import { randomWrite, rowExprGen } from "./oracle/random-row-exprs";
 import { SqliteOracle, compareStrictResults } from "./oracle/sqlite-oracle";
 import { actualIndexEntries, indexDiff, strayEntries } from "./sim/ddl-oracles";
 import { cluster, int, json, worker, wrapped, type Cluster, type Options } from "./sim/ddl-workload";
@@ -301,49 +302,79 @@ describe("partial-index", () => {
     ).rejects.toThrow("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint");
   });
 
-  it("P0-1 / P2-5: 述語許可リスト外・暗黙 rowid・ターゲット WHERE 副問い合わせを静的拒否し、param/副問い合わせ/集約/窓は SqlError", async () => {
-    const { c } = makeCluster({ seed: 20, regions: 1 });
+  it("述語に関数・LIKE・CAST・CASE・演算・rowid を書け、書けない式は SQLite と同じ文言で断る", async () => {
+    await expectSameEverywhere(
+      [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, s TEXT)",
+        "CREATE TABLE h (a INT, s TEXT)",
+        "CREATE TABLE w (id INT PRIMARY KEY, a INT) WITHOUT ROWID",
+        ...[
+          "a = ?", "a = (SELECT 1)", "EXISTS (SELECT 1)", "a IN (SELECT a FROM t)", "a IN t", "count(a) > 0", "row_number() OVER () = 1",
+          "random() > 0", "s = current_timestamp", "sqlite_version() = s", "abs(a, 1) > 0", "nosuch(a)", "nosuch > 1",
+        ].map((p) => `CREATE INDEX bad ON t (a) WHERE ${p}`),
+        "CREATE INDEX bad ON w (a) WHERE rowid > 1",
+        "CREATE UNIQUE INDEX t1 ON t (a) WHERE s LIKE 'q%' AND length(s) > 2",
+        "CREATE UNIQUE INDEX t2 ON t (s) WHERE rowid > 100",
+        "CREATE UNIQUE INDEX t3 ON t (a) WHERE CASE WHEN CAST(a AS TEXT) || 'x' = '7x' THEN 1 ELSE 0 END",
+        "CREATE UNIQUE INDEX t4 ON t (a + 0) WHERE main.t.a & 8 AND s ->> '$.on'",
+        "CREATE UNIQUE INDEX h1 ON h (a) WHERE rowid % 2 = 1",
+        "INSERT INTO t VALUES (1, 1, 'qq'), (2, 1, 'qq'), (3, 1, 'qqq')", "INSERT INTO t VALUES (4, 1, 'QQQQ')",
+        "UPDATE t SET s = 'q12' WHERE id = 1", "UPDATE t SET s = 'q' WHERE id = 3", "UPDATE t SET s = 'q12' WHERE id = 1",
+        "INSERT INTO t VALUES (101, 5, 'z'), (102, 6, 'zz')", "INSERT INTO t VALUES (103, 5, 'z')", "INSERT INTO t VALUES (10, 5, 'z')",
+        "INSERT INTO t VALUES (103, 9, 'z') ON CONFLICT (s) WHERE rowid > 100 DO UPDATE SET a = 50",
+        "INSERT INTO t VALUES (103, 9, 'z') ON CONFLICT (s) WHERE id > 100 DO UPDATE SET a = 51",
+        "INSERT INTO t VALUES (103, 9, 'z') ON CONFLICT (s) WHERE id > 101 DO UPDATE SET a = 52",
+        "INSERT INTO t VALUES (20, 1, 'q99') ON CONFLICT (a) WHERE s LIKE 'q%' AND length(s) > 2 DO UPDATE SET s = 'q' || excluded.s",
+        "INSERT INTO t VALUES (30, 7, NULL)", "INSERT INTO t VALUES (31, 7, NULL)",
+        "INSERT INTO t VALUES (40, 8, '{\"on\":1}'), (41, 8, '{\"on\":0}')", "INSERT INTO t VALUES (42, 8, '{\"on\":2}')", "INSERT INTO t VALUES (43, 9, '{')",
+        "INSERT INTO h (rowid, a) VALUES (1, 1), (2, 1), (4, 1)", "INSERT INTO h (rowid, a) VALUES (3, 1)", "INSERT INTO h (rowid, a) VALUES (3, 2)",
+        "SELECT * FROM t ORDER BY id", "SELECT rowid, a FROM h ORDER BY rowid",
+        "SELECT id FROM t WHERE s LIKE 'q%' AND length(s) > 2 AND a = 1", "SELECT id FROM t WHERE id > 100 AND s = 'z'",
+      ],
+      { refused: ["INSERT INTO t VALUES (1, 1, 'x') ON CONFLICT (id) WHERE (SELECT 1) = 1 DO NOTHING"] },
+    );
+  });
+
+  it("乱択の述語・書込・問い合わせで SQLite と一致する", async () => {
+    for (let seed = 1; seed <= Number(process.env.INDEX_SEEDS ?? 12); seed++) {
+      const rng = new SeededRng(seed);
+      const cols = ["a", "b", "c"];
+      const g = rowExprGen(rng, [...cols, "rowid"]);
+      const preds = [g.cond(), g.cond(), g.cond()];
+      const index = (i: number) =>
+        `CREATE ${rng.int(0, 1) ? "" : "UNIQUE "}INDEX i${i} ON t (${g.pick([...cols, "coalesce(a, b)"])}) WHERE ${preds[i]}`;
+      const query = () => {
+        const p = g.pick(preds);
+        return g.pick([
+          () => `SELECT * FROM t WHERE ${p}`,
+          () => `SELECT * FROM t WHERE (${p}) AND ${g.cond()}`,
+          () => `SELECT count(*) FROM t WHERE (${p}) AND ${g.pick(cols)} = ${g.value()}`,
+          () => `SELECT * FROM t WHERE (${g.cond()}) OR (${p})`,
+        ])();
+      };
+      await expectSameEverywhere(
+        [
+          `CREATE TABLE t (id ${g.pick(["INTEGER PRIMARY KEY", "INT PRIMARY KEY"])}, ${cols.map((c) => `${c} ${g.type()}`).join(", ")})`,
+          index(0),
+          ...Array.from({ length: 8 }, () => randomWrite(rng, g, cols)),
+          index(1), index(2),
+          ...Array.from({ length: 25 }, () => (rng.int(0, 1) ? query() : randomWrite(rng, g, cols))),
+        ],
+        { seed },
+      );
+    }
+  });
+
+  it("関数や LIKE の述語も、問い合わせに同じ条件があれば索引で引く", async () => {
+    const { c } = makeCluster({ seed: 3, regions: 1 });
     const e = worker(c);
-    await c.run(e.run("CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, s TEXT, UNIQUE(a))"));
-    await c.run(e.run("CREATE TABLE th (a INT, s TEXT)"));
-    await c.run(e.run("CREATE TABLE tw (id INT PRIMARY KEY, a INT) WITHOUT ROWID"));
-
-    const unsupported = [
-      "CREATE INDEX i1 ON t (a) WHERE abs(a) > 0",
-      "CREATE INDEX i2 ON t (a) WHERE abs(a, 1) > 0",
-      "CREATE INDEX i3 ON t (a) WHERE json_extract(s, '$.a') = 1",
-      "CREATE INDEX i4 ON t (a) WHERE lower(s) = 'a'",
-      "CREATE INDEX i5 ON t (a) WHERE s = current_timestamp",
-      "CREATE INDEX i6 ON t (a) WHERE s -> '$.a' = '1'",
-      "CREATE INDEX i7 ON t (a) WHERE s ->> '$.a' = '1'",
-      "CREATE INDEX i8 ON t (a) WHERE CAST(a AS TEXT) = '1'",
-      "CREATE INDEX i9 ON t (a) WHERE s LIKE 'a%'",
-      "CREATE INDEX i10 ON t (a) WHERE CASE WHEN a > 0 THEN 1 ELSE 0 END = 1",
-      "CREATE INDEX i11 ON t (a) WHERE a + 1 > 2",
-      "CREATE INDEX i12 ON t (a) WHERE s || 'x' = 'ax'",
-      "CREATE INDEX i13 ON t (a) WHERE ~a = 0",
-      "CREATE INDEX i14 ON th (a) WHERE rowid > 1",
-      "CREATE INDEX i15 ON t (a) WHERE _rowid_ > 1",
-      "INSERT INTO t VALUES (1, 1, 'x') ON CONFLICT (a) WHERE (SELECT 1) = 1 DO NOTHING",
-    ];
-    for (const sql of unsupported) {
-      await expect(c.run(e.run(sql)), sql).rejects.toThrow(UnsupportedError);
-    }
-
-    const sqlErrors = [
-      "CREATE INDEX s1 ON t (a) WHERE a = ?",
-      "CREATE INDEX s2 ON t (a) WHERE a = (SELECT 1)",
-      "CREATE INDEX s3 ON t (a) WHERE EXISTS (SELECT 1)",
-      "CREATE INDEX s4 ON t (a) WHERE a IN (SELECT a FROM t)",
-      "CREATE INDEX s5 ON t (a) WHERE count(a) > 0",
-      "CREATE INDEX s6 ON t (a) WHERE row_number() OVER () = 1",
-      "CREATE INDEX s7 ON tw (a) WHERE rowid > 1",
-    ];
-    for (const sql of sqlErrors) {
-      const err = await c.run(e.run(sql)).catch((x: unknown) => x);
-      expect(err, sql).toBeInstanceOf(SqlError);
-      expect(err, sql).not.toBeInstanceOf(UnsupportedError);
-    }
+    await c.run(e.run("CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, s TEXT)"));
+    await c.run(e.run("CREATE INDEX part ON t (a) WHERE s LIKE 'q%' AND length(s) > 2"));
+    const plan = async (where: string) =>
+      (await c.run(e.run(`EXPLAIN QUERY PLAN SELECT id FROM t WHERE ${where}`))).rows.map((r) => (r[0] as { value: string }).value).join("\n");
+    expect(await plan("a = 1 AND length(s) > 2 AND s LIKE 'q%'")).toMatch(/part/);
+    expect(await plan("a = 1 AND s LIKE 'q%'")).not.toMatch(/part/);
+    expect(await plan("a = 1 AND length(s) > 1 AND s LIKE 'q%'")).not.toMatch(/part/);
   });
 
   it("P0-1 保険 / S2a-1: 述語評価エラー時はオンライン DDL が absent へ取り消され、後続 DDL と公開前の DELETE/修復 UPDATE が通る", async () => {

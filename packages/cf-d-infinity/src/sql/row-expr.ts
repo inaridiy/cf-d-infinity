@@ -15,6 +15,7 @@ export const ROW_EXPR_USES = {
   check: { prohibited: "CHECK constraints", pureIn: "a CHECK constraint", deterministic: false, bareColumns: false },
   /** bareColumns: 列は表の名前を付けずに書き、暗黙の rowid は見えない。 */
   index_expr: { prohibited: "index expressions", pureIn: "an index", deterministic: true, bareColumns: true },
+  partial_index: { prohibited: "partial index WHERE clauses", pureIn: "an index", deterministic: true, bareColumns: false },
 } as const;
 export type RowExprUse = keyof typeof ROW_EXPR_USES;
 

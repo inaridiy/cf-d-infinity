@@ -7,7 +7,6 @@
 //   単一正規実装をここに置く。
 
 import { TIME_FUNCS } from "./datetime";
-import { SqlError, UnsupportedError } from "../errors";
 import type { LogicalPlan, PhysicalPlan } from "./plan";
 import type { Affinity, Collation, SqlValue } from "../value";
 
@@ -714,20 +713,6 @@ export function exprEquals(a: BoundExpr, b: BoundExpr): boolean {
   }
 }
 
-const ALLOWED_PARTIAL_UNARY_OPS: ReadonlySet<UnaryOp> = new Set(["NOT", "-", "+"]);
-const ALLOWED_PARTIAL_BINARY_OPS: ReadonlySet<BinaryOp> = new Set([
-  "=",
-  "!=",
-  "<",
-  "<=",
-  ">",
-  ">=",
-  "IS",
-  "IS NOT",
-  "AND",
-  "OR",
-]);
-
 /** 束縛の時に値が決まる式か。引数・列・副問い合わせと、文の時刻を読み得る日時関数は、束縛の時には決まらない。 */
 export function isBindTimeConstant(expr: BoundExpr): boolean {
   return !someExpr(
@@ -740,56 +725,6 @@ export function isBindTimeConstant(expr: BoundExpr): boolean {
       e.kind === "in_subquery" ||
       (e.kind === "func" && TIME_FUNCS.has(e.name)),
   );
-}
-
-/**
- * 部分索引の `WHERE` 述語を許可リストで静的に検証する (規則 4)。
- * 評価時エラーを起こし得る関数 (`json_extract` や引数数検査が実行時の `abs` 等)・`LIKE` (`ESCAPE`)・
- * `CAST`・`->`/`->>`・算術/連結/ビット演算は `UnsupportedError` で拒否し、
- * SQLite 自体が禁止するパラメータ・副問い合わせは `SqlError` で拒否する。
- */
-export function validatePartialIndexPredicate(expr: BoundExpr): void {
-  forEachExpr(expr, (e) => {
-    switch (e.kind) {
-      case "literal":
-      case "is_null":
-      case "in_list":
-      case "between":
-      case "collate":
-        return;
-      case "col":
-        if ((e.outerDepth ?? 0) !== 0) {
-          throw new SqlError("outer column reference prohibited in partial index WHERE clause");
-        }
-        return;
-      case "unary":
-        if (!ALLOWED_PARTIAL_UNARY_OPS.has(e.op)) {
-          throw new UnsupportedError(`operator "${e.op}" in partial index WHERE clause`);
-        }
-        return;
-      case "binary":
-        if (!ALLOWED_PARTIAL_BINARY_OPS.has(e.op)) {
-          throw new UnsupportedError(`operator "${e.op}" in partial index WHERE clause`);
-        }
-        return;
-      case "param":
-        throw new SqlError("parameters prohibited in partial index WHERE clauses");
-      case "scalar_subquery":
-      case "in_subquery":
-      case "exists_subquery":
-        throw new SqlError("subqueries prohibited in partial index WHERE clauses");
-      case "func":
-        throw new UnsupportedError(`function "${e.name}" in partial index WHERE clause`);
-      case "like":
-        throw new UnsupportedError(`${e.op} in partial index WHERE clause`);
-      case "cast":
-        throw new UnsupportedError("CAST in partial index WHERE clause");
-      case "case":
-        throw new UnsupportedError("CASE in partial index WHERE clause");
-      default:
-        throw new UnsupportedError(`expression "${(e as BoundExpr).kind}" in partial index WHERE clause`);
-    }
-  });
 }
 
 /** 組み込み集約関数名か判定する (引数が 1 つなら min/max は集約、2 つ以上ならスカラー)。 */

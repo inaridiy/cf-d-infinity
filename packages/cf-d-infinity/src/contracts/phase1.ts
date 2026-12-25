@@ -110,6 +110,8 @@ export interface IndexSchema {
   readonly keyColumns: readonly IndexColumnSpec[];
   /** 部分索引 (`CREATE [UNIQUE] INDEX ... WHERE`) の束縛済み述語 (対象表の物理 `slotIndex` を参照)。 */
   readonly whereExpr?: BoundExpr;
+  /** `whereExpr` の、書いたままの文面。この項目ができる前に作った索引にはない。 */
+  readonly whereText?: string;
 }
 
 export interface FtsTableSpec {
@@ -231,6 +233,7 @@ export type CatalogDdlMutation =
       readonly kind_: IndexKind;
       readonly columns: readonly NewIndexColumnRef[];
       readonly whereExpr?: BoundExpr;
+      readonly whereText?: string;
     }
   | {
       readonly kind: "drop_index";
