@@ -1038,8 +1038,9 @@ export class MvccStore implements SyncMvccReadable {
    * 生きた行の数と大きさを、from から最大 maxRows 行だけ数える (状態を持たない。続きは next から)。Region は 1 スレッドなので、
    * 1 回の呼び出しが読む行数を抑え、全体を 1 回の同期の走査で読まない。行の値は読まず、長さだけを見る。
    *
-   * checkpoints は、ページの中の生きた行をおよそ 16 等分するキーと、そのキーまで (そのキーを含む) の行数とバイト数。呼ぶ側が
-   * ページをまたいで足し、全体の半分に最も近いキーを分割キーの候補にする。ページの間も書込は続くので、数は目安になる。
+   * checkpoints は、ページの最初の生きた行と、生きた行をおよそ 16 等分するキー。それぞれに、そのキーまで (そのキーを含む) の
+   * 行数とバイト数が付く。呼ぶ側がページをまたいで足し、全体の半分に近い境目を分割キーの候補にする。ページの間も書込は続く
+   * ので、数は目安になる。
    */
   statsPage(span: KeySpan, table: StatsTable, from: Uint8Array | null, maxRows: number): StatsPage {
     if (table !== "latest" && table !== "overflow_latest") throw RangeError("stats table");
@@ -1054,7 +1055,7 @@ export class MvccStore implements SyncMvccReadable {
            row_number() OVER (ORDER BY key) AS pos
          FROM (SELECT key, deleted, CASE WHEN deleted=0 THEN length(key)+ifnull(length(value),0) ELSE 0 END AS size
                FROM ${table} WHERE key>=? AND key<? ORDER BY key LIMIT ?)
-       ) WHERE pos=cnt OR (deleted=0 AND rn % max(1, live/16) = 0) ORDER BY key`,
+       ) WHERE pos=cnt OR (deleted=0 AND (rn=1 OR rn % max(1, live/16) = 0)) ORDER BY key`,
       start,
       span.endKey,
       limit,

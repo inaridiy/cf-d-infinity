@@ -31,6 +31,14 @@ export const SPLIT_BLOCKED_RECHECK_MS = 10_000;
 /** 「DDL が待っている」という印の寿命。DDL は長くても 250 ms おきに取り直すので、取り直しが止まれば印は消える。 */
 export const DDL_WAITING_TTL_MS = 2_000;
 
+/** やり直しの間隔。本番は既定のまま使う。試験は、短い仮想の時間の中でやり直しと冷却を見るために縮める。 */
+export interface SplitTiming {
+  readonly retryDelaysMs?: readonly number[];
+  readonly cooldownMs?: number;
+  readonly blockedRecheckMs?: number;
+  readonly ddlWaitingTtlMs?: number;
+}
+
 /** Region が大きさを調べ直すのは、前に調べたときから T / 4 育ったときか、この時間が過ぎたとき。 */
 export const SPLIT_PROBE_INTERVAL_MS = 3_600_000;
 

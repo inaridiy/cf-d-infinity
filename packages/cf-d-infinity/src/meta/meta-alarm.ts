@@ -45,6 +45,8 @@ export interface MetaAlarmOptions {
   readonly splitThresholdBytes?: number;
   /** 調整役の設定。 */
   readonly split?: SplitOptions;
+  /** DDL に阻まれた希望を見直す間隔 (既定 SPLIT_BLOCKED_RECHECK_MS)。 */
+  readonly blockedRecheckMs?: number;
   readonly faults?: MetaAlarmFaults;
 }
 
@@ -113,6 +115,7 @@ export class MetaAlarmMultiplexer {
   private readonly recoveryDelayMs: number;
   private readonly intervalMs: number;
   private readonly splitThresholdBytes: number;
+  private readonly blockedRecheckMs: number;
   private readonly faults: MetaAlarmFaults;
   private armedAt: number | null = null;
   /** 前回のアラームが見た指紋と、このアラームが進めた後の指紋。 */
@@ -121,6 +124,7 @@ export class MetaAlarmMultiplexer {
   /** DDL のせいで始められなかった希望を、次に見直す時刻。メモリにだけ置く (消えても、1 回余分に鳴るだけ)。 */
   private blockedUntil = 0;
   private running = false;
+  private gate: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly deps: MetaAlarmDeps,
@@ -130,6 +134,7 @@ export class MetaAlarmMultiplexer {
     this.recoveryDelayMs = opts.recoveryDelayMs ?? DEFAULT_META_RECOVERY_DELAY_MS;
     this.intervalMs = opts.intervalMs ?? DEFAULT_META_ALARM_INTERVAL_MS;
     this.splitThresholdBytes = opts.splitThresholdBytes ?? 0;
+    this.blockedRecheckMs = opts.blockedRecheckMs ?? SPLIT_BLOCKED_RECHECK_MS;
     this.faults = opts.faults ?? {};
     for (const n of [this.maxPages, this.recoveryDelayMs, this.intervalMs])
       if (!Number.isSafeInteger(n) || n < 1) throw new RangeError("meta alarm option");
@@ -162,20 +167,36 @@ export class MetaAlarmMultiplexer {
    * 仕事があれば、その最も早い期限までに鳴るようにする。予約が無ければ置き、期限より遅ければ前へ動かす。DDL のジョブと決着して
    * いない Split は、生きた協調側が先に終わらせるかもしれないので、recoveryDelayMs の後に見る。
    */
-  async ensureArmed(): Promise<void> {
-    const now = this.deps.runtime.now();
-    const due = await this.dueAt(now, this.recoveryDelayMs, this.recoveryDelayMs);
-    if (due.at === null) return;
-    if (this.armedAt === null) this.armedAt = await this.deps.scheduler.get();
-    if (this.armedAt !== null && (this.armedAt <= due.at || this.faults.alarmStaysLate)) return;
-    // 予約した時点の進み具合を覚える。アラームまでに変わっていなければ、進めている者はいない。
-    if (due.ddl !== null && this.lastSeen === null) this.lastSeen = due.ddl;
-    await this.set(due.at);
+  ensureArmed(): Promise<void> {
+    return this.exclusive(async () => {
+      const now = this.deps.runtime.now();
+      const due = await this.dueAt(now, this.recoveryDelayMs, this.recoveryDelayMs);
+      if (due.at === null) return;
+      if (this.armedAt === null) this.armedAt = await this.deps.scheduler.get();
+      if (this.armedAt !== null && (this.armedAt <= due.at || this.faults.alarmStaysLate)) return;
+      // 予約した時点の進み具合を覚える。アラームまでに変わっていなければ、進めている者はいない。
+      if (due.ddl !== null && this.lastSeen === null) this.lastSeen = due.ddl;
+      await this.set(due.at);
+    });
+  }
+
+  /**
+   * 「期限を読んで、予約を置くか消す」を、1 つずつ順に行う。アラームの終わりの「仕事が無いので消す」と、同じ時に届いた
+   * 希望の「予約を置く」が入れ違うと、仕事が残っているのに予約が消える (alarmOnTime)。
+   */
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.gate.then(fn, fn);
+    this.gate = run.then(() => {}, () => {});
+    return run;
   }
 
   private async set(at: number) {
     this.armedAt = at;
     await this.deps.scheduler.set(at);
+  }
+  private async clear() {
+    this.armedAt = null;
+    await this.deps.scheduler.clear();
   }
 
   /** DO の alarm()。 */
@@ -216,10 +237,13 @@ export class MetaAlarmMultiplexer {
       const splits = await this.splits(before.splits);
 
       // 次の予約。片付けに失敗した Split が残っていれば recoveryDelayMs の後にやり直す。
-      const next = await this.dueAt(runtime.now(), ddlBusyElsewhere ? this.recoveryDelayMs : this.intervalMs, this.recoveryDelayMs);
-      if (next.at !== null) await this.set(next.at);
-      else await this.deps.scheduler.clear();
-      return { ddl, splits, nextAtMs: next.at };
+      const nextAtMs = await this.exclusive(async () => {
+        const next = await this.dueAt(runtime.now(), ddlBusyElsewhere ? this.recoveryDelayMs : this.intervalMs, this.recoveryDelayMs);
+        if (next.at !== null) await this.set(next.at);
+        else await this.clear();
+        return next.at;
+      });
+      return { ddl, splits, nextAtMs };
     } finally {
       this.running = false;
     }
@@ -262,7 +286,7 @@ export class MetaAlarmMultiplexer {
       return { ...base, outcome: job.kind === "request" ? "aborted" : "dropped", reason: e.message };
     };
     const blocked = (reason: string): SplitJobReport => {
-      this.blockedUntil = runtime.now() + SPLIT_BLOCKED_RECHECK_MS;
+      this.blockedUntil = runtime.now() + this.blockedRecheckMs;
       return { ...base, outcome: "blocked", reason };
     };
 
@@ -312,7 +336,7 @@ export class MetaAlarmMultiplexer {
       const yielded = error instanceof SplitYieldError;
       if (job.kind === "request") await meta.abortSplitRequest(splitId, error.name, error.message);
       // 書き出しを始める前の失敗 (予約が断られたなど) は費用が無い。待ってやり直すだけで、数えない。
-      else if (!exported) this.blockedUntil = runtime.now() + SPLIT_BLOCKED_RECHECK_MS;
+      else if (!exported) this.blockedUntil = runtime.now() + this.blockedRecheckMs;
       else await meta.failSplitWish(regionId, error.message, !(yielded && this.faults.yieldNotCounted));
       return { ...base, splitId, outcome: !exported && job.kind === "wish" ? "blocked" : "aborted", reason: error.message, ...(yielded ? { yielded } : {}) };
     }

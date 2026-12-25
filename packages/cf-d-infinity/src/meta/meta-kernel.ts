@@ -28,7 +28,7 @@ import {
   nextSchemaRowid,
   tableText,
 } from "../sql/schema-text";
-import { DDL_WAITING_TTL_MS, SPLIT_COOLDOWN_MS, SPLIT_MAX_TRIES, SPLIT_RETRY_DELAYS_MS } from "../split/split-policy";
+import { DDL_WAITING_TTL_MS, SPLIT_COOLDOWN_MS, SPLIT_RETRY_DELAYS_MS, type SplitTiming } from "../split/split-policy";
 import type { SqliteKvBackend } from "../storage/backend";
 import { applyAffinity, asciiFold, INT64_MAX } from "../value";
 
@@ -435,6 +435,8 @@ export interface MetaOptions {
   /** カタログの借用の期限を測る時計。取引の時刻には使わない。 */
   clock: Clock;
   faults?: MetaFaults;
+  /** Split のやり直しの間隔 (省けば split-policy.ts の既定)。 */
+  splitTiming?: SplitTiming;
 }
 /** Split の予約。子の経路は SPLIT_COMMIT まで公開しない。 */
 export interface SplitPlan {
@@ -621,7 +623,7 @@ export class MetaKernel {
       const split = this.pendingSplits()[0];
       if (split) {
         // Split の側に、待っている DDL があると知らせる。Drain の前の Split は譲り、アラームは次を始めない (Q3b)。
-        this.ddlWaitingUntilMs = this.options.clock.now() + DDL_WAITING_TTL_MS;
+        this.ddlWaitingUntilMs = this.options.clock.now() + (this.options.splitTiming?.ddlWaitingTtlMs ?? DDL_WAITING_TTL_MS);
         throw new RetryableSplitError(split.parent.regionId);
       }
     }
@@ -1052,9 +1054,11 @@ export class MetaKernel {
       const row = this.db.exec("SELECT * FROM split_wishes WHERE region_id=? AND state<>'dropped'", regionId)[0];
       if (!row) return;
       const now = this.options.clock.now();
+      const delays = this.options.splitTiming?.retryDelaysMs ?? SPLIT_RETRY_DELAYS_MS;
       const tries = (row.tries as number) + (counted ? 1 : 0);
-      const cool = tries >= SPLIT_MAX_TRIES;
-      const wait = cool ? SPLIT_COOLDOWN_MS : SPLIT_RETRY_DELAYS_MS[Math.max(0, tries - 1)]!;
+      // 待ちの数 + 1 回目で冷却に入る (既定は 3 回)。
+      const cool = tries > delays.length;
+      const wait = cool ? (this.options.splitTiming?.cooldownMs ?? SPLIT_COOLDOWN_MS) : delays[Math.max(0, tries - 1)]!;
       this.db.exec(
         "UPDATE split_wishes SET state=?,tries=?,not_before_ms=?,reason=? WHERE region_id=?",
         cool ? "cool" : "open", tries, now + wait, reason, regionId,
