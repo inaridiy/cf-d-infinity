@@ -69,7 +69,7 @@ import {
   exprContainsSubquery,
   requireInt64,
   someExpr,
-  toSqliteBool,
+  passes,
   type BoundExpr,
   type EvalContext,
 } from "../sql/expr";
@@ -1132,7 +1132,7 @@ class TriggerRunner {
       maxMemoryBytes: optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES,
       uncorrelatedCache: new Map(),
     });
-    if (trigger.when && toSqliteBool(await evalExprAsync(trigger.when.expr, [], buildEvalContext(runtime(valuesOf(trigger.when.refs))))) !== true) return;
+    if (trigger.when && !(await passes(trigger.when.expr, [], buildEvalContext(runtime(valuesOf(trigger.when.refs)))))) return;
     const connection = optOptions?.connection;
     const outer = connection && { changes: connection.changes, lastInsertRowid: connection.lastInsertRowid };
     const active = [...this.active, trigger.name];
@@ -1476,12 +1476,7 @@ export async function executeInsert(
         if (deferredRowid && upsertUsesExcludedRowid(upsert)) await ensureRowid();
         // DO UPDATE SET ... [WHERE ...]: 衝突した行を UPDATE する (挿入しようとした行は捨てる)。
         const evalRow = [...stop.row.slots, ...slots];
-        if (upsert.where) {
-          const condVal = exprContainsSubquery(upsert.where)
-            ? await evalExprAsync(upsert.where, evalRow, ctx)
-            : evalExprSync(upsert.where, evalRow, ctx);
-          if (toSqliteBool(condVal) !== true) continue;
-        }
+        if (upsert.where && !(await passes(upsert.where, evalRow, ctx))) continue;
         const assign = (target: RawRowValue[]) => applyAssignmentsInPlace(table, upsert.assignments ?? [], evalRow, target, ctx);
         await writer.update(stop.row, assign, { ...upsertRules.get(upsert)!, reads: conflictNeeded, replaceReads: NOTHING_NEEDED });
         continue;

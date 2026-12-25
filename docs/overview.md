@@ -433,7 +433,8 @@ Intentional SQLite differences (none depends on placement): (1) `ALTER TABLE <ft
 when `<col>` matches an existing column is rejected up front with `vtable constructor failed` rather than succeeding and
 breaking subsequent queries; (2) `bm25()` scores only phrases in matching subtrees, so it does not reproduce SQLite's
 `fts5ExprPopulatePoslists` residue when an unmatched `NEAR(...)` appears under `OR`/`NOT` or when `NOT` has an empty
-left-hand side; (3) `Math.log` vs C `log()` can differ by up to `~2.2e-16` relative error (D∞ stays bit-identical
+left-hand side, and a few other queries that combine `NEAR` or a prefix with `OR` or `NOT` get other scores too (the
+matching rows are the same); (3) `Math.log` vs C `log()` can differ by up to `~2.2e-16` relative error (D∞ stays bit-identical
 across Region counts); (4) when a statement removes values that were never indexed, SQLite's `database disk image is
 malformed` comes when the totals of the whole table fall below zero, while D∞ looks at those totals only when the counter
 of that row's stripe does; and (5) `RETURNING rowid` of a rowid that the table chose gives that rowid, not SQLite's `-1`.
@@ -496,11 +497,26 @@ last digit of `sin`, `ln`, `pow` and other transcendental functions can differ, 
 is always valid Unicode, so bytes that are not valid UTF-8 become U+FFFD. Functions that stop at a NUL character inside a
 `TEXT` in SQLite may read past it.
 
-An expression can fail on some rows only, as `json_extract` does on a value that is not JSON. Which rows are evaluated
-depends on the plan in both databases. `AND` terms of one table are evaluated as written, and constant terms (a bound
-`NULL`, for example) before any row is read, as in SQLite. In a join, D∞ filters each table before joining it, and it
-computes the result columns before `LIMIT` cuts the rows, so it can report an error for a row that SQLite did not reach.
-Guard such a call with `CASE WHEN json_valid(x) THEN … END`.
+An expression can fail on some rows only, as `json_extract` does on a value that is not JSON. Conditions are evaluated from
+left to right and stop as in SQLite, so a guard written first (`json_valid(x) AND json_extract(x, …)`) protects the rest. A
+condition on one table that can fail does not fail a join for a row that the join or the other tables' conditions remove,
+and `json_each(x)` is not evaluated when a condition that does not depend on its rows (`json_valid(x)`) is false. A row that
+is written gets every error of its `CHECK`, index and generated-column expressions, except inside an `IN` list: D∞ stops at
+the first match, and does not read the list when the left side is `NULL`. Whether a statement fails does not depend on the
+number of Regions. Which rows reach an expression depends on the plan in SQLite too, so some differences remain.
+Write the guard first, or inside `CASE WHEN json_valid(x) THEN … END`. D∞ can fail where SQLite answers:
+
+- `LIMIT` with `ORDER BY`: a row that `LIMIT` cuts off can still fail in an output column.
+- A condition on the rowid does not come first by itself: SQLite uses `id = 1` in `json_extract(x, …) = 2 AND id = 1` to
+  find the row, D∞ evaluates the terms as written.
+- An expression in a condition between two tables (`b.id = json_extract(a.x, …)`), or in a correlated subquery, can be
+  evaluated for a row of its table that matches no row of the other one. The same holds for `json_each(?) JOIN t` with an
+  empty `t`, and for `LEFT JOIN` where SQLite turns it into an inner join and reads the right table first.
+- `x BETWEEN a AND b` evaluates both bounds, also when the first comparison already decides it. A generated column written with
+  a constant (`0 AND f(x)`) evaluates `f(x)`.
+
+SQLite can fail where D∞ answers: it copies the value of `k = 'json'` into the other terms, which removes the guard in
+`iif(k = 'json', json_extract(x, …), 0)`.
 
 Generated columns follow SQLite 3.51 and are compared with it on generated definitions and rows, except where SQLite
 loses a type. SQLite gives `excluded.a` the affinity of another column, or none, when the conflict is on the rowid, and

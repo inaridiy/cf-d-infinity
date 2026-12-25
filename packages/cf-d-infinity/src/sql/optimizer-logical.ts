@@ -30,7 +30,9 @@ import {
   type BoundExpr,
   type EvalContext,
 } from "./expr";
-import { isFixedInStatement, type ConnectionState } from "./connection-funcs";
+import { isFixedInStatement, isVolatile, type ConnectionState } from "./connection-funcs";
+import { canFail, narrowing } from "./fallible";
+import { isEvaluatedOnWrite } from "./optimizer-spans";
 import { passVolatileSeek } from "./volatile-seek";
 import { keepNestedForLookup, passCorrelatedLookup } from "./correlated-lookup";
 import { foldInSubquery } from "./constant-rows";
@@ -411,16 +413,39 @@ function reduceFullJoin(plan: Extract<LogicalPlan, { kind: "join" }>, conjuncts:
   };
 }
 
+/** 表値関数の行に依らず、入力の行だけで決まる条件か。外側の行を見る条件は、引数も見るときだけ下ろす (非相関化を妨げない)。 */
+const guardsTableFunc = (plan: Extract<LogicalPlan, { kind: "table_func" }>, c: BoundExpr): boolean =>
+  colsOf(c).every((i) => i < plan.input.schema.length) &&
+  !exprHasCorrelatedSubquery(c) &&
+  (!exprHasOuterRef(c) || plan.args.some(exprHasOuterRef));
+
+/** 結合の片側 side に掛ける条件が、誤りになりうるか。 */
+function failsOn(side: LogicalPlan, c: BoundExpr): boolean {
+  if (side.kind === "filter") return failsOn(side.input, c);
+  return canFail(c, side.kind === "scan" ? (e) => isEvaluatedOnWrite(side, e) : undefined);
+}
+
+/** 条件 moved (元は c) を下ろす。誤りになりうるなら、下では行を絞るだけにして、元の条件を stay に残す (fallible.ts)。 */
+function lower(side: LogicalPlan, c: BoundExpr, moved: BoundExpr, down: BoundExpr[], stay: BoundExpr[]): void {
+  const fails = failsOn(side, moved);
+  if (fails) stay.push(c);
+  if (!fails) down.push(moved);
+  else if (!isVolatile(moved)) down.push(narrowing(moved));
+}
+
 function pushFilterIntoPlan(plan: LogicalPlan, conjuncts: readonly BoundExpr[]): LogicalPlan {
   if (conjuncts.length === 0) return plan;
 
   switch (plan.kind) {
     case "scan": {
+      const guarded = conjuncts.some((c) => !isPushableSimplePred(c));
       const pushable: BoundExpr[] = [];
       const stay: BoundExpr[] = [];
       for (const c of conjuncts) {
-        if (isPushableSimplePred(c)) pushable.push(c);
-        else stay.push(c);
+        // 上に残る条件 (副問い合わせ) が、誤りになりうる条件を守っていることがある。
+        if (!isPushableSimplePred(c)) stay.push(c);
+        else if (guarded) lower(plan, c, c, pushable, stay);
+        else pushable.push(c);
       }
       const nextScan: LogicalPlan =
         pushable.length > 0 ? { ...plan, predicates: [...plan.predicates, ...pushable] } : plan;
@@ -461,16 +486,16 @@ function pushFilterIntoPlan(plan: LogicalPlan, conjuncts: readonly BoundExpr[]):
           // 重要: LEFT JOIN の上 (WHERE) の条件は、左辺単独の述語のみ左子へ押し下げ可能。
           // 右辺単独 (`b.x IS NULL` 等) や両辺参照は絶対に下ろしてはならない。
           if (touchesLeft && !touchesRight) {
-            leftPush.push(c);
+            lower(plan.left, c, c, leftPush, stayAbove);
           } else {
             stayAbove.push(c);
           }
         } else {
           // INNER / CROSS JOIN: 左単独→左子、右単独→右子、両辺→JOIN 条件
           if (touchesLeft && !touchesRight) {
-            leftPush.push(c);
+            lower(plan.left, c, c, leftPush, stayAbove);
           } else if (touchesRight && !touchesLeft) {
-            rightPush.push(remapExprCols(c, (i) => i - leftWidth));
+            lower(plan.right, c, remapExprCols(c, (i) => i - leftWidth), rightPush, stayAbove);
           } else if (touchesLeft && touchesRight) {
             joinCondAdd.push(c);
           } else {
@@ -503,14 +528,12 @@ function pushFilterIntoPlan(plan: LogicalPlan, conjuncts: readonly BoundExpr[]):
     }
 
     case "table_func": {
-      // 入力の列だけの条件は、文書を開く前に入力の行を絞る。LEFT でも、入力の行を落とす条件なので同じである。
+      // 関数の行に依らない条件は、文書を開く前に決める (`json_valid(NEW.ids)` のように、入力の列も見ないものを含む)。LEFT でも、入力の行を
+      // 落とす条件なので同じである。
       const down: BoundExpr[] = [];
       const stay: BoundExpr[] = [];
       for (const c of conjuncts) {
-        const refs = new Set<number>();
-        collectColRefs(c, refs);
-        const onInput = refs.size > 0 && [...refs].every((i) => i < plan.input.schema.length);
-        (onInput && isPushableSimplePred(c) ? down : stay).push(c);
+        (guardsTableFunc(plan, c) ? down : stay).push(c);
       }
       const next: LogicalPlan = { ...plan, input: pushFilterIntoPlan(plan.input, down) };
       const rem = combineConjuncts(stay);
@@ -638,14 +661,14 @@ export function passPredicatePushdown(plan: LogicalPlan): LogicalPlan {
           } else if (plan.joinType === "LEFT") {
             // LEFT JOIN ON 句の右単独述語は右表に押し下げて完全に等価。左単独は ON に残す。
             if (touchesRight && !touchesLeft) {
-              rightPush.push(remapExprCols(c, (i) => i - leftWidth));
+              lower(right, c, remapExprCols(c, (i) => i - leftWidth), rightPush, keepInOn);
             } else {
               keepInOn.push(c);
             }
           } else {
-            if (touchesLeft && !touchesRight) leftPush.push(c);
+            if (touchesLeft && !touchesRight) lower(left, c, c, leftPush, keepInOn);
             else if (touchesRight && !touchesLeft) {
-              rightPush.push(remapExprCols(c, (i) => i - leftWidth));
+              lower(right, c, remapExprCols(c, (i) => i - leftWidth), rightPush, keepInOn);
             } else keepInOn.push(c);
           }
         }
@@ -693,13 +716,12 @@ export function passPredicatePushdown(plan: LogicalPlan): LogicalPlan {
         left: passPredicatePushdown(plan.left),
         right: passPredicatePushdown(plan.right),
       };
-    case "table_func":
-      return {
-        ...plan,
-        input: passPredicatePushdown(plan.input),
-        args: plan.args.map(pushSub),
-        ...(plan.condition ? { condition: pushSub(plan.condition) } : {}),
-      };
+    case "table_func": {
+      const next = { ...plan, input: passPredicatePushdown(plan.input), args: plan.args.map(pushSub), condition: undefined };
+      const on = plan.condition ? splitConjuncts(pushSub(plan.condition)) : [];
+      // LEFT JOIN の ON は、偽でも入力の行を残すので、そのままにする。
+      return plan.joinType === "LEFT" ? { ...next, condition: combineConjuncts(on) } : pushFilterIntoPlan(next, on);
+    }
     case "window":
       // 窓の上の述語は窓の下へ押し下げない (窓関数の値は区分の全行に依存する)。
       return {

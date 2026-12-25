@@ -18,7 +18,7 @@ import {
   evalExprSync,
   evalLimit,
   exprContainsSubquery,
-  toSqliteBool,
+  passesSync,
   tupleHashKey,
   type BoundExpr,
   type EvalContext,
@@ -118,7 +118,7 @@ function localArm(plan: PhysicalPlan, workId: number): ((rows: Row[], ctx: EvalC
       const input = localArm(plan.input, workId);
       const { predicate } = plan;
       if (!input || exprContainsSubquery(predicate)) return null;
-      return (rows, ctx) => input(rows, ctx).filter((r) => toSqliteBool(evalExprSync(predicate, r, ctx)) === true);
+      return (rows, ctx) => input(rows, ctx).filter((r) => passesSync(predicate, r, ctx));
     }
     case "project": {
       const input = localArm(plan.input, workId);

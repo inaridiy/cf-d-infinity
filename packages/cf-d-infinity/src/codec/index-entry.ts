@@ -30,7 +30,7 @@ import {
 import { fillVirtualColumns, hasVirtualColumns, storedSlotsFor } from "./generated";
 import type { IndexColumnSpec, IndexSchema, TableSchema } from "../contracts/phase1";
 import { ConflictError, PredicateEvalError, ResourceLimitError, SnapshotTooOldError } from "../errors";
-import { collectColRefs, toSqliteBool } from "../sql/expr";
+import { collectColRefs, passesSync, type EvalContext } from "../sql/expr";
 import { evalRowExpr, rowExprContext } from "../sql/row-expr";
 import type { BoundExpr } from "../sql/expr-ir";
 import type { SqlValue } from "../value";
@@ -106,9 +106,9 @@ export function encodeDataKeyForUniquePayload(
 const INDEX_CTX = rowExprContext("index_expr");
 
 /** 行の値だけから決まる索引の式を評価する。評価の誤りは、行を直さない限り何度やっても同じなので、専用の型にして見分ける。 */
-function evalIndexExpr(expr: BoundExpr, rowSlots: readonly SqlValue[]): SqlValue {
+function forIndex<T>(evaluate: (ctx: EvalContext) => T): T {
   try {
-    return evalRowExpr({ expr }, rowSlots, INDEX_CTX);
+    return evaluate(INDEX_CTX);
   } catch (e) {
     throw asPredicateError(e);
   }
@@ -121,7 +121,7 @@ function asPredicateError(e: unknown): unknown {
 
 /** 索引のキー列 1 つの値。式の列は行から計算する。索引のキーを作る所は全てこれを通る。 */
 export function indexKeyValue(column: IndexColumnSpec, rowSlots: readonly SqlValue[]): SqlValue {
-  return column.expr ? evalIndexExpr(column.expr.expr, rowSlots) : (rowSlots[column.slotIndex] ?? null);
+  return column.expr ? forIndex((ctx) => evalRowExpr(column.expr!, rowSlots, ctx)) : (rowSlots[column.slotIndex] ?? null);
 }
 
 /** 索引のキー (列と式) が名指す、表の物理スロット。主キーの列は含まない。 */
@@ -175,7 +175,8 @@ export function indexMatchesRow(
     collectColRefs(whereExpr, slots);
     return slots;
   };
-  return toSqliteBool(evalIndexExpr(whereExpr, withVirtualColumns(table, padded, refs))) === true;
+  const values = withVirtualColumns(table, padded, refs);
+  return forIndex((ctx) => passesSync(whereExpr, values, ctx));
 }
 
 /**

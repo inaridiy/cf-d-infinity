@@ -25,7 +25,8 @@ import {
   resolveComparisonCollation,
   type BoundExpr,
 } from "./expr-ir";
-import { hasLocalCols, identityCols, isNonThrowing } from "./decorrelate";
+import { hasLocalCols, identityCols } from "./decorrelate";
+import { canFail } from "./fallible";
 import { combineConjuncts, splitConjuncts } from "./optimizer-logical";
 import { isIndexedExpr, pointRowBound, selectLookupAccessForJoin } from "./optimizer-spans";
 import { mapRecursive, outputColumnOf, readsFtsIndex, type LogicalPlan } from "./plan";
@@ -46,7 +47,7 @@ function asOuterKey(c: BoundExpr): OuterKey | null {
   if (c.kind !== "binary" || c.op !== "=") return null;
   const isInner = (e: BoundExpr) => hasLocalCols(e) && !exprHasOuterRef(e) && !exprContainsSubquery(e);
   const isOuter = (e: BoundExpr) =>
-    exprHasOuterRef(e) && !hasLocalCols(e) && !exprContainsSubquery(e) && isNonThrowing(e);
+    exprHasOuterRef(e) && !hasLocalCols(e) && !exprContainsSubquery(e) && !canFail(e);
   const innerOnLeft = isInner(c.left) && isOuter(c.right);
   if (!innerOnLeft && !(isInner(c.right) && isOuter(c.left))) return null;
   return { origin: c, eq: c, inner: innerOnLeft ? c.left : c.right, innerOnLeft };

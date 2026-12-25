@@ -23,7 +23,7 @@ import {
   evalExprSync,
   exprContainsSubquery,
   numerifyForArithmetic,
-  toSqliteBool,
+  passes,
   type AggAccumulator,
   type BoundAggCall,
   type BoundExpr,
@@ -378,7 +378,7 @@ export class WindowOperator implements BatchOperator {
       const a: SqlValue[] = new Array(call.args.length);
       for (let j = 0; j < call.args.length; j++) a[j] = await this.evalAt(call.args[j]!, row);
       args[p] = a;
-      pass[p] = call.filter ? toSqliteBool(await this.evalAt(call.filter, row)) === true : true;
+      pass[p] = !call.filter || (await passes(call.filter, row, this.ctx));
       this.charge(estimateRowBytes(a));
     }
 

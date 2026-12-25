@@ -1130,6 +1130,12 @@ export function isIndexedExpr(scan: LogicalScan, expr: BoundExpr): boolean {
   return expr.kind !== "col" && viewIndexedExprs(scan).rewrite(expr).kind === "col";
 }
 
+/** 表の全ての行で、式索引が既に評価した式か。書くときに誤りにならなかったのだから、読むときも誤りにならない。 */
+export function isEvaluatedOnWrite(scan: LogicalScan, expr: BoundExpr): boolean {
+  const indexes = scan.table.indexes.filter((i) => !i.whereExpr && i.keyColumns.some((k) => k.expr));
+  return indexes.length > 0 && isIndexedExpr({ ...scan, table: { ...scan.table, indexes } }, expr);
+}
+
 interface AccessPlanCandidate {
   /** 読む場所: 全表、主キー、または索引の番号。 */
   readonly path: "full" | "pk" | number;

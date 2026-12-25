@@ -43,6 +43,7 @@ import {
   type BoundAggCall,
   type BoundExpr,
 } from "./expr-ir";
+import { canFail } from "./fallible";
 import { planHasOuterRef } from "./binder-scope";
 import { planIsVolatile } from "./connection-funcs";
 import type { Affinity, Collation, SqlValue } from "../value";
@@ -85,53 +86,6 @@ function hasDeepOuterRef(e: BoundExpr): boolean {
 
 const NUMERIC_AFFINITIES = new Set<Affinity>(["INTEGER", "REAL", "NUMERIC"]);
 const isNumeric = (a: Affinity | null) => a !== null && NUMERIC_AFFINITIES.has(a);
-
-/** 誤りを投げない式だけからなるか (スカラー集約の引数・FILTER 用の許可リスト)。 */
-const NON_THROWING_FUNCS = new Set([
-  "coalesce",
-  "ifnull",
-  "nullif",
-  "if",
-  "iif",
-  "typeof",
-  "length",
-  "lower",
-  "upper",
-  "trim",
-  "ltrim",
-  "rtrim",
-  "instr",
-  "replace",
-  "hex",
-  "quote",
-  "sign",
-]);
-export function isNonThrowing(e: BoundExpr): boolean {
-  return !someExpr(e, (n) => {
-    switch (n.kind) {
-      case "literal":
-      case "param":
-      case "col":
-      case "unary":
-      case "collate":
-      case "derived_col":
-      case "is_null":
-      case "between":
-      case "in_list":
-      case "case":
-      case "cast":
-        return false;
-      case "binary":
-        return n.op === "->" || n.op === "->>";
-      case "like":
-        return n.escape !== undefined;
-      case "func":
-        return !NON_THROWING_FUNCS.has(n.name);
-      default:
-        return true;
-    }
-  });
-}
 
 interface KeyPair {
   /** 外側の式 (現在の行へ付け替え済み、X の列を指す)。 */
@@ -424,7 +378,7 @@ function tryScalarAggregate(
   const value = scalarValue(sub.query);
   if (!value) return null;
   const { call, first, input } = value;
-  if ((call ? aggCallExprs(call) : [first!]).some((a) => exprHasOuterRef(a) || exprContainsSubquery(a) || !isNonThrowing(a))) return null;
+  if ((call ? aggCallExprs(call) : [first!]).some((a) => exprHasOuterRef(a) || exprContainsSubquery(a) || canFail(a))) return null;
   const shape = analyzeFilterChain(input);
   if (!shape || shape.keys.length === 0 || shape.residual.length > 0) return null;
   if (shape.keys.some((k) => innerSideCoerced(k) || exprContainsSubquery(k.outer) || exprContainsSubquery(k.inner))) {
