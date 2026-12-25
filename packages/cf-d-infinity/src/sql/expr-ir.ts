@@ -532,12 +532,15 @@ export function typeMaskOfAffinity(aff: Affinity | null): number {
 export interface CompoundArmColumn {
   readonly affinity: Affinity | null;
   readonly typeMask: number;
+  /** 結果式そのものが CAST か。 */
+  readonly isCast?: boolean;
 }
 
 /**
  * 導出表 (FROM の副問い合わせ・CTE) の列の親和性 (SQLite の sqlite3SubqueryColumnTypes、既定は親和性なし)。
  * 最左の腕から親和性を持つ最初の腕を探し、その親和性が TEXT なのに他の腕が数値を返しうる、または数値なのに他の腕が
- * TEXT を返しうるなら BLOB (変換しない) にする。腕が 1 つならその式の親和性そのもの。
+ * TEXT を返しうるなら BLOB (変換しない) にする。最左の腕が CAST なら、数値の親和性は NUMERIC になる (SQLITE_AFF_FLEXNUM)。
+ * 腕が 1 つならその式の親和性そのもの。
  */
 export function compoundColumnAffinity(arms: readonly CompoundArmColumn[]): Affinity | null {
   let i = 0;
@@ -552,7 +555,7 @@ export function compoundColumnAffinity(arms: readonly CompoundArmColumn[]): Affi
   if (aff === "BLOB" || arms.length === 1) return aff;
   for (let j = i + 1; j < arms.length; j++) m |= arms[j]!.typeMask;
   if (aff === "TEXT" && (m & 0x01) !== 0) return "BLOB";
-  if (isNumericAffinity(aff) && (m & 0x02) !== 0) return "BLOB";
+  if (isNumericAffinity(aff)) return (m & 0x02) !== 0 ? "BLOB" : arms[0]!.isCast ? "NUMERIC" : aff;
   return aff;
 }
 

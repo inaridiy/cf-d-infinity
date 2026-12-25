@@ -224,7 +224,6 @@ describe("SQL E2E differential tests vs strict SqliteOracle", () => {
 
     // README の「断る SQL」と docs/overview.md の表に書いたもの。
     const unsupportedSqls = [
-      "CREATE TABLE c AS SELECT * FROM t",
       "CREATE TRIGGER tr INSTEAD OF INSERT ON w BEGIN SELECT 1; END",
       "SELECT * FROM sqlite_sequence",
       "DELETE FROM sqlite_sequence WHERE name = 't'",

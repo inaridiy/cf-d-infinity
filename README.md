@@ -167,7 +167,6 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   - `INSTEAD OF` triggers, `TEMP` tables, views and triggers, `ATTACH`, and virtual tables other than `fts5`;
   - the FTS5 options `prefix`, `columnsize` and `detail`, and the functions `snippet()` and `highlight()`;
   - `OR FAIL` and `OR ROLLBACK`, and the `sqlite_sequence` table (`AUTOINCREMENT` itself works);
-  - `CREATE TABLE … AS SELECT`;
   - `PRAGMA`s whose silent acceptance would mislead, such as `integrity_check` ([the table](docs/overview.md#schema-introspection-and-pragma)).
 
   [The full list](docs/overview.md#what-is-refused).

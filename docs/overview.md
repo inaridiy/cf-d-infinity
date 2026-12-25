@@ -205,7 +205,7 @@ yet, so splits run when invoked by an operator or internal management Worker (or
   steps back has gone. A `UNIQUE` build that finds duplicates fails with SQLite's constraint message and leaves nothing
   behind.
 - **Other schema changes** are published in one commit that closes the previous schema version. These are `CREATE
-  TABLE`, `DROP TABLE`, `CREATE`/`DROP VIEW` and every form of `ALTER TABLE`. An open transaction that used the old
+  TABLE` (with or without `AS SELECT`), `DROP TABLE`, `CREATE`/`DROP VIEW` and every form of `ALTER TABLE`. An open transaction that used the old
   version fails with `SQLITE_BUSY`; it is retried by the same rule as a conflict (see
   [Transactions](#transactions)). `DROP TABLE` commits without touching the table's keys; they are swept later in
   batches of 256 rows.
@@ -295,7 +295,7 @@ refused every time, including in development on one Region.
 | Area | Refused |
 |---|---|
 | Statements | `CREATE TEMP TRIGGER`, `INSTEAD OF` triggers, `RAISE(FAIL, …)` and `RAISE(ROLLBACK, …)`, `CREATE TEMP VIEW`, `CREATE VIRTUAL TABLE` (except `fts5`; see [Full-text search](#full-text-search-fts5) for its options), `ATTACH`/`DETACH`, `VACUUM INTO`; the `temp` schema and attached schemas |
-| Table definitions | table options other than `WITHOUT ROWID` and `STRICT`, `CREATE TABLE … AS SELECT`, `ON CONFLICT FAIL` and `ON CONFLICT ROLLBACK` on a constraint (`ABORT`, `IGNORE` and `REPLACE` work; `OR FAIL` and `OR ROLLBACK` are refused in statements too) |
+| Table definitions | table options other than `WITHOUT ROWID` and `STRICT`, `ON CONFLICT FAIL` and `ON CONFLICT ROLLBACK` on a constraint (`ABORT`, `IGNORE` and `REPLACE` work; `OR FAIL` and `OR ROLLBACK` are refused in statements too) |
 | `ALTER TABLE` | nothing that SQLite accepts, except that a generated column added with a reference to itself is an error (SQLite accepts it and fails on reading) |
 | Queries | an inner join's `ON` clause that names a table further to the right (write it in `WHERE`), a `RIGHT` or `FULL` join with a table-valued function that refers to the table on its left, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions other than `json_each`, `json_tree`, `jsonb_each`, `jsonb_tree` and the `pragma_…()` ones, the first four without arguments, and any of them with an argument that refers to a table on their right |
 | DML | an `fts5` table as the target or a direct source of `UPDATE … FROM` (wrap the source in a subquery), an aggregate in its `SET`, and `ORDER BY`/`LIMIT` with it; subqueries in `ON CONFLICT` targets and their `WHERE` (SQLite ignores them on non-partial constraints) |
@@ -322,6 +322,14 @@ does.
 
 `STRICT` tables follow SQLite 3.51 as well: the allowed types, the conversion of values, `ANY`, and the point in the row
 checks where a type error is raised. `OR IGNORE` does not suppress a type error.
+
+`CREATE TABLE … AS SELECT` creates the table and its rows in one commit: other statements see both or neither. Column names,
+the types `INT`, `REAL`, `TEXT`, `NUM` or none, and the text in `sqlite_master` are SQLite's; keys, constraints and
+collations are not copied, as in SQLite. It works inside a transaction and follows `ROLLBACK` and savepoints. If the rows it
+read change before it commits, it is retried (in a transaction, `COMMIT` fails with `SQLITE_BUSY`). Differences: rowids 1, 2, …
+follow the order of the `SELECT`, which without `ORDER BY` is not rowid order; five or more result columns with one name get
+consecutive numbers (`a:4`) where SQLite picks random ones; and `SELECT … FROM sqlite_master` does not return the row of
+`NULL`s that SQLite shows for the table being created.
 
 Indexes on expressions (`CREATE [UNIQUE] INDEX … ON t (lower(email), a)`) follow SQLite 3.51: what may be written, the
 error messages, `ON CONFLICT (lower(email))` targets, and `BINARY` as the default collation of an expression. A query uses
@@ -382,7 +390,7 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 | One TEXT or BLOB column (automatically externalized via co-located TOAST over 64 KiB, or when a row exceeds 512 KiB; primary-key columns stay inline) | 12 MiB (`MAX_TOAST_VALUE_BYTES`) | `src/codec/toast.ts` |
 | One TOAST hydration batch (Worker `batchGet` chunking and Tier-2 sub-batching) | `min(4 MiB, maxMemoryBytes / 4)` (`DEFAULT_TOAST_HYDRATION_BATCH_BYTES`) | `src/codec/toast.ts`, `src/exec/operators.ts`, `src/mpp/mpp-executor.ts` |
 | One index key (local, global, or unique) | 64 KiB (`MAX_INDEX_KEY_BYTES`) | `src/codec/index-entry.ts` |
-| Memory of one operator that holds rows: hash aggregate, top-N, window, recursive CTE (its queue and the rows seen by `UNION`), materialized subquery result, `RETURNING` buffer | 32 MiB (`DEFAULT_MAX_OPERATOR_BYTES`) | `src/exec/` |
+| Memory of one operator that holds rows: hash aggregate, top-N, window, recursive CTE (its queue and the rows seen by `UNION`), materialized subquery result, the rows of `INSERT … SELECT` and `CREATE TABLE … AS SELECT`, `RETURNING` buffer | 32 MiB (`DEFAULT_MAX_OPERATOR_BYTES`) | `src/exec/` |
 | Rows produced by one recursive CTE (an endless recursion ends here or at the memory limit, unless an outer `LIMIT` stops it first) | 1,000,000 (`MAX_RECURSIVE_ROWS`) | `src/exec/recursive.ts` |
 | Nesting of one expression: parentheses, function calls, subqueries, `CASE` and prefix operators, plus chains of comparison, `IS`, `IN`, `LIKE`, `BETWEEN` and `COLLATE` (each link is one level) | 250 levels (`MAX_NESTING`) | `src/sql/parser.ts` |
 | Width, precision or result of one `printf()` / `format()` call | 16 Mi characters (`MAX_FIELD_CHARS`) | `src/sql/printf.ts` |
@@ -404,7 +412,10 @@ Parameter numbers run from `?1` to `?10000` (`MAX_PARAM_INDEX`, the counterpart 
 
 Creating an index on an existing table inside a transaction counts its backfill against the 16 MiB per-Region commit
 limit; outside a transaction the backfill runs in pages and has no such limit. A new table filled inside a transaction
-is written in batches before the commit, so the Drizzle table rebuild has no such limit either. FTS5 `f/` writes
+is written in batches before the commit, so the Drizzle table rebuild and `CREATE TABLE … AS SELECT` have no such limit
+either. Their limit is the Worker's memory: the rows of one `CREATE TABLE … AS SELECT` or `INSERT … SELECT` are held at once
+and may take 32 MiB (`DEFAULT_MAX_OPERATOR_BYTES`; a character of text counts as 2 bytes). To copy more, create the table and
+copy it in several `INSERT … SELECT` statements. FTS5 `f/` writes
 (postings, doclen, and stats stripes) and TOAST overflow chunks also count against the 16 MiB per-commit per-Region
 limit.
 

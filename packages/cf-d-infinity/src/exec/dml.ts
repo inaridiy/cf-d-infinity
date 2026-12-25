@@ -45,6 +45,7 @@ import {
   mintFallbackBlobId,
 } from "../codec/toast";
 import type {
+  CatalogSnapshot,
   CheckConstraintSpec,
   ColumnSchema,
   IndexColumnSpec,
@@ -55,6 +56,7 @@ import type {
 } from "../contracts/phase1";
 import { ConstraintError, PredicateEvalError, ResourceLimitError, SqlError } from "../errors";
 import {
+  asciiFold,
   INT64_MAX,
   INT64_MIN,
   applyAffinity,
@@ -88,6 +90,7 @@ import { followsNarrowedIndex, inKeyOrder } from "../sql/key-order";
 import { valuesFixedBeforeWrites } from "../sql/update-values";
 import type {
   BoundAssignment,
+  BoundCreateTableAsStmt,
   BoundDeleteStmt,
   BoundInsertStmt,
   BoundReturningSpec,
@@ -830,6 +833,36 @@ function planReadsTable(plan: LogicalPlan, tableId: number): boolean {
   return found;
 }
 
+/**
+ * CREATE TABLE … AS SELECT。取引の手元の版に表を作り、SELECT の行を入れる (Q9 の CREATE → INSERT SELECT と同じ)。表も行も、取引の
+ * 確定で一度に見える。途中で失敗すれば、どちらもなかったことにする。
+ */
+export async function executeCreateTableAs(
+  stmt: BoundCreateTableAsStmt,
+  txn: TxnHandle,
+  bound: CatalogSnapshot,
+  params: readonly SqlValue[],
+  optOptions: OptimizeOptions,
+): Promise<void> {
+  const { mutation, source } = stmt;
+  const { nowMs, maxMemoryBytes = DEFAULT_MAX_OPERATOR_BYTES } = optOptions;
+  const sp = txn.createSavepoint();
+  try {
+    const { tablesByFoldedName } = await txn.stageDdl(mutation, bound.schemaEpoch);
+    if (!source) return;
+    const made = tablesByFoldedName.get(asciiFold(mutation.name))!;
+    const table: TableSchema = { ...made, columns: made.columns.map((c, i) => (stmt.verbatim?.[i] ? { ...c, affinity: "BLOB" } : c)) };
+    const rt: ExecRuntime = { txn, params, nowMs, optOptions, maxMemoryBytes, uncorrelatedCache: new Map() };
+    const rows = await collectPlanRows(optimizeAndPlan(source, { ...optOptions, params, maxMemoryBytes }), rt, undefined, "the result of CREATE TABLE … AS SELECT");
+    // 入れた行は changes() にも last_insert_rowid() にも出ないので、接続の状態は渡さない。
+    const { connection: _, ...quiet } = optOptions;
+    await executeInsert({ kind: "insert", table, targetColumns: table.columns, defaultValues: false, upserts: [] }, txn, params, quiet, nowMs, [], rows);
+  } catch (e) {
+    txn.rollbackToSavepoint(sp);
+    throw e;
+  }
+}
+
 export async function evalReturningRow(
   returning: BoundReturningSpec,
   slots: readonly SqlValue[],
@@ -1185,6 +1218,8 @@ export async function executeInsert(
   nowMs?: number,
   /** この文を本体に持つ、動いている TRIGGER の名前。 */
   active: readonly string[] = [],
+  /** 既に作ってある供給元の行。`stmt.source` の代わりに使う。 */
+  rows?: SqlValue[][],
 ): Promise<DmlResult> {
   if (stmt.table.fts?.content || stmt.ftsHidden) return executeFtsInsert(stmt, txn, params, optOptions, nowMs, active.length > 0);
   const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
@@ -1202,7 +1237,9 @@ export async function executeInsert(
   // 1. 供給元行を先に実体化 (INSERT INTO t SELECT ... FROM t の Halloween 問題を防ぐ)
   let sourceRows: SqlValue[][];
   const rowByRow = rowByRowSource(stmt);
-  if (stmt.defaultValues) {
+  if (rows) {
+    sourceRows = rows;
+  } else if (stmt.defaultValues) {
     sourceRows = [[]];
   } else if (rowByRow && !rowByRow.input) {
     sourceRows = (stmt.source as Extract<LogicalPlan, { kind: "values" }>).rows.map(() => []);

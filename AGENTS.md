@@ -59,5 +59,8 @@ counterexample to its fault switch and replay test.
   started by hand.
 - `scripts/cloudflare-check.sh` deploys a throwaway Worker, runs a live `@libsql/client` Hrana smoke check against it
   and deletes it. It deploys to Cloudflare, so run it only when the owner asks (rule 6).
+- Before a release, the last check is a review of the whole integrated diff by Codex, model `gpt-6.3-astra`, reasoning
+  effort `medium`. Reviews of single changes during development use `low`. A finding is a proposal: verify it in the
+  code first, then handle it by rule 1.
 - Changes go to `main` through a pull request and a squash merge once `scripts/check.sh` has passed locally. Finish
   and verify before pushing, and push once.

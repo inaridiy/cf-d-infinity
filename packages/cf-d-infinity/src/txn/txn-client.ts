@@ -897,10 +897,11 @@ class DistributedTxnHandle implements TxnHandle {
 
   // ---- 取引の中の DDL (Q9) ----
 
-  async stageDdl(op: CatalogDdlMutation): Promise<CatalogSnapshot> {
+  async stageDdl(op: CatalogDdlMutation, boundEpoch?: number): Promise<CatalogSnapshot> {
     this.checkOpen();
     if (this.readOnly) throw new SqlError("read-only transaction");
     const hold = this.hold ?? (await this.acquireSchema());
+    if (boundEpoch !== undefined && this.catalog.schemaEpoch !== boundEpoch) throw new StaleSchemaError(boundEpoch, this.catalog.schemaEpoch);
     await this.keepAlive(hold);
     let next: Awaited<ReturnType<MetaRpc["stageDdl"]>>;
     try {

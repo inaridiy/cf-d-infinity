@@ -312,6 +312,7 @@ it.each(["batch", "exec", "1 文ずつ"])("全ての接続が起動時に同じ�
       `CREATE INDEX IF NOT EXISTS a${i}_k ON a${i} (k)`,
     ]),
     "INSERT OR IGNORE INTO a1 VALUES (1, 'x', 1)",
+    "CREATE TABLE IF NOT EXISTS copy AS SELECT * FROM a1",
   ];
   const connect = () => new D1Database(new EngineExecutor(c.newWorker(), { runtime: c.rt }));
   await c.run(
@@ -330,8 +331,8 @@ it.each(["batch", "exec", "1 文ずつ"])("全ての接続が起動時に同じ�
         }),
       );
       expect(outcomes).toEqual(outcomes.map(() => "ok"));
-      const row = await connect().prepare("SELECT (SELECT count(*) FROM sqlite_master) AS objects, (SELECT count(*) FROM a1) AS n").first();
-      expect(row).toEqual({ objects: 8, n: 1 });
+      const row = await connect().prepare("SELECT (SELECT count(*) FROM sqlite_master) AS objects, (SELECT count(*) FROM a1) AS n, (SELECT count(*) FROM copy) AS copied").first();
+      expect(row).toEqual({ objects: 9, n: 1, copied: 1 });
     })(),
   );
 }, 60_000);

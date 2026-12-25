@@ -757,11 +757,21 @@ export interface BoundDeleteStmt {
   readonly ftsContent?: FtsContentSource;
 }
 
+/** 表を作り、SELECT の行を入れる。source がないのは、束縛した版に同じ名前がある時。mutation を適用すれば、断るか何もしないかになる。 */
+export interface BoundCreateTableAsStmt {
+  readonly kind: "create_table_as";
+  readonly mutation: Extract<CatalogDdlMutation, { readonly kind: "create_table" }>;
+  readonly source?: LogicalPlan;
+  /** 列ごとに、値を親和性で変えずに入れるか。SQLite が型を NUM と書きながら、REAL を整数に直さずに入れる列。 */
+  readonly verbatim?: readonly boolean[];
+}
+
 export type BoundStatement =
   | { readonly kind: "query"; readonly plan: LogicalPlan }
   | { readonly kind: "ddl"; readonly mutation: CatalogDdlMutation }
   /** 受けるだけの保守の文 (maintenance-statements.ts)。vacuum は取引の中で誤りになる。 */
   | { readonly kind: "maintenance"; readonly vacuum: boolean }
+  | BoundCreateTableAsStmt
   | BoundInsertStmt
   | BoundUpdateStmt
   | BoundDeleteStmt
@@ -1003,7 +1013,7 @@ function armColumnOfOutput(c: OutputColumn): ArmColumn {
 }
 
 function armColumnOfExpr(e: BoundExpr): ArmColumn {
-  return { affinity: exprAffinity(e), typeMask: exprTypeMask(e), collation: exprCollationInfo(e) };
+  return { affinity: exprAffinity(e), typeMask: exprTypeMask(e), collation: exprCollationInfo(e), isCast: e.kind === "cast" };
 }
 
 /** ORDER BY / LIMIT (行を選ぶだけで列を変えない) を剥がす。 */
@@ -1019,19 +1029,32 @@ function subqueryArms(plan: LogicalPlan): ArmColumn[][] {
   if (top.kind === "compound") return [...subqueryArms(top.left), ...subqueryArms(top.right)];
   if (top.kind === "recursive") return [top.input, ...top.arms].flatMap(subqueryArms);
   if (top.kind === "values" && top.rows.length > 0) return top.rows.map((r) => r.map(armColumnOfExpr));
-  return [plan.schema.map(armColumnOfOutput)];
+  const result = top.kind === "distinct" ? top.input : top;
+  return [plan.schema.map((c, i) => ({ ...armColumnOfOutput(c), isCast: result.kind === "project" && result.exprs[i]?.kind === "cast" }))];
 }
 
-/** 表の列になる名前の並び。大文字小文字を区別せずに重なるものへ番号を付ける (SQLite の sqlite3ColumnsFromExprList)。 */
+/** 最左の腕が CAST の複合問い合わせの、数値の列か (SQLITE_AFF_FLEXNUM)。この列に入る REAL は、整数の値でも REAL のまま残る。 */
+export function isFlexNum(plan: LogicalPlan, index: number): boolean {
+  const arms = subqueryArms(plan).map((arm) => arm[index]!);
+  return arms.length > 1 && arms[0]!.isCast === true && compoundColumnAffinity(arms) === "NUMERIC";
+}
+
+/**
+ * 表の列になる名前の並び。大文字小文字を区別せずに重なるものへ番号を付け、true と false は `column番号` に替える
+ * (SQLite の sqlite3ColumnsFromExprList)。同じ名前が 5 つ以上あると SQLite は番号を乱数で選ぶが、ここは続きの番号にする。
+ */
 export function uniqueColumnNames(names: readonly string[]): string[] {
   const used = new Set<string>();
-  return names.map((name) => {
-    let unique = name;
-    for (let n = 1; used.has(asciiFold(unique)); n++) unique = `${unique.replace(/(?<=.):\d*$/, "")}:${n}`;
+  return names.map((name, i) => {
+    let unique = /^(true|false)$/i.test(name) ? `column${i + 1}` : name;
+    for (let n = 1; used.has(asciiFold(unique)); n++) unique = `${unique.replace(/:\d*$/, "")}:${n}`;
     used.add(asciiFold(unique));
     return unique;
   });
 }
+
+/** 式から作る列に SQLite が付ける、型の名前 (sqlite3StdType)。 */
+export const AFFINITY_NAMES: Readonly<Record<Affinity, string>> = { INTEGER: "INT", REAL: "REAL", NUMERIC: "NUM", TEXT: "TEXT", BLOB: "BLOB" };
 
 /**
  * 導出表 (FROM の副問い合わせ・CTE) の列として外から見た出力列 (SQLite の sqlite3SubqueryColumnTypes)。

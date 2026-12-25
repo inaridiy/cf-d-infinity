@@ -1019,8 +1019,9 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
     return this.staged ? snapshot(this.staged) : this.published;
   }
 
-  async stageDdl(op: CatalogDdlMutation): Promise<CatalogSnapshot> {
+  async stageDdl(op: CatalogDdlMutation, boundEpoch?: number): Promise<CatalogSnapshot> {
     if (this.closed) throw new SqlError("transaction is closed");
+    if (boundEpoch !== undefined && this.catalog.schemaEpoch !== boundEpoch) throw new StaleSchemaError(boundEpoch, this.catalog.schemaEpoch);
     if (this.readOnly) throw new SqlError("attempt to write in a read-only transaction");
     const next = this.client.stageCatalog(this.staged, op);
     if (!next) return this.catalog;

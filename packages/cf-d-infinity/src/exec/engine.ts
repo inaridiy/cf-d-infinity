@@ -23,7 +23,7 @@ import {
   formatPhysicalPlan,
   type BoundStatement,
 } from "../sql/plan";
-import { executeDelete, executeInsert, executeUpdate } from "./dml";
+import { executeCreateTableAs, executeDelete, executeInsert, executeUpdate } from "./dml";
 import { collectPlanRows, type ExecRuntime } from "./operators";
 import { Unit, type Position, type UnitFaults } from "./unit-retry";
 
@@ -293,13 +293,22 @@ export class SqlEngine {
     offset: number,
     unit: Unit | null,
   ): Promise<{ result: SqlQueryResult; paramCount: number }> {
-    const { stmt, paramCount, catalog } = this.activeTxn
-      ? await this.bind(ast, this.activeTxn.catalog, (fresh, held) => {
-          throw new StaleSchemaError(held, fresh);
-        })
-      : await this.bind(ast, await this.client.getCatalog());
-    const own = paramCount === 0 && offset === 0 ? params : params.slice(offset, offset + paramCount);
-    return { result: await this.executeBound(stmt, own, catalog, unit), paramCount };
+    for (;;) {
+      const txn = this.activeTxn;
+      const { stmt, paramCount, catalog } = txn
+        ? await this.bind(ast, txn.catalog, (fresh, held) => {
+            throw new StaleSchemaError(held, fresh);
+          })
+        : await this.bind(ast, await this.client.getCatalog());
+      const own = paramCount === 0 && offset === 0 ? params : params.slice(offset, offset + paramCount);
+      try {
+        return { result: await this.executeBound(stmt, own, catalog, unit), paramCount };
+      } catch (e) {
+        // まだ何も読み書きしていない取引が、最初の DDL で最新の版に進んだ。以後は進まないので、束縛し直すのは 1 度で済む。
+        if (stmt.kind === "create_table_as" && e instanceof StaleSchemaError && txn && txn.catalog.schemaEpoch !== catalog.schemaEpoch) continue;
+        throw e;
+      }
+    }
   }
 
   private async bind(
@@ -355,6 +364,9 @@ export class SqlEngine {
     const optOpts = this.getOptOptions(params);
     if (stmt.kind === "explain") {
       return this.formatExplain(stmt.inner, params);
+    }
+    if (stmt.kind === "create_table_as" && stmt.source) {
+      return this.formatExplain({ kind: "query", plan: stmt.source }, params);
     }
     if (stmt.kind === "query") {
       const optLogical = optimizeLogicalPlan(stmt.plan, optOpts);
@@ -456,6 +468,23 @@ export class SqlEngine {
         else if (unit) await unit.runDdl(stmt.mutation, (op, requestId) => this.client.executeDdl(op, { requestId }));
         else await this.client.executeDdl(stmt.mutation);
         return { columns: [], rows: [] };
+      }
+
+      case "create_table_as": {
+        const optOpts = this.getOptOptions(params);
+        if (this.activeTxn) {
+          await executeCreateTableAs(stmt, this.activeTxn, bound, params, optOpts);
+          return { columns: [], rows: [] };
+        }
+        const txn = await this.beginBound(bound, false, unit?.lockKeys);
+        try {
+          await executeCreateTableAs(stmt, txn, bound, params, optOpts);
+          this.recordCommitTs((await txn.commit()).commitTs);
+          return { columns: [], rows: [] };
+        } catch (err) {
+          await txn.rollback().catch(() => {});
+          throw err;
+        }
       }
 
       case "maintenance":
