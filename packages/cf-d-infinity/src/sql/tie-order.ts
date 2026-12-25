@@ -82,15 +82,22 @@ function tieBroken(sort: Sort): Sort {
 }
 
 /**
- * 並べ替えが行を 1 つの順に決めているか: 入力が 1 つの表の行そのもので、項がその表の主キーの全列を (主キーの照合で) 含む。
- * このパスを通った並べ替えは、1 つの表を読むものなら必ずそうなっている。そのとき、上の LIMIT が残す行は、
- * どの読み方で評価しても同じである。
+ * 並びの項が、入力の行を 1 つの順に決めているか: 入力が 1 つの表の行そのもので、項がその表の主キーの全列を (主キーの照合で)
+ * 含む。項は、入力の列を指す式。
+ */
+export function keyOrdered(input: LogicalPlan, orderBy: readonly OrderByItem[]): boolean {
+  const scan = scanOfRows(input);
+  if (!scan) return false;
+  const written = orderBy.map((o) => (o.expr.kind === "col" && !o.expr.outerDepth ? slotOfOutput(input, o.expr.index) : undefined));
+  return scan.table.pkColumns.every((pk) => orderBy.some((o, i) => written[i] === pk.slotIndex && o.collation === pk.collation));
+}
+
+/**
+ * 並べ替えが行を 1 つの順に決めているか。このパスを通った並べ替えは、1 つの表を読むものなら必ずそうなっている。
+ * そのとき、上の LIMIT が残す行は、どの読み方で評価しても同じである。
  */
 export function orderDecidesRows(sort: Sort): boolean {
-  const scan = scanOfRows(sort.input);
-  if (!scan) return false;
-  const written = sort.orderBy.map((o) => (o.expr.kind === "col" && !o.expr.outerDepth ? slotOfOutput(sort.input, o.expr.index) : undefined));
-  return scan.table.pkColumns.every((pk) => sort.orderBy.some((o, i) => written[i] === pk.slotIndex && o.collation === pk.collation));
+  return keyOrdered(sort.input, sort.orderBy);
 }
 
 /** 計画の出力が 1 つの表の行そのもの (射影・条件・導出表・LIMIT・並べ替えだけを通した走査) なら、その走査。 */

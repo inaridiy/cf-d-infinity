@@ -489,6 +489,20 @@ export function aggCallEquals(a: BoundAggCall, b: BoundAggCall): boolean {
   return a.args.every((arg, i) => exprEquals(arg, b.args[i]!));
 }
 
+/**
+ * 計画が、その計画の外の行を参照するか。計画の中の副問い合わせが、計画の中の行を参照するだけ (相関が中で終わる) なら偽。
+ * planHasOuterRef は、相関副問い合わせを 1 つでも含めば真になる (式の `correlated` を見る) ので、これとは違う。
+ * 式の中の副問い合わせを 1 段入るごとに、外側への深さは 1 つ深くなる。導出表は深さを変えない。
+ */
+export function planReachesOutside(plan: LogicalPlan, depth = 0): boolean {
+  let found = false;
+  mapPlanExprsAtDepth(plan, depth, (e) => {
+    found ||= someExpr(e, (n) => (n.kind === "col" ? (n.outerDepth ?? 0) > depth : "query" in n && planReachesOutside(n.query, depth + 1)));
+    return e;
+  });
+  return found;
+}
+
 /** Plan が外側スコープ参照を持つか判定 (相関サブクエリ検出)。 */
 export function planHasOuterRef(plan: LogicalPlan): boolean {
   switch (plan.kind) {

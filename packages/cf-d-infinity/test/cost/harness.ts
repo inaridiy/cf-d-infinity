@@ -194,6 +194,12 @@ export function answerDiff(
     if ("error" in want && "error" in got) return null;
     return `SQLite: ${"error" in want ? want.error : `${want.rows.length} rows`}, D∞: ${"error" in got ? got.error : `${got.rows.length} rows`}`;
   }
+  if (stmt.sameColumns) {
+    const [first, ...rest] = got.rows[0] ?? [];
+    const text = (v: SqlValue | undefined) => (v == null ? "NULL" : String(v.value));
+    if (got.rows.length !== 1 || rest.some((v) => text(v) !== text(first))) return `同じ CTE の参照が、違う行を見た: ${(got.rows[0] ?? []).map(text).join(", ")}`;
+    return text(first) === text(want.rows[0]?.[0]) ? null : `行の数: SQLite ${text(want.rows[0]?.[0])}, D∞ ${text(first)}`;
+  }
   if (stmt.perRow) {
     // どの行を返すかは決まっていない。行の数と、返した行ごとの値を確かめる。
     if (want.rows.length !== got.rows.length) return `行の数: SQLite ${want.rows.length}, D∞ ${got.rows.length}`;

@@ -14,7 +14,7 @@ import { UnsupportedError } from "../../src/errors";
 import { SqliteOracle } from "../oracle/sqlite-oracle";
 import { InMemTxnClient, buildRandomRegionSpans } from "../sim/inmem-txn";
 import { SeededRng } from "../sim/virtual-runtime";
-import { Draws, ddlOf, generatePerRowStatement, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
+import { Draws, ddlOf, generateCteTwiceStatement, generatePerRowStatement, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
 import { CostBed, answerDiff, sqliteVerdict, type Layout, type Measure, type Mode, type Outcome } from "./harness";
 
 export interface Options {
@@ -152,7 +152,9 @@ const modeOf = (stmt: Stmt): Mode => (stmt.kind === "select" ? "auto" : "rollbac
 const statementAt = (schema: Schema, seed: number, index: number) => generateStatement(new Draws(new SeededRng(seed * 100_003 + index)), schema, index);
 /** 返す行が決まっていない導出表の上の、行ごとの値の文。ほかの文の乱数と混ぜないので、足しても元の文の並びは変わらない。 */
 const perRowAt = (schema: Schema, seed: number, index: number) => generatePerRowStatement(new Draws(new SeededRng(seed * 100_019 + index + 5_000_000)), schema, index);
-/** seed ごとに流す、行ごとの値の文の数。 */
+/** 同じく、どの行を返すかが決まっていない CTE を何か所かで読む文。 */
+const cteTwiceAt = (schema: Schema, seed: number, index: number) => generateCteTwiceStatement(new Draws(new SeededRng(seed * 100_043 + index + 9_000_000)), schema, index);
+/** seed ごとに流す、行ごとの値の文と、CTE を何か所かで読む文の数 (それぞれ)。 */
 const PER_ROW_STATEMENTS = 12;
 
 interface Beds {
@@ -283,12 +285,12 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
   const beds = await buildBeds(schema, opts, layout, seed);
   try {
     // 行ごとの値の文。費用は数えず、答えの性質だけを、小さい表と大きい表で確かめる。
-    for (let index = 0; index < PER_ROW_STATEMENTS; index++) {
-      const stmt = perRowAt(schema, seed, index);
+    for (let index = 0; index < PER_ROW_STATEMENTS * 2; index++) {
+      const stmt = index % 2 ? cteTwiceAt(schema, seed, index) : perRowAt(schema, seed, index);
       for (const bed of [beds.small, beds.large]) {
         const got = await bed.measure(stmt.sql, "auto");
         const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "auto"), got.outcome, (sql, params) => bed.oracle.run(sql, params).rows);
-        if (diff) report.findings.push({ kind: "answer", cause: "per-row", seed, index, sql: stmt.sql, tags: stmt.tags, detail: `詰め物 ${bed.n} 行: ${diff}` });
+        if (diff) report.findings.push({ kind: "answer", cause: stmt.perRow ? "per-row" : "cte-twice", seed, index, sql: stmt.sql, tags: stmt.tags, detail: `詰め物 ${bed.n} 行: ${diff}` });
       }
     }
     const clean: { stmt: Stmt; alone: Measure }[] = [];
@@ -391,7 +393,7 @@ export async function runAnswers(seed: number, statements: number): Promise<stri
   const engine = new SqlEngine(client);
   const oracle = new SqliteOracle();
   const problems: string[] = [];
-  const both = async (stmt: Pick<Stmt, "sql" | "ordered" | "perRow">, label: string) => {
+  const both = async (stmt: Pick<Stmt, "sql" | "ordered" | "perRow" | "sameColumns">, label: string) => {
     let want: Outcome;
     let got: Outcome;
     try {
@@ -420,6 +422,7 @@ export async function runAnswers(seed: number, statements: number): Promise<stri
       const label = `seed ${seed} の ${index} 番目 (${index >= statements >> 1 ? "取引の中" : "単独"})`;
       // 5 文に 1 度、返す行が決まっていない導出表の上の、行ごとの値の文も流す。
       if (index % 5 === 4) await both(perRowAt(schema, seed, index), `${label} の行ごとの値`);
+      if (index % 5 === 2) await both(cteTwiceAt(schema, seed, index), `${label} の、何か所かで読む CTE`);
       await both(stmt, label);
       if (stmt.kind === "select") continue;
       const table = /\b(?:INTO|UPDATE|FROM) (t[1-9])\b/.exec(stmt.sql)![1]!;

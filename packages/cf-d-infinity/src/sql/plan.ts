@@ -359,14 +359,22 @@ interface RecursiveSpec<P> {
 }
 
 /**
- * 乱数を含む CTE の中身。文の中で 1 度だけ実行し、`key` の同じ節 (同じ CTE の別の参照) は覚えた行を読む。SQLite も、2 度以上
- * 読まれる CTE は一時表に書く。参照ごとに実行すると、`WITH pick AS (SELECT id FROM t ORDER BY random() LIMIT 1)` を 2 か所で
- * 読む文が、別々の行を見てしまう。乱数のない CTE は何度実行しても同じなので、この節を挟まず、条件を中へ下ろせるままにする。
+ * 文の中で 1 度だけ実行する CTE の中身。`key` の同じ節 (同じ CTE の別の参照) は、覚えた行を読む。SQLite も、2 度以上読まれる
+ * CTE は一時表に書く。参照ごとに実行すると、別々の行を見てしまう CTE に挟む:
+ * - 乱数を含む CTE: `WITH pick AS (SELECT id FROM t ORDER BY random() LIMIT 1)` を 2 か所で読む文
+ * - 読む順で行が変わりうる中身 (残す行の決まらない LIMIT、同じ順位の行の順で値が変わる窓関数。cte-rows.ts) を持ち、
+ *   2 か所以上で読まれる CTE (`uses`): 参照ごとに読む列が違うと別の索引を読み、違う行を選ぶ
+ * 何度実行しても同じ行になる CTE には挟まず、条件を中へ下ろせるままにする。
  */
 export interface Shared<P> {
   readonly kind: "shared";
   readonly key: number;
   readonly input: P;
+  /**
+   * この CTE を読む場所の数 (束縛が進むと増える。同じ CTE の節が 1 つの数え役を分け合う)。持っていて 1 か所だけなら、
+   * 参照ごとの食い違いは起きないので、flatten がこの節を外す。乱数の CTE は持たない (1 か所でも 1 度だけ実行する)。
+   */
+  readonly uses?: { count: number };
   readonly schema: readonly OutputColumn[];
 }
 

@@ -278,6 +278,10 @@ export interface Stmt {
    * 返した行ごとの性質を確かめる: 1 列目の値 (その行の鍵) を `check` の `?1` に渡して求め直した値が、最後の列と同じである。
    */
   perRow?: { check: string };
+  /**
+   * 1 行を返し、その列が全部同じ値でなければならない文 (同じ CTE を何か所かで読んで数えたもの)。最初の列は SQLite とも比べる。
+   */
+  sameColumns?: boolean;
   tags: string[];
   draws: number[];
 }
@@ -925,6 +929,47 @@ class Gen {
     return { ...this.done(sql, "select", false), perRow: { check } };
   }
 
+  /**
+   * どの行を返すかが決まっていない CTE を、1 つの文の何か所かで読む。SQLite は 2 度以上読まれる CTE を 1 度だけ評価するので、
+   * どの参照も同じ行を見る: v の行は、v の中に自分と同じ鍵の行を持ち、鍵で自分と結合すれば 1 行ずつになる。
+   * 参照ごとに評価すると、読む列が違う参照は別の索引を読み、違う行を選ぶ。
+   */
+  cteTwice(): Stmt {
+    const d = this.d;
+    this.tag("cte-twice");
+    const t = this.anyTable();
+    const [x, y, z] = [this.alias(), this.alias(), this.alias()];
+    const n = 5 + d.int(28);
+    const where = d.pick(["", "", ` WHERE ${z}.c >= 0`, ` WHERE ${z}.v IS NOT NULL`]);
+    // 中身の中で終わる相関 (CTE の外には届かない)。行ごとの件数を付けた 1 ページ、子を持つ行だけの 1 ページ。
+    const inner = this.alias();
+    const counted = `(SELECT count(*) FROM ${t.name} ${inner} WHERE ${inner}.g = ${z}.g) AS cnt`;
+    const having = `EXISTS (SELECT 1 FROM ${t.name} ${inner} WHERE ${inner}.c = ${z}.c)`;
+    const body = d.pick([
+      () => `SELECT ${z}.* FROM ${t.name} ${z}${where} LIMIT ${n}`,
+      () => `SELECT ${z}.* FROM ${t.name} ${z}${where} LIMIT ${n} OFFSET ${d.int(40)}`,
+      () => `SELECT ${z}.* FROM ${t.name} ${z}${where} ORDER BY ${z}.${d.pick(["g", "s DESC"])} LIMIT ${n}`,
+      // 並べ替えが行を 1 つの順に決めない結合の上の LIMIT。
+      () => `SELECT ${z}.* FROM ${t.name} ${z} JOIN (SELECT 1 AS one) o ON o.one = 1${where} ORDER BY ${z}.g LIMIT ${n}`,
+      () => `SELECT ${z}.*, ${counted} FROM ${t.name} ${z}${where} LIMIT ${n}`,
+      () => `SELECT ${z}.* FROM ${t.name} ${z} WHERE ${having} LIMIT ${n}`,
+      // 乱数の順。相関副問い合わせがあっても、1 度だけ評価する。
+      () => `SELECT ${z}.*, ${counted} FROM ${t.name} ${z} ORDER BY random() LIMIT ${n}`,
+      () => `SELECT ${z}.* FROM ${t.name} ${z} WHERE ${having} ORDER BY random() LIMIT ${n}`,
+      // 同じ順位の行に番号を振る窓関数。
+      () => `SELECT * FROM (SELECT ${z}.*, row_number() OVER (PARTITION BY ${z}.c % 8 ORDER BY ${z}.g) AS r FROM ${t.name} ${z}${where}) WHERE r <= 2`,
+      () => `SELECT * FROM (SELECT ${z}.*, row_number() OVER (ORDER BY ${z}.s) AS r FROM ${t.name} ${z}${where}) WHERE r <= ${n}`,
+    ])();
+    const same = t.pkCols.map((c) => `${y}.${c} = ${x}.${c}`).join(" AND ");
+    // 片方の参照だけが、鍵のほかの列を読む (2 つの参照で、読む列が分かれる)。
+    const reads = `length(coalesce(${x}.w, '')) + length(coalesce(${x}.n, '')) >= 0`;
+    const sql =
+      `WITH v AS (${body}) SELECT (SELECT count(*) FROM v), ` +
+      `(SELECT count(*) FROM v ${x} WHERE ${reads} AND EXISTS (SELECT 1 FROM v ${y} WHERE ${same})), ` +
+      `(SELECT count(*) FROM v ${x} JOIN v ${y} ON ${same} WHERE ${reads})`;
+    return { ...this.done(sql, "select", false), sameColumns: true };
+  }
+
   done(text: string, kind: Stmt["kind"], ordered: boolean, earlyStop?: Stmt["earlyStop"]): Stmt {
     // 手元の SQLite (3.51 系) は、WHERE の EXISTS を結合に直すとき OFFSET を読み飛ばさない誤りがある。その組合せは作らない。
     const sql = / EXISTS \(/.test(text) ? text.replace(/ OFFSET \d+$/, "") : text;
@@ -935,6 +980,11 @@ class Gen {
 /** 返す行が決まっていない導出表の上の、行ごとの値の文 (Stmt.perRow)。ほかの文とは別に作る (乱数の列を混ぜない)。 */
 export function generatePerRowStatement(d: Draws, schema: Schema, serial: number): Stmt {
   return new Gen(d, schema, serial).perRow();
+}
+
+/** どの行を返すかが決まっていない CTE を、何か所かで読む文 (Stmt.sameColumns)。 */
+export function generateCteTwiceStatement(d: Draws, schema: Schema, serial: number): Stmt {
+  return new Gen(d, schema, serial).cteTwice();
 }
 
 /** 文を 1 つ作る。serial は、新しく入れる行の鍵を文ごとに変えるための番号。 */

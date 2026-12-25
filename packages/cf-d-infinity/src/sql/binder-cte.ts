@@ -14,7 +14,7 @@ import { asciiFold } from "../value";
 import {
   astContainsAggregate,
   extractKeywords,
-  planHasOuterRef,
+  planReachesOutside,
   unwrapSchemaObject,
   type BindScope,
   type BindState,
@@ -32,6 +32,7 @@ import {
 } from "./binder-query";
 import { astContainsWindow } from "./binder-window";
 import { planIsVolatile } from "./connection-funcs";
+import { rowsVaryByReference } from "./cte-rows";
 import { dropJsonSubtype } from "./json-subtype";
 import type { Node } from "./parser";
 import { colRefOfOutput, derivedTableColumns, type LogicalPlan, type OutputColumn } from "./plan";
@@ -51,6 +52,8 @@ export class CteDef {
   /** 束縛の途中なら、自分への参照がなる誤り。 */
   private busy: string | null = null;
   private sharedKey: number | undefined;
+  /** この CTE を読む場所の数 (Shared.uses)。 */
+  private readonly uses = { count: 0 };
   /** 再帰の腕を束縛している間、作業表として読む FROM の項。 */
   private working: { readonly at: ReadonlySet<Node>; readonly workId: number; readonly columns: readonly OutputColumn[] } | null =
     null;
@@ -74,17 +77,29 @@ export class CteDef {
     this.busy = "circular reference";
     try {
       const plan = this.bindBody(outerScopes);
-      return { kind: "subquery_scan", input: this.shareIfVolatile(dropJsonSubtype(plan)), alias, schema: derivedTableColumns(plan, alias) };
+      return { kind: "subquery_scan", input: this.shareAcrossReferences(dropJsonSubtype(plan)), alias, schema: derivedTableColumns(plan, alias) };
     } finally {
       this.busy = null;
     }
   }
 
-  /** 外側の行に依る CTE は、その行ごとに中身が変わるので、覚えない。 */
-  private shareIfVolatile(input: LogicalPlan): LogicalPlan {
-    if (!planIsVolatile(input) || planHasOuterRef(input)) return input;
+  /**
+   * 不変条件: 1 つの文の中で、この CTE のどの参照も同じ行を見る。参照ごとに実行すると違う行になりうる中身は、文の中で
+   * 1 度だけ実行する (plan.ts の Shared)。
+   * - 乱数を含む中身: いつも。
+   * - 読む順で行が変わりうる中身 (残す行の決まらない LIMIT、同じ順位の行の順で値が変わる窓関数。cte-rows.ts): 2 か所以上で
+   *   読まれるときだけ。1 か所なら食い違いは起きないので、束縛が終わった後に flatten が節を外す。
+   * CTE の外の行を参照する中身は、その行ごとに変わるので、覚えない。相関が中身の中で終わる副問い合わせ (行ごとの件数など) は、
+   * 外の行に依らないので、ここには当たらない。
+   */
+  private shareAcrossReferences(input: LogicalPlan): LogicalPlan {
+    if (planReachesOutside(input)) return input;
+    const volatile = planIsVolatile(input);
+    if (!volatile && !rowsVaryByReference(input)) return input;
     this.sharedKey ??= this.state.allocWorkId();
-    return { kind: "shared", key: this.sharedKey, input, schema: input.schema };
+    if (volatile) return { kind: "shared", key: this.sharedKey, input, schema: input.schema };
+    this.uses.count++;
+    return { kind: "shared", key: this.sharedKey, input, uses: this.uses, schema: input.schema };
   }
 
   private bindBody(outerScopes: readonly BindScope[]): LogicalPlan {
