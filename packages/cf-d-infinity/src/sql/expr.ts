@@ -685,6 +685,7 @@ export async function evalExprAsync(
         nextOuter,
         1,
         expr.correlated,
+        expr.rebind,
       );
       if (rows.length === 0) return null;
       return rows[0]![expr.column ?? 0] ?? null;
@@ -698,6 +699,7 @@ export async function evalExprAsync(
         nextOuter,
         1,
         expr.correlated,
+        expr.rebind,
       );
       const exists = rows.length > 0;
       return sqlInt((expr.negated ? !exists : exists) ? 1n : 0n);
@@ -711,6 +713,7 @@ export async function evalExprAsync(
         nextOuter,
         undefined,
         expr.correlated,
+        expr.rebind,
       );
       if (rows.length === 0) return sqlInt(expr.negated ? 1n : 0n);
       // 行値なら 2 列以上。列ごとの比較の AND を取り、どれか 1 つでも「違う」なら、NULL があってもその行は当たらない。

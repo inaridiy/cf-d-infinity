@@ -75,6 +75,7 @@ import { isEvalError } from "../sql/fallible";
 import { castToRealValue } from "../sql/functions";
 import { jsonTableRows } from "../sql/json";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
+import { bindOuterComparisons } from "../sql/outer-binding";
 import { dedupeSortedKeys, normalizeSpans } from "../sql/optimizer-spans";
 import type { JoinLookupTarget, KeyOrderReadBound, LogicalPlan, OrderByItem, PhysicalPlan, V2CoprocessorPlan } from "../sql/plan";
 import { MAX_REGION_CONCURRENCY } from "../txn/fan-out";
@@ -107,6 +108,11 @@ export interface ExecRuntime {
   readonly maxMemoryBytes?: number;
   /** 文の中で 1 度だけ実行するものの結果。相関のない副問い合わせは計画で、乱数を含む CTE は番号 (`Shared.key`) で引く。 */
   readonly uncorrelatedCache?: Map<LogicalPlan | number, UncorrelatedCacheEntry>;
+  /**
+   * 計画の走査が、この実行だけが知る入力 (分散問い合わせの Exchange の段) に結び付いている。副問い合わせを評価のときに
+   * 計画し直すと、その入力にない走査が現れるので、渡された物理計画だけを使う。
+   */
+  readonly fixedPlans?: boolean;
   /** 再帰 CTE の腕が読む作業表の行 (`workId` ごと)。 */
   readonly workTables?: ReadonlyMap<number, readonly SqlValue[][]>;
   /** 再帰 CTE の腕の中で、展開をまたいで使い回すもの (計画の節ごとのハッシュ表や行)。 */
@@ -123,6 +129,7 @@ export function buildEvalContext(rt: ExecRuntime): EvalContext {
       outerRows: readonly (readonly SqlValue[])[],
       maxRows?: number,
       correlated = false,
+      rebind = false,
     ): Promise<SqlValue[][]> {
       if (!correlated) {
         const hit = cache.get(query);
@@ -133,14 +140,15 @@ export function buildEvalContext(rt: ExecRuntime): EvalContext {
           }
         }
       }
-      const plan =
-        physical ??
-        optimizeAndPlan(query, {
-          ...rt.optOptions,
-          params: rt.params,
-          nowMs: rt.nowMs,
-          maxMemoryBytes: rt.maxMemoryBytes,
-        });
+      const planOptions = { ...rt.optOptions, params: rt.params, nowMs: rt.nowMs, maxMemoryBytes: rt.maxMemoryBytes };
+      // 外側の値が分かったので、内側の列との比較を定数にして計画し直す。範囲の条件も索引の区間になる。
+      // 物理計画を持たない相関副問い合わせ (UPDATE の SET や RETURNING の中) は、もともと評価のたびに計画している。
+      // 分散問い合わせの Reduce は、計画の走査を Exchange の段に対応させてあるので、決まった物理計画から外れてはならない
+      // (`fixedPlans`)。
+      const bind = !rt.fixedPlans && !rt.optOptions?.disableOptimizations && (rebind || (correlated && !physical));
+      const plan = bind
+        ? optimizeAndPlan(bindOuterComparisons(query, { params: rt.params, nowMs: rt.nowMs, outerRows }), planOptions)
+        : (physical ?? optimizeAndPlan(query, planOptions));
       const subRt: ExecRuntime = {
         ...rt,
         outerRows,

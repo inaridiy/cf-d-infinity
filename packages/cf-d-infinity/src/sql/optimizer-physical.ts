@@ -41,6 +41,7 @@ import {
   splitConjuncts,
   type OptimizeOptions,
 } from "./optimizer-logical";
+import { hasBindableOuterRange } from "./outer-binding";
 import { indexVisibleToQueries } from "./index-states";
 import { indexKeySpecs, indexUnionOf, MAX_SLOT_RUNS, selectAccessPathForScan, selectLookupAccessForJoin, type OrderHint } from "./optimizer-spans";
 
@@ -564,7 +565,10 @@ function orderedScanOf(plan: LogicalPlan, colIdx: number): { scan: ScanPlan; slo
 function attachPhysicalSubqueries(expr: BoundExpr, opts: OptimizeOptions): BoundExpr {
   return mapExpr(expr, (e) => {
     if (e.kind === "scalar_subquery" || e.kind === "exists_subquery" || e.kind === "in_subquery") {
-      return { ...e, physical: optimizeAndPlan(e.query, opts) };
+      const physical = optimizeAndPlan(e.query, opts);
+      // 内側の列と外側の値の範囲の比較は、外側の値が分かる評価のときに計画し直せば、索引の区間になる。
+      const rebind = !opts.disableOptimizations && e.correlated && hasBindableOuterRange(e.query);
+      return rebind ? { ...e, physical, rebind } : { ...e, physical };
     }
     return e;
   });
