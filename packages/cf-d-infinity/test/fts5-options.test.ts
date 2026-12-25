@@ -62,8 +62,6 @@ describe("CREATE VIRTUAL TABLE ... USING fts5(...) の引数", () => {
     expect([...refused].sort()).toMatchInlineSnapshot(`
       [
         "unsupported: fts5 option "columnsize"",
-        "unsupported: fts5 option "content"",
-        "unsupported: fts5 option "content_rowid"",
         "unsupported: fts5 option "detail"",
         "unsupported: fts5 option "locale"",
         "unsupported: fts5 option "prefix"",

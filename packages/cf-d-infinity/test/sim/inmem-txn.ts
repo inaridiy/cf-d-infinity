@@ -705,6 +705,10 @@ export class InMemTxnClient implements TxnClient {
         return this.snapshotCatalog();
       }
 
+      case "renew_table":
+        // 取引の中でだけ使う (stageDdl)。
+        throw new Error("renew_table outside a transaction");
+
       case "rename_table": {
         const oldFolded = asciiFold(ddlOp.oldName);
         const newFolded = asciiFold(ddlOp.newName);

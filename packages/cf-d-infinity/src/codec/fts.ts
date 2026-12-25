@@ -6,6 +6,8 @@
 //   - `0x01` (posting): `f | tableId(4B) | 0x01 | encText(term) | encInt(rowid)` -> LEB128 位置配列
 //   - `0x02` (doclen):  `f | tableId(4B) | 0x02 | encInt(rowid)` -> LEB128 総トークン数 (0 長は欠損)
 //   - `0x03` (stats):   `f | tableId(4B) | 0x03 | stripe(1B)` -> BigInt64 BE (docCount, totalTokens)
+//   - `0x04` (terms):   `f | tableId(4B) | 0x04 | encInt(rowid)` -> 行の語の一覧 (contentless_delete=1 の表だけ)
+// - 列の値を持たない表 (`content=`) では、doclen が索引にある行の一覧を兼ねるので、0 長でも書く。
 // - ストライプは `slot16Of(sqlInt(rowid), "BINARY") & 15` を使い、Worker 間の連番 rowid 衝突を避ける。
 
 import type { FtsTableSpec, KeySpan, TableSchema, TxnHandle, WriteOp } from "../contracts/phase1";
@@ -28,6 +30,7 @@ import {
 export const FTS_SUBKIND_POSTING = 0x01;
 export const FTS_SUBKIND_DOCLEN = 0x02;
 export const FTS_SUBKIND_STATS = 0x03;
+export const FTS_SUBKIND_TERMS = 0x04;
 export const FTS_STATS_STRIPES = 16;
 
 // 資源上限 (規則 4 例外、`docs/overview.md` に明記)。
@@ -174,6 +177,41 @@ export function encodeFtsDoclenKey(tableId: number, rowid: bigint): Uint8Array {
   return concatBytes([encodeFtsHeader(tableId, FTS_SUBKIND_DOCLEN), encodeKeyValue(sqlInt(rowid))]);
 }
 
+/** 索引にある行の一覧として走査する、doclen の全区間。キーは rowid の昇順。 */
+export function encodeFtsDoclenSpan(tableId: number): KeySpan {
+  return prefixSpan(encodeFtsHeader(tableId, FTS_SUBKIND_DOCLEN));
+}
+
+export function decodeFtsDoclenKeyRowid(key: Uint8Array): bigint {
+  const { value } = decodeKeyValue(key, FTS_KEY_HEADER_LEN);
+  if (value === null || value.tag !== "int") throw new Error("corrupted FTS5 doclen key rowid");
+  return value.value;
+}
+
+function encodeFtsTermsKey(tableId: number, rowid: bigint): Uint8Array {
+  return concatBytes([encodeFtsHeader(tableId, FTS_SUBKIND_TERMS), encodeKeyValue(sqlInt(rowid))]);
+}
+
+function encodeFtsTermsValue(terms: readonly Uint8Array[]): Uint8Array {
+  return concatBytes(
+    terms.flatMap((term) => {
+      const len: number[] = [];
+      pushVaruint(len, term.length);
+      return [Uint8Array.from(len), term];
+    }),
+  );
+}
+
+function decodeFtsTermsValue(bytes: Uint8Array): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  for (let pos = 0; pos < bytes.length; ) {
+    const { value, nextOffset } = readVaruint(bytes, pos);
+    out.push(bytes.subarray(nextOffset, nextOffset + value));
+    pos = nextOffset + value;
+  }
+  return out;
+}
+
 export function encodeFtsStatsKey(tableId: number, stripe: number): Uint8Array {
   const out = new Uint8Array(FTS_KEY_HEADER_LEN + 1);
   out.set(encodeFtsHeader(tableId, FTS_SUBKIND_STATS), 0);
@@ -283,8 +321,10 @@ function encodeFtsRow(table: TableSchema, slots: readonly SqlValue[], enforceLim
   }
 
   const doclenKey = encodeFtsDoclenKey(table.tableId, rowid);
-  const doclenValue = totalTokens > 0 ? encodeFtsDoclenValue(totalTokens) : null;
+  const doclenValue = totalTokens > 0 || fts.content ? encodeFtsDoclenValue(totalTokens) : null;
   if (doclenValue) opsBytes += doclenKey.length + doclenValue.length;
+  // contentless_delete の表は、語の一覧も書く。
+  if (fts.contentlessDelete) for (const { termUtf8 } of byTerm.values()) opsBytes += termUtf8.length + 2;
   // 統計ストライプ 1 本分 (キー 7B + 値 16B) も見込む。
   opsBytes += FTS_KEY_HEADER_LEN + 1 + 16;
   if (enforceLimits && opsBytes > MAX_FTS_OPS_BYTES_PER_ROW) {
@@ -298,13 +338,14 @@ function encodeFtsRow(table: TableSchema, slots: readonly SqlValue[], enforceLim
 
 async function applyStripeDelta(
   txn: TxnHandle,
-  tableId: number,
+  table: TableSchema,
   stripe: number,
   deltaDocs: bigint,
   deltaTokens: bigint,
   ops: WriteOp[],
 ): Promise<void> {
   if (deltaDocs === 0n && deltaTokens === 0n) return;
+  const { tableId } = table;
   const key = encodeFtsStatsKey(tableId, stripe);
   // ReadSpan 登録 + RYOW のため必ず getPoint を通して更新する (Q10)。
   const raw = await txn.getPoint(key);
@@ -312,7 +353,16 @@ async function applyStripeDelta(
   const nextDocs = cur.docCount + deltaDocs;
   const nextTokens = cur.totalTokens + deltaTokens;
   if (nextDocs < 0n || nextTokens < 0n) {
-    throw new Error(`FTS5 stats underflow on table ${tableId} stripe ${stripe}`);
+    if (!table.fts!.content) throw new Error(`FTS5 stats underflow on table ${tableId} stripe ${stripe}`);
+    // 元の値は書く側が渡すので、索引に無い文書を消す文が書ける。SQLite は表全体の合計が負になるときだけ断る。
+    let docs = deltaDocs;
+    let tokens = deltaTokens;
+    for await (const entry of txn.scanKv(encodeFtsStatsSpan(tableId))) {
+      const st = decodeFtsStatsValue(entry.value);
+      docs += st.docCount;
+      tokens += st.totalTokens;
+    }
+    if (docs < 0n || tokens < 0n) throw ftsCorrupt();
   }
   if (nextDocs === 0n && nextTokens === 0n) {
     ops.push({ kind: "delete", key });
@@ -334,8 +384,46 @@ export async function buildFtsInsertOps(
   if (enc.doclenValue) {
     ops.push({ kind: "put", key: enc.doclenKey, value: enc.doclenValue });
   }
-  await applyStripeDelta(txn, table.tableId, ftsStripeOf(enc.rowid), 1n, BigInt(enc.totalTokens), ops);
+  if (table.fts!.contentlessDelete) {
+    // 同じ rowid をもう一度入れる文も SQLite は受け取り、両方の語で引けるようになる。後で全部消せるように合わせて覚える。
+    const key = encodeFtsTermsKey(table.tableId, enc.rowid);
+    const before = await txn.getPoint(key);
+    const kept = before ? decodeFtsTermsValue(before).filter((t) => !enc.postings.has(bytesToHex(t))) : [];
+    ops.push({ kind: "put", key, value: encodeFtsTermsValue([...kept, ...[...enc.postings.values()].map((p) => p.termUtf8)]) });
+  }
+  await applyStripeDelta(txn, table, ftsStripeOf(enc.rowid), 1n, BigInt(enc.totalTokens), ops);
   return ops;
+}
+
+/** 壊れた索引を見つけたときの SQLite の誤り (SQLITE_CORRUPT)。 */
+export function ftsCorrupt(): SqlError {
+  return new SqlError("database disk image is malformed");
+}
+
+/** 新しい空の表に入れる 1 行の索引。統計は呼び出し側がまとめて書く。 */
+export function encodeFtsRebuildRow(
+  table: TableSchema,
+  slots: readonly SqlValue[],
+): { readonly ops: WriteOp[]; readonly totalTokens: number; readonly stripe: number } {
+  const enc = encodeFtsRow(table, slots, true);
+  const ops: WriteOp[] = [...enc.postings.values()].map((p) => ({ kind: "put", key: p.key, value: p.value }));
+  ops.push({ kind: "put", key: enc.doclenKey, value: enc.doclenValue! });
+  return { ops, totalTokens: enc.totalTokens, stripe: ftsStripeOf(enc.rowid) };
+}
+
+/**
+ * contentless_delete=1 の表の 1 行を、覚えておいた語の一覧で索引から消す。行が無ければ何もしない。
+ * 統計は減らさない (SQLite も、この消し方では文書数と語数の合計を減らさない)。
+ */
+export async function buildFtsContentlessDeleteOps(txn: TxnHandle, table: TableSchema, rowid: bigint): Promise<WriteOp[]> {
+  const key = encodeFtsTermsKey(table.tableId, rowid);
+  const terms = await txn.getPoint(key);
+  if (terms === null) return [];
+  return [
+    ...decodeFtsTermsValue(terms).map((t): WriteOp => ({ kind: "delete", key: encodeFtsPostingKey(table.tableId, t, rowid) })),
+    { kind: "delete", key },
+    { kind: "delete", key: encodeFtsDoclenKey(table.tableId, rowid) },
+  ];
 }
 
 export async function buildFtsDeleteOps(
@@ -351,7 +439,7 @@ export async function buildFtsDeleteOps(
   if (enc.doclenValue) {
     ops.push({ kind: "delete", key: enc.doclenKey });
   }
-  await applyStripeDelta(txn, table.tableId, ftsStripeOf(enc.rowid), -1n, -BigInt(enc.totalTokens), ops);
+  await applyStripeDelta(txn, table, ftsStripeOf(enc.rowid), -1n, -BigInt(enc.totalTokens), ops);
   return ops;
 }
 
@@ -404,7 +492,7 @@ export async function buildFtsUpdateOps(
     // rowid が変わっても同一ストライプなら 1 回の正味差分に統合する。
     await applyStripeDelta(
       txn,
-      table.tableId,
+      table,
       oldStripe,
       0n,
       BigInt(newEnc.totalTokens - oldEnc.totalTokens),
@@ -417,7 +505,7 @@ export async function buildFtsUpdateOps(
     ];
     deltas.sort((a, b) => a[0] - b[0]);
     for (const [stripe, dd, dt] of deltas) {
-      await applyStripeDelta(txn, table.tableId, stripe, dd, dt, ops);
+      await applyStripeDelta(txn, table, stripe, dd, dt, ops);
     }
   }
   return ops;

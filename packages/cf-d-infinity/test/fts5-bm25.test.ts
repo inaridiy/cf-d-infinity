@@ -498,7 +498,6 @@ describe("FTS5 & BM25 (Q10)", { timeout: 60_000 }, () => {
     await expect(engine.run("CREATE VIRTUAL TABLE a USING fts5(x, X)")).rejects.toThrow("vtable constructor failed: a");
     await expect(engine.run("CREATE VIRTUAL TABLE a USING fts5(rank)")).rejects.toThrow("reserved fts5 column name: rank");
     await expect(engine.run("CREATE VIRTUAL TABLE a USING fts5(rowid)")).rejects.toThrow("reserved fts5 column name: rowid");
-    await expect(engine.run("CREATE VIRTUAL TABLE a USING fts5(x, content='')")).rejects.toThrow(UnsupportedError);
 
     await engine.run("CREATE VIRTUAL TABLE docs USING fts5(title, body)");
     await engine.run("CREATE TABLE plain (id INTEGER PRIMARY KEY, x TEXT)");
@@ -528,7 +527,6 @@ describe("FTS5 & BM25 (Q10)", { timeout: 60_000 }, () => {
     await expect(engine.run("ALTER TABLE docs RENAME TO title")).rejects.toThrow(
       "vtable constructor failed: title",
     );
-    await expect(engine.run("INSERT INTO docs(docs) VALUES ('optimize')")).rejects.toThrow(UnsupportedError);
     await expect(engine.run("SELECT docs FROM docs")).rejects.toThrow(UnsupportedError);
     await expect(engine.run("SELECT * FROM docs WHERE docs NOT MATCH 'hello'")).rejects.toThrow(
       "unable to use function MATCH in the requested context",

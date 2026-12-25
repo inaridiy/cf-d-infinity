@@ -31,6 +31,7 @@ import {
 } from "./binder-scope";
 import { astContainsWindow } from "./binder-window";
 import { exprEquals, type BoundExpr } from "./expr-ir";
+import { bindFtsContent, isExternalContent } from "./fts-content";
 import { indexVisibleToQueries } from "./index-states";
 import type { Node } from "./parser";
 import {
@@ -120,16 +121,14 @@ function bindSetAssignments(
       throw new UnsupportedError("multi-column SET (a, b) = (...)");
     }
     const colName = item.column.name as string;
-    if (table.fts) {
-      const folded = asciiFold(colName);
-      if (folded === asciiFold(table.name)) {
-        throw new UnsupportedError("FTS5 special commands");
-      }
-      if (folded === "rank") {
-        throw new SqlError(`cannot modify FTS5 hidden column: ${colName}`);
-      }
+    if (ftsHiddenColumn(table, colName)) {
+      // 値は捨てられる (命令として読まれるのは INSERT だけ)。式の誤りだけは、束縛して見つける。
+      bindValue(item.expr);
+      continue;
     }
-    const col = table.columns.find((c) => asciiFold(c.name) === asciiFold(colName));
+    const col = table.fts
+      ? resolveInsertColumn(table, colName)
+      : table.columns.find((c) => asciiFold(c.name) === asciiFold(colName));
     if (!col) throw new SqlError(`no such column: ${colName}`);
     if (astContainsAggregate(item.expr)) {
       throw new SqlError("misuse of aggregate in SET clause");
@@ -137,6 +136,24 @@ function bindSetAssignments(
     assignments.push({ column: col, expr: bindValue(item.expr) });
   }
   return assignments;
+}
+
+/** FTS5 表の隠し列。表名の列は INSERT で命令を受け取り、`rank` はその引数になる。 */
+function ftsHiddenColumn(table: TableSchema, name: string): "command" | "rank" | undefined {
+  if (!table.fts) return undefined;
+  const folded = asciiFold(name);
+  return folded === asciiFold(table.name) ? "command" : folded === "rank" ? "rank" : undefined;
+}
+
+/** UPDATE / DELETE の文から、FTS5 表の対象行の rowid を出す問い合わせを作る。WHERE に MATCH を書ける。 */
+function bindFtsTargets(from: Node, clauses: readonly (Node | undefined)[], state: BindState): LogicalPlan {
+  const rowid = { type: "identifier", name: "rowid", text: "rowid" };
+  const select = { type: "select_clause", modifiers: [], columns: { type: "list_expr", items: [rowid] } };
+  return bindSingleSelect(
+    { type: "select_stmt", clauses: [select, { type: "from_clause", expr: from }, ...clauses.filter(Boolean)] },
+    state,
+    [],
+  );
 }
 
 const ROWID_ALIASES: ReadonlySet<string> = new Set(["rowid", "_rowid_", "oid"]);
@@ -168,6 +185,18 @@ function resolveInsertColumn(table: TableSchema, name: string): ColumnSchema | u
   }
   return undefined;
 }
+
+/** 隠し列の値の入れ先。行には入らないので、行のスロットを指さない。 */
+const FTS_HIDDEN_COLUMN: ColumnSchema = {
+  columnId: -1,
+  name: "",
+  slotIndex: -1,
+  declaredType: "",
+  affinity: "BLOB",
+  collation: "BINARY",
+  notNull: false,
+  defaultValue: null,
+};
 
 interface ConflictTargetColumn {
   readonly slotIndex: number;
@@ -299,22 +328,23 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
   const effectiveAlias = aliasName ?? table.name;
 
   let targetColumns: ColumnSchema[];
+  const ftsHidden: { command?: number; rank?: number } = {};
   if (insertClause.columns) {
     const colIds = insertClause.columns.expr.items as Node[];
-    targetColumns = colIds.map((id) => {
-      if (table.fts) {
-        const folded = asciiFold(id.name as string);
-        if (folded === asciiFold(table.name)) {
-          throw new UnsupportedError("FTS5 special commands");
-        }
-        if (folded === "rank") {
-          throw new SqlError(`cannot INSERT into FTS5 hidden column: ${id.name}`);
-        }
+    targetColumns = colIds.map((id, i) => {
+      const hidden = ftsHiddenColumn(table, id.name as string);
+      if (hidden) {
+        ftsHidden[hidden] ??= i;
+        return { ...FTS_HIDDEN_COLUMN, name: id.name as string };
       }
       const col = resolveInsertColumn(table, id.name as string);
       if (!col) throw new SqlError(`table ${table.name} has no column named ${id.name}`);
       return col;
     });
+    if (ftsHidden.command !== undefined && returningNode) {
+      // SQLite は命令の行にも rowid -1 の行を返す。意味のある値ではないので、書いた時点で断る。
+      throw new UnsupportedError("RETURNING on an FTS5 special command");
+    }
   } else {
     targetColumns = [...table.columns];
   }
@@ -417,8 +447,13 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
     conflictAction,
     upserts,
     returning,
+    ...(ftsHidden.command !== undefined || ftsHidden.rank !== undefined ? { ftsHidden } : {}),
+    ...ftsContentOf(table, activeState),
   };
 }
+
+const ftsContentOf = (table: TableSchema, state: BindState) =>
+  isExternalContent(table) ? { ftsContent: bindFtsContent(table, state) } : {};
 
 function buildPhysicalOutputSchema(table: TableSchema): OutputColumn[] {
   return table.physicalSlots.map((ps) => {
@@ -475,6 +510,7 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
   if (!updateClause || !setClause) throw new SqlError("incomplete UPDATE statement");
   const conflictAction = parseConflictAction(updateClause.orAction, false);
   let targetNode = updateClause.tables.items[0] as Node;
+  const fromNode = targetNode;
   if (targetNode.type === "indexed_table" || targetNode.type === "not_indexed_table") {
     targetNode = targetNode.table;
   }
@@ -497,6 +533,17 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
   const assignments = bindSetAssignments(setClause, table, (e) =>
     bindExpr(e, scope, activeState, { allowAgg: false }),
   );
+  if (table.fts) {
+    return {
+      kind: "update",
+      table,
+      alias: effectiveAlias,
+      conflictAction,
+      assignments,
+      targetPlan: bindFtsTargets(fromNode, [whereClause, orderByClause, limitClause], activeState),
+      ...ftsContentOf(table, activeState),
+    };
+  }
   let where: BoundExpr | undefined;
   if (whereClause) {
     if (astContainsAggregate(whereClause.expr)) {
@@ -567,6 +614,7 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
 
   if (!deleteClause) throw new SqlError("incomplete DELETE statement");
   let targetNode = deleteClause.tables.items[0] as Node;
+  const fromNode = targetNode;
   if (targetNode.type === "indexed_table" || targetNode.type === "not_indexed_table") {
     targetNode = targetNode.table;
   }
@@ -582,6 +630,15 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
     throw new SqlError("DELETE RETURNING is not available on virtual tables");
   }
   const effectiveAlias = aliasName ?? table.name;
+  if (table.fts) {
+    return {
+      kind: "delete",
+      table,
+      alias: effectiveAlias,
+      targetPlan: bindFtsTargets(fromNode, [whereClause, orderByClause, limitClause], activeState),
+      ...ftsContentOf(table, activeState),
+    };
+  }
 
   const { columns, rowidSources } = makePhysicalTableScope(table, effectiveAlias);
   const scope: BindScope = { columns, rowidSources, outerScopes: [] };

@@ -63,6 +63,19 @@ export interface BoundFtsMatch {
   readonly query: BoundExpr;
 }
 
+/**
+ * 外部コンテンツ表 (`content='t'`) の行の読み方。`plan` の出力は、元の表の rowid 列と、FTS5 表の宣言順の列。
+ * 元の表や列が無いことは、SQLite と同じく列を読むまで誤りにしないので、束縛の誤りを持ち回る。
+ */
+export type FtsContentSource =
+  | {
+      readonly kind: "rows";
+      readonly plan: LogicalPlan;
+      /** rowid 列が本当の rowid (必ず整数) か、INTEGER 親和性の列か、それ以外か。 */
+      readonly rowid: "key" | "integer" | "other";
+    }
+  | { readonly kind: "unreadable"; readonly error: Error };
+
 export interface BoundFtsScore {
   readonly isRank: boolean;
   readonly weights: readonly BoundExpr[];
@@ -184,6 +197,13 @@ export type LogicalPlan =
       readonly ftsMatches?: readonly BoundFtsMatch[];
       /** バインド中に FTS5 スキャンを識別する一時 ID。 */
       readonly ftsSourceId?: number;
+      /** 外部コンテンツ表を MATCH で引くときの、列の値の読み方。 */
+      readonly ftsContent?: FtsContentSource;
+      /**
+       * 外部コンテンツ表の列のうち、文が値を読むもの (宣言順の位置。束縛の間に埋まる)。索引にある行が元の表に無いことは、
+       * 列を読んだときだけ誤りになるので、列の刈込の結果ではなく文に書かれた参照で決める。
+       */
+      readonly ftsReadColumns?: Set<number>;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -357,6 +377,7 @@ export type PhysicalPlan =
       readonly table: TableSchema;
       readonly columns: readonly ScanColumnSpec[];
       readonly matches: readonly BoundFtsMatch[];
+      readonly content?: { readonly source: FtsContentSource; readonly read: ReadonlySet<number> };
       readonly residualFilter?: BoundExpr;
       /** 上位 TopN から押し下げたスコア順出力指定 (`d/` を上位小チャンクから遅延取得する)。 */
       readonly scoreOrder?: FtsScoreOrderSpec;
@@ -570,6 +591,9 @@ export interface BoundInsertStmt {
   readonly conflictAction: ConflictAction;
   readonly upserts: readonly BoundUpsertClause[];
   readonly returning?: BoundReturningSpec;
+  /** FTS5 表の隠し列 (表名の列 = 命令、`rank` = その引数) の、供給元の行の中での位置。 */
+  readonly ftsHidden?: { readonly command?: number; readonly rank?: number };
+  readonly ftsContent?: FtsContentSource;
 }
 
 export interface BoundUpdateStmt {
@@ -583,6 +607,9 @@ export interface BoundUpdateStmt {
   readonly limit?: BoundExpr;
   readonly offset?: BoundExpr;
   readonly returning?: BoundReturningSpec;
+  /** FTS5 表の対象行の rowid を出す問い合わせ。あれば where / orderBy / limit / offset は使わない (MATCH を書けるため)。 */
+  readonly targetPlan?: LogicalPlan;
+  readonly ftsContent?: FtsContentSource;
 }
 
 export interface BoundDeleteStmt {
@@ -594,6 +621,9 @@ export interface BoundDeleteStmt {
   readonly limit?: BoundExpr;
   readonly offset?: BoundExpr;
   readonly returning?: BoundReturningSpec;
+  /** `BoundUpdateStmt.targetPlan` と同じ。 */
+  readonly targetPlan?: LogicalPlan;
+  readonly ftsContent?: FtsContentSource;
 }
 
 export type BoundStatement =
@@ -608,6 +638,18 @@ export type BoundStatement =
   | { readonly kind: "savepoint"; readonly name: string }
   | { readonly kind: "release"; readonly name: string }
   | { readonly kind: "explain"; readonly queryPlan: boolean; readonly inner: BoundStatement };
+
+/**
+ * `f/` の索引から読む走査か。普通の FTS5 表は、MATCH もスコアも無ければ `d/` の行をそのまま走査できる。
+ * contentless 表には `d/` の行が無いので、いつも索引から読む。
+ */
+export function readsFtsIndex(scan: Extract<LogicalPlan, { kind: "scan" }>): boolean {
+  return (
+    (scan.ftsMatches?.length ?? 0) > 0 ||
+    scan.columns.some((c) => c.ftsScore !== undefined) ||
+    scan.table.fts?.content !== undefined
+  );
+}
 
 // ---- 6. 計画の可読整形 (EXPLAIN / デバッグ用) ----
 

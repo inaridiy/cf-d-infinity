@@ -27,7 +27,7 @@ import {
 import { hasLocalCols, identityCols, isNonThrowing } from "./decorrelate";
 import { combineConjuncts, splitConjuncts } from "./optimizer-logical";
 import { pointRowBound, selectLookupAccessForJoin } from "./optimizer-spans";
-import { outputColumnOf, type LogicalPlan } from "./plan";
+import { outputColumnOf, readsFtsIndex, type LogicalPlan } from "./plan";
 
 type ScanPlan = Extract<LogicalPlan, { kind: "scan" }>;
 
@@ -57,7 +57,7 @@ function remapKey(k: OuterKey, remap: (i: number) => number): OuterKey {
 }
 
 function lookupTarget(scan: ScanPlan, keys: readonly OuterKey[]) {
-  if ((scan.ftsMatches?.length ?? 0) > 0 || scan.columns.some((c) => c.ftsScore !== undefined)) return null;
+  if (readsFtsIndex(scan)) return null;
   return selectLookupAccessForJoin(
     scan,
     keys.map((k) => k.column),

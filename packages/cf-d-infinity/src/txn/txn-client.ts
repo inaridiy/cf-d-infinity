@@ -1231,6 +1231,8 @@ class DistributedTxnHandle implements TxnHandle {
       .sort((a, b) => order(a.key, b.key));
     let j = 0, remaining = opts.limit ?? Infinity;
     if (remaining <= 0) return;
+    // 欲しい行数が少なければ、頁もその大きさにする (未確定の削除が隠す行の分だけ余分に読む)。
+    const pageRows = Math.min(limit, remaining + ops.length);
     if (this.isOwn(span)) {
       for (const op of ops) {
         if (op.kind === "put") yield { key: op.key.slice(), value: op.value.slice() };
@@ -1243,7 +1245,7 @@ class DistributedTxnHandle implements TxnHandle {
       opts,
       { reverse, eager: false },
       async ({ r, spans }, snapshot) => {
-        const res = await this.services.rpc(r.regionId, "scan", { ...this.epochs(r), ...snapshot, span: spans[0]!, reverse, limit });
+        const res = await this.services.rpc(r.regionId, "scan", { ...this.epochs(r), ...snapshot, span: spans[0]!, reverse, limit: pageRows });
         if (res.status === "ok") return { ...res, value: { rows: res.value, more: !!res.more } };
         if (res.status === "uncertainty_bump") return { ...res, bumpedValue: undefined };
         return res;

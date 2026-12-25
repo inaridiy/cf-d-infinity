@@ -116,6 +116,6 @@ export class Fts5Diff {
   }
 
   async query(sql: string, ...params: Param[]): Promise<void> {
-    expect(await this.differences(sql, params, /ORDER BY/i.test(sql))).toEqual([]);
+    expect((await this.differences(sql, params, /ORDER BY/i.test(sql))).join("\n")).toBe("");
   }
 }

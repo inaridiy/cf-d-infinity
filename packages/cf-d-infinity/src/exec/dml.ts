@@ -77,6 +77,7 @@ import type {
   ScanColumnSpec,
 } from "../sql/plan";
 import { DEFAULT_MAX_OPERATOR_BYTES, estimateRowBytes } from "./coprocessor";
+import { executeFtsDelete, executeFtsInsert, executeFtsUpdate, ftsUpdatedRowid } from "./fts-dml";
 import { buildEvalContext, collectPlanRows, type ExecRuntime } from "./operators";
 
 export interface DmlResult {
@@ -366,7 +367,7 @@ async function stageRowDeletes(txn: TxnHandle, table: TableSchema, hits: readonl
 }
 
 /** INTEGER PRIMARY KEY 列への厳密整数変換 (SQLite は非整数文字列・小数を datatype mismatch で拒否)。 */
-function coerceIpkValue(v: SqlValue): SqlValue {
+export function coerceIpkValue(v: SqlValue): SqlValue {
   if (v === null) return null;
   const aff = applyAffinity(v, "INTEGER");
   if (aff === null) return null;
@@ -616,7 +617,7 @@ function makeInitialSlots(table: TableSchema, stmt: BoundInsertStmt, ctx: EvalCo
   };
 }
 
-async function evalReturningRow(
+export async function evalReturningRow(
   returning: BoundReturningSpec,
   slots: readonly SqlValue[],
   ctx: EvalContext,
@@ -709,7 +710,7 @@ function buildDmlTargetPlan(
   return { kind: "project", input: plan, exprs: pkExprs, schema: pkSchema };
 }
 
-function makeReturnedCollector(maxBytes: number): {
+export function makeReturnedCollector(maxBytes: number): {
   rows: SqlValue[][];
   push: (row: SqlValue[]) => void;
 } {
@@ -738,7 +739,7 @@ function exprRefsColIndex(expr: BoundExpr, colIdx: number): boolean {
 const DML_PREFETCH_ROW_WINDOW = 64;
 const DML_PREFETCH_MAX_KEYS = 256;
 
-function ftsStatsKeysOf(tableId: number): Uint8Array[] {
+export function ftsStatsKeysOf(tableId: number): Uint8Array[] {
   const out: Uint8Array[] = new Array(FTS_STATS_STRIPES);
   for (let s = 0; s < FTS_STATS_STRIPES; s++) out[s] = encodeFtsStatsKey(tableId, s);
   return out;
@@ -760,6 +761,7 @@ export async function executeInsert(
   optOptions?: OptimizeOptions,
   nowMs?: number,
 ): Promise<DmlResult> {
+  if (stmt.table.fts?.content || stmt.ftsHidden) return executeFtsInsert(stmt, txn, params, optOptions, nowMs);
   const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   const rt: ExecRuntime = {
     txn,
@@ -1130,7 +1132,7 @@ export async function executeInsert(
   };
 }
 
-async function applyAssignmentsInPlace(
+export async function applyAssignmentsInPlace(
   assignments: readonly BoundAssignment[],
   evalRow: readonly SqlValue[],
   targetSlots: RawRowValue[],
@@ -1158,6 +1160,7 @@ export async function executeUpdate(
   optOptions?: OptimizeOptions,
   nowMs?: number,
 ): Promise<DmlResult> {
+  if (stmt.table.fts?.content) return executeFtsUpdate(stmt, txn, params, optOptions, nowMs);
   const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   const rt: ExecRuntime = {
     txn,
@@ -1171,14 +1174,8 @@ export async function executeUpdate(
   const table = stmt.table;
 
   // 1. オプティマイザ経由で対象行の主キーだけを実体化 (最小 ReadSpan + Halloween 問題防止 + 非参照 TOAST 列の無水和)
-  const targetLogical = buildDmlTargetPlan(
-    table,
-    stmt.alias,
-    stmt.where,
-    stmt.orderBy,
-    stmt.limit,
-    stmt.offset,
-  );
+  const targetLogical =
+    stmt.targetPlan ?? buildDmlTargetPlan(table, stmt.alias, stmt.where, stmt.orderBy, stmt.limit, stmt.offset);
   const targetPhys = optimizeAndPlan(targetLogical, {
     ...optOptions,
     params,
@@ -1285,6 +1282,7 @@ export async function executeUpdate(
       const newRaw: RawRowValue[] = [...oldRaw];
 
       await applyAssignmentsInPlace(stmt.assignments, oldSlots, newRaw, ctx);
+      if (table.fts) newRaw[0] = sqlInt(ftsUpdatedRowid(newRaw[0] as SqlValue));
 
       if (!validateAndCoerceRow(table, newRaw, stmt.conflictAction)) {
         continue;
@@ -1333,6 +1331,7 @@ export async function executeDelete(
   optOptions?: OptimizeOptions,
   nowMs?: number,
 ): Promise<DmlResult> {
+  if (stmt.table.fts?.content) return executeFtsDelete(stmt, txn, params, optOptions, nowMs);
   const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   const rt: ExecRuntime = {
     txn,
@@ -1346,14 +1345,8 @@ export async function executeDelete(
   const table = stmt.table;
 
   // 1. オプティマイザ経由で対象行の主キーだけを実体化 (最小 ReadSpan + Halloween 問題防止 + 非参照 TOAST 列の無水和)
-  const targetLogical = buildDmlTargetPlan(
-    table,
-    stmt.alias,
-    stmt.where,
-    stmt.orderBy,
-    stmt.limit,
-    stmt.offset,
-  );
+  const targetLogical =
+    stmt.targetPlan ?? buildDmlTargetPlan(table, stmt.alias, stmt.where, stmt.orderBy, stmt.limit, stmt.offset);
   const targetPhys = optimizeAndPlan(targetLogical, {
     ...optOptions,
     params,

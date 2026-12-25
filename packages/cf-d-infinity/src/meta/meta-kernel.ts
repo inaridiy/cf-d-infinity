@@ -149,6 +149,14 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       tables.splice(tables.indexOf(table(op.name)), 1);
       break;
     }
+    case "renew_table": {
+      const t = table(op.name);
+      if (t.tableId !== op.tableId) throw new StaleSchemaError(Math.max(0, state.schemaEpoch - 1), state.schemaEpoch);
+      // 索引は自分の表の tableId も持つ。いまは索引を持てない FTS5 の表だけが使うので、索引のある表は断る。
+      if (t.indexes.length > 0) throw new SqlError("table has indexes: " + op.name);
+      replace(t, { tableId: state.nextTableId++ });
+      break;
+    }
     case "rename_table": {
       const t = table(op.oldName);
       if (t.fts && t.columns.some((c) => same(c.name, op.newName))) {

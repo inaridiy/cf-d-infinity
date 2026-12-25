@@ -210,8 +210,6 @@ function rejectUnsupportedFts5Options(config: Fts5Config): void {
   const refuse = (option: string): never => {
     throw new UnsupportedError(`fts5 option "${option}"`);
   };
-  if (config.content !== undefined) refuse("content");
-  if (config.contentRowid !== undefined) refuse("content_rowid");
   if (config.contentlessUnindexed) refuse("contentless_unindexed");
   if (!config.columnsize) refuse("columnsize");
   if (config.locale) refuse("locale");
@@ -249,7 +247,12 @@ function bindCreateVirtualTable(stmt: Node): CatalogDdlMutation {
   const columns = config.columns.map(
     (c): NewColumnSpec => ({ name: c.name, declaredType: "", affinity: "BLOB", collation: "BINARY", notNull: false, defaultValue: null }),
   );
-  const fts: FtsTableSpec = { tokenize: config.tokenize, indexedColumns: config.columns.map((c) => c.indexed) };
+  const fts: FtsTableSpec = {
+    tokenize: config.tokenize,
+    indexedColumns: config.columns.map((c) => c.indexed),
+    ...(config.content !== undefined ? { content: { table: config.content, rowid: config.contentRowid ?? "rowid" } } : {}),
+    ...(config.contentlessDelete ? { contentlessDelete: true } : {}),
+  };
   return {
     kind: "create_table",
     name,
