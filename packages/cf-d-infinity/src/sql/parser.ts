@@ -1009,7 +1009,8 @@ class Parser {
     statements.push({ type: "empty", range: [this.last, this.last] });
     const program = this.node("program", ps, { statements });
     const body = this.node("block_stmt", bs, { beginKw, program, endKw: this.kw("END") });
-    return this.node("create_trigger_stmt", start, { createKw, kind, triggerKw, ifNotExistsKw, name, timeKw, event, target, clauses, body });
+    const stmt = this.node("create_trigger_stmt", start, { createKw, kind, triggerKw, ifNotExistsKw, name, timeKw, event, target, clauses, body });
+    return this.withSchemaSql(stmt, "CREATE TRIGGER ", this.last);
   }
 
   private triggerStatement(): Node {
@@ -1162,7 +1163,6 @@ class Parser {
         return this.fail();
     }
     // 外部キーの後ろの `[NOT] DEFERRABLE [INITIALLY DEFERRED | IMMEDIATE]`。列の制約では、繰り返し書ける。
-    // 外部キーの句は、シャードへ送る文から外す (ddl.ts)。ここで SQLite より緩く読むと、SQLite が断る文が表定義の履歴に残る。
     const modifiers: Node[] = [];
     if (constraint.type === "references_specification" || constraint.type === "constraint_foreign_key") {
       while (this.isKw("DEFERRABLE") || (this.isKw("NOT") && this.isKw("DEFERRABLE", 1))) {

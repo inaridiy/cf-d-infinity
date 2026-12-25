@@ -619,7 +619,6 @@ export interface ScopeColumn {
 export interface RowidSource {
   readonly source?: NameSource;
   readonly tableAlias: string; // folded
-  readonly hasCollision: boolean;
   readonly qualifiedOnly?: boolean;
   /** 該当 Scan ノードの rowid 列位置を返す。 */
   readonly materialize: () => number;
@@ -675,6 +674,11 @@ export interface ParamCounter {
   nextWorkId?: number;
 }
 
+/** TRIGGER の本体の中で、`OLD.x` と `NEW.x` を引く所。 */
+export interface TriggerScope {
+  resolve(qualifier: string, name: string): { readonly expr: BoundExpr; readonly source: NameSource } | undefined;
+}
+
 /** パラメータ割当・CTE・クエリフックを共有するバインダ状態。 */
 export class BindState {
   readonly paramCounter: ParamCounter;
@@ -688,6 +692,8 @@ export class BindState {
     readonly views: readonly string[] = [],
     /** 解いた名前を控える先。入れ子の VIEW の中身は別の文面なので、引き継がない。 */
     readonly names?: NameRecorder,
+    /** TRIGGER の本体を束縛しているときだけ持つ。 */
+    readonly trigger?: TriggerScope,
   ) {
     this.paramCounter = paramCounter ?? { nextParamIdx: 0 };
   }
@@ -710,7 +716,7 @@ export class BindState {
 
   /** パラメータ割当カウンタを共有しつつ CTE スコープだけを派生させる。 */
   withCtes(ctes: Map<string, CteDef>): BindState {
-    return new BindState(this.catalog, this.hooks, ctes, this.paramCounter, this.views, this.names);
+    return new BindState(this.catalog, this.hooks, ctes, this.paramCounter, this.views, this.names, this.trigger);
   }
 
   /**
@@ -765,15 +771,11 @@ export function makePhysicalTableScope(
   }));
 
   const rowidSources: RowidSource[] = [];
-  const userColSet = new Set(table.columns.map((c) => asciiFold(c.name)));
-  const hasCollision =
-    userColSet.has("rowid") || userColSet.has("_rowid_") || userColSet.has("oid");
   if (table.rowidMode === "ipk") {
     const pkSlot = table.pkColumns[0]!.slotIndex;
     rowidSources.push({
       source: source(table.pkColumns[0]!.columnId),
       tableAlias: foldedAlias,
-      hasCollision,
       ...(qualifiedOnly ? { qualifiedOnly: true } : {}),
       materialize: () => slotOffset + pkSlot,
     });
@@ -781,7 +783,6 @@ export function makePhysicalTableScope(
     rowidSources.push({
       source: source(0),
       tableAlias: foldedAlias,
-      hasCollision,
       ...(qualifiedOnly ? { qualifiedOnly: true } : {}),
       materialize: () => slotOffset + 0,
     });
@@ -950,7 +951,6 @@ function resolveIdentifierInScope(
 
     if (ROWID_ALIASES.has(foldedCol)) {
       const rowidMatches = sc.rowidSources.filter((rs) => {
-        if (rs.hasCollision) return false;
         if (foldedTable === undefined) return !rs.qualifiedOnly;
         return rs.tableAlias === foldedTable;
       });
@@ -1055,6 +1055,11 @@ export function bindExpr(
       }
       const resolved = bindFtsHiddenOrCol(node, tableName, colName, scope, state, opts);
       if (resolved) return resolved;
+      const ofRow = node.object.type === "member_expr" ? undefined : state.trigger?.resolve(tableName, colName);
+      if (ofRow) {
+        noteName(node, ofRow.source, state);
+        return ofRow.expr;
+      }
       throw new SqlError(`no such column: ${tableName}.${colName}`);
     }
 
@@ -1370,11 +1375,20 @@ export function bindExpr(
     }
 
     case "raise_expr":
-      throw new UnsupportedError("RAISE() expression");
+      return bindRaise(node, scope, state, opts);
 
     default:
       throw new UnsupportedError(`expression node "${node.type}"`);
   }
+}
+
+/** RAISE(IGNORE) と RAISE(ABORT, 文言)。文の途中までの書込を残して誤りになる FAIL と、取引ごと戻す ROLLBACK は断る。 */
+function bindRaise(node: Node, scope: BindScope, state: BindState, opts: BindExprOptions): BoundExpr {
+  if (!state.trigger) throw new SqlError("RAISE() may only be used within a trigger-program");
+  const [type, message] = node.args.expr.items as Node[];
+  const action = String(type!.typeKw.name).toUpperCase();
+  if (action === "FAIL" || action === "ROLLBACK") throw new UnsupportedError(`RAISE(${action})`);
+  return { kind: "func", name: "raise", args: message ? [bindExpr(message, scope, state, opts)] : [] };
 }
 
 /**

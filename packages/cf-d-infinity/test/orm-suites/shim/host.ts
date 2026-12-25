@@ -60,7 +60,8 @@ class ShadowCatalog {
     if (!RELAXED.has("catalog")) return viaDinf();
     if (/\bsqlite_(master|schema)\b|\bpragma_\w+\s*\(|^\s*pragma\s+(table_xinfo|table_list|index_xinfo|foreign_key_list)\b/i.test(sql)) return viaShadow();
     const out = await viaDinf();
-    if (/^\s*(create|drop|alter)\b/i.test(sql)) {
+    // 取引の開始と終わりも写す。写さないと、巻き戻した DDL が写しにだけ残る。
+    if (/^\s*(create|drop|alter|begin|commit|end|rollback|savepoint|release)\b/i.test(sql)) {
       try {
         await this.db.sequence(sql);
       } catch {

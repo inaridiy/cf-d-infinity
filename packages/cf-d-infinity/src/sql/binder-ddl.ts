@@ -53,6 +53,7 @@ import { rejectSchemaTable } from "./schema-relations";
 import { orderGeneratedColumns } from "../codec/generated";
 import { bindRowExpr, type RowExprTable } from "./binder-row-expr";
 import { checkHoldsForDefaults } from "./row-expr";
+import { foreignKeysOf, foreignKeysOfColumn } from "./foreign-keys";
 import { declaredAffinity, fitsStrictType, strictTypeProblem } from "./strict";
 
 /** まだ束縛していない CHECK。列が全て出揃ってから束縛する (後ろの列も参照できる)。 */
@@ -177,7 +178,8 @@ function bindColumnDefinition(colNode: Node, strict: boolean): {
         checks.push(pendingCheck(c, currentName));
         break;
       case "references_specification":
-        throw new UnsupportedError("FOREIGN KEY / REFERENCES constraints");
+        // 覚えるだけの宣言 (foreign-keys.ts)。文面に残り、形は foreignKeysOf が見る。
+        break;
       default:
         throw new UnsupportedError(`column constraint "${c.type}"`);
     }
@@ -609,11 +611,13 @@ export function bindCreateTable(
       case "constraint_name":
         break;
       case "constraint_foreign_key":
-        throw new UnsupportedError("FOREIGN KEY constraints");
+        break;
       default:
         throw new UnsupportedError(`table constraint "${c.type}"`);
     }
   }
+
+  foreignKeysOf(stmt);
 
   if (strict) {
     for (const { spec } of parsedCols) {
@@ -904,6 +908,7 @@ export function bindAlterTable(stmt: Node, catalog: CatalogSnapshot): CatalogDdl
     case "alter_action_add_column": {
       const strict = catalog.tablesByFoldedName.get(asciiFold(tableName))?.strict === true;
       const parsed = bindColumnDefinition(action.column, strict);
+      foreignKeysOfColumn(action.column);
       if (parsed.isPrimaryKey) {
         throw new SqlError("Cannot add a PRIMARY KEY column");
       }

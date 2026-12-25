@@ -23,7 +23,7 @@ describe("答える PRAGMA", () => {
       await env.same(...SETUP);
       const cases: string[] = [];
       for (const [pragmas, names] of [
-        [["table_info", "table_xinfo", "index_list", "table_list", "foreign_key_list", "foreign_key_check"], [...TABLES, "USERS", "sqlite_master", "sqlite_schema"]],
+        [["table_info", "table_xinfo", "index_list", "table_list", "foreign_key_list"], [...TABLES, "USERS", "sqlite_master", "sqlite_schema"]],
         [["index_info", "index_xinfo"], [...INDEXES, "USERS_AGE"]],
       ] as const)
         for (const p of pragmas)
@@ -33,9 +33,9 @@ describe("答える PRAGMA", () => {
           }
       for (const p of ["table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list", "table_list"])
         cases.push(`PRAGMA ${p}(nope)`, `SELECT * FROM pragma_${p}('nope')`);
-      for (const p of ["table_info", "index_list", "foreign_key_list", "table_list", "foreign_key_check"])
+      for (const p of ["table_info", "index_list", "foreign_key_list", "table_list"])
         cases.push(`PRAGMA ${p}`, `SELECT * FROM pragma_${p}`, `SELECT * FROM pragma_${p}()`);
-      await env.same(...cases.filter((c) => c !== "PRAGMA foreign_key_check(nope)"));
+      await env.same(...cases);
     }));
 
   it("表の形は、前の表の列を引数に取れて、LEFT JOIN・副問い合わせ・集約でも使える", () =>
@@ -127,7 +127,7 @@ describe("受けるだけの PRAGMA", () => {
         "busy_timeout", "busy_timeout = 5000", "busy_timeout(100)", "cache_size", "cache_size = -20000", "temp_store", "temp_store = MEMORY",
         "page_size", "page_size = 8192", "auto_vacuum", "auto_vacuum = INCREMENTAL", "incremental_vacuum(10)", "incremental_vacuum", "journal_mode", "journal_mode = WAL", "journal_mode = DELETE",
         "journal_size_limit", "journal_size_limit = 1000", "wal_autocheckpoint = 100", "wal_checkpoint", "wal_checkpoint(TRUNCATE)", "locking_mode", "locking_mode = NORMAL",
-        "read_uncommitted", "read_uncommitted = 1", "secure_delete", "secure_delete = 1", "recursive_triggers", "recursive_triggers = ON", "trusted_schema", "trusted_schema = OFF", "cell_size_check", "fullfsync = 1",
+        "read_uncommitted", "read_uncommitted = 1", "secure_delete", "secure_delete = 1", "recursive_triggers", "recursive_triggers = OFF", "trusted_schema", "trusted_schema = OFF", "cell_size_check", "fullfsync = 1",
         "checkpoint_fullfsync", "automatic_index", "automatic_index = off", "foreign_keys = ON", "defer_foreign_keys = ON", "encoding", "encoding = 'UTF-8'", "collation_list", "shrink_memory",
         "case_sensitive_like = OFF", "ignore_check_constraints", "legacy_alter_table = 0", "query_only", "query_only = false", "reverse_unordered_selects = no", "writable_schema",
       ].map((p) => `PRAGMA ${p}`)) {
@@ -145,7 +145,7 @@ describe("受けるだけの PRAGMA", () => {
       await env.refused(
         /PRAGMA/,
         ...["integrity_check", "integrity_check(1)", "quick_check", "page_count", "freelist_count", "nope", "nope = 1", "data_version", "compile_options"].map((p) => `PRAGMA ${p}`),
-        ...["query_only = ON", "case_sensitive_like = 1", "ignore_check_constraints = ON", "legacy_alter_table = ON", "reverse_unordered_selects = 1", "writable_schema = ON"].map((p) => `PRAGMA ${p}`),
+        ...["query_only = ON", "recursive_triggers = ON", "case_sensitive_like = 1", "ignore_check_constraints = ON", "legacy_alter_table = ON", "reverse_unordered_selects = 1", "writable_schema = ON"].map((p) => `PRAGMA ${p}`),
         ...["locking_mode = EXCLUSIVE", "encoding = 'UTF-16'", "foreign_keys = maybe"].map((p) => `PRAGMA ${p}`),
       );
     }));

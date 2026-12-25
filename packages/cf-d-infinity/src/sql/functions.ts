@@ -5,7 +5,7 @@
 // - `Date.now` / `new Date` / `Math.random` 等の非決定 API を一切使用しない。
 // - `nullif`・スカラー `min`/`max` は引数式から解決された照合順序 (`collation`) を厳密に尊重する。
 
-import { SqlError } from "../errors";
+import { ConstraintError, SqlError } from "../errors";
 import {
   INT64_MAX,
   INT64_MIN,
@@ -24,11 +24,14 @@ import {
   type SqlReal,
   type SqlValue,
 } from "../value";
-import { evalConnectionFunc } from "./connection-funcs";
+import { RaiseIgnore, evalConnectionFunc } from "./connection-funcs";
 import { TIME_FUNCS, evalTimeFunc } from "./datetime";
 import { JSON_SCALAR_FUNCS, PLAIN_TEXT_FUNC, evalJsonFunc, jsonFuncArity, withoutSubtype } from "./json";
 import { EMPTY_EVAL_CTX, comparisonAffinity, type EvalContext } from "./expr-ir";
-import { formatPrintf, quoteReal, roundReal } from "./printf";
+import { charOf, formatPrintf, quoteReal, quoteText, roundReal, unescapeUnistr } from "./printf";
+
+/** 振る舞いを合わせている SQLite の版。突き合わせの相手 (node:sqlite) の版と同じであることを function-list.test.ts が見る。 */
+const SQLITE_VERSION = "3.51.3";
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
@@ -629,60 +632,26 @@ export function evalScalarFunc(
       const lenArg = args.length === 3 ? args[2]! : undefined;
       if (v === null || startArg === null || (args.length === 3 && lenArg === null)) return null;
 
-      let p1 = Number(castToInt64(startArg));
-      const hasLen = args.length === 3;
-      let p2 = hasLen ? Number(castToInt64(lenArg!)) : 0;
-
-      const isBlob = v.tag === "blob";
-      if (isBlob && v.value.byteLength === 0) return null;
-      const total = isBlob ? v.value.byteLength : Array.from(castToTextValue(v)).length;
-      const chars = isBlob ? null : Array.from(castToTextValue(v));
-
-      let negLen = false;
-      if (hasLen && p2 < 0) {
-        p2 = -p2;
-        negLen = true;
-      }
-
-      let startIdx: number;
-      if (p1 < 0) {
-        startIdx = total + p1;
-        if (startIdx < 0) {
-          if (hasLen && !negLen) {
-            p2 += startIdx;
-            if (p2 < 0) p2 = 0;
-          }
-          startIdx = 0;
+      // SQLite の substrFunc と同じ順に数える。長さを書かないときは、値の長さの上限 (10 億) まで。
+      const chars = v.tag === "blob" ? null : Array.from(castToTextValue(v));
+      if (v.tag === "blob" && v.value.byteLength === 0) return null;
+      const total = v.tag === "blob" ? v.value.byteLength : chars!.length;
+      let p1 = castToInt64(startArg);
+      let p2 = lenArg === undefined ? 1_000_000_000n : castToInt64(lenArg!);
+      if (p1 < 0n) {
+        p1 += BigInt(total);
+        if (p1 < 0n) {
+          p2 = p2 < 0n ? 0n : p2 + p1;
+          p1 = 0n;
         }
-      } else if (p1 > 0) {
-        startIdx = p1 - 1;
-      } else {
-        if (hasLen && !negLen) {
-          p2 -= 1;
-          if (p2 < 0) p2 = 0;
-        }
-        startIdx = 0;
+      } else if (p1 > 0n) p1--;
+      else if (p2 > 0n) p2--;
+      if (p2 < 0n) {
+        p2 = -p2 < p1 ? -p2 : p1;
+        p1 -= p2;
       }
-
-      if (negLen) {
-        const endIdx = Math.min(startIdx, total);
-        const beginIdx = Math.max(0, startIdx - p2);
-        if (beginIdx >= endIdx) return isBlob ? sqlBlob(new Uint8Array(0)) : sqlText("");
-        return isBlob
-          ? sqlBlob(v.value.slice(beginIdx, endIdx))
-          : sqlText(chars!.slice(beginIdx, endIdx).join(""));
-      }
-
-      if (startIdx >= total) {
-        return isBlob ? sqlBlob(new Uint8Array(0)) : sqlText("");
-      }
-      const endIdx = hasLen ? Math.min(total, startIdx + p2) : total;
-      if (endIdx <= startIdx) {
-        return isBlob ? sqlBlob(new Uint8Array(0)) : sqlText("");
-      }
-      return isBlob
-        ? sqlBlob(v.value.slice(startIdx, endIdx))
-        : sqlText(chars!.slice(startIdx, endIdx).join(""));
+      const [from, to] = [Number(p1), Number(p1 + p2)];
+      return v.tag === "blob" ? sqlBlob(v.value.slice(from, to)) : sqlText(chars!.slice(from, to).join(""));
     }
 
     case "trim":
@@ -705,12 +674,14 @@ export function evalScalarFunc(
     }
 
     case "replace": {
-      if (args[0] === null || args[1] === null || args[2] === null) return null;
+      if (args[0] === null || args[1] === null) return null;
       const src = castToTextValue(args[0]!);
       const find = castToTextValue(args[1]!);
-      const rep = castToTextValue(args[2]!);
       if (find.length === 0) return sqlText(src);
-      return sqlText(src.replaceAll(find, rep));
+      if (args[2] === null) return null;
+      // 関数で渡す。文字列で渡すと、JS が `$&` や `$$` を読み替える。
+      const rep = castToTextValue(args[2]!);
+      return sqlText(src.replaceAll(find, () => rep));
     }
 
     case "instr": {
@@ -762,7 +733,7 @@ export function evalScalarFunc(
 
     case "unhex": {
       if (args[0] === null || (args.length === 2 && args[1] === null)) return null;
-      const src = castToTextValue(args[0]!);
+      const src = castToTextValue(args[0]!).split("\0", 1)[0]!;
       const ignore = args.length === 2 ? new Set(castToTextValue(args[1]!)) : null;
       const bytes: number[] = [];
       let hi = -1;
@@ -790,6 +761,12 @@ export function evalScalarFunc(
       return sqlBlob(new Uint8Array(bytes));
     }
 
+    case "unistr": {
+      if (args[0] === null) return null;
+      return sqlText(unescapeUnistr(castToTextValue(args[0]!)));
+    }
+
+    case "unistr_quote":
     case "quote": {
       const v = args[0]!;
       if (v === null) return sqlText("NULL");
@@ -799,7 +776,7 @@ export function evalScalarFunc(
         case "real":
           return sqlText(quoteReal(v.value));
         case "text":
-          return sqlText(`'${v.value.replaceAll("'", "''")}'`);
+          return sqlText(quoteText(v.value, name === "unistr_quote"));
         case "blob":
           return sqlText(`X'${bytesToUpperHex(v.value)}'`);
       }
@@ -815,19 +792,8 @@ export function evalScalarFunc(
       return sqlInt(BigInt(cp));
     }
 
-    case "char": {
-      let out = "";
-      for (const a of args) {
-        if (a === null) continue;
-        const cp = Number(castToInt64(a));
-        if (cp >= 0 && cp <= 0x10ffff) {
-          out += String.fromCodePoint(cp);
-        } else {
-          out += "\ufffd";
-        }
-      }
-      return sqlText(out);
-    }
+    case "char":
+      return sqlText(args.map((a) => charOf(a === null ? 0 : Number(castToInt64(a)))).join(""));
 
     case "random":
     case "randomblob":
@@ -835,6 +801,11 @@ export function evalScalarFunc(
     case "total_changes":
     case "last_insert_rowid":
       return evalConnectionFunc(name, args, ctx, castToInt64);
+    case "raise": {
+      if (args.length === 0) throw new RaiseIgnore();
+      const message = args[0]!;
+      throw new ConstraintError(message === null ? "" : castToTextValue(message));
+    }
 
     case "zeroblob": {
       const v = args[0]!;
@@ -864,7 +835,7 @@ export function evalScalarFunc(
       const pat = args[0]!;
       const txt = args[1]!;
       const esc = args.length === 3 ? args[2]! : undefined;
-      if (pat === null || txt === null || (args.length === 3 && esc === null)) return null;
+      if (esc === null) return null;
       let escChar: string | undefined;
       if (esc !== undefined) {
         const es = castToTextValue(esc);
@@ -873,6 +844,7 @@ export function evalScalarFunc(
         }
         escChar = es;
       }
+      if (pat === null || txt === null) return null;
       return sqlInt(matchSqliteLike(castToTextValue(txt), castToTextValue(pat), escChar) ? 1n : 0n);
     }
 
@@ -983,7 +955,11 @@ export function evalScalarFunc(
       return args[0]!;
     }
     case "sqlite_version":
-      return sqlText("3.46.0");
+      return sqlText(SQLITE_VERSION);
+
+    // JSON の印 ('J') だけがある。
+    case "subtype":
+      return sqlInt(args[0]?.tag === "text" && args[0].json ? 74n : 0n);
 
     case PLAIN_TEXT_FUNC:
       return withoutSubtype(args[0]!);
@@ -1070,6 +1046,9 @@ const SCALAR_FUNC_ARITY: Readonly<Record<string, readonly [number, number]>> = {
   likely: [1, 1],
   unlikely: [1, 1],
   sqlite_version: [0, 0],
+  subtype: [1, 1],
+  unistr: [1, 1],
+  unistr_quote: [1, 1],
 };
 
 /** サポート済みスカラー関数名セット (Binder の静的検査でも参照できる)。 */

@@ -105,8 +105,8 @@ export function bindTableRefToScan(
     // `x IN 表名` は列の数だけを見る。どのカタログの表も 1 列ではないか、引数を取るので、見える列だけを渡せば足りる。
     const relation = catalogRelation(tableName, alias, state.catalog);
     if (relation) return visibleRelationPlan(relation);
-    // SQLite は、VIEW の中の名前を定義のあるスキーマで引くので、ないときの文言にスキーマの名前が付く。
-    const prefix = schemaName !== undefined ? `${schemaName}.` : state.views.length > 0 ? "main." : "";
+    // SQLite は、VIEW と TRIGGER の中の名前を定義のあるスキーマで引くので、ないときの文言にスキーマの名前が付く。
+    const prefix = schemaName !== undefined ? `${schemaName}.` : state.views.length > 0 || state.trigger ? "main." : "";
     throw new SqlError(`no such table: ${prefix}${tableName}`);
   }
   const columns: ScanColumnSpec[] = table.columns.map((c) => ({
@@ -169,7 +169,7 @@ function bindCatalogRelation(relation: CatalogRelation, alias: string, outerScop
   );
   return {
     plan: relation.plan,
-    scope: { columns, rowidSources: [{ tableAlias, hasCollision: false, materialize: () => relation.width }], outerScopes },
+    scope: { columns, rowidSources: [{ tableAlias, materialize: () => relation.width }], outerScopes },
   };
 }
 
@@ -268,9 +268,6 @@ export function bindFromItem(
     if (ftsSourceId !== undefined) {
       plan = { ...plan, ftsSourceId };
     }
-    const userColSet = new Set(plan.table.columns.map((c) => asciiFold(c.name)));
-    const hasCollision =
-      userColSet.has("rowid") || userColSet.has("_rowid_") || userColSet.has("oid");
     let ftsColCursor = 0;
     for (let idx = 0; idx < plan.columns.length; idx++) {
       const sc = plan.columns[idx]!;
@@ -279,7 +276,6 @@ export function bindFromItem(
         rowidSources.push({
           source: nameSource(0),
           tableAlias: foldedAlias,
-          hasCollision,
           materialize: () => rowidIdx,
         });
         continue;
@@ -333,7 +329,6 @@ export function bindFromItem(
       rowidSources.push({
         source: nameSource(pkColId),
         tableAlias: foldedAlias,
-        hasCollision,
         materialize: () => pkIdx,
       });
     }
@@ -438,7 +433,7 @@ function bindTableFunc(call: Node, alias: string | undefined, state: BindState, 
     },
     scope: {
       columns: cols,
-      rowidSources: [{ tableAlias: asciiFold(effectiveAlias), hasCollision: false, materialize: () => JSON_EACH_ROWID }],
+      rowidSources: [{ tableAlias: asciiFold(effectiveAlias), materialize: () => JSON_EACH_ROWID }],
       outerScopes: scope.outerScopes,
     },
     ...(lateral ? { lateral: { kind: "input" } } : {}),
