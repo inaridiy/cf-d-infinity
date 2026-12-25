@@ -904,6 +904,16 @@ class Parser {
 
   // ---- 表定義 ----
 
+  /**
+   * CREATE 文に、SQLite が sqlite_master に持つ文面 (schemaSql) を付ける (build.c の sqlite3EndTable と sqlite3CreateIndex)。
+   * 頭は決まった大文字に書き直し (IF NOT EXISTS とスキーマの名前は落ちる)、名前から end までは書いたまま残す。
+   */
+  private withSchemaSql(stmt: Node, head: string, end: number): Node {
+    const name = stmt.name.type === "member_expr" ? stmt.name.property : stmt.name;
+    stmt.schemaSql = head + this.source.slice(name.range[0], end);
+    return stmt;
+  }
+
   private ifNotExists(): Node[] | undefined {
     return this.isKw("IF") ? this.kws("IF", "NOT", "EXISTS") : undefined;
   }
@@ -924,7 +934,9 @@ class Parser {
       const table = this.identifier();
       const columns = this.paren(() => this.list(() => this.indexedColumn()));
       const clauses = this.isKw("WHERE") ? [this.where()] : [];
-      return this.node("create_index_stmt", start, { createKw, indexTypeKw, indexKw, ifNotExistsKw, name, onKw, table, columns, clauses });
+      const stmt = this.node("create_index_stmt", start, { createKw, indexTypeKw, indexKw, ifNotExistsKw, name, onKw, table, columns, clauses });
+      // SQLite は次の字句 (`;` か文の終わり) の手前までを取るので、間の空白と注釈も残る。
+      return this.withSchemaSql(stmt, indexTypeKw ? "CREATE UNIQUE INDEX " : "CREATE INDEX ", this.t.start);
     }
     let kind: Node | undefined;
     if (this.isKw("TEMP") || this.isKw("TEMPORARY") || this.isKw("VIRTUAL")) kind = this.node("relation_kind", this.t.start, { kindKw: this.kw() });
@@ -938,7 +950,7 @@ class Parser {
         const module = this.identifier();
         // モジュールの引数は、モジュールが自分で読む文面である。括弧の釣り合いだけを見て、引数のない呼び出しの形で持つ。
         const using = this.node("create_table_using_clause", us, { usingKw, module: this.isOp("(") ? this.rawCall(module) : this.node("func_call", module.range[0], { name: module }) });
-        return this.node("create_table_stmt", start, { createKw, kind, tableKw, ifNotExistsKw, name, clauses: [using] });
+        return this.withSchemaSql(this.node("create_table_stmt", start, { createKw, kind, tableKw, ifNotExistsKw, name, clauses: [using] }), "CREATE VIRTUAL TABLE ", this.last);
       }
       if (this.isKw("AS")) {
         const as = this.t.start;
@@ -946,6 +958,7 @@ class Parser {
         return this.node("create_table_stmt", start, { createKw, kind, tableKw, ifNotExistsKw, name, clauses: [asClause] });
       }
       const columns = this.paren(() => this.tableElements());
+      const close = this.last;
       let options: Node | undefined;
       if (this.isKw("WITHOUT") || this.isKw("STRICT")) {
         options = this.list(() => {
@@ -953,7 +966,8 @@ class Parser {
           return this.node("table_option", os, { name: this.isKw("WITHOUT") ? this.kws("WITHOUT", "ROWID") : this.kw("STRICT") });
         });
       }
-      return this.node("create_table_stmt", start, { createKw, kind, tableKw, ifNotExistsKw, name, columns, options, clauses: [] });
+      const stmt = this.node("create_table_stmt", start, { createKw, kind, tableKw, ifNotExistsKw, name, columns, options, clauses: [] });
+      return this.withSchemaSql(stmt, "CREATE TABLE ", options ? this.t.start : close);
     }
     if (kind?.kindKw.name === "VIRTUAL") this.fail();
     if (this.isKw("VIEW")) {
@@ -964,7 +978,10 @@ class Parser {
       const columns = this.isOp("(") ? this.paren(() => this.list(() => this.node("column_definition", this.t.start, { name: this.identifier(), constraints: [] }))) : undefined;
       const as = this.t.start;
       const asClause = this.node("as_clause", as, { asKw: this.kw("AS"), expr: this.select() });
-      return this.node("create_view_stmt", start, { createKw, kinds: kind ? [kind] : [], viewKw, ifNotExistsKw, name, columns, clauses: [asClause] });
+      const stmt = this.node("create_view_stmt", start, { createKw, kinds: kind ? [kind] : [], viewKw, ifNotExistsKw, name, columns, clauses: [asClause] });
+      this.withSchemaSql(stmt, "CREATE VIEW ", this.t.start);
+      stmt.schemaSql = trimSqlSpace(stmt.schemaSql);
+      return stmt;
     }
     const triggerKw = this.kw("TRIGGER");
     const ifNotExistsKw = this.ifNotExists();
@@ -1244,7 +1261,12 @@ class Parser {
     } else if (this.isKw("ADD")) {
       const addKw = this.kw();
       const columnKw = this.kwIf("COLUMN");
-      action = this.node("alter_action_add_column", s, { addKw: columnKw ? [addKw, columnKw] : addKw, column: this.columnDefinition() });
+      const column = this.columnDefinition();
+      // 表の文面に継ぎ足す、列の定義の文面 (次の字句の手前までから、前後の空白を除く。SQLite の alterFinishAddColumn)。
+      // 行の注釈で終わるときだけは、継ぎ足した後ろが注釈に飲まれるので、定義の終わりで切る (SQLite はこの文を失敗させる)。
+      const tail = this.source.slice(column.range[1], this.t.start);
+      column.schemaSql = trimSqlSpace(this.source.slice(column.range[0], tail.includes("--") ? column.range[1] : this.t.start));
+      action = this.node("alter_action_add_column", s, { addKw: columnKw ? [addKw, columnKw] : addKw, column });
     } else {
       const dropKw = this.kw("DROP");
       const columnKw = this.kwIf("COLUMN");

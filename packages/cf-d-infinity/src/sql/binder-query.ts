@@ -35,6 +35,7 @@ import {
   colRefPreserving,
   exprCollation,
   exprEquals,
+  exprHasOuterRef,
   mapExpr,
   mapExprTopDown,
   someExpr,
@@ -55,6 +56,8 @@ import {
   type ScanColumnSpec,
   type WindowCall,
 } from "./plan";
+import { isSchemaTable } from "./pragma";
+import { catalogRelation, type CatalogRelation } from "./schema-relations";
 import {
   astContainsWindow,
   collectNamedWindows,
@@ -78,6 +81,9 @@ export function bindTableRefToScan(tableName: string, alias: string, state: Bind
   }
   const table = state.catalog.tablesByFoldedName.get(folded);
   if (!table) {
+    // `x IN 表名` は列の数だけを見る。どのカタログの表も 1 列ではないか、引数を取るので、見える列だけを渡せば足りる。
+    const relation = catalogRelation(tableName, alias, state.catalog);
+    if (relation) return visibleRelationPlan(relation);
     throw new SqlError(`no such table: ${tableName}`);
   }
   const columns: ScanColumnSpec[] = table.columns.map((c) => ({
@@ -118,9 +124,119 @@ export function bindTableRefToScan(tableName: string, alias: string, state: Bind
   };
 }
 
+/** カタログの表の、利用者に見える列だけの計画。 */
+function visibleRelationPlan({ plan, width }: CatalogRelation): LogicalPlan {
+  const schema = plan.schema.slice(0, width);
+  return { kind: "project", input: plan, exprs: schema.map((c, i) => colRefOfOutput(i, c)), schema };
+}
+
+/**
+ * 表の形の PRAGMA の、まだ束縛していない引数 (`FROM sqlite_master m, pragma_table_info(m.name)` の `m.name`)。
+ * `arg の列 = 引数 COLLATE NOCASE` という条件にして、引数の列が見える最も内側の結合か、FROM 全体の外側に置く。
+ */
+interface PendingArg {
+  readonly node: Node;
+  readonly column: number;
+}
+
 interface BoundFromResult {
   plan: LogicalPlan;
   scope: BindScope;
+  pendingArgs?: readonly PendingArg[];
+}
+
+function bindPendingArg(arg: PendingArg, scope: BindScope, state: BindState): BoundExpr {
+  return {
+    kind: "binary",
+    op: "=",
+    left: { kind: "col", index: arg.column, affinity: "TEXT", collation: "NOCASE", name: "arg" },
+    right: bindExpr(arg.node, scope, state, { allowAgg: false }),
+  };
+}
+
+const andAll = (exprs: readonly BoundExpr[]): BoundExpr => exprs.reduce((left, right) => ({ kind: "binary", op: "AND", left, right }));
+
+/** FROM 全体を束縛する。結合の中で決まらなかった PRAGMA の引数は、全ての表が見えるここで条件にする。 */
+function bindFromClause(node: Node, state: BindState, outerScopes: readonly BindScope[]): BoundFromResult {
+  const { plan, scope, pendingArgs } = bindFromItem(node, state, outerScopes);
+  if (!pendingArgs?.length) return { plan, scope };
+  const predicate = andAll(pendingArgs.map((a) => bindPendingArg(a, scope, state)));
+  return { plan: { kind: "filter", input: plan, predicate, schema: plan.schema }, scope };
+}
+
+/** カタログの表 (`sqlite_master`・`pragma_table_info('t')`) を FROM の項目として束縛する。 */
+function bindCatalogRelation(relation: CatalogRelation, alias: string, outerScopes: readonly BindScope[], arg?: Node): BoundFromResult {
+  const tableAlias = asciiFold(alias);
+  const columns = relation.plan.schema.slice(0, relation.width).map(
+    (c, index): ScopeColumn => ({
+      tableAlias,
+      origTableName: alias,
+      colName: asciiFold(c.name),
+      origColName: c.name,
+      index,
+      affinity: c.affinity,
+      collation: c.collation,
+    }),
+  );
+  return {
+    plan: relation.plan,
+    scope: { columns, rowidSources: [{ tableAlias, hasCollision: false, materialize: () => relation.width }], outerScopes },
+    ...(arg && relation.argIndex !== undefined ? { pendingArgs: [{ node: arg, column: relation.argIndex }] } : {}),
+  };
+}
+
+/** `FROM 関数(引数)`。D∞ が持つ表の関数は PRAGMA だけである。 */
+function bindTableFunction(source: Node, aliasName: string | undefined, state: BindState, outerScopes: readonly BindScope[]): BoundFromResult {
+  const { name } = unwrapSchemaObject(source.name);
+  const args = source.args.expr.args.items as Node[];
+  const alias = aliasName ?? name;
+  if (state.catalog.tablesByFoldedName.has(asciiFold(name))) throw new SqlError(`'${name}' is not a function`);
+  const known = catalogRelation(name, alias, state.catalog, args.length > 0);
+  if (!known) {
+    if (asciiFold(name).startsWith("pragma_")) throw new SqlError(`no such table: ${name}`);
+    if (isSchemaTable(name)) throw new SqlError(`'${name}' is not a function`);
+    throw new UnsupportedError(`table-valued function ${name}()`);
+  }
+  if (args.length > 2) throw new SqlError(`too many arguments on ${name}() - max 2`);
+  const [arg, schema] = args;
+  if (schema) {
+    // 2 番目の引数はスキーマの名前。main のほかは、何も持たない temp だけがある。
+    if (schema.type !== "string_literal") throw new UnsupportedError(`a schema argument of ${name}() that is not a string literal`);
+    const folded = asciiFold(schema.value as string);
+    if (folded !== "main" && folded !== "temp") throw new SqlError(`unknown database '${schema.value}'`);
+    if (folded === "temp") return bindCatalogRelation({ ...known, plan: { kind: "empty", schema: known.plan.schema } }, alias, outerScopes, arg);
+  }
+  return bindCatalogRelation(known, alias, outerScopes, arg);
+}
+
+/**
+ * 結合の左右で決まっていない PRAGMA の引数を、この結合の条件にできるものと、外側に送るものに分ける。
+ * LEFT JOIN の右側の引数は、ON に入れなければ意味が変わるので必ずここで束縛する。ほかは、この結合の表の列だけで束縛できたときに
+ * ここに置く (外側の問い合わせの列に当たったものは、まだ見えていない表の列かもしれないので送る)。
+ */
+function placePendingArgs(
+  left: BoundFromResult,
+  right: BoundFromResult,
+  leftWidth: number,
+  joinType: JoinType,
+  scope: BindScope,
+  state: BindState,
+): { here: BoundExpr[]; pending: PendingArg[] } {
+  const here: BoundExpr[] = [];
+  const pending: PendingArg[] = joinType === "LEFT" ? [...(left.pendingArgs ?? [])] : [];
+  const shifted = (right.pendingArgs ?? []).map((a) => ({ ...a, column: a.column + leftWidth }));
+  if (joinType === "LEFT") return { here: shifted.map((a) => bindPendingArg(a, scope, state)), pending };
+  for (const a of [...(left.pendingArgs ?? []), ...shifted]) {
+    let bound: BoundExpr | undefined;
+    try {
+      bound = bindPendingArg(a, scope, state);
+    } catch (e) {
+      if (!(e instanceof SqlError)) throw e;
+    }
+    if (bound && !exprHasOuterRef(bound)) here.push(bound);
+    else pending.push(a);
+  }
+  return { here, pending };
 }
 
 function bindFromItem(
@@ -252,6 +368,9 @@ function bindFromItem(
       }
     }
 
+    const args = placePendingArgs(leftRes, rightRes, leftWidth, joinType, combinedScope, state);
+    if (args.here.length > 0) condition = andAll(condition ? [condition, ...args.here] : args.here);
+
     if (joinType === "CROSS" && condition !== undefined) {
       joinType = "INNER";
     }
@@ -279,6 +398,7 @@ function bindFromItem(
         rowidSources: combinedScope.rowidSources,
         outerScopes,
       },
+      ...(args.pending.length > 0 ? { pendingArgs: args.pending } : {}),
     };
   }
 
@@ -317,12 +437,14 @@ function bindFromItem(
     return bindFromItem(inner, state, outerScopes);
   }
 
-  if (source.type === "func_call") {
-    throw new UnsupportedError(`table-valued function ${source.name.name}()`);
-  }
+  if (source.type === "func_call") return bindTableFunction(source, aliasName, state, outerScopes);
 
   const { name } = unwrapSchemaObject(source);
   const effectiveAlias = aliasName ?? name;
+  if (!state.ctes.has(asciiFold(name)) && !state.catalog.tablesByFoldedName.has(asciiFold(name))) {
+    const relation = catalogRelation(name, effectiveAlias, state.catalog);
+    if (relation) return bindCatalogRelation(relation, effectiveAlias, outerScopes);
+  }
   let plan = bindTableRefToScan(name, effectiveAlias, state);
   const foldedAlias = asciiFold(effectiveAlias);
   const cols: ScopeColumn[] = [];
@@ -996,7 +1118,7 @@ export function bindSingleSelect(
   let plan: LogicalPlan;
   let fromScope: BindScope;
   if (fromClause) {
-    const fromRes = bindFromItem(fromClause.expr, activeState, outerScopes);
+    const fromRes = bindFromClause(fromClause.expr, activeState, outerScopes);
     plan = fromRes.plan;
     fromScope = fromRes.scope;
   } else {

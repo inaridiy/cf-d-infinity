@@ -48,6 +48,7 @@ import { evalExprSync } from "./expr";
 import { isBindTimeConstant, someExpr, validatePartialIndexPredicate, type BoundExpr } from "./expr-ir";
 import { tokenize, unquote, type Token } from "./lexer";
 import type { Node } from "./parser";
+import { rejectSchemaTable } from "./schema-relations";
 
 function bindColumnDefinition(colNode: Node): {
   spec: NewColumnSpec;
@@ -66,6 +67,7 @@ function bindColumnDefinition(colNode: Node): {
   let notNull = false;
   let defaultValue: SqlValue = null;
   let defaultExpr: DefaultExprSpec | undefined;
+  let defaultText: string | undefined;
   let isPrimaryKey = false;
   let pkDir: SortDirection = "ASC";
   let isAutoIncrement = false;
@@ -98,7 +100,8 @@ function bindColumnDefinition(colNode: Node): {
       case "constraint_default": {
         const exprNode = c.expr.type === "paren_expr" ? c.expr.expr : c.expr;
         // DEFAULT を 2 度書けば、後が勝つ (SQLite と同じ)。
-        defaultExpr = bindTimeDefault(exprNode, c.span as string);
+        defaultText = c.span as string;
+        defaultExpr = bindTimeDefault(exprNode, defaultText);
         defaultValue = defaultExpr ? null : evalConstantDefault(exprNode, affinity);
         break;
       }
@@ -114,7 +117,16 @@ function bindColumnDefinition(colNode: Node): {
   }
 
   return {
-    spec: { name, declaredType, affinity, collation, notNull, defaultValue, ...(defaultExpr ? { defaultExpr } : {}) },
+    spec: {
+      name,
+      declaredType,
+      affinity,
+      collation,
+      notNull,
+      defaultValue,
+      ...(defaultExpr ? { defaultExpr } : {}),
+      ...(defaultText !== undefined ? { defaultText } : {}),
+    },
     isPrimaryKey,
     pkDir,
     isAutoIncrement,
@@ -379,6 +391,7 @@ function bindCreateVirtualTable(stmt: Node): CatalogDdlMutation {
     pkColumns: [],
     uniqueIndexes: [],
     fts,
+    sql: stmt.schemaSql as string,
   };
 }
 
@@ -596,6 +609,7 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
     pkColumns,
     uniqueIndexes,
     ...(pkConstraintOrder !== undefined ? { pkConstraintOrder } : {}),
+    sql: stmt.schemaSql as string,
   };
 }
 
@@ -615,6 +629,7 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDd
   const ifNotExists = Boolean(stmt.ifNotExistsKw);
   const isUnique = Boolean(stmt.indexTypeKw);
 
+  rejectSchemaTable(tableName, "indexed");
   const table = catalog.tablesByFoldedName.get(asciiFold(tableName));
   if (!table) {
     throw new SqlError(`no such table: main.${tableName}`);
@@ -704,11 +719,13 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDd
     kind_,
     columns: cols,
     ...(whereExpr !== undefined ? { whereExpr } : {}),
+    sql: stmt.schemaSql as string,
   };
 }
 
 export function bindAlterTable(stmt: Node): CatalogDdlMutation {
   const { name: tableName } = unwrapSchemaObject(stmt.table);
+  rejectSchemaTable(tableName, "altered");
   const action = stmt.actions.items[0] as Node;
   switch (action.type) {
     case "alter_action_rename":
@@ -737,6 +754,7 @@ export function bindAlterTable(stmt: Node): CatalogDdlMutation {
         kind: "add_column",
         tableName,
         column: parsed.spec,
+        columnSql: action.column.schemaSql as string,
       };
     }
     case "alter_action_drop_column":

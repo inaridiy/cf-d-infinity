@@ -61,6 +61,8 @@ export interface ColumnSchema {
   readonly notNull: boolean;
   readonly defaultValue: SqlValue; // 列の affinity 適用済み正規化値 (ADD COLUMN 時の旧行補完にもそのまま使う)
   readonly defaultExpr?: DefaultExprSpec; // あれば defaultValue は NULL (ADD COLUMN では付けられない)
+  /** DEFAULT を書いたままの文面 (PRAGMA table_info の dflt_value)。この欄ができる前の版のカタログにはない。 */
+  readonly defaultText?: string;
 }
 
 export interface PhysicalSlotSchema {
@@ -88,6 +90,10 @@ export interface IndexSchema {
   readonly keyColumns: readonly IndexColumnSpec[];
   /** 部分索引 (`CREATE [UNIQUE] INDEX ... WHERE`) の束縛済み述語 (対象表の物理 `slotIndex` を参照)。 */
   readonly whereExpr?: BoundExpr;
+  /** `sqlite_master` の sql。自動索引と、この欄ができる前の版のカタログにはない (sql/schema-text.ts が定義から作る)。 */
+  readonly sql?: string;
+  /** `sqlite_master` の rowid。表・索引・VIEW を通した作成の順 (SQLite と同じく、今ある最大 + 1)。 */
+  readonly schemaRowid?: number;
 }
 
 export interface FtsTableSpec {
@@ -118,6 +124,9 @@ export interface TableSchema {
    * 表の作成時の索引 (`uniqueIndexes`) は消せず後から作る索引は後ろに付くので、この数は表の生涯を通じて変わらない。
    */
   readonly pkConstraintOrder?: number;
+  /** `sqlite_master` の sql と rowid。`IndexSchema` の同じ欄と同じ。 */
+  readonly sql?: string;
+  readonly schemaRowid?: number;
 }
 
 export interface CatalogSnapshot {
@@ -125,6 +134,9 @@ export interface CatalogSnapshot {
   readonly tablesById: ReadonlyMap<number, TableSchema>;
   /** key は asciiFold(tableName) */
   readonly tablesByFoldedName: ReadonlyMap<string, TableSchema>;
+  /** `PRAGMA user_version` と `PRAGMA application_id` の値。書いていなければ 0。 */
+  readonly userVersion?: number;
+  readonly applicationId?: number;
 }
 
 // ---- 2b. MetaDO への型付き DDL ミューテーション ----
@@ -137,6 +149,7 @@ export interface NewColumnSpec {
   readonly notNull: boolean;
   readonly defaultValue: SqlValue;
   readonly defaultExpr?: DefaultExprSpec;
+  readonly defaultText?: string;
 }
 
 export interface NewIndexColumnRef {
@@ -166,6 +179,8 @@ export type CatalogDdlMutation =
       readonly pkConstraintOrder?: number;
       /** FTS5 仮想表のときだけ設定される。 */
       readonly fts?: FtsTableSpec;
+      /** SQLite が `sqlite_master` に持つ形の文面。省けば定義から作る。create_index の sql も同じ。 */
+      readonly sql?: string;
     }
   | {
       readonly kind: "drop_table";
@@ -181,6 +196,8 @@ export type CatalogDdlMutation =
       readonly kind: "add_column";
       readonly tableName: string;
       readonly column: NewColumnSpec;
+      /** 足す列の定義の文面。省けば表の文面を定義から作り直す。 */
+      readonly columnSql?: string;
     }
   | {
       readonly kind: "create_index";
@@ -192,11 +209,18 @@ export type CatalogDdlMutation =
       readonly kind_: IndexKind;
       readonly columns: readonly NewIndexColumnRef[];
       readonly whereExpr?: BoundExpr;
+      readonly sql?: string;
     }
   | {
       readonly kind: "drop_index";
       readonly name: string;
       readonly ifExists: boolean;
+    }
+  | {
+      /** `PRAGMA user_version = N` と `PRAGMA application_id = N`。SQLite と同じく取引に従い、ROLLBACK で戻る。 */
+      readonly kind: "set_header";
+      readonly field: "userVersion" | "applicationId";
+      readonly value: number;
     };
 
 // ---- 3. RegionDO 同期 MVCC 読取面 & Coprocessor 拡張点 ----
