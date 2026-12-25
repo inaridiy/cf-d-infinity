@@ -555,14 +555,24 @@ export interface TxnHandle {
    * `follow` を渡すと、宣言した主キーの索引の項目を読んだ Region が、その項目の指す行も同じ時刻で読んで返す (行がその Region に
    * あるとき)。行は返り値には載らない: 取引が項目と同じように覚え、行のキーも読取集合に載せるので、続けて行のキーを読む呼出は
    * RPC を送らずに答えを得る。行が別の Region にあれば、その呼出が今までどおり読みに行く (答えは同じで、往復が 1 つ増える)。
+   * いくつかの表の項目を 1 回で読むときは、表ごとの follow を並べて渡す (束の先読み)。
    *
    * `ride` は、相乗りで読んでおくキー。この呼び出しが `keys` のために RPC を送る Region が持つものだけを、同じ RPC で読む
    * (そのために RPC を増やさない)。値は返さず、検証を求めない読取 (`recordReadSpan: false`) として取引が覚える。
    * `sizes` は、読む前に分かっている値の大きさ (`keys` と同じ並び。TOAST のチャンク)。RPC の分け方だけに使い、答えには関わらない。
+   * `atMostBytes` は、先読みのための大きさの上限: 値 (と follow の行) の合計がこれを超える手前までを読み、残りは読まない。
+   * 読まなかったキーの位置にも null が返るので、null を「無い」と読んではならない (読めたかどうかは hasLocal で分かる)。
+   * 検証を求めない読取 (`recordReadSpan: false`) としてだけ使う。持たない実装は、全部を読む。
    */
   batchGet(
     keys: readonly Uint8Array[],
-    opts?: { recordReadSpan?: boolean; follow?: KeyFollow; sizes?: readonly number[]; ride?: readonly Uint8Array[] },
+    opts?: {
+      recordReadSpan?: boolean;
+      follow?: KeyFollow | readonly KeyFollow[];
+      sizes?: readonly number[];
+      ride?: readonly Uint8Array[];
+      atMostBytes?: number;
+    },
   ): Promise<(Uint8Array | null)[]>;
 
   /** 自身の未確定書込バッファに未適用の変更があるか。 */

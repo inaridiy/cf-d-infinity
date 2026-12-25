@@ -370,6 +370,8 @@ it("競合のない batch の RPC は、BEGIN から COMMIT までを手で流�
     );
     counts.push(delivered);
   }
-  expect(counts[1]).toEqual(counts[0]);
+  // 束は、鍵の決まる文の鍵を先にまとめて読む (batch-prefetch.ts) ので、点読取は手で流すより少ない。ほかは同じ。
+  expect(counts[1]).toEqual({ ...counts[0], "r1 batchGet": 1 });
+  expect(counts[0]!["r1 batchGet"]).toBe(2);
   if (process.env.STATS === "1") console.log(counts[1]);
 });

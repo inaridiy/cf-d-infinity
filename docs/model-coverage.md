@@ -253,7 +253,8 @@ load. These are not replays of a counterexample. They confirm that a randomized 
 | `distributed-sql-concurrent` | `readThroughIntent`, `refreshIgnoresIntent`, `noReadIntent`, `noEmptyCheck` |
 | `known-input-units` | `retryUnknownCommit` |
 | `key-order-serial` (reads in primary-key order that stop at `LIMIT`, replayed in commit order against SQLite; run with row keys and with a declared `TEXT` key on a rowid table, whose order is read from the key entries) | `keyOrderReadsUnrecorded`, `keyOrderReadsShort` (both caught with both kinds of key) |
-| `point-read-serial` (transactions that read and write single rows by key, replayed in commit order against SQLite) | `pointReadsUnrecorded`, `cachedPointReadsUnrecorded`, `followedRowsUnrecorded` |
+| `point-read-serial` (transactions that read and write single rows by key, replayed in commit order against SQLite; run statement by statement and as one batch whose keys are read ahead) | `pointReadsUnrecorded`, `cachedPointReadsUnrecorded`, `followedRowsUnrecorded` (all three caught in both forms) |
+| `batch-prefetch` (generated batches that write and then read the same keys, compared with SQLite statement by statement) | `cacheBeforeOwnWrites`; with `batchPrefetchFails` (the read ahead fails) the answers and errors must not change |
 | `backup-restore-chaos` | `pinIgnoresIntent`, `writeOnlyIndexAsPublic`, `unscopedPartPath`, `unconditionalManifest`, `restoreDropsCounter`, `routesBeforeHydration`, `keyEntryDeleteLost` (in the source and in the restored database) |
 | `elle-kv` | `skipUncertaintyRefresh`, `hlcAheadOfWall`, `refreshIgnoresIntent`, `refreshNoClock` (also while the schema of another table keeps changing) |
 

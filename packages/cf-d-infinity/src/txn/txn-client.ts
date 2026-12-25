@@ -589,6 +589,9 @@ class DistributedTxnHandle implements TxnHandle {
       // follow で読んであった行。ここからは、点読取で読んだ値と同じに扱う (大き過ぎて覚えられなくても、この読取には答える)。
       const row = this.followedRows.get(id);
       if (!row) return undefined;
+      // 先読み (recordReadSpan: false) が値を覗くだけなら、行は置いたままにする。pointCache へ移すと、そこの上限 (1 MiB) で、まだ
+      // 使っていない行を追い出すことがある。
+      if (opts.recordReadSpan === false) return { hit: true, value: row.value.slice() };
       this.followedRows.delete(id);
       this.followedBytes -= row.value.byteLength;
       this.cachePoint(id, row.value, row.recorded);
@@ -1191,9 +1194,18 @@ class DistributedTxnHandle implements TxnHandle {
     }
   }
 
-  async batchGet(keys: readonly Uint8Array[], opts: ReadOptions & { sizes?: readonly number[]; ride?: readonly Uint8Array[] } = {}) {
+  async batchGet(
+    keys: readonly Uint8Array[],
+    given: {
+      recordReadSpan?: boolean;
+      follow?: KeyFollow | readonly KeyFollow[];
+      sizes?: readonly number[];
+      ride?: readonly Uint8Array[];
+      atMostBytes?: number;
+    } = {},
+  ) {
     this.checkOpen();
-    if (this.services.faults?.pointReadsUnrecorded) opts = { ...opts, recordReadSpan: false };
+    const opts = { ...given, follow: undefined, ...(this.services.faults?.pointReadsUnrecorded ? { recordReadSpan: false } : {}) };
     const out: (Uint8Array | null)[] = new Array<Uint8Array | null>(keys.length).fill(null);
     // 同じキーは 1 度だけ尋ね、答えを全ての位置へ配る。
     const wanted = new Map<string, Wanted>();
@@ -1230,7 +1242,7 @@ class DistributedTxnHandle implements TxnHandle {
     }
     const { rpc } = this.services;
     // 項目の指す行も一緒に読む。行は覚えておいて後の読取に答えるので、覚えない設定では頼まない。
-    const follow = this.services.disablePointCache ? undefined : opts.follow;
+    const follow = this.services.disablePointCache || (Array.isArray(given.follow) && given.follow.length === 0) ? undefined : given.follow;
     const follows = follow !== undefined;
     const chunkSize = this.services.batchGetChunkSize ?? DEFAULT_BATCH_GET_CHUNK_SIZE;
     // 現在の経路で Region ごとに束ね、束を chunkSize 件ずつに切る。Region の順は経路の順 (決定的)。大きさが分かっている値は、
@@ -1256,6 +1268,8 @@ class DistributedTxnHandle implements TxnHandle {
       });
     };
     const bundles = group(items, 0);
+    // 大きさの上限のある読取 (先読み) は、上限を束に分けて Region に渡し、応答が切れても続きを読まない。
+    const share = given.atMostBytes === undefined ? undefined : Math.max(1, Math.floor(given.atMostBytes / bundles.length));
     const hasHotBundleKey = (b: Bundle) =>
       !this.readOnly && b.items.some((w) => this.advisoryLockFor(w.key) !== undefined);
     // 全ての束が同じ readTs で揃うまで読み直す。揃うまで 1 件も返さないので、読み直しは呼出元から見えない。
@@ -1272,7 +1286,7 @@ class DistributedTxnHandle implements TxnHandle {
       const runBundle = async (b: Bundle, queue: Bundle[], ordered: boolean) => {
         // 別の束が経路を取り直していれば、送る前にこの束だけを新しい経路で束ね直す。
         if (!this.routes.includes(b.r)) return regroup(b, b.attempt, queue, ordered);
-        const req = { ...this.epochs(b.r), keys: b.items.map((w) => w.key), ...(follow ? { follow } : {}) };
+        const req = { ...this.epochs(b.r), keys: b.items.map((w) => w.key), ...(follow ? { follow } : {}), ...(share !== undefined ? { maxBytes: share } : {}) };
         let rows: (KvEntry | null)[] | undefined;
         try {
           const { value, at } = await this.visit(b, async (snapshot) => {
@@ -1297,7 +1311,7 @@ class DistributedTxnHandle implements TxnHandle {
           });
           // 応答は大きさの上限で切れる。読めた分だけをこの束に残し、続きは同じ宛先の新しい束にして同じ時刻で読む。
           // 窓は、応答に載らなかったキーも含めて Region が調べ終えている (met)。
-          if (value.length < b.items.length) {
+          if (value.length < b.items.length && share === undefined) {
             const rest: Bundle = { r: b.r, items: b.items.slice(value.length), attempt: 0, met: b.met, follows };
             bundles.push(rest);
             if (ordered) queue.unshift(rest);
@@ -1326,9 +1340,14 @@ class DistributedTxnHandle implements TxnHandle {
         await drainPool(stale, this.concurrency(), (b) => runBundle(b, stale, false));
       }
     }
-    this.handOver(spans, opts);
-    this.handOver(riding.map(({ key }) => point(key)), { recordReadSpan: false });
-    const recorded = opts.recordReadSpan !== false;
+    if (share === undefined) {
+      this.handOver(spans, opts);
+      this.handOver(riding.map(({ key }) => point(key)), { recordReadSpan: false });
+    } else {
+      // 読めたキーだけを控える (応答に載らなかったキーは、読んでいない)。
+      this.handOver(normalize(bundles.flatMap((b) => b.items.map(({ key }) => point(key)))), { recordReadSpan: false });
+    }
+    const recorded = opts.recordReadSpan !== false && share === undefined;
     for (const { items, values, rows } of bundles)
       items.forEach(({ key, at, ride }, i) => {
         const value = values![i] ?? null;

@@ -15,6 +15,7 @@
 // - Region は 1 つと、表ごとに 2 つ + g/ + u/。
 //
 // 陰性対照: 取引のクライアントが、自分の書込より先に、覚えた値を見るスイッチ (cacheBeforeOwnWrites) で、この検査が落ちること。
+// 先読みの RPC が失敗するスイッチ (batchPrefetchFails) では、答えも誤りも変わらないこと (先読みは捨てて、文は今までどおり読む)。
 //
 //   BATCH_SEEDS=7 npx vitest run test/batch-prefetch.test.ts
 //   node scripts/sweep.mjs test/batch-prefetch.test.ts 1 200 --procs 2
@@ -22,7 +23,7 @@
 import { describe, expect, it } from "vitest";
 import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../src/codec/key";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
-import { SqlEngine, type RequestStep } from "../src/exec/engine";
+import { SqlEngine, type RequestStep, type SqlEngineOptions } from "../src/exec/engine";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import { sqlInt, sqlText, type SqlValue } from "../src/value";
 import { SqliteOracle } from "./oracle/sqlite-oracle";
@@ -232,7 +233,7 @@ async function runDinf(engine: SqlEngine, mode: Mode, stmts: readonly Stmt[], rn
   return { answers };
 }
 
-async function run(seed: number, opts: { faults?: Faults } = {}) {
+async function run(seed: number, opts: { faults?: Faults; engine?: SqlEngineOptions } = {}) {
   const spans = seed % 2 ? spansFromCuts([]) : spansFromCuts([...tableSlotCuts([1, 2, 3, 4, 5, 6], 2), Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX), Uint8Array.of(KEY_PREFIX_UNIQUE_INDEX)]);
   const c = new SimCluster<V2CoprocessorPlan>({ seed, regionSpans: spans, coprocessorRunner: runV2Coprocessor, ...(opts.faults ? { faults: opts.faults } : {}) });
   const oracle = new SqliteOracle();
@@ -240,7 +241,7 @@ async function run(seed: number, opts: { faults?: Faults } = {}) {
   const violations: string[] = [];
   const stats = { batches: 0, statements: 0, errors: 0, rpcs: 0 };
   try {
-    const engine = new SqlEngine(c.client);
+    const engine = new SqlEngine(c.client, opts.engine);
     for (const sql of [...DDL, ...LOAD]) {
       oracle.db.exec(sql);
       await c.run(engine.run(sql));
@@ -288,6 +289,20 @@ describe("束の先読みと、同じ束の中で書いてから読む文", () =
       // 誤りで止まる束も、誤りを越えて続く束も流れている。
       expect(r.stats.errors).toBeGreaterThan(5);
     }, 120_000);
+
+  it("先読みの RPC が失敗しても、答えも誤りも変わらない (先読みは捨てて、文は今までどおり読む)", async () => {
+    for (const seed of SEEDS.slice(0, 4)) expect((await run(seed, { engine: { faults: { batchPrefetchFails: true } } })).violations, `seed ${seed}`).toEqual([]);
+  }, 240_000);
+
+  it("先読みを切っても、答えも誤りも変わらない。Region への RPC は、先読みをしたほうが少ない", async () => {
+    for (const seed of SEEDS.slice(0, 4)) {
+      const [on, off] = [await run(seed), await run(seed, { engine: { batchPrefetch: false } })];
+      expect(off.violations, `seed ${seed}`).toEqual([]);
+      if (process.env.STATS) console.log(`seed ${seed}: RPC ${on.stats.rpcs} (先読みあり) / ${off.stats.rpcs} (なし)`);
+      // 先読みが働いていなければ、ここまでの検査は何も確かめていない。
+      expect(on.stats.rpcs).toBeLessThan(off.stats.rpcs);
+    }
+  }, 240_000);
 
   // 陰性対照: 自分の書込より先に、覚えた値を見る。書く前の値で答える文が出る。
   it("陰性対照: 取引が自分の書込より先に、覚えた値を見ると、この検査が落ちる", async () => {
