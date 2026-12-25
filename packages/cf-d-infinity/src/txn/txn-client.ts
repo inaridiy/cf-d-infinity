@@ -393,8 +393,13 @@ class DistributedTxnHandle implements TxnHandle {
 
   private hold?: SchemaHold;
   private staged?: StagedCatalog;
-  /** 実行した DDL の、SAVEPOINT の位置と、その前の手元の版。 */
-  private readonly ddlLog: { readonly at: number; readonly before: StagedCatalog | undefined }[] = [];
+  /**
+   * 実行した DDL の位置と、その前の手元の版。版はカタログの全体なので、戻れる SAVEPOINT が直前の DDL との間にあるときだけ持つ
+   * (`merged` は持たないもの)。全ての DDL で持つと、多くの表を 1 つの取引で作るときに、表の数の 2 乗でメモリを使う。
+   */
+  private readonly ddlLog: { readonly at: number; before: StagedCatalog | undefined; merged: boolean }[] = [];
+  /** 戻ることのある SAVEPOINT の位置。小さい順に並ぶ。 */
+  private readonly marks: number[] = [];
   /** この取引が作った表の全区間。確定まで、この取引の他には誰も読み書きしない。 */
   private readonly created: KeySpan[] = [];
   /** この取引が Region DO 上に保持する揮発ロックの所有者 ID・保持 Region・保持キー・最大キー (Q2d)。 */
@@ -855,13 +860,30 @@ class DistributedTxnHandle implements TxnHandle {
   /** 書込と DDL を通した位置。 */
   createSavepoint() {
     this.checkOpen();
-    return this.writes.length + this.ddlLog.length;
+    const at = this.writes.length + this.ddlLog.length;
+    this.marks.push(at);
+    return at;
+  }
+  releaseSavepoint(marker: number) {
+    const i = this.marks.lastIndexOf(marker);
+    if (i < 0) return;
+    this.marks.length = i;
+    for (let k = this.ddlLog.length - 1; k >= 0 && this.ddlLog[k]!.at >= marker; k--) this.dropUnreachable(k);
+  }
+  /** k 番目の DDL の直前に戻ることがもうないなら、その版を捨てる。直前の DDL より後ろに SAVEPOINT が残っていれば捨てない。 */
+  private dropUnreachable(k: number) {
+    const entry = this.ddlLog[k]!;
+    const previous = this.ddlLog[k - 1];
+    if (!previous || this.marks.some((m) => m > previous.at && m <= entry.at)) return;
+    entry.before = undefined;
+    entry.merged = true;
   }
   rollbackToSavepoint(marker: number) {
     this.checkOpen();
-    if (!Number.isInteger(marker) || marker < 0 || marker > this.writes.length + this.ddlLog.length)
-      throw RangeError("invalid savepoint");
-    for (let last; (last = this.ddlLog.at(-1)) && last.at >= marker; this.ddlLog.pop()) this.staged = last.before;
+    const mark = this.marks.lastIndexOf(marker);
+    if (mark < 0) throw RangeError("invalid savepoint");
+    this.marks.length = mark + 1;
+    for (let last; (last = this.ddlLog.at(-1)) && last.at >= marker; this.ddlLog.pop()) if (!last.merged) this.staged = last.before;
     // 読んだ値による分岐は巻き戻せないので検証対象は減らさない。
     this.writes.length = marker - this.ddlLog.length;
     this.maxWrittenRowid.clear();
@@ -890,7 +912,8 @@ class DistributedTxnHandle implements TxnHandle {
     // 既存の行から索引を作れなければ (一意索引の重複など)、手元の版を変えずに投げる。
     const entries = op.kind === "create_index" ? await stagedIndexWrites(this, next.catalog) : [];
     await verifyAddedColumn(this, next.catalog, op, this.services.runtime);
-    this.ddlLog.push({ at: this.createSavepoint(), before: this.staged });
+    this.ddlLog.push({ at: this.writes.length + this.ddlLog.length, before: this.staged, merged: false });
+    this.dropUnreachable(this.ddlLog.length - 1);
     for (const { tableId } of next.catalog.tablesById.values())
       if (!this.catalog.tablesById.has(tableId)) this.created.push(...tableSpans(tableId));
     this.staged = next;

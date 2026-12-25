@@ -480,9 +480,11 @@ export interface TxnHandle {
    * SAVEPOINT (文単位ロールバック / 明示 SAVEPOINT 用に現在の書込ログ位置を返す)。
    * `rollbackToSavepoint(marker)` は未確定の `WriteOp` と、取引の中の DDL (`catalog`) を巻き戻す。
    * 記録済みの `ReadSpan` は Serializable 保証 (Savepoint Write-Skew 防止) のため一切切り詰めず単調保持する。
+   * `releaseSavepoint(marker)` は、その位置とそれより後に取った位置へもう戻らないことを伝える。書込は残る。
    */
   createSavepoint(): number;
   rollbackToSavepoint(marker: number): void;
+  releaseSavepoint(marker: number): void;
 
   /**
    * 取引の中で DDL を実行し、反映した後の `catalog` を返す (Q9)。公開するのは commit() で、それまで他の取引には見えない。

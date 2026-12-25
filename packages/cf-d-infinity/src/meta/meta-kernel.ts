@@ -55,6 +55,8 @@ function serialize(data: unknown) {
   });
 }
 function deserialize<T>(text: string): T {
+  // 値ごとに関数を呼ぶ読み方は、表の数に比例して DDL を遅くする。印の付いた値がなければ要らない。
+  if (!/"\$(int|bytes|real)"/.test(text)) return JSON.parse(text) as T;
   return JSON.parse(text, (_, v) => {
     if (v && typeof v === "object") {
       if ("$int" in v) return BigInt(v.$int);
