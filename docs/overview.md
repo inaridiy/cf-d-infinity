@@ -570,8 +570,9 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
     and `DROP TABLE wal_1` billed 0 `rowsWritten` (4 `rowsRead`, `databaseSize` 1.05 MB → 20 KB). `ctx.storage.deleteAll()`
     reclaimed a populated 1.24 MB DO down to 4 KB. Note that `BLOB PRIMARY KEY` inserts bill 2 `rowsWritten` per row
     (table + autoindex), while `INTEGER PRIMARY KEY` inserts bill 1.
-  - *Cold startup, clock skew, and fan-out*: The bundled v2 Worker (`825 KiB`, `199 KiB` gzip, zero WASM) started in
-    1–3 ms. Across 8 independent DOs over 5 rounds, measured inter-DO clock spread was at most 7.5 ms (266× inside the
+  - *Cold startup, clock skew, and fan-out*: The v2 Worker bundle of that day (825 KiB, 199 KiB gzip, no WASM) started
+    in 1–3 ms. `lib/cloudflare.js` of 0.1.0-alpha.0 is 1.5 MB (380 KB gzip) before the minification a deploy may add (780 KB,
+    250 KB gzip); its startup has not been measured again. Across 8 independent DOs over 5 rounds, measured inter-DO clock spread was at most 7.5 ms (266× inside the
     2,000 ms uncertainty window). 4-parallel DO fan-out averaged 15.2 ms vs 49.0 ms serial (3.22×).
   - *End-to-end OLTP, Split, Drizzle rebuild, and Tier-2 MPP*: Warm 1-Region point `SELECT` had p50 7 ms (min 5 ms) and
     1PC `UPDATE` had p50 29 ms. A live `P → L, R` split over real R2 completed in 2,115 ms total with a 75 ms
