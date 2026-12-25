@@ -8,6 +8,7 @@
 
 import type { ColumnType } from "../batch";
 import type {
+  ConflictAction,
   CatalogDdlMutation,
   ColumnSchema,
   CoprocessorPlanBase,
@@ -168,7 +169,7 @@ export interface HashKeyAffinity {
   readonly left: Affinity | null;
   readonly right: Affinity | null;
 }
-export type ConflictAction = "ABORT" | "IGNORE" | "REPLACE";
+export type { ConflictAction };
 
 // ---- 2. 論理計画 IR (LogicalPlan) ----
 
@@ -653,7 +654,8 @@ export interface BoundInsertStmt {
   readonly defaultValues: boolean;
   /** defaultValues=false のときの供給元クエリ (VALUES または SELECT)。 */
   readonly source?: LogicalPlan;
-  readonly conflictAction: ConflictAction;
+  /** 文の OR 句。書かなければ undefined で、制約ごとの ON CONFLICT 句 (なければ ABORT) に従う。 */
+  readonly conflictAction?: ConflictAction;
   readonly upserts: readonly BoundUpsertClause[];
   readonly returning?: BoundReturningSpec;
 }
@@ -662,7 +664,8 @@ export interface BoundUpdateStmt {
   readonly kind: "update";
   readonly table: TableSchema;
   readonly alias: string;
-  readonly conflictAction: ConflictAction;
+  /** 文の OR 句。書かなければ undefined で、制約ごとの ON CONFLICT 句 (なければ ABORT) に従う。 */
+  readonly conflictAction?: ConflictAction;
   /**
    * `UPDATE … FROM` の相手の表 (結合・副問い合わせを含む 1 つの計画)。あるとき、代入式と WHERE の列は
    * [対象の物理スロット 0..S-1, 相手の列 S..] の順に並ぶ。RETURNING は対象の物理スロットだけを見る。

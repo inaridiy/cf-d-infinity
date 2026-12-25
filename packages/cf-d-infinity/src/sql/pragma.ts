@@ -11,9 +11,10 @@
 // - 断るもの: 黙って受けると誤解を招くもの。検査していない integrity_check の "ok"、量れない page_count、守れない
 //   query_only=ON など。知らない名前も断る (SQLite は黙って何もしない)。
 
-import { EXPR_COLUMN_ID, type CatalogSnapshot, type IndexColumnSpec, type IndexSchema, type TableSchema, type ViewSchema } from "../contracts/phase1";
+import { EXPR_COLUMN_ID, type CatalogSnapshot, type ConflictAction, type IndexColumnSpec, type IndexSchema, type TableSchema, type ViewSchema } from "../contracts/phase1";
 import { SqlError, UnsupportedError } from "../errors";
 import { asciiFold, sqlInt, sqlNull, sqlText, type Affinity, type SqlValue } from "../value";
+import { constraintListOrder } from "./index-states";
 import type { Node } from "./parser";
 import type { BoundStatement, LogicalPlan, OutputColumn } from "./plan";
 import { literalText } from "./schema-text";
@@ -57,6 +58,7 @@ interface PragmaIndex {
   readonly unique: boolean;
   readonly origin: "c" | "u" | "pk";
   readonly partial: boolean;
+  readonly onConflict?: ConflictAction;
   readonly keyColumns: readonly IndexColumnSpec[];
 }
 
@@ -75,11 +77,12 @@ function indexesInCreationOrder(table: TableSchema): PragmaIndex[] {
     unique: i.kind === "unique",
     origin: i.origin === "pk" ? "pk" : i.origin === "unique_constraint" ? "u" : "c",
     partial: i.whereExpr !== undefined,
+    onConflict: i.onConflict,
     keyColumns: i.keyColumns,
   });
   const out: (PragmaIndex | null)[] = table.indexes.map((i) => (i.state === "public" ? of(i) : null));
   if (table.rowidMode === "without_rowid") {
-    const pk: PragmaIndex = { name: withoutRowidPkName(table), unique: true, origin: "pk", partial: false, keyColumns: table.pkColumns };
+    const pk: PragmaIndex = { name: withoutRowidPkName(table), unique: true, origin: "pk", partial: false, onConflict: table.pkOnConflict, keyColumns: table.pkColumns };
     out.splice(Math.min(table.pkConstraintOrder ?? 0, out.length), 0, pk);
   }
   return out.filter((i): i is PragmaIndex => i !== null);
@@ -184,7 +187,7 @@ function tableListRow(table: TableSchema): Row {
     sqlText(table.fts ? "virtual" : "table"),
     int(table.columns.length + (table.fts ? 2 : 0)),
     int(table.rowidMode === "without_rowid"),
-    int(0),
+    int(table.strict === true),
   ];
 }
 const viewListRow = (view: ViewSchema, catalog: CatalogSnapshot): Row => [
@@ -248,13 +251,10 @@ const CATALOG_PRAGMAS: Readonly<Record<string, CatalogPragma>> = {
   },
   index_list: {
     columns: ["seq", "name", "unique", "origin", "partial"],
-    // SQLite と同じく、作った順の逆に並べる。
     rows: (catalog, name) => {
       const table = catalog.tablesByFoldedName.get(asciiFold(name));
       if (!table) return [];
-      return indexesInCreationOrder(table)
-        .reverse()
-        .map((i, seq) => [int(seq), sqlText(i.name), int(i.unique), sqlText(i.origin), int(i.partial)]);
+      return constraintListOrder(indexesInCreationOrder(table)).map((i, seq) => [int(seq), sqlText(i.name), int(i.unique), sqlText(i.origin), int(i.partial)]);
     },
     names: tableNames,
   },

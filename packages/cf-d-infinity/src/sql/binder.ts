@@ -14,6 +14,7 @@ import { bindAlterTable, bindCreateIndex, bindCreateTable, rejectReservedName } 
 import { bindDeleteStmt, bindInsertStmt, bindUpdateStmt } from "./binder-dml";
 import { QUERY_BINDER_HOOKS, bindQueryNode } from "./binder-query";
 import { BindState, MAX_PARAM_INDEX, unwrapSchemaObject } from "./binder-scope";
+import { constraintListOrder } from "./index-states";
 import { parseSql, type Node } from "./parser";
 import type { BoundStatement } from "./plan";
 import { bindMaintenance } from "./maintenance-statements";

@@ -158,6 +158,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
           state: "public",
           keyColumns: resolveIndexColumns(columns, index.columns),
           schemaRowid: schemaRowid + 1 + indexes.length,
+          ...(index.onConflict ? { onConflict: index.onConflict } : {}),
         });
       }
       const created: TableSchema = {
@@ -170,6 +171,8 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
         indexes,
         ...(op.pkConstraintOrder !== undefined ? { pkConstraintOrder: op.pkConstraintOrder } : {}),
         ...(op.checks?.length ? { checks: op.checks } : {}),
+        ...(op.pkOnConflict ? { pkOnConflict: op.pkOnConflict } : {}),
+        ...(op.strict ? { strict: true } : {}),
         ...(op.fts !== undefined ? { fts: op.fts } : {}),
         schemaRowid,
       };
