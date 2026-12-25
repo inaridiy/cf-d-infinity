@@ -1,19 +1,22 @@
 // DDL AST → `CatalogDdlMutation` バインダ (`CREATE/DROP/ALTER TABLE`, `CREATE/DROP INDEX`)。
 //
-// 規則 4 静的ゲート: TEMP/VIRTUAL TABLE, STRICT, GENERATED ALWAYS, CHECK, FOREIGN KEY,
-// ON CONFLICT FAIL/ROLLBACK, ALTER DROP/RENAME COLUMN, 部分索引の許可リスト外述語・暗黙 rowid・式索引を構文のみで決定的に拒否する。
+// 規則 4 静的ゲート: TEMP/VIRTUAL TABLE, STRICT, FOREIGN KEY,
+// ON CONFLICT FAIL/ROLLBACK, ALTER DROP/RENAME COLUMN を構文のみで決定的に拒否する。
 
 import type { SortDirection } from "../codec/key";
 import type {
   CatalogDdlMutation,
   CatalogSnapshot,
+  CheckConstraintSpec,
   DefaultExprSpec,
   FtsTableSpec,
   IndexKind,
   NewColumnSpec,
   NewIndexColumnRef,
+  NewKeyColumnRef,
   NewInlineIndexSpec,
   RowidMode,
+  TableSchema,
 } from "../contracts/phase1";
 import { SqlError, UnsupportedError } from "../errors";
 import {
@@ -30,26 +33,72 @@ import {
 } from "../value";
 import {
   BindState,
-  astContainsAggregate,
-  astContainsSubquery,
   bindExpr,
   extractDeclaredType,
   extractKeywords,
-  makePhysicalTableScope,
   parseCollationName,
   parseDirection,
   parseNumberLiteralText,
   rejectUnsupportedConstraintOnConflict,
+  stripCollate,
   unwrapSchemaObject,
   type BindScope,
   type NameRecorder,
 } from "./binder-scope";
-import { astContainsWindow } from "./binder-window";
 import { evalExprSync } from "./expr";
-import { isBindTimeConstant, someExpr, validatePartialIndexPredicate, type BoundExpr } from "./expr-ir";
+import { isBindTimeConstant, someExpr, type BoundExpr } from "./expr-ir";
 import { tokenize, unquote, type Token } from "./lexer";
 import type { Node } from "./parser";
 import { rejectSchemaTable } from "./schema-relations";
+import { orderGeneratedColumns } from "../codec/generated";
+import { bindRowExpr, type RowExprTable } from "./binder-row-expr";
+import { checkHoldsForDefaults } from "./row-expr";
+
+/** まだ束縛していない CHECK。列が全て出揃ってから束縛する (後ろの列も参照できる)。 */
+interface PendingCheck {
+  readonly name?: string;
+  readonly node: Node;
+  readonly text: string;
+}
+
+/** まだ束縛していない生成列の式。 */
+interface PendingGenerated {
+  readonly node: Node;
+  readonly text: string;
+  readonly stored: boolean;
+}
+
+/** 列の式を、全ての列 `table.columns` が見える所で束縛する。循環は断る。 */
+function bindGenerated<C extends NewColumnSpec & { readonly slotIndex: number }>(
+  columns: readonly { readonly column: C; readonly pending?: PendingGenerated }[],
+  table: RowExprTable,
+  names?: NameRecorder,
+): (C & NewColumnSpec)[] {
+  const bound = columns.map(({ column, pending }) =>
+    pending ? { ...column, generated: { ...bindRowExpr(pending.node, pending.text, table, "generated", names), stored: pending.stored } } : column,
+  );
+  const { loop } = orderGeneratedColumns(bound);
+  if (loop) throw new SqlError(`generated column loop on "${loop.name}"`);
+  return bound;
+}
+
+function pendingCheck(c: Node, name: string | undefined): PendingCheck {
+  return { node: c.expr, text: c.span as string, ...(name !== undefined ? { name } : {}) };
+}
+
+function bindChecks(pending: readonly PendingCheck[], table: RowExprTable, names?: NameRecorder): CheckConstraintSpec[] {
+  return pending.map((c) => ({
+    ...bindRowExpr(c.node, c.text, table, "check", names),
+    ...(c.name !== undefined ? { name: c.name } : {}),
+  }));
+}
+
+/** 制約の節から `CONSTRAINT <名前>` の名前を取り出す。 */
+function constraintName(rawC: Node): string | undefined {
+  return rawC.type === "constraint" ? (rawC.name?.name.name as string | undefined) : undefined;
+}
+
+const GENERATED_PRIMARY_KEY = "generated columns cannot be part of the PRIMARY KEY";
 
 function bindColumnDefinition(colNode: Node): {
   spec: NewColumnSpec;
@@ -58,6 +107,8 @@ function bindColumnDefinition(colNode: Node): {
   isAutoIncrement: boolean;
   isUnique: boolean;
   isExactIntegerType: boolean;
+  checks: readonly PendingCheck[];
+  generated?: PendingGenerated;
 } {
   const name = colNode.name.name as string;
   const { declaredType, hasParams } = extractDeclaredType(colNode.dataType);
@@ -73,9 +124,15 @@ function bindColumnDefinition(colNode: Node): {
   let pkDir: SortDirection = "ASC";
   let isAutoIncrement = false;
   let isUnique = false;
+  let hasDefault = false;
+  let generated: PendingGenerated | undefined;
+  const checks: PendingCheck[] = [];
+  // SQLite は列の中で最後に書かれた CONSTRAINT の名前を、次の名前が来るまで後ろの制約にも使う。
+  let currentName: string | undefined;
 
   for (const rawC of colNode.constraints as Node[]) {
     const c = rawC.type === "constraint" ? rawC.constraint : rawC;
+    currentName = constraintName(rawC) ?? currentName;
     switch (c.type) {
       case "constraint_not_null":
         rejectUnsupportedConstraintOnConflict(c.clauses);
@@ -99,6 +156,8 @@ function bindColumnDefinition(colNode: Node): {
         isUnique = true;
         break;
       case "constraint_default": {
+        if (generated) throw new SqlError("cannot use DEFAULT on a generated column");
+        hasDefault = true;
         const exprNode = c.expr.type === "paren_expr" ? c.expr.expr : c.expr;
         // DEFAULT を 2 度書けば、後が勝つ (SQLite と同じ)。
         defaultText = c.span as string;
@@ -107,9 +166,12 @@ function bindColumnDefinition(colNode: Node): {
         break;
       }
       case "constraint_generated":
-        throw new UnsupportedError("GENERATED ALWAYS columns");
+        if (hasDefault || generated) throw new SqlError(`error in generated column "${name}"`);
+        generated = { node: c.expr, text: c.span as string, stored: (c.storageKw ? extractKeywords(c.storageKw)[0] : undefined) === "STORED" };
+        break;
       case "constraint_check":
-        throw new UnsupportedError("CHECK constraints");
+        checks.push(pendingCheck(c, currentName));
+        break;
       case "references_specification":
         throw new UnsupportedError("FOREIGN KEY / REFERENCES constraints");
       default:
@@ -117,7 +179,9 @@ function bindColumnDefinition(colNode: Node): {
     }
   }
 
+  if (generated && isPrimaryKey) throw new SqlError(GENERATED_PRIMARY_KEY);
   return {
+    ...(generated ? { generated } : {}),
     spec: {
       name,
       declaredType,
@@ -133,6 +197,7 @@ function bindColumnDefinition(colNode: Node): {
     isAutoIncrement,
     isUnique,
     isExactIntegerType,
+    checks,
   };
 }
 
@@ -191,35 +256,51 @@ export function rejectReservedName(name: string): void {
   }
 }
 
-/** 索引・主キー・UNIQUE のキー 1 つの、列の名前の節と、明示した照合順序。 */
-export function indexedColumn(idxSpec: Node): { id: Node; collation?: Collation } {
-  let expr = idxSpec.expr;
-  let collation: Collation | undefined;
-  while (expr.type === "paren_expr") expr = expr.expr;
-  if (expr.type === "binary_expr" && extractKeywords(expr.operator)[0] === "COLLATE") {
-    collation = parseCollationName(expr.right.name);
-    expr = expr.left;
-    while (expr.type === "paren_expr") expr = expr.expr;
-  }
-  if (expr.type !== "identifier") {
-    throw new UnsupportedError("expression indexes");
-  }
-  return { id: expr, ...(collation ? { collation } : {}) };
+/** 索引の項が列を指すなら、その名前。SQLite では、文字列だけの項も列の名前として読む。 */
+function indexedColumnName(expr: Node): string | undefined {
+  return expr.type === "identifier" ? expr.name : expr.type === "string_literal" ? expr.value : undefined;
 }
 
-function parseIndexedColumnSpec(
+/** 列を直に指す字句 (キーの列の名前) を控える所。ALTER TABLE の改名だけが渡す。 */
+type NoteColumn = ((id: Node, columnName: string) => void) | undefined;
+
+function noteColumnsOf(table: TableSchema, names: NameRecorder): NoteColumn {
+  const ids = new Map(table.columns.map((c) => [asciiFold(c.name), c.columnId]));
+  return (id, columnName) => names.column(id, { tableId: table.tableId, columnId: ids.get(asciiFold(columnName))!, named: true });
+}
+
+/** 主キーと UNIQUE 制約の 1 列。 */
+function parseKeyColumnSpec(idxSpec: Node, colMap: ReadonlyMap<string, NewColumnSpec>, note: NoteColumn): NewKeyColumnRef {
+  const { expr, collation } = stripCollate(idxSpec.expr);
+  const name = indexedColumnName(expr);
+  if (name === undefined) {
+    if (expr.type === "member_expr") throw new SqlError('the "." operator prohibited in index expressions');
+    throw new SqlError("expressions prohibited in PRIMARY KEY and UNIQUE constraints");
+  }
+  const col = colMap.get(asciiFold(name));
+  if (!col) throw new SqlError(`no such column: ${name}`);
+  note?.(expr, col.name);
+  return { columnName: col.name, dir: parseDirection(idxSpec.direction), collation: collation ?? col.collation };
+}
+
+/**
+ * CREATE INDEX の 1 列。列の名前でなければ式として束縛する。外側の COLLATE は索引の照合順序になり、式の値は変えない。
+ * 式の照合順序は、中の列に依らず BINARY が既定である (sqlite3CreateIndex)。
+ */
+function parseIndexColumnSpec(
   idxSpec: Node,
   colMap: ReadonlyMap<string, NewColumnSpec>,
+  table: TableSchema,
+  names: NameRecorder | undefined,
 ): NewIndexColumnRef {
-  const { id, collation } = indexedColumn(idxSpec);
-  const col = colMap.get(asciiFold(id.name));
-  if (!col) {
-    throw new SqlError(`no such column: ${id.name}`);
-  }
+  const { expr, collation } = stripCollate(idxSpec.expr);
+  const name = indexedColumnName(expr);
+  if (name !== undefined && (expr.type === "string_literal" || colMap.has(asciiFold(name)))) 
+    return parseKeyColumnSpec(idxSpec, colMap, names && noteColumnsOf(table, names));
   return {
-    columnName: col.name,
     dir: parseDirection(idxSpec.direction),
-    collation: collation ?? col.collation,
+    collation: collation ?? "BINARY",
+    expr: bindRowExpr(expr, idxSpec.span as string, table, "index_expr", names),
   };
 }
 
@@ -285,7 +366,7 @@ function parseFts5TokenizerOption(rawTokens: readonly Token[]): {
   throw new UnsupportedError(`fts5 tokenizer "${args[0]}"`);
 }
 
-function bindCreateVirtualTable(stmt: Node): CatalogDdlMutation {
+function bindCreateVirtualTable(stmt: Node): CreateOf<"create_table"> {
   const { name } = unwrapSchemaObject(stmt.name);
   rejectReservedName(name);
   const ifNotExists = Boolean(stmt.ifNotExistsKw);
@@ -401,7 +482,17 @@ function bindCreateVirtualTable(stmt: Node): CatalogDdlMutation {
   };
 }
 
-export function bindCreateTable(stmt: Node): CatalogDdlMutation {
+type CreateOf<K extends "create_table" | "create_index"> = Extract<CatalogDdlMutation, { readonly kind: K }>;
+
+/**
+ * existing は、既にある表の文面 (ALTER TABLE が書き換えたもの) を調べ直すときだけ渡す。式をその表の物理の位置に束縛し、文面の
+ * 中の列の名前を names に控える。
+ */
+export function bindCreateTable(
+  stmt: Node,
+  existing?: { readonly table: TableSchema; readonly names: NameRecorder },
+): CreateOf<"create_table"> {
+  const note = existing && noteColumnsOf(existing.table, existing.names);
   if (stmt.kind) {
     const kw = String(stmt.kind.kindKw?.name ?? "").toUpperCase();
     if (kw === "VIRTUAL") {
@@ -445,6 +536,7 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
       }
       parsedCols.push(parsed);
       colMap.set(folded, parsed.spec);
+      note?.(el.name, parsed.spec.name);
       colMetaMap.set(folded, parsed);
     } else {
       tableConstraints.push(el);
@@ -458,12 +550,14 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
   // 制約は SQLite が自動索引を作る順 (列定義の制約を列順に、続けて表制約を宣言順に) で並べる。
   // SQLite は一意性の検査をこの作成順の逆順で行い、UPSERT・エラー表示・OR REPLACE の対象がそれに従うため、
   // `uniqueIndexes` の並びはこの作成順をそのまま保つ (主キーの位置は "pk" で印を付け、後で索引か d/ キーに決める)。
-  type PendingConstraint = { readonly kind: "pk" } | { readonly kind: "unique"; readonly columns: NewIndexColumnRef[] };
+  type PendingConstraint = { readonly kind: "pk" } | { readonly kind: "unique"; readonly columns: NewKeyColumnRef[] };
   const pending: PendingConstraint[] = [];
-  let declaredPk: NewIndexColumnRef[] | null = null;
+  let declaredPk: NewKeyColumnRef[] | null = null;
   let pkAutoIncrement = false;
   // 主キーを列制約で宣言したか (表制約 `PRIMARY KEY (...)` なら false)。WITHOUT ROWID の主キー作成順に効く。
   let pkAtColumn = false;
+  // 列の CHECK が先で、表の CHECK が後 (宣言の順)。ON CONFLICT 句は、SQLite と同じく読んで捨てる。
+  const pendingChecks: PendingCheck[] = parsedCols.flatMap((pc) => pc.checks);
 
   for (const pc of parsedCols) {
     if (pc.isPrimaryKey) {
@@ -500,18 +594,20 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
           throw new SqlError(`table "${name}" has more than one primary key`);
         }
         const items = c.columns.expr.items as Node[];
-        declaredPk = items.map((it) => parseIndexedColumnSpec(it, colMap));
+        declaredPk = items.map((it) => parseKeyColumnSpec(it, colMap, note));
+        if (declaredPk.some((k) => colMetaMap.get(asciiFold(k.columnName))!.generated)) throw new SqlError(GENERATED_PRIMARY_KEY);
         pending.push({ kind: "pk" });
         break;
       }
       case "constraint_unique": {
         rejectUnsupportedConstraintOnConflict(c.clauses);
         const items = c.columns.expr.items as Node[];
-        pending.push({ kind: "unique", columns: items.map((it) => parseIndexedColumnSpec(it, colMap)) });
+        pending.push({ kind: "unique", columns: items.map((it) => parseKeyColumnSpec(it, colMap, note)) });
         break;
       }
       case "constraint_check":
-        throw new UnsupportedError("CHECK constraints");
+        pendingChecks.push(pendingCheck(c, constraintName(rawC)));
+        break;
       case "constraint_foreign_key":
         throw new UnsupportedError("FOREIGN KEY constraints");
       default:
@@ -520,7 +616,7 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
   }
 
   let rowidMode: RowidMode;
-  let pkColumns: NewIndexColumnRef[] = [];
+  let pkColumns: NewKeyColumnRef[] = [];
 
   if (withoutRowid) {
     if (!declaredPk || declaredPk.length === 0) {
@@ -606,21 +702,44 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
     return pc.spec;
   });
 
+  // 物理スロットの割り当ては MetaDO (`mutate` の create_table) と同じ: 隠し rowid があれば先頭がそれで、後は宣言の順。
+  const firstSlot = rowidMode === "hidden_rowid" ? 1 : 0;
+  const slotOf = (columnName: string) =>
+    firstSlot + finalColumns.findIndex((c) => asciiFold(c.name) === asciiFold(columnName));
+  // 既にある表の文面なら、列の番号と位置はその表のもの (DROP COLUMN の後は、宣言の順と物理の位置がずれる)。
+  const placed = finalColumns.map((c, i) => {
+    const at = existing?.table.columns[i];
+    return { ...c, slotIndex: firstSlot + i, ...(at && { columnId: at.columnId, slotIndex: at.slotIndex }) };
+  });
+  const rowTable: RowExprTable = {
+    ...existing?.table,
+    name,
+    rowidMode,
+    columns: placed,
+    pkColumns: existing?.table.pkColumns ?? pkColumns.map((c) => ({ slotIndex: slotOf(c.columnName) })),
+  };
+  const checks = bindChecks(pendingChecks, rowTable, existing?.names);
+  const columns = bindGenerated(placed.map((column, i) => ({ column, pending: parsedCols[i]!.generated })), rowTable, existing?.names).map(
+    ({ slotIndex: _, ...spec }) => spec,
+  );
+  if (columns.every((c) => c.generated)) throw new SqlError("must have at least one non-generated column");
+
   return {
     kind: "create_table",
     name,
     ifNotExists,
     rowidMode,
-    columns: finalColumns,
+    columns,
     pkColumns,
     uniqueIndexes,
     ...(pkConstraintOrder !== undefined ? { pkConstraintOrder } : {}),
     sql: stmt.schemaSql as string,
+    ...(checks.length > 0 ? { checks } : {}),
   };
 }
 
 /** names を渡せば、文面の中の列の名前を控える (ALTER TABLE の改名が使う)。 */
-export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot, names?: NameRecorder): CatalogDdlMutation {
+export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot, names?: NameRecorder): CreateOf<"create_index"> {
   const clauses = (stmt.clauses ?? []) as Node[];
   let whereNode: Node | undefined;
   for (const cl of clauses) {
@@ -659,16 +778,9 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot, names?: Na
   }
 
   const items = stmt.columns.expr.items as Node[];
-  const cols = items.map((it) => parseIndexedColumnSpec(it, colMap));
+  const cols = items.map((it) => parseIndexColumnSpec(it, colMap, table, names));
   if (cols.length === 0) {
     throw new SqlError("index must specify at least one column");
-  }
-  if (names) {
-    for (const it of items) {
-      const { id } = indexedColumn(it);
-      const { columnId } = table.columns.find((c) => asciiFold(c.name) === asciiFold(id.name))!;
-      names.column(id, { tableId: table.tableId, columnId, named: true });
-    }
   }
 
   let kind_: IndexKind;
@@ -680,13 +792,12 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot, names?: Na
     kind_ = "global";
   } else {
     const firstIdxCol = cols[0]!;
-    const tableCol = table.columns.find(
-      (c) => asciiFold(c.name) === asciiFold(firstIdxCol.columnName),
-    )!;
+    const tableCol = table.columns.find((c) => c.name === firstIdxCol.columnName);
     const pk0 = table.pkColumns[0];
     if (
       table.rowidMode !== "hidden_rowid" &&
       pk0 !== undefined &&
+      tableCol !== undefined &&
       pk0.columnId === tableCol.columnId &&
       pk0.collation === firstIdxCol.collation
     ) {
@@ -696,34 +807,7 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot, names?: Na
     }
   }
 
-  let whereExpr: BoundExpr | undefined;
-  if (whereNode) {
-    const exprNode = whereNode.expr as Node;
-    // DEFAULT_NO_QUERY_HOOKS は UnsupportedError を投げるため、SQLite 自体が禁止する副問い合わせ等は束縛前に SqlError で弾く。
-    if (astContainsSubquery(exprNode)) {
-      throw new SqlError("subqueries prohibited in partial index WHERE clauses");
-    }
-    if (astContainsAggregate(exprNode)) {
-      throw new SqlError("misuse of aggregate in partial index WHERE clause");
-    }
-    if (astContainsWindow(exprNode)) {
-      throw new SqlError("misuse of window function in partial index WHERE clause");
-    }
-    const baseScope = makePhysicalTableScope(table, table.name, 0, false);
-    const scope: BindScope = {
-      columns: baseScope.columns,
-      // SQLite は部分索引述語で rowid を許すが、D∞ では暗黙 rowid を静的制限として UnsupportedError にする。
-      rowidSources: baseScope.rowidSources.map((rs) => ({
-        ...rs,
-        materialize: () => {
-          throw new UnsupportedError("rowid in partial index WHERE clause");
-        },
-      })),
-      outerScopes: [],
-    };
-    whereExpr = bindExpr(exprNode, scope, new BindState(catalog, undefined, undefined, undefined, undefined, names), { allowAgg: false });
-    validatePartialIndexPredicate(whereExpr);
-  }
+  const where = whereNode ? bindRowExpr(whereNode.expr, whereNode.span as string, table, "partial_index", names) : undefined;
 
   return {
     kind: "create_index",
@@ -733,12 +817,47 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot, names?: Na
     ifNotExists,
     kind_,
     columns: cols,
-    ...(whereExpr !== undefined ? { whereExpr } : {}),
+    ...(where !== undefined ? { whereExpr: where.expr, whereText: where.text } : {}),
     sql: stmt.schemaSql as string,
   };
 }
 
-export function bindAlterTable(stmt: Node): CatalogDdlMutation {
+/**
+ * ADD COLUMN の、行に束縛する式 (CHECK と生成列)。SQLite は既にある行が満たすかも確かめる。新しい列だけに依る式なら、どの行でも値は DEFAULT で同じなので、
+ * 行を読まずに 1 度の評価で決まる (満たさなければ、行の有無で変わらないように形で断る)。他の列にも依るなら行を読む。
+ * 生成列の値は行ごとに違うので、その NOT NULL も行を読んで確かめる。
+ */
+function bindAddedColumn(
+  { spec, checks: pending, generated }: ReturnType<typeof bindColumnDefinition>,
+  tableName: string,
+  catalog: CatalogSnapshot,
+): Pick<Extract<CatalogDdlMutation, { kind: "add_column" }>, "column" | "boundTo" | "checks" | "verifyRows"> {
+  if (pending.length === 0 && !generated) return { column: spec };
+  const table = catalog.tablesByFoldedName.get(asciiFold(tableName));
+  if (!table) throw new SqlError(`no such table: ${tableName}`);
+  const slotIndex = table.physicalSlots.length;
+  const added = { ...spec, slotIndex };
+  const rowTable: RowExprTable = { ...table, columns: [...table.columns, added] };
+  const checks = bindChecks(pending, rowTable);
+  const { slotIndex: _, ...column } = bindGenerated<NewColumnSpec & { slotIndex: number }>(
+    [...table.columns.map((column) => ({ column })), { column: added, pending: generated }],
+    rowTable,
+  ).at(-1)!;
+  let verifyRows = generated !== undefined && spec.notNull;
+  for (const check of checks) {
+    const verdict = checkHoldsForDefaults(check, new Map(generated ? [] : [[slotIndex, spec.defaultValue]]));
+    if (verdict === false) throw new SqlError("CHECK constraint failed");
+    if (verdict === "depends_on_row") verifyRows = true;
+  }
+  return {
+    column,
+    boundTo: { tableId: table.tableId, slotCount: slotIndex },
+    ...(checks.length > 0 ? { checks } : {}),
+    ...(verifyRows ? { verifyRows: true } : {}),
+  };
+}
+
+export function bindAlterTable(stmt: Node, catalog: CatalogSnapshot): CatalogDdlMutation {
   const { name: tableName } = unwrapSchemaObject(stmt.table);
   rejectSchemaTable(tableName, "altered");
   const action = stmt.actions.items[0] as Node;
@@ -762,13 +881,14 @@ export function bindAlterTable(stmt: Node): CatalogDdlMutation {
         // SQLite は表が空のときだけ許すが、行の有無で変わらないように形で断る。
         throw new SqlError("Cannot add a column with non-constant default");
       }
-      if (parsed.spec.notNull && parsed.spec.defaultValue === null) {
+      if (parsed.generated?.stored) throw new SqlError("cannot add a STORED column");
+      if (parsed.spec.notNull && parsed.spec.defaultValue === null && !parsed.generated) {
         throw new SqlError("Cannot add a NOT NULL column with default value NULL");
       }
       return {
         kind: "add_column",
         tableName,
-        column: parsed.spec,
+        ...bindAddedColumn(parsed, tableName, catalog),
         columnSql: action.column.schemaSql as string,
       };
     }

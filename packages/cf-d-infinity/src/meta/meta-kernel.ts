@@ -1,5 +1,6 @@
 import { compareBytes } from "../codec/key";
 import {
+  EXPR_COLUMN_ID,
   KEYSPACE_END,
   KEYSPACE_START,
   REGION_ID_RE,
@@ -71,8 +72,10 @@ export function snapshot(state: CatalogState): CatalogSnapshot {
     ...(state.applicationId !== undefined ? { applicationId: state.applicationId } : {}),
   };
 }
-function resolve(columns: readonly ColumnSchema[], refs: readonly NewIndexColumnRef[]): IndexColumnSpec[] {
-  return refs.map(({ columnName, dir, collation }) => {
+/** 索引と主キーの列の指定を、表の物理の位置に直す。 */
+export function resolveIndexColumns(columns: readonly ColumnSchema[], refs: readonly NewIndexColumnRef[]): IndexColumnSpec[] {
+  return refs.map(({ columnName, expr, dir, collation }) => {
+    if (expr) return { slotIndex: -1, columnId: EXPR_COLUMN_ID, dir, collation, expr };
     const col = columns.find((c) => asciiFold(c.name) === asciiFold(columnName));
     if (!col) throw new SqlError("no such column: " + columnName);
     return { slotIndex: col.slotIndex, columnId: col.columnId, dir, collation };
@@ -139,7 +142,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       const pkColumns: IndexColumnSpec[] =
         op.rowidMode === "hidden_rowid"
           ? [{ columnId: 0, slotIndex: 0, dir: "ASC", collation: "BINARY" }]
-          : resolve(columns, op.pkColumns);
+          : resolveIndexColumns(columns, op.pkColumns);
       const indexes: IndexSchema[] = [];
       for (const index of op.uniqueIndexes) {
         const origin = index.origin ?? "user";
@@ -153,7 +156,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
           kind: index.kind,
           origin,
           state: "public",
-          keyColumns: resolve(columns, index.columns),
+          keyColumns: resolveIndexColumns(columns, index.columns),
           schemaRowid: schemaRowid + 1 + indexes.length,
         });
       }
@@ -166,6 +169,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
         physicalSlots,
         indexes,
         ...(op.pkConstraintOrder !== undefined ? { pkConstraintOrder: op.pkConstraintOrder } : {}),
+        ...(op.checks?.length ? { checks: op.checks } : {}),
         ...(op.fts !== undefined ? { fts: op.fts } : {}),
         schemaRowid,
       };
@@ -208,11 +212,18 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       if (findView(op.tableName)) throw new SqlError("Cannot add a column to a view");
       const t = table(op.tableName);
       if (t.fts) throw new SqlError("virtual tables may not be altered");
+      if (op.boundTo && (op.boundTo.tableId !== t.tableId || op.boundTo.slotCount !== t.physicalSlots.length))
+        throw new StaleSchemaError(Math.max(0, state.schemaEpoch - 1), state.schemaEpoch);
       if (t.columns.some((c) => same(c.name, op.column.name)))
         throw new SqlError("duplicate column name: " + op.column.name);
       const columnId = t.physicalSlots.reduce((max, slot) => Math.max(max, slot.columnId), 0) + 1;
       const { logical, physical } = column(op.column, columnId, t.physicalSlots.length);
-      const added: TableSchema = { ...t, columns: [...t.columns, logical], physicalSlots: [...t.physicalSlots, physical] };
+      const added: TableSchema = {
+        ...t,
+        columns: [...t.columns, logical],
+        physicalSlots: [...t.physicalSlots, physical],
+        ...(op.checks?.length ? { checks: [...(t.checks ?? []), ...op.checks] } : {}),
+      };
       replace(t, { ...added, sql: op.columnSql !== undefined ? addColumnText(t.sql!, op.columnSql) : tableText(added) });
       break;
     }
@@ -238,10 +249,11 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
             kind: op.kind_,
             origin: "user",
             state: "public",
-            keyColumns: resolve(t.columns, op.columns),
+            keyColumns: resolveIndexColumns(t.columns, op.columns),
             ...(op.whereExpr !== undefined ? { whereExpr: op.whereExpr } : {}),
             ...(op.sql !== undefined ? { sql: op.sql } : {}),
             schemaRowid: nextSchemaRowid(tables, views),
+            ...(op.whereText !== undefined ? { whereText: op.whereText } : {}),
           },
         ],
       });

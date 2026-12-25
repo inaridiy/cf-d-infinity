@@ -10,6 +10,7 @@ import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import { SqliteOracle, compareStrictResults } from "./oracle/sqlite-oracle";
+import { expectSameEverywhere } from "./oracle/placement-diff";
 import { InMemTxnClient } from "./sim/inmem-txn";
 import { SimCluster } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
@@ -177,10 +178,12 @@ describe("日時関数", () => {
     }
   });
 
-  it("部分索引の述語には使えない", async () => {
-    const engine = new SqlEngine(new InMemTxnClient(), { nowMs: () => NOW_MS });
-    await engine.run("CREATE TABLE t (id INTEGER PRIMARY KEY, at TEXT)");
-    await expect(engine.run("CREATE INDEX i ON t (at) WHERE at > date('now')")).rejects.toThrow(/partial index/);
+  it("部分索引の述語で時刻を読めば、SQLite と同じく行を書くときに断る。時刻を読まない使い方はできる", async () => {
+    await expectSameEverywhere([
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, at TEXT)", "CREATE INDEX i ON t (at) WHERE at > date('now')", "INSERT INTO t VALUES (1, '2024-01-01')", "DROP INDEX i",
+      "CREATE INDEX i ON t (at) WHERE date(at) > '2024-01-01'", "INSERT INTO t VALUES (1, '2024-01-01'), (2, '2024-01-02')", "INSERT INTO t VALUES (3, 'now')",
+      "SELECT id FROM t WHERE date(at) > '2024-01-01'",
+    ]);
   });
 });
 

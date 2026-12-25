@@ -65,7 +65,7 @@ function bindAstWithState(
     }
 
     case "alter_table_stmt":
-      return { kind: "ddl", mutation: bindAlterTable(ast) };
+      return { kind: "ddl", mutation: bindAlterTable(ast, catalog) };
 
     case "create_index_stmt":
       return { kind: "ddl", mutation: bindCreateIndex(ast, catalog) };

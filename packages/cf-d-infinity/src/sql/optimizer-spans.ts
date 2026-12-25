@@ -27,8 +27,10 @@ import {
 } from "../value";
 import {
   EMPTY_EVAL_CTX,
+  colRefPreserving,
   comparisonAffinity,
   evalExprSync,
+  exprAffinity,
   exprCollation,
   exprEquals,
   mapChildExprs,
@@ -911,8 +913,8 @@ function buildCoveringOutputMap(
 ): IndexOutputSource[] | null {
   const idxSlotPos = new Map<number, number>();
   for (let i = 0; i < index.keyColumns.length; i++) {
-    const slot = index.keyColumns[i]!.slotIndex;
-    if (!idxSlotPos.has(slot)) idxSlotPos.set(slot, i);
+    const { slotIndex: slot, expr } = index.keyColumns[i]!;
+    if (!expr && !idxSlotPos.has(slot)) idxSlotPos.set(slot, i);
   }
   // unique 索引 (`u/`) は value = encodeRow([...uniqueValues, ...pkValues]) のため PK 列も無損失カバー可能。
   const pkSlotPos = new Map<number, number>();
@@ -942,20 +944,18 @@ function buildCoveringOutputMap(
 
 /** 主キーか一意索引の全列が等値か IN で決まる走査の、行数の上限。決まらなければ null。 */
 export function pointRowBound(scan: Extract<LogicalPlan, { kind: "scan" }>): number | null {
-  const slotToScanIdx = new Map<number, number>();
-  scan.columns.forEach((c, i) => {
-    if (c.slotIndex >= 0) slotToScanIdx.set(c.slotIndex, i);
-  });
+  const view = viewIndexedExprs(scan);
+  const { slotToScanIdx } = view;
   const uniqueKeys = [
     scan.table.pkColumns,
     ...scan.table.indexes
       .filter((ix) => ix.kind === "unique" && ix.whereExpr === undefined && indexVisibleToQueries(ix))
-      .map((ix) => ix.keyColumns),
+      .map((ix) => view.keyColumns(ix)),
   ];
   let best: number | null = null;
   for (const specs of uniqueKeys) {
     if (specs.length === 0) continue;
-    const cons = extractColumnConstraints(scan.predicates, scan.columns, specs, slotToScanIdx);
+    const cons = extractColumnConstraints(view.predicates, view.columns, specs, slotToScanIdx);
     let rows = 1;
     for (const spec of specs) {
       const si = slotToScanIdx.get(spec.slotIndex);
@@ -966,6 +966,72 @@ export function pointRowBound(scan: Extract<LogicalPlan, { kind: "scan" }>): num
     if (Number.isFinite(rows)) best = Math.min(best ?? rows, rows);
   }
   return best;
+}
+
+/**
+ * 式索引のキーを、走査の列の後ろに足した仮の列として見せた走査。
+ *
+ * 索引選びは「列に掛かる条件」だけを見る。そこで、索引の式と同じ部分式を仮の列への参照に置き換えた述語の写しと、式の代わりに
+ * 仮の列を指すキー列を渡す。区間を狭めるためだけに使い、読んだ行に掛ける条件 (residualFilter) は元の述語のままなので、
+ * ここでの見落としは遅くなるだけで、答えは変わらない。仮の列は計画には残らない。
+ */
+interface IndexView {
+  readonly columns: readonly ScanColumnSpec[];
+  readonly predicates: readonly BoundExpr[];
+  readonly slotToScanIdx: ReadonlyMap<number, number>;
+  keyColumns(index: IndexSchema): readonly IndexColumnSpec[];
+  /** 走査の列に対する式の中の、索引の式と同じ部分を、仮の列への参照に置き換える。 */
+  rewrite(expr: BoundExpr): BoundExpr;
+}
+
+function viewIndexedExprs(scan: Extract<LogicalPlan, { kind: "scan" }>): IndexView {
+  const { table } = scan;
+  const slotToScanIdx = new Map<number, number>();
+  scan.columns.forEach((c, i) => {
+    if (c.slotIndex >= 0) slotToScanIdx.set(c.slotIndex, i);
+  });
+  // 走査の列で書き直した、索引の式。走査が読まない列に依る式は、どの述語にも現れないので見なくてよい。
+  const exprs: { readonly expr: BoundExpr; readonly slot: number }[] = [];
+  const slotOfKey = new Map<IndexColumnSpec, number>();
+  const columns = [...scan.columns];
+  for (const index of table.indexes) {
+    if (!indexVisibleToQueries(index)) continue;
+    for (const key of index.keyColumns) {
+      if (!key.expr || someExpr(key.expr.expr, (e) => e.kind === "col" && !slotToScanIdx.has(e.index))) continue;
+      const expr = foldPartialWhereConsts(remapExprCols(key.expr.expr, (slot) => slotToScanIdx.get(slot)!));
+      let known = exprs.find((e) => exprEquals(e.expr, expr));
+      if (!known) {
+        known = { expr, slot: table.physicalSlots.length + exprs.length };
+        exprs.push(known);
+        slotToScanIdx.set(known.slot, columns.length);
+        columns.push({
+          slotIndex: known.slot, columnId: key.columnId, name: key.expr.text,
+          affinity: exprAffinity(expr) ?? "BLOB", collation: exprCollation(expr), isRowid: false,
+        });
+      }
+      slotOfKey.set(key, known.slot);
+    }
+  }
+  if (exprs.length === 0)
+    return { columns, predicates: scan.predicates, slotToScanIdx, keyColumns: (index) => index.keyColumns, rewrite: (e) => e };
+  const replace = (expr: BoundExpr): BoundExpr => {
+    const hit = exprs.find((e) => exprEquals(e.expr, expr));
+    return hit ? colRefPreserving(slotToScanIdx.get(hit.slot)!, expr) : mapChildExprs(expr, replace);
+  };
+  const rewrite = (expr: BoundExpr) => replace(foldPartialWhereConsts(expr));
+  return {
+    columns,
+    // 元の述語も残す。`a > 5` の式索引があっても、a の索引は a > 5 で絞れる。
+    predicates: [...scan.predicates, ...scan.predicates.map(rewrite)],
+    slotToScanIdx,
+    keyColumns: (index) => index.keyColumns.map((k) => (k.expr ? { ...k, slotIndex: slotOfKey.get(k) ?? -1 } : k)),
+    rewrite,
+  };
+}
+
+/** 走査の列に対する式 `expr` が、どれかの索引のキーの式と同じか。 */
+export function isIndexedExpr(scan: Extract<LogicalPlan, { kind: "scan" }>, expr: BoundExpr): boolean {
+  return expr.kind !== "col" && viewIndexedExprs(scan).rewrite(expr).kind === "col";
 }
 
 interface AccessPlanCandidate {
@@ -995,10 +1061,8 @@ export function selectAccessPathForScan(
 
   if (disableOptimizations) return fullScanPlan;
 
-  const slotToScanIdx = new Map<number, number>();
-  for (let i = 0; i < scan.columns.length; i++) {
-    if (scan.columns[i]!.slotIndex >= 0) slotToScanIdx.set(scan.columns[i]!.slotIndex, i);
-  }
+  const view = viewIndexedExprs(scan);
+  const { slotToScanIdx } = view;
 
   const candidates: AccessPlanCandidate[] = [{ score: 10, plan: fullScanPlan }];
 
@@ -1087,17 +1151,13 @@ export function selectAccessPathForScan(
     if (!indexVisibleToQueries(index) || index.keyColumns.length === 0) continue;
     const isPartial = index.whereExpr !== undefined;
     if (isPartial && !predicatesImplyPartialWhere(scan, table, index.whereExpr!)) continue;
-    const idxConstraints = extractColumnConstraints(
-      scan.predicates,
-      scan.columns,
-      index.keyColumns,
-      slotToScanIdx,
-    );
+    const keyColumns = view.keyColumns(index);
+    const idxConstraints = extractColumnConstraints(view.predicates, view.columns, keyColumns, slotToScanIdx);
     const coveringMap = buildCoveringOutputMap(scan, index);
 
     if (index.kind === "local") {
       // ローカル索引は先頭列 (= pk[0]) の等値/IN が必要
-      const c0 = index.keyColumns[0]!;
+      const c0 = keyColumns[0]!;
       const c0Idx = slotToScanIdx.get(c0.slotIndex);
       const c0Con =
         c0Idx !== undefined ? idxConstraints.get(constraintKey(c0Idx, c0.collation)) : undefined;
@@ -1124,7 +1184,7 @@ export function selectAccessPathForScan(
         const prefixWith0 = concatBytes([hdr, encodeKeyValue(v0, c0.dir, c0.collation)]);
         const tailRes = buildSpansForKeySpecs(
           prefixWith0,
-          index.keyColumns.slice(1),
+          keyColumns.slice(1),
           slotToScanIdx,
           idxConstraints,
           tailMaxSpans,
@@ -1185,7 +1245,7 @@ export function selectAccessPathForScan(
       index.kind === "unique"
         ? encodeUniqueIndexPrefix(table.tableId, index.indexId)
         : encodeGlobalIndexPrefix(table.tableId, index.indexId);
-    const spanRes = buildSpansForKeySpecs(hdr, index.keyColumns, slotToScanIdx, idxConstraints);
+    const spanRes = buildSpansForKeySpecs(hdr, keyColumns, slotToScanIdx, idxConstraints);
     if (spanRes.impossible) return { kind: "empty", schema: scan.schema };
     // 部分索引はキー列制約 0 本でも `whereExpr` により十分絞り込まれているため非カバーでも候補にする。
     if (spanRes.matchedCols === 0 && !coveringMap && !isPartial) continue;
@@ -1299,17 +1359,15 @@ export function selectLookupAccessForJoin(
 ): JoinLookupTarget | null {
   const table = scan.table;
   const outputSlots = scan.columns.map((c) => c.slotIndex);
-  const slotToScanIdx = new Map<number, number>();
-  for (let i = 0; i < scan.columns.length; i++) {
-    if (scan.columns[i]!.slotIndex >= 0) slotToScanIdx.set(scan.columns[i]!.slotIndex, i);
-  }
+  const view = viewIndexedExprs(scan);
+  const { slotToScanIdx } = view;
 
-  // 右側裸列ごとの (slotIndex:collation -> joinKeyIdx) マップを構築 (親和性・照合が厳密に安全な鍵のみ)。
+  // 右側の列 (か、式索引のキーと同じ式) ごとの (slotIndex:collation -> joinKeyIdx) マップを構築 (親和性・照合が厳密に安全な鍵のみ)。
   const joinKeyBySlotColl = new Map<string, number>();
   for (let i = 0; i < rightKeys.length; i++) {
-    const rk = rightKeys[i]!;
+    const rk = view.rewrite(rightKeys[i]!);
     if (rk.kind !== "col" || (rk.outerDepth ?? 0) !== 0) continue;
-    const col = scan.columns[rk.index];
+    const col = view.columns[rk.index];
     if (!col || col.slotIndex < 0) continue;
     const aff = keyAffinities[i]!;
     if (!canProbeColumnWithAffinity(col.affinity, comparisonAffinity(aff.left, aff.right))) continue;
@@ -1384,11 +1442,12 @@ export function selectLookupAccessForJoin(
     if (!indexVisibleToQueries(index) || index.keyColumns.length === 0) continue;
     const isPartial = index.whereExpr !== undefined;
     if (isPartial && !predicatesImplyPartialWhere(scan, table, index.whereExpr!)) continue;
+    const keyColumns = view.keyColumns(index);
     const idxCons =
       scan.predicates.length > 0
-        ? extractColumnConstraints(scan.predicates, scan.columns, index.keyColumns, slotToScanIdx)
+        ? extractColumnConstraints(view.predicates, view.columns, keyColumns, slotToScanIdx)
         : new Map<string, ColConstraint>();
-    const m = matchPrefix(index.keyColumns, idxCons);
+    const m = matchPrefix(keyColumns, idxCons);
     if (m.impossible) return null;
     if (index.kind === "unique" && m.staticFull) return null;
     if (m.joinCount === 0) continue;

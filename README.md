@@ -161,14 +161,12 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   (`DINF_INITIAL_ROUTES` can also pre-split the key space at first start).
 - **SQL that is refused**, always and with an `unsupported:` error:
   - triggers, `TEMP` views, virtual tables other than the `fts5` subset (`rtree`, external-content/prefix `fts5` options, and other tokenizers such as `porter`), `ATTACH`, `TEMP` tables;
-  - `CHECK` and `FOREIGN KEY` constraints, `GENERATED` and `STRICT`;
-  - expression indexes, and partial-index predicates outside the allowlist (functions, `LIKE`, `CAST`, `CASE`, `->`/`->>`, arithmetic/concat/bitwise, `~`, and implicit `rowid`), `ALTER TABLE RENAME COLUMN` and `DROP COLUMN`;
+  - `FOREIGN KEY` constraints and `STRICT`;
   - `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `UPDATE … FROM`;
   - `PRAGMA`s whose silent acceptance would mislead, such as `integrity_check` ([the table](docs/overview.md#schema-introspection-and-pragma)).
 
   [The full list](docs/overview.md#what-is-refused).
-- **Drizzle schemas** must not declare foreign keys (`.references()`) or `check()`, because `REFERENCES` and `CHECK` are
-  refused. Defaults such as `` sql`CURRENT_TIMESTAMP` `` and `` sql`(unixepoch())` `` work.
+- **Drizzle schemas** must not declare foreign keys (`.references()`), because `REFERENCES` is refused. Defaults such as `` sql`CURRENT_TIMESTAMP` `` and `` sql`(unixepoch())` `` work.
 - **Row order.** Without `ORDER BY`, rows come back in no useful order, even from a small table on one Region: rows are
   spread by a hash of the primary key so that sequential keys do not pile up at one end of the key space. SQLite makes
   no promise here either, but in practice returns rowid order, and code sometimes relies on it. Write the `ORDER BY`.

@@ -52,8 +52,8 @@ import {
   type WriteOp,
 } from "../../src/contracts/phase1";
 import { ConflictError, SqlError, StaleSchemaError } from "../../src/errors";
-import { header, stagedIndexWrites, uniqueViolation, wholeSpace } from "../../src/meta/ddl-kv";
-import { mutate, snapshot, type CatalogState } from "../../src/meta/meta-kernel";
+import { header, stagedIndexWrites, uniqueViolation, verifyAddedColumn, wholeSpace } from "../../src/meta/ddl-kv";
+import { mutate, resolveIndexColumns, snapshot, type CatalogState } from "../../src/meta/meta-kernel";
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
 import type { Runtime } from "../../src/runtime";
 import { asciiFold, type SqlValue } from "../../src/value";
@@ -559,6 +559,17 @@ export class InMemTxnClient implements TxnClient {
 
   /** 取引の外の DDL。カタログの変え方は MetaDO と同じ `mutate` に任せ、ここは KV (索引の backfill と、落とした物の掃除) だけを行う。 */
   async executeDdl(op: CatalogDdlMutation): Promise<CatalogSnapshot> {
+    // 既にある行を確かめる変更は、本物 (DistributedTxnClient) と同じく取引の中の DDL として行う。
+    if (op.kind === "add_column" && op.verifyRows) {
+      const tx = await this.begin();
+      try {
+        await tx.stageDdl(op);
+        await tx.commit();
+      } finally {
+        await tx.rollback();
+      }
+      return this.snapshotCatalog();
+    }
     const state = this.catalogState();
     if (!mutate(state, op)) return this.snapshotCatalog();
     if (op.kind === "create_index") {
@@ -696,12 +707,7 @@ export class InMemTxnClient implements TxnClient {
       // 分散実装の試験 (test/q4-unique-online-replays.test.ts) が扱う。
       throw new Error("this harness does not build UNIQUE indexes online");
     }
-    const colByFolded = new Map(table.columns.map((c) => [asciiFold(c.name), c]));
-    const keyColumns: IndexColumnSpec[] = op.columns.map((ref) => {
-      const c = colByFolded.get(asciiFold(ref.columnName));
-      if (!c) throw new SqlError(`no such column: ${ref.columnName}`);
-      return { columnId: c.columnId, slotIndex: c.slotIndex, dir: ref.dir, collation: ref.collation };
-    });
+    const keyColumns = resolveIndexColumns(table.columns, op.columns);
     const indexId = this.nextIndexId++;
     const newIndex: IndexSchema = {
       indexId,
@@ -712,6 +718,7 @@ export class InMemTxnClient implements TxnClient {
       state: "absent",
       keyColumns,
       ...(op.whereExpr !== undefined ? { whereExpr: op.whereExpr } : {}),
+      ...(op.whereText !== undefined ? { whereText: op.whereText } : {}),
     };
     const updated: TableSchema = { ...table, indexes: [...table.indexes, newIndex] };
     this.tablesById.set(table.tableId, updated);
@@ -1016,6 +1023,7 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
     const next = this.client.stageCatalog(this.staged, op);
     if (!next) return this.catalog;
     const entries = op.kind === "create_index" ? await stagedIndexWrites(this, snapshot(next)) : [];
+    await verifyAddedColumn(this, snapshot(next), op, this.client.runtime.now());
     this.ddlLog.push({ at: this.createSavepoint(), before: this.staged });
     this.staged = next;
     this.stageWrites(entries);

@@ -6,18 +6,17 @@
 //   3. 差し替えた文面を束縛し直し、読めなくなる定義があれば、全体を断る
 // SQLite の renameColumnFunc・renameTableFunc・renameTableTest も同じ手順で、誤りの文言もそれに揃える。
 //
-// 定義に新しい種類の式 (CHECK・生成列・式索引) が増えたら、`tableTokens` か `bindCreateIndex` がその式を NameRecorder を渡して
-// 束縛すれば、改名も、消せない列の検査も、そのまま効く。
+// 表の行に束縛する式 (CHECK・生成列・式索引・部分索引の述語) も同じ道を通る。定義に新しい種類の式が増えたら、`bindCreateTable` か
+// `bindCreateIndex` が NameRecorder を渡して束縛し、`derived` に加えれば、改名も、消せない列の検査も、そのまま効く。
 //
 // MetaDO の `mutate` が、変更を重ねる相手の定義そのものに対して呼ぶ。Worker が古い写しから作った文面を送ることはない。
 
-import type { CatalogSnapshot, ColumnSchema, TableSchema, ViewSchema } from "../contracts/phase1";
+import type { CatalogSnapshot, ColumnSchema, IndexSchema, TableSchema, ViewSchema } from "../contracts/phase1";
 import { SqlError, UnsupportedError } from "../errors";
 import { asciiFold } from "../value";
-import { bindCreateIndex, bindCreateTable, indexedColumn } from "./binder-ddl";
+import { bindCreateIndex, bindCreateTable } from "./binder-ddl";
 import { QUERY_BINDER_HOOKS } from "./binder-query";
 import { BindState, type NameRecorder, type NameSource } from "./binder-scope";
-import type { BoundExpr } from "./expr-ir";
 import type { Node } from "./parser";
 import { applyEdits, dropColumnText, nameNode, parseSchemaText, renameToken, type TextEdit } from "./schema-text";
 import { bindView } from "./views";
@@ -52,29 +51,41 @@ class Names implements NameRecorder {
   }
 }
 
-/** 束縛した定義 1 つ。 */
-interface BoundDefinition {
+/** 束縛した定義 1 つ。derived は、文面から導く形 (CHECK・生成列・式索引・部分索引の述語)。 */
+interface BoundDefinition<D = unknown> {
   readonly names: Names;
-  /** 部分索引の述語。 */
-  readonly whereExpr?: BoundExpr;
+  readonly derived: Partial<D>;
 }
 
-/** 表の文面を、CREATE TABLE として調べ直し、列を指す字句を控える。仮想表には列の定義がないので、名前だけを見る。 */
-function bindTableText(table: TableSchema): BoundDefinition {
+/** 表の文面を、CREATE TABLE として調べ直す。仮想表には列の定義がないので、名前だけを見る。 */
+function bindTableText(table: TableSchema): BoundDefinition<TableSchema> {
   const names = new Names();
   const create = parseSchemaText(table.sql!);
   names.table(nameNode(create.name), table.tableId);
-  if (table.fts) return { names };
-  bindCreateTable(create);
-  const columnId = new Map(table.columns.map((c) => [asciiFold(c.name), c.columnId]));
-  const note = (id: Node) => names.column(id, { tableId: table.tableId, columnId: columnId.get(asciiFold(id.name))!, named: true });
-  for (const element of create.columns.expr.items as Node[]) {
-    if (element.type === "column_definition") note(element.name);
-    const constraint = element.type === "constraint" ? element.constraint : element;
-    if (constraint.type === "constraint_primary_key" || constraint.type === "constraint_unique")
-      for (const key of constraint.columns.expr.items as Node[]) note(indexedColumn(key).id);
-  }
-  return { names };
+  if (table.fts) return { names, derived: {} };
+  const { checks, columns } = bindCreateTable(create, { table, names });
+  return {
+    names,
+    derived: {
+      ...(checks || table.checks ? { checks: checks ?? [] } : {}),
+      columns: table.columns.map((c, i) => (columns[i]!.generated ? { ...c, generated: columns[i]!.generated } : c)),
+    },
+  };
+}
+
+/** 索引の文面を、CREATE INDEX として調べ直す。 */
+function bindIndexText(index: IndexSchema, catalog: CatalogSnapshot): BoundDefinition<IndexSchema> {
+  const names = new Names();
+  const create = parseSchemaText(index.sql!);
+  names.table(create.table, index.tableId);
+  const { columns, whereExpr, whereText } = bindCreateIndex(create, catalog, names);
+  return {
+    names,
+    derived: {
+      keyColumns: index.keyColumns.map((k, i) => (columns[i]!.expr ? { ...k, expr: columns[i]!.expr } : k)),
+      ...(whereExpr ? { whereExpr, whereText } : {}),
+    },
+  };
 }
 
 /**
@@ -94,20 +105,13 @@ function bindDefinitions(defs: SchemaDefinitions, tableId: number, when: string)
   ];
   for (const index of table.indexes) {
     if (index.sql === undefined) continue;
-    const bind = (): BoundDefinition => {
-      const names = new Names();
-      const create = parseSchemaText(index.sql!);
-      names.table(create.table, tableId);
-      const op = bindCreateIndex(create, catalog, names);
-      return { names, ...(op.kind === "create_index" && op.whereExpr ? { whereExpr: op.whereExpr } : {}) };
-    };
-    jobs.push({ rowid: index.schemaRowid!, what: `index ${index.name}`, key: index, bind });
+    jobs.push({ rowid: index.schemaRowid!, what: `index ${index.name}`, key: index, bind: () => bindIndexText(index, catalog) });
   }
   for (const view of defs.views) {
     const bind = (): BoundDefinition => {
       const names = new Names();
       bindView(view, new BindState(catalog, QUERY_BINDER_HOOKS), names);
-      return { names };
+      return { names, derived: {} };
     };
     jobs.push({ rowid: view.schemaRowid, what: `view ${view.name}`, key: view, bind });
   }
@@ -148,10 +152,8 @@ function validated(defs: SchemaDefinitions, tableId: number, when: string): Sche
   const bound = bindDefinitions(defs, tableId, when);
   const derived = (t: TableSchema): TableSchema => ({
     ...t,
-    indexes: t.indexes.map((i) => {
-      const whereExpr = bound.get(i)?.whereExpr;
-      return whereExpr ? { ...i, whereExpr } : i;
-    }),
+    ...bound.get(t)!.derived,
+    indexes: t.indexes.map((i) => ({ ...i, ...bound.get(i)?.derived })),
   });
   return { ...defs, tables: defs.tables.map((t) => (t.tableId === tableId ? derived(t) : t)) };
 }

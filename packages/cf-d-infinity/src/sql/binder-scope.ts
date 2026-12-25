@@ -172,6 +172,17 @@ export function unwrapSchemaObject(node: Node): { schema?: string; name: string 
   throw new SqlError(`invalid object name node: ${node.type}`);
 }
 
+/** 外側の括弧と COLLATE を剥がした式と、その照合順序。COLLATE が重なれば、外側 (後に書いた方) が勝つ。 */
+export function stripCollate(node: Node): { readonly expr: Node; readonly collation?: Collation } {
+  let expr = unwrapParens(node);
+  let collation: Collation | undefined;
+  while (expr.type === "binary_expr" && extractKeywords(expr.operator)[0] === "COLLATE") {
+    collation ??= parseCollationName(expr.right.name);
+    expr = unwrapParens(expr.left);
+  }
+  return collation === undefined ? { expr } : { expr, collation };
+}
+
 export function parseCollationName(raw: string): Collation {
   const folded = asciiFold(raw);
   if (folded === "binary") return "BINARY";

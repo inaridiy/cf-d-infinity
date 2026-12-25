@@ -662,7 +662,7 @@ class TableScanOperator implements BatchOperator {
         if (!this.plan.exactHeaderMatched) {
           if (!matchesDataHeader(entry.key, this.plan.table.tableId, 0)) continue;
         }
-        estBytes += estimateHydratedRowBytes(decodeRawRow(entry.value), entry.value.byteLength, this.plan.outputSlots);
+        estBytes += estimateHydratedRowBytes(this.plan.table, decodeRawRow(entry.value), entry.value.byteLength, this.plan.outputSlots);
         rawEntries.push(entry);
       }
       if (rawEntries.length === 0) break;
@@ -896,7 +896,7 @@ class IndexLookupOperator implements BatchOperator {
         for (let i = 0; i < rawRows.length; i++) {
           const rawRow = rawRows[i];
           if (!rawRow) continue;
-          const estBytes = estimateHydratedRowBytes(decodeRawRow(rawRow), rawRow.byteLength, this.plan.outputSlots);
+          const estBytes = estimateHydratedRowBytes(this.plan.table, decodeRawRow(rawRow), rawRow.byteLength, this.plan.outputSlots);
           this.pendingPairs.push({ key: dataKeys[i]!, value: rawRow, estBytes });
         }
         if (this.pendingPairs.length === 0) continue;
@@ -1208,7 +1208,7 @@ class IndexLookupJoinOperator implements BatchOperator {
       for (let i = 0; i < rawRows.length; i++) {
         const raw = rawRows[i];
         if (!raw) continue;
-        const estBytes = estimateHydratedRowBytes(decodeRawRow(raw), raw.byteLength, outputSlots);
+        const estBytes = estimateHydratedRowBytes(table, decodeRawRow(raw), raw.byteLength, outputSlots);
         self.avgRowBytes += (estBytes - self.avgRowBytes) / ++self.rowsSeen;
         pairs.push({ key: batchKeys[i]!, value: raw, estBytes });
       }
@@ -1332,7 +1332,7 @@ class IndexLookupJoinOperator implements BatchOperator {
             const decoded = decodeIndexCoveringRow(entry.value, index, coveringMap!);
             if (await this.passesRightFilter(decoded)) yield decoded;
           } else {
-            pendingBytes += estimateHydratedRowBytes(decodeRawRow(entry.value), entry.value.byteLength, outputSlots);
+            pendingBytes += estimateHydratedRowBytes(table, decodeRawRow(entry.value), entry.value.byteLength, outputSlots);
             pendingEntries.push(entry);
             if (pendingEntries.length >= DEFAULT_BATCH_SIZE || pendingBytes >= scanBudget) {
               const batch = await decodeTableRowsBatchAsync(this.rt.txn, table, pendingEntries.splice(0), outputSlots, {

@@ -11,7 +11,7 @@
 // - 断るもの: 黙って受けると誤解を招くもの。検査していない integrity_check の "ok"、量れない page_count、守れない
 //   query_only=ON など。知らない名前も断る (SQLite は黙って何もしない)。
 
-import type { CatalogSnapshot, IndexColumnSpec, IndexSchema, TableSchema, ViewSchema } from "../contracts/phase1";
+import { EXPR_COLUMN_ID, type CatalogSnapshot, type IndexColumnSpec, type IndexSchema, type TableSchema, type ViewSchema } from "../contracts/phase1";
 import { SqlError, UnsupportedError } from "../errors";
 import { asciiFold, sqlInt, sqlNull, sqlText, type Affinity, type SqlValue } from "../value";
 import type { Node } from "./parser";
@@ -40,8 +40,9 @@ function typeName(declaredType: string): string {
   return STANDARD_TYPES.has(upper) ? upper : declaredType;
 }
 
-/** 表の列の位置 (cid。DROP COLUMN の後は詰める)。rowid (columnId 0) と見つからない列は -1。 */
+/** 表の列の位置 (cid。DROP COLUMN の後は詰める)。rowid (columnId 0) と見つからない列は -1、式索引の式は -2。 */
 function cidOf(table: TableSchema, columnId: number): number {
+  if (columnId === EXPR_COLUMN_ID) return columnId;
   return columnId === 0 ? -1 : table.columns.findIndex((c) => c.columnId === columnId);
 }
 
@@ -151,6 +152,7 @@ function columnRows(catalog: CatalogSnapshot, name: string): Row[] {
     return viewColumns(view, catalog).map((c, cid) => [int(cid), sqlText(c.name), sqlText(typeName(c.type)), int(0), sqlNull(), int(0), int(0)]);
   const table = catalog.tablesByFoldedName.get(asciiFold(name));
   if (!table) return [];
+  // hidden は、普通の列が 0、生成列は VIRTUAL が 2、STORED が 3。
   const pk = primaryKeyColumns(table);
   const rows = table.columns.map((c, cid) => [
     int(cid),
@@ -165,7 +167,7 @@ function columnRows(catalog: CatalogSnapshot, name: string): Row[] {
           ? sqlNull()
           : sqlText(literalText(c.defaultValue)),
     int(pk.findIndex((k) => k.columnId === c.columnId) + 1),
-    int(0),
+    int(c.generated ? (c.generated.stored ? 3 : 2) : 0),
   ]);
   if (table.fts)
     for (const hidden of [table.name, "rank"]) rows.push([int(rows.length), sqlText(hidden), sqlText(""), int(0), sqlNull(), int(0), int(1)]);
@@ -223,9 +225,10 @@ function indexColumnRows(catalog: CatalogSnapshot, name: string): Row[] {
 const TABLE_INFO = ["cid", "name", "type", "notnull", "dflt_value", "pk"];
 
 const CATALOG_PRAGMAS: Readonly<Record<string, CatalogPragma>> = {
+  // 生成列と FTS5 の隠し列は並べず、cid も詰める (SQLite と同じ)。
   table_info: {
     columns: TABLE_INFO,
-    rows: (catalog, name) => columnRows(catalog, name).filter(isShown).map((r) => r.slice(0, HIDDEN)),
+    rows: (catalog, name) => columnRows(catalog, name).filter(isShown).map((r, cid) => [int(cid), ...r.slice(1, HIDDEN)]),
     names: tableNames,
   },
   table_xinfo: { columns: [...TABLE_INFO, "hidden"], rows: columnRows, names: tableNames },

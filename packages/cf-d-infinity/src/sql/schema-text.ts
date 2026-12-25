@@ -118,12 +118,14 @@ function columnText(c: ColumnSchema, unique: boolean): string {
   if (c.defaultExpr) s += ` DEFAULT (${c.defaultExpr.text})`;
   else if (c.defaultText !== undefined) s += ` DEFAULT (${c.defaultText})`;
   else if (c.defaultValue !== null) s += ` DEFAULT ${literalText(c.defaultValue)}`;
+  if (c.generated) s += ` GENERATED ALWAYS AS (${c.generated.text}) ${c.generated.stored ? "STORED" : "VIRTUAL"}`;
   return unique ? `${s} UNIQUE` : s;
 }
 
 function keyText(table: TableSchema, keys: readonly IndexColumnSpec[]): string {
   return keys
     .map((k) => {
+      if (k.expr) return `${k.expr.text}${k.collation !== "BINARY" ? ` COLLATE ${k.collation}` : ""}${k.dir === "DESC" ? " DESC" : ""}`;
       const c = table.columns.find((col) => col.columnId === k.columnId);
       if (!c) throw new SqlError(`malformed index on table ${table.name}`);
       return quoteIdent(c.name) + (k.collation !== c.collation ? ` COLLATE ${k.collation}` : "") + (k.dir === "DESC" ? " DESC" : "");
@@ -173,6 +175,7 @@ export function tableText(table: TableSchema): string {
     .filter((i) => (i.origin ?? "user") !== "user")
     .map((i) => `${i.origin === "pk" ? "PRIMARY KEY" : "UNIQUE"} (${keyText(table, i.keyColumns)})`);
   if (table.rowidMode !== "hidden_rowid") constraints.splice(table.pkConstraintOrder ?? 0, 0, `PRIMARY KEY (${keyText(table, table.pkColumns)})`);
+  for (const c of table.checks ?? []) constraints.push(`${c.name !== undefined ? `CONSTRAINT ${quoteIdent(c.name)} ` : ""}CHECK (${c.text})`);
   return `CREATE TABLE ${quoteIdent(table.name)} (${[...parts, ...constraints].join(", ")})${table.rowidMode === "without_rowid" ? " WITHOUT ROWID" : ""}`;
 }
 
@@ -206,7 +209,7 @@ export function completeDefinitions(tables: readonly TableSchema[]): TableSchema
     const schemaRowid = t.schemaRowid ?? ++legacy;
     const indexes = t.indexes.map((i) => {
       if (i.schemaRowid !== undefined) return i;
-      const sql = i.sql ?? indexText(t, i, i.whereExpr && predicateText(t, i.whereExpr));
+      const sql = i.sql ?? indexText(t, i, i.whereExpr && (i.whereText ?? predicateText(t, i.whereExpr)));
       return { ...i, schemaRowid: ++legacy, ...(sql !== null ? { sql } : {}) };
     });
     return { ...t, sql: t.sql ?? tableText(t), schemaRowid, indexes };
