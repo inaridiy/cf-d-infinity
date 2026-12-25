@@ -389,6 +389,28 @@ export interface IndexOutputSource {
   readonly index: number;
 }
 
+/**
+ * 主キーの順に読んで上位 n 件で止まった走査の、読取集合の決め方。
+ *
+ * 答えは「区間の中で、主キーの順に先頭から (limit + offset) 番目の行まで」で決まる。その行より後ろに行が増えても減っても
+ * 答えは変わらないので、読取集合には、どの区間も「区間の頭から、その行の主キーまで」だけを載せる。その範囲への書込は
+ * 全て競合になり、その外への書込は競合にならない。行が (limit + offset) に満たなければ、区間の全体を載せる。
+ */
+export interface KeyOrderReadBound {
+  readonly table: TableSchema;
+  /** 走査の区間。どれも 1 つの slot の行の中にある。 */
+  readonly spans: readonly KeySpan[];
+  /** 1 つの値で固定された、主キーの先頭からの列の数 (どの区間の鍵も、その値の符号で始まる)。 */
+  readonly fixedCols: number;
+  /**
+   * 主キーの各列の値を持つ ORDER BY の項の番号。固定された列より後ろに、項にない列 (-1) があれば、範囲を決められないので
+   * 区間の全体を載せる。
+   */
+  readonly pkTerms: readonly number[];
+  /** 主キーの大きい方から読んだ。 */
+  readonly reverse: boolean;
+}
+
 export interface CoprocessorPartialAggSpec {
   readonly groupBy: readonly BoundExpr[];
   readonly groupCollations: readonly Collation[];
@@ -439,6 +461,12 @@ export interface V2CoprocessorPlan extends CoprocessorPlanBase {
   readonly outputSlots: readonly number[];
   readonly indexOutputMap?: readonly IndexOutputSource[];
   readonly reverse?: boolean;
+  /**
+   * 表の走査の区間を、主キーの順に併合して読む (topN と一緒に使う)。区間はどれも 1 つの slot の行 (kind = 0) の中にあり、
+   * その中は主キーの順に並んでいる。区間ごとに頭出しし、鍵のヘッダの後ろ (主キーの符号) の小さい順 (reverse なら大きい順) に
+   * 行を取り出すので、上位 n 件は「区間の数 + n 行」で決まる。Region をまたぐ分は、Worker の上位 n 件が併合する。
+   */
+  readonly slotMerge?: boolean;
   readonly filter?: BoundExpr;
   readonly project?: readonly BoundExpr[];
   readonly partialAgg?: CoprocessorPartialAggSpec;
@@ -471,6 +499,14 @@ export type PhysicalPlan =
       readonly exactHeaderMatched: boolean;
       /** 主キー述語で範囲を絞り込んだ走査なら true (全表走査は false)。 */
       readonly narrowed?: boolean;
+      /** 先頭から連続して単一定数等値で固定された主キーの列の数 (その後ろの列の順に行が並ぶ)。 */
+      readonly singleValuePrefixCols?: number;
+      /**
+       * 主キーの先頭の列の範囲 (`id > ?`) を、slot ごとの区間にしたもの。Coprocessor にはこれを渡し、当たる行だけを読む。
+       * Worker が自分で読むとき (確定していない書込と重なる、条件を Region で評価できない) は、区間ごとに RPC が要るので
+       * 使わず、`spans` (表の全体) を読んで条件で落とす。
+       */
+      readonly slotSpans?: readonly KeySpan[];
       readonly outputSlots: readonly number[];
       readonly residualFilter?: BoundExpr;
       readonly schema: readonly OutputColumn[];
@@ -517,6 +553,11 @@ export type PhysicalPlan =
       readonly coprocessorPlan: V2CoprocessorPlan;
       /** 取引内に未確定書込バッファがある場合 (RYOW) に自動切替する等価フォールバック計画。 */
       readonly fallbackPlan: PhysicalPlan;
+      /**
+       * 読んだ区間を、読取集合に載せない。すぐ上の上位 n 件の節 (`top_n.readBound`) が、答えを決めた範囲だけを載せる。
+       * フォールバック計画に切り替わったときは、その走査が自分で全部を載せる。
+       */
+      readonly unrecordedReads?: boolean;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -614,6 +655,8 @@ export type PhysicalPlan =
       readonly primaryKeyPresorted?: boolean;
       /** 入力が既に満たしている `orderBy` の先頭からの項の数 (省けば 1)。 */
       readonly presortedKeys?: number;
+      /** 入力の走査が主キーの順に併合して読むとき、読取集合に載せる範囲の決め方。 */
+      readonly readBound?: KeyOrderReadBound;
       readonly schema: readonly OutputColumn[];
     }
   | {

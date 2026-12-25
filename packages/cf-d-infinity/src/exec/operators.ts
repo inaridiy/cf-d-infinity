@@ -25,11 +25,16 @@ import { encodeDataKeyForUniquePayload } from "../codec/index-entry";
 import { decodeRawRow } from "../codec/row";
 import { decodeTableRowsBatchAsync, estimateHydratedRowBytes, toastHydrationBudget } from "../codec/toast";
 import {
+  compareBytes,
   concatBytes,
+  DATA_KEY_HEADER_LEN,
+  decodeKeyTuple,
   encodeDataRowKey,
   encodeDataSlotPrefix,
   encodeGlobalIndexPrefix,
   encodeKeyTuple,
+  encodeKeyValue,
+  nextKeyAfter,
   encodeLocalIndexPrefix,
   encodeUniqueIndexKey,
   encodeUniqueIndexPrefix,
@@ -71,7 +76,7 @@ import { castToRealValue } from "../sql/functions";
 import { jsonTableRows } from "../sql/json";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
 import { dedupeSortedKeys, normalizeSpans } from "../sql/optimizer-spans";
-import type { JoinLookupTarget, LogicalPlan, OrderByItem, PhysicalPlan, V2CoprocessorPlan } from "../sql/plan";
+import type { JoinLookupTarget, KeyOrderReadBound, LogicalPlan, OrderByItem, PhysicalPlan, V2CoprocessorPlan } from "../sql/plan";
 import { MAX_REGION_CONCURRENCY } from "../txn/fan-out";
 import {
   DEFAULT_MAX_OPERATOR_BYTES,
@@ -628,7 +633,8 @@ class CoprocessorScanOperator implements BatchOperator {
       maxMemoryBytes: this.rt.maxMemoryBytes ?? this.plan.coprocessorPlan.maxMemoryBytes,
     };
     this.iter = this.rt.txn
-      .execCoprocessor(this.plan.spans, () => coproPlan)
+      // 読んだ区間を載せない走査は、すぐ上の上位 n 件が、答えを決めた範囲だけを読取集合に載せる (top_n.readBound)。
+      .execCoprocessor(this.plan.spans, () => coproPlan, this.plan.unrecordedReads ? { recordReadSpan: false } : undefined)
       [Symbol.asyncIterator]();
   }
 
@@ -2070,6 +2076,8 @@ class TopNOperator implements BatchOperator {
       state = new SyncTopNState(this.plan.orderBy, cap, this.maxBytes);
       await this.drainInto(state, false);
     }
+    // 行を返す前に、答えを決めた範囲を読取集合に載せる。
+    if (this.plan.readBound) this.rt.txn.recordReads?.(decidedSpans(this.plan.readBound, state.lastKeys()));
 
     const out = state.emitBatch(this.plan.offset, this.plan.schema.length);
     return out.rowCount === 0 ? null : out;
@@ -2119,6 +2127,32 @@ class TopNOperator implements BatchOperator {
   async close(): Promise<void> {
     await this.childOp.close();
   }
+}
+
+/**
+ * 主キーの順に読んで上位 n 件で止まった走査が、答えを決めた範囲 (`KeyOrderReadBound`)。
+ *
+ * `last` は、残した行のうち並びの最後の行の ORDER BY の鍵。答えは、どの区間でも「読み始めた端から、その行の主キーまで」の
+ * 行だけで決まる: そこに行が増えるか減るかすれば答えが変わり、その先に何が書かれても変わらない。行が上限に満たないとき
+ * (`last` が null) と、鍵から主キーが分からないときは、区間の全体を返す。
+ */
+export function decidedSpans(bound: KeyOrderReadBound, last: readonly SqlValue[] | null): KeySpan[] {
+  const { table, spans, fixedCols, pkTerms, reverse } = bound;
+  const pk = table.pkColumns;
+  if (!last || pkTerms.some((term, i) => i >= fixedCols && term < 0)) return [...spans];
+  const tail = concatBytes(pk.slice(fixedCols).map((c, i) => encodeKeyValue(last[pkTerms[fixedCols + i]!] ?? null, c.dir, c.collation)));
+  const fixedDirs = pk.slice(0, fixedCols).map((c) => c.dir);
+  const out: KeySpan[] = [];
+  for (const span of spans) {
+    // 区間の鍵は「ヘッダ | 固定された列 | …」で始まる。その後ろに、最後の行の残りの列を続けると、その slot での境になる。
+    const prefixLen = fixedCols > 0 ? decodeKeyTuple(span.startKey, fixedCols, DATA_KEY_HEADER_LEN, fixedDirs).nextOffset : DATA_KEY_HEADER_LEN;
+    const at = concatBytes([span.startKey.subarray(0, prefixLen), tail]);
+    const decided = reverse
+      ? { startKey: compareBytes(at, span.startKey) > 0 ? at : span.startKey, endKey: span.endKey }
+      : { startKey: span.startKey, endKey: compareBytes(nextKeyAfter(at), span.endKey) < 0 ? nextKeyAfter(at) : span.endKey };
+    if (compareBytes(decided.startKey, decided.endKey) < 0) out.push(decided);
+  }
+  return out;
 }
 
 class LimitOperator implements BatchOperator {

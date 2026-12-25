@@ -45,9 +45,14 @@ All data lives in one ordered key space, encoded so that byte order equals SQLit
 `src/codec/key.ts`). Equal SQLite numbers encode to identical bytes, so `5` and `5.0` are the same key, as they are in
 SQLite. There are three prefixes:
 
-- `d | tableId | slot | kind | primary key`: rows. `slot` is a 16-bit hash of the primary key's first column. It spreads
-  sequential keys over the table's range, so that inserts do not all land on the last Region. A scan without `ORDER BY`
-  therefore returns rows in hash order, not in rowid order. The same holds for the rows that
+- `d | tableId | slot | kind | primary key`: rows. `slot` comes from a hash of the primary key's first column. It spreads
+  sequential keys over the table's range, so that inserts do not all land on the last Region. A table has 256 slots
+  (`hashSlots` in the catalog; the field in the key keeps 16 bits, and the slots are 256 apart). Inside one slot the rows
+  are in primary-key order, so a range, the order, or the `max()` of the primary key is read by seeking in every slot and
+  merging: about 256 rows plus the rows returned, whatever the size of the table. A Region merges its own slots, and the
+  Worker merges the Regions. A table created before this field existed has 65,536 slots and keeps them: it reads and
+  writes as before, and a primary-key range on it still reads the whole table. A scan without `ORDER BY`
+  returns rows in slot order, not in rowid order. The same holds for the rows that
   `group_concat` or `json_group_array` collects: give the aggregate an `ORDER BY`, or read from an ordered subquery. An index whose first column is the primary key's first
   column is local: its entries live in the same slot, next to the rows they index.
 - `g | tableId | indexId | index values | primary key`: entries of the other secondary indexes.
@@ -147,9 +152,16 @@ enters the read set, so a concurrent write to the table is a conflict. The shape
 | Shape | Why | What reads less today |
 |---|---|---|
 | `WHERE status = ? ORDER BY a LIMIT n` with an index on `a` only | an index is read in order, and stops after `n` rows, only when it also takes every condition as an equality on its leading columns; with a condition left over, how far the scan must go is unknown | an index on `(status, a)`, or a partial index `ON t (a) WHERE …` that the conditions imply |
-| a range, the order, or `max()` of a one-column primary key: `id > ? ORDER BY id LIMIT n` | rows are spread by a hash of the first key column, so that sequential keys do not pile up in one Region | a primary key `(owner, id)` with `owner = ?`, or another indexed column, such as the creation time, with a condition on it |
+| a range, the order, or `max()` of the primary key, inside a transaction that has already written a row in that range | the Region cannot see the uncommitted write, so the Worker reads the table itself and applies the write | read before writing, or read a narrower range than the one written to |
+| a range, the order, or `max()` of the primary key on a table created before tables had 256 slots | its rows are spread over 65,536 slots, more than it has rows to seek | copy the table: `CREATE TABLE new AS SELECT …`, or `INSERT INTO new SELECT …` into a new table |
 | `a = ? OR b = ?` over two indexes | one statement uses one index per table | two statements, or `UNION` |
 | `LIKE 'x%'` on a `COLLATE NOCASE` column, `GLOB 'x*'` on any other | the prefix is not turned into an index range | a range condition: `name >= 'x' AND name < 'y'` |
+
+A read in primary-key order that stops at `LIMIT` puts only what decided its answer into the read set: in every slot, the
+keys from the start of the range up to the last row it returned. `SELECT … WHERE id > ? ORDER BY id LIMIT 20` conflicts
+with a write between the bound and the twentieth row, and not with an insert after it; the newest page,
+`ORDER BY id DESC LIMIT 20`, conflicts with the insert of a newer row, which would change the page, and not with writes to
+older rows. A read that returns fewer rows than `LIMIT` has seen the end of the range, so the whole range is in the read set.
 
 ### Analytical queries (Tier 2)
 

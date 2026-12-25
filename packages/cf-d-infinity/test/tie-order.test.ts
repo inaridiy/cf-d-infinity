@@ -8,6 +8,7 @@
 // - Tier 2 (分散問い合わせ)
 // - 取引の中で、確定していない書込をした後
 // 索引の組は seed ごとに変える。索引が変わっても答えは変わらない。
+// 主キーの範囲と、主キーから始まる並びも混ぜる (slot ごとの区間と、その併合。test/pk-order.test.ts)。
 
 import { describe, expect, it } from "vitest";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
@@ -28,22 +29,25 @@ interface Table {
   readonly key: readonly (readonly [column: string, dir: "ASC" | "DESC"])[];
   /** 行を 1 つ作る VALUES の中身 (i は 0 から)。 */
   readonly row: (i: number, cells: string) => string;
+  /** 主キーの先頭の列への範囲の条件 (slot ごとの区間になる)。 */
+  readonly ranges: readonly string[];
 }
 
 // a・b・n は同じ値の行が多い。t は NOCASE で、大文字と小文字だけが違う値を持つ。n と t は NULL を持つ。
 const COLS = "a INT, b INT, t TEXT COLLATE NOCASE, n INT";
 const TABLES: readonly Table[] = [
-  { name: "r", ddl: `CREATE TABLE r (id INTEGER PRIMARY KEY, ${COLS})`, key: [["id", "ASC"]], row: (i, c) => `(${i * 7 + 1}, ${c})` },
+  { name: "r", ddl: `CREATE TABLE r (id INTEGER PRIMARY KEY, ${COLS})`, key: [["id", "ASC"]], row: (i, c) => `(${i * 7 + 1}, ${c})`, ranges: ["id > 150", "id BETWEEN 40 AND 260", "id <= 99"] },
   // TEXT の主キーは一意索引になり、行の鍵は隠れた rowid になる。
-  { name: "h", ddl: `CREATE TABLE h (k TEXT PRIMARY KEY, ${COLS})`, key: [["rowid", "ASC"]], row: (i, c) => `('k${(i * 37) % 101}', ${c})` },
-  { name: "x", ddl: `CREATE TABLE x (${COLS})`, key: [["rowid", "ASC"]], row: (_, c) => `(${c})` },
-  { name: "w", ddl: `CREATE TABLE w (k INT, ${COLS}, PRIMARY KEY (k)) WITHOUT ROWID`, key: [["k", "ASC"]], row: (i, c) => `(${(i * 37) % 101}, ${c})` },
-  { name: "wd", ddl: `CREATE TABLE wd (k TEXT, ${COLS}, PRIMARY KEY (k DESC)) WITHOUT ROWID`, key: [["k", "DESC"]], row: (i, c) => `('k${(i * 37) % 101}', ${c})` },
+  { name: "h", ddl: `CREATE TABLE h (k TEXT PRIMARY KEY, ${COLS})`, key: [["rowid", "ASC"]], row: (i, c) => `('k${(i * 37) % 101}', ${c})`, ranges: ["rowid > 20", "rowid BETWEEN 5 AND 30"] },
+  { name: "x", ddl: `CREATE TABLE x (${COLS})`, key: [["rowid", "ASC"]], row: (_, c) => `(${c})`, ranges: ["rowid >= 30", "rowid < 12"] },
+  { name: "w", ddl: `CREATE TABLE w (k INT, ${COLS}, PRIMARY KEY (k)) WITHOUT ROWID`, key: [["k", "ASC"]], row: (i, c) => `(${(i * 37) % 101}, ${c})`, ranges: ["k > 60", "k BETWEEN 10 AND 45"] },
+  { name: "wd", ddl: `CREATE TABLE wd (k TEXT, ${COLS}, PRIMARY KEY (k DESC)) WITHOUT ROWID`, key: [["k", "DESC"]], row: (i, c) => `('k${(i * 37) % 101}', ${c})`, ranges: ["k > 'k5'", "k BETWEEN 'k2' AND 'k6'"] },
   {
     name: "w2",
     ddl: `CREATE TABLE w2 (p INT, k INT, ${COLS}, PRIMARY KEY (p, k DESC)) WITHOUT ROWID`,
     key: [["p", "ASC"], ["k", "DESC"]],
     row: (i, c) => `(${i % 3}, ${i}, ${c})`,
+    ranges: ["p >= 1", "p = 1 AND k > 20", "p = 2", "p < 2 AND k < 30"],
   },
 ];
 const VIEW = "CREATE VIEW rv AS SELECT id, a, b, t FROM r WHERE b <> 1";
@@ -83,12 +87,14 @@ function randomQuery(rng: SeededRng): Query {
   const count = rng.pick([1, 1, 1, 2, 2, 3]);
   for (let i = 0; i < count; i++) {
     // 主キーの一部だけを書いた並び (残りの列が足される)。導出表の外からは rowid が見えないので、そこでは書かない。
-    const key = rng.int(0, 10) === 0 && !(derived && rowid) ? table.key[rng.int(0, table.key.length)]![0] : undefined;
+    // 先頭の項は、4 回に 1 回は主キーの先頭の列にする (主キーの順に slot を併合して読む)。
+    const lead = i === 0 && rng.int(0, 4) === 0;
+    const key = (lead || rng.int(0, 10) === 0) && !(derived && rowid) ? table.key[lead ? 0 : rng.int(0, table.key.length)]![0] : undefined;
     const term = key ?? rng.pick(view ? TERMS.filter((t) => !/\bn\b/.test(t)) : TERMS);
     const nulls = rng.int(0, 8) === 0 ? rng.pick([" NULLS FIRST", " NULLS LAST"]) : "";
     terms.push(`${term}${rng.pick(["", "", " ASC", " DESC", " DESC"])}${nulls}`);
   }
-  const where = rng.pick(WHERES);
+  const where = rng.int(0, 3) === 0 ? `WHERE ${rng.pick(table.ranges)}` : rng.pick(WHERES);
   const limit = rng.pick(["", "LIMIT 1", "LIMIT 5", "LIMIT 9", "LIMIT 5 OFFSET 3", "LIMIT 7 OFFSET 11", "LIMIT 40"]);
   // 主キーを選ばない文は、索引だけで答えられる (カバリング)。同じ順位の行の順は、他の列に現れる。
   const list = rng.pick(["*", "*", "a, b, t, n", "b, n", "a, t"]);

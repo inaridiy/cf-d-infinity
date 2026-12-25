@@ -22,6 +22,7 @@ import {
 import {
   compareBytes,
   concatBytes,
+  DATA_KEY_HEADER_LEN,
   decodeDataKeyHeader,
   decodeIndexKeyHeader,
   decodeKeyTuple,
@@ -39,6 +40,7 @@ import type {
   IndexSchema,
   KeySpan,
   KvEntry,
+  SyncKvCursor,
   SyncMvccReadable,
   TableSchema,
 } from "../contracts/phase1";
@@ -585,6 +587,11 @@ export class SyncTopNState {
     return this.capacity > 0 && this.heap.length >= this.capacity;
   }
 
+  /** 上限まで埋まっていれば、残した行のうち並びの最後の行の鍵。埋まっていなければ null。 */
+  lastKeys(): readonly SqlValue[] | null {
+    return this.isFull() ? this.heap[0]!.keys : null;
+  }
+
   /**
    * 入力が ORDER BY の先頭の `presortedKeys` 項の順に並んでいるとき、鍵 `keys` の行から後ろがもう答えに入らないか。
    * 全ての項の順に並んでいれば、同じ鍵の行も (先に来た行を残すので) 入らない。
@@ -712,6 +719,67 @@ function intersectResumeSpan(
 }
 
 /**
+ * slot ごとの区間を、主キーの順に併合して読むカーソル。
+ *
+ * 区間はどれも 1 つの slot の行 (`d | 表 | slot | 0 | 主キー`) の中にあるので、ヘッダの後ろのバイト列を比べれば主キーの
+ * 順になる。区間ごとに 1 行だけ頭出しし、いちばん小さい (reverse なら大きい) 行を返すたびに、その区間だけを 1 つ進める。
+ * 同じ主キーの行は同じ slot にしかないので、区間の間で等しい行は出ない。
+ */
+function mergeSlotRuns(store: SyncMvccReadable, spans: readonly KeySpan[], readTs: HlcBytes, reverse: boolean): SyncKvCursor {
+  interface Run {
+    entry: KvEntry;
+    readonly cursor: SyncKvCursor;
+  }
+  const before = (a: Run, b: Run): boolean => {
+    const cmp = compareBytes(a.entry.key.subarray(DATA_KEY_HEADER_LEN), b.entry.key.subarray(DATA_KEY_HEADER_LEN));
+    return reverse ? cmp > 0 : cmp < 0;
+  };
+  // 先頭がいちばん先に返す行になる 2 分ヒープ。
+  const heap: Run[] = [];
+  const sink = (from: number) => {
+    for (let i = from; ; ) {
+      const left = 2 * i + 1;
+      const right = left + 1;
+      let first = i;
+      if (left < heap.length && before(heap[left]!, heap[first]!)) first = left;
+      if (right < heap.length && before(heap[right]!, heap[first]!)) first = right;
+      if (first === i) return;
+      [heap[i], heap[first]] = [heap[first]!, heap[i]!];
+      i = first;
+    }
+  };
+  for (const span of spans) {
+    if (isPureOverflowSpan(span)) continue;
+    const cursor = store.openCursor(span, readTs, reverse, 1);
+    const entry = cursor.next();
+    if (entry) heap.push({ entry, cursor });
+    else cursor.close();
+  }
+  for (let i = (heap.length >> 1) - 1; i >= 0; i--) sink(i);
+  return {
+    next: () => {
+      const top = heap[0];
+      if (!top) return null;
+      const { entry } = top;
+      const following = top.cursor.next();
+      if (following) {
+        top.entry = following;
+      } else {
+        top.cursor.close();
+        const last = heap.pop()!;
+        if (heap.length > 0) heap[0] = last;
+      }
+      sink(0);
+      return entry;
+    },
+    close: () => {
+      for (const run of heap) run.cursor.close();
+      heap.length = 0;
+    },
+  };
+}
+
+/**
  * D∞ v2 RegionDO 同期 Coprocessor 実行器 (`CoprocessorRunner<V2CoprocessorPlan>`)。
  * - 呼び出し側でクリップ済み・昇順・互いに素な `readSpans` 配列を単一のステートと単一の `resumeKey` で走査する。
  * - `exactHeaderMatched` 時も `readSpans` の外を一切読まない。
@@ -789,13 +857,19 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
     }
   }
 
-  const spanCount = readSpans.length;
+  // 上位 n 件のための併合は、全部の区間を 1 つの並んだ流れとして読む (答えは 1 回で返すので、続きの位置は要らない)。
+  const merged = plan.slotMerge === true && plan.scanKind === "table" && topNState !== undefined;
+  const spanCount = merged ? 1 : readSpans.length;
   for (let idx = 0; idx < spanCount && !stoppedEarly && !topNExhausted; idx++) {
-    const sp = reverse ? readSpans[spanCount - 1 - idx]! : readSpans[idx]!;
-    const effectiveSpan = intersectResumeSpan(sp, rawResumeKey, reverse);
-    if (!effectiveSpan || isPureOverflowSpan(effectiveSpan)) continue;
-
-    const cursor = store.openCursor(effectiveSpan, readTs, reverse);
+    let cursor: SyncKvCursor;
+    if (merged) {
+      cursor = mergeSlotRuns(store, readSpans, readTs, reverse);
+    } else {
+      const sp = reverse ? readSpans[spanCount - 1 - idx]! : readSpans[idx]!;
+      const effectiveSpan = intersectResumeSpan(sp, rawResumeKey, reverse);
+      if (!effectiveSpan || isPureOverflowSpan(effectiveSpan)) continue;
+      cursor = store.openCursor(effectiveSpan, readTs, reverse);
+    }
     try {
       for (;;) {
         if (!isBlocking && outRows.length >= maxStreamRows) {

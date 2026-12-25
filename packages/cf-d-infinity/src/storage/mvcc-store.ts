@@ -623,7 +623,7 @@ export class MvccStore implements SyncMvccReadable {
     return this.faults.startKeyOnlyTableSelect ? isOverflowKey(span.startKey) : isPureOverflowSpan(span);
   }
 
-  openCursor(span: KeySpan, ts: HlcBytes, reverse = false): SyncKvCursor {
+  openCursor(span: KeySpan, ts: HlcBytes, reverse = false, firstRows = CURSOR_FIRST_ROWS): SyncKvCursor {
     this.assertReadable(ts);
     const ov = this.spanUsesOverflowTable(span);
     const tbl = ov ? "overflow_latest" : "latest";
@@ -632,7 +632,9 @@ export class MvccStore implements SyncMvccReadable {
     let i = 0,
       closed = false;
     // 数件で読み終える走査が多く、値の大きい行もある。小さなページから始め、前のページの大きさを見て伸び縮みさせる。
-    let limit = CURSOR_FIRST_ROWS;
+    let limit = Math.max(1, Math.min(CURSOR_MAX_ROWS, firstRows));
+    // 1 行から始める走査 (多くの区間を併合する読取) は、区間ごとに数行しか要らないことが多い。ページを 2 倍ずつ伸ばす。
+    const growth = firstRows < CURSOR_FIRST_ROWS ? 2 : 4;
     return {
       next: () => {
         while (!closed) {
@@ -645,7 +647,7 @@ export class MvccStore implements SyncMvccReadable {
             );
             if (!page.length) break;
             const bytes = page.reduce((n, r) => n + ((r.value as Uint8Array | null)?.length ?? 0), 0);
-            limit = bytes > CURSOR_PAGE_BYTES ? Math.max(1, limit >> 2) : Math.min(CURSOR_MAX_ROWS, limit * 4);
+            limit = bytes > CURSOR_PAGE_BYTES ? Math.max(1, limit >> 2) : Math.min(CURSOR_MAX_ROWS, limit * growth);
             const last = page.at(-1)!.key as Uint8Array;
             if (reverse) endKey = last;
             else startKey = nextKeyAfter(last);

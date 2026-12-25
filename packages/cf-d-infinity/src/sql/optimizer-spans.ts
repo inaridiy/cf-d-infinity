@@ -15,6 +15,8 @@ import {
   encodeUniqueIndexKey,
   encodeUniqueIndexPrefix,
   prefixEnd,
+  hashSlotsOf,
+  slotNumbersOf,
   slotOf,
 } from "../codec/key";
 import type { IndexColumnSpec, IndexSchema, KeySpan, TableSchema } from "../contracts/phase1";
@@ -58,6 +60,8 @@ import { combineConjuncts, splitConjuncts } from "./optimizer-logical";
 const MAX_IN_SPAN_EXPANSION = 2_048;
 /** IN リスト展開で生成するスパン/キーの合計バイト数上限 (256 KiB)。長大 TEXT の IN によるメモリ膨張を防ぐ (Audit 1 P3-5)。 */
 const MAX_IN_SPAN_BYTES = 256 * 1024;
+/** 主キーの範囲と順を、slot ごとの区間にして読む表の、slot の数の上限。1 回の読取の頭出しは、この数まで。 */
+export const MAX_SLOT_RUNS = 1_024;
 
 function estimateSqlValueKeyBytes(v: SqlValue): number {
   if (v === null) return 2;
@@ -1228,7 +1232,19 @@ function mergeAlternatives(
     const singleValuePrefixCols = basePlan && "singleValuePrefixCols" in basePlan ? basePlan.singleValuePrefixCols : 0;
     const first = plans[0]!;
     if (first.kind === "table_scan") {
-      merged.push({ path, score, plan: { ...first, spans, residualFilter } });
+      const tables = plans.filter((p) => p.kind === "table_scan");
+      if (tables.some((p) => p.slotSpans)) {
+        // 範囲の枝がある。Coprocessor に渡す区間は枝ごとの和で、Worker が自分で読むときは表の全体になる。
+        const slotSpans = normalizeSpans(tables.flatMap((p) => p.slotSpans ?? p.spans));
+        if (slotSpans.length > MAX_IN_SPAN_EXPANSION) continue;
+        merged.push({
+          path,
+          score,
+          plan: { ...first, spans: [encodeDataTableSpan(first.table.tableId)], exactHeaderMatched: false, slotSpans, singleValuePrefixCols, residualFilter },
+        });
+      } else {
+        merged.push({ path, score, plan: { ...first, spans, singleValuePrefixCols, residualFilter } });
+      }
     } else if (first.kind === "index_scan") {
       merged.push({ path, score, plan: { ...first, spans, singleValuePrefixCols, residualFilter } });
     } else {
@@ -1308,7 +1324,17 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
     schema: scan.schema,
   };
 
-  const full: AccessPlanCandidate = { path: "full", score: 10, plan: fullScanPlan };
+  // 欲しい並びが主キーの順なら、表を slot ごとに頭出しして併合すれば LIMIT の行数で止まれる。索引を端から端まで読む
+  // 計画 (索引だけで答える全件走査 25) より先に選ぶ。条件で絞れる索引 (50 以上) は、そちらを選ぶ。
+  const pk0 = table.pkColumns[0];
+  const keyOrdered =
+    orderHint !== undefined &&
+    pk0 !== undefined &&
+    pk0.slotIndex === orderHint.slotIndex &&
+    pk0.collation === orderHint.collation &&
+    table.fts === undefined &&
+    hashSlotsOf(table) <= MAX_SLOT_RUNS;
+  const full: AccessPlanCandidate = { path: "full", score: keyOrdered ? 30 : 10, plan: fullScanPlan };
   if (disableOptimizations) return [full];
 
   const view = viewIndexedExprs(scan);
@@ -1379,6 +1405,8 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
       let isPoint = true;
       // 主キーの全列が等値か IN で決まっている。当たる行は、区間の数までと分かっている。
       let allPoints = true;
+      // 1 つの値で固定された、主キーの先頭からの列の数。その後ろの列の順に行が並ぶ。
+      let fixedCols = pk0Values.length === 1 ? 1 : 0;
       const tailMaxSpans = Math.max(1, Math.floor(MAX_IN_SPAN_EXPANSION / pk0Values.length));
       const tailMaxBytes = Math.max(1024, Math.floor(MAX_IN_SPAN_BYTES / pk0Values.length));
       for (const v0 of pk0Values) {
@@ -1401,6 +1429,7 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
           );
           if (!tailRes.impossible) {
             spans.push(...tailRes.spans);
+            if (fixedCols > 0) fixedCols = 1 + tailRes.singleValuePrefixCols;
             totalMatched = Math.max(totalMatched, 1 + tailRes.matchedCols);
             if (!tailRes.isPoint) isPoint = false;
             if (tailRes.eqOrInCols !== table.pkColumns.length - 1 || tailRes.matchedCols !== tailRes.eqOrInCols) allPoints = false;
@@ -1421,11 +1450,30 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
           spans: norm,
           exactHeaderMatched: true,
           narrowed: true,
+          singleValuePrefixCols: fixedCols,
           outputSlots,
           residualFilter,
           schema: scan.schema,
         },
       });
+    } else if (pk0Con && (pk0Con.lowers.length > 0 || pk0Con.uppers.length > 0) && hashSlotsOf(table) <= MAX_SLOT_RUNS) {
+      // 主キーの先頭の列の範囲 (`id > ?`、`id BETWEEN ? AND ?`)。行は slot に散っているが、1 つの slot の中は主キーの順
+      // なので、同じ範囲を slot の数だけ並べれば、当たる行だけを読める。slot が 65,536 ある表 (前の版の表) では区間が
+      // 行より多くなるので、作らない。
+      const slotSpans: KeySpan[] = [];
+      let matched = 0;
+      for (const slot of slotNumbersOf(table)) {
+        const res = buildSpansForKeySpecs(encodeDataSlotPrefix(table.tableId, slot), table.pkColumns, slotToScanIdx, pkConstraints, 4, 4_096);
+        if (res.impossible) return "empty";
+        slotSpans.push(...res.spans);
+        matched = res.matchedCols;
+      }
+      const norm = normalizeSpans(slotSpans);
+      if (norm.length === 0) return "empty";
+      if (matched > 0) {
+        // 等値で絞る索引 (75 以上) より下、範囲で絞る索引 (72) より上: 行を直に読むので、索引引きより安い。
+        candidates.push({ path: "pk", score: 74, plan: { ...fullScanPlan, narrowed: true, slotSpans: norm } });
+      }
     }
   }
 

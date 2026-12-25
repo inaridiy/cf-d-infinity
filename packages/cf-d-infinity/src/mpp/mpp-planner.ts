@@ -101,7 +101,7 @@ function mapScans(plan: PhysicalPlan, onScan: (scan: ScanPlan) => PhysicalPlan, 
     case "top_n": {
       // 走査を置き換えた後の行は、索引の順には届かない (索引引きは全表走査になり、タスクの答えは届いた順に並ぶ)。
       // 「入力は並んでいる」という前提を外して、全部の行から上位を選ばせる。残すと、先に届いた行で打ち切って違う行を返す。
-      const { primaryKeyPresorted: _presorted, presortedKeys: _keys, ...unordered } = plan;
+      const { primaryKeyPresorted: _presorted, presortedKeys: _keys, readBound: _bound, ...unordered } = plan;
       return { ...unordered, input: go(plan.input), orderBy: plan.orderBy.map((o) => ({ ...o, expr: ex(o.expr) })) };
     }
     case "limit":

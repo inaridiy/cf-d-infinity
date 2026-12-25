@@ -441,6 +441,10 @@ class DistributedTxnHandle implements TxnHandle {
   private epochs(r: RegionDescriptor) {
     return { routeEpoch: r.routeEpoch, schemaEpoch: this.published.schemaEpoch };
   }
+  recordReads(spans: readonly KeySpan[]) {
+    this.checkOpen();
+    this.handOver(spans, {});
+  }
   private handOver(spans: readonly KeySpan[], opts: ReadOptions) {
     const seen = opts.recordReadSpan === false ? this.unrecorded : this.reads;
     // 区間は読んだ行の数だけある。push(...spans) は、十数万件で引数の数の上限を超える。
@@ -1338,6 +1342,7 @@ class DistributedTxnHandle implements TxnHandle {
     const firstPlan = planFor(this.ownerOf(ranges[0].startKey)) as CoprocessorPlanBase & {
       readonly limit?: number;
       readonly topN?: { readonly primaryKeyPresorted?: boolean };
+      readonly slotMerge?: boolean;
     };
     // 途中で止まることの多い走査は、小さいページから始めて 4 倍ずつ大きくする (CoprocessorPlanBase.pageRows)。
     const { pageRows } = firstPlan;
@@ -1348,7 +1353,9 @@ class DistributedTxnHandle implements TxnHandle {
       opts,
       {
         reverse: firstPlan.reverse ?? false,
-        eager: firstPlan.limit === undefined && !firstPlan.topN?.primaryKeyPresorted && pageRows === undefined,
+        // 索引の順に読む上位 n 件は、先頭の Region で足りれば次を読まない。slot を併合する上位 n 件は、どの Region にも
+        // 答えの行がありうるので、全部に同時に送る。
+        eager: firstPlan.limit === undefined && (!firstPlan.topN?.primaryKeyPresorted || firstPlan.slotMerge === true) && pageRows === undefined,
       },
       ({ r, spans: readSpans, resumeKey, pagesRead = 0 }, snapshot) =>
         rpc(r.regionId, "execCoprocessor", {

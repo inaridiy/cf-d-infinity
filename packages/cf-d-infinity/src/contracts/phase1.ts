@@ -369,7 +369,8 @@ export interface SyncKvCursor {
 
 export interface SyncMvccReadable {
   get(key: Uint8Array, readTs: HlcBytes): Uint8Array | null;
-  openCursor(span: KeySpan, readTs: HlcBytes, reverse?: boolean): SyncKvCursor;
+  /** firstRows は、最初に読む行数の目安 (多くの区間の先頭だけを見る併合が 1 を渡す)。持たない実装は無視してよい。 */
+  openCursor(span: KeySpan, readTs: HlcBytes, reverse?: boolean, firstRows?: number): SyncKvCursor;
 }
 
 /** Lane 1-B が具体的な判別共用体として定義し、Lane 1-A は不透明ペイロードとして運ぶ。 */
@@ -493,6 +494,11 @@ export interface TxnHandle {
    * Coprocessor 押し下げ可否の細粒度判定に使用する (無関係な表への書込で他表の押し下げを阻害しない)。
    */
   hasStagedWritesIn(spans: readonly KeySpan[]): boolean;
+  /**
+   * `recordReadSpan: false` で読んだ範囲のうち、答えを決めた区間を読取集合に載せる (確定のときに検証される)。
+   * 読取集合を持たない実装 (スナップショットを読む分散問い合わせなど) は持たなくてよい。
+   */
+  recordReads?(spans: readonly KeySpan[]): void;
   /** TOAST オーバーフロー用の 16 バイト一意 ID を決定的 Runtime から発番する (Q11)。 */
   newBlobId?(): Uint8Array;
   /** 表 `tableId` のいずれかの `slot16` が Region 境界で割れているか (敵対的 mid-slot16 分割検出、Q11)。 */
