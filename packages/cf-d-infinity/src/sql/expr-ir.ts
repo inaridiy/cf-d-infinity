@@ -134,6 +134,8 @@ export type BoundExpr =
       readonly correlated: boolean;
       /** 最右の腕の結果式の親和性 (SQLite の TK_SELECT)。照合は持たない (sqlite3ExprCollSeq は TK_SELECT に入らない)。 */
       readonly outputAffinity: Affinity | null;
+      /** 行値の副問い合わせ `(a, b) = (SELECT x, y …)` の何列目か。省けば 1 列だけの副問い合わせ。同じ行値の各列は同じ `query` を持つ。 */
+      readonly column?: number;
     }
   | {
       readonly kind: "exists_subquery";
@@ -152,7 +154,16 @@ export type BoundExpr =
       /** 最右の腕の結果式の親和性と照合 (sqlite3BinaryCompareCollSeq(左辺, 右辺の式) の右辺)。 */
       readonly rhsAffinity: Affinity | null;
       readonly rhsCollation: CollationInfo | null;
+      /** 行値 `(a, b, …) IN (SELECT x, y, …)` の 2 列目以降 (右辺の列は副問い合わせの出力の 1 列目以降)。 */
+      readonly rest?: readonly InSubqueryColumn[];
     };
+
+/** `IN (副問い合わせ)` の 1 列ぶんの突き合わせ。 */
+export interface InSubqueryColumn {
+  readonly expr: BoundExpr;
+  readonly rhsAffinity: Affinity | null;
+  readonly rhsCollation: CollationInfo | null;
+}
 
 /** 式の照合。explicit は明示 COLLATE に由来すること (SQLite の EP_Collate)。 */
 export interface CollationInfo {
@@ -205,8 +216,11 @@ export function forEachChildExpr(expr: BoundExpr, fn: (child: BoundExpr) => void
     case "collate":
     case "is_null":
     case "cast":
+      fn(expr.expr);
+      return;
     case "in_subquery":
       fn(expr.expr);
+      for (const c of expr.rest ?? []) fn(c.expr);
       return;
     case "binary":
       fn(expr.left);
@@ -252,10 +266,20 @@ export function mapChildExprs(expr: BoundExpr, fn: (child: BoundExpr) => BoundEx
     case "unary":
     case "collate":
     case "is_null":
-    case "cast":
-    case "in_subquery": {
+    case "cast": {
       const next = fn(expr.expr);
       return next === expr.expr ? expr : { ...expr, expr: next };
+    }
+    case "in_subquery": {
+      const next = fn(expr.expr);
+      let changed = next !== expr.expr;
+      const rest = expr.rest?.map((c) => {
+        const e = fn(c.expr);
+        if (e === c.expr) return c;
+        changed = true;
+        return { ...c, expr: e };
+      });
+      return changed ? { ...expr, expr: next, ...(rest ? { rest } : {}) } : expr;
     }
     case "binary": {
       const left = fn(expr.left);

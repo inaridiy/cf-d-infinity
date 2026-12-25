@@ -1305,6 +1305,7 @@ class DistributedTxnHandle implements TxnHandle {
     };
     const firstPlan = planFor(this.ownerOf(ranges[0].startKey)) as CoprocessorPlanBase & {
       readonly limit?: number;
+      readonly firstPageRows?: number;
       readonly topN?: { readonly primaryKeyPresorted?: boolean };
     };
     const pages = this.pages<CoprocessorExecResult>(
@@ -1312,7 +1313,10 @@ class DistributedTxnHandle implements TxnHandle {
       opts,
       {
         reverse: firstPlan.reverse ?? false,
-        eager: firstPlan.limit === undefined && !firstPlan.topN?.primaryKeyPresorted,
+        eager:
+          firstPlan.limit === undefined &&
+          firstPlan.firstPageRows === undefined &&
+          !firstPlan.topN?.primaryKeyPresorted,
       },
       ({ r, spans: readSpans, resumeKey }, snapshot) =>
         rpc(r.regionId, "execCoprocessor", {

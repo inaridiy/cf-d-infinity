@@ -37,9 +37,11 @@ import {
   type BoundAggCall,
   type BoundCaseWhen,
   type BoundExpr,
+  type BinaryOp,
 } from "./expr-ir";
 import { TIME_FUNCS } from "./datetime";
 import { KNOWN_SCALAR_FUNCS } from "./functions";
+import type { CteDef } from "./binder-cte";
 import { MAX_PARAM_INDEX, type Node } from "./parser";
 import {
   mapPlanExprsAtDepth,
@@ -51,6 +53,15 @@ import {
   type LogicalPlan,
   type OutputColumn,
 } from "./plan";
+import {
+  bindInRowList,
+  bindRowOperand,
+  compareRows,
+  inRowSubquery,
+  rowValueItems,
+  rowValueMisused,
+  scalarSubquery,
+} from "./binder-row-values";
 import { WINDOW_REF_BASE, bindWindowCall, isWindowOnlyFunc, type WindowCollector } from "./binder-window";
 
 /** FTS5 スコア疑似列プレースホルダの基準 index。集約 (-(i+1)) と窓 (<= -1e9) の両方と非重複。 */
@@ -181,6 +192,12 @@ export function stripCollate(node: Node): { readonly expr: Node; readonly collat
     expr = unwrapParens(expr.left);
   }
   return collation === undefined ? { expr } : { expr, collation };
+}
+
+/** 1st, 2nd, 3rd, 4th … (SQLite の %r)。 */
+export function ordinal(n: number): string {
+  const teen = n % 100 >= 11 && n % 100 <= 13;
+  return `${n}${teen ? "th" : (["th", "st", "nd", "rd"][n % 10] ?? "th")}`;
 }
 
 export function parseCollationName(raw: string): Collation {
@@ -414,7 +431,15 @@ export function planHasOuterRef(plan: LogicalPlan): boolean {
     case "values":
       return plan.rows.some((r) => r.some(exprHasOuterRef));
     case "empty":
+    case "working_scan":
       return false;
+    case "recursive":
+      return (
+        planHasOuterRef(plan.input) ||
+        plan.arms.some(planHasOuterRef) ||
+        (plan.orderBy ?? []).some((o) => exprHasOuterRef(o.expr)) ||
+        [plan.limit, plan.offset].some((e) => e !== undefined && exprHasOuterRef(e))
+      );
     case "filter":
       return exprHasOuterRef(plan.predicate) || planHasOuterRef(plan.input);
     case "project":
@@ -508,9 +533,10 @@ export interface QueryBinderHooks {
     outerScopes: readonly BindScope[],
   ) => LogicalPlan;
   readonly bindTableRefToScan: (
-    tableName: string,
+    ref: Node,
     alias: string,
     state: BindState,
+    outerScopes: readonly BindScope[],
   ) => LogicalPlan;
 }
 
@@ -528,6 +554,8 @@ export interface ParamCounter {
   nextParamIdx: number;
   /** FTS5 FROM スキャンの一意 ID 採番。 */
   nextFtsSourceId?: number;
+  /** 再帰 CTE の作業表の一意 ID 採番。 */
+  nextWorkId?: number;
 }
 
 /** パラメータ割当・CTE・クエリフックを共有するバインダ状態。 */
@@ -537,7 +565,7 @@ export class BindState {
   constructor(
     readonly catalog: CatalogSnapshot,
     readonly hooks: QueryBinderHooks = DEFAULT_NO_QUERY_HOOKS,
-    readonly ctes: Map<string, LogicalPlan> = new Map(),
+    readonly ctes: Map<string, CteDef> = new Map(),
     paramCounter?: ParamCounter,
   ) {
     this.paramCounter = paramCounter ?? { nextParamIdx: 0 };
@@ -553,8 +581,14 @@ export class BindState {
     return next;
   }
 
+  allocWorkId(): number {
+    const next = (this.paramCounter.nextWorkId ?? 0) + 1;
+    this.paramCounter.nextWorkId = next;
+    return next;
+  }
+
   /** パラメータ割当カウンタを共有しつつ CTE スコープだけを派生させる。 */
-  withCtes(ctes: Map<string, LogicalPlan>): BindState {
+  withCtes(ctes: Map<string, CteDef>): BindState {
     return new BindState(this.catalog, this.hooks, ctes, this.paramCounter);
   }
 
@@ -772,6 +806,9 @@ export function resolveIdentifierInScope(
 
 // ---- 3. 単一式バインダ (`bindExpr`) ----
 
+/** 行値どうしを比べられる記号の演算子。 */
+const ROW_COMPARISON_OPS: ReadonlySet<string> = new Set(["=", "!=", "<", "<=", ">", ">="]);
+
 export function bindExpr(
   node: Node,
   scope: BindScope,
@@ -781,10 +818,14 @@ export function bindExpr(
   switch (node.type) {
     case "paren_expr":
       if (node.expr.type === "select_stmt" || node.expr.type === "compound_select_stmt") {
-        return bindScalarSubquery(node.expr, scope, state);
+        const query = state.hooks.bindQueryNode(node.expr, state, [scope, ...scope.outerScopes]);
+        if (query.schema.length !== 1) {
+          throw new SqlError(`sub-select returns ${query.schema.length} columns - expected 1`);
+        }
+        return scalarSubquery(query);
       }
       if (node.expr.type === "list_expr") {
-        throw new UnsupportedError("row value expressions");
+        throw rowValueMisused();
       }
       return bindExpr(node.expr, scope, state, opts);
 
@@ -881,14 +922,13 @@ export function bindExpr(
     case "binary_expr": {
       if (typeof node.operator === "string") {
         const op = node.operator === "==" ? "=" : node.operator === "<>" ? "!=" : node.operator;
+        if (ROW_COMPARISON_OPS.has(op)) {
+          const left = bindRowOperand(node.left, scope, state, opts);
+          return compareRows(op as BinaryOp, left, bindRowOperand(node.right, scope, state, opts));
+        }
         const left = bindExpr(node.left, scope, state, opts);
         const right = bindExpr(node.right, scope, state, opts);
-        return {
-          kind: "binary",
-          op: op as Extract<BoundExpr, { kind: "binary" }>["op"],
-          left,
-          right,
-        };
+        return { kind: "binary", op: op as BinaryOp, left, right };
       }
       const kws = extractKeywords(node.operator);
       const joined = kws.join(" ");
@@ -907,27 +947,24 @@ export function bindExpr(
         };
       }
       if (joined === "IS" || joined === "IS NOT DISTINCT FROM") {
-        const left = bindExpr(node.left, scope, state, opts);
         if (node.right.type === "null_literal") {
-          return { kind: "is_null", expr: left, negated: false };
+          return { kind: "is_null", expr: bindExpr(node.left, scope, state, opts), negated: false };
         }
-        return { kind: "binary", op: "IS", left, right: bindExpr(node.right, scope, state, opts) };
+        const left = bindRowOperand(node.left, scope, state, opts);
+        return compareRows("IS", left, bindRowOperand(node.right, scope, state, opts));
       }
       if (joined === "IS NOT" || joined === "IS DISTINCT FROM") {
-        const left = bindExpr(node.left, scope, state, opts);
         if (node.right.type === "null_literal") {
-          return { kind: "is_null", expr: left, negated: true };
+          return { kind: "is_null", expr: bindExpr(node.left, scope, state, opts), negated: true };
         }
-        return {
-          kind: "binary",
-          op: "IS NOT",
-          left,
-          right: bindExpr(node.right, scope, state, opts),
-        };
+        const left = bindRowOperand(node.left, scope, state, opts);
+        return compareRows("IS NOT", left, bindRowOperand(node.right, scope, state, opts));
       }
       if (joined === "IN" || joined === "NOT IN") {
         const negated = joined === "NOT IN";
-        const left = bindExpr(node.left, scope, state, opts);
+        const left = rowValueItems(node.left)
+          ? bindRowOperand(node.left, scope, state, opts)
+          : [bindExpr(node.left, scope, state, opts)];
         return bindInRhs(left, node.right, negated, scope, state, opts);
       }
       if (
@@ -965,23 +1002,32 @@ export function bindExpr(
     case "between_expr": {
       const kws = extractKeywords(node.betweenKw);
       const negated = kws[0] === "NOT";
-      return {
-        kind: "between",
-        expr: bindExpr(node.left, scope, state, opts),
-        low: bindExpr(node.begin, scope, state, opts),
-        high: bindExpr(node.end, scope, state, opts),
-        negated,
-      };
+      const [target, low, high] = [node.left, node.begin, node.end].map((n) => bindRowOperand(n, scope, state, opts));
+      if (target!.length > 1 || low!.length > 1 || high!.length > 1) {
+        const inside: BoundExpr = {
+          kind: "binary",
+          op: "AND",
+          left: compareRows(">=", target!, low!),
+          right: compareRows("<=", target!, high!),
+        };
+        return negated ? { kind: "unary", op: "NOT", expr: inside } : inside;
+      }
+      return { kind: "between", expr: target![0]!, low: low![0]!, high: high![0]!, negated };
     }
 
     case "case_expr": {
-      const base = node.expr ? bindExpr(node.expr, scope, state, opts) : undefined;
+      // 基の式が行値なら、WHEN ごとの `=` に直す。
+      const baseRow = node.expr ? bindRowOperand(node.expr, scope, state, opts) : undefined;
+      const base = baseRow?.length === 1 ? baseRow[0] : undefined;
       const whens: BoundCaseWhen[] = [];
       let elseExpr: BoundExpr | undefined;
       for (const cl of node.clauses as Node[]) {
         if (cl.type === "case_when") {
           whens.push({
-            cond: bindExpr(cl.condition, scope, state, opts),
+            cond:
+              baseRow && !base
+                ? compareRows("=", baseRow, bindRowOperand(cl.condition, scope, state, opts))
+                : bindExpr(cl.condition, scope, state, opts),
             result: bindExpr(cl.result, scope, state, opts),
           });
         } else if (cl.type === "case_else") {
@@ -1176,31 +1222,21 @@ function rejectOuterOwnedAggregate(fnName: string, exprs: readonly BoundExpr[]):
   }
 }
 
-function bindScalarSubquery(selectNode: Node, scope: BindScope, state: BindState): BoundExpr {
-  const subPlan = state.hooks.bindQueryNode(selectNode, state, [scope, ...scope.outerScopes]);
-  if (subPlan.schema.length !== 1) {
-    throw new SqlError(`sub-select returns ${subPlan.schema.length} columns - expected 1`);
-  }
-  return {
-    kind: "scalar_subquery",
-    query: subPlan,
-    correlated: planHasOuterRef(subPlan),
-    outputAffinity: subqueryResultColumn(subPlan).affinity,
-  };
-}
-
+/** `left [NOT] IN 右辺`。左辺が行値なら 2 列以上。 */
 function bindInRhs(
-  left: BoundExpr,
+  row: readonly BoundExpr[],
   rhsNode: Node,
   negated: boolean,
   scope: BindScope,
   state: BindState,
   opts: BindExprOptions,
 ): BoundExpr {
+  const left = row[0]!;
   if (rhsNode.type === "paren_expr") {
     const inner = rhsNode.expr;
     if (inner.type === "select_stmt" || inner.type === "compound_select_stmt") {
       const subPlan = state.hooks.bindQueryNode(inner, state, [scope, ...scope.outerScopes]);
+      if (row.length > 1) return inRowSubquery(row, subPlan, negated);
       if (subPlan.schema.length !== 1) {
         throw new SqlError(`sub-select returns ${subPlan.schema.length} columns - expected 1`);
       }
@@ -1215,6 +1251,9 @@ function bindInRhs(
         rhsCollation: rhs.collation,
       };
     }
+    if (row.length > 1) {
+      return bindInRowList(row, inner.type === "list_expr" ? inner.items : [inner], negated, scope, state, opts);
+    }
     if (inner.type === "list_expr") {
       const list = (inner.items as Node[]).map((it) => bindExpr(it, scope, state, opts));
       return { kind: "in_list", expr: left, list, negated };
@@ -1223,7 +1262,7 @@ function bindInRhs(
   }
   if (rhsNode.type === "identifier" || rhsNode.type === "member_expr") {
     const { name } = unwrapSchemaObject(rhsNode);
-    let subPlan = state.hooks.bindTableRefToScan(name, name, state);
+    let subPlan = state.hooks.bindTableRefToScan(rhsNode, name, state, [scope, ...scope.outerScopes]);
     if (subPlan.kind === "scan" && subPlan.table.rowidMode === "hidden_rowid") {
       const userCols = subPlan.columns.filter((c) => !c.isRowid && c.ftsScore === undefined);
       const userSchema = userCols.map((c) => ({
@@ -1239,6 +1278,7 @@ function bindInRhs(
         schema: userSchema,
       };
     }
+    if (row.length > 1) return inRowSubquery(row, subPlan, negated);
     if (subPlan.schema.length !== 1) {
       throw new SqlError(`sub-select returns ${subPlan.schema.length} columns - expected 1`);
     }
@@ -1248,7 +1288,7 @@ function bindInRhs(
       expr: left,
       query: subPlan,
       negated,
-      correlated: false,
+      correlated: planHasOuterRef(subPlan),
       rhsAffinity: col.affinity,
       rhsCollation: { collation: col.collation, explicit: false },
     };

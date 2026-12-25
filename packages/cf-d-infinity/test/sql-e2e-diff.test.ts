@@ -234,7 +234,6 @@ describe("SQL E2E differential tests vs strict SqliteOracle", () => {
       "ALTER TABLE t RENAME COLUMN a TO b",
       // 窓関数は対応した (test/window-functions.test.ts)。形で拒否するのは GROUPS 枠・EXCLUDE・窓集約の DISTINCT。
       "SELECT id, sum(id) OVER (ORDER BY id GROUPS 1 PRECEDING) FROM t",
-      "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x < 5) SELECT * FROM r",
       "SELECT * FROM t a RIGHT JOIN t b ON a.id = b.id",
     ];
     for (const sql of unsupportedSqls) {

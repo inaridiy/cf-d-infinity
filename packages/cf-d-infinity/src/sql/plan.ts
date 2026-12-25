@@ -281,7 +281,34 @@ export type LogicalPlan =
       readonly input: LogicalPlan;
       readonly calls: readonly WindowCall[];
       readonly schema: readonly OutputColumn[];
-    };
+    }
+  | ({ readonly kind: "recursive" } & RecursiveSpec<LogicalPlan>)
+  | WorkingScan;
+
+/**
+ * 再帰する CTE。`input` の行を待ち行列に入れ、1 行ずつ取り出して出力しながら `arms` で展開し、生まれた行を待ち行列に
+ * 加える。`arms` は `working_scan` を 1 つ含む計画で、出力の最後に作業表の番号の列を持つ (`binder-cte.ts`)。
+ */
+interface RecursiveSpec<P> {
+  readonly workId: number;
+  readonly op: "UNION" | "UNION ALL";
+  readonly input: P;
+  readonly arms: readonly P[];
+  /** 何行かをまとめて展開した答えが、1 行ずつ展開した答えを合わせたものになるか。 */
+  readonly linear: boolean;
+  /** 待ち行列から取り出す順 (省けば入れた順)。 */
+  readonly orderBy?: readonly OrderByItem[];
+  readonly limit?: BoundExpr;
+  readonly offset?: BoundExpr;
+  readonly schema: readonly OutputColumn[];
+}
+
+/** 再帰する CTE の腕の中で、展開する行を読む。最後の列は、待ち行列のどの行かを表す番号。 */
+interface WorkingScan {
+  readonly kind: "working_scan";
+  readonly workId: number;
+  readonly schema: readonly OutputColumn[];
+}
 
 // ---- 3. 索引カバーリング射影・Coprocessor 計画 ----
 
@@ -305,6 +332,8 @@ export interface CoprocessorTopNSpec {
   readonly limit: number;
   /** 入力が `orderBy[0]` に関して単調非減少であるとき true (Region 内カーソルを早期打切り可能)。 */
   readonly primaryKeyPresorted?: boolean;
+  /** 入力が既に満たしている `orderBy` の先頭からの項の数 (省けば 1)。多いほど早く打ち切れる。 */
+  readonly presortedKeys?: number;
 }
 
 /** IndexLookupJoin の探索先 (PK または公開済み索引。部分索引は静的述語含意時のみ) の先頭キー列への束縛元。 */
@@ -344,6 +373,8 @@ export interface V2CoprocessorPlan extends CoprocessorPlanBase {
   readonly partialAgg?: CoprocessorPartialAggSpec;
   readonly topN?: CoprocessorTopNSpec;
   readonly limit?: number;
+  /** 最初のページで返す行数の上限。上位の LIMIT で早く止まる見込みのとき、要らない先読みをしない (続きのページは普通の大きさ)。 */
+  readonly firstPageRows?: number;
   readonly maxMemoryBytes?: number;
   readonly params: readonly SqlValue[];
   readonly nowMs?: number;
@@ -449,6 +480,8 @@ export type PhysicalPlan =
       readonly keyCollations: readonly Collation[];
       readonly keyAffinities: readonly { readonly left: Affinity | null; readonly right: Affinity | null }[];
       readonly residualCondition?: BoundExpr;
+      /** 再帰の腕の中で、右が作業表に依らない。右の表は最初の展開で 1 度だけ作る。 */
+      readonly buildOnce?: boolean;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -468,6 +501,8 @@ export type PhysicalPlan =
       readonly residualCondition?: BoundExpr;
       /** true のとき外側 (`left`) の行順を保って小バッチごとに即 yield する (上位 presorted TopN 用)。 */
       readonly preserveOuterOrder?: boolean;
+      /** 再帰の腕の中なら、MPP で HashJoin に戻したときの `buildOnce`。 */
+      readonly buildOnce?: boolean;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -476,6 +511,7 @@ export type PhysicalPlan =
       readonly left: PhysicalPlan;
       readonly right: PhysicalPlan;
       readonly condition?: BoundExpr;
+      readonly buildOnce?: boolean;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -504,6 +540,8 @@ export type PhysicalPlan =
       readonly offset: number;
       /** true なら入力が `orderBy[0]` に関して単調非減少であり、満杯かつ第 1 キーが真に悪化したら即打切りできる。 */
       readonly primaryKeyPresorted?: boolean;
+      /** 入力が既に満たしている `orderBy` の先頭からの項の数 (省けば 1)。 */
+      readonly presortedKeys?: number;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -530,6 +568,14 @@ export type PhysicalPlan =
       readonly kind: "window";
       readonly input: PhysicalPlan;
       readonly calls: readonly WindowCall[];
+      readonly schema: readonly OutputColumn[];
+    }
+  | ({ readonly kind: "recursive" } & RecursiveSpec<PhysicalPlan>)
+  | WorkingScan
+  | {
+      /** 再帰の腕の中で作業表に依らない部分。最初の 1 回だけ読み、以後の展開では覚えた行を返す。 */
+      readonly kind: "step_cache";
+      readonly input: PhysicalPlan;
       readonly schema: readonly OutputColumn[];
     };
 
@@ -577,6 +623,11 @@ export interface BoundUpdateStmt {
   readonly table: TableSchema;
   readonly alias: string;
   readonly conflictAction: ConflictAction;
+  /**
+   * `UPDATE … FROM` の相手の表 (結合・副問い合わせを含む 1 つの計画)。あるとき、代入式と WHERE の列は
+   * [対象の物理スロット 0..S-1, 相手の列 S..] の順に並ぶ。RETURNING は対象の物理スロットだけを見る。
+   */
+  readonly from?: LogicalPlan;
   readonly assignments: readonly BoundAssignment[];
   readonly where?: BoundExpr;
   readonly orderBy?: readonly OrderByItem[];
@@ -642,6 +693,10 @@ export function formatLogicalPlan(plan: LogicalPlan, indent = 0): string {
       return `${pad}LogicalSemiJoin(${plan.joinType}, keys=${plan.leftKeys.length})\n${formatLogicalPlan(plan.left, indent + 1)}\n${formatLogicalPlan(plan.right, indent + 1)}`;
     case "window":
       return `${pad}LogicalWindow(funcs=[${plan.calls.map((c) => c.func).join(",")}])\n${formatLogicalPlan(plan.input, indent + 1)}`;
+    case "recursive":
+      return [`${pad}LogicalRecursive(${plan.op})`, ...[plan.input, ...plan.arms].map((p) => formatLogicalPlan(p, indent + 1))].join("\n");
+    case "working_scan":
+      return `${pad}LogicalWorkingScan(${plan.workId})`;
   }
 }
 
@@ -713,6 +768,15 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
       return `${pad}Compound(${plan.op})\n${formatPhysicalPlan(plan.left, indent + 1)}\n${formatPhysicalPlan(plan.right, indent + 1)}`;
     case "window":
       return `${pad}Window(specs=${countDistinctWindowSpecs(plan.calls)}, funcs=[${plan.calls.map((c) => c.func).join(",")}])\n${formatPhysicalPlan(plan.input, indent + 1)}`;
+    case "recursive":
+      return [
+        `${pad}Recursive(${plan.op}${plan.orderBy ? `, orderBy=${plan.orderBy.length}` : ""}${plan.limit ? ", limit" : ""})`,
+        ...[plan.input, ...plan.arms].map((p) => formatPhysicalPlan(p, indent + 1)),
+      ].join("\n");
+    case "working_scan":
+      return `${pad}WorkingScan`;
+    case "step_cache":
+      return `${pad}StepCache\n${formatPhysicalPlan(plan.input, indent + 1)}`;
   }
 }
 
@@ -821,6 +885,7 @@ function unwrapRowSelection(plan: LogicalPlan): LogicalPlan {
 function subqueryArms(plan: LogicalPlan): ArmColumn[][] {
   const top = unwrapRowSelection(plan);
   if (top.kind === "compound") return [...subqueryArms(top.left), ...subqueryArms(top.right)];
+  if (top.kind === "recursive") return [top.input, ...top.arms].flatMap(subqueryArms);
   if (top.kind === "values" && top.rows.length > 0) return top.rows.map((r) => r.map(armColumnOfExpr));
   return [plan.schema.map(armColumnOfOutput)];
 }
@@ -847,12 +912,15 @@ export function derivedTableColumns(plan: LogicalPlan, alias: string | undefined
 }
 
 /**
- * スカラー副問い合わせ・IN (副問い合わせ) の右辺として見た第 1 列 (SQLite では最右の腕の結果式
- * `pSelect->pEList->a[0].pExpr` の親和性と照合)。
+ * スカラー副問い合わせ・IN (副問い合わせ) の右辺・行値の副問い合わせとして見た第 i 列 (SQLite では最右の腕の結果式
+ * `pSelect->pEList->a[i].pExpr` の親和性と照合)。
  */
-export function subqueryResultColumn(plan: LogicalPlan): { affinity: Affinity | null; collation: CollationInfo | null } {
+export function subqueryResultColumn(
+  plan: LogicalPlan,
+  i = 0,
+): { affinity: Affinity | null; collation: CollationInfo | null } {
   const arms = subqueryArms(plan);
-  const last = arms[arms.length - 1]![0]!;
+  const last = arms[arms.length - 1]![i]!;
   return { affinity: last.affinity, collation: last.collation };
 }
 
@@ -925,5 +993,25 @@ export function mapPlanExprsAtDepth(
       return { ...plan, left: sub(plan.left), right: sub(plan.right) };
     case "window":
       return { ...plan, input: sub(plan.input), calls: plan.calls.map((c) => mapWindowCallExprs(c, m)) };
+    case "recursive":
+      return mapRecursive(plan, sub, m);
+    case "working_scan":
+      return plan;
   }
+}
+
+/** 再帰 CTE の計画と式を写す (各最適化パスで共通)。 */
+export function mapRecursive<P>(
+  plan: { readonly kind: "recursive" } & RecursiveSpec<P>,
+  onPlan: (p: P) => P,
+  onExpr: (e: BoundExpr) => BoundExpr,
+): { readonly kind: "recursive" } & RecursiveSpec<P> {
+  return {
+    ...plan,
+    input: onPlan(plan.input),
+    arms: plan.arms.map(onPlan),
+    ...(plan.orderBy ? { orderBy: plan.orderBy.map((o) => ({ ...o, expr: onExpr(o.expr) })) } : {}),
+    ...(plan.limit ? { limit: onExpr(plan.limit) } : {}),
+    ...(plan.offset ? { offset: onExpr(plan.offset) } : {}),
+  };
 }

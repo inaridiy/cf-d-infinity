@@ -94,6 +94,7 @@ import {
   matchesDataHeader,
   projectBatchSync,
 } from "./coprocessor";
+import { RecursiveOperator, WorkingScanOperator } from "./recursive";
 import { WindowOperator } from "./window";
 
 export interface UncorrelatedCacheEntry {
@@ -109,6 +110,10 @@ export interface ExecRuntime {
   readonly optOptions?: OptimizeOptions;
   readonly maxMemoryBytes?: number;
   readonly uncorrelatedCache?: Map<LogicalPlan, UncorrelatedCacheEntry>;
+  /** 再帰 CTE の腕が読む作業表の行 (`workId` ごと)。 */
+  readonly workTables?: ReadonlyMap<number, readonly SqlValue[][]>;
+  /** 再帰 CTE の腕の中で、展開をまたいで使い回すもの (計画の節ごとのハッシュ表や行)。 */
+  readonly stepCache?: Map<PhysicalPlan, unknown>;
 }
 
 /** `ExecRuntime` から `EvalContext` (非相関サブクエリキャッシュ統合済み) を構築する。 */
@@ -143,6 +148,8 @@ export function buildEvalContext(rt: ExecRuntime): EvalContext {
         ...rt,
         outerRows,
         uncorrelatedCache: cache,
+        // 相関副問い合わせは外側の行ごとに答えが変わる。
+        stepCache: undefined,
       };
       const rows = await collectPlanRows(plan, subRt, maxRows);
       if (!correlated) {
@@ -771,6 +778,8 @@ async function* streamIndexDataKeys(
   rt: ExecRuntime,
   exactLimit?: number,
   pointWindow = INDEX_LOOKUP_BATCH_SIZE,
+  /** 上位がこの行数で止まる見込み。残余条件で落ちる行があれば、続きを普通のページで読む。 */
+  firstPageRows?: number,
 ): AsyncGenerator<Uint8Array> {
   if (exactLimit !== undefined && exactLimit <= 0) return;
   let remaining = exactLimit;
@@ -801,6 +810,7 @@ async function* streamIndexDataKeys(
       outputSlots: [],
       reverse,
       ...(exactLimit !== undefined ? { limit: exactLimit } : {}),
+      ...(firstPageRows !== undefined ? { firstPageRows } : {}),
       maxMemoryBytes: rt.maxMemoryBytes,
       params: rt.params,
       nowMs: rt.nowMs,
@@ -864,6 +874,9 @@ class IndexLookupOperator implements BatchOperator {
         this.plan.reverse,
         this.rt,
         this.plan.exactLimit,
+        undefined,
+        // 残余条件で数行落ちても 1 ページで済むように、要る数より少し多く取る。
+        this.plan.topKHint !== undefined ? this.plan.topKHint + (this.plan.topKHint >> 2) + 4 : undefined,
       );
     }
     const keys: Uint8Array[] = [];
@@ -1714,11 +1727,18 @@ interface HashBuildEntry {
   readonly inNull: boolean;
 }
 
-class HashJoinOperator implements BatchOperator {
-  private hashTable = new Map<string, HashBuildEntry[]>();
+/** 右の行から作ったハッシュ表。 */
+class HashBuild {
+  readonly hashTable = new Map<string, HashBuildEntry[]>();
   /** ANTI_NULL_AWARE: 相関の鍵だけで引く表 (IN 値が NULL の行も含む)。 */
-  private corrTable = new Map<string, HashBuildEntry[]>();
+  readonly corrTable = new Map<string, HashBuildEntry[]>();
+}
+
+class HashJoinOperator implements BatchOperator {
+  private build = new HashBuild();
   private built = false;
+  /** 再帰の腕の中で使い回す表の置き場所 (`buildOnce`)。 */
+  private readonly shared: Map<PhysicalPlan, unknown> | undefined;
   private outBuf: SqlValue[][] = [];
   private outCursor = 0;
   private leftOp: BatchOperator;
@@ -1734,17 +1754,18 @@ class HashJoinOperator implements BatchOperator {
     rt: ExecRuntime,
     drained: boolean,
   ) {
+    this.shared = plan.buildOnce ? rt.stepCache : undefined;
     this.leftOp = buildOperator(plan.left, rt, drained);
-    this.rightOp = buildOperator(plan.right, rt, true);
+    this.rightOp = this.shared?.has(plan) ? new EmptyOperator() : buildOperator(plan.right, rt, true);
     this.ctx = buildEvalContext(rt);
     this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
     this.semi = plan.joinType === "SEMI" || plan.joinType === "ANTI" || plan.joinType === "ANTI_NULL_AWARE";
   }
 
   async open(): Promise<void> {
-    this.hashTable.clear();
-    this.corrTable.clear();
-    this.built = false;
+    const kept = this.shared?.get(this.plan) as HashBuild | undefined;
+    this.build = kept ?? new HashBuild();
+    this.built = kept !== undefined;
     this.outBuf = [];
     this.outCursor = 0;
     this.pendingLeft = null;
@@ -1801,25 +1822,26 @@ class HashJoinOperator implements BatchOperator {
         if (!keepRows) charge(estimateRowBytes(rawKeys));
         if (nullAware) {
           const cKey = tupleHashKey(normKeys.slice(0, corrLen), this.plan.keyCollations.slice(0, corrLen));
-          let cb = this.corrTable.get(cKey);
+          let cb = this.build.corrTable.get(cKey);
           if (!cb) {
             cb = [];
-            this.corrTable.set(cKey, cb);
+            this.build.corrTable.set(cKey, cb);
             charge(64 + cKey.length * 2);
           }
           cb.push(entry);
           if (inNull) continue;
         }
         const hKey = tupleHashKey(normKeys, this.plan.keyCollations);
-        let bucket = this.hashTable.get(hKey);
+        let bucket = this.build.hashTable.get(hKey);
         if (!bucket) {
           bucket = [];
-          this.hashTable.set(hKey, bucket);
+          this.build.hashTable.set(hKey, bucket);
           charge(64 + hKey.length * 2);
         }
         bucket.push(entry);
       }
     }
+    this.shared?.set(this.plan, this.build);
   }
 
   /** 右の候補が左の鍵 (先頭 n 個) と SQLite の `=` で一致するか。 */
@@ -1881,7 +1903,7 @@ class HashJoinOperator implements BatchOperator {
         let matchedAny = false;
         if (!hasNull) {
           const hKey = tupleHashKey(normLKeys, this.plan.keyCollations);
-          const bucket = this.hashTable.get(hKey);
+          const bucket = this.build.hashTable.get(hKey);
           if (bucket) {
             for (const cand of bucket) {
               if (!this.keysEqual(rawLKeys, cand, kLen)) continue;
@@ -1928,10 +1950,10 @@ class HashJoinOperator implements BatchOperator {
     const corrLen = kLen - 1;
     for (let i = 0; i < corrLen; i++) if (rawLKeys[i] === null) return true;
     const cKey = tupleHashKey(normLKeys.slice(0, corrLen), this.plan.keyCollations.slice(0, corrLen));
-    const group = (this.corrTable.get(cKey) ?? []).filter((c) => this.keysEqual(rawLKeys, c, corrLen));
+    const group = (this.build.corrTable.get(cKey) ?? []).filter((c) => this.keysEqual(rawLKeys, c, corrLen));
     if (group.length === 0) return true;
     if (rawLKeys[kLen - 1] === null) return false;
-    const bucket = this.hashTable.get(tupleHashKey(normLKeys, this.plan.keyCollations)) ?? [];
+    const bucket = this.build.hashTable.get(tupleHashKey(normLKeys, this.plan.keyCollations)) ?? [];
     if (bucket.some((c) => this.keysEqual(rawLKeys, c, kLen))) return false;
     return !group.some((c) => c.inNull);
   }
@@ -1939,8 +1961,7 @@ class HashJoinOperator implements BatchOperator {
   async close(): Promise<void> {
     await this.leftOp.close();
     await this.rightOp.close();
-    this.hashTable.clear();
-    this.corrTable.clear();
+    this.build = new HashBuild();
   }
 }
 
@@ -1953,21 +1974,25 @@ class NestedLoopJoinOperator implements BatchOperator {
   private outCursor = 0;
   private readonly ctx: EvalContext;
   private readonly maxBytes: number;
+  /** 再帰の腕の中で使い回す右の行の置き場所 (`buildOnce`)。 */
+  private readonly shared: Map<PhysicalPlan, unknown> | undefined;
 
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "nested_loop_join" }>,
     rt: ExecRuntime,
     drained: boolean,
   ) {
+    this.shared = plan.buildOnce ? rt.stepCache : undefined;
     this.leftOp = buildOperator(plan.left, rt, drained);
-    this.rightOp = buildOperator(plan.right, rt, true);
+    this.rightOp = this.shared?.has(plan) ? new EmptyOperator() : buildOperator(plan.right, rt, true);
     this.ctx = buildEvalContext(rt);
     this.maxBytes = rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   }
 
   async open(): Promise<void> {
-    this.rightRows = [];
-    this.rightLoaded = false;
+    const kept = this.shared?.get(this.plan) as SqlValue[][] | undefined;
+    this.rightRows = kept ?? [];
+    this.rightLoaded = kept !== undefined;
     this.outBuf = [];
     this.outCursor = 0;
     await this.leftOp.open();
@@ -1989,6 +2014,7 @@ class NestedLoopJoinOperator implements BatchOperator {
         }
         for (const r of toRows(rb)) this.rightRows.push(r);
       }
+      this.shared?.set(this.plan, this.rightRows);
     }
 
     const rightWidth = this.plan.right.schema.length;
@@ -2311,8 +2337,7 @@ class TopNOperator implements BatchOperator {
   }
 
   private async drainInto(state: SyncTopNState, allowFallback: boolean): Promise<boolean> {
-    const primaryOnly =
-      this.plan.primaryKeyPresorted === true && this.plan.orderBy.length > 0 ? [this.plan.orderBy[0]!] : null;
+    const presortedKeys = this.plan.primaryKeyPresorted ? (this.plan.presortedKeys ?? 1) : 0;
     for (;;) {
       let batch: Batch | null;
       try {
@@ -2323,7 +2348,7 @@ class TopNOperator implements BatchOperator {
       }
       if (!batch) return true;
       if (batch.rowCount === 0) continue;
-      if (!this.hasSub && !primaryOnly) {
+      if (!this.hasSub && presortedKeys === 0) {
         state.feedBatch(batch, this.ctx);
       } else {
         const cols = batch.columns.length;
@@ -2336,13 +2361,10 @@ class TopNOperator implements BatchOperator {
               ? await evalExprAsync(this.plan.orderBy[k]!.expr, row, this.ctx)
               : evalExprSync(this.plan.orderBy[k]!.expr, row, this.ctx);
           }
-          if (primaryOnly && state.isFull()) {
-            const worstPrimary = state.worstPrimaryKey()!;
-            if (compareOrderByKeys([keys[0]!], [worstPrimary], primaryOnly) > 0) {
-              // 入力は第 1 キー単調非減少のため、以後の行はすべて現在の最悪エントリより悪い。
-              await this.childOp.close();
-              return true;
-            }
+          if (presortedKeys > 0 && state.isExhaustedAt(keys, presortedKeys)) {
+            // 入力は先頭の presortedKeys 項の順に並んでいるので、以後の行は答えに入らない。
+            await this.childOp.close();
+            return true;
           }
           state.feedRow(row, keys);
         }
@@ -2586,6 +2608,31 @@ class CompoundOperator implements BatchOperator {
   }
 }
 
+/** 再帰の腕の中で作業表に依らない入力。最初の展開で全部読み、以後は覚えた行を返す。 */
+class StepCacheOperator implements BatchOperator {
+  private rows: SqlValue[][] | null = null;
+  private cursor = 0;
+
+  constructor(
+    private readonly plan: Extract<PhysicalPlan, { kind: "step_cache" }>,
+    private readonly rt: ExecRuntime,
+  ) {}
+  open(): void {
+    this.cursor = 0;
+  }
+  async next(): Promise<Batch | null> {
+    this.rows ??= (this.rt.stepCache?.get(this.plan) as SqlValue[][] | undefined) ?? null;
+    if (!this.rows) {
+      this.rows = await collectPlanRows(this.plan.input, this.rt);
+      this.rt.stepCache?.set(this.plan, this.rows);
+    }
+    const chunk = this.rows.slice(this.cursor, this.cursor + DEFAULT_BATCH_SIZE);
+    this.cursor += chunk.length;
+    return chunk.length > 0 ? fromRows(chunk) : null;
+  }
+  close(): void {}
+}
+
 // ---- 演算子ツリービルダー ----
 
 /**
@@ -2638,6 +2685,18 @@ export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime, drained = fal
         buildEvalContext(rt),
         rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES,
       );
+    case "recursive":
+      return new RecursiveOperator(
+        plan,
+        rt,
+        buildEvalContext(rt),
+        rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES,
+        (p, armRt) => buildOperator(p, armRt, true),
+      );
+    case "working_scan":
+      return new WorkingScanOperator(rt.workTables?.get(plan.workId) ?? []);
+    case "step_cache":
+      return new StepCacheOperator(plan, rt);
   }
 }
 

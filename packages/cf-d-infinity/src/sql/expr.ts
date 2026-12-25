@@ -612,7 +612,7 @@ export async function evalExprAsync(
         expr.correlated,
       );
       if (rows.length === 0) return null;
-      return rows[0]![0] ?? null;
+      return rows[0]![expr.column ?? 0] ?? null;
     }
 
     case "exists_subquery": {
@@ -638,20 +638,26 @@ export async function evalExprAsync(
         expr.correlated,
       );
       if (rows.length === 0) return sqlInt(expr.negated ? 1n : 0n);
-      const lv = await evalExprAsync(expr.expr, row, ctx);
-      if (lv === null) return null;
-      const lhsAff = exprAffinity(expr.expr);
-      const coll = resolveCollationPair(exprCollationInfo(expr.expr), expr.rhsCollation);
+      // 行値なら 2 列以上。列ごとの比較の AND を取り、どれか 1 つでも「違う」なら、NULL があってもその行は当たらない。
+      const columns = [expr, ...(expr.rest ?? [])];
+      const left: SqlValue[] = [];
+      for (const c of columns) left.push(await evalExprAsync(c.expr, row, ctx));
+      if (columns.length === 1 && left[0] === null) return null;
+      const lhsAffinities = columns.map((c) => exprAffinity(c.expr));
+      const collations = columns.map((c) => resolveCollationPair(exprCollationInfo(c.expr), c.rhsCollation));
       let sawNull = false;
-      for (const r of rows) {
-        const rv = r[0] ?? null;
-        if (rv === null) {
-          sawNull = true;
-          continue;
+      nextRow: for (const r of rows) {
+        let rowNull = false;
+        for (let i = 0; i < columns.length; i++) {
+          const lv = left[i]!;
+          const rv = r[i] ?? null;
+          if (lv === null || rv === null) rowNull = true;
+          else if (compareWithAffinity(lv, rv, lhsAffinities[i]!, columns[i]!.rhsAffinity, collations[i]!) !== 0) {
+            continue nextRow;
+          }
         }
-        if (compareWithAffinity(lv, rv, lhsAff, expr.rhsAffinity, coll) === 0) {
-          return sqlInt(expr.negated ? 0n : 1n);
-        }
+        if (!rowNull) return sqlInt(expr.negated ? 0n : 1n);
+        sawNull = true;
       }
       if (sawNull) return null;
       return sqlInt(expr.negated ? 1n : 0n);
