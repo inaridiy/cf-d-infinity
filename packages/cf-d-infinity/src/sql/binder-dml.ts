@@ -15,6 +15,7 @@ import {
   bindQueryNode,
   bindSimpleOrderByClause,
   bindSingleSelect,
+  requireIndex,
 } from "./binder-query";
 import {
   BindState,
@@ -48,6 +49,7 @@ import {
   type ConflictAction,
   type LogicalPlan,
   type OutputColumn,
+  colRefOfOutput,
 } from "./plan";
 import { writableTable } from "./schema-relations";
 import { nameNode } from "./schema-text";
@@ -353,6 +355,17 @@ export function bindInsertStmt(stmt: Node, state: BindState, override?: Conflict
     }
   }
 
+  // 2 度書いた列には、先の値を入れる。INTEGER PRIMARY KEY だけは後の値になる (sqlite3Insert の aTabColMap と ipkColumn)。
+  if (sourcePlan && new Set(targetColumns).size < targetColumns.length) {
+    const ipk = table.rowidMode === "ipk" ? table.pkColumns[0]!.slotIndex : -1;
+    const kept = targetColumns.flatMap((c, i) =>
+      (c.slotIndex === ipk ? targetColumns.lastIndexOf(c) : targetColumns.indexOf(c)) === i ? [i] : [],
+    );
+    const schema = kept.map((i) => sourcePlan!.schema[i]!);
+    sourcePlan = { kind: "project", input: sourcePlan, exprs: kept.map((i, at) => colRefOfOutput(i, schema[at]!)), schema };
+    targetColumns = kept.map((i) => targetColumns[i]!);
+  }
+
   // ON CONFLICT (UPSERT): `excluded.*` を `qualifiedOnly: true` として単一スコープに載せ `bindExpr` を直接使う。
   const slotCount = table.physicalSlots.length;
   const targetScope = makePhysicalTableScope(table, effectiveAlias, 0, false);
@@ -502,6 +515,7 @@ export function bindUpdateStmt(stmt: Node, state: BindState, override?: Conflict
   const written = parseConflictAction(updateClause.orAction, false);
   const conflictAction = override ?? written;
   let targetNode = updateClause.tables.items[0] as Node;
+  const hint = targetNode;
   if (targetNode.type === "indexed_table" || targetNode.type === "not_indexed_table") {
     targetNode = targetNode.table;
   }
@@ -511,6 +525,7 @@ export function bindUpdateStmt(stmt: Node, state: BindState, override?: Conflict
     targetNode = targetNode.expr;
   }
   const table = bindTarget(targetNode, activeState);
+  if (hint.type === "indexed_table") requireIndex(hint, table);
   if (table.fts && returningClause) {
     throw new SqlError("UPDATE RETURNING is not available on virtual tables");
   }
@@ -557,7 +572,7 @@ export function bindUpdateStmt(stmt: Node, state: BindState, override?: Conflict
         outSchema,
       )
     : undefined;
-  const lim = limitClause ? bindLimitClause(limitClause, scope, activeState) : undefined;
+  const lim = limitClause ? bindLimitClause(limitClause, activeState) : undefined;
   const returning = returningClause
     ? bindReturningClause(returningClause, table, activeState)
     : undefined;
@@ -615,6 +630,7 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
 
   if (!deleteClause) throw new SqlError("incomplete DELETE statement");
   let targetNode = deleteClause.tables.items[0] as Node;
+  const hint = targetNode;
   if (targetNode.type === "indexed_table" || targetNode.type === "not_indexed_table") {
     targetNode = targetNode.table;
   }
@@ -624,6 +640,7 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
     targetNode = targetNode.expr;
   }
   const table = bindTarget(targetNode, activeState);
+  if (hint.type === "indexed_table") requireIndex(hint, table);
   if (table.fts && returningClause) {
     throw new SqlError("DELETE RETURNING is not available on virtual tables");
   }
@@ -647,7 +664,7 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
         outSchema,
       )
     : undefined;
-  const lim = limitClause ? bindLimitClause(limitClause, scope, activeState) : undefined;
+  const lim = limitClause ? bindLimitClause(limitClause, activeState) : undefined;
   const returning = returningClause
     ? bindReturningClause(returningClause, table, activeState)
     : undefined;

@@ -18,6 +18,7 @@
 //   内側の鍵の値に親和性変換が掛かる組 (外側が数値で内側が TEXT / 親和性なし、外側が TEXT で内側が親和性なし)
 //   は書き換えない。また、外側のどの行も参照しない群まで評価するので、評価で誤りを起こしうる集約は書き換えない:
 //   sum() (int64 の溢れ)、group_concat (順序依存)、誤りを投げうる関数・演算子を引数や FILTER に持つもの。
+// - 集約のないスカラー副問い合わせでも、内側が番号や集計を作る導出表なら、鍵ごとの最初の行を先に取っておく (同じ LEFT JOIN)。
 // - 先に集約すると内側を全部読む。外側が数行と決まっていて内側を索引で引けるなら、行ごとの評価に残すほうが読む行が
 //   少ない (`keepNested`)。残した評価の内側は `correlated-lookup.ts` が索引引きに直す。
 // - 書き換えた結合は左に行が無ければ右を作らない (lazyBuild)。
@@ -229,16 +230,21 @@ function residualOnCombined(residual: readonly BoundExpr[], leftWidth: number): 
   return combineConjuncts(mapped);
 }
 
-/** EXISTS / IN の内側から、値に影響しない射影・DISTINCT・ORDER BY を剥がす。IN では射影の式 (行値なら 2 つ以上) を返す。 */
+/**
+ * EXISTS / IN の内側から、値に影響しない射影・DISTINCT・ORDER BY を剥がす。IN では射影の式 (行値なら 2 つ以上) を返す。
+ * DISTINCT は、IN の比べ方 (`collations`、列ごと) では違う値を 1 つにまとめることがある。そのときは剥がさない。
+ */
 function stripForSemi(
   q: LogicalPlan,
   mode: "exists" | "in",
+  collations: readonly Collation[] = [],
 ): { node: LogicalPlan; inValues: readonly BoundExpr[] } | null {
   let node = q;
   while (node.kind === "distinct" || node.kind === "sort" || (mode === "exists" && node.kind === "project")) {
     if (node.kind === "project" && node.exprs.some((e) => exprHasOuterRef(e) || exprContainsSubquery(e))) {
       return null;
     }
+    if (mode === "in" && node.kind === "distinct" && node.schema.some((c, i) => c.collation !== "BINARY" && c.collation !== collations[i])) return null;
     node = node.input;
   }
   if (mode === "exists") return { node, inValues: [] };
@@ -270,7 +276,8 @@ function trySemiJoin(c: BoundExpr, x: LogicalPlan): LogicalPlan | null {
     if (columns.some((c) => exprContainsSubquery(c.expr) || exprHasOuterRef(c.expr))) return null;
     // 行値の NOT IN は、列ごとに NULL と違いを見分ける必要がある。ANTI_NULL_AWARE の鍵 1 つでは表せないので、評価に残す。
     if (e.negated && columns.length > 1) return null;
-    const stripped = stripForSemi(e.query, "in");
+    const collations = columns.map((c) => resolveCollationPair(exprCollationInfo(c.expr), c.rhsCollation));
+    const stripped = stripForSemi(e.query, "in", collations);
     if (!stripped) return null;
     const shape = analyzeFilterChain(stripped.node);
     if (!shape) return null;
@@ -280,7 +287,7 @@ function trySemiJoin(c: BoundExpr, x: LogicalPlan): LogicalPlan | null {
       outer: c.expr,
       inner: stripped.inValues[i]!,
       innerOnLeft: false,
-      collation: resolveCollationPair(exprCollationInfo(c.expr), c.rhsCollation),
+      collation: collations[i]!,
       outerAff: exprAffinity(c.expr),
       innerAff: c.rhsAffinity,
     }));
@@ -367,7 +374,45 @@ export type KeepNested = (outer: LogicalPlan, inner: LogicalPlan) => boolean;
 const PREGROUPABLE_AGGS = new Set(["count", "total", "avg", "min", "max"]);
 
 /**
- * 相関スカラー集約を X との LEFT JOIN に直す。成功すれば新しい X (先頭は元の X の列、最後に値の列) と、
+ * スカラー副問い合わせの値の決まり方: 集約 1 つ (`call`) か、最初の行の式 (`first`)。どちらでもなければ null。
+ * `first` は、入力がその場で作られる導出表 (番号の振り直しや集計) のときだけにする。行ごとに評価すると、そのたびに導出表を全部
+ * 作り直す。表をそのまま読む形は、索引で引くほうが速く、最初の行も索引の順で決まるので、行ごとの評価に残す。
+ */
+function scalarValue(query: LogicalPlan): { readonly call?: BoundAggCall; readonly first?: BoundExpr; readonly input: LogicalPlan } | null {
+  if (query.kind !== "project" || query.exprs.length !== 1) return null;
+  const out = query.exprs[0]!;
+  const { input } = query;
+  if (input.kind === "aggregate" && !input.hasGroupBy) {
+    if (input.groupBy.length > 0 || input.bareExprs.length > 0 || out.kind !== "col" || (out.outerDepth ?? 0) !== 0) return null;
+    const call = input.aggregates[out.index];
+    return call && PREGROUPABLE_AGGS.has(call.func) ? { call, input: input.input } : null;
+  }
+  let base = input;
+  while (base.kind === "filter") base = base.input;
+  return readsRowsAsStored(base) ? null : { first: out, input };
+}
+
+/** 表の行を (絞り込みと列の計算だけで) そのまま出す計画か。SQLite が外の問い合わせへ開く導出表 (flattenSubquery) に当たる。 */
+export function readsRowsAsStored(plan: LogicalPlan): boolean {
+  switch (plan.kind) {
+    case "scan":
+      return true;
+    case "project":
+    case "filter":
+    case "sort":
+    case "subquery_scan":
+      return readsRowsAsStored(plan.input);
+    case "join":
+      return readsRowsAsStored(plan.left) && readsRowsAsStored(plan.right);
+    case "compound":
+      return plan.op === "UNION ALL" && readsRowsAsStored(plan.left) && readsRowsAsStored(plan.right);
+    default:
+      return false;
+  }
+}
+
+/**
+ * 相関スカラー副問い合わせを X との LEFT JOIN に直す。成功すれば新しい X (先頭は元の X の列、最後に値の列) と、
  * 副問い合わせの代わりに使う列参照を返す。
  */
 function tryScalarAggregate(
@@ -376,23 +421,17 @@ function tryScalarAggregate(
   keepNested: KeepNested,
 ): { plan: LogicalPlan; ref: BoundExpr } | null {
   if (!sub.correlated) return null;
-  const proj = sub.query;
-  if (proj.kind !== "project" || proj.exprs.length !== 1) return null;
-  const out = proj.exprs[0]!;
-  const agg = proj.input;
-  if (out.kind !== "col" || (out.outerDepth ?? 0) !== 0) return null;
-  if (agg.kind !== "aggregate" || agg.hasGroupBy || agg.groupBy.length > 0 || agg.bareExprs.length > 0) return null;
-  const call: BoundAggCall | undefined = agg.aggregates[out.index];
-  if (!call || !PREGROUPABLE_AGGS.has(call.func)) return null;
-  const callExprs = aggCallExprs(call);
-  if (callExprs.some((a) => exprHasOuterRef(a) || exprContainsSubquery(a) || !isNonThrowing(a))) return null;
-  const shape = analyzeFilterChain(agg.input);
+  const value = scalarValue(sub.query);
+  if (!value) return null;
+  const { call, first, input } = value;
+  if ((call ? aggCallExprs(call) : [first!]).some((a) => exprHasOuterRef(a) || exprContainsSubquery(a) || !isNonThrowing(a))) return null;
+  const shape = analyzeFilterChain(input);
   if (!shape || shape.keys.length === 0 || shape.residual.length > 0) return null;
   if (shape.keys.some((k) => innerSideCoerced(k) || exprContainsSubquery(k.outer) || exprContainsSubquery(k.inner))) {
     return null;
   }
 
-  if (keepNested(x, agg.input)) return null;
+  if (keepNested(x, input)) return null;
 
   const xWidth = x.schema.length;
   const nKeys = shape.keys.length;
@@ -401,8 +440,8 @@ function tryScalarAggregate(
     input: shape.right,
     groupBy: shape.keys.map((k) => k.inner),
     groupCollations: shape.keys.map((k) => k.collation),
-    aggregates: [call],
-    bareExprs: [],
+    aggregates: call ? [call] : [],
+    bareExprs: call ? [] : [first!],
     hasGroupBy: true,
     schema: [
       ...shape.keys.map((k, g) => ({
@@ -411,7 +450,7 @@ function tryScalarAggregate(
         collation: k.collation,
         hasCollation: true,
       })),
-      // 集約の結果は親和性も照合も持たない。
+      // 値は親和性も照合も持たない (副問い合わせの値の親和性は、下で付ける)。
       { name: "__dc_agg", affinity: null, collation: "BINARY", hasCollation: false },
     ],
   };
@@ -433,7 +472,7 @@ function tryScalarAggregate(
     lazyBuild: true,
     schema: [...x.schema, ...grouped.schema],
   };
-  const emptyValue = createAggAccumulator(call).finalize();
+  const emptyValue = call ? createAggAccumulator(call).finalize() : null;
   const valueExpr: BoundExpr = {
     kind: "case",
     whens: [

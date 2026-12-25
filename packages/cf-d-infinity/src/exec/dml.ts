@@ -84,6 +84,7 @@ import { RaiseIgnore, RowDraws, isVolatile, planSomeExpr } from "../sql/connecti
 import { checkLabel, checkPasses, rowExprContext } from "../sql/row-expr";
 import { mapPlanExprsAtDepth, outputColumnOf } from "../sql/plan";
 import { fitsStrictType, strictValueError } from "../sql/strict";
+import { followsNarrowedIndex, inKeyOrder } from "../sql/key-order";
 import { valuesFixedBeforeWrites } from "../sql/update-values";
 import type {
   BoundAssignment,
@@ -1201,12 +1202,12 @@ export async function executeInsert(
   } else if (rowByRow && !rowByRow.input) {
     sourceRows = (stmt.source as Extract<LogicalPlan, { kind: "values" }>).rows.map(() => []);
   } else {
-    const phys = optimizeAndPlan(rowByRow?.input ?? stmt.source!, {
-      ...optOptions,
-      params,
-      nowMs,
-      maxMemoryBytes: maxBytes,
-    });
+    const source = rowByRow?.input ?? stmt.source!;
+    const plan = (logical: LogicalPlan) => optimizeAndPlan(logical, { ...optOptions, params, nowMs, maxMemoryBytes: maxBytes });
+    // 読んだ順に rowid を振って保存するので、ハッシュの順のままにしない。
+    const inOrder = inKeyOrder(source);
+    let phys = plan(source);
+    if (inOrder !== source && !followsNarrowedIndex(phys)) phys = plan(inOrder);
     sourceRows = await collectPlanRows(phys, rt);
   }
 
