@@ -2,8 +2,9 @@
 //
 //   ORM_SUITES_DIR=… node test/orm-suites/run.mjs [suite…]        suite = drizzle-orm | drizzle-kit
 //
-// 相手ごとに 4 回流す: upstream (上流の接続のまま)、sqlite (本物の SQLite を D∞ の入口の層の後ろに置く)、dinf、
-// dinf-nofk (表の定義から外部キーの句だけを外して D∞ へ渡す)。
+// 相手ごとに 1 回ずつ流す: upstream (上流の接続のまま)、sqlite (本物の SQLite を D∞ の入口の層の後ろに置く)、dinf、
+// dinf-nofk (表の定義から外部キーの句だけを外して D∞ へ渡す)、dinf-forecast (CHECK の句も外し、sqlite_master を読む文には
+// 定義だけを写した SQLite が答える。作っている途中の機能が入った後に何が残るかの見込み)。
 // 失敗の持ち主は upstream → sqlite → dinf の順に、どこで初めて落ちたかで決まる。外部キーは作成時に断ると決まっている
 // ので、dinf ではその 1 つの拒否がほかの原因を全て隠す。原因の順位は dinf-nofk で付ける。
 // 結果は $ORM_SUITES_DIR/out/<suite>.<相手>.json、流れた文は同じ場所の .corpus.jsonl に残る。
@@ -15,7 +16,8 @@ import { causesOf, readCorpus } from "./causes.mjs";
 import { buildShim } from "./build-shim.mjs";
 import { suitesDir } from "./paths.mjs";
 
-export const BACKENDS = ["upstream", "sqlite", "dinf", "dinf-nofk"];
+const RELAX = { "dinf-nofk": "fk", "dinf-forecast": "fk,check,catalog" };
+export const BACKENDS = ["upstream", "sqlite", "dinf", ...Object.keys(RELAX)];
 export const SUITES = ["drizzle-orm", "drizzle-kit"];
 const ROOTS = { "drizzle-orm": "src/drizzle/integration-tests", "drizzle-kit": "src/drizzle/drizzle-kit" };
 export const fetched = () => existsSync(join(suitesDir, "src/drizzle")) && existsSync(join(suitesDir, "node_modules/vitest"));
@@ -50,8 +52,8 @@ export function runSuite(suite, backend) {
         ORM_SUITES_DIR: suitesDir,
         ORM_SUITES_SUITE: suite,
         ORM_SUITES_LIBRARY: suite,
-        ORM_SUITES_BACKEND: backend === "dinf-nofk" ? "dinf" : backend,
-        ORM_SUITES_RELAX: backend === "dinf-nofk" ? "fk" : "",
+        ORM_SUITES_BACKEND: backend.startsWith("dinf") ? "dinf" : backend,
+        ORM_SUITES_RELAX: RELAX[backend] ?? "",
         ORM_SUITES_SHIM: join(suitesDir, "shim"),
         ORM_SUITES_CORPUS: `${base}.corpus.jsonl`,
       },
@@ -85,7 +87,7 @@ export function summarize(suite, results) {
   const corpus = (b) => readCorpus(inOut(`${suite}.${b}.corpus.jsonl`));
   const sqlite = corpus("sqlite");
   const runs = {};
-  for (const b of ["dinf", "dinf-nofk"]) {
+  for (const b of BACKENDS.filter((x) => x.startsWith("dinf"))) {
     const failures = applicable
       .filter((n) => !passed(b, n))
       .map((n) => ({
@@ -109,7 +111,12 @@ export function summarize(suite, results) {
 export function print(r) {
   console.log(`${r.suite}: ${r.total} tests, ${r.applicable} applicable (the others are skipped or fail upstream)`);
   for (const [name, run] of Object.entries(r.runs)) console.log(`  ${name}: ${run.passed}/${r.applicable} pass`);
-  for (const c of r.runs["dinf-nofk"].causes) {
+  for (const name of ["dinf-nofk", "dinf-forecast"]) printCauses(name, r.runs[name].causes);
+}
+
+function printCauses(name, causes) {
+  console.log(`  -- ${name}`);
+  for (const c of causes) {
     console.log(`  ${String(c.tests.length).padStart(4)} tests, ${String(c.statements).padStart(4)} statements  ${c.cause}`);
     console.log(`       e.g. ${c.tests[0]}`);
     if (!c.example) continue;

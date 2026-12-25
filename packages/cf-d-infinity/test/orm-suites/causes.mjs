@@ -1,10 +1,11 @@
 // 記録した文から、テストの失敗を原因ごとにまとめる。
 //
-// 同じテストを、本物の SQLite の後ろと D∞ で流した 2 つの記録を、文ごとに突き合わせる。失敗したテストの原因は、
-// そのテストの中で SQLite と最初に食い違った文にある。食い違いは 3 種類ある。
-//   - 誤り (refused / error)。原因は誤りの文面。
-//   - 行の順だけが違う。
-//   - 値・列の名前・変更した行の数が違う。
+// 同じテストを、本物の SQLite の後ろと D∞ で流した 2 つの記録を、文ごとに突き合わせ、食い違った文から原因を 1 つ選ぶ。
+// 食い違いは次の順に強い証拠とみなす。
+//   1. D∞ だけが失敗した文 (refused / error) で、その誤りの文面がテストの失敗の文面に出ているもの。
+//   2. D∞ だけが失敗した最初の文。
+//   3. 行の順・値・列の名前・変更した行の数の、最初の食い違い。
+//   4. 新しい行の rowid の違い。後ろの全ての値を変えるので、ほかに証拠がないときだけ原因とする。
 // 食い違う文がないテストは、入口の層か差し替えが返す形の違いで、テストの誤りの文面を原因にする。
 import { existsSync, readFileSync } from "node:fs";
 
@@ -24,14 +25,19 @@ export function normalizeReason(reason) {
     .replace(/\b\d+\b/g, "N");
 }
 
+const ROWID = "different rowids chosen for new rows";
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 /** 文 1 つの食い違い。なければ null。 */
 export function differenceOf(sqlite, dinf) {
-  if (sqlite.outcome !== "ok") return dinf.outcome === "ok" ? "SQLite fails and D∞ accepts" : null;
+  if (sqlite.outcome !== "ok") {
+    if (dinf.outcome === "ok") return `D∞ accepts what SQLite rejects (${normalizeReason(sqlite.reason)})`;
+    return dinf.outcome === "refused" ? normalizeReason(dinf.reason) : null;
+  }
   if (dinf.outcome !== "ok") return normalizeReason(dinf.reason);
   if (sqlite.digest === undefined) return null;
   if (!same(sqlite.columns, dinf.columns)) return "different column names";
+  if (sqlite.digest !== dinf.digest && sqlite.rows === dinf.rows && /^\s*(insert|replace)\b/i.test(dinf.sql)) return ROWID;
   if (sqlite.digest !== dinf.digest)
     return sqlite.sortedDigest === dinf.sortedDigest
       ? `row order (${/\border\s+by\b/i.test(dinf.sql) ? "with" : "no"} ORDER BY in the text)`
@@ -57,6 +63,16 @@ function paired(dinf, sqlite) {
   return keyed(dinf).flatMap(([k, r]) => (other.has(k) ? [[other.get(k), r]] : []));
 }
 
+function strongest(differences, message) {
+  const errors = differences.filter((d) => d.dinf.reason);
+  return (
+    errors.find((d) => message.includes(d.dinf.reason.replace(/^[A-Z_]+: /, ""))) ??
+    errors[0] ??
+    differences.find((d) => d.cause !== ROWID) ??
+    differences[0]
+  );
+}
+
 export function causesOf(failures, dinf, sqlite) {
   const byTest = new Map();
   const statements = new Map();
@@ -65,11 +81,12 @@ export function causesOf(failures, dinf, sqlite) {
     if (!cause) continue;
     if (!statements.has(cause)) statements.set(cause, new Set());
     statements.get(cause).add(d.sql);
-    if (!byTest.has(d.test)) byTest.set(d.test, { cause, sqlite: s, dinf: d });
+    if (!byTest.has(d.test)) byTest.set(d.test, []);
+    byTest.get(d.test).push({ cause, sqlite: s, dinf: d });
   }
   const causes = new Map();
   for (const f of failures) {
-    const first = byTest.get(f.test);
+    const first = byTest.has(f.test) ? strongest(byTest.get(f.test), f.message) : undefined;
     const key = first ? first.cause : `(no differing statement, ${f.layer}) ${f.message.replace(/\d+/g, "N").slice(0, 160)}`;
     const c = causes.get(key) ?? { cause: key, tests: [], example: null, statements: statements.get(key)?.size ?? 0 };
     c.tests.push(f.test);

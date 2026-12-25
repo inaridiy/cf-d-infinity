@@ -26,8 +26,8 @@ export interface WireResult {
   readonly rows: readonly (readonly SqlValue[])[];
   readonly changes: number;
   /**
-   * この文が rowid を持つ表へ最後に入れた行の rowid。INSERT 以外の文、WITHOUT ROWID の表への INSERT、行を入れなかった
-   * INSERT では null (SQLite の last_insert_rowid と違い、前の文の値を持ち越さない)。
+   * 同じ接続 (session か batch) が、rowid を持つ表へ最後に入れた行の rowid。SQLite の last_insert_rowid と同じく、行を
+   * 入れなかった文と WITHOUT ROWID の表への INSERT は前の値を持ち越す。その接続がまだ 1 行も入れていなければ null。
    */
   readonly lastInsertRowid: bigint | null;
   readonly durationMs: number;

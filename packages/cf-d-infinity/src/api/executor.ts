@@ -129,6 +129,18 @@ async function run(engine: SqlEngine, stmt: WireStatement, session: SessionTxnCl
   };
 }
 
+/**
+ * 接続 1 本の last_insert_rowid。SQLite と同じく、行を入れなかった文は前の値を変えずに返す (libSQL・D1 の結果もそうなって
+ * いて、Drizzle は batch の UPDATE の結果にこの値を見る)。まだ 1 行も入れていない接続では null のままにする。
+ */
+class LastInsertRowid {
+  private last: bigint | null = null;
+  carry(r: WireResult): WireResult {
+    if (r.lastInsertRowid !== null) this.last = r.lastInsertRowid;
+    return this.last === r.lastInsertRowid ? r : { ...r, lastInsertRowid: this.last };
+  }
+}
+
 export interface StatementDescription {
   readonly params: (string | null)[];
   readonly columns: string[];
@@ -140,6 +152,7 @@ export interface StatementDescription {
 export class EngineSession implements SqlSessionLike {
   private readonly engine: SqlEngine;
   private readonly session: SessionTxnClient;
+  private readonly rowid = new LastInsertRowid();
   private queue: Promise<void> = Promise.resolve();
   private closed = false;
   private closePromise: Promise<void> | null = null;
@@ -176,7 +189,7 @@ export class EngineSession implements SqlSessionLike {
 
   execute(stmt: WireStatement) {
     return this.enqueue(async () => {
-      const result = await run(this.engine, stmt, this.session, this.opts.runtime);
+      const result = this.rowid.carry(await run(this.engine, stmt, this.session, this.opts.runtime));
       return { ...result, inTransaction: this.engine.inTransaction() };
     });
   }
@@ -246,12 +259,13 @@ export class EngineExecutor implements SqlExecutorLike {
     const session = new SessionTxnClient(this.client, opts.bookmark);
     const engine = engineFor(session, this.opts);
     const out: WireResult[] = [];
+    const rowid = new LastInsertRowid();
     await engine.begin();
     try {
       for (const stmt of stmts) {
         const r = await run(engine, stmt, session, this.opts.runtime);
         if (!engine.inTransaction()) throw new DinfError("a batch statement ended the batch transaction", "SQLITE_MISUSE");
-        out.push(r);
+        out.push(rowid.carry(r));
       }
       await engine.commit();
     } catch (e) {

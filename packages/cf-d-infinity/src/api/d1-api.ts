@@ -28,7 +28,7 @@ import {
 export interface D1Meta {
   duration: number;
   changes: number;
-  /** この文が rowid を持つ表へ最後に入れた行の rowid。行を入れなかった文では 0 (D1 と同じ)。 */
+  /** この接続 (batch・取引・自動確定の 1 文) が、rowid を持つ表へ最後に入れた行の rowid。まだ入れていなければ 0。 */
   last_row_id: number | bigint | string;
   changed_db: boolean;
   size_after: number;

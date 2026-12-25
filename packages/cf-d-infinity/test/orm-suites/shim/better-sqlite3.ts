@@ -202,8 +202,11 @@ export class Database {
     this.bigints = on;
     return this;
   }
-  /** 利用者定義の関数は D∞ にない。登録だけを受け付け、使った文が誤りになる。 */
+  /** 利用者定義の関数は D∞ にない。登録だけを受け付け、使った文が誤りになる。aggregate の有無で接続の種類を見分ける道具もある。 */
   function() {
+    return this;
+  }
+  aggregate() {
     return this;
   }
   close() {

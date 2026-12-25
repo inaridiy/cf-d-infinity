@@ -9,7 +9,7 @@
 // ORM_SUITES_CORPUS を与えると、届いた文を結果とともに 1 行 1 個の JSON で書き足す。
 
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -46,6 +46,34 @@ export interface HostDatabase {
 const RELAXED = new Set((process.env.ORM_SUITES_RELAX ?? "").split(",").filter(Boolean));
 const relaxed = (stmt: WireStatement): WireStatement => (RELAXED.size === 0 ? stmt : { ...stmt, sql: relax(stmt.sql, RELAXED) });
 
+/**
+ * ORM_SUITES_RELAX=catalog のとき、sqlite_master と pragma_*() を読む文に代わりに答える、定義だけの SQLite。
+ * D∞ が受け付けた DDL を (緩和する前の文面のまま) 写す。これらの表がないことの後ろに隠れた原因を見るためのもの。
+ */
+class ShadowCatalog {
+  private readonly db: SqliteSession;
+  constructor() {
+    this.db = new SqliteSession(":memory:");
+    this.db.executeSync({ sql: "PRAGMA foreign_keys = OFF" });
+  }
+  async run<T>(sql: string, viaDinf: () => Promise<T>, viaShadow: () => T): Promise<T> {
+    if (!RELAXED.has("catalog")) return viaDinf();
+    if (/\bsqlite_(master|schema)\b|\bpragma_\w+\s*\(|^\s*pragma\s+(table_xinfo|table_list|index_xinfo|foreign_key_list)\b/i.test(sql)) return viaShadow();
+    const out = await viaDinf();
+    if (/^\s*(create|drop|alter)\b/i.test(sql)) {
+      try {
+        await this.db.sequence(sql);
+      } catch {
+        // 写せない定義 (取引の巻き戻しで消えた表への変更など) は、無いものとして続ける。
+      }
+    }
+    return out;
+  }
+  answer(stmt: WireStatement): SessionResult {
+    return this.db.executeSync(stmt);
+  }
+}
+
 function dinfDatabase(name: string): HostDatabase {
   const cluster = new SimCluster<V2CoprocessorPlan>({
     seed: 1,
@@ -54,19 +82,43 @@ function dinfDatabase(name: string): HostDatabase {
     coprocessorRunner: runV2Coprocessor,
   });
   const executor = new EngineExecutor(cluster.client, { runtime: cluster.rt, nowMs: () => Date.now() });
-  // 仮想時計は、待っている呼び出しがある間だけ進める。
-  const pump = <T>(fn: () => Promise<T>) => cluster.run((async () => fn())());
+  const shadow = new ShadowCatalog();
+  // 仮想時計を実時間に合わせて進める。SimCluster.run は待つものがないと次のタイマーまで時計を飛ばすので、開いた取引の
+  // 期限が実際には経っていないのに切れる。上流のテストは文の間で実時間を使うので、ここでは飛ばさない。
+  const offset = Date.now() - cluster.rt.now();
+  let pending = 0;
+  const drive = async () => {
+    while (pending > 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const now = Date.now() - offset;
+      if (now > cluster.rt.now()) await cluster.rt.advanceTo(now);
+    }
+  };
+  const pump = async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (pending++ === 0) void drive();
+    try {
+      return await fn();
+    } finally {
+      pending--;
+    }
+  };
   return {
     name,
     runtime: cluster.rt,
-    execute: (stmt, opts) => pump(() => executor.execute(relaxed(stmt), opts)),
+    execute: (stmt, opts) =>
+      shadow.run<WireResult>(stmt.sql, () => pump(() => executor.execute(relaxed(stmt), opts)), () => shadow.answer(stmt)),
     batch: (stmts, opts) => pump(() => executor.batch(stmts.map(relaxed), opts)),
     async openSession(opts) {
       const s: EngineSession = await executor.openSession(opts);
       return {
-        execute: (stmt) => pump(() => s.execute(relaxed(stmt))),
+        execute: (stmt) =>
+          shadow.run(
+            stmt.sql,
+            () => pump(() => s.execute(relaxed(stmt))),
+            () => ({ ...shadow.answer(stmt), inTransaction: s.inTransaction() }),
+          ),
         describe: (sql) => pump(() => s.describe(sql)),
-        sequence: (sql) => pump(() => s.sequence(relaxed({ sql }).sql)),
+        sequence: (sql) => shadow.run(sql, () => pump(() => s.sequence(relaxed({ sql }).sql)), () => undefined),
         inTransaction: () => s.inTransaction(),
         get bookmark() {
           return s.bookmark;
@@ -297,11 +349,16 @@ function recording(inner: HostDatabase): HostDatabase {
 const registry = ((globalThis as { __ormSuiteDatabases?: Map<string, HostDatabase> }).__ormSuiteDatabases ??= new Map());
 let anonymous = 0;
 
-/** 同じ名前なら同じデータベース。":memory:" と空の名前は、開くたびに新しい。 */
+/**
+ * 同じ名前なら同じデータベース。":memory:" と空の名前は、開くたびに新しい。
+ * ファイルの名前なら、そこに空の印を置く。上流のテストはファイルを消して作り直すので、印が消えていれば新しくする。
+ */
 export function openDatabase(name: string): HostDatabase {
   const memory = name === "" || /:memory:/.test(name);
   const key = memory ? `memory-${++anonymous}` : name;
-  let db = registry.get(key);
+  const file = memory || name.includes("://") ? null : name.replace(/^file:/, "");
+  let db = file !== null && !existsSync(file) ? undefined : registry.get(key);
+  if (file !== null && !db) writeFileSync(file, "");
   if (!db) {
     db = recording(process.env.ORM_SUITES_BACKEND === "sqlite" ? sqliteDatabase(key) : dinfDatabase(key));
     registry.set(key, db);

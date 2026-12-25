@@ -4,6 +4,7 @@
 // pipeline (@libsql/client を fetch の差し替えで繋ぐ) を流す。値の忠実さ (int64・float64・-0.0・BLOB・NULL・NUL を含む
 // TEXT)、誤りの code、取引の境界 (batch の原子性、baton をまたぐ取引、期限切れの stream) を見る。
 
+import { DatabaseSync } from "node:sqlite";
 import { createClient } from "@libsql/client/http";
 import { and, eq, sql as dsql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
@@ -126,6 +127,44 @@ describe("last_insert_rowid の配線 (実行層の結果の lastInsertRowid を
     const { post } = hrana(c);
     const r = await go(c, () => post(2, { baton: null, requests: [exec(stmt("INSERT INTO r VALUES (4)")), { type: "close" }] }));
     expect(JSON.parse(r.text).results[0].response.result.last_insert_rowid).toBe("7");
+  });
+
+  it("同じ接続の後の文は、前の INSERT の rowid を持ち越す (SQLite の last_insert_rowid と同じ。Drizzle の libSQL の batch が見る)", async () => {
+    // 正解は node:sqlite。INSERT 以外の文と、行を入れなかった INSERT は、接続の値を変えない。
+    const script = [
+      "INSERT INTO k (id, v) VALUES (41, 'a')",
+      "UPDATE k SET v = 'b'",
+      "INSERT INTO k (v) VALUES ('c')",
+      "INSERT OR IGNORE INTO k (id, v) VALUES (41, 'd')",
+      "INSERT INTO w VALUES ('no rowid')",
+      "DELETE FROM k WHERE id = 41",
+      "SELECT 1",
+    ];
+    const ddl = ["CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT)", "CREATE TABLE w (id TEXT PRIMARY KEY) WITHOUT ROWID"];
+    const oracle = new DatabaseSync(":memory:");
+    for (const s of ddl) oracle.exec(s);
+    const want = script.map((s) => {
+      oracle.prepare(s).run();
+      return Number((oracle.prepare("SELECT last_insert_rowid() AS r").get() as { r: number }).r);
+    });
+    oracle.close();
+    expect(want).toEqual([41, 41, 42, 42, 42, 42, 42]);
+
+    const c = cluster();
+    const { db } = d1(c);
+    for (const s of ddl) await go(c, () => db.exec(s));
+    const inBatch = await go(c, () => db.batch(script.map((s) => db.prepare(s))));
+    expect(inBatch.map((r) => r.meta.last_row_id)).toEqual(want);
+    await go(c, () => db.exec("DELETE FROM k; DELETE FROM w"));
+
+    const { fetch } = hrana(c);
+    const client = createClient({ url: "http://dinf.test", fetch });
+    const viaHrana = await go(c, () => client.batch(script, "write"));
+    // 2 回目の INSERT の番号は採番の規則 (使った番号を再び使わない) に依るので、明示した番号の持ち越しだけを比べる。
+    expect(viaHrana.slice(0, 2).map((r) => Number(r.lastInsertRowid))).toEqual([41, 41]);
+    expect(new Set(viaHrana.slice(2).map((r) => r.lastInsertRowid)).size).toBe(1);
+    // 前の接続の値は、次の接続へは持ち越さない。
+    expect((await go(c, () => client.execute("UPDATE k SET v = 'z'"))).lastInsertRowid).toBeUndefined();
   });
 
   it("欄のない結果 (lastInsertRowid を返さない実行層) は D1 で 0、Hrana で null", () => {
