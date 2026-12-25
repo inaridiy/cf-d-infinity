@@ -6,6 +6,7 @@
 // 文の所要時間 (ms) が、前の応答を待ってから送った RPC の最長の列の長さになる。同時に送った RPC は 1 回分にしかならない。
 
 import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../../src/codec/key";
+import type { KeySpan } from "../../src/contracts/phase1";
 import { UnsupportedError } from "../../src/errors";
 import { runV2Coprocessor } from "../../src/exec/coprocessor";
 import { SqlEngine, type SqlEngineOptions } from "../../src/exec/engine";
@@ -57,13 +58,13 @@ export class CostBed {
   private constructor(
     readonly schema: Schema,
     readonly n: number,
-    layout: Layout,
+    spans: KeySpan[],
     seed: number,
     engineOptions: SqlEngineOptions,
   ) {
     const c = new SimCluster<V2CoprocessorPlan>({
       seed,
-      regionSpans: regionSpans(layout, schema.tables.length),
+      regionSpans: spans,
       coprocessorRunner: runV2Coprocessor,
       storageProbe: this.probe,
     });
@@ -79,14 +80,25 @@ export class CostBed {
   }
 
   static async build(schema: Schema, n: number, layout: Layout, seed: number, engineOptions: SqlEngineOptions = {}): Promise<CostBed> {
-    const bed = new CostBed(schema, n, layout, seed, engineOptions);
-    // 載せるときは時計を進めない。
-    const loader = new SqlEngine(bed.cluster.client);
-    for (const sql of [...ddlOf(schema), ...loadStatements(schema, 0, n)]) {
-      bed.oracle.db.exec(sql);
+    const bed = new CostBed(schema, n, regionSpans(layout, schema.tables.length), seed, engineOptions);
+    await bed.load([...ddlOf(schema), ...loadStatements(schema, 0, n)]);
+    return bed;
+  }
+
+  /** 生成器を通さず、決まった表定義とデータを決まった Region の分け方に載せる。 */
+  static async of(statements: readonly string[], spans: KeySpan[], seed = 1): Promise<CostBed> {
+    const bed = new CostBed({ tables: [] }, 0, spans, seed, {});
+    await bed.load(statements);
+    return bed;
+  }
+
+  // 載せるときは時計を進めない。
+  private async load(statements: readonly string[]) {
+    const loader = new SqlEngine(this.cluster.client);
+    for (const sql of statements) {
+      this.oracle.db.exec(sql);
       await loader.run(sql);
     }
-    return bed;
   }
 
   close() {
@@ -134,21 +146,21 @@ export class CostBed {
   }
 
   /** D∞ で 1 文を走らせて測る。 */
-  async measure(sql: string, mode: Mode): Promise<Measure> {
-    if (mode !== "rollback") return this.observe(() => this.engine.run(sql));
+  async measure(sql: string, mode: Mode, params: readonly SqlValue[] = []): Promise<Measure> {
+    if (mode !== "rollback") return this.observe(() => this.engine.run(sql, params));
     await this.step(this.engine.begin());
     try {
-      return await this.observe(() => this.engine.run(sql));
+      return await this.observe(() => this.engine.run(sql, params));
     } finally {
       await this.step(this.engine.rollback()).catch(() => {});
     }
   }
 
   /** SQLite で同じ文を走らせる。 */
-  sqlite(sql: string, mode: Mode): Outcome {
+  sqlite(sql: string, mode: Mode, params: readonly SqlValue[] = []): Outcome {
     if (mode === "rollback") this.oracle.db.exec("BEGIN");
     try {
-      return { rows: this.oracle.run(sql).rows };
+      return { rows: this.oracle.run(sql, params).rows };
     } catch (e) {
       return { error: (e as Error).message, unsupported: false };
     } finally {
