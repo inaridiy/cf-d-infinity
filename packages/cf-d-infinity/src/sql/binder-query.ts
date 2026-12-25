@@ -973,11 +973,12 @@ export function bindSingleSelect(
   }
 
   // 1. FROM
+  const outerAggregates: string[] = [];
   let plan: LogicalPlan;
   let fromScope: BindScope;
   if (fromClause) {
     if (tableCount(fromClause.expr) > MAX_JOIN_TABLES) throw new SqlError(`at most ${MAX_JOIN_TABLES} tables in a join`);
-    const fromRes = bindFromItem(fromClause.expr, activeState, outerScopes, { rightJoins: hasRightJoin(fromClause.expr), aliases });
+    const fromRes = bindFromItem(fromClause.expr, activeState, outerScopes, { rightJoins: hasRightJoin(fromClause.expr), aliases, outerAggregates });
     plan = fromRes.plan;
     fromScope = fromRes.scope;
   } else {
@@ -990,15 +991,6 @@ export function bindSingleSelect(
   // 2. WHERE (集約禁止・トップレベル AND の FTS5 MATCH を抽出)
   const ftsCollector = new FtsCollector();
   if (whereClause) {
-    if (astContainsAggregate(whereClause.expr)) {
-      // 外側の列だけを引数に持つ集約 (外側の問い合わせの集約) なら bindExpr が UnsupportedError を投げる。
-      try {
-        bindExpr(whereClause.expr, clauseScope, activeState, { allowAgg: false, ftsCollector });
-      } catch (e) {
-        if (e instanceof UnsupportedError) throw e;
-      }
-      throw new SqlError("misuse of aggregate in WHERE clause");
-    }
     const splitTopAnd = (n: Node, out: Node[]): void => {
       let cur = n;
       while (cur.type === "paren_expr" && cur.expr.type !== "select_stmt" && cur.expr.type !== "compound_select_stmt" && cur.expr.type !== "list_expr") {
@@ -1074,7 +1066,7 @@ export function bindSingleSelect(
           }
         }
       }
-      residualPreds.push(bindExpr(cNode, clauseScope, activeState, { allowAgg: false, ftsCollector }));
+      residualPreds.push(bindExpr(cNode, clauseScope, activeState, { allowAgg: false, outerAggregates, ftsCollector }));
     }
     if (residualPreds.length > 0) {
       const pred = residualPreds.reduce((acc, cur) => ({ kind: "binary", op: "AND", left: acc, right: cur }));
@@ -1125,11 +1117,6 @@ export function bindSingleSelect(
     }
   }
 
-  const isAggQuery =
-    Boolean(groupByClause) ||
-    Boolean(havingClause) ||
-    expandedItems.some((it) => it.exprNode !== undefined && astContainsAggregate(it.exprNode));
-
   // 窓関数は SELECT の出力式と ORDER BY だけに書ける。名前付き窓は使われなくても検査する。
   const namedWindows = collectNamedWindows(windowClause);
   const hasWindowCall =
@@ -1142,7 +1129,7 @@ export function bindSingleSelect(
   // 4. GROUP BY バインド (集約クエリのみ)
   const groupByExprs: BoundExpr[] = [];
   const groupCollations: Collation[] = [];
-  if (isAggQuery && groupByClause) {
+  if (groupByClause) {
     for (const [i, gNode] of (groupByClause.columns.items as Node[]).entries()) {
       if (astContainsAggregate(gNode)) {
         throw new SqlError("aggregate functions are not allowed in GROUP BY");
@@ -1170,7 +1157,7 @@ export function bindSingleSelect(
   }
 
   // 5. SELECT / HAVING / ORDER BY 式を単一 `bindExpr` でバインド
-  const aggCollector: AggCollector | undefined = isAggQuery ? { aggregates: [] } : undefined;
+  const aggCollector: AggCollector = { aggregates: [] };
   const rawProjExprs: BoundExpr[] = [];
   const projSchema: OutputColumn[] = [];
   const aliasMap = new Map<string, number>();
@@ -1182,11 +1169,11 @@ export function bindSingleSelect(
       bound = it.star.expr;
     } else {
       bound = bindExpr(it.exprNode!, fromScope, activeState, {
-        allowAgg: isAggQuery,
+        allowAgg: true,
         aggCollector,
         windowCollector,
         ftsCollector,
-        isAggQuery,
+        isAggQuery: Boolean(groupByClause),
       });
     }
     rawProjExprs.push(bound);
@@ -1213,8 +1200,14 @@ export function bindSingleSelect(
     aliases.get(foldedOut)!.bound = bound;
   }
 
+  // 集約の問い合わせかどうかは、列の中の集約の持ち主で決まる。列に書いた集約が外側の問い合わせのものなら、この段は集約しない。
+  // 列の副問い合わせに書いた集約が、この段のものになることもある。
+  const isAggQuery = Boolean(groupByClause) || aggCollector.aggregates.length > 0;
+  if (havingClause && !isAggQuery) throw new SqlError("HAVING clause on a non-aggregate query");
+  if (!isAggQuery && outerAggregates.length > 0) throw new SqlError(`misuse of aggregate: ${outerAggregates[0]}()`);
+
   if (arms) {
-    const aggregates = aggCollector ? [...aggCollector.aggregates] : [];
+    const aggregates = [...aggCollector.aggregates];
     arms.push({
       exprs: [...rawProjExprs],
       aliases: new Map(
@@ -1225,7 +1218,7 @@ export function bindSingleSelect(
   }
 
   const rawHaving =
-    isAggQuery && havingClause
+    havingClause
       ? bindExpr(havingClause.expr, clauseScope, activeState, {
           allowAgg: true,
           aggCollector,
@@ -1397,10 +1390,8 @@ export function bindSingleSelect(
     plan = root.plan;
     const remapRoot = (e: BoundExpr) => remapExprWith(e, 0, root.colMap, root.scoreToCol);
     for (let i = 0; i < groupByExprs.length; i++) groupByExprs[i] = remapRoot(groupByExprs[i]!);
-    if (aggCollector) {
-      for (let i = 0; i < aggCollector.aggregates.length; i++) {
-        aggCollector.aggregates[i] = mapAggCallExprs(aggCollector.aggregates[i]!, remapRoot);
-      }
+    for (let i = 0; i < aggCollector.aggregates.length; i++) {
+      aggCollector.aggregates[i] = mapAggCallExprs(aggCollector.aggregates[i]!, remapRoot);
     }
     for (let i = 0; i < rawProjExprs.length; i++) rawProjExprs[i] = remapRoot(rawProjExprs[i]!);
     if (resolvedHaving) resolvedHaving = remapRoot(resolvedHaving);
@@ -1417,7 +1408,7 @@ export function bindSingleSelect(
   }
 
   // 6. 集約クエリなら後段リライトパスで `LogicalAggregate` ノードを構築
-  if (isAggQuery && aggCollector) {
+  if (isAggQuery) {
     const aggCount = aggCollector.aggregates.length;
     const bareExprs: BoundExpr[] = [];
     const rewrite = (e: BoundExpr) =>
