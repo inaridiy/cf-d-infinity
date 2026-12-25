@@ -44,6 +44,15 @@ const steps = {
     const [region] = await call(env.OLD.regions());
     return call(env.OLD.splitRegion(region.regionId));
   },
+  // 測定用: 1 行 1 kB ほどの行を mb メガバイト分入れる。
+  async bulk(env, q) {
+    await sql(env.OLD, "CREATE TABLE IF NOT EXISTS bulk (id INTEGER PRIMARY KEY, a INTEGER, pad TEXT)");
+    const from = Number(q.get("from")), to = Number(q.get("to"));
+    for (let at = from; at < to; at += 200)
+      await sql(env.OLD, "INSERT INTO bulk VALUES " + Array.from({ length: Math.min(200, to - at) }, (_, i) => "(" + (at + i + 1) + ", " + ((at + i) % 97) + ", '" + "p".repeat(940) + "')").join(", "));
+    return {};
+  },
+  bulkCount: async (env, q) => sql(env[q.get("db")], "SELECT count(*) FROM bulk"),
   backup: (env, q) => call(env.OLD.backup(q.get("id") ?? undefined)),
   backups: (env, q) => call(env[q.get("db") ?? "OLD"].backups()),
   deleteBackup: (env, q) => call(env.OLD.deleteBackup(q.get("id"))),
@@ -182,5 +191,26 @@ describe("workerd の上のバックアップと復元", () => {
     expect(left).toEqual([["backups/w1.manifest", 0]]);
     expect((await step("backups")).ok).toEqual([]);
     expect((await step("backup?id=w1")).error).toMatch(/was deleted/);
+  });
+
+  // 測定。既定では走らない。`BACKUP_MEASURE_WORKERD=10,100 npx vitest run test/backup-restore-workerd.test.ts -t 測定`。
+  // 先の試験が戻した先 ("new:") は使われているので、この測定は単独で走らせる。
+  it.skipIf(!process.env.BACKUP_MEASURE_WORKERD)("測定: workerd の上で取る時間と戻す時間", { timeout: 3_600_000 }, async () => {
+    const [size] = process.env.BACKUP_MEASURE_WORKERD!.split(",").map(Number) as [number];
+    const rows = Math.ceil((size * (1 << 20)) / 1000);
+    let t = performance.now();
+    for (let at = 0; at < rows; at += 10_000) expect(await step(`bulk?from=${at}&to=${Math.min(rows, at + 10_000)}`)).toEqual({ ok: {} });
+    const seedMs = performance.now() - t;
+    t = performance.now();
+    const cold = (await step("backup?id=cold")).ok;
+    const coldMs = performance.now() - t;
+    t = performance.now();
+    const warm = (await step("backup?id=warm")).ok;
+    const warmMs = performance.now() - t;
+    t = performance.now();
+    const restored = await step("restore?id=warm&regions=2");
+    const restoreMs = performance.now() - t;
+    expect((await step("bulkCount?db=NEW")).ok).toEqual([[rows]]);
+    console.log("MEASURE-WORKERD " + JSON.stringify({ size, rows, seedMs: Math.round(seedMs), coldMs: Math.round(coldMs), warmMs: Math.round(warmMs), restoreMs: Math.round(restoreMs), parts: warm.parts, bytes: warm.bytes, coldParts: cold.parts, restored: restored.ok }));
   });
 });

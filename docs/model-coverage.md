@@ -1,6 +1,6 @@
 # Model coverage
 
-D∞ v2 checks its distributed protocols with fifteen Quint models in `specs/`, explored exhaustively by TLC. Each model
+D∞ v2 checks its distributed protocols with sixteen Quint models in `specs/`, explored exhaustively by TLC. Each model
 is also checked with deliberate bugs seeded into it ("red" variants), so that a model that cannot fail does not pass
 for a correct one.
 
@@ -31,23 +31,25 @@ from it.
 | `q9_txn_staged_ddl` | I2, I4 | DDL inside a transaction: Drizzle's table rebuild (`CREATE → INSERT SELECT → DROP → RENAME`), commit and abort (`CREATE TABLE … AS SELECT` is its first two steps and the same commit); `CREATE TRIGGER` against writes planned on the old version | 105,632 |
 | `q10_fts_bm25` | I2–I5 | FTS5 `f/` inverted index (postings, doclen, striped corpus stats) over 2PC, serializable `MATCH`/`bm25()` snapshot, `DROP TABLE` sweep across splits, and staged DDL cleanup | 84,447 / 300 (`q10_fts_drop_sweep`) |
 | `q11_multipart_wal_toast` | I1–I3, I5–I7 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging, `O(1)` tombstone GC, and co-located `0xffff_ffff` TOAST overflow with `K_main ⊔ K_overflow` range-span table selection, narrow-span Tier-2 hydration, and `lowWater` GC | 1,300 (`q11_multipart_wal`) / 3,801 (`q11_toast_overflow`) |
+| `q12_backup_restore` | I8 | A backup of the whole cluster at one timestamp and a restore into an unused database. Three state spaces joined only by part contents and the manifest: the cut at T under 2PC, clock skew, rowid allocation and online index DDL (`q12_backup_cut`); parts and the manifest under two drivers, a Split, late PUTs and deletion (`q12_backup_store`); the restore under a crashing driver, a reading client and a deleted backup (`q12_restore`) | 140,833 (`q12_backup_cut`) / 344,024 (`q12_backup_store`) / 2,210 (`q12_restore`) |
 
-## The 217 checks
+## The 248 checks
 
-`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 217 checks, and all must pass:
+`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 248 checks, and all must pass:
 
 | Kind | Count | Passes when |
 |---|---|---|
-| green | 26 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
-| red | 122 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 118 variants: four are checked against two invariants each |
-| witness | 45 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
-| test | 24 | `quint test` passes the deterministic scenarios written in a model |
+| green | 29 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
+| red | 139 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 135 variants: four are checked against two invariants each |
+| witness | 53 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
+| test | 27 | `quint test` passes the deterministic scenarios written in a model |
 
-So 193 of the checks are TLC runs and 24 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
-`scripts/check.sh` (2026-12-16). `specs/README.md` records 6 min 49 s on 16 cores for an earlier run, measured while
+So 221 of the checks are TLC runs and 27 are `quint test` runs. A full run of the 217 checks before Q12 took 8 min 56 s
+on 16 cores inside `scripts/check.sh` (2026-12-16); the 31 checks of Q12 run in a lane of their own and take about
+4 minutes alone. `specs/README.md` records 6 min 49 s on 16 cores for an earlier run, measured while
 other work ran.
 
-## Red variants with a fault switch (79)
+## Red variants with a fault switch (96)
 
 The switch is a field of a `…Faults` interface:
 
@@ -59,6 +61,7 @@ The switch is a field of a `…Faults` interface:
 - `DdlFaults`: `src/meta/online-ddl.ts`
 - `MppFaults`: `src/mpp/exchange.ts`
 - `UnitFaults`: `src/exec/unit-retry.ts`
+- `BackupFaults`: `src/backup/format.ts`
 
 The tests are in `packages/cf-d-infinity/test/`. The test name is the vitest case that replays the counterexample with
 the switch on and off.
@@ -144,6 +147,34 @@ the switch on and off.
 | `q2e_red_retry_open_txn` | `openUntouched` | `retryOpenTransaction` (Unit) | `known-input-unit-boundary` › `境目` › `陰性対照: retryOpenTransaction` |
 | `q2e_red_stale_step_results` | `lastRunOnly` | `staleStepResults` (Unit) | `known-input-unit-boundary` › `境目` › `陰性対照: staleStepResults` |
 | `q2e_red_unordered_acquire` | `noDeadlock` | `lockUnorderedAcquire` (Txn) | `q2d-fifo-lock-replays` › `Q2d の故障スイッチ` › `lockUnorderedAcquire=…` |
+| `q12_red_export_ignores_intent` | `exactCut` | `pinIgnoresIntent` (Region) | `q12-backup-restore-replays` › `Q12 backupCut の故障スイッチ` › `pinIgnoresIntent=…` |
+| `q12_red_own_clock_only` | `ackedIncluded` | `ownClockOnly` (Backup) | `q12-backup-restore-replays` › `Q12 backupCut の故障スイッチ` › `ownClockOnly=…` |
+| `q12_red_counter_before_pin` | `counterCovers` | `counterBeforePin` (Backup) | `q12-backup-restore-replays` › `Q12 backupCut の故障スイッチ` › `counterBeforePin=…` |
+| `q12_red_write_only_index_as_public` | `indexExact` | `writeOnlyIndexAsPublic` (Backup) | `q12-backup-restore-replays` › `Q12 backupCut の故障スイッチ` › `writeOnlyIndexAsPublic=…` |
+| `q12_red_catalog_after_pin` | `indexExact` | `catalogAfterPin` (Backup) | `q12-backup-restore-replays` › `Q12 backupCut の故障スイッチ` › `catalogAfterPin=…` |
+| `q12_red_pin_skips_epoch_check` | `indexExact` | `pinSkipsEpochCheck` (Backup) | `q12-backup-restore-replays` › `Q12 backupCut の故障スイッチ` › `pinSkipsEpochCheck=…` |
+| `q12_red_manifest_before_parts` | `completeOnly` | `manifestBeforeParts` (Backup) | `q12-backup-restore-replays` › `Q12 backupStore の故障スイッチ` › `manifestBeforeParts=…` |
+| `q12_red_unscoped_part_path` | `completeOnly` | `unscopedPartPath` (Backup) | `q12-backup-restore-replays` › `Q12 backupStore の故障スイッチ` › `unscopedPartPath=…` |
+| `q12_red_part_path_by_start_key` | `completeOnly` | `partPathByStartKey` (Backup) | `q12-backup-restore-replays` › `Q12 backupStore の故障スイッチ` › `partPathByStartKey=…` |
+| `q12_red_manifest_lists_all_parts` | `completeOnly` | `manifestListsAllParts` (Backup) | `q12-backup-restore-replays` › `Q12 backupStore の故障スイッチ` › `manifestListsAllParts=…` |
+| `q12_red_unconditional_manifest` | `oneManifest` | `unconditionalManifest` (Backup) | `q12-backup-restore-replays` › `Q12 backupStore の故障スイッチ` › `unconditionalManifest=…` |
+| `q12_red_delete_without_tombstone` | `completeOnly` | `deleteWithoutTombstone` (Backup) | `q12-backup-restore-replays` › `Q12 backupStore の故障スイッチ` › `deleteWithoutTombstone=…` |
+| `q12_red_routes_before_hydration` | `restoreAtomic` | `routesBeforeHydration` (Backup) | `q12-backup-restore-replays` › `Q12 restoreInto の故障スイッチ` › `routesBeforeHydration=…` |
+| `q12_red_restore_skips_missing_part` | `restoreAtomic` | `restoreSkipsMissingPart` (Backup) | `q12-backup-restore-replays` › `Q12 restoreInto の故障スイッチ` › `restoreSkipsMissingPart=…` |
+| `q12_red_restore_into_used_prefix` | `restoreAtomic` | `restoreIntoUsedPrefix` (Meta) | `q12-backup-restore-replays` › `Q12 restoreInto の故障スイッチ` › `restoreIntoUsedPrefix=…` |
+| `q12_red_no_clock_floor` | `afterRestore` | `noClockInherit` (Region) | `q12-backup-restore-replays` › `Q12 restoreInto の故障スイッチ` › `noClockInherit=…` |
+| `q12_red_restore_drops_counter` | `afterRestore` | `restoreDropsCounter` (Meta) | `q12-backup-restore-replays` › `Q12 restoreInto の故障スイッチ` › `restoreDropsCounter=…` |
+
+Three of the Q12 replays observe something other than a wrong row, because the implementation has a second guard that
+the model does not:
+
+- `noClockInherit`: a restored Region that does not inherit `T` starts its clock before `T`. Reads at such a time are
+  refused by the low-water mark (`T`) and writes by commit validation, so no write is hidden behind a restored row.
+  The database stalls until the wall clock passes `T` instead. The replay observes the Region's clock and the stall.
+- `manifestListsAllParts`: overlapping parts hold the same rows at the same timestamp, so a restore installs each row
+  once. The replay observes the manifest (its parts do not tile the key space) and its row count (too large).
+- `routesBeforeHydration`: a Region that accepts requests no longer accepts hydration pages, so the restored database
+  stays empty. The replay observes an empty table where the backup has rows.
 
 ## Red variants without a fault switch (39)
 
@@ -208,49 +239,16 @@ load. These are not replays of a counterexample. They confirm that a randomized 
 | `q9-txn-staged-ddl-replays` (chaos) | `lostConcurrentWrite`, `leakUncommittedDdl` |
 | `distributed-sql-concurrent` | `readThroughIntent`, `refreshIgnoresIntent`, `noReadIntent`, `noEmptyCheck` |
 | `known-input-units` | `retryUnknownCommit` |
+| `backup-restore-chaos` | `pinIgnoresIntent`, `ownClockOnly`, `writeOnlyIndexAsPublic`, `unscopedPartPath`, `unconditionalManifest`, `restoreDropsCounter`, `routesBeforeHydration` |
 | `elle-kv` | `skipUncertaintyRefresh`, `hlcAheadOfWall`, `refreshIgnoresIntent`, `refreshNoClock` (also while the schema of another table keeps changing) |
 
 `windowIgnoresLogical` and `windowLatestOnly` show only when the skew is close to the window's width, so they are
 checked by the replays above and not by `elle-kv`.
 
-## Planned: backup and restore (`q12_backup_restore`, model only)
-
-The model for a consistent backup at one timestamp T and a restore into an empty name prefix is written and checked
-(invariant I8, a provisional number). The implementation is not. `specs/check.sh` already runs its 31 checks (3 green,
-17 red, 8 witness, 3 test), in a lane of its own; they are not yet part of the counts above. Exhaustive runs:
-140,833 states (`q12_backup_cut`), 344,024 (`q12_backup_store`), 2,210 (`q12_restore`).
-
-Every switch and replay test in this table is **planned**: none exists yet. The switches are to be fields of a new
-`BackupFaults` interface, except `noClockInherit`, which `RegionFaults` already has. The replays are to go in
-`test/q12-backup-restore-replays.test.ts`.
-
-| Red variant | Invariant | Planned switch | What the replay is to show with the switch on |
-|---|---|---|---|
-| `q12_red_export_ignores_intent` | `exactCut` | `exportIgnoresIntent` | A part is exported while a write prepared before T is undecided; it commits at or before T, and the backup holds one half of the transaction |
-| `q12_red_own_clock_only` | `ackedIncluded` | `ownClockOnly` | T comes from one Region; a commit acknowledged before the backup on a Region whose clock is ahead is missing |
-| `q12_red_counter_before_pin` | `counterCovers` | `counterBeforePin` | The rowid counter is copied before the pins; a row committed at or before T has a rowid above it, and the restored database hands that rowid out again |
-| `q12_red_write_only_index_as_public` | `indexExact` | `writeOnlyIndexAsPublic` | An index that is not yet `public` is copied as `public`; an index lookup in the restored database misses rows |
-| `q12_red_catalog_after_pin` | `indexExact` | `catalogAfterPin` | The catalog is read after the pins; an index backfilled after T is listed as `public` with entries missing at T |
-| `q12_red_pin_skips_epoch_check` | `indexExact` | `pinSkipsEpochCheck` | The pin does not check the catalog version; an index dropped and swept before T is listed as `public` with no entries |
-| `q12_red_manifest_before_parts` | `completeOnly` | `manifestBeforeParts` | The manifest is written before every part's PUT has answered; it names an object that is not there |
-| `q12_red_unscoped_part_path` | `completeOnly` | `unscopedPartPath` | Part keys carry no attempt ID; a late PUT from another attempt replaces a part the manifest names |
-| `q12_red_part_path_by_start_key` | `completeOnly` | `partPathByStartKey` | Part keys carry only the first key of the span; after a Split, a child's part replaces its parent's part within one attempt |
-| `q12_red_manifest_lists_all_parts` | `completeOnly` | `manifestListsAllParts` | The manifest lists every part of the attempt; after a Split it holds a parent's span and a child's span, and rows appear twice |
-| `q12_red_unconditional_manifest` | `oneManifest` | `unconditionalManifest` | The manifest is written with an unconditional PUT; a second driver replaces the answer already returned with one for another T |
-| `q12_red_delete_without_tombstone` | `completeOnly` | `deleteWithoutTombstone` | `deleteBackup` leaves no marker; an attempt whose parts were deleted writes its manifest afterwards |
-| `q12_red_routes_before_hydration` | `restoreAtomic` | `routesBeforeHydration` | Routes are published before the Regions are hydrated; a client reads a partial table |
-| `q12_red_restore_skips_missing_part` | `restoreAtomic` | `restoreSkipsMissingPart` | A missing part counts as empty; a restore racing `deleteBackup` publishes part of the backup |
-| `q12_red_restore_into_used_prefix` | `restoreAtomic` | `restoreIntoUsedPrefix` | A restore into a prefix that is not empty is accepted; rows of two backups mix |
-| `q12_red_no_clock_floor` | `afterRestore` | `noClockInherit` (exists) | The Regions do not inherit T as their clock floor; a new commit gets a timestamp before T and stays hidden behind the restored row |
-| `q12_red_restore_drops_counter` | `afterRestore` | `restoreDropsCounter` | The rowid counters are not restored; a new row gets the rowid of a restored row |
-
-The randomized acceptance check is also planned: a backup taken under writes, Splits, online DDL, Region restarts and
-dropped RPCs, restored and compared with the commits up to T replayed on a real SQLite.
-
 ## Running them
 
 ```sh
-cd specs && ./check.sh                                    # all 217 model checks (Quint 0.33.1, JDK 21)
+cd specs && ./check.sh                                    # all 248 model checks (Quint 0.33.1, JDK 21)
 cd packages/cf-d-infinity
 npx vitest run test/q1-q2-replays.test.ts                 # one replay file
 npx vitest run test/q3-q7-split-replays.test.ts -t "Q3"   # one model's switches

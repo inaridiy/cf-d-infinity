@@ -31,7 +31,7 @@ One rule shapes the SQL surface: **where a row lives never changes what a statem
 the same on one Region or on many, or it is refused with an `unsupported:` error every time, decided by its text and
 the schema. The only exception is a documented resource limit.
 
-The protocols are specified in fifteen Quint models and checked exhaustively with TLC. For 79 of the 118 bugs seeded into
+The protocols are specified in sixteen Quint models and checked exhaustively with TLC. For 96 of the 135 bugs seeded into
 the models, a fault switch puts the same bug into the code, and a deterministic simulator test replays the model's
 counterexample against it. The other 39 orderings are exercised on the fixed code only. [docs/overview.md](docs/overview.md) explains the design;
 [docs/model-coverage.md](docs/model-coverage.md) maps every model counterexample to its test.
@@ -193,7 +193,11 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   rows inserted through different isolates can get rowids far apart. A failed `INSERT` also consumes one.
 - **Known differences from SQLite** are kept as failing reproductions in
   [`test/open/`](packages/cf-d-infinity/test/open); see [docs/overview.md](docs/overview.md#known-differences-from-sqlite).
-- **No backups or point-in-time recovery** across Regions yet.
+- **Backups are whole-database snapshots, restored into a new deployment.** `backup()` stores the database as of one
+  timestamp in R2; `restore()` loads it into a deployment that has never been used (a new `DINF_DO_NAME_PREFIX`).
+  There are no incremental backups and no restore to an arbitrary point in time, and a backup runs inside the call that
+  starts it. A deleted row stays in older backups until they are deleted.
+  [How it works, how to go back, costs](docs/overview.md#backup-and-restore).
 
 ## Develop
 
@@ -210,7 +214,7 @@ From the repository root:
 - `scripts/check.sh` runs every check before a change goes to `main`: typecheck, build, tests, the full
   sqllogictest set, and package checks for both packages.
 - `scripts/check.sh --quick` runs only the typecheck, the build and the tests.
-- `scripts/check.sh --models` adds the 217 formal-model checks in `specs/`, which need Java and Quint.
+- `scripts/check.sh --models` adds the 248 formal-model checks in `specs/`, which need Java and Quint.
 
 `scripts/nightly.sh` sweeps more seeds through the randomized tests. Checks run on the developer's machine; GitHub
 Actions runs only when started by hand.
