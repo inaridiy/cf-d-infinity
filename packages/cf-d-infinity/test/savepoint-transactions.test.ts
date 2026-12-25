@@ -157,3 +157,65 @@ describe("入口ごとの SAVEPOINT … RELEASE", () => {
     client.close();
   });
 });
+
+describe("取引の中の DDL と SAVEPOINT", () => {
+  // DDL の前の版は、戻れる SAVEPOINT があるときだけ残す。残し損ねると、ROLLBACK TO で表や列が戻らない。
+  for (let seed = 1; seed <= 12; seed++)
+    it(`でたらめな順の DDL・書込・SAVEPOINT・ROLLBACK TO・RELEASE が SQLite と一致する (seed ${seed})`, async () => {
+      const c = cluster();
+      const engine = new SqlEngine(c.client);
+      const oracle = new SqliteOracle();
+      let x = seed * 7919;
+      const pick = (n: number) => (x = (x * 48271) % 2147483647) % n;
+      let made = 0;
+      const step = (): string => {
+        const table = `t${pick(4)}`;
+        const mark = `s${pick(3)}`;
+        switch (pick(10)) {
+          case 0: case 1: return `CREATE TABLE ${table} (a, b)`;
+          case 2: return `DROP TABLE ${table}`;
+          case 3: return `ALTER TABLE ${table} ADD COLUMN c${made++} DEFAULT ${made}`;
+          case 4: return `INSERT INTO ${table} (a) VALUES (${made++})`;
+          case 5: return `CREATE UNIQUE INDEX i${pick(3)} ON ${table} (a)`;
+          case 6: case 7: return `SAVEPOINT ${mark}`;
+          case 8: return `ROLLBACK TO ${mark}`;
+          default: return `RELEASE ${mark}`;
+        }
+      };
+      const both = async (sql: string) => {
+        const expected = await Promise.resolve().then(() => oracle.run(sql)).catch((e: Error) => e);
+        const actual = await c.run(engine.run(sql)).catch((e: Error) => e);
+        expect(actual instanceof Error, `${sql}: ${String(actual)}`).toBe(expected instanceof Error);
+        if (!(expected instanceof Error) && !(actual instanceof Error) && /^SELECT/.test(sql)) expect(compareStrictResults(expected, actual), sql).toMatchObject({ ok: true });
+        return expected instanceof Error ? undefined : expected;
+      };
+      for (let round = 0; round < 3; round++) {
+        await both("BEGIN");
+        for (let i = 0; i < 40; i++) {
+          await both(step());
+          const names = await both("SELECT name, sql FROM sqlite_master ORDER BY name");
+          for (const [name] of names!.rows) if (/^t/.test(String(name!.value))) await both(`SELECT * FROM ${String(name!.value)} ORDER BY a`);
+        }
+        await both(round === 1 ? "ROLLBACK" : "COMMIT");
+      }
+      oracle.close();
+    });
+
+  it("多くの表を 1 つの取引で作っても、途中の版を溜めない", async () => {
+    const c = cluster(1);
+    const engine = new SqlEngine(c.client);
+    await c.run(engine.run("BEGIN"));
+    const kept = () => (engine as unknown as { activeTxn: { ddlLog: { before?: unknown }[] } }).activeTxn.ddlLog.filter((e) => e.before).length;
+    for (let i = 0; i < 20; i++) {
+      await c.run(engine.run(`CREATE TABLE t${i} (x)`));
+      await c.run(engine.run(`INSERT INTO t${i} VALUES (1)`));
+    }
+    expect(kept()).toBe(0);
+    await c.run(engine.run("SAVEPOINT s"));
+    for (let i = 20; i < 30; i++) await c.run(engine.run(`CREATE TABLE t${i} (x)`));
+    expect(kept()).toBe(1);
+    await c.run(engine.run("RELEASE s"));
+    expect(kept()).toBe(0);
+    await c.run(engine.run("ROLLBACK"));
+  });
+});

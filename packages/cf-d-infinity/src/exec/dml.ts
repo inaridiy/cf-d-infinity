@@ -991,6 +991,8 @@ class RowWriter {
     } catch (err) {
       this.txn.rollbackToSavepoint(sp);
       throw err;
+    } finally {
+      this.txn.releaseSavepoint(sp);
     }
     return { changes: this.changes, columns: this.returning?.schema.map((c) => c.name) ?? [], rows: this.returned.rows };
   }
