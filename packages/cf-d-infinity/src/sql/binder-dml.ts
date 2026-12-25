@@ -141,7 +141,7 @@ function bindSetAssignments(setClause: Node, table: TableSchema, scope: BindScop
     return assignedColumn(id, table, state, `no such column: ${colName}`, "cannot UPDATE");
   };
   for (const item of setClause.assignments.items as Node[]) {
-    const names: Node[] = item.column.type === "identifier" ? [item.column] : (item.column.expr.items as Node[]);
+    const names = setNames(item);
     if (astContainsAggregate(item.expr)) {
       throw new SqlError("misuse of aggregate in SET clause");
     }
@@ -163,7 +163,10 @@ function bindSetAssignments(setClause: Node, table: TableSchema, scope: BindScop
   return assignments;
 }
 
-const assignedNames = (assignments: readonly BoundAssignment[]): string[] => assignments.map((a) => a.column.name);
+const setNames = (item: Node): Node[] => (item.column.type === "identifier" ? [item.column] : (item.column.expr.items as Node[]));
+
+/** SET が書いた列の名前。TRIGGER の UPDATE OF とは綴りで比べるので、`rowid` を INTEGER PRIMARY KEY の列の名前に直さない (SQLite と同じ)。 */
+const assignedNames = (setClause: Node): string[] => (setClause.assignments.items as Node[]).flatMap(setNames).map((id) => id.name as string);
 
 const ROWID_ALIASES: ReadonlySet<string> = new Set(["rowid", "_rowid_", "oid"]);
 
@@ -435,7 +438,7 @@ export function bindInsertStmt(stmt: Node, state: BindState, override?: Conflict
       ? bindExpr(u.action.where.expr, upsertScope, activeState, { allowAgg: false })
       : undefined;
     // DO UPDATE は、文の OR 句に依らず ABORT で更新する。その TRIGGER の本体の文も同じになる (SQLite の OE_Abort)。
-    const triggers = rowTriggers(table, "UPDATE", state, "ABORT", assignedNames(assignments));
+    const triggers = rowTriggers(table, "UPDATE", state, "ABORT", assignedNames(u.action.set));
     return { ...(targetConstraint ? { targetConstraint } : {}), action: "UPDATE", assignments, where, ...(triggers ? { triggers } : {}) };
   });
 
@@ -577,7 +580,7 @@ export function bindUpdateStmt(stmt: Node, state: BindState, override?: Conflict
     ? bindReturningClause(returningClause, table, activeState)
     : undefined;
 
-  const triggers = rowTriggers(table, "UPDATE", state, conflictAction, assignedNames(assignments));
+  const triggers = rowTriggers(table, "UPDATE", state, conflictAction, assignedNames(setClause));
   return {
     ...(triggers ? { triggers } : {}),
     kind: "update",
