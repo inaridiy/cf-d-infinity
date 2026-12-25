@@ -133,7 +133,7 @@ export default {
 ```
 
 - **Another Worker** binds to the database Worker with a Service Binding and calls `connect(env.DINF_DB)` from
-  `cf-d-infinity/client`. That client is a 12 KB module with no SQL engine in it.
+  `cf-d-infinity/client`. That client is a 14 KB module with no SQL engine in it.
 - **`connectMpp(env).run(sql)`** returns `{ columns, rows, queryId, snapshotTs }`. Its cells are tagged values
   (`{ tag: "int", value: 42n }`).
 - **Authentication.** `handleDinfRequest` is fail-closed: it rejects Hrana HTTP requests with `401` unless a

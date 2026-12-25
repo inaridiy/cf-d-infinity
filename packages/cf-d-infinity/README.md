@@ -89,7 +89,7 @@ runs on production data.
 | Import | Contents |
 |---|---|
 | `cf-d-infinity/cloudflare` | The Durable Object classes `DinfRegion`, `DinfTx`, `DinfMeta`, `DinfSession`, `DinfQuery`, `DinfMppExecutor`; the Service Binding entrypoint `DinfDatabase` (`execute`, `batch`, `openSession`, `tables`, `regions`, `splitRegion`); `connectLocal(env)`, `connectMpp(env)`, `handleDinfRequest(request, env)` |
-| `cf-d-infinity/client` | `connect(binding)`, the D1-compatible client for a database in another Worker. About 12 KB, with no SQL engine in it |
+| `cf-d-infinity/client` | `connect(binding)`, the D1-compatible client for a database in another Worker. About 14 KB, with no SQL engine in it |
 
 `lib/cloudflare.js` imports only `cloudflare:workers`. It bundles no WebAssembly and no SQLite: the SQL engine is
 plain TypeScript, and the only SQLite involved is the Durable Objects' own storage.
