@@ -20,6 +20,7 @@ import {
   encodeFtsRebuildRow,
   encodeFtsStatsKey,
   encodeFtsStatsValue,
+  encodeFtsTermsKey,
   ftsCorrupt,
   ftsQueryTextOf,
 } from "../codec/fts";
@@ -29,7 +30,7 @@ import { ResourceLimitError, SqlError, UnsupportedError } from "../errors";
 import { toRows } from "../batch";
 import { collectColRefs } from "../sql/expr";
 import { castToInt64 } from "../sql/functions";
-import { ftsContentRows, ftsContentRowsPlan } from "../sql/fts-content";
+import { ftsContentRows, ftsContentRowsPlan, ftsRenewalInTrigger, ftsRenewalOf } from "../sql/fts-content";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
 import type { BoundDeleteStmt, BoundInsertStmt, BoundUpdateStmt, FtsContentSource, LogicalPlan } from "../sql/plan";
 import { INT64_MAX, applyAffinity, asciiFold, sqlInt, type SqlValue } from "../value";
@@ -78,7 +79,7 @@ const rowidOf = (v: SqlValue) => (v === null ? 0n : castToInt64(v));
 
 const isContentless = (table: TableSchema) => table.fts!.content?.table === "";
 
-/** 一度に元の表から引く行の数。 */
+/** 一度に、元の表から引く行と、語の一覧を先に読む行の数。 */
 const CONTENT_CHUNK = 256;
 
 /** 元の表の行を、物理スロットの並び (rowid、宣言順の列) で返す。無い行は含まない。 */
@@ -101,15 +102,38 @@ async function deleteContentRow(txn: TxnHandle, table: TableSchema, rowid: bigin
   else txn.stageWrites([{ kind: "delete", key: encodeFtsDoclenKey(table.tableId, rowid) }]);
 }
 
+/** 索引にある最大の rowid。 */
+async function lastContentRowid(txn: TxnHandle, tableId: number): Promise<bigint> {
+  for await (const { key } of txn.scanKv(encodeFtsDoclenSpan(tableId), { reverse: true, limit: 1, pageRows: 1 })) return decodeFtsDoclenKeyRowid(key);
+  return 0n;
+}
+
 /** rowid を省いた行の番号。SQLite と同じく、索引にある最大の rowid の次。 */
 async function nextContentRowid(txn: TxnHandle, tableId: number): Promise<bigint> {
-  for await (const { key } of txn.scanKv(encodeFtsDoclenSpan(tableId), { reverse: true, limit: 1, pageRows: 1 })) {
-    const last = decodeFtsDoclenKeyRowid(key);
-    // SQLite はここで空いている番号を乱数で探す。
-    if (last === INT64_MAX) throw new SqlError("database or disk is full");
-    return last + 1n;
-  }
-  return 1n;
+  const last = await lastContentRowid(txn, tableId);
+  // SQLite はここで空いている番号を乱数で探す。
+  if (last === INT64_MAX) throw new SqlError("database or disk is full");
+  return last + 1n;
+}
+
+/**
+ * 複数の行を書く文が 1 行ずつ読む統計と語の一覧を、CONTENT_CHUNK 行ごとにまとめて先に読む。返す関数を、行を書く前に呼ぶ。
+ * 先に読むだけなので、`rowidsFrom` の見込みは外れてよい。読んだものの記録は、行を書くときの読取が行う。
+ */
+function indexPrefetch(
+  txn: TxnHandle,
+  table: TableSchema,
+  rows: number,
+  rowidsFrom: (from: number, to: number) => readonly bigint[] | Promise<readonly bigint[]>,
+): (at: number) => Promise<void> {
+  let done = 0;
+  return async (at) => {
+    if (rows < 2 || at < done) return;
+    const keys = at === 0 ? ftsStatsKeysOf(table.tableId) : [];
+    done = Math.min(rows, at + CONTENT_CHUNK);
+    if (table.fts!.contentlessDelete) for (const id of await rowidsFrom(at, done)) keys.push(encodeFtsTermsKey(table.tableId, id));
+    if (keys.length > 0) await txn.batchGet(keys, { recordReadSpan: false });
+  };
 }
 
 // ---- 命令 ----
@@ -279,6 +303,8 @@ export async function executeFtsInsert(
   params: readonly SqlValue[],
   optOptions?: OptimizeOptions,
   nowMs?: number,
+  /** この文が TRIGGER の本体にあるか。 */
+  inTrigger = false,
 ): Promise<DmlResult> {
   const rt = runtimeOf(txn, params, optOptions, nowMs);
   const ctx = buildEvalContext(rt);
@@ -312,9 +338,19 @@ export async function executeFtsInsert(
 
   const sp = txn.createSavepoint();
   try {
-    if (table.fts!.content && sources.length > 1) await txn.batchGet(ftsStatsKeysOf(table.tableId), { recordReadSpan: false });
     let nextRowid: bigint | undefined;
-    for (const source of sources) {
+    const rowidAt = kept.find(([c]) => c.slotIndex === 0)?.[1] ?? -1;
+    const prefetch = indexPrefetch(txn, table, table.fts!.content ? sources.length : 0, async (from, to) => {
+      const given = sources.slice(from, to).map((r) => r[rowidAt] ?? null);
+      let last = given.includes(null) ? (nextRowid === undefined ? await lastContentRowid(txn, table.tableId) : nextRowid - 1n) : 0n;
+      return given.map((v) => {
+        const id = v === null ? BigInt.asIntN(64, last + 1n) : rowidOf(v);
+        if (id > last) last = id;
+        return id;
+      });
+    });
+    for (const [at, source] of sources.entries()) {
+      await prefetch(at);
       const verb = command === undefined ? null : (source[command] ?? null);
       if (verb === null && !table.fts!.content) {
         plain.push(source);
@@ -328,6 +364,8 @@ export async function executeFtsInsert(
       slots[0] = coerceIpkValue(slots[0]!);
       changes++;
       if (verb !== null) {
+        const renewal = inTrigger && ftsRenewalOf(table, verb);
+        if (renewal) throw ftsRenewalInTrigger(renewal);
         table = await runCommand(table, ftsQueryTextOf(verb), rank === undefined ? null : (source[rank] ?? null), slots, stmt.ftsContent, rt);
         nextRowid = undefined;
         lastInsertRowid = 0n;
@@ -338,7 +376,7 @@ export async function executeFtsInsert(
       if (table.fts!.contentlessDelete && stmt.conflictAction === "REPLACE") await deleteContentRow(txn, table, rowid, undefined);
       txn.stageWrites(await buildFtsInsertOps(txn, table, slots));
       // 続く行の番号は、読み直さずに数える (この文が入れた行と、読んだ最大の番号の後ろだから空いている)。
-      if (source[kept.find(([c]) => c.slotIndex === 0)?.[1] ?? -1] == null) nextRowid = rowid === INT64_MAX ? undefined : rowid + 1n;
+      if (source[rowidAt] == null) nextRowid = rowid === INT64_MAX ? undefined : rowid + 1n;
       else if (nextRowid !== undefined && rowid >= nextRowid) nextRowid = rowid === INT64_MAX ? undefined : rowid + 1n;
       lastInsertRowid = rowid;
       if (stmt.returning) returned.push(await evalReturningRow(stmt.returning, slots, rt));
@@ -368,10 +406,13 @@ export async function executeFtsDelete(
     throw new SqlError(`cannot DELETE from contentless fts5 table: ${table.name}`);
   }
   const rows = stmt.ftsContent ? await readContentRows(stmt.ftsContent, rowids, rt) : undefined;
-  if (rowids.length > 1) await txn.batchGet(ftsStatsKeysOf(table.tableId), { recordReadSpan: false });
+  const prefetch = indexPrefetch(txn, table, rowids.length, (from, to) => rowids.slice(from, to));
   const sp = txn.createSavepoint();
   try {
-    for (const id of rowids) await deleteContentRow(txn, table, id, rows?.get(id));
+    for (const [i, id] of rowids.entries()) {
+      await prefetch(i);
+      await deleteContentRow(txn, table, id, rows?.get(id));
+    }
   } catch (err) {
     txn.rollbackToSavepoint(sp);
     throw err;
@@ -392,7 +433,7 @@ export async function executeFtsUpdate(
   const fts = table.fts!;
   const rowids = rowidsOf(await collectPlanRows(planOf(stmt.targetPlan!, rt), rt));
   const rows = stmt.ftsContent && rowids.length > 0 ? await readContentRows(stmt.ftsContent, rowids, rt) : undefined;
-  if (rowids.length > 1) await txn.batchGet(ftsStatsKeysOf(table.tableId), { recordReadSpan: false });
+  const prefetch = indexPrefetch(txn, table, rowids.length, (from, to) => rowids.slice(from, to));
   const assigned = new Set(stmt.assignments.map((a) => a.column.slotIndex));
   const indexed = table.columns.filter((_, i) => fts.indexedColumns[i]);
   const refs = new Set<number>();
@@ -401,7 +442,8 @@ export async function executeFtsUpdate(
 
   const sp = txn.createSavepoint();
   try {
-    for (const id of rowids) {
+    for (const [i, id] of rowids.entries()) {
+      await prefetch(i);
       const old = rows?.get(id);
       if (rows && !old && readsColumns) throw missingContentRow(table, id);
       const before = old ?? table.physicalSlots.map((_, i) => (i === 0 ? sqlInt(id) : null));

@@ -56,6 +56,43 @@ describe("1 行に触る文は、表の大きさに依らない", { timeout: 60_
   });
 });
 
+it("contentless_delete の表に多くの行を書く文は、語の一覧をまとめて読む", async () => {
+  const s = new Fts5Diff({ tableIds: [1, 2] });
+  try {
+    await s.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)");
+    await s.exec("CREATE VIRTUAL TABLE c USING fts5(a, content='', contentless_delete=1)");
+    await s.exec(`INSERT INTO t VALUES ${Array.from({ length: ROWS }, (_, i) => `(${i + 1}, 'common w${i}')`).join(", ")}`);
+    await s.exec("INSERT INTO c(rowid, a) SELECT id, a FROM t WHERE id <= 300");
+    const [engine, cluster] = [s.engines[1]!, s.clusters[1]!];
+    /** 確定までに、キー 1 つずつの読取が何度あるか。 */
+    const points = async (sql: string) => {
+      await engine.run("BEGIN");
+      cluster.resetRpcStats();
+      await engine.run(sql);
+      const n = cluster.regionRpcCounts.get("get") ?? 0;
+      await engine.run("ROLLBACK");
+      return n;
+    };
+    const over: string[] = [];
+    for (const sql of [
+      "INSERT INTO c(rowid, a) SELECT id, a FROM t WHERE id > 300",
+      "INSERT INTO c(a) SELECT a FROM t WHERE id > 300 ORDER BY id",
+      "INSERT INTO c(rowid, a) SELECT iif(id % 3, NULL, id * 1000), a FROM t WHERE id > 300 ORDER BY id",
+      "INSERT OR REPLACE INTO c(rowid, a) SELECT id, a || ' new' FROM t WHERE id > 200",
+      "UPDATE c SET a = 'other' WHERE rowid > 200",
+      "DELETE FROM c WHERE rowid <= 280",
+    ]) {
+      const n = await points(sql);
+      if (n > 1) over.push(`${n} 回: ${sql}`);
+      await s.exec(sql);
+      await s.query("SELECT rowid FROM c WHERE c MATCH 'common OR new OR other' ORDER BY rowid");
+    }
+    expect(over).toEqual([]);
+  } finally {
+    s.close();
+  }
+}, 60_000);
+
 it("rebuild は、1 つの取引で持てる大きさを超えると、何も変えずに断る。分けて入れ直せば作れる", async () => {
   const engine = new SqlEngine(new InMemTxnClient(), { maxMemoryBytes: 400_000 });
   await engine.run("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)");

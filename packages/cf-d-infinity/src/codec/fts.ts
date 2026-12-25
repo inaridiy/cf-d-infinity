@@ -188,7 +188,8 @@ export function decodeFtsDoclenKeyRowid(key: Uint8Array): bigint {
   return value.value;
 }
 
-function encodeFtsTermsKey(tableId: number, rowid: bigint): Uint8Array {
+/** contentless_delete=1 の表が、1 行の語の一覧を置くキー。 */
+export function encodeFtsTermsKey(tableId: number, rowid: bigint): Uint8Array {
   return concatBytes([encodeFtsHeader(tableId, FTS_SUBKIND_TERMS), encodeKeyValue(sqlInt(rowid))]);
 }
 
@@ -407,7 +408,8 @@ export function encodeFtsRebuildRow(
 ): { readonly ops: WriteOp[]; readonly totalTokens: number; readonly stripe: number } {
   const enc = encodeFtsRow(table, slots, true);
   const ops: WriteOp[] = [...enc.postings.values()].map((p) => ({ kind: "put", key: p.key, value: p.value }));
-  ops.push({ kind: "put", key: enc.doclenKey, value: enc.doclenValue! });
+  // 列の値を持つ表は、語の無い行の長さを書かない。
+  if (enc.doclenValue) ops.push({ kind: "put", key: enc.doclenKey, value: enc.doclenValue });
   return { ops, totalTokens: enc.totalTokens, stripe: ftsStripeOf(enc.rowid) };
 }
 

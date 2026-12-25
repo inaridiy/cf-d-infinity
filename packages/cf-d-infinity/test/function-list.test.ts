@@ -60,7 +60,7 @@ describe("SQLite の関数の一覧", () => {
       for (const name of new Set(listed.map((f) => f.name))) {
         if (name.startsWith("->")) continue;
         const says = await w.engines[0]!.engine.run(`SELECT ${name}()`).then(() => "", (e: Error) => e.message);
-        if (/no such (function|column)|unable to use function/.test(says) !== notHere(name)) missing.push(`${name}: ${says}`);
+        if (/no such (function|column)|unable to use function|^unsupported:/.test(says) !== notHere(name)) missing.push(`${name}: ${says}`);
       }
       expect(missing).toEqual([]);
     } finally {
