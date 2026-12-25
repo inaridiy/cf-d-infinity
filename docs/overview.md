@@ -216,20 +216,50 @@ refused every time, including in development on one Region.
 | Table definitions | `CHECK`, `FOREIGN KEY`/`REFERENCES`, `GENERATED ALWAYS` columns, `STRICT` and table options other than `WITHOUT ROWID`, `CREATE TABLE … AS SELECT`, `ON CONFLICT` clauses on column and table constraints |
 | Indexes | expression indexes; partial-index `WHERE` predicates outside the allowlist (functions, `LIKE`, `CAST`, `CASE`, `->`/`->>`, arithmetic/`||`/bitwise, `~`, and implicit `rowid`/`_rowid_`/`oid` — unlike SQLite, which allows `rowid` and functions) |
 | `ALTER TABLE` | `RENAME COLUMN`, `DROP COLUMN` (`ADD COLUMN` and `RENAME TO` work; `ADD COLUMN` with a date or time function in its `DEFAULT` is an error even on an empty table, where SQLite accepts it) |
-| Queries | `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions such as `json_each`, `GROUPS` frames, frame `EXCLUDE`, `DISTINCT` in window functions, `ORDER BY` inside an aggregate, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
+| Queries | `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions such as `json_each` (the `pragma_…()` ones work), `GROUPS` frames, frame `EXCLUDE`, `DISTINCT` in window functions, `ORDER BY` inside an aggregate, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
 | DML | `UPDATE … FROM`, `SET (a, b) = (…)`, expression conflict targets, subqueries in `ON CONFLICT (…) WHERE` targets (SQLite ignores them on non-partial constraints), `RAISE()` |
-| `PRAGMA` | everything except `table_info`, `index_list`, `index_info`, `foreign_keys` and `defer_foreign_keys` (the last two read as 0, and setting them is accepted and has no effect, since foreign keys are refused at `CREATE TABLE`) |
+| `PRAGMA` | see [Schema introspection and `PRAGMA`](#schema-introspection-and-pragma) |
 | Distributed queries | anything but a single `SELECT` (and `fts5` scans, which run in Tier 1 only) |
 | D1 API | `dump()` (deprecated in D1 too) |
-
-D∞ has no `sqlite_master`. List the tables with `DinfDatabase.tables()` (the CLI's `tables` command); describe a table
-with `PRAGMA table_info`, `index_list` and `index_info`.
 
 Partial indexes (`CREATE [UNIQUE] INDEX … WHERE`) enforce uniqueness, match `ON CONFLICT (…) WHERE` targets, and are
 selected as scan paths when the query's predicates imply the index's `WHERE`. Consistent with SQLite, `ON CONFLICT` target `WHERE` is matched by structural
 equality (not implication) against partial unique indexes and ignored against non-partial `PRIMARY KEY` / `UNIQUE`
 constraints; the one slight relaxation is that D∞ binds `TRUE` and `1` (and `FALSE` and `0`) to the same integer
 literal, so `ON CONFLICT` treats them as equal where SQLite distinguishes them.
+
+## Schema introspection and `PRAGMA`
+
+`sqlite_master` (also `sqlite_schema`) is a readable table with SQLite's columns. It holds the text of each `CREATE`
+statement, normalized as SQLite does it, and `ALTER TABLE` edits that text in place. It can be used in any query:
+joins, `IN`, subqueries, `INSERT … SELECT`. The answer comes from the catalog and reads no Region. Inside a
+transaction it includes that transaction's DDL. Outside one, a Worker may answer from a catalog lease that is still
+valid, so it can miss another Worker's DDL for as long as the lease lasts; `DinfDatabase.tables()` always reads the
+newest catalog.
+
+Differences from SQLite: `rootpage` is only a distinct positive number (D∞ has no pages); there is no
+`sqlite_sequence` table and no rows for FTS5 shadow tables; a table created before the catalog stored the text shows a
+statement rebuilt from its definition.
+
+A `PRAGMA` is one of three kinds. A real answer comes from the catalog and matches SQLite's columns and values. An
+accepted no-op returns SQLite's result shape with the value that is in force in D∞, whatever was set. It is used only
+where ignoring the setting makes neither an answer nor durability weaker than what was asked for. Everything else is
+refused, because silence would mislead. SQLite ignores an unknown `PRAGMA`; D∞ refuses it.
+
+| Kind | `PRAGMA` |
+|---|---|
+| Real answer | `table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, `database_list`, `collation_list`, `encoding`; `foreign_key_list` and `foreign_key_check` (always empty: foreign keys are refused at `CREATE TABLE`) |
+| Real answer, can be set | `user_version`, `application_id`. Setting one is a schema change: it is transactional, and it costs as much as other DDL |
+| Real answer, read only | `schema_version` (the catalog's version number) |
+| No-op, reads a fixed value | `journal_mode` (`wal`), `synchronous` (2), `foreign_keys` and `defer_foreign_keys` (0), `busy_timeout` (0: a write conflict fails at once with `SQLITE_BUSY`), `locking_mode` (`normal`), `cache_size`, `mmap_size`, `page_size`, `temp_store`, `auto_vacuum`, `secure_delete`, `journal_size_limit`, `wal_autocheckpoint`, `wal_checkpoint`, `analysis_limit`, `read_uncommitted`, `recursive_triggers`, `automatic_index`, `cell_size_check`, `fullfsync`, `checkpoint_fullfsync` |
+| No-op, returns nothing | `optimize`, `incremental_vacuum`, `shrink_memory` |
+| Accepted only with the default value | `case_sensitive_like`, `ignore_check_constraints`, `legacy_alter_table`, `query_only`, `reverse_unordered_selects`, `writable_schema` (all off), `locking_mode = NORMAL`, `encoding = 'UTF-8'` |
+| Refused | `integrity_check` and `quick_check` (D∞ checks nothing on request, so `ok` would be a false statement), `page_count` and `freelist_count` (use `DinfDatabase.regions()`), setting `schema_version`, and every other name |
+
+The answering ones, and the fixed values, can also be read as tables: `SELECT … FROM pragma_table_info('t')`. The
+argument may be a column of another table in the same `FROM`, as in `FROM sqlite_master m, pragma_table_info(m.name)`,
+also under `LEFT JOIN`. The optional second argument, the schema name, must be a string literal. The hidden columns
+`arg` and `schema` cannot be referred to.
 
 ## Resource limits
 

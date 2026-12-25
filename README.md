@@ -164,7 +164,7 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   - `CHECK` and `FOREIGN KEY` constraints, `GENERATED` and `STRICT`;
   - expression indexes, and partial-index predicates outside the allowlist (functions, `LIKE`, `CAST`, `CASE`, `->`/`->>`, arithmetic/concat/bitwise, `~`, and implicit `rowid`), `ALTER TABLE RENAME COLUMN` and `DROP COLUMN`;
   - `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `UPDATE … FROM`;
-  - most `PRAGMA`s, including `sqlite_master`.
+  - `PRAGMA`s whose silent acceptance would mislead, such as `integrity_check` ([the table](docs/overview.md#schema-introspection-and-pragma)).
 
   [The full list](docs/overview.md#what-is-refused).
 - **Drizzle schemas** must not declare foreign keys (`.references()`) or `check()`, because `REFERENCES` and `CHECK` are
