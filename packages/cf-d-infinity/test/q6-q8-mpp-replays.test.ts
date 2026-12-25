@@ -1220,6 +1220,7 @@ interface ThreeWayOptions {
   readonly regions?: readonly (1 | 2 | 4 | 8)[];
   readonly seed?: number;
   readonly faults?: Faults;
+  readonly sstLeaseMs?: number;
   /** 陰性対照: Tier 2 の Map に渡す仕事を書き換える。 */
   readonly corrupt?: (task: MapTask) => MapTask;
 }
@@ -1241,7 +1242,7 @@ class ThreeWay {
   constructor(private readonly opts: ThreeWayOptions = {}) {
     this.regions = opts.regions ?? [1, 4, 8];
     this.clusters = this.regions.map((regions) =>
-      cluster({ seed: opts.seed, regions, splitTables: [1, 2, 3], skewMs: [160, -80, 40, -120, 95, -35, 15, -150], maxBatchRows: 3, genMaxBatches: 5, faults: opts.faults }),
+      cluster({ seed: opts.seed, regions, splitTables: [1, 2, 3], skewMs: [160, -80, 40, -120, 95, -35, 15, -150], maxBatchRows: 3, genMaxBatches: 5, faults: opts.faults, sstLeaseMs: opts.sstLeaseMs }),
     );
     this.engines = this.clusters.map((c) => new SqlEngine(c.client));
     this.rng = new SeededRng(opts.seed ?? 42);
@@ -1554,6 +1555,63 @@ describe("規則 4: SQLite = Tier 1 (Coprocessor) = Tier 2 (R2 + Exchange)", () 
     } finally {
       env.close();
     }
+  });
+
+  // 陰性対照: 掃除の前に固定を外す。答えを守っているのが固定であることを、消した後の答えか誤りになることで確かめる。
+  it.each([false, true])("時刻を固定した後に、読んでいる索引・列・表が消えても、固定した時刻の答えになる (固定を外す=%s)", async (unpinned) => {
+    let lost = 0;
+    const compact = async (c: Cluster) => {
+      for (const { regionId } of c.meta.routes()) await c.maintain(regionId, { sst: true, retentionMs: 0, pins: [] });
+      // 組み立ての猶予が切れてから片付ける。
+      await sleep(c.rt, 100);
+      for (const { regionId } of c.meta.routes()) await c.collectR2Garbage(regionId);
+    };
+    const drops = [
+      ["DROP INDEX p"], ["DROP INDEX x", "DROP INDEX p", "ALTER TABLE t DROP COLUMN g", "ALTER TABLE t DROP COLUMN w"],
+      ["ALTER TABLE t RENAME TO old", "CREATE TABLE t (id INTEGER PRIMARY KEY, a INT)", "INSERT INTO t VALUES (1, 1)"],
+      ["DROP TABLE t", "CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, n INT, w TEXT, g TEXT)", "INSERT INTO t VALUES (1, 1, 1, 'new', 'new')"],
+    ];
+    const queries = [
+      ["SELECT a FROM t WHERE a > 3", "index_partial"], ["SELECT g, count(*) FROM t GROUP BY g", "index_covering"],
+      ["SELECT id, w, g FROM t ORDER BY w DESC, id LIMIT 5", "table"], ["SELECT count(*), sum(n) FROM t WHERE g LIKE '%1%'", "table"],
+    ] as const;
+    for (const drop of drops)
+      for (const [sql, path] of queries) {
+        const env = new ThreeWay({ regions: [1, 4], seed: drops.indexOf(drop) + 1, sstLeaseMs: 50 });
+        try {
+          await env.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, n INT)");
+          await env.exec(`INSERT INTO t VALUES ${Array.from({ length: 20 }, (_, i) => `(${i + 1}, ${i % 7}, ${i})`).join(", ")}`);
+          await env.exec("ALTER TABLE t ADD COLUMN w TEXT DEFAULT 'w'");
+          await env.exec("ALTER TABLE t ADD COLUMN g TEXT AS (w || a)");
+          await env.exec("CREATE INDEX p ON t (a) WHERE a > 3");
+          await env.exec("CREATE INDEX x ON t (g, a + n)");
+          await env.exec("UPDATE t SET w = 'v' WHERE id % 5 = 0");
+          for (const c of env.clusters) await c.run(compact(c));
+          const asked = env.query(sql, {
+            during: async (i) => {
+              const c = env.clusters[i]!;
+              for (const s of drop) await env.engines[i]!.run(s);
+              if (unpinned) for (const { regionId } of c.meta.routes()) for (const { pinId } of c.region(regionId).store.snapshotPins()) c.region(regionId).releaseSnapshotPin(pinId);
+              await compact(c);
+            },
+          });
+          if (unpinned) {
+            await asked.catch((e: Error) => {
+              if (!/^Tier 2, /.test(e.message)) throw e;
+              lost++;
+            });
+            continue;
+          }
+          await asked;
+          expect(env.shapes, sql).toContain(path);
+          for (const s of drop) env.oracle.run(s);
+          await env.query("SELECT * FROM t");
+        } finally {
+          env.close();
+        }
+      }
+    if (process.env.STATS) console.log({ unpinned, lost });
+    expect(lost > 0).toBe(unpinned);
   });
 
   // 同じ検査器が、R2 の読取と、版の違う行の読み方の欠陥を捕まえること。故障は Tier 2 の答えだけを変える。
