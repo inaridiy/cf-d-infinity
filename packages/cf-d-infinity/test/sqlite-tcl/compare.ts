@@ -343,6 +343,12 @@ async function compareOne(pair: Pair, item: Extract<ScriptItem, { k: "sql" }>): 
       if (!d.ok && (d.err as Error).name === "UnsupportedError") return failure(d.err);
       if (!d.ok) return { v: "wrong-error", key: "transaction state differs after a failed statement", detail: `SQLite: ${message(s.err)}; D∞: ${message(d.err)}` };
     }
+    // SQLite だけが途中までの書込を残した。写しておかないと、後の文が食い違って見える。
+    if (!d.ok && keepsPartial && (d.err as Error).name === "UnsupportedError") {
+      const target = dmlTarget(toks);
+      if (target !== undefined && !(await syncTable(pair, target))) pair.poisoned.set(target, `refused: ${errorKey(message(d.err))}`);
+      return failure(d.err);
+    }
     const sm = message(s.err);
     if (!d.ok && !SQL_ERRORS.has((d.err as Error).name)) return failure(d.err);
     if (item.err === undefined) {
