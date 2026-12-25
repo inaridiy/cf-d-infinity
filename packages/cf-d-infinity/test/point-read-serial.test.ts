@@ -10,6 +10,10 @@
 // 消す、UPSERT、同じ一意の値の取り合い、IN で数行。表は `TEXT PRIMARY KEY` (主キーは一意索引にあり、行は rowid にある) と
 // `INTEGER PRIMARY KEY` の 2 つ。
 //
+// 同じ検査を、取引を 1 つの要求の束として流す形でも行う (D1 の batch と同じ段の並び: BEGIN、文、COMMIT)。束の文は最初から全部が
+// 手元にあるので、エンジンは、鍵が引数だけで決まる文の鍵を先にまとめて読む (src/exec/batch-prefetch.ts)。先に読んだ値は、文が
+// 使ったときに読取集合に載る。束の文は、前の文の答えを見て変えられないので、書込は行の今の値からの相対で書く。
+//
 // 判定: 確定した取引を確定の時刻の順に本物の SQLite で流し直し、各取引のどの文も同じ答えを返すことと、最後の表が同じことを比べる。
 // 陰性対照: 点読取を読取集合に載せないスイッチと、覚えた値で答えた読取だけを載せないスイッチで、この検査が落ちること。
 // `TEXT PRIMARY KEY` の表では、主キーの項目を読む点読取が、同じ Region にある行も一緒に読む (batchGet の follow)。その行のキーを
@@ -70,7 +74,7 @@ const text = (rows: readonly (readonly SqlValue[])[], sql = "ORDER BY") => {
 };
 const retryable = (e: unknown) => e instanceof ConflictError || e instanceof StaleSchemaError || e instanceof SnapshotTooOldError;
 
-async function run(seed: number, faults?: Faults) {
+async function run(seed: number, faults?: Faults, batch = false) {
   const regions = ([1, 4, 8] as const)[seed % 3]!;
   const c = new SimCluster<V2CoprocessorPlan>({
     seed,
@@ -197,14 +201,76 @@ async function run(seed: number, faults?: Faults) {
           if (hit.length === 0) await remember(txn, "no box");
         },
       ];
+      // 束の形: 文は先に全部決まっている。読んだ値は RETURNING と SELECT の答えに残り、流し直しと比べられる。
+      const batches: (() => string[])[] = [
+        // 送金: 2 行を今の値からの相対で書き換え、前後で読む。
+        () => {
+          const [a, b, x] = [id(), id(), rng.int(1, 10)];
+          return [
+            `SELECT bal FROM acct WHERE id = '${a}'`,
+            `UPDATE acct SET bal = bal - ${x}, ver = ver + 1 WHERE id = '${a}' RETURNING bal`,
+            `UPDATE acct SET bal = bal + ${x} WHERE id = '${b}' RETURNING bal`,
+            `SELECT bal, ver FROM acct WHERE id = '${a}'`,
+          ];
+        },
+        // なければ入れ、あれば増やす。続けて同じ行を読む。
+        () => {
+          const a = id();
+          return [`INSERT INTO acct VALUES ('${a}', '${tag()}', 10, 0) ON CONFLICT (id) DO UPDATE SET bal = bal + 1, ver = ver + 1`, `SELECT bal, ver FROM acct WHERE id = '${a}'`];
+        },
+        // 消して、入れ直して、読む。
+        () => {
+          const a = id();
+          return [`DELETE FROM acct WHERE id = '${a}' RETURNING bal`, `INSERT OR IGNORE INTO acct VALUES ('${a}', '${tag()}', 50, 0)`, `SELECT tag, bal FROM acct WHERE id = '${a}'`];
+        },
+        // 2 行を読むだけで、別の表の 1 行を書く (読んだ行は書かないが、読取集合には要る)。
+        () => [`SELECT bal FROM acct WHERE id = '${id()}'`, `SELECT tag, ver FROM acct WHERE id = '${id()}'`, `UPDATE box SET bal = bal + 1 WHERE id = ${boxId()} RETURNING bal`],
+        // 一意の値で読んで、書く。
+        () => {
+          const t = `t-${id()}`;
+          return [`SELECT id, bal FROM acct WHERE tag = '${t}'`, `UPDATE acct SET bal = bal + 2 WHERE tag = '${t}' RETURNING id, bal`];
+        },
+        // 明細 (複合の主キー): なければ入れ、あれば増やし、点で読む。
+        () => {
+          const [a, n] = [id(), rng.int(0, 3)];
+          return [`INSERT INTO line VALUES ('${a}', ${n}, 10) ON CONFLICT (acct, n) DO UPDATE SET amt = amt + 1`, `SELECT amt FROM line WHERE acct = '${a}' AND n = ${n}`, `UPDATE box SET ver = ver + 1 WHERE id = ${boxId()}`];
+        },
+        // INTEGER PRIMARY KEY。
+        () => {
+          const [a, b] = [boxId(), boxId()];
+          return [`UPDATE box SET bal = bal - 3 WHERE id = ${a} RETURNING bal`, `INSERT INTO box VALUES (${b}, 30, 0) ON CONFLICT (id) DO UPDATE SET bal = bal + 3, ver = ver + 1`, `SELECT bal, ver FROM box WHERE id = ${b}`];
+        },
+        // 先読みされない束。鍵の決まる文が 1 つだけの束と、鍵の先頭の列で読む走査は、文が自分で読む: 主キーの項目を読む
+        // 読取が、行も一緒に読む (follow)。先読みした文では、行は「覚えた値で答えた読取」として読取集合に載る。
+        () => [`UPDATE acct SET bal = bal + 1, ver = ver + 1 WHERE id = '${id()}' RETURNING bal, ver`],
+        () => {
+          const a = id();
+          return [`SELECT n, amt FROM line WHERE acct = '${a}' ORDER BY n`, `UPDATE line SET amt = amt + 1 WHERE acct = '${a}' AND n = 0 RETURNING amt`];
+        },
+      ];
+      /** 1 つの取引を、1 つの要求の束として流す。競合すれば、エンジンが BEGIN からやり直す。 */
+      const asBatch = async (txn: Txn, stmts: readonly string[]) => {
+        const again = () => {
+          if (txn.statements.length) stats.conflicts++;
+          txn.statements.length = 0;
+        };
+        await engine.runSteps([
+          { statement: () => ({ sql: "BEGIN" }), restarted: again },
+          ...stmts.map((sql) => ({ statement: () => ({ sql }), succeeded: (r: { rows: SqlValue[][] }) => void txn.statements.push({ sql, rows: text(r.rows, sql) }), restarted: again })),
+          { statement: () => ({ sql: "COMMIT" }) },
+        ]);
+      };
       for (let i = 0; i < 16; i++) {
-        const body = rng.pick(bodies);
+        const body = batch ? ((stmts) => (txn: Txn) => asBatch(txn, stmts))(rng.pick(batches)()) : rng.pick(bodies);
         for (let attempt = 0; attempt < 12; attempt++) {
           const txn: Txn = { label: `client ${who} txn ${i} attempt ${attempt}`, statements: [] };
           try {
-            await engine.begin();
-            await body(txn);
-            await engine.commit();
+            if (batch) await body(txn);
+            else {
+              await engine.begin();
+              await body(txn);
+              await engine.commit();
+            }
             txn.commitTs = (engine as unknown as { lastCommitTs: HlcBytes }).lastCommitTs;
             committed.push(txn);
             stats.commits++;
@@ -271,10 +337,11 @@ async function run(seed: number, faults?: Faults) {
   }
 }
 
-describe("鍵で 1 行を読み書きする取引と直列性", () => {
+for (const batch of [false, true])
+ describe(`鍵で 1 行を読み書きする取引と直列性${batch ? " (取引を 1 つの束として流す)" : ""}`, () => {
   for (const seed of SEEDS)
     it(`seed ${seed}: 確定した取引を確定の順に流し直すと、どの文も同じ答えを返す`, async () => {
-      const { violations, stats } = await run(seed);
+      const { violations, stats } = await run(seed, undefined, batch);
       if (process.env.STATS) console.log(`seed ${seed}:`, stats);
       expect(violations, violations.slice(0, 3).join("\n\n")).toEqual([]);
       // 競合が起きていなければ、何も確かめていない。
@@ -286,9 +353,9 @@ describe("鍵で 1 行を読み書きする取引と直列性", () => {
     it(`陰性対照 ${fault}: 読取集合が足りなければ、直列でない取引が見つかる`, async () => {
       let found = 0;
       for (let seed = 1; seed <= 30 && found === 0; seed++) {
-        found += (await run(seed, { [fault]: true })).violations.length;
+        found += (await run(seed, { [fault]: true }, batch)).violations.length;
         if (found && process.env.STATS) console.log(`${fault}: seed ${seed}`);
       }
       expect(found).toBeGreaterThan(0);
     }, 300_000);
-});
+ });

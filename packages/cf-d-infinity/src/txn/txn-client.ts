@@ -102,6 +102,11 @@ export interface TxnFaults {
   keyEntryDeleteLost?: boolean;
   /** 規則 5: 取引が覚えていた値で答えた点読取を、読取集合に載せない (先読みした値は、最初に読んだときには載せていない)。 */
   cachedPointReadsUnrecorded?: boolean;
+  /**
+   * 不変条件 (自分の書込を読む): 点読取が、自分の未確定の書込より先に、覚えていた値を見る。読んでから書いた鍵や、先読みした鍵を
+   * 書いた後で読むと、書く前の値で答える。
+   */
+  cacheBeforeOwnWrites?: boolean;
 }
 
 export interface TxnServices {
@@ -1149,6 +1154,8 @@ class DistributedTxnHandle implements TxnHandle {
     if (this.services.faults?.pointReadsUnrecorded) opts = { ...opts, recordReadSpan: false };
     const spans = normalize([point(key)]);
     const id = bytesToHex(key);
+    const stale = this.services.faults?.cacheBeforeOwnWrites ? this.readCachedPoint(id, key, opts) : undefined;
+    if (stale) return stale.value;
     const op = this.lastWrite.get(id);
     if (op) return op.kind === "put" ? op.value.slice() : null;
     if (this.vacant === id || this.isOwn(spans[0]!)) return null;
@@ -1193,8 +1200,10 @@ class DistributedTxnHandle implements TxnHandle {
     keys.forEach((key, i) => {
       const id = bytesToHex(key);
       // 未確定書込は最後の書込が勝つ。削除は null として RPC を送らずに答える。この取引が作った表には他に何もない。
+      const stale = this.services.faults?.cacheBeforeOwnWrites ? this.readCachedPoint(id, key, opts) : undefined;
       const op = this.lastWrite.get(id);
-      if (op) out[i] = op.kind === "put" ? op.value.slice() : null;
+      if (stale) out[i] = stale.value;
+      else if (op) out[i] = op.kind === "put" ? op.value.slice() : null;
       else if (this.created.length && this.isOwn(point(key))) out[i] = null;
       else {
         const cached = this.readCachedPoint(id, key, opts);
