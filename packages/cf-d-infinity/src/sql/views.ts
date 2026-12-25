@@ -73,7 +73,8 @@ export function viewColumns(view: ViewSchema, catalog: CatalogSnapshot): { name:
   return columns.map((c, i) => {
     const declared = declaredType(plan, i);
     // 元の列の宣言が見える親和性と合わなければ、親和性の名前を出す (SQLite の sqlite3SubqueryColumnTypes)。
-    const type = declared && columnAffinity(declared) === c.affinity ? declared : c.affinity === null ? "" : AFFINITY_NAMES[c.affinity];
+    const numeric = c.affinity !== null && c.affinity !== "TEXT" && c.affinity !== "BLOB";
+    const type = declared && (declared === "NUM" ? numeric : columnAffinity(declared) === c.affinity) ? declared : c.affinity === null ? "" : AFFINITY_NAMES[c.affinity];
     return { name: c.name, type };
   });
 }
@@ -92,6 +93,7 @@ function declaredType(plan: LogicalPlan, index: number): string | undefined {
       return c?.columnId === 0 ? "INTEGER" : plan.table.columns.find((t) => t.columnId === c?.columnId)?.declaredType;
     }
     case "values":
+      return plan.rows.length > 1 && isCast(plan, index) ? "NUM" : undefined;
     case "empty":
       return undefined;
     case "project":
@@ -105,6 +107,8 @@ function declaredType(plan: LogicalPlan, index: number): string | undefined {
       return index < width ? declaredType(plan.left, index) : declaredType(plan.right, index - width);
     }
     case "compound":
+      // 最初の項が数への CAST なら、他の項の値は変換されないので、SQLite は NUM と出す。
+      return isCast(plan.left, index) ? "NUM" : declaredType(plan.left, index);
     case "semi_join":
       return declaredType(plan.left, index);
     case "window":
@@ -115,5 +119,23 @@ function declaredType(plan: LogicalPlan, index: number): string | undefined {
     case "distinct":
     case "subquery_scan":
       return declaredType(plan.input, index);
+  }
+}
+
+/** SELECT か VALUES の、index 番目に書いた式が CAST か。複合 SELECT なら、最初の項について答える。 */
+function isCast(plan: LogicalPlan, index: number): boolean {
+  switch (plan.kind) {
+    case "project":
+      return plan.exprs[index]?.kind === "cast";
+    case "values":
+      return plan.rows[0]?.[index]?.kind === "cast";
+    case "compound":
+      return isCast(plan.left, index);
+    case "sort":
+    case "limit":
+    case "distinct":
+      return isCast(plan.input, index);
+    default:
+      return false;
   }
 }
