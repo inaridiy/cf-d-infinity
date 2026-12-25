@@ -39,7 +39,7 @@ import { isSelectivePlan, keepNestedForLookup, passCorrelatedLookup } from "./co
 import { foldInSubquery } from "./constant-rows";
 import { passDecorrelate } from "./decorrelate";
 import { passRecursiveJoinOrder } from "./recursive-join-order";
-import { passFlatten, through } from "./flatten";
+import { mapInputCols, passFlatten, through } from "./flatten";
 import {
   colRefOfOutput,
   mapRecursive,
@@ -747,16 +747,107 @@ function identityMap(width: number): Map<number, number> {
   return m;
 }
 
+/**
+ * 何か所かで読む CTE (Shared) の、覚える列を決めるための状態。1 つの計画の刈り込みの間だけ使う。
+ *
+ * 不変条件: 同じ CTE の節は、全部が同じ中身と同じ列を持つ (どの参照が先に走っても、覚えた行をどの参照も読める)。
+ * 覚える列は、どれかの参照が読む列の和にする。参照ごとの読む列は、上から下へ刈り込みを進めて初めて分かるので、
+ * 同じ計画を何度か辿る:
+ * - plain: 普通の刈り込み。列の決まっていない Shared があったことだけを覚える (無ければ、これで終わり)
+ * - census: Shared ごとに、この計画にある参照の番号 (Shared.ref) を集める。束縛した参照 (Shared.uses) が全部ここに
+ *   揃っている CTE だけ、列を決める。揃っていない CTE (別に計画する部分にも参照がある。UPDATE の SET の式など) は、
+ *   その部分が何を読むかをここからは知れないので、全部の列を覚えたままにする
+ * - needs: 参照ごとの読む列を集めて和を取る。中身は、その和で刈って辿る (中にある別の Shared の読む列が決まる)。
+ *   和が増えなくなるまで繰り返す
+ * - apply: 最初に出会った参照の中身を和で刈り、同じ CTE のほかの参照にも、その同じ中身と列の対応を使う
+ */
+interface SharedColumns {
+  phase: "plain" | "census" | "needs" | "apply";
+  undecided: boolean;
+  readonly refs: Map<number, Set<number>>;
+  readonly complete: Set<number>;
+  readonly needs: Map<number, Set<number>>;
+  grew: boolean;
+  readonly decided: Map<number, { readonly input: LogicalPlan; readonly indexMap: Map<number, number>; readonly columns: readonly number[] }>;
+}
+
+const pruneAll = (plan: LogicalPlan, ctx: SharedColumns): LogicalPlan => prunePlan(plan, fullColSet(plan.schema.length), ctx).plan;
+
+function pruneShared(
+  plan: Extract<LogicalPlan, { kind: "shared" }>,
+  needed: Set<number>,
+  ctx: SharedColumns,
+): { plan: LogicalPlan; indexMap: Map<number, number> } {
+  const width = plan.schema.length;
+  const whole = () => ({ plan: { ...plan, input: pruneAll(plan.input, ctx) }, indexMap: identityMap(width) });
+  // 列を決めた後の節 (副問い合わせを計画し直すときなど) は、中だけを刈る。
+  if (plan.columns || plan.ref === undefined || !plan.uses) return whole();
+  switch (ctx.phase) {
+    case "plain":
+      ctx.undecided = true;
+      return whole();
+    case "census": {
+      const refs = ctx.refs.get(plan.key) ?? new Set<number>();
+      ctx.refs.set(plan.key, refs.add(plan.ref));
+      if (refs.size === plan.uses.count) ctx.complete.add(plan.key);
+      return whole();
+    }
+    case "needs": {
+      if (!ctx.complete.has(plan.key)) return whole();
+      const union = ctx.needs.get(plan.key) ?? new Set<number>();
+      ctx.needs.set(plan.key, union);
+      for (const i of needed) {
+        if (i < 0 || i >= width || union.has(i)) continue;
+        union.add(i);
+        ctx.grew = true;
+      }
+      prunePlan(plan.input, new Set(union), ctx);
+      return { plan, indexMap: identityMap(width) };
+    }
+    case "apply": {
+      if (!ctx.complete.has(plan.key)) return whole();
+      let decided = ctx.decided.get(plan.key);
+      if (!decided) {
+        const res = prunePlan(plan.input, new Set(ctx.needs.get(plan.key)), ctx);
+        const columns: number[] = res.plan.schema.map(() => -1);
+        for (const [from, to] of res.indexMap) if (to < columns.length && columns[to] === -1) columns[to] = from;
+        decided = { input: res.plan, indexMap: res.indexMap, columns };
+        ctx.decided.set(plan.key, decided);
+      }
+      return { plan: { ...plan, input: decided.input, columns: decided.columns, schema: decided.input.schema }, indexMap: decided.indexMap };
+    }
+  }
+}
+
+/**
+ * 式が読む入力の列を out に足す。相関副問い合わせの中から入力の行を指す参照 (入れ子の深さと同じ outerDepth の列) も含む。
+ * 刈り込みは、これで集めた列だけを残す。相関副問い合わせを持つ式の下でも、読まない列は落ちる。
+ */
+function collectInputCols(expr: BoundExpr, out: Set<number>): void {
+  if (!exprHasCorrelatedSubquery(expr)) return collectColRefs(expr, out);
+  mapInputCols(expr, (col) => (out.add(col.index), col));
+}
+
+/** 式が読む入力の列の位置を書き換える。相関副問い合わせの中の参照も書き換える。 */
+function remapInputCols(expr: BoundExpr, remap: (index: number) => number): BoundExpr {
+  if (!exprHasCorrelatedSubquery(expr)) return remapExprCols(expr, remap);
+  return mapInputCols(expr, (col) => {
+    const to = remap(col.index);
+    return to === col.index ? col : { ...col, index: to };
+  });
+}
+
 function prunePlan(
   plan: LogicalPlan,
   needed: Set<number>,
+  ctx: SharedColumns,
 ): { plan: LogicalPlan; indexMap: Map<number, number> } {
-  const pruneSub = (e: BoundExpr) => mapExprSubqueries(e, passColumnPruning);
+  const pruneSub = (e: BoundExpr) => mapExprSubqueries(e, (q) => pruneAll(q, ctx));
 
   switch (plan.kind) {
     case "scan": {
       const keepSet = new Set<number>(needed);
-      for (const p of plan.predicates) collectColRefs(p, keepSet);
+      for (const p of plan.predicates) collectInputCols(p, keepSet);
       const keptIndices = [...keepSet].filter((i) => i >= 0 && i < plan.columns.length).sort((a, b) => a - b);
       const indexMap = new Map<number, number>();
       const newCols: ScanColumnSpec[] = [];
@@ -768,7 +859,7 @@ function prunePlan(
         newSchema.push(plan.schema[oldIdx]!);
       }
       const newPreds = plan.predicates.map((p) =>
-        remapExprCols(pruneSub(p), (i) => indexMap.get(i) ?? i),
+        remapInputCols(pruneSub(p), (i) => indexMap.get(i) ?? i),
       );
       return {
         plan: { ...plan, columns: newCols, predicates: newPreds, schema: newSchema },
@@ -778,12 +869,10 @@ function prunePlan(
 
     case "filter": {
       const pred = pruneSub(plan.predicate);
-      const childNeeded = exprHasCorrelatedSubquery(pred)
-        ? fullColSet(plan.input.schema.length)
-        : new Set<number>(needed);
-      collectColRefs(pred, childNeeded);
-      const childRes = prunePlan(plan.input, childNeeded);
-      const remappedPred = remapExprCols(pred, (i) => childRes.indexMap.get(i) ?? i);
+      const childNeeded = new Set<number>(needed);
+      collectInputCols(pred, childNeeded);
+      const childRes = prunePlan(plan.input, childNeeded, ctx);
+      const remappedPred = remapInputCols(pred, (i) => childRes.indexMap.get(i) ?? i);
       return {
         plan: {
           ...plan,
@@ -801,12 +890,11 @@ function prunePlan(
         .filter((i) => i >= 0 && i < exprs.length)
         .sort((a, b) => a - b);
       const keptExprs = keptIndices.map((i) => exprs[i]!);
-      const hasCorr = keptExprs.some(exprHasCorrelatedSubquery);
-      const childNeeded = hasCorr ? fullColSet(plan.input.schema.length) : new Set<number>();
-      for (const e of keptExprs) collectColRefs(e, childNeeded);
-      const childRes = prunePlan(plan.input, childNeeded);
+      const childNeeded = new Set<number>();
+      for (const e of keptExprs) collectInputCols(e, childNeeded);
+      const childRes = prunePlan(plan.input, childNeeded, ctx);
       const remappedExprs = keptExprs.map((e) =>
-        remapExprCols(e, (i) => childRes.indexMap.get(i) ?? i),
+        remapInputCols(e, (i) => childRes.indexMap.get(i) ?? i),
       );
       const newSchema = keptIndices.map((i) => plan.schema[i]!);
       const outMap = new Map<number, number>();
@@ -827,12 +915,8 @@ function prunePlan(
     case "join": {
       const cond = plan.condition ? pruneSub(plan.condition) : undefined;
       const leftWidth = plan.left.schema.length;
-      const rightWidth = plan.right.schema.length;
-      const allNeeded =
-        cond && exprHasCorrelatedSubquery(cond)
-          ? fullColSet(leftWidth + rightWidth)
-          : new Set<number>(needed);
-      if (cond) collectColRefs(cond, allNeeded);
+      const allNeeded = new Set<number>(needed);
+      if (cond) collectInputCols(cond, allNeeded);
 
       const leftNeeded = new Set<number>();
       const rightNeeded = new Set<number>();
@@ -841,8 +925,8 @@ function prunePlan(
         else rightNeeded.add(i - leftWidth);
       }
 
-      const leftRes = prunePlan(plan.left, leftNeeded);
-      const rightRes = prunePlan(plan.right, rightNeeded);
+      const leftRes = prunePlan(plan.left, leftNeeded, ctx);
+      const rightRes = prunePlan(plan.right, rightNeeded, ctx);
       const newLeftWidth = leftRes.plan.schema.length;
       const combinedMap = new Map<number, number>();
       for (const [oldI, newI] of leftRes.indexMap) combinedMap.set(oldI, newI);
@@ -850,7 +934,7 @@ function prunePlan(
         combinedMap.set(leftWidth + oldR, newLeftWidth + newR);
       }
       const remappedCond = cond
-        ? remapExprCols(cond, (i) => combinedMap.get(i) ?? i)
+        ? remapInputCols(cond, (i) => combinedMap.get(i) ?? i)
         : undefined;
       return {
         plan: {
@@ -868,17 +952,13 @@ function prunePlan(
       const groupBy = plan.groupBy.map(pruneSub);
       const aggregates = plan.aggregates.map((a) => mapAggCallExprs(a, pruneSub));
       const bareExprs = plan.bareExprs.map(pruneSub);
-      const hasCorr =
-        groupBy.some(exprHasCorrelatedSubquery) ||
-        aggregates.some((a) => aggCallExprs(a).some(exprHasCorrelatedSubquery)) ||
-        bareExprs.some(exprHasCorrelatedSubquery);
-      const childNeeded = hasCorr ? fullColSet(plan.input.schema.length) : new Set<number>();
-      for (const g of groupBy) collectColRefs(g, childNeeded);
-      for (const a of aggregates) for (const e of aggCallExprs(a)) collectColRefs(e, childNeeded);
-      for (const b of bareExprs) collectColRefs(b, childNeeded);
+      const childNeeded = new Set<number>();
+      for (const g of groupBy) collectInputCols(g, childNeeded);
+      for (const a of aggregates) for (const e of aggCallExprs(a)) collectInputCols(e, childNeeded);
+      for (const b of bareExprs) collectInputCols(b, childNeeded);
 
-      const childRes = prunePlan(plan.input, childNeeded);
-      const remap = (e: BoundExpr) => remapExprCols(e, (i) => childRes.indexMap.get(i) ?? i);
+      const childRes = prunePlan(plan.input, childNeeded, ctx);
+      const remap = (e: BoundExpr) => remapInputCols(e, (i) => childRes.indexMap.get(i) ?? i);
       return {
         plan: {
           ...plan,
@@ -893,14 +973,12 @@ function prunePlan(
 
     case "sort": {
       const orderBy = plan.orderBy.map((o) => ({ ...o, expr: pruneSub(o.expr) }));
-      const childNeeded = orderBy.some((o) => exprHasCorrelatedSubquery(o.expr))
-        ? fullColSet(plan.input.schema.length)
-        : new Set<number>(needed);
-      for (const o of orderBy) collectColRefs(o.expr, childNeeded);
-      const childRes = prunePlan(plan.input, childNeeded);
+      const childNeeded = new Set<number>(needed);
+      for (const o of orderBy) collectInputCols(o.expr, childNeeded);
+      const childRes = prunePlan(plan.input, childNeeded, ctx);
       const remappedOrder = orderBy.map((o) => ({
         ...o,
-        expr: remapExprCols(o.expr, (i) => childRes.indexMap.get(i) ?? i),
+        expr: remapInputCols(o.expr, (i) => childRes.indexMap.get(i) ?? i),
       }));
       return {
         plan: { ...plan, input: childRes.plan, orderBy: remappedOrder, schema: childRes.plan.schema },
@@ -909,7 +987,7 @@ function prunePlan(
     }
 
     case "limit": {
-      const childRes = prunePlan(plan.input, needed);
+      const childRes = prunePlan(plan.input, needed, ctx);
       return {
         plan: {
           ...plan,
@@ -923,7 +1001,7 @@ function prunePlan(
     }
 
     case "distinct": {
-      const childRes = prunePlan(plan.input, fullColSet(plan.input.schema.length));
+      const childRes = prunePlan(plan.input, fullColSet(plan.input.schema.length), ctx);
       return {
         plan: { ...plan, input: childRes.plan, schema: childRes.plan.schema },
         indexMap: childRes.indexMap,
@@ -931,20 +1009,20 @@ function prunePlan(
     }
 
     case "compound": {
-      const leftRes = prunePlan(plan.left, fullColSet(plan.left.schema.length));
-      const rightRes = prunePlan(plan.right, fullColSet(plan.right.schema.length));
+      const leftRes = prunePlan(plan.left, fullColSet(plan.left.schema.length), ctx);
+      const rightRes = prunePlan(plan.right, fullColSet(plan.right.schema.length), ctx);
       return {
         plan: { ...plan, left: leftRes.plan, right: rightRes.plan },
         indexMap: identityMap(plan.schema.length),
       };
     }
 
-    // 参照ごとに要る列が違っても、覚える行は 1 つなので、列は刈らない。
+    // 参照ごとに要る列が違っても、覚える行は 1 つなので、どれかの参照が読む列を残す。
     case "shared":
-      return { plan: { ...plan, input: passColumnPruning(plan.input) }, indexMap: new Map(plan.schema.map((_, i) => [i, i])) };
+      return pruneShared(plan, needed, ctx);
 
     case "subquery_scan": {
-      const childRes = prunePlan(plan.input, needed);
+      const childRes = prunePlan(plan.input, needed, ctx);
       return {
         plan: {
           ...plan,
@@ -960,23 +1038,20 @@ function prunePlan(
       const condition = plan.condition ? pruneSub(plan.condition) : undefined;
       const width = plan.input.schema.length;
       const used = new Set<number>(needed);
-      if (condition) {
-        if (exprHasCorrelatedSubquery(condition)) for (const i of fullColSet(plan.schema.length)) used.add(i);
-        collectColRefs(condition, used);
-      }
-      const inputNeeded = args.some(exprHasCorrelatedSubquery) ? fullColSet(width) : new Set([...used].filter((i) => i >= 0 && i < width));
-      for (const a of args) collectColRefs(a, inputNeeded);
-      const childRes = prunePlan(plan.input, inputNeeded);
+      if (condition) collectInputCols(condition, used);
+      const inputNeeded = new Set([...used].filter((i) => i >= 0 && i < width));
+      for (const a of args) collectInputCols(a, inputNeeded);
+      const childRes = prunePlan(plan.input, inputNeeded, ctx);
       const kept = plan.columns.map((_, i) => i).filter((i) => used.has(width + i));
       const indexMap = new Map(childRes.indexMap);
       kept.forEach((i, at) => indexMap.set(width + i, childRes.plan.schema.length + at));
-      const remapIn = (e: BoundExpr) => remapExprCols(e, (i) => childRes.indexMap.get(i) ?? i);
+      const remapIn = (e: BoundExpr) => remapInputCols(e, (i) => childRes.indexMap.get(i) ?? i);
       return {
         plan: {
           ...plan,
           input: childRes.plan,
           args: args.map(remapIn),
-          ...(condition ? { condition: remapExprCols(condition, (i) => indexMap.get(i) ?? i) } : {}),
+          ...(condition ? { condition: remapInputCols(condition, (i) => indexMap.get(i) ?? i) } : {}),
           columns: kept.map((i) => plan.columns[i]!),
           schema: [...childRes.plan.schema, ...kept.map((i) => plan.schema[width + i]!)],
         },
@@ -997,7 +1072,7 @@ function prunePlan(
     case "recursive":
       // 列は展開と重複の判定に使うので、上が読まなくても全部残す。
       return {
-        plan: mapRecursive<LogicalPlan>(plan, passColumnPruning, pruneSub),
+        plan: mapRecursive<LogicalPlan>(plan, (p) => pruneAll(p, ctx), pruneSub),
         indexMap: identityMap(plan.schema.length),
       };
 
@@ -1005,23 +1080,23 @@ function prunePlan(
       const leftWidth = plan.left.schema.length;
       const leftNeeded = new Set<number>([...needed].filter((i) => i >= 0 && i < leftWidth));
       const rightNeeded = new Set<number>();
-      for (const k of plan.leftKeys) collectColRefs(k, leftNeeded);
-      for (const k of plan.rightKeys) collectColRefs(k, rightNeeded);
+      for (const k of plan.leftKeys) collectInputCols(k, leftNeeded);
+      for (const k of plan.rightKeys) collectInputCols(k, rightNeeded);
       if (plan.residual) {
         const refs = new Set<number>();
-        collectColRefs(plan.residual, refs);
+        collectInputCols(plan.residual, refs);
         for (const i of refs) {
           if (i < leftWidth) leftNeeded.add(i);
           else rightNeeded.add(i - leftWidth);
         }
       }
-      const leftRes = prunePlan(plan.left, leftNeeded);
-      const rightRes = prunePlan(plan.right, rightNeeded);
+      const leftRes = prunePlan(plan.left, leftNeeded, ctx);
+      const rightRes = prunePlan(plan.right, rightNeeded, ctx);
       const newLeftWidth = leftRes.plan.schema.length;
-      const remapL = (e: BoundExpr) => remapExprCols(e, (i) => leftRes.indexMap.get(i) ?? i);
-      const remapR = (e: BoundExpr) => remapExprCols(e, (i) => rightRes.indexMap.get(i) ?? i);
+      const remapL = (e: BoundExpr) => remapInputCols(e, (i) => leftRes.indexMap.get(i) ?? i);
+      const remapR = (e: BoundExpr) => remapInputCols(e, (i) => rightRes.indexMap.get(i) ?? i);
       const residual = plan.residual
-        ? remapExprCols(plan.residual, (i) =>
+        ? remapInputCols(plan.residual, (i) =>
             i < leftWidth
               ? (leftRes.indexMap.get(i) ?? i)
               : newLeftWidth + (rightRes.indexMap.get(i - leftWidth) ?? i - leftWidth),
@@ -1046,13 +1121,11 @@ function prunePlan(
       const calls = plan.calls.map((c) => mapWindowCallExprs(c, pruneSub));
       const inputWidth = plan.input.schema.length;
       const exprs = calls.flatMap(windowCallExprs);
-      const childNeeded = exprs.some(exprHasCorrelatedSubquery)
-        ? fullColSet(inputWidth)
-        : new Set<number>([...needed].filter((i) => i >= 0 && i < inputWidth));
-      for (const e of exprs) collectColRefs(e, childNeeded);
-      const childRes = prunePlan(plan.input, childNeeded);
+      const childNeeded = new Set<number>([...needed].filter((i) => i >= 0 && i < inputWidth));
+      for (const e of exprs) collectInputCols(e, childNeeded);
+      const childRes = prunePlan(plan.input, childNeeded, ctx);
       const newInputWidth = childRes.plan.schema.length;
-      const remap = (e: BoundExpr) => remapExprCols(e, (i) => childRes.indexMap.get(i) ?? i);
+      const remap = (e: BoundExpr) => remapInputCols(e, (i) => childRes.indexMap.get(i) ?? i);
       const indexMap = new Map<number, number>(childRes.indexMap);
       for (let k = 0; k < calls.length; k++) indexMap.set(inputWidth + k, newInputWidth + k);
       return {
@@ -1151,8 +1224,24 @@ function planHasCorrelatedCondition(plan: LogicalPlan): boolean {
   return false;
 }
 
-export function passColumnPruning(plan: LogicalPlan): LogicalPlan {
-  return prunePlan(plan, fullColSet(plan.schema.length)).plan;
+/**
+ * 使わない列を落とす。shareColumns が真なら、何か所かで読む CTE (Shared) の覚える列も決める (SharedColumns)。
+ * 決めるのは、ほかの書換えが全部済んだ後の 1 度だけにする (相関副問い合わせが結合になった後のほうが、読む列が少ない)。
+ */
+export function passColumnPruning(plan: LogicalPlan, shareColumns = true): LogicalPlan {
+  const ctx: SharedColumns = { phase: "plain", undecided: false, refs: new Map(), complete: new Set(), needs: new Map(), grew: false, decided: new Map() };
+  const plain = pruneAll(plan, ctx);
+  if (!ctx.undecided || !shareColumns) return plain;
+  ctx.phase = "census";
+  pruneAll(plan, ctx);
+  if (ctx.complete.size === 0) return plain;
+  ctx.phase = "needs";
+  do {
+    ctx.grew = false;
+    pruneAll(plan, ctx);
+  } while (ctx.grew);
+  ctx.phase = "apply";
+  return pruneAll(plan, ctx);
 }
 /** 論理計画に全最適化パスを適用して論理計画を返す (EXPLAIN / テスト用)。 */
 export function optimizeLogicalPlan(
@@ -1165,7 +1254,7 @@ export function optimizeLogicalPlan(
   const drawn = passVolatileSeek(passTieOrder(plan), evalCtx, foldParams);
   if (opts.disableOptimizations) return drawn;
   // 導出表と VIEW を外側の問い合わせに溶かす。後のパスは、書き下した問い合わせと同じ形を見る。
-  const flat = passFlatten(drawn, passColumnPruning);
+  const flat = passFlatten(drawn, (p) => passColumnPruning(p, false));
   let cur = passPredicatePushdown(passConstantFold(flat, evalCtx, foldParams));
   // 導出表の定数の列 (`'old' AS src`) への条件は、腕の中へ下りて初めて定数になる。決して成り立たない腕は、ここで落ちる。
   if (flat !== drawn) cur = passConstantFold(cur, evalCtx, foldParams);

@@ -278,6 +278,22 @@ export interface Stmt {
    * 返した行ごとの性質を確かめる: 1 列目の値 (その行の鍵) を `check` の `?1` に渡して求め直した値が、最後の列と同じである。
    */
   perRow?: { check: string };
+  /**
+   * 1 行を返し、その列が全部同じ値でなければならない文 (同じ CTE を何か所かで読んで数えたもの)。最初の列は SQLite とも比べる。
+   * narrow は同じ文で、CTE の中身の選択リストを、参照のどれかが読む列だけにしたもの。元の文が Region から受け取る値は、
+   * narrow より多くてはならない (どの参照も読まない列は、覚える行に入れない)。
+   */
+  sameColumns?: { narrow: string };
+  /**
+   * 外側の行に依らない副問い合わせ (中に、自分の行への相関副問い合わせを持つ) を、外側の行ごとに使う文。副問い合わせは
+   * 1 度だけ評価すれば足りるので、文の費用は、副問い合わせを除いた文 (outer) と、副問い合わせだけの文 (inner) の和を超えない。
+   */
+  once?: { outer: string; inner: string };
+  /**
+   * 外側の値との範囲で相関する副問い合わせ (tags の corr-range) を、定数の 1 に替えた文。費用が増える原因が、その副問い合わせか
+   * ほかの部分 (結合の順序、索引の選び方) かを分ける: これでも増えるなら、相関の範囲が原因ではない。
+   */
+  withoutRange?: string;
   tags: string[];
   draws: number[];
 }
@@ -293,6 +309,7 @@ const ALIASES = "abcdefghijklmnopqrstuvwxyz";
 class Gen {
   private aliasAt = 0;
   readonly tags = new Set<string>();
+  private readonly ranges: string[] = [];
   constructor(
     readonly d: Draws,
     readonly schema: Schema,
@@ -302,6 +319,12 @@ class Gen {
 
   alias(): string {
     return ALIASES[this.aliasAt++ % ALIASES.length]! + (this.aliasAt > ALIASES.length ? String(this.aliasAt) : "");
+  }
+  /** 外側の値との範囲で相関する副問い合わせ (条件か値)。書いた式を覚えておく (Stmt.withoutRange)。 */
+  range(tag: "corr-range" | "corr-range-only", sql: string): string {
+    this.tag(tag);
+    this.ranges.push(sql);
+    return sql;
   }
   tag(t: string) {
     this.tags.add(t);
@@ -440,8 +463,7 @@ class Gen {
     if (t.parent) {
       options.push(() => {
         const i = x();
-        this.tag("corr-range");
-        return `NOT EXISTS (SELECT 1 FROM ${t.name} ${i} WHERE ${i}.p = ${a}.p AND ${i}.c > ${a}.c)`;
+        return this.range("corr-range", `NOT EXISTS (SELECT 1 FROM ${t.name} ${i} WHERE ${i}.p = ${a}.p AND ${i}.c > ${a}.c)`);
       });
       options.push(() => {
         const i = x();
@@ -450,13 +472,11 @@ class Gen {
     }
     options.push(() => {
       const i = x();
-      this.tag("corr-range-only");
-      return `(SELECT count(*) FROM ${t.name} ${i} WHERE ${i}.c < ${a}.c) ${d.pick(["< 3", "= 0", ">= 5"])}`;
+      return this.range("corr-range-only", `(SELECT count(*) FROM ${t.name} ${i} WHERE ${i}.c < ${a}.c) ${d.pick(["< 3", "= 0", ">= 5"])}`);
     });
     options.push(() => {
       const i = x();
-      this.tag("corr-range-only");
-      return `EXISTS (SELECT 1 FROM ${t.name} ${i} WHERE ${i}.c > ${a}.c AND ${i}.c <= ${a}.c + 3)`;
+      return this.range("corr-range-only", `EXISTS (SELECT 1 FROM ${t.name} ${i} WHERE ${i}.c > ${a}.c AND ${i}.c <= ${a}.c + 3)`);
     });
     if (options.length === 0) return null;
     this.tag("subquery");
@@ -492,13 +512,11 @@ class Gen {
     }
     options.push(() => {
       const x = this.alias();
-      this.tag("corr-range");
-      return `(SELECT count(*) FROM ${t.name} ${x} WHERE ${x}.g = ${a}.g AND ${x}.c <= ${a}.c)`;
+      return this.range("corr-range", `(SELECT count(*) FROM ${t.name} ${x} WHERE ${x}.g = ${a}.g AND ${x}.c <= ${a}.c)`);
     });
     options.push(() => {
       const x = this.alias();
-      this.tag("corr-range-only");
-      return `(SELECT max(${x}.c) FROM ${t.name} ${x} WHERE ${x}.c < ${a}.c)`;
+      return this.range("corr-range-only", `(SELECT max(${x}.c) FROM ${t.name} ${x} WHERE ${x}.c < ${a}.c)`);
     });
     this.tag("subquery");
     return d.pick(options)();
@@ -925,16 +943,128 @@ class Gen {
     return { ...this.done(sql, "select", false), perRow: { check } };
   }
 
+  /**
+   * どの行を返すかが決まっていない CTE を、1 つの文の何か所かで読む。SQLite は 2 度以上読まれる CTE を 1 度だけ評価するので、
+   * どの参照も同じ行を見る: v の行は、v の中に自分と同じ鍵の行を持ち、鍵で自分と結合すれば 1 行ずつになる。
+   * 参照ごとに評価すると、読む列が違う参照は別の索引を読み、違う行を選ぶ。
+   */
+  cteTwice(): Stmt {
+    const d = this.d;
+    this.tag("cte-twice");
+    const t = this.anyTable();
+    const [x, y, z] = [this.alias(), this.alias(), this.alias()];
+    const n = 5 + d.int(28);
+    const where = d.pick(["", "", ` WHERE ${z}.c >= 0`, ` WHERE ${z}.v IS NOT NULL`]);
+    // 中身の中で終わる相関 (CTE の外には届かない)。行ごとの件数を付けた 1 ページ、子を持つ行だけの 1 ページ。
+    const inner = this.alias();
+    const counted = `(SELECT count(*) FROM ${t.name} ${inner} WHERE ${inner}.g = ${z}.g) AS cnt`;
+    const having = `EXISTS (SELECT 1 FROM ${t.name} ${inner} WHERE ${inner}.c = ${z}.c)`;
+    // COLS は中身の選択リスト、EXTRA は、どの参照も読まない列 (行ごとの件数)。
+    const [COLS, EXTRA] = ["\u0001", "\u0002"];
+    const body = d.pick([
+      () => `SELECT ${COLS} FROM ${t.name} ${z}${where} LIMIT ${n}`,
+      () => `SELECT ${COLS} FROM ${t.name} ${z}${where} LIMIT ${n} OFFSET ${d.int(40)}`,
+      () => `SELECT ${COLS} FROM ${t.name} ${z}${where} ORDER BY ${z}.${d.pick(["g", "s DESC"])} LIMIT ${n}`,
+      // 並べ替えが行を 1 つの順に決めない結合の上の LIMIT。
+      () => `SELECT ${COLS} FROM ${t.name} ${z} JOIN (SELECT 1 AS one) o ON o.one = 1${where} ORDER BY ${z}.g LIMIT ${n}`,
+      () => `SELECT ${COLS}${EXTRA} FROM ${t.name} ${z}${where} LIMIT ${n}`,
+      () => `SELECT ${COLS} FROM ${t.name} ${z} WHERE ${having} LIMIT ${n}`,
+      // 乱数の順。相関副問い合わせがあっても、1 度だけ評価する。
+      () => `SELECT ${COLS}${EXTRA} FROM ${t.name} ${z} ORDER BY random() LIMIT ${n}`,
+      () => `SELECT ${COLS} FROM ${t.name} ${z} WHERE ${having} ORDER BY random() LIMIT ${n}`,
+      // 同じ順位の行に番号を振る窓関数。
+      () => `SELECT * FROM (SELECT ${COLS}, row_number() OVER (PARTITION BY ${z}.c % 8 ORDER BY ${z}.g) AS r FROM ${t.name} ${z}${where}) WHERE r <= 2`,
+      () => `SELECT * FROM (SELECT ${COLS}, row_number() OVER (ORDER BY ${z}.s) AS r FROM ${t.name} ${z}${where}) WHERE r <= ${n}`,
+    ])();
+    const same = t.pkCols.map((c) => `${y}.${c} = ${x}.${c}`).join(" AND ");
+    // 片方の参照だけが、鍵のほかの列を読む (2 つの参照で、読む列が分かれる)。
+    const reads = `length(coalesce(${x}.w, '')) + length(coalesce(${x}.n, '')) >= 0`;
+    const statement = (cols: string, extra: string) =>
+      `WITH v AS (${body.replace(COLS, cols).replace(EXTRA, extra)}) SELECT (SELECT count(*) FROM v), ` +
+      `(SELECT count(*) FROM v ${x} WHERE ${reads} AND EXISTS (SELECT 1 FROM v ${y} WHERE ${same})), ` +
+      `(SELECT count(*) FROM v ${x} JOIN v ${y} ON ${same} WHERE ${reads})`;
+    const sql = statement(`${z}.*`, `, ${counted}`);
+    const narrow = statement([...new Set([...t.pkCols, "w", "n"])].map((c) => `${z}.${c}`).join(", "), "");
+    return { ...this.done(sql, "select", false), sameColumns: { narrow: this.done(narrow, "select", false).sql } };
+  }
+
+  /**
+   * 外側の行に依らない副問い合わせの中に、その副問い合わせ自身の行への相関副問い合わせを入れる (「組ごとの最新」を IN で
+   * 使う形など)。外側は熱い行の全部で、副問い合わせは外側の行に依らない。
+   */
+  nestedOnce(): Stmt {
+    const d = this.d;
+    this.tag("nested-once");
+    const t = this.anyTable();
+    const [a, b, e] = [this.alias(), this.alias(), this.alias()];
+    const hot = (x: string) => `${x}.c < 200`;
+    // b の行への相関。b の組 (g) の中で c が最大の行、同じ組に自分より後の行がある行、同じ組の行の数。
+    const latest = `${b}.c = (SELECT max(${e}.c) FROM ${t.name} ${e} WHERE ${hot(e)} AND ${e}.g = ${b}.g)`;
+    const later = `EXISTS (SELECT 1 FROM ${t.name} ${e} WHERE ${hot(e)} AND ${e}.g = ${b}.g AND ${e}.c > ${b}.c)`;
+    const many = `(SELECT count(*) FROM ${t.name} ${e} WHERE ${hot(e)} AND ${e}.g = ${b}.g) >= ${1 + d.int(3)}`;
+    const inside = d.pick([latest, later, many]);
+    const from = `FROM ${t.name} ${b} WHERE ${hot(b)} AND ${inside}`;
+    const cols = `${t.pkCols.map((c) => `${a}.${c}`).join(", ")}, ${a}.w`;
+    const [inner, use] = d.pick<() => [string, (sub: string) => string]>([
+      // 選択リストの値。
+      () => [`SELECT count(*) ${from}`, (sub) => `SELECT ${cols}, ${sub} FROM ${t.name} ${a} WHERE ${hot(a)}`],
+      // WHERE の比較の相手。
+      () => [`SELECT min(${b}.c) ${from}`, (sub) => `SELECT ${cols} FROM ${t.name} ${a} WHERE ${hot(a)} AND ${a}.c >= ${sub}`],
+      () => [`SELECT ${b}.c ${from}`, (sub) => `SELECT ${cols} FROM ${t.name} ${a} WHERE ${hot(a)} AND ${a}.c IN ${sub}`],
+      () => [`SELECT ${b}.g ${from}`, (sub) => `SELECT ${cols} FROM ${t.name} ${a} WHERE ${hot(a)} AND ${a}.g NOT IN ${sub}`],
+      () => [`SELECT 1 ${from}`, (sub) => `SELECT ${cols} FROM ${t.name} ${a} WHERE ${hot(a)} AND EXISTS ${sub}`],
+    ])();
+    const outer = `SELECT ${cols} FROM ${t.name} ${a} WHERE ${hot(a)}`;
+    return { ...this.done(use(`(${inner})`), "select", false), once: { outer, inner } };
+  }
+
+  /**
+   * 同じ形の副問い合わせを UPDATE の SET に置く。副問い合わせは書き換える表そのものを読むが、行に依らないので、SQLite は
+   * 書き換える前に 1 度だけ評価する。行ごとに評価すると、前の行の書込が見えて、行によって違う値になる。
+   */
+  nestedOnceUpdate(): Stmt {
+    const d = this.d;
+    this.tag("nested-once");
+    this.tag("update");
+    const t = this.anyTable();
+    const [b, e] = [this.alias(), this.alias()];
+    const hot = (x: string) => `${x}.c < 200`;
+    const inside = d.pick([
+      `${b}.c = (SELECT max(${e}.c) FROM ${t.name} ${e} WHERE ${hot(e)} AND ${e}.g = ${b}.g AND ${e}.v IS NOT NULL)`,
+      `EXISTS (SELECT 1 FROM ${t.name} ${e} WHERE ${hot(e)} AND ${e}.g = ${b}.g AND ${e}.c > ${b}.c AND ${e}.v IS NOT NULL)`,
+    ]);
+    const value = d.pick([`count(*)`, `count(${b}.v)`, `coalesce(sum(${b}.v), 0)`]);
+    const sub = `(SELECT ${value} FROM ${t.name} ${b} WHERE ${hot(b)} AND ${b}.v IS NOT NULL AND ${inside})`;
+    const set = d.pick([`v = ${sub}`, `v = coalesce(v, 0) + ${sub}`, `v = CASE WHEN ${sub} > ${d.int(4)} THEN NULL ELSE ${sub} END`]);
+    return this.done(`UPDATE ${t.name} SET ${set} WHERE c < 200`, "update", false);
+  }
+
   done(text: string, kind: Stmt["kind"], ordered: boolean, earlyStop?: Stmt["earlyStop"]): Stmt {
     // 手元の SQLite (3.51 系) は、WHERE の EXISTS を結合に直すとき OFFSET を読み飛ばさない誤りがある。その組合せは作らない。
     const sql = / EXISTS \(/.test(text) ? text.replace(/ OFFSET \d+$/, "") : text;
-    return { sql, kind, ordered, ...(earlyStop ? { earlyStop } : {}), tags: [...this.tags].sort(), draws: [...this.d.used] };
+    const withoutRange = this.ranges.reduce((s, range) => s.split(range).join("1"), sql);
+    return { sql, kind, ordered, ...(earlyStop ? { earlyStop } : {}), ...(withoutRange !== sql ? { withoutRange } : {}), tags: [...this.tags].sort(), draws: [...this.d.used] };
   }
 }
 
 /** 返す行が決まっていない導出表の上の、行ごとの値の文 (Stmt.perRow)。ほかの文とは別に作る (乱数の列を混ぜない)。 */
 export function generatePerRowStatement(d: Draws, schema: Schema, serial: number): Stmt {
   return new Gen(d, schema, serial).perRow();
+}
+
+/** どの行を返すかが決まっていない CTE を、何か所かで読む文 (Stmt.sameColumns)。 */
+export function generateCteTwiceStatement(d: Draws, schema: Schema, serial: number): Stmt {
+  return new Gen(d, schema, serial).cteTwice();
+}
+
+/** 外側の行に依らない副問い合わせの中に、相関副問い合わせを持つ文 (Stmt.once)。 */
+export function generateNestedOnceStatement(d: Draws, schema: Schema, serial: number): Stmt {
+  return new Gen(d, schema, serial).nestedOnce();
+}
+
+/** 同じ副問い合わせを SET に持ち、副問い合わせの読む表を書き換える UPDATE。 */
+export function generateNestedOnceUpdate(d: Draws, schema: Schema, serial: number): Stmt {
+  return new Gen(d, schema, serial).nestedOnceUpdate();
 }
 
 /** 文を 1 つ作る。serial は、新しく入れる行の鍵を文ごとに変えるための番号。 */

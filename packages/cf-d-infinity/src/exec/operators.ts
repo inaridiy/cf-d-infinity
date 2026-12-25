@@ -97,6 +97,8 @@ import { WindowOperator } from "./window";
 export interface UncorrelatedCacheEntry {
   readonly rows: SqlValue[][];
   readonly complete: boolean;
+  /** 何か所かで読む CTE の行なら、その行が持つ列 (`Shared.columns`)。 */
+  readonly columns?: readonly number[];
 }
 
 export interface ExecRuntime {
@@ -2480,7 +2482,7 @@ class StepCacheOperator implements BatchOperator {
   close(): void {}
 }
 
-/** 乱数を含む CTE の中身。最初に読まれたときに全部の行を作り、文の終わりまで覚える。 */
+/** 何か所かで読む CTE の中身 (plan.ts の Shared)。最初に読まれたときに全部の行を作り、文の終わりまで覚える。 */
 class SharedOperator implements BatchOperator {
   private cursor = 0;
   constructor(
@@ -2493,9 +2495,15 @@ class SharedOperator implements BatchOperator {
   async next(): Promise<Batch | null> {
     const cache = this.rt.uncorrelatedCache!;
     let entry = cache.get(this.plan.key);
+    const { columns } = this.plan;
     if (!entry) {
-      entry = { rows: await collectPlanRows(this.plan.input, this.rt), complete: true };
+      entry = { rows: await collectPlanRows(this.plan.input, this.rt), complete: true, columns };
       cache.set(this.plan.key, entry);
+    }
+    // 同じ CTE の節は同じ列を持つ (列の刈り込みが保つ)。破れていたら、違う列を読む前に止める。
+    const kept = entry.columns;
+    if (kept?.length !== columns?.length || kept?.some((c, i) => c !== columns![i])) {
+      throw new Error(`internal: references of a shared CTE keep different columns ([${kept ?? "all"}] and [${columns ?? "all"}])`);
     }
     const chunk = entry.rows.slice(this.cursor, this.cursor + DEFAULT_BATCH_SIZE);
     this.cursor += chunk.length;

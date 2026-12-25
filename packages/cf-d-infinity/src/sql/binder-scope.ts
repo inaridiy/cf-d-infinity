@@ -489,7 +489,26 @@ export function aggCallEquals(a: BoundAggCall, b: BoundAggCall): boolean {
   return a.args.every((arg, i) => exprEquals(arg, b.args[i]!));
 }
 
-/** Plan が外側スコープ参照を持つか判定 (相関サブクエリ検出)。 */
+/**
+ * 計画が、その計画の外の行を参照するか。副問い合わせの `correlated` は、これで決める (定義はここだけ)。
+ * 計画の中の副問い合わせが、計画の中の行を参照するだけ (相関が中で終わる) なら偽。「組ごとの最新の行」を選ぶ副問い合わせは、
+ * 中に自分の行への相関副問い合わせを持つが、外側の行には依らないので、1 度だけ評価すればよい。
+ * 式の中の副問い合わせを 1 段入るごとに、外側への深さは 1 つ深くなる。導出表は深さを変えない。
+ */
+export function planReachesOutside(plan: LogicalPlan, depth = 0): boolean {
+  let found = false;
+  mapPlanExprsAtDepth(plan, depth, (e) => {
+    found ||= someExpr(e, (n) => (n.kind === "col" ? (n.outerDepth ?? 0) > depth : "query" in n && planReachesOutside(n.query, depth + 1)));
+    return e;
+  });
+  return found;
+}
+
+/**
+ * 計画の式のどれかが、その式の置かれた行の外を見るか (exprHasOuterRef): 計画の外の行を参照する列か、相関副問い合わせを持つ。
+ * 計画の中の行だけを参照する相関副問い合わせ (行ごとに評価するもの) があっても真になるので、planReachesOutside より広い。
+ * 「計画が外の行に依るか」だけを知りたいなら planReachesOutside を使う。
+ */
 export function planHasOuterRef(plan: LogicalPlan): boolean {
   switch (plan.kind) {
     case "scan":
@@ -1190,7 +1209,7 @@ function bindExprNode(
           kind: "exists_subquery",
           query: subPlan,
           negated: false,
-          correlated: planHasOuterRef(subPlan),
+          correlated: planReachesOutside(subPlan),
         };
       }
       if (kws[0] === "NOT") {
@@ -1571,7 +1590,7 @@ function bindInRhs(
         expr: left,
         query: subPlan,
         negated,
-        correlated: planHasOuterRef(subPlan),
+        correlated: planReachesOutside(subPlan),
         rhsAffinity: rhs.affinity,
         rhsCollation: rhs.collation,
       };
@@ -1598,7 +1617,7 @@ function bindInRhs(
       expr: left,
       query: subPlan,
       negated,
-      correlated: planHasOuterRef(subPlan),
+      correlated: planReachesOutside(subPlan),
       rhsAffinity: col.affinity,
       rhsCollation: { collation: col.collation, explicit: false },
     };

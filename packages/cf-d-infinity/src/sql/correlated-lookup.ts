@@ -203,7 +203,8 @@ export function passCorrelatedLookup(plan: LogicalPlan): LogicalPlan {
 /** 行ごとの評価は 1 行ずつ往復するので、これより多い外側は、内側を 1 度に読んで集約するほうに任せる。 */
 const NESTED_LOOKUP_MAX_OUTER_ROWS = 8;
 
-function outerRowBound(plan: LogicalPlan): number {
+/** 計画の出す行の数の上限。主キーか一意索引の等値で決まる走査、LIMIT、GROUP BY のない集約から分かる。分からなければ Infinity。 */
+export function outerRowBound(plan: LogicalPlan): number {
   switch (plan.kind) {
     case "scan":
       return pointRowBound(plan) ?? Infinity;

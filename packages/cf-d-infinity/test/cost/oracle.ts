@@ -14,7 +14,7 @@ import { UnsupportedError } from "../../src/errors";
 import { SqliteOracle } from "../oracle/sqlite-oracle";
 import { InMemTxnClient, buildRandomRegionSpans } from "../sim/inmem-txn";
 import { SeededRng } from "../sim/virtual-runtime";
-import { Draws, ddlOf, generatePerRowStatement, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
+import { Draws, ddlOf, generateCteTwiceStatement, generateNestedOnceStatement, generateNestedOnceUpdate, generatePerRowStatement, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
 import { CostBed, answerDiff, sqliteVerdict, type Layout, type Measure, type Mode, type Outcome } from "./harness";
 
 export interface Options {
@@ -32,7 +32,7 @@ export interface Options {
 
 export const DEFAULTS: Options = { statements: 60, rows: 300, txnStatements: 100, shrink: true };
 
-export type Kind = "answer" | "refused" | "rows-grow" | "rpcs-grow" | "rows-over" | "held-over" | "txn-answer" | "txn-cost";
+export type Kind = "answer" | "refused" | "rows-grow" | "rpcs-grow" | "rows-over" | "held-over" | "columns-over" | "once-over" | "txn-answer" | "txn-cost";
 
 export interface Finding {
   kind: Kind;
@@ -134,7 +134,9 @@ export const KNOWN: Record<string, string> = {
  * 決められない検出で、下の書換えのどれかが直す。全部の書換えが入れば、ここは空になる。
  */
 export const PENDING: Record<string, string> = {
-  "other:*": "内部結合の順序 (絞れる表から読み始める)。表の統計がないので、まだ入れていない",
+  "other:*":
+    "表の統計がないので、まだ入れていない選び方。内部結合の順序 (絞れる表から読み始める) と、2 つの索引が使えるときの選び方 " +
+    "(当たりの多い列の等値より、ORDER BY の順に読めて範囲で絞れる索引)。再現は test/open/cost-index-access.test.ts",
 };
 const known = (cause: string) => cause in KNOWN || cause in PENDING || ("other:*" in PENDING && cause.startsWith("other:"));
 /**
@@ -142,8 +144,10 @@ const known = (cause: string) => cause in KNOWN || cause in PENDING || ("other:*
  * - 行ごとの副問い合わせの評価が直列に並ぶ形。費用は増えないが、往復が外側の行の数だけ続く。
  * - key-order-own-writes: 主キーの範囲と順を slot ごとに読む文 (test/pk-order.test.ts) は、取引が同じ範囲に書いた後は
  *   Coprocessor を使えず、Worker が表を読んで自分の書込を重ねる。再現は test/open/key-order-own-writes.test.ts。
+ * - order-ties: 索引の順に読んで LIMIT で止まる文も同じ。取引が索引の同じ範囲に書いた後は、Worker が索引を読み切る
+ *   (seed 173: 単独 8 行が、取引の中で 208 行)。上限の検査は test/open/reads-after-own-writes.test.ts。
  */
-const KNOWN_TXN = new Set(["correlated-range", "other:subquery", "other:sub-in-select", "other:sub-in-set", "key-order-own-writes"]);
+const KNOWN_TXN = new Set(["correlated-range", "other:subquery", "other:sub-in-select", "other:sub-in-set", "key-order-own-writes", "order-ties"]);
 /** D∞ の計画が、表を slot ごとの区間 (100 以上の区間) で読むか。 */
 const readsSlotRuns = (plan: string) => /CoprocessorScan\(tbl:.*spans=\d{3,}\)/.test(plan);
 
@@ -152,7 +156,12 @@ const modeOf = (stmt: Stmt): Mode => (stmt.kind === "select" ? "auto" : "rollbac
 const statementAt = (schema: Schema, seed: number, index: number) => generateStatement(new Draws(new SeededRng(seed * 100_003 + index)), schema, index);
 /** 返す行が決まっていない導出表の上の、行ごとの値の文。ほかの文の乱数と混ぜないので、足しても元の文の並びは変わらない。 */
 const perRowAt = (schema: Schema, seed: number, index: number) => generatePerRowStatement(new Draws(new SeededRng(seed * 100_019 + index + 5_000_000)), schema, index);
-/** seed ごとに流す、行ごとの値の文の数。 */
+/** 同じく、どの行を返すかが決まっていない CTE を何か所かで読む文。 */
+const cteTwiceAt = (schema: Schema, seed: number, index: number) => generateCteTwiceStatement(new Draws(new SeededRng(seed * 100_043 + index + 9_000_000)), schema, index);
+/** 外側の行に依らない副問い合わせの中に、相関副問い合わせを持つ文。 */
+const nestedOnceAt = (schema: Schema, seed: number, index: number) => generateNestedOnceStatement(new Draws(new SeededRng(seed * 100_057 + index + 13_000_000)), schema, index);
+const nestedOnceUpdateAt = (schema: Schema, seed: number, index: number) => generateNestedOnceUpdate(new Draws(new SeededRng(seed * 100_069 + index + 17_000_000)), schema, index);
+/** seed ごとに流す、行ごとの値の文と、CTE を何か所かで読む文の数 (それぞれ)。 */
 const PER_ROW_STATEMENTS = 12;
 
 interface Beds {
@@ -283,13 +292,37 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
   const beds = await buildBeds(schema, opts, layout, seed);
   try {
     // 行ごとの値の文。費用は数えず、答えの性質だけを、小さい表と大きい表で確かめる。
-    for (let index = 0; index < PER_ROW_STATEMENTS; index++) {
-      const stmt = perRowAt(schema, seed, index);
+    for (let index = 0; index < PER_ROW_STATEMENTS * 2; index++) {
+      const stmt = index % 2 ? cteTwiceAt(schema, seed, index) : perRowAt(schema, seed, index);
       for (const bed of [beds.small, beds.large]) {
         const got = await bed.measure(stmt.sql, "auto");
         const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "auto"), got.outcome, (sql, params) => bed.oracle.run(sql, params).rows);
-        if (diff) report.findings.push({ kind: "answer", cause: "per-row", seed, index, sql: stmt.sql, tags: stmt.tags, detail: `詰め物 ${bed.n} 行: ${diff}` });
+        if (diff) report.findings.push({ kind: "answer", cause: stmt.perRow ? "per-row" : "cte-twice", seed, index, sql: stmt.sql, tags: stmt.tags, detail: `詰め物 ${bed.n} 行: ${diff}` });
+        // 何か所かで読む CTE は、どの参照も読まない列を Region から受け取らない (中身に読む列だけを書いた文と同じ)。
+        if (!stmt.sameColumns || "error" in got.outcome) continue;
+        const narrow = await bed.measure(stmt.sameColumns.narrow, "auto");
+        if (got.received > narrow.received)
+          report.findings.push({ kind: "columns-over", cause: "cte-twice", seed, index, sql: stmt.sql, tags: stmt.tags, detail: `詰め物 ${bed.n} 行: 受け取った値 ${got.received} バイト、読む列だけを書いた文は ${narrow.received} バイト\n  ${stmt.sameColumns.narrow}` });
       }
+    }
+    // 外側の行に依らない副問い合わせは、中に相関副問い合わせがあっても、1 度だけ評価する。文の読む行と RPC は、
+    // 副問い合わせを除いた文と、副問い合わせだけの文の和を超えない。
+    for (let index = 0; index < PER_ROW_STATEMENTS; index++) {
+      const stmt = nestedOnceAt(schema, seed, index);
+      const bed = beds.small;
+      const got = await bed.measure(stmt.sql, "auto");
+      const at = { cause: "nested-once", seed, index, sql: stmt.sql, tags: stmt.tags };
+      const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "auto"), got.outcome);
+      if (diff) report.findings.push({ kind: "answer", ...at, detail: `詰め物 ${bed.n} 行: ${diff}` });
+      if ("error" in got.outcome) continue;
+      const outer = await bed.measure(stmt.once!.outer, "auto");
+      const inner = await bed.measure(stmt.once!.inner, "auto");
+      if (got.rows > outer.rows + inner.rows || got.rpcs > outer.rpcs + inner.rpcs)
+        report.findings.push({
+          kind: "once-over",
+          ...at,
+          detail: `読む行 ${got.rows} (外側 ${outer.rows} + 副問い合わせ ${inner.rows})、RPC ${got.rpcs} (外側 ${outer.rpcs} + 副問い合わせ ${inner.rpcs})\n  ${got.methods}`,
+        });
     }
     const clean: { stmt: Stmt; alone: Measure }[] = [];
     const shrunk = new Set<string>();
@@ -297,7 +330,12 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
       const stmt = statementAt(schema, seed, index);
       const res = await check(beds, stmt, schema);
       report.costs.push({ index, sql: stmt.sql, tags: stmt.tags, bounded: res.bounded, small: cost(res.small), ...(res.large ? { large: cost(res.large) } : {}) });
-      const cause = causeOf(stmt, res.plan);
+      let cause = causeOf(stmt, res.plan);
+      // 相関の範囲を定数に替えても費用が増えるなら、原因は相関の範囲ではない。文の形の分類 (other:*) に回す。
+      if (cause === "correlated-range" && stmt.withoutRange && res.problems.some((p) => p.kind === "rows-grow" || p.kind === "rpcs-grow")) {
+        const [small, large] = [await beds.small.measure(stmt.withoutRange, modeOf(stmt)), await beds.large.measure(stmt.withoutRange, modeOf(stmt))];
+        if (rowsGrow(small.rows, large.rows) || rpcsGrow(small.rpcs, large.rpcs)) cause = causeOf({ ...stmt, tags: stmt.tags.filter((t) => !t.startsWith("corr-range")) }, res.plan);
+      }
       for (const p of res.problems) {
         report.findings.push({ kind: p.kind, cause, seed, index, sql: stmt.sql, tags: stmt.tags, detail: `${p.detail}\n  SQLite: ${res.plan.join(" / ")}` });
         // 同じ種類・同じ原因の落ち方は、seed ごとに最初の 1 つだけを小さくする。
@@ -391,7 +429,7 @@ export async function runAnswers(seed: number, statements: number): Promise<stri
   const engine = new SqlEngine(client);
   const oracle = new SqliteOracle();
   const problems: string[] = [];
-  const both = async (stmt: Pick<Stmt, "sql" | "ordered" | "perRow">, label: string) => {
+  const both = async (stmt: Pick<Stmt, "sql" | "ordered" | "perRow" | "sameColumns">, label: string) => {
     let want: Outcome;
     let got: Outcome;
     try {
@@ -420,10 +458,17 @@ export async function runAnswers(seed: number, statements: number): Promise<stri
       const label = `seed ${seed} の ${index} 番目 (${index >= statements >> 1 ? "取引の中" : "単独"})`;
       // 5 文に 1 度、返す行が決まっていない導出表の上の、行ごとの値の文も流す。
       if (index % 5 === 4) await both(perRowAt(schema, seed, index), `${label} の行ごとの値`);
+      if (index % 5 === 2) await both(cteTwiceAt(schema, seed, index), `${label} の、何か所かで読む CTE`);
+      if (index % 5 === 3) await both(nestedOnceAt(schema, seed, index), `${label} の、相関を中に持つ副問い合わせ`);
       await both(stmt, label);
-      if (stmt.kind === "select") continue;
-      const table = /\b(?:INTO|UPDATE|FROM) (t[1-9])\b/.exec(stmt.sql)![1]!;
-      await both({ sql: `SELECT * FROM ${table} ORDER BY ${order(table)}`, ordered: true }, `${label} の後の ${table}`);
+      // 20 文に 1 度、行に依らない副問い合わせ (中に相関を持つ) を SET に置いた UPDATE。副問い合わせは、書き換える表を読む。
+      const writes = index % 20 === 9 ? [stmt, nestedOnceUpdateAt(schema, seed, index)] : [stmt];
+      if (writes.length > 1) await both(writes[1]!, `${label} の、相関を中に持つ副問い合わせの UPDATE`);
+      for (const w of writes) {
+        if (w.kind === "select") continue;
+        const table = /\b(?:INTO|UPDATE|FROM) (t[1-9])\b/.exec(w.sql)![1]!;
+        await both({ sql: `SELECT * FROM ${table} ORDER BY ${order(table)}`, ordered: true }, `${label} の後の ${table}`);
+      }
     }
     await both({ sql: seed % 2 ? "COMMIT" : "ROLLBACK", ordered: false }, "取引の終わり");
     for (const t of schema.tables) await both({ sql: `SELECT * FROM ${t.name} ORDER BY ${order(t.name)}`, ordered: true }, `最後の ${t.name}`);
@@ -431,4 +476,88 @@ export async function runAnswers(seed: number, statements: number): Promise<stri
     oracle.close();
   }
   return problems;
+}
+
+// ---- 自分の書込の後の読取 ----
+
+/** 取引の中の 1 文の検出。 */
+export interface OwnWriteFinding {
+  /** answer: SQLite と答えが違う。rows / rpcs: 単独のときより読む行・RPC が増える。exclude: 読み飛ばす鍵の一覧が大き過ぎる。 */
+  kind: "answer" | "rows" | "rpcs" | "exclude";
+  cause: string;
+  sql: string;
+  detail: string;
+}
+
+/** Coprocessor の 1 回の要求に載せてよい、読み飛ばす鍵の大きさ。超えるなら、今の読み方 (Worker が読んで重ねる) に戻る。 */
+export const EXCLUDE_BYTES_CAP = 256 << 10;
+
+/**
+ * 取引が書いた後の読取の、費用と答え。
+ *
+ * 取引の確定していない書込が読む範囲に掛かると、Region からは見えないので、今は Worker が自分で読んで書込を重ねる
+ * (Coprocessor を使わない)。直した後の形は: Region は書いた鍵を読み飛ばし、Worker が自分の行を足す。そのときの上限を、
+ * 先に検査にしておく。取引の中で流した文を、取引を確定した後に同じデータで単独に流し直して、比べる:
+ * - 読む行は、単独のときの行に、取引が書いた鍵の数を足した分まで (読み飛ばした分だけ、先へ読み進む)
+ * - RPC は、単独のときを超えない (自分の行は手元にあるので、減ることはある)
+ * - 読み飛ばす鍵の一覧は、1 回の要求で EXCLUDE_BYTES_CAP まで、取引が書いた鍵の大きさまで
+ * 答えは、同じ取引を流した SQLite と比べる。
+ *
+ * 単独の費用を取引の前に測ってはならない: 書込で当たる行が増えた文は、取引の中で正しく多く読む。
+ *
+ * 流し方: 生成した文のうち、単独で SQLite と同じ答えを返す SELECT を集める。取引を開き、生成した INSERT・UPDATE・DELETE を
+ * それぞれ 2 つまで流してから、集めた SELECT を順に流して測る。確定し、同じ SELECT を単独で流して測る。
+ */
+export async function runOwnWrites(seed: number, options: { statements?: number; rows?: number } = {}): Promise<{ findings: OwnWriteFinding[]; selects: number; staged: number }> {
+  const statements = options.statements ?? 80;
+  const schema = generateSchema(new Draws(new SeededRng(seed)));
+  const layout: Layout = (["dgu", "1R", "split"] as const)[seed % 3]!;
+  const bed = await CostBed.build(schema, options.rows ?? 300, layout, seed);
+  const findings: OwnWriteFinding[] = [];
+  try {
+    const selects: { stmt: Stmt; plan: string[] }[] = [];
+    const writes: Stmt[] = [];
+    for (let index = 0; index < statements; index++) {
+      const stmt = statementAt(schema, seed + 3_000_000, index);
+      const mode = modeOf(stmt);
+      const alone = await bed.measure(stmt.sql, mode);
+      if ("error" in alone.outcome || answerDiff(stmt, bed.sqlite(stmt.sql, mode), alone.outcome)) continue;
+      if (stmt.kind === "select") selects.push({ stmt, plan: bed.queryPlan(stmt.sql) });
+      else writes.push(stmt);
+    }
+    await bed.begin();
+    // INSERT・UPDATE・DELETE を、それぞれ 2 つまで。
+    const done = { insert: 0, update: 0, delete: 0 };
+    for (const stmt of writes) {
+      const kind = stmt.kind as keyof typeof done;
+      if (done[kind] >= 2) continue;
+      const got = await bed.measure(stmt.sql, "txn");
+      const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "txn"), got.outcome);
+      if (diff) findings.push({ kind: "answer", cause: "write", sql: stmt.sql, detail: diff });
+      done[kind]++;
+    }
+    const staged = bed.staged();
+    const inside: Measure[] = [];
+    for (const { stmt, plan } of selects) {
+      const got = await bed.measure(stmt.sql, "txn");
+      inside.push(got);
+      const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "txn"), got.outcome);
+      if (diff) findings.push({ kind: "answer", cause: causeOf(stmt, plan), sql: stmt.sql, detail: diff });
+    }
+    // 確定した後の同じデータで、単独に流す。
+    await bed.end("COMMIT");
+    for (const [i, { stmt, plan }] of selects.entries()) {
+      const got = inside[i]!;
+      const alone = await bed.measure(stmt.sql, "auto");
+      if ("error" in alone.outcome || "error" in got.outcome) continue;
+      const where = { cause: readsSlotRuns(await bed.explain(stmt.sql)) ? "key-order-own-writes" : causeOf(stmt, plan), sql: stmt.sql };
+      const numbers = `読む行 単独 ${alone.rows} → 取引 ${got.rows}、RPC ${alone.rpcs} (${alone.methods}) → ${got.rpcs} (${got.methods})、書いた鍵 ${staged.keys}`;
+      if (got.rows > alone.rows + staged.keys) findings.push({ kind: "rows", ...where, detail: numbers });
+      if (got.rpcs > alone.rpcs) findings.push({ kind: "rpcs", ...where, detail: numbers });
+      if (got.excludeBytes > Math.min(EXCLUDE_BYTES_CAP, staged.bytes)) findings.push({ kind: "exclude", ...where, detail: `読み飛ばす鍵 ${got.excludeBytes} バイト、書いた鍵 ${staged.bytes} バイト` });
+    }
+    return { findings, selects: selects.length, staged: staged.keys };
+  } finally {
+    bed.close();
+  }
 }

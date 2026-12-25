@@ -14,7 +14,7 @@ import { SqlError } from "../errors";
 import {
   BindState,
   bindExpr,
-  planHasOuterRef,
+  planReachesOutside,
   type BindExprOptions,
   type BindScope,
   subqueryScopes,
@@ -48,7 +48,7 @@ export function scalarSubquery(query: LogicalPlan, column?: number): Extract<Bou
   return {
     kind: "scalar_subquery",
     query: dropSortedSubtype(query),
-    correlated: planHasOuterRef(query),
+    correlated: planReachesOutside(query),
     outputAffinity: subqueryResultColumn(query, column).affinity,
     ...(column !== undefined ? { column } : {}),
   };
@@ -156,7 +156,7 @@ export function inRowSubquery(left: readonly BoundExpr[], query: LogicalPlan, ne
     const rhs = subqueryResultColumn(query, i);
     return { expr, rhsAffinity: rhs.affinity, rhsCollation: rhs.collation };
   });
-  return { kind: "in_subquery", ...first!, rest, query, negated, correlated: planHasOuterRef(query) };
+  return { kind: "in_subquery", ...first!, rest, query, negated, correlated: planReachesOutside(query) };
 }
 
 /** 行値を左辺に持つ `IN (…)` のリスト。各要素は同じ列数の行値でなければならない。 */

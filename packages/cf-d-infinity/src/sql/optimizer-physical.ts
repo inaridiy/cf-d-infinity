@@ -1137,8 +1137,10 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
     case "subquery_scan":
       return lowerToPhysical(plan.input, opts, underLimit);
 
-    case "shared":
-      return { ...plan, input: lowerToPhysical(plan.input, opts) };
+    case "shared": {
+      const { uses: _uses, ref: _ref, always: _always, ...shared } = plan;
+      return { ...shared, input: lowerToPhysical(plan.input, opts) };
+    }
 
     case "semi_join": {
       const { joinType, leftKeys, rightKeys, keyCollations, keyAffinities, schema } = plan;
