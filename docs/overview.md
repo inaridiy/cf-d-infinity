@@ -92,6 +92,12 @@ a `SAVEPOINT` outside a transaction opens one, and releasing it commits.
 - **Reads** see a snapshot at the transaction's read timestamp and take no locks. The Worker remembers every span it
   read, including empty ranges.
 - **Writes** are buffered in the Worker until commit, and the transaction keeps its own writes visible to itself.
+- **Reads by key** are kept by the transaction. A statement that fixes every column of the primary key or of a unique
+  index reads its row by key, and a later read of the same key in the same transaction is answered in the Worker
+  without an RPC: `SELECT … WHERE id = ?` followed by `UPDATE … WHERE id = ?` reads the row once. A read answered this
+  way is still validated at commit. The transaction keeps at most 1,024 keys and 1 MiB, and no value over 64 KiB; a
+  key it has dropped is read again. If the read timestamp has to move (the uncertainty window, see [Time](#time)),
+  everything read so far is first checked to be unchanged at the new timestamp, and the kept values are discarded.
 - **Commit** validates every span the transaction read. A version committed there after the read timestamp fails the
   commit (`ConflictError`), so no phantom gets through. Write intents and short-lived, persisted
   read intents are written only now. A read intent keeps other writers out of the span until the decision is known.
@@ -135,6 +141,9 @@ the Worker, pushing work down to the Regions (Tier 1):
 - **Coprocessor pushdown.** Filters without subqueries, projections, partial aggregates and top-N run inside the
   Region Durable Objects. Each Region returns pages of about 1 MiB.
 - **Indexes.** Point reads, range scans and index lookups use the primary key and secondary indexes in `public` state.
+  Inside a transaction that can write, a statement that reads at most 256 rows by key is not pushed down: the Worker
+  reads the keys itself, so that the transaction can use them again (see [Transactions](#transactions)). A column
+  value over 64 KiB then takes one more round trip, which a pushed-down read does not need.
 - **DML** writes the row together with every index entry in the same commit.
 
 The catalog snapshot is leased for 2 seconds (`PRODUCTION_CATALOG_LEASE_MS`; override with `DINF_CATALOG_LEASE_MS`). A
@@ -624,7 +633,7 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 | Nesting of one expression: parentheses, function calls, subqueries, `CASE` and prefix operators, plus chains of comparison, `IS`, `IN`, `LIKE`, `BETWEEN` and `COLLATE` (each link is one level) | 250 levels (`MAX_NESTING`) | `src/sql/parser.ts` |
 | Width, precision or result of one `printf()` / `format()` call | 16 Mi characters (`MAX_FIELD_CHARS`) | `src/sql/printf.ts` |
 | Result of one distributed query | 24 MiB (`MAX_RESULT_BYTES`) | `src/mpp/query-do.ts` |
-| Live rows of a Region that one split can move. A split runs inside one alarm invocation and needs about 4.2 requests (Region RPC and R2) per MiB of live rows; 10,000 subrequests per invocation allow about 2 GiB. A larger Region (possible when rows arrive faster than splits finish) fails to split, cools down and is retried hourly | about 2 GiB; the threshold itself is capped at 2 GiB (`MAX_SPLIT_THRESHOLD_BYTES`) | `src/split/split-policy.ts` |
+| Live rows of a Region that one split can move. A split runs inside one alarm invocation and needs about 4.2 requests (Region RPC and R2) per MiB of live rows; 10,000 subrequests per invocation allow about 2 GiB. A larger Region (possible when rows arrive faster than splits finish) fails to split, cools down and is retried hourly. On Workers Paid, raise `limits.subrequests` in the Wrangler configuration (up to 10,000,000) before a bulk load; the next bound is the 15 minutes one alarm may run | about 2 GiB with the default limit; the threshold itself is capped at 2 GiB (`MAX_SPLIT_THRESHOLD_BYTES`) | `src/split/split-policy.ts` |
 | One slot of one table within a Region. When a single slot holds more than 90% of the live bytes of a Region that must split (a table far larger than the number of slots times the threshold, or a composite primary key whose first column has few values), the Region is split inside the slot, and scans of that table are no longer pushed down: the Worker reads the rows | answers stay correct; cost grows | `src/split/boundary.ts`, `src/exec/operators.ts` |
 | WAL versions merged onto one Region's `.sst` during a distributed scan | 32 MiB; past it the task rebuilds the `.sst` once and fails if the merge is still too large | `src/mpp/r2-snapshot.ts`, `src/mpp/mpp-executor.ts` |
 | Distributed query timeout / one task attempt / attempts per task | 30 min / 5 min / 5 | `src/mpp/mpp-planner.ts` |
@@ -869,6 +878,15 @@ The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI
   `node scripts/sweep.mjs test/cost-oracle.test.ts 1 200`). The answers are compared with SQLite as well, on several
   Regions and inside transactions with uncommitted writes. The causes it found that are not fixed are named in
   `test/cost/oracle.ts` and reproduced in `test/open/cost-index-access.test.ts`.
+- **Round trips.** An ORM awaits each statement, so an interactive transaction takes (statements) × (sequential RPC
+  steps per statement) × (one round trip). `test/txn-round-trips.test.ts` fixes the steps of the common statement shapes
+  inside an open transaction: 2 for a first read, update or delete by a `TEXT` or composite primary key (the key's
+  index entry, then the row), 1 by an `INTEGER PRIMARY KEY`, 0 for a row the transaction has already read by key, and
+  1 for a single-row `INSERT` that fails on a conflict. The first read of a transaction that touches two Regions takes
+  one step more, because one Region fixes the read timestamp before the other is asked.
+  `test/point-read-serial.test.ts` runs such transactions concurrently under splits, lost RPCs and clock skew, and
+  replays the committed ones in commit order on SQLite; with a switch that leaves reads by key out of the read set, it
+  finds transactions that are not serializable.
 - **workerd.** The Durable Objects, alarms, R2 and Service Bindings are exercised on real workerd through Miniflare.
   `scripts/cloudflare-check.sh` deploys a throwaway Worker and runs a smoke test against it; it is run only when the
   owner asks.

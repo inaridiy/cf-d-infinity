@@ -81,6 +81,10 @@ export interface TxnFaults {
   keyOrderReadsUnrecorded?: boolean;
   /** 規則 5: 同じ読取の範囲を、答えを決めた最後の行の手前までしか載せない (1 行足りない)。 */
   keyOrderReadsShort?: boolean;
+  /** 規則 5: 点読取 (getPoint / batchGet) で渡した値のキーを、読取集合に載せない。 */
+  pointReadsUnrecorded?: boolean;
+  /** 規則 5: 取引が覚えていた値で答えた点読取を、読取集合に載せない (先読みした値は、最初に読んだときには載せていない)。 */
+  cachedPointReadsUnrecorded?: boolean;
 }
 
 export interface TxnServices {
@@ -509,7 +513,7 @@ class DistributedTxnHandle implements TxnHandle {
     this.pointCache.delete(id);
     this.pointCache.set(id, entry);
     // 覚えた値で答えても、読んだことは読取集合に残す。先読み (recordReadSpan: false) で覚えた値は、ここで初めて載る。
-    if (!entry.recorded && opts.recordReadSpan !== false) {
+    if (!entry.recorded && opts.recordReadSpan !== false && !this.services.faults?.cachedPointReadsUnrecorded) {
       this.handOver([point(key)], opts);
       entry.recorded = true;
     }
@@ -1032,6 +1036,7 @@ class DistributedTxnHandle implements TxnHandle {
 
   async getPoint(key: Uint8Array, opts: ReadOptions = {}) {
     this.checkOpen();
+    if (this.services.faults?.pointReadsUnrecorded) opts = { ...opts, recordReadSpan: false };
     const spans = normalize([point(key)]);
     const id = bytesToHex(key);
     const op = this.lastWrite.get(id);
@@ -1071,6 +1076,7 @@ class DistributedTxnHandle implements TxnHandle {
 
   async batchGet(keys: readonly Uint8Array[], opts: ReadOptions = {}) {
     this.checkOpen();
+    if (this.services.faults?.pointReadsUnrecorded) opts = { ...opts, recordReadSpan: false };
     const out: (Uint8Array | null)[] = new Array<Uint8Array | null>(keys.length).fill(null);
     // 同じキーは 1 度だけ尋ね、答えを全ての位置へ配る。
     const wanted = new Map<string, Wanted>();
