@@ -178,8 +178,10 @@ check_q9() {
   red "$q9.qnt" q9_red_concurrent_ddl_race schemaMonotonic
   red "$q9.qnt" q9_red_reuse_rolled_back_id atomicSchemaAndData
   red "$q9.qnt" q9_red_late_staged_write cleanRollback
+  red "$q9.qnt" q9_red_trigger_online triggerComplete
   witness "$q9.qnt" "$q9" noMigration
   witness "$q9.qnt" "$q9" noRollback
+  witness "$q9.qnt" "$q9" noTrigger
   tests "$q9.qnt" "$q9"
 }
 check_q4_q9() { check_q4; check_q9; }
