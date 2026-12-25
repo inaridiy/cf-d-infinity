@@ -14,8 +14,10 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { SqlEngine } from "../src/exec/engine";
 import { SqliteOracle, compareStrictResults, type OracleResult } from "./oracle/sqlite-oracle";
+import { DiffWorld } from "./sim/diff-world";
 import { InMemTxnClient, buildRandomRegionSpans } from "./sim/inmem-txn";
 import { SeededRng } from "./sim/virtual-runtime";
+import { sqlInt } from "../src/value";
 
 const SEEDS = process.env.JSON_SEEDS?.split(",").map(Number) ?? [1, 2, 3];
 
@@ -338,6 +340,24 @@ describe("JSON 関数の決まった形", () => {
         "SELECT * FROM b",
       ]),
     ).toEqual([]);
+  });
+
+  // SQLite は、行に依らない項を行を読む前に調べる。どの項が先に書いてあっても、残りの項は評価しない。
+  it("絞り込みの定数の項が真でなければ、JSON でない行を読まない", async () => {
+    const w = new DiffWorld(1);
+    try {
+      await w.checkAll(["CREATE TABLE d (id INTEGER PRIMARY KEY, j, k)", `INSERT INTO d VALUES (1, '{"a":1}', 1), (2, 'x', 2), (3, NULL, 1)`]);
+      const optimized = w.engines.filter((e) => e.name !== "最適化なし");
+      for (const v of [null, sqlInt(0n), sqlInt(1n)])
+        for (const where of ["?1 AND json_extract(j, '$.a') = 1", "json_extract(j, '$.a') = 1 AND ?1", "k = 1 AND ?1 AND json_extract(j, '$.a') = 1", "j = 'x' AND ?1 AND json_extract(j, '$.a') = 1"])
+          for (const sql of [`SELECT id FROM d WHERE ${where}`, `SELECT d.id FROM d JOIN d AS e ON e.id = d.id AND ${where.replace(/\b([jk])\b/g, "d.$1")}`]) {
+            const answer = (run: () => unknown) => Promise.resolve().then(run).then((r) => JSON.stringify((r as { rows: { value: bigint }[][] }).rows.map((x) => String(x[0]!.value)).sort()), (e: Error) => e.message);
+            const want = await answer(() => w.oracle.run(sql, [v]));
+            for (const { name, engine } of optimized) expect(await answer(() => engine.run(sql, [v])), `[${name}] ${sql} -- ${v?.value}`).toBe(want);
+          }
+    } finally {
+      w.close();
+    }
   });
 
   it("引数の数の誤りは、行がなくても出る。選ばれない引数は評価しない", async () => {
