@@ -145,14 +145,23 @@ export async function wishSplitIfLarge(deps: SplitWishDeps, wall: number): Promi
     }
     return undefined;
   }
-  const lastBytes = state.get("split_probe_bytes");
+  let lastBytes = state.get("split_probe_bytes");
   const lastMs = state.get("split_probe_ms");
+  // 前に数えた後に物理の大きさが縮んでいれば (世代や WAL の回収)、育った分はそこから測る。縮んだ後に生きた行が増えて下限を
+  // 超えても、前に数えたときの大きさに届くまで数え直さない、ということが無いようにする。
+  if (lastBytes !== undefined && databaseBytes < lastBytes - threshold / 16) {
+    lastBytes = databaseBytes;
+    state.set("split_probe_bytes", databaseBytes);
+  }
   if (
     lastBytes !== undefined && lastMs !== undefined &&
     databaseBytes < lastBytes + threshold / 4 && wall < lastMs + SPLIT_PROBE_INTERVAL_MS
   )
     return undefined;
-  const stats = await scanRegionStats(localRegionRpc(regionId, deps.kernel), regionId, deps.pause ? { pause: deps.pause } : {});
+  const stats = await scanRegionStats(localRegionRpc(regionId, deps.kernel), regionId, {
+    ...(deps.pause ? { pause: deps.pause } : {}),
+    ...(deps.faults ? { faults: deps.faults } : {}),
+  });
   const refusal = splitRefusal(stats, threshold, deps.faults);
   if (refusal === null) await deps.meta().recordSplitWish(regionId, routeEpoch);
   state.set("split_probe_bytes", databaseBytes);

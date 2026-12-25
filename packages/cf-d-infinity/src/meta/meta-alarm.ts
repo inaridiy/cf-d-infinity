@@ -117,7 +117,6 @@ export class MetaAlarmMultiplexer {
   private readonly splitThresholdBytes: number;
   private readonly blockedRecheckMs: number;
   private readonly faults: MetaAlarmFaults;
-  private armedAt: number | null = null;
   /** 前回のアラームが見た指紋と、このアラームが進めた後の指紋。 */
   private lastSeen: string | null = null;
   private ours: string | null = null;
@@ -172,8 +171,9 @@ export class MetaAlarmMultiplexer {
       const now = this.deps.runtime.now();
       const due = await this.dueAt(now, this.recoveryDelayMs, this.recoveryDelayMs);
       if (due.at === null) return;
-      if (this.armedAt === null) this.armedAt = await this.deps.scheduler.get();
-      if (this.armedAt !== null && (this.armedAt <= due.at || this.faults.alarmStaysLate)) return;
+      // 予約の時刻は、そのつど DO から読む。写しをメモリに持つと、写しと実物がずれたときに「もう予約がある」と誤る。
+      const armedAt = await this.deps.scheduler.get();
+      if (armedAt !== null && (armedAt <= due.at || this.faults.alarmStaysLate)) return;
       // 予約した時点の進み具合を覚える。アラームまでに変わっていなければ、進めている者はいない。
       if (due.ddl !== null && this.lastSeen === null) this.lastSeen = due.ddl;
       await this.set(due.at);
@@ -190,23 +190,18 @@ export class MetaAlarmMultiplexer {
     return run;
   }
 
-  private async set(at: number) {
-    this.armedAt = at;
-    await this.deps.scheduler.set(at);
-  }
-  private async clear() {
-    this.armedAt = null;
-    await this.deps.scheduler.clear();
+  private set(at: number) {
+    return this.deps.scheduler.set(at);
   }
 
   /** DO の alarm()。 */
   async alarm(): Promise<MetaAlarmReport> {
     const { runtime } = this.deps;
     // 同じ DO のアラームは重ならない。試験の足場などが重ねて呼んでも、進行中の調整役を消えたものとして扱わない。
-    if (this.running) return { ddl: { stepped: false, done: false, pagesProcessed: 0 }, splits: { settled: 0 }, nextAtMs: this.armedAt };
+    if (this.running)
+      return { ddl: { stepped: false, done: false, pagesProcessed: 0 }, splits: { settled: 0 }, nextAtMs: await this.deps.scheduler.get() };
     this.running = true;
     try {
-      this.armedAt = null;
       const before = await this.state();
 
       // オンライン DDL と掃除。前回の後に他の者が進めていれば、この回は見送る。
@@ -240,7 +235,7 @@ export class MetaAlarmMultiplexer {
       const nextAtMs = await this.exclusive(async () => {
         const next = await this.dueAt(runtime.now(), ddlBusyElsewhere ? this.recoveryDelayMs : this.intervalMs, this.recoveryDelayMs);
         if (next.at !== null) await this.set(next.at);
-        else await this.clear();
+        else await this.deps.scheduler.clear();
         return next.at;
       });
       return { ddl, splits, nextAtMs };
@@ -303,7 +298,7 @@ export class MetaAlarmMultiplexer {
     if (!splitKey) {
       let stats;
       try {
-        stats = await scanRegionStats(services.rpc, regionId);
+        stats = await scanRegionStats(services.rpc, regionId, { faults: this.faults });
       } catch (e) {
         if (e instanceof NotOwnerError) return refuse(e);
         return blocked(e instanceof Error ? e.message : String(e));

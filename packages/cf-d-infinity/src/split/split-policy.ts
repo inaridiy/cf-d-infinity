@@ -6,7 +6,13 @@
 //      超えることがある (実測 1.3〜2.8 倍)。大きさだけで決めると、履歴で大きく見える Region が 1 行ずつになるまで割れる
 //      (q3b_red_trigger_on_total_only)。
 //   3. 内側に分割キーがある。
-// 子の生きた行は親の半分 + 1 行以下なので、F > T / 2 + 1 行なら、親の生きた行が T 未満だった子は、育つまで F に届かない。
+//
+// 割り続けても終わる理由: 分割キーは、どちらの子も生きた大きさ (行 + TOAST) の SPLIT_MIN_CHILD_SHARE (10%) 以上を持つ範囲から
+// 選ぶ (src/split/boundary.ts)。だから子は親の 90% 以下で、F を下回った Region はもう望まない。世代は
+// log(全体 / F) / log(1 / 0.9) ほどまで。範囲の中にキーが無いのは、1 つのエントリが Region のほとんどを占めるときだけで、その
+// ときは、そのエントリの前後を 1 度ずつ切り離して終わる。
+// 普通は半分に近い slot の頭で分かれるので、子は親の半分ほどになり、親の生きた大きさが T 未満だった子は F に届かない。ただし
+// 1 つの slot が大きいと、子は半分から最大でその slot の分だけずれる。F を超えた子は、物理の大きさが T に達すれば、もう 1 度割れる。
 
 import { MAX_REGION_COMMIT_BYTES } from "../storage/backend";
 
@@ -19,6 +25,9 @@ export const MIN_SPLIT_THRESHOLD_BYTES = 1 << 20;
  * 4.2 回ほど要る (実測)。1 回の実行の要求の上限 (既定 10,000) に収まるのは、生きた行 2 GiB ほどまで (文書化した資源上限)。
  */
 export const MAX_SPLIT_THRESHOLD_BYTES = 2 * 1024 * 1024 * 1024;
+
+/** 分割で、どちらの子にも残す生きた大きさの割合の下限。分割キーは、これを満たす範囲から選ぶ。 */
+export const SPLIT_MIN_CHILD_SHARE = 0.1;
 
 /** 失敗した試行の後の待ち。3 回目の失敗で冷却に入る。 */
 export const SPLIT_RETRY_DELAYS_MS: readonly number[] = [30_000, 120_000];
@@ -61,6 +70,8 @@ export function checkSplitThreshold(bytes: number, name = "split threshold"): nu
 export interface SplitPolicyFaults {
   /** Q3b: 生きた行の下限を見ず、物理の大きさだけで望み、始める。 */
   wishOnTotalOnly?: boolean;
+  /** Q3b: 分割キーを、Region の最初のキーのある slot の頭に置く。片方の子が空になる。 */
+  splitAtFirstKey?: boolean;
 }
 
 /** 条件に使う大きさ。 */

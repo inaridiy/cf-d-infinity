@@ -8,6 +8,8 @@
 
 import { decodeDataKeyHeader, encodeDataSlotPrefix } from "../codec/key";
 import type { RegionRpc, RegionSizeSummary } from "../region/region-kernel";
+import { nearestBoundary, type BoundaryMark } from "./boundary";
+import { SPLIT_MIN_CHILD_SHARE, type SplitPolicyFaults } from "./split-policy";
 import { MAX_STATS_PAGE_ROWS, type StatsPage, type StatsTable, type StorageStatsSummary } from "../storage/mvcc-store";
 import { compareBytes } from "../value";
 
@@ -21,13 +23,7 @@ export type RegionStats = RegionSizeSummary & StorageStatsSummary;
 export interface ScanOptions {
   /** ページの間に呼ぶ。同じ DO の中から数えるときは、ここで実行を手放して他の要求を通す。 */
   readonly pause?: () => Promise<void>;
-}
-
-interface Mark {
-  readonly key: Uint8Array;
-  /** 区間の始めからこのキーまで (このキーを含む) の生きた行の数とバイト数。 */
-  readonly rows: number;
-  readonly bytes: number;
+  readonly faults?: SplitPolicyFaults;
 }
 
 async function scanTable(rpc: RegionRpc, regionId: string, table: StatsTable, opts: ScanOptions) {
@@ -35,10 +31,10 @@ async function scanTable(rpc: RegionRpc, regionId: string, table: StatsTable, op
   let bytes = 0;
   let tombstones = 0;
   let limit = FIRST_PAGE_ROWS;
-  const marks: Mark[] = [];
+  const marks: BoundaryMark[] = [];
   for (let from: Uint8Array | null = null; ; ) {
     const page: StatsPage = await rpc(regionId, "storageStatsPage", table, from, limit);
-    for (const c of page.checkpoints) marks.push({ key: c.key, rows: rows + c.rows, bytes: bytes + c.bytes });
+    for (const c of page.checkpoints) marks.push({ key: c.key, before: bytes + c.before });
     rows += page.rows;
     bytes += page.bytes;
     tombstones += page.tombstones;
@@ -52,56 +48,54 @@ async function scanTable(rpc: RegionRpc, regionId: string, table: StatsTable, op
   return { rows, bytes, tombstones, marks };
 }
 
-/**
- * 目印 m の手前に置ける分割キー。分割キー K は右の子に入る (左は K より小さいキー)。
- *
- * `d/` (行・ローカル索引・TOAST) では、m のある slot の頭 (`d | 表 | slot | 0`) を選ぶ。slot の途中で分けると、その表の走査を
- * Coprocessor に渡せなくなる (行と TOAST のチャンクが別の Region に分かれ得るため。shouldBypassCoprocessor)。slot の頭なら、
- * 行・ローカル索引・TOAST が同じ Region に残る。前の目印が同じ slot にあれば、その頭は前の目印より手前なので、候補にしない。
- * `g/`・`u/`・`f/` のエントリは 1 つずつ独立していて、同じ Region に揃える必要がないので、目印のキーそのものを使う。
- */
-function boundaryBefore(prev: Mark, m: Mark): { key: Uint8Array; bytes: number; aligned: boolean } {
-  const h = decodeDataKeyHeader(m.key);
-  if (!h) return { key: m.key, bytes: prev.bytes, aligned: true };
-  const p = decodeDataKeyHeader(prev.key);
-  if (p && p.tableId === h.tableId && p.slot16 === h.slot16) return { key: m.key, bytes: prev.bytes, aligned: false };
-  return { key: encodeDataSlotPrefix(h.tableId, h.slot16), bytes: prev.bytes, aligned: true };
-}
-
-/**
- * 生きた行の大きさを半分に分ける位置に最も近い境目。slot の境 (と `d/` の外のキー) の中から選ぶ。区間の中にそういう境目が
- * 1 つも無いとき (生きた行が全て 1 つの slot にある) だけ、slot の途中の行のキーで分ける。行が 1 つ以下なら null。
- *
- * 目印は 1 ページに 17 個ほどなので、境目までの大きさは、手前の目印までの大きさで見積もる (ずれは目印の間隔まで)。slot の境に
- * 合わせた分だけ、子の大きさは半分から最大で 1 slot 分ずれる。
- */
-function middleKey(marks: readonly Mark[], totalBytes: number, startKey: Uint8Array): Uint8Array | null {
-  let best: { key: Uint8Array; bytes: number; aligned: boolean } | null = null;
-  const half = totalBytes / 2;
-  for (let i = 1; i < marks.length; i++) {
-    const candidate = boundaryBefore(marks[i - 1]!, marks[i]!);
-    if (compareBytes(candidate.key, startKey) <= 0) continue;
-    if (
-      !best ||
-      (candidate.aligned && !best.aligned) ||
-      (candidate.aligned === best.aligned && Math.abs(candidate.bytes - half) < Math.abs(best.bytes - half))
-    )
-      best = candidate;
+/** 目印の列の中で、key より前にある大きさの見積もり: key 以上の最初の目印の位置 (無ければ全体)。 */
+function sizeBefore(marks: readonly BoundaryMark[], total: number, key: Uint8Array): number {
+  let lo = 0;
+  let hi = marks.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (compareBytes(marks[mid]!.key, key) < 0) lo = mid + 1;
+    else hi = mid;
   }
-  return best ? best.key : null;
+  return lo < marks.length ? marks[lo]!.before : total;
 }
 
-/** Region の大きさを数える。行の本体が 2 行に満たなければ、TOAST のチャンクの間で分ける。 */
+type Scan = Awaited<ReturnType<typeof scanTable>>;
+/**
+ * 行の本体 (latest) と TOAST のチャンク (overflow_latest) の目印を、キーの順に 1 本にまとめる。どちらも `d | 表 | slot` の下に
+ * あるので、1 つの slot の行とチャンクは隣り合う。位置は、行とチャンクを合わせた大きさで測る。行の本体だけで測ると、大きさの
+ * ほとんどが TOAST にある Region を、小さい行の真ん中で割り続ける (片方の子に TOAST が全て残る)。
+ */
+function mergedMarks(main: Scan, overflow: Scan): BoundaryMark[] {
+  return [
+    ...main.marks.map((m) => ({ key: m.key, before: m.before + sizeBefore(overflow.marks, overflow.bytes, m.key) })),
+    ...overflow.marks.map((m) => ({ key: m.key, before: m.before + sizeBefore(main.marks, main.bytes, m.key) })),
+  ].sort((a, b) => compareBytes(a.key, b.key));
+}
+
+/** Region の大きさを数え、分割キーを勧める。生きたエントリ (行と TOAST のチャンク) が 1 つ以下なら、内側のキーは無い。 */
 export async function scanRegionStats(rpc: RegionRpc, regionId: string, opts: ScanOptions = {}): Promise<RegionStats> {
   const size = await rpc(regionId, "storageStats");
   const main = await scanTable(rpc, regionId, "latest", opts);
   const overflow = await scanTable(rpc, regionId, "overflow_latest", opts);
-  const suggestedSplitKey =
-    main.rows >= 2
-      ? middleKey(main.marks, main.bytes, size.span.startKey)
-      : overflow.rows >= 2
-        ? middleKey(overflow.marks, overflow.bytes, size.span.startKey)
-        : null;
+  // 分割キー。どちらの子も生きた大きさの SPLIT_MIN_CHILD_SHARE 以上を持つ範囲で、半分に最も近い slot の頭を選ぶ。
+  const total = main.bytes + overflow.bytes;
+  const marks = mergedMarks(main, overflow);
+  const first = marks[0];
+  let suggestedSplitKey: Uint8Array | null;
+  if (opts.faults?.splitAtFirstKey && first) {
+    // 故障スイッチ: 最初のキーのある slot の頭で分ける。左の子が空になり、右の子が親の全てを持つ。
+    const h = decodeDataKeyHeader(first.key);
+    const edge = h ? encodeDataSlotPrefix(h.tableId, h.slot16) : first.key;
+    suggestedSplitKey = compareBytes(edge, size.span.startKey) > 0 ? edge : compareBytes(first.key, size.span.startKey) > 0 ? first.key : null;
+  } else
+    suggestedSplitKey =
+      nearestBoundary(marks, {
+        at: total / 2,
+        min: total * SPLIT_MIN_CHILD_SHARE,
+        max: total * (1 - SPLIT_MIN_CHILD_SHARE),
+        after: size.span.startKey,
+      })?.key ?? null;
   return {
     ...size,
     liveRows: main.rows,

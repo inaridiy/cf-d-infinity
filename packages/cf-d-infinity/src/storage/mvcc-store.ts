@@ -62,9 +62,10 @@ export type StatsTable = "latest" | "overflow_latest";
 export const MAX_STATS_PAGE_ROWS = 8192;
 export interface StatsCheckpoint {
   readonly key: Uint8Array;
-  /** ページの始めからこのキーまで (このキーを含む) の、生きた行の数とバイト数。 */
+  /** ページの始めからこのキーまで (このキーを含む) の、生きた行の数。 */
   readonly rows: number;
-  readonly bytes: number;
+  /** ページの始めからこのキーの手前まで (このキーを含まない) の、生きた行のバイト数。 */
+  readonly before: number;
 }
 export interface StatsPage {
   /** このページの生きた行の数・バイト数 (キーと値の長さの和)・墓標の数。 */
@@ -1038,24 +1039,23 @@ export class MvccStore implements SyncMvccReadable {
    * 生きた行の数と大きさを、from から最大 maxRows 行だけ数える (状態を持たない。続きは next から)。Region は 1 スレッドなので、
    * 1 回の呼び出しが読む行数を抑え、全体を 1 回の同期の走査で読まない。行の値は読まず、長さだけを見る。
    *
-   * checkpoints は、ページの最初の生きた行と、生きた行をおよそ 16 等分するキー。それぞれに、そのキーまで (そのキーを含む) の
-   * 行数とバイト数が付く。呼ぶ側がページをまたいで足し、全体の半分に近い境目を分割キーの候補にする。ページの間も書込は続く
-   * ので、数は目安になる。
+   * checkpoints は、ページの最初の生きた行と、生きた行をおよそ 64 等分するキー。それぞれに、そのキーの手前までのバイト数が
+   * 付く。呼ぶ側がページをまたいで足し、境目の候補にする (src/split/boundary.ts)。ページの間も書込は続くので、数は目安になる。
    */
   statsPage(span: KeySpan, table: StatsTable, from: Uint8Array | null, maxRows: number): StatsPage {
     if (table !== "latest" && table !== "overflow_latest") throw RangeError("stats table");
     const limit = Math.max(1, Math.min(MAX_STATS_PAGE_ROWS, Math.floor(maxRows)));
     const start = from && compareBytes(from, span.startKey) > 0 ? from : span.startKey;
     const rows = this.db.exec(
-      `SELECT key, deleted, acc, rn, live, dead, cnt, pos FROM (
-         SELECT key, deleted,
+      `SELECT key, deleted, size, acc, rn, live, dead, cnt, pos FROM (
+         SELECT key, deleted, size,
            sum(size) OVER (ORDER BY key ROWS UNBOUNDED PRECEDING) AS acc,
            sum(1 - deleted) OVER (ORDER BY key ROWS UNBOUNDED PRECEDING) AS rn,
            sum(1 - deleted) OVER () AS live, sum(deleted) OVER () AS dead, count(*) OVER () AS cnt,
            row_number() OVER (ORDER BY key) AS pos
          FROM (SELECT key, deleted, CASE WHEN deleted=0 THEN length(key)+ifnull(length(value),0) ELSE 0 END AS size
                FROM ${table} WHERE key>=? AND key<? ORDER BY key LIMIT ?)
-       ) WHERE pos=cnt OR (deleted=0 AND (rn=1 OR rn % max(1, live/16) = 0)) ORDER BY key`,
+       ) WHERE pos=cnt OR (deleted=0 AND (rn=1 OR rn % max(1, live/64) = 0)) ORDER BY key`,
       start,
       span.endKey,
       limit,
@@ -1069,7 +1069,7 @@ export class MvccStore implements SyncMvccReadable {
       tombstones: last.dead as number,
       checkpoints: rows
         .filter((r) => r.deleted === 0)
-        .map((r) => ({ key: r.key as Uint8Array, rows: r.rn as number, bytes: r.acc as number })),
+        .map((r) => ({ key: r.key as Uint8Array, rows: r.rn as number, before: (r.acc as number) - (r.size as number) })),
       next: next && compareBytes(next, span.endKey) < 0 ? next : null,
     };
   }
