@@ -9,7 +9,7 @@ import { canEvalOnRegion } from "./connection-funcs";
 import { canFail } from "./fallible";
 import type { ColumnType } from "../batch";
 import { isKeyIndex } from "../codec/index-entry";
-import { encodeDataSlotPrefix, encodeDataTableSpan, encodeLocalIndexPrefix, prefixSpan, SLOT_NUMBERS } from "../codec/key";
+import { encodeDataSlotPrefix, encodeDataTableSpan, prefixSpan, SLOT_NUMBERS } from "../codec/key";
 import type { IndexSchema, KeySpan, TableSchema } from "../contracts/phase1";
 import type { Affinity, Collation } from "../value";
 import {
@@ -288,18 +288,17 @@ function matchCoveredEntryOrder(plan: PhysicalPlan, order: readonly ColumnOrder[
  *
  * ほかの列を見る条件 (`WHERE removed_at IS NULL AND id > ? ORDER BY id LIMIT 20`) は、行を読むまで分からないので、上位 n 件を
  * 項目だけでは決められない。そのときは、項目を並びの順に束で読み、行を引いて条件に当て、n 件当たれば止まる計画
- * (ordered_filter) にする。項目だけで決まる条件は項目の走査が持ち、残りを行に当てる。当たりが薄ければ、表を 1 度読む計画で
- * やり直す。条件が誤りになりうる (どの行まで評価するかで結果が変わる) か、Region で評価できない (副問い合わせ、乱数、接続の
- * 状態) ときは null を返し、呼出側は行を読んでから並べ替える。
- *
- * original は、束で読む前の読み方 (同じ出力の計画)。取引が読む区間に書いているときに使う。省けば plan。
+ * (ordered_filter) にする。項目だけで決まる条件は、項目の走査も持つ (束に無駄な項目が入らない)。当たりが薄ければ、表を 1 度読む
+ * 計画でやり直す。鍵の範囲がない文 (`WHERE removed_at IS NULL ORDER BY id LIMIT 20`) はここに来ない: 条件が薄いか表が
+ * 小さいときは、表を 1 度読む方が往復が少なく、どちらになるかは統計がなければ分からない。条件が誤りになりうる (どの行まで
+ * 評価するかで結果が変わる) か、Region で評価できない (副問い合わせ、乱数、接続の状態) ときは null を返し、呼出側は行を
+ * 読んでから並べ替える。
  */
 function lateRowFetch(
   plan: Extract<PhysicalPlan, { kind: "index_lookup" }>,
   order: readonly ColumnOrder[],
   top: TopHint,
   hasFilterAbove: boolean,
-  original: PhysicalPlan = plan,
 ): ({ readonly plan: PhysicalPlan } & IndexOrder) | null {
   const { table, index } = plan;
   if (hasFilterAbove || top.opts.disableOptimizations || order.length !== top.totalKeys) return null;
@@ -398,6 +397,7 @@ function lateRowFetch(
     keyCollations: ["BINARY"],
     keyAffinities: [{ left: "INTEGER", right: "INTEGER" }],
     preserveOuterOrder: true,
+    outerAllRead: true,
     schema: [...entrySchema, ...rowSchema],
   };
   if (onRows.length === 0) {
@@ -411,20 +411,22 @@ function lateRowFetch(
 
   // 行を読んで確かめる条件がある。項目を束で読み、行を引いて条件に当て、need 件で止まる。
   const need = top.topKHint;
-  // 予算は、LIMIT が大きい文でも最初の束の何倍かは読めるようにする。最初の束は、条件に当たる行が 4 つに 1 つあれば足りる数。
-  const budget = top.opts.orderedFilter?.budget ?? Math.max(ORDERED_FILTER_BUDGET, 8 * need);
-  const first = top.opts.orderedFilter?.first ?? Math.min(Math.max(ORDERED_FILTER_FIRST, 4 * need), budget >> 1);
   const scanOrder: OrderByItem[] = order.map((o) => ({ expr: colRefOfOutput(o.colIdx, plan.schema[o.colIdx]!), dir: o.dir, collation: o.collation }));
   const topOf = (input: PhysicalPlan): PhysicalPlan => ({ kind: "top_n", input, orderBy: scanOrder, limit: need, offset: 0, schema: plan.schema });
   // 表を 1 度読む計画。条件は Region が行に当て、Region ごとの上位 need 件だけが返る。
-  const once = wrapInCoprocessorIfEligible(
+  const scan = wrapInCoprocessorIfEligible(
     { kind: "table_scan", table, spans: [encodeDataTableSpan(table.tableId)], exactHeaderMatched: false, outputSlots: plan.outputSlots, residualFilter: plan.residualFilter, schema: plan.schema },
     top.opts,
   );
-  const fallback = topOf(once.kind === "coprocessor_scan" ? { ...once, coprocessorPlan: { ...once.coprocessorPlan, topN: { orderBy: scanOrder, limit: need } } } : once);
+  const once = topOf(scan.kind === "coprocessor_scan" ? { ...scan, coprocessorPlan: { ...scan.coprocessorPlan, topN: { orderBy: scanOrder, limit: need } } } : scan);
+  // 予算は、LIMIT が大きい文でも最初の束の何倍かは読めるようにする。最初の束は、条件に当たる行が 4 つに 1 つあれば足りる数。
+  const budget = top.opts.orderedFilter?.budget ?? Math.min(Math.max(ORDERED_FILTER_BUDGET, 8 * need), ORDERED_FILTER_MAX_BUDGET);
+  const first = top.opts.orderedFilter?.first ?? Math.min(Math.max(ORDERED_FILTER_FIRST, 4 * need), budget >> 1);
+  const presorted = { reverse: m.reverse, presortedKeys: top.totalKeys };
+  // 束を重ねても need 件に届かない LIMIT は、はじめから表を 1 度読む。
+  if (need > ORDERED_FILTER_MAX_BUDGET >> 1) return { ...presorted, plan: once };
   return {
-    reverse: m.reverse,
-    presortedKeys: top.totalKeys,
+    ...presorted,
     plan: {
       kind: "ordered_filter",
       source: {
@@ -433,19 +435,12 @@ function lateRowFetch(
         orderBy: m.presortedKeys === top.totalKeys ? entryOrder : entryOrder.slice(0, index.keyColumns.length),
         readBound: m.readBound!,
       },
-      // 束の行を読む走査。区間 (行のキーの点) は、束ごとに演算子が入れる。条件は、行を読んで確かめるものだけを持つ。
-      rows: wrapInCoprocessorIfEligible(
-        { kind: "table_scan", table, spans: [], exactHeaderMatched: true, outputSlots: rowSlots, residualFilter: combineConjuncts(onRows), schema: rowSchema },
-        top.opts,
-      ),
       entryRowidAt: entrySlots.length - 1,
-      rowidAt,
-      output: plan.schema.map((_, i) => i),
       need,
       first: Math.max(1, first),
       budget,
-      fallback,
-      written: topOf(original),
+      once,
+      written: topOf(plan),
       schema: plan.schema,
     },
   };
@@ -453,48 +448,10 @@ function lateRowFetch(
 
 /** 束で読む項目の総数の上限 (ordered_filter)。超える見込みになったら、表を 1 度読む計画でやり直す。 */
 const ORDERED_FILTER_BUDGET = 4_096;
+/** LIMIT の大きい文でも、これより多くは束で読まない。1 つの束の行のキーは 1 つの RPC に載る (1 件で数十バイト)。 */
+const ORDERED_FILTER_MAX_BUDGET = 32_768;
 /** 最初の束の項目の数の下限。LIMIT + OFFSET が 16 までなら、条件に当たる行が 4 つに 1 つあれば 1 束で終わる。 */
 const ORDERED_FILTER_FIRST = 64;
-
-/**
- * 表の全体を読む走査 (Coprocessor) の上の「宣言した主キーの順の上位 n 件」を、主キーの項目を束で読む計画にする。
- * `WHERE removed_at IS NULL ORDER BY id LIMIT 20` のように、鍵の範囲がなく、条件がほかの列を見る文。鍵の範囲があれば、走査は
- * はじめから主キーの索引を読む (tryPushIndexOrderToScan の index_lookup)。order は plan の出力の列で書いた並び。
- */
-function keyEntriesOverTableScan(plan: PhysicalPlan, order: readonly ColumnOrder[], top: TopHint): PhysicalPlan | null {
-  if (plan.kind !== "coprocessor_scan" || plan.coprocessorPlan.scanKind !== "table") return null;
-  if (plan.coprocessorPlan.partialAgg || plan.coprocessorPlan.topN || plan.coprocessorPlan.limit !== undefined) return null;
-  const project = plan.fallbackPlan.kind === "project" ? plan.fallbackPlan : null;
-  const scan = project ? project.input : plan.fallbackPlan;
-  if (scan.kind !== "table_scan" || scan.slotSpans || scan.exactHeaderMatched || scan.table.fts !== undefined) return null;
-  const index = scan.table.indexes.find(isKeyIndex);
-  if (!index || !indexVisibleToQueries(index) || !scan.residualFilter) return null;
-  // 並びの項を、走査の出力の列に直す。
-  const below: ColumnOrder[] = [];
-  for (const o of order) {
-    const expr = project ? project.exprs[o.colIdx] : colRefOfOutput(o.colIdx, scan.schema[o.colIdx]!);
-    if (!expr || expr.kind !== "col" || (expr.outerDepth ?? 0) !== 0) return null;
-    below.push({ ...o, colIdx: expr.index });
-  }
-  const { table } = scan;
-  const entries: Extract<PhysicalPlan, { kind: "index_lookup" }> = {
-    kind: "index_lookup",
-    table,
-    index,
-    spans: SLOT_NUMBERS.map((slot) => prefixSpan(encodeLocalIndexPrefix(table.tableId, slot, index.indexId))),
-    singleValuePrefixCols: 0,
-    keyConstrained: false,
-    reverse: false,
-    exactHeaderMatched: true,
-    outputSlots: scan.outputSlots,
-    residualFilter: scan.residualFilter,
-    schema: scan.schema,
-  };
-  // 取引が項目の区間に書いているときは、今までどおり表を読む。
-  const found = lateRowFetch(entries, below, top, false, wrapInCoprocessorIfEligible(scan, top.opts));
-  if (found?.plan.kind !== "ordered_filter") return null;
-  return project ? { kind: "project", input: found.plan, exprs: project.exprs, schema: project.schema } : found.plan;
-}
 
 /** 上位 n 件が走査に伝えること。topKHint: limit + offset。totalKeys: ORDER BY の項の総数。 */
 interface TopHint {
@@ -1266,12 +1223,6 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
             : null;
         const columnOrder = columnOrderPrefix(orderBy);
         const top: TopHint = { topKHint: limitNum + offsetNum, totalKeys: orderBy.length, opts };
-
-        // 宣言した主キーの順の上位 n 件で、条件がほかの列を見る: 主キーの項目を束で読み、行を引いて条件に当てる。
-        const viaEntries = keyEntriesOverTableScan(sortChild, columnOrder, top);
-        if (viaEntries) {
-          return { kind: "top_n", input: viaEntries, orderBy, limit: limitNum, offset: offsetNum, primaryKeyPresorted: true, presortedKeys: orderBy.length, schema: plan.schema };
-        }
 
         if (
           sortChild.kind === "coprocessor_scan" &&

@@ -293,8 +293,9 @@ export interface Stmt {
    * 主キーの順に読んで、ほかの列の条件に当たる行を n 件取る文 (続きから読むページ送り)。counted は同じ文で、その条件を
    * tick() で包んだもの: SQLite が条件を確かめた行、つまり止まるまでに調べた行を数える。density は、詰め物の行のうち
    * 条件に当たる割合 (dense: 半分以上、thin: 1〜2%、none: 当たらない) で、rate はその下限。need は LIMIT + OFFSET。
+   * whole: 鍵の範囲がなく、鍵の順が索引の項目にある (主キーを宣言した rowid の表)。D∞ は表を 1 度読む。
    */
-  keyOrder?: { counted: string; density: "dense" | "thin" | "none"; rate: number; need: number };
+  keyOrder?: { counted: string; density: "dense" | "thin" | "none"; rate: number; need: number; whole: boolean };
   /**
    * 外側の値との範囲で相関する副問い合わせ (tags の corr-range) を、定数の 1 に替えた文。費用が増える原因が、その副問い合わせか
    * ほかの部分 (結合の順序、索引の選び方) かを分ける: これでも増えるなら、相関の範囲が原因ではない。
@@ -1051,7 +1052,8 @@ class Gen {
     const list = `${t.pkCols.map((c) => `${a}.${c}`).join(", ")}, ${a}.w, ${a}.c`;
     const statement = (c: string) => `SELECT ${list} FROM ${t.name} ${a} WHERE ${[from, c].filter(Boolean).join(" AND ")}${tail}`;
     const rate = { dense: 0.5, thin: 0.01, none: 0 }[density];
-    return { ...this.done(statement(cond), "select", true), keyOrder: { counted: statement(`tick(${cond})`), density, rate, need: limit + offset } };
+    const rowKey = t.withoutRowid || (t.pkCols.length === 1 && t.keyKind === "int" && !t.plainIntPk);
+    return { ...this.done(statement(cond), "select", true), keyOrder: { counted: statement(`tick(${cond})`), density, rate, need: limit + offset, whole: !from && !rowKey } };
   }
 
   /**

@@ -104,13 +104,15 @@ What it costs, and where it differs from SQLite:
   the next entries, then read only the rows of those entries and apply the condition, and the Worker stops when `n`
   rows have matched. A batch is two round trips whatever its size, and rows that do not match never leave the Region.
   The first batch is 64 entries (four times `LIMIT + OFFSET`, if that is more). Later batches are sized from the share
-  of rows that matched so far, and four times the last one while nothing has matched. When 4,096 entries would not be
-  enough, the statement stops reading batches and reads the table once, with the condition and the top `n` inside the
-  Regions; what the batches read is not used for the answer. So the rows read are a constant multiple of the rows SQLite
-  examines before it stops, or one pass over the table plus a constant, and the round trips do not grow with the table.
-  Measured on two Regions with `LIMIT 20`, the same for 2,000 and 8,000 rows: 3 round trips and about 370 rows read
-  when half the rows match, 5 and about 1,050 when one in ten does, 7 when one in a hundred does, and at most 10 round
-  trips and one pass over the table when none does. The plan is not used when the condition can fail on some row
+  of rows that matched so far. When 4,096 entries would not be enough (eight times `LIMIT + OFFSET` if that is more, and
+  never more than 32,768), the statement stops reading batches and reads the table once, with the condition and the top
+  `n` inside the Regions; what the batches read is not used for the answer. So the rows read are a constant multiple of
+  the rows SQLite examines before it stops, or one pass over the table plus a constant, and the round trips do not grow
+  with the table. Measured on two Regions with `LIMIT 20`, the same for 2,000 and 8,000 rows: 3 round trips and about
+  370 rows read when half the rows match, 5 and about 1,050 when one in ten does, 7 when one in a hundred does, and 6
+  and one pass over the table when none does. Without a range on the key (`WHERE status = ? ORDER BY id LIMIT n`) the
+  statement reads the table once from the start: without statistics it cannot know whether the batches would find `n`
+  rows early, and one pass is two round trips. The plan is not used when the condition can fail on some row
   (`abs(x)`), holds a subquery or is not deterministic, or when the order does not single out one entry (a key that can
   be `NULL`, ordered with mixed directions): those statements read the matching rows and sort them. In a transaction
   that has written a key entry in the range, the Worker reads the range itself, as in the table below. An index on
@@ -246,7 +248,7 @@ enters the read set, so a concurrent write to the table is a conflict. The shape
 
 | Shape | Why | What reads less today |
 |---|---|---|
-| `WHERE status = ? ORDER BY a LIMIT n` with a secondary index on `a` only | a secondary index is read in order, and stops after `n` rows, only when it also takes every condition as an equality on its leading columns; with a condition left over, how far the scan must go is unknown. When `a` is the primary key, the statement does stop after `n` matching rows: the Region applies the condition while it reads in key order, and a key declared on a rowid table is read in batches of key entries (see [Data layout](#data-layout)) | an index on `(status, a)`, or a partial index `ON t (a) WHERE …` that the conditions imply |
+| `WHERE status = ? ORDER BY a LIMIT n` with a secondary index on `a` only | a secondary index is read in order, and stops after `n` rows, only when it also takes every condition as an equality on its leading columns; with a condition left over, how far the scan must go is unknown. When `a` is the row key (`INTEGER PRIMARY KEY`, or the key of a `WITHOUT ROWID` table), the statement does stop after `n` matching rows: the Region applies the condition while it reads in key order. When `a` is a key declared on a rowid table, it stops only if the statement also has a range on it (`AND a > ?`), and reads the table once otherwise (see [Data layout](#data-layout)) | an index on `(status, a)`, or a partial index `ON t (a) WHERE …` that the conditions imply |
 | a range, the order, or `max()` of the primary key, inside a transaction that has already written a row in that range | the Region cannot see the uncommitted write, so the Worker reads by itself and applies the write: the whole table when the row key is the primary key, and all the key entries in the range when the key is declared on a rowid table (one request per Region, but no stop at `LIMIT`) | read before writing, or read a narrower range than the one written to |
 | `a = ? OR b > ?` over two indexes, when a term is only a range, or there are more than four terms | an `OR` of equalities (`email = ? OR name = ?`) is read as one index lookup per term. A range may match most of the table, and there are no table statistics to tell, so the statement keeps the one scan it has | two statements, or `UNION` |
 | a join of three or more tables where only a table written later has a narrow condition: `a JOIN b … JOIN c … WHERE c.tag = ?` | there are no table statistics, so inner joins start in the order they are written. With two tables, either order is read through the index | write the table with the narrow condition first: `c JOIN b … JOIN a …` |

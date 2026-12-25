@@ -23,7 +23,7 @@ import {
 } from "../batch";
 import { encodeDataKeyForUniquePayload, encodeUniquePointKey, indexKeyHeader, keyFollowOf, sharesRowSpace, solePointKey } from "../codec/index-entry";
 import { decodeRawRow } from "../codec/row";
-import { decodeTableRowsBatchAsync, estimateHydratedRowBytes, toastHydrationBudget } from "../codec/toast";
+import { decodeTableRowsBatchAsync, estimateHydratedRowBytes, TOAST_ROW_THRESHOLD_BYTES, toastHydrationBudget } from "../codec/toast";
 import {
   compareBytes,
   concatBytes,
@@ -360,7 +360,9 @@ class TableScanOperator implements BatchOperator {
           } else {
             if (this.spanIdx >= this.plan.spans.length) break;
             const sp = this.plan.spans[this.spanIdx++]!;
-            this.iter = this.rt.txn.scanKv(sp)[Symbol.asyncIterator]();
+            // 区間がヘッダまで決まっていない走査 (表の全部) は、同じ区間に並ぶ索引の項目を、Region に読み飛ばさせる。
+            const only = this.plan.exactHeaderMatched ? {} : { only: { tableId: this.plan.table.tableId, kind: 0 } };
+            this.iter = this.rt.txn.scanKv(sp, only)[Symbol.asyncIterator]();
           }
         }
         const step = await this.iter.next();
@@ -946,8 +948,8 @@ class IndexLookupJoinOperator implements BatchOperator {
     private readonly rt: ExecRuntime,
     drained: boolean,
   ) {
-    // 外側順を保つ結合の上には、早く止まる TopN がいる。
-    this.drained = drained && plan.preserveOuterOrder !== true;
+    // 外側順を保つ結合の上には、早く止まる TopN がいる。ただし、外側がその上位 n 件そのものなら、全部読む。
+    this.drained = plan.outerAllRead === true || (drained && plan.preserveOuterOrder !== true);
     this.window = this.initialWindow();
     this.leftOp = buildOperator(plan.left, rt, this.drained);
     this.ctx = buildEvalContext(rt);
@@ -977,9 +979,12 @@ class IndexLookupJoinOperator implements BatchOperator {
     return this.window >= ILJ_WINDOW_MAX ? DEFAULT_BATCH_SIZE : Math.max(1, Math.floor(this.window / ILJ_WINDOW_GROWTH));
   }
 
-  /** 次に束ねる本体行の数。大きさを知る前は窓の初期値、知った後は 1 往復分が水和の予算に収まる数を超えない。 */
+  /**
+   * 次に束ねる本体行の数。大きさを知る前は窓の初期値 (最後まで読む結合なら、どの行も本体の最大の大きさでも演算子の上限に
+   * 収まる数。32 MiB で 64 行)、知った後は 1 往復分が水和の予算に収まる数を超えない。
+   */
   private dataWindow(budget: number): number {
-    if (this.rowsSeen === 0) return ILJ_WINDOW_START;
+    if (this.rowsSeen === 0) return this.drained ? Math.max(ILJ_WINDOW_START, Math.floor(this.maxBytes / TOAST_ROW_THRESHOLD_BYTES)) : ILJ_WINDOW_START;
     return Math.max(1, Math.min(this.window, Math.floor(budget / this.avgRowBytes)));
   }
 
@@ -2550,14 +2555,13 @@ class StepCacheOperator implements BatchOperator {
  * 並びを持つ項目の列を束で読み、その行に条件を当て、当たる行を並びの順に need 件まで返す (plan.ts の ordered_filter)。
  *
  * 束は 2 段で読む。まず、項目の出どころ (`source`) の「続きの区間から、並びの順に size 件」の走査で、束の項目を決める。
- * その上位 n 件 (top_n.readBound) が、次の RPC を送る前に、束が答えを決めた範囲を読取集合に載せる。次に、その項目が指す
- * 行だけを読む走査 (`rows`。区間は行のキーの点) を送る。Region が行に条件を当て、当たった行だけを返すので、往復は束の
- * 大きさに依らず 2 段で、当たらない行は Worker へ来ない。返った行は、項目の順に並べ直す。
+ * その上位 n 件 (top_n.readBound) が、次の RPC を送る前に、束が答えを決めた範囲を読取集合に載せる。次に、表を読む計画
+ * (`once`) の区間を、その項目が指す行のキー (点) に絞って流す。Region が行に条件を当て、自分の上位 need 件だけを返すので、
+ * 往復は束の大きさに依らず 2 段で、当たらない行も、当たりすぎた行も、Worker へ来ない。
  *
  * 次の束は、最後の項目の先から読む (restSpans)。最初の束は小さく、次からは、それまでの当たりの割合から残りに要る項目を
- * 見積もって決める。当たりがまだ無ければ、4 倍に広げる。見積もりが予算に収まらないか、予算を使い切ったら、束で読むのを
- * やめて、表を 1 度読む計画 (`fallback`) で答えを最初から作り直す。束で読んだ分は答えに使わないので、どこで切り替えても
- * 答えは 1 つの計画のものになる。
+ * 見積もって決める。見積もりが予算に収まらないか、予算を使い切ったら、束で読むのをやめて、表を 1 度読む計画 (`once` を
+ * そのまま) で答えを最初から作り直す。束で読んだ分は答えに使わないので、どこで切り替えても答えは 1 つの計画のものになる。
  */
 class OrderedFilterOperator implements BatchOperator {
   private done = false;
@@ -2583,7 +2587,7 @@ class OrderedFilterOperator implements BatchOperator {
 
   private async collect(): Promise<SqlValue[][]> {
     const { plan, rt } = this;
-    const { source, need, output } = plan;
+    const { source, need } = plan;
     if (need <= 0) return [];
     // 取引が読む項目の区間に書いていれば、Region はその書込を知らない。束で読む前の読み方 (Worker が書込を重ねる) にする。
     if (rt.txn.hasStagedWritesIn(source.readBound.spans)) return collectPlanRows(plan.written, rt);
@@ -2595,7 +2599,7 @@ class OrderedFilterOperator implements BatchOperator {
       const entries = await collectPlanRows(this.entriesPlan(spans, size), rt, undefined, "ordered read batch");
       examined += entries.length;
       for (const row of await this.matchingRows(entries)) {
-        found.push(output.map((i) => row[i] ?? null));
+        found.push(row);
         if (found.length === need) return found;
       }
       // 束が埋まらなければ、項目はもう無い。
@@ -2604,16 +2608,17 @@ class OrderedFilterOperator implements BatchOperator {
       const rest = restSpans({ ...source.readBound, spans }, source.orderBy.map((o) => evalExprSync(o.expr, last, this.ctx)));
       if (rest === null) break;
       if (rest.length === 0) return found;
-      // 次の束。当たりがまだ無ければ、当たりの割合は分からないので、4 倍に広げる。当たりがあれば、その割合から残りに要る
-      // 項目を見積もる (2 倍の余裕)。予算に収まらないなら、束で読むのをやめる。
+      // 次の束。残りに要る項目を、それまでの当たりの割合から見積もる (2 倍の余裕)。当たりがまだ無ければ、次の 1 件で当たると見る。
+      // 予算に収まらないなら、束で読むのをやめる。ただし最初の束だけでは、薄いのか、たまたま当たらなかったのかが分からないので、
+      // 当たりの無い最初の束の後は、収まらなくても、予算の残りまで読んでみる。
       const room = plan.budget - examined;
       const estimate = Math.ceil((2 * (need - found.length) * examined) / Math.max(found.length, 1));
-      if (room <= 0 || (found.length > 0 && estimate > room)) break;
+      if (room <= 0 || (estimate > room && (found.length > 0 || examined > plan.first))) break;
       spans = rest;
-      // 見積もりが外れても束の数が対数で済むように、前の束の倍より小さくはしない。
-      size = Math.min(found.length > 0 ? Math.max(estimate, size * 2) : size * 4, room);
+      // 見積もりが外れても束の数が対数で済むように、前の束の倍 (当たりが無ければ 4 倍) より小さくはしない。
+      size = Math.min(Math.max(estimate, size * (found.length > 0 ? 2 : 4)), room);
     }
-    return collectPlanRows(plan.fallback, rt);
+    return collectPlanRows(plan.once, rt);
   }
 
   /** 区間 spans の先頭から、並びの順に size 件の項目を読む計画。読んだ区間は、上位 n 件が「束の最後の項目まで」に縮めて載せる。 */
@@ -2631,30 +2636,26 @@ class OrderedFilterOperator implements BatchOperator {
     };
   }
 
-  /** 束の項目が指す行のうち、条件に当たるもの。項目の順に並べて返す。 */
+  /** 束の項目が指す行のうち、条件に当たるものの、並びの順の先頭 need 件。 */
   private async matchingRows(entries: readonly SqlValue[][]): Promise<SqlValue[][]> {
     if (entries.length === 0) return [];
     const { plan } = this;
     const { table } = plan.source.readBound;
     const pk = table.pkColumns[0]!;
-    const rank = new Map<bigint, number>();
-    const keys: Uint8Array[] = [];
-    for (const [at, entry] of entries.entries()) {
+    const keys = entries.map((entry) => {
       const rowid = entry[plan.entryRowidAt];
       if (rowid?.tag !== "int") throw new Error("internal: an index entry without a rowid");
-      rank.set(rowid.value, at);
-      keys.push(encodeDataRowKey(table.tableId, slotOf(table, rowid, pk.collation), [rowid], [pk.dir], [pk.collation]));
-    }
+      return encodeDataRowKey(table.tableId, slotOf(table, rowid, pk.collation), [rowid], [pk.dir], [pk.collation]);
+    });
     keys.sort(compareBytes);
     const points = keys.map((key) => ({ startKey: key, endKey: nextKeyAfter(key) }));
-    const read = (scan: PhysicalPlan): PhysicalPlan =>
-      scan.kind === "coprocessor_scan" ? { ...scan, spans: points, fallbackPlan: read(scan.fallbackPlan) } : scan.kind === "table_scan" ? { ...scan, spans: points } : scan;
-    const rows = await collectPlanRows(read(plan.rows), this.rt, undefined, "ordered read batch");
-    const order = (row: readonly SqlValue[]) => {
-      const rowid = row[plan.rowidAt];
-      return (rowid?.tag === "int" ? rank.get(rowid.value) : undefined) ?? Number.MAX_SAFE_INTEGER;
+    const at = (scan: PhysicalPlan): PhysicalPlan => {
+      if (scan.kind === "top_n") return { ...scan, input: at(scan.input) };
+      if (scan.kind === "coprocessor_scan") return { ...scan, spans: points, fallbackPlan: at(scan.fallbackPlan) };
+      if (scan.kind === "table_scan") return { ...scan, spans: points };
+      throw new Error(`internal: ordered_filter over ${scan.kind}`);
     };
-    return rows.sort((a, b) => order(a) - order(b));
+    return collectPlanRows(at(plan.once), this.rt, undefined, "ordered read batch");
   }
 
   close(): void {}

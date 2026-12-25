@@ -28,6 +28,7 @@ const jobs = (n: number, every: number) =>
   });
 const DDL = "CREATE TABLE jobs (id TEXT PRIMARY KEY, st INT, removed_at INT, body TEXT)";
 const PAGE = "SELECT * FROM jobs WHERE removed_at IS NULL AND id > 'k1' ORDER BY id LIMIT 20";
+/** 鍵の範囲がない、同じ文。表を 1 度読む。 */
 const FIRST = "SELECT * FROM jobs WHERE removed_at IS NULL ORDER BY id LIMIT 20";
 
 describe("鍵の順に読んで、鍵でない列の条件に当てる: 読む行と往復は表の大きさに依らない", () => {
@@ -38,40 +39,93 @@ describe("鍵の順に読んで、鍵でない列の条件に当てる: 読む�
     [100, "100 行に 1 行が当たる", 8, 16_000],
   ] as const)
     it(`${name}: 2,000 行でも 8,000 行でも同じ`, async () => {
-      for (const sql of [PAGE, FIRST]) {
-        const costs: number[][] = [];
-        for (const n of [2_000, 8_000]) {
-          const bed = await CostBed.of([DDL, ...jobs(n, every)], spansFromCuts(tableSlotCuts([1], 2)));
-          try {
-            const got = await bed.measure(sql, "auto");
-            expect(text(got.outcome), sql).toEqual(text(bed.sqlite(sql, "auto")));
-            expect(await bed.explain(sql)).toContain("OrderedFilter");
-            expect(got.trips, `${sql}: ${got.methods}`).toBeLessThanOrEqual(trips);
-            expect(got.rows, sql).toBeLessThanOrEqual(rows);
-            costs.push([got.trips, got.rows]);
-          } finally {
-            bed.close();
-          }
+      const costs: number[][] = [];
+      for (const n of [2_000, 8_000]) {
+        const bed = await CostBed.of([DDL, ...jobs(n, every)], spansFromCuts(tableSlotCuts([1], 2)));
+        try {
+          const got = await bed.measure(PAGE, "auto");
+          expect(text(got.outcome)).toEqual(text(bed.sqlite(PAGE, "auto")));
+          expect(await bed.explain(PAGE)).toContain("OrderedFilter");
+          expect(got.trips, got.methods).toBeLessThanOrEqual(trips);
+          expect(got.rows).toBeLessThanOrEqual(rows);
+          costs.push([got.trips, got.rows]);
+        } finally {
+          bed.close();
         }
-        // 往復は、表が 4 倍になっても増えない。
-        expect(costs[1]![0], sql).toBeLessThanOrEqual(costs[0]![0]!);
       }
+      if (process.env.STATS) console.log(name, JSON.stringify(costs));
+      // 往復は、表が 4 倍になっても増えない。
+      expect(costs[1]![0]).toBeLessThanOrEqual(costs[0]![0]!);
     }, 120_000);
 
-  it("当たらない条件: 予算まで束で読み、表を 1 度読んで終わる (往復は増えない)", async () => {
-    for (const [n, trips] of [[2_000, 10], [8_000, 10]] as const) {
+  it("当たらない条件: 束を 2 つ読んで見切りを付け、表を 1 度読んで終わる (往復は増えない)", async () => {
+    for (const n of [2_000, 8_000]) {
       const bed = await CostBed.of([DDL, ...jobs(n, 0)], spansFromCuts(tableSlotCuts([1], 2)));
       try {
-        for (const sql of [PAGE, FIRST]) {
-          const got = await bed.measure(sql, "auto");
-          expect(text(got.outcome)).toEqual([]);
-          expect(got.trips, got.methods).toBeLessThanOrEqual(trips);
-          // 表を 1 度読む分 (項目と行で 2n) と、予算の分 (Region ごとの項目と、束の行)。
-          expect(got.rows).toBeLessThanOrEqual(2 * n + 4 * 4_096);
-        }
+        const got = await bed.measure(PAGE, "auto");
+        if (process.env.STATS) console.log("当たらない", n, got.trips, got.rows);
+        expect(text(got.outcome)).toEqual([]);
+        expect(got.trips, got.methods).toBeLessThanOrEqual(7);
+        // 表を 1 度読む分 (行と、一定の数の項目) と、束の分 (Region ごとの項目と、束の行)。
+        expect(got.rows).toBeLessThanOrEqual(n + 1_000 + 3 * 4_096);
       } finally {
         bed.close();
       }
+    }
+  }, 120_000);
+
+  it("鍵の範囲がない文は、表を 1 度読む: 条件が薄くても、表が小さくても、往復は 2 段", async () => {
+    for (const every of [2, 0]) {
+      const bed = await CostBed.of([DDL, ...jobs(2_000, every)], spansFromCuts(tableSlotCuts([1], 2)));
+      try {
+        const got = await bed.measure(FIRST, "auto");
+        expect(text(got.outcome)).toEqual(text(bed.sqlite(FIRST, "auto")));
+        expect(got.trips, got.methods).toBeLessThanOrEqual(2);
+        expect(got.rows).toBeLessThanOrEqual(2_000 + 1_000);
+      } finally {
+        bed.close();
+      }
+    }
+  }, 120_000);
+
+  it("条件が鍵だけの文は、上位 n 件の行を 1 度で引く (行の大きさを知らなくても、64 行までは分けない)", async () => {
+    const bed = await CostBed.of([DDL, ...jobs(2_000, 2)], spansFromCuts(tableSlotCuts([1], 2)));
+    try {
+      for (const limit of [5, 20, 64]) {
+        const sql = `SELECT * FROM jobs WHERE id > 'k1' ORDER BY id LIMIT ${limit}`;
+        const got = await bed.measure(sql, "auto");
+        expect(text(got.outcome)).toEqual(text(bed.sqlite(sql, "auto")));
+        expect(got.trips, `${sql}: ${got.methods}`).toBeLessThanOrEqual(3);
+      }
+    } finally {
+      bed.close();
+    }
+  }, 120_000);
+
+  it("大きい行と大きい LIMIT: 束に当たる行が多くても、Region は上位 n 件だけを返す (メモリの上限を超えない)", async () => {
+    // 束は LIMIT の 4 倍の項目を読む。当たった行を全部返すと 4,000 行 × 10 KB で、演算子の上限 (32 MiB) を超えて失敗していた。
+    const rows = Array.from({ length: 10 }, (_, b) => `INSERT INTO jobs VALUES ${Array.from({ length: 500 }, (_, i) => `('k${b * 500 + i}', 0, NULL, printf('%.10000c', 'b'))`).join(", ")}`);
+    const bed = await CostBed.of([DDL, ...rows], spansFromCuts(tableSlotCuts([1], 2)));
+    try {
+      const sql = "SELECT id, length(body) FROM (SELECT * FROM jobs WHERE removed_at IS NULL AND id > 'k1' ORDER BY id LIMIT 1000)";
+      const got = await bed.measure("SELECT * FROM jobs WHERE removed_at IS NULL AND id > 'k1' ORDER BY id LIMIT 1000", "auto");
+      expect("error" in got.outcome ? got.outcome.error : got.outcome.rows.length).toBe(1_000);
+      expect(text((await bed.measure(sql, "auto")).outcome)).toEqual(text(bed.sqlite(sql, "auto")));
+    } finally {
+      bed.close();
+    }
+  }, 120_000);
+
+  it("LIMIT がとても大きい文は、束に分けず、はじめから表を 1 度読む", async () => {
+    const bed = await CostBed.of([DDL, ...jobs(1_000, 2)], spansFromCuts(tableSlotCuts([1], 2)));
+    try {
+      for (const [limit, plan] of [[10_000, true], [100_000, false]] as const) {
+        const sql = `SELECT id FROM jobs WHERE removed_at IS NULL AND id > 'k1' ORDER BY id LIMIT ${limit}`;
+        expect((await bed.explain(sql)).includes("OrderedFilter"), sql).toBe(plan);
+        expect(text((await bed.measure(sql, "auto")).outcome)).toEqual(text(bed.sqlite(sql, "auto")));
+      }
+    } finally {
+      bed.close();
     }
   }, 120_000);
 });
@@ -115,10 +169,12 @@ describe("鍵の順に読んで、鍵でない列の条件に当てる: 答え�
         "SELECT k, w FROM a WHERE w <> 'w8' ORDER BY k DESC LIMIT 60",
         // 当たらない。
         "SELECT * FROM a WHERE v = 9 ORDER BY k LIMIT 3",
+        "SELECT * FROM a WHERE v = 9 AND k > 'k01' ORDER BY k LIMIT 3",
         // 複合の鍵。2 つ目の列は DESC で宣言してある。
         "SELECT * FROM b WHERE v = 3 ORDER BY p, q DESC LIMIT 5",
         "SELECT * FROM b WHERE v <> 3 AND p >= 'y' ORDER BY p, q DESC LIMIT 6 OFFSET 2",
         "SELECT * FROM b WHERE v = 0 ORDER BY p DESC, q LIMIT 4",
+        "SELECT * FROM b WHERE v = 0 AND p > 'x' ORDER BY p DESC, q LIMIT 4 OFFSET 3",
         // NOCASE の鍵: 'k02' と 'K03' は、大文字小文字を分けない順に並ぶ。
         "SELECT * FROM c WHERE v = 1 AND k > 'K05' ORDER BY k LIMIT 6",
         "SELECT * FROM c WHERE v = 0 ORDER BY k DESC LIMIT 5",
@@ -134,11 +190,12 @@ describe("鍵の順に読んで、鍵でない列の条件に当てる: 答え�
         it(sql, async () => {
           const got = await bed.measure(sql, "auto");
           expect(text(got.outcome)).toEqual(text(bed.sqlite(sql, "auto")));
-          expect(await bed.explain(sql)).toContain("OrderedFilter");
+          // 鍵の範囲がなければ、表を 1 度読む。
+          expect((await bed.explain(sql)).includes("OrderedFilter")).toBe(/ (k|p) (<|>|>=) /.test(sql));
         });
 
       it("NULL になりうる鍵で、列の向きが混ざった並びは、項目を 1 つに決めないので使わない", async () => {
-        const sql = "SELECT * FROM f WHERE v <> 2 ORDER BY p, q DESC LIMIT 9";
+        const sql = "SELECT * FROM f WHERE v <> 2 AND p > 'a' ORDER BY p, q DESC LIMIT 8";
         expect(await bed.explain(sql)).not.toContain("OrderedFilter");
         expect(text((await bed.measure(sql, "auto")).outcome)).toEqual(text(bed.sqlite(sql, "auto")));
       });

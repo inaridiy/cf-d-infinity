@@ -121,7 +121,7 @@ function mapScans(plan: PhysicalPlan, onScan: (scan: ScanPlan) => PhysicalPlan, 
       return plan;
     // 走査を置き換えた後は、項目を束で読めない。表を読んで上位を選ぶ計画 (同じ出力) にする。
     case "ordered_filter":
-      return go(plan.fallback);
+      return go(plan.once);
   }
 }
 

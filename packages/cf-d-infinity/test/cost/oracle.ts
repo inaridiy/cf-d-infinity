@@ -128,6 +128,9 @@ export const KNOWN: Record<string, string> = {
   "or-across-columns":
     "列をまたぐ OR は、今より多く読みうる形では和にしない (範囲だけの項がある、別の条件の索引で絞れていて点読みでない項がある、5 項以上)。残りの多くは、OR の外の相関副問い合わせが原因",
   "in-subquery-driver": "IN (副問い合わせ) の結果から外側を索引で引かない",
+  "ordered-filter:no-range":
+    "主キーを宣言した rowid の表を、鍵の範囲なしで鍵の順に読み、ほかの列の条件で絞る文は、表を 1 度読む (往復は増えない)。項目を束で読めば条件が濃いときに止まれるが、" +
+    "薄いときと小さい表では往復が増え、どちらかは統計がなければ分からない",
   "order-by-one-row": "高々 1 行に決まる文でも、ORDER BY の中の副問い合わせを評価する (SQLite は並べ替えごと省く)",
   "derived-aggregate": "集約したビューとの結合で、外側の等値をビューの中へ伝えない",
 };
@@ -176,7 +179,7 @@ const orderedFilterAt = (schema: Schema, seed: number, index: number) => generat
  */
 const EXAMINED_FACTOR = 4;
 const SLOT_SEEKS = 256;
-const ORDERED_TRIPS = 12;
+const ORDERED_TRIPS = 10;
 /** seed ごとに流す、行ごとの値の文と、CTE を何か所かで読む文の数 (それぞれ)。 */
 const PER_ROW_STATEMENTS = 12;
 
@@ -343,7 +346,7 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
     // 鍵の順に読んで、ほかの列の条件に当たる行を n 件取る文。SQLite が実際に調べた行と比べる。
     for (let index = 0; index < PER_ROW_STATEMENTS * 2; index++) {
       const stmt = orderedFilterAt(schema, seed, index);
-      const at = { cause: `ordered-filter:${stmt.keyOrder!.density}`, seed, index, sql: stmt.sql, tags: stmt.tags };
+      const at = { cause: stmt.keyOrder!.whole ? "ordered-filter:no-range" : `ordered-filter:${stmt.keyOrder!.density}`, seed, index, sql: stmt.sql, tags: stmt.tags };
       for (const bed of [beds.small, beds.large]) {
         const got = await bed.measure(stmt.sql, "auto");
         const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "auto"), got.outcome);
@@ -355,7 +358,7 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
         const regions = tableRegions(layout);
         const allowed = EXAMINED_FACTOR * (examined + regions * (rate > 0 ? Math.ceil(need / rate) : 0)) + regions * SLOT_SEEKS;
         if (got.rows > allowed) report.findings.push({ kind: "examined-over", ...at, detail: `${numbers}、上限 ${allowed}` });
-        if (got.trips > ORDERED_TRIPS) report.findings.push({ kind: "trips-over", ...at, detail: numbers });
+        if (got.trips > ORDERED_TRIPS) report.findings.push({ kind: "trips-over", ...at, cause: `ordered-filter:${stmt.keyOrder!.density}`, detail: numbers });
       }
     }
     const clean: { stmt: Stmt; alone: Measure }[] = [];

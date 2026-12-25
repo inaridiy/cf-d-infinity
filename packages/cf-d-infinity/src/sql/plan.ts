@@ -649,6 +649,8 @@ export type PhysicalPlan =
       readonly residualCondition?: BoundExpr;
       /** true のとき外側 (`left`) の行順を保って小バッチごとに即 yield する (上位 presorted TopN 用)。 */
       readonly preserveOuterOrder?: boolean;
+      /** true のとき、上の演算子は、外側 (`left`) の行を必ず全部使う (外側が、上の TopN と同じ上位 n 件のとき)。 */
+      readonly outerAllRead?: boolean;
       /** 再帰の腕の中なら、MPP で HashJoin に戻したときの `buildOnce`。 */
       readonly buildOnce?: boolean;
       readonly schema: readonly OutputColumn[];
@@ -745,31 +747,26 @@ export type PhysicalPlan =
        *
        * `WHERE removed_at IS NULL AND id > ? ORDER BY id LIMIT 20` のように、並びは項目で決まるが、条件は行を読むまで分からない
        * 文に使う。項目を束で取り (最初の束は `first` 件)、その行に条件を当て、`need` 件当たれば止まる。当たりが薄くて、
-       * 読む項目が `budget` を超える見込みになったら、束で読むのをやめて、`fallback` で答えを最初から作り直す。
+       * 読む項目が `budget` を超える見込みになったら、束で読むのをやめて、`once` で答えを最初から作り直す。
        * 読む行は「当たるまでに調べる行の定数倍」か「表を 1 度 + 予算」で、往復は表の大きさに比例しない。
        *
        * 読取集合には、束を 1 つ読むたびに、その束が答えを決めた範囲 (束の上位 n 件の readBound) と、読んだ行のキーが載る。
        */
       readonly kind: "ordered_filter";
       readonly source: OrderedSource;
-      /**
-       * 束の項目が指す行を読む走査。束ごとに、読む区間を「その束の行のキー」(点の区間) に差し替える。条件はこの走査が持ち、
-       * Region が行に当てて、当たった行だけを返す (当たらない行は Worker へ来ない)。出力は行の列で、rowid を含む。
-       */
-      readonly rows: PhysicalPlan;
-      /** `source` の項目の出力と、`rows` の出力の、rowid の列。項目の順に行を並べ直すのに使う。 */
+      /** `source` の項目の出力の、rowid の列。 */
       readonly entryRowidAt: number;
-      readonly rowidAt: number;
-      /** 出力の列 (`rows` の出力の何列目か)。 */
-      readonly output: readonly number[];
       /** 返す行の上限 (LIMIT + OFFSET)。 */
       readonly need: number;
       /** 最初の束の項目の数。 */
       readonly first: number;
       /** 束で読む項目の総数の上限。 */
       readonly budget: number;
-      /** 予算を超える見込みのときの計画。表を 1 度読んで、並びの順の上位 `need` 件を返す。出力は同じ形。 */
-      readonly fallback: PhysicalPlan;
+      /**
+       * 表を 1 度読んで、条件に当たる行のうち、並びの順の上位 `need` 件を返す計画 (Region も自分の上位 `need` 件だけを返す)。
+       * 束の行を読むときは、この計画の読む区間を、その束の行のキー (点) に差し替える。予算を超える見込みのときは、そのまま流す。
+       */
+      readonly once: PhysicalPlan;
       /** 取引が、読む項目の区間に未確定の書込を持つときの計画 (束で読む前の読み方)。並びの順の上位 `need` 件を返す。 */
       readonly written: PhysicalPlan;
       readonly schema: readonly OutputColumn[];
