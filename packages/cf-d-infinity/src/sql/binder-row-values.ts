@@ -15,6 +15,7 @@ import {
   planHasOuterRef,
   type BindExprOptions,
   type BindScope,
+  subqueryScopes,
 } from "./binder-scope";
 import type { BinaryOp, BoundExpr } from "./expr-ir";
 import { dropSortedSubtype } from "./json-subtype";
@@ -55,7 +56,7 @@ export function bindRowOperand(node: Node, scope: BindScope, state: BindState, o
   if (node.type === "paren_expr") {
     const inner = insideParens(node);
     if (inner.type === "select_stmt" || inner.type === "compound_select_stmt") {
-      const query = state.hooks.bindQueryNode(inner, state, [scope, ...scope.outerScopes]);
+      const query = state.hooks.bindQueryNode(inner, state, subqueryScopes(scope, opts));
       return query.schema.length === 1
         ? [scalarSubquery(query)]
         : query.schema.map((_, column) => scalarSubquery(query, column));

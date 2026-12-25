@@ -44,6 +44,13 @@ const SQL_ERRORS = new Set(["SqlError", "UnsupportedError", "ConstraintError", "
 const STATE_CHECK_ROWS = 60;
 const STATE_CHECK_ROWS_AT_END = 5000;
 
+/**
+ * 答えを比べない PRAGMA。1 つのファイルとしての置き方、メモリの使い方、接続の設定で、D∞ には対応するものがない。
+ * 外部キーは D∞ が効かせないと決めてあるので、SQLite の側でも効かせない (foreign_keys を流さない)。
+ */
+const FILE_PRAGMAS =
+  /^(foreign_keys|defer_foreign_keys|journal_mode|journal_size_limit|temp_store|temp_store_directory|page_size|max_page_count|page_count|freelist_count|auto_vacuum|incremental_vacuum|mmap_size|cache_size|cache_spill|default_cache_size|synchronous|locking_mode|secure_delete|wal_checkpoint|wal_autocheckpoint|database_list|recursive_triggers|busy_timeout|threads|encoding|data_version|schema_version|compile_options|module_list|function_list|pragma_list|soft_heap_limit|hard_heap_limit|analysis_limit|optimize|shrink_memory|fullfsync|checkpoint_fullfsync|cell_size_check|reverse_unordered_selects|automatic_index|stats)$/;
+
 const ROWID_KEY = "automatic rowid differs";
 
 const ident = (n: string) => `"${n.replaceAll('"', '""')}"`;
@@ -282,6 +289,7 @@ async function compareOne(pair: Pair, item: Extract<ScriptItem, { k: "sql" }>): 
 
   // 接続か保存先の設定と、取引の制御。SQLite の SAVEPOINT の中では流せない。
   if (/^(PRAGMA|ATTACH|DETACH|VACUUM|REINDEX|ANALYZE)$/.test(head)) {
+    if (head === "PRAGMA" && FILE_PRAGMAS.test(pragmaName(toks))) return { v: "skipped", key: "PRAGMA about the database file, memory or foreign key enforcement" };
     const d = await pair.dinf(sql, params);
     if (!d.ok) {
       const o = failure(d.err);

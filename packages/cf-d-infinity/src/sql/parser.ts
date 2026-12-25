@@ -7,7 +7,7 @@
 // 欄は、文面に現れる順に作る。出し直し (printer.ts) が、欄を作った順にたどるからである。
 // 空白と注釈は、次のトークンが葉 (予約語、識別子、literal、引数) ならその葉の leading に、記号 (`(` `)` `,` `.` と
 // 記号の演算子) なら、直前に読み終えた節の trailing に付ける。節を配列から外すと、その節の前後の空白も一緒に消える。
-import { SqlError } from "../errors";
+import { ResourceLimitError, SqlError } from "../errors";
 import { tokenize, unquote, type Token } from "./lexer";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -102,8 +102,19 @@ function trimSqlSpace(s: string): string {
   return s.slice(a, b);
 }
 
+/** 式の木の高さの上限。SQLite の SQLITE_MAX_EXPR_DEPTH と同じ。 */
+const MAX_EXPR_DEPTH = 1000;
+/** 複合 SELECT の項の数の上限。SQLite の SQLITE_MAX_COMPOUND_SELECT と同じ。 */
+const MAX_COMPOUND_SELECT = 500;
+/**
+ * 括弧・関数の引数・副問い合わせ・CASE・前置の演算子と、比較などの連なりの、入れ子の深さの上限 (nests)。これらは再帰で読むので、上限がないと、受け取るか
+ * どうかがその時のスタックの残りで決まる。Workers の既定のスタックの半分ほどで、最後の段まで通る深さにしてある。
+ */
+export const MAX_NESTING = 250;
+
 class Parser {
   private i = 0;
+  private nesting = 0;
   private readonly toks: Token[];
   /** いま読んでいる文の引数の番号。文ごとに作り直す (program)。 */
   private params = new ParamNumbering();
@@ -220,7 +231,7 @@ class Parser {
     const open = this.t;
     if (!this.isOp("(")) this.fail();
     this.i++;
-    const expr = inner();
+    const expr = this.nested(inner);
     this.op(")", expr);
     const n: Node = { type: "paren_expr", expr, range: [open.start, this.last] };
     if (open.ws) n.leading = open.ws;
@@ -243,6 +254,14 @@ class Parser {
 
   private node(type: string, start: number, fields: Record<string, unknown>): Node {
     return { type, ...fields, range: [start, this.last] };
+  }
+
+  /** 入れ子を 1 つ深くして読む。 */
+  private nested<T>(read: () => T): T {
+    if (++this.nesting > MAX_NESTING) throw tooNested();
+    const out = read();
+    this.nesting--;
+    return out;
   }
 
   // ---- 式 ----
@@ -310,14 +329,14 @@ class Parser {
     const t = this.t;
     if (t.kind === "op" && (t.text === "-" || t.text === "+" || t.text === "~")) {
       this.i++;
-      const expr = this.expr(PREC.unary);
+      const expr = this.nested(() => this.expr(PREC.unary));
       const n: Node = { type: "prefix_op_expr", operator: t.text, expr, range: [t.start, expr.range[1]] };
       if (t.ws) n.leading = t.ws;
       return n;
     }
     if (this.isKw("NOT")) {
       const operator = this.kw();
-      const expr = this.expr(PREC.equality);
+      const expr = this.nested(() => this.expr(PREC.equality));
       return this.node("prefix_op_expr", t.start, { operator, expr });
     }
     return this.primary();
@@ -387,21 +406,8 @@ class Parser {
       case "CURRENT_TIME":
       case "CURRENT_TIMESTAMP":
         return this.node("func_call", start, { name: this.identifier() });
-      case "CASE": {
-        const caseKw = this.kw();
-        const expr = this.isKw("WHEN") ? undefined : this.expr();
-        const clauses: Node[] = [];
-        while (this.isKw("WHEN")) {
-          const s = this.t.start;
-          clauses.push(this.node("case_when", s, { whenKw: this.kw(), condition: this.expr(), thenKw: this.kw("THEN"), result: this.expr() }));
-        }
-        if (clauses.length === 0) this.fail();
-        if (this.isKw("ELSE")) {
-          const s = this.t.start;
-          clauses.push(this.node("case_else", s, { elseKw: this.kw(), result: this.expr() }));
-        }
-        return this.node("case_expr", start, { caseKw, expr, clauses, endKw: this.kw("END") });
-      }
+      case "CASE":
+        return this.nested(() => this.caseExpr());
       case "CAST": {
         // 式の先頭の CAST と RAISE は、SQLite では識別子として読まれない。
         if (!this.isOp("(", 1)) this.fail();
@@ -440,6 +446,23 @@ class Parser {
     }
     if (RESERVED.has(t.upper)) this.fail();
     return this.named();
+  }
+
+  private caseExpr(): Node {
+    const start = this.t.start;
+    const caseKw = this.kw();
+    const expr = this.isKw("WHEN") ? undefined : this.expr();
+    const clauses: Node[] = [];
+    while (this.isKw("WHEN")) {
+      const s = this.t.start;
+      clauses.push(this.node("case_when", s, { whenKw: this.kw(), condition: this.expr(), thenKw: this.kw("THEN"), result: this.expr() }));
+    }
+    if (clauses.length === 0) this.fail();
+    if (this.isKw("ELSE")) {
+      const s = this.t.start;
+      clauses.push(this.node("case_else", s, { elseKw: this.kw(), result: this.expr() }));
+    }
+    return this.node("case_expr", start, { caseKw, expr, clauses, endKw: this.kw("END") });
   }
 
   /** 識別子で始まる式。列の参照 (`a`、`t.a`、`s.t.a`) か、関数の呼び出し。 */
@@ -578,12 +601,13 @@ class Parser {
   select(withClause?: Node): Node {
     const leading = withClause ?? (this.isKw("WITH") ? this.withClause() : undefined);
     let left = this.selectCore(leading);
-    for (;;) {
+    for (let terms = 1; ; terms++) {
       let operator: Node | Node[];
       if (this.isKw("UNION")) operator = this.isKw("ALL", 1) ? this.kws("UNION", "ALL") : this.kw();
       else if (this.isKw("INTERSECT") || this.isKw("EXCEPT")) operator = this.kw();
       else break;
       const right = this.selectCore();
+      if (terms === MAX_COMPOUND_SELECT) throw new SqlError("too many terms in compound SELECT");
       left = { type: "compound_select_stmt", left, operator, right, range: [left.range[0], right.range[1]] };
     }
     // ORDER BY と LIMIT は文の全体に掛かるが、木では最後の SELECT の句として持つ。
@@ -1419,8 +1443,10 @@ class Parser {
       while (this.isOp(";")) this.i++;
       if (this.at(0).kind === "eof") return out;
       this.params = new ParamNumbering();
+      const first = this.i;
       const st = this.statement();
       st.paramCount = this.params.max;
+      if (this.i - first > MAX_NESTING) checkDepth(st);
       out.push(st);
       if (this.at(0).kind === "eof") return out;
       this.op(";", st);
@@ -1428,13 +1454,47 @@ class Parser {
   }
 }
 
+/** 式の木で 1 段と数える節。括弧は数えない (SQLite と同じ)。COLLATE は 2 項の演算子として数える (SQLite は数えない)。 */
+const EXPR_NODE = /^(binary|prefix_op|postfix_op|between|case|cast)_expr$|^func_call$|_literal$|^identifier$|^member_expr$|^parameter$/;
+
+/**
+ * 入れ子の 1 段と数える節。後の段が再帰で降りるもので、括弧 (関数の引数と副問い合わせを含む)・前置の演算子・CASE に、比較・IS・IN・
+ * LIKE・BETWEEN・COLLATE などの連なりを加えたもの。算術・`||`・AND・OR の連なりは、binder が回って読むので数えない。
+ */
+function nests(node: Node): boolean {
+  if (node.type !== "binary_expr") return /^(paren|prefix_op|postfix_op|between|case)_expr$/.test(node.type);
+  const op = node.operator;
+  if (typeof op === "string") return SYMBOL_PREC[op]! <= PREC.relational;
+  return Array.isArray(op) || (op.name !== "AND" && op.name !== "OR");
+}
+
+/**
+ * 式の木の高さと入れ子の深さが、上限に収まるかを調べる。高い木は長い連なりからもできるので、再帰せずに回る。
+ * どちらの上限を超えるにも、少なくともその数のトークンが要るので、短い文では調べない。
+ */
+function checkDepth(root: Node): void {
+  const rest: { node: Node; depth: number; nesting: number }[] = [{ node: root, depth: 0, nesting: 0 }];
+  for (let at = rest.pop(); at; at = rest.pop()) {
+    const { node } = at;
+    let { depth, nesting } = at;
+    if (!Array.isArray(node)) {
+      if (node.type === "select_stmt" || node.type === "compound_select_stmt") depth = 0;
+      else if (EXPR_NODE.test(node.type) && ++depth > MAX_EXPR_DEPTH)
+        throw new SqlError(`Expression tree is too large (maximum depth ${MAX_EXPR_DEPTH})`);
+      if (nests(node) && ++nesting > MAX_NESTING) throw tooNested();
+    }
+    for (const key of Object.keys(node)) {
+      const v = node[key];
+      if (key !== "range" && v && typeof v === "object") rest.push({ node: v, depth, nesting });
+    }
+  }
+}
+
+function tooNested(): Error {
+  return new ResourceLimitError(`expressions are nested more than ${MAX_NESTING} deep`);
+}
+
 /** 文の並びを解析する。構文の誤りは、SQLite と同じ形の文言の SqlError にする。 */
 export function parseSql(source: string): Node[] {
-  try {
-    return new Parser(source).program();
-  } catch (e) {
-    // 括弧や式の入れ子が深すぎる文。SQLite も同じ文言で断る。
-    if (e instanceof RangeError) throw new SqlError("parser stack overflow");
-    throw e;
-  }
+  return new Parser(source).program();
 }

@@ -51,6 +51,20 @@ describe("CREATE VIEW / DROP VIEW", () => {
       );
     }));
 
+  it("複合 SELECT の列の型は、最初の項が数への CAST なら NUM", () =>
+    withEnv(9410, async (env) => {
+      const views = [
+        "SELECT CAST(id AS INT) m, CAST(id AS REAL) n, CAST(id AS TEXT) o, id p FROM a UNION SELECT 1, 2, 3, 4",
+        "SELECT 1 m, 2 n UNION ALL SELECT CAST(id AS INT), CAST(id AS REAL) FROM a",
+        "SELECT CAST(id AS INT) m, CAST(id AS INT) n FROM a UNION ALL SELECT 'x', 1.5",
+        "SELECT * FROM (SELECT CAST(id AS REAL) m FROM a UNION SELECT 1)",
+        "SELECT CAST(id AS REAL) m FROM a UNION SELECT CAST(id AS INT) FROM a UNION SELECT 1 ORDER BY 1 LIMIT 3",
+        "VALUES (CAST(1 AS REAL)), (2), (3)",
+        "VALUES (CAST(1 AS REAL))",
+      ];
+      await env.same("CREATE TABLE a(id INTEGER PRIMARY KEY)", ...views.flatMap((v, i) => [`CREATE VIEW c${i} AS ${v}`, `PRAGMA table_info(c${i})`]));
+    }));
+
   it("元の表の変更・消滅・作り直し", () =>
     withEnv(9402, async (env) => {
       await env.same(...SETUP, "CREATE VIEW star AS SELECT * FROM a", "CREATE VIEW j AS SELECT s.k, b.v FROM star s JOIN b ON b.aid = s.id");

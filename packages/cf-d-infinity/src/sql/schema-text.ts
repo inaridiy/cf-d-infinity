@@ -169,11 +169,17 @@ export function tableText(table: TableSchema): string {
   if (table.fts) {
     const { fts } = table;
     const args = table.columns.map((c, i) => quoteIdent(c.name) + (fts.indexedColumns[i] === false ? " UNINDEXED" : ""));
-    args.push(
-      fts.tokenizer === "trigram"
-        ? `tokenize = 'trigram case_sensitive ${fts.caseSensitive ?? 0}'`
-        : `tokenize = 'unicode61 remove_diacritics ${fts.removeDiacritics ?? 1}'`,
-    );
+    const text = (s: string) => `'${s.replaceAll("'", "''")}'`;
+    if (fts.tokenize?.length) args.push(`tokenize = ${quoteIdent(fts.tokenize.map((t) => (/^\w+$/.test(t) ? t : text(t))).join(" "))}`);
+    else if (!fts.tokenize) {
+      args.push(
+        fts.tokenizer === "trigram"
+          ? `tokenize = 'trigram case_sensitive ${fts.caseSensitive ?? 0}'`
+          : `tokenize = 'unicode61 remove_diacritics ${fts.removeDiacritics ?? 1}'`,
+      );
+    }
+    if (fts.content) args.push(`content = ${text(fts.content.table)}`, ...(fts.content.table ? [`content_rowid = ${text(fts.content.rowid)}`] : []));
+    if (fts.contentlessDelete) args.push("contentless_delete = 1");
     return `CREATE VIRTUAL TABLE ${quoteIdent(table.name)} USING fts5(${args.join(", ")})`;
   }
   const parts = table.columns.map((c) => columnText(c, false));

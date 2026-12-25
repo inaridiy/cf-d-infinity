@@ -18,7 +18,6 @@
 
 import { describe, expect, it } from "vitest";
 import { SqlEngine } from "../src/exec/engine";
-import { UnsupportedError } from "../src/errors";
 import { SqliteOracle, compareStrictResults, type OracleResult } from "./oracle/sqlite-oracle";
 import { InMemTxnClient, buildRandomRegionSpans } from "./sim/inmem-txn";
 import { resolveSltPath, runSlt } from "./slt/runner";
@@ -419,28 +418,15 @@ describe("3. 集約問い合わせの相関副問い合わせは集約後の行�
     ]);
   });
 
-  it("副問い合わせの中の外側の列の集約 (sum(o.v) など) は形で拒否する", async () => {
-    // SQLite は外側の列だけを引数に持つ集約を外側の問い合わせの集約として扱う。D∞ はこの所属替えを持たないので、
-    // 文の形とスキーマだけで決まる `UnsupportedError` にする (規則 4)。
-    const env = new Env(302);
-    try {
-      for (const s of SETUP) await env.exec(s);
-      for (const q of [
-        "SELECT k, (SELECT max(w) FROM i WHERE i.w < sum(o.v)) FROM o GROUP BY k",
-        "SELECT (SELECT count(*) FROM i WHERE i.k = max(o.k)) FROM o",
-        "SELECT k FROM o GROUP BY k HAVING (SELECT count(*) FROM i WHERE i.w * 5 < sum(o.v)) > 0",
-        // 外側が集約クエリでなくても、外側の列の集約は外側の問い合わせを集約にする (結果は 1 行)。
-        "SELECT (SELECT sum(o.v) FROM i) FROM o",
-        "SELECT id, (SELECT count(o.v) FILTER (WHERE o.v > 1) FROM i) FROM o",
-      ]) {
-        expect(() => env.oracle.run(q), q).not.toThrow();
-        for (const engine of [env.off, env.on]) {
-          await expect(engine.run(q), q).rejects.toBeInstanceOf(UnsupportedError);
-        }
-      }
-    } finally {
-      env.close();
-    }
+  it("副問い合わせの中の外側の列の集約 (sum(o.v) など) は外側の問い合わせのもの", async () => {
+    await auditCases(302, SETUP, INDEXES, [
+      "SELECT k, (SELECT max(w) FROM i WHERE i.w < sum(o.v)) FROM o GROUP BY k",
+      "SELECT (SELECT count(*) FROM i WHERE i.k = max(o.k)) FROM o",
+      "SELECT k FROM o GROUP BY k HAVING (SELECT count(*) FROM i WHERE i.w * 5 < sum(o.v)) > 0",
+      // 外側が集約クエリでなくても、外側の列の集約は外側の問い合わせを集約にする (結果は 1 行)。
+      "SELECT (SELECT sum(o.v) FROM i) FROM o",
+      "SELECT max(id), (SELECT count(o.v) FILTER (WHERE o.v > 1) FROM i) FROM o",
+    ]);
   });
 });
 

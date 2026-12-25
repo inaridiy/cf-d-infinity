@@ -57,6 +57,8 @@ interface NamedSavepoint {
 export class SqlEngine {
   private activeTxn: TxnHandle | null = null;
   private readonly savepoints: NamedSavepoint[] = [];
+  /** 開いている取引が、BEGIN でなく SAVEPOINT で始まったか。その最も外側を RELEASE すると確定する (SQLite の isTransactionSavepoint)。 */
+  private openedBySavepoint = false;
   private disableOptimizations: boolean;
   private readonly nowMsProvider?: () => number;
   private readonly maxMemoryBytes?: number;
@@ -124,6 +126,7 @@ export class SqlEngine {
       ...(minReadTs !== undefined ? { minReadTs } : {}),
     });
     this.savepoints.length = 0;
+    this.openedBySavepoint = false;
   }
 
   async commit(): Promise<void> {
@@ -374,6 +377,7 @@ export class SqlEngine {
           this.activeTxn = await this.client.begin(
             minReadTs !== undefined ? { minReadTs } : undefined,
           );
+          this.openedBySavepoint = true;
         }
         const marker = this.activeTxn.createSavepoint();
         this.savepoints.push({ foldedName: asciiFold(stmt.name), marker });
@@ -393,7 +397,9 @@ export class SqlEngine {
           }
         }
         if (idx < 0) throw new SqlError(`no such savepoint: ${stmt.name}`);
-        this.savepoints.length = idx;
+        // 失敗したときの扱いも COMMIT と同じで、取引は巻き戻って終わっている。
+        if (idx === 0 && this.openedBySavepoint) await this.commit();
+        else this.savepoints.length = idx;
         return { columns: [], rows: [] };
       }
 

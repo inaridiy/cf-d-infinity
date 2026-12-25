@@ -78,12 +78,24 @@ export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
-const HEX = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, "0"));
-/** バイト列を Map や Set の鍵にするための 16 進表記。 */
+const HEX_CODES = Uint8Array.from("0123456789abcdef", (c) => c.charCodeAt(0));
+/**
+ * バイト列を Map や Set の鍵にするための 16 進表記。1 文字ずつ足すと、つなぎ目の分だけ 8 倍のメモリを掴んだままに
+ * なる (24 バイトの鍵で 616 バイト)。取引の書込 1 件ごとに 1 つ持つので、まとめて作る。
+ */
 export function bytesToHex(bytes: Uint8Array): string {
-  let s = "";
-  for (const b of bytes) s += HEX[b]!;
-  return s;
+  const CHUNK = 4096;
+  if (bytes.length > CHUNK) {
+    const parts: string[] = [];
+    for (let i = 0; i < bytes.length; i += CHUNK) parts.push(bytesToHex(bytes.subarray(i, i + CHUNK)));
+    return parts.join("");
+  }
+  const codes = new Array<number>(bytes.length * 2);
+  for (let i = 0; i < bytes.length; i++) {
+    codes[2 * i] = HEX_CODES[bytes[i]! >> 4]!;
+    codes[2 * i + 1] = HEX_CODES[bytes[i]! & 15]!;
+  }
+  return String.fromCharCode.apply(null, codes);
 }
 
 /** 複数の Uint8Array を 1 つに連結する。 */

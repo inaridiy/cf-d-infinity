@@ -195,6 +195,14 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       if (triggers.length > 0) state.triggers = triggers.filter((x) => x.tableId !== t.tableId);
       break;
     }
+    case "renew_table": {
+      const t = table(op.name);
+      if (t.tableId !== op.tableId) throw new StaleSchemaError(Math.max(0, state.schemaEpoch - 1), state.schemaEpoch);
+      // 索引は自分の表の tableId も持つ。いまは索引を持てない FTS5 の表だけが使うので、索引のある表は断る。
+      if (t.indexes.length > 0) throw new SqlError("table has indexes: " + op.name);
+      replace(t, { tableId: state.nextTableId++ });
+      break;
+    }
     case "rename_table": {
       const view = findView(op.oldName);
       if (view) throw new SqlError(`view ${view.name} may not be altered`);
