@@ -259,7 +259,7 @@ refused every time, including in development on one Region.
 | Area | Refused |
 |---|---|
 | Statements | `CREATE`/`DROP TRIGGER`, `CREATE TEMP VIEW`, `CREATE VIRTUAL TABLE` (except `fts5` with `unicode61 [remove_diacritics 0\|1]` or `trigram [case_sensitive 0\|1]` and optional `UNINDEXED` columns), `ATTACH`/`DETACH`, `VACUUM INTO`; the `temp` schema and attached schemas |
-| Table definitions | `FOREIGN KEY`/`REFERENCES`, `STRICT` and table options other than `WITHOUT ROWID`, `CREATE TABLE … AS SELECT`, `ON CONFLICT` clauses on column and table constraints |
+| Table definitions | `FOREIGN KEY`/`REFERENCES`, table options other than `WITHOUT ROWID` and `STRICT`, `CREATE TABLE … AS SELECT`, `ON CONFLICT FAIL` and `ON CONFLICT ROLLBACK` on a constraint (`ABORT`, `IGNORE` and `REPLACE` work; `OR FAIL` and `OR ROLLBACK` are refused in statements too) |
 | `ALTER TABLE` | nothing that SQLite accepts, except that a generated column added with a reference to itself is an error (SQLite accepts it and fails on reading) |
 | Queries | an inner join's `ON` clause that names a table further to the right (write it in `WHERE`), a `RIGHT` or `FULL` join with a table-valued function that refers to the table on its left, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions other than `json_each`, `json_tree`, `jsonb_each`, `jsonb_tree` and the `pragma_…()` ones, the first four without arguments, any of them with an argument that refers to a table on their right, `GROUPS` frames, frame `EXCLUDE`, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
 | DML | an `fts5` table as the target or a direct source of `UPDATE … FROM` (wrap the source in a subquery), an aggregate in its `SET`, and `ORDER BY`/`LIMIT` with it; subqueries in `ON CONFLICT` targets and their `WHERE` (SQLite ignores them on non-partial constraints), `RAISE()` |
@@ -270,6 +270,15 @@ refused every time, including in development on one Region.
 `CHECK` constraints behave as in SQLite 3.51, including the order of evaluation (after `NOT NULL`, before uniqueness),
 the name in the error message, and the refusal of subqueries. A `CHECK` that reads the clock through a date function
 (`date('now')`) fails when a row is written, as in SQLite.
+
+`ON CONFLICT` clauses on `NOT NULL`, `UNIQUE` and `PRIMARY KEY` constraints follow SQLite 3.51: an `OR` clause or an
+`ON CONFLICT … DO` clause of the statement wins over them, `REPLACE` constraints are checked last, `NOT NULL ON CONFLICT
+REPLACE` stores the column's default, and a clause on `CHECK` is accepted and ignored. A multi-row `UPDATE` does not visit
+rows in rowid order, so when its rows conflict with each other, `IGNORE` and `REPLACE` may keep different rows than SQLite
+does.
+
+`STRICT` tables follow SQLite 3.51 as well: the allowed types, the conversion of values, `ANY`, and the point in the row
+checks where a type error is raised. `OR IGNORE` does not suppress a type error.
 
 Indexes on expressions (`CREATE [UNIQUE] INDEX … ON t (lower(email), a)`) follow SQLite 3.51: what may be written, the
 error messages, `ON CONFLICT (lower(email))` targets, and `BINARY` as the default collation of an expression. A query uses
@@ -368,6 +377,8 @@ vitest run test/open` runs them. None depends on placement.
 |---|---|
 | `outer-aggregate-in-subquery` | SQLite treats `sum(o.v)` inside a subquery as an aggregate of the outer query when it refers only to outer columns. D∞ refuses the statement (`unsupported:`). |
 | `compound-real-column` | When a derived table, CTE or view is a compound query and its column has `REAL` affinity, SQLite reads the integers of the other arms as reals. D∞ keeps them integers (equal value, other `typeof`). |
+| `returning-table-alias` | `UPDATE t AS r … RETURNING r.id` works in D∞; SQLite rejects it (`no such column: r.id`). |
+| `upsert-unmatched-target-ordinal` | With two or more `ON CONFLICT` clauses, SQLite names the clause that matches no constraint ("1st ON CONFLICT clause …"); D∞ reports it without the ordinal. |
 
 In a recursive CTE whose recursive part has the CTE on the right of a `LEFT JOIN`, SQLite 3.51 reads the CTE's columns
 as the current row's values even on an unmatched row. D∞ reads them as `NULL`, as in any other `LEFT JOIN`.

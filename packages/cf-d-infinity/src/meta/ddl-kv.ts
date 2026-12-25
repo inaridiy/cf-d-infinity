@@ -27,6 +27,7 @@ import { collectColRefs } from "../sql/expr";
 import type { Runtime } from "../runtime";
 import { ConnectionState } from "../sql/connection-funcs";
 import { checkPasses, rowExprContext } from "../sql/row-expr";
+import { fitsStrictType } from "../sql/strict";
 import type { SqlValue } from "../value";
 
 export const wholeSpace = { startKey: KEYSPACE_START, endKey: KEYSPACE_END };
@@ -139,7 +140,8 @@ export async function verifyAddedColumn(tx: TxnHandle, next: CatalogSnapshot, op
   // 空かどうかの判断も、表の区間を読んだことが確定時に検証される。古い版の Worker が先に行を確定していれば、この取引は
   // 確定できない。後なら、その書込は締め切られた版として断られ、新しい列を知ってから書き直す。
   const table = next.tablesById.get(op.boundTo!.tableId)!;
-  const added = op.column.generated && op.column.notNull ? op.boundTo!.slotCount : undefined;
+  const { notNull, declaredType } = op.column;
+  const added = op.column.generated && (notNull || table.strict) ? op.boundTo!.slotCount : undefined;
   const refs = new Set<number>(added === undefined ? [] : [added]);
   for (const check of op.checks ?? []) collectColRefs(check.expr, refs);
   const stored = storedSlotsFor(table, [...refs]);
@@ -152,7 +154,10 @@ export async function verifyAddedColumn(tx: TxnHandle, next: CatalogSnapshot, op
     );
     const slots = fillVirtualColumns(table, raw as SqlValue[], refs);
     // 文言と種類は SQLite (sqlite3AlterFinishAddColumn) に揃える。制約の名前は出ない。
-    if (added !== undefined && slots[added] === null) throw new SqlError("NOT NULL constraint failed");
+    if (added !== undefined) {
+      if (notNull && slots[added] === null) throw new SqlError("NOT NULL constraint failed");
+      if (table.strict && !fitsStrictType(declaredType, slots[added]!)) throw new ConstraintError("constraint failed");
+    }
     if (op.checks?.some((c) => !checkPasses(c, slots, ctx))) throw new SqlError("CHECK constraint failed");
   }
 }

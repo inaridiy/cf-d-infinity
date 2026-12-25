@@ -1,6 +1,6 @@
 // DDL AST → `CatalogDdlMutation` バインダ (`CREATE/DROP/ALTER TABLE`, `CREATE/DROP INDEX`)。
 //
-// 規則 4 静的ゲート: TEMP/VIRTUAL TABLE, STRICT, FOREIGN KEY,
+// 規則 4 静的ゲート: TEMP/VIRTUAL TABLE, FOREIGN KEY,
 // ON CONFLICT FAIL/ROLLBACK, ALTER DROP/RENAME COLUMN を構文のみで決定的に拒否する。
 
 import type { SortDirection } from "../codec/key";
@@ -8,6 +8,7 @@ import type {
   CatalogDdlMutation,
   CatalogSnapshot,
   CheckConstraintSpec,
+  ConflictAction,
   DefaultExprSpec,
   FtsTableSpec,
   IndexKind,
@@ -22,7 +23,6 @@ import { SqlError, UnsupportedError } from "../errors";
 import {
   applyAffinity,
   asciiFold,
-  columnAffinity,
   sqlBlob,
   sqlInt,
   sqlNull,
@@ -37,9 +37,9 @@ import {
   extractDeclaredType,
   extractKeywords,
   parseCollationName,
+  parseConstraintConflict,
   parseDirection,
   parseNumberLiteralText,
-  rejectUnsupportedConstraintOnConflict,
   stripCollate,
   unwrapSchemaObject,
   type BindScope,
@@ -53,6 +53,7 @@ import { rejectSchemaTable } from "./schema-relations";
 import { orderGeneratedColumns } from "../codec/generated";
 import { bindRowExpr, type RowExprTable } from "./binder-row-expr";
 import { checkHoldsForDefaults } from "./row-expr";
+import { declaredAffinity, fitsStrictType, strictTypeProblem } from "./strict";
 
 /** まだ束縛していない CHECK。列が全て出揃ってから束縛する (後ろの列も参照できる)。 */
 interface PendingCheck {
@@ -100,19 +101,21 @@ function constraintName(rawC: Node): string | undefined {
 
 const GENERATED_PRIMARY_KEY = "generated columns cannot be part of the PRIMARY KEY";
 
-function bindColumnDefinition(colNode: Node): {
+function bindColumnDefinition(colNode: Node, strict: boolean): {
   spec: NewColumnSpec;
   isPrimaryKey: boolean;
   pkDir: SortDirection;
   isAutoIncrement: boolean;
-  isUnique: boolean;
+  pkOnConflict?: ConflictAction;
+  /** 列に書いた UNIQUE ごとの ON CONFLICT 句。 */
+  uniques: readonly (ConflictAction | undefined)[];
   isExactIntegerType: boolean;
   checks: readonly PendingCheck[];
   generated?: PendingGenerated;
 } {
   const name = colNode.name.name as string;
   const { declaredType, hasParams } = extractDeclaredType(colNode.dataType);
-  const affinity = columnAffinity(declaredType);
+  const affinity = declaredAffinity(declaredType, strict);
   const isExactIntegerType = !hasParams && asciiFold(declaredType) === "integer";
 
   let collation: Collation = "BINARY";
@@ -123,7 +126,9 @@ function bindColumnDefinition(colNode: Node): {
   let isPrimaryKey = false;
   let pkDir: SortDirection = "ASC";
   let isAutoIncrement = false;
-  let isUnique = false;
+  let pkOnConflict: ConflictAction | undefined;
+  let notNullConflict: ConflictAction | undefined;
+  const uniques: (ConflictAction | undefined)[] = [];
   let hasDefault = false;
   let generated: PendingGenerated | undefined;
   const checks: PendingCheck[] = [];
@@ -135,7 +140,7 @@ function bindColumnDefinition(colNode: Node): {
     currentName = constraintName(rawC) ?? currentName;
     switch (c.type) {
       case "constraint_not_null":
-        rejectUnsupportedConstraintOnConflict(c.clauses);
+        notNullConflict = parseConstraintConflict(c.clauses);
         notNull = true;
         break;
       case "constraint_null":
@@ -144,7 +149,7 @@ function bindColumnDefinition(colNode: Node): {
         collation = parseCollationName(c.collation.name);
         break;
       case "constraint_primary_key":
-        rejectUnsupportedConstraintOnConflict(c.clauses);
+        pkOnConflict = parseConstraintConflict(c.clauses);
         isPrimaryKey = true;
         pkDir = parseDirection(c.direction);
         break;
@@ -152,8 +157,7 @@ function bindColumnDefinition(colNode: Node): {
         isAutoIncrement = true;
         break;
       case "constraint_unique":
-        rejectUnsupportedConstraintOnConflict(c.clauses);
-        isUnique = true;
+        uniques.push(parseConstraintConflict(c.clauses));
         break;
       case "constraint_default": {
         if (generated) throw new SqlError("cannot use DEFAULT on a generated column");
@@ -190,12 +194,14 @@ function bindColumnDefinition(colNode: Node): {
       notNull,
       defaultValue,
       ...(defaultExpr ? { defaultExpr } : {}),
+      ...(notNullConflict ? { notNullConflict } : {}),
       ...(defaultText !== undefined ? { defaultText } : {}),
     },
     isPrimaryKey,
+    pkOnConflict,
     pkDir,
     isAutoIncrement,
-    isUnique,
+    uniques,
     isExactIntegerType,
     checks,
   };
@@ -508,16 +514,12 @@ export function bindCreateTable(
   const ifNotExists = Boolean(stmt.ifNotExistsKw);
 
   let withoutRowid = false;
+  let strict = false;
   if (stmt.options) {
     for (const opt of stmt.options.items as Node[]) {
-      const kws = extractKeywords(opt.name);
-      if (kws[0] === "WITHOUT" && kws[1] === "ROWID") {
-        withoutRowid = true;
-      } else if (kws[0] === "STRICT") {
-        throw new UnsupportedError("STRICT tables");
-      } else {
-        throw new UnsupportedError(`table option ${kws.join(" ")}`);
-      }
+      // 他の指定は、構文解析が断る。
+      if (extractKeywords(opt.name)[0] === "STRICT") strict = true;
+      else withoutRowid = true;
     }
   }
 
@@ -529,7 +531,7 @@ export function bindCreateTable(
 
   for (const el of elements) {
     if (el.type === "column_definition") {
-      const parsed = bindColumnDefinition(el);
+      const parsed = bindColumnDefinition(el, strict);
       const folded = asciiFold(parsed.spec.name);
       if (colMap.has(folded)) {
         throw new SqlError(`duplicate column name: ${parsed.spec.name}`);
@@ -550,7 +552,7 @@ export function bindCreateTable(
   // 制約は SQLite が自動索引を作る順 (列定義の制約を列順に、続けて表制約を宣言順に) で並べる。
   // SQLite は一意性の検査をこの作成順の逆順で行い、UPSERT・エラー表示・OR REPLACE の対象がそれに従うため、
   // `uniqueIndexes` の並びはこの作成順をそのまま保つ (主キーの位置は "pk" で印を付け、後で索引か d/ キーに決める)。
-  type PendingConstraint = { readonly kind: "pk" } | { readonly kind: "unique"; readonly columns: NewKeyColumnRef[] };
+  type PendingConstraint = { readonly kind: "pk" | "unique"; readonly columns: readonly NewKeyColumnRef[]; readonly onConflict?: ConflictAction };
   const pending: PendingConstraint[] = [];
   let declaredPk: NewKeyColumnRef[] | null = null;
   let pkAutoIncrement = false;
@@ -573,36 +575,32 @@ export function bindCreateTable(
       ];
       pkAutoIncrement = pc.isAutoIncrement;
       pkAtColumn = true;
-      pending.push({ kind: "pk" });
+      pending.push({ kind: "pk", columns: declaredPk, onConflict: pc.pkOnConflict });
     } else if (pc.isAutoIncrement) {
       throw new SqlError("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY");
     }
-    if (pc.isUnique) {
-      pending.push({
-        kind: "unique",
-        columns: [{ columnName: pc.spec.name, dir: "ASC", collation: pc.spec.collation }],
-      });
-    }
+    for (const onConflict of pc.uniques)
+      pending.push({ kind: "unique", columns: [{ columnName: pc.spec.name, dir: "ASC", collation: pc.spec.collation }], onConflict });
   }
 
   for (const rawC of tableConstraints) {
     const c = rawC.type === "constraint" ? rawC.constraint : rawC;
     switch (c.type) {
       case "constraint_primary_key": {
-        rejectUnsupportedConstraintOnConflict(c.clauses);
+        const onConflict = parseConstraintConflict(c.clauses);
         if (declaredPk !== null) {
           throw new SqlError(`table "${name}" has more than one primary key`);
         }
         const items = c.columns.expr.items as Node[];
         declaredPk = items.map((it) => parseKeyColumnSpec(it, colMap, note));
         if (declaredPk.some((k) => colMetaMap.get(asciiFold(k.columnName))!.generated)) throw new SqlError(GENERATED_PRIMARY_KEY);
-        pending.push({ kind: "pk" });
+        pending.push({ kind: "pk", columns: declaredPk, onConflict });
         break;
       }
       case "constraint_unique": {
-        rejectUnsupportedConstraintOnConflict(c.clauses);
         const items = c.columns.expr.items as Node[];
-        pending.push({ kind: "unique", columns: items.map((it) => parseKeyColumnSpec(it, colMap, note)) });
+        const columns = items.map((it) => parseKeyColumnSpec(it, colMap, note));
+        pending.push({ kind: "unique", columns, onConflict: parseConstraintConflict(c.clauses) });
         break;
       }
       case "constraint_check":
@@ -612,6 +610,13 @@ export function bindCreateTable(
         throw new UnsupportedError("FOREIGN KEY constraints");
       default:
         throw new UnsupportedError(`table constraint "${c.type}"`);
+    }
+  }
+
+  if (strict) {
+    for (const { spec } of parsedCols) {
+      const problem = strictTypeProblem(name, spec);
+      if (problem) throw new SqlError(problem);
     }
   }
 
@@ -661,40 +666,49 @@ export function bindCreateTable(
       pkColumns.length === 1 &&
       colMetaMap.get(asciiFold(pk0.columnName))!.isExactIntegerType &&
       (!pkAtColumn || pk0.dir === "ASC");
-    if (pkDeferred) pkConstraintOrder = pending.filter((pc) => pc.kind === "unique").length;
   }
-  let autoindexCounter = 0;
-  for (const pc of pending) {
-    if (pc.kind === "pk") {
-      if (rowidMode === "ipk" || pkDeferred) continue;
-      if (rowidMode === "without_rowid" && pkConstraintOrder === undefined) pkConstraintOrder = uniqueIndexes.length;
-      const n = ++autoindexCounter;
-      if (rowidMode === "hidden_rowid") {
-        uniqueIndexes.push({
-          name: `sqlite_autoindex_${name}_${n}`,
-          kind: "unique",
-          origin: "pk",
-          columns: declaredPk!,
-        });
-      }
+  // 同じ列と照合順序の UNIQUE と主キーは 1 つの索引になり、番号も使わない (sqlite3CreateIndex)。ON CONFLICT 句は書いた方が勝ち、
+  // 違う句を書けば誤りになる。
+  const made: { pk: boolean; readonly columns: readonly NewKeyColumnRef[]; onConflict?: ConflictAction }[] = [];
+  const pkClause = pending.find((pc) => pc.kind === "pk")?.onConflict;
+  const inOrder = pkDeferred ? [...pending.filter((pc) => pc.kind === "unique"), ...pending.filter((pc) => pc.kind === "pk")] : pending;
+  for (const { kind, columns, onConflict } of inOrder) {
+    if (rowidMode === "ipk") {
+      if (kind === "pk") continue;
+      // INTEGER PRIMARY KEY 列単独の UNIQUE は d/ キーと同じ制約なので索引を作らない。ON CONFLICT 句があれば、検査の順が違うので作る。
+      const sameAsPk = columns.length === 1 && asciiFold(columns[0]!.columnName) === ipkFolded;
+      if (sameAsPk && !onConflict && !pkClause) continue;
+    }
+    const same = made.find(
+      (m) =>
+        m.columns.length === columns.length &&
+        m.columns.every((c, i) => asciiFold(c.columnName) === asciiFold(columns[i]!.columnName) && c.collation === columns[i]!.collation),
+    );
+    if (!same) {
+      made.push({ pk: kind === "pk", columns, onConflict });
       continue;
     }
-    // INTEGER PRIMARY KEY 列単独の UNIQUE は d/ キーと同じ制約なので索引を作らない。
-    if (ipkFolded !== undefined && pc.columns.length === 1 && asciiFold(pc.columns[0]!.columnName) === ipkFolded) {
-      continue;
-    }
-    uniqueIndexes.push({
-      name: `sqlite_autoindex_${name}_${++autoindexCounter}`,
-      kind: "unique",
-      origin: "unique_constraint",
-      columns: pc.columns,
-    });
+    if (same.onConflict && onConflict && same.onConflict !== onConflict) throw new SqlError("conflicting ON CONFLICT clauses specified");
+    same.onConflict ??= onConflict;
+    same.pk ||= kind === "pk";
   }
+  // WITHOUT ROWID の主キーは d/ キーそのものなので索引は作らないが、作成順の位置は覚え、番号も使う。
+  const pkMade = made.findIndex((m) => m.pk);
+  if (rowidMode === "without_rowid") pkConstraintOrder = pkMade;
+  const pkOnConflict = rowidMode === "ipk" ? pkClause : made[pkMade]?.onConflict;
+  // ABORT は既定と同じなので、カタログには書かない。
+  const stored = <K extends string>(action: ConflictAction | undefined, key: K) =>
+    (action && action !== "ABORT" ? { [key]: action } : {}) as { readonly [P in K]?: ConflictAction };
+  made.forEach((m, i) => {
+    if (m.pk && rowidMode === "without_rowid") return;
+    const origin = m.pk ? "pk" : "unique_constraint";
+    uniqueIndexes.push({ name: `sqlite_autoindex_${name}_${i + 1}`, kind: "unique", origin, columns: m.columns, ...stored(m.onConflict, "onConflict") });
+  });
 
-  const pkFoldedSet =
-    rowidMode === "without_rowid"
-      ? new Set(pkColumns.map((c) => asciiFold(c.columnName)))
-      : new Set<string>();
+  // STRICT 表では、rowid でない主キーの列も NOT NULL になる。
+  const pkFoldedSet = new Set(
+    rowidMode === "without_rowid" || (strict && rowidMode === "hidden_rowid") ? declaredPk?.map((c) => asciiFold(c.columnName)) : [],
+  );
   const finalColumns: NewColumnSpec[] = parsedCols.map((pc) => {
     if (pkFoldedSet.has(asciiFold(pc.spec.name)) && !pc.spec.notNull) {
       return { ...pc.spec, notNull: true };
@@ -735,6 +749,8 @@ export function bindCreateTable(
     ...(pkConstraintOrder !== undefined ? { pkConstraintOrder } : {}),
     sql: stmt.schemaSql as string,
     ...(checks.length > 0 ? { checks } : {}),
+    ...(rowidMode !== "hidden_rowid" ? stored(pkOnConflict, "pkOnConflict") : {}),
+    ...(strict ? { strict } : {}),
   };
 }
 
@@ -838,6 +854,12 @@ function bindAddedColumn(
   if (spec.notNull && spec.defaultValue === null && !spec.defaultExpr && !generated) requireEmpty = "Cannot add a NOT NULL column with default value NULL";
   else if (spec.defaultExpr) requireEmpty = "Cannot add a column with non-constant default";
   else if (generated?.stored) requireEmpty = "cannot add a STORED column";
+  const target = catalog.tablesByFoldedName.get(asciiFold(tableName));
+  if (target?.strict) {
+    const problem = strictTypeProblem(target.name, spec);
+    if (problem) throw new SqlError(`error in table ${target.name} after add column: ${problem}`);
+    if (!fitsStrictType(spec.declaredType, spec.defaultValue)) requireEmpty ??= "type mismatch on DEFAULT";
+  }
   if (pending.length === 0 && !generated && requireEmpty === undefined) return { column: spec };
   if (catalog.viewsByFoldedName?.has(asciiFold(tableName))) throw new SqlError("Cannot add a column to a view");
   const table = catalog.tablesByFoldedName.get(asciiFold(tableName));
@@ -850,7 +872,7 @@ function bindAddedColumn(
     [...table.columns.map((column) => ({ column })), { column: added, pending: generated }],
     rowTable,
   ).at(-1)!;
-  let verifyRows = generated !== undefined && spec.notNull;
+  let verifyRows = generated !== undefined && (spec.notNull || table.strict === true);
   for (const check of checks) {
     const verdict = checkHoldsForDefaults(check, new Map(generated ? [] : [[slotIndex, spec.defaultValue]]));
     if (verdict === false) requireEmpty ??= "CHECK constraint failed";
@@ -878,11 +900,12 @@ export function bindAlterTable(stmt: Node, catalog: CatalogSnapshot): CatalogDdl
         newName: action.newName.name as string,
       };
     case "alter_action_add_column": {
-      const parsed = bindColumnDefinition(action.column);
+      const strict = catalog.tablesByFoldedName.get(asciiFold(tableName))?.strict === true;
+      const parsed = bindColumnDefinition(action.column, strict);
       if (parsed.isPrimaryKey) {
         throw new SqlError("Cannot add a PRIMARY KEY column");
       }
-      if (parsed.isUnique) {
+      if (parsed.uniques.length > 0) {
         throw new SqlError("Cannot add a UNIQUE column");
       }
       return {
