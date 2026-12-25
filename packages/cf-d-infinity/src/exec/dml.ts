@@ -65,6 +65,7 @@ import {
 } from "../sql/index-states";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
 import { outputColumnOf } from "../sql/plan";
+import { valuesFixedBeforeWrites } from "../sql/update-values";
 import type {
   BoundAssignment,
   BoundDeleteStmt,
@@ -619,8 +620,10 @@ function makeInitialSlots(table: TableSchema, stmt: BoundInsertStmt, ctx: EvalCo
 async function evalReturningRow(
   returning: BoundReturningSpec,
   slots: readonly SqlValue[],
-  ctx: EvalContext,
+  rt: ExecRuntime,
 ): Promise<SqlValue[]> {
+  // RETURNING の副問い合わせは、その行までを書き終えた表を読む。相関がなくても行ごとに答えが変わるので、前の行の答えを使わない。
+  const ctx = buildEvalContext({ ...rt, uncorrelatedCache: undefined });
   const out: SqlValue[] = new Array(returning.exprs.length);
   for (let i = 0; i < returning.exprs.length; i++) {
     const e = returning.exprs[i]!;
@@ -635,8 +638,8 @@ async function evalReturningRow(
  * UPDATE / DELETE の対象行を `LogicalScan -> Filter -> Sort -> Limit` として構築する。
  * オプティマイザ経由で実行することで、PK/索引点引の最小 ReadSpan だけを記録し、
  * `collectPlanRows` で全対象行を先に実体化するため Halloween 問題とメモリ上限も同時に担保する。
- * `UPDATE … FROM` (`update`) では相手の計画と結合し、主キーの後ろに代入する値を射影する。SQLite と同じく、値は
- * どの行も書き換えないうちに全部決まる。
+ * `UPDATE … FROM` では相手の計画と結合する。`update` があれば、主キーの後ろに代入する値を射影する。値は、どの行も
+ * 書き換えないうちに全部決まる。
  */
 function buildDmlTargetPlan(
   table: TableSchema,
@@ -645,7 +648,7 @@ function buildDmlTargetPlan(
   orderBy?: readonly OrderByItem[],
   limit?: BoundExpr,
   offset?: BoundExpr,
-  update?: { readonly from: LogicalPlan; readonly values: readonly BoundExpr[] },
+  update?: { readonly from?: LogicalPlan; readonly values: readonly BoundExpr[] },
 ): LogicalPlan {
   const columns: ScanColumnSpec[] = [];
   const schema: OutputColumn[] = [];
@@ -684,7 +687,7 @@ function buildDmlTargetPlan(
     predicates: [],
     schema,
   };
-  if (update) {
+  if (update?.from) {
     // WHERE の結合条件は最適化器が結合へ押し下げるので、相手が数行なら対象の表を索引で引く。
     const { from } = update;
     plan = { kind: "join", joinType: "CROSS", left: plan, right: from, schema: [...schema, ...from.schema] };
@@ -1098,7 +1101,7 @@ export async function executeInsert(
           );
           changes++;
           if (stmt.returning) {
-            returned.push(await evalReturningRow(stmt.returning, updatedSlots, ctx));
+            returned.push(await evalReturningRow(stmt.returning, updatedSlots, rt));
           }
           continue;
         }
@@ -1122,7 +1125,7 @@ export async function executeInsert(
         if (rowid?.tag === "int") lastInsertRowid = rowid.value;
       }
       if (stmt.returning) {
-        returned.push(await evalReturningRow(stmt.returning, slots, ctx));
+        returned.push(await evalReturningRow(stmt.returning, slots, rt));
       }
     }
   } catch (err) {
@@ -1171,18 +1174,8 @@ async function applyAssignmentsInPlace(
 // ---- UPDATE 実行 ----
 
 /**
- * 対象の行を、条件で絞った索引の順に読む計画ではないか。表の本体は主キーのハッシュ (slot16) の順に並び、列が足りるので
- * 本体の代わりに全部読む索引は索引の順に並ぶ。どちらも、SQLite が表を読む順 (主キーの順) ではない。
- */
-function readsWholeTableOutOfOrder(plan: PhysicalPlan): boolean {
-  if ("input" in plan) return readsWholeTableOutOfOrder(plan.input);
-  if ("left" in plan) return readsWholeTableOutOfOrder(plan.left);
-  if (plan.kind === "coprocessor_scan") return readsWholeTableOutOfOrder(plan.fallbackPlan);
-  return plan.kind === "table_scan" || (plan.kind === "index_scan" && !plan.narrowed);
-}
-
-/**
- * 更新する行 [主キー, …] を、対象の 1 行につき 1 つに減らし、主キーの順に並べる (SQLite が表を読む順)。
+ * 書き換える行 [主キー, …] を、対象の 1 行につき 1 つに減らし、主キーの順に並べる。
+ * - SQLite は、索引で選んだ行も主キーの順に書き換える (対象の行を先に全部集めるとき。RETURNING があれば必ずそうなる)。
  * - 書き換える順は結果に現れる。`SET pos = pos - 1` が途中で一意制約に当たるか、SET の副問い合わせが先に書き換わった行を
  *   見るかが変わる。表の本体を読んだ順はハッシュの順なので、そのまま使うと SQLite で通る文が落ちる。
  * - `UPDATE … FROM` で 1 行に複数の相手が当たるときは、最後の相手を使う (SQLite もどれか 1 つを使い、どれかは決めていない)。
@@ -1217,6 +1210,12 @@ export async function executeUpdate(
   };
   const ctx = buildEvalContext(rt);
   const table = stmt.table;
+  const values = stmt.assignments.map((a) => a.expr);
+  // 代入する値を、対象の行を選ぶ計画の中で決めるか。副問い合わせが先に書き換わった行を見ないなら、行ごとに走らせるより、
+  // 計画の中でまとめて求めるほうが速く、答えは同じになる (update-values.ts)。
+  const planValues =
+    stmt.from !== undefined ||
+    (!stmt.orderBy && !stmt.limit && values.some(exprContainsSubquery) && valuesFixedBeforeWrites(values, table.tableId));
 
   // 1. オプティマイザ経由で対象行の主キーだけを実体化 (最小 ReadSpan + Halloween 問題防止 + 非参照 TOAST 列の無水和)
   const targetLogical = buildDmlTargetPlan(
@@ -1226,7 +1225,7 @@ export async function executeUpdate(
     stmt.orderBy,
     stmt.limit,
     stmt.offset,
-    stmt.from && { from: stmt.from, values: stmt.assignments.map((a) => a.expr) },
+    planValues ? { from: stmt.from, values } : undefined,
   );
   const targetPhys = optimizeAndPlan(targetLogical, {
     ...optOptions,
@@ -1236,21 +1235,20 @@ export async function executeUpdate(
   });
   const matched = await collectPlanRows(targetPhys, rt);
   const pkWidth = table.pkColumns.length;
-  const matchedPks =
-    stmt.from || (!stmt.orderBy && readsWholeTableOutOfOrder(targetPhys)) ? distinctTargetsInKeyOrder(table, matched) : matched;
-  /** 代入する値が計画の側で決まっている (UPDATE … FROM) なら、その行の値。 */
-  const plannedValues = (rowIdx: number) => (stmt.from ? matchedPks[rowIdx]!.slice(pkWidth) : undefined);
+  const matchedPks = stmt.orderBy && !stmt.from ? matched : distinctTargetsInKeyOrder(table, matched);
+  /** 代入する値が計画の側で決まっているなら、その行の値。 */
+  const plannedValues = (rowIdx: number) => (planValues ? matchedPks[rowIdx]!.slice(pkWidth) : undefined);
 
   // 2. 文単位 Savepoint の下で更新を適用
   const checkOrder = constraintCheckOrder(table, []);
   const neededSlots = collectNeededSlots(table, {
-    exprs: [...(stmt.from ? [] : stmt.assignments.map((a) => a.expr)), ...(stmt.returning?.exprs ?? [])],
+    exprs: [...(planValues ? [] : values), ...(stmt.returning?.exprs ?? [])],
   });
   const replaceHydrateSlots = stmt.conflictAction === "REPLACE" ? collectNeededSlots(table) : [];
   const sp = txn.createSavepoint();
   const returned = makeReturnedCollector(maxBytes);
   let changes = 0;
-  const assignmentsHaveSubquery = !stmt.from && stmt.assignments.some((a) => exprContainsSubquery(a.expr));
+  const assignmentsHaveSubquery = !planValues && values.some(exprContainsSubquery);
   const buildingUniqueIndexes = table.indexes.filter(mayHoldForeignEntry);
 
   const prefetchUpdateWindow = async (startIdx: number): Promise<number> => {
@@ -1370,7 +1368,7 @@ export async function executeUpdate(
       );
       changes++;
       if (stmt.returning) {
-        returned.push(await evalReturningRow(stmt.returning, newSlots, ctx));
+        returned.push(await evalReturningRow(stmt.returning, newSlots, rt));
       }
     }
   } catch (err) {
@@ -1421,7 +1419,8 @@ export async function executeDelete(
     nowMs,
     maxMemoryBytes: maxBytes,
   });
-  const matchedPks = await collectPlanRows(targetPhys, rt);
+  const matched = await collectPlanRows(targetPhys, rt);
+  const matchedPks = stmt.orderBy ? matched : distinctTargetsInKeyOrder(table, matched);
 
   // 2. 本体行だけを 1 回の batchGet で取得し、索引・FTS・RETURNING に必要な列だけを水和する (非参照 TOAST 列は 0 読取)
   const dataKeys = matchedPks.map((pkVals) => encodeDataKeyForPk(table, pkVals));
@@ -1468,7 +1467,7 @@ export async function executeDelete(
       }
       changes++;
       if (stmt.returning) {
-        returned.push(await evalReturningRow(stmt.returning, target.oldSlots, ctx));
+        returned.push(await evalReturningRow(stmt.returning, target.oldSlots, rt));
       }
     }
   } catch (err) {
