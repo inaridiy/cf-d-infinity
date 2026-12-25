@@ -189,13 +189,13 @@ load. These are not replays of a counterexample. They confirm that a randomized 
 
 | Checker | Switches it must catch |
 |---|---|
-| `split-chaos` | `noHistorySst`, `cutoverWithIntent` |
-| `online-ddl-chaos` | `twoStepEpochDrift`, `backfillClobbersDelete` |
+| `split-chaos` | `noHistorySst`, `cutoverWithIntent` (also with the transfers made by triggers) |
+| `online-ddl-chaos` | `twoStepEpochDrift`, `backfillClobbersDelete`; with triggers, generated columns, expression and partial indexes and column changes: `backfillClobbersDelete`, `lostConcurrentWrite` |
 | `q4-unique-online-replays` (chaos) | `uniqueBackfillMissesDup` |
 | `q6-q8-mpp-replays` (chaos) | `skipUnflushedTail`, `tombstoneIgnoredInMerge`, `doubleCountRetry` |
 | `q9-txn-staged-ddl-replays` (chaos) | `lostConcurrentWrite`, `leakUncommittedDdl` |
 | `distributed-sql-concurrent` | `readThroughIntent`, `refreshIgnoresIntent`, `noReadIntent`, `noEmptyCheck` |
-| `elle-kv` | `skipUncertaintyRefresh`, `hlcAheadOfWall`, `refreshIgnoresIntent`, `refreshNoClock` |
+| `elle-kv` | `skipUncertaintyRefresh`, `hlcAheadOfWall`, `refreshIgnoresIntent`, `refreshNoClock` (also while the schema of another table keeps changing) |
 
 `windowIgnoresLogical` and `windowLatestOnly` show only when the skew is close to the window's width, so they are
 checked by the replays above and not by `elle-kv`.
