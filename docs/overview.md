@@ -95,8 +95,18 @@ a `SAVEPOINT` outside a transaction opens one, and releasing it commits.
 - **Several Regions**: two-phase commit. The participants prepare. The transaction's `DinfTx` stripe records the
   decision. Every participant applies it before the client is told the commit succeeded.
 - **Contention**: a read that meets another transaction's unresolved write waits up to 5 seconds for it to resolve
-  (`DEFAULT_READ_WAIT_BUDGET_MS`). A write conflict does not wait: it returns `ConflictError` (`SQLITE_BUSY`), so
-  there are no deadlocks, and the application retries the transaction.
+  (`DEFAULT_READ_WAIT_BUDGET_MS`). A write conflict does not wait: it raises `ConflictError`, so there
+  are no deadlocks.
+- **Who retries a conflict**: D∞ does, when it has the whole input and has shown nothing to the client yet. That covers
+  an autocommit statement (query, DML or DDL), D1 `batch()`, and a transaction that one request both begins and ends:
+  a Hrana `batch` (`client.batch()` and `client.migrate()` of `@libsql/client`), a Hrana `sequence`
+  (`executeMultiple()`), and a D1 `exec()` text with `BEGIN … COMMIT`. The unit runs again from its start, on a new
+  snapshot and with `last_insert_rowid()` and `changes()` reset. From the second run it first queues, in key order, for
+  the rows it lost on. It gives up with `SQLITE_BUSY` 15 seconds after the first conflict. A statement that has already
+  committed is never run again: without a `BEGIN`, each step of a Hrana `batch` is its own unit. The same holds for
+  `StaleSchemaError` and `SnapshotTooOldError`; an unknown commit outcome (below) is never retried.
+- **Interactive transactions** (`BEGIN` in one request, `COMMIT` in a later one) fail with `SQLITE_BUSY`, because the
+  client has already seen results that may have changed. The application runs the transaction again.
 - **Leases**: the intents written at commit expire after 30 seconds (`DEFAULT_INTENT_TTL_MS`), and a commit whose
   coordinator disappears is aborted by its `DinfTx` stripe once its lease expires. Cold boot (including idle Durable
   Object eviction) keeps unexpired open transactions alive and re-arms the alarm at their persisted expiry. Only a
@@ -107,7 +117,7 @@ a `SAVEPOINT` outside a transaction opens one, and releasing it commits.
   not blindly retry non-idempotent writes without checking state first.
 - **How long a transaction may stay open**: an open transaction holds no locks and pins nothing. Old versions are kept
   for 120 seconds, so a read more than about 120 seconds after the transaction's read timestamp can fail with
-  `SnapshotTooOldError` (`SQLITE_BUSY`), and the transaction is retried. The design assumes interactive transactions
+  `SnapshotTooOldError` (`SQLITE_BUSY`). The design assumes interactive transactions
   finish within 30 seconds (`MAX_OLTP_TXN_MS`). An idle Hrana stream is rolled back after 60 seconds.
 
 A Worker fans out to at most 4 Region RPCs at a time (`MAX_REGION_CONCURRENCY`). A transaction confined to one Region
@@ -196,8 +206,8 @@ yet, so splits run when invoked by an operator or internal management Worker (or
   behind.
 - **Other schema changes** are published in one commit that closes the previous schema version. These are `CREATE
   TABLE`, `DROP TABLE`, `CREATE`/`DROP VIEW` and every form of `ALTER TABLE`. An open transaction that used the old
-  version fails with `SQLITE_BUSY` and is retried by the application. An autocommit statement is rebound and retried
-  automatically, up to 3 times. `DROP TABLE` commits without touching the table's keys; they are swept later in
+  version fails with `SQLITE_BUSY`; it is retried by the same rule as a conflict (see
+  [Transactions](#transactions)). `DROP TABLE` commits without touching the table's keys; they are swept later in
   batches of 256 rows.
 - **DDL inside a transaction**: allowed. Drizzle rebuilds a table this way: `CREATE` the new table, `INSERT … SELECT`,
   `DROP` the old one, `ALTER … RENAME`.
@@ -350,7 +360,7 @@ refused, because silence would mislead. SQLite ignores an unknown `PRAGMA`; D∞
 | Real answer | `table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, `database_list`, `collation_list`, `encoding`, `foreign_key_list`, and `foreign_key_check`, which searches the tables for rows without a parent (as a statement only, not as `pragma_foreign_key_check()`) |
 | Real answer, can be set | `user_version`, `application_id`. Setting one is a schema change: it is transactional, and it costs as much as other DDL |
 | Real answer, read only | `schema_version` (the catalog's version number) |
-| No-op, reads a fixed value | `journal_mode` (`wal`), `synchronous` (2), `foreign_keys` and `defer_foreign_keys` (0), `busy_timeout` (0: a write conflict fails at once with `SQLITE_BUSY`), `locking_mode` (`normal`), `cache_size`, `mmap_size`, `page_size`, `temp_store`, `auto_vacuum`, `secure_delete`, `journal_size_limit`, `wal_autocheckpoint`, `wal_checkpoint`, `analysis_limit`, `read_uncommitted`, `trusted_schema` (1: no SQL function here has side effects), `automatic_index`, `cell_size_check`, `fullfsync`, `checkpoint_fullfsync` |
+| No-op, reads a fixed value | `journal_mode` (`wal`), `synchronous` (2), `foreign_keys` and `defer_foreign_keys` (0), `busy_timeout` (0: in an interactive transaction a write conflict fails at once with `SQLITE_BUSY`), `locking_mode` (`normal`), `cache_size`, `mmap_size`, `page_size`, `temp_store`, `auto_vacuum`, `secure_delete`, `journal_size_limit`, `wal_autocheckpoint`, `wal_checkpoint`, `analysis_limit`, `read_uncommitted`, `trusted_schema` (1: no SQL function here has side effects), `automatic_index`, `cell_size_check`, `fullfsync`, `checkpoint_fullfsync` |
 | No-op, returns nothing | `optimize`, `incremental_vacuum`, `shrink_memory` |
 | Accepted only with the default value | `case_sensitive_like`, `ignore_check_constraints`, `legacy_alter_table`, `query_only`, `recursive_triggers`, `reverse_unordered_selects`, `writable_schema` (all off), `locking_mode = NORMAL`, `encoding = 'UTF-8'` |
 | Refused | `integrity_check` and `quick_check` (D∞ checks nothing on request, so `ok` would be a false statement), `page_count` and `freelist_count` (use `DinfDatabase.regions()`), setting `schema_version`, and every other name |
@@ -453,6 +463,8 @@ as the current row's values even on an unmatched row. D∞ reads them as `NULL`,
 
 Where SQL leaves the choice of a row open, SQLite takes the first one its plan happens to read. D∞ may take another:
 
+- A query without `ORDER BY` returns rows in no promised order. SQLite's order usually follows the rowid; D∞'s follows
+  its key layout and Regions (see [Data layout](#data-layout)) and is not made to look like SQLite's.
 - A column outside the aggregates and `GROUP BY` (`SELECT k, v, count(*) … GROUP BY k`) comes from some row of the group,
   and so does the value shown for a group of equal but not identical values (`'a'` and `'A'` under `NOCASE`, `1` and
   `1.0`). A bare column next to one `min()` or `max()` comes from that row, as in SQLite.
@@ -518,6 +530,10 @@ Write the guard first, or inside `CASE WHEN json_valid(x) THEN … END`. D∞ ca
 SQLite can fail where D∞ answers: it copies the value of `k = 'json'` into the other terms, which removes the guard in
 `iif(k = 'json', json_extract(x, …), 0)`.
 
+A `DEFAULT` expression that calls a function SQLite does not have (`DEFAULT (now())`) is refused at `CREATE TABLE`.
+SQLite accepts the table and fails at the first `INSERT` that needs the default. `PRAGMA read_uncommitted = 1` is accepted
+and does nothing, and reading it still returns 0.
+
 Generated columns follow SQLite 3.51 and are compared with it on generated definitions and rows, except where SQLite
 loses a type. SQLite gives `excluded.a` the affinity of another column, or none, when the conflict is on the rowid, and
 turns a `REAL` generated column that holds a whole number into an `INTEGER` when another expression copies it. D∞ keeps
@@ -569,10 +585,10 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
-- **Formal models.** Fourteen Quint models (`specs/`, Q1–Q11 plus Q2b, Q2c and Q2d) are checked on every run with 199 checks:
-  177 TLC runs and 22 `quint test` runs. The TLC runs are exhaustive green runs, 113 red runs against 109 seeded bugs, and
-  reachability witnesses. For 71 of the 109 bugs, a fault switch puts the same bug into the code, and a deterministic
-  simulator test replays the model's counterexample with the switch off and on. For the other 38, a test drives the same
+- **Formal models.** Fifteen Quint models (`specs/`, Q1–Q11 plus Q2b to Q2e) are checked on every run with 217 checks:
+  193 TLC runs and 24 `quint test` runs. The TLC runs are exhaustive green runs, 122 red runs against 118 seeded bugs, and
+  reachability witnesses. For 79 of the 118 bugs, a fault switch puts the same bug into the code, and a deterministic
+  simulator test replays the model's counterexample with the switch off and on. For the other 39, a test drives the same
   ordering on the fixed code only. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives
   every RPC delay, duplicate, drop and restart from a seed, so a failing seed reproduces exactly.

@@ -9,9 +9,9 @@
 //   `sqllogictest` (`runSlt`) をそのまま厳密差分検証できる。
 
 import type { CatalogSnapshot, TxnBehavior, TxnClient, TxnHandle } from "../contracts/phase1";
-import { ConflictError, SqlError, StaleSchemaError } from "../errors";
+import { SqlError, StaleSchemaError } from "../errors";
 import { compareHlc, type HlcBytes } from "../hlc";
-import { sleep, systemRuntime } from "../runtime";
+import { systemRuntime, type Runtime } from "../runtime";
 import { asciiFold, sqlText, type SqlValue } from "../value";
 import { bindAstStatementWithMeta } from "../sql/binder";
 import { ConnectionState } from "../sql/connection-funcs";
@@ -25,12 +25,7 @@ import {
 } from "../sql/plan";
 import { executeDelete, executeInsert, executeUpdate } from "./dml";
 import { collectPlanRows, type ExecRuntime } from "./operators";
-
-/** autocommit 文で StaleSchemaError を受けた際の最大自動再試行回数。 */
-const MAX_STALE_SCHEMA_RETRIES = 3;
-/** autocommit DML (INSERT/UPDATE/DELETE) の ConflictError 有界再試行上限と予算 (Q2d)。 */
-const MAX_AUTOCOMMIT_DML_CONFLICT_RETRIES = 8;
-const AUTOCOMMIT_DML_RETRY_BUDGET_MS = 5_000;
+import { Unit, type Position, type UnitFaults } from "./unit-retry";
 
 export interface SqlQueryResult {
   readonly columns: string[];
@@ -47,7 +42,31 @@ export interface SqlEngineOptions {
   readonly nowMs?: () => number;
   /** ブロッキング演算子・Coprocessor 状態・DML バッファのメモリ上限 (バイト)。 */
   readonly maxMemoryBytes?: number;
+  readonly faults?: UnitFaults;
 }
+
+/** 1 つの要求の中の 1 段。文面に文が複数あれば順に実行し、最後の文の結果を段の結果とする。 */
+export interface RequestStep {
+  /** この段を実行するか。省けば必ず実行する。 */
+  readonly when?: () => boolean;
+  readonly statement: () => { readonly sql: string; readonly params?: readonly SqlValue[] };
+  readonly succeeded?: (result: SqlQueryResult) => void;
+  /** 失敗を受け取って次の段へ進む。省くか投げれば、要求はそこで止まる。 */
+  readonly failed?: (error: unknown) => void;
+  /** 段がやり直しになった。前の回の結果を捨てる。 */
+  readonly restarted?: () => void;
+}
+
+type Ast = Parameters<typeof bindAstStatementWithMeta>[0];
+interface StepText {
+  readonly asts: readonly Ast[];
+  readonly params: readonly SqlValue[];
+}
+/** 取引を終える文か (確定するか、全体を巻き戻すか、最も外側かもしれない SAVEPOINT を閉じる)。 */
+const mayEndTransaction = (ast: Ast) =>
+  ast.type === "commit_transaction_stmt" ||
+  ast.type === "release_savepoint_stmt" ||
+  (ast.type === "rollback_transaction_stmt" && !ast.savepoint);
 
 interface NamedSavepoint {
   readonly foldedName: string;
@@ -62,6 +81,8 @@ export class SqlEngine {
   private disableOptimizations: boolean;
   private readonly nowMsProvider?: () => number;
   private readonly maxMemoryBytes?: number;
+  private readonly runtime: Runtime;
+  private readonly faults: UnitFaults;
   /** セッション内の直近確定時刻 (causal read-your-own-commits 用 minReadTs)。 */
   private lastCommitTs?: HlcBytes;
   /** changes()・last_insert_rowid()・random() の見るもの。この SqlEngine が 1 本の接続である。 */
@@ -76,7 +97,9 @@ export class SqlEngine {
     this.disableOptimizations = Boolean(opts.disableOptimizations);
     this.nowMsProvider = opts.nowMs;
     this.maxMemoryBytes = opts.maxMemoryBytes;
-    this.connection = new ConnectionState(client.runtime ?? systemRuntime);
+    this.runtime = client.runtime ?? systemRuntime;
+    this.faults = opts.faults ?? {};
+    this.connection = new ConnectionState(this.runtime);
   }
 
   /** この接続が最後に入れた行の rowid (SQLite の sqlite3_last_insert_rowid)。まだ 1 行も入れていなければ null。 */
@@ -114,6 +137,7 @@ export class SqlEngine {
     readOnly?: boolean;
     behavior?: TxnBehavior;
     minReadTs?: HlcBytes;
+    lockKeys?: readonly Uint8Array[];
   }): Promise<void> {
     if (this.activeTxn) {
       throw new SqlError("cannot start a transaction within a transaction");
@@ -124,6 +148,7 @@ export class SqlEngine {
       ...(opts?.readOnly !== undefined ? { readOnly: opts.readOnly } : {}),
       ...(opts?.behavior !== undefined ? { behavior: opts.behavior } : {}),
       ...(minReadTs !== undefined ? { minReadTs } : {}),
+      ...(opts?.lockKeys?.length ? { lockKeys: opts.lockKeys } : {}),
     });
     this.savepoints.length = 0;
     this.openedBySavepoint = false;
@@ -186,81 +211,99 @@ export class SqlEngine {
 
   /** 1 本以上の SQL 文を実行し、最後の文の結果を返す。 */
   async execute(sql: string, params: readonly SqlValue[] = []): Promise<SqlQueryResult> {
-    const asts = parseSql(sql);
-    if (asts.length === 0) return { columns: [], rows: [] };
+    let result: SqlQueryResult = { columns: [], rows: [] };
+    await this.runSteps([{ statement: () => ({ sql, params }), succeeded: (r) => (result = r) }]);
+    return result;
+  }
 
-    let lastResult: SqlQueryResult = { columns: [], rows: [] };
-    let paramOffset = 0;
-
-    for (const ast of asts) {
-      if (this.activeTxn) {
-        const { stmt, paramCount } = await this.bind(ast, this.activeTxn.catalog, (fresh, held) => {
-          throw new StaleSchemaError(held, fresh);
-        });
-        const stmtParams =
-          paramCount === 0 && paramOffset === 0
-            ? params
-            : params.slice(paramOffset, paramOffset + paramCount);
-        paramOffset += paramCount;
-        lastResult = await this.executeBound(stmt, stmtParams, this.activeTxn.catalog);
-        continue;
+  /**
+   * 1 つの要求 (1 つの文面、D1 の batch、Hrana の batch) を実行する。やり直しは全てここで行う (Q2e)。
+   *
+   * 段の文は、取引の外ならそれぞれが 1 つの単位で、BEGIN (か SAVEPOINT) から COMMIT までは全体で 1 つの単位になる。境目は接続の
+   * 状態で決める。取引が閉じた時点で単位は決着し、確定した文を 2 度実行することはない。要求の前から開いていた取引は、前の
+   * 要求の答えを利用者が既に見ているので、単位にならず、やり直さない。要求の中で終わらない取引もやり直さない。
+   */
+  async runSteps(steps: readonly RequestStep[]): Promise<void> {
+    const texts: StepText[] = [];
+    const textOf = (step: number) => {
+      if (!texts[step]) {
+        const { sql, params = [] } = steps[step]!.statement();
+        texts[step] = { asts: parseSql(sql), params };
       }
-
-      // autocommit 文: StaleSchemaError・読取専用 ConflictError・DML ConflictError を有界回数だけ再試行する。
-      // CommitOutcomeUnknownError は ConflictError ではないため決して再試行しない (Q2d)。
-      let attempt = 0;
-      let conflicts = 0;
-      let dmlConflicts = 0;
-      const dmlStartedAtMs = this.client.runtime?.now() ?? 0;
-      let pendingLockKeys: readonly Uint8Array[] | undefined;
-      // やり直す文は、接続の状態も始めの値から見る。
-      const connectionBefore = this.connection.save();
-      for (;;) {
-        connectionBefore.restore();
-        const { stmt, paramCount, catalog } = await this.bind(ast, await this.client.getCatalog());
-        const stmtParams =
-          paramCount === 0 && paramOffset === 0
-            ? params
-            : params.slice(paramOffset, paramOffset + paramCount);
+      return texts[step]!;
+    };
+    /** at の文か、その後ろに、取引を終える文があるか。 */
+    const endsWithin = (at: Position) => {
+      for (let step = at.step; step < steps.length; step++) {
         try {
-          lastResult = await this.executeBound(stmt, stmtParams, catalog, pendingLockKeys);
-          paramOffset += paramCount;
-          break;
-        } catch (err) {
-          if (stmt.kind === "query" && err instanceof ConflictError && !this.activeTxn && conflicts++ < 16) continue;
-          const isDml = stmt.kind === "insert" || stmt.kind === "update" || stmt.kind === "delete";
-          if (isDml && err instanceof ConflictError && !this.activeTxn) {
-            const rt = this.client.runtime;
-            const withinBudget = !rt || rt.now() - dmlStartedAtMs < AUTOCOMMIT_DML_RETRY_BUDGET_MS;
-            if (dmlConflicts < MAX_AUTOCOMMIT_DML_CONFLICT_RETRIES && withinBudget) {
-              dmlConflicts++;
-              if (err.conflictKeys?.length) {
-                pendingLockKeys = err.conflictKeys;
-              } else if (rt) {
-                const cap = Math.min(200, 5 * 2 ** Math.min(dmlConflicts, 6));
-                await sleep(rt, Math.max(1, Math.round(cap * (0.5 + 0.5 * rt.random()))));
-              }
-              continue;
-            }
-          }
-          if (
-            err instanceof StaleSchemaError &&
-            !this.activeTxn &&
-            attempt < MAX_STALE_SCHEMA_RETRIES
-          ) {
-            attempt++;
-            continue;
-          }
-          throw err;
+          if (textOf(step).asts.slice(step === at.step ? at.stmt : 0).some(mayEndTransaction)) return true;
+        } catch {
+          // 読めない段は実行もできない。
         }
       }
+      return false;
+    };
+
+    let at: Position = { step: 0, stmt: 0, paramOffset: 0 };
+    let last: SqlQueryResult = { columns: [], rows: [] };
+    let unit: Unit | null = null;
+    const next = () => {
+      at = { step: at.step + 1, stmt: 0, paramOffset: 0 };
+      last = { columns: [], rows: [] };
+    };
+    while (at.step < steps.length) {
+      const step = steps[at.step]!;
+      if (at.stmt === 0 && step.when && !step.when()) {
+        next();
+        continue;
+      }
+      try {
+        const { asts, params } = textOf(at.step);
+        if (at.stmt < asts.length) {
+          if (!this.activeTxn || this.faults.retryOpenTransaction) unit ??= new Unit(at, this.connection, this.runtime, this.faults);
+          const { result, paramCount } = await this.runStatement(asts[at.stmt]!, params, at.paramOffset, unit);
+          last = result;
+          at = { step: at.step, stmt: at.stmt + 1, paramOffset: at.paramOffset + paramCount };
+          if (!this.activeTxn) unit = null;
+          if (at.stmt < asts.length) continue;
+        }
+      } catch (e) {
+        if (unit && (!this.activeTxn || endsWithin(at)) && (await unit.again(e))) {
+          if (this.activeTxn) await this.rollback().catch(() => {});
+          const from: Position = this.faults.restartRequest ? { step: 0, stmt: 0, paramOffset: 0 } : unit.start;
+          if (!this.faults.staleStepResults) for (let i = from.step; i <= at.step; i++) steps[i]!.restarted?.();
+          at = from;
+          continue;
+        }
+        if (!this.activeTxn) unit = null;
+        if (!step.failed) throw e;
+        step.failed(e);
+        next();
+        continue;
+      }
+      // JSON の印は文の中だけのもので、結果には出さない。
+      step.succeeded?.({ ...last, rows: last.rows.map((r) => r.map(withoutSubtype)) });
+      next();
     }
-    // JSON の印は文の中だけのもので、結果には出さない。
-    return { ...lastResult, rows: lastResult.rows.map((r) => r.map(withoutSubtype)) };
+  }
+
+  private async runStatement(
+    ast: Ast,
+    params: readonly SqlValue[],
+    offset: number,
+    unit: Unit | null,
+  ): Promise<{ result: SqlQueryResult; paramCount: number }> {
+    const { stmt, paramCount, catalog } = this.activeTxn
+      ? await this.bind(ast, this.activeTxn.catalog, (fresh, held) => {
+          throw new StaleSchemaError(held, fresh);
+        })
+      : await this.bind(ast, await this.client.getCatalog());
+    const own = paramCount === 0 && offset === 0 ? params : params.slice(offset, offset + paramCount);
+    return { result: await this.executeBound(stmt, own, catalog, unit), paramCount };
   }
 
   private async bind(
-    ast: Parameters<typeof bindAstStatementWithMeta>[0],
+    ast: Ast,
     catalog: CatalogSnapshot,
     onNewer?: (fresh: number, held: number) => never,
   ) {
@@ -331,7 +374,7 @@ export class SqlEngine {
     stmt: BoundStatement,
     params: readonly SqlValue[],
     bound: CatalogSnapshot,
-    lockKeys?: readonly Uint8Array[],
+    unit: Unit | null,
   ): Promise<SqlQueryResult> {
     if (stmt.kind !== "rollback") {
       this.lastCommitFailed = false;
@@ -339,7 +382,7 @@ export class SqlEngine {
 
     switch (stmt.kind) {
       case "begin":
-        await this.begin({ behavior: stmt.behavior });
+        await this.begin({ behavior: stmt.behavior, lockKeys: unit?.lockKeys });
         return { columns: [], rows: [] };
 
       case "commit":
@@ -374,9 +417,10 @@ export class SqlEngine {
       case "savepoint": {
         if (!this.activeTxn) {
           const minReadTs = this.effectiveMinReadTs();
-          this.activeTxn = await this.client.begin(
-            minReadTs !== undefined ? { minReadTs } : undefined,
-          );
+          this.activeTxn = await this.client.begin({
+            ...(minReadTs !== undefined ? { minReadTs } : {}),
+            ...(unit?.lockKeys.length ? { lockKeys: unit.lockKeys } : {}),
+          });
           this.openedBySavepoint = true;
         }
         const marker = this.activeTxn.createSavepoint();
@@ -409,6 +453,7 @@ export class SqlEngine {
       case "ddl": {
         // 取引の中の DDL は、その取引の手元の版だけを変え、COMMIT で一度に公開する (Q9)。
         if (this.activeTxn) await this.activeTxn.stageDdl(stmt.mutation);
+        else if (unit) await unit.runDdl(stmt.mutation, (op, requestId) => this.client.executeDdl(op, { requestId }));
         else await this.client.executeDdl(stmt.mutation);
         return { columns: [], rows: [] };
       }
@@ -497,7 +542,7 @@ export class SqlEngine {
         };
         try {
           if (this.activeTxn) return counted(await runDml(this.activeTxn));
-          const txn = await this.beginBound(bound, false, lockKeys);
+          const txn = await this.beginBound(bound, false, unit?.lockKeys);
           try {
             const res = await runDml(txn);
             const commitRes = await txn.commit();

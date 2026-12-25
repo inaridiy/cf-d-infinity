@@ -106,10 +106,9 @@ export class OnlineDdlCoordinator {
     private readonly cache: WorkerCache,
   ) {}
 
-  /** op を最後まで進め、終わった後のカタログを返す。 */
-  async execute(op: OnlineDdlMutation): Promise<CatalogSnapshot> {
-    const { meta, runtime } = this.services;
-    const jobId = runtime.uuid();
+  /** op を最後まで進め、終わった後のカタログを返す。jobId が同じなら、前に始めた (誰かが終えたかもしれない) ジョブの続きをする。 */
+  async execute(op: OnlineDdlMutation, jobId = this.services.runtime.uuid()): Promise<CatalogSnapshot> {
+    const { meta } = this.services;
     for (;;) {
       let started: Awaited<ReturnType<MetaRpc["startOnlineDdl"]>>;
       try {

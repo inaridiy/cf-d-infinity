@@ -108,6 +108,9 @@ export class DinfSqlSession extends RpcTarget {
   execute(stmt: WireStatement): Promise<Envelope<WireResult & { readonly inTransaction: boolean }>> {
     return enveloped(() => this.session.execute(stmt));
   }
+  inTransaction(): boolean {
+    return this.session.inTransaction();
+  }
   close(): Promise<void> {
     return this.session.close();
   }

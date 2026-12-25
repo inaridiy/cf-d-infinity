@@ -126,15 +126,21 @@ describe("Q9 の故障スイッチ", () => {
     const contents = new Map<number, string>();
     let sameEpochSameCatalog = true;
     let finishedPartKept = true;
+    const jobs = new Set<string>();
     // カタログが変わるたびに調べる。同じ epoch の中身は変わらず、オンライン DDL が終えた段の成果は消えない。
     const look = () => {
       const { schemaEpoch, tablesById, tablesByFoldedName } = c.meta.getCatalog();
       const now = json([...tablesById.values()]);
       if ((contents.get(schemaEpoch) ?? now) !== now) sameEpochSameCatalog = false;
       contents.set(schemaEpoch, now);
-      const job = c.meta.activeOnlineDdl();
+      // 消された表の変更は別のジョブを残し得る。どちらが先に見えるかは番号の順なので、見えた全てのジョブを調べる。
+      const active = c.meta.activeOnlineDdl();
+      if (active) jobs.add(active.jobId);
       const state = tablesByFoldedName.get("u")!.indexes.find((i) => i.name === "ua")?.state;
-      if (job && job.state !== "absent" && state !== job.state) finishedPartKept = false;
+      for (const id of jobs) {
+        const job = c.meta.onlineDdl(id);
+        if (job && !job.done && job.state !== "absent" && state !== job.state) finishedPartKept = false;
+      }
     };
     for (const method of ["finishDdl", "advanceOnlineDdl"] as const) {
       const original = (c.meta[method] as (...args: unknown[]) => void).bind(c.meta);

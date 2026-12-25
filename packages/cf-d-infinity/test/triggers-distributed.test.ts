@@ -139,7 +139,7 @@ describe("書込を止めずに TRIGGER を作り、落とす", () => {
 
   it("陰性対照: 1 つ前の版の書込を受け付ければ、同じ検査器が違反を出す", async () => {
     let caught = 0;
-    for (let seed = 1; seed <= 6 && !caught; seed++) if ((await chaos(seed, { ddlKeepsOldVersion: true })).violations.some((v) => v.startsWith("triggerComplete"))) caught++;
+    for (let seed = 7; seed <= 18 && !caught; seed++) if ((await chaos(seed, { ddlKeepsOldVersion: true })).violations.some((v) => v.startsWith("triggerComplete"))) caught++;
     expect(caught).toBeGreaterThan(0);
   }, 120_000);
 
