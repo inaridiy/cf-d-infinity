@@ -754,6 +754,8 @@ class IndexScanOperator implements BatchOperator {
  * 束ねて Region ごとに 1 RPC で読む (DistributedTxnHandle の 1 RPC あたりの上限と揃える)。
  */
 export const INDEX_LOOKUP_BATCH_SIZE = 256;
+/** 上位 K 件で止まる索引引きが、索引の項目を読む最初のページの行数の下限。 */
+const INDEX_LOOKUP_MIN_PAGE_ROWS = 32;
 
 /**
  * 索引区間群または unique 厳密点キー列から、対応する本体データ行キー (`d/...`) を走査順に返す共有ストリーム。
@@ -771,6 +773,8 @@ async function* streamIndexDataKeys(
   rt: ExecRuntime,
   exactLimit?: number,
   pointWindow = INDEX_LOOKUP_BATCH_SIZE,
+  /** 途中で止まることの多い走査の、最初のページの行数 (CoprocessorPlanBase.pageRows)。 */
+  pageRows?: number,
 ): AsyncGenerator<Uint8Array> {
   if (exactLimit !== undefined && exactLimit <= 0) return;
   let remaining = exactLimit;
@@ -800,7 +804,7 @@ async function* streamIndexDataKeys(
       exactHeaderMatched,
       outputSlots: [],
       reverse,
-      ...(exactLimit !== undefined ? { limit: exactLimit } : {}),
+      ...(exactLimit !== undefined ? { limit: exactLimit } : pageRows !== undefined ? { pageRows } : {}),
       maxMemoryBytes: rt.maxMemoryBytes,
       params: rt.params,
       nowMs: rt.nowMs,
@@ -823,7 +827,7 @@ async function* streamIndexDataKeys(
   for (let i = 0; i < spans.length; i++) {
     const sp = reverse ? spans[spans.length - 1 - i]! : spans[i]!;
     const scanOpts =
-      remaining !== undefined && exactHeaderMatched ? { reverse, limit: remaining } : { reverse };
+      remaining !== undefined && exactHeaderMatched ? { reverse, limit: remaining } : { reverse, ...(pageRows !== undefined ? { pageRows } : {}) };
     for await (const entry of rt.txn.scanKv(sp, scanOpts)) {
       if (!exactHeaderMatched && index.kind === "local") {
         if (!matchesDataHeader(entry.key, table.tableId, index.indexId)) continue;
@@ -838,6 +842,8 @@ class IndexLookupOperator implements BatchOperator {
   private keyIter: AsyncGenerator<Uint8Array> | null = null;
   private pendingPairs: { readonly key: Uint8Array; readonly value: Uint8Array; readonly estBytes: number }[] = [];
   private readonly ctx: EvalContext;
+  /** これまでに本体を読んだ回数。上位 K 件のヒントで束を小さく始めたとき、束を広げるのに使う。 */
+  private pulls = 0;
 
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "index_lookup" }>,
@@ -850,6 +856,7 @@ class IndexLookupOperator implements BatchOperator {
     if (this.keyIter) await this.keyIter.return(undefined);
     this.keyIter = null;
     this.pendingPairs = [];
+    this.pulls = 0;
   }
 
   /** 索引を走査順に進め、当たった行キーを最大 max 件集める。空なら索引の終わり。 */
@@ -864,6 +871,9 @@ class IndexLookupOperator implements BatchOperator {
         this.plan.reverse,
         this.rt,
         this.plan.exactLimit,
+        INDEX_LOOKUP_BATCH_SIZE,
+        // 上位 K 件で止まる走査は、索引の項目を先読みしない。残余の条件が行を落としても、読む行は K に比例する。
+        this.plan.topKHint !== undefined ? Math.max(INDEX_LOOKUP_MIN_PAGE_ROWS, 4 * (this.plan.topKHint + 1)) : undefined,
       );
     }
     const keys: Uint8Array[] = [];
@@ -889,7 +899,13 @@ class IndexLookupOperator implements BatchOperator {
       if (this.pendingPairs.length === 0) {
         // 本体行の batchGet 自体は Region 側 1 MiB 応答上限と TOAST ポインタ (29B) で小さく収まるため、
         // 小行 256 件 (または上位 TopN の有界ヒント幅) を 1 RPC でまとめ読みしつつ、水和束 (sub) だけを budget 以下に切る。
-        const pullLimit = Math.min(INDEX_LOOKUP_BATCH_SIZE, hintBatchCap, batchTarget - rows.length);
+        // 残余の条件が行を落とすと、ヒントの件数ちょうどでは足りず、足りない分を 1 件ずつ読み足す往復が続く。
+        // 読むたびに束を倍にして、往復の数を、読む行の数の対数に抑える (読み過ぎは高々 2 倍)。
+        const pullLimit =
+          this.plan.exactLimit !== undefined || this.plan.topKHint === undefined
+            ? Math.min(INDEX_LOOKUP_BATCH_SIZE, hintBatchCap, batchTarget - rows.length)
+            : Math.min(INDEX_LOOKUP_BATCH_SIZE, hintBatchCap * 2 ** Math.min(this.pulls, 8));
+        this.pulls++;
         const dataKeys = await this.pullDataKeys(pullLimit);
         if (dataKeys.length === 0) break;
         const rawRows = await this.rt.txn.batchGet(dataKeys);

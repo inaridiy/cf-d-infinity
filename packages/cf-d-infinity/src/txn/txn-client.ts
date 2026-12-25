@@ -330,6 +330,8 @@ interface Part<T> extends Target {
   got?: { page: T } | { rerouted: true } | { error: unknown };
   at?: HlcBytes;
   next?: Promise<void>;
+  /** これまでに呼出元へ渡したページの数 (ページを段々大きくする走査が使う)。 */
+  pagesRead?: number;
 }
 
 /**
@@ -1220,11 +1222,13 @@ class DistributedTxnHandle implements TxnHandle {
 
   async *scanKv(
     span: KeySpan,
-    opts: ReadOptions & { reverse?: boolean; limit?: number } = {},
+    opts: ReadOptions & { reverse?: boolean; limit?: number; pageRows?: number } = {},
   ): AsyncIterable<KvEntry> {
     this.checkOpen();
-    const { reverse = false } = opts;
-    const limit = this.services.maxBatchRows ?? DEFAULT_BATCH_SIZE;
+    const { reverse = false, pageRows } = opts;
+    const maxRows = this.services.maxBatchRows ?? DEFAULT_BATCH_SIZE;
+    // 途中で止まることの多い走査は、小さいページから始めて 4 倍ずつ大きくする。
+    const pageSize = (read: number) => (pageRows === undefined ? maxRows : Math.min(maxRows, pageRows * 4 ** Math.min(read, 8)));
     const order = (a: Uint8Array, b: Uint8Array) => reverse ? compareBytes(b, a) : compareBytes(a, b);
     const ops = [...this.lastWrite.values()]
       .filter((w) => contains(span, w.key))
@@ -1242,13 +1246,14 @@ class DistributedTxnHandle implements TxnHandle {
       normalize([span]),
       opts,
       { reverse, eager: false },
-      async ({ r, spans }, snapshot) => {
-        const res = await this.services.rpc(r.regionId, "scan", { ...this.epochs(r), ...snapshot, span: spans[0]!, reverse, limit });
+      async ({ r, spans, pagesRead = 0 }, snapshot) => {
+        const res = await this.services.rpc(r.regionId, "scan", { ...this.epochs(r), ...snapshot, span: spans[0]!, reverse, limit: pageSize(pagesRead) });
         if (res.status === "ok") return { ...res, value: { rows: res.value, more: !!res.more } };
         if (res.status === "uncertainty_bump") return { ...res, bumpedValue: undefined };
         return res;
       },
       (part, { rows, more }) => {
+        part.pagesRead = (part.pagesRead ?? 0) + 1;
         if (!more) return false;
         const { startKey, endKey } = part.spans[0]!;
         const last = rows.at(-1)!.key;
@@ -1295,19 +1300,24 @@ class DistributedTxnHandle implements TxnHandle {
       readonly limit?: number;
       readonly topN?: { readonly primaryKeyPresorted?: boolean };
     };
+    // 途中で止まることの多い走査は、小さいページから始めて 4 倍ずつ大きくする (CoprocessorPlanBase.pageRows)。
+    const { pageRows } = firstPlan;
+    const pageSize = (read: number) =>
+      pageRows === undefined ? maxBatchRows : Math.min(maxBatchRows ?? DEFAULT_BATCH_SIZE, pageRows * 4 ** Math.min(read, 8));
     const pages = this.pages<CoprocessorExecResult>(
       ranges,
       opts,
       {
         reverse: firstPlan.reverse ?? false,
-        eager: firstPlan.limit === undefined && !firstPlan.topN?.primaryKeyPresorted,
+        eager: firstPlan.limit === undefined && !firstPlan.topN?.primaryKeyPresorted && pageRows === undefined,
       },
-      ({ r, spans: readSpans, resumeKey }, snapshot) =>
+      ({ r, spans: readSpans, resumeKey, pagesRead = 0 }, snapshot) =>
         rpc(r.regionId, "execCoprocessor", {
-          ...this.epochs(r), ...snapshot, readSpans, plan: planFor(r), resumeKey, maxBatchRows,
+          ...this.epochs(r), ...snapshot, readSpans, plan: planFor(r), resumeKey, maxBatchRows: pageSize(pagesRead),
         }),
       (part, { nextResumeKey }) => {
         part.resumeKey = nextResumeKey;
+        part.pagesRead = (part.pagesRead ?? 0) + 1;
         return nextResumeKey !== null;
       },
     );

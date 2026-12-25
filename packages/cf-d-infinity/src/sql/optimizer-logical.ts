@@ -416,6 +416,18 @@ function pushFilterIntoPlan(plan: LogicalPlan, conjuncts: readonly BoundExpr[]):
       return next;
     }
 
+    // 導出表・CTE (ビューを書き下したもの) の外に書いた条件は、中へ下ろす。中身が射影なら、列をそのまま通す条件が
+    // さらに走査まで下りて、索引の範囲になる。下ろせない形 (LIMIT・集約・窓・複合) の上には、Filter として残る。
+    case "subquery_scan":
+      return { ...plan, input: pushFilterIntoPlan(plan.input, conjuncts) };
+
+    // 並べ替えと、全列での DISTINCT は、行を選ぶ条件と順序を入れ替えられる。
+    case "sort":
+      return { ...plan, input: pushFilterIntoPlan(plan.input, conjuncts) };
+    case "distinct":
+      if (plan.keyCount !== undefined) return { kind: "filter", input: plan, predicate: combineConjuncts(conjuncts)!, schema: plan.schema };
+      return { ...plan, input: pushFilterIntoPlan(plan.input, conjuncts) };
+
     default: {
       const pred = combineConjuncts(conjuncts)!;
       return { kind: "filter", input: plan, predicate: pred, schema: plan.schema };
