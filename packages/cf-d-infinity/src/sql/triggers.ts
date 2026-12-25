@@ -185,7 +185,7 @@ export function rowTriggers(
   return { before: at("BEFORE"), after: at("AFTER") };
 }
 
-const NO_NAMES: NameRecorder = { column: () => {}, table: () => {}, sourceOf: () => undefined };
+const NO_NAMES: NameRecorder = { column: () => {}, table: () => {} };
 
 /** `CREATE TRIGGER` を調べ、カタログに加える定義にする。表の有無と種類は、版の決まる `mutate` が見る。 */
 export function bindCreateTrigger(create: Node, catalog: CatalogSnapshot): { name: string; tableName: string; time: TriggerTime; sql: string } {

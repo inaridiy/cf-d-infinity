@@ -47,17 +47,19 @@ export class DiffWorld {
       coprocessorRunner: runV2Coprocessor,
       maxBatchRows: 3,
     });
+    // 時刻の値は比べられないので、長さや型を比べる。
+    const nowMs = () => 1_700_000_000_000;
     this.engines = [
-      { name: "1 Region", engine: new SqlEngine(new InMemTxnClient({ regionSpans: buildRandomRegionSpans(seed, 1) })) },
+      { name: "1 Region", engine: new SqlEngine(new InMemTxnClient({ regionSpans: buildRandomRegionSpans(seed, 1) }), { nowMs }) },
       {
         name: "最適化なし",
-        engine: new SqlEngine(new InMemTxnClient({ regionSpans: buildRandomRegionSpans(seed, 1) }), { disableOptimizations: true }),
+        engine: new SqlEngine(new InMemTxnClient({ regionSpans: buildRandomRegionSpans(seed, 1) }), { disableOptimizations: true, nowMs }),
       },
       {
         name: "5 Region",
-        engine: new SqlEngine(new InMemTxnClient({ regionSpans: buildRandomRegionSpans(seed, 5), maxBatchRows: 3 })),
+        engine: new SqlEngine(new InMemTxnClient({ regionSpans: buildRandomRegionSpans(seed, 5), maxBatchRows: 3 }), { nowMs }),
       },
-      { name: "SimCluster", engine: new SqlEngine(this.cluster.client) },
+      { name: "SimCluster", engine: new SqlEngine(this.cluster.client, { nowMs }) },
     ];
   }
 

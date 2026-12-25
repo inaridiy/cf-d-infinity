@@ -279,13 +279,20 @@ refused every time, including in development on one Region.
 | Area | Refused |
 |---|---|
 | Statements | `CREATE TEMP TRIGGER`, `INSTEAD OF` triggers, `RAISE(FAIL, …)` and `RAISE(ROLLBACK, …)`, `CREATE TEMP VIEW`, `CREATE VIRTUAL TABLE` (except `fts5` with `unicode61 [remove_diacritics 0\|1]` or `trigram [case_sensitive 0\|1]` and optional `UNINDEXED` columns), `ATTACH`/`DETACH`, `VACUUM INTO`; the `temp` schema and attached schemas |
-| Table definitions | `FOREIGN KEY`/`REFERENCES`, table options other than `WITHOUT ROWID` and `STRICT`, `CREATE TABLE … AS SELECT`, `ON CONFLICT FAIL` and `ON CONFLICT ROLLBACK` on a constraint (`ABORT`, `IGNORE` and `REPLACE` work; `OR FAIL` and `OR ROLLBACK` are refused in statements too) |
+| Table definitions | table options other than `WITHOUT ROWID` and `STRICT`, `CREATE TABLE … AS SELECT`, `ON CONFLICT FAIL` and `ON CONFLICT ROLLBACK` on a constraint (`ABORT`, `IGNORE` and `REPLACE` work; `OR FAIL` and `OR ROLLBACK` are refused in statements too) |
 | `ALTER TABLE` | nothing that SQLite accepts, except that a generated column added with a reference to itself is an error (SQLite accepts it and fails on reading) |
-| Queries | an inner join's `ON` clause that names a table further to the right (write it in `WHERE`), a `RIGHT` or `FULL` join with a table-valued function that refers to the table on its left, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions other than `json_each`, `json_tree`, `jsonb_each`, `jsonb_tree` and the `pragma_…()` ones, the first four without arguments, any of them with an argument that refers to a table on their right, `GROUPS` frames, frame `EXCLUDE`, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
+| Queries | an inner join's `ON` clause that names a table further to the right (write it in `WHERE`), a `RIGHT` or `FULL` join with a table-valued function that refers to the table on its left, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions other than `json_each`, `json_tree`, `jsonb_each`, `jsonb_tree` and the `pragma_…()` ones, the first four without arguments, any of them with an argument that refers to a table on their right, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
 | DML | an `fts5` table as the target or a direct source of `UPDATE … FROM` (wrap the source in a subquery), an aggregate in its `SET`, and `ORDER BY`/`LIMIT` with it; subqueries in `ON CONFLICT` targets and their `WHERE` (SQLite ignores them on non-partial constraints) |
 | `PRAGMA` | see [Schema introspection and `PRAGMA`](#schema-introspection-and-pragma) |
 | Distributed queries | anything but a single `SELECT` (and `fts5` scans, which run in Tier 1 only) |
 | D1 API | `dump()` (deprecated in D1 too) |
+
+**Foreign keys are recorded, not enforced.** `REFERENCES` and `FOREIGN KEY` are accepted, appear in `sqlite_master` and
+`PRAGMA foreign_key_list`, and follow table and column renames. D∞ then behaves as SQLite does with
+`PRAGMA foreign_keys = OFF`: a row without a parent can be written, and **`ON DELETE CASCADE`, `SET NULL` and the other
+actions do nothing**, so deleting a parent leaves its children. `PRAGMA foreign_keys` always reads 0, and setting it has no
+effect. D1 enforces foreign keys by default, so an application moving from D1 must delete the children itself, in the same
+transaction or `batch()`. `PRAGMA foreign_key_check` lists the rows without a parent.
 
 `CHECK` constraints behave as in SQLite 3.51, including the order of evaluation (after `NOT NULL`, before uniqueness),
 the name in the error message, and the refusal of subqueries. A `CHECK` that reads the clock through a date function
@@ -334,7 +341,7 @@ refused, because silence would mislead. SQLite ignores an unknown `PRAGMA`; D∞
 
 | Kind | `PRAGMA` |
 |---|---|
-| Real answer | `table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, `database_list`, `collation_list`, `encoding`; `foreign_key_list` and `foreign_key_check` (always empty: foreign keys are refused at `CREATE TABLE`) |
+| Real answer | `table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, `database_list`, `collation_list`, `encoding`, `foreign_key_list`, and `foreign_key_check`, which searches the tables for rows without a parent (as a statement only, not as `pragma_foreign_key_check()`) |
 | Real answer, can be set | `user_version`, `application_id`. Setting one is a schema change: it is transactional, and it costs as much as other DDL |
 | Real answer, read only | `schema_version` (the catalog's version number) |
 | No-op, reads a fixed value | `journal_mode` (`wal`), `synchronous` (2), `foreign_keys` and `defer_foreign_keys` (0), `busy_timeout` (0: a write conflict fails at once with `SQLITE_BUSY`), `locking_mode` (`normal`), `cache_size`, `mmap_size`, `page_size`, `temp_store`, `auto_vacuum`, `secure_delete`, `journal_size_limit`, `wal_autocheckpoint`, `wal_checkpoint`, `analysis_limit`, `read_uncommitted`, `trusted_schema` (1: no SQL function here has side effects), `automatic_index`, `cell_size_check`, `fullfsync`, `checkpoint_fullfsync` |
@@ -418,6 +425,22 @@ rows there. `randomblob()` and `zeroblob()` return at most 16 MiB.
 `changes()`, `total_changes()` and `last_insert_rowid()` belong to one connection: an interactive transaction, a Hrana
 stream, a D1 `batch()`, or one autocommit call. An autocommit call starts with 0, so read the rowid in the same batch or
 transaction, or from `meta.last_row_id` or `RETURNING`. In D1, separate calls usually share a connection.
+
+Every function in SQLite's own list (`PRAGMA function_list` of SQLite 3.51.3, the version `sqlite_version()` returns) is
+either there or left out for a reason. A test reads the list from SQLite, calls each scalar function with generated
+arguments and compares values, types and error messages. Left out are the functions that need something D∞ does not have:
+R-Tree and Geopoly tables, FTS3 and most FTS5 helpers (`highlight`, `snippet`), loadable extensions
+(`load_extension`), the error log (`sqlite_log`) and SQLite's own build (`sqlite_source_id`,
+`sqlite_compileoption_used`, `sqlite_compileoption_get`). They fail with `no such function`. Three details differ. The
+last digit of `sin`, `ln`, `pow` and other transcendental functions can differ, because the math library differs. `TEXT`
+is always valid Unicode, so bytes that are not valid UTF-8 become U+FFFD. Functions that stop at a NUL character inside a
+`TEXT` in SQLite may read past it.
+
+An expression can fail on some rows only, as `json_extract` does on a value that is not JSON. Which rows are evaluated
+depends on the plan in both databases. `AND` terms of one table are evaluated as written, and constant terms (a bound
+`NULL`, for example) before any row is read, as in SQLite. In a join, D∞ filters each table before joining it, and it
+computes the result columns before `LIMIT` cuts the rows, so it can report an error for a row that SQLite did not reach.
+Guard such a call with `CASE WHEN json_valid(x) THEN … END`.
 
 Generated columns follow SQLite 3.51 and are compared with it on generated definitions and rows, except where SQLite
 loses a type. SQLite gives `excluded.a` the affinity of another column, or none, when the conflict is on the rowid, and

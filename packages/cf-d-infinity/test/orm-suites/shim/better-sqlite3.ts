@@ -8,9 +8,9 @@ import type { HostRequest, HostResponse } from "./host-worker";
 import { returnsRows, testName } from "./host";
 
 const CALL_TIMEOUT_MS = 60_000;
-let link: { port: MessagePort; flag: Int32Array } | undefined;
+let link: { port: MessagePort; flag: Int32Array; last: number } | undefined;
 
-function call<T>(request: Omit<HostRequest, "test">): T {
+function call<T>(request: Omit<HostRequest, "test" | "id">): T {
   if (!link) {
     const { port1, port2 } = new MessageChannel();
     const flag = new Int32Array(new SharedArrayBuffer(4));
@@ -20,12 +20,16 @@ function call<T>(request: Omit<HostRequest, "test">): T {
     });
     worker.unref();
     port1.unref();
-    link = { port: port1, flag };
+    link = { port: port1, flag, last: 0 };
   }
-  Atomics.store(link.flag, 0, 0);
-  link.port.postMessage({ ...request, test: testName() } satisfies HostRequest);
-  if (Atomics.wait(link.flag, 0, 0, CALL_TIMEOUT_MS) === "timed-out") throw new SqliteError("the D∞ worker did not answer", "SQLITE_BUSY");
-  const message = receiveMessageOnPort(link.port)?.message as HostResponse;
+  // flag は最後に答えた要求の番号。古い要求の応答は読み捨てる。
+  const id = ++link.last;
+  link.port.postMessage({ ...request, id, test: testName() } satisfies HostRequest);
+  for (let seen = Atomics.load(link.flag, 0); seen !== id; seen = Atomics.load(link.flag, 0))
+    if (Atomics.wait(link.flag, 0, seen, CALL_TIMEOUT_MS) === "timed-out") throw new SqliteError("the D∞ worker did not answer", "SQLITE_BUSY");
+  let message: HostResponse;
+  do message = receiveMessageOnPort(link.port)!.message as HostResponse;
+  while (message.id !== id);
   if (!message.ok) throw sqliteErrorOf(message.error);
   return message.value as T;
 }

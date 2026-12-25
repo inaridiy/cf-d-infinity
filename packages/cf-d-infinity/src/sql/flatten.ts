@@ -77,12 +77,15 @@ const isLocalCol = (e: BoundExpr): e is Col => e.kind === "col" && (e.outerDepth
 const isMovable = (e: BoundExpr): boolean => !exprContainsSubquery(e) && !readsConnection(e);
 
 /** 入力の行 (depth 段だけ外側の行) を指す列参照を replace で置き換える。相関副問い合わせの中の参照も含む。 */
-function mapInputCols(expr: BoundExpr, replace: (col: Col, depth: number) => BoundExpr, depth = 0): BoundExpr {
+export function mapInputCols(expr: BoundExpr, replace: (col: Col, depth: number) => BoundExpr, depth = 0): BoundExpr {
   const inQuery = (q: LogicalPlan) => mapPlanExprsAtDepth(q, depth + 1, (e, d) => mapInputCols(e, replace, d));
   return mapExprTopDown(expr, (n) => {
     if (n.kind === "col") return (n.outerDepth ?? 0) === depth ? replace(n, depth) : n;
     if (n.kind === "scalar_subquery" || n.kind === "exists_subquery") return { ...n, query: inQuery(n.query) };
-    if (n.kind === "in_subquery") return { ...n, expr: mapInputCols(n.expr, replace, depth), query: inQuery(n.query) };
+    if (n.kind === "in_subquery") {
+      const rest = n.rest?.map((c) => ({ ...c, expr: mapInputCols(c.expr, replace, depth) }));
+      return { ...n, expr: mapInputCols(n.expr, replace, depth), ...(rest ? { rest } : {}), query: inQuery(n.query) };
+    }
     return null;
   });
 }

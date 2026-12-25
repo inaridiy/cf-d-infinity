@@ -308,3 +308,13 @@ describe("表が空のときだけ足せる列", () => {
     expect(Math.min(seen.added, seen.writtenFirst), JSON.stringify(seen)).toBeGreaterThan(5);
   });
 });
+
+it("足した列の CHECK は、列の CHECK の後、表の CHECK の前に調べる (誤りに出る名前が決まる)", () =>
+  withEnv(9790, async (env) => {
+    await env.same(
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT CONSTRAINT ca CHECK (a > 0), CONSTRAINT tb CHECK (a < 100))",
+      "ALTER TABLE t ADD COLUMN b INT CONSTRAINT cb CHECK (b > 0)", "ALTER TABLE t ADD COLUMN c INT CONSTRAINT cc CHECK (c > 0)",
+      "INSERT INTO t VALUES (1, 200, -1, -1)", "INSERT INTO t VALUES (1, 200, 1, -1)", "INSERT INTO t VALUES (1, 200, 1, 1)", "INSERT INTO t VALUES (1, -1, -1, 1)",
+      "ALTER TABLE t RENAME COLUMN a TO z", "INSERT INTO t VALUES (1, 200, -1, -1)", "INSERT INTO t VALUES (1, 200, 1, 1)",
+    );
+  }));

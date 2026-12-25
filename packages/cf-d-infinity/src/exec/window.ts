@@ -3,7 +3,8 @@
 // 設計:
 // - 入力を Worker のメモリへ全行実体化し (`maxMemoryBytes` を超えたら ResourceLimitError)、区分と順序が同じ呼出しの
 //   組ごとに安定な並べ替えを 1 回だけ行う。行の Region 配置に依らず、全行がそろってから計算する (規則 4)。
-// - 枠は区分内の位置 [s, e] (両端含む、s > e は空) として行ごとに求める。ROWS は位置、RANGE は ORDER BY 値で決める。
+// - 枠は区分内の位置 [s, e] (両端含む、s > e は空) として行ごとに求める。ROWS は位置、GROUPS は同順位グループ、RANGE は
+//   ORDER BY 値で決める。EXCLUDE はその範囲から行を除く。
 // - 集約は `createAggAccumulator` (SUM / TOTAL / AVG は ExactSumState) を使う。始端が前の行と同じなら差分だけ積み、
 //   そうでなければ枠を数え直す。SQLite の sum() は区分の中で一度でも実数を積むと以後の結果が REAL になるので、
 //   区分の先頭から枠の終端までに実数があったかを別に追う。
@@ -14,7 +15,7 @@
 
 import { estimateBytes, fromRows, toRows, DEFAULT_BATCH_SIZE, type Batch, type BatchOperator } from "../batch";
 import { ResourceLimitError, SqlError } from "../errors";
-import { INT64_MAX, INT64_MIN, compareOrderByKeys, sqlInt, sqlReal, type SqlValue } from "../value";
+import { INT64_MAX, INT64_MIN, applyAffinity, compareOrderByKeys, sqlInt, sqlReal, type SqlValue } from "../value";
 import {
   castToInt64,
   createAggAccumulator,
@@ -35,6 +36,7 @@ import {
   type OrderByItem,
   type PhysicalPlan,
   type WindowCall,
+  type WindowFrame,
   type WindowFrameBound,
   type WindowSpec,
 } from "../sql/plan";
@@ -50,7 +52,22 @@ interface PartitionView {
   readonly peerEnd: readonly number[];
   /** 0 始まりの同順位グループ番号 (dense_rank - 1)。 */
   readonly peerOrdinal: readonly number[];
+  /** 同順位グループの最初の位置 (`peerOrdinal` で引く)。 */
+  readonly groupStarts: readonly number[];
 }
+
+type FrameEdge = { readonly kind: WindowFrameBound["kind"]; readonly offset: SqlValue };
+
+/** offset を値にした枠。 */
+interface Frame {
+  readonly units: WindowFrame["units"];
+  readonly start: FrameEdge;
+  readonly end: FrameEdge;
+  readonly exclude: WindowFrame["exclude"];
+}
+
+/** 区分の中の位置の範囲 (両端含む)。 */
+type Range = readonly [number, number];
 
 export class WindowOperator implements BatchOperator {
   private out: SqlValue[][] = [];
@@ -121,13 +138,17 @@ export class WindowOperator implements BatchOperator {
       else groups.push({ spec: calls[k]!.spec, callIdx: [k] });
     }
 
+    if (rows.length === 0) return [];
+    const frames: Frame[] = [];
+    for (const c of calls) frames.push(await this.resolveFrame(c.spec.frame));
+
     let outputOrder: number[] | null = null;
     for (const group of groups) {
       const sorted = await this.sortForSpec(rows, group.spec);
       outputOrder ??= sorted.perm;
       for (const part of this.partitions(sorted, group.spec)) {
         for (const k of group.callIdx) {
-          const vals = await this.computeCall(calls[k]!, rows, part);
+          const vals = await this.computeCall(calls[k]!, frames[k]!, rows, part);
           for (let p = 0; p < part.rows.length; p++) results[part.rows[p]!]![k] = vals[p]!;
         }
       }
@@ -135,6 +156,23 @@ export class WindowOperator implements BatchOperator {
     const order = outputOrder ?? rows.map((_r, i) => i);
     this.charge(rows.length * (48 + calls.length * 8));
     return order.map((r) => [...rows[r]!, ...results[r]!]);
+  }
+
+  /** 枠の offset を値にして検査する。ROWS と GROUPS は負でない整数、RANGE は負でない数。 */
+  private async resolveFrame(frame: WindowFrame): Promise<Frame> {
+    const edge = async (b: WindowFrameBound, which: "starting" | "ending"): Promise<FrameEdge> => {
+      if (b.kind !== "preceding" && b.kind !== "following") return { kind: b.kind, offset: null };
+      const v = await this.evalAt(b.offset, []);
+      if (frame.units === "RANGE") {
+        const n = v?.tag === "text" ? applyAffinity(v, "NUMERIC") : v;
+        if ((n?.tag === "int" && n.value >= 0n) || (n?.tag === "real" && n.value >= 0)) return { kind: b.kind, offset: n };
+        throw new SqlError(`frame ${which} offset must be a non-negative number`);
+      }
+      const n = toLosslessInt(v);
+      if (n === null || n < 0n) throw new SqlError(`frame ${which} offset must be a non-negative integer`);
+      return { kind: b.kind, offset: sqlInt(n) };
+    };
+    return { units: frame.units, start: await edge(frame.start, "starting"), end: await edge(frame.end, "ending"), exclude: frame.exclude };
   }
 
   /** 区分キー・順序キーを評価し、(区分, 順序, 入力順) で安定に並べる。 */
@@ -181,6 +219,7 @@ export class WindowOperator implements BatchOperator {
       const peerStart: number[] = new Array(n);
       const peerEnd: number[] = new Array(n);
       const peerOrdinal: number[] = new Array(n);
+      const groupStarts: number[] = [];
       let gs = 0;
       let ord = 0;
       while (gs < n) {
@@ -191,10 +230,11 @@ export class WindowOperator implements BatchOperator {
           peerEnd[p] = ge - 1;
           peerOrdinal[p] = ord;
         }
+        groupStarts.push(gs);
         ord++;
         gs = ge;
       }
-      yield { rows: prow, orderKeys, peerStart, peerEnd, peerOrdinal };
+      yield { rows: prow, orderKeys, peerStart, peerEnd, peerOrdinal, groupStarts };
       ps = pe;
     }
   }
@@ -202,6 +242,7 @@ export class WindowOperator implements BatchOperator {
   /** 区分の各位置について呼出しの値を返す。 */
   private async computeCall(
     call: WindowCall,
+    frame: Frame,
     rows: readonly SqlValue[][],
     part: PartitionView,
   ): Promise<SqlValue[]> {
@@ -277,12 +318,19 @@ export class WindowOperator implements BatchOperator {
             if (v === null || v <= 0n) throw new SqlError("second argument to nth_value must be a positive integer");
             nth = v;
           }
-          const [s, e] = frameBounds(call.spec, p, part);
-          if (s > e) continue;
+          const ranges = frameRanges(call.spec, frame, p, part);
+          if (ranges.length === 0) continue;
           if (call.func === "last_value") {
-            out[p] = values[e]!;
-          } else if (nth <= BigInt(e - s + 1)) {
-            out[p] = values[s + Number(nth) - 1]!;
+            out[p] = values[ranges[ranges.length - 1]![1]]!;
+            continue;
+          }
+          for (const [s, e] of ranges) {
+            const size = BigInt(e - s + 1);
+            if (nth <= size) {
+              out[p] = values[s + Number(nth) - 1]!;
+              break;
+            }
+            nth -= size;
           }
         }
         return out;
@@ -298,12 +346,18 @@ export class WindowOperator implements BatchOperator {
       case "json_group_object":
       case "jsonb_group_array":
       case "jsonb_group_object":
-        return this.computeAggregate(call, rows, part);
+        return this.computeAggregate(call, frame, rows, part);
     }
+  }
+
+  private checkAccumulator(acc: AggAccumulator): void {
+    if (acc.estimateBytes() <= this.maxBytes) return;
+    throw new ResourceLimitError(`window aggregate memory limit exceeded (${acc.estimateBytes()} > ${this.maxBytes} bytes)`);
   }
 
   private async computeAggregate(
     call: WindowCall,
+    frame: Frame,
     rows: readonly SqlValue[][],
     part: PartitionView,
   ): Promise<SqlValue[]> {
@@ -339,7 +393,15 @@ export class WindowOperator implements BatchOperator {
       for (let r = from; r <= to; r++) if (pass[r]) a.step(args[r]!);
     };
     for (let p = 0; p < n; p++) {
-      const [s, e] = frameBounds(call.spec, p, part);
+      if (frame.exclude) {
+        // EXCLUDE の書かれた枠は、SQLite と同じく行ごとに数え直す (`realSeen` も持ち越さない)。
+        const whole = createAggAccumulator(aggCall);
+        for (const [s, e] of frameRanges(call.spec, frame, p, part)) stepRange(whole, s, e);
+        this.checkAccumulator(whole);
+        out[p] = whole.finalize();
+        continue;
+      }
+      const [s, e] = frameBounds(call.spec, frame, p, part);
       if (call.func === "sum" && e > maxEndSeen) {
         for (let r = maxEndSeen + 1; r <= e; r++) {
           const v = args[r]![0] ?? null;
@@ -360,11 +422,7 @@ export class WindowOperator implements BatchOperator {
           stepRange(acc, s, e);
         }
         accEnd = e;
-        if (acc.estimateBytes() > this.maxBytes) {
-          throw new ResourceLimitError(
-            `window aggregate memory limit exceeded (${acc.estimateBytes()} > ${this.maxBytes} bytes)`,
-          );
-        }
+        this.checkAccumulator(acc);
         value = acc.finalize();
       }
       if (call.func === "sum" && realSeen && value !== null && value.tag === "int") {
@@ -401,49 +459,63 @@ function offsetTarget(pos: number, offset: SqlValue, lead: boolean): number | nu
   return t;
 }
 
-/** 区分内の位置 `p` の枠 [s, e] (両端含む)。s > e は空の枠。 */
-function frameBounds(spec: WindowSpec, p: number, part: PartitionView): [number, number] {
+/** 区分内の位置 `p` の枠 [s, e] (両端含む)。s > e は空の枠。EXCLUDE は見ない。 */
+function frameBounds(spec: WindowSpec, frame: Frame, p: number, part: PartitionView): Range {
   const n = part.rows.length;
-  const s = boundPosition(spec, spec.frame.start, p, part, "start");
-  const e = boundPosition(spec, spec.frame.end, p, part, "end");
+  const s = boundPosition(spec, frame, frame.start, p, part, "start");
+  const e = boundPosition(spec, frame, frame.end, p, part, "end");
   return [Math.max(s, 0), Math.min(e, n - 1)];
+}
+
+/** 枠から EXCLUDE の行を除いた、空でない範囲の並び。 */
+function frameRanges(spec: WindowSpec, frame: Frame, p: number, part: PartitionView): Range[] {
+  const [s, e] = frameBounds(spec, frame, p, part);
+  const nonEmpty = (ranges: Range[]) => ranges.filter(([a, b]) => a <= b);
+  if (!frame.exclude || frame.exclude === "NO OTHERS") return nonEmpty([[s, e]]);
+  const [from, to] = frame.exclude === "CURRENT ROW" ? [p, p] : [part.peerStart[p]!, part.peerEnd[p]!];
+  const self: Range[] = frame.exclude === "TIES" && p >= s && p <= e ? [[p, p]] : [];
+  return nonEmpty([[s, Math.min(e, from - 1)], ...self, [Math.max(s, to + 1), e]]);
 }
 
 function boundPosition(
   spec: WindowSpec,
-  bound: WindowFrameBound,
+  frame: Frame,
+  bound: FrameEdge,
   p: number,
   part: PartitionView,
   side: "start" | "end",
 ): number {
   const n = part.rows.length;
-  const rowsUnit = spec.frame.units === "ROWS";
   switch (bound.kind) {
     case "unbounded_preceding":
       return 0;
     case "unbounded_following":
       return n - 1;
     case "current_row":
-      if (rowsUnit) return p;
+      if (frame.units === "ROWS") return p;
       return side === "start" ? part.peerStart[p]! : part.peerEnd[p]!;
     case "preceding":
     case "following": {
-      if (rowsUnit) {
-        const off = bound.offset !== null && bound.offset.tag === "int" ? bound.offset.value : 0n;
-        const t = bound.kind === "preceding" ? BigInt(p) - off : BigInt(p) + off;
-        if (t < -1n) return -1;
-        if (t > BigInt(n)) return n;
-        return Number(t);
-      }
-      return rangeOffsetPosition(spec, bound.kind, bound.offset, p, part, side);
+      if (frame.units === "RANGE") return rangeOffsetPosition(spec, bound.kind, bound.offset, p, part, side);
+      // ROWS は位置を、GROUPS は同順位グループの番号を動かす。端を越えたら、越えた側の外 (-1 か個数) になる。
+      const groups = frame.units === "GROUPS";
+      const count = groups ? part.groupStarts.length : n;
+      const from = BigInt(groups ? part.peerOrdinal[p]! : p);
+      const off = bound.offset?.tag === "int" ? bound.offset.value : 0n;
+      const t = bound.kind === "preceding" ? from - off : from + off;
+      if (t < 0n) return -1;
+      if (t >= BigInt(count)) return n;
+      if (!groups) return Number(t);
+      return side === "start" ? part.groupStarts[Number(t)]! : part.peerEnd[part.groupStarts[Number(t)]!]!;
     }
   }
 }
 
 /**
  * RANGE の `<n> PRECEDING / FOLLOWING`。ORDER BY は 1 項だけ。数値の値は ±n を、TEXT / BLOB は値そのものを
- * 境界にする (SQLite `windowCodeRangeTest`)。NULL の行の境界は NULL の同順位グループの端。
- * 始端は並び順で境界以上の最初の行、終端は境界以下の最後の行。
+ * 境界にする。NULL の行の境界は NULL の同順位グループの端。始端は並び順で境界以上の最初の行、終端は境界以下の最後の行。
+ * SQLite (`windowCodeRangeTest`) は、FOLLOWING では今の行に n を足して相手の行と比べ、PRECEDING では相手の行に n を足して
+ * 今の行と比べる。大きい整数と小数の和は丸まるので、足す側を変えると答えが変わる。
  */
 function rangeOffsetPosition(
   spec: WindowSpec,
@@ -456,13 +528,19 @@ function rangeOffsetPosition(
   const item = spec.orderBy[0]!;
   const kv = part.orderKeys[p]![0] ?? null;
   if (kv === null) return side === "start" ? part.peerStart[p]! : part.peerEnd[p]!;
-  let target: SqlValue = kv;
-  if ((kv.tag === "int" || kv.tag === "real") && offset !== null && (offset.tag === "int" || offset.tag === "real")) {
-    const add = (kind === "following") === (item.dir !== "DESC");
-    target = addNumeric(kv, offset, add);
-  }
+  const isNumber = (v: SqlValue) => v !== null && (v.tag === "int" || v.tag === "real");
+  const shifted = (v: SqlValue) => (isNumber(v) && isNumber(offset) ? addNumeric(v, offset, item.dir !== "DESC") : v);
   const n = part.rows.length;
-  const cmp = (pos: number) => compareOrderByKeys([part.orderKeys[pos]![0] ?? null], [target], [item]);
+  const compare = (a: SqlValue, b: SqlValue) => compareOrderByKeys([a], [b], [item]);
+  // n は負でないので、足さなくても枠に入る行は、足した結果が丸まっても入る。SQLite は、外へ広げる境界でだけこれを先に見る。
+  const widens = (kind === "preceding") === (side === "start");
+  const cmp = (pos: number) => {
+    const key = part.orderKeys[pos]![0] ?? null;
+    const plain = widens ? compare(key, kv) : 0;
+    if (side === "start" ? plain > 0 : plain < 0) return plain;
+    const c = kind === "following" ? compare(key, shifted(kv)) : compare(shifted(key), kv);
+    return widens && plain === 0 && (side === "start" ? c < 0 : c > 0) ? 0 : c;
+  };
   if (side === "start") {
     // 境界以上の最初の位置 (並びは単調なので二分探索)。
     let lo = 0;
@@ -474,9 +552,9 @@ function rangeOffsetPosition(
     }
     return lo;
   }
-  // 境界以下の最後の位置。
+  // 境界以下の最後の位置。PRECEDING の終端は、SQLite がまだ読んでいない、今の組より後ろの行へは進まない。
   let lo = -1;
-  let hi = n - 1;
+  let hi = kind === "preceding" ? part.peerEnd[p]! : n - 1;
   while (lo < hi) {
     const mid = (lo + hi + 1) >> 1;
     if (cmp(mid) <= 0) lo = mid;

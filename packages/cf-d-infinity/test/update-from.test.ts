@@ -205,6 +205,111 @@ describe("行を書き換える順は SQLite と同じで、主キーのハッ�
     }));
 });
 
+describe("SET の副問い合わせが、更新する表そのものを読む", () => {
+  // 先に書き換わった行が見える形 (数・最大 + 1・前の行) と、文の中で 1 度しか作られない形 (番号の振り直し・集計した導出表) がある。
+  const LIVE = [
+    "(SELECT count(*) FROM b AS x WHERE x.p < b.p)",
+    "(SELECT count(*) FROM b AS x WHERE x.g = b.g AND x.p <= b.p)",
+    "(SELECT max(x.p) + 1 FROM b AS x WHERE x.g = b.g)",
+    "(SELECT max(p) + 1 FROM b)",
+    "coalesce((SELECT x.p FROM b AS x WHERE x.id = b.id - 1), 0)",
+    "coalesce((SELECT x.p FROM b AS x WHERE x.p < b.p ORDER BY x.p DESC LIMIT 1), -1)",
+    "(SELECT q FROM (SELECT p * 2 AS q, id AS rid FROM b) AS n WHERE n.rid = b.id + 1)",
+    "(SELECT count(*) FROM (SELECT p AS q FROM b) AS n WHERE n.q <= b.p)",
+    "p + (SELECT count(*) FROM o WHERE o.bid = b.id)",
+    "(SELECT o.v FROM o WHERE o.bid = b.id ORDER BY o.v DIR LIMIT 1)",
+    "p + EXISTS (SELECT 1 FROM b AS x WHERE x.p = b.p + 1)",
+    "p + (b.id IN (SELECT bid FROM o))",
+  ];
+  const ONCE = [
+    "(SELECT r FROM (SELECT id AS rid, row_number() OVER (ORDER BY p DIR, id) AS r FROM b) AS n WHERE n.rid = b.id)",
+    "(SELECT r FROM (SELECT id AS rid, row_number() OVER (PARTITION BY g ORDER BY p DIR, id) - 1 AS r FROM b) AS n WHERE b.id = n.rid)",
+    "(WITH n AS (SELECT id AS rid, rank() OVER (ORDER BY p DIR) AS r FROM b) SELECT r FROM n WHERE rid = b.id)",
+    "(SELECT m FROM (SELECT g AS gg, max(p) + 1 AS m FROM b GROUP BY g) AS n WHERE n.gg = b.g)",
+    "(SELECT q FROM (SELECT DISTINCT p + 1 AS q, id AS rid FROM b) AS n WHERE n.rid = b.id)",
+    "(SELECT r FROM n WHERE n.rid = b.id)",
+    "coalesce((SELECT r FROM n WHERE n.rid = b.id), 0) + (SELECT count(*) FROM o)",
+  ];
+  for (const seed of seedRange(12))
+    it(`seed ${seed}`, () =>
+      world(seed, async (w) => {
+        const rng = new SeededRng(seed * 19 + 2);
+        const pick = <T>(xs: readonly T[]): T => xs[rng.int(0, xs.length)]!;
+        // 主キーが TEXT の rowid 表を、SQLite は入れた順に書き換え、D∞ は鍵の順に書き換える。同じになるように鍵の順に入れる。
+        const [pk, tail] = pick([["INTEGER", ""], ["TEXT", ""], ["TEXT", " WITHOUT ROWID"]] as const);
+        const key = (i: number) => (pk === "TEXT" ? `'${i}'` : `${i}`);
+        await w.checkAll([
+          `CREATE TABLE b (id ${pk} PRIMARY KEY, g INTEGER, p INTEGER)${tail}`,
+          `CREATE TABLE o (bid ${pk}, v INTEGER)`,
+          `INSERT INTO o VALUES ${Array.from({ length: 8 }, () => `(${key(rng.int(1, 9))}, ${rng.int(0, 20)})`).join(", ")}`,
+        ]);
+        const indexed = rng.int(0, 2) === 1;
+        if (indexed) await w.check("CREATE INDEX b_p ON b (g, p)");
+        for (let i = 0; i < 25; i++) {
+          await w.check("BEGIN");
+          await w.check(`INSERT INTO b VALUES ${Array.from({ length: 9 }, (_, k) => `(${key(k + 1)}, ${rng.int(0, 3)}, ${pick([rng.int(0, 12), rng.int(0, 12), "NULL"])})`).join(", ")}`);
+          // SQLite が導出表を 1 度だけ作るのは、対象の行を探しながら書き換えられるときに限る (RETURNING がなく、変える列の索引で
+          // 探さず、WITHOUT ROWID でない)。D∞ はいつも 1 度だけ作るので、同じになる形だけを比べる。
+          const once = rng.int(0, 2) === 1 && !tail;
+          const value = pick(once ? ONCE : LIVE).replaceAll("DIR", pick(["ASC", "DESC"]));
+          const set = pick([`p = ${value}`, `p = ${value}`, `g = g + 1, p = ${value}`, ...(once ? [] : ["(g, p) = (SELECT o.v, o.v + 1 FROM o WHERE o.bid = b.id ORDER BY o.v LIMIT 1)"])]);
+          const where = pick(["", "", ...(once && indexed ? [] : [" WHERE g > 0"]), ...(once ? [] : [` WHERE id > ${key(4)}`])]);
+          const n = once ? `WITH n AS (SELECT id AS rid, row_number() OVER (ORDER BY p ${pick(["ASC", "DESC"])}, id) AS r FROM b) ` : "";
+          await w.check(`${n}UPDATE b SET ${set}${where}${once ? "" : " RETURNING *"}`);
+          await w.checkAll(["SELECT * FROM b ORDER BY id", "ROLLBACK"]);
+        }
+      }));
+
+  it("RETURNING の副問い合わせは、その行までを書いた表を読む", () =>
+    world(3, async (w) => {
+      await w.checkAll([
+        "CREATE TABLE t (a INTEGER PRIMARY KEY, g INTEGER)",
+        "CREATE INDEX t_g ON t (g)",
+        "INSERT INTO t VALUES (1, 5), (2, 4), (3, 3), (9, 1), (7, 2) RETURNING a, (SELECT count(*) FROM t), (SELECT sum(x.g) FROM t AS x WHERE x.a <= t.a)",
+        "UPDATE t SET g = g + 10 WHERE g > 1 RETURNING a, (SELECT sum(g) FROM t), (SELECT count(*) FROM t AS x WHERE x.g > t.g)",
+        "INSERT INTO t VALUES (1, 0), (4, 0) ON CONFLICT DO UPDATE SET g = 100 RETURNING *, (SELECT max(g) FROM t), (SELECT count(*) FROM t)",
+        "DELETE FROM t WHERE g > 11 RETURNING a, (SELECT count(*) FROM t), (SELECT max(a) FROM t)",
+        "DELETE FROM t RETURNING a, (SELECT count(*) FROM t), EXISTS (SELECT 1 FROM t)",
+      ]);
+    }));
+
+  it("一意制約に当たる行は、主キーの順で決まる", () =>
+    world(4, async (w) => {
+      for (const verb of ["UPDATE OR IGNORE", "UPDATE OR REPLACE"])
+        for (const where of ["", " WHERE a > 0", " WHERE id > 2"])
+          await w.checkAll([
+            "DROP TABLE IF EXISTS u",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, a UNIQUE)",
+            "INSERT INTO u VALUES (1, 9), (2, 7), (3, 8), (4, 1), (5, 4)",
+            `${verb} u SET a = 20${where}`,
+            "SELECT * FROM u ORDER BY id",
+          ]);
+    }));
+
+  it("ほかの表だけを読む副問い合わせは、索引で引く", async () => {
+    const probe = new StorageProbe();
+    const c = new SimCluster<V2CoprocessorPlan>({ seed: 1, regions: 2, coprocessorRunner: runV2Coprocessor, storageProbe: probe });
+    try {
+      const e = new SqlEngine(c.client);
+      await e.run("CREATE TABLE b (id INTEGER PRIMARY KEY, p INTEGER)");
+      await e.run("CREATE TABLE o (id INTEGER PRIMARY KEY, bid INTEGER)");
+      await e.run("CREATE INDEX o_bid ON o (bid)");
+      await e.run(`INSERT INTO b VALUES ${Array.from({ length: 300 }, (_, i) => `(${i}, ${(i * 7) % 301})`).join(", ")}`);
+      await e.run(`INSERT INTO o VALUES ${Array.from({ length: 600 }, (_, i) => `(${i}, ${i % 300})`).join(", ")}`);
+      for (const [sql, max] of [
+        ["UPDATE b SET p = (SELECT count(*) FROM o WHERE o.bid = b.id)", 1600],
+        ["UPDATE b SET p = (SELECT count(*) FROM o WHERE o.bid = b.id) WHERE id = 9", 12],
+      ] as const) {
+        probe.reset();
+        await e.run(sql);
+        expect(probe.accesses.reduce((n, a) => n + a.rows.length, 0), sql).toBeLessThanOrEqual(max);
+      }
+    } finally {
+      c.close();
+    }
+  });
+});
+
 describe("UPDATE … FROM は、相手が数行に決まっていれば表を全部読まない", () => {
   for (const [name, sql] of [
     ["Drizzle 風のまとめ更新", "UPDATE big SET v = x.column2 FROM (VALUES (5, 'a'), (900, 'b')) AS x WHERE x.column1 = big.id"],

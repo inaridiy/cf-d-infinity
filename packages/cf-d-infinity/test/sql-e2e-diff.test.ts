@@ -227,11 +227,8 @@ describe("SQL E2E differential tests vs strict SqliteOracle", () => {
       "CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END",
       "CREATE TEMP VIEW v AS SELECT * FROM t",
       "ATTACH DATABASE ':memory:' AS aux",
-      "CREATE TABLE fk (a INT REFERENCES t(id))",
       "INSERT OR FAIL INTO t VALUES (1, 2)",
       "INSERT OR ROLLBACK INTO t VALUES (1, 2)",
-      // 窓関数は対応した (test/window-functions.test.ts)。形で拒否するのは GROUPS 枠・EXCLUDE・窓集約の DISTINCT。
-      "SELECT id, sum(id) OVER (ORDER BY id GROUPS 1 PRECEDING) FROM t",
     ];
     for (const sql of unsupportedSqls) {
       await expect(engine.run(sql), sql).rejects.toThrow(UnsupportedError);

@@ -6,6 +6,7 @@
 //   RegionDO 上で Filter / Project / PartialAgg / TopN を同期押し下げ実行できる。
 // - `formatLogicalPlan` / `formatPhysicalPlan` は `EXPLAIN` / `EXPLAIN QUERY PLAN` およびテスト診断に使う。
 
+import { asciiFold } from "../value";
 import type { ColumnType } from "../batch";
 import type {
   ConflictAction,
@@ -49,6 +50,8 @@ export interface OutputColumn {
   readonly collationExplicit?: boolean;
   /** 式が返しうる型のビット集合 (`exprTypeMask`)。未指定なら親和性から決める (`typeMaskOfAffinity`)。 */
   readonly typeMask?: number;
+  /** 導出表の列としての名前。`name` と違うときだけ持つ。 */
+  readonly derivedName?: string;
 }
 
 export interface OrderByItem extends SortKeySpec {
@@ -121,16 +124,21 @@ export type WindowFuncName =
  */
 export type WindowFrameBound =
   | { readonly kind: "unbounded_preceding" }
-  | { readonly kind: "preceding"; readonly offset: SqlValue }
+  | { readonly kind: "preceding"; readonly offset: BoundExpr }
   | { readonly kind: "current_row" }
-  | { readonly kind: "following"; readonly offset: SqlValue }
+  | { readonly kind: "following"; readonly offset: BoundExpr }
   | { readonly kind: "unbounded_following" };
 
-/** 枠指定。GROUPS と EXCLUDE (NO OTHERS 以外) はバインダが UnsupportedError で拒否する。 */
+/** 枠指定。`offset` は列を参照しない式で、値の検査は行があるときだけ実行時にする (SQLite と同じ)。 */
 export interface WindowFrame {
-  readonly units: "ROWS" | "RANGE";
+  readonly units: "ROWS" | "RANGE" | "GROUPS";
   readonly start: WindowFrameBound;
   readonly end: WindowFrameBound;
+  /**
+   * 枠から除く行: いまの行、同順位の全部、同順位のうちいまの行以外。書いてあれば何も除かない "NO OTHERS" も持つ。SQLite は
+   * EXCLUDE の書かれた枠を行ごとに数え直すので、sum() が整数か実数かが変わる (src/exec/window.ts の computeAggregate)。
+   */
+  readonly exclude?: "NO OTHERS" | "CURRENT ROW" | "GROUP" | "TIES";
 }
 
 /** 区分・順序・枠。式は窓ノードの入力行を指す。 */
@@ -972,18 +980,30 @@ function subqueryArms(plan: LogicalPlan): ArmColumn[][] {
   return [plan.schema.map(armColumnOfOutput)];
 }
 
+/** 表の列になる名前の並び。大文字小文字を区別せずに重なるものへ番号を付ける (SQLite の sqlite3ColumnsFromExprList)。 */
+export function uniqueColumnNames(names: readonly string[]): string[] {
+  const used = new Set<string>();
+  return names.map((name) => {
+    let unique = name;
+    for (let n = 1; used.has(asciiFold(unique)); n++) unique = `${unique.replace(/(?<=.):\d*$/, "")}:${n}`;
+    used.add(asciiFold(unique));
+    return unique;
+  });
+}
+
 /**
  * 導出表 (FROM の副問い合わせ・CTE) の列として外から見た出力列 (SQLite の sqlite3SubqueryColumnTypes)。
  * 親和性は腕をまたいで決め (`compoundColumnAffinity`)、照合は最左の腕の式の照合、無ければ BINARY を
- * 「列の照合」として持つ (集約や式の列でも外からは BINARY の列に見える)。
+ * 「列の照合」として持つ (集約や式の列でも外からは BINARY の列に見える)。同じ名前の 2 つ目からは `id:1`、`id:2` になる。
  */
 export function derivedTableColumns(plan: LogicalPlan, alias: string | undefined): OutputColumn[] {
   const arms = subqueryArms(plan);
+  const names = uniqueColumnNames(plan.schema.map((c) => c.derivedName ?? c.name));
   return plan.schema.map((c, i) => {
     const affinity = compoundColumnAffinity(arms.map((arm) => arm[i]!));
     const leftColl = arms[0]![i]!.collation;
     return {
-      name: c.name,
+      name: names[i]!,
       ...(alias ? { tableName: alias } : c.tableName !== undefined ? { tableName: c.tableName } : {}),
       affinity,
       collation: leftColl?.collation ?? "BINARY",

@@ -67,6 +67,7 @@ import {
   evalExprAsync,
   evalExprSync,
   exprContainsSubquery,
+  requireInt64,
   someExpr,
   toSqliteBool,
   type BoundExpr,
@@ -83,6 +84,8 @@ import { RaiseIgnore, RowDraws, isVolatile, planSomeExpr } from "../sql/connecti
 import { checkLabel, checkPasses, rowExprContext } from "../sql/row-expr";
 import { mapPlanExprsAtDepth, outputColumnOf } from "../sql/plan";
 import { fitsStrictType, strictValueError } from "../sql/strict";
+import { followsNarrowedIndex, inKeyOrder } from "../sql/key-order";
+import { valuesFixedBeforeWrites } from "../sql/update-values";
 import type {
   BoundAssignment,
   BoundDeleteStmt,
@@ -422,26 +425,8 @@ async function stageRowDeletes(txn: TxnHandle, table: TableSchema, hits: readonl
   for (let i = 0; i < hits.length; i++) await stageRowDelete(txn, table, hits[i]!.row, foreign[i]!);
 }
 
-/** INTEGER PRIMARY KEY 列への厳密整数変換 (SQLite は非整数文字列・小数を datatype mismatch で拒否)。 */
-function coerceIpkValue(v: SqlValue): SqlValue {
-  if (v === null) return null;
-  const aff = applyAffinity(v, "INTEGER");
-  if (aff === null) return null;
-  if (aff.tag === "int") return aff;
-  if (aff.tag === "real" && Number.isFinite(aff.value) && Math.trunc(aff.value) === aff.value) {
-    if (aff.value >= Number(INT64_MIN) && aff.value < 9223372036854775808.0) {
-      return sqlInt(BigInt(aff.value));
-    }
-  }
-  throw new SqlError("datatype mismatch");
-}
-
-/** UPDATE / DO UPDATE で rowid に入れる値。NULL も整数でない値も、SQLite は OR IGNORE の下でも型の誤りにする。 */
-function requireIntegerRowid(v: SqlValue): SqlValue {
-  const rowid = coerceIpkValue(v);
-  if (rowid === null) throw new SqlError("datatype mismatch");
-  return rowid;
-}
+/** INTEGER PRIMARY KEY 列への厳密整数変換。NULL は「振ってもらう」なのでそのまま返す。 */
+const coerceIpkValue = (v: SqlValue): SqlValue => (v === null ? null : sqlInt(requireInt64(v)));
 
 /**
  * 1 つの文が書く行の仕上げと検査。SQLite と同じ順に、親和性・生成列の計算・NOT NULL・CHECK を掛ける (一意性はこの後)。
@@ -500,10 +485,10 @@ class RowRules {
     const { table } = this;
     const base = table.columns.filter((c) => !c.generated);
     const ipk = table.rowidMode === "ipk" ? table.pkColumns[0]!.columnId : undefined;
-    if (oldSlots && table.rowidMode === "hidden_rowid" && !isToastPointer(raw[0] ?? null)) raw[0] = requireIntegerRowid(raw[0] as SqlValue);
+    if (oldSlots && table.rowidMode === "hidden_rowid" && !isToastPointer(raw[0] ?? null)) raw[0] = sqlInt(requireInt64(raw[0] as SqlValue));
     for (const col of base) {
       const val = raw[col.slotIndex] ?? null;
-      if (!isToastPointer(val)) raw[col.slotIndex] = col.columnId === ipk ? requireIntegerRowid(val) : applyAffinity(val, col.affinity);
+      if (!isToastPointer(val)) raw[col.slotIndex] = col.columnId === ipk ? sqlInt(requireInt64(val)) : applyAffinity(val, col.affinity);
     }
     const row = this.withGenerated(raw, base, oldSlots);
     if (table.strict) this.checkTypes(row, table.columns);
@@ -526,7 +511,7 @@ class RowRules {
     if (table.rowidMode === "hidden_rowid" && opts.skipSlot !== 0) {
       // 隠れた rowid への代入 (`SET rowid = …`)。
       const rowid = raw[0] ?? null;
-      if (!isToastPointer(rowid)) raw[0] = requireIntegerRowid(rowid);
+      if (!isToastPointer(rowid)) raw[0] = sqlInt(requireInt64(rowid));
     }
     const base = table.columns.filter((c) => !c.generated && c.slotIndex !== opts.skipSlot);
     for (const col of base) {
@@ -536,7 +521,7 @@ class RowRules {
         raw[col.slotIndex] = applyAffinity(val, col.affinity);
         continue;
       }
-      raw[col.slotIndex] = requireIntegerRowid(val);
+      raw[col.slotIndex] = sqlInt(requireInt64(val));
     }
     let row = this.withGenerated(raw, base, opts.oldSlots);
     // NOT NULL の REPLACE は、NULL の代わりに DEFAULT を入れて、生成列を計算し直す。DEFAULT のない列では ABORT と同じになる。
@@ -846,8 +831,10 @@ function planReadsTable(plan: LogicalPlan, tableId: number): boolean {
 async function evalReturningRow(
   returning: BoundReturningSpec,
   slots: readonly SqlValue[],
-  ctx: EvalContext,
+  rt: ExecRuntime,
 ): Promise<SqlValue[]> {
+  // RETURNING の副問い合わせは、その行までを書き終えた表を読む。相関がなくても行ごとに答えが変わるので、前の行の答えを使わない。
+  const ctx = buildEvalContext({ ...rt, uncorrelatedCache: undefined });
   const out: SqlValue[] = new Array(returning.exprs.length);
   for (let i = 0; i < returning.exprs.length; i++) {
     const e = returning.exprs[i]!;
@@ -862,8 +849,8 @@ async function evalReturningRow(
  * UPDATE / DELETE の対象行を `LogicalScan -> Filter -> Sort -> Limit` として構築する。
  * オプティマイザ経由で実行することで、PK/索引点引の最小 ReadSpan だけを記録し、
  * `collectPlanRows` で全対象行を先に実体化するため Halloween 問題とメモリ上限も同時に担保する。
- * `UPDATE … FROM` (`update`) では相手の計画と結合し、主キーの後ろに代入する値を射影する。SQLite と同じく、値は
- * どの行も書き換えないうちに全部決まる。
+ * `UPDATE … FROM` では相手の計画と結合する。`update` があれば、主キーの後ろに代入する値を射影する。値は、どの行も
+ * 書き換えないうちに全部決まる。
  */
 function buildDmlTargetPlan(
   table: TableSchema,
@@ -872,7 +859,7 @@ function buildDmlTargetPlan(
   orderBy?: readonly OrderByItem[],
   limit?: BoundExpr,
   offset?: BoundExpr,
-  update?: { readonly from: LogicalPlan; readonly values: readonly BoundExpr[] },
+  update?: { readonly from?: LogicalPlan; readonly values: readonly BoundExpr[] },
 ): LogicalPlan {
   const columns: ScanColumnSpec[] = [];
   const schema: OutputColumn[] = [];
@@ -911,7 +898,7 @@ function buildDmlTargetPlan(
     predicates: [],
     schema,
   };
-  if (update) {
+  if (update?.from) {
     // WHERE の結合条件は最適化器が結合へ押し下げるので、相手が数行なら対象の表を索引で引く。
     const { from } = update;
     plan = { kind: "join", joinType: "CROSS", left: plan, right: from, schema: [...schema, ...from.schema] };
@@ -987,7 +974,7 @@ class RowWriter {
   constructor(
     private readonly txn: TxnHandle,
     private readonly table: TableSchema,
-    private readonly ctx: EvalContext,
+    private readonly rt: ExecRuntime,
     private readonly returning: BoundReturningSpec | undefined,
     maxBytes: number,
     private readonly fire: TriggerRunner,
@@ -1010,7 +997,7 @@ class RowWriter {
   /** 行を書いた後の始末。RETURNING は、AFTER の TRIGGER が行を書き換える前の値を返す。 */
   private async wrote(slots: readonly SqlValue[], triggers: RowTriggers | undefined, rows: TriggerRows): Promise<void> {
     this.changes++;
-    if (this.returning) this.returned.push(await evalReturningRow(this.returning, slots, this.ctx));
+    if (this.returning) this.returned.push(await evalReturningRow(this.returning, slots, this.rt));
     if (triggers) await this.fire.run(triggers.after, rows);
   }
 
@@ -1215,12 +1202,12 @@ export async function executeInsert(
   } else if (rowByRow && !rowByRow.input) {
     sourceRows = (stmt.source as Extract<LogicalPlan, { kind: "values" }>).rows.map(() => []);
   } else {
-    const phys = optimizeAndPlan(rowByRow?.input ?? stmt.source!, {
-      ...optOptions,
-      params,
-      nowMs,
-      maxMemoryBytes: maxBytes,
-    });
+    const source = rowByRow?.input ?? stmt.source!;
+    const plan = (logical: LogicalPlan) => optimizeAndPlan(logical, { ...optOptions, params, nowMs, maxMemoryBytes: maxBytes });
+    // 読んだ順に rowid を振って保存するので、ハッシュの順のままにしない。
+    const inOrder = inKeyOrder(source);
+    let phys = plan(source);
+    if (inOrder !== source && !followsNarrowedIndex(phys)) phys = plan(inOrder);
     sourceRows = await collectPlanRows(phys, rt);
   }
 
@@ -1275,7 +1262,7 @@ export async function executeInsert(
       : checkOrder.some(replaces)
         ? deleteNeededSlots
         : NOTHING_NEEDED;
-  const writer = new RowWriter(txn, table, ctx, stmt.returning, maxBytes, new TriggerRunner(txn, optOptions, nowMs, active));
+  const writer = new RowWriter(txn, table, rt, stmt.returning, maxBytes, new TriggerRunner(txn, optOptions, nowMs, active));
   let lastInsertRowid: bigint | null = null;
 
   /**
@@ -1558,18 +1545,8 @@ async function applyAssignmentsInPlace(
 // ---- UPDATE 実行 ----
 
 /**
- * 対象の行を、条件で絞った索引の順に読む計画ではないか。表の本体は主キーのハッシュ (slot16) の順に並び、列が足りるので
- * 本体の代わりに全部読む索引は索引の順に並ぶ。どちらも、SQLite が表を読む順 (主キーの順) ではない。
- */
-function readsWholeTableOutOfOrder(plan: PhysicalPlan): boolean {
-  if ("input" in plan) return readsWholeTableOutOfOrder(plan.input);
-  if ("left" in plan) return readsWholeTableOutOfOrder(plan.left);
-  if (plan.kind === "coprocessor_scan") return readsWholeTableOutOfOrder(plan.fallbackPlan);
-  return plan.kind === "table_scan" || (plan.kind === "index_scan" && !plan.narrowed);
-}
-
-/**
- * 更新する行 [主キー, …] を、対象の 1 行につき 1 つに減らし、主キーの順に並べる (SQLite が表を読む順)。
+ * 書き換える行 [主キー, …] を、対象の 1 行につき 1 つに減らし、主キーの順に並べる。
+ * - SQLite は、索引で選んだ行も主キーの順に書き換える (対象の行を先に全部集めるとき。RETURNING があれば必ずそうなる)。
  * - 書き換える順は結果に現れる。`SET pos = pos - 1` が途中で一意制約に当たるか、SET の副問い合わせが先に書き換わった行を
  *   見るかが変わる。表の本体を読んだ順はハッシュの順なので、そのまま使うと SQLite で通る文が落ちる。
  * - `UPDATE … FROM` で 1 行に複数の相手が当たるときは、最後の相手を使う (SQLite もどれか 1 つを使い、どれかは決めていない)。
@@ -1606,6 +1583,12 @@ export async function executeUpdate(
   };
   const ctx = buildEvalContext(rt);
   const table = stmt.table;
+  const values = stmt.assignments.map((a) => a.expr);
+  // 代入する値を、対象の行を選ぶ計画の中で決めるか。副問い合わせが先に書き換わった行を見ないなら、行ごとに走らせるより、
+  // 計画の中でまとめて求めるほうが速く、答えは同じになる (update-values.ts)。TRIGGER は他の表も書くので、行ごとに走らせる。
+  const planValues =
+    stmt.from !== undefined ||
+    (!stmt.triggers && !stmt.orderBy && !stmt.limit && values.some(exprContainsSubquery) && valuesFixedBeforeWrites(values, table.tableId));
 
   // 1. オプティマイザ経由で対象行の主キーだけを実体化 (最小 ReadSpan + Halloween 問題防止 + 非参照 TOAST 列の無水和)
   const targetLogical = buildDmlTargetPlan(
@@ -1615,7 +1598,7 @@ export async function executeUpdate(
     stmt.orderBy,
     stmt.limit,
     stmt.offset,
-    stmt.from && { from: stmt.from, values: stmt.assignments.map((a) => a.expr) },
+    planValues ? { from: stmt.from, values } : undefined,
   );
   const targetPhys = optimizeAndPlan(targetLogical, {
     ...optOptions,
@@ -1625,21 +1608,20 @@ export async function executeUpdate(
   });
   const matched = await collectPlanRows(targetPhys, rt);
   const pkWidth = table.pkColumns.length;
-  const matchedPks =
-    stmt.from || (!stmt.orderBy && readsWholeTableOutOfOrder(targetPhys)) ? distinctTargetsInKeyOrder(table, matched) : matched;
-  /** 代入する値が計画の側で決まっている (UPDATE … FROM) なら、その行の値。 */
-  const plannedValues = (rowIdx: number) => (stmt.from ? matchedPks[rowIdx]!.slice(pkWidth) : undefined);
+  const matchedPks = stmt.orderBy && !stmt.from ? matched : distinctTargetsInKeyOrder(table, matched);
+  /** 代入する値が計画の側で決まっているなら、その行の値。 */
+  const plannedValues = (rowIdx: number) => (planValues ? matchedPks[rowIdx]!.slice(pkWidth) : undefined);
 
   // 2. 文単位 Savepoint の下で更新を適用
   const checkOrder = constraintCheckOrder(table, [], stmt.conflictAction);
   const assigned = assignedSlots(stmt.assignments);
   const rules = new RowRules(table, ctx, stmt.conflictAction, assigned);
   const needed = collectNeededSlots(table, {
-    exprs: [...(stmt.from ? [] : stmt.assignments.map((a) => a.expr)), ...rules.exprs, ...(stmt.returning?.exprs ?? []), ...triggerReads(stmt.triggers)],
+    exprs: [...(planValues ? [] : values), ...rules.exprs, ...(stmt.returning?.exprs ?? []), ...triggerReads(stmt.triggers)],
   });
   const replaceNeeded = checkOrder.some(replaces) ? collectNeededSlots(table) : NOTHING_NEEDED;
-  const writer = new RowWriter(txn, table, ctx, stmt.returning, maxBytes, new TriggerRunner(txn, optOptions, nowMs, active));
-  const assignmentsHaveSubquery = !stmt.from && stmt.assignments.some((a) => exprContainsSubquery(a.expr));
+  const writer = new RowWriter(txn, table, rt, stmt.returning, maxBytes, new TriggerRunner(txn, optOptions, nowMs, active));
+  const assignmentsHaveSubquery = !planValues && values.some(exprContainsSubquery);
   const how: UpdateRules = { rules, order: checkOrder, assigned, reads: needed, replaceReads: replaceNeeded, triggers: stmt.triggers };
   const buildingUniqueIndexes = table.indexes.filter(mayHoldForeignEntry);
   const draws = new RowDraws(ctx, stmt.assignments.map((a) => a.expr));
@@ -1773,14 +1755,13 @@ export async function executeDelete(
     maxMemoryBytes: maxBytes,
   });
   const matched = await collectPlanRows(targetPhys, rt);
-  // TRIGGER があると、消す順が結果に現れる (UPDATE と同じ)。
-  const matchedPks = stmt.triggers && !stmt.orderBy && readsWholeTableOutOfOrder(targetPhys) ? distinctTargetsInKeyOrder(table, matched) : matched;
+  const matchedPks = stmt.orderBy ? matched : distinctTargetsInKeyOrder(table, matched);
 
   // 2. 本体行だけを 1 回の batchGet で取得し、索引・FTS・RETURNING に必要な列だけを水和する (非参照 TOAST 列は 0 読取)
   const dataKeys = matchedPks.map((pkVals) => encodeDataKeyForPk(table, pkVals));
   const rawValues = dataKeys.length > 0 ? await txn.batchGet(dataKeys) : [];
   const needed = collectNeededSlots(table, { exprs: [...(stmt.returning?.exprs ?? []), ...triggerReads(stmt.triggers)] });
-  const writer = new RowWriter(txn, table, ctx, stmt.returning, maxBytes, new TriggerRunner(txn, optOptions, nowMs, active));
+  const writer = new RowWriter(txn, table, rt, stmt.returning, maxBytes, new TriggerRunner(txn, optOptions, nowMs, active));
   const { triggers } = stmt;
   if (triggers) {
     // 前の行の TRIGGER が後の行を変え得るので、1 行ずつ読み直す。上の batchGet で読んであるので、往復は増えない。

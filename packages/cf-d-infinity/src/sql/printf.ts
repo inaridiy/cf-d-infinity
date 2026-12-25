@@ -2,7 +2,7 @@
 //
 // JS の toFixed / toExponential / toPrecision は使わない。桁の選び方 (有効 16 桁で一度丸める、`!` で 26 桁まで)、指数の 2 桁、
 // 末尾の 0 の落とし方が SQLite と違い、round() と quote() もこの規則の上に作られているためである。
-import { ResourceLimitError } from "../errors";
+import { ResourceLimitError, SqlError } from "../errors";
 import type { SqlValue } from "../value";
 import { castToInt64, castToRealValue, castToTextValue } from "./functions";
 
@@ -182,6 +182,21 @@ function escapeText(text: string | null, spec: string, precision: number, fl: Fl
     return spec === "Q" ? `unistr('${esc}')` : esc;
   }
   return spec === "Q" ? `'${quoted}'` : quoted;
+}
+
+/** quote() と unistr_quote() の TEXT。後者は、制御文字があるときだけ unistr() の呼び出しとして書く。 */
+export const quoteText = (text: string, unistr: boolean): string => escapeText(text, "Q", -1, { ...NO_FLAGS, alt: unistr });
+
+/** コードポイントの文字。TEXT に入れられないもの (代理対の片割れ、範囲の外) は U+FFFD にする。 */
+export const charOf = (cp: number): string => (cp >= 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) ? String.fromCodePoint(cp) : "\ufffd");
+
+/** unistr() の逃がし: `\XXXX`、`\+XXXXXX`、`\uXXXX`、`\UXXXXXXXX`、`\\`。 */
+export function unescapeUnistr(text: string): string {
+  return text.replace(/\\(?:(\\)|([\da-fA-F]{4})|\+([\da-fA-F]{6})|u([\da-fA-F]{4})|U([\da-fA-F]{8})|)/g, (_, slash, ...hex) => {
+    const digits = hex.slice(0, 4).find((h) => h !== undefined);
+    if (!slash && digits === undefined) throw new SqlError("invalid Unicode escape");
+    return slash ?? charOf(parseInt(digits, 16));
+  });
 }
 
 const SPEC = /%([-+ #!0,]*)(\*|[1-9][0-9]*)?([-+ #!0,]*)(?:\.(\*|[0-9]*))?(?:ll|l)?/y;

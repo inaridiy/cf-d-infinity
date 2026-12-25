@@ -118,7 +118,8 @@ export class SqliteOracle implements SqlEngine {
   readonly db: DatabaseSync;
 
   constructor(filename = ":memory:", options: DatabaseSyncOptions = {}) {
-    this.db = new DatabaseSync(filename, { ...options, readBigInts: true });
+    // D1 と同じく、列に当たらない二重引用符の名前を文字列として読む (node:sqlite の既定では誤りになる)。
+    this.db = new DatabaseSync(filename, { enableDoubleQuotedStringLiterals: true, ...options, readBigInts: true });
   }
 
   close(): void {

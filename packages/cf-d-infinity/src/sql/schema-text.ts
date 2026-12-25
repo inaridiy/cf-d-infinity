@@ -99,6 +99,12 @@ export function addColumnText(sql: string, columnSql: string): string {
   return `${sql.slice(0, at)}, ${columnSql}${sql.slice(at)}`;
 }
 
+/** 表の文面のうち、列の定義に書いた CHECK の数。検査は文面の順なので、足した列の CHECK はこの後、表の制約の前に入る。 */
+export function columnCheckCount(sql: string): number {
+  const constraints = (parseSchemaText(sql).columns.expr.items as Node[]).flatMap((el) => (el.type === "column_definition" ? (el.constraints as Node[]) : []));
+  return constraints.filter((c) => (c.type === "constraint" ? c.constraint : c).type === "constraint_check").length;
+}
+
 /** index 番目 (0 から) の列を消した後の、表の文面。次の列の手前まで、最後の列なら前の `,` から消す (SQLite の dropColumnFunc)。 */
 export function dropColumnText(sql: string, index: number): string {
   const create = parseSchemaText(sql);

@@ -1,4 +1,4 @@
-// ALTER TABLE の RENAME TO・RENAME COLUMN・DROP COLUMN が、残りの定義 (表自身の文面・索引・VIEW) に及ぼす変更。
+// ALTER TABLE の RENAME TO・RENAME COLUMN・DROP COLUMN が、残りの定義 (表自身の文面・索引・外部キーで指す表・VIEW) に及ぼす変更。
 //
 // 定義の正本は文面で、束縛した形 (部分索引の述語など) はそこから導く。だから手順は 1 つで済む:
 //   1. 表・索引・VIEW の文面を束縛し、どの字句がどの列・表を指すかを控える (NameRecorder)
@@ -18,6 +18,7 @@ import { bindCreateIndex, bindCreateTable } from "./binder-ddl";
 import { QUERY_BINDER_HOOKS } from "./binder-query";
 import { BindState, type NameRecorder, type NameSource } from "./binder-scope";
 import type { Node } from "./parser";
+import { noteForeignKeys, tableForeignKeys } from "./foreign-keys";
 import { applyEdits, dropColumnText, nameNode, parseSchemaText, renameToken, type TextEdit } from "./schema-text";
 import { bindTriggerNames } from "./triggers";
 import { bindView } from "./views";
@@ -40,11 +41,6 @@ class Names implements NameRecorder {
   table(id: Node, tableId: number): void {
     this.tables.set(id, tableId);
   }
-  sourceOf(node: Node): NameSource | undefined {
-    let ref = node;
-    while (ref.type === "paren_expr") ref = ref.expr;
-    return this.columns.get(ref.type === "member_expr" ? ref.property : ref);
-  }
   columnIds(tableId: number, columnId: number): Node[] {
     return [...this.columns].filter(([, s]) => s.tableId === tableId && s.columnId === columnId).map(([id]) => id);
   }
@@ -60,11 +56,12 @@ interface BoundDefinition<D = unknown> {
 }
 
 /** 表の文面を、CREATE TABLE として調べ直す。仮想表には列の定義がないので、名前だけを見る。 */
-function bindTableText(table: TableSchema): BoundDefinition<TableSchema> {
+function bindTableText(table: TableSchema, tables: readonly TableSchema[]): BoundDefinition<TableSchema> {
   const names = new Names();
   const create = parseSchemaText(table.sql!);
   names.table(nameNode(create.name), table.tableId);
   if (table.fts) return { names, derived: {} };
+  noteForeignKeys(table, create, tables, names);
   const { checks, columns } = bindCreateTable(create, { table, names });
   return {
     names,
@@ -73,6 +70,13 @@ function bindTableText(table: TableSchema): BoundDefinition<TableSchema> {
       columns: table.columns.map((c, i) => (columns[i]!.generated ? { ...c, generated: columns[i]!.generated } : c)),
     },
   };
+}
+
+/** 別の表の文面のうち、外部キーが指す名前だけを控える。親の表が変わっても、子の表は読めるままなので、束縛し直さない。 */
+function bindReferences(table: TableSchema, tables: readonly TableSchema[]): BoundDefinition<TableSchema> {
+  const names = new Names();
+  noteForeignKeys(table, parseSchemaText(table.sql!), tables, names);
+  return { names, derived: {} };
 }
 
 /** 索引の文面を、CREATE INDEX として調べ直す。 */
@@ -91,7 +95,7 @@ function bindIndexText(index: IndexSchema, catalog: CatalogSnapshot): BoundDefin
 }
 
 /**
- * 表 tableId とその索引、全ての VIEW を、`sqlite_master` に並ぶ順に束縛する。束縛できない定義があれば、SQLite と同じ文言で投げる
+ * 表 tableId とその索引、それを外部キーで指す表、全ての VIEW を、`sqlite_master` に並ぶ順に束縛する。束縛できない定義があれば、SQLite と同じ文言で投げる
  * (when は " after rename" か " after drop column"、変更の前なら空)。関係のない VIEW が元から壊れているだけでも、SQLite と同じく断る。
  */
 function bindDefinitions(defs: SchemaDefinitions, tableId: number, when: string): Map<object, BoundDefinition> {
@@ -103,11 +107,15 @@ function bindDefinitions(defs: SchemaDefinitions, tableId: number, when: string)
   };
   const table = catalog.tablesById.get(tableId)!;
   const jobs: { rowid: number; what: string; key: object; bind: () => BoundDefinition }[] = [
-    { rowid: table.schemaRowid!, what: `table ${table.name}`, key: table, bind: () => bindTableText(table) },
+    { rowid: table.schemaRowid!, what: `table ${table.name}`, key: table, bind: () => bindTableText(table, defs.tables) },
   ];
   for (const index of table.indexes) {
     if (index.sql === undefined) continue;
     jobs.push({ rowid: index.schemaRowid!, what: `index ${index.name}`, key: index, bind: () => bindIndexText(index, catalog) });
+  }
+  for (const child of defs.tables) {
+    if (child === table || !tableForeignKeys(child).some((fk) => same(fk.parent.name, table.name))) continue;
+    jobs.push({ rowid: child.schemaRowid!, what: `table ${child.name}`, key: child, bind: () => bindReferences(child, defs.tables) });
   }
   for (const view of defs.views) {
     const bind = (): BoundDefinition => {
@@ -151,7 +159,9 @@ function rewrite(
     return old.sql === undefined ? index : { ...index, sql: text(old, old.sql) };
   });
   const next: SchemaDefinitions = {
-    tables: defs.tables.map((t) => (t === table ? { ...t, ...changed, sql: text(t, t.sql!), indexes } : t)),
+    tables: defs.tables.map((t) =>
+      t === table ? { ...t, ...changed, sql: text(t, t.sql!), indexes } : bound.has(t) ? { ...t, sql: text(t, t.sql!) } : t,
+    ),
     views: defs.views.map((v) => ({ ...v, sql: text(v, v.sql) })),
     triggers: defs.triggers.map((t) => ({ ...t, sql: text(t, t.sql) })),
   };
