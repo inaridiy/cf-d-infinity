@@ -225,6 +225,18 @@ describe("D1 互換 API", () => {
     expect(again).toEqual({ t: "blob", h: "0102" });
   });
 
+  it("文を含まない文面は、D1 と同じ誤りにする (Prisma の Prisma.empty が見る)", async () => {
+    // 正解は Miniflare 4 (workerd) の D1 で確かめた文面。
+    const c = cluster();
+    const { db } = d1(c);
+    for (const how of ["run", "all", "raw", "first"] as const) {
+      for (const sql of ["", " \n"])
+        await expect(go<unknown>(c, () => db.prepare(sql)[how]())).rejects.toThrow("D1_ERROR: No SQL statements detected.");
+      for (const sql of [";", "-- 注釈だけ", "/* ; */"])
+        await expect(go<unknown>(c, () => db.prepare(sql)[how]())).rejects.toThrow("D1_ERROR: SQL code did not contain a statement.");
+    }
+  });
+
   it("int64・float64・-0.0・NaN・BLOB・NULL・NUL を含む TEXT を損なわずに往復させる", async () => {
     const c = cluster();
     const { db } = d1(c, { intMode: "bigint" });

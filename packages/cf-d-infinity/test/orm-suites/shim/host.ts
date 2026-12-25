@@ -9,7 +9,7 @@
 // ORM_SUITES_CORPUS を与えると、届いた文を結果とともに 1 行 1 個の JSON で書き足す。
 
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -211,8 +211,16 @@ function sqliteError(e: unknown): Error {
   return new DinfError((e as Error).message, name);
 }
 
+/** 一時の DB の置き場所。上流のテストの走者は作業スレッドを打ち切ることがあり、そのときは残るので、1 か所に集める。 */
+function scratch(): string {
+  const root = process.env.ORM_SUITES_DIR;
+  if (!root) return tmpdir();
+  mkdirSync(join(root, "tmp"), { recursive: true });
+  return join(root, "tmp");
+}
+
 function sqliteDatabase(name: string): HostDatabase {
-  const dir = mkdtempSync(join(tmpdir(), "orm-suites-"));
+  const dir = mkdtempSync(join(scratch(), "sqlite-"));
   const path = join(dir, "db.sqlite");
   process.on("exit", () => {
     if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
@@ -347,7 +355,8 @@ function recording(inner: HostDatabase): HostDatabase {
 // ---- 名前ごとの置き場所 ----
 
 const registry = ((globalThis as { __ormSuiteDatabases?: Map<string, HostDatabase> }).__ormSuiteDatabases ??= new Map());
-let anonymous = 0;
+// 番号も registry と同じ所に持つ。shim は種類ごとに別の束なので、束の中に持つと :memory: の DB どうしが同じ名前になる。
+const counter = ((globalThis as { __ormSuiteAnonymous?: { next: number } }).__ormSuiteAnonymous ??= { next: 0 });
 
 /**
  * 同じ名前なら同じデータベース。":memory:" と空の名前は、開くたびに新しい。
@@ -355,7 +364,7 @@ let anonymous = 0;
  */
 export function openDatabase(name: string): HostDatabase {
   const memory = name === "" || /:memory:/.test(name);
-  const key = memory ? `memory-${++anonymous}` : name;
+  const key = memory ? `memory-${++counter.next}` : name;
   const file = memory || name.includes("://") ? null : name.replace(/^file:/, "");
   let db = file !== null && !existsSync(file) ? undefined : registry.get(key);
   if (file !== null && !db) writeFileSync(file, "");
