@@ -145,6 +145,9 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
             // 鍵でない列の条件と、鍵の範囲と順 (続きから読むページ送り)。宣言した主キーの表では、項目を束で読み、行に条件を当てる。
             `SELECT id FROM q WHERE st = 0 AND id > ${key(rng.int(900, 1100))} ORDER BY id LIMIT ${k}`,
             `SELECT id FROM q WHERE st = 0 AND id < ${key(rng.int(1000, 1200))} ORDER BY id DESC LIMIT ${k}`,
+            // 同じ形で、ほかのクライアントが行を足す端 (900 より前か、5000 より後ろ) から読む。足された行が答えの先頭に入る。
+            `SELECT id FROM q WHERE st = 0 AND id > ${key(rng.int(900, 1100))} ORDER BY id DESC LIMIT ${k}`,
+            `SELECT id FROM q WHERE st = 0 AND id < ${key(rng.int(1000, 1200))} ORDER BY id LIMIT ${k}`,
             `SELECT id FROM q WHERE st = 0 ORDER BY id LIMIT ${k} OFFSET ${rng.int(1, 3)}`,
           ]);
           const ids = (await read(txn, sql)).map((r) => key(num(r[0]!)));
@@ -170,6 +173,8 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
             `SELECT id FROM q WHERE st = 1 ORDER BY id LIMIT 2`,
             `SELECT id, who FROM q WHERE st = 1 AND id > ${key(lo)} ORDER BY id LIMIT 3`,
             `SELECT id FROM q WHERE who IS NULL ORDER BY id DESC LIMIT ${rng.int(1, 4)}`,
+            `SELECT id FROM q WHERE who IS NULL AND id > ${key(lo)} ORDER BY id DESC LIMIT ${rng.int(1, 4)}`,
+            `SELECT id FROM q WHERE who IS NULL AND id < ${key(lo)} ORDER BY id LIMIT ${rng.int(1, 4)}`,
           ]);
           await remember(txn, text(await read(txn, sql), sql));
         },
@@ -265,14 +270,14 @@ for (const keys of [ROW_KEYS, TEXT_KEYS])
         expect(found).toBeGreaterThan(0);
       }, 300_000);
 
-    // 項目を束で読んで行に条件を当てる読取 (鍵でない列の条件と、鍵の順) も、束が答えを決めた範囲を載せなければ、足された行を
-    // 見落とす。その形の文で、直列でない取引が見つかること。
+    // 項目を束で読んで行に条件を当てる読取 (鍵でない列の条件と、鍵の範囲と順) も、束が答えを決めた範囲を載せなければ、足された
+    // 行を見落とす。その形の文 (鍵の範囲がない文は、束で読まない) で、直列でない取引が見つかること。
     if (keys === TEXT_KEYS)
-      it("陰性対照: 鍵でない列の条件と鍵の順の読取も、読取集合に載せなければ直列でなくなる", async () => {
+      it("陰性対照: 鍵でない列の条件と、鍵の範囲と順の読取も、読取集合に載せなければ直列でなくなる", async () => {
         let found = 0;
         for (let seed = 1; seed <= 12 && found === 0; seed++) {
           const { violations } = await run(seed, { keyOrderReadsUnrecorded: true }, keys);
-          found += violations.filter((v) => / FROM q WHERE (st|who) /.test(v)).length;
+          found += violations.filter((v) => / FROM q WHERE (st|who) .* AND id /.test(v)).length;
         }
         expect(found).toBeGreaterThan(0);
       }, 300_000);
