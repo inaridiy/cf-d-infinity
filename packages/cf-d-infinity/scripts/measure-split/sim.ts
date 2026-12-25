@@ -10,6 +10,7 @@ import type { MetaRpc } from "../../src/meta/meta-kernel";
 import type { R2BucketBackend } from "../../src/r2/r2-backend";
 import { RegionMaintenance } from "../../src/region/maintenance";
 import type { RegionRpc } from "../../src/region/region-kernel";
+import { scanRegionStats } from "../../src/split/region-probe";
 import { SplitCoordinator, type SplitServices } from "../../src/split/split-coordinator";
 import type { V2CoprocessorPlan } from "../../src/sql/plan";
 import { sqlBlob, sqlInt, type SqlValue } from "../../src/value";
@@ -104,10 +105,11 @@ export interface SplitMeasurement {
   /** 親の統計。物理の大きさは、積んだ直後と、保守で WAL の世代を回収した後。 */
   readonly parent: { liveBytes: number; databaseBytesLoaded: number; databaseBytesMaintained: number };
   /**
-   * 全ての行を読む storageStats (分割キーを決める) と、行を読まない fast の時間 (ms)。Region は 1 スレッドなので、この間は他の要求を
-   * 処理しない。rowMidpoint は、比べるための安い求め方: 行数を数え、その半分の位置のキーを OFFSET で引く (値の大きさは見ない)。
+   * ページに分けて数える統計 (分割キーを決める) の全体の時間、ページの数、最も長い 1 ページの時間 (ms)。Region は 1 スレッド
+   * なので、1 ページの間は他の要求を処理しない。fast は行を読まない統計。rowMidpoint は、比べるための 1 回の同期の走査:
+   * 行数を数え、その半分の位置のキーを OFFSET で引く。
    */
-  readonly statsMs: { full: number; fast: number; rowMidpoint: number };
+  readonly statsMs: { full: number; pages: number; maxPage: number; fast: number; rowMidpoint: number };
   readonly ms: { whole: number; drainToPublic: number; freezeToPublic: number };
   readonly rpc: Record<string, number>;
   readonly rpcTotal: number;
@@ -126,14 +128,25 @@ export async function measureSplit(liveMiB: number, rowBytes: number, concurrent
     const engine = new SqlEngine(c.client);
     const rows = Math.round((liveMiB * MIB) / rowBytes);
     await load(c, engine, rows, rowBytes);
-    const databaseBytesLoaded = c.region("r0").storageStats({ fast: true }).databaseBytes!;
+    const databaseBytesLoaded = c.region("r0").storageStats().databaseBytes!;
     await maintain(c);
 
     let t = performance.now();
-    const stats = c.region("r0").storageStats();
+    let pages = 0;
+    let maxPage = 0;
+    const timed = ((id: string, method: string, ...args: unknown[]) => {
+      const at = performance.now();
+      const result = (c.region(id) as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!(...args);
+      if (method === "storageStatsPage") {
+        pages++;
+        maxPage = Math.max(maxPage, performance.now() - at);
+      }
+      return Promise.resolve(result);
+    }) as unknown as RegionRpc;
+    const stats = await scanRegionStats(timed, "r0");
     const full = performance.now() - t;
     t = performance.now();
-    c.region("r0").storageStats({ fast: true });
+    c.region("r0").storageStats();
     const fast = performance.now() - t;
     t = performance.now();
     const raw = rawDb(c, "r0");
@@ -239,17 +252,18 @@ export async function measureSplit(liveMiB: number, rowBytes: number, concurrent
       });
     const [{ left, right }] = await c.run(Promise.all([split, concurrentWrites ? writer() : Promise.resolve()]));
 
-    const children = [left, right].map((child) => {
-      const s = c.region(child.regionId).storageStats();
-      return { regionId: child.regionId, liveBytes: s.liveBytes, databaseBytes: s.databaseBytes! };
-    });
+    const children = [];
+    for (const child of [left, right]) {
+      const s = await scanRegionStats(c.rpc, child.regionId);
+      children.push({ regionId: child.regionId, liveBytes: s.liveBytes, databaseBytes: s.databaseBytes! });
+    }
     return {
       liveMiB,
       rowBytes,
       rows,
       concurrentWrites,
       parent: { liveBytes: stats.liveBytes, databaseBytesLoaded, databaseBytesMaintained: stats.databaseBytes! },
-      statsMs: { full, fast, rowMidpoint },
+      statsMs: { full, pages, maxPage, fast, rowMidpoint },
       ms: { whole: at.end - at.start, drainToPublic: at.public - at.drain, freezeToPublic: at.public - at.frozen },
       rpc: rpcCounts,
       rpcTotal: Object.values(rpcCounts).reduce((n, x) => n + x, 0),
@@ -277,22 +291,22 @@ export async function measureDelete(liveMiB: number, rowBytes: number): Promise<
     const engine = new SqlEngine(c.client);
     const rows = Math.round((liveMiB * MIB) / rowBytes);
     const steps: DeleteMeasurement["steps"] = [];
-    const record = (step: string) => {
-      const s = c.region("r0").storageStats();
+    const record = async (step: string) => {
+      const s = await scanRegionStats(c.rpc, "r0");
       const p = pagesOf(c, "r0");
       steps.push({ step, liveBytes: s.liveBytes, databaseBytes: s.databaseBytes!, fileBytes: p.pageCount * p.pageSize, freePages: p.freePages });
     };
     await load(c, engine, rows, rowBytes);
-    record("loaded");
+    await record("loaded");
     await maintain(c);
-    record("loaded, after maintenance");
+    await record("loaded, after maintenance");
     // 9 割を消す。1 文が 1 つの確定になるので、小分けにする。
     const doomed = Math.floor(rows * 0.9);
     for (let from = 1; from <= doomed; from += 2000)
       await c.run(engine.execute("DELETE FROM t WHERE id >= ? AND id < ?", [sqlInt(from), sqlInt(Math.min(doomed + 1, from + 2000))]));
-    record("90% deleted");
+    await record("90% deleted");
     await maintain(c);
-    record("90% deleted, after maintenance");
+    await record("90% deleted, after maintenance");
     // 空いたページは、次の書込が使う。
     for (let at = rows; at < rows + Math.floor(rows / 2); at += 20) {
       const params: SqlValue[] = [];
@@ -300,7 +314,7 @@ export async function measureDelete(liveMiB: number, rowBytes: number): Promise<
       await c.run(engine.execute(`INSERT INTO t (id, v) VALUES ${Array.from({ length: 20 }, () => "(?, ?)").join(", ")}`, params));
     }
     await maintain(c);
-    record("50% loaded again, after maintenance");
+    await record("50% loaded again, after maintenance");
     return { liveMiB, steps };
   } finally {
     c.close();
