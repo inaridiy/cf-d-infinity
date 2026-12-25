@@ -117,11 +117,8 @@ function foldConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: boo
     return { ...expr, query: passConstantFold(expr.query, evalCtx, foldParams) };
   }
   if (expr.kind === "in_subquery") {
-    return {
-      ...expr,
-      expr: foldConstantExpr(expr.expr, evalCtx, foldParams),
-      query: passConstantFold(expr.query, evalCtx, foldParams),
-    };
+    const folded = mapChildExprs(expr, (child) => foldConstantExpr(child, evalCtx, foldParams)) as typeof expr;
+    return { ...folded, query: passConstantFold(expr.query, evalCtx, foldParams) };
   }
 
   let cur = mapChildExprs(expr, (child) => foldConstantExpr(child, evalCtx, foldParams));

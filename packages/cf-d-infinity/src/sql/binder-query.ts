@@ -573,6 +573,7 @@ function rewriteForAggregateOutput(
         return {
           ...node,
           expr: rewriteExpr(node.expr, depth),
+          ...(node.rest ? { rest: node.rest.map((c) => ({ ...c, expr: rewriteExpr(c.expr, depth) })) } : {}),
           ...(node.correlated ? { query: rewritePlan(node.query, depth + 1) } : {}),
         };
       }
@@ -1322,6 +1323,9 @@ export function bindSingleSelect(
           return {
             ...node,
             expr: remapExprWith(node.expr, depth, colMap, scoreToCol),
+            ...(node.rest
+              ? { rest: node.rest.map((c) => ({ ...c, expr: remapExprWith(c.expr, depth, colMap, scoreToCol) })) }
+              : {}),
             ...(node.correlated
               ? { query: mapPlanExprsAtDepth(node.query, depth + 1, (e, d) => remapExprWith(e, d, colMap, scoreToCol)) }
               : {}),

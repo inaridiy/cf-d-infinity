@@ -22,9 +22,7 @@ import {
   astContainsAggregate,
   astContainsSubquery,
   bindExpr,
-  bindRowOperand,
   resultColumnName,
-  rowValueItems,
   extractKeywords,
   makePhysicalTableScope,
   parseCollationName,
@@ -32,6 +30,7 @@ import {
   unwrapSchemaObject,
   type BindScope,
 } from "./binder-scope";
+import { bindRowOperand, rowValueItems } from "./binder-row-values";
 import { astContainsWindow } from "./binder-window";
 import { exprEquals, type BoundExpr } from "./expr-ir";
 import { indexVisibleToQueries } from "./index-states";

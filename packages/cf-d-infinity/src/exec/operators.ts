@@ -771,6 +771,8 @@ async function* streamIndexDataKeys(
   rt: ExecRuntime,
   exactLimit?: number,
   pointWindow = INDEX_LOOKUP_BATCH_SIZE,
+  /** 上位がこの行数で止まる見込み。残余条件で落ちる行があれば、続きを普通のページで読む。 */
+  firstPageRows?: number,
 ): AsyncGenerator<Uint8Array> {
   if (exactLimit !== undefined && exactLimit <= 0) return;
   let remaining = exactLimit;
@@ -801,6 +803,7 @@ async function* streamIndexDataKeys(
       outputSlots: [],
       reverse,
       ...(exactLimit !== undefined ? { limit: exactLimit } : {}),
+      ...(firstPageRows !== undefined ? { firstPageRows } : {}),
       maxMemoryBytes: rt.maxMemoryBytes,
       params: rt.params,
       nowMs: rt.nowMs,
@@ -864,6 +867,9 @@ class IndexLookupOperator implements BatchOperator {
         this.plan.reverse,
         this.rt,
         this.plan.exactLimit,
+        undefined,
+        // 残余条件で数行落ちても 1 ページで済むように、要る数より少し多く取る。
+        this.plan.topKHint !== undefined ? this.plan.topKHint + (this.plan.topKHint >> 2) + 4 : undefined,
       );
     }
     const keys: Uint8Array[] = [];
@@ -2311,8 +2317,7 @@ class TopNOperator implements BatchOperator {
   }
 
   private async drainInto(state: SyncTopNState, allowFallback: boolean): Promise<boolean> {
-    const primaryOnly =
-      this.plan.primaryKeyPresorted === true && this.plan.orderBy.length > 0 ? [this.plan.orderBy[0]!] : null;
+    const presortedKeys = this.plan.primaryKeyPresorted ? (this.plan.presortedKeys ?? 1) : 0;
     for (;;) {
       let batch: Batch | null;
       try {
@@ -2323,7 +2328,7 @@ class TopNOperator implements BatchOperator {
       }
       if (!batch) return true;
       if (batch.rowCount === 0) continue;
-      if (!this.hasSub && !primaryOnly) {
+      if (!this.hasSub && presortedKeys === 0) {
         state.feedBatch(batch, this.ctx);
       } else {
         const cols = batch.columns.length;
@@ -2336,13 +2341,10 @@ class TopNOperator implements BatchOperator {
               ? await evalExprAsync(this.plan.orderBy[k]!.expr, row, this.ctx)
               : evalExprSync(this.plan.orderBy[k]!.expr, row, this.ctx);
           }
-          if (primaryOnly && state.isFull()) {
-            const worstPrimary = state.worstPrimaryKey()!;
-            if (compareOrderByKeys([keys[0]!], [worstPrimary], primaryOnly) > 0) {
-              // 入力は第 1 キー単調非減少のため、以後の行はすべて現在の最悪エントリより悪い。
-              await this.childOp.close();
-              return true;
-            }
+          if (presortedKeys > 0 && state.isExhaustedAt(keys, presortedKeys)) {
+            // 入力は先頭の presortedKeys 項の順に並んでいるので、以後の行は答えに入らない。
+            await this.childOp.close();
+            return true;
           }
           state.feedRow(row, keys);
         }

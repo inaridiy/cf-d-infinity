@@ -585,9 +585,15 @@ export class SyncTopNState {
     return this.capacity > 0 && this.heap.length >= this.capacity;
   }
 
-  /** ヒープ満杯時の最悪エントリの第 1 ORDER BY キー。 */
-  worstPrimaryKey(): SqlValue | undefined {
-    return this.isFull() ? this.heap[0]!.keys[0] : undefined;
+  /**
+   * 入力が ORDER BY の先頭の `presortedKeys` 項の順に並んでいるとき、鍵 `keys` の行から後ろがもう答えに入らないか。
+   * 全ての項の順に並んでいれば、同じ鍵の行も (先に来た行を残すので) 入らない。
+   */
+  isExhaustedAt(keys: readonly SqlValue[], presortedKeys: number): boolean {
+    if (!this.isFull()) return false;
+    const prefix = this.orderBy.slice(0, presortedKeys);
+    const cmp = compareOrderByKeys(keys, this.heap[0]!.keys, prefix);
+    return cmp > 0 || (cmp === 0 && prefix.length === this.orderBy.length);
   }
 
   feedRow(row: SqlValue[], keys: SqlValue[]): void {
@@ -762,10 +768,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   const topNState = plan.topN
     ? new SyncTopNState(plan.topN.orderBy, plan.topN.limit, maxMemBytes)
     : undefined;
-  const presortedPrimary =
-    plan.topN?.primaryKeyPresorted === true && plan.topN.orderBy.length > 0
-      ? [plan.topN.orderBy[0]!]
-      : null;
+  const presortedKeys = plan.topN?.primaryKeyPresorted ? (plan.topN.presortedKeys ?? 1) : 0;
   let topNExhausted = false;
 
   const outRows: SqlValue[][] = [];
@@ -773,10 +776,11 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   // 返したか読み飛ばした最後のキー。次のページはこの次から始まるので、読んだだけでまだ返していない行のキーは入れない。
   let lastKey: Uint8Array | null = null;
   let stoppedEarly = false;
-  const maxStreamRows =
-    !isBlocking && remainingLimit !== undefined
-      ? Math.min(batchLimit, remainingLimit)
-      : batchLimit;
+  let maxStreamRows = batchLimit;
+  if (!isBlocking && remainingLimit !== undefined) maxStreamRows = Math.min(maxStreamRows, remainingLimit);
+  if (!isBlocking && resumeKey === null && plan.firstPageRows !== undefined) {
+    maxStreamRows = Math.min(maxStreamRows, plan.firstPageRows);
+  }
 
   // WHERE フィルタが参照する出力スロットだけを先に水和し、落ちた行の非参照 TOAST 列は一切読まない (P1-2(c))。
   let filterOutIndices: number[] | null = null;
@@ -855,18 +859,15 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
           if (partialAggState) {
             partialAggState.feedRow(row, evalCtx);
           } else if (topNState) {
-            if (presortedPrimary) {
+            if (presortedKeys > 0) {
               const orderBy = plan.topN!.orderBy;
               const keys: SqlValue[] = new Array(orderBy.length);
               for (let k = 0; k < orderBy.length; k++) {
                 keys[k] = evalExprSync(orderBy[k]!.expr, row, evalCtx);
               }
-              if (topNState.isFull()) {
-                const worstPrimary = topNState.worstPrimaryKey()!;
-                if (compareOrderByKeys([keys[0]!], [worstPrimary], presortedPrimary) > 0) {
-                  topNExhausted = true;
-                  break;
-                }
+              if (topNState.isExhaustedAt(keys, presortedKeys)) {
+                topNExhausted = true;
+                break;
               }
               topNState.feedRow(row, keys);
             } else {

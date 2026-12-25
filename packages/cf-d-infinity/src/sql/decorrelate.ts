@@ -221,11 +221,11 @@ function residualOnCombined(residual: readonly BoundExpr[], leftWidth: number): 
   return combineConjuncts(mapped);
 }
 
-/** EXISTS / IN の内側から、値に影響しない射影・DISTINCT・ORDER BY を剥がす。IN では射影の 1 式を返す。 */
+/** EXISTS / IN の内側から、値に影響しない射影・DISTINCT・ORDER BY を剥がす。IN では射影の式 (行値なら 2 つ以上) を返す。 */
 function stripForSemi(
   q: LogicalPlan,
   mode: "exists" | "in",
-): { node: LogicalPlan; inValue?: BoundExpr } | null {
+): { node: LogicalPlan; inValues: readonly BoundExpr[] } | null {
   let node = q;
   while (node.kind === "distinct" || node.kind === "sort" || (mode === "exists" && node.kind === "project")) {
     if (node.kind === "project" && node.exprs.some((e) => exprHasOuterRef(e) || exprContainsSubquery(e))) {
@@ -233,11 +233,9 @@ function stripForSemi(
     }
     node = node.input;
   }
-  if (mode === "exists") return { node };
-  if (node.kind !== "project" || node.exprs.length !== 1) return null;
-  const v = node.exprs[0]!;
-  if (exprHasOuterRef(v) || exprContainsSubquery(v)) return null;
-  return { node: node.input, inValue: v };
+  if (mode === "exists") return { node, inValues: [] };
+  if (node.kind !== "project" || node.exprs.some((v) => exprHasOuterRef(v) || exprContainsSubquery(v))) return null;
+  return { node: node.input, inValues: node.exprs };
 }
 
 /** 連言 1 つを X との準結合に直せれば、その計画 (出力は X と同じ列) を返す。 */
@@ -260,26 +258,29 @@ function trySemiJoin(c: BoundExpr, x: LogicalPlan): LogicalPlan | null {
     return buildSemiJoin(anti ? "ANTI" : "SEMI", x, shape.right, shape.keys, residualOnCombined(shape.residual, leftWidth));
   }
   if (e.kind === "in_subquery") {
-    if (exprContainsSubquery(e.expr) || exprHasOuterRef(e.expr)) return null;
+    const columns = [e, ...(e.rest ?? [])];
+    if (columns.some((c) => exprContainsSubquery(c.expr) || exprHasOuterRef(c.expr))) return null;
+    // 行値の NOT IN は、列ごとに NULL と違いを見分ける必要がある。ANTI_NULL_AWARE の鍵 1 つでは表せないので、評価に残す。
+    if (e.negated && columns.length > 1) return null;
     const stripped = stripForSemi(e.query, "in");
     if (!stripped) return null;
     const shape = analyzeFilterChain(stripped.node);
     if (!shape) return null;
     if (e.negated && shape.residual.length > 0) return null;
     if (shape.keys.some((k) => exprContainsSubquery(k.outer) || exprContainsSubquery(k.inner))) return null;
-    const inKey: KeyPair = {
-      outer: e.expr,
-      inner: stripped.inValue!,
+    const inKeys = columns.map((c, i): KeyPair => ({
+      outer: c.expr,
+      inner: stripped.inValues[i]!,
       innerOnLeft: false,
-      collation: resolveCollationPair(exprCollationInfo(e.expr), e.rhsCollation),
-      outerAff: exprAffinity(e.expr),
-      innerAff: e.rhsAffinity,
-    };
+      collation: resolveCollationPair(exprCollationInfo(c.expr), c.rhsCollation),
+      outerAff: exprAffinity(c.expr),
+      innerAff: c.rhsAffinity,
+    }));
     return buildSemiJoin(
       e.negated ? "ANTI_NULL_AWARE" : "SEMI",
       x,
       shape.right,
-      [...shape.keys, inKey],
+      [...shape.keys, ...inKeys],
       e.negated ? undefined : residualOnCombined(shape.residual, leftWidth),
     );
   }

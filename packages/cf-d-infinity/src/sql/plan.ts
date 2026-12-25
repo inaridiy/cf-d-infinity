@@ -305,6 +305,8 @@ export interface CoprocessorTopNSpec {
   readonly limit: number;
   /** 入力が `orderBy[0]` に関して単調非減少であるとき true (Region 内カーソルを早期打切り可能)。 */
   readonly primaryKeyPresorted?: boolean;
+  /** 入力が既に満たしている `orderBy` の先頭からの項の数 (省けば 1)。多いほど早く打ち切れる。 */
+  readonly presortedKeys?: number;
 }
 
 /** IndexLookupJoin の探索先 (PK または公開済み索引。部分索引は静的述語含意時のみ) の先頭キー列への束縛元。 */
@@ -344,6 +346,8 @@ export interface V2CoprocessorPlan extends CoprocessorPlanBase {
   readonly partialAgg?: CoprocessorPartialAggSpec;
   readonly topN?: CoprocessorTopNSpec;
   readonly limit?: number;
+  /** 最初のページで返す行数の上限。上位の LIMIT で早く止まる見込みのとき、要らない先読みをしない (続きのページは普通の大きさ)。 */
+  readonly firstPageRows?: number;
   readonly maxMemoryBytes?: number;
   readonly params: readonly SqlValue[];
   readonly nowMs?: number;
@@ -504,6 +508,8 @@ export type PhysicalPlan =
       readonly offset: number;
       /** true なら入力が `orderBy[0]` に関して単調非減少であり、満杯かつ第 1 キーが真に悪化したら即打切りできる。 */
       readonly primaryKeyPresorted?: boolean;
+      /** 入力が既に満たしている `orderBy` の先頭からの項の数 (省けば 1)。 */
+      readonly presortedKeys?: number;
       readonly schema: readonly OutputColumn[];
     }
   | {

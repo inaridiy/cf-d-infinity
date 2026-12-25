@@ -37,6 +37,7 @@ import {
   type BoundAggCall,
   type BoundCaseWhen,
   type BoundExpr,
+  type BinaryOp,
 } from "./expr-ir";
 import { TIME_FUNCS } from "./datetime";
 import { KNOWN_SCALAR_FUNCS } from "./functions";
@@ -51,6 +52,15 @@ import {
   type LogicalPlan,
   type OutputColumn,
 } from "./plan";
+import {
+  bindInRowList,
+  bindRowOperand,
+  compareRows,
+  inRowSubquery,
+  rowValueItems,
+  rowValueMisused,
+  scalarSubquery,
+} from "./binder-row-values";
 import { WINDOW_REF_BASE, bindWindowCall, isWindowOnlyFunc, type WindowCollector } from "./binder-window";
 
 /** FTS5 スコア疑似列プレースホルダの基準 index。集約 (-(i+1)) と窓 (<= -1e9) の両方と非重複。 */
@@ -761,6 +771,9 @@ export function resolveIdentifierInScope(
 
 // ---- 3. 単一式バインダ (`bindExpr`) ----
 
+/** 行値どうしを比べられる記号の演算子。 */
+const ROW_COMPARISON_OPS: ReadonlySet<string> = new Set(["=", "!=", "<", "<=", ">", ">="]);
+
 export function bindExpr(
   node: Node,
   scope: BindScope,
@@ -770,10 +783,14 @@ export function bindExpr(
   switch (node.type) {
     case "paren_expr":
       if (node.expr.type === "select_stmt" || node.expr.type === "compound_select_stmt") {
-        return bindScalarSubquery(node.expr, scope, state);
+        const query = state.hooks.bindQueryNode(node.expr, state, [scope, ...scope.outerScopes]);
+        if (query.schema.length !== 1) {
+          throw new SqlError(`sub-select returns ${query.schema.length} columns - expected 1`);
+        }
+        return scalarSubquery(query);
       }
       if (node.expr.type === "list_expr") {
-        throw new UnsupportedError("row value expressions");
+        throw rowValueMisused();
       }
       return bindExpr(node.expr, scope, state, opts);
 
@@ -870,14 +887,13 @@ export function bindExpr(
     case "binary_expr": {
       if (typeof node.operator === "string") {
         const op = node.operator === "==" ? "=" : node.operator === "<>" ? "!=" : node.operator;
+        if (ROW_COMPARISON_OPS.has(op)) {
+          const left = bindRowOperand(node.left, scope, state, opts);
+          return compareRows(op as BinaryOp, left, bindRowOperand(node.right, scope, state, opts));
+        }
         const left = bindExpr(node.left, scope, state, opts);
         const right = bindExpr(node.right, scope, state, opts);
-        return {
-          kind: "binary",
-          op: op as Extract<BoundExpr, { kind: "binary" }>["op"],
-          left,
-          right,
-        };
+        return { kind: "binary", op: op as BinaryOp, left, right };
       }
       const kws = extractKeywords(node.operator);
       const joined = kws.join(" ");
@@ -896,27 +912,24 @@ export function bindExpr(
         };
       }
       if (joined === "IS" || joined === "IS NOT DISTINCT FROM") {
-        const left = bindExpr(node.left, scope, state, opts);
         if (node.right.type === "null_literal") {
-          return { kind: "is_null", expr: left, negated: false };
+          return { kind: "is_null", expr: bindExpr(node.left, scope, state, opts), negated: false };
         }
-        return { kind: "binary", op: "IS", left, right: bindExpr(node.right, scope, state, opts) };
+        const left = bindRowOperand(node.left, scope, state, opts);
+        return compareRows("IS", left, bindRowOperand(node.right, scope, state, opts));
       }
       if (joined === "IS NOT" || joined === "IS DISTINCT FROM") {
-        const left = bindExpr(node.left, scope, state, opts);
         if (node.right.type === "null_literal") {
-          return { kind: "is_null", expr: left, negated: true };
+          return { kind: "is_null", expr: bindExpr(node.left, scope, state, opts), negated: true };
         }
-        return {
-          kind: "binary",
-          op: "IS NOT",
-          left,
-          right: bindExpr(node.right, scope, state, opts),
-        };
+        const left = bindRowOperand(node.left, scope, state, opts);
+        return compareRows("IS NOT", left, bindRowOperand(node.right, scope, state, opts));
       }
       if (joined === "IN" || joined === "NOT IN") {
         const negated = joined === "NOT IN";
-        const left = bindExpr(node.left, scope, state, opts);
+        const left = rowValueItems(node.left)
+          ? bindRowOperand(node.left, scope, state, opts)
+          : [bindExpr(node.left, scope, state, opts)];
         return bindInRhs(left, node.right, negated, scope, state, opts);
       }
       if (
@@ -954,23 +967,32 @@ export function bindExpr(
     case "between_expr": {
       const kws = extractKeywords(node.betweenKw);
       const negated = kws[0] === "NOT";
-      return {
-        kind: "between",
-        expr: bindExpr(node.left, scope, state, opts),
-        low: bindExpr(node.begin, scope, state, opts),
-        high: bindExpr(node.end, scope, state, opts),
-        negated,
-      };
+      const [target, low, high] = [node.left, node.begin, node.end].map((n) => bindRowOperand(n, scope, state, opts));
+      if (target!.length > 1 || low!.length > 1 || high!.length > 1) {
+        const inside: BoundExpr = {
+          kind: "binary",
+          op: "AND",
+          left: compareRows(">=", target!, low!),
+          right: compareRows("<=", target!, high!),
+        };
+        return negated ? { kind: "unary", op: "NOT", expr: inside } : inside;
+      }
+      return { kind: "between", expr: target![0]!, low: low![0]!, high: high![0]!, negated };
     }
 
     case "case_expr": {
-      const base = node.expr ? bindExpr(node.expr, scope, state, opts) : undefined;
+      // 基の式が行値なら、WHEN ごとの `=` に直す。
+      const baseRow = node.expr ? bindRowOperand(node.expr, scope, state, opts) : undefined;
+      const base = baseRow?.length === 1 ? baseRow[0] : undefined;
       const whens: BoundCaseWhen[] = [];
       let elseExpr: BoundExpr | undefined;
       for (const cl of node.clauses as Node[]) {
         if (cl.type === "case_when") {
           whens.push({
-            cond: bindExpr(cl.condition, scope, state, opts),
+            cond:
+              baseRow && !base
+                ? compareRows("=", baseRow, bindRowOperand(cl.condition, scope, state, opts))
+                : bindExpr(cl.condition, scope, state, opts),
             result: bindExpr(cl.result, scope, state, opts),
           });
         } else if (cl.type === "case_else") {
@@ -1165,70 +1187,21 @@ function rejectOuterOwnedAggregate(fnName: string, exprs: readonly BoundExpr[]):
   }
 }
 
-/** 括弧を全部外した中身 (副問い合わせと行値の括弧も外す)。 */
-function insideParens(node: Node): Node {
-  let cur = node;
-  while (cur.type === "paren_expr") cur = cur.expr;
-  return cur;
-}
-
-const isSelectNode = (node: Node): boolean => node.type === "select_stmt" || node.type === "compound_select_stmt";
-
-/** 書かれた行値 `(x, y, …)` の項。1 項だけの括弧と、行値でない式は null。 */
-export function rowValueItems(node: Node): Node[] | null {
-  if (node.type !== "paren_expr") return null;
-  const inner = insideParens(node);
-  return inner.type === "list_expr" ? (inner.items as Node[]) : null;
-}
-
-/** 行値として読んだ式の各列。`(x, y)` はその項、`(SELECT x, y …)` は副問い合わせの各列、それ以外は 1 列の式。 */
-export function bindRowOperand(node: Node, scope: BindScope, state: BindState, opts: BindExprOptions): BoundExpr[] {
-  const items = rowValueItems(node);
-  if (items) return items.map((it) => bindExpr(it, scope, state, opts));
-  if (node.type === "paren_expr") {
-    const inner = insideParens(node);
-    if (isSelectNode(inner)) {
-      const query = state.hooks.bindQueryNode(inner, state, [scope, ...scope.outerScopes]);
-      if (query.schema.length > 1) {
-        const correlated = planHasOuterRef(query);
-        return query.schema.map((_, column) => ({
-          kind: "scalar_subquery",
-          query,
-          correlated,
-          outputAffinity: subqueryResultColumn(query, column).affinity,
-          column,
-        }));
-      }
-    }
-  }
-  return [bindExpr(node, scope, state, opts)];
-}
-
-function bindScalarSubquery(selectNode: Node, scope: BindScope, state: BindState): BoundExpr {
-  const subPlan = state.hooks.bindQueryNode(selectNode, state, [scope, ...scope.outerScopes]);
-  if (subPlan.schema.length !== 1) {
-    throw new SqlError(`sub-select returns ${subPlan.schema.length} columns - expected 1`);
-  }
-  return {
-    kind: "scalar_subquery",
-    query: subPlan,
-    correlated: planHasOuterRef(subPlan),
-    outputAffinity: subqueryResultColumn(subPlan).affinity,
-  };
-}
-
+/** `left [NOT] IN 右辺`。左辺が行値なら 2 列以上。 */
 function bindInRhs(
-  left: BoundExpr,
+  row: readonly BoundExpr[],
   rhsNode: Node,
   negated: boolean,
   scope: BindScope,
   state: BindState,
   opts: BindExprOptions,
 ): BoundExpr {
+  const left = row[0]!;
   if (rhsNode.type === "paren_expr") {
     const inner = rhsNode.expr;
     if (inner.type === "select_stmt" || inner.type === "compound_select_stmt") {
       const subPlan = state.hooks.bindQueryNode(inner, state, [scope, ...scope.outerScopes]);
+      if (row.length > 1) return inRowSubquery(row, subPlan, negated);
       if (subPlan.schema.length !== 1) {
         throw new SqlError(`sub-select returns ${subPlan.schema.length} columns - expected 1`);
       }
@@ -1242,6 +1215,9 @@ function bindInRhs(
         rhsAffinity: rhs.affinity,
         rhsCollation: rhs.collation,
       };
+    }
+    if (row.length > 1) {
+      return bindInRowList(row, inner.type === "list_expr" ? inner.items : [inner], negated, scope, state, opts);
     }
     if (inner.type === "list_expr") {
       const list = (inner.items as Node[]).map((it) => bindExpr(it, scope, state, opts));
@@ -1267,6 +1243,7 @@ function bindInRhs(
         schema: userSchema,
       };
     }
+    if (row.length > 1) return inRowSubquery(row, subPlan, negated);
     if (subPlan.schema.length !== 1) {
       throw new SqlError(`sub-select returns ${subPlan.schema.length} columns - expected 1`);
     }
