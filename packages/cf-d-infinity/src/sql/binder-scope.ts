@@ -606,10 +606,34 @@ export interface ScopeColumn {
   readonly ftsReadColumns?: Set<number>;
   /** `LEFT JOIN` 右側の NULL 補完対象なら true (`WHERE ... MATCH` を拒否)。 */
   readonly nullableFromOuterJoin?: boolean;
-  /** USING / NATURAL で左の同じ名前の列と 1 つになった列。値は、修飾のない名前がどちらの列になるか (`mergedColumns`)。 */
-  readonly using?: "left" | "right" | "full";
-  /** この列の表の右側に RIGHT か FULL の結合がある (`*` を開くときに使う)。 */
+}
+
+/** 名前に当たる列の、`BindScope.columns` での位置。2 つ以上なら coalesce になる。 */
+export interface NameMatch {
+  readonly at: readonly number[];
+  readonly ambiguous: boolean;
+}
+
+/**
+ * 結合の項 1 つ (SQLite の SrcItem)。左の括弧は開いて同じ並びに入れ、右の括弧の結合は 1 つの項にする。中の USING は、
+ * 外の結合の規則には見えない。
+ */
+export interface JoinItem {
+  /** `BindScope.columns` での範囲。 */
+  readonly start: number;
+  readonly end: number;
+  /** USING / NATURAL で左の項と 1 つになった列。修飾のない名前は、left なら左、right なら右、full なら両方の列になる。 */
+  readonly using?: { readonly kind: "left" | "right" | "full"; readonly names: ReadonlySet<string> };
+  /** この項の右に RIGHT か FULL の結合がある (`*` を開くときに使う)。 */
   readonly leftOfRightJoin?: boolean;
+  /** 右の括弧の結合。中で解いた、修飾のない名前と、`*` が開く列。 */
+  readonly nested?: { readonly names: ReadonlyMap<string, NameMatch>; readonly star: readonly StarColumn[] };
+}
+
+/** `*` が開いた列。名前は `at` の列のもの、値は `value` の列 (2 つ以上なら coalesce)。 */
+export interface StarColumn {
+  readonly at: number;
+  readonly value: readonly number[];
 }
 
 export interface RowidSource {
@@ -624,6 +648,8 @@ export interface BindScope {
   readonly columns: ScopeColumn[];
   readonly rowidSources: RowidSource[];
   readonly outerScopes: readonly BindScope[];
+  /** FROM が結合のときの項の並び。 */
+  readonly items?: readonly JoinItem[];
   /**
    * SELECT の列に `AS` で付けた別名 (同じ名前なら先のもの)。ON・WHERE・GROUP BY・HAVING・ORDER BY と、その中の副問い合わせから
    * 見え、同じ段の列と rowid の次、外の段の列より先に当たる (SQLite の lookupName)。SELECT の列どうしからは見えない。
@@ -809,27 +835,46 @@ export interface ResolvedScopeColumn {
  * RIGHT なら右、FULL なら両方 (値は coalesce) になる。それ以外で 2 つ以上に当たれば曖昧。同じ名前の表が 2 つあるときの
  * `表.列` も同じ規則で決まる。
  */
+export function matchName(sc: BindScope, foldedCol: string, foldedTable: string | undefined): NameMatch {
+  let at: number[] = [];
+  let ambiguous = false;
+  for (const item of sc.items ?? [{ start: 0, end: sc.columns.length } satisfies JoinItem]) {
+    const own = matchInItem(sc, item, foldedCol, foldedTable);
+    if (own.at.length === 0) continue;
+    if (at.length > 0) {
+      const using = item.using?.names.has(foldedCol) ? item.using.kind : undefined;
+      if (using === undefined) ambiguous = true;
+      else if (using === "left") continue;
+      else if (using === "right") {
+        at = [];
+        ambiguous = false;
+      }
+    }
+    at.push(...own.at);
+    ambiguous ||= own.ambiguous;
+  }
+  return { at, ambiguous };
+}
+
+/** 結合の項 1 つの中で名前に当たる列。 */
+function matchInItem(sc: BindScope, item: JoinItem, foldedCol: string, foldedTable: string | undefined): NameMatch {
+  if (item.nested && foldedTable === undefined) return item.nested.names.get(foldedCol) ?? { at: [], ambiguous: false };
+  const at: number[] = [];
+  for (let i = item.start; i < item.end; i++) {
+    const c = sc.columns[i]!;
+    if (c.colName === foldedCol && (foldedTable === undefined ? !c.qualifiedOnly : c.tableAlias === foldedTable)) at.push(i);
+  }
+  return { at, ambiguous: at.length > 1 };
+}
+
+/** `matchName` の列そのもの。 */
 export function mergedColumns(
   sc: BindScope,
   foldedCol: string,
   foldedTable: string | undefined,
 ): { readonly columns: ScopeColumn[]; readonly ambiguous: boolean } {
-  let columns: ScopeColumn[] = [];
-  let ambiguous = false;
-  for (const c of sc.columns) {
-    if (c.colName !== foldedCol) continue;
-    if (foldedTable === undefined ? c.qualifiedOnly : c.tableAlias !== foldedTable) continue;
-    if (columns.length > 0) {
-      if (c.using === undefined) ambiguous = true;
-      else if (c.using === "left") continue;
-      else if (c.using === "right") {
-        columns = [];
-        ambiguous = false;
-      }
-    }
-    columns.push(c);
-  }
-  return { columns, ambiguous };
+  const { at, ambiguous } = matchName(sc, foldedCol, foldedTable);
+  return { columns: at.map((i) => sc.columns[i]!), ambiguous };
 }
 
 /** 外部コンテンツ表の列を、文が値を読む列として記録する。 */

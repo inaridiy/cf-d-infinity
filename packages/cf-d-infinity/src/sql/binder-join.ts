@@ -2,21 +2,24 @@
 //
 // RIGHT JOIN は左右を入れ替えた LEFT JOIN にし、列の並びを射影で戻す。計画の結合は INNER・LEFT・CROSS・FULL だけになる。
 //
-// USING と NATURAL で 1 つになった列は、式が指す列を書き換えない。右の表の列に「この名前で結ばれた」印 (`using`) を付け、
-// 修飾のない名前を解くとき (`mergedColumns`) と `*` を開くときに、SQLite の lookupName と同じ規則で決める:
-// INNER / LEFT なら左の列、RIGHT なら右の列、FULL なら両方の coalesce。
+// USING と NATURAL で 1 つになった列は、式が指す列を書き換えない。結合の項 (`JoinItem`) に「この名前で結ばれた」印 (`using`)
+// を付け、修飾のない名前を解くとき (`matchName`) と `*` を開くときに、SQLite の lookupName と同じ規則で決める:
+// INNER / LEFT なら左の列、RIGHT なら右の列、FULL なら両方の coalesce。右の括弧の結合は 1 つの項で、中で決まった列を値に持つ。
 
 import { SqlError, UnsupportedError } from "../errors";
 import { asciiFold, sqlInt } from "../value";
 import {
   bindExpr,
   extractKeywords,
-  mergedColumns,
+  matchName,
   mergedExpr,
   type BindScope,
   type BindState,
+  type JoinItem,
+  type NameMatch,
   type RowidSource,
   type SelectAlias,
+  type StarColumn,
   type ScopeColumn,
 } from "./binder-scope";
 import type { BoundExpr } from "./expr-ir";
@@ -36,7 +39,7 @@ export interface BoundFromResult {
 
 /** FROM の全体に関わる事柄。 */
 export interface FromContext {
-  /** RIGHT / FULL の結合がある。 */
+  /** この結合の並びに RIGHT / FULL がある (右の括弧の中は別の並び)。 */
   readonly rightJoins: boolean;
   /** ON から見える SELECT の別名。 */
   readonly aliases?: ReadonlyMap<string, SelectAlias>;
@@ -74,12 +77,12 @@ export function parseJoinOperator(operator: Node | string): JoinOperator {
   return { kind, natural: has("NATURAL") };
 }
 
-/** FROM の木 (副問い合わせの中を除く) に RIGHT か FULL の結合があるか。 */
+/** 結合の並び (右の括弧と副問い合わせの中を除く) に RIGHT か FULL があるか。 */
 export function hasRightJoin(node: Node): boolean {
   switch (node.type) {
     case "join_expr": {
       const { kind } = parseJoinOperator(node.operator);
-      return kind === "RIGHT" || kind === "FULL" || hasRightJoin(node.left) || hasRightJoin(node.right);
+      return kind === "RIGHT" || kind === "FULL" || hasRightJoin(node.left);
     }
     case "alias":
     case "paren_expr":
@@ -105,17 +108,38 @@ function usingNames(node: Node, natural: boolean, left: BindScope, right: BindSc
   return (spec.expr.expr.items as Node[]).map((id) => id.name as string);
 }
 
-/** 左にある同じ名前の列。RIGHT / FULL を含む FROM では、どれも USING で結ばれていなければならず、全部の coalesce になる。 */
-function leftUsingColumn(name: string, columns: readonly ScopeColumn[], rightJoins: boolean): BoundExpr | null {
+const itemsOf = (scope: BindScope): readonly JoinItem[] => scope.items ?? [{ start: 0, end: scope.columns.length }];
+
+/** USING の比較で項の値になる列。同じ名前が 2 つ以上あれば最初のもの。 */
+const firstMatch = (m: NameMatch): readonly number[] => (m.ambiguous ? m.at.slice(0, 1) : m.at);
+
+/** 左にある同じ名前の列 (項ごと)。RIGHT / FULL を含む並びでは、どの項も USING で結ばれていなければならず、全部の coalesce になる。 */
+function leftUsingColumns(name: string, left: BindScope, rightJoins: boolean): readonly (readonly number[])[] {
   const folded = asciiFold(name);
-  const matches = columns.filter((c) => c.ftsHidden === undefined && c.colName === folded);
-  if (matches.length === 0) return null;
-  if (!rightJoins) return mergedExpr([matches[0]!], 0);
-  if (matches.slice(1).some((c) => !c.using)) throw new SqlError(`ambiguous reference to ${name} in USING()`);
-  return asUsingColumn(mergedExpr(matches, 0));
+  const at: (readonly number[])[] = [];
+  for (const item of itemsOf(left)) {
+    const own = firstMatch(matchName({ ...left, items: [item] }, folded, undefined));
+    if (own.length === 0 || left.columns[own[0]!]!.ftsHidden !== undefined) continue;
+    if (at.length > 0 && !item.using?.names.has(folded)) throw new SqlError(`ambiguous reference to ${name} in USING()`);
+    at.push(own);
+    if (!rightJoins) break;
+  }
+  return at;
 }
 
-const asUsingColumn = (e: BoundExpr): BoundExpr => (e.kind === "func" ? { ...e, usingColumn: true } : e);
+/** 右の表を 1 つの項にする。結合なら、中で解いた名前を持たせる。 */
+function rightItem(right: BindScope, start: number): JoinItem {
+  const range = { start, end: start + right.columns.length };
+  if (!right.items) return range;
+  const moved = (at: readonly number[]) => at.map((i) => i + start);
+  const names = new Map<string, NameMatch>();
+  for (const c of right.columns) {
+    if (names.has(c.colName)) continue;
+    const m = matchName(right, c.colName, undefined);
+    names.set(c.colName, { at: moved(m.at), ambiguous: m.ambiguous });
+  }
+  return { ...range, nested: { names, star: nestedStar(right, right.items).map((c) => ({ at: c.at + start, value: moved(c.value) })) } };
+}
 
 export function bindJoin(
   node: Node,
@@ -141,7 +165,7 @@ export function bindJoin(
       columns: [
         ...left.scope.columns.map((c) => ({
           ...column(c, leftShift),
-          ...(outerLeft ? { nullableFromOuterJoin: true, leftOfRightJoin: true } : {}),
+          ...(outerLeft ? { nullableFromOuterJoin: true } : {}),
         })),
         ...right.scope.columns.map((c) => ({
           ...column(c, rightShift),
@@ -153,19 +177,34 @@ export function bindJoin(
         ...right.scope.rowidSources.map((r) => rowid(r, rightShift)),
       ],
       outerScopes,
+      items: [
+        ...itemsOf(left.scope).map((i) => (outerLeft ? { ...i, leftOfRightJoin: true } : i)),
+        joined.size > 0 ? { ...rightAsItem, using: { kind: usingKind, names: joined } } : rightAsItem,
+      ],
     };
   };
-  const on = scopeAt(swapped ? rightWidth : 0, swapped ? 0 : leftWidth);
   const split = left.scope.columns.length;
-
   const names = usingNames(node, natural, left.scope, right.scope);
+  const joined: ReadonlySet<string> = new Set(names.map(asciiFold));
+  const usingKind = kind === "RIGHT" ? "right" : kind === "FULL" ? "full" : "left";
+  const rightAsItem = rightItem(right.scope, split);
+  const on = scopeAt(swapped ? rightWidth : 0, swapped ? 0 : leftWidth);
+
   const equalities = names.map((name): BoundExpr => {
-    const l = leftUsingColumn(name, on.columns.slice(0, split), rightJoins);
-    const r = mergedColumns({ ...on, columns: on.columns.slice(split) }, asciiFold(name), undefined);
-    if (!l || r.columns.length === 0) {
+    const l = leftUsingColumns(name, left.scope, rightJoins);
+    const r = firstMatch(matchName(right.scope, asciiFold(name), undefined));
+    if (l.length === 0 || r.length === 0) {
       throw new SqlError(`cannot join using column ${name} - column not present in both tables`);
     }
-    return { kind: "binary", op: "=", left: l, right: asUsingColumn(mergedExpr(r.ambiguous ? [r.columns[0]!] : r.columns, 0)) };
+    // 括弧の中で 1 つになった列は、ただの coalesce() と同じで親和性を持たない。左の項どうしの coalesce だけが最初の列のものを持つ。
+    const value = (at: readonly number[], by: number) => mergedExpr(at.map((i) => on.columns[i + by]!), 0);
+    const args = l.map((at) => value(at, 0));
+    return {
+      kind: "binary",
+      op: "=",
+      left: args.length === 1 ? args[0]! : { kind: "func", name: "coalesce", args, usingColumn: true },
+      right: value(r, split),
+    };
   });
   let condition: BoundExpr | undefined =
     node.specification?.type === "join_on_specification"
@@ -209,35 +248,82 @@ export function bindJoin(
     plan = { kind: "join", joinType, left: left.plan, right: right.plan, condition, schema };
   }
 
-  // 右が括弧の結合で同じ名前の列を 2 つ以上持つとき、結ばれるのは最初の 1 つ。残りは `*` に出て、修飾のない名前は
-  // INNER / LEFT では左の列のまま、RIGHT / FULL では曖昧になる (SQLite と同じ)。
-  const unjoined = new Set(names.map(asciiFold));
-  const joinedBy = new Set(unjoined);
-  const scope = scopeAt(0, leftWidth);
-  return {
-    plan,
-    scope: {
-      ...scope,
-      columns: scope.columns.map((c, i) => {
-        if (i < split || c.ftsHidden !== undefined || c.using !== undefined || !joinedBy.has(c.colName)) return c;
-        if (unjoined.delete(c.colName)) {
-          return { ...c, hiddenFromStar: true, using: kind === "RIGHT" ? "right" : kind === "FULL" ? "full" : "left" };
-        }
-        return outerLeft ? c : { ...c, qualifiedOnly: true };
-      }),
-    },
-  };
+  return { plan, scope: scopeAt(0, leftWidth) };
 }
 
-/**
- * `*` か `表.*` が開いた列 `c` を読む式。後ろの RIGHT / FULL の結合が USING でこの列を 1 つにしていれば、修飾のない名前と
- * 同じ式になる (SQLite の selectExpander)。
- */
-export function starColumnExpr(c: ScopeColumn, scope: BindScope): BoundExpr {
-  const at = scope.columns.indexOf(c);
-  const merged = c.leftOfRightJoin && scope.columns.some((d, i) => i > at && d.using !== undefined && d.colName === c.colName);
-  if (!merged) return mergedExpr([c], 0);
-  const m = mergedColumns(scope, c.colName, undefined);
+/** `*` が開く列。USING で 1 つになった列は左の項だけに出る。 */
+function starOf(scope: BindScope, items: readonly JoinItem[]): StarColumn[] {
+  const out: StarColumn[] = [];
+  items.forEach((item, index) => {
+    const joined = new Set(item.using?.names);
+    for (const c of itemStar(scope, item)) {
+      // 右が括弧の結合で同じ名前の列を 2 つ以上持つとき、結ばれるのは最初の 1 つ。残りは出る。
+      if (joined.delete(scope.columns[c.at]!.colName)) continue;
+      out.push({ at: c.at, value: mergedLater(scope, items, index, c.at) ?? c.value });
+    }
+  });
+  return out;
+}
+
+/** 右の括弧の結合が `*` に出す列。次の結合が USING で 1 つにする列を、項の列より先に並べる (SQLite の SF_NestedFrom)。 */
+function nestedStar(scope: BindScope, items: readonly JoinItem[]): StarColumn[] {
+  const out: StarColumn[] = [];
+  const merged = new Set<string>();
+  items.forEach((item, index) => {
+    const next = items[index + 1]?.using?.names;
+    for (const name of next ?? []) {
+      const { at, ambiguous } = matchName(scope, name, undefined);
+      if (ambiguous) throw new SqlError(`ambiguous column name: ${scope.columns[at[0]!]!.origColName}`);
+      if (!merged.has(name)) out.push({ at: at[0]!, value: at });
+      merged.add(name);
+    }
+    out.push(...itemStar(scope, item).filter((c) => {
+      const name = scope.columns[c.at]!.colName;
+      return !next?.has(name) && !item.using?.names.has(name);
+    }));
+  });
+  return out;
+}
+
+function itemStar(scope: BindScope, item: JoinItem): readonly StarColumn[] {
+  if (item.nested) return item.nested.star;
+  const out: StarColumn[] = [];
+  for (let i = item.start; i < item.end; i++) if (!scope.columns[i]!.hiddenFromStar) out.push({ at: i, value: [i] });
+  return out;
+}
+
+/** 後ろの RIGHT / FULL の結合が USING でこの列を 1 つにしていれば、その値の列 (修飾のない名前と同じ)。 */
+function mergedLater(scope: BindScope, items: readonly JoinItem[], index: number, at: number): readonly number[] | undefined {
+  const c = scope.columns[at]!;
+  if (!items[index]!.leftOfRightJoin || !items.slice(index + 1).some((i) => i.using?.names.has(c.colName))) return undefined;
+  const m = matchName(scope, c.colName, undefined);
   if (m.ambiguous) throw new SqlError(`ambiguous column name: ${c.origColName}`);
-  return mergedExpr(m.columns, 0);
+  return m.at;
+}
+
+export interface StarExpansion {
+  readonly column: ScopeColumn;
+  readonly expr: BoundExpr;
+}
+
+const expand = (scope: BindScope, { at, value }: StarColumn): StarExpansion => ({
+  column: scope.columns[at]!,
+  expr: mergedExpr(value.map((i) => scope.columns[i]!), 0),
+});
+
+/** `*` を開く (SQLite の selectExpander)。 */
+export const expandStar = (scope: BindScope): StarExpansion[] => starOf(scope, itemsOf(scope)).map((c) => expand(scope, c));
+
+/** `表.*` を開く。右の括弧の中の表は、後ろの結合で 1 つになっていてもその表の列のまま。 */
+export function expandTableStar(scope: BindScope, foldedTable: string): StarExpansion[] {
+  const items = itemsOf(scope);
+  const out: StarExpansion[] = [];
+  items.forEach((item, index) => {
+    for (let at = item.start; at < item.end; at++) {
+      const c = scope.columns[at]!;
+      if (c.tableAlias !== foldedTable || c.ftsHidden !== undefined || c.declaredHidden) continue;
+      out.push(expand(scope, { at, value: (item.nested ? undefined : mergedLater(scope, items, index, at)) ?? [at] }));
+    }
+  });
+  return out;
 }
