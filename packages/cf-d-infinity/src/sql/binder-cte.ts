@@ -224,6 +224,8 @@ export function originColumn(plan: LogicalPlan, workId: number): { index: number
     case "working_scan":
       return plan.workId === workId ? { index: plan.schema.length - 1, linear: true } : null;
     case "filter":
+    // 表値関数は、入力の行ごとに自分の列を後ろへ足す。
+    case "table_func":
       return originColumn(plan.input, workId);
     case "join": {
       const left = originColumn(plan.left, workId);

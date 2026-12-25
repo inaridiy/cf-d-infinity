@@ -275,22 +275,12 @@ function isSelectiveOuter(physical: PhysicalPlan): boolean {
   }
 }
 
+/** 計画の種類を問わず下まで見る。見落とすと、作業表に依る部分を使い回して、答えが黙って変わる。 */
 function readsWorkingTable(plan: PhysicalPlan): boolean {
-  switch (plan.kind) {
-    case "working_scan":
-      return true;
-    case "filter":
-    case "project":
-    case "distinct":
-      return readsWorkingTable(plan.input);
-    case "hash_join":
-    case "nested_loop_join":
-      return readsWorkingTable(plan.left) || readsWorkingTable(plan.right);
-    case "index_lookup_join":
-      return readsWorkingTable(plan.left);
-    default:
-      return false;
-  }
+  if (plan.kind === "working_scan") return true;
+  if ("input" in plan && readsWorkingTable(plan.input)) return true;
+  if ("left" in plan && readsWorkingTable(plan.left)) return true;
+  return "right" in plan && readsWorkingTable(plan.right);
 }
 
 /** 再帰の腕のうち、作業表に依らない部分を、展開のたびに読み直さない形にする。 */
@@ -300,6 +290,7 @@ function reuseAcrossSteps(plan: PhysicalPlan): PhysicalPlan {
     case "filter":
     case "project":
     case "distinct":
+    case "table_func":
       return { ...plan, input: reuseAcrossSteps(plan.input) };
     case "hash_join":
     case "nested_loop_join":
