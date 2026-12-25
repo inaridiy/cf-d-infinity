@@ -14,7 +14,7 @@ import { UnsupportedError } from "../../src/errors";
 import { SqliteOracle } from "../oracle/sqlite-oracle";
 import { InMemTxnClient, buildRandomRegionSpans } from "../sim/inmem-txn";
 import { SeededRng } from "../sim/virtual-runtime";
-import { Draws, ddlOf, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
+import { Draws, ddlOf, generatePerRowStatement, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
 import { CostBed, answerDiff, sqliteVerdict, type Layout, type Measure, type Mode, type Outcome } from "./harness";
 
 export interface Options {
@@ -91,6 +91,8 @@ const HELD_BUDGET = MERGE_PAGE_BYTES;
  */
 export function causeOf(stmt: Stmt, plan: readonly string[]): string {
   const text = plan.join(" / ");
+  // 高々 1 行に決まる文の ORDER BY を、SQLite は評価しない (計画に、並べ替えも、その中の副問い合わせも出ない)。
+  if (stmt.tags.includes("sub-in-order") && !/CORRELATED|SCALAR SUBQUERY|TEMP B-TREE/.test(text)) return "order-by-one-row";
   if (/\(n>\? AND n<\?\)/.test(text) && / LIKE '/.test(stmt.sql)) return "like-prefix";
   if (/LIST SUBQUERY/.test(text)) return "in-subquery-driver";
   if (stmt.tags.includes("derived-agg")) return "derived-aggregate";
@@ -121,7 +123,10 @@ export function causeOf(stmt: Stmt, plan: readonly string[]): string {
  */
 export const KNOWN: Record<string, string> = {
   "like-prefix": "NOCASE の列への `LIKE 'abc%'` を、索引の範囲にしない",
+  "or-across-columns":
+    "列をまたぐ OR は、今より多く読みうる形では和にしない (範囲だけの項がある、別の条件の索引で絞れていて点読みでない項がある、5 項以上)。残りの多くは、OR の外の相関副問い合わせが原因",
   "in-subquery-driver": "IN (副問い合わせ) の結果から外側を索引で引かない",
+  "order-by-one-row": "高々 1 行に決まる文でも、ORDER BY の中の副問い合わせを評価する (SQLite は並べ替えごと省く)",
   "derived-aggregate": "集約したビューとの結合で、外側の等値をビューの中へ伝えない",
 };
 /**
@@ -129,9 +134,7 @@ export const KNOWN: Record<string, string> = {
  * 決められない検出で、下の書換えのどれかが直す。全部の書換えが入れば、ここは空になる。
  */
 export const PENDING: Record<string, string> = {
-  "other:*": "相関スカラー集約の内側を外側の鍵で絞る、内部結合の順序 (絞れる表から読み始める)",
-  "or-across-columns": "列をまたぐ OR を、索引ごとの読取の和にする",
-  "correlated-range": "相関の条件が範囲のとき、内側を外側の値で索引の区間にする",
+  "other:*": "内部結合の順序 (絞れる表から読み始める)。表の統計がないので、まだ入れていない",
 };
 const known = (cause: string) => cause in KNOWN || cause in PENDING || ("other:*" in PENDING && cause.startsWith("other:"));
 /**
@@ -147,6 +150,10 @@ const readsSlotRuns = (plan: string) => /CoprocessorScan\(tbl:.*spans=\d{3,}\)/.
 const cost = (m: Measure) => ({ rows: m.rows, rpcs: m.rpcs, trips: m.trips, methods: m.methods });
 const modeOf = (stmt: Stmt): Mode => (stmt.kind === "select" ? "auto" : "rollback");
 const statementAt = (schema: Schema, seed: number, index: number) => generateStatement(new Draws(new SeededRng(seed * 100_003 + index)), schema, index);
+/** 返す行が決まっていない導出表の上の、行ごとの値の文。ほかの文の乱数と混ぜないので、足しても元の文の並びは変わらない。 */
+const perRowAt = (schema: Schema, seed: number, index: number) => generatePerRowStatement(new Draws(new SeededRng(seed * 100_019 + index + 5_000_000)), schema, index);
+/** seed ごとに流す、行ごとの値の文の数。 */
+const PER_ROW_STATEMENTS = 12;
 
 interface Beds {
   small: CostBed;
@@ -275,6 +282,15 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
   const report: SeedReport = { seed, layout, ddl: ddlOf(schema), findings: [], costs: [], txn: [], repro: [] };
   const beds = await buildBeds(schema, opts, layout, seed);
   try {
+    // 行ごとの値の文。費用は数えず、答えの性質だけを、小さい表と大きい表で確かめる。
+    for (let index = 0; index < PER_ROW_STATEMENTS; index++) {
+      const stmt = perRowAt(schema, seed, index);
+      for (const bed of [beds.small, beds.large]) {
+        const got = await bed.measure(stmt.sql, "auto");
+        const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "auto"), got.outcome, (sql, params) => bed.oracle.run(sql, params).rows);
+        if (diff) report.findings.push({ kind: "answer", cause: "per-row", seed, index, sql: stmt.sql, tags: stmt.tags, detail: `詰め物 ${bed.n} 行: ${diff}` });
+      }
+    }
     const clean: { stmt: Stmt; alone: Measure }[] = [];
     const shrunk = new Set<string>();
     for (let index = 0; index < opts.statements; index++) {
@@ -375,7 +391,7 @@ export async function runAnswers(seed: number, statements: number): Promise<stri
   const engine = new SqlEngine(client);
   const oracle = new SqliteOracle();
   const problems: string[] = [];
-  const both = async (stmt: Pick<Stmt, "sql" | "ordered">, label: string) => {
+  const both = async (stmt: Pick<Stmt, "sql" | "ordered" | "perRow">, label: string) => {
     let want: Outcome;
     let got: Outcome;
     try {
@@ -389,7 +405,7 @@ export async function runAnswers(seed: number, statements: number): Promise<stri
       got = { error: (e as Error).message, unsupported: e instanceof UnsupportedError };
     }
     if ("error" in got && got.unsupported) problems.push(`${label}: 拒否 ${got.error}\n  ${stmt.sql}`);
-    const diff = answerDiff(stmt as Stmt, want, got);
+    const diff = answerDiff(stmt as Stmt, want, got, (sql, params) => oracle.run(sql, params).rows);
     if (diff) problems.push(`${label}: ${diff}\n  ${stmt.sql}`);
   };
   try {
@@ -402,6 +418,8 @@ export async function runAnswers(seed: number, statements: number): Promise<stri
       if (index === statements >> 1) await both({ sql: "BEGIN", ordered: false }, "BEGIN");
       const stmt = statementAt(schema, seed + 7_000_000, index);
       const label = `seed ${seed} の ${index} 番目 (${index >= statements >> 1 ? "取引の中" : "単独"})`;
+      // 5 文に 1 度、返す行が決まっていない導出表の上の、行ごとの値の文も流す。
+      if (index % 5 === 4) await both(perRowAt(schema, seed, index), `${label} の行ごとの値`);
       await both(stmt, label);
       if (stmt.kind === "select") continue;
       const table = /\b(?:INTO|UPDATE|FROM) (t[1-9])\b/.exec(stmt.sql)![1]!;

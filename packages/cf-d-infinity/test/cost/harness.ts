@@ -182,11 +182,28 @@ export class CostBed {
 }
 
 /** 答えの照合。違えば、その説明を返す。 */
-export function answerDiff(stmt: Stmt, want: Outcome, got: Outcome): string | null {
+export function answerDiff(
+  stmt: Stmt,
+  want: Outcome,
+  got: Outcome,
+  /** `Stmt.perRow` の文で、行の鍵から値を求め直す (SQLite で `check` を流す)。 */
+  recompute?: (sql: string, params: readonly SqlValue[]) => SqlValue[][],
+): string | null {
   if ("error" in got && got.unsupported) return null;
   if ("error" in want || "error" in got) {
     if ("error" in want && "error" in got) return null;
     return `SQLite: ${"error" in want ? want.error : `${want.rows.length} rows`}, D∞: ${"error" in got ? got.error : `${got.rows.length} rows`}`;
+  }
+  if (stmt.perRow) {
+    // どの行を返すかは決まっていない。行の数と、返した行ごとの値を確かめる。
+    if (want.rows.length !== got.rows.length) return `行の数: SQLite ${want.rows.length}, D∞ ${got.rows.length}`;
+    if (!recompute) return null;
+    for (const row of got.rows) {
+      const again = recompute(stmt.perRow.check, [row[0] ?? null]);
+      const cmp = compareStrictResults({ columns: [], rows: [[again[0]?.[0] ?? null]] }, { columns: [], rows: [[row[row.length - 1] ?? null]] });
+      if (!cmp.ok) return `鍵 ${JSON.stringify(row[0], (_, v) => (typeof v === "bigint" ? String(v) : v))} の行: 鍵から求め直した値と違う。${cmp.diff ?? ""}`;
+    }
+    return null;
   }
   const cmp = compareStrictResults({ columns: [], rows: want.rows }, { columns: [], rows: got.rows }, { sortMode: stmt.ordered ? "nosort" : "rowsort" });
   return cmp.ok ? null : (cmp.diff ?? "differs");

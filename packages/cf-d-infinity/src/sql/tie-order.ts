@@ -81,6 +81,18 @@ function tieBroken(sort: Sort): Sort {
   return { ...sort, input: rows.plan, orderBy: [...sort.orderBy, ...rows.keys.map(flip)], schema: rows.plan.schema };
 }
 
+/**
+ * 並べ替えが行を 1 つの順に決めているか: 入力が 1 つの表の行そのもので、項がその表の主キーの全列を (主キーの照合で) 含む。
+ * このパスを通った並べ替えは、1 つの表を読むものなら必ずそうなっている。そのとき、上の LIMIT が残す行は、
+ * どの読み方で評価しても同じである。
+ */
+export function orderDecidesRows(sort: Sort): boolean {
+  const scan = scanOfRows(sort.input);
+  if (!scan) return false;
+  const written = sort.orderBy.map((o) => (o.expr.kind === "col" && !o.expr.outerDepth ? slotOfOutput(sort.input, o.expr.index) : undefined));
+  return scan.table.pkColumns.every((pk) => sort.orderBy.some((o, i) => written[i] === pk.slotIndex && o.collation === pk.collation));
+}
+
 /** 計画の出力が 1 つの表の行そのもの (射影・条件・導出表・LIMIT・並べ替えだけを通した走査) なら、その走査。 */
 function scanOfRows(plan: LogicalPlan): Scan | null {
   switch (plan.kind) {

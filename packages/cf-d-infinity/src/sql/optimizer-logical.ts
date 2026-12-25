@@ -35,7 +35,7 @@ import { canFail, narrowing } from "./fallible";
 import { isEvaluatedOnWrite } from "./optimizer-spans";
 import { passTieOrder } from "./tie-order";
 import { passVolatileSeek } from "./volatile-seek";
-import { keepNestedForLookup, passCorrelatedLookup } from "./correlated-lookup";
+import { isSelectivePlan, keepNestedForLookup, passCorrelatedLookup } from "./correlated-lookup";
 import { foldInSubquery } from "./constant-rows";
 import { passDecorrelate } from "./decorrelate";
 import { passRecursiveJoinOrder } from "./recursive-join-order";
@@ -1171,7 +1171,7 @@ export function optimizeLogicalPlan(
   if (flat !== drawn) cur = passConstantFold(cur, evalCtx, foldParams);
   cur = passRecursiveJoinOrder(cur);
   // 押し下げの後 (内側の局所条件が走査へ下りた形) で非相関化し、その後で列を刈る。
-  cur = passDecorrelate(cur, keepNestedForLookup);
+  cur = passDecorrelate(cur, keepNestedForLookup, isSelectivePlan);
   // 自分が相関副問い合わせの中身なら、入れ子のまま評価される。外側の値で内側を索引引きする形に直す。
   cur = passCorrelatedLookup(cur);
   cur = passMinMaxToTopOne(cur);

@@ -577,6 +577,15 @@ export function encodeIndexTableSpan(kind: "global" | "unique", tableId: number)
   return prefixSpan(header.subarray(0, INDEX_KEY_TABLE_PREFIX_LEN));
 }
 
+/** `d | 表 | slot | …` の鍵の slot だけを替えた写し。同じ主キーの範囲を、slot の数だけ並べるときに使う。 */
+export function withDataSlot(key: Uint8Array, slot16: number): Uint8Array {
+  assertUint16(slot16, "slot16");
+  const out = key.slice();
+  out[5] = slot16 >>> 8;
+  out[6] = slot16 & 0xff;
+  return out;
+}
+
 /** 1 つの slot16 上の行データ (kind = 0) またはローカル索引 (kind = indexId) の 11 バイト接頭辞。 */
 export function encodeDataSlotPrefix(tableId: number, slot16: number, kind = 0): Uint8Array {
   return writeDataHeader(tableId, slot16, kind);

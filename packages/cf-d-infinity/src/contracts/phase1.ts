@@ -387,6 +387,11 @@ export interface CursorOptions {
 export interface SyncMvccReadable {
   get(key: Uint8Array, readTs: HlcBytes): Uint8Array | null;
   openCursor(span: KeySpan, readTs: HlcBytes, reverse?: boolean, opts?: CursorOptions): SyncKvCursor;
+  /**
+   * 区間にある鍵の数を、limit まで数える (値は読まない。消した行や、まだ見えない版の鍵も数えるので、上限である)。
+   * 多くの区間を読む前に、全体が小さいかを確かめるために使う。持たない実装では、いつも区間ごとに読む。
+   */
+  countUpTo?(span: KeySpan, limit: number): number;
 }
 
 /** Lane 1-B が具体的な判別共用体として定義し、Lane 1-A は不透明ペイロードとして運ぶ。 */

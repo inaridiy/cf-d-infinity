@@ -41,6 +41,8 @@ describe("SQLite が索引で引き、D∞ が表を読み切る形", () => {
     ["like-prefix", "NOCASE の列への前方一致", "SELECT id FROM p WHERE name LIKE 'n0007%'"],
     // SQLite は副問い合わせの結果 (1 行) から、外側を主キーで引く。
     ["in-subquery-driver", "IN (副問い合わせ) から外側を引く", "SELECT name FROM p WHERE id IN (SELECT p FROM c WHERE tag = 't7')"],
+    // 主キーで 1 行に決まる文の ORDER BY を、SQLite は評価しない。D∞ は、並べ替えの鍵の副問い合わせを評価する。
+    ["order-by-one-row", "1 行に決まる文の ORDER BY の副問い合わせ", "SELECT name FROM p WHERE id = 7 ORDER BY (SELECT max(c.id + 0) FROM c)"],
     // SQLite は外側の `p.id = 7` をビューの中の `c.p = 7` に移す。
     ["derived-aggregate", "集約したビューとの結合", "SELECT p.name, v.n FROM p JOIN (SELECT c.p AS pid, count(*) AS n FROM c GROUP BY c.p) v ON v.pid = p.id WHERE p.id = 7"],
   ];

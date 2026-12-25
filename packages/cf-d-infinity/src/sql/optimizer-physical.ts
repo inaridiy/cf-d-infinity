@@ -9,6 +9,7 @@ import { canEvalOnRegion } from "./connection-funcs";
 import { canFail } from "./fallible";
 import type { ColumnType } from "../batch";
 import { encodeDataSlotPrefix, hashSlotsOf, prefixSpan, slotNumbersOf } from "../codec/key";
+import type { KeySpan, TableSchema } from "../contracts/phase1";
 import type { Affinity, Collation } from "../value";
 import {
   aggCallExprs,
@@ -40,8 +41,9 @@ import {
   splitConjuncts,
   type OptimizeOptions,
 } from "./optimizer-logical";
+import { hasBindableOuterRange } from "./outer-binding";
 import { indexVisibleToQueries } from "./index-states";
-import { indexKeySpecs, MAX_SLOT_RUNS, selectAccessPathForScan, selectLookupAccessForJoin, type OrderHint } from "./optimizer-spans";
+import { indexKeySpecs, indexUnionOf, MAX_SLOT_RUNS, selectAccessPathForScan, selectLookupAccessForJoin, type OrderHint } from "./optimizer-spans";
 
 // ---- Pass 5: 物理プラン生成 + HashJoin + TopN 融合 + Coprocessor 押し下げ ----
 
@@ -129,6 +131,14 @@ interface IndexOrder {
   readonly readBound?: KeyOrderReadBound;
 }
 
+const SLOT_ROW_SPANS = new WeakMap<TableSchema, readonly KeySpan[]>();
+/** 表の全部の行を、slot ごとの区間に分けたもの。 */
+function slotRowSpans(table: TableSchema): readonly KeySpan[] {
+  let spans = SLOT_ROW_SPANS.get(table);
+  if (!spans) SLOT_ROW_SPANS.set(table, (spans = slotNumbersOf(table).map((slot) => prefixSpan(encodeDataSlotPrefix(table.tableId, slot)))));
+  return spans;
+}
+
 /**
  * 表の走査 (その上の射影と条件を通して) が、主キーの順に併合して読めば ORDER BY の先頭からの項を満たすか。
  *
@@ -157,7 +167,7 @@ function matchKeyOrder(plan: PhysicalPlan, order: readonly ColumnOrder[], totalK
         (plan.exactHeaderMatched
           ? plan.spans
           : hashSlotsOf(table) <= MAX_SLOT_RUNS
-            ? slotNumbersOf(table).map((slot) => prefixSpan(encodeDataSlotPrefix(table.tableId, slot)))
+            ? slotRowSpans(table)
             : null);
       if (!spans) return null;
       const pk = table.pkColumns;
@@ -555,7 +565,10 @@ function orderedScanOf(plan: LogicalPlan, colIdx: number): { scan: ScanPlan; slo
 function attachPhysicalSubqueries(expr: BoundExpr, opts: OptimizeOptions): BoundExpr {
   return mapExpr(expr, (e) => {
     if (e.kind === "scalar_subquery" || e.kind === "exists_subquery" || e.kind === "in_subquery") {
-      return { ...e, physical: optimizeAndPlan(e.query, opts) };
+      const physical = optimizeAndPlan(e.query, opts);
+      // 内側の列と外側の値の範囲の比較は、外側の値が分かる評価のときに計画し直せば、索引の区間になる。
+      const rebind = !opts.disableOptimizations && e.correlated && hasBindableOuterRange(e.query);
+      return rebind ? { ...e, physical, rebind } : { ...e, physical };
     }
     return e;
   });
@@ -590,6 +603,8 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
         };
       }
       const access = selectAccessPathForScan(plan, disable, ORDER_HINTS.get(plan));
+      const union = disable ? null : indexUnionOf(plan, access);
+      if (union) return lowerToPhysical(union, opts, underLimit);
       if (access.kind === "table_scan" || access.kind === "index_scan") {
         const withSub: typeof access = {
           ...access,

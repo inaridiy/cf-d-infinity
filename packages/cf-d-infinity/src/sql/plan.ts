@@ -497,6 +497,8 @@ export type PhysicalPlan =
       readonly spans: readonly KeySpan[];
       /** spans が `d|slot16|tableId|0` まで固定済みなら true、広域 `d/` 走査なら false。 */
       readonly exactHeaderMatched: boolean;
+      /** 先頭から等値か IN で決まっている主キーの列の数 (範囲の列は数えない)。 */
+      readonly eqCols?: number;
       /** 主キー述語で範囲を絞り込んだ走査なら true (全表走査は false)。 */
       readonly narrowed?: boolean;
       /** 先頭から連続して単一定数等値で固定された主キーの列の数 (その後ろの列の順に行が並ぶ)。 */
@@ -524,6 +526,10 @@ export type PhysicalPlan =
       readonly topKHint?: number;
       /** 索引キー述語または部分索引で範囲を絞り込んだ走査なら true (全件カバーリング走査は false)。 */
       readonly narrowed?: boolean;
+      /** 索引の列への条件で区間が絞れている。部分索引を条件なしで読み切るときは false。 */
+      readonly keyConstrained?: boolean;
+      /** 先頭から等値か IN で決まっている索引の列の数 (範囲の列は数えない)。 */
+      readonly eqCols?: number;
       readonly outputMap: readonly IndexOutputSource[];
       readonly residualFilter?: BoundExpr;
       readonly schema: readonly OutputColumn[];
@@ -541,6 +547,10 @@ export type PhysicalPlan =
       readonly topKHint?: number;
       /** 残差フィルタがなく単一 ORDER BY キー順と完全一致するときの厳密読取上限 (`limit + offset`)。 */
       readonly exactLimit?: number;
+      /** 索引の列への条件で区間が絞れている。部分索引を条件なしで読み切るときは false。 */
+      readonly keyConstrained?: boolean;
+      /** 先頭から等値か IN で決まっている索引の列の数 (範囲の列は数えない)。 */
+      readonly eqCols?: number;
       readonly reverse: boolean;
       readonly exactHeaderMatched: boolean;
       readonly outputSlots: readonly number[];

@@ -439,6 +439,8 @@ export class MppExecutor implements ExecutorRpc, BackupExecutorRpc {
       nowMs,
       maxMemoryBytes,
       uncorrelatedCache: new Map(),
+      // 走査の葉は Exchange の段。副問い合わせを計画し直すと、段にない走査が現れる。
+      fixedPlans: true,
       // 分散実行は 1 つの SELECT だけの接続なので、changes() などは 0 になる。
       optOptions: { connection: new ConnectionState(runtime) },
     });

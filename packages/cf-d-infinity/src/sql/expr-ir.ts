@@ -174,6 +174,8 @@ export type BoundExpr =
       readonly query: LogicalPlan;
       readonly physical?: PhysicalPlan;
       readonly correlated: boolean;
+      /** 外側の行ごとに、外側の値を束縛して計画し直す (`outer-binding.ts`)。物理化のときに決める。 */
+      readonly rebind?: boolean;
       /** 最右の腕の結果式の親和性 (SQLite の TK_SELECT)。照合は持たない (sqlite3ExprCollSeq は TK_SELECT に入らない)。 */
       readonly outputAffinity: Affinity | null;
       /** 行値の副問い合わせ `(a, b) = (SELECT x, y …)` の何列目か。省けば 1 列だけの副問い合わせ。同じ行値の各列は同じ `query` を持つ。 */
@@ -185,6 +187,7 @@ export type BoundExpr =
       readonly physical?: PhysicalPlan;
       readonly negated: boolean;
       readonly correlated: boolean;
+      readonly rebind?: boolean;
     }
   | {
       readonly kind: "in_subquery";
@@ -193,6 +196,7 @@ export type BoundExpr =
       readonly physical?: PhysicalPlan;
       readonly negated: boolean;
       readonly correlated: boolean;
+      readonly rebind?: boolean;
       /** 最右の腕の結果式の親和性と照合 (sqlite3BinaryCompareCollSeq(左辺, 右辺の式) の右辺)。 */
       readonly rhsAffinity: Affinity | null;
       readonly rhsCollation: CollationInfo | null;
@@ -221,6 +225,8 @@ export interface SubqueryRunner {
     outerRows: readonly (readonly SqlValue[])[],
     maxRows?: number,
     correlated?: boolean,
+    /** 外側の値を束縛して計画し直す (`physical` は使わない)。 */
+    rebind?: boolean,
   ): Promise<SqlValue[][]>;
 }
 
