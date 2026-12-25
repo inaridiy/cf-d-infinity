@@ -289,6 +289,11 @@ export interface Stmt {
    * 1 度だけ評価すれば足りるので、文の費用は、副問い合わせを除いた文 (outer) と、副問い合わせだけの文 (inner) の和を超えない。
    */
   once?: { outer: string; inner: string };
+  /**
+   * 外側の値との範囲で相関する副問い合わせ (tags の corr-range) を、定数の 1 に替えた文。費用が増える原因が、その副問い合わせか
+   * ほかの部分 (結合の順序、索引の選び方) かを分ける: これでも増えるなら、相関の範囲が原因ではない。
+   */
+  withoutRange?: string;
   tags: string[];
   draws: number[];
 }
@@ -304,6 +309,7 @@ const ALIASES = "abcdefghijklmnopqrstuvwxyz";
 class Gen {
   private aliasAt = 0;
   readonly tags = new Set<string>();
+  private readonly ranges: string[] = [];
   constructor(
     readonly d: Draws,
     readonly schema: Schema,
@@ -313,6 +319,12 @@ class Gen {
 
   alias(): string {
     return ALIASES[this.aliasAt++ % ALIASES.length]! + (this.aliasAt > ALIASES.length ? String(this.aliasAt) : "");
+  }
+  /** 外側の値との範囲で相関する副問い合わせ (条件か値)。書いた式を覚えておく (Stmt.withoutRange)。 */
+  range(tag: "corr-range" | "corr-range-only", sql: string): string {
+    this.tag(tag);
+    this.ranges.push(sql);
+    return sql;
   }
   tag(t: string) {
     this.tags.add(t);
@@ -451,8 +463,7 @@ class Gen {
     if (t.parent) {
       options.push(() => {
         const i = x();
-        this.tag("corr-range");
-        return `NOT EXISTS (SELECT 1 FROM ${t.name} ${i} WHERE ${i}.p = ${a}.p AND ${i}.c > ${a}.c)`;
+        return this.range("corr-range", `NOT EXISTS (SELECT 1 FROM ${t.name} ${i} WHERE ${i}.p = ${a}.p AND ${i}.c > ${a}.c)`);
       });
       options.push(() => {
         const i = x();
@@ -461,13 +472,11 @@ class Gen {
     }
     options.push(() => {
       const i = x();
-      this.tag("corr-range-only");
-      return `(SELECT count(*) FROM ${t.name} ${i} WHERE ${i}.c < ${a}.c) ${d.pick(["< 3", "= 0", ">= 5"])}`;
+      return this.range("corr-range-only", `(SELECT count(*) FROM ${t.name} ${i} WHERE ${i}.c < ${a}.c) ${d.pick(["< 3", "= 0", ">= 5"])}`);
     });
     options.push(() => {
       const i = x();
-      this.tag("corr-range-only");
-      return `EXISTS (SELECT 1 FROM ${t.name} ${i} WHERE ${i}.c > ${a}.c AND ${i}.c <= ${a}.c + 3)`;
+      return this.range("corr-range-only", `EXISTS (SELECT 1 FROM ${t.name} ${i} WHERE ${i}.c > ${a}.c AND ${i}.c <= ${a}.c + 3)`);
     });
     if (options.length === 0) return null;
     this.tag("subquery");
@@ -503,13 +512,11 @@ class Gen {
     }
     options.push(() => {
       const x = this.alias();
-      this.tag("corr-range");
-      return `(SELECT count(*) FROM ${t.name} ${x} WHERE ${x}.g = ${a}.g AND ${x}.c <= ${a}.c)`;
+      return this.range("corr-range", `(SELECT count(*) FROM ${t.name} ${x} WHERE ${x}.g = ${a}.g AND ${x}.c <= ${a}.c)`);
     });
     options.push(() => {
       const x = this.alias();
-      this.tag("corr-range-only");
-      return `(SELECT max(${x}.c) FROM ${t.name} ${x} WHERE ${x}.c < ${a}.c)`;
+      return this.range("corr-range-only", `(SELECT max(${x}.c) FROM ${t.name} ${x} WHERE ${x}.c < ${a}.c)`);
     });
     this.tag("subquery");
     return d.pick(options)();
@@ -1035,7 +1042,8 @@ class Gen {
   done(text: string, kind: Stmt["kind"], ordered: boolean, earlyStop?: Stmt["earlyStop"]): Stmt {
     // 手元の SQLite (3.51 系) は、WHERE の EXISTS を結合に直すとき OFFSET を読み飛ばさない誤りがある。その組合せは作らない。
     const sql = / EXISTS \(/.test(text) ? text.replace(/ OFFSET \d+$/, "") : text;
-    return { sql, kind, ordered, ...(earlyStop ? { earlyStop } : {}), tags: [...this.tags].sort(), draws: [...this.d.used] };
+    const withoutRange = this.ranges.reduce((s, range) => s.split(range).join("1"), sql);
+    return { sql, kind, ordered, ...(earlyStop ? { earlyStop } : {}), ...(withoutRange !== sql ? { withoutRange } : {}), tags: [...this.tags].sort(), draws: [...this.d.used] };
   }
 }
 

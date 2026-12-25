@@ -134,7 +134,9 @@ export const KNOWN: Record<string, string> = {
  * 決められない検出で、下の書換えのどれかが直す。全部の書換えが入れば、ここは空になる。
  */
 export const PENDING: Record<string, string> = {
-  "other:*": "内部結合の順序 (絞れる表から読み始める)。表の統計がないので、まだ入れていない",
+  "other:*":
+    "表の統計がないので、まだ入れていない選び方。内部結合の順序 (絞れる表から読み始める) と、2 つの索引が使えるときの選び方 " +
+    "(当たりの多い列の等値より、ORDER BY の順に読めて範囲で絞れる索引)。再現は test/open/cost-index-access.test.ts",
 };
 const known = (cause: string) => cause in KNOWN || cause in PENDING || ("other:*" in PENDING && cause.startsWith("other:"));
 /**
@@ -142,8 +144,10 @@ const known = (cause: string) => cause in KNOWN || cause in PENDING || ("other:*
  * - 行ごとの副問い合わせの評価が直列に並ぶ形。費用は増えないが、往復が外側の行の数だけ続く。
  * - key-order-own-writes: 主キーの範囲と順を slot ごとに読む文 (test/pk-order.test.ts) は、取引が同じ範囲に書いた後は
  *   Coprocessor を使えず、Worker が表を読んで自分の書込を重ねる。再現は test/open/key-order-own-writes.test.ts。
+ * - order-ties: 索引の順に読んで LIMIT で止まる文も同じ。取引が索引の同じ範囲に書いた後は、Worker が索引を読み切る
+ *   (seed 173: 単独 8 行が、取引の中で 208 行)。上限の検査は test/open/reads-after-own-writes.test.ts。
  */
-const KNOWN_TXN = new Set(["correlated-range", "other:subquery", "other:sub-in-select", "other:sub-in-set", "key-order-own-writes"]);
+const KNOWN_TXN = new Set(["correlated-range", "other:subquery", "other:sub-in-select", "other:sub-in-set", "key-order-own-writes", "order-ties"]);
 /** D∞ の計画が、表を slot ごとの区間 (100 以上の区間) で読むか。 */
 const readsSlotRuns = (plan: string) => /CoprocessorScan\(tbl:.*spans=\d{3,}\)/.test(plan);
 
@@ -326,7 +330,12 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
       const stmt = statementAt(schema, seed, index);
       const res = await check(beds, stmt, schema);
       report.costs.push({ index, sql: stmt.sql, tags: stmt.tags, bounded: res.bounded, small: cost(res.small), ...(res.large ? { large: cost(res.large) } : {}) });
-      const cause = causeOf(stmt, res.plan);
+      let cause = causeOf(stmt, res.plan);
+      // 相関の範囲を定数に替えても費用が増えるなら、原因は相関の範囲ではない。文の形の分類 (other:*) に回す。
+      if (cause === "correlated-range" && stmt.withoutRange && res.problems.some((p) => p.kind === "rows-grow" || p.kind === "rpcs-grow")) {
+        const [small, large] = [await beds.small.measure(stmt.withoutRange, modeOf(stmt)), await beds.large.measure(stmt.withoutRange, modeOf(stmt))];
+        if (rowsGrow(small.rows, large.rows) || rpcsGrow(small.rpcs, large.rpcs)) cause = causeOf({ ...stmt, tags: stmt.tags.filter((t) => !t.startsWith("corr-range")) }, res.plan);
+      }
       for (const p of res.problems) {
         report.findings.push({ kind: p.kind, cause, seed, index, sql: stmt.sql, tags: stmt.tags, detail: `${p.detail}\n  SQLite: ${res.plan.join(" / ")}` });
         // 同じ種類・同じ原因の落ち方は、seed ごとに最初の 1 つだけを小さくする。
