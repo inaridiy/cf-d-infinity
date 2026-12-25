@@ -501,8 +501,9 @@ An expression can fail on some rows only, as `json_extract` does on a value that
 left to right and stop as in SQLite, so a guard written first (`json_valid(x) AND json_extract(x, …)`) protects the rest. A
 condition on one table that can fail does not fail a join for a row that the join or the other tables' conditions remove,
 and `json_each(x)` is not evaluated when a condition that does not depend on its rows (`json_valid(x)`) is false. A row that
-is written gets every error of its `CHECK`, index and generated-column expressions. Whether a statement fails does not
-depend on the number of Regions. Which rows reach an expression depends on the plan in SQLite too, so some differences remain.
+is written gets every error of its `CHECK`, index and generated-column expressions, except inside an `IN` list: D∞ stops at
+the first match, and does not read the list when the left side is `NULL`. Whether a statement fails does not depend on the
+number of Regions. Which rows reach an expression depends on the plan in SQLite too, so some differences remain.
 Write the guard first, or inside `CASE WHEN json_valid(x) THEN … END`. D∞ can fail where SQLite answers:
 
 - `LIMIT` with `ORDER BY`: a row that `LIMIT` cuts off can still fail in an output column.
@@ -511,6 +512,8 @@ Write the guard first, or inside `CASE WHEN json_valid(x) THEN … END`. D∞ ca
 - An expression in a condition between two tables (`b.id = json_extract(a.x, …)`), or in a correlated subquery, can be
   evaluated for a row of its table that matches no row of the other one. The same holds for `json_each(?) JOIN t` with an
   empty `t`, and for `LEFT JOIN` where SQLite turns it into an inner join and reads the right table first.
+- `x BETWEEN a AND b` evaluates both bounds, also when the first comparison already decides it. A generated column written with
+  a constant (`0 AND f(x)`) evaluates `f(x)`.
 
 SQLite can fail where D∞ answers: it copies the value of `k = 'json'` into the other terms, which removes the guard in
 `iif(k = 'json', json_extract(x, …), 0)`.
