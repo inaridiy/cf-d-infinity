@@ -176,6 +176,15 @@ export function foldConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldPara
   return cur;
 }
 
+/**
+ * AND の項のうち、行に依らず決まったものを先に見る。真なら要らず、1 つでも真でなければ 1 行も残らない (null)。SQLite も、行を読む前に
+ * これを調べる。残りの項を評価しないので、`? AND json_extract(x, '$.a') = 1` は、? が NULL なら JSON でない行に当たらない。
+ */
+function constantTermsFirst(terms: readonly BoundExpr[]): BoundExpr[] | null {
+  const known = (e: BoundExpr) => (e.kind === "literal" ? toSqliteBool(e.value) === true : undefined);
+  return terms.some((e) => known(e) === false) ? null : terms.filter((e) => known(e) === undefined);
+}
+
 export function passConstantFold(
   plan: LogicalPlan,
   evalCtx: EvalContext,
@@ -189,27 +198,16 @@ export function passConstantFold(
     case "values":
       return { ...plan, rows: plan.rows.map((r) => r.map(f)) };
     case "scan": {
-      const preds = plan.predicates.map(f);
-      const kept: BoundExpr[] = [];
-      for (const p of preds) {
-        if (p.kind === "literal") {
-          const b = toSqliteBool(p.value);
-          if (b !== true) return { kind: "empty", schema: plan.schema };
-          continue;
-        }
-        kept.push(p);
-      }
-      return { ...plan, predicates: kept };
+      const predicates = constantTermsFirst(plan.predicates.map(f));
+      return predicates ? { ...plan, predicates } : { kind: "empty", schema: plan.schema };
     }
     case "filter": {
       const input = passConstantFold(plan.input, evalCtx, foldParams);
       if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
-      const pred = f(plan.predicate);
-      if (pred.kind === "literal") {
-        const b = toSqliteBool(pred.value);
-        return b === true ? input : { kind: "empty", schema: plan.schema };
-      }
-      return { ...plan, input, predicate: pred };
+      const terms = constantTermsFirst(splitConjuncts(f(plan.predicate)));
+      if (!terms) return { kind: "empty", schema: plan.schema };
+      const predicate = combineConjuncts(terms);
+      return predicate ? { ...plan, input, predicate } : input;
     }
     case "project": {
       const input = passConstantFold(plan.input, evalCtx, foldParams);
@@ -225,7 +223,7 @@ export function passConstantFold(
       if (right.kind === "empty" && plan.joinType !== "LEFT") {
         return { kind: "empty", schema: plan.schema };
       }
-      if (cond && cond.kind === "literal" && toSqliteBool(cond.value) !== true && plan.joinType !== "LEFT") {
+      if (cond && plan.joinType !== "LEFT" && !constantTermsFirst(splitConjuncts(cond))) {
         return { kind: "empty", schema: plan.schema };
       }
       return { ...plan, left, right, condition: cond };
