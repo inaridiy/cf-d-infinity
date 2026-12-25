@@ -250,6 +250,26 @@ arms, and the `GROUP BY` columns of an aggregate. A boundary stays where the vie
 condition uses a column that is a subquery or `random()`, and on the right side of a `LEFT JOIN` when the query uses a
 computed column of the view. `test/view-cost.test.ts` compares rows read and RPCs with the written-out queries.
 
+### Triggers
+
+`CREATE TRIGGER … BEFORE | AFTER INSERT | UPDATE [OF …] | DELETE ON table [WHEN …] BEGIN … END` works as in SQLite: once per
+row, in the same transaction as the statement, the newest trigger first, with nested triggers and without recursion
+(`recursive_triggers` is always off). The catalog stores the text. A Worker binds the body once per catalog version and
+passes the columns of `OLD` and `NEW` to each statement of the body like bound parameters, so `UPDATE counts … WHERE id =
+NEW.id` is a primary-key lookup, and the write path is the one every other statement uses. `RAISE(ABORT, …)` is a constraint error, `RAISE(IGNORE)`
+skips the row, and the statement's `OR` clause wins over the ones in the body.
+
+`CREATE TRIGGER` closes the older catalog version in every Region, so no row is committed by a Worker that does not know
+the trigger. The model is `triggerComplete` in `specs/q9_txn_staged_ddl.qnt`. `DROP TABLE` removes a table's triggers,
+and `ALTER TABLE` renames tables and columns inside trigger bodies.
+
+A trigger that updates one shared row (a counter, say) makes every writer of the table conflict on that row. SQLite has
+one writer at a time and does not show this.
+
+Differences from SQLite: a statement that fails uses up the automatic rowids it took, so later ones have gaps, as without
+triggers. `ALTER TABLE … RENAME TO` keeps `excluded.` in an `ON CONFLICT` clause of a trigger (SQLite replaces it with the
+new table name, which changes what the trigger does).
+
 ## What is refused
 
 A refusal is an `UnsupportedError`. Its message starts with `unsupported:` and its code is `UNSUPPORTED`. A refusal is
@@ -258,11 +278,11 @@ refused every time, including in development on one Region.
 
 | Area | Refused |
 |---|---|
-| Statements | `CREATE`/`DROP TRIGGER`, `CREATE TEMP VIEW`, `CREATE VIRTUAL TABLE` (except `fts5` with `unicode61 [remove_diacritics 0\|1]` or `trigram [case_sensitive 0\|1]` and optional `UNINDEXED` columns), `ATTACH`/`DETACH`, `VACUUM INTO`; the `temp` schema and attached schemas |
+| Statements | `CREATE TEMP TRIGGER`, `INSTEAD OF` triggers, `RAISE(FAIL, …)` and `RAISE(ROLLBACK, …)`, `CREATE TEMP VIEW`, `CREATE VIRTUAL TABLE` (except `fts5` with `unicode61 [remove_diacritics 0\|1]` or `trigram [case_sensitive 0\|1]` and optional `UNINDEXED` columns), `ATTACH`/`DETACH`, `VACUUM INTO`; the `temp` schema and attached schemas |
 | Table definitions | `FOREIGN KEY`/`REFERENCES`, table options other than `WITHOUT ROWID` and `STRICT`, `CREATE TABLE … AS SELECT`, `ON CONFLICT FAIL` and `ON CONFLICT ROLLBACK` on a constraint (`ABORT`, `IGNORE` and `REPLACE` work; `OR FAIL` and `OR ROLLBACK` are refused in statements too) |
 | `ALTER TABLE` | nothing that SQLite accepts, except that a generated column added with a reference to itself is an error (SQLite accepts it and fails on reading) |
 | Queries | an inner join's `ON` clause that names a table further to the right (write it in `WHERE`), a `RIGHT` or `FULL` join with a table-valued function that refers to the table on its left, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions other than `json_each`, `json_tree`, `jsonb_each`, `jsonb_tree` and the `pragma_…()` ones, the first four without arguments, any of them with an argument that refers to a table on their right, `GROUPS` frames, frame `EXCLUDE`, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
-| DML | an `fts5` table as the target or a direct source of `UPDATE … FROM` (wrap the source in a subquery), an aggregate in its `SET`, and `ORDER BY`/`LIMIT` with it; subqueries in `ON CONFLICT` targets and their `WHERE` (SQLite ignores them on non-partial constraints), `RAISE()` |
+| DML | an `fts5` table as the target or a direct source of `UPDATE … FROM` (wrap the source in a subquery), an aggregate in its `SET`, and `ORDER BY`/`LIMIT` with it; subqueries in `ON CONFLICT` targets and their `WHERE` (SQLite ignores them on non-partial constraints) |
 | `PRAGMA` | see [Schema introspection and `PRAGMA`](#schema-introspection-and-pragma) |
 | Distributed queries | anything but a single `SELECT` (and `fts5` scans, which run in Tier 1 only) |
 | D1 API | `dump()` (deprecated in D1 too) |
@@ -317,9 +337,9 @@ refused, because silence would mislead. SQLite ignores an unknown `PRAGMA`; D∞
 | Real answer | `table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, `database_list`, `collation_list`, `encoding`; `foreign_key_list` and `foreign_key_check` (always empty: foreign keys are refused at `CREATE TABLE`) |
 | Real answer, can be set | `user_version`, `application_id`. Setting one is a schema change: it is transactional, and it costs as much as other DDL |
 | Real answer, read only | `schema_version` (the catalog's version number) |
-| No-op, reads a fixed value | `journal_mode` (`wal`), `synchronous` (2), `foreign_keys` and `defer_foreign_keys` (0), `busy_timeout` (0: a write conflict fails at once with `SQLITE_BUSY`), `locking_mode` (`normal`), `cache_size`, `mmap_size`, `page_size`, `temp_store`, `auto_vacuum`, `secure_delete`, `journal_size_limit`, `wal_autocheckpoint`, `wal_checkpoint`, `analysis_limit`, `read_uncommitted`, `recursive_triggers`, `trusted_schema` (1: no SQL function here has side effects), `automatic_index`, `cell_size_check`, `fullfsync`, `checkpoint_fullfsync` |
+| No-op, reads a fixed value | `journal_mode` (`wal`), `synchronous` (2), `foreign_keys` and `defer_foreign_keys` (0), `busy_timeout` (0: a write conflict fails at once with `SQLITE_BUSY`), `locking_mode` (`normal`), `cache_size`, `mmap_size`, `page_size`, `temp_store`, `auto_vacuum`, `secure_delete`, `journal_size_limit`, `wal_autocheckpoint`, `wal_checkpoint`, `analysis_limit`, `read_uncommitted`, `trusted_schema` (1: no SQL function here has side effects), `automatic_index`, `cell_size_check`, `fullfsync`, `checkpoint_fullfsync` |
 | No-op, returns nothing | `optimize`, `incremental_vacuum`, `shrink_memory` |
-| Accepted only with the default value | `case_sensitive_like`, `ignore_check_constraints`, `legacy_alter_table`, `query_only`, `reverse_unordered_selects`, `writable_schema` (all off), `locking_mode = NORMAL`, `encoding = 'UTF-8'` |
+| Accepted only with the default value | `case_sensitive_like`, `ignore_check_constraints`, `legacy_alter_table`, `query_only`, `recursive_triggers`, `reverse_unordered_selects`, `writable_schema` (all off), `locking_mode = NORMAL`, `encoding = 'UTF-8'` |
 | Refused | `integrity_check` and `quick_check` (D∞ checks nothing on request, so `ok` would be a false statement), `page_count` and `freelist_count` (use `DinfDatabase.regions()`), setting `schema_version`, and every other name |
 
 The answering ones, and the fixed values, can also be read as tables: `SELECT … FROM pragma_table_info('t')`. The
@@ -446,9 +466,9 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
-- **Formal models.** Fourteen Quint models (`specs/`, Q1–Q11 plus Q2b, Q2c and Q2d) are checked on every run with 197 checks:
-  175 TLC runs and 22 `quint test` runs. The TLC runs are exhaustive green runs, 112 red runs against 108 seeded bugs, and
-  reachability witnesses. For 70 of the 108 bugs, a fault switch puts the same bug into the code, and a deterministic
+- **Formal models.** Fourteen Quint models (`specs/`, Q1–Q11 plus Q2b, Q2c and Q2d) are checked on every run with 199 checks:
+  177 TLC runs and 22 `quint test` runs. The TLC runs are exhaustive green runs, 113 red runs against 109 seeded bugs, and
+  reachability witnesses. For 71 of the 109 bugs, a fault switch puts the same bug into the code, and a deterministic
   simulator test replays the model's counterexample with the switch off and on. For the other 38, a test drives the same
   ordering on the fixed code only. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives

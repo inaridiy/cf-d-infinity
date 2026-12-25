@@ -16,7 +16,7 @@ v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋�
 | `q6_r2_snapshot_mpp.qnt` | R2 `.sst` (ページに分けた書き出しを含む) + `.wal` + 未フラッシュ `seq` 末尾の共通スナップショットと GC 非干渉 | Phase 3 検査対象 |
 | `q7_composite_system.qnt` | **複合モデル**：`TxDO 2PC × Read/Write Intent × P→L,R Split × DDL (F1 の 2 版の窓と非オンライン) × DO 再起動 × 1PC の再送` の同時検証 | Phase 0・2 検査対象 |
 | `q8_mpp_exchange.qnt` | MPP の再実行時の冪等性、結果の原子的な公開、R2 Exchange の GC | Phase 3 検査対象 |
-| `q9_txn_staged_ddl.qnt` | 明示的な取引の中の DDL。Drizzle の表の作り直し (`CREATE → INSERT SELECT → DROP → RENAME`) の確定と中止 | Phase 3 検査対象 |
+| `q9_txn_staged_ddl.qnt` | 明示的な取引の中の DDL。Drizzle の表の作り直し (`CREATE → INSERT SELECT → DROP → RENAME`) の確定と中止。取引の外の `CREATE TRIGGER` と、古い版で計画した書込 | Phase 3 検査対象 |
 | `q10_fts_bm25.qnt` | FTS5 `f/` 転置索引 (posting・doclen・16 ストライプ統計) の 2PC 原子更新・直列化読取・Split 跨ぎ掃除 | 検査対象 |
 | `q11_multipart_wal_toast.qnt` | Multi-part WAL (`wal_<gen>(seq, part)`)・`commit()` 限定事前ステージ (`staged_writes`)・`latest.seq <= flushedSeq` による定数メモリ墓標回収・同一 `slot16` 共置 TOAST (`0xffff_ffff`) と `K_main ⊔ K_overflow` 物理分離 | 検査対象 |
 
@@ -38,7 +38,7 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 - **test** は `quint test` で各モデル内の決定的な実行列を検査する。検査器の異常終了、反例の欠落、
   テスト 0 件はいずれも失敗となる。
 - Q2、Q7 と Q8、Q4 と Q9、Q10 と Q11 の 4 組は、残りのモデルと並行して検査し、結果を最後に表示する。
-  全 197 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
+  全 199 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
 
 全探索の状態数と TLC の実行時間は次のとおり。時間は、上の全件検査の中で他の組と並行して測った。
 
@@ -663,6 +663,7 @@ M は次の順に進む。どの時点で中止しても、Worker が消えて�
 | `q9_red_leak_uncommitted_ddl` | `atomicSchemaAndData`、`noUncommittedVisibility` | 取引内の DDL を、確定を待たずにそのつど公開 |
 | `q9_red_lost_concurrent_write` | `serializableMigration` | `INSERT SELECT` が読んだ区間を検証せず、その後に確定した書込が新しい表に入らない |
 | `q9_red_concurrent_ddl_race` | `atomicSchemaAndData`、`schemaMonotonic` | `pending_ddl` の排他だけを外し、オンライン DDL と同じ epoch を公開して一方の変更を失う |
+| `q9_red_trigger_online` | `triggerComplete` | `CREATE TRIGGER` を 1 つ前の版も受け付ける窓で公開し、TRIGGER を知らない Worker の書込が確定する |
 | `q9_red_reuse_rolled_back_id` | `atomicSchemaAndData` | 中止した取引の `tableId` を次の表に使い、残った行が現れるか、掃除が新しい行を消す |
 | `q9_red_late_staged_write` | `cleanRollback` | 中止を記録した Region が遅れて届いた書込を受け付け、どの表にも属さない行が残る |
 | `q11_red_partial_wal_part_flush` | `walPartsComplete` | R2 フラッシュで `part = 0` だけを読み、後続パートの書込を欠損させる |

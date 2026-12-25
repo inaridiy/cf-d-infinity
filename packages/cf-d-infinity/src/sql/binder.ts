@@ -20,6 +20,7 @@ import type { BoundStatement } from "./plan";
 import { bindMaintenance } from "./maintenance-statements";
 import { bindPragma } from "./pragma";
 import { rejectSchemaTable } from "./schema-relations";
+import { bindCreateTrigger } from "./triggers";
 import { checkNewView } from "./views";
 
 export { MAX_PARAM_INDEX };
@@ -95,6 +96,17 @@ function bindAstWithState(
       return { kind: "ddl", mutation: { kind: "drop_view", name, ifExists: Boolean(ast.ifExistsKw) } };
     }
 
+    case "create_trigger_stmt": {
+      const { name, ...trigger } = bindCreateTrigger(ast, catalog);
+      rejectReservedName(name);
+      return { kind: "ddl", mutation: { kind: "create_trigger", name, ifNotExists: Boolean(ast.ifNotExistsKw), ...trigger } };
+    }
+
+    case "drop_trigger_stmt": {
+      const { name } = unwrapSchemaObject(ast.trigger);
+      return { kind: "ddl", mutation: { kind: "drop_trigger", name, ifExists: Boolean(ast.ifExistsKw) } };
+    }
+
     case "insert_stmt":
       return bindInsertStmt(ast, state);
 
@@ -135,9 +147,6 @@ function bindAstWithState(
       };
 
     // 規則 4: 非対応の SQL 文を構文だけで静的に拒否する
-    case "create_trigger_stmt":
-    case "drop_trigger_stmt":
-      throw new UnsupportedError("TRIGGER statements");
     case "attach_database_stmt":
     case "detach_database_stmt":
       throw new UnsupportedError("ATTACH / DETACH DATABASE");

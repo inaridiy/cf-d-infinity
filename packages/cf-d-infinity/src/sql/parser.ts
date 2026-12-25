@@ -1013,7 +1013,8 @@ class Parser {
     statements.push({ type: "empty", range: [this.last, this.last] });
     const program = this.node("program", ps, { statements });
     const body = this.node("block_stmt", bs, { beginKw, program, endKw: this.kw("END") });
-    return this.node("create_trigger_stmt", start, { createKw, kind, triggerKw, ifNotExistsKw, name, timeKw, event, target, clauses, body });
+    const stmt = this.node("create_trigger_stmt", start, { createKw, kind, triggerKw, ifNotExistsKw, name, timeKw, event, target, clauses, body });
+    return this.withSchemaSql(stmt, "CREATE TRIGGER ", this.last);
   }
 
   private triggerStatement(): Node {

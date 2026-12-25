@@ -1,6 +1,6 @@
 // 引数の値だけでは結果が決まらない関数の分類と評価。
 //
-// - 呼ぶたびに変わる関数 (random, randomblob)。行ごと、呼び出しごとに 1 度だけ評価する。だから畳み込まず、式を写して 2 度書かず、
+// - 呼ぶたびに変わる関数 (random, randomblob) と、TRIGGER の本体の RAISE。行ごと、呼び出しごとに 1 度だけ評価する。だから畳み込まず、式を写して 2 度書かず、
 //   Region へも渡さない (再送や分割で同じ行が 2 度評価され得るし、乱数の出どころは Worker の Runtime だけである)。
 // - 接続の状態を読む関数 (changes, total_changes, last_insert_rowid)。文の始まりの値で、文の間は変わらない。例外は INSERT の
 //   last_insert_rowid で、行を入れるたびに進む (exec/dml.ts が行ごとに評価する)。
@@ -15,7 +15,8 @@ import { TIME_FUNCS } from "./datetime";
 import { exprContainsSubquery, exprHasOuterRef, someExpr, type BoundExpr, type ConnectionView, type EvalContext } from "./expr-ir";
 import { mapPlanExprsAtDepth, type LogicalPlan } from "./plan";
 
-export const VOLATILE_FUNCS: ReadonlySet<string> = new Set(["random", "randomblob"]);
+/** raise は、評価したことそのものが結果なので、畳み込みも、写しも、Region へ渡すこともできない。 */
+export const VOLATILE_FUNCS: ReadonlySet<string> = new Set(["random", "randomblob", "raise"]);
 export const CONNECTION_FUNCS: ReadonlySet<string> = new Set(["changes", "total_changes", "last_insert_rowid"]);
 
 const MAX_BLOB_BYTES = 16 * 1024 * 1024;
@@ -59,6 +60,9 @@ export function planSomeExpr(plan: LogicalPlan, pred: (n: BoundExpr) => boolean)
 }
 
 export const planIsVolatile = (plan: LogicalPlan): boolean => planSomeExpr(plan, (n) => n.kind === "func" && VOLATILE_FUNCS.has(n.name));
+
+/** RAISE(IGNORE)。TRIGGER を動かした行の書込を、そこでやめて次の行へ進む (exec/dml.ts が受ける)。 */
+export class RaiseIgnore extends Error {}
 
 /** 接続 1 本の状態。SqlEngine が持ち、文の間は式の評価がここから読む。 */
 export class ConnectionState implements ConnectionView {

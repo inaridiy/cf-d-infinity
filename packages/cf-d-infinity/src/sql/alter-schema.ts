@@ -11,7 +11,7 @@
 //
 // MetaDO の `mutate` が、変更を重ねる相手の定義そのものに対して呼ぶ。Worker が古い写しから作った文面を送ることはない。
 
-import type { CatalogSnapshot, ColumnSchema, IndexSchema, TableSchema, ViewSchema } from "../contracts/phase1";
+import type { CatalogSnapshot, ColumnSchema, IndexSchema, TableSchema, TriggerSchema, ViewSchema } from "../contracts/phase1";
 import { SqlError, UnsupportedError } from "../errors";
 import { asciiFold } from "../value";
 import { bindCreateIndex, bindCreateTable } from "./binder-ddl";
@@ -19,11 +19,13 @@ import { QUERY_BINDER_HOOKS } from "./binder-query";
 import { BindState, type NameRecorder, type NameSource } from "./binder-scope";
 import type { Node } from "./parser";
 import { applyEdits, dropColumnText, nameNode, parseSchemaText, renameToken, type TextEdit } from "./schema-text";
+import { bindTriggerNames } from "./triggers";
 import { bindView } from "./views";
 
 export interface SchemaDefinitions {
   readonly tables: readonly TableSchema[];
   readonly views: readonly ViewSchema[];
+  readonly triggers: readonly TriggerSchema[];
 }
 
 const same = (a: string, b: string): boolean => asciiFold(a) === asciiFold(b);
@@ -115,6 +117,14 @@ function bindDefinitions(defs: SchemaDefinitions, tableId: number, when: string)
     };
     jobs.push({ rowid: view.schemaRowid, what: `view ${view.name}`, key: view, bind });
   }
+  for (const trigger of defs.triggers) {
+    const bind = (): BoundDefinition => {
+      const names = new Names();
+      bindTriggerNames(trigger, catalog, names);
+      return { names, derived: {} };
+    };
+    jobs.push({ rowid: trigger.schemaRowid, what: `trigger ${trigger.name}`, key: trigger, bind });
+  }
   const out = new Map<object, BoundDefinition>();
   for (const job of jobs.sort((a, b) => a.rowid - b.rowid)) {
     try {
@@ -143,6 +153,7 @@ function rewrite(
   const next: SchemaDefinitions = {
     tables: defs.tables.map((t) => (t === table ? { ...t, ...changed, sql: text(t, t.sql!), indexes } : t)),
     views: defs.views.map((v) => ({ ...v, sql: text(v, v.sql) })),
+    triggers: defs.triggers.map((t) => ({ ...t, sql: text(t, t.sql) })),
   };
   return validated(next, table.tableId, " after rename");
 }

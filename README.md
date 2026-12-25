@@ -161,7 +161,7 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   `P → L, R` split over the Service Binding, but automatic background split triggering by size or load is not wired yet
   (`DINF_INITIAL_ROUTES` can also pre-split the key space at first start).
 - **SQL that is refused**, always and with an `unsupported:` error:
-  - triggers, `TEMP` views, virtual tables other than the `fts5` subset (`rtree`, external-content/prefix `fts5` options, and other tokenizers such as `porter`), `ATTACH`, `TEMP` tables;
+  - `INSTEAD OF` and `TEMP` triggers, `TEMP` views, virtual tables other than the `fts5` subset (`rtree`, external-content/prefix `fts5` options, and other tokenizers such as `porter`), `ATTACH`, `TEMP` tables;
   - `FOREIGN KEY` constraints;
   - `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `UPDATE … FROM`;
   - `PRAGMA`s whose silent acceptance would mislead, such as `integrity_check` ([the table](docs/overview.md#schema-introspection-and-pragma)).
@@ -196,7 +196,7 @@ From the repository root:
 - `scripts/check.sh` runs every check before a change goes to `main`: typecheck, build, tests, the full
   sqllogictest set, and package checks for both packages.
 - `scripts/check.sh --quick` runs only the typecheck, the build and the tests.
-- `scripts/check.sh --models` adds the 197 formal-model checks in `specs/`, which need Java and Quint.
+- `scripts/check.sh --models` adds the 199 formal-model checks in `specs/`, which need Java and Quint.
 
 `scripts/nightly.sh` sweeps more seeds through the randomized tests. Checks run on the developer's machine; GitHub
 Actions runs only when started by hand.

@@ -224,7 +224,7 @@ describe("SQL E2E differential tests vs strict SqliteOracle", () => {
       "CREATE TEMP TABLE tmp (x INT)",
       "CREATE VIRTUAL TABLE vt USING rtree(id, minX, maxX)",
       "CREATE VIRTUAL TABLE vt USING fts5(x, tokenize='porter')",
-      "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END",
+      "CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END",
       "CREATE TEMP VIEW v AS SELECT * FROM t",
       "ATTACH DATABASE ':memory:' AS aux",
       "CREATE TABLE fk (a INT REFERENCES t(id))",

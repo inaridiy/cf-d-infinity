@@ -5,7 +5,7 @@
 // - `Date.now` / `new Date` / `Math.random` 等の非決定 API を一切使用しない。
 // - `nullif`・スカラー `min`/`max` は引数式から解決された照合順序 (`collation`) を厳密に尊重する。
 
-import { SqlError } from "../errors";
+import { ConstraintError, SqlError } from "../errors";
 import {
   INT64_MAX,
   INT64_MIN,
@@ -24,7 +24,7 @@ import {
   type SqlReal,
   type SqlValue,
 } from "../value";
-import { evalConnectionFunc } from "./connection-funcs";
+import { RaiseIgnore, evalConnectionFunc } from "./connection-funcs";
 import { TIME_FUNCS, evalTimeFunc } from "./datetime";
 import { JSON_SCALAR_FUNCS, PLAIN_TEXT_FUNC, evalJsonFunc, jsonFuncArity, withoutSubtype } from "./json";
 import { EMPTY_EVAL_CTX, comparisonAffinity, type EvalContext } from "./expr-ir";
@@ -825,6 +825,11 @@ export function evalScalarFunc(
     case "total_changes":
     case "last_insert_rowid":
       return evalConnectionFunc(name, args, ctx, castToInt64);
+    case "raise": {
+      if (args.length === 0) throw new RaiseIgnore();
+      const message = args[0]!;
+      throw new ConstraintError(message === null ? "" : castToTextValue(message));
+    }
 
     case "zeroblob": {
       const v = args[0]!;

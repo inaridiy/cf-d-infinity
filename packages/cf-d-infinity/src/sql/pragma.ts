@@ -339,8 +339,6 @@ const VALUE_PRAGMAS: Readonly<Record<string, ValuePragma>> = {
   fullfsync: constant(int(0), booleanNoop),
   checkpoint_fullfsync: constant(int(0), booleanNoop),
   automatic_index: constant(int(1), booleanNoop),
-  // TRIGGER がないので、再帰もない。
-  recursive_triggers: constant(int(0), booleanNoop),
   // スキーマの中で使える関数に、副作用のあるものはない。
   trusted_schema: constant(int(1), booleanNoop),
   // 効かないと答えや書込が変わる設定は、既定の側だけを受ける。
@@ -348,6 +346,7 @@ const VALUE_PRAGMAS: Readonly<Record<string, ValuePragma>> = {
   ignore_check_constraints: constant(int(0), OFF_ONLY),
   legacy_alter_table: constant(int(0), OFF_ONLY),
   query_only: constant(int(0), OFF_ONLY),
+  recursive_triggers: constant(int(0), OFF_ONLY),
   reverse_unordered_selects: constant(int(0), OFF_ONLY),
   writable_schema: constant(int(0), OFF_ONLY),
 };
