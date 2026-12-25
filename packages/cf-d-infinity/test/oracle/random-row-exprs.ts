@@ -55,19 +55,26 @@ export function rowExprGen(rng: SeededRng, columns: readonly string[]): RowExprG
   return { pick, value, col, term, computed, cond, type };
 }
 
-/** 表 t (先頭の列が 1〜6 の id、残りが columns) の行を書き換える文を 1 つ作る。 */
-export function randomWrite(rng: SeededRng, g: RowExprGen, columns: readonly string[], opts: { readonly excluded?: boolean } = {}): string {
+/** 表 t (先頭の列が 1〜maxId (既定 6) の id、残りが columns) の行を書き換える文を 1 つ作る。named なら INSERT に列の名前を書く。 */
+export function randomWrite(
+  rng: SeededRng,
+  g: RowExprGen,
+  columns: readonly string[],
+  opts: { readonly excluded?: boolean; readonly named?: boolean; readonly maxId?: number } = {},
+): string {
+  const id = () => rng.int(1, (opts.maxId ?? 6) + 1);
+  const into = opts.named ? `t (${["id", ...columns].join(", ")})` : "t";
   const or = () => g.pick(["", "", "OR IGNORE ", "OR REPLACE "]);
-  const row = () => `(${[rng.int(1, 7), ...columns.map(() => g.value())].join(", ")})`;
+  const row = () => `(${[id(), ...columns.map(() => g.value())].join(", ")})`;
   return g.pick([
-    () => `INSERT ${or()}INTO t VALUES ${Array.from({ length: rng.int(1, 4) }, row).join(", ")}`,
-    () => `INSERT ${or()}INTO t VALUES ${row()}`,
+    () => `INSERT ${or()}INTO ${into} VALUES ${Array.from({ length: rng.int(1, 4) }, row).join(", ")}`,
+    () => `INSERT ${or()}INTO ${into} VALUES ${row()}`,
     () => {
       // 別の列に入れる `SET c = excluded.a` は書かない。rowid で衝突したとき、SQLite の excluded.a には親和性がまだ掛かっていない。
       const c = g.pick(columns);
-      return `INSERT INTO t VALUES ${row()} ON CONFLICT DO ${g.pick(["NOTHING", `UPDATE SET ${c} = ${g.pick([opts.excluded === false ? g.value() : `excluded.${c}`, g.value()])}`])}`;
+      return `INSERT INTO ${into} VALUES ${row()} ON CONFLICT DO ${g.pick(["NOTHING", `UPDATE SET ${c} = ${g.pick([opts.excluded === false ? g.value() : `excluded.${c}`, g.value()])}`])}`;
     },
-    () => `UPDATE ${or()}t SET ${g.pick(columns)} = ${g.term()} WHERE id = ${rng.int(1, 7)}`,
-    () => `DELETE FROM t WHERE id = ${rng.int(1, 7)}`,
+    () => `UPDATE ${or()}t SET ${g.pick(columns)} = ${g.term()} WHERE id = ${id()}`,
+    () => `DELETE FROM t WHERE id = ${id()}`,
   ])();
 }

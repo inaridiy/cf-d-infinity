@@ -159,7 +159,7 @@ bug. Adding the missing switches is open work.
 | `q5_red_null_collides` | `lookupMatchesScan` | same `Acid 3` case (six NULL values coexist, and every row has its `u` key) |
 | `q5_red_forgot_old_index_delete` | `lookupMatchesScan` | `online-ddl-chaos` (`UPDATE` and primary-key moves on indexed tables; index lookups are compared with full scans, and index entries with rows, at one snapshot) |
 | `q5_red_non_atomic_commit` | `indexConsistent` | same `Acid 3` case (`u` entries and rows match one to one across Regions); `split-chaos` (ledger rows and `g`/`u` entries audited at one snapshot) |
-| `q6_red_fuzzy_sst_wrong_start_seq` | `snapshotEquivalence` | `q6-q8-mpp-replays` › `seed %i: 書込と GC の中で作った .sst からも、固定した全ての時刻が Region の版と一致する` |
+| `q6_red_fuzzy_sst_wrong_start_seq` | `snapshotEquivalence` | `q6-q8-mpp-replays` › `seed %i: 書込・GC・索引と列の変更の中で作った .sst からも、固定した全ての時刻が、索引を含めて Region の版と一致する` |
 | `q9_red_reuse_rolled_back_id` | `atomicSchemaAndData` | `q9-txn-staged-ddl-replays` › `条件 5: 先書きした行が残っているうちに次の DDL が始まっても、同じ tableId は渡らない`, `ROLLBACK すれば何も残らず、次の取引は別の tableId を受け取る`, `SAVEPOINT へ戻して消した表の番号は、その後に DDL がないまま確定しても使い回さない` |
 | `q9_red_late_staged_write` | `cleanRollback` | `q9-txn-staged-ddl-replays` › `条件 6: 中止を記録した Region は、遅れて届いた先書きを断る。確定した後の再送も二重に適用しない` |
 | `q10_red_forgot_old_posting_delete` | `postingsConsistent` | `fts5-bm25` › `enforces Q10 concurrency, atomicity, DROP sweep across split, and staged DDL cleanup` |
@@ -193,6 +193,7 @@ load. These are not replays of a counterexample. They confirm that a randomized 
 | `online-ddl-chaos` | `twoStepEpochDrift`, `backfillClobbersDelete`; with triggers, generated columns, expression and partial indexes and column changes: `backfillClobbersDelete`, `lostConcurrentWrite` |
 | `q4-unique-online-replays` (chaos) | `uniqueBackfillMissesDup` |
 | `q6-q8-mpp-replays` (chaos) | `skipUnflushedTail`, `tombstoneIgnoredInMerge`, `doubleCountRetry` |
+| `q6-q8-mpp-replays` (table features) | `skipUnflushedTail`, `tombstoneIgnoredInMerge`, and three corrupted plans: no default for an added column, `VIRTUAL` columns not computed, slots of dropped columns closed up |
 | `q9-txn-staged-ddl-replays` (chaos) | `lostConcurrentWrite`, `leakUncommittedDdl` |
 | `distributed-sql-concurrent` | `readThroughIntent`, `refreshIgnoresIntent`, `noReadIntent`, `noEmptyCheck` |
 | `elle-kv` | `skipUncertaintyRefresh`, `hlcAheadOfWall`, `refreshIgnoresIntent`, `refreshNoClock` (also while the schema of another table keeps changing) |
