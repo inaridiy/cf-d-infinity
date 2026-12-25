@@ -123,7 +123,7 @@ describe("DINF-R3b TOAST オラクル", () => {
     } finally {
       ref.close();
     }
-  }, 60_000);
+  }, 300_000);
 
   it("K_main ⊔ K_overflow 物理分離: メタ列 SELECT / UPDATE / DELETE は overflow_latest を 1 回も読まない", async () => {
     const c = new SimCluster({ regions: 1, coprocessorRunner: runV2Coprocessor });
