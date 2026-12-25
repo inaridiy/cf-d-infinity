@@ -78,7 +78,7 @@ const READS: readonly Read[] = [
   // 大きい値。
   ["SELECT id, length(body) FROM big ORDER BY id", 400],
   ["SELECT g, count(*), sum(length(body)) FROM big GROUP BY g", 400],
-  // 自動採番の値は比べない (取り消した取引の番号を飛ばす。test/open/rowid-after-rollback.test.ts)。
+  // 自動採番の値は比べない (取り消した取引の番号を飛ばす。test/rowid-numbers.test.ts)。
   ["SELECT what FROM log ORDER BY what", 400],
 ];
 
@@ -123,7 +123,7 @@ describe("取引が書いた後の読取", () => {
           bed.sqlite(sql, "txn");
         }
         const staged = bed.staged();
-        expect(staged.keys).toBeGreaterThan(0);
+        expect(staged.keys.length).toBeGreaterThan(0);
         for (const [sql, rows] of READS) {
           const got = await read(sql);
           const alone = before.get(sql)!;
@@ -131,7 +131,7 @@ describe("取引が書いた後の読取", () => {
           expect(got.methods, sql).not.toMatch(/\bscan×/);
           expect(got.rpcs, `${sql}: ${alone.methods} → ${got.methods}`).toBeLessThanOrEqual(alone.rpcs + 1);
           // 読む行は、書く前の行 + 書いた鍵の数まで (slot の頭出しの揺れに 64 行)。表の大きさに依らない読取は、上限も超えない。
-          expect(got.rows, sql).toBeLessThanOrEqual(alone.rows + staged.keys + 64);
+          expect(got.rows, sql).toBeLessThanOrEqual(alone.rows + staged.keys.length + 64);
           expect(alone.rows, sql).toBeLessThanOrEqual(rows);
           expect(got.excludeBytes, sql).toBeLessThanOrEqual(Math.min(EXCLUDE_MAX_BYTES, staged.bytes));
         }
@@ -149,7 +149,7 @@ describe("取引が書いた後の読取", () => {
         await bed.measure(sql, "txn");
         bed.sqlite(sql, "txn");
       }
-      expect(bed.staged().keys).toBeGreaterThan(EXCLUDE_MAX_KEYS);
+      expect(bed.staged().keys.length).toBeGreaterThan(EXCLUDE_MAX_KEYS);
       // 表の全部を読む文は、書いた鍵が上限を超えているので、一覧を送らずに Worker が読む。
       for (const sql of ["SELECT id, v FROM p ORDER BY id DESC LIMIT 5", "SELECT count(*), sum(v), max(w) FROM p", "SELECT g, count(*) FROM p GROUP BY g", "SELECT max(id) FROM p"]) {
         const got = await read(sql);

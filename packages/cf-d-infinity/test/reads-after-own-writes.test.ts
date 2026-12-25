@@ -2,14 +2,14 @@
 //
 // 取引の確定していない書込が読む範囲に掛かると、Region はその書込を知らない。Region には書いた鍵を読み飛ばさせ (計画の
 // excludeKeys)、Worker が自分の書いた行に同じ条件・式・集約・上位 n 件を当てて、Region の答えに足す (operators.ts の
-// ownWritesUnder)。押し下げは止めない。生成した文で、次を確かめる。比べる相手は、取引を確定した後の同じデータで、同じ文を
-// 単独に流したとき:
+// ownWritesUnder)。押し下げは止めない。生成した文で、次を確かめる。比べる相手は、取引を確定した後の同じデータと、そこから
+// 書いた鍵を消したデータ (Region が読むのはこれ) とに、同じ文を単独で流したときの、大きい方:
 // - 読む行は、単独のときの行 + 取引が書いた鍵の数まで
 // - RPC は、単独のときを超えない
 // - 読み飛ばす鍵の一覧は、1 回の要求で 256 KiB まで
 // - 答えは、同じ取引を流した SQLite と同じ
-// 決まった形 (鍵の形、書込の種類、上限を超えたとき) は test/own-writes-pushdown.test.ts。途中で止まる走査の 2 つの形は、まだ
-// 単独のときより多く読む (test/cost/oracle.ts の KNOWN_OWN_WRITES、再現は test/open/own-writes-early-stop.test.ts)。
+// 決まった形 (鍵の形、書込の種類、上限を超えたとき) は test/own-writes-pushdown.test.ts。索引の順に流して Worker が止める走査は、まだ
+// 単独のときより費用が増える (test/cost/oracle.ts の KNOWN_OWN_WRITES、再現は test/open/own-writes-early-stop.test.ts)。
 //
 //   node scripts/sweep.mjs test/reads-after-own-writes.test.ts 1 40
 

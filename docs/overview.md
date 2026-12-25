@@ -996,8 +996,9 @@ The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI
   match half the rows, one in a hundred, and none.
   The same generator checks reads after the transaction's own writes (`test/reads-after-own-writes.test.ts`): after a
   few inserts, updates and deletes, every `SELECT` must return what SQLite returns, read no more rows than the same
-  statement alone on the committed data plus the keys written, send no more RPCs, and send at most 256 KiB of written
-  keys per request. `test/own-writes-pushdown.test.ts` fixes the kinds of writes (key updates, explicit rowids,
+  statement alone plus the keys written, send no more RPCs, and send at most 256 KiB of written keys per request.
+  "Alone" is the larger of two runs: on the committed data, and on that data without the written keys, which is what the
+  Regions see (an `EXISTS` that only the transaction's own rows satisfy finds nothing there and reads to the end). `test/own-writes-pushdown.test.ts` fixes the kinds of writes (key updates, explicit rowids,
   `OR REPLACE`, savepoints, triggers, large values, partial and expression indexes), and `test/key-order-serial.test.ts`
   runs write-then-read transactions concurrently and replays them on SQLite in commit order.
 - **Round trips.** An ORM awaits each statement, so an interactive transaction takes (statements) × (sequential RPC
