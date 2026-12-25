@@ -576,10 +576,12 @@ function isFtsBareChar(cp: number): boolean {
 }
 
 function isFtsSpace(cp: number): boolean {
-  return cp === 0x20 || cp === 0x09 || cp === 0x0a || cp === 0x0d || cp === 0x0c || cp === 0x0b;
+  return cp === 0x20 || cp === 0x09 || cp === 0x0a || cp === 0x0d;
 }
 
-function lexFtsQuery(src: string): FtsLexToken[] {
+function lexFtsQuery(query: string): FtsLexToken[] {
+  // SQLite は問い合わせを C の文字列として読むので、NUL から後ろは無い。
+  const src = query.split("\0")[0]!;
   const out: FtsLexToken[] = [];
   let i = 0;
   while (i < src.length) {
@@ -635,7 +637,8 @@ function lexFtsQuery(src: string): FtsLexToken[] {
         i += c > 0xffff ? 2 : 1;
       }
       const text = src.slice(start, i);
-      if (text === "AND" || text === "OR" || text === "NOT" || text === "NEAR") {
+      // NEAR は、括弧が続くときだけ演算子になる。
+      if (text === "AND" || text === "OR" || text === "NOT" || (text === "NEAR" && /^[ \t\n\r]*\(/.test(src.slice(i)))) {
         out.push({ kind: text, text });
       } else {
         out.push({ kind: "str", text });
@@ -737,6 +740,7 @@ export function parseFtsQuery(
     // 括弧で囲んだ式は暗黙隣接の要素になれない (`(a OR b) c`・`a (b OR c)` は構文エラー)。
     while (canStartCnearset(peek())) {
       const item = parseCnearset(mask);
+      if (item.isParenGroup) throw syntaxErr("(");
       items.push(item.node);
     }
     const nonEmpty = items.filter((n) => n.kind !== "empty");
@@ -797,7 +801,7 @@ export function parseFtsQuery(
       next();
       next();
       const phrases: FtsPhraseNode[] = [];
-      if (peek().kind === ")") throw syntaxErr(")");
+      if (!isStringish(peek())) throw syntaxErr(peek().text);
       while (peek().kind !== "," && peek().kind !== ")" && peek().kind !== "eof") {
         const p = parsePhrase(mask, false);
         if (p.kind === "phrase") phrases.push(p);
@@ -839,11 +843,10 @@ export function parseFtsQuery(
         next();
         hasStar = true;
       }
-      const toks: Uint8Array[] = [];
-      ftsTokenizerOf(fts).tokenize(utf8Encoder.encode(t.text), (term) => toks.push(term));
-      for (let i = 0; i < toks.length; i++) {
-        specs.push(makeTokenSpec(toks[i]!, hasStar && i === toks.length - 1));
-      }
+      ftsTokenizerOf(fts).tokenize(utf8Encoder.encode(t.text), (term) => specs.push(makeTokenSpec(term, false)));
+      // 足した文字列に語が無くても、`*` の有無は句の最後の語に付く (`one* + ""` は前方一致ではない)。
+      const last = specs.pop();
+      if (last) specs.push(makeTokenSpec(last.termUtf8, hasStar));
     };
     appendAtom();
     while (peek().kind === "+") {
