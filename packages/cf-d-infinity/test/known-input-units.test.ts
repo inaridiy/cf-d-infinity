@@ -301,3 +301,37 @@ it("陰性対照: 成否の分からない COMMIT をやり直すと、2 度の�
   }
   throw Error("not caught");
 }, 60_000);
+
+// 起動時に CREATE … IF NOT EXISTS を流すアプリは、新しい版を出した直後に、全ての isolate が同じ移行を同時に流す。
+it.each(["batch", "exec", "1 文ずつ"])("全ての接続が起動時に同じ移行を同時に流しても、どれも成功する: %s", async (how) => {
+  const c: Cluster = new SimCluster<V2CoprocessorPlan>({ seed: 1, regions: 2, coprocessorRunner: runV2Coprocessor, maxDelayMs: 20 });
+  clusters.push(c);
+  const migration = [
+    ...[1, 2, 3, 4].flatMap((i) => [
+      `CREATE TABLE IF NOT EXISTS a${i} (id INTEGER PRIMARY KEY, k TEXT, v INT)`,
+      `CREATE INDEX IF NOT EXISTS a${i}_k ON a${i} (k)`,
+    ]),
+    "INSERT OR IGNORE INTO a1 VALUES (1, 'x', 1)",
+  ];
+  const connect = () => new D1Database(new EngineExecutor(c.newWorker(), { runtime: c.rt }));
+  await c.run(
+    (async () => {
+      const outcomes = await Promise.all(
+        Array.from({ length: CLIENTS }, async () => {
+          const db = connect();
+          try {
+            if (how === "batch") await db.batch(migration.map((sql) => db.prepare(sql)));
+            else if (how === "exec") await db.exec(migration.join(";\n"));
+            else for (const sql of migration) await db.prepare(sql).run();
+            return "ok";
+          } catch (e) {
+            return errorCode(e);
+          }
+        }),
+      );
+      expect(outcomes).toEqual(outcomes.map(() => "ok"));
+      const row = await connect().prepare("SELECT (SELECT count(*) FROM sqlite_master) AS objects, (SELECT count(*) FROM a1) AS n").first();
+      expect(row).toEqual({ objects: 8, n: 1 });
+    })(),
+  );
+}, 60_000);
