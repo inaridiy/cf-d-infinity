@@ -25,6 +25,7 @@ import { KEYSPACE_START, KEYSPACE_END } from "../contracts/phase1";
 import { ConstraintError, ResourceLimitError, SqlError } from "../errors";
 import { collectColRefs } from "../sql/expr";
 import { checkPasses, rowExprContext } from "../sql/row-expr";
+import { fitsStrictType } from "../sql/strict";
 import type { SqlValue } from "../value";
 
 export const wholeSpace = { startKey: KEYSPACE_START, endKey: KEYSPACE_END };
@@ -135,7 +136,8 @@ export function tableSpans(tableId: number): KeySpan[] {
 export async function verifyAddedColumn(tx: TxnHandle, next: CatalogSnapshot, op: CatalogDdlMutation, nowMs: number): Promise<void> {
   if (op.kind !== "add_column" || !op.verifyRows) return;
   const table = next.tablesById.get(op.boundTo!.tableId)!;
-  const added = op.column.generated && op.column.notNull ? op.boundTo!.slotCount : undefined;
+  const { notNull, declaredType } = op.column;
+  const added = op.column.generated && (notNull || table.strict) ? op.boundTo!.slotCount : undefined;
   const refs = new Set<number>(added === undefined ? [] : [added]);
   for (const check of op.checks ?? []) collectColRefs(check.expr, refs);
   const stored = storedSlotsFor(table, [...refs]);
@@ -147,7 +149,10 @@ export async function verifyAddedColumn(tx: TxnHandle, next: CatalogSnapshot, op
     );
     const slots = fillVirtualColumns(table, raw as SqlValue[], refs);
     // 文言と種類は SQLite (sqlite3AlterFinishAddColumn) に揃える。制約の名前は出ない。
-    if (added !== undefined && slots[added] === null) throw new SqlError("NOT NULL constraint failed");
+    if (added !== undefined) {
+      if (notNull && slots[added] === null) throw new SqlError("NOT NULL constraint failed");
+      if (table.strict && !fitsStrictType(declaredType, slots[added]!)) throw new ConstraintError("constraint failed");
+    }
     if (op.checks?.some((c) => !checkPasses(c, slots, ctx))) throw new SqlError("CHECK constraint failed");
   }
 }

@@ -603,6 +603,7 @@ export class InMemTxnClient implements TxnClient {
             defaultValue,
             ...(spec.defaultExpr ? { defaultExpr: spec.defaultExpr } : {}),
             ...(spec.generated ? { generated: spec.generated } : {}),
+            ...(spec.notNullConflict ? { notNullConflict: spec.notNullConflict } : {}),
           });
         }
 
@@ -644,6 +645,7 @@ export class InMemTxnClient implements TxnClient {
             origin: u.origin ?? "unique_constraint",
             state: "public",
             keyColumns,
+            ...(u.onConflict ? { onConflict: u.onConflict } : {}),
           };
           indexes.push(idxSchema);
         }
@@ -658,6 +660,8 @@ export class InMemTxnClient implements TxnClient {
           indexes,
           ...(ddlOp.pkConstraintOrder !== undefined ? { pkConstraintOrder: ddlOp.pkConstraintOrder } : {}),
           ...(ddlOp.checks?.length ? { checks: ddlOp.checks } : {}),
+          ...(ddlOp.pkOnConflict ? { pkOnConflict: ddlOp.pkOnConflict } : {}),
+          ...(ddlOp.strict ? { strict: true } : {}),
           ...(ddlOp.fts !== undefined ? { fts: ddlOp.fts } : {}),
         };
         this.tablesById.set(tableId, tableSchema);
@@ -769,6 +773,7 @@ export class InMemTxnClient implements TxnClient {
           notNull: ddlOp.column.notNull,
           defaultValue,
           ...(ddlOp.column.generated ? { generated: ddlOp.column.generated } : {}),
+          ...(ddlOp.column.notNullConflict ? { notNullConflict: ddlOp.column.notNullConflict } : {}),
         };
         const newSlot: PhysicalSlotSchema = {
           slotIndex,

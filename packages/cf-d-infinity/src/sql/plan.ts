@@ -9,6 +9,7 @@
 import type { ColumnType } from "../batch";
 import type { SortDirection } from "../codec/key";
 import type {
+  ConflictAction,
   CatalogDdlMutation,
   ColumnSchema,
   CoprocessorPlanBase,
@@ -166,7 +167,7 @@ export interface HashKeyAffinity {
   readonly left: Affinity | null;
   readonly right: Affinity | null;
 }
-export type ConflictAction = "ABORT" | "IGNORE" | "REPLACE";
+export type { ConflictAction };
 
 // ---- 2. 論理計画 IR (LogicalPlan) ----
 
@@ -567,7 +568,8 @@ export interface BoundInsertStmt {
   readonly defaultValues: boolean;
   /** defaultValues=false のときの供給元クエリ (VALUES または SELECT)。 */
   readonly source?: LogicalPlan;
-  readonly conflictAction: ConflictAction;
+  /** 文の OR 句。書かなければ undefined で、制約ごとの ON CONFLICT 句 (なければ ABORT) に従う。 */
+  readonly conflictAction?: ConflictAction;
   readonly upserts: readonly BoundUpsertClause[];
   readonly returning?: BoundReturningSpec;
 }
@@ -576,7 +578,8 @@ export interface BoundUpdateStmt {
   readonly kind: "update";
   readonly table: TableSchema;
   readonly alias: string;
-  readonly conflictAction: ConflictAction;
+  /** 文の OR 句。書かなければ undefined で、制約ごとの ON CONFLICT 句 (なければ ABORT) に従う。 */
+  readonly conflictAction?: ConflictAction;
   readonly assignments: readonly BoundAssignment[];
   readonly where?: BoundExpr;
   readonly orderBy?: readonly OrderByItem[];

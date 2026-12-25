@@ -132,6 +132,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
           origin,
           state: "public",
           keyColumns: resolveIndexColumns(columns, index.columns),
+          ...(index.onConflict ? { onConflict: index.onConflict } : {}),
         });
       }
       tables.push({
@@ -144,6 +145,8 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
         indexes,
         ...(op.pkConstraintOrder !== undefined ? { pkConstraintOrder: op.pkConstraintOrder } : {}),
         ...(op.checks?.length ? { checks: op.checks } : {}),
+        ...(op.pkOnConflict ? { pkOnConflict: op.pkOnConflict } : {}),
+        ...(op.strict ? { strict: true } : {}),
         ...(op.fts !== undefined ? { fts: op.fts } : {}),
       });
       break;

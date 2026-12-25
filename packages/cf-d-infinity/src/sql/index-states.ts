@@ -14,7 +14,7 @@
 // Q4 の `publicIndexExact` が要る条件: 削除は索引エントリがまだ無くても墓標を書く。backfill (時刻 S の版) が
 // S より新しい墓標に負けることで、backfill 適用前に消えた行のエントリが書き戻されない。
 
-import type { IndexSchema } from "../contracts/phase1";
+import type { ConflictAction, IndexSchema } from "../contracts/phase1";
 
 /** 索引を問い合わせ計画 (IndexScan / IndexLookup) と ON CONFLICT 対象の解決に使えるか。`public` のときだけ。 */
 export function indexVisibleToQueries(index: IndexSchema): boolean {
@@ -34,4 +34,13 @@ export function indexMaintainsPuts(index: IndexSchema): boolean {
 /** 一意索引の衝突検査を行うか。エントリを書く段階 (`write_only` 以降) だけ。`delete_only` は未投入なので検査しない。 */
 export function indexEnforcesUnique(index: IndexSchema): boolean {
   return index.kind === "unique" && indexMaintainsPuts(index);
+}
+
+/**
+ * 作った順に並んだ一意性の制約を、SQLite の索引リストの順にする: 作った順の逆で、`ON CONFLICT REPLACE` を持つものは最後
+ * (sqlite3CreateIndex)。検査の順も PRAGMA index_list の順もこれになる。
+ */
+export function constraintListOrder<T extends { readonly onConflict?: ConflictAction }>(created: readonly T[]): T[] {
+  const newestFirst = [...created].reverse();
+  return [...newestFirst.filter((c) => c.onConflict !== "REPLACE"), ...newestFirst.filter((c) => c.onConflict === "REPLACE")];
 }

@@ -7,13 +7,14 @@
 // - `binder-dml.ts`: INSERT / UPSERT / UPDATE / DELETE / RETURNING
 // - このファイル: 文の振り分けと、ORM が使う PRAGMA (カタログの写しから作る読取の問い合わせ)
 
-import { EXPR_COLUMN_ID, type CatalogSnapshot, type IndexColumnSpec, type IndexSchema, type TableSchema } from "../contracts/phase1";
+import { type ConflictAction, EXPR_COLUMN_ID, type CatalogSnapshot, type IndexColumnSpec, type IndexSchema, type TableSchema } from "../contracts/phase1";
 import { SqlError, UnsupportedError } from "../errors";
 import { asciiFold, formatSqliteReal, sqlInt, sqlNull, sqlText, type SqlValue } from "../value";
 import { bindAlterTable, bindCreateIndex, bindCreateTable } from "./binder-ddl";
 import { bindDeleteStmt, bindInsertStmt, bindUpdateStmt } from "./binder-dml";
 import { QUERY_BINDER_HOOKS, bindQueryNode } from "./binder-query";
 import { BindState, MAX_PARAM_INDEX, unwrapSchemaObject } from "./binder-scope";
+import { constraintListOrder } from "./index-states";
 import { parseSql, type Node } from "./parser";
 import type { LogicalPlan, OutputColumn, BoundStatement } from "./plan";
 
@@ -274,6 +275,7 @@ interface PragmaIndex {
   readonly unique: boolean;
   readonly origin: "c" | "u" | "pk";
   readonly partial: boolean;
+  readonly onConflict?: ConflictAction;
   readonly keyColumns: readonly IndexColumnSpec[];
 }
 
@@ -289,11 +291,12 @@ function indexesInCreationOrder(table: TableSchema): PragmaIndex[] {
     unique: i.kind === "unique",
     origin: i.origin === "pk" ? "pk" : i.origin === "unique_constraint" ? "u" : "c",
     partial: i.whereExpr !== undefined,
+    onConflict: i.onConflict,
     keyColumns: i.keyColumns,
   });
   const out: (PragmaIndex | null)[] = table.indexes.map((i) => (i.state === "public" ? of(i) : null));
   if (table.rowidMode === "without_rowid") {
-    const pk: PragmaIndex = { name: withoutRowidPkName(table), unique: true, origin: "pk", partial: false, keyColumns: table.pkColumns };
+    const pk: PragmaIndex = { name: withoutRowidPkName(table), unique: true, origin: "pk", partial: false, onConflict: table.pkOnConflict, keyColumns: table.pkColumns };
     out.splice(Math.min(table.pkConstraintOrder ?? 0, out.length), 0, pk);
   }
   return out.filter((i): i is PragmaIndex => i !== null);
@@ -317,8 +320,7 @@ function tableInfoRows(table: TableSchema, extended: boolean): PragmaCell[][] {
 }
 
 function indexListRows(table: TableSchema): PragmaCell[][] {
-  return indexesInCreationOrder(table)
-    .reverse()
+  return constraintListOrder(indexesInCreationOrder(table))
     .map((i, seq) => [sqlInt(BigInt(seq)), sqlText(i.name), sqlInt(i.unique ? 1n : 0n), sqlText(i.origin), sqlInt(i.partial ? 1n : 0n)]);
 }
 

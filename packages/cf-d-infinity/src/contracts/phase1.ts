@@ -44,6 +44,9 @@ export type IndexKind = "local" | "global" | "unique";
 export type IndexOrigin = "user" | "pk" | "unique_constraint";
 export type SchemaState = "absent" | "delete_only" | "write_only" | "reorg" | "public";
 
+/** 制約を満たさない行の扱い。文の OR 句と、制約の ON CONFLICT 句に書ける。 */
+export type ConflictAction = "ABORT" | "IGNORE" | "REPLACE";
+
 /** 時刻に依る DEFAULT (`CURRENT_TIMESTAMP`・`(unixepoch())` など)。INSERT のたびに、文の時刻で評価する。 */
 export interface DefaultExprSpec {
   readonly expr: BoundExpr;
@@ -87,6 +90,7 @@ export interface ColumnSchema {
   readonly defaultValue: SqlValue; // 列の affinity 適用済み正規化値 (ADD COLUMN 時の旧行補完にもそのまま使う)
   readonly defaultExpr?: DefaultExprSpec; // あれば defaultValue は NULL (ADD COLUMN では付けられない)
   readonly generated?: GeneratedColumnSpec; // あれば defaultValue は NULL
+  readonly notNullConflict?: ConflictAction; // `NOT NULL ON CONFLICT ...`。省けば ABORT
 }
 
 export interface PhysicalSlotSchema {
@@ -121,6 +125,8 @@ export interface IndexSchema {
   readonly whereExpr?: BoundExpr;
   /** `whereExpr` の、書いたままの文面。この項目ができる前に作った索引にはない。 */
   readonly whereText?: string;
+  /** `UNIQUE` / `PRIMARY KEY` の `ON CONFLICT` 句。省けば ABORT。 */
+  readonly onConflict?: ConflictAction;
 }
 
 export interface FtsTableSpec {
@@ -152,6 +158,9 @@ export interface TableSchema {
    */
   readonly pkConstraintOrder?: number;
   readonly checks?: readonly CheckConstraintSpec[];
+  /** d/ キーになる主キー (INTEGER PRIMARY KEY と WITHOUT ROWID) の `ON CONFLICT` 句。省けば ABORT。 */
+  readonly pkOnConflict?: ConflictAction;
+  readonly strict?: boolean;
 }
 
 export interface CatalogSnapshot {
@@ -172,6 +181,7 @@ export interface NewColumnSpec {
   readonly defaultValue: SqlValue;
   readonly defaultExpr?: DefaultExprSpec;
   readonly generated?: GeneratedColumnSpec;
+  readonly notNullConflict?: ConflictAction;
 }
 
 /** 主キーと UNIQUE 制約の列。式は書けない。 */
@@ -192,6 +202,7 @@ export interface NewInlineIndexSpec {
   readonly kind: IndexKind;
   readonly origin?: IndexOrigin;
   readonly columns: readonly NewKeyColumnRef[];
+  readonly onConflict?: ConflictAction;
 }
 
 export type CatalogDdlMutation =
@@ -207,6 +218,8 @@ export type CatalogDdlMutation =
       /** WITHOUT ROWID 表のときだけ: `uniqueIndexes` のうち主キーより先に作られる数 (`TableSchema.pkConstraintOrder`)。 */
       readonly pkConstraintOrder?: number;
       readonly checks?: readonly CheckConstraintSpec[];
+      readonly pkOnConflict?: ConflictAction;
+      readonly strict?: boolean;
       /** FTS5 仮想表のときだけ設定される。 */
       readonly fts?: FtsTableSpec;
     }

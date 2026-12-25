@@ -257,9 +257,9 @@ export function parseNumberLiteralText(rawText: string, negated = false): SqlVal
 export function parseConflictAction(
   orActionNode: Node | undefined,
   isReplaceStmt = false,
-): ConflictAction {
+): ConflictAction | undefined {
   if (isReplaceStmt) return "REPLACE";
-  if (!orActionNode) return "ABORT";
+  if (!orActionNode) return undefined;
   const kw = String(orActionNode.actionKw?.name ?? "").toUpperCase();
   switch (kw) {
     case "ABORT":
@@ -276,16 +276,16 @@ export function parseConflictAction(
   }
 }
 
-export function rejectUnsupportedConstraintOnConflict(clauses: readonly Node[] | undefined): void {
-  if (!clauses || clauses.length === 0) return;
-  for (const cl of clauses) {
-    if (cl.type === "on_conflict_clause") {
-      const res = String(cl.resolutionKw?.name ?? "").toUpperCase();
-      if (res !== "ABORT") {
-        throw new UnsupportedError(`column/table constraint ON CONFLICT ${res}`);
-      }
-    }
-  }
+/**
+ * 制約の ON CONFLICT 句。書いていなければ undefined。FAIL は失敗した文の途中までを残し、ROLLBACK は利用者の取引ごと終わらせるので、
+ * 文の OR 句と同じく形で断る。
+ */
+export function parseConstraintConflict(clauses: readonly Node[] | undefined): ConflictAction | undefined {
+  const clause = clauses?.find((cl) => cl.type === "on_conflict_clause");
+  if (!clause) return undefined;
+  const action = String(clause.resolutionKw?.name ?? "").toUpperCase();
+  if (action === "ABORT" || action === "IGNORE" || action === "REPLACE") return action;
+  throw new UnsupportedError(`column/table constraint ON CONFLICT ${action}`);
 }
 
 export function defaultColumnNameForAst(node: Node): string {
