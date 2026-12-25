@@ -104,8 +104,8 @@ export class Scanner {
       else if (c === 45 && src.charCodeAt(i + 1) === 45) {
         const e = src.indexOf("\n", i);
         i = e < 0 ? n : e;
-      } else if (c === 47 && src.charCodeAt(i + 1) === 42) {
-        // 閉じていない注釈は、SQLite と同じく、文の終わりまでを注釈として読む。
+      } else if (c === 47 && src.charCodeAt(i + 1) === 42 && i + 2 < n) {
+        // 閉じていない注釈は、SQLite と同じく、文の終わりまでを注釈として読む。文が開始の記号で終わるなら、演算子として読む。
         const e = src.indexOf("*/", i + 2);
         i = e < 0 ? n : e + 2;
       } else break;
@@ -216,4 +216,21 @@ export function unquote(text: string): string {
   const q = text[0]!;
   if (q === "[") return text.slice(1, -1);
   return text.slice(1, -1).replaceAll(q + q, q);
+}
+
+/**
+ * SQLite の sqlite3Dequote。引用符で始まる文面なら、対になる引用符までの中身だけを返し、その後ろは捨てる。引用符で始まら
+ * なければそのまま返す。
+ */
+export function dequoteLeading(text: string): string {
+  const open = text[0];
+  if (open !== "'" && open !== '"' && open !== "`" && open !== "[") return text;
+  const q = open === "[" ? "]" : open;
+  let out = "";
+  for (let i = 1; i < text.length; i++) {
+    if (text[i] !== q) out += text[i]!;
+    else if (text[i + 1] === q) out += text[i++]!;
+    else break;
+  }
+  return out;
 }

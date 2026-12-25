@@ -5,22 +5,25 @@
 // `disableOptimizations: true` を渡すと全パスを無効化し、全表走査 + NestedLoopJoin の素朴な物理計画を
 // 出力する (最適化等価性テストでオラクル突合に使う)。
 
+import { canEvalOnRegion } from "./connection-funcs";
 import type { ColumnType } from "../batch";
 import type { Affinity, Collation } from "../value";
 import {
+  aggCallExprs,
   collectColRefs,
   exprAffinity,
   exprContainsSubquery,
   exprHasOuterRef,
   isDecomposableAgg,
+  mapAggCallExprs,
   mapExpr,
   remapExprCols,
   resolveComparisonCollation,
-  type BoundAggCall,
   type BoundExpr,
 } from "./expr";
 import {
   mapWindowCallExprs,
+  readsFtsIndex,
   type LogicalPlan,
   type OrderByItem,
   type OutputColumn,
@@ -34,16 +37,12 @@ import {
   splitConjuncts,
   type OptimizeOptions,
 } from "./optimizer-logical";
-import { selectAccessPathForScan, selectLookupAccessForJoin } from "./optimizer-spans";
+import { indexKeySpecs, selectAccessPathForScan, selectLookupAccessForJoin } from "./optimizer-spans";
 
 // ---- Pass 5: 物理プラン生成 + HashJoin + TopN 融合 + Coprocessor 押し下げ ----
 
 function columnTypesForSchema(schema: readonly OutputColumn[]): ColumnType[] {
   return schema.map(() => "mixed");
-}
-
-function isFtsLogicalScan(scan: Extract<LogicalPlan, { kind: "scan" }>): boolean {
-  return (scan.ftsMatches && scan.ftsMatches.length > 0) || scan.columns.some((c) => c.ftsScore !== undefined);
 }
 
 /**
@@ -96,78 +95,103 @@ function tryPushFtsScoreOrder(
   }
 }
 
+/** 入力の列そのものを並べ替えの鍵にする ORDER BY の項。 */
+interface ColumnOrder {
+  readonly colIdx: number;
+  readonly dir: OrderByItem["dir"];
+  readonly collation: Collation;
+}
+
+/** ORDER BY の先頭から続く、索引の順で表せる項 (列の参照で、NULL の位置が既定のもの)。 */
+function columnOrderPrefix(orderBy: readonly OrderByItem[]): ColumnOrder[] {
+  const out: ColumnOrder[] = [];
+  for (const { expr, dir, collation, nulls } of orderBy) {
+    if (expr.kind !== "col" || (expr.outerDepth ?? 0) !== 0) break;
+    // Memcomparable キー符号化は ASC で NULL 先頭 (`0x00`)、DESC (または reverse) で NULL 末尾になる (SQLite 既定と同一)。
+    if ((dir === "ASC" && nulls === "LAST") || (dir === "DESC" && nulls === "FIRST")) break;
+    out.push({ colIdx: expr.index, dir, collation });
+  }
+  return out;
+}
+
+/** 索引を読む順 (逆順かどうか) と、その順がそのまま満たす ORDER BY の先頭からの項の数。 */
+interface IndexOrder {
+  readonly reverse: boolean;
+  readonly presortedKeys: number;
+}
+
+/** 等値で固定された接頭辞の次から、索引のキーの列が ORDER BY の項とどこまで一致するか。1 項も一致しなければ null。 */
+function matchIndexOrder(
+  plan: Extract<PhysicalPlan, { kind: "index_scan" | "index_lookup" }>,
+  slotOf: (colIdx: number) => number | undefined,
+  order: readonly ColumnOrder[],
+): IndexOrder | null {
+  const specs = indexKeySpecs(plan.table, plan.index);
+  const matches = (k: number, i: number) =>
+    specs[k]!.slotIndex === slotOf(order[i]!.colIdx) && specs[k]!.collation === order[i]!.collation;
+  const maxK = Math.min(plan.singleValuePrefixCols ?? 0, specs.length - 1);
+  for (let k = plan.index.kind === "local" ? 1 : 0; k <= maxK; k++) {
+    if (!matches(k, 0)) continue;
+    const reverse = order[0]!.dir !== specs[k]!.dir;
+    let n = 1;
+    while (n < order.length && k + n < specs.length && matches(k + n, n) && (order[n]!.dir !== specs[k + n]!.dir) === reverse) n++;
+    return { reverse, presortedKeys: n };
+  }
+  return null;
+}
+
 /**
- * `TopN` の第 1 ORDER BY キーが索引走査 (`index_lookup` / `index_scan` / `coprocessor_scan(index_covering)`)
+ * `TopN` の ORDER BY の先頭の項が索引走査 (`index_lookup` / `index_scan` / `coprocessor_scan(index_covering)`)
  * の単調キー順と一致するとき、走査方向 (`reverse`) と読取上限ヒントを押し下げて `O(limit + offset)` 早期打切りを有効化する。
+ * 一致する項が多いほど早く止まる (同じ `created_at` の行が何千あっても、`created_at, id` の順なら n 行で済む)。
  * 区間は昇順で互いに素 (`normalizeSpans`) なので、`IN` で複数に分かれていても、つなげて読めば索引順のままである。
  */
 function tryPushIndexOrderToScan(
   plan: PhysicalPlan,
-  colIdx: number,
-  order: {
-    readonly dir: OrderByItem["dir"];
-    readonly collation: Collation;
-    readonly nulls?: OrderByItem["nulls"];
-    readonly topKHint: number;
-    readonly singleOrderKey: boolean;
-  },
+  order: readonly ColumnOrder[],
+  /** topKHint: limit + offset。totalKeys: ORDER BY の項の総数。 */
+  top: { readonly topKHint: number; readonly totalKeys: number },
   hasFilterAbove = false,
-): { readonly plan: PhysicalPlan; readonly reverse: boolean } | null {
-  // Memcomparable キー符号化は ASC で NULL 先頭 (`0x00`)、DESC (または reverse) で NULL 末尾になる (SQLite 既定と同一)。
-  if (order.dir === "ASC" && order.nulls === "LAST") return null;
-  if (order.dir === "DESC" && order.nulls === "FIRST") return null;
-
+): ({ readonly plan: PhysicalPlan } & IndexOrder) | null {
+  if (order.length === 0) return null;
   switch (plan.kind) {
     case "filter": {
-      const inner = tryPushIndexOrderToScan(plan.input, colIdx, order, true);
-      return inner ? { plan: { ...plan, input: inner.plan }, reverse: inner.reverse } : null;
+      const inner = tryPushIndexOrderToScan(plan.input, order, top, true);
+      return inner && { ...inner, plan: { ...plan, input: inner.plan } };
     }
     case "project": {
-      const expr = plan.exprs[colIdx];
-      if (!expr || expr.kind !== "col" || (expr.outerDepth ?? 0) !== 0) return null;
-      const inner = tryPushIndexOrderToScan(plan.input, expr.index, order, hasFilterAbove);
-      return inner ? { plan: { ...plan, input: inner.plan }, reverse: inner.reverse } : null;
+      const below: ColumnOrder[] = [];
+      for (const o of order) {
+        const expr = plan.exprs[o.colIdx];
+        if (!expr || expr.kind !== "col" || (expr.outerDepth ?? 0) !== 0) break;
+        below.push({ ...o, colIdx: expr.index });
+      }
+      const inner = tryPushIndexOrderToScan(plan.input, below, top, hasFilterAbove);
+      return inner && { ...inner, plan: { ...plan, input: inner.plan } };
     }
     case "index_scan": {
-      const outSrc = plan.outputMap[colIdx];
-      if (outSrc?.source !== "index_value") return null;
-      const targetSlot = plan.index.keyColumns[outSrc.index]?.slotIndex;
-      if (targetSlot === undefined || targetSlot < 0) return null;
-      const singlePrefix = plan.singleValuePrefixCols ?? 0;
-      const maxK = Math.min(singlePrefix, plan.index.keyColumns.length - 1);
-      for (let k = plan.index.kind === "local" ? 1 : 0; k <= maxK; k++) {
-        const keySpec = plan.index.keyColumns[k]!;
-        if (keySpec.slotIndex === targetSlot && keySpec.collation === order.collation) {
-          const wantReverse = order.dir !== keySpec.dir;
-          return { plan: { ...plan, reverse: wantReverse }, reverse: wantReverse };
-        }
-      }
-      return null;
+      const slotOf = (colIdx: number) => {
+        const src = plan.outputMap[colIdx];
+        if (src?.source === "index_value") return plan.index.keyColumns[src.index]?.slotIndex;
+        return undefined;
+      };
+      const m = matchIndexOrder(plan, slotOf, order);
+      return m && { ...m, plan: { ...plan, reverse: m.reverse } };
     }
     case "index_lookup": {
       if (plan.pointKeys && plan.pointKeys.length > 0) return null;
-      const targetSlot = plan.outputSlots[colIdx];
-      if (targetSlot === undefined || targetSlot < 0) return null;
-      const singlePrefix = plan.singleValuePrefixCols ?? 0;
-      const maxK = Math.min(singlePrefix, plan.index.keyColumns.length - 1);
-      for (let k = plan.index.kind === "local" ? 1 : 0; k <= maxK; k++) {
-        const keySpec = plan.index.keyColumns[k]!;
-        if (keySpec.slotIndex === targetSlot && keySpec.collation === order.collation) {
-          const wantReverse = order.dir !== keySpec.dir;
-          const canExactLimit =
-            order.singleOrderKey && !hasFilterAbove && plan.residualFilter === undefined;
-          return {
-            plan: {
-              ...plan,
-              reverse: wantReverse,
-              topKHint: order.topKHint,
-              ...(canExactLimit ? { exactLimit: order.topKHint } : {}),
-            },
-            reverse: wantReverse,
-          };
-        }
-      }
-      return null;
+      const m = matchIndexOrder(plan, (colIdx) => plan.outputSlots[colIdx], order);
+      if (!m) return null;
+      const canExactLimit = m.presortedKeys === top.totalKeys && !hasFilterAbove && plan.residualFilter === undefined;
+      return {
+        ...m,
+        plan: {
+          ...plan,
+          reverse: m.reverse,
+          topKHint: top.topKHint,
+          ...(canExactLimit ? { exactLimit: top.topKHint } : {}),
+        },
+      };
     }
     case "coprocessor_scan": {
       if (
@@ -178,21 +202,22 @@ function tryPushIndexOrderToScan(
       ) {
         return null;
       }
-      const fbRes = tryPushIndexOrderToScan(
+      const fb = tryPushIndexOrderToScan(
         plan.fallbackPlan,
-        colIdx,
         order,
+        top,
         hasFilterAbove || plan.coprocessorPlan.filter !== undefined,
       );
-      if (!fbRes) return null;
-      return {
-        plan: {
-          ...plan,
-          coprocessorPlan: { ...plan.coprocessorPlan, reverse: fbRes.reverse },
-          fallbackPlan: fbRes.plan,
-        },
-        reverse: fbRes.reverse,
-      };
+      return (
+        fb && {
+          ...fb,
+          plan: {
+            ...plan,
+            coprocessorPlan: { ...plan.coprocessorPlan, reverse: fb.reverse },
+            fallbackPlan: fb.plan,
+          },
+        }
+      );
     }
     default:
       return null;
@@ -226,17 +251,62 @@ function isSelectiveOuter(physical: PhysicalPlan): boolean {
     case "filter":
     case "sort":
     case "distinct":
+    // 1 つの文書の行は、表の大きさに依らない。
+    case "table_func":
       return isSelectiveOuter(physical.input);
     case "hash_join":
+      if (physical.joinType === "FULL") return isSelectiveOuter(physical.left) && isSelectiveOuter(physical.right);
       return (
         isSelectiveOuter(physical.left) ||
         (physical.joinType === "INNER" && isSelectiveOuter(physical.right))
       );
-    case "nested_loop_join":
+    // 集約と窓は、入力より多くの行を出さない。GROUP BY のない集約は、いつも 1 行。
     case "hash_agg":
+      return !physical.hasGroupBy || isSelectiveOuter(physical.input);
     case "window":
+      return isSelectiveOuter(physical.input);
     case "compound":
+      return isSelectiveOuter(physical.left) && (physical.op === "INTERSECT" || physical.op === "EXCEPT" || isSelectiveOuter(physical.right));
+    case "nested_loop_join":
       return false;
+    // 展開する行は少しずつ来る。再帰の全体は、始まりが絞れていれば木の一部だけを辿る。
+    case "working_scan":
+      return true;
+    case "recursive":
+    case "step_cache":
+    case "shared":
+      return isSelectiveOuter(physical.input);
+  }
+}
+
+/** 計画の種類を問わず下まで見る。見落とすと、作業表に依る部分を使い回して、答えが黙って変わる。 */
+function readsWorkingTable(plan: PhysicalPlan): boolean {
+  if (plan.kind === "working_scan") return true;
+  if ("input" in plan && readsWorkingTable(plan.input)) return true;
+  if ("left" in plan && readsWorkingTable(plan.left)) return true;
+  return "right" in plan && readsWorkingTable(plan.right);
+}
+
+/** 再帰の腕のうち、作業表に依らない部分を、展開のたびに読み直さない形にする。 */
+function reuseAcrossSteps(plan: PhysicalPlan): PhysicalPlan {
+  if (!readsWorkingTable(plan)) return { kind: "step_cache", input: plan, schema: plan.schema };
+  switch (plan.kind) {
+    case "filter":
+    case "project":
+    case "distinct":
+    case "table_func":
+      return { ...plan, input: reuseAcrossSteps(plan.input) };
+    case "hash_join":
+    case "nested_loop_join":
+      return {
+        ...plan,
+        left: reuseAcrossSteps(plan.left),
+        ...(readsWorkingTable(plan.right) ? { right: reuseAcrossSteps(plan.right) } : { buildOnce: true }),
+      };
+    case "index_lookup_join":
+      return { ...plan, left: reuseAcrossSteps(plan.left), buildOnce: true };
+    default:
+      return plan;
   }
 }
 
@@ -247,7 +317,7 @@ function lookupRightScan(
   physExpr: (e: BoundExpr) => BoundExpr,
   join: Omit<Extract<PhysicalPlan, { kind: "index_lookup_join" }>, "kind" | "target" | "rightResidualFilter" | "rightFallback">,
 ): PhysicalPlan | null {
-  if (scan.kind !== "scan" || isFtsLogicalScan(scan) || right.kind === "empty") return null;
+  if (scan.kind !== "scan" || readsFtsIndex(scan) || right.kind === "empty") return null;
   const target = selectLookupAccessForJoin(scan, join.rightKeys, join.keyCollations, join.keyAffinities);
   if (!target) return null;
   const rightRes = combineConjuncts(scan.predicates);
@@ -260,16 +330,12 @@ function lookupRightScan(
   };
 }
 
-function canPushExprToCoprocessor(expr: BoundExpr): boolean {
-  return !exprContainsSubquery(expr) && !exprHasOuterRef(expr);
-}
-
 function wrapInCoprocessorIfEligible(
   scan: Extract<PhysicalPlan, { kind: "table_scan" | "index_scan" }>,
   opts: OptimizeOptions,
 ): PhysicalPlan {
   if (opts.disableOptimizations) return scan;
-  if (scan.residualFilter && !canPushExprToCoprocessor(scan.residualFilter)) {
+  if (scan.residualFilter && !canEvalOnRegion(scan.residualFilter)) {
     return scan;
   }
 
@@ -338,13 +404,14 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
       };
 
     case "scan": {
-      if ((plan.ftsMatches && plan.ftsMatches.length > 0) || plan.columns.some((c) => c.ftsScore !== undefined)) {
+      if (readsFtsIndex(plan)) {
         const residual = combineConjuncts(plan.predicates);
         return {
           kind: "fts_scan",
           table: plan.table,
           columns: plan.columns,
           matches: plan.ftsMatches ?? [],
+          ...(plan.ftsContent ? { content: { source: plan.ftsContent, read: plan.ftsReadColumns ?? new Set() } } : {}),
           residualFilter: residual ? physExpr(residual) : undefined,
           schema: plan.schema,
         };
@@ -376,7 +443,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
         !input.coprocessorPlan.partialAgg &&
         !input.coprocessorPlan.topN &&
         input.coprocessorPlan.limit === undefined &&
-        canPushExprToCoprocessor(pred)
+        canEvalOnRegion(pred)
       ) {
         const mergedFilter = combineConjuncts(
           input.coprocessorPlan.filter ? [input.coprocessorPlan.filter, pred] : [pred],
@@ -400,7 +467,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
         !input.coprocessorPlan.partialAgg &&
         !input.coprocessorPlan.topN &&
         input.coprocessorPlan.limit === undefined &&
-        exprs.every(canPushExprToCoprocessor)
+        exprs.every(canEvalOnRegion)
       ) {
         return {
           ...input,
@@ -421,7 +488,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
       const right = lowerToPhysical(plan.right, opts, false);
       const cond = plan.condition ? physExpr(plan.condition) : undefined;
 
-      if (!disable && cond && (plan.joinType === "INNER" || plan.joinType === "LEFT")) {
+      if (!disable && cond && plan.joinType !== "CROSS") {
         const leftWidth = left.schema.length;
         const leftKeys: BoundExpr[] = [];
         const rightKeys: BoundExpr[] = [];
@@ -461,7 +528,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
 
         if (leftKeys.length > 0) {
           const tryLookupRight = (): PhysicalPlan | null =>
-            lookupRightScan(plan.right, right, physExpr, {
+            plan.joinType === "FULL" ? null : lookupRightScan(plan.right, right, physExpr, {
               joinType: plan.joinType as "INNER" | "LEFT",
               left,
               leftKeys,
@@ -475,7 +542,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
             if (
               plan.joinType !== "INNER" ||
               plan.left.kind !== "scan" ||
-              isFtsLogicalScan(plan.left) ||
+              readsFtsIndex(plan.left) ||
               left.kind === "empty"
             ) {
               return null;
@@ -545,8 +612,8 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
           return {
             kind: "hash_join",
             joinType: plan.joinType,
-            // INNER / LEFT でも左が空なら右を一切構築・走査しない (DINF-R1)。
-            lazyBuild: true,
+            // INNER / LEFT でも左が空なら右を一切構築・走査しない (DINF-R1)。FULL は左が空でも右の行を出す。
+            lazyBuild: plan.joinType !== "FULL",
             left,
             right,
             leftKeys,
@@ -572,11 +639,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
     case "aggregate": {
       const input = lowerToPhysical(plan.input, opts);
       const groupBy = plan.groupBy.map(physExpr);
-      const aggregates: BoundAggCall[] = plan.aggregates.map((a) => ({
-        ...a,
-        args: a.args.map(physExpr),
-        filter: a.filter ? physExpr(a.filter) : undefined,
-      }));
+      const aggregates = plan.aggregates.map((a) => mapAggCallExprs(a, physExpr));
       const bareExprs = plan.bareExprs.map(physExpr);
 
       // 2 段階 Partial/Final 集約の Coprocessor 押し下げ判定
@@ -587,14 +650,9 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
         !input.coprocessorPlan.partialAgg &&
         !input.coprocessorPlan.topN &&
         input.coprocessorPlan.limit === undefined &&
-        bareExprs.every(canPushExprToCoprocessor) &&
-        groupBy.every(canPushExprToCoprocessor) &&
-        aggregates.every(
-          (a) =>
-            isDecomposableAgg(a) &&
-            a.args.every(canPushExprToCoprocessor) &&
-            (a.filter === undefined || canPushExprToCoprocessor(a.filter)),
-        );
+        bareExprs.every(canEvalOnRegion) &&
+        groupBy.every(canEvalOnRegion) &&
+        aggregates.every((a) => isDecomposableAgg(a) && aggCallExprs(a).every(canEvalOnRegion));
 
       if (canPushPartialAgg) {
         const partialSchema: readonly OutputColumn[] = plan.schema;
@@ -687,26 +745,27 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
                 collation: primary.collation,
                 nulls: primary.nulls,
                 topKHint: limitNum + offsetNum,
-                singleOrderKey: orderBy.length === 1,
               }
             : null;
+        const columnOrder = columnOrderPrefix(orderBy);
+        const top = { topKHint: limitNum + offsetNum, totalKeys: orderBy.length };
 
         if (
           sortChild.kind === "coprocessor_scan" &&
           !sortChild.coprocessorPlan.partialAgg &&
           !sortChild.coprocessorPlan.topN &&
           sortChild.coprocessorPlan.limit === undefined &&
-          orderBy.every((o) => canPushExprToCoprocessor(o.expr))
+          orderBy.every((o) => canEvalOnRegion(o.expr))
         ) {
           const regionCap = limitNum + offsetNum;
-          const idxOriented = primaryColOrder
-            ? tryPushIndexOrderToScan(sortChild, primaryColOrder.colIdx, primaryColOrder)
-            : null;
+          const idxOriented = tryPushIndexOrderToScan(sortChild, columnOrder, top);
           const baseCopro = (idxOriented?.plan ?? sortChild) as Extract<
             PhysicalPlan,
             { kind: "coprocessor_scan" }
           >;
-          const presorted = idxOriented !== null;
+          const presorted = idxOriented
+            ? { primaryKeyPresorted: true, presortedKeys: idxOriented.presortedKeys }
+            : {};
           const pushed: PhysicalPlan = {
             ...baseCopro,
             coprocessorPlan: {
@@ -714,7 +773,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
               topN: {
                 orderBy,
                 limit: regionCap,
-                ...(presorted ? { primaryKeyPresorted: true } : {}),
+                ...presorted,
               },
             },
             fallbackPlan: baseCopro.fallbackPlan,
@@ -725,7 +784,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
             orderBy,
             limit: limitNum,
             offset: offsetNum,
-            ...(presorted ? { primaryKeyPresorted: true } : {}),
+            ...presorted,
             schema: plan.schema,
           };
         }
@@ -748,11 +807,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
               schema: plan.schema,
             };
           }
-          const idxPushed = tryPushIndexOrderToScan(
-            sortChild,
-            primaryColOrder.colIdx,
-            primaryColOrder,
-          );
+          const idxPushed = tryPushIndexOrderToScan(sortChild, columnOrder, top);
           if (idxPushed) {
             return {
               kind: "top_n",
@@ -761,6 +816,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
               limit: limitNum,
               offset: offsetNum,
               primaryKeyPresorted: true,
+              presortedKeys: idxPushed.presortedKeys,
               schema: plan.schema,
             };
           }
@@ -851,6 +907,9 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
     case "subquery_scan":
       return lowerToPhysical(plan.input, opts, underLimit);
 
+    case "shared":
+      return { ...plan, input: lowerToPhysical(plan.input, opts) };
+
     case "semi_join": {
       const { joinType, leftKeys, rightKeys, keyCollations, keyAffinities, schema } = plan;
       const left = lowerToPhysical(plan.left, opts);
@@ -865,6 +924,14 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
       return { kind: "hash_join", joinType, lazyBuild: true, right, ...keys };
     }
 
+    case "table_func":
+      return {
+        ...plan,
+        input: lowerToPhysical(plan.input, opts, underLimit),
+        args: plan.args.map(physExpr),
+        ...(plan.condition ? { condition: physExpr(plan.condition) } : {}),
+      };
+
     case "window":
       return {
         kind: "window",
@@ -872,6 +939,21 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
         calls: plan.calls.map((c) => mapWindowCallExprs(c, physExpr)),
         schema: plan.schema,
       };
+
+    case "working_scan":
+      return plan;
+
+    case "recursive": {
+      const { input, arms, orderBy, limit, offset, ...rest } = plan;
+      return {
+        ...rest,
+        input: lowerToPhysical(input, opts),
+        arms: arms.map((a) => reuseAcrossSteps(lowerToPhysical(a, opts))),
+        ...(orderBy ? { orderBy: orderBy.map((o) => ({ ...o, expr: physExpr(o.expr) })) } : {}),
+        ...(limit ? { limit: physExpr(limit) } : {}),
+        ...(offset ? { offset: physExpr(offset) } : {}),
+      };
+    }
   }
 }
 

@@ -575,6 +575,23 @@ describe("C2: execCoprocessor は Region を最大 4 並列で巡り、直列と
     expect(total.notOwner).toBeGreaterThan(0);
   });
 
+  it("1 度に 20 万件の点を読んでも、呼び出しの引数の数の上限に当たらず、全て検証区間に載る", async () => {
+    const { c } = await lookupCluster(4);
+    try {
+      const keys = Array.from({ length: 200_000 }, (_, i) => dataKey(c, BigInt(1_000_000 + i)));
+      await c.run(
+        (async () => {
+          const tx = await c.client.begin();
+          expect((await tx.batchGet(keys)).every((v) => v === null)).toBe(true);
+          expect((tx as unknown as { reads: unknown[] }).reads.length).toBe(keys.length);
+          await tx.rollback();
+        })(),
+      );
+    } finally {
+      c.close();
+    }
+  });
+
   it("同じ種なら、並列の Coprocessor と batchGet の RPC の履歴 (trace) と結果は 1 件も違わない", async () => {
     const once = async () => {
       const { c, oracle } = await scanCluster(11, { maxBatchRows: 7 });

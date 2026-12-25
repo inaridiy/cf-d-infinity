@@ -1,19 +1,19 @@
 // SQLite 3.51.3 互換 FTS5 トークナイザ・`f/` 転置索引符号化・クエリ構文解析・BM25 スコアラ (Q10)。
 //
 // 設計原則 (規則 1):
-// - トークナイザは `fts-tables.ts` (SQLite 3.51.3 抽出の固定表) のみを使い、V8/ICU 版差による
-//   再トークン化のずれ (I5 破損) を防ぐ。
-// - 語の重複排除は UTF-8 符号化後に行い、孤立サロゲート同士の衝突を防ぐ。
+// - 語はトークナイザ (fts-tokenizer.ts) の返すバイト列のまま扱う。
 // - `f/` キー空間は `[KEYSPACE_START, KEYSPACE_END)` に収まり Region Split に完全透過。
 //   - `0x01` (posting): `f | tableId(4B) | 0x01 | encText(term) | encInt(rowid)` -> LEB128 位置配列
 //   - `0x02` (doclen):  `f | tableId(4B) | 0x02 | encInt(rowid)` -> LEB128 総トークン数 (0 長は欠損)
 //   - `0x03` (stats):   `f | tableId(4B) | 0x03 | stripe(1B)` -> BigInt64 BE (docCount, totalTokens)
+//   - `0x04` (terms):   `f | tableId(4B) | 0x04 | encInt(rowid)` -> 行の語の一覧 (contentless_delete=1 の表だけ)
+// - 列の値を持たない表 (`content=`) では、doclen が索引にある行の一覧を兼ねるので、0 長でも書く。
 // - ストライプは `slot16Of(sqlInt(rowid), "BINARY") & 15` を使い、Worker 間の連番 rowid 衝突を避ける。
 
 import type { FtsTableSpec, KeySpan, TableSchema, TxnHandle, WriteOp } from "../contracts/phase1";
 import { ResourceLimitError, SqlError } from "../errors";
 import { asciiFold, formatSqliteReal, sqlInt, type SqlValue } from "../value";
-import { FTS_FOLD0, FTS_FOLD1, U61_DIACRITICS, isU61Separator } from "./fts-tables";
+import { ftsTokenizerOf } from "./fts-tokenizer";
 import {
   FTS_KEY_HEADER_LEN,
   bytesEqual,
@@ -30,6 +30,7 @@ import {
 export const FTS_SUBKIND_POSTING = 0x01;
 export const FTS_SUBKIND_DOCLEN = 0x02;
 export const FTS_SUBKIND_STATS = 0x03;
+export const FTS_SUBKIND_TERMS = 0x04;
 export const FTS_STATS_STRIPES = 16;
 
 // 資源上限 (規則 4 例外、`docs/overview.md` に明記)。
@@ -176,6 +177,42 @@ export function encodeFtsDoclenKey(tableId: number, rowid: bigint): Uint8Array {
   return concatBytes([encodeFtsHeader(tableId, FTS_SUBKIND_DOCLEN), encodeKeyValue(sqlInt(rowid))]);
 }
 
+/** 索引にある行の一覧として走査する、doclen の全区間。キーは rowid の昇順。 */
+export function encodeFtsDoclenSpan(tableId: number): KeySpan {
+  return prefixSpan(encodeFtsHeader(tableId, FTS_SUBKIND_DOCLEN));
+}
+
+export function decodeFtsDoclenKeyRowid(key: Uint8Array): bigint {
+  const { value } = decodeKeyValue(key, FTS_KEY_HEADER_LEN);
+  if (value === null || value.tag !== "int") throw new Error("corrupted FTS5 doclen key rowid");
+  return value.value;
+}
+
+/** contentless_delete=1 の表が、1 行の語の一覧を置くキー。 */
+export function encodeFtsTermsKey(tableId: number, rowid: bigint): Uint8Array {
+  return concatBytes([encodeFtsHeader(tableId, FTS_SUBKIND_TERMS), encodeKeyValue(sqlInt(rowid))]);
+}
+
+function encodeFtsTermsValue(terms: readonly Uint8Array[]): Uint8Array {
+  return concatBytes(
+    terms.flatMap((term) => {
+      const len: number[] = [];
+      pushVaruint(len, term.length);
+      return [Uint8Array.from(len), term];
+    }),
+  );
+}
+
+function decodeFtsTermsValue(bytes: Uint8Array): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  for (let pos = 0; pos < bytes.length; ) {
+    const { value, nextOffset } = readVaruint(bytes, pos);
+    out.push(bytes.subarray(nextOffset, nextOffset + value));
+    pos = nextOffset + value;
+  }
+  return out;
+}
+
 export function encodeFtsStatsKey(tableId: number, stripe: number): Uint8Array {
   const out = new Uint8Array(FTS_KEY_HEADER_LEN + 1);
   out.set(encodeFtsHeader(tableId, FTS_SUBKIND_STATS), 0);
@@ -187,63 +224,27 @@ export function encodeFtsStatsSpan(tableId: number): KeySpan {
   return prefixSpan(encodeFtsHeader(tableId, FTS_SUBKIND_STATS));
 }
 
-// ---- 2. SQLite 3.51.3 互換トークナイザ ----
+// ---- 2. 行の符号化 ----
 
-export function sqlValueToFtsText(v: SqlValue): string | null {
+/** FTS5 が語に分ける文面 (UTF-8)。BLOB はバイト列をそのまま文面とみなす。 */
+export function ftsTextOf(v: SqlValue): Uint8Array | null {
   if (v === null) return null;
   switch (v.tag) {
     case "text":
-      return v.value;
+      return utf8Encoder.encode(v.value);
     case "int":
-      return v.value.toString();
+      return utf8Encoder.encode(v.value.toString());
     case "real":
-      return formatSqliteReal(v.value);
+      return utf8Encoder.encode(formatSqliteReal(v.value));
     case "blob":
-      return utf8Decoder.decode(v.value);
+      return v.value;
   }
 }
 
-/** SQLite 3.51.3 の `unicode61` / `trigram` と 1 対 1 で一致するトークン列を返す。 */
-export function tokenizeFtsText(text: string, spec: FtsTableSpec): string[] {
-  const tokens: string[] = [];
-  if (spec.tokenizer === "unicode61") {
-    const removeDiacritics = (spec.removeDiacritics ?? 1) === 1;
-    const fold = removeDiacritics ? FTS_FOLD1 : FTS_FOLD0;
-    let buf = "";
-    for (let i = 0; i < text.length; ) {
-      const cp = text.codePointAt(i)!;
-      i += cp > 0xffff ? 2 : 1;
-      if (U61_DIACRITICS.has(cp)) {
-        // 発音区別符号は語頭では開始文字にならず、語中では remove_diacritics 0 のときだけ保持する。
-        if (buf.length > 0 && !removeDiacritics) {
-          buf += String.fromCodePoint(cp);
-        }
-      } else if (isU61Separator(cp)) {
-        if (buf.length > 0) {
-          tokens.push(buf);
-          buf = "";
-        }
-      } else {
-        buf += String.fromCodePoint(fold.get(cp) ?? cp);
-      }
-    }
-    if (buf.length > 0) tokens.push(buf);
-    return tokens;
-  }
-
-  // trigram: NUL (0x00) を読み飛ばし、case_sensitive 0 は FTS_FOLD0 で畳み込む。
-  const caseSensitive = (spec.caseSensitive ?? 0) === 1;
-  const chars: string[] = [];
-  for (let i = 0; i < text.length; ) {
-    const cp = text.codePointAt(i)!;
-    i += cp > 0xffff ? 2 : 1;
-    if (cp === 0) continue;
-    chars.push(String.fromCodePoint(caseSensitive ? cp : (FTS_FOLD0.get(cp) ?? cp)));
-  }
-  for (let i = 0; i + 2 < chars.length; i++) {
-    tokens.push(chars[i]! + chars[i + 1]! + chars[i + 2]!);
-  }
-  return tokens;
+/** MATCH の右辺の値を、問い合わせの文面にする。NULL は空の問い合わせと同じ誤りになる。 */
+export function ftsQueryTextOf(v: SqlValue): string {
+  const bytes = ftsTextOf(v);
+  return bytes ? utf8Decoder.decode(bytes) : "";
 }
 
 interface EncodedRowFts {
@@ -265,6 +266,7 @@ function rowidOfFtsSlots(slots: readonly SqlValue[]): bigint {
 
 function encodeFtsRow(table: TableSchema, slots: readonly SqlValue[], enforceLimits: boolean): EncodedRowFts {
   const fts = table.fts!;
+  const tokenizer = ftsTokenizerOf(fts);
   const rowid = rowidOfFtsSlots(slots);
   const byTerm = new Map<string, { termUtf8: Uint8Array; cols: Map<number, number[]> }>();
   let totalTokens = 0;
@@ -272,21 +274,19 @@ function encodeFtsRow(table: TableSchema, slots: readonly SqlValue[], enforceLim
   for (let colIdx = 0; colIdx < table.columns.length; colIdx++) {
     if (!fts.indexedColumns[colIdx]) continue;
     const col = table.columns[colIdx]!;
-    const text = sqlValueToFtsText(slots[col.slotIndex] ?? null);
-    if (text === null || text.length === 0) continue;
-    const tokens = tokenizeFtsText(text, fts);
-    for (let pos = 0; pos < tokens.length; pos++) {
+    const text = ftsTextOf(slots[col.slotIndex] ?? null);
+    if (text === null) continue;
+    let pos = 0;
+    tokenizer.tokenize(text, (utf8) => {
       totalTokens++;
       if (enforceLimits && totalTokens > MAX_FTS_TOTAL_TOKENS_PER_ROW) {
         throw new ResourceLimitError(
           `FTS5 row token count exceeded limit (${MAX_FTS_TOTAL_TOKENS_PER_ROW})`,
         );
       }
-      const utf8 = utf8Encoder.encode(tokens[pos]!);
       if (enforceLimits && utf8.length > MAX_FTS_TERM_BYTES) {
         throw new ResourceLimitError(`FTS5 term byte length exceeded limit (${MAX_FTS_TERM_BYTES})`);
       }
-      // 孤立サロゲートが U+FFFD へ正規化された後に重複排除する。
       const hex = bytesToHex(utf8);
       let entry = byTerm.get(hex);
       if (!entry) {
@@ -303,8 +303,8 @@ function encodeFtsRow(table: TableSchema, slots: readonly SqlValue[], enforceLim
         positions = [];
         entry.cols.set(colIdx, positions);
       }
-      positions.push(pos);
-    }
+      positions.push(pos++);
+    });
   }
 
   const postings = new Map<string, { termUtf8: Uint8Array; key: Uint8Array; value: Uint8Array }>();
@@ -322,8 +322,10 @@ function encodeFtsRow(table: TableSchema, slots: readonly SqlValue[], enforceLim
   }
 
   const doclenKey = encodeFtsDoclenKey(table.tableId, rowid);
-  const doclenValue = totalTokens > 0 ? encodeFtsDoclenValue(totalTokens) : null;
+  const doclenValue = totalTokens > 0 || fts.content ? encodeFtsDoclenValue(totalTokens) : null;
   if (doclenValue) opsBytes += doclenKey.length + doclenValue.length;
+  // contentless_delete の表は、語の一覧も書く。
+  if (fts.contentlessDelete) for (const { termUtf8 } of byTerm.values()) opsBytes += termUtf8.length + 2;
   // 統計ストライプ 1 本分 (キー 7B + 値 16B) も見込む。
   opsBytes += FTS_KEY_HEADER_LEN + 1 + 16;
   if (enforceLimits && opsBytes > MAX_FTS_OPS_BYTES_PER_ROW) {
@@ -337,13 +339,14 @@ function encodeFtsRow(table: TableSchema, slots: readonly SqlValue[], enforceLim
 
 async function applyStripeDelta(
   txn: TxnHandle,
-  tableId: number,
+  table: TableSchema,
   stripe: number,
   deltaDocs: bigint,
   deltaTokens: bigint,
   ops: WriteOp[],
 ): Promise<void> {
   if (deltaDocs === 0n && deltaTokens === 0n) return;
+  const { tableId } = table;
   const key = encodeFtsStatsKey(tableId, stripe);
   // ReadSpan 登録 + RYOW のため必ず getPoint を通して更新する (Q10)。
   const raw = await txn.getPoint(key);
@@ -351,7 +354,16 @@ async function applyStripeDelta(
   const nextDocs = cur.docCount + deltaDocs;
   const nextTokens = cur.totalTokens + deltaTokens;
   if (nextDocs < 0n || nextTokens < 0n) {
-    throw new Error(`FTS5 stats underflow on table ${tableId} stripe ${stripe}`);
+    if (!table.fts!.content) throw new Error(`FTS5 stats underflow on table ${tableId} stripe ${stripe}`);
+    // 元の値は書く側が渡すので、索引に無い文書を消す文が書ける。SQLite は表全体の合計が負になるときだけ断る。
+    let docs = deltaDocs;
+    let tokens = deltaTokens;
+    for await (const entry of txn.scanKv(encodeFtsStatsSpan(tableId))) {
+      const st = decodeFtsStatsValue(entry.value);
+      docs += st.docCount;
+      tokens += st.totalTokens;
+    }
+    if (docs < 0n || tokens < 0n) throw ftsCorrupt();
   }
   if (nextDocs === 0n && nextTokens === 0n) {
     ops.push({ kind: "delete", key });
@@ -373,8 +385,47 @@ export async function buildFtsInsertOps(
   if (enc.doclenValue) {
     ops.push({ kind: "put", key: enc.doclenKey, value: enc.doclenValue });
   }
-  await applyStripeDelta(txn, table.tableId, ftsStripeOf(enc.rowid), 1n, BigInt(enc.totalTokens), ops);
+  if (table.fts!.contentlessDelete) {
+    // 同じ rowid をもう一度入れる文も SQLite は受け取り、両方の語で引けるようになる。後で全部消せるように合わせて覚える。
+    const key = encodeFtsTermsKey(table.tableId, enc.rowid);
+    const before = await txn.getPoint(key);
+    const kept = before ? decodeFtsTermsValue(before).filter((t) => !enc.postings.has(bytesToHex(t))) : [];
+    ops.push({ kind: "put", key, value: encodeFtsTermsValue([...kept, ...[...enc.postings.values()].map((p) => p.termUtf8)]) });
+  }
+  await applyStripeDelta(txn, table, ftsStripeOf(enc.rowid), 1n, BigInt(enc.totalTokens), ops);
   return ops;
+}
+
+/** 壊れた索引を見つけたときの SQLite の誤り (SQLITE_CORRUPT)。 */
+export function ftsCorrupt(): SqlError {
+  return new SqlError("database disk image is malformed");
+}
+
+/** 新しい空の表に入れる 1 行の索引。統計は呼び出し側がまとめて書く。 */
+export function encodeFtsRebuildRow(
+  table: TableSchema,
+  slots: readonly SqlValue[],
+): { readonly ops: WriteOp[]; readonly totalTokens: number; readonly stripe: number } {
+  const enc = encodeFtsRow(table, slots, true);
+  const ops: WriteOp[] = [...enc.postings.values()].map((p) => ({ kind: "put", key: p.key, value: p.value }));
+  // 列の値を持つ表は、語の無い行の長さを書かない。
+  if (enc.doclenValue) ops.push({ kind: "put", key: enc.doclenKey, value: enc.doclenValue });
+  return { ops, totalTokens: enc.totalTokens, stripe: ftsStripeOf(enc.rowid) };
+}
+
+/**
+ * contentless_delete=1 の表の 1 行を、覚えておいた語の一覧で索引から消す。行が無ければ何もしない。
+ * 統計は減らさない (SQLite も、この消し方では文書数と語数の合計を減らさない)。
+ */
+export async function buildFtsContentlessDeleteOps(txn: TxnHandle, table: TableSchema, rowid: bigint): Promise<WriteOp[]> {
+  const key = encodeFtsTermsKey(table.tableId, rowid);
+  const terms = await txn.getPoint(key);
+  if (terms === null) return [];
+  return [
+    ...decodeFtsTermsValue(terms).map((t): WriteOp => ({ kind: "delete", key: encodeFtsPostingKey(table.tableId, t, rowid) })),
+    { kind: "delete", key },
+    { kind: "delete", key: encodeFtsDoclenKey(table.tableId, rowid) },
+  ];
 }
 
 export async function buildFtsDeleteOps(
@@ -390,7 +441,7 @@ export async function buildFtsDeleteOps(
   if (enc.doclenValue) {
     ops.push({ kind: "delete", key: enc.doclenKey });
   }
-  await applyStripeDelta(txn, table.tableId, ftsStripeOf(enc.rowid), -1n, -BigInt(enc.totalTokens), ops);
+  await applyStripeDelta(txn, table, ftsStripeOf(enc.rowid), -1n, -BigInt(enc.totalTokens), ops);
   return ops;
 }
 
@@ -443,7 +494,7 @@ export async function buildFtsUpdateOps(
     // rowid が変わっても同一ストライプなら 1 回の正味差分に統合する。
     await applyStripeDelta(
       txn,
-      table.tableId,
+      table,
       oldStripe,
       0n,
       BigInt(newEnc.totalTokens - oldEnc.totalTokens),
@@ -456,7 +507,7 @@ export async function buildFtsUpdateOps(
     ];
     deltas.sort((a, b) => a[0] - b[0]);
     for (const [stripe, dd, dt] of deltas) {
-      await applyStripeDelta(txn, table.tableId, stripe, dd, dt, ops);
+      await applyStripeDelta(txn, table, stripe, dd, dt, ops);
     }
   }
   return ops;
@@ -525,10 +576,12 @@ function isFtsBareChar(cp: number): boolean {
 }
 
 function isFtsSpace(cp: number): boolean {
-  return cp === 0x20 || cp === 0x09 || cp === 0x0a || cp === 0x0d || cp === 0x0c || cp === 0x0b;
+  return cp === 0x20 || cp === 0x09 || cp === 0x0a || cp === 0x0d;
 }
 
-function lexFtsQuery(src: string): FtsLexToken[] {
+function lexFtsQuery(query: string): FtsLexToken[] {
+  // SQLite は問い合わせを C の文字列として読むので、NUL から後ろは無い。
+  const src = query.split("\0")[0]!;
   const out: FtsLexToken[] = [];
   let i = 0;
   while (i < src.length) {
@@ -584,7 +637,8 @@ function lexFtsQuery(src: string): FtsLexToken[] {
         i += c > 0xffff ? 2 : 1;
       }
       const text = src.slice(start, i);
-      if (text === "AND" || text === "OR" || text === "NOT" || text === "NEAR") {
+      // NEAR は、括弧が続くときだけ演算子になる。
+      if (text === "AND" || text === "OR" || text === "NOT" || (text === "NEAR" && /^[ \t\n\r]*\(/.test(src.slice(i)))) {
         out.push({ kind: text, text });
       } else {
         out.push({ kind: "str", text });
@@ -605,8 +659,7 @@ function canStartCnearset(t: FtsLexToken): boolean {
   return isStringish(t) || t.kind === "-" || t.kind === "{" || t.kind === "NEAR" || t.kind === "^";
 }
 
-function makeTokenSpec(term: string, prefix: boolean): FtsQueryTokenSpec {
-  const termUtf8 = utf8Encoder.encode(term);
+function makeTokenSpec(termUtf8: Uint8Array, prefix: boolean): FtsQueryTokenSpec {
   return { termUtf8, scanKey: `${prefix ? "p" : "e"}:${bytesToHex(termUtf8)}`, prefix };
 }
 
@@ -687,6 +740,7 @@ export function parseFtsQuery(
     // 括弧で囲んだ式は暗黙隣接の要素になれない (`(a OR b) c`・`a (b OR c)` は構文エラー)。
     while (canStartCnearset(peek())) {
       const item = parseCnearset(mask);
+      if (item.isParenGroup) throw syntaxErr("(");
       items.push(item.node);
     }
     const nonEmpty = items.filter((n) => n.kind !== "empty");
@@ -747,7 +801,7 @@ export function parseFtsQuery(
       next();
       next();
       const phrases: FtsPhraseNode[] = [];
-      if (peek().kind === ")") throw syntaxErr(")");
+      if (!isStringish(peek())) throw syntaxErr(peek().text);
       while (peek().kind !== "," && peek().kind !== ")" && peek().kind !== "eof") {
         const p = parsePhrase(mask, false);
         if (p.kind === "phrase") phrases.push(p);
@@ -789,10 +843,10 @@ export function parseFtsQuery(
         next();
         hasStar = true;
       }
-      const toks = tokenizeFtsText(t.text, fts);
-      for (let i = 0; i < toks.length; i++) {
-        specs.push(makeTokenSpec(toks[i]!, hasStar && i === toks.length - 1));
-      }
+      ftsTokenizerOf(fts).tokenize(utf8Encoder.encode(t.text), (term) => specs.push(makeTokenSpec(term, false)));
+      // 足した文字列に語が無くても、`*` の有無は句の最後の語に付く (`one* + ""` は前方一致ではない)。
+      const last = specs.pop();
+      if (last) specs.push(makeTokenSpec(last.termUtf8, hasStar));
     };
     appendAtom();
     while (peek().kind === "+") {

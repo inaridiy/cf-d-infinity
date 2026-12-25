@@ -10,8 +10,8 @@ import type { SqlValue } from "../value";
 
 /** 結果の INTEGER を JS のどの形で返すか (@libsql/client と同じ 3 通り)。 */
 export type IntMode = "number" | "bigint" | "string";
-/** 利用者へ返す 1 つの値。BLOB は Uint8Array。 */
-export type JsValue = null | number | bigint | string | Uint8Array;
+/** 利用者へ返す 1 つの値。BLOB は D1 と同じく 0..255 の数の配列。 */
+export type JsValue = null | number | bigint | string | number[];
 
 /** 実行する文 1 つ。args は位置の引数 (?、?NNN)、named は名前つきの引数 (:a、@a、$a。接頭辞は省いてもよい)。 */
 export interface WireStatement {
@@ -26,8 +26,8 @@ export interface WireResult {
   readonly rows: readonly (readonly SqlValue[])[];
   readonly changes: number;
   /**
-   * この文が rowid を持つ表へ最後に入れた行の rowid。INSERT 以外の文、WITHOUT ROWID の表への INSERT、行を入れなかった
-   * INSERT では null (SQLite の last_insert_rowid と違い、前の文の値を持ち越さない)。
+   * 同じ接続 (session か batch) が、rowid を持つ表へ最後に入れた行の rowid。SQLite の last_insert_rowid と同じく、行を
+   * 入れなかった文と WITHOUT ROWID の表への INSERT は前の値を持ち越す。その接続がまだ 1 行も入れていなければ null。
    */
   readonly lastInsertRowid: bigint | null;
   readonly durationMs: number;
@@ -38,6 +38,8 @@ export interface WireResult {
 /** 接続 1 本 (SQLite の 1 接続にあたる)。明示取引はこの上でだけ続く。 */
 export interface SqlSessionLike {
   execute(stmt: WireStatement): Promise<WireResult & { readonly inTransaction: boolean }>;
+  /** 取引が開いているか。失敗した文は結果を返さないので、その後の状態はこれで確かめる (失敗した COMMIT は取引を終えている)。 */
+  inTransaction(): boolean | Promise<boolean>;
   /** 開いた取引があれば巻き戻して閉じる。何度呼んでもよい。 */
   close(): Promise<void>;
 }
@@ -229,7 +231,9 @@ export function sqlToJs(v: SqlValue, mode: IntMode): JsValue {
     case "text":
       return v.value;
     case "blob":
-      return copyBytes(v.value);
+      // D1 は all・run・first・raw・batch の全てで BLOB を数の配列にする。Prisma の D1 の接続は、値の型からここが
+      // Array であることに依って BLOB と見分ける。
+      return Array.from(v.value);
   }
 }
 

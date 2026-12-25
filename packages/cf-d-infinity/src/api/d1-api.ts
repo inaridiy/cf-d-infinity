@@ -13,6 +13,7 @@ import {
   intModeOf,
   jsToSql,
   laterBookmark,
+  leadingKeyword,
   opensTransaction,
   rowArrays,
   rowidOut,
@@ -28,7 +29,7 @@ import {
 export interface D1Meta {
   duration: number;
   changes: number;
-  /** この文が rowid を持つ表へ最後に入れた行の rowid。行を入れなかった文では 0 (D1 と同じ)。 */
+  /** この接続 (batch・取引・自動確定の 1 文) が、rowid を持つ表へ最後に入れた行の rowid。まだ入れていなければ 0。 */
   last_row_id: number | bigint | string;
   changed_db: boolean;
   size_after: number;
@@ -71,9 +72,10 @@ function d1Result<T>(r: WireResult, mode: IntMode): D1Result<T> {
   return { success: true, results: rowObjects(r, mode) as T[], meta: meta(r, mode) };
 }
 
-/** 文が開いた取引を、終わるまで続ける接続。 */
+/** 文が開いた取引を、終わるまで続ける接続。COMMIT が失敗して取引が終わった接続は、アプリが後始末に送る ROLLBACK だけを待つ (open = false)。 */
 interface Pinned {
   session: SqlSessionLike;
+  open: boolean;
 }
 
 export class D1PreparedStatement {
@@ -94,15 +96,22 @@ export class D1PreparedStatement {
     return { sql: this.sql, args: this.params };
   }
 
+  /** 文を 1 つも含まない文面は、D1 と同じ誤りにする (空の結果を返すと、組み立てに失敗した SQL に気づけない)。 */
+  private async execute(): Promise<WireResult> {
+    if (this.sql.trim() === "") throw new DinfError("D1_ERROR: No SQL statements detected.", "SQLITE_ERROR");
+    if (splitTopLevel(this.sql).length === 0) throw new DinfError("D1_ERROR: SQL code did not contain a statement.", "SQLITE_ERROR");
+    return this.db.runStatement(this.statement());
+  }
+
   async all<T = Record<string, JsValue>>(): Promise<D1Result<T>> {
-    return d1Result<T>(await this.db.runStatement(this.statement()), this.db.intMode);
+    return d1Result<T>(await this.execute(), this.db.intMode);
   }
   async run<T = Record<string, JsValue>>(): Promise<D1Result<T>> {
     return this.all<T>();
   }
   /** 最初の行 (column を渡せばその列の値)。行がなければ null。column がない列なら D1 と同じく誤り。 */
   async first<T = Record<string, JsValue>>(column?: string): Promise<T | null> {
-    const r = await this.db.runStatement(this.statement());
+    const r = await this.execute();
     const row = rowObjects({ columns: r.columns, rows: r.rows.slice(0, 1) }, this.db.intMode)[0];
     if (!row) return null;
     if (column === undefined) return row as T;
@@ -111,7 +120,7 @@ export class D1PreparedStatement {
     return row[column] as T;
   }
   async raw<T = JsValue[]>(opts?: { columnNames?: boolean }): Promise<T[]> {
-    const r = await this.db.runStatement(this.statement());
+    const r = await this.execute();
     const values = rowArrays(r, this.db.intMode);
     return (opts?.columnNames ? [[...r.columns], ...values] : values) as T[];
   }
@@ -141,10 +150,11 @@ export class D1Database {
   }
 
   /** @internal 1 文を実行する。開いた取引があればその接続で、取引を開く文なら新しい接続で、ほかは自動確定で。 */
-  async runStatement(stmt: WireStatement): Promise<WireResult> {
-    let pinned = this.pinned;
-    if (!pinned && opensTransaction(stmt.sql)) {
-      pinned = this.pinned = { session: await this.executor.openSession({ bookmark: this.bookmark }) };
+  async runStatement(stmt: WireStatement, { opens = opensTransaction(stmt.sql), many = false } = {}): Promise<WireResult> {
+    let pinned = await this.openPinned(leadingKeyword(stmt.sql) === "ROLLBACK");
+    const opened = !pinned;
+    if (!pinned && opens) {
+      pinned = this.pinned = { session: await this.executor.openSession({ bookmark: this.bookmark }), open: true };
     }
     if (!pinned) return this.seen(await this.executor.execute(stmt, { bookmark: this.bookmark }));
     try {
@@ -152,10 +162,19 @@ export class D1Database {
       if (!r.inTransaction) await this.unpin(pinned);
       return this.seen(r);
     } catch (e) {
-      // 取引を開く文自体が失敗した接続は、何も持たないので返す。
-      if (this.pinned === pinned && opensTransaction(stmt.sql)) await this.unpin(pinned);
+      // 取引を開く文自体が失敗した接続は、何も持たないので返す。ほかの文の失敗は、SQLite と同じく取引を終わらせない (COMMIT を除く)。
+      if (opened && !many) await this.unpin(pinned);
+      else pinned.open = await Promise.resolve(pinned.session.inTransaction()).catch(() => false);
       throw e;
     }
+  }
+
+  /** 開いた取引の接続。取引の終わった接続は、ROLLBACK を受けるとき (rollback) のほかは返す。残すと、後の batch が 1 取引にならない。 */
+  private async openPinned(rollback = false): Promise<Pinned | null> {
+    const { pinned } = this;
+    if (!pinned || pinned.open || rollback) return pinned;
+    await this.unpin(pinned);
+    return null;
   }
 
   private async unpin(pinned: Pinned) {
@@ -174,7 +193,7 @@ export class D1Database {
         throw new DinfError(`statement ${i + 1} is not a prepared statement made by prepare()`, "SQLITE_MISUSE");
       return s.statement();
     });
-    if (this.pinned) {
+    if (await this.openPinned()) {
       // 開いた取引の中の batch は、その取引に含める (SQLite の接続と同じ)。
       const out: D1Result<T>[] = [];
       for (const s of stmts) out.push(d1Result<T>(await this.runStatement(s), this.intMode));
@@ -184,17 +203,16 @@ export class D1Database {
     return results.map((r) => d1Result<T>(this.seen(r), this.intMode));
   }
 
-  /** 引数のない文を順に実行する (取引にはしない。D1 と同じ)。 */
+  /**
+   * 引数のない文を順に実行する (取引にはしない。D1 と同じ)。全文を 1 つの要求で送る。文面が BEGIN から COMMIT までを含めば、
+   * その取引は batch と同じく、競合しても始めからやり直される。
+   */
   async exec(sql: string): Promise<D1ExecResult> {
     if (typeof sql !== "string") throw new DinfError("exec() takes the SQL text as a string", "SQLITE_MISUSE");
-    let count = 0;
-    let duration = 0;
-    for (const part of splitTopLevel(sql)) {
-      const r = await this.runStatement({ sql: part });
-      duration += r.durationMs;
-      count++;
-    }
-    return { count, duration };
+    const parts = splitTopLevel(sql);
+    if (parts.length === 0) return { count: 0, duration: 0 };
+    const r = await this.runStatement({ sql }, { opens: parts.some(opensTransaction), many: parts.length > 1 });
+    return { count: parts.length, duration: r.durationMs };
   }
 
   /** D1 の Sessions API。bookmark はこの DB の時刻 (16 進の HLC)。ほかの値は下限なしで始める。 */

@@ -44,11 +44,39 @@ export type IndexKind = "local" | "global" | "unique";
 export type IndexOrigin = "user" | "pk" | "unique_constraint";
 export type SchemaState = "absent" | "delete_only" | "write_only" | "reorg" | "public";
 
+/** 制約を満たさない行の扱い。文の OR 句と、制約の ON CONFLICT 句に書ける。 */
+export type ConflictAction = "ABORT" | "IGNORE" | "REPLACE";
+
 /** 時刻に依る DEFAULT (`CURRENT_TIMESTAMP`・`(unixepoch())` など)。INSERT のたびに、文の時刻で評価する。 */
 export interface DefaultExprSpec {
   readonly expr: BoundExpr;
   /** 書いたままの文面 (外側の括弧を除く)。PRAGMA table_info の dflt_value に出す。 */
   readonly text: string;
+}
+
+/**
+ * 表の 1 行に束縛した式 (`CHECK` など)。行を書くときに、その行だけから評価する (`sql/row-expr.ts`)。
+ * 列参照の `index` は表の物理 `slotIndex` で、列の名前を変えても変わらない。文面 `text` は列の名前を含むので、
+ * 名前を変える ALTER は `text` も書き直すこと。
+ */
+export interface RowExprSpec {
+  readonly expr: BoundExpr;
+  /** 書いたままの文面 (外側の括弧と前後の空白を除く)。 */
+  readonly text: string;
+}
+
+/** `CHECK` 制約 1 つ。並びは宣言の順で、その順に評価する。 */
+export interface CheckConstraintSpec extends RowExprSpec {
+  /** `CONSTRAINT <名前>`。なければ、誤りの文言には文面を使う。 */
+  readonly name?: string;
+}
+
+/**
+ * 生成列 (`GENERATED ALWAYS AS`)。`stored` なら行と一緒に書き、そうでなければ (VIRTUAL) 行には NULL を置いて読むたびに計算する。
+ * 値には列の親和性を掛ける。計算の順と、読むのに要る列は `codec/generated.ts` が決める。
+ */
+export interface GeneratedColumnSpec extends RowExprSpec {
+  readonly stored: boolean;
 }
 
 export interface ColumnSchema {
@@ -60,7 +88,11 @@ export interface ColumnSchema {
   readonly collation: Collation;
   readonly notNull: boolean;
   readonly defaultValue: SqlValue; // 列の affinity 適用済み正規化値 (ADD COLUMN 時の旧行補完にもそのまま使う)
-  readonly defaultExpr?: DefaultExprSpec; // あれば defaultValue は NULL (ADD COLUMN では付けられない)
+  readonly defaultExpr?: DefaultExprSpec; // あれば defaultValue は NULL (ADD COLUMN では、空の表にだけ付けられる)
+  /** DEFAULT を書いたままの文面 (PRAGMA table_info の dflt_value)。この欄ができる前の版のカタログにはない。 */
+  readonly defaultText?: string;
+  readonly generated?: GeneratedColumnSpec; // あれば defaultValue は NULL
+  readonly notNullConflict?: ConflictAction; // `NOT NULL ON CONFLICT ...`。省けば ABORT
 }
 
 export interface PhysicalSlotSchema {
@@ -70,11 +102,16 @@ export interface PhysicalSlotSchema {
   readonly defaultValue: SqlValue; // 列の affinity 適用済み正規化値
 }
 
+/** 式索引のキー列の `columnId` (SQLite の XN_EXPR。PRAGMA index_info の cid にもなる)。 */
+export const EXPR_COLUMN_ID = -2;
+
 export interface IndexColumnSpec {
-  readonly columnId: number;       // hidden_rowid の場合は 0
-  readonly slotIndex: number;
+  readonly columnId: number;       // hidden_rowid の場合は 0、式なら EXPR_COLUMN_ID
+  readonly slotIndex: number;      // 式なら -1
   readonly dir: SortDirection;
   readonly collation: Collation;
+  /** 式索引のキー列。値は行からこの式で決まる (`indexKeyValue`)。`expr` は外側の COLLATE を除いたもの、`text` は書いたまま。 */
+  readonly expr?: RowExprSpec;
 }
 
 export interface IndexSchema {
@@ -88,16 +125,33 @@ export interface IndexSchema {
   readonly keyColumns: readonly IndexColumnSpec[];
   /** 部分索引 (`CREATE [UNIQUE] INDEX ... WHERE`) の束縛済み述語 (対象表の物理 `slotIndex` を参照)。 */
   readonly whereExpr?: BoundExpr;
+  /** `sqlite_master` の sql。自動索引と、この欄ができる前の版のカタログにはない (sql/schema-text.ts が定義から作る)。 */
+  readonly sql?: string;
+  /** `sqlite_master` の rowid。表・索引・VIEW を通した作成の順 (SQLite と同じく、今ある最大 + 1)。 */
+  readonly schemaRowid?: number;
+  /** `whereExpr` の、書いたままの文面。この項目ができる前に作った索引にはない。 */
+  readonly whereText?: string;
+  /** `UNIQUE` / `PRIMARY KEY` の `ON CONFLICT` 句。省けば ABORT。 */
+  readonly onConflict?: ConflictAction;
 }
 
 export interface FtsTableSpec {
-  readonly tokenizer: "unicode61" | "trigram";
+  /** `tokenize=` の語の並び。空なら unicode61。以前のカタログの表には無く、その表は下の 3 つで決まる。 */
+  readonly tokenize?: readonly string[];
+  readonly tokenizer?: "unicode61" | "trigram";
   /** unicode61 用: 0 = 保持、1 = 除去 (既定 1)。 */
   readonly removeDiacritics?: 0 | 1;
   /** trigram 用: 0 = 大文字小文字を畳み込む (既定 0)、1 = 区別。 */
   readonly caseSensitive?: 0 | 1;
   /** `TableSchema.columns` の各列が索引対象か (UNINDEXED は false)。 */
   readonly indexedColumns: readonly boolean[];
+  /**
+   * 列の値をこの表に持たない FTS5 表 (`content=`)。列は、読むたびに `table` の `rowid` 列で引く。`table` が "" なら
+   * contentless で、列は常に NULL。名前は SQLite と同じく、作った時に確かめず、使う時に解決する。
+   */
+  readonly content?: { readonly table: string; readonly rowid: string };
+  /** contentless_delete=1。行ごとの語の一覧 (`f/` の 0x04) を持ち、元の値が無くても索引から消せる。 */
+  readonly contentlessDelete?: true;
 }
 
 export interface TableSchema {
@@ -118,6 +172,31 @@ export interface TableSchema {
    * 表の作成時の索引 (`uniqueIndexes`) は消せず後から作る索引は後ろに付くので、この数は表の生涯を通じて変わらない。
    */
   readonly pkConstraintOrder?: number;
+  /** `sqlite_master` の sql と rowid。`IndexSchema` の同じ欄と同じ。 */
+  readonly sql?: string;
+  readonly schemaRowid?: number;
+  readonly checks?: readonly CheckConstraintSpec[];
+  /** d/ キーになる主キー (INTEGER PRIMARY KEY と WITHOUT ROWID) の `ON CONFLICT` 句。省けば ABORT。 */
+  readonly pkOnConflict?: ConflictAction;
+  readonly strict?: boolean;
+}
+
+/** VIEW。定義は文面だけを持ち、読む文を束縛するたびに、その時点のカタログで展開する (SQLite と同じ)。 */
+export interface ViewSchema {
+  readonly name: string;
+  /** `CREATE VIEW ...`。 */
+  readonly sql: string;
+  readonly schemaRowid: number;
+}
+
+/** TRIGGER。定義は文面だけを持ち、書く文を束縛するたびに、その時点のカタログで引く (SQLite と同じ)。 */
+export interface TriggerSchema {
+  readonly name: string;
+  /** `CREATE TRIGGER ...`。 */
+  readonly sql: string;
+  readonly schemaRowid: number;
+  /** 動かす表。 */
+  readonly tableId?: number;
 }
 
 export interface CatalogSnapshot {
@@ -125,6 +204,13 @@ export interface CatalogSnapshot {
   readonly tablesById: ReadonlyMap<number, TableSchema>;
   /** key は asciiFold(tableName) */
   readonly tablesByFoldedName: ReadonlyMap<string, TableSchema>;
+  /** key は asciiFold(viewName)。VIEW が 1 つもなければ省く。 */
+  readonly viewsByFoldedName?: ReadonlyMap<string, ViewSchema>;
+  /** 1 つもなければ省く。 */
+  readonly triggers?: readonly TriggerSchema[];
+  /** `PRAGMA user_version` と `PRAGMA application_id` の値。書いていなければ 0。 */
+  readonly userVersion?: number;
+  readonly applicationId?: number;
 }
 
 // ---- 2b. MetaDO への型付き DDL ミューテーション ----
@@ -137,19 +223,30 @@ export interface NewColumnSpec {
   readonly notNull: boolean;
   readonly defaultValue: SqlValue;
   readonly defaultExpr?: DefaultExprSpec;
+  readonly defaultText?: string;
+  readonly generated?: GeneratedColumnSpec;
+  readonly notNullConflict?: ConflictAction;
 }
 
-export interface NewIndexColumnRef {
+/** 主キーと UNIQUE 制約の列。式は書けない。 */
+export interface NewKeyColumnRef {
   readonly columnName: string;
   readonly dir: SortDirection;
   readonly collation: Collation;
+  readonly expr?: undefined;
 }
+
+/** CREATE INDEX の列。列の名前か、表の行に束縛した式。 */
+export type NewIndexColumnRef =
+  | NewKeyColumnRef
+  | { readonly expr: RowExprSpec; readonly dir: SortDirection; readonly collation: Collation; readonly columnName?: undefined };
 
 export interface NewInlineIndexSpec {
   readonly name: string;
   readonly kind: IndexKind;
   readonly origin?: IndexOrigin;
-  readonly columns: readonly NewIndexColumnRef[];
+  readonly columns: readonly NewKeyColumnRef[];
+  readonly onConflict?: ConflictAction;
 }
 
 export type CatalogDdlMutation =
@@ -160,12 +257,17 @@ export type CatalogDdlMutation =
       readonly rowidMode: RowidMode;
       readonly columns: readonly NewColumnSpec[];
       /** rowidMode !== "hidden_rowid" のときの主キー列指定 (列名は columns の中から指定)。 */
-      readonly pkColumns: readonly NewIndexColumnRef[];
+      readonly pkColumns: readonly NewKeyColumnRef[];
       readonly uniqueIndexes: readonly NewInlineIndexSpec[];
       /** WITHOUT ROWID 表のときだけ: `uniqueIndexes` のうち主キーより先に作られる数 (`TableSchema.pkConstraintOrder`)。 */
       readonly pkConstraintOrder?: number;
+      readonly checks?: readonly CheckConstraintSpec[];
+      readonly pkOnConflict?: ConflictAction;
+      readonly strict?: boolean;
       /** FTS5 仮想表のときだけ設定される。 */
       readonly fts?: FtsTableSpec;
+      /** SQLite が `sqlite_master` に持つ形の文面。省けば定義から作る。create_index の sql も同じ。 */
+      readonly sql?: string;
     }
   | {
       readonly kind: "drop_table";
@@ -173,14 +275,45 @@ export type CatalogDdlMutation =
       readonly ifExists: boolean;
     }
   | {
+      /** 定義はそのままに、中身だけを空の新しい表 (新しい tableId) に替える。FTS5 の rebuild と delete-all が使う。 */
+      readonly kind: "renew_table";
+      readonly name: string;
+      /** 替える前の tableId。違えば、束縛の後に作り直された別の表なので断る。 */
+      readonly tableId: number;
+    }
+  | {
       readonly kind: "rename_table";
       readonly oldName: string;
       readonly newName: string;
     }
   | {
+      readonly kind: "rename_column";
+      readonly tableName: string;
+      readonly oldName: string;
+      readonly newName: string;
+      /** newName を引用符で囲んで書いたか。書き換えた文面でも同じに書く。 */
+      readonly quoted: boolean;
+    }
+  | { readonly kind: "drop_column"; readonly tableName: string; readonly columnName: string }
+  | {
       readonly kind: "add_column";
       readonly tableName: string;
       readonly column: NewColumnSpec;
+      /** 足す列の定義の文面。省けば表の文面を定義から作り直す。 */
+      readonly columnSql?: string;
+      /**
+       * 行に束縛した式を持つときだけ: 束縛した時の表。適用する時に別の表になっていたり列が増えていたりすれば、`slotIndex` が
+       * ずれるので、束縛からやり直させる (StaleSchemaError)。
+       */
+      readonly boundTo?: { readonly tableId: number; readonly slotCount: number };
+      readonly checks?: readonly CheckConstraintSpec[];
+      /** 既にある行が新しい制約を満たすかを、行を読んで確かめること。式だけで決まるなら付けない。 */
+      readonly verifyRows?: boolean;
+      /**
+       * 表が空のときだけ足せる列 (既定値のない NOT NULL、時刻に依る DEFAULT など) を、行のある表で断る文言。空かどうかも行を読んで
+       * 決めるので、verifyRows と一緒に付ける。
+       */
+      readonly requireEmpty?: string;
     }
   | {
       readonly kind: "create_index";
@@ -192,11 +325,30 @@ export type CatalogDdlMutation =
       readonly kind_: IndexKind;
       readonly columns: readonly NewIndexColumnRef[];
       readonly whereExpr?: BoundExpr;
+      readonly sql?: string;
+      readonly whereText?: string;
     }
   | {
       readonly kind: "drop_index";
       readonly name: string;
       readonly ifExists: boolean;
+    }
+  | { readonly kind: "create_view"; readonly name: string; readonly ifNotExists: boolean; readonly sql: string }
+  | { readonly kind: "drop_view"; readonly name: string; readonly ifExists: boolean }
+  | {
+      readonly kind: "create_trigger";
+      readonly name: string;
+      readonly tableName: string;
+      readonly time: "BEFORE" | "AFTER" | "INSTEAD OF";
+      readonly ifNotExists: boolean;
+      readonly sql: string;
+    }
+  | { readonly kind: "drop_trigger"; readonly name: string; readonly ifExists: boolean }
+  | {
+      /** `PRAGMA user_version = N` と `PRAGMA application_id = N`。SQLite と同じく取引に従い、ROLLBACK で戻る。 */
+      readonly kind: "set_header";
+      readonly field: "userVersion" | "applicationId";
+      readonly value: number;
     };
 
 // ---- 3. RegionDO 同期 MVCC 読取面 & Coprocessor 拡張点 ----
@@ -217,6 +369,11 @@ export interface CoprocessorPlanBase {
   readonly outputTypes: readonly ColumnType[];
   /** true のとき複数 Region を逆順 (endKey 降順) に巡回し、Region 内も降順走査する。 */
   readonly reverse?: boolean;
+  /**
+   * 読む側が途中で止めることの多い走査 (索引の順に読み、上位 K 件が揃えば止まる) の、最初のページの行数。
+   * 指定があれば、先読みをせず、ページを 4 倍ずつ大きくしながら読む。読み過ぎを最初のページまでに抑える。
+   */
+  readonly pageRows?: number;
 }
 
 export interface CoprocessorExecResult {
@@ -295,7 +452,8 @@ export interface TxnHandle {
    */
   scanKv(
     span: KeySpan,
-    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean },
+    /** pageRows: 途中で止まることの多い走査の、最初のページの行数 (`CoprocessorPlanBase.pageRows` と同じ)。 */
+    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean; pageRows?: number },
   ): AsyncIterable<KvEntry>;
 
   /**
@@ -338,16 +496,21 @@ export interface TxnHandle {
    * SAVEPOINT (文単位ロールバック / 明示 SAVEPOINT 用に現在の書込ログ位置を返す)。
    * `rollbackToSavepoint(marker)` は未確定の `WriteOp` と、取引の中の DDL (`catalog`) を巻き戻す。
    * 記録済みの `ReadSpan` は Serializable 保証 (Savepoint Write-Skew 防止) のため一切切り詰めず単調保持する。
+   * `releaseSavepoint(marker)` は、その位置とそれより後に取った位置へもう戻らないことを伝える。書込は残る。
    */
   createSavepoint(): number;
   rollbackToSavepoint(marker: number): void;
+  releaseSavepoint(marker: number): void;
 
   /**
    * 取引の中で DDL を実行し、反映した後の `catalog` を返す (Q9)。公開するのは commit() で、それまで他の取引には見えない。
    * 以後の文は新しい `catalog` に束縛すること。失敗すれば何も変えず、取引は開いたまま続けられる。
    * 最初の DDL から取引の終わりまで、他の DDL は断られる (ConflictError)。
+   *
+   * まだ何も読み書きしていない取引の最初の DDL は、`catalog` を最新の版に進めてから行う。`boundEpoch` を渡せば、その後の版が
+   * これと違うとき、DDL を行わずに StaleSchemaError にする。DDL と一緒に、同じ版に束縛した計画を実行する文が使う。
    */
-  stageDdl(ddlOp: CatalogDdlMutation): Promise<CatalogSnapshot>;
+  stageDdl(ddlOp: CatalogDdlMutation, boundEpoch?: number): Promise<CatalogSnapshot>;
 
   /** hidden_rowid / INTEGER PRIMARY KEY 自動採番用の単調一意 int64 を割り当てる。 */
   allocateRowid(tableId: number): Promise<bigint>;
@@ -373,7 +536,8 @@ export interface TxnClient {
   /** 仮想時計・タイマー・乱数の供給源 (autocommit DML 有界再試行の予算計測に使う)。 */
   readonly runtime: Runtime;
   getCatalog(opts?: { fresh?: boolean }): Promise<CatalogSnapshot>;
-  executeDdl(ddlOp: CatalogDdlMutation): Promise<CatalogSnapshot>;
+  /** requestId は 1 つの文のやり直しで同じ値にする。オンライン DDL は、同じ番号の残ったジョブの続きをする (Q2e)。 */
+  executeDdl(ddlOp: CatalogDdlMutation, opts?: { readonly requestId?: string }): Promise<CatalogSnapshot>;
   begin(opts?: {
     readOnly?: boolean;
     minReadTs?: HlcBytes;

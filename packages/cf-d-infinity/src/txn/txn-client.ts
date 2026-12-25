@@ -36,7 +36,7 @@ import {
   uncertaintyLimit,
   type HlcBytes,
 } from "../hlc";
-import { header, stagedIndexWrites, tableSpans, wholeSpace } from "../meta/ddl-kv";
+import { header, verifyAddedColumn, stagedIndexWrites, tableSpans, wholeSpace } from "../meta/ddl-kv";
 import type { MetaRpc, StagedCatalog } from "../meta/meta-kernel";
 import { isOnlineDdl, OnlineDdlCoordinator, type DdlFaults } from "../meta/online-ddl";
 import {
@@ -251,8 +251,19 @@ export class DistributedTxnClient implements TxnClient {
    * 索引の作成と削除は、書込を止めずに F1 の段階で進める。それ以外は全 Region の予約と排他にし、1 つの epoch で切り替える
    * (Q7)。取引の中の DDL は TxnHandle.stageDdl が受ける。
    */
-  async executeDdl(op: CatalogDdlMutation): Promise<CatalogSnapshot> {
-    if (isOnlineDdl(op)) return this.onlineDdl.execute(op);
+  async executeDdl(op: CatalogDdlMutation, opts: { readonly requestId?: string } = {}): Promise<CatalogSnapshot> {
+    if (isOnlineDdl(op)) return this.onlineDdl.execute(op, opts.requestId);
+    // 既にある行を確かめる変更は、行を読む取引の中の DDL として行い、読んだ行と一緒に確定時に検証する (Q9)。
+    if (op.kind === "add_column" && op.verifyRows) {
+      const tx = await this.begin();
+      try {
+        await tx.stageDdl(op);
+        await tx.commit();
+      } finally {
+        await tx.rollback();
+      }
+      return this.cache.catalog.reload();
+    }
     // DDL は 1 度に 1 つ。進行中のオンライン DDL は、その協調側が生きているかに依らず、終わらせてから始める。
     await this.onlineDdl.finishJobs();
     // カタログの変更は最新の版に対して計画する。古い写しから始めても断られるだけなので、先に取り直す。
@@ -330,6 +341,8 @@ interface Part<T> extends Target {
   got?: { page: T } | { rerouted: true } | { error: unknown };
   at?: HlcBytes;
   next?: Promise<void>;
+  /** これまでに呼出元へ渡したページの数 (ページを段々大きくする走査が使う)。 */
+  pagesRead?: number;
 }
 
 /**
@@ -380,8 +393,13 @@ class DistributedTxnHandle implements TxnHandle {
 
   private hold?: SchemaHold;
   private staged?: StagedCatalog;
-  /** 実行した DDL の、SAVEPOINT の位置と、その前の手元の版。 */
-  private readonly ddlLog: { readonly at: number; readonly before: StagedCatalog | undefined }[] = [];
+  /**
+   * 実行した DDL の位置と、その前の手元の版。版はカタログの全体なので、戻れる SAVEPOINT が直前の DDL との間にあるときだけ持つ
+   * (`merged` は持たないもの)。全ての DDL で持つと、多くの表を 1 つの取引で作るときに、表の数の 2 乗でメモリを使う。
+   */
+  private readonly ddlLog: { readonly at: number; before: StagedCatalog | undefined; merged: boolean }[] = [];
+  /** 戻ることのある SAVEPOINT の位置。小さい順に並ぶ。 */
+  private readonly marks: number[] = [];
   /** この取引が作った表の全区間。確定まで、この取引の他には誰も読み書きしない。 */
   private readonly created: KeySpan[] = [];
   /** この取引が Region DO 上に保持する揮発ロックの所有者 ID・保持 Region・保持キー・最大キー (Q2d)。 */
@@ -424,8 +442,9 @@ class DistributedTxnHandle implements TxnHandle {
     return { routeEpoch: r.routeEpoch, schemaEpoch: this.published.schemaEpoch };
   }
   private handOver(spans: readonly KeySpan[], opts: ReadOptions) {
-    const shared = this.created.length ? spans.filter((s) => !this.isOwn(s)) : spans;
-    (opts.recordReadSpan === false ? this.unrecorded : this.reads).push(...shared);
+    const seen = opts.recordReadSpan === false ? this.unrecorded : this.reads;
+    // 区間は読んだ行の数だけある。push(...spans) は、十数万件で引数の数の上限を超える。
+    for (const s of spans) if (!this.created.length || !this.isOwn(s)) seen.push(s);
   }
   private clearPointCache() {
     this.pointCache.clear();
@@ -842,13 +861,30 @@ class DistributedTxnHandle implements TxnHandle {
   /** 書込と DDL を通した位置。 */
   createSavepoint() {
     this.checkOpen();
-    return this.writes.length + this.ddlLog.length;
+    const at = this.writes.length + this.ddlLog.length;
+    this.marks.push(at);
+    return at;
+  }
+  releaseSavepoint(marker: number) {
+    const i = this.marks.lastIndexOf(marker);
+    if (i < 0) return;
+    this.marks.length = i;
+    for (let k = this.ddlLog.length - 1; k >= 0 && this.ddlLog[k]!.at >= marker; k--) this.dropUnreachable(k);
+  }
+  /** k 番目の DDL の直前に戻ることがもうないなら、その版を捨てる。直前の DDL より後ろに SAVEPOINT が残っていれば捨てない。 */
+  private dropUnreachable(k: number) {
+    const entry = this.ddlLog[k]!;
+    const previous = this.ddlLog[k - 1];
+    if (!previous || this.marks.some((m) => m > previous.at && m <= entry.at)) return;
+    entry.before = undefined;
+    entry.merged = true;
   }
   rollbackToSavepoint(marker: number) {
     this.checkOpen();
-    if (!Number.isInteger(marker) || marker < 0 || marker > this.writes.length + this.ddlLog.length)
-      throw RangeError("invalid savepoint");
-    for (let last; (last = this.ddlLog.at(-1)) && last.at >= marker; this.ddlLog.pop()) this.staged = last.before;
+    const mark = this.marks.lastIndexOf(marker);
+    if (mark < 0) throw RangeError("invalid savepoint");
+    this.marks.length = mark + 1;
+    for (let last; (last = this.ddlLog.at(-1)) && last.at >= marker; this.ddlLog.pop()) if (!last.merged) this.staged = last.before;
     // 読んだ値による分岐は巻き戻せないので検証対象は減らさない。
     this.writes.length = marker - this.ddlLog.length;
     this.maxWrittenRowid.clear();
@@ -861,10 +897,11 @@ class DistributedTxnHandle implements TxnHandle {
 
   // ---- 取引の中の DDL (Q9) ----
 
-  async stageDdl(op: CatalogDdlMutation): Promise<CatalogSnapshot> {
+  async stageDdl(op: CatalogDdlMutation, boundEpoch?: number): Promise<CatalogSnapshot> {
     this.checkOpen();
     if (this.readOnly) throw new SqlError("read-only transaction");
     const hold = this.hold ?? (await this.acquireSchema());
+    if (boundEpoch !== undefined && this.catalog.schemaEpoch !== boundEpoch) throw new StaleSchemaError(boundEpoch, this.catalog.schemaEpoch);
     await this.keepAlive(hold);
     let next: Awaited<ReturnType<MetaRpc["stageDdl"]>>;
     try {
@@ -876,7 +913,9 @@ class DistributedTxnHandle implements TxnHandle {
     if (!next) return this.catalog;
     // 既存の行から索引を作れなければ (一意索引の重複など)、手元の版を変えずに投げる。
     const entries = op.kind === "create_index" ? await stagedIndexWrites(this, next.catalog) : [];
-    this.ddlLog.push({ at: this.createSavepoint(), before: this.staged });
+    await verifyAddedColumn(this, next.catalog, op, this.services.runtime);
+    this.ddlLog.push({ at: this.writes.length + this.ddlLog.length, before: this.staged, merged: false });
+    this.dropUnreachable(this.ddlLog.length - 1);
     for (const { tableId } of next.catalog.tablesById.values())
       if (!this.catalog.tablesById.has(tableId)) this.created.push(...tableSpans(tableId));
     this.staged = next;
@@ -1220,11 +1259,13 @@ class DistributedTxnHandle implements TxnHandle {
 
   async *scanKv(
     span: KeySpan,
-    opts: ReadOptions & { reverse?: boolean; limit?: number } = {},
+    opts: ReadOptions & { reverse?: boolean; limit?: number; pageRows?: number } = {},
   ): AsyncIterable<KvEntry> {
     this.checkOpen();
-    const { reverse = false } = opts;
-    const limit = this.services.maxBatchRows ?? DEFAULT_BATCH_SIZE;
+    const { reverse = false, pageRows } = opts;
+    const maxRows = this.services.maxBatchRows ?? DEFAULT_BATCH_SIZE;
+    // 途中で止まることの多い走査は、小さいページから始めて 4 倍ずつ大きくする。
+    const pageSize = (read: number) => (pageRows === undefined ? maxRows : Math.min(maxRows, pageRows * 4 ** Math.min(read, 8)));
     const order = (a: Uint8Array, b: Uint8Array) => reverse ? compareBytes(b, a) : compareBytes(a, b);
     const ops = [...this.lastWrite.values()]
       .filter((w) => contains(span, w.key))
@@ -1242,13 +1283,14 @@ class DistributedTxnHandle implements TxnHandle {
       normalize([span]),
       opts,
       { reverse, eager: false },
-      async ({ r, spans }, snapshot) => {
-        const res = await this.services.rpc(r.regionId, "scan", { ...this.epochs(r), ...snapshot, span: spans[0]!, reverse, limit });
+      async ({ r, spans, pagesRead = 0 }, snapshot) => {
+        const res = await this.services.rpc(r.regionId, "scan", { ...this.epochs(r), ...snapshot, span: spans[0]!, reverse, limit: pageSize(pagesRead) });
         if (res.status === "ok") return { ...res, value: { rows: res.value, more: !!res.more } };
         if (res.status === "uncertainty_bump") return { ...res, bumpedValue: undefined };
         return res;
       },
       (part, { rows, more }) => {
+        part.pagesRead = (part.pagesRead ?? 0) + 1;
         if (!more) return false;
         const { startKey, endKey } = part.spans[0]!;
         const last = rows.at(-1)!.key;
@@ -1295,19 +1337,24 @@ class DistributedTxnHandle implements TxnHandle {
       readonly limit?: number;
       readonly topN?: { readonly primaryKeyPresorted?: boolean };
     };
+    // 途中で止まることの多い走査は、小さいページから始めて 4 倍ずつ大きくする (CoprocessorPlanBase.pageRows)。
+    const { pageRows } = firstPlan;
+    const pageSize = (read: number) =>
+      pageRows === undefined ? maxBatchRows : Math.min(maxBatchRows ?? DEFAULT_BATCH_SIZE, pageRows * 4 ** Math.min(read, 8));
     const pages = this.pages<CoprocessorExecResult>(
       ranges,
       opts,
       {
         reverse: firstPlan.reverse ?? false,
-        eager: firstPlan.limit === undefined && !firstPlan.topN?.primaryKeyPresorted,
+        eager: firstPlan.limit === undefined && !firstPlan.topN?.primaryKeyPresorted && pageRows === undefined,
       },
-      ({ r, spans: readSpans, resumeKey }, snapshot) =>
+      ({ r, spans: readSpans, resumeKey, pagesRead = 0 }, snapshot) =>
         rpc(r.regionId, "execCoprocessor", {
-          ...this.epochs(r), ...snapshot, readSpans, plan: planFor(r), resumeKey, maxBatchRows,
+          ...this.epochs(r), ...snapshot, readSpans, plan: planFor(r), resumeKey, maxBatchRows: pageSize(pagesRead),
         }),
       (part, { nextResumeKey }) => {
         part.resumeKey = nextResumeKey;
+        part.pagesRead = (part.pagesRead ?? 0) + 1;
         return nextResumeKey !== null;
       },
     );

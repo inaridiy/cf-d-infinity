@@ -45,21 +45,24 @@ import type {
 import { ConflictError, ResourceLimitError } from "../errors";
 import type { HlcBytes } from "../hlc";
 import {
+  compareOrderByKeys,
   compareValues,
   type Collation,
   type SqlValue,
 } from "../value";
 import {
+  aggInputExprs,
   collectColRefs,
   createAggAccumulator,
   evalExprSync,
-  toSqliteBool,
+  passesSync,
   tupleHashKey,
   type AggAccumulator,
   type BoundAggCall,
   type BoundExpr,
   type EvalContext,
 } from "../sql/expr";
+import { isEvalError } from "../sql/fallible";
 import type {
   IndexOutputSource,
   OrderByItem,
@@ -144,7 +147,7 @@ function readRowInto(batch: Batch, logicalRow: number, scratch: SqlValue[]): voi
 
 /** 1 行が絞込を通るか。 */
 function passesFilter(predicate: BoundExpr, row: readonly SqlValue[], ctx: EvalContext): boolean {
-  return toSqliteBool(evalExprSync(predicate, row, ctx)) === true;
+  return passesSync(predicate, row, ctx);
 }
 
 /** 1 行を射影した新しい行。 */
@@ -208,30 +211,6 @@ export function projectBatchSync(
   return fromRows(rows);
 }
 
-/** 同期ソート比較: ORDER BY 指定 (ASC/DESC, collation, NULLS FIRST/LAST) で 2 キー配列を比較する。 */
-export function compareOrderByKeys(
-  a: readonly SqlValue[],
-  b: readonly SqlValue[],
-  orderBy: readonly OrderByItem[],
-): number {
-  for (let i = 0; i < orderBy.length; i++) {
-    const item = orderBy[i]!;
-    const va = a[i] ?? null;
-    const vb = b[i] ?? null;
-    if (va === null && vb === null) continue;
-    if (va === null || vb === null) {
-      if (item.nulls === "FIRST") return va === null ? -1 : 1;
-      if (item.nulls === "LAST") return va === null ? 1 : -1;
-      // SQLite 既定: ASC では NULL 先頭、DESC では NULL 末尾
-      const cmpNull = va === null ? -1 : 1;
-      return item.dir === "DESC" ? -cmpNull : cmpNull;
-    }
-    const cmp = compareValues(va, vb, item.collation);
-    if (cmp !== 0) return item.dir === "DESC" ? -cmp : cmp;
-  }
-  return 0;
-}
-
 /** ブロッキング演算子・Coprocessor・DML バッファの既定メモリ上限 (32 MiB)。 */
 export const DEFAULT_MAX_OPERATOR_BYTES = 32 * 1024 * 1024;
 
@@ -292,6 +271,8 @@ export class SyncHashAggState {
   >();
   /** 単一 MIN / MAX 集約のインデックス (ちょうど 1 つある場合のみ >= 0、なければ -1)。 */
   private readonly minMaxDriverIdx: number;
+  /** 集約ごとの、1 行分の値を出す式 (引数と、集約の中の ORDER BY)。 */
+  private readonly aggInputs: readonly (readonly BoundExpr[])[];
   private approxBytes = 0;
 
   constructor(
@@ -302,6 +283,7 @@ export class SyncHashAggState {
     private readonly hasGroupBy: boolean,
     private readonly maxMemoryBytes: number = DEFAULT_MAX_OPERATOR_BYTES,
   ) {
+    this.aggInputs = aggregates.map(aggInputExprs);
     let found = -1;
     let count = 0;
     for (let i = 0; i < aggregates.length; i++) {
@@ -372,7 +354,7 @@ export class SyncHashAggState {
     for (let i = 0; i < this.aggregates.length; i++) {
       const call = this.aggregates[i]!;
       if (call.filter) {
-        if (toSqliteBool(evalExprSync(call.filter, row, ctx)) !== true) continue;
+        if (!passesSync(call.filter, row, ctx)) continue;
       }
       const acc = entry.accs[i]!;
       const beforeBytes = acc.estimateBytes();
@@ -380,9 +362,10 @@ export class SyncHashAggState {
       if (call.isStar) {
         won = acc.step([]);
       } else {
-        const argVals: SqlValue[] = new Array(call.args.length);
-        for (let a = 0; a < call.args.length; a++) {
-          argVals[a] = evalExprSync(call.args[a]!, row, ctx);
+        const inputs = this.aggInputs[i]!;
+        const argVals: SqlValue[] = new Array(inputs.length);
+        for (let a = 0; a < inputs.length; a++) {
+          argVals[a] = evalExprSync(inputs[a]!, row, ctx);
         }
         won = acc.step(argVals);
       }
@@ -585,9 +568,15 @@ export class SyncTopNState {
     return this.capacity > 0 && this.heap.length >= this.capacity;
   }
 
-  /** ヒープ満杯時の最悪エントリの第 1 ORDER BY キー。 */
-  worstPrimaryKey(): SqlValue | undefined {
-    return this.isFull() ? this.heap[0]!.keys[0] : undefined;
+  /**
+   * 入力が ORDER BY の先頭の `presortedKeys` 項の順に並んでいるとき、鍵 `keys` の行から後ろがもう答えに入らないか。
+   * 全ての項の順に並んでいれば、同じ鍵の行も (先に来た行を残すので) 入らない。
+   */
+  isExhaustedAt(keys: readonly SqlValue[], presortedKeys: number): boolean {
+    if (!this.isFull()) return false;
+    const prefix = this.orderBy.slice(0, presortedKeys);
+    const cmp = compareOrderByKeys(keys, this.heap[0]!.keys, prefix);
+    return cmp > 0 || (cmp === 0 && prefix.length === this.orderBy.length);
   }
 
   feedRow(row: SqlValue[], keys: SqlValue[]): void {
@@ -762,10 +751,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   const topNState = plan.topN
     ? new SyncTopNState(plan.topN.orderBy, plan.topN.limit, maxMemBytes)
     : undefined;
-  const presortedPrimary =
-    plan.topN?.primaryKeyPresorted === true && plan.topN.orderBy.length > 0
-      ? [plan.topN.orderBy[0]!]
-      : null;
+  const presortedKeys = plan.topN?.primaryKeyPresorted ? (plan.topN.presortedKeys ?? 1) : 0;
   let topNExhausted = false;
 
   const outRows: SqlValue[][] = [];
@@ -773,10 +759,8 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   // 返したか読み飛ばした最後のキー。次のページはこの次から始まるので、読んだだけでまだ返していない行のキーは入れない。
   let lastKey: Uint8Array | null = null;
   let stoppedEarly = false;
-  const maxStreamRows =
-    !isBlocking && remainingLimit !== undefined
-      ? Math.min(batchLimit, remainingLimit)
-      : batchLimit;
+  let maxStreamRows = batchLimit;
+  if (!isBlocking && remainingLimit !== undefined) maxStreamRows = Math.min(maxStreamRows, remainingLimit);
 
   // WHERE フィルタが参照する出力スロットだけを先に水和し、落ちた行の非参照 TOAST 列は一切読まない (P1-2(c))。
   let filterOutIndices: number[] | null = null;
@@ -855,18 +839,15 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
           if (partialAggState) {
             partialAggState.feedRow(row, evalCtx);
           } else if (topNState) {
-            if (presortedPrimary) {
+            if (presortedKeys > 0) {
               const orderBy = plan.topN!.orderBy;
               const keys: SqlValue[] = new Array(orderBy.length);
               for (let k = 0; k < orderBy.length; k++) {
                 keys[k] = evalExprSync(orderBy[k]!.expr, row, evalCtx);
               }
-              if (topNState.isFull()) {
-                const worstPrimary = topNState.worstPrimaryKey()!;
-                if (compareOrderByKeys([keys[0]!], [worstPrimary], presortedPrimary) > 0) {
-                  topNExhausted = true;
-                  break;
-                }
+              if (topNState.isExhaustedAt(keys, presortedKeys)) {
+                topNExhausted = true;
+                break;
               }
               topNState.feedRow(row, keys);
             } else {
@@ -884,6 +865,10 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
         }
         lastKey = entry.key;
       }
+    } catch (e) {
+      // 式の誤りは、その行を求められてから投げる。手前の行だけを返してページを閉じる (RowwiseOperator と同じ)。
+      if (outRows.length === 0 || !isEvalError(e)) throw e;
+      stoppedEarly = true;
     } finally {
       cursor.close();
     }

@@ -46,7 +46,8 @@ const int = (v: SqlValue | undefined): bigint => {
 const retryable = (e: unknown) =>
   e instanceof ConflictError || e instanceof StaleSchemaError || e instanceof SnapshotTooOldError;
 
-async function chaos(seed: number, opts: { faults?: Faults; transfers?: number } = {}) {
+/** triggers なら、送金は台帳への追記 1 文だけで、残高 2 行は台帳の BEFORE と AFTER の TRIGGER が動かす。監査は台帳の VIEW を読む。 */
+async function chaos(seed: number, opts: { faults?: Faults; transfers?: number; triggers?: boolean } = {}) {
   const c = new SimCluster<V2CoprocessorPlan>({
     seed,
     regions: 1,
@@ -161,6 +162,10 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number }
             b = await balance(to);
           moved = a >= amount;
           if (!moved) return;
+          if (opts.triggers) {
+            await engine.run("INSERT INTO journal VALUES (NULL, ?, ?, ?, ?)", [sqlText(token), sqlInt(from), sqlInt(to), sqlInt(amount)]);
+            return;
+          }
           // 読んだ値から絶対値を書く。適用済みの確定を失敗と誤って応答していれば、再実行が UNIQUE で露見する。
           await engine.run("UPDATE accounts SET balance = ? WHERE id = ?", [sqlInt(a - amount), sqlInt(from)]);
           await engine.run("UPDATE accounts SET balance = ? WHERE id = ?", [sqlInt(b + amount), sqlInt(to)]);
@@ -223,6 +228,7 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number }
     });
 
   // 1 つのスナップショットで、台帳の行・src 索引・残高の差分を突き合わせる。
+  const book = opts.triggers ? "book" : "journal";
   const audit = async (engine: SqlEngine, name: string) => {
     let seen: bigint[] = [];
     await inTxn(engine, async () => {
@@ -230,11 +236,14 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number }
       for (const sql of [
         "SELECT COUNT(*), COUNT(DISTINCT token), COUNT(DISTINCT seq) FROM journal",
         "SELECT COUNT(*) FROM journal WHERE src BETWEEN 1 AND 32",
-        "SELECT (SELECT SUM(amount) FROM journal WHERE src = 1), (SELECT SUM(amount) FROM journal WHERE dst = 1), balance FROM accounts WHERE id = 1",
+        `SELECT (SELECT SUM(amount) FROM ${book} WHERE src = 1), (SELECT SUM(amount) FROM ${book} WHERE dst = 1), balance FROM accounts WHERE id = 1`,
+        // 式の部分索引と、生成列。
+        ...(opts.triggers ? ["SELECT (SELECT COUNT(*) FROM journal WHERE dst % 4 = 1 AND amount2 > 100) - (SELECT COUNT(*) FROM journal WHERE +dst % 4 = 1 AND amount2 + 0 > 100)"] : []),
       ])
         seen.push(...(await engine.run(sql)).rows[0]!.map((v) => (v === null ? 0n : int(v))));
     });
-    const [rows, distinctTokens, distinctSeqs, indexed, out, into, balance] = seen;
+    const [rows, distinctTokens, distinctSeqs, indexed, out, into, balance, partial] = seen;
+    if (partial) violations.push(`${name}: partial index differs by ${partial}`);
     if (rows !== distinctTokens || rows !== distinctSeqs || rows !== indexed || balance !== INITIAL - out! + into!)
       violations.push(`${name}: rows=${rows} tokens=${distinctTokens} seqs=${distinctSeqs} idx=${indexed} out=${out} in=${into} bal=${balance}`);
     return rows!;
@@ -254,7 +263,8 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number }
       for (const sql of [
         "ALTER TABLE other ADD COLUMN c1 INTEGER DEFAULT 7",
         "CREATE INDEX other_v ON other (v)",
-        "ALTER TABLE journal ADD COLUMN memo TEXT DEFAULT 'm'",
+        // TRIGGER・索引・生成列・VIEW が使っている列の名前を変える。
+        opts.triggers ? "ALTER TABLE journal RENAME COLUMN amount TO paid" : "ALTER TABLE journal ADD COLUMN memo TEXT DEFAULT 'm'",
       ]) {
         await sleep(c.rt, rng.int(20, 60));
         let attempts = 0;
@@ -352,10 +362,17 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number }
     const admin = newEngine();
     await c.run((async () => {
       await admin.run("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)");
-      await admin.run("CREATE TABLE journal (seq INTEGER PRIMARY KEY, token TEXT UNIQUE, src INTEGER, dst INTEGER, amount INTEGER)");
+      await admin.run(`CREATE TABLE journal (seq INTEGER PRIMARY KEY, token TEXT UNIQUE, src INTEGER, dst INTEGER, amount INTEGER${opts.triggers ? ", amount2 INTEGER AS (amount * 2)" : ""})`);
       await admin.run("CREATE INDEX journal_src ON journal (src)");
       await admin.run("CREATE TABLE other (id INTEGER PRIMARY KEY, v TEXT)");
       await admin.run(`INSERT INTO accounts VALUES ${[...ledger].map(([id, b]) => `(${id}, ${b})`).join(", ")}`);
+      if (opts.triggers)
+        for (const sql of [
+          "CREATE INDEX journal_dst ON journal (dst % 4) WHERE amount2 > 100",
+          "CREATE VIEW book AS SELECT src, dst, amount AS amount FROM journal",
+          "CREATE TRIGGER pay BEFORE INSERT ON journal BEGIN UPDATE accounts SET balance = balance - new.amount WHERE id = new.src; END",
+          "CREATE TRIGGER receive AFTER INSERT ON journal BEGIN UPDATE accounts SET balance = balance + new.amount WHERE id = new.dst; END",
+        ]) await admin.run(sql);
       await admin.run("CREATE TABLE counters (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)");
       await admin.run(`INSERT INTO counters VALUES ${[...hits.keys()].map((id) => `(${id}, 0)`).join(", ")}`);
       await admin.run("INSERT INTO other VALUES (1, 'a'), (2, 'b'), (3, 'c')");
@@ -432,6 +449,15 @@ describe("連続 Split 中の 6 並列送金・残高監視・監査・GC・DDL�
     expect(new Set(r.cuts)).toEqual(new Set([KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX]));
   }, 60_000);
 
+  it.each(process.env.SPLIT_SEEDS ? SEEDS : [1, 2, 3])("seed %i: 残高を台帳の TRIGGER が動かしても、同じ検査が全て通る", async (seed) => {
+    const r = await chaos(seed, { triggers: true });
+    if (process.env.STATS) console.log(seed, JSON.stringify(r.stats), r.rowsPerRegion.join());
+    expect(r.violations).toEqual([]);
+    expect(r.stats.maxRegions).toBeGreaterThanOrEqual(8);
+    expect(r.stats.commits).toBeGreaterThanOrEqual(SESSIONS * 4);
+    expect(r.stats.ddl).toBe(3);
+  }, 60_000);
+
   it("同じ seed は RPC の順序・確定の順序・最終状態まで同じになる", async () => {
     const [a, b] = [await chaos(11, { transfers: 4 }), await chaos(11, { transfers: 4 })];
     expect(a.trace.length).toBeGreaterThan(1_000);
@@ -443,13 +469,14 @@ describe("連続 Split 中の 6 並列送金・残高監視・監査・GC・DDL�
   // 検査器が実際に欠陥を捕まえること。例外による停止ではなく、利用者から見える食い違いだけを数える。
   // 残りの故障は起きる窓が狭く乱択では安定して現れないので、q3-q7-split-replays.test.ts の再生だけで確かめる。
   it.each([
-    ["noHistorySst", /^watcher read|^held snapshot/],
-    ["cutoverWithIntent", /ledger=|^lost commit|^watcher read|^final/],
-  ] as const)("陰性対照: %s では残高・台帳・監視のいずれかが食い違う", async (fault, expected) => {
+    ["noHistorySst", /^watcher read|^held snapshot/, false],
+    ["cutoverWithIntent", /ledger=|^lost commit|^watcher read|^final/, false],
+    ["cutoverWithIntent", /ledger=|^lost commit|^watcher read|^final/, true],
+  ] as const)("陰性対照: %s では残高・台帳・監視のいずれかが食い違う (%s, TRIGGER: %s)", async (fault, expected, triggers) => {
     let caught = 0;
     for (const seed of [1, 2, 3]) {
       if (caught) break;
-      const { violations } = await chaos(seed, { faults: { [fault]: true } });
+      const { violations } = await chaos(seed, { faults: { [fault]: true }, triggers });
       if (violations.some((v) => expected.test(v))) caught++;
     }
     expect(caught).toBeGreaterThan(0);

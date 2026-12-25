@@ -10,14 +10,15 @@
 
 import { describe, expect, it } from "vitest";
 import { fromRows, toRows, withSelection, type Batch } from "../src/batch";
-import { compareBytes, encodeDataSlotPrefix, encodeDataTableSpan } from "../src/codec/key";
+import { compareBytes, decodeDataKeyHeader, encodeDataSlotPrefix, encodeDataTableSpan } from "../src/codec/key";
+import { decodeRawRow } from "../src/codec/row";
 import type { KeySpan } from "../src/contracts/phase1";
 import { ConflictError, NotOwnerError, SnapshotTooOldError, SqlError, StaleSchemaError, UnsupportedError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
 import { compareHlc, decodeHlc, encodeHlc, nextHlcAfter, type HlcBytes } from "../src/hlc";
 import { decodeColumnarBatch, decodeExchange, encodeColumnarBatch, putExchange, readExchange, type MppFaults } from "../src/mpp/exchange";
-import { MppExecutor, type ExecutorRpc, type MppExecutorServices } from "../src/mpp/mpp-executor";
+import { MppExecutor, type ExecutorRpc, type MapTask, type MppExecutorServices } from "../src/mpp/mpp-executor";
 import type { MppEngine, MppResult } from "../src/mpp/mpp-planner";
 import { QueryDO, QUERY_RETENTION_MS, type QueryAnswer, type QueryRpc } from "../src/mpp/query-do";
 import { captureSnapshot, readR2Snapshot, type SnapshotServices } from "../src/mpp/r2-snapshot";
@@ -40,6 +41,7 @@ import { encodeBatch } from "../src/storage/mvcc-store";
 import { clip } from "../src/txn/fan-out";
 import { DistributedTxnClient } from "../src/txn/txn-client";
 import { sqlBlob, sqlInt, sqlReal, sqlText, type SqlValue } from "../src/value";
+import { randomWrite, rowExprGen, seedRange } from "./oracle/random-row-exprs";
 import { compareStrictResults, SqliteOracle, type OracleResult } from "./oracle/sqlite-oracle";
 import { SimCluster, type Faults } from "./sim/sim-cluster";
 import { SqliteBackend } from "./sim/sqlite-backend";
@@ -75,23 +77,23 @@ const epochs = (c: Cluster, regionId: string) => ({
   schemaEpoch: c.meta.getCatalog().schemaEpoch,
 });
 /** Region の今の時刻で、表 t のうちその Region が持つ分を固定する。 */
-async function capture(c: Cluster, regionId = "r0", pinId = "pin", pinTs?: HlcBytes) {
+async function capture(c: Cluster, regionId = "r0", pinId = "pin", pinTs?: HlcBytes, span = TABLE) {
   const region = c.meta.routes().find((r) => r.regionId === regionId)!;
   const at = { pinId, pinTs: pinTs ?? c.region(regionId).issue(), schemaEpoch: c.meta.getCatalog().schemaEpoch };
-  return captureSnapshot(services(c), region, at, clip([TABLE], region.span));
+  return captureSnapshot(services(c), region, at, clip([span], region.span));
 }
-async function keysOf(c: Cluster, snapshot: CapturedSnapshot, faults: MppFaults = {}): Promise<string[]> {
+async function keysOf(c: Cluster, snapshot: CapturedSnapshot, faults: MppFaults = {}, span = TABLE): Promise<string[]> {
   const keys: string[] = [];
-  for await (const chunk of readR2Snapshot(c.r2, snapshot, { spans: [TABLE], faults })) {
-    const cursor = chunk.openCursor(TABLE, snapshot.pinTs);
+  for await (const chunk of readR2Snapshot(c.r2, snapshot, { spans: [span], faults })) {
+    const cursor = chunk.openCursor(span, snapshot.pinTs);
     for (let row = cursor.next(); row; row = cursor.next()) keys.push(Buffer.from(row.key).toString("hex") + "=" + Buffer.from(row.value).toString("hex"));
   }
   return keys;
 }
 /** 同じ時刻を、Region の中の版から直接読んだもの。 */
-function keysInRegion(c: Cluster, regionId: string, ts: HlcBytes): string[] {
+function keysInRegion(c: Cluster, regionId: string, ts: HlcBytes, span = TABLE): string[] {
   const keys: string[] = [];
-  const cursor = c.region(regionId).store.openCursor(TABLE, ts);
+  const cursor = c.region(regionId).store.openCursor(span, ts);
   for (let row = cursor.next(); row; row = cursor.next()) keys.push(Buffer.from(row.key).toString("hex") + "=" + Buffer.from(row.value).toString("hex"));
   return keys;
 }
@@ -657,19 +659,32 @@ describe("スナップショットの固定 (Q6)", () => {
   });
 
   // .sst は書込を止めずにページごとに書くので、1 つの時点の写しではない。旧版の GC と墓標の回収も途中に挟む。
-  it.each(SEEDS)("seed %i: 書込と GC の中で作った .sst からも、固定した全ての時刻が Region の版と一致する", async (seed) => {
-    const c = cluster({ seed, regions: 1, genMaxBatches: 2, maxDelayMs: 2, duplicateRate: 0.1, dropRate: 0.1, restartRate: 0.02, sstLeaseMs: 80 });
+  it.each(SEEDS)("seed %i: 書込・GC・索引と列の変更の中で作った .sst からも、固定した全ての時刻が、索引を含めて Region の版と一致する", async (seed) => {
+    const c = cluster({ seed, regions: 1, genMaxBatches: 2, maxDelayMs: 2, duplicateRate: 0.1, dropRate: 0.1, restartRate: 0.02, sstLeaseMs: 80, catalogLeaseMs: 10 });
     const rng = new SeededRng(seed * 101);
     try {
       const sql = await c.run(seeded(c, 60));
       let compared = 0;
+      let changed = 0;
+      // 表の行だけでなく、式索引・部分索引・生成列の索引のエントリも比べる。
+      const all: KeySpan = { startKey: Uint8Array.of(0), endKey: Uint8Array.of(0xff) };
+      const again = async <T,>(run: () => Promise<T>): Promise<T> => {
+        for (;;)
+          try {
+            return await run();
+          } catch (e) {
+            if (!retryable(e)) throw e;
+            await sleep(c.rt, rng.int(1, 10));
+          }
+      };
       await c.run((async () => {
         let done = false;
         const held: { pinId: string; snapshot: CapturedSnapshot; expected: string[] }[] = [];
         const writer = async () => {
           while (!done) {
             const id = rng.int(1, 80);
-            await sql.run(rng.bool(0.35) ? `DELETE FROM t WHERE id BETWEEN ${id} AND ${id + rng.int(0, 4)}` : `INSERT OR REPLACE INTO t VALUES (${id}, ${rng.int(0, 1000)})`);
+            const statement = rng.bool(0.35) ? `DELETE FROM t WHERE id BETWEEN ${id} AND ${id + rng.int(0, 4)}` : `INSERT OR REPLACE INTO t (id, v) VALUES (${id}, ${rng.int(0, 1000)})`;
+            await again(() => sql.run(statement));
             await sleep(c.rt, rng.int(0, 4));
           }
         };
@@ -680,15 +695,28 @@ describe("スナップショットの固定 (Q6)", () => {
             await sleep(c.rt, rng.int(0, 10));
           }
         };
+        const ddl = async () => {
+          const e = new SqlEngine(c.newWorker());
+          const cycle = [
+            "CREATE INDEX x ON t (v % 7, v)", "ALTER TABLE t ADD COLUMN w TEXT DEFAULT 'w'", "CREATE INDEX p ON t (v) WHERE v % 2 = 0",
+            "ALTER TABLE t ADD COLUMN g AS (v || w)", "CREATE INDEX y ON t (g)", "DROP INDEX x", "DROP INDEX y", "ALTER TABLE t DROP COLUMN g", "ALTER TABLE t DROP COLUMN w", "DROP INDEX p",
+          ];
+          for (let i = 0; !done; i++) {
+            await again(() => e.run(cycle[i % cycle.length]!));
+            changed++;
+            await sleep(c.rt, rng.int(0, 10));
+          }
+        };
         const reader = async () => {
-          for (let i = 0; i < 25; i++) {
+          // 索引と列の変更が一巡するまで比べ続ける。
+          for (let i = 0; i < 25 || (changed < 10 && i < 400); i++) {
             const pinId = "p" + i;
-            const snapshot = await capture(c, "r0", pinId);
-            held.push({ pinId, snapshot, expected: keysInRegion(c, "r0", snapshot.pinTs) });
+            const snapshot = await again(() => capture(c, "r0", pinId, undefined, all));
+            held.push({ pinId, snapshot, expected: keysInRegion(c, "r0", snapshot.pinTs, all) });
             await sleep(c.rt, rng.int(0, 12));
             const pick = rng.int(0, held.length);
             const { pinId: chosen, snapshot: s, expected } = held[pick]!;
-            expect(await keysOf(c, s), chosen).toEqual(expected);
+            expect(await keysOf(c, s, {}, all), chosen).toEqual(expected);
             compared++;
             if (rng.bool(0.6)) {
               c.region("r0").releaseSnapshotPin(chosen);
@@ -697,9 +725,11 @@ describe("スナップショットの固定 (Q6)", () => {
           }
           done = true;
         };
-        await Promise.all([writer(), keeper(), reader()]);
+        await Promise.all([writer(), keeper(), ddl(), reader()]);
       })());
-      expect(compared).toBe(25);
+      expect(compared).toBeGreaterThanOrEqual(25);
+      expect(changed).toBeGreaterThanOrEqual(10);
+      if (process.env.STATS) console.log(seed, { compared, changed });
     } finally {
       c.close();
     }
@@ -1186,27 +1216,67 @@ async function scatter(c: Cluster, rng: SeededRng) {
   }
 }
 
+interface ThreeWayOptions {
+  readonly regions?: readonly (1 | 2 | 4 | 8)[];
+  readonly seed?: number;
+  readonly faults?: Faults;
+  readonly sstLeaseMs?: number;
+  /** 陰性対照: Tier 2 の Map に渡す仕事を書き換える。 */
+  readonly corrupt?: (task: MapTask) => MapTask;
+}
+
 class ThreeWay {
   readonly oracle = new SqliteOracle();
-  readonly clusters = ([1, 4, 8] as const).map((regions) =>
-    cluster({ regions, splitTables: [1, 2, 3], skewMs: [160, -80, 40, -120, 95, -35, 15, -150], maxBatchRows: 3, genMaxBatches: 5 }),
-  );
-  readonly engines = this.clusters.map((c) => new SqlEngine(c.client));
-  readonly rng = new SeededRng(42);
+  readonly regions: readonly (1 | 2 | 4 | 8)[];
+  readonly clusters: readonly Cluster[];
+  readonly engines: readonly SqlEngine[];
+  readonly rng: SeededRng;
   queries = 0;
+  /** 流した文。乱択の試験が失敗したときに、再現を書くために出す。 */
+  readonly log: string[] = [];
+  /** SQLite でも失敗した問い合わせの数。 */
+  failed = 0;
   /** 使われた Coprocessor の形。押し下げた経路を実際に通ったことを確かめる。 */
   readonly shapes = new Set<string>();
 
+  constructor(private readonly opts: ThreeWayOptions = {}) {
+    this.regions = opts.regions ?? [1, 4, 8];
+    this.clusters = this.regions.map((regions) =>
+      cluster({ seed: opts.seed, regions, splitTables: [1, 2, 3], skewMs: [160, -80, 40, -120, 95, -35, 15, -150], maxBatchRows: 3, genMaxBatches: 5, faults: opts.faults, sstLeaseMs: opts.sstLeaseMs }),
+    );
+    this.engines = this.clusters.map((c) => new SqlEngine(c.client));
+    this.rng = new SeededRng(opts.seed ?? 42);
+  }
+
   async exec(sql: string, params: SqlValue[] = []) {
+    this.log.push(sql);
     this.oracle.run(sql, params);
     for (const e of this.engines) await e.run(sql, params);
+  }
+  /** 失敗してもよい文。どの配置でも SQLite と同じ文言で失敗するか、同じように通る。通れば true。 */
+  async attempt(sql: string): Promise<boolean> {
+    this.log.push(sql);
+    const outcome = async (run: () => Promise<unknown> | unknown) => {
+      try {
+        await run();
+        return "ok";
+      } catch (e) {
+        if (!(e instanceof SqlError) && !(e as { code?: string }).code) throw e;
+        return (e as Error).message;
+      }
+    };
+    const expected = await outcome(() => this.oracle.run(sql));
+    for (const [i, e] of this.engines.entries()) expect(await outcome(() => this.clusters[i]!.run(e.run(sql))), `${this.regions[i]} Region: ${sql}`).toBe(expected);
+    return expected === "ok";
   }
   /**
    * sorted でない問い合わせは行の順を問わない。free は、SQLite がグループの中のどの行の値を返してもよい問い合わせで、
    * Tier 1 と Tier 2 が同じ行を選ぶことだけを確かめる。
+   * during は、Tier 2 が時刻を固定してから最初のタスクが読み始めるまでの間に流す文。答えには現れない。
    */
-  async query(sql: string, { sorted = /ORDER BY[^()]*$/i.test(sql), params = [], free = false }: { sorted?: boolean; params?: SqlValue[]; free?: boolean } = {}) {
+  async query(sql: string, { sorted = /ORDER BY[^()]*$/i.test(sql), params = [], free = false, during }: { sorted?: boolean; params?: SqlValue[]; free?: boolean; during?: (i: number) => Promise<void> } = {}) {
     this.queries++;
+    this.log.push(sql);
     const attempt = async (run: () => Promise<OracleResult> | OracleResult) => {
       try {
         return { result: await run() };
@@ -1215,28 +1285,35 @@ class ThreeWay {
       }
     };
     let expected = await attempt(() => this.oracle.run(sql, params));
+    if (!expected.result) this.failed++;
     for (const [i, c] of this.clusters.entries()) {
       await scatter(c, this.rng);
       const executor = c.executorRpc;
+      let started = false;
       const tiers = {
-        "Tier 1": await attempt(() => this.engines[i]!.run(sql, params)),
+        "Tier 1": await attempt(() => c.run(this.engines[i]!.run(sql, params))),
         "Tier 2": await attempt(() =>
-          c.mpp({
-            runMap: (t) => {
-              const { partialAgg, topN, limit, filter, scanKind } = t.plan;
-              for (const [name, on] of Object.entries({ partialAgg, topN, limit, filter, [scanKind]: true })) if (on !== undefined) this.shapes.add(name);
-              return executor.runMap(t);
+          c.run(c.mpp({
+            runMap: async (t) => {
+              const { partialAgg, topN, limit, filter, scanKind, index } = t.plan;
+              const used = { partialAgg, topN, limit, filter, [scanKind]: true, index_expr: index?.keyColumns.find((k) => k.expr), index_partial: index?.whereExpr };
+              for (const [name, on] of Object.entries(used)) if (on !== undefined) this.shapes.add(name);
+              if (during && !started) {
+                started = true;
+                await during(i);
+              }
+              return executor.runMap(this.opts.corrupt?.(t) ?? t);
             },
             runReduce: (q) => executor.runReduce(q),
-          }).run(sql, params),
+          }).run(sql, params)),
         ),
       };
+      if (during && !started) await c.run(during(i));
       if (free) expected = tiers["Tier 1"];
       for (const [tier, actual] of Object.entries(tiers)) {
-        const at = `${tier}, ${[1, 4, 8][i]} Region: ${sql}`;
+        const at = `${tier}, ${this.regions[i]} Region: ${sql}`;
         if (!expected.result) {
-          expect(actual.error, at).toBeDefined();
-          expect(/overflow/.test(actual.error!), at).toBe(/overflow/.test(expected.error!));
+          expect(actual.error, at).toBe(expected.error);
           continue;
         }
         if (!actual.result) throw Error(`${at}\n${actual.error}`);
@@ -1251,7 +1328,318 @@ class ThreeWay {
   }
 }
 
+/**
+ * 表の定義の機能 (VIRTUAL・STORED の生成列、CHECK、STRICT、式索引、部分索引) を乱択で組み合わせた表 t に、書込・ALTER TABLE・索引の
+ * 作り直し・Split を挟みながら、問い合わせを 3 者で突き合わせる。R2 の状態は query が毎回ばらすので、.sst と WAL には、
+ * 版の違う行 (後から足した列のスロットがない行、消した列の値が残る行) が混ざる。
+ * 4 回に 1 回は、定義の変更と書込を、Tier 2 が時刻を固定した後、最初のタスクが読む前に流す。
+ */
+async function tableFeatures(seed: number, opts: Pick<ThreeWayOptions, "faults" | "corrupt"> = {}) {
+  const env = new ThreeWay({ regions: [1, 4], seed, ...opts });
+  const stats = { ddl: 0, writes: 0, splits: 0, during: 0, shortRows: 0, droppedValues: 0 };
+  const rng = new SeededRng(seed * 6151 + 11);
+  const strict = rng.int(0, 3) === 0;
+  const MAX_ID = 30;
+  /** 書ける列。 */
+  let cols = ["a", "b", "c"];
+  let g = rowExprGen(rng, cols);
+  const pick = <T,>(xs: readonly T[]): T => xs[rng.int(0, xs.length)]!;
+  const type = () => (strict ? pick(["ANY", "ANY", "ANY", "TEXT", "INT"]) : g.type());
+  /** 生成列の型。REAL の生成列の整数値を式が写すと、SQLite は型を失う (docs/overview.md) ので作らない。 */
+  const generatedType = () => type().replace("REAL", "NUMERIC");
+  /** 索引や生成列に使った式と、部分索引の述語。問い合わせも同じものを使い、索引で引かせる。 */
+  let keys: string[] = [];
+  let preds: string[] = [];
+  /** 索引の先頭の列と、その列だけの述語。索引だけを読んで答えられる。 */
+  let covered: { readonly column: string; readonly pred: string }[] = [];
+  let names = 0;
+  const valid = (expr: string) => {
+    try {
+      env.oracle.run(`SELECT ${expr} FROM t LIMIT 0`);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  /** 列の並びを SQLite に聞き直す。使えなくなった式は捨てる。 */
+  const refresh = () => {
+    const info = env.oracle.run("SELECT name, hidden FROM pragma_table_xinfo('t') WHERE name NOT IN ('id', 'big')").rows.map((r) => r.map((v) => String((v as { value: unknown }).value)));
+    cols = info.filter(([, hidden]) => hidden === "0").map(([name]) => name!);
+    g = rowExprGen(rng, info.map(([name]) => name!));
+    [keys, preds] = [keys.filter(valid), preds.filter(valid)];
+    covered = covered.filter((x) => valid(x.column) && valid(x.pred));
+  };
+  const key = () => (keys.length && rng.int(0, 4) ? pick(keys) : g.term());
+  const pred = () => (preds.length && rng.int(0, 3) ? pick(preds) : g.cond());
+  const fresh = (prefix: string) => prefix + ++names;
+  const createIndex = () => {
+    if (rng.int(0, 3) === 0) {
+      const column = g.col();
+      const p = rowExprGen(rng, [column]).cond();
+      preds.push(p);
+      covered.push({ column, pred: p });
+      return `CREATE INDEX ${fresh("i")} ON t (${column}${pick(["", " DESC", `, ${g.computed()}`])}) WHERE ${p}`;
+    }
+    const [k, p] = [g.computed(), g.cond()];
+    const list = pick([k, k, `${k}, ${g.col()} DESC`, g.col(), `${g.col()}, ${k}`, `${g.col()}, ${k}`]);
+    const partial = rng.int(0, 2) === 0;
+    keys.push(...(list.includes(k) ? [k] : [list]));
+    if (partial) preds.push(p);
+    return `CREATE ${rng.int(0, 5) ? "" : "UNIQUE "}INDEX ${fresh("i")} ON t (${list})${partial ? ` WHERE ${p}` : ""}`;
+  };
+  const alter = (): string =>
+    pick([
+      () => `ALTER TABLE t ADD COLUMN ${fresh("d")} ${type()} DEFAULT ${g.value()}`,
+      () => `ALTER TABLE t ADD COLUMN ${fresh("d")} ${type()} DEFAULT ${g.value()}`,
+      () => `ALTER TABLE t ADD COLUMN ${fresh("v")} ${generatedType()} AS (${g.computed()})`,
+      () => `ALTER TABLE t ADD COLUMN ${fresh("d")} ${type()} NOT NULL DEFAULT ${pick(["1", "'b'"])} CHECK (${g.cond()} OR id > 0)`,
+      // 式や索引の使う列は消せないので、使われていない列を多めに選ぶ。
+      () => `ALTER TABLE t DROP COLUMN ${pick(["junk", ...cols.filter((c) => /^(junk|d\d+)$/.test(c)), g.col()])}`,
+      () => (cols.includes("junk") ? "ALTER TABLE t DROP COLUMN junk" : `ALTER TABLE t ADD COLUMN junk ${type()} DEFAULT ${g.value()}`),
+      // 消した列と同じ名前の列。消した値が戻ってはならない。
+      () => `ALTER TABLE t ADD COLUMN junk ${type()} DEFAULT ${g.value()}`,
+      () => `ALTER TABLE t RENAME COLUMN ${g.col()} TO ${fresh("r")}`,
+      () => `DROP INDEX i${rng.int(1, names + 2)}`,
+      createIndex,
+      createIndex,
+    ])();
+  const write = () => randomWrite(rng, g, cols, { excluded: false, named: true, maxId: MAX_ID });
+  const query = () => {
+    if (covered.length && rng.int(0, 4) === 0) {
+      const { column, pred: p } = pick(covered);
+      return pick([`SELECT ${column} FROM t WHERE ${p}`, `SELECT count(*), sum(length(${column})) FROM t WHERE ${p}`, `SELECT id, ${column} FROM t WHERE (${p}) AND ${column} >= ${g.value()}`]);
+    }
+    const [x, y] = [g.col(), g.col()];
+    const k = key();
+    return pick([
+      () => "SELECT * FROM t",
+      () => `SELECT * FROM t WHERE ${g.cond()}`,
+      () => `SELECT * FROM t WHERE (${pred()}) AND ${g.cond()}`,
+      () => `SELECT id, ${g.term()} FROM t WHERE ${k} ${pick(["=", "<", ">=", "IS"])} ${g.value()}`,
+      () => `SELECT ${k} FROM t WHERE ${k} IS NOT NULL`,
+      () => `SELECT ${k} FROM t WHERE ${pred()}`,
+      () => `SELECT ${x} FROM t WHERE ${x} ${pick(["=", "<", ">="])} ${g.value()}`,
+      () => `SELECT count(*), count(${k}), sum(length(${k})) FROM t WHERE ${pred()}`,
+      () => `SELECT count(*), count(${x}), min(id), max(id), sum(length(${x})), count(DISTINCT ${y}) FROM t WHERE ${g.cond()}`,
+      () => `SELECT count(*), min(id), sum(length(${g.term()})) FROM t GROUP BY ${/[a-z]/i.test(k) ? k : g.col()}`,
+      () => `SELECT id, ${k} FROM t ORDER BY ${k}${pick(["", " DESC"])}, id LIMIT ${rng.int(1, 12)}`,
+      () => `SELECT x.id, y.id FROM t x JOIN t y ON x.${x} = y.${y} WHERE x.id < 10`,
+      () => `SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t y WHERE y.${x} = t.${y} AND y.id <> t.id)`,
+      () => `SELECT id, row_number() OVER (PARTITION BY ${k} ORDER BY id) FROM t`,
+    ])();
+  };
+  /** 定義を変える文を 1 つ流し、列の並びを聞き直す。 */
+  const change = async () => {
+    if (await env.attempt(alter())) stats.ddl++;
+    refresh();
+  };
+  const split = async () => {
+    for (const c of env.clusters) {
+      const { tableId } = c.meta.getCatalog().tablesByFoldedName.get("t")!;
+      const at = encodeDataSlotPrefix(tableId, rng.int(1, 0xffff));
+      const owner = c.meta.routes().find((r) => compareBytes(r.span.startKey, at) < 0 && compareBytes(at, r.span.endKey) < 0);
+      if (!owner) continue;
+      await c.run(c.splitter().splitRegion(owner.regionId, at, c.rt.uuid()));
+      stats.splits++;
+    }
+  };
+  /** 今の版より短い行と、消した列の値が残る行を数える。混ざっていなければ、この試験は何も確かめていない。 */
+  const census = () => {
+    for (const c of env.clusters) {
+      const table = c.meta.getCatalog().tablesByFoldedName.get("t")!;
+      for (const { regionId } of c.meta.routes())
+        for (const { key: k, value } of c.region(regionId).store.exportPage(null, Infinity).latest) {
+          const header = decodeDataKeyHeader(k);
+          if (!value || header?.tableId !== table.tableId || header.kind !== 0) continue;
+          const row = decodeRawRow(value);
+          if (row.length < table.physicalSlots.length) stats.shortRows++;
+          if (table.physicalSlots.some((s) => s.dropped && row[s.slotIndex])) stats.droppedValues++;
+        }
+    }
+  };
+  try {
+    const id = pick(["INTEGER PRIMARY KEY", "INT PRIMARY KEY"]);
+    const options = [...(strict ? ["STRICT"] : []), ...(rng.int(0, 4) === 0 ? ["WITHOUT ROWID"] : [])];
+    const generated = [g.computed(), g.computed()];
+    keys.push("v", "s");
+    await env.exec(
+      `CREATE TABLE t (id ${id}, junk ${type()}, ${cols.map((c) => `${c} ${type()}`).join(", ")}, v ${generatedType()} AS (${generated[0]}), s ${generatedType()} AS (${generated[1]}) STORED, w ${strict ? "ANY" : ""} AS (v || 'x'), ` +
+        // 行の外に置かれる大きな値。索引のキーには 64 KiB の上限があるので、そのままでは使わず、計算した短い値だけを使わせる。
+        `big TEXT, bl INT AS (length(big)), bs TEXT AS (substr(big, 1, 2) || c)` +
+        `${rng.int(0, 3) ? "" : `, CHECK (${g.cond()} OR id % 3 > 0)`}) ${options.join(", ")}`,
+    );
+    refresh();
+    for (let i = 1; i <= MAX_ID; i++) await env.attempt(`INSERT INTO t (id, ${cols.join(", ")}) VALUES (${i}, ${cols.map(() => g.value()).join(", ")})`);
+    if (rng.int(0, 2)) await env.exec(`UPDATE t SET big = 'q' || replace(hex(zeroblob(35000)), '0', 'z') WHERE id % 9 = ${rng.int(0, 9)}`);
+    await env.attempt(createIndex());
+    for (let round = 0; round < 6; round++) {
+      for (let i = 0; i < 3; i++) if (await env.attempt(write())) stats.writes++;
+      if (round % 3 === 1) await split();
+      if (rng.int(0, 3)) await change();
+      census();
+      for (let i = 0; i < 4; i++) await env.query(query());
+      if (rng.int(0, 3)) continue;
+      // 固定した後に流す文は、Region ごとに流してから、SQLite に流して答えを合わせる。
+      const statements = [write(), alter(), "INSERT OR REPLACE INTO t (id) VALUES (1), (2), (3)", "DELETE FROM t WHERE id % 4 = 0"];
+      const outcomes: boolean[][] = env.clusters.map(() => []);
+      await env.query(query(), {
+        during: async (i) => {
+          for (const sql of statements)
+            outcomes[i]!.push(await env.engines[i]!.run(sql).then(() => true, (e: unknown) => {
+              if (!(e instanceof SqlError)) throw e;
+              return false;
+            }));
+          await scatter(env.clusters[i]!, rng);
+        },
+      });
+      const expected = statements.map((sql) => {
+        try {
+          env.oracle.run(sql);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      for (const o of outcomes) expect(o, statements.join("; ")).toEqual(expected);
+      stats.during++;
+      refresh();
+      await env.query("SELECT * FROM t");
+    }
+    return { stats, shapes: env.shapes, queries: env.queries, failed: env.failed };
+  } catch (e) {
+    if (process.env.STATS) console.log(env.log.filter((x) => !/^(SELECT|INSERT INTO t \(id, .*\) VALUES \([^()]*\)$)/.test(x)).join(";\n"));
+    throw e;
+  } finally {
+    env.close();
+  }
+}
+
 describe("規則 4: SQLite = Tier 1 (Coprocessor) = Tier 2 (R2 + Exchange)", () => {
+  it("生成列・CHECK・STRICT・式索引・部分索引・列の追加と削除が、.sst と Split を挟んでも全セル一致する", async () => {
+    const total = { ddl: 0, writes: 0, splits: 0, during: 0, shortRows: 0, droppedValues: 0, queries: 0, failed: 0 };
+    const shapes = new Set<string>();
+    for (const seed of seedRange(process.env.FEATURE_SEEDS, 12)) {
+      const r = await tableFeatures(seed).catch((e: Error) => {
+        e.message = `seed ${seed}: ${e.message}`;
+        throw e;
+      });
+      for (const [k, v] of Object.entries({ ...r.stats, queries: r.queries, failed: r.failed })) total[k as keyof typeof total] += v;
+      r.shapes.forEach((x) => shapes.add(x));
+    }
+    if (process.env.STATS) console.log(JSON.stringify(total), [...shapes].sort().join());
+    expect(total.failed / total.queries).toBeLessThan(0.1);
+    // 種を絞って流すときは、通る経路が揃わない。
+    if (process.env.FEATURE_SEEDS) return;
+    for (const k of ["ddl", "writes", "splits", "during", "shortRows", "droppedValues"] as const) expect(total[k], k).toBeGreaterThan(0);
+    for (const shape of ["index_expr", "index_partial", "index_covering", "partialAgg", "topN"]) expect(shapes, shape).toContain(shape);
+  }, 120_000);
+
+  it("前からある行で計算できない VIRTUAL 列は、その列を読む問い合わせだけが、どの経路でも同じ誤りになる", async () => {
+    const env = new ThreeWay({ regions: [1, 4] });
+    try {
+      await env.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, n INT)");
+      await env.exec(`INSERT INTO t VALUES ${Array.from({ length: 24 }, (_, i) => `(${i + 1}, '${i === 7 ? "{" : `{"x":${i % 5},"pad":"${"p".repeat(i % 6 ? 3 : 70_000)}"}`}', ${i})`).join(", ")}`);
+      await env.exec("ALTER TABLE t ADD COLUMN x AS (json_extract(a, '$.x'))");
+      // 誤りの行を、同じ WHERE の別の条件が短絡で除く形は、SQLite と違う (test/open/virtual-column-evaluated-eagerly)。
+      const queries = [
+        "SELECT id, n FROM t ORDER BY id", "SELECT count(*) FROM t", "SELECT x FROM t", "SELECT * FROM t", "SELECT sum(x) FROM t", "SELECT id FROM t WHERE x = 3",
+        "SELECT id, x FROM t WHERE id <> 8 ORDER BY id", "SELECT x, count(*) FROM t WHERE n <> 7 GROUP BY x", "SELECT id FROM t WHERE id IN (9, 14, 20) AND x = 3 ORDER BY id",
+        "SELECT id, x FROM t WHERE id > 8 ORDER BY x, id LIMIT 4", "SELECT s.id FROM t s JOIN t u ON s.x = u.n WHERE s.id > 8 AND u.id < 8",
+      ];
+      for (const q of queries) await env.query(q);
+      expect(env.failed).toBe(4);
+      await env.exec("DELETE FROM t WHERE id = 8");
+      await env.exec("CREATE INDEX tx ON t (x) WHERE x > 1");
+      for (const q of [...queries, "SELECT x FROM t WHERE x > 1 ORDER BY x"]) await env.query(q);
+      expect(env.failed).toBe(4);
+    } finally {
+      env.close();
+    }
+  });
+
+  // 陰性対照: 掃除の前に固定を外す。答えを守っているのが固定であることを、消した後の答えか誤りになることで確かめる。
+  it.each([false, true])("時刻を固定した後に、読んでいる索引・列・表が消えても、固定した時刻の答えになる (固定を外す=%s)", async (unpinned) => {
+    let lost = 0;
+    const compact = async (c: Cluster) => {
+      for (const { regionId } of c.meta.routes()) await c.maintain(regionId, { sst: true, retentionMs: 0, pins: [] });
+      // 組み立ての猶予が切れてから片付ける。
+      await sleep(c.rt, 100);
+      for (const { regionId } of c.meta.routes()) await c.collectR2Garbage(regionId);
+    };
+    const drops = [
+      ["DROP INDEX p"], ["DROP INDEX x", "DROP INDEX p", "ALTER TABLE t DROP COLUMN g", "ALTER TABLE t DROP COLUMN w"],
+      ["ALTER TABLE t RENAME TO old", "CREATE TABLE t (id INTEGER PRIMARY KEY, a INT)", "INSERT INTO t VALUES (1, 1)"],
+      ["DROP TABLE t", "CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, n INT, w TEXT, g TEXT)", "INSERT INTO t VALUES (1, 1, 1, 'new', 'new')"],
+    ];
+    const queries = [
+      ["SELECT a FROM t WHERE a > 3", "index_partial"], ["SELECT g, count(*) FROM t GROUP BY g", "index_covering"],
+      ["SELECT id, w, g FROM t ORDER BY w DESC, id LIMIT 5", "table"], ["SELECT count(*), sum(n) FROM t WHERE g LIKE '%1%'", "table"],
+    ] as const;
+    for (const drop of drops)
+      for (const [sql, path] of queries) {
+        const env = new ThreeWay({ regions: [1, 4], seed: drops.indexOf(drop) + 1, sstLeaseMs: 50 });
+        try {
+          await env.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, n INT)");
+          await env.exec(`INSERT INTO t VALUES ${Array.from({ length: 20 }, (_, i) => `(${i + 1}, ${i % 7}, ${i})`).join(", ")}`);
+          await env.exec("ALTER TABLE t ADD COLUMN w TEXT DEFAULT 'w'");
+          await env.exec("ALTER TABLE t ADD COLUMN g TEXT AS (w || a)");
+          await env.exec("CREATE INDEX p ON t (a) WHERE a > 3");
+          await env.exec("CREATE INDEX x ON t (g, a + n)");
+          await env.exec("UPDATE t SET w = 'v' WHERE id % 5 = 0");
+          for (const c of env.clusters) await c.run(compact(c));
+          const asked = env.query(sql, {
+            during: async (i) => {
+              const c = env.clusters[i]!;
+              for (const s of drop) await env.engines[i]!.run(s);
+              if (unpinned) for (const { regionId } of c.meta.routes()) for (const { pinId } of c.region(regionId).store.snapshotPins()) c.region(regionId).releaseSnapshotPin(pinId);
+              await compact(c);
+            },
+          });
+          if (unpinned) {
+            await asked.catch((e: Error) => {
+              if (!/^Tier 2, /.test(e.message)) throw e;
+              lost++;
+            });
+            continue;
+          }
+          await asked;
+          expect(env.shapes, sql).toContain(path);
+          for (const s of drop) env.oracle.run(s);
+          await env.query("SELECT * FROM t");
+        } finally {
+          env.close();
+        }
+      }
+    if (process.env.STATS) console.log({ unpinned, lost });
+    expect(lost > 0).toBe(unpinned);
+  });
+
+  // 同じ検査器が、R2 の読取と、版の違う行の読み方の欠陥を捕まえること。故障は Tier 2 の答えだけを変える。
+  const withoutDefaults = (t: MapTask): MapTask => ({ ...t, plan: { ...t.plan, table: { ...t.plan.table, physicalSlots: t.plan.table.physicalSlots.map((s) => ({ ...s, defaultValue: null })) } } });
+  const storedOnly = (t: MapTask): MapTask => ({ ...t, plan: { ...t.plan, table: { ...t.plan.table, columns: t.plan.table.columns.map(({ generated: _, ...c }) => c) } } });
+  const oneSlotOff = (t: MapTask): MapTask => {
+    // 消した列のスロットを詰めた版で読む。
+    const { physicalSlots } = t.plan.table;
+    const shift = (slot: number) => slot - physicalSlots.filter((s) => s.dropped && s.slotIndex < slot).length;
+    return { ...t, plan: { ...t.plan, outputSlots: t.plan.outputSlots.map(shift) } };
+  };
+  it.each([
+    ["skipUnflushedTail", { faults: { skipUnflushedTail: true } }],
+    ["tombstoneIgnoredInMerge", { faults: { tombstoneIgnoredInMerge: true } }],
+    ["足した列の既定値を補わない", { corrupt: withoutDefaults }],
+    ["VIRTUAL 列を計算しない", { corrupt: storedOnly }],
+    ["消した列のスロットを詰めて読む", { corrupt: oneSlotOff }],
+  ] as const)("陰性対照: %s と、答えが食い違う", async (_, broken) => {
+    let caught = "";
+    for (let seed = 1; seed <= 6 && !caught; seed++)
+      await tableFeatures(seed, broken).catch((e: Error) => {
+        if (!/^Tier 2, .*\n.*(mismatch|count)/s.test(e.message)) throw e;
+        caught = `seed ${seed}: ${e.message}`;
+      });
+    if (process.env.STATS) console.log(caught.slice(0, 300));
+    expect(caught).not.toBe("");
+  }, 120_000);
+
   it("集約・TopN・結合・窓関数・副問い合わせが、削除と再挿入・ADD COLUMN・索引・Split を挟んでも全セル一致する", async () => {
     const env = new ThreeWay();
     try {
@@ -1378,6 +1766,28 @@ const ROWS = 60;
 const retryable = (e: unknown) =>
   e instanceof ConflictError || e instanceof StaleSchemaError || e instanceof SnapshotTooOldError || (e instanceof SqlError && e.code === "SQLITE_BUSY");
 
+/** 混沌試験の表 m の行。junk は後で消す列、z と again は後から足す列 (again は、消した junk と同じ名前になる) で、書かなければ undefined。 */
+interface ChaosRow {
+  readonly id: number;
+  readonly grp: number;
+  readonly n: bigint;
+  readonly r: number;
+  readonly s: string;
+  readonly junk?: string;
+  readonly z?: string;
+  readonly again?: string;
+}
+const ORDINARY = "n INTEGER CHECK (n BETWEEN -500 AND 499), r REAL, s TEXT, v INTEGER AS (n * 2 + grp), st TEXT AS (s || ':' || grp) STORED";
+const text = (x: string | undefined) => (x === undefined ? "NULL" : `'${x}'`);
+/** 表 m の定義の版。ALTER TABLE を 1 つ終えるごとに進む。columns は `SELECT *` の列で、答えがどの版のものかを表す。 */
+const VERSIONS: readonly { readonly alter?: string; readonly columns: string; readonly create: string; readonly later: (row: ChaosRow) => string }[] = [
+  { columns: "id,grp,junk,n,r,s,v,st", create: `id INTEGER PRIMARY KEY, grp INTEGER, junk TEXT, ${ORDINARY}`, later: () => "" },
+  { alter: "ALTER TABLE m DROP COLUMN junk", columns: "id,grp,n,r,s,v,st", create: `id INTEGER PRIMARY KEY, grp INTEGER, ${ORDINARY}`, later: () => "" },
+  { alter: "ALTER TABLE m ADD COLUMN z TEXT DEFAULT 'dz'", columns: "id,grp,n,r,s,v,st,z", create: `id INTEGER PRIMARY KEY, grp INTEGER, ${ORDINARY}, z TEXT`, later: (row) => `, ${text(row.z ?? "dz")}` },
+  { alter: "ALTER TABLE m ADD COLUMN junk TEXT DEFAULT 'again'", columns: "id,grp,n,r,s,v,st,z,junk", create: `id INTEGER PRIMARY KEY, grp INTEGER, ${ORDINARY}, z TEXT, junk TEXT`, later: (row) => `, ${text(row.z ?? "dz")}, ${text(row.again ?? "again")}` },
+];
+const LAST = VERSIONS.length - 1;
+
 /**
  * 書き手は、行の今の値に依らない文だけを送り、確定時刻と共に記録する。だから、どの時刻の表も記録だけから作り直せる。
  * 分散問い合わせの答えは全て、その答えが名乗る時刻の表を本物の SQLite に作り、同じ SQL を流した結果と突き合わせる。
@@ -1409,9 +1819,10 @@ async function chaos(seed: number, faults?: Faults) {
     commits: 0, queries: 0, resumed: 0, crashedMaps: 0, latePuts: 0, crashedReduces: 0, abandonedSsts: 0, splits: 0, aborted: 0,
     ddl: 0, dropped: 0, collected: 0, busy: 0, regions: 1, retiredWhileReading: 0, expiredWhileReading: 0,
   };
-  type Row = readonly [id: number, grp: number, n: bigint, r: number, s: string];
-  const history: { ts: HlcBytes; puts: Row[]; deletes: number[] }[] = [];
-  const answers: { sql: string; result: MppResult; acked: ReadonlySet<unknown> }[] = [];
+  const history: { ts: HlcBytes; puts: ChaosRow[]; deletes: number[] }[] = [];
+  const answers: { sql: string; result: MppResult; acked: ReadonlySet<unknown>; ackedVersion: number }[] = [];
+  /** OK を返した ALTER TABLE の数。 */
+  let version = 0;
   const open = new Set<{ readonly readTs: HlcBytes }>();
   const pins = () => [...open].map((tx) => tx.readTs).filter((ts) => decodeHlc(ts).physicalMs > 0);
   const guard = async (name: string, run: () => Promise<void>) => {
@@ -1459,8 +1870,17 @@ async function chaos(seed: number, faults?: Faults) {
   let quiet = false;
   let indexed = false;
   const busy = () => working > 0;
-  const literal = ([id, grp, n, r, s]: Row) => `(${id}, ${grp}, ${n}, ${r}, '${s}')`;
-  const randomRow = (id: number): Row => [id, rng.int(0, 7), BigInt(rng.int(-500, 500)), rng.int(1, 300) / 7, "s" + rng.int(0, 30)];
+  const randomRow = (id: number): ChaosRow => ({
+    id, grp: rng.int(0, 7), n: BigInt(rng.int(-500, 500)), r: rng.int(1, 300) / 7, s: "s" + rng.int(0, 30),
+    ...(version === 0 ? { junk: "j" + rng.int(0, 9) } : {}),
+    ...(version >= 2 && rng.bool(0.5) ? { z: "z" + rng.int(0, 4) } : {}),
+    ...(version === LAST && rng.bool(0.5) ? { again: "a" + rng.int(0, 4) } : {}),
+  });
+  /** 省いた列には既定値が入るので、列の揃った行ごとに文を分ける。 */
+  const insert = (row: ChaosRow) => {
+    const extra = Object.entries({ junk: row.junk ?? row.again, z: row.z }).filter(([, v]) => v !== undefined);
+    return `INSERT OR REPLACE INTO m (${["id", "grp", "n", "r", "s", ...extra.map(([k]) => k)]}) VALUES (${row.id}, ${row.grp}, ${row.n}, ${row.r}, ${text(row.s)}${extra.map(([, v]) => ", " + text(v)).join("")})`;
+  };
 
   const writer = (name: string) =>
     guard(name, async () => {
@@ -1469,18 +1889,18 @@ async function chaos(seed: number, faults?: Faults) {
         while (quiet) await sleep(c.rt, 5);
         const ids = [...new Set(Array.from({ length: rng.int(1, 5) }, () => rng.int(1, ROWS + 20)))];
         const deletes = ids.filter(() => rng.bool(0.3));
-        const puts = ids.filter((id) => !deletes.includes(id)).map(randomRow);
-        const statements = [
-          ...(puts.length ? [`INSERT OR REPLACE INTO m (id, grp, n, r, s) VALUES ${puts.map(literal).join(", ")}`] : []),
-          ...(deletes.length ? [`DELETE FROM m WHERE id IN (${deletes.join(", ")})`] : []),
-        ];
+        let puts: ChaosRow[] = [];
         await retry(async () => {
+          puts = ids.filter((id) => !deletes.includes(id)).map(randomRow);
+          const statements = [...puts.map(insert), ...(deletes.length ? [`DELETE FROM m WHERE id IN (${deletes.join(", ")})`] : [])];
           try {
             await sql.run("BEGIN");
             for (const s of statements) await sql.run(s);
             await sql.run("COMMIT");
           } catch (e) {
             if (sql.inTransaction()) await sql.run("ROLLBACK");
+            // 列を消す ALTER TABLE が、知らせより先に効いた。
+            if (/no column named junk/.test((e as Error).message)) throw new ConflictError("the column is gone");
             throw e;
           }
         });
@@ -1545,14 +1965,28 @@ async function chaos(seed: number, faults?: Faults) {
     "SELECT COUNT(DISTINCT s), COUNT(DISTINCT grp) FROM m WHERE n > 0",
     "SELECT a.grp, COUNT(*), SUM(a.n - b.n) FROM m a JOIN m b ON a.grp = b.grp AND a.id < b.id GROUP BY a.grp ORDER BY 1",
     "SELECT grp, n FROM m WHERE grp = 3 ORDER BY n, id",
+    "SELECT id, v, st FROM m WHERE v > 100 ORDER BY v, id",
+    "SELECT v, st FROM m WHERE v < 0",
+    "SELECT v % 5, COUNT(*), MIN(st), MAX(st) FROM m GROUP BY v % 5",
+    "SELECT COUNT(*), SUM(n + grp) FROM m WHERE n + grp > 0",
+    "SELECT s, n FROM m WHERE s > 's2' ORDER BY s, n",
+  ];
+  /** 最後の版でだけ流せる問い合わせ。 */
+  const LATE_QUERIES = [
+    "SELECT * FROM m ORDER BY id",
+    "SELECT z, COUNT(*), COUNT(junk), MIN(junk), MAX(junk) FROM m GROUP BY z ORDER BY 1",
+    "SELECT id, z, junk FROM m WHERE z = 'dz' OR junk <> 'again' ORDER BY id",
+    "SELECT junk, st FROM m WHERE junk = 'again' AND v > 0",
   ];
   const analyst = (name: string) =>
     guard(name, async () => {
       c.newWorker();
       const cache = c.workers.at(-1)!;
       let queue = [...QUERIES].sort(() => rng.nextFloat() - 0.5);
-      for (let i = 0; i < 9; i++) {
-        const sql = queue.pop()!;
+      for (let i = 0; i < 14; i++) {
+        while (i >= 10 && version < LAST) await sleep(c.rt, 5);
+        const sql = i >= 10 ? LATE_QUERIES[i - 10]! : queue.pop()!;
+        const ackedVersion = version;
         // 時刻ではなく集合で持つ。何も書かない確定の時刻までには、まだ OK を返していない並行中の確定も並び得る。
         const acked = new Set(history);
         const result = await retry(async () => {
@@ -1576,7 +2010,7 @@ async function chaos(seed: number, faults?: Faults) {
           if (show(again.rows).join() !== show(done.rows).join()) violations.push(`${name}: ${queryId} changed its answer`);
           return done;
         });
-        answers.push({ sql, result, acked });
+        answers.push({ sql, result, acked, ackedVersion });
         stats.queries++;
         if (!queue.length) queue = [...QUERIES];
         await sleep(c.rt, rng.int(0, 15));
@@ -1636,14 +2070,18 @@ async function chaos(seed: number, faults?: Faults) {
   const ddl = () =>
     guard("ddl", async () => {
       const { sql } = session();
-      for (const op of ["CREATE INDEX m_grp ON m (grp, n)", "DROP INDEX m_grp", "CREATE INDEX m_grp ON m (grp, n)", "ALTER TABLE other ADD COLUMN w INTEGER DEFAULT 5"]) {
-        await sleep(c.rt, rng.int(30, 120));
+      for (const op of [
+        "CREATE INDEX m_grp ON m (grp, n)", VERSIONS[1]!.alter!, "CREATE INDEX m_v ON m (v, st)", "DROP INDEX m_grp", VERSIONS[2]!.alter!,
+        "CREATE INDEX m_p ON m (s, n) WHERE s > 's2'", VERSIONS[3]!.alter!, "CREATE INDEX m_grp ON m (grp, n, (n + grp))", "ALTER TABLE other ADD COLUMN w INTEGER DEFAULT 5",
+      ]) {
+        await sleep(c.rt, rng.int(10, 60));
         let attempts = 0;
         await retry(() => {
           quiet = ++attempts > 5;
           return sql.run(op);
         });
         quiet = false;
+        if (op === VERSIONS[version + 1]?.alter) version++;
         indexed = true;
         stats.ddl++;
       }
@@ -1652,34 +2090,41 @@ async function chaos(seed: number, faults?: Faults) {
   try {
     await c.run((async () => {
       const { sql, last } = session();
-      await sql.run("CREATE TABLE m (id INTEGER PRIMARY KEY, grp INTEGER, n INTEGER, r REAL, s TEXT)");
+      await sql.run(`CREATE TABLE m (${VERSIONS[0]!.create}) STRICT`);
       await sql.run("CREATE TABLE other (id INTEGER PRIMARY KEY, v TEXT)");
       const rows = Array.from({ length: ROWS }, (_, i) => randomRow(i + 1));
-      await sql.run(`INSERT INTO m VALUES ${rows.map(literal).join(", ")}`);
+      await sql.run("BEGIN");
+      for (const row of rows) await sql.run(insert(row));
+      await sql.run("COMMIT");
       history.push({ ts: last.ts!, puts: rows, deletes: [] });
       await Promise.all([writer("writer0"), writer("writer1"), writer("writer2"), analyst("analyst0"), analyst("analyst1"), keeper(), splitter(), ddl()]);
     })());
 
     // ---- 全ての答えを、記録から作り直した表と突き合わせる ----
     history.sort((a, b) => compareHlc(a.ts, b.ts));
-    const answerAt = (sql: string, at: HlcBytes, acked?: ReadonlySet<unknown>): OracleResult => {
-      const rows = new Map<number, Row>();
+    const answerAt = (sql: string, at: HlcBytes, { create, later }: (typeof VERSIONS)[number], acked?: ReadonlySet<unknown>): OracleResult => {
+      const rows = new Map<number, ChaosRow>();
       for (const h of history) {
         if (compareHlc(h.ts, at) > 0 && !acked?.has(h)) continue;
         for (const id of h.deletes) rows.delete(id);
-        for (const row of h.puts) rows.set(row[0], row);
+        for (const row of h.puts) rows.set(row.id, row);
       }
       const oracle = new SqliteOracle();
       try {
-        oracle.exec("CREATE TABLE m (id INTEGER PRIMARY KEY, grp INTEGER, n INTEGER, r REAL, s TEXT)");
-        if (rows.size) oracle.exec(`INSERT INTO m VALUES ${[...rows.values()].map(literal).join(", ")}`);
+        oracle.exec(`CREATE TABLE m (${create}) STRICT`);
+        const first = (row: ChaosRow) => `(${row.id}, ${row.grp}, ${create.includes("grp INTEGER, junk") ? text(row.junk) + ", " : ""}${row.n}, ${row.r}, ${text(row.s)}${later(row)})`;
+        if (rows.size) oracle.exec(`INSERT INTO m VALUES ${[...rows.values()].map(first).join(", ")}`);
         return oracle.run(sql);
       } finally {
         oracle.close();
       }
     };
-    for (const { sql, result, acked } of answers) {
-      const compare = (acked?: ReadonlySet<unknown>) => compareStrictResults(answerAt(sql, result.snapshotTs, acked), result, { sortMode: /ORDER BY/.test(sql) ? "nosort" : "rowsort" });
+    for (const { sql, result, acked, ackedVersion } of answers) {
+      // 版に依る答えは `SELECT *` と最後の版の問い合わせだけ。他はどの版でも同じになる。
+      const seen = /^SELECT \*/.test(sql) ? VERSIONS.findIndex((v) => v.columns === result.columns.join()) : LAST;
+      if (seen < ackedVersion) violations.push(`${sql}: started after version ${ackedVersion}, answered in ${seen} (${result.columns})`);
+      if (seen < 0) continue;
+      const compare = (acked?: ReadonlySet<unknown>) => compareStrictResults(answerAt(sql, result.snapshotTs, VERSIONS[seen]!, acked), result, { sortMode: /ORDER BY/.test(sql) ? "nosort" : "rowsort" });
       const { ok, diff } = compare();
       if (!ok) violations.push(`${sql}: ${diff}`);
       // 始まる前に OK を返した確定は全て見える。索引だけを読む問い合わせの時刻は、索引を変えない確定より前になり得るが、
@@ -1728,18 +2173,18 @@ describe("書込・GC・Split・DDL・再起動・実行器の停止の中の分
     const { violations, stats } = await chaos(seed);
     if (process.env.STATS) console.log(seed, JSON.stringify(stats));
     expect(violations.slice(0, 8)).toEqual([]);
-    expect(stats.queries).toBe(18);
+    expect(stats.queries).toBe(28);
     expect(stats.commits).toBeGreaterThan(30);
     expect(stats.splits).toBeGreaterThan(2);
     expect(stats.crashedMaps + stats.crashedReduces).toBeGreaterThan(0);
     expect(stats.collected).toBeGreaterThan(20);
-  }, 60_000);
+  }, 120_000);
 
   it("同じ seed は RPC の順序と全ての答えまで同じになる", async () => {
     const [a, b] = [await chaos(11), await chaos(11)];
     expect(a.trace.length).toBeGreaterThan(1_000);
     expect(b).toEqual(a);
-  }, 60_000);
+  }, 120_000);
 
   // 検査器が欠陥を実際に捕まえること。例外による停止ではなく、誤った答えだけを数える。
   // 残りの故障は起きる窓が狭く、乱択では安定して現れないので、上の再生だけで確かめる。

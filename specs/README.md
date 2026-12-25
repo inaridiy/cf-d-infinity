@@ -10,13 +10,14 @@ v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋�
 | `q2b_single_writer_fence.qnt` | 単一書込 Region (W) ＋ 複数読取専用 Region (R_i) の HLC Read-Fence (`prepareSingleWriter` → `R_i.refresh` → `commitSingleWriter`, `TxDO` RPC 0 回) と Split Drain / 非オンライン DDL 柵 | 検査対象 |
 | `q2c_implicit_txdo_reg.qnt` | 3-RTT 2PC (`TxDO` 暗黙登録・`commitAndFinalize` 統合・ピギーバック `forget`・永続単調時計による期限合意・`aborted` 墓標保持) | 検査対象 |
 | `q2d_fifo_lock_queue.qnt` | 正規キー昇順の有界 FIFO 揮発ロックキュー (デッドロック不在・`lockFloorTs` 引き渡し・TTL 失効・確定/中止/Split 時のゼロリーク解放) | 検査対象 |
+| `q2e_known_input_unit_retry.qnt` | 入力が全て手元にある仕事 (自動確定の 1 文・D1 の batch・1 つの要求の中の `BEGIN … COMMIT`) のやり直し。ちょうど 1 回の適用、覚えたロックのキーの累積、接続の状態、オンライン DDL の続き (`q2e_online_ddl`)、やり直してよい範囲の境目 (`q2e_boundary`)。待機列・TTL・Split は Q2d に任せる | 検査対象 |
 | `q3_split_lr_cutover.qnt` | `P → L, R` ページに分けた `.sst` の書き出し ＋ R2 事前水和 ＋ `seq` 追従 ＋ Drain ＋ `MetaDO` 2相 `SPLIT_COMMIT / SPLIT_ABORT` | Phase 0・3 検査対象 |
 | `q4_f1_online_ddl.qnt` | 不変 ID カタログ ＋ F1 式 4 段階オンライン DDL ＋ backfill の取消 ＋ 外した索引と落とした表の掃除 ＋ 一意索引および部分一意索引のオンライン作成 (非一意の部分索引は `p=false` を「索引から見て行なし」と読めば `ddl` に帰着する) | Phase 2・3 検査対象 |
 | `q5_unique_secondary_kv.qnt` | 統一キー空間 (`d/`・`g/`・`u/`) におけるセカンダリ／クロス Region `UNIQUE` 索引および部分一意索引 | Phase 2 検査対象 |
 | `q6_r2_snapshot_mpp.qnt` | R2 `.sst` (ページに分けた書き出しを含む) + `.wal` + 未フラッシュ `seq` 末尾の共通スナップショットと GC 非干渉 | Phase 3 検査対象 |
 | `q7_composite_system.qnt` | **複合モデル**：`TxDO 2PC × Read/Write Intent × P→L,R Split × DDL (F1 の 2 版の窓と非オンライン) × DO 再起動 × 1PC の再送` の同時検証 | Phase 0・2 検査対象 |
 | `q8_mpp_exchange.qnt` | MPP の再実行時の冪等性、結果の原子的な公開、R2 Exchange の GC | Phase 3 検査対象 |
-| `q9_txn_staged_ddl.qnt` | 明示的な取引の中の DDL。Drizzle の表の作り直し (`CREATE → INSERT SELECT → DROP → RENAME`) の確定と中止 | Phase 3 検査対象 |
+| `q9_txn_staged_ddl.qnt` | 明示的な取引の中の DDL。Drizzle の表の作り直し (`CREATE → INSERT SELECT → DROP → RENAME`) の確定と中止。取引の外の `CREATE TRIGGER` と、古い版で計画した書込 | Phase 3 検査対象 |
 | `q10_fts_bm25.qnt` | FTS5 `f/` 転置索引 (posting・doclen・16 ストライプ統計) の 2PC 原子更新・直列化読取・Split 跨ぎ掃除 | 検査対象 |
 | `q11_multipart_wal_toast.qnt` | Multi-part WAL (`wal_<gen>(seq, part)`)・`commit()` 限定事前ステージ (`staged_writes`)・`latest.seq <= flushedSeq` による定数メモリ墓標回収・同一 `slot16` 共置 TOAST (`0xffff_ffff`) と `K_main ⊔ K_overflow` 物理分離 | 検査対象 |
 
@@ -38,7 +39,7 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 - **test** は `quint test` で各モデル内の決定的な実行列を検査する。検査器の異常終了、反例の欠落、
   テスト 0 件はいずれも失敗となる。
 - Q2、Q7 と Q8、Q4 と Q9、Q10 と Q11 の 4 組は、残りのモデルと並行して検査し、結果を最後に表示する。
-  全 197 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
+  全 217 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測)。JVM が使うメモリは合計で最大 10 GB ほどになる。
 
 全探索の状態数と TLC の実行時間は次のとおり。時間は、上の全件検査の中で他の組と並行して測った。
 
@@ -67,6 +68,9 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 | `q2b_single_writer_fence` | 4,200 | 0.8 秒 |
 | `q2c_implicit_txdo_reg` | 26,410 | 0.9 秒 |
 | `q2d_fifo_lock_queue` | 1,042,282 | 12 秒 |
+| `q2e_green` | 149,121 | 47 秒 (負荷平均 50 で実測) |
+| `q2e_online_ddl` | 16 | 1.9 秒 |
+| `q2e_boundary` | 242 | 2.8 秒 |
 
 単独で確認する場合は Java と Quint を PATH に置いて次のように実行する。最後の例は反例の手順を表示して非 0 で終了する。
 
@@ -663,6 +667,7 @@ M は次の順に進む。どの時点で中止しても、Worker が消えて�
 | `q9_red_leak_uncommitted_ddl` | `atomicSchemaAndData`、`noUncommittedVisibility` | 取引内の DDL を、確定を待たずにそのつど公開 |
 | `q9_red_lost_concurrent_write` | `serializableMigration` | `INSERT SELECT` が読んだ区間を検証せず、その後に確定した書込が新しい表に入らない |
 | `q9_red_concurrent_ddl_race` | `atomicSchemaAndData`、`schemaMonotonic` | `pending_ddl` の排他だけを外し、オンライン DDL と同じ epoch を公開して一方の変更を失う |
+| `q9_red_trigger_online` | `triggerComplete` | `CREATE TRIGGER` を 1 つ前の版も受け付ける窓で公開し、TRIGGER を知らない Worker の書込が確定する |
 | `q9_red_reuse_rolled_back_id` | `atomicSchemaAndData` | 中止した取引の `tableId` を次の表に使い、残った行が現れるか、掃除が新しい行を消す |
 | `q9_red_late_staged_write` | `cleanRollback` | 中止を記録した Region が遅れて届いた書込を受け付け、どの表にも属さない行が残る |
 | `q11_red_partial_wal_part_flush` | `walPartsComplete` | R2 フラッシュで `part = 0` だけを読み、後続パートの書込を欠損させる |
@@ -678,3 +683,12 @@ M は次の順に進む。どの時点で中止しても、Worker が消えて�
 | `q2c_red_forgotten_looks_open` | `noForgottenOpenStall` | ピギーバック `forget` 済み取引への照会を `"unknown"` でなく `"open"` で返し読取を 5 秒停滞させる |
 | `q2c_red_reject_clock_not_persisted` | `noCommitAfterExpiryReject` | 期限切れ拒否で `max_now_ms` をロールバックしてしまい再起動＋時計逆行後に遅着確定を通す |
 | `q2d_red_skip_occ_on_fallback` | `serializableOk` | ロック取得失敗の楽観フォールバックで OCC 検証を省き書込を直列化違反させる |
+| `q2e_red_retry_unknown` | `exactlyOnce` | 成否の分からない `COMMIT` をやり直し、適用済みの単位を 2 度適用する |
+| `q2e_red_forget_learnt_keys` | `boundedConflicts` | 覚えたロックのキーを最後の競合のもので置き換え、2 つのキーで交互に負け続ける |
+| `q2e_red_reuse_reads` | `counterExact` | 前の回の読取から作った書込を新しい時刻で送り直し、間の更新を失う |
+| `q2e_red_keep_connection_state` | `connectionFresh` | `last_insert_rowid()`・`changes()` を戻さずにやり直し、失敗した回の値を書く |
+| `q2e_red_unordered_acquire` | `noDeadlock` | 覚えた複数のキーを昇順でなく取り、2 つの単位が待ち合う |
+| `q2e_red_fresh_job_id` | `jobExact` | オンライン DDL をやり直すたびに新しい番号を付け、自分の作った索引を「既にある」と断られる |
+| `q2e_red_restart_request` | `noStepTwice` | 単位の始めでなく要求の始めからやり直し、自動確定した段を 2 度実行する |
+| `q2e_red_retry_open_txn` | `openUntouched` | 要求の前から開いていた取引の中の段をやり直す |
+| `q2e_red_stale_step_results` | `lastRunOnly` | 前の回の結果を残し、段の条件が古い成功を見る |

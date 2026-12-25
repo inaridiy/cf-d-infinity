@@ -1,0 +1,4 @@
+{
+  "drizzle-orm": { "applicable": 392, "dinf": 315, "dinf-nofk": 315, "row-order": 77 },
+  "drizzle-kit": { "applicable": 40, "dinf": 38, "dinf-nofk": 33, "row-order": 0 }
+}

@@ -27,8 +27,10 @@ import {
 } from "../value";
 import {
   EMPTY_EVAL_CTX,
+  colRefPreserving,
   comparisonAffinity,
   evalExprSync,
+  exprAffinity,
   exprCollation,
   exprEquals,
   mapChildExprs,
@@ -64,6 +66,11 @@ function estimateSqlValueKeyBytes(v: SqlValue): number {
   return 12;
 }
 
+/** 値の IN を、索引の点か区間に開けるか。越えると、最小と最大の間を全部読む走査になる。 */
+export function fitsInSpans(values: readonly SqlValue[]): boolean {
+  return values.length === 0 || canExpandInValues(values, [new Uint8Array(16)], MAX_IN_SPAN_EXPANSION);
+}
+
 function canExpandInValues(
   values: readonly SqlValue[] | undefined,
   existingPrefixes: readonly Uint8Array[],
@@ -88,6 +95,9 @@ interface ColConstraint {
   uppers: { value: SqlValue; inclusive: boolean }[];
   impossible?: boolean;
 }
+
+/** 列の制約を導く OR の項の数の上限。 */
+const MAX_OR_DISJUNCTS = 16;
 
 /** `(scanColIdx, collation)` ペアの正規マップキー (多照合複合索引での上書き衝突を防止)。 */
 function constraintKey(colIdx: number, collation: Collation): string {
@@ -191,6 +201,73 @@ function extractColumnConstraints(
     }
   };
 
+  /**
+   * OR は、どの項も同じ列を縛っているときだけ、その列の制約になる。項ごとの制約の和を取る:
+   * - どの項も値の集まり (`=` / IN) なら、その和の IN。`a = 1 OR a = 2` は `a IN (1, 2)` と同じ区間になる。
+   * - そうでなければ、項ごとの下限のうち最小と、上限のうち最大。ページ送りのカーソル
+   *   `c < ? OR (c = ? AND id < ?)` からは `c <= ?` が出る (SQLite も同じ範囲を導く)。
+   * OR そのものは残余の条件として行ごとに確かめられるので、ここで出す制約は広すぎてもよく、狭すぎてはならない。
+   */
+  const applyDisjunction = (or: BoundExpr) => {
+    const disjuncts: BoundExpr[] = [];
+    const flatten = (e: BoundExpr) => {
+      if (e.kind === "binary" && e.op === "OR") {
+        flatten(e.left);
+        flatten(e.right);
+      } else disjuncts.push(e);
+    };
+    flatten(or);
+    if (disjuncts.length > MAX_OR_DISJUNCTS) return;
+    const perDisjunct = disjuncts.map((d) => extractColumnConstraints(splitConjuncts(d), scanCols, targetKeySpecs, slotToScanIdx));
+    // 当たる行のない項は、和に何も足さない。
+    const live = perDisjunct.filter((m) => ![...m.values()].some((c) => c.impossible));
+    if (live.length === 0) return;
+    for (const key of live[0]!.keys()) {
+      const parts = live.map((m) => m.get(key));
+      if (parts.some((c) => c === undefined || c.isNull)) continue;
+      const cs = parts as ColConstraint[];
+      const sep = key.indexOf(":");
+      const colIdx = Number(key.slice(0, sep));
+      const coll = key.slice(sep + 1) as Collation;
+      const target = get(colIdx, coll);
+      const valuesOf = (c: ColConstraint) => (c.eq !== undefined ? [c.eq] : c.inValues);
+      if (cs.every((c) => valuesOf(c) !== undefined)) {
+        const union = new Map<string, SqlValue>();
+        for (const c of cs) for (const v of valuesOf(c)!) union.set(tupleHashKey([v], [coll]), v);
+        if (union.size > MAX_IN_SPAN_EXPANSION) continue;
+        const kept = target.inValues ? target.inValues.filter((v) => union.has(tupleHashKey([v], [coll]))) : [...union.values()];
+        if (kept.length === 0) target.impossible = true;
+        else target.inValues = kept;
+        continue;
+      }
+      type Bound = { value: SqlValue; inclusive: boolean };
+      // 項の中でいちばんきつい下限 (上限)。値の集まりは、いちばん外の値を含む境界になる。
+      const boundOf = (c: ColConstraint, side: "lower" | "upper"): Bound | null => {
+        const sign = side === "lower" ? 1 : -1;
+        let bound: Bound | null = null;
+        const tighten = (b: Bound) => {
+          const cmp = bound ? compareValues(b.value, bound.value, coll) * sign : 1;
+          if (cmp > 0 || (cmp === 0 && !b.inclusive)) bound = b;
+        };
+        for (const b of side === "lower" ? c.lowers : c.uppers) tighten(b);
+        const values = valuesOf(c);
+        if (values) tighten({ value: values.reduce((m, v) => (compareValues(v, m, coll) * sign < 0 ? v : m)), inclusive: true });
+        return bound;
+      };
+      for (const side of ["lower", "upper"] as const) {
+        const sign = side === "lower" ? 1 : -1;
+        const bounds = cs.map((c) => boundOf(c, side));
+        if (bounds.some((b) => b === null)) continue;
+        // 和の境界は、いちばんゆるい項の境界。
+        const loosest = (bounds as Bound[]).reduce((m, b) => {
+          const cmp = compareValues(b.value, m.value, coll) * sign;
+          return cmp < 0 || (cmp === 0 && b.inclusive) ? b : m;
+        });
+        (side === "lower" ? target.lowers : target.uppers).push(loosest);
+      }
+    }
+  };
+
   for (const pred of predicates) {
     if (
       pred.kind === "is_null" &&
@@ -261,6 +338,11 @@ function extractColumnConstraints(
           }
         }
       }
+      continue;
+    }
+
+    if (pred.kind === "binary" && pred.op === "OR") {
+      applyDisjunction(pred);
       continue;
     }
 
@@ -911,8 +993,8 @@ function buildCoveringOutputMap(
 ): IndexOutputSource[] | null {
   const idxSlotPos = new Map<number, number>();
   for (let i = 0; i < index.keyColumns.length; i++) {
-    const slot = index.keyColumns[i]!.slotIndex;
-    if (!idxSlotPos.has(slot)) idxSlotPos.set(slot, i);
+    const { slotIndex: slot, expr } = index.keyColumns[i]!;
+    if (!expr && !idxSlotPos.has(slot)) idxSlotPos.set(slot, i);
   }
   // unique 索引 (`u/`) は value = encodeRow([...uniqueValues, ...pkValues]) のため PK 列も無損失カバー可能。
   const pkSlotPos = new Map<number, number>();
@@ -941,21 +1023,32 @@ function buildCoveringOutputMap(
 }
 
 /** 主キーか一意索引の全列が等値か IN で決まる走査の、行数の上限。決まらなければ null。 */
-export function pointRowBound(scan: Extract<LogicalPlan, { kind: "scan" }>): number | null {
-  const slotToScanIdx = new Map<number, number>();
-  scan.columns.forEach((c, i) => {
-    if (c.slotIndex >= 0) slotToScanIdx.set(c.slotIndex, i);
-  });
+export function pointRowBound(scan: LogicalScan): number | null {
+  const whole = conjunctivePointRowBound(scan);
+  if (whole !== null) return whole;
+  // 組の IN `(a, b) IN ((?, ?), …)` は枝ごとに数える。
+  let rows = 0;
+  for (const branch of scanAlternatives(scan) ?? [scan]) {
+    const n = conjunctivePointRowBound(branch);
+    if (n === null) return null;
+    rows += n;
+  }
+  return rows;
+}
+
+function conjunctivePointRowBound(scan: LogicalScan): number | null {
+  const view = viewIndexedExprs(scan);
+  const { slotToScanIdx } = view;
   const uniqueKeys = [
     scan.table.pkColumns,
     ...scan.table.indexes
       .filter((ix) => ix.kind === "unique" && ix.whereExpr === undefined && indexVisibleToQueries(ix))
-      .map((ix) => ix.keyColumns),
+      .map((ix) => view.keyColumns(ix)),
   ];
   let best: number | null = null;
   for (const specs of uniqueKeys) {
     if (specs.length === 0) continue;
-    const cons = extractColumnConstraints(scan.predicates, scan.columns, specs, slotToScanIdx);
+    const cons = extractColumnConstraints(view.predicates, view.columns, specs, slotToScanIdx);
     let rows = 1;
     for (const spec of specs) {
       const si = slotToScanIdx.get(spec.slotIndex);
@@ -968,22 +1061,215 @@ export function pointRowBound(scan: Extract<LogicalPlan, { kind: "scan" }>): num
   return best;
 }
 
-interface AccessPlanCandidate {
-  readonly score: number;
-  readonly plan: PhysicalPlan;
+type LogicalScan = Extract<LogicalPlan, { kind: "scan" }>;
+type AccessPlan = Extract<PhysicalPlan, { kind: "table_scan" | "index_scan" | "index_lookup" }>;
+
+/**
+ * 式索引のキーを、走査の列の後ろに足した仮の列として見せた走査。
+ *
+ * 索引選びは「列に掛かる条件」だけを見る。そこで、索引の式と同じ部分式を仮の列への参照に置き換えた述語の写しと、式の代わりに
+ * 仮の列を指すキー列を渡す。区間を狭めるためだけに使い、読んだ行に掛ける条件 (residualFilter) は元の述語のままなので、
+ * ここでの見落としは遅くなるだけで、答えは変わらない。仮の列は計画には残らない。
+ */
+interface IndexView {
+  readonly columns: readonly ScanColumnSpec[];
+  readonly predicates: readonly BoundExpr[];
+  readonly slotToScanIdx: ReadonlyMap<number, number>;
+  keyColumns(index: IndexSchema): readonly IndexColumnSpec[];
+  /** 走査の列に対する式の中の、索引の式と同じ部分を、仮の列への参照に置き換える。 */
+  rewrite(expr: BoundExpr): BoundExpr;
 }
 
-export function selectAccessPathForScan(
-  scan: Extract<LogicalPlan, { kind: "scan" }>,
-  disableOptimizations: boolean,
-): PhysicalPlan {
+function viewIndexedExprs(scan: LogicalScan): IndexView {
+  const { table } = scan;
+  const slotToScanIdx = new Map<number, number>();
+  scan.columns.forEach((c, i) => {
+    if (c.slotIndex >= 0) slotToScanIdx.set(c.slotIndex, i);
+  });
+  // 走査の列で書き直した、索引の式。走査が読まない列に依る式は、どの述語にも現れないので見なくてよい。
+  const exprs: { readonly expr: BoundExpr; readonly slot: number }[] = [];
+  const slotOfKey = new Map<IndexColumnSpec, number>();
+  const columns = [...scan.columns];
+  for (const index of table.indexes) {
+    if (!indexVisibleToQueries(index)) continue;
+    for (const key of index.keyColumns) {
+      if (!key.expr || someExpr(key.expr.expr, (e) => e.kind === "col" && !slotToScanIdx.has(e.index))) continue;
+      const expr = foldPartialWhereConsts(remapExprCols(key.expr.expr, (slot) => slotToScanIdx.get(slot)!));
+      let known = exprs.find((e) => exprEquals(e.expr, expr));
+      if (!known) {
+        known = { expr, slot: table.physicalSlots.length + exprs.length };
+        exprs.push(known);
+        slotToScanIdx.set(known.slot, columns.length);
+        columns.push({
+          slotIndex: known.slot, columnId: key.columnId, name: key.expr.text,
+          affinity: exprAffinity(expr) ?? "BLOB", collation: exprCollation(expr), isRowid: false,
+        });
+      }
+      slotOfKey.set(key, known.slot);
+    }
+  }
+  if (exprs.length === 0)
+    return { columns, predicates: scan.predicates, slotToScanIdx, keyColumns: (index) => index.keyColumns, rewrite: (e) => e };
+  const replace = (expr: BoundExpr): BoundExpr => {
+    const hit = exprs.find((e) => exprEquals(e.expr, expr));
+    return hit ? colRefPreserving(slotToScanIdx.get(hit.slot)!, expr) : mapChildExprs(expr, replace);
+  };
+  const rewrite = (expr: BoundExpr) => replace(foldPartialWhereConsts(expr));
+  return {
+    columns,
+    // 元の述語も残す。`a > 5` の式索引があっても、a の索引は a > 5 で絞れる。
+    predicates: [...scan.predicates, ...scan.predicates.map(rewrite)],
+    slotToScanIdx,
+    keyColumns: (index) => index.keyColumns.map((k) => (k.expr ? { ...k, slotIndex: slotOfKey.get(k) ?? -1 } : k)),
+    rewrite,
+  };
+}
+
+/** 走査の列に対する式 `expr` が、どれかの索引のキーの式と同じか。 */
+export function isIndexedExpr(scan: LogicalScan, expr: BoundExpr): boolean {
+  return expr.kind !== "col" && viewIndexedExprs(scan).rewrite(expr).kind === "col";
+}
+
+/** 表の全ての行で、式索引が既に評価した式か。書くときに誤りにならなかったのだから、読むときも誤りにならない。 */
+export function isEvaluatedOnWrite(scan: LogicalScan, expr: BoundExpr): boolean {
+  const indexes = scan.table.indexes.filter((i) => !i.whereExpr && i.keyColumns.some((k) => k.expr));
+  return indexes.length > 0 && isIndexedExpr({ ...scan, table: { ...scan.table, indexes } }, expr);
+}
+
+interface AccessPlanCandidate {
+  /** 読む場所: 全表、主キー、または索引の番号。 */
+  readonly path: "full" | "pk" | number;
+  readonly score: number;
+  readonly plan: AccessPlan;
+}
+
+// ---- OR を枝ごとの区間に分ける ----
+
+/** 1 つの走査の OR を分ける枝の上限。超える OR は、区間を狭めずに残余条件として評価する。 */
+const MAX_ALTERNATIVES = 1_000;
+
+/** 列と定数の単純な比較で、索引の区間になりうるもの。 */
+function isSpanPredicate(e: BoundExpr): boolean {
+  const isCol = (x: BoundExpr) => x.kind === "col" && (x.outerDepth ?? 0) === 0;
+  switch (e.kind) {
+    case "binary":
+      return (isCol(e.left) && e.right.kind === "literal") || (isCol(e.right) && e.left.kind === "literal");
+    case "is_null":
+    case "between":
+    case "in_list":
+      return !e.negated && isCol(e.expr);
+    default:
+      return false;
+  }
+}
+
+/** 式を選言標準形 (枝ごとの連言) にする。枝が max を超えるなら null。 */
+function toDisjuncts(e: BoundExpr, max: number): BoundExpr[][] | null {
+  if (e.kind !== "binary" || (e.op !== "OR" && e.op !== "AND")) return [[e]];
+  const left = toDisjuncts(e.left, max);
+  const right = left && toDisjuncts(e.right, max);
+  if (!right) return null;
+  if (e.op === "OR") return left.length + right.length <= max ? [...left, ...right] : null;
+  if (left.length * right.length > max) return null;
+  return left.flatMap((l) => right.map((r) => [...l, ...r]));
+}
+
+/**
+ * 走査の条件にある OR を枝に分け、枝ごとの条件を持つ走査の列にする (和が元の走査)。分けるものがなければ null。
+ * 組の境界 `(a, b) < (?, ?)` は `a < ? OR (a = ? AND b < ?)` に、組の IN は `(a = ? AND b = ?) OR …` に束縛されるので、
+ * これだけで複合索引の区間になる。索引の列の向きが混ざっていても、枝ごとに区間を作るので正しい。
+ */
+function scanAlternatives(scan: LogicalScan): LogicalScan[] | null {
+  const conjuncts = scan.predicates.flatMap(splitConjuncts);
+  let branches: BoundExpr[][] | null = null;
+  for (const c of conjuncts) {
+    if (c.kind !== "binary" || c.op !== "OR") continue;
+    const disjuncts = toDisjuncts(c, MAX_ALTERNATIVES);
+    if (!disjuncts || !disjuncts.every((d) => d.some(isSpanPredicate))) continue;
+    const prev: BoundExpr[][] = branches ?? [conjuncts];
+    if (prev.length * disjuncts.length > MAX_ALTERNATIVES) continue;
+    branches = prev.flatMap((b) => disjuncts.map((d) => [...b, ...d]));
+  }
+  return branches && branches.map((predicates) => ({ ...scan, predicates }));
+}
+
+/** 全ての枝が同じ場所を絞って読めるなら、区間の和を読む 1 つの走査にまとめる。 */
+function mergeAlternatives(
+  base: readonly AccessPlanCandidate[],
+  branches: readonly (readonly AccessPlanCandidate[])[],
+  residualFilter: BoundExpr | undefined,
+): AccessPlanCandidate[] {
+  const merged: AccessPlanCandidate[] = [];
+  for (const { path } of branches[0]!) {
+    if (path === "full") continue;
+    const parts = branches.map((b) => b.find((c) => c.path === path));
+    if (!parts.every((c) => c !== undefined && (c.plan.kind === "index_lookup" || c.plan.narrowed === true))) continue;
+    const plans = parts.map((c) => c!.plan);
+    const spans = normalizeSpans(plans.flatMap((p) => p.spans));
+    if (spans.length > MAX_IN_SPAN_EXPANSION) continue;
+    const score = Math.min(...parts.map((c) => c!.score)) + 0.5;
+    const basePlan = base.find((c) => c.path === path)?.plan;
+    // 全ての枝に共通の等値だけが、並び順の判断に使える固定の接頭辞になる。
+    const singleValuePrefixCols = basePlan && "singleValuePrefixCols" in basePlan ? basePlan.singleValuePrefixCols : 0;
+    const first = plans[0]!;
+    if (first.kind === "table_scan") {
+      merged.push({ path, score, plan: { ...first, spans, residualFilter } });
+    } else if (first.kind === "index_scan") {
+      merged.push({ path, score, plan: { ...first, spans, singleValuePrefixCols, residualFilter } });
+    } else {
+      const { pointKeys: _p, ...rest } = first;
+      const pointKeys = plans.flatMap((p) => (p.kind === "index_lookup" && p.pointKeys ? [p.pointKeys] : []));
+      merged.push({
+        path,
+        score,
+        plan: {
+          ...rest,
+          spans,
+          ...(pointKeys.length === plans.length ? { pointKeys: dedupeSortedKeys(pointKeys.flat()) } : {}),
+          singleValuePrefixCols,
+          residualFilter,
+        },
+      });
+    }
+  }
+  return merged;
+}
+
+export function selectAccessPathForScan(scan: LogicalScan, disableOptimizations: boolean): PhysicalPlan {
+  const empty: PhysicalPlan = { kind: "empty", schema: scan.schema };
+  const base = accessCandidates(scan, disableOptimizations);
+  if (base === "empty") return empty;
+  let candidates = base;
+  const alternatives = disableOptimizations ? null : scanAlternatives(scan);
+  if (alternatives) {
+    const branches = alternatives.map((s) => accessCandidates(s, false)).filter((c) => c !== "empty");
+    if (branches.length === 0) return empty;
+    candidates = [...base, ...mergeAlternatives(base, branches, combineConjuncts(scan.predicates))];
+  }
+  return candidates.reduce((best, c) => (c.score > best.score ? c : best)).plan;
+}
+
+/**
+ * 索引のキーの列の並び。一意でない索引のキーの後ろには必ず主キーが付くので、`(created_at, id)` の境界や並び順は
+ * `created_at` だけの索引でも使える (SQLite の索引の後ろに付く rowid と同じ)。
+ */
+export function indexKeySpecs(
+  table: TableSchema,
+  index: IndexSchema,
+  keyColumns: readonly IndexColumnSpec[] = index.keyColumns,
+): readonly IndexColumnSpec[] {
+  return index.kind === "unique" ? keyColumns : [...keyColumns, ...table.pkColumns];
+}
+
+/** 走査 1 つの、読む場所の候補を集める。条件が矛盾していて 1 行も当たらないなら "empty"。 */
+function accessCandidates(scan: LogicalScan, disableOptimizations: boolean): AccessPlanCandidate[] | "empty" {
   const table = scan.table;
   const outputSlots = scan.columns.map((c) => c.slotIndex);
   const residualFilter = combineConjuncts(scan.predicates);
 
   // 全表走査も表の区間 `[d|tableId, d|(tableId+1))` だけを読む。区間内にはローカル索引も交互に並ぶので、
   // 行データ (kind = 0) の選別は Coprocessor のヘッダ検査に任せる (exactHeaderMatched = false)。
-  const fullScanPlan: PhysicalPlan = {
+  const fullScanPlan: AccessPlan = {
     kind: "table_scan",
     table,
     spans: [encodeDataTableSpan(table.tableId)],
@@ -993,14 +1279,13 @@ export function selectAccessPathForScan(
     schema: scan.schema,
   };
 
-  if (disableOptimizations) return fullScanPlan;
+  const full: AccessPlanCandidate = { path: "full", score: 10, plan: fullScanPlan };
+  if (disableOptimizations) return [full];
 
-  const slotToScanIdx = new Map<number, number>();
-  for (let i = 0; i < scan.columns.length; i++) {
-    if (scan.columns[i]!.slotIndex >= 0) slotToScanIdx.set(scan.columns[i]!.slotIndex, i);
-  }
+  const view = viewIndexedExprs(scan);
+  const { slotToScanIdx } = view;
 
-  const candidates: AccessPlanCandidate[] = [{ score: 10, plan: fullScanPlan }];
+  const candidates: AccessPlanCandidate[] = [full];
 
   // 1. 主キー (`d/`) アクセス候補 (pk[0] の等値または IN が揃うときのみ exact slot16 を特定可能)
   if (table.pkColumns.length > 0 && scan.predicates.length > 0) {
@@ -1018,7 +1303,7 @@ export function selectAccessPathForScan(
         : undefined;
 
     if (pk0Con?.impossible) {
-      return { kind: "empty", schema: scan.schema };
+      return "empty";
     }
 
     const pk0Values: SqlValue[] | null =
@@ -1034,6 +1319,8 @@ export function selectAccessPathForScan(
       const spans: KeySpan[] = [];
       let totalMatched = 1;
       let isPoint = true;
+      // 主キーの全列が等値か IN で決まっている。当たる行は、区間の数までと分かっている。
+      let allPoints = true;
       const tailMaxSpans = Math.max(1, Math.floor(MAX_IN_SPAN_EXPANSION / pk0Values.length));
       const tailMaxBytes = Math.max(1024, Math.floor(MAX_IN_SPAN_BYTES / pk0Values.length));
       for (const v0 of pk0Values) {
@@ -1058,13 +1345,17 @@ export function selectAccessPathForScan(
             spans.push(...tailRes.spans);
             totalMatched = Math.max(totalMatched, 1 + tailRes.matchedCols);
             if (!tailRes.isPoint) isPoint = false;
+            if (tailRes.eqOrInCols !== table.pkColumns.length - 1 || tailRes.matchedCols !== tailRes.eqOrInCols) allPoints = false;
           }
         }
       }
       const norm = normalizeSpans(spans);
-      if (norm.length === 0) return { kind: "empty", schema: scan.schema };
-      const score = isPoint && norm.length === 1 ? 100 : 75 + totalMatched * 5;
+      if (norm.length === 0) return "empty";
+      // 行数の上限が分かっている読み方は、何行当たるか分からない索引の区間より先に選ぶ
+      // (`id IN (...) AND status = ?` で、当たりの多い status の索引を読まない)。
+      const score = isPoint && norm.length === 1 ? 100 : allPoints ? 99 : 75 + totalMatched * 5;
       candidates.push({
+        path: "pk",
         score,
         plan: {
           kind: "table_scan",
@@ -1087,21 +1378,17 @@ export function selectAccessPathForScan(
     if (!indexVisibleToQueries(index) || index.keyColumns.length === 0) continue;
     const isPartial = index.whereExpr !== undefined;
     if (isPartial && !predicatesImplyPartialWhere(scan, table, index.whereExpr!)) continue;
-    const idxConstraints = extractColumnConstraints(
-      scan.predicates,
-      scan.columns,
-      index.keyColumns,
-      slotToScanIdx,
-    );
+    const keySpecs = indexKeySpecs(table, index, view.keyColumns(index));
+    const idxConstraints = extractColumnConstraints(view.predicates, view.columns, keySpecs, slotToScanIdx);
     const coveringMap = buildCoveringOutputMap(scan, index);
 
     if (index.kind === "local") {
       // ローカル索引は先頭列 (= pk[0]) の等値/IN が必要
-      const c0 = index.keyColumns[0]!;
+      const c0 = keySpecs[0]!;
       const c0Idx = slotToScanIdx.get(c0.slotIndex);
       const c0Con =
         c0Idx !== undefined ? idxConstraints.get(constraintKey(c0Idx, c0.collation)) : undefined;
-      if (c0Con?.impossible) return { kind: "empty", schema: scan.schema };
+      if (c0Con?.impossible) return "empty";
       const c0Vals: SqlValue[] | null =
         c0Con?.eq !== undefined
           ? [c0Con.eq]
@@ -1124,7 +1411,7 @@ export function selectAccessPathForScan(
         const prefixWith0 = concatBytes([hdr, encodeKeyValue(v0, c0.dir, c0.collation)]);
         const tailRes = buildSpansForKeySpecs(
           prefixWith0,
-          index.keyColumns.slice(1),
+          keySpecs.slice(1),
           slotToScanIdx,
           idxConstraints,
           tailMaxSpans,
@@ -1140,7 +1427,7 @@ export function selectAccessPathForScan(
         }
       }
       const norm = normalizeSpans(spans);
-      if (norm.length === 0) return { kind: "empty", schema: scan.schema };
+      if (norm.length === 0) return "empty";
       const baseScore = (coveringMap ? 82 : 68) + (isPartial ? 4 : 0);
       const colScore = Math.min(
         13,
@@ -1149,6 +1436,7 @@ export function selectAccessPathForScan(
           (matchedCols > eqOrInCols ? 2 : 0),
       );
       candidates.push({
+        path: index.indexId,
         score: baseScore + colScore,
         plan: coveringMap
           ? {
@@ -1185,14 +1473,17 @@ export function selectAccessPathForScan(
       index.kind === "unique"
         ? encodeUniqueIndexPrefix(table.tableId, index.indexId)
         : encodeGlobalIndexPrefix(table.tableId, index.indexId);
-    const spanRes = buildSpansForKeySpecs(hdr, index.keyColumns, slotToScanIdx, idxConstraints);
-    if (spanRes.impossible) return { kind: "empty", schema: scan.schema };
+    const spanRes = buildSpansForKeySpecs(hdr, keySpecs, slotToScanIdx, idxConstraints);
+    if (spanRes.impossible) return "empty";
     // 部分索引はキー列制約 0 本でも `whereExpr` により十分絞り込まれているため非カバーでも候補にする。
     if (spanRes.matchedCols === 0 && !coveringMap && !isPartial) continue;
 
     let score: number;
     if (index.kind === "unique" && spanRes.isPoint) {
       score = (coveringMap ? 98 : 94) + (isPartial ? 1 : 0);
+    } else if (index.kind === "unique" && spanRes.pointTuples) {
+      // 一意索引の全列が IN で決まっている。当たる行は、値の組の数までと分かっている。
+      score = coveringMap ? 97.5 : 93.5;
     } else if (spanRes.matchedCols > 0) {
       // 等値・IN 接頭辞を半開の範囲走査 (`id > ?`) より高く評価し、`WHERE paper_id = ? AND id > ?` で
       // 全表に近い `id > ?` より選択的な `paper_id = ?` を優先する。
@@ -1229,6 +1520,7 @@ export function selectAccessPathForScan(
         : undefined;
 
     candidates.push({
+      path: index.indexId,
       score,
       plan: coveringMap
         ? {
@@ -1260,8 +1552,7 @@ export function selectAccessPathForScan(
     });
   }
 
-  candidates.sort((a, b) => b.score - a.score);
-  return candidates[0]!.plan;
+  return candidates;
 }
 
 /** バイトキー列を昇順に並べ、重複を除く。 */
@@ -1299,17 +1590,15 @@ export function selectLookupAccessForJoin(
 ): JoinLookupTarget | null {
   const table = scan.table;
   const outputSlots = scan.columns.map((c) => c.slotIndex);
-  const slotToScanIdx = new Map<number, number>();
-  for (let i = 0; i < scan.columns.length; i++) {
-    if (scan.columns[i]!.slotIndex >= 0) slotToScanIdx.set(scan.columns[i]!.slotIndex, i);
-  }
+  const view = viewIndexedExprs(scan);
+  const { slotToScanIdx } = view;
 
-  // 右側裸列ごとの (slotIndex:collation -> joinKeyIdx) マップを構築 (親和性・照合が厳密に安全な鍵のみ)。
+  // 右側の列 (か、式索引のキーと同じ式) ごとの (slotIndex:collation -> joinKeyIdx) マップを構築 (親和性・照合が厳密に安全な鍵のみ)。
   const joinKeyBySlotColl = new Map<string, number>();
   for (let i = 0; i < rightKeys.length; i++) {
-    const rk = rightKeys[i]!;
+    const rk = view.rewrite(rightKeys[i]!);
     if (rk.kind !== "col" || (rk.outerDepth ?? 0) !== 0) continue;
-    const col = scan.columns[rk.index];
+    const col = view.columns[rk.index];
     if (!col || col.slotIndex < 0) continue;
     const aff = keyAffinities[i]!;
     if (!canProbeColumnWithAffinity(col.affinity, comparisonAffinity(aff.left, aff.right))) continue;
@@ -1384,11 +1673,12 @@ export function selectLookupAccessForJoin(
     if (!indexVisibleToQueries(index) || index.keyColumns.length === 0) continue;
     const isPartial = index.whereExpr !== undefined;
     if (isPartial && !predicatesImplyPartialWhere(scan, table, index.whereExpr!)) continue;
+    const keyColumns = view.keyColumns(index);
     const idxCons =
       scan.predicates.length > 0
-        ? extractColumnConstraints(scan.predicates, scan.columns, index.keyColumns, slotToScanIdx)
+        ? extractColumnConstraints(view.predicates, view.columns, keyColumns, slotToScanIdx)
         : new Map<string, ColConstraint>();
-    const m = matchPrefix(index.keyColumns, idxCons);
+    const m = matchPrefix(keyColumns, idxCons);
     if (m.impossible) return null;
     if (index.kind === "unique" && m.staticFull) return null;
     if (m.joinCount === 0) continue;

@@ -18,13 +18,16 @@
 //   内側の鍵の値に親和性変換が掛かる組 (外側が数値で内側が TEXT / 親和性なし、外側が TEXT で内側が親和性なし)
 //   は書き換えない。また、外側のどの行も参照しない群まで評価するので、評価で誤りを起こしうる集約は書き換えない:
 //   sum() (int64 の溢れ)、group_concat (順序依存)、誤りを投げうる関数・演算子を引数や FILTER に持つもの。
+// - 集約のないスカラー副問い合わせでも、内側が番号や集計を作る導出表なら、鍵ごとの最初の行を先に取っておく (同じ LEFT JOIN)。
 // - 先に集約すると内側を全部読む。外側が数行と決まっていて内側を索引で引けるなら、行ごとの評価に残すほうが読む行が
 //   少ない (`keepNested`)。残した評価の内側は `correlated-lookup.ts` が索引引きに直す。
 // - 書き換えた結合は左に行が無ければ右を作らない (lazyBuild)。
 // - 外側の入力 X は書き換え後も出力の先頭列のままにする (同じ Filter / Project の複数の副問い合わせを順に直せる)。
 
 import { createAggAccumulator } from "./aggregates";
+import { distinctForComparison } from "./constant-rows";
 import {
+  aggCallExprs,
   colRefPreserving,
   comparisonAffinity,
   exprAffinity,
@@ -33,15 +36,18 @@ import {
   exprHasOuterRef,
   mapExpr,
   mapExprTopDown,
+  remapExprCols,
   resolveCollationPair,
   resolveComparisonCollation,
   someExpr,
   type BoundAggCall,
   type BoundExpr,
 } from "./expr-ir";
+import { canFail } from "./fallible";
 import { planHasOuterRef } from "./binder-scope";
-import type { Affinity, Collation } from "../value";
-import type { HashKeyAffinity, LogicalPlan, OutputColumn, SemiJoinType } from "./plan";
+import { planIsVolatile } from "./connection-funcs";
+import type { Affinity, Collation, SqlValue } from "../value";
+import { mapRecursive, type HashKeyAffinity, type LogicalPlan, type OutputColumn, type SemiJoinType } from "./plan";
 
 function splitConjuncts(expr: BoundExpr): BoundExpr[] {
   if (expr.kind === "binary" && expr.op === "AND") {
@@ -81,51 +87,6 @@ function hasDeepOuterRef(e: BoundExpr): boolean {
 const NUMERIC_AFFINITIES = new Set<Affinity>(["INTEGER", "REAL", "NUMERIC"]);
 const isNumeric = (a: Affinity | null) => a !== null && NUMERIC_AFFINITIES.has(a);
 
-/** 誤りを投げない式だけからなるか (スカラー集約の引数・FILTER 用の許可リスト)。 */
-const NON_THROWING_FUNCS = new Set([
-  "coalesce",
-  "ifnull",
-  "nullif",
-  "iif",
-  "typeof",
-  "length",
-  "lower",
-  "upper",
-  "trim",
-  "ltrim",
-  "rtrim",
-  "instr",
-  "replace",
-  "hex",
-  "quote",
-  "sign",
-]);
-export function isNonThrowing(e: BoundExpr): boolean {
-  return !someExpr(e, (n) => {
-    switch (n.kind) {
-      case "literal":
-      case "param":
-      case "col":
-      case "unary":
-      case "collate":
-      case "is_null":
-      case "between":
-      case "in_list":
-      case "case":
-      case "cast":
-        return false;
-      case "binary":
-        return n.op === "->" || n.op === "->>";
-      case "like":
-        return n.escape !== undefined;
-      case "func":
-        return !NON_THROWING_FUNCS.has(n.name);
-      default:
-        return true;
-    }
-  });
-}
-
 interface KeyPair {
   /** 外側の式 (現在の行へ付け替え済み、X の列を指す)。 */
   readonly outer: BoundExpr;
@@ -158,6 +119,8 @@ function analyzeFilterChain(node: LogicalPlan): InnerShape | null {
     cur = cur.input;
   }
   const base = cur;
+  // 相関する副問い合わせは外側の行ごとに乱数を引き直す。結合に直すと、内側の行ごとに 1 度しか引かない。
+  if (planHasOuterRef(node) && planIsVolatile(node)) return null;
   if (planHasOuterRef(base)) return null;
   const local: BoundExpr[] = [];
   const keys: KeyPair[] = [];
@@ -221,23 +184,26 @@ function residualOnCombined(residual: readonly BoundExpr[], leftWidth: number): 
   return combineConjuncts(mapped);
 }
 
-/** EXISTS / IN の内側から、値に影響しない射影・DISTINCT・ORDER BY を剥がす。IN では射影の 1 式を返す。 */
+/**
+ * EXISTS / IN の内側から、値に影響しない射影・DISTINCT・ORDER BY を剥がす。IN では射影の式 (行値なら 2 つ以上) を返す。
+ * DISTINCT は、IN の比べ方 (`collations`、列ごと) では違う値を 1 つにまとめることがある。そのときは剥がさない。
+ */
 function stripForSemi(
   q: LogicalPlan,
   mode: "exists" | "in",
-): { node: LogicalPlan; inValue?: BoundExpr } | null {
+  collations: readonly Collation[] = [],
+): { node: LogicalPlan; inValues: readonly BoundExpr[] } | null {
   let node = q;
   while (node.kind === "distinct" || node.kind === "sort" || (mode === "exists" && node.kind === "project")) {
     if (node.kind === "project" && node.exprs.some((e) => exprHasOuterRef(e) || exprContainsSubquery(e))) {
       return null;
     }
+    if (mode === "in" && node.kind === "distinct" && node.schema.some((c, i) => c.collation !== "BINARY" && c.collation !== collations[i])) return null;
     node = node.input;
   }
-  if (mode === "exists") return { node };
-  if (node.kind !== "project" || node.exprs.length !== 1) return null;
-  const v = node.exprs[0]!;
-  if (exprHasOuterRef(v) || exprContainsSubquery(v)) return null;
-  return { node: node.input, inValue: v };
+  if (mode === "exists") return { node, inValues: [] };
+  if (node.kind !== "project" || node.exprs.some((v) => exprHasOuterRef(v) || exprContainsSubquery(v))) return null;
+  return { node: node.input, inValues: node.exprs };
 }
 
 /** 連言 1 つを X との準結合に直せれば、その計画 (出力は X と同じ列) を返す。 */
@@ -260,30 +226,70 @@ function trySemiJoin(c: BoundExpr, x: LogicalPlan): LogicalPlan | null {
     return buildSemiJoin(anti ? "ANTI" : "SEMI", x, shape.right, shape.keys, residualOnCombined(shape.residual, leftWidth));
   }
   if (e.kind === "in_subquery") {
-    if (exprContainsSubquery(e.expr) || exprHasOuterRef(e.expr)) return null;
-    const stripped = stripForSemi(e.query, "in");
+    const columns = [e, ...(e.rest ?? [])];
+    if (columns.some((c) => exprContainsSubquery(c.expr) || exprHasOuterRef(c.expr))) return null;
+    // 行値の NOT IN は、列ごとに NULL と違いを見分ける必要がある。ANTI_NULL_AWARE の鍵 1 つでは表せないので、評価に残す。
+    if (e.negated && columns.length > 1) return null;
+    const collations = columns.map((c) => resolveCollationPair(exprCollationInfo(c.expr), c.rhsCollation));
+    const stripped = stripForSemi(e.query, "in", collations);
     if (!stripped) return null;
     const shape = analyzeFilterChain(stripped.node);
     if (!shape) return null;
     if (e.negated && shape.residual.length > 0) return null;
     if (shape.keys.some((k) => exprContainsSubquery(k.outer) || exprContainsSubquery(k.inner))) return null;
-    const inKey: KeyPair = {
-      outer: e.expr,
-      inner: stripped.inValue!,
+    const inKeys = columns.map((c, i): KeyPair => ({
+      outer: c.expr,
+      inner: stripped.inValues[i]!,
       innerOnLeft: false,
-      collation: resolveCollationPair(exprCollationInfo(e.expr), e.rhsCollation),
-      outerAff: exprAffinity(e.expr),
-      innerAff: e.rhsAffinity,
-    };
+      collation: collations[i]!,
+      outerAff: exprAffinity(c.expr),
+      innerAff: c.rhsAffinity,
+    }));
+    if (!e.negated && inKeys.length === 1 && shape.keys.length === 0 && shape.residual.length === 0) {
+      const driven = joinFromValues(shape.right, inKeys[0]!, x);
+      if (driven) return driven;
+    }
     return buildSemiJoin(
       e.negated ? "ANTI_NULL_AWARE" : "SEMI",
       x,
       shape.right,
-      [...shape.keys, inKey],
+      [...shape.keys, ...inKeys],
       e.negated ? undefined : residualOnCombined(shape.residual, leftWidth),
     );
   }
   return null;
+}
+
+/**
+ * 右が値の並びだけの IN は、重複を除いた値を左に置く内部結合にする。準結合は X を全部読むが、値の側から始めれば
+ * X の索引で要る行だけを引ける。値が重複しないので、X の同じ行が 2 度出ることはない。
+ */
+function joinFromValues(right: LogicalPlan, key: KeyPair, x: LogicalPlan): LogicalPlan | null {
+  if (right.kind !== "values" || key.inner.kind !== "col") return null;
+  const at = key.inner.index;
+  const values: SqlValue[] = [];
+  for (const r of right.rows) {
+    const v = r[at];
+    if (v?.kind !== "literal") return null;
+    values.push(v.value);
+  }
+  const distinct = distinctForComparison(values, comparisonAffinity(key.outerAff, key.innerAff), key.collation);
+  const schema = [...right.schema.slice(at, at + 1), ...x.schema];
+  const join: LogicalPlan = {
+    kind: "join",
+    joinType: "INNER",
+    left: { kind: "values", rows: distinct.map((value) => [{ kind: "literal", value }]), schema: schema.slice(0, 1) },
+    right: x,
+    condition: {
+      kind: "binary",
+      op: "=",
+      left: remapExprCols(key.outer, (i) => i + 1),
+      // 照合は IN の両辺から決めてある。`=` が選び直さないように、明示の照合として書く。
+      right: { kind: "col", index: 0, affinity: key.innerAff, collation: key.collation, collationExplicit: true },
+    },
+    schema,
+  };
+  return { kind: "project", input: join, exprs: identityCols(x.schema).map((c) => remapExprCols(c, (i) => i + 1)), schema: x.schema };
 }
 
 function buildSemiJoin(
@@ -322,7 +328,45 @@ export type KeepNested = (outer: LogicalPlan, inner: LogicalPlan) => boolean;
 const PREGROUPABLE_AGGS = new Set(["count", "total", "avg", "min", "max"]);
 
 /**
- * 相関スカラー集約を X との LEFT JOIN に直す。成功すれば新しい X (先頭は元の X の列、最後に値の列) と、
+ * スカラー副問い合わせの値の決まり方: 集約 1 つ (`call`) か、最初の行の式 (`first`)。どちらでもなければ null。
+ * `first` は、入力がその場で作られる導出表 (番号の振り直しや集計) のときだけにする。行ごとに評価すると、そのたびに導出表を全部
+ * 作り直す。表をそのまま読む形は、索引で引くほうが速く、最初の行も索引の順で決まるので、行ごとの評価に残す。
+ */
+function scalarValue(query: LogicalPlan): { readonly call?: BoundAggCall; readonly first?: BoundExpr; readonly input: LogicalPlan } | null {
+  if (query.kind !== "project" || query.exprs.length !== 1) return null;
+  const out = query.exprs[0]!;
+  const { input } = query;
+  if (input.kind === "aggregate" && !input.hasGroupBy) {
+    if (input.groupBy.length > 0 || input.bareExprs.length > 0 || out.kind !== "col" || (out.outerDepth ?? 0) !== 0) return null;
+    const call = input.aggregates[out.index];
+    return call && PREGROUPABLE_AGGS.has(call.func) ? { call, input: input.input } : null;
+  }
+  let base = input;
+  while (base.kind === "filter") base = base.input;
+  return readsRowsAsStored(base) ? null : { first: out, input };
+}
+
+/** 表の行を (絞り込みと列の計算だけで) そのまま出す計画か。SQLite が外の問い合わせへ開く導出表 (flattenSubquery) に当たる。 */
+export function readsRowsAsStored(plan: LogicalPlan): boolean {
+  switch (plan.kind) {
+    case "scan":
+      return true;
+    case "project":
+    case "filter":
+    case "sort":
+    case "subquery_scan":
+      return readsRowsAsStored(plan.input);
+    case "join":
+      return readsRowsAsStored(plan.left) && readsRowsAsStored(plan.right);
+    case "compound":
+      return plan.op === "UNION ALL" && readsRowsAsStored(plan.left) && readsRowsAsStored(plan.right);
+    default:
+      return false;
+  }
+}
+
+/**
+ * 相関スカラー副問い合わせを X との LEFT JOIN に直す。成功すれば新しい X (先頭は元の X の列、最後に値の列) と、
  * 副問い合わせの代わりに使う列参照を返す。
  */
 function tryScalarAggregate(
@@ -331,23 +375,17 @@ function tryScalarAggregate(
   keepNested: KeepNested,
 ): { plan: LogicalPlan; ref: BoundExpr } | null {
   if (!sub.correlated) return null;
-  const proj = sub.query;
-  if (proj.kind !== "project" || proj.exprs.length !== 1) return null;
-  const out = proj.exprs[0]!;
-  const agg = proj.input;
-  if (out.kind !== "col" || (out.outerDepth ?? 0) !== 0) return null;
-  if (agg.kind !== "aggregate" || agg.hasGroupBy || agg.groupBy.length > 0 || agg.bareExprs.length > 0) return null;
-  const call: BoundAggCall | undefined = agg.aggregates[out.index];
-  if (!call || !PREGROUPABLE_AGGS.has(call.func)) return null;
-  const callExprs = [...call.args, ...(call.filter ? [call.filter] : [])];
-  if (callExprs.some((a) => exprHasOuterRef(a) || exprContainsSubquery(a) || !isNonThrowing(a))) return null;
-  const shape = analyzeFilterChain(agg.input);
+  const value = scalarValue(sub.query);
+  if (!value) return null;
+  const { call, first, input } = value;
+  if ((call ? aggCallExprs(call) : [first!]).some((a) => exprHasOuterRef(a) || exprContainsSubquery(a) || canFail(a))) return null;
+  const shape = analyzeFilterChain(input);
   if (!shape || shape.keys.length === 0 || shape.residual.length > 0) return null;
   if (shape.keys.some((k) => innerSideCoerced(k) || exprContainsSubquery(k.outer) || exprContainsSubquery(k.inner))) {
     return null;
   }
 
-  if (keepNested(x, agg.input)) return null;
+  if (keepNested(x, input)) return null;
 
   const xWidth = x.schema.length;
   const nKeys = shape.keys.length;
@@ -356,8 +394,8 @@ function tryScalarAggregate(
     input: shape.right,
     groupBy: shape.keys.map((k) => k.inner),
     groupCollations: shape.keys.map((k) => k.collation),
-    aggregates: [call],
-    bareExprs: [],
+    aggregates: call ? [call] : [],
+    bareExprs: call ? [] : [first!],
     hasGroupBy: true,
     schema: [
       ...shape.keys.map((k, g) => ({
@@ -366,7 +404,7 @@ function tryScalarAggregate(
         collation: k.collation,
         hasCollation: true,
       })),
-      // 集約の結果は親和性も照合も持たない。
+      // 値は親和性も照合も持たない (副問い合わせの値の親和性は、下で付ける)。
       { name: "__dc_agg", affinity: null, collation: "BINARY", hasCollation: false },
     ],
   };
@@ -388,7 +426,7 @@ function tryScalarAggregate(
     lazyBuild: true,
     schema: [...x.schema, ...grouped.schema],
   };
-  const emptyValue = createAggAccumulator(call).finalize();
+  const emptyValue = call ? createAggAccumulator(call).finalize() : null;
   const valueExpr: BoundExpr = {
     kind: "case",
     whens: [
@@ -465,7 +503,10 @@ export function passDecorrelate(plan: LogicalPlan, keepNested: KeepNested): Logi
     case "scan":
     case "values":
     case "empty":
+    case "working_scan":
       return plan;
+    case "recursive":
+      return mapRecursive<LogicalPlan>(plan, sub, (e) => e);
     case "filter":
       return decorrelateFilter({ ...plan, input: sub(plan.input) }, keepNested);
     case "project":
@@ -479,6 +520,8 @@ export function passDecorrelate(plan: LogicalPlan, keepNested: KeepNested): Logi
     case "limit":
     case "distinct":
     case "subquery_scan":
+    case "shared":
+    case "table_func":
     case "window":
       return { ...plan, input: sub(plan.input) };
   }

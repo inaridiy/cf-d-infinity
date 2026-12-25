@@ -1,0 +1,241 @@
+// 費用オラクルの測る側: 同じ表定義とデータを D∞ (SimCluster) と SQLite に載せ、1 文ごとに次を取る。
+// - D∞: Region の SQLite が返した行 (StorageProbe)、Region への RPC の数、直列の往復の数、答え
+// - SQLite: 答えと、EXPLAIN QUERY PLAN から決めた「読む行が詰め物の数に依らないか」
+//
+// 直列の往復は仮想時計で数える。Region と TxDO への RPC を 1 回 1 ms にし、Worker の中の計算は 0 ms なので、
+// 文の所要時間 (ms) が、前の応答を待ってから送った RPC の最長の列の長さになる。同時に送った RPC は 1 回分にしかならない。
+
+import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../../src/codec/key";
+import { UnsupportedError } from "../../src/errors";
+import { runV2Coprocessor } from "../../src/exec/coprocessor";
+import { SqlEngine, type SqlEngineOptions } from "../../src/exec/engine";
+import type { RegionRpc } from "../../src/region/region-kernel";
+import { sleep } from "../../src/runtime";
+import type { V2CoprocessorPlan } from "../../src/sql/plan";
+import { DistributedTxnClient } from "../../src/txn/txn-client";
+import type { TxRpc } from "../../src/txn/txdo";
+import type { SqlValue } from "../../src/value";
+import { SqliteOracle, compareStrictResults } from "../oracle/sqlite-oracle";
+import { spansFromCuts, tableSlotCuts } from "../sim/region-cuts";
+import { SimCluster } from "../sim/sim-cluster";
+import { StorageProbe } from "../sim/storage-probe";
+import { ddlOf, loadStatements, type Schema, type Stmt } from "./generator";
+
+export type Layout = "1R" | "dgu" | "split";
+export type Outcome = { rows: SqlValue[][] } | { error: string; unsupported: boolean };
+
+export interface Measure {
+  /** Region の SQLite が返した行の数。 */
+  rows: number;
+  /** Region への RPC の数。 */
+  rpcs: number;
+  /** 直列の往復の数。 */
+  trips: number;
+  /** RPC の種類ごとの数。 */
+  methods: string;
+  outcome: Outcome;
+}
+
+/** 文の走らせ方。auto: 単独の文。rollback: 取引を開いて走らせ、取り消す (データを変えない)。txn: 開いている取引の中。 */
+export type Mode = "auto" | "rollback" | "txn";
+
+function regionSpans(layout: Layout, tables: number) {
+  if (layout === "1R") return spansFromCuts([]);
+  const index = [Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX), Uint8Array.of(KEY_PREFIX_UNIQUE_INDEX)];
+  if (layout === "dgu") return spansFromCuts(index);
+  return spansFromCuts([...tableSlotCuts(Array.from({ length: tables }, (_, i) => i + 1), 2), ...index]);
+}
+
+export class CostBed {
+  readonly oracle = new SqliteOracle();
+  readonly probe = new StorageProbe();
+  readonly cluster: SimCluster<V2CoprocessorPlan>;
+  readonly engine: SqlEngine;
+
+  private constructor(
+    readonly schema: Schema,
+    readonly n: number,
+    layout: Layout,
+    seed: number,
+    engineOptions: SqlEngineOptions,
+  ) {
+    const c = new SimCluster<V2CoprocessorPlan>({
+      seed,
+      regionSpans: regionSpans(layout, schema.tables.length),
+      coprocessorRunner: runV2Coprocessor,
+      storageProbe: this.probe,
+    });
+    this.cluster = c;
+    const delayed = <F extends (...args: never[]) => unknown>(f: F): F =>
+      (async (...args: never[]) => {
+        await sleep(c.rt, 1);
+        return f(...args);
+      }) as unknown as F;
+    const tx = Object.fromEntries(Object.entries(c.txRpc).map(([k, f]) => [k, delayed(f as (...args: never[]) => unknown)])) as unknown as TxRpc;
+    const client = new DistributedTxnClient({ runtime: c.rt, rpc: delayed(c.rpc as never) as RegionRpc, meta: c.metaRpc, tx, cache: c.workers[0]! });
+    this.engine = new SqlEngine(client, engineOptions);
+  }
+
+  static async build(schema: Schema, n: number, layout: Layout, seed: number, engineOptions: SqlEngineOptions = {}): Promise<CostBed> {
+    const bed = new CostBed(schema, n, layout, seed, engineOptions);
+    // 載せるときは時計を進めない。
+    const loader = new SqlEngine(bed.cluster.client);
+    for (const sql of [...ddlOf(schema), ...loadStatements(schema, 0, n)]) {
+      bed.oracle.db.exec(sql);
+      await loader.run(sql);
+    }
+    return bed;
+  }
+
+  close() {
+    this.oracle.close();
+    this.cluster.close();
+  }
+
+  private async step<T>(task: Promise<T>): Promise<T> {
+    return this.cluster.run(task);
+  }
+
+  async begin() {
+    this.oracle.db.exec("BEGIN");
+    await this.step(this.engine.begin());
+  }
+
+  /** 取引を終える。D∞ の側の費用を返す。 */
+  async end(how: "COMMIT" | "ROLLBACK"): Promise<Measure> {
+    this.oracle.db.exec(how);
+    return this.observe(() => (how === "COMMIT" ? this.engine.commit() : this.engine.rollback()).then(() => ({ rows: [] })));
+  }
+
+  private async observe(run: () => Promise<{ rows: SqlValue[][] }>): Promise<Measure> {
+    const c = this.cluster;
+    this.probe.reset();
+    c.resetRpcStats();
+    const from = c.rt.now();
+    let outcome: Outcome;
+    try {
+      outcome = { rows: (await this.step(run())).rows };
+    } catch (e) {
+      outcome = { error: (e as Error).message, unsupported: e instanceof UnsupportedError };
+    }
+    const counts = [...c.regionRpcCounts.entries()].sort(([a], [b]) => (a < b ? -1 : 1));
+    return {
+      rows: this.probe.accesses.reduce((sum, a) => sum + a.rows.length, 0),
+      rpcs: counts.reduce((sum, [, k]) => sum + k, 0),
+      trips: c.rt.now() - from,
+      methods: counts.map(([m, k]) => `${m}×${k}`).join(" "),
+      outcome,
+    };
+  }
+
+  /** D∞ で 1 文を走らせて測る。 */
+  async measure(sql: string, mode: Mode): Promise<Measure> {
+    if (mode !== "rollback") return this.observe(() => this.engine.run(sql));
+    await this.step(this.engine.begin());
+    try {
+      return await this.observe(() => this.engine.run(sql));
+    } finally {
+      await this.step(this.engine.rollback()).catch(() => {});
+    }
+  }
+
+  /** SQLite で同じ文を走らせる。 */
+  sqlite(sql: string, mode: Mode): Outcome {
+    if (mode === "rollback") this.oracle.db.exec("BEGIN");
+    try {
+      return { rows: this.oracle.run(sql).rows };
+    } catch (e) {
+      return { error: (e as Error).message, unsupported: false };
+    } finally {
+      if (mode === "rollback") this.oracle.db.exec("ROLLBACK");
+    }
+  }
+
+  queryPlan(sql: string): string[] {
+    return (this.oracle.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail);
+  }
+
+  async explain(sql: string): Promise<string> {
+    try {
+      return (await this.engine.explain(sql)).physical;
+    } catch (e) {
+      return `(explain: ${(e as Error).message})`;
+    }
+  }
+}
+
+/** 答えの照合。違えば、その説明を返す。 */
+export function answerDiff(stmt: Stmt, want: Outcome, got: Outcome): string | null {
+  if ("error" in got && got.unsupported) return null;
+  if ("error" in want || "error" in got) {
+    if ("error" in want && "error" in got) return null;
+    return `SQLite: ${"error" in want ? want.error : `${want.rows.length} rows`}, D∞: ${"error" in got ? got.error : `${got.rows.length} rows`}`;
+  }
+  const cmp = compareStrictResults({ columns: [], rows: want.rows }, { columns: [], rows: got.rows }, { sortMode: stmt.ordered ? "nosort" : "rowsort" });
+  return cmp.ok ? null : (cmp.diff ?? "differs");
+}
+
+export interface Verdict {
+  /** SQLite の読む行が詰め物の数に依らない。 */
+  bounded: boolean;
+  reason: string;
+}
+
+/** 表への到達の 1 行: `SEARCH a EXISTS USING COVERING INDEX t1_c (c>? AND c<?)`、`SCAN b`、`SEARCH c USING ... (id=?) LEFT-JOIN`。 */
+const ACCESS = /^(SCAN|SEARCH) (\S+)(?: EXISTS)?(?: USING (.*?))?(?: \(([^()]*)\))?(?: LEFT-JOIN)?$/;
+
+/**
+ * SQLite の計画から、読む行が詰め物の数に依らないかを決める。確かに依らないと言える場合だけ bounded にする。
+ *
+ * 表への到達 1 つずつについて:
+ * - SEARCH で、条件に「薄い」列 (詰め物が熱い値を持たない列) の等値か、上を切る範囲があれば、読むのは熱い行だけ。
+ * - 索引の順に読んで途中で止まる形 (LIMIT、1 つの min / max) は、WHERE の列を索引の条件が使い切っていて、
+ *   並べ替えがなければ、読む行は LIMIT で決まる。
+ * - それ以外の SCAN と、その場で作る索引 (AUTOMATIC) は、表の大きさに比例する。
+ */
+export function sqliteVerdict(plan: readonly string[], stmt: Stmt, schema: Schema): Verdict {
+  // 計画は表を別名で呼ぶ。別名のない表は、表の名前のまま出る。
+  const tables = new Map(schema.tables.map((t) => [t.name, t]));
+  for (const m of stmt.sql.matchAll(/\b(t[1-9])\s+(?:AS\s+)?([a-z]\d*)\b/g)) tables.set(m[2]!, tables.get(m[1]!)!);
+  // 並べ替えのうち、途中で止まれなくなるのは全体の並べ替えだけ。索引の順の残りの項だけを並べ直すもの
+  // (LAST TERM OF ORDER BY) は、先頭の項が同じ行の中だけを並べるので、LIMIT で止まれる。
+  const sorts = plan.some((line) => /USE TEMP B-TREE FOR ORDER BY/.test(line));
+  const accesses = plan.map((line) => ACCESS.exec(line.trim())).filter((m): m is RegExpExecArray => m !== null);
+  // 読み取れなかった到達の行があれば、何も言わない。
+  const unread = plan.find((line) => /^(SCAN|SEARCH) t?[1-9a-z]\b/.test(line.trim()) && !ACCESS.test(line.trim()));
+  if (unread) return { bounded: false, reason: `(読めない行) ${unread}` };
+  const onTables = accesses.filter((m) => tables.has(m[2]!));
+  for (const m of accesses) {
+    const [line, how, name, using = "", constraint = ""] = m;
+    const table = tables.get(name!);
+    // 副問い合わせや CTE の結果の走査。中身の表への到達は、別の行に出ている。
+    if (!table) continue;
+    if (/AUTOMATIC/.test(using)) return { bounded: false, reason: line };
+    const terms = constraint ? constraint.split(" AND ") : [];
+    const colOf = (term: string) => /^(\w+)/.exec(term)?.[1] ?? "";
+    const sparse = (col: string) => (col === "rowid" ? true : col === "g" ? !table.dense.g : col === "s" ? !table.dense.s : ["id", "p", "q", "n", "c"].includes(col));
+    const pins = terms.some((term) => {
+      const col = colOf(term);
+      if (!sparse(col)) return false;
+      return /^\w+=\?$/.test(term) || /^\w+<\?$/.test(term) || terms.some((u) => colOf(u) === col && /^\w+<\?$/.test(u));
+    });
+    if (how === "SEARCH" && pins) continue;
+    const early = stmt.earlyStop;
+    if (early && onTables.length === 1 && !sorts) {
+      const used = new Set(terms.map(colOf).map((c) => (c === "rowid" ? "id" : c)));
+      const consumed = early.whereCols.every((c) => used.has(c));
+      // 部分索引は、索引の条件に出ない条件で行を絞っている。WHERE がそれを含んでいても、使い切ったとは言えない。
+      const partial = table.indexes.find((ix) => using.includes(` ${ix.name}`) || using.endsWith(ix.name))?.where;
+      if (consumed && !partial) {
+        if (!early.minmax) continue;
+        // min / max は、等値の条件の次の索引の列が、その列のときだけ端の 1 行で済む。
+        const ix = table.indexes.find((x) => using.endsWith(x.name));
+        const order = ix ? ix.cols : /PRIMARY KEY/.test(using) || how === "SCAN" ? table.pkCols : [];
+        const eqs = terms.filter((term) => /^\w+=\?$/.test(term)).length;
+        if (order[eqs] === early.minmax || (early.minmax === "id" && order.length === 0)) continue;
+      }
+    }
+    return { bounded: false, reason: line };
+  }
+  return { bounded: true, reason: "" };
+}

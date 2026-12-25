@@ -50,14 +50,15 @@ export default {
 };
 ```
 
-- **Transactions.** They are serializable across Regions. A conflict fails with `SQLITE_BUSY`; retry the transaction.
+- **Transactions.** They are serializable across Regions. D∞ retries a conflict in a single statement or a
+  `batch()` by itself. A conflict in an interactive transaction fails with `SQLITE_BUSY`; retry the transaction.
   Plain `BEGIN … COMMIT` statements work too, through `prepare(…).run()`: the database object keeps one connection
   open until the transaction ends. They also work over `@libsql/client`.
 - **From another Worker.** Bind `DINF_DB` to the database Worker's `DinfDatabase` entrypoint and call
   `connect(env.DINF_DB)` from `cf-d-infinity/client`.
 - **Drizzle.** `drizzle(connectLocal(env))` and `drizzle(connect(env.DINF_DB))` use `drizzle-orm/d1`. Over HTTP use
-  `drizzle-orm/libsql`; its `migrate()` runs against the Hrana endpoint. Schemas must not declare foreign keys
-  (`.references()`) or `check()`: `REFERENCES` and `CHECK` are refused.
+  `drizzle-orm/libsql`; its `migrate()` runs against the Hrana endpoint. Foreign keys (`.references()`) are
+  recorded but not enforced, and `onDelete: "cascade"` deletes nothing: delete the children yourself.
 - **Row order.** Always write `ORDER BY` when order matters. Without it, rows do not come back in rowid order.
 - **Analytical queries.** `connectMpp(env).run(sql)` runs one `SELECT` over a consistent R2 snapshot on executor Durable
   Objects. It returns `{ columns, rows, queryId, snapshotTs }`, with each cell a tagged value such as
@@ -88,7 +89,7 @@ runs on production data.
 | Import | Contents |
 |---|---|
 | `cf-d-infinity/cloudflare` | The Durable Object classes `DinfRegion`, `DinfTx`, `DinfMeta`, `DinfSession`, `DinfQuery`, `DinfMppExecutor`; the Service Binding entrypoint `DinfDatabase` (`execute`, `batch`, `openSession`, `tables`, `regions`, `splitRegion`); `connectLocal(env)`, `connectMpp(env)`, `handleDinfRequest(request, env)` |
-| `cf-d-infinity/client` | `connect(binding)`, the D1-compatible client for a database in another Worker. About 12 KB, with no SQL engine in it |
+| `cf-d-infinity/client` | `connect(binding)`, the D1-compatible client for a database in another Worker. About 14 KB, with no SQL engine in it |
 
 `lib/cloudflare.js` imports only `cloudflare:workers`. It bundles no WebAssembly and no SQLite: the SQL engine is
 plain TypeScript, and the only SQLite involved is the Durable Objects' own storage.

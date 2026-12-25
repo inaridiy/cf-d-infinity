@@ -7,18 +7,18 @@
 // 欄は、文面に現れる順に作る。出し直し (printer.ts) が、欄を作った順にたどるからである。
 // 空白と注釈は、次のトークンが葉 (予約語、識別子、literal、引数) ならその葉の leading に、記号 (`(` `)` `,` `.` と
 // 記号の演算子) なら、直前に読み終えた節の trailing に付ける。節を配列から外すと、その節の前後の空白も一緒に消える。
-import { SqlError } from "../errors";
+import { ResourceLimitError, SqlError } from "../errors";
 import { tokenize, unquote, type Token } from "./lexer";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type Node = any;
 
 /**
- * 識別子に使えない語。SQLite の予約語から、parse.y の %fallback ID (識別子としても読める語) と結合の語を除いたものに、
- * INDEXED を加えたものである。
+ * 識別子に使えない語。SQLite の予約語から、parse.y の %fallback ID (識別子としても読める語)、結合の語、INDEXED を除いたもの
+ * である (test/keyword-names.test.ts が、語と場所のすべての組を SQLite と比べる)。
  */
 const RESERVED = new Set(`ADD ALL ALTER AND AS AUTOINCREMENT BETWEEN CASE CHECK COLLATE COMMIT CONSTRAINT CREATE DEFAULT
-  DEFERRABLE DELETE DISTINCT DROP ELSE ESCAPE EXCEPT EXISTS FOREIGN FROM GROUP HAVING IN INDEX INDEXED INSERT
+  DEFERRABLE DELETE DISTINCT DROP ELSE ESCAPE EXCEPT EXISTS FOREIGN FROM GROUP HAVING IN INDEX INSERT
   INTERSECT INTO IS ISNULL JOIN LIMIT NOT NOTHING NOTNULL NULL ON OR ORDER PRIMARY REFERENCES RETURNING
   SELECT SET TABLE THEN TO TRANSACTION UNION UNIQUE UPDATE USING VALUES WHEN WHERE`.split(/\s+/));
 
@@ -102,8 +102,19 @@ function trimSqlSpace(s: string): string {
   return s.slice(a, b);
 }
 
+/** 式の木の高さの上限。SQLite の SQLITE_MAX_EXPR_DEPTH と同じ。 */
+const MAX_EXPR_DEPTH = 1000;
+/** 複合 SELECT の項の数の上限。SQLite の SQLITE_MAX_COMPOUND_SELECT と同じ。 */
+const MAX_COMPOUND_SELECT = 500;
+/**
+ * 括弧・関数の引数・副問い合わせ・CASE・前置の演算子と、比較などの連なりの、入れ子の深さの上限 (nests)。これらは再帰で読むので、上限がないと、受け取るか
+ * どうかがその時のスタックの残りで決まる。Workers の既定のスタックの半分ほどで、最後の段まで通る深さにしてある。
+ */
+export const MAX_NESTING = 250;
+
 class Parser {
   private i = 0;
+  private nesting = 0;
   private readonly toks: Token[];
   /** いま読んでいる文の引数の番号。文ごとに作り直す (program)。 */
   private params = new ParamNumbering();
@@ -147,10 +158,10 @@ class Parser {
     return t.kind === "quoted" || (t.kind === "word" && !RESERVED.has(t.upper));
   }
 
-  /** 結合の語を除いた名前か (parse.y の ids と id)。AS のない別名、型の名前、照合順序の名前、DEFAULT の後ろの名前は、これである。 */
+  /** 結合の語と INDEXED を除いた名前か (parse.y の ids)。AS のない別名、型の名前、照合順序の名前、DEFAULT の後ろの名前は、これである。 */
   private isId(k = 0): boolean {
     const t = this.at(k);
-    return this.isName(k) && !(t.kind === "word" && JOIN_WORDS.has(t.upper));
+    return this.isName(k) && !(t.kind === "word" && (JOIN_WORDS.has(t.upper) || t.upper === "INDEXED"));
   }
 
   private leaf(type: string, tok: Token, fields: Record<string, unknown>): Node {
@@ -190,25 +201,18 @@ class Parser {
     return tok.text;
   }
 
+  /** 名前 (parse.y の nm)。文字列の literal も名前になる (`INSERT INTO 't'`、`SELECT a AS 'x'`)。 */
   private identifier(): Node {
     const tok = this.t;
-    if (!this.isName()) this.fail();
+    if (tok.kind !== "string" && !this.isName()) this.fail();
     this.i++;
-    return this.leaf("identifier", tok, { text: tok.text, name: tok.kind === "quoted" ? unquote(tok.text) : tok.text });
-  }
-
-  /** `AS` の後ろの別名。名前のほかに、文字列の literal も書ける (`SELECT a AS 'x'`)。 */
-  private aliasName(): Node {
-    const tok = this.t;
-    if (tok.kind !== "string") return this.identifier();
-    this.i++;
-    return this.leaf("identifier", tok, { text: tok.text, name: unquote(tok.text) });
+    return this.leaf("identifier", tok, { text: tok.text, name: tok.kind === "word" ? tok.text : unquote(tok.text) });
   }
 
   /** AS のない別名と、照合順序の名前。結合の語は書けない (isId)。文字列の literal は書ける (`SELECT a 'x'`)。 */
   private idName(): Node {
     if (this.t.kind !== "string" && !this.isId()) this.fail();
-    return this.aliasName();
+    return this.identifier();
   }
 
   /** `名前` か `スキーマ.名前`。parts は、`.` でつなげる名前の数の上限である。 */
@@ -227,7 +231,7 @@ class Parser {
     const open = this.t;
     if (!this.isOp("(")) this.fail();
     this.i++;
-    const expr = inner();
+    const expr = this.nested(inner);
     this.op(")", expr);
     const n: Node = { type: "paren_expr", expr, range: [open.start, this.last] };
     if (open.ws) n.leading = open.ws;
@@ -250,6 +254,14 @@ class Parser {
 
   private node(type: string, start: number, fields: Record<string, unknown>): Node {
     return { type, ...fields, range: [start, this.last] };
+  }
+
+  /** 入れ子を 1 つ深くして読む。 */
+  private nested<T>(read: () => T): T {
+    if (++this.nesting > MAX_NESTING) throw tooNested();
+    const out = read();
+    this.nesting--;
+    return out;
   }
 
   // ---- 式 ----
@@ -317,14 +329,14 @@ class Parser {
     const t = this.t;
     if (t.kind === "op" && (t.text === "-" || t.text === "+" || t.text === "~")) {
       this.i++;
-      const expr = this.expr(PREC.unary);
+      const expr = this.nested(() => this.expr(PREC.unary));
       const n: Node = { type: "prefix_op_expr", operator: t.text, expr, range: [t.start, expr.range[1]] };
       if (t.ws) n.leading = t.ws;
       return n;
     }
     if (this.isKw("NOT")) {
       const operator = this.kw();
-      const expr = this.expr(PREC.equality);
+      const expr = this.nested(() => this.expr(PREC.equality));
       return this.node("prefix_op_expr", t.start, { operator, expr });
     }
     return this.primary();
@@ -351,6 +363,7 @@ class Parser {
         this.i++;
         return this.leaf("number_literal", t, { text: t.text, value: Number(t.text.replaceAll("_", "")) });
       case "string":
+        if (this.isOp(".", 1)) return this.named();
         this.i++;
         return this.leaf("string_literal", t, { text: t.text, value: unquote(t.text) });
       case "blob": {
@@ -392,23 +405,9 @@ class Parser {
       case "CURRENT_DATE":
       case "CURRENT_TIME":
       case "CURRENT_TIMESTAMP":
-        if (this.isOp("(", 1) || this.isOp(".", 1)) break;
         return this.node("func_call", start, { name: this.identifier() });
-      case "CASE": {
-        const caseKw = this.kw();
-        const expr = this.isKw("WHEN") ? undefined : this.expr();
-        const clauses: Node[] = [];
-        while (this.isKw("WHEN")) {
-          const s = this.t.start;
-          clauses.push(this.node("case_when", s, { whenKw: this.kw(), condition: this.expr(), thenKw: this.kw("THEN"), result: this.expr() }));
-        }
-        if (clauses.length === 0) this.fail();
-        if (this.isKw("ELSE")) {
-          const s = this.t.start;
-          clauses.push(this.node("case_else", s, { elseKw: this.kw(), result: this.expr() }));
-        }
-        return this.node("case_expr", start, { caseKw, expr, clauses, endKw: this.kw("END") });
-      }
+      case "CASE":
+        return this.nested(() => this.caseExpr());
       case "CAST": {
         // 式の先頭の CAST と RAISE は、SQLite では識別子として読まれない。
         if (!this.isOp("(", 1)) this.fail();
@@ -447,6 +446,23 @@ class Parser {
     }
     if (RESERVED.has(t.upper)) this.fail();
     return this.named();
+  }
+
+  private caseExpr(): Node {
+    const start = this.t.start;
+    const caseKw = this.kw();
+    const expr = this.isKw("WHEN") ? undefined : this.expr();
+    const clauses: Node[] = [];
+    while (this.isKw("WHEN")) {
+      const s = this.t.start;
+      clauses.push(this.node("case_when", s, { whenKw: this.kw(), condition: this.expr(), thenKw: this.kw("THEN"), result: this.expr() }));
+    }
+    if (clauses.length === 0) this.fail();
+    if (this.isKw("ELSE")) {
+      const s = this.t.start;
+      clauses.push(this.node("case_else", s, { elseKw: this.kw(), result: this.expr() }));
+    }
+    return this.node("case_expr", start, { caseKw, expr, clauses, endKw: this.kw("END") });
   }
 
   /** 識別子で始まる式。列の参照 (`a`、`t.a`、`s.t.a`) か、関数の呼び出し。 */
@@ -538,26 +554,29 @@ class Parser {
     return this.node("frame_bound_following", s, { expr, followingKw: this.kw("FOLLOWING") });
   }
 
-  /** 型の名前の語か。列の制約の先頭の語、予約語、結合の語は、型の名前にならない。 */
+  /** 型の名前の語か (parse.y の ids)。引用した名前と文字列も書ける。列の制約の先頭の語、予約語、結合の語は、型の名前にならない。 */
   private isTypeWord(): boolean {
     const t = this.t;
-    return t.kind === "word" && !COLUMN_CONSTRAINT_START.has(t.upper) && this.isId();
+    if (t.kind === "string") return true;
+    if (!this.isId()) return false;
+    // GENERATED は、後ろが ALWAYS のときだけ制約の先頭である。
+    return t.kind !== "word" || !COLUMN_CONSTRAINT_START.has(t.upper) || (t.upper === "GENERATED" && !this.isKw("ALWAYS", 1));
   }
 
-  /**
-   * 型の名前。語の並びと、括弧の中の 1 つか 2 つの数。
-   * 引用した名前 (`"INTEGER"`、`'my type'`) は、SQLite は読むが、ここでは読まない。ddl.ts は型の名前の文面で rowid の別名と
-   * 型の親和性を決めるので、引用符の付いた文面を渡すと、`id "INTEGER" PRIMARY KEY` を別名と見なさない。
-   */
+  /** 型の名前。語の並びと、括弧の中の 1 つか 2 つの数。 */
   private dataType(): Node {
-    const start = this.t.start;
+    const first = this.t;
     const words: Node[] = [];
-    while (this.isTypeWord()) words.push(this.kw());
+    while (this.isTypeWord()) {
+      words.push(this.leaf("keyword", this.t, { text: this.t.text, name: this.t.upper }));
+      this.i++;
+    }
     if (words.length === 0) this.fail();
     const params = this.isOp("(") ? this.paren(() => this.list(() => this.signedNumber())) : undefined;
-    const node = params ? this.node("named_data_type", start, { name: one(words), params }) : this.node("named_data_type", start, { name: one(words) });
-    // 型の名前は、SQLite と同じく書いたままの文面で持つ (`decimal(10,2)`、`varchar( 20 )`。PRAGMA table_info が返す)。
-    node.span = this.source.slice(start, this.last);
+    const node = this.node("named_data_type", first.start, params ? { name: one(words), params } : { name: one(words) });
+    // 型の名前は、SQLite と同じく書いたままの文面で持つ (`decimal(10,2)`、`varchar( 20 )`、`VARCHAR[]`。PRAGMA table_info が
+    // 返す)。引用符で始まるときは、その引用の中身だけになる (sqlite3Dequote)。
+    node.span = first.kind === "word" ? this.source.slice(first.start, this.last) : unquote(first.text);
     return node;
   }
 
@@ -582,12 +601,13 @@ class Parser {
   select(withClause?: Node): Node {
     const leading = withClause ?? (this.isKw("WITH") ? this.withClause() : undefined);
     let left = this.selectCore(leading);
-    for (;;) {
+    for (let terms = 1; ; terms++) {
       let operator: Node | Node[];
       if (this.isKw("UNION")) operator = this.isKw("ALL", 1) ? this.kws("UNION", "ALL") : this.kw();
       else if (this.isKw("INTERSECT") || this.isKw("EXCEPT")) operator = this.kw();
       else break;
       const right = this.selectCore();
+      if (terms === MAX_COMPOUND_SELECT) throw new SqlError("too many terms in compound SELECT");
       left = { type: "compound_select_stmt", left, operator, right, range: [left.range[0], right.range[1]] };
     }
     // ORDER BY と LIMIT は文の全体に掛かるが、木では最後の SELECT の句として持つ。
@@ -652,7 +672,7 @@ class Parser {
    */
   private resultColumn(): Node {
     if (this.isOp("*")) return this.star();
-    if (this.isName() && this.isOp(".", 1) && this.isOp("*", 2)) {
+    if ((this.isName() || this.t.kind === "string") && this.isOp(".", 1) && this.isOp("*", 2)) {
       const object = this.identifier();
       this.op(".", object);
       const property = this.star();
@@ -671,7 +691,7 @@ class Parser {
    * AS のない別名に、結合の語は書けない。`FROM a LEFT JOIN b` の LEFT は、ここで別名にならず、結合の語として残る (joinTree)。
    */
   private aliased(expr: Node, implicit: boolean): Node {
-    if (this.isKw("AS")) return this.node("alias", expr.range[0], { expr, asKw: this.kw(), alias: this.aliasName() });
+    if (this.isKw("AS")) return this.node("alias", expr.range[0], { expr, asKw: this.kw(), alias: this.identifier() });
     if (implicit && (this.isId() || this.t.kind === "string") && !this.isWindowKw()) {
       return this.node("alias", expr.range[0], { expr, alias: this.idName() });
     }
@@ -680,7 +700,9 @@ class Parser {
 
   private where(): Node {
     const s = this.t.start;
-    return this.node("where_clause", s, { whereKw: this.kw("WHERE"), expr: this.expr() });
+    const whereKw = this.kw("WHERE");
+    const expr = this.expr();
+    return this.node("where_clause", s, { whereKw, expr, span: trimSqlSpace(this.source.slice(expr.range[0], expr.range[1])) });
   }
 
   private valuesClause(): Node {
@@ -904,6 +926,16 @@ class Parser {
 
   // ---- 表定義 ----
 
+  /**
+   * CREATE 文に、SQLite が sqlite_master に持つ文面 (schemaSql) を付ける (build.c の sqlite3EndTable と sqlite3CreateIndex)。
+   * 頭は決まった大文字に書き直し (IF NOT EXISTS とスキーマの名前は落ちる)、名前から end までは書いたまま残す。
+   */
+  private withSchemaSql(stmt: Node, head: string, end: number): Node {
+    const name = stmt.name.type === "member_expr" ? stmt.name.property : stmt.name;
+    stmt.schemaSql = head + this.source.slice(name.range[0], end);
+    return stmt;
+  }
+
   private ifNotExists(): Node[] | undefined {
     return this.isKw("IF") ? this.kws("IF", "NOT", "EXISTS") : undefined;
   }
@@ -924,7 +956,9 @@ class Parser {
       const table = this.identifier();
       const columns = this.paren(() => this.list(() => this.indexedColumn()));
       const clauses = this.isKw("WHERE") ? [this.where()] : [];
-      return this.node("create_index_stmt", start, { createKw, indexTypeKw, indexKw, ifNotExistsKw, name, onKw, table, columns, clauses });
+      const stmt = this.node("create_index_stmt", start, { createKw, indexTypeKw, indexKw, ifNotExistsKw, name, onKw, table, columns, clauses });
+      // SQLite は次の字句 (`;` か文の終わり) の手前までを取るので、間の空白と注釈も残る。
+      return this.withSchemaSql(stmt, indexTypeKw ? "CREATE UNIQUE INDEX " : "CREATE INDEX ", this.t.start);
     }
     let kind: Node | undefined;
     if (this.isKw("TEMP") || this.isKw("TEMPORARY") || this.isKw("VIRTUAL")) kind = this.node("relation_kind", this.t.start, { kindKw: this.kw() });
@@ -938,7 +972,7 @@ class Parser {
         const module = this.identifier();
         // モジュールの引数は、モジュールが自分で読む文面である。括弧の釣り合いだけを見て、引数のない呼び出しの形で持つ。
         const using = this.node("create_table_using_clause", us, { usingKw, module: this.isOp("(") ? this.rawCall(module) : this.node("func_call", module.range[0], { name: module }) });
-        return this.node("create_table_stmt", start, { createKw, kind, tableKw, ifNotExistsKw, name, clauses: [using] });
+        return this.withSchemaSql(this.node("create_table_stmt", start, { createKw, kind, tableKw, ifNotExistsKw, name, clauses: [using] }), "CREATE VIRTUAL TABLE ", this.last);
       }
       if (this.isKw("AS")) {
         const as = this.t.start;
@@ -946,6 +980,7 @@ class Parser {
         return this.node("create_table_stmt", start, { createKw, kind, tableKw, ifNotExistsKw, name, clauses: [asClause] });
       }
       const columns = this.paren(() => this.tableElements());
+      const close = this.last;
       let options: Node | undefined;
       if (this.isKw("WITHOUT") || this.isKw("STRICT")) {
         options = this.list(() => {
@@ -953,7 +988,8 @@ class Parser {
           return this.node("table_option", os, { name: this.isKw("WITHOUT") ? this.kws("WITHOUT", "ROWID") : this.kw("STRICT") });
         });
       }
-      return this.node("create_table_stmt", start, { createKw, kind, tableKw, ifNotExistsKw, name, columns, options, clauses: [] });
+      const stmt = this.node("create_table_stmt", start, { createKw, kind, tableKw, ifNotExistsKw, name, columns, options, clauses: [] });
+      return this.withSchemaSql(stmt, "CREATE TABLE ", options ? this.t.start : close);
     }
     if (kind?.kindKw.name === "VIRTUAL") this.fail();
     if (this.isKw("VIEW")) {
@@ -964,7 +1000,10 @@ class Parser {
       const columns = this.isOp("(") ? this.paren(() => this.list(() => this.node("column_definition", this.t.start, { name: this.identifier(), constraints: [] }))) : undefined;
       const as = this.t.start;
       const asClause = this.node("as_clause", as, { asKw: this.kw("AS"), expr: this.select() });
-      return this.node("create_view_stmt", start, { createKw, kinds: kind ? [kind] : [], viewKw, ifNotExistsKw, name, columns, clauses: [asClause] });
+      const stmt = this.node("create_view_stmt", start, { createKw, kinds: kind ? [kind] : [], viewKw, ifNotExistsKw, name, columns, clauses: [asClause] });
+      this.withSchemaSql(stmt, "CREATE VIEW ", this.t.start);
+      stmt.schemaSql = trimSqlSpace(stmt.schemaSql);
+      return stmt;
     }
     const triggerKw = this.kw("TRIGGER");
     const ifNotExistsKw = this.ifNotExists();
@@ -994,7 +1033,8 @@ class Parser {
     statements.push({ type: "empty", range: [this.last, this.last] });
     const program = this.node("program", ps, { statements });
     const body = this.node("block_stmt", bs, { beginKw, program, endKw: this.kw("END") });
-    return this.node("create_trigger_stmt", start, { createKw, kind, triggerKw, ifNotExistsKw, name, timeKw, event, target, clauses, body });
+    const stmt = this.node("create_trigger_stmt", start, { createKw, kind, triggerKw, ifNotExistsKw, name, timeKw, event, target, clauses, body });
+    return this.withSchemaSql(stmt, "CREATE TRIGGER ", this.last);
   }
 
   private triggerStatement(): Node {
@@ -1025,14 +1065,18 @@ class Parser {
   /** CREATE TABLE の括弧の中。列の定義の後ろに、表の制約が続く。 */
   private tableElements(): Node {
     let constraints = false;
+    let columns = false;
     return this.list(() => {
       const t = this.t;
       if (t.kind === "word" && (t.upper === "CONSTRAINT" || t.upper === "PRIMARY" || t.upper === "UNIQUE" || t.upper === "CHECK" || t.upper === "FOREIGN")) {
+        // 列の定義が 1 つもなければ、制約は書けない。
+        if (!columns) this.fail();
         constraints = true;
         return this.constraint(true);
       }
       // 表の制約の後ろに、列の定義は書けない。
       if (constraints) this.fail();
+      columns = true;
       return this.columnDefinition();
     });
   }
@@ -1044,6 +1088,7 @@ class Parser {
     const constraints: Node[] = [];
     while (this.t.kind === "word" && COLUMN_CONSTRAINT_START.has(this.t.upper)) {
       const c = this.constraint(false);
+      if (c.type === "constraint_name") continue;
       constraints.push(c);
       // AUTOINCREMENT は PRIMARY KEY の続きだが、木では次の独立した制約として持つ。
       if ((c.type === "constraint" ? c.constraint : c).type === "constraint_primary_key" && this.isKw("AUTOINCREMENT")) {
@@ -1061,6 +1106,8 @@ class Parser {
     const start = this.t.start;
     let name: Node | undefined;
     if (this.isKw("CONSTRAINT")) name = this.node("constraint_name", start, { constraintKw: this.kw(), name: this.identifier() });
+    // 制約の続かない名前だけも書ける (`a NOT NULL CONSTRAINT x`)。意味はない。
+    if (name && !(this.t.kind === "word" && COLUMN_CONSTRAINT_START.has(this.t.upper) && !(table && this.isKw("CONSTRAINT"))) && !this.isKw("FOREIGN")) return name;
     const s = this.t.start;
     let constraint: Node;
     const onConflict = (): Node[] => {
@@ -1095,6 +1142,7 @@ class Parser {
       }
       case "CHECK":
         constraint = this.node("constraint_check", s, { checkKw: this.kw(), expr: this.paren(() => this.expr()), clauses: table ? onConflict() : [] });
+        constraint.span = this.innerSpan(constraint.expr);
         break;
       case "FOREIGN": {
         if (!table) this.fail();
@@ -1114,12 +1162,7 @@ class Parser {
       case "DEFAULT":
         if (table) this.fail();
         constraint = this.node("constraint_default", s, { defaultKw: this.kw(), expr: this.defaultValue() });
-        {
-          const e = constraint.expr as Node;
-          constraint.span = trimSqlSpace(
-            e.type === "paren_expr" ? this.source.slice(e.range[0] + 1, e.range[1] - 1) : this.source.slice(e.range[0], e.range[1]),
-          );
-        }
+        constraint.span = this.innerSpan(constraint.expr);
         break;
       case "COLLATE":
         if (table) this.fail();
@@ -1137,13 +1180,13 @@ class Parser {
         const expr = this.paren(() => this.expr());
         const storageKw = this.isKw("STORED") || this.isKw("VIRTUAL") ? this.kw() : undefined;
         constraint = this.node("constraint_generated", s, { generatedKw, asKw, expr, storageKw });
+        constraint.span = this.innerSpan(expr);
         break;
       }
       default:
         return this.fail();
     }
     // 外部キーの後ろの `[NOT] DEFERRABLE [INITIALLY DEFERRED | IMMEDIATE]`。列の制約では、繰り返し書ける。
-    // 外部キーの句は、シャードへ送る文から外す (ddl.ts)。ここで SQLite より緩く読むと、SQLite が断る文が表定義の履歴に残る。
     const modifiers: Node[] = [];
     if (constraint.type === "references_specification" || constraint.type === "constraint_foreign_key") {
       while (this.isKw("DEFERRABLE") || (this.isKw("NOT") && this.isKw("DEFERRABLE", 1))) {
@@ -1159,6 +1202,12 @@ class Parser {
     }
     const out = name || modifiers.length ? this.node("constraint", start, { name, constraint, modifiers }) : constraint;
     return out;
+  }
+
+  /** 制約の式の文面。外側の括弧と、その内側の前後の空白を除く。 */
+  private innerSpan(e: Node): string {
+    const inner = e.type === "paren_expr" ? 1 : 0;
+    return trimSqlSpace(this.source.slice(e.range[0] + inner, e.range[1] - inner));
   }
 
   /** DEFAULT の値。SQLite では、literal、符号つきの数、括弧の式、識別子だけである。式の続きは読まない (次の制約である)。 */
@@ -1204,8 +1253,9 @@ class Parser {
   /** index の 1 列。`式 [COLLATE 名前] [ASC | DESC]`。 */
   private indexedColumn(): Node {
     const expr = this.expr();
+    const span = trimSqlSpace(this.source.slice(expr.range[0], expr.range[1]));
     const direction = this.direction();
-    return direction ? this.node("index_specification", expr.range[0], { expr, direction }) : this.node("index_specification", expr.range[0], { expr });
+    return this.node("index_specification", expr.range[0], { expr, span, ...(direction ? { direction } : {}) });
   }
 
   private drop(): Node {
@@ -1244,7 +1294,12 @@ class Parser {
     } else if (this.isKw("ADD")) {
       const addKw = this.kw();
       const columnKw = this.kwIf("COLUMN");
-      action = this.node("alter_action_add_column", s, { addKw: columnKw ? [addKw, columnKw] : addKw, column: this.columnDefinition() });
+      const column = this.columnDefinition();
+      // 表の文面に継ぎ足す、列の定義の文面 (次の字句の手前までから、前後の空白を除く。SQLite の alterFinishAddColumn)。
+      // 行の注釈で終わるときだけは、継ぎ足した後ろが注釈に飲まれるので、定義の終わりで切る (SQLite はこの文を失敗させる)。
+      const tail = this.source.slice(column.range[1], this.t.start);
+      column.schemaSql = trimSqlSpace(this.source.slice(column.range[0], tail.includes("--") ? column.range[1] : this.t.start));
+      action = this.node("alter_action_add_column", s, { addKw: columnKw ? [addKw, columnKw] : addKw, column });
     } else {
       const dropKw = this.kw("DROP");
       const columnKw = this.kwIf("COLUMN");
@@ -1388,8 +1443,10 @@ class Parser {
       while (this.isOp(";")) this.i++;
       if (this.at(0).kind === "eof") return out;
       this.params = new ParamNumbering();
+      const first = this.i;
       const st = this.statement();
       st.paramCount = this.params.max;
+      if (this.i - first > MAX_NESTING) checkDepth(st);
       out.push(st);
       if (this.at(0).kind === "eof") return out;
       this.op(";", st);
@@ -1397,13 +1454,47 @@ class Parser {
   }
 }
 
+/** 式の木で 1 段と数える節。括弧は数えない (SQLite と同じ)。COLLATE は 2 項の演算子として数える (SQLite は数えない)。 */
+const EXPR_NODE = /^(binary|prefix_op|postfix_op|between|case|cast)_expr$|^func_call$|_literal$|^identifier$|^member_expr$|^parameter$/;
+
+/**
+ * 入れ子の 1 段と数える節。後の段が再帰で降りるもので、括弧 (関数の引数と副問い合わせを含む)・前置の演算子・CASE に、比較・IS・IN・
+ * LIKE・BETWEEN・COLLATE などの連なりを加えたもの。算術・`||`・AND・OR の連なりは、binder が回って読むので数えない。
+ */
+function nests(node: Node): boolean {
+  if (node.type !== "binary_expr") return /^(paren|prefix_op|postfix_op|between|case)_expr$/.test(node.type);
+  const op = node.operator;
+  if (typeof op === "string") return SYMBOL_PREC[op]! <= PREC.relational;
+  return Array.isArray(op) || (op.name !== "AND" && op.name !== "OR");
+}
+
+/**
+ * 式の木の高さと入れ子の深さが、上限に収まるかを調べる。高い木は長い連なりからもできるので、再帰せずに回る。
+ * どちらの上限を超えるにも、少なくともその数のトークンが要るので、短い文では調べない。
+ */
+function checkDepth(root: Node): void {
+  const rest: { node: Node; depth: number; nesting: number }[] = [{ node: root, depth: 0, nesting: 0 }];
+  for (let at = rest.pop(); at; at = rest.pop()) {
+    const { node } = at;
+    let { depth, nesting } = at;
+    if (!Array.isArray(node)) {
+      if (node.type === "select_stmt" || node.type === "compound_select_stmt") depth = 0;
+      else if (EXPR_NODE.test(node.type) && ++depth > MAX_EXPR_DEPTH)
+        throw new SqlError(`Expression tree is too large (maximum depth ${MAX_EXPR_DEPTH})`);
+      if (nests(node) && ++nesting > MAX_NESTING) throw tooNested();
+    }
+    for (const key of Object.keys(node)) {
+      const v = node[key];
+      if (key !== "range" && v && typeof v === "object") rest.push({ node: v, depth, nesting });
+    }
+  }
+}
+
+function tooNested(): Error {
+  return new ResourceLimitError(`expressions are nested more than ${MAX_NESTING} deep`);
+}
+
 /** 文の並びを解析する。構文の誤りは、SQLite と同じ形の文言の SqlError にする。 */
 export function parseSql(source: string): Node[] {
-  try {
-    return new Parser(source).program();
-  } catch (e) {
-    // 括弧や式の入れ子が深すぎる文。SQLite も同じ文言で断る。
-    if (e instanceof RangeError) throw new SqlError("parser stack overflow");
-    throw e;
-  }
+  return new Parser(source).program();
 }

@@ -39,13 +39,15 @@ import {
   castToInt64,
   castToTextValue,
   compareWithAffinity,
-  evalJsonArrow,
   evalScalarFunc,
   matchSqliteGlob,
   matchSqliteLike,
   numerifyForArithmetic,
+  requireInt64,
   toSqliteBool,
 } from "./functions";
+import { NARROW_FUNC, isEvalError } from "./fallible";
+import { evalJsonArrow } from "./json";
 
 export * from "./expr-ir";
 export * from "./functions";
@@ -256,6 +258,56 @@ function resolveFuncEvalCollation(expr: Extract<BoundExpr, { kind: "func" }>): C
   return "BINARY";
 }
 
+/**
+ * 引数を左から順に、要る分だけ評価する関数 (SQLite では関数呼び出しではなく分岐になる)。選ばれなかった引数の誤り
+ * (`coalesce(doc, json(bad))`) は起きず、副問い合わせも走らない。戻り値は次に評価する引数の番号か、決まった結果。
+ * known は、ここまでに評価した最後の引数の値。
+ */
+type LazyStep = { readonly eval: number } | { readonly result: SqlValue };
+const LAZY_FUNCS: ReadonlySet<string> = new Set(["coalesce", "ifnull", "iif"]);
+
+/** iif の at 番目の引数は条件か。条件は偶数番目で、最後に余った引数は ELSE の値である。 */
+const isIifCond = (name: string, argCount: number, at: number): boolean => name === "iif" && at % 2 === 0 && at + 1 < argCount;
+
+/** known は、引数 at が条件ならその真偽 (1 / 0)、値ならその値。 */
+function nextLazyStep(name: string, argCount: number, at: number, known: SqlValue): LazyStep {
+  if (at < 0) return { eval: 0 };
+  if (name !== "iif") {
+    if (known !== null || at + 1 === argCount) return { result: known };
+    return { eval: at + 1 };
+  }
+  if (!isIifCond(name, argCount, at)) return { result: known };
+  if (toSqliteBool(known) === true) return { eval: at + 1 };
+  return at + 2 < argCount ? { eval: at + 2 } : { result: null };
+}
+
+/**
+ * 式を条件として見る (WHERE・ON・CASE WHEN・iif・FILTER・CHECK・部分索引・WHEN)。NULL は nullAs とみなす。CHECK だけが真とみなす。
+ *
+ * SQLite の sqlite3ExprIfTrue / IfFalse と同じく、左から順に見て、決まったら残りを評価しない。値としての AND は NULL と偽を
+ * 見分けるために右も評価するが、条件では NULL もその場で決まる。`k = 'json' AND json_extract(j, '$.x') = 1` は、k が NULL の行の
+ * j を読まない。評価した項の誤りは必ず投げる。
+ */
+export function passesSync(cond: BoundExpr, row: readonly SqlValue[], ctx: EvalContext = EMPTY_EVAL_CTX, nullAs = false): boolean {
+  if (cond.kind === "unary" && cond.op === "NOT") return !passesSync(cond.expr, row, ctx, !nullAs);
+  if (cond.kind === "binary" && (cond.op === "AND" || cond.op === "OR")) {
+    const left = passesSync(cond.left, row, ctx, nullAs);
+    return left === (cond.op === "AND") ? passesSync(cond.right, row, ctx, nullAs) : left;
+  }
+  return toSqliteBool(evalExprSync(cond, row, ctx)) ?? nullAs;
+}
+
+/** passesSync と同じ。副問い合わせを含んでよい。 */
+export async function passes(cond: BoundExpr, row: readonly SqlValue[], ctx: EvalContext = EMPTY_EVAL_CTX, nullAs = false): Promise<boolean> {
+  if (!exprContainsSubquery(cond)) return passesSync(cond, row, ctx, nullAs);
+  if (cond.kind === "unary" && cond.op === "NOT") return !(await passes(cond.expr, row, ctx, !nullAs));
+  if (cond.kind === "binary" && (cond.op === "AND" || cond.op === "OR")) {
+    const left = await passes(cond.left, row, ctx, nullAs);
+    return left === (cond.op === "AND") ? passes(cond.right, row, ctx, nullAs) : left;
+  }
+  return toSqliteBool(await evalExprAsync(cond, row, ctx)) ?? nullAs;
+}
+
 // ---- 同期・非同期式評価器 (RegionDO Coprocessor / Worker 共有コア) ----
 
 /** サブクエリを含まない式を同期評価する (RegionDO Coprocessor および高速 Worker パス共有)。 */
@@ -275,6 +327,7 @@ export function evalExprSync(
       return readColumnFromRow(expr, row, ctx);
 
     case "collate":
+    case "derived_col":
       return evalExprSync(expr.expr, row, ctx);
 
     case "is_null": {
@@ -308,18 +361,17 @@ export function evalExprSync(
 
     case "binary": {
       if (expr.op === "AND") {
+        // 値としての AND と OR は、SQLite と同じく両方を評価する (左で決まっても、右の誤りは出る)。
         const lb = toSqliteBool(evalExprSync(expr.left, row, ctx));
-        if (lb === false) return sqlInt(0n);
         const rb = toSqliteBool(evalExprSync(expr.right, row, ctx));
-        if (rb === false) return sqlInt(0n);
+        if (lb === false || rb === false) return sqlInt(0n);
         if (lb === null || rb === null) return null;
         return sqlInt(1n);
       }
       if (expr.op === "OR") {
         const lb = toSqliteBool(evalExprSync(expr.left, row, ctx));
-        if (lb === true) return sqlInt(1n);
         const rb = toSqliteBool(evalExprSync(expr.right, row, ctx));
-        if (rb === true) return sqlInt(1n);
+        if (lb === true || rb === true) return sqlInt(1n);
         if (lb === null || rb === null) return null;
         return sqlInt(0n);
       }
@@ -406,10 +458,7 @@ export function evalExprSync(
         }
       } else {
         for (const w of expr.whens) {
-          const cv = toSqliteBool(evalExprSync(w.cond, row, ctx));
-          if (cv === true) {
-            return evalExprSync(w.result, row, ctx);
-          }
+          if (passesSync(w.cond, row, ctx)) return evalExprSync(w.result, row, ctx);
         }
       }
       return expr.elseExpr ? evalExprSync(expr.elseExpr, row, ctx) : null;
@@ -421,6 +470,23 @@ export function evalExprSync(
     }
 
     case "func": {
+      if (expr.name === NARROW_FUNC) {
+        try {
+          return sqlInt(passesSync(expr.args[0]!, row, ctx) ? 1n : 0n);
+        } catch (e) {
+          if (!isEvalError(e)) throw e;
+          return sqlInt(1n);
+        }
+      }
+      if (LAZY_FUNCS.has(expr.name)) {
+        let step = nextLazyStep(expr.name, expr.args.length, -1, null);
+        while ("eval" in step) {
+          const arg = expr.args[step.eval]!;
+          const v = isIifCond(expr.name, expr.args.length, step.eval) ? sqlInt(passesSync(arg, row, ctx) ? 1n : 0n) : evalExprSync(arg, row, ctx);
+          step = nextLazyStep(expr.name, expr.args.length, step.eval, v);
+        }
+        return step.result;
+      }
       const argVals: SqlValue[] = new Array(expr.args.length);
       for (let i = 0; i < expr.args.length; i++) {
         argVals[i] = evalExprSync(expr.args[i]!, row, ctx);
@@ -451,6 +517,7 @@ export async function evalExprAsync(
 
   switch (expr.kind) {
     case "collate":
+    case "derived_col":
       return evalExprAsync(expr.expr, row, ctx);
 
     case "is_null": {
@@ -580,10 +647,7 @@ export async function evalExprAsync(
         }
       } else {
         for (const w of expr.whens) {
-          const cv = toSqliteBool(await evalExprAsync(w.cond, row, ctx));
-          if (cv === true) {
-            return evalExprAsync(w.result, row, ctx);
-          }
+          if (await passes(w.cond, row, ctx)) return evalExprAsync(w.result, row, ctx);
         }
       }
       return expr.elseExpr ? evalExprAsync(expr.elseExpr, row, ctx) : null;
@@ -595,6 +659,17 @@ export async function evalExprAsync(
     }
 
     case "func": {
+      if (LAZY_FUNCS.has(expr.name)) {
+        let step = nextLazyStep(expr.name, expr.args.length, -1, null);
+        while ("eval" in step) {
+          const arg = expr.args[step.eval]!;
+          const v = isIifCond(expr.name, expr.args.length, step.eval)
+            ? sqlInt((await passes(arg, row, ctx)) ? 1n : 0n)
+            : await evalExprAsync(arg, row, ctx);
+          step = nextLazyStep(expr.name, expr.args.length, step.eval, v);
+        }
+        return step.result;
+      }
       const argVals: SqlValue[] = new Array(expr.args.length);
       for (let i = 0; i < expr.args.length; i++) {
         argVals[i] = await evalExprAsync(expr.args[i]!, row, ctx);
@@ -612,7 +687,7 @@ export async function evalExprAsync(
         expr.correlated,
       );
       if (rows.length === 0) return null;
-      return rows[0]![0] ?? null;
+      return rows[0]![expr.column ?? 0] ?? null;
     }
 
     case "exists_subquery": {
@@ -638,20 +713,26 @@ export async function evalExprAsync(
         expr.correlated,
       );
       if (rows.length === 0) return sqlInt(expr.negated ? 1n : 0n);
-      const lv = await evalExprAsync(expr.expr, row, ctx);
-      if (lv === null) return null;
-      const lhsAff = exprAffinity(expr.expr);
-      const coll = resolveCollationPair(exprCollationInfo(expr.expr), expr.rhsCollation);
+      // 行値なら 2 列以上。列ごとの比較の AND を取り、どれか 1 つでも「違う」なら、NULL があってもその行は当たらない。
+      const columns = [expr, ...(expr.rest ?? [])];
+      const left: SqlValue[] = [];
+      for (const c of columns) left.push(await evalExprAsync(c.expr, row, ctx));
+      if (columns.length === 1 && left[0] === null) return null;
+      const lhsAffinities = columns.map((c) => exprAffinity(c.expr));
+      const collations = columns.map((c) => resolveCollationPair(exprCollationInfo(c.expr), c.rhsCollation));
       let sawNull = false;
-      for (const r of rows) {
-        const rv = r[0] ?? null;
-        if (rv === null) {
-          sawNull = true;
-          continue;
+      nextRow: for (const r of rows) {
+        let rowNull = false;
+        for (let i = 0; i < columns.length; i++) {
+          const lv = left[i]!;
+          const rv = r[i] ?? null;
+          if (lv === null || rv === null) rowNull = true;
+          else if (compareWithAffinity(lv, rv, lhsAffinities[i]!, columns[i]!.rhsAffinity, collations[i]!) !== 0) {
+            continue nextRow;
+          }
         }
-        if (compareWithAffinity(lv, rv, lhsAff, expr.rhsAffinity, coll) === 0) {
-          return sqlInt(expr.negated ? 0n : 1n);
-        }
+        if (!rowNull) return sqlInt(expr.negated ? 0n : 1n);
+        sawNull = true;
       }
       if (sawNull) return null;
       return sqlInt(expr.negated ? 1n : 0n);
@@ -660,4 +741,15 @@ export async function evalExprAsync(
     default:
       return evalExprSync(expr, row, ctx);
   }
+}
+
+/** LIMIT と OFFSET の値。負の LIMIT は上限なし (-1)、負の OFFSET は 0。LIMIT 0 なら OFFSET は評価しない (SQLite と同じ)。 */
+export async function evalLimit(
+  limitExpr: BoundExpr | undefined,
+  offsetExpr: BoundExpr | undefined,
+  ctx: EvalContext,
+): Promise<{ limit: number; offset: number }> {
+  const limit = limitExpr ? Math.max(-1, Number(requireInt64(await evalExprAsync(limitExpr, [], ctx)))) : -1;
+  const offset = offsetExpr && limit !== 0 ? Math.max(0, Number(requireInt64(await evalExprAsync(offsetExpr, [], ctx)))) : 0;
+  return { limit, offset };
 }

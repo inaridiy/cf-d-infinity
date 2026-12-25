@@ -1,8 +1,10 @@
+import { fillVirtualColumns, storedSlotsFor } from "../codec/generated";
 import {
   MAX_INDEX_KEY_BYTES,
   decodeFullRawTableRow,
   encodeIndexKeyAndPayload,
   indexMatchesRow,
+  uniqueErrorMessage,
 } from "../codec/index-entry";
 import {
   bytesToHex,
@@ -18,10 +20,15 @@ import {
 } from "../codec/key";
 import { isToastPointer, type RawRowValue } from "../codec/row";
 import { hydrateRawRowAsync } from "../codec/toast";
-import type { CatalogSnapshot, IndexSchema, KeySpan, KvEntry, TableSchema, TxnHandle, WriteOp } from "../contracts/phase1";
+import type { CatalogDdlMutation, CatalogSnapshot, IndexSchema, KeySpan, KvEntry, TableSchema, TxnHandle, WriteOp } from "../contracts/phase1";
 import { KEYSPACE_START, KEYSPACE_END } from "../contracts/phase1";
-import { ConstraintError, ResourceLimitError } from "../errors";
+import { ConstraintError, ResourceLimitError, SqlError } from "../errors";
 import { collectColRefs } from "../sql/expr";
+import type { Runtime } from "../runtime";
+import { ConnectionState } from "../sql/connection-funcs";
+import { checkPasses, rowExprContext } from "../sql/row-expr";
+import { fitsStrictType } from "../sql/strict";
+import type { SqlValue } from "../value";
 
 export const wholeSpace = { startKey: KEYSPACE_START, endKey: KEYSPACE_END };
 
@@ -53,9 +60,12 @@ export function precheckToastIndexSlots(table: TableSchema, raw: readonly RawRow
   const whereSlots = new Set<number>();
   if (index.whereExpr) collectColRefs(index.whereExpr, whereSlots);
   const whereToastSlots: number[] = [];
-  for (const s of whereSlots) if (isToastPointer(raw[s] ?? null)) whereToastSlots.push(s);
+  for (const s of storedSlotsFor(table, [...whereSlots])) if (isToastPointer(raw[s] ?? null)) whereToastSlots.push(s);
   const keySlotSet = new Set<number>();
-  for (const ic of index.keyColumns) keySlotSet.add(ic.slotIndex);
+  // 式と VIRTUAL 列がキーに入れるのは計算した値なので、読む列そのものの大きさは問わない。
+  const exprSlots = new Set<number>();
+  for (const ic of index.keyColumns) ic.expr ? collectColRefs(ic.expr.expr, exprSlots) : keySlotSet.add(ic.slotIndex);
+  for (const s of keySlotSet) if (storedSlotsFor(table, [s])[0] !== s) exprSlots.add(s);
   for (const pk of table.pkColumns) keySlotSet.add(pk.slotIndex);
   const keyToastSlots: number[] = [];
   let oversizedKey = false;
@@ -66,6 +76,7 @@ export function precheckToastIndexSlots(table: TableSchema, raw: readonly RawRow
       else keyToastSlots.push(s);
     }
   }
+  for (const s of storedSlotsFor(table, [...exprSlots])) if (!keySlotSet.has(s) && isToastPointer(raw[s] ?? null)) keyToastSlots.push(s);
   return { whereToastSlots, keyToastSlots, oversizedKey };
 }
 
@@ -106,9 +117,8 @@ export async function indexEntryAsync(
 }
 
 /** 一意索引 index の値が 2 行で重なったときの誤り。文面は SQLite と DML の検査 (exec/dml.ts) に揃える。 */
-export function uniqueViolation(table: TableSchema, { keyColumns }: IndexSchema): ConstraintError {
-  const names = keyColumns.map(({ slotIndex }) => `${table.name}.${table.columns.find((c) => c.slotIndex === slotIndex)?.name ?? "rowid"}`);
-  return new ConstraintError("UNIQUE constraint failed: " + names.join(", "));
+export function uniqueViolation(table: TableSchema, { keyColumns, name }: IndexSchema): ConstraintError {
+  return new ConstraintError(uniqueErrorMessage(table, keyColumns, name));
 }
 
 /** 表の全キー。行とローカル索引 (d/)、FTS5 (f/)、グローバル索引 (g/)、一意索引 (u/) の 4 区間で、キーの順に並ぶ。 */
@@ -119,6 +129,37 @@ export function tableSpans(tableId: number): KeySpan[] {
     encodeIndexTableSpan("global", tableId),
     encodeIndexTableSpan("unique", tableId),
   ];
+}
+
+/**
+ * ADD COLUMN が足した制約 (CHECK と、生成列の NOT NULL) を、既にある行が満たすかを確かめる。取引の中の CREATE INDEX と同じく、表の行を 1 つの時刻で読み、読んだ
+ * 区間が確定時に検証されるので、並行して書かれた行も見落とさない。
+ */
+export async function verifyAddedColumn(tx: TxnHandle, next: CatalogSnapshot, op: CatalogDdlMutation, runtime: Runtime): Promise<void> {
+  if (op.kind !== "add_column" || !op.verifyRows) return;
+  // 空かどうかの判断も、表の区間を読んだことが確定時に検証される。古い版の Worker が先に行を確定していれば、この取引は
+  // 確定できない。後なら、その書込は締め切られた版として断られ、新しい列を知ってから書き直す。
+  const table = next.tablesById.get(op.boundTo!.tableId)!;
+  const { notNull, declaredType } = op.column;
+  const added = op.column.generated && (notNull || table.strict) ? op.boundTo!.slotCount : undefined;
+  const refs = new Set<number>(added === undefined ? [] : [added]);
+  for (const check of op.checks ?? []) collectColRefs(check.expr, refs);
+  const stored = storedSlotsFor(table, [...refs]);
+  const ctx = rowExprContext("check", runtime.now(), new ConnectionState(runtime));
+  for await (const { key, value } of tx.scanKv(encodeDataTableSpan(table.tableId))) {
+    if (header(key)?.indexId !== 0) continue;
+    if (op.requireEmpty !== undefined) throw new SqlError(op.requireEmpty);
+    const raw = await hydrateRawRowAsync(
+      tx, table.tableId, decodeDataKeyHeader(key)?.slot16 ?? 0, decodeFullRawTableRow(table, value), stored,
+    );
+    const slots = fillVirtualColumns(table, raw as SqlValue[], refs);
+    // 文言と種類は SQLite (sqlite3AlterFinishAddColumn) に揃える。制約の名前は出ない。
+    if (added !== undefined) {
+      if (notNull && slots[added] === null) throw new SqlError("NOT NULL constraint failed");
+      if (table.strict && !fitsStrictType(declaredType, slots[added]!)) throw new ConstraintError("constraint failed");
+    }
+    if (op.checks?.some((c) => !checkPasses(c, slots, ctx))) throw new SqlError("CHECK constraint failed");
+  }
 }
 
 /**

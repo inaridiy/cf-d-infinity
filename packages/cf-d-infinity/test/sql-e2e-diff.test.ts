@@ -219,27 +219,30 @@ describe("SQL E2E differential tests vs strict SqliteOracle", () => {
     const client = new InMemTxnClient();
     const engine = new SqlEngine(client);
     await engine.run("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)");
+    await engine.run("CREATE VIEW w AS SELECT a FROM t");
+    await engine.run("CREATE VIRTUAL TABLE f USING fts5(a)");
 
+    // README の「断る SQL」と docs/overview.md の表に書いたもの。
     const unsupportedSqls = [
+      "CREATE TRIGGER tr INSTEAD OF INSERT ON w BEGIN SELECT 1; END",
+      "SELECT * FROM sqlite_sequence",
+      "DELETE FROM sqlite_sequence WHERE name = 't'",
+      "UPDATE sqlite_sequence SET seq = 0",
+      "CREATE VIRTUAL TABLE vt USING fts5(x, prefix='2 3')",
+      "CREATE VIRTUAL TABLE vt USING fts5(x, columnsize=0)",
+      "CREATE VIRTUAL TABLE vt USING fts5(x, detail=none)",
+      "SELECT snippet(f, 0, '<', '>', '…', 8) FROM f WHERE f MATCH 'x'",
+      "SELECT highlight(f, 0, '<', '>') FROM f WHERE f MATCH 'x'",
+      "INSERT INTO f(f, rank) VALUES ('rank', 'bm25(10.0)')",
+      "VACUUM INTO 'x.db'",
       "CREATE TEMP TABLE tmp (x INT)",
       "CREATE VIRTUAL TABLE vt USING rtree(id, minX, maxX)",
-      "CREATE VIRTUAL TABLE vt USING fts5(x, tokenize='porter')",
-      "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END",
-      "CREATE VIEW v AS SELECT * FROM t",
+      "CREATE VIRTUAL TABLE vt USING fts5(x, locale=1)",
+      "CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END",
+      "CREATE TEMP VIEW v AS SELECT * FROM t",
       "ATTACH DATABASE ':memory:' AS aux",
-      "CREATE TABLE g (a INT, b INT GENERATED ALWAYS AS (a + 1) STORED)",
-      "CREATE TABLE ck (a INT CHECK (a > 0))",
-      "CREATE TABLE fk (a INT REFERENCES t(id))",
       "INSERT OR FAIL INTO t VALUES (1, 2)",
       "INSERT OR ROLLBACK INTO t VALUES (1, 2)",
-      "ALTER TABLE t DROP COLUMN a",
-      "ALTER TABLE t RENAME COLUMN a TO b",
-      "CREATE INDEX idx_partial_fn ON t(a) WHERE abs(a) > 0",
-      "CREATE INDEX idx_expr ON t(a + 1)",
-      // 窓関数は対応した (test/window-functions.test.ts)。形で拒否するのは GROUPS 枠・EXCLUDE・窓集約の DISTINCT。
-      "SELECT id, sum(id) OVER (ORDER BY id GROUPS 1 PRECEDING) FROM t",
-      "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x < 5) SELECT * FROM r",
-      "SELECT * FROM t a RIGHT JOIN t b ON a.id = b.id",
     ];
     for (const sql of unsupportedSqls) {
       await expect(engine.run(sql), sql).rejects.toThrow(UnsupportedError);

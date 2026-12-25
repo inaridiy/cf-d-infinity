@@ -31,22 +31,26 @@ One rule shapes the SQL surface: **where a row lives never changes what a statem
 the same on one Region or on many, or it is refused with an `unsupported:` error every time, decided by its text and
 the schema. The only exception is a documented resource limit.
 
-The protocols are specified in fourteen Quint models and checked exhaustively with TLC. For 70 of the 108 bugs seeded into
+The protocols are specified in fifteen Quint models and checked exhaustively with TLC. For 79 of the 118 bugs seeded into
 the models, a fault switch puts the same bug into the code, and a deterministic simulator test replays the model's
-counterexample against it. The other 38 orderings are exercised on the fixed code only. [docs/overview.md](docs/overview.md) explains the design;
+counterexample against it. The other 39 orderings are exercised on the fixed code only. [docs/overview.md](docs/overview.md) explains the design;
 [docs/model-coverage.md](docs/model-coverage.md) maps every model counterexample to its test.
 
 ## What works
 
 - **Interactive, serializable transactions across Regions.** `BEGIN … COMMIT`, `ROLLBACK`, savepoints, read-your-writes.
-  Conflicts return `SQLITE_BUSY` for the application to retry; there are no deadlocks.
+  There are no deadlocks. D∞ itself retries a conflict in an autocommit statement, a D1 or libSQL `batch`, and any other
+  transaction that arrives in one request. An interactive transaction gets `SQLITE_BUSY`, and the application retries it.
 - **`UNIQUE` and secondary indexes that hold across Regions**, written in the same commit as the row.
-- **Full-text search (FTS5 subset + `bm25()` / `rank`)**, supporting `unicode61` (`remove_diacritics 0|1`) and
-  `trigram` (`case_sensitive 0|1`) with fixed SQLite 3.51.3 tables, `UNINDEXED` columns, boolean/phrase/prefix
-  (`*`)/initial (`^`)/concatenation (`+`)/column-filter (`col:`, `{...}:`, `-col:`)/`NEAR(..., N)` queries, written
-  atomically in the same 2PC commit as the row across `f/` keys (with 16 striped corpus-stats counters).
+- **The SQL that applications send.** `CHECK`, generated columns, `STRICT`, indexes on expressions, partial indexes,
+  views, `BEFORE` and `AFTER` triggers, upserts, `UPDATE … FROM`, recursive CTEs, window functions, row values, `RIGHT` and
+  `FULL` joins, the JSON and date functions, `sqlite_master` and the common `PRAGMA`s. The reference is SQLite 3.51,
+  down to the error messages.
+- **Full-text search**: FTS5 tables with every built-in tokenizer, external-content and contentless tables, `bm25()` and
+  `rank`. The index changes in the same commit as the row ([details](docs/overview.md#full-text-search-fts5)).
 - **Online schema changes.** `CREATE INDEX` and `DROP INDEX` (including `UNIQUE`) run without stopping writes.
-  `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE ADD COLUMN` and `ALTER TABLE RENAME TO` are published atomically.
+  `CREATE TABLE` (also `… AS SELECT`), `DROP TABLE`, `CREATE VIEW`, `DROP VIEW` and `ALTER TABLE` (`ADD`, `RENAME` and `DROP COLUMN`, `RENAME TO`)
+  are published atomically and never rewrite rows.
 - **DDL inside transactions**, including Drizzle's table-rebuild migration (`CREATE`, `INSERT … SELECT`, `DROP`,
   `RENAME` in one transaction).
 - **Clients**:
@@ -129,7 +133,7 @@ export default {
 ```
 
 - **Another Worker** binds to the database Worker with a Service Binding and calls `connect(env.DINF_DB)` from
-  `cf-d-infinity/client`. That client is a 12 KB module with no SQL engine in it.
+  `cf-d-infinity/client`. That client is a 14 KB module with no SQL engine in it.
 - **`connectMpp(env).run(sql)`** returns `{ columns, rows, queryId, snapshotTs }`. Its cells are tagged values
   (`{ tag: "int", value: 42n }`).
 - **Authentication.** `handleDinfRequest` is fail-closed: it rejects Hrana HTTP requests with `401` unless a
@@ -160,18 +164,27 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   `P → L, R` split over the Service Binding, but automatic background split triggering by size or load is not wired yet
   (`DINF_INITIAL_ROUTES` can also pre-split the key space at first start).
 - **SQL that is refused**, always and with an `unsupported:` error:
-  - views, triggers, virtual tables other than the `fts5` subset (`rtree`, external-content/prefix `fts5` options, and other tokenizers such as `porter`), `ATTACH`, `TEMP` tables;
-  - `CHECK` and `FOREIGN KEY` constraints, `GENERATED` and `STRICT`;
-  - expression indexes, and partial-index predicates outside the allowlist (functions, `LIKE`, `CAST`, `CASE`, `->`/`->>`, arithmetic/concat/bitwise, `~`, and implicit `rowid`), `ALTER TABLE RENAME COLUMN` and `DROP COLUMN`;
-  - `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `UPDATE … FROM`;
-  - most `PRAGMA`s, including `sqlite_master`.
+  - `INSTEAD OF` triggers, `TEMP` tables, views and triggers, `ATTACH`, and virtual tables other than `fts5`;
+  - the FTS5 options `prefix`, `columnsize` and `detail`, and the functions `snippet()` and `highlight()`;
+  - `OR FAIL` and `OR ROLLBACK`, and the `sqlite_sequence` table (`AUTOINCREMENT` itself works);
+  - `PRAGMA`s whose silent acceptance would mislead, such as `integrity_check` ([the table](docs/overview.md#schema-introspection-and-pragma)).
 
   [The full list](docs/overview.md#what-is-refused).
-- **Drizzle schemas** must not declare foreign keys (`.references()`) or `check()`, because `REFERENCES` and `CHECK` are
-  refused. Defaults such as `` sql`CURRENT_TIMESTAMP` `` and `` sql`(unixepoch())` `` work.
+- **Foreign keys are recorded, not enforced.** `REFERENCES` (Drizzle's `.references()`) is accepted, but nothing checks that
+  the parent exists, and **`ON DELETE CASCADE` deletes nothing**. D1 enforces foreign keys by default: when you move from
+  D1, delete the children yourself in the same `batch()`. `PRAGMA foreign_key_check` lists rows without a parent.
 - **Row order.** Without `ORDER BY`, rows come back in no useful order, even from a small table on one Region: rows are
   spread by a hash of the primary key so that sequential keys do not pile up at one end of the key space. SQLite makes
-  no promise here either, but in practice returns rowid order, and code sometimes relies on it. Write the `ORDER BY`.
+  no promise here either, but in practice returns rowid order, and code sometimes relies on it. Write the `ORDER BY`. This
+  includes `LIMIT 1` (Drizzle's `findFirst()` returns some matching row, not the oldest), the lists that
+  `json_group_array` and `group_concat` build, and so the related rows that Drizzle's `with:` returns: give the relation
+  an `orderBy`.
+- **Some statements read the whole table although SQLite would use an index.** The common ones are `ORDER BY created_at DESC
+  LIMIT 20` with no condition, `max(id)`, `id > ?` or `BETWEEN` on a one-column primary key, and `a = ? OR b = ?`. The
+  answer is right and only the result crosses the network, but the cost grows with the table.
+  [Which shapes, and how to write them](docs/overview.md#statements-that-read-the-whole-table).
+- **`DROP COLUMN` hides the values, it does not erase them.** They stay in storage until each row is next updated or
+  deleted. To erase them, run `UPDATE t SET a = a` over the table as well.
 - **Resource limits.** One commit's writes to one Region may be up to 16 MiB (multi-part WAL), a single TEXT/BLOB
   column up to 12 MiB (co-located TOAST), and an index key up to 64 KiB. One row-holding operator (hash aggregate,
   top-N, window, `RETURNING`) may use 32 MiB. A distributed query result may be 24 MiB.
@@ -197,7 +210,7 @@ From the repository root:
 - `scripts/check.sh` runs every check before a change goes to `main`: typecheck, build, tests, the full
   sqllogictest set, and package checks for both packages.
 - `scripts/check.sh --quick` runs only the typecheck, the build and the tests.
-- `scripts/check.sh --models` adds the 197 formal-model checks in `specs/`, which need Java and Quint.
+- `scripts/check.sh --models` adds the 217 formal-model checks in `specs/`, which need Java and Quint.
 
 `scripts/nightly.sh` sweeps more seeds through the randomized tests. Checks run on the developer's machine; GitHub
 Actions runs only when started by hand.
