@@ -613,11 +613,12 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
-- **Formal models.** Fifteen Quint models (`specs/`, Q1–Q11 plus Q2b to Q2e) are checked on every run with 217 checks:
-  193 TLC runs and 24 `quint test` runs. The TLC runs are exhaustive green runs, 122 red runs against 118 seeded bugs, and
-  reachability witnesses. For 79 of the 118 bugs, a fault switch puts the same bug into the code, and a deterministic
-  simulator test replays the model's counterexample with the switch off and on. For the other 39, a test drives the same
-  ordering on the fixed code only. [model-coverage.md](model-coverage.md) has the table.
+- **Formal models.** Sixteen Quint models (`specs/`, Q1–Q11 plus Q2b to Q2e and Q3b) are checked on every run with 235 checks:
+  209 TLC runs and 26 `quint test` runs. The TLC runs are exhaustive green runs, 130 red runs against 125 seeded bugs, and
+  reachability witnesses. For 79 of the 125 bugs, a fault switch puts the same bug into the code, and a deterministic
+  simulator test replays the model's counterexample with the switch off and on. For another 39, a test drives the same
+  ordering on the fixed code only. The last seven belong to Q3b, the model of automatic splitting, which is not
+  implemented yet. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives
   every RPC delay, duplicate, drop and restart from a seed, so a failing seed reproduces exactly.
 - **Chaos and history checkers.** Simulated runs layer splits, online DDL, staged DDL, distributed queries and fault

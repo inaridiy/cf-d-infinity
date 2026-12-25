@@ -328,6 +328,27 @@ witness "$q3.qnt" "$q3" noResume
 witness "$q3.qnt" "$q3" noFuzzySplit
 tests "$q3.qnt" "$q3"
 
+q3b=q3b_split_trigger
+green "$q3b.qnt" "$q3b" safe
+red "$q3b.qnt" q3b_red_duplicate_auto_split oneSplitPerRegion
+red "$q3b.qnt" q3b_red_rewish_resets_backoff noSpin
+red "$q3b.qnt" q3b_red_alarm_ignores_waiting_ddl ddlNotStarved
+red "$q3b.qnt" q3b_red_keep_wish_of_retired noStaleWish
+red "$q3b.qnt" q3b_red_wish_does_not_arm noLostWakeup
+red "$q3b.qnt" q3b_red_resume_without_recover deadSplitRecovered
+red "$q3b.qnt" q3b_red_trigger_on_total_only noSplitBelowFloor
+red "$q3b.qnt" q3b_red_trigger_on_total_only childrenRest
+witness "$q3b.qnt" "$q3b" noServedAfterCrash
+witness "$q3b.qnt" "$q3b" noDdlWaitsCutover
+witness "$q3b.qnt" "$q3b" noContention
+witness "$q3b.qnt" "$q3b" noGiveUp
+witness "$q3b.qnt" "$q3b" noOnlineAcrossSplit
+tests "$q3b.qnt" "$q3b"
+
+green "$q3b.qnt" q3b_second_generation safe
+witness "$q3b.qnt" q3b_second_generation noSecondSplit
+tests "$q3b.qnt" q3b_second_generation
+
 q5=q5_unique_secondary_kv
 green "$q5.qnt" "$q5" safe
 red "$q5.qnt" q5_red_no_unique_read_check uniqueEnforced
