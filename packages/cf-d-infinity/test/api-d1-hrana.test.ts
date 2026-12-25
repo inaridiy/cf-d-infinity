@@ -285,6 +285,19 @@ describe("D1 互換 API", () => {
     await expect(go(c, () => ins.bind(9, max + 1n, 0, null, null).run())).rejects.toThrow();
   });
 
+  // 実行してから誤りにすると、COMMIT より前の文だけが確定して残る。
+  it.each(["COMMIT", "END", "ROLLBACK", "SELECT 1; COMMIT"])("batch の中の %s は、実行せずに断り、何も残さない", async (ends) => {
+    const c = cluster();
+    const { db } = d1(c);
+    await go(c, () => db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)"));
+    const insert = (id: number) => db.prepare(`INSERT INTO t VALUES (${id})`);
+    await expect(go(c, () => db.batch([insert(1), db.prepare(ends), insert(2)]))).rejects.toMatchObject({ code: "SQLITE_MISUSE" });
+    expect((await go(c, () => db.prepare("SELECT id FROM t").all())).results).toEqual([]);
+    // 取引を終えない SAVEPOINT の文は通る。
+    await go(c, () => db.batch([db.prepare("SAVEPOINT s"), insert(3), db.prepare("ROLLBACK TO s"), db.prepare("RELEASE s"), insert(4)]));
+    expect((await go(c, () => db.prepare("SELECT id FROM t").all())).results).toEqual([{ id: 4 }]);
+  });
+
   it("誤りの code を伝え、batch は 1 文でも失敗すれば何も残さない", async () => {
     const c = cluster();
     const { db } = d1(c);

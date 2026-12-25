@@ -55,6 +55,8 @@ export interface RequestStep {
   readonly failed?: (error: unknown) => void;
   /** 段がやり直しになった。前の回の結果を捨てる。 */
   readonly restarted?: () => void;
+  /** 指定があれば、この段の文が取引を終えることを、実行する前にこの誤りで断る (D1 の batch)。 */
+  readonly keepsTransaction?: () => Error;
 }
 
 type Ast = Parameters<typeof bindAstStatementWithMeta>[0];
@@ -62,11 +64,11 @@ interface StepText {
   readonly asts: readonly Ast[];
   readonly params: readonly SqlValue[];
 }
-/** 取引を終える文か (確定するか、全体を巻き戻すか、最も外側かもしれない SAVEPOINT を閉じる)。 */
-const mayEndTransaction = (ast: Ast) =>
-  ast.type === "commit_transaction_stmt" ||
-  ast.type === "release_savepoint_stmt" ||
-  (ast.type === "rollback_transaction_stmt" && !ast.savepoint);
+/** 取引を必ず終える文か (確定するか、全体を巻き戻す)。 */
+const endsTransaction = (ast: Ast) =>
+  ast.type === "commit_transaction_stmt" || (ast.type === "rollback_transaction_stmt" && !ast.savepoint);
+/** 取引を終えるかもしれない文か。SAVEPOINT を閉じる文は、それが最も外側なら取引を終える。 */
+const mayEndTransaction = (ast: Ast) => endsTransaction(ast) || ast.type === "release_savepoint_stmt";
 
 interface NamedSavepoint {
   readonly foldedName: string;
@@ -260,6 +262,7 @@ export class SqlEngine {
       try {
         const { asts, params } = textOf(at.step);
         if (at.stmt < asts.length) {
+          if (step.keepsTransaction && endsTransaction(asts[at.stmt]!)) throw step.keepsTransaction();
           if (!this.activeTxn || this.faults.retryOpenTransaction) unit ??= new Unit(at, this.connection, this.runtime, this.faults);
           const { result, paramCount } = await this.runStatement(asts[at.stmt]!, params, at.paramOffset, unit);
           last = result;
@@ -305,7 +308,7 @@ export class SqlEngine {
         return { result: await this.executeBound(stmt, own, catalog, unit), paramCount };
       } catch (e) {
         // まだ何も読み書きしていない取引が、最初の DDL で最新の版に進んだ。以後は進まないので、束縛し直すのは 1 度で済む。
-        if (stmt.kind === "create_table_as" && e instanceof StaleSchemaError && txn && txn.catalog.schemaEpoch !== catalog.schemaEpoch) continue;
+        if ((stmt.kind === "ddl" || stmt.kind === "create_table_as") && e instanceof StaleSchemaError && txn && txn.catalog.schemaEpoch !== catalog.schemaEpoch) continue;
         throw e;
       }
     }
