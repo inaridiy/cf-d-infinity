@@ -719,6 +719,12 @@ function intersectResumeSpan(
 }
 
 /**
+ * 併合の読取が、全部の区間のページを合わせて手元に持つ値の大きさの上限。区間ごとには、これを区間の数で割った分
+ * (256 区間なら 32 KiB)。小さいほど 1 ページの行が減って頭出しが増え、大きいほど Region の記憶 (128 MiB) を使う。
+ */
+export const MERGE_PAGE_BYTES = 8 << 20;
+
+/**
  * slot ごとの区間を、主キーの順に併合して読むカーソル。
  *
  * 区間はどれも 1 つの slot の行 (`d | 表 | slot | 0 | 主キー`) の中にあるので、ヘッダの後ろのバイト列を比べれば主キーの
@@ -748,9 +754,11 @@ function mergeSlotRuns(store: SyncMvccReadable, spans: readonly KeySpan[], readT
       i = first;
     }
   };
-  for (const span of spans) {
-    if (isPureOverflowSpan(span)) continue;
-    const cursor = store.openCursor(span, readTs, reverse, 1);
+  // 区間の数だけページを同時に持つ。全部を合わせた予算を、区間の数で割って渡す (Region の記憶は 128 MiB)。
+  const runs = spans.filter((span) => !isPureOverflowSpan(span));
+  const pageBytes = Math.floor(MERGE_PAGE_BYTES / Math.max(1, runs.length));
+  for (const span of runs) {
+    const cursor = store.openCursor(span, readTs, reverse, { firstRows: 1, pageBytes });
     const entry = cursor.next();
     if (entry) heap.push({ entry, cursor });
     else cursor.close();

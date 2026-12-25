@@ -367,10 +367,17 @@ export interface SyncKvCursor {
   close(): void;
 }
 
+/** カーソルの読み方の目安。持たない実装 (R2 のスナップショットなど) は無視してよい。 */
+export interface CursorOptions {
+  /** 最初に読む行数 (多くの区間の先頭だけを見る併合が 1 を渡す)。 */
+  readonly firstRows?: number;
+  /** このカーソルが手元に持つ値の大きさの上限。多くの区間を同時に読む側が、全体の予算を区間の数で割って渡す。 */
+  readonly pageBytes?: number;
+}
+
 export interface SyncMvccReadable {
   get(key: Uint8Array, readTs: HlcBytes): Uint8Array | null;
-  /** firstRows は、最初に読む行数の目安 (多くの区間の先頭だけを見る併合が 1 を渡す)。持たない実装は無視してよい。 */
-  openCursor(span: KeySpan, readTs: HlcBytes, reverse?: boolean, firstRows?: number): SyncKvCursor;
+  openCursor(span: KeySpan, readTs: HlcBytes, reverse?: boolean, opts?: CursorOptions): SyncKvCursor;
 }
 
 /** Lane 1-B が具体的な判別共用体として定義し、Lane 1-A は不透明ペイロードとして運ぶ。 */

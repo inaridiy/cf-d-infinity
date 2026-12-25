@@ -8,7 +8,7 @@
 // 答えも毎回 SQLite と比べる。最後に、費用の増えなかった文を 1 つの取引で続けて流し、未確定の書込が積み重なった中でも
 // 答えが合い、費用が単独のときから膨らまないことを確かめる。
 
-import { runV2Coprocessor } from "../../src/exec/coprocessor";
+import { MERGE_PAGE_BYTES, runV2Coprocessor } from "../../src/exec/coprocessor";
 import { SqlEngine } from "../../src/exec/engine";
 import { UnsupportedError } from "../../src/errors";
 import { SqliteOracle } from "../oracle/sqlite-oracle";
@@ -32,7 +32,7 @@ export interface Options {
 
 export const DEFAULTS: Options = { statements: 60, rows: 300, txnStatements: 100, shrink: true };
 
-export type Kind = "answer" | "refused" | "rows-grow" | "rpcs-grow" | "rows-over" | "txn-answer" | "txn-cost";
+export type Kind = "answer" | "refused" | "rows-grow" | "rpcs-grow" | "rows-over" | "held-over" | "txn-answer" | "txn-cost";
 
 export interface Finding {
   kind: Kind;
@@ -82,6 +82,8 @@ const rowsGrow = (small: number, large: number) => large > small * 1.5 + 32;
 const rpcsGrow = (small: number, large: number) => large > small + 2;
 /** 読む行の上限。熱い行は全部で百数十行で、索引の項目と本体を別に数えても、1 文がこれを超えて読む理由はない。 */
 const ROWS_BUDGET = 2_000;
+/** 1 つの Region のカーソルが同時に持つページの大きさの上限 (併合の予算。Region の記憶は 128 MiB)。 */
+const HELD_BUDGET = MERGE_PAGE_BYTES;
 
 /**
  * 原因の分類。文の形と SQLite の計画から決める。上にあるものを先に当てる。
@@ -180,6 +182,9 @@ async function check(beds: Beds, stmt: Stmt, schema: Schema): Promise<Checked> {
   const large = await beds.large.measure(stmt.sql, mode);
   const diffLarge = answerDiff(stmt, beds.large.sqlite(stmt.sql, mode), large.outcome);
   if (diffLarge) problems.push({ kind: "answer", detail: `詰め物 ${beds.large.n} 行: ${diffLarge}` });
+  // 読む行と違って、既知の原因でも通さない (Region の記憶を超えれば、Region が止まる)。
+  const held = Math.max(small.held, large.held);
+  if (held > HELD_BUDGET) problems.push({ kind: "held-over", detail: `カーソルが同時に持つページ ${(held / 2 ** 20).toFixed(1)} MiB` });
   const numbers = `読む行 ${small.rows} → ${large.rows}、RPC ${small.rpcs} → ${large.rpcs} (${large.methods})、直列の往復 ${small.trips} → ${large.trips}`;
   if (rowsGrow(small.rows, large.rows)) problems.push({ kind: "rows-grow", detail: numbers });
   else if (rpcsGrow(small.rpcs, large.rpcs)) problems.push({ kind: "rpcs-grow", detail: numbers });
@@ -351,7 +356,7 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
 /** 落とす検出: 答えの違い・拒否と、既知でない原因の費用。 */
 export function failures(report: SeedReport): Finding[] {
   return report.findings.filter(
-    (f) => f.kind === "answer" || f.kind === "refused" || f.kind === "txn-answer" || !(known(f.cause) || (f.kind === "txn-cost" && KNOWN_TXN.has(f.cause))),
+    (f) => f.kind === "answer" || f.kind === "refused" || f.kind === "held-over" || f.kind === "txn-answer" || !(known(f.cause) || (f.kind === "txn-cost" && KNOWN_TXN.has(f.cause))),
   );
 }
 
