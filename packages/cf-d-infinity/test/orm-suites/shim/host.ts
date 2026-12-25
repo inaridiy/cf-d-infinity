@@ -177,6 +177,8 @@ class SqliteSession implements HostSession {
   private readonly db: DatabaseSync;
   constructor(path: string) {
     this.db = new DatabaseSync(path, { readBigInts: true, timeout: 5000, enableForeignKeyConstraints: true });
+    // ORDER BY のない読み取りの順は SQL の約束にない。これを逆にしただけの SQLite で落ちるテストは、その順に頼っている。
+    if (process.env.ORM_SUITES_BACKEND === "sqlite-reversed") this.db.exec("PRAGMA reverse_unordered_selects = ON");
   }
   inTransaction() {
     return this.db.isTransaction;
@@ -413,7 +415,7 @@ export function openDatabase(name: string): HostDatabase {
   let db = file !== null && !existsSync(file) ? undefined : registry.get(key);
   if (file !== null && !db) writeFileSync(file, "");
   if (!db) {
-    db = recording(process.env.ORM_SUITES_BACKEND === "sqlite" ? sqliteDatabase(key) : dinfDatabase(key));
+    db = recording(process.env.ORM_SUITES_BACKEND?.startsWith("sqlite") ? sqliteDatabase(key) : dinfDatabase(key));
     registry.set(key, db);
   }
   return db;

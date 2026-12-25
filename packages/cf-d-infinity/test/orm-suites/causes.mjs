@@ -25,6 +25,7 @@ export function normalizeReason(reason) {
     .replace(/\b\d+\b/g, "N");
 }
 
+const NO_ORDER_BY = "row order (no ORDER BY in the text)";
 const ROWID = "different rowids chosen for new rows";
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -40,7 +41,9 @@ export function differenceOf(sqlite, dinf) {
   if (sqlite.digest !== dinf.digest && sqlite.rows === dinf.rows && /^\s*(insert|replace)\b/i.test(dinf.sql)) return ROWID;
   if (sqlite.digest !== dinf.digest)
     return sqlite.sortedDigest === dinf.sortedDigest
-      ? `row order (${/\border\s+by\b/i.test(dinf.sql) ? "with" : "no"} ORDER BY in the text)`
+      ? /\border\s+by\b/i.test(dinf.sql)
+        ? "row order (with ORDER BY in the text)"
+        : NO_ORDER_BY
       : /\blimit\b/i.test(dinf.sql) && sqlite.rows === dinf.rows
         ? "row order: LIMIT picks other rows"
         : "different values";
@@ -73,6 +76,22 @@ function strongest(differences, message) {
   );
 }
 
+/**
+ * まとめる演算 (GROUP BY・DISTINCT・UNION など) の結果の順だけが違うテスト。SQLite はまとめるために並べ替えるので、順は決まって
+ * 見えるが、約束ではない。reverse_unordered_selects はこの順を変えないので、記録から見分ける。食い違いがほかに 1 つでも
+ * あれば含めない。
+ */
+export function groupingOrderTests(dinf, sqlite) {
+  const only = new Map();
+  for (const [s, d] of paired(dinf, sqlite)) {
+    const cause = differenceOf(s, d);
+    if (!cause) continue;
+    const grouping = cause === NO_ORDER_BY && /\b(group\s+by|distinct|union|intersect|except)\b/i.test(d.sql);
+    only.set(d.test, grouping && (only.get(d.test) ?? true));
+  }
+  return new Set([...only].filter(([, yes]) => yes).map(([test]) => test));
+}
+
 export function causesOf(failures, dinf, sqlite) {
   const byTest = new Map();
   const statements = new Map();
@@ -88,7 +107,7 @@ export function causesOf(failures, dinf, sqlite) {
   for (const f of failures) {
     const first = byTest.has(f.test) ? strongest(byTest.get(f.test), f.message) : undefined;
     const key = first ? first.cause : `(no differing statement, ${f.layer}) ${f.message.replace(/\d+/g, "N").slice(0, 160)}`;
-    const c = causes.get(key) ?? { cause: key, tests: [], example: null, statements: statements.get(key)?.size ?? 0 };
+    const c = causes.get(key) ?? { cause: key, error: Boolean(first?.dinf.reason), tests: [], example: null, statements: statements.get(key)?.size ?? 0 };
     c.tests.push(f.test);
     if (first && (c.example === null || first.dinf.sql.length < c.example.sql.length))
       c.example = { sql: first.dinf.sql, parameters: first.dinf.parameters, sqlite: first.sqlite.sample, dinf: first.dinf.sample };
