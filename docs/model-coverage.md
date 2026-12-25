@@ -27,26 +27,26 @@ from it.
 | `q6_r2_snapshot_mpp` | I7-a | A consistent snapshot over R2 `.sst` + R2 WAL + the unflushed tail, across splits and GC | 92,450 / 565,552 (`q6_paged_sst`) |
 | `q7_composite_system` | I2–I4 | 2PC × read/write intents × split × DDL (F1 two-version window and non-online) × restarts × 1PC retries, all at once | 2,191,545 / 327,504 (`q7_offline_ddl`) |
 | `q8_mpp_exchange` | I7-b | Idempotent task retries, atomic result publication, GC of R2 exchange data | 27,254 |
-| `q9_txn_staged_ddl` | I2, I4 | DDL inside an explicit transaction: Drizzle's table rebuild (`CREATE → INSERT SELECT → DROP → RENAME`), commit and abort | 105,632 |
+| `q9_txn_staged_ddl` | I2, I4 | DDL inside an explicit transaction: Drizzle's table rebuild (`CREATE → INSERT SELECT → DROP → RENAME`), commit and abort; `CREATE TRIGGER` against writes planned on the old version | 105,632 |
 | `q10_fts_bm25` | I2–I5 | FTS5 `f/` inverted index (postings, doclen, striped corpus stats) over 2PC, serializable `MATCH`/`bm25()` snapshot, `DROP TABLE` sweep across splits, and staged DDL cleanup | 84,447 / 300 (`q10_fts_drop_sweep`) |
 | `q11_multipart_wal_toast` | I1–I3, I5–I7 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging, `O(1)` tombstone GC, and co-located `0xffff_ffff` TOAST overflow with `K_main ⊔ K_overflow` range-span table selection, narrow-span Tier-2 hydration, and `lowWater` GC | 1,300 (`q11_multipart_wal`) / 3,801 (`q11_toast_overflow`) |
 
-## The 197 checks
+## The 199 checks
 
-`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 197 checks, and all must pass:
+`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 199 checks, and all must pass:
 
 | Kind | Count | Passes when |
 |---|---|---|
 | green | 23 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
-| red | 112 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 108 variants: four are checked against two invariants each |
-| witness | 40 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
+| red | 113 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 109 variants: four are checked against two invariants each |
+| witness | 41 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
 | test | 22 | `quint test` passes the deterministic scenarios written in a model |
 
-So 175 of the checks are TLC runs and 22 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
+So 177 of the checks are TLC runs and 22 are `quint test` runs. A full run took 8 min 56 s on 16 cores inside
 `scripts/check.sh` (2026-12-16). `specs/README.md` records 6 min 49 s on 16 cores for an earlier run, measured while
 other work ran.
 
-## Red variants with a fault switch (70)
+## Red variants with a fault switch (71)
 
 The switch is a field of a `…Faults` interface:
 
@@ -112,6 +112,7 @@ the switch on and off.
 | `q9_red_leak_uncommitted_ddl` | `atomicSchemaAndData`, `noUncommittedVisibility` | `leakUncommittedDdl` (Meta) | `q9-txn-staged-ddl-replays` › `Q9 の故障スイッチ` › `leakUncommittedDdl=…` |
 | `q9_red_lost_concurrent_write` | `serializableMigration` | `lostConcurrentWrite` (Txn) | `q9-txn-staged-ddl-replays` › `Q9 の故障スイッチ` › `lostConcurrentWrite=…` |
 | `q9_red_concurrent_ddl_race` | `atomicSchemaAndData`, `schemaMonotonic` | `concurrentDdlRace` (Meta) | `q9-txn-staged-ddl-replays` › `Q9 の故障スイッチ` › `concurrentDdlRace=…` |
+| `q9_red_trigger_online` | `triggerComplete` | `ddlKeepsOldVersion` (Region) | `q9-txn-staged-ddl-replays` › `Q9 の故障スイッチ` › `ddlKeepsOldVersion=…` |
 | `q11_red_partial_wal_part_flush` | `walPartsComplete` | `partialWalPartFlush` (Storage) | `q11-multipart-wal-staging` › `Q11 の故障スイッチ` › `partialWalPartFlush=…` |
 | `q11_red_commit_missing_staged_chunk` | `atomicMultiPartApply` | `commitMissingStagedChunk` (Region) | `q11-multipart-wal-staging` › `Q11 の故障スイッチ` › `commitMissingStagedChunk=…` |
 | `q11_red_gc_prepared_staged_chunk` | `atomicMultiPartApply` | `gcPreparedStagedChunk` (Region) | `q11-multipart-wal-staging` › `Q11 の故障スイッチ` › `gcPreparedStagedChunk=…` |
@@ -202,7 +203,7 @@ checked by the replays above and not by `elle-kv`.
 ## Running them
 
 ```sh
-cd specs && ./check.sh                                    # all 197 model checks (Quint 0.33.1, JDK 21)
+cd specs && ./check.sh                                    # all 199 model checks (Quint 0.33.1, JDK 21)
 cd packages/cf-d-infinity
 npx vitest run test/q1-q2-replays.test.ts                 # one replay file
 npx vitest run test/q3-q7-split-replays.test.ts -t "Q3"   # one model's switches

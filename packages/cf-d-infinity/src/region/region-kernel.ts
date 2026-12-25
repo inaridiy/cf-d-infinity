@@ -77,6 +77,8 @@ export interface RegionFaults extends StorageFaults, VolatileLockFaults {
   splitLosesF1Window?: boolean;
   /** Q4: 直前の epoch の保持者を締め切らずに次の版を開く。 */
   twoStepEpochDrift?: boolean;
+  /** Q9: 非オンライン DDL (CREATE TRIGGER) を確定しても、1 つ前の版の書込を受け付け続ける。 */
+  ddlKeepsOldVersion?: boolean;
   /** Q6: 走査の固定に、まだ R2 に無い WAL の末尾を含めない。 */
   skipUnflushedTail?: boolean;
   /** Q6: 固定された .sst と WAL も R2 から回収する。 */
@@ -469,7 +471,7 @@ export class RegionKernel {
   /** 非オンライン DDL の切替 (Q7)。前の版は 1 つも受け付けない。 */
   private setSchemaEpoch(epoch: number) {
     this.store.setMeta("schema_epoch", epoch);
-    this.store.setMeta("min_schema_epoch", epoch);
+    if (!this.faults.ddlKeepsOldVersion) this.store.setMeta("min_schema_epoch", epoch);
   }
 
   /** 揮発ロック取得時の事前検査: active 状態・routeEpoch・schemaEpoch・所有区間を確かめる (Q2d)。 */

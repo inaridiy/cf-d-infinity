@@ -78,7 +78,7 @@ export function rejectSchemaTable(name: string, what: "modified" | "dropped" | "
 }
 
 /** INSERT・UPDATE・DELETE の書き込み先の表。書けないものなら、SQLite と同じ文言で投げる。 */
-export function writableTable(name: string, catalog: CatalogSnapshot): TableSchema {
+export function writableTable(name: string, catalog: CatalogSnapshot, inTrigger = false): TableSchema {
   const table = catalog.tablesByFoldedName.get(asciiFold(name));
   if (table) return table;
   rejectSchemaTable(name, "modified");
@@ -88,5 +88,6 @@ export function writableTable(name: string, catalog: CatalogSnapshot): TableSche
     viewColumns(view, catalog);
     throw new SqlError(`cannot modify ${view.name} because it is a view`);
   }
-  throw new SqlError(`no such table: ${name}`);
+  // TRIGGER の本体の書き先は、TRIGGER のあるスキーマの表に決まっているので、SQLite はその名前を付けて知らせる。
+  throw new SqlError(`no such table: ${inTrigger ? "main." : ""}${name}`);
 }
