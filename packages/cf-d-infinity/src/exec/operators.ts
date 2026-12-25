@@ -2,7 +2,7 @@
 //
 // 設計:
 // - `coprocessor.ts` の共有同期カーネル (`filterBatchSync`, `projectBatchSync`, `SyncHashAggState`,
-//   `SyncTopNState`, `compareOrderByKeys`) をそのまま再利用し、非同期サブクエリを含む場合のみ
+//   `SyncTopNState`) をそのまま再利用し、非同期サブクエリを含む場合のみ
 //   `evalExprAsync` へフォールバックする。
 // - `PhysicalCoprocessorScan` は `txn.hasStagedWritesIn(spans)` が false のとき `txn.execCoprocessor` で
 //   RegionDO へ押し下げ実行し、対象区間内に未確定書込があるとき (RYOW) のみ `fallbackPlan` へ切替える。
@@ -54,6 +54,7 @@ import {
 import type { IndexSchema, KeySpan, KvEntry, TableSchema, TxnHandle } from "../contracts/phase1";
 import { ResourceLimitError, SqlError } from "../errors";
 import {
+  compareOrderByKeys,
   compareValues,
   sqlInt,
   sqlNull,
@@ -63,6 +64,8 @@ import {
   type SqlValue,
 } from "../value";
 import {
+  aggCallExprs,
+  aggInputExprs,
   applyComparisonAffinity,
   castToInt64,
   comparisonAffinity,
@@ -78,6 +81,7 @@ import {
   type SubqueryRunner,
 } from "../sql/expr";
 import { castToRealValue } from "../sql/functions";
+import { jsonTableRows } from "../sql/json";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
 import { dedupeSortedKeys, normalizeSpans } from "../sql/optimizer-spans";
 import type { JoinLookupTarget, LogicalPlan, OrderByItem, PhysicalPlan, V2CoprocessorPlan } from "../sql/plan";
@@ -87,7 +91,6 @@ import {
   SyncHashAggState,
   SyncTopNState,
   buildDataRowKeyFromIndexEntry,
-  compareOrderByKeys,
   decodeIndexCoveringRow,
   estimateRowBytes,
   filterBatchSync,
@@ -1999,30 +2002,34 @@ class NestedLoopJoinOperator implements BatchOperator {
     await this.rightOp.open();
   }
 
-  async next(): Promise<Batch | null> {
-    if (!this.rightLoaded) {
-      this.rightLoaded = true;
-      let approxBytes = 0;
-      for (;;) {
-        const rb = await this.rightOp.next();
-        if (!rb) break;
-        approxBytes += estimateBytes(rb);
-        if (approxBytes > this.maxBytes) {
-          throw new ResourceLimitError(
-            `nested loop join memory limit exceeded (${approxBytes} > ${this.maxBytes} bytes)`,
-          );
-        }
-        for (const r of toRows(rb)) this.rightRows.push(r);
+  private async loadRight(): Promise<void> {
+    if (this.rightLoaded) return;
+    this.rightLoaded = true;
+    let approxBytes = 0;
+    for (;;) {
+      const rb = await this.rightOp.next();
+      if (!rb) break;
+      approxBytes += estimateBytes(rb);
+      if (approxBytes > this.maxBytes) {
+        throw new ResourceLimitError(
+          `nested loop join memory limit exceeded (${approxBytes} > ${this.maxBytes} bytes)`,
+        );
       }
-      this.shared?.set(this.plan, this.rightRows);
+      for (const r of toRows(rb)) this.rightRows.push(r);
     }
+    this.shared?.set(this.plan, this.rightRows);
+  }
 
+  async next(): Promise<Batch | null> {
     const rightWidth = this.plan.right.schema.length;
     const nullRight: SqlValue[] = Array.from({ length: rightWidth }, () => null);
 
     while (this.outBuf.length - this.outCursor < DEFAULT_BATCH_SIZE) {
       const lb = await this.leftOp.next();
       if (!lb) break;
+      if (lb.rowCount === 0) continue;
+      // 左に行がなければ右は読まない。右の式の誤りも、SQLite と同じく出ない (HashJoin の lazyBuild と同じ)。
+      await this.loadRight();
       const leftRows = toRows(lb);
       for (const lRow of leftRows) {
         let matchedAny = false;
@@ -2057,6 +2064,74 @@ class NestedLoopJoinOperator implements BatchOperator {
     await this.leftOp.close();
     await this.rightOp.close();
     this.rightRows = [];
+  }
+}
+
+/**
+ * 表値関数 (json_each / json_tree)。入力の 1 行ごとに引数を評価し、関数の行をつなぐ。関数の行は 1 つずつ作るので、
+ * 上の LIMIT が満ちれば残りは作らない。
+ */
+class TableFuncOperator implements BatchOperator {
+  private readonly ctx: EvalContext;
+  private readonly needed: ReadonlySet<number>;
+  private input: SqlValue[][] = [];
+  private cursor = 0;
+  private current: { readonly left: SqlValue[]; readonly rows: Iterator<SqlValue[]>; matched: boolean } | null = null;
+
+  constructor(
+    private readonly child: BatchOperator,
+    private readonly plan: Extract<PhysicalPlan, { kind: "table_func" }>,
+    rt: ExecRuntime,
+  ) {
+    this.ctx = buildEvalContext(rt);
+    this.needed = new Set(plan.columns);
+  }
+
+  async open(): Promise<void> {
+    this.input = [];
+    this.cursor = 0;
+    this.current = null;
+    await this.child.open();
+  }
+
+  /** 次の入力の行へ進む。入力が尽きたら false。 */
+  private async advance(): Promise<boolean> {
+    while (this.cursor >= this.input.length) {
+      const batch = await this.child.next();
+      if (!batch) return false;
+      this.input = toRows(batch);
+      this.cursor = 0;
+    }
+    const left = this.input[this.cursor++]!;
+    const args: SqlValue[] = [];
+    for (const a of this.plan.args) args.push(await evalExprAsync(a, left, this.ctx));
+    this.current = { left, rows: jsonTableRows(this.plan.func, args[0] ?? null, args[1], this.needed), matched: false };
+    return true;
+  }
+
+  async next(): Promise<Batch | null> {
+    const out: SqlValue[][] = [];
+    while (out.length < DEFAULT_BATCH_SIZE) {
+      if (!this.current && !(await this.advance())) break;
+      const cur = this.current!;
+      const r = cur.rows.next();
+      if (r.done) {
+        if (!cur.matched && this.plan.joinType === "LEFT") out.push([...cur.left, ...this.plan.columns.map(() => null)]);
+        this.current = null;
+        continue;
+      }
+      const row = [...cur.left, ...this.plan.columns.map((c) => r.value[c]!)];
+      if (this.plan.condition && toSqliteBool(await evalExprAsync(this.plan.condition, row, this.ctx)) !== true) continue;
+      cur.matched = true;
+      out.push(row);
+    }
+    return out.length === 0 ? null : fromRows(out);
+  }
+
+  async close(): Promise<void> {
+    this.input = [];
+    this.current = null;
+    await this.child.close();
   }
 }
 
@@ -2141,11 +2216,7 @@ class HashAggOperator implements BatchOperator {
       this.effectiveMode === "full" &&
       (this.plan.groupBy.some(exprContainsSubquery) ||
         this.plan.bareExprs.some(exprContainsSubquery) ||
-        this.plan.aggregates.some(
-          (a) =>
-            a.args.some(exprContainsSubquery) ||
-            (a.filter !== undefined && exprContainsSubquery(a.filter)),
-        ));
+        this.plan.aggregates.some((a) => aggCallExprs(a).some(exprContainsSubquery)));
 
     for (;;) {
       let batch: Batch | null;
@@ -2191,9 +2262,9 @@ class HashAggOperator implements BatchOperator {
       if (agg.isStar) {
         evaledArgs.push([]);
       } else {
-        const vals: SqlValue[] = new Array(agg.args.length);
-        for (let a = 0; a < agg.args.length; a++) {
-          vals[a] = await evalExprAsync(agg.args[a]!, row, this.ctx);
+        const vals: SqlValue[] = [];
+        if (filterPassed[filterPassed.length - 1]) {
+          for (const e of aggInputExprs(agg)) vals.push(await evalExprAsync(e, row, this.ctx));
         }
         evaledArgs.push(vals);
       }
@@ -2666,6 +2737,8 @@ export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime, drained = fal
       return new IndexLookupJoinOperator(plan, rt, drained);
     case "nested_loop_join":
       return new NestedLoopJoinOperator(plan, rt, drained);
+    case "table_func":
+      return new TableFuncOperator(buildOperator(plan.input, rt, drained), plan, rt);
     case "hash_agg":
       return new HashAggOperator(plan, rt);
     case "sort":

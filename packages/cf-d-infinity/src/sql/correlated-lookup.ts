@@ -126,6 +126,8 @@ function bindKeys(plan: LogicalPlan, allKeys: readonly OuterKey[], bound: Set<Bo
       );
       return { ...plan, left, right };
     }
+    case "table_func":
+      return { ...plan, input: bindKeys(plan.input, keys.filter((k) => readsOnly(k, (i) => i < plan.input.schema.length)), bound) };
     case "project": {
       const source = (i: number) => {
         const e = plan.exprs[i];
@@ -189,6 +191,7 @@ export function passCorrelatedLookup(plan: LogicalPlan): LogicalPlan {
     case "limit":
     case "distinct":
     case "subquery_scan":
+    case "table_func":
     case "window":
       return { ...plan, input: passCorrelatedLookup(plan.input) };
   }
@@ -224,6 +227,8 @@ function outerRowBound(plan: LogicalPlan): number {
     case "join":
       // LEFT JOIN は、右が 0 行でも左の行を残す。
       return outerRowBound(plan.left) * Math.max(1, outerRowBound(plan.right));
+    case "table_func":
+      return outerRowBound(plan.input) === 0 ? 0 : Infinity;
     case "compound":
       return outerRowBound(plan.left) + outerRowBound(plan.right);
     case "recursive":

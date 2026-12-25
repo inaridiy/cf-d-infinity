@@ -15,6 +15,7 @@ import { sleep } from "../runtime";
 import { asciiFold, sqlText, type SqlValue } from "../value";
 import { bindAstStatementWithMeta } from "../sql/binder";
 import { optimizeAndPlan, optimizeLogicalPlan, type OptimizeOptions } from "../sql/optimizer";
+import { withoutSubtype } from "../sql/json";
 import { parseSql } from "../sql/parser";
 import {
   formatLogicalPlan,
@@ -239,7 +240,8 @@ export class SqlEngine {
         }
       }
     }
-    return lastResult;
+    // JSON の印は文の中だけのもので、結果には出さない。
+    return { ...lastResult, rows: lastResult.rows.map((r) => r.map(withoutSubtype)) };
   }
 
   private async bind(

@@ -17,6 +17,7 @@ import {
   type BindScope,
 } from "./binder-scope";
 import type { BinaryOp, BoundExpr } from "./expr-ir";
+import { dropSortedSubtype } from "./json-subtype";
 import type { Node } from "./parser";
 import { subqueryResultColumn, type LogicalPlan } from "./plan";
 
@@ -40,7 +41,7 @@ export const rowValueMisused = (): SqlError => new SqlError("row value misused")
 export function scalarSubquery(query: LogicalPlan, column?: number): Extract<BoundExpr, { kind: "scalar_subquery" }> {
   return {
     kind: "scalar_subquery",
-    query,
+    query: dropSortedSubtype(query),
     correlated: planHasOuterRef(query),
     outputAffinity: subqueryResultColumn(query, column).affinity,
     ...(column !== undefined ? { column } : {}),

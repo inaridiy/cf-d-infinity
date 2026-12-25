@@ -162,12 +162,18 @@ function normalizeCell(v: SqlValue): SqlValue {
   return v !== null && v.tag === "real" && Number.isNaN(v.value) ? null : v;
 }
 
+/** 型付きの列に入れると失うものを持つか。JSON の印は、`mixed` の列でなければ運べない。 */
+function needsMixed(v: SqlValue): boolean {
+  return v !== null && v.tag === "text" && v.json === true;
+}
+
 /** 列データの実際のタグ分布から最も密な ColumnType を推論する。 */
 function inferColumnType(rows: readonly (readonly SqlValue[])[], colIdx: number): ColumnType {
   let seen: Exclude<ColumnType, "mixed"> | null = null;
   for (let r = 0; r < rows.length; r++) {
     const v = normalizeCell(rows[r]![colIdx]!);
     if (v === null) continue;
+    if (needsMixed(v)) return "mixed";
     if (seen === null) {
       seen = v.tag;
     } else if (seen !== v.tag) {
@@ -189,7 +195,7 @@ function buildColumn(
   if (actualType !== "mixed") {
     for (let r = 0; r < n; r++) {
       const v = normalizeCell(rows[r]![colIdx]!);
-      if (v !== null && v.tag !== actualType) {
+      if (v !== null && (v.tag !== actualType || needsMixed(v))) {
         actualType = "mixed";
         break;
       }

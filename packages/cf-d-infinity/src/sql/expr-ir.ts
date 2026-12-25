@@ -7,7 +7,7 @@
 //   単一正規実装をここに置く。
 
 import { TIME_FUNCS } from "./datetime";
-import type { LogicalPlan, PhysicalPlan } from "./plan";
+import type { LogicalPlan, OrderByItem, PhysicalPlan } from "./plan";
 import type { Affinity, Collation, SqlValue } from "../value";
 
 // ---- 1. BoundExpr IR 型定義 ----
@@ -45,7 +45,11 @@ export type AggFuncName =
   | "avg"
   | "min"
   | "max"
-  | "group_concat";
+  | "group_concat"
+  | "json_group_array"
+  | "json_group_object"
+  | "jsonb_group_array"
+  | "jsonb_group_object";
 
 export interface BoundAggCall {
   readonly func: AggFuncName;
@@ -53,7 +57,29 @@ export interface BoundAggCall {
   readonly distinct: boolean;
   readonly args: readonly BoundExpr[];
   readonly filter?: BoundExpr;
+  /** 集約の中の ORDER BY。count や sum のように結果が並びに依らない集約でも、式の誤りは出すので残す。 */
+  readonly orderBy?: readonly OrderByItem[];
   readonly collation: Collation;
+}
+
+/** 集約に入る 1 行分の値を出す式。引数、ORDER BY の項の順。アキュムレータの step はこの並びの値を受け取る。 */
+export function aggInputExprs(call: BoundAggCall): readonly BoundExpr[] {
+  return call.orderBy ? [...call.args, ...call.orderBy.map((o) => o.expr)] : call.args;
+}
+
+/** 集約の呼び出しが持つ式のすべて。 */
+export function aggCallExprs(call: BoundAggCall): readonly BoundExpr[] {
+  return call.filter ? [...aggInputExprs(call), call.filter] : aggInputExprs(call);
+}
+
+/** 集約の呼び出しが持つ式を書き換える。 */
+export function mapAggCallExprs(call: BoundAggCall, fn: (e: BoundExpr) => BoundExpr): BoundAggCall {
+  return {
+    ...call,
+    args: call.args.map(fn),
+    ...(call.filter ? { filter: fn(call.filter) } : {}),
+    ...(call.orderBy ? { orderBy: call.orderBy.map((o) => ({ ...o, expr: fn(o.expr) })) } : {}),
+  };
 }
 
 export interface BoundCaseWhen {
@@ -751,19 +777,38 @@ export function isBindTimeConstant(expr: BoundExpr): boolean {
   );
 }
 
-/** 組み込み集約関数名か判定する (引数が 1 つなら min/max は集約、2 つ以上ならスカラー)。 */
-export function isAggregateFuncName(foldedName: string, argCount: number): foldedName is AggFuncName {
-  switch (foldedName) {
-    case "count":
-    case "sum":
-    case "total":
-    case "avg":
-    case "group_concat":
-      return true;
-    case "min":
-    case "max":
-      return argCount === 1;
-    default:
-      return false;
-  }
+/**
+ * 組み込みの集約と、受け取る引数の数。string_agg は、区切りを省けない group_concat。
+ * min / max は引数が 1 つのときだけ集約で、2 つ以上ならスカラー関数。count は引数がなければ行を数える。
+ */
+const AGG_FUNCS: ReadonlyMap<string, { readonly func: AggFuncName; readonly min: number; readonly max: number }> = new Map([
+  ["count", { func: "count", min: 0, max: 1 }],
+  ["sum", { func: "sum", min: 1, max: 1 }],
+  ["total", { func: "total", min: 1, max: 1 }],
+  ["avg", { func: "avg", min: 1, max: 1 }],
+  ["min", { func: "min", min: 1, max: 1 }],
+  ["max", { func: "max", min: 1, max: 1 }],
+  ["group_concat", { func: "group_concat", min: 1, max: 2 }],
+  ["string_agg", { func: "group_concat", min: 2, max: 2 }],
+  ["json_group_array", { func: "json_group_array", min: 1, max: 1 }],
+  ["json_group_object", { func: "json_group_object", min: 2, max: 2 }],
+  ["jsonb_group_array", { func: "jsonb_group_array", min: 1, max: 1 }],
+  ["jsonb_group_object", { func: "jsonb_group_object", min: 2, max: 2 }],
+]);
+
+/** 組み込みの集約の名前か。引数の数が合わない呼び出しも、集約の誤りとして扱うために true を返す。 */
+export function isAggregateFuncName(foldedName: string, argCount: number): boolean {
+  if (foldedName === "min" || foldedName === "max") return argCount === 1;
+  return AGG_FUNCS.has(foldedName);
+}
+
+export function aggAcceptsArgCount(foldedName: string, argCount: number, isStar: boolean): boolean {
+  if (isStar) return foldedName === "count";
+  const def = AGG_FUNCS.get(foldedName);
+  return def !== undefined && argCount >= def.min && argCount <= def.max;
+}
+
+/** 集約の名前を、実行する集約に直す。 */
+export function aggFuncOf(foldedName: string): AggFuncName {
+  return AGG_FUNCS.get(foldedName)!.func;
 }

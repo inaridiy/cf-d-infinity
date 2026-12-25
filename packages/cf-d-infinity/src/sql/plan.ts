@@ -7,7 +7,6 @@
 // - `formatLogicalPlan` / `formatPhysicalPlan` は `EXPLAIN` / `EXPLAIN QUERY PLAN` およびテスト診断に使う。
 
 import type { ColumnType } from "../batch";
-import type { SortDirection } from "../codec/key";
 import type {
   CatalogDdlMutation,
   ColumnSchema,
@@ -16,7 +15,7 @@ import type {
   KeySpan,
   TableSchema,
 } from "../contracts/phase1";
-import type { Affinity, Collation, SqlValue } from "../value";
+import type { Affinity, Collation, SortKeySpec, SqlValue } from "../value";
 import type { BoundAggCall, BoundExpr } from "./expr";
 import {
   compoundColumnAffinity,
@@ -24,6 +23,7 @@ import {
   exprCollationInfo,
   exprEquals,
   exprTypeMask,
+  mapAggCallExprs,
   typeMaskOfAffinity,
   type CollationInfo,
   type CompoundArmColumn,
@@ -50,11 +50,8 @@ export interface OutputColumn {
   readonly typeMask?: number;
 }
 
-export interface OrderByItem {
+export interface OrderByItem extends SortKeySpec {
   readonly expr: BoundExpr;
-  readonly dir: SortDirection;
-  readonly collation: Collation;
-  readonly nulls?: "FIRST" | "LAST";
 }
 
 export interface BoundFtsMatch {
@@ -72,7 +69,7 @@ export interface BoundFtsScore {
 export interface FtsScoreOrderSpec {
   /** `columns` 内の `ftsScore` 列インデックス。 */
   readonly scoreColIdx: number;
-  readonly dir: SortDirection;
+  readonly dir: SortKeySpec["dir"];
   readonly collation: Collation;
   readonly nulls?: "FIRST" | "LAST";
   /** 上位 Top-K (`limit + offset`) の目安件数。初回 `d/` 遅延取得チャンク幅の調整に使う。 */
@@ -111,7 +108,11 @@ export type WindowFuncName =
   | "avg"
   | "min"
   | "max"
-  | "group_concat";
+  | "group_concat"
+  | "json_group_array"
+  | "json_group_object"
+  | "jsonb_group_array"
+  | "jsonb_group_object";
 
 /**
  * 枠の端。`offset` はバインド時に定数へ評価済みの値 (ROWS は非負整数、RANGE は非負の数値)。
@@ -273,6 +274,22 @@ export type LogicalPlan =
       readonly kind: "subquery_scan";
       readonly input: LogicalPlan;
       readonly alias: string;
+      readonly schema: readonly OutputColumn[];
+    }
+  | {
+      /**
+       * 表値関数 (json_each / json_tree)。入力の 1 行ごとに引数を評価し、その行に関数の行をつなぐ。引数は入力の列を指せるので、
+       * `FROM t, json_each(t.tags)` が 1 つの節になる。引数が左の表に依らなければ、入力は列のない 1 行である。
+       * LEFT は、condition (出力の列の上の式) を満たす行がない入力の行を、NULL で補って残す。
+       */
+      readonly kind: "table_func";
+      readonly input: LogicalPlan;
+      readonly func: string;
+      readonly args: readonly BoundExpr[];
+      readonly joinType: "INNER" | "LEFT";
+      readonly condition?: BoundExpr;
+      /** 入力の列の後ろに出す、関数の列の番号 (JSON_EACH_COLUMNS)。使わない列は列の刈り込みで落ちる。 */
+      readonly columns: readonly number[];
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -565,6 +582,16 @@ export type PhysicalPlan =
       readonly schema: readonly OutputColumn[];
     }
   | {
+      readonly kind: "table_func";
+      readonly input: PhysicalPlan;
+      readonly func: string;
+      readonly args: readonly BoundExpr[];
+      readonly joinType: "INNER" | "LEFT";
+      readonly condition?: BoundExpr;
+      readonly columns: readonly number[];
+      readonly schema: readonly OutputColumn[];
+    }
+  | {
       readonly kind: "window";
       readonly input: PhysicalPlan;
       readonly calls: readonly WindowCall[];
@@ -691,6 +718,8 @@ export function formatLogicalPlan(plan: LogicalPlan, indent = 0): string {
       return `${pad}LogicalSubqueryScan(${plan.alias})\n${formatLogicalPlan(plan.input, indent + 1)}`;
     case "semi_join":
       return `${pad}LogicalSemiJoin(${plan.joinType}, keys=${plan.leftKeys.length})\n${formatLogicalPlan(plan.left, indent + 1)}\n${formatLogicalPlan(plan.right, indent + 1)}`;
+    case "table_func":
+      return `${pad}LogicalTableFunc(${plan.func}, ${plan.joinType})\n${formatLogicalPlan(plan.input, indent + 1)}`;
     case "window":
       return `${pad}LogicalWindow(funcs=[${plan.calls.map((c) => c.func).join(",")}])\n${formatLogicalPlan(plan.input, indent + 1)}`;
     case "recursive":
@@ -766,6 +795,8 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
       return `${pad}Distinct\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "compound":
       return `${pad}Compound(${plan.op})\n${formatPhysicalPlan(plan.left, indent + 1)}\n${formatPhysicalPlan(plan.right, indent + 1)}`;
+    case "table_func":
+      return `${pad}TableFunc(${plan.func}, ${plan.joinType}${plan.condition ? ", filter" : ""})\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "window":
       return `${pad}Window(specs=${countDistinctWindowSpecs(plan.calls)}, funcs=[${plan.calls.map((c) => c.func).join(",")}])\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "recursive":
@@ -970,11 +1001,7 @@ export function mapPlanExprsAtDepth(
         ...plan,
         input: sub(plan.input),
         groupBy: plan.groupBy.map(m),
-        aggregates: plan.aggregates.map((a) => ({
-          ...a,
-          args: a.args.map(m),
-          ...(a.filter ? { filter: m(a.filter) } : {}),
-        })),
+        aggregates: plan.aggregates.map((a) => mapAggCallExprs(a, m)),
         bareExprs: plan.bareExprs.map(m),
       };
     case "sort":
@@ -991,6 +1018,8 @@ export function mapPlanExprsAtDepth(
       return { ...plan, input: sub(plan.input) };
     case "compound":
       return { ...plan, left: sub(plan.left), right: sub(plan.right) };
+    case "table_func":
+      return { ...plan, input: sub(plan.input), args: plan.args.map(m), ...(plan.condition ? { condition: m(plan.condition) } : {}) };
     case "window":
       return { ...plan, input: sub(plan.input), calls: plan.calls.map((c) => mapWindowCallExprs(c, m)) };
     case "recursive":

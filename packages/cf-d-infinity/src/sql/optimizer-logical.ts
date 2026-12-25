@@ -12,21 +12,23 @@ import {
   type SqlValue,
 } from "../value";
 import {
+  aggCallExprs,
   collectColRefs,
   evalExprSync,
   exprContainsSubquery,
   exprHasOuterRef,
+  mapAggCallExprs,
   mapChildExprs,
   mapExpr,
   remapExprCols,
   someExpr,
   toSqliteBool,
-  type BoundAggCall,
   type BoundExpr,
   type EvalContext,
 } from "./expr";
 import { TIME_FUNCS } from "./datetime";
 import { keepNestedForLookup, passCorrelatedLookup } from "./correlated-lookup";
+import { foldInSubquery } from "./constant-rows";
 import { passDecorrelate } from "./decorrelate";
 import { passRecursiveJoinOrder } from "./recursive-join-order";
 import {
@@ -120,7 +122,7 @@ function foldConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: boo
   }
   if (expr.kind === "in_subquery") {
     const folded = mapChildExprs(expr, (child) => foldConstantExpr(child, evalCtx, foldParams)) as typeof expr;
-    return { ...folded, query: passConstantFold(expr.query, evalCtx, foldParams) };
+    return foldInSubquery({ ...folded, query: passConstantFold(expr.query, evalCtx, foldParams) }, evalCtx, foldParams);
   }
 
   let cur = mapChildExprs(expr, (child) => foldConstantExpr(child, evalCtx, foldParams));
@@ -221,11 +223,7 @@ export function passConstantFold(
     case "aggregate": {
       const input = passConstantFold(plan.input, evalCtx, foldParams);
       const groupBy = plan.groupBy.map(f);
-      const aggregates: BoundAggCall[] = plan.aggregates.map((a) => ({
-        ...a,
-        args: a.args.map(f),
-        filter: a.filter ? f(a.filter) : undefined,
-      }));
+      const aggregates = plan.aggregates.map((a) => mapAggCallExprs(a, f));
       const bareExprs = plan.bareExprs.map(f);
       if (input.kind === "empty" && plan.hasGroupBy) {
         return { kind: "empty", schema: plan.schema };
@@ -266,6 +264,11 @@ export function passConstantFold(
       const input = passConstantFold(plan.input, evalCtx, foldParams);
       if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
       return { ...plan, input };
+    }
+    case "table_func": {
+      const input = passConstantFold(plan.input, evalCtx, foldParams);
+      if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
+      return { ...plan, input, args: plan.args.map(f), ...(plan.condition ? { condition: f(plan.condition) } : {}) };
     }
     case "window": {
       const input = passConstantFold(plan.input, evalCtx, foldParams);
@@ -386,6 +389,21 @@ function pushFilterIntoPlan(plan: LogicalPlan, conjuncts: readonly BoundExpr[]):
       return nextPlan;
     }
 
+    case "table_func": {
+      // 入力の列だけの条件は、文書を開く前に入力の行を絞る。LEFT でも、入力の行を落とす条件なので同じである。
+      const down: BoundExpr[] = [];
+      const stay: BoundExpr[] = [];
+      for (const c of conjuncts) {
+        const refs = new Set<number>();
+        collectColRefs(c, refs);
+        const onInput = refs.size > 0 && [...refs].every((i) => i < plan.input.schema.length);
+        (onInput && isPushableSimplePred(c) ? down : stay).push(c);
+      }
+      const next: LogicalPlan = { ...plan, input: pushFilterIntoPlan(plan.input, down) };
+      const rem = combineConjuncts(stay);
+      return rem ? { kind: "filter", input: next, predicate: rem, schema: plan.schema } : next;
+    }
+
     case "project": {
       // すべての参照列が単純列参照に写る述語のみ Project の下へ押し下げる。
       const pushDown: BoundExpr[] = [];
@@ -499,11 +517,7 @@ export function passPredicatePushdown(plan: LogicalPlan): LogicalPlan {
         ...plan,
         input: passPredicatePushdown(plan.input),
         groupBy: plan.groupBy.map(pushSub),
-        aggregates: plan.aggregates.map((a) => ({
-          ...a,
-          args: a.args.map(pushSub),
-          filter: a.filter ? pushSub(a.filter) : undefined,
-        })),
+        aggregates: plan.aggregates.map((a) => mapAggCallExprs(a, pushSub)),
         bareExprs: plan.bareExprs.map(pushSub),
       };
     case "sort":
@@ -534,6 +548,13 @@ export function passPredicatePushdown(plan: LogicalPlan): LogicalPlan {
         ...plan,
         left: passPredicatePushdown(plan.left),
         right: passPredicatePushdown(plan.right),
+      };
+    case "table_func":
+      return {
+        ...plan,
+        input: passPredicatePushdown(plan.input),
+        args: plan.args.map(pushSub),
+        ...(plan.condition ? { condition: pushSub(plan.condition) } : {}),
       };
     case "window":
       // 窓の上の述語は窓の下へ押し下げない (窓関数の値は区分の全行に依存する)。
@@ -678,26 +699,15 @@ function prunePlan(
 
     case "aggregate": {
       const groupBy = plan.groupBy.map(pruneSub);
-      const aggregates = plan.aggregates.map((a) => ({
-        ...a,
-        args: a.args.map(pruneSub),
-        filter: a.filter ? pruneSub(a.filter) : undefined,
-      }));
+      const aggregates = plan.aggregates.map((a) => mapAggCallExprs(a, pruneSub));
       const bareExprs = plan.bareExprs.map(pruneSub);
       const hasCorr =
         groupBy.some(exprHasCorrelatedSubquery) ||
-        aggregates.some(
-          (a) =>
-            a.args.some(exprHasCorrelatedSubquery) ||
-            (a.filter !== undefined && exprHasCorrelatedSubquery(a.filter)),
-        ) ||
+        aggregates.some((a) => aggCallExprs(a).some(exprHasCorrelatedSubquery)) ||
         bareExprs.some(exprHasCorrelatedSubquery);
       const childNeeded = hasCorr ? fullColSet(plan.input.schema.length) : new Set<number>();
       for (const g of groupBy) collectColRefs(g, childNeeded);
-      for (const a of aggregates) {
-        for (const arg of a.args) collectColRefs(arg, childNeeded);
-        if (a.filter) collectColRefs(a.filter, childNeeded);
-      }
+      for (const a of aggregates) for (const e of aggCallExprs(a)) collectColRefs(e, childNeeded);
       for (const b of bareExprs) collectColRefs(b, childNeeded);
 
       const childRes = prunePlan(plan.input, childNeeded);
@@ -707,11 +717,7 @@ function prunePlan(
           ...plan,
           input: childRes.plan,
           groupBy: groupBy.map(remap),
-          aggregates: aggregates.map((a) => ({
-            ...a,
-            args: a.args.map(remap),
-            filter: a.filter ? remap(a.filter) : undefined,
-          })),
+          aggregates: aggregates.map((a) => mapAggCallExprs(a, remap)),
           bareExprs: bareExprs.map(remap),
         },
         indexMap: identityMap(plan.schema.length),
@@ -775,6 +781,35 @@ function prunePlan(
           schema: childRes.plan.schema.map((c) => ({ ...c, tableName: plan.alias || c.tableName })),
         },
         indexMap: childRes.indexMap,
+      };
+    }
+
+    case "table_func": {
+      const args = plan.args.map(pruneSub);
+      const condition = plan.condition ? pruneSub(plan.condition) : undefined;
+      const width = plan.input.schema.length;
+      const used = new Set<number>(needed);
+      if (condition) {
+        if (exprHasCorrelatedSubquery(condition)) for (const i of fullColSet(plan.schema.length)) used.add(i);
+        collectColRefs(condition, used);
+      }
+      const inputNeeded = args.some(exprHasCorrelatedSubquery) ? fullColSet(width) : new Set([...used].filter((i) => i >= 0 && i < width));
+      for (const a of args) collectColRefs(a, inputNeeded);
+      const childRes = prunePlan(plan.input, inputNeeded);
+      const kept = plan.columns.map((_, i) => i).filter((i) => used.has(width + i));
+      const indexMap = new Map(childRes.indexMap);
+      kept.forEach((i, at) => indexMap.set(width + i, childRes.plan.schema.length + at));
+      const remapIn = (e: BoundExpr) => remapExprCols(e, (i) => childRes.indexMap.get(i) ?? i);
+      return {
+        plan: {
+          ...plan,
+          input: childRes.plan,
+          args: args.map(remapIn),
+          ...(condition ? { condition: remapExprCols(condition, (i) => indexMap.get(i) ?? i) } : {}),
+          columns: kept.map((i) => plan.columns[i]!),
+          schema: [...childRes.plan.schema, ...kept.map((i) => plan.schema[width + i]!)],
+        },
+        indexMap,
       };
     }
 

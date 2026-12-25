@@ -15,7 +15,7 @@ import { DEFAULT_MAX_OPERATOR_BYTES } from "../exec/coprocessor";
 import { hlcZero, type HlcBytes } from "../hlc";
 import { sleep } from "../runtime";
 import { bindAstStatementWithMeta } from "../sql/binder";
-import { exprContainsSubquery, exprHasOuterRef, mapExpr, type BoundExpr } from "../sql/expr";
+import { exprContainsSubquery, exprHasOuterRef, mapAggCallExprs, mapExpr, type BoundExpr } from "../sql/expr";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
 import { parseSql } from "../sql/parser";
 import { mapRecursive, mapWindowCallExprs, type LogicalPlan, type PhysicalPlan, type V2CoprocessorPlan } from "../sql/plan";
@@ -83,6 +83,8 @@ function mapScans(plan: PhysicalPlan, onScan: (scan: ScanPlan) => PhysicalPlan, 
         buildOnce: plan.buildOnce,
         schema: plan.schema,
       };
+    case "table_func":
+      return { ...plan, input: go(plan.input), args: plan.args.map(ex), condition: opt(plan.condition) };
     case "nested_loop_join":
       return { ...plan, left: go(plan.left), right: go(plan.right), condition: opt(plan.condition) };
     case "hash_agg":
@@ -90,7 +92,7 @@ function mapScans(plan: PhysicalPlan, onScan: (scan: ScanPlan) => PhysicalPlan, 
         ...plan,
         input: go(plan.input),
         groupBy: plan.groupBy.map(ex),
-        aggregates: plan.aggregates.map((a) => ({ ...a, args: a.args.map(ex), filter: opt(a.filter) })),
+        aggregates: plan.aggregates.map((a) => mapAggCallExprs(a, ex)),
         bareExprs: plan.bareExprs.map(ex),
       };
     case "sort":

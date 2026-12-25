@@ -31,6 +31,7 @@ import {
   type CompoundArm,
 } from "./binder-query";
 import { astContainsWindow } from "./binder-window";
+import { dropJsonSubtype } from "./json-subtype";
 import type { Node } from "./parser";
 import { colRefOfOutput, derivedTableColumns, type LogicalPlan, type OutputColumn } from "./plan";
 
@@ -71,7 +72,7 @@ export class CteDef {
     this.busy = "circular reference";
     try {
       const plan = this.bindBody(outerScopes);
-      return { kind: "subquery_scan", input: plan, alias, schema: derivedTableColumns(plan, alias) };
+      return { kind: "subquery_scan", input: dropJsonSubtype(plan), alias, schema: derivedTableColumns(plan, alias) };
     } finally {
       this.busy = null;
     }

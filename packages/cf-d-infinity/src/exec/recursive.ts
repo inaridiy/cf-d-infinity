@@ -24,8 +24,8 @@ import {
   type EvalContext,
 } from "../sql/expr";
 import type { OrderByItem, PhysicalPlan } from "../sql/plan";
-import { sqlInt, type SqlValue } from "../value";
-import { compareOrderByKeys, estimateRowBytes } from "./coprocessor";
+import { compareOrderByKeys, sqlInt, type SqlValue } from "../value";
+import { estimateRowBytes } from "./coprocessor";
 import type { ExecRuntime } from "./operators";
 
 /** 1 つの再帰 CTE が作れる行数。 */

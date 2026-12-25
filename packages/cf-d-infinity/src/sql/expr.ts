@@ -39,13 +39,13 @@ import {
   castToInt64,
   castToTextValue,
   compareWithAffinity,
-  evalJsonArrow,
   evalScalarFunc,
   matchSqliteGlob,
   matchSqliteLike,
   numerifyForArithmetic,
   toSqliteBool,
 } from "./functions";
+import { evalJsonArrow } from "./json";
 
 export * from "./expr-ir";
 export * from "./functions";
@@ -256,6 +256,26 @@ function resolveFuncEvalCollation(expr: Extract<BoundExpr, { kind: "func" }>): C
   return "BINARY";
 }
 
+/**
+ * 引数を左から順に、要る分だけ評価する関数 (SQLite では関数呼び出しではなく分岐になる)。選ばれなかった引数の誤り
+ * (`coalesce(doc, json(bad))`) は起きず、副問い合わせも走らない。戻り値は次に評価する引数の番号か、決まった結果。
+ * known は、ここまでに評価した最後の引数の値。
+ */
+type LazyStep = { readonly eval: number } | { readonly result: SqlValue };
+const LAZY_FUNCS: ReadonlySet<string> = new Set(["coalesce", "ifnull", "iif"]);
+
+function nextLazyStep(name: string, argCount: number, at: number, known: SqlValue): LazyStep {
+  if (at < 0) return { eval: 0 };
+  if (name !== "iif") {
+    if (known !== null || at + 1 === argCount) return { result: known };
+    return { eval: at + 1 };
+  }
+  // 条件は偶数番目。値と、最後に余った ELSE は、評価したらそれが結果である。
+  if (at % 2 === 1 || at + 1 === argCount) return { result: known };
+  if (toSqliteBool(known) === true) return { eval: at + 1 };
+  return at + 2 < argCount ? { eval: at + 2 } : { result: null };
+}
+
 // ---- 同期・非同期式評価器 (RegionDO Coprocessor / Worker 共有コア) ----
 
 /** サブクエリを含まない式を同期評価する (RegionDO Coprocessor および高速 Worker パス共有)。 */
@@ -421,6 +441,14 @@ export function evalExprSync(
     }
 
     case "func": {
+      if (LAZY_FUNCS.has(expr.name)) {
+        let step = nextLazyStep(expr.name, expr.args.length, -1, null);
+        while ("eval" in step) {
+          const v = evalExprSync(expr.args[step.eval]!, row, ctx);
+          step = nextLazyStep(expr.name, expr.args.length, step.eval, v);
+        }
+        return step.result;
+      }
       const argVals: SqlValue[] = new Array(expr.args.length);
       for (let i = 0; i < expr.args.length; i++) {
         argVals[i] = evalExprSync(expr.args[i]!, row, ctx);
@@ -595,6 +623,14 @@ export async function evalExprAsync(
     }
 
     case "func": {
+      if (LAZY_FUNCS.has(expr.name)) {
+        let step = nextLazyStep(expr.name, expr.args.length, -1, null);
+        while ("eval" in step) {
+          const v = await evalExprAsync(expr.args[step.eval]!, row, ctx);
+          step = nextLazyStep(expr.name, expr.args.length, step.eval, v);
+        }
+        return step.result;
+      }
       const argVals: SqlValue[] = new Array(expr.args.length);
       for (let i = 0; i < expr.args.length; i++) {
         argVals[i] = await evalExprAsync(expr.args[i]!, row, ctx);
