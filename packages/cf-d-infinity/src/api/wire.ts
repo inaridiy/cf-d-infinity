@@ -10,8 +10,8 @@ import type { SqlValue } from "../value";
 
 /** 結果の INTEGER を JS のどの形で返すか (@libsql/client と同じ 3 通り)。 */
 export type IntMode = "number" | "bigint" | "string";
-/** 利用者へ返す 1 つの値。BLOB は Uint8Array。 */
-export type JsValue = null | number | bigint | string | Uint8Array;
+/** 利用者へ返す 1 つの値。BLOB は D1 と同じく 0..255 の数の配列。 */
+export type JsValue = null | number | bigint | string | number[];
 
 /** 実行する文 1 つ。args は位置の引数 (?、?NNN)、named は名前つきの引数 (:a、@a、$a。接頭辞は省いてもよい)。 */
 export interface WireStatement {
@@ -229,7 +229,9 @@ export function sqlToJs(v: SqlValue, mode: IntMode): JsValue {
     case "text":
       return v.value;
     case "blob":
-      return copyBytes(v.value);
+      // D1 は all・run・first・raw・batch の全てで BLOB を数の配列にする。Prisma の D1 の接続は、値の型からここが
+      // Array であることに依って BLOB と見分ける。
+      return Array.from(v.value);
   }
 }
 
