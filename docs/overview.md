@@ -379,7 +379,10 @@ valid, so it can miss another Worker's DDL for as long as the lease lasts; `Dinf
 newest catalog.
 
 Differences from SQLite: `rootpage` is only a distinct positive number (D∞ has no pages); there is no
-`sqlite_sequence` table (a statement that names it is refused) and there are no rows for FTS5 shadow tables; a table created before the catalog stored the text shows a
+`sqlite_sequence` table (a statement that names it is refused) and there are no rows for FTS5 shadow tables; a `UNIQUE` that
+only repeats the `INTEGER PRIMARY KEY` column gets no index, because the key already enforces it and an index would cost one
+more write per row (its `sqlite_autoindex` number is still used, so the other names match); a table created before the catalog
+stored the text shows a
 statement rebuilt from its definition.
 
 A `PRAGMA` is one of three kinds. A real answer comes from the catalog and matches SQLite's columns and values. An
