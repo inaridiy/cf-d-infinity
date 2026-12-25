@@ -718,6 +718,55 @@ function intersectResumeSpan(
   return compareBytes(span.startKey, endKey) < 0 ? { startKey: span.startKey, endKey } : null;
 }
 
+/** 区間がこの数より多い表の走査は、まず全体が小さいかを確かめる (readFewInHull)。 */
+const HULL_MIN_SPANS = 16;
+/** 全体を 1 度に読むのは、鍵がこの数までで、値の合計がこの大きさまでのとき。超えたら、区間ごとの頭出しに戻る。 */
+const HULL_MAX_ENTRIES = 256;
+const HULL_MAX_BYTES = 256 << 10;
+/** 全体が上限を超えた表では、この回数だけ、確かめるのを省く。 */
+const HULL_SKIP_AFTER_OVERFLOW = 63;
+const hullSkips = new WeakMap<object, Map<number, number>>();
+
+/**
+ * 区間 (slot ごとに 1 つずつ、256 個ほど) の全体を覆う範囲に鍵が少なければ、それを 1 度に読んで、区間の中の項目を返す。
+ *
+ * slot ごとの頭出しは、行がなくても 1 回ずつ SQLite に文を投げる。256 回の頭出しは数千行を続けて読むのと同じ時間が掛かる
+ * ので、数十行しかない表では、表を読み切るより 10 倍遅い。Region は表の大きさを知らないが、鍵を数えれば分かる
+ * (値は読まず、HULL_MAX_ENTRIES + 1 個で止める)。少なければ全体を読み、多ければ区間ごとの頭出しに戻る。
+ * 多かった表は、しばらく数えない。読む時刻も見える版も区間ごとの読取と同じなので、答えは変わらない。返すのは鍵の昇順。
+ */
+function readFewInHull(store: SyncMvccReadable, spans: readonly KeySpan[], readTs: HlcBytes, tableId: number): KvEntry[] | null {
+  if (spans.length < HULL_MIN_SPANS || !store.countUpTo) return null;
+  let skips = hullSkips.get(store);
+  if (!skips) hullSkips.set(store, (skips = new Map()));
+  const left = skips.get(tableId) ?? 0;
+  if (left > 0) {
+    skips.set(tableId, left - 1);
+    return null;
+  }
+  const hull = { startKey: spans[0]!.startKey, endKey: spans[spans.length - 1]!.endKey };
+  if (store.countUpTo(hull, HULL_MAX_ENTRIES + 1) > HULL_MAX_ENTRIES) {
+    skips.set(tableId, HULL_SKIP_AFTER_OVERFLOW);
+    return null;
+  }
+  const cursor = store.openCursor(hull, readTs, false, { firstRows: 128 });
+  const inside: KvEntry[] = [];
+  let bytes = 0;
+  let at = 0;
+  try {
+    for (let entry = cursor.next(); entry; entry = cursor.next()) {
+      // 行は少ないが大きい。区間の外の行まで読むのをやめる。
+      if ((bytes += entry.value.length) > HULL_MAX_BYTES) return null;
+      // 区間も項目も鍵の昇順。
+      while (at < spans.length && compareBytes(spans[at]!.endKey, entry.key) <= 0) at++;
+      if (at < spans.length && compareBytes(spans[at]!.startKey, entry.key) <= 0) inside.push(entry);
+    }
+  } finally {
+    cursor.close();
+  }
+  return inside;
+}
+
 /**
  * 併合の読取が、全部の区間のページを合わせて手元に持つ値の大きさの上限。区間ごとには、これを区間の数で割った分
  * (256 区間なら 32 KiB)。小さいほど 1 ページの行が減って頭出しが増え、大きいほど Region の記憶 (128 MiB) を使う。
@@ -867,10 +916,20 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
 
   // 上位 n 件のための併合は、全部の区間を 1 つの並んだ流れとして読む (答えは 1 回で返すので、続きの位置は要らない)。
   const merged = plan.slotMerge === true && plan.scanKind === "table" && topNState !== undefined;
-  const spanCount = merged ? 1 : readSpans.length;
+  // 区間の多い表の走査 (slot ごとの区間) は、表が小さければ、全体を 1 度に読んで区間の中の行だけを使う。
+  const few =
+    plan.scanKind === "table" && plan.exactHeaderMatched && rawResumeKey === null ? readFewInHull(store, readSpans, readTs, plan.table.tableId) : null;
+  if (few && (merged || reverse)) {
+    const order = merged ? (a: KvEntry, b: KvEntry) => compareBytes(a.key.subarray(DATA_KEY_HEADER_LEN), b.key.subarray(DATA_KEY_HEADER_LEN)) : (a: KvEntry, b: KvEntry) => compareBytes(a.key, b.key);
+    few.sort(reverse ? (a, b) => order(b, a) : order);
+  }
+  const spanCount = merged || few ? 1 : readSpans.length;
   for (let idx = 0; idx < spanCount && !stoppedEarly && !topNExhausted; idx++) {
     let cursor: SyncKvCursor;
-    if (merged) {
+    if (few) {
+      let at = 0;
+      cursor = { next: () => few[at++] ?? null, close: () => {} };
+    } else if (merged) {
       cursor = mergeSlotRuns(store, readSpans, readTs, reverse);
     } else {
       const sp = reverse ? readSpans[spanCount - 1 - idx]! : readSpans[idx]!;

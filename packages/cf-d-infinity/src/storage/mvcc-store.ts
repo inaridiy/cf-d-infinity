@@ -654,6 +654,12 @@ export class MvccStore implements SyncMvccReadable {
     if (c.held > c.peak) c.peak = c.held;
   }
 
+  countUpTo(span: KeySpan, limit: number): number {
+    const tbl = this.spanUsesOverflowTable(span) ? "overflow_latest" : "latest";
+    const row = this.db.exec(`SELECT count(*) AS n FROM (SELECT 1 FROM ${tbl} WHERE key>=? AND key<? LIMIT ?)`, span.startKey, span.endKey, limit)[0];
+    return Number(row?.n ?? 0);
+  }
+
   /**
    * 区間を順に読むカーソル。SQLite からページで読み、手元に持つ値の大きさは `pageBytes` を超えない:
    * - 1 ページの行数を limit としたとき、値が pageBytes / limit より大きい行は、値を載せずに読む (鍵と版の時刻だけ)。

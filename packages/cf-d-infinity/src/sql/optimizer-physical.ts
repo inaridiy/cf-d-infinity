@@ -9,6 +9,7 @@ import { canEvalOnRegion } from "./connection-funcs";
 import { canFail } from "./fallible";
 import type { ColumnType } from "../batch";
 import { encodeDataSlotPrefix, hashSlotsOf, prefixSpan, slotNumbersOf } from "../codec/key";
+import type { KeySpan, TableSchema } from "../contracts/phase1";
 import type { Affinity, Collation } from "../value";
 import {
   aggCallExprs,
@@ -129,6 +130,14 @@ interface IndexOrder {
   readonly readBound?: KeyOrderReadBound;
 }
 
+const SLOT_ROW_SPANS = new WeakMap<TableSchema, readonly KeySpan[]>();
+/** 表の全部の行を、slot ごとの区間に分けたもの。 */
+function slotRowSpans(table: TableSchema): readonly KeySpan[] {
+  let spans = SLOT_ROW_SPANS.get(table);
+  if (!spans) SLOT_ROW_SPANS.set(table, (spans = slotNumbersOf(table).map((slot) => prefixSpan(encodeDataSlotPrefix(table.tableId, slot)))));
+  return spans;
+}
+
 /**
  * 表の走査 (その上の射影と条件を通して) が、主キーの順に併合して読めば ORDER BY の先頭からの項を満たすか。
  *
@@ -157,7 +166,7 @@ function matchKeyOrder(plan: PhysicalPlan, order: readonly ColumnOrder[], totalK
         (plan.exactHeaderMatched
           ? plan.spans
           : hashSlotsOf(table) <= MAX_SLOT_RUNS
-            ? slotNumbersOf(table).map((slot) => prefixSpan(encodeDataSlotPrefix(table.tableId, slot)))
+            ? slotRowSpans(table)
             : null);
       if (!spans) return null;
       const pk = table.pkColumns;

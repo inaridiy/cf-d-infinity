@@ -18,6 +18,7 @@ import {
   hashSlotsOf,
   slotNumbersOf,
   slotOf,
+  withDataSlot,
 } from "../codec/key";
 import type { IndexColumnSpec, IndexSchema, KeySpan, TableSchema } from "../contracts/phase1";
 import {
@@ -1467,16 +1468,15 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
       // 主キーの先頭の列の範囲 (`id > ?`、`id BETWEEN ? AND ?`)。行は slot に散っているが、1 つの slot の中は主キーの順
       // なので、同じ範囲を slot の数だけ並べれば、当たる行だけを読める。slot が 65,536 ある表 (前の版の表) では区間が
       // 行より多くなるので、作らない。
-      const slotSpans: KeySpan[] = [];
-      let matched = 0;
-      for (const slot of slotNumbersOf(table)) {
-        const res = buildSpansForKeySpecs(encodeDataSlotPrefix(table.tableId, slot), table.pkColumns, slotToScanIdx, pkConstraints, 4, 4_096);
-        if (res.impossible) return "empty";
-        slotSpans.push(...res.spans);
-        matched = res.matchedCols;
-      }
-      const norm = normalizeSpans(slotSpans);
-      if (norm.length === 0) return "empty";
+      // 区間は 1 つの slot の分だけ作り、ほかの slot には鍵の slot を替えて写す (slot の昇順に並ぶので、そのまま正規形)。
+      const first = buildSpansForKeySpecs(encodeDataSlotPrefix(table.tableId, 0), table.pkColumns, slotToScanIdx, pkConstraints, 4, 4_096);
+      if (first.impossible) return "empty";
+      const inSlot = normalizeSpans(first.spans);
+      if (inSlot.length === 0) return "empty";
+      const norm = slotNumbersOf(table).flatMap((slot) =>
+        inSlot.map((s): KeySpan => ({ startKey: withDataSlot(s.startKey, slot), endKey: withDataSlot(s.endKey, slot) })),
+      );
+      const matched = first.matchedCols;
       if (matched > 0) {
         // 等値で絞る索引 (75 以上) より下、範囲で絞る索引 (72) より上: 行を直に読むので、索引引きより安い。
         candidates.push({ path: "pk", score: 74, plan: { ...fullScanPlan, narrowed: true, slotSpans: norm } });

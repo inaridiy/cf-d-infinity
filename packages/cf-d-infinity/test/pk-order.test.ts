@@ -19,12 +19,15 @@ import { StorageProbe } from "./sim/storage-probe";
 import { inserts } from "./cost/fixture";
 
 const ROWS = 3_000;
+/** 小さい表の行数。 */
+const FEW = 40;
 /** p: id は 10 おき (10, 20, …) と 5。m: 複合の主キー。old: slot が 65,536 個の、前の版の配置の表。 */
 const DDL = [
   "CREATE TABLE marks (id INTEGER PRIMARY KEY)",
   "CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT, g INT)",
   "CREATE TABLE m (owner INT, seq INT, v TEXT, PRIMARY KEY (owner, seq)) WITHOUT ROWID",
   "CREATE TABLE old (id INTEGER PRIMARY KEY, name TEXT)",
+  "CREATE TABLE few (id INTEGER PRIMARY KEY, name TEXT)",
 ];
 const LOAD = [
   ...inserts("p", ROWS, (i) => `(${i * 10}, 'n${i}', ${i % 7})`),
@@ -32,11 +35,12 @@ const LOAD = [
   "INSERT INTO p VALUES (5, 'min', -9223372036854775808)",
   ...inserts("m", ROWS, (i) => `(${i % 10}, ${i * 10}, 'v${i}')`),
   ...inserts("old", 600, (i) => `(${i * 10}, 'n${i}')`),
+  ...inserts("few", FEW, (i) => `(${i * 10}, 'n${i}')`),
 ];
 
 async function bed(regions: 1 | 8) {
   const probe = new StorageProbe();
-  const c = new SimCluster<V2CoprocessorPlan>({ seed: 11, regions, splitTables: [1, 2, 3, 4], coprocessorRunner: runV2Coprocessor, storageProbe: probe });
+  const c = new SimCluster<V2CoprocessorPlan>({ seed: 11, regions, splitTables: [1, 2, 3, 4, 5], coprocessorRunner: runV2Coprocessor, storageProbe: probe });
   const engine = new SqlEngine(c.client);
   const oracle = new SqliteOracle();
   for (const ddl of DDL) {
@@ -58,6 +62,8 @@ async function bed(regions: 1 | 8) {
     expect(cmp, `${sql}\n${cmp.diff ?? ""}`).toMatchObject({ ok: true });
     return {
       rows: probe.accesses.reduce((n, a) => n + a.rows.length, 0),
+      // Region の SQLite に投げた文の数。頭出し 1 回が 1 文。
+      queries: probe.accesses.length,
       rpcs: [...c.regionRpcCounts.entries()].filter(([m]) => m !== "probe").reduce((n, [, k]) => n + k, 0),
       plan: (await engine.explain(sql)).physical,
     };
@@ -139,6 +145,27 @@ for (const regions of [1, 8] as const) {
 
     it("誤りになりうる条件は、併合せずに全部の行で評価する (どの分かれ方でも同じ誤りになる)", async () => {
       await expect(b.c.run(b.engine.run("SELECT id FROM p WHERE abs(g) >= 0 ORDER BY id DESC LIMIT 3"))).rejects.toThrow(/integer overflow/);
+    });
+
+    // slot ごとの頭出しは、行がなくても 1 回ずつ SQLite に文を投げる。表が小さければ、区間の全体を 1 度に読む方が安い
+    // (256 回の頭出しは、数千行を続けて読むのと同じ時間が掛かる)。Region は、まず全体を少しだけ読んでみる。
+    it("小さい表は、slot ごとに頭出しせず、全体を 1 度に読む", async () => {
+      for (const sql of [
+        "SELECT name FROM few WHERE id BETWEEN 100 AND 120",
+        "SELECT id FROM few WHERE id > 50 ORDER BY id LIMIT 3",
+        "SELECT id FROM few ORDER BY id DESC LIMIT 5 OFFSET 2",
+        "SELECT max(id), min(id) FROM few",
+        "SELECT count(*) FROM few WHERE id >= 100",
+      ]) {
+        const { rows, queries, plan } = await b.cost(sql);
+        expect(queries, `${sql}\n${plan}`).toBeLessThanOrEqual(regions * 4);
+        expect(rows, sql).toBeLessThanOrEqual(FEW * 2 + 8);
+      }
+    });
+
+    it("大きい表は、鍵を数えるだけで、余分な行を読まない", async () => {
+      const sql = "SELECT name FROM p WHERE id BETWEEN 100 AND 120";
+      for (let k = 0; k < 130; k++) expect((await b.cost(sql)).rows).toBe(3);
     });
 
     it("slot が 65,536 個の表 (前の版の配置) は、今までどおり表を読んで同じ答えを返す", async () => {

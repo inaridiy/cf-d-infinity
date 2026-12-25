@@ -348,6 +348,14 @@ class InMemMvccStore implements SyncMvccReadable {
     return val ? new Uint8Array(val) : null;
   }
 
+  countUpTo(span: KeySpan, limit: number): number {
+    let n = 0;
+    for (const rec of this.map.values()) {
+      if (compareBytes(rec.key, span.startKey) >= 0 && compareBytes(rec.key, span.endKey) < 0 && ++n >= limit) break;
+    }
+    return n;
+  }
+
   openCursor(span: KeySpan, readTs: HlcBytes, reverse = false): SyncKvCursor {
     const entries: KvEntry[] = [];
     for (const rec of this.map.values()) {
@@ -1039,11 +1047,16 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
   }
 
   private recordSpan(span: KeySpan): void {
-    this.readSpans.push({
-      startKey: new Uint8Array(span.startKey),
-      endKey: new Uint8Array(span.endKey),
-    });
+    this.recordSpans([span]);
+  }
+  /** 区間をまとめて載せる。slot ごとの区間は 1 回の読取で 256 個あるので、1 つずつ写しを取り直さない。 */
+  private recordSpans(spans: readonly KeySpan[]): void {
+    for (const span of spans) this.readSpans.push({ startKey: new Uint8Array(span.startKey), endKey: new Uint8Array(span.endKey) });
     this.client.setLastReadSpans(this.readSpans);
+  }
+  /** `recordReadSpan: false` で読んだ範囲のうち、答えを決めた区間 (TxnHandle.recordReads)。 */
+  recordReads(spans: readonly KeySpan[]): void {
+    this.recordSpans(spans);
   }
 
   private buildOverlayMap(): Map<string, { key: Uint8Array; value: Uint8Array | null }> {
@@ -1229,9 +1242,7 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
   ): AsyncIterable<Batch> {
     this.client.maybeThrowStaleSchema(this.catalog.schemaEpoch);
     this.client.metrics.coprocessorCalls++;
-    if (opts?.recordReadSpan !== false) {
-      for (const sp of spans) this.recordSpan(sp);
-    }
+    if (opts?.recordReadSpan !== false) this.recordSpans(spans);
     const runner = this.coprocessorRunner as unknown as CoprocessorRunner<TPlan>;
     const normalizedSpans = normalizeKeySpans(spans);
 
