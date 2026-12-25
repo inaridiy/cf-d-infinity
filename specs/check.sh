@@ -339,7 +339,7 @@ red "$q3b.qnt" q3b_red_alarm_stays_late alarmOnTime
 red "$q3b.qnt" q3b_red_resume_without_recover deadSplitRecovered
 red "$q3b.qnt" q3b_red_operator_retries_same_id operatorOnce
 red "$q3b.qnt" q3b_red_trigger_on_total_only noSplitBelowFloor
-red "$q3b.qnt" q3b_red_trigger_on_total_only childrenRest
+red "$q3b.qnt" q3b_red_border_at_edge childrenSmaller
 witness "$q3b.qnt" "$q3b" noServedAfterCrash
 witness "$q3b.qnt" "$q3b" noDdlWaitsCutover
 witness "$q3b.qnt" "$q3b" noOperatorCommit

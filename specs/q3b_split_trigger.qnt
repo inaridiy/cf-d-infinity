@@ -13,8 +13,11 @@
 // アラームの時刻は 0 (すぐ) < 1 (失敗の後の待ち) < 2 (冷却) < 3 (予約なし) の 4 段で表す。残っている仕事の最も早い期限より
 // 遅い時刻にアラームが置かれていれば、その仕事は眠ったままになる。
 //
-// 大きさは行数 × 1 行の重さで表す。分割は行数を半分ずつに分け、履歴 (junk) はどちらの子にも偏り得る。
-//   - 子が、育たないまま次の分割を望まないための条件は F > T / 2 + 1 行。親の生きた行が T 未満なら、子は F に届かない。
+// 大きさは行数 × 1 行の重さで表す。分割は、内側のどこかで行を 2 つに分ける (実装は、どちらの子も生きた大きさの 10% 以上を持つ
+// 範囲から、半分に最も近い slot の頭を選ぶ。1 つの slot が大きいと半分からずれるので、ここでは半分を仮定しない)。履歴 (junk) は
+// どちらの子にも偏り得る。
+//   - どちらの子も空でなければ、子の生きた行は親より必ず少ない。生きた行が F に足りない Region は望まないので、割り続けても終わる。
+//   - 子が F 以上を持てば、物理の大きさが T に達したときにもう 1 度割れる (親の半分ほどに分かれる普通の場合は、F に届かない)。
 //   - 1 行だけの大きい Region (rows = 1) には内側のキーがなく、望まない。
 // DDL との関係は MetaKernel のまま: 予約中の Split があれば非オンライン DDL (取引の中の DDL を含む) は待ち、DDL の予約中は
 // Split を始めない。オンライン DDL (索引の作成) は Split と排他にせず、親が書込を断る間だけ進めない。足すのは 2 つ:
@@ -188,16 +191,17 @@ module trigger {
 
   // ---- Split の決定 (Q3 の SPLIT_COMMIT / SPLIT_ABORT) ----
 
-  // 経路の置換・親の退役の証明・親の希望の削除を、1 つのトランザクションで行う。
-  pure def children(p: Region, toLeft: bool): (Region, Region) = {
-    val half = p.rows / 2
+  // 経路の置換・親の退役の証明・親の希望の削除を、1 つのトランザクションで行う。cut は、左の子に入る行の数。
+  pure def children(p: Region, toLeft: bool, cut: int): (Region, Region) = {
     val child = { st: "active", rows: 0, w: p.w, junk: 0, born: live(p), grown: false }
-    ({ ...child, rows: half, junk: if (toLeft) p.junk else 0 }, { ...child, rows: p.rows - half, junk: if (toLeft) 0 else p.junk })
+    ({ ...child, rows: cut, junk: if (toLeft) p.junk else 0 }, { ...child, rows: p.rows - cut, junk: if (toLeft) 0 else p.junk })
   }
-  pure def committedRegs(rs: int -> Region, p: int, toLeft: bool): int -> Region = {
-    val c = children(rs.get(p), toLeft)
+  pure def committedRegs(rs: int -> Region, p: int, toLeft: bool, cut: int): int -> Region = {
+    val c = children(rs.get(p), toLeft, cut)
     rs.set(2 * p, c._1).set(2 * p + 1, c._2)
   }
+  // 分割キーの置き場所。内側ならどこでもよい (左右どちらも 1 行以上)。故障では、最初の行の手前に置く (左の子が空になる)。
+  def validCut(rows: int, cut: int): bool = if (fault == "edge") cut == 0 else (cut >= 1 and cut < rows)
   pure def committedRoutes(rt: Set[int], p: int): Set[int] = rt.exclude(Set(p)).union(Set(2 * p, 2 * p + 1))
   def committedWishes(p) = if (fault == "keepRetired") wishes else wishes.set(p, noWish)
   // 書き出しを始めた後に捨てた試行 (失敗・調整役の消失・DDL への譲り)。運用者の希望は 1 度で決着し、Region の希望は試行を 1 つ使う。
@@ -292,15 +296,17 @@ module trigger {
 
   action autoStep = {
     nondet toLeft = Set(true, false).oneOf()
-    autoStepWith(toLeft)
+    nondet cut = 0.to(5).oneOf()
+    autoStepWith(toLeft, cut)
   }
-  // toLeft は、親の履歴がどちらの子に偏るか。
-  action autoStepWith(toLeft: bool): bool = {
+  // toLeft は、親の履歴がどちらの子に偏るか。cut は、左の子に入る行の数 (経路の公開の段でだけ意味を持つ)。
+  action autoStepWith(toLeft: bool, cut: int): bool = {
     val p = auto.p
     val ws = wishesAfterWaste(true)
     val os = opsAfterWaste
     all {
       auto.alive,
+      if (auto.phase == "ready") validCut(regs.get(p).rows, cut) else cut == 1,
       if (auto.phase == "reserved" and ddl == "waiting" and fault != "ignoreDdl") all {
         // Drain の前に、待っている DDL に譲る。書き出しを捨てるので、1 回の試行に数える。
         auto' = noSplit, wishes' = ws, ops' = os,
@@ -317,7 +323,7 @@ module trigger {
         regs' = regs, wishes' = wishes, ops' = ops, routes' = routes, seen' = seen, alarm' = alarm,
       } else if (auto.phase == "ready") all {
         // 経路の公開。親の希望を消し、運用者の希望なら結果を確定にする。
-        auto' = { ...auto, phase: "committed" }, regs' = committedRegs(regs, p, toLeft),
+        auto' = { ...auto, phase: "committed" }, regs' = committedRegs(regs, p, toLeft, cut),
         routes' = committedRoutes(routes, p), wishes' = committedWishes(p),
         ops' = if (auto.op) ops.set(p, "committed") else ops, seen' = seen, alarm' = alarm,
       } else all {
@@ -425,13 +431,12 @@ module trigger {
   val operatorOnce = seen.opTries <= 1
   // 生きた行が下限に足りない Region は、自動では分割しない。履歴だけで大きく見える Region が、1 行ずつになるまで割れない。
   val noSplitBelowFloor = not(seen.low)
-  // 親の生きた行が閾値未満だった子は、育つまで次の分割を望まない。
-  val childrenRest = ids.forall(c => {
+  // どの子の生きた行も、親より少ない (育つまで)。片方の子が親の全てを持つ分割は、何も減らさずに繰り返される。
+  val childrenSmaller = ids.forall(c => {
     val x = regs.get(c)
-    (x.st != "absent" and x.born > 0 and x.born < T and not(x.grown)) implies
-      (wishes.get(c).st == "none" and not(mail.contains(c)))
+    (x.st != "absent" and x.born > 0 and not(x.grown)) implies live(x) < x.born
   })
-  val noEndlessSplit = noSplitBelowFloor and childrenRest
+  val noEndlessSplit = noSplitBelowFloor and childrenSmaller
   val safe = routesExact and wishSettled and noSpin and ddlNotStarved and operatorOnce and noEndlessSplit
 
   // ---- 到達できることの確認 (否定が破れる) ----
@@ -544,13 +549,18 @@ module q3b_second_generation {
   import trigger(fault = "none", deep = true).*
   action arrive(r: int): bool = wishSend(r).then(wishArrive(r))
   action fire(r: int): bool = all { alarm == 0, not(auto.alive), auto.phase == "none", serveWish(r, false) }
+  // 半分より偏って分かれた子は、下限を超えていれば、もう一度望む。親より小さいので、いつか下限を下回る。
+  run unevenSplitTest = initWith(6, 1, 2).then(arrive(1)).then(fire(1)).then(3.reps(_ => autoStep))
+    .then(autoStepWith(true, 5)).then(autoStep).expect(safe and regs.get(2).rows == 5 and regs.get(3).rows == 1)
+    .then(arrive(2)).then(fire(2)).then(3.reps(_ => autoStep)).then(autoStepWith(true, 4)).then(autoStep)
+    .expect(safe and regs.get(4).rows == 4 and routes == Set(3, 4, 5))
   // 閾値を大きく超えた Region は、子もまだ下限を超えているので、もう一度割れる。孫は望まない。
   run secondSplitTest = initWith(6, 1, 2).then(arrive(1)).then(fire(1)).then(3.reps(_ => autoStep))
-    .then(autoStepWith(true)).then(autoStep).expect(safe and regs.get(2).rows == 3 and regs.get(2).junk == 2)
+    .then(autoStepWith(true, 3)).then(autoStep).expect(safe and regs.get(2).rows == 3 and regs.get(2).junk == 2)
     .then(wishSend(3)).fail()
   run grandchildrenRestTest = initWith(6, 1, 2).then(arrive(1)).then(fire(1)).then(3.reps(_ => autoStep))
-    .then(autoStepWith(true)).then(autoStep).then(arrive(2)).then(fire(2)).then(3.reps(_ => autoStep))
-    .then(autoStepWith(false)).then(autoStep).expect(safe and not(noSecondSplit) and routes == Set(3, 4, 5))
+    .then(autoStepWith(true, 3)).then(autoStep).then(arrive(2)).then(fire(2)).then(3.reps(_ => autoStep))
+    .then(autoStepWith(false, 1)).then(autoStep).expect(safe and not(noSecondSplit) and routes == Set(3, 4, 5))
     .expect(regs.get(5).rows == 2 and regs.get(5).junk == 2).then(wishSend(5)).fail()
 }
 module q3b_red_rewish_resets_backoff { import trigger(fault = "resetBackoff", deep = false).* }
@@ -562,3 +572,4 @@ module q3b_red_alarm_stays_late { import trigger(fault = "lateAlarm", deep = fal
 module q3b_red_resume_without_recover { import trigger(fault = "noRecover", deep = false).* }
 module q3b_red_operator_retries_same_id { import trigger(fault = "opRetry", deep = false).* }
 module q3b_red_trigger_on_total_only { import trigger(fault = "totalOnly", deep = false).* }
+module q3b_red_border_at_edge { import trigger(fault = "edge", deep = false).* }
