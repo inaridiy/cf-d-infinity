@@ -467,8 +467,11 @@ export interface TxnHandle {
    * 取引の中で DDL を実行し、反映した後の `catalog` を返す (Q9)。公開するのは commit() で、それまで他の取引には見えない。
    * 以後の文は新しい `catalog` に束縛すること。失敗すれば何も変えず、取引は開いたまま続けられる。
    * 最初の DDL から取引の終わりまで、他の DDL は断られる (ConflictError)。
+   *
+   * まだ何も読み書きしていない取引の最初の DDL は、`catalog` を最新の版に進めてから行う。`boundEpoch` を渡せば、その後の版が
+   * これと違うとき、DDL を行わずに StaleSchemaError にする。DDL と一緒に、同じ版に束縛した計画を実行する文が使う。
    */
-  stageDdl(ddlOp: CatalogDdlMutation): Promise<CatalogSnapshot>;
+  stageDdl(ddlOp: CatalogDdlMutation, boundEpoch?: number): Promise<CatalogSnapshot>;
 
   /** hidden_rowid / INTEGER PRIMARY KEY 自動採番用の単調一意 int64 を割り当てる。 */
   allocateRowid(tableId: number): Promise<bigint>;

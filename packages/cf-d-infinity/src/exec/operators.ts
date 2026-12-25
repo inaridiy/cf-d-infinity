@@ -181,6 +181,8 @@ export async function collectPlanRows(
   plan: PhysicalPlan,
   rt: ExecRuntime,
   maxRows?: number,
+  /** 大き過ぎる時の誤りで、何が大きいかを言う語。 */
+  what = "materialized result",
 ): Promise<SqlValue[][]> {
   const op = buildOperator(plan, rt);
   await op.open();
@@ -200,7 +202,7 @@ export async function collectPlanRows(
           approxBytes += estimateRowBytes(r);
           if (approxBytes > maxBytes) {
             throw new ResourceLimitError(
-              `materialized result memory limit exceeded (${approxBytes} > ${maxBytes} bytes)`,
+              `${what} memory limit exceeded (${approxBytes} > ${maxBytes} bytes)`,
             );
           }
           out.push(r);
@@ -210,7 +212,7 @@ export async function collectPlanRows(
       approxBytes += estimateBytes(batch);
       if (approxBytes > maxBytes) {
         throw new ResourceLimitError(
-          `materialized result memory limit exceeded (${approxBytes} > ${maxBytes} bytes)`,
+          `${what} memory limit exceeded (${approxBytes} > ${maxBytes} bytes)`,
         );
       }
       for (const r of rows) out.push(r);

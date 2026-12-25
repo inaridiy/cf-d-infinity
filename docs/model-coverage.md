@@ -27,7 +27,7 @@ from it.
 | `q6_r2_snapshot_mpp` | I7-a | A consistent snapshot over R2 `.sst` + R2 WAL + the unflushed tail, across splits and GC | 92,450 / 565,552 (`q6_paged_sst`) |
 | `q7_composite_system` | I2–I4 | 2PC × read/write intents × split × DDL (F1 two-version window and non-online) × restarts × 1PC retries, all at once | 2,191,545 / 327,504 (`q7_offline_ddl`) |
 | `q8_mpp_exchange` | I7-b | Idempotent task retries, atomic result publication, GC of R2 exchange data | 27,254 |
-| `q9_txn_staged_ddl` | I2, I4 | DDL inside an explicit transaction: Drizzle's table rebuild (`CREATE → INSERT SELECT → DROP → RENAME`), commit and abort | 105,632 |
+| `q9_txn_staged_ddl` | I2, I4 | DDL inside a transaction: Drizzle's table rebuild (`CREATE → INSERT SELECT → DROP → RENAME`), commit and abort. `CREATE TABLE … AS SELECT` is its first two steps and the same commit | 105,632 |
 | `q10_fts_bm25` | I2–I5 | FTS5 `f/` inverted index (postings, doclen, striped corpus stats) over 2PC, serializable `MATCH`/`bm25()` snapshot, `DROP TABLE` sweep across splits, and staged DDL cleanup | 84,447 / 300 (`q10_fts_drop_sweep`) |
 | `q11_multipart_wal_toast` | I1–I3, I5–I7 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging, `O(1)` tombstone GC, and co-located `0xffff_ffff` TOAST overflow with `K_main ⊔ K_overflow` range-span table selection, narrow-span Tier-2 hydration, and `lowWater` GC | 1,300 (`q11_multipart_wal`) / 3,801 (`q11_toast_overflow`) |
 

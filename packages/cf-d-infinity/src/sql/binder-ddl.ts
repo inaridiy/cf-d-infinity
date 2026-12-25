@@ -509,7 +509,7 @@ export function bindCreateTable(
     throw new UnsupportedError(`CREATE ${kw} TABLE`);
   }
   if (stmt.clauses && stmt.clauses.length > 0) {
-    throw new UnsupportedError("CREATE TABLE AS SELECT / USING");
+    throw new UnsupportedError("CREATE TABLE USING");
   }
   const { name } = unwrapSchemaObject(stmt.name);
   rejectReservedName(name);

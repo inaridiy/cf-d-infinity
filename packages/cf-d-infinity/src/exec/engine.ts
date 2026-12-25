@@ -23,7 +23,7 @@ import {
   formatPhysicalPlan,
   type BoundStatement,
 } from "../sql/plan";
-import { executeDelete, executeInsert, executeUpdate } from "./dml";
+import { executeCreateTableAs, executeDelete, executeInsert, executeUpdate } from "./dml";
 import { collectPlanRows, type ExecRuntime } from "./operators";
 
 /** autocommit 文で StaleSchemaError を受けた際の最大自動再試行回数。 */
@@ -191,15 +191,26 @@ export class SqlEngine {
 
     for (const ast of asts) {
       if (this.activeTxn) {
-        const { stmt, paramCount } = await this.bind(ast, this.activeTxn.catalog, (fresh, held) => {
-          throw new StaleSchemaError(held, fresh);
-        });
-        const stmtParams =
-          paramCount === 0 && paramOffset === 0
-            ? params
-            : params.slice(paramOffset, paramOffset + paramCount);
-        paramOffset += paramCount;
-        lastResult = await this.executeBound(stmt, stmtParams, this.activeTxn.catalog);
+        const txn = this.activeTxn;
+        for (;;) {
+          const { catalog } = txn;
+          const { stmt, paramCount } = await this.bind(ast, catalog, (fresh, held) => {
+            throw new StaleSchemaError(held, fresh);
+          });
+          const stmtParams =
+            paramCount === 0 && paramOffset === 0
+              ? params
+              : params.slice(paramOffset, paramOffset + paramCount);
+          try {
+            lastResult = await this.executeBound(stmt, stmtParams, catalog);
+          } catch (e) {
+            // まだ何も読み書きしていない取引が、最初の DDL で最新の版に進んだ。以後は進まないので、束縛し直すのは 1 度で済む。
+            if (stmt.kind === "create_table_as" && e instanceof StaleSchemaError && txn.catalog.schemaEpoch !== catalog.schemaEpoch) continue;
+            throw e;
+          }
+          paramOffset += paramCount;
+          break;
+        }
         continue;
       }
 
@@ -225,13 +236,13 @@ export class SqlEngine {
           break;
         } catch (err) {
           if (stmt.kind === "query" && err instanceof ConflictError && !this.activeTxn && conflicts++ < 16) continue;
-          const isDml = stmt.kind === "insert" || stmt.kind === "update" || stmt.kind === "delete";
+          const isDml = stmt.kind === "insert" || stmt.kind === "update" || stmt.kind === "delete" || stmt.kind === "create_table_as";
           if (isDml && err instanceof ConflictError && !this.activeTxn) {
             const rt = this.client.runtime;
             const withinBudget = !rt || rt.now() - dmlStartedAtMs < AUTOCOMMIT_DML_RETRY_BUDGET_MS;
             if (dmlConflicts < MAX_AUTOCOMMIT_DML_CONFLICT_RETRIES && withinBudget) {
               dmlConflicts++;
-              if (err.conflictKeys?.length) {
+              if (err.conflictKeys?.length && stmt.kind !== "create_table_as") {
                 pendingLockKeys = err.conflictKeys;
               } else if (rt) {
                 const cap = Math.min(200, 5 * 2 ** Math.min(dmlConflicts, 6));
@@ -309,6 +320,9 @@ export class SqlEngine {
     const optOpts = this.getOptOptions(params);
     if (stmt.kind === "explain") {
       return this.formatExplain(stmt.inner, params);
+    }
+    if (stmt.kind === "create_table_as" && stmt.source) {
+      return this.formatExplain({ kind: "query", plan: stmt.source }, params);
     }
     if (stmt.kind === "query") {
       const optLogical = optimizeLogicalPlan(stmt.plan, optOpts);
@@ -402,6 +416,23 @@ export class SqlEngine {
         if (this.activeTxn) await this.activeTxn.stageDdl(stmt.mutation);
         else await this.client.executeDdl(stmt.mutation);
         return { columns: [], rows: [] };
+      }
+
+      case "create_table_as": {
+        const optOpts = this.getOptOptions(params);
+        if (this.activeTxn) {
+          await executeCreateTableAs(stmt, this.activeTxn, bound, params, optOpts);
+          return { columns: [], rows: [] };
+        }
+        const txn = await this.beginBound(bound, false);
+        try {
+          await executeCreateTableAs(stmt, txn, bound, params, optOpts);
+          this.recordCommitTs((await txn.commit()).commitTs);
+          return { columns: [], rows: [] };
+        } catch (err) {
+          await txn.rollback().catch(() => {});
+          throw err;
+        }
       }
 
       case "maintenance":

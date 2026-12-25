@@ -15,6 +15,7 @@ import { bindDeleteStmt, bindInsertStmt, bindUpdateStmt } from "./binder-dml";
 import { QUERY_BINDER_HOOKS, bindQueryNode } from "./binder-query";
 import { BindState, MAX_PARAM_INDEX, unwrapSchemaObject } from "./binder-scope";
 import { constraintListOrder } from "./index-states";
+import { bindCreateTableAs, createTableAsQuery } from "./create-table-as";
 import { parseSql, type Node } from "./parser";
 import type { BoundStatement } from "./plan";
 import { bindMaintenance } from "./maintenance-statements";
@@ -54,7 +55,10 @@ function bindAstWithState(
       return { kind: "query", plan: bindQueryNode(ast, state, []) };
 
     case "create_table_stmt":
-      return { kind: "ddl", mutation: bindCreateTable(ast) };
+    {
+      const query = createTableAsQuery(ast);
+      return query ? bindCreateTableAs(ast, query, catalog, state) : { kind: "ddl", mutation: bindCreateTable(ast) };
+    }
 
     case "drop_table_stmt": {
       const { name } = unwrapSchemaObject(ast.tables.items[0]);
