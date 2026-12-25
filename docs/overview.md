@@ -574,7 +574,9 @@ The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI
   every RPC delay, duplicate, drop and restart from a seed, so a failing seed reproduces exactly.
 - **Chaos and history checkers.** Simulated runs layer splits, online DDL, staged DDL, distributed queries and fault
   injection over concurrent SQL workloads. They check balances, indexes against rows, F1 windows, Elle-style
-  serializability of key-value histories, and analytical answers against Tier 1. Each checker also runs with a fault
+  serializability of key-value histories, and analytical answers against Tier 1. One workload gives its table triggers,
+  generated columns, a view and expression, partial and unique indexes, changes those definitions while writers run, and
+  then replays every committed transaction in commit order on real SQLite: both must end with the same rows. Each checker also runs with a fault
   switch on, to show that it catches the bug. `scripts/nightly.sh` sweeps more seeds.
 - **SQLite oracles.** Differential tests compare results, storage classes and errors with real SQLite. They include
   sqllogictest (`select1`–`select5`, the full set with `SLT_FULL=1`), a SQL compatibility audit and ORM tests

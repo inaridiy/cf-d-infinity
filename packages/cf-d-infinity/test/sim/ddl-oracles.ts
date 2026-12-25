@@ -64,13 +64,14 @@ export function indexDiff<P extends CoprocessorPlanBase>(c: SimCluster<P>, table
   return diff(t, t.indexes.find((i) => i.name === name)!, latest(c), overflow);
 }
 /**
- * 取引のスナップショットに見える行と、その版で公開中の全ての索引 (local・global) を、1 件ずつ照合する。
- * d/ の行から g/ の索引までを 1 回の走査で読む。走査を分けると、書込が続く間は Read-Refresh に負け続けて終わらない。
+ * 取引のスナップショットに見える行と、その版で公開中の全ての索引 (local・global・unique) を、1 件ずつ照合する。
+ * d/ の行から g/ (一意の索引があれば u/) の索引までを 1 回の走査で読む。走査を分けると、書込が続く間は Read-Refresh に負け続けて終わらない。
  */
 export async function snapshotIndexDiffs(tx: TxnHandle, table: string) {
   const t = tx.catalog.tablesByFoldedName.get(table)!;
   const entries: KvEntry[] = [];
-  const span = { startKey: encodeDataTableSpan(t.tableId).startKey, endKey: encodeIndexTableSpan("global", t.tableId).endKey };
+  const last = t.indexes.some((i) => i.state === "public" && i.kind === "unique") ? "unique" : "global";
+  const span = { startKey: encodeDataTableSpan(t.tableId).startKey, endKey: encodeIndexTableSpan(last, t.tableId).endKey };
   for await (const e of tx.scanKv(span)) entries.push(e);
   return t.indexes.filter((i) => i.state === "public").map((i) => ({ name: i.name, ...diff(t, i, entries) }));
 }
