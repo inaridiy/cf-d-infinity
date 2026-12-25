@@ -278,11 +278,12 @@ such an index when a condition or a join key contains the same expression, writt
 the statement that writes the row, so a row it fails on (malformed JSON, say) is refused, as in SQLite. While such an index
 is being built outside a transaction, writes that would add a failing row are already refused.
 
-Partial indexes (`CREATE [UNIQUE] INDEX … WHERE`) accept any predicate SQLite accepts, `rowid` included. They enforce uniqueness, match `ON CONFLICT (…) WHERE` targets, and are
-selected as scan paths when the query's predicates imply the index's `WHERE`. Consistent with SQLite, `ON CONFLICT` target `WHERE` is matched by structural
-equality (not implication) against partial unique indexes and ignored against non-partial `PRIMARY KEY` / `UNIQUE`
-constraints; the one slight relaxation is that D∞ binds `TRUE` and `1` (and `FALSE` and `0`) to the same integer
-literal, so `ON CONFLICT` treats them as equal where SQLite distinguishes them.
+Partial indexes (`CREATE [UNIQUE] INDEX … WHERE`) accept any predicate SQLite accepts, `rowid` included. They enforce
+uniqueness, match `ON CONFLICT (…) WHERE` targets, and are selected as scan paths when the query's predicates imply
+the index's `WHERE`. Consistent with SQLite, `ON CONFLICT` target `WHERE` is matched by structural equality (not
+implication) against partial unique indexes and ignored against non-partial `PRIMARY KEY` / `UNIQUE` constraints; the
+one slight relaxation is that D∞ binds `TRUE` and `1` (and `FALSE` and `0`) to the same integer literal, so `ON
+CONFLICT` treats them as equal where SQLite distinguishes them.
 
 ## Schema introspection and `PRAGMA`
 
