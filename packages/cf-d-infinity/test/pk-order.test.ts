@@ -144,25 +144,21 @@ for (const regions of [1, 8] as const) {
       await expect(b.c.run(b.engine.run("SELECT id FROM p WHERE abs(g) >= 0 ORDER BY id DESC LIMIT 3"))).rejects.toThrow(/integer overflow/);
     });
 
-    // slot ごとの頭出しは、行がなくても 1 回ずつ SQLite に文を投げる。表が小さければ、区間の全体を 1 度に読む方が安い
-    // (64 回の頭出しは、千行ほどを続けて読むのと同じ時間が掛かる)。Region は、まず全体を少しだけ読んでみる。
-    it("小さい表は、slot ごとに頭出しせず、全体を 1 度に読む", async () => {
-      for (const sql of [
-        "SELECT name FROM few WHERE id BETWEEN 100 AND 120",
-        "SELECT id FROM few WHERE id > 50 ORDER BY id LIMIT 3",
-        "SELECT id FROM few ORDER BY id DESC LIMIT 5 OFFSET 2",
-        "SELECT max(id), min(id) FROM few",
-        "SELECT count(*) FROM few WHERE id >= 100",
-      ]) {
+    // slot ごとの頭出しは、行がなくても 1 回ずつ SQLite に文を投げる。表が小さくても、この固定の費用 (slot の数) は掛かる。
+    // slot が 256 個だった頃は、小さい表を 1 度に読む近道を持っていた (6 行の表で 6 ms → 0.5 ms)。64 個では 1.2 ms → 0.5 ms で、
+    // 近道は当たる行ではなく表の全部を読むので、持つのをやめた。ここでは、費用が slot の数で決まり、読む行が増えないことを見る。
+    it("小さい表でも、読む行は当たる行だけで、SQLite への文は slot の数ほど", async () => {
+      for (const [sql, maxRows] of [
+        ["SELECT name FROM few WHERE id BETWEEN 100 AND 120", 3],
+        ["SELECT id FROM few WHERE id > 50 ORDER BY id LIMIT 3", FEW],
+        ["SELECT id FROM few ORDER BY id DESC LIMIT 5 OFFSET 2", FEW],
+        ["SELECT max(id), min(id) FROM few", FEW * 2],
+        ["SELECT count(*) FROM few WHERE id >= 100", FEW],
+      ] as const) {
         const { rows, queries, plan } = await b.cost(sql);
-        expect(queries, `${sql}\n${plan}`).toBeLessThanOrEqual(regions * 4);
-        expect(rows, sql).toBeLessThanOrEqual(FEW * 2 + 8);
+        expect(queries, `${sql}\n${plan}`).toBeLessThanOrEqual(64 * 2 + regions * 8);
+        expect(rows, sql).toBeLessThanOrEqual(maxRows);
       }
-    });
-
-    it("大きい表は、鍵を数えるだけで、余分な行を読まない", async () => {
-      const sql = "SELECT name FROM p WHERE id BETWEEN 100 AND 120";
-      for (let k = 0; k < 130; k++) expect((await b.cost(sql)).rows).toBe(3);
     });
 
     it("確定していない書込が範囲に掛かる取引は、表を読んで同じ答えを返す", async () => {

@@ -348,16 +348,6 @@ class InMemMvccStore implements SyncMvccReadable {
     return val ? new Uint8Array(val) : null;
   }
 
-  /** 区間にある行の数 (limit まで)。MvccStore と同じく、行の表だけを数える (TOAST のチャンクは数えない)。 */
-  countUpTo(span: KeySpan, limit: number): number {
-    let n = 0;
-    for (const rec of this.map.values()) {
-      if (isOverflowKey(rec.key)) continue;
-      if (compareBytes(rec.key, span.startKey) >= 0 && compareBytes(rec.key, span.endKey) < 0 && ++n >= limit) break;
-    }
-    return n;
-  }
-
   /**
    * 区間を読む。MvccStore と同じく、行と TOAST のチャンクは別の表にあるものとして扱う: 行の区間はチャンクを返さず、1 つの行の
    * チャンクの中に収まる区間だけがチャンクを返す (チャンクのキーは行のキーの下にあるので、行の区間の中に並んでいる)。
