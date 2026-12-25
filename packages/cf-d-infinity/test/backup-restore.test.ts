@@ -1,32 +1,11 @@
 // バックアップと復元 (I8、Q12)。シミュレータで、取ったバックアップを別のクラスタへ戻し、SQLite と比べる。
 import { describe, expect, it } from "vitest";
 import { compactUtc } from "../src/backup/format";
-import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
 import { sleep } from "../src/runtime";
-import type { V2CoprocessorPlan } from "../src/sql/plan";
 import type { SqlValue } from "../src/value";
-import { compareStrictResults, SqliteOracle } from "./oracle/sqlite-oracle";
-import { show } from "./sim/diff-world";
-import { SimCluster } from "./sim/sim-cluster";
-
-export type Cluster = SimCluster<V2CoprocessorPlan>;
-export const cluster = (opts: ConstructorParameters<typeof SimCluster<V2CoprocessorPlan>>[0] = {}): Cluster =>
-  new SimCluster<V2CoprocessorPlan>({ coprocessorRunner: runV2Coprocessor, ...opts });
-
-/** 同じ問い合わせの答えが SQLite と一致することを確かめる。 */
-export async function same(engine: SqlEngine, oracle: SqliteOracle, sql: string, params: readonly SqlValue[] = []) {
-  const want = oracle.run(sql, params);
-  const got = await engine.run(sql, params);
-  const cmp = compareStrictResults(want, got, { sortMode: /\border\s+by\b/i.test(sql) ? "nosort" : "rowsort", checkColumnNames: false });
-  if (!cmp.ok) throw new Error(`${sql}\n${cmp.diff}\nSQLite: ${show(want.rows).slice(0, 600)}\nD∞:     ${show(got.rows).slice(0, 600)}`);
-}
-/** 戻す先のクラスタ。時計は、取った側より後から始める (復元は、バックアップより後に行う)。 */
-export async function emptyCluster(source: Cluster, opts: ConstructorParameters<typeof SimCluster<V2CoprocessorPlan>>[0] = {}) {
-  const target = cluster({ regions: 1, backups: source.backups, prefix: "new", ...opts });
-  await target.run(sleep(target.rt, source.rt.now() + 1000));
-  return target;
-}
+import { SqliteOracle } from "./oracle/sqlite-oracle";
+import { cluster, emptyCluster, same, type Cluster } from "./sim/backup-fixtures";
 
 describe("バックアップと復元", () => {
   it("取ったバックアップを、Region の数が違う別のクラスタへ戻すと、同じ表と索引になる", async () => {

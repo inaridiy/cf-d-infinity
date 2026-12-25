@@ -30,6 +30,7 @@ import { OLTP_RETENTION_MS } from "../region/maintenance";
 import { COMMIT_RETRY_BUDGET_MS, type ChildOrigin, type RegionMethod, type RegionRpc } from "../region/region-kernel";
 import { sleep, type Runtime } from "../runtime";
 import type { SplitServices } from "../split/split-coordinator";
+import { checkSplitThreshold, DEFAULT_SPLIT_THRESHOLD_BYTES } from "../split/split-policy";
 import { TX_STRIPE_PREFIX, TxRouter, type TxStripeTarget } from "../txn/tx-router";
 import { DEFAULT_TX_STRIPES, type TxRpc } from "../txn/txdo";
 
@@ -174,6 +175,7 @@ export const REGION_METHODS = [
   "markWalFlushed",
   "status",
   "storageStats",
+  "storageStatsPage",
   "exportSnapshotPage",
   "registerSst",
   "holdSnapshot",
@@ -259,6 +261,17 @@ export const META_METHODS = [
   "restoreStatus",
   "publishRestore",
   "finishRestore",
+  "ddlWaiting",
+  "recordSplitWish",
+  "splitWishes",
+  "failSplitWish",
+  "dropSplitWish",
+  "requestSplit",
+  "splitRequest",
+  "startSplitRequest",
+  "abortSplitRequest",
+  "nextSplitJob",
+  "splitDueMs",
 ] as const satisfies readonly (keyof MetaKernel)[];
 type MissingMetaMethod = Exclude<keyof MetaKernel, (typeof META_METHODS)[number]>;
 const metaMethodsComplete: [MissingMetaMethod] extends [never] ? true : MissingMetaMethod = true;
@@ -277,6 +290,8 @@ export const META_WORK_METHODS: ReadonlySet<string> = new Set<string>([
   "commitSplit",
   "abortSplit",
   "markSplitDelivered",
+  "recordSplitWish",
+  "requestSplit",
 ]);
 
 export const TX_METHODS = [
@@ -445,6 +460,11 @@ export interface DinfEnv {
   readonly DINF_CATALOG_LEASE_MS?: string;
   /** 上書き・削除された旧版と墓標を物理消去するまでの保持期間 (ms、10 進の文字列)。省けば DEFAULT_ERASE_RETENTION_MS。 */
   readonly DINF_ERASE_RETENTION_MS?: string;
+  /**
+   * Region を自動で分割する閾値 (バイト、10 進の文字列)。Region の物理の大きさがこれ以上で、生きた行がその半分強あれば分割する。
+   * 省けば DEFAULT_SPLIT_THRESHOLD_BYTES (256 MiB)。"0" で自動の分割を止める (運用者の splitRegion は使える)。
+   */
+  readonly DINF_SPLIT_THRESHOLD_BYTES?: string;
   /** DO 新規生成時に渡す地理配置ヒント ("apac" など)。省けば Cloudflare の既定配置に委ねる。 */
   readonly DINF_LOCATION_HINT?: string;
   /**
@@ -480,6 +500,14 @@ export function eraseRetentionMsOf(env: Pick<DinfEnv, "DINF_ERASE_RETENTION_MS">
     );
   }
   return ms;
+}
+
+/** 環境から自動 Split の閾値を読む。0 は止める。壊れた値と、1 回のアラームで分割できる大きさを超える値は断る。 */
+export function splitThresholdBytesOf(env: Pick<DinfEnv, "DINF_SPLIT_THRESHOLD_BYTES">): number {
+  const raw = env.DINF_SPLIT_THRESHOLD_BYTES;
+  if (raw === undefined || raw === "") return DEFAULT_SPLIT_THRESHOLD_BYTES;
+  if (!/^[0-9]+$/.test(raw)) throw new RangeError(`DINF_SPLIT_THRESHOLD_BYTES must be a non-negative integer: ${raw}`);
+  return checkSplitThreshold(Number(raw), "DINF_SPLIT_THRESHOLD_BYTES");
 }
 
 /** 環境から DO の地理配置ヒントを読む。壊れた値は RangeError で断る。 */

@@ -211,15 +211,57 @@ parent's Durable Object.
 3. `P` drains: it refuses new intents and resolves the remaining ones through their `DinfTx` decisions.
 4. `P` freezes. `DinfMeta` commits or aborts the split in two phases.
 
-The children inherit the parent's clock floor, transaction outcomes, accepted schema-epoch window and backfill pins. A
-split coordinator may disappear at any point: `DinfMeta`'s alarm recovers or aborts the split.
+The children inherit the parent's clock floor, transaction outcomes, accepted schema-epoch window and backfill pins.
 
-**Operations and automatic splits.** The Service Binding entrypoint `DinfDatabase` exposes `regions()` (per-Region row,
-TOAST overflow, tombstone, DO SQLite `databaseSize` and byte-weighted `suggestedSplitKeyHex` statistics) and
-`splitRegion(regionId, splitKeyHex?, splitId?)` (online `P → L, R` split, defaulting to the Region's byte-weighted
-midpoint key when `splitKeyHex` is omitted). Automatic background split triggering by size or load policy is not wired
-yet, so splits run when invoked by an operator or internal management Worker (or at initialization via
-`DINF_INITIAL_ROUTES`).
+`P` refuses reads and writes only from the freeze until the children's routes are public. That window does not depend
+on the Region's size (4 to 56 ms on local workerd for 8 MiB to 527 MiB), and the Worker's own retry of a refused
+statement hides it from autocommit statements. A transaction that is in the middle of its commit on `P` when the drain
+starts is aborted after 100 ms and sees an ordinary retryable conflict.
+
+### Who starts a split
+
+Only `DinfMeta`'s alarm starts a split, one at a time. It runs the split coordinator inside the alarm, so the work does
+not depend on any Worker request staying alive. If the alarm run is lost at any step, the next alarm first settles the
+split it left behind (abort if undecided, redeliver if decided) and then goes on. Two kinds of wish reach the alarm:
+
+- **Automatic.** A Region's maintenance sends a wish when all three hold: its storage (`databaseSize`) is at least the
+  threshold `T`, its live bytes (rows and TOAST chunks) are at least `T/2 + 16 MiB`, and it has an interior split key.
+  `T` is `DINF_SPLIT_THRESHOLD_BYTES`, default 256 MiB, at most 2 GiB; `0` turns automatic splitting off. The live-byte
+  floor is what stops repeated splitting: `databaseSize` can be 1.3 to 2.8 times the live bytes (already-flushed WAL,
+  old versions, tombstones), so a Region that is large only by its history is not split. The Region counts its rows
+  only when its storage is over `T` and has grown by `T/4` since the last count, or once an hour.
+- **Operator.** `DinfDatabase.splitRegion(regionId, splitKeyHex?, splitId?)` records a wish and waits for its outcome.
+  It bypasses the threshold, the floor and the cooldown, is tried once, and its outcome (the two children, or the
+  reason it was aborted) is kept by `splitId`: a repeated call with the same `splitId` returns the same outcome, and
+  the split finishes even if the caller goes away.
+
+The alarm checks the conditions again with the Region just before it starts. A wish for a Region that has shrunk, lost
+its interior key or been retired is dropped with the reason recorded.
+
+**Where the key is.** Each child must keep at least 10% of the parent's live bytes (rows and TOAST chunks together), so
+a child is at most 90% of its parent and repeated splitting ends. Within that range the split key is the start of a
+slot (`d | table | slot`) nearest to the middle, so a row, its local index entries and its TOAST chunks stay in one
+Region and table scans keep being pushed down to the Regions. Usually that is close to half; when slots are large a
+child can be off by up to one slot, and a child that still has more than the floor splits once more when its storage
+reaches `T`. Only when no slot start lies in the range (one slot holds more than 90% of the Region) is the key a key
+inside that slot; statements on that table then still answer correctly, also when a row and some of its TOAST chunks
+end up in different Regions, but read the rows into the Worker. Index entries in the `g`, `u` and `f` key spaces are
+independent of each other and are split at any key. An operator's explicit `splitKeyHex` is used as given.
+
+**Failures and retries.** An attempt that has started exporting and is then abandoned (an error, a lost alarm run, or
+yielding to a schema change) counts against the Region: the next attempt comes after 30 s, then after 2 min, and after
+the third the Region cools down for 1 hour with the reason kept. After the cooldown `DinfMeta` tries again by itself.
+`regions()` shows each Region's wish, its attempts and the last reason.
+
+**Schema changes.** A split and a non-online schema change (including DDL inside a transaction) exclude each other, as
+before. Two rules keep a schema change from waiting for a whole split: while a schema change is waiting, the alarm does
+not start a split (this costs nothing and is not counted), and a split that has not yet started its drain aborts in
+favour of the waiting schema change (this is counted as an attempt). A schema change therefore waits at most for one
+cutover. An operator's split yields in the same way and returns a retryable error (`SQLITE_BUSY`); call again with a new
+`splitId`. Online index builds do not exclude splits.
+
+`regions()` also returns per-Region rows, bytes, TOAST chunks, tombstones, `databaseSize` and the suggested split key.
+The counts are read in pages of bounded size, so one call never holds a Region for long; they are not from one instant.
 
 ## Backup and restore
 
@@ -287,8 +329,12 @@ one transaction. A database is restored at most once.
 4. `DinfMeta` publishes the catalog, the rowid counters and the routes in one transaction.
 5. The Regions that existed before the restore are retired, so a Worker with old routes fetches the new ones.
 
-The number of Regions follows from the size of the parts (one Region per GiB), or from `regions`. Their borders are part
-borders, so a backup with few parts restores into few Regions.
+The number of Regions follows from the size of the parts, or from `regions`. By default a Region receives half of
+`DINF_SPLIT_THRESHOLD_BYTES` (128 MiB with the default threshold), so a restored Region does not split again at once; there
+are at most 1,024 Regions, and a larger database continues to split by itself afterwards. Borders are chosen by the same
+rule as split keys: the start of a slot when one lies near the wanted size, so table scans on the restored database
+are pushed down to the Regions. A backup with few parts restores into few Regions. `splitRegion` is refused until the restore
+is finished.
 
 If the caller dies, call `restore(id)` again: it continues from the record and from what each Region already holds.
 If a part is missing or does not match its manifest, or the backup is deleted half way, the restore fails and the
@@ -578,6 +624,8 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 | Nesting of one expression: parentheses, function calls, subqueries, `CASE` and prefix operators, plus chains of comparison, `IS`, `IN`, `LIKE`, `BETWEEN` and `COLLATE` (each link is one level) | 250 levels (`MAX_NESTING`) | `src/sql/parser.ts` |
 | Width, precision or result of one `printf()` / `format()` call | 16 Mi characters (`MAX_FIELD_CHARS`) | `src/sql/printf.ts` |
 | Result of one distributed query | 24 MiB (`MAX_RESULT_BYTES`) | `src/mpp/query-do.ts` |
+| Live rows of a Region that one split can move. A split runs inside one alarm invocation and needs about 4.2 requests (Region RPC and R2) per MiB of live rows; 10,000 subrequests per invocation allow about 2 GiB. A larger Region (possible when rows arrive faster than splits finish) fails to split, cools down and is retried hourly | about 2 GiB; the threshold itself is capped at 2 GiB (`MAX_SPLIT_THRESHOLD_BYTES`) | `src/split/split-policy.ts` |
+| One slot of one table within a Region. When a single slot holds more than 90% of the live bytes of a Region that must split (a table far larger than the number of slots times the threshold, or a composite primary key whose first column has few values), the Region is split inside the slot, and scans of that table are no longer pushed down: the Worker reads the rows | answers stay correct; cost grows | `src/split/boundary.ts`, `src/exec/operators.ts` |
 | WAL versions merged onto one Region's `.sst` during a distributed scan | 32 MiB; past it the task rebuilds the `.sst` once and fails if the merge is still too large | `src/mpp/r2-snapshot.ts`, `src/mpp/mpp-executor.ts` |
 | Distributed query timeout / one task attempt / attempts per task | 30 min / 5 min / 5 | `src/mpp/mpp-planner.ts` |
 | Snapshot pin of a distributed query | 10 min (`DEFAULT_PIN_TTL_MS`) | `src/mpp/r2-snapshot.ts` |
@@ -585,7 +633,7 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 | Backup: one part / one task / snapshot pin / attempts per task | about 4 MiB (`DEFAULT_PART_BYTES`) / about 600 R2 requests or 256 MiB (`DEFAULT_TASK_R2_OPS`, `DEFAULT_TASK_BYTES`) / 10 min, renewed / 5. [What stops a backup](#cost-and-limits) | `src/backup/parts.ts`, `src/backup/backup.ts` |
 | Backup id | `[A-Za-z0-9_-]`, 1 to 64 characters; never reusable after `deleteBackup` | `src/backup/format.ts` |
 | Objects deleted by one `deleteBackup` call | 20,000, then `more: true` | `src/backup/backup.ts` |
-| Regions created by one restore | 4,096; by default one per GiB of parts (`DEFAULT_RESTORE_REGION_BYTES`) | `src/backup/restore.ts` |
+| Regions created by one restore | 4,096 on request; by default one per half split threshold of parts, at most 1,024 | `src/backup/restore.ts` |
 | Idle Hrana stream | rolled back after 60 s (`DEFAULT_STREAM_IDLE_TTL_MS`) | `src/api/hrana.ts` |
 | FTS5 distinct terms per row / total tokens per row | 8,192 / 65,536 (`MAX_FTS_DISTINCT_TERMS_PER_ROW`, `MAX_FTS_TOTAL_TOKENS_PER_ROW`) | `src/codec/fts.ts` |
 | FTS5 encoded term length / index write bytes per row | 1,024 bytes / 512 KiB (`MAX_FTS_TERM_BYTES`, `MAX_FTS_OPS_BYTES_PER_ROW`) | `src/codec/fts.ts` |
@@ -794,9 +842,9 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
-- **Formal models.** Sixteen Quint models (`specs/`, Q1–Q12 plus Q2b to Q2e) are checked on every run with 248 checks:
-  221 TLC runs and 27 `quint test` runs. The TLC runs are exhaustive green runs, 139 red runs against 135 seeded bugs, and
-  reachability witnesses. For 96 of the 135 bugs, a fault switch puts the same bug into the code, and a deterministic
+- **Formal models.** Seventeen Quint models (`specs/`, Q1–Q12 plus Q2b to Q2e and Q3b) are checked on every run with 269 checks:
+  240 TLC runs and 29 `quint test` runs. The TLC runs are exhaustive green runs, 149 red runs against 145 seeded bugs, and
+  reachability witnesses. For 106 of the 145 bugs, a fault switch puts the same bug into the code, and a deterministic
   simulator test replays the model's counterexample with the switch off and on. For the other 39, a test drives the same
   ordering on the fixed code only. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives

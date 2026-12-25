@@ -23,6 +23,7 @@ from it.
 | `q2d_fifo_lock_queue` | I2 | Canonical-key-order bounded FIFO volatile lock queue: deadlock freedom, `lockFloorTs` handoff freshness, OCC safety on optimistic fallback, hold/wait TTL expiry, and zero-leak release on commit/abort/Split | 1,042,282 |
 | `q2e_known_input_unit_retry` | I2 | Re-running work whose whole input the server has (an autocommit statement, a D1 `batch`, `BEGIN … COMMIT` within one request): applied exactly once, never re-run after an unknown outcome, lock keys accumulated over attempts, connection state reset, online DDL resumed under one job ID, and the boundary of what may be re-run inside a request. Queueing, TTL and Split stay in `q2d` | 149,121 / 16 (`q2e_online_ddl`) / 242 (`q2e_boundary`) |
 | `q3_split_lr_cutover` | I3 | `P → L, R` split: paged `.sst` export, hydration from R2, `seq` catch-up, drain, two-phase `SPLIT_COMMIT` / `SPLIT_ABORT` | 43,401 |
+| `q3b_split_trigger` | I3 | Who starts a split and when: a Region's wish and an operator's `splitRegion` as wishes served only by the `MetaDO` alarm, the coordinator inside the alarm and its loss at every step, the time the alarm is set for, waiting for and yielding to DDL, a Region that cannot be split, and the floor and the child-size bound that keep one split from causing the next | 1,213,617 / 1,240,392 (`q3b_second_generation`) |
 | `q4_f1_online_ddl` | I4 | Immutable table IDs, F1 four-state online index DDL, backfill cancellation, cleanup of dropped indexes and tables, online `UNIQUE` and partial `UNIQUE` index build (non-unique partial indexes reduce to `ddl` with `p=false` read as row absent) | 182,908 / 14,252 (`q4_drop_table_sweep`) / 97,383 (`q4_unique_index`) / 564,871 (`q4_unique_partial_index`) |
 | `q5_unique_secondary_kv` | I5 | Secondary, cross-Region `UNIQUE`, and partial `UNIQUE` indexes in the `d`/`g`/`u` key space | 152,433 / 654,096 (`q5_partial_unique_kv`) |
 | `q6_r2_snapshot_mpp` | I7-a | A consistent snapshot over R2 `.sst` + R2 WAL + the unflushed tail, across splits and GC | 92,450 / 565,552 (`q6_paged_sst`) |
@@ -33,23 +34,23 @@ from it.
 | `q11_multipart_wal_toast` | I1–I3, I5–I7 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging, `O(1)` tombstone GC, and co-located `0xffff_ffff` TOAST overflow with `K_main ⊔ K_overflow` range-span table selection, narrow-span Tier-2 hydration, and `lowWater` GC | 1,300 (`q11_multipart_wal`) / 3,801 (`q11_toast_overflow`) |
 | `q12_backup_restore` | I8 | A backup of the whole cluster at one timestamp and a restore into an unused database. Three state spaces joined only by part contents and the manifest: the cut at T under 2PC, clock skew, rowid allocation and online index DDL (`q12_backup_cut`); parts and the manifest under two drivers, a Split, late PUTs and deletion (`q12_backup_store`); the restore under a crashing driver, a reading client and a deleted backup (`q12_restore`) | 140,833 (`q12_backup_cut`) / 344,024 (`q12_backup_store`) / 2,210 (`q12_restore`) |
 
-## The 248 checks
+## The 269 checks
 
-`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 248 checks, and all must pass:
+`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 269 checks, and all must pass:
 
 | Kind | Count | Passes when |
 |---|---|---|
-| green | 29 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
-| red | 139 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 135 variants: four are checked against two invariants each |
-| witness | 53 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
-| test | 27 | `quint test` passes the deterministic scenarios written in a model |
+| green | 31 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
+| red | 149 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 145 variants: four are checked against two invariants each |
+| witness | 60 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
+| test | 29 | `quint test` passes the deterministic scenarios written in a model |
 
-So 221 of the checks are TLC runs and 27 are `quint test` runs. A full run of the 217 checks before Q12 took 8 min 56 s
-on 16 cores inside `scripts/check.sh` (2026-12-16); the 31 checks of Q12 run in a lane of their own and take about
-4 minutes alone. `specs/README.md` records 6 min 49 s on 16 cores for an earlier run, measured while
-other work ran.
+So 240 of the checks are TLC runs and 29 are `quint test` runs. A full run of the 217 checks before `q3b` and `q12` took
+8 min 56 s on 16 cores inside `scripts/check.sh` (2026-12-16). Alone, the 31 checks of `q12` take about 4 minutes and the 21 of
+`q3b` 5 min 49 s, one after the other on a loaded machine. `specs/README.md` records 6 min 49 s on 16 cores for an earlier
+run, measured while other work ran.
 
-## Red variants with a fault switch (96)
+## Red variants with a fault switch (106)
 
 The switch is a field of a `…Faults` interface:
 
@@ -62,6 +63,8 @@ The switch is a field of a `…Faults` interface:
 - `MppFaults`: `src/mpp/exchange.ts`
 - `UnitFaults`: `src/exec/unit-retry.ts`
 - `BackupFaults`: `src/backup/format.ts`
+- `MetaAlarmFaults`: `src/meta/meta-alarm.ts`
+- `SplitPolicyFaults`: `src/split/split-policy.ts`
 
 The tests are in `packages/cf-d-infinity/test/`. The test name is the vitest case that replays the counterexample with
 the switch on and off.
@@ -95,6 +98,16 @@ the switch on and off.
 | `q3_red_no_clock_inherit` | `historyAndClockPreserved` | `noClockInherit` (Region) | `q3-q7-split-replays` › `Q3 の故障スイッチ` › `noClockInherit=…` |
 | `q3_red_no_history_sst` | `historyAndClockPreserved` | `noHistorySst` (Storage) | `q3-q7-split-replays` › `Q3 の故障スイッチ` › `noHistorySst=…` |
 | `q3_red_duplicate_split` | `singleOwner` | `duplicateSplit` (Region, Meta) | `q3-q7-split-replays` › `Q3 の故障スイッチ` › `duplicateSplit=…` |
+| `q3b_red_rewish_resets_backoff` | `noSpin` | `rewishResetsBackoff` (Meta) | `q3b-split-trigger-replays` › `Q3b の故障スイッチ` › `rewishResetsBackoff=…` |
+| `q3b_red_yield_not_counted` | `noSpin` | `yieldNotCounted` (MetaAlarm) | `q3b-split-trigger-replays` › `Q3b の故障スイッチ` › `yieldNotCounted=…` |
+| `q3b_red_alarm_ignores_waiting_ddl` | `ddlNotStarved` | `autoSplitIgnoresDdl` (MetaAlarm) | `q3b-split-trigger-replays` › `Q3b の故障スイッチ` › `autoSplitIgnoresDdl=…` |
+| `q3b_red_keep_wish_of_retired` | `noStaleWish` | `keepWishOfRetired` (Meta) | `q3b-split-trigger-replays` › `Q3b の故障スイッチ` › `keepWishOfRetired=…` |
+| `q3b_red_wish_does_not_arm` | `alarmOnTime` | `wishDoesNotArm` (MetaAlarm) | `q3b-split-trigger-replays` › `Q3b の故障スイッチ` › `wishDoesNotArm=…` |
+| `q3b_red_alarm_stays_late` | `alarmOnTime` | `alarmStaysLate` (MetaAlarm) | `q3b-split-trigger-replays` › `Q3b の故障スイッチ` › `alarmStaysLate=…` |
+| `q3b_red_resume_without_recover` | `deadSplitRecovered` | `autoSplitSkipsRecover` (MetaAlarm) | `q3b-split-trigger-replays` › `Q3b の故障スイッチ` › `autoSplitSkipsRecover=…` |
+| `q3b_red_operator_retries_same_id` | `operatorOnce` | `operatorRetriesSameId` (Meta) | `q3b-split-trigger-replays` › `Q3b の故障スイッチ` › `operatorRetriesSameId=…` |
+| `q3b_red_trigger_on_total_only` | `noSplitBelowFloor` | `wishOnTotalOnly` (SplitPolicy) | `q3b-split-trigger-replays` › `Q3b の故障スイッチ` › `wishOnTotalOnly=…` |
+| `q3b_red_border_at_edge` | `childrenSmaller` | `splitAtFirstKey` (SplitPolicy) | `q3b-split-trigger-replays` › `Q3b の故障スイッチ` › `splitAtFirstKey=…` |
 | `q4_red_skip_delete_only` | `publicIndexExact` | `skipDeleteOnly` (Meta) | `q4-f1-online-ddl-replays` › `Q4 の故障スイッチ` › `skipDeleteOnly=… (global / local)` |
 | `q4_red_two_step_epoch_drift` | `f1WindowSafe`, `publicIndexExact` | `twoStepEpochDrift` (Meta, Ddl, Region) | `q4-f1-online-ddl-replays` › `Q4 の故障スイッチ` › `twoStepEpochDrift=… (global / local)` |
 | `q4_red_backfill_clobbers_delete` | `publicIndexExact` | `backfillClobbersDelete` (Storage) | `q4-f1-online-ddl-replays` › `Q4 の故障スイッチ` › `backfillClobbersDelete=… (global / local)` |
@@ -232,6 +245,7 @@ load. These are not replays of a counterexample. They confirm that a randomized 
 | Checker | Switches it must catch |
 |---|---|
 | `split-chaos` | `noHistorySst`, `cutoverWithIntent` (also with the transfers made by triggers) |
+| `auto-split-chaos` (automatic splits under DML, staged DDL, `CREATE TABLE … AS SELECT`, online index builds, restarts and lost alarm runs; every table and index compared with SQLite) | `cutoverWithIntent` |
 | `online-ddl-chaos` | `twoStepEpochDrift`, `backfillClobbersDelete`; with triggers, generated columns, expression and partial indexes and column changes: `backfillClobbersDelete`, `lostConcurrentWrite` |
 | `q4-unique-online-replays` (chaos) | `uniqueBackfillMissesDup` |
 | `q6-q8-mpp-replays` (chaos) | `skipUnflushedTail`, `tombstoneIgnoredInMerge`, `doubleCountRetry` |
@@ -249,7 +263,7 @@ checked by the replays above and not by `elle-kv`.
 ## Running them
 
 ```sh
-cd specs && ./check.sh                                    # all 248 model checks (Quint 0.33.1, JDK 21)
+cd specs && ./check.sh                                    # all 269 model checks (Quint 0.33.1, JDK 21)
 cd packages/cf-d-infinity
 npx vitest run test/q1-q2-replays.test.ts                 # one replay file
 npx vitest run test/q3-q7-split-replays.test.ts -t "Q3"   # one model's switches

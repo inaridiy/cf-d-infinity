@@ -973,19 +973,19 @@ describe("MetaDO のアラーム", () => {
     expect(JSON.stringify(plan)).toMatch(/t_v/);
   });
 
-  it("未決定の Split は猶予の後に中止し、MetaDO の再起動の後も片付ける", async () => {
-    const c = cloud({ metaAlarm: { splitGraceMs: 60_000 } });
+  it("未決定の Split は次のアラームが猶予なしに中止し、MetaDO の再起動の後も片付ける", async () => {
+    // Split を始めるのは MetaDO のアラームだけなので、アラームが始まったときに決着していない Split は、消えた調整役のもの (Q3b)。
+    const c = cloud();
     const db = c.d1();
     await seedRows(c, db, 32);
     const r0 = c.routes[0]!;
     await c.go(() => c.meta.reserveSplit("orphan-split", "r0", r0.routeEpoch, simDataKey(32), "orphan-L", "orphan-R"));
     expect(c.alarmOf("meta", "meta")).not.toBeNull();
-    await c.wait(30_000);
+    await c.wait(5_000);
     expect(await c.go(() => c.meta.unfinishedSplits())).toHaveLength(1);
-    const early = c.reportsOf<MetaAlarmReport>("meta", "meta");
-    expect(early.some((r) => r.splits.waiting === 1)).toBe(true);
     c.restart("meta", "meta");
-    await c.wait(120_000);
+    await c.wait(30_000);
+    expect(c.reportsOf<MetaAlarmReport>("meta", "meta").some((r) => r.splits.settled === 1)).toBe(true);
     expect(await c.go(() => c.meta.unfinishedSplits())).toEqual([]);
     expect((await c.go(() => c.meta.routes())).map((r) => r.regionId)).toEqual(["r0", "r1", "r2", "r3"]);
     expect(await c.go(() => db.prepare("SELECT count(*) AS n FROM t").first("n"))).toBe(32);

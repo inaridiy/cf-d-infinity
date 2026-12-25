@@ -8,6 +8,7 @@ import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
 import { sleep } from "../src/runtime";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
+import { scanRegionStats } from "../src/split/region-probe";
 import { SimCluster } from "./sim/sim-cluster";
 
 const SIZES = (process.env.BACKUP_MEASURE ?? "").split(",").filter(Boolean).map(Number);
@@ -83,7 +84,8 @@ describe.skipIf(!SIZES.length)("バックアップと復元の量", () => {
       if (at % 20_000 === 0) for (const { regionId } of c.meta.routes()) await c.maintain(regionId, { sst: false, retentionMs: 0, pins: [] });
     }
     const seedMs = performance.now() - t0;
-    const live = c.meta.routes().map((r) => c.region(r.regionId).storageStats().liveBytes);
+    const live: number[] = [];
+    for (const { regionId } of c.meta.routes()) live.push((await scanRegionStats(c.rpc, regionId)).liveBytes);
     const out: Record<string, unknown> = { size, rows, seedMs: Math.round(seedMs), regions: live.length, liveMB: live.map((b) => +(b / MB).toFixed(1)) };
 
     // .sst の無い Region から取る (最初のバックアップ)。写す実行が .sst を作る。
@@ -104,7 +106,9 @@ describe.skipIf(!SIZES.length)("バックアップと復元の量", () => {
     const before = counts(target);
     const start = performance.now();
     const restored = await target.run(target.restorer({}, { executor }).restore("warm"));
-    out.restore = { ms: Math.round(performance.now() - start), regions: restored.regions, ...m, heapPeakMB: +(m.heapPeak / MB).toFixed(1), buffersPeakMB: +(m.buffersPeak / MB).toFixed(1), ...delta(target, before) };
+    const ms = Math.round(performance.now() - start);
+    const databaseMB = target.meta.routes().map((r) => +((target.region(r.regionId).storageStats().databaseBytes ?? 0) / MB).toFixed(1));
+    out.restore = { ms, regions: restored.regions, databaseMB, ...m, heapPeakMB: +(m.heapPeak / MB).toFixed(1), buffersPeakMB: +(m.buffersPeak / MB).toFixed(1), ...delta(target, before) };
     const check = await new SqlEngine(target.newWorker()).run("SELECT count(*), count(DISTINCT a) FROM big");
     expect(check.rows[0]![0]).toEqual({ tag: "int", value: BigInt(rows) });
     console.log("MEASURE " + JSON.stringify(out));

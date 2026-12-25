@@ -2,6 +2,7 @@
 
 v2 (`TiKV-DO + TiFlash-R2`) の中核分散プロトコルを、実装に先立って形式検証する (AGENTS.md 規則 3)。
 v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋複合モデル 1 本（および分析 MPP モデル 1 本、取引内 DDL のモデル 1 本）に整理する。
+`q3b_split_trigger.qnt` は、自動 Split を誰がいつ始めるかのモデル。
 
 | モデル | 対象 | 状態 |
 |---|---|---|
@@ -12,6 +13,7 @@ v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋�
 | `q2d_fifo_lock_queue.qnt` | 正規キー昇順の有界 FIFO 揮発ロックキュー (デッドロック不在・`lockFloorTs` 引き渡し・TTL 失効・確定/中止/Split 時のゼロリーク解放) | 検査対象 |
 | `q2e_known_input_unit_retry.qnt` | 入力が全て手元にある仕事 (自動確定の 1 文・D1 の batch・1 つの要求の中の `BEGIN … COMMIT`) のやり直し。ちょうど 1 回の適用、覚えたロックのキーの累積、接続の状態、オンライン DDL の続き (`q2e_online_ddl`)、やり直してよい範囲の境目 (`q2e_boundary`)。待機列・TTL・Split は Q2d に任せる | 検査対象 |
 | `q3_split_lr_cutover.qnt` | `P → L, R` ページに分けた `.sst` の書き出し ＋ R2 事前水和 ＋ `seq` 追従 ＋ Drain ＋ `MetaDO` 2相 `SPLIT_COMMIT / SPLIT_ABORT` | Phase 0・3 検査対象 |
+| `q3b_split_trigger.qnt` | Split を「誰が、いつ、始めるか」: Region の希望と運用者の希望、MetaDO のアラームの中の調整役とその消失、アラームの時刻、DDL との待ち合いと譲り、分割できない Region、分割が分割を呼ばないための下限。Split の手順は Q3 のまま | 検査対象 |
 | `q4_f1_online_ddl.qnt` | 不変 ID カタログ ＋ F1 式 4 段階オンライン DDL ＋ backfill の取消 ＋ 外した索引と落とした表の掃除 ＋ 一意索引および部分一意索引のオンライン作成 (非一意の部分索引は `p=false` を「索引から見て行なし」と読めば `ddl` に帰着する) | Phase 2・3 検査対象 |
 | `q5_unique_secondary_kv.qnt` | 統一キー空間 (`d/`・`g/`・`u/`) におけるセカンダリ／クロス Region `UNIQUE` 索引および部分一意索引 | Phase 2 検査対象 |
 | `q6_r2_snapshot_mpp.qnt` | R2 `.sst` (ページに分けた書き出しを含む) + `.wal` + 未フラッシュ `seq` 末尾の共通スナップショットと GC 非干渉 | Phase 3 検査対象 |
@@ -40,7 +42,7 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 - **test** は `quint test` で各モデル内の決定的な実行列を検査する。検査器の異常終了、反例の欠落、
   テスト 0 件はいずれも失敗となる。
 - Q2、Q7 と Q8、Q4 と Q9、Q10 と Q11、Q12 の 5 組は、残りのモデルと並行して検査し、結果を最後に表示する。
-  全 248 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測。Q12 の 31 件だけなら 4 分ほど)。JVM が使うメモリは合計で最大 10 GB ほどになる。
+  全 269 件は 16 コアで実行する (以前の全 108 件は 6 分 49 秒、他の作業と並行し負荷平均 23 で実測。Q12 の 31 件だけなら 4 分ほど)。JVM が使うメモリは合計で最大 10 GB ほどになる。
 
 全探索の状態数と TLC の実行時間は次のとおり。時間は、上の全件検査の中で他の組と並行して測った。
 
@@ -50,6 +52,8 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 | `q1_bounded_erasure` | 4,682 | 1.0 秒 |
 | `q2_txdo_2pc_serializable` | 5,895,033 | 154.6 秒 |
 | `q3_split_lr_cutover` | 43,401 | 3.0 秒 |
+| `q3b_split_trigger` | 1,213,617 | 20.8 秒 (単独で、他の作業と並行して実測) |
+| `q3b_second_generation` | 1,240,392 | 18.5 秒 (同上) |
 | `q4_f1_online_ddl` | 182,908 | 9.5 秒 |
 | `q4_drop_table_sweep` | 14,252 | 3.2 秒 |
 | `q4_unique_index` | 97,383 | 3.2 秒 |
@@ -220,6 +224,74 @@ MetaDO が経路を公開する。親への通知は遅れてよい。`safe` の
   確定が漏れる。`.sst` と WAL の両方にある版は、キーと時刻が同じなので 1 つとみなす。
 - **子の `lowWater` は、最後のページを写した時点の値にする。** 最初のページの値を使うと、途中で GC された旧版を、
   まだ読めるものとして扱う。
+
+### Q3b — I3、Split を誰がいつ始めるか
+
+Split の手順 (Q3) は変えない。ここでは 1 つの Split を `reserved → draining → frozen → ready → committed → 通知` の粗い段の列として扱い、
+「誰が、いつ、始めるか」だけを調べる。数字の根拠は `packages/cf-d-infinity/scripts/measure-split.mjs` の測定。
+
+- **始めるのは MetaDO のアラームだけ。** きっかけは 2 種類の希望で、どちらも MetaDO に記録される。
+  - **Region の希望。** 保守が自分の大きさを見て、条件を満たせば送る。Region は自分では分割しない。希望は遅れても、何度届いても
+    よい。失敗すれば間を置いてやり直し、`maxTries` 回で冷却に入る。冷却が明ければ MetaDO が自分でやり直す (止まっている Region は
+    保守が動かないので、送り直しに頼らない)。
+  - **運用者の `splitRegion`。** 呼んだ側の `splitId` を持ち、閾値・下限・冷却を通らない。試すのは 1 度だけで、結果 (確定か、理由つきの
+    中止) は `splitId` で残る。同じ `splitId` で呼び直せば同じ結果が返る。
+- **アラーム**は、(1) 自分の残した Split を片付け、(2) 希望を 1 つ選んで、アラームの実行の中で調整役を動かす。調整役はどの段でも
+  消え得る。同じ DO のアラームは重ならないので、アラームが始まったときに決着していない Split は、消えた調整役のものと決まる。
+  始める者が 1 人で、片付けが先なので、同じ Region の Split が 2 つ予約される道は無い (それでも重なれば Q3 の `reserveSplit` が断る)。
+- **アラームの時刻**は、すぐ < 失敗の後の待ち < 冷却 < 予約なし の 4 段で表す。
+- **非オンライン DDL** (取引の中の DDL を含む) は、予約中の Split があれば待つ。DDL の予約中は Split を始めない (どちらも前からの
+  `MetaKernel` のまま)。足したのは 2 つ: 待っている DDL があればアラームは新しい Split を始めず (費用が無いので数えない)、Drain に
+  入る前の Split は DDL に譲って中止する (書き出しを捨てるので、1 回の試行に数える)。DDL が待つのは、既に Drain に入った 1 つの
+  切替の間だけになる。待っていた DDL が諦める筋もある。
+- **オンライン DDL** (索引の作成) は Split と排他にしない。親が書込を断る間だけ、段を進めるのを待つ。
+
+大きさは「行数 × 1 行の重さ + 履歴」で表す。`T = 4` が物理の大きさ (`databaseBytes`) の閾値、`F = 3` が生きた行の大きさの下限。
+分割は、内側のどこかで行を 2 つに分け、履歴はどちらの子にも偏り得る。最初の Region は、1 つの大きい行 (内側のキーがない)、履歴だけで
+閾値を超える Region、下限ちょうど、閾値ちょうどの 5 通り。`q3b_second_generation` は閾値を大きく超えた Region から始め、子の分割までを
+調べる (運用者の希望とオンライン DDL は除く)。全探索は **1,213,617 状態** と **1,240,392 状態**。
+
+検査する性質。
+
+- `routesExact`: 経路は、どの時点でもキー空間をちょうど 1 度ずつ覆う。
+- `noSpin`: 1 つの Region が捨てる書き出しは、冷却が明けるまで `maxTries` 回まで。理由 (失敗・調整役の消失・DDL への譲り) に依らず、
+  同じ希望が何度届いても増えない。
+- `ddlNotStarved`: 待っている DDL を、Split は追い越さない。
+- `wishSettled` (`noStaleWish`・`alarmOnTime`・`noOrphanFreeze`・`deadSplitRecovered`): 希望は、分割されるか、理由 (退役した・縮んだ・
+  内側のキーがない・失敗を重ねた) を残して捨てられる。アラームは、残っている仕事の最も早い期限より遅くない。読み書きを断っている
+  Region には、決着していない Split が必ずある。自分の残した Split は、次のアラームが片付ける。
+- `operatorOnce`: 運用者の 1 つの希望は 1 度しか試さず、決着した結果は変わらない。
+- `noEndlessSplit` (`noSplitBelowFloor`・`childrenSmaller`): 生きた行が下限に足りない Region は分割しない。どの子の生きた行も、
+  育つまでは親より少ない。
+
+進捗 (いつか分割される) は、手数の上限を置かない安全性に言い換えて調べている。永久に配送されない実行での進捗は、この検査では
+保証しない。`noServedAfterCrash`・`noDdlWaitsCutover`・`noOperatorCommit`・`noOperatorAbortInCooldown`・`noCooldownAlarm`・
+`noOnlineAcrossSplit`・`noSecondSplit` は、調整役の消失の後のやり直し、切替を待つ DDL、運用者の希望の確定と中止、冷却の時刻に置いた
+アラーム、索引の作成をまたぐ公開、子の分割に、それぞれ到達できることを確かめる。
+
+**子の大きさ。** モデルは「半分」を仮定しない。実装 (`src/split/boundary.ts`) は、どちらの子も生きた大きさ (行 + TOAST) の 10% 以上を
+持つ範囲から、半分に最も近い slot の頭を選ぶ。だから子は親の 90% 以下で、割り続けても `log(全体 / F) / log(1 / 0.9)` 世代ほどで
+終わる。普通は半分に近いので、親の生きた大きさが `T` 未満だった子は `F` に届かない。1 つの slot が大きいと、子は半分から最大で
+その slot の分だけずれ、`F` を超えた子は、物理の大きさが `T` に達すればもう 1 度割れる。
+
+実装への条件:
+
+1. **希望の条件は 3 つとも要る。** `databaseBytes ≥ T`、生きた大きさ (`liveBytes + overflowBytes`) `≥ F`、内側の分割キーがある。
+   `databaseBytes` だけで決めると、履歴や未回収の WAL だけで大きく見える Region が、1 行ずつになるまで割れる (`q3b_red_trigger_on_total_only`)。
+2. **分割キーは、どちらの子も空にしない。** 片方の子が親の全てを持つ分割は、何も減らさずに繰り返される (`q3b_red_border_at_edge`)。
+3. **アラームは、始める直前に同じ条件を Region に確かめ直す。** 希望の後に縮んだか、内側のキーがなくなっていれば、理由を残して捨てる。
+4. **同じ希望は、試行の数も待ちも変えない** (`q3b_red_rewish_resets_backoff`)。
+5. **書き出しを捨てたら、理由に依らず 1 回に数える。** DDL に譲った回を数えないと、DDL が続く限り書き出しを捨て続ける
+   (`q3b_red_yield_not_counted`)。
+6. **希望の記録はアラームを予約する** (`q3b_red_wish_does_not_arm`)。調整役を動かす前にも、次のアラームを予約しておく。
+7. **仕事を受けたら、既にある予約が期限より遅ければ前へ動かす。** 予約が 1 つあれば時刻に依らず戻る作りだと、冷却の 1 時間先の
+   予約の陰で、新しい希望・運用者の要求・途中のオンライン DDL が眠る (`q3b_red_alarm_stays_late`)。期限は、全ての種類の仕事を
+   1 つの関数で数える。
+8. **経路の公開は親の希望を消し、経路にない Region の希望は受け取らない** (`q3b_red_keep_wish_of_retired`)。
+9. **アラームは、希望より先に、自分の残した Split を片付ける** (`q3b_red_resume_without_recover`)。未決定なら `SPLIT_ABORT` を経て親を
+   再開させ、決定済みなら通知を配り直す (`SplitCoordinator.recover`)。
+10. **待っている DDL があれば、アラームは始めず、Drain の前の Split は譲る** (`q3b_red_alarm_ignores_waiting_ddl`)。
+11. **運用者の希望は 1 度だけ試し、同じ `splitId` の呼び直しでは開き直さない** (`q3b_red_operator_retries_same_id`)。
 
 ### Q4 — I4、MetaDO の epoch と Worker の版
 
@@ -772,6 +844,16 @@ B(1) は `deleteBackup` で 1 つずつ消されることがあり、B(2) は同
 | `q3_red_fuzzy_sst_undo_first` | `historyAndClockPreserved` | 旧版のページを最新版より先に書き出し、その間に上書きされた版を失う |
 | `q3_red_fuzzy_sst_first_low_water` | `historyAndClockPreserved` | 子の `lowWater` に最初のページの値を使い、途中で GC された旧版を読めるものとして扱う |
 | `q3_red_fuzzy_sst_wrong_start_seq` | `historyAndClockPreserved` | 最後のページの `seq` から再生し、写し終えたキーへの確定を失う |
+| `q3b_red_rewish_resets_backoff` | `noSpin` | 同じ希望が届くたびに、試行の数と待ちを最初に戻す |
+| `q3b_red_yield_not_counted` | `noSpin` | DDL に譲って書き出しを捨てた回を、試行に数えない |
+| `q3b_red_alarm_ignores_waiting_ddl` | `ddlNotStarved` | DDL が待っていても次の Split を始め、Drain の前でも譲らない |
+| `q3b_red_keep_wish_of_retired` | `noStaleWish` | 経路の公開で親の希望を消さず、経路にない Region の希望も受け取る |
+| `q3b_red_wish_does_not_arm` | `alarmOnTime` | 希望を記録してもアラームを予約しない |
+| `q3b_red_alarm_stays_late` | `alarmOnTime` | 予約が 1 つでもあれば、その時刻に依らず、仕事を受けても予約を見直さない |
+| `q3b_red_resume_without_recover` | `deadSplitRecovered` | 調整役が消えた後のアラームが、自分の残した Split を片付けずに希望へ進む |
+| `q3b_red_operator_retries_same_id` | `operatorOnce` | 中止で決着した運用者の希望を、同じ `splitId` の呼び直しでもう一度開く |
+| `q3b_red_trigger_on_total_only` | `noSplitBelowFloor` | 生きた行の下限を見ず、物理の大きさだけで望み、始める |
+| `q3b_red_border_at_edge` | `childrenSmaller` | 分割キーを最初の行の手前に置き、片方の子が親の全てを持つ |
 | `q4_red_skip_delete_only` | `publicIndexExact` | `absent` から `write_only` に直接進み、旧版の DELETE が索引を残す |
 | `q4_red_two_step_epoch_drift` | `f1WindowSafe`、`publicIndexExact` | 旧 epoch の保持者を待たずに次の版を公開 |
 | `q4_red_backfill_clobbers_delete` | `publicIndexExact` | S より新しい墓標を無視して書き戻す |

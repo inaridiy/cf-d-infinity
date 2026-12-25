@@ -22,9 +22,11 @@ import { BackupDriver, type BackupOptions } from "../backup/backup";
 import { RestoreDriver, type RestoreOptions, type RestoreServices } from "../backup/restore";
 import { bytesToHex } from "../codec/key";
 import type { RegionDescriptor } from "../contracts/phase1";
-import { ConflictError, UnsupportedError } from "../errors";
-import { systemRuntime, type Runtime } from "../runtime";
-import { SplitCoordinator } from "../split/split-coordinator";
+import { ConflictError, NotOwnerError, UnsupportedError } from "../errors";
+import type { SplitRequest } from "../meta/meta-kernel";
+import { sleep, systemRuntime, type Runtime } from "../runtime";
+import { scanRegionStats } from "../split/region-probe";
+import { SplitYieldError } from "../split/split-policy";
 import { drainPool } from "../txn/fan-out";
 import { DistributedTxnClient } from "../txn/txn-client";
 import { WorkerCache } from "../txn/worker-cache";
@@ -37,9 +39,8 @@ import {
   doNamePrefixOf,
   locationHintOf,
   provisionOverStubs,
-  r2KeyPrefixOf,
   servicesFromEnv,
-  splitServicesFromEnv,
+  splitThresholdBytesOf,
   transportOptionsFromEnv,
   type DinfEnv,
   type DinfServices,
@@ -174,20 +175,28 @@ export class DinfDatabase extends WorkerEntrypoint<DinfEnv> {
     });
   }
   /**
-   * 現在の全 Region の行数・容量・推奨分割キーの統計を返す (Service Binding 運用観測 API)。
-   * fast=true のときは DO SQLite の行走査を行わず databaseBytes のみを O(1) で取得する。
-   * 同時 Region RPC 数は最大 4 に制限する。
+   * 現在の全 Region の行数・容量・推奨分割キーの統計と、分割の希望の状態を返す (Service Binding 運用観測 API)。
+   * fast=true のときは DO SQLite の行走査を行わず databaseBytes のみを O(1) で取得する。そうでなければ、行数とバイト数を
+   * ページに分けて数える (1 回の呼び出しで Region を長く止めない。数は一時点のものではない)。
+   * 同時に数える Region は最大 4 つ。
    */
   regions(opts?: { readonly fast?: boolean }): Promise<Envelope<WireRegionStats[]>> {
     return enveloped(async () => {
       const iso = isolateFor(this.env);
       const routes = await iso.services.meta.routes();
+      const wishes = new Map((await iso.services.meta.splitWishes()).map((w) => [w.regionId, w]));
       const out: WireRegionStats[] = new Array(routes.length);
       await drainPool(
         routes.map((route, idx) => ({ route, idx })),
         4,
         async ({ route, idx }) => {
-          const s = await iso.services.rpc(route.regionId, "storageStats", opts);
+          const s = opts?.fast
+            ? {
+                ...(await iso.services.rpc(route.regionId, "storageStats")),
+                liveRows: 0, liveBytes: 0, overflowChunks: 0, overflowBytes: 0, tombstones: 0, suggestedSplitKey: null,
+              }
+            : await scanRegionStats(iso.services.rpc, route.regionId);
+          const wish = wishes.get(route.regionId);
           out[idx] = {
             ...wireRouteOf(route),
             lifecycle: s.lifecycle,
@@ -201,6 +210,7 @@ export class DinfDatabase extends WorkerEntrypoint<DinfEnv> {
             activeGenerations: s.activeGenerations,
             databaseBytes: s.databaseBytes,
             suggestedSplitKeyHex: s.suggestedSplitKey ? bytesToHex(s.suggestedSplitKey) : null,
+            ...(wish ? { split: { state: wish.state, tries: wish.tries, reason: wish.reason, nextAtMs: wish.notBeforeMs } } : {}),
           };
         },
       );
@@ -210,6 +220,10 @@ export class DinfDatabase extends WorkerEntrypoint<DinfEnv> {
   /**
    * 指定 Region を無停止 Split (P -> L, R) する (Service Binding 運用 Split API)。
    * splitKeyHex を省略した場合は Region のバイト重み中央値キーを自動採用する。
+   *
+   * Split を始めるのは MetaDO のアラームだけ (Q3b)。ここでは希望を記録し、決着するまで待つ。閾値・下限・冷却は通らず、1 度だけ
+   * 試す。同じ splitId で呼び直せば同じ結果が返り、呼んだ側が途中で消えても分割は最後まで進む。待っている DDL に譲って中止
+   * した場合は、取り直せる誤り (SQLITE_BUSY) を返す。新しい splitId で呼び直すこと。
    */
   splitRegion(
     regionId: string,
@@ -218,25 +232,18 @@ export class DinfDatabase extends WorkerEntrypoint<DinfEnv> {
   ): Promise<Envelope<{ readonly left: WireRegionRoute; readonly right: WireRegionRoute }>> {
     return enveloped(async () => {
       const iso = isolateFor(this.env);
-      let splitKey: Uint8Array;
-      if (splitKeyHex !== undefined) {
-        splitKey = parseStrictHexKey(splitKeyHex);
-      } else {
-        const stats = await iso.services.rpc(regionId, "storageStats");
-        if (!stats.suggestedSplitKey) {
-          throw new ConflictError(`region ${regionId} has no interior split key`);
-        }
-        splitKey = stats.suggestedSplitKey;
+      const { meta } = iso.services;
+      const id = splitId ?? iso.runtime.uuid();
+      const splitKey = splitKeyHex !== undefined ? parseStrictHexKey(splitKeyHex) : null;
+      let request = await meta.requestSplit(id, regionId, splitKey);
+      for (let attempt = 0; request.state === "open"; attempt++) {
+        await sleep(iso.runtime, Math.min(250, 25 * 2 ** Math.min(attempt, 4)));
+        request = (await meta.splitRequest(id)) ?? request;
       }
-      const r2 = cloudflareR2(this.env.DINF_R2, {
-        runtime: iso.runtime,
-        keyPrefix: r2KeyPrefixOf(this.env),
-      });
-      const coordinator = new SplitCoordinator(splitServicesFromEnv(this.env, iso.services, r2));
-      const { left, right } = await coordinator.splitRegion(regionId, splitKey, splitId);
+      if (request.state !== "committed" || !request.left || !request.right) throw splitRequestError(request);
       const stale = await iso.cache.routes.get().catch(() => undefined);
       if (stale) await iso.cache.routes.renew(stale).catch(() => undefined);
-      return { left: wireRouteOf(left), right: wireRouteOf(right) };
+      return { left: wireRouteOf(request.left), right: wireRouteOf(request.right) };
     });
   }
   /**
@@ -259,11 +266,25 @@ export class DinfDatabase extends WorkerEntrypoint<DinfEnv> {
    * このデータベースへの他の要求は DINF_RESTORING の誤りになる。途中で止まったら、同じ id で呼び直せば続きを進める。
    */
   restore(id: string, opts?: RestoreOptions): Promise<Envelope<WireRestoreResult>> {
-    return enveloped(() => new RestoreDriver(backupServicesFromEnv(this.env, isolateFor(this.env)), opts).restore(id));
+    return enveloped(() =>
+      new RestoreDriver(backupServicesFromEnv(this.env, isolateFor(this.env)), { splitThresholdBytes: splitThresholdBytesOf(this.env), ...opts }).restore(id),
+    );
   }
   override fetch(request: Request): Promise<Response> {
     return handleDinfRequest(request, this.env);
   }
+}
+
+/** 中止で決着した希望の理由を、調整役が投げた誤りと同じ型と文面に戻す。 */
+function splitRequestError(request: SplitRequest): Error {
+  const { name, message } = request.error ?? { name: "ConflictError", message: "conflict: split aborted" };
+  if (name === "ConflictError") return new ConflictError(message.replace(/^conflict: /, ""));
+  if (name === "NotOwnerError") return new NotOwnerError(request.regionId, 0, message);
+  if (name === "RangeError") return new RangeError(message);
+  if (name === "SplitYieldError") return new SplitYieldError(request.regionId);
+  const e = new Error(message);
+  e.name = name;
+  return e;
 }
 
 function wireRouteOf(r: RegionDescriptor): WireRegionRoute {

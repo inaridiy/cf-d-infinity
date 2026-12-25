@@ -17,6 +17,8 @@ import { ConflictError, NotOwnerError, SqlError } from "../errors";
 import type { RestoreRecord } from "../meta/meta-kernel";
 import type { ChildOrigin } from "../region/region-kernel";
 import { sleep } from "../runtime";
+import { nearestBoundary } from "../split/boundary";
+import { DEFAULT_SPLIT_THRESHOLD_BYTES } from "../split/split-policy";
 import { drainPool, MAX_REGION_CONCURRENCY } from "../txn/fan-out";
 import { deliver } from "../txn/txdo";
 import type { BackupServices } from "./backup";
@@ -27,9 +29,10 @@ export interface RestoreServices extends BackupServices {
   provision(child: RegionDescriptor, origin: ChildOrigin): Promise<void>;
 }
 export interface RestoreOptions {
-  /** 復元先の Region の数。省けば、部品の大きさの合計を regionBytes で割って決める。 */
+  /** 復元先の Region の数。省けば、部品の大きさの合計を、Region 1 つの目安の大きさで割って決める。 */
   readonly regions?: number;
-  readonly regionBytes?: number;
+  /** 復元先の自動 Split の閾値 (0 は自動 Split なし)。Region の目安の大きさはこの半分。省けば既定の閾値。 */
+  readonly splitThresholdBytes?: number;
   /** 1 回の実行に渡す部品の数。 */
   readonly taskParts?: number;
   readonly maxTaskAttempts?: number;
@@ -41,28 +44,43 @@ export interface RestoreResult {
   readonly rows: number;
   readonly bytes: number;
 }
-/** Region 1 つに入れる部品の大きさの目安。 */
-export const DEFAULT_RESTORE_REGION_BYTES = 1 << 30;
 const DEFAULT_TASK_PARTS = 64;
+/** 頼める Region の数の上限。 */
 const MAX_RESTORE_REGIONS = 4096;
+/** 数を省いたときの上限。進行役が Region ごとに出す数回の要求が、1 回の呼び出しの上限 (既定 10,000) に収まる。 */
+const MAX_DEFAULT_RESTORE_REGIONS = 1024;
+/** 境を slot の頭に寄せるために、Region の大きさが目安からずれてよい割合。 */
+const BORDER_SLACK = 0.4;
 
 /**
- * 復元先の Region の区間を、部品の大きさが均等になるように決める。境界は部品の境目に置く。境目が足りなければ、
- * Region の数は頼まれた数より少なくなる。
+ * 復元先の Region の区間を、部品の大きさが均等になるように決める。境目は分割キーと同じ関数で選ぶ (nearestBoundary): 目標の位置の
+ * 近くに slot の頭があれば、そこに置く。部品の境目は 4 MiB ごとの行のキーなので、そのまま使うと必ず slot の途中になり、戻した表の
+ * 走査を Coprocessor に渡せなくなる。境目が部品の途中に来れば、両側の Region がその部品を読み、自分の区間の行だけを入れる。
+ *
+ * 数を省けば、1 つの Region が自動 Split の閾値の半分ほどになる数にする。戻した直後の Region が閾値を超えると、すぐに分割が続く。
+ * 境目に使えるキーが足りなければ、Region の数は少なくなる。
  */
-export function planRestoreLayout(parts: readonly BackupPart[], regions?: number, regionBytes = DEFAULT_RESTORE_REGION_BYTES): KeySpan[] {
+export function planRestoreLayout(parts: readonly BackupPart[], regions?: number, splitThresholdBytes = DEFAULT_SPLIT_THRESHOLD_BYTES): KeySpan[] {
   const total = parts.reduce((n, p) => n + p.bytes, 0);
-  const wanted = regions ?? Math.max(1, Math.ceil(total / regionBytes));
+  const regionBytes = (splitThresholdBytes || DEFAULT_SPLIT_THRESHOLD_BYTES) / 2;
+  const wanted = regions ?? Math.min(MAX_DEFAULT_RESTORE_REGIONS, Math.max(1, Math.ceil(total / regionBytes)));
   if (!Number.isSafeInteger(wanted) || wanted < 1 || wanted > MAX_RESTORE_REGIONS)
     throw new RangeError(`regions must be an integer from 1 to ${MAX_RESTORE_REGIONS}`);
-  const borders: Uint8Array[] = [];
   let before = 0;
-  for (const p of parts) {
-    // この部品の手前で切ると、手前の量が次の目標に届くか。
-    if (before > 0 && borders.length < wanted - 1 && before >= ((borders.length + 1) * total) / wanted) borders.push(hexToBytes(p.start));
+  const marks = parts.map((p) => {
+    const mark = { key: hexToBytes(p.start), before };
     before += p.bytes;
+    return mark;
+  });
+  const cuts: Uint8Array[] = [KEYSPACE_START];
+  for (let i = 1; i < wanted; i++) {
+    const at = (total * i) / wanted;
+    const slack = (total / wanted) * BORDER_SLACK;
+    const border = nearestBoundary(marks, { at, min: at - slack, max: at + slack, after: cuts.at(-1)! });
+    if (!border) break;
+    cuts.push(border.key);
   }
-  const cuts = [KEYSPACE_START, ...borders.filter((b) => compareBytes(b, KEYSPACE_START) > 0), KEYSPACE_END];
+  cuts.push(KEYSPACE_END);
   return cuts.slice(0, -1).map((startKey, i) => ({ startKey, endKey: cuts[i + 1]! }));
 }
 
@@ -87,7 +105,7 @@ export class RestoreDriver {
       pinTs,
       catalog: manifest.catalog,
       rowids: manifest.rowids,
-      spans: planRestoreLayout(manifest.parts, opts.regions ?? this.options.regions, this.options.regionBytes),
+      spans: planRestoreLayout(manifest.parts, opts.regions ?? this.options.regions, this.options.splitThresholdBytes),
     });
     if (record.state === "restoring") {
       if (faults.routesBeforeHydration) {
