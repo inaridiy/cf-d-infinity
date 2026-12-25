@@ -213,6 +213,40 @@ load. These are not replays of a counterexample. They confirm that a randomized 
 `windowIgnoresLogical` and `windowLatestOnly` show only when the skew is close to the window's width, so they are
 checked by the replays above and not by `elle-kv`.
 
+## Planned: backup and restore (`q12_backup_restore`, model only)
+
+The model for a consistent backup at one timestamp T and a restore into an empty name prefix is written and checked
+(invariant I8, a provisional number). The implementation is not. `specs/check.sh` already runs its 31 checks (3 green,
+17 red, 8 witness, 3 test), in a lane of its own; they are not yet part of the counts above. Exhaustive runs:
+140,833 states (`q12_backup_cut`), 410,024 (`q12_backup_store`), 2,210 (`q12_restore`).
+
+Every switch and replay test in this table is **planned**: none exists yet. The switches are to be fields of a new
+`BackupFaults` interface, except `noClockInherit`, which `RegionFaults` already has. The replays are to go in
+`test/q12-backup-restore-replays.test.ts`.
+
+| Red variant | Invariant | Planned switch | What the replay is to show with the switch on |
+|---|---|---|---|
+| `q12_red_export_ignores_intent` | `exactCut` | `exportIgnoresIntent` | A part is exported while a write prepared before T is undecided; it commits at or before T, and the backup holds one half of the transaction |
+| `q12_red_own_clock_only` | `ackedIncluded` | `ownClockOnly` | T comes from one Region; a commit acknowledged before the backup on a Region whose clock is ahead is missing |
+| `q12_red_counter_before_pin` | `counterCovers` | `counterBeforePin` | The rowid counter is copied before the pins; a row committed at or before T has a rowid above it, and the restored database hands that rowid out again |
+| `q12_red_write_only_index_as_public` | `indexExact` | `writeOnlyIndexAsPublic` | An index that is not yet `public` is copied as `public`; an index lookup in the restored database misses rows |
+| `q12_red_catalog_after_pin` | `indexExact` | `catalogAfterPin` | The catalog is read after the pins; an index backfilled after T is listed as `public` with entries missing at T |
+| `q12_red_pin_skips_epoch_check` | `indexExact` | `pinSkipsEpochCheck` | The pin does not check the catalog version; an index dropped and swept before T is listed as `public` with no entries |
+| `q12_red_manifest_before_parts` | `completeOnly` | `manifestBeforeParts` | The manifest is written before every part's PUT has answered; it names an object that is not there |
+| `q12_red_unscoped_part_path` | `completeOnly` | `unscopedPartPath` | Part keys carry no attempt ID; a late PUT from another attempt replaces a part the manifest names |
+| `q12_red_part_path_by_start_key` | `completeOnly` | `partPathByStartKey` | Part keys carry only the first key of the span; after a Split, a child's part replaces its parent's part within one attempt |
+| `q12_red_manifest_lists_all_parts` | `completeOnly` | `manifestListsAllParts` | The manifest lists every part of the attempt; after a Split it holds a parent's span and a child's span, and rows appear twice |
+| `q12_red_unconditional_manifest` | `oneManifest` | `unconditionalManifest` | The manifest is written with an unconditional PUT; a second driver replaces the answer already returned with one for another T |
+| `q12_red_delete_without_tombstone` | `completeOnly` | `deleteWithoutTombstone` | `deleteBackup` leaves no marker; an attempt whose parts were deleted writes its manifest afterwards |
+| `q12_red_routes_before_hydration` | `restoreAtomic` | `routesBeforeHydration` | Routes are published before the Regions are hydrated; a client reads a partial table |
+| `q12_red_restore_skips_missing_part` | `restoreAtomic` | `restoreSkipsMissingPart` | A missing part counts as empty; a restore racing `deleteBackup` publishes part of the backup |
+| `q12_red_restore_into_used_prefix` | `restoreAtomic` | `restoreIntoUsedPrefix` | A restore into a prefix that is not empty is accepted; rows of two backups mix |
+| `q12_red_no_clock_floor` | `afterRestore` | `noClockInherit` (exists) | The Regions do not inherit T as their clock floor; a new commit gets a timestamp before T and stays hidden behind the restored row |
+| `q12_red_restore_drops_counter` | `afterRestore` | `restoreDropsCounter` | The rowid counters are not restored; a new row gets the rowid of a restored row |
+
+The randomized acceptance check is also planned: a backup taken under writes, Splits, online DDL, Region restarts and
+dropped RPCs, restored and compared with the commits up to T replayed on a real SQLite.
+
 ## Running them
 
 ```sh

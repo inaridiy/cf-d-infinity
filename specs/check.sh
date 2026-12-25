@@ -289,6 +289,43 @@ check_q10() {
   tests "$q2e.qnt" q2e_online_ddl
 }
 
+q12=q12_backup_restore
+check_q12() {
+  green "$q12.qnt" q12_backup_cut safe
+  red "$q12.qnt" q12_red_export_ignores_intent exactCut
+  red "$q12.qnt" q12_red_own_clock_only ackedIncluded
+  red "$q12.qnt" q12_red_counter_before_pin counterCovers
+  red "$q12.qnt" q12_red_write_only_index_as_public indexExact
+  red "$q12.qnt" q12_red_catalog_after_pin indexExact
+  red "$q12.qnt" q12_red_pin_skips_epoch_check indexExact
+  witness "$q12.qnt" q12_backup_cut noWaitedCut
+  witness "$q12.qnt" q12_backup_cut noCutAcrossDrop
+  witness "$q12.qnt" q12_backup_cut noCutBeforePublic
+  tests "$q12.qnt" q12_backup_cut
+
+  green "$q12.qnt" q12_backup_store safe
+  red "$q12.qnt" q12_red_manifest_before_parts completeOnly
+  red "$q12.qnt" q12_red_unscoped_part_path completeOnly
+  red "$q12.qnt" q12_red_part_path_by_start_key completeOnly
+  red "$q12.qnt" q12_red_manifest_lists_all_parts completeOnly
+  red "$q12.qnt" q12_red_unconditional_manifest oneManifest
+  red "$q12.qnt" q12_red_delete_without_tombstone completeOnly
+  witness "$q12.qnt" q12_backup_store noLateLoser
+  witness "$q12.qnt" q12_backup_store noMixedLayout
+  witness "$q12.qnt" q12_backup_store noDeleteRace
+  tests "$q12.qnt" q12_backup_store
+
+  green "$q12.qnt" q12_restore safe
+  red "$q12.qnt" q12_red_routes_before_hydration restoreAtomic
+  red "$q12.qnt" q12_red_restore_skips_missing_part restoreAtomic
+  red "$q12.qnt" q12_red_restore_into_used_prefix restoreAtomic
+  red "$q12.qnt" q12_red_no_clock_floor afterRestore
+  red "$q12.qnt" q12_red_restore_drops_counter afterRestore
+  witness "$q12.qnt" q12_restore noResumedRestore
+  witness "$q12.qnt" q12_restore noDeletedMidway
+  tests "$q12.qnt" q12_restore
+}
+
 q1=q1_mvcc_storage_gc
 green "$q1.qnt" "$q1" safe
 # 初回の Apalache の取得が重ならないように、最初の 1 件が終わってから始める。
@@ -296,6 +333,7 @@ lane check_q2
 lane check_q7_q8
 lane check_q4_q9
 lane check_q10
+lane check_q12
 red "$q1.qnt" q1_red_flush_by_c walComplete
 red "$q1.qnt" q1_red_gc_early snapshotExact
 red "$q1.qnt" q1_red_ignore_tombstone snapshotExact
