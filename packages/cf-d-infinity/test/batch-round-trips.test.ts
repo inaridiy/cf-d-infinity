@@ -44,7 +44,7 @@ const each = (n: number, f: (i: number) => Stmt): Stmt[] => Array.from({ length:
 
 // 今の内訳 (文 1 つにつき):
 // - 鍵の読み・書き換え・消去、INSERT: 点読取 1 回 (主キーの項目と行、一意索引の空き、採番する rowid の空きを 1 回で読む)。
-// - INSERT … ON CONFLICT: 新しい行は 2 回 (項目を読み、次に採番した rowid の空きを読む)、既にある行は 1 回。
+// - INSERT … ON CONFLICT: 1 回 (新しい行は、項目と、採番する rowid の空きを一緒に読む。既にある行は、項目と行)。
 // - 一意索引で読む SELECT: 2 回 (索引の項目、次に行)。
 // - 読んだ行を次の文で書き換える: 0 回 (取引が覚えている)。
 // - COMMIT: 1 つの Region に収まれば 1 段、またげば 2 段。
@@ -60,7 +60,7 @@ const SHAPES: readonly Shape[] = [
   {
     name: "INSERT … ON CONFLICT DO UPDATE (半分は既にある)",
     stmts: (n, base) => each(n, (i) => ["INSERT INTO acct VALUES (?, ?, 1) ON CONFLICT (id) DO UPDATE SET bal = bal + excluded.bal", [i % 2 ? id(base + i) : `u${base + i}`, "o"]]),
-    trips: [[9, 10], [31, 32], [151, 152]],
+    trips: [[6, 7], [21, 22], [101, 102]],
   },
   {
     name: "親 1 行と、その子",

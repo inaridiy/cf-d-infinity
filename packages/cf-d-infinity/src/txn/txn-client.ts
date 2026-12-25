@@ -327,7 +327,7 @@ type Reply = { ok: true } | { status: "ok" } | Blocked;
 type ReadOptions = { recordReadSpan?: boolean; follow?: KeyFollow; only?: KindFilter };
 type Participant = { regionId: string; req: Omit<CommitRequest, "txId"> };
 /** bytes は、読む前に分かっている値の大きさ (batchGet の sizes)。 */
-type Wanted = { key: Uint8Array; at: number[]; bytes: number };
+type Wanted = { key: Uint8Array; at: number[]; bytes: number; ride?: boolean };
 /** 取引の中の DDL のために TxDO と MetaDO に持つ予約 (Q9)。期限の他は、延長のたびに同じ登録を送り直すために覚える。 */
 interface SchemaHold {
   readonly txId: string;
@@ -1115,6 +1115,12 @@ class DistributedTxnHandle implements TxnHandle {
     }
   }
 
+  hasLocal(key: Uint8Array): boolean {
+    const id = bytesToHex(key);
+    if (this.lastWrite.has(id) || this.vacant === id || (this.created.length > 0 && this.isOwn(point(key)))) return true;
+    return !this.services.disablePointCache && (this.pointCache.has(id) || this.followedRows.has(id));
+  }
+
   async peekRowidKeys(tableId: number, steps: readonly RowidStep[]): Promise<Uint8Array[]> {
     this.checkOpen();
     const table = this.catalog.tablesById.get(tableId);
@@ -1178,7 +1184,7 @@ class DistributedTxnHandle implements TxnHandle {
     }
   }
 
-  async batchGet(keys: readonly Uint8Array[], opts: ReadOptions & { sizes?: readonly number[] } = {}) {
+  async batchGet(keys: readonly Uint8Array[], opts: ReadOptions & { sizes?: readonly number[]; ride?: readonly Uint8Array[] } = {}) {
     this.checkOpen();
     if (this.services.faults?.pointReadsUnrecorded) opts = { ...opts, recordReadSpan: false };
     const out: (Uint8Array | null)[] = new Array<Uint8Array | null>(keys.length).fill(null);
@@ -1200,6 +1206,19 @@ class DistributedTxnHandle implements TxnHandle {
     if (wanted.size === 0) return out;
     const items = [...wanted.values()];
     const spans = normalize(items.map(({ key }) => point(key)));
+    // 相乗りのキー: keys のために RPC を送る Region が持つものだけを、同じ束に足す。値は返さず、検証を求めない読取として覚える。
+    const riding: Wanted[] = [];
+    if (opts.ride?.length && !this.services.disablePointCache) {
+      const contacted = new Set(items.map(({ key }) => this.ownerOf(key)));
+      for (const key of opts.ride) {
+        const id = bytesToHex(key);
+        if (wanted.has(id) || this.hasLocal(key) || !contacted.has(this.ownerOf(key))) continue;
+        const item: Wanted = { key, at: [], bytes: 0, ride: true };
+        wanted.set(id, item);
+        riding.push(item);
+      }
+      items.push(...riding);
+    }
     const { rpc } = this.services;
     // 項目の指す行も一緒に読む。行は覚えておいて後の読取に答えるので、覚えない設定では頼まない。
     const follow = this.services.disablePointCache ? undefined : opts.follow;
@@ -1299,11 +1318,12 @@ class DistributedTxnHandle implements TxnHandle {
       }
     }
     this.handOver(spans, opts);
+    this.handOver(riding.map(({ key }) => point(key)), { recordReadSpan: false });
     const recorded = opts.recordReadSpan !== false;
     for (const { items, values, rows } of bundles)
-      items.forEach(({ key, at }, i) => {
+      items.forEach(({ key, at, ride }, i) => {
         const value = values![i] ?? null;
-        this.cachePoint(bytesToHex(key), value, recorded);
+        this.cachePoint(bytesToHex(key), value, recorded && !ride);
         at.forEach((pos, k) => (out[pos] = value && k ? value.slice() : value));
         this.takeFollowed(rows?.[i], opts);
       });

@@ -556,11 +556,13 @@ export interface TxnHandle {
    * あるとき)。行は返り値には載らない: 取引が項目と同じように覚え、行のキーも読取集合に載せるので、続けて行のキーを読む呼出は
    * RPC を送らずに答えを得る。行が別の Region にあれば、その呼出が今までどおり読みに行く (答えは同じで、往復が 1 つ増える)。
    *
+   * `ride` は、相乗りで読んでおくキー。この呼び出しが `keys` のために RPC を送る Region が持つものだけを、同じ RPC で読む
+   * (そのために RPC を増やさない)。値は返さず、検証を求めない読取 (`recordReadSpan: false`) として取引が覚える。
    * `sizes` は、読む前に分かっている値の大きさ (`keys` と同じ並び。TOAST のチャンク)。RPC の分け方だけに使い、答えには関わらない。
    */
   batchGet(
     keys: readonly Uint8Array[],
-    opts?: { recordReadSpan?: boolean; follow?: KeyFollow; sizes?: readonly number[] },
+    opts?: { recordReadSpan?: boolean; follow?: KeyFollow; sizes?: readonly number[]; ride?: readonly Uint8Array[] },
   ): Promise<(Uint8Array | null)[]>;
 
   /** 自身の未確定書込バッファに未適用の変更があるか。 */
@@ -619,6 +621,11 @@ export interface TxnHandle {
    * 複数行 INSERT の事前一括空き確認用: 予約範囲を消費せずに後続の自動採番候補の `d/` キー列を返す。
    */
   peekRowidKeys?(tableId: number, steps: readonly RowidStep[]): Promise<Uint8Array[]>;
+  /**
+   * key の点読取に、RPC を送らずに答えられるか (自分の未確定の書込、覚えている値)。答えは「今は手元にある」だけで、値は返さない。
+   * 読んだことにはならないので、読取集合には何も載らない。先読みするかどうかを決めるのに使う。持たない実装は、常に手元にないとみなす。
+   */
+  hasLocal?(key: Uint8Array): boolean;
 
   /**
    * 未確定書込を 1PC または TxDO 2PC で原子コミットする。
