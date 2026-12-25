@@ -131,7 +131,7 @@ function flatten(plan: LogicalPlan, free: boolean): LogicalPlan {
     // 別の参照と行を分け合うので、外側に溶かさない。読む場所が 1 つだけと分かった CTE (Shared.uses) は、分け合う相手が
     // いないので、節を外して普通の導出表として扱う。
     case "shared":
-      if (plan.uses && plan.uses.count < 2) return flatten(plan.input, free);
+      if (!plan.always && plan.uses && plan.uses.count < 2) return flatten(plan.input, free);
       return { ...plan, input: flatten(plan.input, false) };
     case "subquery_scan": {
       const input = flatten(plan.input, free);

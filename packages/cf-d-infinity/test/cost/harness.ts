@@ -35,6 +35,8 @@ export interface Measure {
    * 計画の `excludeKeys`)。まだ無い仕組みなので、今は 0。
    */
   excludeBytes: number;
+  /** Region が Worker に返した値の大きさ (全部の RPC の応答の合計)。行の数が同じでも、読まない列を返せば増える。 */
+  received: number;
   /** Region への RPC の数。 */
   rpcs: number;
   /** 直列の往復の数。 */
@@ -54,12 +56,25 @@ function regionSpans(layout: Layout, tables: number) {
   return spansFromCuts([...tableSlotCuts(Array.from({ length: tables }, (_, i) => i + 1), 2), ...index]);
 }
 
+/** RPC の応答に載っている値の大きさ。文字列は文字の数、数は 8、バイト列は長さで数える。 */
+function sizeOf(v: unknown): number {
+  if (v == null) return 0;
+  if (typeof v === "string") return v.length;
+  if (typeof v === "number" || typeof v === "bigint") return 8;
+  if (typeof v !== "object") return 1;
+  if (ArrayBuffer.isView(v)) return v.byteLength;
+  let n = 0;
+  for (const x of Array.isArray(v) ? v : Object.values(v)) n += sizeOf(x);
+  return n;
+}
+
 export class CostBed {
   readonly oracle = new SqliteOracle();
   readonly probe = new StorageProbe();
   readonly cluster: SimCluster<V2CoprocessorPlan>;
   readonly engine: SqlEngine;
   private excludeBytes = 0;
+  private received = 0;
 
   private constructor(
     readonly schema: Schema,
@@ -85,7 +100,10 @@ export class CostBed {
     const rpc = ((id: string, method: string, req: { plan?: { excludeKeys?: readonly Uint8Array[] } }) => {
       const bytes = method === "execCoprocessor" ? (req.plan?.excludeKeys ?? []).reduce((n, k) => n + k.length, 0) : 0;
       if (bytes > this.excludeBytes) this.excludeBytes = bytes;
-      return send(id, method, req);
+      return send(id, method, req).then((res) => {
+        this.received += sizeOf(res);
+        return res;
+      });
     }) as unknown as RegionRpc;
     const client = new DistributedTxnClient({ runtime: c.rt, rpc, meta: c.metaRpc, tx, cache: c.workers[0]! });
     this.engine = new SqlEngine(client, engineOptions);
@@ -140,6 +158,7 @@ export class CostBed {
     const stores = c.meta.routes().map((r) => c.region(r.regionId).store);
     for (const s of stores) s.cursorBytes.peak = s.cursorBytes.held;
     this.excludeBytes = 0;
+    this.received = 0;
     const from = c.rt.now();
     let outcome: Outcome;
     try {
@@ -152,6 +171,7 @@ export class CostBed {
       rows: this.probe.accesses.reduce((sum, a) => sum + a.rows.length, 0),
       held: Math.max(0, ...stores.map((s) => s.cursorBytes.peak)),
       excludeBytes: this.excludeBytes,
+      received: this.received,
       rpcs: counts.reduce((sum, [, k]) => sum + k, 0),
       trips: c.rt.now() - from,
       methods: counts.map(([m, k]) => `${m}×${k}`).join(" "),

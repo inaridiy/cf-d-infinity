@@ -97,9 +97,8 @@ export class CteDef {
     const volatile = planIsVolatile(input);
     if (!volatile && !rowsVaryByReference(input)) return input;
     this.sharedKey ??= this.state.allocWorkId();
-    if (volatile) return { kind: "shared", key: this.sharedKey, input, schema: input.schema };
-    this.uses.count++;
-    return { kind: "shared", key: this.sharedKey, input, uses: this.uses, schema: input.schema };
+    const ref = ++this.uses.count;
+    return { kind: "shared", key: this.sharedKey, input, uses: this.uses, ref, ...(volatile ? { always: true as const } : {}), schema: input.schema };
   }
 
   private bindBody(outerScopes: readonly BindScope[]): LogicalPlan {

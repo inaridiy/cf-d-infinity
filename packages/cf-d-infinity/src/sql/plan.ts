@@ -371,10 +371,19 @@ export interface Shared<P> {
   readonly key: number;
   readonly input: P;
   /**
-   * この CTE を読む場所の数 (束縛が進むと増える。同じ CTE の節が 1 つの数え役を分け合う)。持っていて 1 か所だけなら、
-   * 参照ごとの食い違いは起きないので、flatten がこの節を外す。乱数の CTE は持たない (1 か所でも 1 度だけ実行する)。
+   * この CTE を読む場所の数 (束縛が進むと増える。同じ CTE の節が 1 つの数え役を分け合う)。1 か所だけなら、参照ごとの
+   * 食い違いは起きないので、flatten がこの節を外す (`always` の節は外さない)。論理計画だけが持つ。
    */
   readonly uses?: { count: number };
+  /** この節が、その CTE の何番目の参照か (1 から)。列の刈り込みが、全部の参照が 1 つの計画に揃っているかを確かめる。 */
+  readonly ref?: number;
+  /** 乱数を含む CTE。1 か所でしか読まれなくても、1 度だけ実行する。 */
+  readonly always?: true;
+  /**
+   * 列の刈り込みが決めた、覚える列 (中身の出力の位置。この節の出力の順)。どの参照も読まない列は、覚える行に入れない。
+   * 同じ CTE の節は、全部が同じ中身と同じ列を持つ (optimizer-logical.ts の prunePlan)。決めていない節は、全部の列を覚える。
+   */
+  readonly columns?: readonly number[];
   readonly schema: readonly OutputColumn[];
 }
 

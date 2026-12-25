@@ -32,7 +32,7 @@ export interface Options {
 
 export const DEFAULTS: Options = { statements: 60, rows: 300, txnStatements: 100, shrink: true };
 
-export type Kind = "answer" | "refused" | "rows-grow" | "rpcs-grow" | "rows-over" | "held-over" | "txn-answer" | "txn-cost";
+export type Kind = "answer" | "refused" | "rows-grow" | "rpcs-grow" | "rows-over" | "held-over" | "columns-over" | "txn-answer" | "txn-cost";
 
 export interface Finding {
   kind: Kind;
@@ -291,6 +291,11 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
         const got = await bed.measure(stmt.sql, "auto");
         const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "auto"), got.outcome, (sql, params) => bed.oracle.run(sql, params).rows);
         if (diff) report.findings.push({ kind: "answer", cause: stmt.perRow ? "per-row" : "cte-twice", seed, index, sql: stmt.sql, tags: stmt.tags, detail: `詰め物 ${bed.n} 行: ${diff}` });
+        // 何か所かで読む CTE は、どの参照も読まない列を Region から受け取らない (中身に読む列だけを書いた文と同じ)。
+        if (!stmt.sameColumns || "error" in got.outcome) continue;
+        const narrow = await bed.measure(stmt.sameColumns.narrow, "auto");
+        if (got.received > narrow.received)
+          report.findings.push({ kind: "columns-over", cause: "cte-twice", seed, index, sql: stmt.sql, tags: stmt.tags, detail: `詰め物 ${bed.n} 行: 受け取った値 ${got.received} バイト、読む列だけを書いた文は ${narrow.received} バイト\n  ${stmt.sameColumns.narrow}` });
       }
     }
     const clean: { stmt: Stmt; alone: Measure }[] = [];

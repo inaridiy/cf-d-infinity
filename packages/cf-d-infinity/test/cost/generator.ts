@@ -280,8 +280,10 @@ export interface Stmt {
   perRow?: { check: string };
   /**
    * 1 行を返し、その列が全部同じ値でなければならない文 (同じ CTE を何か所かで読んで数えたもの)。最初の列は SQLite とも比べる。
+   * narrow は同じ文で、CTE の中身の選択リストを、参照のどれかが読む列だけにしたもの。元の文が Region から受け取る値は、
+   * narrow より多くてはならない (どの参照も読まない列は、覚える行に入れない)。
    */
-  sameColumns?: boolean;
+  sameColumns?: { narrow: string };
   tags: string[];
   draws: number[];
 }
@@ -945,29 +947,33 @@ class Gen {
     const inner = this.alias();
     const counted = `(SELECT count(*) FROM ${t.name} ${inner} WHERE ${inner}.g = ${z}.g) AS cnt`;
     const having = `EXISTS (SELECT 1 FROM ${t.name} ${inner} WHERE ${inner}.c = ${z}.c)`;
+    // COLS は中身の選択リスト、EXTRA は、どの参照も読まない列 (行ごとの件数)。
+    const [COLS, EXTRA] = ["\u0001", "\u0002"];
     const body = d.pick([
-      () => `SELECT ${z}.* FROM ${t.name} ${z}${where} LIMIT ${n}`,
-      () => `SELECT ${z}.* FROM ${t.name} ${z}${where} LIMIT ${n} OFFSET ${d.int(40)}`,
-      () => `SELECT ${z}.* FROM ${t.name} ${z}${where} ORDER BY ${z}.${d.pick(["g", "s DESC"])} LIMIT ${n}`,
+      () => `SELECT ${COLS} FROM ${t.name} ${z}${where} LIMIT ${n}`,
+      () => `SELECT ${COLS} FROM ${t.name} ${z}${where} LIMIT ${n} OFFSET ${d.int(40)}`,
+      () => `SELECT ${COLS} FROM ${t.name} ${z}${where} ORDER BY ${z}.${d.pick(["g", "s DESC"])} LIMIT ${n}`,
       // 並べ替えが行を 1 つの順に決めない結合の上の LIMIT。
-      () => `SELECT ${z}.* FROM ${t.name} ${z} JOIN (SELECT 1 AS one) o ON o.one = 1${where} ORDER BY ${z}.g LIMIT ${n}`,
-      () => `SELECT ${z}.*, ${counted} FROM ${t.name} ${z}${where} LIMIT ${n}`,
-      () => `SELECT ${z}.* FROM ${t.name} ${z} WHERE ${having} LIMIT ${n}`,
+      () => `SELECT ${COLS} FROM ${t.name} ${z} JOIN (SELECT 1 AS one) o ON o.one = 1${where} ORDER BY ${z}.g LIMIT ${n}`,
+      () => `SELECT ${COLS}${EXTRA} FROM ${t.name} ${z}${where} LIMIT ${n}`,
+      () => `SELECT ${COLS} FROM ${t.name} ${z} WHERE ${having} LIMIT ${n}`,
       // 乱数の順。相関副問い合わせがあっても、1 度だけ評価する。
-      () => `SELECT ${z}.*, ${counted} FROM ${t.name} ${z} ORDER BY random() LIMIT ${n}`,
-      () => `SELECT ${z}.* FROM ${t.name} ${z} WHERE ${having} ORDER BY random() LIMIT ${n}`,
+      () => `SELECT ${COLS}${EXTRA} FROM ${t.name} ${z} ORDER BY random() LIMIT ${n}`,
+      () => `SELECT ${COLS} FROM ${t.name} ${z} WHERE ${having} ORDER BY random() LIMIT ${n}`,
       // 同じ順位の行に番号を振る窓関数。
-      () => `SELECT * FROM (SELECT ${z}.*, row_number() OVER (PARTITION BY ${z}.c % 8 ORDER BY ${z}.g) AS r FROM ${t.name} ${z}${where}) WHERE r <= 2`,
-      () => `SELECT * FROM (SELECT ${z}.*, row_number() OVER (ORDER BY ${z}.s) AS r FROM ${t.name} ${z}${where}) WHERE r <= ${n}`,
+      () => `SELECT * FROM (SELECT ${COLS}, row_number() OVER (PARTITION BY ${z}.c % 8 ORDER BY ${z}.g) AS r FROM ${t.name} ${z}${where}) WHERE r <= 2`,
+      () => `SELECT * FROM (SELECT ${COLS}, row_number() OVER (ORDER BY ${z}.s) AS r FROM ${t.name} ${z}${where}) WHERE r <= ${n}`,
     ])();
     const same = t.pkCols.map((c) => `${y}.${c} = ${x}.${c}`).join(" AND ");
     // 片方の参照だけが、鍵のほかの列を読む (2 つの参照で、読む列が分かれる)。
     const reads = `length(coalesce(${x}.w, '')) + length(coalesce(${x}.n, '')) >= 0`;
-    const sql =
-      `WITH v AS (${body}) SELECT (SELECT count(*) FROM v), ` +
+    const statement = (cols: string, extra: string) =>
+      `WITH v AS (${body.replace(COLS, cols).replace(EXTRA, extra)}) SELECT (SELECT count(*) FROM v), ` +
       `(SELECT count(*) FROM v ${x} WHERE ${reads} AND EXISTS (SELECT 1 FROM v ${y} WHERE ${same})), ` +
       `(SELECT count(*) FROM v ${x} JOIN v ${y} ON ${same} WHERE ${reads})`;
-    return { ...this.done(sql, "select", false), sameColumns: true };
+    const sql = statement(`${z}.*`, `, ${counted}`);
+    const narrow = statement([...new Set([...t.pkCols, "w", "n"])].map((c) => `${z}.${c}`).join(", "), "");
+    return { ...this.done(sql, "select", false), sameColumns: { narrow: this.done(narrow, "select", false).sql } };
   }
 
   done(text: string, kind: Stmt["kind"], ordered: boolean, earlyStop?: Stmt["earlyStop"]): Stmt {

@@ -3,6 +3,9 @@
 // SQLite は 2 度以上読まれる CTE を 1 度だけ評価する。D∞ は参照ごとに評価するので、読む順で行が変わりうる中身 (残す行の
 // 決まらない LIMIT、同じ順位の行に番号を振る窓関数、乱数) は、2 か所以上で読まれるときに 1 度だけ評価する節に包む。
 // 包むと外側の条件を中へ下ろせなくなるので、行が決まる中身は包まない。乱択の検査は test/cost-oracle.test.ts (Stmt.sameColumns)。
+//
+// 包んだ中身の行は、文の終わりまで手元に持つ。持つのは、どれかの参照が読む列だけにする (optimizer-logical.ts の
+// SharedColumns)。同じ CTE の節は、全部が同じ中身と同じ列を持つので、どの参照が先に走っても同じ答えになる。
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
@@ -121,3 +124,58 @@ for (const regions of [1, 4] as const)
       expect((await c.run(e.run(sql))).rows.map((r) => String(r[0]!.value))).toEqual(["10"]);
     });
   });
+
+describe("包んだ CTE は、どれかの参照が読む列だけを覚える", () => {
+  let c: SimCluster<V2CoprocessorPlan>;
+  let e: SqlEngine;
+  const rows = async (sql: string) => (await c.run(e.run(sql))).rows.map((r) => r.map((v) => (v === null ? null : String(v.value))));
+  beforeAll(async () => {
+    c = new SimCluster<V2CoprocessorPlan>({ seed: 1, regions: 2, coprocessorRunner: runV2Coprocessor });
+    e = new SqlEngine(c.client);
+    // posts: 10,000 行、body は 1 行 4 KB。全部の列を覚えると 40 MB になり、演算子の記憶の上限 (32 MiB) を超える。
+    await e.run("CREATE TABLE posts (id INTEGER PRIMARY KEY, owner INT, at INT, body TEXT)");
+    await e.run("CREATE TABLE o (id INTEGER PRIMARY KEY, x INT, y INT)");
+    await e.run("INSERT INTO o VALUES (1, 0, 0), (2, 0, 0)");
+    for (let b = 0; b < 20; b++)
+      await c.run(e.run(`INSERT INTO posts VALUES ${Array.from({ length: 500 }, (_, i) => `(${b * 500 + i + 1}, ${i % 50}, ${i % 7}, printf('%.4000c', 'x'))`).join(", ")}`));
+  }, 120_000);
+  afterAll(() => c.close());
+
+  for (const [sql, want] of [
+    // どの参照も body を読まない。
+    ["WITH v AS (SELECT *, row_number() OVER (PARTITION BY owner ORDER BY at) AS r FROM posts) SELECT count(*) FROM v x JOIN v y ON y.id = x.id WHERE x.r = 1 AND y.r = 1", [["50"]]],
+    ["WITH v AS (SELECT * FROM posts LIMIT 10000) SELECT count(*) FROM v x JOIN v y ON y.id = x.id", [["10000"]]],
+    // 相関副問い合わせを持つ式の下の参照。相関副問い合わせが読む列 (id、owner) だけが残る。
+    ["WITH v AS (SELECT * FROM posts LIMIT 10000) SELECT count(*) FROM v x WHERE EXISTS (SELECT 1 FROM v y WHERE y.id = x.id)", [["10000"]]],
+    ["WITH v AS (SELECT * FROM posts LIMIT 10000) SELECT (SELECT count(*) FROM v x WHERE EXISTS (SELECT 1 FROM v y WHERE y.id = x.id))", [["10000"]]],
+    ["WITH v AS (SELECT * FROM posts LIMIT 10000) SELECT x.id, (SELECT count(*) FROM v y WHERE y.owner = x.owner) FROM v x WHERE x.id <= 2 ORDER BY x.id", [["1", "200"], ["2", "200"]]],
+    // 乱数の CTE (前から 1 度だけ評価している)。
+    ["WITH v AS (SELECT * FROM posts ORDER BY random() LIMIT 10000) SELECT count(*) FROM v x JOIN v y ON y.id = x.id", [["10000"]]],
+    // 包んだ CTE の中の、別の包んだ CTE。
+    ["WITH v AS (SELECT * FROM posts LIMIT 10000), w AS (SELECT * FROM v LIMIT 9000) SELECT count(*) FROM w x JOIN w y ON y.id = x.id JOIN v z ON z.id = x.id", [["9000"]]],
+  ] as const)
+    it(sql, async () => expect(await rows(sql)).toEqual(want));
+
+  it("参照ごとに読む列が違っても、どの参照が先に走っても、同じ行の同じ列を読む", async () => {
+    // owner だけを読む参照、at だけを読む参照、両方を読む参照。覚える列は id、owner、at で、列の位置はどの参照でも同じ。
+    const parts = [
+      "(SELECT sum(x.id) FROM v x WHERE x.owner >= 0)",
+      "(SELECT sum(y.id) FROM v y WHERE y.at >= 0)",
+      "(SELECT sum(x.id) FROM v x JOIN v y ON y.id = x.id WHERE x.owner * 7 + y.at = y.owner * 7 + x.at)",
+      "(SELECT sum(id) FROM v)",
+    ];
+    for (const order of [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]]) {
+      const [row] = await rows(`WITH v AS (SELECT * FROM posts WHERE owner < 40 LIMIT 100) SELECT (SELECT count(*) FROM v), ${order.map((i) => parts[i]).join(", ")}`);
+      expect(row![0]).toBe("100");
+      expect(new Set(row!.slice(1)).size, String(row)).toBe(1);
+    }
+  });
+
+  it("別々に計画する部分 (UPDATE の SET の式と WHERE) に参照が分かれていても、同じ行を見る", async () => {
+    // SET の式の副問い合わせは、1 つずつ別に計画する。ほかの部分が何を読むかは分からないので、全部の列を覚える。
+    await c.run(e.run("WITH v AS (SELECT id, owner, at FROM posts ORDER BY random() LIMIT 1) UPDATE o SET x = (SELECT id FROM v), y = (SELECT owner * 10 + at FROM v) WHERE id = 1 AND EXISTS (SELECT 1 FROM v WHERE at >= 0)"));
+    expect(await rows("SELECT o.y = (SELECT owner * 10 + at FROM posts WHERE posts.id = o.x) FROM o WHERE id = 1")).toEqual([["1"]]);
+    await c.run(e.run("WITH v AS (SELECT id, owner, at FROM posts LIMIT 5) UPDATE o SET x = (SELECT count(*) FROM v WHERE owner >= 0), y = (SELECT count(*) FROM v a JOIN v b ON b.id = a.id WHERE b.at >= 0) WHERE id = 2 AND 5 = (SELECT count(*) FROM v)"));
+    expect(await rows("SELECT x, y FROM o WHERE id = 2")).toEqual([["5", "5"]]);
+  });
+});

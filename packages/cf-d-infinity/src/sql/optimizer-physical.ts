@@ -1138,7 +1138,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
       return lowerToPhysical(plan.input, opts, underLimit);
 
     case "shared": {
-      const { uses: _uses, ...shared } = plan;
+      const { uses: _uses, ref: _ref, always: _always, ...shared } = plan;
       return { ...shared, input: lowerToPhysical(plan.input, opts) };
     }
 
