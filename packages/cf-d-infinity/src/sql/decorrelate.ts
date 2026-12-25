@@ -24,7 +24,9 @@
 // - 外側の入力 X は書き換え後も出力の先頭列のままにする (同じ Filter / Project の複数の副問い合わせを順に直せる)。
 
 import { createAggAccumulator } from "./aggregates";
+import { distinctForComparison } from "./constant-rows";
 import {
+  aggCallExprs,
   colRefPreserving,
   comparisonAffinity,
   exprAffinity,
@@ -33,6 +35,7 @@ import {
   exprHasOuterRef,
   mapExpr,
   mapExprTopDown,
+  remapExprCols,
   resolveCollationPair,
   resolveComparisonCollation,
   someExpr,
@@ -40,8 +43,9 @@ import {
   type BoundExpr,
 } from "./expr-ir";
 import { planHasOuterRef } from "./binder-scope";
-import type { Affinity, Collation } from "../value";
-import type { HashKeyAffinity, LogicalPlan, OutputColumn, SemiJoinType } from "./plan";
+import { planIsVolatile } from "./connection-funcs";
+import type { Affinity, Collation, SqlValue } from "../value";
+import { mapRecursive, type HashKeyAffinity, type LogicalPlan, type OutputColumn, type SemiJoinType } from "./plan";
 
 function splitConjuncts(expr: BoundExpr): BoundExpr[] {
   if (expr.kind === "binary" && expr.op === "AND") {
@@ -86,6 +90,7 @@ const NON_THROWING_FUNCS = new Set([
   "coalesce",
   "ifnull",
   "nullif",
+  "if",
   "iif",
   "typeof",
   "length",
@@ -108,6 +113,7 @@ export function isNonThrowing(e: BoundExpr): boolean {
       case "col":
       case "unary":
       case "collate":
+      case "derived_col":
       case "is_null":
       case "between":
       case "in_list":
@@ -158,6 +164,8 @@ function analyzeFilterChain(node: LogicalPlan): InnerShape | null {
     cur = cur.input;
   }
   const base = cur;
+  // 相関する副問い合わせは外側の行ごとに乱数を引き直す。結合に直すと、内側の行ごとに 1 度しか引かない。
+  if (planHasOuterRef(node) && planIsVolatile(node)) return null;
   if (planHasOuterRef(base)) return null;
   const local: BoundExpr[] = [];
   const keys: KeyPair[] = [];
@@ -221,11 +229,11 @@ function residualOnCombined(residual: readonly BoundExpr[], leftWidth: number): 
   return combineConjuncts(mapped);
 }
 
-/** EXISTS / IN の内側から、値に影響しない射影・DISTINCT・ORDER BY を剥がす。IN では射影の 1 式を返す。 */
+/** EXISTS / IN の内側から、値に影響しない射影・DISTINCT・ORDER BY を剥がす。IN では射影の式 (行値なら 2 つ以上) を返す。 */
 function stripForSemi(
   q: LogicalPlan,
   mode: "exists" | "in",
-): { node: LogicalPlan; inValue?: BoundExpr } | null {
+): { node: LogicalPlan; inValues: readonly BoundExpr[] } | null {
   let node = q;
   while (node.kind === "distinct" || node.kind === "sort" || (mode === "exists" && node.kind === "project")) {
     if (node.kind === "project" && node.exprs.some((e) => exprHasOuterRef(e) || exprContainsSubquery(e))) {
@@ -233,11 +241,9 @@ function stripForSemi(
     }
     node = node.input;
   }
-  if (mode === "exists") return { node };
-  if (node.kind !== "project" || node.exprs.length !== 1) return null;
-  const v = node.exprs[0]!;
-  if (exprHasOuterRef(v) || exprContainsSubquery(v)) return null;
-  return { node: node.input, inValue: v };
+  if (mode === "exists") return { node, inValues: [] };
+  if (node.kind !== "project" || node.exprs.some((v) => exprHasOuterRef(v) || exprContainsSubquery(v))) return null;
+  return { node: node.input, inValues: node.exprs };
 }
 
 /** 連言 1 つを X との準結合に直せれば、その計画 (出力は X と同じ列) を返す。 */
@@ -260,30 +266,69 @@ function trySemiJoin(c: BoundExpr, x: LogicalPlan): LogicalPlan | null {
     return buildSemiJoin(anti ? "ANTI" : "SEMI", x, shape.right, shape.keys, residualOnCombined(shape.residual, leftWidth));
   }
   if (e.kind === "in_subquery") {
-    if (exprContainsSubquery(e.expr) || exprHasOuterRef(e.expr)) return null;
+    const columns = [e, ...(e.rest ?? [])];
+    if (columns.some((c) => exprContainsSubquery(c.expr) || exprHasOuterRef(c.expr))) return null;
+    // 行値の NOT IN は、列ごとに NULL と違いを見分ける必要がある。ANTI_NULL_AWARE の鍵 1 つでは表せないので、評価に残す。
+    if (e.negated && columns.length > 1) return null;
     const stripped = stripForSemi(e.query, "in");
     if (!stripped) return null;
     const shape = analyzeFilterChain(stripped.node);
     if (!shape) return null;
     if (e.negated && shape.residual.length > 0) return null;
     if (shape.keys.some((k) => exprContainsSubquery(k.outer) || exprContainsSubquery(k.inner))) return null;
-    const inKey: KeyPair = {
-      outer: e.expr,
-      inner: stripped.inValue!,
+    const inKeys = columns.map((c, i): KeyPair => ({
+      outer: c.expr,
+      inner: stripped.inValues[i]!,
       innerOnLeft: false,
-      collation: resolveCollationPair(exprCollationInfo(e.expr), e.rhsCollation),
-      outerAff: exprAffinity(e.expr),
-      innerAff: e.rhsAffinity,
-    };
+      collation: resolveCollationPair(exprCollationInfo(c.expr), c.rhsCollation),
+      outerAff: exprAffinity(c.expr),
+      innerAff: c.rhsAffinity,
+    }));
+    if (!e.negated && inKeys.length === 1 && shape.keys.length === 0 && shape.residual.length === 0) {
+      const driven = joinFromValues(shape.right, inKeys[0]!, x);
+      if (driven) return driven;
+    }
     return buildSemiJoin(
       e.negated ? "ANTI_NULL_AWARE" : "SEMI",
       x,
       shape.right,
-      [...shape.keys, inKey],
+      [...shape.keys, ...inKeys],
       e.negated ? undefined : residualOnCombined(shape.residual, leftWidth),
     );
   }
   return null;
+}
+
+/**
+ * 右が値の並びだけの IN は、重複を除いた値を左に置く内部結合にする。準結合は X を全部読むが、値の側から始めれば
+ * X の索引で要る行だけを引ける。値が重複しないので、X の同じ行が 2 度出ることはない。
+ */
+function joinFromValues(right: LogicalPlan, key: KeyPair, x: LogicalPlan): LogicalPlan | null {
+  if (right.kind !== "values" || key.inner.kind !== "col") return null;
+  const at = key.inner.index;
+  const values: SqlValue[] = [];
+  for (const r of right.rows) {
+    const v = r[at];
+    if (v?.kind !== "literal") return null;
+    values.push(v.value);
+  }
+  const distinct = distinctForComparison(values, comparisonAffinity(key.outerAff, key.innerAff), key.collation);
+  const schema = [...right.schema.slice(at, at + 1), ...x.schema];
+  const join: LogicalPlan = {
+    kind: "join",
+    joinType: "INNER",
+    left: { kind: "values", rows: distinct.map((value) => [{ kind: "literal", value }]), schema: schema.slice(0, 1) },
+    right: x,
+    condition: {
+      kind: "binary",
+      op: "=",
+      left: remapExprCols(key.outer, (i) => i + 1),
+      // 照合は IN の両辺から決めてある。`=` が選び直さないように、明示の照合として書く。
+      right: { kind: "col", index: 0, affinity: key.innerAff, collation: key.collation, collationExplicit: true },
+    },
+    schema,
+  };
+  return { kind: "project", input: join, exprs: identityCols(x.schema).map((c) => remapExprCols(c, (i) => i + 1)), schema: x.schema };
 }
 
 function buildSemiJoin(
@@ -339,7 +384,7 @@ function tryScalarAggregate(
   if (agg.kind !== "aggregate" || agg.hasGroupBy || agg.groupBy.length > 0 || agg.bareExprs.length > 0) return null;
   const call: BoundAggCall | undefined = agg.aggregates[out.index];
   if (!call || !PREGROUPABLE_AGGS.has(call.func)) return null;
-  const callExprs = [...call.args, ...(call.filter ? [call.filter] : [])];
+  const callExprs = aggCallExprs(call);
   if (callExprs.some((a) => exprHasOuterRef(a) || exprContainsSubquery(a) || !isNonThrowing(a))) return null;
   const shape = analyzeFilterChain(agg.input);
   if (!shape || shape.keys.length === 0 || shape.residual.length > 0) return null;
@@ -465,7 +510,10 @@ export function passDecorrelate(plan: LogicalPlan, keepNested: KeepNested): Logi
     case "scan":
     case "values":
     case "empty":
+    case "working_scan":
       return plan;
+    case "recursive":
+      return mapRecursive<LogicalPlan>(plan, sub, (e) => e);
     case "filter":
       return decorrelateFilter({ ...plan, input: sub(plan.input) }, keepNested);
     case "project":
@@ -479,6 +527,8 @@ export function passDecorrelate(plan: LogicalPlan, keepNested: KeepNested): Logi
     case "limit":
     case "distinct":
     case "subquery_scan":
+    case "shared":
+    case "table_func":
     case "window":
       return { ...plan, input: sub(plan.input) };
   }

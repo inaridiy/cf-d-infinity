@@ -80,6 +80,9 @@ describe("相関副問い合わせは要る行だけを読む", () => {
     `SELECT (SELECT max(lbl.name) FROM lbl JOIN ev ON lbl.id = ev.id WHERE ev.r = req.display_id) ${one}`,
     `SELECT (SELECT group_concat(lbl.name) FROM ev LEFT JOIN lbl ON lbl.id = ev.id WHERE ev.r = req.display_id AND ev.at = 7) ${one}`,
     `SELECT EXISTS (SELECT 1 FROM lbl JOIN ev ON lbl.id = ev.id AND ev.r = req.display_id) ${one}`,
+    // JSON の集約。後ろの形は Drizzle の関係問い合わせ (2 段の with、どちらにも orderBy と limit)。
+    `SELECT (SELECT json_group_array(json_array(id, body) ORDER BY at, id) ${EV}) ${one}`,
+    `SELECT display_id, (SELECT coalesce(json_group_array(json_array(x.id, x.body, x.data)), json_array()) AS data FROM (SELECT id, body, (SELECT coalesce(json_group_array(json_array(y.name)), json_array()) FROM (SELECT * FROM lbl WHERE lbl.id = ev.id ORDER BY lbl.name DESC LIMIT 2) y) AS data ${EV} ORDER BY at DESC, id LIMIT 3) x) AS evs ${one} LIMIT 1`,
     // 2 段の相関。
     `SELECT EXISTS (${CHK} AND EXISTS (SELECT 1 ${EV} AND ev.at > chk.i)) ${one}`,
     `UPDATE req SET note = (SELECT body ${EV} ORDER BY id LIMIT 1) WHERE display_id = 'r7' RETURNING note`,

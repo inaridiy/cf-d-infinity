@@ -3,6 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { UnsupportedError } from "../src/errors";
 import { SqlEngine } from "../src/exec/engine";
+import { tableText } from "../src/sql/schema-text";
 import { SqliteOracle } from "./oracle/sqlite-oracle";
 import { Fts5Diff } from "./sim/fts5-diff";
 import { InMemTxnClient } from "./sim/inmem-txn";
@@ -68,6 +69,35 @@ describe("CREATE VIRTUAL TABLE ... USING fts5(...) の引数", () => {
         "unsupported: fts5 option "tokendata"",
       ]
     `);
+  });
+
+  it("sqlite_master と PRAGMA は、書いたままの文面と列を見せる。文面の無い定義からも、同じ表を作る文面ができる", async () => {
+    for (const args of [
+      "a, b UNINDEXED",
+      "a, tokenize = 'trigram case_sensitive 1'",
+      `"a b", c, tokenize="unicode61 categories 'L* N*' tokenchars '-''.'"`,
+      "a, b, content='t', content_rowid='id', tokenize='porter unicode61 remove_diacritics 2'",
+      "a, content='', contentless_delete=1",
+      "a, content='it''s'",
+    ]) {
+      const s = new Fts5Diff();
+      try {
+        await s.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)");
+        await s.exec(`create virtual table  f using fts5(${args})`);
+        await s.query("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name = 'f'");
+        await s.query("PRAGMA table_info(f)");
+        await s.query("SELECT schema, name, type, ncol FROM pragma_table_list WHERE name = 'f'");
+        const table = s.clusters[0]!.meta.getCatalog().tablesByFoldedName.get("f")!;
+        const again = new Fts5Diff();
+        await again.exec(tableText(table));
+        const made = again.clusters[0]!.meta.getCatalog().tablesByFoldedName.get("f")!;
+        expect(made.fts).toEqual(table.fts);
+        expect(made.columns.map((c) => c.name)).toEqual(table.columns.map((c) => c.name));
+        again.close();
+      } finally {
+        s.close();
+      }
+    }
   });
 
   it("rank という名前の表は作れない", async () => {

@@ -34,6 +34,11 @@ export interface SqlReal {
 export interface SqlText {
   readonly tag: "text";
   readonly value: string;
+  /**
+   * SQLite の JSON の印 (subtype)。JSON 関数の結果であることを、式の中で次の関数に伝える。
+   * 値そのものではないので、比較・格納・重複の判定には使わない。導出表の列を越えるときに消える。
+   */
+  readonly json?: true;
 }
 export interface SqlBlob {
   readonly tag: "blob";
@@ -89,6 +94,11 @@ export function sqlReal(value: number): SqlReal | SqlNull {
 /** UTF-8 TEXT 値を生成する (埋め込み NUL を保持する)。 */
 export function sqlText(value: string): SqlText {
   return { tag: "text", value };
+}
+
+/** JSON の印の付いた TEXT 値を生成する。 */
+export function sqlJsonText(value: string): SqlText {
+  return { tag: "text", value, json: true };
 }
 
 /** BLOB 値を生成する。 */
@@ -425,4 +435,35 @@ export function applyAffinity(v: SqlValue, affinity: Affinity): SqlValue {
       return { tag: "real", value: parsed.value === 0 ? 0.0 : parsed.value };
     }
   }
+}
+
+/** 並べ替えの 1 項の向き・照合・NULL の置き場所。 */
+export interface SortKeySpec {
+  readonly dir: "ASC" | "DESC";
+  readonly collation: Collation;
+  readonly nulls?: "FIRST" | "LAST";
+}
+
+/** 同期ソート比較: ORDER BY 指定 (ASC/DESC, collation, NULLS FIRST/LAST) で 2 キー配列を比較する。 */
+export function compareOrderByKeys(
+  a: readonly SqlValue[],
+  b: readonly SqlValue[],
+  orderBy: readonly SortKeySpec[],
+): number {
+  for (let i = 0; i < orderBy.length; i++) {
+    const item = orderBy[i]!;
+    const va = a[i] ?? null;
+    const vb = b[i] ?? null;
+    if (va === null && vb === null) continue;
+    if (va === null || vb === null) {
+      if (item.nulls === "FIRST") return va === null ? -1 : 1;
+      if (item.nulls === "LAST") return va === null ? 1 : -1;
+      // SQLite 既定: ASC では NULL 先頭、DESC では NULL 末尾
+      const cmpNull = va === null ? -1 : 1;
+      return item.dir === "DESC" ? -cmpNull : cmpNull;
+    }
+    const cmp = compareValues(va, vb, item.collation);
+    if (cmp !== 0) return item.dir === "DESC" ? -cmp : cmp;
+  }
+  return 0;
 }

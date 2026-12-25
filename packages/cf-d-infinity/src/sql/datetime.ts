@@ -8,6 +8,7 @@
 // - 'localtime' の現地時刻は常に UTC (Cloudflare Workers の時間帯は UTC)。評価する場所の設定には依らない。
 // - 時刻はユリウス日のミリ秒 (`iJD`) を JS の number で持つ。有効な範囲 (最大 464269060799999) は 2^53 に収まる。
 
+import { SqlError } from "../errors";
 import { asciiFold, formatSqliteReal, sqlInt, sqlReal, sqlText, type SqlValue } from "../value";
 
 /** 日時関数の名前。どれも 'now' を読み得る (引数の値で決まる) ので、時刻なしに定数とみなしてはいけない。 */
@@ -243,7 +244,18 @@ function parseYyyyMmDd(z: string, p: DateTime): boolean {
   return true;
 }
 
-function setToCurrent(p: DateTime, nowMs: number | undefined): boolean {
+/**
+ * 文の時刻。行に束縛した式 (CHECK など) の中では、読むと誤りになる文言を代わりに渡す (sqlite3NotPureFunc)。
+ */
+type Clock = number | undefined | { readonly denied: string };
+
+/** 今の時刻と現地時刻は、行に束縛した式の中では使えない。 */
+function assertPureAllowed(clock: Clock): asserts clock is number | undefined {
+  if (typeof clock === "object") throw new SqlError(clock.denied);
+}
+
+function setToCurrent(p: DateTime, nowMs: Clock): boolean {
+  assertPureAllowed(nowMs);
   // 時計なしで評価する経路があれば、黙って 1970 年にせず誤りにする。
   if (nowMs === undefined) throw new Error("internal: the current time was read without a statement clock");
   p.iJD = Math.trunc(nowMs) + UNIX_EPOCH_JD_MS;
@@ -265,7 +277,7 @@ function setRawNumber(p: DateTime, r: number): void {
   }
 }
 
-function parseDateOrTime(z: string, p: DateTime, nowMs: number | undefined): boolean {
+function parseDateOrTime(z: string, p: DateTime, nowMs: Clock): boolean {
   if (parseYyyyMmDd(z, p) || parseHhMmSs(z, 0, p)) return true;
   if (equalsCi(z, "now")) return setToCurrent(p, nowMs);
   const r = wholeNumber(z);
@@ -421,7 +433,7 @@ function applyOffsetModifier(z: string, p: DateTime): boolean {
 }
 
 /** 修飾子を 1 つ当てる。`idx` は最初の修飾子が 1。読めなければ false (結果は NULL)。 */
-function applyModifier(z: string, p: DateTime, idx: number): boolean {
+function applyModifier(z: string, p: DateTime, idx: number, clock: Clock): boolean {
   if (z === "") return false;
   if (/^[+\-0-9]/.test(z)) return applyOffsetModifier(z, p);
   const word = asciiFold(z);
@@ -503,12 +515,14 @@ function applyModifier(z: string, p: DateTime, idx: number): boolean {
     // 現地時刻は UTC なので、localtime と utc は値を動かさない。範囲外の数に当てると SQLite は意味のない日付
     // (-4713-11-24 など) を返すが、ここでは誤りのままにする (結果は NULL)。
     case "localtime":
+      assertPureAllowed(clock);
       computeJD(p);
       if (!p.isLocal) clearYmdHmsTz(p);
       p.isUtc = false;
       p.isLocal = true;
       return true;
     case "utc":
+      assertPureAllowed(clock);
       if (!p.isUtc) {
         computeJD(p);
         if (p.isError) return false;
@@ -548,7 +562,7 @@ function textArg(v: SqlValue): string | null {
 }
 
 /** 時刻の引数と修飾子を読む。NULL・読めない文字列・範囲外は null (関数の結果は NULL)。 */
-function parseArgs(args: readonly SqlValue[], nowMs: number | undefined): DateTime | null {
+function parseArgs(args: readonly SqlValue[], nowMs: Clock): DateTime | null {
   const p = newDateTime();
   if (args.length === 0) return setToCurrent(p, nowMs) ? p : null;
   const first = args[0]!;
@@ -560,7 +574,7 @@ function parseArgs(args: readonly SqlValue[], nowMs: number | undefined): DateTi
   }
   for (let i = 1; i < args.length; i++) {
     const z = textArg(args[i]!);
-    if (z === null || !applyModifier(z, p, i)) return null;
+    if (z === null || !applyModifier(z, p, i, nowMs)) return null;
   }
   computeJD(p);
   if (p.isError || !isValidJD(p.iJD)) return null;
@@ -720,7 +734,17 @@ function timediff(d1: DateTime, d2: DateTime): string {
 }
 
 /** 日時関数を評価する。`name` は `TIME_FUNCS` の 1 つで、引数の個数は呼び出し側が確かめる。 */
-export function evalTimeFunc(name: string, args: readonly SqlValue[], nowMs: number | undefined): SqlValue {
+export function evalTimeFunc(
+  name: string,
+  args: readonly SqlValue[],
+  stmtNowMs: number | undefined,
+  pureIn?: string,
+): SqlValue {
+  // CURRENT_* は CHECK の中でも読める (他の場所では束縛の時に断る)。
+  const nowMs: Clock =
+    pureIn !== undefined && !name.startsWith("current_")
+      ? { denied: `non-deterministic use of ${name}() in ${pureIn}` }
+      : stmtNowMs;
   if (name === "strftime") {
     const fmt = args.length === 0 ? null : textArg(args[0]!);
     const x = fmt === null ? null : parseArgs(args.slice(1), nowMs);

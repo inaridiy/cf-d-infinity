@@ -1,4 +1,4 @@
-// 2 段階集約アキュムレータ (`CountAcc`, `SumAcc`, `MinMaxAcc`, `GroupConcatAcc`) と
+// 集約アキュムレータ (`CountAcc`, `SumAcc`, `MinMaxAcc`, `GroupConcatAcc`, `JsonGroupAcc`, `OrderedAcc`) と
 // GROUP BY / DISTINCT / HashJoin 用の正規ハッシュキー生成。
 //
 // 設計原則:
@@ -7,35 +7,40 @@
 //   これにより複数 Region 間の合算が完全な可換モノイドとなり、行配置で値・型・溢れの判定が変わらない (規則 4)。
 // - `MinMaxAcc.step()` / `mergePartial()` は新しい勝者を採用したときに `true` を返し、
 //   単一 MIN/MAX クエリの裸列 (`bareValues`) 追跡を 1 段階・2 段階の双方で厳密に同期する。
+// - 結果が入力の並びに依る集約 (`isOrderSensitive`) は部分集約に分けず、並びの決まった入力を Worker で 1 度だけ読む。
+//   集約の中の ORDER BY は `OrderedAcc` が行を溜めて並べ替え、内側のアキュムレータへ渡す。
 
 import { SqlError } from "../errors";
 import {
   INT64_MAX,
   INT64_MIN,
   asciiFold,
+  compareOrderByKeys,
   compareValues,
   sqlBlob,
   sqlInt,
   sqlReal,
   sqlText,
   type Collation,
+  type SortKeySpec,
   type SqlValue,
 } from "../value";
 import { ExactSumState } from "./exact-sum";
-import type { BoundAggCall } from "./expr-ir";
+import { exprEquals, type BoundAggCall } from "./expr-ir";
 import {
   NEG_TWO_POW_63_FLOAT,
   TWO_POW_63_FLOAT,
   bytesToUpperHex,
   castToTextValue,
 } from "./functions";
+import { jsonTextOf, jsonTextResult, quoteJsonString } from "./json";
 
 /**
  * 2 段階集約アキュムレータ。
  * `encodePartial()` / `mergePartial()` で RegionDO Coprocessor から Worker へ部分状態を無損失転送する。
  */
 export interface AggAccumulator {
-  /** 1 行を投入する。`MinMaxAcc` が新たな勝者を採用した場合は true を返す。 */
+  /** 1 行を投入する。args は `aggInputExprs` の値 (引数、集約の中の ORDER BY の項)。`MinMaxAcc` が新たな勝者を採用した場合は true を返す。 */
   step(args: readonly SqlValue[]): boolean;
   /** 同種集約の部分状態 (`encodePartial()` の出力) を合算する。`MinMaxAcc` が勝者を更新したら true。 */
   mergePartial(partial: SqlValue): boolean;
@@ -330,8 +335,150 @@ class GroupConcatAcc implements AggAccumulator {
   }
 }
 
+/** json(b)_group_array / json(b)_group_object。値の JSON の文面を溜め、最後につなぐ。 */
+class JsonGroupAcc implements AggAccumulator {
+  private readonly items: string[] = [];
+  private readonly seen?: Set<string>;
+  private bytes = 0;
+  private steps = 0;
+
+  constructor(
+    private readonly isObject: boolean,
+    private readonly blob: boolean,
+    distinct: boolean,
+    private readonly collation: Collation,
+  ) {
+    if (distinct) this.seen = new Set();
+  }
+
+  step(args: readonly SqlValue[]): boolean {
+    const first = args[0] ?? null;
+    if (this.seen) {
+      const k = valueHashKey(first, this.collation);
+      if (this.seen.has(k)) return false;
+      this.seen.add(k);
+      this.bytes += 48 + k.length * 2;
+    }
+    this.steps++;
+    let item: string;
+    if (this.isObject) {
+      // 名前が NULL の組は、値を見ずに捨てる。
+      if (first === null) return false;
+      item = `${quoteJsonString(castToTextValue(first).split("\0", 1)[0]!)}:${jsonTextOf(args[1] ?? null)}`;
+    } else {
+      item = jsonTextOf(first);
+    }
+    this.items.push(item);
+    this.bytes += 24 + item.length * 2;
+    return false;
+  }
+
+  mergePartial(): boolean {
+    throw new Error("json group aggregates have no partial state");
+  }
+
+  encodePartial(): SqlValue {
+    throw new Error("json group aggregates have no partial state");
+  }
+
+  finalize(): SqlValue {
+    const body = this.items.join(",");
+    // 行がないとき、jsonb_* も JSONB ではなく文面を返す (SQLite 3.51 と同じ)。
+    return jsonTextResult(this.isObject ? `{${body}}` : `[${body}]`, this.blob && this.steps > 0);
+  }
+
+  estimateBytes(): number {
+    return 80 + this.bytes;
+  }
+}
+
+/**
+ * 集約の中の ORDER BY。行を溜め、項の順に (同じなら入力の順に) 並べて内側へ渡す。
+ * DISTINCT は並べ替える前に重複を除く。同じとみなす値 (照合の下で等しい文字列、1 と 1.0) のうち残すのは最初のもの。ただし
+ * 項が引数そのもの (`f(DISTINCT x ORDER BY x)`) なら最後のもの (SQLite は項の索引への上書きで重複を除く)。
+ */
+class OrderedAcc implements AggAccumulator {
+  private readonly rows: { readonly args: readonly SqlValue[]; readonly keys: readonly SqlValue[] }[] = [];
+  /** DISTINCT のときの、値から rows の添字への対応。 */
+  private readonly seen?: Map<string, number>;
+  private readonly keepLast: boolean;
+  private bytes = 80;
+
+  constructor(
+    private readonly inner: () => AggAccumulator,
+    private readonly argCount: number,
+    private readonly orderBy: readonly SortKeySpec[],
+    distinct: "first" | "last" | null,
+    private readonly collation: Collation,
+  ) {
+    if (distinct) this.seen = new Map();
+    this.keepLast = distinct === "last";
+  }
+
+  step(input: readonly SqlValue[]): boolean {
+    const row = { args: input.slice(0, this.argCount), keys: input.slice(this.argCount) };
+    if (this.seen) {
+      const k = valueHashKey(input[0] ?? null, this.collation);
+      const at = this.seen.get(k);
+      if (at !== undefined) {
+        if (this.keepLast) this.rows[at] = row;
+        return false;
+      }
+      this.seen.set(k, this.rows.length);
+      this.bytes += 48 + k.length * 2;
+    }
+    this.rows.push(row);
+    this.bytes += 48;
+    for (const v of input) this.bytes += estimateSqlValueBytes(v);
+    return false;
+  }
+
+  mergePartial(): boolean {
+    throw new Error("ordered aggregates have no partial state");
+  }
+
+  encodePartial(): SqlValue {
+    throw new Error("ordered aggregates have no partial state");
+  }
+
+  finalize(): SqlValue {
+    const acc = this.inner();
+    // Array.prototype.sort は安定なので、項が同じ行は入力の順のまま残る。
+    for (const r of [...this.rows].sort((a, b) => compareOrderByKeys(a.keys, b.keys, this.orderBy))) acc.step(r.args);
+    return acc.finalize();
+  }
+
+  estimateBytes(): number {
+    return this.bytes;
+  }
+}
+
+/** 結果が入力の並びに依る集約か。 */
+function isOrderSensitive(call: BoundAggCall): boolean {
+  switch (call.func) {
+    case "count":
+    case "sum":
+    case "total":
+    case "avg":
+    case "min":
+    case "max":
+      return false;
+    case "group_concat":
+    case "json_group_array":
+    case "json_group_object":
+    case "jsonb_group_array":
+    case "jsonb_group_object":
+      return true;
+  }
+}
+
 /** 集約定義からアキュムレータを生成する。 */
 export function createAggAccumulator(call: BoundAggCall): AggAccumulator {
+  if (call.orderBy && isOrderSensitive(call)) {
+    const { orderBy, distinct, ...plain } = call;
+    const keep = !distinct ? null : orderBy.length === 1 && exprEquals(orderBy[0]!.expr, call.args[0]!) ? "last" : "first";
+    return new OrderedAcc(() => createAggAccumulator({ ...plain, distinct: false }), call.args.length, orderBy, keep, call.collation);
+  }
   switch (call.func) {
     case "count":
       return new CountAcc(call.isStar, call.distinct, call.collation);
@@ -345,12 +492,17 @@ export function createAggAccumulator(call: BoundAggCall): AggAccumulator {
       return new MinMaxAcc(false, call.collation);
     case "group_concat":
       return new GroupConcatAcc(call.distinct, call.collation);
+    case "json_group_array":
+    case "jsonb_group_array":
+      return new JsonGroupAcc(false, call.func === "jsonb_group_array", call.distinct, call.collation);
+    case "json_group_object":
+    case "jsonb_group_object":
+      return new JsonGroupAcc(true, call.func === "jsonb_group_object", false, call.collation);
   }
 }
 
 /** この集約が RegionDO Coprocessor での 2 段階 Partial/Final 分割に安全に対応できるか。 */
 export function isDecomposableAgg(call: BoundAggCall): boolean {
-  // DISTINCT や GROUP_CONCAT (順序・可変区切り依存) は 2 段階分割しない。
-  if (call.distinct) return false;
-  return call.func !== "group_concat";
+  // DISTINCT と、並びに依る集約は 2 段階分割しない。
+  return !call.distinct && !isOrderSensitive(call);
 }

@@ -21,13 +21,13 @@ import {
   encodeDataRowKey,
   encodeDataSlotPrefix,
   encodeDataTableSpan,
-  encodeFtsTableSpan,
   encodeGlobalIndexPrefix,
   encodeUniqueIndexPrefix,
   isMidSlotBoundary,
   nextKeyAfter,
   prefixEnd,
   slot16Of,
+  isOverflowKey,
 } from "../../src/codec/key";
 import { isToastPointer } from "../../src/codec/row";
 import { decodeTableRowSlotsSync } from "../../src/codec/toast";
@@ -36,14 +36,12 @@ import {
   KEYSPACE_START,
   type CatalogDdlMutation,
   type CatalogSnapshot,
-  type ColumnSchema,
   type CoprocessorPlanBase,
   type CoprocessorRunner,
   type IndexColumnSpec,
   type IndexSchema,
   type KeySpan,
   type KvEntry,
-  type PhysicalSlotSchema,
   type SchemaState,
   type SyncKvCursor,
   type SyncMvccReadable,
@@ -53,12 +51,12 @@ import {
   type TxnHandle,
   type WriteOp,
 } from "../../src/contracts/phase1";
-import { ConflictError, ConstraintError, SqlError, StaleSchemaError } from "../../src/errors";
-import { header, stagedIndexWrites, wholeSpace } from "../../src/meta/ddl-kv";
-import { mutate, snapshot, type CatalogState } from "../../src/meta/meta-kernel";
+import { ConflictError, SqlError, StaleSchemaError } from "../../src/errors";
+import { header, stagedIndexWrites, uniqueViolation, verifyAddedColumn, wholeSpace } from "../../src/meta/ddl-kv";
+import { mutate, resolveIndexColumns, snapshot, type CatalogState } from "../../src/meta/meta-kernel";
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
 import type { Runtime } from "../../src/runtime";
-import { applyAffinity, asciiFold, type SqlValue } from "../../src/value";
+import { asciiFold, type SqlValue } from "../../src/value";
 import { decodeFullRawTableRow, encodeIndexKeyAndPayload } from "../../src/codec/index-entry";
 import { matchesDataHeader, runV2Coprocessor } from "../../src/exec/coprocessor";
 import type { V2CoprocessorPlan } from "../../src/sql/plan";
@@ -283,6 +281,11 @@ class InMemMvccStore implements SyncMvccReadable {
     return copy;
   }
 
+  /** 今見える値のある、TOAST のチャンクの数。 */
+  toastChunkCount(): number {
+    return [...this.map.values()].filter((r) => isOverflowKey(r.key) && r.versions.at(-1)?.value).length;
+  }
+
   mutateOutsideSpans(spans: readonly KeySpan[], mode: "delete" | "corrupt"): number {
     let mutated = 0;
     const toDelete: string[] = [];
@@ -404,9 +407,14 @@ export class InMemTxnClient implements TxnClient {
   private store = new InMemMvccStore();
   private logicalTime = 1_000_000;
   private nextRuntimeUuid = 0;
+  private readonly rng = new SeededRng(1);
+  toastChunkCount(): number {
+    return this.store.toastChunkCount();
+  }
   readonly runtime: Runtime = {
     now: () => this.logicalTime,
     random: () => 0.5,
+    randomBytes: (n) => this.rng.bytes(n),
     uuid: () => `inmem-${++this.nextRuntimeUuid}`,
     after: (ms, fn) => {
       let cancelled = false;
@@ -529,6 +537,7 @@ export class InMemTxnClient implements TxnClient {
     copy.schemaEpoch = this.schemaEpoch;
     copy.nextTableId = this.nextTableId;
     copy.nextIndexId = this.nextIndexId;
+    copy.published = this.published;
     for (const [k, v] of this.tablesById) copy.tablesById.set(k, v);
     for (const [k, v] of this.tablesByFoldedName) copy.tablesByFoldedName.set(k, v);
     for (const [k, v] of this.indexOwners) copy.indexOwners.set(k, { ...v });
@@ -543,372 +552,55 @@ export class InMemTxnClient implements TxnClient {
   }
 
   snapshotCatalog(): CatalogSnapshot {
-    return {
-      schemaEpoch: this.schemaEpoch,
-      tablesById: new Map(this.tablesById),
-      tablesByFoldedName: new Map(this.tablesByFoldedName),
-    };
+    return snapshot(this.catalogState());
   }
 
   async getCatalog(): Promise<CatalogSnapshot> {
     return this.snapshotCatalog();
   }
 
-  async executeDdl(ddlOp: CatalogDdlMutation): Promise<CatalogSnapshot> {
-    switch (ddlOp.kind) {
-      case "create_table": {
-        const folded = asciiFold(ddlOp.name);
-        if (this.tablesByFoldedName.has(folded)) {
-          if (ddlOp.ifNotExists) return this.snapshotCatalog();
-          throw new SqlError(`table ${ddlOp.name} already exists`);
-        }
-        if (this.indexOwners.has(folded)) {
-          throw new SqlError(`there is already an index named ${ddlOp.name}`);
-        }
-
-        const tableId = this.nextTableId++;
-        const physicalSlots: PhysicalSlotSchema[] = [];
-        const columns: ColumnSchema[] = [];
-
-        if (ddlOp.rowidMode === "hidden_rowid") {
-          physicalSlots.push({ slotIndex: 0, columnId: 0, dropped: false, defaultValue: null });
-        }
-
-        for (let i = 0; i < ddlOp.columns.length; i++) {
-          const spec = ddlOp.columns[i]!;
-          const columnId = i + 1;
-          const slotIndex = physicalSlots.length;
-          // カタログの既定値は常に列の親和性を適用した正規化値 (契約 `ColumnSchema.defaultValue`)。
-          const defaultValue = applyAffinity(spec.defaultValue, spec.affinity);
-          physicalSlots.push({ slotIndex, columnId, dropped: false, defaultValue });
-          columns.push({
-            columnId,
-            name: spec.name,
-            slotIndex,
-            declaredType: spec.declaredType,
-            affinity: spec.affinity,
-            collation: spec.collation,
-            notNull: spec.notNull,
-            defaultValue,
-            ...(spec.defaultExpr ? { defaultExpr: spec.defaultExpr } : {}),
-          });
-        }
-
-        const colByFolded = new Map(columns.map((c) => [asciiFold(c.name), c]));
-        let pkColumns: IndexColumnSpec[];
-        if (ddlOp.rowidMode === "hidden_rowid") {
-          pkColumns = [{ columnId: 0, slotIndex: 0, dir: "ASC", collation: "BINARY" }];
-        } else {
-          pkColumns = ddlOp.pkColumns.map((ref) => {
-            const c = colByFolded.get(asciiFold(ref.columnName));
-            if (!c) throw new SqlError(`no such column: ${ref.columnName}`);
-            return {
-              columnId: c.columnId,
-              slotIndex: c.slotIndex,
-              dir: ref.dir,
-              collation: ref.collation,
-            };
-          });
-        }
-
-        const indexes: IndexSchema[] = [];
-        for (const u of ddlOp.uniqueIndexes) {
-          const indexId = this.nextIndexId++;
-          const keyColumns: IndexColumnSpec[] = u.columns.map((ref) => {
-            const c = colByFolded.get(asciiFold(ref.columnName));
-            if (!c) throw new SqlError(`no such column: ${ref.columnName}`);
-            return {
-              columnId: c.columnId,
-              slotIndex: c.slotIndex,
-              dir: ref.dir,
-              collation: ref.collation,
-            };
-          });
-          const idxSchema: IndexSchema = {
-            indexId,
-            name: u.name,
-            tableId,
-            kind: u.kind,
-            origin: u.origin ?? "unique_constraint",
-            state: "public",
-            keyColumns,
-          };
-          indexes.push(idxSchema);
-        }
-
-        const tableSchema: TableSchema = {
-          tableId,
-          name: ddlOp.name,
-          rowidMode: ddlOp.rowidMode,
-          pkColumns,
-          columns,
-          physicalSlots,
-          indexes,
-          ...(ddlOp.pkConstraintOrder !== undefined ? { pkConstraintOrder: ddlOp.pkConstraintOrder } : {}),
-          ...(ddlOp.fts !== undefined ? { fts: ddlOp.fts } : {}),
-        };
-        this.tablesById.set(tableId, tableSchema);
-        this.tablesByFoldedName.set(folded, tableSchema);
-        this.schemaEpoch++;
-        return this.snapshotCatalog();
+  /** 取引の外の DDL。カタログの変え方は MetaDO と同じ `mutate` に任せ、ここは KV (索引の backfill と、落とした物の掃除) だけを行う。 */
+  async executeDdl(op: CatalogDdlMutation): Promise<CatalogSnapshot> {
+    // 既にある行を確かめる変更は、本物 (DistributedTxnClient) と同じく取引の中の DDL として行う。
+    if (op.kind === "add_column" && op.verifyRows) {
+      const tx = await this.begin();
+      try {
+        await tx.stageDdl(op);
+        await tx.commit();
+      } finally {
+        await tx.rollback();
       }
-
-      case "drop_table": {
-        const folded = asciiFold(ddlOp.name);
-        const table = this.tablesByFoldedName.get(folded);
-        if (!table) {
-          if (ddlOp.ifExists) return this.snapshotCatalog();
-          throw new SqlError(`no such table: ${ddlOp.name}`);
-        }
-        const ts = this.hlc.issue();
-        // テーブル行とローカル索引を掃除 (表の区間だけを読む)
-        const cur = this.store.openCursor(encodeDataTableSpan(table.tableId), ts);
-        const toDelete: Uint8Array[] = [];
-        for (;;) {
-          const ent = cur.next();
-          if (!ent) break;
-          if (decodeDataKeyHeader(ent.key)?.tableId === table.tableId) toDelete.push(ent.key);
-        }
-        cur.close();
-        if (table.fts) {
-          const fc = this.store.openCursor(encodeFtsTableSpan(table.tableId), ts);
-          for (;;) {
-            const ent = fc.next();
-            if (!ent) break;
-            toDelete.push(ent.key);
-          }
-          fc.close();
-        }
-        for (const idx of table.indexes) {
-          if ((idx.origin ?? "user") === "user") this.indexOwners.delete(asciiFold(idx.name));
-          if (idx.kind === "global" || idx.kind === "unique") {
-            const pref =
-              idx.kind === "unique"
-                ? encodeUniqueIndexPrefix(table.tableId, idx.indexId)
-                : encodeGlobalIndexPrefix(table.tableId, idx.indexId);
-            const end = prefixEnd(pref)!;
-            const ic = this.store.openCursor({ startKey: pref, endKey: end }, ts);
-            for (;;) {
-              const ent = ic.next();
-              if (!ent) break;
-              toDelete.push(ent.key);
-            }
-            ic.close();
-          }
-        }
-        for (const k of toDelete) this.store.putCommitted(k, null, ts);
-
-        this.tablesById.delete(table.tableId);
-        this.tablesByFoldedName.delete(folded);
-        this.rowidCounters.delete(table.tableId);
-        this.schemaEpoch++;
-        return this.snapshotCatalog();
-      }
-
-      case "renew_table":
-        // 取引の中でだけ使う (stageDdl)。
-        throw new Error("renew_table outside a transaction");
-
-      case "rename_table": {
-        const oldFolded = asciiFold(ddlOp.oldName);
-        const newFolded = asciiFold(ddlOp.newName);
-        const table = this.tablesByFoldedName.get(oldFolded);
-        if (!table) throw new SqlError(`no such table: ${ddlOp.oldName}`);
-        if (table.fts && table.columns.some((c) => asciiFold(c.name) === newFolded)) {
-          throw new SqlError(`vtable constructor failed: ${ddlOp.newName}`);
-        }
-        if (oldFolded !== newFolded && (this.tablesByFoldedName.has(newFolded) || this.indexOwners.has(newFolded))) {
-          throw new SqlError(`there is already another table or index with this name: ${ddlOp.newName}`);
-        }
-        // SQLite と同じく制約索引 `sqlite_autoindex_<表>_<n>` も新しい表名へ付け替える。制約索引は表に従属し
-        // ユーザ索引の名前空間に入らないため、旧名で表を作り直しても衝突しない (I4: RENAME 非衝突)。
-        const oldPrefix = `sqlite_autoindex_${table.name}_`;
-        const renamed: TableSchema = {
-          ...table,
-          name: ddlOp.newName,
-          indexes: table.indexes.map((idx) =>
-            (idx.origin ?? "user") !== "user" && idx.name.startsWith(oldPrefix)
-              ? { ...idx, name: `sqlite_autoindex_${ddlOp.newName}_${idx.name.slice(oldPrefix.length)}` }
-              : idx,
-          ),
-        };
-        this.tablesByFoldedName.delete(oldFolded);
-        this.tablesById.set(table.tableId, renamed);
-        this.tablesByFoldedName.set(newFolded, renamed);
-        this.schemaEpoch++;
-        return this.snapshotCatalog();
-      }
-
-      case "add_column": {
-        const folded = asciiFold(ddlOp.tableName);
-        const table = this.tablesByFoldedName.get(folded);
-        if (!table) throw new SqlError(`no such table: ${ddlOp.tableName}`);
-        if (table.fts) throw new SqlError("virtual tables may not be altered");
-        if (table.columns.some((c) => asciiFold(c.name) === asciiFold(ddlOp.column.name))) {
-          throw new SqlError(`duplicate column name: ${ddlOp.column.name}`);
-        }
-        const maxColId = table.columns.reduce((m, c) => Math.max(m, c.columnId), 0);
-        const slotIndex = table.physicalSlots.length;
-        const defaultValue = applyAffinity(ddlOp.column.defaultValue, ddlOp.column.affinity);
-        const newCol: ColumnSchema = {
-          columnId: maxColId + 1,
-          name: ddlOp.column.name,
-          slotIndex,
-          declaredType: ddlOp.column.declaredType,
-          affinity: ddlOp.column.affinity,
-          collation: ddlOp.column.collation,
-          notNull: ddlOp.column.notNull,
-          defaultValue,
-        };
-        const newSlot: PhysicalSlotSchema = {
-          slotIndex,
-          columnId: newCol.columnId,
-          dropped: false,
-          defaultValue,
-        };
-        const updated: TableSchema = {
-          ...table,
-          columns: [...table.columns, newCol],
-          physicalSlots: [...table.physicalSlots, newSlot],
-        };
-        this.tablesById.set(table.tableId, updated);
-        this.tablesByFoldedName.set(folded, updated);
-        this.schemaEpoch++;
-        return this.snapshotCatalog();
-      }
-
-      case "create_index": {
-        const foldedIdx = asciiFold(ddlOp.name);
-        // SQLite は同名の表があれば IF NOT EXISTS でも失敗する (索引が既にあるときだけ黙って成功する)。
-        if (this.tablesByFoldedName.has(foldedIdx)) {
-          throw new SqlError(`there is already a table named ${ddlOp.name}`);
-        }
-        if (this.indexOwners.has(foldedIdx)) {
-          if (ddlOp.ifNotExists) return this.snapshotCatalog();
-          throw new SqlError(`index ${ddlOp.name} already exists`);
-        }
-        const table = this.tablesByFoldedName.get(asciiFold(ddlOp.tableName));
-        if (!table) throw new SqlError(`no such table: ${ddlOp.tableName}`);
-        if (table.fts) throw new SqlError("virtual tables may not be indexed");
-        if ((ddlOp.tableId !== undefined || ddlOp.whereExpr !== undefined) && table.tableId !== ddlOp.tableId) {
-          throw new StaleSchemaError(Math.max(0, this.schemaEpoch - 1), this.schemaEpoch);
-        }
-        const colByFolded = new Map(table.columns.map((c) => [asciiFold(c.name), c]));
-        const keyColumns: IndexColumnSpec[] = ddlOp.columns.map((ref) => {
-          const c = colByFolded.get(asciiFold(ref.columnName));
-          if (!c) throw new SqlError(`no such column: ${ref.columnName}`);
-          return {
-            columnId: c.columnId,
-            slotIndex: c.slotIndex,
-            dir: ref.dir,
-            collation: ref.collation,
-          };
-        });
-        const indexId = this.nextIndexId++;
-        const newIndex: IndexSchema = {
-          indexId,
-          name: ddlOp.name,
-          tableId: table.tableId,
-          kind: ddlOp.kind_,
-          origin: "user",
-          state: "public",
-          keyColumns,
-          ...(ddlOp.whereExpr !== undefined ? { whereExpr: ddlOp.whereExpr } : {}),
-        };
-
-        // 既存行をバックフィル (UNIQUE 索引なら一意性違反も同時に検証)
-        const readTs = this.hlc.issue();
-        const cur = this.store.openCursor(encodeDataTableSpan(table.tableId), readTs);
-        const backfillWrites: { key: Uint8Array; value: Uint8Array }[] = [];
-        const uniqueSeen = new Set<string>();
-        try {
-          for (;;) {
-            const ent = cur.next();
-            if (!ent) break;
-            if (!matchesDataHeader(ent.key, table.tableId, 0)) continue;
-            const slots = this.decodeAllSlotsAt(table, ent.key, ent.value, readTs);
-            const built = encodeIndexKeyAndPayload(table, newIndex, slots);
-            if (!built) continue;
-            if (newIndex.kind === "unique" && !built.hasNull) {
-              const hex = keyToHex(built.key);
-              if (uniqueSeen.has(hex)) {
-                throw new ConstraintError(`UNIQUE constraint failed: ${table.name}`);
-              }
-              uniqueSeen.add(hex);
-            }
-            backfillWrites.push({ key: built.key, value: built.value });
-          }
-        } finally {
-          cur.close();
-        }
-
-        const commitTs = this.hlc.issue();
-        for (const w of backfillWrites) {
-          this.store.putCommitted(w.key, w.value, commitTs);
-        }
-
-        const updated: TableSchema = { ...table, indexes: [...table.indexes, newIndex] };
-        this.tablesById.set(table.tableId, updated);
-        this.tablesByFoldedName.set(asciiFold(table.name), updated);
-        this.indexOwners.set(foldedIdx, { tableId: table.tableId, indexId });
-        this.schemaEpoch++;
-        return this.snapshotCatalog();
-      }
-
-      case "drop_index": {
-        const foldedIdx = asciiFold(ddlOp.name);
-        const owner = this.indexOwners.get(foldedIdx);
-        if (!owner) {
-          for (const t of this.tablesById.values()) {
-            if (t.indexes.some((i) => (i.origin ?? "user") !== "user" && asciiFold(i.name) === foldedIdx)) {
-              throw new SqlError("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped");
-            }
-          }
-          if (ddlOp.ifExists) return this.snapshotCatalog();
-          throw new SqlError(`no such index: ${ddlOp.name}`);
-        }
-        const table = this.tablesById.get(owner.tableId);
-        if (table) {
-          const idx = table.indexes.find((i) => i.indexId === owner.indexId);
-          if (idx) {
-            const ts = this.hlc.issue();
-            const toDelete: Uint8Array[] = [];
-            if (idx.kind === "local") {
-              const cur = this.store.openCursor(encodeDataTableSpan(table.tableId), ts);
-              for (;;) {
-                const ent = cur.next();
-                if (!ent) break;
-                if (matchesDataHeader(ent.key, table.tableId, idx.indexId)) toDelete.push(ent.key);
-              }
-              cur.close();
-            } else {
-              const pref =
-                idx.kind === "unique"
-                  ? encodeUniqueIndexPrefix(table.tableId, idx.indexId)
-                  : encodeGlobalIndexPrefix(table.tableId, idx.indexId);
-              const cur = this.store.openCursor({ startKey: pref, endKey: prefixEnd(pref)! }, ts);
-              for (;;) {
-                const ent = cur.next();
-                if (!ent) break;
-                toDelete.push(ent.key);
-              }
-              cur.close();
-            }
-            for (const k of toDelete) this.store.putCommitted(k, null, ts);
-
-            const updated: TableSchema = {
-              ...table,
-              indexes: table.indexes.filter((i) => i.indexId !== idx.indexId),
-            };
-            this.tablesById.set(table.tableId, updated);
-            this.tablesByFoldedName.set(asciiFold(table.name), updated);
-          }
-        }
-        this.indexOwners.delete(foldedIdx);
-        this.schemaEpoch++;
-        return this.snapshotCatalog();
-      }
+      return this.snapshotCatalog();
     }
+    const state = this.catalogState();
+    if (!mutate(state, op)) return this.snapshotCatalog();
+    if (op.kind === "create_index") {
+      const known = new Set([...this.tablesById.values()].flatMap((t) => t.indexes.map((i) => i.indexId)));
+      const table = state.tables.find((t) => t.indexes.some((i) => !known.has(i.indexId)))!;
+      this.backfillNow(table, table.indexes.find((i) => !known.has(i.indexId))!);
+    }
+    this.nextTableId = state.nextTableId;
+    this.nextIndexId = state.nextIndexId;
+    this.publishState(state, op.kind === "drop_table" || op.kind === "drop_index");
+    return this.snapshotCatalog();
+  }
+
+  /** 既存の行から索引のエントリを作る。UNIQUE の重複があれば何も書かずに投げる。 */
+  private backfillNow(table: TableSchema, index: IndexSchema): void {
+    const seen = new Set<string>();
+    const writes: { key: Uint8Array; value: Uint8Array }[] = [];
+    for (const slots of this.scanTableRowsAt(table, this.hlc.issue())) {
+      const built = encodeIndexKeyAndPayload(table, index, slots);
+      if (!built) continue;
+      if (index.kind === "unique" && !built.hasNull) {
+        const hex = keyToHex(built.key);
+        if (seen.has(hex)) throw uniqueViolation(table, index);
+        seen.add(hex);
+      }
+      writes.push({ key: built.key, value: built.value });
+    }
+    const commitTs = this.hlc.issue();
+    for (const w of writes) this.store.putCommitted(w.key, w.value, commitTs);
   }
 
   /** テスト用: 次回以降の読取/実行で指定回数だけ StaleSchemaError を発生させる。 */
@@ -1017,12 +709,7 @@ export class InMemTxnClient implements TxnClient {
       // 分散実装の試験 (test/q4-unique-online-replays.test.ts) が扱う。
       throw new Error("this harness does not build UNIQUE indexes online");
     }
-    const colByFolded = new Map(table.columns.map((c) => [asciiFold(c.name), c]));
-    const keyColumns: IndexColumnSpec[] = op.columns.map((ref) => {
-      const c = colByFolded.get(asciiFold(ref.columnName));
-      if (!c) throw new SqlError(`no such column: ${ref.columnName}`);
-      return { columnId: c.columnId, slotIndex: c.slotIndex, dir: ref.dir, collation: ref.collation };
-    });
+    const keyColumns = resolveIndexColumns(table.columns, op.columns);
     const indexId = this.nextIndexId++;
     const newIndex: IndexSchema = {
       indexId,
@@ -1033,6 +720,7 @@ export class InMemTxnClient implements TxnClient {
       state: "absent",
       keyColumns,
       ...(op.whereExpr !== undefined ? { whereExpr: op.whereExpr } : {}),
+      ...(op.whereText !== undefined ? { whereText: op.whereText } : {}),
     };
     const updated: TableSchema = { ...table, indexes: [...table.indexes, newIndex] };
     this.tablesById.set(table.tableId, updated);
@@ -1185,11 +873,19 @@ export class InMemTxnClient implements TxnClient {
     if (rowid > cur) this.rowidCounters.set(tableId, rowid);
   }
 
-  /** 取引の手元の版 prev (なければ公開中の版) に op を重ねる。何も変わらなければ null。採番は中止しても戻さない (Q9)。 */
-  stageCatalog(prev: CatalogState | undefined, op: CatalogDdlMutation): CatalogState | null {
+  /** 版 prev (なければ公開中の版) を MetaDO の持つ形にした写し。採番の続きは常にクライアントのもの。 */
+  /** 公開中の版。表のほか (user_version など) はここだけが持つ。 */
+  private published?: CatalogState;
+  private catalogState(prev?: CatalogState): CatalogState {
     const { schemaEpoch, nextTableId, nextIndexId } = this;
     const tables = prev?.tables ?? [...this.tablesById.values()];
-    const state: CatalogState = { schemaEpoch, minSchemaEpoch: schemaEpoch, nextTableId, nextIndexId, tables: [...tables] };
+    return { ...(prev ?? this.published), schemaEpoch, minSchemaEpoch: schemaEpoch, nextTableId, nextIndexId, tables: [...tables] };
+  }
+
+  /** 取引の手元の版 prev (なければ公開中の版) に op を重ねる。何も変わらなければ null。採番は中止しても戻さない (Q9)。 */
+  stageCatalog(prev: CatalogState | undefined, op: CatalogDdlMutation): CatalogState | null {
+    const { schemaEpoch } = this;
+    const state = this.catalogState(prev);
     if (!mutate(state, op)) return null;
     state.schemaEpoch = state.minSchemaEpoch = schemaEpoch + 1;
     this.nextTableId = state.nextTableId;
@@ -1197,8 +893,9 @@ export class InMemTxnClient implements TxnClient {
     return state;
   }
 
-  /** 取引の中の DDL を公開する。落とした表と外した索引のキーはその場で消す。 */
-  private publishStaged(state: CatalogState): void {
+  /** 版を公開する。sweep なら、落とした表と外した索引のキーをその場で消す。 */
+  private publishState(state: CatalogState, sweep: boolean): void {
+    this.published = state;
     this.schemaEpoch = state.schemaEpoch;
     for (const map of [this.tablesById, this.tablesByFoldedName, this.indexOwners]) map.clear();
     for (const t of state.tables) {
@@ -1207,6 +904,7 @@ export class InMemTxnClient implements TxnClient {
       for (const idx of t.indexes)
         if ((idx.origin ?? "user") === "user") this.indexOwners.set(asciiFold(idx.name), { tableId: t.tableId, indexId: idx.indexId });
     }
+    if (!sweep) return;
     const ts = this.hlc.issue();
     const cur = this.store.openCursor(wholeSpace, ts);
     for (let ent; (ent = cur.next()); ) if (!this.isLive(ent.key)) this.store.putCommitted(ent.key, null, ts);
@@ -1250,7 +948,7 @@ export class InMemTxnClient implements TxnClient {
       }
     }
     if (staged) {
-      this.publishStaged(staged);
+      this.publishState(staged, true);
       ops = ops.filter((op) => this.isLive(op.key));
     }
     this.logicalTime++;
@@ -1327,6 +1025,7 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
     const next = this.client.stageCatalog(this.staged, op);
     if (!next) return this.catalog;
     const entries = op.kind === "create_index" ? await stagedIndexWrites(this, snapshot(next)) : [];
+    await verifyAddedColumn(this, snapshot(next), op, this.client.runtime);
     this.ddlLog.push({ at: this.createSavepoint(), before: this.staged });
     this.staged = next;
     this.stageWrites(entries);

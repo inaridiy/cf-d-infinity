@@ -103,7 +103,7 @@ async function deleteContentRow(txn: TxnHandle, table: TableSchema, rowid: bigin
 
 /** rowid を省いた行の番号。SQLite と同じく、索引にある最大の rowid の次。 */
 async function nextContentRowid(txn: TxnHandle, tableId: number): Promise<bigint> {
-  for await (const { key } of txn.scanKv(encodeFtsDoclenSpan(tableId), { reverse: true, limit: 1 })) {
+  for await (const { key } of txn.scanKv(encodeFtsDoclenSpan(tableId), { reverse: true, limit: 1, pageRows: 1 })) {
     const last = decodeFtsDoclenKeyRowid(key);
     // SQLite はここで空いている番号を乱数で探す。
     if (last === INT64_MAX) throw new SqlError("database or disk is full");
@@ -341,7 +341,7 @@ export async function executeFtsInsert(
       if (source[kept.find(([c]) => c.slotIndex === 0)?.[1] ?? -1] == null) nextRowid = rowid === INT64_MAX ? undefined : rowid + 1n;
       else if (nextRowid !== undefined && rowid >= nextRowid) nextRowid = rowid === INT64_MAX ? undefined : rowid + 1n;
       lastInsertRowid = rowid;
-      if (stmt.returning) returned.push(await evalReturningRow(stmt.returning, slots, ctx));
+      if (stmt.returning) returned.push(await evalReturningRow(stmt.returning, slots, rt));
     }
     await flushPlain();
   } catch (err) {
@@ -406,7 +406,7 @@ export async function executeFtsUpdate(
       if (rows && !old && readsColumns) throw missingContentRow(table, id);
       const before = old ?? table.physicalSlots.map((_, i) => (i === 0 ? sqlInt(id) : null));
       const after = [...before];
-      await applyAssignmentsInPlace(stmt.assignments, before, after, ctx);
+      await applyAssignmentsInPlace(table, stmt.assignments, before, after, ctx);
       const target = numericInt(after[0] as SqlValue);
       if (isContentless(table)) {
         const touched = indexed.some((c) => assigned.has(c.slotIndex));

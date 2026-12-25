@@ -1,5 +1,6 @@
 import { compareBytes } from "../codec/key";
 import {
+  EXPR_COLUMN_ID,
   KEYSPACE_END,
   KEYSPACE_START,
   REGION_ID_RE,
@@ -14,9 +15,17 @@ import {
   type RegionDescriptor,
   type SchemaState,
   type TableSchema,
+  type ViewSchema,
 } from "../contracts/phase1";
 import { ConflictError, NotOwnerError, RetryableSplitError, SqlError, StaleSchemaError } from "../errors";
 import type { Clock, HlcBytes } from "../hlc";
+import { dropColumn, renameColumn, renameTable, type SchemaDefinitions } from "../sql/alter-schema";
+import {
+  addColumnText,
+  completeDefinitions,
+  nextSchemaRowid,
+  tableText,
+} from "../sql/schema-text";
 import type { SqliteKvBackend } from "../storage/backend";
 import { applyAffinity, asciiFold, INT64_MAX } from "../value";
 
@@ -27,6 +36,9 @@ export interface CatalogState {
   nextTableId: number;
   nextIndexId: number;
   tables: TableSchema[];
+  views?: readonly ViewSchema[];
+  userVersion?: number;
+  applicationId?: number;
 }
 
 // カタログ既定値の int64、BLOB、非有限実数、負のゼロを JSON で失わない。
@@ -55,10 +67,15 @@ export function snapshot(state: CatalogState): CatalogSnapshot {
     schemaEpoch: state.schemaEpoch,
     tablesById: new Map(state.tables.map((t) => [t.tableId, t])),
     tablesByFoldedName: new Map(state.tables.map((t) => [asciiFold(t.name), t])),
+    ...(state.views?.length ? { viewsByFoldedName: new Map(state.views.map((v) => [asciiFold(v.name), v])) } : {}),
+    ...(state.userVersion !== undefined ? { userVersion: state.userVersion } : {}),
+    ...(state.applicationId !== undefined ? { applicationId: state.applicationId } : {}),
   };
 }
-function resolve(columns: readonly ColumnSchema[], refs: readonly NewIndexColumnRef[]): IndexColumnSpec[] {
-  return refs.map(({ columnName, dir, collation }) => {
+/** 索引と主キーの列の指定を、表の物理の位置に直す。 */
+export function resolveIndexColumns(columns: readonly ColumnSchema[], refs: readonly NewIndexColumnRef[]): IndexColumnSpec[] {
+  return refs.map(({ columnName, expr, dir, collation }) => {
+    if (expr) return { slotIndex: -1, columnId: EXPR_COLUMN_ID, dir, collation, expr };
     const col = columns.find((c) => asciiFold(c.name) === asciiFold(columnName));
     if (!col) throw new SqlError("no such column: " + columnName);
     return { slotIndex: col.slotIndex, columnId: col.columnId, dir, collation };
@@ -76,13 +93,20 @@ function column(spec: NewColumnSpec, columnId: number, slotIndex: number) {
 
 /** state に op を施し、変わったかどうかを返す。できない変更なら、state を変えずに投げる。 */
 export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: MetaFaults = {}): boolean {
-  const tables = state.tables;
+  const tables = completeDefinitions(state.tables);
   const same = (a: string, b: string) => asciiFold(a) === asciiFold(b);
   const find = (name: string) => tables.find((t) => same(t.name, name));
   // 制約索引は不変 ID で識別する。改名前の表名を含む内部名は利用者の名前を占有しない。
   const userIndex = (i: IndexSchema) => (i.origin ?? "user") === "user";
   const owner = (name: string) => tables.find((t) => t.indexes.some((i) => userIndex(i) && same(i.name, name)));
-  const occupied = (name: string) => find(name) || owner(name);
+  const views = state.views ?? [];
+  const findView = (name: string) => views.find((v) => same(v.name, name));
+  /** 新しい定義の名前が使われていれば、SQLite と同じ文言で投げる。 */
+  const assertFree = (name: string) => {
+    if (findView(name)) throw new SqlError(`view ${name} already exists`);
+    if (find(name)) throw new SqlError(`table ${name} already exists`);
+    if (owner(name)) throw new SqlError(`there is already an index named ${name}`);
+  };
   const table = (name: string) => {
     const match = find(name);
     if (!match) throw new SqlError("no such table: " + name);
@@ -91,12 +115,16 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
   const replace = (t: TableSchema, patch: Partial<TableSchema>) => {
     tables[tables.indexOf(t)] = { ...t, ...patch };
   };
+  /** 他の定義にも及ぶ変更の結果を取り込む。 */
+  const redefine = (defs: SchemaDefinitions) => {
+    tables.splice(0, tables.length, ...defs.tables);
+    if (views.length > 0) state.views = defs.views;
+  };
   switch (op.kind) {
     case "create_table": {
-      if (occupied(op.name)) {
-        if (op.ifNotExists && find(op.name)) return false;
-        throw new SqlError("table already exists: " + op.name);
-      }
+      if (op.ifNotExists && (find(op.name) || findView(op.name))) return false;
+      assertFree(op.name);
+      const schemaRowid = nextSchemaRowid(tables, views);
       const dropped = faults.reuseTableId
         ? Array.from({ length: state.nextTableId - 1 }, (_, i) => i + 1).find((id) => !tables.some((t) => t.tableId === id))
         : undefined;
@@ -114,11 +142,11 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       const pkColumns: IndexColumnSpec[] =
         op.rowidMode === "hidden_rowid"
           ? [{ columnId: 0, slotIndex: 0, dir: "ASC", collation: "BINARY" }]
-          : resolve(columns, op.pkColumns);
+          : resolveIndexColumns(columns, op.pkColumns);
       const indexes: IndexSchema[] = [];
       for (const index of op.uniqueIndexes) {
         const origin = index.origin ?? "user";
-        if (origin === "user" && (occupied(index.name) || same(index.name, op.name) ||
+        if (origin === "user" && (find(index.name) || owner(index.name) || same(index.name, op.name) ||
             indexes.some((i) => userIndex(i) && same(i.name, index.name))))
           throw new SqlError("duplicate index name");
         indexes.push({
@@ -128,10 +156,12 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
           kind: index.kind,
           origin,
           state: "public",
-          keyColumns: resolve(columns, index.columns),
+          keyColumns: resolveIndexColumns(columns, index.columns),
+          schemaRowid: schemaRowid + 1 + indexes.length,
+          ...(index.onConflict ? { onConflict: index.onConflict } : {}),
         });
       }
-      tables.push({
+      const created: TableSchema = {
         tableId,
         name: op.name,
         rowidMode: op.rowidMode,
@@ -140,11 +170,18 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
         physicalSlots,
         indexes,
         ...(op.pkConstraintOrder !== undefined ? { pkConstraintOrder: op.pkConstraintOrder } : {}),
+        ...(op.checks?.length ? { checks: op.checks } : {}),
+        ...(op.pkOnConflict ? { pkOnConflict: op.pkOnConflict } : {}),
+        ...(op.strict ? { strict: true } : {}),
         ...(op.fts !== undefined ? { fts: op.fts } : {}),
-      });
+        schemaRowid,
+      };
+      tables.push({ ...created, sql: op.sql ?? tableText(created) });
       break;
     }
     case "drop_table": {
+      const view = findView(op.name);
+      if (view) throw new SqlError(`use DROP VIEW to delete view ${view.name}`);
       if (op.ifExists && !find(op.name)) return false;
       tables.splice(tables.indexOf(table(op.name)), 1);
       break;
@@ -158,38 +195,55 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       break;
     }
     case "rename_table": {
+      const view = findView(op.oldName);
+      if (view) throw new SqlError(`view ${view.name} may not be altered`);
       const t = table(op.oldName);
       if (t.fts && t.columns.some((c) => same(c.name, op.newName))) {
         throw new SqlError("vtable constructor failed: " + op.newName);
       }
-      if (!same(t.name, op.newName) && occupied(op.newName))
-        throw new SqlError("table or index already exists: " + op.newName);
-      const oldPrefix = `sqlite_autoindex_${t.name}_`;
-      const indexes = t.indexes.map((idx) =>
-        !userIndex(idx) && idx.name.startsWith(oldPrefix)
-          ? { ...idx, name: `sqlite_autoindex_${op.newName}_${idx.name.slice(oldPrefix.length)}` }
-          : idx,
-      );
-      replace(t, { name: op.newName, indexes });
+      // SQLite と同じく、大文字小文字だけを替える改名も断る。
+      if (find(op.newName) || owner(op.newName) || findView(op.newName))
+        throw new SqlError("there is already another table or index with this name: " + op.newName);
+      redefine(renameTable({ tables, views }, t, op.newName));
+      break;
+    }
+    case "rename_column": {
+      const view = findView(op.tableName);
+      if (view) throw new SqlError(`cannot rename columns of view "${view.name}"`);
+      redefine(renameColumn({ tables, views }, table(op.tableName), op.oldName, op.newName, op.quoted));
+      break;
+    }
+    case "drop_column": {
+      const view = findView(op.tableName);
+      if (view) throw new SqlError(`cannot drop column from view "${view.name}"`);
+      redefine(dropColumn({ tables, views }, table(op.tableName), op.columnName));
       break;
     }
     case "add_column": {
+      if (findView(op.tableName)) throw new SqlError("Cannot add a column to a view");
       const t = table(op.tableName);
       if (t.fts) throw new SqlError("virtual tables may not be altered");
+      if (op.boundTo && (op.boundTo.tableId !== t.tableId || op.boundTo.slotCount !== t.physicalSlots.length))
+        throw new StaleSchemaError(Math.max(0, state.schemaEpoch - 1), state.schemaEpoch);
       if (t.columns.some((c) => same(c.name, op.column.name)))
         throw new SqlError("duplicate column name: " + op.column.name);
       const columnId = t.physicalSlots.reduce((max, slot) => Math.max(max, slot.columnId), 0) + 1;
       const { logical, physical } = column(op.column, columnId, t.physicalSlots.length);
-      replace(t, {
+      const added: TableSchema = {
+        ...t,
         columns: [...t.columns, logical],
         physicalSlots: [...t.physicalSlots, physical],
-      });
+        ...(op.checks?.length ? { checks: [...(t.checks ?? []), ...op.checks] } : {}),
+      };
+      replace(t, { ...added, sql: op.columnSql !== undefined ? addColumnText(t.sql!, op.columnSql) : tableText(added) });
       break;
     }
     case "create_index": {
-      if (occupied(op.name)) {
-        if (op.ifNotExists && owner(op.name)) return false;
-        throw new SqlError("index already exists: " + op.name);
+      // SQLite は同名の表があれば IF NOT EXISTS でも失敗する (索引が既にあるときだけ黙って成功する)。
+      if (find(op.name) || findView(op.name)) throw new SqlError(`there is already a table named ${op.name}`);
+      if (owner(op.name)) {
+        if (op.ifNotExists) return false;
+        throw new SqlError(`index ${op.name} already exists`);
       }
       const t = table(op.tableName);
       if (t.fts) throw new SqlError("virtual tables may not be indexed");
@@ -206,8 +260,11 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
             kind: op.kind_,
             origin: "user",
             state: "public",
-            keyColumns: resolve(t.columns, op.columns),
+            keyColumns: resolveIndexColumns(t.columns, op.columns),
             ...(op.whereExpr !== undefined ? { whereExpr: op.whereExpr } : {}),
+            ...(op.sql !== undefined ? { sql: op.sql } : {}),
+            schemaRowid: nextSchemaRowid(tables, views),
+            ...(op.whereText !== undefined ? { whereText: op.whereText } : {}),
           },
         ],
       });
@@ -224,7 +281,29 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       replace(t, { indexes: t.indexes.filter((i) => !userIndex(i) || !same(i.name, op.name)) });
       break;
     }
+    case "create_view": {
+      if (op.ifNotExists && (find(op.name) || findView(op.name))) return false;
+      assertFree(op.name);
+      state.views = [...views, { name: op.name, sql: op.sql, schemaRowid: nextSchemaRowid(tables, views) }];
+      break;
+    }
+    case "drop_view": {
+      const existing = find(op.name);
+      if (existing) throw new SqlError(`use DROP TABLE to delete table ${existing.name}`);
+      if (!findView(op.name)) {
+        if (op.ifExists) return false;
+        throw new SqlError("no such view: " + op.name);
+      }
+      state.views = views.filter((v) => !same(v.name, op.name));
+      break;
+    }
+    case "set_header": {
+      if ((state[op.field] ?? 0) === op.value) return false;
+      state[op.field] = op.value;
+      break;
+    }
   }
+  state.tables = tables;
   if (state.nextTableId > 0x1_0000_0000 || state.nextIndexId > 0x1_0000_0000)
     throw new SqlError("catalog ID exhausted");
   state.minSchemaEpoch = ++state.schemaEpoch;
@@ -640,7 +719,8 @@ export class MetaKernel {
       const indexesOf = (s: CatalogState) => s.tables.flatMap((t) => t.indexes);
       const without = new Set(indexesOf(build ? before : after).map((i) => i.indexId));
       const index = indexesOf(build ? after : before).find((i) => !without.has(i.indexId))!;
-      this.setCatalog({ ...before, nextIndexId: after.nextIndexId });
+      // 古いカタログの定義に付ける rowid を、作る索引 (after で採番した) と食い違わないように、ここで定める。
+      this.setCatalog({ ...before, tables: completeDefinitions(before.tables), nextIndexId: after.nextIndexId });
       const started = this.putJob({
         jobId,
         request: ddlRequest(op),

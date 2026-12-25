@@ -10,13 +10,14 @@
 // 未確定の書込の重ね合わせは、すべて普通の結合と同じ経路が受け持つ。ここに新しい実行の仕組みは無い。
 //
 // 直すのは、次をすべて満たす条件だけである。それ以外は元のフィルタに残る:
-// - 連言の 1 つで、片辺が内側の裸の列、もう片辺が外側への参照だけの `=`。
+// - 連言の 1 つで、片辺が内側の列か式索引のキーの式、もう片辺が外側への参照だけの `=`。
 // - 外側の式が副問い合わせを含まず、誤りを投げない (内側が 0 行のとき、元の形では評価されない)。
 // - `selectLookupAccessForJoin` がその列から主キーか索引を引けると答える (引けなければ、読む行は減らない)。
 // 条件は、結合では列を持つ側へ下ろす。LEFT JOIN では、WHERE の条件は左へ、ON の条件は右へだけ下ろせる。
 
 import {
   colRefPreserving,
+  collectColRefs,
   exprAffinity,
   exprContainsSubquery,
   exprHasOuterRef,
@@ -26,48 +27,57 @@ import {
 } from "./expr-ir";
 import { hasLocalCols, identityCols, isNonThrowing } from "./decorrelate";
 import { combineConjuncts, splitConjuncts } from "./optimizer-logical";
-import { pointRowBound, selectLookupAccessForJoin } from "./optimizer-spans";
-import { outputColumnOf, readsFtsIndex, type LogicalPlan } from "./plan";
+import { isIndexedExpr, pointRowBound, selectLookupAccessForJoin } from "./optimizer-spans";
+import { mapRecursive, outputColumnOf, readsFtsIndex, type LogicalPlan } from "./plan";
 
 type ScanPlan = Extract<LogicalPlan, { kind: "scan" }>;
 
-/** `内側の列 = 外側の値` の 1 条件。`eq` は条件を結び付ける計画の出力列の上の式。 */
+/** `内側の列 (か式) = 外側の値` の 1 条件。`eq` は条件を結び付ける計画の出力列の上の式。 */
 interface OuterKey {
   /** 元の計画の連言。結び付いたら、元のフィルタから除く。 */
   readonly origin: BoundExpr;
   readonly eq: Extract<BoundExpr, { kind: "binary" }>;
-  readonly column: Extract<BoundExpr, { kind: "col" }>;
+  /** 内側の辺。`eq` と同じ出力列の上の式で、外側への参照を持たない。 */
+  readonly inner: BoundExpr;
   readonly innerOnLeft: boolean;
 }
 
 function asOuterKey(c: BoundExpr): OuterKey | null {
   if (c.kind !== "binary" || c.op !== "=") return null;
-  const isInner = (e: BoundExpr) => e.kind === "col" && (e.outerDepth ?? 0) === 0;
+  const isInner = (e: BoundExpr) => hasLocalCols(e) && !exprHasOuterRef(e) && !exprContainsSubquery(e);
   const isOuter = (e: BoundExpr) =>
     exprHasOuterRef(e) && !hasLocalCols(e) && !exprContainsSubquery(e) && isNonThrowing(e);
   const innerOnLeft = isInner(c.left) && isOuter(c.right);
   if (!innerOnLeft && !(isInner(c.right) && isOuter(c.left))) return null;
-  const column = (innerOnLeft ? c.left : c.right) as OuterKey["column"];
-  return { origin: c, eq: c, column, innerOnLeft };
+  return { origin: c, eq: c, inner: innerOnLeft ? c.left : c.right, innerOnLeft };
+}
+
+/** 内側の辺が読む列が、全て test を満たすか。 */
+function readsOnly(k: OuterKey, test: (i: number) => boolean): boolean {
+  const refs = new Set<number>();
+  collectColRefs(k.inner, refs);
+  return [...refs].every(test);
 }
 
 function remapKey(k: OuterKey, remap: (i: number) => number): OuterKey {
   const eq = remapExprCols(k.eq, remap) as OuterKey["eq"];
-  return { ...k, eq, column: (k.innerOnLeft ? eq.left : eq.right) as OuterKey["column"] };
+  return { ...k, eq, inner: k.innerOnLeft ? eq.left : eq.right };
 }
 
 function lookupTarget(scan: ScanPlan, keys: readonly OuterKey[]) {
   if (readsFtsIndex(scan)) return null;
   return selectLookupAccessForJoin(
     scan,
-    keys.map((k) => k.column),
+    keys.map((k) => k.inner),
     keys.map((k) => resolveComparisonCollation(k.eq.left, k.eq.right)),
-    keys.map((k) => ({ left: exprAffinity(k.innerOnLeft ? k.eq.right : k.eq.left), right: k.column.affinity })),
+    keys.map((k) => ({ left: exprAffinity(k.innerOnLeft ? k.eq.right : k.eq.left), right: exprAffinity(k.inner) })),
   );
 }
 
 /** 条件を、列を持つ走査まで下ろして索引引きに直す。直せた条件の `origin` を `bound` に入れる。出力の列は変えない。 */
-function bindKeys(plan: LogicalPlan, keys: readonly OuterKey[], bound: Set<BoundExpr>): LogicalPlan {
+function bindKeys(plan: LogicalPlan, allKeys: readonly OuterKey[], bound: Set<BoundExpr>): LogicalPlan {
+  // 式は、索引のキーであるものだけを結合に移す。索引にある式は、どの行でも誤りを投げずに評価できると分かっている。
+  const keys = plan.kind === "scan" ? allKeys.filter((k) => k.inner.kind === "col" || isIndexedExpr(plan, k.inner)) : allKeys;
   if (keys.length === 0) return plan;
   switch (plan.kind) {
     case "scan": {
@@ -83,7 +93,7 @@ function bindKeys(plan: LogicalPlan, keys: readonly OuterKey[], bound: Set<Bound
       const condition = combineConjuncts(
         keys.map((k, i): BoundExpr => {
           const outer = colRefPreserving(i, outerExprs[i]!);
-          const inner: BoundExpr = { ...k.column, index: k.column.index + width };
+          const inner = remapExprCols(k.inner, (i) => i + width);
           return { ...k.eq, left: k.innerOnLeft ? inner : outer, right: k.innerOnLeft ? outer : inner };
         }),
       )!;
@@ -106,21 +116,27 @@ function bindKeys(plan: LogicalPlan, keys: readonly OuterKey[], bound: Set<Bound
     case "filter":
       return { ...plan, input: bindKeys(plan.input, keys, bound) };
     case "join": {
+      if (plan.joinType === "FULL") return plan;
       const w = plan.left.schema.length;
-      const left = bindKeys(plan.left, keys.filter((k) => k.column.index < w), bound);
+      const left = bindKeys(plan.left, keys.filter((k) => readsOnly(k, (i) => i < w)), bound);
       if (plan.joinType === "LEFT") return { ...plan, left };
       const right = bindKeys(
         plan.right,
-        keys.filter((k) => k.column.index >= w).map((k) => remapKey(k, (i) => i - w)),
+        keys.filter((k) => readsOnly(k, (i) => i >= w)).map((k) => remapKey(k, (i) => i - w)),
         bound,
       );
       return { ...plan, left, right };
     }
+    case "table_func":
+      return { ...plan, input: bindKeys(plan.input, keys.filter((k) => readsOnly(k, (i) => i < plan.input.schema.length)), bound) };
     case "project": {
-      const passing = keys.flatMap((k) => {
-        const e = plan.exprs[k.column.index];
-        return e?.kind === "col" && (e.outerDepth ?? 0) === 0 ? [remapKey(k, () => e.index)] : [];
-      });
+      const source = (i: number) => {
+        const e = plan.exprs[i];
+        return e?.kind === "col" && (e.outerDepth ?? 0) === 0 ? e.index : undefined;
+      };
+      const passing = keys
+        .filter((k) => readsOnly(k, (i) => source(i) !== undefined))
+        .map((k) => remapKey(k, (i) => source(i)!));
       return { ...plan, input: bindKeys(plan.input, passing, bound) };
     }
     default:
@@ -140,15 +156,15 @@ function bindFilter(plan: Extract<LogicalPlan, { kind: "filter" }>): LogicalPlan
 }
 
 function bindJoin(plan: Extract<LogicalPlan, { kind: "join" }>): LogicalPlan {
-  if (!plan.condition) return plan;
+  if (!plan.condition || plan.joinType === "FULL") return plan;
   const conjuncts = splitConjuncts(plan.condition);
   const keys = outerKeysOf(conjuncts);
   const w = plan.left.schema.length;
   const bound = new Set<BoundExpr>();
-  const onRight = keys.filter((k) => k.column.index >= w).map((k) => remapKey(k, (i) => i - w));
+  const onRight = keys.filter((k) => readsOnly(k, (i) => i >= w)).map((k) => remapKey(k, (i) => i - w));
   const right = bindKeys(plan.right, onRight, bound);
   const left =
-    plan.joinType === "LEFT" ? plan.left : bindKeys(plan.left, keys.filter((k) => k.column.index < w), bound);
+    plan.joinType === "LEFT" ? plan.left : bindKeys(plan.left, keys.filter((k) => readsOnly(k, (i) => i < w)), bound);
   if (bound.size === 0) return plan;
   return { ...plan, left, right, condition: combineConjuncts(conjuncts.filter((c) => !bound.has(c))) };
 }
@@ -159,7 +175,10 @@ export function passCorrelatedLookup(plan: LogicalPlan): LogicalPlan {
     case "scan":
     case "values":
     case "empty":
+    case "working_scan":
       return plan;
+    case "recursive":
+      return mapRecursive<LogicalPlan>(plan, passCorrelatedLookup, (e) => e);
     case "filter":
       return bindFilter({ ...plan, input: passCorrelatedLookup(plan.input) });
     case "join":
@@ -173,6 +192,8 @@ export function passCorrelatedLookup(plan: LogicalPlan): LogicalPlan {
     case "limit":
     case "distinct":
     case "subquery_scan":
+    case "shared":
+    case "table_func":
     case "window":
       return { ...plan, input: passCorrelatedLookup(plan.input) };
   }
@@ -201,15 +222,22 @@ function outerRowBound(plan: LogicalPlan): number {
     case "sort":
     case "distinct":
     case "subquery_scan":
+    case "shared":
     case "window":
       return outerRowBound(plan.input);
     case "aggregate":
       return plan.hasGroupBy ? outerRowBound(plan.input) : 1;
     case "join":
+      if (plan.joinType === "FULL") return Infinity;
       // LEFT JOIN は、右が 0 行でも左の行を残す。
       return outerRowBound(plan.left) * Math.max(1, outerRowBound(plan.right));
+    case "table_func":
+      return outerRowBound(plan.input) === 0 ? 0 : Infinity;
     case "compound":
       return outerRowBound(plan.left) + outerRowBound(plan.right);
+    case "recursive":
+    case "working_scan":
+      return Infinity;
   }
 }
 

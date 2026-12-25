@@ -47,7 +47,8 @@ SQLite. There are three prefixes:
 
 - `d | tableId | slot | kind | primary key`: rows. `slot` is a 16-bit hash of the primary key's first column. It spreads
   sequential keys over the table's range, so that inserts do not all land on the last Region. A scan without `ORDER BY`
-  therefore returns rows in hash order, not in rowid order. An index whose first column is the primary key's first
+  therefore returns rows in hash order, not in rowid order. The same holds for the rows that
+  `group_concat` or `json_group_array` collects: give the aggregate an `ORDER BY`, or read from an ordered subquery. An index whose first column is the primary key's first
   column is local: its entries live in the same slot, next to the rows they index.
 - `g | tableId | indexId | index values | primary key`: entries of the other secondary indexes.
 - `u | tableId | indexId | unique values`: entries of `UNIQUE` indexes. A key that contains a NULL also carries the
@@ -193,7 +194,7 @@ yet, so splits run when invoked by an operator or internal management Worker (or
   steps back has gone. A `UNIQUE` build that finds duplicates fails with SQLite's constraint message and leaves nothing
   behind.
 - **Other schema changes** are published in one commit that closes the previous schema version. These are `CREATE
-  TABLE`, `DROP TABLE`, `ALTER TABLE ADD COLUMN` and `ALTER TABLE RENAME TO`. An open transaction that used the old
+  TABLE`, `DROP TABLE`, `CREATE`/`DROP VIEW` and every form of `ALTER TABLE`. An open transaction that used the old
   version fails with `SQLITE_BUSY` and is retried by the application. An autocommit statement is rebound and retried
   automatically, up to 3 times. `DROP TABLE` commits without touching the table's keys; they are swept later in
   batches of 256 rows.
@@ -204,6 +205,51 @@ yet, so splits run when invoked by an operator or internal management Worker (or
     transaction ends, other DDL and splits wait.
   - A `ROLLBACK` leaves nothing behind, and the table IDs it used are not reused.
 
+### `ALTER TABLE`
+
+The text of a definition is its source; bound forms (`CHECK`, generated columns, index expressions, partial-index
+predicates) are derived from it. `RENAME TO`, `RENAME COLUMN` and `DROP COLUMN` therefore share one procedure
+(`src/sql/alter-schema.ts`), run by `DinfMeta` on the newest catalog:
+
+1. Bind the table, its indexes and all views, and note which token refers to which table or column.
+2. Replace those tokens only. Aliases, comments and spacing stay as written.
+3. Bind the new texts. If one cannot be read any more, the statement fails with SQLite's message, as in
+   `error in view v after rename: no such column: a`, and nothing changes. As in SQLite, a view that was already broken
+   blocks the statement too, even if it has nothing to do with the table.
+
+Rows are never rewritten. A renamed column keeps its ID and its place in the row. A dropped column leaves its place
+unused: the other places do not move, so rows written before the change are read as they are, and a column added later
+under the same name gets a new place and never shows the old values. The dropped value stays in storage until the row
+is next updated or deleted.
+
+Two adjacent catalog versions never serve these changes together: they are published in one commit that every Region
+prepares and that closes the older version. A Worker that still holds the older version is refused, takes the new one and
+binds its statement again.
+
+`ADD COLUMN` with no value for existing rows (`NOT NULL` without a `DEFAULT`, a `DEFAULT` that reads the clock or `random()`, a
+`STORED` generated column, a `CHECK` its own default fails) works on an empty table only, as in SQLite. The statement
+reads the table's key range inside a transaction and stops at the first row. That read is validated at commit, so a row
+inserted at the same time makes one of the two statements fail or retry. `ADD COLUMN` with a `CHECK` that refers to other
+columns, or a `NOT NULL` generated column, reads all rows the same way.
+
+`ANALYZE`, `REINDEX` and `VACUUM` are accepted and do nothing: the planner keeps no statistics, indexes change in the
+same transaction as their rows, and space is reclaimed in the background. As in SQLite, unknown names are errors and
+`VACUUM` fails inside a transaction.
+
+### Views
+
+The catalog stores a view as its `CREATE VIEW` text. Each statement that reads the view expands the text against the
+catalog version it is bound to, so a view follows later changes to its tables, and a view whose table is gone fails
+when it is read, as in SQLite. `CREATE VIEW` and `DROP VIEW` are published like the other schema changes. A body that
+uses something D∞ refuses is refused by `CREATE VIEW`, not later by the readers. Views are read-only, and `TEMP` views
+are refused.
+
+Reading a view costs what the written-out query costs. The optimizer first merges derived tables, CTEs and views into
+the query around them (`src/sql/flatten.ts`), and pushes conditions through what cannot be merged: `ORDER BY`, `UNION`
+arms, and the `GROUP BY` columns of an aggregate. A boundary stays where the view has `LIMIT` or `DISTINCT`, where a
+condition uses a column that is a subquery or `random()`, and on the right side of a `LEFT JOIN` when the query uses a
+computed column of the view. `test/view-cost.test.ts` compares rows read and RPCs with the written-out queries.
+
 ## What is refused
 
 A refusal is an `UnsupportedError`. Its message starts with `unsupported:` and its code is `UNSUPPORTED`. A refusal is
@@ -212,24 +258,81 @@ refused every time, including in development on one Region.
 
 | Area | Refused |
 |---|---|
-| Statements | `CREATE`/`DROP VIEW`, `CREATE`/`DROP TRIGGER`, `CREATE VIRTUAL TABLE` (except `fts5`; see [Full-text search](#full-text-search-fts5) for its options), `ATTACH`/`DETACH`, `VACUUM`, `ANALYZE`, `REINDEX`; the `temp` schema and attached schemas |
-| Table definitions | `CHECK`, `FOREIGN KEY`/`REFERENCES`, `GENERATED ALWAYS` columns, `STRICT` and table options other than `WITHOUT ROWID`, `CREATE TABLE … AS SELECT`, `ON CONFLICT` clauses on column and table constraints |
-| Indexes | expression indexes; partial-index `WHERE` predicates outside the allowlist (functions, `LIKE`, `CAST`, `CASE`, `->`/`->>`, arithmetic/`||`/bitwise, `~`, and implicit `rowid`/`_rowid_`/`oid` — unlike SQLite, which allows `rowid` and functions) |
-| `ALTER TABLE` | `RENAME COLUMN`, `DROP COLUMN` (`ADD COLUMN` and `RENAME TO` work; `ADD COLUMN` with a date or time function in its `DEFAULT` is an error even on an empty table, where SQLite accepts it) |
-| Queries | `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions such as `json_each`, `GROUPS` frames, frame `EXCLUDE`, `DISTINCT` in window functions, `ORDER BY` inside an aggregate, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
-| DML | `UPDATE … FROM`, `SET (a, b) = (…)`, expression conflict targets, subqueries in `ON CONFLICT (…) WHERE` targets (SQLite ignores them on non-partial constraints), `RAISE()` |
-| `PRAGMA` | everything except `table_info`, `index_list`, `index_info`, `foreign_keys` and `defer_foreign_keys` (the last two read as 0, and setting them is accepted and has no effect, since foreign keys are refused at `CREATE TABLE`) |
+| Statements | `CREATE`/`DROP TRIGGER`, `CREATE TEMP VIEW`, `CREATE VIRTUAL TABLE` (except `fts5`; see [Full-text search](#full-text-search-fts5) for its options), `ATTACH`/`DETACH`, `VACUUM INTO`; the `temp` schema and attached schemas |
+| Table definitions | table options other than `WITHOUT ROWID` and `STRICT`, `CREATE TABLE … AS SELECT`, `ON CONFLICT FAIL` and `ON CONFLICT ROLLBACK` on a constraint (`ABORT`, `IGNORE` and `REPLACE` work; `OR FAIL` and `OR ROLLBACK` are refused in statements too) |
+| `ALTER TABLE` | nothing that SQLite accepts, except that a generated column added with a reference to itself is an error (SQLite accepts it and fails on reading) |
+| Queries | an inner join's `ON` clause that names a table further to the right (write it in `WHERE`), a `RIGHT` or `FULL` join with a table-valued function that refers to the table on its left, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions other than `json_each`, `json_tree`, `jsonb_each`, `jsonb_tree` and the `pragma_…()` ones, the first four without arguments, any of them with an argument that refers to a table on their right, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
+| DML | an `fts5` table as the target or a direct source of `UPDATE … FROM` (wrap the source in a subquery), an aggregate in its `SET`, and `ORDER BY`/`LIMIT` with it; subqueries in `ON CONFLICT` targets and their `WHERE` (SQLite ignores them on non-partial constraints), `RAISE()` |
+| `PRAGMA` | see [Schema introspection and `PRAGMA`](#schema-introspection-and-pragma) |
 | Distributed queries | anything but a single `SELECT` (and `fts5` scans, which run in Tier 1 only) |
 | D1 API | `dump()` (deprecated in D1 too) |
 
-D∞ has no `sqlite_master`. List the tables with `DinfDatabase.tables()` (the CLI's `tables` command); describe a table
-with `PRAGMA table_info`, `index_list` and `index_info`.
+**Foreign keys are recorded, not enforced.** `REFERENCES` and `FOREIGN KEY` are accepted, appear in `sqlite_master` and
+`PRAGMA foreign_key_list`, and follow table and column renames. D∞ then behaves as SQLite does with
+`PRAGMA foreign_keys = OFF`: a row without a parent can be written, and **`ON DELETE CASCADE`, `SET NULL` and the other
+actions do nothing**, so deleting a parent leaves its children. `PRAGMA foreign_keys` always reads 0, and setting it has no
+effect. D1 enforces foreign keys by default, so an application moving from D1 must delete the children itself, in the same
+transaction or `batch()`. `PRAGMA foreign_key_check` lists the rows without a parent.
 
-Partial indexes (`CREATE [UNIQUE] INDEX … WHERE`) enforce uniqueness, match `ON CONFLICT (…) WHERE` targets, and are
-selected as scan paths when the query's predicates imply the index's `WHERE`. Consistent with SQLite, `ON CONFLICT` target `WHERE` is matched by structural
-equality (not implication) against partial unique indexes and ignored against non-partial `PRIMARY KEY` / `UNIQUE`
-constraints; the one slight relaxation is that D∞ binds `TRUE` and `1` (and `FALSE` and `0`) to the same integer
-literal, so `ON CONFLICT` treats them as equal where SQLite distinguishes them.
+`CHECK` constraints behave as in SQLite 3.51, including the order of evaluation (after `NOT NULL`, before uniqueness),
+the name in the error message, and the refusal of subqueries. A `CHECK` that reads the clock through a date function
+(`date('now')`) fails when a row is written, as in SQLite.
+
+`ON CONFLICT` clauses on `NOT NULL`, `UNIQUE` and `PRIMARY KEY` constraints follow SQLite 3.51: an `OR` clause or an
+`ON CONFLICT … DO` clause of the statement wins over them, `REPLACE` constraints are checked last, `NOT NULL ON CONFLICT
+REPLACE` stores the column's default, and a clause on `CHECK` is accepted and ignored. A multi-row `UPDATE` does not visit
+rows in rowid order, so when its rows conflict with each other, `IGNORE` and `REPLACE` may keep different rows than SQLite
+does.
+
+`STRICT` tables follow SQLite 3.51 as well: the allowed types, the conversion of values, `ANY`, and the point in the row
+checks where a type error is raised. `OR IGNORE` does not suppress a type error.
+
+Indexes on expressions (`CREATE [UNIQUE] INDEX … ON t (lower(email), a)`) follow SQLite 3.51: what may be written, the
+error messages, `ON CONFLICT (lower(email))` targets, and `BINARY` as the default collation of an expression. A query uses
+such an index when a condition or a join key contains the same expression, written the same way (`a + 1` does not match
+`1 + a`). It never answers a query from the index alone, and does not use it for `ORDER BY`. The expression is evaluated by
+the statement that writes the row, so a row it fails on (malformed JSON, say) is refused, as in SQLite. While such an index
+is being built outside a transaction, writes that would add a failing row are already refused.
+
+Partial indexes (`CREATE [UNIQUE] INDEX … WHERE`) accept any predicate SQLite accepts, `rowid` included. They enforce
+uniqueness, match `ON CONFLICT (…) WHERE` targets, and are selected as scan paths when the query's predicates imply
+the index's `WHERE`. Consistent with SQLite, `ON CONFLICT` target `WHERE` is matched by structural equality (not
+implication) against partial unique indexes and ignored against non-partial `PRIMARY KEY` / `UNIQUE` constraints; the
+one slight relaxation is that D∞ binds `TRUE` and `1` (and `FALSE` and `0`) to the same integer literal, so `ON
+CONFLICT` treats them as equal where SQLite distinguishes them.
+
+## Schema introspection and `PRAGMA`
+
+`sqlite_master` (also `sqlite_schema`) is a readable table with SQLite's columns. It holds the text of each `CREATE`
+statement, normalized as SQLite does it, and `ALTER TABLE` edits that text in place. It can be used in any query:
+joins, `IN`, subqueries, `INSERT … SELECT`. The answer comes from the catalog and reads no Region. Inside a
+transaction it includes that transaction's DDL. Outside one, a Worker may answer from a catalog lease that is still
+valid, so it can miss another Worker's DDL for as long as the lease lasts; `DinfDatabase.tables()` always reads the
+newest catalog.
+
+Differences from SQLite: `rootpage` is only a distinct positive number (D∞ has no pages); there is no
+`sqlite_sequence` table and no rows for FTS5 shadow tables; a table created before the catalog stored the text shows a
+statement rebuilt from its definition.
+
+A `PRAGMA` is one of three kinds. A real answer comes from the catalog and matches SQLite's columns and values. An
+accepted no-op returns SQLite's result shape with the value that is in force in D∞, whatever was set. It is used only
+where ignoring the setting makes neither an answer nor durability weaker than what was asked for. Everything else is
+refused, because silence would mislead. SQLite ignores an unknown `PRAGMA`; D∞ refuses it.
+
+| Kind | `PRAGMA` |
+|---|---|
+| Real answer | `table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, `database_list`, `collation_list`, `encoding`, `foreign_key_list`, and `foreign_key_check`, which searches the tables for rows without a parent (as a statement only, not as `pragma_foreign_key_check()`) |
+| Real answer, can be set | `user_version`, `application_id`. Setting one is a schema change: it is transactional, and it costs as much as other DDL |
+| Real answer, read only | `schema_version` (the catalog's version number) |
+| No-op, reads a fixed value | `journal_mode` (`wal`), `synchronous` (2), `foreign_keys` and `defer_foreign_keys` (0), `busy_timeout` (0: a write conflict fails at once with `SQLITE_BUSY`), `locking_mode` (`normal`), `cache_size`, `mmap_size`, `page_size`, `temp_store`, `auto_vacuum`, `secure_delete`, `journal_size_limit`, `wal_autocheckpoint`, `wal_checkpoint`, `analysis_limit`, `read_uncommitted`, `recursive_triggers`, `trusted_schema` (1: no SQL function here has side effects), `automatic_index`, `cell_size_check`, `fullfsync`, `checkpoint_fullfsync` |
+| No-op, returns nothing | `optimize`, `incremental_vacuum`, `shrink_memory` |
+| Accepted only with the default value | `case_sensitive_like`, `ignore_check_constraints`, `legacy_alter_table`, `query_only`, `reverse_unordered_selects`, `writable_schema` (all off), `locking_mode = NORMAL`, `encoding = 'UTF-8'` |
+| Refused | `integrity_check` and `quick_check` (D∞ checks nothing on request, so `ok` would be a false statement), `page_count` and `freelist_count` (use `DinfDatabase.regions()`), setting `schema_version`, and every other name |
+
+The answering ones, and the fixed values, can also be read as tables: `SELECT … FROM pragma_table_info('t')`. The
+argument may be a column of another table in the same `FROM`, as in `FROM sqlite_master m, pragma_table_info(m.name)`,
+also under `LEFT JOIN`. The optional second argument, the schema name, must be a string literal. The hidden columns
+`arg` and `schema` cannot be referred to.
 
 ## Resource limits
 
@@ -243,7 +346,9 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 | One TEXT or BLOB column (automatically externalized via co-located TOAST over 64 KiB, or when a row exceeds 512 KiB; primary-key columns stay inline) | 12 MiB (`MAX_TOAST_VALUE_BYTES`) | `src/codec/toast.ts` |
 | One TOAST hydration batch (Worker `batchGet` chunking and Tier-2 sub-batching) | `min(4 MiB, maxMemoryBytes / 4)` (`DEFAULT_TOAST_HYDRATION_BATCH_BYTES`) | `src/codec/toast.ts`, `src/exec/operators.ts`, `src/mpp/mpp-executor.ts` |
 | One index key (local, global, or unique) | 64 KiB (`MAX_INDEX_KEY_BYTES`) | `src/codec/index-entry.ts` |
-| Memory of one operator that holds rows: hash aggregate, top-N, window, materialized subquery result, `RETURNING` buffer | 32 MiB (`DEFAULT_MAX_OPERATOR_BYTES`) | `src/exec/` |
+| Memory of one operator that holds rows: hash aggregate, top-N, window, recursive CTE (its queue and the rows seen by `UNION`), materialized subquery result, `RETURNING` buffer | 32 MiB (`DEFAULT_MAX_OPERATOR_BYTES`) | `src/exec/` |
+| Rows produced by one recursive CTE (an endless recursion ends here or at the memory limit, unless an outer `LIMIT` stops it first) | 1,000,000 (`MAX_RECURSIVE_ROWS`) | `src/exec/recursive.ts` |
+| Width, precision or result of one `printf()` / `format()` call | 16 Mi characters (`MAX_FIELD_CHARS`) | `src/sql/printf.ts` |
 | Result of one distributed query | 24 MiB (`MAX_RESULT_BYTES`) | `src/mpp/query-do.ts` |
 | WAL versions merged onto one Region's `.sst` during a distributed scan | 32 MiB; past it the task rebuilds the `.sst` once and fails if the merge is still too large | `src/mpp/r2-snapshot.ts`, `src/mpp/mpp-executor.ts` |
 | Distributed query timeout / one task attempt / attempts per task | 30 min / 5 min / 5 | `src/mpp/mpp-planner.ts` |
@@ -307,15 +412,49 @@ vitest run test/open` runs them. None depends on placement.
 | Test | Difference |
 |---|---|
 | `outer-aggregate-in-subquery` | SQLite treats `sum(o.v)` inside a subquery as an aggregate of the outer query when it refers only to outer columns. D∞ refuses the statement (`unsupported:`). |
-| `rebabel-sqlite-compat-gaps` | Refused in D∞: `CHECK` constraints, `json_object` / `json_set` / `json_patch`, `UPDATE … FROM`, and indexes on expressions. |
+| `compound-real-column` | When a derived table, CTE or view is a compound query and its column has `REAL` affinity, SQLite reads the integers of the other arms as reals. D∞ keeps them integers (equal value, other `typeof`). |
 | `returning-table-alias` | `UPDATE t AS r … RETURNING r.id` works in D∞; SQLite rejects it (`no such column: r.id`). |
-| `upsert-or-replace-do-update` | When `INSERT OR IGNORE` / `OR REPLACE … ON CONFLICT (a) DO UPDATE` violates another `UNIQUE` constraint in its update, SQLite fails the statement; D∞ applies the `OR` action. |
 | `upsert-unmatched-target-ordinal` | With two or more `ON CONFLICT` clauses, SQLite names the clause that matches no constraint ("1st ON CONFLICT clause …"); D∞ reports it without the ordinal. |
+
+In a recursive CTE whose recursive part has the CTE on the right of a `LEFT JOIN`, SQLite 3.51 reads the CTE's columns
+as the current row's values even on an unmatched row. D∞ reads them as `NULL`, as in any other `LEFT JOIN`.
 
 The date and time functions (`date`, `time`, `datetime`, `julianday`, `unixepoch`, `strftime`, `timediff` and
 `CURRENT_*`) follow SQLite 3.51 and are compared with it on generated arguments. Three details differ. `'now'` is the
 Worker's clock when the statement starts, and stays the same for the whole statement on every Region. `localtime` is
 always UTC. The 16th digit of `strftime('%J')` is rounded exactly, where SQLite is very rarely off by one.
+
+`random()` and `randomblob()` run only in the Worker, once per row and per call, with random bytes from the platform's
+cryptographic source. A condition that compares them with the leading column of a primary key or an index
+(`WHERE id = abs(random()) % 100 + 1`) draws once per statement and uses the index, as in SQLite. A column of a derived
+table or CTE is computed once per row, and a CTE that uses them is computed once per statement; SQLite sometimes
+computes such a column again at each reference, so `WHERE r < 0 AND r >= 0` over `(SELECT random() AS r …)` can find
+rows there. `randomblob()` and `zeroblob()` return at most 16 MiB.
+
+`changes()`, `total_changes()` and `last_insert_rowid()` belong to one connection: an interactive transaction, a Hrana
+stream, a D1 `batch()`, or one autocommit call. An autocommit call starts with 0, so read the rowid in the same batch or
+transaction, or from `meta.last_row_id` or `RETURNING`. In D1, separate calls usually share a connection.
+
+Every function in SQLite's own list (`PRAGMA function_list` of SQLite 3.51.3, the version `sqlite_version()` returns) is
+either there or left out for a reason. A test reads the list from SQLite, calls each scalar function with generated
+arguments and compares values, types and error messages. Left out are the functions that need something D∞ does not have:
+R-Tree and Geopoly tables, FTS3 and most FTS5 helpers (`highlight`, `snippet`), loadable extensions
+(`load_extension`), the error log (`sqlite_log`) and SQLite's own build (`sqlite_source_id`,
+`sqlite_compileoption_used`, `sqlite_compileoption_get`). They fail with `no such function`. Three details differ. The
+last digit of `sin`, `ln`, `pow` and other transcendental functions can differ, because the math library differs. `TEXT`
+is always valid Unicode, so bytes that are not valid UTF-8 become U+FFFD. Functions that stop at a NUL character inside a
+`TEXT` in SQLite may read past it.
+
+An expression can fail on some rows only, as `json_extract` does on a value that is not JSON. Which rows are evaluated
+depends on the plan in both databases. `AND` terms of one table are evaluated as written, and constant terms (a bound
+`NULL`, for example) before any row is read, as in SQLite. In a join, D∞ filters each table before joining it, and it
+computes the result columns before `LIMIT` cuts the rows, so it can report an error for a row that SQLite did not reach.
+Guard such a call with `CASE WHEN json_valid(x) THEN … END`.
+
+Generated columns follow SQLite 3.51 and are compared with it on generated definitions and rows, except where SQLite
+loses a type. SQLite gives `excluded.a` the affinity of another column, or none, when the conflict is on the rowid, and
+turns a `REAL` generated column that holds a whole number into an `INTEGER` when another expression copies it. D∞ keeps
+the declared affinity in both cases.
 
 ## Platform facts this relies on
 

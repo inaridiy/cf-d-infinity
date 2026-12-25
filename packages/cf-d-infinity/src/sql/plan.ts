@@ -6,9 +6,10 @@
 //   RegionDO 上で Filter / Project / PartialAgg / TopN を同期押し下げ実行できる。
 // - `formatLogicalPlan` / `formatPhysicalPlan` は `EXPLAIN` / `EXPLAIN QUERY PLAN` およびテスト診断に使う。
 
+import { asciiFold } from "../value";
 import type { ColumnType } from "../batch";
-import type { SortDirection } from "../codec/key";
 import type {
+  ConflictAction,
   CatalogDdlMutation,
   ColumnSchema,
   CoprocessorPlanBase,
@@ -16,7 +17,7 @@ import type {
   KeySpan,
   TableSchema,
 } from "../contracts/phase1";
-import type { Affinity, Collation, SqlValue } from "../value";
+import type { Affinity, Collation, SortKeySpec, SqlValue } from "../value";
 import type { BoundAggCall, BoundExpr } from "./expr";
 import {
   compoundColumnAffinity,
@@ -24,6 +25,7 @@ import {
   exprCollationInfo,
   exprEquals,
   exprTypeMask,
+  mapAggCallExprs,
   typeMaskOfAffinity,
   type CollationInfo,
   type CompoundArmColumn,
@@ -50,11 +52,8 @@ export interface OutputColumn {
   readonly typeMask?: number;
 }
 
-export interface OrderByItem {
+export interface OrderByItem extends SortKeySpec {
   readonly expr: BoundExpr;
-  readonly dir: SortDirection;
-  readonly collation: Collation;
-  readonly nulls?: "FIRST" | "LAST";
 }
 
 export interface BoundFtsMatch {
@@ -85,7 +84,7 @@ export interface BoundFtsScore {
 export interface FtsScoreOrderSpec {
   /** `columns` 内の `ftsScore` 列インデックス。 */
   readonly scoreColIdx: number;
-  readonly dir: SortDirection;
+  readonly dir: SortKeySpec["dir"];
   readonly collation: Collation;
   readonly nulls?: "FIRST" | "LAST";
   /** 上位 Top-K (`limit + offset`) の目安件数。初回 `d/` 遅延取得チャンク幅の調整に使う。 */
@@ -124,7 +123,11 @@ export type WindowFuncName =
   | "avg"
   | "min"
   | "max"
-  | "group_concat";
+  | "group_concat"
+  | "json_group_array"
+  | "json_group_object"
+  | "jsonb_group_array"
+  | "jsonb_group_object";
 
 /**
  * 枠の端。`offset` はバインド時に定数へ評価済みの値 (ROWS は非負整数、RANGE は非負の数値)。
@@ -132,16 +135,21 @@ export type WindowFuncName =
  */
 export type WindowFrameBound =
   | { readonly kind: "unbounded_preceding" }
-  | { readonly kind: "preceding"; readonly offset: SqlValue }
+  | { readonly kind: "preceding"; readonly offset: BoundExpr }
   | { readonly kind: "current_row" }
-  | { readonly kind: "following"; readonly offset: SqlValue }
+  | { readonly kind: "following"; readonly offset: BoundExpr }
   | { readonly kind: "unbounded_following" };
 
-/** 枠指定。GROUPS と EXCLUDE (NO OTHERS 以外) はバインダが UnsupportedError で拒否する。 */
+/** 枠指定。`offset` は列を参照しない式で、値の検査は行があるときだけ実行時にする (SQLite と同じ)。 */
 export interface WindowFrame {
-  readonly units: "ROWS" | "RANGE";
+  readonly units: "ROWS" | "RANGE" | "GROUPS";
   readonly start: WindowFrameBound;
   readonly end: WindowFrameBound;
+  /**
+   * 枠から除く行: いまの行、同順位の全部、同順位のうちいまの行以外。書いてあれば何も除かない "NO OTHERS" も持つ。SQLite は
+   * EXCLUDE の書かれた枠を行ごとに数え直すので、sum() が整数か実数かが変わる (src/exec/window.ts の computeAggregate)。
+   */
+  readonly exclude?: "NO OTHERS" | "CURRENT ROW" | "GROUP" | "TIES";
 }
 
 /** 区分・順序・枠。式は窓ノードの入力行を指す。 */
@@ -165,7 +173,8 @@ export interface WindowCall {
 }
 
 export type CompoundOp = "UNION" | "UNION ALL" | "INTERSECT" | "EXCEPT";
-export type JoinType = "INNER" | "LEFT" | "CROSS";
+/** RIGHT は左右を入れ替えた LEFT になる (binder-join.ts)。 */
+export type JoinType = "INNER" | "LEFT" | "CROSS" | "FULL";
 /**
  * 準結合の種類 (相関副問い合わせの非相関化で作る)。出力は左の行だけ。
  * - SEMI: 鍵の一致する右の行が 1 つでもあれば左の行を 1 回出す (EXISTS / IN)。
@@ -179,7 +188,7 @@ export interface HashKeyAffinity {
   readonly left: Affinity | null;
   readonly right: Affinity | null;
 }
-export type ConflictAction = "ABORT" | "IGNORE" | "REPLACE";
+export type { ConflictAction };
 
 // ---- 2. 論理計画 IR (LogicalPlan) ----
 
@@ -295,13 +304,69 @@ export type LogicalPlan =
       readonly alias: string;
       readonly schema: readonly OutputColumn[];
     }
+  | Shared<LogicalPlan>
+  | {
+      /**
+       * 表値関数 (json_each / json_tree)。入力の 1 行ごとに引数を評価し、その行に関数の行をつなぐ。引数は入力の列を指せるので、
+       * `FROM t, json_each(t.tags)` が 1 つの節になる。引数が左の表に依らなければ、入力は列のない 1 行である。
+       * LEFT は、condition (出力の列の上の式) を満たす行がない入力の行を、NULL で補って残す。
+       */
+      readonly kind: "table_func";
+      readonly input: LogicalPlan;
+      readonly func: string;
+      readonly args: readonly BoundExpr[];
+      readonly joinType: "INNER" | "LEFT";
+      readonly condition?: BoundExpr;
+      /** 入力の列の後ろに出す、関数の列の番号 (JSON_EACH_COLUMNS)。使わない列は列の刈り込みで落ちる。 */
+      readonly columns: readonly number[];
+      readonly schema: readonly OutputColumn[];
+    }
   | {
       /** 窓関数。出力は入力の全列に続けて `calls` の結果列を並べる。入力行の並びと行数は変えない。 */
       readonly kind: "window";
       readonly input: LogicalPlan;
       readonly calls: readonly WindowCall[];
       readonly schema: readonly OutputColumn[];
-    };
+    }
+  | ({ readonly kind: "recursive" } & RecursiveSpec<LogicalPlan>)
+  | WorkingScan;
+
+/**
+ * 再帰する CTE。`input` の行を待ち行列に入れ、1 行ずつ取り出して出力しながら `arms` で展開し、生まれた行を待ち行列に
+ * 加える。`arms` は `working_scan` を 1 つ含む計画で、出力の最後に作業表の番号の列を持つ (`binder-cte.ts`)。
+ */
+interface RecursiveSpec<P> {
+  readonly workId: number;
+  readonly op: "UNION" | "UNION ALL";
+  readonly input: P;
+  readonly arms: readonly P[];
+  /** 何行かをまとめて展開した答えが、1 行ずつ展開した答えを合わせたものになるか。 */
+  readonly linear: boolean;
+  /** 待ち行列から取り出す順 (省けば入れた順)。 */
+  readonly orderBy?: readonly OrderByItem[];
+  readonly limit?: BoundExpr;
+  readonly offset?: BoundExpr;
+  readonly schema: readonly OutputColumn[];
+}
+
+/**
+ * 乱数を含む CTE の中身。文の中で 1 度だけ実行し、`key` の同じ節 (同じ CTE の別の参照) は覚えた行を読む。SQLite も、2 度以上
+ * 読まれる CTE は一時表に書く。参照ごとに実行すると、`WITH pick AS (SELECT id FROM t ORDER BY random() LIMIT 1)` を 2 か所で
+ * 読む文が、別々の行を見てしまう。乱数のない CTE は何度実行しても同じなので、この節を挟まず、条件を中へ下ろせるままにする。
+ */
+export interface Shared<P> {
+  readonly kind: "shared";
+  readonly key: number;
+  readonly input: P;
+  readonly schema: readonly OutputColumn[];
+}
+
+/** 再帰する CTE の腕の中で、展開する行を読む。最後の列は、待ち行列のどの行かを表す番号。 */
+interface WorkingScan {
+  readonly kind: "working_scan";
+  readonly workId: number;
+  readonly schema: readonly OutputColumn[];
+}
 
 // ---- 3. 索引カバーリング射影・Coprocessor 計画 ----
 
@@ -325,6 +390,8 @@ export interface CoprocessorTopNSpec {
   readonly limit: number;
   /** 入力が `orderBy[0]` に関して単調非減少であるとき true (Region 内カーソルを早期打切り可能)。 */
   readonly primaryKeyPresorted?: boolean;
+  /** 入力が既に満たしている `orderBy` の先頭からの項の数 (省けば 1)。多いほど早く打ち切れる。 */
+  readonly presortedKeys?: number;
 }
 
 /** IndexLookupJoin の探索先 (PK または公開済み索引。部分索引は静的述語含意時のみ) の先頭キー列への束縛元。 */
@@ -460,7 +527,7 @@ export type PhysicalPlan =
     }
   | {
       readonly kind: "hash_join";
-      readonly joinType: "INNER" | "LEFT" | SemiJoinType;
+      readonly joinType: "INNER" | "LEFT" | "FULL" | SemiJoinType;
       /** true なら左の最初の行を読んでから右を作る (左が空なら右を評価しない)。 */
       readonly lazyBuild?: boolean;
       readonly left: PhysicalPlan;
@@ -470,6 +537,8 @@ export type PhysicalPlan =
       readonly keyCollations: readonly Collation[];
       readonly keyAffinities: readonly { readonly left: Affinity | null; readonly right: Affinity | null }[];
       readonly residualCondition?: BoundExpr;
+      /** 再帰の腕の中で、右が作業表に依らない。右の表は最初の展開で 1 度だけ作る。 */
+      readonly buildOnce?: boolean;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -489,6 +558,8 @@ export type PhysicalPlan =
       readonly residualCondition?: BoundExpr;
       /** true のとき外側 (`left`) の行順を保って小バッチごとに即 yield する (上位 presorted TopN 用)。 */
       readonly preserveOuterOrder?: boolean;
+      /** 再帰の腕の中なら、MPP で HashJoin に戻したときの `buildOnce`。 */
+      readonly buildOnce?: boolean;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -497,6 +568,7 @@ export type PhysicalPlan =
       readonly left: PhysicalPlan;
       readonly right: PhysicalPlan;
       readonly condition?: BoundExpr;
+      readonly buildOnce?: boolean;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -525,6 +597,8 @@ export type PhysicalPlan =
       readonly offset: number;
       /** true なら入力が `orderBy[0]` に関して単調非減少であり、満杯かつ第 1 キーが真に悪化したら即打切りできる。 */
       readonly primaryKeyPresorted?: boolean;
+      /** 入力が既に満たしている `orderBy` の先頭からの項の数 (省けば 1)。 */
+      readonly presortedKeys?: number;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -548,9 +622,28 @@ export type PhysicalPlan =
       readonly schema: readonly OutputColumn[];
     }
   | {
+      readonly kind: "table_func";
+      readonly input: PhysicalPlan;
+      readonly func: string;
+      readonly args: readonly BoundExpr[];
+      readonly joinType: "INNER" | "LEFT";
+      readonly condition?: BoundExpr;
+      readonly columns: readonly number[];
+      readonly schema: readonly OutputColumn[];
+    }
+  | {
       readonly kind: "window";
       readonly input: PhysicalPlan;
       readonly calls: readonly WindowCall[];
+      readonly schema: readonly OutputColumn[];
+    }
+  | ({ readonly kind: "recursive" } & RecursiveSpec<PhysicalPlan>)
+  | WorkingScan
+  | Shared<PhysicalPlan>
+  | {
+      /** 再帰の腕の中で作業表に依らない部分。最初の 1 回だけ読み、以後の展開では覚えた行を返す。 */
+      readonly kind: "step_cache";
+      readonly input: PhysicalPlan;
       readonly schema: readonly OutputColumn[];
     };
 
@@ -588,7 +681,8 @@ export interface BoundInsertStmt {
   readonly defaultValues: boolean;
   /** defaultValues=false のときの供給元クエリ (VALUES または SELECT)。 */
   readonly source?: LogicalPlan;
-  readonly conflictAction: ConflictAction;
+  /** 文の OR 句。書かなければ undefined で、制約ごとの ON CONFLICT 句 (なければ ABORT) に従う。 */
+  readonly conflictAction?: ConflictAction;
   readonly upserts: readonly BoundUpsertClause[];
   readonly returning?: BoundReturningSpec;
   /** FTS5 表の隠し列 (表名の列 = 命令、`rank` = その引数) の、供給元の行の中での位置。 */
@@ -600,7 +694,13 @@ export interface BoundUpdateStmt {
   readonly kind: "update";
   readonly table: TableSchema;
   readonly alias: string;
-  readonly conflictAction: ConflictAction;
+  /** 文の OR 句。書かなければ undefined で、制約ごとの ON CONFLICT 句 (なければ ABORT) に従う。 */
+  readonly conflictAction?: ConflictAction;
+  /**
+   * `UPDATE … FROM` の相手の表 (結合・副問い合わせを含む 1 つの計画)。あるとき、代入式と WHERE の列は
+   * [対象の物理スロット 0..S-1, 相手の列 S..] の順に並ぶ。RETURNING は対象の物理スロットだけを見る。
+   */
+  readonly from?: LogicalPlan;
   readonly assignments: readonly BoundAssignment[];
   readonly where?: BoundExpr;
   readonly orderBy?: readonly OrderByItem[];
@@ -629,6 +729,8 @@ export interface BoundDeleteStmt {
 export type BoundStatement =
   | { readonly kind: "query"; readonly plan: LogicalPlan }
   | { readonly kind: "ddl"; readonly mutation: CatalogDdlMutation }
+  /** 受けるだけの保守の文 (maintenance-statements.ts)。vacuum は取引の中で誤りになる。 */
+  | { readonly kind: "maintenance"; readonly vacuum: boolean }
   | BoundInsertStmt
   | BoundUpdateStmt
   | BoundDeleteStmt
@@ -680,10 +782,18 @@ export function formatLogicalPlan(plan: LogicalPlan, indent = 0): string {
       return `${pad}LogicalCompound(${plan.op})\n${formatLogicalPlan(plan.left, indent + 1)}\n${formatLogicalPlan(plan.right, indent + 1)}`;
     case "subquery_scan":
       return `${pad}LogicalSubqueryScan(${plan.alias})\n${formatLogicalPlan(plan.input, indent + 1)}`;
+    case "shared":
+      return `${pad}LogicalShared\n${formatLogicalPlan(plan.input, indent + 1)}`;
     case "semi_join":
       return `${pad}LogicalSemiJoin(${plan.joinType}, keys=${plan.leftKeys.length})\n${formatLogicalPlan(plan.left, indent + 1)}\n${formatLogicalPlan(plan.right, indent + 1)}`;
+    case "table_func":
+      return `${pad}LogicalTableFunc(${plan.func}, ${plan.joinType})\n${formatLogicalPlan(plan.input, indent + 1)}`;
     case "window":
       return `${pad}LogicalWindow(funcs=[${plan.calls.map((c) => c.func).join(",")}])\n${formatLogicalPlan(plan.input, indent + 1)}`;
+    case "recursive":
+      return [`${pad}LogicalRecursive(${plan.op})`, ...[plan.input, ...plan.arms].map((p) => formatLogicalPlan(p, indent + 1))].join("\n");
+    case "working_scan":
+      return `${pad}LogicalWorkingScan(${plan.workId})`;
   }
 }
 
@@ -753,8 +863,21 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
       return `${pad}Distinct\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "compound":
       return `${pad}Compound(${plan.op})\n${formatPhysicalPlan(plan.left, indent + 1)}\n${formatPhysicalPlan(plan.right, indent + 1)}`;
+    case "table_func":
+      return `${pad}TableFunc(${plan.func}, ${plan.joinType}${plan.condition ? ", filter" : ""})\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "window":
       return `${pad}Window(specs=${countDistinctWindowSpecs(plan.calls)}, funcs=[${plan.calls.map((c) => c.func).join(",")}])\n${formatPhysicalPlan(plan.input, indent + 1)}`;
+    case "recursive":
+      return [
+        `${pad}Recursive(${plan.op}${plan.orderBy ? `, orderBy=${plan.orderBy.length}` : ""}${plan.limit ? ", limit" : ""})`,
+        ...[plan.input, ...plan.arms].map((p) => formatPhysicalPlan(p, indent + 1)),
+      ].join("\n");
+    case "working_scan":
+      return `${pad}WorkingScan`;
+    case "shared":
+      return `${pad}Shared\n${formatPhysicalPlan(plan.input, indent + 1)}`;
+    case "step_cache":
+      return `${pad}StepCache\n${formatPhysicalPlan(plan.input, indent + 1)}`;
   }
 }
 
@@ -863,22 +986,35 @@ function unwrapRowSelection(plan: LogicalPlan): LogicalPlan {
 function subqueryArms(plan: LogicalPlan): ArmColumn[][] {
   const top = unwrapRowSelection(plan);
   if (top.kind === "compound") return [...subqueryArms(top.left), ...subqueryArms(top.right)];
+  if (top.kind === "recursive") return [top.input, ...top.arms].flatMap(subqueryArms);
   if (top.kind === "values" && top.rows.length > 0) return top.rows.map((r) => r.map(armColumnOfExpr));
   return [plan.schema.map(armColumnOfOutput)];
+}
+
+/** 表の列になる名前の並び。大文字小文字を区別せずに重なるものへ番号を付ける (SQLite の sqlite3ColumnsFromExprList)。 */
+export function uniqueColumnNames(names: readonly string[]): string[] {
+  const used = new Set<string>();
+  return names.map((name) => {
+    let unique = name;
+    for (let n = 1; used.has(asciiFold(unique)); n++) unique = `${unique.replace(/(?<=.):\d*$/, "")}:${n}`;
+    used.add(asciiFold(unique));
+    return unique;
+  });
 }
 
 /**
  * 導出表 (FROM の副問い合わせ・CTE) の列として外から見た出力列 (SQLite の sqlite3SubqueryColumnTypes)。
  * 親和性は腕をまたいで決め (`compoundColumnAffinity`)、照合は最左の腕の式の照合、無ければ BINARY を
- * 「列の照合」として持つ (集約や式の列でも外からは BINARY の列に見える)。
+ * 「列の照合」として持つ (集約や式の列でも外からは BINARY の列に見える)。同じ名前の 2 つ目からは `id:1`、`id:2` になる。
  */
 export function derivedTableColumns(plan: LogicalPlan, alias: string | undefined): OutputColumn[] {
   const arms = subqueryArms(plan);
+  const names = uniqueColumnNames(plan.schema.map((c) => c.name));
   return plan.schema.map((c, i) => {
     const affinity = compoundColumnAffinity(arms.map((arm) => arm[i]!));
     const leftColl = arms[0]![i]!.collation;
     return {
-      name: c.name,
+      name: names[i]!,
       ...(alias ? { tableName: alias } : c.tableName !== undefined ? { tableName: c.tableName } : {}),
       affinity,
       collation: leftColl?.collation ?? "BINARY",
@@ -889,12 +1025,15 @@ export function derivedTableColumns(plan: LogicalPlan, alias: string | undefined
 }
 
 /**
- * スカラー副問い合わせ・IN (副問い合わせ) の右辺として見た第 1 列 (SQLite では最右の腕の結果式
- * `pSelect->pEList->a[0].pExpr` の親和性と照合)。
+ * スカラー副問い合わせ・IN (副問い合わせ) の右辺・行値の副問い合わせとして見た第 i 列 (SQLite では最右の腕の結果式
+ * `pSelect->pEList->a[i].pExpr` の親和性と照合)。
  */
-export function subqueryResultColumn(plan: LogicalPlan): { affinity: Affinity | null; collation: CollationInfo | null } {
+export function subqueryResultColumn(
+  plan: LogicalPlan,
+  i = 0,
+): { affinity: Affinity | null; collation: CollationInfo | null } {
   const arms = subqueryArms(plan);
-  const last = arms[arms.length - 1]![0]!;
+  const last = arms[arms.length - 1]![i]!;
   return { affinity: last.affinity, collation: last.collation };
 }
 
@@ -944,11 +1083,7 @@ export function mapPlanExprsAtDepth(
         ...plan,
         input: sub(plan.input),
         groupBy: plan.groupBy.map(m),
-        aggregates: plan.aggregates.map((a) => ({
-          ...a,
-          args: a.args.map(m),
-          ...(a.filter ? { filter: m(a.filter) } : {}),
-        })),
+        aggregates: plan.aggregates.map((a) => mapAggCallExprs(a, m)),
         bareExprs: plan.bareExprs.map(m),
       };
     case "sort":
@@ -962,10 +1097,33 @@ export function mapPlanExprsAtDepth(
       };
     case "distinct":
     case "subquery_scan":
+    case "shared":
       return { ...plan, input: sub(plan.input) };
     case "compound":
       return { ...plan, left: sub(plan.left), right: sub(plan.right) };
+    case "table_func":
+      return { ...plan, input: sub(plan.input), args: plan.args.map(m), ...(plan.condition ? { condition: m(plan.condition) } : {}) };
     case "window":
       return { ...plan, input: sub(plan.input), calls: plan.calls.map((c) => mapWindowCallExprs(c, m)) };
+    case "recursive":
+      return mapRecursive(plan, sub, m);
+    case "working_scan":
+      return plan;
   }
+}
+
+/** 再帰 CTE の計画と式を写す (各最適化パスで共通)。 */
+export function mapRecursive<P>(
+  plan: { readonly kind: "recursive" } & RecursiveSpec<P>,
+  onPlan: (p: P) => P,
+  onExpr: (e: BoundExpr) => BoundExpr,
+): { readonly kind: "recursive" } & RecursiveSpec<P> {
+  return {
+    ...plan,
+    input: onPlan(plan.input),
+    arms: plan.arms.map(onPlan),
+    ...(plan.orderBy ? { orderBy: plan.orderBy.map((o) => ({ ...o, expr: onExpr(o.expr) })) } : {}),
+    ...(plan.limit ? { limit: onExpr(plan.limit) } : {}),
+    ...(plan.offset ? { offset: onExpr(plan.offset) } : {}),
+  };
 }

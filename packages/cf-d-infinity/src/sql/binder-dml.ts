@@ -10,29 +10,32 @@ import type { ColumnSchema, IndexColumnSpec, IndexSchema, TableSchema } from "..
 import { SqlError, UnsupportedError } from "../errors";
 import { asciiFold, type Collation } from "../value";
 import {
+  bindFromItem,
   bindLimitClause,
   bindQueryNode,
   bindSimpleOrderByClause,
   bindSingleSelect,
-  bindWithClause,
 } from "./binder-query";
 import {
   BindState,
   astContainsAggregate,
   astContainsSubquery,
   bindExpr,
+  ordinal,
   resultColumnName,
-  extractKeywords,
   makePhysicalTableScope,
-  parseCollationName,
   parseConflictAction,
   unwrapSchemaObject,
+  stripCollate,
   type BindScope,
 } from "./binder-scope";
+import { bindRowOperand, rowValueItems } from "./binder-row-values";
 import { astContainsWindow } from "./binder-window";
 import { exprEquals, type BoundExpr } from "./expr-ir";
 import { bindFtsContent, isExternalContent } from "./fts-content";
 import { indexVisibleToQueries } from "./index-states";
+import { bindWithClause } from "./binder-cte";
+import { dropJsonSubtype } from "./json-subtype";
 import type { Node } from "./parser";
 import {
   outputColumnOf,
@@ -46,13 +49,11 @@ import {
   type LogicalPlan,
   type OutputColumn,
 } from "./plan";
+import { writableTable } from "./schema-relations";
 
-function bindReturningClause(
-  returningNode: Node,
-  table: TableSchema,
-  alias: string,
-  state: BindState,
-): BoundReturningSpec {
+/** RETURNING の列は、文が付けた別名ではなく実際の表名で修飾する (SQLite と同じ)。 */
+function bindReturningClause(returningNode: Node, table: TableSchema, state: BindState): BoundReturningSpec {
+  const alias = table.name;
   const { columns, rowidSources } = makePhysicalTableScope(table, alias);
   const scope: BindScope = { columns, rowidSources, outerScopes: [] };
   const exprs: BoundExpr[] = [];
@@ -77,25 +78,7 @@ function bindReturningClause(
         });
       }
     } else if (rc.type === "member_expr" && rc.property.type === "all_columns") {
-      if (asciiFold(rc.object.name) !== asciiFold(alias)) {
-        throw new SqlError(`no such table: ${rc.object.name}`);
-      }
-      for (const c of columns) {
-        exprs.push({
-          kind: "col",
-          index: c.index,
-          affinity: c.affinity,
-          collation: c.collation,
-          name: c.origColName,
-        });
-        schema.push({
-          name: c.origColName,
-          tableName: alias,
-          affinity: c.affinity,
-          collation: c.collation,
-          hasCollation: true,
-        });
-      }
+      throw new SqlError('RETURNING may not use "TABLE.*" wildcards');
     } else {
       const exprNode = rc.type === "alias" ? rc.expr : rc;
       if (astContainsAggregate(exprNode)) {
@@ -110,30 +93,41 @@ function bindReturningClause(
   return { exprs, schema };
 }
 
-function bindSetAssignments(
-  setClause: Node,
-  table: TableSchema,
-  bindValue: (exprNode: Node) => BoundExpr,
-): BoundAssignment[] {
+/** `UPDATE` と `DO UPDATE` の SET 節。`SET (a, b) = 行値` は列ごとの代入に直す。 */
+function bindSetAssignments(setClause: Node, table: TableSchema, scope: BindScope, state: BindState): BoundAssignment[] {
   const assignments: BoundAssignment[] = [];
-  for (const item of setClause.assignments.items as Node[]) {
-    if (item.column.type !== "identifier") {
-      throw new UnsupportedError("multi-column SET (a, b) = (...)");
-    }
-    const colName = item.column.name as string;
-    if (ftsHiddenColumn(table, colName)) {
-      // 値は捨てられる (命令として読まれるのは INSERT だけ)。式の誤りだけは、束縛して見つける。
-      bindValue(item.expr);
-      continue;
-    }
-    const col = table.fts
-      ? resolveInsertColumn(table, colName)
-      : table.columns.find((c) => asciiFold(c.name) === asciiFold(colName));
+  const resolve = (colName: string): ColumnSchema => {
+    if (ftsHiddenColumn(table, colName)) return FTS_HIDDEN_COLUMN;
+    const col = resolveWritableColumn(table, colName);
     if (!col) throw new SqlError(`no such column: ${colName}`);
+    if (col.generated) throw new SqlError(`cannot UPDATE generated column "${col.name}"`);
+    return col;
+  };
+  for (const item of setClause.assignments.items as Node[]) {
+    const names: string[] =
+      item.column.type === "identifier"
+        ? [item.column.name]
+        : (item.column.expr.items as Node[]).map((id) => id.name as string);
     if (astContainsAggregate(item.expr)) {
       throw new SqlError("misuse of aggregate in SET clause");
     }
-    assignments.push({ column: col, expr: bindValue(item.expr) });
+    const bindValues = () =>
+      names.length === 1
+        ? [bindExpr(item.expr, scope, state, { allowAgg: false })]
+        : bindRowOperand(item.expr, scope, state, { allowAgg: false });
+    const items = rowValueItems(item.expr);
+    if (names.length > 1 && items && items.length !== names.length) {
+      throw new SqlError(`${names.length} columns assigned ${items.length} values`);
+    }
+    const columns = names.map(resolve);
+    const values = bindValues();
+    if (values.length !== columns.length) {
+      throw new SqlError(`${columns.length} columns assigned ${values.length} values`);
+    }
+    columns.forEach((column, i) => {
+      // FTS5 の隠し列に入れた値は捨てられる (命令として読まれるのは INSERT だけ)。
+      if (column !== FTS_HIDDEN_COLUMN) assignments.push({ column, expr: values[i]! });
+    });
   }
   return assignments;
 }
@@ -159,11 +153,11 @@ function bindFtsTargets(from: Node, clauses: readonly (Node | undefined)[], stat
 const ROWID_ALIASES: ReadonlySet<string> = new Set(["rowid", "_rowid_", "oid"]);
 
 /**
- * INSERT の列名・ON CONFLICT 対象の列名を解決する。ユーザ列に同じ名前がなければ、`rowid` / `_rowid_` / `oid`
+ * INSERT と SET の列名・ON CONFLICT 対象の列名を解決する。ユーザ列に同じ名前がなければ、`rowid` / `_rowid_` / `oid`
  * (ASCII 大文字小文字無視) は SQLite と同じく rowid を指す: IPK 表ではその列、hidden rowid 表では
  * スロット 0 の隠し rowid (columnId 0, INTEGER)。WITHOUT ROWID 表には rowid がないので解決しない。
  */
-function resolveInsertColumn(table: TableSchema, name: string): ColumnSchema | undefined {
+function resolveWritableColumn(table: TableSchema, name: string): ColumnSchema | undefined {
   const folded = asciiFold(name);
   const col = table.columns.find((c) => asciiFold(c.name) === folded);
   if (col) return col;
@@ -198,26 +192,19 @@ const FTS_HIDDEN_COLUMN: ColumnSchema = {
   defaultValue: null,
 };
 
-interface ConflictTargetColumn {
-  readonly slotIndex: number;
-  readonly collation?: Collation;
-}
+/** ON CONFLICT の対象の 1 項。列か、式索引のキーに当てる式。 */
+type ConflictTargetColumn = { readonly collation?: Collation } & ({ readonly slotIndex: number } | { readonly expr: BoundExpr });
 
 function targetMatchesColumns(
   target: readonly ConflictTargetColumn[],
   cols: readonly IndexColumnSpec[],
 ): boolean {
   if (target.length !== cols.length) return false;
-  const bySlot = new Map<number, Collation | undefined>();
-  for (const t of target) {
-    if (bySlot.has(t.slotIndex)) return false;
-    bySlot.set(t.slotIndex, t.collation);
-  }
-  return cols.every((c) => {
-    if (!bySlot.has(c.slotIndex)) return false;
-    const req = bySlot.get(c.slotIndex);
-    return req === undefined || req === c.collation;
-  });
+  const matches = (t: ConflictTargetColumn, c: IndexColumnSpec) =>
+    ("expr" in t ? c.expr !== undefined && exprEquals(t.expr, c.expr.expr) : c.expr === undefined && t.slotIndex === c.slotIndex) &&
+    (t.collation === undefined || t.collation === c.collation);
+  // 対象の項は、索引の列と 1 対 1 に、順を問わず当たること。
+  return cols.every((c) => target.some((t) => matches(t, c))) && target.every((t) => cols.some((c) => matches(t, c)));
 }
 
 /**
@@ -285,7 +272,7 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
   for (const cl of clauses) {
     switch (cl.type) {
       case "with_clause":
-        activeState = bindWithClause(cl, state, []);
+        activeState = bindWithClause(cl, state);
         break;
       case "insert_clause":
         insertClause = cl;
@@ -320,8 +307,7 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
     targetTableNode = targetTableNode.expr;
   }
   const { name: tableName } = unwrapSchemaObject(targetTableNode);
-  const table = activeState.catalog.tablesByFoldedName.get(asciiFold(tableName));
-  if (!table) throw new SqlError(`no such table: ${tableName}`);
+  const table = writableTable(tableName, activeState.catalog);
   if (table.fts && upsertNodes.length > 0) {
     throw new SqlError(`UPSERT not implemented for virtual table "${table.name}"`);
   }
@@ -337,8 +323,9 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
         ftsHidden[hidden] ??= i;
         return { ...FTS_HIDDEN_COLUMN, name: id.name as string };
       }
-      const col = resolveInsertColumn(table, id.name as string);
+      const col = resolveWritableColumn(table, id.name as string);
       if (!col) throw new SqlError(`table ${table.name} has no column named ${id.name}`);
+      if (col.generated) throw new SqlError(`cannot INSERT into generated column "${col.name}"`);
       return col;
     });
     if (ftsHidden.command !== undefined && returningNode) {
@@ -346,7 +333,7 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
       throw new UnsupportedError("RETURNING on an FTS5 special command");
     }
   } else {
-    targetColumns = [...table.columns];
+    targetColumns = table.columns.filter((c) => !c.generated);
   }
 
   let sourcePlan: LogicalPlan | undefined;
@@ -357,37 +344,39 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
     } else {
       sourcePlan = bindQueryNode(sourceNode, activeState, []);
     }
+    // 1 行の VALUES のほかは、値を一度書いてから入れるので、RETURNING の式に JSON の印は届かない。
+    if (sourcePlan.kind !== "values" || sourcePlan.rows.length > 1) sourcePlan = dropJsonSubtype(sourcePlan, true);
     if (sourcePlan.schema.length !== targetColumns.length) {
-      throw new SqlError(`${sourcePlan.schema.length} values for ${targetColumns.length} columns`);
+      throw new SqlError(
+        insertClause.columns
+          ? `${sourcePlan.schema.length} values for ${targetColumns.length} columns`
+          : `table ${table.name} has ${targetColumns.length} columns but ${sourcePlan.schema.length} values were supplied`,
+      );
     }
   }
 
   // ON CONFLICT (UPSERT): `excluded.*` を `qualifiedOnly: true` として単一スコープに載せ `bindExpr` を直接使う。
   const slotCount = table.physicalSlots.length;
   const targetScope = makePhysicalTableScope(table, effectiveAlias, 0, false);
-  const upserts: BoundUpsertClause[] = upsertNodes.map((u) => {
+  const upserts: BoundUpsertClause[] = upsertNodes.map((u, nth) => {
     if (u.where && !u.conflictTarget) {
       throw new SqlError("ON CONFLICT WHERE requires a conflict target");
     }
     let targetConstraint: BoundUpsertTarget | undefined;
     if (u.conflictTarget) {
       const targetCols: ConflictTargetColumn[] = (u.conflictTarget.expr.items as Node[]).map((it) => {
-        let explicitCollation: Collation | undefined;
-        let e = it.expr;
-        while (e.type === "paren_expr") e = e.expr;
-        if (e.type === "binary_expr" && extractKeywords(e.operator)[0] === "COLLATE") {
-          explicitCollation = parseCollationName(e.right.name);
-          e = e.left;
-          while (e.type === "paren_expr") e = e.expr;
+        const { expr: e, collation } = stripCollate(it.expr);
+        const withCollation = collation !== undefined ? { collation } : {};
+        if (e.type === "identifier") {
+          const col = resolveWritableColumn(table, e.name as string);
+          if (!col) throw new SqlError(`no such column: ${e.name}`);
+          return { slotIndex: col.slotIndex, ...withCollation };
         }
-        if (e.type !== "identifier") {
-          throw new UnsupportedError("expression conflict target in ON CONFLICT");
-        }
-        const col = resolveInsertColumn(table, e.name as string);
-        if (!col) throw new SqlError(`no such column: ${e.name}`);
-        return explicitCollation !== undefined
-          ? { slotIndex: col.slotIndex, collation: explicitCollation }
-          : { slotIndex: col.slotIndex };
+        if (astContainsSubquery(e)) throw new UnsupportedError("subquery in ON CONFLICT target");
+        const scope: BindScope = { columns: targetScope.columns, rowidSources: targetScope.rowidSources, outerScopes: [] };
+        const expr = bindExpr(e, scope, activeState, { allowAgg: false });
+        // `t.a` のように表の名前を付けた列も、列である。
+        return expr.kind === "col" ? { slotIndex: expr.index, ...withCollation } : { expr, ...withCollation };
       });
       let targetWhereExpr: BoundExpr | undefined;
       if (u.where) {
@@ -411,7 +400,9 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
       }
       targetConstraint = resolveConflictTarget(table, targetCols, targetWhereExpr);
       if (!targetConstraint) {
-        throw new SqlError("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint");
+        // 句が 2 つ以上あれば、SQLite は何番目の句かを付ける。
+        const which = upsertNodes.length > 1 ? `${ordinal(nth + 1)} ` : "";
+        throw new SqlError(`${which}ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint`);
       }
     }
     if (u.action.type === "upsert_action_nothing") {
@@ -424,18 +415,18 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
       rowidSources: [...targetScope.rowidSources, ...excludedScope.rowidSources],
       outerScopes: [],
     };
-    const bindUpsertExpr = (exprNode: Node): BoundExpr =>
-      bindExpr(exprNode, upsertScope, activeState, { allowAgg: false });
-    const assignments = bindSetAssignments(u.action.set, table, bindUpsertExpr);
+    const assignments = bindSetAssignments(u.action.set, table, upsertScope, activeState);
     if (u.action.where && astContainsAggregate(u.action.where.expr)) {
       throw new SqlError("misuse of aggregate in WHERE clause");
     }
-    const where = u.action.where ? bindUpsertExpr(u.action.where.expr) : undefined;
+    const where = u.action.where
+      ? bindExpr(u.action.where.expr, upsertScope, activeState, { allowAgg: false })
+      : undefined;
     return { ...(targetConstraint ? { targetConstraint } : {}), action: "UPDATE", assignments, where };
   });
 
   const returning = returningNode
-    ? bindReturningClause(returningNode, table, effectiveAlias, activeState)
+    ? bindReturningClause(returningNode, table, activeState)
     : undefined;
 
   return {
@@ -472,6 +463,7 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
   let activeState = state;
   let updateClause: Node | undefined;
   let setClause: Node | undefined;
+  let fromClause: Node | undefined;
   let whereClause: Node | undefined;
   let orderByClause: Node | undefined;
   let limitClause: Node | undefined;
@@ -480,7 +472,7 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
   for (const cl of clauses) {
     switch (cl.type) {
       case "with_clause":
-        activeState = bindWithClause(cl, state, []);
+        activeState = bindWithClause(cl, state);
         break;
       case "update_clause":
         updateClause = cl;
@@ -489,7 +481,8 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
         setClause = cl;
         break;
       case "from_clause":
-        throw new UnsupportedError("UPDATE ... FROM");
+        fromClause = cl;
+        break;
       case "where_clause":
         whereClause = cl;
         break;
@@ -520,19 +513,38 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
     targetNode = targetNode.expr;
   }
   const { name: tableName } = unwrapSchemaObject(targetNode);
-  const table = activeState.catalog.tablesByFoldedName.get(asciiFold(tableName));
-  if (!table) throw new SqlError(`no such table: ${tableName}`);
+  const table = writableTable(tableName, activeState.catalog);
   if (table.fts && returningClause) {
     throw new SqlError("UPDATE RETURNING is not available on virtual tables");
   }
   const effectiveAlias = aliasName ?? table.name;
 
-  const { columns, rowidSources } = makePhysicalTableScope(table, effectiveAlias);
-  const scope: BindScope = { columns, rowidSources, outerScopes: [] };
+  // UPDATE … FROM: SQLite と同じく、相手の表の ON・副問い合わせからは更新する表が見えない。SET と WHERE からは両方見える。
+  if (fromClause && (orderByClause || limitClause)) {
+    throw new UnsupportedError("ORDER BY / LIMIT in UPDATE ... FROM");
+  }
+  const from = fromClause ? bindFromItem(fromClause.expr, activeState, []) : undefined;
+  if (from && (table.fts || from.scope.columns.some((c) => c.ftsHidden !== undefined))) {
+    throw new UnsupportedError("FTS5 table in UPDATE ... FROM (wrap it in a subquery)");
+  }
+  const slotCount = table.physicalSlots.length;
+  const target = makePhysicalTableScope(table, effectiveAlias);
+  const scope: BindScope = {
+    columns: [
+      ...target.columns,
+      ...(from?.scope.columns ?? []).map((c) => ({ ...c, index: c.index + slotCount })),
+    ],
+    rowidSources: [
+      ...target.rowidSources,
+      ...(from?.scope.rowidSources ?? []).map((r) => ({ ...r, materialize: () => r.materialize() + slotCount })),
+    ],
+    outerScopes: [],
+  };
+  if (from && (setClause.assignments.items as Node[]).some((a) => astContainsAggregate(a.expr))) {
+    throw new UnsupportedError("aggregate function in the SET clause of UPDATE ... FROM");
+  }
 
-  const assignments = bindSetAssignments(setClause, table, (e) =>
-    bindExpr(e, scope, activeState, { allowAgg: false }),
-  );
+  const assignments = bindSetAssignments(setClause, table, scope, activeState);
   if (table.fts) {
     return {
       kind: "update",
@@ -561,7 +573,7 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
     : undefined;
   const lim = limitClause ? bindLimitClause(limitClause, scope, activeState) : undefined;
   const returning = returningClause
-    ? bindReturningClause(returningClause, table, effectiveAlias, activeState)
+    ? bindReturningClause(returningClause, table, activeState)
     : undefined;
 
   return {
@@ -569,6 +581,7 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
     table,
     alias: effectiveAlias,
     conflictAction,
+    ...(from ? { from: from.plan } : {}),
     assignments,
     where,
     orderBy,
@@ -590,7 +603,7 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
   for (const cl of clauses) {
     switch (cl.type) {
       case "with_clause":
-        activeState = bindWithClause(cl, state, []);
+        activeState = bindWithClause(cl, state);
         break;
       case "delete_clause":
         deleteClause = cl;
@@ -624,8 +637,7 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
     targetNode = targetNode.expr;
   }
   const { name: tableName } = unwrapSchemaObject(targetNode);
-  const table = activeState.catalog.tablesByFoldedName.get(asciiFold(tableName));
-  if (!table) throw new SqlError(`no such table: ${tableName}`);
+  const table = writableTable(tableName, activeState.catalog);
   if (table.fts && returningClause) {
     throw new SqlError("DELETE RETURNING is not available on virtual tables");
   }
@@ -660,7 +672,7 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
     : undefined;
   const lim = limitClause ? bindLimitClause(limitClause, scope, activeState) : undefined;
   const returning = returningClause
-    ? bindReturningClause(returningClause, table, effectiveAlias, activeState)
+    ? bindReturningClause(returningClause, table, activeState)
     : undefined;
 
   return {

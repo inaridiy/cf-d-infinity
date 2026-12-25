@@ -45,8 +45,8 @@ import { optimizeAndPlan } from "../sql/optimizer";
 import { splitConjuncts } from "../sql/optimizer-logical";
 import { colRefOfOutput, type OrderByItem, type PhysicalPlan } from "../sql/plan";
 import { drainPool, MAX_REGION_CONCURRENCY } from "../txn/fan-out";
-import { INT64_MAX, INT64_MIN, sqlInt, sqlNull, sqlReal, type SqlValue } from "../value";
-import { DEFAULT_MAX_OPERATOR_BYTES, compareOrderByKeys, matchesDataHeader } from "./coprocessor";
+import { compareOrderByKeys, INT64_MAX, INT64_MIN, sqlInt, sqlNull, sqlReal, type SqlValue } from "../value";
+import { DEFAULT_MAX_OPERATOR_BYTES, matchesDataHeader } from "./coprocessor";
 import { buildEvalContext, collectPlanRows, type ExecRuntime } from "./operators";
 
 /** 索引にある行が元の表に無いときの SQLite の誤り。 */
