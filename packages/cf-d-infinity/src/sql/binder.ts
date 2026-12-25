@@ -7,7 +7,7 @@
 // - `binder-dml.ts`: INSERT / UPSERT / UPDATE / DELETE / RETURNING
 // - このファイル: 文の振り分けと、ORM が使う PRAGMA (カタログの写しから作る読取の問い合わせ)
 
-import type { CatalogSnapshot, IndexColumnSpec, IndexSchema, TableSchema } from "../contracts/phase1";
+import { EXPR_COLUMN_ID, type CatalogSnapshot, type IndexColumnSpec, type IndexSchema, type TableSchema } from "../contracts/phase1";
 import { SqlError, UnsupportedError } from "../errors";
 import { asciiFold, formatSqliteReal, sqlInt, sqlNull, sqlText, type SqlValue } from "../value";
 import { bindAlterTable, bindCreateIndex, bindCreateTable } from "./binder-ddl";
@@ -255,8 +255,9 @@ function defaultValueText(v: SqlValue): SqlValue {
   }
 }
 
-/** 表の列の位置 (cid)。rowid (columnId 0) と見つからない列は -1。 */
+/** 表の列の位置 (cid)。rowid (columnId 0) と見つからない列は -1、式索引の式は -2。 */
 function cidOf(table: TableSchema, columnId: number): number {
+  if (columnId === EXPR_COLUMN_ID) return columnId;
   return columnId === 0 ? -1 : table.columns.findIndex((c) => c.columnId === columnId);
 }
 

@@ -1,5 +1,6 @@
 import { compareBytes } from "../codec/key";
 import {
+  EXPR_COLUMN_ID,
   KEYSPACE_END,
   KEYSPACE_START,
   REGION_ID_RE,
@@ -57,8 +58,10 @@ export function snapshot(state: CatalogState): CatalogSnapshot {
     tablesByFoldedName: new Map(state.tables.map((t) => [asciiFold(t.name), t])),
   };
 }
-function resolve(columns: readonly ColumnSchema[], refs: readonly NewIndexColumnRef[]): IndexColumnSpec[] {
-  return refs.map(({ columnName, dir, collation }) => {
+/** 索引と主キーの列の指定を、表の物理の位置に直す。 */
+export function resolveIndexColumns(columns: readonly ColumnSchema[], refs: readonly NewIndexColumnRef[]): IndexColumnSpec[] {
+  return refs.map(({ columnName, expr, dir, collation }) => {
+    if (expr) return { slotIndex: -1, columnId: EXPR_COLUMN_ID, dir, collation, expr };
     const col = columns.find((c) => asciiFold(c.name) === asciiFold(columnName));
     if (!col) throw new SqlError("no such column: " + columnName);
     return { slotIndex: col.slotIndex, columnId: col.columnId, dir, collation };
@@ -114,7 +117,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       const pkColumns: IndexColumnSpec[] =
         op.rowidMode === "hidden_rowid"
           ? [{ columnId: 0, slotIndex: 0, dir: "ASC", collation: "BINARY" }]
-          : resolve(columns, op.pkColumns);
+          : resolveIndexColumns(columns, op.pkColumns);
       const indexes: IndexSchema[] = [];
       for (const index of op.uniqueIndexes) {
         const origin = index.origin ?? "user";
@@ -128,7 +131,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
           kind: index.kind,
           origin,
           state: "public",
-          keyColumns: resolve(columns, index.columns),
+          keyColumns: resolveIndexColumns(columns, index.columns),
         });
       }
       tables.push({
@@ -202,7 +205,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
             kind: op.kind_,
             origin: "user",
             state: "public",
-            keyColumns: resolve(t.columns, op.columns),
+            keyColumns: resolveIndexColumns(t.columns, op.columns),
             ...(op.whereExpr !== undefined ? { whereExpr: op.whereExpr } : {}),
           },
         ],

@@ -22,11 +22,10 @@ import {
   astContainsSubquery,
   bindExpr,
   resultColumnName,
-  extractKeywords,
   makePhysicalTableScope,
-  parseCollationName,
   parseConflictAction,
   unwrapSchemaObject,
+  stripCollate,
   type BindScope,
 } from "./binder-scope";
 import { astContainsWindow } from "./binder-window";
@@ -169,26 +168,19 @@ function resolveInsertColumn(table: TableSchema, name: string): ColumnSchema | u
   return undefined;
 }
 
-interface ConflictTargetColumn {
-  readonly slotIndex: number;
-  readonly collation?: Collation;
-}
+/** ON CONFLICT の対象の 1 項。列か、式索引のキーに当てる式。 */
+type ConflictTargetColumn = { readonly collation?: Collation } & ({ readonly slotIndex: number } | { readonly expr: BoundExpr });
 
 function targetMatchesColumns(
   target: readonly ConflictTargetColumn[],
   cols: readonly IndexColumnSpec[],
 ): boolean {
   if (target.length !== cols.length) return false;
-  const bySlot = new Map<number, Collation | undefined>();
-  for (const t of target) {
-    if (bySlot.has(t.slotIndex)) return false;
-    bySlot.set(t.slotIndex, t.collation);
-  }
-  return cols.every((c) => {
-    if (!bySlot.has(c.slotIndex)) return false;
-    const req = bySlot.get(c.slotIndex);
-    return req === undefined || req === c.collation;
-  });
+  const matches = (t: ConflictTargetColumn, c: IndexColumnSpec) =>
+    ("expr" in t ? c.expr !== undefined && exprEquals(t.expr, c.expr.expr) : c.expr === undefined && t.slotIndex === c.slotIndex) &&
+    (t.collation === undefined || t.collation === c.collation);
+  // 対象の項は、索引の列と 1 対 1 に、順を問わず当たること。
+  return cols.every((c) => target.some((t) => matches(t, c))) && target.every((t) => cols.some((c) => matches(t, c)));
 }
 
 /**
@@ -342,22 +334,18 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
     let targetConstraint: BoundUpsertTarget | undefined;
     if (u.conflictTarget) {
       const targetCols: ConflictTargetColumn[] = (u.conflictTarget.expr.items as Node[]).map((it) => {
-        let explicitCollation: Collation | undefined;
-        let e = it.expr;
-        while (e.type === "paren_expr") e = e.expr;
-        if (e.type === "binary_expr" && extractKeywords(e.operator)[0] === "COLLATE") {
-          explicitCollation = parseCollationName(e.right.name);
-          e = e.left;
-          while (e.type === "paren_expr") e = e.expr;
+        const { expr: e, collation } = stripCollate(it.expr);
+        const withCollation = collation !== undefined ? { collation } : {};
+        if (e.type === "identifier") {
+          const col = resolveInsertColumn(table, e.name as string);
+          if (!col) throw new SqlError(`no such column: ${e.name}`);
+          return { slotIndex: col.slotIndex, ...withCollation };
         }
-        if (e.type !== "identifier") {
-          throw new UnsupportedError("expression conflict target in ON CONFLICT");
-        }
-        const col = resolveInsertColumn(table, e.name as string);
-        if (!col) throw new SqlError(`no such column: ${e.name}`);
-        return explicitCollation !== undefined
-          ? { slotIndex: col.slotIndex, collation: explicitCollation }
-          : { slotIndex: col.slotIndex };
+        if (astContainsSubquery(e)) throw new UnsupportedError("subquery in ON CONFLICT target");
+        const scope: BindScope = { columns: targetScope.columns, rowidSources: targetScope.rowidSources, outerScopes: [] };
+        const expr = bindExpr(e, scope, activeState, { allowAgg: false });
+        // `t.a` のように表の名前を付けた列も、列である。
+        return expr.kind === "col" ? { slotIndex: expr.index, ...withCollation } : { expr, ...withCollation };
       });
       let targetWhereExpr: BoundExpr | undefined;
       if (u.where) {

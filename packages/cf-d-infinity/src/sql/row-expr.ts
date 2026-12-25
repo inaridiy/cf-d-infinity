@@ -1,69 +1,30 @@
-// 表の 1 行に束縛した式 (`RowExprSpec`)。CHECK のように、行を書くときにその行の値だけから評価するもの。
+// 表の 1 行に束縛した式 (`RowExprSpec`) の評価。CHECK・式索引・部分索引のように、行を書くときにその行の値だけから決まるもの。
 //
-// どこに書かれた式でも、束縛の規則・カタログへの保存の形・評価の規則をここに 1 か所だけ置く (規則 1)。
-// - 束縛: 列参照は表の物理 `slotIndex`。副問い合わせ・引数・集約・窓関数は、SQLite と同じ文言で定義の時に断る。
-//   引数の数の誤りも、行を書く時まで遅らせずに定義の時に断る。
-// - 評価: 時刻や現地時刻を読む日時関数は誤りになる (SQLite の sqlite3NotPureFunc)。同じ行からはいつどこで評価しても
-//   同じ値になる。
+// どこに書かれた式でも、カタログへの保存の形と評価の規則をここに 1 か所だけ置く (規則 1)。束縛は binder-row-expr.ts。
+// 時刻や現地時刻を読む日時関数は誤りになる (SQLite の sqlite3NotPureFunc)。同じ行からは、いつどこで評価しても同じ値になる。
 
-import type { CatalogSnapshot, CheckConstraintSpec, RowExprSpec, TableSchema } from "../contracts/phase1";
-import { SqlError } from "../errors";
+import type { CheckConstraintSpec, RowExprSpec } from "../contracts/phase1";
 import type { SqlValue } from "../value";
-import { BindState, astContainsSubquery, bindExpr, makePhysicalTableScope, type BindScope } from "./binder-scope";
 import { TIME_FUNCS } from "./datetime";
 import { evalExprSync, toSqliteBool } from "./expr";
-import { forEachExpr, someExpr, type BoundExpr, type EvalContext } from "./expr-ir";
+import { someExpr, type EvalContext } from "./expr-ir";
 import { dequoteLeading } from "./lexer";
-import type { Node } from "./parser";
 
-/** 行の式を書ける場所。値は SQLite の誤りの文言に出る名前。 */
-const USES = {
-  check: { prohibited: "CHECK constraints", pureIn: "a CHECK constraint" },
+/** 行の式を書ける場所。prohibited と pureIn は SQLite の誤りの文言に出る名前。 */
+export const ROW_EXPR_USES = {
+  check: { prohibited: "CHECK constraints", pureIn: "a CHECK constraint", deterministic: false, bareColumns: false },
+  /** bareColumns: 列は表の名前を付けずに書き、暗黙の rowid は見えない。 */
+  index_expr: { prohibited: "index expressions", pureIn: "an index", deterministic: true, bareColumns: true },
 } as const;
-export type RowExprUse = keyof typeof USES;
-
-const EMPTY_CATALOG: CatalogSnapshot = { schemaEpoch: 0, tablesById: new Map(), tablesByFoldedName: new Map() };
-
-/** 列の名前を解決するのに要る表の形。まだ作っていない表 (CREATE TABLE) の式も束縛できるように、全体は求めない。 */
-export type RowExprTable = Pick<TableSchema, "name" | "rowidMode"> & {
-  readonly columns: readonly Pick<TableSchema["columns"][number], "name" | "slotIndex" | "affinity" | "collation">[];
-  readonly pkColumns: readonly Pick<TableSchema["pkColumns"][number], "slotIndex">[];
-};
-
-/** 式 `node` を表 `table` の行に束縛する。`text` は書いたままの文面。 */
-export function bindRowExpr(node: Node, text: string, table: RowExprTable, use: RowExprUse): RowExprSpec {
-  const { prohibited } = USES[use];
-  const noSubquery = (): never => {
-    throw new SqlError(`subqueries prohibited in ${prohibited}`);
-  };
-  if (astContainsSubquery(node)) noSubquery();
-  const scope: BindScope = { ...makePhysicalTableScope(table as TableSchema, table.name), outerScopes: [] };
-  // `a IN 表名` も副問い合わせである。
-  const state = new BindState(EMPTY_CATALOG, { bindQueryNode: noSubquery, bindTableRefToScan: noSubquery });
-  const expr = bindExpr(node, scope, state, { allowAgg: false });
-  forEachExpr(expr, (e) => {
-    if (e.kind === "param") throw new SqlError(`parameters prohibited in ${prohibited}`);
-    if (e.kind === "func") assertArity(e);
-  });
-  return { expr, text };
-}
-
-/** 引数の数が合わない関数を断る。数の検査は関数の評価が持つので、NULL の引数で 1 度評価して、その誤りだけを拾う。 */
-function assertArity(e: Extract<BoundExpr, { kind: "func" }>): void {
-  try {
-    evalExprSync({ ...e, args: e.args.map(() => ({ kind: "literal", value: null })) }, [], { params: [], nowMs: 0 });
-  } catch (err) {
-    if (err instanceof SqlError && err.message.startsWith("wrong number of arguments")) throw err;
-  }
-}
+export type RowExprUse = keyof typeof ROW_EXPR_USES;
 
 /** 行の式を評価する文脈。`nowMs` は CHECK の中の CURRENT_* だけが読む。 */
 export function rowExprContext(use: RowExprUse, nowMs?: number): EvalContext {
-  return { params: [], pureIn: USES[use].pureIn, ...(nowMs !== undefined ? { nowMs } : {}) };
+  return { params: [], pureIn: ROW_EXPR_USES[use].pureIn, ...(nowMs !== undefined ? { nowMs } : {}) };
 }
 
 /** 行の式の値。`slots` は表の全物理スロットの値。 */
-export function evalRowExpr(spec: RowExprSpec, slots: readonly SqlValue[], ctx: EvalContext): SqlValue {
+export function evalRowExpr(spec: Pick<RowExprSpec, "expr">, slots: readonly SqlValue[], ctx: EvalContext): SqlValue {
   return evalExprSync(spec.expr, slots, ctx);
 }
 

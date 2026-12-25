@@ -27,9 +27,11 @@ import {
   encodeRow,
   type RawRowValue,
 } from "./row";
-import type { IndexSchema, TableSchema } from "../contracts/phase1";
+import type { IndexColumnSpec, IndexSchema, TableSchema } from "../contracts/phase1";
 import { ConflictError, PredicateEvalError, ResourceLimitError, SnapshotTooOldError } from "../errors";
-import { evalExprSync, toSqliteBool } from "../sql/expr";
+import { collectColRefs, toSqliteBool } from "../sql/expr";
+import { evalRowExpr, rowExprContext } from "../sql/row-expr";
+import type { BoundExpr } from "../sql/expr-ir";
 import type { SqlValue } from "../value";
 
 /** 索引キー単体の最大バイト数 (64 KiB)。超えれば配置非依存に ResourceLimitError を返す (Q11)。 */
@@ -100,6 +102,38 @@ export function encodeDataKeyForUniquePayload(
   return encodeDataKeyForPk(table, decoded.slice(start, start + table.pkColumns.length));
 }
 
+const INDEX_CTX = rowExprContext("index_expr");
+
+/** 行の値だけから決まる索引の式を評価する。評価の誤りは、行を直さない限り何度やっても同じなので、専用の型にして見分ける。 */
+function evalIndexExpr(expr: BoundExpr, rowSlots: readonly SqlValue[]): SqlValue {
+  try {
+    return evalRowExpr({ expr }, rowSlots, INDEX_CTX);
+  } catch (e) {
+    if (e instanceof ConflictError || e instanceof SnapshotTooOldError || e instanceof PredicateEvalError) throw e;
+    throw new PredicateEvalError(e instanceof Error ? e.message : String(e));
+  }
+}
+
+/** 索引のキー列 1 つの値。式の列は行から計算する。索引のキーを作る所は全てこれを通る。 */
+export function indexKeyValue(column: IndexColumnSpec, rowSlots: readonly SqlValue[]): SqlValue {
+  return column.expr ? evalIndexExpr(column.expr.expr, rowSlots) : (rowSlots[column.slotIndex] ?? null);
+}
+
+/** 索引のエントリを決めるのに読む、表の物理スロット (キー列・キーの式・WHERE)。主キーの列は含まない。 */
+export function indexSourceSlots(index: Pick<IndexSchema, "keyColumns" | "whereExpr">): ReadonlySet<number> {
+  const slots = new Set<number>();
+  for (const c of index.keyColumns) c.expr ? collectColRefs(c.expr.expr, slots) : slots.add(c.slotIndex);
+  if (index.whereExpr) collectColRefs(index.whereExpr, slots);
+  return slots;
+}
+
+/** 一意性の誤りの文言。式を 1 つでも持つ索引は、SQLite と同じく列ではなく索引の名前で呼ぶ。 */
+export function uniqueErrorMessage(table: TableSchema, columns: readonly IndexColumnSpec[], indexName?: string): string {
+  if (columns.some((c) => c.expr)) return `UNIQUE constraint failed: index '${(indexName ?? "").replaceAll("'", "''")}'`;
+  const names = columns.map(({ slotIndex }) => `${table.name}.${table.columns.find((c) => c.slotIndex === slotIndex)?.name ?? "rowid"}`);
+  return `UNIQUE constraint failed: ${names.join(", ")}`;
+}
+
 /** 行 `rowSlots` が部分索引 `index` の `WHERE` 述語を満たすか (非部分索引なら常に true)。 */
 export function indexMatchesRow(
   table: TableSchema,
@@ -114,12 +148,7 @@ export function indexMatchesRow(
     for (let i = 0; i < slotCount; i++) out[i] = slotValueOrDefault(table, rowSlots, i);
     padded = out;
   }
-  try {
-    return toSqliteBool(evalExprSync(index.whereExpr, padded)) === true;
-  } catch (e) {
-    if (e instanceof ConflictError || e instanceof SnapshotTooOldError || e instanceof PredicateEvalError) throw e;
-    throw new PredicateEvalError(e instanceof Error ? e.message : String(e));
-  }
+  return toSqliteBool(evalIndexExpr(index.whereExpr, padded)) === true;
 }
 
 /** 行の物理スロットから索引 `index` のエントリを作る (`local`・`global`・`unique` のいずれも)。部分索引の非該当行は `null`。 */
@@ -129,7 +158,7 @@ export function encodeIndexKeyAndPayload(
   rowSlots: readonly SqlValue[],
 ): IndexEntryEncoding | null {
   if (!indexMatchesRow(table, index, rowSlots)) return null;
-  const idxVals = index.keyColumns.map((ic) => rowSlots[ic.slotIndex] ?? null);
+  const idxVals = index.keyColumns.map((ic) => indexKeyValue(ic, rowSlots));
   const idxDirs = index.keyColumns.map((ic) => ic.dir);
   const idxColls = index.keyColumns.map((ic) => ic.collation);
   const pkVals = pkValuesOf(table, rowSlots);

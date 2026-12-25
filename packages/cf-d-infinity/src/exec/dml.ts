@@ -15,6 +15,8 @@ import {
   encodeDataKeyForRow,
   encodeDataKeyForUniquePayload,
   encodeIndexKeyAndPayload,
+  indexSourceSlots,
+  uniqueErrorMessage,
   type IndexEntryEncoding,
 } from "../codec/index-entry";
 import {
@@ -35,6 +37,7 @@ import {
 } from "../codec/toast";
 import type {
   CheckConstraintSpec,
+  IndexColumnSpec,
   IndexSchema,
   TableSchema,
   TxnHandle,
@@ -107,11 +110,6 @@ type ForeignKeys = ReadonlySet<string>;
 const NO_FOREIGN_KEYS: ForeignKeys = new Set();
 const isForeign = (foreign: ForeignKeys, key: Uint8Array) => foreign.size > 0 && foreign.has(bytesToHex(key));
 
-/**
- * これから消すか書き換える各行 `rows` について、公開前の一意索引の旧キーの持ち主を読み、別の行のエントリが占めているキーを
- * 行ごとに返す。そのキーは消しても上書きしてもならない。消すと、残った行のエントリまで失われ、索引の公開後に重複を断れない。
- * 読取は他の読取と同じく確定時に検証される。エントリが無ければ自分のものと同じに扱い、墓標を残す (条件 5)。
- */
 /** 旧行の索引エントリを計算する。公開前の部分索引で述語評価に失敗する行は一度も書かれ得ないため非該当扱いにする。 */
 function encodeOldIndexEntry(
   table: TableSchema,
@@ -126,6 +124,36 @@ function encodeOldIndexEntry(
   }
 }
 
+/**
+ * 更新後の行の索引エントリ。公開前の索引で、更新の前から式を評価できなかった行は、直っていなくても断らずに非該当扱いにする。
+ * その行がある限り backfill が必ず失敗し、索引は公開されない。公開前の索引のせいで、関係のない列の更新まで断らないため。
+ * 主キーが変わる更新は断る。一意索引の backfill はページごとに今の行を読むので、読み終えた側へ移った行を見落とす。
+ */
+function encodeUpdatedIndexEntry(
+  table: TableSchema,
+  index: IndexSchema,
+  oldSlots: readonly SqlValue[],
+  newSlots: readonly SqlValue[],
+): IndexEntryEncoding | null {
+  try {
+    return encodeIndexKeyAndPayload(table, index, newSlots);
+  } catch (e) {
+    if (!(e instanceof PredicateEvalError) || index.state === "public") throw e;
+    if (!bytesEqual(encodeDataKeyForRow(table, oldSlots), encodeDataKeyForRow(table, newSlots))) throw e;
+    try {
+      encodeIndexKeyAndPayload(table, index, oldSlots);
+    } catch (old) {
+      if (old instanceof PredicateEvalError) return null;
+    }
+    throw e;
+  }
+}
+
+/**
+ * これから消すか書き換える各行 `rows` について、公開前の一意索引の旧キーの持ち主を読み、別の行のエントリが占めているキーを
+ * 行ごとに返す。そのキーは消しても上書きしてもならない。消すと、残った行のエントリまで失われ、索引の公開後に重複を断れない。
+ * 読取は他の読取と同じく確定時に検証される。エントリが無ければ自分のものと同じに扱い、墓標を残す (条件 5)。
+ */
 async function foreignEntryKeys(
   txn: TxnHandle,
   table: TableSchema,
@@ -188,8 +216,7 @@ function collectNeededSlots(
   for (const pk of table.pkColumns) slots.add(pk.slotIndex);
   if (opts?.includeIndexes !== false) {
     for (const idx of table.indexes) {
-      for (const ic of idx.keyColumns) slots.add(ic.slotIndex);
-      if (idx.whereExpr) collectColRefs(idx.whereExpr, slots);
+      for (const slot of indexSourceSlots(idx)) slots.add(slot);
     }
   }
   if (opts?.exprs) {
@@ -323,7 +350,7 @@ async function buildUpdateOpsForRow(
     const put = indexMaintainsPuts(idx);
     if (!del && !put) continue;
     const oldEnt = del ? encodeOldIndexEntry(table, idx, oldSlots) : null;
-    const newEnt = put ? encodeIndexKeyAndPayload(table, idx, newSlots) : null;
+    const newEnt = put ? encodeUpdatedIndexEntry(table, idx, oldSlots, newSlots) : null;
     if (
       idx.state === "public" &&
       oldEnt !== null &&
@@ -457,7 +484,6 @@ const assignedSlots = (assignments: readonly BoundAssignment[]): ReadonlySet<num
 interface UniqueConstraint {
   /** 一意索引。未指定なら d/ キーの主キー (IPK・hidden rowid・WITHOUT ROWID の主キー)。 */
   readonly index?: IndexSchema;
-  readonly slots: readonly number[];
   readonly label: string;
 }
 
@@ -468,12 +494,8 @@ interface ConflictHit {
   readonly existingSlots: SqlValue[];
 }
 
-function constraintLabel(table: TableSchema, slots: readonly number[]): string {
-  if (table.fts) return "constraint failed";
-  const names = slots.map(
-    (slot) => `${table.name}.${table.columns.find((c) => c.slotIndex === slot)?.name ?? "rowid"}`,
-  );
-  return `UNIQUE constraint failed: ${names.join(", ")}`;
+function constraintLabel(table: TableSchema, columns: readonly IndexColumnSpec[], indexName?: string): string {
+  return table.fts ? "constraint failed" : uniqueErrorMessage(table, columns, indexName);
 }
 
 function matchesConflictTarget(c: UniqueConstraint, target: BoundUpsertTarget): boolean {
@@ -494,12 +516,11 @@ function constraintCheckOrder(
   table: TableSchema,
   upserts: readonly BoundUpsertClause[],
 ): UniqueConstraint[] {
-  const pkSlots = table.pkColumns.map((c) => c.slotIndex);
-  const pk: UniqueConstraint = { slots: pkSlots, label: constraintLabel(table, pkSlots) };
-  const toConstraint = (idx: IndexSchema): UniqueConstraint => {
-    const slots = idx.keyColumns.map((c) => c.slotIndex);
-    return { index: idx, slots, label: constraintLabel(table, slots) };
-  };
+  const pk: UniqueConstraint = { label: constraintLabel(table, table.pkColumns) };
+  const toConstraint = (idx: IndexSchema): UniqueConstraint => ({
+    index: idx,
+    label: constraintLabel(table, idx.keyColumns, idx.name),
+  });
   // 作成順 (WITHOUT ROWID なら主キーを作成位置に挟む) に並べてから逆にする。検査しない索引は位置を数えた後で除く。
   const created: (UniqueConstraint | undefined)[] = table.indexes.map((idx) =>
     indexEnforcesUnique(idx) ? toConstraint(idx) : undefined,
@@ -573,7 +594,9 @@ async function detectConflicts(
     if (!c.index) {
       targetDataKey = encodeDataKeyForRow(table, newSlots);
     } else {
-      const ent = encodeIndexKeyAndPayload(table, c.index, newSlots);
+      const ent = oldSlots
+        ? encodeUpdatedIndexEntry(table, c.index, oldSlots, newSlots)
+        : encodeIndexKeyAndPayload(table, c.index, newSlots);
       if (!ent || ent.hasNull) continue;
       // 公開済み一意索引は Q4 条件 4 により必ず自前行 (selfDataKey) のため、キー不変なら再 get 不要。
       // 公開前の一意索引も、作成前から重複していた行の不変キー更新を断らない。
@@ -786,10 +809,7 @@ function ftsStatsKeysOf(tableId: number): Uint8Array[] {
 }
 
 function indexUsesSlot(idx: IndexSchema, slot: number): boolean {
-  return (
-    idx.keyColumns.some((k) => k.slotIndex === slot) ||
-    (idx.whereExpr !== undefined && exprRefsColIndex(idx.whereExpr, slot))
-  );
+  return indexSourceSlots(idx).has(slot);
 }
 
 // ---- INSERT 実行 ----
@@ -834,11 +854,7 @@ export async function executeInsert(
   const rowidSlot = hasAutoRowid ? table.pkColumns[0]!.slotIndex : -1;
   const indexUsesRowid =
     hasAutoRowid &&
-    table.indexes.some(
-      (idx) =>
-        idx.keyColumns.some((k) => k.slotIndex === rowidSlot) ||
-        (idx.whereExpr !== undefined && exprRefsColIndex(idx.whereExpr, rowidSlot)),
-    );
+    table.indexes.some((idx) => indexUsesSlot(idx, rowidSlot));
   // ON CONFLICT / OR IGNORE では衝突時に挿入しない行が多いため、allocateRowid の空き確認 RPC を
   // 衝突検査後 (または excluded.rowid 参照時) まで遅延する。allocateRowid は空きを保証するので PK 衝突しない。
   const insertChecks = new RowChecks(table, nowMs);

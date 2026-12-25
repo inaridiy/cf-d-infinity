@@ -3,6 +3,7 @@ import {
   decodeFullRawTableRow,
   encodeIndexKeyAndPayload,
   indexMatchesRow,
+  uniqueErrorMessage,
 } from "../codec/index-entry";
 import {
   bytesToHex,
@@ -57,7 +58,9 @@ export function precheckToastIndexSlots(table: TableSchema, raw: readonly RawRow
   const whereToastSlots: number[] = [];
   for (const s of whereSlots) if (isToastPointer(raw[s] ?? null)) whereToastSlots.push(s);
   const keySlotSet = new Set<number>();
-  for (const ic of index.keyColumns) keySlotSet.add(ic.slotIndex);
+  // 式の列がキーに入れるのは式の値なので、読む列そのものの大きさは問わない。
+  const exprSlots = new Set<number>();
+  for (const ic of index.keyColumns) ic.expr ? collectColRefs(ic.expr.expr, exprSlots) : keySlotSet.add(ic.slotIndex);
   for (const pk of table.pkColumns) keySlotSet.add(pk.slotIndex);
   const keyToastSlots: number[] = [];
   let oversizedKey = false;
@@ -68,6 +71,7 @@ export function precheckToastIndexSlots(table: TableSchema, raw: readonly RawRow
       else keyToastSlots.push(s);
     }
   }
+  for (const s of exprSlots) if (!keySlotSet.has(s) && isToastPointer(raw[s] ?? null)) keyToastSlots.push(s);
   return { whereToastSlots, keyToastSlots, oversizedKey };
 }
 
@@ -108,9 +112,8 @@ export async function indexEntryAsync(
 }
 
 /** 一意索引 index の値が 2 行で重なったときの誤り。文面は SQLite と DML の検査 (exec/dml.ts) に揃える。 */
-export function uniqueViolation(table: TableSchema, { keyColumns }: IndexSchema): ConstraintError {
-  const names = keyColumns.map(({ slotIndex }) => `${table.name}.${table.columns.find((c) => c.slotIndex === slotIndex)?.name ?? "rowid"}`);
-  return new ConstraintError("UNIQUE constraint failed: " + names.join(", "));
+export function uniqueViolation(table: TableSchema, { keyColumns, name }: IndexSchema): ConstraintError {
+  return new ConstraintError(uniqueErrorMessage(table, keyColumns, name));
 }
 
 /** 表の全キー。行とローカル索引 (d/)、FTS5 (f/)、グローバル索引 (g/)、一意索引 (u/) の 4 区間で、キーの順に並ぶ。 */

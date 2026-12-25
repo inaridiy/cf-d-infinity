@@ -1206,8 +1206,9 @@ class Parser {
   /** index の 1 列。`式 [COLLATE 名前] [ASC | DESC]`。 */
   private indexedColumn(): Node {
     const expr = this.expr();
+    const span = trimSqlSpace(this.source.slice(expr.range[0], expr.range[1]));
     const direction = this.direction();
-    return direction ? this.node("index_specification", expr.range[0], { expr, direction }) : this.node("index_specification", expr.range[0], { expr });
+    return this.node("index_specification", expr.range[0], { expr, span, ...(direction ? { direction } : {}) });
   }
 
   private drop(): Node {

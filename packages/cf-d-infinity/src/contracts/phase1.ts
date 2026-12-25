@@ -87,11 +87,16 @@ export interface PhysicalSlotSchema {
   readonly defaultValue: SqlValue; // 列の affinity 適用済み正規化値
 }
 
+/** 式索引のキー列の `columnId` (SQLite の XN_EXPR。PRAGMA index_info の cid にもなる)。 */
+export const EXPR_COLUMN_ID = -2;
+
 export interface IndexColumnSpec {
-  readonly columnId: number;       // hidden_rowid の場合は 0
-  readonly slotIndex: number;
+  readonly columnId: number;       // hidden_rowid の場合は 0、式なら EXPR_COLUMN_ID
+  readonly slotIndex: number;      // 式なら -1
   readonly dir: SortDirection;
   readonly collation: Collation;
+  /** 式索引のキー列。値は行からこの式で決まる (`indexKeyValue`)。`expr` は外側の COLLATE を除いたもの、`text` は書いたまま。 */
+  readonly expr?: RowExprSpec;
 }
 
 export interface IndexSchema {
@@ -157,17 +162,24 @@ export interface NewColumnSpec {
   readonly defaultExpr?: DefaultExprSpec;
 }
 
-export interface NewIndexColumnRef {
+/** 主キーと UNIQUE 制約の列。式は書けない。 */
+export interface NewKeyColumnRef {
   readonly columnName: string;
   readonly dir: SortDirection;
   readonly collation: Collation;
+  readonly expr?: undefined;
 }
+
+/** CREATE INDEX の列。列の名前か、表の行に束縛した式。 */
+export type NewIndexColumnRef =
+  | NewKeyColumnRef
+  | { readonly expr: RowExprSpec; readonly dir: SortDirection; readonly collation: Collation; readonly columnName?: undefined };
 
 export interface NewInlineIndexSpec {
   readonly name: string;
   readonly kind: IndexKind;
   readonly origin?: IndexOrigin;
-  readonly columns: readonly NewIndexColumnRef[];
+  readonly columns: readonly NewKeyColumnRef[];
 }
 
 export type CatalogDdlMutation =
@@ -178,7 +190,7 @@ export type CatalogDdlMutation =
       readonly rowidMode: RowidMode;
       readonly columns: readonly NewColumnSpec[];
       /** rowidMode !== "hidden_rowid" のときの主キー列指定 (列名は columns の中から指定)。 */
-      readonly pkColumns: readonly NewIndexColumnRef[];
+      readonly pkColumns: readonly NewKeyColumnRef[];
       readonly uniqueIndexes: readonly NewInlineIndexSpec[];
       /** WITHOUT ROWID 表のときだけ: `uniqueIndexes` のうち主キーより先に作られる数 (`TableSchema.pkConstraintOrder`)。 */
       readonly pkConstraintOrder?: number;

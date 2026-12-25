@@ -54,8 +54,8 @@ import {
   type WriteOp,
 } from "../../src/contracts/phase1";
 import { ConflictError, ConstraintError, SqlError, StaleSchemaError } from "../../src/errors";
-import { header, stagedIndexWrites, verifyAddedChecks, wholeSpace } from "../../src/meta/ddl-kv";
-import { mutate, snapshot, type CatalogState } from "../../src/meta/meta-kernel";
+import { header, stagedIndexWrites, uniqueViolation, verifyAddedChecks, wholeSpace } from "../../src/meta/ddl-kv";
+import { mutate, resolveIndexColumns, snapshot, type CatalogState } from "../../src/meta/meta-kernel";
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
 import type { Runtime } from "../../src/runtime";
 import { applyAffinity, asciiFold, type SqlValue } from "../../src/value";
@@ -802,17 +802,7 @@ export class InMemTxnClient implements TxnClient {
         if ((ddlOp.tableId !== undefined || ddlOp.whereExpr !== undefined) && table.tableId !== ddlOp.tableId) {
           throw new StaleSchemaError(Math.max(0, this.schemaEpoch - 1), this.schemaEpoch);
         }
-        const colByFolded = new Map(table.columns.map((c) => [asciiFold(c.name), c]));
-        const keyColumns: IndexColumnSpec[] = ddlOp.columns.map((ref) => {
-          const c = colByFolded.get(asciiFold(ref.columnName));
-          if (!c) throw new SqlError(`no such column: ${ref.columnName}`);
-          return {
-            columnId: c.columnId,
-            slotIndex: c.slotIndex,
-            dir: ref.dir,
-            collation: ref.collation,
-          };
-        });
+        const keyColumns = resolveIndexColumns(table.columns, ddlOp.columns);
         const indexId = this.nextIndexId++;
         const newIndex: IndexSchema = {
           indexId,
@@ -841,7 +831,7 @@ export class InMemTxnClient implements TxnClient {
             if (newIndex.kind === "unique" && !built.hasNull) {
               const hex = keyToHex(built.key);
               if (uniqueSeen.has(hex)) {
-                throw new ConstraintError(`UNIQUE constraint failed: ${table.name}`);
+                throw uniqueViolation(table, newIndex);
               }
               uniqueSeen.add(hex);
             }
@@ -1026,12 +1016,7 @@ export class InMemTxnClient implements TxnClient {
       // 分散実装の試験 (test/q4-unique-online-replays.test.ts) が扱う。
       throw new Error("this harness does not build UNIQUE indexes online");
     }
-    const colByFolded = new Map(table.columns.map((c) => [asciiFold(c.name), c]));
-    const keyColumns: IndexColumnSpec[] = op.columns.map((ref) => {
-      const c = colByFolded.get(asciiFold(ref.columnName));
-      if (!c) throw new SqlError(`no such column: ${ref.columnName}`);
-      return { columnId: c.columnId, slotIndex: c.slotIndex, dir: ref.dir, collation: ref.collation };
-    });
+    const keyColumns = resolveIndexColumns(table.columns, op.columns);
     const indexId = this.nextIndexId++;
     const newIndex: IndexSchema = {
       indexId,

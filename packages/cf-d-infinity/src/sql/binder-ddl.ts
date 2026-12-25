@@ -13,6 +13,7 @@ import type {
   IndexKind,
   NewColumnSpec,
   NewIndexColumnRef,
+  NewKeyColumnRef,
   NewInlineIndexSpec,
   RowidMode,
 } from "../contracts/phase1";
@@ -41,6 +42,7 @@ import {
   parseDirection,
   parseNumberLiteralText,
   rejectUnsupportedConstraintOnConflict,
+  stripCollate,
   unwrapSchemaObject,
   type BindScope,
 } from "./binder-scope";
@@ -49,7 +51,8 @@ import { evalExprSync } from "./expr";
 import { isBindTimeConstant, someExpr, validatePartialIndexPredicate, type BoundExpr } from "./expr-ir";
 import { tokenize, unquote, type Token } from "./lexer";
 import type { Node } from "./parser";
-import { bindRowExpr, checkHoldsForDefaults, type RowExprTable } from "./row-expr";
+import { bindRowExpr, type RowExprTable } from "./binder-row-expr";
+import { checkHoldsForDefaults } from "./row-expr";
 
 /** まだ束縛していない CHECK。列が全て出揃ってから束縛する (後ろの列も参照できる)。 */
 interface PendingCheck {
@@ -210,30 +213,40 @@ function rejectReservedName(name: string): void {
   }
 }
 
-function parseIndexedColumnSpec(
+/** 索引の項が列を指すなら、その名前。SQLite では、文字列だけの項も列の名前として読む。 */
+function indexedColumnName(expr: Node): string | undefined {
+  return expr.type === "identifier" ? expr.name : expr.type === "string_literal" ? expr.value : undefined;
+}
+
+/** 主キーと UNIQUE 制約の 1 列。 */
+function parseKeyColumnSpec(idxSpec: Node, colMap: ReadonlyMap<string, NewColumnSpec>): NewKeyColumnRef {
+  const { expr, collation } = stripCollate(idxSpec.expr);
+  const name = indexedColumnName(expr);
+  if (name === undefined) {
+    if (expr.type === "member_expr") throw new SqlError('the "." operator prohibited in index expressions');
+    throw new SqlError("expressions prohibited in PRIMARY KEY and UNIQUE constraints");
+  }
+  const col = colMap.get(asciiFold(name));
+  if (!col) throw new SqlError(`no such column: ${name}`);
+  return { columnName: col.name, dir: parseDirection(idxSpec.direction), collation: collation ?? col.collation };
+}
+
+/**
+ * CREATE INDEX の 1 列。列の名前でなければ式として束縛する。外側の COLLATE は索引の照合順序になり、式の値は変えない。
+ * 式の照合順序は、中の列に依らず BINARY が既定である (sqlite3CreateIndex)。
+ */
+function parseIndexColumnSpec(
   idxSpec: Node,
   colMap: ReadonlyMap<string, NewColumnSpec>,
+  table: RowExprTable,
 ): NewIndexColumnRef {
-  const dir = parseDirection(idxSpec.direction);
-  let expr = idxSpec.expr;
-  let explicitCollation: Collation | undefined;
-  while (expr.type === "paren_expr") expr = expr.expr;
-  if (expr.type === "binary_expr" && extractKeywords(expr.operator)[0] === "COLLATE") {
-    explicitCollation = parseCollationName(expr.right.name);
-    expr = expr.left;
-    while (expr.type === "paren_expr") expr = expr.expr;
-  }
-  if (expr.type !== "identifier") {
-    throw new UnsupportedError("expression indexes");
-  }
-  const col = colMap.get(asciiFold(expr.name));
-  if (!col) {
-    throw new SqlError(`no such column: ${expr.name}`);
-  }
+  const { expr, collation } = stripCollate(idxSpec.expr);
+  const name = indexedColumnName(expr);
+  if (name !== undefined && (expr.type === "string_literal" || colMap.has(asciiFold(name)))) return parseKeyColumnSpec(idxSpec, colMap);
   return {
-    columnName: col.name,
-    dir,
-    collation: explicitCollation ?? col.collation,
+    dir: parseDirection(idxSpec.direction),
+    collation: collation ?? "BINARY",
+    expr: bindRowExpr(expr, idxSpec.span as string, table, "index_expr"),
   };
 }
 
@@ -471,9 +484,9 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
   // 制約は SQLite が自動索引を作る順 (列定義の制約を列順に、続けて表制約を宣言順に) で並べる。
   // SQLite は一意性の検査をこの作成順の逆順で行い、UPSERT・エラー表示・OR REPLACE の対象がそれに従うため、
   // `uniqueIndexes` の並びはこの作成順をそのまま保つ (主キーの位置は "pk" で印を付け、後で索引か d/ キーに決める)。
-  type PendingConstraint = { readonly kind: "pk" } | { readonly kind: "unique"; readonly columns: NewIndexColumnRef[] };
+  type PendingConstraint = { readonly kind: "pk" } | { readonly kind: "unique"; readonly columns: NewKeyColumnRef[] };
   const pending: PendingConstraint[] = [];
-  let declaredPk: NewIndexColumnRef[] | null = null;
+  let declaredPk: NewKeyColumnRef[] | null = null;
   let pkAutoIncrement = false;
   // 主キーを列制約で宣言したか (表制約 `PRIMARY KEY (...)` なら false)。WITHOUT ROWID の主キー作成順に効く。
   let pkAtColumn = false;
@@ -515,14 +528,14 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
           throw new SqlError(`table "${name}" has more than one primary key`);
         }
         const items = c.columns.expr.items as Node[];
-        declaredPk = items.map((it) => parseIndexedColumnSpec(it, colMap));
+        declaredPk = items.map((it) => parseKeyColumnSpec(it, colMap));
         pending.push({ kind: "pk" });
         break;
       }
       case "constraint_unique": {
         rejectUnsupportedConstraintOnConflict(c.clauses);
         const items = c.columns.expr.items as Node[];
-        pending.push({ kind: "unique", columns: items.map((it) => parseIndexedColumnSpec(it, colMap)) });
+        pending.push({ kind: "unique", columns: items.map((it) => parseKeyColumnSpec(it, colMap)) });
         break;
       }
       case "constraint_check":
@@ -536,7 +549,7 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
   }
 
   let rowidMode: RowidMode;
-  let pkColumns: NewIndexColumnRef[] = [];
+  let pkColumns: NewKeyColumnRef[] = [];
 
   if (withoutRowid) {
     if (!declaredPk || declaredPk.length === 0) {
@@ -683,7 +696,7 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDd
   }
 
   const items = stmt.columns.expr.items as Node[];
-  const cols = items.map((it) => parseIndexedColumnSpec(it, colMap));
+  const cols = items.map((it) => parseIndexColumnSpec(it, colMap, table));
   if (cols.length === 0) {
     throw new SqlError("index must specify at least one column");
   }
@@ -697,13 +710,12 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDd
     kind_ = "global";
   } else {
     const firstIdxCol = cols[0]!;
-    const tableCol = table.columns.find(
-      (c) => asciiFold(c.name) === asciiFold(firstIdxCol.columnName),
-    )!;
+    const tableCol = table.columns.find((c) => c.name === firstIdxCol.columnName);
     const pk0 = table.pkColumns[0];
     if (
       table.rowidMode !== "hidden_rowid" &&
       pk0 !== undefined &&
+      tableCol !== undefined &&
       pk0.columnId === tableCol.columnId &&
       pk0.collation === firstIdxCol.collation
     ) {

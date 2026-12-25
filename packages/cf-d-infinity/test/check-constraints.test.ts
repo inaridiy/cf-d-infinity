@@ -8,6 +8,7 @@ import { SqlEngine } from "../src/exec/engine";
 import { sleep } from "../src/runtime";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import { expectSameEverywhere } from "./oracle/placement-diff";
+import { randomWrite, rowExprGen } from "./oracle/random-row-exprs";
 import { retryable } from "./sim/ddl-workload";
 import { SimCluster } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
@@ -186,40 +187,17 @@ describe("CHECK 制約", () => {
   });
 });
 
-/** 制約 1〜4 個を持つ表と、値・NULL・型違いを混ぜた 25 文。 */
+/** 制約 1〜5 個を持つ表と、値・NULL・型違いを混ぜた 25 文。 */
 function randomScript(rng: SeededRng): string[] {
-  const pick = <T>(xs: readonly T[]): T => xs[rng.int(0, xs.length - 1)]!;
-  const value = () => pick(["NULL", "0", "1", "2", "3", "-1", "1.5", "'1'", "'2.0'", "'a'", "'B'", "'b'", "x'61'", "''"]);
-  const col = () => pick(["a", "b", "c", "id"]);
-  const term = (): string =>
-    pick([col, value, () => `${col()} + ${value()}`, () => `coalesce(${col()}, ${value()})`, () => `length(${col()})`, () => `typeof(${col()})`])();
-  const cond = (depth = 0): string =>
-    pick([
-      () => `${term()} ${pick(["<", ">", "=", "<>", "<=", ">=", "IS", "IS NOT"])} ${term()}`,
-      () => `${col()} ${pick(["IN", "NOT IN"])} (${value()}, ${value()}, ${value()})`,
-      () => `${col()} BETWEEN ${value()} AND ${value()}`,
-      () => `${col()} IS ${pick(["", "NOT "])}NULL`,
-      () => (depth > 1 ? term() : `(${cond(depth + 1)}) ${pick(["AND", "OR", "OR"])} (${cond(depth + 1)})`),
-      () => (depth > 1 ? term() : `NOT (${cond(depth + 1)})`),
-    ])();
-  const type = () => pick(["", "INT", "TEXT", "REAL", "NUMERIC", "TEXT COLLATE NOCASE"]);
+  const cols = ["a", "b", "c"];
+  const g = rowExprGen(rng, ["id", ...cols]);
   const colDef = (name: string) =>
-    `${name} ${type()}${rng.int(0, 3) ? "" : " NOT NULL"}${rng.int(0, 3) ? "" : " UNIQUE"}${rng.int(0, 1) ? "" : ` CHECK (${cond()})`}`;
-  const checks = Array.from({ length: rng.int(1, 2) }, (_, i) => `${rng.int(0, 1) ? `CONSTRAINT k${i} ` : ""}CHECK (${cond()})`);
-  const id = pick(["id INTEGER PRIMARY KEY", "id INT", "id INT PRIMARY KEY"]);
-  const out = [`CREATE TABLE t (${[id, ...["a", "b", "c"].map(colDef), ...checks].join(", ")})`];
-  const or = () => pick(["", "", "OR IGNORE ", "OR REPLACE "]);
-  const row = () => `(${rng.int(1, 6)}, ${value()}, ${value()}, ${value()})`;
-  for (let i = 0; i < 25; i++)
-    out.push(
-      pick([
-        () => `INSERT ${or()}INTO t VALUES ${Array.from({ length: rng.int(1, 3) }, row).join(", ")}`,
-        () => `INSERT ${or()}INTO t VALUES ${row()}`,
-        () => `INSERT INTO t VALUES ${row()} ON CONFLICT DO ${pick(["NOTHING", `UPDATE SET ${pick(["a", "b", "c"])} = ${pick(["excluded.a", value()])}`])}`,
-        () => `UPDATE ${or()}t SET ${pick(["a", "b", "c"])} = ${term()} WHERE id = ${rng.int(1, 6)}`,
-        () => `DELETE FROM t WHERE id = ${rng.int(1, 6)}`,
-      ])(),
-    );
-  out.push("SELECT * FROM t");
-  return out;
+    `${name} ${g.type()}${rng.int(0, 3) ? "" : " NOT NULL"}${rng.int(0, 3) ? "" : " UNIQUE"}${rng.int(0, 1) ? "" : ` CHECK (${g.cond()})`}`;
+  const checks = Array.from({ length: rng.int(1, 2) }, (_, i) => `${rng.int(0, 1) ? `CONSTRAINT k${i} ` : ""}CHECK (${g.cond()})`);
+  const id = g.pick(["id INTEGER PRIMARY KEY", "id INT", "id INT PRIMARY KEY"]);
+  return [
+    `CREATE TABLE t (${[id, ...cols.map(colDef), ...checks].join(", ")})`,
+    ...Array.from({ length: 25 }, () => randomWrite(rng, g, cols)),
+    "SELECT * FROM t",
+  ];
 }

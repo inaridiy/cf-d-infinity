@@ -386,8 +386,11 @@ describe("partial-index", () => {
         // 公開前は oldSlots 側の評価失敗を非該当扱いとするため、DELETE と壊れた値を直す UPDATE は通る。
         await w.run("DELETE FROM t WHERE id = 2");
         await w.run(`UPDATE t SET m = '{"a":1}' WHERE id = 3`);
-        // 壊れたままの値を書き込む UPDATE は newSlots 側で評価エラーになるのが正常。
-        await expect(w.run("UPDATE t SET n = 11 WHERE id = 1")).rejects.toThrow(/malformed JSON/i);
+        // 前から壊れていた行の、関係のない列の UPDATE も通る。その行が残る限り backfill が失敗し、索引は公開されない。
+        await w.run("UPDATE t SET n = 11 WHERE id = 1");
+        // backfill が読み終えた側へ移り得る主キーの変更と、新しく壊れた行を作る書込は断る。
+        await expect(w.run("UPDATE t SET id = 99 WHERE id = 1")).rejects.toThrow(/malformed JSON/i);
+        await expect(w.run("UPDATE t SET m = 'bad' WHERE id = 3")).rejects.toThrow(/malformed JSON/i);
       },
     });
 
@@ -401,7 +404,7 @@ describe("partial-index", () => {
     await c.run(e.run("CREATE TABLE after_cancel (id INTEGER PRIMARY KEY)"));
     const rows = await c.run(e.run("SELECT id, m, n FROM t ORDER BY id"));
     expect(rows.rows).toEqual([
-      [sqlInt(1n), sqlText("bad1"), sqlInt(10n)],
+      [sqlInt(1n), sqlText("bad1"), sqlInt(11n)],
       [sqlInt(3n), sqlText('{"a":1}'), sqlInt(30n)],
     ]);
     expect(watch.violations).toEqual([]);
