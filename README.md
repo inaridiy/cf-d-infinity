@@ -181,9 +181,9 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   includes `LIMIT 1` (Drizzle's `findFirst()` returns some matching row, not the oldest), the lists that
   `json_group_array` and `group_concat` build, and so the related rows that Drizzle's `with:` returns: give the relation
   an `orderBy`.
-- **Some statements read the whole table although SQLite would use an index.** The common ones are `ORDER BY created_at DESC
-  LIMIT 20` with no condition, `max(id)`, `id > ?` or `BETWEEN` on a one-column primary key, and `a = ? OR b = ?`. The
-  answer is right and only the result crosses the network, but the cost grows with the table.
+- **Some statements read the whole table although SQLite would use an index.** The common ones are `a = ? OR b = ?` over
+  two indexes, and `WHERE status = ? ORDER BY a LIMIT 20` when no index starts with both columns. The answer is right and
+  only the result crosses the network, but the cost grows with the table.
   [Which shapes, and how to write them](docs/overview.md#statements-that-read-the-whole-table).
 - **`DROP COLUMN` hides the values, it does not erase them.** They stay in storage until each row is next updated or
   deleted. To erase them, run `UPDATE t SET a = a` over the table as well.
