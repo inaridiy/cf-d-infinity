@@ -14,9 +14,9 @@
 import { DEFAULT_BATCH_SIZE, fromRows, toRows, type Batch, type BatchOperator } from "../batch";
 import { ConflictError, ResourceLimitError, SnapshotTooOldError, SqlError } from "../errors";
 import {
-  castToInt64,
   evalExprAsync,
   evalExprSync,
+  evalLimit,
   exprContainsSubquery,
   toSqliteBool,
   tupleHashKey,
@@ -193,12 +193,6 @@ export class RecursiveOperator implements BatchOperator {
     }
   }
 
-  private async bound(e: BoundExpr | undefined): Promise<number | null> {
-    if (!e) return null;
-    const v = await evalExprAsync(e, [], this.ctx);
-    return v === null ? null : Number(castToInt64(v));
-  }
-
   private async drain(plan: PhysicalPlan, rt: ExecRuntime, onRow: (row: Row) => void | Promise<void>): Promise<void> {
     const op = this.build(plan, rt);
     await op.open();
@@ -227,9 +221,9 @@ export class RecursiveOperator implements BatchOperator {
 
   private async start(): Promise<void> {
     this.started = true;
-    const limit = await this.bound(this.plan.limit);
-    if (limit !== null && limit >= 0) this.remaining = limit;
-    this.skip = Math.max(0, (await this.bound(this.plan.offset)) ?? 0);
+    const { limit, offset } = await evalLimit(this.plan.limit, this.plan.offset, this.ctx);
+    if (limit >= 0) this.remaining = limit;
+    this.skip = offset;
     if (this.remaining === 0) {
       this.finished = true;
       return;

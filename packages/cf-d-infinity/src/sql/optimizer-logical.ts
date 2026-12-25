@@ -247,7 +247,9 @@ export function passConstantFold(
       const input = passConstantFold(plan.input, evalCtx, foldParams);
       const limit = f(plan.limit);
       const offset = plan.offset ? f(plan.offset) : undefined;
-      if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
+      // 行がなくても、整数でない LIMIT / OFFSET は誤りになる。
+      const isInt = (e: BoundExpr | undefined) => !e || (e.kind === "literal" && e.value?.tag === "int");
+      if (input.kind === "empty" && isInt(limit) && isInt(offset)) return { kind: "empty", schema: plan.schema };
       if (limit.kind === "literal" && limit.value !== null && limit.value.tag === "int" && limit.value.value === 0n) {
         return { kind: "empty", schema: plan.schema };
       }

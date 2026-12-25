@@ -64,10 +64,10 @@ import {
 } from "../value";
 import {
   applyComparisonAffinity,
-  castToInt64,
   comparisonAffinity,
   compareWithAffinity,
   evalExprAsync,
+  evalLimit,
   evalExprSync,
   exprContainsSubquery,
   exprHasOuterRef,
@@ -2432,24 +2432,9 @@ class LimitOperator implements BatchOperator {
   private async initBounds(): Promise<void> {
     if (this.initialized) return;
     this.initialized = true;
-    const lv = await evalExprAsync(this.limitExpr, [], this.ctx);
-    if (lv === null) {
-      this.limitNum = -1;
-    } else {
-      const n = Number(castToInt64(lv));
-      this.limitNum = n < 0 ? -1 : n;
-    }
-    if (this.offsetExpr) {
-      const ov = await evalExprAsync(this.offsetExpr, [], this.ctx);
-      if (ov === null) {
-        this.offsetNum = 0;
-      } else {
-        const n = Number(castToInt64(ov));
-        this.offsetNum = n < 0 ? 0 : n;
-      }
-    } else {
-      this.offsetNum = 0;
-    }
+    const { limit, offset } = await evalLimit(this.limitExpr, this.offsetExpr, this.ctx);
+    this.limitNum = limit;
+    this.offsetNum = offset;
   }
 
   async next(): Promise<Batch | null> {

@@ -44,6 +44,7 @@ import {
   matchSqliteGlob,
   matchSqliteLike,
   numerifyForArithmetic,
+  requireInt64,
   toSqliteBool,
 } from "./functions";
 
@@ -666,4 +667,15 @@ export async function evalExprAsync(
     default:
       return evalExprSync(expr, row, ctx);
   }
+}
+
+/** LIMIT と OFFSET の値。負の LIMIT は上限なし (-1)、負の OFFSET は 0。LIMIT 0 なら OFFSET は評価しない (SQLite と同じ)。 */
+export async function evalLimit(
+  limitExpr: BoundExpr | undefined,
+  offsetExpr: BoundExpr | undefined,
+  ctx: EvalContext,
+): Promise<{ limit: number; offset: number }> {
+  const limit = limitExpr ? Math.max(-1, Number(requireInt64(await evalExprAsync(limitExpr, [], ctx)))) : -1;
+  const offset = offsetExpr && limit !== 0 ? Math.max(0, Number(requireInt64(await evalExprAsync(offsetExpr, [], ctx)))) : 0;
+  return { limit, offset };
 }

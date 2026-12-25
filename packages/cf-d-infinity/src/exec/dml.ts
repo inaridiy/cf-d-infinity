@@ -53,6 +53,7 @@ import {
   evalExprAsync,
   evalExprSync,
   exprContainsSubquery,
+  requireInt64,
   toSqliteBool,
   type BoundExpr,
   type EvalContext,
@@ -368,38 +369,24 @@ async function stageRowDeletes(txn: TxnHandle, table: TableSchema, hits: readonl
   }
 }
 
-/** INTEGER PRIMARY KEY 列への厳密整数変換 (SQLite は非整数文字列・小数を datatype mismatch で拒否)。 */
-function coerceIpkValue(v: SqlValue): SqlValue {
-  if (v === null) return null;
-  const aff = applyAffinity(v, "INTEGER");
-  if (aff === null) return null;
-  if (aff.tag === "int") return aff;
-  if (aff.tag === "real" && Number.isFinite(aff.value) && Math.trunc(aff.value) === aff.value) {
-    if (aff.value >= Number(INT64_MIN) && aff.value < 9223372036854775808.0) {
-      return sqlInt(BigInt(aff.value));
-    }
-  }
-  throw new SqlError("datatype mismatch");
-}
+/** INTEGER PRIMARY KEY 列への厳密整数変換。NULL は「振ってもらう」なのでそのまま返す。 */
+const coerceIpkValue = (v: SqlValue): SqlValue => (v === null ? null : sqlInt(requireInt64(v)));
 
-/** UPDATE / DO UPDATE で rowid に入れる値。NULL も整数でない値も、SQLite は OR IGNORE の下でも型の誤りにする。 */
-function requireIntegerRowid(v: SqlValue): SqlValue {
-  const rowid = coerceIpkValue(v);
-  if (rowid === null) throw new SqlError("datatype mismatch");
-  return rowid;
-}
-
-/** 列の親和性適用 + IPK 非 NULL 検証 + NOT NULL 検証 (INSERT / UPSERT / UPDATE 共通)。未変更 ToastPointer はそのまま通す。 */
+/**
+ * 列の親和性適用 + IPK 非 NULL 検証 + NOT NULL 検証 (INSERT / UPSERT / UPDATE 共通)。未変更 ToastPointer はそのまま通す。
+ * OR REPLACE は、NOT NULL の列の NULL を列の既定値に置き換える。既定値がなければ誤り (SQLite と同じ)。
+ */
 function validateAndCoerceRow(
   table: TableSchema,
   slots: RawRowValue[],
   conflictAction: ConflictAction,
+  ctx: EvalContext,
   skipSlot = -1,
 ): boolean {
   if (table.rowidMode === "hidden_rowid" && skipSlot !== 0) {
     // 隠れた rowid への代入 (`SET rowid = …`)。
     const rowid = slots[0] ?? null;
-    if (!isToastPointer(rowid)) slots[0] = requireIntegerRowid(rowid);
+    if (!isToastPointer(rowid)) slots[0] = sqlInt(requireInt64(rowid));
   }
   for (const col of table.columns) {
     if (col.slotIndex === skipSlot) continue;
@@ -408,9 +395,13 @@ function validateAndCoerceRow(
     let val: SqlValue = rawVal;
     const isIpk = table.rowidMode === "ipk" && table.pkColumns[0]?.columnId === col.columnId;
     if (isIpk) {
-      val = requireIntegerRowid(val);
+      // UPDATE / DO UPDATE で rowid に入れる値。NULL も整数でない値も、SQLite は OR IGNORE の下でも型の誤りにする。
+      val = sqlInt(requireInt64(val));
     } else {
       val = applyAffinity(val, col.affinity);
+    }
+    if (val === null && col.notNull && conflictAction === "REPLACE") {
+      val = col.defaultExpr ? applyAffinity(evalExprSync(col.defaultExpr.expr, [], ctx), col.affinity) : col.defaultValue;
     }
     if (val === null && col.notNull) {
       if (conflictAction === "IGNORE") return false;
@@ -917,7 +908,7 @@ export async function executeInsert(
             autoRowid = true;
           }
         }
-        if (!validateAndCoerceRow(table, previewSlots, stmt.conflictAction, autoRowid ? rowidSlot : -1)) {
+        if (!validateAndCoerceRow(table, previewSlots, stmt.conflictAction, ctx, autoRowid ? rowidSlot : -1)) {
           previews.push({ ignoredBeforeCheck: true, autoRowid: false, explicitIpk: null, checks: [] });
           endRow = r + 1;
           continue;
@@ -1053,7 +1044,7 @@ export async function executeInsert(
       };
 
       // 型親和性 + IPK 非 NULL + NOT NULL 検証
-      if (!validateAndCoerceRow(table, slots, stmt.conflictAction, deferredRowid ? rowidSlot : -1)) {
+      if (!validateAndCoerceRow(table, slots, stmt.conflictAction, ctx, deferredRowid ? rowidSlot : -1)) {
         continue; // OR IGNORE
       }
 
@@ -1083,7 +1074,7 @@ export async function executeInsert(
           }
           const updatedRaw: RawRowValue[] = [...firstHit.existingRaw];
           await applyAssignmentsInPlace(upsert.assignments ?? [], evalRow, updatedRaw, ctx);
-          validateAndCoerceRow(table, updatedRaw, "ABORT");
+          validateAndCoerceRow(table, updatedRaw, "ABORT", ctx);
           const updatedSlots = overlayHydrated(updatedRaw, firstHit.existingSlots);
           const updateHits = await detectConflicts(
             txn,
@@ -1302,7 +1293,7 @@ export async function executeUpdate(
               ? planned[a]!
               : evalExprSync(stmt.assignments[a]!.expr, oldSlots, ctx);
           }
-          if (!validateAndCoerceRow(table, previewRaw, stmt.conflictAction)) continue;
+          if (!validateAndCoerceRow(table, previewRaw, stmt.conflictAction, ctx)) continue;
           const previewSlots = overlayHydrated(previewRaw, oldSlots);
           for (const c of checkOrder) {
             if (!c.index) {
@@ -1356,7 +1347,7 @@ export async function executeUpdate(
       if (planned) stmt.assignments.forEach((a, i) => (newRaw[a.column.slotIndex] = planned[i]!));
       else await applyAssignmentsInPlace(stmt.assignments, oldSlots, newRaw, ctx);
 
-      if (!validateAndCoerceRow(table, newRaw, stmt.conflictAction)) {
+      if (!validateAndCoerceRow(table, newRaw, stmt.conflictAction, ctx)) {
         continue;
       }
 

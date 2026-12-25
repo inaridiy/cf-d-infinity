@@ -196,6 +196,16 @@ export function castToInt64(v: Exclude<SqlValue, null>): bigint {
   }
 }
 
+/** 整数でなければならない値 (rowid、LIMIT、OFFSET)。NULL、小数、数でない文字列、BLOB は型の誤り (SQLite の OP_MustBeInt)。 */
+export function requireInt64(v: SqlValue): bigint {
+  const n = applyAffinity(v, "INTEGER");
+  if (n?.tag === "int") return n.value;
+  if (n?.tag === "real" && Number.isInteger(n.value) && n.value >= NEG_TWO_POW_63_FLOAT && n.value < TWO_POW_63_FLOAT) {
+    return BigInt(n.value);
+  }
+  throw new SqlError("datatype mismatch");
+}
+
 /** 値を SQLite の REAL へ明示変換する。 */
 export function castToRealValue(v: Exclude<SqlValue, null>): number {
   switch (v.tag) {
