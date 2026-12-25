@@ -22,6 +22,7 @@ import {
   isOverflowKey,
 } from "../src/codec/key";
 import type { WriteOp } from "../src/contracts/phase1";
+import { isSlotStart as slotStart, nearestBoundary, type BoundaryMark } from "../src/split/boundary";
 import { scanRegionStats } from "../src/split/region-probe";
 import { sqlInt } from "../src/value";
 import { SimCluster } from "./sim/sim-cluster";
@@ -156,4 +157,51 @@ describe("分割の境目: どちらの子も 10% 以上を持ち、slot の頭�
       if (name === "1 行だけ") expect(stats.splits).toBe(0);
       else expect(stats.splits).toBeGreaterThan(0);
     });
+});
+
+describe("nearestBoundary: 境目をどこに置いてよいか (分割に固有の型を持たない)", () => {
+  // 表 1 の slot 10・20・30 に 4 行ずつ (1 行 100 バイト) と、その後ろに索引のエントリ 2 つ。
+  const marks: BoundaryMark[] = [];
+  let before = 0;
+  for (const slot of [10, 20, 30])
+    for (let pk = 0; pk < 4; pk++) {
+      marks.push({ key: encodeDataRowKey(1, slot, [sqlInt(pk)]), before });
+      before += 100;
+    }
+  for (let i = 0; i < 2; i++) {
+    marks.push({ key: encodeGlobalIndexKey(1, 1, [sqlInt(i)], [sqlInt(i)]), before });
+    before += 100;
+  }
+  const total = before;
+
+  it("範囲の中の slot の頭のうち、at に最も近いものを選ぶ。位置は、その slot の最初の目印の位置", () => {
+    const b = nearestBoundary(marks, { at: total / 2, min: total * 0.1, max: total * 0.9 })!;
+    expect(b).toEqual({ key: encodeDataSlotPrefix(1, 30), before: 800, slotStart: true });
+    expect(slotStart(b.key)).toBe(true);
+  });
+  it("範囲の中に slot の頭が無ければ、slot の途中のキーを選ぶ。範囲の中に何も無ければ、最も近いキー", () => {
+    // 範囲 210〜390 にあるのは、slot 10 の途中の 300 だけ (slot 20 の頭は 400)。
+    expect(nearestBoundary(marks, { at: 250, min: 210, max: 390 })).toMatchObject({ before: 300, slotStart: false });
+    // 範囲 201〜299 には候補が無い。最も近いのは 200 と 300 で、先に現れる方。
+    expect(nearestBoundary(marks, { at: 250, min: 201, max: 299 })).toMatchObject({ before: 200, slotStart: false });
+    expect(nearestBoundary(marks, { at: 390, min: 380, max: 395 })).toMatchObject({ before: 400, slotStart: true });
+  });
+  it("最初のキー以下の境目 (左が空になる) と、after 以下の境目は選ばない", () => {
+    expect(nearestBoundary(marks, { at: 0, min: 0, max: 0 })).toMatchObject({ before: 100, slotStart: false });
+    expect(nearestBoundary(marks.slice(0, 1), { at: 0, min: 0, max: total })).toBeNull();
+    expect(nearestBoundary([], { at: 0, min: 0, max: 1 })).toBeNull();
+    const after = encodeDataSlotPrefix(1, 30);
+    // after より後で範囲の中にある slot の頭 (か d/ の外のキー) は、索引のエントリだけ。slot 30 の途中のキーより優先する。
+    expect(nearestBoundary(marks, { at: 0, min: 0, max: total, after })).toMatchObject({ before: 1200, slotStart: true });
+    expect(nearestBoundary(marks, { at: 0, min: 0, max: 1100, after })).toMatchObject({ before: 800, slotStart: false });
+  });
+  it("いくつもの境目を順に置ける (前の境目を after に渡す)。d/ の外のキーは、どこでも slot の頭と同じ扱い", () => {
+    const borders: Uint8Array[] = [];
+    for (const share of [0.25, 0.5, 0.75, 0.95]) {
+      const b = nearestBoundary(marks, { at: total * share, min: 0, max: total, after: borders.at(-1) })!;
+      expect(b.slotStart).toBe(true);
+      borders.push(b.key);
+    }
+    expect(borders.map((k) => marks.find((m) => compareBytes(m.key, k) >= 0)!.before)).toEqual([400, 800, 1200, 1300]);
+  });
 });

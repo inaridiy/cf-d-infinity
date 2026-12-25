@@ -14,7 +14,7 @@
 
 import { ConflictError, NotOwnerError } from "../errors";
 import type { RegionRpc } from "../region/region-kernel";
-import type { Runtime } from "../runtime";
+import { sleep, type Runtime } from "../runtime";
 import { scanRegionStats } from "../split/region-probe";
 import { SplitCoordinator, type SplitOptions, type SplitServices } from "../split/split-coordinator";
 import { SPLIT_BLOCKED_RECHECK_MS, splitRefusal, SplitYieldError, type SplitPolicyFaults } from "../split/split-policy";
@@ -298,7 +298,7 @@ export class MetaAlarmMultiplexer {
     if (!splitKey) {
       let stats;
       try {
-        stats = await scanRegionStats(services.rpc, regionId, { faults: this.faults });
+        stats = await scanRegionStats(services.rpc, regionId, { faults: this.faults, pause: () => sleep(runtime, 0) });
       } catch (e) {
         if (e instanceof NotOwnerError) return refuse(e);
         return blocked(e instanceof Error ? e.message : String(e));
@@ -318,7 +318,12 @@ export class MetaAlarmMultiplexer {
     let exported = false;
     let draining = false;
     const rpc = (async (id: string, method: string, ...args: unknown[]) => {
-      if (!draining && !ignoreDdl && YIELD_POINTS.has(method) && (await meta.ddlWaiting())) throw new SplitYieldError(regionId);
+      if (!draining && YIELD_POINTS.has(method)) {
+        // ページの間で実行を手放す。調整役は MetaDO の中で動くので、ここで他の要求 (経路やカタログの読み、DDL の予約) を通す。
+        // 手放さないと、要求が途切れずに続く間、待っている DDL の予約の試みが届かず、譲れない。
+        await sleep(runtime, 0);
+        if (!ignoreDdl && (await meta.ddlWaiting())) throw new SplitYieldError(regionId);
+      }
       if (method === "beginDrain") draining = true;
       if (EXPORT_POINTS.has(method)) exported = true;
       return (services.rpc as unknown as (...a: unknown[]) => Promise<unknown>)(id, method, ...args);
