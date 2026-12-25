@@ -192,7 +192,12 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   top-N, window, `RETURNING`) may use 32 MiB. A distributed query result may be 24 MiB.
   [All limits](docs/overview.md#resource-limits).
 - **Rowids are unique, not contiguous.** Each Worker isolate reserves a block of 1,024 automatic rowids at a time, so
-  rows inserted through different isolates can get rowids far apart. A failed `INSERT` also consumes one.
+  rows inserted through different isolates can get rowids far apart. A failed `INSERT` also consumes one. On a rowid
+  table with a declared primary key (`id TEXT PRIMARY KEY`, a composite key) an automatic rowid is not
+  `max(rowid) + 1` either: it is `counter × 64 + slot`, so consecutive inserts are at least 64 apart. Such rowids still
+  grow in insertion order, so using one as a cursor works, but the values, and `last_insert_rowid()`, differ from
+  SQLite's, and arithmetic on them (`rowid % 60`) gives different results.
+  [Why](docs/overview.md#data-layout).
 - **Known differences from SQLite** are kept as failing reproductions in
   [`test/open/`](packages/cf-d-infinity/test/open); see [docs/overview.md](docs/overview.md#known-differences-from-sqlite).
 - **Backups are whole-database snapshots, restored into a new deployment.** `backup()` stores the database as of one

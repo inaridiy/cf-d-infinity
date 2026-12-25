@@ -823,7 +823,7 @@ export function encodeLocalIndexKey(
  * 宣言した主キーの索引 (行と同じ slot に置く一意索引) のキー:
  * `d | tableId | slot | indexId | enc(uniqueValues) | (NULL あり ? 0x01 + enc(pk) : 0x00)`
  *
- * slot は鍵の先頭の列のハッシュ (keySlotOf)。値の後ろは `u/` の一意索引と同じで、NULL を含まない値は 1 つのキーに決まる。
+ * slot は鍵の先頭の列のハッシュ (hashSlotOf)。値の後ろは `u/` の一意索引と同じで、NULL を含まない値は 1 つのキーに決まる。
  */
 export function encodeKeyIndexKey(
   tableId: number,
