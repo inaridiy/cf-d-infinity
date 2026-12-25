@@ -267,8 +267,8 @@ and `ALTER TABLE` renames tables and columns inside trigger bodies.
 A trigger that updates one shared row (a counter, say) makes every writer of the table conflict on that row. SQLite has
 one writer at a time and does not show this.
 
-Differences from SQLite: a statement that fails uses up the automatic rowids it took, so later ones have gaps, as without
-triggers. `ALTER TABLE … RENAME TO` keeps `excluded.` in an `ON CONFLICT` clause of a trigger (SQLite replaces it with the
+Differences from SQLite: a row that is not inserted (the statement fails, or `DO UPDATE` runs instead) may use up an automatic
+rowid, so later ones have gaps, as without triggers. `ALTER TABLE … RENAME TO` keeps `excluded.` in an `ON CONFLICT` clause of a trigger (SQLite replaces it with the
 new table name, which changes what the trigger does).
 
 ## What is refused

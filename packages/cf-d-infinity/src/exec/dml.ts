@@ -1438,30 +1438,20 @@ export async function executeInsert(
       }
 
       // rowid / IPK: 明示値は整数へ厳密変換し (非整数は datatype mismatch)、NULL なら自動採番 (条件を満たせば遅延) する。
-      let deferredRowid = false;
-      let autoRowid = false;
-      if (hasAutoRowid) {
-        const explicit = coerceIpkValue(slots[rowidSlot] ?? null);
-        autoRowid = explicit === null;
-        if (explicit !== null) {
-          slots[rowidSlot] = explicit;
-        } else if (canDeferAutoRowid) {
-          deferredRowid = true;
-        } else {
-          slots[rowidSlot] = sqlInt(await txn.allocateRowid(table.tableId));
-        }
+      if (hasAutoRowid) slots[rowidSlot] = coerceIpkValue(slots[rowidSlot] ?? null);
+      const autoRowid = hasAutoRowid && slots[rowidSlot] === null;
+      // 採番は BEFORE の TRIGGER の後。本体が同じ表に行を入れれば、その後の番号になる。
+      if (stmt.triggers && stmt.triggers.before.length > 0) {
+        if (!(await writer.beforeInsert(slots, insertRules, autoRowid ? rowidSlot : undefined, stmt.triggers))) continue;
       }
+      let deferredRowid = autoRowid && canDeferAutoRowid;
+      if (autoRowid && !deferredRowid) slots[rowidSlot] = sqlInt(await txn.allocateRowid(table.tableId));
       const ensureRowid = async () => {
         if (!deferredRowid) return;
         slots[rowidSlot] = sqlInt(await txn.allocateRowid(table.tableId));
         deferredRowid = false;
       };
 
-      if (stmt.triggers && stmt.triggers.before.length > 0) {
-        // 採番を先に済ませた行でも、BEFORE からは決まっていないように見せる。
-        const auto = hasAutoRowid && autoRowid ? rowidSlot : undefined;
-        if (!(await writer.beforeInsert(slots, insertRules, auto, stmt.triggers))) continue;
-      }
       const finished = insertRules.finish(slots, deferredRowid ? { skipSlot: rowidSlot } : {});
       if (!finished) continue; // 動作が IGNORE の制約を破った
       slots = finished;
