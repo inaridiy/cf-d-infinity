@@ -26,7 +26,7 @@ while [ $# -gt 0 ]; do
 done
 
 # 試験のファイル (test/<名前>.test.ts) と、seed の並びを読む環境変数。
-CHECKS="split-chaos:SPLIT_SEEDS online-ddl-chaos:DDL_SEEDS distributed-sql-concurrent:CONC_SEEDS elle-kv:ELLE_SEEDS known-input-units:UNIT_SEEDS q9-txn-staged-ddl-replays:STAGED_SEEDS phase2-gate-hardening:HARDENING_SEEDS backup-restore-chaos:BACKUP_SEEDS auto-split-chaos:AUTO_SPLIT_SEEDS point-read-serial:POINT_SEEDS key-order-serial:KEYORDER_SEEDS cost-oracle:COST_SEEDS declared-key-layout:KEYLAYOUT_SEEDS"
+CHECKS="split-chaos:SPLIT_SEEDS online-ddl-chaos:DDL_SEEDS distributed-sql-concurrent:CONC_SEEDS elle-kv:ELLE_SEEDS known-input-units:UNIT_SEEDS q9-txn-staged-ddl-replays:STAGED_SEEDS phase2-gate-hardening:HARDENING_SEEDS backup-restore-chaos:BACKUP_SEEDS auto-split-chaos:AUTO_SPLIT_SEEDS point-read-serial:POINT_SEEDS key-order-serial:KEYORDER_SEEDS cost-oracle:COST_SEEDS declared-key-layout:KEYLAYOUT_SEEDS reads-after-own-writes:OWN_WRITES_SEEDS"
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 day=$(date +%F)
