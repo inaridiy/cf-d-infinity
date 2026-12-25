@@ -558,6 +558,8 @@ export async function measureAuto(root: string, totalMiB: number, thresholdBytes
     const ops: Op[] = [];
     const busy = { routes: [] as number[], catalog: [] as number[] };
     const quiet = { routes: [] as number[], catalog: [] as number[] };
+    /** MetaDO に決着していない Split が初めて見えた時刻 (最初の分割が始まった時刻の目安)。 */
+    let firstBusyAt = 0;
     const op = async (kind: Op["kind"], id: number): Promise<Op> => {
       const startedAt = Date.now();
       const r = await call(kind === "write" ? `/write?id=${id}&bytes=${rowBytes}` : kind === "read" ? `/read?id=${id}` : "/sleep?ms=0");
@@ -572,6 +574,7 @@ export async function measureAuto(root: string, totalMiB: number, thresholdBytes
     const metaLoop = async () => {
       while (running) {
         const m = await must("/meta");
+        if (m.busy && firstBusyAt === 0) firstBusyAt = Date.now();
         const into = m.busy ? busy : quiet;
         into.routes.push(m.routesMs as number);
         into.catalog.push(m.catalogMs as number);
@@ -639,6 +642,7 @@ export async function measureAuto(root: string, totalMiB: number, thresholdBytes
       regionDatabaseMiB: list.map((r) => Math.round(r.databaseBytes / MIB)),
       openWishes: list.filter((r) => r.split).map((r) => r.split),
       timeline,
+      firstSplitStartedAtMs: firstBusyAt ? firstBusyAt - started : null,
       statements: {
         load: { ...summarize(loadMs), failed: loadFailed },
         write: of("write"),
