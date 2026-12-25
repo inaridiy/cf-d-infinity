@@ -277,6 +277,22 @@ export type LogicalPlan =
       readonly schema: readonly OutputColumn[];
     }
   | {
+      /**
+       * 表値関数 (json_each / json_tree)。入力の 1 行ごとに引数を評価し、その行に関数の行をつなぐ。引数は入力の列を指せるので、
+       * `FROM t, json_each(t.tags)` が 1 つの節になる。引数が左の表に依らなければ、入力は列のない 1 行である。
+       * LEFT は、condition (出力の列の上の式) を満たす行がない入力の行を、NULL で補って残す。
+       */
+      readonly kind: "table_func";
+      readonly input: LogicalPlan;
+      readonly func: string;
+      readonly args: readonly BoundExpr[];
+      readonly joinType: "INNER" | "LEFT";
+      readonly condition?: BoundExpr;
+      /** 入力の列の後ろに出す、関数の列の番号 (JSON_EACH_COLUMNS)。使わない列は列の刈り込みで落ちる。 */
+      readonly columns: readonly number[];
+      readonly schema: readonly OutputColumn[];
+    }
+  | {
       /** 窓関数。出力は入力の全列に続けて `calls` の結果列を並べる。入力行の並びと行数は変えない。 */
       readonly kind: "window";
       readonly input: LogicalPlan;
@@ -528,6 +544,16 @@ export type PhysicalPlan =
       readonly schema: readonly OutputColumn[];
     }
   | {
+      readonly kind: "table_func";
+      readonly input: PhysicalPlan;
+      readonly func: string;
+      readonly args: readonly BoundExpr[];
+      readonly joinType: "INNER" | "LEFT";
+      readonly condition?: BoundExpr;
+      readonly columns: readonly number[];
+      readonly schema: readonly OutputColumn[];
+    }
+  | {
       readonly kind: "window";
       readonly input: PhysicalPlan;
       readonly calls: readonly WindowCall[];
@@ -641,6 +667,8 @@ export function formatLogicalPlan(plan: LogicalPlan, indent = 0): string {
       return `${pad}LogicalSubqueryScan(${plan.alias})\n${formatLogicalPlan(plan.input, indent + 1)}`;
     case "semi_join":
       return `${pad}LogicalSemiJoin(${plan.joinType}, keys=${plan.leftKeys.length})\n${formatLogicalPlan(plan.left, indent + 1)}\n${formatLogicalPlan(plan.right, indent + 1)}`;
+    case "table_func":
+      return `${pad}LogicalTableFunc(${plan.func}, ${plan.joinType})\n${formatLogicalPlan(plan.input, indent + 1)}`;
     case "window":
       return `${pad}LogicalWindow(funcs=[${plan.calls.map((c) => c.func).join(",")}])\n${formatLogicalPlan(plan.input, indent + 1)}`;
   }
@@ -712,6 +740,8 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
       return `${pad}Distinct\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "compound":
       return `${pad}Compound(${plan.op})\n${formatPhysicalPlan(plan.left, indent + 1)}\n${formatPhysicalPlan(plan.right, indent + 1)}`;
+    case "table_func":
+      return `${pad}TableFunc(${plan.func}, ${plan.joinType}${plan.condition ? ", filter" : ""})\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "window":
       return `${pad}Window(specs=${countDistinctWindowSpecs(plan.calls)}, funcs=[${plan.calls.map((c) => c.func).join(",")}])\n${formatPhysicalPlan(plan.input, indent + 1)}`;
   }
@@ -920,6 +950,8 @@ export function mapPlanExprsAtDepth(
       return { ...plan, input: sub(plan.input) };
     case "compound":
       return { ...plan, left: sub(plan.left), right: sub(plan.right) };
+    case "table_func":
+      return { ...plan, input: sub(plan.input), args: plan.args.map(m), ...(plan.condition ? { condition: m(plan.condition) } : {}) };
     case "window":
       return { ...plan, input: sub(plan.input), calls: plan.calls.map((c) => mapWindowCallExprs(c, m)) };
   }

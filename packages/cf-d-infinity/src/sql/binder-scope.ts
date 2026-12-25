@@ -43,6 +43,7 @@ import {
 } from "./expr-ir";
 import { TIME_FUNCS } from "./datetime";
 import { KNOWN_SCALAR_FUNCS, acceptsArgCount } from "./functions";
+import { JSON_EACH_VISIBLE_COLUMNS, JSON_TABLE_FUNCS } from "./json";
 import { dropSortedSubtype } from "./json-subtype";
 import { MAX_PARAM_INDEX, type Node } from "./parser";
 import {
@@ -476,6 +477,12 @@ export function planHasOuterRef(plan: LogicalPlan): boolean {
       return planHasOuterRef(plan.input);
     case "compound":
       return planHasOuterRef(plan.left) || planHasOuterRef(plan.right);
+    case "table_func":
+      return (
+        plan.args.some(exprHasOuterRef) ||
+        (plan.condition !== undefined && exprHasOuterRef(plan.condition)) ||
+        planHasOuterRef(plan.input)
+      );
     case "window":
       return (
         plan.calls.some((c) => windowCallExprs(c).some(exprHasOuterRef)) || planHasOuterRef(plan.input)
@@ -503,6 +510,8 @@ export interface ScopeColumn {
   readonly affinity: Affinity | null;
   readonly collation: Collation;
   readonly hiddenFromStar?: boolean;
+  /** 宣言が HIDDEN の列 (json_each の json と root)。`*` のほか、`t.*` と NATURAL JOIN からも除く。 */
+  readonly declaredHidden?: boolean;
   /** true のとき修飾付き (`table.col`) でのみ解決可能 (`ON CONFLICT DO UPDATE` の `excluded.*` 用)。 */
   readonly qualifiedOnly?: boolean;
   /** FTS5 の隠し列種別 (表名列または `rank`)。`*` / `t.*` / `NATURAL JOIN` / `USING` / `IN` から除外。 */
@@ -1276,5 +1285,11 @@ function bindInRhs(
       rhsCollation: { collation: col.collation, explicit: false },
     };
   }
-  throw new UnsupportedError("table-valued function in IN clause");
+  // 表値関数を括弧なしで書く形。json_each は 8 列なので、SQLite でもどの引数でも誤りになる。
+  const func = rhsNode.type === "func_call" ? (rhsNode.name.name as string) : undefined;
+  if (func !== undefined && JSON_TABLE_FUNCS.has(asciiFold(func))) {
+    throw new SqlError(`sub-select returns ${JSON_EACH_VISIBLE_COLUMNS} columns - expected 1`);
+  }
+  if (func !== undefined) throw new SqlError(`no such table: ${func}`);
+  throw new UnsupportedError(`IN with a ${rhsNode.type} on the right`);
 }

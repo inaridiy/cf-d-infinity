@@ -24,6 +24,7 @@
 // - 外側の入力 X は書き換え後も出力の先頭列のままにする (同じ Filter / Project の複数の副問い合わせを順に直せる)。
 
 import { createAggAccumulator } from "./aggregates";
+import { distinctForComparison } from "./constant-rows";
 import {
   aggCallExprs,
   colRefPreserving,
@@ -34,6 +35,7 @@ import {
   exprHasOuterRef,
   mapExpr,
   mapExprTopDown,
+  remapExprCols,
   resolveCollationPair,
   resolveComparisonCollation,
   someExpr,
@@ -41,7 +43,7 @@ import {
   type BoundExpr,
 } from "./expr-ir";
 import { planHasOuterRef } from "./binder-scope";
-import type { Affinity, Collation } from "../value";
+import type { Affinity, Collation, SqlValue } from "../value";
 import type { HashKeyAffinity, LogicalPlan, OutputColumn, SemiJoinType } from "./plan";
 
 function splitConjuncts(expr: BoundExpr): BoundExpr[] {
@@ -276,6 +278,10 @@ function trySemiJoin(c: BoundExpr, x: LogicalPlan): LogicalPlan | null {
       outerAff: exprAffinity(e.expr),
       innerAff: e.rhsAffinity,
     };
+    if (!e.negated && shape.keys.length === 0 && shape.residual.length === 0) {
+      const driven = joinFromValues(shape.right, inKey, x);
+      if (driven) return driven;
+    }
     return buildSemiJoin(
       e.negated ? "ANTI_NULL_AWARE" : "SEMI",
       x,
@@ -285,6 +291,38 @@ function trySemiJoin(c: BoundExpr, x: LogicalPlan): LogicalPlan | null {
     );
   }
   return null;
+}
+
+/**
+ * 右が値の並びだけの IN は、重複を除いた値を左に置く内部結合にする。準結合は X を全部読むが、値の側から始めれば
+ * X の索引で要る行だけを引ける。値が重複しないので、X の同じ行が 2 度出ることはない。
+ */
+function joinFromValues(right: LogicalPlan, key: KeyPair, x: LogicalPlan): LogicalPlan | null {
+  if (right.kind !== "values" || key.inner.kind !== "col") return null;
+  const at = key.inner.index;
+  const values: SqlValue[] = [];
+  for (const r of right.rows) {
+    const v = r[at];
+    if (v?.kind !== "literal") return null;
+    values.push(v.value);
+  }
+  const distinct = distinctForComparison(values, comparisonAffinity(key.outerAff, key.innerAff), key.collation);
+  const schema = [...right.schema.slice(at, at + 1), ...x.schema];
+  const join: LogicalPlan = {
+    kind: "join",
+    joinType: "INNER",
+    left: { kind: "values", rows: distinct.map((value) => [{ kind: "literal", value }]), schema: schema.slice(0, 1) },
+    right: x,
+    condition: {
+      kind: "binary",
+      op: "=",
+      left: remapExprCols(key.outer, (i) => i + 1),
+      // 照合は IN の両辺から決めてある。`=` が選び直さないように、明示の照合として書く。
+      right: { kind: "col", index: 0, affinity: key.innerAff, collation: key.collation, collationExplicit: true },
+    },
+    schema,
+  };
+  return { kind: "project", input: join, exprs: identityCols(x.schema).map((c) => remapExprCols(c, (i) => i + 1)), schema: x.schema };
 }
 
 function buildSemiJoin(
@@ -480,6 +518,7 @@ export function passDecorrelate(plan: LogicalPlan, keepNested: KeepNested): Logi
     case "limit":
     case "distinct":
     case "subquery_scan":
+    case "table_func":
     case "window":
       return { ...plan, input: sub(plan.input) };
   }

@@ -227,6 +227,8 @@ function isSelectiveOuter(physical: PhysicalPlan): boolean {
     case "filter":
     case "sort":
     case "distinct":
+    // 1 つの文書の行は、表の大きさに依らない。
+    case "table_func":
       return isSelectiveOuter(physical.input);
     case "hash_join":
       return (
@@ -856,6 +858,14 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
       }
       return { kind: "hash_join", joinType, lazyBuild: true, right, ...keys };
     }
+
+    case "table_func":
+      return {
+        ...plan,
+        input: lowerToPhysical(plan.input, opts, underLimit),
+        args: plan.args.map(physExpr),
+        ...(plan.condition ? { condition: physExpr(plan.condition) } : {}),
+      };
 
     case "window":
       return {

@@ -82,6 +82,8 @@ function mapScans(plan: PhysicalPlan, onScan: (scan: ScanPlan) => PhysicalPlan, 
         residualCondition: opt(plan.residualCondition),
         schema: plan.schema,
       };
+    case "table_func":
+      return { ...plan, input: go(plan.input), args: plan.args.map(ex), condition: opt(plan.condition) };
     case "nested_loop_join":
       return { ...plan, left: go(plan.left), right: go(plan.right), condition: opt(plan.condition) };
     case "hash_agg":

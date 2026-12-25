@@ -64,6 +64,11 @@ function estimateSqlValueKeyBytes(v: SqlValue): number {
   return 12;
 }
 
+/** 値の IN を、索引の点か区間に開けるか。越えると、最小と最大の間を全部読む走査になる。 */
+export function fitsInSpans(values: readonly SqlValue[]): boolean {
+  return values.length === 0 || canExpandInValues(values, [new Uint8Array(16)], MAX_IN_SPAN_EXPANSION);
+}
+
 function canExpandInValues(
   values: readonly SqlValue[] | undefined,
   existingPrefixes: readonly Uint8Array[],

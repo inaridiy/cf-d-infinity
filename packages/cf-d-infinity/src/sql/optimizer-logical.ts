@@ -28,6 +28,7 @@ import {
 } from "./expr";
 import { TIME_FUNCS } from "./datetime";
 import { keepNestedForLookup, passCorrelatedLookup } from "./correlated-lookup";
+import { foldInSubquery } from "./constant-rows";
 import { passDecorrelate } from "./decorrelate";
 import {
   mapWindowCallExprs,
@@ -118,11 +119,12 @@ function foldConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: boo
     return { ...expr, query: passConstantFold(expr.query, evalCtx, foldParams) };
   }
   if (expr.kind === "in_subquery") {
-    return {
+    const folded = {
       ...expr,
       expr: foldConstantExpr(expr.expr, evalCtx, foldParams),
       query: passConstantFold(expr.query, evalCtx, foldParams),
     };
+    return foldInSubquery(folded, evalCtx, foldParams);
   }
 
   let cur = mapChildExprs(expr, (child) => foldConstantExpr(child, evalCtx, foldParams));
@@ -265,6 +267,11 @@ export function passConstantFold(
       if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
       return { ...plan, input };
     }
+    case "table_func": {
+      const input = passConstantFold(plan.input, evalCtx, foldParams);
+      if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
+      return { ...plan, input, args: plan.args.map(f), ...(plan.condition ? { condition: f(plan.condition) } : {}) };
+    }
     case "window": {
       const input = passConstantFold(plan.input, evalCtx, foldParams);
       if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
@@ -376,6 +383,21 @@ function pushFilterIntoPlan(plan: LogicalPlan, conjuncts: readonly BoundExpr[]):
         nextPlan = { kind: "filter", input: nextPlan, predicate: rem, schema: plan.schema };
       }
       return nextPlan;
+    }
+
+    case "table_func": {
+      // 入力の列だけの条件は、文書を開く前に入力の行を絞る。LEFT でも、入力の行を落とす条件なので同じである。
+      const down: BoundExpr[] = [];
+      const stay: BoundExpr[] = [];
+      for (const c of conjuncts) {
+        const refs = new Set<number>();
+        collectColRefs(c, refs);
+        const onInput = refs.size > 0 && [...refs].every((i) => i < plan.input.schema.length);
+        (onInput && isPushableSimplePred(c) ? down : stay).push(c);
+      }
+      const next: LogicalPlan = { ...plan, input: pushFilterIntoPlan(plan.input, down) };
+      const rem = combineConjuncts(stay);
+      return rem ? { kind: "filter", input: next, predicate: rem, schema: plan.schema } : next;
     }
 
     case "project": {
@@ -519,6 +541,13 @@ export function passPredicatePushdown(plan: LogicalPlan): LogicalPlan {
         ...plan,
         left: passPredicatePushdown(plan.left),
         right: passPredicatePushdown(plan.right),
+      };
+    case "table_func":
+      return {
+        ...plan,
+        input: passPredicatePushdown(plan.input),
+        args: plan.args.map(pushSub),
+        ...(plan.condition ? { condition: pushSub(plan.condition) } : {}),
       };
     case "window":
       // 窓の上の述語は窓の下へ押し下げない (窓関数の値は区分の全行に依存する)。
@@ -745,6 +774,35 @@ function prunePlan(
           schema: childRes.plan.schema.map((c) => ({ ...c, tableName: plan.alias || c.tableName })),
         },
         indexMap: childRes.indexMap,
+      };
+    }
+
+    case "table_func": {
+      const args = plan.args.map(pruneSub);
+      const condition = plan.condition ? pruneSub(plan.condition) : undefined;
+      const width = plan.input.schema.length;
+      const used = new Set<number>(needed);
+      if (condition) {
+        if (exprHasCorrelatedSubquery(condition)) for (const i of fullColSet(plan.schema.length)) used.add(i);
+        collectColRefs(condition, used);
+      }
+      const inputNeeded = args.some(exprHasCorrelatedSubquery) ? fullColSet(width) : new Set([...used].filter((i) => i >= 0 && i < width));
+      for (const a of args) collectColRefs(a, inputNeeded);
+      const childRes = prunePlan(plan.input, inputNeeded);
+      const kept = plan.columns.map((_, i) => i).filter((i) => used.has(width + i));
+      const indexMap = new Map(childRes.indexMap);
+      kept.forEach((i, at) => indexMap.set(width + i, childRes.plan.schema.length + at));
+      const remapIn = (e: BoundExpr) => remapExprCols(e, (i) => childRes.indexMap.get(i) ?? i);
+      return {
+        plan: {
+          ...plan,
+          input: childRes.plan,
+          args: args.map(remapIn),
+          ...(condition ? { condition: remapExprCols(condition, (i) => indexMap.get(i) ?? i) } : {}),
+          columns: kept.map((i) => plan.columns[i]!),
+          schema: [...childRes.plan.schema, ...kept.map((i) => plan.schema[width + i]!)],
+        },
+        indexMap,
       };
     }
 

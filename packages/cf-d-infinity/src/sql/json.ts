@@ -1844,6 +1844,8 @@ export const JSON_EACH_COLUMNS = [
   "key", "value", "type", "atom", "id", "parent", "fullkey", "path", "json", "root",
 ] as const;
 export const JSON_EACH_VISIBLE_COLUMNS = 8;
+/** value の番号。印 (subtype) の付き得る、ただ 1 つの列。 */
+export const JSON_EACH_VALUE = 1;
 /** 行番号 (rowid) は、列の後ろに置く。 */
 export const JSON_EACH_ROWID = JSON_EACH_COLUMNS.length;
 

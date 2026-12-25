@@ -11,7 +11,7 @@
 // グループ化があると、値を一時表に書くので消える。
 
 import { someExpr, type BoundExpr } from "./expr-ir";
-import { JSON_SUBTYPE_FUNCS, PLAIN_TEXT_FUNC } from "./json";
+import { JSON_EACH_VALUE, JSON_SUBTYPE_FUNCS, PLAIN_TEXT_FUNC } from "./json";
 import type { LogicalPlan } from "./plan";
 
 const none = (): boolean => false;
@@ -85,6 +85,11 @@ function columnsMayCarryJson(plan: LogicalPlan): (index: number) => boolean {
       const left = columnsMayCarryJson(plan.left);
       const right = columnsMayCarryJson(plan.right);
       return (i) => left(i) || right(i);
+    }
+    case "table_func": {
+      const input = columnsMayCarryJson(plan.input);
+      const width = plan.input.schema.length;
+      return (i) => (i < width ? input(i) : plan.columns[i - width] === JSON_EACH_VALUE);
     }
     case "window": {
       const input = columnsMayCarryJson(plan.input);
