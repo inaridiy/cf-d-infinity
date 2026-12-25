@@ -663,30 +663,51 @@ export class RegionKernel {
    * spans を渡すと、span の代わりにその区間 (昇順で互いに素) を順に (reverse なら後ろから) 続けて読む。同じ時刻の走査を 1 回の
    * RPC にまとめただけで、予約と窓は全部の区間を調べる。slot ごとに分かれた区間を、区間の数だけ往復せずに読むためにある。
    */
-  scan(req: Omit<KvScanReq, "readTs" | "span"> & Epoch & Snapshot & { span?: KeySpan; spans?: readonly KeySpan[] }): ReadResult<KvEntry[]> & { more?: true } {
-    const { reverse, limit = Infinity, maxBytes = DEFAULT_SCAN_BYTES } = req;
+  scan(
+    req: Omit<KvScanReq, "readTs" | "span"> & Epoch & Snapshot & { span?: KeySpan; spans?: readonly KeySpan[]; follow?: KeyFollow },
+  ): ReadResult<KvEntry[]> & { more?: true; rows?: (KvEntry | null)[] } {
+    const { reverse, limit = Infinity, maxBytes = DEFAULT_SCAN_BYTES, follow } = req;
     const spans = req.spans ?? [req.span!];
+    const { span: own } = this.owner;
     let more = false;
-    const res = this.read(req, spans, (ts) => {
-      const entries: KvEntry[] = [];
+    const entries: KvEntry[] = [];
+    // follow: 読んだ項目が宣言した主キーの索引のもので、その指す行をこの Region が持つなら、行も同じ時刻で読んで rows の同じ位置に
+    // 載せる (batchGet の follow と同じ規則。行の大きさも maxBytes に数える)。
+    const rows: (KvEntry | null)[] = [];
+    const followed: KeySpan[] = [];
+    const fill = (ts: HlcBytes) => {
       let bytes = 0;
       for (let i = 0; i < spans.length && !more; i++) {
         const cur = this.store.openCursor(reverse ? spans[spans.length - 1 - i]! : spans[i]!, ts, reverse);
         try {
           for (; !(more = entries.length >= limit); ) {
-            const row = cur.next();
-            if (!row) break;
-            bytes += row.key.length + row.value.length;
+            const entry = cur.next();
+            if (!entry) break;
+            let row: KvEntry | null = null;
+            const rowKey = follow ? rowKeyOfKeyEntry(follow, entry.key, entry.value) : null;
+            if (rowKey && compareBytes(rowKey, own.startKey) >= 0 && compareBytes(rowKey, own.endKey) < 0) {
+              const value = this.store.get(rowKey, ts);
+              if (value) row = { key: rowKey, value };
+            }
+            bytes += entry.key.length + entry.value.length + (row?.value.length ?? 0);
             if ((more = entries.length > 0 && bytes > maxBytes)) break;
-            entries.push(row);
+            entries.push(entry);
+            rows.push(row);
+            if (row) followed.push(point(row.key));
           }
         } finally {
           cur.close();
         }
       }
       return entries;
-    });
-    return more ? { ...res, more: true } : res;
+    };
+    // follow のない走査は、予約を調べてから読む。follow は、読んで初めて行のキーが分かるので、先に読んでから、行のキーの
+    // 予約と窓も調べる (どちらも同じ同期の 1 歩の中で、同じ状態を読む)。
+    const res = follow
+      ? this.atomic(() => this.read(req, spans, () => entries, (ts) => (fill(ts), [...spans, ...followed]), () => followed))
+      : this.read(req, spans, fill);
+    const extra = { ...(more ? { more: true as const } : {}), ...(follow && res.status === "ok" ? { rows } : {}) };
+    return { ...res, ...extra };
   }
   execCoprocessor(req: Omit<CoprocessorReq, "readTs"> & Epoch & Snapshot): ReadResult<CoprocessorExecResult> {
     return this.read(req, req.readSpans, (ts) => {

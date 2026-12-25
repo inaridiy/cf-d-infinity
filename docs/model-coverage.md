@@ -262,9 +262,10 @@ checked by the replays above and not by `elle-kv`.
 
 ## Reads that have no model of their own
 
-**The follow read** (`batchGet` with `follow`, `src/region/region-kernel.ts`). A point read of a declared-key entry
-asks the Region to return, in the same request, the row that the entry points to. No model was written for it, because
-it adds no state and no message to Q2: it is two point reads at one snapshot, sent as one request.
+**The follow read** (`batchGet` and `scan` with `follow`, `src/region/region-kernel.ts`). A read of declared-key
+entries (a point read, or a scan of the entries of one value of the first key column) asks the Region to return, in the
+same request, the rows that the entries point to. No model was written for it, because it adds no state and no message
+to Q2: it is two point reads at one snapshot, sent as one request (for a scan: one scan and one point read per entry).
 
 - The Region reads the entry at `readTs`, derives the row's key from the entry's value, and reads that key at the same
   `readTs`, inside one synchronous step. A transaction that sent two `get` requests with that `readTs` would see the
@@ -281,7 +282,9 @@ it adds no state and no message to Q2: it is two point reads at one snapshot, se
   the row from its Region as before, so no answer depends on placement (rule 4). The check is
   `declared-key-layout`: every statement shape over tables whose rows and key entries are in the same slot, in
   different slots (explicit rowid, updated first key column) and in different Regions (1, 4 and 8 Regions), compared
-  with SQLite, in and out of transactions.
+  with SQLite, in and out of transactions. `txn-round-trips` › `主キーの項目と行が別の Region にあるとき` fixes the
+  rule itself: with the row in the other Region, a point read and a prefix scan return the same answer in one more
+  round trip.
 
 **The multi-span scan** (`scan` with `spans`). The Worker-side read of slot spans (used when a transaction has written
 into the range it reads) sends the spans a Region holds in one request instead of one request per span. It is the same

@@ -75,7 +75,8 @@ is the hidden rowid and the declared key is a unique index. D∞ keeps that inde
 - Everything else that points to a row (secondary indexes, FTS5, the read set) still holds the rowid only.
 
 What this buys: a statement that finds one row by its declared key reads the entry and the row in one round trip to one
-Region (`batchGet` with `follow`: the Region that reads the entry also returns the row it points to), and an `INSERT`,
+Region (`batchGet` with `follow`: the Region that reads the entry also returns the row it points to; the transaction
+keeps up to 2,048 such rows, 4 MiB, until the statement reads them), and an `INSERT`,
 `UPDATE` or `DELETE` by key on a table without other indexes writes to one Region and commits in one phase. Measured in
 `test/txn-round-trips.test.ts`: `SELECT … WHERE id = ?` 2 → 1 round trips, autocommit `INSERT` 4 → 2, `UPDATE … WHERE
 id = ?` 5 → 2, a loop of 20 keyed updates in one transaction 42 → 21 with a one-phase `COMMIT`.
@@ -101,7 +102,9 @@ What it costs, and where it differs from SQLite:
   that statement reads the matching rows and sorts them; give it an index on `(status, id)`. Evaluating such a
   condition inside the Region, where the row usually lies next to its entry, is a possible next step and is not built.
 - A prefix on the first key column (`WHERE request_id = ?` on `PRIMARY KEY (request_id, n)`) is one slot, and its
-  entries are in key order there.
+  entries are in key order there. When the statement needs the rows, the Region that scans the entries returns the
+  rows with them (`scan` with `follow`, the same rule as for a point read), so the statement takes one round trip
+  instead of two.
 
 Table and index IDs are immutable and never reused, so a table dropped and re-created under the same name never sees
 the old rows.

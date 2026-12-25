@@ -30,6 +30,7 @@ import type {
   TxnHandle,
   WriteOp,
 } from "../contracts/phase1";
+import { FOLLOW_BATCH_KEYS } from "../contracts/phase1";
 import { CommitOutcomeUnknownError, ConflictError, NotOwnerError, ResourceLimitError, RetryableSplitError, SqlError, StaleSchemaError } from "../errors";
 import { uvarintSize } from "../codec/row";
 import {
@@ -505,6 +506,18 @@ class DistributedTxnHandle implements TxnHandle {
     this.pointCacheBytes = 0;
     this.followedRows.clear();
     this.followedBytes = 0;
+  }
+  /**
+   * 項目と一緒に読んだ行 (batchGet と scanKv の follow) を受け取る。同じ時刻のもう 1 つの点読取なので、行のキーも読取集合に載せ、
+   * 値を持っておく。次に行のキーを読む呼出は、その値で答える。自分が書いた行と、ホットキーの行は持たない: ホットキーの読取は、
+   * 相乗りのロックを取りに Region へ行く (Q2d)。
+   */
+  private takeFollowed(row: KvEntry | null | undefined, opts: ReadOptions) {
+    if (!row) return;
+    const id = bytesToHex(row.key);
+    if (this.lastWrite.has(id) || (!this.readOnly && this.cache.isHotKey(row.key))) return;
+    if (!this.services.faults?.followedRowsUnrecorded) this.handOver([point(row.key)], opts);
+    this.keepFollowed(id, row.value, opts.recordReadSpan !== false);
   }
   /** follow で読んだ行を、読まれるまで置く。 */
   private keepFollowed(id: string, value: Uint8Array, recorded: boolean) {
@@ -1266,12 +1279,7 @@ class DistributedTxnHandle implements TxnHandle {
         const value = values![i] ?? null;
         this.cachePoint(bytesToHex(key), value, recorded);
         at.forEach((pos, k) => (out[pos] = value && k ? value.slice() : value));
-        // 一緒に読んだ行は、同じ時刻のもう 1 つの点読取: 行のキーも読取集合に載せ、値を覚える。次に行のキーを読む呼出は、ここで
-        // 覚えた値で答える。ホットキーの行は覚えない: その読取は、相乗りのロックを取りに Region へ行く (Q2d)。
-        const row = rows?.[i];
-        if (!row || this.lastWrite.has(bytesToHex(row.key)) || (!this.readOnly && this.cache.isHotKey(row.key))) return;
-        if (!this.services.faults?.followedRowsUnrecorded) this.handOver([point(row.key)], opts);
-        this.keepFollowed(bytesToHex(row.key), row.value, recorded);
+        this.takeFollowed(rows?.[i], opts);
       });
     return out;
   }
@@ -1295,7 +1303,7 @@ class DistributedTxnHandle implements TxnHandle {
       const parts = this.routes.flatMap((r) => {
         const spans = clip(within, r.span);
         const { resumeKey = null, met = false, given = false, attempt = -1 } = from ?? {};
-        return spans.length ? [{ r, spans, resumeKey, met, given, attempt: attempt + 1 }] : [];
+        return spans.length ? [{ r, spans, resumeKey, met, given, attempt: attempt + 1, ...(opts.follow ? { follows: true } : {}) }] : [];
       });
       return reverse ? parts.reverse() : parts;
     };
@@ -1381,11 +1389,16 @@ class DistributedTxnHandle implements TxnHandle {
   /** ranges (昇順で互いに素) を、順に (reverse なら後ろから) 続けて走査する。1 つの Region へは、その Region の持つ区間をまとめて送る。 */
   private async *scanSpans(
     ranges: readonly KeySpan[],
-    opts: ReadOptions & { reverse?: boolean; limit?: number; pageRows?: number },
+    given: ReadOptions & { reverse?: boolean; limit?: number; pageRows?: number },
   ): AsyncIterable<KvEntry> {
     this.checkOpen();
+    // 項目の指す行も一緒に読む (batchGet の follow と同じ)。行は持っておいて後の読取に答えるので、覚えない設定では頼まない。
+    const { follow: asked, ...plain } = given;
+    const follow = this.services.disablePointCache ? undefined : asked;
+    const opts = follow ? given : plain;
     const { reverse = false, pageRows } = opts;
-    const maxRows = this.services.maxBatchRows ?? DEFAULT_BATCH_SIZE;
+    // follow の 1 ページは、持てる行の数に収まるように小さくする (FOLLOW_BATCH_KEYS)。
+    const maxRows = Math.min(this.services.maxBatchRows ?? DEFAULT_BATCH_SIZE, follow ? FOLLOW_BATCH_KEYS : Infinity);
     // 途中で止まることの多い走査は、小さいページから始めて 4 倍ずつ大きくする。
     const pageSize = (read: number) => (pageRows === undefined ? maxRows : Math.min(maxRows, pageRows * 4 ** Math.min(read, 8)));
     const order = (a: Uint8Array, b: Uint8Array) => reverse ? compareBytes(b, a) : compareBytes(a, b);
@@ -1405,14 +1418,21 @@ class DistributedTxnHandle implements TxnHandle {
       }
       return;
     }
-    const pages = this.pages<{ rows: KvEntry[]; more: boolean }>(
+    const pages = this.pages<{ rows: KvEntry[]; more: boolean; followed?: (KvEntry | null)[] }>(
       ranges,
       opts,
       { reverse, eager: false },
       async ({ r, spans, pagesRead = 0 }, snapshot) => {
         const where = spans.length === 1 ? { span: spans[0]! } : { spans };
-        const res = await this.services.rpc(r.regionId, "scan", { ...this.epochs(r), ...snapshot, ...where, reverse, limit: pageSize(pagesRead) });
-        if (res.status === "ok") return { ...res, value: { rows: res.value, more: !!res.more } };
+        const res = await this.services.rpc(r.regionId, "scan", {
+          ...this.epochs(r),
+          ...snapshot,
+          ...where,
+          reverse,
+          limit: pageSize(pagesRead),
+          ...(follow ? { follow } : {}),
+        });
+        if (res.status === "ok") return { ...res, value: { rows: res.value, more: !!res.more, followed: res.rows } };
         if (res.status === "uncertainty_bump") return { ...res, bumpedValue: undefined };
         return res;
       },
@@ -1432,8 +1452,9 @@ class DistributedTxnHandle implements TxnHandle {
         return rest.length > 0;
       },
     );
-    for await (const { spans, page: { rows, more } } of pages) {
+    for await (const { spans, page: { rows, more, followed } } of pages) {
       const done = !more;
+      for (const row of followed ?? []) this.takeFollowed(row, opts);
       // ページ末尾より先の未確定書込は次のページと比較する。同じキーでは未確定側を優先する。
       let i = 0;
       for (;;) {

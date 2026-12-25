@@ -306,6 +306,14 @@ function scansTogether(txn: TxnHandle, index: IndexSchema, spans: readonly KeySp
   return txn.scanKvSpans && spans.length > 1 && sharesRowSpace(index) ? txn.scanKvSpans.bind(txn) : undefined;
 }
 
+/**
+ * 宣言した主キーの索引を、鍵の先頭の列の値を決めて読む走査 (`WHERE request_id = ?`) の follow。その値の項目は 1 つの slot に
+ * 並び、行も同じ slot にあることが多いので、項目を読む Region に行も読ませる。ほかの索引と、先頭の列が決まらない走査は undefined。
+ */
+function prefixFollow(table: TableSchema, index: IndexSchema, fixedCols: number | undefined, rt: ExecRuntime): KeyFollow | undefined {
+  return (fixedCols ?? 0) >= 1 && !rt.optOptions?.disableOptimizations ? keyFollowOf(table, index) : undefined;
+}
+
 /** 点読取で読んだ、存在するキーの項目。 */
 async function* pointEntries(txn: TxnHandle, keys: readonly Uint8Array[], follow?: KeyFollow): AsyncGenerator<KvEntry> {
   const values = await txn.batchGet(keys, follow ? { follow } : undefined);
@@ -498,6 +506,11 @@ async function* streamIndexDataKeys(
   pointWindow = INDEX_LOOKUP_BATCH_SIZE,
   /** 途中で止まることの多い走査の、最初のページの行数 (CoprocessorPlanBase.pageRows)。 */
   pageRows?: number,
+  /**
+   * 区間の項目を読む Region に、その指す行も一緒に読ませる (prefixFollow の返すもの)。項目の走査と行の読取が、1 往復になる。
+   * 行を運ぶのは Region の scan なので、Coprocessor は使わない。
+   */
+  follow?: KeyFollow,
 ): AsyncGenerator<Uint8Array> {
   if (exactLimit !== undefined && exactLimit <= 0) return;
   let remaining = exactLimit;
@@ -521,7 +534,7 @@ async function* streamIndexDataKeys(
   }
   if (spans.length === 0) return;
 
-  if (!rt.optOptions?.disableOptimizations && !rt.txn.hasStagedWritesIn(spans)) {
+  if (!follow && !rt.optOptions?.disableOptimizations && !rt.txn.hasStagedWritesIn(spans)) {
     const coproPlan: V2CoprocessorPlan = {
       kind: "v2_scan",
       outputTypes: ["blob"],
@@ -556,10 +569,10 @@ async function* streamIndexDataKeys(
   for (let i = 0; i < runs.length; i++) {
     const run = reverse ? runs[runs.length - 1 - i]! : runs[i]!;
     // 読む行数が決まっていれば、それを最初のページの行数にする (未確定の削除で足りなければ、次のページを読む)。
-    const scanOpts =
-      remaining !== undefined && exactHeaderMatched
-        ? { reverse, limit: remaining, pageRows: remaining }
-        : { reverse, ...(pageRows !== undefined ? { pageRows } : {}) };
+    const scanOpts = {
+      ...(remaining !== undefined && exactHeaderMatched ? { reverse, limit: remaining, pageRows: remaining } : { reverse, ...(pageRows !== undefined ? { pageRows } : {}) }),
+      ...(follow ? { follow } : {}),
+    };
     for await (const entry of together ? together(run, scanOpts) : rt.txn.scanKv(run[0]!, scanOpts)) {
       if (!exactHeaderMatched && sharesRowSpace(index)) {
         if (!matchesDataHeader(entry.key, table.tableId, index.indexId)) continue;
@@ -606,6 +619,7 @@ class IndexLookupOperator implements BatchOperator {
         INDEX_LOOKUP_BATCH_SIZE,
         // 上位 K 件で止まる走査は、索引の項目を先読みしない。残余の条件が行を落としても、読む行は K に比例する。
         this.plan.topKHint !== undefined ? orderedPageRows(this.plan.topKHint) : undefined,
+        prefixFollow(this.plan.table, this.plan.index, this.plan.eqCols, this.rt),
       );
     }
     const keys: Uint8Array[] = [];
@@ -1132,7 +1146,10 @@ class IndexLookupJoinOperator implements BatchOperator {
       return;
     }
 
-    yield* this.fetchDataRowsInChunks(streamIndexDataKeys(table, index, norm, undefined, true, false, this.rt));
+    // 結合の鍵は索引の先頭からの列なので、宣言した主キーの索引なら、区間はどれも先頭の列の値が決まっている。
+    yield* this.fetchDataRowsInChunks(
+      streamIndexDataKeys(table, index, norm, undefined, true, false, this.rt, undefined, undefined, undefined, prefixFollow(table, index, target.keySources.length, this.rt)),
+    );
   }
 
   private async *run(): AsyncGenerator<Batch> {

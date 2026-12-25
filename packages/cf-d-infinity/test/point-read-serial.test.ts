@@ -39,14 +39,22 @@ const DDL = [
   "CREATE TABLE box (id INTEGER PRIMARY KEY, bal INT NOT NULL, ver INT NOT NULL)",
   // 読むだけの取引が、読んだものを書く所。
   "CREATE TABLE seen (k INTEGER PRIMARY KEY, v TEXT)",
+  // 口座ごとの明細。複合の主キーの先頭の列で引くと、項目の走査が行も一緒に読む (scan の follow)。
+  "CREATE TABLE line (acct TEXT, n INT, amt INT NOT NULL, PRIMARY KEY (acct, n))",
 ];
 /** 口座の鍵は a0〜a9。始めにあるのは偶数だけなので、「ない」から「ある」への変化も起きる。 */
 const IDS = Array.from({ length: 10 }, (_, i) => `a${i}`);
 const LOAD = [
   `INSERT INTO acct VALUES ${IDS.filter((_, i) => i % 2 === 0).map((id) => `('${id}', 't-${id}', 100, 0)`).join(", ")}`,
   `INSERT INTO box VALUES ${Array.from({ length: 5 }, (_, i) => `(${i * 2 + 1}, 100, 0)`).join(", ")}`,
+  `INSERT INTO line VALUES ${IDS.filter((_, i) => i % 3 === 0).flatMap((id) => [0, 1].map((n) => `('${id}', ${n}, 10)`)).join(", ")}`,
 ];
-const FINAL = ["SELECT id, tag, bal, ver FROM acct ORDER BY id", "SELECT id, bal, ver FROM box ORDER BY id", "SELECT k, v FROM seen ORDER BY k"];
+const FINAL = [
+  "SELECT id, tag, bal, ver FROM acct ORDER BY id",
+  "SELECT id, bal, ver FROM box ORDER BY id",
+  "SELECT k, v FROM seen ORDER BY k",
+  "SELECT acct, n, amt FROM line ORDER BY acct, n",
+];
 
 interface Txn {
   readonly label: string;
@@ -113,6 +121,14 @@ async function run(seed: number, faults?: Faults) {
           const x = BigInt(rng.int(1, 10));
           await exec(txn, `UPDATE acct SET bal = ${(ra[0] as bigint) - x}, ver = ver + 1 WHERE id = '${a}'`);
           await exec(txn, `UPDATE acct SET bal = ${(rb[0] as bigint) + x} WHERE id = '${b}'`);
+        },
+        // 明細: 口座の行を主キーの先頭の列で読み、読んだ値から決めた金額を 1 行に書く。なければ 1 行を入れる。
+        async (txn) => {
+          const a = id();
+          const lines = await exec(txn, `SELECT n, amt FROM line WHERE acct = '${a}'`);
+          if (lines.length === 0) return void (await exec(txn, `INSERT INTO line VALUES ('${a}', ${rng.int(0, 3)}, 10)`));
+          const [n, amt] = rng.pick(lines);
+          await exec(txn, `UPDATE line SET amt = ${(amt as bigint) + 1n} WHERE acct = '${a}' AND n = ${n}`);
         },
         // 条件付きの引き出し: 2 行の合計を見て、片方だけを書く (書かない方の行も、読取集合に要る)。
         async (txn) => {
@@ -269,7 +285,10 @@ describe("鍵で 1 行を読み書きする取引と直列性", () => {
   for (const fault of ["pointReadsUnrecorded", "cachedPointReadsUnrecorded", "followedRowsUnrecorded"] as const)
     it(`陰性対照 ${fault}: 読取集合が足りなければ、直列でない取引が見つかる`, async () => {
       let found = 0;
-      for (let seed = 1; seed <= 12 && found === 0; seed++) found += (await run(seed, { [fault]: true })).violations.length;
+      for (let seed = 1; seed <= 30 && found === 0; seed++) {
+        found += (await run(seed, { [fault]: true })).violations.length;
+        if (found && process.env.STATS) console.log(`${fault}: seed ${seed}`);
+      }
       expect(found).toBeGreaterThan(0);
     }, 300_000);
 });

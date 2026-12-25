@@ -490,8 +490,12 @@ export interface TxnHandle {
    */
   scanKv(
     span: KeySpan,
-    /** pageRows: 途中で止まることの多い走査の、最初のページの行数 (`CoprocessorPlanBase.pageRows` と同じ)。 */
-    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean; pageRows?: number },
+    /**
+     * pageRows: 途中で止まることの多い走査の、最初のページの行数 (`CoprocessorPlanBase.pageRows` と同じ)。
+     * follow: 読んだ項目が宣言した主キーの索引のものなら、その指す行も同じ往復で読ませる (batchGet の follow と同じ規則: 行は
+     * 返り値に載らず、取引が持って、行のキーを読む次の読取に答える。行が項目と別の Region にあれば、その読取が読みに行く)。
+     */
+    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean; pageRows?: number; follow?: KeyFollow },
   ): AsyncIterable<KvEntry>;
   /**
    * scanKv を、複数の区間 (昇順で互いに素) に続けて掛ける。答えは区間を順に (reverse なら後ろから) scanKv したものと同じで、1 つの
@@ -500,7 +504,7 @@ export interface TxnHandle {
    */
   scanKvSpans?(
     spans: readonly KeySpan[],
-    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean; pageRows?: number },
+    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean; pageRows?: number; follow?: KeyFollow },
   ): AsyncIterable<KvEntry>;
 
   /**

@@ -14,7 +14,7 @@
 //   STATS=1 npx vitest run test/txn-round-trips.test.ts     # 形ごとの段数と RPC を表にして出す
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../src/codec/key";
+import { HASH_SLOTS, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX, hashSlotOf } from "../src/codec/key";
 import { sqlInt, sqlText, type SqlValue } from "../src/value";
 import { CostBed, answerDiff } from "./cost/harness";
 import type { Stmt } from "./cost/generator";
@@ -175,7 +175,8 @@ const AUTO: readonly Auto[] = [
   // 同じ読取を、1 つの Region に収まる表で。
   ["SELECT id, status FROM requests WHERE id > ? ORDER BY id LIMIT 5", ["r0"], 2, 5],
   // 複合主キーの先頭の列の接頭辞と、その中の順 (1 つの slot の中にある)。
-  ["SELECT chunk_index, body FROM chunks WHERE request_id = ?", ["r1"], 2, 40], // 前: 2 段・40 行
+  // 行が要る接頭辞の読取は、項目を走査する Region が行も返す (scan の follow)。
+  ["SELECT chunk_index, body FROM chunks WHERE request_id = ?", ["r1"], 1, 40], // 前: 2 段・40 行
   ["SELECT chunk_index FROM chunks WHERE request_id = ? AND content_id = ? ORDER BY chunk_index DESC LIMIT 3", ["r1", "c0"], 1, 7],
 ];
 
@@ -200,5 +201,51 @@ describe("autocommit の 1 文の直列の往復と、読む行", () => {
     expect(got, lines.join("\n")).toEqual(AUTO.map(([, , steps, rows]) => [steps, rows]));
     for (const sql of ["SELECT * FROM requests ORDER BY id", "SELECT * FROM t ORDER BY id", "SELECT * FROM notes ORDER BY id"])
       expect(answerDiff({ ordered: true } as Stmt, bed.sqlite(sql, "auto"), (await bed.measure(sql, "auto")).outcome), sql).toBeNull();
+  });
+});
+
+// 項目と行が同じ Region にあることは、近道であって前提ではない (規則 4)。rowid を明示した行は、項目とは別の slot に入る。表を slot の
+// 半分で 2 つの Region に分け、行が反対側の Region にある鍵を作って、答えが同じで、往復が 1 つ増えるだけであることを固定する。
+describe("主キーの項目と行が別の Region にあるとき", () => {
+  it("答えは同じで、行を読む往復が 1 つ増える (batchGet と scan の follow は、行を持つ Region だけが行を返す)", async () => {
+    // 'far' の項目の slot と、表の反対の半分にある slot。行の slot は rowid の下位の桁で決まる。
+    const away = (hashSlotOf(sqlText("far")) + HASH_SLOTS / 2) % HASH_SLOTS;
+    const bed = await CostBed.of(
+      [
+        "CREATE TABLE p (a TEXT, n INT, v TEXT, PRIMARY KEY (a, n))",
+        "INSERT INTO p VALUES ('near', 0, 'x'), ('near', 1, 'y'), ('near', 2, 'z')",
+        `INSERT INTO p (rowid, a, n, v) VALUES ${[0, 1, 2].map((n) => `(${64_000_000 + n * 64 + away}, 'far', ${n}, 'v${n}')`).join(", ")}`,
+      ],
+      spansFromCuts(tableSlotCuts([1], 2)),
+    );
+    try {
+      expect(bed.cluster.meta.routes()).toHaveLength(2);
+      const got: [string, number, string][] = [];
+      for (const sql of [
+        "SELECT v FROM p WHERE a = 'near' AND n = 1",
+        "SELECT v FROM p WHERE a = 'far' AND n = 1",
+        "SELECT n, v FROM p WHERE a = 'near'",
+        "SELECT n, v FROM p WHERE a = 'far'",
+        "UPDATE p SET v = 'w' WHERE a = 'near' AND n = 2",
+        "UPDATE p SET v = 'w' WHERE a = 'far' AND n = 2",
+        "SELECT a, n, v FROM p ORDER BY a, n",
+      ]) {
+        const m = await bed.measure(sql, "auto");
+        expect(answerDiff({ ordered: /ORDER BY/.test(sql) } as Stmt, bed.sqlite(sql, "auto"), m.outcome), sql).toBeNull();
+        got.push([sql, m.trips, m.methods]);
+      }
+      expect(got).toEqual([
+        ["SELECT v FROM p WHERE a = 'near' AND n = 1", 1, "batchGet×1"],
+        ["SELECT v FROM p WHERE a = 'far' AND n = 1", 2, "batchGet×2"],
+        ["SELECT n, v FROM p WHERE a = 'near'", 1, "scan×1"],
+        ["SELECT n, v FROM p WHERE a = 'far'", 2, "batchGet×1 scan×1"],
+        ["UPDATE p SET v = 'w' WHERE a = 'near' AND n = 2", 2, "batchGet×1 commit1pc×1"],
+        // 読んだ Region が 2 つで、書く Region が 1 つ: 項目が `u/` にあったときと同じ道 (Single-Writer) で、同じ 5 段。
+        ["UPDATE p SET v = 'w' WHERE a = 'far' AND n = 2", 5, "batchGet×1 commitSingleWriter×1 get×1 prepareSingleWriter×1 refresh×1"],
+        ["SELECT a, n, v FROM p ORDER BY a, n", expect.any(Number), expect.any(String)],
+      ]);
+    } finally {
+      bed.close();
+    }
   });
 });
