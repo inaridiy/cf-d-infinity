@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../../src/codec/key";
 import {
   type CoprocessorPlanBase,
@@ -27,6 +28,7 @@ import {
 import { executeRegionRpc, VolatileLockManager } from "../../src/region/volatile-lock";
 import { sleep } from "../../src/runtime";
 import { SplitCoordinator, type SplitOptions, type SplitServices } from "../../src/split/split-coordinator";
+import type { SplitTiming } from "../../src/split/split-policy";
 import { DistributedTxnClient, type TxnFaults } from "../../src/txn/txn-client";
 import { deliver, ResponseLost, TxDO, txStripeIndex, type TxFaults, type TxRpc } from "../../src/txn/txdo";
 import { WorkerCache } from "../../src/txn/worker-cache";
@@ -48,6 +50,8 @@ export interface AutoSplitOptions {
   /** 自動 Split の閾値 (バイト)。試験では数十 KiB にして、何度も分割させる。 */
   readonly thresholdBytes: number;
   readonly alarm?: Omit<MetaAlarmOptions, "splitThresholdBytes" | "split" | "faults">;
+  /** やり直し・冷却・DDL の印の長さ。短い実行の中でそれらを起こす試験が縮める。 */
+  readonly timing?: SplitTiming;
 }
 /** 番号ごとに独立した TxDO を、txId で振り分けて 1 つに見せる。 */
 export type TxRouter = Pick<
@@ -215,6 +219,8 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   private mux?: MetaAlarmMultiplexer;
   /** 鳴っている最中のアラームが消えたか。消えた実行は、以後どこにも触れられない。 */
   private alarmLost: string | null = null;
+  /** いまの呼び出しが、アラームの実行の中からのものか。同じ時に走る他の要求 (ensureArmed) は、アラームと一緒には消えない。 */
+  private readonly inAlarm = new AsyncLocalStorage<boolean>();
   private alarmPoints = 0;
   private loseAlarmAt?: (point: string, n: number) => boolean;
   private readonly wishState = new Map<string, Map<string, number>>();
@@ -239,7 +245,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     this.meta = new MetaKernel(
       this.metaDb,
       [...this.nodes.values()].map((n) => n.descriptor),
-      { clock: this.rt, faults: opts.faults },
+      { clock: this.rt, faults: opts.faults, ...(opts.autoSplit?.timing ? { splitTiming: opts.autoSplit.timing } : {}) },
     );
     this.queryDo = new QueryDO(this.queryDb, this.rt, opts.faults);
     this.r2 = new R2Memory({
@@ -399,7 +405,11 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   }
   restartMeta() {
     this.trace.push("restart meta");
-    this.meta = new MetaKernel(this.metaDb.crashRestart(), undefined, { clock: this.rt, faults: this.opts.faults });
+    this.meta = new MetaKernel(this.metaDb.crashRestart(), undefined, {
+      clock: this.rt,
+      faults: this.opts.faults,
+      ...(this.opts.autoSplit?.timing ? { splitTiming: this.opts.autoSplit.timing } : {}),
+    });
     // アラームの側のメモリ (予約の写し、DDL の進み具合の指紋) も消える。
     this.mux = undefined;
   }
@@ -410,6 +420,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   private mortal<T extends object>(kind: string, target: T): T {
     const wrap = (name: string, fn: (...a: unknown[]) => unknown) =>
       (...args: unknown[]) => {
+        if (!this.inAlarm.getStore()) return fn(...args);
         const point = `${kind}:${name === "rpc" ? String(args[1]) : name}`;
         if (this.alarmLost === null && this.loseAlarmAt?.(point, this.alarmPoints++)) {
           this.alarmLost = point;
@@ -457,7 +468,13 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
           provision: this.mortal("provision", { provision: split.provision }).provision,
         }),
       },
-      { ...auto.alarm, splitThresholdBytes: auto.thresholdBytes, split: this.opts.split, faults: this.opts.faults },
+      {
+        ...auto.alarm,
+        ...(auto.timing?.blockedRecheckMs !== undefined ? { blockedRecheckMs: auto.timing.blockedRecheckMs } : {}),
+        splitThresholdBytes: auto.thresholdBytes,
+        split: this.opts.split,
+        faults: this.opts.faults,
+      },
     );
     return this.mux;
   }
@@ -472,7 +489,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     this.alarmPoints = 0;
     this.loseAlarmAt = lose;
     try {
-      return await this.metaMux().alarm();
+      return await this.inAlarm.run(true, () => this.metaMux().alarm());
     } catch (e) {
       if (this.alarmLost === null) throw e;
       // 実行が消えた。メモリも消え、予約が残っていなければ、基盤がアラームを鳴らし直す。
@@ -691,6 +708,16 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     forget: (id) => this.dispatch("tx", "forget", () => this.tx.forget(id), id),
   };
 
+  /** SIM_STALL=1 のとき、止まった実行の最後の様子を誤りに添える (調べるためだけ)。 */
+  private stallReport(): string {
+    if (!process.env.SIM_STALL) return "";
+    const routes = this.meta.routes().map((r) => `${r.regionId}:${this.region(r.regionId).lifecycle}`);
+    return "\n" + JSON.stringify({
+      now: this.rt.now(), routes, unfinished: this.meta.unfinishedSplits().map((u) => [u.plan.splitId, u.state]),
+      wishes: this.meta.splitWishes(), pendingDdl: this.meta.pendingDdlTxId(), online: this.meta.activeOnlineDdl()?.jobId ?? null,
+      alarmAt: this.metaAlarmAt, ddlWaiting: this.meta.ddlWaiting(),
+    }) + "\n" + this.trace.slice(-60).join("\n");
+  }
   async run<T>(task: Promise<T>): Promise<T> {
     let done = false;
     task.then(
@@ -704,7 +731,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     this.running++;
     try {
       for (let i = 0; !done; i++) {
-        if (i >= 1_000_000) throw Error("simulation stalled");
+        if (i >= 1_000_000) throw Error("simulation stalled" + this.stallReport());
         // RPC の継続を流し切る前に次の期限アラームまで仮想時計を飛ばさない。
         await new Promise<void>((resolve) => process.nextTick(resolve));
         if (!done) await this.rt.step();
