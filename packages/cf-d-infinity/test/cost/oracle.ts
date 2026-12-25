@@ -90,33 +90,51 @@ const ROWS_BUDGET = 2_000;
 export function causeOf(stmt: Stmt, plan: readonly string[]): string {
   const text = plan.join(" / ");
   // 1 列の主キーを、範囲か順序で読んでいる。D∞ は行を主キーのハッシュで散らすので、主キーの順に読む道がない。
-  if (/PRIMARY KEY \((rowid|id)[<>]\?/.test(text) || /sqlite_autoindex_t\d_1 \(id[<>]\?/.test(text)) return "pk-order";
-  if (stmt.tags.includes("minmax") && /SEARCH \S+ USING (COVERING INDEX sqlite_autoindex_t\d_1|INTEGER PRIMARY KEY)$/m.test(plan.join("\n"))) return "pk-order";
-  if (/MULTI-INDEX OR/.test(text)) return "or-across-columns";
-  if (stmt.tags.includes("corr-range-only") && /CORRELATED|EXISTS/.test(text) && /\(c[<>]\?( AND c[<>]\?)?\)/.test(text)) return "correlated-range";
-  if (stmt.tags.includes("corr-range") && /\(c[<>]\?/.test(text)) return "correlated-range";
-  if (stmt.tags.includes("paging")) return "paging";
+  // SQLite は、結合の相手の列 (`b.p = a.id`) にもその範囲を移して使う。
+  if (/PRIMARY KEY \((\w+=\? AND )*(rowid|id)[<>]\?/.test(text) || /sqlite_autoindex_t\d_1 \(id[<>]\?/.test(text)) return "pk-order";
+  if (/\((p|q)>\? AND (p|q)<\?\)/.test(text) && /\.id (BETWEEN|>=|<=|<|>) /.test(stmt.sql)) return "pk-order";
+  if (/USING INDEX \w+ \(\w+=\? AND rowid[<>]\?/.test(text)) return "pk-order";
+  if (stmt.tags.includes("minmax") && /^SEARCH \S+( USING (COVERING INDEX sqlite_autoindex_t\d_1|INTEGER PRIMARY KEY))?$/m.test(plan.join("\n"))) return "pk-order";
   if (/\(n>\? AND n<\?\)/.test(text) && / LIKE '/.test(stmt.sql)) return "like-prefix";
-  if (stmt.tags.includes("derived") || stmt.tags.includes("cte")) return "derived-table";
-  if (stmt.tags.includes("minmax")) return "min-max";
   if (/LIST SUBQUERY/.test(text)) return "in-subquery-driver";
+  if (stmt.tags.includes("derived-agg")) return "derived-aggregate";
+  // 並びが行を 1 つに決めない ORDER BY ... LIMIT (主キーを含まない)。
+  if ((stmt.tags.includes("latest") || stmt.tags.includes("paging")) && /ORDER BY a\.c( DESC)? LIMIT/.test(stmt.sql)) return "order-ties";
+  // 書換えが直す原因 (PENDING)。
+  if (/MULTI-INDEX OR/.test(text)) return "or-across-columns";
+  if (stmt.tags.includes("corr-range-only") || stmt.tags.includes("corr-range")) return "correlated-range";
+  if (stmt.tags.includes("minmax")) return "min-max";
+  if (stmt.tags.includes("latest")) return "ordered-limit";
   // 形からは原因を決められないもの。文のいちばん特徴のある形を名前にする。
-  const shape = ["sub-in-having", "sub-in-order", "sub-in-set", "sub-in-select", "subquery", "union", "group-join", "join", "group", "distinct", "count", "update", "delete", "insert-select", "upsert", "insert"].find((t) => stmt.tags.includes(t));
+  const shape = ["paging", "derived", "cte", "sub-in-having", "sub-in-order", "sub-in-set", "sub-in-select", "subquery", "union", "group-join", "join", "group", "distinct", "count", "update", "delete", "insert-select", "upsert", "insert"].find((t) => stmt.tags.includes(t));
   return `other:${shape ?? "single"}`;
 }
 
 /**
- * 直していない原因と、その再現。ここにある分類の費用の検出は落とさない。答えの違いと拒否は、常に落とす。
- * 形から原因を決められない `other:*` は、下の原因のどれかが別の形で出たものである。
+ * 直していない原因。再現は test/open/cost-index-access.test.ts。ここにある分類の、費用の検出は落とさない。
+ * 答えの違いと拒否は、常に落とす。
  */
 export const KNOWN: Record<string, string> = {
-  "correlated-range": "相関の条件が範囲だけ (`i.c < o.c`) のとき、内側を索引で引かない",
-  "or-across-columns": "列をまたぐ OR を、索引ごとの読取の和にしない",
+  "pk-order": "行を主キーのハッシュで散らすので、1 列の主キーの範囲・主キーの順の LIMIT・主キーの min / max は表を読み切る",
   "like-prefix": "NOCASE の列への `LIKE 'abc%'` を、索引の範囲にしない",
-  "pk-order": "行を主キーのハッシュで散らすので、主キーの範囲・主キーの順の LIMIT・主キーの min / max は表を読み切る",
   "in-subquery-driver": "IN (副問い合わせ) の結果から外側を索引で引かない",
+  "derived-aggregate": "集約したビューとの結合で、外側の等値をビューの中へ伝えない",
+  "order-ties": "並びの等しい行がありうる ORDER BY ... LIMIT は、索引の順に読まない (読み方で違う行を返さないため)",
 };
-const known = (cause: string) => cause in KNOWN || cause.startsWith("other:");
+/**
+ * まだ入れていない計画の書換えが直す原因。書換えを入れたコミットが、ここから外す。`other:*` は、形から原因を
+ * 決められない検出で、下の書換えのどれかが直す。全部の書換えが入れば、ここは空になる。
+ */
+export const PENDING: Record<string, string> = {
+  "other:*": "相関スカラー集約の内側を外側の鍵で絞る、内部結合の順序 (絞れる表から読み始める)",
+  "or-across-columns": "列をまたぐ OR を、索引ごとの読取の和にする",
+  "correlated-range": "相関の条件が範囲のとき、内側を外側の値で索引の区間にする",
+  "min-max": "1 つの min / max を、索引の端の 1 行で答える",
+  "ordered-limit": "並びが行を 1 つに決める ORDER BY ... LIMIT を、その並びの索引で読む",
+};
+const known = (cause: string) => cause in KNOWN || cause in PENDING || ("other:*" in PENDING && cause.startsWith("other:"));
+/** 取引の中で、行ごとの副問い合わせの評価が直列に並ぶ形。費用は増えないが、往復が外側の行の数だけ続く。 */
+const KNOWN_TXN = new Set(["correlated-range", "other:subquery", "other:sub-in-select", "other:sub-in-set"]);
 
 const cost = (m: Measure) => ({ rows: m.rows, rpcs: m.rpcs, trips: m.trips, methods: m.methods });
 const modeOf = (stmt: Stmt): Mode => (stmt.kind === "select" ? "auto" : "rollback");
@@ -325,7 +343,9 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
 
 /** 落とす検出: 答えの違い・拒否と、既知でない原因の費用。 */
 export function failures(report: SeedReport): Finding[] {
-  return report.findings.filter((f) => f.kind === "answer" || f.kind === "refused" || f.kind === "txn-answer" || !known(f.cause));
+  return report.findings.filter(
+    (f) => f.kind === "answer" || f.kind === "refused" || f.kind === "txn-answer" || !(known(f.cause) || (f.kind === "txn-cost" && KNOWN_TXN.has(f.cause))),
+  );
 }
 
 export function formatFinding(f: Finding): string {

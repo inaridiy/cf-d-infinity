@@ -617,6 +617,12 @@ The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI
   (Drizzle, `@libsql/client`, the D1 API).
 - **Placement and scale oracles.** The same statements run on one Region and on many and must agree. Scale oracles
   count RPCs, bytes per RPC and R2 requests, to catch costs that grow with data size.
+- **Cost oracle.** A generator builds schemas and statements in the shapes applications write, and runs each statement on
+  two data sizes that have the same matching rows. Where SQLite's query plan reads a number of rows that does not depend
+  on the table size, the rows D∞ reads and its RPCs must not grow either (`test/cost-oracle.test.ts`; more seeds with
+  `node scripts/sweep.mjs test/cost-oracle.test.ts 1 200`). The answers are compared with SQLite as well, on several
+  Regions and inside transactions with uncommitted writes. The causes it found that are not fixed are named in
+  `test/cost/oracle.ts` and reproduced in `test/open/cost-index-access.test.ts`.
 - **workerd.** The Durable Objects, alarms, R2 and Service Bindings are exercised on real workerd through Miniflare.
   `scripts/cloudflare-check.sh` deploys a throwaway Worker and runs a smoke test against it; it is run only when the
   owner asks.
