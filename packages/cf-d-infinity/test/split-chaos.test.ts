@@ -35,6 +35,8 @@ import { SimCluster, type Faults } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
 
 const PAGE_BYTES = Number(process.env.SST_PAGE_BYTES ?? 4_000);
+/** ふつうの seed は 5〜10 秒で終わるが、40 に 1 つほど、単独でも 30〜50 秒掛かる seed がある (時計は仮想なので、計算の時間)。 */
+const TIMEOUT_MS = 240_000;
 const SEEDS = process.env.SPLIT_SEEDS?.split(",").map(Number) ?? [1, 2, 3, 4, 5, 6];
 const ACCOUNTS = 32;
 const INITIAL = 1000n;
@@ -486,7 +488,7 @@ describe("連続 Split 中の 6 並列送金・残高監視・監査・GC・DDL�
     expect(r.stats.ddlWhileSplitting).toBeGreaterThan(0);
     expect(r.stats.dropped).toBeGreaterThan(5);
     expect(new Set(r.cuts)).toEqual(new Set([KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX]));
-  }, 60_000);
+  }, TIMEOUT_MS);
 
   it.each(process.env.SPLIT_SEEDS ? SEEDS : [1, 2, 3])("seed %i: 残高を台帳の TRIGGER が動かしても、同じ検査が全て通る", async (seed) => {
     const r = await chaos(seed, { triggers: true });
@@ -495,7 +497,7 @@ describe("連続 Split 中の 6 並列送金・残高監視・監査・GC・DDL�
     expect(r.stats.maxRegions).toBeGreaterThanOrEqual(8);
     expect(r.stats.commits).toBeGreaterThanOrEqual(SESSIONS * 4);
     expect(r.stats.ddl).toBe(3);
-  }, 60_000);
+  }, TIMEOUT_MS);
 
   it.each(process.env.SPLIT_SEEDS ? SEEDS : [1, 2, 3])("seed %i: 台帳と計数の表が、主キーを宣言した rowid の表でも、同じ検査が全て通り、項目と行が 1 対 1 で残る", async (seed) => {
     const r = await chaos(seed, { declaredKey: true });
@@ -508,7 +510,7 @@ describe("連続 Split 中の 6 並列送金・残高監視・監査・GC・DDL�
     // rowid を明示した行、鍵を書き換えた行、TOAST の行が流れ、項目と行が別の Region に離れた行が残っている。
     for (const what of ["explicit", "renamed", "big"] as const) expect(r.stats[what], what).toBeGreaterThan(0);
     expect(r.placed!.journal.apart + r.placed!.counters.apart).toBeGreaterThan(0);
-  }, 60_000);
+  }, TIMEOUT_MS);
 
   it("同じ seed は RPC の順序・確定の順序・最終状態まで同じになる", async () => {
     const [a, b] = [await chaos(11, { transfers: 4 }), await chaos(11, { transfers: 4 })];
@@ -533,10 +535,10 @@ describe("連続 Split 中の 6 並列送金・残高監視・監査・GC・DDL�
       if (violations.some((v) => expected.test(v))) caught++;
     }
     expect(caught).toBeGreaterThan(0);
-  }, 60_000);
+  }, TIMEOUT_MS);
 
   it("陰性対照: 宣言した主キーの項目の削除を落とす故障 (keyEntryDeleteLost) を、鍵の空間を直接読む照合が見つける", async () => {
     const { violations } = await chaos(2, { faults: { keyEntryDeleteLost: true }, declaredKey: true });
     expect(violations.some((v) => /^index journal\.sqlite_autoindex_journal_1: missing=\d+ orphans=[1-9]/.test(v))).toBe(true);
-  }, 60_000);
+  }, TIMEOUT_MS);
 });

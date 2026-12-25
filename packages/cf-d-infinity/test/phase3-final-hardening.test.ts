@@ -215,11 +215,14 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
   });
 
   it("ページの続きを読む前に Region が分割されても、走査も索引引きも、行を欠かさず重ねない", async () => {
-    for (const [sql, method] of [[SCAN, "execCoprocessor"], [LOOKUP, "batchGet"]] as const)
+    // 点読取は、値の大きさを読む前に知らないとき (本体に収まる行) に、応答が途中で切れる。知っているとき (TOAST のチャンク) は、
+    // 切れない大きさの束に分けて並べて送るので、束の 1 つが答えた後、残りの束が答える前に分ける。
+    for (const [sql, method, rows, bytes] of [[SCAN, "execCoprocessor", 40, 200_000], [LOOKUP, "batchGet", 100, 60_000], [LOOKUP, "batchGet", 40, 200_000]] as const)
       for (const regions of [1, 4] as const) {
+        const sized = method === "batchGet" && bytes > 64 * 1024;
         const c = cluster({ regions, maxDelayMs: 5 });
         try {
-          const { oracle } = await c.run(payloads(c, 40, text(200_000)));
+          const { oracle } = await c.run(payloads(c, rows, text(bytes)));
           let split: string | undefined;
           const served = new Set<string>();
           const engine = new SqlEngine(client(c, async (id, m, req, send) => {
@@ -229,20 +232,23 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
             if (split || result.status !== "ok") return result;
             const asked = (req.keys as Uint8Array[] | undefined)?.length;
             const resume = (result.value as CoprocessorExecResult).nextResumeKey;
-            const truncated = asked === undefined ? resume : (result.value as unknown[]).length < asked;
-            if (!truncated) return result;
+            const got = result.value as (Uint8Array | null)[];
+            if (sized) {
+              expect(got, "大きさの分かっている束は、切れずに全部返る").toHaveLength(asked!);
+              if (!((got[0]?.length ?? 0) >= bytes)) return result;
+            } else if (!(asked === undefined ? resume : got.length < asked)) return result;
             split = id;
             // まだ返していない分の中ほどで切り、続きが両方の子に分かれるようにする。
-            const keys = asked === undefined ? c.storedKeys(id, encodeDataTableSpan(1)).filter((k) => compareBytes(k, resume!) >= 0)
+            const keys = sized ? c.storedKeys(id, encodeDataTableSpan(1)) : asked === undefined ? c.storedKeys(id, encodeDataTableSpan(1)).filter((k) => compareBytes(k, resume!) >= 0)
               : (req.keys as Uint8Array[]).slice((result.value as unknown[]).length).sort(compareBytes);
             await c.splitter().splitRegion(id, keys[keys.length >> 1]!, "mid");
             return result;
           }));
-          const { rows } = await c.run(engine.run(sql));
+          const { rows: answer } = await c.run(engine.run(sql));
           expect(split, `${method} の応答が途中で切れている`).toBeDefined();
           expect(c.region(split!).lifecycle).toBe("retired");
-          expect([...served].sort()).toEqual(["mid-L", "mid-R"]);
-          expect(sorted(rows)).toEqual(sorted(oracle.run(sql).rows));
+          expect([...served].sort(), `${method} ${regions} Region`).toEqual(["mid-L", "mid-R"]);
+          expect(sorted(answer)).toEqual(sorted(oracle.run(sql).rows));
           oracle.close();
         } finally {
           c.close();
