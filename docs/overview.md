@@ -220,8 +220,13 @@ predicates) are derived from it. `RENAME TO`, `RENAME COLUMN` and `DROP COLUMN` 
 
 Rows are never rewritten. A renamed column keeps its ID and its place in the row. A dropped column leaves its place
 unused: the other places do not move, so rows written before the change are read as they are, and a column added later
-under the same name gets a new place and never shows the old values. The dropped value stays in storage until the row
-is next updated or deleted.
+under the same name gets a new place and never shows the old values.
+
+**`DROP COLUMN` does not erase the values.** It is a logical change, outside the bounded physical erasure described under
+[Storage on R2](#storage-on-r2): the dropped values, including those of large columns, stay in
+Durable Object storage and in R2 until each row is next updated or deleted. To erase them, rewrite every row after (or
+before) the `ALTER TABLE`, for example with `UPDATE t SET a = a`, in portions for a large table. The old versions are
+then erased within the usual bound. SQLite rewrites the table as part of `DROP COLUMN`.
 
 Two adjacent catalog versions never serve these changes together: they are published in one commit that every Region
 prepares and that closes the older version. A Worker that still holds the older version is refused, takes the new one and

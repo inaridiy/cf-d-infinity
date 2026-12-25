@@ -437,8 +437,9 @@ class DistributedTxnHandle implements TxnHandle {
     return { routeEpoch: r.routeEpoch, schemaEpoch: this.published.schemaEpoch };
   }
   private handOver(spans: readonly KeySpan[], opts: ReadOptions) {
-    const shared = this.created.length ? spans.filter((s) => !this.isOwn(s)) : spans;
-    (opts.recordReadSpan === false ? this.unrecorded : this.reads).push(...shared);
+    const seen = opts.recordReadSpan === false ? this.unrecorded : this.reads;
+    // 区間は読んだ行の数だけある。push(...spans) は、十数万件で引数の数の上限を超える。
+    for (const s of spans) if (!this.created.length || !this.isOwn(s)) seen.push(s);
   }
   private clearPointCache() {
     this.pointCache.clear();
