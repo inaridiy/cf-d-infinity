@@ -173,7 +173,8 @@ function tryPushIndexOrderToScan(
       const slotOf = (colIdx: number) => {
         const src = plan.outputMap[colIdx];
         if (src?.source === "index_value") return plan.index.keyColumns[src.index]?.slotIndex;
-        return undefined;
+        // 項目は「索引の列 ++ 主キーの列」の順に並ぶので、主キーの列も索引の順の一部である。
+        return src ? plan.table.pkColumns[src.index]?.slotIndex : undefined;
       };
       const m = matchIndexOrder(plan, slotOf, order);
       return m && { ...m, plan: { ...plan, reverse: m.reverse } };

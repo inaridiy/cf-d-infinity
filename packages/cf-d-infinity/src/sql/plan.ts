@@ -102,6 +102,11 @@ export interface ScanColumnSpec {
   readonly isRowid: boolean;
   /** FTS5 スコア疑似列 (`bm25()` / `rank`)。設定時は `slotIndex = -1`。 */
   readonly ftsScore?: BoundFtsScore;
+  /**
+   * 並べ替えの比較にだけ使う主キーの列 (`tie-order.ts` が足す)。条件や出力からは指さない。比較の結果が同じなら、値の表現は
+   * 元の行と違ってよい (索引の項目の鍵から復元した値は、1 と 1.0、'a' と 'A' を区別しない) ので、索引だけで答えられる。
+   */
+  readonly orderOnly?: true;
 }
 
 // ---- 1b. ウィンドウ関数 ----
@@ -373,8 +378,12 @@ interface WorkingScan {
 // ---- 3. 索引カバーリング射影・Coprocessor 計画 ----
 
 export interface IndexOutputSource {
-  readonly source: "index_value" | "pk_value";
-  /** index_value なら index.keyColumns 内の位置、pk_value なら table.pkColumns 内の位置。 */
+  /**
+   * index_value: 項目の値にある索引の列。pk_value: 一意索引の項目の値にある主キーの列。
+   * pk_key: 一意でない索引の項目の鍵の後ろにある主キーの列。鍵からの復元は比較の結果しか保たないので、`orderOnly` の列だけに使う。
+   */
+  readonly source: "index_value" | "pk_value" | "pk_key";
+  /** index_value なら index.keyColumns 内の位置、pk_value と pk_key なら table.pkColumns 内の位置。 */
   readonly index: number;
 }
 

@@ -33,6 +33,7 @@ import {
 import { isFixedInStatement, isVolatile, type ConnectionState } from "./connection-funcs";
 import { canFail, narrowing } from "./fallible";
 import { isEvaluatedOnWrite } from "./optimizer-spans";
+import { passTieOrder } from "./tie-order";
 import { passVolatileSeek } from "./volatile-seek";
 import { keepNestedForLookup, passCorrelatedLookup } from "./correlated-lookup";
 import { foldInSubquery } from "./constant-rows";
@@ -1077,7 +1078,8 @@ export function optimizeLogicalPlan(
 ): LogicalPlan {
   const evalCtx: EvalContext = { params: opts.params ?? [], nowMs: opts.nowMs, connection: opts.connection };
   const foldParams = opts.params !== undefined;
-  const drawn = passVolatileSeek(plan, evalCtx, foldParams);
+  // 同じ順位の行の順は、最適化を止めた計画でも同じにする。どの書換えよりも前に決める。
+  const drawn = passVolatileSeek(passTieOrder(plan), evalCtx, foldParams);
   if (opts.disableOptimizations) return drawn;
   // 導出表と VIEW を外側の問い合わせに溶かす。後のパスは、書き下した問い合わせと同じ形を見る。
   const flat = passFlatten(drawn, passColumnPruning);

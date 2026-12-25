@@ -86,19 +86,36 @@ export function decodeIndexCoveringRow(
   entryValue: Uint8Array,
   index: IndexSchema,
   outputMap: readonly IndexOutputSource[],
+  /** 項目の鍵と表。出力に `pk_key` (鍵から読む主キーの列) があるときに要る。 */
+  keyed?: { readonly key: Uint8Array; readonly table: TableSchema },
 ): SqlValue[] {
   if (outputMap.length === 0) return [];
   const decoded = decodeRow(entryValue);
   const idxColCount = index.keyColumns.length;
+  let pkFromKey: SqlValue[] | undefined;
   const out: SqlValue[] = new Array(outputMap.length);
   for (let i = 0; i < outputMap.length; i++) {
     const src = outputMap[i]!;
-    out[i] =
-      src.source === "index_value"
-        ? (decoded[src.index] ?? null)
-        : (decoded[idxColCount + src.index] ?? null);
+    if (src.source === "pk_key") {
+      if (!keyed) throw new Error("index covering row: pk_key output without the entry key");
+      pkFromKey ??= decodePkFromIndexKey(keyed.key, keyed.table, index);
+      out[i] = pkFromKey[src.index] ?? null;
+    } else {
+      out[i] = src.source === "index_value" ? (decoded[src.index] ?? null) : (decoded[idxColCount + src.index] ?? null);
+    }
   }
   return out;
+}
+
+/**
+ * 一意でない索引の項目の鍵 (ヘッダ | 索引の列 | 主キーの列) から、主キーの値を読む。鍵は比較の結果だけを保つ符号化なので、
+ * 元の行と表現が違うことがある (1.0 は 1、NOCASE の 'A' は 'a')。主キーの照合で比べる限り、元の値と同じ順になる。
+ */
+function decodePkFromIndexKey(key: Uint8Array, table: TableSchema, index: IndexSchema): SqlValue[] {
+  const header = index.kind === "local" ? decodeDataKeyHeader(key) : decodeIndexKeyHeader(key);
+  if (!header) throw new Error("corrupted key: index entry without a header");
+  const afterIdx = decodeKeyTuple(key, index.keyColumns.length, header.tupleOffset, index.keyColumns.map((c) => c.dir));
+  return decodeKeyTuple(key, table.pkColumns.length, afterIdx.nextOffset, table.pkColumns.map((c) => c.dir)).values;
 }
 
 /** 二次索引 KV エントリから対応する本体データ行キー (`d/...`) を復元する (IndexLookup 用)。 */
@@ -831,7 +848,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
           const decoded: SqlValue[] = [{ tag: "blob", value: buildDataRowKeyFromIndexEntry(entry, plan.table, plan.index!) }];
           if (!plan.filter || passesFilter(plan.filter, decoded, evalCtx)) scanned = decoded;
         } else {
-          const decoded = decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? []);
+          const decoded = decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? [], { key: entry.key, table: plan.table });
           if (!plan.filter || passesFilter(plan.filter, decoded, evalCtx)) scanned = decoded;
         }
         if (scanned !== null) {

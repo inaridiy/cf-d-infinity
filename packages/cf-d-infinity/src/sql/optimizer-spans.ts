@@ -986,10 +986,14 @@ export function normalizeSpans(spans: readonly KeySpan[]): KeySpan[] {
   return merged;
 }
 
-/** 索引が scan の必要全列を無損失カバーできるか判定し、出力マッピングを返す。 */
+/**
+ * 索引が scan の必要全列を無損失カバーできるか判定し、出力マッピングを返す。
+ * `keyOrderColumns` なら、比較にだけ使う主キーの列 (`orderOnly`) を、一意でない索引の項目の鍵から読んでよい。
+ */
 function buildCoveringOutputMap(
   scan: Extract<LogicalPlan, { kind: "scan" }>,
   index: IndexSchema,
+  keyOrderColumns = false,
 ): IndexOutputSource[] | null {
   const idxSlotPos = new Map<number, number>();
   for (let i = 0; i < index.keyColumns.length; i++) {
@@ -1015,6 +1019,12 @@ function buildCoveringOutputMap(
     const pp = pkSlotPos.get(col.slotIndex);
     if (pp !== undefined) {
       out.push({ source: "pk_value", index: pp });
+      continue;
+    }
+    // 一意でない索引の項目の鍵は「索引の列 ++ 主キーの列」。主キーの値そのものは項目にないが、順は鍵から分かる。
+    const kp = keyOrderColumns && col.orderOnly && index.kind !== "unique" ? scan.table.pkColumns.findIndex((k) => k.slotIndex === col.slotIndex) : -1;
+    if (kp >= 0) {
+      out.push({ source: "pk_key", index: kp });
       continue;
     }
     return null;
@@ -1084,7 +1094,8 @@ function viewIndexedExprs(scan: LogicalScan): IndexView {
   const { table } = scan;
   const slotToScanIdx = new Map<number, number>();
   scan.columns.forEach((c, i) => {
-    if (c.slotIndex >= 0) slotToScanIdx.set(c.slotIndex, i);
+    // 条件が指すのは、文に書かれた列である。並べ替えのために足した同じ slot の列 (orderOnly) は、ここでは見ない。
+    if (c.slotIndex >= 0 && !c.orderOnly) slotToScanIdx.set(c.slotIndex, i);
   });
   // 走査の列で書き直した、索引の式。走査が読まない列に依る式は、どの述語にも現れないので見なくてよい。
   const exprs: { readonly expr: BoundExpr; readonly slot: number }[] = [];
@@ -1380,7 +1391,7 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean): Acc
     if (isPartial && !predicatesImplyPartialWhere(scan, table, index.whereExpr!)) continue;
     const keySpecs = indexKeySpecs(table, index, view.keyColumns(index));
     const idxConstraints = extractColumnConstraints(view.predicates, view.columns, keySpecs, slotToScanIdx);
-    const coveringMap = buildCoveringOutputMap(scan, index);
+    const coveringMap = buildCoveringOutputMap(scan, index, true);
 
     if (index.kind === "local") {
       // ローカル索引は先頭列 (= pk[0]) の等値/IN が必要

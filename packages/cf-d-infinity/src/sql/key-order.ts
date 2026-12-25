@@ -52,14 +52,10 @@ export function followsNarrowedIndex(plan: PhysicalPlan): boolean {
 
 function ordered(plan: LogicalPlan, limited: boolean): LogicalPlan {
   const { plan: wide, keys } = expose(plan, limited);
-  if (!keys || keys.length === 0) return trim(wide, plan.schema);
-  return trim({ kind: "sort", input: wide, orderBy: keys, schema: wide.schema }, plan.schema);
+  if (!keys || keys.length === 0) return trimTo(wide, plan.schema);
+  return trimTo({ kind: "sort", input: wide, orderBy: keys, schema: wide.schema }, plan.schema);
 }
 
-function trim(plan: LogicalPlan, schema: readonly OutputColumn[]): LogicalPlan {
-  if (plan.schema.length === schema.length) return plan;
-  return { kind: "project", input: plan, exprs: schema.map((c, i) => colRefOfOutput(i, c)), schema };
-}
 
 const asc = (index: number, c: OutputColumn, collation = c.collation): OrderByItem => ({ expr: colRefOfOutput(index, c), dir: "ASC", collation });
 const isColumn = (e: BoundExpr): e is Extract<BoundExpr, { kind: "col" }> => e.kind === "col" && !e.outerDepth;
@@ -68,6 +64,41 @@ const moved = (key: OrderByItem, at: (index: number) => number): OrderByItem => 
   ...key,
   expr: mapInputCols(key.expr, (c) => ({ ...c, index: at(c.index) })),
 });
+
+/** 入力の並べ替えの項を、射影の出力の列にする。出力にない項は、後ろに列を足して通す。 */
+export function keysThroughProject(
+  plan: Extract<LogicalPlan, { kind: "project" }>,
+  input: LogicalPlan,
+  keys: readonly OrderByItem[],
+): { plan: LogicalPlan; keys: OrderByItem[] } {
+  const exprs = [...plan.exprs];
+  const schema = [...plan.schema];
+  const outKeys = keys.map((key): OrderByItem => {
+    const { expr } = key;
+    const same = isColumn(expr) ? exprs.findIndex((e) => isColumn(e) && e.index === expr.index) : -1;
+    const at = same >= 0 ? same : exprs.push(expr) - 1;
+    if (same < 0) schema.push(isColumn(expr) ? input.schema[expr.index]! : { name: "", affinity: null, collation: key.collation });
+    return { ...key, expr: colRefOfOutput(at, schema[at]!) };
+  });
+  return { plan: { ...plan, input, exprs, schema }, keys: outKeys };
+}
+
+/** 走査の主キーの列を、その表の鍵の順 (向きと照合) の並べ替えの項にする。走査が主キーの列を持たなければ undefined。 */
+export function scanKeyOrder(plan: Extract<LogicalPlan, { kind: "scan" }>): OrderByItem[] | undefined {
+  const keys: OrderByItem[] = [];
+  for (const pk of plan.table.pkColumns) {
+    const at = plan.columns.findIndex((c: ScanColumnSpec) => c.slotIndex === pk.slotIndex && c.ftsScore === undefined);
+    if (at < 0) return undefined;
+    keys.push({ expr: colRefOfOutput(at, plan.schema[at]!), dir: pk.dir, collation: pk.collation });
+  }
+  return keys;
+}
+
+/** 列の足された計画を、元の列だけに戻す。 */
+export function trimTo(plan: LogicalPlan, schema: readonly OutputColumn[]): LogicalPlan {
+  if (plan.schema.length === schema.length) return plan;
+  return { kind: "project", input: plan, exprs: schema.map((c, i) => colRefOfOutput(i, c)), schema };
+}
 
 /**
  * 入力に `added` 列が増えた節の、後ろに続く列の位置を直す。節の出力は「入力の列 ++ 節の列」なので、増えた列は間に入る。
@@ -94,15 +125,8 @@ function unsorted(plan: LogicalPlan): LogicalPlan {
 
 function expose(plan: LogicalPlan, limited: boolean): Exposed {
   switch (plan.kind) {
-    case "scan": {
-      const keys: OrderByItem[] = [];
-      for (const pk of plan.table.pkColumns) {
-        const at = plan.columns.findIndex((c: ScanColumnSpec) => c.slotIndex === pk.slotIndex && c.ftsScore === undefined);
-        if (at < 0) return { plan };
-        keys.push({ expr: colRefOfOutput(at, plan.schema[at]!), dir: pk.dir, collation: pk.collation });
-      }
-      return { plan, keys };
-    }
+    case "scan":
+      return { plan, keys: scanKeyOrder(plan) };
     case "filter": {
       const { plan: input, keys } = expose(plan.input, limited);
       return { plan: { ...plan, input, schema: input.schema }, keys };
@@ -117,17 +141,7 @@ function expose(plan: LogicalPlan, limited: boolean): Exposed {
     }
     case "project": {
       const { plan: input, keys } = expose(plan.input, limited);
-      if (!keys) return { plan: { ...plan, input } };
-      const exprs = [...plan.exprs];
-      const schema = [...plan.schema];
-      const outKeys = keys.map((key): OrderByItem => {
-        const { expr } = key;
-        const same = isColumn(expr) ? exprs.findIndex((e) => isColumn(e) && e.index === expr.index) : -1;
-        const at = same >= 0 ? same : exprs.push(expr) - 1;
-        if (same < 0) schema.push(isColumn(expr) ? input.schema[expr.index]! : { name: "", affinity: null, collation: key.collation });
-        return { ...key, expr: colRefOfOutput(at, schema[at]!) };
-      });
-      return { plan: { ...plan, input, exprs, schema }, keys: outKeys };
+      return keys ? keysThroughProject(plan, input, keys) : { plan: { ...plan, input } };
     }
     case "join": {
       // FULL は、相手のない右の行を最後に出す。鍵の並べ替えでは表せない。
@@ -182,12 +196,12 @@ function expose(plan: LogicalPlan, limited: boolean): Exposed {
       if (limited) return { plan };
       const { plan: input, keys } = expose(plan.input, limited);
       if (!keys) return { plan };
-      return { plan: trim({ ...plan, input, orderBy: [...plan.orderBy, ...keys], schema: input.schema }, plan.schema) };
+      return { plan: trimTo({ ...plan, input, orderBy: [...plan.orderBy, ...keys], schema: input.schema }, plan.schema) };
     }
     case "distinct": {
       if (limited) return { plan };
       const { plan: input, keys } = expose(plan.input, false);
-      if (!keys) return { plan: { ...plan, input: trim(input, plan.input.schema) } };
+      if (!keys) return { plan: { ...plan, input: trimTo(input, plan.input.schema) } };
       // 残る行が組の先頭になるように、先に並べる。並べた列は、数えずに持ち上げる。
       const sorted: LogicalPlan = { kind: "sort", input, orderBy: keys, schema: input.schema };
       return { plan: { ...plan, input: sorted, keyCount: plan.keyCount ?? plan.schema.length, schema: input.schema }, keys };

@@ -361,7 +361,7 @@ class IndexScanOperator implements BatchOperator {
           continue;
         }
       }
-      const decoded = decodeIndexCoveringRow(entry.value, this.plan.index, this.plan.outputMap);
+      const decoded = decodeIndexCoveringRow(entry.value, this.plan.index, this.plan.outputMap, { key: entry.key, table: this.plan.table });
       if (this.plan.residualFilter && !(await passes(this.plan.residualFilter, decoded, this.ctx))) continue;
       rows.push(decoded);
     }
