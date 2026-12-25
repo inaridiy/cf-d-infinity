@@ -229,16 +229,21 @@ function residualOnCombined(residual: readonly BoundExpr[], leftWidth: number): 
   return combineConjuncts(mapped);
 }
 
-/** EXISTS / IN の内側から、値に影響しない射影・DISTINCT・ORDER BY を剥がす。IN では射影の式 (行値なら 2 つ以上) を返す。 */
+/**
+ * EXISTS / IN の内側から、値に影響しない射影・DISTINCT・ORDER BY を剥がす。IN では射影の式 (行値なら 2 つ以上) を返す。
+ * DISTINCT は、IN の比べ方 (`collations`、列ごと) では違う値を 1 つにまとめることがある。そのときは剥がさない。
+ */
 function stripForSemi(
   q: LogicalPlan,
   mode: "exists" | "in",
+  collations: readonly Collation[] = [],
 ): { node: LogicalPlan; inValues: readonly BoundExpr[] } | null {
   let node = q;
   while (node.kind === "distinct" || node.kind === "sort" || (mode === "exists" && node.kind === "project")) {
     if (node.kind === "project" && node.exprs.some((e) => exprHasOuterRef(e) || exprContainsSubquery(e))) {
       return null;
     }
+    if (mode === "in" && node.kind === "distinct" && node.schema.some((c, i) => c.collation !== "BINARY" && c.collation !== collations[i])) return null;
     node = node.input;
   }
   if (mode === "exists") return { node, inValues: [] };
@@ -270,7 +275,8 @@ function trySemiJoin(c: BoundExpr, x: LogicalPlan): LogicalPlan | null {
     if (columns.some((c) => exprContainsSubquery(c.expr) || exprHasOuterRef(c.expr))) return null;
     // 行値の NOT IN は、列ごとに NULL と違いを見分ける必要がある。ANTI_NULL_AWARE の鍵 1 つでは表せないので、評価に残す。
     if (e.negated && columns.length > 1) return null;
-    const stripped = stripForSemi(e.query, "in");
+    const collations = columns.map((c) => resolveCollationPair(exprCollationInfo(c.expr), c.rhsCollation));
+    const stripped = stripForSemi(e.query, "in", collations);
     if (!stripped) return null;
     const shape = analyzeFilterChain(stripped.node);
     if (!shape) return null;
@@ -280,7 +286,7 @@ function trySemiJoin(c: BoundExpr, x: LogicalPlan): LogicalPlan | null {
       outer: c.expr,
       inner: stripped.inValues[i]!,
       innerOnLeft: false,
-      collation: resolveCollationPair(exprCollationInfo(c.expr), c.rhsCollation),
+      collation: collations[i]!,
       outerAff: exprAffinity(c.expr),
       innerAff: c.rhsAffinity,
     }));

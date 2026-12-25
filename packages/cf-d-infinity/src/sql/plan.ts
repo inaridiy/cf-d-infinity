@@ -50,6 +50,8 @@ export interface OutputColumn {
   readonly collationExplicit?: boolean;
   /** 式が返しうる型のビット集合 (`exprTypeMask`)。未指定なら親和性から決める (`typeMaskOfAffinity`)。 */
   readonly typeMask?: number;
+  /** 導出表の列としての名前。`name` と違うときだけ持つ。 */
+  readonly derivedName?: string;
 }
 
 export interface OrderByItem extends SortKeySpec {
@@ -967,7 +969,7 @@ export function uniqueColumnNames(names: readonly string[]): string[] {
  */
 export function derivedTableColumns(plan: LogicalPlan, alias: string | undefined): OutputColumn[] {
   const arms = subqueryArms(plan);
-  const names = uniqueColumnNames(plan.schema.map((c) => c.name));
+  const names = uniqueColumnNames(plan.schema.map((c) => c.derivedName ?? c.name));
   return plan.schema.map((c, i) => {
     const affinity = compoundColumnAffinity(arms.map((arm) => arm[i]!));
     const leftColl = arms[0]![i]!.collation;

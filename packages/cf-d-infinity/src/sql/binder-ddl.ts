@@ -606,6 +606,8 @@ export function bindCreateTable(
       case "constraint_check":
         pendingChecks.push(pendingCheck(c, constraintName(rawC)));
         break;
+      case "constraint_name":
+        break;
       case "constraint_foreign_key":
         throw new UnsupportedError("FOREIGN KEY constraints");
       default:

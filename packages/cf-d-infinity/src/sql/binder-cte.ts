@@ -28,7 +28,6 @@ import {
   compoundOf,
   extractCompoundTailClauses,
   extractLeadingWith,
-  outputScope,
   type CompoundArm,
 } from "./binder-query";
 import { astContainsWindow } from "./binder-window";
@@ -162,7 +161,7 @@ export class CteDef {
       arms: armPlans.map((p) => carryOrigin(p, workId)),
       linear: armPlans.every((p) => originColumn(fromOf(p), workId)!.linear),
       ...(orderBy ? { orderBy: bindCompoundOrderBy(orderBy, orderArms, whole.schema) } : {}),
-      ...(limit ? bindLimitClause(limit, outputScope(whole.schema, outerScopes), state) : {}),
+      ...(limit ? bindLimitClause(limit, state) : {}),
       schema: whole.schema,
     };
   }

@@ -326,12 +326,42 @@ export function defaultColumnNameForAst(node: Node): string {
 }
 
 /** 括弧を外した中身。副問い合わせと行の値の括弧は外さない (それ自体が式である)。 */
-function unwrapParens(node: Node): Node {
+export function unwrapParens(node: Node): Node {
   let n = node;
   while (n?.type === "paren_expr" && n.expr.type !== "select_stmt" && n.expr.type !== "compound_select_stmt" && n.expr.type !== "list_expr") {
     n = n.expr;
   }
   return n;
+}
+
+/** ORDER BY と GROUP BY の項から、外側の括弧と COLLATE を外す。照合は一番外のもの (sqlite3ExprSkipCollate)。 */
+export function bareTerm(node: Node): { readonly term: Node; readonly collation?: Collation } {
+  let term = unwrapParens(node);
+  let collation: Collation | undefined;
+  while (term.type === "binary_expr" && extractKeywords(term.operator)[0] === "COLLATE") {
+    collation ??= parseCollationName(term.right.name);
+    term = unwrapParens(term.left);
+  }
+  return { term, ...(collation ? { collation } : {}) };
+}
+
+/**
+ * 項 (`bareTerm` の後) が結果の列の番号なら、その位置 (0 から)。符号の付いた 32 bit の整数だけが番号で、範囲の外は誤り。
+ * 小数や大きい整数は、ただの定数である (sqlite3ExprIsInteger)。`i` は項の位置。
+ */
+export function termPosition(term: Node, width: number, i: number, clause: "ORDER" | "GROUP"): number | undefined {
+  let digits = term;
+  let sign = 1n;
+  while (digits.type === "prefix_op_expr" && (digits.operator === "-" || digits.operator === "+")) {
+    if (digits.operator === "-") sign = -sign;
+    digits = unwrapParens(digits.expr);
+  }
+  if (digits.type !== "number_literal") return undefined;
+  const value = parseNumberLiteralText(digits.text, false);
+  if (value?.tag !== "int" || value.value > 0x7fffffffn || value.value < 0n) return undefined;
+  const pos = Number(sign * value.value);
+  if (pos >= 1 && pos <= width) return pos - 1;
+  throw new SqlError(`${ordinal(i + 1)} ${clause} BY term out of range - should be between 1 and ${width}`);
 }
 
 /**
@@ -1242,7 +1272,7 @@ export function bindExpr(
         const orderBy = rawItems.length > 0 && !isStar ? bindSortTerms(funcArgs?.orderBy, (n) => bindExpr(n, scope, state, aggInnerOpts)) : [];
         rejectOuterOwnedAggregate(fnName, [...boundArgs, ...(filterExpr ? [filterExpr] : []), ...orderBy.map((o) => o.expr)]);
         if (!opts.allowAgg || !opts.aggCollector) {
-          throw new SqlError(`misuse of aggregate function ${fnName}()`);
+          throw new SqlError(`misuse of aggregate: ${node.name.name}()`);
         }
         const collation = boundArgs.length > 0 ? exprCollation(boundArgs[0]!) : "BINARY";
         const call: BoundAggCall = {
@@ -1391,7 +1421,12 @@ function bindInRhs(
 ): BoundExpr {
   const left = row[0]!;
   if (rhsNode.type === "paren_expr") {
-    const inner = rhsNode.expr;
+    let inner = rhsNode.expr;
+    if (inner.type === "list_expr" && inner.items.length === 1) {
+      // 副問い合わせだけが並んだ `IN ((SELECT …))` は、`IN (SELECT …)` と同じ。
+      const only = unwrapParens(inner.items[0]);
+      if (only.type === "paren_expr" && only.expr.type !== "list_expr") inner = only.expr;
+    }
     if (inner.type === "select_stmt" || inner.type === "compound_select_stmt") {
       const subPlan = state.hooks.bindQueryNode(inner, state, [scope, ...scope.outerScopes]);
       if (row.length > 1) return inRowSubquery(row, subPlan, negated);
