@@ -125,7 +125,7 @@ describe("Q3b: 自動 Split の筋書き", () => {
     });
   });
 
-  it("履歴だけで閾値を超える Region と、1 行だけの大きい Region は望まない", async () => {
+  it("履歴だけで閾値を超える Region と、エントリが 1 つだけの Region は望まない", async () => {
     await scenario(undefined, async (c, engine) => {
       // 生きた行 120 KiB は下限 (160 KiB) に足りないが、未回収の WAL で物理の大きさは閾値を超える。
       await load(engine, 120);
@@ -136,12 +136,13 @@ describe("Q3b: 自動 Split の筋書き", () => {
       expect(c.metaAlarmAt).toBeNull();
     });
     await scenario(undefined, async (c, engine) => {
-      await load(engine, 1, 400 * KIB);
-      expect(c.region("r0").storageStats().databaseBytes!).toBeGreaterThanOrEqual(T);
+      // TOAST にならない大きさの 1 行。エントリが 1 つなので、内側のキーが無い。
+      await load(engine, 1, 40 * KIB);
       const s = await scanRegionStats(c.rpc, "r0");
-      // TOAST のチャンクの間には分割キーがあるので、1 行でも割れる。行の本体だけなら内側のキーは無い。
-      if (s.overflowChunks < 2) expect(await c.wishSplit("r0")).toMatchObject({ wished: false, refusal: "no interior split key" });
-      else expect(s.suggestedSplitKey).not.toBeNull();
+      expect([s.liveRows, s.overflowChunks, s.suggestedSplitKey]).toEqual([1, 0, null]);
+      await drive(c, 30_000, { maintain: true, stepMs: 5_000 });
+      expect(routes(c)).toEqual(["r0"]);
+      expect(c.metaAlarmAt).toBeNull();
     });
   });
 
@@ -260,6 +261,64 @@ describe("Q3b: 分割キーは slot の境に置く", () => {
     });
   });
 
+  it("大きさのほとんどが TOAST にある Region は、TOAST を合わせた大きさの真ん中で分かれる (小さい行の真ん中ではない)", async () => {
+    await scenario(undefined, async (c, engine) => {
+      // 小さい行 60 個 (合わせて 6 KiB ほど) と、TOAST に出る大きい行 6 個 (それぞれ 100 KiB)。
+      await engine.execute("CREATE TABLE doc (id INTEGER PRIMARY KEY, body BLOB)");
+      for (let i = 1; i <= 60; i++) await engine.execute("INSERT INTO doc (id, body) VALUES (?, ?)", [sqlInt(i), sqlBlob(blob(100, i))]);
+      for (let i = 1; i <= 6; i++) await engine.execute("INSERT INTO doc (id, body) VALUES (?, ?)", [sqlInt(1_000 + i), sqlBlob(blob(100 * KIB, i))]);
+      const before = await scanRegionStats(c.rpc, "r0");
+      expect(before.overflowBytes).toBeGreaterThan(20 * before.liveBytes);
+      const t = await tableId(c, "doc");
+      // 勧められたキーで 1 度分ける。どちらの子にも、行と TOAST を合わせた大きさの 10% 以上がある。境目は slot の頭。
+      expect(isMidSlotBoundary(before.suggestedSplitKey!, t)).toBeNull();
+      const { left, right } = await c.splitter().splitRegion("r0", before.suggestedSplitKey!);
+      const sizes = await Promise.all([left, right].map(async (r) => {
+        const s = await scanRegionStats(c.rpc, r.regionId);
+        return s.liveBytes + s.overflowBytes;
+      }));
+      expect(Math.min(...sizes) / (sizes[0]! + sizes[1]!)).toBeGreaterThanOrEqual(0.3);
+      // その後は自動で割れ続ける。境目は slot の途中にならず、何も失わない。
+      await drive(c, 30_000, { maintain: true });
+      expect(routes(c).length).toBeGreaterThanOrEqual(3);
+      expect(refusing(c)).toEqual([]);
+      expect(midSlot(c, t)).toEqual([]);
+      const rows = (await new SqlEngine(c.newWorker()).execute("SELECT count(*), sum(length(body)) FROM doc")).rows[0]!;
+      expect(rows.map((v) => Number((v as { value: bigint }).value))).toEqual([66, 60 * 100 + 6 * 100 * KIB]);
+    });
+  });
+
+  it("1 行の TOAST のチャンクの間に境目が来ても、その行は元の通りに読め、書き換えられる", async () => {
+    await scenario(undefined, async (c, engine) => {
+      // 3 MiB の 1 行。チャンクは 6 つで、行の本体と同じ slot にある。境目は、チャンクの間にしか置けない。
+      await engine.execute("CREATE TABLE big (id INTEGER PRIMARY KEY, body BLOB)");
+      const body = blob(3 * 1024 * KIB, 5);
+      await engine.execute("INSERT INTO big (id, body) VALUES (1, ?)", [sqlBlob(body)]);
+      const t = await tableId(c, "big");
+      const s = await scanRegionStats(c.rpc, "r0");
+      expect(s.liveRows).toBe(1);
+      expect(s.overflowChunks).toBeGreaterThanOrEqual(2);
+      expect(isMidSlotBoundary(s.suggestedSplitKey!, t)).not.toBeNull();
+      await drive(c, 20_000, { maintain: true });
+      expect(routes(c).length).toBeGreaterThanOrEqual(2);
+      expect(midSlot(c, t).length).toBeGreaterThanOrEqual(1);
+      expect(refusing(c)).toEqual([]);
+      // 行の本体と、そのチャンクの一部が、別の Region にある。
+      const chunks = await Promise.all(routes(c).map(async (id) => (await scanRegionStats(c.rpc, id)).overflowChunks));
+      expect(chunks.filter((n) => n > 0).length).toBeGreaterThanOrEqual(2);
+      const fresh = new SqlEngine(c.newWorker());
+      const read = async () => ((await fresh.execute("SELECT body FROM big WHERE id = 1")).rows[0]![0] as { value: Uint8Array }).value;
+      expect(Buffer.compare(await read(), body)).toBe(0);
+      // 押し下げは使わないが、条件つきの集約も同じ答えになる。
+      expect((await fresh.execute("SELECT count(*) FROM big WHERE length(body) = ?", [sqlInt(body.length)])).rows[0]![0]).toMatchObject({ value: 1n });
+      const next = blob(2 * 1024 * KIB + 17, 9);
+      await fresh.execute("UPDATE big SET body = ? WHERE id = 1", [sqlBlob(next)]);
+      expect(Buffer.compare(await read(), next)).toBe(0);
+      await fresh.execute("DELETE FROM big WHERE id = 1");
+      expect((await fresh.execute("SELECT count(*) FROM big")).rows[0]![0]).toMatchObject({ value: 0n });
+    });
+  });
+
   it("生きた行が全て 1 つの slot にある Region だけは、slot の途中で分ける (文書化した制限。答えは変わらない)", async () => {
     await scenario(undefined, async (c, engine) => {
       // 主キーの先頭の列が同じ行は、同じ slot に入る。
@@ -319,6 +378,82 @@ describe("Q3b: アラームの実行がどの境目で消えても、次のア�
     for (const p of ["meta:reserveSplit", "region:exportSnapshotPage", "r2:put", "region:installSnapshotPage", "region:beginDrain", "region:freeze", "region:inheritClockFloor", "meta:commitSplit", "region:retireDeleteAll", "meta:markSplitDelivered"])
       expect([...seen], p).toContain(p);
   }, 180_000);
+});
+
+describe("Q3b: 利用者から見た自動 Split", () => {
+  it("分割のどの時点で CREATE TABLE が届いても、15 秒の予算の中で終わる (Drain の前なら Split が譲り、後なら切替だけを待つ)", async () => {
+    const points = await scenario(undefined, async (c, engine) => {
+      await load(engine, 200);
+      await maintainAll(c);
+      let n = 0;
+      await drive(c, 2_000, { lose: (_point, i) => ((n = i + 1), false) });
+      return n;
+    });
+    const outcomes = { yielded: 0, committed: 0, blocked: 0 };
+    let slowest = 0;
+    for (let k = 0; k < points; k++) {
+      await scenario(undefined, async (c, engine) => {
+        await load(engine, 200);
+        await maintainAll(c);
+        const ddl = new SqlEngine(c.newWorker());
+        let sent: { done: Promise<number>; point: string } | undefined;
+        const fired = await c.fireMetaAlarm((point, i) => {
+          if (i === k && !sent) {
+            const at = c.rt.now();
+            sent = { point, done: ddl.execute("CREATE TABLE during_split (id INTEGER PRIMARY KEY, v TEXT)").then(() => c.rt.now() - at) };
+          }
+          return false;
+        });
+        expect(sent, `k=${k}`).toBeDefined();
+        const took = await sent!.done;
+        slowest = Math.max(slowest, took);
+        expect(took, `k=${k} ${sent!.point}`).toBeLessThan(15_000);
+        const job = fired && fired !== "lost" ? fired.splits.job : undefined;
+        if (job?.outcome === "committed") outcomes.committed++;
+        else if (job?.yielded) outcomes.yielded++;
+        else outcomes.blocked++;
+        expect(refusing(c), `k=${k} ${sent!.point}`).toEqual([]);
+        // 譲った Split は、待ちの後にやり直して終わる。
+        await drive(c, 5 * 60_000);
+        expect(routes(c), `k=${k} ${sent!.point}`).toHaveLength(2);
+        expect(await count(engine)).toBe(200);
+        expect((await engine.execute("SELECT count(*) FROM during_split")).rows).toHaveLength(1);
+      });
+    }
+    // 空の検査でないこと: 譲った回も、切替を待った回もある。
+    expect(outcomes.yielded).toBeGreaterThan(10);
+    expect(outcomes.committed).toBeGreaterThan(5);
+    if (process.env.STATS) console.log("create table during an automatic split", points, JSON.stringify(outcomes), "slowest ms", slowest);
+  }, 180_000);
+
+  it("自動 Split をまたいで開いたままの対話的な取引は、確定できる。読んだ行を他の取引が変えていれば、普通の競合になる", async () => {
+    await scenario(undefined, async (c, engine) => {
+      await load(engine, 200);
+      await maintainAll(c);
+      const int = (v: SqlValue | undefined) => Number((v as { value: bigint }).value);
+      // 要求をまたぐ取引。分割の前に読み、書く。
+      const tx = new SqlEngine(c.newWorker());
+      await tx.execute("BEGIN");
+      expect(int((await tx.execute("SELECT count(*) FROM t WHERE id <= 50")).rows[0]![0])).toBe(50);
+      await tx.execute("UPDATE t SET v = x'aa' WHERE id = 7");
+      await tx.execute("INSERT INTO t (id, v) VALUES (1001, x'bb')");
+      const fired = await drive(c, 5_000);
+      expect(jobs(fired).map((j) => j.outcome)).toEqual(["committed"]);
+      expect(routes(c)).toHaveLength(2);
+      // 分割の後に確定する。親はもう無く、書込は子へ届け直される。
+      await tx.execute("COMMIT");
+      expect(await count(engine)).toBe(201);
+      expect(int((await engine.execute("SELECT length(v) FROM t WHERE id = 7")).rows[0]![0])).toBe(1);
+
+      // 読んだ行を、分割の間に他の取引が変えた場合。
+      const loser = new SqlEngine(c.newWorker());
+      await loser.execute("BEGIN");
+      await loser.execute("SELECT v FROM t WHERE id = 9");
+      await engine.execute("UPDATE t SET v = x'cc' WHERE id = 9");
+      await loser.execute("UPDATE t SET v = x'dd' WHERE id = 9");
+      await expect(loser.execute("COMMIT")).rejects.toBeInstanceOf(ConflictError);
+    });
+  });
 });
 
 describe("Q3b の故障スイッチ", () => {
@@ -479,6 +614,22 @@ describe("Q3b の故障スイッチ", () => {
       return c.meta.splitRequest("op")!.tries;
     });
     expect(tries).toBe(on ? 2 : 1);
+  });
+
+  it.each([false, true])("splitAtFirstKey=%s → childrenSmaller: 分割で、どちらの子も親より小さくなる (空の子ができない)", async (on) => {
+    const smallest = await scenario({ splitAtFirstKey: on }, async (c, engine) => {
+      await load(engine, 200);
+      await maintainAll(c);
+      const fired = await c.fireMetaAlarm();
+      expect(fired && fired !== "lost" ? fired.splits.job?.outcome : undefined).toBe("committed");
+      expect(routes(c)).toHaveLength(2);
+      expect(refusing(c)).toEqual([]);
+      expect(await count(engine)).toBe(200);
+      const rows = await Promise.all(routes(c).map(async (id) => (await scanRegionStats(c.rpc, id)).liveRows));
+      return Math.min(...rows);
+    });
+    if (on) expect(smallest).toBe(0);
+    else expect(smallest).toBeGreaterThanOrEqual(20);
   });
 
   it.each([false, true])("wishOnTotalOnly=%s → noSplitBelowFloor: 履歴だけで閾値を超える Region は分割しない", async (on) => {

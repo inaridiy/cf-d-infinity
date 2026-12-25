@@ -13,6 +13,7 @@
 // 途中に無く、表の走査が Coprocessor に渡ること。行はセッションごとに分かれているので、セッションをまたぐ順序は結果に効かない。
 //
 // seed は AUTO_SPLIT_SEEDS=1,2,... で差し替えられる。`STATS=1` で、種ごとの分割・譲り・消失・冷却の数を表示する。
+// `AUTO_SPLIT_OFF=1` は、同じ負荷を自動 Split なしで流す対照 (利用者に見えたやり直しの数を比べる)。
 
 import { describe, expect, it } from "vitest";
 import { isMidSlotBoundary } from "../src/codec/key";
@@ -32,6 +33,7 @@ const THRESHOLD = 24 * 1024;
 const DELAYS_MS = [40, 150];
 const WRITERS = 4;
 const OPS = 70;
+const OFF = !!process.env.AUTO_SPLIT_OFF;
 
 async function chaos(seed: number, faults?: Faults) {
   const { c } = cluster({
@@ -51,7 +53,8 @@ async function chaos(seed: number, faults?: Faults) {
     intentTtlMs: 400,
     split: { catchUpLag: 2, drainGraceMs: 30, snapshotPageBytes: seed % 2 ? 4_000 : undefined },
     autoSplit: {
-      thresholdBytes: THRESHOLD,
+      // 対照の回は、閾値 0 (望まない)。アラームと保守は同じように回る。
+      thresholdBytes: OFF ? 0 : THRESHOLD,
       alarm: { recoveryDelayMs: 40, intervalMs: 10 },
       timing: { retryDelaysMs: DELAYS_MS, cooldownMs: 1_500, blockedRecheckMs: 25, ddlWaitingTtlMs: 300 },
     },
@@ -62,6 +65,9 @@ async function chaos(seed: number, faults?: Faults) {
   const violations: string[] = [];
   const stats = {
     commits: 0, ddl: 0, ctas: 0, rebuilds: 0, indexBuilds: 0,
+    // 利用者 (試験の書き手) に見えた、やり直せる誤りの数。自動確定の文はエンジンが自分でやり直すので、ここに出るのは、その予算を
+    // 超えたものだけ。要求をまたぐ取引は、利用者がやり直す。
+    statementRetries: 0, txnRetries: 0,
     committed: 0, aborted: 0, yielded: 0, lost: 0, blocked: 0, dropped: 0, cooled: 0, maxTries: 0, regions: 1,
   };
   let stop = false;
@@ -74,7 +80,7 @@ async function chaos(seed: number, faults?: Faults) {
   };
   /** D∞ で成功した文を、同じ順に SQLite にも流す。 */
   const both = async (e: SqlEngine, sql: string, params: readonly SqlValue[] = []) => {
-    await retry(c, rng, () => e.run(sql, params));
+    await retry(c, rng, () => e.run(sql, params), () => stats.statementRetries++);
     oracle.run(sql, params);
   };
   const text = (n: number, bytes: number) => `row ${n} `.padEnd(bytes, String.fromCharCode(97 + (n % 26)));
@@ -123,7 +129,7 @@ async function chaos(seed: number, faults?: Faults) {
             await retry(c, rng, () => inTxn(e, async () => {
               await e.run("INSERT INTO a (id, s, n, tag, body) VALUES (?, ?, ?, ?, ?)", params);
               await e.run("INSERT INTO b (s, k, v, note) VALUES (?, ?, 1, 'txn') ON CONFLICT (s, k) DO UPDATE SET v = v + 10", [sqlInt(w), k]);
-            }));
+            }), () => stats.txnRetries++);
             oracle.run("INSERT INTO a (id, s, n, tag, body) VALUES (?, ?, ?, ?, ?)", params);
             oracle.run("INSERT INTO b (s, k, v, note) VALUES (?, ?, 1, 'txn') ON CONFLICT (s, k) DO UPDATE SET v = v + 10", [sqlInt(w), k]);
             mine.push(id);
@@ -152,7 +158,7 @@ async function chaos(seed: number, faults?: Faults) {
               "DROP TABLE m",
               "ALTER TABLE __new_m RENAME TO m",
             ];
-            await retry(c, rng, () => inTxn(e, async () => { for (const sql of steps) await e.run(sql); }));
+            await retry(c, rng, () => inTxn(e, async () => { for (const sql of steps) await e.run(sql); }), () => stats.txnRetries++);
             for (const sql of steps) oracle.run(sql);
             stats.rebuilds++;
           } else if (kind === 2 && n > 2) {
@@ -217,12 +223,14 @@ async function chaos(seed: number, faults?: Faults) {
 
       // 静まった後。アラームを消さずに鳴らし、保守も回して、残った希望と片付けを終わらせる。
       const refusing = () => c.meta.routes().filter((r) => c.region(r.regionId).lifecycle !== "active").map((r) => r.regionId);
-      for (let i = 0; i < 600; i++) {
+      // 「何も残っていない」が続けて 5 回になるまで回す。分割が終わった直後の子は、次の保守で初めて大きさを調べる。
+      for (let i = 0, quiet = 0; i < 800 && quiet < 5; i++) {
         await sleep(c.rt, 25);
         for (const { regionId } of c.meta.routes()) await c.maintain(regionId, { sst: false, retentionMs: 60_000, pins: [] });
         await fire(false);
         const open = c.meta.splitWishes().filter((w) => w.state !== "dropped");
-        if (i > 20 && !c.meta.unfinishedSplits().length && !refusing().length && !open.length && !c.meta.activeOnlineDdl() && c.metaAlarmAt === null) break;
+        const idle = !c.meta.unfinishedSplits().length && !refusing().length && !open.length && !c.meta.activeOnlineDdl() && c.metaAlarmAt === null;
+        quiet = idle ? quiet + 1 : 0;
       }
       stats.regions = c.meta.routes().length;
       if (process.env.STATS === "2")
@@ -289,8 +297,8 @@ describe("自動 Split の混沌試験", () => {
     if (process.env.STATS) console.log("auto-split-chaos", seed, JSON.stringify(stats));
     expect(violations).toEqual([]);
     // 空の検査でないこと: 何度も割れ、DDL も索引の作成も進んでいる。
-    expect(stats.regions).toBeGreaterThanOrEqual(3);
-    expect(stats.committed).toBeGreaterThanOrEqual(2);
+    if (!OFF) expect(stats.regions).toBeGreaterThanOrEqual(3);
+    if (!OFF) expect(stats.committed).toBeGreaterThanOrEqual(2);
     expect(stats.commits).toBe(WRITERS * OPS);
     expect(stats.ddl + stats.indexBuilds).toBeGreaterThan(5);
     expect(stats.indexBuilds).toBeGreaterThan(1);

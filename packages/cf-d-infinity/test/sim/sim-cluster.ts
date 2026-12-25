@@ -222,6 +222,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   /** いまの呼び出しが、アラームの実行の中からのものか。同じ時に走る他の要求 (ensureArmed) は、アラームと一緒には消えない。 */
   private readonly inAlarm = new AsyncLocalStorage<boolean>();
   private alarmPoints = 0;
+  private alarmRunning = false;
   private loseAlarmAt?: (point: string, n: number) => boolean;
   private readonly wishState = new Map<string, Map<string, number>>();
 
@@ -410,8 +411,9 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       faults: this.opts.faults,
       ...(this.opts.autoSplit?.timing ? { splitTiming: this.opts.autoSplit.timing } : {}),
     });
-    // アラームの側のメモリ (予約の写し、DDL の進み具合の指紋) も消える。
+    // アラームの側のメモリ (DDL の進み具合の指紋) も消える。鳴っている最中のアラームの実行も、DO と一緒に消える。
     this.mux = undefined;
+    if (this.alarmRunning && this.alarmLost === null) this.alarmLost = "restart meta";
   }
 
   // ---- 自動 Split (Q3b) ----
@@ -483,7 +485,9 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
    * (実行の中の何番目の、どの呼び出しか)。消えた回は "lost" を返し、DO のアラームと同じく、少し後にもう一度鳴る。
    */
   async fireMetaAlarm(lose?: (point: string, n: number) => boolean): Promise<MetaAlarmReport | "lost" | null> {
-    if (this.metaAlarmAt === null || this.metaAlarmAt > this.rt.now()) return null;
+    // 同じ DO のアラームは重ならない。前の実行が終わるまで、次は鳴らない。
+    if (this.alarmRunning || this.metaAlarmAt === null || this.metaAlarmAt > this.rt.now()) return null;
+    this.alarmRunning = true;
     this.metaAlarmAt = null;
     this.alarmLost = null;
     this.alarmPoints = 0;
@@ -499,6 +503,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     } finally {
       this.alarmLost = null;
       this.loseAlarmAt = undefined;
+      this.alarmRunning = false;
     }
   }
   /** Region の保守の「大きくなっていれば分割を望む」。本番の RegionMaintenance と同じ関数を使う。 */
