@@ -341,6 +341,7 @@ export function resultColumnName(node: Node, bound: BoundExpr, scope: BindScope)
     if (hit) return hit.origColName;
     if (ROWID_ALIASES.has(folded)) return "rowid";
   }
+  // FULL JOIN の USING で 1 つになった列は coalesce() なので、SQLite でも書いたままの文面が名前になる。
   return defaultColumnNameForAst(node);
 }
 
@@ -498,7 +499,11 @@ export interface ScopeColumn {
   /** FTS5 表のユーザ列の 0 始まり列位置。 */
   readonly ftsColumnIndex?: number;
   /** `LEFT JOIN` 右側の NULL 補完対象なら true (`WHERE ... MATCH` を拒否)。 */
-  readonly nullableFromLeftJoin?: boolean;
+  readonly nullableFromOuterJoin?: boolean;
+  /** USING / NATURAL で左の同じ名前の列と 1 つになった列。値は、修飾のない名前がどちらの列になるか (`mergedColumns`)。 */
+  readonly using?: "left" | "right" | "full";
+  /** この列の表の右側に RIGHT か FULL の結合がある (`*` を開くときに使う)。 */
+  readonly leftOfRightJoin?: boolean;
 }
 
 export interface RowidSource {
@@ -667,6 +672,49 @@ export interface ResolvedScopeColumn {
   readonly depth: number;
 }
 
+/**
+ * スコープ 1 つの中で名前に当たる列 (SQLite の lookupName)。USING / NATURAL で 1 つになった列は、INNER / LEFT なら左、
+ * RIGHT なら右、FULL なら両方 (値は coalesce) になる。それ以外で 2 つ以上に当たれば曖昧。同じ名前の表が 2 つあるときの
+ * `表.列` も同じ規則で決まる。
+ */
+export function mergedColumns(
+  sc: BindScope,
+  foldedCol: string,
+  foldedTable: string | undefined,
+): { readonly columns: ScopeColumn[]; readonly ambiguous: boolean } {
+  let columns: ScopeColumn[] = [];
+  let ambiguous = false;
+  for (const c of sc.columns) {
+    if (c.colName !== foldedCol) continue;
+    if (foldedTable === undefined ? c.qualifiedOnly : c.tableAlias !== foldedTable) continue;
+    if (columns.length > 0) {
+      if (c.using === undefined) ambiguous = true;
+      else if (c.using === "left") continue;
+      else if (c.using === "right") {
+        columns = [];
+        ambiguous = false;
+      }
+    }
+    columns.push(c);
+  }
+  return { columns, ambiguous };
+}
+
+/** `mergedColumns` の列を読む式。2 つ以上なら coalesce になる。 */
+export function mergedExpr(columns: readonly ScopeColumn[], depth: number): BoundExpr {
+  const refs = columns.map(
+    (m): BoundExpr => ({
+      kind: "col",
+      index: m.index,
+      affinity: m.affinity,
+      collation: m.collation,
+      name: m.origColName,
+      ...(depth > 0 ? { outerDepth: depth } : {}),
+    }),
+  );
+  return refs.length === 1 ? refs[0]! : { kind: "func", name: "coalesce", args: refs };
+}
+
 export function resolveScopeColumnInScope(
   tableQual: string | undefined,
   colName: string,
@@ -675,23 +723,13 @@ export function resolveScopeColumnInScope(
   const foldedCol = asciiFold(colName);
   const foldedTable = tableQual !== undefined ? asciiFold(tableQual) : undefined;
   const search = (sc: BindScope, depth: number): ResolvedScopeColumn | null => {
-    const matches: ScopeColumn[] = [];
-    for (const c of sc.columns) {
-      if (c.colName !== foldedCol) continue;
-      if (foldedTable === undefined) {
-        if (c.qualifiedOnly) continue;
-      } else if (c.tableAlias !== foldedTable) {
-        continue;
-      }
-      matches.push(c);
-    }
-    if (matches.length === 1) return { col: matches[0]!, depth };
-    if (matches.length > 1) {
+    const { columns, ambiguous } = mergedColumns(sc, foldedCol, foldedTable);
+    if (ambiguous) {
       throw new SqlError(
         `ambiguous column name: ${tableQual ? `${tableQual}.${colName}` : colName}`,
       );
     }
-    return null;
+    return columns.length > 0 ? { col: columns[0]!, depth } : null;
   };
   const local = search(scope, 0);
   if (local) return local;
@@ -730,32 +768,13 @@ export function resolveIdentifierInScope(
   const foldedTable = tableQual !== undefined ? asciiFold(tableQual) : undefined;
 
   const searchOneScope = (sc: BindScope, depth: number): BoundExpr | null => {
-    const matches: ScopeColumn[] = [];
-    for (const c of sc.columns) {
-      if (c.colName !== foldedCol) continue;
-      if (foldedTable === undefined) {
-        if (c.qualifiedOnly) continue;
-      } else {
-        if (c.tableAlias !== foldedTable) continue;
-      }
-      matches.push(c);
-    }
-    if (matches.length === 1) {
-      const m = matches[0]!;
-      return {
-        kind: "col",
-        index: m.index,
-        affinity: m.affinity,
-        collation: m.collation,
-        name: m.origColName,
-        ...(depth > 0 ? { outerDepth: depth } : {}),
-      };
-    }
-    if (matches.length > 1) {
+    const { columns, ambiguous } = mergedColumns(sc, foldedCol, foldedTable);
+    if (ambiguous) {
       throw new SqlError(
         `ambiguous column name: ${tableQual ? `${tableQual}.${colName}` : colName}`,
       );
     }
+    if (columns.length > 0) return mergedExpr(columns, depth);
 
     if (ROWID_ALIASES.has(foldedCol)) {
       const rowidMatches = sc.rowidSources.filter((rs) => {

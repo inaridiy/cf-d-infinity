@@ -152,7 +152,8 @@ export interface WindowCall {
 }
 
 export type CompoundOp = "UNION" | "UNION ALL" | "INTERSECT" | "EXCEPT";
-export type JoinType = "INNER" | "LEFT" | "CROSS";
+/** RIGHT は左右を入れ替えた LEFT になる (binder-join.ts)。 */
+export type JoinType = "INNER" | "LEFT" | "CROSS" | "FULL";
 /**
  * 準結合の種類 (相関副問い合わせの非相関化で作る)。出力は左の行だけ。
  * - SEMI: 鍵の一致する右の行が 1 つでもあれば左の行を 1 回出す (EXISTS / IN)。
@@ -470,7 +471,7 @@ export type PhysicalPlan =
     }
   | {
       readonly kind: "hash_join";
-      readonly joinType: "INNER" | "LEFT" | SemiJoinType;
+      readonly joinType: "INNER" | "LEFT" | "FULL" | SemiJoinType;
       /** true なら左の最初の行を読んでから右を作る (左が空なら右を評価しない)。 */
       readonly lazyBuild?: boolean;
       readonly left: PhysicalPlan;

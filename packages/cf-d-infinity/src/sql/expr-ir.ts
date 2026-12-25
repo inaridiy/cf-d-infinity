@@ -127,7 +127,13 @@ export type BoundExpr =
       readonly targetType: string;
       readonly targetAffinity: Affinity;
     }
-  | { readonly kind: "func"; readonly name: string; readonly args: readonly BoundExpr[] }
+  | {
+      readonly kind: "func";
+      readonly name: string;
+      readonly args: readonly BoundExpr[];
+      /** USING の比較の中の、前の USING で 1 つになった列 (coalesce)。親和性と照合は最初の引数のもの (SQLITE_AFF_DEFER)。 */
+      readonly usingColumn?: boolean;
+    }
   | {
       readonly kind: "scalar_subquery";
       readonly query: LogicalPlan;
@@ -400,6 +406,8 @@ export function exprAffinity(expr: BoundExpr): Affinity | null {
       return exprAffinity(expr.expr);
     case "scalar_subquery":
       return expr.outputAffinity;
+    case "func":
+      return expr.usingColumn ? exprAffinity(expr.args[0]!) : null;
     default:
       return null;
   }
@@ -515,6 +523,8 @@ export function exprCollationInfo(expr: BoundExpr): CollationInfo | null {
     case "scalar_subquery":
     case "exists_subquery":
       return null;
+    case "func":
+      return expr.usingColumn ? exprCollationInfo(expr.args[0]!) : findExplicitCollation(expr);
     default:
       return findExplicitCollation(expr);
   }

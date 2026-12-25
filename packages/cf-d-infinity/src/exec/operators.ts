@@ -1732,6 +1732,8 @@ class HashBuild {
   readonly hashTable = new Map<string, HashBuildEntry[]>();
   /** ANTI_NULL_AWARE: 相関の鍵だけで引く表 (IN 値が NULL の行も含む)。 */
   readonly corrTable = new Map<string, HashBuildEntry[]>();
+  /** FULL: 鍵が NULL で表に入らない行も含む、右の全部の行。 */
+  readonly all: HashBuildEntry[] = [];
 }
 
 class HashJoinOperator implements BatchOperator {
@@ -1746,6 +1748,9 @@ class HashJoinOperator implements BatchOperator {
   private readonly ctx: EvalContext;
   private readonly maxBytes: number;
   private readonly semi: boolean;
+  /** FULL: 左のどれかの行と一致した右の行。左を読み切ったら、残りを左を NULL にして出す。 */
+  private readonly matchedRight = new Set<HashBuildEntry>();
+  private rightEmitted = false;
   /** lazyBuild で先に読んだ左の 1 バッチ。 */
   private pendingLeft: Batch | null = null;
 
@@ -1768,6 +1773,8 @@ class HashJoinOperator implements BatchOperator {
     this.built = kept !== undefined;
     this.outBuf = [];
     this.outCursor = 0;
+    this.matchedRight.clear();
+    this.rightEmitted = false;
     this.pendingLeft = null;
     await this.leftOp.open();
     await this.rightOp.open();
@@ -1816,9 +1823,13 @@ class HashJoinOperator implements BatchOperator {
           const aff = this.plan.keyAffinities[i]!;
           normKeys[i] = coerceHashJoinSide(v, aff.right, aff.left);
         }
-        // 相関の鍵が NULL の行はどの左の行とも一致しない (`=` が NULL)。
-        if (corrNull) continue;
+        // 鍵が NULL の行はどの左の行とも一致しない (`=` が NULL)。
+        if (corrNull) {
+          if (this.plan.joinType === "FULL") this.build.all.push({ row: rRow, keys: [], inNull: false });
+          continue;
+        }
         const entry: HashBuildEntry = { row: keepRows ? rRow : null, keys: rawKeys, inNull };
+        if (this.plan.joinType === "FULL") this.build.all.push(entry);
         if (!keepRows) charge(estimateRowBytes(rawKeys));
         if (nullAware) {
           const cKey = tupleHashKey(normKeys.slice(0, corrLen), this.plan.keyCollations.slice(0, corrLen));
@@ -1915,6 +1926,7 @@ class HashJoinOperator implements BatchOperator {
                 if (ok !== true) continue;
               }
               matchedAny = true;
+              if (joinType === "FULL") this.matchedRight.add(cand);
               if (this.semi) break;
               this.outBuf.push(combined);
             }
@@ -1924,10 +1936,15 @@ class HashJoinOperator implements BatchOperator {
           if (matchedAny) this.outBuf.push(lRow);
         } else if (joinType === "ANTI") {
           if (!matchedAny) this.outBuf.push(lRow);
-        } else if (!matchedAny && joinType === "LEFT") {
+        } else if (!matchedAny && (joinType === "LEFT" || joinType === "FULL")) {
           this.outBuf.push([...lRow, ...nullRight]);
         }
       }
+    }
+    if (joinType === "FULL" && !this.rightEmitted && this.outBuf.length - this.outCursor < DEFAULT_BATCH_SIZE) {
+      this.rightEmitted = true;
+      const nullLeft: SqlValue[] = Array.from({ length: this.plan.left.schema.length }, () => null);
+      for (const e of this.build.all) if (!this.matchedRight.has(e)) this.outBuf.push([...nullLeft, ...e.row!]);
     }
 
     const avail = this.outBuf.length - this.outCursor;
@@ -1968,6 +1985,9 @@ class HashJoinOperator implements BatchOperator {
 class NestedLoopJoinOperator implements BatchOperator {
   private rightRows: SqlValue[][] = [];
   private rightLoaded = false;
+  /** FULL: 左のどれかの行と一致した右の行。左を読み切ったら、残りを左を NULL にして出す。 */
+  private readonly matchedRight = new Set<SqlValue[]>();
+  private rightEmitted = false;
   private leftOp: BatchOperator;
   private rightOp: BatchOperator;
   private outBuf: SqlValue[][] = [];
@@ -1993,6 +2013,8 @@ class NestedLoopJoinOperator implements BatchOperator {
     const kept = this.shared?.get(this.plan) as SqlValue[][] | undefined;
     this.rightRows = kept ?? [];
     this.rightLoaded = kept !== undefined;
+    this.matchedRight.clear();
+    this.rightEmitted = false;
     this.outBuf = [];
     this.outCursor = 0;
     await this.leftOp.open();
@@ -2033,12 +2055,18 @@ class NestedLoopJoinOperator implements BatchOperator {
             if (ok !== true) continue;
           }
           matchedAny = true;
+          if (this.plan.joinType === "FULL") this.matchedRight.add(rRow);
           this.outBuf.push(combined);
         }
-        if (!matchedAny && this.plan.joinType === "LEFT") {
+        if (!matchedAny && (this.plan.joinType === "LEFT" || this.plan.joinType === "FULL")) {
           this.outBuf.push([...lRow, ...nullRight]);
         }
       }
+    }
+    if (this.plan.joinType === "FULL" && !this.rightEmitted && this.outBuf.length - this.outCursor < DEFAULT_BATCH_SIZE) {
+      this.rightEmitted = true;
+      const nullLeft: SqlValue[] = Array.from({ length: this.plan.left.schema.length }, () => null);
+      for (const r of this.rightRows) if (!this.matchedRight.has(r)) this.outBuf.push([...nullLeft, ...r]);
     }
 
     const avail = this.outBuf.length - this.outCursor;
