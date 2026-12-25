@@ -3,13 +3,18 @@
 // 1 Region から始め、割り続けながら、次を並行させる。
 // - 4 セッションの送金 (残高 2 行の更新と、AUTOINCREMENT の台帳への追記。台帳の TRIGGER が別の表を更新する)
 // - TOAST になる大きな値と生成列を持つ行の更新、FTS5 の表への追記と削除、WITHOUT ROWID の表への UPSERT
-// - 索引のオンラインの作成と削除の繰り返し、表を作って埋めて落とす繰り返し
+// - 主キーを宣言した rowid の表 item (PRIMARY KEY (code, part)) への UPSERT・rowid を明示した INSERT・鍵の先頭の列の書き換え・
+//   削除。主キーの項目は行と同じ slot に置かれる (src/codec/key.ts の placesRowsByRowid) が、rowid を明示した行と、code を書き換えた
+//   行は項目と行が別の slot になり、行の多い Region の中央で割るので、境目は slot の途中にも項目の並びの途中にも来る。
+//   TOAST の値も持つ
+// - 索引のオンラインの作成と削除の繰り返し (item の索引も)、表を作って埋めて落とす繰り返し
 // - 連続 Split、WAL のフラッシュ・.sst・GC、RPC の遅延・重複・応答喪失、Region と MetaDO の再起動
 // - でたらめな時刻のバックアップ。一部は進行役が途中で消え、同じ id で取り直す。一部は 2 つの進行役が同時に進める
 //
 // 終わった後、バックアップごとに、Region の数が違う新しいクラスタへ戻す。成功を返した確定を、確定時刻の順に、バックアップの
 // 時刻 T まで本物の SQLite に流し直し、全ての表・VIEW・索引で引いた答え・FTS5 の検索を比べる。戻したクラスタに書いて、
-// もう一度比べる。元のクラスタは、復元の前と後で変わっていてはならない。
+// もう一度比べる。元のクラスタは、復元の前と後で変わっていてはならない。答えとは別に、元のクラスタでも戻したクラスタでも、
+// どの索引の項目も行と 1 対 1 であることを、鍵の空間を直接読んで確かめる (指す行のない項目は、答えには現れない)。
 //
 // 違反は例外ではなく violations に集める。故障スイッチを入れると、同じ検査が違反を出すことも確かめる (規則 2)。
 // seed は BACKUP_SEEDS=1,2,... で差し替えられる。
@@ -26,6 +31,7 @@ import type { DistributedTxnClient } from "../src/txn/txn-client";
 import { sqlInt, sqlText, type SqlValue } from "../src/value";
 import { hexToBytes } from "../src/backup/format";
 import { compareStrictResults, SqliteOracle } from "./oracle/sqlite-oracle";
+import { indexDiff, keyPlacement } from "./sim/ddl-oracles";
 import { show } from "./sim/diff-world";
 import { SimCluster, type Faults } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
@@ -47,13 +53,19 @@ const SCHEMA = [
   "CREATE VIRTUAL TABLE docs USING fts5(body)",
   "CREATE VIEW rich AS SELECT id, balance, twice FROM acct WHERE balance >= 1000",
   "CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID",
+  "CREATE TABLE item (code TEXT, part INTEGER, qty INTEGER NOT NULL, memo TEXT, PRIMARY KEY (code, part))",
 ];
 /** 途中で作ったり外したりする索引。あるかどうかは、戻したカタログに合わせる。 */
 const OPTIONAL_INDEXES: Record<string, string> = {
   acct_bal: "CREATE INDEX IF NOT EXISTS acct_bal ON acct (balance)",
   journal_src: "CREATE INDEX IF NOT EXISTS journal_src ON journal (src)",
+  // TOAST の行を持つ、宣言した主キーの表への索引の作成 (backfill)。
+  item_qty: "CREATE INDEX IF NOT EXISTS item_qty ON item (qty)",
 };
 const WORDS = ["alpha", "beta", "gamma", "delta", "omega"];
+const CODES = ["c0", "c1", "c2", "c3", "c4", "c5"];
+/** 明示する rowid の上端。ここから下げていく (増やしていくと、明示した最大の値の次から続く自動採番と重なる)。 */
+const EXPLICIT_ROWID = 9_000_000_000_000_000;
 
 type Stmt = readonly [sql: string, params: readonly SqlValue[], table?: string];
 interface Commit {
@@ -115,7 +127,11 @@ async function chaos(seed: number, opts: { faults?: Faults; backups?: number } =
   const commits: Commit[] = [];
   const scratches: Scratch[] = [];
   const taken: Taken[] = [];
-  const stats = { commits: 0, retries: 0, splits: 0, indexes: 0, scratch: 0, backups: 0, restarted: 0, concurrent: 0, parts: 0, maxRegions: 1 };
+  const stats = {
+    commits: 0, retries: 0, splits: 0, indexes: 0, scratch: 0, backups: 0, restarted: 0, concurrent: 0, parts: 0, maxRegions: 1,
+    // 表 item: rowid を明示した行、code を書き換えた行、TOAST の行、項目と行が別の Region にある行 (元のクラスタの最後)。
+    explicit: 0, moved: 0, big: 0, apart: 0, midSlot: 0,
+  };
 
   const open = new Set<{ readonly readTs: HlcBytes }>();
   const pins = () => [...open].map((tx) => tx.readTs).filter((ts) => compareHlc(ts, hlcZero) > 0);
@@ -187,7 +203,7 @@ async function chaos(seed: number, opts: { faults?: Faults; backups?: number } =
     await sleep(c.rt, ms);
     while (quiet) await sleep(c.rt, 5);
   };
-  let writers = SESSIONS + 3;
+  let writers = SESSIONS + 4;
   let ddlDone = false;
   let splitDone = false;
   let backupsDone = false;
@@ -254,6 +270,32 @@ async function chaos(seed: number, opts: { faults?: Faults; backups?: number } =
         if (rng.bool(0.2)) await auto(engine, "DELETE FROM kv WHERE k = ?", [key]);
         else await auto(engine, "INSERT INTO kv VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v", [key, sqlText("v" + k)]);
         await pace(rng.int(2, 14));
+      }
+    }).finally(() => writers--);
+
+  // 主キーを宣言した rowid の表。どの文も、流し直す SQLite で同じ行になる (自動の rowid の値は違ってよい。答えに出さない)。
+  const clerk = () =>
+    guard("clerk", async () => {
+      const engine = newEngine();
+      for (let k = 0; writing(k, 12); k++) {
+        const key = [sqlText(rng.pick(CODES)), sqlInt(BigInt(rng.int(0, 8)))];
+        const big = rng.bool(0.12);
+        const memo = sqlText(big ? String.fromCharCode(97 + rng.int(0, 26)).repeat(BIG + rng.int(0, 300)) : "m" + k);
+        const kind = rng.int(0, 8);
+        if (kind <= 3) {
+          await auto(engine, "INSERT INTO item (code, part, qty, memo) VALUES (?, ?, 1, ?) ON CONFLICT (code, part) DO UPDATE SET qty = qty + 1, memo = excluded.memo", [...key, memo]);
+          if (big) stats.big++;
+        } else if (kind === 4) {
+          // rowid を明示する。行の slot は rowid の下位の桁で決まるので、項目とは別の slot になる。
+          await auto(engine, "INSERT OR REPLACE INTO item (rowid, code, part, qty, memo) VALUES (?, ?, ?, 7, ?)", [sqlInt(BigInt(EXPLICIT_ROWID - k * 1_000)), ...key, memo]);
+          stats.explicit++;
+          if (big) stats.big++;
+        } else if (kind <= 6) {
+          // 鍵の先頭の列を書き換える。項目は新しい slot へ移り、行は元の slot に残る。行き先に行があれば、置き換える。
+          await auto(engine, "UPDATE OR REPLACE item SET code = ? WHERE code = ? AND part = ?", [sqlText(rng.pick(CODES)), ...key]);
+          stats.moved++;
+        } else await auto(engine, "DELETE FROM item WHERE code = ? AND part = ?", key);
+        await pace(rng.int(2, 12));
       }
     }).finally(() => writers--);
 
@@ -380,6 +422,21 @@ async function chaos(seed: number, opts: { faults?: Faults; backups?: number } =
     for (let src = 1; src <= ACCOUNTS; src++) await check("SELECT seq FROM journal WHERE src = ? ORDER BY seq", [sqlInt(BigInt(src))]);
     for (const [token] of oracle.run("SELECT token FROM journal").rows) await check("SELECT seq, amount FROM journal WHERE token = ?", [token!]);
     await check("SELECT k FROM kv WHERE k >= 'k3' ORDER BY k");
+    // 宣言した主キーの表: 全部の行、鍵の先頭の列の接頭辞、点、鍵の順の上位、二次索引。
+    await check("SELECT * FROM item ORDER BY code, part");
+    for (const code of CODES) await check("SELECT part, qty, length(memo) FROM item WHERE code = ? ORDER BY part", [sqlText(code)]);
+    await check("SELECT qty FROM item WHERE code = 'c2' AND part = 3");
+    await check("SELECT code, part FROM item ORDER BY code DESC, part DESC LIMIT 5");
+    await check("SELECT max(code), min(code), count(*) FROM item WHERE code > 'c1'");
+    for (const [qty] of oracle.run("SELECT DISTINCT qty FROM item").rows) await check("SELECT code, part FROM item WHERE qty = ? ORDER BY code, part", [qty!]);
+  };
+  /** どの索引の項目も、行と 1 対 1。SQL の答えではなく、鍵の空間を直接読む。 */
+  const physical = (cluster: SimCluster<V2CoprocessorPlan>, label: string) => {
+    for (const t of cluster.meta.getCatalog().tablesById.values())
+      for (const i of t.indexes) {
+        const d = indexDiff(cluster, t.name, i.name);
+        if (d.missing || d.orphans) violations.push(`${label}: index ${t.name}.${i.name}: missing=${d.missing} orphans=${d.orphans}`);
+      }
   };
   const replay = (oracle: SqliteOracle, upTo: HlcBytes | null, existing: ReadonlySet<string>) => {
     const ordered = commits.filter((x) => !upTo || compareHlc(x.ts, upTo) <= 0).sort((a, b) => compareHlc(a.ts, b.ts));
@@ -412,7 +469,7 @@ async function chaos(seed: number, opts: { faults?: Faults; backups?: number } =
 
     await c.run(Promise.all([
       ...Array.from({ length: SESSIONS }, (_, s) => transfer(s)),
-      noter(), librarian(), keeper(), schemer(), maintenance(), splitter(), backuper(),
+      noter(), librarian(), keeper(), clerk(), schemer(), maintenance(), splitter(), backuper(),
     ]));
     await c.run(c.splitter().recover());
     await c.rt.drain();
@@ -421,6 +478,9 @@ async function chaos(seed: number, opts: { faults?: Faults; backups?: number } =
     const whole = await newOracle(admin);
     replay(whole.oracle, null, whole.existing);
     await c.run(audit(admin, whole.oracle, "source", [...whole.existing]));
+    physical(c, "source");
+    const placed = keyPlacement(c, "item");
+    Object.assign(stats, { apart: placed.apart, midSlot: placed.midSlot });
     const stored = () => [...c.backups.objects].map(([key, data]) => `${key}:${data.length}`).sort().join("\n");
     const before = stored();
 
@@ -456,6 +516,7 @@ async function chaos(seed: number, opts: { faults?: Faults; backups?: number } =
           }
           replay(oracle, pinTs, existing);
           await target.run(audit(engine, oracle, label, [...existing]));
+          physical(target, label);
 
           // 戻したデータベースに書く。新しい確定は戻した行を上書きし、自動の番号は、戻した行とも消した行とも重ならない。
           const maxSeq = int(oracle.run("SELECT ifnull(max(seq), 0) FROM journal").rows[0]![0]);
@@ -472,8 +533,16 @@ async function chaos(seed: number, opts: { faults?: Faults; backups?: number } =
             const { lastInsertRowid } = await engine.run("INSERT INTO journal (token, src, dst, amount) VALUES (?, ?, ?, ?)", row);
             if (lastInsertRowid! <= maxSeq) violations.push(`${label}: AUTOINCREMENT handed out ${lastInsertRowid}, at most ${maxSeq} was in use`);
             oracle.run("INSERT INTO journal (seq, token, src, dst, amount) VALUES (?, ?, ?, ?, ?)", [sqlInt(lastInsertRowid!), ...row]);
+            // 宣言した主キーの表の自動の rowid は、戻した行のどれよりも後 (採番の位置も戻っている)。
+            const maxRowid = int((await engine.run("SELECT ifnull(max(rowid), 0) FROM item")).rows[0]![0]);
+            await both("UPDATE OR REPLACE item SET code = 'after' WHERE code = 'c3'");
+            await both("DELETE FROM item WHERE code = 'c4' AND part < 4");
+            const added = await engine.run("INSERT INTO item (code, part, qty, memo) VALUES ('after', 100, 1, ?)", [sqlText("y".repeat(BIG))]);
+            oracle.run("INSERT INTO item (code, part, qty, memo) VALUES ('after', 100, 1, ?)", [sqlText("y".repeat(BIG))]);
+            if (added.lastInsertRowid! <= maxRowid) violations.push(`${label}: item got rowid ${added.lastInsertRowid}, at most ${maxRowid} was in use`);
           })());
           await target.run(audit(engine, oracle, label + " after writes", [...existing]));
+          physical(target, label + " after writes");
         } finally {
           oracle.close();
         }
@@ -503,6 +572,8 @@ describe("書込・Split・オンライン DDL・DROP TABLE・再起動・応答
     expect(stats.splits).toBeGreaterThanOrEqual(3);
     expect(stats.indexes).toBeGreaterThanOrEqual(4);
     expect(stats.commits).toBeGreaterThan(60);
+    // 宣言した主キーの表: rowid を明示した行、鍵の先頭の列を書き換えた行、TOAST の行が流れている。
+    for (const what of ["explicit", "moved", "big"] as const) expect(stats[what], what).toBeGreaterThan(0);
   }, 240_000);
 });
 
@@ -529,5 +600,12 @@ describe("陰性対照: 故障スイッチを入れると、受け入れ試験�
       }
     }
     expect(caught).toBeDefined();
+  }, 240_000);
+
+  it("keyEntryDeleteLost: 宣言した主キーの余った項目を、鍵の空間を直接読む照合が、元のクラスタでも戻したクラスタでも見つける", async () => {
+    const { violations } = await chaos(1, { faults: { keyEntryDeleteLost: true } });
+    const orphans = (where: RegExp) => violations.some((v) => where.test(v) && /index item\.sqlite_autoindex_item_1: missing=\d+ orphans=[1-9]/.test(v));
+    expect(orphans(/^source: /)).toBe(true);
+    expect(orphans(/^b\d+ into \d+ regions: /)).toBe(true);
   }, 240_000);
 });

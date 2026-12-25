@@ -2,6 +2,9 @@
 //
 // 1 Region から始め、次を全て並行させる。
 // - 4 セッションの DML (INSERT・UPDATE・DELETE・索引を使う範囲の UPDATE・2 つの表にまたがる取引)。行はセッションごとに分かれる
+// - 主キーを宣言した rowid の表 h (PRIMARY KEY (grp, k))。主キーの項目は行と同じ slot に置かれる (src/codec/key.ts の
+//   placesRowsByRowid)。セッションごとに grp が 1 つなので、項目も行も 1 つの slot に集まり、その slot の途中で割れる。rowid を
+//   明示した行と、grp を書き換えた行は、項目と行が別の slot になる。64 KiB を超える値 (TOAST) の行も混ぜる
 // - 取引の中の DDL (表の作り直し: CREATE → INSERT SELECT → DROP → RENAME)、CREATE TABLE … AS SELECT、ALTER TABLE
 // - 書込の続く表へのオンラインの CREATE INDEX と DROP INDEX
 // - WAL の R2 フラッシュ・.sst・世代と墓標の GC (保守。ここで Region が分割を望む)
@@ -9,8 +12,9 @@
 // - MetaDO のアラームの実行が、その中の乱数で選んだ呼び出しで消える
 //
 // 検査 (規則 2): 同じ文を、成功した順に本物の SQLite にも流す。終わった後に、全ての表の全ての行と、索引の一覧が SQLite と一致し、
-// 索引のエントリが行と 1 対 1 で、読み書きを断ったままの Region が無く、どの Region も試行の上限を超えず、分割の境目が slot の
-// 途中に無く、表の走査が Coprocessor に渡ること。行はセッションごとに分かれているので、セッションをまたぐ順序は結果に効かない。
+// 索引のエントリが行と 1 対 1 で (宣言した主キーの項目も。鍵の空間を直接読む)、読み書きを断ったままの Region が無く、どの Region も
+// 試行の上限を超えず、分割の境目が slot の途中に無く (1 つの slot に集まる h を除く)、表の走査が Coprocessor に渡ること。
+// 行はセッションごとに分かれているので、セッションをまたぐ順序は結果に効かない。
 //
 // seed は AUTO_SPLIT_SEEDS=1,2,... で差し替えられる。`STATS=1` で、種ごとの分割・譲り・消失・冷却の数を表示する。
 // `AUTO_SPLIT_OFF=1` は、同じ負荷を自動 Split なしで流す対照 (利用者に見えたやり直しの数を比べる)。
@@ -21,7 +25,7 @@ import { sleep } from "../src/runtime";
 import { scanRegionStats } from "../src/split/region-probe";
 import { sqlInt, sqlText, type SqlValue } from "../src/value";
 import { SqliteOracle } from "./oracle/sqlite-oracle";
-import { indexDiff, strayEntries } from "./sim/ddl-oracles";
+import { indexDiff, keyPlacement, strayEntries } from "./sim/ddl-oracles";
 import { cluster, inTxn, json, retry, worker } from "./sim/ddl-workload";
 import { insideSlot } from "./sim/region-cuts";
 import type { Faults } from "./sim/sim-cluster";
@@ -32,7 +36,9 @@ const SEEDS = process.env.AUTO_SPLIT_SEEDS?.split(",").map(Number) ?? [1, 2, 3, 
 const THRESHOLD = 24 * 1024;
 const DELAYS_MS = [40, 150];
 const WRITERS = 4;
-const OPS = 70;
+const OPS = 100;
+/** TOAST になる大きさ (列のしきい値 64 KiB を超える)。 */
+const BIG = 66_000;
 const OFF = !!process.env.AUTO_SPLIT_OFF;
 
 async function chaos(seed: number, faults?: Faults) {
@@ -69,6 +75,9 @@ async function chaos(seed: number, faults?: Faults) {
     // 超えたものだけ。要求をまたぐ取引は、利用者がやり直す。
     statementRetries: 0, txnRetries: 0,
     committed: 0, aborted: 0, yielded: 0, lost: 0, blocked: 0, dropped: 0, cooled: 0, maxTries: 0, regions: 1,
+    // 表 h: slot の途中の境目の数 (うち、項目の並びの途中)、項目と行が別の Region にある行の数、TOAST の行、rowid を明示した行、
+    // grp を書き換えた行。
+    hMidSlot: 0, hMidEntries: 0, hApart: 0, hBig: 0, hExplicit: 0, hMoved: 0,
   };
   let stop = false;
   const guard = async (name: string, run: () => Promise<void>) => {
@@ -95,6 +104,7 @@ async function chaos(seed: number, faults?: Faults) {
         "CREATE TABLE b (s INTEGER, k INTEGER, v INTEGER NOT NULL, note TEXT, PRIMARY KEY (s, k)) WITHOUT ROWID",
         "CREATE INDEX b_v ON b (v)",
         "CREATE TABLE m (id INTEGER PRIMARY KEY, v INTEGER NOT NULL, label TEXT NOT NULL DEFAULT 'old')",
+        "CREATE TABLE h (grp TEXT NOT NULL, k INTEGER NOT NULL, n INTEGER NOT NULL, body TEXT, PRIMARY KEY (grp, k))",
       ])
         await both(admin, sql);
 
@@ -103,10 +113,46 @@ async function chaos(seed: number, faults?: Faults) {
         const e = worker(c);
         const mine: number[] = [];
         let next = w * 1_000_000;
+        // 表 h の自分の行 (k → 今の grp)。grp は g<w> か x<w> で、どちらも自分だけが書く。
+        const held = new Map<number, string>();
+        let hNext = 0;
+        const body = (n: number) => {
+          const big = rng.int(0, 12) === 0;
+          if (big) stats.hBig++;
+          return sqlText(text(n, big ? BIG + rng.int(0, 400) : rng.int(100, 500)));
+        };
+        const hOne = () => [...held.keys()][rng.int(0, held.size)]!;
         for (let op = 0; op < OPS && !stop; op++) {
-          const kind = mine.length < 6 ? 0 : rng.int(0, 7);
+          const kind = mine.length < 6 ? 0 : held.size < 4 ? 7 : rng.int(0, 13);
           const one = () => mine[rng.int(0, mine.length)]!;
-          if (kind <= 1) {
+          if (kind === 7 || kind === 8) {
+            const k = ++hNext;
+            const grp = `${rng.int(0, 4) === 0 ? "x" : "g"}${w}`;
+            if (kind === 8) {
+              // rowid を明示する。行の slot は rowid の下位の桁で決まるので、項目とは別の slot になる。値は大きい方から下げていく:
+              // 自動採番は明示した最大の値の次から続くので、増やしていくと、後の明示値が自動で付いた値と重なる (SQLite でも同じ)。
+              await both(e, "INSERT INTO h (rowid, grp, k, n, body) VALUES (?, ?, ?, ?, ?)", [sqlInt(9_000_000_000_000_000 - (w * 1_000_000 + k) * 1_000), sqlText(grp), sqlInt(k), sqlInt(op), body(k)]);
+              stats.hExplicit++;
+            } else await both(e, "INSERT INTO h (grp, k, n, body) VALUES (?, ?, ?, ?)", [sqlText(grp), sqlInt(k), sqlInt(op), body(k)]);
+            held.set(k, grp);
+          } else if (kind === 9) {
+            // 鍵の先頭の列を書き換える。項目は新しい slot へ移り、行は元の slot に残る。
+            const k = hOne();
+            const to = `${held.get(k)![0] === "g" ? "x" : "g"}${w}`;
+            await both(e, "UPDATE h SET grp = ? WHERE grp = ? AND k = ?", [sqlText(to), sqlText(held.get(k)!), sqlInt(k)]);
+            held.set(k, to);
+            stats.hMoved++;
+          } else if (kind === 10) {
+            const k = hOne();
+            await both(e, "UPDATE h SET n = n + 1, body = ? WHERE grp = ? AND k = ?", [body(op), sqlText(held.get(k)!), sqlInt(k)]);
+          } else if (kind === 11) {
+            // 鍵の先頭の列の接頭辞で読む範囲の更新。自分の行だけに当たる。
+            await both(e, "UPDATE h SET n = n + 100 WHERE grp = ? AND n < ?", [sqlText(`g${w}`), sqlInt(rng.int(0, OPS))]);
+          } else if (kind === 12) {
+            const k = hOne();
+            await both(e, "DELETE FROM h WHERE grp = ? AND k = ?", [sqlText(held.get(k)!), sqlInt(k)]);
+            held.delete(k);
+          } else if (kind <= 1) {
             const id = ++next;
             await both(e, "INSERT INTO a (id, s, n, tag, body) VALUES (?, ?, ?, ?, ?)", [sqlInt(id), sqlInt(w), sqlInt(op), sqlText(`${w}-${id}`), sqlText(text(id, rng.int(200, 700)))]);
             mine.push(id);
@@ -173,7 +219,8 @@ async function chaos(seed: number, faults?: Faults) {
       // 書込の続く表 a・b に、オンラインで索引を作っては外す。
       const designer = () => guard("designer", async () => {
         const e = worker(c);
-        const cycle = ["CREATE INDEX a_n ON a (n)", "CREATE INDEX b_note ON b (note)", "DROP INDEX a_n", "DROP INDEX b_note"];
+        // h_n は、TOAST の行を持つ表 h への索引の作成 (backfill)。書込と分割が続く中で走る。
+        const cycle = ["CREATE INDEX a_n ON a (n)", "CREATE INDEX h_n ON h (n)", "CREATE INDEX b_note ON b (note)", "DROP INDEX a_n", "DROP INDEX h_n", "DROP INDEX b_note"];
         for (let n = 0; !stop; n++) {
           // 索引の作成が途切れないと、取引の中の DDL が入れない (DDL は 1 度に 1 つ)。間をあける。
           await sleep(c.rt, rng.int(80, 220));
@@ -271,6 +318,11 @@ async function chaos(seed: number, faults?: Faults) {
         "SELECT id FROM a WHERE s = 2 AND n > 20 ORDER BY id",
         "SELECT id, n FROM a WHERE tag = '3-3000004'",
         "SELECT s, k, v FROM b WHERE v > 2 ORDER BY s, k",
+        // 宣言した主キーで引く: 接頭辞、点、鍵の順の上位、範囲。
+        "SELECT k, n, length(body) FROM h WHERE grp = 'g2' ORDER BY k",
+        "SELECT grp, k, n FROM h WHERE grp = 'x3' AND k BETWEEN 2 AND 20 ORDER BY k",
+        "SELECT grp, k FROM h ORDER BY grp DESC, k DESC LIMIT 9",
+        "SELECT grp, count(*), sum(n), sum(length(body)) FROM h WHERE grp >= 'g' GROUP BY grp ORDER BY grp",
       ]) {
         const got = json((await retry(c, rng, () => reader.run(sql))).rows);
         if (got !== json(oracle.run(sql).rows)) violations.push(`query differs from SQLite: ${sql}`);
@@ -278,7 +330,13 @@ async function chaos(seed: number, faults?: Faults) {
       // 分割の境目は slot の途中に無く、表 a の走査は Coprocessor に渡る。
       for (const t of catalog.tablesById.values()) {
         const mid = c.meta.routes().slice(1).filter((r) => insideSlot(r.span.startKey, t.tableId));
-        if (mid.length) violations.push(`mid-slot boundaries in ${t.name}: ${mid.map((r) => r.regionId)}`);
+        if (t.name !== "h") {
+          if (mid.length) violations.push(`mid-slot boundaries in ${t.name}: ${mid.map((r) => r.regionId)}`);
+          continue;
+        }
+        // h は、1 つの slot が Region のほとんどを占めるので、slot の途中 (行の頭か、項目の並びの途中) で割れる。
+        const placed = keyPlacement(c, "h");
+        Object.assign(stats, { hMidSlot: placed.midSlot, hMidEntries: placed.midEntries, hApart: placed.apart });
       }
       c.resetRpcStats();
       await retry(c, rng, () => worker(c).run("SELECT count(*) FROM a WHERE length(body) > 10"));
@@ -302,6 +360,11 @@ describe("自動 Split の混沌試験", () => {
     expect(stats.commits).toBe(WRITERS * OPS);
     expect(stats.ddl + stats.indexBuilds).toBeGreaterThan(5);
     expect(stats.indexBuilds).toBeGreaterThan(1);
+    // 宣言した主キーの表: rowid を明示した行、鍵の先頭の列を書き換えた行、TOAST の行が混ざり、項目と行が別の Region に離れている。
+    expect(stats.hExplicit).toBeGreaterThan(5);
+    expect(stats.hMoved).toBeGreaterThan(5);
+    expect(stats.hBig).toBeGreaterThan(0);
+    if (!OFF) expect(stats.hApart).toBeGreaterThan(0);
   }, 120_000);
 
   it("陰性対照: 同じ検査器が、切替で確定を失う故障 (cutoverWithIntent) を見つける", async () => {
@@ -312,4 +375,10 @@ describe("自動 Split の混沌試験", () => {
     }
     expect(caught).toBeGreaterThan(0);
   }, 240_000);
+
+  it("陰性対照: 宣言した主キーの項目の削除を落とす故障 (keyEntryDeleteLost) を、鍵の空間を直接読む照合が見つける", async () => {
+    const { violations } = await chaos(1, { keyEntryDeleteLost: true });
+    // 消した行の項目は指す行がないので、SQL の答えには現れない。項目と行の照合が、余った項目として数える。
+    expect(violations.filter((v) => /^index h\.sqlite_autoindex_h_1: .*"orphans":[1-9]/.test(v))).toHaveLength(1);
+  }, 120_000);
 });

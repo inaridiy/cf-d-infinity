@@ -92,6 +92,11 @@ export interface TxnFaults {
   pointReadsUnrecorded?: boolean;
   /** 規則 5: 項目と一緒に読んだ行 (batchGet の follow) のキーを、読取集合に載せない (その値で答えた読取も載せない)。 */
   followedRowsUnrecorded?: boolean;
+  /**
+   * I5: 宣言した主キーの索引の項目の削除を書かない (行を消しても、鍵の列を書き換えても、古い項目が残る)。消した行の項目は
+   * 指す行がないので答えには現れず、鍵の空間を直接読む照合 (test/sim/ddl-oracles.ts の indexDiff) だけが見つける。
+   */
+  keyEntryDeleteLost?: boolean;
   /** 規則 5: 取引が覚えていた値で答えた点読取を、読取集合に載せない (先読みした値は、最初に読んだときには載せていない)。 */
   cachedPointReadsUnrecorded?: boolean;
 }
@@ -941,6 +946,7 @@ class DistributedTxnHandle implements TxnHandle {
     if (this.readOnly) throw new SqlError("read-only transaction");
     for (const op of ops) if (!contains(wholeSpace, op.key)) throw RangeError("outside keyspace");
     for (const op of ops) {
+      if (this.services.faults?.keyEntryDeleteLost && op.kind === "delete" && this.isKeyEntry(op.key)) continue;
       this.trackRowid(op);
       const copy: WriteOp =
         op.kind === "put"
@@ -949,6 +955,12 @@ class DistributedTxnHandle implements TxnHandle {
       this.writes.push(copy);
       this.lastWrite.set(bytesToHex(copy.key), copy);
     }
+  }
+  /** 宣言した主キーの索引の項目のキーか (故障スイッチ keyEntryDeleteLost が使う)。 */
+  private isKeyEntry(key: Uint8Array): boolean {
+    const h = decodeDataKeyHeader(key);
+    const table = h && h.kind !== 0 ? this.catalog.tablesById.get(h.tableId) : undefined;
+    return table?.indexes.some((i) => i.indexId === h!.kind && i.origin === "pk") ?? false;
   }
   /** 書込と DDL を通した位置。 */
   createSavepoint() {

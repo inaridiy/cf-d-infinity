@@ -243,9 +243,9 @@ load. These are not replays of a counterexample. They confirm that a randomized 
 
 | Checker | Switches it must catch |
 |---|---|
-| `split-chaos` | `noHistorySst`, `cutoverWithIntent` (also with the transfers made by triggers) |
-| `auto-split-chaos` (automatic splits under DML, staged DDL, `CREATE TABLE … AS SELECT`, online index builds, restarts and lost alarm runs; every table and index compared with SQLite) | `cutoverWithIntent` |
-| `online-ddl-chaos` | `twoStepEpochDrift`, `backfillClobbersDelete`; with triggers, generated columns, expression and partial indexes and column changes: `backfillClobbersDelete`, `lostConcurrentWrite` |
+| `split-chaos` | `noHistorySst`, `cutoverWithIntent` (also with the transfers made by triggers); with a declared key on the rowid tables: `keyEntryDeleteLost` |
+| `auto-split-chaos` (automatic splits under DML, staged DDL, `CREATE TABLE … AS SELECT`, online index builds, restarts and lost alarm runs; every table and index compared with SQLite; one table has a declared key on a rowid table, splits inside its slots, and rows over 64 KiB) | `cutoverWithIntent`, `keyEntryDeleteLost` |
+| `online-ddl-chaos` | `twoStepEpochDrift`, `backfillClobbersDelete`; with triggers, generated columns, expression and partial indexes and column changes: `backfillClobbersDelete`, `lostConcurrentWrite`; with a declared key on a rowid table: `keyEntryDeleteLost` |
 | `q4-unique-online-replays` (chaos) | `uniqueBackfillMissesDup` |
 | `q6-q8-mpp-replays` (chaos) | `skipUnflushedTail`, `tombstoneIgnoredInMerge`, `doubleCountRetry` |
 | `q6-q8-mpp-replays` (table features) | `skipUnflushedTail`, `tombstoneIgnoredInMerge`, and three corrupted plans: no default for an added column, `VIRTUAL` columns not computed, slots of dropped columns closed up |
@@ -254,11 +254,19 @@ load. These are not replays of a counterexample. They confirm that a randomized 
 | `known-input-units` | `retryUnknownCommit` |
 | `key-order-serial` (reads in primary-key order that stop at `LIMIT`, replayed in commit order against SQLite; run with row keys and with a declared `TEXT` key on a rowid table, whose order is read from the key entries) | `keyOrderReadsUnrecorded`, `keyOrderReadsShort` (both caught with both kinds of key) |
 | `point-read-serial` (transactions that read and write single rows by key, replayed in commit order against SQLite) | `pointReadsUnrecorded`, `cachedPointReadsUnrecorded`, `followedRowsUnrecorded` |
-| `backup-restore-chaos` | `pinIgnoresIntent`, `writeOnlyIndexAsPublic`, `unscopedPartPath`, `unconditionalManifest`, `restoreDropsCounter`, `routesBeforeHydration` |
+| `backup-restore-chaos` | `pinIgnoresIntent`, `writeOnlyIndexAsPublic`, `unscopedPartPath`, `unconditionalManifest`, `restoreDropsCounter`, `routesBeforeHydration`, `keyEntryDeleteLost` (in the source and in the restored database) |
 | `elle-kv` | `skipUncertaintyRefresh`, `hlcAheadOfWall`, `refreshIgnoresIntent`, `refreshNoClock` (also while the schema of another table keeps changing) |
 
 `windowIgnoresLogical` and `windowLatestOnly` show only when the skew is close to the window's width, so they are
 checked by the replays above and not by `elle-kv`.
+
+`keyEntryDeleteLost` leaves the entry of a declared key behind when its row is deleted or its key is changed. An entry
+whose row is gone never shows in an answer, so the SQL comparisons cannot see it. It is found by `indexDiff`
+(`test/sim/ddl-oracles.ts`), which reads the key space of every Region and matches every index entry, including the
+entries of declared keys, with the row it was built from, in both directions and by value. The four chaos checks above
+run it over tables whose key entries and rows are in different slots (explicit rowids, updated first key columns) and
+in different Regions (borders inside a slot and between entries), with rows over 64 KiB and index builds on the same
+table.
 
 ## Reads that have no model of their own
 
