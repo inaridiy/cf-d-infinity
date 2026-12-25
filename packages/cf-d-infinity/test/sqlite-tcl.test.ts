@@ -12,6 +12,8 @@ import { expect, it } from "vitest";
 const dir = join(import.meta.dirname, "sqlite-tcl");
 const CLEAN = [
   "atof1", "between", "boundary1", "boundary2", "cast", "expr", "func2", "minmax", "printf", "round1", "select2", "select8", "where2", "whereB",
+  "collate1", "collate2", "date", "in3", "intpkey", "istrue", "join3", "join7", "joinA", "joinB", "joinC", "joinF", "joinH", "null", "orderbyA", "rowvalue4",
+  "rowvalue9", "subquery2", "types2", "where3", "where4", "whereC", "window2", "window4", "window8",
 ];
 const WRONG = /^(wrong-answer|wrong-error|crash|timeout|harness-error)$/;
 
