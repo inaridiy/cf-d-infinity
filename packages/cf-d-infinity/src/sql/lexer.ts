@@ -104,8 +104,8 @@ export class Scanner {
       else if (c === 45 && src.charCodeAt(i + 1) === 45) {
         const e = src.indexOf("\n", i);
         i = e < 0 ? n : e;
-      } else if (c === 47 && src.charCodeAt(i + 1) === 42) {
-        // 閉じていない注釈は、SQLite と同じく、文の終わりまでを注釈として読む。
+      } else if (c === 47 && src.charCodeAt(i + 1) === 42 && i + 2 < n) {
+        // 閉じていない注釈は、SQLite と同じく、文の終わりまでを注釈として読む。文が開始の記号で終わるなら、演算子として読む。
         const e = src.indexOf("*/", i + 2);
         i = e < 0 ? n : e + 2;
       } else break;

@@ -180,6 +180,16 @@ export interface ViewSchema {
   readonly schemaRowid: number;
 }
 
+/** TRIGGER。定義は文面だけを持ち、書く文を束縛するたびに、その時点のカタログで引く (SQLite と同じ)。 */
+export interface TriggerSchema {
+  readonly name: string;
+  /** `CREATE TRIGGER ...`。 */
+  readonly sql: string;
+  readonly schemaRowid: number;
+  /** 動かす表。 */
+  readonly tableId?: number;
+}
+
 export interface CatalogSnapshot {
   readonly schemaEpoch: number;
   readonly tablesById: ReadonlyMap<number, TableSchema>;
@@ -187,6 +197,8 @@ export interface CatalogSnapshot {
   readonly tablesByFoldedName: ReadonlyMap<string, TableSchema>;
   /** key は asciiFold(viewName)。VIEW が 1 つもなければ省く。 */
   readonly viewsByFoldedName?: ReadonlyMap<string, ViewSchema>;
+  /** 1 つもなければ省く。 */
+  readonly triggers?: readonly TriggerSchema[];
   /** `PRAGMA user_version` と `PRAGMA application_id` の値。書いていなければ 0。 */
   readonly userVersion?: number;
   readonly applicationId?: number;
@@ -307,6 +319,15 @@ export type CatalogDdlMutation =
     }
   | { readonly kind: "create_view"; readonly name: string; readonly ifNotExists: boolean; readonly sql: string }
   | { readonly kind: "drop_view"; readonly name: string; readonly ifExists: boolean }
+  | {
+      readonly kind: "create_trigger";
+      readonly name: string;
+      readonly tableName: string;
+      readonly time: "BEFORE" | "AFTER" | "INSTEAD OF";
+      readonly ifNotExists: boolean;
+      readonly sql: string;
+    }
+  | { readonly kind: "drop_trigger"; readonly name: string; readonly ifExists: boolean }
   | {
       /** `PRAGMA user_version = N` と `PRAGMA application_id = N`。SQLite と同じく取引に従い、ROLLBACK で戻る。 */
       readonly kind: "set_header";

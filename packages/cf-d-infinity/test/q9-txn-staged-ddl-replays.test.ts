@@ -1,13 +1,14 @@
 // Q9 (明示的な取引の中の DDL、specs/q9_txn_staged_ddl.qnt) の再生。
 //
 // Drizzle は、SQLite で表の定義を変えるときに BEGIN; CREATE N; INSERT INTO N SELECT ... FROM T; DROP T; ALTER N RENAME TO T; COMMIT を
-// 1 つの取引で流す。モデルが確かめた 6 つの条件を、破れる順序を作って 1 つずつ調べる。
+// 1 つの取引で流す。モデルが確かめた 7 つの条件を、破れる順序を作って 1 つずつ調べる。
 //   1. 読んだ T の区間は、空の範囲も含めて確定時に検証する
 //   2. 確定は非オンライン DDL とし、1 つ前の版を残さない
 //   3. 旧表の掃除は、全 Region の適用後に始める
 //   4. MetaDO の pending_ddl は最初の DDL から持ち続ける。TxDO への登録はそれより先に済ませる
 //   5. tableId は採番した時点で永続化し、中止しても使い回さない
 //   6. 中止は全 Region に記録してから pending_ddl を放して掃除する。記録した Region は遅れて届く書込を断る
+//   7. TRIGGER を作った後に確定した書込は、TRIGGER の行を必ず伴う (条件 2 が守る)
 // 続いて、途切れない読み書き・他の DDL・再起動・通信の障害の中で作り直し、確定済みの書込も読取も 1 つも壊れないことを確かめる。
 //
 // seed は STAGED_SEEDS=1,2,... で差し替えられる。`STATS=1` で計測値を表示する。
@@ -159,6 +160,17 @@ describe("Q9 の故障スイッチ", () => {
     if (result !== "ok") await e.run("CREATE INDEX ua ON u (v)");
     expect(tables(c)).toContain("x");
     return { schemaMonotonic: sameEpochSameCatalog, atomicSchemaAndData: finishedPartKept };
+  });
+
+  // TRIGGER を知らない版の Worker が、CREATE TRIGGER の確定より後に書く。受け付ければ、TRIGGER の行を伴わない行が残る。
+  replay("ddlKeepsOldVersion", async (c) => {
+    const old = await seed(c);
+    await old.run("CREATE TABLE log (id INTEGER PRIMARY KEY, u INTEGER)");
+    await old.run("INSERT INTO u VALUES (100, 1, 'before')");
+    await worker(c).run("CREATE TRIGGER audit AFTER INSERT ON u BEGIN INSERT INTO log(u) VALUES (new.id); END");
+    await old.run("INSERT INTO u VALUES (101, 1, 'after')");
+    const logged = await rowsOf(worker(c), "SELECT u FROM log ORDER BY u");
+    return { triggerComplete: logged === json([[sqlInt(101n)]]) };
   });
 });
 

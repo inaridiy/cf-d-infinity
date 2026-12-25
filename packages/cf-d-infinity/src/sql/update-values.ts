@@ -11,6 +11,7 @@
 
 import { exprHasOuterRef, forEachExpr, type BoundExpr } from "./expr-ir";
 import { planHasOuterRef } from "./binder-scope";
+import { readsRowsAsStored } from "./decorrelate";
 import { splitConjuncts } from "./optimizer-logical";
 import { mapPlanExprsAtDepth, type LogicalPlan } from "./plan";
 
@@ -49,30 +50,11 @@ function builtOnce(derived: Extract<LogicalPlan, { kind: "subquery_scan" }>, pre
   };
   return (
     !planHasOuterRef(derived.input) &&
-    !flattens(derived.input) &&
+    !readsRowsAsStored(derived.input) &&
     splitConjuncts(predicate).some(
       (c) => c.kind === "binary" && c.op === "=" && ((isColumn(c.left) && isOuter(c.right)) || (isColumn(c.right) && isOuter(c.left))),
     )
   );
-}
-
-/** SQLite が外の問い合わせへ開く形か (flattenSubquery)。開いた導出表は、行ごとに元の表を読む。 */
-function flattens(plan: LogicalPlan): boolean {
-  switch (plan.kind) {
-    case "scan":
-      return true;
-    case "project":
-    case "filter":
-    case "sort":
-    case "subquery_scan":
-      return flattens(plan.input);
-    case "join":
-      return flattens(plan.left) && flattens(plan.right);
-    case "compound":
-      return plan.op === "UNION ALL" && flattens(plan.left) && flattens(plan.right);
-    default:
-      return false;
-  }
 }
 
 function children(plan: LogicalPlan): LogicalPlan[] {

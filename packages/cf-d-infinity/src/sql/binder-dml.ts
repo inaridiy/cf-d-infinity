@@ -15,6 +15,7 @@ import {
   bindQueryNode,
   bindSimpleOrderByClause,
   bindSingleSelect,
+  requireIndex,
 } from "./binder-query";
 import {
   BindState,
@@ -45,10 +46,41 @@ import {
   type BoundUpdateStmt,
   type BoundUpsertClause,
   type BoundUpsertTarget,
+  type ConflictAction,
   type LogicalPlan,
   type OutputColumn,
+  colRefOfOutput,
 } from "./plan";
 import { writableTable } from "./schema-relations";
+import { nameNode } from "./schema-text";
+import { rowTriggers } from "./triggers";
+
+/** 書き先の表。 */
+function bindTarget(node: Node, state: BindState): TableSchema {
+  const table = writableTable(unwrapSchemaObject(node).name, state.catalog, state.trigger !== undefined);
+  state.names?.table(nameNode(node), table.tableId);
+  return table;
+}
+
+/** 列の名前だけを書く所 (INSERT の列の並び、SET、ON CONFLICT) の名前を控える。 */
+function noteColumn(id: Node, table: TableSchema, column: ColumnSchema, state: BindState): void {
+  state.names?.column(id, { tableId: table.tableId, columnId: column.columnId, named: false });
+}
+
+/**
+ * INSERT の列の並びと SET の列。名前を集めるだけの束縛 (ALTER TABLE) では、ない列も通す。SQLite の ALTER TABLE は TRIGGER の
+ * 書き先の列を確かめず、`DROP COLUMN` の後にその TRIGGER を動かした文が失敗する。
+ */
+function assignedColumn(id: Node, table: TableSchema, state: BindState, missing: string, generated: string): ColumnSchema {
+  const column = resolveWritableColumn(table, id.name as string);
+  if (!column) {
+    if (state.names) return { ...table.columns[0]!, columnId: -1, name: id.name as string, generated: undefined };
+    throw new SqlError(missing);
+  }
+  if (column.generated) throw new SqlError(`${generated} generated column "${column.name}"`);
+  noteColumn(id, table, column, state);
+  return column;
+}
 
 /** RETURNING の列は、文が付けた別名ではなく実際の表名で修飾する (SQLite と同じ)。 */
 function bindReturningClause(returningNode: Node, table: TableSchema, state: BindState): BoundReturningSpec {
@@ -95,7 +127,8 @@ function bindReturningClause(returningNode: Node, table: TableSchema, state: Bin
 /** `UPDATE` と `DO UPDATE` の SET 節。`SET (a, b) = 行値` は列ごとの代入に直す。 */
 function bindSetAssignments(setClause: Node, table: TableSchema, scope: BindScope, state: BindState): BoundAssignment[] {
   const assignments: BoundAssignment[] = [];
-  const resolve = (colName: string): ColumnSchema => {
+  const resolve = (id: Node): ColumnSchema => {
+    const colName = id.name as string;
     if (table.fts) {
       const folded = asciiFold(colName);
       if (folded === asciiFold(table.name)) {
@@ -105,16 +138,10 @@ function bindSetAssignments(setClause: Node, table: TableSchema, scope: BindScop
         throw new SqlError(`cannot modify FTS5 hidden column: ${colName}`);
       }
     }
-    const col = resolveWritableColumn(table, colName);
-    if (!col) throw new SqlError(`no such column: ${colName}`);
-    if (col.generated) throw new SqlError(`cannot UPDATE generated column "${col.name}"`);
-    return col;
+    return assignedColumn(id, table, state, `no such column: ${colName}`, "cannot UPDATE");
   };
   for (const item of setClause.assignments.items as Node[]) {
-    const names: string[] =
-      item.column.type === "identifier"
-        ? [item.column.name]
-        : (item.column.expr.items as Node[]).map((id) => id.name as string);
+    const names: Node[] = item.column.type === "identifier" ? [item.column] : (item.column.expr.items as Node[]);
     if (astContainsAggregate(item.expr)) {
       throw new SqlError("misuse of aggregate in SET clause");
     }
@@ -135,6 +162,8 @@ function bindSetAssignments(setClause: Node, table: TableSchema, scope: BindScop
   }
   return assignments;
 }
+
+const assignedNames = (assignments: readonly BoundAssignment[]): string[] => assignments.map((a) => a.column.name);
 
 const ROWID_ALIASES: ReadonlySet<string> = new Set(["rowid", "_rowid_", "oid"]);
 
@@ -234,7 +263,8 @@ function resolveConflictTarget(
   return undefined;
 }
 
-export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
+/** override は、この文が TRIGGER の本体にあるとき、TRIGGER を動かした文の OR 句。 */
+export function bindInsertStmt(stmt: Node, state: BindState, override?: ConflictAction): BoundInsertStmt {
   const clauses = stmt.clauses as Node[];
   let activeState = state;
   let insertClause: Node | undefined;
@@ -272,7 +302,8 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
 
   if (!insertClause) throw new SqlError("missing INSERT clause");
   const isReplace = String(insertClause.insertKw?.name ?? "").toUpperCase() === "REPLACE";
-  const conflictAction = parseConflictAction(insertClause.orAction, isReplace);
+  const written = parseConflictAction(insertClause.orAction, isReplace);
+  const conflictAction = override ?? written;
 
   let targetTableNode = insertClause.table;
   let aliasName: string | undefined;
@@ -280,8 +311,7 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
     aliasName = targetTableNode.alias.name as string;
     targetTableNode = targetTableNode.expr;
   }
-  const { name: tableName } = unwrapSchemaObject(targetTableNode);
-  const table = writableTable(tableName, activeState.catalog);
+  const table = bindTarget(targetTableNode, activeState);
   if (table.fts && upsertNodes.length > 0) {
     throw new SqlError(`UPSERT not implemented for virtual table "${table.name}"`);
   }
@@ -300,10 +330,7 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
           throw new SqlError(`cannot INSERT into FTS5 hidden column: ${id.name}`);
         }
       }
-      const col = resolveWritableColumn(table, id.name as string);
-      if (!col) throw new SqlError(`table ${table.name} has no column named ${id.name}`);
-      if (col.generated) throw new SqlError(`cannot INSERT into generated column "${col.name}"`);
-      return col;
+      return assignedColumn(id, table, activeState, `table ${table.name} has no column named ${id.name}`, "cannot INSERT into");
     });
   } else {
     targetColumns = table.columns.filter((c) => !c.generated);
@@ -328,6 +355,17 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
     }
   }
 
+  // 2 度書いた列には、先の値を入れる。INTEGER PRIMARY KEY だけは後の値になる (sqlite3Insert の aTabColMap と ipkColumn)。
+  if (sourcePlan && new Set(targetColumns).size < targetColumns.length) {
+    const ipk = table.rowidMode === "ipk" ? table.pkColumns[0]!.slotIndex : -1;
+    const kept = targetColumns.flatMap((c, i) =>
+      (c.slotIndex === ipk ? targetColumns.lastIndexOf(c) : targetColumns.indexOf(c)) === i ? [i] : [],
+    );
+    const schema = kept.map((i) => sourcePlan!.schema[i]!);
+    sourcePlan = { kind: "project", input: sourcePlan, exprs: kept.map((i, at) => colRefOfOutput(i, schema[at]!)), schema };
+    targetColumns = kept.map((i) => targetColumns[i]!);
+  }
+
   // ON CONFLICT (UPSERT): `excluded.*` を `qualifiedOnly: true` として単一スコープに載せ `bindExpr` を直接使う。
   const slotCount = table.physicalSlots.length;
   const targetScope = makePhysicalTableScope(table, effectiveAlias, 0, false);
@@ -343,6 +381,7 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
         if (e.type === "identifier") {
           const col = resolveWritableColumn(table, e.name as string);
           if (!col) throw new SqlError(`no such column: ${e.name}`);
+          noteColumn(e, table, col, activeState);
           return { slotIndex: col.slotIndex, ...withCollation };
         }
         if (astContainsSubquery(e)) throw new UnsupportedError("subquery in ON CONFLICT target");
@@ -395,14 +434,18 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
     const where = u.action.where
       ? bindExpr(u.action.where.expr, upsertScope, activeState, { allowAgg: false })
       : undefined;
-    return { ...(targetConstraint ? { targetConstraint } : {}), action: "UPDATE", assignments, where };
+    // DO UPDATE は、文の OR 句に依らず ABORT で更新する。その TRIGGER の本体の文も同じになる (SQLite の OE_Abort)。
+    const triggers = rowTriggers(table, "UPDATE", state, "ABORT", assignedNames(assignments));
+    return { ...(targetConstraint ? { targetConstraint } : {}), action: "UPDATE", assignments, where, ...(triggers ? { triggers } : {}) };
   });
 
   const returning = returningNode
     ? bindReturningClause(returningNode, table, activeState)
     : undefined;
 
+  const triggers = rowTriggers(table, "INSERT", state, conflictAction);
   return {
+    ...(triggers ? { triggers } : {}),
     kind: "insert",
     table,
     targetColumns,
@@ -426,7 +469,7 @@ function buildPhysicalOutputSchema(table: TableSchema): OutputColumn[] {
   });
 }
 
-export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
+export function bindUpdateStmt(stmt: Node, state: BindState, override?: ConflictAction): BoundUpdateStmt {
   const clauses = stmt.clauses as Node[];
   let activeState = state;
   let updateClause: Node | undefined;
@@ -469,8 +512,10 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
   }
 
   if (!updateClause || !setClause) throw new SqlError("incomplete UPDATE statement");
-  const conflictAction = parseConflictAction(updateClause.orAction, false);
+  const written = parseConflictAction(updateClause.orAction, false);
+  const conflictAction = override ?? written;
   let targetNode = updateClause.tables.items[0] as Node;
+  const hint = targetNode;
   if (targetNode.type === "indexed_table" || targetNode.type === "not_indexed_table") {
     targetNode = targetNode.table;
   }
@@ -479,8 +524,8 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
     aliasName = targetNode.alias.name as string;
     targetNode = targetNode.expr;
   }
-  const { name: tableName } = unwrapSchemaObject(targetNode);
-  const table = writableTable(tableName, activeState.catalog);
+  const table = bindTarget(targetNode, activeState);
+  if (hint.type === "indexed_table") requireIndex(hint, table);
   if (table.fts && returningClause) {
     throw new SqlError("UPDATE RETURNING is not available on virtual tables");
   }
@@ -527,12 +572,14 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
         outSchema,
       )
     : undefined;
-  const lim = limitClause ? bindLimitClause(limitClause, scope, activeState) : undefined;
+  const lim = limitClause ? bindLimitClause(limitClause, activeState) : undefined;
   const returning = returningClause
     ? bindReturningClause(returningClause, table, activeState)
     : undefined;
 
+  const triggers = rowTriggers(table, "UPDATE", state, conflictAction, assignedNames(assignments));
   return {
+    ...(triggers ? { triggers } : {}),
     kind: "update",
     table,
     alias: effectiveAlias,
@@ -583,6 +630,7 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
 
   if (!deleteClause) throw new SqlError("incomplete DELETE statement");
   let targetNode = deleteClause.tables.items[0] as Node;
+  const hint = targetNode;
   if (targetNode.type === "indexed_table" || targetNode.type === "not_indexed_table") {
     targetNode = targetNode.table;
   }
@@ -591,8 +639,8 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
     aliasName = targetNode.alias.name as string;
     targetNode = targetNode.expr;
   }
-  const { name: tableName } = unwrapSchemaObject(targetNode);
-  const table = writableTable(tableName, activeState.catalog);
+  const table = bindTarget(targetNode, activeState);
+  if (hint.type === "indexed_table") requireIndex(hint, table);
   if (table.fts && returningClause) {
     throw new SqlError("DELETE RETURNING is not available on virtual tables");
   }
@@ -616,12 +664,14 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
         outSchema,
       )
     : undefined;
-  const lim = limitClause ? bindLimitClause(limitClause, scope, activeState) : undefined;
+  const lim = limitClause ? bindLimitClause(limitClause, activeState) : undefined;
   const returning = returningClause
     ? bindReturningClause(returningClause, table, activeState)
     : undefined;
 
+  const triggers = rowTriggers(table, "DELETE", state, undefined);
   return {
+    ...(triggers ? { triggers } : {}),
     kind: "delete",
     table,
     alias: effectiveAlias,

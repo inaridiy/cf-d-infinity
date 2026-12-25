@@ -201,25 +201,18 @@ class Parser {
     return tok.text;
   }
 
+  /** 名前 (parse.y の nm)。文字列の literal も名前になる (`INSERT INTO 't'`、`SELECT a AS 'x'`)。 */
   private identifier(): Node {
     const tok = this.t;
-    if (!this.isName()) this.fail();
+    if (tok.kind !== "string" && !this.isName()) this.fail();
     this.i++;
-    return this.leaf("identifier", tok, { text: tok.text, name: tok.kind === "quoted" ? unquote(tok.text) : tok.text });
-  }
-
-  /** `AS` の後ろの別名。名前のほかに、文字列の literal も書ける (`SELECT a AS 'x'`)。 */
-  private aliasName(): Node {
-    const tok = this.t;
-    if (tok.kind !== "string") return this.identifier();
-    this.i++;
-    return this.leaf("identifier", tok, { text: tok.text, name: unquote(tok.text) });
+    return this.leaf("identifier", tok, { text: tok.text, name: tok.kind === "word" ? tok.text : unquote(tok.text) });
   }
 
   /** AS のない別名と、照合順序の名前。結合の語は書けない (isId)。文字列の literal は書ける (`SELECT a 'x'`)。 */
   private idName(): Node {
     if (this.t.kind !== "string" && !this.isId()) this.fail();
-    return this.aliasName();
+    return this.identifier();
   }
 
   /** `名前` か `スキーマ.名前`。parts は、`.` でつなげる名前の数の上限である。 */
@@ -370,6 +363,7 @@ class Parser {
         this.i++;
         return this.leaf("number_literal", t, { text: t.text, value: Number(t.text.replaceAll("_", "")) });
       case "string":
+        if (this.isOp(".", 1)) return this.named();
         this.i++;
         return this.leaf("string_literal", t, { text: t.text, value: unquote(t.text) });
       case "blob": {
@@ -678,7 +672,7 @@ class Parser {
    */
   private resultColumn(): Node {
     if (this.isOp("*")) return this.star();
-    if (this.isName() && this.isOp(".", 1) && this.isOp("*", 2)) {
+    if ((this.isName() || this.t.kind === "string") && this.isOp(".", 1) && this.isOp("*", 2)) {
       const object = this.identifier();
       this.op(".", object);
       const property = this.star();
@@ -697,7 +691,7 @@ class Parser {
    * AS のない別名に、結合の語は書けない。`FROM a LEFT JOIN b` の LEFT は、ここで別名にならず、結合の語として残る (joinTree)。
    */
   private aliased(expr: Node, implicit: boolean): Node {
-    if (this.isKw("AS")) return this.node("alias", expr.range[0], { expr, asKw: this.kw(), alias: this.aliasName() });
+    if (this.isKw("AS")) return this.node("alias", expr.range[0], { expr, asKw: this.kw(), alias: this.identifier() });
     if (implicit && (this.isId() || this.t.kind === "string") && !this.isWindowKw()) {
       return this.node("alias", expr.range[0], { expr, alias: this.idName() });
     }
@@ -1039,7 +1033,8 @@ class Parser {
     statements.push({ type: "empty", range: [this.last, this.last] });
     const program = this.node("program", ps, { statements });
     const body = this.node("block_stmt", bs, { beginKw, program, endKw: this.kw("END") });
-    return this.node("create_trigger_stmt", start, { createKw, kind, triggerKw, ifNotExistsKw, name, timeKw, event, target, clauses, body });
+    const stmt = this.node("create_trigger_stmt", start, { createKw, kind, triggerKw, ifNotExistsKw, name, timeKw, event, target, clauses, body });
+    return this.withSchemaSql(stmt, "CREATE TRIGGER ", this.last);
   }
 
   private triggerStatement(): Node {
@@ -1070,14 +1065,18 @@ class Parser {
   /** CREATE TABLE の括弧の中。列の定義の後ろに、表の制約が続く。 */
   private tableElements(): Node {
     let constraints = false;
+    let columns = false;
     return this.list(() => {
       const t = this.t;
       if (t.kind === "word" && (t.upper === "CONSTRAINT" || t.upper === "PRIMARY" || t.upper === "UNIQUE" || t.upper === "CHECK" || t.upper === "FOREIGN")) {
+        // 列の定義が 1 つもなければ、制約は書けない。
+        if (!columns) this.fail();
         constraints = true;
         return this.constraint(true);
       }
       // 表の制約の後ろに、列の定義は書けない。
       if (constraints) this.fail();
+      columns = true;
       return this.columnDefinition();
     });
   }
@@ -1089,6 +1088,7 @@ class Parser {
     const constraints: Node[] = [];
     while (this.t.kind === "word" && COLUMN_CONSTRAINT_START.has(this.t.upper)) {
       const c = this.constraint(false);
+      if (c.type === "constraint_name") continue;
       constraints.push(c);
       // AUTOINCREMENT は PRIMARY KEY の続きだが、木では次の独立した制約として持つ。
       if ((c.type === "constraint" ? c.constraint : c).type === "constraint_primary_key" && this.isKw("AUTOINCREMENT")) {
@@ -1106,6 +1106,8 @@ class Parser {
     const start = this.t.start;
     let name: Node | undefined;
     if (this.isKw("CONSTRAINT")) name = this.node("constraint_name", start, { constraintKw: this.kw(), name: this.identifier() });
+    // 制約の続かない名前だけも書ける (`a NOT NULL CONSTRAINT x`)。意味はない。
+    if (name && !(this.t.kind === "word" && COLUMN_CONSTRAINT_START.has(this.t.upper) && !(table && this.isKw("CONSTRAINT"))) && !this.isKw("FOREIGN")) return name;
     const s = this.t.start;
     let constraint: Node;
     const onConflict = (): Node[] => {

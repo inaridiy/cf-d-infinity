@@ -80,16 +80,18 @@ import {
   indexMaintainsPuts,
 } from "../sql/index-states";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
-import { RowDraws, isVolatile, planSomeExpr } from "../sql/connection-funcs";
+import { RaiseIgnore, RowDraws, isVolatile, planSomeExpr } from "../sql/connection-funcs";
 import { checkLabel, checkPasses, rowExprContext } from "../sql/row-expr";
 import { mapPlanExprsAtDepth, outputColumnOf } from "../sql/plan";
 import { fitsStrictType, strictValueError } from "../sql/strict";
+import { followsNarrowedIndex, inKeyOrder } from "../sql/key-order";
 import { valuesFixedBeforeWrites } from "../sql/update-values";
 import type {
   BoundAssignment,
   BoundDeleteStmt,
   BoundInsertStmt,
   BoundReturningSpec,
+  BoundTrigger,
   BoundUpdateStmt,
   BoundUpsertClause,
   BoundUpsertTarget,
@@ -98,7 +100,9 @@ import type {
   OrderByItem,
   OutputColumn,
   PhysicalPlan,
+  RowTriggers,
   ScanColumnSpec,
+  TriggerValueRef,
 } from "../sql/plan";
 import { DEFAULT_MAX_OPERATOR_BYTES, estimateRowBytes } from "./coprocessor";
 import { buildEvalContext, collectPlanRows, type ExecRuntime } from "./operators";
@@ -406,22 +410,19 @@ async function buildUpdateOpsForRow(
   return [...ops, ...ftsOps];
 }
 
+async function stageRowDelete(txn: TxnHandle, table: TableSchema, row: StoredRow, foreign: ForeignKeys): Promise<void> {
+  txn.stageWrites(buildDeleteOpsForRow(table, row.dataKey, row.raw, row.slots, foreign));
+  if (table.fts) txn.stageWrites(await buildFtsDeleteOps(txn, table, row.slots));
+}
+
 /** REPLACE で衝突した既存行を消す。 */
 async function stageRowDeletes(txn: TxnHandle, table: TableSchema, hits: readonly ConflictHit[]): Promise<void> {
   const foreign = await foreignEntryKeys(
     txn,
     table,
-    hits.map((h) => h.existingSlots),
+    hits.map((h) => h.row.slots),
   );
-  for (let i = 0; i < hits.length; i++) {
-    const hit = hits[i]!;
-    txn.stageWrites(
-      buildDeleteOpsForRow(table, hit.existingDataKey, hit.existingRaw, hit.existingSlots, foreign[i]!),
-    );
-    if (table.fts) {
-      txn.stageWrites(await buildFtsDeleteOps(txn, table, hit.existingSlots));
-    }
-  }
+  for (let i = 0; i < hits.length; i++) await stageRowDelete(txn, table, hits[i]!.row, foreign[i]!);
 }
 
 /** INTEGER PRIMARY KEY 列への厳密整数変換。NULL は「振ってもらう」なのでそのまま返す。 */
@@ -475,6 +476,23 @@ class RowRules {
     if (!table.strict || table.checks?.length) return;
     if (stop && !stop.index && table.rowidMode !== "without_rowid" && order[0] === stop) return;
     this.checkTypes(row, table.columns);
+  }
+  /**
+   * BEFORE の TRIGGER が見る NEW。値は書くときと同じだが、制約はまだ調べない。`raw` には `finish` と同じ値を書き戻す。
+   * STRICT の型だけは、SQLite が親和性と一緒に見るので、TRIGGER より先に誤りになる。
+   */
+  draft(raw: RawRowValue[], oldSlots?: readonly SqlValue[]): SqlValue[] {
+    const { table } = this;
+    const base = table.columns.filter((c) => !c.generated);
+    const ipk = table.rowidMode === "ipk" ? table.pkColumns[0]!.columnId : undefined;
+    if (oldSlots && table.rowidMode === "hidden_rowid" && !isToastPointer(raw[0] ?? null)) raw[0] = sqlInt(requireInt64(raw[0] as SqlValue));
+    for (const col of base) {
+      const val = raw[col.slotIndex] ?? null;
+      if (!isToastPointer(val)) raw[col.slotIndex] = col.columnId === ipk ? sqlInt(requireInt64(val)) : applyAffinity(val, col.affinity);
+    }
+    const row = this.withGenerated(raw, base, oldSlots);
+    if (table.strict) this.checkTypes(row, table.columns);
+    return row;
   }
   /**
    * 書く行 `raw` を仕上げ、全ての列の値を返す。`raw` には親和性を適用した値と STORED 列の値を書き戻す。未変更の ToastPointer は
@@ -566,11 +584,28 @@ const replaces = (c: UniqueConstraint) => !c.upsert && c.action === "REPLACE";
 /** 衝突したら、挿入や更新をせずに次の行へ進むか。 */
 const skips = (c: UniqueConstraint) => (c.upsert ? c.upsert.action === "NOTHING" : c.action === "IGNORE");
 
+/** 表に今ある行。slots は、読むと決めた列だけ値が揃っている (NeededSlots)。 */
+interface StoredRow {
+  readonly dataKey: Uint8Array;
+  readonly raw: RawRowValue[];
+  readonly slots: SqlValue[];
+}
+
 interface ConflictHit {
   readonly constraint: UniqueConstraint;
-  readonly existingDataKey: Uint8Array;
-  readonly existingRaw: RawRowValue[];
-  readonly existingSlots: SqlValue[];
+  readonly row: StoredRow;
+}
+
+/** 本体のキーの指す行を読む。なければ null。 */
+async function loadRow(txn: TxnHandle, table: TableSchema, dataKey: Uint8Array, needed: NeededSlots): Promise<StoredRow | null> {
+  const bytes = await txn.getPoint(dataKey);
+  return bytes === null ? null : decodeRow(txn, table, dataKey, bytes, needed);
+}
+
+async function decodeRow(txn: TxnHandle, table: TableSchema, dataKey: Uint8Array, bytes: Uint8Array, needed: NeededSlots): Promise<StoredRow> {
+  const raw = decodeFullRawTableRow(table, bytes);
+  const hydrated = await hydrateRawRowAsync(txn, table.tableId, slot16OfDataKey(dataKey), raw, needed.stored);
+  return { dataKey, raw, slots: readableRow(table, hydrated, needed) };
 }
 
 function constraintLabel(table: TableSchema, columns: readonly IndexColumnSpec[], indexName?: string): string {
@@ -648,22 +683,12 @@ async function detectConflicts(
 ): Promise<{ readonly replaced: readonly ConflictHit[]; readonly stop?: ConflictHit }> {
   const replaced: ConflictHit[] = [];
   const selfDataKey = oldSlots && encodeDataKeyForRow(table, oldSlots);
-  const rowCache = new Map<string, { readonly raw: RawRowValue[]; readonly slots: SqlValue[] } | null>();
-  const readRow = async (
-    dataKey: Uint8Array,
-  ): Promise<{ readonly raw: RawRowValue[]; readonly slots: SqlValue[] } | null> => {
+  const rowCache = new Map<string, StoredRow | null>();
+  const readRow = async (dataKey: Uint8Array): Promise<StoredRow | null> => {
     const hex = bytesToHex(dataKey);
-    if (rowCache.has(hex)) return rowCache.get(hex)!;
-    const rawBytes = await txn.getPoint(dataKey);
-    if (rawBytes === null) {
-      rowCache.set(hex, null);
-      return null;
-    }
-    const existingRaw = decodeFullRawTableRow(table, rawBytes);
-    const hydrated = await hydrateRawRowAsync(txn, table.tableId, slot16OfDataKey(dataKey), existingRaw, needed.stored);
-    const entry = { raw: existingRaw, slots: readableRow(table, hydrated, needed) };
-    rowCache.set(hex, entry);
-    return entry;
+    let row = rowCache.get(hex);
+    if (row === undefined) rowCache.set(hex, (row = await loadRow(txn, table, dataKey, needed)));
+    return row;
   };
 
   for (const c of order) {
@@ -689,10 +714,10 @@ async function detectConflicts(
     if (selfDataKey && bytesEqual(targetDataKey, selfDataKey)) continue;
     // Q4/Q5: public 一意索引のエントリが存在すれば対応する本体行も必ず存在するので、行を使わない動作なら読まない。
     if (c.index?.state === "public" && skips(c))
-      return { replaced, stop: { constraint: c, existingDataKey: targetDataKey, existingRaw: [], existingSlots: [] } };
-    const existing = await readRow(targetDataKey);
-    if (existing === null) continue;
-    const hit = { constraint: c, existingDataKey: targetDataKey, existingRaw: existing.raw, existingSlots: existing.slots };
+      return { replaced, stop: { constraint: c, row: { dataKey: targetDataKey, raw: [], slots: [] } } };
+    const row = await readRow(targetDataKey);
+    if (row === null) continue;
+    const hit = { constraint: c, row };
     if (!replaces(c)) return { replaced, stop: hit };
     replaced.push(hit);
   }
@@ -704,7 +729,7 @@ function distinctHits(hits: readonly ConflictHit[]): ConflictHit[] {
   const seen = new Set<string>();
   const out: ConflictHit[] = [];
   for (const h of hits) {
-    const hex = bytesToHex(h.existingDataKey);
+    const hex = bytesToHex(h.row.dataKey);
     if (seen.has(hex)) continue;
     seen.add(hex);
     out.push(h);
@@ -773,11 +798,11 @@ const readsLastRowid = (e: BoundExpr): boolean => someExpr(e, (n) => isLastRowid
 /**
  * INSERT の値の式が last_insert_rowid() を読むとき、入力の行と、行ごとに評価する式に分ける。SQLite は 1 行の値を作っては入れる
  * ので、`VALUES (last_insert_rowid(), 'a'), (last_insert_rowid(), 'b')` の 2 行目は 1 行目の rowid を見る。ただし入れる先の表を
- * 読む文と RETURNING のある文は、値を一時表に作り終えてから入れるので、どの行も文の前の値を見る。
+ * 読む文と、RETURNING か TRIGGER のある文は、値を一時表に作り終えてから入れるので、どの行も文の前の値を見る。
  */
 function rowByRowSource(stmt: BoundInsertStmt): { input: LogicalPlan | null; exprsAt: (row: number) => readonly BoundExpr[] } | null {
   const { source } = stmt;
-  if (!source || stmt.returning) return null;
+  if (!source || stmt.returning || stmt.triggers) return null;
   if (source.kind === "values") {
     if (!source.rows.some((r) => r.some(readsLastRowid)) || planReadsTable(source, stmt.table.tableId)) return null;
     return { input: null, exprsAt: (row) => source.rows[row]! };
@@ -938,6 +963,201 @@ function exprRefsColIndex(expr: BoundExpr, colIdx: number): boolean {
   return refs.has(colIdx);
 }
 
+/**
+ * 1 つの文が書く行を、1 行ずつ積む。INSERT・UPDATE・DELETE・DO UPDATE の「行を 1 つ書く」所は全てここを通り、書いた行の数と
+ * RETURNING の行もここで数え、行ごとの TRIGGER もここだけで動かす。どの行をどんな値で書くか (対象の走査、先読み、DEFAULT、衝突したときの分かれ道) は、文の側が決める。
+ */
+class RowWriter {
+  private changes = 0;
+  private readonly returned: ReturnType<typeof makeReturnedCollector>;
+
+  constructor(
+    private readonly txn: TxnHandle,
+    private readonly table: TableSchema,
+    private readonly rt: ExecRuntime,
+    private readonly returning: BoundReturningSpec | undefined,
+    maxBytes: number,
+    private readonly fire: TriggerRunner,
+  ) {
+    this.returned = makeReturnedCollector(maxBytes);
+  }
+
+  /** 文 1 つ分の書込を行う。誤りになれば、この文の書込だけを戻す。 */
+  async statement(write: () => Promise<void>): Promise<DmlResult> {
+    const sp = this.txn.createSavepoint();
+    try {
+      await write();
+    } catch (err) {
+      this.txn.rollbackToSavepoint(sp);
+      throw err;
+    }
+    return { changes: this.changes, columns: this.returning?.schema.map((c) => c.name) ?? [], rows: this.returned.rows };
+  }
+
+  /** 行を書いた後の始末。RETURNING は、AFTER の TRIGGER が行を書き換える前の値を返す。 */
+  private async wrote(slots: readonly SqlValue[], triggers: RowTriggers | undefined, rows: TriggerRows): Promise<void> {
+    this.changes++;
+    if (this.returning) this.returned.push(await evalReturningRow(this.returning, slots, this.rt));
+    if (triggers) await this.fire.run(triggers.after, rows);
+  }
+
+  /** 入れる行 `raw` の BEFORE の TRIGGER を動かす。行を飛ばすなら false。まだ決まっていない rowid は、SQLite と同じく -1 に見える。 */
+  async beforeInsert(raw: readonly RawRowValue[], rules: RowRules, autoRowidSlot: number | undefined, triggers: RowTriggers): Promise<boolean> {
+    const shown = [...raw];
+    if (autoRowidSlot !== undefined) shown[autoRowidSlot] = sqlInt(-1n);
+    return this.fire.run(triggers.before, { new: rules.draft(shown) });
+  }
+
+  /** 検査の済んだ行を入れる。`inserted` は、RETURNING を評価する前に呼ぶ。 */
+  async insert(slots: readonly SqlValue[], inserted: () => void, triggers: RowTriggers | undefined): Promise<void> {
+    const { txn, table } = this;
+    txn.stageWrites(buildInsertOpsForRow(txn, table, slots));
+    if (table.fts) txn.stageWrites(await buildFtsInsertOps(txn, table, slots));
+    inserted();
+    await this.wrote(slots, triggers, { new: slots });
+  }
+
+  /** 行 `old` に `assign` の代入を施し、制約を調べて書く。 */
+  async update(old: StoredRow, assign: (target: RawRowValue[]) => Promise<void>, how: UpdateRules): Promise<void> {
+    const { txn, table } = this;
+    const { rules, order, triggers } = how;
+    const raw: RawRowValue[] = [...old.raw];
+    await assign(raw);
+    const before = old.slots;
+    if (triggers && triggers.before.length > 0) {
+      if (!(await this.fire.run(triggers.before, { old: before, new: rules.draft(raw, before) }))) return;
+      if (triggers.before.some(writesRows)) {
+        // TRIGGER が行を書き換えていれば、代入しない列は今の値に従う。消していれば、書く行がない。
+        const now = await loadRow(txn, table, old.dataKey, how.reads);
+        if (!now) return;
+        now.raw.forEach((v, slot) => !how.assigned.has(slot) && (raw[slot] = v));
+        old = now;
+      }
+    }
+    const slots = rules.finish(raw, { oldSlots: old.slots });
+    if (!slots) return; // 動作が IGNORE の制約を破った
+    const { replaced, stop } = await detectConflicts(txn, table, slots, order, old.slots, how.replaceReads);
+    rules.checkTypesAfterRowid(slots, order, stop?.constraint);
+    if (stop) {
+      if (skips(stop.constraint)) return;
+      throw new ConstraintError(stop.constraint.label);
+    }
+    if (replaced.length > 0) await stageRowDeletes(txn, table, distinctHits(replaced));
+    txn.stageWrites(await buildUpdateOpsForRow(txn, table, old.dataKey, old.raw, old.slots, raw, slots));
+    await this.wrote(slots, triggers, { old: before, new: slots });
+  }
+
+  async delete(old: StoredRow, foreign: ForeignKeys): Promise<void> {
+    await stageRowDelete(this.txn, this.table, old, foreign);
+    await this.wrote(old.slots, undefined, {});
+  }
+
+  /** TRIGGER のある表の行を消す。前の行の TRIGGER が消していれば何もしない。`reads` は、行のうち使う所。 */
+  async deleteWithTriggers(dataKey: Uint8Array, reads: NeededSlots, triggers: RowTriggers): Promise<void> {
+    const { txn, table } = this;
+    let row = await loadRow(txn, table, dataKey, reads);
+    if (!row) return;
+    const old = row.slots;
+    if (!(await this.fire.run(triggers.before, { old }))) return;
+    if (triggers.before.some(writesRows)) row = await loadRow(txn, table, dataKey, reads);
+    if (!row) return;
+    await stageRowDelete(txn, table, row, await foreignKeysOf(txn, table, row.slots));
+    await this.wrote(old, triggers, { old });
+  }
+}
+
+/** `RowWriter.update` が 1 つの文の間使い回すもの。 */
+interface UpdateRules {
+  readonly rules: RowRules;
+  readonly order: readonly UniqueConstraint[];
+  /** 代入する列のスロット。 */
+  readonly assigned: ReadonlySet<number>;
+  /** 書き換える行のうち使う所。 */
+  readonly reads: NeededSlots;
+  /** REPLACE で消す行のうち使う所。 */
+  readonly replaceReads: NeededSlots;
+  readonly triggers?: RowTriggers;
+}
+
+// ---- 行ごとの TRIGGER ----
+
+/** TRIGGER の本体から見える行。値は物理スロットの順に並ぶ。 */
+type TriggerRows = { readonly [K in TriggerValueRef["row"]]?: readonly SqlValue[] };
+
+const writesRows = (t: BoundTrigger): boolean => t.steps.some((s) => s.stmt.kind !== "query");
+
+/** TRIGGER が名指す行の列。読む列の集合 (NeededSlots) に加えるために、列の式の形にする。 */
+function triggerReads(triggers: RowTriggers | undefined): BoundExpr[] {
+  if (!triggers) return [];
+  const refs = [...triggers.before, ...triggers.after].flatMap((t) => [...(t.when?.refs ?? []), ...t.steps.flatMap((s) => s.refs)]);
+  return refs.map((r) => ({ kind: "col", index: r.slot, affinity: null, collation: "BINARY" }));
+}
+
+/**
+ * TRIGGER の本体を動かす。本体の文は、動かした文と同じ取引・同じ時刻で、ふつうの文として実行する。読んだ範囲は取引の読取集合に、
+ * 書いた行は書込集合に入るので、直列化可能性のための仕組みは要らない。
+ */
+class TriggerRunner {
+  constructor(
+    private readonly txn: TxnHandle,
+    private readonly optOptions: OptimizeOptions | undefined,
+    private readonly nowMs: number | undefined,
+    /** 今動いている TRIGGER の名前 (外から順)。動いている間は、同じものを動かさない (recursive_triggers = OFF)。 */
+    private readonly active: readonly string[],
+  ) {}
+
+  /** 行 1 つの TRIGGER を順に動かす。RAISE(IGNORE) でこの行をやめたら false。それまでに書いたものは残る。 */
+  async run(triggers: readonly BoundTrigger[], rows: TriggerRows): Promise<boolean> {
+    try {
+      for (const t of triggers) if (!this.active.includes(t.name)) await this.program(t, rows);
+      return true;
+    } catch (e) {
+      if (e instanceof RaiseIgnore) return false;
+      throw e;
+    }
+  }
+
+  private async program(trigger: BoundTrigger, rows: TriggerRows): Promise<void> {
+    const { txn, optOptions, nowMs } = this;
+    const valuesOf = (refs: readonly TriggerValueRef[]) => refs.map((r) => rows[r.row]![r.slot] ?? null);
+    const runtime = (params: readonly SqlValue[]): ExecRuntime => ({
+      txn,
+      params,
+      nowMs,
+      optOptions,
+      maxMemoryBytes: optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES,
+      uncorrelatedCache: new Map(),
+    });
+    if (trigger.when && toSqliteBool(await evalExprAsync(trigger.when.expr, [], buildEvalContext(runtime(valuesOf(trigger.when.refs))))) !== true) return;
+    const connection = optOptions?.connection;
+    const outer = connection && { changes: connection.changes, lastInsertRowid: connection.lastInsertRowid };
+    const active = [...this.active, trigger.name];
+    try {
+      for (const { stmt, refs } of trigger.steps) {
+        const params = valuesOf(refs);
+        const options = { ...optOptions, params };
+        if (stmt.kind === "query") {
+          await collectPlanRows(optimizeAndPlan(stmt.plan, { ...options, nowMs }), runtime(params));
+          continue;
+        }
+        const { changes } =
+          stmt.kind === "insert"
+            ? await executeInsert(stmt, txn, params, options, nowMs, active)
+            : stmt.kind === "update"
+              ? await executeUpdate(stmt, txn, params, options, nowMs, active)
+              : await executeDelete(stmt, txn, params, options, nowMs, active);
+        if (connection) {
+          connection.changes = BigInt(changes);
+          connection.totalChanges += connection.changes;
+        }
+      }
+    } finally {
+      // 本体の中の件数と rowid は、外の文からは見えない。total_changes() だけが残る。
+      if (connection) Object.assign(connection, outer);
+    }
+  }
+}
+
 const DML_PREFETCH_ROW_WINDOW = 64;
 const DML_PREFETCH_MAX_KEYS = 256;
 
@@ -959,6 +1179,8 @@ export async function executeInsert(
   params: readonly SqlValue[],
   optOptions?: OptimizeOptions,
   nowMs?: number,
+  /** この文を本体に持つ、動いている TRIGGER の名前。 */
+  active: readonly string[] = [],
 ): Promise<DmlResult> {
   const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   const rt: ExecRuntime = {
@@ -980,12 +1202,12 @@ export async function executeInsert(
   } else if (rowByRow && !rowByRow.input) {
     sourceRows = (stmt.source as Extract<LogicalPlan, { kind: "values" }>).rows.map(() => []);
   } else {
-    const phys = optimizeAndPlan(rowByRow?.input ?? stmt.source!, {
-      ...optOptions,
-      params,
-      nowMs,
-      maxMemoryBytes: maxBytes,
-    });
+    const source = rowByRow?.input ?? stmt.source!;
+    const plan = (logical: LogicalPlan) => optimizeAndPlan(logical, { ...optOptions, params, nowMs, maxMemoryBytes: maxBytes });
+    // 読んだ順に rowid を振って保存するので、ハッシュの順のままにしない。
+    const inOrder = inKeyOrder(source);
+    let phys = plan(source);
+    if (inOrder !== source && !followsNarrowedIndex(phys)) phys = plan(inOrder);
     sourceRows = await collectPlanRows(phys, rt);
   }
 
@@ -1004,7 +1226,10 @@ export async function executeInsert(
   // 衝突検査後 (または excluded.rowid 参照時) まで遅延する。allocateRowid は空きを保証するので PK 衝突しない。
   const insertRules = new RowRules(table, ctx, stmt.conflictAction);
   const upsertRules = new Map(
-    stmt.upserts.map((u) => [u, new RowRules(table, ctx, "ABORT", assignedSlots(u.assignments ?? []))]),
+    stmt.upserts.map((u) => {
+      const assigned = assignedSlots(u.assignments ?? []);
+      return [u, { rules: new RowRules(table, ctx, "ABORT", assigned), assigned, order: updateCheckOrder, triggers: u.triggers }];
+    }),
   );
   const canDeferAutoRowid =
     hasAutoRowid && !indexUsesRowid && !insertRules.refsSlot(rowidSlot) && (insertRules.maySkip || checkOrder.some((c) => c.upsert || c.action === "IGNORE"));
@@ -1025,7 +1250,7 @@ export async function executeInsert(
     if (u.where) upsertExprs.push(u.where);
     if (u.assignments) {
       for (const a of u.assignments) upsertExprs.push(a.expr);
-      upsertExprs.push(...upsertRules.get(u)!.exprs);
+      upsertExprs.push(...upsertRules.get(u)!.rules.exprs, ...triggerReads(u.triggers));
     }
   }
   if (stmt.upserts.length > 0 && stmt.returning) {
@@ -1037,9 +1262,7 @@ export async function executeInsert(
       : checkOrder.some(replaces)
         ? deleteNeededSlots
         : NOTHING_NEEDED;
-  const sp = txn.createSavepoint();
-  const returned = makeReturnedCollector(maxBytes);
-  let changes = 0;
+  const writer = new RowWriter(txn, table, rt, stmt.returning, maxBytes, new TriggerRunner(txn, optOptions, nowMs, active));
   let lastInsertRowid: bigint | null = null;
 
   /**
@@ -1188,7 +1411,7 @@ export async function executeInsert(
     return Math.max(startRow + 1, endRow);
   };
 
-  try {
+  const result = await writer.statement(async () => {
     let prefetchedUntil = 0;
     for (let rowIdx = 0; rowIdx < sourceRows.length; rowIdx++) {
       // 前の行の rowid に依る値は、先に作れない。
@@ -1214,8 +1437,10 @@ export async function executeInsert(
 
       // rowid / IPK: 明示値は整数へ厳密変換し (非整数は datatype mismatch)、NULL なら自動採番 (条件を満たせば遅延) する。
       let deferredRowid = false;
+      let autoRowid = false;
       if (hasAutoRowid) {
         const explicit = coerceIpkValue(slots[rowidSlot] ?? null);
+        autoRowid = explicit === null;
         if (explicit !== null) {
           slots[rowidSlot] = explicit;
         } else if (canDeferAutoRowid) {
@@ -1230,6 +1455,11 @@ export async function executeInsert(
         deferredRowid = false;
       };
 
+      if (stmt.triggers && stmt.triggers.before.length > 0) {
+        // 採番を先に済ませた行でも、BEFORE からは決まっていないように見せる。
+        const auto = hasAutoRowid && autoRowid ? rowidSlot : undefined;
+        if (!(await writer.beforeInsert(slots, insertRules, auto, stmt.triggers))) continue;
+      }
       const finished = insertRules.finish(slots, deferredRowid ? { skipSlot: rowidSlot } : {});
       if (!finished) continue; // 動作が IGNORE の制約を破った
       slots = finished;
@@ -1250,75 +1480,30 @@ export async function executeInsert(
         if (!upsert) throw new ConstraintError(stop.constraint.label);
         if (deferredRowid && upsertUsesExcludedRowid(upsert)) await ensureRowid();
         // DO UPDATE SET ... [WHERE ...]: 衝突した行を UPDATE する (挿入しようとした行は捨てる)。
-        const evalRow = [...stop.existingSlots, ...slots];
+        const evalRow = [...stop.row.slots, ...slots];
         if (upsert.where) {
           const condVal = exprContainsSubquery(upsert.where)
             ? await evalExprAsync(upsert.where, evalRow, ctx)
             : evalExprSync(upsert.where, evalRow, ctx);
           if (toSqliteBool(condVal) !== true) continue;
         }
-        const updatedRaw: RawRowValue[] = [...stop.existingRaw];
-        await applyAssignmentsInPlace(table, upsert.assignments ?? [], evalRow, updatedRaw, ctx);
-        const updateRules = upsertRules.get(upsert)!;
-        const updatedSlots = updateRules.finish(updatedRaw, { oldSlots: stop.existingSlots })!;
-        const broken = await detectConflicts(
-          txn,
-          table,
-          updatedSlots,
-          updateCheckOrder,
-          stop.existingSlots,
-          NOTHING_NEEDED,
-        );
-        updateRules.checkTypesAfterRowid(updatedSlots, updateCheckOrder, broken.stop?.constraint);
-        if (broken.stop) throw new ConstraintError(broken.stop.constraint.label);
-        txn.stageWrites(
-          await buildUpdateOpsForRow(
-            txn,
-            table,
-            stop.existingDataKey,
-            stop.existingRaw,
-            stop.existingSlots,
-            updatedRaw,
-            updatedSlots,
-          ),
-        );
-        changes++;
-        if (stmt.returning) {
-          returned.push(await evalReturningRow(stmt.returning, updatedSlots, rt));
-        }
+        const assign = (target: RawRowValue[]) => applyAssignmentsInPlace(table, upsert.assignments ?? [], evalRow, target, ctx);
+        await writer.update(stop.row, assign, { ...upsertRules.get(upsert)!, reads: conflictNeeded, replaceReads: NOTHING_NEEDED });
         continue;
       }
       if (replaced.length > 0) await stageRowDeletes(txn, table, distinctHits(replaced));
 
       await ensureRowid();
-      txn.stageWrites(buildInsertOpsForRow(txn, table, slots));
-      if (table.fts) {
-        txn.stageWrites(await buildFtsInsertOps(txn, table, slots));
-      }
-      changes++;
-      if (table.rowidMode !== "without_rowid") {
-        const rowid = slots[table.pkColumns[0]!.slotIndex];
-        if (rowid?.tag === "int") {
-          lastInsertRowid = rowid.value;
-          // 後の行と RETURNING の last_insert_rowid() が見る。文が失敗しても戻らない (SQLite と同じ)。
-          if (optOptions?.connection) optOptions.connection.lastInsertRowid = rowid.value;
-        }
-      }
-      if (stmt.returning) {
-        returned.push(await evalReturningRow(stmt.returning, slots, rt));
-      }
+      await writer.insert(slots, () => {
+        const rowid = table.rowidMode === "without_rowid" ? null : slots[table.pkColumns[0]!.slotIndex]!;
+        if (rowid?.tag !== "int") return;
+        lastInsertRowid = rowid.value;
+        // 後の行と RETURNING の last_insert_rowid() が見る。文が失敗しても戻らない (SQLite と同じ)。
+        if (optOptions?.connection) optOptions.connection.lastInsertRowid = rowid.value;
+      }, stmt.triggers);
     }
-  } catch (err) {
-    txn.rollbackToSavepoint(sp);
-    throw err;
-  }
-
-  return {
-    changes,
-    columns: stmt.returning ? stmt.returning.schema.map((c) => c.name) : [],
-    rows: returned.rows,
-    lastInsertRowid,
-  };
+  });
+  return { ...result, lastInsertRowid };
 }
 
 /**
@@ -1384,6 +1569,8 @@ export async function executeUpdate(
   params: readonly SqlValue[],
   optOptions?: OptimizeOptions,
   nowMs?: number,
+  /** この文を本体に持つ、動いている TRIGGER の名前。 */
+  active: readonly string[] = [],
 ): Promise<DmlResult> {
   const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   const rt: ExecRuntime = {
@@ -1398,10 +1585,10 @@ export async function executeUpdate(
   const table = stmt.table;
   const values = stmt.assignments.map((a) => a.expr);
   // 代入する値を、対象の行を選ぶ計画の中で決めるか。副問い合わせが先に書き換わった行を見ないなら、行ごとに走らせるより、
-  // 計画の中でまとめて求めるほうが速く、答えは同じになる (update-values.ts)。
+  // 計画の中でまとめて求めるほうが速く、答えは同じになる (update-values.ts)。TRIGGER は他の表も書くので、行ごとに走らせる。
   const planValues =
     stmt.from !== undefined ||
-    (!stmt.orderBy && !stmt.limit && values.some(exprContainsSubquery) && valuesFixedBeforeWrites(values, table.tableId));
+    (!stmt.triggers && !stmt.orderBy && !stmt.limit && values.some(exprContainsSubquery) && valuesFixedBeforeWrites(values, table.tableId));
 
   // 1. オプティマイザ経由で対象行の主キーだけを実体化 (最小 ReadSpan + Halloween 問題防止 + 非参照 TOAST 列の無水和)
   const targetLogical = buildDmlTargetPlan(
@@ -1427,15 +1614,15 @@ export async function executeUpdate(
 
   // 2. 文単位 Savepoint の下で更新を適用
   const checkOrder = constraintCheckOrder(table, [], stmt.conflictAction);
-  const rules = new RowRules(table, ctx, stmt.conflictAction, assignedSlots(stmt.assignments));
+  const assigned = assignedSlots(stmt.assignments);
+  const rules = new RowRules(table, ctx, stmt.conflictAction, assigned);
   const needed = collectNeededSlots(table, {
-    exprs: [...(planValues ? [] : values), ...rules.exprs, ...(stmt.returning?.exprs ?? [])],
+    exprs: [...(planValues ? [] : values), ...rules.exprs, ...(stmt.returning?.exprs ?? []), ...triggerReads(stmt.triggers)],
   });
   const replaceNeeded = checkOrder.some(replaces) ? collectNeededSlots(table) : NOTHING_NEEDED;
-  const sp = txn.createSavepoint();
-  const returned = makeReturnedCollector(maxBytes);
-  let changes = 0;
+  const writer = new RowWriter(txn, table, rt, stmt.returning, maxBytes, new TriggerRunner(txn, optOptions, nowMs, active));
   const assignmentsHaveSubquery = !planValues && values.some(exprContainsSubquery);
+  const how: UpdateRules = { rules, order: checkOrder, assigned, reads: needed, replaceReads: replaceNeeded, triggers: stmt.triggers };
   const buildingUniqueIndexes = table.indexes.filter(mayHoldForeignEntry);
   const draws = new RowDraws(ctx, stmt.assignments.map((a) => a.expr));
 
@@ -1508,7 +1695,7 @@ export async function executeUpdate(
     return Math.max(startIdx + 1, endIdx);
   };
 
-  try {
+  return writer.statement(async () => {
     let prefetchedUntil = 0;
     for (let rowIdx = 0; rowIdx < matchedPks.length; rowIdx++) {
       if (matchedPks.length > 1 && rowIdx >= prefetchedUntil) {
@@ -1517,51 +1704,16 @@ export async function executeUpdate(
       const pkVals = matchedPks[rowIdx]!.slice(0, pkWidth);
       const dataKey = encodeDataKeyForPk(table, pkVals);
       // OR REPLACE 等で既に削除済みになっていないか確認し、最新の本体行を取得
-      const stillThere = await txn.getPoint(dataKey);
-      if (stillThere === null) continue;
-      const oldRaw = decodeFullRawTableRow(table, stillThere);
-      const oldHydrated = await hydrateRawRowAsync(
-        txn,
-        table.tableId,
-        slot16OfDataKey(dataKey),
-        oldRaw,
-        needed.stored,
-      );
-      const oldSlots = readableRow(table, oldHydrated, needed);
-      const newRaw: RawRowValue[] = [...oldRaw];
-
+      const old = await loadRow(txn, table, dataKey, needed);
+      if (!old) continue;
       const planned = plannedValues(rowIdx);
-      if (planned) stmt.assignments.forEach((a, i) => (newRaw[a.column.slotIndex] = planned[i]!));
-      else await applyAssignmentsInPlace(table, stmt.assignments, oldSlots, newRaw, draws.final(rowIdx));
-
-      const newSlots = rules.finish(newRaw, { oldSlots });
-      if (!newSlots) continue;
-      const { replaced, stop } = await detectConflicts(txn, table, newSlots, checkOrder, oldSlots, replaceNeeded);
-      rules.checkTypesAfterRowid(newSlots, checkOrder, stop?.constraint);
-      if (stop) {
-        if (skips(stop.constraint)) continue;
-        throw new ConstraintError(stop.constraint.label);
-      }
-      if (replaced.length > 0) await stageRowDeletes(txn, table, distinctHits(replaced));
-
-      txn.stageWrites(
-        await buildUpdateOpsForRow(txn, table, dataKey, oldRaw, oldSlots, newRaw, newSlots),
-      );
-      changes++;
-      if (stmt.returning) {
-        returned.push(await evalReturningRow(stmt.returning, newSlots, rt));
-      }
+      const assign = async (target: RawRowValue[]) => {
+        if (planned) stmt.assignments.forEach((a, i) => (target[a.column.slotIndex] = planned[i]!));
+        else await applyAssignmentsInPlace(table, stmt.assignments, old.slots, target, draws.final(rowIdx));
+      };
+      await writer.update(old, assign, how);
     }
-  } catch (err) {
-    txn.rollbackToSavepoint(sp);
-    throw err;
-  }
-
-  return {
-    changes,
-    columns: stmt.returning ? stmt.returning.schema.map((c) => c.name) : [],
-    rows: returned.rows,
-  };
+  });
 }
 
 // ---- DELETE 実行 ----
@@ -1572,6 +1724,8 @@ export async function executeDelete(
   params: readonly SqlValue[],
   optOptions?: OptimizeOptions,
   nowMs?: number,
+  /** この文を本体に持つ、動いている TRIGGER の名前。 */
+  active: readonly string[] = [],
 ): Promise<DmlResult> {
   const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   const rt: ExecRuntime = {
@@ -1606,21 +1760,19 @@ export async function executeDelete(
   // 2. 本体行だけを 1 回の batchGet で取得し、索引・FTS・RETURNING に必要な列だけを水和する (非参照 TOAST 列は 0 読取)
   const dataKeys = matchedPks.map((pkVals) => encodeDataKeyForPk(table, pkVals));
   const rawValues = dataKeys.length > 0 ? await txn.batchGet(dataKeys) : [];
-  const needed = collectNeededSlots(table, { exprs: stmt.returning?.exprs });
-  const targets: { readonly dataKey: Uint8Array; readonly oldRaw: RawRowValue[]; readonly oldSlots: SqlValue[] }[] = [];
+  const needed = collectNeededSlots(table, { exprs: [...(stmt.returning?.exprs ?? []), ...triggerReads(stmt.triggers)] });
+  const writer = new RowWriter(txn, table, rt, stmt.returning, maxBytes, new TriggerRunner(txn, optOptions, nowMs, active));
+  const { triggers } = stmt;
+  if (triggers) {
+    // 前の行の TRIGGER が後の行を変え得るので、1 行ずつ読み直す。上の batchGet で読んであるので、往復は増えない。
+    return writer.statement(async () => {
+      for (const dataKey of dataKeys) await writer.deleteWithTriggers(dataKey, needed, triggers);
+    });
+  }
+  const targets: StoredRow[] = [];
   for (let i = 0; i < dataKeys.length; i++) {
-    const rawBytes = rawValues[i];
-    if (!rawBytes) continue;
-    const dataKey = dataKeys[i]!;
-    const oldRaw = decodeFullRawTableRow(table, rawBytes);
-    const hydrated = await hydrateRawRowAsync(
-      txn,
-      table.tableId,
-      slot16OfDataKey(dataKey),
-      oldRaw,
-      needed.stored,
-    );
-    targets.push({ dataKey, oldRaw, oldSlots: readableRow(table, hydrated, needed) });
+    const bytes = rawValues[i];
+    if (bytes) targets.push(await decodeRow(txn, table, dataKeys[i]!, bytes, needed));
   }
 
   // 消す行が多くても、持ち主の読取は束ねて 1 回で済ませる。この文が途中で消す行のエントリは、どの行から見ても消える側なので、
@@ -1628,37 +1780,13 @@ export async function executeDelete(
   const foreign = await foreignEntryKeys(
     txn,
     table,
-    targets.map((t) => t.oldSlots),
+    targets.map((t) => t.slots),
   );
   if (table.fts && targets.length > 1) {
     await txn.batchGet(ftsStatsKeysOf(table.tableId), { recordReadSpan: false });
   }
 
-  const sp = txn.createSavepoint();
-  const returned = makeReturnedCollector(maxBytes);
-  let changes = 0;
-
-  try {
-    for (const [i, target] of targets.entries()) {
-      txn.stageWrites(
-        buildDeleteOpsForRow(table, target.dataKey, target.oldRaw, target.oldSlots, foreign[i]!),
-      );
-      if (table.fts) {
-        txn.stageWrites(await buildFtsDeleteOps(txn, table, target.oldSlots));
-      }
-      changes++;
-      if (stmt.returning) {
-        returned.push(await evalReturningRow(stmt.returning, target.oldSlots, rt));
-      }
-    }
-  } catch (err) {
-    txn.rollbackToSavepoint(sp);
-    throw err;
-  }
-
-  return {
-    changes,
-    columns: stmt.returning ? stmt.returning.schema.map((c) => c.name) : [],
-    rows: returned.rows,
-  };
+  return writer.statement(async () => {
+    for (const [i, row] of targets.entries()) await writer.delete(row, foreign[i]!);
+  });
 }

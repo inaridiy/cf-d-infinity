@@ -513,8 +513,9 @@ function boundPosition(
 
 /**
  * RANGE の `<n> PRECEDING / FOLLOWING`。ORDER BY は 1 項だけ。数値の値は ±n を、TEXT / BLOB は値そのものを
- * 境界にする (SQLite `windowCodeRangeTest`)。NULL の行の境界は NULL の同順位グループの端。
- * 始端は並び順で境界以上の最初の行、終端は境界以下の最後の行。
+ * 境界にする。NULL の行の境界は NULL の同順位グループの端。始端は並び順で境界以上の最初の行、終端は境界以下の最後の行。
+ * SQLite (`windowCodeRangeTest`) は、FOLLOWING では今の行に n を足して相手の行と比べ、PRECEDING では相手の行に n を足して
+ * 今の行と比べる。大きい整数と小数の和は丸まるので、足す側を変えると答えが変わる。
  */
 function rangeOffsetPosition(
   spec: WindowSpec,
@@ -527,13 +528,19 @@ function rangeOffsetPosition(
   const item = spec.orderBy[0]!;
   const kv = part.orderKeys[p]![0] ?? null;
   if (kv === null) return side === "start" ? part.peerStart[p]! : part.peerEnd[p]!;
-  let target: SqlValue = kv;
-  if ((kv.tag === "int" || kv.tag === "real") && offset !== null && (offset.tag === "int" || offset.tag === "real")) {
-    const add = (kind === "following") === (item.dir !== "DESC");
-    target = addNumeric(kv, offset, add);
-  }
+  const isNumber = (v: SqlValue) => v !== null && (v.tag === "int" || v.tag === "real");
+  const shifted = (v: SqlValue) => (isNumber(v) && isNumber(offset) ? addNumeric(v, offset, item.dir !== "DESC") : v);
   const n = part.rows.length;
-  const cmp = (pos: number) => compareOrderByKeys([part.orderKeys[pos]![0] ?? null], [target], [item]);
+  const compare = (a: SqlValue, b: SqlValue) => compareOrderByKeys([a], [b], [item]);
+  // n は負でないので、足さなくても枠に入る行は、足した結果が丸まっても入る。SQLite は、外へ広げる境界でだけこれを先に見る。
+  const widens = (kind === "preceding") === (side === "start");
+  const cmp = (pos: number) => {
+    const key = part.orderKeys[pos]![0] ?? null;
+    const plain = widens ? compare(key, kv) : 0;
+    if (side === "start" ? plain > 0 : plain < 0) return plain;
+    const c = kind === "following" ? compare(key, shifted(kv)) : compare(shifted(key), kv);
+    return widens && plain === 0 && (side === "start" ? c < 0 : c > 0) ? 0 : c;
+  };
   if (side === "start") {
     // 境界以上の最初の位置 (並びは単調なので二分探索)。
     let lo = 0;
@@ -545,9 +552,9 @@ function rangeOffsetPosition(
     }
     return lo;
   }
-  // 境界以下の最後の位置。
+  // 境界以下の最後の位置。PRECEDING の終端は、SQLite がまだ読んでいない、今の組より後ろの行へは進まない。
   let lo = -1;
-  let hi = n - 1;
+  let hi = kind === "preceding" ? part.peerEnd[p]! : n - 1;
   while (lo < hi) {
     const mid = (lo + hi + 1) >> 1;
     if (cmp(mid) <= 0) lo = mid;

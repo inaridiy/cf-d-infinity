@@ -72,13 +72,13 @@ describe("窓の枠", () => {
         const pick = <T>(xs: readonly T[]) => xs[rng.int(0, xs.length)]!;
         await w.check("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, o, v)");
         // 順序の値は整数・実数・文字列・NULL を混ぜ、同順位が多くなるように狭い範囲から選ぶ。
-        const o = () => pick(["1", "2", "3", "4", "6", "2.5", "NULL", ...(seed % 3 === 0 ? ["'a'", "'b'"] : [])]);
+        const o = () => pick(["1", "2", "3", "4", "6", "2.5", "NULL", ...(seed % 3 === 0 ? ["'a'", "'b'"] : []), ...(seed % 4 === 1 ? ["2979304511135040515", "2979304511135040516", "-9007199254740993"] : [])]);
         const v = () => pick(["1", "2", "3", "10", "NULL", ...(seed % 2 === 0 ? ["0.5"] : [])]);
         await w.check(`INSERT INTO t (g, o, v) VALUES ${Array.from({ length: rng.int(1, 25) }, () => `(${rng.int(0, 3)}, ${o()}, ${v()})`).join(", ")}`);
         for (let i = 0; i < 40; i++) {
           if (i === 25) await w.checkAll(["BEGIN", "INSERT INTO t (g, o, v) VALUES (1, 2, 4), (1, 2, 5)", "DELETE FROM t WHERE id = 2"]);
           const units = pick(["ROWS", "RANGE", "GROUPS", "GROUPS"]);
-          const n = () => pick(["0", "1", "2", "5", ...(units === "RANGE" ? ["0.5"] : [])]);
+          const n = () => pick(["0", "1", "2", "5", ...(units === "RANGE" ? ["0.5", "0.3"] : [])]);
           const edge = () => pick(["UNBOUNDED PRECEDING", `${n()} PRECEDING`, "CURRENT ROW", `${n()} FOLLOWING`, "UNBOUNDED FOLLOWING"]);
           const extent = pick([() => edge(), () => `BETWEEN ${edge()} AND ${edge()}`, () => `BETWEEN ${edge()} AND ${edge()}`])();
           const exclude = pick(["", "", " EXCLUDE NO OTHERS", " EXCLUDE CURRENT ROW", " EXCLUDE GROUP", " EXCLUDE TIES"]);

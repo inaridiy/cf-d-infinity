@@ -50,6 +50,8 @@ export interface OutputColumn {
   readonly collationExplicit?: boolean;
   /** 式が返しうる型のビット集合 (`exprTypeMask`)。未指定なら親和性から決める (`typeMaskOfAffinity`)。 */
   readonly typeMask?: number;
+  /** 導出表の列としての名前。`name` と違うときだけ持つ。 */
+  readonly derivedName?: string;
 }
 
 export interface OrderByItem extends SortKeySpec {
@@ -638,7 +640,33 @@ export type BoundUpsertTarget =
   | { readonly kind: "pk" }
   | { readonly kind: "index"; readonly indexId: number };
 
+/** 行の OLD か NEW の列 1 つ (物理スロットの位置)。 */
+export interface TriggerValueRef {
+  readonly row: "old" | "new";
+  readonly slot: number;
+}
+
+/** TRIGGER の本体の文 1 つ。refs の値を、この順に文の引数として渡す。 */
+export interface BoundTriggerStep {
+  readonly stmt: { readonly kind: "query"; readonly plan: LogicalPlan } | BoundInsertStmt | BoundUpdateStmt | BoundDeleteStmt;
+  readonly refs: readonly TriggerValueRef[];
+}
+
+export interface BoundTrigger {
+  readonly name: string;
+  readonly when?: { readonly expr: BoundExpr; readonly refs: readonly TriggerValueRef[] };
+  readonly steps: readonly BoundTriggerStep[];
+}
+
+/** 1 つの文が 1 行を書くたびに動かす TRIGGER。動かす順に並ぶ。 */
+export interface RowTriggers {
+  readonly before: readonly BoundTrigger[];
+  readonly after: readonly BoundTrigger[];
+}
+
 export interface BoundUpsertClause {
+  /** DO UPDATE が動かす UPDATE の TRIGGER。 */
+  readonly triggers?: RowTriggers;
   /** 解決済みの対象制約 (省略時は任意の一意/PK 衝突に一致する catch-all)。 */
   readonly targetConstraint?: BoundUpsertTarget;
   readonly action: "NOTHING" | "UPDATE";
@@ -664,6 +692,7 @@ export interface BoundInsertStmt {
   readonly conflictAction?: ConflictAction;
   readonly upserts: readonly BoundUpsertClause[];
   readonly returning?: BoundReturningSpec;
+  readonly triggers?: RowTriggers;
 }
 
 export interface BoundUpdateStmt {
@@ -683,6 +712,7 @@ export interface BoundUpdateStmt {
   readonly limit?: BoundExpr;
   readonly offset?: BoundExpr;
   readonly returning?: BoundReturningSpec;
+  readonly triggers?: RowTriggers;
 }
 
 export interface BoundDeleteStmt {
@@ -694,6 +724,7 @@ export interface BoundDeleteStmt {
   readonly limit?: BoundExpr;
   readonly offset?: BoundExpr;
   readonly returning?: BoundReturningSpec;
+  readonly triggers?: RowTriggers;
 }
 
 export type BoundStatement =
@@ -967,7 +998,7 @@ export function uniqueColumnNames(names: readonly string[]): string[] {
  */
 export function derivedTableColumns(plan: LogicalPlan, alias: string | undefined): OutputColumn[] {
   const arms = subqueryArms(plan);
-  const names = uniqueColumnNames(plan.schema.map((c) => c.name));
+  const names = uniqueColumnNames(plan.schema.map((c) => c.derivedName ?? c.name));
   return plan.schema.map((c, i) => {
     const affinity = compoundColumnAffinity(arms.map((arm) => arm[i]!));
     const leftColl = arms[0]![i]!.collation;

@@ -15,13 +15,15 @@ import {
   type RegionDescriptor,
   type SchemaState,
   type TableSchema,
+  type TriggerSchema,
   type ViewSchema,
 } from "../contracts/phase1";
-import { ConflictError, NotOwnerError, RetryableSplitError, SqlError, StaleSchemaError } from "../errors";
+import { ConflictError, NotOwnerError, RetryableSplitError, SqlError, StaleSchemaError, UnsupportedError } from "../errors";
 import type { Clock, HlcBytes } from "../hlc";
 import { dropColumn, renameColumn, renameTable, type SchemaDefinitions } from "../sql/alter-schema";
 import {
   addColumnText,
+  columnCheckCount,
   completeDefinitions,
   nextSchemaRowid,
   tableText,
@@ -37,6 +39,7 @@ export interface CatalogState {
   nextIndexId: number;
   tables: TableSchema[];
   views?: readonly ViewSchema[];
+  triggers?: readonly TriggerSchema[];
   userVersion?: number;
   applicationId?: number;
 }
@@ -68,6 +71,7 @@ export function snapshot(state: CatalogState): CatalogSnapshot {
     tablesById: new Map(state.tables.map((t) => [t.tableId, t])),
     tablesByFoldedName: new Map(state.tables.map((t) => [asciiFold(t.name), t])),
     ...(state.views?.length ? { viewsByFoldedName: new Map(state.views.map((v) => [asciiFold(v.name), v])) } : {}),
+    ...(state.triggers?.length ? { triggers: state.triggers } : {}),
     ...(state.userVersion !== undefined ? { userVersion: state.userVersion } : {}),
     ...(state.applicationId !== undefined ? { applicationId: state.applicationId } : {}),
   };
@@ -100,6 +104,8 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
   const userIndex = (i: IndexSchema) => (i.origin ?? "user") === "user";
   const owner = (name: string) => tables.find((t) => t.indexes.some((i) => userIndex(i) && same(i.name, name)));
   const views = state.views ?? [];
+  const triggers = state.triggers ?? [];
+  const others = [...views, ...triggers];
   const findView = (name: string) => views.find((v) => same(v.name, name));
   /** 新しい定義の名前が使われていれば、SQLite と同じ文言で投げる。 */
   const assertFree = (name: string) => {
@@ -119,12 +125,13 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
   const redefine = (defs: SchemaDefinitions) => {
     tables.splice(0, tables.length, ...defs.tables);
     if (views.length > 0) state.views = defs.views;
+    if (triggers.length > 0) state.triggers = defs.triggers;
   };
   switch (op.kind) {
     case "create_table": {
       if (op.ifNotExists && (find(op.name) || findView(op.name))) return false;
       assertFree(op.name);
-      const schemaRowid = nextSchemaRowid(tables, views);
+      const schemaRowid = nextSchemaRowid(tables, others);
       const dropped = faults.reuseTableId
         ? Array.from({ length: state.nextTableId - 1 }, (_, i) => i + 1).find((id) => !tables.some((t) => t.tableId === id))
         : undefined;
@@ -183,7 +190,9 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       const view = findView(op.name);
       if (view) throw new SqlError(`use DROP VIEW to delete view ${view.name}`);
       if (op.ifExists && !find(op.name)) return false;
-      tables.splice(tables.indexOf(table(op.name)), 1);
+      const t = table(op.name);
+      tables.splice(tables.indexOf(t), 1);
+      if (triggers.length > 0) state.triggers = triggers.filter((x) => x.tableId !== t.tableId);
       break;
     }
     case "rename_table": {
@@ -196,19 +205,19 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       // SQLite と同じく、大文字小文字だけを替える改名も断る。
       if (find(op.newName) || owner(op.newName) || findView(op.newName))
         throw new SqlError("there is already another table or index with this name: " + op.newName);
-      redefine(renameTable({ tables, views }, t, op.newName));
+      redefine(renameTable({ tables, views, triggers }, t, op.newName));
       break;
     }
     case "rename_column": {
       const view = findView(op.tableName);
       if (view) throw new SqlError(`cannot rename columns of view "${view.name}"`);
-      redefine(renameColumn({ tables, views }, table(op.tableName), op.oldName, op.newName, op.quoted));
+      redefine(renameColumn({ tables, views, triggers }, table(op.tableName), op.oldName, op.newName, op.quoted));
       break;
     }
     case "drop_column": {
       const view = findView(op.tableName);
       if (view) throw new SqlError(`cannot drop column from view "${view.name}"`);
-      redefine(dropColumn({ tables, views }, table(op.tableName), op.columnName));
+      redefine(dropColumn({ tables, views, triggers }, table(op.tableName), op.columnName));
       break;
     }
     case "add_column": {
@@ -225,7 +234,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
         ...t,
         columns: [...t.columns, logical],
         physicalSlots: [...t.physicalSlots, physical],
-        ...(op.checks?.length ? { checks: [...(t.checks ?? []), ...op.checks] } : {}),
+        ...(op.checks?.length ? { checks: (t.checks ?? []).toSpliced(columnCheckCount(t.sql!), 0, ...op.checks) } : {}),
       };
       replace(t, { ...added, sql: op.columnSql !== undefined ? addColumnText(t.sql!, op.columnSql) : tableText(added) });
       break;
@@ -255,7 +264,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
             keyColumns: resolveIndexColumns(t.columns, op.columns),
             ...(op.whereExpr !== undefined ? { whereExpr: op.whereExpr } : {}),
             ...(op.sql !== undefined ? { sql: op.sql } : {}),
-            schemaRowid: nextSchemaRowid(tables, views),
+            schemaRowid: nextSchemaRowid(tables, others),
             ...(op.whereText !== undefined ? { whereText: op.whereText } : {}),
           },
         ],
@@ -276,7 +285,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
     case "create_view": {
       if (op.ifNotExists && (find(op.name) || findView(op.name))) return false;
       assertFree(op.name);
-      state.views = [...views, { name: op.name, sql: op.sql, schemaRowid: nextSchemaRowid(tables, views) }];
+      state.views = [...views, { name: op.name, sql: op.sql, schemaRowid: nextSchemaRowid(tables, others) }];
       break;
     }
     case "drop_view": {
@@ -287,6 +296,30 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
         throw new SqlError("no such view: " + op.name);
       }
       state.views = views.filter((v) => !same(v.name, op.name));
+      break;
+    }
+    case "create_trigger": {
+      const target = find(op.tableName);
+      const view = findView(op.tableName);
+      if (/^sqlite_(temp_)?(master|schema)$/i.test(op.tableName)) throw new SqlError("cannot create trigger on system table");
+      if (!target && !view) throw new SqlError(`no such table: main.${op.tableName}`);
+      if (target?.fts) throw new SqlError("cannot create triggers on virtual tables");
+      if (triggers.some((x) => same(x.name, op.name))) {
+        if (op.ifNotExists) return false;
+        throw new SqlError(`trigger ${op.name} already exists`);
+      }
+      if (view && op.time !== "INSTEAD OF") throw new SqlError(`cannot create ${op.time} trigger on view: ${op.tableName}`);
+      if (view) throw new UnsupportedError("INSTEAD OF trigger");
+      if (op.time === "INSTEAD OF") throw new SqlError(`cannot create INSTEAD OF trigger on table: ${op.tableName}`);
+      state.triggers = [...triggers, { name: op.name, sql: op.sql, schemaRowid: nextSchemaRowid(tables, others), tableId: target!.tableId }];
+      break;
+    }
+    case "drop_trigger": {
+      if (!triggers.some((x) => same(x.name, op.name))) {
+        if (op.ifExists) return false;
+        throw new SqlError(`no such trigger: ${op.name}`);
+      }
+      state.triggers = triggers.filter((x) => !same(x.name, op.name));
       break;
     }
     case "set_header": {
