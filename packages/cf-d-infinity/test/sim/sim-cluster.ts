@@ -164,6 +164,14 @@ const QUERY_METHODS: readonly Exclude<keyof QueryRpc, "gcQueryExchange">[] = [
   "cancelQuery",
 ];
 
+/**
+ * 仮想の時計を進めるループは process.nextTick だけで回り、本物のイベントループを止める。止めたまま 60 秒を過ぎると、vitest の
+ * ワーカーは進み具合の報告 (onTaskUpdate) への返事を受け取れずに時間切れになり、全ての試験が通っていても実行が失敗する。
+ * この歩数ごとに 1 度だけ回す。待っている本物の仕事は無いので、仮想の時計の順序は変わらない。
+ */
+const STEPS_PER_EVENT_LOOP_TURN = 1024;
+let stepsSinceStart = 0;
+
 export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   readonly rt: VirtualRuntime;
   readonly trace: string[] = [];
@@ -565,6 +573,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
         if (i >= 1_000_000) throw Error("simulation stalled");
         // RPC の継続を流し切る前に次の期限アラームまで仮想時計を飛ばさない。
         await new Promise<void>((resolve) => process.nextTick(resolve));
+        if (++stepsSinceStart % STEPS_PER_EVENT_LOOP_TURN === 0) await new Promise<void>((resolve) => setImmediate(resolve));
         if (!done) await this.rt.step();
       }
       return await task;
