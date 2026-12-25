@@ -14,7 +14,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { compareBytes, encodeDataRowKey, slot16Of } from "../src/codec/key";
+import { compareBytes, encodeDataRowKey, hashSlotOf } from "../src/codec/key";
 import type { CatalogDdlMutation, TxnClient, TxnHandle } from "../src/contracts/phase1";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
@@ -63,7 +63,7 @@ function regionOfIntPk(c: SimCluster<V2CoprocessorPlan>, tableName: string, id: 
   const t = c.meta.getCatalog().tablesByFoldedName.get(tableName.toLowerCase());
   if (!t) throw new Error("no table " + tableName);
   const v = sqlInt(id);
-  return regionOfKey(c, encodeDataRowKey(t.tableId, slot16Of(v), [v]));
+  return regionOfKey(c, encodeDataRowKey(t.tableId, hashSlotOf(v), [v]));
 }
 
 const tempDirs: string[] = [];

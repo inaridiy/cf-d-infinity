@@ -290,6 +290,13 @@ export interface Stmt {
    */
   once?: { outer: string; inner: string };
   /**
+   * 主キーの順に読んで、ほかの列の条件に当たる行を n 件取る文 (続きから読むページ送り)。counted は同じ文で、その条件を
+   * tick() で包んだもの: SQLite が条件を確かめた行、つまり止まるまでに調べた行を数える。density は、詰め物の行のうち
+   * 条件に当たる割合 (dense: 半分以上、thin: 1〜2%、none: 当たらない) で、rate はその下限。need は LIMIT + OFFSET。
+   * whole: 鍵の範囲がなく、鍵の順が索引の項目にある (主キーを宣言した rowid の表)。D∞ は表を 1 度読む。
+   */
+  keyOrder?: { counted: string; density: "dense" | "thin" | "none"; rate: number; need: number; whole: boolean };
+  /**
    * 外側の値との範囲で相関する副問い合わせ (tags の corr-range) を、定数の 1 に替えた文。費用が増える原因が、その副問い合わせか
    * ほかの部分 (結合の順序、索引の選び方) かを分ける: これでも増えるなら、相関の範囲が原因ではない。
    */
@@ -1019,6 +1026,37 @@ class Gen {
   }
 
   /**
+   * 主キーの順に読んで、ほかの列の条件に当たる行を n 件取る (Stmt.keyOrder)。SQLite は鍵の順に行を調べ、n 件当たったら止まる。
+   * 条件は索引の付かない式にする (SQLite が条件の索引で読んで並べ替える計画にしないため)。
+   */
+  orderedFilter(): Stmt {
+    const d = this.d;
+    this.tag("ordered-filter");
+    const t = this.anyTable();
+    const a = this.alias();
+    const density = d.pick(["dense", "thin", "none"] as const);
+    // 詰め物の行: w は 'f'、v は 0〜4、c は 100000 + 3i。熱い行の w は 'w…'。
+    const cond = {
+      dense: () => d.pick([`${a}.w = 'f'`, `length(${a}.w) = 1`, `${a}.v + 0 < 3`, `${a}.v % 2 = 0`]),
+      thin: () => d.pick([`${a}.c % 100 = 0`, `${a}.c % 50 = 0`]),
+      none: () => d.pick([`${a}.w = 'nope'`, `length(${a}.w) > 9`]),
+    }[density]();
+    const first = t.pkCols[0]!;
+    // 続きの位置。熱い行の鍵より後ろには、詰め物の行が全部ある。
+    const from = d.pick([null, null, `${a}.${first} > ${this.value(t, first)}`, `${a}.${first} >= ${this.value(t, first)}`]);
+    const desc = d.maybe(30);
+    const order = t.pkCols.map((c) => `${a}.${c}${desc ? " DESC" : ""}`).join(", ");
+    const limit = 1 + d.int(8);
+    const offset = d.maybe(25) ? 1 + d.int(5) : 0;
+    const tail = ` ORDER BY ${order} LIMIT ${limit}${offset ? ` OFFSET ${offset}` : ""}`;
+    const list = `${t.pkCols.map((c) => `${a}.${c}`).join(", ")}, ${a}.w, ${a}.c`;
+    const statement = (c: string) => `SELECT ${list} FROM ${t.name} ${a} WHERE ${[from, c].filter(Boolean).join(" AND ")}${tail}`;
+    const rate = { dense: 0.5, thin: 0.01, none: 0 }[density];
+    const rowKey = t.withoutRowid || (t.pkCols.length === 1 && t.keyKind === "int" && !t.plainIntPk);
+    return { ...this.done(statement(cond), "select", true), keyOrder: { counted: statement(`tick(${cond})`), density, rate, need: limit + offset, whole: !from && !rowKey } };
+  }
+
+  /**
    * 同じ形の副問い合わせを UPDATE の SET に置く。副問い合わせは書き換える表そのものを読むが、行に依らないので、SQLite は
    * 書き換える前に 1 度だけ評価する。行ごとに評価すると、前の行の書込が見えて、行によって違う値になる。
    */
@@ -1060,6 +1098,11 @@ export function generateCteTwiceStatement(d: Draws, schema: Schema, serial: numb
 /** 外側の行に依らない副問い合わせの中に、相関副問い合わせを持つ文 (Stmt.once)。 */
 export function generateNestedOnceStatement(d: Draws, schema: Schema, serial: number): Stmt {
   return new Gen(d, schema, serial).nestedOnce();
+}
+
+/** 主キーの順に読んで、ほかの列の条件に当たる行を n 件取る文 (Stmt.keyOrder)。 */
+export function generateOrderedFilterStatement(d: Draws, schema: Schema, serial: number): Stmt {
+  return new Gen(d, schema, serial).orderedFilter();
 }
 
 /** 同じ副問い合わせを SET に持ち、副問い合わせの読む表を書き換える UPDATE。 */

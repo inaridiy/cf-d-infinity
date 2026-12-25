@@ -1,9 +1,12 @@
 import { bytesToHex, compareBytes, decodeDataKeyHeader, decodeIndexKeyHeader, nextKeyAfter } from "../codec/key";
+import { rowKeyOfKeyEntry } from "../codec/index-entry";
 import type {
   CoprocessorExecResult,
   CoprocessorReq,
   CoprocessorRunner,
+  KeyFollow,
   KeySpan,
+  KindFilter,
   KvEntry,
   KvScanReq,
   RegionDescriptor,
@@ -50,6 +53,8 @@ export interface RegionFaults extends StorageFaults, VolatileLockFaults {
   noHlcCeiling?: boolean;
   noEmptyCheck?: boolean;
   readThroughIntent?: boolean;
+  /** Q2: 項目と一緒に読んだ行 (batchGet と scan の follow) のキーの、不確実性窓を調べない。 */
+  followSkipsWindow?: boolean;
   /** Q3: 凍結した親が MetaDO の決定を待たず、自分の時計だけで再開する。 */
   parentSelfUnfence?: boolean;
   /** Q3: 共有 Read-Intent が残っていても凍結する。 */
@@ -580,11 +585,14 @@ export class RegionKernel {
   //
   // covers は、この応答が値を返す区間。省けば spans の全部。予約は、値を返す分だけを調べればよい。窓は、応答が途中で切れても
   // 必ず spans の全部を調べる。呼出側は 1 度調べた宛先の窓を二度と尋ねないので、ここで残した分は誰も調べない。
+  //
+  // followed は、covers が値を読んで初めて分かった区間 (batchGet の follow が引いた行) を返す。covers の後で、その窓も調べる。
   private read<T>(
     req: Epoch & Snapshot,
     spans: readonly KeySpan[],
     fn: (ts: HlcBytes) => T,
     covers: (ts: HlcBytes) => readonly KeySpan[] = () => spans,
+    followed?: () => readonly KeySpan[],
   ): ReadResult<T> {
     if (!(this.faults.staleRouteDoubleRead && this.lifecycle === "retired")) this.accept(false);
     this.check(req, spans);
@@ -597,6 +605,10 @@ export class RegionKernel {
       if (bumpTs) return { status: "uncertainty_bump", bumpTs, ...stamp };
     }
     const covered = covers(ts);
+    if (followed && req.readTs && req.maxReadTs && !this.faults.followSkipsWindow) {
+      const bumpTs = this.newestIn(followed(), ts, req.maxReadTs);
+      if (bumpTs) return { status: "uncertainty_bump", bumpTs, ...stamp };
+    }
     const blockingTxIds = this.faults.readThroughIntent ? [] : this.blockers(covered, false, ts);
     if (blockingTxIds.length) {
       if (req.wantClock && !stamp.clockTs) stamp.clockTs = this.hlc.current();
@@ -613,45 +625,98 @@ export class RegionKernel {
    * 複数キーの点読取。返す値の Write-Intent を get と同じ規則で調べ、1 つでも阻まれれば断る。readTs の吸収は束全体で 1 回。
    * 値の i 番目は keys[i] の値 (なければ null)。値の合計が maxBytes (省けば 1 MiB) に収まる先頭の分だけを返すので、keys より
    * 短いことがある。1 件だけで超える値も、先頭なら返す。呼ぶ側は、返った件数の次のキーから、同じ readTs で読み続ける。
+   *
+   * follow を渡すと、読んだ値が宣言した主キーの索引の項目で、その指す行をこの Region が持つとき、行も同じ時刻で読んで rows の
+   * i 番目に載せる (持たなければ null: 呼ぶ側が行の Region へ読みに行く)。行は「同じ時刻の、もう 1 つの点読取」で、予約と窓は
+   * 項目と同じ規則で調べる (Q2)。行の大きさも maxBytes に数える。
    */
   batchGet(
-    req: Epoch & Snapshot & { keys: readonly Uint8Array[]; maxBytes?: number },
-  ): ReadResult<(Uint8Array | null)[]> {
-    const { keys, maxBytes = DEFAULT_SCAN_BYTES } = req;
+    req: Epoch & Snapshot & { keys: readonly Uint8Array[]; maxBytes?: number; follow?: KeyFollow },
+  ): ReadResult<(Uint8Array | null)[]> & { rows?: (KvEntry | null)[] } {
+    const { keys, maxBytes = DEFAULT_SCAN_BYTES, follow } = req;
     const spans = keys.map(point);
     const values: (Uint8Array | null)[] = [];
+    const rows: (KvEntry | null)[] = [];
+    const followed: KeySpan[] = [];
+    const { span } = this.owner;
     const fill = (ts: HlcBytes) => {
       for (let bytes = 0; values.length < keys.length; ) {
-        const value = this.store.get(keys[values.length]!, ts);
-        bytes += value?.length ?? 0;
+        const key = keys[values.length]!;
+        const value = this.store.get(key, ts);
+        let row: KvEntry | null = null;
+        const rowKey = follow && value ? rowKeyOfKeyEntry(follow, key, value) : null;
+        if (rowKey && compareBytes(rowKey, span.startKey) >= 0 && compareBytes(rowKey, span.endKey) < 0) {
+          const rowValue = this.store.get(rowKey, ts);
+          if (rowValue) row = { key: rowKey, value: rowValue };
+        }
+        bytes += (value?.length ?? 0) + (row?.value.length ?? 0);
         if (values.length && bytes > maxBytes) break;
         values.push(value);
+        rows.push(row);
+        if (row) followed.push(point(row.key));
       }
-      return spans.slice(0, values.length);
+      return [...spans.slice(0, values.length), ...followed];
     };
-    return this.atomic(() => this.read(req, spans, () => values, fill));
+    const res = this.atomic(() => this.read(req, spans, () => values, fill, follow ? () => followed : undefined));
+    return follow && res.status === "ok" ? { ...res, rows } : res;
   }
-  /** limit 行か maxBytes で切ったときだけ、応答に more を付ける。行数からは続きの有無が分からない。 */
-  scan(req: Omit<KvScanReq, "readTs"> & Epoch & Snapshot): ReadResult<KvEntry[]> & { more?: true } {
-    const { span, reverse, limit = Infinity, maxBytes = DEFAULT_SCAN_BYTES } = req;
+  /**
+   * limit 行か maxBytes で切ったときだけ、応答に more を付ける。行数からは続きの有無が分からない。
+   *
+   * spans を渡すと、span の代わりにその区間 (昇順で互いに素) を順に (reverse なら後ろから) 続けて読む。同じ時刻の走査を 1 回の
+   * RPC にまとめただけで、予約と窓は全部の区間を調べる。slot ごとに分かれた区間を、区間の数だけ往復せずに読むためにある。
+   */
+  scan(
+    req: Omit<KvScanReq, "readTs" | "span"> & Epoch & Snapshot & { span?: KeySpan; spans?: readonly KeySpan[]; follow?: KeyFollow; only?: KindFilter },
+  ): ReadResult<KvEntry[]> & { more?: true; rows?: (KvEntry | null)[] } {
+    const { reverse, limit = Infinity, maxBytes = DEFAULT_SCAN_BYTES, follow, only } = req;
+    // only: 表の `d/` の中の 1 つの kind だけを返す (行だけ、または 1 つの索引の項目だけ)。ほかの kind は、数えも返しもしない。
+    const kept = (key: Uint8Array) => {
+      const h = only && decodeDataKeyHeader(key);
+      return !only || (h != null && h.tableId === only.tableId && h.kind === only.kind);
+    };
+    const spans = req.spans ?? [req.span!];
+    const { span: own } = this.owner;
     let more = false;
-    const res = this.read(req, [span], (ts) => {
-      const entries: KvEntry[] = [];
-      const cur = this.store.openCursor(span, ts, reverse);
-      try {
-        for (let bytes = 0; !(more = entries.length >= limit); ) {
-          const row = cur.next();
-          if (!row) break;
-          bytes += row.key.length + row.value.length;
-          if ((more = entries.length > 0 && bytes > maxBytes)) break;
-          entries.push(row);
+    const entries: KvEntry[] = [];
+    // follow: 読んだ項目が宣言した主キーの索引のもので、その指す行をこの Region が持つなら、行も同じ時刻で読んで rows の同じ位置に
+    // 載せる (batchGet の follow と同じ規則。行の大きさも maxBytes に数える)。
+    const rows: (KvEntry | null)[] = [];
+    const followed: KeySpan[] = [];
+    const fill = (ts: HlcBytes) => {
+      let bytes = 0;
+      for (let i = 0; i < spans.length && !more; i++) {
+        const cur = this.store.openCursor(reverse ? spans[spans.length - 1 - i]! : spans[i]!, ts, reverse, only ? { only } : undefined);
+        try {
+          for (; !(more = entries.length >= limit); ) {
+            const entry = cur.next();
+            if (!entry) break;
+            if (!kept(entry.key)) continue;
+            let row: KvEntry | null = null;
+            const rowKey = follow ? rowKeyOfKeyEntry(follow, entry.key, entry.value) : null;
+            if (rowKey && compareBytes(rowKey, own.startKey) >= 0 && compareBytes(rowKey, own.endKey) < 0) {
+              const value = this.store.get(rowKey, ts);
+              if (value) row = { key: rowKey, value };
+            }
+            bytes += entry.key.length + entry.value.length + (row?.value.length ?? 0);
+            if ((more = entries.length > 0 && bytes > maxBytes)) break;
+            entries.push(entry);
+            rows.push(row);
+            if (row) followed.push(point(row.key));
+          }
+        } finally {
+          cur.close();
         }
-      } finally {
-        cur.close();
       }
       return entries;
-    });
-    return more ? { ...res, more: true } : res;
+    };
+    // follow のない走査は、予約を調べてから読む。follow は、読んで初めて行のキーが分かるので、先に読んでから、行のキーの
+    // 予約と窓も調べる (どちらも同じ同期の 1 歩の中で、同じ状態を読む)。
+    const res = follow
+      ? this.atomic(() => this.read(req, spans, () => entries, (ts) => (fill(ts), [...spans, ...followed]), () => followed))
+      : this.read(req, spans, fill);
+    const extra = { ...(more ? { more: true as const } : {}), ...(follow && res.status === "ok" ? { rows } : {}) };
+    return { ...res, ...extra };
   }
   execCoprocessor(req: Omit<CoprocessorReq, "readTs"> & Epoch & Snapshot): ReadResult<CoprocessorExecResult> {
     return this.read(req, req.readSpans, (ts) => {

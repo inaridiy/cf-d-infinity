@@ -697,7 +697,8 @@ describe("C3: 索引順 TopN の早期打切りと等値接頭辞優先の索引
       expectSame(oracle.run(ascSql), ascRes, "pk asc limit 16");
       expect(client.metrics.batchGetKeys).toBeLessThanOrEqual(17);
       expect(client.metrics.batchGets).toBe(1);
-      expect(client.metrics.coprocessorPages).toBe(1);
+      // 主キーの項目は、表の行と同じ区間にある。代役は 1 つの表を 4 つの Region に分けるので、Region ごとに 1 ページ。
+      expect(client.metrics.coprocessorPages).toBe(4);
 
       // 2. 単一 TEXT PK の逆順カーソルページ読出し (DESC, LIMIT 16): reverse=true で K+1 (=17) 行だけ読む。
       const descSql = `SELECT id, paper_id, created_at, body FROM docs WHERE id < 'doc_001999' ORDER BY id DESC LIMIT 16`;
@@ -706,7 +707,8 @@ describe("C3: 索引順 TopN の早期打切りと等値接頭辞優先の索引
       expectSame(oracle.run(descSql), descRes, "pk desc limit 16");
       expect(client.metrics.batchGetKeys).toBeLessThanOrEqual(17);
       expect(client.metrics.batchGets).toBe(1);
-      expect(client.metrics.coprocessorPages).toBe(1);
+      // 主キーの項目は、表の行と同じ区間にある。代役は 1 つの表を 4 つの Region に分けるので、Region ごとに 1 ページ。
+      expect(client.metrics.coprocessorPages).toBe(4);
 
       // 3. 等値接頭辞 (paper_id = ?) + 第 2 キー ORDER BY created_at DESC LIMIT 8: K+1 (=9) 行で早期停止し、全行 NULL 同点のグループも一致。
       const prefixDescSql = `SELECT id, paper_id, created_at, body FROM docs WHERE paper_id = 'pap_000003' ORDER BY created_at DESC LIMIT 8`;

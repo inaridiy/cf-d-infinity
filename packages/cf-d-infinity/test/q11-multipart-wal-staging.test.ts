@@ -69,7 +69,7 @@ describe("DINF-R3a オラクル: Multi-part WAL・commit() 事前ステージ・
           expect(flushed).toBe(walSeq);
 
           // Split を実行し、子へリプレイした後に FTS5 MATCH / bm25 と全件集計を照合する。
-          await c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 0x8000), "split-fts-64");
+          await c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 32), "split-fts-64");
           expect(c.meta.routes().length).toBe(2);
 
           const qFts =

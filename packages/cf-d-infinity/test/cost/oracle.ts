@@ -14,8 +14,8 @@ import { UnsupportedError } from "../../src/errors";
 import { SqliteOracle } from "../oracle/sqlite-oracle";
 import { InMemTxnClient, buildRandomRegionSpans } from "../sim/inmem-txn";
 import { SeededRng } from "../sim/virtual-runtime";
-import { Draws, ddlOf, generateCteTwiceStatement, generateNestedOnceStatement, generateNestedOnceUpdate, generatePerRowStatement, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
-import { CostBed, answerDiff, sqliteVerdict, type Layout, type Measure, type Mode, type Outcome } from "./harness";
+import { Draws, ddlOf, generateCteTwiceStatement, generateNestedOnceStatement, generateNestedOnceUpdate, generateOrderedFilterStatement, generatePerRowStatement, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
+import { CostBed, answerDiff, sqliteVerdict, tableRegions, type Layout, type Measure, type Mode, type Outcome } from "./harness";
 
 export interface Options {
   /** 文の数。 */
@@ -28,11 +28,13 @@ export interface Options {
   shrink: boolean;
   /** 最適化を止めた D∞ で測る (オラクルが、索引を使わない計画を見つけることの確認用)。 */
   disableOptimizations?: boolean;
+  /** Region の分け方。省けば seed で決める。 */
+  layout?: Layout;
 }
 
 export const DEFAULTS: Options = { statements: 60, rows: 300, txnStatements: 100, shrink: true };
 
-export type Kind = "answer" | "refused" | "rows-grow" | "rpcs-grow" | "rows-over" | "held-over" | "columns-over" | "once-over" | "txn-answer" | "txn-cost";
+export type Kind = "answer" | "refused" | "rows-grow" | "rpcs-grow" | "rows-over" | "held-over" | "columns-over" | "once-over" | "examined-over" | "trips-over" | "txn-answer" | "txn-cost";
 
 export interface Finding {
   kind: Kind;
@@ -126,6 +128,9 @@ export const KNOWN: Record<string, string> = {
   "or-across-columns":
     "列をまたぐ OR は、今より多く読みうる形では和にしない (範囲だけの項がある、別の条件の索引で絞れていて点読みでない項がある、5 項以上)。残りの多くは、OR の外の相関副問い合わせが原因",
   "in-subquery-driver": "IN (副問い合わせ) の結果から外側を索引で引かない",
+  "ordered-filter:no-range":
+    "主キーを宣言した rowid の表を、鍵の範囲なしで鍵の順に読み、ほかの列の条件で絞る文は、表を 1 度読む (往復は増えない)。項目を束で読めば条件が濃いときに止まれるが、" +
+    "薄いときと小さい表では往復が増え、どちらかは統計がなければ分からない",
   "order-by-one-row": "高々 1 行に決まる文でも、ORDER BY の中の副問い合わせを評価する (SQLite は並べ替えごと省く)",
   "derived-aggregate": "集約したビューとの結合で、外側の等値をビューの中へ伝えない",
 };
@@ -143,13 +148,14 @@ const known = (cause: string) => cause in KNOWN || cause in PENDING || ("other:*
  * 取引の中でだけ費用が増える、直していない形。
  * - 行ごとの副問い合わせの評価が直列に並ぶ形。費用は増えないが、往復が外側の行の数だけ続く。
  * - key-order-own-writes: 主キーの範囲と順を slot ごとに読む文 (test/pk-order.test.ts) は、取引が同じ範囲に書いた後は
- *   Coprocessor を使えず、Worker が表を読んで自分の書込を重ねる。再現は test/open/key-order-own-writes.test.ts。
+ *   Coprocessor を使えず、Worker が自分で読んで自分の書込を重ねる。行の鍵が主キーの表は表を、主キーを宣言した rowid の表は
+ *   範囲に当たる主キーの項目を、全部読む (上位 n 件で止まれない)。再現は test/open/key-order-own-writes.test.ts。
  * - order-ties: 索引の順に読んで LIMIT で止まる文も同じ。取引が索引の同じ範囲に書いた後は、Worker が索引を読み切る
  *   (seed 173: 単独 8 行が、取引の中で 208 行)。上限の検査は test/open/reads-after-own-writes.test.ts。
  */
 const KNOWN_TXN = new Set(["correlated-range", "other:subquery", "other:sub-in-select", "other:sub-in-set", "key-order-own-writes", "order-ties"]);
-/** D∞ の計画が、表を slot ごとの区間 (100 以上の区間) で読むか。 */
-const readsSlotRuns = (plan: string) => /CoprocessorScan\(tbl:.*spans=\d{3,}\)/.test(plan);
+/** D∞ の計画が、表の行か、宣言した主キーの項目を、slot ごとの区間 (slot の数である 64 以上の区間) で読むか。 */
+const readsSlotRuns = (plan: string) => /CoprocessorScan\((tbl|idx):.*spans=(6[4-9]|[7-9]\d|\d{3,})\)/.test(plan);
 
 const cost = (m: Measure) => ({ rows: m.rows, rpcs: m.rpcs, trips: m.trips, methods: m.methods });
 const modeOf = (stmt: Stmt): Mode => (stmt.kind === "select" ? "auto" : "rollback");
@@ -161,6 +167,19 @@ const cteTwiceAt = (schema: Schema, seed: number, index: number) => generateCteT
 /** 外側の行に依らない副問い合わせの中に、相関副問い合わせを持つ文。 */
 const nestedOnceAt = (schema: Schema, seed: number, index: number) => generateNestedOnceStatement(new Draws(new SeededRng(seed * 100_057 + index + 13_000_000)), schema, index);
 const nestedOnceUpdateAt = (schema: Schema, seed: number, index: number) => generateNestedOnceUpdate(new Draws(new SeededRng(seed * 100_069 + index + 17_000_000)), schema, index);
+/** 主キーの順に読んで、ほかの列の条件に当たる行を n 件取る文。 */
+const orderedFilterAt = (schema: Schema, seed: number, index: number) => generateOrderedFilterStatement(new Draws(new SeededRng(seed * 100_103 + index + 21_000_000)), schema, index);
+/**
+ * 鍵の順に読んで条件に当たる行を n 件取る文の上限。SQLite は鍵の順に行を調べて、n 件当たれば止まる。D∞ も、調べる行は
+ * その定数倍までで、往復は表の大きさに依らない。
+ * - 読む行: EXAMINED_FACTOR × (SQLite が調べた行 + Region ごとの取り分) + slot の頭出し。Region は、それぞれ自分の上位 n 件を
+ *   選ぶので、Region 1 つにつき「n 件当たるまでの行」(n ÷ 当たる割合) を余分に調べうる。Region 1 つにつき SLOT_SEEKS 行は、
+ *   slot の頭出し (束ごとに、slot 1 つにつき 1 行) と、最初の束 (当たりの割合を知る前に読む 64 件ほどの項目と行)。
+ * - 直列の往復: ORDERED_TRIPS まで。
+ */
+const EXAMINED_FACTOR = 4;
+const SLOT_SEEKS = 256;
+const ORDERED_TRIPS = 10;
 /** seed ごとに流す、行ごとの値の文と、CTE を何か所かで読む文の数 (それぞれ)。 */
 const PER_ROW_STATEMENTS = 12;
 
@@ -287,7 +306,7 @@ async function shrinkSchema(schema: Schema, stmt: Stmt, opts: Options, layout: L
 export async function runSeed(seed: number, options: Partial<Options> = {}): Promise<SeedReport> {
   const opts = { ...DEFAULTS, ...options };
   const schema = generateSchema(new Draws(new SeededRng(seed)));
-  const layout: Layout = (["dgu", "1R", "split"] as const)[seed % 3]!;
+  const layout: Layout = opts.layout ?? (["dgu", "1R", "split"] as const)[seed % 3]!;
   const report: SeedReport = { seed, layout, ddl: ddlOf(schema), findings: [], costs: [], txn: [], repro: [] };
   const beds = await buildBeds(schema, opts, layout, seed);
   try {
@@ -323,6 +342,24 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
           ...at,
           detail: `読む行 ${got.rows} (外側 ${outer.rows} + 副問い合わせ ${inner.rows})、RPC ${got.rpcs} (外側 ${outer.rpcs} + 副問い合わせ ${inner.rpcs})\n  ${got.methods}`,
         });
+    }
+    // 鍵の順に読んで、ほかの列の条件に当たる行を n 件取る文。SQLite が実際に調べた行と比べる。
+    for (let index = 0; index < PER_ROW_STATEMENTS * 2; index++) {
+      const stmt = orderedFilterAt(schema, seed, index);
+      const at = { cause: stmt.keyOrder!.whole ? "ordered-filter:no-range" : `ordered-filter:${stmt.keyOrder!.density}`, seed, index, sql: stmt.sql, tags: stmt.tags };
+      for (const bed of [beds.small, beds.large]) {
+        const got = await bed.measure(stmt.sql, "auto");
+        const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "auto"), got.outcome);
+        if (diff) report.findings.push({ kind: "answer", ...at, detail: `詰め物 ${bed.n} 行: ${diff}` });
+        const examined = bed.examined(stmt.sql, stmt.keyOrder!.counted);
+        if (examined === null || "error" in got.outcome) continue;
+        const numbers = `詰め物 ${bed.n} 行: SQLite が調べた行 ${examined}、D∞ の読む行 ${got.rows}、RPC ${got.rpcs} (${got.methods})、直列の往復 ${got.trips}`;
+        const { rate, need } = stmt.keyOrder!;
+        const regions = tableRegions(layout);
+        const allowed = EXAMINED_FACTOR * (examined + regions * (rate > 0 ? Math.ceil(need / rate) : 0)) + regions * SLOT_SEEKS;
+        if (got.rows > allowed) report.findings.push({ kind: "examined-over", ...at, detail: `${numbers}、上限 ${allowed}` });
+        if (got.trips > ORDERED_TRIPS) report.findings.push({ kind: "trips-over", ...at, cause: `ordered-filter:${stmt.keyOrder!.density}`, detail: numbers });
+      }
     }
     const clean: { stmt: Stmt; alone: Measure }[] = [];
     const shrunk = new Set<string>();
@@ -426,7 +463,8 @@ export function formatFinding(f: Finding): string {
 export async function runAnswers(seed: number, statements: number): Promise<string[]> {
   const schema = generateSchema(new Draws(new SeededRng(seed)));
   const client = new InMemTxnClient({ regionSpans: buildRandomRegionSpans(seed, 4 + (seed % 5)), maxBatchRows: 3, coprocessorRunner: runV2Coprocessor });
-  const engine = new SqlEngine(client);
+  // 奇数の seed では、項目を束で読む読み方の束を小さくする: 数十行の表でも、束を重ね、予算を超えて表を読む計画に切り替わる。
+  const engine = new SqlEngine(client, seed % 2 ? { orderedFilter: { first: 2, budget: 16 } } : {});
   const oracle = new SqliteOracle();
   const problems: string[] = [];
   const both = async (stmt: Pick<Stmt, "sql" | "ordered" | "perRow" | "sameColumns">, label: string) => {
@@ -460,6 +498,7 @@ export async function runAnswers(seed: number, statements: number): Promise<stri
       if (index % 5 === 4) await both(perRowAt(schema, seed, index), `${label} の行ごとの値`);
       if (index % 5 === 2) await both(cteTwiceAt(schema, seed, index), `${label} の、何か所かで読む CTE`);
       if (index % 5 === 3) await both(nestedOnceAt(schema, seed, index), `${label} の、相関を中に持つ副問い合わせ`);
+      if (index % 5 === 0) await both(orderedFilterAt(schema, seed, index), `${label} の、鍵の順に読んで条件に当てる文`);
       await both(stmt, label);
       // 20 文に 1 度、行に依らない副問い合わせ (中に相関を持つ) を SET に置いた UPDATE。副問い合わせは、書き換える表を読む。
       const writes = index % 20 === 9 ? [stmt, nestedOnceUpdateAt(schema, seed, index)] : [stmt];

@@ -8,7 +8,7 @@
 //   - `0x03` (stats):   `f | tableId(4B) | 0x03 | stripe(1B)` -> BigInt64 BE (docCount, totalTokens)
 //   - `0x04` (terms):   `f | tableId(4B) | 0x04 | encInt(rowid)` -> 行の語の一覧 (contentless_delete=1 の表だけ)
 // - 列の値を持たない表 (`content=`) では、doclen が索引にある行の一覧を兼ねるので、0 長でも書く。
-// - ストライプは `slot16Of(sqlInt(rowid), "BINARY") & 15` を使い、Worker 間の連番 rowid 衝突を避ける。
+// - ストライプは `hash16Of(sqlInt(rowid), "BINARY") & 15` を使い、Worker 間の連番 rowid 衝突を避ける。
 
 import type { FtsTableSpec, KeySpan, TableSchema, TxnHandle, WriteOp } from "../contracts/phase1";
 import { ResourceLimitError, SqlError } from "../errors";
@@ -24,7 +24,7 @@ import {
   encodeFtsTermBytes,
   encodeKeyValue,
   prefixSpan,
-  slot16Of,
+  hash16Of,
 } from "./key";
 
 export const FTS_SUBKIND_POSTING = 0x01;
@@ -141,7 +141,7 @@ export function decodeFtsStatsValue(bytes: Uint8Array): { docCount: bigint; tota
 }
 
 export function ftsStripeOf(rowid: bigint): number {
-  return slot16Of(sqlInt(rowid), "BINARY") & (FTS_STATS_STRIPES - 1);
+  return hash16Of(sqlInt(rowid), "BINARY") & (FTS_STATS_STRIPES - 1);
 }
 
 export function encodeFtsPostingKey(tableId: number, termUtf8: Uint8Array, rowid: bigint): Uint8Array {

@@ -5,11 +5,19 @@
 // ここでは、アプリが実際に書く 2 つの形を、複数のクライアントから、Region の分割と RPC の喪失を混ぜて流す:
 // - 次の番号を取る: いちばん大きい番号を読み、その次の番号の行を入れる。同じ番号の行が 2 つあっても誤りにならない表
 //   (主キーが (番号, 書いた人)) なので、防ぐのは読取集合だけである。
-// - 待ち行列: 主キーの順の先頭 (か末尾) の k 行を読み (条件付き・OFFSET 付きも)、その行を消すか印を付ける。ほかの
+// - 待ち行列: 主キーの順の先頭 (か末尾) の k 行を読み (条件付き・範囲付き・OFFSET 付きも)、その行を消すか印を付ける。ほかの
 //   クライアントは、両方の端に行を足す。読むだけの取引 (max / min、範囲、先頭 k 行) は、読んだものを別の表に書く。
 //
+// 鍵は 2 通りで流す:
+// - 行の鍵がそのまま主キーの表 (WITHOUT ROWID、INTEGER PRIMARY KEY)。行を slot ごとに併合して読む。
+// - TEXT の主キーを宣言した rowid の表。主キーは索引の項目にあり (行と同じ slot に置く)、項目を slot ごとに併合して読んでから
+//   行を引く。狭めた読取集合は項目の区間で、行を足すことも消すことも、必ずその区間の項目を書く。
+//   鍵でない列の条件が付くと、項目を束で読み、行に条件を当てて止まる (plan.ts の ordered_filter)。束ごとに「束の最後の項目まで」を
+//   載せ、次の束はその先から読む。
+//
 // 判定: 確定した取引を確定の時刻の順に本物の SQLite で流し直し、各取引が読んだものが同じかを比べる。
-// 陰性対照: 読取集合に何も載せないスイッチと、1 行足りなく載せるスイッチで、この検査が落ちること。
+// 陰性対照: 読取集合に何も載せないスイッチと、1 行足りなく載せるスイッチで、この検査が落ちること (どちらの鍵でも)。
+// 何も載せないスイッチでは、項目を束で読む読取の文でも落ちること。
 
 import { describe, expect, it } from "vitest";
 import { compareBytes, encodeDataSlotPrefix } from "../src/codec/key";
@@ -26,17 +34,37 @@ import { SeededRng } from "./sim/virtual-runtime";
 
 const SEEDS = process.env.KEYORDER_SEEDS?.split(",").map(Number) ?? [1, 2, 3, 4, 5, 6];
 
-const DDL = [
-  // 次の番号を取る表。同じ n の行を、違う人が入れられる。
-  "CREATE TABLE c (n INT, who INT, PRIMARY KEY (n, who)) WITHOUT ROWID",
-  // 待ち行列。
-  "CREATE TABLE q (id INTEGER PRIMARY KEY, st INT, who INT)",
-  // 読むだけの取引が、読んだものを書く所。
-  "CREATE TABLE seen (k INTEGER PRIMARY KEY, v TEXT)",
-];
-const LOAD = [
-  "INSERT INTO c VALUES (1, 0)",
-  `INSERT INTO q VALUES ${Array.from({ length: 40 }, (_, i) => `(${1000 + i * 3}, 0, NULL)`).join(", ")}`,
+/** 鍵の形。key は番号を SQL の値にし、num は読んだ値を番号に戻す。 */
+interface Keys {
+  readonly name: string;
+  readonly ddl: readonly string[];
+  readonly key: (n: number | bigint) => string;
+  readonly num: (v: SqlValue) => bigint;
+}
+const SEEN = "CREATE TABLE seen (k INTEGER PRIMARY KEY, v TEXT)";
+const ROW_KEYS: Keys = {
+  name: "行の鍵が主キー",
+  ddl: [
+    // 次の番号を取る表。同じ n の行を、違う人が入れられる。
+    "CREATE TABLE c (n INT, who INT, PRIMARY KEY (n, who)) WITHOUT ROWID",
+    // 待ち行列。
+    "CREATE TABLE q (id INTEGER PRIMARY KEY, st INT, who INT)",
+    // 読むだけの取引が、読んだものを書く所。
+    SEEN,
+  ],
+  key: (n) => String(n),
+  num: (v) => (v as { value: bigint }).value,
+};
+/** 桁を揃えた文字にするので、文字の順が番号の順になる。 */
+const TEXT_KEYS: Keys = {
+  name: "TEXT の主キーを宣言した rowid の表",
+  ddl: ["CREATE TABLE c (n TEXT, who INT, PRIMARY KEY (n, who))", "CREATE TABLE q (id TEXT PRIMARY KEY, st INT, who INT)", SEEN],
+  key: (n) => `'k${String(n).padStart(6, "0")}'`,
+  num: (v) => BigInt((v as { value: string }).value.slice(1)),
+};
+const load = (k: Keys) => [
+  `INSERT INTO c VALUES (${k.key(1)}, 0)`,
+  `INSERT INTO q VALUES ${Array.from({ length: 40 }, (_, i) => `(${k.key(1000 + i * 3)}, 0, NULL)`).join(", ")}`,
 ];
 
 interface Txn {
@@ -55,7 +83,8 @@ const text = (rows: readonly (readonly SqlValue[])[], sql = "ORDER BY") => {
 };
 const retryable = (e: unknown) => e instanceof ConflictError || e instanceof StaleSchemaError || e instanceof SnapshotTooOldError;
 
-async function run(seed: number, faults?: Faults) {
+async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
+  const { key, num } = keys;
   const regions = ([1, 4, 8] as const)[seed % 3]!;
   const c = new SimCluster<V2CoprocessorPlan>({
     seed,
@@ -74,7 +103,7 @@ async function run(seed: number, faults?: Faults) {
   const stats = { commits: 0, conflicts: 0, splits: 0 };
   try {
     const setup = new SqlEngine(c.client);
-    for (const sql of [...DDL, ...LOAD]) {
+    for (const sql of [...keys.ddl, ...load(keys)]) {
       oracle.db.exec(sql);
       await c.run(setup.run(sql));
     }
@@ -83,23 +112,25 @@ async function run(seed: number, faults?: Faults) {
     let busy = 0;
 
     const client = async (who: number) => {
-      const engine = new SqlEngine(who % 2 ? c.newWorker() : c.newClient());
+      // 2 人は、項目を束で読む読み方の束を小さくする (最初の束は 2 件): 待ち行列の数十行でも束が 2 つ以上になり、束ごとに
+      // 載せた範囲がつながっていなければ競合を見落とす。予算を超えれば、表を読む計画に切り替わる。
+      const engine = new SqlEngine(who % 2 ? c.newWorker() : c.newClient(), who <= 2 ? { orderedFilter: { first: 2, budget: 24 } } : {});
       const read = async (txn: Txn, sql: string) => {
         const { rows } = await engine.run(sql);
         txn.reads.push({ sql, rows: text(rows, sql) });
-        return rows.map((r) => r.map((v) => (v === null ? null : (v.value as bigint))));
+        return rows;
       };
       const write = async (txn: Txn, sql: string) => {
         await engine.run(sql);
         txn.writes.push(sql);
       };
-      const remember = (txn: Txn, what: unknown) => write(txn, `INSERT INTO seen VALUES (${seenKey++}, '${JSON.stringify(what, (_, v) => (typeof v === "bigint" ? String(v) : v))}')`);
+      const remember = (txn: Txn, what: string) => write(txn, `INSERT INTO seen VALUES (${seenKey++}, '${what.replace(/'/g, "''")}')`);
       const bodies: ((txn: Txn) => Promise<void>)[] = [
         // 次の番号を取る。
         async (txn) => {
           const sql = rng.pick(["SELECT n FROM c ORDER BY n DESC LIMIT 1", "SELECT max(n) FROM c", "SELECT n, who FROM c ORDER BY n DESC, who DESC LIMIT 1"]);
-          const [[n]] = (await read(txn, sql)) as [[bigint]];
-          await write(txn, `INSERT INTO c VALUES (${n + 1n}, ${who})`);
+          const n = (await read(txn, sql))[0]![0]!;
+          await write(txn, `INSERT INTO c VALUES (${key(num(n) + 1n)}, ${who})`);
         },
         // 待ち行列から取る: 先頭か末尾の k 行を読み、消すか印を付ける。
         async (txn) => {
@@ -110,16 +141,23 @@ async function run(seed: number, faults?: Faults) {
             `SELECT id FROM q ORDER BY id DESC LIMIT ${k}`,
             `SELECT id FROM q WHERE st = 0 ORDER BY id DESC LIMIT ${k}`,
             `SELECT id FROM q ORDER BY id LIMIT ${k} OFFSET ${rng.int(1, 4)}`,
-            `SELECT id FROM q WHERE id > ${rng.int(900, 1100)} ORDER BY id LIMIT ${k}`,
+            `SELECT id FROM q WHERE id > ${key(rng.int(900, 1100))} ORDER BY id LIMIT ${k}`,
+            // 鍵でない列の条件と、鍵の範囲と順 (続きから読むページ送り)。宣言した主キーの表では、項目を束で読み、行に条件を当てる。
+            `SELECT id FROM q WHERE st = 0 AND id > ${key(rng.int(900, 1100))} ORDER BY id LIMIT ${k}`,
+            `SELECT id FROM q WHERE st = 0 AND id < ${key(rng.int(1000, 1200))} ORDER BY id DESC LIMIT ${k}`,
+            // 同じ形で、ほかのクライアントが行を足す端 (900 より前か、5000 より後ろ) から読む。足された行が答えの先頭に入る。
+            `SELECT id FROM q WHERE st = 0 AND id > ${key(rng.int(900, 1100))} ORDER BY id DESC LIMIT ${k}`,
+            `SELECT id FROM q WHERE st = 0 AND id < ${key(rng.int(1000, 1200))} ORDER BY id LIMIT ${k}`,
+            `SELECT id FROM q WHERE st = 0 ORDER BY id LIMIT ${k} OFFSET ${rng.int(1, 3)}`,
           ]);
-          const ids = (await read(txn, sql)).map((r) => r[0]);
+          const ids = (await read(txn, sql)).map((r) => key(num(r[0]!)));
           if (ids.length === 0) return remember(txn, "empty");
           await write(txn, rng.bool(0.5) ? `DELETE FROM q WHERE id IN (${ids.join(", ")})` : `UPDATE q SET st = 1, who = ${who} WHERE id IN (${ids.join(", ")})`);
         },
         // 両方の端に足す (読まない)。
         async (txn) => {
           const id = rng.bool(0.5) ? tail++ : head--;
-          await write(txn, `INSERT INTO q VALUES (${id}, 0, NULL)`);
+          await write(txn, `INSERT INTO q VALUES (${key(id)}, 0, NULL)`);
         },
         // 読むだけ: 読んだものを別の表に書く。読んだ行そのものには書かない。
         async (txn) => {
@@ -127,14 +165,18 @@ async function run(seed: number, faults?: Faults) {
           const sql = rng.pick([
             "SELECT max(id) FROM q",
             "SELECT min(id) FROM q",
-            `SELECT min(id) FROM q WHERE id > ${lo}`,
+            `SELECT min(id) FROM q WHERE id > ${key(lo)}`,
             `SELECT id FROM q ORDER BY id LIMIT ${rng.int(1, 4)}`,
             `SELECT id FROM q ORDER BY id DESC LIMIT ${rng.int(1, 4)}`,
-            `SELECT id, st FROM q WHERE id BETWEEN ${lo} AND ${lo + 20}`,
-            `SELECT count(*) FROM q WHERE id >= ${lo} AND id < ${lo + 40}`,
+            `SELECT id, st FROM q WHERE id BETWEEN ${key(lo)} AND ${key(lo + 20)}`,
+            `SELECT count(*) FROM q WHERE id >= ${key(lo)} AND id < ${key(lo + 40)}`,
             `SELECT id FROM q WHERE st = 1 ORDER BY id LIMIT 2`,
+            `SELECT id, who FROM q WHERE st = 1 AND id > ${key(lo)} ORDER BY id LIMIT 3`,
+            `SELECT id FROM q WHERE who IS NULL ORDER BY id DESC LIMIT ${rng.int(1, 4)}`,
+            `SELECT id FROM q WHERE who IS NULL AND id > ${key(lo)} ORDER BY id DESC LIMIT ${rng.int(1, 4)}`,
+            `SELECT id FROM q WHERE who IS NULL AND id < ${key(lo)} ORDER BY id LIMIT ${rng.int(1, 4)}`,
           ]);
-          await remember(txn, await read(txn, sql));
+          await remember(txn, text(await read(txn, sql), sql));
         },
       ];
       for (let i = 0; i < 14; i++) {
@@ -167,7 +209,7 @@ async function run(seed: number, faults?: Faults) {
         await sleep(c.rt, rng.int(10, 40));
         const tableId = rng.pick([1, 2]);
         const routes = c.meta.routes();
-        const slot = rng.int(1, 256) * 256;
+        const slot = rng.int(1, 64);
         const key = encodeDataSlotPrefix(tableId, slot);
         const parent = routes.find((r) => compareBytes(r.span.startKey, key) < 0 && compareBytes(key, r.span.endKey) < 0);
         if (!parent) continue;
@@ -207,20 +249,36 @@ async function run(seed: number, faults?: Faults) {
   }
 }
 
-describe("主キーの順の読取と直列性", () => {
-  for (const seed of SEEDS)
-    it(`seed ${seed}: 確定した取引を確定の順に流し直すと、どの取引も同じものを読む`, async () => {
-      const { violations, stats } = await run(seed);
-      expect(violations, violations.slice(0, 3).join("\n\n")).toEqual([]);
-      // 競合も分割も起きていなければ、何も確かめていない。
-      expect(stats.commits).toBeGreaterThan(40);
-      expect(stats.conflicts).toBeGreaterThan(0);
-    }, 120_000);
+for (const keys of [ROW_KEYS, TEXT_KEYS])
+  describe(`主キーの順の読取と直列性: ${keys.name}`, () => {
+    for (const seed of SEEDS)
+      it(`seed ${seed}: 確定した取引を確定の順に流し直すと、どの取引も同じものを読む`, async () => {
+        const { violations, stats } = await run(seed, undefined, keys);
+        expect(violations, violations.slice(0, 3).join("\n\n")).toEqual([]);
+        // 競合も分割も起きていなければ、何も確かめていない。
+        expect(stats.commits).toBeGreaterThan(40);
+        expect(stats.conflicts).toBeGreaterThan(0);
+      }, 120_000);
 
-  for (const fault of ["keyOrderReadsUnrecorded", "keyOrderReadsShort"] as const)
-    it(`陰性対照 ${fault}: 読取集合が足りなければ、直列でない取引が見つかる`, async () => {
-      let found = 0;
-      for (let seed = 1; seed <= 12 && found === 0; seed++) found += (await run(seed, { [fault]: true })).violations.length;
-      expect(found).toBeGreaterThan(0);
-    }, 300_000);
-});
+    // 1 行足りなく載せるスイッチは、行を読まずに項目だけで答える読取 (`SELECT id FROM q ORDER BY id LIMIT k`) でしか見えない:
+    // 行を読む読取は、最後の項目の行のキーも読取集合に載せるので、項目の区間が 1 つ短くても競合を見落とさない。文の種類が
+    // 増えた分、見つける seed は遠くなるので、30 まで探す。
+    for (const fault of ["keyOrderReadsUnrecorded", "keyOrderReadsShort"] as const)
+      it(`陰性対照 ${fault}: 読取集合が足りなければ、直列でない取引が見つかる`, async () => {
+        let found = 0;
+        for (let seed = 1; seed <= 30 && found === 0; seed++) found += (await run(seed, { [fault]: true }, keys)).violations.length;
+        expect(found).toBeGreaterThan(0);
+      }, 300_000);
+
+    // 項目を束で読んで行に条件を当てる読取 (鍵でない列の条件と、鍵の範囲と順) も、束が答えを決めた範囲を載せなければ、足された
+    // 行を見落とす。その形の文 (鍵の範囲がない文は、束で読まない) で、直列でない取引が見つかること。
+    if (keys === TEXT_KEYS)
+      it("陰性対照: 鍵でない列の条件と、鍵の範囲と順の読取も、読取集合に載せなければ直列でなくなる", async () => {
+        let found = 0;
+        for (let seed = 1; seed <= 12 && found === 0; seed++) {
+          const { violations } = await run(seed, { keyOrderReadsUnrecorded: true }, keys);
+          found += violations.filter((v) => / FROM q WHERE (st|who) .* AND id /.test(v)).length;
+        }
+        expect(found).toBeGreaterThan(0);
+      }, 300_000);
+  });

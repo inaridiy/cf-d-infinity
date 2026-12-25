@@ -415,15 +415,22 @@ export interface IndexOutputSource {
  */
 export interface KeyOrderReadBound {
   readonly table: TableSchema;
-  /** 走査の区間。どれも 1 つの slot の行の中にある。 */
+  /**
+   * 宣言した主キーの索引の項目を読んだなら、その索引。以下の「鍵」は、その索引の列になる (なければ表の主キー)。
+   * 項目のキーは `鍵の符号 | 0x00`、NULL を含む鍵では `鍵の符号 | 0x01 | rowid`。
+   */
+  readonly index?: IndexSchema;
+  /** 走査の区間。どれも 1 つの slot の行 (索引なら項目) の中にある。 */
   readonly spans: readonly KeySpan[];
-  /** 1 つの値で固定された、主キーの先頭からの列の数 (どの区間の鍵も、その値の符号で始まる)。 */
+  /** 1 つの値で固定された、鍵の先頭からの列の数 (どの区間の鍵も、その値の符号で始まる)。 */
   readonly fixedCols: number;
   /**
-   * 主キーの各列の値を持つ ORDER BY の項の番号。固定された列より後ろに、項にない列 (-1) があれば、範囲を決められないので
+   * 鍵の各列の値を持つ ORDER BY の項の番号。固定された列より後ろに、項にない列 (-1) があれば、範囲を決められないので
    * 区間の全体を載せる。
    */
   readonly pkTerms: readonly number[];
+  /** 索引の項目を読んだときの、rowid の値を持つ ORDER BY の項の番号 (なければ -1)。NULL を含む鍵の項目のキーを作るのに要る。 */
+  readonly rowidTerm?: number;
   /** 主キーの大きい方から読んだ。 */
   readonly reverse: boolean;
 }
@@ -479,9 +486,10 @@ export interface V2CoprocessorPlan extends CoprocessorPlanBase {
   readonly indexOutputMap?: readonly IndexOutputSource[];
   readonly reverse?: boolean;
   /**
-   * 表の走査の区間を、主キーの順に併合して読む (topN と一緒に使う)。区間はどれも 1 つの slot の行 (kind = 0) の中にあり、
-   * その中は主キーの順に並んでいる。区間ごとに頭出しし、鍵のヘッダの後ろ (主キーの符号) の小さい順 (reverse なら大きい順) に
-   * 行を取り出すので、上位 n 件は「区間の数 + n 行」で決まる。Region をまたぐ分は、Worker の上位 n 件が併合する。
+   * 走査の区間を、鍵の順に併合して読む (topN と一緒に使う)。区間はどれも 1 つの slot の、行 (kind = 0) か、宣言した主キーの
+   * 索引の項目 (kind = indexId) の中にあり、その中は鍵の順に並んでいる。区間ごとに頭出しし、鍵のヘッダの後ろ (鍵の符号) の
+   * 小さい順 (reverse なら大きい順) に取り出すので、上位 n 件は「区間の数 + n 行」で決まる。Region をまたぐ分は、Worker の
+   * 上位 n 件が併合する。
    */
   readonly slotMerge?: boolean;
   readonly filter?: BoundExpr;
@@ -512,7 +520,7 @@ export type PhysicalPlan =
       readonly kind: "table_scan";
       readonly table: TableSchema;
       readonly spans: readonly KeySpan[];
-      /** spans が `d|slot16|tableId|0` まで固定済みなら true、広域 `d/` 走査なら false。 */
+      /** spans が `d|tableId|slot|0` まで固定済みなら true、広域 `d/` 走査なら false。 */
       readonly exactHeaderMatched: boolean;
       /** 先頭から等値か IN で決まっている主キーの列の数 (範囲の列は数えない)。 */
       readonly eqCols?: number;
@@ -641,6 +649,8 @@ export type PhysicalPlan =
       readonly residualCondition?: BoundExpr;
       /** true のとき外側 (`left`) の行順を保って小バッチごとに即 yield する (上位 presorted TopN 用)。 */
       readonly preserveOuterOrder?: boolean;
+      /** true のとき、上の演算子は、外側 (`left`) の行を必ず全部使う (外側が、上の TopN と同じ上位 n 件のとき)。 */
+      readonly outerAllRead?: boolean;
       /** 再帰の腕の中なら、MPP で HashJoin に戻したときの `buildOnce`。 */
       readonly buildOnce?: boolean;
       readonly schema: readonly OutputColumn[];
@@ -730,7 +740,52 @@ export type PhysicalPlan =
       readonly kind: "step_cache";
       readonly input: PhysicalPlan;
       readonly schema: readonly OutputColumn[];
+    }
+  | {
+      /**
+       * 並びを持つ項目の列を順に読み、行を引き、条件に当たる行を並びの順に `need` 件まで返す (OrderedFilterOperator)。
+       *
+       * `WHERE removed_at IS NULL AND id > ? ORDER BY id LIMIT 20` のように、並びは項目で決まるが、条件は行を読むまで分からない
+       * 文に使う。項目を束で取り (最初の束は `first` 件)、その行に条件を当て、`need` 件当たれば止まる。当たりが薄くて、
+       * 読む項目が `budget` を超える見込みになったら、束で読むのをやめて、`once` で答えを最初から作り直す。
+       * 読む行は「当たるまでに調べる行の定数倍」か「表を 1 度 + 予算」で、往復は表の大きさに比例しない。
+       *
+       * 読取集合には、束を 1 つ読むたびに、その束が答えを決めた範囲 (束の上位 n 件の readBound) と、読んだ行のキーが載る。
+       */
+      readonly kind: "ordered_filter";
+      readonly source: OrderedSource;
+      /** `source` の項目の出力の、rowid の列。 */
+      readonly entryRowidAt: number;
+      /** 返す行の上限 (LIMIT + OFFSET)。 */
+      readonly need: number;
+      /** 最初の束の項目の数。 */
+      readonly first: number;
+      /** 束で読む項目の総数の上限。 */
+      readonly budget: number;
+      /**
+       * 表を 1 度読んで、条件に当たる行のうち、並びの順の上位 `need` 件を返す計画 (Region も自分の上位 `need` 件だけを返す)。
+       * 束の行を読むときは、この計画の読む区間を、その束の行のキー (点) に差し替える。予算を超える見込みのときは、そのまま流す。
+       */
+      readonly once: PhysicalPlan;
+      /** 取引が、読む項目の区間に未確定の書込を持つときの計画 (束で読む前の読み方)。並びの順の上位 `need` 件を返す。 */
+      readonly written: PhysicalPlan;
+      readonly schema: readonly OutputColumn[];
     };
+
+/**
+ * `ordered_filter` が項目を読む出どころ。出どころが違っても、束で読む・行を引く・条件に当てる・止まる・やり直す、は同じ。
+ * - key_entries: 宣言した主キーの索引の項目。slot に分かれているので、Region が slot を併合して自分の上位を返し、Worker の
+ *   上位 n 件が Region をまたいで選ぶ (`top_n.readBound` と同じ読み方)。次の束は、最後の項目の鍵の先から読む。
+ */
+export type OrderedSource = {
+  readonly kind: "key_entries";
+  /** 項目の走査。束ごとに、読む区間 (spans) と件数 (topN.limit) を差し替える。 */
+  readonly entries: Extract<PhysicalPlan, { kind: "coprocessor_scan" }>;
+  /** 項目の並び (`entries` の出力の列で書いた ORDER BY)。行を 1 つに決める。 */
+  readonly orderBy: readonly OrderByItem[];
+  /** 束が答えを決めた範囲と、次の束の読み始めを決める。spans は最初の束が読む区間。 */
+  readonly readBound: KeyOrderReadBound;
+};
 
 // ---- 5. DML / DDL / 取引制御のバインド済み文 IR (BoundStatement) ----
 
@@ -1002,6 +1057,8 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
       return `${pad}Shared\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "step_cache":
       return `${pad}StepCache\n${formatPhysicalPlan(plan.input, indent + 1)}`;
+    case "ordered_filter":
+      return `${pad}OrderedFilter(need=${plan.need}, first=${plan.first}, budget=${plan.budget})\n${formatPhysicalPlan(plan.source.entries, indent + 1)}`;
   }
 }
 

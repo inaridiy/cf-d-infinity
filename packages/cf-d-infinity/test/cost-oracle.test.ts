@@ -40,6 +40,18 @@ describe("費用オラクル: SQLite が索引で引く文は、読む行と往�
     }, 120_000);
 });
 
+describe("費用オラクル: Region の境目が slot の途中にあっても、表の走査は Region が行い、読む行は増えない", () => {
+  // 行とその TOAST のチャンクは必ず同じ Region にあるので、slot の途中で分かれた表も Coprocessor に渡せる。
+  // Worker が自分で読むと、主キーの範囲や順を読む文が、表を全部読むようになる (読む行 319 → 1,219)。その形が出るのは
+  // `INTEGER PRIMARY KEY` の表を持つ seed なので、ここではそういう seed を流す (境目を理由に Worker が読んでいた頃は、どれも落ちた)。
+  for (const seed of (process.env.COST_MID_SEEDS ?? "9,13,14").split(",").map(Number))
+    it(`seed ${seed} (slot の途中の境目)`, async () => {
+      const report = await runSeed(seed, { ...options, layout: "mid", shrink: false });
+      const failed = failures(report);
+      expect(failed.length, `${report.ddl.join(";\n")}\n\n${failed.map(formatFinding).join("\n\n")}`).toBe(0);
+    }, 120_000);
+});
+
 describe("生成した文の答えは、複数の Region でも、未確定の書込を重ねた取引の中でも SQLite と一致する", () => {
   for (const seed of SEEDS)
     it(`答え seed ${seed}`, async () => {

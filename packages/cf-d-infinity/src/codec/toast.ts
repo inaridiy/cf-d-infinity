@@ -1,10 +1,11 @@
-// 同一 slot16 共置 TOAST (`DATA_KIND_OVERFLOW = 0xffff_ffff`) の単一担当層 (規則 1 / Q11 Part 2)。
+// 行のキーの下に置く TOAST の単一担当層 (規則 1 / Q11 Part 2)。
 //
 // - 64 KiB を超える単一 TEXT/BLOB 列、または行全体が 512 KiB を超える場合の大きい列を、
-//   同一 `(tableId, slot16)` 上の `d | tableId | slot16 | 0xffff_ffff | blobId(16B) | chunkIdx(4B)` チャンク (512 KiB)
-//   へ外部化し、本体行には 25〜29 バイトの `ToastPointer` (`0x0a`/`0x0b`) を置く。
-// - 各 `blobId` は 1 対 1 不変所有とし、`INSERT...SELECT`・自列コピー・`slot16` 変更 PK UPDATE では
-//   必ず新規 `blobId` を発番する。同一 `slot16` 上の未変更列だけは既存ポインタを無水和で維持できる。
+//   `行のキー | 0x80 | blobId(16B) | chunkIdx(4B)` のチャンク (512 KiB) へ外部化し、本体行には 25〜29 バイトの
+//   `ToastPointer` (`0x0a`/`0x0b`) を置く。チャンクは行のキーを接頭辞に持つので、キーの順で行のすぐ後ろに並び、
+//   Region の境目は行とチャンクの間に置かれない (`rowStartOf`)。行を持つ Region は、必ずそのチャンクも持つ。
+// - 各 `blobId` は 1 対 1 不変所有とし、`INSERT...SELECT`・自列コピー・行のキーが変わる PK UPDATE では
+//   必ず新規 `blobId` を発番する。行のキーが同じなら、未変更列の既存ポインタを無水和で維持できる。
 // - オーバーフローチャンクの読取は `recordReadSpan: false` で行い (本体行の ReadSpan が直列性を担保する)、
 //   Read-Intent の肥大を防ぐ。
 
@@ -15,11 +16,7 @@ import { MAX_SINGLE_KV_OP_BYTES } from "../storage/backend";
 import type { SqlValue } from "../value";
 import { projectOutputSlots, storedSlotsFor } from "./generated";
 import { rawSlotValueOrDefault } from "./index-entry";
-import {
-  OVERFLOW_BLOB_ID_BYTES,
-  decodeDataKeyHeader,
-  encodeOverflowChunkKey,
-} from "./key";
+import { OVERFLOW_BLOB_ID_BYTES, encodeOverflowChunkKey } from "./key";
 import {
   decodeRawRow,
   encodeRawRow,
@@ -100,11 +97,11 @@ export function countUnicodeCodePoints(s: string): number {
 }
 
 /** 1 つ以上の `ToastPointer` の全チャンクを削除する `WriteOp` 列を作る。 */
-export function buildToastDeleteOps(tableId: number, slot16: number, ptrs: readonly ToastPointer[]): WriteOp[] {
+export function buildToastDeleteOps(rowKey: Uint8Array, ptrs: readonly ToastPointer[]): WriteOp[] {
   const ops: WriteOp[] = [];
   for (const ptr of ptrs) {
     for (let i = 0; i < ptr.chunkCount; i++) {
-      ops.push({ kind: "delete", key: encodeOverflowChunkKey(tableId, slot16, ptr.blobId, i) });
+      ops.push({ kind: "delete", key: encodeOverflowChunkKey(rowKey, ptr.blobId, i) });
     }
   }
   return ops;
@@ -122,21 +119,20 @@ export function collectToastPointers(values: readonly RawRowValue[]): ToastPoint
 
 /**
  * 生行タプル (`RawRowValue[]`) を TOAST 外部化込みで符号化する。
- * - 既存の `ToastPointer` (同一 `slot16` の未変更列) はそのまま本体行に残し、チャンク書込を出さない。
+ * - 既存の `ToastPointer` (行のキーが同じ行の未変更列) はそのまま本体行に残し、チャンク書込を出さない。
  * - 単一列 > 64 KiB または行全体 > 512 KiB の inline TEXT/BLOB 列を 512 KiB チャンクへ分割し、新規 `blobId` を発番する。
  * - 単一列 > 12 MiB または外部化後の本体行 > `MAX_SINGLE_KV_OP_BYTES` は `ResourceLimitError` を投げる。
  */
 export function encodeRowWithToast(opts: {
-  readonly tableId: number;
-  readonly slot16: number;
+  /** 本体行のキー。チャンクはその下に置く。キー＋値の合計が単一 KV 上限以下かも、ここで確かめる。 */
+  readonly rowKey: Uint8Array;
   readonly values: readonly RawRowValue[];
   readonly mintBlobId: () => Uint8Array;
   /** 外部化を禁止するスロット集合 (主キー列など。キー側と値を一致させ、索引構築で未水和にならないようにする)。 */
   readonly inlineOnlySlots?: ReadonlySet<number>;
-  /** 本体行キーのバイト長 (指定時はキー＋値の合計が単一 KV 上限以下かを DML 時点で即座に検証する)。 */
-  readonly keyBytes?: number;
 }): { readonly mainValue: Uint8Array; readonly overflowOps: WriteOp[] } {
-  const { tableId, slot16, values, mintBlobId, inlineOnlySlots, keyBytes = 0 } = opts;
+  const { rowKey, values, mintBlobId, inlineOnlySlots } = opts;
+  const keyBytes = rowKey.byteLength;
   const out: RawRowValue[] = [...values];
   const overflowOps: WriteOp[] = [];
   const encodedInline = new Map<number, { readonly kind: "text" | "blob"; readonly bytes: Uint8Array; readonly text?: string }>();
@@ -149,7 +145,7 @@ export function encodeRowWithToast(opts: {
       const slice = bytes.slice(start, Math.min(start + TOAST_CHUNK_BYTES, bytes.byteLength));
       overflowOps.push({
         kind: "put",
-        key: encodeOverflowChunkKey(tableId, slot16, blobId, c),
+        key: encodeOverflowChunkKey(rowKey, blobId, c),
         value: slice,
       });
     }
@@ -239,13 +235,12 @@ export function assembleToastValue(ptr: ToastPointer, chunks: readonly Uint8Arra
 export function hydrateToastPointerSync(
   store: SyncMvccReadable,
   readTs: HlcBytes,
-  tableId: number,
-  slot16: number,
+  rowKey: Uint8Array,
   ptr: ToastPointer,
 ): SqlValue | null {
   const chunks: Uint8Array[] = new Array(ptr.chunkCount);
   for (let i = 0; i < ptr.chunkCount; i++) {
-    const ch = store.get(encodeOverflowChunkKey(tableId, slot16, ptr.blobId, i), readTs);
+    const ch = store.get(encodeOverflowChunkKey(rowKey, ptr.blobId, i), readTs);
     if (ch === null) return null;
     chunks[i] = ch;
   }
@@ -254,7 +249,7 @@ export function hydrateToastPointerSync(
 
 /**
  * 同期読取面上でデータ行の指定出力スロット列を復号・水和する (`outputSlots` 外の TOAST 列は一切読まない)。
- * mid-`slot16` 分割等でオーバーフローチャンクが局所に存在しない場合は null を返す。
+ * チャンクが無ければ null を返す (行を持つ Region はチャンクも持つので、無いのは壊れているとき)。
  */
 export function decodeTableRowSlotsSync(
   store: SyncMvccReadable,
@@ -271,7 +266,6 @@ export function decodeTableRowSlotsSync(
     return values && projectOutputSlots(table, stored, values, outputSlots);
   }
   const raw = decodeRawRow(entryValue);
-  let slot16: number | undefined;
   const out: SqlValue[] = new Array(outputSlots.length);
   for (let i = 0; i < outputSlots.length; i++) {
     const v = rawSlotValueOrDefault(table, raw, outputSlots[i]!);
@@ -279,12 +273,7 @@ export function decodeTableRowSlotsSync(
       out[i] = v;
       continue;
     }
-    if (slot16 === undefined) {
-      const h = decodeDataKeyHeader(rowKey);
-      if (!h) throw new Error("corrupted row key without d/ header");
-      slot16 = h.slot16;
-    }
-    const hydrated = hydrateToastPointerSync(store, readTs, table.tableId, slot16, v);
+    const hydrated = hydrateToastPointerSync(store, readTs, rowKey, v);
     if (hydrated === null) return null;
     out[i] = hydrated;
   }
@@ -294,7 +283,7 @@ export function decodeTableRowSlotsSync(
 /**
  * 同期読取面上でまず `filterOutIndices` のスロットだけを水和して `passes` を評価し、
  * 通過した行だけ残りの `outputSlots` を水和する (WHERE 落ち行の無駄な TOAST 読取を防ぐ)。
- * mid-`slot16` 分割等で必要なチャンクが局所に無い場合は null を返す。
+ * 必要なチャンクが無ければ null を返す。
  */
 export function decodeTableRowSlotsFilteredSync(
   store: SyncMvccReadable,
@@ -321,16 +310,10 @@ export function decodeTableRowSlotsFilteredSync(
     return load(outputSlots.flatMap((_, i) => (first.includes(i) ? [] : [i]))) ? { matched: true, row } : null;
   }
   const raw = decodeRawRow(entryValue);
-  let slot16: number | undefined;
   const resolveSlot = (outIdx: number): { ok: true; value: SqlValue } | { ok: false } => {
     const v = rawSlotValueOrDefault(table, raw, outputSlots[outIdx]!);
     if (!isToastPointer(v)) return { ok: true, value: v };
-    if (slot16 === undefined) {
-      const h = decodeDataKeyHeader(rowKey);
-      if (!h) throw new Error("corrupted row key without d/ header");
-      slot16 = h.slot16;
-    }
-    const hydrated = hydrateToastPointerSync(store, readTs, table.tableId, slot16, v);
+    const hydrated = hydrateToastPointerSync(store, readTs, rowKey, v);
     if (hydrated === null) return { ok: false };
     return { ok: true, value: hydrated };
   };
@@ -375,7 +358,7 @@ async function batchGetChunksBudgeted(
       sum += sz;
       end++;
     }
-    const got = await txn.batchGet(chunkKeys.slice(start, end), { recordReadSpan: false });
+    const got = await txn.batchGet(chunkKeys.slice(start, end), { recordReadSpan: false, sizes: chunkSizes.slice(start, end) });
     for (let i = 0; i < got.length; i++) out[start + i] = got[i]!;
     start = end;
   }
@@ -388,8 +371,7 @@ async function batchGetChunksBudgeted(
  */
 export async function hydrateRawRowAsync(
   txn: TxnHandle,
-  tableId: number,
-  slot16: number,
+  rowKey: Uint8Array,
   values: readonly RawRowValue[],
   targetIndices?: readonly number[],
   maxBatchBytes = DEFAULT_TOAST_HYDRATION_BATCH_BYTES,
@@ -404,7 +386,7 @@ export async function hydrateRawRowAsync(
       refs.push({ colIdx, ptr: v, offset: chunkKeys.length });
       let rem = v.byteLen;
       for (let c = 0; c < v.chunkCount; c++) {
-        chunkKeys.push(encodeOverflowChunkKey(tableId, slot16, v.blobId, c));
+        chunkKeys.push(encodeOverflowChunkKey(rowKey, v.blobId, c));
         const sz = Math.min(TOAST_CHUNK_BYTES, Math.max(0, rem));
         chunkSizes.push(sz);
         rem -= sz;
@@ -418,7 +400,7 @@ export async function hydrateRawRowAsync(
     const chunks: Uint8Array[] = new Array(ptr.chunkCount);
     for (let c = 0; c < ptr.chunkCount; c++) {
       const ch = got[offset + c];
-      if (!ch) throw new Error(`missing TOAST overflow chunk ${c} for table ${tableId}`);
+      if (!ch) throw new Error(`missing TOAST overflow chunk ${c}`);
       chunks[c] = ch;
     }
     out[colIdx] = assembleToastValue(ptr, chunks);
@@ -453,20 +435,14 @@ export async function decodeTableRowsBatchAsync(
     const { key, value } = rows[r]!;
     const raw = decodeRawRow(value);
     const projected: RawRowValue[] = new Array(outputSlots.length);
-    let slot16: number | undefined;
     for (let i = 0; i < outputSlots.length; i++) {
       const v = rawSlotValueOrDefault(table, raw, outputSlots[i]!);
       projected[i] = v;
       if (isToastPointer(v)) {
-        if (slot16 === undefined) {
-          const h = decodeDataKeyHeader(key);
-          if (!h) throw new Error("corrupted row key without d/ header");
-          slot16 = h.slot16;
-        }
         refs.push({ rowIdx: r, outIdx: i, ptr: v, offset: chunkKeys.length });
         let rem = v.byteLen;
         for (let c = 0; c < v.chunkCount; c++) {
-          chunkKeys.push(encodeOverflowChunkKey(table.tableId, slot16, v.blobId, c));
+          chunkKeys.push(encodeOverflowChunkKey(key, v.blobId, c));
           const sz = Math.min(TOAST_CHUNK_BYTES, Math.max(0, rem));
           chunkSizes.push(sz);
           rem -= sz;

@@ -30,13 +30,12 @@ import {
   decodeFullRawTableRow,
   encodeIndexKeyAndPayload,
   indexMatchesRow,
+  sharesRowSpace,
 } from "../codec/index-entry";
 import {
   compareBytes,
-  decodeDataKeyHeader,
   encodeDataTableSpan,
   encodeOverflowChunkKey,
-  isPureOverflowSpan,
   nextKeyAfter,
 } from "../codec/key";
 import { isToastPointer, type RawRowValue } from "../codec/row";
@@ -257,7 +256,7 @@ export class OnlineDdlCoordinator {
     let { snapshotTs } = job;
     if (!snapshotTs) {
       const clocks: HlcBytes[] = [];
-      await this.broadcast(index.kind === "local" ? [rows] : [rows, indexSpan(index)], async (r) =>
+      await this.broadcast(sharesRowSpace(index) ? [rows] : [rows, indexSpan(index)], async (r) =>
         void clocks.push(await rpc(r.regionId, "pinBackfill", { ...epochs(r, epoch), backfillId })),
       );
       snapshotTs = (await meta.recordOnlineDdl(backfillId, epoch, { snapshotTs: maxTs(clocks) }))?.snapshotTs;
@@ -290,12 +289,11 @@ export class OnlineDdlCoordinator {
     const { whereToastSlots, keyToastSlots, oversizedKey } = precheckToastIndexSlots(table, raw, index);
     const hydrateSlots = async (slots: readonly number[]) => {
       if (slots.length === 0) return;
-      const slot16 = decodeDataKeyHeader(row.key)?.slot16 ?? 0;
       for (const colIdx of slots) {
         const ptr = raw[colIdx];
         if (!ptr || !isToastPointer(ptr)) continue;
         const keys = Array.from({ length: ptr.chunkCount }, (_, c) =>
-          encodeOverflowChunkKey(table.tableId, slot16, ptr.blobId, c),
+          encodeOverflowChunkKey(row.key, ptr.blobId, c),
         );
         const chunks: Uint8Array[] = new Array(ptr.chunkCount);
         const byRegion = new Map<RegionDescriptor, { idx: number; key: Uint8Array }[]>();
@@ -419,11 +417,11 @@ export class OnlineDdlCoordinator {
     work: (routes: RegionDescriptor[], rows: KvEntry[], readTs: HlcBytes) => Promise<void>,
   ): Promise<number> {
     return this.walk(job, encodeDataTableSpan(job.index.tableId), maxPages, async (r, span, routes) => {
-      if (isPureOverflowSpan(span)) return null;
-      const req = { ...epochs(r, job.epoch), span, limit: SCAN_ROWS, ...(readTs ? { readTs } : {}) };
+      // 同じ区間には、行と同じ slot に置く索引の項目 (ローカル索引、宣言した主キーの索引) も並んでいる。Region に、行だけを
+      // 読ませる (項目を読んで捨てると、主キーを宣言した表の backfill は、読む行が 2 倍になる)。
+      const req = { ...epochs(r, job.epoch), span, limit: SCAN_ROWS, only: { tableId: job.index.tableId, kind: 0, bounded: true }, ...(readTs ? { readTs } : {}) };
       const res = await this.unblocked(() => this.services.rpc(r.regionId, "scan", req));
       if (res.status !== "ok") throw Error("a scan without an uncertainty window cannot be bumped");
-      // 同じ区間には、その表のローカル索引のエントリも並んでいる。
       await work(routes, res.value.filter(({ key }) => header(key)?.indexId === 0), readTs ?? res.readTs!);
       return res.more ? nextKeyAfter(res.value.at(-1)!.key) : null;
     });

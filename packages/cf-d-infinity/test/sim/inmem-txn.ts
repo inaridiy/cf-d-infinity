@@ -11,7 +11,6 @@
 
 import type { Batch } from "../../src/batch";
 import {
-  DATA_KIND_OVERFLOW,
   KEY_PREFIX_GLOBAL_INDEX,
   KEY_PREFIX_UNIQUE_INDEX,
   OVERFLOW_BLOB_ID_BYTES,
@@ -23,11 +22,16 @@ import {
   encodeDataTableSpan,
   encodeGlobalIndexPrefix,
   encodeUniqueIndexPrefix,
-  isMidSlotBoundary,
   nextKeyAfter,
   prefixEnd,
-  slot16Of,
+  HASH_SLOTS,
+  hashSlotOf,
   isOverflowKey,
+  isPureOverflowSpan,
+  placesRowsByRowid,
+  rowidOf,
+  rowidSeq,
+  slotOf,
 } from "../../src/codec/key";
 import { isToastPointer } from "../../src/codec/row";
 import { decodeTableRowSlotsSync } from "../../src/codec/toast";
@@ -57,7 +61,7 @@ import { mutate, resolveIndexColumns, snapshot, type CatalogState } from "../../
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
 import type { Runtime } from "../../src/runtime";
 import { asciiFold, type SqlValue } from "../../src/value";
-import { decodeFullRawTableRow, encodeIndexKeyAndPayload } from "../../src/codec/index-entry";
+import { decodeFullRawTableRow, encodeIndexKeyAndPayload, sharesRowSpace } from "../../src/codec/index-entry";
 import { matchesDataHeader, runV2Coprocessor } from "../../src/exec/coprocessor";
 import { isStillBound } from "../../src/sql/bound-table";
 import type { V2CoprocessorPlan } from "../../src/sql/plan";
@@ -100,7 +104,7 @@ export function buildRandomRegionSpans(seed: number, regionCount: number): KeySp
   // 複数 Region にまたがるよう、最初の切れ目は表 1・表 2 の slot16 空間の中、g/ の先頭、表 3、u/ の先頭、表 4 の順に置く
   // (slot16 の位置は中央付近の乱数。十数行の小さな表でも行が両側に分かれる)。残りは表 1..6 の slot16 空間・表の境目・
   // g/・u/ の索引の境目へ乱数で散らす。
-  const middle = () => rng.int(0x6000, 0xa000);
+  const middle = () => rng.int(24, 40);
   const priority = [
     () => encodeDataSlotPrefix(1, middle()),
     () => encodeDataSlotPrefix(2, middle()),
@@ -114,7 +118,7 @@ export function buildRandomRegionSpans(seed: number, regionCount: number): KeySp
     const pick = rng.int(0, 10);
     const tableId = rng.int(1, 7);
     if (pick < 7) {
-      pushSplit(encodeDataSlotPrefix(tableId, rng.int(1, 0xffff)));
+      pushSplit(encodeDataSlotPrefix(tableId, rng.int(1, HASH_SLOTS)));
     } else if (pick === 7) {
       pushSplit(encodeDataTableSpan(tableId).startKey);
     } else {
@@ -214,7 +218,7 @@ export function indexEntryForRow(
 
 /** キーが表 `table` の索引 `index` のエントリか。 */
 export function isIndexEntryKey(key: Uint8Array, table: TableSchema, index: IndexSchema): boolean {
-  if (index.kind === "local") return matchesDataHeader(key, table.tableId, index.indexId);
+  if (sharesRowSpace(index)) return matchesDataHeader(key, table.tableId, index.indexId);
   const pref =
     index.kind === "unique"
       ? encodeUniqueIndexPrefix(table.tableId, index.indexId)
@@ -348,20 +352,25 @@ class InMemMvccStore implements SyncMvccReadable {
     return val ? new Uint8Array(val) : null;
   }
 
-  countUpTo(span: KeySpan, limit: number): number {
-    let n = 0;
-    for (const rec of this.map.values()) {
-      if (compareBytes(rec.key, span.startKey) >= 0 && compareBytes(rec.key, span.endKey) < 0 && ++n >= limit) break;
-    }
-    return n;
-  }
-
+  /**
+   * 区間を読む。MvccStore と同じく、行と TOAST のチャンクは別の表にあるものとして扱う: 行の区間はチャンクを返さず、1 つの行の
+   * チャンクの中に収まる区間だけがチャンクを返す (チャンクのキーは行のキーの下にあるので、行の区間の中に並んでいる)。
+   * 両方を読むのは everything (落とした表の掃除)。
+   */
   openCursor(span: KeySpan, readTs: HlcBytes, reverse = false): SyncKvCursor {
+    return this.cursor(span, readTs, reverse, false);
+  }
+  everything(span: KeySpan, readTs: HlcBytes): SyncKvCursor {
+    return this.cursor(span, readTs, false, true);
+  }
+  private cursor(span: KeySpan, readTs: HlcBytes, reverse: boolean, everything: boolean): SyncKvCursor {
     const entries: KvEntry[] = [];
+    const overflow = isPureOverflowSpan(span);
     for (const rec of this.map.values()) {
       if (compareBytes(rec.key, span.startKey) < 0 || compareBytes(rec.key, span.endKey) >= 0) {
         continue;
       }
+      if (!everything && isOverflowKey(rec.key) !== overflow) continue;
       const val = readMvccAt(rec.versions, readTs);
       if (val !== null) {
         entries.push({ key: rec.key, value: val });
@@ -847,7 +856,7 @@ export class InMemTxnClient implements TxnClient {
       if (ent) expected.set(keyToHex(ent.key), keyToHex(ent.value));
     }
     const span: KeySpan =
-      index.kind === "local"
+      sharesRowSpace(index)
         ? encodeDataTableSpan(table.tableId)
         : (() => {
             const pref =
@@ -872,15 +881,20 @@ export class InMemTxnClient implements TxnClient {
     return { expected: expected.size, actual: actual.size, missing, orphan };
   }
 
-  allocateNextRowid(tableId: number): bigint {
+  /**
+   * 表ごとの採番の位置から、次の rowid を作る。主キーを宣言した rowid の表 (keyed) は、位置が通し番号 seq で、rowid は
+   * `seq * slot の数 + slot` (src/codec/key.ts の rowidOf。分散実装と同じ値になる)。
+   */
+  allocateNextRowid(tableId: number, keyed = false, slot = 0): bigint {
     const next = (this.rowidCounters.get(tableId) ?? 0n) + 1n;
     this.rowidCounters.set(tableId, next);
-    return next;
+    return keyed ? rowidOf(next, slot) : next;
   }
 
-  bumpRowidCounterIfNeeded(tableId: number, rowid: bigint): void {
+  bumpRowidCounterIfNeeded(tableId: number, rowid: bigint, keyed = false): void {
     const cur = this.rowidCounters.get(tableId) ?? 0n;
-    if (rowid > cur) this.rowidCounters.set(tableId, rowid);
+    const at = keyed ? rowidSeq(rowid) : rowid;
+    if (at > cur) this.rowidCounters.set(tableId, at);
   }
 
   /** 版 prev (なければ公開中の版) を MetaDO の持つ形にした写し。採番の続きは常にクライアントのもの。 */
@@ -916,7 +930,7 @@ export class InMemTxnClient implements TxnClient {
     }
     if (!sweep) return;
     const ts = this.hlc.issue();
-    const cur = this.store.openCursor(wholeSpace, ts);
+    const cur = this.store.everything(wholeSpace, ts);
     for (let ent; (ent = cur.next()); ) if (!this.isLive(ent.key)) this.store.putCommitted(ent.key, null, ts);
   }
   /** 公開中の表か索引 (および TOAST オーバーフロー) のキーか。 */
@@ -928,7 +942,6 @@ export class InMemTxnClient implements TxnClient {
       (!!table &&
         (h.space === "f" ||
           h.indexId === 0 ||
-          h.indexId === DATA_KIND_OVERFLOW ||
           table.indexes.some((i) => i.indexId === h.indexId)))
     );
   }
@@ -972,14 +985,14 @@ export class InMemTxnClient implements TxnClient {
         const h = decodeDataKeyHeader(op.key);
         if (h) {
           const { tableId, kind } = h;
-          if (kind === 0) {
+          if (kind === 0 && !isOverflowKey(op.key)) {
             const table = this.tablesById.get(tableId);
             if (table && (table.rowidMode === "ipk" || table.rowidMode === "hidden_rowid")) {
               const slots = decodeFullRawTableRow(table, op.value);
               const pkSlot = table.pkColumns[0]!.slotIndex;
               const v = slots[pkSlot];
               if (v !== null && v !== undefined && !isToastPointer(v) && v.tag === "int") {
-                this.bumpRowidCounterIfNeeded(tableId, v.value);
+                this.bumpRowidCounterIfNeeded(tableId, v.value, placesRowsByRowid(table));
               }
             }
           }
@@ -1085,10 +1098,6 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
     return this.client.allocateBlobId();
   }
 
-  hasMidSlotBoundary(tableId: number): boolean {
-    return this.client.regionSpans.some((s) => isMidSlotBoundary(s.endKey, tableId) !== null);
-  }
-
   stageWrites(ops: readonly WriteOp[]): void {
     if (this.closed) throw new SqlError("transaction is closed");
     if (this.readOnly) throw new SqlError("attempt to write in a read-only transaction");
@@ -1101,7 +1110,7 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
   private noteStagedRowid(max: Map<number, bigint>, op: WriteOp): void {
     if (op.kind !== "put") return;
     const h = decodeDataKeyHeader(op.key);
-    if (!h || h.kind !== 0) return;
+    if (!h || h.kind !== 0 || isOverflowKey(op.key)) return;
     const tableId = h.tableId;
     const table = this.catalog.tablesById.get(tableId);
     if (!table || table.rowidMode === "without_rowid") return;
@@ -1136,16 +1145,16 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
     this.stagedRowidMax = null;
   }
 
-  async allocateRowid(tableId: number): Promise<bigint> {
+  async allocateRowid(tableId: number, slot = 0): Promise<bigint> {
     const table = this.catalog.tablesById.get(tableId);
+    const keyed = table !== undefined && placesRowsByRowid(table);
     const staged = this.stagedRowidMaxFor(tableId);
-    if (staged !== undefined) this.client.bumpRowidCounterIfNeeded(tableId, staged);
+    if (staged !== undefined) this.client.bumpRowidCounterIfNeeded(tableId, staged, keyed);
     for (;;) {
-      const candidate = this.client.allocateNextRowid(tableId);
+      const candidate = this.client.allocateNextRowid(tableId, keyed, slot);
       if (!table) return candidate;
       // 既に取引内で明示挿入された rowid と衝突しないか確認
-      const slot = slot16Of({ tag: "int", value: candidate }, "BINARY");
-      const dataKey = encodeDataRowKey(tableId, slot, [{ tag: "int", value: candidate }]);
+      const dataKey = encodeDataRowKey(tableId, slotOf(table, { tag: "int", value: candidate }), [{ tag: "int", value: candidate }]);
       const existing = await this.getPoint(dataKey);
       if (existing === null) return candidate;
     }
@@ -1210,13 +1219,15 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
       cur.close();
     }
 
-    // 未確定書込を重ねる (RYOW)
+    // 未確定書込を重ねる (RYOW)。行の区間には、TOAST のチャンクの書込を重ねない (Region も、行の走査ではチャンクを返さない)。
     if (this.writeLog.length > 0) {
       const overlay = this.buildOverlayMap();
+      const overflow = isPureOverflowSpan(span);
       for (const [hex, rec] of overlay) {
         if (compareBytes(rec.key, span.startKey) < 0 || compareBytes(rec.key, span.endKey) >= 0) {
           continue;
         }
+        if (isOverflowKey(rec.key) !== overflow) continue;
         if (rec.value === null) {
           merged.delete(hex);
         } else {

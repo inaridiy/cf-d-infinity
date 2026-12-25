@@ -10,6 +10,10 @@
 //
 // 同じ負荷を、生成列・式の索引・部分索引・TRIGGER・VIEW を持つ表にも掛け、列と TRIGGER の定義も同時に動かす (sim/ddl-features.ts)。
 //
+// 同じ負荷を、主キーを宣言した rowid の表 (PRIMARY KEY (g, id)。WITHOUT ROWID でない) にも掛ける。主キーの項目は行と同じ slot に
+// 置かれる (src/codec/key.ts の placesRowsByRowid)。rowid を明示した行、主キーを移した行、slot の途中や項目の並びの途中に来た境目は、
+// 項目と行を別の Region に離す。64 KiB を超える値 (TOAST) の行を持ったまま、索引の作成 (backfill) が走る。
+//
 // 検査は、RPC 1 つごとの F1 の窓、1 つのスナップショットでの索引と行の 1 対 1 の照合、索引引きと全表走査の一致、
 // 静止後の物理キーの照合。違反は例外ではなく violations に集め、故障を入れると同じ検査器が違反を出すことも確かめる。
 // seed は DDL_SEEDS=1,2,... で差し替えられる。奇数の seed では .sst を SST_PAGE_BYTES (既定 4,000) の小さなページに分ける。
@@ -22,8 +26,8 @@ import { COMMIT_RETRY_BUDGET_MS } from "../src/region/region-kernel";
 import { sleep } from "../src/runtime";
 import type { DistributedTxnClient } from "../src/txn/txn-client";
 import { FEATURE_INDEXES, Features } from "./sim/ddl-features";
-import { indexDiff, snapshotIndexDiffs, strayEntries } from "./sim/ddl-oracles";
-import { cluster, int, inTxn, json, retry, retryable, seedRows, Workload, wrapped } from "./sim/ddl-workload";
+import { indexDiff, keyPlacement, snapshotIndexDiffs, strayEntries } from "./sim/ddl-oracles";
+import { cluster, int, inTxn, json, retry, retryable, ROWID_TABLE, seedRows, Workload, wrapped } from "./sim/ddl-workload";
 import type { Faults } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
 
@@ -34,7 +38,7 @@ const TOTAL = BigInt(ACCOUNTS) * 1000n;
 const RETENTION_MS = 400;
 
 /** features なら、表 t に生成列・式の索引・部分索引・TRIGGER・VIEW を付け、列と TRIGGER の定義も動かし続ける (ddl-features.ts)。 */
-async function chaos(seed: number, opts: { faults?: Faults; cycles?: number; features?: boolean } = {}) {
+async function chaos(seed: number, opts: { faults?: Faults; cycles?: number; features?: boolean; declaredKey?: boolean } = {}) {
   const { c, watch } = cluster({
     onDelivered: (id) => { if (id === "meta") features?.observe(); },
     seed,
@@ -99,7 +103,7 @@ async function chaos(seed: number, opts: { faults?: Faults; cycles?: number; fea
     return diffs.length;
   };
   let ddlDone = false;
-  const w = new Workload(c, rng, names, engine, features);
+  const w = new Workload(c, rng, names, engine, features, opts.declaredKey);
 
   const transfer = (s: number) =>
     guard("transfer" + s, async () => {
@@ -146,7 +150,7 @@ async function chaos(seed: number, opts: { faults?: Faults; cycles?: number; fea
   const splitter = () =>
     guard("splitter", async () => {
       // 最初に表 t と g/ の中を切り、その後は最も行の多い Region を中央のキーで割る。DDL が終わるまで割り続ける。
-      const forced = [encodeDataSlotPrefix(2, 0x8000), Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX), encodeDataTableSpan(2).startKey];
+      const forced = [encodeDataSlotPrefix(2, 32), Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX), encodeDataTableSpan(2).startKey];
       while (!ddlDone && c.meta.routes().length < 14) {
         await sleep(c.rt, rng.int(20, 90));
         const key = forced.shift();
@@ -229,7 +233,7 @@ async function chaos(seed: number, opts: { faults?: Faults; cycles?: number; fea
     await c.run((async () => {
       await admin.run("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)");
       await admin.run(`INSERT INTO accounts VALUES ${Array.from({ length: ACCOUNTS }, (_, i) => `(${i + 1}, 1000)`).join(", ")}`);
-      await (features ? features.setup(admin, 60) : seedRows(admin, 60));
+      await (features ? features.setup(admin, 60) : seedRows(admin, 60, opts.declaredKey ? ROWID_TABLE : undefined));
     })());
     await c.run(Promise.all([
       w.writer(() => ddlDone), w.writer(() => ddlDone), w.writer(() => ddlDone),
@@ -242,9 +246,11 @@ async function chaos(seed: number, opts: { faults?: Faults; cycles?: number; fea
     await c.run(c.restartTx());
     if (c.meta.unfinishedSplits().length) violations.push("unfinished splits remain");
     if (c.meta.activeOnlineDdl()) violations.push("an online DDL is still active");
-    const published = c.meta.getCatalog().tablesByFoldedName.get("t")!.indexes.filter((i) => i.state === "public").map((i) => i.name);
+    const indexes = c.meta.getCatalog().tablesByFoldedName.get("t")!.indexes.filter((i) => i.state === "public");
+    // 宣言した主キーの索引 (origin "pk") は、作ったり落としたりする索引ではない。項目と行の照合には含める。
+    const published = indexes.filter((i) => i.origin !== "pk").map((i) => i.name);
     if (published.sort().join() !== [...names].sort().join()) violations.push(`public indexes: ${published}`);
-    for (const [table, name] of [...published.map((name) => ["t", name] as const), ...(features ? [["mirror", "ma"] as const] : [])]) {
+    for (const [table, name] of [...indexes.map((i) => ["t", i.name] as const), ...(features ? [["mirror", "ma"] as const] : [])]) {
       const { missing, orphans } = indexDiff(c, table, name);
       if (missing || orphans) violations.push(`index ${name}: missing=${missing} orphans=${orphans}`);
     }
@@ -266,7 +272,7 @@ async function chaos(seed: number, opts: { faults?: Faults; cycles?: number; fea
     if (c.storedTxRows().records) violations.push("transaction records leaked: " + c.storedTxRows().records);
     violations.push(...w.violations, ...watch.violations.map((v) => "f1 window: " + v));
     return {
-      violations, stats: { ...stats, ...(features && { features: features.stats }), commits: w.commits, retries: w.retries, maxGapMs: w.maxGapMs, regions: c.meta.routes().length },
+      violations, stats: { ...stats, ...(features && { features: features.stats }), ...(opts.declaredKey && { placed: keyPlacement(c, "t") }), commits: w.commits, retries: w.retries, maxGapMs: w.maxGapMs, regions: c.meta.routes().length },
       commitsIn: w.commitsIn, log: w.log, trace: c.trace, rows: json(rows), checks: watch.checks,
     };
   } finally {
@@ -301,6 +307,20 @@ describe("2PC × 連続 Split × オンライン CREATE / DROP INDEX × GC × �
     expect(replayed).toBeGreaterThan(100);
   }, 300_000);
 
+  it.each(process.env.DDL_SEEDS ? SEEDS : [1, 2, 3])("seed %i: 主キーを宣言した rowid の表でも、主キーの項目と行・索引・F1 の窓が全て保たれる", async (seed) => {
+    const r = await chaos(seed, { declaredKey: true });
+    if (process.env.STATS) console.log(seed, JSON.stringify({ ...r.stats, ...r.commitsIn, checks: r.checks }));
+    expect(r.violations).toEqual([]);
+    expect(r.stats.ddl).toBe(6);
+    expect(r.stats.splits).toBeGreaterThan(0);
+    expect(r.stats.indexed).toBeGreaterThan(0);
+    expect(r.stats.rawAudits).toBeGreaterThan(0);
+    for (const state of ["delete_only", "write_only", "reorg", "public"] as const) expect(r.commitsIn[state] ?? 0, state).toBeGreaterThan(0);
+    // rowid を明示した行、主キーを移した行、TOAST の行が流れ、項目と行が別の Region に離れた行が残っている。
+    for (const label of ["insert rowid", "move", "update big"]) expect(r.log, label).toContain(label);
+    expect(r.stats.placed!.apart).toBeGreaterThan(0);
+  }, 300_000);
+
   it("同じ seed は RPC の順序・確定の順序・最終状態まで同じになる", async () => {
     const [a, b] = [await chaos(31), await chaos(31)];
     expect(a.trace.length).toBeGreaterThan(1_000);
@@ -325,5 +345,12 @@ describe("2PC × 連続 Split × オンライン CREATE / DROP INDEX × GC × �
       if (violations.some((v) => expected.test(v))) caught++;
     }
     expect(caught).toBeGreaterThan(0);
+  }, 300_000);
+
+  it("陰性対照: 宣言した主キーの項目の削除を落とす故障 (keyEntryDeleteLost) を、項目と行の照合が見つける", async () => {
+    const { violations } = await chaos(1, { faults: { keyEntryDeleteLost: true }, declaredKey: true });
+    // 書込の途中のスナップショットでの照合と、静止した後の鍵の空間の照合の両方が、余った項目を数える。
+    expect(violations.some((v) => /^index sqlite_autoindex_t_1: snapshot missing=\d+ orphans=[1-9]/.test(v))).toBe(true);
+    expect(violations.some((v) => /^index sqlite_autoindex_t_1: missing=\d+ orphans=[1-9]/.test(v))).toBe(true);
   }, 300_000);
 });

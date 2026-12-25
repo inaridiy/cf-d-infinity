@@ -21,7 +21,7 @@ v1 の 54 本のパッチ型モデルを廃止し、直交する 6 モデル＋�
 | `q8_mpp_exchange.qnt` | MPP の再実行時の冪等性、結果の原子的な公開、R2 Exchange の GC | Phase 3 検査対象 |
 | `q9_txn_staged_ddl.qnt` | 明示的な取引の中の DDL。Drizzle の表の作り直し (`CREATE → INSERT SELECT → DROP → RENAME`) の確定と中止。取引の外の `CREATE TRIGGER` と、古い版で計画した書込 | Phase 3 検査対象 |
 | `q10_fts_bm25.qnt` | FTS5 `f/` 転置索引 (posting・doclen・16 ストライプ統計) の 2PC 原子更新・直列化読取・Split 跨ぎ掃除 | 検査対象 |
-| `q11_multipart_wal_toast.qnt` | Multi-part WAL (`wal_<gen>(seq, part)`)・`commit()` 限定事前ステージ (`staged_writes`)・`latest.seq <= flushedSeq` による定数メモリ墓標回収・同一 `slot16` 共置 TOAST (`0xffff_ffff`) と `K_main ⊔ K_overflow` 物理分離 | 検査対象 |
+| `q11_multipart_wal_toast.qnt` | Multi-part WAL (`wal_<gen>(seq, part)`)・`commit()` 限定事前ステージ (`staged_writes`)・`latest.seq <= flushedSeq` による定数メモリ墓標回収・行のキーの下に置く TOAST (`行のキー | 0x80 | blobId | chunk`) と `K_main ⊔ K_overflow` 物理分離、行とチャンクを分けない境目 | 検査対象 |
 | `q12_backup_restore.qnt` | 時刻 T のバックアップ (`q12_backup_cut`: カタログの版・T・固定・採番の順と、2PC・オンライン DDL との並行)、R2 の部品と目録 (`q12_backup_store`: 2 つの進行役・Split・遅れた PUT・削除)、空の接頭辞への復元 (`q12_restore`: 中断と再開・公開・時計の下限・採番) | 検査対象 |
 
 ## 実行方法
@@ -69,7 +69,7 @@ Quint 0.33.1 と JDK 21 で確認する。作業ツリーではローカルの�
 | `q10_fts_bm25` | 84,447 | 11 秒 |
 | `q10_fts_drop_sweep` | 300 | 6 秒 |
 | `q11_multipart_wal` | 1,300 | 0.7 秒 |
-| `q11_toast_overflow` | 3,801 | 0.9 秒 |
+| `q11_toast_overflow` | 4,751 | 2.1 秒 |
 | `q2b_single_writer_fence` | 4,200 | 0.8 秒 |
 | `q2c_implicit_txdo_reg` | 26,410 | 0.9 秒 |
 | `q2d_fifo_lock_queue` | 1,042,282 | 12 秒 |
@@ -895,8 +895,8 @@ B(1) は `deleteBackup` で 1 つずつ消されることがあり、B(2) は同
 | `q11_red_toast_shared_blob_id` | `uniqueBlobOwnership`、`snapshotExact` | `INSERT ... SELECT` で既存 `blobId` を使い回し、元行削除でコピー先チャンクを破壊する |
 | `q11_red_toast_leak_on_delete` | `noOrphanOverflow` | 行削除・本文更新で旧オーバーフローチャンクを削除せず孤立させる |
 | `q11_red_toast_drop_skips_overflow` | `noOrphanOverflow` | `DROP TABLE` 掃除で `overflow_latest` を飛ばしてチャンクを残す |
-| `q11_red_toast_stale_slot_move` | `snapshotExact` | `slot16` 移動を伴う PK UPDATE でチャンクを移動せず不達にする |
-| `q11_red_toast_no_mid_slot_fallback` | `snapshotExact` | 敵対的 mid-`slot16` 分割でローカル読取フォールバックを行わず欠損させる |
+| `q11_red_toast_stale_key_move` | `snapshotExact` | 行のキーが変わる PK UPDATE でチャンクを新しい行のキーの下へ移さず不達にする |
+| `q11_red_toast_split_inside_row` | `snapshotExact`、`rowAndChunksTogether` | 境目に指されたキーを行の頭へ切り下げず、行とそのチャンクを別の Region に分ける |
 | `q2b_red_sw_wait_cycle` | `noWaitCycle` | 交差 Single-Writer の `refresh` 待機に決定的 ID 優先順を入れず待機循環を起こす |
 | `q2c_red_forgotten_looks_open` | `noForgottenOpenStall` | ピギーバック `forget` 済み取引への照会を `"unknown"` でなく `"open"` で返し読取を 5 秒停滞させる |
 | `q2c_red_reject_clock_not_persisted` | `noCommitAfterExpiryReject` | 期限切れ拒否で `max_now_ms` をロールバックしてしまい再起動＋時計逆行後に遅着確定を通す |

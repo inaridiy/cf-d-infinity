@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { fromRows, toRows } from "../src/batch";
-import { encodeDataRowKey, encodeGlobalIndexKey, encodeUniqueIndexKey, nextKeyAfter, NEW_TABLE_HASH_SLOTS, slotOf } from "../src/codec/key";
+import { encodeDataRowKey, encodeGlobalIndexKey, encodeUniqueIndexKey, nextKeyAfter, slotOf } from "../src/codec/key";
 import { encodeRow } from "../src/codec/row";
 import { KEYSPACE_START, KEYSPACE_END, type CatalogDdlMutation, type KeySpan } from "../src/contracts/phase1";
 import { ConflictError, ConstraintError, NotOwnerError, ResourceLimitError, RetryableSplitError, SqlError, StaleSchemaError } from "../src/errors";
@@ -225,7 +225,7 @@ const col = {
 } as const;
 const ref = { columnName: "id", dir: "ASC", collation: "BINARY" } as const;
 /** 下の `create` で作る表 1 の、行の置き方。 */
-const TABLE_1 = { hashSlots: NEW_TABLE_HASH_SLOTS };
+const TABLE_1 = {};
 const create: CatalogDdlMutation = {
   kind: "create_table",
   name: "t",

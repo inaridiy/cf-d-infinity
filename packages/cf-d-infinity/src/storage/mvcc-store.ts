@@ -1,4 +1,4 @@
-import { bytesEqual, bytesToHex, compareBytes, isOverflowKey, isPureOverflowSpan, nextKeyAfter } from "../codec/key";
+import { bytesEqual, bytesToHex, compareBytes, dataRunAt, decodeDataKeyHeader, isOverflowKey, isPureOverflowSpan, nextKeyAfter } from "../codec/key";
 import { decodeRow, encodeRow, mergeEncodedRows, uvarintSize } from "../codec/row";
 import type { CursorOptions, KeySpan, KvEntry, SyncKvCursor, SyncMvccReadable, WriteOp } from "../contracts/phase1";
 import { ConflictError, ResourceLimitError, SnapshotTooOldError } from "../errors";
@@ -34,8 +34,6 @@ export interface StorageFaults {
   gcUnflushedTombstone?: boolean;
   /** Q11: DROP TABLE 掃除 (planSweep) で overflow_latest を飛ばす。 */
   dropSkipsOverflow?: boolean;
-  /** Q11 (P0-1): 範囲走査/検証で span.startKey のみで overflow_latest を誤選択する。 */
-  startKeyOnlyTableSelect?: boolean;
   /** Q1 boundedErasure: 消去期限が来ても件数未満の稼働中世代を時間閉鎖しない。 */
   eraseNoTimeSeal?: boolean;
   /** Q1 boundedErasure: 旧版を持たない盲目墓標のために lowWater を前進させない。 */
@@ -170,6 +168,11 @@ const NO_KEY = new Uint8Array(0);
 const CURSOR_FIRST_ROWS = 8;
 const CURSOR_MAX_ROWS = 128;
 export const CURSOR_PAGE_BYTES = 1 << 20;
+/**
+ * kind を選ぶ走査 (CursorOptions.only) が、ページを続けて読んだまま読み捨ててよい行の数。超えたら、以後は slot ごとの、その kind の
+ * 範囲に区切って読む。小さい表は超えないので、SQLite への文は増えない。大きい表の読み捨ては、これと 1 ページの行数までで止まる。
+ */
+export const SCAN_SKIP_BUDGET = 64;
 
 export function inSpan(span: KeySpan, key: Uint8Array) {
   return compareBytes(key, span.startKey) >= 0 && compareBytes(key, span.endKey) < 0;
@@ -640,7 +643,7 @@ export class MvccStore implements SyncMvccReadable {
   }
 
   private spanUsesOverflowTable(span: KeySpan): boolean {
-    return this.faults.startKeyOnlyTableSelect ? isOverflowKey(span.startKey) : isPureOverflowSpan(span);
+    return isPureOverflowSpan(span);
   }
 
   /**
@@ -652,12 +655,6 @@ export class MvccStore implements SyncMvccReadable {
     const c = this.cursorBytes;
     c.held += delta;
     if (c.held > c.peak) c.peak = c.held;
-  }
-
-  countUpTo(span: KeySpan, limit: number): number {
-    const tbl = this.spanUsesOverflowTable(span) ? "overflow_latest" : "latest";
-    const row = this.db.exec(`SELECT count(*) AS n FROM (SELECT 1 FROM ${tbl} WHERE key>=? AND key<? LIMIT ?)`, span.startKey, span.endKey, limit)[0];
-    return Number(row?.n ?? 0);
   }
 
   /**
@@ -689,18 +686,48 @@ export class MvccStore implements SyncMvccReadable {
     let limit = Math.max(1, Math.min(CURSOR_MAX_ROWS, firstRows));
     // 1 行から始める走査 (多くの区間を併合する読取) は、区間ごとに数行しか要らないことが多い。ページを 2 倍ずつ伸ばす。
     const growth = firstRows < CURSOR_FIRST_ROWS ? 2 : 4;
+    // kind を選ぶ走査 (opts.only)。表の `d/` は slot ごとに「行、同じ slot に置く索引の項目」と並ぶので、行だけを読む走査は、slot の
+    // 数だけ項目の連なりに出会う。読み捨てが少ない間は、ページを続けて読んで捨てる (小さい表は、区切るより安い)。読み捨てた数が
+    // SCAN_SKIP_BUDGET を超えたら、以後のページは、slot ごとの、その kind の連なりの中だけを読む (bounded)。
+    const only = ov ? undefined : opts.only;
+    const wanted = (key: Uint8Array) => {
+      const h = decodeDataKeyHeader(key);
+      return h != null && h.tableId === only!.tableId && h.kind === only!.kind;
+    };
+    let skipped = 0;
+    let bounded = only?.bounded === true;
     return {
       next: () => {
         while (!closed) {
           if (i === page.length) {
+            let [from, to] = [startKey, endKey];
+            /** 今読んでいる連なり (bounded のとき)。読み切ったら、次の slot の連なりへ進む。 */
+            let run: KeySpan | null = null;
+            if (bounded) {
+              run = dataRunAt(only!.tableId, only!.kind, reverse ? endKey : startKey, reverse);
+              if (!run) break;
+              if (compareBytes(run.startKey, from) > 0) from = run.startKey;
+              if (compareBytes(run.endKey, to) < 0) to = run.endKey;
+              if (compareBytes(from, to) >= 0) break;
+            }
             page = this.db.exec(
               `SELECT key, commit_ts, born_ts, deleted, length(value) AS size, CASE WHEN length(value)<=? THEN value END AS value
                FROM ${tbl} WHERE key>=? AND key<? ORDER BY key ${reverse ? "DESC" : "ASC"} LIMIT ?`,
               Math.floor(pageBytes / limit),
-              startKey,
-              endKey,
+              from,
+              to,
               limit,
             );
+            if (run && page.length < limit) {
+              // この連なりは読み切った。次のページは、次の slot の連なりから。
+              if (reverse) endKey = run.startKey;
+              else startKey = run.endKey;
+              if (!page.length) {
+                i = 0;
+                continue;
+              }
+              run = null;
+            }
             if (!page.length) break;
             let bytes = 0;
             let withheld = 0;
@@ -712,12 +739,20 @@ export class MvccStore implements SyncMvccReadable {
             holding = bytes;
             if (withheld > 0) limit = Math.max(1, limit >> 1);
             else if (bytes * growth <= pageBytes) limit = Math.min(CURSOR_MAX_ROWS, limit * growth);
-            const last = page.at(-1)!.key as Uint8Array;
-            if (reverse) endKey = last;
-            else startKey = nextKeyAfter(last);
+            // 連なりを読み切ったページは、続きの位置をもう次の連なりに進めてある。
+            if (!bounded || run) {
+              const last = page.at(-1)!.key as Uint8Array;
+              if (reverse) endKey = last;
+              else startKey = nextKeyAfter(last);
+            }
             i = 0;
           }
           let row = page[i++]!;
+          if (only && !wanted(row.key as Uint8Array)) {
+            // ほかの kind のキー。手元のページの残りは、読んでしまったものなので、そのまま見ていく。
+            if (++skipped > SCAN_SKIP_BUDGET) bounded = true;
+            continue;
+          }
           // 値を載せなかった行。最新の版が見えるときだけ、その値を引く (古い版は visible が undo から引く)。
           if (row.value === null && row.size !== null && compareHlc(row.commit_ts as HlcBytes, ts) <= 0) {
             const { peak, held } = this.cursorBytes;

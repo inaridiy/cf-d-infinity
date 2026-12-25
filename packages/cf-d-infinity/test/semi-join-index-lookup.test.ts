@@ -92,8 +92,8 @@ describe("EXISTS / IN の内側は要る行だけを読む", () => {
         rpcs.push([...s.c.regionRpcCounts.values()].reduce((a, b) => a + b, 0));
       }
       await e.commit();
-      // 更新する行そのものの、索引と本体の 2 往復だけが残る。
-      expect(rpcs.slice(1)).toEqual([2, 2, 2, 2]);
+      // 更新する行そのものを読む 1 往復だけが残る (主キーの項目と行は同じ Region にあり、1 回の点読取で両方が返る)。
+      expect(rpcs.slice(1)).toEqual([1, 1, 1, 1]);
     } finally {
       s.close();
     }

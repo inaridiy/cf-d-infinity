@@ -55,7 +55,7 @@ type Send = (id: string, method: string, ...args: unknown[]) => Promise<unknown>
 const cluster = (opts: Options = {}): Cluster => new SimCluster<V2CoprocessorPlan>({ coprocessorRunner: runV2Coprocessor, ...opts });
 
 const TABLE: KeySpan = encodeDataTableSpan(1);
-const MIDDLE = encodeDataSlotPrefix(1, 0x8000);
+const MIDDLE = encodeDataSlotPrefix(1, 32);
 const show = (rows: readonly (readonly SqlValue[])[]) =>
   rows.map((r) => r.map((v) => (v === null ? "NULL" : v.tag === "blob" ? "x" + Buffer.from(v.value).toString("hex") : String(v.value))).join("|"));
 const objects = (c: Cluster, prefix: string) => [...c.r2.objects.keys()].filter((k) => k.startsWith(prefix)).sort();
@@ -501,7 +501,7 @@ describe("スナップショットの固定 (Q6)", () => {
       expect(snapshot.tailEntries.length).toBeGreaterThan(0);
       const expected = keysInRegion(c, "r0", snapshot.pinTs);
       await c.run(c.splitter().splitRegion("r0", MIDDLE, "s"));
-      await c.run(c.splitter().splitRegion("s-L", encodeDataSlotPrefix(1, 0x4000), "s2"));
+      await c.run(c.splitter().splitRegion("s-L", encodeDataSlotPrefix(1, 16), "s2"));
       const children = c.meta.routes().map((r) => r.regionId);
       expect(children).toEqual(["s2-L", "s2-R", "s-R"]);
       const sweep = async () => {
@@ -1436,7 +1436,7 @@ async function tableFeatures(seed: number, opts: Pick<ThreeWayOptions, "faults" 
   const split = async () => {
     for (const c of env.clusters) {
       const { tableId } = c.meta.getCatalog().tablesByFoldedName.get("t")!;
-      const at = encodeDataSlotPrefix(tableId, rng.int(1, 0xffff));
+      const at = encodeDataSlotPrefix(tableId, rng.int(1, 64));
       const owner = c.meta.routes().find((r) => compareBytes(r.span.startKey, at) < 0 && compareBytes(at, r.span.endKey) < 0);
       if (!owner) continue;
       await c.run(c.splitter().splitRegion(owner.regionId, at, c.rt.uuid()));
@@ -1713,8 +1713,8 @@ describe("規則 4: SQLite = Tier 1 (Coprocessor) = Tier 2 (R2 + Exchange)", () 
       await env.exec("CREATE INDEX m_grp ON m (grp, n)");
       for (const [i, c] of env.clusters.entries()) {
         // 1 Region の配置も、R2 から水和した子に分ける。
-        const owner = c.meta.routes().find((r) => compareBytes(encodeDataSlotPrefix(1, 0x1111), r.span.endKey) < 0)!;
-        await c.run(c.splitter().splitRegion(owner.regionId, encodeDataSlotPrefix(1, 0x1111), "s" + i));
+        const owner = c.meta.routes().find((r) => compareBytes(encodeDataSlotPrefix(1, 4), r.span.endKey) < 0)!;
+        await c.run(c.splitter().splitRegion(owner.regionId, encodeDataSlotPrefix(1, 4), "s" + i));
       }
       await env.exec("DELETE FROM m WHERE grp = 'green' AND n > 20");
       queries.push("SELECT grp, n FROM m WHERE grp = 'red' ORDER BY n", "SELECT lower(grp), COUNT(n), SUM(n) FROM m GROUP BY grp");

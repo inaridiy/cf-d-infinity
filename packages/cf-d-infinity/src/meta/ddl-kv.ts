@@ -4,6 +4,7 @@ import {
   decodeFullRawTableRow,
   encodeIndexKeyAndPayload,
   indexMatchesRow,
+  sharesRowSpace,
   uniqueErrorMessage,
 } from "../codec/index-entry";
 import {
@@ -45,9 +46,10 @@ export function header(key: Uint8Array):
   return undefined;
 }
 
-/** 索引 1 本のエントリを全て含む最小の連続区間。ローカル索引は行と混ざるので、表の d/ 区間になる。 */
-export function indexSpan({ kind, tableId, indexId }: IndexSchema): KeySpan {
-  if (kind === "local") return encodeDataTableSpan(tableId);
+/** 索引 1 本のエントリを全て含む最小の連続区間。ローカル索引と宣言した主キーの索引は行と混ざるので、表の d/ 区間になる。 */
+export function indexSpan(index: IndexSchema): KeySpan {
+  const { kind, tableId, indexId } = index;
+  if (sharesRowSpace(index)) return encodeDataTableSpan(tableId);
   return prefixSpan((kind === "global" ? encodeGlobalIndexPrefix : encodeUniqueIndexPrefix)(tableId, indexId));
 }
 
@@ -103,14 +105,13 @@ export async function indexEntryAsync(
 ): Promise<KvEntry | null> {
   let raw: RawRowValue[] = decodeFullRawTableRow(table, value);
   const { whereToastSlots, keyToastSlots, oversizedKey } = precheckToastIndexSlots(table, raw, index);
-  const slot16 = decodeDataKeyHeader(rowKey)?.slot16 ?? 0;
   if (whereToastSlots.length > 0) {
-    raw = await hydrateRawRowAsync(txn, table.tableId, slot16, raw, whereToastSlots);
+    raw = await hydrateRawRowAsync(txn, rowKey, raw, whereToastSlots);
   }
   if (!indexMatchesRow(table, index, raw as import("../value").SqlValue[])) return null;
   if (oversizedKey) throw new ResourceLimitError(`index key exceeds ${MAX_INDEX_KEY_BYTES} bytes`);
   if (keyToastSlots.length > 0) {
-    raw = await hydrateRawRowAsync(txn, table.tableId, slot16, raw, keyToastSlots);
+    raw = await hydrateRawRowAsync(txn, rowKey, raw, keyToastSlots);
   }
   const ent = encodeIndexKeyAndPayload(table, index, raw as import("../value").SqlValue[]);
   return ent ? { key: ent.key, value: ent.value } : null;
@@ -146,12 +147,11 @@ export async function verifyAddedColumn(tx: TxnHandle, next: CatalogSnapshot, op
   for (const check of op.checks ?? []) collectColRefs(check.expr, refs);
   const stored = storedSlotsFor(table, [...refs]);
   const ctx = rowExprContext("check", runtime.now(), new ConnectionState(runtime));
-  for await (const { key, value } of tx.scanKv(encodeDataTableSpan(table.tableId))) {
+  // 行だけを読む。同じ区間に並ぶ索引の項目 (ローカル索引、宣言した主キーの索引) は、Region に読み飛ばさせる。
+  for await (const { key, value } of tx.scanKv(encodeDataTableSpan(table.tableId), { only: { tableId: table.tableId, kind: 0 } })) {
     if (header(key)?.indexId !== 0) continue;
     if (op.requireEmpty !== undefined) throw new SqlError(op.requireEmpty);
-    const raw = await hydrateRawRowAsync(
-      tx, table.tableId, decodeDataKeyHeader(key)?.slot16 ?? 0, decodeFullRawTableRow(table, value), stored,
-    );
+    const raw = await hydrateRawRowAsync(tx, key, decodeFullRawTableRow(table, value), stored);
     const slots = fillVirtualColumns(table, raw as SqlValue[], refs);
     // 文言と種類は SQLite (sqlite3AlterFinishAddColumn) に揃える。制約の名前は出ない。
     if (added !== undefined) {
@@ -174,8 +174,8 @@ export async function stagedIndexWrites(tx: TxnHandle, next: CatalogSnapshot): P
     const known = tx.catalog.tablesById.get(table.tableId)?.indexes.map((i) => i.indexId);
     const added = known ? table.indexes.filter((i) => !known.includes(i.indexId)) : [];
     if (!added.length) continue;
-    for await (const { key, value } of tx.scanKv(encodeDataTableSpan(table.tableId))) {
-      // 同じ区間には、その表のローカル索引のエントリも並んでいる。
+    // 同じ区間には、行と同じ slot に置く索引の項目も並んでいる。Region には行だけを読ませ、自分の未確定の書込はここで選ぶ。
+    for await (const { key, value } of tx.scanKv(encodeDataTableSpan(table.tableId), { only: { tableId: table.tableId, kind: 0 } })) {
       if (header(key)?.indexId !== 0) continue;
       for (const index of added) {
         const entry = await indexEntryAsync(tx, table, index, key, value);

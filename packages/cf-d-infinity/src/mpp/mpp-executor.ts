@@ -6,9 +6,9 @@
 
 import { ConnectionState } from "../sql/connection-funcs";
 import { DEFAULT_BATCH_SIZE, estimateBytes, fromRows, type Batch } from "../batch";
-import { compareBytes, decodeDataKeyHeader, encodeOverflowChunkKey, nextKeyAfter } from "../codec/key";
+import { encodeOverflowChunkKey } from "../codec/key";
 import { projectOutputSlots, storedSlotsFor } from "../codec/generated";
-import { rawSlotValueOrDefault } from "../codec/index-entry";
+import { rawSlotValueOrDefault, sharesRowSpace } from "../codec/index-entry";
 import type { SqlValue } from "../value";
 import { decodeRawRow, isToastPointer, type RawRowValue } from "../codec/row";
 import { estimateHydratedRowBytes, toastHydrationBudget } from "../codec/toast";
@@ -33,7 +33,6 @@ import { collectColRefs, passesSync } from "../sql/expr";
 import type { V2CoprocessorPlan } from "../sql/plan";
 import { clip } from "../txn/fan-out";
 
-const inSpan = (span: KeySpan, key: Uint8Array) => compareBytes(span.startKey, key) <= 0 && compareBytes(key, span.endKey) < 0;
 import {
   encodeExchange,
   evalFailureOf,
@@ -229,7 +228,7 @@ export class MppExecutor implements ExecutorRpc, BackupExecutorRpc {
   ): Promise<{ batches: Batch[]; failure?: EvalFailure }> {
     const { runtime, r2, faults } = this.services;
     const isTable = plan.scanKind === "table";
-    const kind = isTable ? 0 : plan.index!.kind === "local" ? plan.index!.indexId : undefined;
+    const kind = isTable ? 0 : sharesRowSpace(plan.index!) ? plan.index!.indexId : undefined;
     const accepts = kind === undefined ? undefined : (key: Uint8Array) => matchesDataHeader(key, plan.table.tableId, kind);
     const { maxOverlayBytes } = this.options;
     const toastBudget = toastHydrationBudget(plan.maxMemoryBytes);
@@ -245,28 +244,6 @@ export class MppExecutor implements ExecutorRpc, BackupExecutorRpc {
     const filterSlots = filterIndices.map((i) => plan.outputSlots[i]!);
     const filterStoredSlots = storedSlotsFor(plan.table, filterSlots);
     const evalCtx = { params: plan.params, nowMs: plan.nowMs };
-    // 敵対的 mid-slot16 分割で隣接 Region に置かれたチャンクだけを必要時にキャッシュ付きで補完する。
-    const neighborReaders = new Map<string, R2OverflowReader>();
-    const fetchRemoteChunks = async (remoteKeys: readonly Uint8Array[]): Promise<Map<string, Uint8Array>> => {
-      const merged = new Map<string, Uint8Array>();
-      if (remoteKeys.length === 0) return merged;
-      const keySpans = remoteKeys.map((k) => ({ startKey: k, endKey: nextKeyAfter(k) }));
-      const parts = await visitRegions(this.services, keySpans, 1, async (nbRegion, nbSpans) => {
-        let reader = neighborReaders.get(nbRegion.regionId);
-        if (!reader) {
-          const nbSnap = await captureSnapshot(this.services, nbRegion, at, nbSpans, this.options, false);
-          reader = new R2OverflowReader(r2, nbSnap, maxOverlayBytes, faults);
-          neighborReaders.set(nbRegion.regionId, reader);
-        }
-        const matchedKeys = remoteKeys.filter((k) => inSpan(nbRegion.span, k));
-        return reader.loadChunks(matchedKeys);
-      });
-      for (const part of parts) {
-        for (const [hex, val] of part.value) merged.set(hex, val);
-      }
-      return merged;
-    };
-
     const collectNeededChunkKeys = (entries: readonly KvEntry[], raws: readonly RawRowValue[][]): Uint8Array[] => {
       const keys: Uint8Array[] = [];
       for (let eIdx = 0; eIdx < entries.length; eIdx++) {
@@ -291,14 +268,10 @@ export class MppExecutor implements ExecutorRpc, BackupExecutorRpc {
             }
           }
         }
-        let slot16: number | undefined;
         for (const slot of storedSlots) {
           const v = rawSlotValueOrDefault(plan.table, raw, slot);
           if (!isToastPointer(v)) continue;
-          if (slot16 === undefined) slot16 = decodeDataKeyHeader(entry.key)?.slot16 ?? 0;
-          for (let c = 0; c < v.chunkCount; c++) {
-            keys.push(encodeOverflowChunkKey(plan.table.tableId, slot16, v.blobId, c));
-          }
+          for (let c = 0; c < v.chunkCount; c++) keys.push(encodeOverflowChunkKey(entry.key, v.blobId, c));
         }
       }
       return keys;
@@ -376,20 +349,8 @@ export class MppExecutor implements ExecutorRpc, BackupExecutorRpc {
             const subEntries = chunk.entries.slice(start, end);
             const subRaws = raws.slice(start, end);
             const neededKeys = collectNeededChunkKeys(subEntries, subRaws);
-            let ovMap: Map<string, Uint8Array> | undefined;
-            if (neededKeys.length > 0) {
-              const localKeys: Uint8Array[] = [];
-              const remoteKeys: Uint8Array[] = [];
-              for (const k of neededKeys) {
-                if (inSpan(region.span, k)) localKeys.push(k);
-                else remoteKeys.push(k);
-              }
-              ovMap = localKeys.length > 0 ? await localOverflow.loadChunks(localKeys) : new Map();
-              if (remoteKeys.length > 0) {
-                const remoteMap = await fetchRemoteChunks(remoteKeys);
-                for (const [hex, val] of remoteMap) ovMap.set(hex, val);
-              }
-            }
+            // チャンクは行のキーの下にあり、境目は行とチャンクの間に置かれない。行を持つ Region のスナップショットに必ずある。
+            const ovMap = neededKeys.length > 0 ? await localOverflow.loadChunks(neededKeys) : undefined;
             if (!output.feed(new SnapshotEntries(at.pinTs, subEntries, ovMap), spans, at.pinTs)) {
               keepGoing = false;
               break;

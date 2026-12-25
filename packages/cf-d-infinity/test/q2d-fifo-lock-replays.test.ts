@@ -21,11 +21,13 @@ import { sleep } from "../src/runtime";
 import { DistributedTxnClient } from "../src/txn/txn-client";
 import { WorkerCache } from "../src/txn/worker-cache";
 import { sqlInt } from "../src/value";
+import { simSlot } from "./sim/region-cuts";
 import { SimCluster, type Faults } from "./sim/sim-cluster";
 import { SqliteBackend } from "./sim/sqlite-backend";
 import { VirtualRuntime } from "./sim/virtual-runtime";
 
-const keyOf = (slot16: number, id = 1) => encodeDataRowKey(1, slot16, [sqlInt(BigInt(id))]);
+// 位置 (0..65535) を slot に縮める。位置も鍵に入れるので、同じ slot に入る位置どうしでも別のキーになる。
+const keyOf = (position: number, id = 1) => encodeDataRowKey(1, simSlot(position), [sqlInt(BigInt(position)), sqlInt(BigInt(id))]);
 const put = (key: Uint8Array, tag: number) => ({ kind: "put" as const, key, value: Uint8Array.of(tag) });
 
 describe("DINF-R2B-2 オラクル (FIFO 揮発ロック + ホットキー学習 + autocommit DML 再試行)", () => {

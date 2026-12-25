@@ -46,17 +46,100 @@ All data lives in one ordered key space, encoded so that byte order equals SQLit
 SQLite. There are three prefixes:
 
 - `d | tableId | slot | kind | primary key`: rows. `slot` comes from a hash of the primary key's first column. It spreads
-  sequential keys over the table's range, so that inserts do not all land on the last Region. A table has 256 slots
-  (`hashSlots` in the catalog; the field in the key keeps 16 bits, and the slots are 256 apart). Inside one slot the rows
+  sequential keys over the table's range, so that inserts do not all land on the last Region. Every table has 64 slots
+  (`HASH_SLOTS`; the slot is one byte of the key). Inside one slot the rows
   are in primary-key order, so a range, the order, or the `max()` of the primary key is read by seeking in every slot and
-  merging: about 256 rows plus the rows returned, whatever the size of the table. A Region merges its own slots, and the
+  merging: about 64 rows plus the rows returned, whatever the size of the table. The number is a trade: such a read costs
+  one seek per slot (measured at 16, 64 and 256 slots: 0.4–0.9 ms, 0.9–1.7 ms and 2.6–4.1 ms on the simulator, and as
+  many spans in the read set), while more slots keep the borders of Regions on slot starts for longer (up to about 64 ×
+  144–256 MiB per table with the default split threshold). A Region merges its own slots, and the
   Worker merges the Regions. A scan without `ORDER BY`
   returns rows in slot order, not in rowid order. The same holds for the rows that
   `group_concat` or `json_group_array` collects: give the aggregate an `ORDER BY`, or read from an ordered subquery. An index whose first column is the primary key's first
-  column is local: its entries live in the same slot, next to the rows they index.
+  column is local: its entries live in the same slot, next to the rows they index. A column value over 64 KiB is stored
+  in chunks under the key of its row (`row key | 0x80 | value id | chunk number`), so the chunks follow their row
+  directly in key order, and a Region that holds a row always holds its chunks.
 - `g | tableId | indexId | index values | primary key`: entries of the other secondary indexes.
 - `u | tableId | indexId | unique values`: entries of `UNIQUE` indexes. A key that contains a NULL also carries the
   primary key, so any number of NULLs can coexist, as in SQLite.
+
+**A declared primary key on a rowid table** (`id TEXT PRIMARY KEY`, a composite `PRIMARY KEY (a, b)`, anything except
+`INTEGER PRIMARY KEY` and `WITHOUT ROWID`) is the most common table in application schemas. As in SQLite, the row's key
+is the hidden rowid and the declared key is a unique index. D∞ keeps that index next to the rows instead of in `u/`:
+
+- The entry of the declared key is `d | tableId | slot | indexId | key values` (a NULL key also carries the rowid), in
+  the slot given by the hash of the key's **first column**. Its value holds the key values and the rowid.
+- The row is in the slot given by the low six bits of its rowid, and an automatically assigned rowid is
+  `seq × 64 + slot of the key entry`. So the row and the entry of its key are in the same slot, and in the same Region
+  unless a Region border falls between them inside that slot.
+- Everything else that points to a row (secondary indexes, FTS5, the read set) still holds the rowid only.
+
+What this buys: a statement that finds one row by its declared key reads the entry and the row in one round trip to one
+Region (`batchGet` with `follow`: the Region that reads the entry also returns the row it points to; the transaction
+keeps up to 2,048 such rows, 4 MiB, until the statement reads them), and an `INSERT`,
+`UPDATE` or `DELETE` by key on a table without other indexes writes to one Region and commits in one phase. Measured in
+`test/txn-round-trips.test.ts`: `SELECT … WHERE id = ?` 2 → 1 round trips, autocommit `INSERT` 4 → 2, `UPDATE … WHERE
+id = ?` 5 → 2, a loop of 20 keyed updates in one transaction 42 → 21 with a one-phase `COMMIT`.
+
+What it costs, and where it differs from SQLite:
+
+- **Rowid values.** On such a table an automatically assigned rowid is `seq × 64 + slot`, not `max(rowid) + 1`. Rowids
+  still grow in insertion order (`seq` is a counter), so `ORDER BY rowid` and the implicit order among equal sort keys
+  are the same as in SQLite, but the numbers are not: `last_insert_rowid()`, `SELECT rowid`, and the rowid column of
+  `PRAGMA foreign_key_check` return different values, and the largest usable rowid is reached 64 times sooner (after
+  2^57 inserts). An explicit rowid is stored as given. Tables with `INTEGER PRIMARY KEY` and tables without a declared
+  key keep `max(rowid) + 1` exactly.
+- **Placement is a hint, never an assumption.** A row whose rowid was given explicitly, or whose first key column was
+  updated, has its key entry in another slot, and a border inside a slot can separate a row from its entry. Every
+  reader handles that: the Region returns the row only if it holds it, and otherwise the Worker fetches the row from
+  its Region (one more round trip, same answer). `test/declared-key-layout.test.ts` mixes such rows into every
+  statement shape and compares with SQLite.
+- **Order and ranges over the declared key** are read like the primary key of a `WITHOUT ROWID` table: the entries of
+  one key value are in one slot, so a range or an order is one seek per slot, merged by the Region. With `LIMIT`, the
+  first `n` entries are chosen from the entries alone and their rows are fetched afterwards (two round trips, about
+  64 + `n` entries read per Region). This works when the conditions and the order are over the key columns (and the
+  rowid).
+- **A condition on another column** (`WHERE status = ? AND id > ? ORDER BY id LIMIT n`, the page that continues after a
+  key) cannot be decided from the entries. The statement reads the entries in key order in batches: the Regions return
+  the next entries, then read only the rows of those entries and apply the condition, and the Worker stops when `n`
+  rows have matched. A batch is two round trips whatever its size, and rows that do not match never leave the Region.
+  The first batch is 64 entries (four times `LIMIT + OFFSET`, if that is more). Later batches are sized from the share
+  of rows that matched so far. When 4,096 entries would not be enough (eight times `LIMIT + OFFSET` if that is more, and
+  never more than 32,768), the statement stops reading batches and reads the table once, with the condition and the top
+  `n` inside the Regions; what the batches read is not used for the answer. So the rows read are a constant multiple of
+  the rows SQLite examines before it stops, or one pass over the table plus a constant, and the round trips do not grow
+  with the table. Measured on two Regions with `LIMIT 20`, the same for 2,000 and 8,000 rows: 3 round trips and about
+  370 rows read when half the rows match, 5 and about 1,050 when one in ten does, 7 when one in a hundred does, and 6
+  and one pass over the table when none does. Without a range on the key (`WHERE status = ? ORDER BY id LIMIT n`) the
+  statement reads the table once from the start: without statistics it cannot know whether the batches would find `n`
+  rows early, and one pass is two round trips. The plan is not used when the condition can fail on some row
+  (`abs(x)`), holds a subquery or is not deterministic, or when the order does not single out one entry (a key that can
+  be `NULL`, ordered with mixed directions): those statements read the matching rows and sort them. In a transaction
+  that has written a key entry in the range, the Worker reads the range itself, as in the table below. An index on
+  `(status, id)` still reads the least.
+- A prefix on the first key column (`WHERE request_id = ?` on `PRIMARY KEY (request_id, n)`) is one slot, and its
+  entries are in key order there. When the statement needs the rows, the Region that scans the entries returns the
+  rows with them (`scan` with `follow`, the same rule as for a point read), so the statement takes one round trip
+  instead of two.
+- **Rows with the same first key column are all in one slot.** With `PRIMARY KEY (tenant_id, id)`, every row and
+  every key entry of one tenant is in the slot of that `tenant_id`; the earlier layout spread the rows by a hash of the
+  rowid. When that slot grows, Regions are split inside it, so its size is not limited, but appends for one tenant
+  always go to the last Region of its slot: the write throughput of one tenant is that of one Region. A
+  `WITHOUT ROWID` table has the same property, for the same reason. A table whose first key column takes few values
+  (a tenant, a status, a date) concentrates its writes accordingly; put the column that varies first if that matters.
+- **A scan of the whole table does not read the key entries.** The table's key range holds, slot by slot, the rows and
+  then the entries of the indexes that live with the rows (declared keys and local indexes). A scan that wants rows
+  tells the Region's cursor so (`CursorOptions.only`). While it has thrown away at most 64 entries it keeps reading
+  pages straight through, which is cheapest for a small table; after that it reads only the rows' part of each slot,
+  one SQLite statement per slot. A full scan reads the rows plus at most about 200 other keys (64 and one page of 128),
+  whatever the size of the table (`test/table-scan-rows.test.ts`). The index backfill, `CREATE INDEX` inside a
+  transaction and `ALTER TABLE … ADD COLUMN` checks read the table the same way. Not covered yet: a scan by the
+  Worker itself (a statement that reads a whole table after the same transaction wrote to it) still reads the entries
+  too, and so does a distributed (Tier 2) query, which reads whole R2 pages: twice the keys on a table with a declared
+  key.
+- **An explicit rowid of 2^63 − 1** makes every later automatic rowid on that table fail with `rowid overflow`
+  (`SQLITE_FULL`). SQLite tries random unused rowids instead. This holds for every rowid table, with or without a
+  declared key, and is older than this layout.
 
 Table and index IDs are immutable and never reused, so a table dropped and re-created under the same name never sees
 the old rows.
@@ -66,6 +149,12 @@ older versions in `undo`, and every committed batch in a WAL ordered by a per-Re
 versions are kept for at least 120 seconds (`OLTP_RETENTION_MS`). After that they are garbage-collected unless a
 snapshot pin or an index backfill still needs them. A read below the collected horizon fails with `SnapshotTooOldError`
 instead of returning a wrong answer.
+
+The layout has a number (`STORAGE_LAYOUT`, now 2). The metadata object writes it when the database is created and
+checks it every time it starts. A database written by a build with another layout, or by a build from before the number
+existed, is refused with `StorageLayoutError` (`this database was written with storage layout 1; this version reads layout
+2 only`) before anything is read: nothing is converted in place. Backups carry their own format number and are refused the
+same way. To move data across a layout change, read it out through SQL with the old build and load it into a new prefix.
 
 A fresh deployment starts with a single Region, `r0`, covering the whole key space (`00` to `ff`). `DINF_INITIAL_ROUTES`
 can pre-split the key space on first initialization (parsed only when `DinfMeta`'s catalog is empty; a JSON array of
@@ -159,17 +248,22 @@ enters the read set, so a concurrent write to the table is a conflict. The shape
 
 | Shape | Why | What reads less today |
 |---|---|---|
-| `WHERE status = ? ORDER BY a LIMIT n` with an index on `a` only | an index is read in order, and stops after `n` rows, only when it also takes every condition as an equality on its leading columns; with a condition left over, how far the scan must go is unknown | an index on `(status, a)`, or a partial index `ON t (a) WHERE …` that the conditions imply |
-| a range, the order, or `max()` of the primary key, inside a transaction that has already written a row in that range | the Region cannot see the uncommitted write, so the Worker reads the table itself and applies the write | read before writing, or read a narrower range than the one written to |
+| `WHERE status = ? ORDER BY a LIMIT n` with a secondary index on `a` only | a secondary index is read in order, and stops after `n` rows, only when it also takes every condition as an equality on its leading columns; with a condition left over, how far the scan must go is unknown. When `a` is the row key (`INTEGER PRIMARY KEY`, or the key of a `WITHOUT ROWID` table), the statement does stop after `n` matching rows: the Region applies the condition while it reads in key order. When `a` is a key declared on a rowid table, it stops only if the statement also has a range on it (`AND a > ?`), and reads the table once otherwise (see [Data layout](#data-layout)) | an index on `(status, a)`, or a partial index `ON t (a) WHERE …` that the conditions imply |
+| a range, the order, or `max()` of the primary key, inside a transaction that has already written a row in that range | the Region cannot see the uncommitted write, so the Worker reads by itself and applies the write: the whole table when the row key is the primary key, and all the key entries in the range when the key is declared on a rowid table (one request per Region, but no stop at `LIMIT`) | read before writing, or read a narrower range than the one written to |
 | `a = ? OR b > ?` over two indexes, when a term is only a range, or there are more than four terms | an `OR` of equalities (`email = ? OR name = ?`) is read as one index lookup per term. A range may match most of the table, and there are no table statistics to tell, so the statement keeps the one scan it has | two statements, or `UNION` |
 | a join of three or more tables where only a table written later has a narrow condition: `a JOIN b … JOIN c … WHERE c.tag = ?` | there are no table statistics, so inner joins start in the order they are written. With two tables, either order is read through the index | write the table with the narrow condition first: `c JOIN b … JOIN a …` |
 | `LIKE 'x%'` on a `COLLATE NOCASE` column, `GLOB 'x*'` on any other | the prefix is not turned into an index range | a range condition: `name >= 'x' AND name < 'y'` |
 
 A read in primary-key order that stops at `LIMIT` puts only what decided its answer into the read set: in every slot, the
-keys from the start of the range up to the last row it returned. `SELECT … WHERE id > ? ORDER BY id LIMIT 20` conflicts
+keys from the start of the range up to the last row it returned (for a declared key on a rowid table these are the keys
+of the key entries: adding or removing a row always writes its entry). `SELECT … WHERE id > ? ORDER BY id LIMIT 20` conflicts
 with a write between the bound and the twentieth row, and not with an insert after it; the newest page,
 `ORDER BY id DESC LIMIT 20`, conflicts with the insert of a newer row, which would change the page, and not with writes to
 older rows. A read that returns fewer rows than `LIMIT` has seen the end of the range, so the whole range is in the read set.
+When the condition needs the row (`WHERE status = ? AND id > ? ORDER BY id LIMIT 20` on a declared key), each batch puts its
+entries into the read set before the next request is sent: the key entries from the bound up to the last entry of the last
+batch read, which can lie past the twentieth match, and the rows of those entries by key. A row added behind that entry does
+not conflict. If the statement gave up on batches and read the table, the whole table is in the read set.
 
 ### Analytical queries (Tier 2)
 
@@ -250,13 +344,15 @@ its interior key or been retired is dropped with the reason recorded.
 
 **Where the key is.** Each child must keep at least 10% of the parent's live bytes (rows and TOAST chunks together), so
 a child is at most 90% of its parent and repeated splitting ends. Within that range the split key is the start of a
-slot (`d | table | slot`) nearest to the middle, so a row, its local index entries and its TOAST chunks stay in one
-Region and table scans keep being pushed down to the Regions. Usually that is close to half; when slots are large a
-child can be off by up to one slot, and a child that still has more than the floor splits once more when its storage
-reaches `T`. Only when no slot start lies in the range (one slot holds more than 90% of the Region) is the key a key
-inside that slot; statements on that table then still answer correctly, also when a row and some of its TOAST chunks
-end up in different Regions, but read the rows into the Worker. Index entries in the `g`, `u` and `f` key spaces are
-independent of each other and are split at any key. An operator's explicit `splitKeyHex` is used as given.
+slot (`d | table | slot`) nearest to the middle, so a row and its local index entries stay in one Region. Usually
+that is close to half; when slots are large a child can be off by up to one slot, and a child that still has more than
+the floor splits once more when its storage reaches `T`. Only when no slot start lies in the range (one slot holds
+more than 90% of the Region) is the key inside that slot, and then it is the start of a row. A border is never put
+between a row and its TOAST chunks or between two chunks: a key that points there, also an operator's explicit
+`splitKeyHex`, is rounded down to the start of that row, and a Region that consists of one row and its chunks is not
+split. So wherever the borders are, a Region holds every row it owns in full, and scans of the table keep being
+pushed down to the Regions. Index entries in the `g`, `u` and `f` key spaces are independent of each other and are
+split at any key.
 
 **Failures and retries.** An attempt that has started exporting and is then abandoned (an error, a lost alarm run, or
 yielding to a schema change) counts against the Region: the next attempt comes after 30 s, then after 2 min, and after
@@ -342,8 +438,8 @@ one transaction. A database is restored at most once.
 The number of Regions follows from the size of the parts, or from `regions`. By default a Region receives half of
 `DINF_SPLIT_THRESHOLD_BYTES` (128 MiB with the default threshold), so a restored Region does not split again at once; there
 are at most 1,024 Regions, and a larger database continues to split by itself afterwards. Borders are chosen by the same
-rule as split keys: the start of a slot when one lies near the wanted size, so table scans on the restored database
-are pushed down to the Regions. A backup with few parts restores into few Regions. `splitRegion` is refused until the restore
+rule as split keys: the start of a slot when one lies near the wanted size, otherwise the start of a row, and never
+between a row and its TOAST chunks. A backup with few parts restores into few Regions. `splitRegion` is refused until the restore
 is finished.
 
 If the caller dies, call `restore(id)` again: it continues from the record and from what each Region already holds.
@@ -635,7 +731,7 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 | Width, precision or result of one `printf()` / `format()` call | 16 Mi characters (`MAX_FIELD_CHARS`) | `src/sql/printf.ts` |
 | Result of one distributed query | 24 MiB (`MAX_RESULT_BYTES`) | `src/mpp/query-do.ts` |
 | Live rows of a Region that one split can move. A split runs inside one alarm invocation and needs about 4.2 requests (Region RPC and R2) per MiB of live rows; 10,000 subrequests per invocation allow about 2 GiB. A larger Region (possible when rows arrive faster than splits finish) fails to split, cools down and is retried hourly. On Workers Paid, raise `limits.subrequests` in the Wrangler configuration (up to 10,000,000) before a bulk load; the next bound is the 15 minutes one alarm may run | about 2 GiB with the default limit; the threshold itself is capped at 2 GiB (`MAX_SPLIT_THRESHOLD_BYTES`) | `src/split/split-policy.ts` |
-| One slot of one table within a Region. When a single slot holds more than 90% of the live bytes of a Region that must split (a table far larger than the number of slots times the threshold, or a composite primary key whose first column has few values), the Region is split inside the slot, and scans of that table are no longer pushed down: the Worker reads the rows | answers stay correct; cost grows | `src/split/boundary.ts`, `src/exec/operators.ts` |
+| One row and its TOAST chunks within a Region. A border is never put inside them, so a Region that consists of one row is not split | one row with all its large values: at most 16 MiB (one commit) | `src/split/boundary.ts`, `src/codec/key.ts` |
 | WAL versions merged onto one Region's `.sst` during a distributed scan | 32 MiB; past it the task rebuilds the `.sst` once and fails if the merge is still too large | `src/mpp/r2-snapshot.ts`, `src/mpp/mpp-executor.ts` |
 | Distributed query timeout / one task attempt / attempts per task | 30 min / 5 min / 5 | `src/mpp/mpp-planner.ts` |
 | Snapshot pin of a distributed query | 10 min (`DEFAULT_PIN_TTL_MS`) | `src/mpp/r2-snapshot.ts` |
@@ -853,9 +949,9 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
 - **Formal models.** Seventeen Quint models (`specs/`, Q1–Q12 plus Q2b to Q2e and Q3b) are checked on every run with 269 checks:
-  240 TLC runs and 29 `quint test` runs. The TLC runs are exhaustive green runs, 149 red runs against 145 seeded bugs, and
-  reachability witnesses. For 106 of the 145 bugs, a fault switch puts the same bug into the code, and a deterministic
-  simulator test replays the model's counterexample with the switch off and on. For the other 39, a test drives the same
+  240 TLC runs and 29 `quint test` runs. The TLC runs are exhaustive green runs, 149 red runs against 144 seeded bugs, and
+  reachability witnesses. For 106 of the 144 bugs, a fault switch puts the same bug into the code, and a deterministic
+  simulator test replays the model's counterexample with the switch off and on. For the other 38, a test drives the same
   ordering on the fixed code only. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives
   every RPC delay, duplicate, drop and restart from a seed, so a failing seed reproduces exactly.
@@ -879,6 +975,11 @@ The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI
   `node scripts/sweep.mjs test/cost-oracle.test.ts 1 200`). The answers are compared with SQLite as well, on several
   Regions and inside transactions with uncommitted writes. The causes it found that are not fixed are named in
   `test/cost/oracle.ts` and reproduced in `test/open/cost-index-access.test.ts`.
+  A plan line cannot say how far SQLite reads when a statement reads in key order and stops at `LIMIT` with a condition
+  on another column, so for that shape the oracle counts the rows SQLite really examined: the condition is wrapped in a
+  function that counts its calls (and the plan is checked to be the same with and without it). D∞ must read at most a
+  constant multiple of that, plus a share per Region, and take a bounded number of round trips, for conditions that
+  match half the rows, one in a hundred, and none.
 - **Round trips.** An ORM awaits each statement, so an interactive transaction takes (statements) × (sequential RPC
   steps per statement) × (one round trip). `test/txn-round-trips.test.ts` fixes the steps of the common statement shapes
   inside an open transaction: 2 for a first read, update or delete by a `TEXT` or composite primary key (the key's

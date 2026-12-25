@@ -27,11 +27,10 @@ import {
   decodeIndexKeyHeader,
   decodeKeyTuple,
   encodeDataSlotPrefix,
-  isPureOverflowSpan,
   nextKeyAfter,
   slotOf,
 } from "../codec/key";
-import { encodeDataKeyForUniquePayload } from "../codec/index-entry";
+import { encodeDataKeyForUniquePayload, sharesRowSpace } from "../codec/index-entry";
 import { decodeRow } from "../codec/row";
 import { decodeTableRowSlotsFilteredSync, decodeTableRowSlotsSync } from "../codec/toast";
 import type {
@@ -114,7 +113,7 @@ export function decodeIndexCoveringRow(
  * 元の行と表現が違うことがある (1.0 は 1、NOCASE の 'A' は 'a')。主キーの照合で比べる限り、元の値と同じ順になる。
  */
 function decodePkFromIndexKey(key: Uint8Array, table: TableSchema, index: IndexSchema): SqlValue[] {
-  const header = index.kind === "local" ? decodeDataKeyHeader(key) : decodeIndexKeyHeader(key);
+  const header = sharesRowSpace(index) ? decodeDataKeyHeader(key) : decodeIndexKeyHeader(key);
   if (!header) throw new Error("corrupted key: index entry without a header");
   const afterIdx = decodeKeyTuple(key, index.keyColumns.length, header.tupleOffset, index.keyColumns.map((c) => c.dir));
   return decodeKeyTuple(key, table.pkColumns.length, afterIdx.nextOffset, table.pkColumns.map((c) => c.dir)).values;
@@ -134,12 +133,12 @@ export function buildDataRowKeyFromIndexEntry(
 
   const idxDirs = index.keyColumns.map((c) => c.dir);
   if (index.kind === "local") {
-    // ローカル索引: 11 バイトヘッダ (kind = indexId) | enc(idxValues) | enc(pkValues)。同じ slot16 の行キーへ移す。
+    // ローカル索引: ヘッダ (kind = indexId) | enc(idxValues) | enc(pkValues)。同じ slot の行キーへ移す。
     const h = decodeDataKeyHeader(entry.key);
     if (!h) throw new Error("corrupted key: local index entry without d/ header");
     const afterIdx = decodeKeyTuple(entry.key, index.keyColumns.length, h.tupleOffset, idxDirs);
     const pkBytes = entry.key.subarray(afterIdx.nextOffset);
-    return concatBytes([encodeDataSlotPrefix(table.tableId, h.slot16), pkBytes]);
+    return concatBytes([encodeDataSlotPrefix(table.tableId, h.slot), pkBytes]);
   }
 
   // global: g(1B) | tableId(4B) | indexId(4B) | enc(idxValues) | enc(pkValues)
@@ -718,67 +717,18 @@ function intersectResumeSpan(
   return compareBytes(span.startKey, endKey) < 0 ? { startKey: span.startKey, endKey } : null;
 }
 
-/** 区間がこの数より多い表の走査は、まず全体が小さいかを確かめる (readFewInHull)。 */
-const HULL_MIN_SPANS = 16;
-/** 全体を 1 度に読むのは、鍵がこの数までで、値の合計がこの大きさまでのとき。超えたら、区間ごとの頭出しに戻る。 */
-const HULL_MAX_ENTRIES = 256;
-const HULL_MAX_BYTES = 256 << 10;
-/** 全体が上限を超えた表では、この回数だけ、確かめるのを省く。 */
-const HULL_SKIP_AFTER_OVERFLOW = 63;
-const hullSkips = new WeakMap<object, Map<number, number>>();
-
-/**
- * 区間 (slot ごとに 1 つずつ、256 個ほど) の全体を覆う範囲に鍵が少なければ、それを 1 度に読んで、区間の中の項目を返す。
- *
- * slot ごとの頭出しは、行がなくても 1 回ずつ SQLite に文を投げる。256 回の頭出しは数千行を続けて読むのと同じ時間が掛かる
- * ので、数十行しかない表では、表を読み切るより 10 倍遅い。Region は表の大きさを知らないが、鍵を数えれば分かる
- * (値は読まず、HULL_MAX_ENTRIES + 1 個で止める)。少なければ全体を読み、多ければ区間ごとの頭出しに戻る。
- * 多かった表は、しばらく数えない。読む時刻も見える版も区間ごとの読取と同じなので、答えは変わらない。返すのは鍵の昇順。
- */
-function readFewInHull(store: SyncMvccReadable, spans: readonly KeySpan[], readTs: HlcBytes, tableId: number): KvEntry[] | null {
-  if (spans.length < HULL_MIN_SPANS || !store.countUpTo) return null;
-  let skips = hullSkips.get(store);
-  if (!skips) hullSkips.set(store, (skips = new Map()));
-  const left = skips.get(tableId) ?? 0;
-  if (left > 0) {
-    skips.set(tableId, left - 1);
-    return null;
-  }
-  const hull = { startKey: spans[0]!.startKey, endKey: spans[spans.length - 1]!.endKey };
-  if (store.countUpTo(hull, HULL_MAX_ENTRIES + 1) > HULL_MAX_ENTRIES) {
-    skips.set(tableId, HULL_SKIP_AFTER_OVERFLOW);
-    return null;
-  }
-  const cursor = store.openCursor(hull, readTs, false, { firstRows: 128 });
-  const inside: KvEntry[] = [];
-  let bytes = 0;
-  let at = 0;
-  try {
-    for (let entry = cursor.next(); entry; entry = cursor.next()) {
-      // 行は少ないが大きい。区間の外の行まで読むのをやめる。
-      if ((bytes += entry.value.length) > HULL_MAX_BYTES) return null;
-      // 区間も項目も鍵の昇順。
-      while (at < spans.length && compareBytes(spans[at]!.endKey, entry.key) <= 0) at++;
-      if (at < spans.length && compareBytes(spans[at]!.startKey, entry.key) <= 0) inside.push(entry);
-    }
-  } finally {
-    cursor.close();
-  }
-  return inside;
-}
-
 /**
  * 併合の読取が、全部の区間のページを合わせて手元に持つ値の大きさの上限。区間ごとには、これを区間の数で割った分
- * (256 区間なら 32 KiB)。小さいほど 1 ページの行が減って頭出しが増え、大きいほど Region の記憶 (128 MiB) を使う。
+ * (64 区間なら 128 KiB)。小さいほど 1 ページの行が減って頭出しが増え、大きいほど Region の記憶 (128 MiB) を使う。
  */
 export const MERGE_PAGE_BYTES = 8 << 20;
 
 /**
- * slot ごとの区間を、主キーの順に併合して読むカーソル。
+ * slot ごとの区間を、鍵の順に併合して読むカーソル。
  *
- * 区間はどれも 1 つの slot の行 (`d | 表 | slot | 0 | 主キー`) の中にあるので、ヘッダの後ろのバイト列を比べれば主キーの
- * 順になる。区間ごとに 1 行だけ頭出しし、いちばん小さい (reverse なら大きい) 行を返すたびに、その区間だけを 1 つ進める。
- * 同じ主キーの行は同じ slot にしかないので、区間の間で等しい行は出ない。
+ * 区間はどれも 1 つの slot の行 (`d | 表 | slot | 0 | 主キー`) か、宣言した主キーの索引の項目 (`d | 表 | slot | indexId | 鍵 | …`) の
+ * 中にあるので、ヘッダの後ろのバイト列を比べれば鍵の順になる。区間ごとに 1 行だけ頭出しし、いちばん小さい (reverse なら大きい)
+ * ものを返すたびに、その区間だけを 1 つ進める。同じ鍵の行 (項目) は同じ slot にしかないので、区間の間で等しいものは出ない。
  */
 function mergeSlotRuns(store: SyncMvccReadable, spans: readonly KeySpan[], readTs: HlcBytes, reverse: boolean): SyncKvCursor {
   interface Run {
@@ -804,7 +754,7 @@ function mergeSlotRuns(store: SyncMvccReadable, spans: readonly KeySpan[], readT
     }
   };
   // 区間の数だけページを同時に持つ。全部を合わせた予算を、区間の数で割って渡す (Region の記憶は 128 MiB)。
-  const runs = spans.filter((span) => !isPureOverflowSpan(span));
+  const runs = spans;
   const pageBytes = Math.floor(MERGE_PAGE_BYTES / Math.max(1, runs.length));
   for (const span of runs) {
     const cursor = store.openCursor(span, readTs, reverse, { firstRows: 1, pageBytes });
@@ -914,28 +864,22 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
     }
   }
 
+  /** 区間がヘッダまで決まっていない走査 (表の区間の全部を読む) の、読みたい kind。行なら 0、行と同じ `d/` にある索引なら indexId。 */
+  const scanKind = plan.exactHeaderMatched ? undefined : plan.scanKind === "table" ? 0 : plan.index && sharesRowSpace(plan.index) ? plan.index.indexId : undefined;
   // 上位 n 件のための併合は、全部の区間を 1 つの並んだ流れとして読む (答えは 1 回で返すので、続きの位置は要らない)。
-  const merged = plan.slotMerge === true && plan.scanKind === "table" && topNState !== undefined;
-  // 区間の多い表の走査 (slot ごとの区間) は、表が小さければ、全体を 1 度に読んで区間の中の行だけを使う。
-  const few =
-    plan.scanKind === "table" && plan.exactHeaderMatched && rawResumeKey === null ? readFewInHull(store, readSpans, readTs, plan.table.tableId) : null;
-  if (few && (merged || reverse)) {
-    const order = merged ? (a: KvEntry, b: KvEntry) => compareBytes(a.key.subarray(DATA_KEY_HEADER_LEN), b.key.subarray(DATA_KEY_HEADER_LEN)) : (a: KvEntry, b: KvEntry) => compareBytes(a.key, b.key);
-    few.sort(reverse ? (a, b) => order(b, a) : order);
-  }
-  const spanCount = merged || few ? 1 : readSpans.length;
+  const merged = plan.slotMerge === true && topNState !== undefined;
+  const spanCount = merged ? 1 : readSpans.length;
   for (let idx = 0; idx < spanCount && !stoppedEarly && !topNExhausted; idx++) {
     let cursor: SyncKvCursor;
-    if (few) {
-      let at = 0;
-      cursor = { next: () => few[at++] ?? null, close: () => {} };
-    } else if (merged) {
+    if (merged) {
       cursor = mergeSlotRuns(store, readSpans, readTs, reverse);
     } else {
       const sp = reverse ? readSpans[spanCount - 1 - idx]! : readSpans[idx]!;
       const effectiveSpan = intersectResumeSpan(sp, rawResumeKey, reverse);
-      if (!effectiveSpan || isPureOverflowSpan(effectiveSpan)) continue;
-      cursor = store.openCursor(effectiveSpan, readTs, reverse);
+      if (!effectiveSpan) continue;
+      // 表の区間の全部を読む走査には、同じ slot に置く索引の項目 (行を読むなら) や行 (項目を読むなら) も並ぶ。読みたい kind を
+      // カーソルに伝えて、読み飛ばさせる (下のヘッダの検査は残す: 伝えても、カーソルが全部を返すことはある)。
+      cursor = store.openCursor(effectiveSpan, readTs, reverse, scanKind === undefined ? undefined : { only: { tableId: plan.table.tableId, kind: scanKind, bounded: rawResumeKey !== null } });
     }
     try {
       for (;;) {
@@ -946,10 +890,8 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
         const entry = cursor.next();
         if (!entry) break;
 
-        if (!plan.exactHeaderMatched) {
-          const kind =
-            plan.scanKind === "table" ? 0 : plan.index?.kind === "local" ? plan.index.indexId : undefined;
-          if (kind !== undefined && !matchesDataHeader(entry.key, plan.table.tableId, kind)) {
+        if (scanKind !== undefined) {
+          if (!matchesDataHeader(entry.key, plan.table.tableId, scanKind)) {
             lastKey = entry.key;
             continue;
           }
@@ -968,8 +910,9 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
               filterOutIndices,
               (partial) => passesFilter(plan.filter!, partial, evalCtx),
             );
+            // 行を持つ Region は、そのチャンクも持つ (境目は行とチャンクの間に置かれない)。無いのは壊れているとき。
             if (res === null) {
-              throw new ConflictError("TOAST overflow chunk not local on region");
+              throw new ConflictError("TOAST overflow chunk missing on the region that holds its row");
             }
             if (!res.matched) {
               lastKey = entry.key;
@@ -979,7 +922,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
           } else {
             const decoded = decodeTableRowSlotsSync(store, readTs, entry.key, entry.value, plan.table, plan.outputSlots);
             if (decoded === null) {
-              throw new ConflictError("TOAST overflow chunk not local on region");
+              throw new ConflictError("TOAST overflow chunk missing on the region that holds its row");
             }
             if (!plan.filter || passesFilter(plan.filter, decoded, evalCtx)) {
               scanned = decoded;

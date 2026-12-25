@@ -22,7 +22,7 @@ const utf8 = new TextEncoder();
 /** 表 tableIds の行と索引を、それぞれの途中で切る。 */
 export function ftsCuts(tableIds: readonly number[]): Uint8Array[] {
   return tableIds.flatMap((t) => [
-    ...[0x4000, 0x8000, 0xc000].map((s) => encodeDataSlotPrefix(t, s)),
+    ...[16, 32, 48].map((s) => encodeDataSlotPrefix(t, s)),
     encodeFtsHeader(t, FTS_SUBKIND_POSTING),
     ...["c", "m", "\u3000"].map((w) => concatBytes([encodeFtsHeader(t, FTS_SUBKIND_POSTING), encodeFtsTermBytes(utf8.encode(w), false)])),
     encodeFtsHeader(t, FTS_SUBKIND_DOCLEN),

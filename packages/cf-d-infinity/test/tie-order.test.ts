@@ -27,6 +27,8 @@ interface Table {
   readonly ddl: string;
   /** 主キーの列と、鍵の中の向き。主キーを書いていない表は rowid。 */
   readonly key: readonly (readonly [column: string, dir: "ASC" | "DESC"])[];
+  /** 行の鍵とは別に、宣言した主キーの先頭の列 (rowid の表)。並びの先頭の項に混ぜる。 */
+  readonly lead?: string;
   /** 行を 1 つ作る VALUES の中身 (i は 0 から)。 */
   readonly row: (i: number, cells: string) => string;
   /** 主キーの先頭の列への範囲の条件 (slot ごとの区間になる)。 */
@@ -37,8 +39,9 @@ interface Table {
 const COLS = "a INT, b INT, t TEXT COLLATE NOCASE, n INT";
 const TABLES: readonly Table[] = [
   { name: "r", ddl: `CREATE TABLE r (id INTEGER PRIMARY KEY, ${COLS})`, key: [["id", "ASC"]], row: (i, c) => `(${i * 7 + 1}, ${c})`, ranges: ["id > 150", "id BETWEEN 40 AND 260", "id <= 99"] },
-  // TEXT の主キーは一意索引になり、行の鍵は隠れた rowid になる。
-  { name: "h", ddl: `CREATE TABLE h (k TEXT PRIMARY KEY, ${COLS})`, key: [["rowid", "ASC"]], row: (i, c) => `('k${(i * 37) % 101}', ${c})`, ranges: ["rowid > 20", "rowid BETWEEN 5 AND 30"] },
+  // TEXT の主キーは索引になり、行の鍵は隠れた rowid になる。rowid は挿入の順に増えるが、値は SQLite と違う (docs/overview.md) ので、
+  // 範囲は宣言した主キーに掛ける (その項目も slot ごとの区間に並ぶ)。
+  { name: "h", ddl: `CREATE TABLE h (k TEXT PRIMARY KEY, ${COLS})`, key: [["rowid", "ASC"]], lead: "k", row: (i, c) => `('k${(i * 37) % 101}', ${c})`, ranges: ["k > 'k5'", "k BETWEEN 'k2' AND 'k6'"] },
   { name: "x", ddl: `CREATE TABLE x (${COLS})`, key: [["rowid", "ASC"]], row: (_, c) => `(${c})`, ranges: ["rowid >= 30", "rowid < 12"] },
   { name: "w", ddl: `CREATE TABLE w (k INT, ${COLS}, PRIMARY KEY (k)) WITHOUT ROWID`, key: [["k", "ASC"]], row: (i, c) => `(${(i * 37) % 101}, ${c})`, ranges: ["k > 60", "k BETWEEN 10 AND 45"] },
   { name: "wd", ddl: `CREATE TABLE wd (k TEXT, ${COLS}, PRIMARY KEY (k DESC)) WITHOUT ROWID`, key: [["k", "DESC"]], row: (i, c) => `('k${(i * 37) % 101}', ${c})`, ranges: ["k > 'k5'", "k BETWEEN 'k2' AND 'k6'"] },
@@ -89,7 +92,8 @@ function randomQuery(rng: SeededRng): Query {
     // 主キーの一部だけを書いた並び (残りの列が足される)。導出表の外からは rowid が見えないので、そこでは書かない。
     // 先頭の項は、4 回に 1 回は主キーの先頭の列にする (主キーの順に slot を併合して読む)。
     const lead = i === 0 && rng.int(0, 4) === 0;
-    const key = (lead || rng.int(0, 10) === 0) && !(derived && rowid) ? table.key[lead ? 0 : rng.int(0, table.key.length)]![0] : undefined;
+    const declared = lead && table.lead && rng.bool(0.5) ? table.lead : undefined;
+    const key = declared ?? ((lead || rng.int(0, 10) === 0) && !(derived && rowid) ? table.key[lead ? 0 : rng.int(0, table.key.length)]![0] : undefined);
     const term = key ?? rng.pick(view ? TERMS.filter((t) => !/\bn\b/.test(t)) : TERMS);
     const nulls = rng.int(0, 8) === 0 ? rng.pick([" NULLS FIRST", " NULLS LAST"]) : "";
     terms.push(`${term}${rng.pick(["", "", " ASC", " DESC", " DESC"])}${nulls}`);

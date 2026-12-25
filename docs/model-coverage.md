@@ -31,7 +31,7 @@ from it.
 | `q8_mpp_exchange` | I7-b | Idempotent task retries, atomic result publication, GC of R2 exchange data | 27,254 |
 | `q9_txn_staged_ddl` | I2, I4 | DDL inside a transaction: Drizzle's table rebuild (`CREATE → INSERT SELECT → DROP → RENAME`), commit and abort (`CREATE TABLE … AS SELECT` is its first two steps and the same commit); `CREATE TRIGGER` against writes planned on the old version | 105,632 |
 | `q10_fts_bm25` | I2–I5 | FTS5 `f/` inverted index (postings, doclen, striped corpus stats) over 2PC, serializable `MATCH`/`bm25()` snapshot, `DROP TABLE` sweep across splits, and staged DDL cleanup | 84,447 / 300 (`q10_fts_drop_sweep`) |
-| `q11_multipart_wal_toast` | I1–I3, I5–I7 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging, `O(1)` tombstone GC, and co-located `0xffff_ffff` TOAST overflow with `K_main ⊔ K_overflow` range-span table selection, narrow-span Tier-2 hydration, and `lowWater` GC | 1,300 (`q11_multipart_wal`) / 3,801 (`q11_toast_overflow`) |
+| `q11_multipart_wal_toast` | I1–I3, I5–I7 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging, `O(1)` tombstone GC, and TOAST overflow chunks under the key of their row (`K_main ⊔ K_overflow` in separate tables), borders that never separate a row from its chunks, narrow-span Tier-2 hydration, and `lowWater` GC | 1,300 (`q11_multipart_wal`) / 4,751 (`q11_toast_overflow`) |
 | `q12_backup_restore` | I8 | A backup of the whole cluster at one timestamp and a restore into an unused database. Three state spaces joined only by part contents and the manifest: the cut at T under 2PC, clock skew, rowid allocation and online index DDL (`q12_backup_cut`); parts and the manifest under two drivers, a Split, late PUTs and deletion (`q12_backup_store`); the restore under a crashing driver, a reading client and a deleted backup (`q12_restore`) | 140,833 (`q12_backup_cut`) / 344,024 (`q12_backup_store`) / 2,210 (`q12_restore`) |
 
 ## The 269 checks
@@ -41,7 +41,7 @@ from it.
 | Kind | Count | Passes when |
 |---|---|---|
 | green | 31 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
-| red | 149 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 145 variants: four are checked against two invariants each |
+| red | 149 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 144 variants: five are checked against two invariants each |
 | witness | 60 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
 | test | 29 | `quint test` passes the deterministic scenarios written in a model |
 
@@ -136,7 +136,7 @@ the switch on and off.
 | `q11_red_gc_prepared_staged_chunk` | `atomicMultiPartApply` | `gcPreparedStagedChunk` (Region) | `q11-multipart-wal-staging` › `Q11 の故障スイッチ` › `gcPreparedStagedChunk=…` |
 | `q11_red_gc_unflushed_tombstone` | `tombstoneFlushedBeforeGc` | `gcUnflushedTombstone` (Storage) | `q11-multipart-wal-staging` › `Q11 の故障スイッチ` › `gcUnflushedTombstone=…` |
 | `q11_red_toast_drop_skips_overflow` | `noOrphanOverflow` | `dropSkipsOverflow` (Storage) | `q11-toast-overflow` › `Q11 TOAST の故障スイッチ` › `dropSkipsOverflow=…` |
-| `q11_red_toast_start_key_only_scan` | `rangeScanExact` | `startKeyOnlyTableSelect` (Storage) | `q11-toast-overflow` › `Q11 TOAST の故障スイッチ` › `startKeyOnlyTableSelect=…` |
+| `q11_red_toast_split_inside_row` | `snapshotExact`, `rowAndChunksTogether` | `splitInsideRow` (Meta) | `q11-toast-overflow` › `Q11 TOAST の故障スイッチ` › `splitInsideRow=…` |
 | `q2b_red_sw_commit_at_prep_ts` | `serializable` | `swCommitAtPrepTs` (Region) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `swCommitAtPrepTs=…` |
 | `q2b_red_sw_validate_ignores_intent` | `serializable` | `refreshIgnoresIntent` (Region) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `refreshIgnoresIntent=…` |
 | `q2b_red_sw_validate_skips_clock` | `serializable` | `refreshNoClock` (Region) | `q2b-q2c-3rtt-2pc-replays` › `Q2b/Q2c の故障スイッチ` › `refreshNoClock=…` |
@@ -189,7 +189,7 @@ the model does not:
 - `routesBeforeHydration`: a Region that accepts requests no longer accepts hydration pages, so the restored database
   stays empty. The replay observes an empty table where the backup has rows.
 
-## Red variants without a fault switch (39)
+## Red variants without a fault switch (38)
 
 For these, the code has no switch that puts the bug back. A test drives the model's ordering on the fixed code and
 checks the invariant. It shows that the implementation handles the ordering, but not that the check would catch the
@@ -226,8 +226,7 @@ bug. Adding the missing switches is open work.
 | `q10_red_staged_drop_leaks_f` | `droppedTableEmpty` | same as above |
 | `q11_red_toast_shared_blob_id` | `uniqueBlobOwnership`, `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `INSERT...SELECT / 自列コピーで新 blobId を発番し元行削除後もコピー先が壊れない` |
 | `q11_red_toast_leak_on_delete` | `noOrphanOverflow` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `UPDATE / DELETE / OR REPLACE / DROP TABLE で孤立オーバーフローチャンクを残さない` |
-| `q11_red_toast_stale_slot_move` | `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `slot16 移動を伴う PK UPDATE でチャンクを新 slot16 へ移設し旧チャンクを消す` |
-| `q11_red_toast_no_mid_slot_fallback` | `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `敵対的 mid-slot16 分割下でも Tier-1 Coprocessor / Tier-2 MPP が SQLite と完全一致する` |
+| `q11_red_toast_stale_key_move` | `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `行のキーが変わる PK UPDATE と Q9 取引内テーブル再構築でチャンクを新しい行のキーの下 / 新表へ正しく移設する` |
 | `q11_red_toast_narrow_span_mpp_miss` | `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `Bundle A P1-1 & P1-2(a): Tier-2 MPP が狭域 PK / IN 走査で TOAST を正しく読み、非 TOAST 問合せは overflow .sst ページを 0 回しか読まない` |
 | `q11_red_toast_gc_early_overflow` | `snapshotExact` | `q11-toast-overflow` › `DINF-R3b TOAST オラクル` › `既存 DO (overflow_* 表なしの旧スキーマ) を開くと overflow_latest / overflow_undo_<g> が自動補完され GC まで通る` |
 | `q2b_red_sw_commit_after_abort` | `atomicOutcome` | `q2b-q2c-3rtt-2pc-replays` › `DINF-R2B-1 オラクル` › `Single-Writer: resolveSingleWriter(abort) 後の遅着 commitSingleWriter は必ず拒否される` |
@@ -244,21 +243,64 @@ load. These are not replays of a counterexample. They confirm that a randomized 
 
 | Checker | Switches it must catch |
 |---|---|
-| `split-chaos` | `noHistorySst`, `cutoverWithIntent` (also with the transfers made by triggers) |
-| `auto-split-chaos` (automatic splits under DML, staged DDL, `CREATE TABLE … AS SELECT`, online index builds, restarts and lost alarm runs; every table and index compared with SQLite) | `cutoverWithIntent` |
-| `online-ddl-chaos` | `twoStepEpochDrift`, `backfillClobbersDelete`; with triggers, generated columns, expression and partial indexes and column changes: `backfillClobbersDelete`, `lostConcurrentWrite` |
+| `split-chaos` | `noHistorySst`, `cutoverWithIntent` (also with the transfers made by triggers); with a declared key on the rowid tables: `keyEntryDeleteLost` |
+| `auto-split-chaos` (automatic splits under DML, staged DDL, `CREATE TABLE … AS SELECT`, online index builds, restarts and lost alarm runs; every table and index compared with SQLite; one table has a declared key on a rowid table, splits inside its slots, and rows over 64 KiB) | `cutoverWithIntent`, `keyEntryDeleteLost` |
+| `online-ddl-chaos` | `twoStepEpochDrift`, `backfillClobbersDelete`; with triggers, generated columns, expression and partial indexes and column changes: `backfillClobbersDelete`, `lostConcurrentWrite`; with a declared key on a rowid table: `keyEntryDeleteLost` |
 | `q4-unique-online-replays` (chaos) | `uniqueBackfillMissesDup` |
 | `q6-q8-mpp-replays` (chaos) | `skipUnflushedTail`, `tombstoneIgnoredInMerge`, `doubleCountRetry` |
 | `q6-q8-mpp-replays` (table features) | `skipUnflushedTail`, `tombstoneIgnoredInMerge`, and three corrupted plans: no default for an added column, `VIRTUAL` columns not computed, slots of dropped columns closed up |
 | `q9-txn-staged-ddl-replays` (chaos) | `lostConcurrentWrite`, `leakUncommittedDdl` |
 | `distributed-sql-concurrent` | `readThroughIntent`, `refreshIgnoresIntent`, `noReadIntent`, `noEmptyCheck` |
 | `known-input-units` | `retryUnknownCommit` |
-| `key-order-serial` (reads in primary-key order that stop at `LIMIT`, replayed in commit order against SQLite) | `keyOrderReadsUnrecorded`, `keyOrderReadsShort` |
-| `backup-restore-chaos` | `pinIgnoresIntent`, `writeOnlyIndexAsPublic`, `unscopedPartPath`, `unconditionalManifest`, `restoreDropsCounter`, `routesBeforeHydration` |
+| `key-order-serial` (reads in primary-key order that stop at `LIMIT`, replayed in commit order against SQLite; run with row keys and with a declared `TEXT` key on a rowid table, whose order is read from the key entries) | `keyOrderReadsUnrecorded`, `keyOrderReadsShort` (both caught with both kinds of key) |
+| `point-read-serial` (transactions that read and write single rows by key, replayed in commit order against SQLite) | `pointReadsUnrecorded`, `cachedPointReadsUnrecorded`, `followedRowsUnrecorded` |
+| `backup-restore-chaos` | `pinIgnoresIntent`, `writeOnlyIndexAsPublic`, `unscopedPartPath`, `unconditionalManifest`, `restoreDropsCounter`, `routesBeforeHydration`, `keyEntryDeleteLost` (in the source and in the restored database) |
 | `elle-kv` | `skipUncertaintyRefresh`, `hlcAheadOfWall`, `refreshIgnoresIntent`, `refreshNoClock` (also while the schema of another table keeps changing) |
 
 `windowIgnoresLogical` and `windowLatestOnly` show only when the skew is close to the window's width, so they are
 checked by the replays above and not by `elle-kv`.
+
+`keyEntryDeleteLost` leaves the entry of a declared key behind when its row is deleted or its key is changed. An entry
+whose row is gone never shows in an answer, so the SQL comparisons cannot see it. It is found by `indexDiff`
+(`test/sim/ddl-oracles.ts`), which reads the key space of every Region and matches every index entry, including the
+entries of declared keys, with the row it was built from, in both directions and by value. The four chaos checks above
+run it over tables whose key entries and rows are in different slots (explicit rowids, updated first key columns) and
+in different Regions (borders inside a slot and between entries), with rows over 64 KiB and index builds on the same
+table.
+
+## Reads that have no model of their own
+
+**The follow read** (`batchGet` and `scan` with `follow`, `src/region/region-kernel.ts`). A read of declared-key
+entries (a point read, or a scan of the entries of one value of the first key column) asks the Region to return, in the
+same request, the rows that the entries point to. No model was written for it, because it adds no state and no message
+to Q2: it is two point reads at one snapshot, sent as one request (for a scan: one scan and one point read per entry).
+
+- The Region reads the entry at `readTs`, derives the row's key from the entry's value, and reads that key at the same
+  `readTs`, inside one synchronous step. A transaction that sent two `get` requests with that `readTs` would see the
+  same two values, so every Q2 invariant over "the values read at `readTs`" covers the pair.
+- Both keys pass the same two checks as any point read. Write intents: the Region refuses the request if an intent
+  with `prep_ts < readTs` covers the entry or the row (Q2 condition 6). Uncertainty window: the row's key is known only
+  after the entry is read, so the Region checks the window of the followed keys after it has read them, and the
+  transaction asks for that window on every send of such a request (a retry after a blocked read may follow another
+  key). `followSkipsWindow` removes the check on the followed keys, and `q1-q2-replays` ›
+  `Q2 followSkipsWindow → strictExternalOrder` then returns the old row: the entry has no version in the window, the
+  row has one, written and acknowledged before the reader began on a Region whose clock is behind.
+- Both keys go into the read set, so commit-time validation (Q2 conditions 1–4) covers the row exactly as if it had
+  been read by its own request. `followedRowsUnrecorded` drops that, and `point-read-serial` must then find a lost
+  update.
+- The row is returned only when the Region that holds the entry also holds the row. Otherwise the transaction reads
+  the row from its Region as before, so no answer depends on placement (rule 4). The check is
+  `declared-key-layout`: every statement shape over tables whose rows and key entries are in the same slot, in
+  different slots (explicit rowid, updated first key column) and in different Regions (1, 4 and 8 Regions), compared
+  with SQLite, in and out of transactions. `txn-round-trips` › `主キーの項目と行が別の Region にあるとき` fixes the
+  rule itself: with the row in the other Region, a point read and a prefix scan return the same answer in one more
+  round trip.
+
+**The multi-span scan** (`scan` with `spans`). The Worker-side read of slot spans (used when a transaction has written
+into the range it reads) sends the spans a Region holds in one request instead of one request per span. It is the same
+scan at the same `readTs` over the same keys; intents and the uncertainty window are checked over all the spans, as
+they are for a Coprocessor request. The answer oracle of `cost-oracle` and `declared-key-layout` run such reads inside
+transactions with uncommitted writes.
 
 ## Running them
 

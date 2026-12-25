@@ -1,4 +1,4 @@
-import { compareBytes, MAX_HASH_SLOTS, NEW_TABLE_HASH_SLOTS } from "../codec/key";
+import { compareBytes, decodeDataKeyHeader, rowStartOf, STORAGE_LAYOUT } from "../codec/key";
 import {
   type BoundTable,
   EXPR_COLUMN_ID,
@@ -27,6 +27,7 @@ import {
   RetryableSplitError,
   SqlError,
   StaleSchemaError,
+  StorageLayoutError,
   UnsupportedError,
 } from "../errors";
 import type { Clock, HlcBytes } from "../hlc";
@@ -186,9 +187,6 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
           ...(index.onConflict ? { onConflict: index.onConflict } : {}),
         });
       }
-      const hashSlots = op.hashSlots ?? NEW_TABLE_HASH_SLOTS;
-      if (!Number.isInteger(Math.log2(hashSlots)) || hashSlots < 1 || hashSlots > MAX_HASH_SLOTS)
-        throw new RangeError(`hashSlots must be a power of two up to ${MAX_HASH_SLOTS}, got ${hashSlots}`);
       const created: TableSchema = {
         tableId,
         name: op.name,
@@ -202,8 +200,6 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
         ...(op.pkOnConflict ? { pkOnConflict: op.pkOnConflict } : {}),
         ...(op.strict ? { strict: true } : {}),
         ...(op.fts !== undefined ? { fts: op.fts } : {}),
-        // 65,536 は「欄なし」と同じ配置なので、前の版のカタログと同じ形で持つ。
-        ...(hashSlots !== MAX_HASH_SLOTS ? { hashSlots } : {}),
         schemaRowid,
       };
       tables.push({ ...created, sql: op.sql ?? tableText(created) });
@@ -427,6 +423,8 @@ export interface StagedCatalog {
 export interface MetaFaults {
   /** Q3: 同じ親・epoch への二重予約を拒まない。 */
   duplicateSplit?: boolean;
+  /** Q11: 境目に指されたキーを、行の頭へ切り下げない (行とその TOAST のチャンクの間に境目が入る)。 */
+  splitInsideRow?: boolean;
   /** Q7: 予約中の Split と DDL を排他しない。 */
   ddlIgnoresSplit?: boolean;
   /** Q4: 索引を作るとき、absent から write_only へ直接進む。 */
@@ -578,7 +576,13 @@ export class MetaKernel {
       // 復元の記録 (Q12)。カタログと採番は大きくなり得るので、記録とは別の値に置く。
       db.exec(`CREATE TABLE IF NOT EXISTS restore(id INTEGER PRIMARY KEY CHECK(id=1), record TEXT NOT NULL,
         catalog TEXT NOT NULL, rowids TEXT NOT NULL)`);
-      if (!db.exec("SELECT 1 FROM catalog").length) {
+      // 保存の形の番号。新しいデータベースに書き、既にあるデータベースでは確かめる。番号のないデータベースは、番号を持つ前の形。
+      db.exec("CREATE TABLE IF NOT EXISTS storage_layout(id INTEGER PRIMARY KEY CHECK(id=1), layout INTEGER NOT NULL)");
+      if (db.exec("SELECT 1 FROM catalog").length) {
+        const written = db.exec("SELECT layout FROM storage_layout")[0]?.layout as number | undefined;
+        if (written !== STORAGE_LAYOUT) throw new StorageLayoutError(written ?? 1, STORAGE_LAYOUT);
+      } else {
+        db.exec("INSERT OR REPLACE INTO storage_layout VALUES(1,?)", STORAGE_LAYOUT);
         const resolved = typeof initialRoutes === "function" ? initialRoutes() : initialRoutes;
         const routes = resolved ?? [
           { regionId: "r0", routeEpoch: 1, span: { startKey: KEYSPACE_START, endKey: KEYSPACE_END } },
@@ -595,6 +599,8 @@ export class MetaKernel {
             routeEpoch < 1
           )
             throw Error("invalid routes");
+          // 表はまだ無い。境目は、主キーが何列の表でも行の途中にならない所にだけ置ける (rowStartOf)。
+          if (rowStartOf(span.endKey).length !== span.endKey.length) throw Error("invalid routes: a border inside a row");
           seen.add(regionId);
           start = span.endKey;
         }
@@ -975,11 +981,23 @@ export class MetaKernel {
     );
   }
 
+  /**
+   * 境目に指されたキーを、行の頭へ切り下げる。行とその TOAST のチャンクは、必ず同じ Region に置く (Q11 の rowAndChunksTogether)。
+   * 主キーの列の数は、表が分かればその定義から取る。分からなければ (落とした表の掃除の残り)、値 1 つの後ろで切る。
+   */
+  private rowStart(key: Uint8Array): Uint8Array {
+    if (this.faults.splitInsideRow) return key;
+    const tableId = decodeDataKeyHeader(key)?.tableId;
+    const table = tableId === undefined ? undefined : this.state().tables.find((t) => t.tableId === tableId);
+    return rowStartOf(key, table?.pkColumns.length);
+  }
+
+  /** 分割を予約する。境目は requestedKey を行の頭へ切り下げたもので、返す計画の区間がそれを持つ。 */
   reserveSplit(
     splitId: string,
     parentRegionId: string,
     expectedRouteEpoch: number,
-    splitKey: Uint8Array,
+    requestedKey: Uint8Array,
     leftId: string,
     rightId: string,
   ): SplitPlan {
@@ -998,6 +1016,7 @@ export class MetaKernel {
       if (pending.some((p) => p.parent.regionId === parentRegionId) && !this.faults.duplicateSplit)
         throw new ConflictError("another split is in progress");
       const { startKey, endKey } = parent.span;
+      const splitKey = this.rowStart(requestedKey);
       if (compareBytes(startKey, splitKey) >= 0 || compareBytes(splitKey, endKey) >= 0)
         throw new RangeError("split key outside the region");
       if (!REGION_ID_RE.test(leftId) || !REGION_ID_RE.test(rightId))

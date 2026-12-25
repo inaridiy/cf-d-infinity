@@ -7,7 +7,7 @@
 // 2PC × 連続 Split × GC × 再起動と重ねる混沌試験は online-ddl-chaos.test.ts にある。
 
 import { describe, expect, it } from "vitest";
-import { compareBytes, encodeDataRowKey, encodeDataSlotPrefix, slot16Of } from "../src/codec/key";
+import { compareBytes, encodeDataRowKey, encodeDataSlotPrefix, hashSlotOf } from "../src/codec/key";
 import type { SchemaState } from "../src/contracts/phase1";
 import { ConflictError, ConstraintError, ResourceLimitError, StaleSchemaError } from "../src/errors";
 import { SqlEngine } from "../src/exec/engine";
@@ -183,7 +183,7 @@ describe("Q4 の故障スイッチ", () => {
     const ddl = staged(c, {
       delete_only: async () => {
         const { regionId } = c.meta.routes().find((r) => r.regionId === "r1")!;
-        split = c.splitter(held).splitRegion(regionId, encodeDataSlotPrefix(1, 0x6000));
+        split = c.splitter(held).splitRegion(regionId, encodeDataSlotPrefix(1, 24));
         await sleep(c.rt, 5);
       },
       reorg: async () => {
@@ -257,7 +257,7 @@ function catalogAt(c: Cluster, epoch: number) {
 function regionOf(c: Cluster, id: number) {
   const g = sqlInt(BigInt(id % 8));
   const { tableId } = c.meta.getCatalog().tablesByFoldedName.get("t")!;
-  const key = encodeDataRowKey(tableId, slot16Of(g), [g, sqlInt(BigInt(id))]);
+  const key = encodeDataRowKey(tableId, hashSlotOf(g), [g, sqlInt(BigInt(id))]);
   return c.meta.routes().find((r) => compareBytes(r.span.startKey, key) <= 0 && compareBytes(key, r.span.endKey) < 0)!.regionId;
 }
 

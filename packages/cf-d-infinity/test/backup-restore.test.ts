@@ -1,6 +1,6 @@
 // バックアップと復元 (I8、Q12)。シミュレータで、取ったバックアップを別のクラスタへ戻し、SQLite と比べる。
 import { describe, expect, it } from "vitest";
-import { compactUtc } from "../src/backup/format";
+import { BACKUP_FORMAT, compactUtc } from "../src/backup/format";
 import { SqlEngine } from "../src/exec/engine";
 import { sleep } from "../src/runtime";
 import type { SqlValue } from "../src/value";
@@ -217,12 +217,12 @@ describe("バックアップと復元", () => {
     await source.run(source.backup().delete("gone"));
     const key = "backups/a.manifest";
     const manifest = JSON.parse(new TextDecoder().decode(source.backups.objects.get(key)!)) as Record<string, unknown>;
-    source.backups.objects.set("backups/future.manifest", new TextEncoder().encode(JSON.stringify({ ...manifest, format: 2, backupId: "future" })));
+    source.backups.objects.set("backups/future.manifest", new TextEncoder().encode(JSON.stringify({ ...manifest, format: BACKUP_FORMAT + 1, backupId: "future" })));
     const target = await emptyCluster(source);
     try {
       await expect(target.run(target.restorer().restore("missing"))).rejects.toThrow(/no such backup/);
       await expect(target.run(target.restorer().restore("gone"))).rejects.toThrow(/was deleted/);
-      await expect(target.run(target.restorer().restore("future"))).rejects.toThrow(/format 2/);
+      await expect(target.run(target.restorer().restore("future"))).rejects.toThrow(`the backup has format ${BACKUP_FORMAT + 1}`);
       expect(target.meta.restoreStatus()).toBeNull();
       // 表を 1 つでも作れば、もう戻せない。
       const sql = new SqlEngine(target.client);

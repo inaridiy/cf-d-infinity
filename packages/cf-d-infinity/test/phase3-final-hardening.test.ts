@@ -12,7 +12,7 @@
 import { serialize } from "node:v8";
 import { describe, expect, it } from "vitest";
 import { toRows } from "../src/batch";
-import { compareBytes, encodeDataRowKey, encodeDataSlotPrefix, encodeDataTableSpan, slot16Of } from "../src/codec/key";
+import { compareBytes, encodeDataRowKey, encodeDataSlotPrefix, encodeDataTableSpan, hashSlotOf } from "../src/codec/key";
 import type { CoprocessorExecResult, KeySpan } from "../src/contracts/phase1";
 import { ResourceLimitError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
@@ -114,7 +114,7 @@ async function planOf(c: Cluster, sql: string) {
 }
 const rowKey = (c: Cluster, id: number) => {
   const v = sqlInt(BigInt(id));
-  return encodeDataRowKey(c.meta.getCatalog().tablesByFoldedName.get("t")!.tableId, slot16Of(v), [v]);
+  return encodeDataRowKey(c.meta.getCatalog().tablesByFoldedName.get("t")!.tableId, hashSlotOf(v), [v]);
 };
 
 const SCAN = "SELECT * FROM t";
@@ -215,11 +215,14 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
   });
 
   it("ページの続きを読む前に Region が分割されても、走査も索引引きも、行を欠かさず重ねない", async () => {
-    for (const [sql, method] of [[SCAN, "execCoprocessor"], [LOOKUP, "batchGet"]] as const)
+    // 点読取は、値の大きさを読む前に知らないとき (本体に収まる行) に、応答が途中で切れる。知っているとき (TOAST のチャンク) は、
+    // 切れない大きさの束に分けて並べて送るので、束の 1 つが答えた後、残りの束が答える前に分ける。
+    for (const [sql, method, rows, bytes] of [[SCAN, "execCoprocessor", 40, 200_000], [LOOKUP, "batchGet", 100, 60_000], [LOOKUP, "batchGet", 40, 200_000]] as const)
       for (const regions of [1, 4] as const) {
+        const sized = method === "batchGet" && bytes > 64 * 1024;
         const c = cluster({ regions, maxDelayMs: 5 });
         try {
-          const { oracle } = await c.run(payloads(c, 40, text(200_000)));
+          const { oracle } = await c.run(payloads(c, rows, text(bytes)));
           let split: string | undefined;
           const served = new Set<string>();
           const engine = new SqlEngine(client(c, async (id, m, req, send) => {
@@ -229,20 +232,23 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
             if (split || result.status !== "ok") return result;
             const asked = (req.keys as Uint8Array[] | undefined)?.length;
             const resume = (result.value as CoprocessorExecResult).nextResumeKey;
-            const truncated = asked === undefined ? resume : (result.value as unknown[]).length < asked;
-            if (!truncated) return result;
+            const got = result.value as (Uint8Array | null)[];
+            if (sized) {
+              expect(got, "大きさの分かっている束は、切れずに全部返る").toHaveLength(asked!);
+              if (!((got[0]?.length ?? 0) >= bytes)) return result;
+            } else if (!(asked === undefined ? resume : got.length < asked)) return result;
             split = id;
             // まだ返していない分の中ほどで切り、続きが両方の子に分かれるようにする。
-            const keys = asked === undefined ? c.storedKeys(id, encodeDataTableSpan(1)).filter((k) => compareBytes(k, resume!) >= 0)
+            const keys = sized ? c.storedKeys(id, encodeDataTableSpan(1)) : asked === undefined ? c.storedKeys(id, encodeDataTableSpan(1)).filter((k) => compareBytes(k, resume!) >= 0)
               : (req.keys as Uint8Array[]).slice((result.value as unknown[]).length).sort(compareBytes);
             await c.splitter().splitRegion(id, keys[keys.length >> 1]!, "mid");
             return result;
           }));
-          const { rows } = await c.run(engine.run(sql));
+          const { rows: answer } = await c.run(engine.run(sql));
           expect(split, `${method} の応答が途中で切れている`).toBeDefined();
           expect(c.region(split!).lifecycle).toBe("retired");
-          expect([...served].sort()).toEqual(["mid-L", "mid-R"]);
-          expect(sorted(rows)).toEqual(sorted(oracle.run(sql).rows));
+          expect([...served].sort(), `${method} ${regions} Region`).toEqual(["mid-L", "mid-R"]);
+          expect(sorted(answer)).toEqual(sorted(oracle.run(sql).rows));
           oracle.close();
         } finally {
           c.close();
@@ -253,7 +259,7 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
   // 返したキーだけで窓を調べたことにすると、続きのキーの窓は誰も調べない。取引の開始前に OK を返した確定を見落とす。
   it("応答が途中で切れても、続きのキーの不確実性窓を調べ残さず、開始前に終わった確定を必ず読む", async () => {
     const at = (slot: number) => encodeDataSlotPrefix(1, slot);
-    const keys = Array.from({ length: 6 }, (_, i) => at(0x9000 + i));
+    const keys = Array.from({ length: 6 }, (_, i) => at(36 + i));
     // 最後のキーだけ、最初と最後、全部を、1 つずつ別の取引で書き換える。small なら値が縮むので、読み直した応答は、窓を調べた
     // ときの応答より先のキーまで届く。
     for (const [changed, small] of [[[5], false], [[0, 5], true], [[0, 1, 2, 3, 4, 5], true], [[0, 1, 2, 3, 4, 5], false]] as const) {
@@ -287,7 +293,7 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
     try {
       const { e } = await payloads(c, 8, text(300_000));
       // TOAST 化で SQL 本体行が小さくなった後も、300 KB 生 KV 値に対する batchGet の 1 MiB 分割と予約遮断を直接検証する。
-      const keys = Array.from({ length: 8 }, (_, i) => encodeDataSlotPrefix(99, 0x9000 + i));
+      const keys = Array.from({ length: 8 }, (_, i) => encodeDataSlotPrefix(99, 36 + i));
       const bigVal = new Uint8Array(300_005).fill(7);
       await c.run((async () => {
         for (const k of keys) {
@@ -313,7 +319,7 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
       expect(read(keys.slice(5))).toMatchObject({ status: "blocked_by_intent" });
       region.finalize2pc({ txId: "blocker", decision: "abort" });
       // 行のないキーも 1 件として数え、値の位置は尋ねたキーの位置とずれない。
-      const missing = encodeDataSlotPrefix(99, 0x9fff);
+      const missing = encodeDataSlotPrefix(99, 60);
       const mixed = read([missing, keys[0]!, missing, keys[1]!]);
       expect(mixed.status === "ok" && mixed.value.map((v) => v && v.length > 300_000)).toEqual([null, true, null, true]);
       expect(read([])).toMatchObject({ status: "ok", value: [] });
@@ -329,7 +335,7 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
   it("予約を見ない故障 (readThroughIntent) の下でも、batchGet は少なくとも 1 件を返して必ず先へ進む", async () => {
     const c = cluster({ faults: { readThroughIntent: true } });
     try {
-      const keys = Array.from({ length: 8 }, (_, i) => encodeDataSlotPrefix(99, 0x9000 + i));
+      const keys = Array.from({ length: 8 }, (_, i) => encodeDataSlotPrefix(99, 36 + i));
       const bigVal = new Uint8Array(300_005).fill(7);
       await c.run((async () => {
         for (const k of keys) {
@@ -631,7 +637,7 @@ describe("[MF-3-2] R2 の回収は、消すものがないのに LIST を繰り�
     const c = cluster({ sstLeaseMs: 10 });
     try {
       await table(c);
-      await c.run(c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 0x8000), "s"));
+      await c.run(c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 32), "s"));
       await c.rt.advanceBy(1_000);
       await drain(c);
       await seedGhosts(c, "s-L", 300);
@@ -665,7 +671,7 @@ describe("[MF-3-2] R2 の回収は、消すものがないのに LIST を繰り�
       expect(busy).toEqual({ deleted: 0, empty: false, hasMore: false });
       const exact = await gcRegionR2Objects(c.r2, "r0", async () => c.region("r0").r2Retention(), undefined, 7);
       expect(exact).toEqual({ deleted: 7, empty: false, hasMore: false });
-      await c.run(c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 0x8000), "s"));
+      await c.run(c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 32), "s"));
       await c.rt.advanceBy(1_000);
       await seedGhosts(c, "s-L", 500);
       const before = c.r2.counts.list;
@@ -700,7 +706,7 @@ describe("[MF-3-2] R2 の回収は、消すものがないのに LIST を繰り�
       expect(expected).toHaveLength(64);
 
       const retired: string[] = [];
-      for (const [parts, slot] of [[2, 0x8000], [4, 0x4000], [8, 0x2000]] as const)
+      for (const [parts, slot] of [[2, 32], [4, 16], [8, 8]] as const)
         for (let i = 1; i < parts; i += 2) {
           const cut = encodeDataSlotPrefix(1, i * slot);
           const owner = c.meta.routes().find((r) => clip([{ startKey: cut, endKey: span.endKey }], r.span)[0]?.startKey === cut)!.regionId;

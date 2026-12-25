@@ -124,6 +124,20 @@ export class CommitOutcomeUnknownError extends SqlError {
 }
 
 /**
+ * データベースが、この版とは別の保存の形 (キーと値の形) で書かれている。読み違えないように、何も読まずに断る。
+ * 前の版で作ったデータベースは、この版では開けない (新しい接頭辞に作り直す)。
+ */
+export class StorageLayoutError extends SqlError {
+  constructor(
+    readonly written: number,
+    readonly supported: number,
+  ) {
+    super(`this database was written with storage layout ${written}; this version reads layout ${supported} only`, "SQLITE_CORRUPT");
+    this.name = "StorageLayoutError";
+  }
+}
+
+/**
  * データベースがバックアップから復元されている途中 (Q12 の restoreAtomic)。MetaDO はカタログも経路も貸さない。
  * 取引の競合ではないので、実行層は自分ではやり直さない。復元が終われば、同じ要求がそのまま通る。
  */

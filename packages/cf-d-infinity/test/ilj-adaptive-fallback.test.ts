@@ -5,16 +5,17 @@
 // - P3-5: IN (...) のバイト総量上限を超えたときはスパン展開を抑えて走査にフォールバックし、SQLite と一致する。
 
 import { describe, expect, it } from "vitest";
-import { encodeDataRowKey, slot16Of } from "../src/codec/key";
+import { encodeDataRowKey, hashSlotOf } from "../src/codec/key";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
 import { DistributedTxnClient } from "../src/txn/txn-client";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import { sqlInt } from "../src/value";
 import { SqliteOracle, compareStrictResults } from "./oracle/sqlite-oracle";
+import { simSlot } from "./sim/region-cuts";
 import { SimCluster } from "./sim/sim-cluster";
 
-const keyOf = (slot16: number, id: number) => encodeDataRowKey(1, slot16, [sqlInt(BigInt(id))]);
+const keyOf = (position: number, id: number) => encodeDataRowKey(1, simSlot(position), [sqlInt(BigInt(position)), sqlInt(BigInt(id))]);
 const put = (key: Uint8Array, tag: number) => ({ kind: "put" as const, key, value: Uint8Array.of(tag & 0xff) });
 
 describe("Bundle D オラクル (IndexLookupJoin 適応フォールバック・LRU pointCache・IN バイト上限)", () => {
@@ -157,9 +158,9 @@ describe("Bundle D オラクル (IndexLookupJoin 適応フォールバック・L
     try {
       await c.run(
         (async () => {
-          const hot = Array.from({ length: 20 }, (_, i) => keyOf(slot16Of(sqlInt(BigInt(i + 1))), i + 1));
+          const hot = Array.from({ length: 20 }, (_, i) => keyOf(hashSlotOf(sqlInt(BigInt(i + 1))), i + 1));
           const cold = Array.from({ length: 1_100 }, (_, i) =>
-            keyOf(slot16Of(sqlInt(BigInt(10_000 + i))), 10_000 + i),
+            keyOf(hashSlotOf(sqlInt(BigInt(10_000 + i))), 10_000 + i),
           );
           const init = await c.client.begin();
           init.stageWrites([

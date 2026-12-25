@@ -1,12 +1,12 @@
-// 表ごとの slot の数 (TableSchema.hashSlots)。
+// 表の slot (HASH_SLOTS)。
 //
-// - 新しい表は 256。鍵の中の欄は 16 ビットのままで、slot の番号は 256 おきに並ぶ。
-// - 欄のない表 (この欄ができる前に作った表) は 65,536 のまま読み書きできる。
+// - どの表も 64 個。鍵の中の欄は 1 バイトで、slot の番号は 0〜63。
 // - 行と同じ slot に置くもの (ローカル索引の項目、TOAST のチャンク) と、行の鍵を自分で作る所 (自動の rowid、索引引き、
-//   結合の探索、FTS5 の行) が、全て表の slot の数に従う。両方の配置で、同じ文が SQLite と同じ答えを返す。
+//   結合の探索、FTS5 の行) が、全て同じ slot を使う。同じ文が SQLite と同じ答えを返す。
 
 import { describe, expect, it } from "vitest";
-import { MAX_HASH_SLOTS, NEW_TABLE_HASH_SLOTS, decodeDataKeyHeader, encodeDataTableSpan, encodeOverflowSlotSpan, slot16Of, slotOf } from "../src/codec/key";
+import { encodeDataKeyForPk } from "../src/codec/index-entry";
+import { HASH_SLOTS, decodeDataKeyHeader, encodeDataTableSpan, encodeOverflowRowSpan, hashSlotOf, slotOf } from "../src/codec/key";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
 import { bindSingleStatement } from "../src/sql/binder";
@@ -19,7 +19,7 @@ type Cluster = SimCluster<V2CoprocessorPlan>;
 
 /** 表の区間にある鍵を、Region をまたいで全部読む。 */
 function keysOf(c: Cluster, tableId: number) {
-  const out: { slot16: number; kind: number }[] = [];
+  const out: { slot: number; kind: number }[] = [];
   for (const { regionId } of c.meta.routes()) {
     const region = c.region(regionId);
     const cursor = region.store.openCursor(encodeDataTableSpan(tableId), region.issue());
@@ -64,9 +64,9 @@ const QUERIES = [
   "SELECT v FROM h WHERE v BETWEEN 10 AND 14 ORDER BY v",
 ];
 
-describe("表ごとの slot の数", () => {
-  for (const [layout, hashSlots] of [["新しい表 (256)", NEW_TABLE_HASH_SLOTS], ["欄のない表 (65,536)", MAX_HASH_SLOTS]] as const) {
-    it(`${layout}: 行・ローカル索引・TOAST が表の slot に置かれ、読み書きが SQLite と一致する`, async () => {
+describe("表の slot", () => {
+  {
+    it("行・ローカル索引・TOAST が表の slot に置かれ、読み書きが SQLite と一致する", async () => {
       const c: Cluster = new SimCluster<V2CoprocessorPlan>({ seed: 5, regions: 4, splitTables: [1, 2, 3], coprocessorRunner: runV2Coprocessor });
       const oracle = new SqliteOracle();
       try {
@@ -75,14 +75,10 @@ describe("表ごとの slot の数", () => {
           oracle.db.exec(ddl);
           const stmt = bindSingleStatement(ddl, await c.client.getCatalog());
           if (stmt.kind !== "ddl") throw Error("not DDL");
-          const { mutation } = stmt;
-          // 前の版の配置の表は、SQL からは作れない。作るときの操作に slot の数を渡す。
-          await c.client.executeDdl(mutation.kind === "create_table" ? { ...mutation, hashSlots } : mutation);
+          await c.client.executeDdl(stmt.mutation);
         }
         const catalog = await c.client.getCatalog({ fresh: true });
         const tables = ["t", "m", "h"].map((name) => catalog.tablesByFoldedName.get(name)!);
-        // 65,536 は欄を持たない (前の版のカタログと同じ形)。
-        expect(tables.map((t) => t.hashSlots)).toEqual(tables.map(() => (hashSlots === MAX_HASH_SLOTS ? undefined : hashSlots)));
 
         for (const stmt of LOAD) {
           oracle.db.exec(stmt);
@@ -93,19 +89,18 @@ describe("表ごとの slot の数", () => {
           expect(cmp, `${q}\n${cmp.diff ?? ""}`).toMatchObject({ ok: true });
         }
 
-        const stride = MAX_HASH_SLOTS / hashSlots;
         for (const table of tables) {
           const keys = keysOf(c, table.tableId);
           expect(keys.length).toBeGreaterThan(0);
-          // 行とローカル索引の項目は、表の slot の番号に載る。
-          expect(keys.filter((k) => k.slot16 % stride !== 0)).toEqual([]);
-          const rowSlots = new Set(keys.filter((k) => k.kind === 0).map((k) => k.slot16));
+          // 行とローカル索引の項目は、0〜63 の slot に載る。
+          expect(keys.filter((k) => k.slot >= HASH_SLOTS)).toEqual([]);
+          const rowSlots = new Set(keys.filter((k) => k.kind === 0).map((k) => k.slot));
           // 行と一緒に置くものは、行のある slot にしかない。
-          expect(keys.filter((k) => k.kind !== 0 && !rowSlots.has(k.slot16))).toEqual([]);
+          expect(keys.filter((k) => k.kind !== 0 && !rowSlots.has(k.slot))).toEqual([]);
           if (table.name === "t") {
-            // 大きい値のチャンクは、行が今ある slot に置かれ、主キーを変える前の slot には残らない。
+            // 大きい値のチャンクは、行が今あるキーの下に置かれ、主キーを変える前のキーの下には残らない。
             const chunks = (id: bigint) => {
-              const span = encodeOverflowSlotSpan(table.tableId, slotOf(table, sqlInt(id)));
+              const span = encodeOverflowRowSpan(encodeDataKeyForPk(table, [sqlInt(id)]));
               let n = 0;
               for (const { regionId } of c.meta.routes()) {
                 const region = c.region(regionId);
@@ -117,13 +112,12 @@ describe("表ごとの slot の数", () => {
             expect(chunks(2000n)).toBeGreaterThan(0);
             expect(chunks(1000n)).toBe(0);
             expect(rowSlots.has(slotOf(table, sqlInt(7n)))).toBe(true);
-            // 連番の主キーは slot に散る。65,536 では、ほぼ行ごとに違う slot になる。
-            expect(rowSlots.size).toBeGreaterThan(hashSlots === MAX_HASH_SLOTS ? 250 : 150);
+            // 連番の主キーは slot に散る (300 行で、64 個のほぼ全てに入る)。
+            expect(rowSlots.size).toBeGreaterThan(55);
           }
           if (table.name === "m") expect(keys.some((k) => k.kind !== 0)).toBe(true);
         }
-        // 256 個の表では、16 ビットのハッシュを 256 の倍数に切り下げた所に入る。
-        if (hashSlots === NEW_TABLE_HASH_SLOTS) expect(slotOf(tables[0]!, sqlInt(7n))).toBe(slot16Of(sqlInt(7n)) & 0xff00);
+        expect(slotOf(tables[0]!, sqlInt(7n))).toBe(hashSlotOf(sqlInt(7n)));
       } finally {
         oracle.close();
         c.close();
@@ -143,7 +137,6 @@ describe("表ごとの slot の数", () => {
         oracle.db.exec(stmt);
         await c.run(sql.run(stmt));
       }
-      expect((await c.client.getCatalog({ fresh: true })).tablesByFoldedName.get("f")!.hashSlots).toBe(NEW_TABLE_HASH_SLOTS);
       for (const q of ["SELECT rowid, title, body FROM f WHERE f MATCH 'word3' ORDER BY rowid", "SELECT title FROM f WHERE rowid = 40", "SELECT count(*) FROM f"]) {
         const cmp = compareStrictResults(oracle.run(q), await c.run(sql.run(q)), { sortMode: /ORDER BY/.test(q) ? "nosort" : "rowsort" });
         expect(cmp, `${q}\n${cmp.diff ?? ""}`).toMatchObject({ ok: true });

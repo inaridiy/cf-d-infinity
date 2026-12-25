@@ -3,7 +3,6 @@
 
 import { describe, expect, it } from "vitest";
 import {
-  DATA_KIND_OVERFLOW,
   KEY_PREFIX_DATA,
   KEY_PREFIX_GLOBAL_INDEX,
   KEY_PREFIX_UNIQUE_INDEX,
@@ -28,7 +27,8 @@ import {
   encodeUniqueIndexPrefix,
   nextKeyAfter,
   prefixEnd,
-  slot16Of,
+  HASH_SLOTS,
+  hashSlotOf,
   type SortDirection,
 } from "../src/codec/key";
 import { decodeRow, encodeRow } from "../src/codec/row";
@@ -558,24 +558,26 @@ describe("Memcomparable Key Codec differential verification against real SQLite"
 });
 
 describe("Unified v2 keyspace builders (d/, g/, u/)", () => {
-  it("hashes mathematically equal values to the same slot16 and distributes sequential keys", () => {
-    expect(slot16Of(sqlInt(5n))).toBe(slot16Of(sqlReal(5.0)));
-    expect(slot16Of(sqlInt(0n))).toBe(slot16Of(sqlReal(-0.0)));
-    expect(slot16Of(sqlInt(INT64_MIN))).toBe(slot16Of(sqlReal(-9223372036854775808.0)));
+  it("hashes mathematically equal values to the same slot and distributes sequential keys", () => {
+    expect(hashSlotOf(sqlInt(5n))).toBe(hashSlotOf(sqlReal(5.0)));
+    expect(hashSlotOf(sqlInt(0n))).toBe(hashSlotOf(sqlReal(-0.0)));
+    expect(hashSlotOf(sqlInt(INT64_MIN))).toBe(hashSlotOf(sqlReal(-9223372036854775808.0)));
 
-    const seen = new Set<number>();
+    const seen = new Map<number, number>();
     for (let i = 0; i < 10_000; i++) {
-      const s = slot16Of(sqlInt(BigInt(i)));
+      const s = hashSlotOf(sqlInt(BigInt(i)));
       expect(s).toBeGreaterThanOrEqual(0);
-      expect(s).toBeLessThanOrEqual(0xffff);
-      seen.add(s);
+      expect(s).toBeLessThan(HASH_SLOTS);
+      seen.set(s, (seen.get(s) ?? 0) + 1);
     }
-    // 10,000 連番キーの期待ユニーク数は約 9,270。偏りがないことを確認。
-    expect(seen.size).toBeGreaterThan(8500);
+    // 10,000 個の連番は 64 個の slot の全てに、ほぼ均等 (平均 156) に入る。
+    expect(seen.size).toBe(HASH_SLOTS);
+    expect(Math.min(...seen.values())).toBeGreaterThan(110);
+    expect(Math.max(...seen.values())).toBeLessThan(210);
   });
 
   it("constructs non-overlapping d/, g/, u/ keyspaces and accurate half-open prefixEnd ranges", () => {
-    const slot = slot16Of(sqlInt(1n));
+    const slot = hashSlotOf(sqlInt(1n));
     const tableId = 7;
     const dataPrefix = encodeDataSlotPrefix(tableId, slot);
     const localIdxPrefix = encodeLocalIndexPrefix(tableId, slot, 1);
@@ -609,17 +611,17 @@ describe("Unified v2 keyspace builders (d/, g/, u/)", () => {
     expect(compareBytes(rowKey, nextKeyAfter(rowKey))).toBe(-1);
   });
 
-  it("軸 B: d/ キーは `d | tableId(4B) | slot16(2B) | kind(4B)` で、表ごとの全キーが 1 つの区間に収まる", () => {
+  it("軸 B: d/ キーは `d | tableId(4B) | slot(1B) | kind(4B)` で、表ごとの全キーが 1 つの区間に収まる", () => {
     const tableId = 0x01020304;
-    const slot = 0xabcd;
+    const slot = 0x2b;
     const row = encodeDataRowKey(tableId, slot, [sqlInt(1n)]);
     const local = encodeLocalIndexKey(tableId, slot, 9, [sqlText("x")], [sqlInt(1n)]);
-    expect(Array.from(row.subarray(0, 11))).toEqual([0x64, 0x01, 0x02, 0x03, 0x04, 0xab, 0xcd, 0, 0, 0, 0]);
-    expect(Array.from(local.subarray(0, 11))).toEqual([0x64, 0x01, 0x02, 0x03, 0x04, 0xab, 0xcd, 0, 0, 0, 9]);
-    expect(decodeDataKeyHeader(row)).toEqual({ tableId, slot16: slot, kind: 0, tupleOffset: 11 });
-    expect(decodeDataKeyHeader(local)).toEqual({ tableId, slot16: slot, kind: 9, tupleOffset: 11 });
+    expect(Array.from(row.subarray(0, 10))).toEqual([0x64, 0x01, 0x02, 0x03, 0x04, 0x2b, 0, 0, 0, 0]);
+    expect(Array.from(local.subarray(0, 10))).toEqual([0x64, 0x01, 0x02, 0x03, 0x04, 0x2b, 0, 0, 0, 9]);
+    expect(decodeDataKeyHeader(row)).toEqual({ tableId, slot, kind: 0, tupleOffset: 10 });
+    expect(decodeDataKeyHeader(local)).toEqual({ tableId, slot, kind: 9, tupleOffset: 10 });
     expect(decodeDataKeyHeader(encodeGlobalIndexKey(tableId, 2, [sqlInt(1n)], [sqlInt(1n)]))).toBeUndefined();
-    expect(decodeDataKeyHeader(row.subarray(0, 10))).toBeUndefined();
+    expect(decodeDataKeyHeader(row.subarray(0, 9))).toBeUndefined();
     expect(decodeIndexKeyHeader(encodeUniqueIndexKey(tableId, 3, [sqlInt(1n)], [sqlInt(1n)]))).toEqual({
       prefix: KEY_PREFIX_UNIQUE_INDEX,
       tableId,
@@ -634,11 +636,11 @@ describe("Unified v2 keyspace builders (d/, g/, u/)", () => {
     const inSpan = (s: { startKey: Uint8Array; endKey: Uint8Array }, k: Uint8Array) =>
       compareBytes(s.startKey, k) <= 0 && compareBytes(k, s.endKey) < 0;
     const sampleBlob = new Uint8Array(16).fill(0xab);
-    for (const s16 of [0, 1, 0x7fff, 0xffff]) {
+    for (const s16 of [0, 1, 0x3f, 0xff]) {
       expect(inSpan(span, encodeDataRowKey(tableId, s16, [sqlInt(-5n)]))).toBe(true);
       expect(inSpan(span, encodeLocalIndexKey(tableId, s16, 0xffff_fffe, [null], [sqlText("z")]))).toBe(true);
-      expect(() => encodeLocalIndexKey(tableId, s16, DATA_KIND_OVERFLOW, [null], [sqlText("z")])).toThrow(RangeError);
-      expect(inSpan(span, encodeOverflowChunkKey(tableId, s16, sampleBlob, 0))).toBe(true);
+      expect(() => encodeLocalIndexKey(tableId, s16, 0, [null], [sqlText("z")])).toThrow(RangeError);
+      expect(inSpan(span, encodeOverflowChunkKey(encodeDataRowKey(tableId, s16, [sqlInt(-5n)]), sampleBlob, 0))).toBe(true);
       expect(inSpan(encodeDataTableSpan(tableId + 1), encodeDataRowKey(tableId, s16, [sqlInt(1n)]))).toBe(false);
       expect(inSpan(encodeDataTableSpan(tableId - 1), encodeDataRowKey(tableId, s16, [sqlInt(1n)]))).toBe(false);
     }
@@ -649,10 +651,10 @@ describe("Unified v2 keyspace builders (d/, g/, u/)", () => {
     expect(inSpan(g, encodeGlobalIndexKey(tableId, 0xffff_ffff, [sqlText("a")], [sqlInt(1n)]))).toBe(true);
     expect(inSpan(g, encodeGlobalIndexKey(tableId + 1, 1, [sqlText("a")], [sqlInt(1n)]))).toBe(false);
     expect(inSpan(encodeIndexTableSpan("unique", tableId), encodeUniqueIndexKey(tableId, 1, [null], [sqlInt(1n)]))).toBe(true);
-    // 11 バイトの slot 接頭辞は表の区間の中で slot16 の順に並ぶ。
+    // slot の接頭辞は表の区間の中で slot の順に並ぶ。
     expect(compareBytes(encodeDataSlotPrefix(tableId, 1), encodeDataSlotPrefix(tableId, 2))).toBe(-1);
-    expect(compareBytes(encodeDataSlotPrefix(tableId, 0xffff, 7), span.endKey)).toBe(-1);
-    expect(() => encodeDataSlotPrefix(tableId, 0x1_0000)).toThrow(RangeError);
+    expect(compareBytes(encodeDataSlotPrefix(tableId, 0xff, 7), span.endKey)).toBe(-1);
+    expect(() => encodeDataSlotPrefix(tableId, 0x100)).toThrow(RangeError);
   });
 
   it("enforces SQLite UNIQUE semantics (non-NULL keys collide; NULLs stay distinct per PK)", () => {
@@ -741,10 +743,10 @@ describe("Lossless binary row codec (encodeRow / decodeRow)", () => {
     expect(() => decodeRow(new Uint8Array([1, 0xfe]))).toThrow();
   });
 
-  it("hashes slot16Of consistently under NOCASE and RTRIM collations and guards out-of-range int64", () => {
-    expect(slot16Of(sqlText("Alice"), "NOCASE")).toBe(slot16Of(sqlText("alice"), "NOCASE"));
-    expect(slot16Of(sqlText("ALICE"), "NOCASE")).toBe(slot16Of(sqlText("alice"), "NOCASE"));
-    expect(slot16Of(sqlText("foo   "), "RTRIM")).toBe(slot16Of(sqlText("foo"), "RTRIM"));
+  it("hashes hashSlotOf consistently under NOCASE and RTRIM collations and guards out-of-range int64", () => {
+    expect(hashSlotOf(sqlText("Alice"), "NOCASE")).toBe(hashSlotOf(sqlText("alice"), "NOCASE"));
+    expect(hashSlotOf(sqlText("ALICE"), "NOCASE")).toBe(hashSlotOf(sqlText("alice"), "NOCASE"));
+    expect(hashSlotOf(sqlText("foo   "), "RTRIM")).toBe(hashSlotOf(sqlText("foo"), "RTRIM"));
     // 非 ASCII 文字は SQLite 準拠の ASCII-only NOCASE のため畳み込まない
     expect(encodeKeyValue(sqlText("É"), "ASC", "NOCASE")).not.toEqual(encodeKeyValue(sqlText("é"), "ASC", "NOCASE"));
     // 範囲外 int64 生オブジェクトを encodeKeyValue が安全に拒否する

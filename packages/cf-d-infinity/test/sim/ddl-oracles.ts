@@ -5,10 +5,12 @@
 // 書込の途中では、1 つの取引のスナップショットで同じ照合を行う (snapshotIndexDiffs)。
 
 import type { CoprocessorPlanBase, IndexSchema, KvEntry, TableSchema, TxnHandle } from "../../src/contracts/phase1";
-import { DATA_KIND_OVERFLOW, decodeDataKeyHeader, encodeDataTableSpan, encodeIndexTableSpan, encodeOverflowChunkKey } from "../../src/codec/key";
-import { decodeRawRow, encodeRow, isToastPointer } from "../../src/codec/row";
+import { encodeDataKeyForUniquePayload } from "../../src/codec/index-entry";
+import { compareBytes, decodeDataKeyHeader, encodeDataTableSpan, encodeIndexTableSpan, encodeOverflowChunkKey } from "../../src/codec/key";
+import { decodeRawRow, encodeRawRow, isToastPointer } from "../../src/codec/row";
 import { assembleToastValue } from "../../src/codec/toast";
 import { header, indexEntry } from "../../src/meta/ddl-kv";
+import { insideSlot } from "./region-cuts";
 import type { SimCluster } from "./sim-cluster";
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
@@ -18,17 +20,19 @@ function latest<P extends CoprocessorPlanBase>(c: SimCluster<P>) {
   return c.meta.routes().flatMap((r) => c.region(r.regionId).store.exportPage(null, Infinity).latest);
 }
 
-/** 行の外に置かれた大きな値 (TOAST) を埋め戻した行。 */
+/**
+ * 行の外に置かれた大きな値 (TOAST) を埋め戻した行。チャンクを渡されていない値 (取引のスナップショットでの照合は、行の区間だけを
+ * 読む) は、行の中の指し示しのまま残す: 索引の列でなければ、エントリはそのまま作れる (索引の列なら indexEntry が誤りにする)。
+ */
 function inlined(t: TableSchema, key: Uint8Array, value: Uint8Array, overflow: ReadonlyMap<string, Uint8Array>): Uint8Array {
   const raw = decodeRawRow(value);
   if (!raw.some(isToastPointer)) return value;
-  const slot16 = decodeDataKeyHeader(key)!.slot16;
-  return encodeRow(
-    raw.map((v) =>
-      isToastPointer(v)
-        ? assembleToastValue(v, Array.from({ length: v.chunkCount }, (_, i) => overflow.get(hex(encodeOverflowChunkKey(t.tableId, slot16, v.blobId, i)))!))
-        : v,
-    ),
+  return encodeRawRow(
+    raw.map((v) => {
+      if (!isToastPointer(v)) return v;
+      const chunks = Array.from({ length: v.chunkCount }, (_, i) => overflow.get(hex(encodeOverflowChunkKey(key, v.blobId, i))));
+      return chunks.every((chunk) => chunk !== undefined) ? assembleToastValue(v, chunks as Uint8Array[]) : v;
+    }),
   );
 }
 
@@ -90,6 +94,27 @@ export function actualIndexEntries<P extends CoprocessorPlanBase>(c: SimCluster<
   }
   return out;
 }
+/**
+ * 主キーを宣言した rowid の表の、置き場所の様子 (試験が空でないことを確かめるのに使う)。主キーの項目は行と同じ slot に置かれるが、
+ * rowid を明示した行、鍵の先頭の列を書き換えた行、slot の途中の境目は、項目と行を別の Region に離す。
+ * - midSlot: この表の slot の途中にある Region の境目の数。midEntries は、そのうち索引の項目の並びの途中にあるもの。
+ * - apart: 項目と、その指す行が、別の Region にある行の数。
+ */
+export function keyPlacement<P extends CoprocessorPlanBase>(c: SimCluster<P>, table: string) {
+  const t = c.meta.getCatalog().tablesByFoldedName.get(table)!;
+  const key = t.indexes.find((i) => i.origin === "pk")!;
+  const routes = c.meta.routes();
+  const owner = (k: Uint8Array) => routes.find((r) => compareBytes(r.span.startKey, k) <= 0 && compareBytes(k, r.span.endKey) < 0)!.regionId;
+  const mid = routes.slice(1).map((r) => r.span.startKey).filter((k) => insideSlot(k, t.tableId));
+  let apart = 0;
+  for (const r of routes)
+    for (const { key: k, value } of c.region(r.regionId).store.exportPage(null, Infinity).latest) {
+      const h = header(k);
+      if (value && h?.space === "d" && h.tableId === t.tableId && h.indexId === key.indexId && owner(encodeDataKeyForUniquePayload(t, key, value)) !== r.regionId) apart++;
+    }
+  return { midSlot: mid.length, midEntries: mid.filter((k) => decodeDataKeyHeader(k)!.kind !== 0).length, apart };
+}
+
 /** カタログにない表か索引 (および TOAST オーバーフロー) のエントリ。DROP TABLE / DROP INDEX の掃除の後に残ってはならない。 */
 export function strayEntries<P extends CoprocessorPlanBase>(c: SimCluster<P>) {
   const tables = c.meta.getCatalog().tablesById;
@@ -105,7 +130,6 @@ export function strayEntries<P extends CoprocessorPlanBase>(c: SimCluster<P>) {
       !t ||
       (h.space !== "f" &&
         h.indexId !== 0 &&
-        h.indexId !== DATA_KIND_OVERFLOW &&
         !t.indexes.some((i: IndexSchema) => i.indexId === h.indexId))
     );
   }).length;

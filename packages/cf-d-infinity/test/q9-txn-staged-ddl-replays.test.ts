@@ -487,7 +487,7 @@ describe("他の DDL・Split との排他と、持ち主の消失", () => {
         await other.run("BEGIN");
         await expect(other.run("CREATE TABLE y (id INTEGER PRIMARY KEY)")).rejects.toThrow(ConflictError);
         await other.run("ROLLBACK");
-        await expect(c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 0x1000))).rejects.toThrow(ConflictError);
+        await expect(c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 4))).rejects.toThrow(ConflictError);
         expect(c.meta.pendingDdlTxId()).not.toBeNull();
         // 断られた側のどれも、この取引の予約を外していない。DML は止まらない。
         await e.run("INSERT INTO u VALUES (60, 1, 'n')");
@@ -495,7 +495,7 @@ describe("他の DDL・Split との排他と、持ち主の消失", () => {
         await m.run("COMMIT");
         await e.run("CREATE TABLE y (id INTEGER PRIMARY KEY)");
         await e.run("CREATE INDEX uv ON u (v)");
-        await c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 0x1000));
+        await c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 4));
         expect(tables(c)).toEqual(["u", "x", "y"]);
       })());
       assertSettled(c);
@@ -512,7 +512,7 @@ describe("他の DDL・Split との排他と、持ち主の消失", () => {
         let split: Promise<unknown> | undefined;
         const m = new SqlEngine(wrapped(c, async (method, _args, send) => {
           if (method === "holdDdl" && !split) {
-            split = c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 0x1000));
+            split = c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 4));
             if (at === "committed") await split;
             else while (!c.meta.unfinishedSplits().length) await sleep(c.rt, 1);
           }

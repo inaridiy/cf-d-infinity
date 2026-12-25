@@ -179,13 +179,6 @@ export interface TableSchema {
   /** d/ キーになる主キー (INTEGER PRIMARY KEY と WITHOUT ROWID) の `ON CONFLICT` 句。省けば ABORT。 */
   readonly pkOnConflict?: ConflictAction;
   readonly strict?: boolean;
-  /**
-   * 行を散らす slot の数 (2 のべき)。行は `d | 表 | slot | 主キー` に置き、slot は主キーの先頭の列のハッシュで決まる。
-   * 1 つの slot の中は主キーの順なので、slot ごとに頭出しして併合すれば、主キーの範囲と順を表の大きさに依らずに読める。
-   * 無ければ 65,536 (この欄ができる前に作った表。主キーの範囲は表を読み切る)。新しい表は 256 (`NEW_TABLE_HASH_SLOTS`)。
-   * 鍵の中の欄は 16 ビットのままで、slot の番号は 65,536 / hashSlots おきに並ぶ。表を作った後は変えられない。
-   */
-  readonly hashSlots?: number;
 }
 
 /** VIEW。定義は文面だけを持ち、読む文を束縛するたびに、その時点のカタログで展開する (SQLite と同じ)。 */
@@ -277,8 +270,6 @@ export type CatalogDdlMutation =
       readonly columns: readonly NewColumnSpec[];
       /** rowidMode !== "hidden_rowid" のときの主キー列指定 (列名は columns の中から指定)。 */
       readonly pkColumns: readonly NewKeyColumnRef[];
-      /** `TableSchema.hashSlots`。省けば新しい表の既定 (256)。65,536 を渡すと、欄のない表 (前の版の配置) を作る。 */
-      readonly hashSlots?: number;
       readonly uniqueIndexes: readonly NewInlineIndexSpec[];
       /** WITHOUT ROWID 表のときだけ: `uniqueIndexes` のうち主キーより先に作られる数 (`TableSchema.pkConstraintOrder`)。 */
       readonly pkConstraintOrder?: number;
@@ -382,16 +373,29 @@ export interface CursorOptions {
   readonly firstRows?: number;
   /** このカーソルが手元に持つ値の大きさの上限。多くの区間を同時に読む側が、全体の予算を区間の数で割って渡す。 */
   readonly pageBytes?: number;
+  /**
+   * 区間は表 tableId の `d/` の中にあり、読みたいのは `d | 表 | slot | kind | …` のキーだけ (kind 0 は行、ほかは同じ slot に置く
+   * 索引の項目)。カーソルは、ほかの kind のキーを読まずに飛ばしてよい。飛ばすとは限らないので、呼ぶ側も kind を確かめる
+   * (この指定を知らない実装は、区間の全部を返す)。
+   */
+  readonly only?: KindFilter;
+}
+
+/** 表の `d/` の中の、1 つの kind (行なら 0、索引の項目なら indexId)。 */
+export interface KindFilter {
+  readonly tableId: number;
+  readonly kind: number;
+  /**
+   * 最初から、slot ごとの、その kind の範囲に区切って読む (ほかの kind を 1 行も読まない代わりに、SQLite への文が slot ごとに
+   * 1 つ要る)。長いと分かっている走査が渡す: 続きのページと、表の全部を読む索引の作成。省けば、読み捨てが
+   * 上限 (SCAN_SKIP_BUDGET) を超えてから区切る。
+   */
+  readonly bounded?: boolean;
 }
 
 export interface SyncMvccReadable {
   get(key: Uint8Array, readTs: HlcBytes): Uint8Array | null;
   openCursor(span: KeySpan, readTs: HlcBytes, reverse?: boolean, opts?: CursorOptions): SyncKvCursor;
-  /**
-   * 区間にある鍵の数を、limit まで数える (値は読まない。消した行や、まだ見えない版の鍵も数えるので、上限である)。
-   * 多くの区間を読む前に、全体が小さいかを確かめるために使う。持たない実装では、いつも区間ごとに読む。
-   */
-  countUpTo?(span: KeySpan, limit: number): number;
 }
 
 /** Lane 1-B が具体的な判別共用体として定義し、Lane 1-A は不透明ペイロードとして運ぶ。 */
@@ -466,6 +470,27 @@ export interface CoprocessorReq<TPlan extends CoprocessorPlanBase = CoprocessorP
 }
 
 /**
+ * 点読取が、読んだ項目の指す行も一緒に読むための指定 (`batchGet` の follow)。宣言した主キーの索引の項目だけが当たる。
+ * 項目の値は `encodeRow([...鍵の値, rowid])` で、行のキーは rowid だけから決まるので、Region は表の定義を知らずに行を引ける。
+ */
+export interface KeyFollow {
+  readonly tableId: number;
+  readonly indexId: number;
+}
+
+/**
+ * follow を付けた 1 回の batchGet に渡すキーの数の上限。一緒に読んだ行は、次に行のキーを読む読取まで取引が持つ。持てる行の数には
+ * 上限がある (txn-client.ts の MAX_FOLLOWED_ROWS) ので、行を使う前に読み進める数を、これで抑える。超えた行は、読み直しになるだけ。
+ */
+export const FOLLOW_BATCH_KEYS = 512;
+
+/**
+ * 複数行 INSERT が順に使う rowid の 1 つ: 明示した値 (bigint。以後の採番の下限を上げる)、自動採番 (null)、
+ * slot を決めた自動採番 (number。allocateRowid の slot)。
+ */
+export type RowidStep = bigint | number | null;
+
+/**
  * 1 取引 (暗黙 autocommit / 明示 BEGIN..COMMIT 共通) のクライアントハンドル。
  * Lane 1-A が分散実装 (1PC/TxDO 2PC + Read-Intent + Write-Intent 解決 + 再ルーティング) を提供し、
  * Lane 1-B は自身の単体テストで軽量インメモリ実装を差し替えられる。
@@ -483,8 +508,23 @@ export interface TxnHandle {
    */
   scanKv(
     span: KeySpan,
-    /** pageRows: 途中で止まることの多い走査の、最初のページの行数 (`CoprocessorPlanBase.pageRows` と同じ)。 */
-    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean; pageRows?: number },
+    /**
+     * pageRows: 途中で止まることの多い走査の、最初のページの行数 (`CoprocessorPlanBase.pageRows` と同じ)。
+     * follow: 読んだ項目が宣言した主キーの索引のものなら、その指す行も同じ往復で読ませる (batchGet の follow と同じ規則: 行は
+     * 返り値に載らず、取引が持って、行のキーを読む次の読取に答える。行が項目と別の Region にあれば、その読取が読みに行く)。
+     * only: 表の `d/` の区間を読むときの、読みたい kind (行なら 0)。Region は、同じ区間に並ぶほかの kind (行と同じ slot に置く
+     * 索引の項目) を読まずに飛ばす。自分の未確定の書込は kind を問わず重なるので、呼ぶ側も kind を確かめる。
+     */
+    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean; pageRows?: number; follow?: KeyFollow; only?: KindFilter },
+  ): AsyncIterable<KvEntry>;
+  /**
+   * scanKv を、複数の区間 (昇順で互いに素) に続けて掛ける。答えは区間を順に (reverse なら後ろから) scanKv したものと同じで、1 つの
+   * Region へは 1 回の RPC で済む。slot ごとに分かれた区間 (64 個) を、区間の数だけ直列に往復せずに読むためにある。
+   * 持たない実装では、呼ぶ側が scanKv を区間ごとに呼ぶ (operators.ts の scanSpans)。
+   */
+  scanKvSpans?(
+    spans: readonly KeySpan[],
+    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean; pageRows?: number; follow?: KeyFollow; only?: KindFilter },
   ): AsyncIterable<KvEntry>;
 
   /**
@@ -504,8 +544,17 @@ export interface TxnHandle {
   /**
    * 複数キーの点読取を Region ごとに束ねて一括取得する (RYOW 反映・ReadSpan 登録・入力順保持)。
    * 返り値の i 番目は `keys[i]` の値 (なければ null)。重複キーはそれぞれの位置に同じ値を返す。
+   *
+   * `follow` を渡すと、宣言した主キーの索引の項目を読んだ Region が、その項目の指す行も同じ時刻で読んで返す (行がその Region に
+   * あるとき)。行は返り値には載らない: 取引が項目と同じように覚え、行のキーも読取集合に載せるので、続けて行のキーを読む呼出は
+   * RPC を送らずに答えを得る。行が別の Region にあれば、その呼出が今までどおり読みに行く (答えは同じで、往復が 1 つ増える)。
+   *
+   * `sizes` は、読む前に分かっている値の大きさ (`keys` と同じ並び。TOAST のチャンク)。RPC の分け方だけに使い、答えには関わらない。
    */
-  batchGet(keys: readonly Uint8Array[], opts?: { recordReadSpan?: boolean }): Promise<(Uint8Array | null)[]>;
+  batchGet(
+    keys: readonly Uint8Array[],
+    opts?: { recordReadSpan?: boolean; follow?: KeyFollow; sizes?: readonly number[] },
+  ): Promise<(Uint8Array | null)[]>;
 
   /** 自身の未確定書込バッファに未適用の変更があるか。 */
   hasStagedWrites(): boolean;
@@ -523,8 +572,6 @@ export interface TxnHandle {
   recordReads?(spans: readonly KeySpan[], lastRowAt?: "start" | "end"): void;
   /** TOAST オーバーフロー用の 16 バイト一意 ID を決定的 Runtime から発番する (Q11)。 */
   newBlobId?(): Uint8Array;
-  /** 表 `tableId` のいずれかの `slot16` が Region 境界で割れているか (敵対的 mid-slot16 分割検出、Q11)。 */
-  hasMidSlotBoundary?(tableId: number): boolean;
 
   /** 書込バッファへ put/delete を積む (COMMIT 時に 1PC または TxDO 2PC で原子適用)。 */
   stageWrites(ops: readonly WriteOp[]): void;
@@ -549,13 +596,16 @@ export interface TxnHandle {
    */
   stageDdl(ddlOp: CatalogDdlMutation, boundEpoch?: number): Promise<CatalogSnapshot>;
 
-  /** hidden_rowid / INTEGER PRIMARY KEY 自動採番用の単調一意 int64 を割り当てる。 */
-  allocateRowid(tableId: number): Promise<bigint>;
+  /**
+   * hidden_rowid / INTEGER PRIMARY KEY 自動採番用の単調一意 int64 を割り当てる。
+   * 主キーを宣言した rowid の表 (key.ts の placesRowsByRowid) では、rowid は `seq * slot の数 + slot` で、slot は鍵の項目を置く
+   * slot (鍵の先頭の列のハッシュ) を渡す。seq が単調に増えるので、rowid の順は挿入の順のままである。
+   */
+  allocateRowid(tableId: number, slot?: number): Promise<bigint>;
   /**
    * 複数行 INSERT の事前一括空き確認用: 予約範囲を消費せずに後続の自動採番候補の `d/` キー列を返す。
-   * `steps` の各要素は `null` (自動採番 1 件) または明示 IPK 値 (`maxWrittenRowid` の下限更新)。
    */
-  peekRowidKeys?(tableId: number, steps: readonly (bigint | null)[]): Promise<Uint8Array[]>;
+  peekRowidKeys?(tableId: number, steps: readonly RowidStep[]): Promise<Uint8Array[]>;
 
   /**
    * 未確定書込を 1PC または TxDO 2PC で原子コミットする。

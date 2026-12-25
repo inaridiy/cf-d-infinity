@@ -23,6 +23,13 @@ export const LEASE_MS = 40;
 
 // ローカル索引は主キーの先頭列で始まる。主キーを (g, id) にすると、主キー走査と区別できる索引 (g, a) を作れる。
 const TABLE = "CREATE TABLE t (g INTEGER, id INTEGER, a INTEGER, b TEXT, PRIMARY KEY (g, id)) WITHOUT ROWID";
+/**
+ * 同じ列で、主キーを宣言した rowid の表。行の鍵は隠し rowid で、主キー (g, id) は索引の項目にある (行と同じ slot に置かれる)。
+ * 索引 (g, a) は、行の鍵で始まらないのでグローバルになる。
+ */
+export const ROWID_TABLE = "CREATE TABLE t (g INTEGER, id INTEGER, a INTEGER, b TEXT, PRIMARY KEY (g, id))";
+/** TOAST になる大きさ (列のしきい値 64 KiB を超える)。 */
+const BIG = 66_000;
 export const CREATE: Record<Kind, string> = { global: "CREATE INDEX ia ON t (a)", local: "CREATE INDEX ia ON t (g, a)" };
 export const INDEX_PLAN = /t\.ia\[|idx:ia/;
 export const pk = (id: number) => `g = ${id % 8} AND id = ${id}`;
@@ -58,8 +65,8 @@ export function wrapped(c: Cluster, around: Around) {
   c.workers.push(cache);
   return new DistributedTxnClient({ runtime: c.rt, rpc, meta, tx: c.txRpc, cache, faults: c.faults });
 }
-export async function seedRows(engine: SqlEngine, n: number) {
-  await engine.run(TABLE);
+export async function seedRows(engine: SqlEngine, n: number, table = TABLE) {
+  await engine.run(table);
   await engine.run(`INSERT INTO t VALUES ${Array.from({ length: n }, (_, i) => `(${(i + 1) % 8}, ${i + 1}, ${(i + 1) * 10}, 'r')`).join(", ")}`);
 }
 
@@ -125,6 +132,11 @@ export class Workload {
     private readonly indexes: readonly string[] = ["ia"],
     private readonly newEngine = () => worker(c),
     private readonly hooks?: WorkloadHooks,
+    /**
+     * 表 t が ROWID_TABLE。INSERT の半分は rowid を明示し (行が項目と別の slot に入る)、b の書き換えの一部は 64 KiB を超える値に
+     * する。主キーの移動 (move) は、どちらの表でも流れている: この表では、項目だけが新しい slot へ移る。
+     */
+    private readonly declaredKey = false,
   ) {}
   private state(): SchemaState | "none" {
     const job = this.c.meta.activeOnlineDdl();
@@ -141,11 +153,15 @@ export class Workload {
     switch (rng.int(0, 7)) {
       case 0: {
         const fresh = this.nextId++;
+        if (this.declaredKey && rng.bool(0.5))
+          // 明示する rowid は、大きい方から下げていく: 自動採番は明示した最大の値の次から続くので、増やしていくと重なる。
+          return ["insert rowid", [`INSERT INTO t(rowid, g, id, a, b) VALUES (${9_000_000_000_000_000 - fresh * 1_000}, ${fresh % 8}, ${fresh}, ${a}, 'n')`]];
         return ["insert", [`INSERT INTO t(g, id, a, b) VALUES (${fresh % 8}, ${fresh}, ${a}, 'n')`]];
       }
       case 1:
         return ["update a", [`UPDATE t SET a = ${a} WHERE ${pk(id)}`]];
       case 2:
+        if (this.declaredKey && rng.bool(0.15)) return ["update big", [`UPDATE t SET b = '${String.fromCharCode(97 + (a % 26)).repeat(BIG + a)}' WHERE ${pk(id)}`]];
         return ["update b", [`UPDATE t SET b = 'b${a}' WHERE ${pk(id)}`]];
       case 3:
         return ["delete", [`DELETE FROM t WHERE ${pk(id)}`]];
