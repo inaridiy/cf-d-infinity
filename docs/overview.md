@@ -82,7 +82,8 @@ instead of guessing. A remote timestamp more than 10 minutes ahead of the local 
 
 Transactions are serializable. When clock skew stays within the window above, they are also ordered consistently with
 real time (`strictExternalOrder` in the Q2 model). The SQL surface supports `BEGIN` (`DEFERRED`, `IMMEDIATE`,
-`EXCLUSIVE`), `COMMIT`, `ROLLBACK` and savepoints, across any number of Regions.
+`EXCLUSIVE`), `COMMIT`, `ROLLBACK` and savepoints, across any number of Regions. As in SQLite,
+a `SAVEPOINT` outside a transaction opens one, and releasing it commits.
 
 - **Reads** see a snapshot at the transaction's read timestamp and take no locks. The Worker remembers every span it
   read, including empty ranges.
