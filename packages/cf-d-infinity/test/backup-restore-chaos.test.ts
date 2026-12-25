@@ -508,10 +508,10 @@ describe("書込・Split・オンライン DDL・DROP TABLE・再起動・応答
 
 // 故障スイッチを入れると、同じ検査が違反を出す。どの種で出るかは決まっているので、最初に出た種で止める。
 // 残りのスイッチ (採番を先に読む、カタログを後で読む、版を確かめない、など) は、決まった境目への割り込みが要るので、
-// q12-backup-restore-replays.test.ts の再生で確かめる。
+// q12-backup-restore-replays.test.ts の再生で確かめる。ownClockOnly も再生だけにした。確定を見ていない Worker が進行役になり、かつ
+// 時計の遅れた Region を起点にしたときだけ現れ、文の往復が減ってからは 36 個の seed のうち 2 個でしか出ない。
 const CONTROLS = (process.env.BACKUP_FAULTS?.split(",") ?? [
   "pinIgnoresIntent",
-  "ownClockOnly",
   "writeOnlyIndexAsPublic",
   "unscopedPartPath",
   "unconditionalManifest",

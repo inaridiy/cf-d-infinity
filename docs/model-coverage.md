@@ -254,7 +254,7 @@ load. These are not replays of a counterexample. They confirm that a randomized 
 | `distributed-sql-concurrent` | `readThroughIntent`, `refreshIgnoresIntent`, `noReadIntent`, `noEmptyCheck` |
 | `known-input-units` | `retryUnknownCommit` |
 | `key-order-serial` (reads in primary-key order that stop at `LIMIT`, replayed in commit order against SQLite) | `keyOrderReadsUnrecorded`, `keyOrderReadsShort` |
-| `backup-restore-chaos` | `pinIgnoresIntent`, `ownClockOnly`, `writeOnlyIndexAsPublic`, `unscopedPartPath`, `unconditionalManifest`, `restoreDropsCounter`, `routesBeforeHydration` |
+| `backup-restore-chaos` | `pinIgnoresIntent`, `writeOnlyIndexAsPublic`, `unscopedPartPath`, `unconditionalManifest`, `restoreDropsCounter`, `routesBeforeHydration` |
 | `elle-kv` | `skipUncertaintyRefresh`, `hlcAheadOfWall`, `refreshIgnoresIntent`, `refreshNoClock` (also while the schema of another table keeps changing) |
 
 `windowIgnoresLogical` and `windowLatestOnly` show only when the skew is close to the window's width, so they are
