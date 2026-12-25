@@ -1171,6 +1171,7 @@ export function bindSingleSelect(
       bound = it.star.expr;
     } else {
       bound = bindExpr(it.exprNode!, fromScope, activeState, {
+        aggPlace: true,
         allowAgg: true,
         aggCollector,
         windowCollector,
@@ -1222,6 +1223,7 @@ export function bindSingleSelect(
   const rawHaving =
     havingClause
       ? bindExpr(havingClause.expr, clauseScope, activeState, {
+          aggPlace: true,
           allowAgg: true,
           aggCollector,
           ftsCollector,
@@ -1237,7 +1239,7 @@ export function bindSingleSelect(
           windowCollector,
           ftsCollector,
           isAggQuery,
-          orderByTerm: true,
+          aggPlace: true,
         }),
       )
     : undefined;
