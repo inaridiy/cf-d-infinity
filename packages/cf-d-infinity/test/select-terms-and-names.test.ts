@@ -49,6 +49,40 @@ describe("項・名前・IN の規則は SQLite と同じ", () => {
       );
     }));
 
+  it("ORDER BY の名前は、* で展開した列にも結果列の名前として当たる", () =>
+    world(2, async (w) => {
+      await w.checkAll([
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, c, k)",
+        "CREATE TABLE q (id INTEGER PRIMARY KEY, c, k)",
+        "INSERT INTO p VALUES (1, 5, 1), (2, 4, 1), (3, 3, 2)",
+        "INSERT INTO q VALUES (1, 1, 7), (2, 2, 8), (3, 3, 9)",
+        // 両方の表にある名前でも、結果列に出ていれば先のものを指す。
+        "SELECT p.*, q.id AS qid FROM p JOIN q ON p.id = q.id ORDER BY c",
+        "SELECT p.*, q.id AS qid FROM p JOIN q ON p.id = q.id ORDER BY (C) COLLATE NOCASE DESC, id",
+        "SELECT * FROM p JOIN q ON p.id = q.id ORDER BY c",
+        "SELECT q.*, p.c FROM p JOIN q ON p.id = q.id ORDER BY c",
+        "SELECT DISTINCT p.* FROM p JOIN q ON p.id = q.id ORDER BY c",
+        "WITH n AS (SELECT p.* FROM p) SELECT n.*, q.k AS qk FROM n LEFT JOIN q ON q.id = n.id ORDER BY c, id DESC",
+        // * の列と同じ名前の別名は、先に書いたほうが当たる。
+        "SELECT *, -c AS c FROM p ORDER BY c",
+        "SELECT -c AS c, * FROM p ORDER BY c",
+        "SELECT *, -c AS c FROM p ORDER BY c + 0",
+        "SELECT p.* FROM p JOIN q ON p.id = q.id UNION SELECT q.* FROM p JOIN q ON p.id = q.id ORDER BY c, id",
+        "SELECT p.c, p.id, q.c FROM p JOIN q ON p.id = q.id UNION ALL SELECT p.* FROM p JOIN q ON p.id = q.id ORDER BY k, 1, 2",
+        "SELECT *, -c AS c FROM p UNION ALL SELECT *, c FROM q ORDER BY c, id",
+        "SELECT k, group_concat(c) FROM (SELECT p.*, q.c AS qc FROM p JOIN q ON p.id = q.id ORDER BY c) GROUP BY k ORDER BY k",
+      ]);
+      await w.checkAll(
+        [
+          "SELECT p.*, q.id AS qid FROM p JOIN q ON p.id = q.id ORDER BY c + 0",
+          "SELECT p.c, q.id FROM p JOIN q ON p.id = q.id ORDER BY c",
+          "SELECT p.*, q.id AS qid FROM p JOIN q ON p.id = q.id GROUP BY k",
+          "SELECT p.*, q.id AS qid FROM p JOIN q ON p.id = q.id WHERE c > 3",
+        ],
+        { errorText: true },
+      );
+    }));
+
   it("CTE と表の名前", () =>
     world(2, async (w) => {
       await w.checkAll([

@@ -1197,11 +1197,11 @@ export function bindSingleSelect(
     while (bare.kind === "collate") bare = bare.expr;
     const renamed = bare !== bound && bare.kind === "col" && it.exprNode !== undefined && it.explicitAlias === undefined;
     projSchema.push(renamed ? { ...col, derivedName: resultColumnName(bareTerm(it.exprNode!).term, bare, fromScope) } : col);
+    // ORDER BY から見える名前。SQLite は `*` を展開した列にも、`AS` で付けた名前と同じ印を付ける。
+    const named = it.star ? it.outputName : it.explicitAlias;
+    if (named !== undefined && !aliasMap.has(asciiFold(named))) aliasMap.set(asciiFold(named), idx);
     if (it.explicitAlias === undefined) continue;
-    const foldedOut = asciiFold(it.explicitAlias);
-    if (aliasMap.has(foldedOut)) continue;
-    aliasMap.set(foldedOut, idx);
-    aliases.get(foldedOut)!.bound = bound;
+    aliases.get(asciiFold(it.explicitAlias))!.bound ??= bound;
   }
 
   // 集約の問い合わせかどうかは、列の中の集約の持ち主で決まる。列に書いた集約が外側の問い合わせのものなら、この段は集約しない。
@@ -1214,9 +1214,7 @@ export function bindSingleSelect(
     const aggregates = [...aggCollector.aggregates];
     arms.push({
       exprs: [...rawProjExprs],
-      aliases: new Map(
-        expandedItems.flatMap((it, i) => (it.explicitAlias ? [[asciiFold(it.explicitAlias), i] as const] : [])).reverse(),
-      ),
+      aliases: aliasMap,
       bindTerm: (e) => bindExpr(e, fromScope, activeState, { allowAgg: isAggQuery, aggCollector: { aggregates }, isAggQuery }),
     });
   }

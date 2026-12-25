@@ -1108,6 +1108,8 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
     return this.writeLog.length + this.ddlLog.length;
   }
 
+  releaseSavepoint(): void {}
+
   rollbackToSavepoint(marker: number): void {
     if (marker < 0 || marker > this.writeLog.length + this.ddlLog.length) {
       throw new RangeError(`invalid savepoint marker: ${marker}`);

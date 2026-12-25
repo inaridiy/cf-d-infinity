@@ -171,7 +171,12 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   D1, delete the children yourself in the same `batch()`. `PRAGMA foreign_key_check` lists rows without a parent.
 - **Row order.** Without `ORDER BY`, rows come back in no useful order, even from a small table on one Region: rows are
   spread by a hash of the primary key so that sequential keys do not pile up at one end of the key space. SQLite makes
-  no promise here either, but in practice returns rowid order, and code sometimes relies on it. Write the `ORDER BY`.
+  no promise here either, but in practice returns rowid order, and code sometimes relies on it. Write the `ORDER BY`. This
+  includes `LIMIT 1` (Drizzle's `findFirst()` returns some matching row, not the oldest), the lists that
+  `json_group_array` and `group_concat` build, and so the related rows that Drizzle's `with:` returns: give the relation
+  an `orderBy`.
+- **`DROP COLUMN` hides the values, it does not erase them.** They stay in storage until each row is next updated or
+  deleted. To erase them, run `UPDATE t SET a = a` over the table as well.
 - **Resource limits.** One commit's writes to one Region may be up to 16 MiB (multi-part WAL), a single TEXT/BLOB
   column up to 12 MiB (co-located TOAST), and an index key up to 64 KiB. One row-holding operator (hash aggregate,
   top-N, window, `RETURNING`) may use 32 MiB. A distributed query result may be 24 MiB.

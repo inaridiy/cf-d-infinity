@@ -399,7 +399,10 @@ export class SqlEngine {
         if (idx < 0) throw new SqlError(`no such savepoint: ${stmt.name}`);
         // 失敗したときの扱いも COMMIT と同じで、取引は巻き戻って終わっている。
         if (idx === 0 && this.openedBySavepoint) await this.commit();
-        else this.savepoints.length = idx;
+        else {
+          this.activeTxn.releaseSavepoint(this.savepoints[idx]!.marker);
+          this.savepoints.length = idx;
+        }
         return { columns: [], rows: [] };
       }
 
