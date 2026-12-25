@@ -252,7 +252,8 @@ export function parseNumberLiteralText(rawText: string, negated = false): SqlVal
     const u = BigInt("0x" + hex);
     const signed = BigInt.asIntN(64, u);
     if (!negated) return sqlInt(signed);
-    if (signed === INT64_MIN) return sqlReal(9223372036854775808.0);
+    // 10 進と違い、SQLite は符号を反転できない 16 進を REAL にせず拒む。
+    if (signed === INT64_MIN) throw new SqlError(`hex literal too big: -${rawText}`);
     return sqlInt(-signed);
   }
   const hasFloatMarker =

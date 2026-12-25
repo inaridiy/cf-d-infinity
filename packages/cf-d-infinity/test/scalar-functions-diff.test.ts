@@ -74,12 +74,12 @@ describe("式の評価が SQLite と一致する", () => {
       }),
     );
 
-  it("SQLite が拒む引数は、同じ文面で拒む", async () => {
+  it("SQLite が拒む引数と数の書き方は、同じ文面で拒む", async () => {
     const cluster = new SimCluster<V2CoprocessorPlan>({ seed: 1, regions: 1, coprocessorRunner: runV2Coprocessor });
     const engine = new SqlEngine(cluster.client);
     const oracle = new SqliteOracle();
     try {
-      for (const e of ["concat()", "concat_ws(',')", "iif(1)", "likelihood(1)", "likelihood(1, 2)", "likelihood(1, 1.5)", "floor()", "pow(1)", "log(1, 2, 3)"]) {
+      for (const e of ["concat()", "concat_ws(',')", "iif(1)", "likelihood(1)", "likelihood(1, 2)", "likelihood(1, 1.5)", "floor()", "pow(1)", "log(1, 2, 3)", "-0x8000000000000000", "-0x08000000000000000"]) {
         let message = "";
         try {
           oracle.run(`SELECT ${e}`);
