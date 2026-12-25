@@ -49,6 +49,7 @@ import {
   someExpr,
   type BoundExpr,
 } from "./expr-ir";
+import { bindFtsContent, isExternalContent, scanFtsContent } from "./fts-content";
 import { bindWithClause } from "./binder-cte";
 import { indexVisibleToQueries } from "./index-states";
 import { JSON_EACH_COLUMNS, JSON_EACH_ROWID, JSON_EACH_VISIBLE_COLUMNS, JSON_TABLE_FUNCS } from "./json";
@@ -266,7 +267,7 @@ export function bindFromItem(
     state.names?.table(source.type === "member_expr" ? source.property : source, tableId);
     const ftsSourceId = plan.table.fts ? state.allocFtsSourceId() : undefined;
     if (ftsSourceId !== undefined) {
-      plan = { ...plan, ftsSourceId };
+      plan = { ...plan, ftsSourceId, ...(isExternalContent(plan.table) ? { ftsReadColumns: new Set<number>() } : {}) };
     }
     let ftsColCursor = 0;
     for (let idx = 0; idx < plan.columns.length; idx++) {
@@ -291,6 +292,7 @@ export function bindFromItem(
         affinity: sc.affinity,
         collation: sc.collation,
         ...(ftsSourceId !== undefined ? { ftsSourceId, ftsColumnIndex } : {}),
+        ...(plan.ftsReadColumns ? { ftsReadColumns: plan.ftsReadColumns } : {}),
       });
     }
     if (ftsSourceId !== undefined) {
@@ -973,11 +975,12 @@ export function bindSingleSelect(
   }
 
   // 1. FROM
+  const outerAggregates: string[] = [];
   let plan: LogicalPlan;
   let fromScope: BindScope;
   if (fromClause) {
     if (tableCount(fromClause.expr) > MAX_JOIN_TABLES) throw new SqlError(`at most ${MAX_JOIN_TABLES} tables in a join`);
-    const fromRes = bindFromItem(fromClause.expr, activeState, outerScopes, { rightJoins: hasRightJoin(fromClause.expr), aliases });
+    const fromRes = bindFromItem(fromClause.expr, activeState, outerScopes, { rightJoins: hasRightJoin(fromClause.expr), aliases, outerAggregates });
     plan = fromRes.plan;
     fromScope = fromRes.scope;
   } else {
@@ -990,15 +993,6 @@ export function bindSingleSelect(
   // 2. WHERE (集約禁止・トップレベル AND の FTS5 MATCH を抽出)
   const ftsCollector = new FtsCollector();
   if (whereClause) {
-    if (astContainsAggregate(whereClause.expr)) {
-      // 外側の列だけを引数に持つ集約 (外側の問い合わせの集約) なら bindExpr が UnsupportedError を投げる。
-      try {
-        bindExpr(whereClause.expr, clauseScope, activeState, { allowAgg: false, ftsCollector });
-      } catch (e) {
-        if (e instanceof UnsupportedError) throw e;
-      }
-      throw new SqlError("misuse of aggregate in WHERE clause");
-    }
     const splitTopAnd = (n: Node, out: Node[]): void => {
       let cur = n;
       while (cur.type === "paren_expr" && cur.expr.type !== "select_stmt" && cur.expr.type !== "compound_select_stmt" && cur.expr.type !== "list_expr") {
@@ -1074,7 +1068,7 @@ export function bindSingleSelect(
           }
         }
       }
-      residualPreds.push(bindExpr(cNode, clauseScope, activeState, { allowAgg: false, ftsCollector }));
+      residualPreds.push(bindExpr(cNode, clauseScope, activeState, { allowAgg: false, outerAggregates, ftsCollector }));
     }
     if (residualPreds.length > 0) {
       const pred = residualPreds.reduce((acc, cur) => ({ kind: "binary", op: "AND", left: acc, right: cur }));
@@ -1125,11 +1119,6 @@ export function bindSingleSelect(
     }
   }
 
-  const isAggQuery =
-    Boolean(groupByClause) ||
-    Boolean(havingClause) ||
-    expandedItems.some((it) => it.exprNode !== undefined && astContainsAggregate(it.exprNode));
-
   // 窓関数は SELECT の出力式と ORDER BY だけに書ける。名前付き窓は使われなくても検査する。
   const namedWindows = collectNamedWindows(windowClause);
   const hasWindowCall =
@@ -1142,7 +1131,7 @@ export function bindSingleSelect(
   // 4. GROUP BY バインド (集約クエリのみ)
   const groupByExprs: BoundExpr[] = [];
   const groupCollations: Collation[] = [];
-  if (isAggQuery && groupByClause) {
+  if (groupByClause) {
     for (const [i, gNode] of (groupByClause.columns.items as Node[]).entries()) {
       if (astContainsAggregate(gNode)) {
         throw new SqlError("aggregate functions are not allowed in GROUP BY");
@@ -1170,7 +1159,7 @@ export function bindSingleSelect(
   }
 
   // 5. SELECT / HAVING / ORDER BY 式を単一 `bindExpr` でバインド
-  const aggCollector: AggCollector | undefined = isAggQuery ? { aggregates: [] } : undefined;
+  const aggCollector: AggCollector = { aggregates: [] };
   const rawProjExprs: BoundExpr[] = [];
   const projSchema: OutputColumn[] = [];
   const aliasMap = new Map<string, number>();
@@ -1182,11 +1171,11 @@ export function bindSingleSelect(
       bound = it.star.expr;
     } else {
       bound = bindExpr(it.exprNode!, fromScope, activeState, {
-        allowAgg: isAggQuery,
+        allowAgg: true,
         aggCollector,
         windowCollector,
         ftsCollector,
-        isAggQuery,
+        isAggQuery: Boolean(groupByClause),
       });
     }
     rawProjExprs.push(bound);
@@ -1213,8 +1202,14 @@ export function bindSingleSelect(
     aliases.get(foldedOut)!.bound = bound;
   }
 
+  // 集約の問い合わせかどうかは、列の中の集約の持ち主で決まる。列に書いた集約が外側の問い合わせのものなら、この段は集約しない。
+  // 列の副問い合わせに書いた集約が、この段のものになることもある。
+  const isAggQuery = Boolean(groupByClause) || aggCollector.aggregates.length > 0;
+  if (havingClause && !isAggQuery) throw new SqlError("HAVING clause on a non-aggregate query");
+  if (!isAggQuery && outerAggregates.length > 0) throw new SqlError(`misuse of aggregate: ${outerAggregates[0]}()`);
+
   if (arms) {
-    const aggregates = aggCollector ? [...aggCollector.aggregates] : [];
+    const aggregates = [...aggCollector.aggregates];
     arms.push({
       exprs: [...rawProjExprs],
       aliases: new Map(
@@ -1225,7 +1220,7 @@ export function bindSingleSelect(
   }
 
   const rawHaving =
-    isAggQuery && havingClause
+    havingClause
       ? bindExpr(havingClause.expr, clauseScope, activeState, {
           allowAgg: true,
           aggCollector,
@@ -1242,6 +1237,7 @@ export function bindSingleSelect(
           windowCollector,
           ftsCollector,
           isAggQuery,
+          orderByTerm: true,
         }),
       )
     : undefined;
@@ -1249,7 +1245,7 @@ export function bindSingleSelect(
   // 5b. FTS5 MATCH / スコア列 (`bm25()` / `rank`) を各 scan に差し込み、JOIN 各段と全式をリマップ
   let resolvedHaving = rawHaving;
   let resolvedOrderSpecs = rawOrderSpecs;
-  if (ftsCollector.hasAny()) {
+  if (ftsCollector.hasAny() || scansExternalContent(plan)) {
     if (isAggQuery && ftsCollector.usedBm25) {
       throw new SqlError("unable to use function bm25 in the requested context");
     }
@@ -1297,8 +1293,9 @@ export function bindSingleSelect(
         const scores = ftsCollector.scoresFor(p.ftsSourceId);
         const colMap = Array.from({ length: p.columns.length }, (_, i) => i);
         const scoreToCol = new Map<number, number>();
+        const content = isExternalContent(p.table) ? bindFtsContent(p.table, activeState) : undefined;
         if (matches.length === 0 && scores.length === 0) {
-          return { plan: p, colMap, scoreToCol };
+          return { plan: content ? scanFtsContent(p, content) : p, colMap, scoreToCol };
         }
         const extraCols: ScanColumnSpec[] = [];
         const extraSchema: OutputColumn[] = [];
@@ -1324,13 +1321,14 @@ export function bindSingleSelect(
           });
           scoreToCol.set(scoreIdx, base + k);
         }
+        const scan: Extract<LogicalPlan, { kind: "scan" }> = {
+          ...p,
+          columns: [...p.columns, ...extraCols],
+          schema: [...p.schema, ...extraSchema],
+          ...(matches.length > 0 ? { ftsMatches: matches } : {}),
+        };
         return {
-          plan: {
-            ...p,
-            columns: [...p.columns, ...extraCols],
-            schema: [...p.schema, ...extraSchema],
-            ...(matches.length > 0 ? { ftsMatches: matches } : {}),
-          },
+          plan: !content ? scan : matches.length > 0 ? { ...scan, ftsContent: content } : scanFtsContent(scan, content),
           colMap,
           scoreToCol,
         };
@@ -1397,10 +1395,8 @@ export function bindSingleSelect(
     plan = root.plan;
     const remapRoot = (e: BoundExpr) => remapExprWith(e, 0, root.colMap, root.scoreToCol);
     for (let i = 0; i < groupByExprs.length; i++) groupByExprs[i] = remapRoot(groupByExprs[i]!);
-    if (aggCollector) {
-      for (let i = 0; i < aggCollector.aggregates.length; i++) {
-        aggCollector.aggregates[i] = mapAggCallExprs(aggCollector.aggregates[i]!, remapRoot);
-      }
+    for (let i = 0; i < aggCollector.aggregates.length; i++) {
+      aggCollector.aggregates[i] = mapAggCallExprs(aggCollector.aggregates[i]!, remapRoot);
     }
     for (let i = 0; i < rawProjExprs.length; i++) rawProjExprs[i] = remapRoot(rawProjExprs[i]!);
     if (resolvedHaving) resolvedHaving = remapRoot(resolvedHaving);
@@ -1417,7 +1413,7 @@ export function bindSingleSelect(
   }
 
   // 6. 集約クエリなら後段リライトパスで `LogicalAggregate` ノードを構築
-  if (isAggQuery && aggCollector) {
+  if (isAggQuery) {
     const aggCount = aggCollector.aggregates.length;
     const bareExprs: BoundExpr[] = [];
     const rewrite = (e: BoundExpr) =>
@@ -1478,6 +1474,13 @@ export function bindSingleSelect(
   );
 }
 
+/** FROM に外部コンテンツ表の走査があるか。副問い合わせの中は、その問い合わせの束縛が受け持つ。 */
+function scansExternalContent(p: LogicalPlan): boolean {
+  if (p.kind === "scan") return isExternalContent(p.table);
+  if (p.kind === "join") return scansExternalContent(p.left) || scansExternalContent(p.right);
+  return p.kind === "filter" && scansExternalContent(p.input);
+}
+
 function isWindowPlaceholder(e: BoundExpr): boolean {
   return e.kind === "col" && (e.outerDepth ?? 0) === 0 && isWindowRefIndex(e.index);
 }
@@ -1524,5 +1527,11 @@ function attachWindowNode(
 /** `BindState` に渡すクエリバインドフック。 */
 export const QUERY_BINDER_HOOKS: QueryBinderHooks = {
   bindQueryNode,
-  bindTableRefToScan,
+  bindInTable(ref, alias, state, outerScopes) {
+    const plan = bindTableRefToScan(ref, alias, state, outerScopes);
+    if (plan.kind !== "scan" || plan.table.rowidMode !== "hidden_rowid") return plan;
+    const columns = plan.columns.filter((c) => !c.isRowid);
+    const scan = { ...plan, columns, schema: plan.schema.filter((_, i) => !plan.columns[i]!.isRowid) };
+    return isExternalContent(plan.table) ? scanFtsContent(scan, bindFtsContent(plan.table, state)) : scan;
+  },
 };

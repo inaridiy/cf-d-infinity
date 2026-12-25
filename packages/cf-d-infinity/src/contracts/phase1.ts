@@ -136,13 +136,22 @@ export interface IndexSchema {
 }
 
 export interface FtsTableSpec {
-  readonly tokenizer: "unicode61" | "trigram";
+  /** `tokenize=` の語の並び。空なら unicode61。以前のカタログの表には無く、その表は下の 3 つで決まる。 */
+  readonly tokenize?: readonly string[];
+  readonly tokenizer?: "unicode61" | "trigram";
   /** unicode61 用: 0 = 保持、1 = 除去 (既定 1)。 */
   readonly removeDiacritics?: 0 | 1;
   /** trigram 用: 0 = 大文字小文字を畳み込む (既定 0)、1 = 区別。 */
   readonly caseSensitive?: 0 | 1;
   /** `TableSchema.columns` の各列が索引対象か (UNINDEXED は false)。 */
   readonly indexedColumns: readonly boolean[];
+  /**
+   * 列の値をこの表に持たない FTS5 表 (`content=`)。列は、読むたびに `table` の `rowid` 列で引く。`table` が "" なら
+   * contentless で、列は常に NULL。名前は SQLite と同じく、作った時に確かめず、使う時に解決する。
+   */
+  readonly content?: { readonly table: string; readonly rowid: string };
+  /** contentless_delete=1。行ごとの語の一覧 (`f/` の 0x04) を持ち、元の値が無くても索引から消せる。 */
+  readonly contentlessDelete?: true;
 }
 
 export interface TableSchema {
@@ -264,6 +273,13 @@ export type CatalogDdlMutation =
       readonly kind: "drop_table";
       readonly name: string;
       readonly ifExists: boolean;
+    }
+  | {
+      /** 定義はそのままに、中身だけを空の新しい表 (新しい tableId) に替える。FTS5 の rebuild と delete-all が使う。 */
+      readonly kind: "renew_table";
+      readonly name: string;
+      /** 替える前の tableId。違えば、束縛の後に作り直された別の表なので断る。 */
+      readonly tableId: number;
     }
   | {
       readonly kind: "rename_table";

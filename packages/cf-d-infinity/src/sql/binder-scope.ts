@@ -30,10 +30,11 @@ import {
   exprCollation,
   exprCollationInfo,
   exprEquals,
-  forEachExpr,
   exprHasOuterRef,
   aggAcceptsArgCount,
   aggCallExprs,
+  mapAggCallExprs,
+  mapExpr,
   aggFuncOf,
   isAggregateFuncName,
   someExpr,
@@ -68,7 +69,7 @@ import {
   rowValueMisused,
   scalarSubquery,
 } from "./binder-row-values";
-import { WINDOW_REF_BASE, bindWindowCall, isWindowOnlyFunc, isWindowRefIndex, type WindowCollector } from "./binder-window";
+import { WINDOW_REF_BASE, astContainsWindow, bindWindowCall, isWindowOnlyFunc, isWindowRefIndex, type WindowCollector } from "./binder-window";
 
 /** FTS5 スコア疑似列プレースホルダの基準 index。集約 (-(i+1)) と窓 (<= -1e9) の両方と非重複。 */
 export const FTS_REF_BASE = -500_000_000;
@@ -601,6 +602,8 @@ export interface ScopeColumn {
   readonly ftsSourceId?: number;
   /** FTS5 表のユーザ列の 0 始まり列位置。 */
   readonly ftsColumnIndex?: number;
+  /** 外部コンテンツ表の列: 文が値を読む列の記録先 (scan の `ftsReadColumns` と同じもの)。 */
+  readonly ftsReadColumns?: Set<number>;
   /** `LEFT JOIN` 右側の NULL 補完対象なら true (`WHERE ... MATCH` を拒否)。 */
   readonly nullableFromOuterJoin?: boolean;
   /** USING / NATURAL で左の同じ名前の列と 1 つになった列。値は、修飾のない名前がどちらの列になるか (`mergedColumns`)。 */
@@ -626,6 +629,17 @@ export interface BindScope {
    * 見え、同じ段の列と rowid の次、外の段の列より先に当たる (SQLite の lookupName)。SELECT の列どうしからは見えない。
    */
   readonly aliases?: ReadonlyMap<string, SelectAlias>;
+  /**
+   * 副問い合わせから見た外側の段だけが持つ。その段の集約の登録先。副問い合わせの中の集約が、この段の列だけを引数に持つとき、
+   * ここへ入る。集約を書けない場所 (WHERE など) に書いた副問い合わせからは見えない (`subqueryScopes`)。
+   */
+  readonly aggregates?: AggCollector;
+}
+
+/** `scope` の式の中に書いた副問い合わせの、外側の段 (内から順)。 */
+export function subqueryScopes(scope: BindScope, opts: BindExprOptions): BindScope[] {
+  const { aggregates: _, ...own } = scope;
+  return [{ ...own, ...(opts.allowAgg && opts.aggCollector ? { aggregates: opts.aggCollector } : {}) }, ...scope.outerScopes];
 }
 
 export interface SelectAlias {
@@ -641,22 +655,15 @@ export interface QueryBinderHooks {
     state: BindState,
     outerScopes: readonly BindScope[],
   ) => LogicalPlan;
-  readonly bindTableRefToScan: (
-    ref: Node,
-    alias: string,
-    state: BindState,
-    outerScopes: readonly BindScope[],
-  ) => LogicalPlan;
+  /** `x IN 表名` の右辺。出力は宣言した列だけ。 */
+  readonly bindInTable: (ref: Node, alias: string, state: BindState, outerScopes: readonly BindScope[]) => LogicalPlan;
 }
 
-const DEFAULT_NO_QUERY_HOOKS: QueryBinderHooks = {
-  bindQueryNode: () => {
-    throw new UnsupportedError("subquery in constant expression");
-  },
-  bindTableRefToScan: () => {
-    throw new UnsupportedError("table reference in constant expression");
-  },
+/** フックのない束縛は DEFAULT の式だけ。SQLite も、副問い合わせのある DEFAULT を定数でないとして断る。 */
+const notConstant = (): never => {
+  throw new SqlError("default value of column is not constant");
 };
+const DEFAULT_NO_QUERY_HOOKS: QueryBinderHooks = { bindQueryNode: notConstant, bindInTable: notConstant };
 
 export interface ParamCounter {
   /** 束縛した引数の最大の番号 (1 から)。文の引数の数は構文解析の paramCount と合わせて決める (binder.ts)。 */
@@ -665,6 +672,8 @@ export interface ParamCounter {
   nextFtsSourceId?: number;
   /** 再帰 CTE の作業表の一意 ID 採番。 */
   nextWorkId?: number;
+  /** 元の表を束縛している途中の外部コンテンツ表 (自分を元にした表を見分ける)。 */
+  openFtsContents?: Set<number>;
 }
 
 /** TRIGGER の本体の中で、`OLD.x` と `NEW.x` を引く所。 */
@@ -732,6 +741,11 @@ export interface AggCollector {
 export interface BindExprOptions {
   readonly allowAgg: boolean;
   readonly aggCollector?: AggCollector;
+  /**
+   * WHERE と ON に書いた、外側の問い合わせの集約の名前の控え。SQLite は、この段が集約の問い合わせのときだけ許す。それは SELECT の
+   * 列を束縛するまで決まらないので、控えておいて後で確かめる。
+   */
+  readonly outerAggregates?: string[];
   /** 窓関数の登録先。SELECT の出力式と ORDER BY だけが持つ (他の場所の窓関数は誤用)。 */
   readonly windowCollector?: WindowCollector;
   /** FTS5 `rank` / `bm25()` の登録先。 */
@@ -740,6 +754,8 @@ export interface BindExprOptions {
   readonly inAggregate?: boolean;
   /** 集約クエリ (`GROUP BY` / `HAVING` / 集約関数あり) なら true (`bm25()` を拒否、P2-4)。 */
   readonly isAggQuery?: boolean;
+  /** ORDER BY の項なら true。集約のない問い合わせの ORDER BY の集約だけ、SQLite は名前の解決を通し、後で別の文言で断る。 */
+  readonly orderByTerm?: boolean;
 }
 
 /** テーブルの物理スロット (0..physicalSlots.length-1) をそのまま指すスコープを作る。 */
@@ -816,8 +832,14 @@ export function mergedColumns(
   return { columns, ambiguous };
 }
 
+/** 外部コンテンツ表の列を、文が値を読む列として記録する。 */
+function markColumnRead(c: ScopeColumn): void {
+  if (c.ftsColumnIndex !== undefined) c.ftsReadColumns?.add(c.ftsColumnIndex);
+}
+
 /** `mergedColumns` の列を読む式。2 つ以上なら coalesce になる。 */
 export function mergedExpr(columns: readonly ScopeColumn[], depth: number): BoundExpr {
+  columns.forEach(markColumnRead);
   const refs = columns.map(
     (m): BoundExpr => ({
       kind: "col",
@@ -908,8 +930,11 @@ function bindSelectAlias(
     }
     return bindExpr(alias.node, own, state, opts);
   }
-  if (astContainsAggregate(alias.node)) {
-    throw new UnsupportedError(`aliased aggregate ${name} of an outer query inside a subquery`);
+  // 集約と窓の仮の番号は、その段の登録先のもの。もう一度束縛せずに、同じものを外側の列として指す。
+  if (astContainsAggregate(alias.node) || astContainsWindow(alias.node)) {
+    if (astContainsWindow(alias.node)) throw new SqlError(`misuse of aliased window function ${name}`);
+    if (!alias.bound || !level.aggregates) throw new SqlError(`misuse of aliased aggregate ${name}`);
+    return shiftDepth(alias.bound, depth);
   }
   // 間の段の名前に当たらないように、空の段を挟んで束縛する。列の outerDepth は、置く場所から数えた段になる。
   const empty: BindScope = { columns: [], rowidSources: [], outerScopes: [] };
@@ -1038,7 +1063,7 @@ function bindExprNode(
   switch (node.type) {
     case "paren_expr":
       if (node.expr.type === "select_stmt" || node.expr.type === "compound_select_stmt") {
-        const query = state.hooks.bindQueryNode(node.expr, state, [scope, ...scope.outerScopes]);
+        const query = state.hooks.bindQueryNode(node.expr, state, subqueryScopes(scope, opts));
         if (query.schema.length !== 1) {
           throw new SqlError(`sub-select returns ${query.schema.length} columns - expected 1`);
         }
@@ -1104,10 +1129,7 @@ function bindExprNode(
     case "prefix_op_expr": {
       const kws = extractKeywords(node.operator);
       if (kws[0] === "EXISTS") {
-        const subPlan = state.hooks.bindQueryNode(node.expr.expr, state, [
-          scope,
-          ...scope.outerScopes,
-        ]);
+        const subPlan = state.hooks.bindQueryNode(node.expr.expr, state, subqueryScopes(scope, opts));
         return {
           kind: "exists_subquery",
           query: subPlan,
@@ -1300,12 +1322,15 @@ function bindExprNode(
         }
         // 引数のない集約 (`count(ORDER BY x)`) の ORDER BY を、SQLite は読み飛ばす。
         const orderBy = rawItems.length > 0 && !isStar ? bindSortTerms(funcArgs?.orderBy, (n) => bindExpr(n, scope, state, aggInnerOpts)) : [];
-        rejectOuterOwnedAggregate(fnName, [...boundArgs, ...(filterExpr ? [filterExpr] : []), ...orderBy.map((o) => o.expr)]);
-        if (!opts.allowAgg || !opts.aggCollector) {
-          throw new SqlError(`misuse of aggregate: ${node.name.name}()`);
+        // 引数が外側の段の列だけなら、集約はその段のもの。
+        const owner = aggregateOwner([...boundArgs, ...(filterExpr ? [filterExpr] : []), ...orderBy.map((o) => o.expr)]);
+        const collector = owner === 0 ? opts.aggCollector : scope.outerScopes[owner - 1]!.aggregates;
+        if (!collector || !(opts.allowAgg || (owner > 0 && opts.outerAggregates))) {
+          throw new SqlError(opts.orderByTerm ? `misuse of aggregate: ${node.name.name}()` : `misuse of aggregate function ${node.name.name}()`);
         }
+        if (!opts.allowAgg) opts.outerAggregates!.push(node.name.name);
         const collation = boundArgs.length > 0 ? exprCollation(boundArgs[0]!) : "BINARY";
-        const call: BoundAggCall = {
+        const written: BoundAggCall = {
           func,
           isStar: isStar || rawItems.length === 0,
           distinct,
@@ -1315,12 +1340,11 @@ function bindExprNode(
           ...(orderBy.length > 0 && func !== "min" && func !== "max" ? { orderBy } : {}),
           collation,
         };
-        let aggIdx = opts.aggCollector.aggregates.findIndex((existing) =>
-          aggCallEquals(existing, call),
-        );
+        const call = owner === 0 ? written : mapAggCallExprs(written, (e) => shiftDepth(e, -owner));
+        let aggIdx = collector.aggregates.findIndex((existing) => aggCallEquals(existing, call));
         if (aggIdx < 0) {
-          aggIdx = opts.aggCollector.aggregates.length;
-          opts.aggCollector.aggregates.push(call);
+          aggIdx = collector.aggregates.length;
+          collector.aggregates.push(call);
         }
         // 集約の結果は親和性を持たず、照合も持たない (SQLite の TK_AGG_FUNCTION)。ただし引数に明示 COLLATE が
         // あればそれが上へ伝わる (EP_Collate)。min / max の勝者を決める照合 (`call.collation`) とは別。
@@ -1330,6 +1354,7 @@ function bindExprNode(
         return {
           kind: "col",
           index: -(aggIdx + 1),
+          ...(owner > 0 ? { outerDepth: owner } : {}),
           affinity: null,
           collation: explicitArgColl?.collation ?? "BINARY",
           ...(explicitArgColl ? { collationExplicit: true } : { noCollation: true }),
@@ -1417,36 +1442,40 @@ function bindRaise(node: Node, scope: BindScope, state: BindState, opts: BindExp
 }
 
 /**
- * 集約の引数 (と FILTER) が外側の問い合わせの列だけを参照するなら、SQLite はその集約を外側の問い合わせの集約として
- * 扱う (sqlite3ReferencesSrcList で所属を外へ移す)。D∞ はこの所属替えを持たないので、文の形とスキーマだけで決まる
- * `UnsupportedError` にする (規則 4)。列を参照しない集約 (count(*)・sum(1)) と現在の段の列を参照する集約はこの段のもの。
- * 引数に相関副問い合わせがあって現在の段の列を直接参照しない場合も、所属が決められないので拒否する。
+ * 引数・FILTER・ORDER BY が `exprs` の集約が、何段外の問い合わせのものか (SQLite の sqlite3ReferencesSrcList)。式が指す列の
+ * うち、いちばん内側の段になる。列を指さない集約 (count(*)・sum(1)) は、書かれた段のもの。
  */
-function rejectOuterOwnedAggregate(fnName: string, exprs: readonly BoundExpr[]): void {
-  let local = false;
-  let outer = false;
-  // depth は式が置かれた段 (集約の段が 0、その中の副問い合わせが 1, 2, ...)。列の outerDepth が depth と等しければ
-  // 集約の段の列、大きければそれより外の列、小さければ副問い合わせの中の列。
-  const visit = (e: BoundExpr, depth: number): void => {
-    forEachExpr(e, (n) => {
-      if (n.kind === "col") {
-        const d = n.outerDepth ?? 0;
-        if (d === depth) local = true;
-        else if (d > depth) outer = true;
-      } else if (n.kind === "scalar_subquery" || n.kind === "exists_subquery" || n.kind === "in_subquery") {
-        mapPlanExprsAtDepth(n.query, depth + 1, (x, dd) => {
-          visit(x, dd);
-          return x;
-        });
-      }
+function aggregateOwner(exprs: readonly BoundExpr[]): number {
+  let owner = Infinity;
+  for (const e of exprs) {
+    eachOuterCol(e, (n, inside) => {
+      owner = Math.min(owner, (n.outerDepth ?? 0) - inside);
+      return n;
     });
-  };
-  for (const e of exprs) visit(e, 0);
-  if (outer && !local) {
-    throw new UnsupportedError(
-      `aggregate ${fnName}() of an outer query's columns inside a subquery (it belongs to the outer query)`,
-    );
   }
+  return owner === Infinity ? 0 : owner;
+}
+
+/** 式を、段が `delta` だけ内側 (負なら外側) の場所へ移す。式の置かれた段か、その外の列だけが動く。 */
+function shiftDepth(expr: BoundExpr, delta: number): BoundExpr {
+  return eachOuterCol(expr, (n) => {
+    const { outerDepth = 0, ...rest } = n;
+    return outerDepth + delta === 0 ? rest : { ...rest, outerDepth: outerDepth + delta };
+  });
+}
+
+/** 式の置かれた段か、その外の列に `fn` を当てる。`inside` は、列が式の中の副問い合わせの何段目にあるか。 */
+function eachOuterCol(
+  expr: BoundExpr,
+  fn: (col: Extract<BoundExpr, { kind: "col" }>, inside: number) => BoundExpr,
+): BoundExpr {
+  const visit = (e: BoundExpr, inside: number): BoundExpr =>
+    mapExpr(e, (n) => {
+      if (n.kind === "col") return (n.outerDepth ?? 0) >= inside ? fn(n, inside) : n;
+      if (n.kind !== "scalar_subquery" && n.kind !== "exists_subquery" && n.kind !== "in_subquery") return n;
+      return n.correlated ? { ...n, query: mapPlanExprsAtDepth(n.query, inside + 1, visit) } : n;
+    });
+  return visit(expr, 0);
 }
 
 /** `left [NOT] IN 右辺`。左辺が行値なら 2 列以上。 */
@@ -1467,7 +1496,7 @@ function bindInRhs(
       if (only.type === "paren_expr" && only.expr.type !== "list_expr") inner = only.expr;
     }
     if (inner.type === "select_stmt" || inner.type === "compound_select_stmt") {
-      const subPlan = state.hooks.bindQueryNode(inner, state, [scope, ...scope.outerScopes]);
+      const subPlan = state.hooks.bindQueryNode(inner, state, subqueryScopes(scope, opts));
       if (row.length > 1) return inRowSubquery(row, subPlan, negated);
       if (subPlan.schema.length !== 1) {
         throw new SqlError(`sub-select returns ${subPlan.schema.length} columns - expected 1`);
@@ -1494,22 +1523,7 @@ function bindInRhs(
   }
   if (rhsNode.type === "identifier" || rhsNode.type === "member_expr") {
     const { name } = unwrapSchemaObject(rhsNode);
-    let subPlan = state.hooks.bindTableRefToScan(rhsNode, name, state, [scope, ...scope.outerScopes]);
-    if (subPlan.kind === "scan" && subPlan.table.rowidMode === "hidden_rowid") {
-      const userCols = subPlan.columns.filter((c) => !c.isRowid && c.ftsScore === undefined);
-      const userSchema = userCols.map((c) => ({
-        name: c.name,
-        tableName: name,
-        affinity: c.affinity,
-        collation: c.collation,
-        hasCollation: true,
-      }));
-      subPlan = {
-        ...subPlan,
-        columns: userCols,
-        schema: userSchema,
-      };
-    }
+    const subPlan = state.hooks.bindInTable(rhsNode, name, state, subqueryScopes(scope, opts));
     if (row.length > 1) return inRowSubquery(row, subPlan, negated);
     if (subPlan.schema.length !== 1) {
       throw new SqlError(`sub-select returns ${subPlan.schema.length} columns - expected 1`);
