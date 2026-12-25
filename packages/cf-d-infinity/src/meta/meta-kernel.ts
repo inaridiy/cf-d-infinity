@@ -9,6 +9,7 @@ import {
   type ColumnSchema,
   type IndexColumnSpec,
   type IndexSchema,
+  type KeySpan,
   type NewColumnSpec,
   type NewIndexColumnRef,
   type PhysicalSlotSchema,
@@ -18,7 +19,15 @@ import {
   type TriggerSchema,
   type ViewSchema,
 } from "../contracts/phase1";
-import { ConflictError, NotOwnerError, RetryableSplitError, SqlError, StaleSchemaError, UnsupportedError } from "../errors";
+import {
+  ConflictError,
+  DatabaseRestoringError,
+  NotOwnerError,
+  RetryableSplitError,
+  SqlError,
+  StaleSchemaError,
+  UnsupportedError,
+} from "../errors";
 import type { Clock, HlcBytes } from "../hlc";
 import { dropColumn, renameColumn, renameTable, type SchemaDefinitions } from "../sql/alter-schema";
 import {
@@ -44,8 +53,8 @@ export interface CatalogState {
   applicationId?: number;
 }
 
-// カタログ既定値の int64、BLOB、非有限実数、負のゼロを JSON で失わない。
-function serialize(data: unknown) {
+// カタログ既定値の int64、BLOB、非有限実数、負のゼロを JSON で失わない。バックアップの目録もこの形でカタログを運ぶ。
+export function serialize(data: unknown) {
   return JSON.stringify(data, (_, v) => {
     if (typeof v === "bigint") return { $int: String(v) };
     if (v instanceof Uint8Array) return { $bytes: [...v] };
@@ -54,7 +63,7 @@ function serialize(data: unknown) {
     return v;
   });
 }
-function deserialize<T>(text: string): T {
+export function deserialize<T>(text: string): T {
   // 値ごとに関数を呼ぶ読み方は、表の数に比例して DDL を遅くする。印の付いた値がなければ要らない。
   if (!/"\$(int|bytes|real)"/.test(text)) return JSON.parse(text) as T;
   return JSON.parse(text, (_, v) => {
@@ -423,12 +432,44 @@ export interface MetaFaults {
   leakUncommittedDdl?: boolean;
   /** Q9: 取引の中の DDL とオンライン DDL を、pending_ddl で排他にしない。 */
   concurrentDdlRace?: boolean;
+  /** Q12: 使われたことのあるデータベースへの復元も、別のバックアップの復元の途中からの復元も断らない。 */
+  restoreIntoUsedPrefix?: boolean;
+  /** Q12: 復元を公開するときに、rowid の採番を戻さない。 */
+  restoreDropsCounter?: boolean;
 }
 export interface MetaOptions {
   /** カタログの借用の期限を測る時計。取引の時刻には使わない。 */
   clock: Clock;
   faults?: MetaFaults;
 }
+/** 復元の始めに MetaDO へ渡すもの。どれもバックアップの目録から取る。 */
+export interface RestoreRequest {
+  readonly backupId: string;
+  /** 目録のオブジェクトの SHA-256。続きを進める者が、同じ目録から読んでいることを確かめる。 */
+  readonly manifestSha256: string;
+  readonly pinTs: HlcBytes;
+  /** 目録が持つ CatalogState (serialize した形)。 */
+  readonly catalog: string;
+  readonly rowids: readonly (readonly [tableId: number, last: string])[];
+  /** 復元先の Region の区間。キー順で、全キー空間を隙間も重なりもなく覆う。 */
+  readonly spans: readonly KeySpan[];
+}
+/**
+ * 復元の記録 (Q12)。restoring の間、MetaDO はカタログも経路も貸さない。published で初めて、戻したカタログ・採番・経路が
+ * 見える。done は、復元の前からあった Region を退役させ終えたこと。1 つのデータベースが復元されるのは 1 度だけ。
+ */
+export interface RestoreRecord {
+  readonly backupId: string;
+  readonly manifestSha256: string;
+  readonly pinTs: HlcBytes;
+  readonly schemaEpoch: number;
+  readonly state: "restoring" | "published" | "done";
+  /** 復元先の Region。 */
+  readonly regions: readonly RegionDescriptor[];
+  /** 復元の前の経路。公開の後に退役させる。 */
+  readonly initial: readonly RegionDescriptor[];
+}
+
 /** Split の予約。子の経路は SPLIT_COMMIT まで公開しない。 */
 export interface SplitPlan {
   readonly splitId: string;
@@ -476,6 +517,9 @@ export class MetaKernel {
       db.exec("CREATE INDEX IF NOT EXISTS split_decisions_undelivered ON split_decisions(split_id) WHERE delivered=0");
       db.exec(`CREATE TABLE IF NOT EXISTS rowids(table_id INTEGER PRIMARY KEY, last_id TEXT NOT NULL,
         last_request TEXT, first_id TEXT)`);
+      // 復元の記録 (Q12)。カタログと採番は大きくなり得るので、記録とは別の値に置く。
+      db.exec(`CREATE TABLE IF NOT EXISTS restore(id INTEGER PRIMARY KEY CHECK(id=1), record TEXT NOT NULL,
+        catalog TEXT NOT NULL, rowids TEXT NOT NULL)`);
       if (!db.exec("SELECT 1 FROM catalog").length) {
         const resolved = typeof initialRoutes === "function" ? initialRoutes() : initialRoutes;
         const routes = resolved ?? [
@@ -509,9 +553,15 @@ export class MetaKernel {
   private state(): CatalogState {
     return deserialize(this.db.exec("SELECT state FROM catalog")[0]!.state as string);
   }
+  /** 復元の途中なら断る。新しい仕事が入る入口 (カタログ・経路・DDL・採番・Split の予約) の全てで確かめる。 */
+  private usable() {
+    const record = this.restoreStatus();
+    if (record?.state === "restoring") throw new DatabaseRestoringError(record.backupId);
+  }
   /** lease を渡した Worker には、期限までこの版を使わせる。期限は永続化し、再起動しても忘れない。 */
   getCatalog(lease?: CatalogLeaseRequest) {
     return this.db.transactionSync(() => {
+      this.usable();
       const state = this.state();
       if (lease) {
         const now = this.options.clock.now();
@@ -548,6 +598,10 @@ export class MetaKernel {
     )[0] as { schemaEpoch: number; minSchemaEpoch: number };
   }
   routes(): RegionDescriptor[] {
+    this.usable();
+    return this.routeList();
+  }
+  private routeList(): RegionDescriptor[] {
     return deserialize(this.db.exec("SELECT routes FROM catalog")[0]!.routes as string);
   }
   markRegionRetired(id: string) {
@@ -559,6 +613,7 @@ export class MetaKernel {
 
   // 候補はまだ公開しない。全 Region の epoch と KV が確定してから復旧経路でも同じ公開を行う。
   planDdl(op: CatalogDdlMutation, epoch: number) {
+    this.usable();
     const state = this.state();
     if (state.schemaEpoch !== epoch) throw new StaleSchemaError(epoch, state.schemaEpoch);
     return mutate(state, op, this.faults) ? { candidate: serialize(state), catalog: snapshot(state) } : null;
@@ -568,6 +623,7 @@ export class MetaKernel {
   }
   /** DDL は 1 度に 1 つ。予約中の Split、進行中のオンライン DDL、他の取引の DDL があれば断る。 */
   private acquireDdl(txId: string, epoch: number, current: number, staged: boolean) {
+    this.usable();
     if (epoch !== current) throw new StaleSchemaError(epoch, current);
     if (!this.faults.ddlIgnoresSplit) {
       const split = this.pendingSplits()[0];
@@ -611,7 +667,7 @@ export class MetaKernel {
     return this.db.transactionSync(() => {
       const res = this.acquireDdl(txId, epoch, this.state().schemaEpoch, true);
       if (!res.ok) return res;
-      const routes = this.routes();
+      const routes = this.routeList();
       const missing = routes.find((r) => !regionIds.includes(r.regionId));
       if (missing || routes.length !== regionIds.length)
         throw new NotOwnerError((missing ?? routes[0]!).regionId, (missing ?? routes[0]!).routeEpoch);
@@ -865,6 +921,7 @@ export class MetaKernel {
     rightId: string,
   ): SplitPlan {
     return this.db.transactionSync(() => {
+      this.usable();
       const decided = this.splitDecision(splitId);
       if (decided) throw new ConflictError("split already " + decided.state);
       const pending = this.pendingSplits();
@@ -872,7 +929,7 @@ export class MetaKernel {
       if (same) return same;
       if (this.pendingDdlTxId() !== null && !this.faults.ddlIgnoresSplit)
         throw new ConflictError("schema change in progress");
-      const parent = this.routes().find((r) => r.regionId === parentRegionId);
+      const parent = this.routeList().find((r) => r.regionId === parentRegionId);
       if (!parent || parent.routeEpoch !== expectedRouteEpoch)
         throw new NotOwnerError(parentRegionId, expectedRouteEpoch);
       if (pending.some((p) => p.parent.regionId === parentRegionId) && !this.faults.duplicateSplit)
@@ -882,7 +939,7 @@ export class MetaKernel {
         throw new RangeError("split key outside the region");
       if (!REGION_ID_RE.test(leftId) || !REGION_ID_RE.test(rightId))
         throw new RangeError("invalid regionId");
-      const ids = [...this.routes(), ...pending.flatMap((p) => [p.left, p.right])].map((r) => r.regionId);
+      const ids = [...this.routeList(), ...pending.flatMap((p) => [p.left, p.right])].map((r) => r.regionId);
       if (leftId === rightId || [leftId, rightId].some((id) => ids.includes(id) || this.isRegionRetired(id)))
         throw new ConflictError("region id already in use");
       const routeEpoch = parent.routeEpoch + 1;
@@ -911,7 +968,7 @@ export class MetaKernel {
       // epoch は見ない。非オンライン DDL は予約の時点で排他になっている。オンライン DDL の段階は予約中にも進むが、
       // 子は凍結した親の版の窓を継ぎ、次の段階は現在の経路の全 Region に届いてから公開する (Q4)。
       const { parent, left, right } = plan;
-      const routes = this.routes();
+      const routes = this.routeList();
       if (
         !routes.some((r) => r.regionId === parent.regionId && r.routeEpoch === parent.routeEpoch) &&
         !this.faults.duplicateSplit
@@ -964,6 +1021,7 @@ export class MetaKernel {
   allocateRowidBlock(tableId: number, count: number, floor = 0n, request?: string): { first: bigint; last: bigint } {
     if (!Number.isSafeInteger(count) || count <= 0) throw RangeError("invalid rowid count");
     return this.db.transactionSync(() => {
+      this.usable();
       const current = this.rowid(tableId);
       // 直前の採番の応答喪失では同じ範囲を返す。他の採番が進んでいれば欠番を許して新たに確保する。
       if (request !== undefined && current.request === request)
@@ -978,7 +1036,120 @@ export class MetaKernel {
   }
   bumpRowidCounter(tableId: number, rowid: bigint) {
     this.db.transactionSync(() => {
+      this.usable();
       if (rowid > this.rowid(tableId).last) this.setRowid(tableId, rowid);
+    });
+  }
+
+  // ---- バックアップと復元 (Q12) ----
+
+  /** 公開中の CatalogState をそのまま返す。バックアップは、これを最初に読んで版 E を決める。 */
+  exportCatalog(): { schemaEpoch: number; catalog: string } {
+    this.usable();
+    const catalog = this.db.exec("SELECT state FROM catalog")[0]!.state as string;
+    return { schemaEpoch: deserialize<CatalogState>(catalog).schemaEpoch, catalog };
+  }
+  /**
+   * 表ごとの rowid の採番の位置。バックアップは、全 Region で時刻を固定した後に読む。行の rowid は確定の前にここへ含めるので、
+   * 固定の後に読んだ値は、固定した時刻までの全ての行の rowid 以上になる (Q12 の counterCovers)。
+   */
+  exportRowids(): [tableId: number, last: string][] {
+    this.usable();
+    return this.db.exec("SELECT table_id,last_id FROM rowids ORDER BY table_id").map((r) => [r.table_id as number, r.last_id as string]);
+  }
+  /** 1 度も使われていないか。表を 1 つも作ったことがなく、経路も最初のままで、進行中の仕事も採番も無い。 */
+  private neverUsed(): boolean {
+    const s = this.state();
+    const pristine =
+      s.schemaEpoch === 1 &&
+      s.minSchemaEpoch === 1 &&
+      s.nextTableId === 1 &&
+      s.nextIndexId === 1 &&
+      !s.tables.length &&
+      !s.views?.length &&
+      !s.triggers?.length &&
+      s.userVersion === undefined &&
+      s.applicationId === undefined;
+    const idle = ["pending_ddl", "online_ddl", "table_sweeps", "pending_split", "split_decisions", "rowids", "retired_regions"].every(
+      (table) => !this.db.exec(`SELECT 1 FROM ${table} LIMIT 1`).length,
+    );
+    return pristine && idle && this.routeList().every((r) => r.routeEpoch === 1);
+  }
+  restoreStatus(): RestoreRecord | null {
+    const row = this.db.exec("SELECT record FROM restore")[0];
+    return row ? deserialize<RestoreRecord>(row.record as string) : null;
+  }
+  /**
+   * 復元を始める。使われたことがないことの検査と記録を、1 つのトランザクションで行う。以後は公開まで、カタログも経路も
+   * 貸さない。同じバックアップの呼び直しには最初の記録を返し、後から来た進行役は最初に決めた Region の割り当てに乗る。
+   * 別のバックアップの復元は、途中でも公開の後でも断る。
+   */
+  beginRestore(req: RestoreRequest): RestoreRecord {
+    return this.db.transactionSync(() => {
+      const held = this.restoreStatus();
+      if (held && !this.faults.restoreIntoUsedPrefix) {
+        if (held.backupId === req.backupId && held.manifestSha256 === req.manifestSha256) return held;
+        throw new ConflictError(`this database was restored from backup "${held.backupId}"; restore into a new, empty database`);
+      }
+      if (!this.neverUsed() && !this.faults.restoreIntoUsedPrefix)
+        throw new ConflictError("a restore needs a database that has never been used; deploy with a new DINF_DO_NAME_PREFIX");
+      const catalog = deserialize<CatalogState>(req.catalog);
+      if (!Number.isSafeInteger(catalog.schemaEpoch) || catalog.schemaEpoch < 1 || !Array.isArray(catalog.tables))
+        throw RangeError("the backup does not hold a catalog");
+      let start: Uint8Array = KEYSPACE_START;
+      for (const { startKey, endKey } of req.spans) {
+        if (compareBytes(start, startKey) !== 0 || compareBytes(startKey, endKey) >= 0) throw RangeError("invalid restore layout");
+        start = endKey;
+      }
+      if (compareBytes(start, KEYSPACE_END) !== 0) throw RangeError("incomplete restore layout");
+      if (!REGION_ID_RE.test(req.backupId)) throw RangeError("invalid backup id");
+      const initial = this.routeList();
+      // 最初の Region は経路の epoch が 1 のときだけ自分で起きる (RegionDO)。戻す Region は必ず水和を経る。Worker の写しは
+      // epoch の和が大きい経路を新しいとみなすので、どの最初の経路よりも大きくする。
+      const routeEpoch = 1 + initial.reduce((n, r) => n + r.routeEpoch, 0);
+      const record: RestoreRecord = {
+        backupId: req.backupId,
+        manifestSha256: req.manifestSha256,
+        pinTs: req.pinTs,
+        schemaEpoch: catalog.schemaEpoch,
+        state: "restoring",
+        regions: req.spans.map((span, i) => ({ regionId: `restore-${req.backupId}-${i}`, routeEpoch, span })),
+        initial,
+      };
+      // 戻したデータベースは、E より前の版を受け付けない。
+      const restored = serialize({ ...catalog, minSchemaEpoch: catalog.schemaEpoch });
+      this.db.exec("INSERT OR REPLACE INTO restore VALUES(1,?,?,?)", serialize(record), restored, serialize(req.rowids));
+      return record;
+    });
+  }
+  /**
+   * 唯一の公開点。カタログ・採番・経路を同じトランザクションで置き換える。呼ぶのは、全ての Region が部品を入れ終え、
+   * 時計の下限を継いで受け付け始めたことを、進行役が確かめた後だけ。
+   */
+  publishRestore(backupId: string): RestoreRecord {
+    return this.db.transactionSync(() => {
+      const record = this.restoreStatus();
+      if (!record || record.backupId !== backupId) throw new ConflictError("no such restore");
+      if (record.state !== "restoring") return record;
+      const row = this.db.exec("SELECT catalog,rowids FROM restore")[0]!;
+      this.db.exec("UPDATE catalog SET state=?, routes=?", row.catalog as string, serialize(record.regions));
+      if (!this.faults.restoreDropsCounter)
+        for (const [tableId, last] of deserialize<[number, string][]>(row.rowids as string))
+          this.setRowid(tableId, BigInt(last));
+      for (const r of record.initial) this.markRegionRetired(r.regionId);
+      // 復元の前に借りられた空のカタログは、もうどの Region も受け付けない。
+      this.db.exec("DELETE FROM catalog_leases");
+      const published: RestoreRecord = { ...record, state: "published" };
+      this.db.exec("UPDATE restore SET record=?", serialize(published));
+      return published;
+    });
+  }
+  /** 復元の前からあった Region を退役させ終えた。 */
+  finishRestore(backupId: string) {
+    this.db.transactionSync(() => {
+      const record = this.restoreStatus();
+      if (record?.backupId === backupId && record.state === "published")
+        this.db.exec("UPDATE restore SET record=?", serialize({ ...record, state: "done" }));
     });
   }
 }

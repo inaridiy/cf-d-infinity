@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../../src/codec/key";
 import {
   type CoprocessorPlanBase,
@@ -10,7 +11,10 @@ import { compareHlc, decodeHlc, encodeHlc, type HlcBytes } from "../../src/hlc";
 import { MetaKernel, type MetaFaults, type MetaRpc } from "../../src/meta/meta-kernel";
 import type { DdlFaults } from "../../src/meta/online-ddl";
 import type { MppFaults } from "../../src/mpp/exchange";
-import { MppExecutor, type ExecutorRpc, type MppExecutorServices } from "../../src/mpp/mpp-executor";
+import { BackupDriver, type BackupOptions } from "../../src/backup/backup";
+import type { BackupFaults } from "../../src/backup/format";
+import { RestoreDriver, type RestoreOptions, type RestoreServices } from "../../src/backup/restore";
+import { MppExecutor, type BackupExecutorRpc, type ExecutorRpc, type MppExecutorServices } from "../../src/mpp/mpp-executor";
 import { MppEngine, type MppOptions } from "../../src/mpp/mpp-planner";
 import { QueryDO, type QueryRpc } from "../../src/mpp/query-do";
 import { buildRegionSst, collectRegionGarbage, flushRegionWalToR2 } from "../../src/r2/wal-sst";
@@ -33,7 +37,10 @@ import type { StorageProbe } from "./storage-probe";
 import { SIM_TABLE_ID, spansFromCuts, tableSlotCuts } from "./region-cuts";
 import { SeededRng, VirtualRuntime, type VirtualClock } from "./virtual-runtime";
 
-export type Faults = RegionFaults & TxFaults & MetaFaults & TxnFaults & DdlFaults & MppFaults;
+/** Web Crypto の SHA-256 は本物の時間で終わるので、その間に仮想の時計が先へ進んでしまう。同じ値を同期で求める。 */
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+export type Faults = RegionFaults & TxFaults & MetaFaults & TxnFaults & DdlFaults & MppFaults & BackupFaults;
 /** 番号ごとに独立した TxDO を、txId で振り分けて 1 つに見せる。 */
 export type TxRouter = Pick<
   TxDO,
@@ -93,6 +100,10 @@ interface Options<P extends CoprocessorPlanBase> {
   genMaxBatches?: number;
   /** Region の SQLite 境界で MVCC 表への読取を記録する (I/O 予算オラクル用。挙動は変えない)。 */
   storageProbe?: StorageProbe;
+  /** バックアップの置き場 (Q12)。別のクラスタと共有すると、片方で取ったバックアップをもう片方へ復元できる。 */
+  backups?: R2Memory;
+  /** このクラスタの名前。バックアップの目録に、取った側の接頭辞として残る。 */
+  prefix?: string;
 }
 
 // 表の slot16 空間を n 等分する (軸 B: 表を跨がない切れ目)。索引の切れ目を足すと g/ と u/ の先頭でも切る。
@@ -151,6 +162,12 @@ const META_METHODS: readonly (keyof MetaKernel)[] = [
   "abortSplit",
   "unfinishedSplits",
   "markSplitDelivered",
+  "exportCatalog",
+  "exportRowids",
+  "beginRestore",
+  "restoreStatus",
+  "publishRestore",
+  "finishRestore",
 ];
 
 const QUERY_METHODS: readonly Exclude<keyof QueryRpc, "gcQueryExchange">[] = [
@@ -176,6 +193,8 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   /** これまでに作った Worker の写し。最初の 1 つが client と newClient() のもの。 */
   readonly workers: WorkerCache[] = [];
   readonly r2: R2Memory;
+  /** 接頭辞の外にある、バックアップの置き場。 */
+  readonly backups: R2Memory;
   private children = 0;
   private running = 0;
   private closed = false;
@@ -216,6 +235,14 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       delay: () => this.delay(),
       onEvent: (e) => this.trace.push(this.rt.now() + " " + e),
     });
+    this.backups =
+      opts.backups ??
+      new R2Memory({
+        rng: new SeededRng((opts.seed ?? 1) ^ 0x4255),
+        dropRate: opts.dropRate,
+        delay: () => this.delay(),
+        onEvent: (e) => this.trace.push(this.rt.now() + " backup " + e),
+      });
     this.client = this.newWorker();
   }
   private async delay(extra = 0) {
@@ -386,12 +413,37 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   executor(overrides: Partial<MppExecutorServices> = {}) {
     const cache = new WorkerCache(this.metaRpc, this.rt, { workerId: "mpp" });
     const services = { runtime: this.rt, rpc: this.rpc, meta: this.metaRpc, tx: this.txRpc, r2: this.r2, query: this.queryRpc };
-    return new MppExecutor({ ...services, cache, faults: this.opts.faults, ...overrides }, this.opts.mpp);
+    const backup = { backups: this.backups, backupFaults: this.opts.faults, digest: sha256 };
+    return new MppExecutor({ ...services, ...backup, cache, faults: this.opts.faults, ...overrides }, this.opts.mpp);
   }
   /** Tier 2 の問い合わせを進める Worker。経路とカタログの写しは c.client と共有する。 */
   mpp(executor: ExecutorRpc = this.executorRpc, cache = this.workers[0]!, options: MppOptions = {}) {
     const services = { runtime: this.rt, rpc: this.rpc, meta: this.metaRpc, tx: this.txRpc, query: this.queryRpc, executor, cache };
     return new MppEngine(services, { ...this.opts.mpp, ...options });
+  }
+  /** バックアップと復元の進行役が使う一式。overrides で RPC や置き場を差し替えると、手順の境目に割り込める。 */
+  backupServices(overrides: Partial<RestoreServices> = {}): RestoreServices {
+    return {
+      runtime: this.rt,
+      rpc: this.rpc,
+      meta: this.metaRpc,
+      tx: this.txRpc,
+      cache: this.workers[0]!,
+      backups: this.backups,
+      executor: this.backupExecutorRpc,
+      sourcePrefix: this.opts.prefix ?? "",
+      faults: this.opts.faults,
+      digest: sha256,
+      provision: (child, origin) =>
+        this.dispatch(child.regionId, "provision", () => this.provision(child, origin), origin.splitId),
+      ...overrides,
+    };
+  }
+  backup(options: BackupOptions = {}, overrides: Partial<RestoreServices> = {}) {
+    return new BackupDriver(this.backupServices(overrides), { ...this.opts.mpp, ...options });
+  }
+  restorer(options: RestoreOptions = {}, overrides: Partial<RestoreServices> = {}) {
+    return new RestoreDriver(this.backupServices(overrides), options);
   }
   txStripeOf(txId: string) {
     return txStripeIndex(txId, this.opts.txStripes ?? 16);
@@ -535,6 +587,12 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     runMap: (task) =>
       this.dispatch("mpp", "runMap", () => this.executor().runMap(task), `${task.queryId}/${task.stageId}/${task.taskId}`),
     runReduce: (queryId) => this.dispatch("mpp", "runReduce", () => this.executor().runReduce(queryId), queryId),
+  };
+
+  /** 実行ごとに新しい MppExecutorDO へ送る。 */
+  readonly backupExecutorRpc: BackupExecutorRpc = {
+    runBackup: (task) => this.dispatch("mpp", "runBackup", () => this.executor().runBackup(task), `${task.backupId}/${task.attempt}`),
+    runRestore: (task) => this.dispatch("mpp", "runRestore", () => this.executor().runRestore(task), `${task.backupId}/${task.region.regionId}`),
   };
 
   readonly txRpc: TxRpc = {

@@ -14,6 +14,7 @@ import type { RegionDescriptor } from "../contracts/phase1";
 import {
   ConflictError,
   ConstraintError,
+  DatabaseRestoringError,
   NotOwnerError,
   ResourceLimitError,
   RetryableSplitError,
@@ -100,6 +101,9 @@ export function decodeKernelError(w: KernelWireError): Error {
       break;
     case "ClockSkewError":
       e = new ClockSkewError(num("remotePhysicalMs"), num("localPhysicalMs"), num("maxAheadMs"));
+      break;
+    case "DatabaseRestoringError":
+      e = new DatabaseRestoringError(str("backupId"));
       break;
     case "SqlError":
       e = new SqlError("", str("code") || "SQLITE_ERROR");
@@ -249,6 +253,12 @@ export const META_METHODS = [
   "abortSplit",
   "unfinishedSplits",
   "markSplitDelivered",
+  "exportCatalog",
+  "exportRowids",
+  "beginRestore",
+  "restoreStatus",
+  "publishRestore",
+  "finishRestore",
 ] as const satisfies readonly (keyof MetaKernel)[];
 type MissingMetaMethod = Exclude<keyof MetaKernel, (typeof META_METHODS)[number]>;
 const metaMethodsComplete: [MissingMetaMethod] extends [never] ? true : MissingMetaMethod = true;
