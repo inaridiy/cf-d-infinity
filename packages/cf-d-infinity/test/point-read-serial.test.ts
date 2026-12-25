@@ -12,6 +12,8 @@
 //
 // 判定: 確定した取引を確定の時刻の順に本物の SQLite で流し直し、各取引のどの文も同じ答えを返すことと、最後の表が同じことを比べる。
 // 陰性対照: 点読取を読取集合に載せないスイッチと、覚えた値で答えた読取だけを載せないスイッチで、この検査が落ちること。
+// `TEXT PRIMARY KEY` の表では、主キーの項目を読む点読取が、同じ Region にある行も一緒に読む (batchGet の follow)。その行のキーを
+// 読取集合に載せないスイッチでも落ちること: 項目は変わらず、行だけが変わる書込 (残高の書き換え) を見落とす。
 //
 //   POINT_SEEDS=7 npx vitest run test/point-read-serial.test.ts
 //   node scripts/sweep.mjs test/point-read-serial.test.ts 1 200 --procs 3
@@ -264,7 +266,7 @@ describe("鍵で 1 行を読み書きする取引と直列性", () => {
       expect(stats.conflicts).toBeGreaterThan(0);
     }, 120_000);
 
-  for (const fault of ["pointReadsUnrecorded", "cachedPointReadsUnrecorded"] as const)
+  for (const fault of ["pointReadsUnrecorded", "cachedPointReadsUnrecorded", "followedRowsUnrecorded"] as const)
     it(`陰性対照 ${fault}: 読取集合が足りなければ、直列でない取引が見つかる`, async () => {
       let found = 0;
       for (let seed = 1; seed <= 12 && found === 0; seed++) found += (await run(seed, { [fault]: true })).violations.length;

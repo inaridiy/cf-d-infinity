@@ -39,10 +39,16 @@ function makeCluster(multi: boolean, probe?: StorageProbe) {
   });
 }
 
+/** 表の行のキーか (同じ d/ に並ぶ索引の項目は数えない: 宣言した主キーの項目と、ローカル索引)。 */
+const isRowOf = (key: Uint8Array, tableId: number) => {
+  const h = decodeDataKeyHeader(key);
+  return h?.tableId === tableId && h.kind === 0;
+};
+
 function countTableRowsRead(probe: StorageProbe, tableId: number): number {
   return probe
     .touching(encodeDataTableSpan(tableId))
-    .reduce((n, a) => n + a.rows.filter((k) => decodeDataKeyHeader(k)?.tableId === tableId).length, 0);
+    .reduce((n, a) => n + a.rows.filter((k) => isRowOf(k, tableId)).length, 0);
 }
 
 describe("自然な SQL ワークロード統合検証 (DINF-R1 + Q10-OPT + DINF-R4 Tier 1)", () => {

@@ -63,6 +63,46 @@ SQLite. There are three prefixes:
 - `u | tableId | indexId | unique values`: entries of `UNIQUE` indexes. A key that contains a NULL also carries the
   primary key, so any number of NULLs can coexist, as in SQLite.
 
+**A declared primary key on a rowid table** (`id TEXT PRIMARY KEY`, a composite `PRIMARY KEY (a, b)`, anything except
+`INTEGER PRIMARY KEY` and `WITHOUT ROWID`) is the most common table in application schemas. As in SQLite, the row's key
+is the hidden rowid and the declared key is a unique index. D∞ keeps that index next to the rows instead of in `u/`:
+
+- The entry of the declared key is `d | tableId | slot | indexId | key values` (a NULL key also carries the rowid), in
+  the slot given by the hash of the key's **first column**. Its value holds the key values and the rowid.
+- The row is in the slot given by the low six bits of its rowid, and an automatically assigned rowid is
+  `seq × 64 + slot of the key entry`. So the row and the entry of its key are in the same slot, and in the same Region
+  unless a Region border falls between them inside that slot.
+- Everything else that points to a row (secondary indexes, FTS5, the read set) still holds the rowid only.
+
+What this buys: a statement that finds one row by its declared key reads the entry and the row in one round trip to one
+Region (`batchGet` with `follow`: the Region that reads the entry also returns the row it points to), and an `INSERT`,
+`UPDATE` or `DELETE` by key on a table without other indexes writes to one Region and commits in one phase. Measured in
+`test/txn-round-trips.test.ts`: `SELECT … WHERE id = ?` 2 → 1 round trips, autocommit `INSERT` 4 → 2, `UPDATE … WHERE
+id = ?` 5 → 2, a loop of 20 keyed updates in one transaction 42 → 21 with a one-phase `COMMIT`.
+
+What it costs, and where it differs from SQLite:
+
+- **Rowid values.** On such a table an automatically assigned rowid is `seq × 64 + slot`, not `max(rowid) + 1`. Rowids
+  still grow in insertion order (`seq` is a counter), so `ORDER BY rowid` and the implicit order among equal sort keys
+  are the same as in SQLite, but the numbers are not: `last_insert_rowid()`, `SELECT rowid`, and the rowid column of
+  `PRAGMA foreign_key_check` return different values, and the largest usable rowid is reached 64 times sooner (after
+  2^57 inserts). An explicit rowid is stored as given. Tables with `INTEGER PRIMARY KEY` and tables without a declared
+  key keep `max(rowid) + 1` exactly.
+- **Placement is a hint, never an assumption.** A row whose rowid was given explicitly, or whose first key column was
+  updated, has its key entry in another slot, and a border inside a slot can separate a row from its entry. Every
+  reader handles that: the Region returns the row only if it holds it, and otherwise the Worker fetches the row from
+  its Region (one more round trip, same answer). `test/declared-key-layout.test.ts` mixes such rows into every
+  statement shape and compares with SQLite.
+- **Order and ranges over the declared key** are read like the primary key of a `WITHOUT ROWID` table: the entries of
+  one key value are in one slot, so a range or an order is one seek per slot, merged by the Region. With `LIMIT`, the
+  first `n` entries are chosen from the entries alone and their rows are fetched afterwards (two round trips, about
+  64 + `n` entries read per Region). This works when the conditions and the order are over the key columns (and the
+  rowid). A condition on another column (`WHERE status = ? ORDER BY id LIMIT n`) cannot be decided from the entries, so
+  that statement reads the matching rows and sorts them; give it an index on `(status, id)`. Evaluating such a
+  condition inside the Region, where the row usually lies next to its entry, is a possible next step and is not built.
+- A prefix on the first key column (`WHERE request_id = ?` on `PRIMARY KEY (request_id, n)`) is one slot, and its
+  entries are in key order there.
+
 Table and index IDs are immutable and never reused, so a table dropped and re-created under the same name never sees
 the old rows.
 
@@ -171,13 +211,14 @@ enters the read set, so a concurrent write to the table is a conflict. The shape
 | Shape | Why | What reads less today |
 |---|---|---|
 | `WHERE status = ? ORDER BY a LIMIT n` with an index on `a` only | an index is read in order, and stops after `n` rows, only when it also takes every condition as an equality on its leading columns; with a condition left over, how far the scan must go is unknown | an index on `(status, a)`, or a partial index `ON t (a) WHERE …` that the conditions imply |
-| a range, the order, or `max()` of the primary key, inside a transaction that has already written a row in that range | the Region cannot see the uncommitted write, so the Worker reads the table itself and applies the write | read before writing, or read a narrower range than the one written to |
+| a range, the order, or `max()` of the primary key, inside a transaction that has already written a row in that range | the Region cannot see the uncommitted write, so the Worker reads by itself and applies the write: the whole table when the row key is the primary key, and all the key entries in the range when the key is declared on a rowid table (one request per Region, but no stop at `LIMIT`) | read before writing, or read a narrower range than the one written to |
 | `a = ? OR b > ?` over two indexes, when a term is only a range, or there are more than four terms | an `OR` of equalities (`email = ? OR name = ?`) is read as one index lookup per term. A range may match most of the table, and there are no table statistics to tell, so the statement keeps the one scan it has | two statements, or `UNION` |
 | a join of three or more tables where only a table written later has a narrow condition: `a JOIN b … JOIN c … WHERE c.tag = ?` | there are no table statistics, so inner joins start in the order they are written. With two tables, either order is read through the index | write the table with the narrow condition first: `c JOIN b … JOIN a …` |
 | `LIKE 'x%'` on a `COLLATE NOCASE` column, `GLOB 'x*'` on any other | the prefix is not turned into an index range | a range condition: `name >= 'x' AND name < 'y'` |
 
 A read in primary-key order that stops at `LIMIT` puts only what decided its answer into the read set: in every slot, the
-keys from the start of the range up to the last row it returned. `SELECT … WHERE id > ? ORDER BY id LIMIT 20` conflicts
+keys from the start of the range up to the last row it returned (for a declared key on a rowid table these are the keys
+of the key entries: adding or removing a row always writes its entry). `SELECT … WHERE id > ? ORDER BY id LIMIT 20` conflicts
 with a write between the bound and the twentieth row, and not with an insert after it; the newest page,
 `ORDER BY id DESC LIMIT 20`, conflicts with the insert of a newer row, which would change the page, and not with writes to
 older rows. A read that returns fewer rows than `LIMIT` has seen the end of the range, so the whole range is in the read set.

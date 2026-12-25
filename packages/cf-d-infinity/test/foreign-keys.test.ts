@@ -58,7 +58,9 @@ describe("外部キーの宣言", () => {
         "INSERT INTO p VALUES (1, 'one', 1, 2), (2, 'Two', 3, 4), (3, NULL, NULL, 5)",
         "INSERT INTO c VALUES (1, 1, 'ONE', 1, 2), (2, 2, 'two', 2, 1), (3, 9, 'nine', 3, NULL), (4, NULL, NULL, NULL, 5), (5, 3, 'one', 3, 4)",
         "INSERT INTO w VALUES ('a', 1, 0), ('b', 7, 0), ('c', NULL, 0)",
-        "INSERT INTO self VALUES ('r', NULL, 'x'), ('s', 'r', 'y'), ('t', 'zz', 'z'), ('u', 'u', 'z')",
+        // foreign_key_check は rowid を出す。主キーを宣言した rowid の表の自動採番は SQLite と違う値になる (docs/overview.md) ので、
+        // rowid を書いて入れる ("rowid" という名前の列があるので、別名の oid で指す)。
+        "INSERT INTO self (oid, id, up, \"rowid\") VALUES (1, 'r', NULL, 'x'), (2, 's', 'r', 'y'), (3, 't', 'zz', 'z'), (4, 'u', 'u', 'z')",
         "INSERT INTO lost VALUES (1, 1), (2, NULL)",
         ...["c", "w", "self", "lost", "p", "C"].map((t) => `PRAGMA foreign_key_check(${t})`),
         "PRAGMA foreign_key_check",

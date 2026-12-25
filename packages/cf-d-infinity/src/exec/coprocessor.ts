@@ -30,7 +30,7 @@ import {
   nextKeyAfter,
   slotOf,
 } from "../codec/key";
-import { encodeDataKeyForUniquePayload } from "../codec/index-entry";
+import { encodeDataKeyForUniquePayload, sharesRowSpace } from "../codec/index-entry";
 import { decodeRow } from "../codec/row";
 import { decodeTableRowSlotsFilteredSync, decodeTableRowSlotsSync } from "../codec/toast";
 import type {
@@ -113,7 +113,7 @@ export function decodeIndexCoveringRow(
  * 元の行と表現が違うことがある (1.0 は 1、NOCASE の 'A' は 'a')。主キーの照合で比べる限り、元の値と同じ順になる。
  */
 function decodePkFromIndexKey(key: Uint8Array, table: TableSchema, index: IndexSchema): SqlValue[] {
-  const header = index.kind === "local" ? decodeDataKeyHeader(key) : decodeIndexKeyHeader(key);
+  const header = sharesRowSpace(index) ? decodeDataKeyHeader(key) : decodeIndexKeyHeader(key);
   if (!header) throw new Error("corrupted key: index entry without a header");
   const afterIdx = decodeKeyTuple(key, index.keyColumns.length, header.tupleOffset, index.keyColumns.map((c) => c.dir));
   return decodeKeyTuple(key, table.pkColumns.length, afterIdx.nextOffset, table.pkColumns.map((c) => c.dir)).values;
@@ -724,11 +724,11 @@ function intersectResumeSpan(
 export const MERGE_PAGE_BYTES = 8 << 20;
 
 /**
- * slot ごとの区間を、主キーの順に併合して読むカーソル。
+ * slot ごとの区間を、鍵の順に併合して読むカーソル。
  *
- * 区間はどれも 1 つの slot の行 (`d | 表 | slot | 0 | 主キー`) の中にあるので、ヘッダの後ろのバイト列を比べれば主キーの
- * 順になる。区間ごとに 1 行だけ頭出しし、いちばん小さい (reverse なら大きい) 行を返すたびに、その区間だけを 1 つ進める。
- * 同じ主キーの行は同じ slot にしかないので、区間の間で等しい行は出ない。
+ * 区間はどれも 1 つの slot の行 (`d | 表 | slot | 0 | 主キー`) か、宣言した主キーの索引の項目 (`d | 表 | slot | indexId | 鍵 | …`) の
+ * 中にあるので、ヘッダの後ろのバイト列を比べれば鍵の順になる。区間ごとに 1 行だけ頭出しし、いちばん小さい (reverse なら大きい)
+ * ものを返すたびに、その区間だけを 1 つ進める。同じ鍵の行 (項目) は同じ slot にしかないので、区間の間で等しいものは出ない。
  */
 function mergeSlotRuns(store: SyncMvccReadable, spans: readonly KeySpan[], readTs: HlcBytes, reverse: boolean): SyncKvCursor {
   interface Run {
@@ -865,7 +865,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   }
 
   // 上位 n 件のための併合は、全部の区間を 1 つの並んだ流れとして読む (答えは 1 回で返すので、続きの位置は要らない)。
-  const merged = plan.slotMerge === true && plan.scanKind === "table" && topNState !== undefined;
+  const merged = plan.slotMerge === true && topNState !== undefined;
   const spanCount = merged ? 1 : readSpans.length;
   for (let idx = 0; idx < spanCount && !stoppedEarly && !topNExhausted; idx++) {
     let cursor: SyncKvCursor;
@@ -887,8 +887,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
         if (!entry) break;
 
         if (!plan.exactHeaderMatched) {
-          const kind =
-            plan.scanKind === "table" ? 0 : plan.index?.kind === "local" ? plan.index.indexId : undefined;
+          const kind = plan.scanKind === "table" ? 0 : plan.index && sharesRowSpace(plan.index) ? plan.index.indexId : undefined;
           if (kind !== undefined && !matchesDataHeader(entry.key, plan.table.tableId, kind)) {
             lastKey = entry.key;
             continue;

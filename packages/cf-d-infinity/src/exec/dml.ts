@@ -25,6 +25,9 @@ import {
   encodeDataKeyForUniquePayload,
   encodeIndexKeyAndPayload,
   indexSourceSlots,
+  isKeyIndex,
+  keyEntrySlot,
+  keyFollowOf,
   uniqueErrorMessage,
   type IndexEntryEncoding,
 } from "../codec/index-entry";
@@ -35,7 +38,7 @@ import {
   buildFtsUpdateOps,
   encodeFtsStatsKey,
 } from "../codec/fts";
-import { bytesEqual } from "../codec/key";
+import { bytesEqual, placesRowsByRowid } from "../codec/key";
 import { isToastPointer, type RawRowValue, type ToastPointer } from "../codec/row";
 import {
   buildToastDeleteOps,
@@ -50,6 +53,7 @@ import type {
   ColumnSchema,
   IndexColumnSpec,
   IndexSchema,
+  RowidStep,
   TableSchema,
   TxnHandle,
   WriteOp,
@@ -701,7 +705,9 @@ async function detectConflicts(
         const oldEnt = encodeOldIndexEntry(table, c.index, oldSlots);
         if (oldEnt && bytesEqual(ent.key, oldEnt.key)) continue;
       }
-      const existingIdxRaw = await txn.getPoint(ent.key);
+      // 宣言した主キーの項目が当たって、その行を使うなら、行も同じ往復で読む (行は、すぐ下の readRow が RPC を送らずに受け取る)。
+      const follow = c.index.state === "public" && skips(c) ? undefined : keyFollowOf(table, c.index);
+      const existingIdxRaw = follow ? ((await txn.batchGet([ent.key], { follow }))[0] ?? null) : await txn.getPoint(ent.key);
       if (existingIdxRaw === null) continue;
       // 一意エントリの値 `[...uniqueValues, ...pkValues]` から対象データ行のキーを得る。
       targetDataKey = encodeDataKeyForUniquePayload(table, c.index, existingIdxRaw);
@@ -1251,6 +1257,8 @@ export async function executeInsert(
   const updateCheckOrder = constraintCheckOrder(table, [], "ABORT");
   const hasAutoRowid = table.rowidMode === "hidden_rowid" || table.rowidMode === "ipk";
   const rowidSlot = hasAutoRowid ? table.pkColumns[0]!.slotIndex : -1;
+  const placedByKey = placesRowsByRowid(table);
+  const keyFollow = placedByKey ? keyFollowOf(table, table.indexes.find(isKeyIndex)) : undefined;
   const indexUsesRowid =
     hasAutoRowid &&
     table.indexes.some((idx) => indexUsesSlot(table, idx, rowidSlot));
@@ -1294,6 +1302,8 @@ export async function executeInsert(
       : checkOrder.some(replaces)
         ? deleteNeededSlots
         : NOTHING_NEEDED;
+  // 衝突した行を読む文 (置き換える、DO UPDATE) だけが、宣言した主キーの項目と一緒にその行も読む。
+  const followOnConflict = conflictNeeded !== NOTHING_NEEDED ? keyFollow : undefined;
   const writer = new RowWriter(txn, table, rt, stmt.returning, maxBytes, new TriggerRunner(txn, optOptions, nowMs, active));
   let lastInsertRowid: bigint | null = null;
   // 衝突が誤りになるか、行を置き換える INSERT は、成功するなら全ての制約を確かめる。先に全部を並べて読んでも読み過ぎにならないので、
@@ -1318,6 +1328,8 @@ export async function executeInsert(
       readonly ignoredBeforeCheck: boolean;
       readonly autoRowid: boolean;
       readonly explicitIpk: bigint | null;
+      /** 自動採番の rowid に入れる slot (鍵の項目と同じ slot に行を置く表)。 */
+      readonly slot?: number;
       readonly checks: readonly PreviewCheck[];
     }
     const wave1Keys: Uint8Array[] = [];
@@ -1386,7 +1398,7 @@ export async function executeInsert(
           constraint,
           keyIdx: addWave1Key(key),
         }));
-        previews.push({ ignoredBeforeCheck: false, autoRowid, explicitIpk, checks });
+        previews.push({ ignoredBeforeCheck: false, autoRowid, explicitIpk, slot: autoRowid ? keyEntrySlot(table, previewSlots) : undefined, checks });
         endRow = r + 1;
       } catch {
         break;
@@ -1394,11 +1406,12 @@ export async function executeInsert(
     }
 
     if (previews.length > 0) {
-      const hopedSteps = previews.flatMap((p) => (p.ignoredBeforeCheck ? [] : p.explicitIpk !== null ? [p.explicitIpk] : p.autoRowid ? [null] : []));
-      if (hopedSteps.some((s) => s === null) && txn.peekRowidKeys) {
+      const hopedSteps = previews.flatMap((p): RowidStep[] => (p.ignoredBeforeCheck ? [] : p.explicitIpk !== null ? [p.explicitIpk] : p.autoRowid ? [p.slot ?? null] : []));
+      if (hopedSteps.some((s) => typeof s !== "bigint") && txn.peekRowidKeys) {
         for (const k of await txn.peekRowidKeys(table.tableId, hopedSteps)) addWave1Key(k);
       }
-      const wave1Vals = wave1Keys.length > 0 ? await txn.batchGet(wave1Keys, { recordReadSpan: false }) : [];
+      // 宣言した主キーの項目が当たれば (衝突)、その行も同じ往復で読む。置き換える行や DO UPDATE の行を、次の波で読みに行かない。
+      const wave1Vals = wave1Keys.length > 0 ? await txn.batchGet(wave1Keys, { recordReadSpan: false, ...(followOnConflict ? { follow: followOnConflict } : {}) }) : [];
       const wave2Keys: Uint8Array[] = [];
       const wave2Seen = new Set<string>(wave1IndexByHex.keys());
       const pushWave2 = (key: Uint8Array) => {
@@ -1408,7 +1421,7 @@ export async function executeInsert(
         wave2Keys.push(key);
       };
 
-      const rowidSteps: (bigint | null)[] = [];
+      const rowidSteps: RowidStep[] = [];
       for (const p of previews) {
         if (p.ignoredBeforeCheck) continue;
         let stop: UniqueConstraint | undefined;
@@ -1433,11 +1446,11 @@ export async function executeInsert(
           rowidSteps.push(p.explicitIpk);
         } else if (p.autoRowid) {
           const u = stop?.upsert;
-          if (!canDeferAutoRowid || !stop || (u && u.action !== "NOTHING" && upsertUsesExcludedRowid(u))) rowidSteps.push(null);
+          if (!canDeferAutoRowid || !stop || (u && u.action !== "NOTHING" && upsertUsesExcludedRowid(u))) rowidSteps.push(p.slot ?? null);
         }
       }
 
-      if (rowidSteps.some((s) => s === null) && txn.peekRowidKeys) {
+      if (rowidSteps.some((s) => typeof s !== "bigint") && txn.peekRowidKeys) {
         const rowidKeys = await txn.peekRowidKeys(table.tableId, rowidSteps);
         for (const k of rowidKeys) pushWave2(k);
       }
@@ -1483,17 +1496,21 @@ export async function executeInsert(
       if (stmt.triggers && stmt.triggers.before.length > 0) {
         if (!(await writer.beforeInsert(slots, insertRules, autoRowid ? rowidSlot : undefined, stmt.triggers))) continue;
       }
-      let deferredRowid = autoRowid && canDeferAutoRowid;
-      if (autoRowid && !deferredRowid) slots[rowidSlot] = sqlInt(await txn.allocateRowid(table.tableId));
+      // 鍵の項目と同じ slot に行を置く表は、鍵の先頭の列の値が決まってから (finish の後で) 採番する。行の規則が rowid を読む表だけは
+      // 先に採番する: slot は親和性を掛ける前の値から決まるので、鍵の項目と別の slot になることがある (答えは変わらない)。
+      const lateRowid = autoRowid && placedByKey && !insertRules.refsSlot(rowidSlot);
+      let deferredRowid = autoRowid && (canDeferAutoRowid || lateRowid);
+      if (autoRowid && !deferredRowid) slots[rowidSlot] = sqlInt(await txn.allocateRowid(table.tableId, keyEntrySlot(table, slots)));
       const ensureRowid = async () => {
         if (!deferredRowid) return;
-        slots[rowidSlot] = sqlInt(await txn.allocateRowid(table.tableId));
+        slots[rowidSlot] = sqlInt(await txn.allocateRowid(table.tableId, keyEntrySlot(table, slots)));
         deferredRowid = false;
       };
 
       const finished = insertRules.finish(slots, deferredRowid ? { skipSlot: rowidSlot } : {});
       if (!finished) continue; // 動作が IGNORE の制約を破った
       slots = finished;
+      if (!canDeferAutoRowid) await ensureRowid();
 
       // PK / UNIQUE 衝突検査 (SQLite と同じ制約順。最初の衝突が UPSERT 句の選択とエラー表示を決める)
       const { replaced, stop } = await detectConflicts(
@@ -1635,7 +1652,7 @@ export async function executeUpdate(
     nowMs,
     maxMemoryBytes: maxBytes,
   });
-  const matched = await collectPlanRows(targetPhys, rt);
+  const matched = await collectPlanRows(targetPhys, { ...rt, rowsFollow: true });
   const pkWidth = table.pkColumns.length;
   const matchedPks = stmt.orderBy && !stmt.from ? matched : distinctTargetsInKeyOrder(table, matched);
   /** 代入する値が計画の側で決まっているなら、その行の値。 */
@@ -1779,7 +1796,7 @@ export async function executeDelete(
     nowMs,
     maxMemoryBytes: maxBytes,
   });
-  const matched = await collectPlanRows(targetPhys, rt);
+  const matched = await collectPlanRows(targetPhys, { ...rt, rowsFollow: true });
   const matchedPks = stmt.orderBy ? matched : distinctTargetsInKeyOrder(table, matched);
 
   // 2. 本体行だけを 1 回の batchGet で取得し、索引・FTS・RETURNING に必要な列だけを水和する (非参照 TOAST 列は 0 読取)

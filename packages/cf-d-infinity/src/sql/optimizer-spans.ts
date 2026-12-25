@@ -13,13 +13,14 @@ import {
   encodeGlobalIndexPrefix,
   encodeKeyValue,
   encodeLocalIndexPrefix,
-  encodeUniqueIndexKey,
   encodeUniqueIndexPrefix,
+  hashSlotOf,
   prefixEnd,
   SLOT_NUMBERS,
   slotOf,
   withDataSlot,
 } from "../codec/key";
+import { encodeUniquePointKey, isKeyIndex } from "../codec/index-entry";
 import type { IndexColumnSpec, IndexSchema, KeySpan, TableSchema } from "../contracts/phase1";
 import {
   applyAffinity,
@@ -855,6 +856,11 @@ function buildSpansForKeySpecs(
   constraints: ReadonlyMap<string, ColConstraint>,
   maxSpans: number = MAX_IN_SPAN_EXPANSION,
   maxBytes: number = MAX_IN_SPAN_BYTES,
+  /**
+   * 項目を、鍵の先頭の列の値で決まる slot に置く索引 (宣言した主キーの索引) の、その slot。basePrefix は slot 0 のヘッダで渡す。
+   * 先頭の列の値が決まれば区間をその slot に置き、決まらなければ同じ区間を全部の slot に並べる。
+   */
+  slotOfFirst?: (first: SqlValue) => number,
 ): {
   spans: KeySpan[];
   matchedCols: number;
@@ -878,6 +884,14 @@ function buildSpansForKeySpecs(
       impossible: true,
     };
   }
+
+  // 先頭の列の値が v の区間の頭を、その slot に置く。
+  const placed = (i: number, prefix: Uint8Array, v: SqlValue) => (slotOfFirst && i === 0 ? withDataSlot(prefix, slotOfFirst(v)) : prefix);
+  // 先頭の列の値が決まらなかった区間を、全部の slot に並べる (slot の昇順に並ぶ)。
+  const everySlot = (spans: KeySpan[], firstFixed: boolean): KeySpan[] =>
+    slotOfFirst && !firstFixed
+      ? SLOT_NUMBERS.flatMap((slot) => spans.map((sp) => ({ startKey: withDataSlot(sp.startKey, slot), endKey: withDataSlot(sp.endKey, slot) })))
+      : spans;
 
   // 先頭列から連続する等値 (および最大 1 列の IN リスト展開) を辿り、最後の列で範囲制約を適用する。
   let prefixes: Uint8Array[] = [basePrefix];
@@ -905,7 +919,7 @@ function buildSpansForKeySpecs(
 
     if (c.eq !== undefined && !c.isNull) {
       const ev = encodeKeyValue(c.eq, spec.dir, spec.collation);
-      prefixes = prefixes.map((p) => concatBytes([p, ev]));
+      prefixes = prefixes.map((p) => placed(i, concatBytes([p, ev]), c.eq!));
       if (isNullOrNaN(c.eq)) tuples = null;
       else if (tuples) tuples = tuples.map((t) => [...t, c.eq!]);
       matchedCols++;
@@ -914,7 +928,7 @@ function buildSpansForKeySpecs(
     }
     if (c.isNull) {
       const ev = encodeKeyValue(null, spec.dir, spec.collation);
-      prefixes = prefixes.map((p) => concatBytes([p, ev]));
+      prefixes = prefixes.map((p) => placed(i, concatBytes([p, ev]), null));
       tuples = null;
       matchedCols++;
       if (!sawMultiValue) singleValuePrefixCols++;
@@ -927,7 +941,7 @@ function buildSpansForKeySpecs(
         const p = prefixes[pi]!;
         const t = nextTuples ? tuples![pi]! : null;
         for (const v of c.inValues) {
-          next.push(concatBytes([p, encodeKeyValue(v, spec.dir, spec.collation)]));
+          next.push(placed(i, concatBytes([p, encodeKeyValue(v, spec.dir, spec.collation)]), v));
           if (nextTuples && t) nextTuples.push([...t, v]);
         }
       }
@@ -948,7 +962,7 @@ function buildSpansForKeySpecs(
         if (sp) spans.push(sp);
       }
       return {
-        spans: normalizeSpans(spans),
+        spans: normalizeSpans(everySlot(spans, i > 0)),
         matchedCols: matchedCols + 1,
         singleValuePrefixCols,
         eqOrInCols: matchedCols,
@@ -968,7 +982,7 @@ function buildSpansForKeySpecs(
   }
   const isPoint = matchedCols === keySpecs.length && spans.length === 1;
   return {
-    spans: normalizeSpans(spans),
+    spans: normalizeSpans(everySlot(spans, matchedCols > 0)),
     matchedCols,
     singleValuePrefixCols,
     eqOrInCols: matchedCols,
@@ -1581,18 +1595,25 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
       continue;
     }
 
-    // グローバル索引 (`g/`) または 一意索引 (`u/`)
-    const hdr =
-      index.kind === "unique"
+    // グローバル索引 (`g/`)、一意索引 (`u/`)、宣言した主キーの索引 (行と同じ `d/` の、鍵の先頭の列のハッシュの slot)
+    const keyed = isKeyIndex(index);
+    const slotOfFirst = keyed ? (first: SqlValue) => hashSlotOf(first, keySpecs[0]!.collation) : undefined;
+    const hdr = keyed
+      ? encodeLocalIndexPrefix(table.tableId, 0, index.indexId)
+      : index.kind === "unique"
         ? encodeUniqueIndexPrefix(table.tableId, index.indexId)
         : encodeGlobalIndexPrefix(table.tableId, index.indexId);
-    let spanRes = buildSpansForKeySpecs(hdr, keySpecs, slotToScanIdx, idxConstraints);
+    const spansFor = (cons: ReadonlyMap<string, ColConstraint>) =>
+      buildSpansForKeySpecs(hdr, keySpecs, slotToScanIdx, cons, MAX_IN_SPAN_EXPANSION, MAX_IN_SPAN_BYTES, slotOfFirst);
+    let spanRes = spansFor(idxConstraints);
     if (spanRes.impossible) return "empty";
     // 欲しい並びで読める索引。等値で決まる接頭辞の次の列が並びの列で、条件を使い切っている。
+    // 宣言した主キーの索引は、先頭の列が決まらなければ slot ごとに分かれている。その並びは slot を併合して読む
+    // (optimizer-physical の matchIndexOrder) ので、ここでも並びを持つ索引として扱う。
     const ordered = !isPartial && spanRes.eqOrInCols === spanRes.singleValuePrefixCols && providesOrder(keySpecs, spanRes.singleValuePrefixCols);
     if (ordered) {
       const next = keySpecs[spanRes.singleValuePrefixCols]!;
-      const narrowed = buildSpansForKeySpecs(hdr, keySpecs, slotToScanIdx, withOrderNotNull(idxConstraints, next));
+      const narrowed = spansFor(withOrderNotNull(idxConstraints, next));
       if (!narrowed.impossible) spanRes = { ...narrowed, matchedCols: Math.max(narrowed.matchedCols, spanRes.matchedCols) };
     }
     // 部分索引はキー列制約 0 本でも `whereExpr` により十分絞り込まれているため非カバーでも候補にする。
@@ -1627,19 +1648,7 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
 
     const uniquePointKeys =
       !coveringMap && index.kind === "unique" && spanRes.pointTuples && spanRes.pointTuples.length > 0
-        ? dedupeSortedKeys(
-            spanRes.pointTuples.map((vals) =>
-              encodeUniqueIndexKey(
-                table.tableId,
-                index.indexId,
-                vals,
-                [],
-                index.keyColumns.map((k) => k.dir),
-                [],
-                index.keyColumns.map((k) => k.collation),
-              ),
-            ),
-          )
+        ? dedupeSortedKeys(spanRes.pointTuples.map((vals) => encodeUniquePointKey(table, index, vals)))
         : undefined;
 
     candidates.push({

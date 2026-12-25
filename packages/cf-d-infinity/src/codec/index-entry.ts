@@ -13,6 +13,9 @@
 // - グローバル索引 (`g/<tableId><indexId>` + enc(idx) + enc(pk)): `value = encodeRow(idxValues)`。
 // - 一意索引 (`u/<tableId><indexId>` + enc(idx) + 0x00、NULL か NaN を含むときは 0x01 + enc(pk)):
 //   `value = encodeRow([...idxValues, ...pkValues])`。値側の主キーから対象の行キーを組み立てる。
+// - 宣言した主キーの索引 (主キーを宣言した rowid の表の、origin "pk" の一意索引。`d/<tableId><slot>/<indexId>` + 一意索引と同じ後ろ):
+//   値も一意索引と同じ。`slot` は鍵の先頭の列の値のハッシュ。その表の行の `slot` は rowid の下位の桁で、自動採番の rowid は
+//   項目と同じ slot になるように作る (key.ts の placesRowsByRowid)。項目と行が同じ slot にあることは、読む側の前提にしない。
 
 import {
   KEY_PREFIX_UNIQUE_INDEX,
@@ -22,10 +25,17 @@ import {
   decodeKeyTuple,
   encodeDataRowKey,
   encodeGlobalIndexKey,
+  encodeGlobalIndexPrefix,
+  encodeKeyIndexKey,
   encodeLocalIndexKey,
+  encodeLocalIndexPrefix,
   encodeUniqueIndexKey,
+  encodeUniqueIndexPrefix,
+  hashSlotOf,
   nextKeyAfter,
+  placesRowsByRowid,
   prefixEnd,
+  rowidSlot,
   slotOf,
 } from "./key";
 import {
@@ -35,7 +45,7 @@ import {
   type RawRowValue,
 } from "./row";
 import { fillVirtualColumns, hasVirtualColumns, storedSlotsFor } from "./generated";
-import type { IndexColumnSpec, IndexSchema, KeySpan, TableSchema } from "../contracts/phase1";
+import type { IndexColumnSpec, IndexSchema, KeyFollow, KeySpan, TableSchema } from "../contracts/phase1";
 import { ConflictError, PredicateEvalError, ResourceLimitError, SnapshotTooOldError } from "../errors";
 import { collectColRefs, passesSync, type EvalContext } from "../sql/expr";
 import { evalRowExpr, rowExprContext } from "../sql/row-expr";
@@ -44,6 +54,65 @@ import type { SqlValue } from "../value";
 
 /** 索引キー単体の最大バイト数 (64 KiB)。超えれば配置非依存に ResourceLimitError を返す (Q11)。 */
 export const MAX_INDEX_KEY_BYTES = 64 * 1024;
+
+/**
+ * 宣言した主キーの索引か (主キーを宣言した rowid の表の、origin "pk" の一意索引)。
+ * その項目は `u/` ではなく、鍵の先頭の列のハッシュの slot (`d | 表 | slot | indexId | …`) に置く。行もその slot に来るように rowid を
+ * 採番する (key.ts の placesRowsByRowid) ので、鍵で 1 行を引く読取は 1 つの Region で済む。
+ */
+export function isKeyIndex(index: Pick<IndexSchema, "origin">): boolean {
+  return index.origin === "pk";
+}
+
+/**
+ * 行 rowSlots の、宣言した主キーの索引の項目を置く slot。rowid の採番に渡して、行を同じ slot に置く (key.ts の rowidOf)。
+ * その索引のない表では undefined。
+ */
+export function keyEntrySlot(table: TableSchema, rowSlots: readonly SqlValue[]): number | undefined {
+  if (!placesRowsByRowid(table)) return undefined;
+  const index = table.indexes.find(isKeyIndex)!;
+  const first = index.keyColumns[0]!;
+  const keyRow = withVirtualColumns(table, rowSlots, () => indexKeySlots(index));
+  return hashSlotOf(indexKeyValue(first, keyRow), first.collation);
+}
+
+/** 索引の項目が、表の行と同じ `d | 表 | slot | …` の空間にあるか (ローカル索引と、宣言した主キーの索引)。 */
+export function sharesRowSpace(index: Pick<IndexSchema, "kind" | "origin">): boolean {
+  return index.kind === "local" || isKeyIndex(index);
+}
+
+/**
+ * 鍵の先頭の列の値が first の項目の、キーの頭 (鍵の値の手前まで)。slot に置く索引は、その値から slot が決まる:
+ * ローカル索引は行の slot (先頭の列は主キーの先頭の列)、宣言した主キーの索引は値のハッシュの slot。
+ */
+export function indexKeyHeader(table: TableSchema, index: IndexSchema, first: SqlValue): Uint8Array {
+  const collation = index.keyColumns[0]?.collation ?? "BINARY";
+  if (index.kind === "local") return encodeLocalIndexPrefix(table.tableId, slotOf(table, first, collation), index.indexId);
+  if (isKeyIndex(index)) return encodeLocalIndexPrefix(table.tableId, hashSlotOf(first, collation), index.indexId);
+  return (index.kind === "unique" ? encodeUniqueIndexPrefix : encodeGlobalIndexPrefix)(table.tableId, index.indexId);
+}
+
+/** 一意索引の全列の値 (NULL も NaN も含まない) が決める、ただ 1 つのキー。 */
+export function encodeUniquePointKey(table: TableSchema, index: IndexSchema, values: readonly SqlValue[]): Uint8Array {
+  const dirs = index.keyColumns.map((k) => k.dir);
+  const colls = index.keyColumns.map((k) => k.collation);
+  return (isKeyIndex(index) ? encodeKeyIndexKey : encodeUniqueIndexKey)(table.tableId, index.indexId, values, [], dirs, [], colls);
+}
+
+/** 表 table の、宣言した主キーの索引 index を点で読むときの follow。その索引でなければ undefined。 */
+export function keyFollowOf(table: TableSchema, index: IndexSchema | undefined): KeyFollow | undefined {
+  return index && isKeyIndex(index) ? { tableId: table.tableId, indexId: index.indexId } : undefined;
+}
+
+/** follow の指す索引の項目 (キーと値) から、その行のキーを作る。その索引の項目でなければ null。 */
+export function rowKeyOfKeyEntry(follow: KeyFollow, key: Uint8Array, value: Uint8Array): Uint8Array | null {
+  const h = decodeDataKeyHeader(key);
+  if (!h || h.tableId !== follow.tableId || h.kind !== follow.indexId || follow.indexId === 0) return null;
+  const values = decodeRow(value);
+  const rowid = values[values.length - 1];
+  if (!rowid || rowid.tag !== "int") return null;
+  return encodeDataRowKey(follow.tableId, rowidSlot(rowid.value), [rowid]);
+}
 
 /** 索引エントリ 1 件のキーと値。 */
 export interface IndexEntryEncoding {
@@ -130,9 +199,16 @@ export function solePointKey(table: TableSchema, index: IndexSchema | undefined,
       const pk = table.pkColumns;
       return decodeKeyTuple(start, pk.length, header.tupleOffset, pk.map((c) => c.dir)).nextOffset === start.length ? start : null;
     }
-    const header = decodeIndexKeyHeader(start);
-    if (index.kind !== "unique" || !header || header.prefix !== KEY_PREFIX_UNIQUE_INDEX) return null;
-    if (header.tableId !== table.tableId || header.indexId !== index.indexId) return null;
+    if (index.kind !== "unique") return null;
+    let header: { readonly tableId: number; readonly tupleOffset: number } | undefined;
+    if (isKeyIndex(index)) {
+      const h = decodeDataKeyHeader(start);
+      header = h && h.kind === index.indexId ? h : undefined;
+    } else {
+      const h = decodeIndexKeyHeader(start);
+      header = h && h.prefix === KEY_PREFIX_UNIQUE_INDEX && h.indexId === index.indexId ? h : undefined;
+    }
+    if (!header || header.tableId !== table.tableId) return null;
     const cols = index.keyColumns;
     const { values, nextOffset } = decodeKeyTuple(start, cols.length, header.tupleOffset, cols.map((c) => c.dir));
     if (nextOffset !== start.length || values.some((v) => v === null || (v.tag === "real" && Number.isNaN(v.value)))) return null;
@@ -249,7 +325,7 @@ export function encodeIndexKeyAndPayload(
     key = encodeGlobalIndexKey(table.tableId, index.indexId, ...tail);
     value = encodeRow(idxVals);
   } else {
-    key = encodeUniqueIndexKey(table.tableId, index.indexId, ...tail);
+    key = (isKeyIndex(index) ? encodeKeyIndexKey : encodeUniqueIndexKey)(table.tableId, index.indexId, ...tail);
     value = encodeRow([...idxVals, ...pkVals]);
   }
   if (key.byteLength > MAX_INDEX_KEY_BYTES) {

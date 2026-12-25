@@ -415,15 +415,22 @@ export interface IndexOutputSource {
  */
 export interface KeyOrderReadBound {
   readonly table: TableSchema;
-  /** 走査の区間。どれも 1 つの slot の行の中にある。 */
+  /**
+   * 宣言した主キーの索引の項目を読んだなら、その索引。以下の「鍵」は、その索引の列になる (なければ表の主キー)。
+   * 項目のキーは `鍵の符号 | 0x00`、NULL を含む鍵では `鍵の符号 | 0x01 | rowid`。
+   */
+  readonly index?: IndexSchema;
+  /** 走査の区間。どれも 1 つの slot の行 (索引なら項目) の中にある。 */
   readonly spans: readonly KeySpan[];
-  /** 1 つの値で固定された、主キーの先頭からの列の数 (どの区間の鍵も、その値の符号で始まる)。 */
+  /** 1 つの値で固定された、鍵の先頭からの列の数 (どの区間の鍵も、その値の符号で始まる)。 */
   readonly fixedCols: number;
   /**
-   * 主キーの各列の値を持つ ORDER BY の項の番号。固定された列より後ろに、項にない列 (-1) があれば、範囲を決められないので
+   * 鍵の各列の値を持つ ORDER BY の項の番号。固定された列より後ろに、項にない列 (-1) があれば、範囲を決められないので
    * 区間の全体を載せる。
    */
   readonly pkTerms: readonly number[];
+  /** 索引の項目を読んだときの、rowid の値を持つ ORDER BY の項の番号 (なければ -1)。NULL を含む鍵の項目のキーを作るのに要る。 */
+  readonly rowidTerm?: number;
   /** 主キーの大きい方から読んだ。 */
   readonly reverse: boolean;
 }
@@ -479,9 +486,10 @@ export interface V2CoprocessorPlan extends CoprocessorPlanBase {
   readonly indexOutputMap?: readonly IndexOutputSource[];
   readonly reverse?: boolean;
   /**
-   * 表の走査の区間を、主キーの順に併合して読む (topN と一緒に使う)。区間はどれも 1 つの slot の行 (kind = 0) の中にあり、
-   * その中は主キーの順に並んでいる。区間ごとに頭出しし、鍵のヘッダの後ろ (主キーの符号) の小さい順 (reverse なら大きい順) に
-   * 行を取り出すので、上位 n 件は「区間の数 + n 行」で決まる。Region をまたぐ分は、Worker の上位 n 件が併合する。
+   * 走査の区間を、鍵の順に併合して読む (topN と一緒に使う)。区間はどれも 1 つの slot の、行 (kind = 0) か、宣言した主キーの
+   * 索引の項目 (kind = indexId) の中にあり、その中は鍵の順に並んでいる。区間ごとに頭出しし、鍵のヘッダの後ろ (鍵の符号) の
+   * 小さい順 (reverse なら大きい順) に取り出すので、上位 n 件は「区間の数 + n 行」で決まる。Region をまたぐ分は、Worker の
+   * 上位 n 件が併合する。
    */
   readonly slotMerge?: boolean;
   readonly filter?: BoundExpr;

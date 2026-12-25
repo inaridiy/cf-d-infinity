@@ -145,13 +145,14 @@ const known = (cause: string) => cause in KNOWN || cause in PENDING || ("other:*
  * 取引の中でだけ費用が増える、直していない形。
  * - 行ごとの副問い合わせの評価が直列に並ぶ形。費用は増えないが、往復が外側の行の数だけ続く。
  * - key-order-own-writes: 主キーの範囲と順を slot ごとに読む文 (test/pk-order.test.ts) は、取引が同じ範囲に書いた後は
- *   Coprocessor を使えず、Worker が表を読んで自分の書込を重ねる。再現は test/open/key-order-own-writes.test.ts。
+ *   Coprocessor を使えず、Worker が自分で読んで自分の書込を重ねる。行の鍵が主キーの表は表を、主キーを宣言した rowid の表は
+ *   範囲に当たる主キーの項目を、全部読む (上位 n 件で止まれない)。再現は test/open/key-order-own-writes.test.ts。
  * - order-ties: 索引の順に読んで LIMIT で止まる文も同じ。取引が索引の同じ範囲に書いた後は、Worker が索引を読み切る
  *   (seed 173: 単独 8 行が、取引の中で 208 行)。上限の検査は test/open/reads-after-own-writes.test.ts。
  */
 const KNOWN_TXN = new Set(["correlated-range", "other:subquery", "other:sub-in-select", "other:sub-in-set", "key-order-own-writes", "order-ties"]);
-/** D∞ の計画が、表を slot ごとの区間 (100 以上の区間) で読むか。 */
-const readsSlotRuns = (plan: string) => /CoprocessorScan\(tbl:.*spans=\d{3,}\)/.test(plan);
+/** D∞ の計画が、表の行か、宣言した主キーの項目を、slot ごとの区間 (slot の数である 64 以上の区間) で読むか。 */
+const readsSlotRuns = (plan: string) => /CoprocessorScan\((tbl|idx):.*spans=(6[4-9]|[7-9]\d|\d{3,})\)/.test(plan);
 
 const cost = (m: Measure) => ({ rows: m.rows, rpcs: m.rpcs, trips: m.trips, methods: m.methods });
 const modeOf = (stmt: Stmt): Mode => (stmt.kind === "select" ? "auto" : "rollback");

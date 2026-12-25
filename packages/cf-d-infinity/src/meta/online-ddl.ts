@@ -30,6 +30,7 @@ import {
   decodeFullRawTableRow,
   encodeIndexKeyAndPayload,
   indexMatchesRow,
+  sharesRowSpace,
 } from "../codec/index-entry";
 import {
   compareBytes,
@@ -255,7 +256,7 @@ export class OnlineDdlCoordinator {
     let { snapshotTs } = job;
     if (!snapshotTs) {
       const clocks: HlcBytes[] = [];
-      await this.broadcast(index.kind === "local" ? [rows] : [rows, indexSpan(index)], async (r) =>
+      await this.broadcast(sharesRowSpace(index) ? [rows] : [rows, indexSpan(index)], async (r) =>
         void clocks.push(await rpc(r.regionId, "pinBackfill", { ...epochs(r, epoch), backfillId })),
       );
       snapshotTs = (await meta.recordOnlineDdl(backfillId, epoch, { snapshotTs: maxTs(clocks) }))?.snapshotTs;

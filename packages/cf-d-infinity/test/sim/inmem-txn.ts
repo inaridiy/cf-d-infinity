@@ -28,6 +28,10 @@ import {
   hashSlotOf,
   isOverflowKey,
   isPureOverflowSpan,
+  placesRowsByRowid,
+  rowidOf,
+  rowidSeq,
+  slotOf,
 } from "../../src/codec/key";
 import { isToastPointer } from "../../src/codec/row";
 import { decodeTableRowSlotsSync } from "../../src/codec/toast";
@@ -57,7 +61,7 @@ import { mutate, resolveIndexColumns, snapshot, type CatalogState } from "../../
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
 import type { Runtime } from "../../src/runtime";
 import { asciiFold, type SqlValue } from "../../src/value";
-import { decodeFullRawTableRow, encodeIndexKeyAndPayload } from "../../src/codec/index-entry";
+import { decodeFullRawTableRow, encodeIndexKeyAndPayload, sharesRowSpace } from "../../src/codec/index-entry";
 import { matchesDataHeader, runV2Coprocessor } from "../../src/exec/coprocessor";
 import { isStillBound } from "../../src/sql/bound-table";
 import type { V2CoprocessorPlan } from "../../src/sql/plan";
@@ -214,7 +218,7 @@ export function indexEntryForRow(
 
 /** キーが表 `table` の索引 `index` のエントリか。 */
 export function isIndexEntryKey(key: Uint8Array, table: TableSchema, index: IndexSchema): boolean {
-  if (index.kind === "local") return matchesDataHeader(key, table.tableId, index.indexId);
+  if (sharesRowSpace(index)) return matchesDataHeader(key, table.tableId, index.indexId);
   const pref =
     index.kind === "unique"
       ? encodeUniqueIndexPrefix(table.tableId, index.indexId)
@@ -852,7 +856,7 @@ export class InMemTxnClient implements TxnClient {
       if (ent) expected.set(keyToHex(ent.key), keyToHex(ent.value));
     }
     const span: KeySpan =
-      index.kind === "local"
+      sharesRowSpace(index)
         ? encodeDataTableSpan(table.tableId)
         : (() => {
             const pref =
@@ -877,15 +881,20 @@ export class InMemTxnClient implements TxnClient {
     return { expected: expected.size, actual: actual.size, missing, orphan };
   }
 
-  allocateNextRowid(tableId: number): bigint {
+  /**
+   * 表ごとの採番の位置から、次の rowid を作る。主キーを宣言した rowid の表 (keyed) は、位置が通し番号 seq で、rowid は
+   * `seq * slot の数 + slot` (src/codec/key.ts の rowidOf。分散実装と同じ値になる)。
+   */
+  allocateNextRowid(tableId: number, keyed = false, slot = 0): bigint {
     const next = (this.rowidCounters.get(tableId) ?? 0n) + 1n;
     this.rowidCounters.set(tableId, next);
-    return next;
+    return keyed ? rowidOf(next, slot) : next;
   }
 
-  bumpRowidCounterIfNeeded(tableId: number, rowid: bigint): void {
+  bumpRowidCounterIfNeeded(tableId: number, rowid: bigint, keyed = false): void {
     const cur = this.rowidCounters.get(tableId) ?? 0n;
-    if (rowid > cur) this.rowidCounters.set(tableId, rowid);
+    const at = keyed ? rowidSeq(rowid) : rowid;
+    if (at > cur) this.rowidCounters.set(tableId, at);
   }
 
   /** 版 prev (なければ公開中の版) を MetaDO の持つ形にした写し。採番の続きは常にクライアントのもの。 */
@@ -983,7 +992,7 @@ export class InMemTxnClient implements TxnClient {
               const pkSlot = table.pkColumns[0]!.slotIndex;
               const v = slots[pkSlot];
               if (v !== null && v !== undefined && !isToastPointer(v) && v.tag === "int") {
-                this.bumpRowidCounterIfNeeded(tableId, v.value);
+                this.bumpRowidCounterIfNeeded(tableId, v.value, placesRowsByRowid(table));
               }
             }
           }
@@ -1136,16 +1145,16 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
     this.stagedRowidMax = null;
   }
 
-  async allocateRowid(tableId: number): Promise<bigint> {
+  async allocateRowid(tableId: number, slot = 0): Promise<bigint> {
     const table = this.catalog.tablesById.get(tableId);
+    const keyed = table !== undefined && placesRowsByRowid(table);
     const staged = this.stagedRowidMaxFor(tableId);
-    if (staged !== undefined) this.client.bumpRowidCounterIfNeeded(tableId, staged);
+    if (staged !== undefined) this.client.bumpRowidCounterIfNeeded(tableId, staged, keyed);
     for (;;) {
-      const candidate = this.client.allocateNextRowid(tableId);
+      const candidate = this.client.allocateNextRowid(tableId, keyed, slot);
       if (!table) return candidate;
       // 既に取引内で明示挿入された rowid と衝突しないか確認
-      const slot = hashSlotOf({ tag: "int", value: candidate }, "BINARY");
-      const dataKey = encodeDataRowKey(tableId, slot, [{ tag: "int", value: candidate }]);
+      const dataKey = encodeDataRowKey(tableId, slotOf(table, { tag: "int", value: candidate }), [{ tag: "int", value: candidate }]);
       const existing = await this.getPoint(dataKey);
       if (existing === null) return candidate;
     }

@@ -4,6 +4,7 @@ import {
   decodeFullRawTableRow,
   encodeIndexKeyAndPayload,
   indexMatchesRow,
+  sharesRowSpace,
   uniqueErrorMessage,
 } from "../codec/index-entry";
 import {
@@ -45,9 +46,10 @@ export function header(key: Uint8Array):
   return undefined;
 }
 
-/** 索引 1 本のエントリを全て含む最小の連続区間。ローカル索引は行と混ざるので、表の d/ 区間になる。 */
-export function indexSpan({ kind, tableId, indexId }: IndexSchema): KeySpan {
-  if (kind === "local") return encodeDataTableSpan(tableId);
+/** 索引 1 本のエントリを全て含む最小の連続区間。ローカル索引と宣言した主キーの索引は行と混ざるので、表の d/ 区間になる。 */
+export function indexSpan(index: IndexSchema): KeySpan {
+  const { kind, tableId, indexId } = index;
+  if (sharesRowSpace(index)) return encodeDataTableSpan(tableId);
   return prefixSpan((kind === "global" ? encodeGlobalIndexPrefix : encodeUniqueIndexPrefix)(tableId, indexId));
 }
 

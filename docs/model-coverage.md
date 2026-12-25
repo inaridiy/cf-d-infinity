@@ -252,12 +252,42 @@ load. These are not replays of a counterexample. They confirm that a randomized 
 | `q9-txn-staged-ddl-replays` (chaos) | `lostConcurrentWrite`, `leakUncommittedDdl` |
 | `distributed-sql-concurrent` | `readThroughIntent`, `refreshIgnoresIntent`, `noReadIntent`, `noEmptyCheck` |
 | `known-input-units` | `retryUnknownCommit` |
-| `key-order-serial` (reads in primary-key order that stop at `LIMIT`, replayed in commit order against SQLite) | `keyOrderReadsUnrecorded`, `keyOrderReadsShort` |
+| `key-order-serial` (reads in primary-key order that stop at `LIMIT`, replayed in commit order against SQLite; run with row keys and with a declared `TEXT` key on a rowid table, whose order is read from the key entries) | `keyOrderReadsUnrecorded`, `keyOrderReadsShort` (both caught with both kinds of key) |
+| `point-read-serial` (transactions that read and write single rows by key, replayed in commit order against SQLite) | `pointReadsUnrecorded`, `cachedPointReadsUnrecorded`, `followedRowsUnrecorded` |
 | `backup-restore-chaos` | `pinIgnoresIntent`, `writeOnlyIndexAsPublic`, `unscopedPartPath`, `unconditionalManifest`, `restoreDropsCounter`, `routesBeforeHydration` |
 | `elle-kv` | `skipUncertaintyRefresh`, `hlcAheadOfWall`, `refreshIgnoresIntent`, `refreshNoClock` (also while the schema of another table keeps changing) |
 
 `windowIgnoresLogical` and `windowLatestOnly` show only when the skew is close to the window's width, so they are
 checked by the replays above and not by `elle-kv`.
+
+## Reads that have no model of their own
+
+**The follow read** (`batchGet` with `follow`, `src/region/region-kernel.ts`). A point read of a declared-key entry
+asks the Region to return, in the same request, the row that the entry points to. No model was written for it, because
+it adds no state and no message to Q2: it is two point reads at one snapshot, sent as one request.
+
+- The Region reads the entry at `readTs`, derives the row's key from the entry's value, and reads that key at the same
+  `readTs`, inside one synchronous step. A transaction that sent two `get` requests with that `readTs` would see the
+  same two values, so every Q2 invariant over "the values read at `readTs`" covers the pair.
+- Both keys pass the same two checks as any point read. Write intents: the Region refuses the request if an intent
+  with `prep_ts < readTs` covers the entry or the row (Q2 condition 6). Uncertainty window: the row's key is known only
+  after the entry is read, so the Region checks the window of the followed keys after it has read them, and the
+  transaction asks for that window on every send of such a request (a retry after a blocked read may follow another
+  key).
+- Both keys go into the read set, so commit-time validation (Q2 conditions 1–4) covers the row exactly as if it had
+  been read by its own request. `followedRowsUnrecorded` drops that, and `point-read-serial` must then find a lost
+  update.
+- The row is returned only when the Region that holds the entry also holds the row. Otherwise the transaction reads
+  the row from its Region as before, so no answer depends on placement (rule 4). The check is
+  `declared-key-layout`: every statement shape over tables whose rows and key entries are in the same slot, in
+  different slots (explicit rowid, updated first key column) and in different Regions (1, 4 and 8 Regions), compared
+  with SQLite, in and out of transactions.
+
+**The multi-span scan** (`scan` with `spans`). The Worker-side read of slot spans (used when a transaction has written
+into the range it reads) sends the spans a Region holds in one request instead of one request per span. It is the same
+scan at the same `readTs` over the same keys; intents and the uncertainty window are checked over all the spans, as
+they are for a Coprocessor request. The answer oracle of `cost-oracle` and `declared-key-layout` run such reads inside
+transactions with uncommitted writes.
 
 ## Running them
 

@@ -8,7 +8,7 @@ import { ConnectionState } from "../sql/connection-funcs";
 import { DEFAULT_BATCH_SIZE, estimateBytes, fromRows, type Batch } from "../batch";
 import { encodeOverflowChunkKey } from "../codec/key";
 import { projectOutputSlots, storedSlotsFor } from "../codec/generated";
-import { rawSlotValueOrDefault } from "../codec/index-entry";
+import { rawSlotValueOrDefault, sharesRowSpace } from "../codec/index-entry";
 import type { SqlValue } from "../value";
 import { decodeRawRow, isToastPointer, type RawRowValue } from "../codec/row";
 import { estimateHydratedRowBytes, toastHydrationBudget } from "../codec/toast";
@@ -228,7 +228,7 @@ export class MppExecutor implements ExecutorRpc, BackupExecutorRpc {
   ): Promise<{ batches: Batch[]; failure?: EvalFailure }> {
     const { runtime, r2, faults } = this.services;
     const isTable = plan.scanKind === "table";
-    const kind = isTable ? 0 : plan.index!.kind === "local" ? plan.index!.indexId : undefined;
+    const kind = isTable ? 0 : sharesRowSpace(plan.index!) ? plan.index!.indexId : undefined;
     const accepts = kind === undefined ? undefined : (key: Uint8Array) => matchesDataHeader(key, plan.table.tableId, kind);
     const { maxOverlayBytes } = this.options;
     const toastBudget = toastHydrationBudget(plan.maxMemoryBytes);

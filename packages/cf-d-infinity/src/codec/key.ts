@@ -412,7 +412,8 @@ export function skipKeyValue(bytes: Uint8Array, offset: number): number {
  * 保存の形の番号。キーや値の形を変えたら上げる。MetaDO は作るときにこれを書き、起動のたびに確かめる: 前の形のデータベースを、
  * 今の形として読み違えない (MetaKernel)。バックアップの目録の形式 (BACKUP_FORMAT) も、一緒に上げる。
  *   1: 番号を持たない (slot の欄が 16 ビット、TOAST のチャンクが slot の末尾、宣言した主キーが `u/`)。
- *   2: slot の欄が 1 バイトで 64 個、TOAST のチャンクが行のキーの下。
+ *   2: slot の欄が 1 バイトで 64 個、TOAST のチャンクが行のキーの下。宣言した主キーの項目が、行と同じ `d/` の、鍵の先頭の列の
+ *      ハッシュの slot にあり、その表の行は rowid の下位の桁の slot にある (placesRowsByRowid)。
  */
 export const STORAGE_LAYOUT = 2;
 
@@ -453,11 +454,51 @@ export function hashSlotOf(val: SqlValue, collation: Collation = "BINARY"): numb
   return hash16Of(val, collation) % HASH_SLOTS;
 }
 
+/** slotOf が見る、表の定義の一部。 */
+export interface RowPlacement {
+  readonly rowidMode?: string;
+  readonly indexes?: readonly { readonly origin?: string }[];
+}
+const BY_ROWID = new WeakMap<object, boolean>();
+/**
+ * 行を、隠し rowid の下位の桁で決まる slot に置く表か: 主キーを宣言した rowid の表 (`id TEXT PRIMARY KEY`、複合主キー)。
+ *
+ * そういう表の行のキーは隠し rowid で、宣言した主キーは索引 (origin "pk") にある。その索引の項目を鍵の先頭の列のハッシュの slot に
+ * 置き、rowid を `seq * HASH_SLOTS + その slot` と採番する (rowidOf) ので、鍵の項目と行は同じ slot に並ぶ。行の slot は rowid だけから
+ * 決まるので、行を指すもの (二次索引の項目、FTS5、読取集合) は今までどおり rowid だけを持てばよい。rowid を明示した行と、鍵の
+ * 先頭の列を書き換えた行は、鍵の項目と行が別の slot になる (読取は 2 段になるが、答えは同じ)。
+ */
+export function placesRowsByRowid(table: RowPlacement): boolean {
+  let by = BY_ROWID.get(table);
+  if (by === undefined) BY_ROWID.set(table, (by = table.rowidMode === "hidden_rowid" && (table.indexes?.some((i) => i.origin === "pk") ?? false)));
+  return by;
+}
+
+/** rowid の下位の桁が表す slot の番号 (負の rowid も 0..HASH_SLOTS-1 に入る)。 */
+export function rowidSlot(rowid: bigint): number {
+  const n = BigInt(HASH_SLOTS);
+  return Number(((rowid % n) + n) % n);
+}
+
+/** 採番の通し番号 seq と slot から作る隠し rowid。seq の順が rowid の順になる (挿入の順を保つ)。 */
+export function rowidOf(seq: bigint, slot: number): bigint {
+  return seq * BigInt(HASH_SLOTS) + BigInt(slot);
+}
+
+/** rowid の通し番号 (rowidOf の seq)。明示した rowid にも使う: それより大きい seq の rowid は、どの slot でもその rowid より大きい。 */
+export function rowidSeq(rowid: bigint): bigint {
+  return (rowid - BigInt(rowidSlot(rowid))) / BigInt(HASH_SLOTS);
+}
+
+/** 通し番号の上限。これを超えると、rowid が int64 に収まらない。 */
+export const MAX_ROWID_SEQ = ((1n << 63n) - 1n) / BigInt(HASH_SLOTS) - 1n;
+
 /**
  * 表 table の、主キーの先頭の列が val の行を置く slot の番号。
  * 行の鍵・ローカル索引の鍵・その行の TOAST のチャンクは、全てこの slot に置く。
  */
-export function slotOf(_table: object, val: SqlValue, collation: Collation = "BINARY"): number {
+export function slotOf(table: RowPlacement, val: SqlValue, collation: Collation = "BINARY"): number {
+  if (val !== null && val.tag === "int" && placesRowsByRowid(table)) return rowidSlot(val.value);
   return hashSlotOf(val, collation);
 }
 
@@ -779,6 +820,44 @@ export function encodeLocalIndexKey(
 }
 
 /**
+ * 宣言した主キーの索引 (行と同じ slot に置く一意索引) のキー:
+ * `d | tableId | slot | indexId | enc(uniqueValues) | (NULL あり ? 0x01 + enc(pk) : 0x00)`
+ *
+ * slot は鍵の先頭の列のハッシュ (keySlotOf)。値の後ろは `u/` の一意索引と同じで、NULL を含まない値は 1 つのキーに決まる。
+ */
+export function encodeKeyIndexKey(
+  tableId: number,
+  indexId: number,
+  uniqueValues: readonly SqlValue[],
+  pkValuesForNull: readonly SqlValue[],
+  uniqueDirs?: readonly SortDirection[],
+  pkDirs?: readonly SortDirection[],
+  uniqueCollations?: readonly Collation[],
+  pkCollations?: readonly Collation[],
+): Uint8Array {
+  const slot = hashSlotOf(uniqueValues[0] ?? null, uniqueCollations?.[0] ?? "BINARY");
+  return concatBytes([
+    encodeLocalIndexPrefix(tableId, slot, indexId),
+    uniqueTail(uniqueValues, pkValuesForNull, uniqueDirs, pkDirs, uniqueCollations, pkCollations),
+  ]);
+}
+
+/** 一意索引のキーの、ヘッダより後ろ: `enc(uniqueValues) | (NULL あり ? 0x01 + enc(pk) : 0x00)`。 */
+function uniqueTail(
+  uniqueValues: readonly SqlValue[],
+  pkValuesForNull: readonly SqlValue[],
+  uniqueDirs?: readonly SortDirection[],
+  pkDirs?: readonly SortDirection[],
+  uniqueCollations?: readonly Collation[],
+  pkCollations?: readonly Collation[],
+): Uint8Array {
+  const hasNull = uniqueValues.some((v) => v === null || (v.tag === "real" && Number.isNaN(v.value)));
+  const uniqEnc = encodeKeyTuple(uniqueValues, uniqueDirs, uniqueCollations);
+  if (!hasNull) return concatBytes([uniqEnc, new Uint8Array([0x00])]);
+  return concatBytes([uniqEnc, new Uint8Array([0x01]), encodeKeyTuple(pkValuesForNull, pkDirs, pkCollations)]);
+}
+
+/**
  * グローバル非一意索引キーを組み立てる:
  * `g(0x67) | tableId(4B BE) | indexId(4B BE) | enc(idxValues) | enc(pkValues)`
  */
@@ -817,17 +896,9 @@ export function encodeUniqueIndexKey(
   uniqueCollations?: readonly Collation[],
   pkCollations?: readonly Collation[],
 ): Uint8Array {
-  const hasNull = uniqueValues.some((v) => v === null || (v.tag === "real" && Number.isNaN(v.value)));
-  const header = encodeUniqueIndexPrefix(tableId, indexId);
-  const uniqEnc = encodeKeyTuple(uniqueValues, uniqueDirs, uniqueCollations);
-  if (!hasNull) {
-    return concatBytes([header, uniqEnc, new Uint8Array([0x00])]);
-  }
   return concatBytes([
-    header,
-    uniqEnc,
-    new Uint8Array([0x01]),
-    encodeKeyTuple(pkValuesForNull, pkDirs, pkCollations),
+    encodeUniqueIndexPrefix(tableId, indexId),
+    uniqueTail(uniqueValues, pkValuesForNull, uniqueDirs, pkDirs, uniqueCollations, pkCollations),
   ]);
 }
 

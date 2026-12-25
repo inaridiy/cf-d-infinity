@@ -83,7 +83,10 @@ describe("IN のリストと範囲・順序の合成", () => {
         }
         expect(pages).toBe((ids.length * PER) / PAGE);
 
-        // 降順でも、未確定の書込と重なって Coprocessor を通らなくても、末尾の区間から読んで止まる。
+        // 降順でも、末尾から読んで止まる。未確定の書込と重なって Coprocessor を通らないときは、Worker が自分で読む: 主キーの項目は
+        // 鍵の先頭の列のハッシュの slot に分かれているので、区間を順につなげても鍵の順にならず、リストに当たる項目を全部読んでから
+        // 上位を選ぶ (読む数は表の大きさではなく、リストに当たる行の数で決まる。表の主キーの順の読取と同じ: docs/overview.md)。
+        // ページの切れ目で、Region のカーソルが先読みした数行が加わる。
         await s.engine.begin();
         s.oracle.run("BEGIN");
         for (const staged of [false, true]) {
@@ -95,7 +98,7 @@ describe("IN のリストと範囲・順序の合成", () => {
           const sql = `SELECT a, b, k FROM refs WHERE ${inList} ORDER BY a DESC, b DESC, k DESC LIMIT 5`;
           s.probe.reset();
           const got = await s.engine.run(sql, ids);
-          expect(rowsRead(s.probe), `staged=${staged}`).toBeLessThanOrEqual(DEFAULT_BATCH_SIZE + 2 * PER);
+          expect(rowsRead(s.probe), `staged=${staged}`).toBeLessThanOrEqual(staged ? ids.length * PER + 64 : DEFAULT_BATCH_SIZE + 2 * PER);
           expect(got.rows).toEqual(s.oracle.run(sql, ids).rows);
         }
       } finally {

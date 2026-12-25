@@ -126,12 +126,16 @@ class RowidBlocks {
     private readonly runtime: Runtime,
   ) {}
 
-  /** floor より大きい未使用の値を 1 つ取る。 */
-  async take(tableId: number, floor = 0n): Promise<bigint> {
+  /**
+   * floor より大きい未使用の値を 1 つ取る。値は、表の rowid そのものか、rowid を `seq * slot の数 + slot` と作る表の seq
+   * (key.ts の rowidOf)。後者は上限 limit が int64 より小さい。
+   */
+  async take(tableId: number, floor = 0n, limit = INT64_MAX): Promise<bigint> {
     for (;;) {
       const block = this.blocks.get(tableId);
       const id = block && (block.next > floor ? block.next : floor + 1n);
       if (id !== undefined && id <= block!.end) {
+        if (id > limit) throw new SqlError("rowid overflow", "SQLITE_FULL");
         block!.next = id + 1n;
         return id;
       }
@@ -143,7 +147,7 @@ class RowidBlocks {
    * `steps` の `null` は自動採番 1 件、`bigint` はその行の明示 IPK による `floor` 引き上げを表す。
    * 途中で `INT64_MAX` 到達や現ブロック超過が起きた場合は、現ブロックで賄える先頭分だけを安全に返す (例外は投げない)。
    */
-  async peekSequence(tableId: number, steps: readonly (bigint | null)[], initialFloor = 0n): Promise<bigint[]> {
+  async peekSequence(tableId: number, steps: readonly (bigint | null)[], initialFloor = 0n, limit = INT64_MAX): Promise<bigint[]> {
     if (!steps.some((s) => s === null)) return [];
     let block = this.blocks.get(tableId);
     const firstFloor = steps[0] !== null && steps[0]! > initialFloor ? steps[0]! : initialFloor;
@@ -166,9 +170,9 @@ class RowidBlocks {
         if (step > simFloor) simFloor = step;
         continue;
       }
-      if (simFloor >= INT64_MAX) break;
+      if (simFloor >= limit) break;
       const id = simNext > simFloor ? simNext : simFloor + 1n;
-      if (id > simEnd) break;
+      if (id > simEnd || id > limit) break;
       out.push(id);
       simNext = id + 1n;
     }
