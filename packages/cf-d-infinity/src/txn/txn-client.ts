@@ -49,6 +49,7 @@ import type { MetaRpc, StagedCatalog } from "../meta/meta-kernel";
 import { isOnlineDdl, OnlineDdlCoordinator, type DdlFaults } from "../meta/online-ddl";
 import {
   COMMIT_RETRY_BUDGET_MS,
+  DEFAULT_SCAN_BYTES,
   point,
   type CommitRequest,
   type ReadResult,
@@ -324,7 +325,8 @@ type Blocked =
 type Reply = { ok: true } | { status: "ok" } | Blocked;
 type ReadOptions = { recordReadSpan?: boolean; follow?: KeyFollow; only?: KindFilter };
 type Participant = { regionId: string; req: Omit<CommitRequest, "txId"> };
-type Wanted = { key: Uint8Array; at: number[] };
+/** bytes は、読む前に分かっている値の大きさ (batchGet の sizes)。 */
+type Wanted = { key: Uint8Array; at: number[]; bytes: number };
 /** 取引の中の DDL のために TxDO と MetaDO に持つ予約 (Q9)。期限の他は、延長のたびに同じ登録を送り直すために覚える。 */
 interface SchemaHold {
   readonly txId: string;
@@ -1172,7 +1174,7 @@ class DistributedTxnHandle implements TxnHandle {
     }
   }
 
-  async batchGet(keys: readonly Uint8Array[], opts: ReadOptions = {}) {
+  async batchGet(keys: readonly Uint8Array[], opts: ReadOptions & { sizes?: readonly number[] } = {}) {
     this.checkOpen();
     if (this.services.faults?.pointReadsUnrecorded) opts = { ...opts, recordReadSpan: false };
     const out: (Uint8Array | null)[] = new Array<Uint8Array | null>(keys.length).fill(null);
@@ -1188,7 +1190,7 @@ class DistributedTxnHandle implements TxnHandle {
         const cached = this.readCachedPoint(id, key, opts);
         if (cached) out[i] = cached.value;
         else if (wanted.has(id)) wanted.get(id)!.at.push(i);
-        else wanted.set(id, { key, at: [i] });
+        else wanted.set(id, { key, at: [i], bytes: opts.sizes?.[i] ?? 0 });
       }
     });
     if (wanted.size === 0) return out;
@@ -1199,7 +1201,8 @@ class DistributedTxnHandle implements TxnHandle {
     const follow = this.services.disablePointCache ? undefined : opts.follow;
     const follows = follow !== undefined;
     const chunkSize = this.services.batchGetChunkSize ?? DEFAULT_BATCH_GET_CHUNK_SIZE;
-    // 現在の経路で Region ごとに束ね、束を chunkSize 件ずつに切る。Region の順は経路の順 (決定的)。
+    // 現在の経路で Region ごとに束ね、束を chunkSize 件ずつに切る。Region の順は経路の順 (決定的)。大きさが分かっている値は、
+    // 1 回の応答に載る分ずつに切って並べて送る。切らなければ、応答は同じところで切れて、続きを直列に待つことになる。
     const group = (items: readonly Wanted[], attempt: number, met = false) => {
       const byRegion = new Map<RegionDescriptor, Wanted[]>();
       for (const item of items) {
@@ -1210,7 +1213,13 @@ class DistributedTxnHandle implements TxnHandle {
       return this.routes.flatMap((r) => {
         const all = byRegion.get(r) ?? [];
         const chunks: Bundle[] = [];
-        for (let i = 0; i < all.length; i += chunkSize) chunks.push({ r, items: all.slice(i, i + chunkSize), attempt, met, follows });
+        for (let i = 0, end = 0; i < all.length; i = end) {
+          for (let bytes = 0; end < all.length && end - i < chunkSize; end++) {
+            bytes += all[end]!.bytes;
+            if (end > i && bytes > DEFAULT_SCAN_BYTES) break;
+          }
+          chunks.push({ r, items: all.slice(i, end), attempt, met, follows });
+        }
         return chunks;
       });
     };

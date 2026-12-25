@@ -358,7 +358,7 @@ async function batchGetChunksBudgeted(
       sum += sz;
       end++;
     }
-    const got = await txn.batchGet(chunkKeys.slice(start, end), { recordReadSpan: false });
+    const got = await txn.batchGet(chunkKeys.slice(start, end), { recordReadSpan: false, sizes: chunkSizes.slice(start, end) });
     for (let i = 0; i < got.length; i++) out[start + i] = got[i]!;
     start = end;
   }

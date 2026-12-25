@@ -548,8 +548,13 @@ export interface TxnHandle {
    * `follow` を渡すと、宣言した主キーの索引の項目を読んだ Region が、その項目の指す行も同じ時刻で読んで返す (行がその Region に
    * あるとき)。行は返り値には載らない: 取引が項目と同じように覚え、行のキーも読取集合に載せるので、続けて行のキーを読む呼出は
    * RPC を送らずに答えを得る。行が別の Region にあれば、その呼出が今までどおり読みに行く (答えは同じで、往復が 1 つ増える)。
+   *
+   * `sizes` は、読む前に分かっている値の大きさ (`keys` と同じ並び。TOAST のチャンク)。RPC の分け方だけに使い、答えには関わらない。
    */
-  batchGet(keys: readonly Uint8Array[], opts?: { recordReadSpan?: boolean; follow?: KeyFollow }): Promise<(Uint8Array | null)[]>;
+  batchGet(
+    keys: readonly Uint8Array[],
+    opts?: { recordReadSpan?: boolean; follow?: KeyFollow; sizes?: readonly number[] },
+  ): Promise<(Uint8Array | null)[]>;
 
   /** 自身の未確定書込バッファに未適用の変更があるか。 */
   hasStagedWrites(): boolean;

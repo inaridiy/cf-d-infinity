@@ -17,7 +17,8 @@ import { encodeExchange } from "../src/mpp/exchange";
 import { buildRegionSst, flushRegionWalToR2 } from "../src/r2/wal-sst";
 import { MvccStore } from "../src/storage/mvcc-store";
 import { sqlBlob, sqlInt, sqlText, type SqlValue } from "../src/value";
-import { insideRowKeys } from "./sim/region-cuts";
+import { CostBed, type Outcome } from "./cost/harness";
+import { insideRowKeys, spansFromCuts, tableSlotCuts } from "./sim/region-cuts";
 import { SimCluster, type Faults } from "./sim/sim-cluster";
 import { SqliteBackend } from "./sim/sqlite-backend";
 
@@ -740,6 +741,35 @@ describe("DINF-R3b TOAST オラクル", () => {
       );
     } finally {
       c.close();
+    }
+  }, 120_000);
+
+  it("値の大きさは読む前に分かるので、チャンクは 1 回の応答に載る分ずつに分けて並べて送る: 全部が 1 つの Region にあっても、往復は増えない", async () => {
+    // 分けずに送ると、1 つの Region の応答は 1 MiB で切れ、続きを 1 つずつ待つ。6 MB の行の読取で 9 往復になっていた。
+    for (const cuts of [[], tableSlotCuts([1], 2)]) {
+      const bed = await CostBed.of(
+        [
+          "CREATE TABLE f (id TEXT PRIMARY KEY, b0 TEXT, b1 TEXT)",
+          ...Array.from({ length: 12 }, (_, i) => `INSERT INTO f VALUES ('k${10 + i}', printf('%.300000c', 'x'), printf('%.300000c', 'y'))`),
+          "CREATE TABLE g (id INTEGER PRIMARY KEY, body TEXT)",
+          "INSERT INTO g VALUES (1, printf('%.8000000c', 'z'))",
+        ],
+        spansFromCuts(cuts),
+      );
+      try {
+        for (const [sql, trips] of [
+          ["SELECT * FROM f WHERE id > 'k1' ORDER BY id LIMIT 10", 7],
+          ["SELECT * FROM g WHERE id = 1", 8],
+        ] as const) {
+          const got = await bed.measure(sql, "auto");
+          const shape = (o: Outcome) => ("error" in o ? o.error : o.rows.map((r) => r.map((v) => (v && v.tag === "text" ? `${v.value.length}${v.value[0]}` : String((v as { value?: unknown } | null)?.value)))));
+          expect(shape(got.outcome), sql).toEqual(shape(bed.sqlite(sql, "auto")));
+          if (process.env.STATS) console.log("TOAST", cuts.length, got.trips, got.methods, sql);
+          expect(got.trips, `${sql}: ${got.methods}`).toBeLessThanOrEqual(trips);
+        }
+      } finally {
+        bed.close();
+      }
     }
   }, 120_000);
 
