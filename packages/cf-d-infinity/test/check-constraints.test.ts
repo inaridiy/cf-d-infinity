@@ -8,7 +8,7 @@ import { SqlEngine } from "../src/exec/engine";
 import { sleep } from "../src/runtime";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import { expectSameEverywhere } from "./oracle/placement-diff";
-import { randomWrite, rowExprGen } from "./oracle/random-row-exprs";
+import { randomWrite, rowExprGen, seedRange } from "./oracle/random-row-exprs";
 import { retryable } from "./sim/ddl-workload";
 import { SimCluster } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
@@ -137,8 +137,7 @@ describe("CHECK 制約", () => {
   });
 
   it("乱択の制約と行で、SQLite と同じ行だけが残る", async () => {
-    const seeds = Array.from({ length: Number(process.env.CHECK_SEEDS ?? 12) }, (_, i) => i + 1);
-    for (const seed of seeds) await expectSameEverywhere(randomScript(new SeededRng(seed)), { seed });
+    for (const seed of seedRange(process.env.CHECK_SEEDS, 12)) await expectSameEverywhere(randomScript(new SeededRng(seed)), { seed });
   });
 
   it("ADD COLUMN の検証と並行して書かれた、制約を破る行を見落とさない", async () => {
@@ -192,9 +191,9 @@ function randomScript(rng: SeededRng): string[] {
   const cols = ["a", "b", "c"];
   const g = rowExprGen(rng, ["id", ...cols]);
   const colDef = (name: string) =>
-    `${name} ${g.type()}${rng.int(0, 3) ? "" : " NOT NULL"}${rng.int(0, 3) ? "" : " UNIQUE"}${rng.int(0, 1) ? "" : ` CHECK (${g.cond()})`}`;
-  const checks = Array.from({ length: rng.int(1, 2) }, (_, i) => `${rng.int(0, 1) ? `CONSTRAINT k${i} ` : ""}CHECK (${g.cond()})`);
-  const id = g.pick(["id INTEGER PRIMARY KEY", "id INT", "id INT PRIMARY KEY"]);
+    `${name} ${g.type()}${rng.int(0, 4) ? "" : " NOT NULL"}${rng.int(0, 4) ? "" : " UNIQUE"}${rng.int(0, 2) ? "" : ` CHECK (${g.cond()})`}`;
+  const checks = Array.from({ length: rng.int(1, 3) }, (_, i) => `${rng.int(0, 2) ? `CONSTRAINT k${i} ` : ""}CHECK (${g.cond()})`);
+  const id = g.pick(["id INTEGER PRIMARY KEY", "id INT UNIQUE", "id INT PRIMARY KEY"]);
   return [
     `CREATE TABLE t (${[id, ...cols.map(colDef), ...checks].join(", ")})`,
     ...Array.from({ length: 25 }, () => randomWrite(rng, g, cols)),

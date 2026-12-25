@@ -36,7 +36,7 @@ import {
   uncertaintyLimit,
   type HlcBytes,
 } from "../hlc";
-import { header, verifyAddedChecks, stagedIndexWrites, tableSpans, wholeSpace } from "../meta/ddl-kv";
+import { header, verifyAddedColumn, stagedIndexWrites, tableSpans, wholeSpace } from "../meta/ddl-kv";
 import type { MetaRpc, StagedCatalog } from "../meta/meta-kernel";
 import { isOnlineDdl, OnlineDdlCoordinator, type DdlFaults } from "../meta/online-ddl";
 import {
@@ -887,7 +887,7 @@ class DistributedTxnHandle implements TxnHandle {
     if (!next) return this.catalog;
     // 既存の行から索引を作れなければ (一意索引の重複など)、手元の版を変えずに投げる。
     const entries = op.kind === "create_index" ? await stagedIndexWrites(this, next.catalog) : [];
-    await verifyAddedChecks(this, next.catalog, op, this.services.runtime.now());
+    await verifyAddedColumn(this, next.catalog, op, this.services.runtime.now());
     this.ddlLog.push({ at: this.createSavepoint(), before: this.staged });
     for (const { tableId } of next.catalog.tablesById.values())
       if (!this.catalog.tablesById.has(tableId)) this.created.push(...tableSpans(tableId));

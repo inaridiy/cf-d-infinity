@@ -1135,6 +1135,7 @@ class Parser {
         const expr = this.paren(() => this.expr());
         const storageKw = this.isKw("STORED") || this.isKw("VIRTUAL") ? this.kw() : undefined;
         constraint = this.node("constraint_generated", s, { generatedKw, asKw, expr, storageKw });
+        constraint.span = this.innerSpan(expr);
         break;
       }
       default:

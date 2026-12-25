@@ -2,6 +2,13 @@
 
 import type { SeededRng } from "../sim/virtual-runtime";
 
+/** 流す種の並び。環境変数は数 (`300` なら 1〜300) か範囲 (`301-600`。分けて同時に流すとき)。 */
+export function seedRange(env: string | undefined, defaultCount: number): number[] {
+  const [a, b] = (env ?? String(defaultCount)).split("-").map(Number) as [number, number?];
+  const [from, to] = b === undefined ? [1, a] : [a, b];
+  return Array.from({ length: to - from + 1 }, (_, i) => from + i);
+}
+
 export interface RowExprGen {
   pick<T>(xs: readonly T[]): T;
   /** 型違い・NULL・大文字小文字の違いを混ぜた値。少ない種類から選び、重なりと衝突を起こす。 */
@@ -17,7 +24,7 @@ export interface RowExprGen {
 }
 
 export function rowExprGen(rng: SeededRng, columns: readonly string[]): RowExprGen {
-  const pick = <T>(xs: readonly T[]): T => xs[rng.int(0, xs.length - 1)]!;
+  const pick = <T>(xs: readonly T[]): T => xs[rng.int(0, xs.length)]!;
   const value = () => pick(["NULL", "0", "1", "2", "3", "-1", "1.5", "'1'", "'2.0'", "'a'", "'B'", "'b'", "x'61'", "''"]);
   const col = () => pick(columns);
   const computed = (): string =>
@@ -49,14 +56,18 @@ export function rowExprGen(rng: SeededRng, columns: readonly string[]): RowExprG
 }
 
 /** 表 t (先頭の列が 1〜6 の id、残りが columns) の行を書き換える文を 1 つ作る。 */
-export function randomWrite(rng: SeededRng, g: RowExprGen, columns: readonly string[]): string {
+export function randomWrite(rng: SeededRng, g: RowExprGen, columns: readonly string[], opts: { readonly excluded?: boolean } = {}): string {
   const or = () => g.pick(["", "", "OR IGNORE ", "OR REPLACE "]);
-  const row = () => `(${[rng.int(1, 6), ...columns.map(() => g.value())].join(", ")})`;
+  const row = () => `(${[rng.int(1, 7), ...columns.map(() => g.value())].join(", ")})`;
   return g.pick([
-    () => `INSERT ${or()}INTO t VALUES ${Array.from({ length: rng.int(1, 3) }, row).join(", ")}`,
+    () => `INSERT ${or()}INTO t VALUES ${Array.from({ length: rng.int(1, 4) }, row).join(", ")}`,
     () => `INSERT ${or()}INTO t VALUES ${row()}`,
-    () => `INSERT INTO t VALUES ${row()} ON CONFLICT DO ${g.pick(["NOTHING", `UPDATE SET ${g.pick(columns)} = ${g.pick([`excluded.${g.pick(columns)}`, g.value()])}`])}`,
-    () => `UPDATE ${or()}t SET ${g.pick(columns)} = ${g.term()} WHERE id = ${rng.int(1, 6)}`,
-    () => `DELETE FROM t WHERE id = ${rng.int(1, 6)}`,
+    () => {
+      // 別の列に入れる `SET c = excluded.a` は書かない。rowid で衝突したとき、SQLite の excluded.a には親和性がまだ掛かっていない。
+      const c = g.pick(columns);
+      return `INSERT INTO t VALUES ${row()} ON CONFLICT DO ${g.pick(["NOTHING", `UPDATE SET ${c} = ${g.pick([opts.excluded === false ? g.value() : `excluded.${c}`, g.value()])}`])}`;
+    },
+    () => `UPDATE ${or()}t SET ${g.pick(columns)} = ${g.term()} WHERE id = ${rng.int(1, 7)}`,
+    () => `DELETE FROM t WHERE id = ${rng.int(1, 7)}`,
   ])();
 }

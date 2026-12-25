@@ -27,6 +27,7 @@ import {
   encodeRow,
   type RawRowValue,
 } from "./row";
+import { fillVirtualColumns, hasVirtualColumns, storedSlotsFor } from "./generated";
 import type { IndexColumnSpec, IndexSchema, TableSchema } from "../contracts/phase1";
 import { ConflictError, PredicateEvalError, ResourceLimitError, SnapshotTooOldError } from "../errors";
 import { collectColRefs, toSqliteBool } from "../sql/expr";
@@ -109,9 +110,13 @@ function evalIndexExpr(expr: BoundExpr, rowSlots: readonly SqlValue[]): SqlValue
   try {
     return evalRowExpr({ expr }, rowSlots, INDEX_CTX);
   } catch (e) {
-    if (e instanceof ConflictError || e instanceof SnapshotTooOldError || e instanceof PredicateEvalError) throw e;
-    throw new PredicateEvalError(e instanceof Error ? e.message : String(e));
+    throw asPredicateError(e);
   }
+}
+
+function asPredicateError(e: unknown): unknown {
+  if (e instanceof ConflictError || e instanceof SnapshotTooOldError || e instanceof PredicateEvalError) return e;
+  return new PredicateEvalError(e instanceof Error ? e.message : String(e));
 }
 
 /** 索引のキー列 1 つの値。式の列は行から計算する。索引のキーを作る所は全てこれを通る。 */
@@ -119,12 +124,28 @@ export function indexKeyValue(column: IndexColumnSpec, rowSlots: readonly SqlVal
   return column.expr ? evalIndexExpr(column.expr.expr, rowSlots) : (rowSlots[column.slotIndex] ?? null);
 }
 
-/** 索引のエントリを決めるのに読む、表の物理スロット (キー列・キーの式・WHERE)。主キーの列は含まない。 */
-export function indexSourceSlots(index: Pick<IndexSchema, "keyColumns" | "whereExpr">): ReadonlySet<number> {
+/** 索引のキー (列と式) が名指す、表の物理スロット。主キーの列は含まない。 */
+function indexKeySlots(index: Pick<IndexSchema, "keyColumns">): Set<number> {
   const slots = new Set<number>();
   for (const c of index.keyColumns) c.expr ? collectColRefs(c.expr.expr, slots) : slots.add(c.slotIndex);
-  if (index.whereExpr) collectColRefs(index.whereExpr, slots);
   return slots;
+}
+
+/** 索引のエントリを決めるのに読む、行が持つ物理スロット (キー列・キーの式・WHERE、VIRTUAL 列ならその元)。主キーの列は含まない。 */
+export function indexSourceSlots(table: TableSchema, index: Pick<IndexSchema, "keyColumns" | "whereExpr">): ReadonlySet<number> {
+  const slots = indexKeySlots(index);
+  if (index.whereExpr) collectColRefs(index.whereExpr, slots);
+  return new Set(storedSlotsFor(table, [...slots]));
+}
+
+/** 索引のために行の VIRTUAL 列を計算する。計算の誤りは、式索引の式の誤りと同じに扱う。 */
+function withVirtualColumns(table: TableSchema, rowSlots: readonly SqlValue[], wanted: () => Iterable<number>): readonly SqlValue[] {
+  if (!hasVirtualColumns(table)) return rowSlots;
+  try {
+    return fillVirtualColumns(table, rowSlots, wanted());
+  } catch (e) {
+    throw asPredicateError(e);
+  }
 }
 
 /** 一意性の誤りの文言。式を 1 つでも持つ索引は、SQLite と同じく列ではなく索引の名前で呼ぶ。 */
@@ -148,17 +169,27 @@ export function indexMatchesRow(
     for (let i = 0; i < slotCount; i++) out[i] = slotValueOrDefault(table, rowSlots, i);
     padded = out;
   }
-  return toSqliteBool(evalIndexExpr(index.whereExpr, padded)) === true;
+  const { whereExpr } = index;
+  const refs = () => {
+    const slots = new Set<number>();
+    collectColRefs(whereExpr, slots);
+    return slots;
+  };
+  return toSqliteBool(evalIndexExpr(whereExpr, withVirtualColumns(table, padded, refs))) === true;
 }
 
-/** 行の物理スロットから索引 `index` のエントリを作る (`local`・`global`・`unique` のいずれも)。部分索引の非該当行は `null`。 */
+/**
+ * 行の物理スロットから索引 `index` のエントリを作る (`local`・`global`・`unique` のいずれも)。部分索引の非該当行は `null`。
+ * VIRTUAL 列の値はここで計算するので、呼ぶ側は `indexSourceSlots` の値だけを揃えればよい。
+ */
 export function encodeIndexKeyAndPayload(
   table: TableSchema,
   index: IndexSchema,
   rowSlots: readonly SqlValue[],
 ): IndexEntryEncoding | null {
   if (!indexMatchesRow(table, index, rowSlots)) return null;
-  const idxVals = index.keyColumns.map((ic) => indexKeyValue(ic, rowSlots));
+  const keyRow = withVirtualColumns(table, rowSlots, () => indexKeySlots(index));
+  const idxVals = index.keyColumns.map((ic) => indexKeyValue(ic, keyRow));
   const idxDirs = index.keyColumns.map((ic) => ic.dir);
   const idxColls = index.keyColumns.map((ic) => ic.collation);
   const pkVals = pkValuesOf(table, rowSlots);

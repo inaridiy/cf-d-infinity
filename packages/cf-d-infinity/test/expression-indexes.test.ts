@@ -12,7 +12,7 @@ import { SqlEngine } from "../src/exec/engine";
 import { sleep } from "../src/runtime";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import { expectSameEverywhere } from "./oracle/placement-diff";
-import { randomWrite, rowExprGen } from "./oracle/random-row-exprs";
+import { randomWrite, rowExprGen, seedRange } from "./oracle/random-row-exprs";
 import { SqliteOracle, compareStrictResults } from "./oracle/sqlite-oracle";
 import { publicIndexExact, strayEntries } from "./sim/ddl-oracles";
 import { cluster, retry, worker } from "./sim/ddl-workload";
@@ -127,17 +127,17 @@ describe("式索引", () => {
   });
 
   it("乱択の表・索引・書込・問い合わせで SQLite と一致する", async () => {
-    for (let seed = 1; seed <= Number(process.env.INDEX_SEEDS ?? 15); seed++) {
+    for (const seed of seedRange(process.env.INDEX_SEEDS, 15)) {
       const rng = new SeededRng(seed);
       const cols = ["a", "b", "c"];
       const g = rowExprGen(rng, cols);
-      const id = g.pick(["id INTEGER PRIMARY KEY", "id INT", "id INT PRIMARY KEY"]);
+      const id = g.pick(["id INTEGER PRIMARY KEY", "id INT UNIQUE", "id INT PRIMARY KEY"]);
       const keys = Array.from({ length: 3 }, () => g.computed());
       const index = (i: number) => {
-        const parts = [keys[i]!, ...(rng.int(0, 1) ? [g.pick([...cols, keys[(i + 1) % 3]!])] : [])];
-        if (rng.int(0, 3) === 0) parts.reverse();
+        const parts = [keys[i]!, ...(rng.int(0, 2) ? [g.pick([...cols, keys[(i + 1) % 3]!])] : [])];
+        if (rng.int(0, 4) === 0) parts.reverse();
         const list = parts.map((p) => `${p}${g.pick(["", "", " COLLATE NOCASE"])}${g.pick(["", " DESC"])}`);
-        return `CREATE ${rng.int(0, 2) ? "" : "UNIQUE "}INDEX i${i} ON t (${list.join(", ")})`;
+        return `CREATE ${rng.int(0, 3) ? "" : "UNIQUE "}INDEX i${i} ON t (${list.join(", ")})`;
       };
       const query = () => {
         const key = g.pick(keys);
@@ -161,7 +161,7 @@ describe("式索引", () => {
         index(0),
         ...Array.from({ length: 10 }, () => randomWrite(rng, g, cols)),
         index(1), index(2),
-        ...Array.from({ length: 30 }, () => (rng.int(0, 2) ? query() : randomWrite(rng, g, cols))),
+        ...Array.from({ length: 30 }, () => (rng.int(0, 3) ? query() : randomWrite(rng, g, cols))),
       ];
       await expectSameEverywhere(script, { seed });
     }
@@ -214,14 +214,15 @@ describe("式索引", () => {
     }
   });
 
-  it("書込を止めずに作っても、並行する書込と食い違わない", async () => {
+  // 生成列の索引も、行から計算した値をキーに持つ点で同じなので、ここで一緒に確かめる。
+  it.each([["式", "", "lower(a)"], ["生成列", ", k TEXT AS (lower(a))", "k"]])("書込を止めずに作っても、並行する書込と食い違わない (%s)", async (_, column, key) => {
     for (let seed = 1; seed <= 12; seed++) {
       for (const unique of [false, true]) {
         const { c, watch } = cluster({ seed, splitTables: [1], maxDelayMs: 4 });
         own(c);
         const rng = new SeededRng(seed);
         const setup = worker(c);
-        await c.run(setup.run("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, n INT)"));
+        await c.run(setup.run(`CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, n INT${column})`));
         await c.run(setup.run(`INSERT INTO t VALUES ${Array.from({ length: 40 }, (_, i) => `(${i}, 'K${i}', 0)`).join(", ")}`));
         const done = { ddl: false };
         const writer = async (w: number) => {
@@ -241,7 +242,7 @@ describe("式索引", () => {
         };
         const build = async () => {
           await sleep(c.rt, rng.int(0, 10));
-          await worker(c).run(`CREATE ${unique ? "UNIQUE " : ""}INDEX ix ON t (lower(a))`).finally(() => (done.ddl = true));
+          await worker(c).run(`CREATE ${unique ? "UNIQUE " : ""}INDEX ix ON t (${key})`).finally(() => (done.ddl = true));
         };
         await c.run(Promise.all([build(), writer(1), writer(2)]));
         expect(watch.violations, `seed ${seed}`).toEqual([]);

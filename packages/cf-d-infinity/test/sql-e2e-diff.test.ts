@@ -227,7 +227,6 @@ describe("SQL E2E differential tests vs strict SqliteOracle", () => {
       "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END",
       "CREATE VIEW v AS SELECT * FROM t",
       "ATTACH DATABASE ':memory:' AS aux",
-      "CREATE TABLE g (a INT, b INT GENERATED ALWAYS AS (a + 1) STORED)",
       "CREATE TABLE fk (a INT REFERENCES t(id))",
       "INSERT OR FAIL INTO t VALUES (1, 2)",
       "INSERT OR ROLLBACK INTO t VALUES (1, 2)",

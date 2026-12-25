@@ -1,6 +1,6 @@
 // DDL AST → `CatalogDdlMutation` バインダ (`CREATE/DROP/ALTER TABLE`, `CREATE/DROP INDEX`)。
 //
-// 規則 4 静的ゲート: TEMP/VIRTUAL TABLE, STRICT, GENERATED ALWAYS, FOREIGN KEY,
+// 規則 4 静的ゲート: TEMP/VIRTUAL TABLE, STRICT, FOREIGN KEY,
 // ON CONFLICT FAIL/ROLLBACK, ALTER DROP/RENAME COLUMN を構文のみで決定的に拒否する。
 
 import type { SortDirection } from "../codec/key";
@@ -47,6 +47,7 @@ import { evalExprSync } from "./expr";
 import { isBindTimeConstant, someExpr, type BoundExpr } from "./expr-ir";
 import { tokenize, unquote, type Token } from "./lexer";
 import type { Node } from "./parser";
+import { orderGeneratedColumns } from "../codec/generated";
 import { bindRowExpr, type RowExprTable } from "./binder-row-expr";
 import { checkHoldsForDefaults } from "./row-expr";
 
@@ -55,6 +56,26 @@ interface PendingCheck {
   readonly name?: string;
   readonly node: Node;
   readonly text: string;
+}
+
+/** まだ束縛していない生成列の式。 */
+interface PendingGenerated {
+  readonly node: Node;
+  readonly text: string;
+  readonly stored: boolean;
+}
+
+/** 列の式を、全ての列 `table.columns` が見える所で束縛する。循環は断る。 */
+function bindGenerated<C extends NewColumnSpec & { readonly slotIndex: number }>(
+  columns: readonly { readonly column: C; readonly pending?: PendingGenerated }[],
+  table: RowExprTable,
+): (C & NewColumnSpec)[] {
+  const bound = columns.map(({ column, pending }) =>
+    pending ? { ...column, generated: { ...bindRowExpr(pending.node, pending.text, table, "generated"), stored: pending.stored } } : column,
+  );
+  const { loop } = orderGeneratedColumns(bound);
+  if (loop) throw new SqlError(`generated column loop on "${loop.name}"`);
+  return bound;
 }
 
 function pendingCheck(c: Node, name: string | undefined): PendingCheck {
@@ -73,6 +94,8 @@ function constraintName(rawC: Node): string | undefined {
   return rawC.type === "constraint" ? (rawC.name?.name.name as string | undefined) : undefined;
 }
 
+const GENERATED_PRIMARY_KEY = "generated columns cannot be part of the PRIMARY KEY";
+
 function bindColumnDefinition(colNode: Node): {
   spec: NewColumnSpec;
   isPrimaryKey: boolean;
@@ -81,6 +104,7 @@ function bindColumnDefinition(colNode: Node): {
   isUnique: boolean;
   isExactIntegerType: boolean;
   checks: readonly PendingCheck[];
+  generated?: PendingGenerated;
 } {
   const name = colNode.name.name as string;
   const { declaredType, hasParams } = extractDeclaredType(colNode.dataType);
@@ -95,6 +119,8 @@ function bindColumnDefinition(colNode: Node): {
   let pkDir: SortDirection = "ASC";
   let isAutoIncrement = false;
   let isUnique = false;
+  let hasDefault = false;
+  let generated: PendingGenerated | undefined;
   const checks: PendingCheck[] = [];
   // SQLite は列の中で最後に書かれた CONSTRAINT の名前を、次の名前が来るまで後ろの制約にも使う。
   let currentName: string | undefined;
@@ -125,6 +151,8 @@ function bindColumnDefinition(colNode: Node): {
         isUnique = true;
         break;
       case "constraint_default": {
+        if (generated) throw new SqlError("cannot use DEFAULT on a generated column");
+        hasDefault = true;
         const exprNode = c.expr.type === "paren_expr" ? c.expr.expr : c.expr;
         // DEFAULT を 2 度書けば、後が勝つ (SQLite と同じ)。
         defaultExpr = bindTimeDefault(exprNode, c.span as string);
@@ -132,7 +160,9 @@ function bindColumnDefinition(colNode: Node): {
         break;
       }
       case "constraint_generated":
-        throw new UnsupportedError("GENERATED ALWAYS columns");
+        if (hasDefault || generated) throw new SqlError(`error in generated column "${name}"`);
+        generated = { node: c.expr, text: c.span as string, stored: (c.storageKw ? extractKeywords(c.storageKw)[0] : undefined) === "STORED" };
+        break;
       case "constraint_check":
         checks.push(pendingCheck(c, currentName));
         break;
@@ -143,7 +173,9 @@ function bindColumnDefinition(colNode: Node): {
     }
   }
 
+  if (generated && isPrimaryKey) throw new SqlError(GENERATED_PRIMARY_KEY);
   return {
+    ...(generated ? { generated } : {}),
     spec: { name, declaredType, affinity, collation, notNull, defaultValue, ...(defaultExpr ? { defaultExpr } : {}) },
     isPrimaryKey,
     pkDir,
@@ -525,6 +557,7 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
         }
         const items = c.columns.expr.items as Node[];
         declaredPk = items.map((it) => parseKeyColumnSpec(it, colMap));
+        if (declaredPk.some((k) => colMetaMap.get(asciiFold(k.columnName))!.generated)) throw new SqlError(GENERATED_PRIMARY_KEY);
         pending.push({ kind: "pk" });
         break;
       }
@@ -635,19 +668,20 @@ export function bindCreateTable(stmt: Node): CatalogDdlMutation {
   const firstSlot = rowidMode === "hidden_rowid" ? 1 : 0;
   const slotOf = (columnName: string) =>
     firstSlot + finalColumns.findIndex((c) => asciiFold(c.name) === asciiFold(columnName));
-  const checks = bindChecks(pendingChecks, {
-    name,
-    rowidMode,
-    columns: finalColumns.map((c, i) => ({ ...c, slotIndex: firstSlot + i })),
-    pkColumns: pkColumns.map((c) => ({ slotIndex: slotOf(c.columnName) })),
-  });
+  const placed = finalColumns.map((c, i) => ({ ...c, slotIndex: firstSlot + i }));
+  const rowTable: RowExprTable = { name, rowidMode, columns: placed, pkColumns: pkColumns.map((c) => ({ slotIndex: slotOf(c.columnName) })) };
+  const checks = bindChecks(pendingChecks, rowTable);
+  const columns = bindGenerated(placed.map((column, i) => ({ column, pending: parsedCols[i]!.generated })), rowTable).map(
+    ({ slotIndex: _, ...spec }) => spec,
+  );
+  if (columns.every((c) => c.generated)) throw new SqlError("must have at least one non-generated column");
 
   return {
     kind: "create_table",
     name,
     ifNotExists,
     rowidMode,
-    columns: finalColumns,
+    columns,
     pkColumns,
     uniqueIndexes,
     ...(pkConstraintOrder !== undefined ? { pkConstraintOrder } : {}),
@@ -736,29 +770,36 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDd
 }
 
 /**
- * ADD COLUMN の CHECK。SQLite は既にある行が満たすかも確かめる。新しい列だけに依る式なら、どの行でも値は DEFAULT で同じなので、
+ * ADD COLUMN の、行に束縛する式 (CHECK と生成列)。SQLite は既にある行が満たすかも確かめる。新しい列だけに依る式なら、どの行でも値は DEFAULT で同じなので、
  * 行を読まずに 1 度の評価で決まる (満たさなければ、行の有無で変わらないように形で断る)。他の列にも依るなら行を読む。
+ * 生成列の値は行ごとに違うので、その NOT NULL も行を読んで確かめる。
  */
-function bindAddedChecks(
-  pending: readonly PendingCheck[],
-  column: NewColumnSpec,
+function bindAddedColumn(
+  { spec, checks: pending, generated }: ReturnType<typeof bindColumnDefinition>,
   tableName: string,
   catalog: CatalogSnapshot,
-): Pick<Extract<CatalogDdlMutation, { kind: "add_column" }>, "boundTo" | "checks" | "verifyRows"> {
-  if (pending.length === 0) return {};
+): Pick<Extract<CatalogDdlMutation, { kind: "add_column" }>, "column" | "boundTo" | "checks" | "verifyRows"> {
+  if (pending.length === 0 && !generated) return { column: spec };
   const table = catalog.tablesByFoldedName.get(asciiFold(tableName));
   if (!table) throw new SqlError(`no such table: ${tableName}`);
   const slotIndex = table.physicalSlots.length;
-  const checks = bindChecks(pending, { ...table, columns: [...table.columns, { ...column, slotIndex }] });
-  let verifyRows = false;
+  const added = { ...spec, slotIndex };
+  const rowTable: RowExprTable = { ...table, columns: [...table.columns, added] };
+  const checks = bindChecks(pending, rowTable);
+  const { slotIndex: _, ...column } = bindGenerated<NewColumnSpec & { slotIndex: number }>(
+    [...table.columns.map((column) => ({ column })), { column: added, pending: generated }],
+    rowTable,
+  ).at(-1)!;
+  let verifyRows = generated !== undefined && spec.notNull;
   for (const check of checks) {
-    const verdict = checkHoldsForDefaults(check, new Map([[slotIndex, column.defaultValue]]));
+    const verdict = checkHoldsForDefaults(check, new Map(generated ? [] : [[slotIndex, spec.defaultValue]]));
     if (verdict === false) throw new SqlError("CHECK constraint failed");
     if (verdict === "depends_on_row") verifyRows = true;
   }
   return {
+    column,
     boundTo: { tableId: table.tableId, slotCount: slotIndex },
-    checks,
+    ...(checks.length > 0 ? { checks } : {}),
     ...(verifyRows ? { verifyRows: true } : {}),
   };
 }
@@ -786,14 +827,14 @@ export function bindAlterTable(stmt: Node, catalog: CatalogSnapshot): CatalogDdl
         // SQLite は表が空のときだけ許すが、行の有無で変わらないように形で断る。
         throw new SqlError("Cannot add a column with non-constant default");
       }
-      if (parsed.spec.notNull && parsed.spec.defaultValue === null) {
+      if (parsed.generated?.stored) throw new SqlError("cannot add a STORED column");
+      if (parsed.spec.notNull && parsed.spec.defaultValue === null && !parsed.generated) {
         throw new SqlError("Cannot add a NOT NULL column with default value NULL");
       }
       return {
         kind: "add_column",
         tableName,
-        column: parsed.spec,
-        ...bindAddedChecks(parsed.checks, parsed.spec, tableName, catalog),
+        ...bindAddedColumn(parsed, tableName, catalog),
       };
     }
     case "alter_action_drop_column":

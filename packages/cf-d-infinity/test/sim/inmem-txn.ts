@@ -54,7 +54,7 @@ import {
   type WriteOp,
 } from "../../src/contracts/phase1";
 import { ConflictError, SqlError, StaleSchemaError } from "../../src/errors";
-import { header, stagedIndexWrites, uniqueViolation, verifyAddedChecks, wholeSpace } from "../../src/meta/ddl-kv";
+import { header, stagedIndexWrites, uniqueViolation, verifyAddedColumn, wholeSpace } from "../../src/meta/ddl-kv";
 import { mutate, resolveIndexColumns, snapshot, type CatalogState } from "../../src/meta/meta-kernel";
 import { HlcClock, compareHlc, type HlcBytes } from "../../src/hlc";
 import type { Runtime } from "../../src/runtime";
@@ -602,6 +602,7 @@ export class InMemTxnClient implements TxnClient {
             notNull: spec.notNull,
             defaultValue,
             ...(spec.defaultExpr ? { defaultExpr: spec.defaultExpr } : {}),
+            ...(spec.generated ? { generated: spec.generated } : {}),
           });
         }
 
@@ -767,6 +768,7 @@ export class InMemTxnClient implements TxnClient {
           collation: ddlOp.column.collation,
           notNull: ddlOp.column.notNull,
           defaultValue,
+          ...(ddlOp.column.generated ? { generated: ddlOp.column.generated } : {}),
         };
         const newSlot: PhysicalSlotSchema = {
           slotIndex,
@@ -1323,7 +1325,7 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
     const next = this.client.stageCatalog(this.staged, op);
     if (!next) return this.catalog;
     const entries = op.kind === "create_index" ? await stagedIndexWrites(this, snapshot(next)) : [];
-    await verifyAddedChecks(this, snapshot(next), op, this.client.runtime.now());
+    await verifyAddedColumn(this, snapshot(next), op, this.client.runtime.now());
     this.ddlLog.push({ at: this.createSavepoint(), before: this.staged });
     this.staged = next;
     this.stageWrites(entries);

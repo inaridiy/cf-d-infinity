@@ -26,7 +26,7 @@ import { sleep } from "../src/runtime";
 import type { BoundExpr } from "../src/sql/expr-ir";
 import { sqlInt, sqlText, type SqlValue } from "../src/value";
 import { expectSameEverywhere } from "./oracle/placement-diff";
-import { randomWrite, rowExprGen } from "./oracle/random-row-exprs";
+import { randomWrite, rowExprGen, seedRange } from "./oracle/random-row-exprs";
 import { SqliteOracle, compareStrictResults } from "./oracle/sqlite-oracle";
 import { actualIndexEntries, indexDiff, strayEntries } from "./sim/ddl-oracles";
 import { cluster, int, json, worker, wrapped, type Cluster, type Options } from "./sim/ddl-workload";
@@ -336,29 +336,32 @@ describe("partial-index", () => {
   });
 
   it("乱択の述語・書込・問い合わせで SQLite と一致する", async () => {
-    for (let seed = 1; seed <= Number(process.env.INDEX_SEEDS ?? 12); seed++) {
+    for (const seed of seedRange(process.env.INDEX_SEEDS, 12)) {
       const rng = new SeededRng(seed);
       const cols = ["a", "b", "c"];
-      const g = rowExprGen(rng, [...cols, "rowid"]);
-      const preds = [g.cond(), g.cond(), g.cond()];
+      const g = rowExprGen(rng, cols);
+      const id = g.pick(["INTEGER PRIMARY KEY", "INT PRIMARY KEY"]);
+      // 自動採番の rowid の番号は SQLite と違い得る (文書に書いた差異) ので、主キーが rowid の表でだけ述語に入れる。
+      const p = rowExprGen(rng, id === "INTEGER PRIMARY KEY" ? [...cols, "rowid"] : cols);
+      const preds = [p.cond(), p.cond(), p.cond()];
       const index = (i: number) =>
-        `CREATE ${rng.int(0, 1) ? "" : "UNIQUE "}INDEX i${i} ON t (${g.pick([...cols, "coalesce(a, b)"])}) WHERE ${preds[i]}`;
+        `CREATE ${rng.int(0, 2) ? "" : "UNIQUE "}INDEX i${i} ON t (${g.pick([...cols, "coalesce(a, b)"])}) WHERE ${preds[i]}`;
       const query = () => {
-        const p = g.pick(preds);
+        const pred = g.pick(preds);
         return g.pick([
-          () => `SELECT * FROM t WHERE ${p}`,
-          () => `SELECT * FROM t WHERE (${p}) AND ${g.cond()}`,
-          () => `SELECT count(*) FROM t WHERE (${p}) AND ${g.pick(cols)} = ${g.value()}`,
-          () => `SELECT * FROM t WHERE (${g.cond()}) OR (${p})`,
+          () => `SELECT * FROM t WHERE ${pred}`,
+          () => `SELECT * FROM t WHERE (${pred}) AND ${p.cond()}`,
+          () => `SELECT count(*) FROM t WHERE (${pred}) AND ${g.pick(cols)} = ${g.value()}`,
+          () => `SELECT * FROM t WHERE (${p.cond()}) OR (${pred})`,
         ])();
       };
       await expectSameEverywhere(
         [
-          `CREATE TABLE t (id ${g.pick(["INTEGER PRIMARY KEY", "INT PRIMARY KEY"])}, ${cols.map((c) => `${c} ${g.type()}`).join(", ")})`,
+          `CREATE TABLE t (id ${id}, ${cols.map((c) => `${c} ${g.type()}`).join(", ")})`,
           index(0),
           ...Array.from({ length: 8 }, () => randomWrite(rng, g, cols)),
           index(1), index(2),
-          ...Array.from({ length: 25 }, () => (rng.int(0, 1) ? query() : randomWrite(rng, g, cols))),
+          ...Array.from({ length: 25 }, () => (rng.int(0, 2) ? query() : randomWrite(rng, g, cols))),
         ],
         { seed },
       );

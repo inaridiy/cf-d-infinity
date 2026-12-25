@@ -68,6 +68,14 @@ export interface CheckConstraintSpec extends RowExprSpec {
   readonly name?: string;
 }
 
+/**
+ * 生成列 (`GENERATED ALWAYS AS`)。`stored` なら行と一緒に書き、そうでなければ (VIRTUAL) 行には NULL を置いて読むたびに計算する。
+ * 値には列の親和性を掛ける。計算の順と、読むのに要る列は `codec/generated.ts` が決める。
+ */
+export interface GeneratedColumnSpec extends RowExprSpec {
+  readonly stored: boolean;
+}
+
 export interface ColumnSchema {
   readonly columnId: number;       // 不変 uint32 (>= 1)
   readonly name: string;           // 表示名 (照合は asciiFold(name))
@@ -78,6 +86,7 @@ export interface ColumnSchema {
   readonly notNull: boolean;
   readonly defaultValue: SqlValue; // 列の affinity 適用済み正規化値 (ADD COLUMN 時の旧行補完にもそのまま使う)
   readonly defaultExpr?: DefaultExprSpec; // あれば defaultValue は NULL (ADD COLUMN では付けられない)
+  readonly generated?: GeneratedColumnSpec; // あれば defaultValue は NULL
 }
 
 export interface PhysicalSlotSchema {
@@ -162,6 +171,7 @@ export interface NewColumnSpec {
   readonly notNull: boolean;
   readonly defaultValue: SqlValue;
   readonly defaultExpr?: DefaultExprSpec;
+  readonly generated?: GeneratedColumnSpec;
 }
 
 /** 主キーと UNIQUE 制約の列。式は書けない。 */

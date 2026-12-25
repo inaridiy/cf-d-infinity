@@ -167,7 +167,8 @@ export const bindStatements = bindSql;
 //
 // - table_info(表): [cid, name, type, notnull, dflt_value, pk]。cid は表の列の並び (DROP COLUMN の後は詰める) の位置。
 //   type は書いたままの型の名前で、SQLite と同じく標準の型の名前 (INT・INTEGER・REAL・TEXT・BLOB・ANY) だけ大文字にする。
-//   pk は主キーの何番目の列か (主キーでなければ 0)。
+//   pk は主キーの何番目の列か (主キーでなければ 0)。生成列は並べず、cid も詰める (SQLite と同じ)。
+// - table_xinfo(表): table_info に生成列も並べ、最後に hidden (普通の列は 0、VIRTUAL は 2、STORED は 3) を足したもの。
 // - index_list(表): [seq, name, unique, origin, partial]。public の索引だけを、SQLite と同じく作った順の逆に並べる。
 //   origin は CREATE INDEX が "c"、UNIQUE 制約が "u"、主キーが "pk"。WITHOUT ROWID の主キーは d/ キーそのもので
 //   IndexSchema を持たないが、SQLite と同じく sqlite_autoindex_<表>_<N> の索引として作った位置に並べる。
@@ -185,6 +186,7 @@ export const bindStatements = bindSql;
 //   (同じ接続の DDL の後は新しい写しを読む)。
 
 const TABLE_INFO_COLUMNS = ["cid", "name", "type", "notnull", "dflt_value", "pk"];
+const TABLE_XINFO_COLUMNS = [...TABLE_INFO_COLUMNS, "hidden"];
 const INDEX_LIST_COLUMNS = ["seq", "name", "unique", "origin", "partial"];
 const INDEX_INFO_COLUMNS = ["seqno", "cid", "name"];
 const FOREIGN_KEY_PRAGMAS = new Set(["foreign_keys", "defer_foreign_keys"]);
@@ -297,9 +299,10 @@ function indexesInCreationOrder(table: TableSchema): PragmaIndex[] {
   return out.filter((i): i is PragmaIndex => i !== null);
 }
 
-function tableInfoRows(table: TableSchema): PragmaCell[][] {
+/** table_info の行。`extended` (table_xinfo) なら生成列も並べ、最後の列 hidden に 2 (VIRTUAL) か 3 (STORED) を出す。 */
+function tableInfoRows(table: TableSchema, extended: boolean): PragmaCell[][] {
   const pk = primaryKeyColumns(table);
-  return table.columns.map((c, cid) => {
+  return table.columns.filter((c) => extended || !c.generated).map((c, cid) => {
     const pkPos = pk.findIndex((k) => k.columnId === c.columnId);
     return [
       sqlInt(BigInt(cid)),
@@ -308,6 +311,7 @@ function tableInfoRows(table: TableSchema): PragmaCell[][] {
       sqlInt(c.notNull ? 1n : 0n),
       c.defaultExpr ? sqlText(c.defaultExpr.text) : defaultValueText(c.defaultValue),
       sqlInt(BigInt(pkPos + 1)),
+      ...(extended ? [sqlInt(c.generated ? (c.generated.stored ? 3n : 2n) : 0n)] : []),
     ];
   });
 }
@@ -360,10 +364,13 @@ function bindPragma(ast: Node, catalog: CatalogSnapshot): BoundStatement {
     pragmaResult(columns, value === undefined || schema === "temp" ? [] : rows(pragmaValueText(value)));
   switch (pragma) {
     case "table_info":
-      return lookup(TABLE_INFO_COLUMNS, (name) => {
+    case "table_xinfo": {
+      const extended = pragma === "table_xinfo";
+      return lookup(extended ? TABLE_XINFO_COLUMNS : TABLE_INFO_COLUMNS, (name) => {
         const table = catalog.tablesByFoldedName.get(asciiFold(name));
-        return table ? tableInfoRows(table) : [];
+        return table ? tableInfoRows(table, extended) : [];
       });
+    }
     case "index_list":
       return lookup(INDEX_LIST_COLUMNS, (name) => {
         const table = catalog.tablesByFoldedName.get(asciiFold(name));

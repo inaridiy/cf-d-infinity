@@ -6,7 +6,9 @@
 
 import { DEFAULT_BATCH_SIZE, estimateBytes, fromRows, type Batch } from "../batch";
 import { compareBytes, decodeDataKeyHeader, encodeOverflowChunkKey, nextKeyAfter } from "../codec/key";
+import { projectOutputSlots, storedSlotsFor } from "../codec/generated";
 import { rawSlotValueOrDefault } from "../codec/index-entry";
+import type { SqlValue } from "../value";
 import { decodeRawRow, isToastPointer, type RawRowValue } from "../codec/row";
 import { estimateHydratedRowBytes, toastHydrationBudget } from "../codec/toast";
 import type { CoprocessorPlanBase, KeySpan, KvEntry, RegionDescriptor, SyncMvccReadable, TxnHandle } from "../contracts/phase1";
@@ -215,6 +217,11 @@ export class MppExecutor implements ExecutorRpc {
       collectColRefs(plan.filter, refs);
       return [...refs];
     })();
+    // 出力と条件の列を得るのに、行のどのスロットを読むか (VIRTUAL 列は計算の元の列)。
+    const storedSlots = storedSlotsFor(plan.table, plan.outputSlots);
+    const filterIndices = (filterOutIndices ?? []).filter((i) => i >= 0 && i < plan.outputSlots.length);
+    const filterSlots = filterIndices.map((i) => plan.outputSlots[i]!);
+    const filterStoredSlots = storedSlotsFor(plan.table, filterSlots);
     const evalCtx = { params: plan.params, nowMs: plan.nowMs };
     // 敵対的 mid-slot16 分割で隣接 Region に置かれたチャンクだけを必要時にキャッシュ付きで補完する。
     const neighborReaders = new Map<string, R2OverflowReader>();
@@ -245,19 +252,17 @@ export class MppExecutor implements ExecutorRpc {
         const raw = raws[eIdx]!;
         // WHERE フィルタが参照する列がすべてインラインなら、落ちる行の TOAST チャンクは R2 から読まない。
         if (filterOutIndices !== null && plan.filter) {
-          let inlineOnly = true;
-          const partial = new Array<import("../value").SqlValue>(plan.outputSlots.length).fill(null);
-          for (const outIdx of filterOutIndices) {
-            if (outIdx < 0 || outIdx >= plan.outputSlots.length) continue;
-            const v = rawSlotValueOrDefault(plan.table, raw, plan.outputSlots[outIdx]!);
-            if (isToastPointer(v)) {
-              inlineOnly = false;
-              break;
-            }
-            partial[outIdx] = v;
+          const partial = new Array<SqlValue>(plan.outputSlots.length).fill(null);
+          const values: SqlValue[] = [];
+          for (const slot of filterStoredSlots) {
+            const v = rawSlotValueOrDefault(plan.table, raw, slot);
+            if (isToastPointer(v)) break;
+            values.push(v);
           }
-          if (inlineOnly) {
+          if (values.length === filterStoredSlots.length) {
             try {
+              const wanted = projectOutputSlots(plan.table, filterStoredSlots, values, filterSlots);
+              filterIndices.forEach((i, k) => (partial[i] = wanted[k]!));
               if (toSqliteBool(evalExprSync(plan.filter, partial, evalCtx)) !== true) continue;
             } catch {
               // 評価エラーは Coprocessor 側の正規エラー経路 (PartitionOutput) に任せる。
@@ -265,8 +270,8 @@ export class MppExecutor implements ExecutorRpc {
           }
         }
         let slot16: number | undefined;
-        for (let i = 0; i < plan.outputSlots.length; i++) {
-          const v = rawSlotValueOrDefault(plan.table, raw, plan.outputSlots[i]!);
+        for (const slot of storedSlots) {
+          const v = rawSlotValueOrDefault(plan.table, raw, slot);
           if (!isToastPointer(v)) continue;
           if (slot16 === undefined) slot16 = decodeDataKeyHeader(entry.key)?.slot16 ?? 0;
           for (let c = 0; c < v.chunkCount; c++) {
@@ -306,12 +311,7 @@ export class MppExecutor implements ExecutorRpc {
             const raw = decodeRawRow(chunk.entries[i]!.value);
             raws[i] = raw;
             if (!hasToast) {
-              for (let s = 0; s < plan.outputSlots.length; s++) {
-                if (isToastPointer(rawSlotValueOrDefault(plan.table, raw, plan.outputSlots[s]!))) {
-                  hasToast = true;
-                  break;
-                }
-              }
+              hasToast = storedSlots.some((slot) => isToastPointer(rawSlotValueOrDefault(plan.table, raw, slot)));
             }
           }
           if (!hasToast) {
@@ -326,7 +326,7 @@ export class MppExecutor implements ExecutorRpc {
               let end = start;
               let bytes = 0;
               while (end < chunk.entries.length) {
-                const rowBytes = estimateHydratedRowBytes(raws[end]!, chunk.entries[end]!.value.byteLength, plan.outputSlots);
+                const rowBytes = estimateHydratedRowBytes(plan.table, raws[end]!, chunk.entries[end]!.value.byteLength, plan.outputSlots);
                 if (end > start && bytes + rowBytes > toastBudget) break;
                 bytes += rowBytes;
                 end++;
@@ -340,7 +340,7 @@ export class MppExecutor implements ExecutorRpc {
               let start = end;
               let bytes = 0;
               while (start > 0) {
-                const rowBytes = estimateHydratedRowBytes(raws[start - 1]!, chunk.entries[start - 1]!.value.byteLength, plan.outputSlots);
+                const rowBytes = estimateHydratedRowBytes(plan.table, raws[start - 1]!, chunk.entries[start - 1]!.value.byteLength, plan.outputSlots);
                 if (start < end && bytes + rowBytes > toastBudget) break;
                 bytes += rowBytes;
                 start--;

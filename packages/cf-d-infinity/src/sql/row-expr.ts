@@ -1,4 +1,4 @@
-// 表の 1 行に束縛した式 (`RowExprSpec`) の評価。CHECK・式索引・部分索引のように、行を書くときにその行の値だけから決まるもの。
+// 表の 1 行に束縛した式 (`RowExprSpec`) の評価。CHECK・式索引・部分索引・生成列のように、行を書くときにその行の値だけから決まるもの。
 //
 // どこに書かれた式でも、カタログへの保存の形と評価の規則をここに 1 か所だけ置く (規則 1)。束縛は binder-row-expr.ts。
 // 時刻や現地時刻を読む日時関数は誤りになる (SQLite の sqlite3NotPureFunc)。同じ行からは、いつどこで評価しても同じ値になる。
@@ -15,6 +15,7 @@ export const ROW_EXPR_USES = {
   check: { prohibited: "CHECK constraints", pureIn: "a CHECK constraint", deterministic: false, bareColumns: false },
   /** bareColumns: 列は表の名前を付けずに書き、暗黙の rowid は見えない。 */
   index_expr: { prohibited: "index expressions", pureIn: "an index", deterministic: true, bareColumns: true },
+  generated: { prohibited: "generated columns", pureIn: "a generated column", deterministic: true, bareColumns: true },
   partial_index: { prohibited: "partial index WHERE clauses", pureIn: "an index", deterministic: true, bareColumns: false },
 } as const;
 export type RowExprUse = keyof typeof ROW_EXPR_USES;

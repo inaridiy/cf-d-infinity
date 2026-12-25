@@ -130,6 +130,7 @@ function bindSetAssignments(
     }
     const col = table.columns.find((c) => asciiFold(c.name) === asciiFold(colName));
     if (!col) throw new SqlError(`no such column: ${colName}`);
+    if (col.generated) throw new SqlError(`cannot UPDATE generated column "${col.name}"`);
     if (astContainsAggregate(item.expr)) {
       throw new SqlError("misuse of aggregate in SET clause");
     }
@@ -305,10 +306,11 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
       }
       const col = resolveInsertColumn(table, id.name as string);
       if (!col) throw new SqlError(`table ${table.name} has no column named ${id.name}`);
+      if (col.generated) throw new SqlError(`cannot INSERT into generated column "${col.name}"`);
       return col;
     });
   } else {
-    targetColumns = [...table.columns];
+    targetColumns = table.columns.filter((c) => !c.generated);
   }
 
   let sourcePlan: LogicalPlan | undefined;
@@ -320,7 +322,11 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
       sourcePlan = bindQueryNode(sourceNode, activeState, []);
     }
     if (sourcePlan.schema.length !== targetColumns.length) {
-      throw new SqlError(`${sourcePlan.schema.length} values for ${targetColumns.length} columns`);
+      throw new SqlError(
+        insertClause.columns
+          ? `${sourcePlan.schema.length} values for ${targetColumns.length} columns`
+          : `table ${table.name} has ${targetColumns.length} columns but ${sourcePlan.schema.length} values were supplied`,
+      );
     }
   }
 

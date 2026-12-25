@@ -345,7 +345,6 @@ describe("ORM が使う PRAGMA", () => {
         for (const sql of [
           "PRAGMA journal_mode",
           "PRAGMA journal_mode = WAL",
-          "PRAGMA table_xinfo(t)",
           "PRAGMA user_version = 3",
           "PRAGMA foreign_key_list(t)",
           "PRAGMA foreign_keys = maybe",

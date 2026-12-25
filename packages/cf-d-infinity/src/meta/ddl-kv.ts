@@ -1,3 +1,4 @@
+import { fillVirtualColumns, storedSlotsFor } from "../codec/generated";
 import {
   MAX_INDEX_KEY_BYTES,
   decodeFullRawTableRow,
@@ -56,11 +57,12 @@ export function precheckToastIndexSlots(table: TableSchema, raw: readonly RawRow
   const whereSlots = new Set<number>();
   if (index.whereExpr) collectColRefs(index.whereExpr, whereSlots);
   const whereToastSlots: number[] = [];
-  for (const s of whereSlots) if (isToastPointer(raw[s] ?? null)) whereToastSlots.push(s);
+  for (const s of storedSlotsFor(table, [...whereSlots])) if (isToastPointer(raw[s] ?? null)) whereToastSlots.push(s);
   const keySlotSet = new Set<number>();
-  // 式の列がキーに入れるのは式の値なので、読む列そのものの大きさは問わない。
+  // 式と VIRTUAL 列がキーに入れるのは計算した値なので、読む列そのものの大きさは問わない。
   const exprSlots = new Set<number>();
   for (const ic of index.keyColumns) ic.expr ? collectColRefs(ic.expr.expr, exprSlots) : keySlotSet.add(ic.slotIndex);
+  for (const s of keySlotSet) if (storedSlotsFor(table, [s])[0] !== s) exprSlots.add(s);
   for (const pk of table.pkColumns) keySlotSet.add(pk.slotIndex);
   const keyToastSlots: number[] = [];
   let oversizedKey = false;
@@ -71,7 +73,7 @@ export function precheckToastIndexSlots(table: TableSchema, raw: readonly RawRow
       else keyToastSlots.push(s);
     }
   }
-  for (const s of exprSlots) if (!keySlotSet.has(s) && isToastPointer(raw[s] ?? null)) keyToastSlots.push(s);
+  for (const s of storedSlotsFor(table, [...exprSlots])) if (!keySlotSet.has(s) && isToastPointer(raw[s] ?? null)) keyToastSlots.push(s);
   return { whereToastSlots, keyToastSlots, oversizedKey };
 }
 
@@ -127,22 +129,26 @@ export function tableSpans(tableId: number): KeySpan[] {
 }
 
 /**
- * ADD COLUMN が足した制約を、既にある行が満たすかを確かめる。取引の中の CREATE INDEX と同じく、表の行を 1 つの時刻で読み、読んだ
+ * ADD COLUMN が足した制約 (CHECK と、生成列の NOT NULL) を、既にある行が満たすかを確かめる。取引の中の CREATE INDEX と同じく、表の行を 1 つの時刻で読み、読んだ
  * 区間が確定時に検証されるので、並行して書かれた行も見落とさない。
  */
-export async function verifyAddedChecks(tx: TxnHandle, next: CatalogSnapshot, op: CatalogDdlMutation, nowMs: number): Promise<void> {
-  if (op.kind !== "add_column" || !op.verifyRows || !op.checks?.length) return;
+export async function verifyAddedColumn(tx: TxnHandle, next: CatalogSnapshot, op: CatalogDdlMutation, nowMs: number): Promise<void> {
+  if (op.kind !== "add_column" || !op.verifyRows) return;
   const table = next.tablesById.get(op.boundTo!.tableId)!;
-  const refs = new Set<number>();
-  for (const check of op.checks) collectColRefs(check.expr, refs);
+  const added = op.column.generated && op.column.notNull ? op.boundTo!.slotCount : undefined;
+  const refs = new Set<number>(added === undefined ? [] : [added]);
+  for (const check of op.checks ?? []) collectColRefs(check.expr, refs);
+  const stored = storedSlotsFor(table, [...refs]);
   const ctx = rowExprContext("check", nowMs);
   for await (const { key, value } of tx.scanKv(encodeDataTableSpan(table.tableId))) {
     if (header(key)?.indexId !== 0) continue;
-    const slots = await hydrateRawRowAsync(
-      tx, table.tableId, decodeDataKeyHeader(key)?.slot16 ?? 0, decodeFullRawTableRow(table, value), [...refs],
+    const raw = await hydrateRawRowAsync(
+      tx, table.tableId, decodeDataKeyHeader(key)?.slot16 ?? 0, decodeFullRawTableRow(table, value), stored,
     );
+    const slots = fillVirtualColumns(table, raw as SqlValue[], refs);
     // 文言と種類は SQLite (sqlite3AlterFinishAddColumn) に揃える。制約の名前は出ない。
-    if (op.checks.some((c) => !checkPasses(c, slots as SqlValue[], ctx))) throw new SqlError("CHECK constraint failed");
+    if (added !== undefined && slots[added] === null) throw new SqlError("NOT NULL constraint failed");
+    if (op.checks?.some((c) => !checkPasses(c, slots, ctx))) throw new SqlError("CHECK constraint failed");
   }
 }
 
