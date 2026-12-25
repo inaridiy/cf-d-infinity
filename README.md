@@ -49,7 +49,7 @@ counterexample against it. The other 39 orderings are exercised on the fixed cod
 - **Full-text search**: FTS5 tables with every built-in tokenizer, external-content and contentless tables, `bm25()` and
   `rank`. The index changes in the same commit as the row ([details](docs/overview.md#full-text-search-fts5)).
 - **Online schema changes.** `CREATE INDEX` and `DROP INDEX` (including `UNIQUE`) run without stopping writes.
-  `CREATE TABLE`, `DROP TABLE`, `CREATE VIEW`, `DROP VIEW` and `ALTER TABLE` (`ADD`, `RENAME` and `DROP COLUMN`, `RENAME TO`)
+  `CREATE TABLE` (also `… AS SELECT`), `DROP TABLE`, `CREATE VIEW`, `DROP VIEW` and `ALTER TABLE` (`ADD`, `RENAME` and `DROP COLUMN`, `RENAME TO`)
   are published atomically and never rewrite rows.
 - **DDL inside transactions**, including Drizzle's table-rebuild migration (`CREATE`, `INSERT … SELECT`, `DROP`,
   `RENAME` in one transaction).
@@ -179,6 +179,10 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   includes `LIMIT 1` (Drizzle's `findFirst()` returns some matching row, not the oldest), the lists that
   `json_group_array` and `group_concat` build, and so the related rows that Drizzle's `with:` returns: give the relation
   an `orderBy`.
+- **Some statements read the whole table although SQLite would use an index.** The common ones are `ORDER BY created_at DESC
+  LIMIT 20` with no condition, `max(id)`, `id > ?` or `BETWEEN` on a one-column primary key, and `a = ? OR b = ?`. The
+  answer is right and only the result crosses the network, but the cost grows with the table.
+  [Which shapes, and how to write them](docs/overview.md#statements-that-read-the-whole-table).
 - **`DROP COLUMN` hides the values, it does not erase them.** They stay in storage until each row is next updated or
   deleted. To erase them, run `UPDATE t SET a = a` over the table as well.
 - **Resource limits.** One commit's writes to one Region may be up to 16 MiB (multi-part WAL), a single TEXT/BLOB

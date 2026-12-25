@@ -137,6 +137,20 @@ The catalog snapshot is leased for 2 seconds (`PRODUCTION_CATALOG_LEASE_MS`; ove
 statement always runs against the schema version it was bound with: a Region that has moved on answers with
 `StaleSchemaError`, and the Worker rebinds.
 
+### Statements that read the whole table
+
+The cost oracle (see [How it is checked](#how-it-is-checked)) finds statements that SQLite answers from an index and D∞
+answers by reading every row of the table. The answer is the same. The filter and the top-N run inside the Regions, so only
+the result crosses the network, but the rows read, and the time, grow with the table. In a transaction the whole range also
+enters the read set, so a concurrent write to the table is a conflict. The shapes an application is most likely to send:
+
+| Shape | Why | What reads less today |
+|---|---|---|
+| `ORDER BY a LIMIT n` with an index on `a` and no condition on it; `max(a)`, `min(a)` | rows with equal `a` need one order that every plan agrees on | a condition on the index: `WHERE a < ? ORDER BY a DESC LIMIT n`, or `WHERE owner = ? ORDER BY a DESC LIMIT n` with an index on `(owner, a)` |
+| a range, the order, or `max()` of a one-column primary key: `id > ? ORDER BY id LIMIT n` | rows are spread by a hash of the first key column, so that sequential keys do not pile up in one Region | a primary key `(owner, id)` with `owner = ?`, or another indexed column, such as the creation time, with a condition on it |
+| `a = ? OR b = ?` over two indexes | one statement uses one index per table | two statements, or `UNION` |
+| `LIKE 'x%'` on a `COLLATE NOCASE` column, `GLOB 'x*'` on any other | the prefix is not turned into an index range | a range condition: `name >= 'x' AND name < 'y'` |
+
 ### Analytical queries (Tier 2)
 
 `connectMpp(env).run(sql)` runs one `SELECT` as a distributed query. It does not read the live Durable Objects; it
