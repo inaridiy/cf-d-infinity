@@ -15,6 +15,7 @@ import { RegionMaintenance, type RegionMaintenanceOptions } from "../src/region/
 import type { SqliteKvBackend } from "../src/storage/backend";
 import type { StorageFaults } from "../src/storage/mvcc-store";
 import { sqlInt, sqlText } from "../src/value";
+import { scanRegionStats } from "../src/split/region-probe";
 import { collect, SimCluster } from "./sim/sim-cluster";
 import { SqliteBackend } from "./sim/sqlite-backend";
 
@@ -240,7 +241,7 @@ describe("時間有界の物理消去 (Q1 boundedErasure)", () => {
       await engine.run("DELETE FROM items WHERE id = ?", [sqlText("a-del")]);
 
       // 保守期限が来る前に推奨分割キーで P -> L, R に分割する。
-      const stats = await c.rpc("r0", "storageStats");
+      const stats = await scanRegionStats(c.rpc, "r0");
       expect(stats.suggestedSplitKey).not.toBeNull();
       await c.splitter().splitRegion("r0", stats.suggestedSplitKey!, "split-before-erase");
       expect(c.meta.routes()).toHaveLength(2);

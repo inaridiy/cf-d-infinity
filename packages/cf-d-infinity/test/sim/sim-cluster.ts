@@ -7,6 +7,8 @@ import {
 } from "../../src/contracts/phase1";
 import { NotOwnerError } from "../../src/errors";
 import { compareHlc, decodeHlc, encodeHlc, type HlcBytes } from "../../src/hlc";
+import { localMetaRpc, META_WORK_METHODS } from "../../src/cloudflare/worker-rpc";
+import { MetaAlarmMultiplexer, metaWorkNeedsAlarm, type MetaAlarmFaults, type MetaAlarmOptions, type MetaAlarmReport } from "../../src/meta/meta-alarm";
 import { MetaKernel, type MetaFaults, type MetaRpc } from "../../src/meta/meta-kernel";
 import type { DdlFaults } from "../../src/meta/online-ddl";
 import type { MppFaults } from "../../src/mpp/exchange";
@@ -14,6 +16,7 @@ import { MppExecutor, type ExecutorRpc, type MppExecutorServices } from "../../s
 import { MppEngine, type MppOptions } from "../../src/mpp/mpp-planner";
 import { QueryDO, type QueryRpc } from "../../src/mpp/query-do";
 import { buildRegionSst, collectRegionGarbage, flushRegionWalToR2 } from "../../src/r2/wal-sst";
+import { wishSplitIfLarge, type MaintenanceReport } from "../../src/region/maintenance";
 import {
   RegionKernel,
   type ChildOrigin,
@@ -33,7 +36,19 @@ import type { StorageProbe } from "./storage-probe";
 import { SIM_TABLE_ID, spansFromCuts, tableSlotCuts } from "./region-cuts";
 import { SeededRng, VirtualRuntime, type VirtualClock } from "./virtual-runtime";
 
-export type Faults = RegionFaults & TxFaults & MetaFaults & TxnFaults & DdlFaults & MppFaults;
+export type Faults = RegionFaults & TxFaults & MetaFaults & TxnFaults & DdlFaults & MppFaults & MetaAlarmFaults;
+/** MetaDO のアラームの実行が消えたことを表す。消えた後の実行は、何も読めず、何も書けない。 */
+export class AlarmLost extends Error {
+  constructor(readonly point: string) {
+    super("meta alarm lost at " + point);
+    this.name = "AlarmLost";
+  }
+}
+export interface AutoSplitOptions {
+  /** 自動 Split の閾値 (バイト)。試験では数十 KiB にして、何度も分割させる。 */
+  readonly thresholdBytes: number;
+  readonly alarm?: Omit<MetaAlarmOptions, "splitThresholdBytes" | "split" | "faults">;
+}
 /** 番号ごとに独立した TxDO を、txId で振り分けて 1 つに見せる。 */
 export type TxRouter = Pick<
   TxDO,
@@ -93,6 +108,11 @@ interface Options<P extends CoprocessorPlanBase> {
   genMaxBatches?: number;
   /** Region の SQLite 境界で MVCC 表への読取を記録する (I/O 予算オラクル用。挙動は変えない)。 */
   storageProbe?: StorageProbe;
+  /**
+   * 自動 Split (Q3b)。MetaDO のアラーム (本番の MetaAlarmMultiplexer) を載せ、maintain が分割を望む。アラームは自分では鳴らない。
+   * 試験が fireMetaAlarm を呼んで鳴らす。省けば、アラームも希望も無い (これまでの試験の実行は変わらない)。
+   */
+  autoSplit?: AutoSplitOptions;
 }
 
 // 表の slot16 空間を n 等分する (軸 B: 表を跨がない切れ目)。索引の切れ目を足すと g/ と u/ の先頭でも切る。
@@ -151,6 +171,10 @@ const META_METHODS: readonly (keyof MetaKernel)[] = [
   "abortSplit",
   "unfinishedSplits",
   "markSplitDelivered",
+  "recordSplitWish",
+  "splitWishes",
+  "requestSplit",
+  "splitRequest",
 ];
 
 const QUERY_METHODS: readonly Exclude<keyof QueryRpc, "gcQueryExchange">[] = [
@@ -186,6 +210,14 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   readonly regionRpcCounts = new Map<string, number>();
   readonly client: DistributedTxnClient;
   meta: MetaKernel;
+  /** MetaDO のアラームの予約 (DO の記憶と同じく、再起動しても残る)。 */
+  metaAlarmAt: number | null = null;
+  private mux?: MetaAlarmMultiplexer;
+  /** 鳴っている最中のアラームが消えたか。消えた実行は、以後どこにも触れられない。 */
+  private alarmLost: string | null = null;
+  private alarmPoints = 0;
+  private loseAlarmAt?: (point: string, n: number) => boolean;
+  private readonly wishState = new Map<string, Map<string, number>>();
 
   constructor(private readonly opts: Options<P> = {}) {
     this.rt = new VirtualRuntime(opts.seed ?? 1);
@@ -309,6 +341,8 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       done.tombstones = region.store.gcTombstones();
       done.ended = region.gcEndedTxns();
       region.gcStagedWrites();
+      // 自動 Split を使わない試験では、await を 1 つも足さない (種ごとの実行を変えない)。
+      if (this.opts.autoSplit) await this.wishSplit(id);
     } catch (e) {
       if (!(e instanceof NotOwnerError)) throw e;
     }
@@ -366,6 +400,109 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
   restartMeta() {
     this.trace.push("restart meta");
     this.meta = new MetaKernel(this.metaDb.crashRestart(), undefined, { clock: this.rt, faults: this.opts.faults });
+    // アラームの側のメモリ (予約の写し、DDL の進み具合の指紋) も消える。
+    this.mux = undefined;
+  }
+
+  // ---- 自動 Split (Q3b) ----
+
+  /** アラームの実行の中から呼ぶものを包む。lose が真を返した呼び出しで実行が消え、その後の呼び出しも全て失敗する。 */
+  private mortal<T extends object>(kind: string, target: T): T {
+    const wrap = (name: string, fn: (...a: unknown[]) => unknown) =>
+      (...args: unknown[]) => {
+        const point = `${kind}:${name === "rpc" ? String(args[1]) : name}`;
+        if (this.alarmLost === null && this.loseAlarmAt?.(point, this.alarmPoints++)) {
+          this.alarmLost = point;
+          this.trace.push(this.rt.now() + " meta alarm lost at " + point);
+        }
+        if (this.alarmLost !== null) return Promise.reject(new AlarmLost(this.alarmLost));
+        return fn(...args);
+      };
+    if (typeof target === "function") return wrap("rpc", target as unknown as (...a: unknown[]) => unknown) as unknown as T;
+    return new Proxy(target, {
+      get: (t, prop, receiver) => {
+        const value = Reflect.get(t, prop, receiver) as unknown;
+        return typeof value === "function" && typeof prop === "string"
+          ? wrap(prop, (...a: unknown[]) => Reflect.apply(value as (...x: unknown[]) => unknown, t, a))
+          : value;
+      },
+    });
+  }
+  /** MetaDO のアラーム。本番の MetaHost と同じ配線で、MetaDO 自身への問い合わせは RPC を通さない。 */
+  metaMux(): MetaAlarmMultiplexer {
+    const auto = this.opts.autoSplit;
+    if (!auto) throw Error("autoSplit is off");
+    if (this.mux) return this.mux;
+    const meta = this.mortal("meta", localMetaRpc(() => this.meta));
+    const rpc = this.mortal("region", this.rpc as unknown as object) as unknown as RegionRpc;
+    const cache = new WorkerCache(this.metaRpc, this.rt, { workerId: "meta-alarm", catalogLeaseMs: this.opts.catalogLeaseMs });
+    const client = new DistributedTxnClient({ runtime: this.rt, rpc, tx: this.txRpc, meta, cache, faults: this.opts.faults });
+    const split = this.splitServices();
+    this.mux = new MetaAlarmMultiplexer(
+      {
+        runtime: this.rt,
+        meta,
+        scheduler: this.mortal("alarm", {
+          get: async () => this.metaAlarmAt,
+          set: async (at: number) => void (this.metaAlarmAt = at),
+          clear: async () => void (this.metaAlarmAt = null),
+        }),
+        stepDdl: (maxPages) => client.stepOnlineDdl(maxPages),
+        splitServices: () => ({
+          ...split,
+          rpc,
+          meta,
+          tx: this.mortal("tx", split.tx),
+          r2: this.mortal("r2", split.r2),
+          provision: this.mortal("provision", { provision: split.provision }).provision,
+        }),
+      },
+      { ...auto.alarm, splitThresholdBytes: auto.thresholdBytes, split: this.opts.split, faults: this.opts.faults },
+    );
+    return this.mux;
+  }
+  /**
+   * 期限の来た MetaDO のアラームを 1 回鳴らす。期限の前なら null。lose は、アラームの実行が消える境目を選ぶ
+   * (実行の中の何番目の、どの呼び出しか)。消えた回は "lost" を返し、DO のアラームと同じく、少し後にもう一度鳴る。
+   */
+  async fireMetaAlarm(lose?: (point: string, n: number) => boolean): Promise<MetaAlarmReport | "lost" | null> {
+    if (this.metaAlarmAt === null || this.metaAlarmAt > this.rt.now()) return null;
+    this.metaAlarmAt = null;
+    this.alarmLost = null;
+    this.alarmPoints = 0;
+    this.loseAlarmAt = lose;
+    try {
+      return await this.metaMux().alarm();
+    } catch (e) {
+      if (this.alarmLost === null) throw e;
+      // 実行が消えた。メモリも消え、予約が残っていなければ、基盤がアラームを鳴らし直す。
+      this.mux = undefined;
+      if (this.metaAlarmAt === null) this.metaAlarmAt = this.rt.now() + 2_000;
+      return "lost";
+    } finally {
+      this.alarmLost = null;
+      this.loseAlarmAt = undefined;
+    }
+  }
+  /** Region の保守の「大きくなっていれば分割を望む」。本番の RegionMaintenance と同じ関数を使う。 */
+  async wishSplit(id: string): Promise<MaintenanceReport["split"]> {
+    const auto = this.opts.autoSplit;
+    if (!auto) return undefined;
+    let state = this.wishState.get(id);
+    if (!state) this.wishState.set(id, (state = new Map()));
+    const s = state;
+    return wishSplitIfLarge(
+      {
+        regionId: id,
+        kernel: () => this.region(id),
+        meta: () => this.metaRpc,
+        thresholdBytes: auto.thresholdBytes,
+        state: { get: (k) => s.get(k), set: (k, v) => void s.set(k, v), del: (k) => void s.delete(k) },
+        pause: () => (this.running ? sleep(this.rt, 0) : Promise.resolve()),
+        faults: this.opts.faults,
+      },
+      this.rt.now(),
+    );
   }
   restartQuery() {
     this.trace.push("restart query");
@@ -514,7 +651,12 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     META_METHODS.map((method) => [
       method,
       (...args: unknown[]) =>
-        this.dispatch("meta", method, () => Reflect.apply(this.meta[method], this.meta, args),
+        this.dispatch("meta", method, this.opts.autoSplit ? async () => {
+          const result = Reflect.apply(this.meta[method], this.meta, args) as unknown;
+          // 本番の MetaHost.call と同じく、仕事を受けたらアラームの予約を見直す。
+          if (metaWorkNeedsAlarm(method, META_WORK_METHODS, this.opts.faults)) await this.metaMux().ensureArmed();
+          return result;
+        } : () => Reflect.apply(this.meta[method], this.meta, args),
           /Ddl$|Split$/.test(method) && typeof args[0] === "string" ? args[0] : ""),
     ]),
   ) as unknown as MetaRpc;
