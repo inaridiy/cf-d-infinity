@@ -391,7 +391,16 @@ class DistributedTxnHandle implements TxnHandle {
   private gate?: Promise<void>;
   /** allocateRowid が最後に空きを確かめたキー。直後の主キーの検査に同じ RPC を送らないために覚える。 */
   private vacant?: string;
-  /** 現在の readTs で確定済みの点読取キャッシュ (`lastWrite` が先に勝つ)。`readTs` 昇格時と終了時に全消去する。 */
+  /**
+   * この取引が点読取 (getPoint / batchGet) で読んだキーと値。同じキーの 2 回目からは RPC を送らずに答える。持つのはここだけ。
+   *
+   * - 取引は 1 つの readTs で読むので、読んだキーの値は取引が終わるまで変わらない。自分の書込は `lastWrite` が先に答える。
+   * - 載っているキーは、必ず読取集合 (`reads`) か、検証を求められていない読取 (`unrecorded`) に入っている。覚えた値で答える
+   *   ときも読取集合に載せる (readCachedPoint) ので、覚えることで読取集合が減ることはない。
+   * - readTs が動くのは不確実性窓の読み直し (raise) だけ。渡した全ての区間が新しい時刻でも同じ値だと確かめてから動かし、
+   *   そのとき全部捨てる。確かめられなければ取引は ConflictError で終わる。やり直し (単位の再実行) は新しいハンドルで始まる。
+   * - 大きさに上限がある (MAX_POINT_CACHE_*)。捨てたキーは、次に読むときに RPC を送るだけで、読取集合には残っている。
+   */
   private readonly pointCache = new Map<string, { readonly value: Uint8Array | null; recorded: boolean }>();
   private pointCacheBytes = 0;
 
@@ -499,6 +508,7 @@ class DistributedTxnHandle implements TxnHandle {
     if (!entry) return undefined;
     this.pointCache.delete(id);
     this.pointCache.set(id, entry);
+    // 覚えた値で答えても、読んだことは読取集合に残す。先読み (recordReadSpan: false) で覚えた値は、ここで初めて載る。
     if (!entry.recorded && opts.recordReadSpan !== false) {
       this.handOver([point(key)], opts);
       entry.recorded = true;

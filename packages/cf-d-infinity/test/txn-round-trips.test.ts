@@ -52,14 +52,14 @@ const SHAPES: readonly Shape[] = [
   { name: "主キーで読む (2 回目は同じ行)", run: [["SELECT * FROM t WHERE id = ?", ["k3"], 2], ["SELECT * FROM t WHERE id = ?", ["k3"], 0]] },
   {
     name: "主キーで読んでから、同じ行を書き換える",
-    run: [["SELECT * FROM t WHERE id = ?", ["k3"], 2], ["UPDATE t SET v = ? WHERE id = ?", ["x", "k3"], 1], ["SELECT v FROM t WHERE id = ?", ["k3"], 0]],
+    run: [["SELECT * FROM t WHERE id = ?", ["k3"], 2], ["UPDATE t SET v = ? WHERE id = ?", ["x", "k3"], 0], ["SELECT v FROM t WHERE id = ?", ["k3"], 0]],
   },
   { name: "読まずに主キーで書き換える", run: [["UPDATE t SET v = ? WHERE id = ?", ["x", "k4"], 2]] },
-  { name: "主キーで読んでから、同じ行を消す", run: [["SELECT * FROM t WHERE id = ?", ["k5"], 2], ["DELETE FROM t WHERE id = ?", ["k5"], 1]] },
+  { name: "主キーで読んでから、同じ行を消す", run: [["SELECT * FROM t WHERE id = ?", ["k5"], 2], ["DELETE FROM t WHERE id = ?", ["k5"], 0]] },
   { name: "読まずに主キーで消す", run: [["DELETE FROM t WHERE id = ?", ["k6"], 2]] },
   {
     name: "一意索引で読んでから、同じ行を書き換える",
-    run: [["SELECT * FROM t WHERE email = ?", ["e7@x"], 2], ["UPDATE t SET v = ? WHERE email = ?", ["x", "e7@x"], 1]],
+    run: [["SELECT * FROM t WHERE email = ?", ["e7@x"], 2], ["UPDATE t SET v = ? WHERE email = ?", ["x", "e7@x"], 0]],
   },
   { name: "1 行を入れる", run: [["INSERT INTO t VALUES (?, ?, ?, ?)", ["n1", "n1@x", 1, "v"], 3], ["INSERT INTO t VALUES (?, ?, ?, ?)", ["n2", "n2@x", 1, "v"], 3]] },
   {
@@ -73,9 +73,9 @@ const SHAPES: readonly Shape[] = [
     name: "INTEGER PRIMARY KEY: 読んでから書き換える、読まずに書き換える、読まずに消す",
     run: [
       ["SELECT * FROM notes WHERE id = ?", [7], 1],
-      ["UPDATE notes SET body = ? WHERE id = ?", ["x", 7], 2],
-      ["UPDATE notes SET body = ? WHERE id = ?", ["x", 8], 2],
-      ["DELETE FROM notes WHERE id = ?", [9], 2],
+      ["UPDATE notes SET body = ? WHERE id = ?", ["x", 7], 0],
+      ["UPDATE notes SET body = ? WHERE id = ?", ["x", 8], 1],
+      ["DELETE FROM notes WHERE id = ?", [9], 1],
     ],
   },
   {
@@ -87,7 +87,7 @@ const SHAPES: readonly Shape[] = [
     name: `読んでから書くループ: ${CHUNKS} 個のチャンクを 1 つずつ読み、書き換える`,
     run: Array.from({ length: CHUNKS }, (_, i): Step[] => [
       [SELECT_CHUNK, chunkKey(i), 2],
-      [UPDATE_CHUNK, [`m${i}`, ...chunkKey(i), "o1"], i === 0 ? 3 : 1],
+      [UPDATE_CHUNK, [`m${i}`, ...chunkKey(i), "o1"], i === 0 ? 2 : 0],
     ]).flat(),
     commit: 3,
   },

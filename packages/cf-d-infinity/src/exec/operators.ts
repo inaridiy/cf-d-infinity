@@ -21,7 +21,7 @@ import {
   type Batch,
   type BatchOperator,
 } from "../batch";
-import { encodeDataKeyForUniquePayload } from "../codec/index-entry";
+import { encodeDataKeyForUniquePayload, solePointKey } from "../codec/index-entry";
 import { decodeRawRow } from "../codec/row";
 import { decodeTableRowsBatchAsync, estimateHydratedRowBytes, toastHydrationBudget } from "../codec/toast";
 import {
@@ -259,9 +259,47 @@ class ValuesOperator implements BatchOperator {
   close(): void {}
 }
 
+/**
+ * 点読取に替える走査の、区間の数の上限。batchGet が 1 つの Region へ 1 回の RPC で送るキーの数
+ * (DEFAULT_BATCH_GET_CHUNK_SIZE) と同じにして、Coprocessor の走査より RPC が増えないようにする。
+ */
+const POINT_SCAN_MAX_KEYS = 256;
+
+/**
+ * 走査の区間のどれもがキーを 1 つしか持てないとき (主キーか一意索引の全列の等値)、そのキーを走査の順に返す。
+ *
+ * そういう走査は点読取で読む。取引がそのキーを既に読んでいれば RPC を送らずに済み、ここで読んだ値は後の文が使える
+ * (覚えるのは取引のクライアントだけで、演算子は何も持たない)。SELECT の索引引き (`index_lookup.pointKeys`) と同じキーを
+ * 同じ道で読むので、「読んでから書く」の UPDATE / DELETE が行を探し直さない。
+ */
+function pointKeysOfScan(scan: Extract<PhysicalPlan, { kind: "table_scan" | "index_scan" }>): Uint8Array[] | null {
+  const { spans, table } = scan;
+  if (spans.length === 0 || spans.length > POINT_SCAN_MAX_KEYS) return null;
+  const index = scan.kind === "index_scan" ? scan.index : undefined;
+  if (index && index.kind !== "unique") return null;
+  const keys: Uint8Array[] = [];
+  for (const span of spans) {
+    const key = solePointKey(table, index, span);
+    if (!key) return null;
+    keys.push(key);
+  }
+  return scan.kind === "index_scan" && scan.reverse ? keys.reverse() : keys;
+}
+
+/** 点読取で読んだ、存在するキーの項目。 */
+async function* pointEntries(txn: TxnHandle, keys: readonly Uint8Array[]): AsyncGenerator<KvEntry> {
+  const values = await txn.batchGet(keys);
+  for (let i = 0; i < keys.length; i++) {
+    const value = values[i];
+    if (value) yield { key: keys[i]!, value };
+  }
+}
+
 class TableScanOperator implements BatchOperator {
   private spanIdx = 0;
   private iter: AsyncIterator<import("../contracts/phase1").KvEntry> | null = null;
+  /** 区間のどれもがキーを 1 つしか持てないときの、まだ読んでいないキー。 */
+  private points: Uint8Array[] | null = null;
   private readonly ctx: EvalContext;
 
   constructor(
@@ -274,6 +312,7 @@ class TableScanOperator implements BatchOperator {
   open(): void {
     this.spanIdx = 0;
     this.iter = null;
+    this.points = pointKeysOfScan(this.plan);
   }
 
   async next(): Promise<Batch | null> {
@@ -286,9 +325,15 @@ class TableScanOperator implements BatchOperator {
       while (rawEntries.length < DEFAULT_BATCH_SIZE - rows.length) {
         if (rawEntries.length > 0 && estBytes >= budget) break;
         if (!this.iter) {
-          if (this.spanIdx >= this.plan.spans.length) break;
-          const sp = this.plan.spans[this.spanIdx++]!;
-          this.iter = this.rt.txn.scanKv(sp)[Symbol.asyncIterator]();
+          if (this.points) {
+            this.iter = pointEntries(this.rt.txn, this.points);
+            this.points = null;
+            this.spanIdx = this.plan.spans.length;
+          } else {
+            if (this.spanIdx >= this.plan.spans.length) break;
+            const sp = this.plan.spans[this.spanIdx++]!;
+            this.iter = this.rt.txn.scanKv(sp)[Symbol.asyncIterator]();
+          }
         }
         const step = await this.iter.next();
         if (step.done) {
@@ -331,6 +376,8 @@ class IndexScanOperator implements BatchOperator {
   /** これまでに返した束の数。 */
   private batches = 0;
   private iter: AsyncIterator<import("../contracts/phase1").KvEntry> | null = null;
+  /** 区間のどれもがキーを 1 つしか持てないときの、まだ読んでいないキー。 */
+  private points: Uint8Array[] | null = null;
   private readonly ctx: EvalContext;
 
   constructor(
@@ -344,6 +391,7 @@ class IndexScanOperator implements BatchOperator {
     this.spanIdx = 0;
     this.iter = null;
     this.batches = 0;
+    this.points = pointKeysOfScan(this.plan);
   }
 
   async next(): Promise<Batch | null> {
@@ -355,14 +403,20 @@ class IndexScanOperator implements BatchOperator {
         : Math.min(DEFAULT_BATCH_SIZE, orderedPageRows(this.plan.topKHint) * 2 ** Math.min(this.batches++, 8));
     while (rows.length < target) {
       if (!this.iter) {
-        if (this.spanIdx >= this.plan.spans.length) break;
-        const { spans, reverse } = this.plan;
-        const at = this.spanIdx++;
-        const sp = spans[reverse ? spans.length - 1 - at : at]!;
-        this.iter = this.rt.txn
-          // 上位 K 件で止まる走査 (取引の中で、Region の TopN を使えないとき) は、小さいページから読む。
-          .scanKv(sp, { reverse, ...(this.plan.topKHint !== undefined ? { pageRows: orderedPageRows(this.plan.topKHint) } : {}) })
-          [Symbol.asyncIterator]();
+        if (this.points) {
+          this.iter = pointEntries(this.rt.txn, this.points);
+          this.points = null;
+          this.spanIdx = this.plan.spans.length;
+        } else {
+          if (this.spanIdx >= this.plan.spans.length) break;
+          const { spans, reverse } = this.plan;
+          const at = this.spanIdx++;
+          const sp = spans[reverse ? spans.length - 1 - at : at]!;
+          this.iter = this.rt.txn
+            // 上位 K 件で止まる走査 (取引の中で、Region の TopN を使えないとき) は、小さいページから読む。
+            .scanKv(sp, { reverse, ...(this.plan.topKHint !== undefined ? { pageRows: orderedPageRows(this.plan.topKHint) } : {}) })
+            [Symbol.asyncIterator]();
+        }
       }
       const step = await this.iter.next();
       if (step.done) {
@@ -600,7 +654,21 @@ class IndexLookupOperator implements BatchOperator {
   }
 }
 
-/** Coprocessor 押し下げをバイパスして Worker 側 `fallbackPlan` へ切替えるべきか (RYOW / mid-slot16 分割)。 */
+/** Worker が自分で読む計画 (`fallbackPlan`) の、いちばん下の走査。条件と射影の他に何かが挟まっていれば null。 */
+function scanOfFallback(plan: PhysicalPlan): Extract<PhysicalPlan, { kind: "table_scan" | "index_scan" }> | null {
+  for (let p = plan; ; p = p.input) {
+    if (p.kind === "table_scan" || p.kind === "index_scan") return p;
+    if (p.kind !== "filter" && p.kind !== "project") return null;
+  }
+}
+
+/**
+ * Coprocessor 押し下げをバイパスして Worker 側 `fallbackPlan` へ切替えるべきか (RYOW / mid-slot16 分割 / 点読取)。
+ *
+ * 書ける取引の中で、走査がキーを数個の点で読めるなら、Region に計画を送らず、Worker が点読取で読む (pointKeysOfScan)。読む行は
+ * 同じで、RPC も増えない。ただし 64 KiB を超える値 (TOAST) を持つ行は、値を取りに行く往復が 1 つ増える。
+ * 区間は Worker が読む側の走査のもので判定する (Coprocessor に渡す区間は、slot ごとに分けた別のものでありうる)。
+ */
 function shouldBypassCoprocessor(
   plan: Extract<PhysicalPlan, { kind: "coprocessor_scan" }>,
   txn: TxnHandle,
@@ -608,7 +676,11 @@ function shouldBypassCoprocessor(
   const midSlotSplit =
     plan.coprocessorPlan.scanKind === "table" &&
     txn.hasMidSlotBoundary?.(plan.coprocessorPlan.table.tableId) === true;
-  return midSlotSplit || txn.hasStagedWritesIn(plan.spans);
+  if (midSlotSplit || txn.hasStagedWritesIn(plan.spans)) return true;
+  // 書かない取引 (autocommit の SELECT) では、読んだ値を後で使う文がない。Region に任せれば、大きい値 (TOAST) も同じ往復で組み立てる。
+  if (txn.readOnly) return false;
+  const scan = scanOfFallback(plan.fallbackPlan);
+  return scan !== null && pointKeysOfScan(scan) !== null;
 }
 
 class CoprocessorScanOperator implements BatchOperator {

@@ -15,10 +15,17 @@
 //   `value = encodeRow([...idxValues, ...pkValues])`。値側の主キーから対象の行キーを組み立てる。
 
 import {
+  KEY_PREFIX_UNIQUE_INDEX,
+  bytesEqual,
+  decodeDataKeyHeader,
+  decodeIndexKeyHeader,
+  decodeKeyTuple,
   encodeDataRowKey,
   encodeGlobalIndexKey,
   encodeLocalIndexKey,
   encodeUniqueIndexKey,
+  nextKeyAfter,
+  prefixEnd,
   slotOf,
 } from "./key";
 import {
@@ -28,7 +35,7 @@ import {
   type RawRowValue,
 } from "./row";
 import { fillVirtualColumns, hasVirtualColumns, storedSlotsFor } from "./generated";
-import type { IndexColumnSpec, IndexSchema, TableSchema } from "../contracts/phase1";
+import type { IndexColumnSpec, IndexSchema, KeySpan, TableSchema } from "../contracts/phase1";
 import { ConflictError, PredicateEvalError, ResourceLimitError, SnapshotTooOldError } from "../errors";
 import { collectColRefs, passesSync, type EvalContext } from "../sql/expr";
 import { evalRowExpr, rowExprContext } from "../sql/row-expr";
@@ -101,6 +108,39 @@ export function encodeDataKeyForUniquePayload(
   const decoded = decodeRow(payload);
   const start = index.keyColumns.length;
   return encodeDataKeyForPk(table, decoded.slice(start, start + table.pkColumns.length));
+}
+
+/**
+ * 区間が持てるキーが 1 つだけなら、そのキーを返す。そうでなければ null。index がなければ表の行の区間、あれば一意索引の区間として読む。
+ *
+ * 主キーの全列を等値で決めた行の区間 `[行キー, prefixEnd)` と、一意索引の全列を NULL でない値で決めた区間
+ * `[u/… enc(値), prefixEnd)` がそれに当たる。鍵の値の符号は自分の終わりを持つので、接頭辞から列の数だけ復号して余りがなければ、
+ * その接頭辞で始まるキーは 1 つしかない: 行キーそのものか、0x00 で終わる一意索引のキーである (NULL を含む組だけが、後ろに主キーを付ける)。
+ *
+ * 読む側は、区間を走査する代わりにこのキーを点で読んでよい。答えを変える書込は必ずこのキーに書くので、読取集合が守るものも同じになる。
+ */
+export function solePointKey(table: TableSchema, index: IndexSchema | undefined, span: KeySpan): Uint8Array | null {
+  const start = span.startKey;
+  const end = prefixEnd(start);
+  if (!end || !bytesEqual(end, span.endKey)) return null;
+  try {
+    if (!index) {
+      const header = decodeDataKeyHeader(start);
+      if (!header || header.tableId !== table.tableId || header.kind !== 0) return null;
+      const pk = table.pkColumns;
+      return decodeKeyTuple(start, pk.length, header.tupleOffset, pk.map((c) => c.dir)).nextOffset === start.length ? start : null;
+    }
+    const header = decodeIndexKeyHeader(start);
+    if (index.kind !== "unique" || !header || header.prefix !== KEY_PREFIX_UNIQUE_INDEX) return null;
+    if (header.tableId !== table.tableId || header.indexId !== index.indexId) return null;
+    const cols = index.keyColumns;
+    const { values, nextOffset } = decodeKeyTuple(start, cols.length, header.tupleOffset, cols.map((c) => c.dir));
+    if (nextOffset !== start.length || values.some((v) => v === null || (v.tag === "real" && Number.isNaN(v.value)))) return null;
+    return nextKeyAfter(start);
+  } catch {
+    // 列の数だけ復号できない接頭辞 (途中までの等値、範囲の端) は、1 つのキーに決まらない。
+    return null;
+  }
 }
 
 const INDEX_CTX = rowExprContext("index_expr");

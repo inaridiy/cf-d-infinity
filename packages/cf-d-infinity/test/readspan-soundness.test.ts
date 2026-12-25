@@ -327,9 +327,10 @@ describe("ReadSpan soundness, minimal DML spans, and Savepoint write-skew oracle
     // ta にだけ未確定書込を行う (tb の PK キー範囲とは互いに素)
     await engine.run("INSERT INTO ta VALUES (3, 30)");
 
-    // 1. 無関係な tb の点/IN 集約クエリは hasStagedWritesIn(spans) === false のため Coprocessor 押し下げが効く!
+    // 1. 無関係な tb の範囲の集約クエリは hasStagedWritesIn(spans) === false のため Coprocessor 押し下げが効く!
+    //    (鍵を数個の点で読める `id IN (1, 2, 3)` は、書ける取引の中では Region に送らず点読取で読むので、ここでは範囲で確かめる)
     client.resetMetrics();
-    const resB = await engine.run("SELECT count(*), sum(v) FROM tb WHERE id IN (1, 2, 3)");
+    const resB = await engine.run("SELECT count(*), sum(v) FROM tb WHERE id BETWEEN 1 AND 3");
     expect(resB.rows.map((r) => r.map((v) => (v && v.tag === "int" ? Number(v.value) : null)))).toEqual([
       [3, 600],
     ]);
