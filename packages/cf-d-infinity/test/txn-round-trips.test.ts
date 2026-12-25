@@ -61,7 +61,8 @@ const SHAPES: readonly Shape[] = [
     name: "一意索引で読んでから、同じ行を書き換える",
     run: [["SELECT * FROM t WHERE email = ?", ["e7@x"], 2], ["UPDATE t SET v = ? WHERE email = ?", ["x", "e7@x"], 0]],
   },
-  { name: "1 行を入れる", run: [["INSERT INTO t VALUES (?, ?, ?, ?)", ["n1", "n1@x", 1, "v"], 3], ["INSERT INTO t VALUES (?, ?, ?, ?)", ["n2", "n2@x", 1, "v"], 3]] },
+  // 取引の最初の読取は、1 つの Region で読取時刻を決めてから残りを送るので、Region が 2 つなら 1 段多い。
+  { name: "1 行を入れる", run: [["INSERT INTO t VALUES (?, ?, ?, ?)", ["n1", "n1@x", 1, "v"], 2], ["INSERT INTO t VALUES (?, ?, ?, ?)", ["n2", "n2@x", 1, "v"], 1]] },
   {
     name: "読んでから、あれば書き換え、なければ入れる",
     run: [
