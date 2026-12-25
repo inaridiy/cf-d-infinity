@@ -554,6 +554,15 @@ Where a platform limit stops it, and what happens then:
   version fails with `SQLITE_BUSY`; it is retried by the same rule as a conflict (see
   [Transactions](#transactions)). `DROP TABLE` commits without touching the table's keys; they are swept later in
   batches of 256 rows.
+  - **Under write load the schema change itself can return `SQLITE_BUSY`.** Its commit reserves every Region, and it
+    gives way at once to any transaction that is committing at that moment, on any table. It tries again for up to 15
+    seconds and then gives up; the statement can simply be run again. With writes in progress it usually finds a gap
+    within a second: measured on the simulator with 6 to 8 writers that never pause, 0.02 to 0.2 seconds, and up to 6
+    seconds when one request in eight is lost and Regions restart.
+  - Splits narrow that gap. A split and such a schema change exclude each other, and every split adds a Region that
+    the schema change must reserve. Automatic splits give way to a waiting schema change (see
+    [Who starts a split](#who-starts-a-split)); splits started by hand (`splitRegion`) do not, so a schema change that is
+    issued while splits are started back to back can wait for its whole 15 seconds.
 - **DDL inside a transaction**: allowed. Drizzle rebuilds a table this way: `CREATE` the new table, `INSERT … SELECT`,
   `DROP` the old one, `ALTER … RENAME`.
   - The changes stay private to the transaction and are published atomically at `COMMIT` (the Q9 model).
