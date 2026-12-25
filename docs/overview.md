@@ -88,7 +88,11 @@ What it costs, and where it differs from SQLite:
   are the same as in SQLite, but the numbers are not: `last_insert_rowid()`, `SELECT rowid`, and the rowid column of
   `PRAGMA foreign_key_check` return different values, and the largest usable rowid is reached 64 times sooner (after
   2^57 inserts). An explicit rowid is stored as given. Tables with `INTEGER PRIMARY KEY` and tables without a declared
-  key keep `max(rowid) + 1` exactly.
+  key count up by one, but no table goes back to a number it has given out, with or without `AUTOINCREMENT`. SQLite gives
+  `max(rowid) + 1` of the rows that are there, so after the last row was deleted, or its `INSERT` failed or was rolled
+  back, SQLite uses its number again and D∞ skips it. (`AUTOINCREMENT` in SQLite skips it only after the delete.)
+  Taking the number back would need every `INSERT` to read the end of the table, and concurrent inserts would conflict.
+  Each Worker isolate also reserves numbers in blocks of 1,024 (`test/rowid-numbers.test.ts`).
 - **Placement is a hint, never an assumption.** A row whose rowid was given explicitly, or whose first key column was
   updated, has its key entry in another slot, and a border inside a slot can separate a row from its entry. Every
   reader handles that: the Region returns the row only if it holds it, and otherwise the Worker fetches the row from

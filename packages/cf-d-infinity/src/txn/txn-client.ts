@@ -60,7 +60,7 @@ import type { AdvisoryLockHint } from "../region/volatile-lock";
 import { sleep, type Runtime } from "../runtime";
 import { MAX_REGION_COMMIT_BYTES, MAX_SINGLE_KV_OP_BYTES } from "../storage/backend";
 import { encodedWriteOpBytes, inSpan as contains } from "../storage/mvcc-store";
-import { stagedOpsIn } from "./staged-ops";
+import { StagedWrites } from "./staged-writes";
 import { sqlInt } from "../value";
 import {
   assertReroutable,
@@ -403,7 +403,7 @@ interface Part<T> extends Target {
 class DistributedTxnHandle implements TxnHandle {
   private readonly writes: WriteOp[] = [];
   /** writes のうち、キーごとに最後のもの。 */
-  private lastWrite = new Map<string, WriteOp>();
+  private lastWrite = new StagedWrites();
   /** 呼出元に値を渡した区間。確定時に検証する。 */
   private reads: KeySpan[] = [];
   /** 同じく値を渡したが、確定時の検証を求められていない区間。 */
@@ -940,10 +940,10 @@ class DistributedTxnHandle implements TxnHandle {
     return this.writes.length > 0;
   }
   hasStagedWritesIn(spans: readonly KeySpan[]) {
-    return this.writes.some((op) => spans.some((s) => contains(s, op.key)));
+    return this.lastWrite.touches(spans);
   }
   stagedWritesIn(spans: readonly KeySpan[], max = Infinity): readonly WriteOp[] | null {
-    return stagedOpsIn(this.lastWrite.values(), spans, max);
+    return this.lastWrite.within(spans, max);
   }
   newBlobId(): Uint8Array {
     return uuidToBytes16(this.services.runtime.uuid());
@@ -960,7 +960,7 @@ class DistributedTxnHandle implements TxnHandle {
           ? { kind: "put", key: op.key.slice(), value: op.value.slice() }
           : { kind: "delete", key: op.key.slice() };
       this.writes.push(copy);
-      this.lastWrite.set(bytesToHex(copy.key), copy);
+      this.lastWrite.set(copy);
     }
   }
   /** 宣言した主キーの索引の項目のキーか (故障スイッチ keyEntryDeleteLost が使う)。 */
@@ -1002,7 +1002,7 @@ class DistributedTxnHandle implements TxnHandle {
     this.lastWrite.clear();
     for (const op of this.writes) {
       this.trackRowid(op);
-      this.lastWrite.set(bytesToHex(op.key), op);
+      this.lastWrite.set(op);
     }
   }
 
@@ -1432,9 +1432,8 @@ class DistributedTxnHandle implements TxnHandle {
     // Region は行と TOAST のチャンクを別の表に持ち、行の区間の走査はチャンクを返さない。自分の書込も同じに見せる
     // (チャンクのキーは行のキーの下にあるので、行の区間の中に並んでいる)。
     const overflow = ranges.length === 1 && isPureOverflowSpan(ranges[0]!);
-    const ops = [...this.lastWrite.values()]
-      .filter((w) => within(ranges, w.key) && isOverflowKey(w.key) === overflow)
-      .sort((a, b) => order(a.key, b.key));
+    const ops = this.lastWrite.within(ranges)!.filter((w) => isOverflowKey(w.key) === overflow);
+    if (reverse) ops.reverse();
     let j = 0, remaining = opts.limit ?? Infinity;
     if (remaining <= 0 || ranges.length === 0) return;
     if (ranges.every((span) => this.isOwn(span))) {
@@ -1577,7 +1576,7 @@ class DistributedTxnHandle implements TxnHandle {
     const writes = [...this.lastWrite.values()];
     this.closed = true;
     this.writes.length = 0;
-    this.lastWrite = new Map();
+    this.lastWrite = new StagedWrites();
     this.clearPointCache();
     return writes;
   }

@@ -192,7 +192,8 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   top-N, window, `RETURNING`) may use 32 MiB. A distributed query result may be 24 MiB.
   [All limits](docs/overview.md#resource-limits).
 - **Rowids are unique, not contiguous.** Each Worker isolate reserves a block of 1,024 automatic rowids at a time, so
-  rows inserted through different isolates can get rowids far apart. A failed `INSERT` also consumes one. On a rowid
+  rows inserted through different isolates can get rowids far apart. A number is never given out twice: a failed or
+  rolled-back `INSERT` consumes one, and deleting the last row does not free its number. On a rowid
   table with a declared primary key (`id TEXT PRIMARY KEY`, a composite key) an automatic rowid is not
   `max(rowid) + 1` either: it is `counter × 64 + slot`, so consecutive inserts are at least 64 apart. Such rowids still
   grow in insertion order, so using one as a cursor works, but the values, and `last_insert_rowid()`, differ from
