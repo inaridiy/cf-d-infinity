@@ -513,11 +513,12 @@ export class InMemTxnClient implements TxnClient {
     return normalizeKeySpans(this.lastReadSpans);
   }
 
+  /**
+   * 取引が載せた区間の並び。写しを取らずに、その並びを持つ (読むときに getLastReadSpans が正規形の写しを作る)。
+   * 区間を載せるたびに全部を写すと、区間の多い読取 (slot ごとの 256 個) が続く取引で 2 乗になる。
+   */
   setLastReadSpans(spans: readonly KeySpan[]): void {
-    this.lastReadSpans = spans.map((s) => ({
-      startKey: new Uint8Array(s.startKey),
-      endKey: new Uint8Array(s.endKey),
-    }));
+    this.lastReadSpans = spans as KeySpan[];
   }
 
   getStore(): SyncMvccReadable {
