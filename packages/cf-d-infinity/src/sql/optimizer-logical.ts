@@ -15,6 +15,7 @@ import {
   aggCallExprs,
   collectColRefs,
   evalExprSync,
+  exprCollationInfo,
   exprContainsSubquery,
   exprHasOuterRef,
   mapAggCallExprs,
@@ -160,7 +161,10 @@ function foldConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: boo
   if (isPureConstantExpr(cur, evalCtx, foldParams)) {
     try {
       const val = evalExprSync(cur, [], evalCtx);
-      return { kind: "literal", value: val };
+      const literal: BoundExpr = { kind: "literal", value: val };
+      // `'ABC' || ('' COLLATE NOCASE)` の照合は、それを比べる式に効く。値だけにすると失われるので、包んで残す。
+      const coll = val?.tag === "text" ? exprCollationInfo(cur) : null;
+      return coll === null ? literal : { kind: "collate", expr: literal, collation: coll.collation };
     } catch {
       return cur;
     }

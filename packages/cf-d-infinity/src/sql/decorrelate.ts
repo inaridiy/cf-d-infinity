@@ -89,6 +89,7 @@ const NON_THROWING_FUNCS = new Set([
   "coalesce",
   "ifnull",
   "nullif",
+  "if",
   "iif",
   "typeof",
   "length",

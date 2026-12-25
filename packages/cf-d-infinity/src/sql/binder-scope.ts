@@ -245,7 +245,7 @@ export function extractDeclaredType(dataTypeNode: Node | undefined): {
 export function parseNumberLiteralText(rawText: string, negated = false): SqlValue {
   const cleaned = rawText.replaceAll("_", "");
   if (cleaned.startsWith("0x") || cleaned.startsWith("0X")) {
-    const hex = cleaned.slice(2);
+    const hex = cleaned.slice(2).replace(/^0+(?=.)/, "");
     if (hex.length > 16) {
       throw new SqlError(`hex literal too big: ${rawText}`);
     }
@@ -1013,19 +1013,29 @@ export function bindExpr(
           right: bindExpr(node.right, scope, state, opts),
         };
       }
-      if (joined === "IS" || joined === "IS NOT DISTINCT FROM") {
+      if (
+        joined === "IS" || joined === "IS NOT DISTINCT FROM" ||
+        joined === "IS NOT" || joined === "IS DISTINCT FROM"
+      ) {
+        const negated = joined === "IS NOT" || joined === "IS DISTINCT FROM";
+        const op = negated ? "IS NOT" : "IS";
         if (node.right.type === "null_literal") {
-          return { kind: "is_null", expr: bindExpr(node.left, scope, state, opts), negated: false };
+          return { kind: "is_null", expr: bindExpr(node.left, scope, state, opts), negated };
         }
-        const left = bindRowOperand(node.left, scope, state, opts);
-        return compareRows("IS", left, bindRowOperand(node.right, scope, state, opts));
-      }
-      if (joined === "IS NOT" || joined === "IS DISTINCT FROM") {
-        if (node.right.type === "null_literal") {
-          return { kind: "is_null", expr: bindExpr(node.left, scope, state, opts), negated: true };
+        let bare = node.right;
+        // SQLite は右辺の COLLATE を読み飛ばして TRUE / FALSE を探す。
+        for (;;) {
+          if (bare.type === "paren_expr") bare = bare.expr;
+          else if (bare.type === "binary_expr" && extractKeywords(bare.operator)[0] === "COLLATE") bare = bare.left;
+          else break;
         }
-        const left = bindRowOperand(node.left, scope, state, opts);
-        return compareRows("IS NOT", left, bindRowOperand(node.right, scope, state, opts));
+        if (bare.type === "boolean_literal") {
+          // `x IS TRUE` は 1 との比較ではなく真偽の検査。x を真偽 (1 / 0 / NULL) にしてから比べる。
+          const not: BoundExpr = { kind: "unary", op: "NOT", expr: bindExpr(node.left, scope, state, opts) };
+          const truth: BoundExpr = bare.value ? { kind: "unary", op: "NOT", expr: not } : not;
+          return { kind: "binary", op, left: truth, right: { kind: "literal", value: sqlInt(1n) } };
+        }
+        return compareRows(op, bindRowOperand(node.left, scope, state, opts), bindRowOperand(node.right, scope, state, opts));
       }
       if (joined === "IN" || joined === "NOT IN") {
         const negated = joined === "NOT IN";
@@ -1240,6 +1250,11 @@ export function bindExpr(
         throw new SqlError(`ORDER BY may not be used with non-aggregate ${node.name.name}()`);
       }
       const boundArgs = rawItems.map((a) => bindExpr(a, scope, state, opts));
+      if (fnName === "likelihood" && boundArgs.length === 2) {
+        const p = boundArgs[1]!;
+        const v = p.kind === "literal" && p.value?.tag === "real" ? p.value.value : -1;
+        if (v < 0 || v > 1) throw new SqlError("second argument to likelihood() must be a constant between 0.0 and 1.0");
+      }
       return { kind: "func", name: fnName, args: boundArgs };
     }
 
