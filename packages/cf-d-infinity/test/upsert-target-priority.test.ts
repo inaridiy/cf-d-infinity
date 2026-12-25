@@ -7,6 +7,7 @@
 
 import { expect, it } from "vitest";
 import { onAll } from "./open/helpers";
+import { DiffWorld } from "./sim/diff-world";
 
 it("ON CONFLICT(k, r) は k 単独の UNIQUE も同じ行と衝突するときに DO UPDATE を選ぶ", async () => {
   const r = await onAll(
@@ -59,3 +60,33 @@ it("SimCluster でも RENAME TABLE 後の旧名再作成と改名後 autoindex �
   expect(drop.oneRegion).toEqual(drop.sqlite);
   expect(drop.fourRegions).toEqual(drop.sqlite);
 });
+
+// 句をどの順に並べ、どの制約に衝突しても、SQLite と同じ句が選ばれる。rowid (INTEGER PRIMARY KEY) を対象にする句は、
+// 先頭でなければ、その句の順番で検査する。
+for (const [name, create] of [
+  ["INTEGER PRIMARY KEY", "CREATE TABLE t (a INTEGER PRIMARY KEY, b, c UNIQUE, d UNIQUE)"],
+  ["WITHOUT ROWID", "CREATE TABLE t (c UNIQUE, a INTEGER PRIMARY KEY, b, d UNIQUE) WITHOUT ROWID"],
+  ["隠れた rowid", "CREATE TABLE t (a UNIQUE, b, c UNIQUE, d UNIQUE)"],
+] as const)
+  it(`ON CONFLICT 句の全ての並びと衝突の組合せで、同じ句が選ばれる (${name})`, async () => {
+    const w = new DiffWorld(1);
+    try {
+      await w.check(create);
+      const orders = (xs: string[]): string[][] => [[], ...xs.flatMap((x) => orders(xs.filter((y) => y !== x)).map((r) => [x, ...r]))];
+      for (const order of orders(["a", "c", "d"]).filter((o) => o.length > 0))
+        for (const tail of ["", " ON CONFLICT DO NOTHING"])
+          for (let hit = 1; hit < 8; hit++) {
+            const at = (bit: number, value: number) => (hit & bit ? value : value + 90);
+            const clauses = order.map((c) => `ON CONFLICT(${c}) DO UPDATE SET b = '${c}'`).join(" ");
+            await w.checkAll([
+              "DELETE FROM t",
+              "INSERT INTO t (a, b, c, d) VALUES (1, 'x', 3, 4), (2, 'y', 5, 6)",
+              // 別々の行と衝突させ、どの行を書き換えたかも比べる。
+              `INSERT INTO t (a, b, c, d) VALUES (${at(1, 1)}, 'n', ${at(2, 5)}, ${at(4, 4)}) ${clauses}${tail}`,
+              "SELECT a, b, c, d FROM t ORDER BY a",
+            ]);
+          }
+    } finally {
+      w.close();
+    }
+  });

@@ -623,7 +623,7 @@ function matchesConflictTarget(c: Pick<UniqueConstraint, "index">, target: Bound
  * - 一意索引は `constraintListOrder` の順。
  * - UPSERT の対象になった制約は、ON CONFLICT 句の順に先頭へ出す。
  * - rowid 表の rowid (IPK・hidden rowid) は最初に検査する。ただし最初の ON CONFLICT 句の対象が rowid 以外なら、
- *   対象になった一意索引をすべて検査した後、残りの索引の前に検査する (後の句が rowid を対象にしても同じ位置)。
+ *   rowid を対象にする句の順番で、そういう句がなければ対象になった一意索引をすべて検査した後に検査する。残りの索引はその後。
  * - SQLite は、自分の句が REPLACE の rowid を全ての索引の後に検査するが、ここでは分けない。`detectConflicts` は REPLACE の衝突を
  *   集めるだけで、消すのは他の制約を全て調べた後なので、結果は同じになる。
  * - WITHOUT ROWID の主キーは SQLite では索引の 1 つなので、カタログの作成順の位置 (`pkConstraintOrder`) に置き、
@@ -661,10 +661,11 @@ function constraintCheckOrder(
     return [...targeted, ...all.filter((c) => !targeted.includes(c))];
   }
   const rest = indexes.filter((c) => !targeted.includes(c));
-  const targetedIndexes = targeted.filter((c) => c !== pk);
-  const first = upserts[0];
-  const rowidDeferred = first?.targetConstraint !== undefined && first.targetConstraint.kind !== "pk";
-  return rowidDeferred ? [...targetedIndexes, pk, ...rest] : [pk, ...targetedIndexes, ...rest];
+  if (!targeted.includes(pk)) {
+    if (upserts[0]?.targetConstraint) targeted.push(pk);
+    else targeted.unshift(pk);
+  }
+  return [...targeted, ...rest];
 }
 
 /**
