@@ -28,7 +28,7 @@ import {
 import { hasLocalCols, identityCols } from "./decorrelate";
 import { canFail } from "./fallible";
 import { combineConjuncts, splitConjuncts } from "./optimizer-logical";
-import { isIndexedExpr, pointRowBound, selectLookupAccessForJoin } from "./optimizer-spans";
+import { indexUnionOf, isIndexedExpr, pointRowBound, selectAccessPathForScan, selectLookupAccessForJoin } from "./optimizer-spans";
 import { mapRecursive, outputColumnOf, readsFtsIndex, type LogicalPlan } from "./plan";
 
 type ScanPlan = Extract<LogicalPlan, { kind: "scan" }>;
@@ -248,4 +248,46 @@ export function keepNestedForLookup(outer: LogicalPlan, inner: LogicalPlan): boo
   const bound = new Set<BoundExpr>();
   bindKeys(inner.input, outerKeysOf(splitConjuncts(inner.predicate)), bound);
   return bound.size > 0;
+}
+
+/**
+ * 計画が主キーか索引の列への条件で絞れていて、出す行が少ないと見込めるか。物理化が IndexLookupJoin の外側を
+ * 選ぶときの判断 (`isSelectiveOuter`) の、論理計画での写し。
+ */
+export function isSelectivePlan(plan: LogicalPlan): boolean {
+  switch (plan.kind) {
+    case "scan": {
+      if (readsFtsIndex(plan)) return (plan.ftsMatches?.length ?? 0) > 0;
+      const access = selectAccessPathForScan(plan, false);
+      // 列をまたぐ OR は、物理化のときに索引ごとの読取の和になる。
+      if (access.kind === "empty" || indexUnionOf(plan, access)) return true;
+      if (access.kind === "index_lookup" || access.kind === "index_scan") return access.keyConstrained === true;
+      return access.kind === "table_scan" && access.narrowed === true;
+    }
+    case "values":
+    case "empty":
+      return true;
+    // 再帰 CTE と表関数は、何行出すか分からない。
+    case "recursive":
+    case "working_scan":
+    case "table_func":
+      return false;
+    case "limit":
+      return Number.isFinite(outerRowBound(plan)) || isSelectivePlan(plan.input);
+    case "filter":
+    case "project":
+    case "sort":
+    case "distinct":
+    case "subquery_scan":
+    case "shared":
+    case "window":
+      return isSelectivePlan(plan.input);
+    case "aggregate":
+      return !plan.hasGroupBy || isSelectivePlan(plan.input);
+    case "join":
+    case "semi_join":
+      return isSelectivePlan(plan.left);
+    case "compound":
+      return isSelectivePlan(plan.left) && isSelectivePlan(plan.right);
+  }
 }

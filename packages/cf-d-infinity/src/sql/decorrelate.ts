@@ -324,6 +324,64 @@ function innerSideCoerced(k: KeyPair): boolean {
 
 /** 外側の計画と、相関スカラー集約の入力を受け取り、行ごとの評価に残すほうがよければ true。 */
 export type KeepNested = (outer: LogicalPlan, inner: LogicalPlan) => boolean;
+/** 計画が索引か主キーで絞れていて、出す行が少ないと見込めれば true。 */
+export type IsSelective = (plan: LogicalPlan) => boolean;
+
+/** 外側の鍵の値に親和性変換が掛かるか (掛かると、鍵の重複を除く等しさと比較の等しさがずれる)。 */
+function outerSideCoerced(k: KeyPair): boolean {
+  const aff = comparisonAffinity(k.outerAff, k.innerAff);
+  if (aff === "NUMERIC") return !isNumeric(k.outerAff);
+  if (aff === "TEXT") return k.outerAff !== "TEXT";
+  return false;
+}
+
+/**
+ * 先に集約する内側を、外側に出てくる鍵だけに絞る。
+ *
+ * 先に集約すると内側を全部読む。外側が索引で絞れているとき (`WHERE author_id = ?` の投稿ごとのコメント数など) は、
+ * 外側の鍵を重複なく取り出し、それを外側にして内側を結合してから集約する。物理化は、外側が選択的なので
+ * IndexLookupJoin を選び、内側は鍵に当たる行だけを索引で読む:
+ *
+ *   Aggregate(内側)  →  Aggregate(Project(内側の列, Join(INNER, Distinct(Project(X, 外側の鍵)), 内側)))
+ *
+ * X は 2 度評価される (鍵を取り出す側と、集約の値を結び付ける側)。同じ時刻の同じ読取なので、同じ行になる
+ * (乱数を含む X は絞らない)。
+ * 鍵の重複は比較の照合で除く。外側の値に親和性変換が掛かる比較は、変換の前後で等しさが変わるので絞らない。
+ */
+function reduceInnerByOuterKeys(x: LogicalPlan, shape: InnerShape): LogicalPlan | null {
+  // X を 2 度評価するので、乱数を含む X は 2 度で違う行になる。
+  if (shape.keys.some(outerSideCoerced) || planIsVolatile(x)) return null;
+  const width = shape.keys.length;
+  const keySchema: OutputColumn[] = shape.keys.map((k, i) => ({
+    name: `__dc_key_${i}`,
+    affinity: k.outerAff,
+    collation: k.collation,
+    hasCollation: true,
+  }));
+  const keys: LogicalPlan = {
+    kind: "distinct",
+    input: { kind: "project", input: x, exprs: shape.keys.map((k) => k.outer), schema: keySchema },
+    schema: keySchema,
+  };
+  // 結合条件は元の `=` と同じ向き・同じ照合の情報で書く。
+  const condition = combineConjuncts(
+    shape.keys.map((k, i): BoundExpr => {
+      const outerRef = colRefPreserving(i, k.outer);
+      const innerRef = remapExprCols(k.inner, (c) => c + width);
+      return k.innerOnLeft
+        ? { kind: "binary", op: "=", left: innerRef, right: outerRef }
+        : { kind: "binary", op: "=", left: outerRef, right: innerRef };
+    }),
+  )!;
+  const inner = shape.right;
+  const join: LogicalPlan = { kind: "join", joinType: "INNER", left: keys, right: inner, condition, schema: [...keySchema, ...inner.schema] };
+  return {
+    kind: "project",
+    input: join,
+    exprs: identityCols(inner.schema).map((e) => remapExprCols(e, (c) => c + width)),
+    schema: inner.schema,
+  };
+}
 
 const PREGROUPABLE_AGGS = new Set(["count", "total", "avg", "min", "max"]);
 
@@ -373,6 +431,7 @@ function tryScalarAggregate(
   sub: Extract<BoundExpr, { kind: "scalar_subquery" }>,
   x: LogicalPlan,
   keepNested: KeepNested,
+  isSelective: IsSelective,
 ): { plan: LogicalPlan; ref: BoundExpr } | null {
   if (!sub.correlated) return null;
   const value = scalarValue(sub.query);
@@ -391,7 +450,7 @@ function tryScalarAggregate(
   const nKeys = shape.keys.length;
   const grouped: LogicalPlan = {
     kind: "aggregate",
-    input: shape.right,
+    input: (isSelective(x) ? reduceInnerByOuterKeys(x, shape) : null) ?? shape.right,
     groupBy: shape.keys.map((k) => k.inner),
     groupCollations: shape.keys.map((k) => k.collation),
     aggregates: call ? [call] : [],
@@ -453,11 +512,12 @@ function rewriteScalarSubqueries(
   e: BoundExpr,
   state: { x: LogicalPlan; changed: boolean },
   keepNested: KeepNested,
+  isSelective: IsSelective,
 ): BoundExpr {
   return mapExprTopDown(e, (n) => {
     if (n.kind === "exists_subquery" || n.kind === "in_subquery") return n;
     if (n.kind !== "scalar_subquery") return null;
-    const r = tryScalarAggregate(n, state.x, keepNested);
+    const r = tryScalarAggregate(n, state.x, keepNested, isSelective);
     if (!r) return n;
     state.x = r.plan;
     state.changed = true;
@@ -465,7 +525,7 @@ function rewriteScalarSubqueries(
   });
 }
 
-function decorrelateFilter(plan: Extract<LogicalPlan, { kind: "filter" }>, keepNested: KeepNested): LogicalPlan {
+function decorrelateFilter(plan: Extract<LogicalPlan, { kind: "filter" }>, keepNested: KeepNested, isSelective: IsSelective): LogicalPlan {
   const x0 = plan.input;
   const state = { x: x0, changed: false };
   const remaining: BoundExpr[] = [];
@@ -478,7 +538,7 @@ function decorrelateFilter(plan: Extract<LogicalPlan, { kind: "filter" }>, keepN
     }
     remaining.push(c);
   }
-  const rewritten = remaining.map((c) => rewriteScalarSubqueries(c, state, keepNested));
+  const rewritten = remaining.map((c) => rewriteScalarSubqueries(c, state, keepNested, isSelective));
   if (!state.changed) return plan;
   let out = state.x;
   const pred = combineConjuncts(rewritten);
@@ -489,16 +549,16 @@ function decorrelateFilter(plan: Extract<LogicalPlan, { kind: "filter" }>, keepN
   return out;
 }
 
-function decorrelateProject(plan: Extract<LogicalPlan, { kind: "project" }>, keepNested: KeepNested): LogicalPlan {
+function decorrelateProject(plan: Extract<LogicalPlan, { kind: "project" }>, keepNested: KeepNested, isSelective: IsSelective): LogicalPlan {
   const state = { x: plan.input, changed: false };
-  const exprs = plan.exprs.map((e) => rewriteScalarSubqueries(e, state, keepNested));
+  const exprs = plan.exprs.map((e) => rewriteScalarSubqueries(e, state, keepNested, isSelective));
   if (!state.changed) return plan;
   return { ...plan, input: state.x, exprs };
 }
 
 /** 計画を下から順に非相関化する。副問い合わせの中は、その計画を最適化するときに同じパスが直す。 */
-export function passDecorrelate(plan: LogicalPlan, keepNested: KeepNested): LogicalPlan {
-  const sub = (p: LogicalPlan) => passDecorrelate(p, keepNested);
+export function passDecorrelate(plan: LogicalPlan, keepNested: KeepNested, isSelective: IsSelective = () => false): LogicalPlan {
+  const sub = (p: LogicalPlan) => passDecorrelate(p, keepNested, isSelective);
   switch (plan.kind) {
     case "scan":
     case "values":
@@ -508,9 +568,9 @@ export function passDecorrelate(plan: LogicalPlan, keepNested: KeepNested): Logi
     case "recursive":
       return mapRecursive<LogicalPlan>(plan, sub, (e) => e);
     case "filter":
-      return decorrelateFilter({ ...plan, input: sub(plan.input) }, keepNested);
+      return decorrelateFilter({ ...plan, input: sub(plan.input) }, keepNested, isSelective);
     case "project":
-      return decorrelateProject({ ...plan, input: sub(plan.input) }, keepNested);
+      return decorrelateProject({ ...plan, input: sub(plan.input) }, keepNested, isSelective);
     case "join":
     case "compound":
     case "semi_join":

@@ -131,8 +131,7 @@ export const KNOWN: Record<string, string> = {
  * 決められない検出で、下の書換えのどれかが直す。全部の書換えが入れば、ここは空になる。
  */
 export const PENDING: Record<string, string> = {
-  "other:*": "相関スカラー集約の内側を外側の鍵で絞る、内部結合の順序 (絞れる表から読み始める)",
-  "correlated-range": "相関の範囲と、相関スカラー集約 (`c.p = a.id` の max や count) の両方を持つ文。後者は外側の鍵で内側を絞れば消える",
+  "other:*": "内部結合の順序 (絞れる表から読み始める)。表の統計がないので、まだ入れていない",
 };
 const known = (cause: string) => cause in KNOWN || cause in PENDING || ("other:*" in PENDING && cause.startsWith("other:"));
 /**
