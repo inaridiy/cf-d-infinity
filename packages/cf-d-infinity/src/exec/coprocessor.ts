@@ -55,13 +55,14 @@ import {
   collectColRefs,
   createAggAccumulator,
   evalExprSync,
-  toSqliteBool,
+  passesSync,
   tupleHashKey,
   type AggAccumulator,
   type BoundAggCall,
   type BoundExpr,
   type EvalContext,
 } from "../sql/expr";
+import { isEvalError } from "../sql/fallible";
 import type {
   IndexOutputSource,
   OrderByItem,
@@ -146,7 +147,7 @@ function readRowInto(batch: Batch, logicalRow: number, scratch: SqlValue[]): voi
 
 /** 1 行が絞込を通るか。 */
 function passesFilter(predicate: BoundExpr, row: readonly SqlValue[], ctx: EvalContext): boolean {
-  return toSqliteBool(evalExprSync(predicate, row, ctx)) === true;
+  return passesSync(predicate, row, ctx);
 }
 
 /** 1 行を射影した新しい行。 */
@@ -353,7 +354,7 @@ export class SyncHashAggState {
     for (let i = 0; i < this.aggregates.length; i++) {
       const call = this.aggregates[i]!;
       if (call.filter) {
-        if (toSqliteBool(evalExprSync(call.filter, row, ctx)) !== true) continue;
+        if (!passesSync(call.filter, row, ctx)) continue;
       }
       const acc = entry.accs[i]!;
       const beforeBytes = acc.estimateBytes();
@@ -864,6 +865,10 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
         }
         lastKey = entry.key;
       }
+    } catch (e) {
+      // 式の誤りは、その行を求められてから投げる。手前の行だけを返してページを閉じる (RowwiseOperator と同じ)。
+      if (outRows.length === 0 || !isEvalError(e)) throw e;
+      stoppedEarly = true;
     } finally {
       cursor.close();
     }

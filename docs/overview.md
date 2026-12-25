@@ -497,11 +497,23 @@ last digit of `sin`, `ln`, `pow` and other transcendental functions can differ, 
 is always valid Unicode, so bytes that are not valid UTF-8 become U+FFFD. Functions that stop at a NUL character inside a
 `TEXT` in SQLite may read past it.
 
-An expression can fail on some rows only, as `json_extract` does on a value that is not JSON. Which rows are evaluated
-depends on the plan in both databases. `AND` terms of one table are evaluated as written, and constant terms (a bound
-`NULL`, for example) before any row is read, as in SQLite. In a join, D∞ filters each table before joining it, and it
-computes the result columns before `LIMIT` cuts the rows, so it can report an error for a row that SQLite did not reach.
-Guard such a call with `CASE WHEN json_valid(x) THEN … END`.
+An expression can fail on some rows only, as `json_extract` does on a value that is not JSON. Conditions are evaluated from
+left to right and stop as in SQLite, so a guard written first (`json_valid(x) AND json_extract(x, …)`) protects the rest. A
+condition on one table that can fail does not fail a join for a row that the join or the other tables' conditions remove,
+and `json_each(x)` is not evaluated when a condition that does not depend on its rows (`json_valid(x)`) is false. A row that
+is written gets every error of its `CHECK`, index and generated-column expressions. Whether a statement fails does not
+depend on the number of Regions. Which rows reach an expression depends on the plan in SQLite too, so some differences remain.
+Write the guard first, or inside `CASE WHEN json_valid(x) THEN … END`. D∞ can fail where SQLite answers:
+
+- `LIMIT` with `ORDER BY`: a row that `LIMIT` cuts off can still fail in an output column.
+- A condition on the rowid does not come first by itself: SQLite uses `id = 1` in `json_extract(x, …) = 2 AND id = 1` to
+  find the row, D∞ evaluates the terms as written.
+- An expression in a condition between two tables (`b.id = json_extract(a.x, …)`), or in a correlated subquery, can be
+  evaluated for a row of its table that matches no row of the other one. The same holds for `json_each(?) JOIN t` with an
+  empty `t`, and for `LEFT JOIN` where SQLite turns it into an inner join and reads the right table first.
+
+SQLite can fail where D∞ answers: it copies the value of `k = 'json'` into the other terms, which removes the guard in
+`iif(k = 'json', json_extract(x, …), 0)`.
 
 Generated columns follow SQLite 3.51 and are compared with it on generated definitions and rows, except where SQLite
 loses a type. SQLite gives `excluded.a` the affinity of another column, or none, when the conflict is on the rowid, and

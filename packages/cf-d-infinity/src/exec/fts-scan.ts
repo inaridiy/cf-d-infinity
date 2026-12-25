@@ -31,11 +31,11 @@ import type { KeySpan, KvEntry, TableSchema } from "../contracts/phase1";
 import { ResourceLimitError, SqlError } from "../errors";
 import {
   collectColRefs,
-  evalExprAsync,
   evalExprSync,
   exprContainsSubquery,
   exprHasOuterRef,
-  toSqliteBool,
+  passes,
+  passesSync,
   type BoundExpr,
   type EvalContext,
 } from "../sql/expr";
@@ -113,11 +113,7 @@ export class FtsScanOperator implements BatchOperator {
   }
 
   private async evalResidual(row: SqlValue[]): Promise<boolean> {
-    if (!this.plan.residualFilter) return true;
-    const v = exprContainsSubquery(this.plan.residualFilter)
-      ? await evalExprAsync(this.plan.residualFilter, row, this.ctx)
-      : evalExprSync(this.plan.residualFilter, row, this.ctx);
-    return toSqliteBool(v) === true;
+    return !this.plan.residualFilter || passes(this.plan.residualFilter, row, this.ctx);
   }
 
   // ---- MATCH で行を決める ----
@@ -346,7 +342,7 @@ export class FtsScanOperator implements BatchOperator {
       const refs = new Set<number>();
       collectColRefs(c, refs);
       if (exprContainsSubquery(c) || [...refs].some((i) => !this.plan.columns[i]!.isRowid && !this.plan.columns[i]!.ftsScore)) continue;
-      if (toSqliteBool(evalExprSync(c, row, this.ctx)) !== true) return true;
+      if (!passesSync(c, row, this.ctx)) return true;
     }
     return false;
   }

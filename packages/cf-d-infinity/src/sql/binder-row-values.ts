@@ -20,9 +20,9 @@ import {
   subqueryScopes,
 } from "./binder-scope";
 import { isVolatile } from "./connection-funcs";
-import { isNonThrowing } from "./decorrelate";
 import { evalExprSync } from "./expr";
 import { exprAffinity, exprCollationInfo, isBindTimeConstant, type BinaryOp, type BoundExpr } from "./expr-ir";
+import { canFail } from "./fallible";
 import { dropSortedSubtype } from "./json-subtype";
 import type { Node } from "./parser";
 import { subqueryResultColumn, type LogicalPlan } from "./plan";
@@ -141,7 +141,7 @@ function constantOf(e: BoundExpr): BoundExpr | null {
 }
 
 /** `left` を組ごとに評価し直しても、読み飛ばしても、答えが変わらないか。 */
-const repeatable = (left: readonly BoundExpr[]): boolean => left.every((e) => isNonThrowing(e) && !isVolatile(e));
+const repeatable = (left: readonly BoundExpr[]): boolean => left.every((e) => !canFail(e) && !isVolatile(e));
 
 /** 2 列以上の行値を左辺に持つ `IN (副問い合わせ)`。 */
 export function inRowSubquery(left: readonly BoundExpr[], query: LogicalPlan, negated: boolean): BoundExpr {

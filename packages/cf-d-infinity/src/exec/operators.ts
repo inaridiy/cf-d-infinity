@@ -59,12 +59,14 @@ import {
   evalExprSync,
   exprContainsSubquery,
   exprHasOuterRef,
-  toSqliteBool,
+  passes,
+  passesSync,
   tupleHashKey,
   type BoundExpr,
   type EvalContext,
   type SubqueryRunner,
 } from "../sql/expr";
+import { isEvalError } from "../sql/fallible";
 import { castToRealValue } from "../sql/functions";
 import { jsonTableRows } from "../sql/json";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
@@ -303,10 +305,7 @@ class TableScanOperator implements BatchOperator {
       );
       batchBytes += estBytes;
       for (const decoded of decodedBatch) {
-        if (this.plan.residualFilter) {
-          const keep = toSqliteBool(await evalExprAsync(this.plan.residualFilter, decoded, this.ctx));
-          if (keep !== true) continue;
-        }
+        if (this.plan.residualFilter && !(await passes(this.plan.residualFilter, decoded, this.ctx))) continue;
         rows.push(decoded);
       }
     }
@@ -361,10 +360,7 @@ class IndexScanOperator implements BatchOperator {
         }
       }
       const decoded = decodeIndexCoveringRow(entry.value, this.plan.index, this.plan.outputMap);
-      if (this.plan.residualFilter) {
-        const keep = toSqliteBool(await evalExprAsync(this.plan.residualFilter, decoded, this.ctx));
-        if (keep !== true) continue;
-      }
+      if (this.plan.residualFilter && !(await passes(this.plan.residualFilter, decoded, this.ctx))) continue;
       rows.push(decoded);
     }
     if (rows.length === 0) return null;
@@ -566,10 +562,7 @@ class IndexLookupOperator implements BatchOperator {
       );
       emittedBytes += chunkBytes;
       for (const decoded of decodedBatch) {
-        if (this.plan.residualFilter) {
-          const keep = toSqliteBool(await evalExprAsync(this.plan.residualFilter, decoded, this.ctx));
-          if (keep !== true) continue;
-        }
+        if (this.plan.residualFilter && !(await passes(this.plan.residualFilter, decoded, this.ctx))) continue;
         rows.push(decoded);
       }
     }
@@ -643,44 +636,46 @@ class CoprocessorScanOperator implements BatchOperator {
   }
 }
 
-class FilterOperator implements BatchOperator {
-  private readonly ctx: EvalContext;
-  private readonly hasSub: boolean;
+/**
+ * 子のバッチの各行に式を掛ける演算子。途中の行が誤りなら、まず手前の行の結果を渡し、誤りは次に求められたときに投げる。
+ *
+ * まとめて計算すると、上の LIMIT が要らない行の誤りも起きる。どこまでが 1 つのバッチかは Region の分かれ方で変わるので、すぐに
+ * 投げると、同じ文が行の置き場所で落ちたり通ったりする。
+ */
+abstract class RowwiseOperator implements BatchOperator {
+  private held: { readonly error: unknown } | null = null;
 
-  constructor(
-    private readonly child: BatchOperator,
-    private readonly predicate: BoundExpr,
-    rt: ExecRuntime,
-  ) {
-    this.ctx = buildEvalContext(rt);
-    this.hasSub = exprContainsSubquery(predicate);
-  }
+  constructor(private readonly child: BatchOperator) {}
+
+  protected abstract evaluate(batch: Batch): Promise<Batch>;
 
   async open(): Promise<void> {
+    this.held = null;
     await this.child.open();
   }
 
   async next(): Promise<Batch | null> {
     for (;;) {
+      if (this.held) throw this.held.error;
       const batch = await this.child.next();
       if (!batch) return null;
       if (batch.rowCount === 0) continue;
-      if (!this.hasSub) {
-        const filtered = filterBatchSync(batch, this.predicate, this.ctx);
-        if (filtered.rowCount > 0) return filtered;
-        continue;
-      }
-      const passed: number[] = [];
-      const scratch: SqlValue[] = new Array(batch.columns.length);
-      for (let r = 0; r < batch.rowCount; r++) {
-        readRowInto(batch, r, scratch);
-        const v = await evalExprAsync(this.predicate, scratch, this.ctx);
-        if (toSqliteBool(v) === true) passed.push(r);
-      }
-      if (passed.length > 0) {
-        return withSelection(batch, new Uint32Array(passed));
-      }
+      const out = await this.evaluate(batch).catch((error: unknown) => this.before(batch, error));
+      if (out.rowCount > 0) return out;
     }
+  }
+
+  /** error になる行より手前の結果。 */
+  private async before(batch: Batch, error: unknown): Promise<Batch> {
+    if (!isEvalError(error)) throw error;
+    this.held = { error };
+    const rows: SqlValue[][] = [];
+    for (let r = 0; r < batch.rowCount; r++) {
+      const one = await this.evaluate(withSelection(batch, Uint32Array.of(r))).catch(() => null);
+      if (!one) break;
+      rows.push(...toRows(one));
+    }
+    return fromRows(rows);
   }
 
   async close(): Promise<void> {
@@ -688,26 +683,47 @@ class FilterOperator implements BatchOperator {
   }
 }
 
-class ProjectOperator implements BatchOperator {
+class FilterOperator extends RowwiseOperator {
   private readonly ctx: EvalContext;
   private readonly hasSub: boolean;
 
   constructor(
-    private readonly child: BatchOperator,
+    child: BatchOperator,
+    private readonly predicate: BoundExpr,
+    rt: ExecRuntime,
+  ) {
+    super(child);
+    this.ctx = buildEvalContext(rt);
+    this.hasSub = exprContainsSubquery(predicate);
+  }
+
+  protected async evaluate(batch: Batch): Promise<Batch> {
+    if (!this.hasSub) return filterBatchSync(batch, this.predicate, this.ctx);
+    const passed: number[] = [];
+    const scratch: SqlValue[] = new Array(batch.columns.length);
+    for (let r = 0; r < batch.rowCount; r++) {
+      readRowInto(batch, r, scratch);
+      if (await passes(this.predicate, scratch, this.ctx)) passed.push(r);
+    }
+    return withSelection(batch, new Uint32Array(passed));
+  }
+}
+
+class ProjectOperator extends RowwiseOperator {
+  private readonly ctx: EvalContext;
+  private readonly hasSub: boolean;
+
+  constructor(
+    child: BatchOperator,
     private readonly exprs: readonly BoundExpr[],
     rt: ExecRuntime,
   ) {
+    super(child);
     this.ctx = buildEvalContext(rt);
     this.hasSub = exprs.some(exprContainsSubquery);
   }
 
-  async open(): Promise<void> {
-    await this.child.open();
-  }
-
-  async next(): Promise<Batch | null> {
-    const batch = await this.child.next();
-    if (!batch) return null;
+  protected async evaluate(batch: Batch): Promise<Batch> {
     if (!this.hasSub) {
       return projectBatchSync(batch, this.exprs, this.ctx);
     }
@@ -722,10 +738,6 @@ class ProjectOperator implements BatchOperator {
       rows[r] = outRow;
     }
     return fromRows(rows);
-  }
-
-  async close(): Promise<void> {
-    await this.child.close();
   }
 }
 
@@ -835,9 +847,7 @@ class IndexLookupJoinOperator implements BatchOperator {
 
   private async passesRightFilter(row: SqlValue[]): Promise<boolean> {
     const f = this.plan.rightResidualFilter;
-    if (!f) return true;
-    const v = this.rightFilterHasSub ? await evalExprAsync(f, row, this.ctx) : evalExprSync(f, row, this.ctx);
-    return toSqliteBool(v) === true;
+    return !f || (this.rightFilterHasSub ? passes(f, row, this.ctx) : passesSync(f, row, this.ctx));
   }
 
   private async *fetchDataRowsInChunks(keys: AsyncIterable<Uint8Array> | readonly Uint8Array[]): AsyncGenerator<SqlValue[]> {
@@ -1150,10 +1160,7 @@ class IndexLookupJoinOperator implements BatchOperator {
               for (const rEntry of rBucket) {
                 if (!joinKeysEqual(rawLKeys, rEntry.rawKeys, keyAffinities, keyCollations, kLen)) continue;
                 const combined = [...lRow, ...rEntry.row];
-                if (residualCondition) {
-                  const ok = toSqliteBool(await evalExprAsync(residualCondition, combined, this.ctx));
-                  if (ok !== true) continue;
-                }
+                if (residualCondition && !(await passes(residualCondition, combined, this.ctx))) continue;
                 rowMatched = true;
                 if (semi) break;
                 emit(combined);
@@ -1275,10 +1282,7 @@ class IndexLookupJoinOperator implements BatchOperator {
             if (semi && matched![outer.idx] === 1) continue;
             if (!joinKeysEqual(outer.rawKeys, rawRKeys, keyAffinities, keyCollations, kLen)) continue;
             const combined = [...outer.row, ...rRow];
-            if (residualCondition) {
-              const ok = toSqliteBool(await evalExprAsync(residualCondition, combined, this.ctx));
-              if (ok !== true) continue;
-            }
+            if (residualCondition && !(await passes(residualCondition, combined, this.ctx))) continue;
             if (matched) matched[outer.idx] = 1;
             if (semi) {
               undecided--;
@@ -1552,12 +1556,7 @@ class HashJoinOperator implements BatchOperator {
             for (const cand of bucket) {
               if (!this.keysEqual(rawLKeys, cand, kLen)) continue;
               const combined = cand.row ? [...lRow, ...cand.row] : lRow;
-              if (this.plan.residualCondition) {
-                const ok = toSqliteBool(
-                  await evalExprAsync(this.plan.residualCondition, combined, this.ctx),
-                );
-                if (ok !== true) continue;
-              }
+              if (this.plan.residualCondition && !(await passes(this.plan.residualCondition, combined, this.ctx))) continue;
               matchedAny = true;
               if (joinType === "FULL") this.matchedRight.add(cand);
               if (this.semi) break;
@@ -1687,10 +1686,7 @@ class NestedLoopJoinOperator implements BatchOperator {
         let matchedAny = false;
         for (const rRow of this.rightRows) {
           const combined = [...lRow, ...rRow];
-          if (this.plan.condition) {
-            const ok = toSqliteBool(await evalExprAsync(this.plan.condition, combined, this.ctx));
-            if (ok !== true) continue;
-          }
+          if (this.plan.condition && !(await passes(this.plan.condition, combined, this.ctx))) continue;
           matchedAny = true;
           if (this.plan.joinType === "FULL") this.matchedRight.add(rRow);
           this.outBuf.push(combined);
@@ -1780,7 +1776,7 @@ class TableFuncOperator implements BatchOperator {
         continue;
       }
       const row = [...cur.left, ...this.plan.columns.map((c) => r.value[c]!)];
-      if (this.plan.condition && toSqliteBool(await evalExprAsync(this.plan.condition, row, this.ctx)) !== true) continue;
+      if (this.plan.condition && !(await passes(this.plan.condition, row, this.ctx))) continue;
       cur.matched = true;
       out.push(row);
     }
@@ -1912,12 +1908,7 @@ class HashAggOperator implements BatchOperator {
     const evaledArgs: SqlValue[][] = [];
     const filterPassed: boolean[] = [];
     for (const agg of this.plan.aggregates) {
-      if (agg.filter) {
-        const ok = toSqliteBool(await evalExprAsync(agg.filter, row, this.ctx));
-        filterPassed.push(ok === true);
-      } else {
-        filterPassed.push(true);
-      }
+      filterPassed.push(!agg.filter || (await passes(agg.filter, row, this.ctx)));
       if (agg.isStar) {
         evaledArgs.push([]);
       } else {
