@@ -30,6 +30,11 @@ export interface Measure {
   rows: number;
   /** 1 つの Region のカーソルが、同時に手元に持ったページの値の大きさの最大 (MvccStore.cursorBytes)。 */
   held: number;
+  /**
+   * Coprocessor の 1 回の要求に載せた「読み飛ばす鍵」の大きさの最大 (取引が自分で書いた鍵を Region に除かせる一覧。
+   * 計画の `excludeKeys`)。まだ無い仕組みなので、今は 0。
+   */
+  excludeBytes: number;
   /** Region への RPC の数。 */
   rpcs: number;
   /** 直列の往復の数。 */
@@ -54,6 +59,7 @@ export class CostBed {
   readonly probe = new StorageProbe();
   readonly cluster: SimCluster<V2CoprocessorPlan>;
   readonly engine: SqlEngine;
+  private excludeBytes = 0;
 
   private constructor(
     readonly schema: Schema,
@@ -75,7 +81,13 @@ export class CostBed {
         return f(...args);
       }) as unknown as F;
     const tx = Object.fromEntries(Object.entries(c.txRpc).map(([k, f]) => [k, delayed(f as (...args: never[]) => unknown)])) as unknown as TxRpc;
-    const client = new DistributedTxnClient({ runtime: c.rt, rpc: delayed(c.rpc as never) as RegionRpc, meta: c.metaRpc, tx, cache: c.workers[0]! });
+    const send = delayed(c.rpc as never) as unknown as (id: string, method: string, req: { plan?: { excludeKeys?: readonly Uint8Array[] } }) => Promise<unknown>;
+    const rpc = ((id: string, method: string, req: { plan?: { excludeKeys?: readonly Uint8Array[] } }) => {
+      const bytes = method === "execCoprocessor" ? (req.plan?.excludeKeys ?? []).reduce((n, k) => n + k.length, 0) : 0;
+      if (bytes > this.excludeBytes) this.excludeBytes = bytes;
+      return send(id, method, req);
+    }) as unknown as RegionRpc;
+    const client = new DistributedTxnClient({ runtime: c.rt, rpc, meta: c.metaRpc, tx, cache: c.workers[0]! });
     this.engine = new SqlEngine(client, engineOptions);
   }
 
@@ -127,6 +139,7 @@ export class CostBed {
     c.resetRpcStats();
     const stores = c.meta.routes().map((r) => c.region(r.regionId).store);
     for (const s of stores) s.cursorBytes.peak = s.cursorBytes.held;
+    this.excludeBytes = 0;
     const from = c.rt.now();
     let outcome: Outcome;
     try {
@@ -138,11 +151,19 @@ export class CostBed {
     return {
       rows: this.probe.accesses.reduce((sum, a) => sum + a.rows.length, 0),
       held: Math.max(0, ...stores.map((s) => s.cursorBytes.peak)),
+      excludeBytes: this.excludeBytes,
       rpcs: counts.reduce((sum, [, k]) => sum + k, 0),
       trips: c.rt.now() - from,
       methods: counts.map(([m, k]) => `${m}×${k}`).join(" "),
       outcome,
     };
+  }
+
+  /** 開いている取引が、まだ確定していない書込を持つ鍵の数と、その大きさ (行、索引の項目、TOAST のチャンクを全部数える)。 */
+  staged(): { keys: number; bytes: number } {
+    const txn = (this.engine as unknown as { activeTxn: { lastWrite?: Map<string, { key: Uint8Array }> } | null }).activeTxn;
+    const ops = [...(txn?.lastWrite?.values() ?? [])];
+    return { keys: ops.length, bytes: ops.reduce((n, op) => n + op.key.length, 0) };
   }
 
   /** D∞ で 1 文を走らせて測る。 */

@@ -435,3 +435,87 @@ export async function runAnswers(seed: number, statements: number): Promise<stri
   }
   return problems;
 }
+
+// ---- 自分の書込の後の読取 ----
+
+/** 取引の中の 1 文の検出。 */
+export interface OwnWriteFinding {
+  /** answer: SQLite と答えが違う。rows / rpcs: 単独のときより読む行・RPC が増える。exclude: 読み飛ばす鍵の一覧が大き過ぎる。 */
+  kind: "answer" | "rows" | "rpcs" | "exclude";
+  cause: string;
+  sql: string;
+  detail: string;
+}
+
+/** Coprocessor の 1 回の要求に載せてよい、読み飛ばす鍵の大きさ。超えるなら、今の読み方 (Worker が読んで重ねる) に戻る。 */
+export const EXCLUDE_BYTES_CAP = 256 << 10;
+
+/**
+ * 取引が書いた後の読取の、費用と答え。
+ *
+ * 取引の確定していない書込が読む範囲に掛かると、Region からは見えないので、今は Worker が自分で読んで書込を重ねる
+ * (Coprocessor を使わない)。直した後の形は: Region は書いた鍵を読み飛ばし、Worker が自分の行を足す。そのときの上限を、
+ * 先に検査にしておく。取引の中で流した文を、取引を確定した後に同じデータで単独に流し直して、比べる:
+ * - 読む行は、単独のときの行に、取引が書いた鍵の数を足した分まで (読み飛ばした分だけ、先へ読み進む)
+ * - RPC は、単独のときを超えない (自分の行は手元にあるので、減ることはある)
+ * - 読み飛ばす鍵の一覧は、1 回の要求で EXCLUDE_BYTES_CAP まで、取引が書いた鍵の大きさまで
+ * 答えは、同じ取引を流した SQLite と比べる。
+ *
+ * 単独の費用を取引の前に測ってはならない: 書込で当たる行が増えた文は、取引の中で正しく多く読む。
+ *
+ * 流し方: 生成した文のうち、単独で SQLite と同じ答えを返す SELECT を集める。取引を開き、生成した INSERT・UPDATE・DELETE を
+ * それぞれ 2 つまで流してから、集めた SELECT を順に流して測る。確定し、同じ SELECT を単独で流して測る。
+ */
+export async function runOwnWrites(seed: number, options: { statements?: number; rows?: number } = {}): Promise<{ findings: OwnWriteFinding[]; selects: number; staged: number }> {
+  const statements = options.statements ?? 80;
+  const schema = generateSchema(new Draws(new SeededRng(seed)));
+  const layout: Layout = (["dgu", "1R", "split"] as const)[seed % 3]!;
+  const bed = await CostBed.build(schema, options.rows ?? 300, layout, seed);
+  const findings: OwnWriteFinding[] = [];
+  try {
+    const selects: { stmt: Stmt; plan: string[] }[] = [];
+    const writes: Stmt[] = [];
+    for (let index = 0; index < statements; index++) {
+      const stmt = statementAt(schema, seed + 3_000_000, index);
+      const mode = modeOf(stmt);
+      const alone = await bed.measure(stmt.sql, mode);
+      if ("error" in alone.outcome || answerDiff(stmt, bed.sqlite(stmt.sql, mode), alone.outcome)) continue;
+      if (stmt.kind === "select") selects.push({ stmt, plan: bed.queryPlan(stmt.sql) });
+      else writes.push(stmt);
+    }
+    await bed.begin();
+    // INSERT・UPDATE・DELETE を、それぞれ 2 つまで。
+    const done = { insert: 0, update: 0, delete: 0 };
+    for (const stmt of writes) {
+      const kind = stmt.kind as keyof typeof done;
+      if (done[kind] >= 2) continue;
+      const got = await bed.measure(stmt.sql, "txn");
+      const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "txn"), got.outcome);
+      if (diff) findings.push({ kind: "answer", cause: "write", sql: stmt.sql, detail: diff });
+      done[kind]++;
+    }
+    const staged = bed.staged();
+    const inside: Measure[] = [];
+    for (const { stmt, plan } of selects) {
+      const got = await bed.measure(stmt.sql, "txn");
+      inside.push(got);
+      const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "txn"), got.outcome);
+      if (diff) findings.push({ kind: "answer", cause: causeOf(stmt, plan), sql: stmt.sql, detail: diff });
+    }
+    // 確定した後の同じデータで、単独に流す。
+    await bed.end("COMMIT");
+    for (const [i, { stmt, plan }] of selects.entries()) {
+      const got = inside[i]!;
+      const alone = await bed.measure(stmt.sql, "auto");
+      if ("error" in alone.outcome || "error" in got.outcome) continue;
+      const where = { cause: readsSlotRuns(await bed.explain(stmt.sql)) ? "key-order-own-writes" : causeOf(stmt, plan), sql: stmt.sql };
+      const numbers = `読む行 単独 ${alone.rows} → 取引 ${got.rows}、RPC ${alone.rpcs} (${alone.methods}) → ${got.rpcs} (${got.methods})、書いた鍵 ${staged.keys}`;
+      if (got.rows > alone.rows + staged.keys) findings.push({ kind: "rows", ...where, detail: numbers });
+      if (got.rpcs > alone.rpcs) findings.push({ kind: "rpcs", ...where, detail: numbers });
+      if (got.excludeBytes > Math.min(EXCLUDE_BYTES_CAP, staged.bytes)) findings.push({ kind: "exclude", ...where, detail: `読み飛ばす鍵 ${got.excludeBytes} バイト、書いた鍵 ${staged.bytes} バイト` });
+    }
+    return { findings, selects: selects.length, staged: staged.keys };
+  } finally {
+    bed.close();
+  }
+}
