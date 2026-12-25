@@ -244,6 +244,7 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 | One TOAST hydration batch (Worker `batchGet` chunking and Tier-2 sub-batching) | `min(4 MiB, maxMemoryBytes / 4)` (`DEFAULT_TOAST_HYDRATION_BATCH_BYTES`) | `src/codec/toast.ts`, `src/exec/operators.ts`, `src/mpp/mpp-executor.ts` |
 | One index key (local, global, or unique) | 64 KiB (`MAX_INDEX_KEY_BYTES`) | `src/codec/index-entry.ts` |
 | Memory of one operator that holds rows: hash aggregate, top-N, window, materialized subquery result, `RETURNING` buffer | 32 MiB (`DEFAULT_MAX_OPERATOR_BYTES`) | `src/exec/` |
+| Width, precision or result of one `printf()` / `format()` call | 16 Mi characters (`MAX_FIELD_CHARS`) | `src/sql/printf.ts` |
 | Result of one distributed query | 24 MiB (`MAX_RESULT_BYTES`) | `src/mpp/query-do.ts` |
 | WAL versions merged onto one Region's `.sst` during a distributed scan | 32 MiB; past it the task rebuilds the `.sst` once and fails if the merge is still too large | `src/mpp/r2-snapshot.ts`, `src/mpp/mpp-executor.ts` |
 | Distributed query timeout / one task attempt / attempts per task | 30 min / 5 min / 5 | `src/mpp/mpp-planner.ts` |
