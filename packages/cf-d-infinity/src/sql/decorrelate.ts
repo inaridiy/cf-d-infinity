@@ -24,6 +24,7 @@
 // - 書き換えた結合は左に行が無ければ右を作らない (lazyBuild)。
 // - 外側の入力 X は書き換え後も出力の先頭列のままにする (同じ Filter / Project の複数の副問い合わせを順に直せる)。
 
+import { rowsDetermined } from "./determined";
 import { createAggAccumulator } from "./aggregates";
 import { distinctForComparison } from "./constant-rows";
 import {
@@ -344,13 +345,15 @@ function outerSideCoerced(k: KeyPair): boolean {
  *
  *   Aggregate(内側)  →  Aggregate(Project(内側の列, Join(INNER, Distinct(Project(X, 外側の鍵)), 内側)))
  *
- * X は 2 度評価される (鍵を取り出す側と、集約の値を結び付ける側)。同じ時刻の同じ読取なので、同じ行になる
- * (乱数を含む X は絞らない)。
+ * X は 2 度評価される (鍵を取り出す側と、集約の値を結び付ける側)。行の集まりが読む時刻のデータだけで決まる X
+ * (determined.ts の rowsDetermined) に限る。同じ時刻の読取でも、鍵を取り出す側は鍵の列だけに刈られて別の索引を読む
+ * ことがあり、順のない LIMIT のような X は 2 度で違う行を選ぶ。そうなると、値が結び付かずに空の集約の値 (count なら 0) になる。
  * 鍵の重複は比較の照合で除く。外側の値に親和性変換が掛かる比較は、変換の前後で等しさが変わるので絞らない。
  */
 function reduceInnerByOuterKeys(x: LogicalPlan, shape: InnerShape): LogicalPlan | null {
-  // X を 2 度評価するので、乱数を含む X は 2 度で違う行になる。
-  if (shape.keys.some(outerSideCoerced) || planIsVolatile(x)) return null;
+  // X を 2 度評価する (鍵を取り出す側は鍵の列だけに刈られ、別の索引を読むことがある)。どの行を返すかが読む時刻のデータ
+  // だけで決まらない X (順のない LIMIT、乱数、窓関数、集約の外の列) は、2 度で違う行になり、値が別の行のものになる。
+  if (shape.keys.some(outerSideCoerced) || planIsVolatile(x) || !rowsDetermined(x)) return null;
   const width = shape.keys.length;
   const keySchema: OutputColumn[] = shape.keys.map((k, i) => ({
     name: `__dc_key_${i}`,

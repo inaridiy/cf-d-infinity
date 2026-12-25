@@ -14,7 +14,7 @@ import { UnsupportedError } from "../../src/errors";
 import { SqliteOracle } from "../oracle/sqlite-oracle";
 import { InMemTxnClient, buildRandomRegionSpans } from "../sim/inmem-txn";
 import { SeededRng } from "../sim/virtual-runtime";
-import { Draws, ddlOf, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
+import { Draws, ddlOf, generatePerRowStatement, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
 import { CostBed, answerDiff, sqliteVerdict, type Layout, type Measure, type Mode, type Outcome } from "./harness";
 
 export interface Options {
@@ -150,6 +150,10 @@ const readsSlotRuns = (plan: string) => /CoprocessorScan\(tbl:.*spans=\d{3,}\)/.
 const cost = (m: Measure) => ({ rows: m.rows, rpcs: m.rpcs, trips: m.trips, methods: m.methods });
 const modeOf = (stmt: Stmt): Mode => (stmt.kind === "select" ? "auto" : "rollback");
 const statementAt = (schema: Schema, seed: number, index: number) => generateStatement(new Draws(new SeededRng(seed * 100_003 + index)), schema, index);
+/** 返す行が決まっていない導出表の上の、行ごとの値の文。ほかの文の乱数と混ぜないので、足しても元の文の並びは変わらない。 */
+const perRowAt = (schema: Schema, seed: number, index: number) => generatePerRowStatement(new Draws(new SeededRng(seed * 100_019 + index + 5_000_000)), schema, index);
+/** seed ごとに流す、行ごとの値の文の数。 */
+const PER_ROW_STATEMENTS = 12;
 
 interface Beds {
   small: CostBed;
@@ -278,6 +282,15 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
   const report: SeedReport = { seed, layout, ddl: ddlOf(schema), findings: [], costs: [], txn: [], repro: [] };
   const beds = await buildBeds(schema, opts, layout, seed);
   try {
+    // 行ごとの値の文。費用は数えず、答えの性質だけを、小さい表と大きい表で確かめる。
+    for (let index = 0; index < PER_ROW_STATEMENTS; index++) {
+      const stmt = perRowAt(schema, seed, index);
+      for (const bed of [beds.small, beds.large]) {
+        const got = await bed.measure(stmt.sql, "auto");
+        const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "auto"), got.outcome, (sql, params) => bed.oracle.run(sql, params).rows);
+        if (diff) report.findings.push({ kind: "answer", cause: "per-row", seed, index, sql: stmt.sql, tags: stmt.tags, detail: `詰め物 ${bed.n} 行: ${diff}` });
+      }
+    }
     const clean: { stmt: Stmt; alone: Measure }[] = [];
     const shrunk = new Set<string>();
     for (let index = 0; index < opts.statements; index++) {
@@ -378,7 +391,7 @@ export async function runAnswers(seed: number, statements: number): Promise<stri
   const engine = new SqlEngine(client);
   const oracle = new SqliteOracle();
   const problems: string[] = [];
-  const both = async (stmt: Pick<Stmt, "sql" | "ordered">, label: string) => {
+  const both = async (stmt: Pick<Stmt, "sql" | "ordered" | "perRow">, label: string) => {
     let want: Outcome;
     let got: Outcome;
     try {
@@ -392,7 +405,7 @@ export async function runAnswers(seed: number, statements: number): Promise<stri
       got = { error: (e as Error).message, unsupported: e instanceof UnsupportedError };
     }
     if ("error" in got && got.unsupported) problems.push(`${label}: 拒否 ${got.error}\n  ${stmt.sql}`);
-    const diff = answerDiff(stmt as Stmt, want, got);
+    const diff = answerDiff(stmt as Stmt, want, got, (sql, params) => oracle.run(sql, params).rows);
     if (diff) problems.push(`${label}: ${diff}\n  ${stmt.sql}`);
   };
   try {
@@ -405,6 +418,8 @@ export async function runAnswers(seed: number, statements: number): Promise<stri
       if (index === statements >> 1) await both({ sql: "BEGIN", ordered: false }, "BEGIN");
       const stmt = statementAt(schema, seed + 7_000_000, index);
       const label = `seed ${seed} の ${index} 番目 (${index >= statements >> 1 ? "取引の中" : "単独"})`;
+      // 5 文に 1 度、返す行が決まっていない導出表の上の、行ごとの値の文も流す。
+      if (index % 5 === 4) await both(perRowAt(schema, seed, index), `${label} の行ごとの値`);
       await both(stmt, label);
       if (stmt.kind === "select") continue;
       const table = /\b(?:INTO|UPDATE|FROM) (t[1-9])\b/.exec(stmt.sql)![1]!;

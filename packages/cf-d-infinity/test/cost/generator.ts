@@ -273,6 +273,11 @@ export interface Stmt {
    * すべて使い切っていれば、条件に残りがなく、読む行は詰め物の数に依らない。
    */
   earlyStop?: { whereCols: string[]; minmax?: string; skipsHotOnly?: boolean };
+  /**
+   * どの行を返すかが SQL で決まっていない文 (順のない LIMIT など)。答えは SQLite の行と比べられないので、行の数と、
+   * 返した行ごとの性質を確かめる: 1 列目の値 (その行の鍵) を `check` の `?1` に渡して求め直した値が、最後の列と同じである。
+   */
+  perRow?: { check: string };
   tags: string[];
   draws: number[];
 }
@@ -874,11 +879,62 @@ class Gen {
     return this.done(`INSERT INTO ${t.name} (${cols.join(", ")}) SELECT ${exprs.join(", ")} FROM ${t.name} ${a} WHERE ${w.sql}`, "insert", false);
   }
 
+  /**
+   * 外側の行ごとの値 (相関スカラー副問い合わせ) を、どの行を返すかが決まっていない導出表の上で求める文。
+   *
+   * 導出表を 2 度評価する書換え (鍵を取り出す側と、値を結び付ける側) は、2 度が違う行を選ぶと、値が別の行のものになる。
+   * SQLite と行を比べても見つからない (SQLite の行も決まっていない) ので、返した行ごとに、その行の鍵から値を求め直して比べる。
+   */
+  perRow(): Stmt {
+    const d = this.d;
+    this.tag("per-row");
+    const t = this.anyTable();
+    const [a, b, x] = [this.alias(), this.alias(), this.alias()];
+    const single = t.pkCols.length === 1;
+    // 外側の行の鍵の列と、それで決まる値。
+    const subs: { key: string; sql: string }[] = [
+      { key: "g", sql: `SELECT count(*) FROM ${t.name} ${b} WHERE ${b}.g = ${a}.g` },
+      { key: "g", sql: `SELECT max(${b}.c) FROM ${t.name} ${b} WHERE ${b}.g = ${a}.g AND ${b}.v IS NOT NULL` },
+      { key: "c", sql: `SELECT count(*) FROM ${t.name} ${b} WHERE ${b}.c = ${a}.c` },
+      ...(single ? this.children(t).flatMap((e) => [
+        { key: "id", sql: `SELECT count(*) FROM ${e.table.name} ${b} WHERE ${b}.${e.col} = ${a}.id` },
+        { key: "id", sql: `SELECT max(${b}.c) FROM ${e.table.name} ${b} WHERE ${b}.${e.col} = ${a}.id` },
+      ]) : []),
+      ...(single ? this.parents(t).map((e) => ({ key: e.col, sql: `SELECT min(${b}.c) FROM ${e.table.name} ${b} WHERE ${b}.id = ${a}.${e.col}` })) : []),
+    ];
+    const sub = d.pick(subs);
+    // 行ごとの評価に残る 8 行を超える行数にする。
+    const n = 9 + d.int(24);
+    const where = d.pick(["", "", ` WHERE ${x}.c >= 0`, ` WHERE ${x}.v IS NOT NULL`, ` WHERE ${x}.g IN (1, 2, 3)`]);
+    const from = d.pick([
+      // 順のない LIMIT。
+      () => `SELECT ${x}.* FROM ${t.name} ${x}${where} LIMIT ${n}`,
+      () => `SELECT ${x}.* FROM ${t.name} ${x}${where} LIMIT ${n} OFFSET ${d.int(40)}`,
+      // 同じ順位の行がある ORDER BY ... LIMIT。
+      () => `SELECT ${x}.* FROM ${t.name} ${x}${where} ORDER BY ${x}.${d.pick(["g", "s", "g DESC", "s DESC"])} LIMIT ${n}`,
+      () => `SELECT ${x}.* FROM ${t.name} ${x}${where} ORDER BY ${x}.g LIMIT ${n} OFFSET ${d.int(20)}`,
+      // 同じ順位の行に、番号を振る。
+      () => `SELECT * FROM (SELECT ${x}.*, row_number() OVER (PARTITION BY ${x}.c % 8 ORDER BY ${x}.g) AS r FROM ${t.name} ${x}${where}) WHERE r <= 3`,
+      // 集約の外の列 (群のどの行の値かが決まっていない)。
+      () => `SELECT ${x}.${sub.key}, count(*) AS cnt FROM ${t.name} ${x}${where} GROUP BY ${x}.c % ${12 + d.int(20)}`,
+    ])();
+    // 外側は、鍵のほかの列も読む。鍵を取り出す側は鍵の列だけに刈られるので、2 つの側で読み方 (索引) が分かれる。
+    const others = /GROUP BY/.test(from) ? `${a}.cnt` : d.pick([`${a}.w, ${a}.n`, `${a}.v`, `${a}.s, ${a}.c, ${a}.w`]);
+    const sql = `SELECT ${a}.${sub.key}, ${others}, (${sub.sql}) FROM (${from}) ${a}`;
+    const check = `SELECT (${sub.sql}) FROM ${t.name} ${a} WHERE ${a}.${sub.key} IS ?1 LIMIT 1`;
+    return { ...this.done(sql, "select", false), perRow: { check } };
+  }
+
   done(text: string, kind: Stmt["kind"], ordered: boolean, earlyStop?: Stmt["earlyStop"]): Stmt {
     // 手元の SQLite (3.51 系) は、WHERE の EXISTS を結合に直すとき OFFSET を読み飛ばさない誤りがある。その組合せは作らない。
     const sql = / EXISTS \(/.test(text) ? text.replace(/ OFFSET \d+$/, "") : text;
     return { sql, kind, ordered, ...(earlyStop ? { earlyStop } : {}), tags: [...this.tags].sort(), draws: [...this.d.used] };
   }
+}
+
+/** 返す行が決まっていない導出表の上の、行ごとの値の文 (Stmt.perRow)。ほかの文とは別に作る (乱数の列を混ぜない)。 */
+export function generatePerRowStatement(d: Draws, schema: Schema, serial: number): Stmt {
+  return new Gen(d, schema, serial).perRow();
 }
 
 /** 文を 1 つ作る。serial は、新しく入れる行の鍵を文ごとに変えるための番号。 */

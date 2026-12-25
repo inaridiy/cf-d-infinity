@@ -4,6 +4,7 @@
 // 走査 1 つの述語から列ごとの等値・範囲・IN・IS NULL 制約を取り出し、主キー (`d/` の `slot16Of` で決まる
 // スロット) と公開済みの索引 (local / global / unique) の候補から読む区間の最も狭いものを選ぶ。
 
+import { rowsDetermined } from "./determined";
 import {
   compareBytes,
   concatBytes,
@@ -1897,8 +1898,10 @@ function accessLevel(scan: ScanPlan, access: PhysicalPlan): number {
  */
 export function indexUnionOf(scan: ScanPlan, access: PhysicalPlan = selectAccessPathForScan(scan, false)): LogicalPlan | null {
   const base = accessLevel(scan, access);
-  // 項ごとの走査は残りの条件を写して持つ。乱数を含む条件は、写しごとに違う値になる。
-  if (base === 3 || readsFtsIndex(scan) || scan.predicates.some(isVolatile)) return null;
+  // 走査を項の数だけ評価する。項ごとの走査は残りの条件を写して持つので、条件の値が評価ごとに変わる走査 (乱数など) は
+  // 写しごとに違う行になる (rowsDetermined)。どの項も同じ表を同じ時刻に読み、主キーで重複を除くので、条件が決まれば
+  // 和は元の走査と同じ行になる。
+  if (base === 3 || readsFtsIndex(scan) || !rowsDetermined(scan)) return null;
   for (let i = 0; i < scan.predicates.length; i++) {
     const disjuncts = flattenOr(scan.predicates[i]!);
     if (disjuncts.length < 2 || disjuncts.length > MAX_UNION_BRANCHES) continue;
