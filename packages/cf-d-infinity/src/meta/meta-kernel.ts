@@ -28,6 +28,7 @@ import {
   nextSchemaRowid,
   tableText,
 } from "../sql/schema-text";
+import { DDL_WAITING_TTL_MS, SPLIT_COOLDOWN_MS, SPLIT_MAX_TRIES, SPLIT_RETRY_DELAYS_MS } from "../split/split-policy";
 import type { SqliteKvBackend } from "../storage/backend";
 import { applyAffinity, asciiFold, INT64_MAX } from "../value";
 
@@ -423,6 +424,12 @@ export interface MetaFaults {
   leakUncommittedDdl?: boolean;
   /** Q9: 取引の中の DDL とオンライン DDL を、pending_ddl で排他にしない。 */
   concurrentDdlRace?: boolean;
+  /** Q3b: 同じ Region の希望が届くたびに、試行の数と待ちを最初に戻す。 */
+  rewishResetsBackoff?: boolean;
+  /** Q3b: 経路の公開で親の希望を消さず、経路にない Region の希望も受け取る。 */
+  keepWishOfRetired?: boolean;
+  /** Q3b: 中止で決着した運用者の希望を、同じ splitId の呼び直しでもう一度開く。 */
+  operatorRetriesSameId?: boolean;
 }
 export interface MetaOptions {
   /** カタログの借用の期限を測る時計。取引の時刻には使わない。 */
@@ -441,12 +448,47 @@ export interface UnfinishedSplit {
   readonly plan: SplitPlan;
   readonly state: "pending" | "committed" | "aborted";
 }
+/**
+ * Region の分割の希望 (Q3b)。open は始めてよい (notBeforeMs までは待ち)、cool は試行を使い切った後の冷却、dropped は理由を残して
+ * 捨てた記録 (条件を満たさなくなった)。dropped は表示のためだけに残り、仕事には数えない。
+ */
+export interface SplitWish {
+  readonly regionId: string;
+  readonly routeEpoch: number;
+  readonly state: "open" | "cool" | "dropped";
+  readonly tries: number;
+  readonly notBeforeMs: number;
+  readonly reason: string | null;
+}
+/** 運用者の splitRegion の希望と結果。splitId ごとに 1 つで、決着した結果は変わらない。 */
+export interface SplitRequest {
+  readonly splitId: string;
+  readonly regionId: string;
+  readonly splitKey: Uint8Array | null;
+  readonly state: "open" | "committed" | "aborted";
+  /** アラームが始めた回数。1 度しか試さない。 */
+  readonly tries: number;
+  /** 中止の理由 (誤りの名前と文面)。 */
+  readonly error?: { readonly name: string; readonly message: string };
+  /** 確定したときの子。 */
+  readonly left?: RegionDescriptor;
+  readonly right?: RegionDescriptor;
+}
+/** アラームが次に進める希望。運用者のものが先。 */
+export type SplitJob =
+  | { readonly kind: "request"; readonly splitId: string; readonly regionId: string; readonly splitKey: Uint8Array | null }
+  | { readonly kind: "wish"; readonly regionId: string; readonly routeEpoch: number };
 
 // 経路・カタログ・Split の決定と rowid の採番の唯一の権威。取引の時刻は触れた Region だけが決める (Q2) ので、取引の
 // 開始と確定はここを通らない。Worker は写しを使い続け、Region に古いと断られたときと、カタログの借用が切れたときだけ
 // 取り直す。時計は借用の期限にだけ使う。
 export class MetaKernel {
   private readonly faults: MetaFaults;
+  /**
+   * 「非オンライン DDL が、予約中の Split に断られて待っている」という印の期限 (Q3b)。メモリにだけ置く。DDL は断られるたびに
+   * 取り直すので、再起動で消えても次の取り直しで付き直す。取り直しが止まれば期限で消え、DDL が予約を取れば消す。
+   */
+  private ddlWaitingUntilMs = 0;
 
   constructor(
     private readonly db: SqliteKvBackend,
@@ -474,6 +516,12 @@ export class MetaKernel {
       db.exec(`CREATE TABLE IF NOT EXISTS split_decisions(split_id TEXT PRIMARY KEY, state TEXT NOT NULL,
         plan TEXT, delivered INTEGER NOT NULL)`);
       db.exec("CREATE INDEX IF NOT EXISTS split_decisions_undelivered ON split_decisions(split_id) WHERE delivered=0");
+      // Q3b: Region の希望 (Region ごとに 1 つ) と、運用者の希望 (splitId ごとに 1 つ。結果も残す)。
+      db.exec(`CREATE TABLE IF NOT EXISTS split_wishes(region_id TEXT PRIMARY KEY, route_epoch INTEGER NOT NULL,
+        state TEXT NOT NULL, tries INTEGER NOT NULL, not_before_ms INTEGER NOT NULL, reason TEXT)`);
+      db.exec(`CREATE TABLE IF NOT EXISTS split_requests(n INTEGER PRIMARY KEY AUTOINCREMENT, split_id TEXT NOT NULL UNIQUE,
+        region_id TEXT NOT NULL, split_key BLOB, state TEXT NOT NULL, tries INTEGER NOT NULL, error_name TEXT, reason TEXT)`);
+      db.exec("CREATE INDEX IF NOT EXISTS split_requests_open ON split_requests(n) WHERE state='open'");
       db.exec(`CREATE TABLE IF NOT EXISTS rowids(table_id INTEGER PRIMARY KEY, last_id TEXT NOT NULL,
         last_request TEXT, first_id TEXT)`);
       if (!db.exec("SELECT 1 FROM catalog").length) {
@@ -571,13 +619,18 @@ export class MetaKernel {
     if (epoch !== current) throw new StaleSchemaError(epoch, current);
     if (!this.faults.ddlIgnoresSplit) {
       const split = this.pendingSplits()[0];
-      if (split) throw new RetryableSplitError(split.parent.regionId);
+      if (split) {
+        // Split の側に、待っている DDL があると知らせる。Drain の前の Split は譲り、アラームは次を始めない (Q3b)。
+        this.ddlWaitingUntilMs = this.options.clock.now() + DDL_WAITING_TTL_MS;
+        throw new RetryableSplitError(split.parent.regionId);
+      }
     }
     if (this.activeOnlineDdl() && !(staged && this.faults.concurrentDdlRace))
       throw new ConflictError("online schema change in progress");
     const blockingTxId = this.pendingDdlTxId();
     if (blockingTxId !== null && blockingTxId !== txId)
       return { ok: false, status: "blocked_by_ddl", blockingTxId } as const;
+    this.ddlWaitingUntilMs = 0;
     return { ok: true, held: blockingTxId !== null } as const;
   }
   // 予約が成功した後は Split を始められない。登録から予約までに経路が替わっていた場合、古い参加者には
@@ -924,6 +977,9 @@ export class MetaKernel {
       this.db.exec("UPDATE catalog SET routes=?", serialize(next));
       this.markRegionRetired(parent.regionId);
       this.decideSplit(splitId, "committed", plan);
+      // 親の希望は、経路の置換と同じトランザクションで消す。分割が済んだ Region をもう一度試さない (Q3b)。
+      if (!this.faults.keepWishOfRetired) this.db.exec("DELETE FROM split_wishes WHERE region_id=?", parent.regionId);
+      this.db.exec("UPDATE split_requests SET state='committed' WHERE split_id=? AND state='open'", splitId);
     });
   }
 
@@ -948,6 +1004,165 @@ export class MetaKernel {
   }
   markSplitDelivered(splitId: string) {
     this.db.exec("UPDATE split_decisions SET delivered=1 WHERE split_id=?", splitId);
+  }
+
+  // ---- Split の希望 (Q3b)。始めるのは MetaDO のアラームだけ ----
+
+  /** 予約中の Split に断られて待っている非オンライン DDL があるか。 */
+  ddlWaiting(): boolean {
+    return this.options.clock.now() < this.ddlWaitingUntilMs;
+  }
+  private wishOf(row: Record<string, unknown>): SplitWish {
+    return {
+      regionId: row.region_id as string,
+      routeEpoch: row.route_epoch as number,
+      state: row.state as SplitWish["state"],
+      tries: row.tries as number,
+      notBeforeMs: row.not_before_ms as number,
+      reason: (row.reason as string | null) ?? null,
+    };
+  }
+  /**
+   * Region の希望を記録する。経路にない Region (退役済み、または分割が済んだ後に届いた希望) は受け取らない。既にある希望は、
+   * 試行の数も待ちも変えない。希望は何度届いてもよい。記録が残れば true。
+   */
+  recordSplitWish(regionId: string, routeEpoch: number): boolean {
+    return this.db.transactionSync(() => {
+      const known = this.routes().some((r) => r.regionId === regionId && r.routeEpoch === routeEpoch);
+      if (!known && !this.faults.keepWishOfRetired) return false;
+      const row = this.db.exec("SELECT state FROM split_wishes WHERE region_id=?", regionId)[0];
+      if (row && row.state !== "dropped" && !this.faults.rewishResetsBackoff) return true;
+      this.db.exec(
+        "INSERT OR REPLACE INTO split_wishes VALUES(?,?,'open',0,?,NULL)",
+        regionId, routeEpoch, this.options.clock.now(),
+      );
+      return true;
+    });
+  }
+  /** 全ての希望 (捨てた記録を含む)。regions() が状態と理由を見せるのに使う。 */
+  splitWishes(): SplitWish[] {
+    return this.db.exec("SELECT * FROM split_wishes ORDER BY region_id").map((r) => this.wishOf(r));
+  }
+  /**
+   * 書き出しを始めた後に捨てた試行 (失敗・調整役の消失・DDL への譲り) を数える。SPLIT_MAX_TRIES 回で、理由を残して冷却に入る。
+   * counted が false なら数えずに待ちだけを置く (故障スイッチ yieldNotCounted のため)。
+   */
+  failSplitWish(regionId: string, reason: string, counted = true) {
+    this.db.transactionSync(() => {
+      const row = this.db.exec("SELECT * FROM split_wishes WHERE region_id=? AND state<>'dropped'", regionId)[0];
+      if (!row) return;
+      const now = this.options.clock.now();
+      const tries = (row.tries as number) + (counted ? 1 : 0);
+      const cool = tries >= SPLIT_MAX_TRIES;
+      const wait = cool ? SPLIT_COOLDOWN_MS : SPLIT_RETRY_DELAYS_MS[Math.max(0, tries - 1)]!;
+      this.db.exec(
+        "UPDATE split_wishes SET state=?,tries=?,not_before_ms=?,reason=? WHERE region_id=?",
+        cool ? "cool" : "open", tries, now + wait, reason, regionId,
+      );
+    });
+  }
+  /** 条件を満たさなくなった希望を、理由を残して捨てる。Region が次に望めば、最初から数える。 */
+  dropSplitWish(regionId: string, reason: string) {
+    this.db.exec("UPDATE split_wishes SET state='dropped',tries=0,reason=? WHERE region_id=?", reason, regionId);
+  }
+  private requestOf(row: Record<string, unknown>): SplitRequest {
+    const splitId = row.split_id as string;
+    const decided = this.splitDecision(splitId);
+    const plan = decided?.state === "committed" && decided.plan ? deserialize<SplitPlan>(decided.plan) : undefined;
+    // 決定は split_decisions が持つ。確定していれば、希望の行の状態に依らず確定として答える。
+    const state = decided?.state === "committed" ? "committed" : (row.state as SplitRequest["state"]);
+    return {
+      splitId,
+      regionId: row.region_id as string,
+      splitKey: (row.split_key as Uint8Array | null) ?? null,
+      state,
+      tries: row.tries as number,
+      ...(state === "aborted"
+        ? { error: { name: (row.error_name as string | null) ?? "ConflictError", message: (row.reason as string | null) ?? "split aborted" } }
+        : {}),
+      ...(plan ? { left: plan.left, right: plan.right } : {}),
+    };
+  }
+  /**
+   * 運用者の splitRegion を希望として記録する。閾値・下限・冷却は通らず、1 度だけ試す。同じ splitId で呼び直せば、最初の希望と
+   * その結果を返す。呼んだ側が消えても、仕事はアラームが最後まで進める。
+   */
+  requestSplit(splitId: string, regionId: string, splitKey: Uint8Array | null): SplitRequest {
+    if (!REGION_ID_RE.test(splitId + "-L") || !REGION_ID_RE.test(regionId)) throw new RangeError("invalid regionId");
+    return this.db.transactionSync(() => {
+      const row = this.db.exec("SELECT * FROM split_requests WHERE split_id=?", splitId)[0];
+      if (row) {
+        if (this.faults.operatorRetriesSameId && row.state === "aborted") {
+          this.db.exec("UPDATE split_requests SET state='open',error_name=NULL,reason=NULL WHERE split_id=?", splitId);
+          this.db.exec("DELETE FROM split_decisions WHERE split_id=? AND state='aborted'", splitId);
+        }
+        return this.requestOf(this.db.exec("SELECT * FROM split_requests WHERE split_id=?", splitId)[0]!);
+      }
+      // 調整役を直に動かして決着済みの splitId なら、その決定を結果にする。
+      const decided = this.splitDecision(splitId);
+      this.db.exec(
+        "INSERT INTO split_requests(split_id,region_id,split_key,state,tries,error_name,reason) VALUES(?,?,?,?,0,?,?)",
+        splitId, regionId, splitKey, decided?.state ?? "open",
+        decided?.state === "aborted" ? "ConflictError" : null, decided?.state === "aborted" ? "split aborted" : null,
+      );
+      return this.requestOf(this.db.exec("SELECT * FROM split_requests WHERE split_id=?", splitId)[0]!);
+    });
+  }
+  /** 運用者の希望の今の状態。知らない splitId なら null。 */
+  splitRequest(splitId: string): SplitRequest | null {
+    const row = this.db.exec("SELECT * FROM split_requests WHERE split_id=?", splitId)[0];
+    return row ? this.requestOf(row) : null;
+  }
+  /** アラームが運用者の希望を始めた。試した回数を数える。 */
+  startSplitRequest(splitId: string) {
+    this.db.exec("UPDATE split_requests SET tries=tries+1 WHERE split_id=?", splitId);
+  }
+  /** 運用者の希望を、理由を残した中止で決着させる。確定していれば何もしない。遅れて届く予約も断るよう、決定も残す。 */
+  abortSplitRequest(splitId: string, errorName: string, reason: string) {
+    this.db.transactionSync(() => {
+      const decided = this.splitDecision(splitId);
+      if (decided?.state === "committed") return;
+      if (!decided) {
+        // まだ予約中なら、調整役の後始末 (親の再開・子の破棄) が残っている。決定だけを覆さず、片付けはアラームに任せる。
+        if (this.pendingSplits().some((p) => p.splitId === splitId)) return;
+        this.decideSplit(splitId, "aborted", undefined);
+      }
+      this.db.exec(
+        "UPDATE split_requests SET state='aborted',error_name=?,reason=? WHERE split_id=? AND state='open'",
+        errorName, reason, splitId,
+      );
+    });
+  }
+  /**
+   * 次に進める希望。運用者の希望が先 (届いた順)、次に、待ちの明けた Region の希望。冷却が明けた希望は、ここで数え直して
+   * 開き直す (止まっている Region は保守が動かないので、送り直しを待たない)。
+   */
+  nextSplitJob(): SplitJob | null {
+    return this.db.transactionSync(() => {
+      const req = this.db.exec("SELECT * FROM split_requests WHERE state='open' ORDER BY n LIMIT 1")[0];
+      if (req)
+        return {
+          kind: "request",
+          splitId: req.split_id as string,
+          regionId: req.region_id as string,
+          splitKey: (req.split_key as Uint8Array | null) ?? null,
+        } as const;
+      const now = this.options.clock.now();
+      this.db.exec("UPDATE split_wishes SET state='open',tries=0 WHERE state='cool' AND not_before_ms<=?", now);
+      const wish = this.db.exec(
+        "SELECT * FROM split_wishes WHERE state='open' AND not_before_ms<=? ORDER BY not_before_ms,region_id LIMIT 1",
+        now,
+      )[0];
+      return wish
+        ? ({ kind: "wish", regionId: wish.region_id as string, routeEpoch: wish.route_epoch as number } as const)
+        : null;
+    });
+  }
+  /** 希望の最も早い期限 (ms)。運用者の希望はすぐ、Region の希望は待ちか冷却が明ける時刻。何もなければ null。 */
+  splitDueMs(): number | null {
+    if (this.db.exec("SELECT 1 FROM split_requests WHERE state='open' LIMIT 1").length) return this.options.clock.now();
+    const row = this.db.exec("SELECT min(not_before_ms) AS t FROM split_wishes WHERE state<>'dropped'")[0];
+    return typeof row?.t === "number" ? row.t : null;
   }
 
   private rowid(tableId: number) {

@@ -56,6 +56,25 @@ export interface StorageStatsSummary {
   readonly databaseBytes: number | null;
   readonly suggestedSplitKey: Uint8Array | null;
 }
+/** statsPage が数える表。行の本体と、TOAST のチャンク。 */
+export type StatsTable = "latest" | "overflow_latest";
+/** statsPage の 1 回が読む行数の上限。 */
+export const MAX_STATS_PAGE_ROWS = 8192;
+export interface StatsCheckpoint {
+  readonly key: Uint8Array;
+  /** ページの始めからこのキーまで (このキーを含む) の、生きた行の数とバイト数。 */
+  readonly rows: number;
+  readonly bytes: number;
+}
+export interface StatsPage {
+  /** このページの生きた行の数・バイト数 (キーと値の長さの和)・墓標の数。 */
+  readonly rows: number;
+  readonly bytes: number;
+  readonly tombstones: number;
+  readonly checkpoints: readonly StatsCheckpoint[];
+  /** 続きを読む位置。null なら区間の終わりまで読んだ。 */
+  readonly next: Uint8Array | null;
+}
 export interface StorageOptions {
   genMaxBatches?: number;
   faults?: StorageFaults;
@@ -1007,81 +1026,51 @@ export class MvccStore implements SyncMvccReadable {
     return true;
   }
 
-  /**
-   * Region の行数・バイト量・推奨分割キーを集計する (運用観測 & Split 用)。
-   * fast=true のときは SQLite の行を一切読まず (DO SQLite 読取課金ゼロ)、databaseBytes のみを O(1) で返す。
-   */
-  storageStats(span: KeySpan, opts?: { readonly fast?: boolean }): StorageStatsSummary {
-    if (opts?.fast) {
-      return {
-        liveRows: 0,
-        liveBytes: 0,
-        overflowChunks: 0,
-        overflowBytes: 0,
-        tombstones: 0,
-        activeGenerations: Math.max(0, this.active - this.oldest + 1),
-        databaseBytes: this.db.databaseBytes?.() ?? null,
-        suggestedSplitKey: null,
-      };
-    }
-    const mainLive = this.db.exec(
-      "SELECT count(*) AS n, ifnull(sum(length(key)+ifnull(length(value),0)),0) AS b FROM latest WHERE deleted=0",
-    )[0]!;
-    const ovLive = this.db.exec(
-      "SELECT count(*) AS n, ifnull(sum(length(key)+ifnull(length(value),0)),0) AS b FROM overflow_latest WHERE deleted=0",
-    )[0]!;
-    const mainTomb = this.db.exec("SELECT count(*) AS n FROM latest WHERE deleted=1")[0]!.n as number;
-    const ovTomb = this.db.exec("SELECT count(*) AS n FROM overflow_latest WHERE deleted=1")[0]!.n as number;
-    const liveRows = mainLive.n as number;
-    const liveBytes = mainLive.b as number;
-    const overflowChunks = ovLive.n as number;
-    const overflowBytes = ovLive.b as number;
-    const suggestedSplitKey = this.findByteWeightedMidpointKey(
-      span,
-      liveRows >= 2 ? "latest" : overflowChunks >= 2 ? "overflow_latest" : null,
-      liveRows >= 2 ? liveBytes : overflowBytes,
-    );
+  /** 行を読まずに分かる大きさ (O(1))。行数・バイト数・分割キーは statsPage を回して数える。 */
+  storageStats(): { activeGenerations: number; databaseBytes: number | null } {
     return {
-      liveRows,
-      liveBytes,
-      overflowChunks,
-      overflowBytes,
-      tombstones: mainTomb + ovTomb,
       activeGenerations: Math.max(0, this.active - this.oldest + 1),
       databaseBytes: this.db.databaseBytes?.() ?? null,
-      suggestedSplitKey,
     };
   }
 
-  private findByteWeightedMidpointKey(
-    span: KeySpan,
-    tbl: "latest" | "overflow_latest" | null,
-    totalBytes: number,
-  ): Uint8Array | null {
-    if (!tbl || totalBytes <= 0) return null;
-    const half = totalBytes / 2;
-    let cursor = span.startKey;
-    let acc = 0;
-    let firstInterior: Uint8Array | null = null;
-    for (;;) {
-      const rows = this.db.exec(
-        `SELECT key, length(key)+ifnull(length(value),0) AS size FROM ${tbl}
-         WHERE deleted=0 AND key>=? AND key<? ORDER BY key LIMIT 512`,
-        cursor,
-        span.endKey,
-      );
-      if (!rows.length) break;
-      for (const r of rows) {
-        const k = r.key as Uint8Array;
-        const interior = compareBytes(k, span.startKey) > 0 && compareBytes(k, span.endKey) < 0;
-        if (interior && !firstInterior) firstInterior = k;
-        if (acc >= half && interior) return k;
-        acc += (r.size as number) || 1;
-      }
-      cursor = nextKeyAfter(rows.at(-1)!.key as Uint8Array);
-      if (compareBytes(cursor, span.endKey) >= 0) break;
-    }
-    return firstInterior;
+  /**
+   * 生きた行の数と大きさを、from から最大 maxRows 行だけ数える (状態を持たない。続きは next から)。Region は 1 スレッドなので、
+   * 1 回の呼び出しが読む行数を抑え、全体を 1 回の同期の走査で読まない。行の値は読まず、長さだけを見る。
+   *
+   * checkpoints は、ページの中の生きた行をおよそ 16 等分するキーと、そのキーまで (そのキーを含む) の行数とバイト数。呼ぶ側が
+   * ページをまたいで足し、全体の半分に最も近いキーを分割キーの候補にする。ページの間も書込は続くので、数は目安になる。
+   */
+  statsPage(span: KeySpan, table: StatsTable, from: Uint8Array | null, maxRows: number): StatsPage {
+    if (table !== "latest" && table !== "overflow_latest") throw RangeError("stats table");
+    const limit = Math.max(1, Math.min(MAX_STATS_PAGE_ROWS, Math.floor(maxRows)));
+    const start = from && compareBytes(from, span.startKey) > 0 ? from : span.startKey;
+    const rows = this.db.exec(
+      `SELECT key, deleted, acc, rn, live, dead, cnt, pos FROM (
+         SELECT key, deleted,
+           sum(size) OVER (ORDER BY key ROWS UNBOUNDED PRECEDING) AS acc,
+           sum(1 - deleted) OVER (ORDER BY key ROWS UNBOUNDED PRECEDING) AS rn,
+           sum(1 - deleted) OVER () AS live, sum(deleted) OVER () AS dead, count(*) OVER () AS cnt,
+           row_number() OVER (ORDER BY key) AS pos
+         FROM (SELECT key, deleted, CASE WHEN deleted=0 THEN length(key)+ifnull(length(value),0) ELSE 0 END AS size
+               FROM ${table} WHERE key>=? AND key<? ORDER BY key LIMIT ?)
+       ) WHERE pos=cnt OR (deleted=0 AND rn % max(1, live/16) = 0) ORDER BY key`,
+      start,
+      span.endKey,
+      limit,
+    );
+    const last = rows.at(-1);
+    if (!last) return { rows: 0, bytes: 0, tombstones: 0, checkpoints: [], next: null };
+    const next = (last.cnt as number) < limit ? null : nextKeyAfter(last.key as Uint8Array);
+    return {
+      rows: last.live as number,
+      bytes: last.acc as number,
+      tombstones: last.dead as number,
+      checkpoints: rows
+        .filter((r) => r.deleted === 0)
+        .map((r) => ({ key: r.key as Uint8Array, rows: r.rn as number, bytes: r.acc as number })),
+      next: next && compareBytes(next, span.endKey) < 0 ? next : null,
+    };
   }
   /** after より後の、まだ R2 に無い WAL の全体。大きさの合計が maxBytes を超えるなら、値を読まずに null を返す。 */
   walTail(after: number, maxBytes: number): WalEntry[] | null {

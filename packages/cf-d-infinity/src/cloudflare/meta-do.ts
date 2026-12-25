@@ -1,16 +1,16 @@
 // MetaDO: 経路・カタログ・Split の決定・rowid の採番の唯一の権威 (クラスタに 1 つ。名前は "meta")。
 //
-// MetaKernel を包むだけの DO と、協調側が消えた仕事 (オンライン DDL・DROP TABLE の掃除・Split) を片付けるアラーム
-// (src/meta/meta-alarm.ts)。DDL と Split の状態を変える要求を受けるたびに、片付ける仕事があればアラームを予約する。
+// MetaKernel を包むだけの DO と、協調側が消えた仕事 (オンライン DDL・DROP TABLE の掃除) を片付け、Split を始めるアラーム
+// (src/meta/meta-alarm.ts)。DDL と Split の状態を変える要求と、分割の希望を受けるたびに、アラームの予約を見直す。
 
 import { DurableObject } from "cloudflare:workers";
 import { REGION_ID_RE, type RegionDescriptor } from "../contracts/phase1";
-import { MetaAlarmMultiplexer, type MetaAlarmOptions, type MetaAlarmReport } from "../meta/meta-alarm";
+import { MetaAlarmMultiplexer, metaWorkNeedsAlarm, type MetaAlarmOptions, type MetaAlarmReport } from "../meta/meta-alarm";
 import { MetaKernel, type MetaRpc } from "../meta/meta-kernel";
 import type { R2BucketBackend } from "../r2/r2-backend";
 import type { RegionRpc } from "../region/region-kernel";
 import { systemRuntime, type Runtime } from "../runtime";
-import { SplitCoordinator, type SplitServices } from "../split/split-coordinator";
+import type { SplitServices } from "../split/split-coordinator";
 import type { SqliteKvBackend } from "../storage/backend";
 import type { AlarmScheduler } from "../txn/tx-alarm";
 import { DistributedTxnClient } from "../txn/txn-client";
@@ -31,6 +31,7 @@ import {
   provisionOverStubs,
   r2KeyPrefixOf,
   servicesFromEnv,
+  splitThresholdBytesOf,
   transportOptionsFromEnv,
   type DinfEnv,
   type KernelEnvelope,
@@ -114,11 +115,10 @@ export class MetaHost {
     this.mux = new MetaAlarmMultiplexer(
       {
         runtime: deps.runtime,
-        db: deps.db,
         meta: this.meta,
         scheduler: deps.scheduler,
         stepDdl: (maxPages) => this.ddlClient().stepOnlineDdl(maxPages),
-        recoverSplits: (meta) => new SplitCoordinator({ ...this.splitServices(), meta }).recover(),
+        splitServices: () => this.splitServices(),
       },
       deps.alarm,
     );
@@ -150,7 +150,7 @@ export class MetaHost {
       if (!META_METHOD_SET.has(method)) throw new TypeError(`unknown meta method: ${method}`);
       const { kernel } = this;
       const result = Reflect.apply((kernel as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!, kernel, args);
-      if (META_WORK_METHODS.has(method)) await this.mux.ensureArmed();
+      if (metaWorkNeedsAlarm(method, META_WORK_METHODS, this.deps.alarm?.faults)) await this.mux.ensureArmed();
       return result;
     });
   }
@@ -186,6 +186,8 @@ export class DinfMeta extends DurableObject<DinfEnv> {
         transportOptionsFromEnv(env, runtime),
       ),
       catalogLeaseMs: catalogLeaseMsOf(env),
+      // Region の希望を進める閾値。Region の保守が望むときと同じ値を、始める直前の確かめ直しに使う。
+      alarm: { splitThresholdBytes: splitThresholdBytesOf(env) },
       // 既存 DB の再起動時に壊れた環境変数で MetaDO が起動不能にならないよう、初回初期化時だけ解析する。
       initialRoutes: () => parseInitialRoutes(env.DINF_INITIAL_ROUTES),
     });

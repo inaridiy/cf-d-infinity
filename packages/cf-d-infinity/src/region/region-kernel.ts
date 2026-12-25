@@ -31,7 +31,8 @@ import {
   type SnapshotPin,
   type SstRef,
   type StorageFaults,
-  type StorageStatsSummary,
+  type StatsPage,
+  type StatsTable,
   type StoreCursor,
   type StoreRows,
   type WalEntry,
@@ -94,6 +95,17 @@ export interface RegionFaults extends StorageFaults, VolatileLockFaults {
 }
 /** hydrating は経路表に載る前の Split の子。公開前に誤って要求へ答えないよう active と区別する。 */
 export type Lifecycle = "hydrating" | "active" | "draining" | "frozen" | "retired";
+/** Region の状態と、行を読まずに分かる大きさ。 */
+export interface RegionSizeSummary {
+  readonly regionId: string;
+  readonly routeEpoch: number;
+  readonly lifecycle: Lifecycle;
+  readonly span: KeySpan;
+  readonly seq: number;
+  readonly flushedSeq: number;
+  readonly activeGenerations: number;
+  readonly databaseBytes: number | null;
+}
 export interface ChildOrigin {
   readonly splitId: string;
   readonly parentRegionId: string;
@@ -1296,37 +1308,23 @@ export class RegionKernel {
       flushedSeq: retired ? 0 : this.store.flushedSeq,
     };
   }
-  storageStats(opts?: { readonly fast?: boolean }): StorageStatsSummary & {
-    readonly regionId: string;
-    readonly routeEpoch: number;
-    readonly lifecycle: Lifecycle;
-    readonly span: KeySpan;
-    readonly seq: number;
-    readonly flushedSeq: number;
-  } {
+  /** 行を読まずに分かる状態と大きさ (O(1))。行数・バイト数・分割キーは、呼ぶ側が storageStatsPage を回して数える。 */
+  storageStats(): RegionSizeSummary {
     const retired = this.lifecycle === "retired";
-    const base = {
+    return {
       regionId: this.owner.regionId,
       routeEpoch: this.owner.routeEpoch,
       lifecycle: this.lifecycle,
       span: this.owner.span,
       seq: retired ? 0 : this.store.seq,
       flushedSeq: retired ? 0 : this.store.flushedSeq,
+      ...(retired ? { activeGenerations: 0, databaseBytes: this.db.databaseBytes?.() ?? null } : this.store.storageStats()),
     };
-    if (retired) {
-      return {
-        ...base,
-        liveRows: 0,
-        liveBytes: 0,
-        overflowChunks: 0,
-        overflowBytes: 0,
-        tombstones: 0,
-        activeGenerations: 0,
-        databaseBytes: this.db.databaseBytes?.() ?? null,
-        suggestedSplitKey: null,
-      };
-    }
-    return { ...base, ...this.store.storageStats(this.owner.span, opts) };
+  }
+  /** 自分の区間の生きた行を、from から 1 ページ分だけ数える (MvccStore.statsPage)。退役した Region は空を返す。 */
+  storageStatsPage(table: StatsTable, from: Uint8Array | null, maxRows: number): StatsPage {
+    if (this.lifecycle === "retired") return { rows: 0, bytes: 0, tombstones: 0, checkpoints: [], next: null };
+    return this.store.statsPage(this.owner.span, table, from, maxRows);
   }
   private get sstLeaseMs() {
     return this.options.sstLeaseMs ?? SST_LEASE_MS;
@@ -1682,6 +1680,7 @@ export type KernelRegionMethod =
   | "markWalFlushed"
   | "status"
   | "storageStats"
+  | "storageStatsPage"
   | "exportSnapshotPage"
   | "registerSst"
   | "holdSnapshot"
