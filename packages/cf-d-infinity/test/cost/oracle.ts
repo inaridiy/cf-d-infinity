@@ -121,6 +121,8 @@ export function causeOf(stmt: Stmt, plan: readonly string[]): string {
  */
 export const KNOWN: Record<string, string> = {
   "like-prefix": "NOCASE の列への `LIKE 'abc%'` を、索引の範囲にしない",
+  "or-across-columns":
+    "列をまたぐ OR は、今より多く読みうる形では和にしない (範囲だけの項がある、別の条件の索引で絞れていて点読みでない項がある、5 項以上)。残りの多くは、OR の外の相関副問い合わせが原因",
   "in-subquery-driver": "IN (副問い合わせ) の結果から外側を索引で引かない",
   "derived-aggregate": "集約したビューとの結合で、外側の等値をビューの中へ伝えない",
 };
@@ -130,7 +132,6 @@ export const KNOWN: Record<string, string> = {
  */
 export const PENDING: Record<string, string> = {
   "other:*": "相関スカラー集約の内側を外側の鍵で絞る、内部結合の順序 (絞れる表から読み始める)",
-  "or-across-columns": "列をまたぐ OR を、索引ごとの読取の和にする",
   "correlated-range": "相関の条件が範囲のとき、内側を外側の値で索引の区間にする",
 };
 const known = (cause: string) => cause in KNOWN || cause in PENDING || ("other:*" in PENDING && cause.startsWith("other:"));

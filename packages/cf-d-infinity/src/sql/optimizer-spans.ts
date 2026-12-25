@@ -44,14 +44,18 @@ import {
   type BoundExpr,
 } from "./expr";
 import { indexVisibleToQueries } from "./index-states";
-import type {
-  IndexOutputSource,
-  JoinLookupTarget,
-  LogicalPlan,
-  LookupKeySource,
-  PhysicalPlan,
-  ScanColumnSpec,
+import {
+  readsFtsIndex,
+  type IndexOutputSource,
+  type JoinLookupTarget,
+  type LogicalPlan,
+  type LookupKeySource,
+  type OutputColumn,
+  type PhysicalPlan,
+  type ScanColumnSpec,
 } from "./plan";
+import { isVolatile } from "./connection-funcs";
+import { identityCols } from "./decorrelate";
 import { combineConjuncts, splitConjuncts } from "./optimizer-logical";
 
 // ---- Pass 4: Memcomparable 索引選択 & KeySpan 範囲抽出 ----
@@ -1407,6 +1411,7 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
       let allPoints = true;
       // 1 つの値で固定された、主キーの先頭からの列の数。その後ろの列の順に行が並ぶ。
       let fixedCols = pk0Values.length === 1 ? 1 : 0;
+      let pkEqCols = 1;
       const tailMaxSpans = Math.max(1, Math.floor(MAX_IN_SPAN_EXPANSION / pk0Values.length));
       const tailMaxBytes = Math.max(1024, Math.floor(MAX_IN_SPAN_BYTES / pk0Values.length));
       for (const v0 of pk0Values) {
@@ -1433,6 +1438,7 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
             totalMatched = Math.max(totalMatched, 1 + tailRes.matchedCols);
             if (!tailRes.isPoint) isPoint = false;
             if (tailRes.eqOrInCols !== table.pkColumns.length - 1 || tailRes.matchedCols !== tailRes.eqOrInCols) allPoints = false;
+            pkEqCols = Math.max(pkEqCols, 1 + tailRes.eqOrInCols);
           }
         }
       }
@@ -1451,6 +1457,7 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
           exactHeaderMatched: true,
           narrowed: true,
           singleValuePrefixCols: fixedCols,
+          eqCols: pkEqCols,
           outputSlots,
           residualFilter,
           schema: scan.schema,
@@ -1554,6 +1561,8 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
               exactHeaderMatched: true,
               singleValuePrefixCols: singlePrefixCols,
               narrowed: true,
+              keyConstrained: true,
+              eqCols: eqOrInCols,
               outputMap: coveringMap,
               residualFilter,
               schema: scan.schema,
@@ -1564,6 +1573,8 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
               index,
               spans: norm,
               singleValuePrefixCols: singlePrefixCols,
+              keyConstrained: true,
+              eqCols: eqOrInCols,
               reverse: false,
               exactHeaderMatched: true,
               outputSlots,
@@ -1648,6 +1659,8 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
             exactHeaderMatched: true,
             singleValuePrefixCols: spanRes.singleValuePrefixCols,
             narrowed: spanRes.matchedCols > 0 || index.whereExpr !== undefined,
+            keyConstrained: spanRes.matchedCols > 0,
+            eqCols: spanRes.eqOrInCols,
             outputMap: coveringMap,
             residualFilter,
             schema: scan.schema,
@@ -1659,6 +1672,8 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
             spans: spanRes.spans,
             ...(uniquePointKeys ? { pointKeys: uniquePointKeys } : {}),
             singleValuePrefixCols: spanRes.singleValuePrefixCols,
+            keyConstrained: spanRes.matchedCols > 0,
+            eqCols: spanRes.eqOrInCols,
             reverse: false,
             exactHeaderMatched: true,
             outputSlots,
@@ -1828,4 +1843,103 @@ export function selectLookupAccessForJoin(
   const { target } = candidates[0]!;
   // 右側が定数の条件だけで数行に決まっている (主キーの IN など) なら、何行当たるか分からない索引では引かない。
   return target.isExactPoint || pointRowBound(scan) === null ? target : null;
+}
+
+// ---- 列をまたぐ OR: 項ごとの読取の和 ----
+
+type ScanPlan = Extract<LogicalPlan, { kind: "scan" }>;
+
+/** 索引ごとの読取の和に直す OR の、項の数の上限。 */
+const MAX_UNION_BRANCHES = 4;
+
+function flattenOr(e: BoundExpr, out: BoundExpr[] = []): BoundExpr[] {
+  if (e.kind === "binary" && e.op === "OR") {
+    flattenOr(e.left, out);
+    flattenOr(e.right, out);
+  } else out.push(e);
+  return out;
+}
+
+/**
+ * 読み方の良さ。3: 当たる行数の上限が分かっている。2 台: 主キーか索引の列への条件で絞れている
+ * (等値か IN で決まる列が多いほど良い。範囲だけなら 2)。1: 表か索引を読み切る (部分索引を条件なしで読むものも、ここ)。
+ */
+function accessLevel(scan: ScanPlan, access: PhysicalPlan): number {
+  // 連言だけで主キーか一意索引の全列が決まっていれば、その点読みが選ばれている。OR の項ごとの上限の和 (pointRowBound) は
+  // 条件の性質で、読み方がそれを使っているとは限らない。
+  if (access.kind === "empty" || conjunctivePointRowBound(scan) !== null) return 3;
+  const constrained =
+    access.kind === "index_lookup" || access.kind === "index_scan"
+      ? access.keyConstrained === true
+      : access.kind === "table_scan" && access.narrowed === true;
+  return constrained ? 2 + Math.min((access as { eqCols?: number }).eqCols ?? 0, 9) / 10 : 1;
+}
+
+/**
+ * 列をまたぐ OR (`email = ? OR name = ?`) を、項ごとの読取の和に直す。
+ *
+ * 走査 1 つは索引を 1 つしか選べないので、項ごとに別の索引が要る OR は表を読み切っていた。OR の 1 項と残りの条件で
+ * 走査を項の数だけ作り、主キーで重複を除く。
+ *
+ *   Scan(t, [A OR B, C])  →  Project(Distinct[主キー](Scan(t, [A, C]) UNION ALL Scan(t, [B, C])))
+ *
+ * 項ごとの走査は自分の条件を全部確かめるので、和は元の条件と同じ行になる (OR が真になるのは、どれかの項が真のときだけ)。
+ *
+ * 表の統計はないので、和が今より多く読む場合を、条件で狭くしておく:
+ * - 今の読み方が表か索引を読み切るとき: どの項も、主キーか索引の列への等値か IN で絞れていること (範囲だけの項、読み切る
+ *   項があれば直さない)。等値は当たる行が少ないと見なす。1 つの等値の条件で索引を選ぶ今の計画器と、同じ仮定である。
+ * - 今すでに別の条件の索引で絞れているとき: その索引の当たる行までしか読んでいない。和にすると、項ごとに別の索引を
+ *   選び直して、それより多く読むことがある。どの項も主キーか一意索引の点読みに決まるときだけ直す (和が読むのは、
+ *   項の数だけの行)。
+ * - 項は MAX_UNION_BRANCHES まで。
+ * 和の費用は、項を 1 つずつ別の文で流した費用の合計である。どの項も表の全部の行に当たる最悪の場合、項 1 つにつき
+ * 表の 2 倍の行 (索引の項目と行) と 5 倍の RPC を読む (test/rewrite-or-union.test.ts に測った数がある)。
+ */
+export function indexUnionOf(scan: ScanPlan, access: PhysicalPlan = selectAccessPathForScan(scan, false)): LogicalPlan | null {
+  const base = accessLevel(scan, access);
+  // 項ごとの走査は残りの条件を写して持つ。乱数を含む条件は、写しごとに違う値になる。
+  if (base === 3 || readsFtsIndex(scan) || scan.predicates.some(isVolatile)) return null;
+  for (let i = 0; i < scan.predicates.length; i++) {
+    const disjuncts = flattenOr(scan.predicates[i]!);
+    if (disjuncts.length < 2 || disjuncts.length > MAX_UNION_BRANCHES) continue;
+    const others = scan.predicates.filter((_, j) => j !== i);
+    const branches = disjuncts.map((d): ScanPlan => ({ ...scan, predicates: [...splitConjuncts(d), ...others] }));
+    const paths = branches.map((b) => selectAccessPathForScan(b, false));
+    // 今が読み切る読み方なら、どの項も等値か IN で絞れていること (2.1 以上)。今すでに索引で絞れているなら、どの項も
+    // 当たる行数の上限が分かっていること (3): 和が読むのは高々その行数で、今より多くても定数である。
+    const needed = base === 1 ? 2 : 2.95;
+    if (branches.some((b, k) => accessLevel(b, paths[k]!) <= needed)) continue;
+
+    // 重複を除く鍵は主キー (rowid の表では隠れた rowid)。走査の列に無ければ足す。
+    const table = scan.table;
+    const columns: ScanColumnSpec[] = [...scan.columns];
+    const schema: OutputColumn[] = [...scan.schema];
+    const keyAt: number[] = [];
+    for (const pk of table.pkColumns) {
+      let at = columns.findIndex((c) => c.slotIndex === pk.slotIndex && c.ftsScore === undefined);
+      if (at < 0) {
+        const col = table.columns.find((c) => c.slotIndex === pk.slotIndex);
+        // 隠れた rowid は表の列に無い (束縛器が走査に足すのと同じ形)。
+        const spec: ScanColumnSpec = col
+          ? { slotIndex: col.slotIndex, columnId: col.columnId, name: col.name, affinity: col.affinity, collation: col.collation, isRowid: table.rowidMode === "ipk" }
+          : { slotIndex: pk.slotIndex, columnId: 0, name: "__hidden_rowid", affinity: "INTEGER", collation: "BINARY", isRowid: true };
+        at = columns.push(spec) - 1;
+        schema.push({ name: spec.name, tableName: scan.alias, affinity: spec.affinity, collation: spec.collation, hasCollation: true });
+      }
+      keyAt.push(at);
+    }
+    const order = [...keyAt, ...scan.columns.map((_, k) => k)];
+    const keyedSchema = order.map((k) => schema[k]!);
+    const refs = identityCols(schema);
+    const keyed = branches.map((b): LogicalPlan => ({
+      kind: "project",
+      input: { ...b, columns, schema },
+      exprs: order.map((k) => refs[k]!),
+      schema: keyedSchema,
+    }));
+    const union = keyed.reduce((left, right): LogicalPlan => ({ kind: "compound", op: "UNION ALL", left, right, schema: keyedSchema }));
+    const distinct: LogicalPlan = { kind: "distinct", input: union, keyCount: keyAt.length, schema: keyedSchema };
+    return { kind: "project", input: distinct, exprs: identityCols(keyedSchema).slice(keyAt.length), schema: scan.schema };
+  }
+  return null;
 }

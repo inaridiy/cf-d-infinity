@@ -41,7 +41,7 @@ import {
   type OptimizeOptions,
 } from "./optimizer-logical";
 import { indexVisibleToQueries } from "./index-states";
-import { indexKeySpecs, MAX_SLOT_RUNS, selectAccessPathForScan, selectLookupAccessForJoin, type OrderHint } from "./optimizer-spans";
+import { indexKeySpecs, indexUnionOf, MAX_SLOT_RUNS, selectAccessPathForScan, selectLookupAccessForJoin, type OrderHint } from "./optimizer-spans";
 
 // ---- Pass 5: 物理プラン生成 + HashJoin + TopN 融合 + Coprocessor 押し下げ ----
 
@@ -590,6 +590,8 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
         };
       }
       const access = selectAccessPathForScan(plan, disable, ORDER_HINTS.get(plan));
+      const union = disable ? null : indexUnionOf(plan, access);
+      if (union) return lowerToPhysical(union, opts, underLimit);
       if (access.kind === "table_scan" || access.kind === "index_scan") {
         const withSub: typeof access = {
           ...access,
