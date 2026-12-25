@@ -379,39 +379,32 @@ export function astContainsSubquery(node: Node): boolean {
   return false;
 }
 
-export function astContainsAggregate(node: Node): boolean {
-  if (!node || typeof node !== "object") return false;
-  if (node.type === "select_stmt" || node.type === "compound_select_stmt") {
-    return false;
-  }
-  if (node.type === "func_call") {
-    const rawItems: Node[] = node.args?.expr?.args?.items ?? [];
-    if (node.over) {
-      // 窓関数そのものは集約ではない。引数・FILTER・窓定義の中の集約だけを数える。
-      return (
-        rawItems.some(astContainsAggregate) ||
-        astContainsAggregate(node.filter) ||
-        astContainsAggregate(node.over)
-      );
+export function astContainsAggregate(root: Node): boolean {
+  // 長い AND / OR の連なりで呼び出しのスタックを使わないよう、残りを配列に積んで回る。
+  const rest: unknown[] = [root];
+  while (rest.length > 0) {
+    const node = rest.pop() as Node;
+    if (!node || typeof node !== "object") continue;
+    if (Array.isArray(node)) {
+      for (const item of node) rest.push(item);
+      continue;
     }
-    const fnName = asciiFold(node.name.name);
-    const isStar = rawItems.length === 1 && rawItems[0]!.type === "all_columns";
-    if (isAggregateFuncName(fnName, isStar ? 1 : rawItems.length)) {
-      return true;
+    if (node.type === "select_stmt" || node.type === "compound_select_stmt") continue;
+    if (node.type === "func_call") {
+      const rawItems: Node[] = node.args?.expr?.args?.items ?? [];
+      if (node.over) {
+        // 窓関数そのものは集約ではない。引数・FILTER・窓定義の中の集約だけを数える。
+        rest.push(node.filter, node.over);
+      } else {
+        const fnName = asciiFold(node.name.name);
+        const isStar = rawItems.length === 1 && rawItems[0]!.type === "all_columns";
+        if (isAggregateFuncName(fnName, isStar ? 1 : rawItems.length)) return true;
+        if (node.filter) throw new SqlError("FILTER clause may only be used with aggregate functions");
+      }
+      for (const item of rawItems) rest.push(item);
+      continue;
     }
-    if (node.filter) {
-      throw new SqlError("FILTER clause may only be used with aggregate functions");
-    }
-    return rawItems.some(astContainsAggregate);
-  }
-  for (const key of Object.keys(node)) {
-    if (key === "range" || key === "leading" || key === "trailing") continue;
-    const val = node[key];
-    if (Array.isArray(val)) {
-      if (val.some(astContainsAggregate)) return true;
-    } else if (val && typeof val === "object") {
-      if (astContainsAggregate(val)) return true;
-    }
+    for (const key of Object.keys(node)) if (key !== "range" && key !== "leading" && key !== "trailing") rest.push(node[key]);
   }
   return false;
 }
@@ -954,7 +947,52 @@ function resolveIdentifierInScope(
 /** 行値どうしを比べられる記号の演算子。 */
 const ROW_COMPARISON_OPS: ReadonlySet<string> = new Set(["=", "!=", "<", "<=", ">", ">="]);
 
-export function bindExpr(
+/** 両辺をそのまま式としてバインドするだけの 2 項演算子なら、その名前。比較と IN などは、行値も受けるので含めない。 */
+function plainBinaryOp(node: Node): BinaryOp | undefined {
+  if (node.type !== "binary_expr") return undefined;
+  if (typeof node.operator === "string") {
+    return ROW_COMPARISON_OPS.has(node.operator) || node.operator === "==" || node.operator === "<>" ? undefined : (node.operator as BinaryOp);
+  }
+  const word = Array.isArray(node.operator) ? undefined : extractKeywords(node.operator)[0];
+  return word === "AND" || word === "OR" ? word : undefined;
+}
+
+/** AND / OR の項がこれより多ければ、左に深い木でなく、釣り合った木にする。 */
+const BALANCE_TERMS = 32;
+
+/** 同じ AND か OR でつながる項を、並び順のまま 2 分木にする。評価の順も短絡も、左に深い木と変わらない。 */
+function balanced(op: BinaryOp, terms: readonly BoundExpr[], from: number, to: number): BoundExpr {
+  if (to - from === 1) return terms[from]!;
+  const mid = (from + to + 1) >> 1;
+  return { kind: "binary", op, left: balanced(op, terms, from, mid), right: balanced(op, terms, mid, to) };
+}
+
+/**
+ * 式をバインドする。`a OR b OR c ...` のような連なりは、文面のとおりなら左に深い木になる。長さは SQLite と同じ 1,000 まであるので、
+ * 再帰せずに左の端まで降りてから組み上げる。ORM がよく作る長い AND / OR は釣り合った木にし、後の段の再帰も浅くする。
+ */
+export function bindExpr(node: Node, scope: BindScope, state: BindState, opts: BindExprOptions): BoundExpr {
+  if (node.type !== "binary_expr") return bindExprNode(node, scope, state, opts);
+  const chain: { op: BinaryOp; right: Node }[] = [];
+  let first = node;
+  for (let op = plainBinaryOp(first); op !== undefined; op = plainBinaryOp(first)) {
+    chain.push({ op, right: first.right });
+    first = first.left;
+  }
+  let bound = bindExprNode(first, scope, state, opts);
+  while (chain.length > 0) {
+    const op = chain[chain.length - 1]!.op;
+    const terms = [bound];
+    while (chain[chain.length - 1]?.op === op) terms.push(bindExpr(chain.pop()!.right, scope, state, opts));
+    bound =
+      (op === "AND" || op === "OR") && terms.length > BALANCE_TERMS
+        ? balanced(op, terms, 0, terms.length)
+        : terms.reduce((left, right) => ({ kind: "binary", op, left, right }));
+  }
+  return bound;
+}
+
+function bindExprNode(
   node: Node,
   scope: BindScope,
   state: BindState,
@@ -1062,13 +1100,8 @@ export function bindExpr(
     case "binary_expr": {
       if (typeof node.operator === "string") {
         const op = node.operator === "==" ? "=" : node.operator === "<>" ? "!=" : node.operator;
-        if (ROW_COMPARISON_OPS.has(op)) {
-          const left = bindRowOperand(node.left, scope, state, opts);
-          return compareRows(op as BinaryOp, left, bindRowOperand(node.right, scope, state, opts));
-        }
-        const left = bindExpr(node.left, scope, state, opts);
-        const right = bindExpr(node.right, scope, state, opts);
-        return { kind: "binary", op: op as BinaryOp, left, right };
+        const left = bindRowOperand(node.left, scope, state, opts);
+        return compareRows(op as BinaryOp, left, bindRowOperand(node.right, scope, state, opts));
       }
       const kws = extractKeywords(node.operator);
       const joined = kws.join(" ");
@@ -1077,14 +1110,6 @@ export function bindExpr(
         const inner = bindExpr(node.left, scope, state, opts);
         const coll = parseCollationName(node.right.name);
         return { kind: "collate", expr: inner, collation: coll };
-      }
-      if (joined === "AND" || joined === "OR") {
-        return {
-          kind: "binary",
-          op: joined,
-          left: bindExpr(node.left, scope, state, opts),
-          right: bindExpr(node.right, scope, state, opts),
-        };
       }
       if (
         joined === "IS" || joined === "IS NOT DISTINCT FROM" ||

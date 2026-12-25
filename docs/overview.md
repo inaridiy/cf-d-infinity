@@ -349,6 +349,7 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 | One index key (local, global, or unique) | 64 KiB (`MAX_INDEX_KEY_BYTES`) | `src/codec/index-entry.ts` |
 | Memory of one operator that holds rows: hash aggregate, top-N, window, recursive CTE (its queue and the rows seen by `UNION`), materialized subquery result, `RETURNING` buffer | 32 MiB (`DEFAULT_MAX_OPERATOR_BYTES`) | `src/exec/` |
 | Rows produced by one recursive CTE (an endless recursion ends here or at the memory limit, unless an outer `LIMIT` stops it first) | 1,000,000 (`MAX_RECURSIVE_ROWS`) | `src/exec/recursive.ts` |
+| Nesting of one expression: parentheses, function calls, subqueries, `CASE` and prefix operators, plus chains of comparison, `IS`, `IN`, `LIKE`, `BETWEEN` and `COLLATE` (each link is one level) | 250 levels (`MAX_NESTING`) | `src/sql/parser.ts` |
 | Width, precision or result of one `printf()` / `format()` call | 16 Mi characters (`MAX_FIELD_CHARS`) | `src/sql/printf.ts` |
 | Result of one distributed query | 24 MiB (`MAX_RESULT_BYTES`) | `src/mpp/query-do.ts` |
 | WAL versions merged onto one Region's `.sst` during a distributed scan | 32 MiB; past it the task rebuilds the `.sst` once and fails if the merge is still too large | `src/mpp/r2-snapshot.ts`, `src/mpp/mpp-executor.ts` |
@@ -359,6 +360,9 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 | FTS5 distinct terms per row / total tokens per row | 8,192 / 65,536 (`MAX_FTS_DISTINCT_TERMS_PER_ROW`, `MAX_FTS_TOTAL_TOKENS_PER_ROW`) | `src/codec/fts.ts` |
 | FTS5 encoded term length / index write bytes per row | 1,024 bytes / 512 KiB (`MAX_FTS_TERM_BYTES`, `MAX_FTS_OPS_BYTES_PER_ROW`) | `src/codec/fts.ts` |
 | FTS5 distinct term/prefix scans per query | 64 (`MAX_FTS_QUERY_TERMS`) | `src/codec/fts.ts` |
+
+As in SQLite, an expression tree may be 1,000 levels high (so `a OR b OR …` may have about 1,000 terms) and a compound
+`SELECT` may have 500 terms; more is an ordinary SQL error with SQLite's message.
 
 Parameter numbers run from `?1` to `?10000` (`MAX_PARAM_INDEX`, the counterpart of SQLite's
 `SQLITE_MAX_VARIABLE_NUMBER`); a larger number is an ordinary SQL error, decided by the text.
