@@ -251,8 +251,8 @@ export class DistributedTxnClient implements TxnClient {
    * 索引の作成と削除は、書込を止めずに F1 の段階で進める。それ以外は全 Region の予約と排他にし、1 つの epoch で切り替える
    * (Q7)。取引の中の DDL は TxnHandle.stageDdl が受ける。
    */
-  async executeDdl(op: CatalogDdlMutation): Promise<CatalogSnapshot> {
-    if (isOnlineDdl(op)) return this.onlineDdl.execute(op);
+  async executeDdl(op: CatalogDdlMutation, opts: { readonly requestId?: string } = {}): Promise<CatalogSnapshot> {
+    if (isOnlineDdl(op)) return this.onlineDdl.execute(op, opts.requestId);
     // 既にある行を確かめる変更は、行を読む取引の中の DDL として行い、読んだ行と一緒に確定時に検証する (Q9)。
     if (op.kind === "add_column" && op.verifyRows) {
       const tx = await this.begin();

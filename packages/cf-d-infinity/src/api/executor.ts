@@ -4,7 +4,8 @@
 // - 明示取引は openSession が返す接続 (1 つの SqlEngine) の上でだけ続く。
 // - 読取の下限 (bookmark) は TxnClient を包んで渡す。取引を始めるたびに下限を minReadTs へ足し、確定と読取の時刻を覚える。
 
-import { SqlEngine, type SqlQueryResult } from "../exec/engine";
+import { SqlEngine, type RequestStep, type SqlQueryResult } from "../exec/engine";
+import type { UnitFaults } from "../exec/unit-retry";
 import { bindAstStatementWithMeta } from "../sql/binder";
 import { optimizeAndPlan } from "../sql/optimizer";
 import { parseSql } from "../sql/parser";
@@ -65,8 +66,8 @@ export class SessionTxnClient implements TxnClient {
   getCatalog(opts?: { fresh?: boolean }) {
     return this.inner.getCatalog(opts);
   }
-  executeDdl(op: CatalogDdlMutation) {
-    return this.inner.executeDdl(op);
+  executeDdl(op: CatalogDdlMutation, opts?: { readonly requestId?: string }) {
+    return this.inner.executeDdl(op, opts);
   }
   async begin(
     opts: { readOnly?: boolean; minReadTs?: HlcBytes; behavior?: TxnBehavior; lockKeys?: readonly Uint8Array[] } = {},
@@ -96,12 +97,14 @@ export interface EngineExecutorOptions {
   /** CURRENT_TIMESTAMP などの時刻。既定は runtime.now。 */
   readonly nowMs?: () => number;
   readonly maxMemoryBytes?: number;
+  readonly faults?: UnitFaults;
 }
 
 function engineFor(client: TxnClient, opts: EngineExecutorOptions) {
   return new SqlEngine(client, {
     nowMs: opts.nowMs ?? (() => opts.runtime.now()),
     ...(opts.maxMemoryBytes !== undefined ? { maxMemoryBytes: opts.maxMemoryBytes } : {}),
+    ...(opts.faults ? { faults: opts.faults } : {}),
   });
 }
 
@@ -114,19 +117,41 @@ export function lastInsertRowidOf(res: SqlQueryResult): bigint | null {
   return typeof id === "bigint" ? id : BigInt(id);
 }
 
-async function run(engine: SqlEngine, stmt: WireStatement, session: SessionTxnClient, runtime: Runtime): Promise<WireResult> {
-  const started = runtime.now();
-  const { sql, params } = resolveStatement(stmt);
-  const res: SqlQueryResult = await engine.execute(sql, params);
+/** 入口の文 1 つを、結果を WireResult にして渡す段にする。 */
+function wireStep(
+  engine: SqlEngine,
+  session: SessionTxnClient,
+  runtime: Runtime,
+  stmt: () => WireStatement,
+  succeeded: (r: WireResult) => void,
+): RequestStep {
+  let started = 0;
   return {
-    columns: res.columns,
-    rows: res.rows,
-    changes: res.changes ?? 0,
-    // 行を入れなかった文は、同じ接続の前の値を持ち越す (SQL の last_insert_rowid() と同じ値)。
-    lastInsertRowid: lastInsertRowidOf(res) ?? engine.lastInsertRowid,
-    durationMs: Math.max(0, runtime.now() - started),
-    bookmark: session.bookmark,
+    statement: () => {
+      started = runtime.now();
+      return resolveStatement(stmt());
+    },
+    succeeded: (res) =>
+      succeeded({
+        columns: res.columns,
+        rows: res.rows,
+        changes: res.changes ?? 0,
+        // 行を入れなかった文は、同じ接続の前の値を持ち越す (SQL の last_insert_rowid() と同じ値)。
+        lastInsertRowid: lastInsertRowidOf(res) ?? engine.lastInsertRowid,
+        durationMs: Math.max(0, runtime.now() - started),
+        bookmark: session.bookmark,
+      }),
   };
+}
+
+/** Hrana の batch の 1 段。 */
+export interface SessionStep {
+  /** 前の段の結果に依る条件。やり直した段では、最後の回の結果だけを見る。 */
+  readonly when?: (inTransaction: boolean) => boolean;
+  readonly statement: () => WireStatement;
+  readonly succeeded: (r: WireResult) => void;
+  readonly failed: (e: unknown) => void;
+  readonly restarted: () => void;
 }
 
 export interface StatementDescription {
@@ -176,9 +201,24 @@ export class EngineSession implements SqlSessionLike {
 
   execute(stmt: WireStatement) {
     return this.enqueue(async () => {
-      const result = await run(this.engine, stmt, this.session, this.opts.runtime);
+      let result!: WireResult;
+      await this.engine.runSteps([wireStep(this.engine, this.session, this.opts.runtime, () => stmt, (r) => (result = r))]);
       return { ...result, inTransaction: this.engine.inTransaction() };
     });
+  }
+
+  /** 1 つの要求で届いた段を順に実行する (Hrana の batch)。要求の中で始まって終わる取引は、競合すれば BEGIN からやり直す。 */
+  batch(steps: readonly SessionStep[]): Promise<void> {
+    return this.enqueue(() =>
+      this.engine.runSteps(
+        steps.map(({ when, statement, succeeded, failed, restarted }) => ({
+          ...wireStep(this.engine, this.session, this.opts.runtime, statement, succeeded),
+          ...(when ? { when: () => when(this.engine.inTransaction()) } : {}),
+          failed,
+          restarted,
+        })),
+      ),
+    );
   }
 
   /** 文を実行せずに、引数の名前と結果の列を調べる (Hrana の describe)。 */
@@ -245,15 +285,18 @@ export class EngineExecutor implements SqlExecutorLike {
     if (stmts.length === 1) return [await this.execute(stmts[0]!, opts)];
     const session = new SessionTxnClient(this.client, opts.bookmark);
     const engine = engineFor(session, this.opts);
-    const out: WireResult[] = [];
-    await engine.begin();
+    let out: WireResult[] = [];
     try {
-      for (const stmt of stmts) {
-        const r = await run(engine, stmt, session, this.opts.runtime);
-        if (!engine.inTransaction()) throw new DinfError("a batch statement ended the batch transaction", "SQLITE_MISUSE");
-        out.push(r);
-      }
-      await engine.commit();
+      await engine.runSteps([
+        { statement: () => ({ sql: "BEGIN" }), restarted: () => (out = []) },
+        ...stmts.map((stmt) =>
+          wireStep(engine, session, this.opts.runtime, () => stmt, (r) => {
+            if (!engine.inTransaction()) throw new DinfError("a batch statement ended the batch transaction", "SQLITE_MISUSE");
+            out.push(r);
+          }),
+        ),
+        { statement: () => ({ sql: "COMMIT" }) },
+      ]);
     } catch (e) {
       if (engine.inTransaction()) await engine.rollback().catch(() => {});
       throw e;

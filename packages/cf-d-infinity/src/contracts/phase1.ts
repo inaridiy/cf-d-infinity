@@ -531,7 +531,8 @@ export interface TxnClient {
   /** 仮想時計・タイマー・乱数の供給源 (autocommit DML 有界再試行の予算計測に使う)。 */
   readonly runtime: Runtime;
   getCatalog(opts?: { fresh?: boolean }): Promise<CatalogSnapshot>;
-  executeDdl(ddlOp: CatalogDdlMutation): Promise<CatalogSnapshot>;
+  /** requestId は 1 つの文のやり直しで同じ値にする。オンライン DDL は、同じ番号の残ったジョブの続きをする (Q2e)。 */
+  executeDdl(ddlOp: CatalogDdlMutation, opts?: { readonly requestId?: string }): Promise<CatalogSnapshot>;
   begin(opts?: {
     readOnly?: boolean;
     minReadTs?: HlcBytes;

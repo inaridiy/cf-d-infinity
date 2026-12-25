@@ -63,12 +63,17 @@ export async function seedRows(engine: SqlEngine, n: number) {
 
 // 利用者が取引ごと再試行してよい誤り。これ以外が書き手に漏れれば違反になる。
 export const retryable = (e: unknown) => e instanceof ConflictError || e instanceof StaleSchemaError || e instanceof SnapshotTooOldError;
+/**
+ * 利用者の再試行。自動確定の文はエンジンも予算の間やり直す (src/exec/unit-retry.ts) ので、故障を入れて二度と通らなくなった文を
+ * 回数だけで打ち切ると、時計が延々と進む。経った時間でも打ち切る。
+ */
 export async function retry<T>(c: Cluster, rng: SeededRng, run: () => Promise<T>, onRetry: () => void = () => {}): Promise<T> {
+  const giveUpAt = c.rt.now() + 60_000;
   for (let attempt = 0; ; attempt++) {
     try {
       return await run();
     } catch (e) {
-      if (!retryable(e) || attempt >= 400) throw e;
+      if (!retryable(e) || attempt >= 400 || c.rt.now() >= giveUpAt) throw e;
       onRetry();
       await sleep(c.rt, rng.int(1, 6 + Math.min(attempt, 10) * 2));
     }

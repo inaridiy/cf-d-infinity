@@ -99,12 +99,14 @@ describe("引数の番号付け (SQLite の字句の順)", () => {
 });
 
 describe("last_insert_rowid の配線 (実行層の結果の lastInsertRowid を D1・Hrana へ届ける)", () => {
-  /** 実行層が lastInsertRowid を返すようになった後の形を、SqlEngine.execute の結果に欄を足して作る。 */
+  /** 実行層が返す lastInsertRowid を id に差し替える。 */
   function withRowid(id: bigint) {
-    const original = SqlEngine.prototype.execute;
-    return vi.spyOn(SqlEngine.prototype, "execute").mockImplementation(async function (this: SqlEngine, ...args) {
-      const res = await original.apply(this, args);
-      return Object.assign({}, res, { lastInsertRowid: id });
+    const original = SqlEngine.prototype.runSteps;
+    return vi.spyOn(SqlEngine.prototype, "runSteps").mockImplementation(function (this: SqlEngine, steps) {
+      return original.call(
+        this,
+        steps.map((s) => ({ ...s, succeeded: (res) => s.succeeded?.({ ...res, lastInsertRowid: id }) })),
+      );
     });
   }
   afterEach(() => {

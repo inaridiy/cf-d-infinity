@@ -13,7 +13,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { EngineExecutor, EngineSession, type StatementDescription } from "../../../src/api/executor";
+import { EngineExecutor, EngineSession, type StatementDescription, type SessionStep } from "../../../src/api/executor";
 import { DinfError, leadingKeyword, toWireError, type ExecOptions, type WireResult, type WireStatement } from "../../../src/api/wire";
 import { runV2Coprocessor } from "../../../src/exec/coprocessor";
 import { systemRuntime, type Runtime } from "../../../src/runtime";
@@ -29,6 +29,8 @@ export interface HostSession {
   execute(stmt: WireStatement): Promise<SessionResult>;
   describe(sql: string): Promise<StatementDescription>;
   sequence(sql: string): Promise<void>;
+  /** 1 つの要求で届いた段 (Hrana の batch)。 */
+  batch(steps: readonly SessionStep[]): Promise<void>;
   inTransaction(): boolean;
   readonly bookmark: string | null;
   close(): Promise<void>;
@@ -39,6 +41,21 @@ export interface HostDatabase {
   execute(stmt: WireStatement, opts?: ExecOptions): Promise<WireResult>;
   batch(stmts: readonly WireStatement[], opts?: ExecOptions): Promise<WireResult[]>;
   openSession(opts?: ExecOptions): Promise<HostSession>;
+}
+
+/** batch を 1 文ずつの execute で流す。やり直しのない相手 (SQLite) と、文ごとに写しを取るときに使う。 */
+async function stepwise(s: Pick<HostSession, "execute" | "inTransaction">, steps: readonly SessionStep[]) {
+  for (const { when, statement, succeeded, failed } of steps) {
+    if (when && !when(s.inTransaction())) continue;
+    let result: WireResult;
+    try {
+      result = await s.execute(statement());
+    } catch (e) {
+      failed(e);
+      continue;
+    }
+    succeeded(result);
+  }
 }
 
 // ---- D∞ ----
@@ -111,7 +128,7 @@ function dinfDatabase(name: string): HostDatabase {
     batch: (stmts, opts) => pump(() => executor.batch(stmts.map(relaxed), opts)),
     async openSession(opts) {
       const s: EngineSession = await executor.openSession(opts);
-      return {
+      const session: HostSession = {
         execute: (stmt) =>
           shadow.run(
             stmt.sql,
@@ -124,8 +141,13 @@ function dinfDatabase(name: string): HostDatabase {
         get bookmark() {
           return s.bookmark;
         },
+        batch: (steps) =>
+          RELAXED.has("catalog")
+            ? stepwise(session, steps)
+            : pump(() => s.batch(steps.map((step) => ({ ...step, statement: () => relaxed(step.statement()) })))),
         close: () => pump(() => s.close()),
       };
+      return session;
     },
   };
 }
@@ -186,6 +208,9 @@ class SqliteSession implements HostSession {
   }
   async execute(stmt: WireStatement) {
     return this.executeSync(stmt);
+  }
+  batch(steps: readonly SessionStep[]) {
+    return stepwise(this, steps);
   }
   async describe(sql: string): Promise<StatementDescription> {
     const prepared = this.db.prepare(sql);
@@ -322,6 +347,24 @@ function recording(inner: HostDatabase): HostDatabase {
     execute: (stmt) => recorded(inner.name, conn, stmt, () => s.execute(stmt)),
     describe: (sql) => s.describe(sql),
     sequence: (sql) => recorded(inner.name, conn, sql, () => s.sequence(sql)),
+    batch: (steps) =>
+      s.batch(
+        steps.map((step) => {
+          let stmt: WireStatement = { sql: "" };
+          return {
+            ...step,
+            statement: () => (stmt = step.statement()),
+            succeeded: (r) => {
+              record(inner.name, conn, stmt, undefined, r);
+              step.succeeded(r);
+            },
+            failed: (e) => {
+              record(inner.name, conn, stmt, e, null);
+              step.failed(e);
+            },
+          };
+        }),
+      ),
     inTransaction: () => s.inTransaction(),
     get bookmark() {
       return s.bookmark;

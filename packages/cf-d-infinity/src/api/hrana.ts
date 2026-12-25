@@ -11,7 +11,7 @@
 
 import type { Runtime } from "../runtime";
 import type { SqlValue } from "../value";
-import type { EngineSession } from "./executor";
+import type { EngineSession, SessionStep } from "./executor";
 import { DinfError, errorCode, type WireResult, type WireStatement } from "./wire";
 
 export type HranaVersion = 2 | 3;
@@ -293,20 +293,20 @@ class StreamWorker {
     return stmtResult(await this.stream.session.execute(stmt), wantRows, this.version);
   }
 
-  private evalCond(c: Cond, results: unknown[], errors: unknown[]): boolean {
+  private evalCond(c: Cond, results: unknown[], errors: unknown[], inTransaction: boolean): boolean {
     switch (c.type) {
       case "ok":
         return results[c.step] != null;
       case "error":
         return errors[c.step] != null;
       case "not":
-        return !this.evalCond(c.cond, results, errors);
+        return !this.evalCond(c.cond, results, errors, inTransaction);
       case "and":
-        return c.conds.every((x) => this.evalCond(x, results, errors));
+        return c.conds.every((x) => this.evalCond(x, results, errors, inTransaction));
       case "or":
-        return c.conds.some((x) => this.evalCond(x, results, errors));
+        return c.conds.some((x) => this.evalCond(x, results, errors, inTransaction));
       case "is_autocommit":
-        return !this.stream.session.inTransaction();
+        return !inTransaction;
     }
   }
 
@@ -322,15 +322,25 @@ class StreamWorker {
     });
     const results: unknown[] = decoded.map(() => null);
     const errors: unknown[] = decoded.map(() => null);
-    for (const [i, { cond, stmt }] of decoded.entries()) {
-      if (cond && !this.evalCond(cond, results, errors)) continue;
-      try {
-        results[i] = await this.execute(stmt);
-      } catch (e) {
-        if (e instanceof HranaHttpError) throw e;
-        errors[i] = hranaError(e);
-      }
-    }
+    await this.stream.session.batch(
+      decoded.map(({ cond, stmt }, i) => {
+        let wantRows = true;
+        return {
+          ...(cond ? { when: (inTransaction) => this.evalCond(cond, results, errors, inTransaction) } : {}),
+          statement: () => {
+            const s = this.statement(stmt);
+            wantRows = s.wantRows;
+            return s.stmt;
+          },
+          succeeded: (r) => (results[i] = stmtResult(r, wantRows, this.version)),
+          failed: (e) => {
+            if (e instanceof HranaHttpError) throw e;
+            errors[i] = hranaError(e);
+          },
+          restarted: () => (results[i] = errors[i] = null),
+        } satisfies SessionStep;
+      }),
+    );
     return { step_results: results, step_errors: errors };
   }
 

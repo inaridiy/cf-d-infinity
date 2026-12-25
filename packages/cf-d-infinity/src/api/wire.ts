@@ -38,6 +38,8 @@ export interface WireResult {
 /** 接続 1 本 (SQLite の 1 接続にあたる)。明示取引はこの上でだけ続く。 */
 export interface SqlSessionLike {
   execute(stmt: WireStatement): Promise<WireResult & { readonly inTransaction: boolean }>;
+  /** 取引が開いているか。失敗した文は結果を返さないので、その後の状態はこれで確かめる (失敗した COMMIT は取引を終えている)。 */
+  inTransaction(): boolean | Promise<boolean>;
   /** 開いた取引があれば巻き戻して閉じる。何度呼んでもよい。 */
   close(): Promise<void>;
 }

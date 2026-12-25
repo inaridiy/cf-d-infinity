@@ -50,7 +50,8 @@ export default {
 };
 ```
 
-- **Transactions.** They are serializable across Regions. A conflict fails with `SQLITE_BUSY`; retry the transaction.
+- **Transactions.** They are serializable across Regions. D∞ retries a conflict in a single statement or a
+  `batch()` by itself. A conflict in an interactive transaction fails with `SQLITE_BUSY`; retry the transaction.
   Plain `BEGIN … COMMIT` statements work too, through `prepare(…).run()`: the database object keeps one connection
   open until the transaction ends. They also work over `@libsql/client`.
 - **From another Worker.** Bind `DINF_DB` to the database Worker's `DinfDatabase` entrypoint and call

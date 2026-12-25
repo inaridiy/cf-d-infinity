@@ -31,15 +31,16 @@ One rule shapes the SQL surface: **where a row lives never changes what a statem
 the same on one Region or on many, or it is refused with an `unsupported:` error every time, decided by its text and
 the schema. The only exception is a documented resource limit.
 
-The protocols are specified in fourteen Quint models and checked exhaustively with TLC. For 70 of the 108 bugs seeded into
+The protocols are specified in fifteen Quint models and checked exhaustively with TLC. For 79 of the 118 bugs seeded into
 the models, a fault switch puts the same bug into the code, and a deterministic simulator test replays the model's
-counterexample against it. The other 38 orderings are exercised on the fixed code only. [docs/overview.md](docs/overview.md) explains the design;
+counterexample against it. The other 39 orderings are exercised on the fixed code only. [docs/overview.md](docs/overview.md) explains the design;
 [docs/model-coverage.md](docs/model-coverage.md) maps every model counterexample to its test.
 
 ## What works
 
 - **Interactive, serializable transactions across Regions.** `BEGIN … COMMIT`, `ROLLBACK`, savepoints, read-your-writes.
-  Conflicts return `SQLITE_BUSY` for the application to retry; there are no deadlocks.
+  There are no deadlocks. D∞ itself retries a conflict in an autocommit statement, a D1 or libSQL `batch`, and any other
+  transaction that arrives in one request. An interactive transaction gets `SQLITE_BUSY`, and the application retries it.
 - **`UNIQUE` and secondary indexes that hold across Regions**, written in the same commit as the row.
 - **Full-text search (FTS5 subset + `bm25()` / `rank`)**, supporting `unicode61` (`remove_diacritics 0|1`) and
   `trigram` (`case_sensitive 0|1`) with fixed SQLite 3.51.3 tables, `UNINDEXED` columns, boolean/phrase/prefix
@@ -197,7 +198,7 @@ From the repository root:
 - `scripts/check.sh` runs every check before a change goes to `main`: typecheck, build, tests, the full
   sqllogictest set, and package checks for both packages.
 - `scripts/check.sh --quick` runs only the typecheck, the build and the tests.
-- `scripts/check.sh --models` adds the 199 formal-model checks in `specs/`, which need Java and Quint.
+- `scripts/check.sh --models` adds the 217 formal-model checks in `specs/`, which need Java and Quint.
 
 `scripts/nightly.sh` sweeps more seeds through the randomized tests. Checks run on the developer's machine; GitHub
 Actions runs only when started by hand.
