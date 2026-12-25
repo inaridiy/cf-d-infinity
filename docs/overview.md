@@ -387,6 +387,22 @@ rows there. `randomblob()` and `zeroblob()` return at most 16 MiB.
 stream, a D1 `batch()`, or one autocommit call. An autocommit call starts with 0, so read the rowid in the same batch or
 transaction, or from `meta.last_row_id` or `RETURNING`. In D1, separate calls usually share a connection.
 
+Every function in SQLite's own list (`PRAGMA function_list` of SQLite 3.51.3, the version `sqlite_version()` returns) is
+either there or left out for a reason. A test reads the list from SQLite, calls each scalar function with generated
+arguments and compares values, types and error messages. Left out are the functions that need something D∞ does not have:
+R-Tree and Geopoly tables, FTS3 and most FTS5 helpers (`highlight`, `snippet`), loadable extensions
+(`load_extension`), the error log (`sqlite_log`) and SQLite's own build (`sqlite_source_id`,
+`sqlite_compileoption_used`, `sqlite_compileoption_get`). They fail with `no such function`. Three details differ. The
+last digit of `sin`, `ln`, `pow` and other transcendental functions can differ, because the math library differs. `TEXT`
+is always valid Unicode, so bytes that are not valid UTF-8 become U+FFFD. Functions that stop at a NUL character inside a
+`TEXT` in SQLite may read past it.
+
+An expression can fail on some rows only, as `json_extract` does on a value that is not JSON. Which rows are evaluated
+depends on the plan in both databases. `AND` terms of one table are evaluated as written, and constant terms (a bound
+`NULL`, for example) before any row is read, as in SQLite. In a join, D∞ filters each table before joining it, and it
+computes the result columns before `LIMIT` cuts the rows, so it can report an error for a row that SQLite did not reach.
+Guard such a call with `CASE WHEN json_valid(x) THEN … END`.
+
 Generated columns follow SQLite 3.51 and are compared with it on generated definitions and rows, except where SQLite
 loses a type. SQLite gives `excluded.a` the affinity of another column, or none, when the conflict is on the rowid, and
 turns a `REAL` generated column that holds a whole number into an `INTEGER` when another expression copies it. D∞ keeps
