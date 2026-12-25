@@ -6,6 +6,7 @@
 //   RegionDO 上で Filter / Project / PartialAgg / TopN を同期押し下げ実行できる。
 // - `formatLogicalPlan` / `formatPhysicalPlan` は `EXPLAIN` / `EXPLAIN QUERY PLAN` およびテスト診断に使う。
 
+import { asciiFold } from "../value";
 import type { ColumnType } from "../batch";
 import type { SortDirection } from "../codec/key";
 import type {
@@ -891,18 +892,30 @@ function subqueryArms(plan: LogicalPlan): ArmColumn[][] {
   return [plan.schema.map(armColumnOfOutput)];
 }
 
+/** 表の列になる名前の並び。大文字小文字を区別せずに重なるものへ番号を付ける (SQLite の sqlite3ColumnsFromExprList)。 */
+export function uniqueColumnNames(names: readonly string[]): string[] {
+  const used = new Set<string>();
+  return names.map((name) => {
+    let unique = name;
+    for (let n = 1; used.has(asciiFold(unique)); n++) unique = `${unique.replace(/(?<=.):\d*$/, "")}:${n}`;
+    used.add(asciiFold(unique));
+    return unique;
+  });
+}
+
 /**
  * 導出表 (FROM の副問い合わせ・CTE) の列として外から見た出力列 (SQLite の sqlite3SubqueryColumnTypes)。
  * 親和性は腕をまたいで決め (`compoundColumnAffinity`)、照合は最左の腕の式の照合、無ければ BINARY を
- * 「列の照合」として持つ (集約や式の列でも外からは BINARY の列に見える)。
+ * 「列の照合」として持つ (集約や式の列でも外からは BINARY の列に見える)。同じ名前の 2 つ目からは `id:1`、`id:2` になる。
  */
 export function derivedTableColumns(plan: LogicalPlan, alias: string | undefined): OutputColumn[] {
   const arms = subqueryArms(plan);
+  const names = uniqueColumnNames(plan.schema.map((c) => c.name));
   return plan.schema.map((c, i) => {
     const affinity = compoundColumnAffinity(arms.map((arm) => arm[i]!));
     const leftColl = arms[0]![i]!.collation;
     return {
-      name: c.name,
+      name: names[i]!,
       ...(alias ? { tableName: alias } : c.tableName !== undefined ? { tableName: c.tableName } : {}),
       affinity,
       collation: leftColl?.collation ?? "BINARY",

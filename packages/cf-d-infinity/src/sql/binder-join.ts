@@ -16,6 +16,7 @@ import {
   type BindScope,
   type BindState,
   type RowidSource,
+  type SelectAlias,
   type ScopeColumn,
 } from "./binder-scope";
 import type { BoundExpr } from "./expr-ir";
@@ -26,6 +27,14 @@ import { colRefOfOutput, type JoinType, type LogicalPlan } from "./plan";
 export interface BoundFromResult {
   readonly plan: LogicalPlan;
   readonly scope: BindScope;
+}
+
+/** FROM の全体に関わる事柄。 */
+export interface FromContext {
+  /** RIGHT / FULL の結合がある。 */
+  readonly rightJoins: boolean;
+  /** ON から見える SELECT の別名。 */
+  readonly aliases?: ReadonlyMap<string, SelectAlias>;
 }
 
 export type JoinKind = JoinType | "RIGHT";
@@ -99,7 +108,7 @@ export function bindJoin(
   right: BoundFromResult,
   state: BindState,
   outerScopes: readonly BindScope[],
-  rightJoins: boolean,
+  { rightJoins, aliases }: FromContext,
 ): BoundFromResult {
   const { kind, natural } = parseJoinOperator(node.operator);
   const leftWidth = left.plan.schema.length;
@@ -145,7 +154,7 @@ export function bindJoin(
   });
   let condition: BoundExpr | undefined =
     node.specification?.type === "join_on_specification"
-      ? bindExpr(node.specification.expr, on, state, { allowAgg: false })
+      ? bindExpr(node.specification.expr, aliases ? { ...on, aliases } : on, state, { allowAgg: false })
       : combineConjuncts(equalities);
 
   let joinType: JoinType = kind === "RIGHT" ? "LEFT" : kind;

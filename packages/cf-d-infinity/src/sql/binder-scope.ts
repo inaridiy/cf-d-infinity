@@ -62,7 +62,7 @@ import {
   rowValueMisused,
   scalarSubquery,
 } from "./binder-row-values";
-import { WINDOW_REF_BASE, bindWindowCall, isWindowOnlyFunc, type WindowCollector } from "./binder-window";
+import { WINDOW_REF_BASE, bindWindowCall, isWindowOnlyFunc, isWindowRefIndex, type WindowCollector } from "./binder-window";
 
 /** FTS5 スコア疑似列プレースホルダの基準 index。集約 (-(i+1)) と窓 (<= -1e9) の両方と非重複。 */
 export const FTS_REF_BASE = -500_000_000;
@@ -518,6 +518,18 @@ export interface BindScope {
   readonly columns: ScopeColumn[];
   readonly rowidSources: RowidSource[];
   readonly outerScopes: readonly BindScope[];
+  /**
+   * SELECT の列に `AS` で付けた別名 (同じ名前なら先のもの)。ON・WHERE・GROUP BY・HAVING・ORDER BY と、その中の副問い合わせから
+   * 見え、同じ段の列と rowid の次、外の段の列より先に当たる (SQLite の lookupName)。SELECT の列どうしからは見えない。
+   */
+  readonly aliases?: ReadonlyMap<string, SelectAlias>;
+}
+
+export interface SelectAlias {
+  /** 別名の指す式。使われた場所で束縛する。 */
+  readonly node: Node;
+  /** SELECT の列として束縛した式。集約と窓関数の仮の番号を、使える場所で共有する。 */
+  bound?: BoundExpr;
 }
 
 export interface QueryBinderHooks {
@@ -599,12 +611,6 @@ export class BindState {
   }
 }
 
-export interface SelectAliasEntry {
-  readonly index: number;
-  readonly expr: BoundExpr;
-  readonly col: OutputColumn;
-}
-
 export interface AggCollector {
   readonly aggregates: BoundAggCall[];
 }
@@ -612,9 +618,6 @@ export interface AggCollector {
 export interface BindExprOptions {
   readonly allowAgg: boolean;
   readonly aggCollector?: AggCollector;
-  /** SELECT 出力別名参照 (ORDER BY / GROUP BY / HAVING 用)。 */
-  readonly selectAliases?: ReadonlyMap<string, SelectAliasEntry>;
-  readonly preferAliasOverFrom?: boolean;
   /** 窓関数の登録先。SELECT の出力式と ORDER BY だけが持つ (他の場所の窓関数は誤用)。 */
   readonly windowCollector?: WindowCollector;
   /** FTS5 `rank` / `bm25()` の登録先。 */
@@ -722,20 +725,12 @@ export function resolveScopeColumnInScope(
 ): ResolvedScopeColumn | null {
   const foldedCol = asciiFold(colName);
   const foldedTable = tableQual !== undefined ? asciiFold(tableQual) : undefined;
-  const search = (sc: BindScope, depth: number): ResolvedScopeColumn | null => {
+  for (const [depth, sc] of [scope, ...scope.outerScopes].entries()) {
     const { columns, ambiguous } = mergedColumns(sc, foldedCol, foldedTable);
-    if (ambiguous) {
-      throw new SqlError(
-        `ambiguous column name: ${tableQual ? `${tableQual}.${colName}` : colName}`,
-      );
-    }
-    return columns.length > 0 ? { col: columns[0]!, depth } : null;
-  };
-  const local = search(scope, 0);
-  if (local) return local;
-  for (let d = 0; d < scope.outerScopes.length; d++) {
-    const outer = search(scope.outerScopes[d]!, d + 1);
-    if (outer) return outer;
+    if (ambiguous) throw new SqlError(`ambiguous column name: ${tableQual ? `${tableQual}.${colName}` : colName}`);
+    if (columns.length > 0) return { col: columns[0]!, depth };
+    // この段の別名に当たるので、外の段の列ではない。
+    if (foldedTable === undefined && sc.aliases?.has(foldedCol)) return null;
   }
   return null;
 }
@@ -744,6 +739,7 @@ function bindFtsHiddenOrCol(
   tableQual: string | undefined,
   colName: string,
   scope: BindScope,
+  state: BindState,
   opts: BindExprOptions,
 ): BoundExpr | null {
   const hit = resolveScopeColumnInScope(tableQual, colName, scope);
@@ -756,13 +752,50 @@ function bindFtsHiddenOrCol(
   if (hit?.col.ftsHidden === "table") {
     throw new UnsupportedError("direct reference to FTS5 hidden table column");
   }
-  return resolveIdentifierInScope(tableQual, colName, scope);
+  return resolveIdentifierInScope(tableQual, colName, scope, (alias, depth) => bindSelectAlias(alias, colName, depth, scope, state, opts));
 }
 
-export function resolveIdentifierInScope(
+/** `scope` から `depth` 段外の SELECT の別名を、その段の列で束縛する。別名の式からは、同じ SELECT の別名は見えない。 */
+function bindSelectAlias(
+  alias: SelectAlias,
+  name: string,
+  depth: number,
+  scope: BindScope,
+  state: BindState,
+  opts: BindExprOptions,
+): BoundExpr {
+  const level = depth === 0 ? scope : scope.outerScopes[depth - 1]!;
+  const { aliases: _, ...own } = level;
+  if (depth === 0) {
+    const { bound } = alias;
+    if (bound) {
+      const holds = (test: (index: number) => boolean) =>
+        someExpr(bound, (e) => e.kind === "col" && !e.outerDepth && test(e.index));
+      const aggregates = holds((i) => i < 0 && !isWindowRefIndex(i) && !isFtsRefIndex(i));
+      const windows = holds(isWindowRefIndex);
+      if (aggregates && !(opts.allowAgg && opts.aggCollector)) throw new SqlError(`misuse of aliased aggregate ${name}`);
+      if (windows && !opts.windowCollector) throw new SqlError(`misuse of aliased window function ${name}`);
+      return bound;
+    }
+    return bindExpr(alias.node, own, state, opts);
+  }
+  if (astContainsAggregate(alias.node)) {
+    throw new UnsupportedError(`aliased aggregate ${name} of an outer query inside a subquery`);
+  }
+  // 間の段の名前に当たらないように、空の段を挟んで束縛する。列の outerDepth は、置く場所から数えた段になる。
+  const empty: BindScope = { columns: [], rowidSources: [], outerScopes: [] };
+  const from: BindScope = {
+    ...empty,
+    outerScopes: [...Array.from({ length: depth - 1 }, () => empty), own, ...level.outerScopes],
+  };
+  return bindExpr(alias.node, from, state, { allowAgg: false });
+}
+
+function resolveIdentifierInScope(
   tableQual: string | undefined,
   colName: string,
   scope: BindScope,
+  bindAlias: (alias: SelectAlias, depth: number) => BoundExpr,
 ): BoundExpr | null {
   const foldedCol = asciiFold(colName);
   const foldedTable = tableQual !== undefined ? asciiFold(tableQual) : undefined;
@@ -799,7 +832,8 @@ export function resolveIdentifierInScope(
         );
       }
     }
-    return null;
+    const alias = foldedTable === undefined ? sc.aliases?.get(foldedCol) : undefined;
+    return alias ? bindAlias(alias, depth) : null;
   };
 
   const localHit = searchOneScope(scope, 0);
@@ -858,15 +892,10 @@ export function bindExpr(
     }
 
     case "identifier": {
-      const folded = asciiFold(node.name);
-      if (opts.preferAliasOverFrom && opts.selectAliases?.has(folded)) {
-        return opts.selectAliases.get(folded)!.expr;
-      }
-      const resolved = bindFtsHiddenOrCol(undefined, node.name, scope, opts);
+      const resolved = bindFtsHiddenOrCol(undefined, node.name, scope, state, opts);
       if (resolved) return resolved;
-      if (opts.selectAliases?.has(folded)) {
-        return opts.selectAliases.get(folded)!.expr;
-      }
+      // 二重引用符の名前は、列にも別名にも当たらなければ文字列になる (SQLITE_DBCONFIG_DQS_DML。D1 も同じ)。
+      if ((node.text as string).startsWith('"')) return { kind: "literal", value: sqlText(node.name) };
       throw new SqlError(`no such column: ${node.name}`);
     }
 
@@ -884,7 +913,7 @@ export function bindExpr(
         tableName = node.object.name;
         colName = node.property.name;
       }
-      const resolved = bindFtsHiddenOrCol(tableName, colName, scope, opts);
+      const resolved = bindFtsHiddenOrCol(tableName, colName, scope, state, opts);
       if (resolved) return resolved;
       throw new SqlError(`no such column: ${tableName}.${colName}`);
     }

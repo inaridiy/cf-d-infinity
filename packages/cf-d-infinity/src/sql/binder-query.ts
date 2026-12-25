@@ -30,7 +30,7 @@ import {
   type QueryBinderHooks,
   type RowidSource,
   type ScopeColumn,
-  type SelectAliasEntry,
+  type SelectAlias,
 } from "./binder-scope";
 import {
   colRefPreserving,
@@ -42,7 +42,7 @@ import {
   type BoundExpr,
 } from "./expr-ir";
 import { bindWithClause } from "./binder-cte";
-import { bindJoin, hasRightJoin, starColumnExpr, type BoundFromResult } from "./binder-join";
+import { bindJoin, hasRightJoin, starColumnExpr, type BoundFromResult, type FromContext } from "./binder-join";
 import type { Node } from "./parser";
 import {
   colRefOfOutput,
@@ -121,21 +121,21 @@ export function bindTableRefToScan(
   };
 }
 
-/** FROM の項 (表・CTE・副問い合わせ・結合) を束縛する。`rightJoins` は FROM の全体に RIGHT / FULL があるか。 */
+/** FROM の項 (表・CTE・副問い合わせ・結合) を束縛する。`context` は FROM の全体に関わる事柄。 */
 export function bindFromItem(
   node: Node,
   state: BindState,
   outerScopes: readonly BindScope[],
-  rightJoins: boolean = hasRightJoin(node),
+  context: FromContext = { rightJoins: hasRightJoin(node) },
 ): BoundFromResult {
   if (node.type === "indexed_table" || node.type === "not_indexed_table") {
-    return bindFromItem(node.table, state, outerScopes, rightJoins);
+    return bindFromItem(node.table, state, outerScopes, context);
   }
 
   if (node.type === "join_expr") {
-    const left = bindFromItem(node.left, state, outerScopes, rightJoins);
-    const right = bindFromItem(node.right, state, outerScopes, rightJoins);
-    return bindJoin(node, left, right, state, outerScopes, rightJoins);
+    const left = bindFromItem(node.left, state, outerScopes, context);
+    const right = bindFromItem(node.right, state, outerScopes, context);
+    return bindJoin(node, left, right, state, outerScopes, context);
   }
 
   let aliasName: string | undefined;
@@ -170,7 +170,7 @@ export function bindFromItem(
         scope: { columns: cols, rowidSources: [], outerScopes },
       };
     }
-    return bindFromItem(inner, state, outerScopes, rightJoins);
+    return bindFromItem(inner, state, outerScopes, context);
   }
 
   if (source.type === "func_call") {
@@ -492,10 +492,16 @@ type PreboundOrderSpec =
       readonly nulls?: "FIRST" | "LAST";
     };
 
+/** ORDER BY の項が名前で指す SELECT の列。 */
+interface AliasTarget {
+  readonly index: number;
+  readonly col: OutputColumn;
+}
+
 /** `rawExpr` がトップレベル `identifier` または `identifier COLLATE C` の場合に別名解決を試みる。 */
 function matchOrderByAlias(
   rawExpr: Node,
-  aliasMap: ReadonlyMap<string, SelectAliasEntry>,
+  aliasMap: ReadonlyMap<string, AliasTarget>,
 ): { index: number; col: OutputColumn; collation: Collation } | null {
   if (rawExpr.type === "identifier") {
     const hit = aliasMap.get(asciiFold(rawExpr.name));
@@ -522,7 +528,7 @@ function matchOrderByAlias(
 function prebindOrderBySpecs(
   orderByClause: Node,
   projSchema: readonly OutputColumn[],
-  aliasMap: ReadonlyMap<string, SelectAliasEntry>,
+  aliasMap: ReadonlyMap<string, AliasTarget>,
   bindTermExpr: (rawExpr: Node) => BoundExpr,
 ): PreboundOrderSpec[] {
   const specs = orderByClause.specifications.items as Node[];
@@ -886,11 +892,19 @@ export function bindSingleSelect(
     throw new SqlError("missing SELECT clause");
   }
 
+  // `AS` の別名。同じ名前は先のものが当たる。SELECT の列より前に評価する句から見える (BindScope.aliases)。
+  const aliases = new Map<string, SelectAlias>();
+  for (const rc of selectClause.columns.items as Node[]) {
+    if (rc.type !== "alias") continue;
+    const name = asciiFold(rc.alias.name);
+    if (!aliases.has(name)) aliases.set(name, { node: rc.expr });
+  }
+
   // 1. FROM
   let plan: LogicalPlan;
   let fromScope: BindScope;
   if (fromClause) {
-    const fromRes = bindFromItem(fromClause.expr, activeState, outerScopes);
+    const fromRes = bindFromItem(fromClause.expr, activeState, outerScopes, { rightJoins: hasRightJoin(fromClause.expr), aliases });
     plan = fromRes.plan;
     fromScope = fromRes.scope;
   } else {
@@ -898,13 +912,15 @@ export function bindSingleSelect(
     fromScope = { columns: [], rowidSources: [], outerScopes };
   }
 
+  const clauseScope: BindScope = aliases.size > 0 ? { ...fromScope, aliases } : fromScope;
+
   // 2. WHERE (集約禁止・トップレベル AND の FTS5 MATCH を抽出)
   const ftsCollector = new FtsCollector();
   if (whereClause) {
     if (astContainsAggregate(whereClause.expr)) {
       // 外側の列だけを引数に持つ集約 (外側の問い合わせの集約) なら bindExpr が UnsupportedError を投げる。
       try {
-        bindExpr(whereClause.expr, fromScope, activeState, { allowAgg: false, ftsCollector });
+        bindExpr(whereClause.expr, clauseScope, activeState, { allowAgg: false, ftsCollector });
       } catch (e) {
         if (e instanceof UnsupportedError) throw e;
       }
@@ -955,7 +971,7 @@ export function bindSingleSelect(
             colName = lhs.property.name as string;
           }
           if (colName !== undefined) {
-            const hit = resolveScopeColumnInScope(qual, colName, fromScope);
+            const hit = resolveScopeColumnInScope(qual, colName, clauseScope);
             if (!hit) {
               throw new SqlError(`no such column: ${qual ? `${qual}.${colName}` : colName}`);
             }
@@ -971,7 +987,7 @@ export function bindSingleSelect(
             if (astContainsWindow(cNode.right)) {
               throw new UnsupportedError("window function in FTS5 MATCH query");
             }
-            const boundQuery = bindExpr(cNode.right, fromScope, activeState, { allowAgg: false });
+            const boundQuery = bindExpr(cNode.right, clauseScope, activeState, { allowAgg: false });
             if (!isPureFtsConstExpr(boundQuery)) {
               throw new UnsupportedError("non-constant FTS5 MATCH query");
             }
@@ -984,7 +1000,7 @@ export function bindSingleSelect(
           }
         }
       }
-      residualPreds.push(bindExpr(cNode, fromScope, activeState, { allowAgg: false, ftsCollector }));
+      residualPreds.push(bindExpr(cNode, clauseScope, activeState, { allowAgg: false, ftsCollector }));
     }
     if (residualPreds.length > 0) {
       const pred = residualPreds.reduce((acc, cur) => ({ kind: "binary", op: "AND", left: acc, right: cur }));
@@ -1052,23 +1068,6 @@ export function bindSingleSelect(
   const groupByExprs: BoundExpr[] = [];
   const groupCollations: Collation[] = [];
   if (isAggQuery && groupByClause) {
-    const aliasFallback = new Map<string, SelectAliasEntry>();
-    for (let idx = 0; idx < expandedItems.length; idx++) {
-      const it = expandedItems[idx]!;
-      if (it.explicitAlias && it.exprNode && !astContainsAggregate(it.exprNode)) {
-        try {
-          const e = bindExpr(it.exprNode, fromScope, activeState, { allowAgg: false, ftsCollector, isAggQuery: true });
-          aliasFallback.set(asciiFold(it.explicitAlias), {
-            index: idx,
-            expr: e,
-            col: outputColumnOf(it.outputName, e),
-          });
-        } catch {
-          // 別名フォールバック候補の作成失敗は無視 (参照された場合に本解決側でエラー化する)
-        }
-      }
-    }
-
     for (const gNode of groupByClause.columns.items as Node[]) {
       if (astContainsAggregate(gNode)) {
         throw new SqlError("aggregate functions are not allowed in GROUP BY");
@@ -1091,10 +1090,8 @@ export function bindSingleSelect(
           throw new SqlError(`GROUP BY term out of range: ${gNode.text}`);
         }
       } else {
-        gExpr = bindExpr(gNode, fromScope, activeState, {
+        gExpr = bindExpr(gNode, clauseScope, activeState, {
           allowAgg: false,
-          selectAliases: aliasFallback,
-          preferAliasOverFrom: false,
           ftsCollector,
           isAggQuery: true,
         });
@@ -1108,7 +1105,7 @@ export function bindSingleSelect(
   const aggCollector: AggCollector | undefined = isAggQuery ? { aggregates: [] } : undefined;
   const rawProjExprs: BoundExpr[] = [];
   const projSchema: OutputColumn[] = [];
-  const aliasMap = new Map<string, SelectAliasEntry>();
+  const aliasMap = new Map<string, AliasTarget>();
 
   for (let idx = 0; idx < expandedItems.length; idx++) {
     const it = expandedItems[idx]!;
@@ -1137,10 +1134,11 @@ export function bindSingleSelect(
           : undefined),
     );
     projSchema.push(col);
-    const foldedOut = asciiFold(outputName);
-    if (it.explicitAlias || !aliasMap.has(foldedOut)) {
-      aliasMap.set(foldedOut, { index: idx, expr: bound, col });
-    }
+    if (it.explicitAlias === undefined) continue;
+    const foldedOut = asciiFold(it.explicitAlias);
+    if (aliasMap.has(foldedOut)) continue;
+    aliasMap.set(foldedOut, { index: idx, col });
+    aliases.get(foldedOut)!.bound = bound;
   }
 
   if (arms) {
@@ -1156,27 +1154,19 @@ export function bindSingleSelect(
 
   const rawHaving =
     isAggQuery && havingClause
-      ? bindExpr(havingClause.expr, fromScope, activeState, {
+      ? bindExpr(havingClause.expr, clauseScope, activeState, {
           allowAgg: true,
           aggCollector,
-          selectAliases: aliasMap,
-          preferAliasOverFrom: false,
           ftsCollector,
           isAggQuery: true,
         })
       : undefined;
-  if (rawHaving && someExpr(rawHaving, isWindowPlaceholder)) {
-    // HAVING は窓関数より先に評価されるので、窓関数を指す出力別名は使えない (SQLite と同じく誤用)。
-    throw new SqlError("misuse of aliased window function");
-  }
 
   const rawOrderSpecs = orderByClause
     ? prebindOrderBySpecs(orderByClause, projSchema, aliasMap, (rawExpr) =>
-        bindExpr(rawExpr, fromScope, activeState, {
+        bindExpr(rawExpr, clauseScope, activeState, {
           allowAgg: isAggQuery,
           aggCollector,
-          selectAliases: aliasMap,
-          preferAliasOverFrom: false,
           windowCollector,
           ftsCollector,
           isAggQuery,
