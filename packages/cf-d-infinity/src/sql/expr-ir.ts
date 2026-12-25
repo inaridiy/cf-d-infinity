@@ -173,6 +173,11 @@ export type BoundExpr =
       readonly kind: "scalar_subquery";
       readonly query: LogicalPlan;
       readonly physical?: PhysicalPlan;
+      /**
+       * 副問い合わせの計画が、自分の外の行を参照する (binder-scope.ts の planReachesOutside)。偽なら、答えは外側の行に
+       * 依らないので、文の中で 1 度だけ評価する。中に「自分の行への相関副問い合わせ」を持つだけでは、真にならない。
+       * exists_subquery と in_subquery の `correlated` も同じ。
+       */
       readonly correlated: boolean;
       /** 外側の行ごとに、外側の値を束縛して計画し直す (`outer-binding.ts`)。物理化のときに決める。 */
       readonly rebind?: boolean;
@@ -681,7 +686,10 @@ export function exprContainsSubquery(expr: BoundExpr): boolean {
   );
 }
 
-/** 式が外部スコープ参照 (outerDepth >= 1) または相関サブクエリを含むか判定する。 */
+/**
+ * 式が、その式の置かれた行だけでは決まらないか: 外側の行を参照する列 (outerDepth >= 1) か、相関副問い合わせを含む。
+ * 相関副問い合わせは、式の置かれた行を参照するだけでも数える (行ごとに評価するので、定数にも Region の式にもならない)。
+ */
 export function exprHasOuterRef(expr: BoundExpr): boolean {
   return someExpr(expr, (e) => {
     if (e.kind === "col") return (e.outerDepth ?? 0) > 0;

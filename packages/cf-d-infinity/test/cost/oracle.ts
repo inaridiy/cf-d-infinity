@@ -14,7 +14,7 @@ import { UnsupportedError } from "../../src/errors";
 import { SqliteOracle } from "../oracle/sqlite-oracle";
 import { InMemTxnClient, buildRandomRegionSpans } from "../sim/inmem-txn";
 import { SeededRng } from "../sim/virtual-runtime";
-import { Draws, ddlOf, generateCteTwiceStatement, generatePerRowStatement, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
+import { Draws, ddlOf, generateCteTwiceStatement, generateNestedOnceStatement, generateNestedOnceUpdate, generatePerRowStatement, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
 import { CostBed, answerDiff, sqliteVerdict, type Layout, type Measure, type Mode, type Outcome } from "./harness";
 
 export interface Options {
@@ -32,7 +32,7 @@ export interface Options {
 
 export const DEFAULTS: Options = { statements: 60, rows: 300, txnStatements: 100, shrink: true };
 
-export type Kind = "answer" | "refused" | "rows-grow" | "rpcs-grow" | "rows-over" | "held-over" | "columns-over" | "txn-answer" | "txn-cost";
+export type Kind = "answer" | "refused" | "rows-grow" | "rpcs-grow" | "rows-over" | "held-over" | "columns-over" | "once-over" | "txn-answer" | "txn-cost";
 
 export interface Finding {
   kind: Kind;
@@ -154,6 +154,9 @@ const statementAt = (schema: Schema, seed: number, index: number) => generateSta
 const perRowAt = (schema: Schema, seed: number, index: number) => generatePerRowStatement(new Draws(new SeededRng(seed * 100_019 + index + 5_000_000)), schema, index);
 /** 同じく、どの行を返すかが決まっていない CTE を何か所かで読む文。 */
 const cteTwiceAt = (schema: Schema, seed: number, index: number) => generateCteTwiceStatement(new Draws(new SeededRng(seed * 100_043 + index + 9_000_000)), schema, index);
+/** 外側の行に依らない副問い合わせの中に、相関副問い合わせを持つ文。 */
+const nestedOnceAt = (schema: Schema, seed: number, index: number) => generateNestedOnceStatement(new Draws(new SeededRng(seed * 100_057 + index + 13_000_000)), schema, index);
+const nestedOnceUpdateAt = (schema: Schema, seed: number, index: number) => generateNestedOnceUpdate(new Draws(new SeededRng(seed * 100_069 + index + 17_000_000)), schema, index);
 /** seed ごとに流す、行ごとの値の文と、CTE を何か所かで読む文の数 (それぞれ)。 */
 const PER_ROW_STATEMENTS = 12;
 
@@ -298,6 +301,25 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
           report.findings.push({ kind: "columns-over", cause: "cte-twice", seed, index, sql: stmt.sql, tags: stmt.tags, detail: `詰め物 ${bed.n} 行: 受け取った値 ${got.received} バイト、読む列だけを書いた文は ${narrow.received} バイト\n  ${stmt.sameColumns.narrow}` });
       }
     }
+    // 外側の行に依らない副問い合わせは、中に相関副問い合わせがあっても、1 度だけ評価する。文の読む行と RPC は、
+    // 副問い合わせを除いた文と、副問い合わせだけの文の和を超えない。
+    for (let index = 0; index < PER_ROW_STATEMENTS; index++) {
+      const stmt = nestedOnceAt(schema, seed, index);
+      const bed = beds.small;
+      const got = await bed.measure(stmt.sql, "auto");
+      const at = { cause: "nested-once", seed, index, sql: stmt.sql, tags: stmt.tags };
+      const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "auto"), got.outcome);
+      if (diff) report.findings.push({ kind: "answer", ...at, detail: `詰め物 ${bed.n} 行: ${diff}` });
+      if ("error" in got.outcome) continue;
+      const outer = await bed.measure(stmt.once!.outer, "auto");
+      const inner = await bed.measure(stmt.once!.inner, "auto");
+      if (got.rows > outer.rows + inner.rows || got.rpcs > outer.rpcs + inner.rpcs)
+        report.findings.push({
+          kind: "once-over",
+          ...at,
+          detail: `読む行 ${got.rows} (外側 ${outer.rows} + 副問い合わせ ${inner.rows})、RPC ${got.rpcs} (外側 ${outer.rpcs} + 副問い合わせ ${inner.rpcs})\n  ${got.methods}`,
+        });
+    }
     const clean: { stmt: Stmt; alone: Measure }[] = [];
     const shrunk = new Set<string>();
     for (let index = 0; index < opts.statements; index++) {
@@ -428,10 +450,16 @@ export async function runAnswers(seed: number, statements: number): Promise<stri
       // 5 文に 1 度、返す行が決まっていない導出表の上の、行ごとの値の文も流す。
       if (index % 5 === 4) await both(perRowAt(schema, seed, index), `${label} の行ごとの値`);
       if (index % 5 === 2) await both(cteTwiceAt(schema, seed, index), `${label} の、何か所かで読む CTE`);
+      if (index % 5 === 3) await both(nestedOnceAt(schema, seed, index), `${label} の、相関を中に持つ副問い合わせ`);
       await both(stmt, label);
-      if (stmt.kind === "select") continue;
-      const table = /\b(?:INTO|UPDATE|FROM) (t[1-9])\b/.exec(stmt.sql)![1]!;
-      await both({ sql: `SELECT * FROM ${table} ORDER BY ${order(table)}`, ordered: true }, `${label} の後の ${table}`);
+      // 20 文に 1 度、行に依らない副問い合わせ (中に相関を持つ) を SET に置いた UPDATE。副問い合わせは、書き換える表を読む。
+      const writes = index % 20 === 9 ? [stmt, nestedOnceUpdateAt(schema, seed, index)] : [stmt];
+      if (writes.length > 1) await both(writes[1]!, `${label} の、相関を中に持つ副問い合わせの UPDATE`);
+      for (const w of writes) {
+        if (w.kind === "select") continue;
+        const table = /\b(?:INTO|UPDATE|FROM) (t[1-9])\b/.exec(w.sql)![1]!;
+        await both({ sql: `SELECT * FROM ${table} ORDER BY ${order(table)}`, ordered: true }, `${label} の後の ${table}`);
+      }
     }
     await both({ sql: seed % 2 ? "COMMIT" : "ROLLBACK", ordered: false }, "取引の終わり");
     for (const t of schema.tables) await both({ sql: `SELECT * FROM ${t.name} ORDER BY ${order(t.name)}`, ordered: true }, `最後の ${t.name}`);

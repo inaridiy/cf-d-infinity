@@ -284,6 +284,11 @@ export interface Stmt {
    * narrow より多くてはならない (どの参照も読まない列は、覚える行に入れない)。
    */
   sameColumns?: { narrow: string };
+  /**
+   * 外側の行に依らない副問い合わせ (中に、自分の行への相関副問い合わせを持つ) を、外側の行ごとに使う文。副問い合わせは
+   * 1 度だけ評価すれば足りるので、文の費用は、副問い合わせを除いた文 (outer) と、副問い合わせだけの文 (inner) の和を超えない。
+   */
+  once?: { outer: string; inner: string };
   tags: string[];
   draws: number[];
 }
@@ -976,6 +981,57 @@ class Gen {
     return { ...this.done(sql, "select", false), sameColumns: { narrow: this.done(narrow, "select", false).sql } };
   }
 
+  /**
+   * 外側の行に依らない副問い合わせの中に、その副問い合わせ自身の行への相関副問い合わせを入れる (「組ごとの最新」を IN で
+   * 使う形など)。外側は熱い行の全部で、副問い合わせは外側の行に依らない。
+   */
+  nestedOnce(): Stmt {
+    const d = this.d;
+    this.tag("nested-once");
+    const t = this.anyTable();
+    const [a, b, e] = [this.alias(), this.alias(), this.alias()];
+    const hot = (x: string) => `${x}.c < 200`;
+    // b の行への相関。b の組 (g) の中で c が最大の行、同じ組に自分より後の行がある行、同じ組の行の数。
+    const latest = `${b}.c = (SELECT max(${e}.c) FROM ${t.name} ${e} WHERE ${hot(e)} AND ${e}.g = ${b}.g)`;
+    const later = `EXISTS (SELECT 1 FROM ${t.name} ${e} WHERE ${hot(e)} AND ${e}.g = ${b}.g AND ${e}.c > ${b}.c)`;
+    const many = `(SELECT count(*) FROM ${t.name} ${e} WHERE ${hot(e)} AND ${e}.g = ${b}.g) >= ${1 + d.int(3)}`;
+    const inside = d.pick([latest, later, many]);
+    const from = `FROM ${t.name} ${b} WHERE ${hot(b)} AND ${inside}`;
+    const cols = `${t.pkCols.map((c) => `${a}.${c}`).join(", ")}, ${a}.w`;
+    const [inner, use] = d.pick<() => [string, (sub: string) => string]>([
+      // 選択リストの値。
+      () => [`SELECT count(*) ${from}`, (sub) => `SELECT ${cols}, ${sub} FROM ${t.name} ${a} WHERE ${hot(a)}`],
+      // WHERE の比較の相手。
+      () => [`SELECT min(${b}.c) ${from}`, (sub) => `SELECT ${cols} FROM ${t.name} ${a} WHERE ${hot(a)} AND ${a}.c >= ${sub}`],
+      () => [`SELECT ${b}.c ${from}`, (sub) => `SELECT ${cols} FROM ${t.name} ${a} WHERE ${hot(a)} AND ${a}.c IN ${sub}`],
+      () => [`SELECT ${b}.g ${from}`, (sub) => `SELECT ${cols} FROM ${t.name} ${a} WHERE ${hot(a)} AND ${a}.g NOT IN ${sub}`],
+      () => [`SELECT 1 ${from}`, (sub) => `SELECT ${cols} FROM ${t.name} ${a} WHERE ${hot(a)} AND EXISTS ${sub}`],
+    ])();
+    const outer = `SELECT ${cols} FROM ${t.name} ${a} WHERE ${hot(a)}`;
+    return { ...this.done(use(`(${inner})`), "select", false), once: { outer, inner } };
+  }
+
+  /**
+   * 同じ形の副問い合わせを UPDATE の SET に置く。副問い合わせは書き換える表そのものを読むが、行に依らないので、SQLite は
+   * 書き換える前に 1 度だけ評価する。行ごとに評価すると、前の行の書込が見えて、行によって違う値になる。
+   */
+  nestedOnceUpdate(): Stmt {
+    const d = this.d;
+    this.tag("nested-once");
+    this.tag("update");
+    const t = this.anyTable();
+    const [b, e] = [this.alias(), this.alias()];
+    const hot = (x: string) => `${x}.c < 200`;
+    const inside = d.pick([
+      `${b}.c = (SELECT max(${e}.c) FROM ${t.name} ${e} WHERE ${hot(e)} AND ${e}.g = ${b}.g AND ${e}.v IS NOT NULL)`,
+      `EXISTS (SELECT 1 FROM ${t.name} ${e} WHERE ${hot(e)} AND ${e}.g = ${b}.g AND ${e}.c > ${b}.c AND ${e}.v IS NOT NULL)`,
+    ]);
+    const value = d.pick([`count(*)`, `count(${b}.v)`, `coalesce(sum(${b}.v), 0)`]);
+    const sub = `(SELECT ${value} FROM ${t.name} ${b} WHERE ${hot(b)} AND ${b}.v IS NOT NULL AND ${inside})`;
+    const set = d.pick([`v = ${sub}`, `v = coalesce(v, 0) + ${sub}`, `v = CASE WHEN ${sub} > ${d.int(4)} THEN NULL ELSE ${sub} END`]);
+    return this.done(`UPDATE ${t.name} SET ${set} WHERE c < 200`, "update", false);
+  }
+
   done(text: string, kind: Stmt["kind"], ordered: boolean, earlyStop?: Stmt["earlyStop"]): Stmt {
     // 手元の SQLite (3.51 系) は、WHERE の EXISTS を結合に直すとき OFFSET を読み飛ばさない誤りがある。その組合せは作らない。
     const sql = / EXISTS \(/.test(text) ? text.replace(/ OFFSET \d+$/, "") : text;
@@ -991,6 +1047,16 @@ export function generatePerRowStatement(d: Draws, schema: Schema, serial: number
 /** どの行を返すかが決まっていない CTE を、何か所かで読む文 (Stmt.sameColumns)。 */
 export function generateCteTwiceStatement(d: Draws, schema: Schema, serial: number): Stmt {
   return new Gen(d, schema, serial).cteTwice();
+}
+
+/** 外側の行に依らない副問い合わせの中に、相関副問い合わせを持つ文 (Stmt.once)。 */
+export function generateNestedOnceStatement(d: Draws, schema: Schema, serial: number): Stmt {
+  return new Gen(d, schema, serial).nestedOnce();
+}
+
+/** 同じ副問い合わせを SET に持ち、副問い合わせの読む表を書き換える UPDATE。 */
+export function generateNestedOnceUpdate(d: Draws, schema: Schema, serial: number): Stmt {
+  return new Gen(d, schema, serial).nestedOnceUpdate();
 }
 
 /** 文を 1 つ作る。serial は、新しく入れる行の鍵を文ごとに変えるための番号。 */
