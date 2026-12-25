@@ -117,8 +117,12 @@ function hasMultipleStatements(sql: string): boolean {
 export class SqliteOracle implements SqlEngine {
   readonly db: DatabaseSync;
 
-  constructor(filename = ":memory:") {
-    this.db = new DatabaseSync(filename, { readBigInts: true });
+  /** `doubleQuotedStrings` は、二重引用符の文字列を受ける SQLite (libSQL と CLI の既定) に合わせるとき true にする。 */
+  constructor(filename = ":memory:", opts: { readonly doubleQuotedStrings?: boolean } = {}) {
+    this.db = new DatabaseSync(filename, {
+      readBigInts: true,
+      enableDoubleQuotedStringLiterals: opts.doubleQuotedStrings ?? false,
+    });
   }
 
   close(): void {
@@ -179,6 +183,15 @@ export class SqliteOracle implements SqlEngine {
       const rows: SqlValue[][] = rawRows.map((rawRow) => rawRow.map(fromRawNodeSqliteValue));
       return { columns, rows };
     }
+  }
+
+  /** ラッパなしで 1 文を実行する。走査の順を見る検査 (`reverse_unordered_selects`) で、外側のラッパの走査まで逆になるのを避ける。 */
+  runPlain(sql: string, params: readonly SqlValue[] = []): OracleResult {
+    const stmt = this.db.prepare(sql);
+    const columns = stmt.columns().map((c) => c.name);
+    stmt.setReturnArrays(true);
+    const rawRows = stmt.all(...params.map(toNodeSqliteParam)) as unknown as unknown[][];
+    return { columns, rows: rawRows.map((rawRow) => rawRow.map(fromRawNodeSqliteValue)) };
   }
 
   /** 読み取りクエリの実行 (run の別名)。 */
