@@ -508,6 +508,27 @@ function buildPhysicalOutputSchema(table: TableSchema): OutputColumn[] {
   });
 }
 
+/**
+ * UPDATE … FROM の相手に、更新する表が同じ呼び名でもう一度あるか。結ぶ条件を書けないので SQLite は断る。通すと、相手のどれかの行の
+ * 値で全ての行を書き換えてしまう。
+ */
+function repeatsTarget(node: Node, table: TableSchema, alias: string | undefined, state: BindState): boolean {
+  switch (node.type) {
+    case "join_expr":
+      return repeatsTarget(node.left, table, alias, state) || repeatsTarget(node.right, table, alias, state);
+    case "paren_expr":
+      return repeatsTarget(node.expr, table, alias, state);
+    case "indexed_table":
+    case "not_indexed_table":
+      return repeatsTarget(node.table, table, alias, state);
+  }
+  const source = node.type === "alias" ? node.expr : node;
+  if (source.type !== "identifier" && source.type !== "member_expr") return false;
+  const name = asciiFold(unwrapSchemaObject(source).name);
+  const sourceAlias = node.type === "alias" ? asciiFold(node.alias.name) : undefined;
+  return name === asciiFold(table.name) && !state.ctes.has(name) && sourceAlias === (alias === undefined ? undefined : asciiFold(alias));
+}
+
 export function bindUpdateStmt(stmt: Node, state: BindState, override?: ConflictAction): BoundUpdateStmt {
   const clauses = stmt.clauses as Node[];
   let activeState = state;
@@ -625,6 +646,10 @@ export function bindUpdateStmt(stmt: Node, state: BindState, override?: Conflict
       )
     : undefined;
   const lim = limitClause ? bindLimitClause(limitClause, activeState) : undefined;
+  // SQLite は、式の名前を解いた後でこれを確かめる (両方が誤りなら、名前の誤りになる)。
+  if (fromClause && repeatsTarget(fromClause.expr, table, aliasName, activeState)) {
+    throw new SqlError(`target object/alias may not appear in FROM clause: ${effectiveAlias}`);
+  }
   const returning = returningClause
     ? bindReturningClause(returningClause, table, activeState)
     : undefined;

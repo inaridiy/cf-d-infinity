@@ -457,6 +457,8 @@ vitest run test/open` runs them. None depends on placement.
 | Test | Difference |
 |---|---|
 | `compound-real-column` | When a derived table, CTE or view is a compound query and its column has `REAL` affinity, SQLite reads the integers of the other arms as reals. D∞ keeps them integers (equal value, other `typeof`). |
+| `virtual-column-evaluated-eagerly` | D∞ computes the `VIRTUAL` columns that a query uses before it evaluates `WHERE`, so a guard in the same `WHERE` does not protect them (below). |
+| `using-text-affinity-number` | In a `RIGHT` or `FULL` join of three or more tables with `USING`, a merged column whose first table declares `TEXT` can hold a number of another table. SQLite then joins `5` with `5.0` of an untyped column; D∞ compares them as text. |
 
 In a recursive CTE whose recursive part has the CTE on the right of a `LEFT JOIN`, SQLite 3.51 reads the CTE's columns
 as the current row's values even on an unmatched row. D∞ reads them as `NULL`, as in any other `LEFT JOIN`.
