@@ -27,7 +27,7 @@ import {
 import { hasLocalCols, identityCols, isNonThrowing } from "./decorrelate";
 import { combineConjuncts, splitConjuncts } from "./optimizer-logical";
 import { pointRowBound, selectLookupAccessForJoin } from "./optimizer-spans";
-import { outputColumnOf, type LogicalPlan } from "./plan";
+import { mapRecursive, outputColumnOf, type LogicalPlan } from "./plan";
 
 type ScanPlan = Extract<LogicalPlan, { kind: "scan" }>;
 
@@ -159,7 +159,10 @@ export function passCorrelatedLookup(plan: LogicalPlan): LogicalPlan {
     case "scan":
     case "values":
     case "empty":
+    case "working_scan":
       return plan;
+    case "recursive":
+      return mapRecursive<LogicalPlan>(plan, passCorrelatedLookup, (e) => e);
     case "filter":
       return bindFilter({ ...plan, input: passCorrelatedLookup(plan.input) });
     case "join":
@@ -210,6 +213,9 @@ function outerRowBound(plan: LogicalPlan): number {
       return outerRowBound(plan.left) * Math.max(1, outerRowBound(plan.right));
     case "compound":
       return outerRowBound(plan.left) + outerRowBound(plan.right);
+    case "recursive":
+    case "working_scan":
+      return Infinity;
   }
 }
 

@@ -41,6 +41,7 @@ import {
 } from "./expr-ir";
 import { TIME_FUNCS } from "./datetime";
 import { KNOWN_SCALAR_FUNCS } from "./functions";
+import type { CteDef } from "./binder-cte";
 import { MAX_PARAM_INDEX, type Node } from "./parser";
 import {
   mapPlanExprsAtDepth,
@@ -180,6 +181,12 @@ export function unwrapSchemaObject(node: Node): { schema?: string; name: string 
     return { schema, name: node.property.name as string };
   }
   throw new SqlError(`invalid object name node: ${node.type}`);
+}
+
+/** 1st, 2nd, 3rd, 4th … (SQLite の %r)。 */
+export function ordinal(n: number): string {
+  const teen = n % 100 >= 11 && n % 100 <= 13;
+  return `${n}${teen ? "th" : (["th", "st", "nd", "rd"][n % 10] ?? "th")}`;
 }
 
 export function parseCollationName(raw: string): Collation {
@@ -413,7 +420,15 @@ export function planHasOuterRef(plan: LogicalPlan): boolean {
     case "values":
       return plan.rows.some((r) => r.some(exprHasOuterRef));
     case "empty":
+    case "working_scan":
       return false;
+    case "recursive":
+      return (
+        planHasOuterRef(plan.input) ||
+        plan.arms.some(planHasOuterRef) ||
+        (plan.orderBy ?? []).some((o) => exprHasOuterRef(o.expr)) ||
+        [plan.limit, plan.offset].some((e) => e !== undefined && exprHasOuterRef(e))
+      );
     case "filter":
       return exprHasOuterRef(plan.predicate) || planHasOuterRef(plan.input);
     case "project":
@@ -507,9 +522,10 @@ export interface QueryBinderHooks {
     outerScopes: readonly BindScope[],
   ) => LogicalPlan;
   readonly bindTableRefToScan: (
-    tableName: string,
+    ref: Node,
     alias: string,
     state: BindState,
+    outerScopes: readonly BindScope[],
   ) => LogicalPlan;
 }
 
@@ -527,6 +543,8 @@ export interface ParamCounter {
   nextParamIdx: number;
   /** FTS5 FROM スキャンの一意 ID 採番。 */
   nextFtsSourceId?: number;
+  /** 再帰 CTE の作業表の一意 ID 採番。 */
+  nextWorkId?: number;
 }
 
 /** パラメータ割当・CTE・クエリフックを共有するバインダ状態。 */
@@ -536,7 +554,7 @@ export class BindState {
   constructor(
     readonly catalog: CatalogSnapshot,
     readonly hooks: QueryBinderHooks = DEFAULT_NO_QUERY_HOOKS,
-    readonly ctes: Map<string, LogicalPlan> = new Map(),
+    readonly ctes: Map<string, CteDef> = new Map(),
     paramCounter?: ParamCounter,
   ) {
     this.paramCounter = paramCounter ?? { nextParamIdx: 0 };
@@ -552,8 +570,14 @@ export class BindState {
     return next;
   }
 
+  allocWorkId(): number {
+    const next = (this.paramCounter.nextWorkId ?? 0) + 1;
+    this.paramCounter.nextWorkId = next;
+    return next;
+  }
+
   /** パラメータ割当カウンタを共有しつつ CTE スコープだけを派生させる。 */
-  withCtes(ctes: Map<string, LogicalPlan>): BindState {
+  withCtes(ctes: Map<string, CteDef>): BindState {
     return new BindState(this.catalog, this.hooks, ctes, this.paramCounter);
   }
 
@@ -1227,7 +1251,7 @@ function bindInRhs(
   }
   if (rhsNode.type === "identifier" || rhsNode.type === "member_expr") {
     const { name } = unwrapSchemaObject(rhsNode);
-    let subPlan = state.hooks.bindTableRefToScan(name, name, state);
+    let subPlan = state.hooks.bindTableRefToScan(rhsNode, name, state, [scope, ...scope.outerScopes]);
     if (subPlan.kind === "scan" && subPlan.table.rowidMode === "hidden_rowid") {
       const userCols = subPlan.columns.filter((c) => !c.isRowid && c.ftsScore === undefined);
       const userSchema = userCols.map((c) => ({
@@ -1253,7 +1277,7 @@ function bindInRhs(
       expr: left,
       query: subPlan,
       negated,
-      correlated: false,
+      correlated: planHasOuterRef(subPlan),
       rhsAffinity: col.affinity,
       rhsCollation: { collation: col.collation, explicit: false },
     };

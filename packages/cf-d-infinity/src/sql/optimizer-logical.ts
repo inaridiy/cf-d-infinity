@@ -28,7 +28,9 @@ import {
 import { TIME_FUNCS } from "./datetime";
 import { keepNestedForLookup, passCorrelatedLookup } from "./correlated-lookup";
 import { passDecorrelate } from "./decorrelate";
+import { passRecursiveJoinOrder } from "./recursive-join-order";
 import {
+  mapRecursive,
   mapWindowCallExprs,
   windowCallExprs,
   type LogicalPlan,
@@ -283,6 +285,12 @@ export function passConstantFold(
         residual: plan.residual ? f(plan.residual) : undefined,
       };
     }
+    case "recursive": {
+      const next = mapRecursive<LogicalPlan>(plan, (p) => passConstantFold(p, evalCtx, foldParams), f);
+      return next.input.kind === "empty" ? { kind: "empty", schema: plan.schema } : next;
+    }
+    case "working_scan":
+      return plan;
   }
 }
 
@@ -426,7 +434,10 @@ export function passPredicatePushdown(plan: LogicalPlan): LogicalPlan {
   switch (plan.kind) {
     case "scan":
     case "empty":
+    case "working_scan":
       return plan;
+    case "recursive":
+      return mapRecursive<LogicalPlan>(plan, passPredicatePushdown, pushSub);
     case "values":
       return { ...plan, rows: plan.rows.map((r) => r.map(pushSub)) };
     case "filter": {
@@ -774,7 +785,15 @@ function prunePlan(
       };
 
     case "empty":
+    case "working_scan":
       return { plan, indexMap: identityMap(plan.schema.length) };
+
+    case "recursive":
+      // 列は展開と重複の判定に使うので、上が読まなくても全部残す。
+      return {
+        plan: mapRecursive<LogicalPlan>(plan, passColumnPruning, pruneSub),
+        indexMap: identityMap(plan.schema.length),
+      };
 
     case "semi_join": {
       const leftWidth = plan.left.schema.length;
@@ -856,6 +875,7 @@ export function optimizeLogicalPlan(
   const foldParams = opts.params !== undefined;
   let cur = passConstantFold(plan, evalCtx, foldParams);
   cur = passPredicatePushdown(cur);
+  cur = passRecursiveJoinOrder(cur);
   // 押し下げの後 (内側の局所条件が走査へ下りた形) で非相関化し、その後で列を刈る。
   cur = passDecorrelate(cur, keepNestedForLookup);
   // 自分が相関副問い合わせの中身なら、入れ子のまま評価される。外側の値で内側を索引引きする形に直す。

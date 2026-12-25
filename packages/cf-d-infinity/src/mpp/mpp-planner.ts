@@ -18,7 +18,7 @@ import { bindAstStatementWithMeta } from "../sql/binder";
 import { exprContainsSubquery, exprHasOuterRef, mapExpr, type BoundExpr } from "../sql/expr";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
 import { parseSql } from "../sql/parser";
-import { mapWindowCallExprs, type LogicalPlan, type PhysicalPlan, type V2CoprocessorPlan } from "../sql/plan";
+import { mapRecursive, mapWindowCallExprs, type LogicalPlan, type PhysicalPlan, type V2CoprocessorPlan } from "../sql/plan";
 import { clip, drainPool, maxTs, MAX_REGION_CONCURRENCY, pushToResolve } from "../txn/fan-out";
 import type { SqlValue } from "../value";
 import { decodeExchange, evalFailureOf, type EvalFailure, type TaskId } from "./exchange";
@@ -80,6 +80,7 @@ function mapScans(plan: PhysicalPlan, onScan: (scan: ScanPlan) => PhysicalPlan, 
         keyCollations: plan.keyCollations,
         keyAffinities: plan.keyAffinities,
         residualCondition: opt(plan.residualCondition),
+        buildOnce: plan.buildOnce,
         schema: plan.schema,
       };
     case "nested_loop_join":
@@ -103,6 +104,12 @@ function mapScans(plan: PhysicalPlan, onScan: (scan: ScanPlan) => PhysicalPlan, 
       return { ...plan, left: go(plan.left), right: go(plan.right) };
     case "window":
       return { ...plan, input: go(plan.input), calls: plan.calls.map((c) => mapWindowCallExprs(c, ex)) };
+    case "recursive":
+      return mapRecursive<PhysicalPlan>(plan, go, ex);
+    case "step_cache":
+      return { ...plan, input: go(plan.input) };
+    case "working_scan":
+      return plan;
   }
 }
 

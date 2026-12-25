@@ -15,13 +15,13 @@ import {
   bindQueryNode,
   bindSimpleOrderByClause,
   bindSingleSelect,
-  bindWithClause,
 } from "./binder-query";
 import {
   BindState,
   astContainsAggregate,
   astContainsSubquery,
   bindExpr,
+  ordinal,
   resultColumnName,
   extractKeywords,
   makePhysicalTableScope,
@@ -34,6 +34,7 @@ import { bindRowOperand, rowValueItems } from "./binder-row-values";
 import { astContainsWindow } from "./binder-window";
 import { exprEquals, type BoundExpr } from "./expr-ir";
 import { indexVisibleToQueries } from "./index-states";
+import { bindWithClause } from "./binder-cte";
 import type { Node } from "./parser";
 import {
   outputColumnOf,
@@ -238,12 +239,6 @@ function resolveConflictTarget(
   return undefined;
 }
 
-/** 1st, 2nd, 3rd, 4th … (SQLite の %r)。 */
-function ordinal(n: number): string {
-  const teen = n % 100 >= 11 && n % 100 <= 13;
-  return `${n}${teen ? "th" : (["th", "st", "nd", "rd"][n % 10] ?? "th")}`;
-}
-
 export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
   const clauses = stmt.clauses as Node[];
   let activeState = state;
@@ -256,7 +251,7 @@ export function bindInsertStmt(stmt: Node, state: BindState): BoundInsertStmt {
   for (const cl of clauses) {
     switch (cl.type) {
       case "with_clause":
-        activeState = bindWithClause(cl, state, []);
+        activeState = bindWithClause(cl, state);
         break;
       case "insert_clause":
         insertClause = cl;
@@ -448,7 +443,7 @@ export function bindUpdateStmt(stmt: Node, state: BindState): BoundUpdateStmt {
   for (const cl of clauses) {
     switch (cl.type) {
       case "with_clause":
-        activeState = bindWithClause(cl, state, []);
+        activeState = bindWithClause(cl, state);
         break;
       case "update_clause":
         updateClause = cl;
@@ -568,7 +563,7 @@ export function bindDeleteStmt(stmt: Node, state: BindState): BoundDeleteStmt {
   for (const cl of clauses) {
     switch (cl.type) {
       case "with_clause":
-        activeState = bindWithClause(cl, state, []);
+        activeState = bindWithClause(cl, state);
         break;
       case "delete_clause":
         deleteClause = cl;

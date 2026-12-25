@@ -41,7 +41,7 @@ import {
 } from "./expr-ir";
 import { planHasOuterRef } from "./binder-scope";
 import type { Affinity, Collation } from "../value";
-import type { HashKeyAffinity, LogicalPlan, OutputColumn, SemiJoinType } from "./plan";
+import { mapRecursive, type HashKeyAffinity, type LogicalPlan, type OutputColumn, type SemiJoinType } from "./plan";
 
 function splitConjuncts(expr: BoundExpr): BoundExpr[] {
   if (expr.kind === "binary" && expr.op === "AND") {
@@ -466,7 +466,10 @@ export function passDecorrelate(plan: LogicalPlan, keepNested: KeepNested): Logi
     case "scan":
     case "values":
     case "empty":
+    case "working_scan":
       return plan;
+    case "recursive":
+      return mapRecursive<LogicalPlan>(plan, sub, (e) => e);
     case "filter":
       return decorrelateFilter({ ...plan, input: sub(plan.input) }, keepNested);
     case "project":

@@ -263,6 +263,52 @@ function isSelectiveOuter(physical: PhysicalPlan): boolean {
     case "window":
     case "compound":
       return false;
+    // 展開する行は少しずつ来る。再帰の全体は、始まりが絞れていれば木の一部だけを辿る。
+    case "working_scan":
+      return true;
+    case "recursive":
+    case "step_cache":
+      return isSelectiveOuter(physical.input);
+  }
+}
+
+function readsWorkingTable(plan: PhysicalPlan): boolean {
+  switch (plan.kind) {
+    case "working_scan":
+      return true;
+    case "filter":
+    case "project":
+    case "distinct":
+      return readsWorkingTable(plan.input);
+    case "hash_join":
+    case "nested_loop_join":
+      return readsWorkingTable(plan.left) || readsWorkingTable(plan.right);
+    case "index_lookup_join":
+      return readsWorkingTable(plan.left);
+    default:
+      return false;
+  }
+}
+
+/** 再帰の腕のうち、作業表に依らない部分を、展開のたびに読み直さない形にする。 */
+function reuseAcrossSteps(plan: PhysicalPlan): PhysicalPlan {
+  if (!readsWorkingTable(plan)) return { kind: "step_cache", input: plan, schema: plan.schema };
+  switch (plan.kind) {
+    case "filter":
+    case "project":
+    case "distinct":
+      return { ...plan, input: reuseAcrossSteps(plan.input) };
+    case "hash_join":
+    case "nested_loop_join":
+      return {
+        ...plan,
+        left: reuseAcrossSteps(plan.left),
+        ...(readsWorkingTable(plan.right) ? { right: reuseAcrossSteps(plan.right) } : { buildOnce: true }),
+      };
+    case "index_lookup_join":
+      return { ...plan, left: reuseAcrossSteps(plan.left), buildOnce: true };
+    default:
+      return plan;
   }
 }
 
@@ -896,6 +942,21 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
         calls: plan.calls.map((c) => mapWindowCallExprs(c, physExpr)),
         schema: plan.schema,
       };
+
+    case "working_scan":
+      return plan;
+
+    case "recursive": {
+      const { input, arms, orderBy, limit, offset, ...rest } = plan;
+      return {
+        ...rest,
+        input: lowerToPhysical(input, opts),
+        arms: arms.map((a) => reuseAcrossSteps(lowerToPhysical(a, opts))),
+        ...(orderBy ? { orderBy: orderBy.map((o) => ({ ...o, expr: physExpr(o.expr) })) } : {}),
+        ...(limit ? { limit: physExpr(limit) } : {}),
+        ...(offset ? { offset: physExpr(offset) } : {}),
+      };
+    }
   }
 }
 

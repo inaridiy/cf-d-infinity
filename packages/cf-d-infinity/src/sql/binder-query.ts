@@ -14,6 +14,7 @@ import {
   FtsCollector,
   astContainsAggregate,
   bindExpr,
+  ordinal,
   defaultColumnNameForAst,
   extractKeywords,
   ftsRefOrdinal,
@@ -40,6 +41,7 @@ import {
   someExpr,
   type BoundExpr,
 } from "./expr-ir";
+import { bindWithClause } from "./binder-cte";
 import type { Node } from "./parser";
 import {
   colRefOfOutput,
@@ -65,20 +67,20 @@ import {
 
 // ---- 1. FROM / JOIN バインディング ----
 
-export function bindTableRefToScan(tableName: string, alias: string, state: BindState): LogicalPlan {
+/** 表か CTE を読む計画。`ref` は名前の節で、スキーマ名が付けば (`main.t`) 同じ名前の CTE は見えない。 */
+export function bindTableRefToScan(
+  ref: Node,
+  alias: string,
+  state: BindState,
+  outerScopes: readonly BindScope[],
+): LogicalPlan {
+  const { schema: schemaName, name: tableName } = unwrapSchemaObject(ref);
   const folded = asciiFold(tableName);
-  const ctePlan = state.ctes.get(folded);
-  if (ctePlan) {
-    return {
-      kind: "subquery_scan",
-      input: ctePlan,
-      alias,
-      schema: derivedTableColumns(ctePlan, alias),
-    };
-  }
+  const cte = schemaName === undefined ? state.ctes.get(folded) : undefined;
+  if (cte) return cte.bindReference(ref, alias, outerScopes);
   const table = state.catalog.tablesByFoldedName.get(folded);
   if (!table) {
-    throw new SqlError(`no such table: ${tableName}`);
+    throw new SqlError(`no such table: ${schemaName === undefined ? "" : `${schemaName}.`}${tableName}`);
   }
   const columns: ScanColumnSpec[] = table.columns.map((c) => ({
     slotIndex: c.slotIndex,
@@ -323,7 +325,7 @@ export function bindFromItem(
 
   const { name } = unwrapSchemaObject(source);
   const effectiveAlias = aliasName ?? name;
-  let plan = bindTableRefToScan(name, effectiveAlias, state);
+  let plan = bindTableRefToScan(source, effectiveAlias, state, outerScopes);
   const foldedAlias = asciiFold(effectiveAlias);
   const cols: ScopeColumn[] = [];
   const rowidSources: RowidSource[] = [];
@@ -397,7 +399,9 @@ export function bindFromItem(
       });
     }
   } else {
-    for (let idx = 0; idx < plan.schema.length; idx++) {
+    // 作業表の最後の列は、行の出どころを運ぶ内部の列で、名前では見えない。
+    const visible = plan.kind === "working_scan" ? plan.schema.length - 1 : plan.schema.length;
+    for (let idx = 0; idx < visible; idx++) {
       const c = plan.schema[idx]!;
       cols.push({
         tableAlias: foldedAlias,
@@ -417,39 +421,7 @@ export function bindFromItem(
   };
 }
 
-// ---- 2. CTE / ORDER BY / LIMIT 共通ヘルパ ----
-
-export function bindWithClause(
-  withNode: Node,
-  state: BindState,
-  outerScopes: readonly BindScope[],
-): BindState {
-  if (withNode.recursiveKw) {
-    throw new UnsupportedError("WITH RECURSIVE CTEs");
-  }
-  const childCtes = new Map(state.ctes);
-  const childState = state.withCtes(childCtes);
-
-  for (const cte of withNode.tables.items as Node[]) {
-    const cteName = cte.table.name as string;
-    const folded = asciiFold(cteName);
-    let ctePlan = bindQueryNode(cte.expr.expr, childState, outerScopes);
-    if (cte.columns) {
-      const colNames = (cte.columns.expr.items as Node[]).map((id) => id.name as string);
-      if (colNames.length !== ctePlan.schema.length) {
-        throw new SqlError(
-          `table ${cteName} has ${ctePlan.schema.length} values for ${colNames.length} columns`,
-        );
-      }
-      ctePlan = {
-        ...ctePlan,
-        schema: ctePlan.schema.map((c, idx) => ({ ...c, name: colNames[idx]! })),
-      };
-    }
-    childCtes.set(folded, ctePlan);
-  }
-  return childState;
-}
+// ---- 2. ORDER BY / LIMIT 共通ヘルパ ----
 
 export function parseSortSpec(spec: Node): {
   rawExpr: Node;
@@ -468,7 +440,73 @@ export function parseSortSpec(spec: Node): {
   return { rawExpr, dir, nulls };
 }
 
-/** 複合クエリ / DML 向けの ORDER BY 解決 (番号指定 + 任意式)。 */
+/** 複合問い合わせの腕 1 つの、ORDER BY の項と突き合わせる出力の式。 */
+export interface CompoundArm {
+  readonly exprs: readonly BoundExpr[];
+  /** AS で付けた名前 → 位置。 */
+  readonly aliases: ReadonlyMap<string, number>;
+  /** 項をこの腕の FROM のスコープで束縛する。 */
+  readonly bindTerm: (node: Node) => BoundExpr;
+}
+
+/**
+ * 複合問い合わせの ORDER BY (SQLite の resolveCompoundOrderBy)。項は結果の列のどれかでなければならない: 番号、または左の
+ * 腕から順に見て、AS の名前か出力の式と同じもの。照合は項の COLLATE、無ければ結果の列のもの。
+ */
+export function bindCompoundOrderBy(
+  orderByNode: Node,
+  arms: readonly CompoundArm[],
+  schema: readonly OutputColumn[],
+): OrderByItem[] {
+  return (orderByNode.specifications.items as Node[]).map((spec, i) => {
+    const { rawExpr, dir, nulls } = parseSortSpec(spec);
+    let term = rawExpr;
+    let collation: Collation | undefined;
+    for (;;) {
+      if (term.type === "paren_expr" && term.expr.type !== "select_stmt" && term.expr.type !== "compound_select_stmt") {
+        term = term.expr;
+      } else if (term.type === "binary_expr" && extractKeywords(term.operator)[0] === "COLLATE") {
+        collation ??= parseCollationName(term.right.name);
+        term = term.left;
+      } else break;
+    }
+    const at = compoundOrderTerm(term, i, arms, schema.length);
+    const col = schema[at]!;
+    return { expr: colRefOfOutput(at, col), dir, collation: collation ?? col.collation, ...(nulls ? { nulls } : {}) };
+  });
+}
+
+function compoundOrderTerm(term: Node, i: number, arms: readonly CompoundArm[], width: number): number {
+  // 符号の付いた整数も番号として読む (範囲外の誤りになる)。
+  let digits = term;
+  let sign = 1;
+  while (digits.type === "prefix_op_expr" && (digits.operator === "-" || digits.operator === "+")) {
+    if (digits.operator === "-") sign = -sign;
+    digits = digits.expr;
+  }
+  if (digits.type === "number_literal" && /^[\d_]+$/.test(digits.text)) {
+    const pos = sign * Number.parseInt(String(digits.text).replaceAll("_", ""), 10);
+    if (pos >= 1 && pos <= width) return pos - 1;
+    throw new SqlError(`${ordinal(i + 1)} ORDER BY term out of range - should be between 1 and ${width}`);
+  }
+  for (const arm of arms) {
+    const named = term.type === "identifier" ? arm.aliases.get(asciiFold(term.name)) : undefined;
+    if (named !== undefined) return named;
+    let bound: BoundExpr;
+    try {
+      bound = arm.bindTerm(term);
+    } catch (e) {
+      // この腕からは見えない名前。別の腕の出力かもしれない。
+      if (e instanceof SqlError) continue;
+      throw e;
+    }
+    const at = arm.exprs.findIndex((e) => exprEquals(e, bound));
+    if (at >= 0) return at;
+  }
+  throw new SqlError(`${ordinal(i + 1)} ORDER BY term does not match any column in the result set`);
+}
+
+/** DML の ORDER BY 解決 (番号指定 + 任意式)。 */
 export function bindSimpleOrderByClause(
   orderByNode: Node,
   bindTermExpr: (exprNode: Node) => BoundExpr,
@@ -780,7 +818,7 @@ function applyProjectionDistinctOrderLimit(
 
 // ---- 5. SELECT / VALUES / COMPOUND バインディング ----
 
-function extractCompoundTailClauses(node: Node): {
+export function extractCompoundTailClauses(node: Node): {
   orderBy?: Node;
   limit?: Node;
   stripped: Node;
@@ -805,7 +843,7 @@ function extractCompoundTailClauses(node: Node): {
   return { orderBy, limit, stripped: { ...node, clauses: kept } };
 }
 
-function extractLeadingWith(node: Node): { withClause?: Node; stripped: Node } {
+export function extractLeadingWith(node: Node): { withClause?: Node; stripped: Node } {
   if (node.type === "compound_select_stmt") {
     const leftRes = extractLeadingWith(node.left);
     return {
@@ -823,30 +861,28 @@ function extractLeadingWith(node: Node): { withClause?: Node; stripped: Node } {
   return { stripped: node };
 }
 
-function bindCompoundTree(
+export function bindCompoundTree(
   node: Node,
   state: BindState,
   outerScopes: readonly BindScope[],
+  arms: CompoundArm[],
 ): LogicalPlan {
   if (node.type !== "compound_select_stmt") {
-    return bindSingleSelect(node, state, outerScopes);
+    return bindSingleSelect(node, state, outerScopes, arms);
   }
-  const left = bindCompoundTree(node.left, state, outerScopes);
-  const right = bindCompoundTree(node.right, state, outerScopes);
-  if (left.schema.length !== right.schema.length) {
-    const opStr = extractKeywords(node.operator).join(" ");
-    throw new SqlError(
-      `SELECTs to the left and right of ${opStr} do not have the same number of result columns`,
-    );
+  const left = bindCompoundTree(node.left, state, outerScopes, arms);
+  const right = bindCompoundTree(node.right, state, outerScopes, arms);
+  const op = extractKeywords(node.operator).join(" ");
+  if (op !== "UNION" && op !== "UNION ALL" && op !== "INTERSECT" && op !== "EXCEPT") {
+    throw new SqlError(`unknown compound operator: ${op}`);
   }
-  const kws = extractKeywords(node.operator);
-  let op: CompoundOp;
-  if (kws[0] === "UNION" && kws[1] === "ALL") op = "UNION ALL";
-  else if (kws[0] === "UNION") op = "UNION";
-  else if (kws[0] === "INTERSECT") op = "INTERSECT";
-  else if (kws[0] === "EXCEPT") op = "EXCEPT";
-  else throw new SqlError(`unknown compound operator: ${kws.join(" ")}`);
+  return compoundOf(left, right, op);
+}
 
+export function compoundOf(left: LogicalPlan, right: LogicalPlan, op: CompoundOp): LogicalPlan {
+  if (left.schema.length !== right.schema.length) {
+    throw new SqlError(`SELECTs to the left and right of ${op} do not have the same number of result columns`);
+  }
   // SQLite 互換: 左辺列に照合順序 (列または明示 COLLATE) があれば左辺、なければ右辺を採用。
   const mergedSchema: OutputColumn[] = left.schema.map((lc, i) => {
     const rc = right.schema[i]!;
@@ -854,13 +890,22 @@ function bindCompoundTree(
     if (rc.hasCollation) return { ...lc, collation: rc.collation, hasCollation: true };
     return lc;
   });
+  return { kind: "compound", op, left, right, schema: mergedSchema };
+}
 
+/** 複合問い合わせの ORDER BY / LIMIT から見える、出力列だけのスコープ。 */
+export function outputScope(schema: readonly OutputColumn[], outerScopes: readonly BindScope[]): BindScope {
   return {
-    kind: "compound",
-    op,
-    left,
-    right,
-    schema: mergedSchema,
+    columns: schema.map((c, idx) => ({
+      tableAlias: "",
+      colName: asciiFold(c.name),
+      origColName: c.name,
+      index: idx,
+      affinity: c.affinity,
+      collation: c.collation,
+    })),
+    rowidSources: [],
+    outerScopes,
   };
 }
 
@@ -871,28 +916,14 @@ export function bindQueryNode(
 ): LogicalPlan {
   if (node.type === "compound_select_stmt") {
     const { withClause, stripped: withoutWith } = extractLeadingWith(node);
-    const activeState = withClause ? bindWithClause(withClause, state, outerScopes) : state;
+    const activeState = withClause ? bindWithClause(withClause, state) : state;
     const { orderBy, limit, stripped } = extractCompoundTailClauses(withoutWith);
-    let plan = bindCompoundTree(stripped, activeState, outerScopes);
+    const arms: CompoundArm[] = [];
+    let plan = bindCompoundTree(stripped, activeState, outerScopes, arms);
 
-    const outScope: BindScope = {
-      columns: plan.schema.map((c, idx) => ({
-        tableAlias: "",
-        colName: asciiFold(c.name),
-        origColName: c.name,
-        index: idx,
-        affinity: c.affinity,
-        collation: c.collation,
-      })),
-      rowidSources: [],
-      outerScopes,
-    };
+    const outScope = outputScope(plan.schema, outerScopes);
     if (orderBy) {
-      const orderItems = bindSimpleOrderByClause(
-        orderBy,
-        (exprNode) => bindExpr(exprNode, outScope, activeState, { allowAgg: false }),
-        plan.schema,
-      );
+      const orderItems = bindCompoundOrderBy(orderBy, arms, plan.schema);
       plan = { kind: "sort", input: plan, orderBy: orderItems, schema: plan.schema };
     }
     if (limit) {
@@ -915,6 +946,8 @@ export function bindSingleSelect(
   stmt: Node,
   state: BindState,
   outerScopes: readonly BindScope[],
+  /** 複合問い合わせの腕なら、ORDER BY の項と突き合わせる出力を最後に加える。 */
+  arms?: CompoundArm[],
 ): LogicalPlan {
   const clauses = stmt.clauses as Node[];
   let activeState = state;
@@ -931,7 +964,7 @@ export function bindSingleSelect(
   for (const cl of clauses) {
     switch (cl.type) {
       case "with_clause":
-        activeState = bindWithClause(cl, state, outerScopes);
+        activeState = bindWithClause(cl, state);
         break;
       case "values_clause":
         valuesClause = cl;
@@ -982,6 +1015,12 @@ export function bindSingleSelect(
       }
       rows.push(exprs);
     }
+    arms?.push({
+      exprs: rows[0]!,
+      // 2 行以上の VALUES は、SQLite では column1, column2, … という名前の列を持つ副問い合わせになる。
+      aliases: new Map(rows.length > 1 ? rows[0]!.map((_, i) => [`column${i + 1}`, i]) : []),
+      bindTerm: (e) => bindExpr(e, emptyScope, activeState, { allowAgg: false }),
+    });
     // 列の性質は 1 行目の式から取る (導出表として見たときは `derivedTableColumns` が全行を腕として扱う)。
     const schema: OutputColumn[] = Array.from({ length: colCount }, (_, idx) =>
       outputColumnOf(`column${idx + 1}`, rows[0]![idx]!),
@@ -1259,6 +1298,17 @@ export function bindSingleSelect(
     if (it.explicitAlias || !aliasMap.has(foldedOut)) {
       aliasMap.set(foldedOut, { index: idx, expr: bound, col });
     }
+  }
+
+  if (arms) {
+    const aggregates = aggCollector ? [...aggCollector.aggregates] : [];
+    arms.push({
+      exprs: [...rawProjExprs],
+      aliases: new Map(
+        expandedItems.flatMap((it, i) => (it.explicitAlias ? [[asciiFold(it.explicitAlias), i] as const] : [])).reverse(),
+      ),
+      bindTerm: (e) => bindExpr(e, fromScope, activeState, { allowAgg: isAggQuery, aggCollector: { aggregates }, isAggQuery }),
+    });
   }
 
   const rawHaving =
