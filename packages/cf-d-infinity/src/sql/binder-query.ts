@@ -123,7 +123,7 @@ interface BoundFromResult {
   scope: BindScope;
 }
 
-function bindFromItem(
+export function bindFromItem(
   node: Node,
   state: BindState,
   outerScopes: readonly BindScope[],

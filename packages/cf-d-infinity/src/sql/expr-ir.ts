@@ -135,6 +135,8 @@ export type BoundExpr =
       readonly correlated: boolean;
       /** 最右の腕の結果式の親和性 (SQLite の TK_SELECT)。照合は持たない (sqlite3ExprCollSeq は TK_SELECT に入らない)。 */
       readonly outputAffinity: Affinity | null;
+      /** 行値の副問い合わせ `(a, b) = (SELECT x, y …)` の何列目か。省けば 1 列だけの副問い合わせ。同じ行値の各列は同じ `query` を持つ。 */
+      readonly column?: number;
     }
   | {
       readonly kind: "exists_subquery";

@@ -44,6 +44,7 @@ import {
   INT64_MAX,
   INT64_MIN,
   applyAffinity,
+  compareValues,
   sqlInt,
   type SqlValue,
 } from "../value";
@@ -62,6 +63,7 @@ import {
   indexMaintainsPuts,
 } from "../sql/index-states";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
+import { outputColumnOf } from "../sql/plan";
 import type {
   BoundAssignment,
   BoundDeleteStmt,
@@ -74,6 +76,7 @@ import type {
   LogicalPlan,
   OrderByItem,
   OutputColumn,
+  PhysicalPlan,
   ScanColumnSpec,
 } from "../sql/plan";
 import { DEFAULT_MAX_OPERATOR_BYTES, estimateRowBytes } from "./coprocessor";
@@ -379,6 +382,13 @@ function coerceIpkValue(v: SqlValue): SqlValue {
   throw new SqlError("datatype mismatch");
 }
 
+/** UPDATE / DO UPDATE で rowid に入れる値。NULL も整数でない値も、SQLite は OR IGNORE の下でも型の誤りにする。 */
+function requireIntegerRowid(v: SqlValue): SqlValue {
+  const rowid = coerceIpkValue(v);
+  if (rowid === null) throw new SqlError("datatype mismatch");
+  return rowid;
+}
+
 /** 列の親和性適用 + IPK 非 NULL 検証 + NOT NULL 検証 (INSERT / UPSERT / UPDATE 共通)。未変更 ToastPointer はそのまま通す。 */
 function validateAndCoerceRow(
   table: TableSchema,
@@ -386,6 +396,11 @@ function validateAndCoerceRow(
   conflictAction: ConflictAction,
   skipSlot = -1,
 ): boolean {
+  if (table.rowidMode === "hidden_rowid" && skipSlot !== 0) {
+    // 隠れた rowid への代入 (`SET rowid = …`)。
+    const rowid = slots[0] ?? null;
+    if (!isToastPointer(rowid)) slots[0] = requireIntegerRowid(rowid);
+  }
   for (const col of table.columns) {
     if (col.slotIndex === skipSlot) continue;
     const rawVal = slots[col.slotIndex] ?? null;
@@ -393,13 +408,7 @@ function validateAndCoerceRow(
     let val: SqlValue = rawVal;
     const isIpk = table.rowidMode === "ipk" && table.pkColumns[0]?.columnId === col.columnId;
     if (isIpk) {
-      val = coerceIpkValue(val);
-      // SQLite: INTEGER PRIMARY KEY は INSERT 自動採番後に NULL を許さず、
-      // UPDATE / ON CONFLICT DO UPDATE で NULL へ書き換えることも禁止。
-      if (val === null) {
-        if (conflictAction === "IGNORE") return false;
-        throw new ConstraintError(`NOT NULL constraint failed: ${table.name}.${col.name}`);
-      }
+      val = requireIntegerRowid(val);
     } else {
       val = applyAffinity(val, col.affinity);
     }
@@ -635,6 +644,8 @@ async function evalReturningRow(
  * UPDATE / DELETE の対象行を `LogicalScan -> Filter -> Sort -> Limit` として構築する。
  * オプティマイザ経由で実行することで、PK/索引点引の最小 ReadSpan だけを記録し、
  * `collectPlanRows` で全対象行を先に実体化するため Halloween 問題とメモリ上限も同時に担保する。
+ * `UPDATE … FROM` (`update`) では相手の計画と結合し、主キーの後ろに代入する値を射影する。SQLite と同じく、値は
+ * どの行も書き換えないうちに全部決まる。
  */
 function buildDmlTargetPlan(
   table: TableSchema,
@@ -643,6 +654,7 @@ function buildDmlTargetPlan(
   orderBy?: readonly OrderByItem[],
   limit?: BoundExpr,
   offset?: BoundExpr,
+  update?: { readonly from: LogicalPlan; readonly values: readonly BoundExpr[] },
 ): LogicalPlan {
   const columns: ScanColumnSpec[] = [];
   const schema: OutputColumn[] = [];
@@ -681,8 +693,13 @@ function buildDmlTargetPlan(
     predicates: [],
     schema,
   };
+  if (update) {
+    // WHERE の結合条件は最適化器が結合へ押し下げるので、相手が数行なら対象の表を索引で引く。
+    const { from } = update;
+    plan = { kind: "join", joinType: "CROSS", left: plan, right: from, schema: [...schema, ...from.schema] };
+  }
   if (where) {
-    plan = { kind: "filter", input: plan, predicate: where, schema };
+    plan = { kind: "filter", input: plan, predicate: where, schema: plan.schema };
   }
   if (orderBy && orderBy.length > 0) {
     plan = { kind: "sort", input: plan, orderBy, schema };
@@ -705,6 +722,12 @@ function buildDmlTargetPlan(
       collation: pk.collation,
     });
     pkSchema.push(s);
+  }
+  if (update) {
+    update.values.forEach((expr, i) => {
+      pkExprs.push(expr);
+      pkSchema.push(outputColumnOf(`__set_${i}`, expr));
+    });
   }
   return { kind: "project", input: plan, exprs: pkExprs, schema: pkSchema };
 }
@@ -1050,6 +1073,7 @@ export async function executeInsert(
           if (upsert.action === "NOTHING") continue;
           if (deferredRowid && upsertUsesExcludedRowid(upsert)) await ensureRowid();
           // DO UPDATE SET ... [WHERE ...]: 衝突した行を UPDATE する (挿入しようとした行は捨てる)。
+          // 文頭の OR IGNORE / OR REPLACE は挿入だけのもので、この UPDATE の制約違反は常に ABORT になる (SQLite と同じ)。
           const evalRow = [...firstHit.existingSlots, ...slots];
           if (upsert.where) {
             const condVal = exprContainsSubquery(upsert.where)
@@ -1059,7 +1083,7 @@ export async function executeInsert(
           }
           const updatedRaw: RawRowValue[] = [...firstHit.existingRaw];
           await applyAssignmentsInPlace(upsert.assignments ?? [], evalRow, updatedRaw, ctx);
-          if (!validateAndCoerceRow(table, updatedRaw, stmt.conflictAction)) continue;
+          validateAndCoerceRow(table, updatedRaw, "ABORT");
           const updatedSlots = overlayHydrated(updatedRaw, firstHit.existingSlots);
           const updateHits = await detectConflicts(
             txn,
@@ -1067,16 +1091,9 @@ export async function executeInsert(
             updatedSlots,
             updateCheckOrder,
             firstHit.existingSlots,
-            { stopAfterFirst, hydrateSlots: replaceHydrateSlots },
+            { stopAfterFirst: true },
           );
-          if (updateHits.length > 0) {
-            if (stmt.conflictAction === "IGNORE") continue;
-            if (stmt.conflictAction === "REPLACE") {
-              await stageRowDeletes(txn, table, distinctHits(updateHits));
-            } else {
-              throw new ConstraintError(updateHits[0]!.constraint.label);
-            }
-          }
+          if (updateHits.length > 0) throw new ConstraintError(updateHits[0]!.constraint.label);
           txn.stageWrites(
             await buildUpdateOpsForRow(
               txn,
@@ -1138,8 +1155,19 @@ async function applyAssignmentsInPlace(
 ): Promise<void> {
   // SQLite 仕様: 全右辺式は更新前の行 (evalRow) で評価し、同一列への重複代入は最右が勝つ。
   const evaluated: SqlValue[] = new Array(assignments.length);
+  // SET (a, b) = (SELECT x, y …) の各列は同じ `query` を持つ。行ごとに 1 度だけ評価する。
+  let row: { readonly query: LogicalPlan; readonly values: readonly SqlValue[] | undefined } | undefined;
   for (let i = 0; i < assignments.length; i++) {
     const expr = assignments[i]!.expr;
+    if (expr.kind === "scalar_subquery" && expr.column !== undefined) {
+      if (row?.query !== expr.query) {
+        const outer = [evalRow, ...(ctx.outerRows ?? [])];
+        const rows = await ctx.subqueryRunner!.runSubquery(expr.query, expr.physical, outer, 1, expr.correlated);
+        row = { query: expr.query, values: rows[0] };
+      }
+      evaluated[i] = row.values?.[expr.column] ?? null;
+      continue;
+    }
     evaluated[i] = exprContainsSubquery(expr)
       ? await evalExprAsync(expr, evalRow, ctx)
       : evalExprSync(expr, evalRow, ctx);
@@ -1150,6 +1178,35 @@ async function applyAssignmentsInPlace(
 }
 
 // ---- UPDATE 実行 ----
+
+/**
+ * 対象の行を、条件で絞った索引の順に読む計画ではないか。表の本体は主キーのハッシュ (slot16) の順に並び、列が足りるので
+ * 本体の代わりに全部読む索引は索引の順に並ぶ。どちらも、SQLite が表を読む順 (主キーの順) ではない。
+ */
+function readsWholeTableOutOfOrder(plan: PhysicalPlan): boolean {
+  if ("input" in plan) return readsWholeTableOutOfOrder(plan.input);
+  if ("left" in plan) return readsWholeTableOutOfOrder(plan.left);
+  if (plan.kind === "coprocessor_scan") return readsWholeTableOutOfOrder(plan.fallbackPlan);
+  return plan.kind === "table_scan" || (plan.kind === "index_scan" && !plan.narrowed);
+}
+
+/**
+ * 更新する行 [主キー, …] を、対象の 1 行につき 1 つに減らし、主キーの順に並べる (SQLite が表を読む順)。
+ * - 書き換える順は結果に現れる。`SET pos = pos - 1` が途中で一意制約に当たるか、SET の副問い合わせが先に書き換わった行を
+ *   見るかが変わる。表の本体を読んだ順はハッシュの順なので、そのまま使うと SQLite で通る文が落ちる。
+ * - `UPDATE … FROM` で 1 行に複数の相手が当たるときは、最後の相手を使う (SQLite もどれか 1 つを使い、どれかは決めていない)。
+ */
+function distinctTargetsInKeyOrder(table: TableSchema, rows: readonly SqlValue[][]): SqlValue[][] {
+  const pk = table.pkColumns;
+  const byKey = new Map(rows.map((r) => [bytesToHex(encodeDataKeyForPk(table, r.slice(0, pk.length))), r]));
+  return [...byKey.values()].sort((a, b) => {
+    for (let i = 0; i < pk.length; i++) {
+      const c = compareValues(a[i]!, b[i]!, pk[i]!.collation);
+      if (c !== 0) return pk[i]!.dir === "DESC" ? -c : c;
+    }
+    return 0;
+  });
+}
 
 export async function executeUpdate(
   stmt: BoundUpdateStmt,
@@ -1178,6 +1235,7 @@ export async function executeUpdate(
     stmt.orderBy,
     stmt.limit,
     stmt.offset,
+    stmt.from && { from: stmt.from, values: stmt.assignments.map((a) => a.expr) },
   );
   const targetPhys = optimizeAndPlan(targetLogical, {
     ...optOptions,
@@ -1185,23 +1243,30 @@ export async function executeUpdate(
     nowMs,
     maxMemoryBytes: maxBytes,
   });
-  const matchedPks = await collectPlanRows(targetPhys, rt);
+  const matched = await collectPlanRows(targetPhys, rt);
+  const pkWidth = table.pkColumns.length;
+  const matchedPks =
+    stmt.from || (!stmt.orderBy && readsWholeTableOutOfOrder(targetPhys)) ? distinctTargetsInKeyOrder(table, matched) : matched;
+  /** 代入する値が計画の側で決まっている (UPDATE … FROM) なら、その行の値。 */
+  const plannedValues = (rowIdx: number) => (stmt.from ? matchedPks[rowIdx]!.slice(pkWidth) : undefined);
 
   // 2. 文単位 Savepoint の下で更新を適用
   const checkOrder = constraintCheckOrder(table, []);
   const neededSlots = collectNeededSlots(table, {
-    exprs: [...stmt.assignments.map((a) => a.expr), ...(stmt.returning?.exprs ?? [])],
+    exprs: [...(stmt.from ? [] : stmt.assignments.map((a) => a.expr)), ...(stmt.returning?.exprs ?? [])],
   });
   const replaceHydrateSlots = stmt.conflictAction === "REPLACE" ? collectNeededSlots(table) : [];
   const sp = txn.createSavepoint();
   const returned = makeReturnedCollector(maxBytes);
   let changes = 0;
-  const assignmentsHaveSubquery = stmt.assignments.some((a) => exprContainsSubquery(a.expr));
+  const assignmentsHaveSubquery = !stmt.from && stmt.assignments.some((a) => exprContainsSubquery(a.expr));
   const buildingUniqueIndexes = table.indexes.filter(mayHoldForeignEntry);
 
   const prefetchUpdateWindow = async (startIdx: number): Promise<number> => {
     const endIdx = Math.min(matchedPks.length, startIdx + DML_PREFETCH_ROW_WINDOW);
-    const winDataKeys = matchedPks.slice(startIdx, endIdx).map((pkVals) => encodeDataKeyForPk(table, pkVals));
+    const winDataKeys = matchedPks
+      .slice(startIdx, endIdx)
+      .map((r) => encodeDataKeyForPk(table, r.slice(0, pkWidth)));
     const rawValues = winDataKeys.length > 0 ? await txn.batchGet(winDataKeys, { recordReadSpan: false }) : [];
 
     const wave2Keys: Uint8Array[] = [];
@@ -1231,8 +1296,11 @@ export async function executeUpdate(
             if (ent && !ent.hasNull) pushWave2(ent.key);
           }
           const previewRaw: RawRowValue[] = [...oldRaw];
+          const planned = plannedValues(startIdx + i);
           for (let a = 0; a < stmt.assignments.length; a++) {
-            previewRaw[stmt.assignments[a]!.column.slotIndex] = evalExprSync(stmt.assignments[a]!.expr, oldSlots, ctx);
+            previewRaw[stmt.assignments[a]!.column.slotIndex] = planned
+              ? planned[a]!
+              : evalExprSync(stmt.assignments[a]!.expr, oldSlots, ctx);
           }
           if (!validateAndCoerceRow(table, previewRaw, stmt.conflictAction)) continue;
           const previewSlots = overlayHydrated(previewRaw, oldSlots);
@@ -1268,7 +1336,7 @@ export async function executeUpdate(
       if (matchedPks.length > 1 && rowIdx >= prefetchedUntil) {
         prefetchedUntil = await prefetchUpdateWindow(rowIdx);
       }
-      const pkVals = matchedPks[rowIdx]!;
+      const pkVals = matchedPks[rowIdx]!.slice(0, pkWidth);
       const dataKey = encodeDataKeyForPk(table, pkVals);
       // OR REPLACE 等で既に削除済みになっていないか確認し、最新の本体行を取得
       const stillThere = await txn.getPoint(dataKey);
@@ -1284,7 +1352,9 @@ export async function executeUpdate(
       const oldSlots = hydratedView(oldHydrated);
       const newRaw: RawRowValue[] = [...oldRaw];
 
-      await applyAssignmentsInPlace(stmt.assignments, oldSlots, newRaw, ctx);
+      const planned = plannedValues(rowIdx);
+      if (planned) stmt.assignments.forEach((a, i) => (newRaw[a.column.slotIndex] = planned[i]!));
+      else await applyAssignmentsInPlace(stmt.assignments, oldSlots, newRaw, ctx);
 
       if (!validateAndCoerceRow(table, newRaw, stmt.conflictAction)) {
         continue;

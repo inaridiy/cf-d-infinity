@@ -577,6 +577,11 @@ export interface BoundUpdateStmt {
   readonly table: TableSchema;
   readonly alias: string;
   readonly conflictAction: ConflictAction;
+  /**
+   * `UPDATE … FROM` の相手の表 (結合・副問い合わせを含む 1 つの計画)。あるとき、代入式と WHERE の列は
+   * [対象の物理スロット 0..S-1, 相手の列 S..] の順に並ぶ。RETURNING は対象の物理スロットだけを見る。
+   */
+  readonly from?: LogicalPlan;
   readonly assignments: readonly BoundAssignment[];
   readonly where?: BoundExpr;
   readonly orderBy?: readonly OrderByItem[];
@@ -847,12 +852,15 @@ export function derivedTableColumns(plan: LogicalPlan, alias: string | undefined
 }
 
 /**
- * スカラー副問い合わせ・IN (副問い合わせ) の右辺として見た第 1 列 (SQLite では最右の腕の結果式
- * `pSelect->pEList->a[0].pExpr` の親和性と照合)。
+ * スカラー副問い合わせ・IN (副問い合わせ) の右辺・行値の副問い合わせとして見た第 i 列 (SQLite では最右の腕の結果式
+ * `pSelect->pEList->a[i].pExpr` の親和性と照合)。
  */
-export function subqueryResultColumn(plan: LogicalPlan): { affinity: Affinity | null; collation: CollationInfo | null } {
+export function subqueryResultColumn(
+  plan: LogicalPlan,
+  i = 0,
+): { affinity: Affinity | null; collation: CollationInfo | null } {
   const arms = subqueryArms(plan);
-  const last = arms[arms.length - 1]![0]!;
+  const last = arms[arms.length - 1]![i]!;
   return { affinity: last.affinity, collation: last.collation };
 }
 

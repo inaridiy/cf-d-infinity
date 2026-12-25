@@ -353,13 +353,13 @@ describe("3-way placement equivalence oracle (SQLite vs 1-Region NoOpt vs 4-16 R
 
       expect(() =>
         env.oracle.run("INSERT INTO tup VALUES (9, 100, 99, 'bad') ON CONFLICT (u) DO UPDATE SET id = NULL"),
-      ).toThrow();
+      ).toThrow(/datatype mismatch/);
       await expect(
         env.engineSingle.run("INSERT INTO tup VALUES (9, 100, 99, 'bad') ON CONFLICT (u) DO UPDATE SET id = NULL"),
-      ).rejects.toThrow(ConstraintError);
+      ).rejects.toThrow(/datatype mismatch/);
       await expect(
         env.engineMulti.run("INSERT INTO tup VALUES (9, 100, 99, 'bad') ON CONFLICT (u) DO UPDATE SET id = NULL"),
-      ).rejects.toThrow(ConstraintError);
+      ).rejects.toThrow(/datatype mismatch/);
       await env.query3Way("SELECT id, u, v, tag FROM tup ORDER BY id");
 
       // ON CONFLICT DO UPDATE with excluded.* inside IS DISTINCT FROM, BETWEEN, IN, LIKE, subquery

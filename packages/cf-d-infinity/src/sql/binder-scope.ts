@@ -1165,6 +1165,45 @@ function rejectOuterOwnedAggregate(fnName: string, exprs: readonly BoundExpr[]):
   }
 }
 
+/** 括弧を全部外した中身 (副問い合わせと行値の括弧も外す)。 */
+function insideParens(node: Node): Node {
+  let cur = node;
+  while (cur.type === "paren_expr") cur = cur.expr;
+  return cur;
+}
+
+const isSelectNode = (node: Node): boolean => node.type === "select_stmt" || node.type === "compound_select_stmt";
+
+/** 書かれた行値 `(x, y, …)` の項。1 項だけの括弧と、行値でない式は null。 */
+export function rowValueItems(node: Node): Node[] | null {
+  if (node.type !== "paren_expr") return null;
+  const inner = insideParens(node);
+  return inner.type === "list_expr" ? (inner.items as Node[]) : null;
+}
+
+/** 行値として読んだ式の各列。`(x, y)` はその項、`(SELECT x, y …)` は副問い合わせの各列、それ以外は 1 列の式。 */
+export function bindRowOperand(node: Node, scope: BindScope, state: BindState, opts: BindExprOptions): BoundExpr[] {
+  const items = rowValueItems(node);
+  if (items) return items.map((it) => bindExpr(it, scope, state, opts));
+  if (node.type === "paren_expr") {
+    const inner = insideParens(node);
+    if (isSelectNode(inner)) {
+      const query = state.hooks.bindQueryNode(inner, state, [scope, ...scope.outerScopes]);
+      if (query.schema.length > 1) {
+        const correlated = planHasOuterRef(query);
+        return query.schema.map((_, column) => ({
+          kind: "scalar_subquery",
+          query,
+          correlated,
+          outputAffinity: subqueryResultColumn(query, column).affinity,
+          column,
+        }));
+      }
+    }
+  }
+  return [bindExpr(node, scope, state, opts)];
+}
+
 function bindScalarSubquery(selectNode: Node, scope: BindScope, state: BindState): BoundExpr {
   const subPlan = state.hooks.bindQueryNode(selectNode, state, [scope, ...scope.outerScopes]);
   if (subPlan.schema.length !== 1) {

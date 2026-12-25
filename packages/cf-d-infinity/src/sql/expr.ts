@@ -612,7 +612,7 @@ export async function evalExprAsync(
         expr.correlated,
       );
       if (rows.length === 0) return null;
-      return rows[0]![0] ?? null;
+      return rows[0]![expr.column ?? 0] ?? null;
     }
 
     case "exists_subquery": {
