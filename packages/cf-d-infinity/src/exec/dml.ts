@@ -1186,7 +1186,7 @@ export async function executeInsert(
   /** この文を本体に持つ、動いている TRIGGER の名前。 */
   active: readonly string[] = [],
 ): Promise<DmlResult> {
-  if (stmt.table.fts?.content || stmt.ftsHidden) return executeFtsInsert(stmt, txn, params, optOptions, nowMs);
+  if (stmt.table.fts?.content || stmt.ftsHidden) return executeFtsInsert(stmt, txn, params, optOptions, nowMs, active.length > 0);
   const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   const rt: ExecRuntime = {
     txn,

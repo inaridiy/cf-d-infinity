@@ -337,7 +337,7 @@ valid, so it can miss another Worker's DDL for as long as the lease lasts; `Dinf
 newest catalog.
 
 Differences from SQLite: `rootpage` is only a distinct positive number (D∞ has no pages); there is no
-`sqlite_sequence` table and no rows for FTS5 shadow tables; a table created before the catalog stored the text shows a
+`sqlite_sequence` table (a statement that names it is refused) and there are no rows for FTS5 shadow tables; a table created before the catalog stored the text shows a
 statement rebuilt from its definition.
 
 A `PRAGMA` is one of three kinds. A real answer comes from the catalog and matches SQLite's columns and values. An
@@ -423,16 +423,20 @@ nothing, when the index is larger than the 32 MiB operator limit; that is about 
 one entry for each distinct term. For a larger table, run `'delete-all'` and then insert the rows in ranges, each in its
 own transaction: `INSERT INTO f(rowid, a, b) SELECT id, a, b FROM t WHERE id > ? AND id <= ?`.
 
-The options `contentless_unindexed=1`, `locale=1` and `tokendata=1` are refused, and so is `RETURNING` on a command.
+`'rebuild'` and `'delete-all'` are refused inside a trigger: the statement that fired it would go on writing to the old
+index. `CREATE TRIGGER` refuses a constant command, and the firing statement refuses one that is computed.
+
+The options `prefix`, `columnsize`, `detail`, `contentless_unindexed=1`, `locale=1` and `tokendata=1` are refused, and so
+are the functions `snippet()` and `highlight()`, a change of the `rank` configuration, and `RETURNING` on a command.
 
 Intentional SQLite differences (none depends on placement): (1) `ALTER TABLE <fts> RENAME TO <col>`
 when `<col>` matches an existing column is rejected up front with `vtable constructor failed` rather than succeeding and
 breaking subsequent queries; (2) `bm25()` scores only phrases in matching subtrees, so it does not reproduce SQLite's
 `fts5ExprPopulatePoslists` residue when an unmatched `NEAR(...)` appears under `OR`/`NOT` or when `NOT` has an empty
 left-hand side; (3) `Math.log` vs C `log()` can differ by up to `~2.2e-16` relative error (D∞ stays bit-identical
-across Region counts); and (4) when a statement removes values that were never indexed, SQLite's `database disk image is
+across Region counts); (4) when a statement removes values that were never indexed, SQLite's `database disk image is
 malformed` comes when the totals of the whole table fall below zero, while D∞ looks at those totals only when the counter
-of that row's stripe does.
+of that row's stripe does; and (5) `RETURNING rowid` of a rowid that the table chose gives that rowid, not SQLite's `-1`.
 
 ## Known differences from SQLite
 
@@ -454,6 +458,12 @@ Where SQL leaves the choice of a row open, SQLite takes the first one its plan h
 - A scalar subquery without `ORDER BY` that matches several rows returns one of them.
 - `INSERT … SELECT` without `ORDER BY` gives automatic rowids in the order of the source table's primary key, or of the
   index that narrows it. SQLite sometimes reads a covering index instead.
+
+A window `sum()` of integers fails with `integer overflow` when the sum of a frame does not fit in 64 bits. SQLite also
+fails when only its running sum does not fit, for example on rows it passes before the first frame starts.
+
+When `(a, b) IN (…)` finds no equal row and the right side brings its own collation (`COLLATE`, or a column), SQLite
+decides between 0 and `NULL` with the left side's collation. D∞ uses the collation of the comparison for both.
 
 `UPDATE t SET n = (SELECT r FROM numbered WHERE numbered.id = t.id)`, where `numbered` is a derived table or CTE with a
 window function, an aggregate, `DISTINCT` or `LIMIT` over `t`, computes `numbered` once, before the first row changes.

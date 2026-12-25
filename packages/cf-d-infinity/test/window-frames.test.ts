@@ -102,4 +102,32 @@ describe("窓の枠", () => {
         }
         await w.check("ROLLBACK");
       }));
+
+  // SQLite の sum() は、枠に入る行を足し、出た行を引く。実数が一度でも混じると、枠を出た後も実数で数える。整数だけの和が途中で
+  // 桁あふれすると、枠の中の和が収まっていても誤りになる。D∞ は枠の中の和だけを見るので、大きい整数は、途中の和が枠の和を超えない
+  // 形だけで比べる。nth_value の番号は、EXCLUDE のある枠では、枠に行があるときだけ調べる。
+  for (const seed of seedRange(16))
+    it(`大きい整数と実数の混ざる枠、行で変わる nth_value の番号 seed ${seed}`, () =>
+      world(seed, async (w) => {
+        const rng = new SeededRng(seed * 53 + 11);
+        const pick = <T>(xs: readonly T[]) => xs[rng.int(0, xs.length)]!;
+        for (let round = 0; round < 8; round++) {
+          await w.checkAll(["DROP TABLE IF EXISTS t", "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, o INTEGER, v, k)"]);
+          const big = rng.int(0, 2) === 1;
+          const v = () => pick(["1", "2", "NULL", "'3'", ...(big ? ["9223372036854775807", "4611686018427387904"] : ["-4"]), ...(round % 2 ? ["1.5", "0.25", "'x'"] : [])]);
+          const k = () => pick(["1", "1", "2", "3", ...(round % 4 > 1 ? ["0", "NULL", "'2'", "1.5", "2.0"] : [])]);
+          await w.check(`INSERT INTO t (g, o, v, k) VALUES ${Array.from({ length: rng.int(3, 8) }, () => `(${rng.int(0, 2)}, ${rng.int(0, 5)}, ${v()}, ${k()})`).join(", ")}`);
+          for (let i = 0; i < 12; i++) {
+            const f = pick(["sum(v)", "sum(v)", "sum(v)", "sum(v) FILTER (WHERE id <> 2)", "avg(v)", "total(v)", "nth_value(id, k)", "nth_value(id, 0)", "nth_value(id, 2)"]);
+            const plain = big && !f.startsWith("nth");
+            const units = pick(["ROWS", "ROWS", "GROUPS", ...(plain ? [] : ["RANGE"])]);
+            const byId = plain || units === "ROWS" || f.startsWith("nth");
+            const start = () => pick(["UNBOUNDED PRECEDING", "1 PRECEDING", "2 PRECEDING", "CURRENT ROW", ...(plain ? [] : ["1 FOLLOWING", "2 FOLLOWING"])]);
+            const end = () => pick(["1 PRECEDING", "2 PRECEDING", "CURRENT ROW", "1 FOLLOWING", "2 FOLLOWING", ...(plain ? [] : ["UNBOUNDED FOLLOWING"])]);
+            const exclude = pick(["", "", "", " EXCLUDE NO OTHERS", " EXCLUDE CURRENT ROW", " EXCLUDE GROUP", " EXCLUDE TIES"]);
+            const order = byId && units === "RANGE" ? "id" : `o${byId ? ", id" : ""}`;
+            await w.check(`SELECT id, ${f} OVER (${pick(["", "PARTITION BY g "])}ORDER BY ${order} ${units} BETWEEN ${start()} AND ${end()}${exclude}) AS r FROM t ORDER BY id`);
+          }
+        }
+      }));
 });
