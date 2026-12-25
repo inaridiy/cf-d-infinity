@@ -353,13 +353,13 @@ Regions in the simulator. Not measured on Cloudflare.
   and 47 MB while exporting and did not grow from 10 MB to 1 GB; it did not grow across restore tasks either.
 - **Local workerd, one Region.** 10 MB: backup 0.15 s (0.5 s with the first `.sst`), restore 0.2 s. 100 MB: 1.2 s
   (3.4 s), restore 1.6 s. 1 GB: 21.7 s (54.8 s), restore 28.4 s into two Regions. In the 1 GB run the single Region's
-  first `.sst` took more than 2,000 outgoing requests in one task, which production would refuse (see below).
+  first `.sst` took more than 2,000 outgoing requests in one task, which the Workers Free plan would refuse (see below).
 
 Where a platform limit stops it, and what happens then:
 
 | Limit | When it is reached | What happens |
 |---|---|---|
-| Outgoing requests of one invocation (1,000; the value the R2 collector already assumes) | A task that must first build the `.sst` of a Region above roughly 450 MB: the build alone takes two requests per MiB (measured: 602 R2 requests and 271 Region RPCs for a 250 MB Region). Local workerd does not enforce the limit, so this was not observed. Distributed queries and Splits build the `.sst` the same way and meet the same bound | The task fails and is retried five times; `backup()` then throws. No manifest is written, the parts stay as an `incomplete` backup, and the pins expire. Keep Regions small, or let the Region's own maintenance write the `.sst` first |
+| Outgoing requests of one invocation (Workers Paid: 10,000, configurable with `limits.subrequests`; Workers Free: 1,000 to Cloudflare services) | A task that must first build the `.sst` of a large Region: the build alone takes two requests per MiB (measured: 602 R2 requests and 271 Region RPCs for a 250 MB Region), so a Region above roughly 4.5 GB on the paid plan and 450 MB on the free plan. Local workerd does not enforce the limit, so this was not observed. Distributed queries and Splits build the `.sst` the same way and meet the same bound | The task fails and is retried five times; `backup()` then throws. No manifest is written, the parts stay as an `incomplete` backup, and the pins expire. Keep Regions small, or raise the limit |
 | Outgoing requests of the driver | Three per Region plus one per task: about 20 for 1 GB in four Regions | Not reached below hundreds of gigabytes |
 | Wall time of the caller (15 minutes for a Cron Trigger) | The backup runs inside the caller's call | The call ends without a manifest. The next `backup(id)` starts over from the beginning, with a new `T` |
 | Durable Object RPC payload (32 MiB) | Parts are about 4 MiB; a row larger than that is a part of its own (a TOAST chunk is at most 512 KiB) | Not reached |
