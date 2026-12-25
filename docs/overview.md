@@ -492,6 +492,10 @@ loses a type. SQLite gives `excluded.a` the affinity of another column, or none,
 turns a `REAL` generated column that holds a whole number into an `INTEGER` when another expression copies it. D∞ keeps
 the declared affinity in both cases.
 
+SQLite computes a `VIRTUAL` column when an expression reads it. D∞ computes the ones a query uses for every row, before it
+evaluates `WHERE`. So if a `VIRTUAL` column was added to a table with rows it cannot be computed for, `WHERE json_valid(a) AND
+x = 3` fails on such a row, where SQLite skips it. Put the guard in the column: `x AS (CASE WHEN json_valid(a) THEN … END)`.
+
 ## Platform facts this relies on
 
 These numbers come from Cloudflare's documentation or were measured on local workerd. Checked on the dates given; the
