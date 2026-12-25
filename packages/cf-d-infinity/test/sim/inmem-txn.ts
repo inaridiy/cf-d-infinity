@@ -65,6 +65,7 @@ import { decodeFullRawTableRow, encodeIndexKeyAndPayload, sharesRowSpace } from 
 import { matchesDataHeader, runV2Coprocessor } from "../../src/exec/coprocessor";
 import { isStillBound } from "../../src/sql/bound-table";
 import type { V2CoprocessorPlan } from "../../src/sql/plan";
+import { stagedOpsIn } from "../../src/txn/staged-ops";
 import { SeededRng } from "./virtual-runtime";
 import { spansFromCuts, tableSlotCuts } from "./region-cuts";
 
@@ -1084,6 +1085,12 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
 
   hasStagedWrites(): boolean {
     return this.writeLog.length > 0;
+  }
+
+  stagedWritesIn(spans: readonly KeySpan[], max = Infinity): readonly WriteOp[] | null {
+    const latest = new Map<string, WriteOp>();
+    for (const op of this.writeLog) latest.set(keyToHex(op.key), op);
+    return stagedOpsIn(latest.values(), normalizeKeySpans(spans), max);
   }
 
   hasStagedWritesIn(spans: readonly KeySpan[]): boolean {

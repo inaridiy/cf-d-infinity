@@ -144,16 +144,6 @@ export const PENDING: Record<string, string> = {
     "(当たりの多い列の等値より、ORDER BY の順に読めて範囲で絞れる索引)。再現は test/open/cost-index-access.test.ts",
 };
 const known = (cause: string) => cause in KNOWN || cause in PENDING || ("other:*" in PENDING && cause.startsWith("other:"));
-/**
- * 取引の中でだけ費用が増える、直していない形。
- * - 行ごとの副問い合わせの評価が直列に並ぶ形。費用は増えないが、往復が外側の行の数だけ続く。
- * - key-order-own-writes: 主キーの範囲と順を slot ごとに読む文 (test/pk-order.test.ts) は、取引が同じ範囲に書いた後は
- *   Coprocessor を使えず、Worker が自分で読んで自分の書込を重ねる。行の鍵が主キーの表は表を、主キーを宣言した rowid の表は
- *   範囲に当たる主キーの項目を、全部読む (上位 n 件で止まれない)。再現は test/open/key-order-own-writes.test.ts。
- * - order-ties: 索引の順に読んで LIMIT で止まる文も同じ。取引が索引の同じ範囲に書いた後は、Worker が索引を読み切る
- *   (seed 173: 単独 8 行が、取引の中で 208 行)。上限の検査は test/open/reads-after-own-writes.test.ts。
- */
-const KNOWN_TXN = new Set(["correlated-range", "other:subquery", "other:sub-in-select", "other:sub-in-set", "key-order-own-writes", "order-ties"]);
 /** D∞ の計画が、表の行か、宣言した主キーの項目を、slot ごとの区間 (slot の数である 64 以上の区間) で読むか。 */
 const readsSlotRuns = (plan: string) => /CoprocessorScan\((tbl|idx):.*spans=(6[4-9]|[7-9]\d|\d{3,})\)/.test(plan);
 
@@ -447,7 +437,8 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
 /** 落とす検出: 答えの違い・拒否と、既知でない原因の費用。 */
 export function failures(report: SeedReport): Finding[] {
   return report.findings.filter(
-    (f) => f.kind === "answer" || f.kind === "refused" || f.kind === "held-over" || f.kind === "txn-answer" || !(known(f.cause) || (f.kind === "txn-cost" && KNOWN_TXN.has(f.cause))),
+    // 取引の中でだけ費用が増える形は、原因が既知でも落とす: 取引が書いた後の読取は、書いた鍵を Region に除かせて読む。
+    (f) => f.kind === "answer" || f.kind === "refused" || f.kind === "held-over" || f.kind === "txn-answer" || f.kind === "txn-cost" || !known(f.cause),
   );
 }
 
@@ -547,6 +538,24 @@ export const EXCLUDE_BYTES_CAP = 256 << 10;
  * 流し方: 生成した文のうち、単独で SQLite と同じ答えを返す SELECT を集める。取引を開き、生成した INSERT・UPDATE・DELETE を
  * それぞれ 2 つまで流してから、集めた SELECT を順に流して測る。確定し、同じ SELECT を単独で流して測る。
  */
+/**
+ * 取引が書いた後の読取で、単独のときより費用が増える、直していない形。答えは同じ。再現は test/open/own-writes-early-stop.test.ts。
+ * 取引の書いた行は、Region の答えの後に足す。集約と上位 n 件は、それで費用が変わらない。途中で止まる走査では、足す位置で変わる。
+ */
+export const KNOWN_OWN_WRITES: Record<string, string> = {
+  "stops-early":
+    "並びを決めずに途中で止まる文 (EXISTS、ORDER BY のない LIMIT) で、当たる行が取引の書いた行だけのとき、Region の行を全部読んでから当たる",
+  "stream-order":
+    "索引の順に流して Worker が上位 n 件で止める走査 (上位 n 件を Region に任せていない) は、取引が索引の項目を書いた後、Worker が索引を自分で読む",
+};
+/** 文が、並びを決めずに途中で止まるか。 */
+const stopsEarly = (sql: string) => /^SELECT EXISTS \(/.test(sql) || (/ LIMIT \d+( OFFSET \d+)?$/.test(sql) && !/ ORDER BY [^()]*$/.test(sql));
+/** D∞ の計画が、並んだ入力を当てにする上位 n 件の下で、上位 n 件を任せていない Coprocessor の走査を流すか。 */
+const streamsInOrder = (plan: string) => {
+  const scan = /TopN\([^)]*presorted\)[\s\S]*?CoprocessorScan\(([^\n]*)\)/.exec(plan);
+  return scan !== null && !scan[1]!.includes("topN(");
+};
+
 export async function runOwnWrites(seed: number, options: { statements?: number; rows?: number } = {}): Promise<{ findings: OwnWriteFinding[]; selects: number; staged: number }> {
   const statements = options.statements ?? 80;
   const schema = generateSchema(new Draws(new SeededRng(seed)));
@@ -589,7 +598,9 @@ export async function runOwnWrites(seed: number, options: { statements?: number;
       const got = inside[i]!;
       const alone = await bed.measure(stmt.sql, "auto");
       if ("error" in alone.outcome || "error" in got.outcome) continue;
-      const where = { cause: readsSlotRuns(await bed.explain(stmt.sql)) ? "key-order-own-writes" : causeOf(stmt, plan), sql: stmt.sql };
+      const explained = await bed.explain(stmt.sql);
+      const cause = /\bscan×/.test(got.methods) && streamsInOrder(explained) ? "stream-order" : stopsEarly(stmt.sql) ? "stops-early" : readsSlotRuns(explained) ? "key-order-own-writes" : causeOf(stmt, plan);
+      const where = { cause, sql: stmt.sql };
       const numbers = `読む行 単独 ${alone.rows} → 取引 ${got.rows}、RPC ${alone.rpcs} (${alone.methods}) → ${got.rpcs} (${got.methods})、書いた鍵 ${staged.keys}`;
       if (got.rows > alone.rows + staged.keys) findings.push({ kind: "rows", ...where, detail: numbers });
       if (got.rpcs > alone.rpcs) findings.push({ kind: "rpcs", ...where, detail: numbers });

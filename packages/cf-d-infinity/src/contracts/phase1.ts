@@ -409,6 +409,13 @@ export interface CoprocessorPlanBase {
    * 指定があれば、先読みをせず、ページを 4 倍ずつ大きくしながら読む。読み過ぎを最初のページまでに抑える。
    */
   readonly pageRows?: number;
+  /**
+   * 読み飛ばす鍵 (昇順)。取引がまだ確定していない書込を持つ鍵で、Region はそのキーの行や索引の項目を、無いものとして
+   * 走査・条件・集約・上位 n 件を計算する。その鍵の今の値 (書いた値か、削除) は Worker が知っていて、Region の答えに足す。
+   * Region が読んだことになるのは、今までどおり走査の区間である: 除いた鍵の下の値は使わないが、区間には入っている。
+   * 一覧は、要求を送る Region の区間に入る鍵だけにし、合わせて 4,096 鍵・256 KiB まで (operators.ts の EXCLUDE_*)。
+   */
+  readonly excludeKeys?: readonly Uint8Array[];
 }
 
 export interface CoprocessorExecResult {
@@ -564,6 +571,12 @@ export interface TxnHandle {
    * Coprocessor 押し下げ可否の細粒度判定に使用する (無関係な表への書込で他表の押し下げを阻害しない)。
    */
   hasStagedWritesIn(spans: readonly KeySpan[]): boolean;
+  /**
+   * 自身の未確定書込バッファのうち、`spans` のどれかに入るキーへの最後の変更 (キーの昇順)。max を渡すと、それを超える数が
+   * あった時点で null を返す (呼ぶ側は、書込を Region に除かせるのをやめて、自分で読んで重ねる)。
+   * 持たない実装 (スナップショットを読む分散問い合わせ) では、呼ぶ側は hasStagedWritesIn だけで決める。
+   */
+  stagedWritesIn?(spans: readonly KeySpan[], max?: number): readonly WriteOp[] | null;
   /**
    * `recordReadSpan: false` で読んだ範囲のうち、答えを決めた区間を読取集合に載せる (確定のときに検証される)。
    * 読取集合を持たない実装 (スナップショットを読む分散問い合わせなど) は持たなくてよい。

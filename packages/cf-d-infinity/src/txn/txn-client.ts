@@ -60,6 +60,7 @@ import type { AdvisoryLockHint } from "../region/volatile-lock";
 import { sleep, type Runtime } from "../runtime";
 import { MAX_REGION_COMMIT_BYTES, MAX_SINGLE_KV_OP_BYTES } from "../storage/backend";
 import { encodedWriteOpBytes, inSpan as contains } from "../storage/mvcc-store";
+import { stagedOpsIn } from "./staged-ops";
 import { sqlInt } from "../value";
 import {
   assertReroutable,
@@ -940,6 +941,9 @@ class DistributedTxnHandle implements TxnHandle {
   }
   hasStagedWritesIn(spans: readonly KeySpan[]) {
     return this.writes.some((op) => spans.some((s) => contains(s, op.key)));
+  }
+  stagedWritesIn(spans: readonly KeySpan[], max = Infinity): readonly WriteOp[] | null {
+    return stagedOpsIn(this.lastWrite.values(), spans, max);
   }
   newBlobId(): Uint8Array {
     return uuidToBytes16(this.services.runtime.uuid());

@@ -11,6 +11,7 @@
 import { canEvalOnRegion } from "../sql/connection-funcs";
 import {
   DEFAULT_BATCH_SIZE,
+  compact,
   emptyBatch,
   estimateBytes,
   fromRows,
@@ -32,6 +33,7 @@ import {
   encodeDataRowKey,
   encodeDataSlotPrefix,
   encodeKeyTuple,
+  isOverflowKey,
   encodeKeyValue,
   nextKeyAfter,
   prefixEnd,
@@ -536,10 +538,15 @@ async function* streamIndexDataKeys(
   }
   if (spans.length === 0) return;
 
-  if (!follow && !rt.optOptions?.disableOptimizations && !rt.txn.hasStagedWritesIn(spans)) {
+  // 取引が索引の項目を書いていても、Region には書いた項目を除かせて読ませ、書いた項目を索引の順に挟む (ownWritesIn)。
+  const own: OwnWrites =
+    follow || rt.optOptions?.disableOptimizations
+      ? "worker"
+      : ownWritesIn(rt.txn, spans, !exactHeaderMatched && sharesRowSpace(index) ? { tableId: table.tableId, kind: index.indexId } : undefined);
+  if (own !== "worker") {
     const coproPlan: V2CoprocessorPlan = {
       kind: "v2_scan",
-      outputTypes: ["blob"],
+      outputTypes: own === null ? ["blob"] : ["blob", "blob"],
       scanKind: "index_keys",
       table,
       index,
@@ -547,21 +554,37 @@ async function* streamIndexDataKeys(
       outputSlots: [],
       reverse,
       ...(exactLimit !== undefined ? { limit: exactLimit } : pageRows !== undefined ? { pageRows } : {}),
+      // 書いた項目を挟む位置を決めるために、Region が返す項目のキーも受け取る。
+      ...(own === null ? {} : { withEntryKey: true }),
       maxMemoryBytes: rt.maxMemoryBytes,
       params: rt.params,
       nowMs: rt.nowMs,
     };
-    for await (const batch of rt.txn.execCoprocessor(spans, () => coproPlan)) {
+    // 書いた項目 (削除を除く) を、読む順に並べたもの。Region の項目より手前のものから、順に挟む。
+    const mine = own === null ? [] : reverse ? [...own.puts].reverse() : own.puts;
+    let at = 0;
+    const before = (entryKey: Uint8Array) => (reverse ? compareBytes(mine[at]!.key, entryKey) > 0 : compareBytes(mine[at]!.key, entryKey) < 0);
+    const planFor = own === null ? () => coproPlan : (region: KeySpan) => ({ ...coproPlan, excludeKeys: excludedIn(own.exclude, region) });
+    for await (const batch of rt.txn.execCoprocessor(spans, planFor)) {
       const col = batch.columns[0];
       if (!col) continue;
+      const entryCol = batch.columns[1];
       const sel = batch.selection;
       for (let r = 0; r < batch.rowCount; r++) {
         const v = getColumnValue(col, sel ? sel[r]! : r);
-        if (v && v.tag === "blob") {
-          yield v.value;
+        if (!v || v.tag !== "blob") continue;
+        const entryKey = entryCol ? getColumnValue(entryCol, sel ? sel[r]! : r) : null;
+        while (at < mine.length && entryKey?.tag === "blob" && before(entryKey.value)) {
+          yield buildDataRowKeyFromIndexEntry(mine[at++]!, table, index);
           if (remaining !== undefined && --remaining <= 0) return;
         }
+        yield v.value;
+        if (remaining !== undefined && --remaining <= 0) return;
       }
+    }
+    for (; at < mine.length; at++) {
+      yield buildDataRowKeyFromIndexEntry(mine[at]!, table, index);
+      if (remaining !== undefined && --remaining <= 0) return;
     }
     return;
   }
@@ -708,10 +731,89 @@ function scanOfFallback(plan: PhysicalPlan): Extract<PhysicalPlan, { kind: "tabl
   }
 }
 
+/** 取引が書いた鍵を Region に除かせる走査の上限 (鍵の数と、鍵の大きさの合計)。超えれば、Worker が自分で読んで書込を重ねる。 */
+export const EXCLUDE_MAX_KEYS = 4_096;
+export const EXCLUDE_MAX_BYTES = 256 * 1024;
+
+/**
+ * 取引の確定していない書込が、Coprocessor の走査に掛かるときの読み方。
+ * - null: 掛からない。そのまま Region に読ませる。
+ * - "worker": Worker が自分で区間を読んで書込を重ねる (`fallbackPlan`)。条件も集約も上位 n 件も Worker が行を受け取って評価する。
+ * - exclude と puts: Region には書いた鍵 (exclude) を無いものとして読ませ、Worker が書いた値 (puts。削除は入らない) に同じ
+ *   条件と式を当てて、Region の答えに足す。Region の仕事 (条件、集約、上位 n 件、LIMIT で止まること) は変わらない。
+ */
+type OwnWrites = null | "worker" | { readonly exclude: readonly Uint8Array[]; readonly puts: readonly KvEntry[] };
+
+/**
+ * 不変条件: 取引は、自分の書込を読む (Read-Your-Own-Writes)。書いた鍵の値は Worker だけが知っているので、その鍵については
+ * Region の値を使わない。持ち場は、Coprocessor の走査を開く所 (CoprocessorScanOperator と、その上の集約・上位 n 件)。
+ *
+ * Region に除かせるのは、上限 (EXCLUDE_MAX_KEYS、EXCLUDE_MAX_BYTES) に収まるときだけ。索引の順に読んで途中で止まる走査で、
+ * 上位 n 件を Region に任せていないもの (fallbackPlan の走査が topKHint を持つ) は、Worker が書込を重ねて順に読めば同じように
+ * 止まれるので、そのままにする: Region の答えに後から行を足すと、順が崩れて止まれなくなる。
+ * 読取集合は変わらない: 走査の区間 (か、上の上位 n 件が決めた範囲) が載る。除いた鍵は区間の中にあるが、その値は使っていない。
+ */
+function ownWritesUnder(plan: Extract<PhysicalPlan, { kind: "coprocessor_scan" }>, txn: TxnHandle): OwnWrites {
+  if (!txn.hasStagedWritesIn(plan.spans)) return null;
+  const cp = plan.coprocessorPlan;
+  const scan = scanOfFallback(plan.fallbackPlan);
+  if (scan === null) return "worker";
+  if (cp.topN === undefined && cp.partialAgg === undefined && scan.kind === "index_scan" && scan.topKHint !== undefined) return "worker";
+  const kind = cp.exactHeaderMatched ? undefined : cp.scanKind === "table" ? 0 : cp.index && sharesRowSpace(cp.index) ? cp.index.indexId : undefined;
+  return ownWritesIn(txn, plan.spans, kind === undefined ? undefined : { tableId: cp.table.tableId, kind });
+}
+
+/**
+ * 取引の確定していない書込のうち、区間 spans の走査が読むキーに掛かるもの (OwnWrites)。only は、表の区間の全部を読む走査の
+ * 読みたい kind: 同じ区間に並ぶ、ほかの kind (行を読むなら索引の項目) への書込は、走査に関わらない。TOAST のチャンクは行の値が
+ * 指すもので、走査は読まない。
+ */
+function ownWritesIn(txn: TxnHandle, spans: readonly KeySpan[], only?: { readonly tableId: number; readonly kind: number }): OwnWrites {
+  if (!txn.hasStagedWritesIn(spans)) return null;
+  const ops = txn.stagedWritesIn?.(spans, 8 * EXCLUDE_MAX_KEYS);
+  if (!ops) return "worker";
+  const mine = ops.filter((op) => !isOverflowKey(op.key) && (only === undefined || matchesDataHeader(op.key, only.tableId, only.kind)));
+  if (mine.length === 0) return null;
+  if (mine.length > EXCLUDE_MAX_KEYS || mine.reduce((n, op) => n + op.key.length, 0) > EXCLUDE_MAX_BYTES) return "worker";
+  return { exclude: mine.map((op) => op.key), puts: mine.filter((op) => op.kind === "put") };
+}
+
+/** 除く鍵 exclude (昇順) のうち、Region の区間に入るもの。要求には、その Region が読みうる鍵だけを載せる。 */
+const excludedIn = (exclude: readonly Uint8Array[], region: KeySpan): Uint8Array[] =>
+  exclude.filter((key) => compareBytes(key, region.startKey) >= 0 && compareBytes(key, region.endKey) < 0);
+
+/**
+ * 取引が書いた値 (puts。キーの昇順) だけを走査が返す、取引の見え方。Worker が自分で読む計画 (`fallbackPlan`) をこの上で流すと、
+ * 書いた行に、Region と同じ条件と式を当てた行が出る。走査の他 (TOAST のチャンクの点読取など) は、元の取引がそのまま答える。
+ * 読取集合には何も載せない: 区間は、Region に送った走査が載せる。
+ */
+function ownWritesOnly(txn: TxnHandle, puts: readonly KvEntry[]): TxnHandle {
+  const scan = async function* (spans: readonly KeySpan[], opts?: { reverse?: boolean; limit?: number }): AsyncIterable<KvEntry> {
+    let left = opts?.limit ?? Infinity;
+    const ordered = opts?.reverse ? [...spans].reverse() : spans;
+    for (const span of ordered) {
+      const inside = puts.filter((e) => compareBytes(e.key, span.startKey) >= 0 && compareBytes(e.key, span.endKey) < 0);
+      for (const entry of opts?.reverse ? inside.reverse() : inside) {
+        if (left-- <= 0) return;
+        yield entry;
+      }
+    }
+  };
+  return new Proxy(txn, {
+    get(target, prop) {
+      if (prop === "scanKv") return (span: KeySpan, opts?: { reverse?: boolean; limit?: number }) => scan([span], opts);
+      if (prop === "scanKvSpans") return scan;
+      const value: unknown = Reflect.get(target, prop, target);
+      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+    },
+  });
+}
+
 /**
  * Coprocessor 押し下げをバイパスして Worker 側 `fallbackPlan` へ切替えるべきか (RYOW / 点読取)。
  * Region の境目が slot の途中にあっても押し下げる: 行とその TOAST のチャンクは、必ず同じ Region にある。
  *
+ * 取引の書込が走査に掛かっても、Region に書いた鍵を除かせて読めるなら、押し下げたままにする (ownWritesUnder)。
  * 書ける取引の中で、走査がキーを数個の点で読めるなら、Region に計画を送らず、Worker が点読取で読む (pointKeysOfScan)。読む行は
  * 同じで、RPC も増えない。ただし 64 KiB を超える値 (TOAST) を持つ行は、値を取りに行く往復が 1 つ増える。
  * 区間は Worker が読む側の走査のもので判定する (Coprocessor に渡す区間は、slot ごとに分けた別のものでありうる)。
@@ -719,17 +821,32 @@ function scanOfFallback(plan: PhysicalPlan): Extract<PhysicalPlan, { kind: "tabl
 function shouldBypassCoprocessor(
   plan: Extract<PhysicalPlan, { kind: "coprocessor_scan" }>,
   txn: TxnHandle,
+  own: OwnWrites = ownWritesUnder(plan, txn),
 ): boolean {
-  if (txn.hasStagedWritesIn(plan.spans)) return true;
+  if (own === "worker") return true;
   // 書かない取引 (autocommit の SELECT) では、読んだ値を後で使う文がない。Region に任せれば、大きい値 (TOAST) も同じ往復で組み立てる。
   if (txn.readOnly) return false;
   const scan = scanOfFallback(plan.fallbackPlan);
   return scan !== null && pointKeysOfScan(scan) !== null;
 }
 
+/** 計画 (条件と射影を通して) の下の Coprocessor の走査が、Region の答えの後ろに、取引の書いた行を足すか。 */
+function addsOwnWrites(plan: PhysicalPlan, txn: TxnHandle): boolean {
+  for (let p = plan; ; p = p.input) {
+    if (p.kind === "coprocessor_scan") {
+      const own = ownWritesUnder(p, txn);
+      return own !== null && own !== "worker" && own.puts.length > 0 && !shouldBypassCoprocessor(p, txn, own);
+    }
+    if (p.kind !== "filter" && p.kind !== "project") return false;
+  }
+}
+
 class CoprocessorScanOperator implements BatchOperator {
   private iter: AsyncIterator<Batch> | null = null;
   private fallbackOp: BatchOperator | null = null;
+  /** 取引が書いた値のうち、Region の答えの後に足すもの (まだ足していなければ)。 */
+  private mine: readonly KvEntry[] | null = null;
+  private mineOp: BatchOperator | null = null;
 
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "coprocessor_scan" }>,
@@ -737,7 +854,8 @@ class CoprocessorScanOperator implements BatchOperator {
   ) {}
 
   async open(): Promise<void> {
-    if (shouldBypassCoprocessor(this.plan, this.rt.txn)) {
+    const own = ownWritesUnder(this.plan, this.rt.txn);
+    if (shouldBypassCoprocessor(this.plan, this.rt.txn, own)) {
       this.fallbackOp = buildOperator(this.plan.fallbackPlan, this.rt);
       await this.fallbackOp.open();
       return;
@@ -748,9 +866,13 @@ class CoprocessorScanOperator implements BatchOperator {
       nowMs: this.rt.nowMs,
       maxMemoryBytes: this.rt.maxMemoryBytes ?? this.plan.coprocessorPlan.maxMemoryBytes,
     };
+    const exclude = own === null || own === "worker" ? null : own.exclude;
+    this.mine = own === null || own === "worker" || own.puts.length === 0 ? null : own.puts;
+    // 除く鍵は、要求を送る Region の区間に入るものだけを載せる。
+    const planFor = exclude === null ? () => coproPlan : (region: KeySpan) => ({ ...coproPlan, excludeKeys: excludedIn(exclude, region) });
     this.iter = this.rt.txn
       // 読んだ区間を載せない走査は、すぐ上の上位 n 件が、答えを決めた範囲だけを読取集合に載せる (top_n.readBound)。
-      .execCoprocessor(this.plan.spans, () => coproPlan, this.plan.unrecordedReads ? { recordReadSpan: false } : undefined)
+      .execCoprocessor(this.plan.spans, planFor, this.plan.unrecordedReads ? { recordReadSpan: false } : undefined)
       [Symbol.asyncIterator]();
   }
 
@@ -758,12 +880,51 @@ class CoprocessorScanOperator implements BatchOperator {
     if (this.fallbackOp) {
       return this.fallbackOp.next();
     }
-    if (!this.iter) return null;
-    for (;;) {
-      const step = await this.iter.next();
-      if (step.done) return null;
-      if (step.value.rowCount > 0) return step.value;
+    if (this.iter) {
+      for (;;) {
+        const step = await this.iter.next();
+        if (step.done) break;
+        if (step.value.rowCount > 0) return step.value;
+      }
+      this.iter = null;
     }
+    return this.nextOfMine();
+  }
+
+  /**
+   * 取引が書いた行に、Region と同じ条件と式を当てたもの。Region の答えを全部渡した後で、求められてから評価する: LIMIT で
+   * 止まる文は、ここまで来ないので、書いた行の式が誤りになるものでも誤りにならない。
+   * 集約を Region に任せた走査では、書いた行を同じ式で部分集約した 1 束を返す (上の集約が、Region の束と合わせる)。上位 n 件を
+   * 任せた走査では、行をそのまま返す (上の上位 n 件が、Region の上位と合わせて選び直す)。
+   */
+  private async nextOfMine(): Promise<Batch | null> {
+    if (this.mine === null) return null;
+    if (this.mineOp === null) {
+      this.mineOp = buildOperator(this.plan.fallbackPlan, { ...this.rt, txn: ownWritesOnly(this.rt.txn, this.mine) });
+      await this.mineOp.open();
+    }
+    const agg = this.plan.coprocessorPlan.partialAgg;
+    if (!agg) {
+      for (;;) {
+        const batch = await this.mineOp.next();
+        if (batch === null) break;
+        if (batch.rowCount > 0) return batch;
+      }
+      this.mine = null;
+      return null;
+    }
+    const ctx: EvalContext = { params: this.rt.params, nowMs: this.rt.nowMs };
+    const state = new SyncHashAggState(agg.groupBy, agg.groupCollations, agg.aggregates, agg.bareExprs ?? [], agg.hasGroupBy, this.rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES);
+    let rows = 0;
+    for (let batch; (batch = await this.mineOp.next()) !== null; ) {
+      for (const row of toRows(batch)) {
+        state.feedRow(row, ctx);
+        rows++;
+      }
+    }
+    this.mine = null;
+    // 当たる行が無ければ、足すものは無い (GROUP BY のない集約の「0 行」の束は、Region が返している)。
+    return rows > 0 ? compact(state.emitPartialBatch()) : null;
   }
 
   async close(): Promise<void> {
@@ -771,6 +932,11 @@ class CoprocessorScanOperator implements BatchOperator {
       await this.fallbackOp.close();
       this.fallbackOp = null;
     }
+    if (this.mineOp) {
+      await this.mineOp.close();
+      this.mineOp = null;
+    }
+    this.mine = null;
     if (this.iter?.return) await this.iter.return();
     this.iter = null;
   }
@@ -1084,7 +1250,9 @@ class IndexLookupJoinOperator implements BatchOperator {
     this.innerTrips++;
 
     if (!index || coveringMap) {
-      if (!this.rt.optOptions?.disableOptimizations && !this.rt.txn.hasStagedWritesIn(norm)) {
+      // 取引が区間の行 (か項目) を書いていても、Region には書いた鍵を除かせて読ませ、書いた値を後から足す (ownWritesIn)。
+      const own: OwnWrites = this.rt.optOptions?.disableOptimizations ? "worker" : ownWritesIn(this.rt.txn, norm);
+      if (own !== "worker") {
         const rf = this.plan.rightResidualFilter;
         const pushFilter = rf !== undefined && canEvalOnRegion(rf);
         const coproPlan: V2CoprocessorPlan = index
@@ -1114,11 +1282,18 @@ class IndexLookupJoinOperator implements BatchOperator {
               params: this.rt.params,
               nowMs: this.rt.nowMs,
             };
-        for await (const batch of this.rt.txn.execCoprocessor(norm, () => coproPlan)) {
+        const planFor = own === null ? () => coproPlan : (region: KeySpan) => ({ ...coproPlan, excludeKeys: excludedIn(own.exclude, region) });
+        for await (const batch of this.rt.txn.execCoprocessor(norm, planFor)) {
           for (const row of toRows(batch)) {
             if (pushFilter || (await this.passesRightFilter(row))) yield row;
           }
         }
+        if (own === null || own.puts.length === 0) return;
+        // 取引の書いた行。条件は、Region に任せたものも含めて、ここで当てる。
+        const mine = index
+          ? own.puts.map((entry) => decodeIndexCoveringRow(entry.value, index, coveringMap!))
+          : await decodeTableRowsBatchAsync(this.rt.txn, table, [...own.puts], outputSlots, { maxBatchBytes: toastHydrationBudget(this.maxBytes) });
+        for (const row of mine) if (await this.passesRightFilter(row)) yield row;
         return;
       }
       const scanBudget = toastHydrationBudget(this.maxBytes);
@@ -2145,6 +2320,8 @@ class TopNOperator implements BatchOperator {
   private readonly ctx: EvalContext;
   private readonly hasSub: boolean;
   private readonly maxBytes: number;
+  /** 入力が、並びの順に届かない (`primaryKeyPresorted` を当てにできない)。 */
+  private unordered = false;
 
   constructor(
     private readonly initialChild: BatchOperator,
@@ -2159,6 +2336,7 @@ class TopNOperator implements BatchOperator {
 
   async open(): Promise<void> {
     this.emitted = false;
+    this.unordered = addsOwnWrites(this.plan.input, this.rt.txn);
     this.childOp = this.initialChild;
     await this.childOp.open();
   }
@@ -2198,7 +2376,8 @@ class TopNOperator implements BatchOperator {
   }
 
   private async drainInto(state: SyncTopNState, allowFallback: boolean): Promise<boolean> {
-    const presortedKeys = this.plan.primaryKeyPresorted ? (this.plan.presortedKeys ?? 1) : 0;
+    // 入力の走査が、取引の書いた行を Region の答えの後ろに足すなら、入力は並んでいない: 全部の行から選び直す。
+    const presortedKeys = this.plan.primaryKeyPresorted && !this.unordered ? (this.plan.presortedKeys ?? 1) : 0;
     for (;;) {
       let batch: Batch | null;
       try {
@@ -2589,8 +2768,10 @@ class OrderedFilterOperator implements BatchOperator {
     const { plan, rt } = this;
     const { source, need } = plan;
     if (need <= 0) return [];
-    // 取引が読む項目の区間に書いていれば、Region はその書込を知らない。束で読む前の読み方 (Worker が書込を重ねる) にする。
-    if (rt.txn.hasStagedWritesIn(source.readBound.spans)) return collectPlanRows(plan.written, rt);
+    // 取引が読む項目の区間に書いていても、束の走査 (項目も行も) が、書いた鍵を Region に除かせて、書いた値を足す
+    // (CoprocessorScanOperator)。書いた鍵が多すぎて除かせられないときだけ、束で読む前の読み方 (Worker が書込を重ねる) にする:
+    // 束ごとに Worker が残りの項目を読み直すことになるので。
+    if (ownWritesIn(rt.txn, source.readBound.spans) === "worker") return collectPlanRows(plan.written, rt);
     const found: SqlValue[][] = [];
     let spans: readonly KeySpan[] = source.readBound.spans;
     let size = plan.first;
