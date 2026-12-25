@@ -1,6 +1,6 @@
 import { bytesEqual, bytesToHex, compareBytes, isOverflowKey, isPureOverflowSpan, nextKeyAfter } from "../codec/key";
 import { decodeRow, encodeRow, mergeEncodedRows, uvarintSize } from "../codec/row";
-import type { KeySpan, KvEntry, SyncKvCursor, SyncMvccReadable, WriteOp } from "../contracts/phase1";
+import type { CursorOptions, KeySpan, KvEntry, SyncKvCursor, SyncMvccReadable, WriteOp } from "../contracts/phase1";
 import { ConflictError, ResourceLimitError, SnapshotTooOldError } from "../errors";
 import { compareHlc, hlcMax, hlcZero, type HlcBytes } from "../hlc";
 import {
@@ -146,10 +146,10 @@ const ROW_OVERHEAD = 24;
 /** 書き出しで 1 度に大きさを調べる行数。 */
 const EXPORT_ROWS = 256;
 const NO_KEY = new Uint8Array(0);
-/** カーソルが SQLite から 1 度に読む行数の最初の値と上限、値の合計の目安。 */
+/** カーソルが SQLite から 1 度に読む行数の最初の値と上限、1 つのカーソルが手元に持つ値の大きさの上限。 */
 const CURSOR_FIRST_ROWS = 8;
 const CURSOR_MAX_ROWS = 128;
-const CURSOR_PAGE_BYTES = 1 << 20;
+export const CURSOR_PAGE_BYTES = 1 << 20;
 
 export function inSpan(span: KeySpan, key: Uint8Array) {
   return compareBytes(key, span.startKey) >= 0 && compareBytes(key, span.endKey) < 0;
@@ -623,45 +623,88 @@ export class MvccStore implements SyncMvccReadable {
     return this.faults.startKeyOnlyTableSelect ? isOverflowKey(span.startKey) : isPureOverflowSpan(span);
   }
 
-  openCursor(span: KeySpan, ts: HlcBytes, reverse = false): SyncKvCursor {
+  /**
+   * 開いているカーソルが手元に持つページの、値の大きさの合計 (held) と、その最大 (peak)。Region の記憶は 128 MiB しかなく、
+   * 多くの区間を併合する読取は区間の数だけページを同時に持つので、読む行の数と同じく、試験が上限を確かめる費用である。
+   */
+  readonly cursorBytes = { held: 0, peak: 0 };
+  private holdCursorBytes(delta: number) {
+    const c = this.cursorBytes;
+    c.held += delta;
+    if (c.held > c.peak) c.peak = c.held;
+  }
+
+  /**
+   * 区間を順に読むカーソル。SQLite からページで読み、手元に持つ値の大きさは `pageBytes` を超えない:
+   * - 1 ページの行数を limit としたとき、値が pageBytes / limit より大きい行は、値を載せずに読む (鍵と版の時刻だけ)。
+   *   その行の値は、行を返すときに 1 行だけ引く。ページに載る値は limit × (pageBytes / limit) までになる。
+   * - 値を載せられない行があれば、次のページの行数を半分にする。ページが予算の 1 / growth に収まっていれば、growth 倍に伸ばす。
+   * 小さい行でページが伸びた後に大きい行が続いても、区間をいくつ同時に読んでも、上限は変わらない。
+   */
+  openCursor(span: KeySpan, ts: HlcBytes, reverse = false, opts: CursorOptions = {}): SyncKvCursor {
     this.assertReadable(ts);
     const ov = this.spanUsesOverflowTable(span);
     const tbl = ov ? "overflow_latest" : "latest";
+    const firstRows = opts.firstRows ?? CURSOR_FIRST_ROWS;
+    const pageBytes = Math.max(1, Math.min(CURSOR_PAGE_BYTES, opts.pageBytes ?? CURSOR_PAGE_BYTES));
     let { startKey, endKey } = span;
     let page: SqlRow[] = [];
     let i = 0,
       closed = false;
-    // 数件で読み終える走査が多く、値の大きい行もある。小さなページから始め、前のページの大きさを見て伸び縮みさせる。
-    let limit = CURSOR_FIRST_ROWS;
+    /** 今のページの値の大きさ。 */
+    let holding = 0;
+    const release = () => {
+      closed = true;
+      page = [];
+      this.holdCursorBytes(-holding);
+      holding = 0;
+    };
+    // 数件で読み終える走査が多い。小さなページから始める。
+    let limit = Math.max(1, Math.min(CURSOR_MAX_ROWS, firstRows));
+    // 1 行から始める走査 (多くの区間を併合する読取) は、区間ごとに数行しか要らないことが多い。ページを 2 倍ずつ伸ばす。
+    const growth = firstRows < CURSOR_FIRST_ROWS ? 2 : 4;
     return {
       next: () => {
         while (!closed) {
           if (i === page.length) {
             page = this.db.exec(
-              `SELECT * FROM ${tbl} WHERE key>=? AND key<? ORDER BY key ${reverse ? "DESC" : "ASC"} LIMIT ?`,
+              `SELECT key, commit_ts, born_ts, deleted, length(value) AS size, CASE WHEN length(value)<=? THEN value END AS value
+               FROM ${tbl} WHERE key>=? AND key<? ORDER BY key ${reverse ? "DESC" : "ASC"} LIMIT ?`,
+              Math.floor(pageBytes / limit),
               startKey,
               endKey,
               limit,
             );
             if (!page.length) break;
-            const bytes = page.reduce((n, r) => n + ((r.value as Uint8Array | null)?.length ?? 0), 0);
-            limit = bytes > CURSOR_PAGE_BYTES ? Math.max(1, limit >> 2) : Math.min(CURSOR_MAX_ROWS, limit * 4);
+            let bytes = 0;
+            let withheld = 0;
+            for (const r of page) {
+              if (r.value !== null) bytes += (r.value as Uint8Array).length;
+              else if (r.size !== null) withheld++;
+            }
+            this.holdCursorBytes(bytes - holding);
+            holding = bytes;
+            if (withheld > 0) limit = Math.max(1, limit >> 1);
+            else if (bytes * growth <= pageBytes) limit = Math.min(CURSOR_MAX_ROWS, limit * growth);
             const last = page.at(-1)!.key as Uint8Array;
             if (reverse) endKey = last;
             else startKey = nextKeyAfter(last);
             i = 0;
           }
-          const row = page[i++]!;
+          let row = page[i++]!;
+          // 値を載せなかった行。最新の版が見えるときだけ、その値を引く (古い版は visible が undo から引く)。
+          if (row.value === null && row.size !== null && compareHlc(row.commit_ts as HlcBytes, ts) <= 0) {
+            const { peak, held } = this.cursorBytes;
+            this.cursorBytes.peak = Math.max(peak, held + (row.size as number));
+            row = { ...row, value: this.db.exec(`SELECT value FROM ${tbl} WHERE key=?`, row.key!)[0]?.value ?? null };
+          }
           const value = this.visible(row, ts, ov);
           if (value !== null) return { key: row.key as Uint8Array, value };
         }
-        closed = true;
+        release();
         return null;
       },
-      close() {
-        closed = true;
-        page = [];
-      },
+      close: release,
     };
   }
 

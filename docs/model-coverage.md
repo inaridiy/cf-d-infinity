@@ -208,6 +208,7 @@ load. These are not replays of a counterexample. They confirm that a randomized 
 | `q9-txn-staged-ddl-replays` (chaos) | `lostConcurrentWrite`, `leakUncommittedDdl` |
 | `distributed-sql-concurrent` | `readThroughIntent`, `refreshIgnoresIntent`, `noReadIntent`, `noEmptyCheck` |
 | `known-input-units` | `retryUnknownCommit` |
+| `key-order-serial` (reads in primary-key order that stop at `LIMIT`, replayed in commit order against SQLite) | `keyOrderReadsUnrecorded`, `keyOrderReadsShort` |
 | `elle-kv` | `skipUncertaintyRefresh`, `hlcAheadOfWall`, `refreshIgnoresIntent`, `refreshNoClock` (also while the schema of another table keeps changing) |
 
 `windowIgnoresLogical` and `windowLatestOnly` show only when the skew is close to the window's width, so they are

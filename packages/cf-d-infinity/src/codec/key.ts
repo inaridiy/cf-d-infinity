@@ -378,6 +378,7 @@ export function decodeKeyTuple(
  * pk[0] の正規 Memcomparable 表現から決定的な 16-bit スロット番号 (0..65535) を計算する。
  * 正規表現上でハッシュするため、SQLite で等しい値 (5n と 5.0、0n と -0.0) は必ず同一スロットに入る。
  * FNV-1a 32-bit + Murmur3 fmix32 により連番キーでも 65,536 スロットに一様分散する。
+ * 表の行を置く slot は、表の slot の数に合わせて `slotOf` で決める (これを直接使わない)。
  */
 export function slot16Of(val: SqlValue, collation: Collation = "BINARY"): number {
   const encoded = encodeKeyValue(val, "ASC", collation);
@@ -393,6 +394,32 @@ export function slot16Of(val: SqlValue, collation: Collation = "BINARY"): number
   h = Math.imul(h, 0xc2b2ae35);
   h ^= h >>> 16;
   return ((h >>> 16) ^ h) & 0xffff;
+}
+
+/** 新しく作る表の slot の数。 */
+export const NEW_TABLE_HASH_SLOTS = 256;
+/** slot の欄 (16 ビット) が表せる数。`hashSlots` のない表 (前の版の表) の slot の数でもある。 */
+export const MAX_HASH_SLOTS = 0x10000;
+
+/** 表の slot の数。 */
+export function hashSlotsOf(table: { readonly hashSlots?: number }): number {
+  return table.hashSlots ?? MAX_HASH_SLOTS;
+}
+
+/** 表の slot の番号の一覧 (昇順)。256 個の表なら 0, 256, 512, …。 */
+export function slotNumbersOf(table: { readonly hashSlots?: number }): number[] {
+  const count = hashSlotsOf(table);
+  const stride = MAX_HASH_SLOTS / count;
+  return Array.from({ length: count }, (_, i) => i * stride);
+}
+
+/**
+ * 主キーの先頭の列の値が入る、表の slot の番号。16 ビットのハッシュを、表の slot の間隔に切り下げる。
+ * 行の鍵・ローカル索引の鍵・その行の TOAST のチャンクは、全てこの slot に置く。
+ */
+export function slotOf(table: { readonly hashSlots?: number }, val: SqlValue, collation: Collation = "BINARY"): number {
+  const h = slot16Of(val, collation);
+  return h - (h % (MAX_HASH_SLOTS / hashSlotsOf(table)));
 }
 
 function assertUint16(v: number, name: string): void {

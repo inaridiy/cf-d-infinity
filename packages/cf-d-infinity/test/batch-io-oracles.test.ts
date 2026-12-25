@@ -12,7 +12,7 @@
 // `reverse: true` の索引引き・Coprocessor は現在の最適化器が生成しないので、物理計画を取り出して向きだけを変えて流す。
 
 import { describe, expect, it } from "vitest";
-import { compareBytes, encodeDataRowKey, slot16Of } from "../src/codec/key";
+import { compareBytes, encodeDataRowKey, slotOf } from "../src/codec/key";
 import type { CoprocessorPlanBase, KeySpan, TxnClient, TxnHandle, WriteOp } from "../src/contracts/phase1";
 import { ConflictError, NotOwnerError, RetryableSplitError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
@@ -75,7 +75,7 @@ async function physicalPlan(client: TxnClient, sql: string) {
 function dataKey(c: Cluster, id: bigint) {
   const t = c.meta.getCatalog().tablesByFoldedName.get("t")!;
   const v = sqlInt(id);
-  return encodeDataRowKey(t.tableId, slot16Of(v), [v]);
+  return encodeDataRowKey(t.tableId, slotOf(t, v), [v]);
 }
 function regionOfKey(c: Cluster, key: Uint8Array) {
   return c.meta.routes().find((r) => compareBytes(r.span.startKey, key) <= 0 && compareBytes(key, r.span.endKey) < 0)!.regionId;

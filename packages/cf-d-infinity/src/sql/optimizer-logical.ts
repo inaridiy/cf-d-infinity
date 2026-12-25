@@ -33,6 +33,7 @@ import {
 import { isFixedInStatement, isVolatile, type ConnectionState } from "./connection-funcs";
 import { canFail, narrowing } from "./fallible";
 import { isEvaluatedOnWrite } from "./optimizer-spans";
+import { passTieOrder } from "./tie-order";
 import { passVolatileSeek } from "./volatile-seek";
 import { keepNestedForLookup, passCorrelatedLookup } from "./correlated-lookup";
 import { foldInSubquery } from "./constant-rows";
@@ -1067,6 +1068,89 @@ function prunePlan(
   }
 }
 
+// ---- 1 つの min / max を、索引の端の 1 行にする ----
+
+/**
+ * `SELECT max(c) FROM t WHERE g = ?` は、(g, c) の索引があれば端の 1 行で答えられる。集約のままでは、当たる行を
+ * 全部読んでから最大を取っていた。集約の入力を「NULL でない行を、その列の順に並べた先頭の 1 行」に絞る:
+ *
+ *   Aggregate(max(c), X)  →  Aggregate(max(c), Limit(1, Sort(c DESC, Filter(c IS NOT NULL, X))))
+ *
+ * 並べ替えと LIMIT は TopN になり、索引の順が使えれば走査は 1 行で止まる。使えなくても、Region ごとの上位 1 行で済む。
+ * 直すのは、値が等しければ表現も同じになる列だけである (BINARY の照合で、親和性が TEXT か数値)。照合や型をまたいで
+ * 等しい値 ('a' と 'A'、1 と 1.0) があると、どちらを返すかが読む順で変わる。入力は 1 つの表の走査に限る。
+ */
+function passMinMaxToTopOne(plan: LogicalPlan): LogicalPlan {
+  const sub = passMinMaxToTopOne;
+  switch (plan.kind) {
+    case "scan":
+    case "values":
+    case "empty":
+    case "working_scan":
+      return plan;
+    case "recursive":
+      return mapRecursive<LogicalPlan>(plan, sub, (e) => e);
+    case "join":
+    case "compound":
+    case "semi_join":
+      return { ...plan, left: sub(plan.left), right: sub(plan.right) };
+    case "filter":
+    case "project":
+    case "sort":
+    case "limit":
+    case "distinct":
+    case "subquery_scan":
+    case "shared":
+    case "table_func":
+    case "window":
+      return { ...plan, input: sub(plan.input) };
+    case "aggregate": {
+      const call = plan.aggregates[0];
+      const arg = call?.args[0];
+      let base = plan.input;
+      while (base.kind === "filter") base = base.input;
+      if (
+        plan.hasGroupBy ||
+        plan.groupBy.length > 0 ||
+        plan.bareExprs.length > 0 ||
+        plan.aggregates.length !== 1 ||
+        !call ||
+        (call.func !== "min" && call.func !== "max") ||
+        call.filter !== undefined ||
+        call.args.length !== 1 ||
+        !arg ||
+        arg.kind !== "col" ||
+        (arg.outerDepth ?? 0) !== 0 ||
+        call.collation !== "BINARY" ||
+        arg.affinity === null ||
+        arg.affinity === "BLOB" ||
+        base.kind !== "scan" ||
+        (base.ftsMatches?.length ?? 0) > 0 ||
+        planHasCorrelatedCondition(plan.input)
+      ) {
+        return { ...plan, input: sub(plan.input) };
+      }
+      const present = pushFilterIntoPlan(plan.input, [{ kind: "is_null", expr: arg, negated: true }]);
+      const sorted: LogicalPlan = {
+        kind: "sort",
+        input: present,
+        orderBy: [{ expr: arg, dir: call.func === "min" ? "ASC" : "DESC", collation: call.collation }],
+        anyOrderAmongTies: true,
+        schema: present.schema,
+      };
+      return { ...plan, input: { kind: "limit", input: sorted, limit: { kind: "literal", value: sqlInt(1n) }, schema: present.schema } };
+    }
+  }
+}
+
+/** Filter の連なりに、外側への参照か副問い合わせを持つ条件があるか。 */
+function planHasCorrelatedCondition(plan: LogicalPlan): boolean {
+  for (let cur = plan; cur.kind === "filter"; cur = cur.input) {
+    if (exprContainsSubquery(cur.predicate) || exprHasOuterRef(cur.predicate)) return true;
+  }
+  return false;
+}
+
 export function passColumnPruning(plan: LogicalPlan): LogicalPlan {
   return prunePlan(plan, fullColSet(plan.schema.length)).plan;
 }
@@ -1077,7 +1161,8 @@ export function optimizeLogicalPlan(
 ): LogicalPlan {
   const evalCtx: EvalContext = { params: opts.params ?? [], nowMs: opts.nowMs, connection: opts.connection };
   const foldParams = opts.params !== undefined;
-  const drawn = passVolatileSeek(plan, evalCtx, foldParams);
+  // 同じ順位の行の順は、最適化を止めた計画でも同じにする。どの書換えよりも前に決める。
+  const drawn = passVolatileSeek(passTieOrder(plan), evalCtx, foldParams);
   if (opts.disableOptimizations) return drawn;
   // 導出表と VIEW を外側の問い合わせに溶かす。後のパスは、書き下した問い合わせと同じ形を見る。
   const flat = passFlatten(drawn, passColumnPruning);
@@ -1089,6 +1174,7 @@ export function optimizeLogicalPlan(
   cur = passDecorrelate(cur, keepNestedForLookup);
   // 自分が相関副問い合わせの中身なら、入れ子のまま評価される。外側の値で内側を索引引きする形に直す。
   cur = passCorrelatedLookup(cur);
+  cur = passMinMaxToTopOne(cur);
   cur = passColumnPruning(cur);
   return cur;
 }

@@ -45,9 +45,13 @@ All data lives in one ordered key space, encoded so that byte order equals SQLit
 `src/codec/key.ts`). Equal SQLite numbers encode to identical bytes, so `5` and `5.0` are the same key, as they are in
 SQLite. There are three prefixes:
 
-- `d | tableId | slot | kind | primary key`: rows. `slot` is a 16-bit hash of the primary key's first column. It spreads
-  sequential keys over the table's range, so that inserts do not all land on the last Region. A scan without `ORDER BY`
-  therefore returns rows in hash order, not in rowid order. The same holds for the rows that
+- `d | tableId | slot | kind | primary key`: rows. `slot` comes from a hash of the primary key's first column. It spreads
+  sequential keys over the table's range, so that inserts do not all land on the last Region. A table has 256 slots
+  (`hashSlots` in the catalog; the field in the key keeps 16 bits, and the slots are 256 apart). Inside one slot the rows
+  are in primary-key order, so a range, the order, or the `max()` of the primary key is read by seeking in every slot and
+  merging: about 256 rows plus the rows returned, whatever the size of the table. A Region merges its own slots, and the
+  Worker merges the Regions. A scan without `ORDER BY`
+  returns rows in slot order, not in rowid order. The same holds for the rows that
   `group_concat` or `json_group_array` collects: give the aggregate an `ORDER BY`, or read from an ordered subquery. An index whose first column is the primary key's first
   column is local: its entries live in the same slot, next to the rows they index.
 - `g | tableId | indexId | index values | primary key`: entries of the other secondary indexes.
@@ -146,10 +150,16 @@ enters the read set, so a concurrent write to the table is a conflict. The shape
 
 | Shape | Why | What reads less today |
 |---|---|---|
-| `ORDER BY a LIMIT n` with an index on `a` and no condition on it; `max(a)`, `min(a)` | rows with equal `a` need one order that every plan agrees on | a condition on the index: `WHERE a < ? ORDER BY a DESC LIMIT n`, or `WHERE owner = ? ORDER BY a DESC LIMIT n` with an index on `(owner, a)` |
-| a range, the order, or `max()` of a one-column primary key: `id > ? ORDER BY id LIMIT n` | rows are spread by a hash of the first key column, so that sequential keys do not pile up in one Region | a primary key `(owner, id)` with `owner = ?`, or another indexed column, such as the creation time, with a condition on it |
+| `WHERE status = ? ORDER BY a LIMIT n` with an index on `a` only | an index is read in order, and stops after `n` rows, only when it also takes every condition as an equality on its leading columns; with a condition left over, how far the scan must go is unknown | an index on `(status, a)`, or a partial index `ON t (a) WHERE …` that the conditions imply |
+| a range, the order, or `max()` of the primary key, inside a transaction that has already written a row in that range | the Region cannot see the uncommitted write, so the Worker reads the table itself and applies the write | read before writing, or read a narrower range than the one written to |
 | `a = ? OR b = ?` over two indexes | one statement uses one index per table | two statements, or `UNION` |
 | `LIKE 'x%'` on a `COLLATE NOCASE` column, `GLOB 'x*'` on any other | the prefix is not turned into an index range | a range condition: `name >= 'x' AND name < 'y'` |
+
+A read in primary-key order that stops at `LIMIT` puts only what decided its answer into the read set: in every slot, the
+keys from the start of the range up to the last row it returned. `SELECT … WHERE id > ? ORDER BY id LIMIT 20` conflicts
+with a write between the bound and the twentieth row, and not with an insert after it; the newest page,
+`ORDER BY id DESC LIMIT 20`, conflicts with the insert of a newer row, which would change the page, and not with writes to
+older rows. A read that returns fewer rows than `LIMIT` has seen the end of the range, so the whole range is in the read set.
 
 ### Analytical queries (Tier 2)
 
@@ -369,7 +379,10 @@ valid, so it can miss another Worker's DDL for as long as the lease lasts; `Dinf
 newest catalog.
 
 Differences from SQLite: `rootpage` is only a distinct positive number (D∞ has no pages); there is no
-`sqlite_sequence` table (a statement that names it is refused) and there are no rows for FTS5 shadow tables; a table created before the catalog stored the text shows a
+`sqlite_sequence` table (a statement that names it is refused) and there are no rows for FTS5 shadow tables; a `UNIQUE` that
+only repeats the `INTEGER PRIMARY KEY` column gets no index, because the key already enforces it and an index would cost one
+more write per row (its `sqlite_autoindex` number is still used, so the other names match); a table created before the catalog
+stored the text shows a
 statement rebuilt from its definition.
 
 A `PRAGMA` is one of three kinds. A real answer comes from the catalog and matches SQLite's columns and values. An
@@ -404,6 +417,7 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 | One TEXT or BLOB column (automatically externalized via co-located TOAST over 64 KiB, or when a row exceeds 512 KiB; primary-key columns stay inline) | 12 MiB (`MAX_TOAST_VALUE_BYTES`) | `src/codec/toast.ts` |
 | One TOAST hydration batch (Worker `batchGet` chunking and Tier-2 sub-batching) | `min(4 MiB, maxMemoryBytes / 4)` (`DEFAULT_TOAST_HYDRATION_BATCH_BYTES`) | `src/codec/toast.ts`, `src/exec/operators.ts`, `src/mpp/mpp-executor.ts` |
 | One index key (local, global, or unique) | 64 KiB (`MAX_INDEX_KEY_BYTES`) | `src/codec/index-entry.ts` |
+| Row values a Region holds in memory while it reads: one scan / all the slots of one read in primary-key order (not an error: pages get smaller, and a row that is larger than its share is fetched alone) | 1 MiB (`CURSOR_PAGE_BYTES`) / 8 MiB (`MERGE_PAGE_BYTES`) | `src/storage/mvcc-store.ts`, `src/exec/coprocessor.ts` |
 | Memory of one operator that holds rows: hash aggregate, top-N, window, recursive CTE (its queue and the rows seen by `UNION`), materialized subquery result, the rows of `INSERT … SELECT` and `CREATE TABLE … AS SELECT`, `RETURNING` buffer | 32 MiB (`DEFAULT_MAX_OPERATOR_BYTES`) | `src/exec/` |
 | Rows produced by one recursive CTE (an endless recursion ends here or at the memory limit, unless an outer `LIMIT` stops it first) | 1,000,000 (`MAX_RECURSIVE_ROWS`) | `src/exec/recursive.ts` |
 | Nesting of one expression: parentheses, function calls, subqueries, `CASE` and prefix operators, plus chains of comparison, `IS`, `IN`, `LIKE`, `BETWEEN` and `COLLATE` (each link is one level) | 250 levels (`MAX_NESTING`) | `src/sql/parser.ts` |
@@ -492,6 +506,14 @@ Where SQL leaves the choice of a row open, SQLite takes the first one its plan h
 
 - A query without `ORDER BY` returns rows in no promised order. SQLite's order usually follows the rowid; D∞'s follows
   its key layout and Regions (see [Data layout](#data-layout)) and is not made to look like SQLite's.
+- Rows that are equal in every `ORDER BY` term. When the query reads one table (also through a view, a derived table or a
+  `WHERE`), D∞ orders them by the table's primary key, in the direction of the last written term: `ORDER BY created_at
+  DESC` means `ORDER BY created_at DESC, id DESC` (the rowid, when the table has no primary key or one that is not an
+  `INTEGER`). Every plan returns this order, so `LIMIT` and `OFFSET` pages do not overlap, whatever index is added or
+  dropped later (`src/sql/tie-order.ts`). SQLite returns the same order when it reads an ascending index in the direction
+  of the `ORDER BY`. It returns another when it sorts without an index (primary key ascending, also under `DESC`), when it
+  reads an index declared `DESC` against its direction, and when an index gives only the first terms. Joins, `GROUP BY`,
+  `DISTINCT`, compound queries and window functions keep the order their plan happens to produce.
 - A column outside the aggregates and `GROUP BY` (`SELECT k, v, count(*) … GROUP BY k`) comes from some row of the group,
   and so does the value shown for a group of equal but not identical values (`'a'` and `'A'` under `NOCASE`, `1` and
   `1.0`). A bare column next to one `min()` or `max()` comes from that row, as in SQLite.

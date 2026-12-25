@@ -289,12 +289,11 @@ export class EngineExecutor implements SqlExecutorLike {
     try {
       await engine.runSteps([
         { statement: () => ({ sql: "BEGIN" }), restarted: () => (out = []) },
-        ...stmts.map((stmt) =>
-          wireStep(engine, session, this.opts.runtime, () => stmt, (r) => {
-            if (!engine.inTransaction()) throw new DinfError("a batch statement ended the batch transaction", "SQLITE_MISUSE");
-            out.push(r);
-          }),
-        ),
+        // COMMIT や ROLLBACK を実行してしまうと、前の文だけが確定してから誤りになる。batch は全部か無かなので、実行せずに断る。
+        ...stmts.map((stmt) => ({
+          ...wireStep(engine, session, this.opts.runtime, () => stmt, (r) => out.push(r)),
+          keepsTransaction: () => new DinfError("a batch statement cannot end the batch transaction", "SQLITE_MISUSE"),
+        })),
         { statement: () => ({ sql: "COMMIT" }) },
       ]);
     } catch (e) {

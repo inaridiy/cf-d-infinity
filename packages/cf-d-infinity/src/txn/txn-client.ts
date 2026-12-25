@@ -8,7 +8,7 @@ import {
   encodeDataRowKey,
   isMidSlotBoundary,
   nextKeyAfter,
-  slot16Of,
+  slotOf,
 } from "../codec/key";
 import { uuidToBytes16 } from "../codec/toast";
 import type {
@@ -77,6 +77,10 @@ export interface TxnFaults {
   swIgnoresObservedClock?: boolean;
   /** Q2d: 複数キーの揮発ロックを正規キー昇順に並べず要求順のまま取得する (デッドロック反例用)。 */
   lockUnorderedAcquire?: boolean;
+  /** 規則 5: 主キーの順に読んで上位 n 件で止まった読取 (KeyOrderReadBound) の範囲を、読取集合に載せない。 */
+  keyOrderReadsUnrecorded?: boolean;
+  /** 規則 5: 同じ読取の範囲を、答えを決めた最後の行の手前までしか載せない (1 行足りない)。 */
+  keyOrderReadsShort?: boolean;
 }
 
 export interface TxnServices {
@@ -440,6 +444,15 @@ class DistributedTxnHandle implements TxnHandle {
   }
   private epochs(r: RegionDescriptor) {
     return { routeEpoch: r.routeEpoch, schemaEpoch: this.published.schemaEpoch };
+  }
+  recordReads(spans: readonly KeySpan[], lastRowAt?: "start" | "end") {
+    this.checkOpen();
+    const { faults } = this.services;
+    if (faults?.keyOrderReadsUnrecorded) return;
+    const short = (s: KeySpan): KeySpan =>
+      lastRowAt === "end" ? { startKey: s.startKey, endKey: s.endKey.subarray(0, -1) } : { startKey: nextKeyAfter(s.startKey), endKey: s.endKey };
+    const kept = faults?.keyOrderReadsShort && lastRowAt ? spans.map(short).filter((s) => compareBytes(s.startKey, s.endKey) < 0) : spans;
+    this.handOver(kept, {});
   }
   private handOver(spans: readonly KeySpan[], opts: ReadOptions) {
     const seen = opts.recordReadSpan === false ? this.unrecorded : this.reads;
@@ -977,13 +990,14 @@ class DistributedTxnHandle implements TxnHandle {
   async allocateRowid(tableId: number) {
     this.checkOpen();
     const { rowids } = this.cache;
-    const pk = this.catalog.tablesById.get(tableId)?.pkColumns[0];
+    const table = this.catalog.tablesById.get(tableId);
+    const pk = table?.pkColumns[0];
     for (;;) {
       const id = await rowids.take(tableId, this.maxWrittenRowid.get(tableId));
-      if (!pk) return id;
+      if (!table || !pk) return id;
       // 他の Worker が、この範囲の値を明示して挿入していることがある。
       const value = sqlInt(id);
-      const key = encodeDataRowKey(tableId, slot16Of(value, pk.collation), [value], [pk.dir], [pk.collation]);
+      const key = encodeDataRowKey(tableId, slotOf(table, value, pk.collation), [value], [pk.dir], [pk.collation]);
       if ((await this.getPoint(key)) === null) {
         this.vacant = bytesToHex(key);
         return id;
@@ -994,12 +1008,13 @@ class DistributedTxnHandle implements TxnHandle {
 
   async peekRowidKeys(tableId: number, steps: readonly (bigint | null)[]): Promise<Uint8Array[]> {
     this.checkOpen();
-    const pk = this.catalog.tablesById.get(tableId)?.pkColumns[0];
-    if (!pk) return [];
+    const table = this.catalog.tablesById.get(tableId);
+    const pk = table?.pkColumns[0];
+    if (!table || !pk) return [];
     const ids = await this.cache.rowids.peekSequence(tableId, steps, this.maxWrittenRowid.get(tableId) ?? 0n);
     return ids.map((id) => {
       const value = sqlInt(id);
-      return encodeDataRowKey(tableId, slot16Of(value, pk.collation), [value], [pk.dir], [pk.collation]);
+      return encodeDataRowKey(tableId, slotOf(table, value, pk.collation), [value], [pk.dir], [pk.collation]);
     });
   }
 
@@ -1336,6 +1351,7 @@ class DistributedTxnHandle implements TxnHandle {
     const firstPlan = planFor(this.ownerOf(ranges[0].startKey)) as CoprocessorPlanBase & {
       readonly limit?: number;
       readonly topN?: { readonly primaryKeyPresorted?: boolean };
+      readonly slotMerge?: boolean;
     };
     // 途中で止まることの多い走査は、小さいページから始めて 4 倍ずつ大きくする (CoprocessorPlanBase.pageRows)。
     const { pageRows } = firstPlan;
@@ -1346,7 +1362,9 @@ class DistributedTxnHandle implements TxnHandle {
       opts,
       {
         reverse: firstPlan.reverse ?? false,
-        eager: firstPlan.limit === undefined && !firstPlan.topN?.primaryKeyPresorted && pageRows === undefined,
+        // 索引の順に読む上位 n 件は、先頭の Region で足りれば次を読まない。slot を併合する上位 n 件は、どの Region にも
+        // 答えの行がありうるので、全部に同時に送る。
+        eager: firstPlan.limit === undefined && (!firstPlan.topN?.primaryKeyPresorted || firstPlan.slotMerge === true) && pageRows === undefined,
       },
       ({ r, spans: readSpans, resumeKey, pagesRead = 0 }, snapshot) =>
         rpc(r.regionId, "execCoprocessor", {

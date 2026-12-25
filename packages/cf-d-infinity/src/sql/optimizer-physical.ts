@@ -6,7 +6,9 @@
 // 出力する (最適化等価性テストでオラクル突合に使う)。
 
 import { canEvalOnRegion } from "./connection-funcs";
+import { canFail } from "./fallible";
 import type { ColumnType } from "../batch";
+import { encodeDataSlotPrefix, hashSlotsOf, prefixSpan, slotNumbersOf } from "../codec/key";
 import type { Affinity, Collation } from "../value";
 import {
   aggCallExprs,
@@ -24,6 +26,7 @@ import {
 import {
   mapWindowCallExprs,
   readsFtsIndex,
+  type KeyOrderReadBound,
   type LogicalPlan,
   type OrderByItem,
   type OutputColumn,
@@ -37,7 +40,8 @@ import {
   splitConjuncts,
   type OptimizeOptions,
 } from "./optimizer-logical";
-import { indexKeySpecs, selectAccessPathForScan, selectLookupAccessForJoin } from "./optimizer-spans";
+import { indexVisibleToQueries } from "./index-states";
+import { indexKeySpecs, MAX_SLOT_RUNS, selectAccessPathForScan, selectLookupAccessForJoin, type OrderHint } from "./optimizer-spans";
 
 // ---- Pass 5: 物理プラン生成 + HashJoin + TopN 融合 + Coprocessor 押し下げ ----
 
@@ -118,6 +122,76 @@ function columnOrderPrefix(orderBy: readonly OrderByItem[]): ColumnOrder[] {
 interface IndexOrder {
   readonly reverse: boolean;
   readonly presortedKeys: number;
+  /**
+   * 表の走査を主キーの順に併合して読むときの、読取集合の決め方。このとき並んでいるのは Region ごとの答えだけで、
+   * Region をまたぐ分は Worker の上位 n 件が併合する (入力は並んでいない)。
+   */
+  readonly readBound?: KeyOrderReadBound;
+}
+
+/**
+ * 表の走査 (その上の射影と条件を通して) が、主キーの順に併合して読めば ORDER BY の先頭からの項を満たすか。
+ *
+ * 行は `d | 表 | slot | 主キー` に並ぶ。区間がどれも 1 つの slot の行の中にあれば、区間ごとに頭出しして併合すると主キーの
+ * 順になる: 主キーの先頭の列が決まった走査 (`owner = ?`)、範囲を slot ごとに並べた走査 (`id > ?`)、全表走査を slot ごとの
+ * 区間に分けたもの。1 つの値で固定された先頭の列 (`owner = ?`) は並びに関わらないので、並びのどこに書かれていてもよい。
+ */
+function matchKeyOrder(plan: PhysicalPlan, order: readonly ColumnOrder[], totalKeys: number): IndexOrder | null {
+  switch (plan.kind) {
+    case "filter":
+      return matchKeyOrder(plan.input, order, totalKeys);
+    case "project": {
+      const below: ColumnOrder[] = [];
+      for (const o of order) {
+        const expr = plan.exprs[o.colIdx];
+        if (!expr || expr.kind !== "col" || (expr.outerDepth ?? 0) !== 0) break;
+        below.push({ ...o, colIdx: expr.index });
+      }
+      return matchKeyOrder(plan.input, below, totalKeys);
+    }
+    case "table_scan": {
+      const { table } = plan;
+      if (table.fts !== undefined) return null;
+      const spans =
+        plan.slotSpans ??
+        (plan.exactHeaderMatched
+          ? plan.spans
+          : hashSlotsOf(table) <= MAX_SLOT_RUNS
+            ? slotNumbersOf(table).map((slot) => prefixSpan(encodeDataSlotPrefix(table.tableId, slot)))
+            : null);
+      if (!spans) return null;
+      const pk = table.pkColumns;
+      const fixedCols = plan.singleValuePrefixCols ?? 0;
+      const pkTerms = pk.map(() => -1);
+      let next = fixedCols;
+      let reverse: boolean | undefined;
+      let matched = 0;
+      for (; matched < order.length; matched++) {
+        const term = order[matched]!;
+        const slot = plan.outputSlots[term.colIdx];
+        const fixed = pk.findIndex((c, i) => i < fixedCols && c.slotIndex === slot && c.collation === term.collation);
+        if (fixed >= 0) {
+          if (pkTerms[fixed] === -1) pkTerms[fixed] = matched;
+          continue;
+        }
+        const spec = pk[next];
+        if (!spec || spec.slotIndex !== slot || spec.collation !== term.collation) break;
+        const against = term.dir !== spec.dir;
+        if (reverse !== undefined && against !== reverse) break;
+        reverse = against;
+        pkTerms[next++] = matched;
+      }
+      if (reverse === undefined) return null;
+      return {
+        reverse,
+        // 主キーの全列まで一致すれば、行は 1 つに決まる。その後ろの項は順を変えない。
+        presortedKeys: next === pk.length ? totalKeys : matched,
+        readBound: { table, spans, fixedCols, pkTerms, reverse },
+      };
+    }
+    default:
+      return null;
+  }
 }
 
 /** 等値で固定された接頭辞の次から、索引のキーの列が ORDER BY の項とどこまで一致するか。1 項も一致しなければ null。 */
@@ -173,10 +247,11 @@ function tryPushIndexOrderToScan(
       const slotOf = (colIdx: number) => {
         const src = plan.outputMap[colIdx];
         if (src?.source === "index_value") return plan.index.keyColumns[src.index]?.slotIndex;
-        return undefined;
+        // 項目は「索引の列 ++ 主キーの列」の順に並ぶので、主キーの列も索引の順の一部である。
+        return src ? plan.table.pkColumns[src.index]?.slotIndex : undefined;
       };
       const m = matchIndexOrder(plan, slotOf, order);
-      return m && { ...m, plan: { ...plan, reverse: m.reverse } };
+      return m && { ...m, plan: { ...plan, reverse: m.reverse, topKHint: top.topKHint } };
     }
     case "index_lookup": {
       if (plan.pointKeys && plan.pointKeys.length > 0) return null;
@@ -195,13 +270,27 @@ function tryPushIndexOrderToScan(
     }
     case "coprocessor_scan": {
       if (
-        plan.coprocessorPlan.scanKind !== "index_covering" ||
         plan.coprocessorPlan.partialAgg !== undefined ||
         plan.coprocessorPlan.topN !== undefined ||
         plan.coprocessorPlan.limit !== undefined
       ) {
         return null;
       }
+      if (plan.coprocessorPlan.scanKind === "table") {
+        // Region の中で slot を併合して読む。Worker が自分で読む計画 (fallbackPlan) は、今までどおり並びを持たない。
+        const m = matchKeyOrder(plan.fallbackPlan, order, top.totalKeys);
+        return (
+          m && {
+            ...m,
+            plan: {
+              ...plan,
+              spans: m.readBound!.spans,
+              coprocessorPlan: { ...plan.coprocessorPlan, exactHeaderMatched: true, slotMerge: true, reverse: m.reverse },
+            },
+          }
+        );
+      }
+      if (plan.coprocessorPlan.scanKind !== "index_covering") return null;
       const fb = tryPushIndexOrderToScan(
         plan.fallbackPlan,
         order,
@@ -369,13 +458,97 @@ function wrapInCoprocessorIfEligible(
           nowMs: opts.nowMs,
         };
 
+  // 主キーの範囲は、Coprocessor には slot ごとの区間を渡す (ヘッダまで決まっているので、行の種類の検査は要らない)。
+  const slotSpans = scan.kind === "table_scan" ? scan.slotSpans : undefined;
   return {
     kind: "coprocessor_scan",
-    spans: scan.spans,
-    coprocessorPlan: coproPlan,
+    spans: slotSpans ?? scan.spans,
+    coprocessorPlan: slotSpans ? { ...coproPlan, exactHeaderMatched: true } : coproPlan,
     fallbackPlan: scan,
     schema: scan.schema,
   };
+}
+
+type CoprocessorScan = Extract<PhysicalPlan, { kind: "coprocessor_scan" }>;
+
+/**
+ * slot を併合して読む上位 n 件を、そのまま使えるか。
+ *
+ * 併合では、Region がそれぞれ自分の上位 n 件を選ぶ。どの行まで読むかが Region の分かれ方で変わるので、行の値によって
+ * 誤りになりうる式 (`abs(n)`、`json_extract(…)`) を Region で評価すると、同じ文が分かれ方によって誤りになったりならなかったり
+ * する (表を読み切る計画は、どの分かれ方でも全部の行を評価する)。
+ * - 条件か並びの項が誤りになりうるなら、併合を使わない (undefined)。
+ * - 出力の式だけが誤りになりうるなら、射影を Region から外す (unprojected): Region は表の列のまま上位を返し、Worker が
+ *   上位 n 件を決めた後で式を評価する。並びが主キーの全列まで決まっているときに限る (その先の項は順を変えない)。
+ */
+function keyOrderedTopN(
+  scan: CoprocessorScan,
+  found: { readonly plan: PhysicalPlan } & IndexOrder,
+  orderBy: readonly OrderByItem[],
+): { readonly unprojected?: { readonly scan: CoprocessorScan; readonly orderBy: OrderByItem[]; readonly project: readonly BoundExpr[] } } | undefined {
+  const { filter, project } = scan.coprocessorPlan;
+  if (filter && canFail(filter)) return undefined;
+  const failing = orderBy.some((o) => canFail(o.expr)) || (project?.some((e) => canFail(e)) ?? false);
+  if (!failing) return {};
+  const fallback = scan.fallbackPlan;
+  const lastKeyTerm = Math.max(...found.readBound!.pkTerms);
+  if (!project || fallback.kind !== "project" || found.presortedKeys !== orderBy.length || lastKeyTerm < 0) return undefined;
+  // 主キーまでの項は、射影をそのまま通った表の列である (matchKeyOrder)。その先の項は、行が 1 つに決まった後なので要らない。
+  const scanOrder = orderBy.slice(0, lastKeyTerm + 1).map((o) => ({ ...o, expr: project[(o.expr as Extract<BoundExpr, { kind: "col" }>).index]! }));
+  const { project: _project, ...unprojected } = (found.plan as CoprocessorScan).coprocessorPlan;
+  return {
+    unprojected: {
+      scan: {
+        ...(found.plan as CoprocessorScan),
+        coprocessorPlan: { ...unprojected, outputTypes: columnTypesForSchema(fallback.input.schema) },
+        fallbackPlan: fallback.input,
+        schema: fallback.input.schema,
+      },
+      orderBy: scanOrder,
+      project,
+    },
+  };
+}
+
+type ScanPlan = Extract<LogicalPlan, { kind: "scan" }>;
+
+/** TopN が、下の走査に伝える欲しい並び。走査の論理計画を鍵にして、物理化の間だけ持つ。 */
+const ORDER_HINTS = new WeakMap<ScanPlan, OrderHint>();
+
+/** ORDER BY の列が、1 つの表の主キーか、NULL を持てない一意索引の全列を含むか (並びが行を 1 つに決める)。 */
+function orderIsTotal(input: LogicalPlan, orderBy: readonly OrderByItem[]): boolean {
+  let scan: ScanPlan | null = null;
+  const slots = new Set<number>();
+  for (const o of orderBy) {
+    if (o.expr.kind !== "col" || (o.expr.outerDepth ?? 0) !== 0) continue;
+    const at = orderedScanOf(input, o.expr.index);
+    if (!at || (scan && at.scan !== scan)) continue;
+    scan = at.scan;
+    slots.add(at.slotIndex);
+  }
+  if (!scan) return false;
+  const table = scan.table;
+  const notNull = (slot: number) => table.columns.find((c) => c.slotIndex === slot)?.notNull === true;
+  if (table.pkColumns.length > 0 && table.pkColumns.every((k) => slots.has(k.slotIndex))) return true;
+  return table.indexes.some(
+    (ix) =>
+      ix.kind === "unique" &&
+      ix.whereExpr === undefined &&
+      indexVisibleToQueries(ix) &&
+      ix.keyColumns.every((k) => slots.has(k.slotIndex) && notNull(k.slotIndex)),
+  );
+}
+
+/** 出力の列 colIdx が、射影をそのまま通って走査の列に行き着くなら、その走査と列。 */
+function orderedScanOf(plan: LogicalPlan, colIdx: number): { scan: ScanPlan; slotIndex: number } | null {
+  if (plan.kind === "project") {
+    const e = plan.exprs[colIdx];
+    return e?.kind === "col" && (e.outerDepth ?? 0) === 0 ? orderedScanOf(plan.input, e.index) : null;
+  }
+  if (plan.kind === "subquery_scan") return orderedScanOf(plan.input, colIdx);
+  if (plan.kind !== "scan" || readsFtsIndex(plan)) return null;
+  const col = plan.columns[colIdx];
+  return col && col.slotIndex >= 0 && col.ftsScore === undefined ? { scan: plan, slotIndex: col.slotIndex } : null;
 }
 
 /** 式内のサブクエリに対しても物理計画を添付する (単一汎用ビジタ `mapExpr` 経由)。 */
@@ -416,7 +589,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
           schema: plan.schema,
         };
       }
-      const access = selectAccessPathForScan(plan, disable);
+      const access = selectAccessPathForScan(plan, disable, ORDER_HINTS.get(plan));
       if (access.kind === "table_scan" || access.kind === "index_scan") {
         const withSub: typeof access = {
           ...access,
@@ -730,13 +903,29 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
           offsetExpr && offsetExpr.kind === "literal" && offsetExpr.value?.tag === "int"
             ? Number(offsetExpr.value.value)
             : 0;
-        const sortChild = lowerToPhysical(plan.input.input, opts);
         const orderBy: OrderByItem[] = plan.input.orderBy.map((o) => ({
           ...o,
           expr: physExpr(o.expr),
         }));
 
         const primary = orderBy[0];
+        // 最初の ORDER BY の列を持つ走査に、欲しい並びを伝える。その並びで読める索引があれば、LIMIT の行数で止まれる
+        // (`ORDER BY created_at DESC LIMIT 20` が、表を読み切って上位を選ぶのをやめる)。
+        // 索引の順に読むと、並びの等しい行は索引の順 (その後ろの列と主キーの順) で出てくる。表を読んで並べ替える計画
+        // (分散問い合わせを含む) と違う行を取らないのは、並びが行を 1 つに決めるときだけなので、そのときだけ伝える。
+        // 1 つの表を読む並べ替えは、主キーの項が足されている (tie-order.ts) ので、いつも 1 つに決まる。
+        const orderedScan =
+          primary?.expr.kind === "col" &&
+          (primary.expr.outerDepth ?? 0) === 0 &&
+          !(primary.dir === "ASC" && primary.nulls === "LAST") &&
+          !(primary.dir === "DESC" && primary.nulls === "FIRST") &&
+          (plan.input.anyOrderAmongTies || orderIsTotal(plan.input.input, orderBy))
+            ? orderedScanOf(plan.input.input, primary.expr.index)
+            : null;
+        if (orderedScan) ORDER_HINTS.set(orderedScan.scan, { slotIndex: orderedScan.slotIndex, collation: primary!.collation });
+        const sortChild = lowerToPhysical(plan.input.input, opts);
+        if (orderedScan) ORDER_HINTS.delete(orderedScan.scan);
+
         const primaryColOrder =
           primary && primary.expr.kind === "col" && (primary.expr.outerDepth ?? 0) === 0
             ? {
@@ -758,7 +947,29 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
           orderBy.every((o) => canEvalOnRegion(o.expr))
         ) {
           const regionCap = limitNum + offsetNum;
-          const idxOriented = tryPushIndexOrderToScan(sortChild, columnOrder, top);
+          const found = tryPushIndexOrderToScan(sortChild, columnOrder, top);
+          const merged = found?.readBound ? keyOrderedTopN(sortChild, found, orderBy) : undefined;
+          if (merged?.unprojected) {
+            // 誤りになりうる出力の式は、Worker が上位 n 件を決めてから、返す行についてだけ評価する。
+            const { scan, orderBy: scanOrder, project } = merged.unprojected;
+            const topN = { orderBy: scanOrder, limit: regionCap, primaryKeyPresorted: true, presortedKeys: scanOrder.length };
+            return {
+              kind: "project",
+              input: {
+                kind: "top_n",
+                input: { ...scan, coprocessorPlan: { ...scan.coprocessorPlan, topN }, unrecordedReads: true },
+                orderBy: scanOrder,
+                limit: limitNum,
+                offset: offsetNum,
+                readBound: found!.readBound,
+                schema: scan.schema,
+              },
+              exprs: project,
+              schema: plan.schema,
+            };
+          }
+          // 併合を使えない (誤りになりうる式を、Region ごとに違う行で評価することになる) なら、表を読んで上位を選ぶ。
+          const idxOriented = found?.readBound && !merged ? null : found;
           const baseCopro = (idxOriented?.plan ?? sortChild) as Extract<
             PhysicalPlan,
             { kind: "coprocessor_scan" }
@@ -766,6 +977,9 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
           const presorted = idxOriented
             ? { primaryKeyPresorted: true, presortedKeys: idxOriented.presortedKeys }
             : {};
+          // slot を併合する走査は、Region ごとの答えだけが並んでいる。Worker の上位 n 件は、全部の Region の答えから選び、
+          // 答えを決めた範囲だけを読取集合に載せる (走査は自分では載せない)。
+          const readBound = idxOriented?.readBound;
           const pushed: PhysicalPlan = {
             ...baseCopro,
             coprocessorPlan: {
@@ -777,6 +991,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
               },
             },
             fallbackPlan: baseCopro.fallbackPlan,
+            ...(readBound ? { unrecordedReads: true } : {}),
           };
           return {
             kind: "top_n",
@@ -784,7 +999,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
             orderBy,
             limit: limitNum,
             offset: offsetNum,
-            ...presorted,
+            ...(readBound ? { readBound } : presorted),
             schema: plan.schema,
           };
         }
@@ -808,7 +1023,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
             };
           }
           const idxPushed = tryPushIndexOrderToScan(sortChild, columnOrder, top);
-          if (idxPushed) {
+          if (idxPushed && !idxPushed.readBound) {
             return {
               kind: "top_n",
               input: idxPushed.plan,

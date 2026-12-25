@@ -27,6 +27,8 @@ export type Outcome = { rows: SqlValue[][] } | { error: string; unsupported: boo
 export interface Measure {
   /** Region の SQLite が返した行の数。 */
   rows: number;
+  /** 1 つの Region のカーソルが、同時に手元に持ったページの値の大きさの最大 (MvccStore.cursorBytes)。 */
+  held: number;
   /** Region への RPC の数。 */
   rpcs: number;
   /** 直列の往復の数。 */
@@ -111,6 +113,8 @@ export class CostBed {
     const c = this.cluster;
     this.probe.reset();
     c.resetRpcStats();
+    const stores = c.meta.routes().map((r) => c.region(r.regionId).store);
+    for (const s of stores) s.cursorBytes.peak = s.cursorBytes.held;
     const from = c.rt.now();
     let outcome: Outcome;
     try {
@@ -121,6 +125,7 @@ export class CostBed {
     const counts = [...c.regionRpcCounts.entries()].sort(([a], [b]) => (a < b ? -1 : 1));
     return {
       rows: this.probe.accesses.reduce((sum, a) => sum + a.rows.length, 0),
+      held: Math.max(0, ...stores.map((s) => s.cursorBytes.peak)),
       rpcs: counts.reduce((sum, [, k]) => sum + k, 0),
       trips: c.rt.now() - from,
       methods: counts.map(([m, k]) => `${m}×${k}`).join(" "),

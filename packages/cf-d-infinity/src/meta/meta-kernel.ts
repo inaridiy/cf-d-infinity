@@ -1,5 +1,6 @@
-import { compareBytes } from "../codec/key";
+import { compareBytes, MAX_HASH_SLOTS, NEW_TABLE_HASH_SLOTS } from "../codec/key";
 import {
+  type BoundTable,
   EXPR_COLUMN_ID,
   KEYSPACE_END,
   KEYSPACE_START,
@@ -21,6 +22,7 @@ import {
 import { ConflictError, NotOwnerError, RetryableSplitError, SqlError, StaleSchemaError, UnsupportedError } from "../errors";
 import type { Clock, HlcBytes } from "../hlc";
 import { dropColumn, renameColumn, renameTable, type SchemaDefinitions } from "../sql/alter-schema";
+import { isStillBound } from "../sql/bound-table";
 import {
   addColumnText,
   columnCheckCount,
@@ -123,6 +125,10 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
   const replace = (t: TableSchema, patch: Partial<TableSchema>) => {
     tables[tables.indexOf(t)] = { ...t, ...patch };
   };
+  /** 束縛した後に表の列が変わっていれば、新しい版で束縛し直させる。列に束縛した式を持つ変更は、束縛した表の形を必ず伴う。 */
+  const assertBound = (t: TableSchema, bound: BoundTable | undefined, hasExprs: boolean) => {
+    if (bound ? !isStillBound(t, bound) : hasExprs) throw new StaleSchemaError(Math.max(0, state.schemaEpoch - 1), state.schemaEpoch);
+  };
   /** 他の定義にも及ぶ変更の結果を取り込む。 */
   const redefine = (defs: SchemaDefinitions) => {
     tables.splice(0, tables.length, ...defs.tables);
@@ -170,6 +176,9 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
           ...(index.onConflict ? { onConflict: index.onConflict } : {}),
         });
       }
+      const hashSlots = op.hashSlots ?? NEW_TABLE_HASH_SLOTS;
+      if (!Number.isInteger(Math.log2(hashSlots)) || hashSlots < 1 || hashSlots > MAX_HASH_SLOTS)
+        throw new RangeError(`hashSlots must be a power of two up to ${MAX_HASH_SLOTS}, got ${hashSlots}`);
       const created: TableSchema = {
         tableId,
         name: op.name,
@@ -183,6 +192,8 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
         ...(op.pkOnConflict ? { pkOnConflict: op.pkOnConflict } : {}),
         ...(op.strict ? { strict: true } : {}),
         ...(op.fts !== undefined ? { fts: op.fts } : {}),
+        // 65,536 は「欄なし」と同じ配置なので、前の版のカタログと同じ形で持つ。
+        ...(hashSlots !== MAX_HASH_SLOTS ? { hashSlots } : {}),
         schemaRowid,
       };
       tables.push({ ...created, sql: op.sql ?? tableText(created) });
@@ -234,8 +245,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       if (findView(op.tableName)) throw new SqlError("Cannot add a column to a view");
       const t = table(op.tableName);
       if (t.fts) throw new SqlError("virtual tables may not be altered");
-      if (op.boundTo && (op.boundTo.tableId !== t.tableId || op.boundTo.slotCount !== t.physicalSlots.length))
-        throw new StaleSchemaError(Math.max(0, state.schemaEpoch - 1), state.schemaEpoch);
+      assertBound(t, op.boundTo, !!op.checks?.length || op.column.generated !== undefined);
       if (t.columns.some((c) => same(c.name, op.column.name)))
         throw new SqlError("duplicate column name: " + op.column.name);
       const columnId = t.physicalSlots.reduce((max, slot) => Math.max(max, slot.columnId), 0) + 1;
@@ -258,9 +268,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       }
       const t = table(op.tableName);
       if (t.fts) throw new SqlError("virtual tables may not be indexed");
-      if ((op.tableId !== undefined || op.whereExpr !== undefined) && t.tableId !== op.tableId) {
-        throw new StaleSchemaError(Math.max(0, state.schemaEpoch - 1), state.schemaEpoch);
-      }
+      assertBound(t, op.boundTo, op.whereExpr !== undefined || op.columns.some((c) => c.expr !== undefined));
       replace(t, {
         indexes: [
           ...t.indexes,

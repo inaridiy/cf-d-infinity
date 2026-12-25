@@ -1122,8 +1122,13 @@ class Parser {
       case "PRIMARY": {
         const primaryKeyKw = this.kws("PRIMARY", "KEY");
         if (table) {
-          const columns = this.paren(() => this.list(() => this.indexedColumn()));
-          constraint = this.node("constraint_primary_key", s, { primaryKeyKw, columns, clauses: onConflict() });
+          let autoIncrementKw: Node | undefined;
+          const columns = this.paren(() => {
+            const list = this.list(() => this.indexedColumn());
+            if (this.isKw("AUTOINCREMENT")) autoIncrementKw = this.kw();
+            return list;
+          });
+          constraint = this.node("constraint_primary_key", s, { primaryKeyKw, columns, autoIncrementKw, clauses: onConflict() });
         } else {
           const direction = this.direction();
           constraint = this.node("constraint_primary_key", s, { primaryKeyKw, direction, clauses: onConflict() });

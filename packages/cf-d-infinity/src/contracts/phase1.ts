@@ -179,6 +179,13 @@ export interface TableSchema {
   /** d/ キーになる主キー (INTEGER PRIMARY KEY と WITHOUT ROWID) の `ON CONFLICT` 句。省けば ABORT。 */
   readonly pkOnConflict?: ConflictAction;
   readonly strict?: boolean;
+  /**
+   * 行を散らす slot の数 (2 のべき)。行は `d | 表 | slot | 主キー` に置き、slot は主キーの先頭の列のハッシュで決まる。
+   * 1 つの slot の中は主キーの順なので、slot ごとに頭出しして併合すれば、主キーの範囲と順を表の大きさに依らずに読める。
+   * 無ければ 65,536 (この欄ができる前に作った表。主キーの範囲は表を読み切る)。新しい表は 256 (`NEW_TABLE_HASH_SLOTS`)。
+   * 鍵の中の欄は 16 ビットのままで、slot の番号は 65,536 / hashSlots おきに並ぶ。表を作った後は変えられない。
+   */
+  readonly hashSlots?: number;
 }
 
 /** VIEW。定義は文面だけを持ち、読む文を束縛するたびに、その時点のカタログで展開する (SQLite と同じ)。 */
@@ -249,6 +256,18 @@ export interface NewInlineIndexSpec {
   readonly onConflict?: ConflictAction;
 }
 
+/**
+ * 式や文面を列に束縛した DDL が、束縛した時に見た表の形。列の番号が同じなら、型・照合・置き場所も同じなので、番号と名前の並びで
+ * 決まる。適用する時に違っていれば、式は別の列を指し、文面は今ない名前を残し得るので、束縛からやり直させる
+ * (StaleSchemaError、src/sql/bound-table.ts)。
+ */
+export interface BoundTable {
+  readonly tableId: number;
+  /** 外した列も含む、物理の列の数。 */
+  readonly slotCount: number;
+  readonly columns: readonly { readonly columnId: number; readonly name: string }[];
+}
+
 export type CatalogDdlMutation =
   | {
       readonly kind: "create_table";
@@ -258,6 +277,8 @@ export type CatalogDdlMutation =
       readonly columns: readonly NewColumnSpec[];
       /** rowidMode !== "hidden_rowid" のときの主キー列指定 (列名は columns の中から指定)。 */
       readonly pkColumns: readonly NewKeyColumnRef[];
+      /** `TableSchema.hashSlots`。省けば新しい表の既定 (256)。65,536 を渡すと、欄のない表 (前の版の配置) を作る。 */
+      readonly hashSlots?: number;
       readonly uniqueIndexes: readonly NewInlineIndexSpec[];
       /** WITHOUT ROWID 表のときだけ: `uniqueIndexes` のうち主キーより先に作られる数 (`TableSchema.pkConstraintOrder`)。 */
       readonly pkConstraintOrder?: number;
@@ -301,11 +322,8 @@ export type CatalogDdlMutation =
       readonly column: NewColumnSpec;
       /** 足す列の定義の文面。省けば表の文面を定義から作り直す。 */
       readonly columnSql?: string;
-      /**
-       * 行に束縛した式を持つときだけ: 束縛した時の表。適用する時に別の表になっていたり列が増えていたりすれば、`slotIndex` が
-       * ずれるので、束縛からやり直させる (StaleSchemaError)。
-       */
-      readonly boundTo?: { readonly tableId: number; readonly slotCount: number };
+      /** 行に束縛した式を持つときに要る。 */
+      readonly boundTo?: BoundTable;
       readonly checks?: readonly CheckConstraintSpec[];
       /** 既にある行が新しい制約を満たすかを、行を読んで確かめること。式だけで決まるなら付けない。 */
       readonly verifyRows?: boolean;
@@ -319,8 +337,8 @@ export type CatalogDdlMutation =
       readonly kind: "create_index";
       readonly name: string;
       readonly tableName: string;
-      /** 束縛時に対象表だった不変 `tableId`。適用時に同名で作り直された別表への `whereExpr` 誤束縛を防ぐ。 */
-      readonly tableId?: number;
+      /** 式か WHERE を持つときに要る。 */
+      readonly boundTo?: BoundTable;
       readonly ifNotExists: boolean;
       readonly kind_: IndexKind;
       readonly columns: readonly NewIndexColumnRef[];
@@ -358,9 +376,17 @@ export interface SyncKvCursor {
   close(): void;
 }
 
+/** カーソルの読み方の目安。持たない実装 (R2 のスナップショットなど) は無視してよい。 */
+export interface CursorOptions {
+  /** 最初に読む行数 (多くの区間の先頭だけを見る併合が 1 を渡す)。 */
+  readonly firstRows?: number;
+  /** このカーソルが手元に持つ値の大きさの上限。多くの区間を同時に読む側が、全体の予算を区間の数で割って渡す。 */
+  readonly pageBytes?: number;
+}
+
 export interface SyncMvccReadable {
   get(key: Uint8Array, readTs: HlcBytes): Uint8Array | null;
-  openCursor(span: KeySpan, readTs: HlcBytes, reverse?: boolean): SyncKvCursor;
+  openCursor(span: KeySpan, readTs: HlcBytes, reverse?: boolean, opts?: CursorOptions): SyncKvCursor;
 }
 
 /** Lane 1-B が具体的な判別共用体として定義し、Lane 1-A は不透明ペイロードとして運ぶ。 */
@@ -484,6 +510,12 @@ export interface TxnHandle {
    * Coprocessor 押し下げ可否の細粒度判定に使用する (無関係な表への書込で他表の押し下げを阻害しない)。
    */
   hasStagedWritesIn(spans: readonly KeySpan[]): boolean;
+  /**
+   * `recordReadSpan: false` で読んだ範囲のうち、答えを決めた区間を読取集合に載せる (確定のときに検証される)。
+   * 読取集合を持たない実装 (スナップショットを読む分散問い合わせなど) は持たなくてよい。
+   * lastRowAt は、区間のどちらの端が「答えを決めた最後の行」か (区間の全体を載せるときは渡さない)。試験の故障スイッチが使う。
+   */
+  recordReads?(spans: readonly KeySpan[], lastRowAt?: "start" | "end"): void;
   /** TOAST オーバーフロー用の 16 バイト一意 ID を決定的 Runtime から発番する (Q11)。 */
   newBlobId?(): Uint8Array;
   /** 表 `tableId` のいずれかの `slot16` が Region 境界で割れているか (敵対的 mid-slot16 分割検出、Q11)。 */

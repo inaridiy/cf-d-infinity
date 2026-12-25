@@ -22,13 +22,14 @@ import {
 import {
   compareBytes,
   concatBytes,
+  DATA_KEY_HEADER_LEN,
   decodeDataKeyHeader,
   decodeIndexKeyHeader,
   decodeKeyTuple,
   encodeDataSlotPrefix,
   isPureOverflowSpan,
   nextKeyAfter,
-  slot16Of,
+  slotOf,
 } from "../codec/key";
 import { encodeDataKeyForUniquePayload } from "../codec/index-entry";
 import { decodeRow } from "../codec/row";
@@ -39,6 +40,7 @@ import type {
   IndexSchema,
   KeySpan,
   KvEntry,
+  SyncKvCursor,
   SyncMvccReadable,
   TableSchema,
 } from "../contracts/phase1";
@@ -86,19 +88,36 @@ export function decodeIndexCoveringRow(
   entryValue: Uint8Array,
   index: IndexSchema,
   outputMap: readonly IndexOutputSource[],
+  /** 項目の鍵と表。出力に `pk_key` (鍵から読む主キーの列) があるときに要る。 */
+  keyed?: { readonly key: Uint8Array; readonly table: TableSchema },
 ): SqlValue[] {
   if (outputMap.length === 0) return [];
   const decoded = decodeRow(entryValue);
   const idxColCount = index.keyColumns.length;
+  let pkFromKey: SqlValue[] | undefined;
   const out: SqlValue[] = new Array(outputMap.length);
   for (let i = 0; i < outputMap.length; i++) {
     const src = outputMap[i]!;
-    out[i] =
-      src.source === "index_value"
-        ? (decoded[src.index] ?? null)
-        : (decoded[idxColCount + src.index] ?? null);
+    if (src.source === "pk_key") {
+      if (!keyed) throw new Error("index covering row: pk_key output without the entry key");
+      pkFromKey ??= decodePkFromIndexKey(keyed.key, keyed.table, index);
+      out[i] = pkFromKey[src.index] ?? null;
+    } else {
+      out[i] = src.source === "index_value" ? (decoded[src.index] ?? null) : (decoded[idxColCount + src.index] ?? null);
+    }
   }
   return out;
+}
+
+/**
+ * 一意でない索引の項目の鍵 (ヘッダ | 索引の列 | 主キーの列) から、主キーの値を読む。鍵は比較の結果だけを保つ符号化なので、
+ * 元の行と表現が違うことがある (1.0 は 1、NOCASE の 'A' は 'a')。主キーの照合で比べる限り、元の値と同じ順になる。
+ */
+function decodePkFromIndexKey(key: Uint8Array, table: TableSchema, index: IndexSchema): SqlValue[] {
+  const header = index.kind === "local" ? decodeDataKeyHeader(key) : decodeIndexKeyHeader(key);
+  if (!header) throw new Error("corrupted key: index entry without a header");
+  const afterIdx = decodeKeyTuple(key, index.keyColumns.length, header.tupleOffset, index.keyColumns.map((c) => c.dir));
+  return decodeKeyTuple(key, table.pkColumns.length, afterIdx.nextOffset, table.pkColumns.map((c) => c.dir)).values;
 }
 
 /** 二次索引 KV エントリから対応する本体データ行キー (`d/...`) を復元する (IndexLookup 用)。 */
@@ -130,7 +149,7 @@ export function buildDataRowKeyFromIndexEntry(
   const pkStart = afterIdx.nextOffset;
   const pkBytes = entry.key.subarray(pkStart);
   const pk0Res = decodeKeyTuple(entry.key, 1, pkStart, [pkDirs[0] ?? "ASC"]);
-  const slot = slot16Of(pk0Res.values[0] ?? null, pkColls[0] ?? "BINARY");
+  const slot = slotOf(table, pk0Res.values[0] ?? null, pkColls[0] ?? "BINARY");
   return concatBytes([encodeDataSlotPrefix(table.tableId, slot), pkBytes]);
 }
 
@@ -568,6 +587,11 @@ export class SyncTopNState {
     return this.capacity > 0 && this.heap.length >= this.capacity;
   }
 
+  /** 上限まで埋まっていれば、残した行のうち並びの最後の行の鍵。埋まっていなければ null。 */
+  lastKeys(): readonly SqlValue[] | null {
+    return this.isFull() ? this.heap[0]!.keys : null;
+  }
+
   /**
    * 入力が ORDER BY の先頭の `presortedKeys` 項の順に並んでいるとき、鍵 `keys` の行から後ろがもう答えに入らないか。
    * 全ての項の順に並んでいれば、同じ鍵の行も (先に来た行を残すので) 入らない。
@@ -695,6 +719,75 @@ function intersectResumeSpan(
 }
 
 /**
+ * 併合の読取が、全部の区間のページを合わせて手元に持つ値の大きさの上限。区間ごとには、これを区間の数で割った分
+ * (256 区間なら 32 KiB)。小さいほど 1 ページの行が減って頭出しが増え、大きいほど Region の記憶 (128 MiB) を使う。
+ */
+export const MERGE_PAGE_BYTES = 8 << 20;
+
+/**
+ * slot ごとの区間を、主キーの順に併合して読むカーソル。
+ *
+ * 区間はどれも 1 つの slot の行 (`d | 表 | slot | 0 | 主キー`) の中にあるので、ヘッダの後ろのバイト列を比べれば主キーの
+ * 順になる。区間ごとに 1 行だけ頭出しし、いちばん小さい (reverse なら大きい) 行を返すたびに、その区間だけを 1 つ進める。
+ * 同じ主キーの行は同じ slot にしかないので、区間の間で等しい行は出ない。
+ */
+function mergeSlotRuns(store: SyncMvccReadable, spans: readonly KeySpan[], readTs: HlcBytes, reverse: boolean): SyncKvCursor {
+  interface Run {
+    entry: KvEntry;
+    readonly cursor: SyncKvCursor;
+  }
+  const before = (a: Run, b: Run): boolean => {
+    const cmp = compareBytes(a.entry.key.subarray(DATA_KEY_HEADER_LEN), b.entry.key.subarray(DATA_KEY_HEADER_LEN));
+    return reverse ? cmp > 0 : cmp < 0;
+  };
+  // 先頭がいちばん先に返す行になる 2 分ヒープ。
+  const heap: Run[] = [];
+  const sink = (from: number) => {
+    for (let i = from; ; ) {
+      const left = 2 * i + 1;
+      const right = left + 1;
+      let first = i;
+      if (left < heap.length && before(heap[left]!, heap[first]!)) first = left;
+      if (right < heap.length && before(heap[right]!, heap[first]!)) first = right;
+      if (first === i) return;
+      [heap[i], heap[first]] = [heap[first]!, heap[i]!];
+      i = first;
+    }
+  };
+  // 区間の数だけページを同時に持つ。全部を合わせた予算を、区間の数で割って渡す (Region の記憶は 128 MiB)。
+  const runs = spans.filter((span) => !isPureOverflowSpan(span));
+  const pageBytes = Math.floor(MERGE_PAGE_BYTES / Math.max(1, runs.length));
+  for (const span of runs) {
+    const cursor = store.openCursor(span, readTs, reverse, { firstRows: 1, pageBytes });
+    const entry = cursor.next();
+    if (entry) heap.push({ entry, cursor });
+    else cursor.close();
+  }
+  for (let i = (heap.length >> 1) - 1; i >= 0; i--) sink(i);
+  return {
+    next: () => {
+      const top = heap[0];
+      if (!top) return null;
+      const { entry } = top;
+      const following = top.cursor.next();
+      if (following) {
+        top.entry = following;
+      } else {
+        top.cursor.close();
+        const last = heap.pop()!;
+        if (heap.length > 0) heap[0] = last;
+      }
+      sink(0);
+      return entry;
+    },
+    close: () => {
+      for (const run of heap) run.cursor.close();
+      heap.length = 0;
+    },
+  };
+}
+
+/**
  * D∞ v2 RegionDO 同期 Coprocessor 実行器 (`CoprocessorRunner<V2CoprocessorPlan>`)。
  * - 呼び出し側でクリップ済み・昇順・互いに素な `readSpans` 配列を単一のステートと単一の `resumeKey` で走査する。
  * - `exactHeaderMatched` 時も `readSpans` の外を一切読まない。
@@ -772,13 +865,19 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
     }
   }
 
-  const spanCount = readSpans.length;
+  // 上位 n 件のための併合は、全部の区間を 1 つの並んだ流れとして読む (答えは 1 回で返すので、続きの位置は要らない)。
+  const merged = plan.slotMerge === true && plan.scanKind === "table" && topNState !== undefined;
+  const spanCount = merged ? 1 : readSpans.length;
   for (let idx = 0; idx < spanCount && !stoppedEarly && !topNExhausted; idx++) {
-    const sp = reverse ? readSpans[spanCount - 1 - idx]! : readSpans[idx]!;
-    const effectiveSpan = intersectResumeSpan(sp, rawResumeKey, reverse);
-    if (!effectiveSpan || isPureOverflowSpan(effectiveSpan)) continue;
-
-    const cursor = store.openCursor(effectiveSpan, readTs, reverse);
+    let cursor: SyncKvCursor;
+    if (merged) {
+      cursor = mergeSlotRuns(store, readSpans, readTs, reverse);
+    } else {
+      const sp = reverse ? readSpans[spanCount - 1 - idx]! : readSpans[idx]!;
+      const effectiveSpan = intersectResumeSpan(sp, rawResumeKey, reverse);
+      if (!effectiveSpan || isPureOverflowSpan(effectiveSpan)) continue;
+      cursor = store.openCursor(effectiveSpan, readTs, reverse);
+    }
     try {
       for (;;) {
         if (!isBlocking && outRows.length >= maxStreamRows) {
@@ -831,7 +930,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
           const decoded: SqlValue[] = [{ tag: "blob", value: buildDataRowKeyFromIndexEntry(entry, plan.table, plan.index!) }];
           if (!plan.filter || passesFilter(plan.filter, decoded, evalCtx)) scanned = decoded;
         } else {
-          const decoded = decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? []);
+          const decoded = decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? [], { key: entry.key, table: plan.table });
           if (!plan.filter || passesFilter(plan.filter, decoded, evalCtx)) scanned = decoded;
         }
         if (scanned !== null) {

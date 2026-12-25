@@ -102,6 +102,11 @@ export interface ScanColumnSpec {
   readonly isRowid: boolean;
   /** FTS5 スコア疑似列 (`bm25()` / `rank`)。設定時は `slotIndex = -1`。 */
   readonly ftsScore?: BoundFtsScore;
+  /**
+   * 並べ替えの比較にだけ使う主キーの列 (`tie-order.ts` が足す)。条件や出力からは指さない。比較の結果が同じなら、値の表現は
+   * 元の行と違ってよい (索引の項目の鍵から復元した値は、1 と 1.0、'a' と 'A' を区別しない) ので、索引だけで答えられる。
+   */
+  readonly orderOnly?: true;
 }
 
 // ---- 1b. ウィンドウ関数 ----
@@ -277,6 +282,8 @@ export type LogicalPlan =
       readonly kind: "sort";
       readonly input: LogicalPlan;
       readonly orderBy: readonly OrderByItem[];
+      /** 並びの等しい行のどれが先でも、結果が変わらない (1 つの min / max を先頭の 1 行にしたもの)。 */
+      readonly anyOrderAmongTies?: boolean;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -373,9 +380,35 @@ interface WorkingScan {
 // ---- 3. 索引カバーリング射影・Coprocessor 計画 ----
 
 export interface IndexOutputSource {
-  readonly source: "index_value" | "pk_value";
-  /** index_value なら index.keyColumns 内の位置、pk_value なら table.pkColumns 内の位置。 */
+  /**
+   * index_value: 項目の値にある索引の列。pk_value: 一意索引の項目の値にある主キーの列。
+   * pk_key: 一意でない索引の項目の鍵の後ろにある主キーの列。鍵からの復元は比較の結果しか保たないので、`orderOnly` の列だけに使う。
+   */
+  readonly source: "index_value" | "pk_value" | "pk_key";
+  /** index_value なら index.keyColumns 内の位置、pk_value と pk_key なら table.pkColumns 内の位置。 */
   readonly index: number;
+}
+
+/**
+ * 主キーの順に読んで上位 n 件で止まった走査の、読取集合の決め方。
+ *
+ * 答えは「区間の中で、主キーの順に先頭から (limit + offset) 番目の行まで」で決まる。その行より後ろに行が増えても減っても
+ * 答えは変わらないので、読取集合には、どの区間も「区間の頭から、その行の主キーまで」だけを載せる。その範囲への書込は
+ * 全て競合になり、その外への書込は競合にならない。行が (limit + offset) に満たなければ、区間の全体を載せる。
+ */
+export interface KeyOrderReadBound {
+  readonly table: TableSchema;
+  /** 走査の区間。どれも 1 つの slot の行の中にある。 */
+  readonly spans: readonly KeySpan[];
+  /** 1 つの値で固定された、主キーの先頭からの列の数 (どの区間の鍵も、その値の符号で始まる)。 */
+  readonly fixedCols: number;
+  /**
+   * 主キーの各列の値を持つ ORDER BY の項の番号。固定された列より後ろに、項にない列 (-1) があれば、範囲を決められないので
+   * 区間の全体を載せる。
+   */
+  readonly pkTerms: readonly number[];
+  /** 主キーの大きい方から読んだ。 */
+  readonly reverse: boolean;
 }
 
 export interface CoprocessorPartialAggSpec {
@@ -428,6 +461,12 @@ export interface V2CoprocessorPlan extends CoprocessorPlanBase {
   readonly outputSlots: readonly number[];
   readonly indexOutputMap?: readonly IndexOutputSource[];
   readonly reverse?: boolean;
+  /**
+   * 表の走査の区間を、主キーの順に併合して読む (topN と一緒に使う)。区間はどれも 1 つの slot の行 (kind = 0) の中にあり、
+   * その中は主キーの順に並んでいる。区間ごとに頭出しし、鍵のヘッダの後ろ (主キーの符号) の小さい順 (reverse なら大きい順) に
+   * 行を取り出すので、上位 n 件は「区間の数 + n 行」で決まる。Region をまたぐ分は、Worker の上位 n 件が併合する。
+   */
+  readonly slotMerge?: boolean;
   readonly filter?: BoundExpr;
   readonly project?: readonly BoundExpr[];
   readonly partialAgg?: CoprocessorPartialAggSpec;
@@ -460,6 +499,14 @@ export type PhysicalPlan =
       readonly exactHeaderMatched: boolean;
       /** 主キー述語で範囲を絞り込んだ走査なら true (全表走査は false)。 */
       readonly narrowed?: boolean;
+      /** 先頭から連続して単一定数等値で固定された主キーの列の数 (その後ろの列の順に行が並ぶ)。 */
+      readonly singleValuePrefixCols?: number;
+      /**
+       * 主キーの先頭の列の範囲 (`id > ?`) を、slot ごとの区間にしたもの。Coprocessor にはこれを渡し、当たる行だけを読む。
+       * Worker が自分で読むとき (確定していない書込と重なる、条件を Region で評価できない) は、区間ごとに RPC が要るので
+       * 使わず、`spans` (表の全体) を読んで条件で落とす。
+       */
+      readonly slotSpans?: readonly KeySpan[];
       readonly outputSlots: readonly number[];
       readonly residualFilter?: BoundExpr;
       readonly schema: readonly OutputColumn[];
@@ -473,6 +520,8 @@ export type PhysicalPlan =
       readonly exactHeaderMatched: boolean;
       /** 先頭から連続して単一定数等値 (`=` / `IS NULL`) で固定された索引キー列数。 */
       readonly singleValuePrefixCols?: number;
+      /** 上位 `TopN` が第 1 ORDER BY キー単調順を利用できるときの読取バッチ縮小ヒント (`limit + offset`)。 */
+      readonly topKHint?: number;
       /** 索引キー述語または部分索引で範囲を絞り込んだ走査なら true (全件カバーリング走査は false)。 */
       readonly narrowed?: boolean;
       readonly outputMap: readonly IndexOutputSource[];
@@ -504,6 +553,11 @@ export type PhysicalPlan =
       readonly coprocessorPlan: V2CoprocessorPlan;
       /** 取引内に未確定書込バッファがある場合 (RYOW) に自動切替する等価フォールバック計画。 */
       readonly fallbackPlan: PhysicalPlan;
+      /**
+       * 読んだ区間を、読取集合に載せない。すぐ上の上位 n 件の節 (`top_n.readBound`) が、答えを決めた範囲だけを載せる。
+       * フォールバック計画に切り替わったときは、その走査が自分で全部を載せる。
+       */
+      readonly unrecordedReads?: boolean;
       readonly schema: readonly OutputColumn[];
     }
   | {
@@ -601,6 +655,8 @@ export type PhysicalPlan =
       readonly primaryKeyPresorted?: boolean;
       /** 入力が既に満たしている `orderBy` の先頭からの項の数 (省けば 1)。 */
       readonly presortedKeys?: number;
+      /** 入力の走査が主キーの順に併合して読むとき、読取集合に載せる範囲の決め方。 */
+      readonly readBound?: KeyOrderReadBound;
       readonly schema: readonly OutputColumn[];
     }
   | {

@@ -4,7 +4,7 @@
 // - `node:sqlite` vs D∞ (1 Region) vs D∞ (4 Regions, `splitTables`) の配置等価と `PRAGMA index_list`
 // - P0-1 / S2a-1: `PredicateEvalError` によるオンライン DDL 取消・後続復旧・公開前 `oldSlots` 保護
 // - 述語には、行の値だけで決まる式なら何でも書ける。書けない式は SQLite と同じ文言で断る
-// - P0-2: 古いカタログ借用中の `DROP/CREATE` 表再作成に対する自動確定・明示取引内（再実行含む）の `tableId` 検証
+// - P0-2: 古いカタログ借用中の `DROP/CREATE` 表再作成に対する自動確定・明示取引内の、束縛した表の検証
 // - P1-1 / 再チェック P2: `ON CONFLICT` ターゲット照合（3 種 `rowidMode`、非部分での `WHERE` 無視、作成順、`COLLATE` 行列、`0.0` vs `-0.0`、`?`）
 // - P1-3 / P1-2: Q4/Q5 新規 red 5 変種の決定的反例順序テスト (`docs/model-coverage.md` 対応)
 // - P1-4: `InMemTxnClient` の部分索引整合
@@ -23,6 +23,7 @@ import {
 import { SqlEngine } from "../src/exec/engine";
 import type { UniqueBackfillBatch } from "../src/region/region-kernel";
 import { sleep } from "../src/runtime";
+import { boundTableOf } from "../src/sql/bound-table";
 import type { BoundExpr } from "../src/sql/expr-ir";
 import { sqlInt, sqlText, type SqlValue } from "../src/value";
 import { expectSameEverywhere } from "./oracle/placement-diff";
@@ -385,7 +386,7 @@ describe("partial-index", () => {
     const e = worker(c);
     await c.run(e.run("CREATE TABLE t (id INTEGER PRIMARY KEY, m TEXT, n INTEGER)"));
     await c.run(e.run("INSERT INTO t VALUES (1, 'bad1', 10), (2, 'bad2', 20), (3, 'bad3', 30)"));
-    const tableId = c.meta.getCatalog().tablesByFoldedName.get("t")!.tableId;
+    const table = c.meta.getCatalog().tablesByFoldedName.get("t")!;
 
     const badPred: BoundExpr = {
       kind: "binary",
@@ -405,7 +406,7 @@ describe("partial-index", () => {
       kind: "create_index",
       name: "i_bad",
       tableName: "t",
-      tableId,
+      boundTo: boundTableOf(table),
       ifNotExists: false,
       kind_: "global",
       columns: [{ columnName: "n", dir: "ASC", collation: "BINARY" }],
@@ -461,7 +462,7 @@ describe("partial-index", () => {
       await expect(c.run(b.run("INSERT INTO t VALUES (7, 9, 1)"))).rejects.toThrow(ConstraintError);
     }
 
-    // 2. 明示取引内: StaleSchemaError で弾かれ、同じ開いた取引内の再実行で新しい表に正しく束縛される
+    // 2. 明示取引内: 最初の DDL で最新の版に進み、同じ文の中で新しい表に束縛し直す
     {
       const { c } = makeCluster({ seed: 31, regions: 2, catalogLeaseMs: 1_000 });
       const a = worker(c);
@@ -472,9 +473,6 @@ describe("partial-index", () => {
       await c.run(b.run("DROP TABLE t"));
       await c.run(b.run("CREATE TABLE t (a INT, other INT, flag INT)"));
 
-      await expect(c.run(a.run("CREATE UNIQUE INDEX i_flag ON t (a) WHERE flag = 1"))).rejects.toThrow(StaleSchemaError);
-      expect(a.inTransaction()).toBe(true);
-      // acquireSchema() が published を取り直済みのため、同一取引内の再実行で正しく束縛される。
       await c.run(a.run("CREATE UNIQUE INDEX i_flag ON t (a) WHERE flag = 1"));
       await c.run(a.run("COMMIT"));
 

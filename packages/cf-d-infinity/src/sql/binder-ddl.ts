@@ -55,6 +55,7 @@ import { orderGeneratedColumns } from "../codec/generated";
 import { bindRowExpr, type RowExprTable } from "./binder-row-expr";
 import { checkHoldsForDefaults } from "./row-expr";
 import { foreignKeysOf, foreignKeysOfColumn } from "./foreign-keys";
+import { boundTableOf } from "./bound-table";
 import { declaredAffinity, fitsStrictType, strictTypeProblem } from "./strict";
 
 /** まだ束縛していない CHECK。列が全て出揃ってから束縛する (後ろの列も参照できる)。 */
@@ -479,6 +480,7 @@ export function bindCreateTable(
         }
         const items = c.columns.expr.items as Node[];
         declaredPk = items.map((it) => parseKeyColumnSpec(it, colMap, note));
+        pkAutoIncrement = c.autoIncrementKw !== undefined;
         if (declaredPk.some((k) => colMetaMap.get(asciiFold(k.columnName))!.generated)) throw new SqlError(GENERATED_PRIMARY_KEY);
         pending.push({ kind: "pk", columns: declaredPk, onConflict });
         break;
@@ -512,6 +514,12 @@ export function bindCreateTable(
 
   let rowidMode: RowidMode;
   let pkColumns: NewKeyColumnRef[] = [];
+  // INTEGER PRIMARY KEY になる主キー: 1 列で、型がちょうど INTEGER。列制約の DESC だけは外れる (表制約の向きは、SQLite は見ない)。
+  const integerPk =
+    declaredPk?.length === 1 &&
+    colMetaMap.get(asciiFold(declaredPk[0]!.columnName))!.isExactIntegerType &&
+    (!pkAtColumn || declaredPk[0]!.dir === "ASC");
+  if (pkAutoIncrement && !integerPk) throw new SqlError("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY");
 
   if (withoutRowid) {
     if (!declaredPk || declaredPk.length === 0) {
@@ -521,19 +529,11 @@ export function bindCreateTable(
       throw new SqlError("AUTOINCREMENT not allowed on WITHOUT ROWID tables");
     }
     rowidMode = "without_rowid";
-    pkColumns = declaredPk;
-  } else if (declaredPk && declaredPk.length === 1) {
-    const pkCol = declaredPk[0]!;
-    const meta = colMetaMap.get(asciiFold(pkCol.columnName))!;
-    if (meta.isExactIntegerType && pkCol.dir === "ASC") {
-      rowidMode = "ipk";
-      pkColumns = [{ columnName: pkCol.columnName, dir: "ASC", collation: "BINARY" }];
-    } else {
-      if (pkAutoIncrement) {
-        throw new SqlError("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY");
-      }
-      rowidMode = "hidden_rowid";
-    }
+    // SQLite は integerPk を列の名前と向きだけから索引にするので、表制約に書いた照合順序は残らず、列の照合順序になる。
+    pkColumns = integerPk ? declaredPk.map((k) => ({ ...k, collation: colMap.get(asciiFold(k.columnName))!.collation })) : declaredPk;
+  } else if (integerPk) {
+    rowidMode = "ipk";
+    pkColumns = [{ columnName: declaredPk![0]!.columnName, dir: "ASC", collation: "BINARY" }];
   } else {
     rowidMode = "hidden_rowid";
   }
@@ -543,32 +543,19 @@ export function bindCreateTable(
   const ipkFolded = rowidMode === "ipk" ? asciiFold(pkColumns[0]!.columnName) : undefined;
   const uniqueIndexes: NewInlineIndexSpec[] = [];
   // WITHOUT ROWID の主キーが作成順で何番目か (`TableSchema.pkConstraintOrder`)。SQLite は主キーを宣言位置で索引に
-  // するが、単一列で型がちょうど INTEGER の主キー (列制約なら DESC 以外、表制約なら向きを問わない。rowid 表で
-  // INTEGER PRIMARY KEY になる形) は宣言時には rowid 別名として扱い、表の定義を閉じるときに索引にするため、
+  // するが、INTEGER PRIMARY KEY になる形 (integerPk) は宣言時には rowid 別名として扱い、表の定義を閉じるときに索引にするため、
   // 全ての UNIQUE の後に作られる。
   let pkConstraintOrder: number | undefined;
   // 定義を閉じるときに索引にする WITHOUT ROWID の主キー。SQLite は自動索引の番号もそのとき (全ての UNIQUE の後) に振るので、
   // 宣言の位置では番号を使わない (`k INTEGER PRIMARY KEY, u UNIQUE` の u は sqlite_autoindex_<表>_1)。
-  let pkDeferred = false;
-  if (rowidMode === "without_rowid") {
-    const pk0 = pkColumns[0]!;
-    pkDeferred =
-      pkColumns.length === 1 &&
-      colMetaMap.get(asciiFold(pk0.columnName))!.isExactIntegerType &&
-      (!pkAtColumn || pk0.dir === "ASC");
-  }
+  const pkDeferred = rowidMode === "without_rowid" && integerPk;
   // 同じ列と照合順序の UNIQUE と主キーは 1 つの索引になり、番号も使わない (sqlite3CreateIndex)。ON CONFLICT 句は書いた方が勝ち、
   // 違う句を書けば誤りになる。
   const made: { pk: boolean; readonly columns: readonly NewKeyColumnRef[]; onConflict?: ConflictAction }[] = [];
   const pkClause = pending.find((pc) => pc.kind === "pk")?.onConflict;
-  const inOrder = pkDeferred ? [...pending.filter((pc) => pc.kind === "unique"), ...pending.filter((pc) => pc.kind === "pk")] : pending;
+  const inOrder = pkDeferred ? [...pending.filter((pc) => pc.kind === "unique"), { ...pending.find((pc) => pc.kind === "pk")!, columns: pkColumns }] : pending;
   for (const { kind, columns, onConflict } of inOrder) {
-    if (rowidMode === "ipk") {
-      if (kind === "pk") continue;
-      // INTEGER PRIMARY KEY 列単独の UNIQUE は d/ キーと同じ制約なので索引を作らない。ON CONFLICT 句があれば、検査の順が違うので作る。
-      const sameAsPk = columns.length === 1 && asciiFold(columns[0]!.columnName) === ipkFolded;
-      if (sameAsPk && !onConflict && !pkClause) continue;
-    }
+    if (rowidMode === "ipk" && kind === "pk") continue;
     const same = made.find(
       (m) =>
         m.columns.length === columns.length &&
@@ -591,6 +578,10 @@ export function bindCreateTable(
     (action && action !== "ABORT" ? { [key]: action } : {}) as { readonly [P in K]?: ConflictAction };
   made.forEach((m, i) => {
     if (m.pk && rowidMode === "without_rowid") return;
+    // INTEGER PRIMARY KEY 列単独の UNIQUE は d/ キーと同じ制約なので、書込を増やさないよう索引を作らず、番号だけを使う
+    // (SQLite は作る)。ON CONFLICT 句があれば、検査の順が違うので作る。
+    const sameAsPk = m.columns.length === 1 && asciiFold(m.columns[0]!.columnName) === ipkFolded;
+    if (sameAsPk && !m.onConflict && !pkClause) return;
     const origin = m.pk ? "pk" : "unique_constraint";
     uniqueIndexes.push({ name: `sqlite_autoindex_${name}_${i + 1}`, kind: "unique", origin, columns: m.columns, ...stored(m.onConflict, "onConflict") });
   });
@@ -719,7 +710,7 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot, names?: Na
     kind: "create_index",
     name,
     tableName: table.name,
-    tableId: table.tableId,
+    boundTo: boundTableOf(table),
     ifNotExists,
     kind_,
     columns: cols,
@@ -770,7 +761,7 @@ function bindAddedColumn(
   }
   return {
     column,
-    boundTo: { tableId: table.tableId, slotCount: slotIndex },
+    boundTo: boundTableOf(table),
     ...(checks.length > 0 ? { checks } : {}),
     ...(verifyRows || requireEmpty !== undefined ? { verifyRows: true } : {}),
     ...(requireEmpty !== undefined ? { requireEmpty } : {}),

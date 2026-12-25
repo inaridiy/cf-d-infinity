@@ -8,7 +8,7 @@
 // 答えも毎回 SQLite と比べる。最後に、費用の増えなかった文を 1 つの取引で続けて流し、未確定の書込が積み重なった中でも
 // 答えが合い、費用が単独のときから膨らまないことを確かめる。
 
-import { runV2Coprocessor } from "../../src/exec/coprocessor";
+import { MERGE_PAGE_BYTES, runV2Coprocessor } from "../../src/exec/coprocessor";
 import { SqlEngine } from "../../src/exec/engine";
 import { UnsupportedError } from "../../src/errors";
 import { SqliteOracle } from "../oracle/sqlite-oracle";
@@ -32,7 +32,7 @@ export interface Options {
 
 export const DEFAULTS: Options = { statements: 60, rows: 300, txnStatements: 100, shrink: true };
 
-export type Kind = "answer" | "refused" | "rows-grow" | "rpcs-grow" | "rows-over" | "txn-answer" | "txn-cost";
+export type Kind = "answer" | "refused" | "rows-grow" | "rpcs-grow" | "rows-over" | "held-over" | "txn-answer" | "txn-cost";
 
 export interface Finding {
   kind: Kind;
@@ -82,6 +82,8 @@ const rowsGrow = (small: number, large: number) => large > small * 1.5 + 32;
 const rpcsGrow = (small: number, large: number) => large > small + 2;
 /** 読む行の上限。熱い行は全部で百数十行で、索引の項目と本体を別に数えても、1 文がこれを超えて読む理由はない。 */
 const ROWS_BUDGET = 2_000;
+/** 1 つの Region のカーソルが同時に持つページの大きさの上限 (併合の予算。Region の記憶は 128 MiB)。 */
+const HELD_BUDGET = MERGE_PAGE_BYTES;
 
 /**
  * 原因の分類。文の形と SQLite の計画から決める。上にあるものを先に当てる。
@@ -89,20 +91,23 @@ const ROWS_BUDGET = 2_000;
  */
 export function causeOf(stmt: Stmt, plan: readonly string[]): string {
   const text = plan.join(" / ");
-  // 1 列の主キーを、範囲か順序で読んでいる。D∞ は行を主キーのハッシュで散らすので、主キーの順に読む道がない。
-  // SQLite は、結合の相手の列 (`b.p = a.id`) にもその範囲を移して使う。
-  if (/PRIMARY KEY \((\w+=\? AND )*(rowid|id)[<>]\?/.test(text) || /sqlite_autoindex_t\d_1 \(id[<>]\?/.test(text)) return "pk-order";
-  if (/\((p|q)>\? AND (p|q)<\?\)/.test(text) && /\.id (BETWEEN|>=|<=|<|>) /.test(stmt.sql)) return "pk-order";
-  if (/USING INDEX \w+ \(\w+=\? AND rowid[<>]\?/.test(text)) return "pk-order";
-  if (stmt.tags.includes("minmax") && /^SEARCH \S+( USING (COVERING INDEX sqlite_autoindex_t\d_1|INTEGER PRIMARY KEY))?$/m.test(plan.join("\n"))) return "pk-order";
   if (/\(n>\? AND n<\?\)/.test(text) && / LIKE '/.test(stmt.sql)) return "like-prefix";
   if (/LIST SUBQUERY/.test(text)) return "in-subquery-driver";
   if (stmt.tags.includes("derived-agg")) return "derived-aggregate";
-  // 並びが行を 1 つに決めない ORDER BY ... LIMIT (主キーを含まない)。
+  // 主キーを書いていない ORDER BY ... LIMIT。同じ順位の行の順は主キーで決まる (tie-order.ts) ので、索引の順に読める。
   if ((stmt.tags.includes("latest") || stmt.tags.includes("paging")) && /ORDER BY a\.c( DESC)? LIMIT/.test(stmt.sql)) return "order-ties";
   // 書換えが直す原因 (PENDING)。
   if (/MULTI-INDEX OR/.test(text)) return "or-across-columns";
   if (stmt.tags.includes("corr-range-only") || stmt.tags.includes("corr-range")) return "correlated-range";
+  // 1 列の主キーを、範囲か順序で読んでいる。slot ごとの区間とその併合で読める (test/pk-order.test.ts) ので、これだけが
+  // 原因の文は、もう増えない。副問い合わせを持つ文は、その評価が原因でありうるので、下の形の分類に回す。
+  // SQLite は、結合の相手の列 (`b.p = a.id`) にもその範囲を移して使う。
+  if (stmt.tags.includes("minmax") && /^SEARCH \S+( USING (COVERING INDEX sqlite_autoindex_t\d_1|INTEGER PRIMARY KEY))?$/m.test(plan.join("\n"))) return "pk-order";
+  if (!stmt.tags.includes("subquery")) {
+    if (/PRIMARY KEY \((\w+=\? AND )*(rowid|id)[<>]\?/.test(text) || /sqlite_autoindex_t\d_1 \(id[<>]\?/.test(text)) return "pk-order";
+    if (/\((p|q)>\? AND (p|q)<\?\)/.test(text) && /\.id (BETWEEN|>=|<=|<|>) /.test(stmt.sql)) return "pk-order";
+    if (/USING INDEX \w+ \(\w+=\? AND rowid[<>]\?/.test(text)) return "pk-order";
+  }
   if (stmt.tags.includes("minmax")) return "min-max";
   if (stmt.tags.includes("latest")) return "ordered-limit";
   // 形からは原因を決められないもの。文のいちばん特徴のある形を名前にする。
@@ -115,11 +120,9 @@ export function causeOf(stmt: Stmt, plan: readonly string[]): string {
  * 答えの違いと拒否は、常に落とす。
  */
 export const KNOWN: Record<string, string> = {
-  "pk-order": "行を主キーのハッシュで散らすので、1 列の主キーの範囲・主キーの順の LIMIT・主キーの min / max は表を読み切る",
   "like-prefix": "NOCASE の列への `LIKE 'abc%'` を、索引の範囲にしない",
   "in-subquery-driver": "IN (副問い合わせ) の結果から外側を索引で引かない",
   "derived-aggregate": "集約したビューとの結合で、外側の等値をビューの中へ伝えない",
-  "order-ties": "並びの等しい行がありうる ORDER BY ... LIMIT は、索引の順に読まない (読み方で違う行を返さないため)",
 };
 /**
  * まだ入れていない計画の書換えが直す原因。書換えを入れたコミットが、ここから外す。`other:*` は、形から原因を
@@ -129,12 +132,17 @@ export const PENDING: Record<string, string> = {
   "other:*": "相関スカラー集約の内側を外側の鍵で絞る、内部結合の順序 (絞れる表から読み始める)",
   "or-across-columns": "列をまたぐ OR を、索引ごとの読取の和にする",
   "correlated-range": "相関の条件が範囲のとき、内側を外側の値で索引の区間にする",
-  "min-max": "1 つの min / max を、索引の端の 1 行で答える",
-  "ordered-limit": "並びが行を 1 つに決める ORDER BY ... LIMIT を、その並びの索引で読む",
 };
 const known = (cause: string) => cause in KNOWN || cause in PENDING || ("other:*" in PENDING && cause.startsWith("other:"));
-/** 取引の中で、行ごとの副問い合わせの評価が直列に並ぶ形。費用は増えないが、往復が外側の行の数だけ続く。 */
-const KNOWN_TXN = new Set(["correlated-range", "other:subquery", "other:sub-in-select", "other:sub-in-set"]);
+/**
+ * 取引の中でだけ費用が増える、直していない形。
+ * - 行ごとの副問い合わせの評価が直列に並ぶ形。費用は増えないが、往復が外側の行の数だけ続く。
+ * - key-order-own-writes: 主キーの範囲と順を slot ごとに読む文 (test/pk-order.test.ts) は、取引が同じ範囲に書いた後は
+ *   Coprocessor を使えず、Worker が表を読んで自分の書込を重ねる。再現は test/open/key-order-own-writes.test.ts。
+ */
+const KNOWN_TXN = new Set(["correlated-range", "other:subquery", "other:sub-in-select", "other:sub-in-set", "key-order-own-writes"]);
+/** D∞ の計画が、表を slot ごとの区間 (100 以上の区間) で読むか。 */
+const readsSlotRuns = (plan: string) => /CoprocessorScan\(tbl:.*spans=\d{3,}\)/.test(plan);
 
 const cost = (m: Measure) => ({ rows: m.rows, rpcs: m.rpcs, trips: m.trips, methods: m.methods });
 const modeOf = (stmt: Stmt): Mode => (stmt.kind === "select" ? "auto" : "rollback");
@@ -174,6 +182,9 @@ async function check(beds: Beds, stmt: Stmt, schema: Schema): Promise<Checked> {
   const large = await beds.large.measure(stmt.sql, mode);
   const diffLarge = answerDiff(stmt, beds.large.sqlite(stmt.sql, mode), large.outcome);
   if (diffLarge) problems.push({ kind: "answer", detail: `詰め物 ${beds.large.n} 行: ${diffLarge}` });
+  // 読む行と違って、既知の原因でも通さない (Region の記憶を超えれば、Region が止まる)。
+  const held = Math.max(small.held, large.held);
+  if (held > HELD_BUDGET) problems.push({ kind: "held-over", detail: `カーソルが同時に持つページ ${(held / 2 ** 20).toFixed(1)} MiB` });
   const numbers = `読む行 ${small.rows} → ${large.rows}、RPC ${small.rpcs} → ${large.rpcs} (${large.methods})、直列の往復 ${small.trips} → ${large.trips}`;
   if (rowsGrow(small.rows, large.rows)) problems.push({ kind: "rows-grow", detail: numbers });
   else if (rpcsGrow(small.rpcs, large.rpcs)) problems.push({ kind: "rpcs-grow", detail: numbers });
@@ -322,6 +333,7 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
             report.findings.push({
               kind: "txn-cost",
               ...where,
+              ...(readsSlotRuns(await bed.explain(stmt.sql)) ? { cause: "key-order-own-writes" } : {}),
               detail: `取引の ${k} 文目 (詰め物 ${bed.n} 行): 読む行 単独 ${alone.rows} → 取引 ${got.rows}、RPC ${alone.rpcs} → ${got.rpcs} (${got.methods})、直列の往復 ${alone.trips} → ${got.trips}`,
             });
           total.rpcs += got.rpcs;
@@ -344,7 +356,7 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
 /** 落とす検出: 答えの違い・拒否と、既知でない原因の費用。 */
 export function failures(report: SeedReport): Finding[] {
   return report.findings.filter(
-    (f) => f.kind === "answer" || f.kind === "refused" || f.kind === "txn-answer" || !(known(f.cause) || (f.kind === "txn-cost" && KNOWN_TXN.has(f.cause))),
+    (f) => f.kind === "answer" || f.kind === "refused" || f.kind === "held-over" || f.kind === "txn-answer" || !(known(f.cause) || (f.kind === "txn-cost" && KNOWN_TXN.has(f.cause))),
   );
 }
 
