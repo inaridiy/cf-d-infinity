@@ -24,6 +24,8 @@ import type { CatalogDdlMutation, CatalogSnapshot, IndexSchema, KeySpan, KvEntry
 import { KEYSPACE_START, KEYSPACE_END } from "../contracts/phase1";
 import { ConstraintError, ResourceLimitError, SqlError } from "../errors";
 import { collectColRefs } from "../sql/expr";
+import type { Runtime } from "../runtime";
+import { ConnectionState } from "../sql/connection-funcs";
 import { checkPasses, rowExprContext } from "../sql/row-expr";
 import type { SqlValue } from "../value";
 
@@ -132,7 +134,7 @@ export function tableSpans(tableId: number): KeySpan[] {
  * ADD COLUMN が足した制約 (CHECK と、生成列の NOT NULL) を、既にある行が満たすかを確かめる。取引の中の CREATE INDEX と同じく、表の行を 1 つの時刻で読み、読んだ
  * 区間が確定時に検証されるので、並行して書かれた行も見落とさない。
  */
-export async function verifyAddedColumn(tx: TxnHandle, next: CatalogSnapshot, op: CatalogDdlMutation, nowMs: number): Promise<void> {
+export async function verifyAddedColumn(tx: TxnHandle, next: CatalogSnapshot, op: CatalogDdlMutation, runtime: Runtime): Promise<void> {
   if (op.kind !== "add_column" || !op.verifyRows) return;
   // 空かどうかの判断も、表の区間を読んだことが確定時に検証される。古い版の Worker が先に行を確定していれば、この取引は
   // 確定できない。後なら、その書込は締め切られた版として断られ、新しい列を知ってから書き直す。
@@ -141,7 +143,7 @@ export async function verifyAddedColumn(tx: TxnHandle, next: CatalogSnapshot, op
   const refs = new Set<number>(added === undefined ? [] : [added]);
   for (const check of op.checks ?? []) collectColRefs(check.expr, refs);
   const stored = storedSlotsFor(table, [...refs]);
-  const ctx = rowExprContext("check", nowMs);
+  const ctx = rowExprContext("check", runtime.now(), new ConnectionState(runtime));
   for await (const { key, value } of tx.scanKv(encodeDataTableSpan(table.tableId))) {
     if (header(key)?.indexId !== 0) continue;
     if (op.requireEmpty !== undefined) throw new SqlError(op.requireEmpty);

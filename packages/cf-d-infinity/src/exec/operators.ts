@@ -8,6 +8,7 @@
 //   RegionDO へ押し下げ実行し、対象区間内に未確定書込があるとき (RYOW) のみ `fallbackPlan` へ切替える。
 // - 非相関サブクエリは 1 クエリ実行内でメモ化し、相関サブクエリは `outerRows` を渡して行ごとに評価する。
 
+import { canEvalOnRegion } from "../sql/connection-funcs";
 import {
   DEFAULT_BATCH_SIZE,
   emptyBatch,
@@ -112,7 +113,8 @@ export interface ExecRuntime {
   readonly outerRows?: readonly (readonly SqlValue[])[];
   readonly optOptions?: OptimizeOptions;
   readonly maxMemoryBytes?: number;
-  readonly uncorrelatedCache?: Map<LogicalPlan, UncorrelatedCacheEntry>;
+  /** 文の中で 1 度だけ実行するものの結果。相関のない副問い合わせは計画で、乱数を含む CTE は番号 (`Shared.key`) で引く。 */
+  readonly uncorrelatedCache?: Map<LogicalPlan | number, UncorrelatedCacheEntry>;
   /** 再帰 CTE の腕が読む作業表の行 (`workId` ごと)。 */
   readonly workTables?: ReadonlyMap<number, readonly SqlValue[][]>;
   /** 再帰 CTE の腕の中で、展開をまたいで使い回すもの (計画の節ごとのハッシュ表や行)。 */
@@ -121,7 +123,7 @@ export interface ExecRuntime {
 
 /** `ExecRuntime` から `EvalContext` (非相関サブクエリキャッシュ統合済み) を構築する。 */
 export function buildEvalContext(rt: ExecRuntime): EvalContext {
-  const cache = rt.uncorrelatedCache ?? new Map<LogicalPlan, UncorrelatedCacheEntry>();
+  const cache = rt.uncorrelatedCache ?? new Map<LogicalPlan | number, UncorrelatedCacheEntry>();
   const subqueryRunner: SubqueryRunner = {
     async runSubquery(
       query: LogicalPlan,
@@ -169,6 +171,7 @@ export function buildEvalContext(rt: ExecRuntime): EvalContext {
     params: rt.params,
     outerRows: rt.outerRows,
     nowMs: rt.nowMs,
+    connection: rt.optOptions?.connection,
     subqueryRunner,
   };
 }
@@ -1316,7 +1319,7 @@ class IndexLookupJoinOperator implements BatchOperator {
       const midSlotSplit = !index && this.rt.txn.hasMidSlotBoundary?.(table.tableId) === true;
       if (!midSlotSplit && !this.rt.optOptions?.disableOptimizations && !this.rt.txn.hasStagedWritesIn(norm)) {
         const rf = this.plan.rightResidualFilter;
-        const pushFilter = rf !== undefined && !this.rightFilterHasSub && !exprHasOuterRef(rf);
+        const pushFilter = rf !== undefined && canEvalOnRegion(rf);
         const coproPlan: V2CoprocessorPlan = index
           ? {
               kind: "v2_scan",
@@ -2750,6 +2753,30 @@ class StepCacheOperator implements BatchOperator {
   close(): void {}
 }
 
+/** 乱数を含む CTE の中身。最初に読まれたときに全部の行を作り、文の終わりまで覚える。 */
+class SharedOperator implements BatchOperator {
+  private cursor = 0;
+  constructor(
+    private readonly plan: Extract<PhysicalPlan, { kind: "shared" }>,
+    private readonly rt: ExecRuntime,
+  ) {}
+  open(): void {
+    this.cursor = 0;
+  }
+  async next(): Promise<Batch | null> {
+    const cache = this.rt.uncorrelatedCache!;
+    let entry = cache.get(this.plan.key);
+    if (!entry) {
+      entry = { rows: await collectPlanRows(this.plan.input, this.rt), complete: true };
+      cache.set(this.plan.key, entry);
+    }
+    const chunk = entry.rows.slice(this.cursor, this.cursor + DEFAULT_BATCH_SIZE);
+    this.cursor += chunk.length;
+    return chunk.length > 0 ? fromRows(chunk) : null;
+  }
+  close(): void {}
+}
+
 // ---- 演算子ツリービルダー ----
 
 /**
@@ -2816,6 +2843,8 @@ export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime, drained = fal
       return new WorkingScanOperator(rt.workTables?.get(plan.workId) ?? []);
     case "step_cache":
       return new StepCacheOperator(plan, rt);
+    case "shared":
+      return new SharedOperator(plan, rt);
   }
 }
 

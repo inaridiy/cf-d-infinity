@@ -59,6 +59,7 @@ function columnsMayCarryJson(plan: LogicalPlan): (index: number) => boolean {
     case "limit":
     case "distinct":
     case "subquery_scan":
+    case "shared":
       return columnsMayCarryJson(plan.input);
     case "project": {
       const input = columnsMayCarryJson(plan.input);

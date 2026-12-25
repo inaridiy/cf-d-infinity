@@ -88,6 +88,7 @@ export class TxAlarmMultiplexer {
     this.runtime = {
       now: () => base.now(),
       random: () => base.random(),
+      randomBytes: (n) => base.randomBytes(n),
       uuid: () => base.uuid(),
       after: (ms, fn) => {
         const handle = this.nextHandle++;

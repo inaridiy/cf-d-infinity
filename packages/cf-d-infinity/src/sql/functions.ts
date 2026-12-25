@@ -24,6 +24,7 @@ import {
   type SqlReal,
   type SqlValue,
 } from "../value";
+import { evalConnectionFunc } from "./connection-funcs";
 import { TIME_FUNCS, evalTimeFunc } from "./datetime";
 import { JSON_SCALAR_FUNCS, PLAIN_TEXT_FUNC, evalJsonFunc, jsonFuncArity, withoutSubtype } from "./json";
 import { EMPTY_EVAL_CTX, comparisonAffinity, type EvalContext } from "./expr-ir";
@@ -818,6 +819,13 @@ export function evalScalarFunc(
       return sqlText(out);
     }
 
+    case "random":
+    case "randomblob":
+    case "changes":
+    case "total_changes":
+    case "last_insert_rowid":
+      return evalConnectionFunc(name, args, ctx, castToInt64);
+
     case "zeroblob": {
       const v = args[0]!;
       if (v === null) return sqlBlob(new Uint8Array(0));
@@ -1006,6 +1014,11 @@ const SCALAR_FUNC_ARITY: Readonly<Record<string, readonly [number, number]>> = {
   unicode: [1, 1],
   char: [0, Infinity],
   zeroblob: [1, 1],
+  random: [0, 0],
+  randomblob: [1, 1],
+  changes: [0, 0],
+  total_changes: [0, 0],
+  last_insert_rowid: [0, 0],
   min: [1, Infinity],
   max: [1, Infinity],
   like: [2, 3],

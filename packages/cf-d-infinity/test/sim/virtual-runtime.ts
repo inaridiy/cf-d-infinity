@@ -61,6 +61,12 @@ export class SeededRng {
     return (hi * 67108864 + lo) / 9007199254740992;
   }
 
+  bytes(n: number): Uint8Array {
+    const out = new Uint8Array(n);
+    for (let i = 0; i < n; i++) out[i] = this.nextUint32() >>> 24;
+    return out;
+  }
+
   /** [min, maxExclusive) の整数を返す。 */
   int(min: number, maxExclusive: number): number {
     if (maxExclusive <= min) {
@@ -259,6 +265,10 @@ export class VirtualRuntime implements Runtime {
 
   random(): number {
     return this.rng.nextFloat();
+  }
+
+  randomBytes(n: number): Uint8Array {
+    return this.rng.bytes(n);
   }
 
   uuid(): string {

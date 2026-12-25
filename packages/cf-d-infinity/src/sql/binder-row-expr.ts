@@ -7,6 +7,7 @@ import type { CatalogSnapshot, RowExprSpec, TableSchema } from "../contracts/pha
 import { SqlError } from "../errors";
 import { asciiFold } from "../value";
 import { BindState, astContainsSubquery, bindExpr, makePhysicalTableScope, type BindScope, type NameRecorder } from "./binder-scope";
+import { CONNECTION_FUNCS, VOLATILE_FUNCS } from "./connection-funcs";
 import { evalExprSync } from "./expr";
 import { forEachExpr, type BoundExpr } from "./expr-ir";
 import type { Node } from "./parser";
@@ -16,7 +17,7 @@ const EMPTY_CATALOG: CatalogSnapshot = { schemaEpoch: 0, tablesById: new Map(), 
 
 /** 呼ぶたびに値が変わり得るか、行の値だけでは決まらない関数 (SQLite の SQLITE_FUNC_CONSTANT でないもの)。 */
 const NON_DETERMINISTIC: ReadonlySet<string> = new Set([
-  "random", "randomblob", "changes", "total_changes", "last_insert_rowid", "sqlite_version", "sqlite_source_id",
+  ...VOLATILE_FUNCS, ...CONNECTION_FUNCS, "sqlite_version", "sqlite_source_id",
   "current_date", "current_time", "current_timestamp",
 ]);
 

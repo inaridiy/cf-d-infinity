@@ -6,7 +6,7 @@
 // - 親和性・照合順序 (`exprAffinity`, `exprCollationInfo`, `resolveComparisonCollation`, `resolveFuncCollation`) の
 //   単一正規実装をここに置く。
 
-import { TIME_FUNCS } from "./datetime";
+import { isLateFunc } from "./connection-funcs";
 import type { LogicalPlan, OrderByItem, PhysicalPlan } from "./plan";
 import type { Affinity, Collation, SqlValue } from "../value";
 
@@ -239,6 +239,16 @@ export interface EvalContext {
    * (SQLite の sqlite3NotPureFunc)。
    */
   readonly pureIn?: string;
+  /** 接続の状態と乱数。Worker の評価だけが持つ (`connection-funcs.ts`)。 */
+  readonly connection?: ConnectionView;
+}
+
+/** 式の評価から見える、接続の状態と乱数の出どころ。 */
+export interface ConnectionView {
+  readonly changes: bigint;
+  readonly totalChanges: bigint;
+  readonly lastInsertRowid: bigint | null;
+  randomBytes(n: number): Uint8Array;
 }
 
 export const EMPTY_EVAL_CTX: EvalContext = { params: [] };
@@ -794,7 +804,7 @@ export function exprEquals(a: BoundExpr, b: BoundExpr): boolean {
   }
 }
 
-/** 束縛の時に値が決まる式か。引数・列・副問い合わせと、文の時刻を読み得る日時関数は、束縛の時には決まらない。 */
+/** 束縛の時に値が決まる式か。引数・列・副問い合わせと、文の時刻・接続の状態・乱数を読む関数は、束縛の時には決まらない。 */
 export function isBindTimeConstant(expr: BoundExpr): boolean {
   return !someExpr(
     expr,
@@ -804,7 +814,7 @@ export function isBindTimeConstant(expr: BoundExpr): boolean {
       e.kind === "scalar_subquery" ||
       e.kind === "exists_subquery" ||
       e.kind === "in_subquery" ||
-      (e.kind === "func" && TIME_FUNCS.has(e.name)),
+      (e.kind === "func" && isLateFunc(e.name)),
   );
 }
 

@@ -226,7 +226,7 @@ Two adjacent catalog versions never serve these changes together: they are publi
 prepares and that closes the older version. A Worker that still holds the older version is refused, takes the new one and
 binds its statement again.
 
-`ADD COLUMN` with no value for existing rows (`NOT NULL` without a `DEFAULT`, a `DEFAULT` that reads the clock, a
+`ADD COLUMN` with no value for existing rows (`NOT NULL` without a `DEFAULT`, a `DEFAULT` that reads the clock or `random()`, a
 `STORED` generated column, a `CHECK` its own default fails) works on an empty table only, as in SQLite. The statement
 reads the table's key range inside a transaction and stops at the first row. That read is validated at commit, so a row
 inserted at the same time makes one of the two statements fail or retry. `ADD COLUMN` with a `CHECK` that refers to other
@@ -376,6 +376,17 @@ The date and time functions (`date`, `time`, `datetime`, `julianday`, `unixepoch
 `CURRENT_*`) follow SQLite 3.51 and are compared with it on generated arguments. Three details differ. `'now'` is the
 Worker's clock when the statement starts, and stays the same for the whole statement on every Region. `localtime` is
 always UTC. The 16th digit of `strftime('%J')` is rounded exactly, where SQLite is very rarely off by one.
+
+`random()` and `randomblob()` run only in the Worker, once per row and per call, with random bytes from the platform's
+cryptographic source. A condition that compares them with the leading column of a primary key or an index
+(`WHERE id = abs(random()) % 100 + 1`) draws once per statement and uses the index, as in SQLite. A column of a derived
+table or CTE is computed once per row, and a CTE that uses them is computed once per statement; SQLite sometimes
+computes such a column again at each reference, so `WHERE r < 0 AND r >= 0` over `(SELECT random() AS r …)` can find
+rows there. `randomblob()` and `zeroblob()` return at most 16 MiB.
+
+`changes()`, `total_changes()` and `last_insert_rowid()` belong to one connection: an interactive transaction, a Hrana
+stream, a D1 `batch()`, or one autocommit call. An autocommit call starts with 0, so read the rowid in the same batch or
+transaction, or from `meta.last_row_id` or `RETURNING`. In D1, separate calls usually share a connection.
 
 Generated columns follow SQLite 3.51 and are compared with it on generated definitions and rows, except where SQLite
 loses a type. SQLite gives `excluded.a` the affinity of another column, or none, when the conflict is on the rowid, and

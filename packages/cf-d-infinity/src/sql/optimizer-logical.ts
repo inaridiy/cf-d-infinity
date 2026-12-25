@@ -27,7 +27,8 @@ import {
   type BoundExpr,
   type EvalContext,
 } from "./expr";
-import { TIME_FUNCS } from "./datetime";
+import { isFixedInStatement, type ConnectionState } from "./connection-funcs";
+import { passVolatileSeek } from "./volatile-seek";
 import { keepNestedForLookup, passCorrelatedLookup } from "./correlated-lookup";
 import { foldInSubquery } from "./constant-rows";
 import { passDecorrelate } from "./decorrelate";
@@ -46,6 +47,8 @@ import {
 export interface OptimizeOptions {
   readonly params?: readonly SqlValue[];
   readonly nowMs?: number;
+  /** 文を実行する接続。なければ `changes()` などを畳まない (EXPLAIN など)。 */
+  readonly connection?: ConnectionState;
   /** true のとき全最適化 (索引・Coprocessor・押し下げ・HashJoin・TopN) を無効化する。 */
   readonly disableOptimizations?: boolean;
   /** ブロッキング演算子・Coprocessor 状態のメモリ上限 (バイト)。 */
@@ -71,7 +74,7 @@ export function combineConjuncts(exprs: readonly BoundExpr[]): BoundExpr | undef
 }
 
 /**
- * 列にも副問い合わせにも依らない式か。日時関数は文の時刻 (`nowMs`) が決まっていれば定数である。
+ * 列にも副問い合わせにも依らず、文の間は値の変わらない式か。日時関数は文の時刻 (`nowMs`) が決まっていれば定数である。
  * 実行も同じ `nowMs` を使うので、畳み込むと `created_at > datetime('now', '-7 days')` が索引の範囲になる。
  */
 function isPureConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: boolean): boolean {
@@ -85,7 +88,7 @@ function isPureConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: b
     ) {
       return true;
     }
-    if (e.kind === "func") return evalCtx.nowMs === undefined && TIME_FUNCS.has(e.name);
+    if (e.kind === "func") return !isFixedInStatement(e.name, evalCtx);
     return false;
   });
 }
@@ -115,7 +118,7 @@ function mapExprSubqueries(
 
 // ---- Pass 1: 定数畳み込み & 簡約 ----
 
-function foldConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: boolean): BoundExpr {
+export function foldConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: boolean): BoundExpr {
   if (expr.kind === "literal" || expr.kind === "col") return expr;
   if (expr.kind === "param") {
     return foldParams ? { kind: "literal", value: evalCtx.params[expr.index] ?? null } : expr;
@@ -272,6 +275,9 @@ export function passConstantFold(
       if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
       return { ...plan, input };
     }
+    // 中身が空と分かっても節は残す。同じ CTE の別の参照と、覚えた行の列を揃える。
+    case "shared":
+      return { ...plan, input: passConstantFold(plan.input, evalCtx, foldParams) };
     case "table_func": {
       const input = passConstantFold(plan.input, evalCtx, foldParams);
       if (input.kind === "empty") return { kind: "empty", schema: plan.schema };
@@ -623,6 +629,7 @@ export function passPredicatePushdown(plan: LogicalPlan): LogicalPlan {
         right: passPredicatePushdown(plan.right),
       };
     case "subquery_scan":
+    case "shared":
       return { ...plan, input: passPredicatePushdown(plan.input) };
     case "semi_join":
       return {
@@ -853,6 +860,10 @@ function prunePlan(
       };
     }
 
+    // 参照ごとに要る列が違っても、覚える行は 1 つなので、列は刈らない。
+    case "shared":
+      return { plan: { ...plan, input: passColumnPruning(plan.input) }, indexMap: new Map(plan.schema.map((_, i) => [i, i])) };
+
     case "subquery_scan": {
       const childRes = prunePlan(plan.input, needed);
       return {
@@ -986,14 +997,15 @@ export function optimizeLogicalPlan(
   plan: LogicalPlan,
   opts: OptimizeOptions = {},
 ): LogicalPlan {
-  if (opts.disableOptimizations) return plan;
-  const evalCtx: EvalContext = { params: opts.params ?? [], nowMs: opts.nowMs };
+  const evalCtx: EvalContext = { params: opts.params ?? [], nowMs: opts.nowMs, connection: opts.connection };
   const foldParams = opts.params !== undefined;
+  const drawn = passVolatileSeek(plan, evalCtx, foldParams);
+  if (opts.disableOptimizations) return drawn;
   // 導出表と VIEW を外側の問い合わせに溶かす。後のパスは、書き下した問い合わせと同じ形を見る。
-  const flat = passFlatten(plan, passColumnPruning);
+  const flat = passFlatten(drawn, passColumnPruning);
   let cur = passPredicatePushdown(passConstantFold(flat, evalCtx, foldParams));
   // 導出表の定数の列 (`'old' AS src`) への条件は、腕の中へ下りて初めて定数になる。決して成り立たない腕は、ここで落ちる。
-  if (flat !== plan) cur = passConstantFold(cur, evalCtx, foldParams);
+  if (flat !== drawn) cur = passConstantFold(cur, evalCtx, foldParams);
   cur = passRecursiveJoinOrder(cur);
   // 押し下げの後 (内側の局所条件が走査へ下りた形) で非相関化し、その後で列を刈る。
   cur = passDecorrelate(cur, keepNestedForLookup);

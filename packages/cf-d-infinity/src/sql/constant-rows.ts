@@ -9,7 +9,7 @@
 import type { Collation, SqlValue } from "../value";
 import { comparisonAffinity, exprAffinity, exprCollationInfo, exprContainsSubquery, exprHasOuterRef, resolveCollationPair, someExpr, type BoundExpr } from "./expr-ir";
 import { evalExprSync, toSqliteBool, type EvalContext } from "./expr";
-import { TIME_FUNCS } from "./datetime";
+import { isFixedInStatement } from "./connection-funcs";
 import { applyComparisonAffinity } from "./functions";
 import { valueHashKey } from "./aggregates";
 import { jsonTableRows } from "./json";
@@ -21,7 +21,7 @@ type InSubquery = Extract<BoundExpr, { kind: "in_subquery" }>;
 /** 行の値だけで決まる式か。引数の値を畳めない計画 (EXPLAIN など) では、引数を含む式も決まらない。 */
 function evaluable(e: BoundExpr, ctx: EvalContext, foldParams: boolean): boolean {
   if (exprContainsSubquery(e) || exprHasOuterRef(e)) return false;
-  return !someExpr(e, (n) => (n.kind === "param" && !foldParams) || (n.kind === "func" && ctx.nowMs === undefined && TIME_FUNCS.has(n.name)));
+  return !someExpr(e, (n) => (n.kind === "param" && !foldParams) || (n.kind === "func" && !isFixedInStatement(n.name, ctx)));
 }
 
 /** 集合としての行。IN の右辺に使うので、並びと重複は問わない。表を読む計画と、行の数を並びで決める計画は null。 */

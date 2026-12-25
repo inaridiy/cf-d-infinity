@@ -14,6 +14,7 @@ import { asciiFold } from "../value";
 import {
   astContainsAggregate,
   extractKeywords,
+  planHasOuterRef,
   unwrapSchemaObject,
   type BindScope,
   type BindState,
@@ -31,6 +32,7 @@ import {
   type CompoundArm,
 } from "./binder-query";
 import { astContainsWindow } from "./binder-window";
+import { planIsVolatile } from "./connection-funcs";
 import { dropJsonSubtype } from "./json-subtype";
 import type { Node } from "./parser";
 import { colRefOfOutput, derivedTableColumns, type LogicalPlan, type OutputColumn } from "./plan";
@@ -49,6 +51,7 @@ export class CteDef {
   state!: BindState;
   /** 束縛の途中なら、自分への参照がなる誤り。 */
   private busy: string | null = null;
+  private sharedKey: number | undefined;
   /** 再帰の腕を束縛している間、作業表として読む FROM の項。 */
   private working: { readonly at: ReadonlySet<Node>; readonly workId: number; readonly columns: readonly OutputColumn[] } | null =
     null;
@@ -72,10 +75,17 @@ export class CteDef {
     this.busy = "circular reference";
     try {
       const plan = this.bindBody(outerScopes);
-      return { kind: "subquery_scan", input: dropJsonSubtype(plan), alias, schema: derivedTableColumns(plan, alias) };
+      return { kind: "subquery_scan", input: this.shareIfVolatile(dropJsonSubtype(plan)), alias, schema: derivedTableColumns(plan, alias) };
     } finally {
       this.busy = null;
     }
+  }
+
+  /** 外側の行に依る CTE は、その行ごとに中身が変わるので、覚えない。 */
+  private shareIfVolatile(input: LogicalPlan): LogicalPlan {
+    if (!planIsVolatile(input) || planHasOuterRef(input)) return input;
+    this.sharedKey ??= this.state.allocWorkId();
+    return { kind: "shared", key: this.sharedKey, input, schema: input.schema };
   }
 
   private bindBody(outerScopes: readonly BindScope[]): LogicalPlan {
@@ -224,6 +234,8 @@ export function originColumn(plan: LogicalPlan, workId: number): { index: number
     case "working_scan":
       return plan.workId === workId ? { index: plan.schema.length - 1, linear: true } : null;
     case "filter":
+    // 表値関数は、入力の行ごとに自分の列を後ろへ足す。
+    case "table_func":
       return originColumn(plan.input, workId);
     case "join": {
       const left = originColumn(plan.left, workId);

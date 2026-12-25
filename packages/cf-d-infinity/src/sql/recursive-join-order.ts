@@ -15,6 +15,7 @@ function hasWorkingScan(plan: LogicalPlan, workId: number): boolean {
     case "filter":
     case "project":
     case "distinct":
+    case "table_func":
       return hasWorkingScan(plan.input, workId);
     case "join":
       return hasWorkingScan(plan.left, workId) || hasWorkingScan(plan.right, workId);
@@ -46,6 +47,7 @@ function reorder(plan: LogicalPlan, workId: number): LogicalPlan {
     case "filter":
     case "project":
     case "distinct":
+    case "table_func":
       return { ...plan, input: reorder(plan.input, workId) };
     case "join": {
       if (plan.joinType === "LEFT") {

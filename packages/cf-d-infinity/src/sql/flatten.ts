@@ -16,6 +16,7 @@
 // 並べ替え: SQL は、結合の入力や、上で並べ直す入力の順序を定めない。SQLite と同じく、そこにある導出表の ORDER BY (LIMIT の
 // ないもの) は捨てる。
 
+import { readsConnection } from "./connection-funcs";
 import { collectColRefs } from "./expr";
 import { exprContainsSubquery, exprHasOuterRef, mapAggCallExprs, mapExpr, mapExprTopDown, someExpr, type BoundExpr } from "./expr-ir";
 import { combineConjuncts, splitConjuncts } from "./optimizer-logical";
@@ -72,9 +73,8 @@ const open = (exprs: readonly BoundExpr[], schema: LogicalPlan["schema"], input:
 });
 
 const isLocalCol = (e: BoundExpr): e is Col => e.kind === "col" && (e.outerDepth ?? 0) === 0;
-const VOLATILE_FUNCS = new Set(["random", "randomblob", "changes", "total_changes", "last_insert_rowid"]);
 /** 参照のある場所へ移しても、何度書いても、値の変わらない式か。 */
-const isMovable = (e: BoundExpr): boolean => !exprContainsSubquery(e) && !someExpr(e, (n) => n.kind === "func" && VOLATILE_FUNCS.has(n.name));
+const isMovable = (e: BoundExpr): boolean => !exprContainsSubquery(e) && !readsConnection(e);
 
 /** 入力の行 (depth 段だけ外側の行) を指す列参照を replace で置き換える。相関副問い合わせの中の参照も含む。 */
 function mapInputCols(expr: BoundExpr, replace: (col: Col, depth: number) => BoundExpr, depth = 0): BoundExpr {
@@ -125,6 +125,9 @@ function flatten(plan: LogicalPlan, free: boolean): LogicalPlan {
       return plan;
     case "values":
       return { ...plan, rows: plan.rows.map((r) => r.map(q)) };
+    // 別の参照と行を分け合うので、外側に溶かさない。
+    case "shared":
+      return { ...plan, input: flatten(plan.input, false) };
     case "subquery_scan": {
       const input = flatten(plan.input, free);
       return input.kind === "subquery_scan" ? input : { ...plan, input };

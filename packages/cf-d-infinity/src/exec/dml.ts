@@ -66,6 +66,7 @@ import {
   evalExprAsync,
   evalExprSync,
   exprContainsSubquery,
+  someExpr,
   toSqliteBool,
   type BoundExpr,
   type EvalContext,
@@ -76,8 +77,9 @@ import {
   indexMaintainsPuts,
 } from "../sql/index-states";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
+import { RowDraws, isVolatile, planSomeExpr } from "../sql/connection-funcs";
 import { checkLabel, checkPasses, rowExprContext } from "../sql/row-expr";
-import { outputColumnOf } from "../sql/plan";
+import { mapPlanExprsAtDepth, outputColumnOf } from "../sql/plan";
 import type {
   BoundAssignment,
   BoundDeleteStmt,
@@ -447,11 +449,11 @@ class RowRules {
   private readonly checks: readonly CheckConstraintSpec[];
   private readonly generated: readonly GeneratedColumn[];
   private readonly ctx: EvalContext;
-  constructor(private readonly table: TableSchema, nowMs: number | undefined, assigned?: ReadonlySet<number>) {
+  constructor(private readonly table: TableSchema, ctx: EvalContext, assigned?: ReadonlySet<number>) {
     const changed = assigned && affectedSlots(table, assigned);
     this.checks = (table.checks ?? []).filter((c) => !changed || refsAnySlot(c.expr, changed));
     this.generated = generatedColumns(table).filter((c) => !changed || !c.generated.stored || changed.has(c.slotIndex));
-    this.ctx = rowExprContext("check", nowMs);
+    this.ctx = rowExprContext("check", ctx.nowMs, ctx.connection);
   }
   /** 評価に値が要る式 (TOAST の水和のため)。 */
   get exprs(): readonly BoundExpr[] {
@@ -692,9 +694,21 @@ function upsertForConstraint(
  * 時刻に依る DEFAULT は、文の時刻で 1 度だけ評価する (SQLite でも 'now' は文の中で変わらない)。値を書いた列の式は
  * 評価しない。
  */
-function makeInitialSlots(table: TableSchema, stmt: BoundInsertStmt, ctx: EvalContext): () => SqlValue[] {
+function makeInitialSlots(
+  table: TableSchema,
+  stmt: BoundInsertStmt,
+  ctx: EvalContext,
+): { readonly slotsFor: (rowCtx: EvalContext) => SqlValue[]; readonly moving: readonly BoundExpr[] } {
   let initial: SqlValue[] | undefined;
-  return () => {
+  // 行ごとに変わる DEFAULT (乱数と、入れるたびに進む last_insert_rowid) は、行ごとに評価する。
+  const moving = table.columns.filter(
+    (c) =>
+      c.defaultExpr &&
+      (isVolatile(c.defaultExpr.expr) || readsLastRowid(c.defaultExpr.expr)) &&
+      !(table.rowidMode === "ipk" && c.slotIndex === table.pkColumns[0]!.slotIndex) &&
+      (stmt.defaultValues || !stmt.targetColumns.some((t) => t.slotIndex === c.slotIndex)),
+  );
+  const slotsFor = (rowCtx: EvalContext) => {
     if (!initial) {
       // 評価が途中で失敗したとき、作りかけの値を次の行に使わないように、揃ってから覚える。
       const slots = table.physicalSlots.map((ps) => ps.defaultValue);
@@ -702,14 +716,54 @@ function makeInitialSlots(table: TableSchema, stmt: BoundInsertStmt, ctx: EvalCo
       const ipkSlot = table.rowidMode === "ipk" ? table.pkColumns[0]!.slotIndex : -1;
       if (ipkSlot >= 0) slots[ipkSlot] = null;
       for (const col of table.columns) {
-        if (!col.defaultExpr || col.slotIndex === ipkSlot) continue;
+        if (!col.defaultExpr || col.slotIndex === ipkSlot || moving.includes(col)) continue;
         if (!stmt.defaultValues && stmt.targetColumns.some((t) => t.slotIndex === col.slotIndex)) continue;
         slots[col.slotIndex] = applyAffinity(evalExprSync(col.defaultExpr.expr, [], ctx), col.affinity);
       }
       initial = slots;
     }
-    return initial.slice();
+    const out = initial.slice();
+    for (const col of moving) out[col.slotIndex] = applyAffinity(evalExprSync(col.defaultExpr!.expr, [], rowCtx), col.affinity);
+    return out;
   };
+  return { slotsFor, moving: moving.map((c) => c.defaultExpr!.expr) };
+}
+
+const isLastRowid = (n: BoundExpr): boolean => n.kind === "func" && n.name === "last_insert_rowid";
+/** last_insert_rowid() を読む式か。副問い合わせは、初めて評価した行のときの値を見る。 */
+const readsLastRowid = (e: BoundExpr): boolean => someExpr(e, (n) => isLastRowid(n) || ("query" in n && planSomeExpr(n.query, isLastRowid)));
+
+/**
+ * INSERT の値の式が last_insert_rowid() を読むとき、入力の行と、行ごとに評価する式に分ける。SQLite は 1 行の値を作っては入れる
+ * ので、`VALUES (last_insert_rowid(), 'a'), (last_insert_rowid(), 'b')` の 2 行目は 1 行目の rowid を見る。ただし入れる先の表を
+ * 読む文と RETURNING のある文は、値を一時表に作り終えてから入れるので、どの行も文の前の値を見る。
+ */
+function rowByRowSource(stmt: BoundInsertStmt): { input: LogicalPlan | null; exprsAt: (row: number) => readonly BoundExpr[] } | null {
+  const { source } = stmt;
+  if (!source || stmt.returning) return null;
+  if (source.kind === "values") {
+    if (!source.rows.some((r) => r.some(readsLastRowid)) || planReadsTable(source, stmt.table.tableId)) return null;
+    return { input: null, exprsAt: (row) => source.rows[row]! };
+  }
+  // ORDER BY があれば、SQLite も並べ替えの前に値を作り終える (索引の順に読めるときを除く)。
+  const project = source.kind === "limit" ? source.input : source;
+  if (project.kind !== "project" || !project.exprs.some(readsLastRowid) || planReadsTable(source, stmt.table.tableId)) return null;
+  const input = source.kind === "limit" ? { ...source, input: project.input, schema: project.input.schema } : project.input;
+  return { input, exprsAt: () => project.exprs };
+}
+
+/** 計画 (副問い合わせの中も含む) が表を読むか。 */
+function planReadsTable(plan: LogicalPlan, tableId: number): boolean {
+  if (plan.kind === "scan" && plan.tableId === tableId) return true;
+  if ("input" in plan && planReadsTable(plan.input, tableId)) return true;
+  if ("left" in plan && (planReadsTable(plan.left, tableId) || planReadsTable(plan.right, tableId))) return true;
+  if (plan.kind === "recursive" && plan.arms.some((a) => planReadsTable(a, tableId))) return true;
+  let found = false;
+  mapPlanExprsAtDepth(plan, 0, (e) => {
+    found ||= someExpr(e, (n) => "query" in n && planReadsTable(n.query, tableId));
+    return e;
+  });
+  return found;
 }
 
 async function evalReturningRow(
@@ -881,10 +935,13 @@ export async function executeInsert(
 
   // 1. 供給元行を先に実体化 (INSERT INTO t SELECT ... FROM t の Halloween 問題を防ぐ)
   let sourceRows: SqlValue[][];
+  const rowByRow = rowByRowSource(stmt);
   if (stmt.defaultValues) {
     sourceRows = [[]];
+  } else if (rowByRow && !rowByRow.input) {
+    sourceRows = (stmt.source as Extract<LogicalPlan, { kind: "values" }>).rows.map(() => []);
   } else {
-    const phys = optimizeAndPlan(stmt.source!, {
+    const phys = optimizeAndPlan(rowByRow?.input ?? stmt.source!, {
       ...optOptions,
       params,
       nowMs,
@@ -893,7 +950,9 @@ export async function executeInsert(
     sourceRows = await collectPlanRows(phys, rt);
   }
 
-  const initialSlots = makeInitialSlots(table, stmt, ctx);
+  const { slotsFor, moving } = makeInitialSlots(table, stmt, ctx);
+  const movesWithRowid = moving.some(readsLastRowid);
+  const draws = new RowDraws(ctx, moving);
   const checkOrder = constraintCheckOrder(table, stmt.upserts);
   const updateCheckOrder = constraintCheckOrder(table, []);
   const hasAutoRowid = table.rowidMode === "hidden_rowid" || table.rowidMode === "ipk";
@@ -903,9 +962,9 @@ export async function executeInsert(
     table.indexes.some((idx) => indexUsesSlot(table, idx, rowidSlot));
   // ON CONFLICT / OR IGNORE では衝突時に挿入しない行が多いため、allocateRowid の空き確認 RPC を
   // 衝突検査後 (または excluded.rowid 参照時) まで遅延する。allocateRowid は空きを保証するので PK 衝突しない。
-  const insertRules = new RowRules(table, nowMs);
+  const insertRules = new RowRules(table, ctx);
   const upsertRules = new Map(
-    stmt.upserts.map((u) => [u, new RowRules(table, nowMs, assignedSlots(u.assignments ?? []))]),
+    stmt.upserts.map((u) => [u, new RowRules(table, ctx, assignedSlots(u.assignments ?? []))]),
   );
   const canDeferAutoRowid =
     hasAutoRowid && !indexUsesRowid && !insertRules.refsSlot(rowidSlot) && (stmt.upserts.length > 0 || stmt.conflictAction === "IGNORE");
@@ -984,7 +1043,7 @@ export async function executeInsert(
     for (let r = startRow; r < maxEnd; r++) {
       const srcRow = sourceRows[r]!;
       try {
-        const previewRaw: SqlValue[] = initialSlots();
+        const previewRaw: SqlValue[] = slotsFor(draws.ahead(r));
         if (!stmt.defaultValues) {
           for (let i = 0; i < stmt.targetColumns.length; i++) {
             const col = stmt.targetColumns[i]!;
@@ -1110,12 +1169,18 @@ export async function executeInsert(
   try {
     let prefetchedUntil = 0;
     for (let rowIdx = 0; rowIdx < sourceRows.length; rowIdx++) {
-      if (sourceRows.length > 1 && rowIdx >= prefetchedUntil) {
+      // 前の行の rowid に依る値は、先に作れない。
+      if (sourceRows.length > 1 && rowIdx >= prefetchedUntil && !rowByRow && !movesWithRowid) {
         prefetchedUntil = await prefetchInsertWindow(rowIdx);
       }
-      const srcRow = sourceRows[rowIdx]!;
+      let srcRow = sourceRows[rowIdx]!;
+      if (rowByRow) {
+        const input = srcRow;
+        srcRow = [];
+        for (const e of rowByRow.exprsAt(rowIdx)) srcRow.push(await evalExprAsync(e, input, ctx));
+      }
       // デフォルト値で全物理スロットを初期化
-      let slots: SqlValue[] = initialSlots();
+      let slots: SqlValue[] = slotsFor(draws.final(rowIdx));
 
       // ターゲット列を埋める
       if (!stmt.defaultValues) {
@@ -1218,7 +1283,11 @@ export async function executeInsert(
       changes++;
       if (table.rowidMode !== "without_rowid") {
         const rowid = slots[table.pkColumns[0]!.slotIndex];
-        if (rowid?.tag === "int") lastInsertRowid = rowid.value;
+        if (rowid?.tag === "int") {
+          lastInsertRowid = rowid.value;
+          // 後の行と RETURNING の last_insert_rowid() が見る。文が失敗しても戻らない (SQLite と同じ)。
+          if (optOptions?.connection) optOptions.connection.lastInsertRowid = rowid.value;
+        }
       }
       if (stmt.returning) {
         returned.push(await evalReturningRow(stmt.returning, slots, ctx));
@@ -1348,7 +1417,7 @@ export async function executeUpdate(
 
   // 2. 文単位 Savepoint の下で更新を適用
   const checkOrder = constraintCheckOrder(table, []);
-  const rules = new RowRules(table, nowMs, assignedSlots(stmt.assignments));
+  const rules = new RowRules(table, ctx, assignedSlots(stmt.assignments));
   const needed = collectNeededSlots(table, {
     exprs: [...(stmt.from ? [] : stmt.assignments.map((a) => a.expr)), ...rules.exprs, ...(stmt.returning?.exprs ?? [])],
   });
@@ -1358,6 +1427,7 @@ export async function executeUpdate(
   let changes = 0;
   const assignmentsHaveSubquery = !stmt.from && stmt.assignments.some((a) => exprContainsSubquery(a.expr));
   const buildingUniqueIndexes = table.indexes.filter(mayHoldForeignEntry);
+  const draws = new RowDraws(ctx, stmt.assignments.map((a) => a.expr));
 
   const prefetchUpdateWindow = async (startIdx: number): Promise<number> => {
     const endIdx = Math.min(matchedPks.length, startIdx + DML_PREFETCH_ROW_WINDOW);
@@ -1394,10 +1464,11 @@ export async function executeUpdate(
           }
           const previewRaw: RawRowValue[] = [...oldRaw];
           const planned = plannedValues(startIdx + i);
+          const rowCtx = draws.ahead(startIdx + i);
           for (let a = 0; a < stmt.assignments.length; a++) {
             previewRaw[stmt.assignments[a]!.column.slotIndex] = planned
               ? planned[a]!
-              : evalExprSync(stmt.assignments[a]!.expr, oldSlots, ctx);
+              : evalExprSync(stmt.assignments[a]!.expr, oldSlots, rowCtx);
           }
           const previewSlots = rules.finish(previewRaw, stmt.conflictAction, { oldSlots });
           if (!previewSlots) continue;
@@ -1451,7 +1522,7 @@ export async function executeUpdate(
 
       const planned = plannedValues(rowIdx);
       if (planned) stmt.assignments.forEach((a, i) => (newRaw[a.column.slotIndex] = planned[i]!));
-      else await applyAssignmentsInPlace(table, stmt.assignments, oldSlots, newRaw, ctx);
+      else await applyAssignmentsInPlace(table, stmt.assignments, oldSlots, newRaw, draws.final(rowIdx));
 
       const newSlots = rules.finish(newRaw, stmt.conflictAction, { oldSlots });
       if (!newSlots) continue;

@@ -14,6 +14,7 @@ import { SqlEngine } from "../src/exec/engine";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import { sqlText, type SqlValue } from "../src/value";
 import { SqliteOracle, compareStrictResults, type OracleResult } from "./oracle/sqlite-oracle";
+import { DiffWorld } from "./sim/diff-world";
 import { InMemTxnClient, buildRandomRegionSpans } from "./sim/inmem-txn";
 import { SimCluster } from "./sim/sim-cluster";
 import { StorageProbe } from "./sim/storage-probe";
@@ -257,6 +258,29 @@ describe("json_each の決まった形", () => {
     expect(failures.join("\n")).toBe("");
     // SQLite は、WHERE の `json = ...` から引数を取る。D∞ は書き方だけで断る。
     for (const sql of ["SELECT * FROM json_each", "SELECT * FROM json_each()", "SELECT * FROM json_tree WHERE json = '[1]'"]) await expect(engine.run(sql)).rejects.toThrow(/^unsupported: table-valued function/);
+  });
+});
+
+describe("再帰 CTE の腕の中", () => {
+  // 作業表の行を引数に取る表値関数は、展開のたびに開き直す。前の段の結果を使い回すと、再帰が終わらない。
+  it("引数が作業表の列、表の列、定数のとき", async () => {
+    const w = new DiffWorld(1);
+    try {
+      await w.checkAll([
+        "CREATE TABLE n (id INTEGER PRIMARY KEY, kids TEXT)",
+        "INSERT INTO n VALUES (1, '[2,3]'), (2, '[4]'), (3, '[]'), (4, NULL), (5, '[1]')",
+        `WITH RECURSIVE c(x, d) AS (SELECT '{"k":[{"k":[]},{"k":[{"k":[]}]}]}', 0 UNION ALL SELECT e.value, d + 1 FROM c JOIN json_each(c.x, '$.k') e) SELECT x, d FROM c`,
+        "WITH RECURSIVE c(x) AS (SELECT '[[1,[2]],3]' UNION ALL SELECT e.value FROM c, json_each(c.x) e WHERE e.type = 'array') SELECT x FROM c",
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT e.value + c.x FROM c, json_each('[1,2]') e WHERE c.x < 4) SELECT x FROM c",
+        "WITH RECURSIVE c(id) AS (SELECT 1 UNION SELECT e.value FROM c JOIN n ON n.id = c.id JOIN json_each(n.kids) e) SELECT id FROM c ORDER BY id",
+        "WITH RECURSIVE c(id) AS (SELECT 1 UNION SELECT k.id FROM n p JOIN json_each(p.kids) e JOIN n k ON k.id = e.value JOIN c ON c.id = p.id) SELECT id FROM c ORDER BY id",
+        "WITH RECURSIVE c(id, p) AS (SELECT 1, '1' UNION ALL SELECT e.value, p || '/' || e.value FROM c LEFT JOIN n ON n.id = c.id LEFT JOIN json_each(n.kids) e WHERE c.id IS NOT NULL) SELECT id, p FROM c ORDER BY p, id",
+        // JSON の印は、作業表を通ると消える。
+        "WITH RECURSIVE c(x, d) AS (SELECT json('[1]'), 0 UNION ALL SELECT json_array(x), d + 1 FROM c WHERE d < 3) SELECT x, json_array(x) FROM c",
+      ]);
+    } finally {
+      w.close();
+    }
   });
 });
 
