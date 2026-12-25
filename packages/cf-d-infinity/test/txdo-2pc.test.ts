@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { fromRows, toRows } from "../src/batch";
-import { encodeDataRowKey, encodeGlobalIndexKey, encodeUniqueIndexKey, nextKeyAfter, slot16Of } from "../src/codec/key";
+import { encodeDataRowKey, encodeGlobalIndexKey, encodeUniqueIndexKey, nextKeyAfter, NEW_TABLE_HASH_SLOTS, slotOf } from "../src/codec/key";
 import { encodeRow } from "../src/codec/row";
 import { KEYSPACE_START, KEYSPACE_END, type CatalogDdlMutation, type KeySpan } from "../src/contracts/phase1";
 import { ConflictError, ConstraintError, NotOwnerError, ResourceLimitError, RetryableSplitError, SqlError, StaleSchemaError } from "../src/errors";
@@ -224,6 +224,8 @@ const col = {
   defaultValue: null,
 } as const;
 const ref = { columnName: "id", dir: "ASC", collation: "BINARY" } as const;
+/** 下の `create` で作る表 1 の、行の置き方。 */
+const TABLE_1 = { hashSlots: NEW_TABLE_HASH_SLOTS };
 const create: CatalogDdlMutation = {
   kind: "create_table",
   name: "t",
@@ -246,7 +248,7 @@ it.each([1, 2, 4, 8] as const)(
     const a = await client.begin();
     for (let i = 1; i <= 12; i++) {
       const v = sqlInt(BigInt(i));
-      a.stageWrites([{ kind: "put", key: encodeDataRowKey(1, slot16Of(v), [v]), value: encodeRow([v]) }]);
+      a.stageWrites([{ kind: "put", key: encodeDataRowKey(1, slotOf(TABLE_1, v), [v]), value: encodeRow([v]) }]);
     }
     expect(await a.allocateRowid(1)).toBe(13n);
     await a.commit();
@@ -604,7 +606,7 @@ it("SAVEPOINT で撤回した最大 IPK を除いて、同一取引の次の採�
   const tx = await c.client.begin();
   const row = (n: bigint) => {
     const id = sqlInt(n);
-    return { kind: "put", key: encodeDataRowKey(1, slot16Of(id), [id]), value: encodeRow([id]) } as const;
+    return { kind: "put", key: encodeDataRowKey(1, slotOf(TABLE_1, id), [id]), value: encodeRow([id]) } as const;
   };
   tx.stageWrites([row(100n)]);
   const marker = tx.createSavepoint();
@@ -863,7 +865,7 @@ it("rowid は Worker ごとの 1,024 個の範囲から採り、他の Worker �
     await c.client.executeDdl(create);
     const row = (n: bigint) => {
       const id = sqlInt(n);
-      return { kind: "put", key: encodeDataRowKey(1, slot16Of(id), [id]), value: encodeRow([id]) } as const;
+      return { kind: "put", key: encodeDataRowKey(1, slotOf(TABLE_1, id), [id]), value: encodeRow([id]) } as const;
     };
     const [a, b] = [c.newWorker(), c.newWorker()];
     const insert = async (client: typeof a, explicit?: bigint) => {

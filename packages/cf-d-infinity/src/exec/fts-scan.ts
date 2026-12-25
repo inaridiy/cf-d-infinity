@@ -25,7 +25,7 @@ import {
   parseFtsQuery,
   type FtsPostingCache,
 } from "../codec/fts";
-import { encodeDataRowKey, encodeDataTableSpan, nextKeyAfter, slot16Of } from "../codec/key";
+import { encodeDataRowKey, encodeDataTableSpan, nextKeyAfter, slotOf } from "../codec/key";
 import { decodeTableRowsBatchAsync, toastHydrationBudget } from "../codec/toast";
 import type { KeySpan, KvEntry, TableSchema } from "../contracts/phase1";
 import { ResourceLimitError, SqlError } from "../errors";
@@ -251,7 +251,7 @@ export class FtsScanOperator implements BatchOperator {
     if (!this.needValues) return rowids.map((id) => this.slots.map((s) => (s === 0 ? sqlInt(id) : sqlNull())));
     const { table, content } = this.plan;
     if (!content) {
-      const keys = rowids.map((id) => encodeDataRowKey(table.tableId, slot16Of(sqlInt(id), "BINARY"), [sqlInt(id)]));
+      const keys = rowids.map((id) => encodeDataRowKey(table.tableId, slotOf(table, sqlInt(id), "BINARY"), [sqlInt(id)]));
       const raws = await this.rt.txn.batchGet(keys);
       const pairs = keys.map((key, k) => {
         const value = raws[k];

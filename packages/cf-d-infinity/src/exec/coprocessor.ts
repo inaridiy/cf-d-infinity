@@ -28,7 +28,7 @@ import {
   encodeDataSlotPrefix,
   isPureOverflowSpan,
   nextKeyAfter,
-  slot16Of,
+  slotOf,
 } from "../codec/key";
 import { encodeDataKeyForUniquePayload } from "../codec/index-entry";
 import { decodeRow } from "../codec/row";
@@ -147,7 +147,7 @@ export function buildDataRowKeyFromIndexEntry(
   const pkStart = afterIdx.nextOffset;
   const pkBytes = entry.key.subarray(pkStart);
   const pk0Res = decodeKeyTuple(entry.key, 1, pkStart, [pkDirs[0] ?? "ASC"]);
-  const slot = slot16Of(pk0Res.values[0] ?? null, pkColls[0] ?? "BINARY");
+  const slot = slotOf(table, pk0Res.values[0] ?? null, pkColls[0] ?? "BINARY");
   return concatBytes([encodeDataSlotPrefix(table.tableId, slot), pkBytes]);
 }
 

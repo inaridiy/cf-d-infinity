@@ -15,7 +15,7 @@ import {
   encodeUniqueIndexKey,
   encodeUniqueIndexPrefix,
   prefixEnd,
-  slot16Of,
+  slotOf,
 } from "../codec/key";
 import type { IndexColumnSpec, IndexSchema, KeySpan, TableSchema } from "../contracts/phase1";
 import {
@@ -1382,7 +1382,7 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
       const tailMaxSpans = Math.max(1, Math.floor(MAX_IN_SPAN_EXPANSION / pk0Values.length));
       const tailMaxBytes = Math.max(1024, Math.floor(MAX_IN_SPAN_BYTES / pk0Values.length));
       for (const v0 of pk0Values) {
-        const slot = slot16Of(v0, pk0.collation);
+        const slot = slotOf(table, v0, pk0.collation);
         const hdr = encodeDataSlotPrefix(table.tableId, slot);
         const prefixWithPk0 = concatBytes([hdr, encodeKeyValue(v0, pk0.dir, pk0.collation)]);
         if (table.pkColumns.length === 1) {
@@ -1464,7 +1464,7 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
       const tailMaxSpans = Math.max(1, Math.floor(MAX_IN_SPAN_EXPANSION / c0Vals.length));
       const tailMaxBytes = Math.max(1024, Math.floor(MAX_IN_SPAN_BYTES / c0Vals.length));
       for (const v0 of c0Vals) {
-        const slot = slot16Of(v0, c0.collation);
+        const slot = slotOf(table, v0, c0.collation);
         const hdr = encodeLocalIndexPrefix(table.tableId, slot, index.indexId);
         const prefixWith0 = concatBytes([hdr, encodeKeyValue(v0, c0.dir, c0.collation)]);
         const tailRes = buildSpansForKeySpecs(

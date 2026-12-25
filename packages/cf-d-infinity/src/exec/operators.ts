@@ -34,7 +34,7 @@ import {
   encodeUniqueIndexKey,
   encodeUniqueIndexPrefix,
   prefixEnd,
-  slot16Of,
+  slotOf,
 } from "../codec/key";
 import type { IndexSchema, KeySpan, KvEntry, TableSchema, TxnHandle } from "../contracts/phase1";
 import { ResourceLimitError, SqlError } from "../errors";
@@ -1249,7 +1249,7 @@ class IndexLookupJoinOperator implements BatchOperator {
         if (target.isExactPoint) {
           if (!target.index) {
             pointKeys.push(
-              encodeDataRowKey(target.table.tableId, slot16Of(probeVals[0]!, colls[0]!), probeVals, dirs, colls),
+              encodeDataRowKey(target.table.tableId, slotOf(target.table, probeVals[0]!, colls[0]!), probeVals, dirs, colls),
             );
           } else {
             pointKeys.push(
@@ -1258,11 +1258,11 @@ class IndexLookupJoinOperator implements BatchOperator {
           }
         } else {
           const hdr = !target.index
-            ? encodeDataSlotPrefix(target.table.tableId, slot16Of(probeVals[0]!, colls[0]!), 0)
+            ? encodeDataSlotPrefix(target.table.tableId, slotOf(target.table, probeVals[0]!, colls[0]!), 0)
             : target.index.kind === "local"
               ? encodeLocalIndexPrefix(
                   target.table.tableId,
-                  slot16Of(probeVals[0]!, colls[0]!),
+                  slotOf(target.table, probeVals[0]!, colls[0]!),
                   target.index.indexId,
                 )
               : target.index.kind === "unique"

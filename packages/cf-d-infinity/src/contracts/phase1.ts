@@ -179,6 +179,13 @@ export interface TableSchema {
   /** d/ キーになる主キー (INTEGER PRIMARY KEY と WITHOUT ROWID) の `ON CONFLICT` 句。省けば ABORT。 */
   readonly pkOnConflict?: ConflictAction;
   readonly strict?: boolean;
+  /**
+   * 行を散らす slot の数 (2 のべき)。行は `d | 表 | slot | 主キー` に置き、slot は主キーの先頭の列のハッシュで決まる。
+   * 1 つの slot の中は主キーの順なので、slot ごとに頭出しして併合すれば、主キーの範囲と順を表の大きさに依らずに読める。
+   * 無ければ 65,536 (この欄ができる前に作った表。主キーの範囲は表を読み切る)。新しい表は 256 (`NEW_TABLE_HASH_SLOTS`)。
+   * 鍵の中の欄は 16 ビットのままで、slot の番号は 65,536 / hashSlots おきに並ぶ。表を作った後は変えられない。
+   */
+  readonly hashSlots?: number;
 }
 
 /** VIEW。定義は文面だけを持ち、読む文を束縛するたびに、その時点のカタログで展開する (SQLite と同じ)。 */
@@ -258,6 +265,8 @@ export type CatalogDdlMutation =
       readonly columns: readonly NewColumnSpec[];
       /** rowidMode !== "hidden_rowid" のときの主キー列指定 (列名は columns の中から指定)。 */
       readonly pkColumns: readonly NewKeyColumnRef[];
+      /** `TableSchema.hashSlots`。省けば新しい表の既定 (256)。65,536 を渡すと、欄のない表 (前の版の配置) を作る。 */
+      readonly hashSlots?: number;
       readonly uniqueIndexes: readonly NewInlineIndexSpec[];
       /** WITHOUT ROWID 表のときだけ: `uniqueIndexes` のうち主キーより先に作られる数 (`TableSchema.pkConstraintOrder`)。 */
       readonly pkConstraintOrder?: number;

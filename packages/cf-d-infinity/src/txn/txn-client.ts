@@ -8,7 +8,7 @@ import {
   encodeDataRowKey,
   isMidSlotBoundary,
   nextKeyAfter,
-  slot16Of,
+  slotOf,
 } from "../codec/key";
 import { uuidToBytes16 } from "../codec/toast";
 import type {
@@ -977,13 +977,14 @@ class DistributedTxnHandle implements TxnHandle {
   async allocateRowid(tableId: number) {
     this.checkOpen();
     const { rowids } = this.cache;
-    const pk = this.catalog.tablesById.get(tableId)?.pkColumns[0];
+    const table = this.catalog.tablesById.get(tableId);
+    const pk = table?.pkColumns[0];
     for (;;) {
       const id = await rowids.take(tableId, this.maxWrittenRowid.get(tableId));
-      if (!pk) return id;
+      if (!table || !pk) return id;
       // 他の Worker が、この範囲の値を明示して挿入していることがある。
       const value = sqlInt(id);
-      const key = encodeDataRowKey(tableId, slot16Of(value, pk.collation), [value], [pk.dir], [pk.collation]);
+      const key = encodeDataRowKey(tableId, slotOf(table, value, pk.collation), [value], [pk.dir], [pk.collation]);
       if ((await this.getPoint(key)) === null) {
         this.vacant = bytesToHex(key);
         return id;
@@ -994,12 +995,13 @@ class DistributedTxnHandle implements TxnHandle {
 
   async peekRowidKeys(tableId: number, steps: readonly (bigint | null)[]): Promise<Uint8Array[]> {
     this.checkOpen();
-    const pk = this.catalog.tablesById.get(tableId)?.pkColumns[0];
-    if (!pk) return [];
+    const table = this.catalog.tablesById.get(tableId);
+    const pk = table?.pkColumns[0];
+    if (!table || !pk) return [];
     const ids = await this.cache.rowids.peekSequence(tableId, steps, this.maxWrittenRowid.get(tableId) ?? 0n);
     return ids.map((id) => {
       const value = sqlInt(id);
-      return encodeDataRowKey(tableId, slot16Of(value, pk.collation), [value], [pk.dir], [pk.collation]);
+      return encodeDataRowKey(tableId, slotOf(table, value, pk.collation), [value], [pk.dir], [pk.collation]);
     });
   }
 

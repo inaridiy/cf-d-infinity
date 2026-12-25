@@ -1,4 +1,4 @@
-import { compareBytes } from "../codec/key";
+import { compareBytes, MAX_HASH_SLOTS, NEW_TABLE_HASH_SLOTS } from "../codec/key";
 import {
   EXPR_COLUMN_ID,
   KEYSPACE_END,
@@ -170,6 +170,9 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
           ...(index.onConflict ? { onConflict: index.onConflict } : {}),
         });
       }
+      const hashSlots = op.hashSlots ?? NEW_TABLE_HASH_SLOTS;
+      if (!Number.isInteger(Math.log2(hashSlots)) || hashSlots < 1 || hashSlots > MAX_HASH_SLOTS)
+        throw new RangeError(`hashSlots must be a power of two up to ${MAX_HASH_SLOTS}, got ${hashSlots}`);
       const created: TableSchema = {
         tableId,
         name: op.name,
@@ -183,6 +186,8 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
         ...(op.pkOnConflict ? { pkOnConflict: op.pkOnConflict } : {}),
         ...(op.strict ? { strict: true } : {}),
         ...(op.fts !== undefined ? { fts: op.fts } : {}),
+        // 65,536 は「欄なし」と同じ配置なので、前の版のカタログと同じ形で持つ。
+        ...(hashSlots !== MAX_HASH_SLOTS ? { hashSlots } : {}),
         schemaRowid,
       };
       tables.push({ ...created, sql: op.sql ?? tableText(created) });

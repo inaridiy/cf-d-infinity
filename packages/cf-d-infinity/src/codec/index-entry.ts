@@ -19,7 +19,7 @@ import {
   encodeGlobalIndexKey,
   encodeLocalIndexKey,
   encodeUniqueIndexKey,
-  slot16Of,
+  slotOf,
 } from "./key";
 import {
   decodeRow,
@@ -83,7 +83,7 @@ export function decodeFullTableRow(table: TableSchema, encodedRow: Uint8Array): 
 export function encodeDataKeyForPk(table: TableSchema, pkValues: readonly SqlValue[]): Uint8Array {
   const pkDirs = table.pkColumns.map((c) => c.dir);
   const pkColls = table.pkColumns.map((c) => c.collation);
-  const slot = slot16Of(pkValues[0] ?? null, pkColls[0] ?? "BINARY");
+  const slot = slotOf(table, pkValues[0] ?? null, pkColls[0] ?? "BINARY");
   return encodeDataRowKey(table.tableId, slot, pkValues, pkDirs, pkColls);
 }
 
@@ -202,7 +202,7 @@ export function encodeIndexKeyAndPayload(
   let key: Uint8Array;
   let value: Uint8Array;
   if (index.kind === "local") {
-    const slot = slot16Of(pkVals[0] ?? null, pkColls[0] ?? "BINARY");
+    const slot = slotOf(table, pkVals[0] ?? null, pkColls[0] ?? "BINARY");
     key = encodeLocalIndexKey(table.tableId, slot, index.indexId, ...tail);
     value = encodeRow(idxVals);
   } else if (index.kind === "global") {
