@@ -267,6 +267,26 @@ check_q10() {
   witness "$q2d.qnt" q2d_green noFifoHandoff
   witness "$q2d.qnt" q2d_green noSplitWakeup
   tests "$q2d.qnt" q2d_green
+
+  q2e=q2e_known_input_unit_retry
+  green "$q2e.qnt" q2e_green inv
+  green "$q2e.qnt" q2e_online_ddl jobExact
+  green "$q2e.qnt" q2e_boundary boundary
+  red "$q2e.qnt" q2e_red_retry_unknown exactlyOnce
+  red "$q2e.qnt" q2e_red_forget_learnt_keys boundedConflicts
+  red "$q2e.qnt" q2e_red_reuse_reads counterExact
+  red "$q2e.qnt" q2e_red_keep_connection_state connectionFresh
+  red "$q2e.qnt" q2e_red_unordered_acquire noDeadlock
+  red "$q2e.qnt" q2e_red_fresh_job_id jobExact
+  red "$q2e.qnt" q2e_red_restart_request noStepTwice
+  red "$q2e.qnt" q2e_red_retry_open_txn openUntouched
+  red "$q2e.qnt" q2e_red_stale_step_results lastRunOnly
+  witness "$q2e.qnt" q2e_green noRetrySuccess
+  witness "$q2e.qnt" q2e_green noUnknownApplied
+  witness "$q2e.qnt" q2e_online_ddl noResumeAfterFailure
+  witness "$q2e.qnt" q2e_boundary noWholeTxnRetry
+  tests "$q2e.qnt" q2e_green
+  tests "$q2e.qnt" q2e_online_ddl
 }
 
 q1=q1_mvcc_storage_gc
