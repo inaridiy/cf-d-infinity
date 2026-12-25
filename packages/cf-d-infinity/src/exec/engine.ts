@@ -42,6 +42,8 @@ export interface SqlEngineOptions {
   readonly nowMs?: () => number;
   /** ブロッキング演算子・Coprocessor 状態・DML バッファのメモリ上限 (バイト)。 */
   readonly maxMemoryBytes?: number;
+  /** 項目を束で読んで条件に当てる読み方の、束の大きさ (OptimizeOptions.orderedFilter)。試験が小さい表で、束を重ねる道と切り替わる道を通すのに使う。 */
+  readonly orderedFilter?: OptimizeOptions["orderedFilter"];
   readonly faults?: UnitFaults;
 }
 
@@ -83,6 +85,7 @@ export class SqlEngine {
   private disableOptimizations: boolean;
   private readonly nowMsProvider?: () => number;
   private readonly maxMemoryBytes?: number;
+  private readonly orderedFilter?: OptimizeOptions["orderedFilter"];
   private readonly runtime: Runtime;
   private readonly faults: UnitFaults;
   /** セッション内の直近確定時刻 (causal read-your-own-commits 用 minReadTs)。 */
@@ -99,6 +102,7 @@ export class SqlEngine {
     this.disableOptimizations = Boolean(opts.disableOptimizations);
     this.nowMsProvider = opts.nowMs;
     this.maxMemoryBytes = opts.maxMemoryBytes;
+    this.orderedFilter = opts.orderedFilter;
     this.runtime = client.runtime ?? systemRuntime;
     this.faults = opts.faults ?? {};
     this.connection = new ConnectionState(this.runtime);
@@ -357,6 +361,7 @@ export class SqlEngine {
       connection: this.connection,
       disableOptimizations: this.disableOptimizations,
       ...(this.maxMemoryBytes !== undefined ? { maxMemoryBytes: this.maxMemoryBytes } : {}),
+      ...(this.orderedFilter !== undefined ? { orderedFilter: this.orderedFilter } : {}),
     };
   }
 

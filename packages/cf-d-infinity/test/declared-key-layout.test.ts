@@ -6,7 +6,7 @@
 // 同じ slot でも別の Region になる。ここでは、そうなる書込を乱数で多く混ぜ、1 文ごとに node:sqlite と比べる:
 // - 鍵の形: TEXT、NULL の鍵 (何行でも入る)、複合で DESC の列、NOCASE、RTRIM、型のない列 (1 と 1.0 は同じ鍵)、INTEGER ... DESC
 // - 書込: 自動採番の INSERT、rowid を明示した INSERT、OR REPLACE、OR IGNORE、UPSERT、鍵の先頭の列の UPDATE、rowid の UPDATE、DELETE
-// - 読取: 点、IN、範囲、先頭の列の接頭辞、鍵の順と逆順の LIMIT / OFFSET、max / min、鍵でない列の条件と鍵の順、件数
+// - 読取: 点、IN、範囲、先頭の列の接頭辞、鍵の順と逆順の LIMIT / OFFSET、max / min、鍵でない列の条件と鍵の順 (範囲つきも)、件数
 // - 取引の中 (確定していない書込を重ねる) と ROLLBACK
 // - 表の改名、作り直し (新しい表に写して入れ替える)、CREATE TABLE AS、索引の作成と削除
 // Region は 1・4・8 (表の slot の境で分ける) と、最適化を止めた計画。最後に、分散問い合わせ (Tier 2) でも読む。
@@ -137,7 +137,7 @@ class Workload {
         .split(", ")
         .map((term) => (/ DESC$/.test(term) !== flip ? `${term.replace(/ DESC$/, "")} DESC` : term.replace(/ DESC$/, "")))
         .join(", ");
-    switch (rng.int(0, 13)) {
+    switch (rng.int(0, 15)) {
       case 0:
       case 1:
         return { sql: `SELECT ${list} FROM ${t.name} WHERE ${this.eq(t, this.keyOf(t))}` };
@@ -162,6 +162,11 @@ class Workload {
         return ordered(`SELECT ${list} FROM ${t.name} WHERE v = ${rng.int(0, 4)}`, keyOrder(false));
       case 11:
         return { sql: `SELECT count(*) FROM ${t.name} WHERE ${k1} >= ${some()} AND ${k1} < ${some()}` };
+      case 14:
+        // 続きから読むページ送り: 鍵の範囲と、鍵でない列の条件と、鍵の順。項目を束で読み、行に条件を当てて止まる。
+        return ordered(`SELECT ${list} FROM ${t.name} WHERE ${k1} > ${some()} AND v <> ${rng.int(0, 4)}`, keyOrder(false));
+      case 15:
+        return ordered(`SELECT ${list} FROM ${t.name} WHERE w IS NOT NULL AND v >= ${rng.int(0, 3)}`, keyOrder(true));
       default:
         // 先頭の列の接頭辞と、その中の順 (複合の鍵)。1 列の鍵では点の読取になる。
         return ordered(`SELECT ${list} FROM ${t.name} WHERE ${k1} = ${some()}`, keyOrder(rng.bool(0.5)));
@@ -232,7 +237,9 @@ for (const seed of SEEDS)
         const c = new SimCluster<V2CoprocessorPlan>({ seed, regions, splitTables: TABLES.map((_, i) => i + 1), coprocessorRunner: runV2Coprocessor });
         const oracle = new SqliteOracle();
         try {
-          const engine = new SqlEngine(c.client, disableOptimizations ? { disableOptimizations: true } : {});
+          // Region 8 では、項目を束で読む読み方 (鍵でない列の条件と鍵の順) の束を小さくする: 数十行の表でも、束を重ね、
+          // 続きの位置を鍵から作り (NULL の鍵、DESC の列、NOCASE)、予算を超えて表を読む計画に切り替わる。
+          const engine = new SqlEngine(c.client, disableOptimizations ? { disableOptimizations: true } : regions === 8 ? { orderedFilter: { first: 2, budget: 16 } } : {});
           const failures: string[] = [];
           const stats = { ok: 0, errors: 0, rows: 0 };
           const run = async ({ sql, total = sql }: Step) => {

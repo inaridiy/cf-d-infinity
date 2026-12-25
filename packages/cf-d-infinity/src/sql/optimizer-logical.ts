@@ -59,6 +59,12 @@ export interface OptimizeOptions {
   readonly disableOptimizations?: boolean;
   /** ブロッキング演算子・Coprocessor 状態のメモリ上限 (バイト)。 */
   readonly maxMemoryBytes?: number;
+  /**
+   * 項目を束で読んで条件に当てる読み方 (plan.ts の ordered_filter) の、最初の束の項目の数と、束で読む項目の総数の上限。
+   * 省けば、最初の束は 64 件 (LIMIT + OFFSET の 4 倍がそれより大きければ、そちら)、上限は 4,096 件。試験が小さくして、
+   * 数十行の表でも「束を重ねる」「予算を超えて、表を 1 度読む計画に切り替わる」道を通す。
+   */
+  readonly orderedFilter?: { readonly first?: number; readonly budget?: number };
 }
 
 // ---- 補助ユーティリティ ----

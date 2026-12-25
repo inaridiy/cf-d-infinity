@@ -2249,16 +2249,47 @@ export function decidedSpans(
   bound: KeyOrderReadBound,
   last: readonly SqlValue[] | null,
 ): { readonly spans: KeySpan[]; /** 区間のどちらの端が、答えを決めた最後の行か。区間の全体なら undefined。 */ readonly lastRowAt?: "start" | "end" } {
-  const { table, index, spans, fixedCols, pkTerms, reverse } = bound;
+  const cuts = cutsAtLastRow(bound, last);
+  if (!cuts) return { spans: [...bound.spans] };
+  const out: KeySpan[] = [];
+  for (const { span, at } of cuts) {
+    const decided = bound.reverse
+      ? { startKey: compareBytes(at, span.startKey) > 0 ? at : span.startKey, endKey: span.endKey }
+      : { startKey: span.startKey, endKey: compareBytes(nextKeyAfter(at), span.endKey) < 0 ? nextKeyAfter(at) : span.endKey };
+    if (compareBytes(decided.startKey, decided.endKey) < 0) out.push(decided);
+  }
+  return { spans: out, lastRowAt: bound.reverse ? "start" : "end" };
+}
+
+/**
+ * `decidedSpans` の残り: 並びの順で `last` の行より後ろにある部分。束で読む走査 (ordered_filter) が、次の束の読む区間にする。
+ * 2 つを合わせると元の区間になり、重ならない。鍵から境を作れないときは null。
+ */
+export function restSpans(bound: KeyOrderReadBound, last: readonly SqlValue[]): KeySpan[] | null {
+  const cuts = cutsAtLastRow(bound, last);
+  if (!cuts) return null;
+  const out: KeySpan[] = [];
+  for (const { span, at } of cuts) {
+    const rest = bound.reverse
+      ? { startKey: span.startKey, endKey: compareBytes(at, span.endKey) < 0 ? at : span.endKey }
+      : { startKey: compareBytes(nextKeyAfter(at), span.startKey) > 0 ? nextKeyAfter(at) : span.startKey, endKey: span.endKey };
+    if (compareBytes(rest.startKey, rest.endKey) < 0) out.push(rest);
+  }
+  return out;
+}
+
+/** 区間ごとの、`last` の行のキー (その slot での境)。行が上限に満たない (`last` が null) か、鍵から主キーが分からなければ null。 */
+function cutsAtLastRow(bound: KeyOrderReadBound, last: readonly SqlValue[] | null): { readonly span: KeySpan; readonly at: Uint8Array }[] | null {
+  const { table, index, spans, fixedCols, pkTerms } = bound;
   const keys = index ? index.keyColumns : table.pkColumns;
-  if (!last || pkTerms.some((term, i) => i >= fixedCols && term < 0)) return { spans: [...spans] };
+  if (!last || pkTerms.some((term, i) => i >= fixedCols && term < 0)) return null;
   const values = keys.slice(fixedCols).map((_, i) => last[pkTerms[fixedCols + i]!] ?? null);
   const parts = keys.slice(fixedCols).map((c, i) => encodeKeyValue(values[i]!, c.dir, c.collation));
   if (index) {
     // 項目のキーは、鍵の符号の後ろに 0x00 か、NULL を含む鍵なら 0x01 と rowid を持つ (uniqueTail と同じ)。
     if (values.some((v) => v === null || (v.tag === "real" && Number.isNaN(v.value)))) {
       const rowid = last[bound.rowidTerm ?? -1];
-      if (!rowid) return { spans: [...spans] };
+      if (!rowid) return null;
       const pk = table.pkColumns[0]!;
       parts.push(new Uint8Array([0x01]), encodeKeyValue(rowid, pk.dir, pk.collation));
     } else {
@@ -2267,17 +2298,11 @@ export function decidedSpans(
   }
   const tail = concatBytes(parts);
   const fixedDirs = keys.slice(0, fixedCols).map((c) => c.dir);
-  const out: KeySpan[] = [];
-  for (const span of spans) {
+  return spans.map((span) => {
     // 区間の鍵は「ヘッダ | 固定された列 | …」で始まる。その後ろに、最後の行の残りの列を続けると、その slot での境になる。
     const prefixLen = fixedCols > 0 ? decodeKeyTuple(span.startKey, fixedCols, DATA_KEY_HEADER_LEN, fixedDirs).nextOffset : DATA_KEY_HEADER_LEN;
-    const at = concatBytes([span.startKey.subarray(0, prefixLen), tail]);
-    const decided = reverse
-      ? { startKey: compareBytes(at, span.startKey) > 0 ? at : span.startKey, endKey: span.endKey }
-      : { startKey: span.startKey, endKey: compareBytes(nextKeyAfter(at), span.endKey) < 0 ? nextKeyAfter(at) : span.endKey };
-    if (compareBytes(decided.startKey, decided.endKey) < 0) out.push(decided);
-  }
-  return { spans: out, lastRowAt: reverse ? "start" : "end" };
+    return { span, at: concatBytes([span.startKey.subarray(0, prefixLen), tail]) };
+  });
 }
 
 class LimitOperator implements BatchOperator {
@@ -2521,6 +2546,120 @@ class StepCacheOperator implements BatchOperator {
   close(): void {}
 }
 
+/**
+ * 並びを持つ項目の列を束で読み、その行に条件を当て、当たる行を並びの順に need 件まで返す (plan.ts の ordered_filter)。
+ *
+ * 束は 2 段で読む。まず、項目の出どころ (`source`) の「続きの区間から、並びの順に size 件」の走査で、束の項目を決める。
+ * その上位 n 件 (top_n.readBound) が、次の RPC を送る前に、束が答えを決めた範囲を読取集合に載せる。次に、その項目が指す
+ * 行だけを読む走査 (`rows`。区間は行のキーの点) を送る。Region が行に条件を当て、当たった行だけを返すので、往復は束の
+ * 大きさに依らず 2 段で、当たらない行は Worker へ来ない。返った行は、項目の順に並べ直す。
+ *
+ * 次の束は、最後の項目の先から読む (restSpans)。最初の束は小さく、次からは、それまでの当たりの割合から残りに要る項目を
+ * 見積もって決める。当たりがまだ無ければ、4 倍に広げる。見積もりが予算に収まらないか、予算を使い切ったら、束で読むのを
+ * やめて、表を 1 度読む計画 (`fallback`) で答えを最初から作り直す。束で読んだ分は答えに使わないので、どこで切り替えても
+ * 答えは 1 つの計画のものになる。
+ */
+class OrderedFilterOperator implements BatchOperator {
+  private done = false;
+  private readonly ctx: EvalContext;
+
+  constructor(
+    private readonly plan: Extract<PhysicalPlan, { kind: "ordered_filter" }>,
+    private readonly rt: ExecRuntime,
+  ) {
+    this.ctx = buildEvalContext(rt);
+  }
+
+  open(): void {
+    this.done = false;
+  }
+
+  async next(): Promise<Batch | null> {
+    if (this.done) return null;
+    this.done = true;
+    const rows = await this.collect();
+    return rows.length > 0 ? fromRows(rows) : null;
+  }
+
+  private async collect(): Promise<SqlValue[][]> {
+    const { plan, rt } = this;
+    const { source, need, output } = plan;
+    if (need <= 0) return [];
+    // 取引が読む項目の区間に書いていれば、Region はその書込を知らない。束で読む前の読み方 (Worker が書込を重ねる) にする。
+    if (rt.txn.hasStagedWritesIn(source.readBound.spans)) return collectPlanRows(plan.written, rt);
+    const found: SqlValue[][] = [];
+    let spans: readonly KeySpan[] = source.readBound.spans;
+    let size = plan.first;
+    let examined = 0;
+    for (;;) {
+      const entries = await collectPlanRows(this.entriesPlan(spans, size), rt, undefined, "ordered read batch");
+      examined += entries.length;
+      for (const row of await this.matchingRows(entries)) {
+        found.push(output.map((i) => row[i] ?? null));
+        if (found.length === need) return found;
+      }
+      // 束が埋まらなければ、項目はもう無い。
+      if (entries.length < size) return found;
+      const last = entries[entries.length - 1]!;
+      const rest = restSpans({ ...source.readBound, spans }, source.orderBy.map((o) => evalExprSync(o.expr, last, this.ctx)));
+      if (rest === null) break;
+      if (rest.length === 0) return found;
+      // 次の束。当たりがまだ無ければ、当たりの割合は分からないので、4 倍に広げる。当たりがあれば、その割合から残りに要る
+      // 項目を見積もる (2 倍の余裕)。予算に収まらないなら、束で読むのをやめる。
+      const room = plan.budget - examined;
+      const estimate = Math.ceil((2 * (need - found.length) * examined) / Math.max(found.length, 1));
+      if (room <= 0 || (found.length > 0 && estimate > room)) break;
+      spans = rest;
+      // 見積もりが外れても束の数が対数で済むように、前の束の倍より小さくはしない。
+      size = Math.min(found.length > 0 ? Math.max(estimate, size * 2) : size * 4, room);
+    }
+    return collectPlanRows(plan.fallback, rt);
+  }
+
+  /** 区間 spans の先頭から、並びの順に size 件の項目を読む計画。読んだ区間は、上位 n 件が「束の最後の項目まで」に縮めて載せる。 */
+  private entriesPlan(spans: readonly KeySpan[], size: number): PhysicalPlan {
+    const { entries, orderBy, readBound } = this.plan.source;
+    const topN = { orderBy, limit: size, primaryKeyPresorted: true, presortedKeys: orderBy.length };
+    return {
+      kind: "top_n",
+      input: { ...entries, spans, coprocessorPlan: { ...entries.coprocessorPlan, topN }, unrecordedReads: true },
+      orderBy,
+      limit: size,
+      offset: 0,
+      readBound: { ...readBound, spans },
+      schema: entries.schema,
+    };
+  }
+
+  /** 束の項目が指す行のうち、条件に当たるもの。項目の順に並べて返す。 */
+  private async matchingRows(entries: readonly SqlValue[][]): Promise<SqlValue[][]> {
+    if (entries.length === 0) return [];
+    const { plan } = this;
+    const { table } = plan.source.readBound;
+    const pk = table.pkColumns[0]!;
+    const rank = new Map<bigint, number>();
+    const keys: Uint8Array[] = [];
+    for (const [at, entry] of entries.entries()) {
+      const rowid = entry[plan.entryRowidAt];
+      if (rowid?.tag !== "int") throw new Error("internal: an index entry without a rowid");
+      rank.set(rowid.value, at);
+      keys.push(encodeDataRowKey(table.tableId, slotOf(table, rowid, pk.collation), [rowid], [pk.dir], [pk.collation]));
+    }
+    keys.sort(compareBytes);
+    const points = keys.map((key) => ({ startKey: key, endKey: nextKeyAfter(key) }));
+    const read = (scan: PhysicalPlan): PhysicalPlan =>
+      scan.kind === "coprocessor_scan" ? { ...scan, spans: points, fallbackPlan: read(scan.fallbackPlan) } : scan.kind === "table_scan" ? { ...scan, spans: points } : scan;
+    const rows = await collectPlanRows(read(plan.rows), this.rt, undefined, "ordered read batch");
+    const order = (row: readonly SqlValue[]) => {
+      const rowid = row[plan.rowidAt];
+      return (rowid?.tag === "int" ? rank.get(rowid.value) : undefined) ?? Number.MAX_SAFE_INTEGER;
+    };
+    return rows.sort((a, b) => order(a) - order(b));
+  }
+
+  close(): void {}
+}
+
 /** 何か所かで読む CTE の中身 (plan.ts の Shared)。最初に読まれたときに全部の行を作り、文の終わりまで覚える。 */
 class SharedOperator implements BatchOperator {
   private cursor = 0;
@@ -2619,6 +2758,8 @@ export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime, drained = fal
       return new StepCacheOperator(plan, rt);
     case "shared":
       return new SharedOperator(plan, rt);
+    case "ordered_filter":
+      return new OrderedFilterOperator(plan, rt);
   }
 }
 

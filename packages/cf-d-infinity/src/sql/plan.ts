@@ -738,7 +738,57 @@ export type PhysicalPlan =
       readonly kind: "step_cache";
       readonly input: PhysicalPlan;
       readonly schema: readonly OutputColumn[];
+    }
+  | {
+      /**
+       * 並びを持つ項目の列を順に読み、行を引き、条件に当たる行を並びの順に `need` 件まで返す (OrderedFilterOperator)。
+       *
+       * `WHERE removed_at IS NULL AND id > ? ORDER BY id LIMIT 20` のように、並びは項目で決まるが、条件は行を読むまで分からない
+       * 文に使う。項目を束で取り (最初の束は `first` 件)、その行に条件を当て、`need` 件当たれば止まる。当たりが薄くて、
+       * 読む項目が `budget` を超える見込みになったら、束で読むのをやめて、`fallback` で答えを最初から作り直す。
+       * 読む行は「当たるまでに調べる行の定数倍」か「表を 1 度 + 予算」で、往復は表の大きさに比例しない。
+       *
+       * 読取集合には、束を 1 つ読むたびに、その束が答えを決めた範囲 (束の上位 n 件の readBound) と、読んだ行のキーが載る。
+       */
+      readonly kind: "ordered_filter";
+      readonly source: OrderedSource;
+      /**
+       * 束の項目が指す行を読む走査。束ごとに、読む区間を「その束の行のキー」(点の区間) に差し替える。条件はこの走査が持ち、
+       * Region が行に当てて、当たった行だけを返す (当たらない行は Worker へ来ない)。出力は行の列で、rowid を含む。
+       */
+      readonly rows: PhysicalPlan;
+      /** `source` の項目の出力と、`rows` の出力の、rowid の列。項目の順に行を並べ直すのに使う。 */
+      readonly entryRowidAt: number;
+      readonly rowidAt: number;
+      /** 出力の列 (`rows` の出力の何列目か)。 */
+      readonly output: readonly number[];
+      /** 返す行の上限 (LIMIT + OFFSET)。 */
+      readonly need: number;
+      /** 最初の束の項目の数。 */
+      readonly first: number;
+      /** 束で読む項目の総数の上限。 */
+      readonly budget: number;
+      /** 予算を超える見込みのときの計画。表を 1 度読んで、並びの順の上位 `need` 件を返す。出力は同じ形。 */
+      readonly fallback: PhysicalPlan;
+      /** 取引が、読む項目の区間に未確定の書込を持つときの計画 (束で読む前の読み方)。並びの順の上位 `need` 件を返す。 */
+      readonly written: PhysicalPlan;
+      readonly schema: readonly OutputColumn[];
     };
+
+/**
+ * `ordered_filter` が項目を読む出どころ。出どころが違っても、束で読む・行を引く・条件に当てる・止まる・やり直す、は同じ。
+ * - key_entries: 宣言した主キーの索引の項目。slot に分かれているので、Region が slot を併合して自分の上位を返し、Worker の
+ *   上位 n 件が Region をまたいで選ぶ (`top_n.readBound` と同じ読み方)。次の束は、最後の項目の鍵の先から読む。
+ */
+export type OrderedSource = {
+  readonly kind: "key_entries";
+  /** 項目の走査。束ごとに、読む区間 (spans) と件数 (topN.limit) を差し替える。 */
+  readonly entries: Extract<PhysicalPlan, { kind: "coprocessor_scan" }>;
+  /** 項目の並び (`entries` の出力の列で書いた ORDER BY)。行を 1 つに決める。 */
+  readonly orderBy: readonly OrderByItem[];
+  /** 束が答えを決めた範囲と、次の束の読み始めを決める。spans は最初の束が読む区間。 */
+  readonly readBound: KeyOrderReadBound;
+};
 
 // ---- 5. DML / DDL / 取引制御のバインド済み文 IR (BoundStatement) ----
 
@@ -1010,6 +1060,8 @@ export function formatPhysicalPlan(plan: PhysicalPlan, indent = 0): string {
       return `${pad}Shared\n${formatPhysicalPlan(plan.input, indent + 1)}`;
     case "step_cache":
       return `${pad}StepCache\n${formatPhysicalPlan(plan.input, indent + 1)}`;
+    case "ordered_filter":
+      return `${pad}OrderedFilter(need=${plan.need}, first=${plan.first}, budget=${plan.budget})\n${formatPhysicalPlan(plan.source.entries, indent + 1)}`;
   }
 }
 

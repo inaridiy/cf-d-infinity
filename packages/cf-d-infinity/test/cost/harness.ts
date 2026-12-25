@@ -72,6 +72,9 @@ function sizeOf(v: unknown): number {
   return n;
 }
 
+/** 1 つの表の行を持つ Region の数。 */
+export const tableRegions = (layout: Layout): number => ({ "1R": 1, dgu: 1, split: 2, mid: 4 })[layout];
+
 export class CostBed {
   readonly oracle = new SqliteOracle();
   readonly probe = new StorageProbe();
@@ -79,6 +82,7 @@ export class CostBed {
   readonly engine: SqlEngine;
   private excludeBytes = 0;
   private received = 0;
+  private ticks = 0;
 
   private constructor(
     readonly schema: Schema,
@@ -87,6 +91,11 @@ export class CostBed {
     seed: number,
     engineOptions: SqlEngineOptions,
   ) {
+    // tick(x) は x をそのまま返し、呼ばれた回数を数える。WHERE の条件を包むと、SQLite がその条件を確かめた行が数えられる。
+    this.oracle.db.function("tick", { deterministic: false }, (x: unknown) => {
+      this.ticks++;
+      return x as null;
+    });
     const c = new SimCluster<V2CoprocessorPlan>({
       seed,
       regionSpans: spans,
@@ -120,8 +129,8 @@ export class CostBed {
   }
 
   /** 生成器を通さず、決まった表定義とデータを決まった Region の分け方に載せる。 */
-  static async of(statements: readonly string[], spans: KeySpan[], seed = 1): Promise<CostBed> {
-    const bed = new CostBed({ tables: [] }, 0, spans, seed, {});
+  static async of(statements: readonly string[], spans: KeySpan[], seed = 1, engineOptions: SqlEngineOptions = {}): Promise<CostBed> {
+    const bed = new CostBed({ tables: [] }, 0, spans, seed, engineOptions);
     await bed.load(statements);
     return bed;
   }
@@ -211,6 +220,17 @@ export class CostBed {
     } finally {
       if (mode === "rollback") this.oracle.db.exec("ROLLBACK");
     }
+  }
+
+  /**
+   * SQLite が答えを出すまでに調べた行の数。counted は sql の条件を tick() で包んだ文。包んだことで SQLite の計画が変わるなら
+   * (条件の索引で読んでいた文)、数えた行は元の文のものではないので null。
+   */
+  examined(sql: string, counted: string): number | null {
+    if (this.queryPlan(sql).join("\n") !== this.queryPlan(counted).join("\n")) return null;
+    this.ticks = 0;
+    this.oracle.db.prepare(counted).all();
+    return this.ticks;
   }
 
   queryPlan(sql: string): string[] {

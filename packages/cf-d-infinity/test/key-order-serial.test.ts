@@ -5,16 +5,19 @@
 // ここでは、アプリが実際に書く 2 つの形を、複数のクライアントから、Region の分割と RPC の喪失を混ぜて流す:
 // - 次の番号を取る: いちばん大きい番号を読み、その次の番号の行を入れる。同じ番号の行が 2 つあっても誤りにならない表
 //   (主キーが (番号, 書いた人)) なので、防ぐのは読取集合だけである。
-// - 待ち行列: 主キーの順の先頭 (か末尾) の k 行を読み (条件付き・OFFSET 付きも)、その行を消すか印を付ける。ほかの
+// - 待ち行列: 主キーの順の先頭 (か末尾) の k 行を読み (条件付き・範囲付き・OFFSET 付きも)、その行を消すか印を付ける。ほかの
 //   クライアントは、両方の端に行を足す。読むだけの取引 (max / min、範囲、先頭 k 行) は、読んだものを別の表に書く。
 //
 // 鍵は 2 通りで流す:
 // - 行の鍵がそのまま主キーの表 (WITHOUT ROWID、INTEGER PRIMARY KEY)。行を slot ごとに併合して読む。
 // - TEXT の主キーを宣言した rowid の表。主キーは索引の項目にあり (行と同じ slot に置く)、項目を slot ごとに併合して読んでから
 //   行を引く。狭めた読取集合は項目の区間で、行を足すことも消すことも、必ずその区間の項目を書く。
+//   鍵でない列の条件が付くと、項目を束で読み、行に条件を当てて止まる (plan.ts の ordered_filter)。束ごとに「束の最後の項目まで」を
+//   載せ、次の束はその先から読む。
 //
 // 判定: 確定した取引を確定の時刻の順に本物の SQLite で流し直し、各取引が読んだものが同じかを比べる。
 // 陰性対照: 読取集合に何も載せないスイッチと、1 行足りなく載せるスイッチで、この検査が落ちること (どちらの鍵でも)。
+// 何も載せないスイッチでは、項目を束で読む読取の文でも落ちること。
 
 import { describe, expect, it } from "vitest";
 import { compareBytes, encodeDataSlotPrefix } from "../src/codec/key";
@@ -109,7 +112,9 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
     let busy = 0;
 
     const client = async (who: number) => {
-      const engine = new SqlEngine(who % 2 ? c.newWorker() : c.newClient());
+      // 2 人は、項目を束で読む読み方の束を小さくする (最初の束は 2 件): 待ち行列の数十行でも束が 2 つ以上になり、束ごとに
+      // 載せた範囲がつながっていなければ競合を見落とす。予算を超えれば、表を読む計画に切り替わる。
+      const engine = new SqlEngine(who % 2 ? c.newWorker() : c.newClient(), who <= 2 ? { orderedFilter: { first: 2, budget: 24 } } : {});
       const read = async (txn: Txn, sql: string) => {
         const { rows } = await engine.run(sql);
         txn.reads.push({ sql, rows: text(rows, sql) });
@@ -137,6 +142,10 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
             `SELECT id FROM q WHERE st = 0 ORDER BY id DESC LIMIT ${k}`,
             `SELECT id FROM q ORDER BY id LIMIT ${k} OFFSET ${rng.int(1, 4)}`,
             `SELECT id FROM q WHERE id > ${key(rng.int(900, 1100))} ORDER BY id LIMIT ${k}`,
+            // 鍵でない列の条件と、鍵の範囲と順 (続きから読むページ送り)。宣言した主キーの表では、項目を束で読み、行に条件を当てる。
+            `SELECT id FROM q WHERE st = 0 AND id > ${key(rng.int(900, 1100))} ORDER BY id LIMIT ${k}`,
+            `SELECT id FROM q WHERE st = 0 AND id < ${key(rng.int(1000, 1200))} ORDER BY id DESC LIMIT ${k}`,
+            `SELECT id FROM q WHERE st = 0 ORDER BY id LIMIT ${k} OFFSET ${rng.int(1, 3)}`,
           ]);
           const ids = (await read(txn, sql)).map((r) => key(num(r[0]!)));
           if (ids.length === 0) return remember(txn, "empty");
@@ -159,6 +168,8 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
             `SELECT id, st FROM q WHERE id BETWEEN ${key(lo)} AND ${key(lo + 20)}`,
             `SELECT count(*) FROM q WHERE id >= ${key(lo)} AND id < ${key(lo + 40)}`,
             `SELECT id FROM q WHERE st = 1 ORDER BY id LIMIT 2`,
+            `SELECT id, who FROM q WHERE st = 1 AND id > ${key(lo)} ORDER BY id LIMIT 3`,
+            `SELECT id FROM q WHERE who IS NULL ORDER BY id DESC LIMIT ${rng.int(1, 4)}`,
           ]);
           await remember(txn, text(await read(txn, sql), sql));
         },
@@ -244,10 +255,25 @@ for (const keys of [ROW_KEYS, TEXT_KEYS])
         expect(stats.conflicts).toBeGreaterThan(0);
       }, 120_000);
 
+    // 1 行足りなく載せるスイッチは、行を読まずに項目だけで答える読取 (`SELECT id FROM q ORDER BY id LIMIT k`) でしか見えない:
+    // 行を読む読取は、最後の項目の行のキーも読取集合に載せるので、項目の区間が 1 つ短くても競合を見落とさない。文の種類が
+    // 増えた分、見つける seed は遠くなるので、30 まで探す。
     for (const fault of ["keyOrderReadsUnrecorded", "keyOrderReadsShort"] as const)
       it(`陰性対照 ${fault}: 読取集合が足りなければ、直列でない取引が見つかる`, async () => {
         let found = 0;
-        for (let seed = 1; seed <= 12 && found === 0; seed++) found += (await run(seed, { [fault]: true }, keys)).violations.length;
+        for (let seed = 1; seed <= 30 && found === 0; seed++) found += (await run(seed, { [fault]: true }, keys)).violations.length;
+        expect(found).toBeGreaterThan(0);
+      }, 300_000);
+
+    // 項目を束で読んで行に条件を当てる読取 (鍵でない列の条件と、鍵の順) も、束が答えを決めた範囲を載せなければ、足された行を
+    // 見落とす。その形の文で、直列でない取引が見つかること。
+    if (keys === TEXT_KEYS)
+      it("陰性対照: 鍵でない列の条件と鍵の順の読取も、読取集合に載せなければ直列でなくなる", async () => {
+        let found = 0;
+        for (let seed = 1; seed <= 12 && found === 0; seed++) {
+          const { violations } = await run(seed, { keyOrderReadsUnrecorded: true }, keys);
+          found += violations.filter((v) => / FROM q WHERE (st|who) /.test(v)).length;
+        }
         expect(found).toBeGreaterThan(0);
       }, 300_000);
   });
