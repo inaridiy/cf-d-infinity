@@ -6,6 +6,7 @@ import type {
   CoprocessorRunner,
   KeyFollow,
   KeySpan,
+  KindFilter,
   KvEntry,
   KvScanReq,
   RegionDescriptor,
@@ -666,9 +667,14 @@ export class RegionKernel {
    * RPC にまとめただけで、予約と窓は全部の区間を調べる。slot ごとに分かれた区間を、区間の数だけ往復せずに読むためにある。
    */
   scan(
-    req: Omit<KvScanReq, "readTs" | "span"> & Epoch & Snapshot & { span?: KeySpan; spans?: readonly KeySpan[]; follow?: KeyFollow },
+    req: Omit<KvScanReq, "readTs" | "span"> & Epoch & Snapshot & { span?: KeySpan; spans?: readonly KeySpan[]; follow?: KeyFollow; only?: KindFilter },
   ): ReadResult<KvEntry[]> & { more?: true; rows?: (KvEntry | null)[] } {
-    const { reverse, limit = Infinity, maxBytes = DEFAULT_SCAN_BYTES, follow } = req;
+    const { reverse, limit = Infinity, maxBytes = DEFAULT_SCAN_BYTES, follow, only } = req;
+    // only: 表の `d/` の中の 1 つの kind だけを返す (行だけ、または 1 つの索引の項目だけ)。ほかの kind は、数えも返しもしない。
+    const kept = (key: Uint8Array) => {
+      const h = only && decodeDataKeyHeader(key);
+      return !only || (h != null && h.tableId === only.tableId && h.kind === only.kind);
+    };
     const spans = req.spans ?? [req.span!];
     const { span: own } = this.owner;
     let more = false;
@@ -680,11 +686,12 @@ export class RegionKernel {
     const fill = (ts: HlcBytes) => {
       let bytes = 0;
       for (let i = 0; i < spans.length && !more; i++) {
-        const cur = this.store.openCursor(reverse ? spans[spans.length - 1 - i]! : spans[i]!, ts, reverse);
+        const cur = this.store.openCursor(reverse ? spans[spans.length - 1 - i]! : spans[i]!, ts, reverse, only ? { only } : undefined);
         try {
           for (; !(more = entries.length >= limit); ) {
             const entry = cur.next();
             if (!entry) break;
+            if (!kept(entry.key)) continue;
             let row: KvEntry | null = null;
             const rowKey = follow ? rowKeyOfKeyEntry(follow, entry.key, entry.value) : null;
             if (rowKey && compareBytes(rowKey, own.startKey) >= 0 && compareBytes(rowKey, own.endKey) < 0) {

@@ -864,6 +864,8 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
     }
   }
 
+  /** 区間がヘッダまで決まっていない走査 (表の区間の全部を読む) の、読みたい kind。行なら 0、行と同じ `d/` にある索引なら indexId。 */
+  const scanKind = plan.exactHeaderMatched ? undefined : plan.scanKind === "table" ? 0 : plan.index && sharesRowSpace(plan.index) ? plan.index.indexId : undefined;
   // 上位 n 件のための併合は、全部の区間を 1 つの並んだ流れとして読む (答えは 1 回で返すので、続きの位置は要らない)。
   const merged = plan.slotMerge === true && topNState !== undefined;
   const spanCount = merged ? 1 : readSpans.length;
@@ -875,7 +877,9 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
       const sp = reverse ? readSpans[spanCount - 1 - idx]! : readSpans[idx]!;
       const effectiveSpan = intersectResumeSpan(sp, rawResumeKey, reverse);
       if (!effectiveSpan) continue;
-      cursor = store.openCursor(effectiveSpan, readTs, reverse);
+      // 表の区間の全部を読む走査には、同じ slot に置く索引の項目 (行を読むなら) や行 (項目を読むなら) も並ぶ。読みたい kind を
+      // カーソルに伝えて、読み飛ばさせる (下のヘッダの検査は残す: 伝えても、カーソルが全部を返すことはある)。
+      cursor = store.openCursor(effectiveSpan, readTs, reverse, scanKind === undefined ? undefined : { only: { tableId: plan.table.tableId, kind: scanKind, bounded: rawResumeKey !== null } });
     }
     try {
       for (;;) {
@@ -886,9 +890,8 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
         const entry = cursor.next();
         if (!entry) break;
 
-        if (!plan.exactHeaderMatched) {
-          const kind = plan.scanKind === "table" ? 0 : plan.index && sharesRowSpace(plan.index) ? plan.index.indexId : undefined;
-          if (kind !== undefined && !matchesDataHeader(entry.key, plan.table.tableId, kind)) {
+        if (scanKind !== undefined) {
+          if (!matchesDataHeader(entry.key, plan.table.tableId, scanKind)) {
             lastKey = entry.key;
             continue;
           }

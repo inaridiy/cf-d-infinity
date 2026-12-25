@@ -373,6 +373,24 @@ export interface CursorOptions {
   readonly firstRows?: number;
   /** このカーソルが手元に持つ値の大きさの上限。多くの区間を同時に読む側が、全体の予算を区間の数で割って渡す。 */
   readonly pageBytes?: number;
+  /**
+   * 区間は表 tableId の `d/` の中にあり、読みたいのは `d | 表 | slot | kind | …` のキーだけ (kind 0 は行、ほかは同じ slot に置く
+   * 索引の項目)。カーソルは、ほかの kind のキーを読まずに飛ばしてよい。飛ばすとは限らないので、呼ぶ側も kind を確かめる
+   * (この指定を知らない実装は、区間の全部を返す)。
+   */
+  readonly only?: KindFilter;
+}
+
+/** 表の `d/` の中の、1 つの kind (行なら 0、索引の項目なら indexId)。 */
+export interface KindFilter {
+  readonly tableId: number;
+  readonly kind: number;
+  /**
+   * 最初から、slot ごとの、その kind の範囲に区切って読む (ほかの kind を 1 行も読まない代わりに、SQLite への文が slot ごとに
+   * 1 つ要る)。長いと分かっている走査が渡す: 続きのページと、表の全部を読む索引の作成。省けば、読み捨てが
+   * 上限 (SCAN_SKIP_BUDGET) を超えてから区切る。
+   */
+  readonly bounded?: boolean;
 }
 
 export interface SyncMvccReadable {
@@ -494,8 +512,10 @@ export interface TxnHandle {
      * pageRows: 途中で止まることの多い走査の、最初のページの行数 (`CoprocessorPlanBase.pageRows` と同じ)。
      * follow: 読んだ項目が宣言した主キーの索引のものなら、その指す行も同じ往復で読ませる (batchGet の follow と同じ規則: 行は
      * 返り値に載らず、取引が持って、行のキーを読む次の読取に答える。行が項目と別の Region にあれば、その読取が読みに行く)。
+     * only: 表の `d/` の区間を読むときの、読みたい kind (行なら 0)。Region は、同じ区間に並ぶほかの kind (行と同じ slot に置く
+     * 索引の項目) を読まずに飛ばす。自分の未確定の書込は kind を問わず重なるので、呼ぶ側も kind を確かめる。
      */
-    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean; pageRows?: number; follow?: KeyFollow },
+    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean; pageRows?: number; follow?: KeyFollow; only?: KindFilter },
   ): AsyncIterable<KvEntry>;
   /**
    * scanKv を、複数の区間 (昇順で互いに素) に続けて掛ける。答えは区間を順に (reverse なら後ろから) scanKv したものと同じで、1 つの
@@ -504,7 +524,7 @@ export interface TxnHandle {
    */
   scanKvSpans?(
     spans: readonly KeySpan[],
-    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean; pageRows?: number; follow?: KeyFollow },
+    opts?: { reverse?: boolean; limit?: number; recordReadSpan?: boolean; pageRows?: number; follow?: KeyFollow; only?: KindFilter },
   ): AsyncIterable<KvEntry>;
 
   /**

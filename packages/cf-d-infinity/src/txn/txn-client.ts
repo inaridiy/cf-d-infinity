@@ -22,6 +22,7 @@ import type {
   CoprocessorPlanBase,
   KeySpan,
   KeyFollow,
+  KindFilter,
   KvEntry,
   RegionDescriptor,
   RowidStep,
@@ -321,7 +322,7 @@ type Blocked =
   | Extract<ReadResult<never>, { status: "blocked_by_intent" }>
   | Extract<Awaited<ReturnType<MetaRpc["reserveDdl"]>>, { ok: false }>;
 type Reply = { ok: true } | { status: "ok" } | Blocked;
-type ReadOptions = { recordReadSpan?: boolean; follow?: KeyFollow };
+type ReadOptions = { recordReadSpan?: boolean; follow?: KeyFollow; only?: KindFilter };
 type Participant = { regionId: string; req: Omit<CommitRequest, "txId"> };
 type Wanted = { key: Uint8Array; at: number[] };
 /** 取引の中の DDL のために TxDO と MetaDO に持つ予約 (Q9)。期限の他は、延長のたびに同じ登録を送り直すために覚える。 */
@@ -1443,6 +1444,8 @@ class DistributedTxnHandle implements TxnHandle {
           reverse,
           limit: pageSize(pagesRead),
           ...(follow ? { follow } : {}),
+          // 続きのページは、長い走査だと分かっているので、最初から kind の範囲に区切って読ませる。
+          ...(opts.only ? { only: pagesRead > 0 ? { ...opts.only, bounded: true } : opts.only } : {}),
         });
         if (res.status === "ok") return { ...res, value: { rows: res.value, more: !!res.more, followed: res.rows } };
         if (res.status === "uncertainty_bump") return { ...res, bumpedValue: undefined };

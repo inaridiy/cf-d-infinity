@@ -665,6 +665,35 @@ export function withDataSlot(key: Uint8Array, slot: number): Uint8Array {
   return out;
 }
 
+/**
+ * 表 tableId の `d/` を kind の決まったキーだけ読む走査の、次に読む範囲。
+ *
+ * その kind のキーは、slot ごとに 1 つの連なり `[d | 表 | slot | kind, d | 表 | slot | kind + 1)` に並ぶ。前向きの走査が at 以降を
+ * 読むなら、at 以降にキーを持ちうる最初の連なり (at がその中なら at から) を返す。逆順の走査が at より前を読むなら、at より前に
+ * キーを持ちうる最後の連なり (at がその中なら at まで) を返す。もうなければ null。
+ */
+export function dataRunAt(tableId: number, kind: number, at: Uint8Array, reverse: boolean): KeySpan | null {
+  const run = (slot: number): KeySpan => prefixSpan(writeDataHeader(tableId, slot, kind));
+  const table = writeDataHeader(tableId, 0, 0).subarray(0, DATA_KEY_TABLE_PREFIX_LEN);
+  // at が表の `d/` の中にあれば、その slot。表より前か後ろなら、端の slot から見る。
+  const inTable = at.length > DATA_KEY_TABLE_PREFIX_LEN && compareBytes(at.subarray(0, DATA_KEY_TABLE_PREFIX_LEN), table) === 0;
+  const before = compareBytes(at, table) <= 0;
+  if (!reverse) {
+    if (!inTable && !before) return null;
+    for (let slot = inTable ? at[DATA_KEY_TABLE_PREFIX_LEN]! : 0; slot < HASH_SLOTS; slot++) {
+      const { startKey, endKey } = run(slot);
+      if (compareBytes(at, endKey) < 0) return { startKey: compareBytes(at, startKey) > 0 ? at : startKey, endKey };
+    }
+    return null;
+  }
+  if (!inTable && before) return null;
+  for (let slot = inTable ? Math.min(at[DATA_KEY_TABLE_PREFIX_LEN]!, HASH_SLOTS - 1) : HASH_SLOTS - 1; slot >= 0; slot--) {
+    const { startKey, endKey } = run(slot);
+    if (compareBytes(at, startKey) > 0) return { startKey, endKey: compareBytes(at, endKey) < 0 ? at : endKey };
+  }
+  return null;
+}
+
 /** 1 つの slot の行データ (kind = 0) またはローカル索引 (kind = indexId) の接頭辞 (ヘッダの全体)。 */
 export function encodeDataSlotPrefix(tableId: number, slot: number, kind = 0): Uint8Array {
   return writeDataHeader(tableId, slot, kind);

@@ -147,7 +147,8 @@ export async function verifyAddedColumn(tx: TxnHandle, next: CatalogSnapshot, op
   for (const check of op.checks ?? []) collectColRefs(check.expr, refs);
   const stored = storedSlotsFor(table, [...refs]);
   const ctx = rowExprContext("check", runtime.now(), new ConnectionState(runtime));
-  for await (const { key, value } of tx.scanKv(encodeDataTableSpan(table.tableId))) {
+  // 行だけを読む。同じ区間に並ぶ索引の項目 (ローカル索引、宣言した主キーの索引) は、Region に読み飛ばさせる。
+  for await (const { key, value } of tx.scanKv(encodeDataTableSpan(table.tableId), { only: { tableId: table.tableId, kind: 0 } })) {
     if (header(key)?.indexId !== 0) continue;
     if (op.requireEmpty !== undefined) throw new SqlError(op.requireEmpty);
     const raw = await hydrateRawRowAsync(tx, key, decodeFullRawTableRow(table, value), stored);
@@ -173,8 +174,8 @@ export async function stagedIndexWrites(tx: TxnHandle, next: CatalogSnapshot): P
     const known = tx.catalog.tablesById.get(table.tableId)?.indexes.map((i) => i.indexId);
     const added = known ? table.indexes.filter((i) => !known.includes(i.indexId)) : [];
     if (!added.length) continue;
-    for await (const { key, value } of tx.scanKv(encodeDataTableSpan(table.tableId))) {
-      // 同じ区間には、その表のローカル索引のエントリも並んでいる。
+    // 同じ区間には、行と同じ slot に置く索引の項目も並んでいる。Region には行だけを読ませ、自分の未確定の書込はここで選ぶ。
+    for await (const { key, value } of tx.scanKv(encodeDataTableSpan(table.tableId), { only: { tableId: table.tableId, kind: 0 } })) {
       if (header(key)?.indexId !== 0) continue;
       for (const index of added) {
         const entry = await indexEntryAsync(tx, table, index, key, value);

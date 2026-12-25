@@ -105,6 +105,25 @@ What it costs, and where it differs from SQLite:
   entries are in key order there. When the statement needs the rows, the Region that scans the entries returns the
   rows with them (`scan` with `follow`, the same rule as for a point read), so the statement takes one round trip
   instead of two.
+- **Rows with the same first key column are all in one slot.** With `PRIMARY KEY (tenant_id, id)`, every row and
+  every key entry of one tenant is in the slot of that `tenant_id`; the earlier layout spread the rows by a hash of the
+  rowid. When that slot grows, Regions are split inside it, so its size is not limited, but appends for one tenant
+  always go to the last Region of its slot: the write throughput of one tenant is that of one Region. A
+  `WITHOUT ROWID` table has the same property, for the same reason. A table whose first key column takes few values
+  (a tenant, a status, a date) concentrates its writes accordingly; put the column that varies first if that matters.
+- **A scan of the whole table does not read the key entries.** The table's key range holds, slot by slot, the rows and
+  then the entries of the indexes that live with the rows (declared keys and local indexes). A scan that wants rows
+  tells the Region's cursor so (`CursorOptions.only`). While it has thrown away at most 64 entries it keeps reading
+  pages straight through, which is cheapest for a small table; after that it reads only the rows' part of each slot,
+  one SQLite statement per slot. A full scan reads the rows plus at most about 200 other keys (64 and one page of 128),
+  whatever the size of the table (`test/table-scan-rows.test.ts`). The index backfill, `CREATE INDEX` inside a
+  transaction and `ALTER TABLE … ADD COLUMN` checks read the table the same way. Not covered yet: a scan by the
+  Worker itself (a statement that reads a whole table after the same transaction wrote to it) still reads the entries
+  too, and so does a distributed (Tier 2) query, which reads whole R2 pages: twice the keys on a table with a declared
+  key.
+- **An explicit rowid of 2^63 − 1** makes every later automatic rowid on that table fail with `rowid overflow`
+  (`SQLITE_FULL`). SQLite tries random unused rowids instead. This holds for every rowid table, with or without a
+  declared key, and is older than this layout.
 
 Table and index IDs are immutable and never reused, so a table dropped and re-created under the same name never sees
 the old rows.
