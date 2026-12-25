@@ -2077,7 +2077,11 @@ class TopNOperator implements BatchOperator {
       await this.drainInto(state, false);
     }
     // 行を返す前に、答えを決めた範囲を読取集合に載せる。
-    if (this.plan.readBound) this.rt.txn.recordReads?.(decidedSpans(this.plan.readBound, state.lastKeys()));
+    if (this.plan.readBound) {
+      const last = state.lastKeys();
+      const whole = !last || this.plan.readBound.pkTerms.some((term, i) => i >= this.plan.readBound!.fixedCols && term < 0);
+      this.rt.txn.recordReads?.(decidedSpans(this.plan.readBound, last), whole ? undefined : this.plan.readBound.reverse ? "start" : "end");
+    }
 
     const out = state.emitBatch(this.plan.offset, this.plan.schema.length);
     return out.rowCount === 0 ? null : out;

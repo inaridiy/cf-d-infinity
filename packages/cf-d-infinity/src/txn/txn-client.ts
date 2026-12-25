@@ -77,6 +77,10 @@ export interface TxnFaults {
   swIgnoresObservedClock?: boolean;
   /** Q2d: 複数キーの揮発ロックを正規キー昇順に並べず要求順のまま取得する (デッドロック反例用)。 */
   lockUnorderedAcquire?: boolean;
+  /** 規則 5: 主キーの順に読んで上位 n 件で止まった読取 (KeyOrderReadBound) の範囲を、読取集合に載せない。 */
+  keyOrderReadsUnrecorded?: boolean;
+  /** 規則 5: 同じ読取の範囲を、答えを決めた最後の行の手前までしか載せない (1 行足りない)。 */
+  keyOrderReadsShort?: boolean;
 }
 
 export interface TxnServices {
@@ -441,9 +445,14 @@ class DistributedTxnHandle implements TxnHandle {
   private epochs(r: RegionDescriptor) {
     return { routeEpoch: r.routeEpoch, schemaEpoch: this.published.schemaEpoch };
   }
-  recordReads(spans: readonly KeySpan[]) {
+  recordReads(spans: readonly KeySpan[], lastRowAt?: "start" | "end") {
     this.checkOpen();
-    this.handOver(spans, {});
+    const { faults } = this.services;
+    if (faults?.keyOrderReadsUnrecorded) return;
+    const short = (s: KeySpan): KeySpan =>
+      lastRowAt === "end" ? { startKey: s.startKey, endKey: s.endKey.subarray(0, -1) } : { startKey: nextKeyAfter(s.startKey), endKey: s.endKey };
+    const kept = faults?.keyOrderReadsShort && lastRowAt ? spans.map(short).filter((s) => compareBytes(s.startKey, s.endKey) < 0) : spans;
+    this.handOver(kept, {});
   }
   private handOver(spans: readonly KeySpan[], opts: ReadOptions) {
     const seen = opts.recordReadSpan === false ? this.unrecorded : this.reads;

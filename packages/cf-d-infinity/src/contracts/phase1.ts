@@ -504,8 +504,9 @@ export interface TxnHandle {
   /**
    * `recordReadSpan: false` で読んだ範囲のうち、答えを決めた区間を読取集合に載せる (確定のときに検証される)。
    * 読取集合を持たない実装 (スナップショットを読む分散問い合わせなど) は持たなくてよい。
+   * lastRowAt は、区間のどちらの端が「答えを決めた最後の行」か (区間の全体を載せるときは渡さない)。試験の故障スイッチが使う。
    */
-  recordReads?(spans: readonly KeySpan[]): void;
+  recordReads?(spans: readonly KeySpan[], lastRowAt?: "start" | "end"): void;
   /** TOAST オーバーフロー用の 16 バイト一意 ID を決定的 Runtime から発番する (Q11)。 */
   newBlobId?(): Uint8Array;
   /** 表 `tableId` のいずれかの `slot16` が Region 境界で割れているか (敵対的 mid-slot16 分割検出、Q11)。 */
