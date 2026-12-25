@@ -88,7 +88,11 @@ What it costs, and where it differs from SQLite:
   are the same as in SQLite, but the numbers are not: `last_insert_rowid()`, `SELECT rowid`, and the rowid column of
   `PRAGMA foreign_key_check` return different values, and the largest usable rowid is reached 64 times sooner (after
   2^57 inserts). An explicit rowid is stored as given. Tables with `INTEGER PRIMARY KEY` and tables without a declared
-  key keep `max(rowid) + 1` exactly.
+  key count up by one, but no table goes back to a number it has given out, with or without `AUTOINCREMENT`. SQLite gives
+  `max(rowid) + 1` of the rows that are there, so after the last row was deleted, or its `INSERT` failed or was rolled
+  back, SQLite uses its number again and D∞ skips it. (`AUTOINCREMENT` in SQLite skips it only after the delete.)
+  Taking the number back would need every `INSERT` to read the end of the table, and concurrent inserts would conflict.
+  Each Worker isolate also reserves numbers in blocks of 1,024 (`test/rowid-numbers.test.ts`).
 - **Placement is a hint, never an assumption.** A row whose rowid was given explicitly, or whose first key column was
   updated, has its key entry in another slot, and a border inside a slot can separate a row from its entry. Every
   reader handles that: the Region returns the row only if it holds it, and otherwise the Worker fetches the row from
@@ -114,9 +118,9 @@ What it costs, and where it differs from SQLite:
   statement reads the table once from the start: without statistics it cannot know whether the batches would find `n`
   rows early, and one pass is two round trips. The plan is not used when the condition can fail on some row
   (`abs(x)`), holds a subquery or is not deterministic, or when the order does not single out one entry (a key that can
-  be `NULL`, ordered with mixed directions): those statements read the matching rows and sort them. In a transaction
-  that has written a key entry in the range, the Worker reads the range itself, as in the table below. An index on
-  `(status, id)` still reads the least.
+  be `NULL`, ordered with mixed directions): those statements read the matching rows and sort them. A transaction
+  that has written key entries in the range reads the same way: the Regions leave the written entries and rows out, and
+  the Worker adds its own (see [Transactions](#transactions)). An index on `(status, id)` still reads the least.
 - A prefix on the first key column (`WHERE request_id = ?` on `PRIMARY KEY (request_id, n)`) is one slot, and its
   entries are in key order there. When the statement needs the rows, the Region that scans the entries returns the
   rows with them (`scan` with `follow`, the same rule as for a point read), so the statement takes one round trip
@@ -181,6 +185,16 @@ a `SAVEPOINT` outside a transaction opens one, and releasing it commits.
 - **Reads** see a snapshot at the transaction's read timestamp and take no locks. The Worker remembers every span it
   read, including empty ranges.
 - **Writes** are buffered in the Worker until commit, and the transaction keeps its own writes visible to itself.
+  A Region cannot see them. When a statement reads a range the transaction has written to, the Worker sends the Region
+  the keys it has written (`excludeKeys`, only those inside that Region). The Region reads as if those rows and index
+  entries did not exist, and still does the work: the condition, the aggregate, the top `n`, the stop at `LIMIT`. The
+  Worker applies the same condition and expressions to the rows it wrote (deletes drop out) and adds them: as one more
+  partial aggregate, as more candidates for the top `n`, or, when index entries are read in order, at their place in
+  that order. Its own rows are evaluated last and only when asked for, so a statement that stops at `LIMIT` does not
+  fail on a row SQLite would not have reached. The read set is what the same statement records without the writes: the
+  scanned spans, or the range that decided a top `n`. The value under a key the transaction wrote is not used. The
+  list holds at most 4,096 keys and 256 KiB, counted over the keys inside the scan; beyond that, the Worker reads the
+  range itself and applies its writes, which gives the same answer and costs a pass over the range.
 - **Reads by key** are kept by the transaction. A statement that fixes every column of the primary key or of a unique
   index reads its row by key, and a later read of the same key in the same transaction is answered in the Worker
   without an RPC: `SELECT … WHERE id = ?` followed by `UPDATE … WHERE id = ?` reads the row once. A read answered this
@@ -249,7 +263,7 @@ enters the read set, so a concurrent write to the table is a conflict. The shape
 | Shape | Why | What reads less today |
 |---|---|---|
 | `WHERE status = ? ORDER BY a LIMIT n` with a secondary index on `a` only | a secondary index is read in order, and stops after `n` rows, only when it also takes every condition as an equality on its leading columns; with a condition left over, how far the scan must go is unknown. When `a` is the row key (`INTEGER PRIMARY KEY`, or the key of a `WITHOUT ROWID` table), the statement does stop after `n` matching rows: the Region applies the condition while it reads in key order. When `a` is a key declared on a rowid table, it stops only if the statement also has a range on it (`AND a > ?`), and reads the table once otherwise (see [Data layout](#data-layout)) | an index on `(status, a)`, or a partial index `ON t (a) WHERE …` that the conditions imply |
-| a range, the order, or `max()` of the primary key, inside a transaction that has already written a row in that range | the Region cannot see the uncommitted write, so the Worker reads by itself and applies the write: the whole table when the row key is the primary key, and all the key entries in the range when the key is declared on a rowid table (one request per Region, but no stop at `LIMIT`) | read before writing, or read a narrower range than the one written to |
+| any read of a range in which the transaction has already written more than 4,096 keys (a bulk load followed by a query over the same table) | the list of written keys would be too large to send, so the Worker reads the range itself and applies its writes: no filter, aggregate or stop at `LIMIT` inside the Region. Below that size the read costs what it costs without the writes (see [Transactions](#transactions)) | read before writing, read a narrower range, or commit the load first |
 | `a = ? OR b > ?` over two indexes, when a term is only a range, or there are more than four terms | an `OR` of equalities (`email = ? OR name = ?`) is read as one index lookup per term. A range may match most of the table, and there are no table statistics to tell, so the statement keeps the one scan it has | two statements, or `UNION` |
 | a join of three or more tables where only a table written later has a narrow condition: `a JOIN b … JOIN c … WHERE c.tag = ?` | there are no table statistics, so inner joins start in the order they are written. With two tables, either order is read through the index | write the table with the narrow condition first: `c JOIN b … JOIN a …` |
 | `LIKE 'x%'` on a `COLLATE NOCASE` column, `GLOB 'x*'` on any other | the prefix is not turned into an index range | a range condition: `name >= 'x' AND name < 'y'` |
@@ -980,6 +994,13 @@ The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI
   function that counts its calls (and the plan is checked to be the same with and without it). D∞ must read at most a
   constant multiple of that, plus a share per Region, and take a bounded number of round trips, for conditions that
   match half the rows, one in a hundred, and none.
+  The same generator checks reads after the transaction's own writes (`test/reads-after-own-writes.test.ts`): after a
+  few inserts, updates and deletes, every `SELECT` must return what SQLite returns, read no more rows than the same
+  statement alone plus the keys written, send no more RPCs, and send at most 256 KiB of written keys per request.
+  "Alone" is the larger of two runs: on the committed data, and on that data without the written keys, which is what the
+  Regions see (an `EXISTS` that only the transaction's own rows satisfy finds nothing there and reads to the end). `test/own-writes-pushdown.test.ts` fixes the kinds of writes (key updates, explicit rowids,
+  `OR REPLACE`, savepoints, triggers, large values, partial and expression indexes), and `test/key-order-serial.test.ts`
+  runs write-then-read transactions concurrently and replays them on SQLite in commit order.
 - **Round trips.** An ORM awaits each statement, so an interactive transaction takes (statements) × (sequential RPC
   steps per statement) × (one round trip). `test/txn-round-trips.test.ts` fixes the steps of the common statement shapes
   inside an open transaction: 2 for a first read, update or delete by a `TEXT` or composite primary key (the key's

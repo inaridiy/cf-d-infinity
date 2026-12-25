@@ -7,6 +7,8 @@
 //   (主キーが (番号, 書いた人)) なので、防ぐのは読取集合だけである。
 // - 待ち行列: 主キーの順の先頭 (か末尾) の k 行を読み (条件付き・範囲付き・OFFSET 付きも)、その行を消すか印を付ける。ほかの
 //   クライアントは、両方の端に行を足す。読むだけの取引 (max / min、範囲、先頭 k 行) は、読んだものを別の表に書く。
+// - 書いてから読む: 待ち行列に行を足す・印を付ける・消す、の後で、同じ表を順に読む (先頭 k 行、max / min、件数、範囲付きの
+//   ページ送り)。取引の確定していない書込は Region から見えないので、Region には書いた鍵を除かせ、Worker が自分の行を足す。
 //
 // 鍵は 2 通りで流す:
 // - 行の鍵がそのまま主キーの表 (WITHOUT ROWID、INTEGER PRIMARY KEY)。行を slot ごとに併合して読む。
@@ -69,12 +71,17 @@ const load = (k: Keys) => [
 
 interface Txn {
   readonly label: string;
-  /** 読んだ文と、その答え。 */
-  readonly reads: { readonly sql: string; readonly rows: string }[];
-  /** 読んだ後に流した書込。 */
-  readonly writes: string[];
+  /**
+   * 取引が流した文を、流した順に。読取は答え (rows) を持ち、書込は持たない。afterWrite は、この取引が先に待ち行列の行を足したか
+   * 消した後 (staged は、書込が足したか消した行があること) の、鍵の範囲のない読取: 読む区間に必ず自分の書込があり、それは
+   * Region から見えないので、Region には書いた鍵を除かせ、Worker が自分の行を足して答える。
+   */
+  readonly steps: { readonly sql: string; readonly rows?: string; readonly afterWrite?: boolean; readonly staged?: boolean }[];
   commitTs?: HlcBytes;
 }
+
+/** 直列でなかった読取が、取引が同じ表に書いた後のものだったときに付ける印。 */
+const AFTER_WRITE = " (取引が書いた後)";
 
 /** 答えを文字にする。ORDER BY のない文は行の順が決まっていないので、並べ直す。 */
 const text = (rows: readonly (readonly SqlValue[])[], sql = "ORDER BY") => {
@@ -108,7 +115,7 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
       await c.run(setup.run(sql));
     }
     // 両方の端に足す行の番号と、seen の鍵。クライアントの間で重ならない。
-    let tail = 5_000, head = 900, seenKey = 1;
+    let tail = 5_000, head = 900, middle = 2_000, seenKey = 1;
     let busy = 0;
 
     const client = async (who: number) => {
@@ -117,12 +124,14 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
       const engine = new SqlEngine(who % 2 ? c.newWorker() : c.newClient(), who <= 2 ? { orderedFilter: { first: 2, budget: 24 } } : {});
       const read = async (txn: Txn, sql: string) => {
         const { rows } = await engine.run(sql);
-        txn.reads.push({ sql, rows: text(rows, sql) });
+        // 鍵の範囲のない読取は、表のどこに書いても、読む区間に自分の書込がある。
+        const afterWrite = txn.steps.some((step) => step.staged) && !/\bid (>=|<=|<|>|BETWEEN)/.test(sql);
+        txn.steps.push({ sql, rows: text(rows, sql), ...(afterWrite ? { afterWrite } : {}) });
         return rows;
       };
       const write = async (txn: Txn, sql: string) => {
-        await engine.run(sql);
-        txn.writes.push(sql);
+        const { changes = 0 } = await engine.run(sql);
+        txn.steps.push({ sql, ...(/^(INSERT INTO|DELETE FROM) q /.test(sql) && changes > 0 ? { staged: true } : {}) });
       };
       const remember = (txn: Txn, what: string) => write(txn, `INSERT INTO seen VALUES (${seenKey++}, '${what.replace(/'/g, "''")}')`);
       const bodies: ((txn: Txn) => Promise<void>)[] = [
@@ -159,6 +168,43 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
           const id = rng.bool(0.5) ? tail++ : head--;
           await write(txn, `INSERT INTO q VALUES (${key(id)}, 0, NULL)`);
         },
+        // 待ち行列に書いてから、同じ表を順に読む (行を入れて、入れた行を含むページを読み直す形)。自分の書込は Region から見えない。
+        // 読んだものは別の表に書く。ほかのクライアントが両方の端に行を足し、行を消すので、読取集合が足りなければ見落とす。
+        async (txn) => {
+          const k = rng.int(1, 4);
+          const lo = rng.int(880, 1150);
+          const row = key(1000 + 3 * rng.int(0, 39));
+          await write(
+            txn,
+            rng.pick([
+              () => `INSERT INTO q VALUES (${key(rng.bool(0.5) ? tail++ : head--)}, ${rng.int(0, 1)}, ${who})`,
+              // 待ち行列の行と、後ろの端の間。
+              () => `INSERT INTO q VALUES (${key(middle++)}, 0, ${who})`,
+              () => `UPDATE q SET st = 1, who = ${who} WHERE id = ${row}`,
+              () => `UPDATE q SET st = 0 WHERE id = ${row}`,
+              () => `DELETE FROM q WHERE id = ${row}`,
+            ])(),
+          );
+          const sql = rng.pick([
+            `SELECT id FROM q ORDER BY id LIMIT ${k}`,
+            `SELECT id FROM q ORDER BY id DESC LIMIT ${k}`,
+            `SELECT id FROM q ORDER BY id LIMIT ${k} OFFSET ${rng.int(1, 3)}`,
+            "SELECT max(id) FROM q",
+            "SELECT min(id) FROM q",
+            `SELECT min(id) FROM q WHERE id > ${key(lo)}`,
+            `SELECT count(*) FROM q WHERE id >= ${key(lo)} AND id < ${key(lo + 40)}`,
+            "SELECT count(*), max(id) FROM q WHERE st = 0",
+            `SELECT id, st FROM q WHERE id BETWEEN ${key(lo)} AND ${key(lo + 20)}`,
+            `SELECT id FROM q WHERE id > ${key(rng.int(900, 1100))} ORDER BY id LIMIT ${k}`,
+            `SELECT id FROM q WHERE id < ${key(rng.int(1000, 1200))} ORDER BY id DESC LIMIT ${k}`,
+            // 範囲付きのページ送り。行が足される端に開いたものと、閉じたもの。
+            `SELECT id FROM q WHERE st = 0 AND id > ${key(lo)} ORDER BY id LIMIT ${k}`,
+            `SELECT id FROM q WHERE st = 0 AND id > ${key(lo)} ORDER BY id DESC LIMIT ${k}`,
+            `SELECT id FROM q WHERE st = 0 AND id < ${key(lo + 100)} ORDER BY id LIMIT ${k}`,
+            `SELECT id FROM q WHERE st = 0 AND id < ${key(lo + 100)} ORDER BY id DESC LIMIT ${k}`,
+          ]);
+          await remember(txn, text(await read(txn, sql), sql));
+        },
         // 読むだけ: 読んだものを別の表に書く。読んだ行そのものには書かない。
         async (txn) => {
           const lo = rng.int(880, 1150);
@@ -182,7 +228,7 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
       for (let i = 0; i < 14; i++) {
         const body = rng.pick(bodies);
         for (let attempt = 0; attempt < 12; attempt++) {
-          const txn: Txn = { label: `client ${who} txn ${i} attempt ${attempt}`, reads: [], writes: [] };
+          const txn: Txn = { label: `client ${who} txn ${i} attempt ${attempt}`, steps: [] };
           try {
             await engine.begin();
             await body(txn);
@@ -231,11 +277,14 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
     const violations: string[] = [];
     committed.sort((a, b) => compareHlc(a.commitTs!, b.commitTs!));
     for (const txn of committed) {
-      for (const { sql, rows } of txn.reads) {
+      for (const { sql, rows, afterWrite } of txn.steps) {
+        if (rows === undefined) {
+          oracle.db.exec(sql);
+          continue;
+        }
         const expected = text(oracle.run(sql).rows, sql);
-        if (expected !== rows) violations.push(`${txn.label}: ${sql}\n  読んだもの: ${rows}\n  直列なら:   ${expected}`);
+        if (expected !== rows) violations.push(`${txn.label}${afterWrite ? AFTER_WRITE : ""}: ${sql}\n  読んだもの: ${rows}\n  直列なら:   ${expected}`);
       }
-      for (const sql of txn.writes) oracle.db.exec(sql);
     }
     // 最後の中身も同じ。
     for (const sql of ["SELECT n, who FROM c ORDER BY n, who", "SELECT id, st, who FROM q ORDER BY id", "SELECT k, v FROM seen ORDER BY k"]) {
@@ -269,6 +318,18 @@ for (const keys of [ROW_KEYS, TEXT_KEYS])
         for (let seed = 1; seed <= 30 && found === 0; seed++) found += (await run(seed, { [fault]: true }, keys)).violations.length;
         expect(found).toBeGreaterThan(0);
       }, 300_000);
+
+    // 取引が待ち行列の行を足したか消した後の読取も、Region に読ませて (書いた鍵は除かせて) 上位 n 件で止まるので、答えを
+    // 決めた範囲だけを載せる。その範囲を載せなければ、ほかのクライアントが足した行を見落とす。書いた後の読取の文で、直列でない
+    // 取引が見つかること (Worker が区間を読み切る読み方では、区間の全部が載るので、このスイッチでは見つからない)。
+    it("陰性対照: 取引が書いた後の、主キーの順の読取も、読取集合に載せなければ直列でなくなる", async () => {
+      let found = 0;
+      for (let seed = 1; seed <= 30 && found === 0; seed++) {
+        const { violations } = await run(seed, { keyOrderReadsUnrecorded: true }, keys);
+        found += violations.filter((v) => v.includes(AFTER_WRITE)).length;
+      }
+      expect(found).toBeGreaterThan(0);
+    }, 300_000);
 
     // 項目を束で読んで行に条件を当てる読取 (鍵でない列の条件と、鍵の範囲と順) も、束が答えを決めた範囲を載せなければ、足された
     // 行を見落とす。その形の文 (鍵の範囲がない文は、束で読まない) で、直列でない取引が見つかること。

@@ -796,6 +796,20 @@ function mergeSlotRuns(store: SyncMvccReadable, spans: readonly KeySpan[], readT
  *   分けて返せない partialAgg と topN の出力は、`maxBlockingBytes` を超えたら断る。
  * - 返却する `Batch` は必ず `compact()` 済み (selection なし) を保証する。
  */
+/** 昇順の keys に key があるか (V2CoprocessorPlan.excludeKeys)。 */
+function isExcluded(keys: readonly Uint8Array[], key: Uint8Array): boolean {
+  let lo = 0;
+  let hi = keys.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const c = compareBytes(keys[mid]!, key);
+    if (c === 0) return true;
+    if (c < 0) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return false;
+}
+
 export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   store: SyncMvccReadable,
   readSpans: readonly KeySpan[],
@@ -825,6 +839,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   }
 
   const evalCtx: EvalContext = { params: plan.params, nowMs: plan.nowMs };
+  const excluded = plan.excludeKeys !== undefined && plan.excludeKeys.length > 0 ? plan.excludeKeys : null;
 
   const partialAggState = plan.partialAgg
     ? new SyncHashAggState(
@@ -890,6 +905,12 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
         const entry = cursor.next();
         if (!entry) break;
 
+        // 取引が書いた鍵は、無いものとして読み飛ばす。その鍵の今の値は Worker が足す。
+        if (excluded !== null && isExcluded(excluded, entry.key)) {
+          lastKey = entry.key;
+          continue;
+        }
+
         if (scanKind !== undefined) {
           if (!matchesDataHeader(entry.key, plan.table.tableId, scanKind)) {
             lastKey = entry.key;
@@ -930,6 +951,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
           }
         } else if (plan.scanKind === "index_keys") {
           const decoded: SqlValue[] = [{ tag: "blob", value: buildDataRowKeyFromIndexEntry(entry, plan.table, plan.index!) }];
+          if (plan.withEntryKey) decoded.push({ tag: "blob", value: entry.key });
           if (!plan.filter || passesFilter(plan.filter, decoded, evalCtx)) scanned = decoded;
         } else {
           const decoded = decodeIndexCoveringRow(entry.value, plan.index!, plan.indexOutputMap ?? [], { key: entry.key, table: plan.table });

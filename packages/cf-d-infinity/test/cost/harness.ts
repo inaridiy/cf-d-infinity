@@ -192,11 +192,22 @@ export class CostBed {
     };
   }
 
-  /** 開いている取引が、まだ確定していない書込を持つ鍵の数と、その大きさ (行、索引の項目、TOAST のチャンクを全部数える)。 */
-  staged(): { keys: number; bytes: number } {
-    const txn = (this.engine as unknown as { activeTxn: { lastWrite?: Map<string, { key: Uint8Array }> } | null }).activeTxn;
-    const ops = [...(txn?.lastWrite?.values() ?? [])];
-    return { keys: ops.length, bytes: ops.reduce((n, op) => n + op.key.length, 0) };
+  /** 開いている取引が、まだ確定していない書込を持つ鍵と、その大きさの合計 (行、索引の項目、TOAST のチャンクの全部)。 */
+  staged(): { keys: Uint8Array[]; bytes: number } {
+    const txn = (this.engine as unknown as { activeTxn: { lastWrite?: { values(): Iterable<{ key: Uint8Array }> } } | null }).activeTxn;
+    const keys = [...(txn?.lastWrite?.values() ?? [])].map((op) => op.key);
+    return { keys, bytes: keys.reduce((n, key) => n + key.length, 0) };
+  }
+
+  /** 確定したデータから、keys の鍵を D∞ の側だけで消す。取引が書いた鍵なら、書いた鍵を読み飛ばす Region から見えるデータになる。 */
+  async erase(keys: readonly Uint8Array[]) {
+    await this.step(
+      (async () => {
+        const txn = await this.cluster.client.begin();
+        txn.stageWrites(keys.map((key) => ({ kind: "delete" as const, key })));
+        await txn.commit();
+      })(),
+    );
   }
 
   /** D∞ で 1 文を走らせて測る。 */

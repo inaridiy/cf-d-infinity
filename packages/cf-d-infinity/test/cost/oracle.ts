@@ -144,16 +144,6 @@ export const PENDING: Record<string, string> = {
     "(当たりの多い列の等値より、ORDER BY の順に読めて範囲で絞れる索引)。再現は test/open/cost-index-access.test.ts",
 };
 const known = (cause: string) => cause in KNOWN || cause in PENDING || ("other:*" in PENDING && cause.startsWith("other:"));
-/**
- * 取引の中でだけ費用が増える、直していない形。
- * - 行ごとの副問い合わせの評価が直列に並ぶ形。費用は増えないが、往復が外側の行の数だけ続く。
- * - key-order-own-writes: 主キーの範囲と順を slot ごとに読む文 (test/pk-order.test.ts) は、取引が同じ範囲に書いた後は
- *   Coprocessor を使えず、Worker が自分で読んで自分の書込を重ねる。行の鍵が主キーの表は表を、主キーを宣言した rowid の表は
- *   範囲に当たる主キーの項目を、全部読む (上位 n 件で止まれない)。再現は test/open/key-order-own-writes.test.ts。
- * - order-ties: 索引の順に読んで LIMIT で止まる文も同じ。取引が索引の同じ範囲に書いた後は、Worker が索引を読み切る
- *   (seed 173: 単独 8 行が、取引の中で 208 行)。上限の検査は test/open/reads-after-own-writes.test.ts。
- */
-const KNOWN_TXN = new Set(["correlated-range", "other:subquery", "other:sub-in-select", "other:sub-in-set", "key-order-own-writes", "order-ties"]);
 /** D∞ の計画が、表の行か、宣言した主キーの項目を、slot ごとの区間 (slot の数である 64 以上の区間) で読むか。 */
 const readsSlotRuns = (plan: string) => /CoprocessorScan\((tbl|idx):.*spans=(6[4-9]|[7-9]\d|\d{3,})\)/.test(plan);
 
@@ -447,7 +437,8 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
 /** 落とす検出: 答えの違い・拒否と、既知でない原因の費用。 */
 export function failures(report: SeedReport): Finding[] {
   return report.findings.filter(
-    (f) => f.kind === "answer" || f.kind === "refused" || f.kind === "held-over" || f.kind === "txn-answer" || !(known(f.cause) || (f.kind === "txn-cost" && KNOWN_TXN.has(f.cause))),
+    // 取引の中でだけ費用が増える形は、原因が既知でも落とす: 取引が書いた後の読取は、書いた鍵を Region に除かせて読む。
+    (f) => f.kind === "answer" || f.kind === "refused" || f.kind === "held-over" || f.kind === "txn-answer" || f.kind === "txn-cost" || !known(f.cause),
   );
 }
 
@@ -534,19 +525,38 @@ export const EXCLUDE_BYTES_CAP = 256 << 10;
 /**
  * 取引が書いた後の読取の、費用と答え。
  *
- * 取引の確定していない書込が読む範囲に掛かると、Region からは見えないので、今は Worker が自分で読んで書込を重ねる
- * (Coprocessor を使わない)。直した後の形は: Region は書いた鍵を読み飛ばし、Worker が自分の行を足す。そのときの上限を、
- * 先に検査にしておく。取引の中で流した文を、取引を確定した後に同じデータで単独に流し直して、比べる:
- * - 読む行は、単独のときの行に、取引が書いた鍵の数を足した分まで (読み飛ばした分だけ、先へ読み進む)
- * - RPC は、単独のときを超えない (自分の行は手元にあるので、減ることはある)
+ * 取引の確定していない書込は、Region からは見えない。Region は書いた鍵を読み飛ばして答え、Worker が自分の行を足す。だから取引の中の
+ * 文の費用は、書いた鍵を除いたデータに流したときの費用になる。同じ文を、確定した後のデータと、そこから書いた鍵を消したデータとに
+ * 単独で流し直して、比べる:
+ * - 読む行は、2 つの大きい方に、取引が書いた鍵の数を足した分まで (読み飛ばした分だけ、先へ読み進む)
+ * - RPC は、2 つの大きい方を超えない (自分の行は手元にあるので、減ることはある)
  * - 読み飛ばす鍵の一覧は、1 回の要求で EXCLUDE_BYTES_CAP まで、取引が書いた鍵の大きさまで
  * 答えは、同じ取引を流した SQLite と比べる。
+ *
+ * 確定した後のデータだけと比べるのでは足りない。途中で止まる文は、先頭の行が全部この取引の書いた行だと、取引の中だけ先へ読む:
+ * `ORDER BY g, c DESC LIMIT 1` の先頭の g を全部書き換えた後、Region は次の g の組を読む (その組が 160 行なら 160 行)。
+ * 書いた行だけが当たる EXISTS は、Region では最後まで当たらない。どちらも、書いた鍵を除いたデータに流したときの費用と同じ。
  *
  * 単独の費用を取引の前に測ってはならない: 書込で当たる行が増えた文は、取引の中で正しく多く読む。
  *
  * 流し方: 生成した文のうち、単独で SQLite と同じ答えを返す SELECT を集める。取引を開き、生成した INSERT・UPDATE・DELETE を
  * それぞれ 2 つまで流してから、集めた SELECT を順に流して測る。確定し、同じ SELECT を単独で流して測る。
+ * 書いた鍵を消し、もう 1 度流して測る。
  */
+/**
+ * 取引が書いた後の読取で、単独のときより費用が増える、直していない形。答えは同じ。再現は test/open/own-writes-early-stop.test.ts。
+ * 取引の書いた行は、Region の答えの後に足す。集約と上位 n 件は、それで費用が変わらない。途中で止まる走査では、足す位置で変わる。
+ */
+export const KNOWN_OWN_WRITES: Record<string, string> = {
+  "stream-order":
+    "索引の順に流して Worker が上位 n 件で止める走査 (上位 n 件を Region に任せていない) は、取引が索引の項目を書いた後、Worker が索引を自分で読む",
+};
+/** D∞ の計画が、並んだ入力を当てにする上位 n 件の下で、上位 n 件を任せていない Coprocessor の走査を流すか。 */
+const streamsInOrder = (plan: string) => {
+  const scan = /TopN\([^)]*presorted\)[\s\S]*?CoprocessorScan\(([^\n]*)\)/.exec(plan);
+  return scan !== null && !scan[1]!.includes("topN(");
+};
+
 export async function runOwnWrites(seed: number, options: { statements?: number; rows?: number } = {}): Promise<{ findings: OwnWriteFinding[]; selects: number; staged: number }> {
   const statements = options.statements ?? 80;
   const schema = generateSchema(new Draws(new SeededRng(seed)));
@@ -565,15 +575,16 @@ export async function runOwnWrites(seed: number, options: { statements?: number;
       else writes.push(stmt);
     }
     await bed.begin();
-    // INSERT・UPDATE・DELETE を、それぞれ 2 つまで。
+    // INSERT・UPDATE・DELETE を、それぞれ 2 つまで。1 行も当たらなかった文は数えない。
     const done = { insert: 0, update: 0, delete: 0 };
     for (const stmt of writes) {
       const kind = stmt.kind as keyof typeof done;
       if (done[kind] >= 2) continue;
+      const held = bed.staged().keys.length;
       const got = await bed.measure(stmt.sql, "txn");
       const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "txn"), got.outcome);
       if (diff) findings.push({ kind: "answer", cause: "write", sql: stmt.sql, detail: diff });
-      done[kind]++;
+      if (bed.staged().keys.length > held) done[kind]++;
     }
     const staged = bed.staged();
     const inside: Measure[] = [];
@@ -583,19 +594,28 @@ export async function runOwnWrites(seed: number, options: { statements?: number;
       const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "txn"), got.outcome);
       if (diff) findings.push({ kind: "answer", cause: causeOf(stmt, plan), sql: stmt.sql, detail: diff });
     }
-    // 確定した後の同じデータで、単独に流す。
+    // 確定した後の同じデータで、単独に流す。次に、書いた鍵を消したデータで、同じ文を流す。
     await bed.end("COMMIT");
+    const after: Measure[] = [];
+    const explained: string[] = [];
+    for (const { stmt } of selects) {
+      after.push(await bed.measure(stmt.sql, "auto"));
+      explained.push(await bed.explain(stmt.sql));
+    }
+    await bed.erase(staged.keys);
     for (const [i, { stmt, plan }] of selects.entries()) {
       const got = inside[i]!;
-      const alone = await bed.measure(stmt.sql, "auto");
-      if ("error" in alone.outcome || "error" in got.outcome) continue;
-      const where = { cause: readsSlotRuns(await bed.explain(stmt.sql)) ? "key-order-own-writes" : causeOf(stmt, plan), sql: stmt.sql };
-      const numbers = `読む行 単独 ${alone.rows} → 取引 ${got.rows}、RPC ${alone.rpcs} (${alone.methods}) → ${got.rpcs} (${got.methods})、書いた鍵 ${staged.keys}`;
-      if (got.rows > alone.rows + staged.keys) findings.push({ kind: "rows", ...where, detail: numbers });
-      if (got.rpcs > alone.rpcs) findings.push({ kind: "rpcs", ...where, detail: numbers });
+      const alone = after[i]!;
+      const rest = await bed.measure(stmt.sql, "auto");
+      if ("error" in alone.outcome || "error" in rest.outcome || "error" in got.outcome) continue;
+      const cause = /\bscan×/.test(got.methods) && streamsInOrder(explained[i]!) ? "stream-order" : readsSlotRuns(explained[i]!) ? "key-order-own-writes" : causeOf(stmt, plan);
+      const where = { cause, sql: stmt.sql };
+      const numbers = `読む行 単独 ${alone.rows}、書いた鍵を除いて ${rest.rows} → 取引 ${got.rows}、RPC ${alone.rpcs} (${alone.methods})、${rest.rpcs} (${rest.methods}) → ${got.rpcs} (${got.methods})、書いた鍵 ${staged.keys.length}`;
+      if (got.rows > Math.max(alone.rows, rest.rows) + staged.keys.length) findings.push({ kind: "rows", ...where, detail: numbers });
+      if (got.rpcs > Math.max(alone.rpcs, rest.rpcs)) findings.push({ kind: "rpcs", ...where, detail: numbers });
       if (got.excludeBytes > Math.min(EXCLUDE_BYTES_CAP, staged.bytes)) findings.push({ kind: "exclude", ...where, detail: `読み飛ばす鍵 ${got.excludeBytes} バイト、書いた鍵 ${staged.bytes} バイト` });
     }
-    return { findings, selects: selects.length, staged: staged.keys };
+    return { findings, selects: selects.length, staged: staged.keys.length };
   } finally {
     bed.close();
   }

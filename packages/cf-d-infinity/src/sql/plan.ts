@@ -479,6 +479,11 @@ export interface V2CoprocessorPlan extends CoprocessorPlanBase {
   readonly outputTypes: readonly ColumnType[];
   /** `index_keys` は索引エントリから復元した本体行キー (`d/...`) を 1 列の BLOB として返す。 */
   readonly scanKind: "table" | "index_covering" | "index_keys";
+  /**
+   * `index_keys` の走査が、2 列目に項目のキーも返す。取引が同じ区間に項目を書いているとき、Worker が、書いた項目を索引の順の
+   * どこに挟むかを決めるのに使う (operators.ts の streamIndexDataKeys)。
+   */
+  readonly withEntryKey?: boolean;
   readonly table: TableSchema;
   readonly index?: IndexSchema;
   readonly exactHeaderMatched: boolean;
