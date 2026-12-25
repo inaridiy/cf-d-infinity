@@ -14,7 +14,9 @@ import {
 import {
   aggCallExprs,
   collectColRefs,
+  comparisonAffinity,
   evalExprSync,
+  exprAffinity,
   exprCollationInfo,
   exprContainsSubquery,
   exprHasOuterRef,
@@ -22,6 +24,7 @@ import {
   mapChildExprs,
   mapExpr,
   remapExprCols,
+  resolveCollationPair,
   someExpr,
   toSqliteBool,
   type BoundExpr,
@@ -118,6 +121,57 @@ function mapExprSubqueries(
 
 // ---- Pass 1: 定数畳み込み & 簡約 ----
 
+/**
+ * 比較 `x op CAST(定数)` を、同じ答えになる `x op 値` に直す。CAST・COLLATE・導出表の列 (TRIGGER の NEW.c もこれ) は、親和性と照合を
+ * 比較に伝えるために値だけにはしないが、比べる相手が決まれば、効くかどうかも決まる。値にすれば、索引の区間になる。
+ *
+ * 外せるのは、比較に掛かる親和性と照合が、値だけと比べるときと同じ場合に限る。TEXT の列と、親和性はあっても数値でない式との比較は、
+ * どちらの値も変換しない。値だけなら TEXT に直すが、値がもう数値でなければ同じことになる。
+ */
+function plainOperand(x: BoundExpr, c: BoundExpr, constantFirst: boolean, evalCtx: EvalContext, foldParams: boolean): BoundExpr | null {
+  if (c.kind !== "cast" && c.kind !== "collate" && c.kind !== "derived_col") return null;
+  if (!isPureConstantExpr(c, evalCtx, foldParams)) return null;
+  const [cx, cc] = [exprCollationInfo(x), exprCollationInfo(c)];
+  if ((constantFirst ? resolveCollationPair(cc, cx) : resolveCollationPair(cx, cc)) !== (cx?.collation ?? "BINARY")) return null;
+  let value: SqlValue;
+  try {
+    value = evalExprSync(c, [], evalCtx);
+  } catch {
+    return null; // 評価の誤りは、行に届いたときに起きる
+  }
+  const [wrapped, plain] = [comparisonAffinity(exprAffinity(x), exprAffinity(c)), comparisonAffinity(exprAffinity(x), null)];
+  const isNumber = value !== null && value.tag !== "text" && value.tag !== "blob";
+  return wrapped === plain || (wrapped === null && plain === "TEXT" && !isNumber) ? { kind: "literal", value } : null;
+}
+
+/** 比較の片側だけが定数なら、その側を値に直す。 */
+function plainComparison(e: BoundExpr, evalCtx: EvalContext, foldParams: boolean): BoundExpr {
+  if (e.kind === "binary" && COMPARISONS.has(e.op)) {
+    const right = plainOperand(e.left, e.right, false, evalCtx, foldParams);
+    if (right) return { ...e, right };
+    const left = plainOperand(e.right, e.left, true, evalCtx, foldParams);
+    return left ? { ...e, left } : e;
+  }
+  if (e.kind === "between") {
+    const plain = (bound: BoundExpr) => plainOperand(e.expr, bound, false, evalCtx, foldParams) ?? bound;
+    return { ...e, low: plain(e.low), high: plain(e.high) };
+  }
+  if (e.kind === "in_list") {
+    // IN の並びは、左辺の親和性と照合だけで比べる。並びの式の明示の COLLATE だけは効くので、残す。
+    const plain = (c: BoundExpr): BoundExpr =>
+      (c.kind === "cast" || c.kind === "derived_col") && exprCollationInfo(c)?.explicit !== true ? { kind: "literal", value: evalExprSync(c, [], evalCtx) } : c;
+    if (!e.list.every((c) => isPureConstantExpr(c, evalCtx, foldParams))) return e;
+    try {
+      return { ...e, list: e.list.map(plain) };
+    } catch {
+      return e;
+    }
+  }
+  return e;
+}
+
+const COMPARISONS: ReadonlySet<string> = new Set(["=", "!=", "<", "<=", ">", ">=", "IS", "IS NOT"]);
+
 export function foldConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldParams: boolean): BoundExpr {
   if (expr.kind === "literal" || expr.kind === "col") return expr;
   if (expr.kind === "param") {
@@ -161,6 +215,8 @@ export function foldConstantExpr(expr: BoundExpr, evalCtx: EvalContext, foldPara
   if (cur.kind === "cast" || cur.kind === "collate" || cur.kind === "derived_col") {
     return cur;
   }
+
+  cur = plainComparison(cur, evalCtx, foldParams);
 
   if (isPureConstantExpr(cur, evalCtx, foldParams)) {
     try {
