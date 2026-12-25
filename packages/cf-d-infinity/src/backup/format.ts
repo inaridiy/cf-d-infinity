@@ -107,6 +107,26 @@ export function partKey(
   if (faults.partPathByStartKey) return `${partsPrefix(id)}${attempt}/${bytesToHex(start)}`;
   return `${partsPrefix(id)}${attempt}/${run}/${String(index).padStart(8, "0")}`;
 }
+/** ms (UNIX 時刻) を `YYYYMMDDTHHMMSSmmmZ` にする。id を省いたバックアップの名前に使う。Date を使わない (試験の決定性)。 */
+export function compactUtc(ms: number): string {
+  const days = Math.floor(ms / 86_400_000);
+  const rest = ms - days * 86_400_000;
+  // 日数から年月日へ (グレゴリオ暦。400 年を 1 周期とする)。
+  const z = days + 719_468;
+  const era = Math.floor(z / 146_097);
+  const doe = z - era * 146_097;
+  const yoe = Math.floor((doe - Math.floor(doe / 1_460) + Math.floor(doe / 36_524) - Math.floor(doe / 146_096)) / 365);
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const day = doy - Math.floor((153 * mp + 2) / 5) + 1;
+  const month = mp < 10 ? mp + 3 : mp - 9;
+  const year = yoe + era * 400 + (month <= 2 ? 1 : 0);
+  const pad = (n: number, width = 2) => String(n).padStart(width, "0");
+  const hours = Math.floor(rest / 3_600_000);
+  const minutes = Math.floor(rest / 60_000) % 60;
+  const seconds = Math.floor(rest / 1_000) % 60;
+  return `${pad(year, 4)}${pad(month)}${pad(day)}T${pad(hours)}${pad(minutes)}${pad(seconds)}${pad(rest % 1_000, 3)}Z`;
+}
 export function assertBackupId(id: string) {
   if (!BACKUP_ID_RE.test(id)) throw new RangeError(`a backup id must match ${BACKUP_ID_RE.source}: ${id}`);
 }

@@ -29,6 +29,7 @@ import {
   BACKUP_FORMAT,
   BACKUP_ROOT,
   backupCatalog,
+  compactUtc,
   decodeManifest,
   encodeManifest,
   hexToBytes,
@@ -98,7 +99,7 @@ export class BackupDriver {
   /** id を省けば、時刻から名前を作る。同じ id で呼び直すと、目録があれば同じ答えを返し、無ければ最初から取り直す。 */
   async backup(id?: string): Promise<BackupInfo> {
     const { runtime } = this.services;
-    const backupId = id ?? `${new Date(runtime.now()).toISOString().replace(/[-:.]/g, "")}-${runtime.uuid().slice(0, 8)}`;
+    const backupId = id ?? `${compactUtc(runtime.now())}-${runtime.uuid().slice(0, 8)}`;
     assertBackupId(backupId);
     for (let restart = 0; ; restart++) {
       const existing = await this.readManifest(backupId);
