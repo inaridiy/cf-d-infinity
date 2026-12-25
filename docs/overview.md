@@ -278,7 +278,7 @@ refused every time, including in development on one Region.
 
 | Area | Refused |
 |---|---|
-| Statements | `CREATE TEMP TRIGGER`, `INSTEAD OF` triggers, `RAISE(FAIL, …)` and `RAISE(ROLLBACK, …)`, `CREATE TEMP VIEW`, `CREATE VIRTUAL TABLE` (except `fts5` with `unicode61 [remove_diacritics 0\|1]` or `trigram [case_sensitive 0\|1]` and optional `UNINDEXED` columns), `ATTACH`/`DETACH`, `VACUUM INTO`; the `temp` schema and attached schemas |
+| Statements | `CREATE TEMP TRIGGER`, `INSTEAD OF` triggers, `RAISE(FAIL, …)` and `RAISE(ROLLBACK, …)`, `CREATE TEMP VIEW`, `CREATE VIRTUAL TABLE` (except `fts5`; see [Full-text search](#full-text-search-fts5) for its options), `ATTACH`/`DETACH`, `VACUUM INTO`; the `temp` schema and attached schemas |
 | Table definitions | table options other than `WITHOUT ROWID` and `STRICT`, `CREATE TABLE … AS SELECT`, `ON CONFLICT FAIL` and `ON CONFLICT ROLLBACK` on a constraint (`ABORT`, `IGNORE` and `REPLACE` work; `OR FAIL` and `OR ROLLBACK` are refused in statements too) |
 | `ALTER TABLE` | nothing that SQLite accepts, except that a generated column added with a reference to itself is an error (SQLite accepts it and fails on reading) |
 | Queries | an inner join's `ON` clause that names a table further to the right (write it in `WHERE`), a `RIGHT` or `FULL` join with a table-valued function that refers to the table on its left, `REGEXP`, `MATCH` outside top-level `WHERE … AND` conjuncts on a non-`LEFT JOIN`-nullable FTS5 table (and non-constant `MATCH` right-hand sides or `bm25()` weights), table-valued functions other than `json_each`, `json_tree`, `jsonb_each`, `jsonb_tree` and the `pragma_…()` ones, the first four without arguments, any of them with an argument that refers to a table on their right, subqueries in constant expressions, and an aggregate whose arguments refer only to an outer query (SQLite moves it to the outer query) |
@@ -388,12 +388,41 @@ is written in batches before the commit, so the Drizzle table rebuild has no suc
 (postings, doclen, and stats stripes) and TOAST overflow chunks also count against the 16 MiB per-commit per-Region
 limit.
 
-Three intentional SQLite differences apply to FTS5 (none depends on placement): (1) `ALTER TABLE <fts> RENAME TO <col>`
+### Full-text search (FTS5)
+
+`CREATE VIRTUAL TABLE … USING fts5(…)` takes `UNINDEXED` columns, every built-in `tokenize=` (`unicode61`, `ascii`,
+`porter`, `trigram`) with all of its options, and the three kinds of content: the table's own rows, `content='t'` with
+`content_rowid='id'` (external content), and `content=''` (contentless, with `contentless_delete=1`).
+
+An external-content table stores only the index. Its columns are read from `t` by `content_rowid` when a statement uses
+them, so they show the current row of `t`; a rowid that is in the index but not in `t` is SQLite's error
+`fts5: missing row …`. A scan without `MATCH` is a scan of `t` itself and uses its keys and indexes. The index changes
+only through statements on the FTS5 table:
+
+- `INSERT INTO f(rowid, a, b) VALUES (…)` adds a row and `INSERT INTO f(f, rowid, a, b) VALUES ('delete', …)` removes
+  one, given its old values. Each reads one key, whatever the size of the table. `UPDATE` and `DELETE` on `f` also work.
+- `INSERT INTO f(f) VALUES ('rebuild')` and `'delete-all'` replace the whole index inside the current transaction. They
+  move the table to a new table ID, as `DROP` and `CREATE` in one transaction do, so they are schema changes: they
+  conflict with other schema changes, and the old index is removed in the background.
+- `'integrity-check'` recomputes the index row by row and compares it. `'optimize'`, `'merge'`, `'flush'`,
+  `'automerge'`, `'pgsz'` and SQLite's other tuning commands are checked and have no effect: there are no segments to
+  merge.
+
+`'rebuild'` holds the new index in the Worker until the commit. It fails with a `ResourceLimitError`, and changes
+nothing, when the index is larger than the 32 MiB operator limit; that is about 50,000 index entries, where a row has
+one entry for each distinct term. For a larger table, run `'delete-all'` and then insert the rows in ranges, each in its
+own transaction: `INSERT INTO f(rowid, a, b) SELECT id, a, b FROM t WHERE id > ? AND id <= ?`.
+
+The options `contentless_unindexed=1`, `locale=1` and `tokendata=1` are refused, and so is `RETURNING` on a command.
+
+Intentional SQLite differences (none depends on placement): (1) `ALTER TABLE <fts> RENAME TO <col>`
 when `<col>` matches an existing column is rejected up front with `vtable constructor failed` rather than succeeding and
 breaking subsequent queries; (2) `bm25()` scores only phrases in matching subtrees, so it does not reproduce SQLite's
 `fts5ExprPopulatePoslists` residue when an unmatched `NEAR(...)` appears under `OR`/`NOT` or when `NOT` has an empty
-left-hand side; and (3) `Math.log` vs C `log()` can differ by up to `~2.2e-16` relative error (D∞ stays bit-identical
-across Region counts).
+left-hand side; (3) `Math.log` vs C `log()` can differ by up to `~2.2e-16` relative error (D∞ stays bit-identical
+across Region counts); and (4) when a statement removes values that were never indexed, SQLite's `database disk image is
+malformed` comes when the totals of the whole table fall below zero, while D∞ looks at those totals only when the counter
+of that row's stripe does.
 
 ## Known differences from SQLite
 

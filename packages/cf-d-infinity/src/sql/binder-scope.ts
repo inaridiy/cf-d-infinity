@@ -608,6 +608,8 @@ export interface ScopeColumn {
   readonly ftsSourceId?: number;
   /** FTS5 表のユーザ列の 0 始まり列位置。 */
   readonly ftsColumnIndex?: number;
+  /** 外部コンテンツ表の列: 文が値を読む列の記録先 (scan の `ftsReadColumns` と同じもの)。 */
+  readonly ftsReadColumns?: Set<number>;
   /** `LEFT JOIN` 右側の NULL 補完対象なら true (`WHERE ... MATCH` を拒否)。 */
   readonly nullableFromOuterJoin?: boolean;
   /** USING / NATURAL で左の同じ名前の列と 1 つになった列。値は、修飾のない名前がどちらの列になるか (`mergedColumns`)。 */
@@ -648,19 +650,15 @@ export interface QueryBinderHooks {
     state: BindState,
     outerScopes: readonly BindScope[],
   ) => LogicalPlan;
-  readonly bindTableRefToScan: (
-    ref: Node,
-    alias: string,
-    state: BindState,
-    outerScopes: readonly BindScope[],
-  ) => LogicalPlan;
+  /** `x IN 表名` の右辺。出力は宣言した列だけ。 */
+  readonly bindInTable: (ref: Node, alias: string, state: BindState, outerScopes: readonly BindScope[]) => LogicalPlan;
 }
 
 const DEFAULT_NO_QUERY_HOOKS: QueryBinderHooks = {
   bindQueryNode: () => {
     throw new UnsupportedError("subquery in constant expression");
   },
-  bindTableRefToScan: () => {
+  bindInTable: () => {
     throw new UnsupportedError("table reference in constant expression");
   },
 };
@@ -672,6 +670,8 @@ export interface ParamCounter {
   nextFtsSourceId?: number;
   /** 再帰 CTE の作業表の一意 ID 採番。 */
   nextWorkId?: number;
+  /** 元の表を束縛している途中の外部コンテンツ表 (自分を元にした表を見分ける)。 */
+  openFtsContents?: Set<number>;
 }
 
 /** TRIGGER の本体の中で、`OLD.x` と `NEW.x` を引く所。 */
@@ -825,8 +825,14 @@ export function mergedColumns(
   return { columns, ambiguous };
 }
 
+/** 外部コンテンツ表の列を、文が値を読む列として記録する。 */
+function markColumnRead(c: ScopeColumn): void {
+  if (c.ftsColumnIndex !== undefined) c.ftsReadColumns?.add(c.ftsColumnIndex);
+}
+
 /** `mergedColumns` の列を読む式。2 つ以上なら coalesce になる。 */
 export function mergedExpr(columns: readonly ScopeColumn[], depth: number): BoundExpr {
+  columns.forEach(markColumnRead);
   const refs = columns.map(
     (m): BoundExpr => ({
       kind: "col",
@@ -1471,22 +1477,7 @@ function bindInRhs(
   }
   if (rhsNode.type === "identifier" || rhsNode.type === "member_expr") {
     const { name } = unwrapSchemaObject(rhsNode);
-    let subPlan = state.hooks.bindTableRefToScan(rhsNode, name, state, [scope, ...scope.outerScopes]);
-    if (subPlan.kind === "scan" && subPlan.table.rowidMode === "hidden_rowid") {
-      const userCols = subPlan.columns.filter((c) => !c.isRowid && c.ftsScore === undefined);
-      const userSchema = userCols.map((c) => ({
-        name: c.name,
-        tableName: name,
-        affinity: c.affinity,
-        collation: c.collation,
-        hasCollation: true,
-      }));
-      subPlan = {
-        ...subPlan,
-        columns: userCols,
-        schema: userSchema,
-      };
-    }
+    const subPlan = state.hooks.bindInTable(rhsNode, name, state, [scope, ...scope.outerScopes]);
     if (row.length > 1) return inRowSubquery(row, subPlan, negated);
     if (subPlan.schema.length !== 1) {
       throw new SqlError(`sub-select returns ${subPlan.schema.length} columns - expected 1`);

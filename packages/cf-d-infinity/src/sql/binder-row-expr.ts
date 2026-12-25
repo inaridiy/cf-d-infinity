@@ -45,7 +45,7 @@ export function bindRowExpr(node: Node, text: string, table: RowExprTable, use: 
   const physical = makePhysicalTableScope(table as TableSchema, table.name);
   const scope: BindScope = { columns: physical.columns, rowidSources: bareColumns ? [] : physical.rowidSources, outerScopes: [] };
   // `a IN 表名` も副問い合わせである。
-  const state = new BindState(EMPTY_CATALOG, { bindQueryNode: noSubquery, bindTableRefToScan: noSubquery }, undefined, undefined, undefined, names);
+  const state = new BindState(EMPTY_CATALOG, { bindQueryNode: noSubquery, bindInTable: noSubquery }, undefined, undefined, undefined, names);
   const expr = bindExpr(node, scope, state, { allowAgg: false });
   forEachExpr(expr, (e) => {
     if (e.kind === "param") throw new SqlError(`parameters prohibited in ${prohibited}`);

@@ -1,7 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { tokenizeFtsText } from "../src/codec/fts";
+import { ftsTokenizerOf, tokenizeFtsText } from "../src/codec/fts-tokenizer";
+import { bytesToHex } from "../src/codec/key";
 import type { FtsTableSpec } from "../src/contracts/phase1";
+import { parseFts5Config } from "../src/sql/fts-config";
+import { SeededRng } from "./sim/virtual-runtime";
 
 const U1: FtsTableSpec = { tokenizer: "unicode61", removeDiacritics: 1, indexedColumns: [true] };
 const U0: FtsTableSpec = { tokenizer: "unicode61", removeDiacritics: 0, indexedColumns: [true] };
@@ -14,6 +17,34 @@ function sqliteTokens(db: DatabaseSync, tbl: string, vtbl: string, text: string)
   return (
     db.prepare(`SELECT term FROM ${vtbl} ORDER BY offset ASC, term ASC`).all() as { term: string }[]
   ).map((r) => r.term);
+}
+
+/**
+ * 同じ文面を SQLite と D∞ のトークナイザに掛け、語の並びが違う文面を返す。porter は文字の途中でも切るので、バイト列で比べる。
+ */
+function mismatches(config: string, texts: readonly (string | Uint8Array)[]): (string | Uint8Array)[] {
+  const db = new DatabaseSync(":memory:");
+  const args = `x, tokenize="${config}"`;
+  db.exec(`CREATE VIRTUAL TABLE t USING fts5(${args}); CREATE VIRTUAL TABLE v USING fts5vocab(t, instance); BEGIN`);
+  const insert = db.prepare("INSERT INTO t(rowid, x) VALUES (?, ?)");
+  texts.forEach((text, i) => insert.run(i, text));
+  db.exec("COMMIT");
+  const expected: string[][] = texts.map(() => []);
+  for (const r of db.prepare("SELECT doc, hex(term) AS h FROM v ORDER BY doc, offset").all() as { doc: number; h: string }[])
+    expected[r.doc]!.push(r.h.toLowerCase());
+  db.close();
+  const tokenizer = ftsTokenizerOf({ tokenize: parseFts5Config("t", args).tokenize, indexedColumns: [true] });
+  return texts.filter((text, i) => {
+    const got: string[] = [];
+    tokenizer.tokenize(typeof text === "string" ? new TextEncoder().encode(text) : text, (term) => got.push(bytesToHex(term)));
+    return got.join() !== expected[i]!.join();
+  });
+}
+
+function chunked(items: readonly string[], size: number): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size).join(""));
+  return out;
 }
 
 describe("FTS5 tokenizer oracle (SQLite 3.51.3)", { timeout: 60_000 }, () => {
@@ -59,70 +90,87 @@ describe("FTS5 tokenizer oracle (SQLite 3.51.3)", { timeout: 60_000 }, () => {
     db.close();
   });
 
-  it("matches SQLite across all 1,112,064 non-surrogate Unicode codepoints", () => {
-    const db = new DatabaseSync(":memory:");
-    db.exec(`
-      CREATE VIRTUAL TABLE u1 USING fts5(x, tokenize='unicode61 remove_diacritics 1');
-      CREATE VIRTUAL TABLE u1v USING fts5vocab(u1, instance);
-      CREATE VIRTUAL TABLE u0 USING fts5(x, tokenize='unicode61 remove_diacritics 0');
-      CREATE VIRTUAL TABLE u0v USING fts5vocab(u0, instance);
-      CREATE VIRTUAL TABLE tg USING fts5(x, tokenize='trigram');
-      CREATE VIRTUAL TABLE tgv USING fts5vocab(tg, instance);
-    `);
-
-    const checkUnicode = (tbl: string, vtbl: string, spec: FtsTableSpec) => {
-      const ins = db.prepare(`INSERT INTO ${tbl}(rowid, x) VALUES (?, ?)`);
-      db.exec("BEGIN");
-      for (let cp = 0; cp <= 0x10ffff; cp++) {
-        if (cp >= 0xd800 && cp <= 0xdfff) continue;
-        ins.run(cp + 1, "a" + String.fromCodePoint(cp) + "b");
-      }
-      db.exec("COMMIT");
-      const single = new Map<number, string>();
-      for (const r of db.prepare(`SELECT doc, term FROM ${vtbl} WHERE term != 'a' AND term != 'b'`).all() as {
-        doc: number;
-        term: string;
-      }[]) {
-        single.set(r.doc - 1, r.term);
-      }
-      const diffs: string[] = [];
-      for (let cp = 0; cp <= 0x10ffff; cp++) {
-        if (cp >= 0xd800 && cp <= 0xdfff) continue;
-        const got = tokenizeFtsText("a" + String.fromCodePoint(cp) + "b", spec);
-        const exp = single.has(cp) ? [single.get(cp)!] : ["a", "b"];
-        if (got.length !== exp.length || got.some((v, i) => v !== exp[i])) {
-          diffs.push(`U+${cp.toString(16)}: got=${JSON.stringify(got)} exp=${JSON.stringify(exp)}`);
-          if (diffs.length >= 10) break;
-        }
-      }
-      expect(diffs, `${tbl} mismatches`).toEqual([]);
-    };
-
-    checkUnicode("u1", "u1v", U1);
-    checkUnicode("u0", "u0v", U0);
-
-    const inst = db.prepare("INSERT INTO tg(rowid, x) VALUES (?, ?)");
-    db.exec("BEGIN");
-    for (let cp = 0; cp <= 0x10ffff; cp++) {
-      if (cp >= 0xd800 && cp <= 0xdfff) continue;
-      inst.run(cp + 1, "ab" + String.fromCodePoint(cp));
+  const POOLS: readonly (readonly string[])[] = [
+    ("caresses ponies cats feed agreed plastered motoring sing conflated troubled sized hopping tanned falling hissing fizzed " +
+      "failing filing happy sky relational conditional rational valenci hesitanci digitizer conformabli radicalli differentli " +
+      "vileli analogousli vietnamization predication operator feudalism decisiveness hopefulness callousness formaliti " +
+      "sensitiviti sensibiliti triplicate formative formalize electriciti electrical hopeful goodness revival allowance " +
+      "inference airliner gyroscopic adjustable defensible irritant replacement adjustment dependent adoption homologou " +
+      "communism activate angulariti homologous effective bowdlerize probate rate cease controll roll aed ing s ss ies yes " +
+      "Running RUNNERS Connected generalizations oscillators x yy ion tion ational").split(" "),
+    ["café", "naïve", "Ångström", "Đặng", "Việt", "tiếng", "ÉCOLE", "ﬁn", "straße", "İstanbul", "ı", "ǖ", "ṩ", "Ⅷ", "ệ", "Ṥ"],
+    ["Москва", "ёлка", "Йод", "ΟΔΟΣ", "ΐ", "ά", "שלום", "مرحبا", "हिन्दी", "ไทย", "가나다", "ქართული"],
+    ["日本語", "全文検索", "の", "が", "か\u3099", "ﾊﾟ", "東京都", "Ａｂｃ", "𠮷野家", "々", "ー"],
+    ["🚀", "👨‍👩‍👧", "✨", "🇯🇵", "❤️", "①", "½", "²", "€", "№"],
+    ["\u0301", "\u0302", "\u0323", "\u0345", "\u20dd", "\u200d", "\ufeff", "\u00ad", "\ufffe", "\u{10ffff}", "\u{e000}", "\u{10400}"],
+    [" ", " ", "  ", "-", "_", ".", ",", "'", '"', "/", "@", "#", "+", "\t", "\n", "\0", "　", "、", "。", "\u00a0"],
+  ];
+  const randomText = (rng: SeededRng): string => {
+    let out = "";
+    for (let n = 1 + rng.int(0, 12); n > 0; n--) {
+      const word =
+        rng.int(0, 12) === 0
+          ? String.fromCodePoint([rng.int(0, 0x500), rng.int(0, 0xd800), 0xe000 + rng.int(0, 0x102000)][rng.int(0, 3)]!)
+          : rng.pick(rng.pick(POOLS));
+      out += word + (rng.int(0, 3) ? " " : "");
     }
-    db.exec("COMMIT");
-    const tgMap = new Map<number, string>();
-    for (const r of db.prepare("SELECT doc, term FROM tgv").all() as { doc: number; term: string }[]) {
-      tgMap.set(r.doc - 1, r.term);
+    return out;
+  };
+
+  it("tokenizes generated text and arbitrary bytes as SQLite does, for every built-in tokenizer and option", () => {
+    const configs = [
+      "unicode61",
+      "unicode61 remove_diacritics 0",
+      "unicode61 remove_diacritics 1",
+      "unicode61 remove_diacritics 2",
+      "unicode61 tokenchars '-_.@#'",
+      "unicode61 separators 'aeè日'",
+      "unicode61 tokenchars '🚀、\u0301' separators 'の1'",
+      "unicode61 tokenchars 'xé' separators 'xé' tokenchars '+'",
+      "unicode61 categories 'L*'",
+      "unicode61 categories 'L* N* Co Mn S*'",
+      "unicode61 categories 'Lo Nd P* Zs' remove_diacritics 0",
+      "unicode61 categories ''",
+      "unicode61 categories 'M* Cn Cc'",
+      "ascii",
+      "ascii tokenchars '-_é' separators 'eE'",
+      "porter",
+      "porter unicode61 remove_diacritics 2 tokenchars '-'",
+      "porter ascii",
+      "porter porter",
+      "porter trigram",
+      "trigram",
+      "trigram case_sensitive 1",
+      "trigram remove_diacritics 1",
+      "trigram remove_diacritics 2 case_sensitive 0",
+      "PORTER Unicode61 REMOVE_DIACRITICS 0",
+    ];
+    const rng = new SeededRng(20261225);
+    const inputs: (string | Uint8Array)[] = POOLS.flat();
+    for (let i = 0; i < 1500; i++) inputs.push(randomText(rng));
+    for (let i = 0; i < 300; i++) inputs.push(Uint8Array.from({ length: rng.int(0, 24) }, () => rng.int(0, 256)));
+    for (const config of configs) expect(mismatches(config, inputs), config).toEqual([]);
+  });
+
+  it("folds and classifies every non-surrogate codepoint as SQLite does", () => {
+    const all: string[] = [];
+    for (let cp = 0; cp <= 0x10ffff; cp++) if (cp < 0xd800 || cp > 0xdfff) all.push(String.fromCodePoint(cp));
+    // 折り畳みの規則も符号の表も BMP と第 1 面にしかない。残りの面は、既定の設定で全ての文字を、ほかの設定で両端を見る。
+    const edges = all.filter((c) => {
+      const cp = c.codePointAt(0)!;
+      return cp < 0x20000 || (cp & 0xffff) < 0x400 || (cp & 0xffff) > 0xfc00;
+    });
+    // 語の途中と語の先頭に、文字を 1 度ずつ置く。行をまとめるのは速さのためである。
+    const inside = (chars: readonly string[]) => chunked(chars.map((c) => `a${c}b `), 128);
+    const leading = (chars: readonly string[]) => chunked(chars.map((c) => `${c}b `), 128);
+    expect(mismatches("unicode61", inside(all))).toEqual([]);
+    for (const n of [0, 1, 2]) {
+      expect(mismatches(`unicode61 remove_diacritics ${n}`, inside(edges))).toEqual([]);
+      expect(mismatches(`unicode61 remove_diacritics ${n}`, leading(edges))).toEqual([]);
     }
-    const tgDiffs: string[] = [];
-    for (let cp = 0; cp <= 0x10ffff; cp++) {
-      if (cp >= 0xd800 && cp <= 0xdfff) continue;
-      const got = tokenizeFtsText("ab" + String.fromCodePoint(cp), TG0);
-      const exp = tgMap.has(cp) ? [tgMap.get(cp)!] : [];
-      if (got.length !== exp.length || got[0] !== exp[0]) {
-        tgDiffs.push(`U+${cp.toString(16)}: got=${JSON.stringify(got)} exp=${JSON.stringify(exp)}`);
-        if (tgDiffs.length >= 10) break;
-      }
-    }
-    expect(tgDiffs, "trigram mismatches").toEqual([]);
-    db.close();
+    expect(mismatches("trigram", chunked(edges, 128))).toEqual([]);
+    expect(mismatches("trigram remove_diacritics 1", chunked(edges, 128))).toEqual([]);
+    for (const c of "Cc Cf Cn Cs Co Ll Lm Lo Lt Lu LC Mc Me Mn Nd Nl No Pc Pd Pe Pf Pi Po Ps Sc Sk Sm So Zl Zp Zs".split(" "))
+      expect(mismatches(`unicode61 categories '${c}'`, chunked(edges, 128))).toEqual([]);
   });
 });
