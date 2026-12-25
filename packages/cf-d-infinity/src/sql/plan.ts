@@ -120,16 +120,21 @@ export type WindowFuncName =
  */
 export type WindowFrameBound =
   | { readonly kind: "unbounded_preceding" }
-  | { readonly kind: "preceding"; readonly offset: SqlValue }
+  | { readonly kind: "preceding"; readonly offset: BoundExpr }
   | { readonly kind: "current_row" }
-  | { readonly kind: "following"; readonly offset: SqlValue }
+  | { readonly kind: "following"; readonly offset: BoundExpr }
   | { readonly kind: "unbounded_following" };
 
-/** 枠指定。GROUPS と EXCLUDE (NO OTHERS 以外) はバインダが UnsupportedError で拒否する。 */
+/** 枠指定。`offset` は列を参照しない式で、値の検査は行があるときだけ実行時にする (SQLite と同じ)。 */
 export interface WindowFrame {
-  readonly units: "ROWS" | "RANGE";
+  readonly units: "ROWS" | "RANGE" | "GROUPS";
   readonly start: WindowFrameBound;
   readonly end: WindowFrameBound;
+  /**
+   * 枠から除く行: いまの行、同順位の全部、同順位のうちいまの行以外。書いてあれば何も除かない "NO OTHERS" も持つ。SQLite は
+   * EXCLUDE の書かれた枠を行ごとに数え直すので、sum() が整数か実数かが変わる (src/exec/window.ts の computeAggregate)。
+   */
+  readonly exclude?: "NO OTHERS" | "CURRENT ROW" | "GROUP" | "TIES";
 }
 
 /** 区分・順序・枠。式は窓ノードの入力行を指す。 */

@@ -235,15 +235,6 @@ describe("窓関数: SQLite・1 Region・4 Region・SimCluster の厳密一致",
     });
   }
 
-  it("GROUPS 枠・EXCLUDE・窓集約の DISTINCT は形で拒否する (UnsupportedError、配置に依らない)", async () => {
-    await setup();
-    await env.expectUnsupported("SELECT sum(sal) OVER (ORDER BY sal GROUPS 1 PRECEDING) FROM emp");
-    await env.expectUnsupported("SELECT sum(sal) OVER (ORDER BY id ROWS 1 PRECEDING EXCLUDE TIES) FROM emp");
-    await env.expectUnsupported("SELECT sum(sal) OVER (ORDER BY id ROWS 1 PRECEDING EXCLUDE GROUP) FROM emp");
-    await env.expectUnsupported("SELECT sum(sal) OVER (ORDER BY id ROWS 1 PRECEDING EXCLUDE CURRENT ROW) FROM emp");
-    await env.expectUnsupported("SELECT count(DISTINCT sal) OVER (ORDER BY id) FROM emp");
-  });
-
   it("EXPLAIN に Window 演算子が現れ、区分と順序が同じ呼出しは並べ替えを共有する", async () => {
     await setup();
     const plan = (

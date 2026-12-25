@@ -5,14 +5,12 @@
 //   SELECT のバインド後に `binder-query.ts` が窓ノードを差し込み、プレースホルダを窓ノードの出力列へ確定させる。
 //   集約クエリでは窓の引数・区分・順序も集約出力へ書き換えてから窓ノードに渡す (窓は集約と HAVING の後に走る)。
 // - 窓関数の結果は SQLite と同じく親和性も照合も持たない (`noCollation`)。
-// - 拒否は文の形だけで決まる (規則 4): GROUPS 枠、EXCLUDE (NO OTHERS 以外)、窓集約の DISTINCT は UnsupportedError。
-//   SQLite 自身が拒否する形 (不正な枠、名前付き窓の上書き、引数の誤り) は SQLite と同じ文言の SqlError。
-// - 枠の offset はバインド時に定数へ評価して検査する (SQLite も列参照やパラメータを受け付けない)。
+// - SQLite 自身が拒否する形 (不正な枠、名前付き窓の上書き、引数の誤り、窓集約の DISTINCT) は SQLite と同じ文言の SqlError。
+// - 枠の offset は literal と引数の式で、値は行があるときに実行時に検査する。
 
 import { SqlError, UnsupportedError } from "../errors";
-import { applyAffinity, asciiFold, sqlInt, type Collation, type SqlValue } from "../value";
-import { evalExprSync, exprCollation, isAggregateFuncName, type BoundExpr } from "./expr";
-import { isBindTimeConstant } from "./expr-ir";
+import { applyAffinity, asciiFold, type Collation, type SqlValue } from "../value";
+import { exprCollation, isAggregateFuncName, someExpr, type BoundExpr } from "./expr";
 import { KNOWN_SCALAR_FUNCS } from "./functions";
 import type { Node } from "./parser";
 import type {
@@ -70,6 +68,9 @@ const WINDOW_ONLY_FUNCS = new Map<string, { readonly min: number; readonly max: 
   ["last_value", { min: 1, max: 1 }],
   ["nth_value", { min: 2, max: 2 }],
 ]);
+
+/** 窓専用関数のうち、枠の行を見るもの。 */
+const FRAME_FUNCS: ReadonlySet<string> = new Set(["first_value", "last_value", "nth_value"]);
 
 export function isWindowOnlyFunc(foldedName: string): boolean {
   return WINDOW_ONLY_FUNCS.has(foldedName);
@@ -143,66 +144,43 @@ export function toLosslessInt(v: SqlValue): bigint | null {
   return null;
 }
 
-/** 枠 offset を定数へ評価して検査する。ROWS は非負整数、RANGE は非負の数値。 */
-function bindFrameOffset(
-  exprNode: Node,
-  units: "ROWS" | "RANGE",
-  which: "starting" | "ending",
-  state: BindState,
-): SqlValue {
-  const errMsg =
-    units === "ROWS"
-      ? `frame ${which} offset must be a non-negative integer`
-      : `frame ${which} offset must be a non-negative number`;
-  let bound: BoundExpr;
+/**
+ * 枠の offset。literal と引数だけでできた式でなければ NULL とみなす (SQLite の sqlite3WindowOffsetExpr)。負の数などの検査は、
+ * 行があるときだけ実行時にする (src/exec/window.ts の resolveFrame)。
+ */
+function bindFrameOffset(exprNode: Node, state: BindState): BoundExpr {
   try {
-    bound = bindExpr(exprNode, { columns: [], rowidSources: [], outerScopes: [] }, state, { allowAgg: false });
-  } catch {
-    throw new SqlError(errMsg);
+    const bound = bindExpr(exprNode, { columns: [], rowidSources: [], outerScopes: [] }, state, { allowAgg: false });
+    const constant = !someExpr(bound, (e) => NOT_CONSTANT.has(e.kind));
+    if (constant) return bound;
+  } catch (e) {
+    if (!(e instanceof SqlError)) throw e;
   }
-  if (!isBindTimeConstant(bound)) throw new SqlError(errMsg);
-  const v = evalExprSync(bound, []);
-  if (units === "ROWS") {
-    const n = toLosslessInt(v);
-    if (n === null || n < 0n) throw new SqlError(errMsg);
-    return sqlInt(n);
-  }
-  if (v === null) throw new SqlError(errMsg);
-  const num = v.tag === "text" ? applyAffinity(v, "NUMERIC") : v;
-  if (num === null || (num.tag !== "int" && num.tag !== "real")) throw new SqlError(errMsg);
-  if (num.tag === "int" ? num.value < 0n : !(num.value >= 0)) throw new SqlError(errMsg);
-  return num;
+  return NULL_OFFSET;
 }
 
-function bindFrameBound(
-  node: Node,
-  units: "ROWS" | "RANGE",
-  which: "starting" | "ending",
-  state: BindState,
-): WindowFrameBound {
+const NOT_CONSTANT: ReadonlySet<BoundExpr["kind"]> = new Set(["col", "func", "scalar_subquery", "exists_subquery", "in_subquery"]);
+const NULL_OFFSET: BoundExpr = { kind: "literal", value: null };
+
+function bindFrameBound(node: Node, state: BindState): WindowFrameBound {
   if (node.type === "frame_bound_current_row") return { kind: "current_row" };
   const preceding = node.type === "frame_bound_preceding";
   if (node.expr.type === "frame_unbounded") {
     return { kind: preceding ? "unbounded_preceding" : "unbounded_following" };
   }
-  const offset = bindFrameOffset(node.expr, units, which, state);
+  const offset = bindFrameOffset(node.expr, state);
   return preceding ? { kind: "preceding", offset } : { kind: "following", offset };
 }
 
 function bindFrame(frameNode: Node | undefined, orderByCount: number, state: BindState): WindowFrame {
   if (!frameNode) return DEFAULT_FRAME;
-  const unit = String(frameNode.unitKw.name).toUpperCase();
-  if (unit === "GROUPS") throw new UnsupportedError("GROUPS window frames");
-  if (frameNode.exclusion) {
-    const kws = extractKeywords(frameNode.exclusion.kindKw);
-    if (kws[0] !== "NO") throw new UnsupportedError(`window frame EXCLUDE ${kws.join(" ")}`);
-  }
-  const units = unit as "ROWS" | "RANGE";
+  const units = String(frameNode.unitKw.name).toUpperCase() as WindowFrame["units"];
+  const exclude = frameNode.exclusion && (extractKeywords(frameNode.exclusion.kindKw).join(" ") as WindowFrame["exclude"]);
   const ext = frameNode.extent as Node;
   const beginNode = ext.type === "frame_between" ? ext.begin : ext;
-  const start = bindFrameBound(beginNode, units, "starting", state);
+  const start = bindFrameBound(beginNode, state);
   const end: WindowFrameBound =
-    ext.type === "frame_between" ? bindFrameBound(ext.end, units, "ending", state) : { kind: "current_row" };
+    ext.type === "frame_between" ? bindFrameBound(ext.end, state) : { kind: "current_row" };
 
   const invalid =
     start.kind === "unbounded_following" ||
@@ -214,7 +192,7 @@ function bindFrame(frameNode: Node | undefined, orderByCount: number, state: Bin
   if (units === "RANGE" && (hasOffset(start) || hasOffset(end)) && orderByCount !== 1) {
     throw new SqlError("RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression");
   }
-  return { units, start, end };
+  return { units, start, end, ...(exclude ? { exclude } : {}) };
 }
 
 /** 窓の ORDER BY 項。窓の中の整数は列番号ではなく定数として扱う (SQLite と同じ)。 */
@@ -266,7 +244,7 @@ export function bindWindowCall(
     if (KNOWN_SCALAR_FUNCS.has(fnName)) throw new SqlError(`${fnName}() may not be used as a window function`);
     throw new SqlError(`no such function: ${rawName}`);
   }
-  if (funcArgs?.distinctKw) throw new UnsupportedError("DISTINCT is not supported for window functions");
+  if (funcArgs?.distinctKw) throw new SqlError("DISTINCT is not supported for window functions");
   if (winOnly) {
     if (isStar || rawItems.length < winOnly.min || rawItems.length > winOnly.max) {
       throw new SqlError(`wrong number of arguments to function ${fnName}()`);
@@ -311,7 +289,9 @@ export function bindWindowCall(
     : [];
   const partitionCollations: Collation[] = partitionBy.map(exprCollation);
   const orderBy = bindWindowOrderBy(resolved.orderBy, bindInner);
-  const frame = bindFrame(resolved.frame, orderBy.length, state);
+  const written = bindFrame(resolved.frame, orderBy.length, state);
+  // 順位と行の位置の関数は枠を見ない。書いた枠は、形だけを検査して捨てる (SQLite の sqlite3WindowUpdate)。
+  const frame = winOnly && !FRAME_FUNCS.has(fnName) ? DEFAULT_FRAME : written;
   const spec: WindowSpec = { partitionBy, partitionCollations, orderBy, frame };
 
   const call: WindowCall = {
