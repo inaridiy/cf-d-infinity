@@ -13,6 +13,12 @@
 //   Q3・Q7: Split の子は親の版・時計・固定・版の窓を継ぐ。水和は同じページを何度入れても同じ。
 //   Q4    : public の索引は、その版を受け付ける Region の時刻では行と一致する。古い版の予約が残る間は版を締め切らない。
 //   Q8    : 試行ごとに分けた出力と、勝者を 1 度だけ決める記録。
+//
+// backupCut は、実装の次の 2 つに依る。どちらかが変われば、このモデルは成り立たない。
+//   - 成功を返すのは、全参加者に確定を適用した後である (docs/overview.md の "Several Regions"、TxDO の commitAndFinalize)。
+//     だから、始まる前に成功を返した確定の時刻は、その Region の時計以下になる。
+//   - 行の rowid は、明示された値も含めて、確定の前に MetaDO の採番に含める (worker-cache.ts の RowidBlocks.cover。
+//     txn-client.ts の確定の直前に呼ぶ)。だから、固定の後に読んだ採番は、T 以前の全ての行の rowid 以上になる。
 
 // 元のクラスタ。Region A がキー 1、Region B がキー 2 と 3 を持つ。Split の後の子は B の時計と固定を継ぐので、
 // 時刻については B のままで表す。
@@ -292,14 +298,14 @@ module backupStore {
     runs' = runs.set(d, { ...runs.get(d), phase: "done" }),
     split' = split, inflight' = inflight, r2' = r2, manifest' = manifest, written' = written, events' = events,
   }
-  // 目録が指さない部品は、目録か消した印がある間だけ回収できる。どちらも無い間は、進行中の試行のものかもしれない。
-  val garbage = if (manifest.state == "complete") r2.exclude(manifest.parts)
-                else if (manifest.state == "deleted") r2 else Set()
+  // バックアップが終わっても何も消さない。負けた試行の部品も、遅れて届いた部品も、deleteBackup まで残る。
+  // 消してよいのは消した印がある間だけで、そのときは全てが対象になる。sweep は deleteBackup の後半で、何度呼んでもよい。
+  val garbage = if (manifest.state == "deleted") r2 else Set()
   action sweep = all {
     garbage != Set(), r2' = r2.exclude(garbage),
     split' = split, runs' = runs, inflight' = inflight, manifest' = manifest, written' = written, events' = events,
   }
-  // 終わっていないバックアップも消せる。印を先に置き、部品は sweep が消す。
+  // 終わっていないバックアップも消せる。印を先に置き、backups/<id>/ の下の印の他の全てを sweep が消す。
   action deleteBackup = all {
     manifest.state != "deleted", not(events.wiped),
     manifest' = { state: if (fault == "noTombstone") "none" else "deleted", parts: Set() },
@@ -328,10 +334,10 @@ module backupStore {
   val safe = completeOnly and oneManifest
 
   // 試行 1 は Split の前に (2,3) を写して消え、その PUT は試行 2 の目録の後に届いた。目録は Split の後の 3 つの部品を指し、
-  // 遅れて届いた部品は回収された。
+  // 遅れて届いた部品は、目録に指されないまま残っている。
   val noLateLoser = not(and {
     manifest.state == "complete", manifest.parts == Set((1, 1), (2, 2), (3, 3)).map(s => { attempt: 2, lo: s._1, hi: s._2 }),
-    events.late, runs.get(1).phase == "dead", runs.get(1).sent.contains({ attempt: 1, lo: 2, hi: 3 }), r2 == manifest.parts,
+    events.late, runs.get(1).phase == "dead", r2 == manifest.parts.union(Set({ attempt: 1, lo: 2, hi: 3 })),
   })
   // 1 つの試行が Split をまたぎ、親の (2,3) と子の (2,2) の両方を持ったまま、重なりのない組を選んで終えた。
   val noMixedLayout = not(manifest.state == "complete" and
@@ -516,11 +522,13 @@ module q12_backup_store {
     .then(send(2, (1, 1))).then(send(2, (2, 2))).then(send(2, (3, 3)))
     .then(deliver(part(2, 1, 1))).then(deliver(part(2, 2, 2))).then(deliver(part(2, 3, 3)))
     .then(commit(2, Set(part(2, 1, 1), part(2, 2, 2), part(2, 3, 3)))).then(deliver(part(1, 2, 3)))
-    .expect(safe and garbage == Set(part(1, 2, 3))).then(sweep).expect(safe and not(noLateLoser))
-  // 消した後は、部品が揃っている試行も、遅れて届く PUT も、目録を作れない。残った部品は回収の対象になる。
+    .expect(safe and not(noLateLoser) and garbage == Set())
+    .then(deleteBackup).expect(safe and garbage == r2 and r2.size() == 4).then(sweep).expect(safe and r2 == Set())
+  // 消した後は、部品が揃っている試行も、遅れて届く PUT も、目録を作れない。遅れて届いた部品は、もう一度消せば無くなる。
   run deleteTest = init.then(start(1)).then(send(1, (1, 1))).then(send(1, (2, 3))).then(deliver(part(1, 1, 1)))
     .then(deleteBackup).then(sweep).then(deliver(part(1, 2, 3)))
-    .expect(safe and manifest.state == "deleted" and garbage == Set(part(1, 2, 3)))
+    .expect(safe and manifest.state == "deleted" and garbage == Set(part(1, 2, 3))).then(sweep)
+    .expect(safe and r2 == Set())
 }
 module q12_restore {
   import restoreInto(fault = "none").*

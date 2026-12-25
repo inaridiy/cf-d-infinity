@@ -218,7 +218,7 @@ checked by the replays above and not by `elle-kv`.
 The model for a consistent backup at one timestamp T and a restore into an empty name prefix is written and checked
 (invariant I8, a provisional number). The implementation is not. `specs/check.sh` already runs its 31 checks (3 green,
 17 red, 8 witness, 3 test), in a lane of its own; they are not yet part of the counts above. Exhaustive runs:
-140,833 states (`q12_backup_cut`), 410,024 (`q12_backup_store`), 2,210 (`q12_restore`).
+140,833 states (`q12_backup_cut`), 344,024 (`q12_backup_store`), 2,210 (`q12_restore`).
 
 Every switch and replay test in this table is **planned**: none exists yet. The switches are to be fields of a new
 `BackupFaults` interface, except `noClockInherit`, which `RegionFaults` already has. The replays are to go in
