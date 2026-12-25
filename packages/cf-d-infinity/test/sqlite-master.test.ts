@@ -150,7 +150,7 @@ describe("文面を持たないカタログ", () => {
         indexes: t.indexes.map(({ sql: _is, schemaRowid: _ir, ...i }) => i),
       }));
       const state: CatalogState = { schemaEpoch: 5, minSchemaEpoch: 5, nextTableId: 9, nextIndexId: 9, tables: bare };
-      const objects = schemaObjects(snapshot(state).tablesById.values());
+      const objects = schemaObjects(snapshot(state));
       expect(objects.map((o) => o.name)).toEqual(["a", "ia", "w", "sqlite_autoindex_w_1", "sqlite_autoindex_w_3", "h", "sqlite_autoindex_h_1", "ih"]);
       await withEnv(9121, async (copy) => {
         await copy.same(...objects.flatMap((o) => (o.sql === null ? [] : [o.sql])));

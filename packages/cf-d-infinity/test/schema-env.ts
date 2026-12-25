@@ -53,6 +53,16 @@ export class SchemaEnv {
     return out.length === 0 ? null : `${sql}\n    ${out.join("\n    ")}`;
   }
 
+  /** 最適化なしとありの答えだけを比べる (SQLite の答えが SQLite 自身の最適化で変わる問い合わせに使う)。 */
+  async disagree(sql: string): Promise<string | null> {
+    const [, off, on] = (await this.outcomes(sql, [])).map(([, o]) => o);
+    if ("ok" in off! && "ok" in on!) {
+      const cmp = compareStrictResults(off.ok, on.ok, { sortMode: "rowsort", checkColumnNames: true });
+      return cmp.ok ? null : `${sql}\n    ${cmp.diff}`;
+    }
+    return show(off!) === show(on!) ? null : `${sql}\n    ${show(off!)} / ${show(on!)}`;
+  }
+
   /** 全ての文が SQLite と一致することを確かめる。 */
   async same(...cases: readonly (string | readonly [string, readonly P[]])[]): Promise<void> {
     const failures: string[] = [];

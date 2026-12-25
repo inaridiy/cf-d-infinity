@@ -9,6 +9,7 @@ import { asciiFold, sqlInt, sqlNull, sqlText, type Affinity, type SqlValue } fro
 import type { LogicalPlan, OutputColumn } from "./plan";
 import { SCHEMA_TABLE_COLUMNS, isSchemaTable, pragmaRelation } from "./pragma";
 import { schemaObjects } from "./schema-text";
+import { viewColumns } from "./views";
 
 /** 名前で読める読取専用の表。計画の列は、利用者に見える列・rowid・(引数があれば) 引数、の順に並ぶ。 */
 export interface CatalogRelation {
@@ -41,7 +42,7 @@ function schemaTable(name: string, alias: string, catalog: CatalogSnapshot): Cat
   return relation(
     alias,
     columns,
-    schemaObjects(catalog.tablesById.values()).map((o) => [
+    schemaObjects(catalog).map((o) => [
       sqlText(o.type),
       sqlText(o.name),
       sqlText(o.tableName),
@@ -81,5 +82,11 @@ export function writableTable(name: string, catalog: CatalogSnapshot): TableSche
   const table = catalog.tablesByFoldedName.get(asciiFold(name));
   if (table) return table;
   rejectSchemaTable(name, "modified");
+  const view = catalog.viewsByFoldedName?.get(asciiFold(name));
+  if (view) {
+    // SQLite は、書けないことより先に、VIEW の中身の誤りを知らせる。
+    viewColumns(view, catalog);
+    throw new SqlError(`cannot modify ${view.name} because it is a view`);
+  }
   throw new SqlError(`no such table: ${name}`);
 }

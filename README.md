@@ -160,7 +160,7 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   `P → L, R` split over the Service Binding, but automatic background split triggering by size or load is not wired yet
   (`DINF_INITIAL_ROUTES` can also pre-split the key space at first start).
 - **SQL that is refused**, always and with an `unsupported:` error:
-  - views, triggers, virtual tables other than the `fts5` subset (`rtree`, external-content/prefix `fts5` options, and other tokenizers such as `porter`), `ATTACH`, `TEMP` tables;
+  - triggers, `TEMP` views, virtual tables other than the `fts5` subset (`rtree`, external-content/prefix `fts5` options, and other tokenizers such as `porter`), `ATTACH`, `TEMP` tables;
   - `CHECK` and `FOREIGN KEY` constraints, `GENERATED` and `STRICT`;
   - expression indexes, and partial-index predicates outside the allowlist (functions, `LIKE`, `CAST`, `CASE`, `->`/`->>`, arithmetic/concat/bitwise, `~`, and implicit `rowid`), `ALTER TABLE RENAME COLUMN` and `DROP COLUMN`;
   - `WITH RECURSIVE`, `RIGHT` and `FULL` joins, row values, `UPDATE … FROM`;

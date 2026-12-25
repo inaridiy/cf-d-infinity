@@ -528,6 +528,8 @@ export class BindState {
     readonly hooks: QueryBinderHooks = DEFAULT_NO_QUERY_HOOKS,
     readonly ctes: Map<string, LogicalPlan> = new Map(),
     paramCounter?: ParamCounter,
+    /** 今束縛している VIEW の名前 (外から順)。空でなければ VIEW の中身を束縛している。 */
+    readonly views: readonly string[] = [],
   ) {
     this.paramCounter = paramCounter ?? { nextParamIdx: 0 };
   }
@@ -544,7 +546,7 @@ export class BindState {
 
   /** パラメータ割当カウンタを共有しつつ CTE スコープだけを派生させる。 */
   withCtes(ctes: Map<string, LogicalPlan>): BindState {
-    return new BindState(this.catalog, this.hooks, ctes, this.paramCounter);
+    return new BindState(this.catalog, this.hooks, ctes, this.paramCounter, this.views);
   }
 
   /**

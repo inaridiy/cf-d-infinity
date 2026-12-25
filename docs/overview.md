@@ -204,6 +204,20 @@ yet, so splits run when invoked by an operator or internal management Worker (or
     transaction ends, other DDL and splits wait.
   - A `ROLLBACK` leaves nothing behind, and the table IDs it used are not reused.
 
+### Views
+
+The catalog stores a view as its `CREATE VIEW` text. Each statement that reads the view expands the text against the
+catalog version it is bound to, so a view follows later changes to its tables, and a view whose table is gone fails
+when it is read, as in SQLite. `CREATE VIEW` and `DROP VIEW` are published like the other schema changes. A body that
+uses something D∞ refuses is refused by `CREATE VIEW`, not later by the readers. Views are read-only, and `TEMP` views
+are refused.
+
+Reading a view costs what the written-out query costs. The optimizer first merges derived tables, CTEs and views into
+the query around them (`src/sql/flatten.ts`), and pushes conditions through what cannot be merged: `ORDER BY`, `UNION`
+arms, and the `GROUP BY` columns of an aggregate. A boundary stays where the view has `LIMIT` or `DISTINCT`, where a
+condition uses a column that is a subquery or `random()`, and on the right side of a `LEFT JOIN` when the query uses a
+computed column of the view. `test/view-cost.test.ts` compares rows read and RPCs with the written-out queries.
+
 ## What is refused
 
 A refusal is an `UnsupportedError`. Its message starts with `unsupported:` and its code is `UNSUPPORTED`. A refusal is
@@ -212,7 +226,7 @@ refused every time, including in development on one Region.
 
 | Area | Refused |
 |---|---|
-| Statements | `CREATE`/`DROP VIEW`, `CREATE`/`DROP TRIGGER`, `CREATE VIRTUAL TABLE` (except `fts5` with `unicode61 [remove_diacritics 0\|1]` or `trigram [case_sensitive 0\|1]` and optional `UNINDEXED` columns), `ATTACH`/`DETACH`, `VACUUM`, `ANALYZE`, `REINDEX`; the `temp` schema and attached schemas |
+| Statements | `CREATE`/`DROP TRIGGER`, `CREATE TEMP VIEW`, `CREATE VIRTUAL TABLE` (except `fts5` with `unicode61 [remove_diacritics 0\|1]` or `trigram [case_sensitive 0\|1]` and optional `UNINDEXED` columns), `ATTACH`/`DETACH`, `VACUUM`, `ANALYZE`, `REINDEX`; the `temp` schema and attached schemas |
 | Table definitions | `CHECK`, `FOREIGN KEY`/`REFERENCES`, `GENERATED ALWAYS` columns, `STRICT` and table options other than `WITHOUT ROWID`, `CREATE TABLE … AS SELECT`, `ON CONFLICT` clauses on column and table constraints |
 | Indexes | expression indexes; partial-index `WHERE` predicates outside the allowlist (functions, `LIKE`, `CAST`, `CASE`, `->`/`->>`, arithmetic/`||`/bitwise, `~`, and implicit `rowid`/`_rowid_`/`oid` — unlike SQLite, which allows `rowid` and functions) |
 | `ALTER TABLE` | `RENAME COLUMN`, `DROP COLUMN` (`ADD COLUMN` and `RENAME TO` work; `ADD COLUMN` with a date or time function in its `DEFAULT` is an error even on an empty table, where SQLite accepts it) |
@@ -309,6 +323,7 @@ vitest run test/open` runs them. None depends on placement.
 |---|---|
 | `outer-aggregate-in-subquery` | SQLite treats `sum(o.v)` inside a subquery as an aggregate of the outer query when it refers only to outer columns. D∞ refuses the statement (`unsupported:`). |
 | `rebabel-sqlite-compat-gaps` | Refused in D∞: `CHECK` constraints, `json_object` / `json_set` / `json_patch`, `UPDATE … FROM`, and indexes on expressions. |
+| `compound-real-column` | When a derived table, CTE or view is a compound query and its column has `REAL` affinity, SQLite reads the integers of the other arms as reals. D∞ keeps them integers (equal value, other `typeof`). |
 | `returning-table-alias` | `UPDATE t AS r … RETURNING r.id` works in D∞; SQLite rejects it (`no such column: r.id`). |
 | `upsert-or-replace-do-update` | When `INSERT OR IGNORE` / `OR REPLACE … ON CONFLICT (a) DO UPDATE` violates another `UNIQUE` constraint in its update, SQLite fails the statement; D∞ applies the `OR` action. |
 | `upsert-unmatched-target-ordinal` | With two or more `ON CONFLICT` clauses, SQLite names the clause that matches no constraint ("1st ON CONFLICT clause …"); D∞ reports it without the ordinal. |

@@ -184,7 +184,7 @@ function bindTimeDefault(exprNode: Node, text: string): DefaultExprSpec | undefi
 }
 
 /** SQLite と同じく `sqlite_` で始まる表・索引名 (ASCII 大文字小文字無視) は内部用として拒否する。 */
-function rejectReservedName(name: string): void {
+export function rejectReservedName(name: string): void {
   if (asciiFold(name).startsWith("sqlite_")) {
     throw new SqlError(`object name reserved for internal use: ${name}`);
   }
@@ -630,6 +630,7 @@ export function bindCreateIndex(stmt: Node, catalog: CatalogSnapshot): CatalogDd
   const isUnique = Boolean(stmt.indexTypeKw);
 
   rejectSchemaTable(tableName, "indexed");
+  if (catalog.viewsByFoldedName?.has(asciiFold(tableName))) throw new SqlError("views may not be indexed");
   const table = catalog.tablesByFoldedName.get(asciiFold(tableName));
   if (!table) {
     throw new SqlError(`no such table: main.${tableName}`);

@@ -6,7 +6,7 @@
 // 文面のないカタログ (この欄ができる前の版) には、定義から文面を作る (`tableText`・`indexText`)。
 // ここは構文解析だけに依り、束縛も実行も知らない (MetaDO の `mutate` からも呼ぶ)。
 
-import type { ColumnSchema, IndexColumnSpec, IndexSchema, TableSchema } from "../contracts/phase1";
+import type { CatalogSnapshot, ColumnSchema, IndexColumnSpec, IndexSchema, TableSchema, ViewSchema } from "../contracts/phase1";
 import { SqlError } from "../errors";
 import type { SqlValue } from "../value";
 import type { BoundExpr } from "./expr-ir";
@@ -188,7 +188,7 @@ export function indexText(table: TableSchema, index: IndexSchema, whereText?: st
 /** 定義 1 つ (`sqlite_master` の 1 行)。 */
 export interface SchemaObject {
   readonly rowid: number;
-  readonly type: "table" | "index";
+  readonly type: "table" | "index" | "view";
   readonly name: string;
   readonly tableName: string;
   readonly sql: string | null;
@@ -215,18 +215,21 @@ export function completeDefinitions(tables: readonly TableSchema[]): TableSchema
 }
 
 /** 次に作る定義の rowid (SQLite と同じく、今ある最大 + 1)。 */
-export function nextSchemaRowid(tables: readonly TableSchema[]): number {
-  return tables.reduce((m, t) => t.indexes.reduce((n, i) => Math.max(n, i.schemaRowid ?? 0), Math.max(m, t.schemaRowid ?? 0)), 0) + 1;
+export function nextSchemaRowid(tables: readonly TableSchema[], views: readonly ViewSchema[] = []): number {
+  const used = [...views.map((v) => v.schemaRowid), ...tables.flatMap((t) => [t.schemaRowid ?? 0, ...t.indexes.map((i) => i.schemaRowid ?? 0)])];
+  return used.reduce((m, r) => Math.max(m, r), 0) + 1;
 }
 
 /** `sqlite_master` に見える定義を rowid の順に並べる。作りかけ・外しかけの索引 (public でないもの) は見せない。 */
-export function schemaObjects(tables: Iterable<TableSchema>): SchemaObject[] {
+export function schemaObjects(catalog: Pick<CatalogSnapshot, "tablesById" | "viewsByFoldedName">): SchemaObject[] {
   const out: SchemaObject[] = [];
-  for (const t of completeDefinitions([...tables])) {
+  for (const t of completeDefinitions([...catalog.tablesById.values()])) {
     out.push({ rowid: t.schemaRowid!, type: "table", name: t.name, tableName: t.name, sql: t.sql!, stored: !t.fts });
     for (const i of t.indexes)
       if (i.state === "public")
         out.push({ rowid: i.schemaRowid!, type: "index", name: i.name, tableName: t.name, sql: i.sql ?? null, stored: true });
   }
+  for (const v of catalog.viewsByFoldedName?.values() ?? [])
+    out.push({ rowid: v.schemaRowid, type: "view", name: v.name, tableName: v.name, sql: v.sql, stored: false });
   return out.sort((a, b) => a.rowid - b.rowid);
 }

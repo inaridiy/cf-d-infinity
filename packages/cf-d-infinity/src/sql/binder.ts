@@ -10,7 +10,7 @@
 
 import type { CatalogSnapshot } from "../contracts/phase1";
 import { SqlError, UnsupportedError } from "../errors";
-import { bindAlterTable, bindCreateIndex, bindCreateTable } from "./binder-ddl";
+import { bindAlterTable, bindCreateIndex, bindCreateTable, rejectReservedName } from "./binder-ddl";
 import { bindDeleteStmt, bindInsertStmt, bindUpdateStmt } from "./binder-dml";
 import { QUERY_BINDER_HOOKS, bindQueryNode } from "./binder-query";
 import { BindState, MAX_PARAM_INDEX, unwrapSchemaObject } from "./binder-scope";
@@ -18,6 +18,7 @@ import { parseSql, type Node } from "./parser";
 import type { BoundStatement } from "./plan";
 import { bindPragma } from "./pragma";
 import { rejectSchemaTable } from "./schema-relations";
+import { checkNewView } from "./views";
 
 export { MAX_PARAM_INDEX };
 export type { BoundStatement };
@@ -76,6 +77,22 @@ function bindAstWithState(
       };
     }
 
+    case "create_view_stmt": {
+      const { name } = unwrapSchemaObject(ast.name);
+      rejectReservedName(name);
+      checkNewView(ast, name, catalog);
+      return {
+        kind: "ddl",
+        mutation: { kind: "create_view", name, ifNotExists: Boolean(ast.ifNotExistsKw), sql: ast.schemaSql as string },
+      };
+    }
+
+    case "drop_view_stmt": {
+      const { name } = unwrapSchemaObject(ast.views.items[0]);
+      rejectSchemaTable(name, "dropped");
+      return { kind: "ddl", mutation: { kind: "drop_view", name, ifExists: Boolean(ast.ifExistsKw) } };
+    }
+
     case "insert_stmt":
       return bindInsertStmt(ast, state);
 
@@ -119,9 +136,6 @@ function bindAstWithState(
     case "create_trigger_stmt":
     case "drop_trigger_stmt":
       throw new UnsupportedError("TRIGGER statements");
-    case "create_view_stmt":
-    case "drop_view_stmt":
-      throw new UnsupportedError("VIEW statements");
     case "attach_database_stmt":
     case "detach_database_stmt":
       throw new UnsupportedError("ATTACH / DETACH DATABASE");

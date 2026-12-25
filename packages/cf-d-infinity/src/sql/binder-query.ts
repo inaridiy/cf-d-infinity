@@ -58,6 +58,7 @@ import {
 } from "./plan";
 import { isSchemaTable } from "./pragma";
 import { catalogRelation, type CatalogRelation } from "./schema-relations";
+import { bindView } from "./views";
 import {
   astContainsWindow,
   collectNamedWindows,
@@ -80,11 +81,17 @@ export function bindTableRefToScan(tableName: string, alias: string, state: Bind
     };
   }
   const table = state.catalog.tablesByFoldedName.get(folded);
+  const view = table ? undefined : state.catalog.viewsByFoldedName?.get(folded);
+  if (view) {
+    const input = bindView(view, state);
+    return { kind: "subquery_scan", input, alias, schema: derivedTableColumns(input, alias) };
+  }
   if (!table) {
     // `x IN 表名` は列の数だけを見る。どのカタログの表も 1 列ではないか、引数を取るので、見える列だけを渡せば足りる。
     const relation = catalogRelation(tableName, alias, state.catalog);
     if (relation) return visibleRelationPlan(relation);
-    throw new SqlError(`no such table: ${tableName}`);
+    // SQLite は、VIEW の中の名前を定義のあるスキーマで引くので、ないときの文言にスキーマの名前が付く。
+    throw new SqlError(`no such table: ${state.views.length > 0 ? "main." : ""}${tableName}`);
   }
   const columns: ScanColumnSpec[] = table.columns.map((c) => ({
     slotIndex: c.slotIndex,

@@ -14,6 +14,7 @@ import {
   type RegionDescriptor,
   type SchemaState,
   type TableSchema,
+  type ViewSchema,
 } from "../contracts/phase1";
 import { ConflictError, NotOwnerError, RetryableSplitError, SqlError, StaleSchemaError } from "../errors";
 import type { Clock, HlcBytes } from "../hlc";
@@ -35,6 +36,7 @@ export interface CatalogState {
   nextTableId: number;
   nextIndexId: number;
   tables: TableSchema[];
+  views?: readonly ViewSchema[];
   userVersion?: number;
   applicationId?: number;
 }
@@ -65,6 +67,7 @@ export function snapshot(state: CatalogState): CatalogSnapshot {
     schemaEpoch: state.schemaEpoch,
     tablesById: new Map(state.tables.map((t) => [t.tableId, t])),
     tablesByFoldedName: new Map(state.tables.map((t) => [asciiFold(t.name), t])),
+    ...(state.views?.length ? { viewsByFoldedName: new Map(state.views.map((v) => [asciiFold(v.name), v])) } : {}),
     ...(state.userVersion !== undefined ? { userVersion: state.userVersion } : {}),
     ...(state.applicationId !== undefined ? { applicationId: state.applicationId } : {}),
   };
@@ -94,8 +97,11 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
   // 制約索引は不変 ID で識別する。改名前の表名を含む内部名は利用者の名前を占有しない。
   const userIndex = (i: IndexSchema) => (i.origin ?? "user") === "user";
   const owner = (name: string) => tables.find((t) => t.indexes.some((i) => userIndex(i) && same(i.name, name)));
+  const views = state.views ?? [];
+  const findView = (name: string) => views.find((v) => same(v.name, name));
   /** 新しい定義の名前が使われていれば、SQLite と同じ文言で投げる。 */
   const assertFree = (name: string) => {
+    if (findView(name)) throw new SqlError(`view ${name} already exists`);
     if (find(name)) throw new SqlError(`table ${name} already exists`);
     if (owner(name)) throw new SqlError(`there is already an index named ${name}`);
   };
@@ -109,9 +115,9 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
   };
   switch (op.kind) {
     case "create_table": {
-      if (op.ifNotExists && find(op.name)) return false;
+      if (op.ifNotExists && (find(op.name) || findView(op.name))) return false;
       assertFree(op.name);
-      const schemaRowid = nextSchemaRowid(tables);
+      const schemaRowid = nextSchemaRowid(tables, views);
       const dropped = faults.reuseTableId
         ? Array.from({ length: state.nextTableId - 1 }, (_, i) => i + 1).find((id) => !tables.some((t) => t.tableId === id))
         : undefined;
@@ -163,17 +169,21 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       break;
     }
     case "drop_table": {
+      const view = findView(op.name);
+      if (view) throw new SqlError(`use DROP VIEW to delete view ${view.name}`);
       if (op.ifExists && !find(op.name)) return false;
       tables.splice(tables.indexOf(table(op.name)), 1);
       break;
     }
     case "rename_table": {
+      const view = findView(op.oldName);
+      if (view) throw new SqlError(`view ${view.name} may not be altered`);
       const t = table(op.oldName);
       if (t.fts && t.columns.some((c) => same(c.name, op.newName))) {
         throw new SqlError("vtable constructor failed: " + op.newName);
       }
       // SQLite と同じく、大文字小文字だけを替える改名も断る。
-      if (find(op.newName) || owner(op.newName))
+      if (find(op.newName) || owner(op.newName) || findView(op.newName))
         throw new SqlError("there is already another table or index with this name: " + op.newName);
       const oldPrefix = `sqlite_autoindex_${t.name}_`;
       const indexes = t.indexes.map((idx) =>
@@ -187,6 +197,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
       break;
     }
     case "add_column": {
+      if (findView(op.tableName)) throw new SqlError("Cannot add a column to a view");
       const t = table(op.tableName);
       if (t.fts) throw new SqlError("virtual tables may not be altered");
       if (t.columns.some((c) => same(c.name, op.column.name)))
@@ -199,7 +210,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
     }
     case "create_index": {
       // SQLite は同名の表があれば IF NOT EXISTS でも失敗する (索引が既にあるときだけ黙って成功する)。
-      if (find(op.name)) throw new SqlError(`there is already a table named ${op.name}`);
+      if (find(op.name) || findView(op.name)) throw new SqlError(`there is already a table named ${op.name}`);
       if (owner(op.name)) {
         if (op.ifNotExists) return false;
         throw new SqlError(`index ${op.name} already exists`);
@@ -222,7 +233,7 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
             keyColumns: resolve(t.columns, op.columns),
             ...(op.whereExpr !== undefined ? { whereExpr: op.whereExpr } : {}),
             ...(op.sql !== undefined ? { sql: op.sql } : {}),
-            schemaRowid: nextSchemaRowid(tables),
+            schemaRowid: nextSchemaRowid(tables, views),
           },
         ],
       });
@@ -237,6 +248,22 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
         throw new SqlError("no such index: " + op.name);
       }
       replace(t, { indexes: t.indexes.filter((i) => !userIndex(i) || !same(i.name, op.name)) });
+      break;
+    }
+    case "create_view": {
+      if (op.ifNotExists && (find(op.name) || findView(op.name))) return false;
+      assertFree(op.name);
+      state.views = [...views, { name: op.name, sql: op.sql, schemaRowid: nextSchemaRowid(tables, views) }];
+      break;
+    }
+    case "drop_view": {
+      const existing = find(op.name);
+      if (existing) throw new SqlError(`use DROP TABLE to delete table ${existing.name}`);
+      if (!findView(op.name)) {
+        if (op.ifExists) return false;
+        throw new SqlError("no such view: " + op.name);
+      }
+      state.views = views.filter((v) => !same(v.name, op.name));
       break;
     }
     case "set_header": {

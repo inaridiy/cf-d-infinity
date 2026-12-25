@@ -104,7 +104,7 @@ describe("答える PRAGMA", () => {
         })(),
       );
     } finally {
-      c.close?.();
+      c.close();
     }
   });
 

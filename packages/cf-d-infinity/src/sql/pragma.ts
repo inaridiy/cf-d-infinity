@@ -11,12 +11,13 @@
 // - 断るもの: 黙って受けると誤解を招くもの。検査していない integrity_check の "ok"、量れない page_count、守れない
 //   query_only=ON など。知らない名前も断る (SQLite は黙って何もしない)。
 
-import type { CatalogSnapshot, IndexColumnSpec, IndexSchema, TableSchema } from "../contracts/phase1";
+import type { CatalogSnapshot, IndexColumnSpec, IndexSchema, TableSchema, ViewSchema } from "../contracts/phase1";
 import { SqlError, UnsupportedError } from "../errors";
 import { asciiFold, sqlInt, sqlNull, sqlText, type Affinity, type SqlValue } from "../value";
 import type { Node } from "./parser";
 import type { BoundStatement, LogicalPlan, OutputColumn } from "./plan";
 import { literalText } from "./schema-text";
+import { viewColumns } from "./views";
 
 type Row = readonly SqlValue[];
 const int = (n: number | bigint | boolean): SqlValue => sqlInt(BigInt(n));
@@ -109,7 +110,22 @@ interface CatalogPragma {
   readonly names: (catalog: CatalogSnapshot) => string[];
 }
 
-const tableNames = (catalog: CatalogSnapshot) => [...SCHEMA_TABLES, ...[...catalog.tablesById.values()].map((t) => t.name)];
+const views = (catalog: CatalogSnapshot) => [...(catalog.viewsByFoldedName?.values() ?? [])];
+const tableNames = (catalog: CatalogSnapshot) => [
+  ...SCHEMA_TABLES,
+  ...[...catalog.tablesById.values()].map((t) => t.name),
+  // 元の表がなくて読めない VIEW は、どの名前にも一致しなかったことにする (名前を直に書いた PRAGMA は誤りになる)。
+  ...views(catalog).flatMap((v) => (isReadable(v, catalog) ? [v.name] : [])),
+];
+function isReadable(view: ViewSchema, catalog: CatalogSnapshot): boolean {
+  try {
+    viewColumns(view, catalog);
+    return true;
+  } catch (e) {
+    if (e instanceof SqlError) return false;
+    throw e;
+  }
+}
 const indexNames = (catalog: CatalogSnapshot) =>
   [...catalog.tablesById.values()].flatMap((t) => [
     ...(t.rowidMode === "without_rowid" ? [t.name] : []),
@@ -130,6 +146,9 @@ export const SCHEMA_TABLE_COLUMNS: readonly (readonly [string, string, Affinity]
 /** 列の一覧 [cid, name, type, notnull, dflt_value, pk, hidden]。hidden は 0 が普通の列、1 が仮想表の隠し列。 */
 function columnRows(catalog: CatalogSnapshot, name: string): Row[] {
   if (isSchemaTable(name)) return SCHEMA_TABLE_COLUMNS.map(([col, type], cid) => [int(cid), sqlText(col), sqlText(type), int(0), sqlNull(), int(0), int(0)]);
+  const view = catalog.viewsByFoldedName?.get(asciiFold(name));
+  if (view)
+    return viewColumns(view, catalog).map((c, cid) => [int(cid), sqlText(c.name), sqlText(typeName(c.type)), int(0), sqlNull(), int(0), int(0)]);
   const table = catalog.tablesByFoldedName.get(asciiFold(name));
   if (!table) return [];
   const pk = primaryKeyColumns(table);
@@ -166,6 +185,14 @@ function tableListRow(table: TableSchema): Row {
     int(0),
   ];
 }
+const viewListRow = (view: ViewSchema, catalog: CatalogSnapshot): Row => [
+  sqlText("main"),
+  sqlText(view.name),
+  sqlText("view"),
+  int(viewColumns(view, catalog).length),
+  int(0),
+  int(0),
+];
 const SCHEMA_LIST_ROWS: Row[] = [
   [sqlText("main"), sqlText("sqlite_schema"), sqlText("table"), int(5), int(0), int(0)],
   [sqlText("temp"), sqlText("sqlite_temp_schema"), sqlText("table"), int(5), int(0), int(0)],
@@ -207,11 +234,13 @@ const CATALOG_PRAGMAS: Readonly<Record<string, CatalogPragma>> = {
     rows: (catalog, name) => {
       const table = catalog.tablesByFoldedName.get(asciiFold(name));
       if (table) return [tableListRow(table)];
+      const view = catalog.viewsByFoldedName?.get(asciiFold(name));
+      if (view) return [viewListRow(view, catalog)];
       // SQLite は、引数では sqlite_master の名前だけを受け、答えには新しい名前を書く。
       const at = ["sqlite_master", "sqlite_temp_master"].indexOf(asciiFold(name));
       return SCHEMA_LIST_ROWS.slice(at, at < 0 ? 0 : at + 1);
     },
-    all: (catalog) => [...[...catalog.tablesById.values()].map(tableListRow).reverse(), ...SCHEMA_LIST_ROWS],
+    all: (catalog) => [...views(catalog).map((v) => viewListRow(v, catalog)), ...[...catalog.tablesById.values()].map(tableListRow).reverse(), ...SCHEMA_LIST_ROWS],
     names: tableNames,
   },
   index_list: {
