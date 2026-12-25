@@ -91,6 +91,8 @@ const HELD_BUDGET = MERGE_PAGE_BYTES;
  */
 export function causeOf(stmt: Stmt, plan: readonly string[]): string {
   const text = plan.join(" / ");
+  // 高々 1 行に決まる文の ORDER BY を、SQLite は評価しない (計画に、並べ替えも、その中の副問い合わせも出ない)。
+  if (stmt.tags.includes("sub-in-order") && !/CORRELATED|SCALAR SUBQUERY|TEMP B-TREE/.test(text)) return "order-by-one-row";
   if (/\(n>\? AND n<\?\)/.test(text) && / LIKE '/.test(stmt.sql)) return "like-prefix";
   if (/LIST SUBQUERY/.test(text)) return "in-subquery-driver";
   if (stmt.tags.includes("derived-agg")) return "derived-aggregate";
@@ -124,6 +126,7 @@ export const KNOWN: Record<string, string> = {
   "or-across-columns":
     "列をまたぐ OR は、今より多く読みうる形では和にしない (範囲だけの項がある、別の条件の索引で絞れていて点読みでない項がある、5 項以上)。残りの多くは、OR の外の相関副問い合わせが原因",
   "in-subquery-driver": "IN (副問い合わせ) の結果から外側を索引で引かない",
+  "order-by-one-row": "高々 1 行に決まる文でも、ORDER BY の中の副問い合わせを評価する (SQLite は並べ替えごと省く)",
   "derived-aggregate": "集約したビューとの結合で、外側の等値をビューの中へ伝えない",
 };
 /**
