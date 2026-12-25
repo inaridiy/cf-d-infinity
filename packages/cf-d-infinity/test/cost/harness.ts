@@ -181,7 +181,8 @@ export interface Verdict {
   reason: string;
 }
 
-const ACCESS = /^(SCAN|SEARCH) (\S+)(?: AS \S+)?(?: USING (.*?))?(?: \((.*)\))?$/;
+/** 表への到達の 1 行: `SEARCH a EXISTS USING COVERING INDEX t1_c (c>? AND c<?)`、`SCAN b`、`SEARCH c USING ... (id=?) LEFT-JOIN`。 */
+const ACCESS = /^(SCAN|SEARCH) (\S+)(?: EXISTS)?(?: USING (.*?))?(?: \(([^()]*)\))?(?: LEFT-JOIN)?$/;
 
 /**
  * SQLite の計画から、読む行が詰め物の数に依らないかを決める。確かに依らないと言える場合だけ bounded にする。
@@ -196,8 +197,13 @@ export function sqliteVerdict(plan: readonly string[], stmt: Stmt, schema: Schem
   // 計画は表を別名で呼ぶ。別名のない表は、表の名前のまま出る。
   const tables = new Map(schema.tables.map((t) => [t.name, t]));
   for (const m of stmt.sql.matchAll(/\b(t[1-9])\s+(?:AS\s+)?([a-z]\d*)\b/g)) tables.set(m[2]!, tables.get(m[1]!)!);
-  const sorts = plan.some((line) => /USE TEMP B-TREE FOR (ORDER BY|RIGHT PART OF ORDER BY|LAST \d* ?TERMS? OF ORDER BY)/.test(line));
+  // 並べ替えのうち、途中で止まれなくなるのは全体の並べ替えだけ。索引の順の残りの項だけを並べ直すもの
+  // (LAST TERM OF ORDER BY) は、先頭の項が同じ行の中だけを並べるので、LIMIT で止まれる。
+  const sorts = plan.some((line) => /USE TEMP B-TREE FOR ORDER BY/.test(line));
   const accesses = plan.map((line) => ACCESS.exec(line.trim())).filter((m): m is RegExpExecArray => m !== null);
+  // 読み取れなかった到達の行があれば、何も言わない。
+  const unread = plan.find((line) => /^(SCAN|SEARCH) t?[1-9a-z]\b/.test(line.trim()) && !ACCESS.test(line.trim()));
+  if (unread) return { bounded: false, reason: `(読めない行) ${unread}` };
   const onTables = accesses.filter((m) => tables.has(m[2]!));
   for (const m of accesses) {
     const [line, how, name, using = "", constraint = ""] = m;

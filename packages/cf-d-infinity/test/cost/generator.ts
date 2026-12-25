@@ -568,6 +568,22 @@ class Gen {
     return this.done(`SELECT ${list} FROM ${t.name} ${a} WHERE ${w.sql}${tail.sql}`, "select", tail.ordered, tail.limit && w.cols ? { whereCols: w.cols } : undefined);
   }
 
+  /** 新しい順 (古い順) の先頭の数行。条件はないか、持ち主や親での等値だけ。 */
+  latest(): Stmt {
+    const d = this.d;
+    const t = this.anyTable();
+    const a = this.alias();
+    this.tag("latest");
+    const scopeCol = d.pick([null, null, "g", ...(t.parent ? ["p"] : [])]);
+    const where = scopeCol ? ` WHERE ${a}.${scopeCol} = ${this.value(t, scopeCol)}` : "";
+    const dir = d.pick([" DESC", ""]);
+    const key = t.pkCols.map((c) => `${a}.${c}${dir}`).join(", ");
+    const order = d.pick([`${a}.c${dir}`, `${a}.c${dir}, ${key}`]);
+    const limit = d.maybe(30) ? ` LIMIT ${1 + d.int(5)} OFFSET ${1 + d.int(4)}` : ` LIMIT ${1 + d.int(8)}`;
+    const sql = `SELECT ${this.selectList(t, a, false)} FROM ${t.name} ${a}${where} ORDER BY ${order}${limit}`;
+    return this.done(sql, "select", true, { whereCols: scopeCol ? [scopeCol] : [] });
+  }
+
   /** 先頭から次のページを読む形。`(c, id) > (?, ?)` を OR と AND で書く。 */
   paging(): Stmt {
     const d = this.d;
@@ -869,7 +885,8 @@ class Gen {
 export function generateStatement(d: Draws, schema: Schema, serial: number): Stmt {
   const g = new Gen(d, schema, serial);
   // 0 がいちばん単純な形 (1 表の SELECT)。
-  const form = d.int(20);
+  const form = d.int(22);
+  if (form >= 20) return g.latest();
   if (form < 4) return g.single();
   if (form < 8) return g.join();
   if (form < 10) return g.aggregate();
