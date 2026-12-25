@@ -433,7 +433,8 @@ Intentional SQLite differences (none depends on placement): (1) `ALTER TABLE <ft
 when `<col>` matches an existing column is rejected up front with `vtable constructor failed` rather than succeeding and
 breaking subsequent queries; (2) `bm25()` scores only phrases in matching subtrees, so it does not reproduce SQLite's
 `fts5ExprPopulatePoslists` residue when an unmatched `NEAR(...)` appears under `OR`/`NOT` or when `NOT` has an empty
-left-hand side; (3) `Math.log` vs C `log()` can differ by up to `~2.2e-16` relative error (D∞ stays bit-identical
+left-hand side, and a few other queries that combine `NEAR` or a prefix with `OR` or `NOT` get other scores too (the
+matching rows are the same); (3) `Math.log` vs C `log()` can differ by up to `~2.2e-16` relative error (D∞ stays bit-identical
 across Region counts); (4) when a statement removes values that were never indexed, SQLite's `database disk image is
 malformed` comes when the totals of the whole table fall below zero, while D∞ looks at those totals only when the counter
 of that row's stripe does; and (5) `RETURNING rowid` of a rowid that the table chose gives that rowid, not SQLite's `-1`.
