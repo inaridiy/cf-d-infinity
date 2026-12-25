@@ -32,7 +32,7 @@ import {
   encodeFtsStatsSpan,
   evaluateFtsQueries,
   parseFtsQuery,
-  sqlValueToFtsText,
+  ftsQueryTextOf,
   type FtsPostingCache,
 } from "../codec/fts";
 import { encodeDataKeyForUniquePayload } from "../codec/index-entry";
@@ -322,7 +322,7 @@ class FtsScanOperator implements BatchOperator {
     const roots = matches.map((m) => {
       const qv = evalExprSync(m.query, [], this.ctx);
       if (qv === null) throw new SqlError('fts5: syntax error near ""');
-      const text = sqlValueToFtsText(qv) ?? "";
+      const text = ftsQueryTextOf(qv);
       return parseFtsQuery(text, table, m.columnIndex);
     });
     const scanSpecs = collectQueryScanSpecs(roots);

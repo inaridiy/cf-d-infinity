@@ -1,9 +1,7 @@
 // SQLite 3.51.3 互換 FTS5 トークナイザ・`f/` 転置索引符号化・クエリ構文解析・BM25 スコアラ (Q10)。
 //
 // 設計原則 (規則 1):
-// - トークナイザは `fts-tables.ts` (SQLite 3.51.3 抽出の固定表) のみを使い、V8/ICU 版差による
-//   再トークン化のずれ (I5 破損) を防ぐ。
-// - 語の重複排除は UTF-8 符号化後に行い、孤立サロゲート同士の衝突を防ぐ。
+// - 語はトークナイザ (fts-tokenizer.ts) の返すバイト列のまま扱う。
 // - `f/` キー空間は `[KEYSPACE_START, KEYSPACE_END)` に収まり Region Split に完全透過。
 //   - `0x01` (posting): `f | tableId(4B) | 0x01 | encText(term) | encInt(rowid)` -> LEB128 位置配列
 //   - `0x02` (doclen):  `f | tableId(4B) | 0x02 | encInt(rowid)` -> LEB128 総トークン数 (0 長は欠損)
@@ -13,7 +11,7 @@
 import type { FtsTableSpec, KeySpan, TableSchema, TxnHandle, WriteOp } from "../contracts/phase1";
 import { ResourceLimitError, SqlError } from "../errors";
 import { asciiFold, formatSqliteReal, sqlInt, type SqlValue } from "../value";
-import { FTS_FOLD0, FTS_FOLD1, U61_DIACRITICS, isU61Separator } from "./fts-tables";
+import { ftsTokenizerOf } from "./fts-tokenizer";
 import {
   FTS_KEY_HEADER_LEN,
   bytesEqual,
@@ -187,63 +185,27 @@ export function encodeFtsStatsSpan(tableId: number): KeySpan {
   return prefixSpan(encodeFtsHeader(tableId, FTS_SUBKIND_STATS));
 }
 
-// ---- 2. SQLite 3.51.3 互換トークナイザ ----
+// ---- 2. 行の符号化 ----
 
-export function sqlValueToFtsText(v: SqlValue): string | null {
+/** FTS5 が語に分ける文面 (UTF-8)。BLOB はバイト列をそのまま文面とみなす。 */
+export function ftsTextOf(v: SqlValue): Uint8Array | null {
   if (v === null) return null;
   switch (v.tag) {
     case "text":
-      return v.value;
+      return utf8Encoder.encode(v.value);
     case "int":
-      return v.value.toString();
+      return utf8Encoder.encode(v.value.toString());
     case "real":
-      return formatSqliteReal(v.value);
+      return utf8Encoder.encode(formatSqliteReal(v.value));
     case "blob":
-      return utf8Decoder.decode(v.value);
+      return v.value;
   }
 }
 
-/** SQLite 3.51.3 の `unicode61` / `trigram` と 1 対 1 で一致するトークン列を返す。 */
-export function tokenizeFtsText(text: string, spec: FtsTableSpec): string[] {
-  const tokens: string[] = [];
-  if (spec.tokenizer === "unicode61") {
-    const removeDiacritics = (spec.removeDiacritics ?? 1) === 1;
-    const fold = removeDiacritics ? FTS_FOLD1 : FTS_FOLD0;
-    let buf = "";
-    for (let i = 0; i < text.length; ) {
-      const cp = text.codePointAt(i)!;
-      i += cp > 0xffff ? 2 : 1;
-      if (U61_DIACRITICS.has(cp)) {
-        // 発音区別符号は語頭では開始文字にならず、語中では remove_diacritics 0 のときだけ保持する。
-        if (buf.length > 0 && !removeDiacritics) {
-          buf += String.fromCodePoint(cp);
-        }
-      } else if (isU61Separator(cp)) {
-        if (buf.length > 0) {
-          tokens.push(buf);
-          buf = "";
-        }
-      } else {
-        buf += String.fromCodePoint(fold.get(cp) ?? cp);
-      }
-    }
-    if (buf.length > 0) tokens.push(buf);
-    return tokens;
-  }
-
-  // trigram: NUL (0x00) を読み飛ばし、case_sensitive 0 は FTS_FOLD0 で畳み込む。
-  const caseSensitive = (spec.caseSensitive ?? 0) === 1;
-  const chars: string[] = [];
-  for (let i = 0; i < text.length; ) {
-    const cp = text.codePointAt(i)!;
-    i += cp > 0xffff ? 2 : 1;
-    if (cp === 0) continue;
-    chars.push(String.fromCodePoint(caseSensitive ? cp : (FTS_FOLD0.get(cp) ?? cp)));
-  }
-  for (let i = 0; i + 2 < chars.length; i++) {
-    tokens.push(chars[i]! + chars[i + 1]! + chars[i + 2]!);
-  }
-  return tokens;
+/** MATCH の右辺の値を、問い合わせの文面にする。NULL は空の問い合わせと同じ誤りになる。 */
+export function ftsQueryTextOf(v: SqlValue): string {
+  const bytes = ftsTextOf(v);
+  return bytes ? utf8Decoder.decode(bytes) : "";
 }
 
 interface EncodedRowFts {
@@ -265,6 +227,7 @@ function rowidOfFtsSlots(slots: readonly SqlValue[]): bigint {
 
 function encodeFtsRow(table: TableSchema, slots: readonly SqlValue[], enforceLimits: boolean): EncodedRowFts {
   const fts = table.fts!;
+  const tokenizer = ftsTokenizerOf(fts);
   const rowid = rowidOfFtsSlots(slots);
   const byTerm = new Map<string, { termUtf8: Uint8Array; cols: Map<number, number[]> }>();
   let totalTokens = 0;
@@ -272,21 +235,19 @@ function encodeFtsRow(table: TableSchema, slots: readonly SqlValue[], enforceLim
   for (let colIdx = 0; colIdx < table.columns.length; colIdx++) {
     if (!fts.indexedColumns[colIdx]) continue;
     const col = table.columns[colIdx]!;
-    const text = sqlValueToFtsText(slots[col.slotIndex] ?? null);
-    if (text === null || text.length === 0) continue;
-    const tokens = tokenizeFtsText(text, fts);
-    for (let pos = 0; pos < tokens.length; pos++) {
+    const text = ftsTextOf(slots[col.slotIndex] ?? null);
+    if (text === null) continue;
+    let pos = 0;
+    tokenizer.tokenize(text, (utf8) => {
       totalTokens++;
       if (enforceLimits && totalTokens > MAX_FTS_TOTAL_TOKENS_PER_ROW) {
         throw new ResourceLimitError(
           `FTS5 row token count exceeded limit (${MAX_FTS_TOTAL_TOKENS_PER_ROW})`,
         );
       }
-      const utf8 = utf8Encoder.encode(tokens[pos]!);
       if (enforceLimits && utf8.length > MAX_FTS_TERM_BYTES) {
         throw new ResourceLimitError(`FTS5 term byte length exceeded limit (${MAX_FTS_TERM_BYTES})`);
       }
-      // 孤立サロゲートが U+FFFD へ正規化された後に重複排除する。
       const hex = bytesToHex(utf8);
       let entry = byTerm.get(hex);
       if (!entry) {
@@ -303,8 +264,8 @@ function encodeFtsRow(table: TableSchema, slots: readonly SqlValue[], enforceLim
         positions = [];
         entry.cols.set(colIdx, positions);
       }
-      positions.push(pos);
-    }
+      positions.push(pos++);
+    });
   }
 
   const postings = new Map<string, { termUtf8: Uint8Array; key: Uint8Array; value: Uint8Array }>();
@@ -605,8 +566,7 @@ function canStartCnearset(t: FtsLexToken): boolean {
   return isStringish(t) || t.kind === "-" || t.kind === "{" || t.kind === "NEAR" || t.kind === "^";
 }
 
-function makeTokenSpec(term: string, prefix: boolean): FtsQueryTokenSpec {
-  const termUtf8 = utf8Encoder.encode(term);
+function makeTokenSpec(termUtf8: Uint8Array, prefix: boolean): FtsQueryTokenSpec {
   return { termUtf8, scanKey: `${prefix ? "p" : "e"}:${bytesToHex(termUtf8)}`, prefix };
 }
 
@@ -789,7 +749,8 @@ export function parseFtsQuery(
         next();
         hasStar = true;
       }
-      const toks = tokenizeFtsText(t.text, fts);
+      const toks: Uint8Array[] = [];
+      ftsTokenizerOf(fts).tokenize(utf8Encoder.encode(t.text), (term) => toks.push(term));
       for (let i = 0; i < toks.length; i++) {
         specs.push(makeTokenSpec(toks[i]!, hasStar && i === toks.length - 1));
       }

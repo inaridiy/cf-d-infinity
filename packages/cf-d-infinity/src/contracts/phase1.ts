@@ -91,7 +91,9 @@ export interface IndexSchema {
 }
 
 export interface FtsTableSpec {
-  readonly tokenizer: "unicode61" | "trigram";
+  /** `tokenize=` の語の並び。空なら unicode61。以前のカタログの表には無く、その表は下の 3 つで決まる。 */
+  readonly tokenize?: readonly string[];
+  readonly tokenizer?: "unicode61" | "trigram";
   /** unicode61 用: 0 = 保持、1 = 除去 (既定 1)。 */
   readonly removeDiacritics?: 0 | 1;
   /** trigram 用: 0 = 大文字小文字を畳み込む (既定 0)、1 = 区別。 */

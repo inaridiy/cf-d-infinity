@@ -499,8 +499,6 @@ describe("FTS5 & BM25 (Q10)", { timeout: 60_000 }, () => {
     await expect(engine.run("CREATE VIRTUAL TABLE a USING fts5(rank)")).rejects.toThrow("reserved fts5 column name: rank");
     await expect(engine.run("CREATE VIRTUAL TABLE a USING fts5(rowid)")).rejects.toThrow("reserved fts5 column name: rowid");
     await expect(engine.run("CREATE VIRTUAL TABLE a USING fts5(x, content='')")).rejects.toThrow(UnsupportedError);
-    await expect(engine.run("CREATE VIRTUAL TABLE a USING fts5(x, tokenize='porter')")).rejects.toThrow(UnsupportedError);
-    await expect(engine.run("CREATE VIRTUAL TABLE a USING fts5(x, tokenize='unicode61 remove_diacritics 2')")).rejects.toThrow(UnsupportedError);
 
     await engine.run("CREATE VIRTUAL TABLE docs USING fts5(title, body)");
     await engine.run("CREATE TABLE plain (id INTEGER PRIMARY KEY, x TEXT)");
