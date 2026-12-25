@@ -274,7 +274,9 @@ to Q2: it is two point reads at one snapshot, sent as one request (for a scan: o
   with `prep_ts < readTs` covers the entry or the row (Q2 condition 6). Uncertainty window: the row's key is known only
   after the entry is read, so the Region checks the window of the followed keys after it has read them, and the
   transaction asks for that window on every send of such a request (a retry after a blocked read may follow another
-  key).
+  key). `followSkipsWindow` removes the check on the followed keys, and `q1-q2-replays` ›
+  `Q2 followSkipsWindow → strictExternalOrder` then returns the old row: the entry has no version in the window, the
+  row has one, written and acknowledged before the reader began on a Region whose clock is behind.
 - Both keys go into the read set, so commit-time validation (Q2 conditions 1–4) covers the row exactly as if it had
   been read by its own request. `followedRowsUnrecorded` drops that, and `point-read-serial` must then find a lost
   update.

@@ -1,12 +1,16 @@
 // 反例の成否は観測値だけで判定する。例外や再生自体の失敗で赤を通さない。
 import { expect, it } from "vitest";
+import { encodeDataRowKey, encodeKeyIndexKey, hashSlotOf, rowidSlot } from "../src/codec/key";
+import { encodeRow } from "../src/codec/row";
 import { ConflictError } from "../src/errors";
 import { compareHlc, encodeHlc, nextHlcAfter } from "../src/hlc";
 import { flushRegionWalToR2 } from "../src/r2/wal-sst";
 import { OUTCOME_RETENTION_MS } from "../src/region/region-kernel";
 import { MvccStore, type StorageFaults } from "../src/storage/mvcc-store";
 import { success, SimCluster, collect, type Faults } from "./sim/sim-cluster";
+import { spansFromCuts } from "./sim/region-cuts";
 import { SqliteBackend } from "./sim/sqlite-backend";
+import { sqlInt, sqlText } from "../src/value";
 
 const x = Uint8Array.of(1),
   y = Uint8Array.of(200);
@@ -247,6 +251,36 @@ q2(
     return (await reader.y()) === 6;
   },
   { skewMs: [0, 500], maxClockOffsetMs: 600 },
+);
+q2(
+  "followSkipsWindow",
+  "strictExternalOrder",
+  async (c) => {
+    // 宣言した主キーの項目と、その指す行。行の slot は項目と同じ (自動採番の rowid) で、どちらも r0 にある (d/ の鍵)。
+    // r0 の時計は 500 ms 進んでいる。
+    const follow = { tableId: 1, indexId: 2 };
+    const rowid = sqlInt(64 * 5 + hashSlotOf(sqlText("k")));
+    const entry = encodeKeyIndexKey(follow.tableId, follow.indexId, [sqlText("k")], []);
+    const row = encodeDataRowKey(follow.tableId, rowidSlot(rowid.value), [rowid]);
+    const tx0 = await c.newWorker().begin();
+    tx0.stageWrites([put(entry, encodeRow([sqlText("k"), rowid])), put(row, Uint8Array.of(6))]);
+    await tx0.commit();
+    // 項目の版が、後から始まる読み手の窓より前になるまで待ってから、行だけを書き換える (項目は変わらない)。
+    await c.rt.advanceBy(700);
+    await write(c, [row, 7]);
+    // 遅れた r1 の y から読み始める。OK 済みの行の版は readTs より後で、窓の中にある。項目の窓には何もないので、行の窓を
+    // 調べなければ、Region は古い行を返す。
+    const tx = await c.newWorker().begin({ readOnly: true });
+    await tx.getPoint(y);
+    await tx.batchGet([entry], { follow });
+    // 行は、項目と一緒に読んだ値で答える (Region へは行かない)。
+    const gets = c.regionRpcCounts.get("get");
+    const value = (await tx.getPoint(row))?.[0];
+    expect(c.regionRpcCounts.get("get")).toBe(gets);
+    return value === 7;
+  },
+  // 表の鍵 (d/) の全部を r0 に、y を r1 に置く。
+  { skewMs: [500, 0], regionSpans: spansFromCuts([Uint8Array.of(0x80)]) },
 );
 q2("hlcAheadOfWall", "strictExternalOrder", async (c) => {
   // r1 が続けて再起動する。物理時計のずれはない。

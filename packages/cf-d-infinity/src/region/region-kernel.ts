@@ -52,6 +52,8 @@ export interface RegionFaults extends StorageFaults, VolatileLockFaults {
   noHlcCeiling?: boolean;
   noEmptyCheck?: boolean;
   readThroughIntent?: boolean;
+  /** Q2: 項目と一緒に読んだ行 (batchGet と scan の follow) のキーの、不確実性窓を調べない。 */
+  followSkipsWindow?: boolean;
   /** Q3: 凍結した親が MetaDO の決定を待たず、自分の時計だけで再開する。 */
   parentSelfUnfence?: boolean;
   /** Q3: 共有 Read-Intent が残っていても凍結する。 */
@@ -602,7 +604,7 @@ export class RegionKernel {
       if (bumpTs) return { status: "uncertainty_bump", bumpTs, ...stamp };
     }
     const covered = covers(ts);
-    if (followed && req.readTs && req.maxReadTs) {
+    if (followed && req.readTs && req.maxReadTs && !this.faults.followSkipsWindow) {
       const bumpTs = this.newestIn(followed(), ts, req.maxReadTs);
       if (bumpTs) return { status: "uncertainty_bump", bumpTs, ...stamp };
     }
