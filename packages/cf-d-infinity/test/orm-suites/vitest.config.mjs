@@ -1,5 +1,5 @@
 // 取ってきた Drizzle の SQLite のテストを流す vitest の設定。run.mjs が環境変数で相手と組を選ぶ。
-//   ORM_SUITES_BACKEND = upstream (上流の接続のまま) | sqlite | dinf
+//   ORM_SUITES_BACKEND = upstream (上流の接続のまま) | sqlite | sqlite-reversed | dinf
 import { join } from "node:path";
 import { suitesDir } from "./paths.mjs";
 
