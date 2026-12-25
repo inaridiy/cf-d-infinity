@@ -1,0 +1,4 @@
+{
+  "drizzle-orm": { "applicable": 392, "dinf": 55, "dinf-nofk": 243 },
+  "drizzle-kit": { "applicable": 40, "dinf": 1, "dinf-nofk": 1 }
+}
