@@ -928,8 +928,8 @@ export function bindSingleSelect(
     const emptyScope: BindScope = { columns: [], rowidSources: [], outerScopes };
     const tupleNodes = valuesClause.values.items as Node[];
     if (tupleNodes.length === 0) throw new SqlError("VALUES requires at least one row");
-    if (tupleNodes.some((t) => astContainsWindow(t.expr))) {
-      // 窓関数のある VALUES は、行ごとの SELECT を UNION ALL でつないだもの (SQLite でも同じ)。
+    if (tupleNodes.some((t) => astContainsWindow(t.expr) || astContainsAggregate(t.expr))) {
+      // 窓関数や集約のある VALUES は、行ごとの SELECT を UNION ALL でつないだもの (SQLite でも同じ)。
       const plan = tupleNodes
         .map((t) => {
           const items = (t.expr.items as Node[]).map((expr, i): Node => ({ type: "alias", expr, alias: { type: "identifier", name: `column${i + 1}` } }));
