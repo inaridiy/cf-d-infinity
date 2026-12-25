@@ -17,6 +17,7 @@ import {
   bindSingleSelect,
   requireIndex,
 } from "./binder-query";
+import { itemsOf, shiftItem } from "./binder-join";
 import {
   BindState,
   astContainsAggregate,
@@ -588,6 +589,8 @@ export function bindUpdateStmt(stmt: Node, state: BindState, override?: Conflict
       ...target.rowidSources,
       ...(from?.scope.rowidSources ?? []).map((r) => ({ ...r, materialize: () => r.materialize() + slotCount })),
     ],
+    // 更新する表は、FROM の並びの先頭の項になる。
+    ...(from && { items: [{ start: 0, end: target.columns.length }, ...itemsOf(from.scope).map((i) => shiftItem(i, target.columns.length))] }),
     outerScopes: [],
   };
   if (from && (setClause.assignments.items as Node[]).some((a) => astContainsAggregate(a.expr))) {

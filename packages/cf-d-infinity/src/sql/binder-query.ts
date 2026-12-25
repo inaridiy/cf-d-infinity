@@ -55,7 +55,7 @@ import { bindFtsContent, isExternalContent, scanFtsContent } from "./fts-content
 import { bindWithClause } from "./binder-cte";
 import { indexVisibleToQueries } from "./index-states";
 import { JSON_EACH_COLUMNS, JSON_EACH_ROWID, JSON_EACH_VISIBLE_COLUMNS, JSON_TABLE_FUNCS } from "./json";
-import { bindJoin, hasRightJoin, pragmaArgEquals, starColumnExpr, type BoundFromResult, type FromContext } from "./binder-join";
+import { bindJoin, expandStar, expandTableStar, hasRightJoin, pragmaArgEquals, type BoundFromResult, type FromContext } from "./binder-join";
 import type { Node } from "./parser";
 import {
   colRefOfOutput,
@@ -207,7 +207,7 @@ export function bindFromItem(
     const tableFunc = tableFuncCallOf(node.right);
     const right = tableFunc
       ? bindTableFunc(tableFunc.call, tableFunc.alias, state, { ...left.scope, outerScopes })
-      : bindFromItem(node.right, state, outerScopes, context);
+      : bindFromItem(node.right, state, outerScopes, { ...context, rightJoins: hasRightJoin(node.right) });
     return bindJoin(node, left, right, state, outerScopes, context);
   }
 
@@ -1092,20 +1092,19 @@ export function bindSingleSelect(
   for (const rc of rawResultCols) {
     if (rc.type === "all_columns") {
       if (!fromClause) throw new SqlError("no tables specified");
-      for (const c of fromScope.columns) {
-        if (c.hiddenFromStar) continue;
-        expandedItems.push({ star: { expr: starColumnExpr(c, fromScope), table: c.origTableName }, outputName: c.origColName });
+      for (const { column: c, expr } of expandStar(fromScope)) {
+        expandedItems.push({ star: { expr, table: c.origTableName }, outputName: c.origColName });
       }
     } else if (rc.type === "member_expr" && rc.property.type === "all_columns") {
       const targetTable = asciiFold(rc.object.name);
-      const matched = fromScope.columns.filter((c) => c.tableAlias === targetTable && c.ftsHidden === undefined && !c.declaredHidden);
+      const matched = expandTableStar(fromScope, targetTable);
       if (matched.length === 0) {
         throw new SqlError(`no such table: ${rc.object.name}`);
       }
-      const source = matched[0]!.source;
+      const source = matched[0]!.column.source;
       if (source?.named) activeState.names?.table(rc.object, source.tableId);
-      for (const c of matched) {
-        expandedItems.push({ star: { expr: starColumnExpr(c, fromScope), table: c.origTableName }, outputName: c.origColName });
+      for (const { column: c, expr } of matched) {
+        expandedItems.push({ star: { expr, table: c.origTableName }, outputName: c.origColName });
       }
     } else if (rc.type === "alias") {
       expandedItems.push({

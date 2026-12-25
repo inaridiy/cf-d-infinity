@@ -180,6 +180,77 @@ describe("RIGHT / FULL JOIN は SQLite と同じ答えになる", () => {
       ]);
     }));
 
+  // 括弧の結合は 1 つの表のように結ばれる。中の RIGHT / FULL の印を外の結合のものとして読むと、`a` が左の列でなくなる。
+  // 4 表・3 つの結合の種類の全組合せで、修飾のない名前・`*`・`表.*`・曖昧の誤りを比べる。
+  it("右の表が括弧の結合のとき、USING で 1 つになった列は外の結合の規則で決まる", () =>
+    world(3, async (w) => {
+      await w.checkAll([
+        "CREATE TABLE a (k INT, av)",
+        "CREATE TABLE b (k INT, bv)",
+        "CREATE TABLE c (k INT, cv)",
+        "CREATE TABLE d (k INT, dv)",
+        "CREATE TABLE o (ov, k INT, oz)",
+        "CREATE TABLE n (nv)",
+        "INSERT INTO o VALUES (7,3,'o3'),(8,1,'o1')",
+        "INSERT INTO n VALUES ('n')",
+        "INSERT INTO a VALUES (1,'a1'),(3,'a3'),(4,'a4'),(NULL,'an')",
+        "INSERT INTO b VALUES (2,'b2'),(3,'b3'),(NULL,'bn')",
+        "INSERT INTO c VALUES (3,'c3'),(4,'c4'),(1,'c1'),(NULL,'cn')",
+        "INSERT INTO d VALUES (1,'d1'),(5,'d5'),(3,'d3')",
+      ]);
+      const kinds = ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"];
+      const compare = (sql: string) => w.check(sql, [], { ordered: false, ignoreColumnNames: true });
+      for (const x of kinds)
+        for (const y of kinds) {
+          for (const from of [
+            `a ${x} (b ${y} c USING (k)) USING (k)`,
+            `a NATURAL ${x} (b NATURAL ${y} c)`,
+            `a ${x} (b ${y} c USING (k)) ON a.k = c.k`,
+            `a ${x} (b ${y} c ON b.k = c.k) USING (k)`,
+            // `*` の並びは、括弧の中では USING で 1 つになった列が先になる。
+            `a ${x} (b ${y} o USING (k)) ON a.k = b.k`,
+            `a ${x} (o ${y} b USING (k)) ON a.k = b.k`,
+            `a ${x} (b ${y} o USING (k, ov)) ON a.k = b.k`,
+            `a ${x} (c JOIN o ${y} b USING (k, ov)) ON a.k = b.k`,
+            `a ${x} (n JOIN o ${y} b USING (k)) ON a.k = b.k`,
+            `a ${x} (b JOIN n ${y} o USING (k)) ON a.k = b.k`,
+          ])
+            for (const cols of ["k", "*", "a.*", "b.*", "c.*, b.k", "a.k, b.k, c.k"]) await compare(`SELECT ${cols} FROM ${from}`);
+          await compare(`SELECT * FROM a ${x} (b ${y} c USING (k)) ON k = 1`);
+          for (const z of kinds)
+            for (const from of [
+              `a ${x} (b ${y} (c ${z} d USING (k)) USING (k)) USING (k)`,
+              `a ${x} (b ${y} c USING (k)) USING (k) ${z} d USING (k)`,
+              `(a ${x} b USING (k)) ${z} (c ${y} d USING (k)) USING (k)`,
+            ])
+              for (const cols of ["k, a.k, b.k, c.k, d.k", "*", "b.*, c.*"]) await compare(`SELECT ${cols} FROM ${from}`);
+        }
+    }));
+
+  it("括弧の中で 1 つになった列を、外の USING が比べるときの親和性と照合", () =>
+    world(4, async (w) => {
+      const types = ["TEXT", "INTEGER", "", "TEXT COLLATE NOCASE"];
+      for (const a of types)
+        for (const b of types)
+          for (const c of types) {
+            await w.checkAll([
+              "DROP TABLE IF EXISTS a",
+              "DROP TABLE IF EXISTS b",
+              "DROP TABLE IF EXISTS c",
+              `CREATE TABLE a (k ${a}, av)`,
+              `CREATE TABLE b (k ${b}, bv)`,
+              `CREATE TABLE c (k ${c}, cv)`,
+              "INSERT INTO a VALUES ('1',1),(2,2),('X',3)",
+              "INSERT INTO b VALUES ('1',1),('x',2)",
+              "INSERT INTO c VALUES ('2',1),(1,2),('X',3)",
+            ]);
+            for (const kind of ["LEFT", "RIGHT", "FULL"]) {
+              await w.check(`SELECT av, bv, cv, k < 5 FROM a JOIN (b ${kind} JOIN c USING (k)) USING (k) ORDER BY 1, 2, 3`);
+              await w.check(`SELECT av, bv, cv, k < 5 FROM a ${kind} JOIN b USING (k) JOIN c USING (k) ORDER BY 1, 2, 3`);
+            }
+          }
+    }));
+
   for (const seed of seedRange(16))
     it(`乱数の結合 seed ${seed}`, () =>
       world(seed, async (w) => {
@@ -219,6 +290,15 @@ describe("RIGHT / FULL JOIN は SQLite と同じ答えになる", () => {
             ])();
             from = chance(8) ? `${from} NATURAL ${kind} ${src}` : `${from} ${kind} ${src} ${on}`;
           }
+          // 後ろの 2 表を括弧に入れる。
+          if (n > 2 && chance(25)) {
+            const [t, u] = [used[n - 2]!, used[n - 1]!];
+            const kind = () => pick(["RIGHT JOIN", "FULL JOIN", "LEFT JOIN", "JOIN"]);
+            // 左が RIGHT / FULL だと、未修正の test/open/using-text-affinity-number.test.ts に当たる。
+            const first = n === 4 ? `a ${pick(["JOIN", "LEFT JOIN"])} b USING (k)` : "a";
+            const outer = pick(["USING (k)", "USING (k)", "USING (k, j)", `ON a.j = ${u}.k`]);
+            from = `${first} ${kind()} (${t} ${kind()} ${u} ${pick(["USING (k)", `ON ${t}.k = ${u}.j`])}) ${outer}`;
+          }
           const col = () => `${pick(used)}.${pick(["k", "j"])}`;
           const where = pick([
             () => "",
@@ -238,7 +318,7 @@ describe("RIGHT / FULL JOIN は SQLite と同じ答えになる", () => {
             () => `SELECT count(*), count(${col()}), max(typeof(${col()})) FROM ${from}${where}`,
             // 2 と 2.0、'a' と 'A' が同じ群になるとき、どちらが k や max() として出るかは行の順で決まる。数と型だけを比べる。
             () => `SELECT count(*), count(k), count(${col()}) FROM ${from}${where} GROUP BY k`,
-            () => `SELECT ${col()} AS q, ${col()} AS r, ${col()} AS s FROM ${from}${where} ORDER BY 1, 2, 3 LIMIT 4`,
+            () => `SELECT ${col()} AS q, ${col()} AS r, ${col()} AS s FROM ${from}${where} ORDER BY 1, 2, 3, hex(q), hex(r), hex(s), typeof(q), typeof(r), typeof(s) LIMIT 4`,
             () => `SELECT * FROM d WHERE k ${pick(["", "NOT "])}IN (SELECT ${col()} FROM ${from}${where})`,
             () => `SELECT dv, (SELECT count(*) FROM ${from} WHERE a.k = o.k) FROM d AS o`,
           ])();
