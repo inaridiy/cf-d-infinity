@@ -4,6 +4,7 @@
 // pipeline (@libsql/client を fetch の差し替えで繋ぐ) を流す。値の忠実さ (int64・float64・-0.0・BLOB・NULL・NUL を含む
 // TEXT)、誤りの code、取引の境界 (batch の原子性、baton をまたぐ取引、期限切れの stream) を見る。
 
+import { DatabaseSync } from "node:sqlite";
 import { createClient } from "@libsql/client/http";
 import { and, eq, sql as dsql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
@@ -128,6 +129,44 @@ describe("last_insert_rowid の配線 (実行層の結果の lastInsertRowid を
     expect(JSON.parse(r.text).results[0].response.result.last_insert_rowid).toBe("7");
   });
 
+  it("同じ接続の後の文は、前の INSERT の rowid を持ち越す (SQLite の last_insert_rowid と同じ。Drizzle の libSQL の batch が見る)", async () => {
+    // 正解は node:sqlite。INSERT 以外の文と、行を入れなかった INSERT は、接続の値を変えない。
+    const script = [
+      "INSERT INTO k (id, v) VALUES (41, 'a')",
+      "UPDATE k SET v = 'b'",
+      "INSERT INTO k (v) VALUES ('c')",
+      "INSERT OR IGNORE INTO k (id, v) VALUES (41, 'd')",
+      "INSERT INTO w VALUES ('no rowid')",
+      "DELETE FROM k WHERE id = 41",
+      "SELECT 1",
+    ];
+    const ddl = ["CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT)", "CREATE TABLE w (id TEXT PRIMARY KEY) WITHOUT ROWID"];
+    const oracle = new DatabaseSync(":memory:");
+    for (const s of ddl) oracle.exec(s);
+    const want = script.map((s) => {
+      oracle.prepare(s).run();
+      return Number((oracle.prepare("SELECT last_insert_rowid() AS r").get() as { r: number }).r);
+    });
+    oracle.close();
+    expect(want).toEqual([41, 41, 42, 42, 42, 42, 42]);
+
+    const c = cluster();
+    const { db } = d1(c);
+    for (const s of ddl) await go(c, () => db.exec(s));
+    const inBatch = await go(c, () => db.batch(script.map((s) => db.prepare(s))));
+    expect(inBatch.map((r) => r.meta.last_row_id)).toEqual(want);
+    await go(c, () => db.exec("DELETE FROM k; DELETE FROM w"));
+
+    const { fetch } = hrana(c);
+    const client = createClient({ url: "http://dinf.test", fetch });
+    const viaHrana = await go(c, () => client.batch(script, "write"));
+    // 2 回目の INSERT の番号は採番の規則 (使った番号を再び使わない) に依るので、明示した番号の持ち越しだけを比べる。
+    expect(viaHrana.slice(0, 2).map((r) => Number(r.lastInsertRowid))).toEqual([41, 41]);
+    expect(new Set(viaHrana.slice(2).map((r) => r.lastInsertRowid)).size).toBe(1);
+    // 前の接続の値は、次の接続へは持ち越さない。
+    expect((await go(c, () => client.execute("UPDATE k SET v = 'z'"))).lastInsertRowid).toBeUndefined();
+  });
+
   it("欄のない結果 (lastInsertRowid を返さない実行層) は D1 で 0、Hrana で null", () => {
     expect(lastInsertRowidOf({ columns: [], rows: [] })).toBeNull();
     expect(lastInsertRowidOf(Object.assign({ columns: [], rows: [] }, { lastInsertRowid: null }))).toBeNull();
@@ -169,6 +208,23 @@ describe("D1 互換 API", () => {
     expect(raw).toEqual([["id", "name"], [1, "ann"], [2, "bob"]]);
   });
 
+  it("BLOB は、どの取り方でも D1 と同じく数の配列で返す (Prisma の D1 の接続は Uint8Array を受け取れない)", async () => {
+    // 正解は Miniflare 4 (workerd) の D1 で確かめた形: all・run・first・raw・batch の全てで Array、空の BLOB は []。
+    const c = cluster();
+    const { db } = d1(c);
+    const p = db.prepare("SELECT x'0102' AS b, x'' AS e, NULL AS n");
+    const row = { b: [1, 2], e: [], n: null };
+    expect((await go(c, () => p.all())).results).toEqual([row]);
+    expect((await go(c, () => p.run())).results).toEqual([row]);
+    expect(await go(c, () => p.first())).toEqual(row);
+    expect(await go(c, () => p.first("b"))).toEqual([1, 2]);
+    expect(await go(c, () => p.raw())).toEqual([[[1, 2], [], null]]);
+    expect((await go(c, () => db.batch([p, p])))[1]!.results).toEqual([row]);
+    // 返した配列は、そのまま引数として渡し直せる。
+    const again = await go(c, () => db.prepare("SELECT typeof(?1) AS t, hex(?1) AS h").bind([1, 2]).first());
+    expect(again).toEqual({ t: "blob", h: "0102" });
+  });
+
   it("int64・float64・-0.0・NaN・BLOB・NULL・NUL を含む TEXT を損なわずに往復させる", async () => {
     const c = cluster();
     const { db } = d1(c, { intMode: "bigint" });
@@ -187,13 +243,13 @@ describe("D1 互換 API", () => {
       ]),
     );
     const rows = (await go(c, () => db.prepare("SELECT id, i, r, b, t FROM v ORDER BY id").all())).results;
-    expect(rows[0]).toEqual({ id: 1n, i: max, r: 0.1, b: bytes, t: "a\u0000b" });
+    expect(rows[0]).toEqual({ id: 1n, i: max, r: 0.1, b: [0, 1, 2, 255], t: "a\u0000b" });
     expect(rows[1]!.i).toBe(min);
     // REAL の列は SQLite と同じく -0.0 を 0.0 として持つ (node:sqlite で確かめた振る舞い)。
     expect(Object.is(rows[1]!.r, 0)).toBe(true);
-    expect(rows[1]!.b).toEqual(new Uint8Array([1, 2]));
+    expect(rows[1]!.b).toEqual([1, 2]);
     expect(rows[1]!.t).toBe("");
-    expect(rows[2]).toEqual({ id: 3n, i: 9007199254740992n, r: 1e308, b: new Uint8Array([8, 7, 6]), t: null });
+    expect(rows[2]).toEqual({ id: 3n, i: 9007199254740992n, r: 1e308, b: [8, 7, 6], t: null });
     // NaN は SQLite と同じく NULL になる。
     expect(rows[3]).toEqual({ id: 4n, i: null, r: null, b: null, t: "x" });
     const types = await go(c, () => db.prepare("SELECT typeof(i) AS ti, typeof(r) AS tr, typeof(b) AS tb FROM v WHERE id = 1").first());
