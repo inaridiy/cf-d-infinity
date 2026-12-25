@@ -32,6 +32,7 @@ import { foldInSubquery } from "./constant-rows";
 import { passDecorrelate } from "./decorrelate";
 import { passRecursiveJoinOrder } from "./recursive-join-order";
 import {
+  colRefOfOutput,
   mapRecursive,
   mapWindowCallExprs,
   windowCallExprs,
@@ -211,6 +212,7 @@ export function passConstantFold(
       const left = passConstantFold(plan.left, evalCtx, foldParams);
       const right = passConstantFold(plan.right, evalCtx, foldParams);
       const cond = plan.condition ? f(plan.condition) : undefined;
+      if (plan.joinType === "FULL") return { ...plan, left, right, condition: cond };
       if (left.kind === "empty") return { kind: "empty", schema: plan.schema };
       if (right.kind === "empty" && plan.joinType !== "LEFT") {
         return { kind: "empty", schema: plan.schema };
@@ -303,6 +305,45 @@ export function isPushableSimplePred(expr: BoundExpr): boolean {
   return !exprContainsSubquery(expr) && !exprHasOuterRef(expr);
 }
 
+/** `c` が真なら NULL でない列の番号。比較と IS NOT NULL だけを見る。 */
+function nonNullColumn(c: BoundExpr): number[] {
+  const local = (e: BoundExpr) => (e.kind === "col" && (e.outerDepth ?? 0) === 0 ? [e.index] : []);
+  if (c.kind === "is_null" && c.negated) return local(c.expr);
+  if (c.kind === "binary" && ["=", "!=", "<", "<=", ">", ">="].includes(c.op)) return [...local(c.left), ...local(c.right)];
+  return [];
+}
+
+/**
+ * 上の条件が、片側を NULL で埋めた行を必ず落とすなら、FULL JOIN を LEFT / RIGHT / INNER に弱める (SQLite の外部結合の
+ * 弱化)。弱めれば、条件を表まで下ろせて、相手を索引で引ける。弱められなければ null。
+ */
+function reduceFullJoin(plan: Extract<LogicalPlan, { kind: "join" }>, conjuncts: readonly BoundExpr[]): LogicalPlan | null {
+  const w = plan.left.schema.length;
+  const known = conjuncts.flatMap(nonNullColumn);
+  const keepsLeft = !known.some((i) => i >= w);
+  const keepsRight = !known.some((i) => i < w);
+  if (keepsLeft && keepsRight) return null;
+  if (!keepsRight) return { ...plan, joinType: keepsLeft ? "LEFT" : "INNER" };
+  // RIGHT JOIN。副問い合わせの中の外側参照は付け替えられないので、そのときは弱めない。
+  if (plan.condition && exprContainsSubquery(plan.condition)) return null;
+  const r = plan.right.schema.length;
+  const swap = (i: number) => (i < w ? i + r : i - w);
+  const joined: LogicalPlan = {
+    kind: "join",
+    joinType: "LEFT",
+    left: plan.right,
+    right: plan.left,
+    ...(plan.condition ? { condition: remapExprCols(plan.condition, swap) } : {}),
+    schema: [...plan.right.schema, ...plan.left.schema],
+  };
+  return {
+    kind: "project",
+    input: joined,
+    exprs: plan.schema.map((c, i) => colRefOfOutput(swap(i), c)),
+    schema: plan.schema,
+  };
+}
+
 function pushFilterIntoPlan(plan: LogicalPlan, conjuncts: readonly BoundExpr[]): LogicalPlan {
   if (conjuncts.length === 0) return plan;
 
@@ -324,6 +365,11 @@ function pushFilterIntoPlan(plan: LogicalPlan, conjuncts: readonly BoundExpr[]):
       return pushFilterIntoPlan(plan.input, [...splitConjuncts(plan.predicate), ...conjuncts]);
 
     case "join": {
+      if (plan.joinType === "FULL") {
+        const reduced = reduceFullJoin(plan, conjuncts);
+        if (reduced) return pushFilterIntoPlan(reduced, conjuncts);
+        return { kind: "filter", input: plan, predicate: combineConjuncts(conjuncts)!, schema: plan.schema };
+      }
       const leftWidth = plan.left.schema.length;
       const leftPush: BoundExpr[] = [];
       const rightPush: BoundExpr[] = [];
@@ -492,7 +538,10 @@ export function passPredicatePushdown(plan: LogicalPlan): LogicalPlan {
             if (r < leftWidth) touchesLeft = true;
             else touchesRight = true;
           }
-          if (plan.joinType === "LEFT") {
+          if (plan.joinType === "FULL") {
+            // どちらの行も残るので、ON の条件はどちらの表にも下ろせない。
+            keepInOn.push(c);
+          } else if (plan.joinType === "LEFT") {
             // LEFT JOIN ON 句の右単独述語は右表に押し下げて完全に等価。左単独は ON に残す。
             if (touchesRight && !touchesLeft) {
               rightPush.push(remapExprCols(c, (i) => i - leftWidth));

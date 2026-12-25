@@ -217,7 +217,7 @@ function fromOf(arm: LogicalPlan): LogicalPlan {
 
 /**
  * 計画の出力のうち、作業表の番号の列の位置。`linear` は、作業表の行の集まりへの答えが 1 行ずつの答えを合わせたものに
- * なるか。作業表が LEFT JOIN の右にあると、一致する行が無いことを全体で決めるので、合わせたものにならない。
+ * なるか。作業表が外部結合で NULL になりうる側か FULL JOIN にあると、一致する行が無いことを全体で決めるので、ならない。
  */
 export function originColumn(plan: LogicalPlan, workId: number): { index: number; linear: boolean } | null {
   switch (plan.kind) {
@@ -227,9 +227,15 @@ export function originColumn(plan: LogicalPlan, workId: number): { index: number
       return originColumn(plan.input, workId);
     case "join": {
       const left = originColumn(plan.left, workId);
-      if (left) return left;
+      if (left) return { ...left, linear: left.linear && plan.joinType !== "FULL" };
       const right = originColumn(plan.right, workId);
-      return right && { index: plan.left.schema.length + right.index, linear: right.linear && plan.joinType !== "LEFT" };
+      return right && { index: plan.left.schema.length + right.index, linear: right.linear && plan.joinType !== "LEFT" && plan.joinType !== "FULL" };
+    }
+    case "project": {
+      // RIGHT JOIN の列の並びを戻す射影
+      const inner = originColumn(plan.input, workId);
+      if (!inner) return null;
+      return { ...inner, index: plan.exprs.findIndex((e) => e.kind === "col" && !e.outerDepth && e.index === inner.index) };
     }
     default:
       return null;

@@ -30,7 +30,7 @@ interface Leaf {
 }
 
 function flatten(plan: LogicalPlan, offset: number, leaves: Leaf[], conjuncts: BoundExpr[]): void {
-  if (plan.kind !== "join" || plan.joinType === "LEFT") {
+  if (plan.kind !== "join" || (plan.joinType !== "INNER" && plan.joinType !== "CROSS")) {
     leaves.push({ plan, offset });
     return;
   }
@@ -51,7 +51,7 @@ function reorder(plan: LogicalPlan, workId: number): LogicalPlan {
       if (plan.joinType === "LEFT") {
         return hasWorkingScan(plan.left, workId) ? { ...plan, left: reorder(plan.left, workId) } : plan;
       }
-      return reorderInner(plan, workId);
+      return plan.joinType === "FULL" ? plan : reorderInner(plan, workId);
     }
     default:
       return plan;
