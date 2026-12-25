@@ -102,8 +102,7 @@ export class BackupDriver {
     const backupId = id ?? `${compactUtc(runtime.now())}-${runtime.uuid().slice(0, 8)}`;
     assertBackupId(backupId);
     for (let restart = 0; ; restart++) {
-      const existing = await this.readManifest(backupId);
-      if (existing === "deleted") throw new ConflictError(`backup "${backupId}" was deleted; its id cannot be used again`);
+      const existing = await this.placedManifest(backupId);
       if (existing) return infoOf(existing);
       try {
         return infoOf(await this.attempt(backupId));
@@ -120,6 +119,18 @@ export class BackupDriver {
   private async readManifest(id: string): Promise<BackupManifest | "deleted" | null> {
     const object = await deliver(() => this.services.backups.get(manifestKey(id)));
     return object ? decodeManifest(new Uint8Array(await object.arrayBuffer())) : null;
+  }
+
+  /**
+   * 既に置かれた目録を、この呼び出しの答えにする唯一の場所。置き場は接頭辞の外で、同じ R2 を使う全てのデータベースが
+   * 共有する。別のデータベースの目録を答えにすると、取っていないバックアップを取れたと報告する。
+   */
+  private async placedManifest(id: string): Promise<BackupManifest | null> {
+    const placed = await this.readManifest(id);
+    if (placed === "deleted") throw new ConflictError(`backup "${id}" was deleted; its id cannot be used again`);
+    if (placed && placed.sourcePrefix !== this.services.sourcePrefix)
+      throw new ConflictError(`backup "${id}" belongs to another database (DINF_DO_NAME_PREFIX "${placed.sourcePrefix}"); use another id`);
+    return placed;
   }
 
   private async attempt(backupId: string): Promise<BackupManifest> {
@@ -207,8 +218,8 @@ export class BackupDriver {
       }
       if (await deliver(() => backups.putIfAbsent(key, object))) return manifest;
       // 先に置かれた目録が答えになる。応答を失った自分の PUT のこともある。
-      const placed = await this.readManifest(backupId);
-      if (!placed || placed === "deleted") throw new ConflictError(`backup "${backupId}" was deleted while it was taken`);
+      const placed = await this.placedManifest(backupId);
+      if (!placed) throw new ConflictError(`the manifest of backup "${backupId}" disappeared`);
       return placed;
     } finally {
       // 届かなければ期限で外れるので、失敗しても待たない。

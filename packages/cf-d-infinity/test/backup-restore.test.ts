@@ -123,6 +123,33 @@ describe("バックアップと復元", () => {
     }
   });
 
+  // 置き場は接頭辞の外で共有している。相手の目録を自分の答えにすると、取っていないバックアップを取れたと報告する。
+  it("別のデータベースが使った id では、既に終わっていても、同時に取っていても断る", async () => {
+    const { source } = await seeded();
+    const other = await emptyCluster(source);
+    try {
+      const sql = new SqlEngine(other.client);
+      await sql.run("CREATE TABLE mine (id INTEGER PRIMARY KEY)");
+      await source.run(source.backup().backup("daily"));
+      await expect(other.run(other.backup().backup("daily"))).rejects.toMatchObject({ message: expect.stringMatching(/another database/) });
+      // 目録を置く直前に、相手が同じ id の目録を置いた。
+      const services = other.backupServices();
+      const backups = new Proxy(services.backups, {
+        get: (target, prop) =>
+          prop === "putIfAbsent"
+            ? async (key: string, data: Uint8Array) => {
+                source.backups.objects.set(key, source.backups.objects.get("backups/daily.manifest")!);
+                return target.putIfAbsent(key, data);
+              }
+            : Reflect.get(target, prop, target),
+      }) as typeof services.backups;
+      await expect(other.run(other.backup({}, { backups }).backup("race"))).rejects.toMatchObject({ message: expect.stringMatching(/another database/) });
+    } finally {
+      other.close();
+      source.close();
+    }
+  });
+
   it("消したバックアップは一覧から消え、その id は二度と使えず、後から届いた部品は次の削除が消す", async () => {
     const { source } = await seeded();
     try {

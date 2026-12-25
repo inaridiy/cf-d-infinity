@@ -247,6 +247,9 @@ are not reachable over the Hrana HTTP endpoint.
 Writes continue during a backup. A transaction that spans Regions is in the backup entirely or not at all. An index
 that was being built or dropped is absent after a restore; create it again.
 
+Every database that uses the same R2 bucket shares `backups/`, so ids are shared too: `backup(id)` refuses an id that a
+database with another prefix has used.
+
 Calling `backup(id)` again returns the same backup if it is finished. If the earlier call died, the new call starts
 over with a new `T`; the parts of the dead attempt stay in R2, and `backups()` lists the id as `incomplete` until a
 later call finishes it or `deleteBackup` removes it. Finishing a backup deletes nothing.
