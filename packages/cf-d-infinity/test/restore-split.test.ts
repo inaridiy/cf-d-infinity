@@ -51,7 +51,7 @@ describe("復元した Region の境", () => {
       const rng = new SeededRng(seed * 31 + 5);
       const tables = Array.from({ length: rng.int(1, 5) }, (_, t) => ({
         tableId: t + 1,
-        slots: Array.from({ length: 256 }, (_, i) => ({ slot: i * 256, bytes: rng.int(1, 8) * (MIB / 2) })),
+        slots: Array.from({ length: 64 }, (_, i) => ({ slot: i, bytes: rng.int(1, 8) * (2 * MIB) })),
       }));
       const parts = partsOf(tables);
       const total = parts.reduce((n, p) => n + p.bytes, 0);
@@ -71,16 +71,16 @@ describe("復元した Region の境", () => {
     });
 
   it("1 つの slot が大きさのほとんどを占めるときだけ、slot の途中で割る", () => {
-    const parts = partsOf([{ tableId: 1, slots: [{ slot: 0, bytes: MIB }, { slot: 256, bytes: 900 * MIB }, { slot: 512, bytes: MIB }] }]);
+    const parts = partsOf([{ tableId: 1, slots: [{ slot: 0, bytes: MIB }, { slot: 1, bytes: 900 * MIB }, { slot: 2, bytes: MIB }] }]);
     const spans = planRestoreLayout(parts, 4);
     expect(spans).toHaveLength(4);
     for (const size of sizesOf(parts, spans)) expect(size).toBeGreaterThan(200 * MIB);
   });
 
   it("Region の数を省くと、自動 Split の閾値の半分ほどずつに分ける。大きいデータベースでも、数に上限がある", () => {
-    const slots = Array.from({ length: 256 }, (_, i) => ({ slot: i * 256, bytes: 4 * MIB }));
+    const slots = Array.from({ length: 64 }, (_, i) => ({ slot: i, bytes: 16 * MIB }));
     expect(planRestoreLayout(partsOf([{ tableId: 1, slots }]))).toHaveLength(8);
-    const huge = Array.from({ length: 256 }, (_, i) => ({ slot: i * 256, bytes: 4 * 1024 * MIB }));
+    const huge = Array.from({ length: 64 }, (_, i) => ({ slot: i, bytes: 16 * 1024 * MIB }));
     expect(planRestoreLayout(partsOf([{ tableId: 1, slots: huge }], 64 * MIB)).length).toBeLessThanOrEqual(1024);
   });
 });

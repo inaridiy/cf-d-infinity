@@ -8,7 +8,7 @@
 import { canEvalOnRegion } from "./connection-funcs";
 import { canFail } from "./fallible";
 import type { ColumnType } from "../batch";
-import { encodeDataSlotPrefix, hashSlotsOf, prefixSpan, slotNumbersOf } from "../codec/key";
+import { encodeDataSlotPrefix, prefixSpan, SLOT_NUMBERS } from "../codec/key";
 import type { KeySpan, TableSchema } from "../contracts/phase1";
 import type { Affinity, Collation } from "../value";
 import {
@@ -43,7 +43,7 @@ import {
 } from "./optimizer-logical";
 import { hasBindableOuterRange } from "./outer-binding";
 import { indexVisibleToQueries } from "./index-states";
-import { indexKeySpecs, indexUnionOf, MAX_SLOT_RUNS, selectAccessPathForScan, selectLookupAccessForJoin, type OrderHint } from "./optimizer-spans";
+import { indexKeySpecs, indexUnionOf, selectAccessPathForScan, selectLookupAccessForJoin, type OrderHint } from "./optimizer-spans";
 
 // ---- Pass 5: 物理プラン生成 + HashJoin + TopN 融合 + Coprocessor 押し下げ ----
 
@@ -135,7 +135,7 @@ const SLOT_ROW_SPANS = new WeakMap<TableSchema, readonly KeySpan[]>();
 /** 表の全部の行を、slot ごとの区間に分けたもの。 */
 function slotRowSpans(table: TableSchema): readonly KeySpan[] {
   let spans = SLOT_ROW_SPANS.get(table);
-  if (!spans) SLOT_ROW_SPANS.set(table, (spans = slotNumbersOf(table).map((slot) => prefixSpan(encodeDataSlotPrefix(table.tableId, slot)))));
+  if (!spans) SLOT_ROW_SPANS.set(table, (spans = SLOT_NUMBERS.map((slot) => prefixSpan(encodeDataSlotPrefix(table.tableId, slot)))));
   return spans;
 }
 
@@ -164,12 +164,7 @@ function matchKeyOrder(plan: PhysicalPlan, order: readonly ColumnOrder[], totalK
       if (table.fts !== undefined) return null;
       const spans =
         plan.slotSpans ??
-        (plan.exactHeaderMatched
-          ? plan.spans
-          : hashSlotsOf(table) <= MAX_SLOT_RUNS
-            ? slotRowSpans(table)
-            : null);
-      if (!spans) return null;
+        (plan.exactHeaderMatched ? plan.spans : slotRowSpans(table));
       const pk = table.pkColumns;
       const fixedCols = plan.singleValuePrefixCols ?? 0;
       const pkTerms = pk.map(() => -1);

@@ -1,7 +1,7 @@
 // 最適化器の Pass 4: Memcomparable 索引選択と厳密な `KeySpan[]` 範囲抽出
 // (Carbon Gate ASC/DESC NULL・接頭辞上限規則準拠)。
 //
-// 走査 1 つの述語から列ごとの等値・範囲・IN・IS NULL 制約を取り出し、主キー (`d/` の `slot16Of` で決まる
+// 走査 1 つの述語から列ごとの等値・範囲・IN・IS NULL 制約を取り出し、主キー (`d/` の `slotOf` で決まる
 // スロット) と公開済みの索引 (local / global / unique) の候補から読む区間の最も狭いものを選ぶ。
 
 import { rowsDetermined } from "./determined";
@@ -16,8 +16,7 @@ import {
   encodeUniqueIndexKey,
   encodeUniqueIndexPrefix,
   prefixEnd,
-  hashSlotsOf,
-  slotNumbersOf,
+  SLOT_NUMBERS,
   slotOf,
   withDataSlot,
 } from "../codec/key";
@@ -66,8 +65,6 @@ import { combineConjuncts, splitConjuncts } from "./optimizer-logical";
 const MAX_IN_SPAN_EXPANSION = 2_048;
 /** IN リスト展開で生成するスパン/キーの合計バイト数上限 (256 KiB)。長大 TEXT の IN によるメモリ膨張を防ぐ (Audit 1 P3-5)。 */
 const MAX_IN_SPAN_BYTES = 256 * 1024;
-/** 主キーの範囲と順を、slot ごとの区間にして読む表の、slot の数の上限。1 回の読取の頭出しは、この数まで。 */
-export const MAX_SLOT_RUNS = 1_024;
 
 function estimateSqlValueKeyBytes(v: SqlValue): number {
   if (v === null) return 2;
@@ -1338,8 +1335,7 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
     pk0 !== undefined &&
     pk0.slotIndex === orderHint.slotIndex &&
     pk0.collation === orderHint.collation &&
-    table.fts === undefined &&
-    hashSlotsOf(table) <= MAX_SLOT_RUNS;
+    table.fts === undefined;
   const full: AccessPlanCandidate = { path: "full", score: keyOrdered ? 30 : 10, plan: fullScanPlan };
   if (disableOptimizations) return [full];
 
@@ -1377,7 +1373,7 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
     return out;
   };
 
-  // 1. 主キー (`d/`) アクセス候補 (pk[0] の等値または IN が揃うときのみ exact slot16 を特定可能)
+  // 1. 主キー (`d/`) アクセス候補 (pk[0] の等値または IN が揃うときのみ slot を特定可能)
   if (table.pkColumns.length > 0 && scan.predicates.length > 0) {
     const pkConstraints = extractColumnConstraints(
       scan.predicates,
@@ -1465,16 +1461,15 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
           schema: scan.schema,
         },
       });
-    } else if (pk0Con && (pk0Con.lowers.length > 0 || pk0Con.uppers.length > 0) && hashSlotsOf(table) <= MAX_SLOT_RUNS) {
+    } else if (pk0Con && (pk0Con.lowers.length > 0 || pk0Con.uppers.length > 0)) {
       // 主キーの先頭の列の範囲 (`id > ?`、`id BETWEEN ? AND ?`)。行は slot に散っているが、1 つの slot の中は主キーの順
-      // なので、同じ範囲を slot の数だけ並べれば、当たる行だけを読める。slot が 65,536 ある表 (前の版の表) では区間が
-      // 行より多くなるので、作らない。
+      // なので、同じ範囲を slot の数だけ並べれば、当たる行だけを読める。
       // 区間は 1 つの slot の分だけ作り、ほかの slot には鍵の slot を替えて写す (slot の昇順に並ぶので、そのまま正規形)。
       const first = buildSpansForKeySpecs(encodeDataSlotPrefix(table.tableId, 0), table.pkColumns, slotToScanIdx, pkConstraints, 4, 4_096);
       if (first.impossible) return "empty";
       const inSlot = normalizeSpans(first.spans);
       if (inSlot.length === 0) return "empty";
-      const norm = slotNumbersOf(table).flatMap((slot) =>
+      const norm = SLOT_NUMBERS.flatMap((slot) =>
         inSlot.map((s): KeySpan => ({ startKey: withDataSlot(s.startKey, slot), endKey: withDataSlot(s.endKey, slot) })),
       );
       const matched = first.matchedCols;

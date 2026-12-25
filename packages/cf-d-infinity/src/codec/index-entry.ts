@@ -5,10 +5,10 @@
 // そこで規約をここに置き、各層はこの関数だけを呼ぶ。
 //
 // 規約:
-// - データ行 (`d/<tableId><slot16>/0` + enc(pk)): `value = encodeRow(physicalSlots)`。
-//   `slot16` は主キー第 1 列の値 (その列の照合で正規化) から決める。
+// - データ行 (`d/<tableId><slot>/0` + enc(pk)): `value = encodeRow(physicalSlots)`。
+//   `slot` は主キー第 1 列の値 (その列の照合で正規化) から決める。
 //   `ADD COLUMN` より前に書いた行は末尾のスロットを持たないので、復号時にカタログの既定値で補う。
-// - ローカル索引 (`d/<tableId><slot16>/<indexId>` + enc(idx) + enc(pk)): 行と同じ `slot16` に置く。
+// - ローカル索引 (`d/<tableId><slot>/<indexId>` + enc(idx) + enc(pk)): 行と同じ `slot` に置く。
 //   `value = encodeRow(idxValues)`。
 // - グローバル索引 (`g/<tableId><indexId>` + enc(idx) + enc(pk)): `value = encodeRow(idxValues)`。
 // - 一意索引 (`u/<tableId><indexId>` + enc(idx) + 0x00、NULL か NaN を含むときは 0x01 + enc(pk)):

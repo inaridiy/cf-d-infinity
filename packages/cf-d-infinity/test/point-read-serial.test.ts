@@ -212,7 +212,7 @@ async function run(seed: number, faults?: Faults) {
     const splitter = async () => {
       for (let attempt = 0; attempt < 6 && busy > 0; attempt++) {
         await sleep(c.rt, rng.int(10, 40));
-        const key = encodeDataSlotPrefix(rng.pick([1, 2]), rng.int(1, 256) * 256);
+        const key = encodeDataSlotPrefix(rng.pick([1, 2]), rng.int(1, 64));
         const parent = c.meta.routes().find((r) => compareBytes(r.span.startKey, key) < 0 && compareBytes(key, r.span.endKey) < 0);
         if (!parent) continue;
         try {

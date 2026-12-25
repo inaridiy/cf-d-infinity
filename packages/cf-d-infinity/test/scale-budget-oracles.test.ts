@@ -20,7 +20,7 @@ import {
   encodeDataRowKey,
   encodeDataTableSpan,
   encodeIndexTableSpan,
-  slot16Of,
+  hashSlotOf,
 } from "../src/codec/key";
 import type { KeySpan } from "../src/contracts/phase1";
 import { ConflictError } from "../src/errors";
@@ -98,7 +98,7 @@ function regionOf(c: Cluster, key: Uint8Array) {
 }
 function regionOfId(c: Cluster, table: string, id: bigint) {
   const v = sqlInt(id);
-  return regionOf(c, encodeDataRowKey(tableIdOf(c, table), slot16Of(v), [v]));
+  return regionOf(c, encodeDataRowKey(tableIdOf(c, table), hashSlotOf(v), [v]));
 }
 
 /** big (表 A: 400 行・索引・複数世代の旧版) と cfg (表 B: 5 行) を 4 Region に作る。big を先に作る。 */

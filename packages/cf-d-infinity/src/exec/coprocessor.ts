@@ -133,12 +133,12 @@ export function buildDataRowKeyFromIndexEntry(
 
   const idxDirs = index.keyColumns.map((c) => c.dir);
   if (index.kind === "local") {
-    // ローカル索引: 11 バイトヘッダ (kind = indexId) | enc(idxValues) | enc(pkValues)。同じ slot16 の行キーへ移す。
+    // ローカル索引: ヘッダ (kind = indexId) | enc(idxValues) | enc(pkValues)。同じ slot の行キーへ移す。
     const h = decodeDataKeyHeader(entry.key);
     if (!h) throw new Error("corrupted key: local index entry without d/ header");
     const afterIdx = decodeKeyTuple(entry.key, index.keyColumns.length, h.tupleOffset, idxDirs);
     const pkBytes = entry.key.subarray(afterIdx.nextOffset);
-    return concatBytes([encodeDataSlotPrefix(table.tableId, h.slot16), pkBytes]);
+    return concatBytes([encodeDataSlotPrefix(table.tableId, h.slot), pkBytes]);
   }
 
   // global: g(1B) | tableId(4B) | indexId(4B) | enc(idxValues) | enc(pkValues)

@@ -4,6 +4,7 @@
 // 複数 Region にまたがらせたい表は、その表の区間の中を slot16 で切る。
 
 import {
+  HASH_SLOTS,
   KEY_PREFIX_DATA,
   compareBytes,
   concatBytes,
@@ -21,7 +22,7 @@ export const SIM_TABLE_ID = 1;
 /** 各表の slot16 空間をそれぞれ parts 等分する切れ目。 */
 export function tableSlotCuts(tableIds: readonly number[], parts: number): Uint8Array[] {
   const cuts: Uint8Array[] = [];
-  for (const t of tableIds) for (let i = 1; i < parts; i++) cuts.push(encodeDataSlotPrefix(t, Math.floor((i * 0x10000) / parts)));
+  for (const t of tableIds) for (let i = 1; i < parts; i++) cuts.push(encodeDataSlotPrefix(t, Math.floor((i * HASH_SLOTS) / parts)));
   return cuts;
 }
 
@@ -35,7 +36,7 @@ export function insideRowKeys(rowKey: Uint8Array, blobId: Uint8Array): Uint8Arra
 
 /** key が表 tableId の 1 つの slot の途中にあるか (slot の頭でも、表の外でもない)。 */
 export function insideSlot(key: Uint8Array, tableId: number): boolean {
-  if (key.length <= 7 || key[0] !== KEY_PREFIX_DATA) return false;
+  if (key.length <= 6 || key[0] !== KEY_PREFIX_DATA) return false;
   return new DataView(key.buffer, key.byteOffset, key.byteLength).getUint32(1, false) === tableId && !isSlotStart(key);
 }
 
@@ -54,9 +55,14 @@ export function tableSlotSpans(parts: number, tableIds: readonly number[] = [SIM
 }
 
 /**
- * 表 SIM_TABLE_ID の区間の中の生のキー (`d | tableId | bytes...`)。先頭のバイトが slot16 の上位バイトに当たるので、
- * tableSlotSpans(n) の下で `simDataKey(b)` は Region `floor(b * n / 256)` に置かれる。
+ * 表 SIM_TABLE_ID の区間の中の生のキー (`d | tableId | slot | bytes...`)。slot は先頭のバイトを slot の数に縮めたもので、
+ * tableSlotSpans(n) の下で `simDataKey(b)` は Region `floor(b * n / 256)` に置かれる。先頭のバイトも後ろに残すので、キーは重ならない。
  */
 export function simDataKey(...bytes: number[]): Uint8Array {
-  return concatBytes([encodeDataTableSpan(SIM_TABLE_ID).startKey, Uint8Array.from(bytes)]);
+  return concatBytes([encodeDataTableSpan(SIM_TABLE_ID).startKey, Uint8Array.of(simSlot((bytes[0] ?? 0) << 8)), Uint8Array.from(bytes)]);
+}
+
+/** 16 ビットの位置 (0..65535) を、同じ割合の slot の番号にする。生のキーを置く試験が、Region の分かれ方を位置で書くのに使う。 */
+export function simSlot(position: number): number {
+  return Math.floor((position * HASH_SLOTS) / 0x10000);
 }

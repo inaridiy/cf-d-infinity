@@ -1,4 +1,4 @@
-import { compareBytes, decodeDataKeyHeader, MAX_HASH_SLOTS, NEW_TABLE_HASH_SLOTS, rowStartOf } from "../codec/key";
+import { compareBytes, decodeDataKeyHeader, rowStartOf, STORAGE_LAYOUT } from "../codec/key";
 import {
   type BoundTable,
   EXPR_COLUMN_ID,
@@ -27,6 +27,7 @@ import {
   RetryableSplitError,
   SqlError,
   StaleSchemaError,
+  StorageLayoutError,
   UnsupportedError,
 } from "../errors";
 import type { Clock, HlcBytes } from "../hlc";
@@ -186,9 +187,6 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
           ...(index.onConflict ? { onConflict: index.onConflict } : {}),
         });
       }
-      const hashSlots = op.hashSlots ?? NEW_TABLE_HASH_SLOTS;
-      if (!Number.isInteger(Math.log2(hashSlots)) || hashSlots < 1 || hashSlots > MAX_HASH_SLOTS)
-        throw new RangeError(`hashSlots must be a power of two up to ${MAX_HASH_SLOTS}, got ${hashSlots}`);
       const created: TableSchema = {
         tableId,
         name: op.name,
@@ -202,8 +200,6 @@ export function mutate(state: CatalogState, op: CatalogDdlMutation, faults: Meta
         ...(op.pkOnConflict ? { pkOnConflict: op.pkOnConflict } : {}),
         ...(op.strict ? { strict: true } : {}),
         ...(op.fts !== undefined ? { fts: op.fts } : {}),
-        // 65,536 は「欄なし」と同じ配置なので、前の版のカタログと同じ形で持つ。
-        ...(hashSlots !== MAX_HASH_SLOTS ? { hashSlots } : {}),
         schemaRowid,
       };
       tables.push({ ...created, sql: op.sql ?? tableText(created) });
@@ -580,7 +576,13 @@ export class MetaKernel {
       // 復元の記録 (Q12)。カタログと採番は大きくなり得るので、記録とは別の値に置く。
       db.exec(`CREATE TABLE IF NOT EXISTS restore(id INTEGER PRIMARY KEY CHECK(id=1), record TEXT NOT NULL,
         catalog TEXT NOT NULL, rowids TEXT NOT NULL)`);
-      if (!db.exec("SELECT 1 FROM catalog").length) {
+      // 保存の形の番号。新しいデータベースに書き、既にあるデータベースでは確かめる。番号のないデータベースは、番号を持つ前の形。
+      db.exec("CREATE TABLE IF NOT EXISTS storage_layout(id INTEGER PRIMARY KEY CHECK(id=1), layout INTEGER NOT NULL)");
+      if (db.exec("SELECT 1 FROM catalog").length) {
+        const written = db.exec("SELECT layout FROM storage_layout")[0]?.layout as number | undefined;
+        if (written !== STORAGE_LAYOUT) throw new StorageLayoutError(written ?? 1, STORAGE_LAYOUT);
+      } else {
+        db.exec("INSERT OR REPLACE INTO storage_layout VALUES(1,?)", STORAGE_LAYOUT);
         const resolved = typeof initialRoutes === "function" ? initialRoutes() : initialRoutes;
         const routes = resolved ?? [
           { regionId: "r0", routeEpoch: 1, span: { startKey: KEYSPACE_START, endKey: KEYSPACE_END } },

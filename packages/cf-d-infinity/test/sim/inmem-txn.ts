@@ -24,7 +24,8 @@ import {
   encodeUniqueIndexPrefix,
   nextKeyAfter,
   prefixEnd,
-  slot16Of,
+  HASH_SLOTS,
+  hashSlotOf,
   isOverflowKey,
   isPureOverflowSpan,
 } from "../../src/codec/key";
@@ -99,7 +100,7 @@ export function buildRandomRegionSpans(seed: number, regionCount: number): KeySp
   // 複数 Region にまたがるよう、最初の切れ目は表 1・表 2 の slot16 空間の中、g/ の先頭、表 3、u/ の先頭、表 4 の順に置く
   // (slot16 の位置は中央付近の乱数。十数行の小さな表でも行が両側に分かれる)。残りは表 1..6 の slot16 空間・表の境目・
   // g/・u/ の索引の境目へ乱数で散らす。
-  const middle = () => rng.int(0x6000, 0xa000);
+  const middle = () => rng.int(24, 40);
   const priority = [
     () => encodeDataSlotPrefix(1, middle()),
     () => encodeDataSlotPrefix(2, middle()),
@@ -113,7 +114,7 @@ export function buildRandomRegionSpans(seed: number, regionCount: number): KeySp
     const pick = rng.int(0, 10);
     const tableId = rng.int(1, 7);
     if (pick < 7) {
-      pushSplit(encodeDataSlotPrefix(tableId, rng.int(1, 0xffff)));
+      pushSplit(encodeDataSlotPrefix(tableId, rng.int(1, HASH_SLOTS)));
     } else if (pick === 7) {
       pushSplit(encodeDataTableSpan(tableId).startKey);
     } else {
@@ -1153,7 +1154,7 @@ export class InMemTxnHandle implements TxnHandle, EpochHolder {
       const candidate = this.client.allocateNextRowid(tableId);
       if (!table) return candidate;
       // 既に取引内で明示挿入された rowid と衝突しないか確認
-      const slot = slot16Of({ tag: "int", value: candidate }, "BINARY");
+      const slot = hashSlotOf({ tag: "int", value: candidate }, "BINARY");
       const dataKey = encodeDataRowKey(tableId, slot, [{ tag: "int", value: candidate }]);
       const existing = await this.getPoint(dataKey);
       if (existing === null) return candidate;

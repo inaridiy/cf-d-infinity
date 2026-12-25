@@ -56,7 +56,7 @@ function regionSpans(layout: Layout, tables: number) {
   if (layout === "dgu") return spansFromCuts(index);
   const ids = Array.from({ length: tables }, (_, i) => i + 1);
   // slot の頭の後ろに、鍵の値の途中までのバイトを足したキー。その slot の行は、鍵の符号がこれより小さいか大きいかで両側に分かれる。
-  const inside = layout === "mid" ? ids.flatMap((t) => [0x4000, 0xc000].map((slot) => concatBytes([encodeDataSlotPrefix(t, slot), Uint8Array.of(0x04, 0x04)]))) : [];
+  const inside = layout === "mid" ? ids.flatMap((t) => [16, 48].map((slot) => concatBytes([encodeDataSlotPrefix(t, slot), Uint8Array.of(0x04, 0x04)]))) : [];
   return spansFromCuts([...tableSlotCuts(ids, 2), ...inside, ...index]);
 }
 

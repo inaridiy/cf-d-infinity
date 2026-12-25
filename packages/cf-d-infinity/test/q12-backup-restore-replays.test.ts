@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
 import { tilesKeySpace } from "../src/backup/backup";
 import { decodeManifest, hexToBytes, manifestKey, type BackupManifest } from "../src/backup/format";
 import type { RestoreServices } from "../src/backup/restore";
-import { compareBytes, encodeDataRowKey, slot16Of } from "../src/codec/key";
+import { compareBytes, encodeDataRowKey, hashSlotOf } from "../src/codec/key";
 import { DatabaseRestoringError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
@@ -35,7 +35,7 @@ const ints = (rows: readonly (readonly SqlValue[])[]) => rows.map((r) => r.map((
 function regionOf(c: Cluster, id: number): string {
   const t = c.meta.getCatalog().tablesByFoldedName.get("t")!;
   const v = sqlInt(BigInt(id));
-  const key = encodeDataRowKey(t.tableId, slot16Of(v), [v]);
+  const key = encodeDataRowKey(t.tableId, hashSlotOf(v), [v]);
   return c.meta.routes().find((d) => compareBytes(key, d.span.startKey) >= 0 && compareBytes(key, d.span.endKey) < 0)!.regionId;
 }
 /** Region ごとに、そこへ置かれる行の id を 1 つずつ選ぶ。 */

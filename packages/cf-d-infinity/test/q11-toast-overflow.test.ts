@@ -7,7 +7,7 @@ import type { CoprocessorPlanBase, TxnClient } from "../src/contracts/phase1";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import { fromRows } from "../src/batch";
 import { encodeDataKeyForPk } from "../src/codec/index-entry";
-import { bytesToHex, decodeDataKeyHeader, encodeDataRowKey, encodeDataSlotPrefix, encodeOverflowChunkKey, slot16Of } from "../src/codec/key";
+import { bytesToHex, decodeDataKeyHeader, encodeDataRowKey, encodeDataSlotPrefix, encodeOverflowChunkKey, hashSlotOf } from "../src/codec/key";
 import { decodeRawRow, isToastPointer, type ToastPointer } from "../src/codec/row";
 import { ResourceLimitError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
@@ -321,9 +321,9 @@ describe("DINF-R3b TOAST オラクル", () => {
         (async () => {
           const sql = new SqlEngine(c.client);
           await sql.run("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
-          const s1 = slot16Of(sqlInt(1n));
+          const s1 = hashSlotOf(sqlInt(1n));
           let dstId = 2n;
-          while (slot16Of(sqlInt(dstId)) === s1) dstId++;
+          while (hashSlotOf(sqlInt(dstId)) === s1) dstId++;
 
           const body = "P".repeat(800_000);
           await sql.run("INSERT INTO t VALUES (1, ?)", [sqlText(body)]);
@@ -331,7 +331,7 @@ describe("DINF-R3b TOAST オラクル", () => {
 
           // 同じ slot の中で主キーを変える。チャンクは古い行のキーの下にあるので、slot が同じでも移す。
           let sameSlotId = 2n;
-          while (slot16Of(sqlInt(sameSlotId)) !== s1) sameSlotId++;
+          while (hashSlotOf(sqlInt(sameSlotId)) !== s1) sameSlotId++;
           await sql.run("UPDATE t SET id = ? WHERE id = 1", [sqlInt(sameSlotId)]);
           expect(liveOverflowCount(c)).toBe(2);
           expect((await sql.run("SELECT id, body FROM t")).rows).toEqual([[sqlInt(sameSlotId), sqlText(body)]]);
@@ -478,7 +478,7 @@ describe("DINF-R3b TOAST オラクル", () => {
 
           // WAL 破棄後に Split を実行 -> 子 Region は R2 の .sst (DSP2) のみから 3.89 MB 行を水和する
           const tableId = c.meta.getCatalog().tablesByFoldedName.get("docs")!.tableId;
-          const cut = encodeDataSlotPrefix(tableId, 0x8000, 0);
+          const cut = encodeDataSlotPrefix(tableId, 32, 0);
           await c.splitter().splitRegion("r0", cut, "post-gc-sst-only-split");
           expect(c.meta.routes().length).toBe(2);
 

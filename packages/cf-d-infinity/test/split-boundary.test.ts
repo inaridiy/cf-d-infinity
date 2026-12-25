@@ -20,6 +20,7 @@ import { decodeManifest, manifestKey, type BackupManifest } from "../src/backup/
 import { planRestoreLayout } from "../src/backup/restore";
 import { encodeDataKeyForPk } from "../src/codec/index-entry";
 import {
+  DATA_KEY_HEADER_LEN,
   bytesToHex,
   compareBytes,
   concatBytes,
@@ -69,21 +70,21 @@ function toast(table: number, slot: number, pk: number, chunks: number, chunkByt
 const SHAPES: Record<string, Shape> = {
   // 行の本体は合わせて 20 KiB ほど。大きさのほとんどは、3 行の TOAST にある。
   "小さい行が多数と、大きい TOAST の行が少数": (rng) => [
-    ...Array.from({ length: 200 }, (_, i) => row(1, i * 300 + rng.int(0, 200), i, rng.int(60, 140))),
-    ...[20, 90, 160].flatMap((i, n) => [row(1, i * 300, 10_000 + n, 100), ...toast(1, i * 300, 10_000 + n, rng.int(18, 30), 4 * KIB)]),
+    ...Array.from({ length: 200 }, (_, i) => row(1, i, i, rng.int(60, 140))),
+    ...[20, 90, 160].flatMap((i, n) => [row(1, i, 10_000 + n, 100), ...toast(1, i, 10_000 + n, rng.int(18, 30), 4 * KIB)]),
   ],
   // 複合主キーの先頭の列が同じ行は、同じ slot に入る。その slot が Region のほとんどを占める。
   "1 つの slot に偏った表": (rng) => [
-    ...Array.from({ length: 160 }, (_, i) => row(1, 4242, i, rng.int(1_200, 2_400))),
-    ...Array.from({ length: 20 }, (_, i) => row(1, i < 10 ? 100 + i : 60_000 + i, 1_000 + i, 50)),
+    ...Array.from({ length: 160 }, (_, i) => row(1, 142, i, rng.int(1_200, 2_400))),
+    ...Array.from({ length: 20 }, (_, i) => row(1, i < 10 ? 100 + i : 200 + i, 1_000 + i, 50)),
   ],
   "多数の表と索引": (rng) => [
     ...Array.from({ length: 6 }, (_, t) => t + 1).flatMap((table) => [
-      ...Array.from({ length: 50 }, (_, i) => row(table, rng.int(0, 65_536), i, rng.int(200, 900))),
+      ...Array.from({ length: 50 }, (_, i) => row(table, rng.int(0, 256), i, rng.int(200, 900))),
       ...Array.from({ length: 30 }, (_, i) => put(encodeGlobalIndexKey(table, 1, [sqlInt(i)], [sqlInt(i)]), rng.int(4, 40))),
     ]),
   ],
-  "1 つの slot だけ": (rng) => Array.from({ length: 150 }, (_, i) => row(1, 777, i, rng.int(600, 1_800))),
+  "1 つの slot だけ": (rng) => Array.from({ length: 150 }, (_, i) => row(1, 77, i, rng.int(600, 1_800))),
   // 1 行とその TOAST。行とチャンクの間にも、チャンクの間にも境目を置けないので、分かれない。
   "TOAST を持つ 1 行だけ": (rng) => [row(1, 9, 1, 300), ...toast(1, 9, 1, rng.int(40, 60), 3 * KIB)],
   // 1 つの slot に、TOAST を持つ行がいくつか。境目は行の頭にしか置けない。
@@ -94,7 +95,7 @@ const SHAPES: Record<string, Shape> = {
 /** 境目にしてよい「slot の頭」か。`d/` の外のキーは、どこでも同じ扱い。 */
 function isSlotStart(key: Uint8Array): boolean {
   const h = decodeDataKeyHeader(key);
-  return !h || (key.length === 11 && h.kind === 0);
+  return !h || (key.length === DATA_KEY_HEADER_LEN && h.kind === 0);
 }
 
 async function splitAll(seed: number, shape: Shape) {
@@ -140,7 +141,7 @@ async function splitAll(seed: number, shape: Shape) {
       const anyKey = mine.some((e) => !isOverflowKey(e.key) && balanced(e.key, TOLERANCE));
       const starts = mine.map((e) => {
         const h = decodeDataKeyHeader(e.key);
-        return h ? encodeDataSlotPrefix(h.tableId, h.slot16) : e.key;
+        return h ? encodeDataSlotPrefix(h.tableId, h.slot) : e.key;
       });
       const slotStart = starts.some((k) => compareBytes(k, span.startKey) > 0 && balanced(k, TOLERANCE));
       const label = `seed ${seed} region ${id} depth ${depth} size ${size} left ${left}`;

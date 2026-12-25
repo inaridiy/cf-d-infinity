@@ -512,7 +512,7 @@ export type PhysicalPlan =
       readonly kind: "table_scan";
       readonly table: TableSchema;
       readonly spans: readonly KeySpan[];
-      /** spans が `d|slot16|tableId|0` まで固定済みなら true、広域 `d/` 走査なら false。 */
+      /** spans が `d|tableId|slot|0` まで固定済みなら true、広域 `d/` 走査なら false。 */
       readonly exactHeaderMatched: boolean;
       /** 先頭から等値か IN で決まっている主キーの列の数 (範囲の列は数えない)。 */
       readonly eqCols?: number;

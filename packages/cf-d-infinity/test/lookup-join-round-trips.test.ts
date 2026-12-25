@@ -22,7 +22,7 @@ const hex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const LAYOUTS: Record<string, string[]> = {
   "1R": ["00", "ff"],
   "d/g/u 分離": ["00", "6400000002", "67", "75", "ff"],
-  "papers 分割": ["00", "64000000018000", "6400000002", "67", "75", "ff"],
+  "papers 分割": ["00", "640000000120", "6400000002", "67", "75", "ff"],
 };
 const DDL = [
   "CREATE TABLE papers (id TEXT NOT NULL PRIMARY KEY, owner_id TEXT NOT NULL, abstract TEXT, deleted_at TEXT)",

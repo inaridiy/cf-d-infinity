@@ -12,7 +12,7 @@
 // - 明示値と自動採番の 1PC INSERT: Region 2 (get, commit1pc)。自動採番の空きの確認と主キーの検査は同じ get を使う。
 
 import { expect, it } from "vitest";
-import { encodeDataRowKey, slot16Of } from "../src/codec/key";
+import { encodeDataRowKey, hashSlotOf } from "../src/codec/key";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
@@ -26,7 +26,7 @@ type Cluster = SimCluster<V2CoprocessorPlan>;
 function ownerOf(c: Cluster, id: bigint) {
   const t = c.meta.getCatalog().tablesByFoldedName.get("t")!;
   const v = sqlInt(id);
-  const key = encodeDataRowKey(t.tableId, slot16Of(v), [v]);
+  const key = encodeDataRowKey(t.tableId, hashSlotOf(v), [v]);
   return c.meta.routes().find((r) => keyIn(r.span, key))!.regionId;
 }
 

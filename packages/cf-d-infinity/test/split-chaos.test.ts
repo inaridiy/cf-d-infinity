@@ -297,7 +297,7 @@ async function chaos(seed: number, opts: { faults?: Faults; transfers?: number; 
   // 最初に各名前空間の境目と送金表 accounts (tableId 1) の slot16 の中央を切り、その後は最も行の多い Region を
   // 中央のキーで割る (実際の自動分割と同じ選び方)。d/ は表ごとの区間なので、表の中を切らないと accounts は分かれない。
   const forced = [
-    encodeDataSlotPrefix(1, 0x8000),
+    encodeDataSlotPrefix(1, 32),
     Uint8Array.of(KEY_PREFIX_UNIQUE_INDEX),
     Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX),
   ];

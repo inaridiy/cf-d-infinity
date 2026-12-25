@@ -16,7 +16,7 @@ import {
   encodeGlobalIndexKey,
   encodeLocalIndexKey,
   encodeUniqueIndexKey,
-  slot16Of,
+  hashSlotOf,
 } from "../src/codec/key";
 import { encodeRow } from "../src/codec/row";
 import type { ColumnSchema, IndexSchema, IndexKind, RowidMode, TableSchema } from "../src/contracts/phase1";
@@ -95,7 +95,7 @@ function expected(table: TableSchema, index: IndexSchema, slots: readonly SqlVal
     table.pkColumns.map((c) => c.collation),
   ] as const;
   if (index.kind === "local") {
-    const slot = slot16Of(pv[0]!, table.pkColumns[0]!.collation);
+    const slot = hashSlotOf(pv[0]!, table.pkColumns[0]!.collation);
     return { key: encodeLocalIndexKey(7, slot, index.indexId, ...tail), value: encodeRow(iv) };
   }
   if (index.kind === "global") return { key: encodeGlobalIndexKey(7, index.indexId, ...tail), value: encodeRow(iv) };
@@ -148,7 +148,7 @@ describe.each(Object.entries(tables))("%s", (_name, table) => {
       const pv = table.pkColumns.map((c) => slots[c.slotIndex]!);
       const dataKey = encodeDataRowKey(
         7,
-        slot16Of(pv[0]!, table.pkColumns[0]!.collation),
+        hashSlotOf(pv[0]!, table.pkColumns[0]!.collation),
         pv,
         table.pkColumns.map((c) => c.dir),
         table.pkColumns.map((c) => c.collation),

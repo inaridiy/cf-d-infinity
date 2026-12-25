@@ -700,9 +700,9 @@ describe("触れた Region の数だけに比例する取引", () => {
     try {
       const engine = new SqlEngine(c.client);
       await engine.run("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
-      await engine.run(`INSERT INTO t VALUES ${Array.from({ length: 40 }, (_, i) => `(${i + 1}, 0)`).join(", ")}`);
+      await engine.run(`INSERT INTO t VALUES ${Array.from({ length: 120 }, (_, i) => `(${i + 1}, 0)`).join(", ")}`);
       const touched = new Set<string>();
-      for (let id = 1; id <= 40; id++) {
+      for (let id = 1; id <= 120; id++) {
         for (const sql of ["SELECT v FROM t WHERE id = ?", "UPDATE t SET v = v + 1 WHERE id = ?"]) {
           const count = counter(c);
           await engine.run(sql, [sqlInt(BigInt(id))]);
@@ -713,7 +713,7 @@ describe("触れた Region の数だけに比例する取引", () => {
         }
       }
       expect(touched.size).toBe(8);
-      expect((await engine.run("SELECT sum(v), count(*) FROM t")).rows).toEqual([[sqlInt(40n), sqlInt(40n)]]);
+      expect((await engine.run("SELECT sum(v), count(*) FROM t")).rows).toEqual([[sqlInt(120n), sqlInt(120n)]]);
     } finally {
       c.close();
     }

@@ -86,7 +86,7 @@ export async function scanRegionStats(rpc: RegionRpc, regionId: string, opts: Sc
   if (opts.faults?.splitAtFirstKey && first) {
     // 故障スイッチ: 最初のキーのある slot の頭で分ける。左の子が空になり、右の子が親の全てを持つ。
     const h = decodeDataKeyHeader(first.key);
-    const edge = h ? encodeDataSlotPrefix(h.tableId, h.slot16) : first.key;
+    const edge = h ? encodeDataSlotPrefix(h.tableId, h.slot) : first.key;
     suggestedSplitKey = compareBytes(edge, size.span.startKey) > 0 ? edge : compareBytes(first.key, size.span.startKey) > 0 ? first.key : null;
   } else
     suggestedSplitKey =

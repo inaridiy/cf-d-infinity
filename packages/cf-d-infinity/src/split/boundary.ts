@@ -77,9 +77,9 @@ export function nearestBoundary(marks: readonly BoundaryMark[], target: Boundary
       offer({ key: m.key, before: m.before, slotStart: true });
       continue;
     }
-    if (h.tableId !== table || h.slot16 !== slot) {
+    if (h.tableId !== table || h.slot !== slot) {
       table = h.tableId;
-      slot = h.slot16;
+      slot = h.slot;
       offer({ key: encodeDataSlotPrefix(table, slot), before: m.before, slotStart: true });
     }
     // チャンクの目印は、その行の頭に切り下げる。位置は、その行の最初の目印の位置 (行そのものの目印が無ければ、最初のチャンク)。

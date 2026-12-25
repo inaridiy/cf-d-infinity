@@ -479,7 +479,7 @@ async function chaos(seedNo: number, mode: Mode, faults?: Faults) {
         }
       };
       const splitter = async () => {
-        for (const at of [0x8000, 0x4000, 0xc000]) {
+        for (const at of [32, 16, 48]) {
           await sleep(c.rt, rng.int(10, 80));
           const key = encodeDataSlotPrefix(1, at);
           const parent = c.meta.routes().findLast((r) => Buffer.compare(r.span.startKey, key) < 0)!;

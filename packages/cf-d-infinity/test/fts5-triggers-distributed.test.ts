@@ -108,7 +108,7 @@ async function chaos(seed: number, faults?: Faults) {
   const forced = [
     encodeFtsStatsKey(F, 7),
     concatBytes([encodeFtsHeader(F, FTS_SUBKIND_POSTING), encodeFtsTermBytes(utf8.encode("w2"), false)]),
-    encodeDataSlotPrefix(T, 0x8000),
+    encodeDataSlotPrefix(T, 32),
     encodeFtsHeader(F, FTS_SUBKIND_DOCLEN),
   ];
   const nextCut = () => {

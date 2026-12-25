@@ -167,7 +167,7 @@ async function run(seed: number, faults?: Faults) {
         await sleep(c.rt, rng.int(10, 40));
         const tableId = rng.pick([1, 2]);
         const routes = c.meta.routes();
-        const slot = rng.int(1, 256) * 256;
+        const slot = rng.int(1, 64);
         const key = encodeDataSlotPrefix(tableId, slot);
         const parent = routes.find((r) => compareBytes(r.span.startKey, key) < 0 && compareBytes(key, r.span.endKey) < 0);
         if (!parent) continue;

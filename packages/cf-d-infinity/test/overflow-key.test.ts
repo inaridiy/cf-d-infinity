@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  DATA_KEY_HEADER_LEN,
   compareBytes,
   concatBytes,
   encodeDataRowKey,
@@ -59,7 +60,7 @@ describe("TOAST のチャンクのキー", () => {
     for (let round = 0; round < 3_000; round++) {
       const columns = rng.int(1, 4);
       const dirs: SortDirection[] = Array.from({ length: columns }, () => (rng.bool(0.3) ? "DESC" : "ASC"));
-      const slot = rng.int(0, 256) * 256;
+      const slot = rng.int(0, 64);
       const key = (values: SqlValue[]) => encodeDataRowKey(1, slot, values, dirs);
       const rows = Array.from({ length: 4 }, () => key(Array.from({ length: columns }, () => randomValue(rng)))).sort(compareBytes);
       for (const [i, rowKey] of rows.entries()) {
@@ -91,14 +92,14 @@ describe("TOAST のチャンクのキー", () => {
         expect(hex(rowStartOf(nextKeyAfter(rowKey), columns))).toBe(hex(rowKey));
         expect(hex(rowStartOf(concatBytes([rowKey, encodeKeyTuple([randomValue(rng)])]), columns))).toBe(hex(rowKey));
         // 値が揃う前で終わるキーは、行の途中ではない。
-        const partial = rowKey.subarray(0, 11 + rng.int(0, rowKey.length - 11));
+        const partial = rowKey.subarray(0, DATA_KEY_HEADER_LEN + rng.int(0, rowKey.length - DATA_KEY_HEADER_LEN));
         if (skipAll(partial) < columns) expect(rowStartOf(partial, columns)).toBe(partial);
       }
     }
   });
 
   it("印の位置がたまたま 0x80 の行のキーは、チャンクのキーではない", () => {
-    // 主キーの BLOB の 21 バイト手前が 0x80。
+    // 主キーの BLOB の、キーの末尾から 21 バイト手前が 0x80。
     for (const body of [new Uint8Array(40).fill(0x80), Uint8Array.from({ length: 40 }, (_, i) => (i === 21 ? 0x80 : 0x41))]) {
       const rowKey = encodeDataRowKey(1, 0, [sqlBlob(body)]);
       expect(rowKey[rowKey.length - 21]).toBe(0x80);
@@ -113,10 +114,10 @@ describe("TOAST のチャンクのキー", () => {
   it("行データでないキーは、チャンクのキーではなく、切り下げもしない", () => {
     const blob = new Uint8Array(16).fill(0x80);
     const others = [
-      encodeDataSlotPrefix(1, 256),
-      encodeLocalIndexKey(1, 256, 7, [sqlText("a")], [sqlInt(1)]),
+      encodeDataSlotPrefix(1, 25),
+      encodeLocalIndexKey(1, 25, 7, [sqlText("a")], [sqlInt(1)]),
       // ローカル索引の項目の後ろに、チャンクと同じ形のバイトが続いても、行データではない。
-      concatBytes([encodeLocalIndexKey(1, 256, 7, [sqlText("a")], [sqlInt(1)]), Uint8Array.of(0x80), blob, new Uint8Array(4)]),
+      concatBytes([encodeLocalIndexKey(1, 25, 7, [sqlText("a")], [sqlInt(1)]), Uint8Array.of(0x80), blob, new Uint8Array(4)]),
       encodeGlobalIndexKey(1, 7, [sqlText("a")], [sqlInt(1)]),
       Uint8Array.of(0x67),
       new Uint8Array(0),
@@ -146,7 +147,7 @@ describe("TOAST のチャンクのキー", () => {
 /** 行データのキーの、読める値の数。 */
 function skipAll(key: Uint8Array): number {
   let n = 0;
-  for (let at = 11; at < key.length; n++) {
+  for (let at: number = DATA_KEY_HEADER_LEN; at < key.length; n++) {
     at = skipKeyValue(key, at);
     if (at < 0) break;
   }

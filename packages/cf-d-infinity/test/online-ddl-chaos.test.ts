@@ -146,7 +146,7 @@ async function chaos(seed: number, opts: { faults?: Faults; cycles?: number; fea
   const splitter = () =>
     guard("splitter", async () => {
       // 最初に表 t と g/ の中を切り、その後は最も行の多い Region を中央のキーで割る。DDL が終わるまで割り続ける。
-      const forced = [encodeDataSlotPrefix(2, 0x8000), Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX), encodeDataTableSpan(2).startKey];
+      const forced = [encodeDataSlotPrefix(2, 32), Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX), encodeDataTableSpan(2).startKey];
       while (!ddlDone && c.meta.routes().length < 14) {
         await sleep(c.rt, rng.int(20, 90));
         const key = forced.shift();

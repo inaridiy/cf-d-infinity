@@ -12,7 +12,7 @@
 import { serialize } from "node:v8";
 import { describe, expect, it } from "vitest";
 import { toRows } from "../src/batch";
-import { compareBytes, encodeDataRowKey, encodeDataSlotPrefix, encodeDataTableSpan, slot16Of } from "../src/codec/key";
+import { compareBytes, encodeDataRowKey, encodeDataSlotPrefix, encodeDataTableSpan, hashSlotOf } from "../src/codec/key";
 import type { CoprocessorExecResult, KeySpan } from "../src/contracts/phase1";
 import { ResourceLimitError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
@@ -114,7 +114,7 @@ async function planOf(c: Cluster, sql: string) {
 }
 const rowKey = (c: Cluster, id: number) => {
   const v = sqlInt(BigInt(id));
-  return encodeDataRowKey(c.meta.getCatalog().tablesByFoldedName.get("t")!.tableId, slot16Of(v), [v]);
+  return encodeDataRowKey(c.meta.getCatalog().tablesByFoldedName.get("t")!.tableId, hashSlotOf(v), [v]);
 };
 
 const SCAN = "SELECT * FROM t";
@@ -253,7 +253,7 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
   // 返したキーだけで窓を調べたことにすると、続きのキーの窓は誰も調べない。取引の開始前に OK を返した確定を見落とす。
   it("応答が途中で切れても、続きのキーの不確実性窓を調べ残さず、開始前に終わった確定を必ず読む", async () => {
     const at = (slot: number) => encodeDataSlotPrefix(1, slot);
-    const keys = Array.from({ length: 6 }, (_, i) => at(0x9000 + i));
+    const keys = Array.from({ length: 6 }, (_, i) => at(36 + i));
     // 最後のキーだけ、最初と最後、全部を、1 つずつ別の取引で書き換える。small なら値が縮むので、読み直した応答は、窓を調べた
     // ときの応答より先のキーまで届く。
     for (const [changed, small] of [[[5], false], [[0, 5], true], [[0, 1, 2, 3, 4, 5], true], [[0, 1, 2, 3, 4, 5], false]] as const) {
@@ -287,7 +287,7 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
     try {
       const { e } = await payloads(c, 8, text(300_000));
       // TOAST 化で SQL 本体行が小さくなった後も、300 KB 生 KV 値に対する batchGet の 1 MiB 分割と予約遮断を直接検証する。
-      const keys = Array.from({ length: 8 }, (_, i) => encodeDataSlotPrefix(99, 0x9000 + i));
+      const keys = Array.from({ length: 8 }, (_, i) => encodeDataSlotPrefix(99, 36 + i));
       const bigVal = new Uint8Array(300_005).fill(7);
       await c.run((async () => {
         for (const k of keys) {
@@ -313,7 +313,7 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
       expect(read(keys.slice(5))).toMatchObject({ status: "blocked_by_intent" });
       region.finalize2pc({ txId: "blocker", decision: "abort" });
       // 行のないキーも 1 件として数え、値の位置は尋ねたキーの位置とずれない。
-      const missing = encodeDataSlotPrefix(99, 0x9fff);
+      const missing = encodeDataSlotPrefix(99, 60);
       const mixed = read([missing, keys[0]!, missing, keys[1]!]);
       expect(mixed.status === "ok" && mixed.value.map((v) => v && v.length > 300_000)).toEqual([null, true, null, true]);
       expect(read([])).toMatchObject({ status: "ok", value: [] });
@@ -329,7 +329,7 @@ describe("[MF-3-1] 行が大きくても、1 つの Region に集まっていて
   it("予約を見ない故障 (readThroughIntent) の下でも、batchGet は少なくとも 1 件を返して必ず先へ進む", async () => {
     const c = cluster({ faults: { readThroughIntent: true } });
     try {
-      const keys = Array.from({ length: 8 }, (_, i) => encodeDataSlotPrefix(99, 0x9000 + i));
+      const keys = Array.from({ length: 8 }, (_, i) => encodeDataSlotPrefix(99, 36 + i));
       const bigVal = new Uint8Array(300_005).fill(7);
       await c.run((async () => {
         for (const k of keys) {
@@ -631,7 +631,7 @@ describe("[MF-3-2] R2 の回収は、消すものがないのに LIST を繰り�
     const c = cluster({ sstLeaseMs: 10 });
     try {
       await table(c);
-      await c.run(c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 0x8000), "s"));
+      await c.run(c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 32), "s"));
       await c.rt.advanceBy(1_000);
       await drain(c);
       await seedGhosts(c, "s-L", 300);
@@ -665,7 +665,7 @@ describe("[MF-3-2] R2 の回収は、消すものがないのに LIST を繰り�
       expect(busy).toEqual({ deleted: 0, empty: false, hasMore: false });
       const exact = await gcRegionR2Objects(c.r2, "r0", async () => c.region("r0").r2Retention(), undefined, 7);
       expect(exact).toEqual({ deleted: 7, empty: false, hasMore: false });
-      await c.run(c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 0x8000), "s"));
+      await c.run(c.splitter().splitRegion("r0", encodeDataSlotPrefix(1, 32), "s"));
       await c.rt.advanceBy(1_000);
       await seedGhosts(c, "s-L", 500);
       const before = c.r2.counts.list;
@@ -700,7 +700,7 @@ describe("[MF-3-2] R2 の回収は、消すものがないのに LIST を繰り�
       expect(expected).toHaveLength(64);
 
       const retired: string[] = [];
-      for (const [parts, slot] of [[2, 0x8000], [4, 0x4000], [8, 0x2000]] as const)
+      for (const [parts, slot] of [[2, 32], [4, 16], [8, 8]] as const)
         for (let i = 1; i < parts; i += 2) {
           const cut = encodeDataSlotPrefix(1, i * slot);
           const owner = c.meta.routes().find((r) => clip([{ startKey: cut, endKey: span.endKey }], r.span)[0]?.startKey === cut)!.regionId;

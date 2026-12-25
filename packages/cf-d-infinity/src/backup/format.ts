@@ -14,7 +14,7 @@ import type { HlcBytes } from "../hlc";
 import { deserialize, serialize, type CatalogState } from "../meta/meta-kernel";
 
 /** 目録の形式の版。知らない版の目録からは復元しない。 */
-export const BACKUP_FORMAT = 1;
+export const BACKUP_FORMAT = 2;
 /** バックアップの名前。R2 のキーと Region の名前の一部になる。 */
 export const BACKUP_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 

@@ -21,6 +21,7 @@ import {
   SnapshotTooOldError,
   SqlError,
   StaleSchemaError,
+  StorageLayoutError,
   UnsupportedError,
 } from "../errors";
 import { ClockSkewError } from "../hlc";
@@ -105,6 +106,9 @@ export function decodeKernelError(w: KernelWireError): Error {
       break;
     case "DatabaseRestoringError":
       e = new DatabaseRestoringError(str("backupId"));
+      break;
+    case "StorageLayoutError":
+      e = new StorageLayoutError(num("written"), num("supported"));
       break;
     case "SqlError":
       e = new SqlError("", str("code") || "SQLITE_ERROR");

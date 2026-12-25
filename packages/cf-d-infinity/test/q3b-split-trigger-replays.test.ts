@@ -7,7 +7,7 @@
 // (例外や再現の失敗は、欠陥を見つけたことにしない)。
 
 import { describe, expect, it } from "vitest";
-import { decodeDataKeyHeader } from "../src/codec/key";
+import { DATA_KEY_HEADER_LEN, decodeDataKeyHeader, hashSlotOf } from "../src/codec/key";
 import { ConflictError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
@@ -245,7 +245,7 @@ describe("Q3b: 分割キーは slot の境に置く", () => {
       const suggested = (await scanRegionStats(c.rpc, "r0")).suggestedSplitKey!;
       expect(insideSlot(suggested, t)).toBe(false);
       expect(decodeDataKeyHeader(suggested)).toMatchObject({ tableId: t, kind: 0 });
-      expect(suggested).toHaveLength(11);
+      expect(suggested).toHaveLength(DATA_KEY_HEADER_LEN);
       await drive(c, 120_000, { maintain: true, stepMs: 2_000 });
       expect(routes(c).length).toBeGreaterThanOrEqual(4);
       expect(midSlot(c, t)).toEqual([]);
@@ -264,7 +264,15 @@ describe("Q3b: 分割キーは slot の境に置く", () => {
       // 小さい行 60 個 (合わせて 6 KiB ほど) と、TOAST に出る大きい行 6 個 (それぞれ 100 KiB)。
       await engine.execute("CREATE TABLE doc (id INTEGER PRIMARY KEY, body BLOB)");
       for (let i = 1; i <= 60; i++) await engine.execute("INSERT INTO doc (id, body) VALUES (?, ?)", [sqlInt(i), sqlBlob(blob(100, i))]);
-      for (let i = 1; i <= 6; i++) await engine.execute("INSERT INTO doc (id, body) VALUES (?, ?)", [sqlInt(1_000 + i), sqlBlob(blob(100 * KIB, i))]);
+      // 大きい行は、別々の slot に入る id を選ぶ (同じ slot に 2 つ入ると、その slot の途中でしか分けられない)。
+      const used = new Set<number>();
+      const bigIds: number[] = [];
+      for (let id = 1_001; bigIds.length < 6; id++) {
+        const slot = hashSlotOf(sqlInt(id));
+        if (!used.has(slot)) bigIds.push(id);
+        used.add(slot);
+      }
+      for (const [i, id] of bigIds.entries()) await engine.execute("INSERT INTO doc (id, body) VALUES (?, ?)", [sqlInt(id), sqlBlob(blob(100 * KIB, i + 1))]);
       const before = await scanRegionStats(c.rpc, "r0");
       expect(before.overflowBytes).toBeGreaterThan(20 * before.liveBytes);
       const t = await tableId(c, "doc");

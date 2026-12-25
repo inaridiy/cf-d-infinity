@@ -46,10 +46,13 @@ All data lives in one ordered key space, encoded so that byte order equals SQLit
 SQLite. There are three prefixes:
 
 - `d | tableId | slot | kind | primary key`: rows. `slot` comes from a hash of the primary key's first column. It spreads
-  sequential keys over the table's range, so that inserts do not all land on the last Region. A table has 256 slots
-  (`hashSlots` in the catalog; the field in the key keeps 16 bits, and the slots are 256 apart). Inside one slot the rows
+  sequential keys over the table's range, so that inserts do not all land on the last Region. Every table has 64 slots
+  (`HASH_SLOTS`; the slot is one byte of the key). Inside one slot the rows
   are in primary-key order, so a range, the order, or the `max()` of the primary key is read by seeking in every slot and
-  merging: about 256 rows plus the rows returned, whatever the size of the table. A Region merges its own slots, and the
+  merging: about 64 rows plus the rows returned, whatever the size of the table. The number is a trade: such a read costs
+  one seek per slot (measured at 16, 64 and 256 slots: 0.4–0.9 ms, 0.9–1.7 ms and 2.6–4.1 ms on the simulator, and as
+  many spans in the read set), while more slots keep the borders of Regions on slot starts for longer (up to about 64 ×
+  144–256 MiB per table with the default split threshold). A Region merges its own slots, and the
   Worker merges the Regions. A scan without `ORDER BY`
   returns rows in slot order, not in rowid order. The same holds for the rows that
   `group_concat` or `json_group_array` collects: give the aggregate an `ORDER BY`, or read from an ordered subquery. An index whose first column is the primary key's first
@@ -68,6 +71,12 @@ older versions in `undo`, and every committed batch in a WAL ordered by a per-Re
 versions are kept for at least 120 seconds (`OLTP_RETENTION_MS`). After that they are garbage-collected unless a
 snapshot pin or an index backfill still needs them. A read below the collected horizon fails with `SnapshotTooOldError`
 instead of returning a wrong answer.
+
+The layout has a number (`STORAGE_LAYOUT`, now 2). The metadata object writes it when the database is created and
+checks it every time it starts. A database written by a build with another layout, or by a build from before the number
+existed, is refused with `StorageLayoutError` (`this database was written with storage layout 1; this version reads layout
+2 only`) before anything is read: nothing is converted in place. Backups carry their own format number and are refused the
+same way. To move data across a layout change, read it out through SQL with the old build and load it into a new prefix.
 
 A fresh deployment starts with a single Region, `r0`, covering the whole key space (`00` to `ff`). `DINF_INITIAL_ROUTES`
 can pre-split the key space on first initialization (parsed only when `DinfMeta`'s catalog is empty; a JSON array of

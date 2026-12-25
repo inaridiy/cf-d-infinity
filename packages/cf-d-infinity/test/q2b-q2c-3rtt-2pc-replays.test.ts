@@ -14,10 +14,12 @@ import { SW_TX_PREFIX } from "../src/txn/fan-out";
 import { TxDO, type TxRpc } from "../src/txn/txdo";
 import { DistributedTxnClient } from "../src/txn/txn-client";
 import { sqlInt, sqlText } from "../src/value";
+import { simSlot } from "./sim/region-cuts";
 import { SimCluster, success, type Faults } from "./sim/sim-cluster";
 import { SqliteBackend } from "./sim/sqlite-backend";
 
-const keyOf = (slot16: number, id = 1) => encodeDataRowKey(1, slot16, [sqlInt(BigInt(id))]);
+// 位置 (0..65535) を slot に縮める。位置も鍵に入れるので、同じ slot に入る位置どうしでも別のキーになる。
+const keyOf = (position: number, id = 1) => encodeDataRowKey(1, simSlot(position), [sqlInt(BigInt(position)), sqlInt(BigInt(id))]);
 const put = (key: Uint8Array, tag: number) => ({ kind: "put" as const, key, value: Uint8Array.of(tag) });
 const point = (key: Uint8Array) => ({ startKey: key, endKey: nextKeyAfter(key) });
 

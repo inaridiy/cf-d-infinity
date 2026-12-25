@@ -1,12 +1,11 @@
 // 主キーの順に読む (規則 2 オラクル、I6)。乱択の検査は test/cost-oracle.test.ts と test/tie-order.test.ts。
 //
-// 行は `d | 表 | slot | 主キー` に並ぶ。新しい表の slot は 256 個で、1 つの slot の中は主キーの順なので、
+// 行は `d | 表 | slot | 主キー` に並ぶ。表の slot は 64 個で、1 つの slot の中は主キーの順なので、
 // - 主キーの範囲は、同じ範囲を slot の数だけ並べた区間を読む (当たる行だけを読む)
 // - 主キーの順の上位 n 件と max / min は、Region の中で slot ごとに頭出しして併合する (slot の数 + n 行ほどを読む)
 // どちらも読む行が表の大きさに依らない。読取集合には、答えを決めた範囲だけが入る。
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { MAX_HASH_SLOTS } from "../src/codec/key";
 import { ConflictError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
@@ -21,12 +20,11 @@ import { inserts } from "./cost/fixture";
 const ROWS = 3_000;
 /** 小さい表の行数。 */
 const FEW = 40;
-/** p: id は 10 おき (10, 20, …) と 5。m: 複合の主キー。old: slot が 65,536 個の、前の版の配置の表。 */
+/** p: id は 10 おき (10, 20, …) と 5。m: 複合の主キー。few: 小さい表。 */
 const DDL = [
   "CREATE TABLE marks (id INTEGER PRIMARY KEY)",
   "CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT, g INT)",
   "CREATE TABLE m (owner INT, seq INT, v TEXT, PRIMARY KEY (owner, seq)) WITHOUT ROWID",
-  "CREATE TABLE old (id INTEGER PRIMARY KEY, name TEXT)",
   "CREATE TABLE few (id INTEGER PRIMARY KEY, name TEXT)",
 ];
 const LOAD = [
@@ -34,7 +32,6 @@ const LOAD = [
   // abs(g) が誤りになる行。主キーはいちばん小さい。
   "INSERT INTO p VALUES (5, 'min', -9223372036854775808)",
   ...inserts("m", ROWS, (i) => `(${i % 10}, ${i * 10}, 'v${i}')`),
-  ...inserts("old", 600, (i) => `(${i * 10}, 'n${i}')`),
   ...inserts("few", FEW, (i) => `(${i * 10}, 'n${i}')`),
 ];
 
@@ -47,7 +44,7 @@ async function bed(regions: 1 | 8) {
     oracle.db.exec(ddl);
     const stmt = bindSingleStatement(ddl, await c.client.getCatalog());
     if (stmt.kind !== "ddl" || stmt.mutation.kind !== "create_table") throw Error("not CREATE TABLE");
-    await c.client.executeDdl(ddl.includes("TABLE old") ? { ...stmt.mutation, hashSlots: MAX_HASH_SLOTS } : stmt.mutation);
+    await c.client.executeDdl(stmt.mutation);
   }
   for (const sql of LOAD) {
     oracle.db.exec(sql);
@@ -102,7 +99,7 @@ for (const regions of [1, 8] as const) {
     afterAll(() => b.close());
 
     // [文, 読む行の上限 (Region 1), 読む行の上限 (Region 8)]。表は 3,000 行。
-    // 併合は slot ごとに 1 行を頭出しするので、256 行ほどが下限になる。Region が 8 つなら、それぞれが自分の上位 n 件を返す。
+    // 併合は slot ごとに 1 行を頭出しするので、64 行ほどが下限になる。Region が 8 つなら、それぞれが自分の上位 n 件を返す。
     const cases: [string, number, number][] = [
       ["SELECT name FROM p WHERE id BETWEEN 100 AND 120", 3, 3],
       ["SELECT name FROM p WHERE id > 29950", 5, 5],
@@ -148,7 +145,7 @@ for (const regions of [1, 8] as const) {
     });
 
     // slot ごとの頭出しは、行がなくても 1 回ずつ SQLite に文を投げる。表が小さければ、区間の全体を 1 度に読む方が安い
-    // (256 回の頭出しは、数千行を続けて読むのと同じ時間が掛かる)。Region は、まず全体を少しだけ読んでみる。
+    // (64 回の頭出しは、千行ほどを続けて読むのと同じ時間が掛かる)。Region は、まず全体を少しだけ読んでみる。
     it("小さい表は、slot ごとに頭出しせず、全体を 1 度に読む", async () => {
       for (const sql of [
         "SELECT name FROM few WHERE id BETWEEN 100 AND 120",
@@ -166,13 +163,6 @@ for (const regions of [1, 8] as const) {
     it("大きい表は、鍵を数えるだけで、余分な行を読まない", async () => {
       const sql = "SELECT name FROM p WHERE id BETWEEN 100 AND 120";
       for (let k = 0; k < 130; k++) expect((await b.cost(sql)).rows).toBe(3);
-    });
-
-    it("slot が 65,536 個の表 (前の版の配置) は、今までどおり表を読んで同じ答えを返す", async () => {
-      for (const sql of ["SELECT name FROM old WHERE id BETWEEN 100 AND 120", "SELECT id FROM old ORDER BY id DESC LIMIT 5", "SELECT max(id) FROM old"]) {
-        const { rows } = await b.cost(sql);
-        expect(rows, sql).toBeGreaterThanOrEqual(600);
-      }
     });
 
     it("確定していない書込が範囲に掛かる取引は、表を読んで同じ答えを返す", async () => {
