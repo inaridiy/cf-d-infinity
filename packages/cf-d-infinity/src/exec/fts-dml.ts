@@ -29,7 +29,7 @@ import { ResourceLimitError, SqlError, UnsupportedError } from "../errors";
 import { toRows } from "../batch";
 import { collectColRefs } from "../sql/expr";
 import { castToInt64 } from "../sql/functions";
-import { ftsContentRows, ftsContentRowsPlan } from "../sql/fts-content";
+import { ftsContentRows, ftsContentRowsPlan, ftsRenewalInTrigger, ftsRenewalOf } from "../sql/fts-content";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
 import type { BoundDeleteStmt, BoundInsertStmt, BoundUpdateStmt, FtsContentSource, LogicalPlan } from "../sql/plan";
 import { INT64_MAX, applyAffinity, asciiFold, sqlInt, type SqlValue } from "../value";
@@ -279,6 +279,8 @@ export async function executeFtsInsert(
   params: readonly SqlValue[],
   optOptions?: OptimizeOptions,
   nowMs?: number,
+  /** この文が TRIGGER の本体にあるか。 */
+  inTrigger = false,
 ): Promise<DmlResult> {
   const rt = runtimeOf(txn, params, optOptions, nowMs);
   const ctx = buildEvalContext(rt);
@@ -328,6 +330,8 @@ export async function executeFtsInsert(
       slots[0] = coerceIpkValue(slots[0]!);
       changes++;
       if (verb !== null) {
+        const renewal = inTrigger && ftsRenewalOf(table, verb);
+        if (renewal) throw ftsRenewalInTrigger(renewal);
         table = await runCommand(table, ftsQueryTextOf(verb), rank === undefined ? null : (source[rank] ?? null), slots, stmt.ftsContent, rt);
         nextRowid = undefined;
         lastInsertRowid = 0n;

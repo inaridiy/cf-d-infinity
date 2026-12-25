@@ -2,7 +2,10 @@
 // 索引を保つ。1 つの文で複数の行、OR REPLACE、UPSERT、主キーの変更、取引と SAVEPOINT の巻き戻しを、生成した文で混ぜる。
 
 import { describe, expect, it } from "vitest";
+import { UnsupportedError } from "../src/errors";
+import { SqlEngine } from "../src/exec/engine";
 import { Fts5Diff, type Param } from "./sim/fts5-diff";
+import { InMemTxnClient } from "./sim/inmem-txn";
 import { SeededRng } from "./sim/virtual-runtime";
 
 const T = "CREATE TABLE t(id INTEGER PRIMARY KEY, slug TEXT UNIQUE, a TEXT, b, n INT DEFAULT 0)";
@@ -115,4 +118,53 @@ describe("TRIGGER が FTS5 表に書く", { timeout: 120_000 }, () => {
           s.close();
         }
       });
+});
+
+// `rebuild` と `delete-all` は表を新しい tableId に替える。動いている文と TRIGGER の残りの文は古い tableId を指したままなので、
+// TRIGGER の中では、索引の書込が黙って消えるか、文の途中で版の誤りになる。
+describe("索引を作り直す命令は、TRIGGER の中では断る", () => {
+  const start = async () => {
+    const e = new SqlEngine(new InMemTxnClient());
+    await e.run("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)");
+    await e.run("CREATE VIRTUAL TABLE f USING fts5(a, content='t', content_rowid='id')");
+    await e.run("CREATE VIRTUAL TABLE own USING fts5(a)");
+    return e;
+  };
+  const refused = async (p: Promise<unknown>, command: string) => {
+    const err = await p.then(() => undefined, (e) => e);
+    expect(err).toBeInstanceOf(UnsupportedError);
+    expect(String(err)).toContain(`FTS5 '${command}' inside a trigger`);
+  };
+
+  it("命令が定数なら、作る文で断る", async () => {
+    const e = await start();
+    for (const [i, step] of [
+      "INSERT INTO f(f) VALUES ('rebuild')",
+      "INSERT INTO f(f) VALUES ('optimize'), ('Rebuild')",
+      "INSERT INTO f(rank, f) SELECT 1, 'rebuild' FROM t WHERE id = new.id",
+      "INSERT INTO f(f) SELECT 'optimize' UNION ALL SELECT 'rebuild'",
+    ].entries())
+      await refused(e.run(`CREATE TRIGGER x${i} AFTER INSERT ON t BEGIN INSERT INTO f(rowid, a) VALUES (new.id, new.a); ${step}; END`), "rebuild");
+    await refused(e.run("CREATE TRIGGER x AFTER INSERT ON t BEGIN INSERT INTO f(f) VALUES ('delete-all'); END"), "delete-all");
+    // 表を替えない命令は通る。
+    await e.run("CREATE TRIGGER ok AFTER INSERT ON t BEGIN INSERT INTO f(rowid, a) VALUES (new.id, new.a); INSERT INTO f(f) VALUES ('optimize'); INSERT INTO own(own) VALUES ('rebuild'); END");
+    await e.run("INSERT INTO t VALUES (1, 'x'), (2, 'y')");
+    expect((await e.run("SELECT rowid FROM f WHERE f MATCH 'x OR y'")).rows).toHaveLength(2);
+  });
+
+  it("命令が実行時に決まるか、後から作った表への命令なら、書く文を同じ誤りで断り、何も残さない", async () => {
+    const e = await start();
+    await e.run("CREATE TRIGGER x AFTER INSERT ON t BEGIN INSERT INTO f(rowid, a) VALUES (new.id, new.a); INSERT INTO f(f) VALUES (new.a); END");
+    await e.run("INSERT INTO t VALUES (1, 'optimize')");
+    await refused(e.run("INSERT INTO t VALUES (2, 'optimize'), (3, 'rebuild')"), "rebuild");
+    await refused(e.run("INSERT INTO t VALUES (2, 'delete-all')"), "delete-all");
+    expect((await e.run("SELECT id FROM t")).rows).toHaveLength(1);
+    await e.run("INSERT INTO f(f, rank) VALUES ('integrity-check', 1)");
+
+    await e.run("CREATE TABLE u(id INTEGER PRIMARY KEY, a TEXT)");
+    await e.run("CREATE TRIGGER y AFTER INSERT ON u BEGIN INSERT INTO later(later) VALUES ('rebuild'); END");
+    await e.run("CREATE VIRTUAL TABLE later USING fts5(a, content='u', content_rowid='id')");
+    await refused(e.run("INSERT INTO u VALUES (1, 'x')"), "rebuild");
+    expect((await e.run("SELECT id FROM u")).rows).toHaveLength(0);
+  });
 });

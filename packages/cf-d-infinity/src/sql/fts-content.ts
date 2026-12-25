@@ -7,7 +7,8 @@
 
 import type { TableSchema } from "../contracts/phase1";
 import { SqlError, UnsupportedError } from "../errors";
-import { INT64_MAX, INT64_MIN, sqlInt, sqlNull, sqlReal } from "../value";
+import { ftsQueryTextOf } from "../codec/fts";
+import { INT64_MAX, INT64_MIN, asciiFold, sqlInt, sqlNull, sqlReal, type SqlValue } from "../value";
 import type { BindState } from "./binder-scope";
 import type { BoundExpr } from "./expr-ir";
 import { parseSql, type Node } from "./parser";
@@ -17,6 +18,35 @@ type ScanPlan = Extract<LogicalPlan, { kind: "scan" }>;
 
 /** 列の値を元の表から読む FTS5 表か (contentless は含まない)。 */
 export const isExternalContent = (table: TableSchema): boolean => Boolean(table.fts?.content?.table);
+
+/**
+ * 表を新しい tableId に替える命令 (`rebuild` と `delete-all`) なら、その名前。それ以外と、この表では誤りになる命令は undefined。
+ */
+export function ftsRenewalOf(table: TableSchema, command: SqlValue): string | undefined {
+  const name = asciiFold(ftsQueryTextOf(command));
+  return (name === "delete-all" && table.fts?.content) || (name === "rebuild" && isExternalContent(table)) ? name : undefined;
+}
+
+/**
+ * TRIGGER の中の作り直しは断る。動いている文と TRIGGER の残りの文は、束縛したときの tableId に書き続けるので、替えた後の索引の
+ * 書込が消える。命令が定数なら文を束縛するとき (`CREATE TRIGGER` を含む)、そうでなければ実行するときに、同じ誤りにする。
+ */
+export const ftsRenewalInTrigger = (command: string): UnsupportedError => new UnsupportedError(`FTS5 '${command}' inside a trigger`);
+
+/** 計画の列 i に出る値のうち、文面で決まるもの。 */
+export function constantsAt(plan: LogicalPlan, i: number): SqlValue[] {
+  const literals = (exprs: readonly (BoundExpr | undefined)[]) => exprs.flatMap((e) => (e?.kind === "literal" ? [e.value] : []));
+  switch (plan.kind) {
+    case "values":
+      return literals(plan.rows.map((r) => r[i]));
+    case "project":
+      return literals([plan.exprs[i]]);
+    case "compound":
+      return [...constantsAt(plan.left, i), ...constantsAt(plan.right, i)];
+    default:
+      return [];
+  }
+}
 
 const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
 

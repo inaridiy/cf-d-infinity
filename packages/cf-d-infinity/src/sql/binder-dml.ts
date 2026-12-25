@@ -33,7 +33,7 @@ import {
 import { bindRowOperand, rowValueItems } from "./binder-row-values";
 import { astContainsWindow } from "./binder-window";
 import { exprEquals, type BoundExpr } from "./expr-ir";
-import { bindFtsContent, isExternalContent } from "./fts-content";
+import { bindFtsContent, constantsAt, ftsRenewalInTrigger, ftsRenewalOf, isExternalContent } from "./fts-content";
 import { indexVisibleToQueries } from "./index-states";
 import { bindWithClause } from "./binder-cte";
 import { dropJsonSubtype } from "./json-subtype";
@@ -369,6 +369,10 @@ export function bindInsertStmt(stmt: Node, state: BindState, override?: Conflict
       sourcePlan = bindSingleSelect({ type: "select_stmt", clauses: [sourceNode] }, activeState, []);
     } else {
       sourcePlan = bindQueryNode(sourceNode, activeState, []);
+    }
+    if (state.trigger && ftsHidden.command !== undefined) {
+      const renewal = constantsAt(sourcePlan, ftsHidden.command).map((v) => ftsRenewalOf(table, v)).find(Boolean);
+      if (renewal) throw ftsRenewalInTrigger(renewal);
     }
     // 1 行の VALUES のほかは、値を一度書いてから入れるので、RETURNING の式に JSON の印は届かない。
     if (sourcePlan.kind !== "values" || sourcePlan.rows.length > 1) sourcePlan = dropJsonSubtype(sourcePlan, true);

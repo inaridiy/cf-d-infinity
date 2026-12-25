@@ -418,6 +418,9 @@ nothing, when the index is larger than the 32 MiB operator limit; that is about 
 one entry for each distinct term. For a larger table, run `'delete-all'` and then insert the rows in ranges, each in its
 own transaction: `INSERT INTO f(rowid, a, b) SELECT id, a, b FROM t WHERE id > ? AND id <= ?`.
 
+`'rebuild'` and `'delete-all'` are refused inside a trigger: the statement that fired it would go on writing to the old
+index. `CREATE TRIGGER` refuses a constant command, and the firing statement refuses one that is computed.
+
 The options `contentless_unindexed=1`, `locale=1` and `tokendata=1` are refused, and so is `RETURNING` on a command.
 
 Intentional SQLite differences (none depends on placement): (1) `ALTER TABLE <fts> RENAME TO <col>`
