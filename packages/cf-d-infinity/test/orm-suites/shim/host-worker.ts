@@ -4,6 +4,8 @@ import { enveloped, type Envelope, type WireStatement } from "../../../src/api/w
 import { openDatabase, type HostSession } from "./host";
 
 export interface HostRequest {
+  /** 要求の番号。待ち切れずに諦めた要求の応答が後から届いても、次の要求の応答と取り違えないように、応答に付けて返す。 */
+  readonly id: number;
   readonly op: "open" | "execute" | "sequence" | "describe" | "inTransaction" | "close";
   readonly test: string;
   readonly conn?: number;
@@ -11,7 +13,7 @@ export interface HostRequest {
   readonly sql?: string;
   readonly stmt?: WireStatement;
 }
-export type HostResponse = Envelope<unknown>;
+export type HostResponse = Envelope<unknown> & { readonly id: number };
 
 const { port, flag } = workerData as { port: MessagePort; flag: Int32Array };
 const sessions: HostSession[] = [];
@@ -35,7 +37,7 @@ async function handle(r: HostRequest): Promise<unknown> {
 
 port.on("message", async (r: HostRequest) => {
   (globalThis as { __ormSuiteTest?: string }).__ormSuiteTest = r.test;
-  port.postMessage(await enveloped(() => handle(r)));
-  Atomics.store(flag, 0, 1);
+  port.postMessage({ ...(await enveloped(() => handle(r))), id: r.id } satisfies HostResponse);
+  Atomics.store(flag, 0, r.id);
   Atomics.notify(flag, 0);
 });
