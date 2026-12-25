@@ -109,7 +109,23 @@ function usingNames(node: Node, natural: boolean, left: BindScope, right: BindSc
   return (spec.expr.expr.items as Node[]).map((id) => id.name as string);
 }
 
-const itemsOf = (scope: BindScope): readonly JoinItem[] => scope.items ?? [{ start: 0, end: scope.columns.length }];
+export const itemsOf = (scope: BindScope): readonly JoinItem[] => scope.items ?? [{ start: 0, end: scope.columns.length }];
+
+/** 前に `by` 列を置いたスコープでの項。 */
+export function shiftItem(item: JoinItem, by: number): JoinItem {
+  const moved = (at: readonly number[]) => at.map((i) => i + by);
+  return {
+    ...item,
+    start: item.start + by,
+    end: item.end + by,
+    ...(item.nested && {
+      nested: {
+        names: new Map([...item.nested.names].map(([name, m]) => [name, { ...m, at: moved(m.at) }])),
+        star: item.nested.star.map((c) => ({ at: c.at + by, value: moved(c.value) })),
+      },
+    }),
+  };
+}
 
 /** USING の比較で項の値になる列。同じ名前が 2 つ以上あれば最初のもの。 */
 const firstMatch = (m: NameMatch): readonly number[] => (m.ambiguous ? m.at.slice(0, 1) : m.at);
@@ -130,16 +146,10 @@ function leftUsingColumns(name: string, left: BindScope, rightJoins: boolean): r
 
 /** 右の表を 1 つの項にする。結合なら、中で解いた名前を持たせる。 */
 function rightItem(right: BindScope, start: number): JoinItem {
-  const range = { start, end: start + right.columns.length };
-  if (!right.items) return range;
-  const moved = (at: readonly number[]) => at.map((i) => i + start);
-  const names = new Map<string, NameMatch>();
-  for (const c of right.columns) {
-    if (names.has(c.colName)) continue;
-    const m = matchName(right, c.colName, undefined);
-    names.set(c.colName, { at: moved(m.at), ambiguous: m.ambiguous });
-  }
-  return { ...range, nested: { names, star: nestedStar(right, right.items).map((c) => ({ at: c.at + start, value: moved(c.value) })) } };
+  const range = { start: 0, end: right.columns.length };
+  if (!right.items) return shiftItem(range, start);
+  const names = new Map(right.columns.map((c) => [c.colName, matchName(right, c.colName, undefined)]));
+  return shiftItem({ ...range, nested: { names, star: nestedStar(right, right.items) } }, start);
 }
 
 export function bindJoin(

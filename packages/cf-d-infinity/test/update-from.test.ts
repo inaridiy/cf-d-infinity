@@ -70,6 +70,13 @@ const STATEMENTS = [
   "UPDATE OR REPLACE t SET u = 'u2' FROM s WHERE s.id = t.id AND s.id = 1 RETURNING id, u",
   "UPDATE t SET u = 'u3' FROM s WHERE s.id = t.id AND s.id = 1",
   "UPDATE t SET a = s.v FROM s NATURAL JOIN (SELECT 2 AS k) WHERE s.id = t.id",
+  // USING / NATURAL で 1 つになった列を、修飾なしで読む
+  ...["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"].flatMap((kind) => [
+    `UPDATE t SET a = y FROM w ${kind} (SELECT 1 AS y UNION SELECT 4) AS c USING (y) WHERE y = t.id RETURNING id, a`,
+    `UPDATE t SET a = y FROM (SELECT 'd' AS dummy), w NATURAL ${kind} (SELECT 1 AS y UNION SELECT 4) AS c WHERE y = t.id RETURNING id, a`,
+    // 括弧の中で 1 つになった y そのものは、UPDATE の中でだけ SQLite が曖昧の誤りにする (SELECT では読める)。
+    `UPDATE t SET a = z FROM (SELECT 1 AS o UNION SELECT 4) AS o LEFT JOIN (w ${kind} (SELECT 1 AS y, 'c' AS cv UNION SELECT 4, 'd') AS c USING (y)) ON c.y = o WHERE o = t.id RETURNING id, a`,
+  ]),
   // 誤り
   "UPDATE t SET a = 1 FROM t WHERE t.id = 1",
   "UPDATE t SET a = 1 FROM s AS t WHERE t.id = 1",
