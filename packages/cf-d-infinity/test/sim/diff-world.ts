@@ -47,8 +47,8 @@ export class DiffWorld {
       coprocessorRunner: runV2Coprocessor,
       maxBatchRows: 3,
     });
-    // 時刻は本物の API と同じく必ず渡す。
-    const nowMs = () => 1_766_620_800_000;
+    // 時刻の値は比べられないので、長さや型を比べる。
+    const nowMs = () => 1_700_000_000_000;
     this.engines = [
       { name: "1 Region", engine: new SqlEngine(new InMemTxnClient({ regionSpans: buildRandomRegionSpans(seed, 1) }), { nowMs }) },
       {

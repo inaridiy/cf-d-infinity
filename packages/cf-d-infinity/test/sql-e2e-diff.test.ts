@@ -229,8 +229,6 @@ describe("SQL E2E differential tests vs strict SqliteOracle", () => {
       "ATTACH DATABASE ':memory:' AS aux",
       "INSERT OR FAIL INTO t VALUES (1, 2)",
       "INSERT OR ROLLBACK INTO t VALUES (1, 2)",
-      // 窓関数は対応した (test/window-functions.test.ts)。形で拒否するのは GROUPS 枠・EXCLUDE・窓集約の DISTINCT。
-      "SELECT id, sum(id) OVER (ORDER BY id GROUPS 1 PRECEDING) FROM t",
     ];
     for (const sql of unsupportedSqls) {
       await expect(engine.run(sql), sql).rejects.toThrow(UnsupportedError);

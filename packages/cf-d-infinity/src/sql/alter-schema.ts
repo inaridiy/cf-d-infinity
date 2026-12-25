@@ -39,11 +39,6 @@ class Names implements NameRecorder {
   table(id: Node, tableId: number): void {
     this.tables.set(id, tableId);
   }
-  sourceOf(node: Node): NameSource | undefined {
-    let ref = node;
-    while (ref.type === "paren_expr") ref = ref.expr;
-    return this.columns.get(ref.type === "member_expr" ? ref.property : ref);
-  }
   columnIds(tableId: number, columnId: number): Node[] {
     return [...this.columns].filter(([, s]) => s.tableId === tableId && s.columnId === columnId).map(([id]) => id);
   }
