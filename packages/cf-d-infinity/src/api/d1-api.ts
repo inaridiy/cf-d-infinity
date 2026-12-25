@@ -94,15 +94,22 @@ export class D1PreparedStatement {
     return { sql: this.sql, args: this.params };
   }
 
+  /** 文を 1 つも含まない文面は、D1 と同じ誤りにする (空の結果を返すと、組み立てに失敗した SQL に気づけない)。 */
+  private async execute(): Promise<WireResult> {
+    if (this.sql.trim() === "") throw new DinfError("D1_ERROR: No SQL statements detected.", "SQLITE_ERROR");
+    if (splitTopLevel(this.sql).length === 0) throw new DinfError("D1_ERROR: SQL code did not contain a statement.", "SQLITE_ERROR");
+    return this.db.runStatement(this.statement());
+  }
+
   async all<T = Record<string, JsValue>>(): Promise<D1Result<T>> {
-    return d1Result<T>(await this.db.runStatement(this.statement()), this.db.intMode);
+    return d1Result<T>(await this.execute(), this.db.intMode);
   }
   async run<T = Record<string, JsValue>>(): Promise<D1Result<T>> {
     return this.all<T>();
   }
   /** 最初の行 (column を渡せばその列の値)。行がなければ null。column がない列なら D1 と同じく誤り。 */
   async first<T = Record<string, JsValue>>(column?: string): Promise<T | null> {
-    const r = await this.db.runStatement(this.statement());
+    const r = await this.execute();
     const row = rowObjects({ columns: r.columns, rows: r.rows.slice(0, 1) }, this.db.intMode)[0];
     if (!row) return null;
     if (column === undefined) return row as T;
@@ -111,7 +118,7 @@ export class D1PreparedStatement {
     return row[column] as T;
   }
   async raw<T = JsValue[]>(opts?: { columnNames?: boolean }): Promise<T[]> {
-    const r = await this.db.runStatement(this.statement());
+    const r = await this.execute();
     const values = rowArrays(r, this.db.intMode);
     return (opts?.columnNames ? [[...r.columns], ...values] : values) as T[];
   }
