@@ -28,6 +28,7 @@ import { SqliteOracle } from "./oracle/sqlite-oracle";
 import { indexDiff, keyPlacement, strayEntries } from "./sim/ddl-oracles";
 import { cluster, inTxn, json, retry, worker } from "./sim/ddl-workload";
 import { insideSlot } from "./sim/region-cuts";
+import { expectRareScenes } from "./sim/rare-scenes";
 import type { Faults } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
 
@@ -361,10 +362,12 @@ describe("自動 Split の混沌試験", () => {
     expect(stats.ddl + stats.indexBuilds).toBeGreaterThan(5);
     expect(stats.indexBuilds).toBeGreaterThan(1);
     // 宣言した主キーの表: rowid を明示した行、鍵の先頭の列を書き換えた行、TOAST の行が混ざり、項目と行が別の Region に離れている。
-    expect(stats.hExplicit).toBeGreaterThan(5);
-    expect(stats.hMoved).toBeGreaterThan(5);
-    expect(stats.hBig).toBeGreaterThan(0);
-    if (!OFF) expect(stats.hApart).toBeGreaterThan(0);
+    expectRareScenes("AUTO_SPLIT_SEEDS", () => {
+      expect(stats.hExplicit).toBeGreaterThan(5);
+      expect(stats.hMoved).toBeGreaterThan(5);
+      expect(stats.hBig).toBeGreaterThan(0);
+      if (!OFF) expect(stats.hApart).toBeGreaterThan(0);
+    });
   }, 120_000);
 
   it("陰性対照: 同じ検査器が、切替で確定を失う故障 (cutoverWithIntent) を見つける", async () => {

@@ -14,6 +14,7 @@ import {
   rowidSeq,
   slotOf,
 } from "../codec/key";
+import { rowKeyOfKeyEntry } from "../codec/index-entry";
 import { uuidToBytes16 } from "../codec/toast";
 import type {
   CatalogDdlMutation,
@@ -1210,6 +1211,7 @@ class DistributedTxnHandle implements TxnHandle {
     const out: (Uint8Array | null)[] = new Array<Uint8Array | null>(keys.length).fill(null);
     // 同じキーは 1 度だけ尋ね、答えを全ての位置へ配る。
     const wanted = new Map<string, Wanted>();
+    const rides = [...(opts.ride ?? [])];
     keys.forEach((key, i) => {
       const id = bytesToHex(key);
       // 未確定書込は最後の書込が勝つ。削除は null として RPC を送らずに答える。この取引が作った表には他に何もない。
@@ -1224,15 +1226,20 @@ class DistributedTxnHandle implements TxnHandle {
         else if (wanted.has(id)) wanted.get(id)!.at.push(i);
         else wanted.set(id, { key, at: [i], bytes: opts.sizes?.[i] ?? 0 });
       }
+      // 項目が手元にあれば、Region には尋ねない。その項目の指す行は、ほかのキーのために送る束に相乗りさせる: 行だけを次の往復で
+      // 読むことにならない (INSERT OR IGNORE が項目だけを読んだ鍵を、続く文が IN の 1 つに挙げる形)。
+      const held = given.follow && out[i];
+      const row = held ? rowKeyOfKeyEntry(given.follow!, key, held) : null;
+      if (row) rides.push(row);
     });
     if (wanted.size === 0) return out;
     const items = [...wanted.values()];
     const spans = normalize(items.map(({ key }) => point(key)));
     // 相乗りのキー: keys のために RPC を送る Region が持つものだけを、同じ束に足す。値は返さず、検証を求めない読取として覚える。
     const riding: Wanted[] = [];
-    if (opts.ride?.length && !this.services.disablePointCache) {
+    if (rides.length && !this.services.disablePointCache) {
       const contacted = new Set(items.map(({ key }) => this.ownerOf(key)));
-      for (const key of opts.ride) {
+      for (const key of rides) {
         const id = bytesToHex(key);
         if (wanted.has(id) || this.hasLocal(key) || !contacted.has(this.ownerOf(key))) continue;
         const item: Wanted = { key, at: [], bytes: 0, ride: true };

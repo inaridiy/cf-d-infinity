@@ -21,6 +21,7 @@ import { SqliteOracle } from "./oracle/sqlite-oracle";
 import { indexDiff, keyPlacement } from "./sim/ddl-oracles";
 import { cluster, inTxn, int, json, retry, retryable, worker } from "./sim/ddl-workload";
 import { Fts5Diff } from "./sim/fts5-diff";
+import { expectRareScenes } from "./sim/rare-scenes";
 import type { Faults } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
 
@@ -247,7 +248,7 @@ describe("TRIGGER が保つ外部コンテンツの索引は、分割と障害�
     expect(stats.regions).toBeGreaterThanOrEqual(5);
     expect(stats.writes).toBeGreaterThan(30);
     expect(stats.checks).toBeGreaterThan(5);
-    expect(explicit).toBeGreaterThan(0);
+    expectRareScenes("FTS_CHAOS_SEEDS", () => expect(explicit).toBeGreaterThan(0));
   }, 60_000);
 
   // 並行制御・再起動・分割の欠陥を 1 つずつ入れる。例外で止まることではなく、索引の食い違いだけを数える。

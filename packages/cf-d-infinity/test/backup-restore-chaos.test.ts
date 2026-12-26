@@ -33,6 +33,7 @@ import { hexToBytes } from "../src/backup/format";
 import { compareStrictResults, SqliteOracle } from "./oracle/sqlite-oracle";
 import { indexDiff, keyPlacement } from "./sim/ddl-oracles";
 import { show } from "./sim/diff-world";
+import { expectRareScenes } from "./sim/rare-scenes";
 import { SimCluster, type Faults } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
 
@@ -573,7 +574,9 @@ describe("書込・Split・オンライン DDL・DROP TABLE・再起動・応答
     expect(stats.indexes).toBeGreaterThanOrEqual(4);
     expect(stats.commits).toBeGreaterThan(60);
     // 宣言した主キーの表: rowid を明示した行、鍵の先頭の列を書き換えた行、TOAST の行が流れている。
-    for (const what of ["explicit", "moved", "big"] as const) expect(stats[what], what).toBeGreaterThan(0);
+    expectRareScenes("BACKUP_SEEDS", () => {
+      for (const what of ["explicit", "moved", "big"] as const) expect(stats[what], what).toBeGreaterThan(0);
+    });
   }, 240_000);
 });
 

@@ -1244,8 +1244,10 @@ export async function executeInsert(
     const plan = (logical: LogicalPlan) => optimizeAndPlan(logical, { ...optOptions, params, nowMs, maxMemoryBytes: maxBytes });
     // 読んだ順に rowid を振って保存するので、ハッシュの順のままにしない。
     const inOrder = inKeyOrder(source);
-    let phys = plan(source);
-    if (inOrder !== source && !followsNarrowedIndex(phys)) phys = plan(inOrder);
+    // 並べ替えを足さずに済むのは、結合を書いた順に組んだ計画が、絞った索引の順に行を出すときである。読み始める表を選び直した
+    // 計画 (join-start.ts) は別の表の索引の順に行を出すので、番号を振る順には使わない。並べ替えの下では、選び直してよい。
+    const written = inOrder === source ? undefined : optimizeAndPlan(source, { ...optOptions, params, nowMs, maxMemoryBytes: maxBytes, joinStart: "written" });
+    const phys = !written ? plan(source) : followsNarrowedIndex(written) ? written : plan(inOrder);
     sourceRows = await collectPlanRows(phys, rt);
   }
 

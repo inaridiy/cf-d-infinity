@@ -26,10 +26,11 @@ import { compareBytes, encodeDataSlotPrefix } from "../src/codec/key";
 import { ConflictError, SnapshotTooOldError, StaleSchemaError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
-import { compareHlc, type HlcBytes } from "../src/hlc";
+import type { HlcBytes } from "../src/hlc";
 import { sleep } from "../src/runtime";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import type { SqlValue } from "../src/value";
+import { inCommitOrder } from "./oracle/commit-order";
 import { SqliteOracle } from "./oracle/sqlite-oracle";
 import { SimCluster, type Faults } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
@@ -78,6 +79,7 @@ interface Txn {
    */
   readonly steps: { readonly sql: string; readonly rows?: string; readonly afterWrite?: boolean; readonly staged?: boolean }[];
   commitTs?: HlcBytes;
+  wrote: boolean;
 }
 
 /** 直列でなかった読取が、取引が同じ表に書いた後のものだったときに付ける印。 */
@@ -131,6 +133,7 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
       };
       const write = async (txn: Txn, sql: string) => {
         const { changes = 0 } = await engine.run(sql);
+        if (changes > 0) txn.wrote = true;
         txn.steps.push({ sql, ...(/^(INSERT INTO|DELETE FROM) q /.test(sql) && changes > 0 ? { staged: true } : {}) });
       };
       const remember = (txn: Txn, what: string) => write(txn, `INSERT INTO seen VALUES (${seenKey++}, '${what.replace(/'/g, "''")}')`);
@@ -228,7 +231,7 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
       for (let i = 0; i < 14; i++) {
         const body = rng.pick(bodies);
         for (let attempt = 0; attempt < 12; attempt++) {
-          const txn: Txn = { label: `client ${who} txn ${i} attempt ${attempt}`, steps: [] };
+          const txn: Txn = { label: `client ${who} txn ${i} attempt ${attempt}`, steps: [], wrote: false };
           try {
             await engine.begin();
             await body(txn);
@@ -273,10 +276,9 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
     busy = clients;
     await c.run(Promise.all([...Array.from({ length: clients }, (_, who) => client(who + 1)), splitter()]));
 
-    // 確定の時刻の順に、本物の SQLite で流し直す。
+    // 確定の順に、本物の SQLite で流し直す。
     const violations: string[] = [];
-    committed.sort((a, b) => compareHlc(a.commitTs!, b.commitTs!));
-    for (const txn of committed) {
+    for (const txn of inCommitOrder(committed)) {
       for (const { sql, rows, afterWrite } of txn.steps) {
         if (rows === undefined) {
           oracle.db.exec(sql);
