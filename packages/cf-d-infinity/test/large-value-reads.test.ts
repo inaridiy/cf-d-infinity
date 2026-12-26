@@ -138,4 +138,79 @@ describe("大きい値を持つ表で、要る分だけを読む", () => {
     const fallible = await cost("SELECT id, body, abs(g - 1) FROM doc WHERE g = 1 ORDER BY title DESC LIMIT 1");
     expect(fallible.chunks).toBe(4);
   });
+
+  // Region が上位 n 件まで行う走査 (索引のない並び、鍵の一覧、主キーの範囲) は、候補を 1 つも落とさず、そのまま答えに載るだけの
+  // 大きい値を、上位 n 件が決まってから、残った行の分だけ読む。
+  it("索引のない列の順で表の全部から上位 1 件: Region が読む大きい値は、その 1 行の分だけ", async () => {
+    // 前は、表の全部の行の大きい値を読んでから選んでいた (body 10 個と extra 2 個)。
+    const m = await cost("SELECT * FROM doc ORDER BY note DESC LIMIT 1");
+    expect(m.methods).toBe("execCoprocessor×1");
+    // note の最後は n7 (g = 2 の行。body は 2 チャンク、extra は NULL)。
+    expect(m.chunks).toBe(2);
+  });
+
+  it("鍵の一覧と、主キーの範囲からの上位 1 件も、その 1 行だけ", async () => {
+    const keys = await cost("SELECT id, body FROM doc WHERE id IN (1, 2, 3, 4) ORDER BY title DESC LIMIT 1");
+    expect(keys.methods).toBe("execCoprocessor×1");
+    expect(keys.chunks).toBe(1);
+    const range = await cost("SELECT id, body FROM doc WHERE id >= 2 AND g = 1 ORDER BY note LIMIT 1 OFFSET 1");
+    // LIMIT + OFFSET の 2 行。
+    expect(range.chunks).toBe(2);
+  });
+
+  it("Region の上位 n 件でも、並びや式が読む大きい値は、先に読む", async () => {
+    // 並びが大きい列を読む。
+    expect((await cost("SELECT id FROM doc WHERE id IN (1, 2, 3, 4) ORDER BY length(body), id DESC LIMIT 1")).chunks).toBe(4);
+    // 答えの式が大きい列を読む (そのまま載る値ではない)。
+    expect((await cost("SELECT id, length(body) FROM doc WHERE id IN (1, 2, 3, 4) ORDER BY title LIMIT 1")).chunks).toBe(4);
+    // 同じ列を、そのまま出すのと式で使うのと両方。
+    expect((await cost("SELECT id, body, length(body) FROM doc WHERE id IN (1, 2, 3, 4) ORDER BY title LIMIT 1")).chunks).toBe(4);
+  });
+
+  it("取引が書いた行を除かせる走査と、主キーの順に併合する走査でも、答えは同じで、読むのは残った行だけ", async () => {
+    await bed.begin();
+    try {
+      for (const sql of ["UPDATE doc SET note = 'n9' WHERE id = 1", "DELETE FROM doc WHERE id = 6"]) {
+        await bed.measure(sql, "txn");
+        bed.oracle.db.exec(sql);
+      }
+      // 書いた行 (id = 1) は Worker が足し、消した行は出ない。
+      const got = await bed.measure("SELECT id, body FROM doc ORDER BY note DESC LIMIT 2", "txn");
+      expect(got.outcome).toEqual({ rows: bed.oracle.run("SELECT id, body FROM doc ORDER BY note DESC LIMIT 2").rows });
+      // Region が読むのは、自分の上位 2 行 (n7 と n5 の行。2 チャンクずつ) だけ。Worker が、書いた行 (id = 1) の 1 チャンクを足す
+      // (前は、Region が、書いた鍵の他の 5 行を全部読んでいた: 8)。
+      expect(got.chunks).toBe(5);
+    } finally {
+      await bed.end("ROLLBACK");
+    }
+    // 主キーの順の上位 n 件。
+    const merged = await cost("SELECT id, body FROM doc ORDER BY id DESC LIMIT 2");
+    expect(merged.chunks).toBe(4);
+  });
+
+  it("残った行の合計が Region の応答の上限 (16 MiB) を超える上位 n 件は、値を読む前に、上位 n 件を外した走査に切り替わる", async () => {
+    // 3 MiB の BLOB (6 チャンク) が 6 行で 18 MiB。Region は、印にある大きさで応答に収まらないと分かるので、値を読まずに断る。
+    // Worker は、上位 n 件を外した走査 (1 ページに 1 行) に切り替えて、自分で上位 n 件を選ぶ (Worker の上限は 32 MiB)。答えは同じ。
+    for (const sql of ["CREATE TABLE huge (id INTEGER PRIMARY KEY, note TEXT, body BLOB)", ...[1, 2, 3, 4, 5, 6].map((n) => `INSERT INTO huge VALUES (${n}, 'h${(n * 5) % 7}', zeroblob(${3 * KIB * KIB}))`)]) {
+      await bed.measure(sql, "auto");
+      bed.oracle.db.exec(sql);
+    }
+    const all = await cost("SELECT id, body FROM huge ORDER BY note LIMIT 6");
+    // 6 行の 36 チャンクを 1 度ずつ (前は、Region が全部読んでから断って、もう 1 度読んでいた: 72)。
+    expect(all.chunks).toBe(36);
+    // 収まる数なら、Region が選んで返す。
+    const two = await cost("SELECT id, body FROM huge ORDER BY note LIMIT 2");
+    expect(two.methods).toBe("execCoprocessor×1");
+    expect(two.chunks).toBe(12);
+    // 文字列は、応答では 1 文字 1 バイトでも、記憶の見積もりは 1 文字 2 バイト: 応答に収まらない大きさは、Worker の上限も超える。
+    // 資源の上限の誤りで、行の置き場所には依らない (今までと同じ)。
+    for (const sql of ["CREATE TABLE hugetext (id INTEGER PRIMARY KEY, note TEXT, body TEXT)", ...[1, 2, 3, 4, 5, 6].map((n) => `INSERT INTO hugetext VALUES (${n}, 'h${n}', ${text(3 * KIB * KIB)})`)]) {
+      await bed.measure(sql, "auto");
+      bed.oracle.db.exec(sql);
+    }
+    const refused = await bed.measure("SELECT id, body FROM hugetext ORDER BY note LIMIT 6", "auto");
+    expect(refused.outcome).toMatchObject({ error: expect.stringContaining("top-N memory limit exceeded") });
+    // どちらの上限も、値を読む前に分かる (Worker は、5 行目までを受け取ってから断る)。
+    expect(refused.chunks).toBeLessThanOrEqual(36);
+  }, 120_000);
 });

@@ -8,8 +8,7 @@
 //   RegionDO へ押し下げ実行し、対象区間内に未確定書込があるとき (RYOW) のみ `fallbackPlan` へ切替える。
 // - 非相関サブクエリは 1 クエリ実行内でメモ化し、相関サブクエリは `outerRows` を渡して行ごとに評価する。
 
-import { canEvalOnRegion, isVolatile } from "../sql/connection-funcs";
-import { canFail } from "../sql/fallible";
+import { canEvalOnRegion } from "../sql/connection-funcs";
 import {
   DEFAULT_BATCH_SIZE,
   compact,
@@ -72,7 +71,7 @@ import {
   type EvalContext,
   type SubqueryRunner,
 } from "../sql/expr";
-import { isEvalError } from "../sql/fallible";
+import { isEvalError, isPure } from "../sql/fallible";
 import { castToRealValue } from "../sql/functions";
 import { jsonTableRows } from "../sql/json";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
@@ -415,9 +414,9 @@ async function chooseLate(
  * 届くとは限らないので渡さない (走査の中の残りの条件は、走査が上位 n 件より先に当てる)。Region が上位 n 件まで行う走査を、
  * 取引の中で Worker が自分で読むとき (fallbackPlan) も、同じ決まりで辿る。
  *
- * 渡さない式:
- * - 並びの式と、間の射影の式が、副問い合わせか乱数を含むとき (行ごとに評価する回数と順が変わる)。
- * - 並びの式か、間の射影の式が、行の値によって誤りになりうるとき。走査が上位 n 件に残らない行を落とすと、その行の式は評価
+ * 渡さない式 (並びの式と、間の射影の式。決まりは sql/fallible.ts の isPure の 1 つ):
+ * - 副問い合わせか乱数を含むとき (行ごとに評価する回数と順が変わる)。
+ * - 行の値によって誤りになりうるとき。走査が上位 n 件に残らない行を落とすと、その行の式は評価
  *   されなくなる。ここに来る上位 n 件 (入力が並びの順に届かないもの) は、今は候補の全部の行で評価して誤りにする (どの配置でも
  *   同じ)。落とすようにすると、誤りになるかどうかが、行の届く順 (索引の順、slot の順) で決まるようになる。SQLite も、上位に入りえない行の式は評価しないので、届く順で答えが変わる
  *   (`SELECT id, abs(v) … ORDER BY title LIMIT 1` は答え、`ORDER BY title DESC LIMIT 1` は誤りになる)。配置で変わらないほうを
@@ -427,16 +426,15 @@ async function chooseLate(
  */
 function topNBelow(top: Extract<PhysicalPlan, { kind: "top_n" }>, faults: OptimizeOptions["execFaults"]): ExecRuntime["topN"] {
   if (top.primaryKeyPresorted) return undefined;
-  const pure = (e: BoundExpr) => !exprContainsSubquery(e) && !isVolatile(e) && !canFail(e);
   let orderBy = top.orderBy;
   for (let p = top.input; ; ) {
     if (p.kind === "table_scan" || p.kind === "index_lookup") {
-      if (!orderBy.every((o) => pure(o.expr))) return undefined;
+      if (!orderBy.every((o) => isPure(o.expr))) return undefined;
       return { scan: p, orderBy, n: top.limit + (faults?.lateTopNIgnoresOffset ? 0 : top.offset) };
     }
     if (p.kind === "project") {
       const { exprs } = p;
-      if (!exprs.every(pure)) return undefined;
+      if (!exprs.every(isPure)) return undefined;
       // 並びの式を、射影の下の列で書き直す。
       orderBy = orderBy.map((o) => ({ ...o, expr: mapExpr(o.expr, (e) => (e.kind === "col" && (e.outerDepth ?? 0) === 0 ? exprs[e.index]! : e)) }));
       p = p.input;

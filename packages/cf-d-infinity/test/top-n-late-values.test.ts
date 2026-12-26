@@ -19,7 +19,7 @@
 
 import { describe, expect, it } from "vitest";
 import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX } from "../src/codec/key";
-import { runV2Coprocessor } from "../src/exec/coprocessor";
+import { runV2Coprocessor, v2CoprocessorWithFaults, type CoprocessorFaults } from "../src/exec/coprocessor";
 import { SqlEngine, type SqlEngineOptions } from "../src/exec/engine";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import type { SqlValue } from "../src/value";
@@ -65,7 +65,7 @@ interface Query {
   /** 行の値で誤りになりうる式を持つ。SQLite ではなく、最適化を止めた計画と比べる。 */
   readonly fallible: boolean;
 }
-const TERMS = ["a", "b", "t", "a + b", "-a", "note", "t COLLATE BINARY", "big IS NULL", "length(big)", "g"];
+const TERMS = ["a", "b", "t", "a + b", "-a", "note", "t COLLATE BINARY", "big IS NULL", "length(big)", "g", "big", "id", "substr(big, 1, 9)"];
 const LISTS = ["id, big", "big, a", "*", "id, length(big), b", "id, big IS NULL", "id, blob, big", "id, a", "id, substr(big, 1, 12)", "a, b, t", "id, big, t, note"];
 const FALLIBLE_LISTS = ["id, abs(v)", "id, abs(v), big"];
 const FALLIBLE_TERMS = ["abs(v)"];
@@ -103,7 +103,7 @@ function randomQuery(rng: SeededRng, table: Table): Query {
   const fallible = rng.bool(0.12) && !/^WHERE a = /.test(where);
   const terms: string[] = [];
   for (let i = rng.pick([1, 1, 2, 2, 3]); i > 0; i--) {
-    const term = fallible && i === 1 && rng.bool(0.5) ? rng.pick(FALLIBLE_TERMS) : rng.pick(fallible ? TERMS.filter((t) => t !== "g" && t !== "a" && t !== "b") : TERMS);
+    const term = fallible && i === 1 && rng.bool(0.5) ? rng.pick(FALLIBLE_TERMS) : rng.pick(fallible ? TERMS.filter((t) => !["g", "a", "b", "id"].includes(t)) : TERMS);
     terms.push(`${term}${rng.pick(["", "", " ASC", " DESC", " DESC"])}`);
   }
   const list = fallible ? rng.pick(FALLIBLE_LISTS) : rng.pick(LISTS);
@@ -116,10 +116,10 @@ function randomQuery(rng: SeededRng, table: Table): Query {
 const show = (rows: readonly (readonly SqlValue[])[]) =>
   rows.map((r) => r.map((v) => (v === null ? "NULL" : v.tag === "blob" ? `x${v.value.byteLength}` : v.tag === "text" && v.value.length > 40 ? `${v.value.slice(0, 12)}…${v.value.length}` : `${v.tag[0]}:${String(v.value)}`)).join("|")).join("\n");
 
-async function run(seed: number, faults?: SqlEngineOptions["faults"]) {
+async function run(seed: number, faults?: SqlEngineOptions["faults"], regionFaults?: CoprocessorFaults) {
   const rng = new SeededRng(seed * 9_973 + 1);
   const regions = seed % 2 ? spansFromCuts([]) : spansFromCuts([...tableSlotCuts([1, 2, 3], 2), Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX), Uint8Array.of(KEY_PREFIX_UNIQUE_INDEX)]);
-  const c = new SimCluster<V2CoprocessorPlan>({ seed, regionSpans: regions, coprocessorRunner: runV2Coprocessor });
+  const c = new SimCluster<V2CoprocessorPlan>({ seed, regionSpans: regions, coprocessorRunner: regionFaults ? v2CoprocessorWithFaults(regionFaults) : runV2Coprocessor });
   const oracle = new SqliteOracle();
   const violations: string[] = [];
   const stats = { statements: 0, errors: 0, afterWrites: 0 };
@@ -197,6 +197,14 @@ describe("上位 n 件の下の走査が、上位 n 件に残らない行を落�
       expect(stats.statements).toBeGreaterThan(STATEMENTS);
       expect(stats.afterWrites).toBeGreaterThan(5);
     }, 300_000);
+
+  // 陰性対照: Region の上位 n 件の走査が、並びの読む列の大きい値も後に回す。並びが、値の代わりの仮の値を比べる。
+  it("陰性対照 topNDefersOrderedValues (Region): この検査が落ちる", async () => {
+    let found: number | undefined;
+    for (let seed = 1; seed <= 12 && found === undefined; seed++) if ((await run(seed, undefined, { topNDefersOrderedValues: true })).violations.length > 0) found = seed;
+    if (process.env.STATS) console.log("topNDefersOrderedValues seed", found);
+    expect(found).toBeDefined();
+  }, 900_000);
 
   // 陰性対照: 渡してはいけない場所に渡す。間の条件で落ちる行が、走査の上位 n 件の枠を取って、答えの行が足りなくなる。
   it.each(["lateTopNThroughFilter", "lateTopNIgnoresOffset"] as const)("陰性対照 %s: この検査が落ちる", async (fault) => {

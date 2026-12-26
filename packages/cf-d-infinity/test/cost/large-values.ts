@@ -252,6 +252,26 @@ function statements(s: ReturnType<typeof schema>, count: number): LargeStmt[] {
       return { shape: "filter-on-body", sql: `SELECT id, title FROM doc WHERE g = ${g} AND length(body) > ${90 * KIB} ORDER BY id`, ordered: true, need: `SELECT length(body) FROM doc WHERE g = ${g}` };
     },
     () => {
+      const n = rng.int(1, 4);
+      // 索引のない列の順で、表の全部から上位 n 件。Region が表を走査して選ぶ。読む必要があるのは、その n 行の値だけ。
+      return {
+        shape: "top-scan-body",
+        sql: `SELECT id, body FROM doc ORDER BY note DESC LIMIT ${n}`,
+        ordered: true,
+        need: `SELECT length(body) FROM (SELECT body FROM doc ORDER BY note DESC LIMIT ${n})`,
+      };
+    },
+    () => {
+      const [from, n] = [id(rng.pick(docs.filter((d) => d.g <= 3)).n), rng.int(1, 4)];
+      // 主キーの範囲から、索引のない列の順で上位 n 件。全部の列を出す。
+      return {
+        shape: "top-range-star",
+        sql: `SELECT * FROM doc WHERE id >= ${from} ORDER BY note LIMIT ${n}`,
+        ordered: true,
+        need: `SELECT length(body) FROM (SELECT body FROM doc WHERE id >= ${from} ORDER BY note LIMIT ${n}) UNION ALL SELECT length(extra) FROM (SELECT extra FROM doc WHERE id >= ${from} ORDER BY note LIMIT ${n})`,
+      };
+    },
+    () => {
       const [keys, n] = [some(big(), 6), rng.int(1, 3)];
       // 鍵の一覧から、小さい列の順で上位 n 件。単独の文は Region が上位 n 件まで行い、取引の中では Worker が鍵で読む。
       return {
@@ -370,11 +390,14 @@ const ROOT_CAUSE: Record<string, string> = {
   "wide-group-small": "whole-row-on-worker",
   "update-wide-small": "row-read-twice",
 };
-function causeOf(shape: string, mode: Mode): string {
-  // 鍵の一覧からの上位 n 件。単独の文は Region が上位 n 件まで行う (取引の中では Worker が鍵で読み、上位 n 件に残る行だけを読む)。
-  if (shape === "top-keys-body" && mode === "auto") return "region-top-n-after-hydration";
+function causeOf(shape: string, mode: Mode, layout: string): string {
+  // Region が上位 n 件まで行う走査 (鍵の一覧、主キーの範囲、表の全部)。表がいくつかの Region に分かれていれば、Region ごとに
+  // 上位 n 行の値を読む。1 つの Region に収まる表では、読むのは n 行の値だけ (そうでなければ、ここには当てない)。
+  if (REGION_TOP_N.has(shape) && layout !== "1R" && layout !== "dgu") return "top-n-per-region";
   return ROOT_CAUSE[shape] ?? `other:${shape}`;
 }
+/** Region が上位 n 件まで行う形。取引の中では、書いた行がなければ同じく Region が行う。 */
+const REGION_TOP_N: ReadonlySet<string> = new Set(["top-keys-body", "top-scan-body", "top-range-star"]);
 
 /**
  * 直していない原因と、その原因で出る検出の種類。再現は test/open/large-value-costs.test.ts。ここにある (原因, 種類) の検出は、
@@ -401,9 +424,9 @@ export const KNOWN_LARGE: Record<string, { readonly kinds: readonly LargeKind[];
     kinds: ["received-over"],
     what: "計算する列 (VIRTUAL) を出す文は、元の列を全部取り出してから計算するので、上位 n 件に残らない行の大きい値も読む",
   },
-  "region-top-n-after-hydration": {
+  "top-n-per-region": {
     kinds: ["chunks-over", "received-over"],
-    what: "Region が上位 n 件まで行う走査 (鍵の一覧や主キーの範囲からの ORDER BY 小さい列 LIMIT n) は、候補の全部の行の大きい値を読んでから上位 n 件を選ぶ。Region ごとに n 行を返すので、受け取る量も Region の数だけ増える",
+    what: "表がいくつかの Region に分かれていると、Region ごとに、自分の上位 n 行の大きい値を読んで返す (Region の数 × n 行)。全体の上位 n 行を決めてから値を読むには、Region に鍵と並びの値だけを返させる操作が要る",
   },
   "value-evaluated-on-worker": {
     kinds: ["received-over"],
@@ -478,7 +501,7 @@ export async function runLargeSeed(seed: number, opts: { statements?: number; mu
         const m = await bed.measure(stmt.sql, how);
         const worker = { input: workerHeld.input, output: workerHeld.output };
         const got: Outcome = m.outcome;
-        const add = (kind: LargeKind, detail: string) => findings.push({ kind, cause: causeOf(stmt.shape, mode), seed, index, mode, sql: stmt.sql, detail });
+        const add = (kind: LargeKind, detail: string) => findings.push({ kind, cause: causeOf(stmt.shape, mode, s.layout), seed, index, mode, sql: stmt.sql, detail });
         if ("error" in want || "error" in got) {
           if (!("error" in want && "error" in got)) add("answer", `SQLite: ${"error" in want ? want.error : "ok"}, D∞: ${"error" in got ? got.error : "ok"}`);
           continue;

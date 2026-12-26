@@ -240,6 +240,17 @@ const NOT_NULL_MARK: SqlValue = { tag: "blob", value: new Uint8Array(0) };
 /** 行の大きい値を読む前に、応答のページに収まらないと分かった (decodeTableRowSlotsSync の admit)。 */
 export const ROW_DOES_NOT_FIT = new Error("row does not fit in the response page");
 
+/**
+ * 行の大きい値のうち、今は読まずに、後で読むもの。Region の上位 n 件の走査が使う: 条件も並びも見ず、そのまま答えに載るだけの値は、
+ * 上位 n 件が決まってから、残った行の分だけを読む。読まなかった位置には、NULL でない仮の値が入る。
+ */
+export interface DeferredValues {
+  /** 後で読んでよい出力の位置。 */
+  readonly positions: ReadonlySet<number>;
+  /** 読まなかった値。呼ぶ側が、行ごとに空にしてから渡す。 */
+  readonly taken: { readonly outIdx: number; readonly ptr: ToastPointer }[];
+}
+
 /** 行の大きい値を読む前の、「この行は応答のページに収まるか」の確かめ方。 */
 export interface PageAdmission {
   /** 出力の位置のうち、値がそのまま応答に載るもの (null は全部)。式の中でだけ使う列は、応答に載る大きさが分からないので数えない。 */
@@ -255,7 +266,7 @@ export interface PageAdmission {
  * - 文字列は、文字 1 つが UTF-16 の 1 単位以上で、1 バイトに収まらない文字が 1 つでもあれば 1 単位が 2 バイトで運ばれる。
  *   UTF-8 のバイト数が文字の数の 2 倍を超えていれば、3 バイト以上の文字 (U+0800 以上) があるので、2 バイトで数える。
  */
-function transferLowerBound(ptr: ToastPointer): number {
+export function transferLowerBound(ptr: ToastPointer): number {
   if (ptr.tag === "toast_blob") return 8 + ptr.byteLen;
   const chars = ptr.charLen ?? 0;
   return 8 + chars * (ptr.byteLen > chars * 2 ? 2 : 1);
@@ -292,6 +303,8 @@ export function decodeTableRowSlotsSync(
   nullOnly?: ReadonlySet<number>,
   /** 大きい値を読む前に、行が応答のページに収まるかを確かめる。収まらなければ、何も読まずに ROW_DOES_NOT_FIT を投げる。 */
   admit?: PageAdmission,
+  /** 今は読まずに、後で読む大きい値の位置。 */
+  defer?: DeferredValues,
 ): SqlValue[] | null {
   if (outputSlots.length === 0) return [];
   const stored = storedSlotsFor(table, outputSlots);
@@ -319,6 +332,11 @@ export function decodeTableRowSlotsSync(
       out[i] = NOT_NULL_MARK;
       continue;
     }
+    if (defer?.positions.has(i)) {
+      out[i] = NOT_NULL_MARK;
+      defer.taken.push({ outIdx: i, ptr: v });
+      continue;
+    }
     const hydrated = hydrateToastPointerSync(store, readTs, rowKey, v);
     if (hydrated === null) return null;
     out[i] = hydrated;
@@ -343,6 +361,8 @@ export function decodeTableRowSlotsFilteredSync(
   nullOnly?: ReadonlySet<number>,
   /** 条件に合った行の、残りの大きい値を読む前に確かめる (decodeTableRowSlotsSync の admit と同じ)。 */
   admit?: PageAdmission,
+  /** 今は読まずに、後で読む大きい値の位置 (条件の読む位置は入らない)。 */
+  defer?: DeferredValues,
 ): { readonly matched: false } | { readonly matched: true; readonly row: SqlValue[] } | null {
   if (outputSlots.length === 0) return passes([]) ? { matched: true, row: [] } : { matched: false };
   if (storedSlotsFor(table, outputSlots) !== outputSlots) {
@@ -363,6 +383,10 @@ export function decodeTableRowSlotsFilteredSync(
     const v = rawSlotValueOrDefault(table, raw, outputSlots[outIdx]!);
     if (!isToastPointer(v)) return { ok: true, value: v };
     if (nullOnly?.has(outIdx)) return { ok: true, value: NOT_NULL_MARK };
+    if (defer?.positions.has(outIdx)) {
+      defer.taken.push({ outIdx, ptr: v });
+      return { ok: true, value: NOT_NULL_MARK };
+    }
     const hydrated = hydrateToastPointerSync(store, readTs, rowKey, v);
     if (hydrated === null) return { ok: false };
     return { ok: true, value: hydrated };
