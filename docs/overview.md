@@ -248,6 +248,31 @@ the Worker, pushing work down to the Regions (Tier 1):
   reads the keys itself, so that the transaction can use them again (see [Transactions](#transactions)). A column
   value over 64 KiB then takes one more round trip, which a pushed-down read does not need.
 - **DML** writes the row together with every index entry in the same commit.
+- **Batches.** A D1 `batch()`, a Hrana `batch` and a transaction written in one request arrive with all their
+  statements. Before it runs them, the Worker reads in one `batchGet` the keys of every statement whose keys follow
+  from the statement and its parameters alone: `SELECT`, `UPDATE` and `DELETE` that fix every column of the primary key
+  or of a unique index, and `INSERT … VALUES` with or without `ON CONFLICT`. The transaction remembers the values, the
+  statements then run as usual and find them without an RPC. A second read fetches what the first one points to: the
+  row behind a unique index entry, the rowid an upsert needs after other rows turned out to exist. Such a batch takes
+  1 to 3 round trips plus the commit, whatever the number of statements (`test/batch-round-trips.test.ts`: 20 updates
+  by key 21 → 2 round trips on one Region and 22 → 4 across Regions; 20 upserts 21 → 3 and 22 → 5).
+  - The keys are found by running each statement against a transaction handle that reads and writes nothing
+    (`src/exec/batch-prefetch.ts`): it answers "absent" to every point read, notes the key, keeps the writes to itself
+    and refuses scans. The executor is the same code, so the keys cannot drift from what the statement reads. It costs
+    the Worker 10 to 50 % more CPU for the batch, under 0.1 ms per statement.
+  - No answer and no error changes. The transaction looks at its own writes before the remembered values, so a
+    statement that reads a key an earlier statement of the batch wrote gets the written value. A remembered value
+    enters the read set when a statement uses it; an unused one never does. If the read ahead fails, it is dropped and
+    each statement reads for itself and reports its own error in its turn.
+  - Not read ahead, decided by the shape of the statement: scans and aggregates, `INSERT … SELECT`, tables with
+    triggers or FTS5, and statements that call `changes()`, `last_insert_rowid()` or `random()`. A DDL statement or a
+    transaction control statement ends the window; the next statement starts a new one.
+  - One read ahead covers at most 256 statements, 512 keys and 512 KiB of values, which is what the transaction can
+    remember; a larger batch continues with another window. Rows over 64 KiB are not remembered, so the first such row
+    ends the read ahead for the request.
+  - What is read for nothing when the batch stops early (the first statement fails, later steps of a Hrana `batch` are
+    skipped) or an earlier statement changes what a later one reads: at most the keys of the window (512 keys, 512
+    KiB) and one round trip, two when the transaction's first read spans Regions.
 
 The catalog snapshot is leased for 2 seconds (`PRODUCTION_CATALOG_LEASE_MS`; override with `DINF_CATALOG_LEASE_MS`). A
 statement always runs against the schema version it was bound with: a Region that has moved on answers with
@@ -554,6 +579,15 @@ Where a platform limit stops it, and what happens then:
   version fails with `SQLITE_BUSY`; it is retried by the same rule as a conflict (see
   [Transactions](#transactions)). `DROP TABLE` commits without touching the table's keys; they are swept later in
   batches of 256 rows.
+  - **Under write load the schema change itself can return `SQLITE_BUSY`.** Its commit reserves every Region, and it
+    gives way at once to any transaction that is committing at that moment, on any table. It tries again for up to 15
+    seconds and then gives up; the statement can simply be run again. With writes in progress it usually finds a gap
+    within a second: measured on the simulator with 6 to 8 writers that never pause, 0.02 to 0.2 seconds, and up to 6
+    seconds when one request in eight is lost and Regions restart.
+  - Splits narrow that gap. A split and such a schema change exclude each other, and every split adds a Region that
+    the schema change must reserve. Automatic splits give way to a waiting schema change (see
+    [Who starts a split](#who-starts-a-split)); splits started by hand (`splitRegion`) do not, so a schema change that is
+    issued while splits are started back to back can wait for its whole 15 seconds.
 - **DDL inside a transaction**: allowed. Drizzle rebuilds a table this way: `CREATE` the new table, `INSERT … SELECT`,
   `DROP` the old one, `ALTER … RENAME`.
   - The changes stay private to the transaction and are published atomically at `COMMIT` (the Q9 model).
@@ -1009,7 +1043,10 @@ The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI
   one step more, because one Region fixes the read timestamp before the other is asked.
   `test/point-read-serial.test.ts` runs such transactions concurrently under splits, lost RPCs and clock skew, and
   replays the committed ones in commit order on SQLite; with a switch that leaves reads by key out of the read set, it
-  finds transactions that are not serializable.
+  finds transactions that are not serializable. It runs every transaction a second time as one batch, where the keys
+  are read ahead. `test/batch-prefetch.test.ts` generates batches that write and then read the same keys and compares
+  every answer and error with SQLite; with a switch that makes the transaction look at remembered values before its
+  own writes, it finds wrong answers.
 - **workerd.** The Durable Objects, alarms, R2 and Service Bindings are exercised on real workerd through Miniflare.
   `scripts/cloudflare-check.sh` deploys a throwaway Worker and runs a smoke test against it; it is run only when the
   owner asks.

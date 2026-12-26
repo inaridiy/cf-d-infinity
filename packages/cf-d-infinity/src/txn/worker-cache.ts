@@ -146,8 +146,10 @@ class RowidBlocks {
    * 予約位置 (`next`) を進めずに、これからの複数行 INSERT が順に `take` する自動採番候補 ID 列を見積もる。
    * `steps` の `null` は自動採番 1 件、`bigint` はその行の明示 IPK による `floor` 引き上げを表す。
    * 途中で `INT64_MAX` 到達や現ブロック超過が起きた場合は、現ブロックで賄える先頭分だけを安全に返す (例外は投げない)。
+   * `after` は、まだ取っていないが使うと見込んだ値の最大。見積りをその次から始めるだけで、それが現ブロックを超えても、新しい
+   * ブロックは予約しない (残りの値を捨てることになり、見込んだ値もずれる)。
    */
-  async peekSequence(tableId: number, steps: readonly (bigint | null)[], initialFloor = 0n, limit = INT64_MAX): Promise<bigint[]> {
+  async peekSequence(tableId: number, steps: readonly (bigint | null)[], initialFloor = 0n, limit = INT64_MAX, after = 0n): Promise<bigint[]> {
     if (!steps.some((s) => s === null)) return [];
     let block = this.blocks.get(tableId);
     const firstFloor = steps[0] !== null && steps[0]! > initialFloor ? steps[0]! : initialFloor;
@@ -164,7 +166,7 @@ class RowidBlocks {
     const out: bigint[] = [];
     let simNext = block.next;
     const simEnd = block.end;
-    let simFloor = initialFloor;
+    let simFloor = initialFloor > after ? initialFloor : after;
     for (const step of steps) {
       if (step !== null) {
         if (step > simFloor) simFloor = step;

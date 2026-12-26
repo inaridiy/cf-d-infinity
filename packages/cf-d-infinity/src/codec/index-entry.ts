@@ -104,10 +104,12 @@ export function keyFollowOf(table: TableSchema, index: IndexSchema | undefined):
   return index && isKeyIndex(index) ? { tableId: table.tableId, indexId: index.indexId } : undefined;
 }
 
-/** follow の指す索引の項目 (キーと値) から、その行のキーを作る。その索引の項目でなければ null。 */
-export function rowKeyOfKeyEntry(follow: KeyFollow, key: Uint8Array, value: Uint8Array): Uint8Array | null {
+/** follow (いくつかの表のものを並べてもよい) の指す索引の項目 (キーと値) から、その行のキーを作る。どの索引の項目でもなければ null。 */
+export function rowKeyOfKeyEntry(follows: KeyFollow | readonly KeyFollow[], key: Uint8Array, value: Uint8Array): Uint8Array | null {
   const h = decodeDataKeyHeader(key);
-  if (!h || h.tableId !== follow.tableId || h.kind !== follow.indexId || follow.indexId === 0) return null;
+  if (!h || h.kind === 0) return null;
+  const follow = "tableId" in follows ? follows : follows.find((f) => f.tableId === h.tableId && f.indexId === h.kind);
+  if (!follow || h.tableId !== follow.tableId || h.kind !== follow.indexId) return null;
   const values = decodeRow(value);
   const rowid = values[values.length - 1];
   if (!rowid || rowid.tag !== "int") return null;

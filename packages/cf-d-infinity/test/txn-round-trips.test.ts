@@ -177,7 +177,9 @@ const AUTO: readonly Auto[] = [
   // 複合主キーの先頭の列の接頭辞と、その中の順 (1 つの slot の中にある)。
   // 行が要る接頭辞の読取は、項目を走査する Region が行も返す (scan の follow)。
   ["SELECT chunk_index, body FROM chunks WHERE request_id = ?", ["r1"], 1, 40], // 前: 2 段・40 行
-  ["SELECT chunk_index FROM chunks WHERE request_id = ? AND content_id = ? ORDER BY chunk_index DESC LIMIT 3", ["r1", "c0"], 1, 7],
+  ["SELECT chunk_index FROM chunks WHERE request_id = ? AND content_id = ? ORDER BY chunk_index DESC LIMIT 3", ["r1", "c0"], 1, 7],  // 最初の衝突で止まる文が、新しい行を入れるとき。制約を 1 つずつ確かめてから rowid の空きを読んでいた (前: 3 段と 5 段)。
+  ["INSERT INTO requests VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET status = excluded.status", ["r8", "o1", "fresh"], 2, 0],
+  ["INSERT OR IGNORE INTO t VALUES (?, ?, ?, ?)", ["a8", "a8@x", 1, "v"], 4, 0],
 ];
 
 describe("autocommit の 1 文の直列の往復と、読む行", () => {

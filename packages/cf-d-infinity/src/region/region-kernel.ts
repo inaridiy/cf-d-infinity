@@ -628,10 +628,11 @@ export class RegionKernel {
    *
    * follow を渡すと、読んだ値が宣言した主キーの索引の項目で、その指す行をこの Region が持つとき、行も同じ時刻で読んで rows の
    * i 番目に載せる (持たなければ null: 呼ぶ側が行の Region へ読みに行く)。行は「同じ時刻の、もう 1 つの点読取」で、予約と窓は
-   * 項目と同じ規則で調べる (Q2)。行の大きさも maxBytes に数える。
+   * 項目と同じ規則で調べる (Q2)。行の大きさも maxBytes に数える。follow は、表ごとのものを並べて渡せる (いくつかの表の項目を
+   * 1 回で読む束の先読み)。項目ごとの規則は同じ。
    */
   batchGet(
-    req: Epoch & Snapshot & { keys: readonly Uint8Array[]; maxBytes?: number; follow?: KeyFollow },
+    req: Epoch & Snapshot & { keys: readonly Uint8Array[]; maxBytes?: number; follow?: KeyFollow | readonly KeyFollow[] },
   ): ReadResult<(Uint8Array | null)[]> & { rows?: (KvEntry | null)[] } {
     const { keys, maxBytes = DEFAULT_SCAN_BYTES, follow } = req;
     const spans = keys.map(point);

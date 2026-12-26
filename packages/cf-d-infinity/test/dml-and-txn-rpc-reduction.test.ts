@@ -109,12 +109,13 @@ describe("[DINF-R2A] 冗長 RPC / 書込省略の安全性と境界条件", () =
       await admin.run(`CREATE TABLE b (owner_id TEXT NOT NULL PRIMARY KEY, plan TEXT NOT NULL)`);
       await admin.run(`INSERT INTO b VALUES ('u1', 'pro')`);
 
-      // 衝突時の DO NOTHING: 主キーの項目 (行と同じ d/ の r0 にある) の get が 1 回だけ。行は読まず、allocateRowid も 0 回。
+      // 衝突時の DO NOTHING: 主キーの項目 (行と同じ d/ の r0 にある) を読む RPC が 1 回だけ。行は読まず、allocateRowid も 0 回。
+      // 入れることになったときの rowid の空きは、同じ RPC に相乗りして読む (新しい行の往復が 1 つ減る。RPC は増えない)。
       const { client, calls } = withRpcLog(c);
       const e = new SqlEngine(client);
       const res = await e.run(`INSERT INTO b VALUES ('u1', 'free') ON CONFLICT (owner_id) DO NOTHING`);
       expect(res.changes).toBe(0);
-      expect(calls).toEqual(["r0:get"]);
+      expect(calls).toEqual(["r0:batchGet"]);
 
       // 並行 SSI: T1 が DO NOTHING で 'u1' の u/ を読み別行へ書く間に T2 が 'u1' を DELETE すると T1 は ConflictError
       await admin.run(`CREATE TABLE log (id INTEGER PRIMARY KEY, msg TEXT)`);

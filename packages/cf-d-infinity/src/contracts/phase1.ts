@@ -555,12 +555,20 @@ export interface TxnHandle {
    * `follow` を渡すと、宣言した主キーの索引の項目を読んだ Region が、その項目の指す行も同じ時刻で読んで返す (行がその Region に
    * あるとき)。行は返り値には載らない: 取引が項目と同じように覚え、行のキーも読取集合に載せるので、続けて行のキーを読む呼出は
    * RPC を送らずに答えを得る。行が別の Region にあれば、その呼出が今までどおり読みに行く (答えは同じで、往復が 1 つ増える)。
+   * いくつかの表の項目を 1 回で読むときは、表ごとの follow を並べて渡す (束の先読み)。
    *
+   * `ride` は、相乗りで読んでおくキー。この呼び出しが `keys` のために RPC を送る Region が持つものだけを、同じ RPC で読む
+   * (そのために RPC を増やさない)。値は返さず、検証を求めない読取 (`recordReadSpan: false`) として取引が覚える。
    * `sizes` は、読む前に分かっている値の大きさ (`keys` と同じ並び。TOAST のチャンク)。RPC の分け方だけに使い、答えには関わらない。
    */
   batchGet(
     keys: readonly Uint8Array[],
-    opts?: { recordReadSpan?: boolean; follow?: KeyFollow; sizes?: readonly number[] },
+    opts?: {
+      recordReadSpan?: boolean;
+      follow?: KeyFollow | readonly KeyFollow[];
+      sizes?: readonly number[];
+      ride?: readonly Uint8Array[];
+    },
   ): Promise<(Uint8Array | null)[]>;
 
   /** 自身の未確定書込バッファに未適用の変更があるか。 */
@@ -617,8 +625,20 @@ export interface TxnHandle {
   allocateRowid(tableId: number, slot?: number): Promise<bigint>;
   /**
    * 複数行 INSERT の事前一括空き確認用: 予約範囲を消費せずに後続の自動採番候補の `d/` キー列を返す。
+   * after を渡すと、rowid を after まで使ったものとして、その次から見積もる (束の先読みが、前の文の採番に続ける)。
    */
-  peekRowidKeys?(tableId: number, steps: readonly RowidStep[]): Promise<Uint8Array[]>;
+  peekRowidKeys?(tableId: number, steps: readonly RowidStep[], after?: bigint): Promise<Uint8Array[]>;
+  /**
+   * key の点読取に、RPC を送らずに答えられるか (自分の未確定の書込、覚えている値)。答えは「今は手元にある」だけで、値は返さない。
+   * 読んだことにはならないので、読取集合には何も載らない。先読みするかどうかを決めるのに使う。持たない実装は、常に手元にないとみなす。
+   */
+  hasLocal?(key: Uint8Array): boolean;
+  /**
+   * 後の点読取のために、keys を読んで覚えておく (`recordReadSpan: false` の batchGet と同じ RPC と規則)。値 (と follow の行) の
+   * 合計が atMostBytes を超える手前まで読み、残りは読まない。どのキーを覚えたかは hasLocal で分かる。値を返さないのは、
+   * 「読まなかった」と「無い」を取り違えないためである。持たない実装では、先読みをしない。
+   */
+  prefetch?(keys: readonly Uint8Array[], opts: { follow?: readonly KeyFollow[]; ride?: readonly Uint8Array[]; atMostBytes: number }): Promise<void>;
 
   /**
    * 未確定書込を 1PC または TxDO 2PC で原子コミットする。

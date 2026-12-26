@@ -102,6 +102,11 @@ export interface TxnFaults {
   keyEntryDeleteLost?: boolean;
   /** 規則 5: 取引が覚えていた値で答えた点読取を、読取集合に載せない (先読みした値は、最初に読んだときには載せていない)。 */
   cachedPointReadsUnrecorded?: boolean;
+  /**
+   * 不変条件 (自分の書込を読む): 点読取が、自分の未確定の書込より先に、覚えていた値を見る。読んでから書いた鍵や、先読みした鍵を
+   * 書いた後で読むと、書く前の値で答える。
+   */
+  cacheBeforeOwnWrites?: boolean;
 }
 
 export interface TxnServices {
@@ -325,9 +330,11 @@ type Blocked =
   | Extract<Awaited<ReturnType<MetaRpc["reserveDdl"]>>, { ok: false }>;
 type Reply = { ok: true } | { status: "ok" } | Blocked;
 type ReadOptions = { recordReadSpan?: boolean; follow?: KeyFollow; only?: KindFilter };
+/** batchGet の指定 (contracts/phase1.ts の TxnHandle.batchGet)。 */
+type PointReadOptions = NonNullable<Parameters<TxnHandle["batchGet"]>[1]>;
 type Participant = { regionId: string; req: Omit<CommitRequest, "txId"> };
 /** bytes は、読む前に分かっている値の大きさ (batchGet の sizes)。 */
-type Wanted = { key: Uint8Array; at: number[]; bytes: number };
+type Wanted = { key: Uint8Array; at: number[]; bytes: number; ride?: boolean };
 /** 取引の中の DDL のために TxDO と MetaDO に持つ予約 (Q9)。期限の他は、延長のたびに同じ登録を送り直すために覚える。 */
 interface SchemaHold {
   readonly txId: string;
@@ -584,6 +591,9 @@ class DistributedTxnHandle implements TxnHandle {
       // follow で読んであった行。ここからは、点読取で読んだ値と同じに扱う (大き過ぎて覚えられなくても、この読取には答える)。
       const row = this.followedRows.get(id);
       if (!row) return undefined;
+      // 先読み (recordReadSpan: false) が値を覗くだけなら、行は置いたままにする。pointCache へ移すと、そこの上限 (1 MiB) で、まだ
+      // 使っていない行を追い出すことがある。
+      if (opts.recordReadSpan === false) return { hit: true, value: row.value.slice() };
       this.followedRows.delete(id);
       this.followedBytes -= row.value.byteLength;
       this.cachePoint(id, row.value, row.recorded);
@@ -1115,7 +1125,13 @@ class DistributedTxnHandle implements TxnHandle {
     }
   }
 
-  async peekRowidKeys(tableId: number, steps: readonly RowidStep[]): Promise<Uint8Array[]> {
+  hasLocal(key: Uint8Array): boolean {
+    const id = bytesToHex(key);
+    if (this.lastWrite.has(id) || this.vacant === id || (this.created.length > 0 && this.isOwn(point(key)))) return true;
+    return !this.services.disablePointCache && (this.pointCache.has(id) || this.followedRows.has(id));
+  }
+
+  async peekRowidKeys(tableId: number, steps: readonly RowidStep[], after = 0n): Promise<Uint8Array[]> {
     this.checkOpen();
     const table = this.catalog.tablesById.get(tableId);
     const pk = table?.pkColumns[0];
@@ -1125,10 +1141,10 @@ class DistributedTxnHandle implements TxnHandle {
     if (placesRowsByRowid(table)) {
       const slots = steps.filter((s) => typeof s !== "bigint");
       const counted = steps.map((s) => (typeof s === "bigint" ? rowidSeq(s) : null));
-      const seqs = await this.cache.rowids.peekSequence(tableId, counted, rowidSeq(written), MAX_ROWID_SEQ);
+      const seqs = await this.cache.rowids.peekSequence(tableId, counted, rowidSeq(written), MAX_ROWID_SEQ, rowidSeq(after));
       ids = seqs.map((seq, i) => rowidOf(seq, slots[i] ?? 0));
     } else {
-      ids = await this.cache.rowids.peekSequence(tableId, steps.map((s) => (typeof s === "bigint" ? s : null)), written);
+      ids = await this.cache.rowids.peekSequence(tableId, steps.map((s) => (typeof s === "bigint" ? s : null)), written, undefined, after);
     }
     return ids.map((id) => {
       const value = sqlInt(id);
@@ -1143,6 +1159,8 @@ class DistributedTxnHandle implements TxnHandle {
     if (this.services.faults?.pointReadsUnrecorded) opts = { ...opts, recordReadSpan: false };
     const spans = normalize([point(key)]);
     const id = bytesToHex(key);
+    const stale = this.services.faults?.cacheBeforeOwnWrites ? this.readCachedPoint(id, key, opts) : undefined;
+    if (stale) return stale.value;
     const op = this.lastWrite.get(id);
     if (op) return op.kind === "put" ? op.value.slice() : null;
     if (this.vacant === id || this.isOwn(spans[0]!)) return null;
@@ -1178,17 +1196,27 @@ class DistributedTxnHandle implements TxnHandle {
     }
   }
 
-  async batchGet(keys: readonly Uint8Array[], opts: ReadOptions & { sizes?: readonly number[] } = {}) {
+  batchGet(keys: readonly Uint8Array[], opts: PointReadOptions = {}) {
+    return this.readPoints(keys, opts);
+  }
+  async prefetch(keys: readonly Uint8Array[], opts: { follow?: readonly KeyFollow[]; ride?: readonly Uint8Array[]; atMostBytes: number }) {
+    // 覚えない設定で読んでも、誰も使えない。
+    if (!this.services.disablePointCache) await this.readPoints(keys, { ...opts, recordReadSpan: false }, opts.atMostBytes);
+  }
+  /** atMostBytes を渡すと (prefetch)、応答が大きさの上限で切れた続きを読まない。読まなかったキーの位置も null なので、値を呼出元へ渡さない。 */
+  private async readPoints(keys: readonly Uint8Array[], given: PointReadOptions, atMostBytes?: number) {
     this.checkOpen();
-    if (this.services.faults?.pointReadsUnrecorded) opts = { ...opts, recordReadSpan: false };
+    const opts = { ...given, follow: undefined, ...(this.services.faults?.pointReadsUnrecorded ? { recordReadSpan: false } : {}) };
     const out: (Uint8Array | null)[] = new Array<Uint8Array | null>(keys.length).fill(null);
     // 同じキーは 1 度だけ尋ね、答えを全ての位置へ配る。
     const wanted = new Map<string, Wanted>();
     keys.forEach((key, i) => {
       const id = bytesToHex(key);
       // 未確定書込は最後の書込が勝つ。削除は null として RPC を送らずに答える。この取引が作った表には他に何もない。
+      const stale = this.services.faults?.cacheBeforeOwnWrites ? this.readCachedPoint(id, key, opts) : undefined;
       const op = this.lastWrite.get(id);
-      if (op) out[i] = op.kind === "put" ? op.value.slice() : null;
+      if (stale) out[i] = stale.value;
+      else if (op) out[i] = op.kind === "put" ? op.value.slice() : null;
       else if (this.created.length && this.isOwn(point(key))) out[i] = null;
       else {
         const cached = this.readCachedPoint(id, key, opts);
@@ -1200,9 +1228,22 @@ class DistributedTxnHandle implements TxnHandle {
     if (wanted.size === 0) return out;
     const items = [...wanted.values()];
     const spans = normalize(items.map(({ key }) => point(key)));
+    // 相乗りのキー: keys のために RPC を送る Region が持つものだけを、同じ束に足す。値は返さず、検証を求めない読取として覚える。
+    const riding: Wanted[] = [];
+    if (opts.ride?.length && !this.services.disablePointCache) {
+      const contacted = new Set(items.map(({ key }) => this.ownerOf(key)));
+      for (const key of opts.ride) {
+        const id = bytesToHex(key);
+        if (wanted.has(id) || this.hasLocal(key) || !contacted.has(this.ownerOf(key))) continue;
+        const item: Wanted = { key, at: [], bytes: 0, ride: true };
+        wanted.set(id, item);
+        riding.push(item);
+      }
+      items.push(...riding);
+    }
     const { rpc } = this.services;
     // 項目の指す行も一緒に読む。行は覚えておいて後の読取に答えるので、覚えない設定では頼まない。
-    const follow = this.services.disablePointCache ? undefined : opts.follow;
+    const follow = this.services.disablePointCache || (Array.isArray(given.follow) && given.follow.length === 0) ? undefined : given.follow;
     const follows = follow !== undefined;
     const chunkSize = this.services.batchGetChunkSize ?? DEFAULT_BATCH_GET_CHUNK_SIZE;
     // 現在の経路で Region ごとに束ね、束を chunkSize 件ずつに切る。Region の順は経路の順 (決定的)。大きさが分かっている値は、
@@ -1228,6 +1269,8 @@ class DistributedTxnHandle implements TxnHandle {
       });
     };
     const bundles = group(items, 0);
+    // 大きさの上限のある読取 (先読み) は、上限を束に分けて Region に渡し、応答が切れても続きを読まない。
+    const share = atMostBytes === undefined ? undefined : Math.max(1, Math.floor(atMostBytes / bundles.length));
     const hasHotBundleKey = (b: Bundle) =>
       !this.readOnly && b.items.some((w) => this.advisoryLockFor(w.key) !== undefined);
     // 全ての束が同じ readTs で揃うまで読み直す。揃うまで 1 件も返さないので、読み直しは呼出元から見えない。
@@ -1244,7 +1287,7 @@ class DistributedTxnHandle implements TxnHandle {
       const runBundle = async (b: Bundle, queue: Bundle[], ordered: boolean) => {
         // 別の束が経路を取り直していれば、送る前にこの束だけを新しい経路で束ね直す。
         if (!this.routes.includes(b.r)) return regroup(b, b.attempt, queue, ordered);
-        const req = { ...this.epochs(b.r), keys: b.items.map((w) => w.key), ...(follow ? { follow } : {}) };
+        const req = { ...this.epochs(b.r), keys: b.items.map((w) => w.key), ...(follow ? { follow } : {}), ...(share !== undefined ? { maxBytes: share } : {}) };
         let rows: (KvEntry | null)[] | undefined;
         try {
           const { value, at } = await this.visit(b, async (snapshot) => {
@@ -1269,7 +1312,7 @@ class DistributedTxnHandle implements TxnHandle {
           });
           // 応答は大きさの上限で切れる。読めた分だけをこの束に残し、続きは同じ宛先の新しい束にして同じ時刻で読む。
           // 窓は、応答に載らなかったキーも含めて Region が調べ終えている (met)。
-          if (value.length < b.items.length) {
+          if (value.length < b.items.length && share === undefined) {
             const rest: Bundle = { r: b.r, items: b.items.slice(value.length), attempt: 0, met: b.met, follows };
             bundles.push(rest);
             if (ordered) queue.unshift(rest);
@@ -1298,12 +1341,18 @@ class DistributedTxnHandle implements TxnHandle {
         await drainPool(stale, this.concurrency(), (b) => runBundle(b, stale, false));
       }
     }
-    this.handOver(spans, opts);
+    if (share === undefined) {
+      this.handOver(spans, opts);
+      this.handOver(riding.map(({ key }) => point(key)), { recordReadSpan: false });
+    } else {
+      // 読めたキーだけを控える (応答に載らなかったキーは、読んでいない)。
+      this.handOver(normalize(bundles.flatMap((b) => b.items.map(({ key }) => point(key)))), opts);
+    }
     const recorded = opts.recordReadSpan !== false;
     for (const { items, values, rows } of bundles)
-      items.forEach(({ key, at }, i) => {
+      items.forEach(({ key, at, ride }, i) => {
         const value = values![i] ?? null;
-        this.cachePoint(bytesToHex(key), value, recorded);
+        this.cachePoint(bytesToHex(key), value, recorded && !ride);
         at.forEach((pos, k) => (out[pos] = value && k ? value.slice() : value));
         this.takeFollowed(rows?.[i], opts);
       });

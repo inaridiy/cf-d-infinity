@@ -23,6 +23,7 @@ import {
   formatPhysicalPlan,
   type BoundStatement,
 } from "../sql/plan";
+import { BATCH_PREFETCH_MAX_STATEMENTS, PROBE_CONNECTION, prefetchBatch, type ProbeRun } from "./batch-prefetch";
 import { executeCreateTableAs, executeDelete, executeInsert, executeUpdate } from "./dml";
 import { collectPlanRows, type ExecRuntime } from "./operators";
 import { Unit, type Position, type UnitFaults } from "./unit-retry";
@@ -44,7 +45,17 @@ export interface SqlEngineOptions {
   readonly maxMemoryBytes?: number;
   /** 項目を束で読んで条件に当てる読み方の、束の大きさ (OptimizeOptions.orderedFilter)。試験が小さい表で、束を重ねる道と切り替わる道を通すのに使う。 */
   readonly orderedFilter?: OptimizeOptions["orderedFilter"];
-  readonly faults?: UnitFaults;
+  /**
+   * false にすると、束の先読み (batch-prefetch.ts) をしない。答えは同じで、往復が文の数に比例する。先読みの効き目を測る試験と、
+   * 先読みを疑うときの切り分けに使う。
+   */
+  readonly batchPrefetch?: boolean;
+  readonly faults?: UnitFaults & BatchPrefetchFaults;
+}
+
+export interface BatchPrefetchFaults {
+  /** 束の先読みの RPC が失敗する (鍵を集めた後で投げる)。先読みは捨てられ、文は今までどおりに読む。 */
+  batchPrefetchFails?: boolean;
 }
 
 /** 1 つの要求の中の 1 段。文面に文が複数あれば順に実行し、最後の文の結果を段の結果とする。 */
@@ -87,7 +98,8 @@ export class SqlEngine {
   private readonly maxMemoryBytes?: number;
   private readonly orderedFilter?: OptimizeOptions["orderedFilter"];
   private readonly runtime: Runtime;
-  private readonly faults: UnitFaults;
+  private readonly faults: UnitFaults & BatchPrefetchFaults;
+  private readonly batchPrefetch: boolean;
   /** セッション内の直近確定時刻 (causal read-your-own-commits 用 minReadTs)。 */
   private lastCommitTs?: HlcBytes;
   /** changes()・last_insert_rowid()・random() の見るもの。この SqlEngine が 1 本の接続である。 */
@@ -105,6 +117,7 @@ export class SqlEngine {
     this.orderedFilter = opts.orderedFilter;
     this.runtime = client.runtime ?? systemRuntime;
     this.faults = opts.faults ?? {};
+    this.batchPrefetch = opts.batchPrefetch !== false;
     this.connection = new ConnectionState(this.runtime);
   }
 
@@ -250,6 +263,53 @@ export class SqlEngine {
       return false;
     };
 
+    /** 先読みを済ませた所 (その取引で、この位置の手前まで)。 */
+    let ahead: { readonly txn: TxnHandle; readonly step: number; readonly stmt: number } | null = null;
+    /** 1 つの窓で空実行する文の数。行の大きい表で窓が途中で切れたら、次の窓は、読めた数の 2 倍までにする (空実行を無駄にしない)。 */
+    let reach = BATCH_PREFETCH_MAX_STATEMENTS;
+    /**
+     * 開いている取引の中で、from から続く文の読む鍵を先に読む (batch-prefetch.ts)。窓は、取引の制御と DDL、束縛できない文、
+     * 読めない段の手前まで。先読みは答えも誤りも変えない: 失敗は捨てて、文が自分で読む。
+     */
+    const prefetch = async (from: Position) => {
+      const txn = this.activeTxn;
+      if (!txn || txn.readOnly || !this.batchPrefetch || this.disableOptimizations) return;
+      if (ahead?.txn === txn && (from.step < ahead.step || (from.step === ahead.step && from.stmt < ahead.stmt))) return;
+      const runs: ProbeRun[] = [];
+      /** runs と同じ並びの、その文の位置。 */
+      const starts: { step: number; stmt: number }[] = [];
+      let end = { step: from.step, stmt: from.stmt };
+      window: for (let step = from.step; step < steps.length; step++) {
+        let text: StepText;
+        try {
+          text = textOf(step);
+        } catch {
+          break;
+        }
+        let offset = step === from.step ? from.paramOffset : 0;
+        for (let i = step === from.step ? from.stmt : 0; i < text.asts.length; i++) {
+          end = { step, stmt: i };
+          const probe = runs.length < reach ? this.probeOf(text.asts[i]!, text.params, offset, txn) : null;
+          if (!probe) break window;
+          if (probe.run) {
+            runs.push(probe.run);
+            starts.push(end);
+          }
+          offset += probe.paramCount;
+        }
+        end = { step: step + 1, stmt: 0 };
+      }
+      // 窓の終わりの文 (COMMIT など) では、もう 1 度ここへ来ても何もしない。その次の文から、新しい窓を始める。
+      ahead = { txn, step: end.step, stmt: end.stmt + (end.step === from.step && end.stmt === from.stmt ? 1 : 0) };
+      if (runs.length < 2) return;
+      const done = await prefetchBatch(txn, runs, this.faults).catch(() => runs.length);
+      if (done >= runs.length) reach = BATCH_PREFETCH_MAX_STATEMENTS;
+      // 鍵の数か値の大きさの上限で止まったら、続きの文から次の窓を始める。
+      else if (done > 0) [ahead, reach] = [{ txn, ...starts[done]! }, Math.max(2, done * 2)];
+      // 最初の文の値も覚えられなかった (取引が覚えない大きさの行)。この要求では、もう先読みしない。
+      else ahead = { txn, step: steps.length, stmt: 0 };
+    };
+
     let at: Position = { step: 0, stmt: 0, paramOffset: 0 };
     let last: SqlQueryResult = { columns: [], rows: [] };
     let unit: Unit | null = null;
@@ -268,6 +328,7 @@ export class SqlEngine {
         if (at.stmt < asts.length) {
           if (step.keepsTransaction && endsTransaction(asts[at.stmt]!)) throw step.keepsTransaction();
           if (!this.activeTxn || this.faults.retryOpenTransaction) unit ??= new Unit(at, this.connection, this.runtime, this.faults);
+          await prefetch(at);
           const { result, paramCount } = await this.runStatement(asts[at.stmt]!, params, at.paramOffset, unit);
           last = result;
           at = { step: at.step, stmt: at.stmt + 1, paramOffset: at.paramOffset + paramCount };
@@ -316,6 +377,35 @@ export class SqlEngine {
         throw e;
       }
     }
+  }
+
+  /**
+   * 束の先読みのために、文 ast を取引 txn の版に束縛して、空実行の仕方を返す。窓の終わりになる文 (取引の制御、DDL、束縛できない文)
+   * は null。先読みしない形の文 (TRIGGER のある表、INSERT … SELECT、FTS5 の表) は、run が null。
+   */
+  private probeOf(ast: Ast, params: readonly SqlValue[], offset: number, txn: TxnHandle): { run: ProbeRun | null; paramCount: number } | null {
+    let bound: ReturnType<typeof bindAstStatementWithMeta>;
+    try {
+      bound = bindAstStatementWithMeta(ast, txn.catalog);
+    } catch {
+      return null;
+    }
+    const { stmt, paramCount } = bound;
+    if (stmt.kind !== "query" && stmt.kind !== "insert" && stmt.kind !== "update" && stmt.kind !== "delete") return null;
+    if (stmt.kind !== "query" && (stmt.triggers || stmt.table.fts)) return { run: null, paramCount };
+    if (stmt.kind === "insert" && ((!stmt.defaultValues && stmt.source?.kind !== "values") || stmt.upserts.some((u) => u.triggers))) return { run: null, paramCount };
+    const own = paramCount === 0 && offset === 0 ? params : params.slice(offset, offset + paramCount);
+    const run: ProbeRun = async (probe) => {
+      const optOpts = { ...this.getOptOptions(own), connection: PROBE_CONNECTION };
+      if (stmt.kind === "insert") await executeInsert(stmt, probe, own, optOpts, optOpts.nowMs);
+      else if (stmt.kind === "update") await executeUpdate(stmt, probe, own, optOpts, optOpts.nowMs);
+      else if (stmt.kind === "delete") await executeDelete(stmt, probe, own, optOpts, optOpts.nowMs);
+      else {
+        const rt: ExecRuntime = { txn: probe, params: own, nowMs: optOpts.nowMs, optOptions: optOpts, maxMemoryBytes: this.maxMemoryBytes, uncorrelatedCache: new Map() };
+        await collectPlanRows(optimizeAndPlan(stmt.plan, optOpts), rt);
+      }
+    };
+    return { run, paramCount };
   }
 
   private async bind(

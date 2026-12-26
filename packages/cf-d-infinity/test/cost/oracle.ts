@@ -404,19 +404,13 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
       for (const bed of [beds.small, beds.large]) {
         const total: TxnCost = { statements: picked.length, rpcs: 0, trips: 0, rows: 0, aloneRpcs: 0, aloneTrips: 0, commit: { rpcs: 0, trips: 0 } };
         await bed.begin();
+        const suspects = new Map<number, Measure>();
         for (const [k, { stmt, alone }] of picked.entries()) {
           const got = await bed.measure(stmt.sql, "txn");
           const diff = answerDiff(stmt, bed.sqlite(stmt.sql, "txn"), got.outcome);
           const where = { cause: causeOf(stmt, []), seed, index: k, sql: stmt.sql, tags: stmt.tags };
           if (diff) report.findings.push({ kind: "txn-answer", ...where, detail: `取引の ${k} 文目 (詰め物 ${bed.n} 行): ${diff}` });
-          // 取引の中では、自分の書込を重ねて読む分だけ余分が要る。単独のときの数倍を超えたら、読み方が変わっている。
-          if (got.rows > alone.rows * 3 + 64 + bed.n / 4 || got.rpcs > alone.rpcs * 2 + 4)
-            report.findings.push({
-              kind: "txn-cost",
-              ...where,
-              ...(readsSlotRuns(await bed.explain(stmt.sql)) ? { cause: "key-order-own-writes" } : {}),
-              detail: `取引の ${k} 文目 (詰め物 ${bed.n} 行): 読む行 単独 ${alone.rows} → 取引 ${got.rows}、RPC ${alone.rpcs} → ${got.rpcs} (${got.methods})、直列の往復 ${alone.trips} → ${got.trips}`,
-            });
+          if (costsMoreInTxn(got, alone, bed.n)) suspects.set(k, got);
           total.rpcs += got.rpcs;
           total.trips += got.trips;
           total.rows += got.rows;
@@ -426,6 +420,25 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
         const commit = await bed.end("COMMIT");
         total.commit = { rpcs: commit.rpcs, trips: commit.trips };
         report.txn.push(total);
+        if (suspects.size === 0) continue;
+        // alone は、取引の前の文が何も書いていないデータで測った。前の文が、範囲の端になる値を書き換えれば、当たる行は正しく増える。
+        // 同じ文を同じ順に、1 文ずつ確定しながら別の写しへ流し、その文の番のデータでの単独の費用と比べ直す。
+        const twin = await CostBed.build(schema, bed.n, layout, seed, { disableOptimizations: Boolean(opts.disableOptimizations) });
+        try {
+          for (const [k, { stmt }] of picked.slice(0, Math.max(...suspects.keys()) + 1).entries()) {
+            const alone = await twin.measure(stmt.sql, "auto");
+            const got = suspects.get(k);
+            if (!got || !costsMoreInTxn(got, alone, bed.n)) continue;
+            report.findings.push({
+              kind: "txn-cost",
+              cause: readsSlotRuns(await twin.explain(stmt.sql)) ? "key-order-own-writes" : causeOf(stmt, []),
+              seed, index: k, sql: stmt.sql, tags: stmt.tags,
+              detail: `取引の ${k} 文目 (詰め物 ${bed.n} 行): 読む行 単独 ${alone.rows} → 取引 ${got.rows}、RPC ${alone.rpcs} → ${got.rpcs} (${got.methods})、直列の往復 ${alone.trips} → ${got.trips}`,
+            });
+          }
+        } finally {
+          twin.close();
+        }
       }
   } finally {
     beds.small.close();
@@ -433,6 +446,9 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
   }
   return report;
 }
+
+/** 取引の中では、自分の書込を重ねて読む分だけ余分が要る。単独のときの数倍を超えたら、読み方が変わっている。 */
+const costsMoreInTxn = (got: Measure, alone: Measure, n: number) => got.rows > alone.rows * 3 + 64 + n / 4 || got.rpcs > alone.rpcs * 2 + 4;
 
 /** 落とす検出: 答えの違い・拒否と、既知でない原因の費用。 */
 export function failures(report: SeedReport): Finding[] {
