@@ -287,11 +287,19 @@ enters the read set, so a concurrent write to the table is a conflict. The shape
 
 | Shape | Why | What reads less today |
 |---|---|---|
-| `WHERE status = ? ORDER BY a LIMIT n` with a secondary index on `a` only | a secondary index is read in order, and stops after `n` rows, only when it also takes every condition as an equality on its leading columns; with a condition left over, how far the scan must go is unknown. When `a` is the row key (`INTEGER PRIMARY KEY`, or the key of a `WITHOUT ROWID` table), the statement does stop after `n` matching rows: the Region applies the condition while it reads in key order. When `a` is a key declared on a rowid table, it stops only if the statement also has a range on it (`AND a > ?`), and reads the table once otherwise (see [Data layout](#data-layout)) | an index on `(status, a)`, or a partial index `ON t (a) WHERE …` that the conditions imply |
+| `WHERE status = ? ORDER BY a LIMIT n` with a secondary index on `a` only | a secondary index is read in order, and stops after `n` rows, only when it also takes every condition as an equality on its leading columns; with a condition left over, how far the scan must go is unknown. When `a` is the row key (`INTEGER PRIMARY KEY`, or the key of a `WITHOUT ROWID` table), the statement does stop after `n` matching rows: the Region applies the condition while it reads in key order. When `a` is a key declared on a rowid table, it stops only if the statement also has a range on it (`AND a > ?`), and reads the table once otherwise (see [Data layout](#data-layout)). Reading the index on `a` in order and checking the condition on each row would stop early only when the condition matches often: each batch is two round trips (entries, then rows), so a condition that matches rarely costs two or more round trips on top of the one scan, and nothing in the statement tells which case it is | an index on the condition columns followed by the order column, `CREATE INDEX … ON t (status, a)`: it is read in order and stops after `n` rows. Or a partial index `ON t (a) WHERE …` that the conditions imply |
 | any read of a range in which the transaction has already written more than 4,096 keys (a bulk load followed by a query over the same table) | the list of written keys would be too large to send, so the Worker reads the range itself and applies its writes: no filter, aggregate or stop at `LIMIT` inside the Region. Below that size the read costs what it costs without the writes (see [Transactions](#transactions)) | read before writing, read a narrower range, or commit the load first |
 | `a = ? OR b > ?` over two indexes, when a term is only a range, or there are more than four terms | an `OR` of equalities (`email = ? OR name = ?`) is read as one index lookup per term. A range may match most of the table, and there are no table statistics to tell, so the statement keeps the one scan it has | two statements, or `UNION` |
-| a join of three or more tables where only a table written later has a narrow condition: `a JOIN b … JOIN c … WHERE c.tag = ?` | there are no table statistics, so inner joins start in the order they are written. With two tables, either order is read through the index | write the table with the narrow condition first: `c JOIN b … JOIN a …` |
+| a join of three or more tables where only a table written later has a narrow condition, `a JOIN b … JOIN c … WHERE c.tag = ?`, in one of the cases on the right | there are no table statistics, so joins are read in the order they are written, with two exceptions decided by the shape of the conditions. With two tables, either one is read first through the index. In a chain of three or more inner joins, when the first table has no condition that a key or an index can use and a later table has an equality or `IN` on a key or index column, reading starts from that table and follows the join equalities (`src/sql/join-start.ts`). The written order is kept when the later table has only a range; when the first table can use an index too (which of the two is narrower is unknown); when the chain has an outer join, a `CROSS JOIN` (the way to fix the order by hand, as in SQLite), a derived table, a table-valued function or FTS; when a condition can fail or calls `random()`; in a correlated subquery; and directly under a `LIMIT` without `ORDER BY`, which already stops when it has enough rows | write the table with the narrow condition first: `c JOIN b … JOIN a …` |
 | `LIKE 'x%'` on a `COLLATE NOCASE` column, `GLOB 'x*'` on any other | the prefix is not turned into an index range | a range condition: `name >= 'x' AND name < 'y'` |
+
+Starting an inner join from the narrow table rests on the assumption that an equality matches few rows, the same assumption
+that picks an index for one table. When the equality matches most of the table, the statement reads more than in the written
+order: index entries and rows instead of one scan per table, and lookups in batches. Measured with an equality that matches
+every row, it reads up to 1.7 times the rows, in up to 2.7 times the round trips and 4.7 times the Region requests
+(`test/join-start.test.ts`). Only the order of reading changes: the columns of `SELECT *` and the merged columns of `USING`
+and `NATURAL` stay as written, and `INSERT … SELECT` gives the same rowids as before. The order of rows without `ORDER BY`
+can change.
 
 A read in primary-key order that stops at `LIMIT` puts only what decided its answer into the read set: in every slot, the
 keys from the start of the range up to the last row it returned (for a declared key on a rowid table these are the keys
@@ -858,6 +866,7 @@ vitest run test/open` runs them. None depends on placement.
 |---|---|
 | `compound-real-column` | When a derived table, CTE or view is a compound query and its column has `REAL` affinity, SQLite reads the integers of the other arms as reals. D∞ keeps them integers (equal value, other `typeof`). |
 | `virtual-column-evaluated-eagerly` | D∞ computes the `VIRTUAL` columns that a query uses before it evaluates `WHERE`, so a guard in the same `WHERE` does not protect them (below). |
+| `insert-select-lookup-join-order` | `INSERT … SELECT` without `ORDER BY`, whose source starts from an index narrowed by a condition and joins another table by its primary key, numbers the rows in the order the lookups return, not in the order of that index. |
 | `using-text-affinity-number` | In a `RIGHT` or `FULL` join of three or more tables with `USING`, a merged column whose first table declares `TEXT` can hold a number of another table. SQLite then joins `5` with `5.0` of an untyped column; D∞ compares them as text. |
 
 In a recursive CTE whose recursive part has the CTE on the right of a `LEFT JOIN`, SQLite 3.51 reads the CTE's columns
@@ -879,6 +888,8 @@ Where SQL leaves the choice of a row open, SQLite takes the first one its plan h
   and so does the value shown for a group of equal but not identical values (`'a'` and `'A'` under `NOCASE`, `1` and
   `1.0`). A bare column next to one `min()` or `max()` comes from that row, as in SQLite.
 - A scalar subquery without `ORDER BY` that matches several rows returns one of them.
+- `UPDATE … FROM` in which several source rows match one target row uses one of them, as in SQLite. Which one depends on the
+  plan, and so on which table a join starts from.
 - `INSERT … SELECT` without `ORDER BY` gives automatic rowids in the order of the source table's primary key, or of the
   index that narrows it. SQLite sometimes reads a covering index instead.
 
