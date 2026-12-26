@@ -72,6 +72,7 @@ import {
   type SubqueryRunner,
 } from "../sql/expr";
 import { isEvalError, isPure } from "../sql/fallible";
+import { eagerNodes } from "../sql/dml-subqueries";
 import { castToRealValue } from "../sql/functions";
 import { jsonTableRows } from "../sql/json";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
@@ -134,6 +135,16 @@ export interface ExecRuntime {
   readonly topN?: { readonly scan: PhysicalPlan; readonly orderBy: readonly OrderByItem[]; readonly n: number };
 }
 
+/** 覚える節 (plan.ts の Shared) のうち、まだ作っていないものを作る。 */
+export async function buildShared(nodes: readonly Extract<LogicalPlan, { kind: "shared" }>[], rt: ExecRuntime): Promise<void> {
+  const cache = rt.uncorrelatedCache!;
+  for (const { key, input } of nodes) {
+    if (cache.has(key)) continue;
+    const plan = optimizeAndPlan(input, { ...rt.optOptions, params: rt.params, nowMs: rt.nowMs, maxMemoryBytes: rt.maxMemoryBytes });
+    cache.set(key, { rows: await collectPlanRows(plan, { ...rt, outerRows: undefined }), complete: true });
+  }
+}
+
 /** `ExecRuntime` から `EvalContext` (非相関サブクエリキャッシュ統合済み) を構築する。 */
 export function buildEvalContext(rt: ExecRuntime): EvalContext {
   const cache = rt.uncorrelatedCache ?? new Map<LogicalPlan | number, UncorrelatedCacheEntry>();
@@ -171,6 +182,7 @@ export function buildEvalContext(rt: ExecRuntime): EvalContext {
         // 相関副問い合わせは外側の行ごとに答えが変わる。
         stepCache: undefined,
       };
+      await buildShared(eagerNodes(query), subRt);
       const rows = await collectPlanRows(plan, subRt, maxRows);
       if (!correlated) {
         const complete = maxRows === undefined || rows.length < maxRows;

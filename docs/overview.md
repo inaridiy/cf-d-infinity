@@ -460,7 +460,9 @@ are not reachable over the Hrana HTTP endpoint.
 2. It asks every Region for a timestamp and takes the largest as `T`. Every commit acknowledged before the call is at or
    before `T` on its Region.
 3. It pins `T` on every Region. A Region refuses when it no longer accepts `E`; the driver then starts over. The pin
-   waits until every write prepared before `T` is decided, and from then on the Region commits only after `T`.
+   waits until every write and every schema change prepared before `T` is decided, and from then on the Region commits
+   only after `T`. A schema change that commits at or before `T` closes `E`, so the driver starts over with the new
+   catalog. Without this wait, a `DROP TABLE` prepared before `T` could sweep rows that the copied catalog still lists.
 4. It copies the rowid counters. A rowid is covered by its counter before the row commits, so counters read after the
    pins cover every row at `T`.
 5. `DinfMppExecutor` tasks read each Region's R2 snapshot at `T` (the reader of distributed queries) and write
@@ -923,9 +925,15 @@ When `(a, b) IN (…)` finds no equal row and the right side brings its own coll
 decides between 0 and `NULL` with the left side's collation. D∞ uses the collation of the comparison for both.
 
 `UPDATE t SET n = (SELECT r FROM numbered WHERE numbered.id = t.id)`, where `numbered` is a derived table or CTE with a
-window function, an aggregate, `DISTINCT` or `LIMIT` over `t`, computes `numbered` once, before the first row changes.
-SQLite computes it again after each changed row when the statement has `RETURNING`, uses an index on the changed column,
-or `t` is `WITHOUT ROWID`, so the numbers come out different there.
+window function, an aggregate, `DISTINCT` or `LIMIT` over `t`, computes `numbered` once, when the subquery first runs, as
+if it were written `AS MATERIALIZED`. SQLite decides by its cost estimate: it computes `numbered` again after each changed
+row when, for example, the table has a trigger, the `UPDATE` uses an index on the changed column, or the subquery is in
+`RETURNING` or in `DO UPDATE SET`, so the numbers come out different there. Written with `AS MATERIALIZED`, the statement
+gives the same result on both. What SQLite decides without an estimate is the same: a derived table that it merges into
+the subquery, one that returns at most a few rows (an aggregate without `GROUP BY`, a small `LIMIT`), and
+`NOT MATERIALIZED` read the rows changed so far. A subquery in `RETURNING` that does not depend on the row and does not
+read `t` directly runs once per statement; SQLite runs it once for the inserted and once for the updated rows of an
+upsert. The rule is in `src/sql/dml-subqueries.ts` and is checked by `test/update-reads-itself.test.ts`.
 
 The date and time functions (`date`, `time`, `datetime`, `julianday`, `unixepoch`, `strftime`, `timediff` and
 `CURRENT_*`) follow SQLite 3.51 and are compared with it on generated arguments. Three details differ. `'now'` is the
@@ -999,7 +1007,9 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 - **Statements.** 100,000 bytes per statement and 100 bound parameters per Durable Object SQLite statement (local and
   documented). D∞ never sends user SQL to the Durable Object SQLite, so these do not limit user statements.
 - **Alarms and input gates.** A Durable Object has one alarm. While a storage operation runs, the input gate holds back
-  other events. D∞ multiplexes its maintenance work on the single alarm.
+  other events. D∞ multiplexes its maintenance work on the single alarm. An alarm run that waits for R2 or an RPC lets
+  requests in, so a run that ends with nothing left to do keeps an alarm that a request set meanwhile. `alarm-owners`
+  checks that an object with work left always has an alarm.
 - **Automatic retries.** Since 2026-11-05 the runtime retries Durable Object RPCs it could not deliver. D∞'s
   protocols tolerate duplicated and reordered delivery; the simulator injects both.
 - **R2.** About one write per second to the same key. D∞ names objects by Region, sequence number and attempt, so the
@@ -1030,9 +1040,9 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
-- **Formal models.** Seventeen Quint models (`specs/`, Q1–Q12 plus Q2b to Q2e and Q3b) are checked on every run with 269 checks:
-  240 TLC runs and 29 `quint test` runs. The TLC runs are exhaustive green runs, 149 red runs against 144 seeded bugs, and
-  reachability witnesses. For 106 of the 144 bugs, a fault switch puts the same bug into the code, and a deterministic
+- **Formal models.** Seventeen Quint models (`specs/`, Q1–Q12 plus Q2b to Q2e and Q3b) are checked on every run with 272 checks:
+  243 TLC runs and 29 `quint test` runs. The TLC runs are exhaustive green runs, 150 red runs against 145 seeded bugs, and
+  reachability witnesses. For 107 of the 145 bugs, a fault switch puts the same bug into the code, and a deterministic
   simulator test replays the model's counterexample with the switch off and on. For the other 38, a test drives the same
   ordering on the fixed code only. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives

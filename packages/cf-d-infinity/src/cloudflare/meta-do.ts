@@ -5,6 +5,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { REGION_ID_RE, type RegionDescriptor } from "../contracts/phase1";
+import type { AlarmScheduler } from "../do-alarm";
 import { MetaAlarmMultiplexer, metaWorkNeedsAlarm, type MetaAlarmOptions, type MetaAlarmReport } from "../meta/meta-alarm";
 import { MetaKernel, type MetaRpc } from "../meta/meta-kernel";
 import type { R2BucketBackend } from "../r2/r2-backend";
@@ -12,7 +13,6 @@ import type { RegionRpc } from "../region/region-kernel";
 import { systemRuntime, type Runtime } from "../runtime";
 import type { SplitServices } from "../split/split-coordinator";
 import type { SqliteKvBackend } from "../storage/backend";
-import type { AlarmScheduler } from "../txn/tx-alarm";
 import { DistributedTxnClient } from "../txn/txn-client";
 import type { TxRpc } from "../txn/txdo";
 import { WorkerCache } from "../txn/worker-cache";

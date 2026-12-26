@@ -284,7 +284,7 @@ function nextLazyStep(name: string, argCount: number, at: number, known: SqlValu
 /**
  * 2 項演算の項を、評価する順に返す。副問い合わせのある側を後にし、先の側で答えが決まれば走らせない (計算と比較は NULL、AND は偽、
  * OR は真)。SQLite の exprEvalRhsFirst と同じ順である。UPDATE の SET が更新する表を読むとき、副問い合わせがいつ初めて走るかで
- * 見える行が変わるので、順まで揃える (update-values.ts)。`->` と `->>` は SQLite では関数で、両辺を左から評価する。
+ * 見える行が変わるので、順まで揃える (dml-subqueries.ts)。`->` と `->>` は SQLite では関数で、両辺を左から評価する。
  */
 export function evaluationOrder(e: Extract<BoundExpr, { kind: "binary" }>): readonly [BoundExpr, BoundExpr] {
   return !isJsonArrow(e.op) && exprContainsSubquery(e.left) && !exprContainsSubquery(e.right) ? [e.right, e.left] : [e.left, e.right];
@@ -445,13 +445,13 @@ export function evalExprSync(
         return sqlInt(expr.negated ? 1n : 0n);
       }
       const lv = evalExprSync(expr.expr, row, ctx);
-      if (lv === null) return null;
       const lhsAff = exprAffinity(expr.expr);
       const coll = resolveInListCollation(expr.expr, expr.list);
       let sawNull = false;
       for (const item of expr.list) {
+        // 左辺が NULL でどれとも等しくないと分かっていても、SQLite は要素を評価する (誤りになる値は誤りになる)。
         const rv = evalExprSync(item, row, ctx);
-        if (rv === null) {
+        if (lv === null || rv === null) {
           sawNull = true;
           continue;
         }
@@ -627,13 +627,13 @@ export async function evalExprAsync(
     case "in_list": {
       if (expr.list.length === 0) return sqlInt(expr.negated ? 1n : 0n);
       const lv = await evalExprAsync(expr.expr, row, ctx);
-      if (lv === null) return null;
       const lhsAff = exprAffinity(expr.expr);
       const coll = resolveInListCollation(expr.expr, expr.list);
       let sawNull = false;
       for (const item of expr.list) {
+        // 左辺が NULL でどれとも等しくないと分かっていても、SQLite は要素を評価する (誤りになる値は誤りになる)。
         const rv = await evalExprAsync(item, row, ctx);
-        if (rv === null) {
+        if (lv === null || rv === null) {
           sawNull = true;
           continue;
         }

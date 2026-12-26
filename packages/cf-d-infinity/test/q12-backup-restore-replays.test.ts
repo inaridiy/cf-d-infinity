@@ -15,6 +15,7 @@ import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
 import { compareHlc, type HlcBytes } from "../src/hlc";
 import type { MetaRpc } from "../src/meta/meta-kernel";
+import { MppEngine } from "../src/mpp/mpp-planner";
 import type { BackupBucket } from "../src/r2/r2-backend";
 import type { RegionRpc } from "../src/region/region-kernel";
 import { sleep } from "../src/runtime";
@@ -261,6 +262,93 @@ describe("Q12 backupCut の故障スイッチ", () => {
       await c.run(c.backup({}, { meta }).backup("b"));
       const rows = await restoredRows(c, "b", "SELECT id FROM t WHERE n = 1 ORDER BY id");
       return { indexExact: JSON.stringify(rows) === JSON.stringify([[2], [5], [8], [11]]) };
+    } finally {
+      c.close();
+    }
+  });
+});
+
+describe("Q12 backupCut の故障スイッチ (一度に外す DDL)", () => {
+  // 索引と表を外す取引を、全 Region に予約した後、決定の前で止める。読み手はその間に T を選び、全 Region を固定する。取引は T 以前の
+  // 時刻で確定し、その時刻で掃除する。固定が決着を待たなければ、カタログ E にある表と索引の中身を、掃除が消した後に読む。
+  const ROWS = 40;
+  const beside = async (faults: Faults, read: (c: Cluster, decide: () => Promise<void>, tx: Cluster["txRpc"]) => Promise<HlcBytes | void>) => {
+    const c = cluster({ regions: 2, faults });
+    const sql = new SqlEngine(c.client);
+    await sql.run(TABLE);
+    await sql.run("CREATE INDEX t_n ON t (n)");
+    await sql.run("CREATE TABLE gone (id INTEGER PRIMARY KEY, n INTEGER)");
+    for (const into of ["t (id, n)", "gone (id, n)"])
+      await sql.run(`INSERT INTO ${into} VALUES ${Array.from({ length: ROWS }, (_, i) => `(${i + 1}, ${i % 4})`).join(", ")}`);
+    const held = gate();
+    const tx = c.txRpc as { decideCommit: typeof c.txRpc.decideCommit };
+    const original = tx.decideCommit;
+    let commitTs: HlcBytes | undefined;
+    tx.decideCommit = async (...args) => {
+      await held.opened;
+      return (commitTs = await original(...args));
+    };
+    const dropper = new SqlEngine(c.newWorker());
+    const dropped = (async () => {
+      for (const step of ["BEGIN", "DROP INDEX t_n", "DROP TABLE gone", "COMMIT"]) await dropper.run(step);
+    })();
+    const decide = async () => {
+      held.open();
+      await dropped;
+    };
+    const pinTs = await c.run((async () => {
+      while (!c.regionIds().every((id) => c.region(id).hasIntents())) await sleep(c.rt, 1);
+      // 切った回: 固定が予約に阻まれ、読み手が決定を尋ねたところで決定を通す。
+      const inquired = around(c.txRpc, async (method, _, send) => {
+        if (method === "inquireOrAbortExpired") held.open();
+        return send();
+      });
+      return read(c, decide, inquired);
+    })());
+    // 入れた回は、狙った順になっている: DDL は T 以前に確定した。
+    if (faults.pinIgnoresDdlFence && pinTs) expect(compareHlc(commitTs!, pinTs)).toBeLessThanOrEqual(0);
+    return c;
+  };
+  /** 全部の行か、表が無いか。その間の状態は、どの時刻にも無い。 */
+  const whole = (answer: Promise<unknown>) =>
+    answer.then((rows) => JSON.stringify(rows) === JSON.stringify([[ROWS]]), (e: Error) => {
+      if (/no such table: gone/.test(e.message)) return true;
+      throw e;
+    });
+
+  replay("pinIgnoresDdlFence", "バックアップが T より前に予約した DDL を待たないと、掃除の済んだ表と索引を写す", async (faults) => {
+    const c = await beside(faults, async (c, decide, tx) => {
+      const executor = around(c.backupServices().executor, async (method, _, send) => {
+        if (method === "runBackup") await decide();
+        return send();
+      });
+      return hexToBytes((await c.backup({}, { executor, tx }).backup("b")).pinTs!) as HlcBytes;
+    });
+    try {
+      const byIndex = await restoredRows(c, "b", "SELECT id FROM t WHERE n = 1 ORDER BY id");
+      return {
+        indexExact: JSON.stringify(byIndex) === JSON.stringify(Array.from({ length: ROWS / 4 }, (_, i) => [i * 4 + 2])),
+        exactCut: await whole(restoredRows(c, "b", "SELECT count(*) FROM gone")),
+      };
+    } finally {
+      c.close();
+    }
+  });
+
+  // R2 を読む分散問い合わせ (Q6・Q8) も、同じ固定で時刻を決める。
+  replay("pinIgnoresDdlFence", "分散問い合わせが T より前に予約した DDL を待たないと、掃除の済んだ表を読む", async (faults) => {
+    let answer: Promise<unknown> | undefined;
+    const c = await beside(faults, async (c, decide, tx) => {
+      const executor = around(c.executorRpc, async (method, _, send) => {
+        if (method === "runMap") await decide();
+        return send();
+      });
+      const services = { runtime: c.rt, rpc: c.rpc, meta: c.metaRpc, tx, query: c.queryRpc, executor, cache: new WorkerCache(c.metaRpc, c.rt, { workerId: "mpp" }) };
+      answer = new MppEngine(services).run("SELECT count(*) FROM gone").then((r) => ints(r.rows));
+      await answer.catch(() => {});
+    });
+    try {
+      return { exactCut: await whole(answer!) };
     } finally {
       c.close();
     }

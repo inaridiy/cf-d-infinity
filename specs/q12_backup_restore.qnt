@@ -46,7 +46,9 @@ module backupCut {
   var ins: { rowid: int, c: int }
   // epoch 1 は索引が write_only、2 は public、3 は外している途中。min は全 Region がまだ受け付ける最も古い版。
   // 3 で min が 2 の間は write_only (全ての書込がまだ索引を保つ)、min が 3 になれば delete_only 以降。
-  var meta: { counter: int, epoch: int, min: int, sweepTs: int }
+  // fence・dropTs・dropped は、索引を一度に外す DDL (取引の中の DROP INDEX や DROP TABLE。Q9) の 2PC。fence は各 Region の prep_ts、
+  // dropTs は 0 が未決定、-1 が中止、dropped は適用して E を締め切った Region。
+  var meta: { counter: int, epoch: int, min: int, sweepTs: int, fence: str -> int, dropTs: int, dropped: Set[str] }
   var job: Job
 
   action init = all {
@@ -54,12 +56,14 @@ module backupCut {
     store' = Set({ key: 1, c: 0, ix: 0 }, { key: 2, c: 0, ix: 0 }),
     tx' = { prep: regions.mapBy(r => 0), commitTs: 0, applied: Set() },
     ins' = { rowid: 0, c: 0 },
-    meta' = { counter: 2, epoch: 1, min: 1, sweepTs: 0 },
+    meta' = { counter: 2, epoch: 1, min: 1, sweepTs: 0, fence: regions.mapBy(r => 0), dropTs: 0, dropped: Set() },
     job' = idle,
   }
   val now = later(clock.get("A"), clock.get("B"))
   // write_only・public の版が開いている間は、書込が自分のエントリを同じ時刻で書く。
-  def entry(c: int): int = if (meta.min < 3) c else 0
+  def entry(r: str, c: int): int = if (meta.min < 3 and not(meta.dropped.contains(r))) c else 0
+  // 一度に外す DDL の予約は、書込の予約を持たないことがある。後から来た書込と DDL は、その決着を待つ。
+  def fenced(r: str): bool = meta.fence.get(r) > 0 and meta.dropTs >= 0 and not(meta.dropped.contains(r))
 
   // ---- 利用者の書込 ----
   action allocate = all {
@@ -70,16 +74,16 @@ module backupCut {
   action insert = {
     val c = clock.get("B") + 1
     all {
-      ins.rowid != 0, ins.c == 0,
+      ins.rowid != 0, ins.c == 0, not(fenced("B")),
       ins' = { ...ins, c: c }, clock' = clock.set("B", c),
-      store' = store.union(Set({ key: 3, c: c, ix: entry(c) })),
+      store' = store.union(Set({ key: 3, c: c, ix: entry("B", c) })),
       tx' = tx, meta' = meta, job' = job,
     }
   }
   action prepare(r: str): bool = {
     val p = clock.get(r) + 1
     all {
-      tx.prep.get(r) == 0, tx.commitTs == 0,
+      tx.prep.get(r) == 0, tx.commitTs == 0, not(fenced(r)),
       tx' = { ...tx, prep: tx.prep.set(r, p) }, clock' = clock.set(r, p),
       store' = store, ins' = ins, meta' = meta, job' = job,
     }
@@ -97,7 +101,7 @@ module backupCut {
   }
   action apply(r: str): bool = all {
     tx.commitTs > 0, not(tx.applied.contains(r)),
-    store' = store.union(Set({ key: if (r == "A") 1 else 2, c: tx.commitTs, ix: entry(tx.commitTs) })),
+    store' = store.union(Set({ key: if (r == "A") 1 else 2, c: tx.commitTs, ix: entry(r, tx.commitTs) })),
     clock' = clock.set(r, later(clock.get(r), tx.commitTs)),
     tx' = { ...tx, applied: tx.applied.union(Set(r)) },
     ins' = ins, meta' = meta, job' = job,
@@ -124,7 +128,7 @@ module backupCut {
     clock' = clock, store' = store, tx' = tx, ins' = ins, job' = job,
   }
   action dropIndex = all {
-    meta.epoch == 2, meta.min == 2, meta' = { ...meta, epoch: 3 },
+    meta.epoch == 2, meta.min == 2, meta.dropTs == -1 or regions.forall(r => meta.fence.get(r) == 0), meta' = { ...meta, epoch: 3 },
     clock' = clock, store' = store, tx' = tx, ins' = ins, job' = job,
   }
   // 掃除の墓標の時刻は、全 Region の時計より後に決まる。DROP TABLE の掃除も、表の版を締め切った後に同じ形で進む。
@@ -132,6 +136,43 @@ module backupCut {
     meta.epoch == 3, meta.min == 3, meta.sweepTs == 0,
     meta' = { ...meta, sweepTs: now + 1 }, clock' = regions.mapBy(r => now + 1),
     store' = store, tx' = tx, ins' = ins, job' = job,
+  }
+
+  // ---- 索引を一度に外す DDL (Q9) ----
+  // 全 Region で 2PC の予約を取り、確定時刻 c に E を締め切る。掃除の墓標も時刻 c に書く。c は予約の時刻だけで決まるので、
+  // 予約より後に進んだ時計や、その時計で選んだ T より前になりうる。
+  action fence(r: str): bool = {
+    val p = clock.get(r) + 1
+    all {
+      meta.epoch == 2, meta.min == 2, meta.dropTs == 0, meta.fence.get(r) == 0, not(unresolved(r)),
+      meta' = { ...meta, fence: meta.fence.set(r, p) }, clock' = clock.set(r, p),
+      store' = store, tx' = tx, ins' = ins, job' = job,
+    }
+  }
+  action decideDrop = all {
+    meta.dropTs == 0, regions.forall(r => meta.fence.get(r) > 0),
+    meta' = { ...meta, dropTs: later(meta.fence.get("A"), meta.fence.get("B")) + 1 },
+    clock' = clock, store' = store, tx' = tx, ins' = ins, job' = job,
+  }
+  action abortDrop = all {
+    meta.dropTs == 0, regions.exists(r => meta.fence.get(r) > 0), meta' = { ...meta, dropTs: -1 },
+    clock' = clock, store' = store, tx' = tx, ins' = ins, job' = job,
+  }
+  // 物理時計は、要求がなくても進む。DDL の予約が残る間に確定時刻を追い越せる分だけ進める (ほかの操作は書込が時計を進める)。
+  action tick = all {
+    fenced("B"), clock.get("B") < meta.fence.get("B") + 2, clock' = clock.set("B", clock.get("B") + 1),
+    meta' = meta, store' = store, tx' = tx, ins' = ins, job' = job,
+  }
+  // 最後の Region に適用したら、次の版を公開して掃除する。
+  action applyDrop(r: str): bool = {
+    val dropped = meta.dropped.union(Set(r))
+    all {
+      meta.dropTs > 0, not(meta.dropped.contains(r)),
+      meta' = if (dropped == regions) { ...meta, dropped: dropped, epoch: 3, min: 3, sweepTs: meta.dropTs }
+              else { ...meta, dropped: dropped },
+      clock' = clock.set(r, later(clock.get(r), meta.dropTs)),
+      store' = store, tx' = tx, ins' = ins, job' = job,
+    }
   }
 
   // ---- バックアップの 1 回の試行 ----
@@ -150,9 +191,17 @@ module backupCut {
     clock' = clock, store' = store, tx' = tx, ins' = ins, meta' = meta,
   }
   // Region は E を締め切っていれば断り、試行はそこで終わる。固定は時計を T まで進めるので、以後の予約は T より後になる。
+  // T より前に予約した DDL があれば、固定はまだ成立しない。その DDL は T 以前の時刻で確定しうるからである。中止なら成立し、確定なら
+  // E の検査で断られる。待っている間も時計は T へ進む (knock)。
+  def awaitsDrop(r: str): bool = fenced(r) and meta.fence.get(r) < job.t
+  action knock(r: str): bool = all {
+    job.phase == "pinning", not(job.pins.contains(r)), awaitsDrop(r), clock.get(r) < job.t,
+    clock' = clock.set(r, job.t), job' = job, store' = store, tx' = tx, ins' = ins, meta' = meta,
+  }
   action pin(r: str): bool = all {
     job.phase == "pinning", not(job.pins.contains(r)),
-    fault == "noEpochCheck" or fault == "catalogLate" or job.e >= meta.min,
+    fault == "noEpochCheck" or fault == "catalogLate" or (job.e >= meta.min and not(meta.dropped.contains(r) and job.e < 3)),
+    fault == "ignoreFence" or not(awaitsDrop(r)),
     clock' = clock.set(r, later(clock.get(r), job.t)),
     job' = { ...job, pins: job.pins.union(Set(r)), waited: job.waited or blocked(r, job.t) },
     store' = store, tx' = tx, ins' = ins, meta' = meta,
@@ -184,9 +233,9 @@ module backupCut {
     clock' = clock, store' = store, tx' = tx, ins' = ins, meta' = meta,
   }
   action step = any {
-    allocate, insert, decide, abort, publishIndex, close, dropIndex, sweepIndex, begin, pickT, settle, finish,
+    allocate, insert, decide, abort, publishIndex, close, dropIndex, sweepIndex, decideDrop, abortDrop, tick, begin, pickT, settle, finish,
     nondet r = regions.oneOf()
-    any { prepare(r), apply(r), pin(r), exportPart(r) },
+    any { prepare(r), apply(r), fence(r), applyDrop(r), knock(r), pin(r), exportPart(r) },
   }
 
   // 決定済みの確定。Region への適用の進み具合に依らない。
@@ -212,6 +261,14 @@ module backupCut {
   // public の版で固定した後に索引が外され、掃除も済んだ。部品は掃除の後に写したが、T の索引は行と一致している。
   val noCutAcrossDrop = not(and {
     job.phase == "done", job.e == 2, meta.sweepTs > 0,
+    job.parts.forall(p => p.ix != Set() and p.ix == p.rows.map(v => v.key)),
+  })
+  // T より前に予約した DDL の決着を待って固定し、その DDL が中止された。
+  val noCutAfterAbortedDrop = not(job.phase == "done" and job.e == 2 and meta.dropTs == -1 and
+    regions.exists(r => meta.fence.get(r) > 0 and meta.fence.get(r) < job.t))
+  // 固定の後に予約した DDL が索引を一度に外し、掃除も済んだ後に写した。T の索引は行と一致している。
+  val noCutBesideDrop = not(and {
+    job.phase == "done", job.e == 2, meta.dropTs > job.t, meta.dropped == regions,
     job.parts.forall(p => p.ix != Set() and p.ix == p.rows.map(v => v.key)),
   })
   // 索引が public になる前のカタログで始めた試行は、途中で public になっても、索引をカタログにも部品にも入れない。
@@ -514,6 +571,19 @@ module q12_backup_cut {
   run dropTest = init.then(publishIndex).then(close).then(begin).then(dropIndex).then(pickT).then(pin("A")).then(pin("B"))
     .then(settle).then(close).then(sweepIndex).then(exportPart("A")).then(exportPart("B")).then(finish)
     .expect(safe and not(noCutAcrossDrop))
+  // DDL の予約 (3) は、進んだ B の時計で選んだ T=5 の前にあり、4 で確定しうる。両方の Region が決着を待ち、中止なら固定できる。
+  run abortedDropTest = init.then(publishIndex).then(close).then(fence("A")).then(fence("B")).then(tick).then(tick).then(begin).then(pickT)
+    .then(knock("A")).then(abortDrop).then(pin("A")).then(pin("B")).then(settle).then(exportPart("A")).then(exportPart("B")).then(finish)
+    .expect(safe and job.t == 5 and not(noCutAfterAbortedDrop))
+  // 4 で確定したなら、E は締め切られていて、固定は断られる。
+  run committedDropTest = init.then(publishIndex).then(close).then(fence("A")).then(fence("B")).then(tick).then(tick).then(begin).then(pickT)
+    .then(decideDrop).then(applyDrop("A")).then(applyDrop("B"))
+    .then(all { assert(meta.dropTs == 4 and job.t == 5), pin("A") }).fail()
+  // 固定の後の予約は T より後になる。DDL が確定して掃除まで済んでも、T の索引は残る。
+  run besideDropTest = init.then(publishIndex).then(close).then(begin).then(pickT).then(pin("A")).then(pin("B")).then(settle)
+    .then(fence("A")).then(fence("B")).then(decideDrop).then(applyDrop("A")).then(applyDrop("B"))
+    .then(exportPart("A")).then(exportPart("B")).then(finish)
+    .expect(safe and not(noCutBesideDrop))
 }
 module q12_backup_store {
   import backupStore(fault = "none").*
@@ -553,6 +623,8 @@ module q12_red_write_only_index_as_public { import backupCut(fault = "writeOnlyI
 module q12_red_catalog_after_pin { import backupCut(fault = "catalogLate").* }
 // 固定のときに E を確かめない。外して掃除まで済んだ索引を public とみなす。
 module q12_red_pin_skips_epoch_check { import backupCut(fault = "noEpochCheck").* }
+// T より前に予約した DDL の決着を待たずに固定する。DDL が T 以前の時刻で確定し、カタログにある索引や表の中身を、掃除が消した後に写す。
+module q12_red_pin_ignores_ddl_fence { import backupCut(fault = "ignoreFence").* }
 
 // 部品の PUT の応答を待たずに目録を置く。
 module q12_red_manifest_before_parts { import backupStore(fault = "manifestFirst").* }

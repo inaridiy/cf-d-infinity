@@ -298,9 +298,12 @@ check_q12() {
   red "$q12.qnt" q12_red_write_only_index_as_public indexExact
   red "$q12.qnt" q12_red_catalog_after_pin indexExact
   red "$q12.qnt" q12_red_pin_skips_epoch_check indexExact
+  red "$q12.qnt" q12_red_pin_ignores_ddl_fence indexExact
   witness "$q12.qnt" q12_backup_cut noWaitedCut
   witness "$q12.qnt" q12_backup_cut noCutAcrossDrop
   witness "$q12.qnt" q12_backup_cut noCutBeforePublic
+  witness "$q12.qnt" q12_backup_cut noCutAfterAbortedDrop
+  witness "$q12.qnt" q12_backup_cut noCutBesideDrop
   tests "$q12.qnt" q12_backup_cut
 
   green "$q12.qnt" q12_backup_store safe

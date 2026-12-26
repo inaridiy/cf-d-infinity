@@ -11,12 +11,12 @@
 //   クラス (ResourceLimitError など) で分岐する。
 
 import { DurableObject } from "cloudflare:workers";
+import { DoAlarm, type AlarmScheduler } from "../do-alarm";
 import type { MppFaults } from "../mpp/exchange";
 import { QueryDO, QUERY_RETENTION_MS, type QueryRpc } from "../mpp/query-do";
 import type { R2BucketBackend } from "../r2/r2-backend";
 import { systemRuntime, type Runtime } from "../runtime";
 import type { SqliteKvBackend } from "../storage/backend";
-import type { AlarmScheduler } from "../txn/tx-alarm";
 import { cloudflareR2 } from "./r2-bucket-adapter";
 import { doAlarmScheduler } from "./region-do";
 import { cloudflareSqlite } from "./sqlite-storage-adapter";
@@ -80,9 +80,11 @@ export class QueryHost {
   private records: QueryDO | null = null;
   /** この実体が記憶を消してから、まだ誰も記録を開いていない。冷えた起動 (records が null なだけ) とは区別する。 */
   private wiped = false;
-  private armedAt: number | null = null;
+  private readonly alarmAt: DoAlarm;
 
-  constructor(private readonly deps: QueryHostDeps) {}
+  constructor(private readonly deps: QueryHostDeps) {
+    this.alarmAt = new DoAlarm(deps.scheduler);
+  }
 
   /** 問い合わせの記録。記憶を消した後なら表を作り直す。 */
   get query(): QueryDO {
@@ -95,7 +97,7 @@ export class QueryHost {
 
   /** 冷えた起動。予約済みのアラームを読む (アラームは DO の記憶に残る)。 */
   async start(): Promise<void> {
-    this.armedAt = await this.deps.scheduler.get();
+    await this.alarmAt.load();
   }
 
   private get interval(): number {
@@ -119,17 +121,8 @@ export class QueryHost {
     });
   }
 
-  private async arm() {
-    if (this.armedAt !== null) return;
-    const at = this.deps.runtime.now() + this.interval;
-    await this.deps.scheduler.set(at);
-    this.armedAt = at;
-  }
-
-  private async schedule(delayMs: number) {
-    const at = this.deps.runtime.now() + delayMs;
-    this.armedAt = at;
-    await this.deps.scheduler.set(at);
+  private arm(delayMs = this.interval) {
+    return this.alarmAt.arm(this.deps.runtime.now() + delayMs);
   }
 
   /**
@@ -137,20 +130,17 @@ export class QueryHost {
    * 記憶を全て消す。返り値は残っている問い合わせの数 (失敗したら null)。
    */
   async alarm(): Promise<number | null> {
-    this.armedAt = null;
+    this.alarmAt.rang();
     // 記憶を消した後に届いたアラーム (アラームは重ねて届くことがある) は、表を作り直さずに止まる。
-    if (this.wiped) {
-      await this.deps.scheduler.clear();
-      return 0;
-    }
+    if (this.wiped) return 0;
     try {
       const left = await this.query.maintain(this.deps.r2, this.deps.retentionMs ?? QUERY_RETENTION_MS);
-      if (left > 0) await this.schedule(this.interval);
+      if (left > 0) await this.arm();
       else await this.retire();
       return left;
     } catch {
       // 失敗は次の実行で試し直す (R2 の一時的な失敗、記憶を消す途中の失敗など)。
-      await this.schedule(MAINTAIN_RETRY_MS);
+      await this.arm(MAINTAIN_RETRY_MS);
       return null;
     }
   }
@@ -161,7 +151,7 @@ export class QueryHost {
    * (CREATE TABLE IF NOT EXISTS) 保守からやり直す。消した印 (wiped) は、消し終えたときにだけ立てる。
    */
   private async retire() {
-    await this.deps.scheduler.clear();
+    await this.alarmAt.cancel();
     if (!this.deps.wipe) return;
     this.records = null;
     await this.deps.wipe();

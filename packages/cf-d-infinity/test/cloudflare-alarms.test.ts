@@ -1,8 +1,6 @@
 // 本番の Cloudflare の部品 (DO の中身・アラームの多重化・輸送・R2 と DO SQLite の差し替え口・TxRouter) の試験。
 //
-// 「ミニ Cloudflare」(MiniCloud) は、RegionHost・TxHost・MetaHost・QueryHost・MppExecutorHost を DO の名前ごとに作り、本番と同じ worker-rpc の
-// stub の上で SQL を流す。stub は引数と結果を structuredClone で運び (Workers の RPC と同じく、クラスと独自の欄は届かない)、
-// アラームは DO と同じく 1 つの予約を仮想時計で鳴らす。再起動は DO の SQLite だけを残してメモリを捨てる。
+// SQL は「ミニ Cloudflare」(sim/mini-cloud.ts) の上で流す。本番の DO の中身を、本番と同じ stub・アラーム・再起動でつなぐ。
 // 最後に、束ねた src/worker.ts を手元の workerd (Miniflare) で動かし、本物の DO・RPC・R2 の上で同じ経路を確かめる
 // (分散問い合わせの DinfQuery・DinfMppExecutor を含む。Cloudflare へは配備しない)。
 
@@ -32,10 +30,9 @@ vi.mock("cloudflare:workers", () => ({
 }));
 
 import { D1Database } from "../src/api/d1-api";
-import { EngineExecutor } from "../src/api/executor";
 import { connectLocal, connectMpp, handleDinfRequest } from "../src/cloudflare";
 import { isolateFor } from "../src/cloudflare/database";
-import { MetaHost, parseInitialRoutes } from "../src/cloudflare/meta-do";
+import { parseInitialRoutes } from "../src/cloudflare/meta-do";
 import { DEFAULT_MPP_EXECUTOR_STRIPES, executorRpcOverStubs, MppExecutorHost } from "../src/cloudflare/mpp-executor-do";
 import { QueryHost, queryRpcOverStubs, type DinfMppEnv } from "../src/cloudflare/query-do";
 import { cloudflareR2, isTransientR2Error } from "../src/cloudflare/r2-bucket-adapter";
@@ -50,7 +47,6 @@ import {
   locationHintOf,
   metaRpcOverStub,
   prefixedDoName,
-  PRODUCTION_CATALOG_LEASE_MS,
   provisionOverStubs,
   r2KeyPrefixOf,
   regionRpcOverStubs,
@@ -58,9 +54,7 @@ import {
   withRetry,
   type KernelStubLike,
   type NamespaceLike,
-  type RegionStubLike,
 } from "../src/cloudflare/worker-rpc";
-import type { KeySpan, RegionDescriptor } from "../src/contracts/phase1";
 import {
   ConflictError,
   ConstraintError,
@@ -72,310 +66,23 @@ import {
   StaleSchemaError,
   UnsupportedError,
 } from "../src/errors";
-import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { ClockSkewError, compareHlc, encodeHlc, formatHlc, type HlcBytes } from "../src/hlc";
-import type { MetaAlarmOptions, MetaAlarmReport } from "../src/meta/meta-alarm";
-import type { MetaRpc } from "../src/meta/meta-kernel";
-import type { ExecutorRpc } from "../src/mpp/mpp-executor";
-import { MppEngine, type MppOptions } from "../src/mpp/mpp-planner";
-import { QUERY_RETENTION_MS, type QueryRpc } from "../src/mpp/query-do";
-import { OLTP_RETENTION_MS, RegionMaintenance, type MaintenanceReport, type RegionMaintenanceOptions } from "../src/region/maintenance";
+import type { MetaAlarmReport } from "../src/meta/meta-alarm";
+import { MppEngine } from "../src/mpp/mpp-planner";
+import { QUERY_RETENTION_MS } from "../src/mpp/query-do";
+import { OLTP_RETENTION_MS, RegionMaintenance, type MaintenanceReport } from "../src/region/maintenance";
 import { COMMIT_RETRY_BUDGET_MS, OUTCOME_RETENTION_MS, type RegionRpc } from "../src/region/region-kernel";
 import { sleep } from "../src/runtime";
 import { SplitCoordinator } from "../src/split/split-coordinator";
-import type { TxAlarmOptions, TxAlarmReport } from "../src/txn/tx-alarm";
+import type { TxAlarmReport } from "../src/txn/tx-alarm";
 import { TxRouter, txStripeName } from "../src/txn/tx-router";
-import { DistributedTxnClient } from "../src/txn/txn-client";
 import { DEFAULT_TX_STRIPES, txStripeIndex } from "../src/txn/txdo";
 import { WorkerCache } from "../src/txn/worker-cache";
-import { R2Memory } from "./sim/r2-memory";
 import { simDataKey, tableSlotSpans } from "./sim/region-cuts";
 import { SqliteBackend } from "./sim/sqlite-backend";
-import { SeededRng, VirtualRuntime } from "./sim/virtual-runtime";
+import { VirtualRuntime } from "./sim/virtual-runtime";
 import { sqlInt } from "../src/value";
-
-// ---- ミニ Cloudflare ----
-
-type Kind = "region" | "tx" | "meta" | "query" | "mpp";
-type Host = RegionHost | TxHost | MetaHost | QueryHost | MppExecutorHost;
-interface Obj {
-  readonly kind: Kind;
-  readonly name: string;
-  db: SqliteBackend;
-  host: Host;
-  ready: Promise<unknown>;
-  recovery: Promise<unknown>;
-  alarmAt: number | null;
-  timer: unknown;
-  running: boolean;
-  readonly reports: unknown[];
-  readonly errors: unknown[];
-}
-
-interface CloudOptions {
-  readonly seed?: number;
-  readonly spans?: readonly KeySpan[];
-  readonly maintenance?: RegionMaintenanceOptions;
-  readonly genMaxBatches?: number;
-  readonly txAlarm?: TxAlarmOptions;
-  readonly metaAlarm?: MetaAlarmOptions;
-  /** QueryDO の保守のアラームの間隔。 */
-  readonly queryMaintainIntervalMs?: number;
-  /** Region への RPC の差し替え (協調側の死を作る)。 */
-  readonly wrapRpc?: (rpc: RegionRpc) => RegionRpc;
-}
-
-class MiniCloud {
-  readonly rt: VirtualRuntime;
-  readonly r2: R2Memory;
-  readonly objects = new Map<string, Obj>();
-  readonly routes: RegionDescriptor[];
-  readonly regionNs: NamespaceLike<RegionStubLike>;
-  readonly txNs: NamespaceLike<KernelStubLike>;
-  readonly metaNs: NamespaceLike<KernelStubLike>;
-  readonly queryNs: NamespaceLike<KernelStubLike>;
-  readonly mppNs: NamespaceLike<KernelStubLike>;
-  readonly rpc: RegionRpc;
-  readonly meta: MetaRpc;
-  readonly tx: TxRouter;
-  readonly query: QueryRpc;
-  readonly executor: ExecutorRpc;
-  /** stub を通った呼び出しの数 (DO の名前ごと)。 */
-  readonly calls = new Map<string, number>();
-  private workers = 0;
-
-  constructor(private readonly opts: CloudOptions = {}) {
-    this.rt = new VirtualRuntime(opts.seed ?? 1);
-    this.r2 = new R2Memory({ rng: new SeededRng((opts.seed ?? 1) ^ 0x5232) });
-    this.routes = (opts.spans ?? tableSlotSpans(4)).map((span, i) => ({ regionId: "r" + i, routeEpoch: 1, span }));
-    this.regionNs = this.namespace("region") as NamespaceLike<RegionStubLike>;
-    this.txNs = this.namespace("tx") as NamespaceLike<KernelStubLike>;
-    this.metaNs = this.namespace("meta") as NamespaceLike<KernelStubLike>;
-    this.queryNs = this.namespace("query") as NamespaceLike<KernelStubLike>;
-    this.mppNs = this.namespace("mpp") as NamespaceLike<KernelStubLike>;
-    const t = { runtime: this.rt };
-    this.rpc = regionRpcOverStubs(this.regionNs, t);
-    this.meta = metaRpcOverStub(this.metaNs, t);
-    this.tx = txRouterOverStubs(this.txNs, t);
-    this.query = queryRpcOverStubs(this.queryNs, t);
-    this.executor = executorRpcOverStubs(this.mppNs, t);
-  }
-
-  private namespace(kind: Kind) {
-    return {
-      idFromName: (name: string) => name,
-      get: (id: never) => this.stub(kind, id as unknown as string),
-    };
-  }
-
-  /** Workers の RPC と同じく、引数と結果を構造化複製で運ぶ stub。 */
-  private stub(kind: Kind, name: string) {
-    return new Proxy(
-      {},
-      {
-        get: (_t, method) => {
-          if (typeof method !== "string" || method === "then") return undefined;
-          return async (...args: unknown[]) => {
-            const key = `${kind}:${name}`;
-            this.calls.set(key, (this.calls.get(key) ?? 0) + 1);
-            const o = this.obj(kind, name);
-            await o.ready;
-            const fn = (o.host as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[method];
-            if (!fn) throw new Error(`no RPC method ${method}`);
-            try {
-              return structuredClone(await fn.apply(o.host, structuredClone(args)));
-            } catch (e) {
-              // RPC は誤りのクラスと独自の欄を運ばない。
-              throw new Error((e as Error).message);
-            }
-          };
-        },
-      },
-    );
-  }
-
-  obj(kind: Kind, name: string): Obj {
-    const key = `${kind}:${name}`;
-    let o = this.objects.get(key);
-    if (!o) {
-      o = {
-        kind,
-        name,
-        db: new SqliteBackend(),
-        host: undefined as unknown as Host,
-        ready: Promise.resolve(),
-        recovery: Promise.resolve(),
-        alarmAt: null,
-        timer: undefined,
-        running: false,
-        reports: [],
-        errors: [],
-      };
-      this.objects.set(key, o);
-      this.boot(o);
-    }
-    return o;
-  }
-
-  /** DO のコンストラクタ (blockConcurrencyWhile の中の冷えた起動を含む)。 */
-  private boot(o: Obj) {
-    const scheduler = {
-      get: async () => o.alarmAt,
-      set: async (at: number) => this.setAlarm(o, at),
-      clear: async () => this.setAlarm(o, null),
-    };
-    const runtime = this.rt;
-    if (o.kind === "region") {
-      const host = new RegionHost({
-        db: o.db,
-        scheduler,
-        runtime,
-        r2: this.r2,
-        meta: () => this.meta,
-        tx: () => this.tx,
-        coprocessorRunner: runV2Coprocessor as never,
-        ...(this.opts.genMaxBatches !== undefined ? { genMaxBatches: this.opts.genMaxBatches } : {}),
-        ...(this.opts.maintenance ? { maintenance: this.opts.maintenance } : {}),
-      });
-      o.host = host;
-      o.ready = host.start();
-    } else if (o.kind === "tx") {
-      const host = new TxHost({ db: o.db, scheduler, runtime, rpc: this.rpc, meta: this.meta, ...(this.opts.txAlarm ? { alarm: this.opts.txAlarm } : {}) });
-      o.host = host;
-      o.ready = Promise.resolve();
-      o.recovery = host.recover();
-    } else if (o.kind === "query") {
-      const host = new QueryHost({
-        db: o.db,
-        scheduler,
-        runtime,
-        r2: this.r2,
-        // ctx.storage.deleteAll() の模型。表を全て消す。アラームには触れない (消えるかどうかに頼らせない)。
-        wipe: async () => {
-          for (const { name } of o.db.exec("SELECT name FROM sqlite_master WHERE type='table'")) o.db.exec(`DROP TABLE "${name as string}"`);
-        },
-        ...(this.opts.queryMaintainIntervalMs !== undefined ? { maintainIntervalMs: this.opts.queryMaintainIntervalMs } : {}),
-      });
-      o.host = host;
-      o.ready = host.start();
-    } else if (o.kind === "mpp") {
-      // タスクごとに新しい DO。経路とカタログの写しは DO ごとに持つ (本番の mppExecutorServicesFromEnv と同じ)。
-      o.host = new MppExecutorHost({
-        services: () => ({
-          runtime,
-          rpc: this.rpc,
-          meta: this.meta,
-          tx: this.tx,
-          r2: this.r2,
-          cache: new WorkerCache(this.meta, runtime, { workerId: `mpp-${o.name}`, catalogLeaseMs: PRODUCTION_CATALOG_LEASE_MS }),
-          query: this.query,
-        }),
-      });
-      o.ready = Promise.resolve();
-    } else {
-      const host = new MetaHost({
-        db: o.db,
-        scheduler,
-        runtime,
-        rpc: this.rpc,
-        tx: this.tx,
-        r2: this.r2,
-        provision: provisionOverStubs(this.regionNs, { runtime }),
-        initialRoutes: this.routes,
-        catalogLeaseMs: PRODUCTION_CATALOG_LEASE_MS,
-        ...(this.opts.metaAlarm ? { alarm: this.opts.metaAlarm } : {}),
-      });
-      o.host = host;
-      o.ready = host.mux.ensureArmed();
-    }
-  }
-
-  private setAlarm(o: Obj, at: number | null) {
-    o.alarmAt = at;
-    this.rt.cancel(o.timer);
-    o.timer = at === null ? undefined : this.rt.after(Math.max(0, at - this.rt.now()), () => this.fire(o));
-  }
-
-  /** DO の alarm()。同じ DO の alarm() は重ならない。失敗すれば間をあけて鳴らし直す (Cloudflare と同じ)。 */
-  private fire(o: Obj) {
-    if (o.running) return this.setAlarm(o, this.rt.now() + 100);
-    o.alarmAt = null;
-    o.timer = undefined;
-    o.running = true;
-    void (async () => {
-      try {
-        await o.ready;
-        await o.recovery.catch(() => {});
-        o.reports.push(await (o.host as { alarm(): Promise<unknown> }).alarm());
-      } catch (e) {
-        o.errors.push(e);
-        if (o.alarmAt === null) this.setAlarm(o, this.rt.now() + 1_000);
-      } finally {
-        o.running = false;
-      }
-    })();
-  }
-
-  /** DO を再起動する: SQLite (と予約済みのアラーム) だけが残る。 */
-  restart(kind: Kind, name: string) {
-    const o = this.objects.get(`${kind}:${name}`)!;
-    if (o.host instanceof TxHost) o.host.tx.close();
-    o.db = o.db.crashRestart();
-    this.boot(o);
-  }
-
-  client(wrap = this.opts.wrapRpc) {
-    const cache = new WorkerCache(this.meta, this.rt, { workerId: "w" + this.workers++, catalogLeaseMs: PRODUCTION_CATALOG_LEASE_MS });
-    return new DistributedTxnClient({ runtime: this.rt, rpc: wrap ? wrap(this.rpc) : this.rpc, meta: this.meta, tx: this.tx, cache });
-  }
-
-  d1(client = this.client()) {
-    return new D1Database(new EngineExecutor(client, { runtime: this.rt }));
-  }
-
-  /** Tier 2 の問い合わせを進める Worker の側 (本番の mppServicesFromEnv と同じ一式を stub の上に作る)。 */
-  mpp(options: MppOptions = {}) {
-    const cache = new WorkerCache(this.meta, this.rt, { workerId: "w" + this.workers++, catalogLeaseMs: PRODUCTION_CATALOG_LEASE_MS });
-    return new MppEngine({ runtime: this.rt, rpc: this.rpc, meta: this.meta, tx: this.tx, query: this.query, executor: this.executor, cache }, options);
-  }
-
-  /** SimCluster.run と同じく、仮想時計を回しながら task の終わりを待つ。 */
-  async run<T>(task: Promise<T>): Promise<T> {
-    let done = false;
-    const mark = () => {
-      done = true;
-    };
-    task.then(mark, mark);
-    for (let i = 0; !done; i++) {
-      if (i >= 1_000_000) throw Error("simulation stalled");
-      await new Promise<void>((resolve) => process.nextTick(resolve));
-      if (!done && !(await this.rt.step())) await new Promise<void>((resolve) => setImmediate(resolve));
-    }
-    return task;
-  }
-  go<T>(fn: () => Promise<T> | PromiseLike<T>): Promise<T> {
-    return this.run((async () => fn())());
-  }
-  /** ms だけ仮想時計を進める (その間のアラームは全て鳴る)。 */
-  wait(ms: number) {
-    return this.run(sleep(this.rt, ms));
-  }
-  reportsOf<T>(kind: Kind, name: string): T[] {
-    return (this.objects.get(`${kind}:${name}`)?.reports ?? []) as T[];
-  }
-  alarmOf(kind: Kind, name: string) {
-    return this.objects.get(`${kind}:${name}`)?.alarmAt ?? null;
-  }
-  regionHost(name: string) {
-    return this.obj("region", name).host as RegionHost;
-  }
-  close() {
-    for (const o of this.objects.values()) {
-      this.rt.cancel(o.timer);
-      if (o.host instanceof TxHost) o.host.tx.close();
-    }
-  }
-}
+import { MiniCloud, type CloudOptions, type Obj } from "./sim/mini-cloud";
 
 const clouds: MiniCloud[] = [];
 function cloud(opts: CloudOptions = {}) {

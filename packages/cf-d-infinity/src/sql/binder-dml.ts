@@ -91,6 +91,7 @@ function bindReturningClause(returningNode: Node, table: TableSchema, state: Bin
   const scope: BindScope = { columns, rowidSources, outerScopes: [] };
   const exprs: BoundExpr[] = [];
   const schema: OutputColumn[] = [];
+  state.paramCounter.inReturning = true;
 
   for (const rc of returningNode.columns.items as Node[]) {
     if (rc.type === "all_columns") {

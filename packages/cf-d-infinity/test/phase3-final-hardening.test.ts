@@ -830,6 +830,8 @@ describe("[SF-3-1] TxDO のアラームは、決定済みの記録がいくつ�
 
   it("DB を渡さなくても、期限の中止・配り直し・回収・次の予約はこれまでと同じに動く", async () => {
     const { c, alarms, mux, tx, delivered, down, close } = setup();
+    // 鳴った予約は、alarm() が始まる時にはもう DO にない。
+    const ring = () => (alarms.push(null), mux.alarm());
     try {
       const now = c.rt.now();
       expect(tx.hasAnyTxRecords()).toBe(false);
@@ -842,18 +844,18 @@ describe("[SF-3-1] TxDO のアラームは、決定済みの記録がいくつ�
       expect(await mux.rearm()).toBe(now + 1_000);
 
       await c.rt.advanceBy(1_000);
-      expect(await mux.alarm()).toMatchObject({ expired: 1, finalized: 1, failed: 0 });
+      expect(await ring()).toMatchObject({ expired: 1, finalized: 1, failed: 0 });
       expect(delivered).toEqual(["expires abort", "expires abort"]);
       await c.rt.advanceBy(1_500);
-      expect(await mux.alarm()).toMatchObject({ finalized: 0, failed: 1, nextAtMs: now + 7_500 });
+      expect(await ring()).toMatchObject({ finalized: 0, failed: 1, nextAtMs: now + 7_500 });
       down.clear();
       await c.rt.advanceBy(5_000);
-      expect(await mux.alarm()).toMatchObject({ finalized: 1, failed: 0, collected: 0 });
+      expect(await ring()).toMatchObject({ finalized: 1, failed: 0, collected: 0 });
       expect(delivered.at(-1)).toBe("stuck commit");
       // 再送が届き得る間は記録を残し、過ぎれば消してアラームを止める。
       expect(tx.decideCommit("stuck", encodeHlc(5, 0))).toEqual(encodeHlc(5, 0));
       await c.rt.advanceBy(COMMIT_RETRY_BUDGET_MS);
-      expect(await mux.alarm()).toMatchObject({ collected: 2, nextAtMs: null });
+      expect(await ring()).toMatchObject({ collected: 2, nextAtMs: null });
       expect(alarms.at(-1)).toBeNull();
       expect(tx.hasAnyTxRecords()).toBe(false);
     } finally {

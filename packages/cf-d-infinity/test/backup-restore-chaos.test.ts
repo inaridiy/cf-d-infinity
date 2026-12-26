@@ -7,7 +7,8 @@
 //   削除。主キーの項目は行と同じ slot に置かれる (src/codec/key.ts の placesRowsByRowid) が、rowid を明示した行と、code を書き換えた
 //   行は項目と行が別の slot になり、行の多い Region の中央で割るので、境目は slot の途中にも項目の並びの途中にも来る。
 //   TOAST の値も持つ
-// - 索引のオンラインの作成と削除の繰り返し (item の索引も)、表を作って埋めて落とす繰り返し
+// - 索引のオンラインの作成と削除の繰り返し (item の索引も)、取引の中の DROP INDEX、表を作って埋めて落とす繰り返し。一度に外す DDL は、
+//   全 Region に予約した後、決定の前で少し止まる (DDL を進める Worker が遅いか、消えたとき)。バックアップの半分は、そこで始まる
 // - 連続 Split、WAL のフラッシュ・.sst・GC、RPC の遅延・重複・応答喪失、Region と MetaDO の再起動
 // - でたらめな時刻のバックアップ。一部は進行役が途中で消え、同じ id で取り直す。一部は 2 つの進行役が同時に進める
 //
@@ -130,6 +131,8 @@ async function chaos(seed: number, opts: { faults?: Faults; backups?: number } =
   const taken: Taken[] = [];
   const stats = {
     commits: 0, retries: 0, splits: 0, indexes: 0, scratch: 0, backups: 0, restarted: 0, concurrent: 0, parts: 0, maxRegions: 1,
+    // 決定の前で止まった DDL の間に始めたバックアップ。
+    besideDdl: 0,
     // 表 item: rowid を明示した行、code を書き換えた行、TOAST の行、項目と行が別の Region にある行 (元のクラスタの最後)。
     explicit: 0, moved: 0, big: 0, apart: 0, midSlot: 0,
   };
@@ -300,13 +303,28 @@ async function chaos(seed: number, opts: { faults?: Faults; backups?: number } =
       }
     }).finally(() => writers--);
 
+  // 一度に外す DDL を、予約の後、決定の前で止める。
+  let deciding = 0;
+  const txRpc = c.txRpc as { decideCommit: typeof c.txRpc.decideCommit };
+  const decideCommit = txRpc.decideCommit;
+  txRpc.decideCommit = async (...args) => {
+    deciding++;
+    await sleep(c.rt, rng.int(0, 60));
+    return decideCommit(...args).finally(() => deciding--);
+  };
   /** DDL は全キー空間の読取を検証するので、何度か負けたら、書き手に新しい取引の開始だけを控えさせる。 */
-  const ddl = async (engine: SqlEngine, sql: string) => {
+  const ddl = async (engine: SqlEngine, sql: string, inTransaction = false) => {
     let attempts = 0;
     try {
-      await retry(() => {
+      await retry(async () => {
         quiet = ++attempts > 5;
-        return engine.run(sql);
+        if (!inTransaction) return engine.run(sql);
+        try {
+          for (const step of ["BEGIN", sql, "COMMIT"]) await engine.run(step);
+        } catch (e) {
+          if (engine.inTransaction()) await engine.run("ROLLBACK");
+          throw e;
+        }
       });
     } finally {
       quiet = false;
@@ -322,7 +340,7 @@ async function chaos(seed: number, opts: { faults?: Faults; backups?: number } =
           stats.indexes++;
           await sleep(c.rt, rng.int(10, 50));
           // 応答を失った DDL の送り直しは、済んでいれば何もしない形にする。
-          await ddl(engine, `DROP INDEX IF EXISTS ${name}`);
+          await ddl(engine, `DROP INDEX IF EXISTS ${name}`, rng.bool(0.5));
           if (rng.bool(0.4)) await ddl(engine, create);
         }
         const scratch: Scratch = { name: "scratch" + round, createdAt: 0 };
@@ -376,6 +394,8 @@ async function chaos(seed: number, opts: { faults?: Faults; backups?: number } =
     guard("backuper", async () => {
       for (let i = 0; i < (opts.backups ?? 3); i++) {
         await sleep(c.rt, rng.int(60, 220));
+        if (rng.bool(0.5)) for (let wait = 0; wait < 2_000 && !deciding; wait++) await sleep(c.rt, 1);
+        if (deciding) stats.besideDdl++;
         const id = "b" + i;
         const startedAt = c.rt.now();
         const mode = rng.int(0, 3);
@@ -586,6 +606,7 @@ describe("書込・Split・オンライン DDL・DROP TABLE・再起動・応答
 // 時計の遅れた Region を起点にしたときだけ現れ、文の往復が減ってからは 36 個の seed のうち 2 個でしか出ない。
 const CONTROLS = (process.env.BACKUP_FAULTS?.split(",") ?? [
   "pinIgnoresIntent",
+  "pinIgnoresDdlFence",
   "writeOnlyIndexAsPublic",
   "unscopedPartPath",
   "unconditionalManifest",

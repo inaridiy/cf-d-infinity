@@ -477,7 +477,7 @@ export function exprAffinity(expr: BoundExpr): Affinity | null {
   }
 }
 
-const isNumericAffinity = (a: Affinity | null): boolean => a === "INTEGER" || a === "REAL" || a === "NUMERIC";
+export const isNumericAffinity = (a: Affinity | null): boolean => a === "INTEGER" || a === "REAL" || a === "NUMERIC";
 
 /**
  * 比較 `l op r` の両辺に掛ける親和性 (SQLite datatype3 §4.2・sqlite3CompareAffinity)。

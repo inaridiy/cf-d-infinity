@@ -6,11 +6,12 @@
 // - 取引の期限・配り直し・記録の回収は 1 つのアラームに多重化する (src/txn/tx-alarm.ts)。アラームは forget を呼ばない。
 
 import { DurableObject } from "cloudflare:workers";
+import type { AlarmScheduler } from "../do-alarm";
 import type { MetaRpc } from "../meta/meta-kernel";
 import type { RegionRpc } from "../region/region-kernel";
 import { systemRuntime, type Runtime } from "../runtime";
 import type { SqliteKvBackend } from "../storage/backend";
-import { TxAlarmMultiplexer, type AlarmScheduler, type TxAlarmOptions, type TxAlarmReport } from "../txn/tx-alarm";
+import { TxAlarmMultiplexer, type TxAlarmOptions, type TxAlarmReport } from "../txn/tx-alarm";
 import { TxDO, type CommitAndFinalizeRequest } from "../txn/txdo";
 import { doAlarmScheduler } from "./region-do";
 import { cloudflareSqlite } from "./sqlite-storage-adapter";

@@ -313,6 +313,10 @@ export type LogicalPlan =
       readonly kind: "subquery_scan";
       readonly input: LogicalPlan;
       readonly alias: string;
+      /** CTE を読む項なら、その CTE。同じ CTE を読む項は、同じ物を持つ。 */
+      readonly cte?: CteUse;
+      /** RETURNING の中にある、CTE を読む項。 */
+      readonly inReturning?: true;
       readonly schema: readonly OutputColumn[];
     }
   | Shared<LogicalPlan>
@@ -382,11 +386,26 @@ export interface Shared<P> {
   /** 乱数を含む CTE。1 か所でしか読まれなくても、1 度だけ実行する。 */
   readonly always?: true;
   /**
+   * 書きながら評価する式の中の、1 度だけ作る導出表 (dml-subqueries.ts)。作る時で中身が変わるので、読まれるのを待たずに、この節を
+   * 含む副問い合わせを初めて評価する時に作る。
+   */
+  readonly eager?: true;
+  /**
    * 列の刈り込みが決めた、覚える列 (中身の出力の位置。この節の出力の順)。どの参照も読まない列は、覚える行に入れない。
    * 同じ CTE の節は、全部が同じ中身と同じ列を持つ (optimizer-logical.ts の prunePlan)。決めていない節は、全部の列を覚える。
    */
   readonly columns?: readonly number[];
   readonly schema: readonly OutputColumn[];
+}
+
+/** 文の中の 1 つの CTE の使われ方。 */
+export interface CteUse {
+  /** `AS MATERIALIZED` か `AS NOT MATERIALIZED`。 */
+  readonly hint?: "MATERIALIZED" | "NOT MATERIALIZED";
+  /** 読む場所の数。束縛が進むと増える。 */
+  refs: number;
+  /** そのうち RETURNING の中にあるもの。 */
+  returningRefs: number;
 }
 
 /** 再帰する CTE の腕の中で、展開する行を読む。最後の列は、待ち行列のどの行かを表す番号。 */
