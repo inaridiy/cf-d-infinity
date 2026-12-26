@@ -4,16 +4,16 @@
 // どれも、望む費用を表明している (今は落ちる)。行の外に置いた値 (TOAST) のチャンクは 1 つ 512 KiB まで、列の値が 64 KiB を
 // 超えると行の外に出る。
 //
-// 上の 3 つは「索引で行のキーを引いてから、Worker が行を点読取で読む」道で起きる (索引引きと、書ける取引の中の鍵の読取)。Region が
-// 表を走査する道は、答えに要る列だけを返すので、起きない。最後の 1 つは、取引の写しの大きさの上限 (64 KiB) による。
-// 直したものは test/large-value-reads.test.ts にある。
+// 上位 n 件の 2 つ (offset-values-read、virtual-columns-read-first) と、表が分かれているときの 1 つ (top-n-per-region) は、値を読む
+// 時が、答えの行の決まる時より早い。次の 2 つは「Worker が行を鍵で読む」道で起きる (索引引きと、書ける取引の中の鍵の読取)。
+// 最後の 1 つは、取引の写しの大きさの上限 (64 KiB) による。直したものは test/large-value-reads.test.ts にある。
 //
 //   OPEN=1 npx vitest run test/open/large-value-costs.test.ts
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CostBed } from "../cost/harness";
 import { compareStrictResults } from "../oracle/sqlite-oracle";
-import { spansFromCuts } from "../sim/region-cuts";
+import { SIM_TABLE_ID, spansFromCuts, tableSlotCuts } from "../sim/region-cuts";
 
 const KIB = 1024;
 const text = (bytes: number) => `substr(replace(hex(zeroblob(${bytes / 2})), '00', 'ab'), 1, ${bytes})`;
@@ -48,11 +48,23 @@ describe("大きい値を持つ表の、要る分を超える読取", () => {
     return m;
   };
 
-  it("top-n-after-hydration: 小さい列の順の上位 1 件は、その 1 行の大きい値だけを読む", async () => {
-    // 今は、候補の 4 行の body を読んでから、上位 1 件を決める。
-    const m = await cost("SELECT id, body FROM doc WHERE g = 1 ORDER BY title DESC LIMIT 1");
+  it("offset-values-read: OFFSET で捨てる行の大きい値は読まない", async () => {
+    // 答えは 1 行。今は、走査が上位 2 行 (LIMIT + OFFSET) を残して値を読み、上の上位 n 件が 1 行を捨てる (チャンク 2)。
+    // 直すなら、値を読むのを、上位 n 件が答えの行を決めた後にする (上位 n 件の上に、値を読む節を置く)。
+    const m = await cost("SELECT id, body FROM doc WHERE g = 1 ORDER BY title LIMIT 1 OFFSET 1");
     expect(m.chunks).toBe(1);
-    expect(m.received).toBeLessThan(200 * KIB);
+  });
+
+  it("virtual-columns-read-first: 計算する列 (VIRTUAL) を出す上位 1 件も、その 1 行の大きい値だけを読む", async () => {
+    // VIRTUAL 列は、元の列を取り出してから計算する。今は、その列を出す文では、上位 n 件に残る行を先に選ばない (候補の 4 行を読む)。
+    await bed.measure("CREATE TABLE vdoc (id INTEGER PRIMARY KEY, g INTEGER, title TEXT, body TEXT, tl INTEGER GENERATED ALWAYS AS (length(title)) VIRTUAL)", "auto");
+    bed.oracle.db.exec("CREATE TABLE vdoc (id INTEGER PRIMARY KEY, g INTEGER, title TEXT, body TEXT, tl INTEGER GENERATED ALWAYS AS (length(title)) VIRTUAL)");
+    for (const sql of ["CREATE INDEX vdoc_g ON vdoc (g)", ...[1, 2, 3, 4].map((n) => `INSERT INTO vdoc (id, g, title, body) VALUES (${n}, 1, 't${n}', ${text(100 * KIB)})`)]) {
+      await bed.measure(sql, "auto");
+      bed.oracle.db.exec(sql);
+    }
+    const m = await cost("SELECT id, tl, body FROM vdoc WHERE g = 1 ORDER BY title DESC LIMIT 1");
+    expect(m.chunks).toBe(1);
   });
 
   it("value-evaluated-on-worker: 大きい値の式の答えが小さければ、受け取る量も小さい", async () => {
@@ -74,5 +86,33 @@ describe("大きい値を持つ表の、要る分を超える読取", () => {
     const m = await cost("UPDATE wide SET small = 'changed' WHERE id = 1", "rollback");
     expect(m.trips).toBe(1);
     expect(m.received).toBeLessThan(500 * KIB);
+  });
+});
+
+describe("表が複数の Region に分かれているときの、要る分を超える読取", () => {
+  let bed: CostBed;
+  beforeAll(async () => {
+    bed = await CostBed.of(
+      [
+        "CREATE TABLE doc (id INTEGER PRIMARY KEY, title TEXT, body TEXT)",
+        ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => `INSERT INTO doc VALUES (${n}, 't${n}', ${text(100 * KIB)})`),
+      ],
+      // 表を 2 つの Region に分ける (行は、主キーのハッシュで両方に散る)。
+      spansFromCuts(tableSlotCuts([SIM_TABLE_ID], 2)),
+    );
+  });
+  afterAll(() => bed.close());
+
+  it("top-n-per-region: Region が上位 n 件まで行う走査は、表が分かれていても、答えに残る行の大きい値だけを読む", async () => {
+    // Region は、自分の上位 n 件に残った行の値を読んで返す。今は、2 つの Region がそれぞれ 1 行を読み、Worker が 1 行を捨てる
+    // (チャンク 2)。表が 1 つの Region にあれば 1 (test/large-value-reads.test.ts)。答えは同じで、読む量だけが置き場所で変わる。
+    // 直すなら、Region が値の代わりに印を返し、Worker が、全部の Region から選んだ後に値を読む (往復が 1 つ増える)。
+    const sql = "SELECT id, body FROM doc ORDER BY title DESC LIMIT 1";
+    const m = await bed.measure(sql, "auto");
+    const want = bed.sqlite(sql, "auto");
+    if ("error" in want || "error" in m.outcome) throw new Error(`${sql}: ${JSON.stringify("error" in want ? want : m.outcome)}`);
+    expect(compareStrictResults({ columns: [], rows: want.rows }, { columns: [], rows: m.outcome.rows }, { sortMode: "nosort" })).toMatchObject({ ok: true });
+    expect(m.methods).toBe("execCoprocessor×2");
+    expect(m.chunks).toBe(1);
   });
 });

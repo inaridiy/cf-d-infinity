@@ -7,7 +7,8 @@
 // `$` で始まる名前は SQL からは書けない。書く行の式 (CHECK・索引・生成列) には現れない。
 
 import { ConflictError, ConstraintError, ResourceLimitError, SnapshotTooOldError, SqlError, UnsupportedError } from "../errors";
-import { forEachChildExpr, type BoundExpr } from "./expr-ir";
+import { isVolatile } from "./connection-funcs";
+import { exprContainsSubquery, forEachChildExpr, type BoundExpr } from "./expr-ir";
 
 /** 条件が偽か NULL と分かった行だけを落とす。真のときと、評価が誤りになったときは真。 */
 export const NARROW_FUNC = "$narrow";
@@ -47,4 +48,15 @@ export function canFail(expr: BoundExpr, known: (e: BoundExpr) => boolean = () =
   let found = false;
   forEachChildExpr(expr, (c) => (found ||= canFail(c, known)));
   return found;
+}
+
+/**
+ * 評価する行を減らしても、文の答えも誤りも変わらない式か: 副問い合わせも乱数も持たず、行の値によって誤りにならない。
+ *
+ * 行を、その行の式を評価する前に落とす最適化は、これを聞く (今は、上位 n 件に残らない行を落とす走査: exec/operators.ts の
+ * topNBelow)。行を落とさずに、値を読む時だけを後に回すもの (Region の上位 n 件: exec/coprocessor.ts の straightThrough) は、
+ * 式を全部の行で評価するので、聞かなくてよい。
+ */
+export function isPure(expr: BoundExpr): boolean {
+  return !exprContainsSubquery(expr) && !isVolatile(expr) && !canFail(expr);
 }

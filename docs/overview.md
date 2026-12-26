@@ -1079,13 +1079,36 @@ The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI
   (`test/large-value-reads.test.ts`): rows fetched by key have the columns of the remaining condition taken out first,
   and only the rows that pass get their other large values; `IS NULL` and `IS NOT NULL` on a large column are decided
   from the pointer in the row; a Region scan decides from the size in that pointer whether a row fits the response page
-  before it reads the value. Five costs remain, named in `KNOWN_LARGE`. Four are reproduced in
-  `test/open/large-value-costs.test.ts`: a top `n` ordered by a small column reads the large values of every candidate;
-  `length()`, aggregates and conditions over a large value are evaluated in the Worker, which receives the values; a
-  statement that reads only small columns of a row with large inline values receives the whole row when the Worker reads
-  it by key; an `UPDATE` reads a row over 64 KiB twice. The fifth is a choice: when the condition itself reads a large
-  column and another large column is selected, both are read in one round trip for every row, because reading them in
-  two steps adds a round trip per batch of rows.
+  before it reads the value. A scan that fetches rows by key below a top `n` (`ORDER BY … LIMIT`) is given the order
+  and `n` (`LIMIT` plus `OFFSET`): it keeps the keys of the best `n` rows seen so far over the whole scan, compared by
+  the same code as the top `n` itself. Each batch of rows goes through two stages. The first takes only the columns of
+  the condition and the order out of the row, without reading a chunk, and drops the rows that are not among the best
+  `n`. The second reads the large values of the rows that remain, in pieces of at most the hydration budget (4 MiB), as
+  every other scan does; the condition is not applied a second time. So the values the Worker holds for one scan at
+  one time, raw rows and read values alike, stay within that budget plus one row, and the generator checks it for
+  every statement (`test/cost/worker-held.ts`). A row that a later batch pushes out has been read for nothing, at most
+  `n` rows per batch of 256 (`test/top-n-late-values.test.ts`: the best 3 of 600 rows read 3 to 9 values, 600 before).
+  The order and `n` are passed only when nothing but projections lies between the top `n` and the scan, and neither
+  the order nor those projections contain a subquery, `random()` or an expression that can fail on a row's value
+  (`isPure` in `src/sql/fallible.ts`): dropping a row would skip that expression, and whether the statement fails would
+  then depend on the order in which rows arrive, as it does in SQLite.
+  A top `n` that a Region computes (a scan of the table, a key range or a list of keys ordered by a column without an
+  index) drops no row and evaluates every expression on every row, as before. It only delays reading: a large value
+  that goes to the answer as it is, read by neither the condition, the order nor an expression, is left as its pointer
+  until the Region's best `n` rows are final, and then read for those rows. Before reading, the sizes in the pointers
+  are checked against the Region's memory limit (32 MiB) and response limit (16 MiB); over either, the Region refuses
+  as before and the Worker runs the scan without the top `n` and selects itself, with the same answer, now without
+  the Region having read the values first.
+  Seven costs remain, named in `KNOWN_LARGE`. Six are reproduced in `test/open/large-value-costs.test.ts`: when a
+  table lies on several Regions, each Region reads the large values of its own best `n` rows, so the amount read
+  depends on placement while the answer does not (reading only the final rows needs one more round trip); the rows
+  skipped by `OFFSET` have their large values read; a statement that selects a `VIRTUAL` column takes every column
+  the scan needs out of the row before it selects the best `n`; `length()`, aggregates and conditions over a large
+  value are evaluated in the Worker, which receives the values; a statement that reads only small columns of a row
+  with large inline values receives the whole row when the Worker reads it by key; an `UPDATE` reads a row over
+  64 KiB twice. The seventh is a choice: when the condition itself reads a large column and another large column is
+  selected, both are read in one round trip for every row, because reading them in two steps adds a round trip per
+  batch of rows.
 - **Round trips.** An ORM awaits each statement, so an interactive transaction takes (statements) × (sequential RPC
   steps per statement) × (one round trip). `test/txn-round-trips.test.ts` fixes the steps of the common statement shapes
   inside an open transaction: 2 for a first read, update or delete by a `TEXT` or composite primary key (the key's

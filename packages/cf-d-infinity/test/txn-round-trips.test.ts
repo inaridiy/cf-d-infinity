@@ -256,3 +256,34 @@ describe("主キーの項目と行が別の Region にあるとき", () => {
     }
   });
 });
+
+// 項目と一緒に読んだ行は、読まれるまで持つ (txn-client.ts の followedRows)。前に読んだ行の置き場 (pointCache) は 1,024 件で、古い
+// ものから捨てる。同じ行がそこに残っている時に「もうある」と数えると、同じ束の項目がその行を押し出し、行だけを読む往復が増える。
+// どれだけ読んだ後でも 1 段であることを、間に読む行の数を変えて確かめる。
+describe("前に読んだ行を、項目と一緒に読み直すとき", () => {
+  it("取引がそれまでに読んだ行の数に依らず、項目と行は 1 段で読める", async () => {
+    const ROWS = 1_100;
+    const id = (i: number) => `'k${String(i).padStart(4, "0")}'`;
+    const list = (from: number, count: number) => Array.from({ length: count }, (_, i) => id(from + i)).join(", ");
+    const bed = await CostBed.of(
+      ["CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT)", `INSERT INTO t VALUES ${Array.from({ length: ROWS }, (_, i) => `(${id(i)}, 'v${i}')`).join(", ")}`],
+      spansFromCuts([]),
+    );
+    try {
+      const steps: [between: number, steps: number][] = [];
+      for (let between = 480; between <= 512; between += 4) {
+        await bed.begin();
+        await bed.measure(`SELECT * FROM t WHERE id IN (${list(0, 10)})`, "txn");
+        await bed.measure(`SELECT * FROM t WHERE id IN (${list(100, between)})`, "txn");
+        const sql = `SELECT * FROM t WHERE id IN (${list(0, 10)}, ${list(1_000, 20)})`;
+        const m = await bed.measure(sql, "txn");
+        expect(answerDiff({ ordered: false } as Stmt, bed.sqlite(sql, "txn"), m.outcome)).toBeNull();
+        steps.push([between, m.trips]);
+        await bed.end("ROLLBACK");
+      }
+      expect(steps).toEqual(steps.map(([between]) => [between, 1]));
+    } finally {
+      bed.close();
+    }
+  });
+});

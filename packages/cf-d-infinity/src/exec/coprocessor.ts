@@ -31,8 +31,16 @@ import {
   slotOf,
 } from "../codec/key";
 import { encodeDataKeyForUniquePayload, sharesRowSpace } from "../codec/index-entry";
-import { decodeRow } from "../codec/row";
-import { ROW_DOES_NOT_FIT, decodeTableRowSlotsFilteredSync, decodeTableRowSlotsSync, type PageAdmission } from "../codec/toast";
+import { decodeRow, type ToastPointer } from "../codec/row";
+import {
+  ROW_DOES_NOT_FIT,
+  decodeTableRowSlotsFilteredSync,
+  decodeTableRowSlotsSync,
+  hydrateToastPointerSync,
+  transferLowerBound,
+  type DeferredValues,
+  type PageAdmission,
+} from "../codec/toast";
 import type {
   CoprocessorExecResult,
   CoprocessorRunner,
@@ -604,8 +612,9 @@ export class SyncTopNState {
     return cmp > 0 || (cmp === 0 && prefix.length === this.orderBy.length);
   }
 
-  feedRow(row: SqlValue[], keys: SqlValue[]): void {
-    if (this.capacity <= 0) return;
+  /** 1 行を入れる。上位に入ったら true (後から来る行に押し出されることはある)。同じ鍵の行は、先に来た行が残る。 */
+  feedRow(row: SqlValue[], keys: SqlValue[]): boolean {
+    if (this.capacity <= 0) return false;
     const bytes = 48 + estimateRowBytes(row) + estimateRowBytes(keys);
     const entry: TopNEntry = { row, keys, seq: this.seq++, bytes };
     if (this.heap.length < this.capacity) {
@@ -617,18 +626,28 @@ export class SyncTopNState {
         );
       }
       this.siftUp(this.heap.length - 1);
-      return;
+      return true;
     }
-    if (this.isWorse(this.heap[0]!, entry)) {
-      this.approxBytes += bytes - this.heap[0]!.bytes;
-      this.heap[0] = entry;
-      if (this.approxBytes > this.maxMemoryBytes) {
-        throw new ResourceLimitError(
-          `top-N memory limit exceeded (${this.approxBytes} > ${this.maxMemoryBytes} bytes)`,
-        );
-      }
-      this.siftDown(0);
+    if (!this.isWorse(this.heap[0]!, entry)) return false;
+    this.approxBytes += bytes - this.heap[0]!.bytes;
+    this.heap[0] = entry;
+    if (this.approxBytes > this.maxMemoryBytes) {
+      throw new ResourceLimitError(
+        `top-N memory limit exceeded (${this.approxBytes} > ${this.maxMemoryBytes} bytes)`,
+      );
     }
+    this.siftDown(0);
+    return true;
+  }
+
+  /** 今、上位に残っている行の、見積もりの大きさの合計。 */
+  heldBytes(): number {
+    return this.approxBytes;
+  }
+
+  /** 今、上位に残っている行 (順は決まっていない)。 */
+  heldRows(): SqlValue[][] {
+    return this.heap.map((e) => e.row);
   }
 
   /** 並べ替えのキーを求めて 1 行を入れる。row は以後も持ち続けるので、使い回さない配列を渡す。 */
@@ -831,7 +850,51 @@ export function nullnessOnly(exprs: readonly BoundExpr[]): ReadonlySet<number> |
   return only.size ? only : undefined;
 }
 
-export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
+/**
+ * 上位 n 件の走査 plan が取り出す列のうち、上位 n 件が決まるまで値の要らないもの: 条件も並びも見ず、そのまま答えに載るだけの列。
+ * 取り出す位置 → 答えの行の中の、その値が載る位置。なければ undefined。
+ *
+ * Region は、候補の行を 1 つも落とさない (射影は、今までどおり全部の行で評価する)。値を読むのを後に回すだけなので、式が誤りに
+ * なりうるかは関わらない: 後に回せるのは、式に入らない値だけである。
+ */
+function straightThrough(plan: V2CoprocessorPlan, faults: CoprocessorFaults): ReadonlyMap<number, readonly number[]> | undefined {
+  const used = new Set<number>();
+  if (plan.filter) collectColRefs(plan.filter, used);
+  const at = new Map<number, number[]>();
+  const ordered = new Set<number>();
+  if (!faults.topNDefersOrderedValues) for (const o of plan.topN?.orderBy ?? []) collectColRefs(o.expr, ordered);
+  if (plan.project) {
+    plan.project.forEach((e, j) => {
+      if (e.kind !== "col" || (e.outerDepth ?? 0) !== 0) collectColRefs(e, used);
+      // 並びが見る位置にそのまま出している列は、並びが値を使う。
+      else if (ordered.has(j)) used.add(e.index);
+      else at.set(e.index, [...(at.get(e.index) ?? []), j]);
+    });
+  } else {
+    for (const i of ordered) used.add(i);
+    plan.outputSlots.forEach((_, i) => at.set(i, [i]));
+  }
+  for (const i of used) at.delete(i);
+  return at.size ? at : undefined;
+}
+
+export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (...args) => runCoprocessor({}, ...args);
+
+/** 試験が、検査の効き目を確かめるのに使う故障スイッチ。 */
+export interface CoprocessorFaults {
+  /** 上位 n 件の走査が、並びの読む列の大きい値も後に回す (並びが、値の代わりの仮の値を比べる)。 */
+  topNDefersOrderedValues?: boolean;
+  /** 上位 n 件の走査が、値を読むのを後に回さない (候補の全部の行の大きい値を読む)。 */
+  topNReadsCandidates?: boolean;
+}
+/** 故障スイッチを入れた実行関数 (試験用)。 */
+export const v2CoprocessorWithFaults =
+  (faults: CoprocessorFaults): CoprocessorRunner<V2CoprocessorPlan> =>
+  (...args) =>
+    runCoprocessor(faults, ...args);
+
+function runCoprocessor(
+  faults: CoprocessorFaults,
   store: SyncMvccReadable,
   readSpans: readonly KeySpan[],
   readTs: HlcBytes,
@@ -840,7 +903,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   maxBatchRows?: number,
   maxBatchBytes: number = Infinity,
   maxBlockingBytes: number = Infinity,
-): CoprocessorExecResult => {
+): CoprocessorExecResult {
   if (readSpans.length === 0) {
     return { batch: emptyBatch(plan.outputTypes), nextResumeKey: null };
   }
@@ -902,6 +965,11 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
       };
   // 射影のある走査では、取り出した列を見る式は条件と射影だけ。その中で「NULL かどうか」しか見られない列は、大きい値を読まない。
   const nullOnly = plan.scanKind === "table" && plan.project ? nullnessOnly([...(plan.filter ? [plan.filter] : []), ...plan.project]) : undefined;
+  // 上位 n 件の走査は、そのまま答えに載るだけの大きい値を、上位 n 件が決まってから、残った行の分だけ読む (straightThrough)。
+  const straight = topNState && plan.scanKind === "table" && !faults.topNReadsCandidates ? straightThrough(plan, faults) : undefined;
+  const defer: DeferredValues | undefined = straight && { positions: new Set(straight.keys()), taken: [] };
+  /** 上位 n 件に入れた行の、まだ読んでいない値。押し出された行のものは、行と一緒に消える。 */
+  const unread = new WeakMap<SqlValue[], { readonly key: Uint8Array; readonly values: { readonly ptr: ToastPointer; readonly at: readonly number[] }[] }>();
   // WHERE フィルタが参照する出力スロットだけを先に水和し、落ちた行の非参照 TOAST 列は一切読まない (P1-2(c))。
   let filterOutIndices: number[] | null = null;
   if (plan.scanKind === "table" && plan.filter && plan.outputSlots.length > 0) {
@@ -952,6 +1020,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
         }
 
         let scanned: SqlValue[] | null = null;
+        if (defer) defer.taken.length = 0;
         if (plan.scanKind === "table") {
           try {
             if (filterOutIndices !== null) {
@@ -966,6 +1035,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
                 (partial) => passesFilter(plan.filter!, partial, evalCtx),
                 nullOnly,
                 admit,
+                defer,
               );
               // 行を持つ Region は、そのチャンクも持つ (境目は行とチャンクの間に置かれない)。無いのは壊れているとき。
               if (res === null) {
@@ -977,7 +1047,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
               }
               scanned = res.row;
             } else {
-              const decoded = decodeTableRowSlotsSync(store, readTs, entry.key, entry.value, plan.table, plan.outputSlots, nullOnly, plan.filter ? undefined : admit);
+              const decoded = decodeTableRowSlotsSync(store, readTs, entry.key, entry.value, plan.table, plan.outputSlots, nullOnly, plan.filter ? undefined : admit, defer);
               if (decoded === null) {
                 throw new ConflictError("TOAST overflow chunk missing on the region that holds its row");
               }
@@ -1001,6 +1071,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
         }
         if (scanned !== null) {
           const row = plan.project ? projectRow(plan.project, scanned, evalCtx) : scanned;
+          if (defer?.taken.length) unread.set(row, { key: entry.key, values: defer.taken.map(({ outIdx, ptr }) => ({ ptr, at: straight!.get(outIdx)! })) });
           if (partialAggState) {
             partialAggState.feedRow(row, evalCtx);
           } else if (topNState) {
@@ -1039,6 +1110,30 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
     }
   }
 
+  if (topNState && straight) {
+    // 上位 n 件に残った行の、読んでいなかった値を読む。読む前に、印にある大きさで、応答と記憶の上限に収まるかを確かめる
+    // (収まらなければ、今までと同じ誤りにする: Worker は、上位 n 件を外した走査に切り替える)。
+    const rows = topNState.heldRows().flatMap((row) => (unread.has(row) ? [{ row, ...unread.get(row)! }] : []));
+    let transfer = 0;
+    let heap = topNState.heldBytes();
+    for (const { values } of rows) {
+      for (const { ptr, at } of values) {
+        transfer += transferLowerBound(ptr) * at.length;
+        // 記憶の見積もりは、読んだ値を持ったときと同じ数え方 (estimateValueBytes) にする。
+        heap += (ptr.tag === "toast_blob" ? 40 + ptr.byteLen : 32 + (ptr.charLen ?? 0) * 2) * at.length;
+      }
+    }
+    if (heap > maxMemBytes) throw new ResourceLimitError(`top-N memory limit exceeded (${heap} > ${maxMemBytes} bytes)`);
+    if (transfer > maxBlockingBytes) throw new ResourceLimitError(`the top-N output of one region exceeds ${maxBlockingBytes} bytes`);
+    for (const { row, key, values } of rows) {
+      for (const { ptr, at } of values) {
+        const value = hydrateToastPointerSync(store, readTs, key, ptr);
+        if (value === null) throw new ConflictError("TOAST overflow chunk missing on the region that holds its row");
+        for (const j of at) row[j] = value;
+      }
+    }
+  }
+
   if (partialAggState || topNState) {
     const batch = compact(
       partialAggState ? partialAggState.emitPartialBatch() : topNState!.emitBatch(0, plan.outputTypes.length),
@@ -1070,4 +1165,4 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   const nextResumeKey =
     nextRemaining !== undefined ? encodeLimitResumeKey(rawNextKey, nextRemaining) : rawNextKey;
   return { batch, nextResumeKey };
-};
+}

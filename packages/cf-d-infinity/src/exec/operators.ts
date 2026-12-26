@@ -24,7 +24,7 @@ import {
 } from "../batch";
 import { encodeDataKeyForUniquePayload, encodeUniquePointKey, indexKeyHeader, keyFollowOf, sharesRowSpace, solePointKey } from "../codec/index-entry";
 import { decodeRawRow } from "../codec/row";
-import { decodeMatchingTableRowsAsync, estimateHydratedRowBytes, TOAST_ROW_THRESHOLD_BYTES, toastHydrationBudget } from "../codec/toast";
+import { decodeMatchingTableRowsAsync, estimateHydratedRowBytes, peekTableRows, TOAST_ROW_THRESHOLD_BYTES, toastHydrationBudget } from "../codec/toast";
 import {
   compareBytes,
   concatBytes,
@@ -62,6 +62,7 @@ import {
   evalExprSync,
   collectColRefs,
   exprContainsSubquery,
+  mapExpr,
   exprHasOuterRef,
   passes,
   passesSync,
@@ -70,7 +71,7 @@ import {
   type EvalContext,
   type SubqueryRunner,
 } from "../sql/expr";
-import { isEvalError } from "../sql/fallible";
+import { isEvalError, isPure } from "../sql/fallible";
 import { castToRealValue } from "../sql/functions";
 import { jsonTableRows } from "../sql/json";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
@@ -126,6 +127,11 @@ export interface ExecRuntime {
   readonly rowsFollow?: boolean;
   /** 走査 scan の出力の位置のうち、「NULL かどうか」しか見られないもの (nullOnlyBelow)。すぐ上の射影が、下の演算子にだけ渡す。 */
   readonly nullOnly?: { readonly scan: PhysicalPlan; readonly slots: ReadonlySet<number> };
+  /**
+   * 走査 scan の上の上位 n 件の、並び (scan の出力の列で書いたもの) と n (topNBelow)。上位 n 件が、下の演算子にだけ渡す。
+   * 走査は、上位 n 件に残らない行の大きい値を読まず、その行を上へ渡さない。
+   */
+  readonly topN?: { readonly scan: PhysicalPlan; readonly orderBy: readonly OrderByItem[]; readonly n: number };
 }
 
 /** `ExecRuntime` から `EvalContext` (非相関サブクエリキャッシュ統合済み) を構築する。 */
@@ -321,6 +327,41 @@ function prefixFollow(table: TableSchema, index: IndexSchema, fixedCols: number 
 }
 
 /**
+ * 走査の上の上位 n 件に、今までに残っている行の鍵。走査を通して持つ (行の束ごとに作り直さない)。
+ *
+ * 比べ方と同じ順位の扱いは、上の TopNOperator と同じ SyncTopNState がする (同じ鍵なら、先に来た行が残る)。走査が上へ渡すのは、
+ * ここに入れた行の一部で、順は変えない。上の上位 n 件が最後に選ぶ行は、どれも、来た時点でここの上位 n 件に入っている。
+ * ここに入れるのは、選ぶ段 (chooseLate) を通った束の行だけでよい: 入れる行が少なければ、残す行が増えるだけである。
+ */
+class LateTopN {
+  private readonly state: SyncTopNState;
+  constructor(
+    private readonly orderBy: readonly OrderByItem[],
+    n: number,
+    private readonly ctx: EvalContext,
+    maxBytes: number,
+  ) {
+    this.state = new SyncTopNState(orderBy, n, maxBytes);
+  }
+  /** rows のうち添字 among の行を順に入れ、束の終わりにまだ上位に残っている行の添字を、昇順で返す。 */
+  admit(rows: readonly SqlValue[][], among: readonly number[]): number[] {
+    const entered = new Map<SqlValue[], number>();
+    for (const i of among) {
+      const keys = this.orderBy.map((o) => evalExprSync(o.expr, rows[i]!, this.ctx));
+      // 行の代わりに、空の印を入れる (行そのものは、上の上位 n 件が持つ)。
+      const mark: SqlValue[] = [];
+      if (this.state.feedRow(mark, keys)) entered.set(mark, i);
+    }
+    const kept: number[] = [];
+    for (const mark of this.state.heldRows()) {
+      const i = entered.get(mark);
+      if (i !== undefined) kept.push(i);
+    }
+    return kept.sort((a, b) => a - b);
+  }
+}
+
+/**
  * 行を取り出すときに当てる条件 (decodeMatchingTableRowsAsync の keep)。条件が読む出力の位置だけを、先に取り出させる。
  * 副問い合わせを持つ条件は、中からこの行のどの列を読むかがここからは分からないので、全部の列を先に取り出す。
  */
@@ -330,6 +371,77 @@ function keepOf(filter: BoundExpr | undefined, width: number, ctx: EvalContext) 
   if (exprContainsSubquery(filter)) for (let i = 0; i < width; i++) refs.add(i);
   else collectColRefs(filter, refs);
   return { indices: [...refs], passes: (row: SqlValue[]) => passes(filter, row, ctx) };
+}
+
+/**
+ * 上位 n 件の下の走査の「選ぶ段」: 生の行の束 entries から、残りの条件に合い、走査を通した上位 n 件 (top) にまだ残る行の添字を、
+ * 昇順で返す。行の外に置いた値は 1 つも読まない。残った行は「読む段」が、水和の予算で切って読む (条件は、もう当てない)。
+ *
+ * 行を選ぶことと値を読むことを分けるのは、Worker が 1 度に持つ値を、水和の予算と 1 行分までに保つため: 選ぶのに値を読むと、
+ * 行を多く見るために、束の全部の値を 1 度に持つことになる。
+ *
+ * 絞らないとき null (束の全部を、条件も当てずに、読む段へ渡す。上位 n 件には入れない: 入れる行が少なければ、残す行が増える
+ * だけである):
+ * - 条件か並びの読む列に、行の外の値を持つ行がある (選ぶのに、値が要る)。
+ * - VIRTUAL 列を出すのに、元の列が要る。
+ * - 条件が副問い合わせを持つ (行のどの列を読むかが分からない)。
+ */
+async function chooseLate(
+  table: TableSchema,
+  entries: readonly { readonly value: Uint8Array }[],
+  outputSlots: readonly number[],
+  filter: BoundExpr | undefined,
+  late: NonNullable<ExecRuntime["topN"]>,
+  top: LateTopN,
+  nullOnly: ReadonlySet<number> | undefined,
+  ctx: EvalContext,
+): Promise<number[] | null> {
+  if (filter && exprContainsSubquery(filter)) return null;
+  const needed = new Set<number>();
+  if (filter) collectColRefs(filter, needed);
+  for (const o of late.orderBy) collectColRefs(o.expr, needed);
+  const rows = peekTableRows(table, entries, outputSlots, needed, nullOnly);
+  if (!rows) return null;
+  const kept: number[] = [];
+  for (let i = 0; i < rows.length; i++) if (!filter || (await passes(filter, rows[i]!, ctx))) kept.push(i);
+  return top.admit(rows, kept);
+}
+
+/**
+ * 上位 n 件 top の下の、行を鍵で引く走査と、その出力の列で書いた並び、n (= LIMIT + OFFSET)。渡してよい場所は、ここだけで決める。
+ *
+ * 渡すのは、top から射影だけを通って走査に着くときだけ。間に条件、結合、集約、DISTINCT、窓関数があれば、走査の行がそのまま top に
+ * 届くとは限らないので渡さない (走査の中の残りの条件は、走査が上位 n 件より先に当てる)。Region が上位 n 件まで行う走査を、
+ * 取引の中で Worker が自分で読むとき (fallbackPlan) も、同じ決まりで辿る。
+ *
+ * 渡さない式 (並びの式と、間の射影の式。決まりは sql/fallible.ts の isPure の 1 つ):
+ * - 副問い合わせか乱数を含むとき (行ごとに評価する回数と順が変わる)。
+ * - 行の値によって誤りになりうるとき。走査が上位 n 件に残らない行を落とすと、その行の式は評価
+ *   されなくなる。ここに来る上位 n 件 (入力が並びの順に届かないもの) は、今は候補の全部の行で評価して誤りにする (どの配置でも
+ *   同じ)。落とすようにすると、誤りになるかどうかが、行の届く順 (索引の順、slot の順) で決まるようになる。SQLite も、上位に入りえない行の式は評価しないので、届く順で答えが変わる
+ *   (`SELECT id, abs(v) … ORDER BY title LIMIT 1` は答え、`ORDER BY title DESC LIMIT 1` は誤りになる)。配置で変わらないほうを
+ *   選んで、渡さない。
+ * - 入力が並びの先頭の項の順に届く上位 n 件 (primaryKeyPresorted)。上の上位 n 件は、鍵が悪くなった行を見て読むのをやめる。
+ *   走査がその行を落とすと、やめ時が分からなくなる。
+ */
+function topNBelow(top: Extract<PhysicalPlan, { kind: "top_n" }>, faults: OptimizeOptions["execFaults"]): ExecRuntime["topN"] {
+  if (top.primaryKeyPresorted) return undefined;
+  let orderBy = top.orderBy;
+  for (let p = top.input; ; ) {
+    if (p.kind === "table_scan" || p.kind === "index_lookup") {
+      if (!orderBy.every((o) => isPure(o.expr))) return undefined;
+      return { scan: p, orderBy, n: top.limit + (faults?.lateTopNIgnoresOffset ? 0 : top.offset) };
+    }
+    if (p.kind === "project") {
+      const { exprs } = p;
+      if (!exprs.every(isPure)) return undefined;
+      // 並びの式を、射影の下の列で書き直す。
+      orderBy = orderBy.map((o) => ({ ...o, expr: mapExpr(o.expr, (e) => (e.kind === "col" && (e.outerDepth ?? 0) === 0 ? exprs[e.index]! : e)) }));
+      p = p.input;
+    } else if (p.kind === "coprocessor_scan") p = p.fallbackPlan;
+    else if (p.kind === "filter" && faults?.lateTopNThroughFilter) p = p.input;
+    else return undefined;
+  }
 }
 
 /**
@@ -378,6 +490,12 @@ class TableScanOperator implements BatchOperator {
   private points: Uint8Array[] | null = null;
   private readonly ctx: EvalContext;
   private readonly keep: ReturnType<typeof keepOf>;
+  /** 上の上位 n 件から、並びと n を受け取っている。 */
+  private readonly late: ExecRuntime["topN"];
+  /** 走査を通した上位 n 件の鍵 (late があるとき)。走査を開くたびに作り直す。 */
+  private top: LateTopN | undefined;
+  /** 選ぶ段を通って、まだ値を読んでいない行 (late があるとき)。checked は、残りの条件を当て終えているか。 */
+  private chosen: { entries: KvEntry[]; ests: number[]; checked: boolean } | null = null;
 
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "table_scan" }>,
@@ -385,11 +503,14 @@ class TableScanOperator implements BatchOperator {
   ) {
     this.ctx = buildEvalContext(rt);
     this.keep = keepOf(plan.residualFilter, plan.outputSlots.length, this.ctx);
+    this.late = rt.topN?.scan === plan ? rt.topN : undefined;
   }
 
   open(): void {
     this.spanIdx = 0;
     this.iter = null;
+    this.top = this.late && new LateTopN(this.late.orderBy, this.late.n, this.ctx, this.rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES);
+    this.chosen = null;
     this.points = pointKeysOfScan(this.plan);
   }
 
@@ -397,42 +518,71 @@ class TableScanOperator implements BatchOperator {
     const budget = toastHydrationBudget(this.rt.maxMemoryBytes);
     const rows: SqlValue[][] = [];
     let batchBytes = 0;
+    const nullOnly = this.rt.nullOnly?.scan === this.plan ? this.rt.nullOnly.slots : undefined;
     while (rows.length < DEFAULT_BATCH_SIZE && (rows.length === 0 || batchBytes < budget)) {
-      const rawEntries: KvEntry[] = [];
+      let rawEntries: KvEntry[] = [];
       let estBytes = 0;
-      while (rawEntries.length < DEFAULT_BATCH_SIZE - rows.length) {
-        if (rawEntries.length > 0 && estBytes >= budget) break;
-        if (!this.iter) {
-          if (this.points) {
-            this.iter = pointEntries(this.rt.txn, this.points);
-            this.points = null;
-            this.spanIdx = this.plan.spans.length;
-          } else {
-            if (this.spanIdx >= this.plan.spans.length) break;
-            const sp = this.plan.spans[this.spanIdx++]!;
-            // 区間がヘッダまで決まっていない走査 (表の全部) は、同じ区間に並ぶ索引の項目を、Region に読み飛ばさせる。
-            const only = this.plan.exactHeaderMatched ? {} : { only: { tableId: this.plan.table.tableId, kind: 0 } };
-            this.iter = this.rt.txn.scanKv(sp, only)[Symbol.asyncIterator]();
+      let checked = false;
+      if (this.chosen) {
+        // 選ぶ段を通った行の続き。水和した大きさが予算に届く所までを読む。
+        const { entries, ests } = this.chosen;
+        let take = 0;
+        while (take < entries.length && (take === 0 || estBytes < budget)) estBytes += ests[take++]!;
+        rawEntries = entries.splice(0, take);
+        ests.splice(0, take);
+        checked = this.chosen.checked;
+        if (entries.length === 0) this.chosen = null;
+      } else {
+        /** 行ごとの、水和した大きさの見積り。 */
+        const ests: number[] = [];
+        let rawBytes = 0;
+        while (rawEntries.length < DEFAULT_BATCH_SIZE - rows.length) {
+          // 束は、水和した大きさが予算に届く所で切る。上位 n 件に残る行を先に選ぶときは、生の行の大きさで切る: 値を読むのは
+          // 残った行だけなので、行を多く見てから選べる。
+          if (rawEntries.length > 0 && (this.top ? rawBytes : estBytes) >= budget) break;
+          if (!this.iter) {
+            if (this.points) {
+              this.iter = pointEntries(this.rt.txn, this.points);
+              this.points = null;
+              this.spanIdx = this.plan.spans.length;
+            } else {
+              if (this.spanIdx >= this.plan.spans.length) break;
+              const sp = this.plan.spans[this.spanIdx++]!;
+              // 区間がヘッダまで決まっていない走査 (表の全部) は、同じ区間に並ぶ索引の項目を、Region に読み飛ばさせる。
+              const only = this.plan.exactHeaderMatched ? {} : { only: { tableId: this.plan.table.tableId, kind: 0 } };
+              this.iter = this.rt.txn.scanKv(sp, only)[Symbol.asyncIterator]();
+            }
           }
+          const step = await this.iter.next();
+          if (step.done) {
+            this.iter = null;
+            continue;
+          }
+          const entry = step.value;
+          if (!this.plan.exactHeaderMatched) {
+            if (!matchesDataHeader(entry.key, this.plan.table.tableId, 0)) continue;
+          }
+          const est = estimateHydratedRowBytes(this.plan.table, decodeRawRow(entry.value), entry.value.byteLength, this.plan.outputSlots);
+          ests.push(est);
+          estBytes += est;
+          rawBytes += entry.value.byteLength;
+          rawEntries.push(entry);
         }
-        const step = await this.iter.next();
-        if (step.done) {
-          this.iter = null;
+        if (rawEntries.length === 0) break;
+        if (this.top) {
+          // 選ぶ段。束に読む大きい値がなければ、絞っても読む量は減らないので、そのまま読む段へ渡す。
+          const pending = rawEntries.some((e, i) => ests[i]! > e.value.byteLength);
+          const kept = pending ? await chooseLate(this.plan.table, rawEntries, this.plan.outputSlots, this.plan.residualFilter, this.late!, this.top, nullOnly, this.ctx) : null;
+          this.chosen = { entries: kept ? kept.map((i) => rawEntries[i]!) : rawEntries, ests: kept ? kept.map((i) => ests[i]!) : ests, checked: kept !== null };
+          if (this.chosen.entries.length === 0) this.chosen = null;
           continue;
         }
-        const entry = step.value;
-        if (!this.plan.exactHeaderMatched) {
-          if (!matchesDataHeader(entry.key, this.plan.table.tableId, 0)) continue;
-        }
-        estBytes += estimateHydratedRowBytes(this.plan.table, decodeRawRow(entry.value), entry.value.byteLength, this.plan.outputSlots);
-        rawEntries.push(entry);
       }
-      if (rawEntries.length === 0) break;
-      // 残りの条件が読む列だけを先に取り出し、条件に合った行だけ、ほかの大きい値を読む。
+      // 読む段。残りの条件が読む列だけを先に取り出し、条件に合った行だけ、ほかの大きい値を読む (選ぶ段で当て終えていれば、当てない)。
       const decodedBatch = await decodeMatchingTableRowsAsync(this.rt.txn, this.plan.table, rawEntries, this.plan.outputSlots, {
         maxBatchBytes: budget,
-        nullOnly: this.rt.nullOnly?.scan === this.plan ? this.rt.nullOnly.slots : undefined,
-        keep: this.keep,
+        nullOnly,
+        keep: checked ? undefined : this.keep,
       });
       batchBytes += estBytes;
       for (const decoded of decodedBatch) rows.push(decoded);
@@ -660,6 +810,12 @@ class IndexLookupOperator implements BatchOperator {
   private pulls = 0;
 
   private readonly keep: ReturnType<typeof keepOf>;
+  /** 上の上位 n 件から、並びと n を受け取っている。 */
+  private readonly late: ExecRuntime["topN"];
+  /** 走査を通した上位 n 件の鍵 (late があるとき)。走査を開くたびに作り直す。 */
+  private top: LateTopN | undefined;
+  /** pendingPairs の行は、選ぶ段で残りの条件を当て終えている。 */
+  private pendingChecked = false;
 
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "index_lookup" }>,
@@ -667,6 +823,7 @@ class IndexLookupOperator implements BatchOperator {
   ) {
     this.ctx = buildEvalContext(rt);
     this.keep = keepOf(plan.residualFilter, plan.outputSlots.length, this.ctx);
+    this.late = rt.topN?.scan === plan ? rt.topN : undefined;
   }
 
   async open(): Promise<void> {
@@ -674,6 +831,8 @@ class IndexLookupOperator implements BatchOperator {
     this.keyIter = null;
     this.pendingPairs = [];
     this.pulls = 0;
+    this.top = this.late && new LateTopN(this.late.orderBy, this.late.n, this.ctx, this.rt.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES);
+    this.pendingChecked = false;
   }
 
   /** 索引を走査順に進め、当たった行キーを最大 max 件集める。空なら索引の終わり。 */
@@ -714,6 +873,7 @@ class IndexLookupOperator implements BatchOperator {
         : INDEX_LOOKUP_BATCH_SIZE);
     // 上位 K 件のヒントがあれば、K 行そろったところで一度返す (上の TopN が、足りるかどうかを決める)。
     const batchTarget = Math.min(DEFAULT_BATCH_SIZE, this.plan.exactLimit ?? Math.max(1, this.plan.topKHint ?? INDEX_LOOKUP_BATCH_SIZE));
+    const nullOnly = this.rt.nullOnly?.scan === this.plan ? this.rt.nullOnly.slots : undefined;
     while (rows.length < batchTarget && (rows.length === 0 || emittedBytes < budget)) {
       if (this.pendingPairs.length === 0) {
         // 本体行の batchGet 自体は Region 側 1 MiB 応答上限と TOAST ポインタ (29B) で小さく収まるため、
@@ -734,6 +894,15 @@ class IndexLookupOperator implements BatchOperator {
           const estBytes = estimateHydratedRowBytes(this.plan.table, decodeRawRow(rawRow), rawRow.byteLength, this.plan.outputSlots);
           this.pendingPairs.push({ key: dataKeys[i]!, value: rawRow, estBytes });
         }
+        this.pendingChecked = false;
+        // 選ぶ段: 上位 n 件に残る行を、値を読む前に選ぶ。束に読む大きい値がなければ、絞っても読む量は減らないので、そのまま渡す。
+        if (this.top && this.pendingPairs.some((p) => p.estBytes > p.value.byteLength)) {
+          const kept = await chooseLate(this.plan.table, this.pendingPairs, this.plan.outputSlots, this.plan.residualFilter, this.late!, this.top, nullOnly, this.ctx);
+          if (kept) {
+            this.pendingPairs = kept.map((i) => this.pendingPairs[i]!);
+            this.pendingChecked = true;
+          }
+        }
         if (this.pendingPairs.length === 0) continue;
       }
       // 1 回の水和束が budget を超えない範囲だけ切り出し、LIMIT 早期打切り時の過剰水和を防ぐ。
@@ -746,11 +915,11 @@ class IndexLookupOperator implements BatchOperator {
         take++;
       }
       const sub = this.pendingPairs.splice(0, take);
-      // 残りの条件が読む列だけを先に取り出し、条件に合った行だけ、ほかの大きい値を読む。
+      // 読む段。残りの条件が読む列だけを先に取り出し、条件に合った行だけ、ほかの大きい値を読む (選ぶ段で当て終えていれば、当てない)。
       const decodedBatch = await decodeMatchingTableRowsAsync(this.rt.txn, this.plan.table, sub, this.plan.outputSlots, {
         maxBatchBytes: budget,
-        nullOnly: this.rt.nullOnly?.scan === this.plan ? this.rt.nullOnly.slots : undefined,
-        keep: this.keep,
+        nullOnly,
+        keep: this.pendingChecked ? undefined : this.keep,
       });
       emittedBytes += chunkBytes;
       for (const decoded of decodedBatch) rows.push(decoded);
@@ -2955,8 +3124,10 @@ export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime, drained = fal
       return new HashAggOperator(plan, rt);
     case "sort":
       return new SortOperator(buildOperator(plan.input, rt, true), plan.orderBy, rt);
-    case "top_n":
-      return new TopNOperator(buildOperator(plan.input, rt, plan.primaryKeyPresorted !== true), plan, rt);
+    case "top_n": {
+      const topN = rt.optOptions?.disableOptimizations ? undefined : topNBelow(plan, rt.optOptions?.execFaults);
+      return new TopNOperator(buildOperator(plan.input, topN ? { ...rt, topN } : rt, plan.primaryKeyPresorted !== true), plan, rt);
+    }
     case "limit":
       return new LimitOperator(buildOperator(plan.input, rt), plan.limit, plan.offset, rt);
     case "distinct":

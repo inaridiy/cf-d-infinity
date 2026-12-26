@@ -6,8 +6,15 @@
 //   node scripts/sweep.mjs test/large-value-costs.test.ts 1 60 --procs 2
 //   LARGE_SEEDS=7 STATS=1 npx vitest run test/large-value-costs.test.ts     # 文ごとの費用と、直していない原因の検出の数を出す
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { KNOWN_LARGE, formatLargeFinding, largeFailures, runLargeSeed, type LargeReport, type Mutation } from "./cost/large-values";
+
+// Worker が 1 回の水和で持つ値の大きさを測るために、行を水和する関数を包む (test/cost/worker-held.ts)。
+vi.mock("../src/codec/toast", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../src/codec/toast")>();
+  const { measuring } = await import("./cost/worker-held");
+  return { ...real, decodeMatchingTableRowsAsync: measuring(real.decodeMatchingTableRowsAsync) };
+});
 
 const SEEDS = (process.env.LARGE_SEEDS ?? "1,2,3,4").split(",").map(Number);
 
@@ -27,6 +34,8 @@ describe("費用オラクル: 大きい値を持つ表", () => {
     it(`seed ${seed}: 大きい列を読まない文はチャンクを読まず、読む文の往復と受け取る量は、読む値の大きさで決まる`, async () => {
       const report = await runLargeSeed(seed);
       if (process.env.STATS) print(report);
+      // Worker が持つ量を測れている (水和する関数を包めていなければ、0 のまま)。
+      expect(Math.max(...report.costs.map((c) => c.worker.output))).toBeGreaterThan(64 * 1024);
       // 大きい値を読む文も、読まない文も流れている。
       expect(report.costs.filter((c) => c.needChunks > 0).length).toBeGreaterThan(10);
       expect(report.costs.filter((c) => c.needChunks === 0).length).toBeGreaterThan(10);
@@ -37,21 +46,24 @@ describe("費用オラクル: 大きい値を持つ表", () => {
   // 直していない原因は、今も見つかっている (直ったら、KNOWN_LARGE から外して、再現を test/ に移す)。
   it("直していない原因の検出は、どれも今も出る", async () => {
     const seen = new Set<string>();
-    for (const seed of [4, 6]) for (const f of (await runLargeSeed(seed)).findings) seen.add(`${f.cause}: ${f.kind}`);
+    // 種 10 は、表が Region に分かれる配置で、原因の全部が出る (top-n-per-region は、表が分かれていないと出ない)。
+    for (const seed of [10]) for (const f of (await runLargeSeed(seed)).findings) seen.add(`${f.cause}: ${f.kind}`);
     const known = Object.entries(KNOWN_LARGE).flatMap(([cause, { kinds }]) => kinds.map((kind) => `${cause}: ${kind}`));
     expect([...seen].sort().join("\n")).toBe(known.sort().join("\n"));
   }, 300_000);
 
-  // 陰性対照: 測る相手に変異を掛ける (src は変えない)。変異のない同じ seed にはない検出が出ること。
+  // 陰性対照: 測る相手に変異を掛ける。変異のない同じ seed にはない検出が出ること。
   it.each([
     // 大きさの分かっている値を、応答に載る分ずつに分けて並べて読むのをやめる。応答が 1 MiB で切れるたびに、続きを直列に待つ。
-    ["no-sizes", "trips-over"],
+    ["no-sizes", "trips-over", 1],
     // Region が、文の読まない列も行から取り出す。大きい列を読まない文が、チャンクを読む。
-    ["no-prune", "chunks-unselected"],
-  ] as const)("陰性対照 %s: %s が見つかる", async (mutation: Mutation, kind) => {
+    ["no-prune", "chunks-unselected", 1],
+    // Region の上位 n 件が、候補の全部の行の大きい値を読む。表が Region に分かれた配置 (種 4) でも見つかる。
+    ["eager-top-n", "chunks-over-regions", 4],
+  ] as const)("陰性対照 %s: %s が見つかる", async (mutation: Mutation, kind, seed) => {
     const key = (f: { kind: string; cause: string; index: number; mode: string }) => `${f.kind} ${f.cause} #${f.index} ${f.mode}`;
-    const had = new Set((await runLargeSeed(1)).findings.map(key));
-    const report = await runLargeSeed(1, { mutation });
+    const had = new Set((await runLargeSeed(seed)).findings.map(key));
+    const report = await runLargeSeed(seed, { mutation });
     const fresh = report.findings.filter((f) => !had.has(key(f)));
     if (process.env.STATS) console.log(mutation, fresh.map(formatLargeFinding).join("\n"));
     expect(report.findings.filter((f) => f.kind === "answer")).toEqual([]);

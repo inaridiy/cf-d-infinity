@@ -539,14 +539,15 @@ class DistributedTxnHandle implements TxnHandle {
     if (!this.services.faults?.followedRowsUnrecorded) this.handOver([point(row.key)], opts);
     this.keepFollowed(id, row.value, opts.recordReadSpan !== false);
   }
-  /** follow で読んだ行を、読まれるまで置く。 */
+  /**
+   * 続く読取が使うと分かっている行 (follow で読んだ行と、項目が手元にある鍵の行) を、読まれるまで置く。前に読んだ同じ行が pointCache
+   * に残っていれば、そこから移す: 残したままにすると、続けて覚える同じ束の項目が、読まれる前にその行を押し出す。
+   */
   private keepFollowed(id: string, value: Uint8Array, recorded: boolean) {
-    if (value.byteLength > MAX_FOLLOWED_BYTES || this.pointCache.has(id)) return;
-    const old = this.followedRows.get(id);
-    if (old) {
-      this.followedRows.delete(id);
-      this.followedBytes -= old.value.byteLength;
-    }
+    if (value.byteLength > MAX_FOLLOWED_BYTES) return;
+    const old = this.followedRows.get(id) ?? this.pointCache.get(id);
+    if (this.followedRows.delete(id)) this.followedBytes -= old!.value!.byteLength;
+    else if (this.pointCache.delete(id)) this.pointCacheBytes -= old!.value?.byteLength ?? 0;
     while (this.followedRows.size >= MAX_FOLLOWED_ROWS || this.followedBytes + value.byteLength > MAX_FOLLOWED_BYTES) {
       const [oldest, row] = this.followedRows.entries().next().value!;
       this.followedRows.delete(oldest);
@@ -1242,6 +1243,9 @@ class DistributedTxnHandle implements TxnHandle {
       const contacted = new Set(items.map(({ key }) => this.ownerOf(key)));
       for (const key of rides) {
         const id = bytesToHex(key);
+        // 前に読んだ行が手元にあれば、尋ねずに、読まれるまで持つ (この束の項目に押し出されないように)。
+        const known = this.pointCache.get(id);
+        if (known?.value) this.keepFollowed(id, known.value, known.recorded);
         if (wanted.has(id) || this.hasLocal(key) || !contacted.has(this.ownerOf(key))) continue;
         const item: Wanted = { key, at: [], bytes: 0, ride: true };
         wanted.set(id, item);
