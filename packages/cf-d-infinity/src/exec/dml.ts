@@ -1309,10 +1309,9 @@ export async function executeInsert(
   // 衝突が誤りになるか、行を置き換える INSERT は、成功するなら全ての制約を確かめる。先に全部を並べて読んでも読み過ぎにならないので、
   // 1 行でも先読みする (制約の数だけ直列に並んでいた往復が 1 つになる)。最初の衝突で止まる文 (DO UPDATE・DO NOTHING・OR IGNORE) の
   // 1 行は、最初に確かめる制約の答えが手元にあれば、今までどおり順に確かめる: 先に読んだ行に当たれば、往復なしで終わる。
-  // 手元になければ、同じように先読みする: 新しい行は、制約を 1 つずつ確かめた後に採番した rowid の空きを読むので、制約の数 + 1 回の
-  // 往復が並んでいた。先読みすれば、制約の項目は 1 回で読め、衝突した行を使う文 (DO UPDATE) は、その行も同じ往復で読む。rowid の
-  // 空きは、項目を読む RPC に相乗りできるときだけ一緒に読む: 衝突して rowid を使わない文のために、RPC を増やさない。
-  // 衝突で止まるときに読み過ぎるのは、残りの制約の項目と、相乗りした rowid の空きだけ (制約の数まで)。
+  // 手元になければ、最初の制約の答えを持つ Region にだけ尋ね、残りの制約の項目と、採番する rowid の空きのうち、同じ Region にある
+  // ものを相乗りさせる。衝突していれば 1 往復で終わり (衝突した行を使う DO UPDATE は、その行も同じ往復で読む)、していなければ、
+  // 相乗りできなかった残りを次の 1 往復で全部読む。衝突で止まるときに読み過ぎるのは、相乗りした鍵だけ (制約の数まで)。
   const checksEveryConstraint = !checkOrder.some((c) => c.upsert || c.action === "IGNORE");
   const primesFirstConflict = !checksEveryConstraint && txn.hasLocal !== undefined;
 
@@ -1322,8 +1321,10 @@ export async function executeInsert(
    * - 先読みの試算中に型エラー・制約エラーが出た行の手前で窓を切り、例外順序と SAVEPOINT 意味論を 100% 保つ。
    * - `ReadSpan` は本ループの `detectConflicts` / `allocateRowid` が実際に `getPoint` したキーだけが昇格記録される。
    * - rowid の空きは、どの行も衝突しないものとして 1 回目に並べて読む。衝突で採番が変わった分だけを 2 回目に読み足す。
+   *
+   * stopsAtConflict は、最初の衝突で止まる文の 1 行 (上の primesFirstConflict)。
    */
-  const prefetchInsertWindow = async (startRow: number, unlessFirstKnown = false): Promise<number> => {
+  const prefetchInsertWindow = async (startRow: number, stopsAtConflict = false): Promise<number> => {
     const maxEnd = Math.min(sourceRows.length, startRow + DML_PREFETCH_ROW_WINDOW);
     interface PreviewCheck {
       readonly constraint: UniqueConstraint;
@@ -1400,7 +1401,7 @@ export async function executeInsert(
           break;
         }
         // 最初に確かめる制約の答えが手元にあるなら、先読みしない (衝突していれば、往復なしで終わる)。
-        if (unlessFirstKnown && candidateKeys[0] && txn.hasLocal!(candidateKeys[0].key)) return startRow + 1;
+        if (stopsAtConflict && candidateKeys[0] && txn.hasLocal!(candidateKeys[0].key)) return startRow + 1;
         const checks: PreviewCheck[] = candidateKeys.map(({ constraint, key }) => ({
           constraint,
           keyIdx: addWave1Key(key),
@@ -1414,17 +1415,20 @@ export async function executeInsert(
 
     if (previews.length > 0) {
       const hopedSteps = previews.flatMap((p): RowidStep[] => (p.ignoredBeforeCheck ? [] : p.explicitIpk !== null ? [p.explicitIpk] : p.autoRowid ? [p.slot ?? null] : []));
-      // 最初の衝突で止まる 1 行は、衝突すれば rowid を使わない。rowid の空きは、制約の項目を読む RPC に相乗りできるときだけ読む
-      // (項目と行が同じ Region にある表。別の Region にあれば、衝突しなかったときに今までどおり読む)。
-      const hoped: Uint8Array[] = [];
       if (hopedSteps.some((s) => typeof s !== "bigint") && txn.peekRowidKeys) {
-        for (const k of await txn.peekRowidKeys(table.tableId, hopedSteps)) unlessFirstKnown ? hoped.push(k) : addWave1Key(k);
+        for (const k of await txn.peekRowidKeys(table.tableId, hopedSteps)) addWave1Key(k);
       }
       // 宣言した主キーの項目が当たれば (衝突)、その行も同じ往復で読む。置き換える行や DO UPDATE の行を、次の波で読みに行かない。
-      const wave1Vals =
-        wave1Keys.length > 0
-          ? await txn.batchGet(wave1Keys, { recordReadSpan: false, ...(followOnConflict ? { follow: followOnConflict } : {}), ...(hoped.length ? { ride: hoped } : {}) })
-          : [];
+      const ahead = { recordReadSpan: false, ...(followOnConflict ? { follow: followOnConflict } : {}) };
+      if (stopsAtConflict) {
+        const [first, ...rest] = wave1Keys;
+        if (first && (await txn.batchGet([first], { ...ahead, ride: rest }))[0] === null) {
+          const left = rest.filter((key) => !txn.hasLocal!(key));
+          if (left.length > 0) await txn.batchGet(left, ahead);
+        }
+        return startRow + 1;
+      }
+      const wave1Vals = wave1Keys.length > 0 ? await txn.batchGet(wave1Keys, ahead) : [];
       const wave2Keys: Uint8Array[] = [];
       const wave2Seen = new Set<string>(wave1IndexByHex.keys());
       const pushWave2 = (key: Uint8Array) => {
