@@ -387,12 +387,14 @@ class TableScanOperator implements BatchOperator {
   /** 区間のどれもがキーを 1 つしか持てないときの、まだ読んでいないキー。 */
   private points: Uint8Array[] | null = null;
   private readonly ctx: EvalContext;
+  private readonly keep: ReturnType<typeof keepOf>;
 
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "table_scan" }>,
     private readonly rt: ExecRuntime,
   ) {
     this.ctx = buildEvalContext(rt);
+    this.keep = keepOf(plan.residualFilter, plan.outputSlots.length, this.ctx);
   }
 
   open(): void {
@@ -440,7 +442,7 @@ class TableScanOperator implements BatchOperator {
       const decodedBatch = await decodeMatchingTableRowsAsync(this.rt.txn, this.plan.table, rawEntries, this.plan.outputSlots, {
         maxBatchBytes: budget,
         nullOnly: NULL_ONLY.get(this.plan),
-        keep: keepOf(this.plan.residualFilter, this.plan.outputSlots.length, this.ctx),
+        keep: this.keep,
       });
       batchBytes += estBytes;
       for (const decoded of decodedBatch) rows.push(decoded);
@@ -667,11 +669,14 @@ class IndexLookupOperator implements BatchOperator {
   /** これまでに本体を読んだ回数。上位 K 件のヒントで束を小さく始めたとき、束を広げるのに使う。 */
   private pulls = 0;
 
+  private readonly keep: ReturnType<typeof keepOf>;
+
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "index_lookup" }>,
     private readonly rt: ExecRuntime,
   ) {
     this.ctx = buildEvalContext(rt);
+    this.keep = keepOf(plan.residualFilter, plan.outputSlots.length, this.ctx);
   }
 
   async open(): Promise<void> {
@@ -755,7 +760,7 @@ class IndexLookupOperator implements BatchOperator {
       const decodedBatch = await decodeMatchingTableRowsAsync(this.rt.txn, this.plan.table, sub, this.plan.outputSlots, {
         maxBatchBytes: budget,
         nullOnly: NULL_ONLY.get(this.plan),
-        keep: keepOf(this.plan.residualFilter, this.plan.outputSlots.length, this.ctx),
+        keep: this.keep,
       });
       emittedBytes += chunkBytes;
       for (const decoded of decodedBatch) rows.push(decoded);
@@ -1207,8 +1212,10 @@ class IndexLookupJoinOperator implements BatchOperator {
     return !f || (this.rightFilterHasSub ? passes(f, row, this.ctx) : passesSync(f, row, this.ctx));
   }
   /** 右の行を取り出すときの条件。条件の読む列を先に取り出し、合った行だけ、ほかの大きい値を読む。 */
+  private rightKeepCache?: { readonly keep: ReturnType<typeof keepOf> };
   private get rightKeep() {
-    return keepOf(this.plan.rightResidualFilter, this.plan.target.outputSlots.length, this.ctx);
+    this.rightKeepCache ??= { keep: keepOf(this.plan.rightResidualFilter, this.plan.target.outputSlots.length, this.ctx) };
+    return this.rightKeepCache.keep;
   }
 
   private async *fetchDataRowsInChunks(keys: AsyncIterable<Uint8Array> | readonly Uint8Array[]): AsyncGenerator<SqlValue[]> {
