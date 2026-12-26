@@ -58,6 +58,11 @@ const SHAPES: readonly Shape[] = [
     name: "主キーで読んでから、同じ行を書き換える",
     run: [["SELECT * FROM t WHERE id = ?", ["k3"], 1], ["UPDATE t SET v = ? WHERE id = ?", ["x", "k3"], 0], ["SELECT v FROM t WHERE id = ?", ["k3"], 0]],
   },
+  {
+    // INSERT OR IGNORE は、主キーの項目だけを読んで覚える。その鍵の行は、ほかの鍵の項目を読む束に相乗りする (相乗りしなければ 2 段)。
+    name: "あれば何もしない INSERT の後、その鍵とほかの鍵を IN で読む",
+    run: [["INSERT OR IGNORE INTO t VALUES (?, ?, 0, 'new')", ["k3", "none@x"], 2], ["SELECT * FROM t WHERE id IN (?, ?, ?)", ["k3", "k4", "k5"], 1]],
+  },
   { name: "読まずに主キーで書き換える", run: [["UPDATE t SET v = ? WHERE id = ?", ["x", "k4"], 1]] },
   { name: "主キーで読んでから、同じ行を消す", run: [["SELECT * FROM t WHERE id = ?", ["k5"], 1], ["DELETE FROM t WHERE id = ?", ["k5"], 0]] },
   { name: "読まずに主キーで消す", run: [["DELETE FROM t WHERE id = ?", ["k6"], 1]] },
