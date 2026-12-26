@@ -1177,6 +1177,39 @@ interface AccessPlanCandidate {
   readonly path: "full" | "pk" | number;
   readonly score: number;
   readonly plan: AccessPlan;
+  /** 等値でも IN でもなく、先頭の列の範囲だけで絞る読み方 (rankRangeReads が、その間の順を決める)。 */
+  readonly range?: RangeRead;
+}
+
+interface RangeRead {
+  /** 主キーの範囲か (行のキー、または宣言した主キーの項目)。 */
+  readonly primary: boolean;
+  /** 範囲の両側が閉じている (`id > ? AND id <= ?`、`BETWEEN`)。片側だけの範囲より狭いと見なす。 */
+  readonly closed: boolean;
+  /** 範囲の列の順が、上の LIMIT が欲しい並びである。 */
+  readonly ordered: boolean;
+}
+
+/**
+ * 範囲だけで絞る読み方どうしの順。どちらの範囲が狭いかは、表の統計がないので分からない。点数は、部分索引 (76) > 主キー (74) >
+ * 普通の索引 (72) の順で、索引だけで答えられるものはその上にある。主キーの範囲が次のどちらかなら、二次索引の範囲より先にする
+ * (SQLite も主キーを選ぶ):
+ * - 欲しい並びが主キーの順である (`WHERE id > ? AND … ORDER BY id LIMIT n`)。鍵の順に読めば LIMIT の行数で止まれる。二次索引の
+ *   範囲は、当たる項目を全部読んでから上位を選ぶ。
+ * - 主キーの範囲は両側が閉じていて、二次索引の範囲は片側だけである (`WHERE id > ? AND id <= ? AND c > ?`)。
+ * 主キーの範囲も片側だけで、並びも主キーの順でなければ、今の順のまま (部分索引は、条件で行を絞ってある分だけ狭いと見なす:
+ * `WHERE id > ? AND done = 0 AND run_at <= ?`)。主キーの点数は変えないので、等値で絞る索引との順は変わらない。
+ */
+function rankRangeReads(candidates: readonly AccessPlanCandidate[]): AccessPlanCandidate[] {
+  const primary = candidates.find((c) => c.range?.primary);
+  if (!primary?.range) return [...candidates];
+  const p = primary.range;
+  return candidates.map((c) => {
+    const r = c.range;
+    if (!r || r.primary || c.score < primary.score || !(p.ordered || (p.closed && !r.closed))) return c;
+    // 主キーのすぐ下へ。下げたものどうしの順は、元の点数のまま。
+    return { ...c, score: primary.score - 1 + c.score / 1_000 };
+  });
 }
 
 // ---- OR を枝ごとの区間に分ける ----
@@ -1489,7 +1522,12 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
       const matched = first.matchedCols;
       if (matched > 0) {
         // 等値で絞る索引 (75 以上) より下、範囲で絞る索引 (72) より上: 行を直に読むので、索引引きより安い。
-        candidates.push({ path: "pk", score: 74, plan: { ...fullScanPlan, narrowed: true, slotSpans: norm } });
+        candidates.push({
+          path: "pk",
+          score: 74,
+          plan: { ...fullScanPlan, narrowed: true, slotSpans: norm },
+          range: { primary: true, closed: pk0Con.lowers.length > 0 && pk0Con.uppers.length > 0, ordered: keyOrdered },
+        });
       }
     }
   }
@@ -1646,6 +1684,19 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
       score = 25;
     }
 
+    // 先頭の列の範囲だけで絞っている。
+    const k0 = keySpecs[0]!;
+    const k0Idx = slotToScanIdx.get(k0.slotIndex);
+    const k0Con = k0Idx !== undefined ? idxConstraints.get(constraintKey(k0Idx, k0.collation)) : undefined;
+    const range: RangeRead | undefined =
+      spanRes.matchedCols > 0 && spanRes.eqOrInCols === 0 && k0Con
+        ? {
+            primary: keyed,
+            closed: k0Con.lowers.length > 0 && k0Con.uppers.length > 0,
+            ordered: orderHint !== undefined && k0.slotIndex === orderHint.slotIndex && k0.collation === orderHint.collation,
+          }
+        : undefined;
+
     const uniquePointKeys =
       !coveringMap && index.kind === "unique" && spanRes.pointTuples && spanRes.pointTuples.length > 0
         ? dedupeSortedKeys(spanRes.pointTuples.map((vals) => encodeUniquePointKey(table, index, vals)))
@@ -1654,6 +1705,7 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
     candidates.push({
       path: index.indexId,
       score,
+      ...(range ? { range } : {}),
       plan: coveringMap
         ? {
             kind: "index_scan",
@@ -1688,7 +1740,7 @@ function accessCandidates(scan: LogicalScan, disableOptimizations: boolean, orde
     });
   }
 
-  return candidates;
+  return rankRangeReads(candidates);
 }
 
 /** バイトキー列を昇順に並べ、重複を除く。 */

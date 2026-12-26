@@ -14,7 +14,7 @@ import { UnsupportedError } from "../../src/errors";
 import { SqliteOracle } from "../oracle/sqlite-oracle";
 import { InMemTxnClient, buildRandomRegionSpans } from "../sim/inmem-txn";
 import { SeededRng } from "../sim/virtual-runtime";
-import { Draws, ddlOf, generateCteTwiceStatement, generateNestedOnceStatement, generateNestedOnceUpdate, generateOrderedFilterStatement, generatePerRowStatement, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
+import { Draws, ddlOf, generateCteTwiceStatement, generateKeyRangeStatement, generateNestedOnceStatement, generateNestedOnceUpdate, generateOrderedFilterStatement, generatePerRowStatement, generateSchema, generateStatement, loadStatements, type Schema, type Stmt } from "./generator";
 import { CostBed, answerDiff, sqliteVerdict, tableRegions, type Layout, type Measure, type Mode, type Outcome } from "./harness";
 
 export interface Options {
@@ -161,6 +161,8 @@ const nestedOnceAt = (schema: Schema, seed: number, index: number) => generateNe
 const nestedOnceUpdateAt = (schema: Schema, seed: number, index: number) => generateNestedOnceUpdate(new Draws(new SeededRng(seed * 100_069 + index + 17_000_000)), schema, index);
 /** 主キーの順に読んで、ほかの列の条件に当たる行を n 件取る文。 */
 const orderedFilterAt = (schema: Schema, seed: number, index: number) => generateOrderedFilterStatement(new Draws(new SeededRng(seed * 100_103 + index + 21_000_000)), schema, index);
+/** 主キーの範囲と、索引の列の範囲の両方を持つ文 (カーソルでのページ送り)。 */
+const keyRangeAt = (schema: Schema, seed: number, index: number) => generateKeyRangeStatement(new Draws(new SeededRng(seed * 100_129 + index + 25_000_000)), schema, index);
 /**
  * 鍵の順に読んで条件に当たる行を n 件取る文の上限。SQLite は鍵の順に行を調べて、n 件当たれば止まる。D∞ も、調べる行は
  * その定数倍までで、往復は表の大きさに依らない。
@@ -352,6 +354,14 @@ export async function runSeed(seed: number, options: Partial<Options> = {}): Pro
         if (got.rows > allowed) report.findings.push({ kind: "examined-over", ...at, detail: `${numbers}、上限 ${allowed}` });
         if (got.trips > ORDERED_TRIPS) report.findings.push({ kind: "trips-over", ...at, cause: `ordered-filter:${stmt.keyOrder!.density}`, detail: numbers });
       }
+    }
+    // 主キーの範囲と、索引の列の範囲の両方を持つ文。SQLite が主キーの範囲で数行を読むなら、D∞ の読む行も表の大きさに依らない
+    // (範囲だけで絞る読み方どうしの順: optimizer-spans.ts)。既知の原因には数えない。
+    for (let index = 0; index < PER_ROW_STATEMENTS; index++) {
+      const stmt = keyRangeAt(schema, seed, index);
+      const res = await check(beds, stmt, schema);
+      for (const p of res.problems)
+        report.findings.push({ kind: p.kind, cause: "key-range", seed, index, sql: stmt.sql, tags: stmt.tags, detail: `${p.detail}\n  SQLite: ${res.plan.join(" / ")}` });
     }
     const clean: { stmt: Stmt; alone: Measure }[] = [];
     const shrunk = new Set<string>();

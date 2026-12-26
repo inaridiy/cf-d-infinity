@@ -1057,6 +1057,41 @@ class Gen {
   }
 
   /**
+   * 主キーの範囲と、索引の列の範囲の両方を持つ文 (カーソルでのページ送り)。SQLite は主キーの範囲で読む。
+   *   WHERE id > ? AND deleted_at IS NULL AND c > ? ORDER BY id LIMIT n
+   *   WHERE id > ? AND id <= ? AND deleted_at IS NULL AND c > ?
+   * 索引が部分索引なら、その条件も書く (条件が含意されて、索引が読み方の候補になる)。
+   */
+  keyRange(): Stmt {
+    const d = this.d;
+    this.tag("key-range");
+    const t = this.anyTable();
+    const a = this.alias();
+    const first = t.pkCols[0]!;
+    // 範囲を掛ける列を先頭に持つ索引。部分索引があれば、たいていそれを選ぶ。
+    const usable = t.indexes.filter((ix) => ix.cols[0] !== first && ["c", "g", "n"].includes(ix.cols[0]!));
+    const partial = usable.filter((ix) => ix.where);
+    const ix = partial.length > 0 && d.maybe(75) ? d.pick(partial) : usable.length > 0 ? d.pick(usable) : undefined;
+    const col = ix?.cols[0] ?? "c";
+    // 詰め物の行の多くに当たる条件か (カーソルの形は、当たる行が続かなければ SQLite も表を読み進める)。
+    const implied = ix?.where === "v IS NOT NULL" ? d.pick(["v IS NOT NULL", "v > 0"]) : ix?.where;
+    const dense = col !== "n" && (!implied || implied.startsWith("v ") || (implied.startsWith("s ") ? t.dense.s : t.dense.g));
+    const other = col === "c" ? `${a}.c ${d.pick([">", ">="])} ${this.value(t, "c")}` : col === "g" ? `${a}.g >= 1` : `${a}.n >= ${this.value(t, "n")}`;
+    const rest = [implied ? `${a}.${implied}` : null, other].filter(Boolean).join(" AND ");
+    const [x, y] = [this.value(t, first), this.value(t, first)].sort((p, q) => (/^-?\d+$/.test(p) ? Number(p) - Number(q) : p < q ? -1 : 1));
+    const list = this.selectList(t, a, false);
+    if (dense && d.maybe(50)) {
+      const desc = d.maybe(30);
+      const order = t.pkCols.map((c) => `${a}.${c}${desc ? " DESC" : ""}`).join(", ");
+      const sql = `SELECT ${list} FROM ${t.name} ${a} WHERE ${a}.${first} ${desc ? "<" : ">"} ${desc ? y : x} AND ${rest} ORDER BY ${order} LIMIT ${2 + d.int(6)}`;
+      // 降順のカーソルは、熱い行 (鍵の小さい側) だけを読む。昇順は、主キーの順に読んで LIMIT で止まる。
+      return this.done(sql, "select", true, { whereCols: [first === "id" ? "id" : first] });
+    }
+    const range = d.pick([`${a}.${first} BETWEEN ${x} AND ${y}`, `${a}.${first} >= ${x} AND ${a}.${first} < ${y}`, `${a}.${first} > ${x} AND ${a}.${first} <= ${y}`]);
+    return this.done(`SELECT ${list} FROM ${t.name} ${a} WHERE ${range} AND ${rest}`, "select", false);
+  }
+
+  /**
    * 同じ形の副問い合わせを UPDATE の SET に置く。副問い合わせは書き換える表そのものを読むが、行に依らないので、SQLite は
    * 書き換える前に 1 度だけ評価する。行ごとに評価すると、前の行の書込が見えて、行によって違う値になる。
    */
@@ -1103,6 +1138,11 @@ export function generateNestedOnceStatement(d: Draws, schema: Schema, serial: nu
 /** 主キーの順に読んで、ほかの列の条件に当たる行を n 件取る文 (Stmt.keyOrder)。 */
 export function generateOrderedFilterStatement(d: Draws, schema: Schema, serial: number): Stmt {
   return new Gen(d, schema, serial).orderedFilter();
+}
+
+/** 主キーの範囲と、索引の列の範囲の両方を持つ文 (tags の key-range)。 */
+export function generateKeyRangeStatement(d: Draws, schema: Schema, serial: number): Stmt {
+  return new Gen(d, schema, serial).keyRange();
 }
 
 /** 同じ副問い合わせを SET に持ち、副問い合わせの読む表を書き換える UPDATE。 */
