@@ -25,6 +25,8 @@ const OUTER = {
   begin: { open: ["BEGIN", "INSERT INTO t VALUES (90, 'before')"], close: "COMMIT" },
   "begin + savepoint": { open: ["BEGIN", "SAVEPOINT s", "INSERT INTO t VALUES (90, 'before')"], close: "COMMIT" },
   savepoint: { open: ["SAVEPOINT s", "INSERT INTO t VALUES (90, 'before')"], close: "RELEASE s" },
+  // batch が中で使う名前と同じ名前を、利用者が先に使っている。
+  "savepoint of our name": { open: ["SAVEPOINT __dinf_batch", "INSERT INTO t VALUES (90, 'before')"], close: "RELEASE __dinf_batch" },
 } as const;
 type Outer = keyof typeof OUTER;
 
@@ -39,6 +41,10 @@ const STATEMENTS = [
   "SAVEPOINT s",
   "ROLLBACK TO s",
   "RELEASE s",
+  // batch が中で使う名前と同じ名前の SAVEPOINT。利用者の物として働き、batch の取り消しを変えない。
+  "SAVEPOINT __DINF_batch",
+  "ROLLBACK TO __dinf_batch",
+  "RELEASE __dinf_batch",
   "COMMIT",
   "ROLLBACK",
   "BEGIN",
@@ -54,10 +60,12 @@ function byTheRule(db: DatabaseSync, batch: readonly string[]): unknown[][] | nu
       for (const [i, sql] of text.split("; ").entries()) {
         const word = sql.split(" ")[0];
         if (word === "COMMIT" || sql === "ROLLBACK" || sql === "BEGIN") throw new Error("ends the transaction");
-        if (sql === "SAVEPOINT s") own.push("s");
-        if (sql === "ROLLBACK TO s" || sql === "RELEASE s") {
-          if (own.length === 0) throw new Error("not a savepoint of this batch");
-          if (word === "RELEASE") own.pop();
+        const name = sql.split(" ").at(-1)!.toLowerCase();
+        if (word === "SAVEPOINT") own.push(name);
+        if (word === "ROLLBACK" || word === "RELEASE") {
+          const at = own.lastIndexOf(name);
+          if (at < 0) throw new Error("not a savepoint of this batch");
+          own.length = word === "RELEASE" ? at : at + 1;
         }
         const rows = db.prepare(sql).all();
         if (i === text.split("; ").length - 1) results.push(rows);

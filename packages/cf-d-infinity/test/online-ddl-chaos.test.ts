@@ -308,7 +308,8 @@ describe("2PC × 連続 Split × オンライン CREATE / DROP INDEX × GC × �
     expect(replayed).toBeGreaterThan(100);
   }, 300_000);
 
-  it.each(process.env.DDL_SEEDS ? SEEDS : [1, 2, 3])("seed %i: 主キーを宣言した rowid の表でも、主キーの項目と行・索引・F1 の窓が全て保たれる", async (seed) => {
+  // どの seed にも、項目と行が別の Region に離れる場面がある (seed 1 は、Split が表の間の 2 回だけで、離れない)。
+  it.each(process.env.DDL_SEEDS ? SEEDS : [2, 3, 4])("seed %i: 主キーを宣言した rowid の表でも、主キーの項目と行・索引・F1 の窓が全て保たれる", async (seed) => {
     const r = await chaos(seed, { declaredKey: true });
     if (process.env.STATS) console.log(seed, JSON.stringify({ ...r.stats, ...r.commitsIn, checks: r.checks }));
     expect(r.violations).toEqual([]);

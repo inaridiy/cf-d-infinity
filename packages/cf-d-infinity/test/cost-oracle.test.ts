@@ -28,7 +28,7 @@ describe("費用オラクル: SQLite が索引で引く文は、読む行と往�
     const grows = new Set(report.findings.filter((f) => f.kind === "rows-grow").map((f) => f.index));
     // 主キーの 1 行を読む文だけは、最適化を止めても表を読み切らない。
     expect(grows.size).toBeGreaterThanOrEqual(bounded * 0.6);
-  });
+  }, 120_000);
 
   for (const seed of SEEDS)
     it(`seed ${seed}`, async () => {

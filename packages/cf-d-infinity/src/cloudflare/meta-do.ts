@@ -4,6 +4,7 @@
 // (src/meta/meta-alarm.ts)。DDL と Split の状態を変える要求と、分割の希望を受けるたびに、アラームの予約を見直す。
 
 import { DurableObject } from "cloudflare:workers";
+import { HASH_SLOTS, isPastLastSlot } from "../codec/key";
 import { REGION_ID_RE, type RegionDescriptor } from "../contracts/phase1";
 import type { AlarmScheduler } from "../do-alarm";
 import { MetaAlarmMultiplexer, metaWorkNeedsAlarm, type MetaAlarmOptions, type MetaAlarmReport } from "../meta/meta-alarm";
@@ -51,12 +52,16 @@ function parseRouteHex(value: unknown, field: "start" | "end", index: number): U
   for (let i = 0; i < out.length; i++) {
     out[i] = parseInt(value.slice(i * 2, i * 2 + 2), 16);
   }
+  if (isPastLastSlot(out)) {
+    throw new RangeError(`DINF_INITIAL_ROUTES[${index}].${field} is inside a table but past its last slot (the slot byte must be below ${HASH_SLOTS}): no row of the table would be to its right`);
+  }
   return out;
 }
 
 /**
  * DINF_INITIAL_ROUTES (JSON) を読む。`[{ regionId, start, end }]` で、`start` と `end` は偶数桁の純粋な 16 進文字列。
  * 経路の epoch は 1。壊れた JSON や不正な 16 進表記 (0x 接頭辞・奇数桁・非 16 進文字など) は黙って 0 化せず RangeError で断る。
+ * 表を分けるつもりで、どの slot にも当たらない所に置いた境も断る: slot を 256 で等分した経路は、行が 1/4 の Region に偏る。
  */
 export function parseInitialRoutes(json: string | undefined): RegionDescriptor[] | undefined {
   if (json === undefined || json === "") return undefined;

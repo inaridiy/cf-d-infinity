@@ -8,6 +8,8 @@
 //
 // SQLite が導出表を 1 度だけ作るかは、費用の見積もりでも決まる。D∞ は、自動索引を作れる形なら、いつも `AS MATERIALIZED` と書かれたもの
 // として扱う。だから正しい答えは、文をそのように書き直して (`render` の pinned)、SQLite に走らせたものとする。
+// 副問い合わせの WHERE に、外側の行だけの条件 (`t.id = 3`) は置かない。SQLite は、最初の参照でだけ、それが真になるまで一時表を作らない。
+// D∞ は待たない (docs/overview.md に書いた違い)。その規則は、下の決まった文で見る。
 // seed は UPDATE_SEEDS=1,2,... で差し替えられる。
 
 import { expect, it } from "vitest";
@@ -345,5 +347,25 @@ it("要る時に初めて走る副問い合わせと、小さい導出表は、�
       "WITH n AS (SELECT id, row_number() OVER (ORDER BY v DESC) AS r FROM t) UPDATE t SET v = CASE WHEN id = 1 THEN 9 ELSE (SELECT r FROM n WHERE n.id = t.id) END",
     ].flatMap((sql) => [...reset, sql, "SELECT * FROM t ORDER BY id"]),
   ]);
+  w.close();
+});
+
+it("外側の行だけの条件が偽でも、一時表は、それを読む副問い合わせを初めて評価した時に作る", async () => {
+  const w = new DiffWorld(2);
+  const c = "WITH c AS MATERIALIZED (SELECT id, v FROM t)";
+  // 書く前の合計は 9。SQLite は、条件が初めて真になる行 3 で作るので、行 1 と 2 が NULL になった後の 1 を入れる。
+  const cases = [
+    [`${c} UPDATE t SET v = (SELECT sum(c.v) FROM c WHERE t.id = 3)`, "(NULL) (NULL) (INT(9))"],
+    [`${c} UPDATE t SET v = (SELECT sum(c.v) FROM c WHERE t.id > 2 AND c.id <= t.id)`, "(NULL) (NULL) (INT(9))"],
+    [`${c} UPDATE t SET v = (SELECT s.v FROM c AS s JOIN o ON o.id = s.id WHERE s.id = t.id - 1 AND t.id >= 2)`, "(NULL) (INT(5)) (INT(3))"],
+    ["UPDATE t SET v = (SELECT s.r FROM (SELECT id, sum(v) OVER (ORDER BY id) AS r FROM t) AS s WHERE s.id = t.id AND t.id = 3)", "(NULL) (NULL) (INT(9))"],
+  ] as const;
+  for (const s of ["CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)", "CREATE TABLE o(id INTEGER PRIMARY KEY)", "INSERT INTO o VALUES (1), (2), (3)"]) await w.check(s);
+  for (const [sql, want] of cases)
+    for (const { name, engine } of w.engines) {
+      for (const s of ["DELETE FROM t", "INSERT INTO t VALUES (1, 5), (2, 3), (3, 1)", sql]) await engine.run(s);
+      const { rows } = await engine.run("SELECT v FROM t ORDER BY id");
+      expect(show(rows), `${name} ${sql}`).toBe(want);
+    }
   w.close();
 });

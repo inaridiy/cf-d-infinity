@@ -176,7 +176,10 @@ it.each(SEEDS)("seed %i", async (seed) => {
         for (const s of [...tables.map(plain), `INSERT INTO t VALUES ${stored("t", "id,k,a,b").join(", ")}`, `INSERT INTO u VALUES ${rows.join(", ")}`]) o.run(s);
         reordered.push(o);
       }
-    return reordered.map((o) => attempt(() => o.run(sql)));
+    // t だけの条件が誤りになるかは、u に相手のない行まで評価するかで決まる。u から読み、結合の条件を先に見る順の答えも正しいとみなす。
+    const joinedFirst = sql.replace(/FROM t JOIN u ON (.*?) WHERE (.*)$/, "FROM u CROSS JOIN t WHERE $1 AND ($2)");
+    const orders = joinedFirst === sql ? [sql] : [sql, joinedFirst];
+    return reordered.flatMap((o) => orders.map((q) => attempt(() => o.run(q))));
   };
   const same = (want: OracleResult, got: OracleResult) => compareStrictResults(want, got, { sortMode: "rowsort", checkColumnNames: false }).ok;
 

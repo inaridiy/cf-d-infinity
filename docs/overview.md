@@ -164,7 +164,10 @@ same way. To move data across a layout change, read it out through SQL with the 
 A fresh deployment starts with a single Region, `r0`, covering the whole key space (`00` to `ff`). `DINF_INITIAL_ROUTES`
 can pre-split the key space on first initialization (parsed only when `DinfMeta`'s catalog is empty; a JSON array of
 `{ regionId, start, end }` where `regionId` matches `[A-Za-z0-9_-]+` and `start`/`end` are even-length hex bytes
-covering `00` to `ff` contiguously).
+covering `00` to `ff` contiguously). The borders are keys of the internal layout, so this is for a known schema and a
+known load; normally start with `r0` and let automatic Split place the borders. The rows of a table are spread over 64
+slots (`HASH_SLOTS`), and the slot is one byte of the key after the table's number. A border inside a table at slot 64 or
+above has no rows of that table to its right, so it is refused with a `RangeError` before anything is created.
 
 ## Time
 
@@ -928,7 +931,10 @@ decides between 0 and `NULL` with the left side's collation. D∞ uses the colla
 A CTE written `AS MATERIALIZED`, or read in more than one place, is computed once per statement, as in SQLite: when an
 expression that reads it is first evaluated, and never if that only stands in a branch that is not taken
 (`WHERE 1 OR (SELECT … FROM c)`). A CTE that reads another such CTE follows the same rule. All readers see that one
-result, whatever rows the statement has written since.
+result, whatever rows the statement has written since. One case differs, and only when the CTE reads the table the
+statement writes. In `UPDATE t SET v = (SELECT c.v FROM c WHERE c.id = t.id AND t.kind = 'a')`, SQLite waits for the first
+row with `kind = 'a'`, so the CTE can contain rows this statement has already changed. D∞ computes it at the first row that
+evaluates the subquery, before that row is written, whatever the subquery's own `WHERE` says.
 
 `UPDATE t SET n = (SELECT r FROM numbered WHERE numbered.id = t.id)`, where `numbered` is a derived table or CTE with a
 window function, an aggregate, `DISTINCT` or `LIMIT` over `t`, computes `numbered` once, when the subquery first runs, as

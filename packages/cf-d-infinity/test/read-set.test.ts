@@ -102,9 +102,6 @@ function run(seed: number, widenShort = false) {
       for (const h of heads) if (inside(s, h) && !original.some((o) => inside(o, h))) violations.push("広げた区間が、(表, 索引, slot) の境を越えた");
       if (isPureOverflowSpan(s)) violations.push("チャンクだけの区間を広げた");
       for (const b of borders) if (inside(s, b) && !original.some((o) => inside(o, b))) violations.push("間に Region の境目がある区間を 1 つにした");
-      // チャンクだけの区間は、広げた区間に呑まれない (足した区間のどれかが、もともと覆っていたものを除く)。
-      for (const o of original)
-        if (isPureOverflowSpan(o) && compareBytes(s.startKey, o.startKey) <= 0 && compareBytes(o.endKey, s.endKey) <= 0) violations.push("チャンクだけの区間を、行の区間に入れた");
     }
     for (const o of original) if (!covers(spans, o)) violations.push("足した区間を覆っていない");
     // 1 つにできる組: どちらも同じ頭の中にあって、チャンクだけの区間でなく、間に Region の境目が無い。

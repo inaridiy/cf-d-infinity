@@ -146,8 +146,17 @@ function wireStep(
   };
 }
 
-/** batch() が、開いた取引の中で自分の書込を囲む SAVEPOINT の名前。 */
-const BATCH_SAVEPOINT = "__dinf_batch";
+/**
+ * batch() が、開いた取引の中で自分の書込を囲む SAVEPOINT の名前。どの文にも現れない名前にする: 同じ名前の SAVEPOINT を batch の文が
+ * 開くと、名前は最も内側のものを指すので、取り消しがそこまでしか戻らず、閉じる文も囲みを閉じない。
+ */
+function batchSavepoint(stmts: readonly WireStatement[]): string {
+  const texts = stmts.map((s) => s.sql.toLowerCase());
+  for (let i = 0; ; i++) {
+    const name = `__dinf_batch${i || ""}`;
+    if (!texts.some((t) => t.includes(name))) return name;
+  }
+}
 
 /**
  * open と close の文で囲んで、全文を順に実行する (D1 の batch)。失敗したら、囲みを開いたまま投げる。
@@ -247,11 +256,12 @@ export class EngineSession implements SqlSessionLike {
 
   batch(stmts: readonly WireStatement[]): Promise<WireResult[]> {
     return this.enqueue(async () => {
+      const own = batchSavepoint(stmts);
       try {
-        return await allOrNothing(this.engine, this.session, this.opts.runtime, stmts, `SAVEPOINT ${BATCH_SAVEPOINT}`, `RELEASE ${BATCH_SAVEPOINT}`);
+        return await allOrNothing(this.engine, this.session, this.opts.runtime, stmts, `SAVEPOINT ${own}`, `RELEASE ${own}`);
       } catch (e) {
         // 失敗した文が取引を終えていれば、戻すものはない。
-        if (this.engine.inTransaction()) await this.engine.execute(`ROLLBACK TO ${BATCH_SAVEPOINT}; RELEASE ${BATCH_SAVEPOINT}`).catch(() => {});
+        if (this.engine.inTransaction()) await this.engine.execute(`ROLLBACK TO ${own}; RELEASE ${own}`).catch(() => {});
         throw e;
       }
     });
