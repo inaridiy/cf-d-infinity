@@ -719,6 +719,8 @@ export interface ParamCounter {
   nextWorkId?: number;
   /** 元の表を束縛している途中の外部コンテンツ表 (自分を元にした表を見分ける)。 */
   openFtsContents?: Set<number>;
+  /** RETURNING を束縛している。RETURNING は、文の中で最後に束縛する。 */
+  inReturning?: true;
 }
 
 /** TRIGGER の本体の中で、`OLD.x` と `NEW.x` を引く所。 */

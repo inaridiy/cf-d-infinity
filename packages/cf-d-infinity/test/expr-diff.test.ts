@@ -247,6 +247,8 @@ describe("expr differential tests (3,000+ randomized checks vs strict SqliteOrac
         "SELECT '{\"a\":{\"b\":\"hello\"},\"arr\":[1,2]}' -> '$.a.b', '{\"a\":{\"b\":\"hello\"},\"arr\":[1,2]}' ->> '$.a.b'",
         "SELECT '{\"k\":123}' -> 'k', '{\"k\":123}' ->> 'k', json_type('[1,2]'), json_valid('{\"x\":1}'), json_valid('{bad'), json_array_length('[1,2,3]')",
         "SELECT 1 IN (), NULL IN (), 1 NOT IN (), NULL NOT IN (), 1 IN (NULL, 1), 1 IN (NULL, 2), 1 NOT IN (NULL, 2), 1 NOT IN (NULL, 1)",
+        "SELECT NULL IN (1, abs(-9223372036854775808))", // 左辺が NULL でも、要素は評価される
+        "SELECT x IN (1, (SELECT abs(-9223372036854775808))) FROM (SELECT NULL AS x)",
       ];
       for (const q of queries) {
         await assertSameAsOracle(engine, oracle, q);

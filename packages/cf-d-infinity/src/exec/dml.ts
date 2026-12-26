@@ -91,7 +91,7 @@ import { checkLabel, checkPasses, rowExprContext } from "../sql/row-expr";
 import { mapPlanExprsAtDepth, outputColumnOf } from "../sql/plan";
 import { fitsStrictType, strictValueError } from "../sql/strict";
 import { followsNarrowedIndex, inKeyOrder } from "../sql/key-order";
-import { keepBuiltOnce, valuesFixedBeforeWrites } from "../sql/update-values";
+import { RowwiseExprs, valuesFixedBeforeWrites } from "../sql/dml-subqueries";
 import type {
   BoundAssignment,
   BoundCreateTableAsStmt,
@@ -113,7 +113,7 @@ import type {
 } from "../sql/plan";
 import { DEFAULT_MAX_OPERATOR_BYTES, estimateRowBytes } from "./coprocessor";
 import { executeFtsDelete, executeFtsInsert, executeFtsUpdate, ftsUpdatedRowid } from "./fts-dml";
-import { buildEvalContext, collectPlanRows, type ExecRuntime } from "./operators";
+import { buildEvalContext, buildShared, collectPlanRows, type ExecRuntime } from "./operators";
 
 export interface DmlResult {
   readonly changes: number;
@@ -864,8 +864,7 @@ export async function evalReturningRow(
   slots: readonly SqlValue[],
   rt: ExecRuntime,
 ): Promise<SqlValue[]> {
-  // RETURNING の副問い合わせは、その行までを書き終えた表を読む。相関がなくても行ごとに答えが変わるので、前の行の答えを使わない。
-  const ctx = buildEvalContext({ ...rt, uncorrelatedCache: undefined });
+  const ctx = buildEvalContext(rt);
   const out: SqlValue[] = new Array(returning.exprs.length);
   for (let i = 0; i < returning.exprs.length; i++) {
     const e = returning.exprs[i]!;
@@ -1217,6 +1216,8 @@ export async function executeInsert(
   /** 既に作ってある供給元の行。`stmt.source` の代わりに使う。 */
   rows?: SqlValue[][],
 ): Promise<DmlResult> {
+  const rowwise = new RowwiseExprs(stmt);
+  stmt = { ...stmt, upserts: rowwise.upserts(stmt.upserts), ...rowwise.returning() };
   if (stmt.table.fts?.content || stmt.ftsHidden) return executeFtsInsert(stmt, txn, params, optOptions, nowMs, active.length > 0);
   const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   const rt: ExecRuntime = {
@@ -1250,6 +1251,7 @@ export async function executeInsert(
     const phys = !written ? plan(source) : followsNarrowedIndex(written) ? written : plan(inOrder);
     sourceRows = await collectPlanRows(phys, rt);
   }
+  await buildShared(rowwise.prepared, rt);
 
   const { slotsFor, moving } = makeInitialSlots(table, stmt, ctx);
   const movesWithRowid = moving.some(readsLastRowid);
@@ -1648,15 +1650,17 @@ export async function executeUpdate(
   };
   const ctx = buildEvalContext(rt);
   const table = stmt.table;
-  let values = stmt.assignments.map((a) => a.expr);
+  const written = stmt.assignments.map((a) => a.expr);
   // 代入する値を、対象の行を選ぶ計画の中で決めるか。副問い合わせが先に書き換わった行を見ないなら、行ごとに走らせるより、
-  // 計画の中でまとめて求めるほうが速く、答えは同じになる (update-values.ts)。TRIGGER は他の表も書くので、行ごとに走らせる。
+  // 計画の中でまとめて求めるほうが速く、答えは同じになる (dml-subqueries.ts)。TRIGGER は他の表も書くので、行ごとに走らせる。
   const planValues =
     stmt.from !== undefined ||
-    (!stmt.triggers && !stmt.targetPlan && !stmt.orderBy && !stmt.limit && values.some(exprContainsSubquery) && valuesFixedBeforeWrites(stmt.assignments, table.tableId));
+    (!stmt.triggers && !stmt.targetPlan && !stmt.orderBy && !stmt.limit && written.some(exprContainsSubquery) && valuesFixedBeforeWrites(stmt.assignments, table.tableId));
 
-  if (!planValues) values = keepBuiltOnce(values, table.tableId);
-  const assignments = stmt.assignments.map((a, i) => ({ ...a, expr: values[i]! }));
+  const rowwise = new RowwiseExprs(stmt, planValues);
+  const assignments = planValues ? stmt.assignments : rowwise.set(stmt.assignments);
+  stmt = { ...stmt, ...rowwise.returning() };
+  const values = assignments.map((a) => a.expr);
 
   // 1. オプティマイザ経由で対象行の主キーだけを実体化 (最小 ReadSpan + Halloween 問題防止 + 非参照 TOAST 列の無水和)
   const targetLogical =
@@ -1679,6 +1683,7 @@ export async function executeUpdate(
   const matched = await collectPlanRows(targetPhys, { ...rt, rowsFollow: true });
   const pkWidth = table.pkColumns.length;
   const matchedPks = stmt.orderBy && !stmt.from ? matched : distinctTargetsInKeyOrder(table, matched);
+  await buildShared(rowwise.prepared, rt);
   /** 代入する値が計画の側で決まっているなら、その行の値。 */
   const plannedValues = (rowIdx: number) => (planValues ? matchedPks[rowIdx]!.slice(pkWidth) : undefined);
 
@@ -1810,6 +1815,8 @@ export async function executeDelete(
   };
   const ctx = buildEvalContext(rt);
   const table = stmt.table;
+  const rowwise = new RowwiseExprs(stmt);
+  stmt = { ...stmt, ...rowwise.returning() };
 
   // 1. オプティマイザ経由で対象行の主キーだけを実体化 (最小 ReadSpan + Halloween 問題防止 + 非参照 TOAST 列の無水和)
   const targetLogical =
@@ -1822,6 +1829,7 @@ export async function executeDelete(
   });
   const matched = await collectPlanRows(targetPhys, { ...rt, rowsFollow: true });
   const matchedPks = stmt.orderBy ? matched : distinctTargetsInKeyOrder(table, matched);
+  await buildShared(rowwise.prepared, rt);
 
   // 2. 本体行だけを 1 回の batchGet で取得し、索引・FTS・RETURNING に必要な列だけを水和する (非参照 TOAST 列は 0 読取)
   const dataKeys = matchedPks.map((pkVals) => encodeDataKeyForPk(table, pkVals));

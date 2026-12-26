@@ -35,7 +35,7 @@ import { planIsVolatile } from "./connection-funcs";
 import { rowsVaryByReference } from "./cte-rows";
 import { dropJsonSubtype } from "./json-subtype";
 import type { Node } from "./parser";
-import { colRefOfOutput, derivedTableColumns, type LogicalPlan, type OutputColumn } from "./plan";
+import { colRefOfOutput, derivedTableColumns, type CteUse, type LogicalPlan, type OutputColumn } from "./plan";
 
 /** 作業表の行が、展開する行のどれから来たかを運ぶ列。 */
 const ORIGIN_COLUMN: OutputColumn = {
@@ -54,6 +54,7 @@ export class CteDef {
   private sharedKey: number | undefined;
   /** この CTE を読む場所の数 (Shared.uses)。 */
   private readonly uses = { count: 0 };
+  private readonly use: CteUse;
   /** 再帰の腕を束縛している間、作業表として読む FROM の項。 */
   private working: { readonly at: ReadonlySet<Node>; readonly workId: number; readonly columns: readonly OutputColumn[] } | null =
     null;
@@ -61,7 +62,10 @@ export class CteDef {
   constructor(
     readonly name: string,
     private readonly node: Node,
-  ) {}
+  ) {
+    const hint = extractKeywords(node.materializedKw).join(" ") as CteUse["hint"] | "";
+    this.use = { ...(hint ? { hint } : {}), refs: 0, returningRefs: 0 };
+  }
 
   /** FROM の項 `at` (か `IN 表名`) としてこの CTE を読む計画。 */
   bindReference(at: Node, alias: string, outerScopes: readonly BindScope[]): LogicalPlan {
@@ -77,7 +81,17 @@ export class CteDef {
     this.busy = "circular reference";
     try {
       const plan = this.bindBody(outerScopes);
-      return { kind: "subquery_scan", input: this.shareAcrossReferences(dropJsonSubtype(plan)), alias, schema: derivedTableColumns(plan, alias) };
+      const { inReturning } = this.state.paramCounter;
+      this.use.refs++;
+      if (inReturning) this.use.returningRefs++;
+      return {
+        kind: "subquery_scan",
+        input: this.shareAcrossReferences(dropJsonSubtype(plan)),
+        alias,
+        cte: this.use,
+        ...(inReturning ? { inReturning } : {}),
+        schema: derivedTableColumns(plan, alias),
+      };
     } finally {
       this.busy = null;
     }

@@ -923,9 +923,15 @@ When `(a, b) IN (…)` finds no equal row and the right side brings its own coll
 decides between 0 and `NULL` with the left side's collation. D∞ uses the collation of the comparison for both.
 
 `UPDATE t SET n = (SELECT r FROM numbered WHERE numbered.id = t.id)`, where `numbered` is a derived table or CTE with a
-window function, an aggregate, `DISTINCT` or `LIMIT` over `t`, computes `numbered` once, before the first row changes.
-SQLite computes it again after each changed row when the statement has `RETURNING`, uses an index on the changed column,
-or `t` is `WITHOUT ROWID`, so the numbers come out different there.
+window function, an aggregate, `DISTINCT` or `LIMIT` over `t`, computes `numbered` once, when the subquery first runs, as
+if it were written `AS MATERIALIZED`. SQLite decides by its cost estimate: it computes `numbered` again after each changed
+row when, for example, the table has a trigger, the `UPDATE` uses an index on the changed column, or the subquery is in
+`RETURNING` or in `DO UPDATE SET`, so the numbers come out different there. Written with `AS MATERIALIZED`, the statement
+gives the same result on both. What SQLite decides without an estimate is the same: a derived table that it merges into
+the subquery, one that returns at most a few rows (an aggregate without `GROUP BY`, a small `LIMIT`), and
+`NOT MATERIALIZED` read the rows changed so far. A subquery in `RETURNING` that does not depend on the row and does not
+read `t` directly runs once per statement; SQLite runs it once for the inserted and once for the updated rows of an
+upsert. The rule is in `src/sql/dml-subqueries.ts` and is checked by `test/update-reads-itself.test.ts`.
 
 The date and time functions (`date`, `time`, `datetime`, `julianday`, `unixepoch`, `strftime`, `timediff` and
 `CURRENT_*`) follow SQLite 3.51 and are compared with it on generated arguments. Three details differ. `'now'` is the
