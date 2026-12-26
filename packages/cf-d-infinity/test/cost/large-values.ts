@@ -9,6 +9,8 @@
 // - 大きい列を読まない文は、チャンクを 1 つも読まない (chunks-unselected)。
 // - 大きい列を読む文が読むチャンクは、読む必要のある値のチャンクの数まで (chunks-over)。読む必要のある値は、文ごとに
 //   「その値の大きさを返す SQL」で決めてあり、SQLite で数える。同じチャンクを 2 度読めば、これを超える。
+// - 表が分かれていて、Region ごとに上位 n 件を選ぶ文では、行の置き場所から数えた、Region ごとの上位 n 行のチャンクの数まで
+//   (chunks-over-regions)。
 // - 直列の往復は、値の数に比例しない: 形ごとの定数 + 読む必要のあるバイト / 2 MiB まで (trips-over)。Region の 1 回の応答は
 //   1 MiB までで、Worker は 1 つの Region へ 4 つまで同時に送るので、1 往復で 4 MiB まで運べる。
 // - Worker が受け取る量は、答えの大きさの定数倍まで (received-over)。
@@ -18,9 +20,10 @@
 // 読むので、チャンクも Worker が読む (codec/toast.ts の水和)。単独の文は Region が組み立てる。
 
 import { DEFAULT_TOAST_HYDRATION_BATCH_BYTES, TOAST_CHUNK_BYTES, TOAST_COL_THRESHOLD_BYTES } from "../../src/codec/toast";
-import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX, concatBytes, encodeDataSlotPrefix } from "../../src/codec/key";
+import { encodeDataKeyForPk } from "../../src/codec/index-entry";
+import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX, compareBytes, concatBytes, encodeDataSlotPrefix } from "../../src/codec/key";
 import type { CoprocessorRunner, KeySpan, TxnClient, TxnHandle } from "../../src/contracts/phase1";
-import { MERGE_PAGE_BYTES, runV2Coprocessor } from "../../src/exec/coprocessor";
+import { MERGE_PAGE_BYTES, runV2Coprocessor, v2CoprocessorWithFaults } from "../../src/exec/coprocessor";
 import type { V2CoprocessorPlan } from "../../src/sql/plan";
 import type { SqlValue } from "../../src/value";
 import { compareStrictResults } from "../oracle/sqlite-oracle";
@@ -34,9 +37,11 @@ export type Mutation =
   /** 大きさの分かっている値を、応答に載る分ずつに分けて並べて読むのをやめる (batchGet の sizes を渡さない)。 */
   | "no-sizes"
   /** Region が、文の読まない列も行から取り出す (列を刈らない)。答えは同じ。 */
-  | "no-prune";
+  | "no-prune"
+  /** Region の上位 n 件が、候補の全部の行の大きい値を読んでから選ぶ。答えは同じ。 */
+  | "eager-top-n";
 
-export type LargeKind = "answer" | "chunks-unselected" | "chunks-over" | "trips-over" | "received-over" | "held-over" | "worker-held-over";
+export type LargeKind = "answer" | "chunks-unselected" | "chunks-over" | "chunks-over-regions" | "trips-over" | "received-over" | "held-over" | "worker-held-over";
 export type Mode = "auto" | "txn";
 
 export interface LargeFinding {
@@ -83,6 +88,11 @@ interface LargeStmt {
   /** 読む必要のある大きい値の大きさを 1 行ずつ返す SQL。なければ、大きい列を読まない文。 */
   need?: string;
   ordered?: boolean;
+  /**
+   * Region が上位 n 件まで行う文の、候補の全部を並びの順に返す SQL (id と、大きくなりうる値の大きさ) と n (LIMIT)。表がいくつかの
+   * Region に分かれていれば、Region ごとに自分の上位 n 行の値を読むので、読んでよいチャンクの数を、これと行の置き場所から数える。
+   */
+  topN?: { readonly pool: string; readonly n: number };
   /** 書く文。取引の中でだけ流し、取り消す。 */
   write?: boolean;
   /** 書く文が書き直す行の大きさを 1 行ずつ返す SQL (行の中に置いた大きい値を持つ行。書き直すには、行を 1 度は読む)。 */
@@ -259,6 +269,7 @@ function statements(s: ReturnType<typeof schema>, count: number): LargeStmt[] {
         sql: `SELECT id, body FROM doc ORDER BY note DESC LIMIT ${n}`,
         ordered: true,
         need: `SELECT length(body) FROM (SELECT body FROM doc ORDER BY note DESC LIMIT ${n})`,
+        topN: { pool: "SELECT id, length(body) FROM doc ORDER BY note DESC", n },
       };
     },
     () => {
@@ -269,6 +280,7 @@ function statements(s: ReturnType<typeof schema>, count: number): LargeStmt[] {
         sql: `SELECT * FROM doc WHERE id >= ${from} ORDER BY note LIMIT ${n}`,
         ordered: true,
         need: `SELECT length(body) FROM (SELECT body FROM doc WHERE id >= ${from} ORDER BY note LIMIT ${n}) UNION ALL SELECT length(extra) FROM (SELECT extra FROM doc WHERE id >= ${from} ORDER BY note LIMIT ${n})`,
+        topN: { pool: `SELECT id, length(body), length(extra) FROM doc WHERE id >= ${from} ORDER BY note`, n },
       };
     },
     () => {
@@ -279,6 +291,7 @@ function statements(s: ReturnType<typeof schema>, count: number): LargeStmt[] {
         sql: `SELECT id, body FROM doc WHERE id IN (${keys}) ORDER BY title DESC LIMIT ${n}`,
         ordered: true,
         need: `SELECT length(body) FROM (SELECT body FROM doc WHERE id IN (${keys}) ORDER BY title DESC LIMIT ${n})`,
+        topN: { pool: `SELECT id, length(body) FROM doc WHERE id IN (${keys}) ORDER BY title DESC`, n },
       };
     },
     // Worker が 1 度に持つ量を見る形: 上位 n 件の下の走査が、行を落とせない (か、残る行が多い) とき。
@@ -390,14 +403,10 @@ const ROOT_CAUSE: Record<string, string> = {
   "wide-group-small": "whole-row-on-worker",
   "update-wide-small": "row-read-twice",
 };
-function causeOf(shape: string, mode: Mode, layout: string): string {
-  // Region が上位 n 件まで行う走査 (鍵の一覧、主キーの範囲、表の全部)。表がいくつかの Region に分かれていれば、Region ごとに
-  // 上位 n 行の値を読む。1 つの Region に収まる表では、読むのは n 行の値だけ (そうでなければ、ここには当てない)。
-  if (REGION_TOP_N.has(shape) && layout !== "1R" && layout !== "dgu") return "top-n-per-region";
-  return ROOT_CAUSE[shape] ?? `other:${shape}`;
-}
-/** Region が上位 n 件まで行う形。取引の中では、書いた行がなければ同じく Region が行う。 */
-const REGION_TOP_N: ReadonlySet<string> = new Set(["top-keys-body", "top-scan-body", "top-range-star"]);
+/** 検出の原因。regionTopN は、いくつかの Region に分かれた表から、Region ごとに上位 n 件を選ぶ文か。 */
+const causeOf = (shape: string, regionTopN: boolean) => (regionTopN ? "top-n-per-region" : (ROOT_CAUSE[shape] ?? `other:${shape}`));
+/** 表 doc が、いくつかの Region に分かれている配置か。 */
+const splitsDoc = (layout: string) => layout === "split" || layout === "mid";
 
 /**
  * 直していない原因と、その原因で出る検出の種類。再現は test/open/large-value-costs.test.ts。ここにある (原因, 種類) の検出は、
@@ -466,6 +475,7 @@ function hooksOf(mutation: Mutation | undefined): BedHooks {
       }),
     };
   }
+  if (mutation === "eager-top-n") return { coprocessorRunner: v2CoprocessorWithFaults({ topNReadsCandidates: true }) };
   if (mutation === "no-prune") {
     // 表の走査が取り出す列に、文の読まない列を後ろに足す (前の列の位置は変わらないので、条件も射影も同じ答えになる)。
     // 列をそのまま返す計画では、足した列を答えから落とす。
@@ -481,11 +491,41 @@ function hooksOf(mutation: Mutation | undefined): BedHooks {
   return {};
 }
 
+/** 表 doc の行の id → 行を持つ Region (経路の中の位置)。 */
+async function regionsOfDocs(bed: CostBed, key: KeyForm): Promise<Map<string, number>> {
+  const table = bed.cluster.meta.getCatalog().tablesByFoldedName.get("doc")!;
+  // 主キーを TEXT で宣言した rowid の表では、行の鍵は隠し rowid。
+  const { outcome } = await bed.measure(`SELECT id, ${key === "text" ? "rowid" : "id"} FROM doc`, "auto");
+  if ("error" in outcome) throw new Error(outcome.error);
+  const routes = bed.cluster.meta.routes();
+  return new Map(
+    outcome.rows.map(([id, pk]) => {
+      const rowKey = encodeDataKeyForPk(table, [pk!]);
+      return [String(id!.value), routes.findIndex(({ span }) => compareBytes(span.startKey, rowKey) <= 0 && compareBytes(rowKey, span.endKey) < 0)];
+    }),
+  );
+}
+
+/** 候補 pool (並びの順) のうち、Region ごとの上位 n 行が持つチャンクの数の合計。 */
+function chunksPerRegion(bed: CostBed, regions: ReadonlyMap<string, number>, { pool, n }: NonNullable<LargeStmt["topN"]>): number {
+  const taken = new Map<number, number>();
+  let chunks = 0;
+  for (const [id, ...sizes] of bed.oracle.run(pool).rows) {
+    const region = regions.get(String(id!.value))!;
+    const rank = taken.get(region) ?? 0;
+    if (rank >= n) continue;
+    taken.set(region, rank + 1);
+    for (const size of sizes) chunks += chunksOf(Number(size?.value ?? 0));
+  }
+  return chunks;
+}
+
 export async function runLargeSeed(seed: number, opts: { statements?: number; mutation?: Mutation } = {}): Promise<LargeReport> {
   const s = schema(seed);
   const bed = await CostBed.of([...s.ddl, ...s.load], spansOf(s.layout), seed, {}, hooksOf(opts.mutation));
   const findings: LargeFinding[] = [];
   const costs: LargeCost[] = [];
+  let regions: Map<string, number> | undefined;
   try {
     const stmts = statements(s, opts.statements ?? 48);
     for (const [index, stmt] of stmts.entries()) {
@@ -493,6 +533,8 @@ export async function runLargeSeed(seed: number, opts: { statements?: number; mu
       const sizes = stmt.need ? bed.oracle.run(stmt.need).rows.map((r) => Number(r[0]?.value ?? 0)) : [];
       const needChunks = sizes.reduce((n, b) => n + chunksOf(b), 0);
       const needBytes = sizes.reduce((n, b) => n + (chunksOf(b) ? b : 0), 0);
+      // Region ごとに上位 n 件を選ぶ文が、読んでよいチャンクの数。
+      const perRegion = stmt.topN && splitsDoc(s.layout) ? chunksPerRegion(bed, (regions ??= await regionsOfDocs(bed, s.key)), stmt.topN) : undefined;
       const rewriteBytes = stmt.rewrites ? bed.oracle.run(stmt.rewrites).rows.reduce((n, r) => n + Number(r[0]?.value ?? 0), 0) : 0;
       for (const mode of stmt.write ? (["txn"] as const) : (["auto", "txn"] as const)) {
         const how = mode === "auto" ? "auto" : "rollback";
@@ -501,7 +543,7 @@ export async function runLargeSeed(seed: number, opts: { statements?: number; mu
         const m = await bed.measure(stmt.sql, how);
         const worker = { input: workerHeld.input, output: workerHeld.output };
         const got: Outcome = m.outcome;
-        const add = (kind: LargeKind, detail: string) => findings.push({ kind, cause: causeOf(stmt.shape, mode, s.layout), seed, index, mode, sql: stmt.sql, detail });
+        const add = (kind: LargeKind, detail: string) => findings.push({ kind, cause: causeOf(stmt.shape, perRegion !== undefined), seed, index, mode, sql: stmt.sql, detail });
         if ("error" in want || "error" in got) {
           if (!("error" in want && "error" in got)) add("answer", `SQLite: ${"error" in want ? want.error : "ok"}, D∞: ${"error" in got ? got.error : "ok"}`);
           continue;
@@ -513,6 +555,7 @@ export async function runLargeSeed(seed: number, opts: { statements?: number; mu
         const cost = `読む行 ${m.rows} (チャンク ${m.chunks}、要るのは ${needChunks} 個・${needBytes} バイト)、RPC ${m.rpcs} (${m.methods})、直列の往復 ${m.trips}、受け取った量 ${m.received} (答え ${answerBytes})、Region が持った量 ${m.held}`;
         if (Math.max(worker.input, worker.output) > WORKER_HELD_BUDGET) add("worker-held-over", `${cost}。Worker が 1 回の水和で持った量: 生の行 ${worker.input}、水和した行 ${worker.output} (どちらも、いちばん大きい 1 行を除く)。上限 ${WORKER_HELD_BUDGET}`);
         if (stmt.need === undefined && m.chunks > 0) add("chunks-unselected", cost);
+        else if (perRegion !== undefined && m.chunks > perRegion) add("chunks-over-regions", `${cost}。Region ごとの上位 n 行のチャンクは ${perRegion} 個`);
         else if (m.chunks > needChunks) add("chunks-over", cost);
         // 運ぶ必要のあるバイト: 読む必要のある大きい値、答え (行の中の大きい値はここに入る)、書き直す行。
         const moved = Math.max(needBytes, answerBytes) + rewriteBytes;

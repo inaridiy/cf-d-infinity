@@ -52,16 +52,18 @@ describe("費用オラクル: 大きい値を持つ表", () => {
     expect([...seen].sort().join("\n")).toBe(known.sort().join("\n"));
   }, 300_000);
 
-  // 陰性対照: 測る相手に変異を掛ける (src は変えない)。変異のない同じ seed にはない検出が出ること。
+  // 陰性対照: 測る相手に変異を掛ける。変異のない同じ seed にはない検出が出ること。
   it.each([
     // 大きさの分かっている値を、応答に載る分ずつに分けて並べて読むのをやめる。応答が 1 MiB で切れるたびに、続きを直列に待つ。
-    ["no-sizes", "trips-over"],
+    ["no-sizes", "trips-over", 1],
     // Region が、文の読まない列も行から取り出す。大きい列を読まない文が、チャンクを読む。
-    ["no-prune", "chunks-unselected"],
-  ] as const)("陰性対照 %s: %s が見つかる", async (mutation: Mutation, kind) => {
+    ["no-prune", "chunks-unselected", 1],
+    // Region の上位 n 件が、候補の全部の行の大きい値を読む。表が Region に分かれた配置 (種 4) でも見つかる。
+    ["eager-top-n", "chunks-over-regions", 4],
+  ] as const)("陰性対照 %s: %s が見つかる", async (mutation: Mutation, kind, seed) => {
     const key = (f: { kind: string; cause: string; index: number; mode: string }) => `${f.kind} ${f.cause} #${f.index} ${f.mode}`;
-    const had = new Set((await runLargeSeed(1)).findings.map(key));
-    const report = await runLargeSeed(1, { mutation });
+    const had = new Set((await runLargeSeed(seed)).findings.map(key));
+    const report = await runLargeSeed(seed, { mutation });
     const fresh = report.findings.filter((f) => !had.has(key(f)));
     if (process.env.STATS) console.log(mutation, fresh.map(formatLargeFinding).join("\n"));
     expect(report.findings.filter((f) => f.kind === "answer")).toEqual([]);

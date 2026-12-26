@@ -884,6 +884,8 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (...args) 
 export interface CoprocessorFaults {
   /** 上位 n 件の走査が、並びの読む列の大きい値も後に回す (並びが、値の代わりの仮の値を比べる)。 */
   topNDefersOrderedValues?: boolean;
+  /** 上位 n 件の走査が、値を読むのを後に回さない (候補の全部の行の大きい値を読む)。 */
+  topNReadsCandidates?: boolean;
 }
 /** 故障スイッチを入れた実行関数 (試験用)。 */
 export const v2CoprocessorWithFaults =
@@ -964,7 +966,7 @@ function runCoprocessor(
   // 射影のある走査では、取り出した列を見る式は条件と射影だけ。その中で「NULL かどうか」しか見られない列は、大きい値を読まない。
   const nullOnly = plan.scanKind === "table" && plan.project ? nullnessOnly([...(plan.filter ? [plan.filter] : []), ...plan.project]) : undefined;
   // 上位 n 件の走査は、そのまま答えに載るだけの大きい値を、上位 n 件が決まってから、残った行の分だけ読む (straightThrough)。
-  const straight = topNState && plan.scanKind === "table" ? straightThrough(plan, faults) : undefined;
+  const straight = topNState && plan.scanKind === "table" && !faults.topNReadsCandidates ? straightThrough(plan, faults) : undefined;
   const defer: DeferredValues | undefined = straight && { positions: new Set(straight.keys()), taken: [] };
   /** 上位 n 件に入れた行の、まだ読んでいない値。押し出された行のものは、行と一緒に消える。 */
   const unread = new WeakMap<SqlValue[], { readonly key: Uint8Array; readonly values: { readonly ptr: ToastPointer; readonly at: readonly number[] }[] }>();
