@@ -147,6 +147,10 @@ export default {
 cf-d-infinity sql [SQL] [--file FILE] [--param VALUE]... [--json]
 cf-d-infinity tables
 cf-d-infinity schema [TABLE]
+cf-d-infinity backup [ID]
+cf-d-infinity backups
+cf-d-infinity delete-backup ID
+cf-d-infinity restore ID [--regions N]
 ```
 
 It reads the Worker's name from `wrangler.jsonc` in the current directory. Pass `--worker NAME` to name another.
@@ -155,16 +159,17 @@ console Worker and the dev registry's Service Binding. Pass `--remote` to connec
 Wrangler remote Service Binding (`remote: true`, requiring `wrangler login`). SQL comes from the argument, `--file` or
 standard input, and may hold several statements. `--param` binds `?` in order, as 64-bit integers, reals, `NULL` or
 text. A transaction left open at the end of `sql` is rolled back and exits with 1. An error prints
-`cf-d-infinity: <message> (<code>)` and exits with 1. `node bin/cli.js --help` lists every option.
+`cf-d-infinity: <message> (<code>)` and exits with 1. The last four commands are described in
+[Backup and restore](docs/overview.md#backup-and-restore). `node bin/cli.js --help` lists every option.
 
 ## Limitations
 
 - **Splits are by size only.** A Region splits by itself when its storage passes `DINF_SPLIT_THRESHOLD_BYTES` (default
   256 MiB) and at least half of that is live rows; `DinfDatabase.splitRegion(regionId, splitKeyHex?)` asks for one
   split, and `DinfDatabase.regions()` shows sizes and the state of each Region's split. There is no splitting by load,
-  and Regions are never merged. One split moves at most about 2 GiB of live rows; a table so large that one of its
-  slots fills a Region is split inside the slot and its scans then run in the Worker
-  ([docs/overview.md](docs/overview.md#who-starts-a-split)).
+  and Regions are never merged. One split moves at most about 2 GiB of live rows. When one of a table's
+  slots fills a Region, the Region is split inside the slot: scans still run in the Regions, but a read by a declared
+  key can take a second round trip ([docs/overview.md](docs/overview.md#who-starts-a-split)).
 - **SQL that is refused**, always and with an `unsupported:` error:
   - `INSTEAD OF` triggers, `TEMP` tables, views and triggers, `ATTACH`, and virtual tables other than `fts5`;
   - the FTS5 options `prefix`, `columnsize` and `detail`, and the functions `snippet()` and `highlight()`;
@@ -222,7 +227,7 @@ From the repository root:
 - `scripts/check.sh` runs every check before a change goes to `main`: typecheck, build, tests, the full
   sqllogictest set, and package checks for both packages.
 - `scripts/check.sh --quick` runs only the typecheck, the build and the tests.
-- `scripts/check.sh --models` adds the 272 formal-model checks in `specs/`, which need Java and Quint.
+- `scripts/check.sh --models` adds the 273 formal-model checks in `specs/`, which need Java and Quint.
 
 `scripts/nightly.sh` sweeps more seeds through the randomized tests. Checks run on the developer's machine; GitHub
 Actions runs only when started by hand.

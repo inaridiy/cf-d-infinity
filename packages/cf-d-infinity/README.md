@@ -76,7 +76,11 @@ npx cf-d-infinity sql --file schema.sql
 npx cf-d-infinity sql "SELECT * FROM accounts WHERE id = ?" --param 1 --json
 npx cf-d-infinity tables
 npx cf-d-infinity schema accounts
+npx cf-d-infinity backup before-migration
+npx cf-d-infinity backups
 ```
+
+`delete-backup ID` deletes a backup and `restore ID` loads one into a deployment that has never been used.
 
 The command finds the dev server through wrangler's dev registry and calls the Worker's `DinfDatabase` entrypoint; no
 HTTP endpoint or token is involved. `--local` (the default) connects to the already-running local dev server

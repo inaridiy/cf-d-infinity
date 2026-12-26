@@ -1399,6 +1399,7 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
       batch: async () => ({ ok: true, value: [] }),
       openSession: async () => ({
         execute: async () => ({ ok: true, value: { ...emptyResult, inTransaction: false } }),
+        batch: async () => ({ ok: true, value: [] }),
         inTransaction: async () => false,
         close: async () => {
           if (shouldFail) throw new Error("remote close failed");

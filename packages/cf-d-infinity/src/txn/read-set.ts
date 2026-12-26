@@ -10,7 +10,8 @@
 //   上限の半分に収まるまで広げる。
 //
 // 広げるときに守ること (不変条件: 広げた後の区間は、広げる前の区間を全部覆う。検証する範囲は、同じか広い):
-// - 同じ (表, 索引, slot) の中の区間だけを 1 つにする (`d/` は先頭 10 バイト、`g/` と `u/` は先頭 9 バイトが同じ区間)。
+// - 同じ (表, 索引, slot) の中の区間だけを 1 つにする (`d/` は先頭 10 バイト、`g/` と `u/` は先頭 9 バイト、`f/` は先頭 6 バイト
+//   (表と項目の種類) が同じ区間)。
 //   その境を越えると、ほかの表や、この取引が作った表の区間を巻き込む。境をまたぐ区間 (表の全部を読んだ走査) は、そのまま残す。
 // - 間に Region の境目がある 2 つの区間は、1 つにしない。間の鍵を持つ Region を、この取引は読んでいないことがある: 広げると、
 //   読んでいない Region が確定の参加者に増える。境目の両側は別々に広げる。広げた後で Region が分割されても、子はどちらも、読んだ
@@ -20,7 +21,7 @@
 //
 // 代償は、本当は読んでいない鍵への書込との競合が増えること (CockroachDB が refresh span を condense するのと同じ)。
 
-import { DATA_KEY_HEADER_LEN, INDEX_KEY_HEADER_LEN, KEY_PREFIX_DATA, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX, compareBytes, isPureOverflowSpan } from "../codec/key";
+import { DATA_KEY_HEADER_LEN, FTS_KEY_HEADER_LEN, INDEX_KEY_HEADER_LEN, KEY_PREFIX_DATA, KEY_PREFIX_FTS, KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX, compareBytes, isPureOverflowSpan } from "../codec/key";
 import type { KeySpan } from "../contracts/phase1";
 
 /**
@@ -46,10 +47,17 @@ export function normalize(spans: readonly KeySpan[], whole?: KeySpan): KeySpan[]
   return result;
 }
 
+/** 鍵の種類 (先頭の 1 バイト) ごとの、頭の長さ。全文検索の鍵の頭は (表, 項目の種類) を表す。 */
+const HEADER_LEN: Readonly<Record<number, number>> = {
+  [KEY_PREFIX_DATA]: DATA_KEY_HEADER_LEN,
+  [KEY_PREFIX_GLOBAL_INDEX]: INDEX_KEY_HEADER_LEN,
+  [KEY_PREFIX_UNIQUE_INDEX]: INDEX_KEY_HEADER_LEN,
+  [KEY_PREFIX_FTS]: FTS_KEY_HEADER_LEN,
+};
 /** 区間が 1 つの (表, 索引, slot) の中に収まっていれば、その頭の長さ。収まらない区間と、チャンクだけの区間は 0 (広げない)。 */
 function headerLength(span: KeySpan): number {
   const { startKey, endKey } = span;
-  const length = startKey[0] === KEY_PREFIX_DATA ? DATA_KEY_HEADER_LEN : startKey[0] === KEY_PREFIX_GLOBAL_INDEX || startKey[0] === KEY_PREFIX_UNIQUE_INDEX ? INDEX_KEY_HEADER_LEN : 0;
+  const length = HEADER_LEN[startKey[0]!] ?? 0;
   if (length === 0 || startKey.length < length || endKey.length < length) return 0;
   // 終わりは含まない。頭が同じで、後ろに何かが続いていれば、区間の鍵は全部その頭を持つ。
   for (let i = 0; i < length; i++) if (startKey[i] !== endKey[i]) return 0;

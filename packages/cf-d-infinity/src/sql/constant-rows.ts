@@ -10,6 +10,7 @@ import type { Collation, SqlValue } from "../value";
 import { comparisonAffinity, exprAffinity, exprCollationInfo, exprContainsSubquery, exprHasOuterRef, resolveCollationPair, someExpr, type BoundExpr } from "./expr-ir";
 import { evalExprSync, passesSync, type EvalContext } from "./expr";
 import { isFixedInStatement } from "./connection-funcs";
+import { canFail } from "./fallible";
 import { applyComparisonAffinity } from "./functions";
 import { tupleHashKey, valueHashKey } from "./aggregates";
 import { jsonTableRows } from "./json";
@@ -90,13 +91,15 @@ const literal = (value: SqlValue): BoundExpr => ({ kind: "literal", value });
 /** 表値関数から値を取る IN の右辺が値の並びに決まるなら、値の IN か、値だけの副問い合わせに直す。 */
 export function foldInSubquery(e: InSubquery, ctx: EvalContext, foldParams: boolean): BoundExpr {
   if (e.correlated || e.rest || !usesTableFunc(e.query)) return e;
+  // 値の IN は、値が 1 つも無ければ左辺を評価しない (SQLite の `IN ()` と同じ)。副問い合わせの IN は、行が無くても評価する。
+  const leftMustRun = canFail(e.expr) || exprContainsSubquery(e.expr);
   let rows: SqlValue[][] | null;
   try {
     rows = constantRows(e.query, ctx, foldParams);
   } catch {
     return e;
   }
-  if (!rows) return e;
+  if (!rows || (rows.length === 0 && leftMustRun)) return e;
 
   const left = exprAffinity(e.expr);
   const aff = comparisonAffinity(left, e.rhsAffinity);

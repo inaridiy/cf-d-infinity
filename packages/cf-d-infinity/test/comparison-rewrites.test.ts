@@ -6,6 +6,7 @@
 //
 // DISTINCT・UNION・GROUP BY は、等しいとみなした値のうち、どれか 1 つを残す。どれが残るかは読む順で決まり、D∞ の順は SQLite と
 // 違う。そこで、答えが違うときは、副問い合わせの表 u の行の並びを変えた全ての SQLite の答えを作り、そのどれかと同じなら認める。
+// 左辺が誤りになりうる IN には、行の無い副問い合わせも置く: SQLite は、右が空でも左辺を評価して、誤りを出す。
 // seed は CMP_SEEDS=1,2,... で差し替えられる。
 
 import { expect, it } from "vitest";
@@ -71,6 +72,11 @@ class Gen {
     ])();
   }
 
+  /** 行によって誤りになる式。 */
+  risky = (x: string) => this.pick([`abs(CASE WHEN ${x} = ${this.value()} THEN -9223372036854775808 ELSE 1 END)`, `json_extract(${x}, '$')`, `+abs(-9223372036854775808 + (${x} IS NULL))`]);
+  /** 行の無い副問い合わせ。 */
+  empty = () => this.pick(["SELECT p FROM u WHERE id < 0", "SELECT value FROM json_each('[]')", `SELECT w FROM (SELECT value AS w FROM json_each('[1]')) WHERE w > 5`, "SELECT q FROM u LIMIT 0"]);
+
   compare(table: "t" | "u", depth: number): string {
     const cols = table === "t" ? ["k", "a", "b"] : ["p", "q"];
     const x = () => this.operand(this.pick(cols));
@@ -86,6 +92,7 @@ class Gen {
         () => `${x()} ${not}IN (${this.source(1)})`,
         () => `${x()} IN (${this.source(1)})`,
         () => `(${x()}, 0) IN (${this.source(2)})`,
+        () => `${this.risky(x())} ${not}IN (${this.pick([this.empty(), this.source(1)])})`,
         () => `${not}EXISTS (SELECT 1 FROM u WHERE ${this.operand("u.p")} = ${this.operand(`t.${this.pick(cols)}`)})`,
         () => `(${this.compare(table, 0)} OR ${this.compare(table, 0)})`,
         () => `(${this.seek()} OR ${this.seek()})`,
@@ -138,6 +145,13 @@ class Gen {
   }
 }
 
+const attempt = <T>(run: () => T): T | Error => {
+  try {
+    return run();
+  } catch (e) {
+    return e as Error;
+  }
+};
 const permutations = <T>(xs: readonly T[]): T[][] =>
   xs.length < 2 ? [[...xs]] : xs.flatMap((x, i) => permutations([...xs.slice(0, i), ...xs.slice(i + 1)]).map((rest) => [x, ...rest]));
 
@@ -155,25 +169,29 @@ it.each(SEEDS)("seed %i", async (seed) => {
   const stored = (table: string, cols: string) =>
     (w.oracle.db.prepare(`SELECT ${cols.split(",").map((c) => `quote(${c})`).join(" || ',' || ")} AS r FROM ${table} ORDER BY id`).all() as { r: string }[]).map(({ r }) => `(${r})`);
   const reordered: SqliteOracle[] = [];
-  const allowed = (sql: string): OracleResult[] => {
+  const allowed = (sql: string): (OracleResult | Error)[] => {
     if (!reordered.length)
       for (const rows of permutations(stored("u", "id,p,q"))) {
         const o = new SqliteOracle();
         for (const s of [...tables.map(plain), `INSERT INTO t VALUES ${stored("t", "id,k,a,b").join(", ")}`, `INSERT INTO u VALUES ${rows.join(", ")}`]) o.run(s);
         reordered.push(o);
       }
-    return reordered.map((o) => o.run(sql));
+    return reordered.map((o) => attempt(() => o.run(sql)));
   };
   const same = (want: OracleResult, got: OracleResult) => compareStrictResults(want, got, { sortMode: "rowsort", checkColumnNames: false }).ok;
 
   const failures: string[] = [];
   for (let i = 0; i < QUERIES; i++) {
     const sql = g.query();
-    const want = w.oracle.run(sql);
+    const want = attempt(() => w.oracle.run(sql));
     for (const { name, engine } of w.engines) {
       const got = await engine.run(sql).catch((e: Error) => e);
-      if (got instanceof Error) failures.push(`[${name}] ${sql}\n  D∞ は誤り: ${got.message}`);
-      else if (!same(want, got) && !allowed(sql).some((a) => same(a, got))) failures.push(`[${name}] ${sql}\n  SQLite ${show(want.rows)}\n  D∞     ${show(got.rows)}`);
+      if (want instanceof Error) {
+        // どの行まで評価するかは計画で変わるので、索引のない SQLite が答える文は、答えてもよい。
+        if (!(got instanceof Error) && !allowed(sql).some((a) => !(a instanceof Error) && same(a, got))) failures.push(`[${name}] ${sql}\n  SQLite は誤り: ${want.message}\n  D∞     ${show(got.rows)}`);
+      } else if (got instanceof Error) {
+        if (!allowed(sql).some((a) => a instanceof Error)) failures.push(`[${name}] ${sql}\n  D∞ は誤り: ${got.message}`);
+      } else if (!same(want, got) && !allowed(sql).some((a) => !(a instanceof Error) && same(a, got))) failures.push(`[${name}] ${sql}\n  SQLite ${show(want.rows)}\n  D∞     ${show(got.rows)}`);
     }
   }
   for (const o of reordered) o.close();

@@ -85,7 +85,7 @@ module trigger {
     routes' = Set(1), mail' = Set(), wishes' = ids.mapBy(i => noWish), ops' = ids.mapBy(i => "none"),
     auto' = noSplit, alarm' = 3, ddl' = "idle", online' = 0,
     left' = if (deep) { crash: 1, fail: 1, ddl: 1, op: 0, thaw: 0, write: 1, online: 0 }
-            else { crash: 1, fail: 2, ddl: 1, op: 1, thaw: 1, write: 1, online: 1 },
+            else { crash: 2, fail: 2, ddl: 1, op: 1, thaw: 1, write: 1, online: 1 },
     seen' = { spent: ids.mapBy(i => 0), passed: 0, low: false, stale: 0, opTries: 0 },
   }
   // 最初の Region: 1 つの大きい行、下限に足りないが履歴で閾値を超える Region、下限ちょうど、閾値ちょうど、閾値を大きく超える。
@@ -205,11 +205,12 @@ module trigger {
   pure def committedRoutes(rt: Set[int], p: int): Set[int] = rt.exclude(Set(p)).union(Set(2 * p, 2 * p + 1))
   def committedWishes(p) = if (fault == "keepRetired") wishes else wishes.set(p, noWish)
   // 書き出しを始めた後に捨てた試行 (失敗・調整役の消失・DDL への譲り)。運用者の希望は 1 度で決着し、Region の希望は試行を 1 つ使う。
+  // 数えるのは、中止を決めるのと同じトランザクションである。親への通知 (再開) はその後なので、間で消えても、次のアラームが配り直す。
   def wishesAfterWaste(yielded: bool): int -> Wish =
-    if (auto.op) wishes
+    if (auto.op or fault == "abortUncounted") wishes
     else if (yielded and fault == "yieldFree") wishes.setBy(auto.p, w => { ...w, st: "wait" })
     else wishes.setBy(auto.p, failed)
-  def opsAfterWaste: int -> str = if (auto.op) ops.set(auto.p, "aborted") else ops
+  def opsAfterWaste: int -> str = if (auto.op and fault != "abortUncounted") ops.set(auto.p, "aborted") else ops
   def seenAfterWaste = if (auto.op) seen else { ...seen, spent: seen.spent.setBy(auto.p, n => if (n > maxTries) n else n + 1) }
 
   // ---- アラーム ----
@@ -224,18 +225,18 @@ module trigger {
       else any { serveWish(r, own), serveOp(r, own), idle },
     }
   }
-  action recover = {
-    val p = auto.p
-    val done = auto.phase == "committed"
-    val ws = if (done) wishes else wishesAfterWaste(false)
-    val os = if (done) ops else opsAfterWaste
-    all {
-      regs' = regs.setBy(p, x => { ...x, st: if (done) "retired" else "active" }),
-      auto' = noSplit, wishes' = ws, ops' = os,
-      seen' = if (done) seen else seenAfterWaste,
-      alarm' = due(noSplit, ws, os, online),
-      routes' = routes, mail' = mail, ddl' = ddl, online' = online, left' = left,
-    }
+  // 未決定なら中止を決め、決定済みなら通知を配り直す。中止を決めた後の通知は、このアラームの続き (autoStep) が配る。
+  action recover = all {
+    if (pending(auto)) all {
+      auto' = { ...auto, phase: "aborted", alive: true },
+      wishes' = wishesAfterWaste(false), ops' = opsAfterWaste, seen' = seenAfterWaste, regs' = regs, alarm' = alarm,
+    } else delivered,
+    routes' = routes, mail' = mail, ddl' = ddl, online' = online, left' = left,
+  }
+  // 決定を親へ配り終えた。確定なら親は退役し、中止なら親は再開する。
+  action delivered = all {
+    auto' = noSplit, wishes' = wishes, ops' = ops, seen' = seen, alarm' = due(noSplit, wishes, ops, online),
+    regs' = regs.setBy(auto.p, x => { ...x, st: if (auto.phase == "committed") "retired" else "active" }),
   }
   action idle = all {
     due(auto, wishes, ops, online) != 0,
@@ -302,15 +303,13 @@ module trigger {
   // toLeft は、親の履歴がどちらの子に偏るか。cut は、左の子に入る行の数 (経路の公開の段でだけ意味を持つ)。
   action autoStepWith(toLeft: bool, cut: int): bool = {
     val p = auto.p
-    val ws = wishesAfterWaste(true)
-    val os = opsAfterWaste
     all {
       auto.alive,
       if (auto.phase == "ready") validCut(regs.get(p).rows, cut) else cut == 1,
       if (auto.phase == "reserved" and ddl == "waiting" and fault != "ignoreDdl") all {
         // Drain の前に、待っている DDL に譲る。書き出しを捨てるので、1 回の試行に数える。
-        auto' = noSplit, wishes' = ws, ops' = os,
-        regs' = regs, routes' = routes, seen' = seenAfterWaste, alarm' = due(noSplit, ws, os, online),
+        auto' = { ...auto, phase: "aborted" }, wishes' = wishesAfterWaste(true), ops' = opsAfterWaste,
+        regs' = regs, routes' = routes, seen' = seenAfterWaste, alarm' = alarm,
       } else if (auto.phase == "reserved") all {
         auto' = { ...auto, phase: "draining" }, regs' = regs.setBy(p, x => { ...x, st: "draining" }),
         seen' = { ...seen, passed: if (ddl == "waiting") 1 else seen.passed },
@@ -326,26 +325,16 @@ module trigger {
         auto' = { ...auto, phase: "committed" }, regs' = committedRegs(regs, p, toLeft, cut),
         routes' = committedRoutes(routes, p), wishes' = committedWishes(p),
         ops' = if (auto.op) ops.set(p, "committed") else ops, seen' = seen, alarm' = alarm,
-      } else all {
-        auto.phase == "committed",
-        auto' = noSplit, regs' = regs.setBy(p, x => { ...x, st: "retired" }),
-        wishes' = wishes, ops' = ops, routes' = routes, seen' = seen, alarm' = due(noSplit, wishes, ops, online),
-      },
+      } else all { delivered, routes' = routes },
       mail' = mail, ddl' = ddl, online' = online, left' = left,
     }
   }
-  // 決定の前の失敗 (R2・RPC の誤りなど)。調整役が自分で中止する。
-  action autoFail = {
-    val p = auto.p
-    val ws = wishesAfterWaste(false)
-    val os = opsAfterWaste
-    all {
-      auto.alive, pending(auto), left.fail > 0,
-      auto' = noSplit, regs' = regs.setBy(p, x => { ...x, st: "active" }),
-      wishes' = ws, ops' = os, seen' = seenAfterWaste, left' = { ...left, fail: left.fail - 1 },
-      alarm' = due(noSplit, ws, os, online),
-      routes' = routes, mail' = mail, ddl' = ddl, online' = online,
-    }
+  // 決定の前の失敗 (R2・RPC の誤りなど)。調整役が自分で中止を決める。親の再開はその次の段。
+  action autoFail = all {
+    auto.alive, pending(auto), left.fail > 0,
+    auto' = { ...auto, phase: "aborted" }, left' = { ...left, fail: left.fail - 1 },
+    wishes' = wishesAfterWaste(false), ops' = opsAfterWaste, seen' = seenAfterWaste, alarm' = alarm,
+    regs' = regs, routes' = routes, mail' = mail, ddl' = ddl, online' = online,
   }
   // アラームの実行が、どの段でも消える。始める前に置いたアラームが残っているので、もう一度鳴る。
   action crash = all {
@@ -442,7 +431,7 @@ module trigger {
   // ---- 到達できることの確認 (否定が破れる) ----
 
   // 調整役が消えた後、アラームが片付け、やり直して、同じ Region の自動の分割を終える。
-  val noServedAfterCrash = not(left.crash == 0 and ops.get(1) == "none" and regs.get(1).st == "retired" and auto.phase == "none")
+  val noServedAfterCrash = not(left.crash < 2 and ops.get(1) == "none" and regs.get(1).st == "retired" and auto.phase == "none")
   // DDL が、Drain に入った後の切替を待っている。
   val noDdlWaitsCutover = not(ddl == "waiting" and Set("draining", "frozen", "ready").contains(auto.phase))
   // 運用者の希望が確定する。
@@ -466,44 +455,54 @@ module q3b_split_trigger {
   action fire(r: int): bool = all { alarm == 0, not(auto.alive), auto.phase == "none", serveWish(r, false) }
   action fireOp(r: int): bool = all { alarm == 0, not(auto.alive), auto.phase == "none", serveOp(r, false) }
   action settle = all { alarm == 0, not(auto.alive), auto.phase != "none", recover }
+  // 中止を決めて、親を再開する。
+  action abortLost = settle.then(autoStep)
+  action failAndResume = autoFail.then(autoStep)
 
   run servedTest = initWith(4, 1, 0).then(arrive(1)).expect(alarm == 0 and wishes.get(1).st == "open")
     .then(fire(1)).then(whole).expect(safe and regs.get(1).st == "retired" and routes == Set(2, 3) and alarm == 3)
     .then(wishSend(2)).fail()
   // どの段で消えても、次のアラームが決着させる。未決定なら親は再開して希望が残り、決定済みなら通知だけを配り直す。
-  run crashReservedTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(crash).then(settle)
+  run crashReservedTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(crash).then(abortLost)
     .expect(safe and regs.get(1).st == "active" and wishes.get(1) == { st: "wait", tries: 1 } and alarm == 1)
     .then(tick).expect(alarm == 0).then(fire(1)).then(whole).expect(safe and routes == Set(2, 3) and not(noServedAfterCrash))
   run crashDrainingTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(autoStep).then(crash)
-    .expect(regs.get(1).st == "draining").then(settle).expect(safe and regs.get(1).st == "active" and routes == Set(1))
+    .expect(regs.get(1).st == "draining").then(abortLost).expect(safe and regs.get(1).st == "active" and routes == Set(1))
   run crashFrozenTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(autoStep).then(autoStep).then(crash)
-    .expect(regs.get(1).st == "frozen").then(settle).expect(safe and regs.get(1).st == "active" and routes == Set(1))
+    .expect(regs.get(1).st == "frozen").then(abortLost).expect(safe and regs.get(1).st == "active" and routes == Set(1))
   run crashReadyTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(autoStep).then(autoStep).then(autoStep)
-    .then(crash).then(settle).expect(safe and regs.get(1).st == "active" and routes == Set(1))
+    .then(crash).then(abortLost).expect(safe and regs.get(1).st == "active" and routes == Set(1))
+  // 中止を決めた直後、親を再開する前にもう一度消えても、試行は 1 つと数えられ、次のアラームは通知だけを配り直す。
+  run crashTwiceTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(autoStep).then(crash).then(settle)
+    .expect(safe and regs.get(1).st == "draining" and wishes.get(1) == { st: "wait", tries: 1 }).then(crash).then(settle)
+    .expect(safe and regs.get(1).st == "active" and wishes.get(1) == { st: "wait", tries: 1 } and seen.spent.get(1) == 1)
+  run operatorCrashTwiceTest = initWith(4, 1, 0).then(opRequest(1)).then(fireOp(1)).then(autoStep).then(crash).then(settle)
+    .expect(safe and ops.get(1) == "aborted").then(crash).then(settle)
+    .expect(safe and ops.get(1) == "aborted" and regs.get(1).st == "active" and alarm == 3)
   run crashCommittedTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(cutover).then(crash)
     .expect(routes == Set(2, 3) and regs.get(1).st == "frozen").then(settle)
     .expect(safe and regs.get(1).st == "retired" and wishes.get(1).st == "none" and alarm == 3)
   // 失敗を重ねると冷却に入り、同じ希望が届いても始めない。アラームは冷却が明ける時刻に置かれ、明ければ MetaDO が数え直してやり直す。
-  run giveUpTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(autoFail).then(tick).then(fire(1)).then(autoFail)
+  run giveUpTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(failAndResume).then(tick).then(fire(1)).then(failAndResume)
     .expect(safe and wishes.get(1) == { st: "cool", tries: 2 } and alarm == 2 and not(noCooldownAlarm))
     .then(arrive(1)).expect(wishes.get(1).st == "cool" and alarm == 2).then(fire(1)).fail()
-  run thawTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(autoFail).then(tick).then(fire(1)).then(autoFail)
+  run thawTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(failAndResume).then(tick).then(fire(1)).then(failAndResume)
     .then(thaw).expect(safe and wishes.get(1) == { st: "open", tries: 0 } and alarm == 0)
     .then(fire(1)).then(whole).expect(safe and routes == Set(2, 3))
   // 冷却の間に別の仕事 (運用者の希望、索引の作成) が来たら、遠くに置いたアラームを前へ動かす。
-  run armForwardTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(autoFail).then(tick).then(fire(1)).then(autoFail)
+  run armForwardTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(failAndResume).then(tick).then(fire(1)).then(failAndResume)
     .expect(alarm == 2).then(onlineStart).expect(safe and alarm == 0)
   // 運用者の splitRegion。Region の希望の冷却の間でも試し、確定すれば Region の希望も消える。分割の後に届いた希望と要求は捨てる。
-  run operatorTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(autoFail).then(tick).then(fire(1)).then(autoFail)
+  run operatorTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(failAndResume).then(tick).then(fire(1)).then(failAndResume)
     .then(opRequest(1)).expect(safe and alarm == 0 and ops.get(1) == "open").then(fireOp(1)).then(wishSend(1)).then(whole)
     .expect(safe and not(noOperatorCommit) and wishes.get(1).st == "none" and routes == Set(2, 3) and alarm == 3)
     .then(wishArrive(1)).expect(safe and wishes.get(1).st == "none" and alarm == 3)
   // 運用者の希望は 1 度だけ試す。失敗も、調整役の消失も、DDL への譲りも、理由を残した中止で決着し、Region の希望の試行は使わない。
-  run operatorFailsTest = initWith(4, 1, 0).then(opRequest(1)).then(fireOp(1)).then(autoFail)
+  run operatorFailsTest = initWith(4, 1, 0).then(opRequest(1)).then(fireOp(1)).then(failAndResume)
     .expect(safe and ops.get(1) == "aborted" and alarm == 3 and seen.spent.get(1) == 0).then(fireOp(1)).fail()
   run operatorCrashTest = initWith(4, 1, 0).then(opRequest(1)).then(fireOp(1)).then(autoStep).then(autoStep).then(crash)
-    .then(settle).expect(safe and ops.get(1) == "aborted" and regs.get(1).st == "active" and alarm == 3)
-  run operatorYieldsTest = initWith(4, 1, 0).then(opRequest(1)).then(fireOp(1)).then(ddlArrive).then(autoStep)
+    .then(abortLost).expect(safe and ops.get(1) == "aborted" and regs.get(1).st == "active" and alarm == 3)
+  run operatorYieldsTest = initWith(4, 1, 0).then(opRequest(1)).then(fireOp(1)).then(ddlArrive).then(autoStep).then(autoStep)
     .expect(safe and ops.get(1) == "aborted" and auto.phase == "none").then(ddlAcquire).expect(ddl == "holding")
   // 内側のキーがない Region と、もう経路にない Region への要求は、始めずに中止で決着する。
   run operatorNoKeyTest = initWith(1, 4, 0).then(opRequest(1)).then(fireOp(1))
@@ -529,11 +528,11 @@ module q3b_split_trigger {
     .expect(safe and routes == Set(2, 3) and seen.spent.get(1) == 0)
   // Drain の前に DDL が来たら譲る。書き出しを捨てたので 1 回に数え、DDL が終わってからやり直す。
   run yieldTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(ddlArrive).then(ddlAcquire).fail()
-  run yieldCountedTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(ddlArrive).then(autoStep)
+  run yieldCountedTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(ddlArrive).then(autoStep).then(autoStep)
     .expect(safe and auto.phase == "none" and wishes.get(1) == { st: "wait", tries: 1 } and seen.spent.get(1) == 1)
     .then(ddlAcquire).then(tick).then(fire(1)).fail()
   run yieldServedTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(ddlArrive).then(autoStep).then(ddlAcquire)
-    .then(ddlFinish).then(tick).then(fire(1)).then(whole).expect(safe and routes == Set(2, 3))
+    .then(autoStep).then(ddlFinish).then(tick).then(fire(1)).then(whole).expect(safe and routes == Set(2, 3))
   // Drain に入った後に来た DDL は、その切替の間だけ待つ。
   run ddlWaitsCutoverTest = initWith(4, 1, 0).then(arrive(1)).then(fire(1)).then(autoStep).then(ddlArrive)
     .expect(not(noDdlWaitsCutover)).then(autoStep).then(autoStep).then(autoStep)
@@ -570,6 +569,7 @@ module q3b_red_keep_wish_of_retired { import trigger(fault = "keepRetired", deep
 module q3b_red_wish_does_not_arm { import trigger(fault = "noArm", deep = false).* }
 module q3b_red_alarm_stays_late { import trigger(fault = "lateAlarm", deep = false).* }
 module q3b_red_resume_without_recover { import trigger(fault = "noRecover", deep = false).* }
+module q3b_red_abort_not_counted { import trigger(fault = "abortUncounted", deep = false).* }
 module q3b_red_operator_retries_same_id { import trigger(fault = "opRetry", deep = false).* }
 module q3b_red_trigger_on_total_only { import trigger(fault = "totalOnly", deep = false).* }
 module q3b_red_border_at_edge { import trigger(fault = "edge", deep = false).* }

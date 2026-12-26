@@ -1,6 +1,6 @@
 // バックアップと復元 (I8、Q12)。シミュレータで、取ったバックアップを別のクラスタへ戻し、SQLite と比べる。
 import { describe, expect, it } from "vitest";
-import { BACKUP_FORMAT, compactUtc } from "../src/backup/format";
+import { BACKUP_FORMAT, compactUtc, encodeManifest, manifestKey, type BackupManifest, type BackupPart } from "../src/backup/format";
 import { SqlEngine } from "../src/exec/engine";
 import { sleep } from "../src/runtime";
 import type { SqlValue } from "../src/value";
@@ -268,6 +268,51 @@ describe("バックアップと復元", () => {
       expect((await sql.run("SELECT count(*) FROM t")).rows).toEqual([[{ tag: "int", value: 1n }]]);
     } finally {
       target.close();
+      source.close();
+    }
+  });
+});
+
+describe("部品の欠けた目録", () => {
+  it("部品を欠く・重ねる・入れ替える・合計とずれるどの目録も、何も公開せずに断る。元の目録なら、同じ場所へそのまま戻せる", async () => {
+    const source = cluster({ regions: 4 });
+    const engine = new SqlEngine(source.client);
+    try {
+      await engine.run("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+      await engine.run(`INSERT INTO t VALUES ${Array.from({ length: 12 }, (_, i) => `(${i + 1}, 'v${i}')`).join(", ")}`);
+      await source.run(source.backup({ partBytes: 60 }).backup("b"));
+      const stored = source.backups.objects.get(manifestKey("b"))!;
+      const whole = JSON.parse(new TextDecoder().decode(stored)) as BackupManifest;
+      const { parts } = whole;
+      expect(parts.length).toBeGreaterThan(6);
+      const at = (i: number, change: (p: BackupPart) => BackupPart[]) => ({ ...whole, parts: parts.flatMap((p, k) => (k === i ? change(p) : [p])) });
+      const broken: [string, BackupManifest][] = [
+        ...parts.flatMap((_, i): [string, BackupManifest][] => [
+          [`部品 ${i} が無い`, at(i, () => [])],
+          [`部品 ${i} が 2 つある`, at(i, (p) => [p, p])],
+          [`部品 ${i} の区間が空`, at(i, (p) => [{ ...p, end: p.start }])],
+          [`部品 ${i} の行が 1 つ少ない`, at(i, (p) => [{ ...p, rows: p.rows - 1 }])],
+          [`部品 ${i} の区間が 16 進でない`, at(i, (p) => [{ ...p, start: "zz" }])],
+        ]),
+        ["逆順", { ...whole, parts: [...parts].reverse() }],
+        ["部品が 1 つも無い", { ...whole, parts: [] }],
+        ["部品の並びが無い", { ...whole, parts: undefined as unknown as BackupPart[] }],
+        ["行の合計が違う", { ...whole, rows: whole.rows + 1 }],
+        ["バイトの合計が違う", { ...whole, bytes: whole.bytes + 1 }],
+      ];
+      const target = await emptyCluster(source);
+      try {
+        for (const [what, manifest] of broken) {
+          source.backups.objects.set(manifestKey("b"), encodeManifest(manifest));
+          await expect(target.run(target.restorer().restore("b")), what).rejects.toMatchObject({ code: "SQLITE_CORRUPT" });
+        }
+        source.backups.objects.set(manifestKey("b"), stored);
+        await target.run(target.restorer().restore("b"));
+        expect((await new SqlEngine(target.newWorker()).run("SELECT count(*), sum(id) FROM t")).rows).toEqual([[{ tag: "int", value: 12n }, { tag: "int", value: 78n }]]);
+      } finally {
+        target.close();
+      }
+    } finally {
       source.close();
     }
   });

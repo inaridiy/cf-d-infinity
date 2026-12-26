@@ -6,8 +6,7 @@
 
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { tilesKeySpace } from "../src/backup/backup";
-import { decodeManifest, hexToBytes, manifestKey, type BackupManifest } from "../src/backup/format";
+import { hexToBytes, manifestKey, tilesKeySpace, type BackupManifest } from "../src/backup/format";
 import type { RestoreServices } from "../src/backup/restore";
 import { compareBytes, encodeDataRowKey, hashSlotOf } from "../src/codec/key";
 import { DatabaseRestoringError } from "../src/errors";
@@ -45,9 +44,11 @@ function idPerRegion(c: Cluster): number[] {
   for (let id = 1; id < 500 && found.size < c.meta.routes().length; id++) if (!found.has(regionOf(c, id))) found.set(regionOf(c, id), id);
   return c.meta.routes().map((r) => found.get(r.regionId)!);
 }
+/** 置かれた目録をそのまま読む (復元の側の検査を通さない。欠けた目録も見えるようにする)。 */
 function manifestOf(c: Cluster, id: string): BackupManifest | "deleted" | null {
   const object = c.backups.objects.get(manifestKey(id));
-  return object ? decodeManifest(object) : null;
+  if (!object) return null;
+  return object.length ? (JSON.parse(new TextDecoder().decode(object)) as BackupManifest) : "deleted";
 }
 /** 目録があれば、指す部品は全て R2 にあり、中身が目録と一致し、全キー空間をちょうど 1 度ずつ覆う (completeOnly)。 */
 function completeOnly(c: Cluster, id: string): boolean {
@@ -453,8 +454,9 @@ describe("Q12 backupStore の故障スイッチ", () => {
         runRestore: c.backupExecutorRpc.runRestore,
       } as RestoreServices["executor"];
       const info = await c.run(c.backup({ taskTimeoutMs: 300, pinTtlMs: 2_000, concurrency: 1 }, { executor }).backup("b"));
-      const rows = await restoredRows(c, "b", "SELECT count(*) FROM t");
-      return { completeOnly: completeOnly(c, "b"), rowCount: info.rows === (manifestOf(c, "b") as BackupManifest).parts.reduce((n, p) => n + p.rows, 0) && rows[0]![0] === 40 && info.rows === 40 };
+      // 部品の重なる目録は、復元の側も断る。
+      const rows = await restoredRows(c, "b", "SELECT count(*) FROM t").catch(() => null);
+      return { completeOnly: completeOnly(c, "b"), rowCount: info.rows === (manifestOf(c, "b") as BackupManifest).parts.reduce((n, p) => n + p.rows, 0) && rows?.[0]![0] === 40 && info.rows === 40 };
     } finally {
       c.close();
     }

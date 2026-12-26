@@ -7,8 +7,8 @@
 // 部品のキーは試行と実行ごとの名前を含むので、別の試行の PUT も、同じ試行のやり直しの PUT も、目録が指す部品を
 // 置き換えない (completeOnly)。目録は「無ければ書く」で置き、置かれた後は消した印にしか変わらない (oneManifest)。
 
-import { bytesToHex, decodeDataKeyHeader, decodeFtsKeyHeader, decodeIndexKeyHeader, isOverflowKey } from "../codec/key";
-import type { KeySpan } from "../contracts/phase1";
+import { bytesToHex, compareBytes, decodeDataKeyHeader, decodeFtsKeyHeader, decodeIndexKeyHeader, isOverflowKey } from "../codec/key";
+import { KEYSPACE_END, KEYSPACE_START, type KeySpan } from "../contracts/phase1";
 import { SqlError } from "../errors";
 import type { HlcBytes } from "../hlc";
 import { deserialize, serialize, type CatalogState } from "../meta/meta-kernel";
@@ -148,7 +148,29 @@ const utf8 = new TextEncoder();
 export function encodeManifest(m: BackupManifest): Uint8Array {
   return utf8.encode(JSON.stringify(m));
 }
-/** 目録を読む。消した印なら "deleted"。知らない形式は断る。 */
+/** 部品が、キー順に、全キー空間を隙間も重なりもなく覆うか (completeOnly)。 */
+export function tilesKeySpace(parts: readonly BackupPart[]): boolean {
+  let at: Uint8Array = KEYSPACE_START;
+  for (const p of parts) {
+    const start = hexToBytes(p.start);
+    const end = hexToBytes(p.end);
+    if (compareBytes(start, at) !== 0 || compareBytes(start, end) >= 0) return false;
+    at = end;
+  }
+  return compareBytes(at, KEYSPACE_END) === 0;
+}
+
+/** 目録の部品が、取った時のまま全部そろっているか: 全キー空間を覆い、行とバイトの合計が、目録に書いた合計と合う。 */
+function listsEveryPart(m: BackupManifest): boolean {
+  const total = (of: (p: BackupPart) => number) => m.parts.reduce((n, p) => n + of(p), 0);
+  try {
+    return tilesKeySpace(m.parts) && total((p) => p.rows) === m.rows && total((p) => p.bytes) === m.bytes;
+  } catch {
+    // 部品の並びか、区間の 16 進が読めない。
+    return false;
+  }
+}
+/** 目録を読む。消した印なら "deleted"。知らない形式と、部品の欠けた目録は断る (欠けたまま戻すと、行の足りない DB ができる)。 */
 export function decodeManifest(bytes: Uint8Array): BackupManifest | "deleted" {
   if (!bytes.length) return "deleted";
   let m: BackupManifest;
@@ -159,6 +181,7 @@ export function decodeManifest(bytes: Uint8Array): BackupManifest | "deleted" {
   }
   if (m.format !== BACKUP_FORMAT)
     throw new SqlError(`the backup has format ${String(m.format)}; this version reads format ${BACKUP_FORMAT}`, "SQLITE_CORRUPT");
+  if (!listsEveryPart(m)) throw new SqlError("the backup manifest does not list every part of the backup", "SQLITE_CORRUPT");
   return m;
 }
 export const infoOf = (m: BackupManifest): BackupInfo => ({

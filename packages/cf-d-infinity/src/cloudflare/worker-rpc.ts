@@ -268,7 +268,6 @@ export const META_METHODS = [
   "ddlWaiting",
   "recordSplitWish",
   "splitWishes",
-  "failSplitWish",
   "dropSplitWish",
   "requestSplit",
   "splitRequest",

@@ -10,20 +10,27 @@
 // - 書く行の式 (CHECK・式の索引・生成列) と INSERT … SELECT は、SQLite が誤りにする文を必ず誤りにし、何も書かない。誤りを飲むと、
 //   壊れた行が残る。
 // - D∞ が答えるか誤りにするかは、Region の分かれ方に依らない。
+// seed は REACH_SEEDS=1,2,... で差し替えられる。
 
 import { describe, expect, it } from "vitest";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
 import { SqlEngine } from "../src/exec/engine";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import { SqliteOracle, compareStrictResults, type OracleResult } from "./oracle/sqlite-oracle";
-import { DiffWorld, seedRange } from "./sim/diff-world";
+import { DiffWorld } from "./sim/diff-world";
 import { InMemTxnClient, buildRandomRegionSpans } from "./sim/inmem-txn";
 import { SimCluster } from "./sim/sim-cluster";
 import { StorageProbe } from "./sim/storage-probe";
 import { SeededRng } from "./sim/virtual-runtime";
+import { spansFromCuts } from "./sim/region-cuts";
+import { KEY_PREFIX_GLOBAL_INDEX, encodeDataSlotPrefix, encodeGlobalIndexKey } from "../src/codec/key";
+import { sqlInt } from "../src/value";
 
 /** SQLite は `a.k = 'json'` の値をほかの項の a.k にも代入するので、`iif(a.k = 'json', …)` が守りにならない。`+` を付けると、書かれた通りに見る。 */
 const asWritten = (where: string) => where.replaceAll(/\ba\.k\b/g, "+a.k");
+
+/** SQLite は、索引 a_n を順に読むと、n だけの項を先に見る。D∞ は、索引で n の範囲を絞る。どちらも起きないようにして、全ての行を書かれた順に見せる。 */
+const unindexed = (sql: string) => sql.replaceAll(/\ba\.n\b/g, "+a.n");
 
 type Outcome = { readonly ok: OracleResult } | { readonly error: string };
 const outcome = async (run: () => OracleResult | Promise<OracleResult>): Promise<Outcome> => {
@@ -35,8 +42,18 @@ const outcome = async (run: () => OracleResult | Promise<OracleResult>): Promise
 };
 const show = (o: Outcome) => ("error" in o ? `誤り: ${o.error}` : JSON.stringify(o.ok.rows.map((r) => r.map((v) => (v === null ? null : String(v.value))))));
 
-const INDEXES = ["CREATE INDEX a_k ON a (k)", "CREATE INDEX b_a ON b (a_id)", "CREATE INDEX c_b ON c (b_id, k)", "CREATE INDEX a_ref ON a (ref, id)"];
+const SEEDS = process.env.REACH_SEEDS?.split(",").map(Number) ?? Array.from({ length: 12 }, (_, i) => i + 1);
+const INDEXES = ["CREATE INDEX a_k ON a (k)", "CREATE INDEX b_a ON b (a_id)", "CREATE INDEX c_b ON c (b_id, k)", "CREATE INDEX a_ref ON a (ref, id)", "CREATE INDEX a_n ON a (n)", "CREATE INDEX a_rn ON a (ref, n)"];
 const nowMs = () => 1_766_620_800_000;
+
+/** 表 a の索引を、どれも値の並びの途中で割る。buildRandomRegionSpans は、1 つの索引の途中では割らない。 */
+function cutInsideIndexes(seed: number) {
+  const rng = new SeededRng(seed);
+  const cuts = [encodeDataSlotPrefix(1, rng.int(24, 40)), Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX)];
+  for (let index = 1; index <= INDEXES.length; index++)
+    for (const value of [sqlInt(BigInt(rng.int(-2, 2))), sqlInt(BigInt(rng.int(2, 5)))]) cuts.push(encodeGlobalIndexKey(1, index, [value], [sqlInt(BigInt(rng.int(1, 9)))]));
+  return spansFromCuts(cuts);
+}
 
 class World {
   private readonly cluster: SimCluster<V2CoprocessorPlan>[] = [];
@@ -58,6 +75,9 @@ class World {
         { name: `SimCluster・${tag}`, group, engine: new SqlEngine(sim.client, { nowMs }) },
       );
     }
+    const cut = new SimCluster<V2CoprocessorPlan>({ seed, regionSpans: cutInsideIndexes(seed), coprocessorRunner: runV2Coprocessor });
+    this.cluster.push(cut);
+    this.engines.push({ name: "索引の途中でも割れた SimCluster", group: 1, engine: new SqlEngine(cut.client, { nowMs }) });
   }
 
   async setup(sqls: readonly string[]) {
@@ -255,7 +275,9 @@ class Gen {
     // (既知の違い。docs/overview.md)。
     const seeks = (c: string) => Number(/^\w\.id (=|<=?|IN) /.test(c));
     // SQLite は、同じ項が 2 つあると先のほうを消すので、守りの順が変わる。1 つずつにする。
-    return [...new Set(out)].sort((x, y) => seeks(y) - seeks(x));
+    // `t.id = 6` があると、SQLite はその値を `t.id <= 1` にも代入し、偽になれば何も読まない。一緒には置かない。
+    const pinned = (c: string) => /^\w\.id <=/.test(c) && out.some((x) => x.startsWith(`${c[0]}.id = `));
+    return [...new Set(out)].filter((c) => !pinned(c)).sort((x, y) => seeks(y) - seeks(x));
   }
   limit(): string {
     return `LIMIT ${1 + this.int(4)}${this.chance(0.3) ? ` OFFSET ${this.int(3)}` : ""}`;
@@ -301,18 +323,21 @@ const SHAPES: Record<string, (g: Gen, w: World) => ReturnType<World["check"]>> =
     const q = (from: string) => `SELECT a.id, b.id FROM ${from} WHERE ${terms.join(" AND ")}`;
     return w.check(q("a, b"), { orders: [q("a CROSS JOIN b"), q("b CROSS JOIN a")], parts: keys });
   },
-  // 右の列が NULL なら落ちる WHERE があると、SQLite は INNER JOIN とみなして b から読むことがある。a から読んで誤りになる文は比べない。
+  // 右の列が NULL なら落ちる WHERE があると、SQLite は INNER JOIN とみなし、b から読んだり、ON より WHERE を先に見たりする。LEFT JOIN の
+  // ままなら (WHERE を ifnull で包む) 誤りになる文は比べない。
   "LEFT JOIN": (g, w) => {
     const [on, where] = [g.where([g.pick(["a", "b"])], false, 2), g.where(["a", g.pick(["a", "b"])], false, 2)];
-    const q = (join: string) => `SELECT a.id, b.id FROM a ${join} JOIN b ON b.a_id = a.id AND ${on} WHERE ${where}`;
-    return w.check(q("LEFT"), { parts: [q("CROSS")] });
+    const q = (join: string, last = where) => `SELECT a.id, b.id FROM a ${join} JOIN b ON b.a_id = a.id AND ${on} WHERE ${last}`;
+    return w.check(q("LEFT"), { parts: [q("CROSS")], orders: [q("LEFT", `ifnull((${where}), 0)`)] });
   },
   "導出表の結合": (g, w) => {
     const inner = g.where(["b"], false, 2);
     const where = g.where(["a", "d"], false, 2);
     const q = (join: string) => `SELECT a.id, d.id FROM ${join} WHERE d.a_id = a.id AND ${where}`;
     const d = `(SELECT b.id, b.a_id, b.k, b.j, b.n FROM b WHERE ${inner}) AS d`;
-    return w.check(q(`a, ${d}`), { orders: [q(`a CROSS JOIN ${d}`), q(`${d} CROSS JOIN a`)] });
+    // SQLite は導出表を外へ開き、外の条件を先に見る。開かせず (LIMIT)、中の条件を先に見ると誤りになる文は比べない。
+    const alone = d.replace(") AS d", " LIMIT -1) AS d");
+    return w.check(q(`a, ${d}`), { orders: [q(`a CROSS JOIN ${d}`), q(`${d} CROSS JOIN a`), q(`a, ${alone}`)] });
   },
   "EXISTS と IN": (g, w) => {
     const inner = g.where(["b"], false, 2);
@@ -352,6 +377,15 @@ const SHAPES: Record<string, (g: Gen, w: World) => ReturnType<World["check"]>> =
   "ORDER BY と LIMIT": (g, w) => {
     const order = g.pick(["a.id", "a.id DESC", "a.k, a.id", "a.ref, a.id", "a.ref DESC, a.id DESC", "lower(a.k), a.id"]);
     return w.check(`SELECT a.id, ${g.column("a")}, ${g.column("a")} FROM a${g.chance(0.6) ? ` WHERE ${g.where(["a"], false, 2)}` : ""} ORDER BY ${order} ${g.limit()}`, { rows: "ordered", limited: true });
+  },
+  // 列も条件も索引の項目 (ref, n, 主キー) だけで足りる。項目を索引の順に読んで途中で止まる計画になる。
+  "索引だけで答える ORDER BY と LIMIT": (g, w) => {
+    const c = g.int(6);
+    const value = () => g.pick(["a.id", "a.n", "a.ref", "abs(a.n)", "abs(a.n)", "abs(a.n) + a.ref", "a.n + 1"]);
+    const where = g.pick(["", "", `a.ref > ${c}`, `a.ref = ${c}`, "a.n > -5", "a.n IS NOT NULL", "abs(a.n) < 3", `a.ref > ${c} AND abs(a.n) < 9`]);
+    const order = g.pick(["a.n", "a.n DESC", "a.n, a.id", "a.n DESC, a.id DESC", "a.n DESC, a.n + 1", "a.n DESC, abs(a.n)", "a.ref, a.n DESC", "a.ref DESC, a.n DESC, a.id DESC", "a.ref, abs(a.n)", "a.ref, a.id"]);
+    // 並びが行を 1 つに決めなければ、どの行が返るかは SQLite でも計画で変わる。
+    return w.check(`SELECT ${value()}, ${value()} FROM a${where && ` WHERE ${where}`} ORDER BY ${order} ${g.limit()}`, { rows: order.includes("a.id") ? "ordered" : "skip", limited: true });
   },
   "結合の ORDER BY と LIMIT": (g, w) => {
     const q = (from: string, tail: string) => `SELECT a.id, b.id, ${g2} FROM ${from} ON b.a_id = a.id WHERE ${where} ORDER BY ${tail}`;
@@ -401,7 +435,7 @@ const SHAPES: Record<string, (g: Gen, w: World) => ReturnType<World["check"]>> =
     for (let i = 0; i < 4; i++) add(await w.write(`${into} VALUES (${100 + i}, 1, ${g.doc()})`, t));
     // どの行も SELECT が全部読む。LIMIT と OFFSET が落とす行も、WHERE では誤りになる。
     const cut = g.chance(0.7) ? ` ${g.limit()}` : "";
-    add(await w.write(`${into} SELECT id, ref, k, j, n FROM a WHERE ${asWritten(g.where(["a"], false, 2))} ORDER BY ${g.pick(["a.id", "a.n, a.id"])}${cut}`, t, cut !== ""));
+    add(await w.write(`${into} SELECT id, ref, k, j, n FROM a WHERE ${unindexed(asWritten(g.where(["a"], false, 2)))} ORDER BY ${g.pick(["a.id", "+a.n, a.id"])}${cut}`, t, cut !== ""));
     for (const { engine } of w.engines) await engine.run(`DROP TABLE ${t}`);
     for (const o of w.oracles) o.run(`DROP TABLE ${t}`);
     return seen;
@@ -424,8 +458,11 @@ const SHAPES: Record<string, (g: Gen, w: World) => ReturnType<World["check"]>> =
   },
 };
 
+/** 1 巡に何度も試す形。索引の境目と誤りの行と LIMIT が重なった文でだけ、D∞ の誤りが見える。 */
+const TIMES: Record<string, number> = { "索引だけで答える ORDER BY と LIMIT": 10 };
+
 describe("誤りは、式に届いた行についてだけ出る", () => {
-  it.each(seedRange(12))("乱数の文 (種 %i)", async (seed) => {
+  it.each(SEEDS)("seed %i", async (seed) => {
     const g = new Gen(new SeededRng(seed));
     const w = new World(seed);
     const seen = { failed: 0, mixed: 0, all: 0 };
@@ -435,12 +472,14 @@ describe("誤りは、式に届いた行についてだけ出る", () => {
       // 1 つの形だけを多く回すときは ONLY と ROUNDS を渡す。
       const shapes = Object.entries(SHAPES).filter(([name]) => name.includes(process.env.ONLY ?? ""));
       for (let round = 0; round < Number(process.env.ROUNDS ?? 6); round++)
-        for (const [name, shape] of shapes) {
-          const r = await shape(g, w).catch((e: Error) => void wrong.push(`${name}: ${e.message}`));
-          seen.all++;
-          if (r?.failed) seen.failed++;
-          if (r?.mixed) seen.mixed++;
-        }
+        for (const [name, shape] of shapes)
+          for (let time = 0; time < (TIMES[name] ?? 1); time++) {
+            const r = await shape(g, w).catch((e: Error) => void wrong.push(`${name}: ${e.message}`));
+            if (time > 0) continue;
+            seen.all++;
+            if (r?.failed) seen.failed++;
+            if (r?.mixed) seen.mixed++;
+          }
       expect(wrong, wrong.join("\n\n")).toEqual([]);
       // 誤りになる文とならない文の両方が出ていなければ、何も確かめていない。
       expect(seen.failed).toBeLessThan(seen.all * 0.8);

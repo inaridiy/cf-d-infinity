@@ -71,7 +71,10 @@ export interface RequestStep {
   readonly failed?: (error: unknown) => void;
   /** 段がやり直しになった。前の回の結果を捨てる。 */
   readonly restarted?: () => void;
-  /** 指定があれば、この段の文が取引を終えることを、実行する前にこの誤りで断る (D1 の batch)。 */
+  /**
+   * 指定があれば、この段の文が取引を終えることと、続いた keepsTransaction の段の始まりより前からある SAVEPOINT へ戻ることや
+   * 閉じることを、実行する前にこの誤りで断る (D1 の batch)。
+   */
   readonly keepsTransaction?: () => Error;
 }
 
@@ -318,6 +321,8 @@ export class SqlEngine {
     let at: Position = { step: 0, stmt: 0, paramOffset: 0 };
     let last: SqlQueryResult = { columns: [], rows: [] };
     let unit: Unit | null = null;
+    /** 続いた keepsTransaction の段が始まったときに、開いていた SAVEPOINT の数。 */
+    let outerSavepoints = 0;
     const next = () => {
       at = { step: at.step + 1, stmt: 0, paramOffset: 0 };
       last = { columns: [], rows: [] };
@@ -328,10 +333,11 @@ export class SqlEngine {
         next();
         continue;
       }
+      if (at.stmt === 0 && step.keepsTransaction && !steps[at.step - 1]?.keepsTransaction) outerSavepoints = this.savepoints.length;
       try {
         const { asts, params } = textOf(at.step);
         if (at.stmt < asts.length) {
-          if (step.keepsTransaction && endsTransaction(asts[at.stmt]!)) throw step.keepsTransaction();
+          if (step.keepsTransaction && this.leaves(asts[at.stmt]!, outerSavepoints)) throw step.keepsTransaction();
           if (!this.activeTxn || this.faults.retryOpenTransaction) unit ??= new Unit(at, this.connection, this.runtime, this.faults);
           await prefetch(at);
           const { result, paramCount } = await this.runStatement(asts[at.stmt]!, params, at.paramOffset, unit);
@@ -358,6 +364,21 @@ export class SqlEngine {
       step.succeeded?.({ ...last, rows: last.rows.map((r) => r.map(withoutSubtype)) });
       next();
     }
+  }
+
+  /** 取引を終えるか、外側の outer 個の SAVEPOINT のどれかへ戻るか、それを閉じる文か。 */
+  private leaves(ast: Ast, outer: number): boolean {
+    if (endsTransaction(ast)) return true;
+    const at = ast.type === "release_savepoint_stmt" ? ast : ast.type === "rollback_transaction_stmt" ? ast.savepoint : undefined;
+    if (!at) return false;
+    const idx = this.savepointIndex(at.savepoint.name as string);
+    return idx >= 0 && idx < outer;
+  }
+
+  /** その名前の SAVEPOINT のうち、最も内側のものの位置。なければ -1。 */
+  private savepointIndex(name: string): number {
+    const target = asciiFold(name);
+    return this.savepoints.findLastIndex((s) => s.foldedName === target);
   }
 
   private async runStatement(
@@ -512,14 +533,7 @@ export class SqlEngine {
           if (!this.activeTxn) {
             throw new SqlError(`no such savepoint: ${stmt.savepoint}`);
           }
-          const target = asciiFold(stmt.savepoint);
-          let idx = -1;
-          for (let i = this.savepoints.length - 1; i >= 0; i--) {
-            if (this.savepoints[i]!.foldedName === target) {
-              idx = i;
-              break;
-            }
-          }
+          const idx = this.savepointIndex(stmt.savepoint);
           if (idx < 0) throw new SqlError(`no such savepoint: ${stmt.savepoint}`);
           const sp = this.savepoints[idx]!;
           this.activeTxn.rollbackToSavepoint(sp.marker);
@@ -549,14 +563,7 @@ export class SqlEngine {
         if (!this.activeTxn) {
           throw new SqlError(`no such savepoint: ${stmt.name}`);
         }
-        const target = asciiFold(stmt.name);
-        let idx = -1;
-        for (let i = this.savepoints.length - 1; i >= 0; i--) {
-          if (this.savepoints[i]!.foldedName === target) {
-            idx = i;
-            break;
-          }
-        }
+        const idx = this.savepointIndex(stmt.name);
         if (idx < 0) throw new SqlError(`no such savepoint: ${stmt.name}`);
         // 失敗したときの扱いも COMMIT と同じで、取引は巻き戻って終わっている。
         if (idx === 0 && this.openedBySavepoint) await this.commit();

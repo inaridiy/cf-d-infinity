@@ -11,12 +11,14 @@
 // 1 度だけ作る。見積もりに依らない所は、SQLite と同じになる。
 //
 // 決める所はここだけで、使い方は 2 つある。
-// - RowwiseExprs: 1 度だけ作るものを、覚える節 (plan.ts の Shared) に挟む。行ごとに計画し直しても、作り直さない。
+// - RowwiseExprs: 1 度だけ作るものを、覚える節 (plan.ts の Shared) に挟む。行ごとに計画し直しても、作り直さない。最初の行を書く前に
+//   評価する計画 (対象の行を選ぶ計画、INSERT の供給元) も同じ CTE を読むなら、そこにも同じ節を挟む。どこにあっても、初めて評価した時に
+//   1 度だけ作られ、文の全部がその中身を読む。`WHERE 1 OR (SELECT … FROM c)` のように、書いてあるだけで評価されない所では作られない。
 // - valuesFixedBeforeWrites: どの副問い合わせも書く前の中身を見るなら、UPDATE の値は先に全部決めてよい。行ごとに走らせずに、対象の行を選ぶ
 //   計画の中で (非相関化した結合で) まとめて求められる。
 
 import { comparisonAffinity, exprAffinity, exprContainsSubquery, exprHasOuterRef, isNumericAffinity, mapChildExprs, mapExpr, someExpr, type BoundExpr } from "./expr-ir";
-import { evaluationOrder, LAZY_FUNCS, nullDecides } from "./expr";
+import { evaluatedAlways } from "./expr";
 import { planReachesOutside } from "./binder-scope";
 import { splitConjuncts } from "./optimizer-logical";
 import {
@@ -76,6 +78,7 @@ function selectOf(plan: LogicalPlan): { readonly from: LogicalPlan; readonly abo
   let window = false;
   let projected = false;
   let p = plan;
+  while (p.kind === "shared") p = p.input;
   for (;;) {
     if (p.kind === "compound" && !projected) return { arms: [p.left, p.right] };
     if (p.kind === "aggregate") aggregate = true;
@@ -276,30 +279,6 @@ function exprSeesWrites(e: BoundExpr, tables: Tables, first: boolean): boolean {
   return sees;
 }
 
-/** 式が評価されるときに、必ず評価される子。残りは、ほかの子の値によって飛ばされうる。 */
-function evaluatedAlways(e: BoundExpr): readonly BoundExpr[] {
-  switch (e.kind) {
-    case "case":
-      return [...(e.base ? [e.base] : []), e.whens[0]!.cond];
-    case "between":
-      return [e.expr, e.low];
-    case "in_list":
-      return [e.expr, ...e.list.slice(0, 1)];
-    case "binary": {
-      const [head, last] = evaluationOrder(e);
-      const runsBoth = e.op !== "AND" && e.op !== "OR" && (!nullDecides(e.op) || (head.kind === "literal" && head.value !== null));
-      return runsBoth ? [head, last] : [head];
-    }
-    case "func":
-      return LAZY_FUNCS.has(e.name) ? e.args.slice(0, 1) : e.args;
-    default: {
-      const all: BoundExpr[] = [];
-      mapChildExprs(e, (child) => (all.push(child), child));
-      return all;
-    }
-  }
-}
-
 /** 計画のどこか (副問い合わせの中も含む) で、表を読むか。 */
 const planReads = (plan: LogicalPlan, tables: Tables): boolean => somePlan(plan, (p) => p.kind === "scan" && tables.has(p.tableId));
 
@@ -346,8 +325,6 @@ function writtenTables(stmt: BoundDml): Tables {
  * ごとに計画し直すので、挟まないと、そのたびに作り直して、途中まで書かれた行を見る。
  */
 export class RowwiseExprs {
-  /** 最初の行を書く前に作っておく節。書く前に評価する部分も読む CTE は、そこで作られた時の中身のまま、行を書く間も読まれる。 */
-  readonly prepared: Shared[] = [];
   private tables: Tables | undefined;
   // 束縛器が CTE に付ける番号は 1 から増えるので、負の数はぶつからない。
   private key = 0;
@@ -358,11 +335,7 @@ export class RowwiseExprs {
   /** `SET (a, b) = (SELECT …)` の各列は同じ計画を持つ。1 度だけ直して、同じままにする。 */
   private readonly kept = new Map<LogicalPlan, LogicalPlan>();
 
-  /** `planValues`: UPDATE の値を、最初の行を書く前に全部決めるか。 */
-  constructor(
-    private readonly stmt: BoundDml,
-    private readonly planValues = false,
-  ) {}
+  constructor(private readonly stmt: BoundDml) {}
 
   set(assignments: readonly BoundAssignment[]): BoundAssignment[] {
     return assignments.map((a) => ({ ...a, expr: this.expr(a.expr, false) }));
@@ -381,6 +354,22 @@ export class RowwiseExprs {
     return returning ? { returning: { ...returning, exprs: returning.exprs.map((e) => this.expr(e, true)) } } : {};
   }
 
+  /** 最初の行を書く前に評価する計画。行を書きながら評価する式を、全部直した後に渡す: そこでも読む CTE を、同じ節で読ませる。 */
+  beforeWrites(plan: LogicalPlan): LogicalPlan {
+    if (this.keys.size === 0) return plan;
+    let out = this.kept.get(plan);
+    if (!out) {
+      const share = (p: LogicalPlan): LogicalPlan => {
+        const key = p.kind === "subquery_scan" && p.cte ? this.keys.get(p.cte) : undefined;
+        const q = mapInputs(p, share);
+        return key !== undefined && q.kind === "subquery_scan" ? { ...q, input: sharedNode(key, q.input) } : q;
+      };
+      out = mapPlanExprsAtDepth(share(plan), 0, (e) => mapExpr(e, (n) => ("query" in n ? { ...n, query: this.beforeWrites(n.query) } : n)));
+      this.kept.set(plan, out);
+    }
+    return out;
+  }
+
   /** `nested`: 相関のある副問い合わせの中にある式。 */
   private expr(expr: BoundExpr, returning: boolean, nested = false): BoundExpr {
     if (!exprContainsSubquery(expr)) return expr;
@@ -394,49 +383,49 @@ export class RowwiseExprs {
     });
   }
 
-  /** `perRow`: 行ごとに走る副問い合わせか。1 度しか走らないなら、ほかの場所と分け合うものだけを挟めばよい。 */
   private plan(plan: LogicalPlan, returning: boolean, perRow: boolean): LogicalPlan {
     let out = this.kept.get(plan);
     if (!out) {
-      const once = new Set([...builtOnce(plan)].filter((p) => perRow || (p.cte && p.cte.refs > 1 && materialized(p))));
-      const keep = (p: LogicalPlan): LogicalPlan => {
-        if (p.kind === "subquery_scan" && once.has(p)) return { ...p, input: this.once(p.input, p) };
-        if ("left" in p) return { ...p, left: keep(p.left), right: keep(p.right) };
-        return "input" in p ? { ...p, input: keep(p.input) } : p;
-      };
-      out = mapPlanExprsAtDepth(keep(plan), 0, (e) => this.expr(e, returning, true));
+      out = mapPlanExprsAtDepth(this.from(plan, perRow), 0, (e) => this.expr(e, returning, true));
       this.kept.set(plan, out);
     }
     return out;
+  }
+
+  /**
+   * FROM の導出表のうち、1 度だけ作るものを、覚える節に挟む。`perRow`: 行ごとに走る計画か。1 度しか走らないなら、ほかの場所と分け合う
+   * CTE だけを挟めばよい。1 度だけ作るものの中身は、1 度しか走らない計画で、そこからもほかの CTE を読む。
+   */
+  private from(plan: LogicalPlan, perRow: boolean): LogicalPlan {
+    const built = builtOnce(plan);
+    const keep = (p: LogicalPlan): LogicalPlan => {
+      if (p.kind !== "subquery_scan" || !built.has(p)) return mapInputs(p, keep);
+      const input = this.from(p.input, false);
+      return { ...p, input: perRow || (p.cte && p.cte.refs > 1 && materialized(p)) ? this.once(input, p) : input };
+    };
+    return keep(plan);
   }
 
   /** `from`: FROM の項の中身なら、その項。 */
   private once(input: LogicalPlan, from?: SubqueryScan): LogicalPlan {
     if (!planReads(input, (this.tables ??= writtenTables(this.stmt)))) return input;
     const cte = from && materialized(from) ? from.cte : undefined;
-    const shared = cte !== undefined && sharedByStatement(cte);
-    const keys = shared ? this.keys : this.returningKeys;
-    const known = cte && keys.get(cte);
-    const key = known ?? --this.key;
-    const node: Shared = { kind: "shared", key, input, always: true, ...(from ? { eager: true as const } : {}), schema: input.schema };
-    if (cte && known === undefined) {
-      keys.set(cte, key);
-      if (shared && this.readsBeforeWrites(cte)) this.prepared.push(node);
-    }
-    return node;
-  }
-
-  /** 文のうち、最初の行を書く前に評価する部分が、CTE を読むか。 */
-  private readsBeforeWrites(cte: CteUse): boolean {
-    const { stmt } = this;
-    const reads = (p: LogicalPlan) => p.kind === "subquery_scan" && p.cte === cte;
-    if (stmt.kind === "insert") return stmt.source !== undefined && somePlan(stmt.source, reads);
-    const plans = [stmt.targetPlan, ...(stmt.kind === "update" ? [stmt.from] : [])];
-    const exprs = [stmt.where, stmt.limit, stmt.offset, ...(stmt.orderBy ?? []).map((o) => o.expr)];
-    if (stmt.kind === "update" && this.planValues) exprs.push(...stmt.assignments.map((a) => a.expr));
-    return plans.some((p) => p && somePlan(p, reads)) || exprs.some((e) => e && someQuery(e, reads));
+    const keys = cte && sharedByStatement(cte) ? this.keys : this.returningKeys;
+    const key = (cte && keys.get(cte)) ?? --this.key;
+    if (cte) keys.set(cte, key);
+    return from ? sharedNode(key, input) : { ...sharedNode(key, input), eager: undefined };
   }
 }
+
+/** 読まれるのを待たずに、それを FROM に持つ副問い合わせを初めて評価する時に作る節。 */
+const sharedNode = (key: number, input: LogicalPlan): Shared => ({ kind: "shared", key, input, always: true, eager: true, schema: input.schema });
+
+/** FROM の入力の計画だけを写す (式は写さない)。 */
+const mapInputs = (p: LogicalPlan, f: (p: LogicalPlan) => LogicalPlan): LogicalPlan => {
+  if ("left" in p) return { ...p, left: f(p.left), right: f(p.right) };
+  const q = "input" in p ? { ...p, input: f(p.input) } : p;
+  return q.kind === "recursive" ? { ...q, arms: q.arms.map(f) } : q;
+};
 
 /** 副問い合わせの (複合なら最後の腕の) FROM に、表がそのまま並んでいるか。 */
 function readsDirectly(plan: LogicalPlan, tableId: number): boolean {
@@ -444,12 +433,6 @@ function readsDirectly(plan: LogicalPlan, tableId: number): boolean {
   if ("arms" in select) return readsDirectly(select.arms.at(-1)!, tableId);
   const visit = (p: LogicalPlan): boolean => (p.kind === "scan" ? p.tableId === tableId : p.kind !== "subquery_scan" && children(p).some(visit));
   return visit(select.from);
-}
-
-/** 計画の中 (式の中の副問い合わせは除く) の、読まれる前に作っておく節。 */
-export function eagerNodes(plan: LogicalPlan): Shared[] {
-  if (plan.kind === "shared") return plan.eager ? [plan] : [];
-  return children(plan).flatMap(eagerNodes);
 }
 
 function children(plan: LogicalPlan): LogicalPlan[] {

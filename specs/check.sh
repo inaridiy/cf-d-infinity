@@ -378,6 +378,7 @@ red "$q3b.qnt" q3b_red_keep_wish_of_retired noStaleWish
 red "$q3b.qnt" q3b_red_wish_does_not_arm alarmOnTime
 red "$q3b.qnt" q3b_red_alarm_stays_late alarmOnTime
 red "$q3b.qnt" q3b_red_resume_without_recover deadSplitRecovered
+red "$q3b.qnt" q3b_red_abort_not_counted noSpin
 red "$q3b.qnt" q3b_red_operator_retries_same_id operatorOnce
 red "$q3b.qnt" q3b_red_trigger_on_total_only noSplitBelowFloor
 red "$q3b.qnt" q3b_red_border_at_edge childrenSmaller

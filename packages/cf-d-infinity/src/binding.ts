@@ -25,6 +25,7 @@ import {
 /** Service Binding の向こうの接続 1 本 (DinfSqlSession の stub)。 */
 export interface DinfSessionStub {
   execute(stmt: WireStatement): Promise<Envelope<WireResult & { readonly inTransaction: boolean }>>;
+  batch(stmts: WireStatement[]): Promise<Envelope<WireResult[]>>;
   inTransaction(): Promise<boolean>;
   close(): Promise<void>;
   [Symbol.dispose]?(): void;
@@ -60,6 +61,7 @@ export function bindingExecutor(binding: DinfBinding): SqlExecutorLike {
       const session = await binding.openSession(opts);
       return {
         execute: async (stmt) => unwrap(await session.execute(stmt)),
+        batch: async (stmts) => unwrap(await session.batch([...stmts])),
         inTransaction: async () => session.inTransaction(),
         close: async () => {
           // DinfSqlSession は Workers JS RPC の RpcTarget なので、リモート close 後に

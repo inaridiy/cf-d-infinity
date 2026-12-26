@@ -10,6 +10,9 @@
 //   (rowid の表と WITHOUT ROWID)、TRIGGER のある表、採番する表、行の大きい表 (先読みの大きさの上限で、窓が途中で切れる)。
 // - 文: 鍵と一意索引での SELECT / UPDATE / DELETE (主キーや一意の列を書き換えるものを含む)、INSERT … VALUES (ON CONFLICT、
 //   OR REPLACE、OR IGNORE、複数行、RETURNING)、先読みしない形 (範囲、集約、INSERT … SELECT、changes()、SAVEPOINT、文面に 2 文)。
+// - 実行されない文: 条件 (Hrana の batch の condition) で飛ばされる文と、前の文の誤りで届かない文。先読みは、実行されるか分からない文の
+//   鍵も読む。その文が残してよいものは何も無い: 採番の位置を進めると、INT64_MAX に近い明示値を持つ文が、走らないまま以後の採番を
+//   全部失敗させる。
 // - 流し方: 誤りで止めて巻き戻す束 (D1 の batch)、誤りを受け取って続ける束 (Hrana の batch)、前の要求で開いた取引の中の束
 //   (取引が既に書いている)、取引で包まない束 (文ごとに確定する。先読みしない)。
 // - Region は 1 つと、表ごとに 2 つ + g/ + u/。
@@ -164,6 +167,22 @@ function statement(rng: SeededRng): Stmt {
   return rng.pick(shapes)();
 }
 
+/** 実行されない所にだけ置く文。走れば、以後の自動採番は残りの数個で尽きる。 */
+const NEVER: Stmt = ["INSERT INTO log (n, who, v) VALUES (9223372036854775805, 'never', 1), (NULL, 'never', 2)"];
+/** 束の文と、条件で飛ばすか。 */
+interface Placed {
+  readonly stmt: Stmt;
+  readonly skip: boolean;
+}
+/** 実行されない文を混ぜる。 */
+function withUnreached(rng: SeededRng, mode: Mode, stmts: readonly Stmt[]): Placed[] {
+  const placed = stmts.map((stmt) => ({ stmt, skip: false }));
+  if (rng.bool(0.4)) for (let n = rng.int(1, 4); n > 0; n--) placed.splice(rng.int(0, placed.length + 1), 0, { stmt: rng.bool(0.5) ? NEVER : statement(rng), skip: true });
+  // 誤りで止まる束の、止まった後の文。
+  if (mode === "stop" && rng.bool(0.3)) placed.push({ stmt: ["INSERT INTO a VALUES ('stop', NULL, NULL)"], skip: false }, { stmt: NEVER, skip: false });
+  return placed;
+}
+
 /** 束の流し方。 */
 type Mode = "stop" | "continue" | "open" | "auto";
 
@@ -205,9 +224,10 @@ function runSqlite(oracle: SqliteOracle, mode: Mode, stmts: readonly Stmt[]): Re
 }
 
 /** D∞ に束を流す。 */
-async function runDinf(engine: SqlEngine, mode: Mode, stmts: readonly Stmt[], rng: SeededRng): Promise<Result> {
+async function runDinf(engine: SqlEngine, mode: Mode, stmts: readonly Placed[], rng: SeededRng): Promise<Result> {
   const answers: string[] = [];
-  const step = ([sql, params = []]: Stmt): RequestStep => ({
+  const step = ({ stmt: [sql, params = []], skip }: Placed): RequestStep => ({
+    ...(skip ? { when: () => false } : {}),
     statement: () => ({ sql, params: params.map(value) }),
     succeeded: (r) => answers.push(text(r.rows, sql)),
     ...(mode === "stop" ? {} : { failed: (e: unknown) => void answers.push(`error: ${(e as Error).message}`) }),
@@ -239,7 +259,7 @@ async function run(seed: number, opts: { faults?: Faults; engine?: SqlEngineOpti
   const oracle = new SqliteOracle();
   const rng = new SeededRng(seed * 104_729 + 7);
   const violations: string[] = [];
-  const stats = { batches: 0, statements: 0, errors: 0, rpcs: 0 };
+  const stats = { batches: 0, statements: 0, errors: 0, rpcs: 0, unreached: 0 };
   try {
     const engine = new SqlEngine(c.client, opts.engine);
     for (const sql of [...DDL, ...LOAD]) {
@@ -250,10 +270,13 @@ async function run(seed: number, opts: { faults?: Faults; engine?: SqlEngineOpti
       const mode = rng.pick<Mode>(["stop", "stop", "continue", "continue", "open", "auto"]);
       let stmts = Array.from({ length: rng.int(2, rng.bool(0.2) ? 40 : 14) }, () => statement(rng));
       if (mode !== "auto") stmts = withSavepoint(rng, stmts);
+      const placed = withUnreached(rng, mode, stmts);
+      stmts = placed.flatMap((p) => (p.skip ? [] : [p.stmt]));
+      stats.unreached += placed.length - stmts.length;
       const want = runSqlite(oracle, mode, stmts);
       // 束を流す間の、Region への RPC の数 (束の後で表を読む分は数えない)。
       c.resetRpcStats();
-      const got = await c.run(runDinf(engine, mode, stmts, new SeededRng(seed * 31 + i)));
+      const got = await c.run(runDinf(engine, mode, placed, new SeededRng(seed * 31 + i)));
       for (const n of c.regionRpcCounts.values()) stats.rpcs += n;
       stats.batches++;
       stats.statements += stmts.length;
@@ -288,6 +311,7 @@ describe("束の先読みと、同じ束の中で書いてから読む文", () =
       expect(r.stats.statements).toBeGreaterThan(BATCHES * 4);
       // 誤りで止まる束も、誤りを越えて続く束も流れている。
       expect(r.stats.errors).toBeGreaterThan(5);
+      expect(r.stats.unreached).toBeGreaterThan(10);
     }, 120_000);
 
   it("先読みの RPC が失敗しても、答えも誤りも変わらない (先読みは捨てて、文は今までどおり読む)", async () => {
