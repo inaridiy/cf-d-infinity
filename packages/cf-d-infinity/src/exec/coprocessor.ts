@@ -54,6 +54,8 @@ import {
 import {
   aggInputExprs,
   collectColRefs,
+  exprContainsSubquery,
+  forEachChildExpr,
   createAggAccumulator,
   evalExprSync,
   passesSync,
@@ -810,6 +812,25 @@ function isExcluded(keys: readonly Uint8Array[], key: Uint8Array): boolean {
   return false;
 }
 
+/**
+ * 式 exprs が見る列 (今の行の列) のうち、`IS NULL` / `IS NOT NULL` の中にしか現れないもの。なければ undefined。
+ * 行の外に置いた値は必ず NULL でないので、そういう列の大きい値は読まなくてよい (呼ぶ側は、exprs がその行の列を見る式の全部で
+ * あることを確かめる)。副問い合わせを持つ式があれば、中から行のどの列を読むかが分からないので、何も返さない。
+ */
+export function nullnessOnly(exprs: readonly BoundExpr[]): ReadonlySet<number> | undefined {
+  if (exprs.some(exprContainsSubquery)) return undefined;
+  const byValue = new Set<number>();
+  const byNull = new Set<number>();
+  const visit = (e: BoundExpr): void => {
+    if (e.kind === "is_null" && e.expr.kind === "col" && (e.expr.outerDepth ?? 0) === 0) byNull.add(e.expr.index);
+    else if (e.kind === "col" && (e.outerDepth ?? 0) === 0) byValue.add(e.index);
+    else forEachChildExpr(e, visit);
+  };
+  exprs.forEach(visit);
+  const only = new Set([...byNull].filter((i) => !byValue.has(i)));
+  return only.size ? only : undefined;
+}
+
 export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   store: SyncMvccReadable,
   readSpans: readonly KeySpan[],
@@ -869,6 +890,8 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   let maxStreamRows = batchLimit;
   if (!isBlocking && remainingLimit !== undefined) maxStreamRows = Math.min(maxStreamRows, remainingLimit);
 
+  // 射影のある走査では、取り出した列を見る式は条件と射影だけ。その中で「NULL かどうか」しか見られない列は、大きい値を読まない。
+  const nullOnly = plan.scanKind === "table" && plan.project ? nullnessOnly([...(plan.filter ? [plan.filter] : []), ...plan.project]) : undefined;
   // WHERE フィルタが参照する出力スロットだけを先に水和し、落ちた行の非参照 TOAST 列は一切読まない (P1-2(c))。
   let filterOutIndices: number[] | null = null;
   if (plan.scanKind === "table" && plan.filter && plan.outputSlots.length > 0) {
@@ -930,6 +953,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
               plan.outputSlots,
               filterOutIndices,
               (partial) => passesFilter(plan.filter!, partial, evalCtx),
+              nullOnly,
             );
             // 行を持つ Region は、そのチャンクも持つ (境目は行とチャンクの間に置かれない)。無いのは壊れているとき。
             if (res === null) {
@@ -941,7 +965,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
             }
             scanned = res.row;
           } else {
-            const decoded = decodeTableRowSlotsSync(store, readTs, entry.key, entry.value, plan.table, plan.outputSlots);
+            const decoded = decodeTableRowSlotsSync(store, readTs, entry.key, entry.value, plan.table, plan.outputSlots, nullOnly);
             if (decoded === null) {
               throw new ConflictError("TOAST overflow chunk missing on the region that holds its row");
             }

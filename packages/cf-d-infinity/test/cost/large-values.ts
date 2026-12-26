@@ -177,6 +177,34 @@ function statements(s: ReturnType<typeof schema>, count: number): LargeStmt[] {
     () => ({ shape: "scan-small", sql: "SELECT count(*), sum(g) FROM doc WHERE note LIKE 'note 1%'" }),
     () => ({ shape: "join-small", sql: `SELECT r.id, d.title FROM ref r JOIN doc d ON d.id = r.doc WHERE r.g = ${big()} ORDER BY r.id`, ordered: true }),
     () => ({ shape: "null-check", sql: `SELECT id, extra IS NULL FROM doc WHERE g = ${big()} ORDER BY id`, ordered: true, need: undefined }),
+    // 大きい列が NULL かどうかだけを見る文。値は読まない (行の中の印で決まる)。
+    () => ({ shape: "null-order", sql: `SELECT id FROM doc WHERE g = ${rng.pick([2, 3])} ORDER BY extra IS NULL, id`, ordered: true }),
+    () => ({ shape: "null-scan", sql: "SELECT id, extra IS NOT NULL FROM doc WHERE note LIKE 'note 2%' ORDER BY id", ordered: true }),
+    () => {
+      const g = rng.pick([2, 3]);
+      // 片方の大きい列は NULL かどうかだけ、もう片方は値を読む。
+      return { shape: "null-filter-body", sql: `SELECT id, body FROM doc WHERE g = ${g} AND extra IS NOT NULL ORDER BY id`, ordered: true, need: `SELECT length(body) FROM doc WHERE g = ${g} AND extra IS NOT NULL` };
+    },
+    () => {
+      const g = rng.pick([2, 3]);
+      // NULL かどうかと、値の両方を見る。値を読む。
+      return {
+        shape: "null-and-value",
+        sql: `SELECT id, extra IS NULL, CASE WHEN extra IS NULL THEN -1 ELSE length(extra) END, length(coalesce(extra, x'00')) FROM doc WHERE g = ${g} ORDER BY id`,
+        ordered: true,
+        need: `SELECT length(extra) FROM doc WHERE g = ${g}`,
+      };
+    },
+    () => {
+      const g = rng.pick([2, 3]);
+      // 大きい列そのものに条件があり、別の大きい列を答えに出す。条件の列を先に読み、合った行だけ、答えの列を読む。
+      return {
+        shape: "filter-large-select-large",
+        sql: `SELECT id, body FROM doc WHERE g = ${g} AND length(extra) > ${150 * KIB} ORDER BY id`,
+        ordered: true,
+        need: `SELECT length(extra) FROM doc WHERE g = ${g} UNION ALL SELECT length(body) FROM doc WHERE g = ${g} AND length(extra) > ${150 * KIB}`,
+      };
+    },
     // 大きい列を読む文。
     () => {
       const key = one(any());
@@ -273,9 +301,9 @@ const receivedBudget = (answer: number) => Math.floor(answer * 1.5) + 64 * KIB;
 
 /** 文の形から、費用の原因の分類。 */
 const ROOT_CAUSE: Record<string, string> = {
-  "filter-small-body": "filter-after-hydration",
   "top-small-body": "top-n-after-hydration",
-  "null-check": "is-null-reads-value",
+  "null-and-value": "value-evaluated-on-worker",
+  "filter-large-select-large": "large-filter-one-wave",
   "group-length": "value-evaluated-on-worker",
   "agg-body": "value-evaluated-on-worker",
   "filter-on-body": "value-evaluated-on-worker",
@@ -296,21 +324,20 @@ function causeOf(shape: string, kind: LargeKind, m: Measure): string {
  * 直していない原因と、その原因で出る検出の種類。再現は test/open/large-value-costs.test.ts。ここにある (原因, 種類) の検出は、
  * 試験を落とさない。同じ形でも、ここにない種類の検出 (たとえば往復) と、答えの違いは、いつも落とす。
  *
- * どれも「索引で行のキーを引いてから、Worker が行を点読取で読む」道 (索引引き、書ける取引の中の鍵の読取) で起きる。Region が
- * 表を走査する道では起きない: Region は、条件に要る列だけを先に取り出し、答えに要る列だけを返す。
+ * 上の 3 つは「索引で行のキーを引いてから、Worker が行を点読取で読む」道 (索引引き、書ける取引の中の鍵の読取) で起きる。Region が
+ * 表を走査する道では起きない: Region は、答えに要る列だけを返す。
+ *
+ * 直したもの (再現は test/large-value-reads.test.ts): 小さい列の条件で落ちる行の大きい値を読まない (条件の読む列を先に取り出す)、
+ * `大きい列 IS NULL` のために値を読まない (行の中の印で決める)。
  */
 export const KNOWN_LARGE: Record<string, { readonly kinds: readonly LargeKind[]; readonly what: string }> = {
-  "filter-after-hydration": {
-    kinds: ["chunks-over", "received-over", "trips-over"],
-    what: "小さい列の条件で落ちる行の大きい値も読む。Worker は、答えに出す列を全部取り出してから、残りの条件を当てる",
-  },
   "top-n-after-hydration": {
     kinds: ["chunks-over", "received-over"],
     what: "小さい列の順の上位 n 件に、候補の全部の行の大きい値を読む。値を取り出すのが、上位 n 件を決める前",
   },
-  "is-null-reads-value": {
-    kinds: ["chunks-unselected", "received-over"],
-    what: "`大きい列 IS NULL` のために、値を読む。行の中の印 (値の置き場所を指すもの) だけで決まる",
+  "large-filter-one-wave": {
+    kinds: ["chunks-over", "received-over"],
+    what: "大きい列そのものに条件があり、別の大きい列を答えに出す文は、条件で落ちる行の答えの列も読む。分けて読めば減るが、行の束ごとに往復が 1 つ増えるので、往復を増やさないほうを選んだ (codec/toast.ts の decodeMatchingTableRowsAsync)",
   },
   "value-evaluated-on-worker": {
     kinds: ["received-over"],

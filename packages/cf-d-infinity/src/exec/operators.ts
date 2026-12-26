@@ -24,7 +24,7 @@ import {
 } from "../batch";
 import { encodeDataKeyForUniquePayload, encodeUniquePointKey, indexKeyHeader, keyFollowOf, sharesRowSpace, solePointKey } from "../codec/index-entry";
 import { decodeRawRow } from "../codec/row";
-import { decodeTableRowsBatchAsync, estimateHydratedRowBytes, TOAST_ROW_THRESHOLD_BYTES, toastHydrationBudget } from "../codec/toast";
+import { decodeMatchingTableRowsAsync, estimateHydratedRowBytes, TOAST_ROW_THRESHOLD_BYTES, toastHydrationBudget } from "../codec/toast";
 import {
   compareBytes,
   concatBytes,
@@ -60,6 +60,7 @@ import {
   evalExprAsync,
   evalLimit,
   evalExprSync,
+  collectColRefs,
   exprContainsSubquery,
   exprHasOuterRef,
   passes,
@@ -86,6 +87,7 @@ import {
   estimateRowBytes,
   filterBatchSync,
   matchesDataHeader,
+  nullnessOnly,
   projectBatchSync,
 } from "./coprocessor";
 import { FtsScanOperator } from "./fts-scan";
@@ -189,6 +191,7 @@ export async function collectPlanRows(
   /** 大き過ぎる時の誤りで、何が大きいかを言う語。 */
   what = "materialized result",
 ): Promise<SqlValue[][]> {
+  markNullnessOnly(plan);
   const op = buildOperator(plan, rt);
   await op.open();
   const out: SqlValue[][] = [];
@@ -316,6 +319,59 @@ function prefixFollow(table: TableSchema, index: IndexSchema, fixedCols: number 
   return (fixedCols ?? 0) >= 1 && !rt.optOptions?.disableOptimizations ? keyFollowOf(table, index) : undefined;
 }
 
+/**
+ * 行を取り出すときに当てる条件 (decodeMatchingTableRowsAsync の keep)。条件が読む出力の位置だけを、先に取り出させる。
+ * 副問い合わせを持つ条件は、中からこの行のどの列を読むかがここからは分からないので、全部の列を先に取り出す。
+ */
+function keepOf(filter: BoundExpr | undefined, width: number, ctx: EvalContext) {
+  if (!filter) return undefined;
+  const refs = new Set<number>();
+  if (exprContainsSubquery(filter)) for (let i = 0; i < width; i++) refs.add(i);
+  else collectColRefs(filter, refs);
+  return { indices: [...refs], passes: (row: SqlValue[]) => passes(filter, row, ctx) };
+}
+
+/**
+ * Worker が行を取り出す走査ごとの、文が「NULL かどうか」しか見ない出力の位置 (markNullnessOnly が印を付ける)。その列の大きい値は
+ * 読まない: 行の外に置いた値は必ず NULL でないので、行の中の印だけで決まる。
+ */
+const NULL_ONLY = new WeakMap<PhysicalPlan, ReadonlySet<number>>();
+
+/**
+ * 計画の根から、条件・並べ替え・上位 n 件・LIMIT・射影だけを通って着く走査に、「NULL かどうか」しか見られない列の印を付ける。
+ *
+ * 走査の出力の列を見る式は、走査の残りの条件と、走査から最初の射影までの間の節の式で全部である (射影より上は、射影の結果しか
+ * 見ない)。その全部で、列が `IS NULL` / `IS NOT NULL` の中にしか現れなければ、値は要らない。射影がない (列をそのまま返す)、
+ * 式が副問い合わせを持つ、間にほかの節 (結合、集約、DISTINCT) がある、のどれかなら、何も印を付けない。
+ */
+function markNullnessOnly(root: PhysicalPlan) {
+  const above: PhysicalPlan[] = [];
+  let scan: PhysicalPlan | undefined;
+  for (let p = root; ; ) {
+    if (p.kind === "table_scan" || p.kind === "index_lookup") {
+      scan = p;
+      break;
+    }
+    above.push(p);
+    if (p.kind === "coprocessor_scan") p = p.fallbackPlan;
+    else if (p.kind === "filter" || p.kind === "project" || p.kind === "sort" || p.kind === "top_n" || p.kind === "limit") p = p.input;
+    else return;
+  }
+  const exprs: BoundExpr[] = scan.residualFilter ? [scan.residualFilter] : [];
+  let projected = false;
+  for (let i = above.length - 1; i >= 0 && !projected; i--) {
+    const p = above[i]!;
+    if (p.kind === "filter") exprs.push(p.predicate);
+    else if (p.kind === "sort" || p.kind === "top_n") exprs.push(...p.orderBy.map((o) => o.expr));
+    else if (p.kind === "project") {
+      exprs.push(...p.exprs);
+      projected = true;
+    }
+  }
+  const only = projected ? nullnessOnly(exprs) : undefined;
+  if (only) NULL_ONLY.set(scan, only);
+}
+
 /** 点読取で読んだ、存在するキーの項目。 */
 async function* pointEntries(txn: TxnHandle, keys: readonly Uint8Array[], follow?: KeyFollow): AsyncGenerator<KvEntry> {
   const values = await txn.batchGet(keys, follow ? { follow } : undefined);
@@ -380,18 +436,14 @@ class TableScanOperator implements BatchOperator {
         rawEntries.push(entry);
       }
       if (rawEntries.length === 0) break;
-      const decodedBatch = await decodeTableRowsBatchAsync(
-        this.rt.txn,
-        this.plan.table,
-        rawEntries,
-        this.plan.outputSlots,
-        { maxBatchBytes: budget },
-      );
+      // 残りの条件が読む列だけを先に取り出し、条件に合った行だけ、ほかの大きい値を読む。
+      const decodedBatch = await decodeMatchingTableRowsAsync(this.rt.txn, this.plan.table, rawEntries, this.plan.outputSlots, {
+        maxBatchBytes: budget,
+        nullOnly: NULL_ONLY.get(this.plan),
+        keep: keepOf(this.plan.residualFilter, this.plan.outputSlots.length, this.ctx),
+      });
       batchBytes += estBytes;
-      for (const decoded of decodedBatch) {
-        if (this.plan.residualFilter && !(await passes(this.plan.residualFilter, decoded, this.ctx))) continue;
-        rows.push(decoded);
-      }
+      for (const decoded of decodedBatch) rows.push(decoded);
     }
     if (rows.length === 0) return null;
     return fromRows(rows);
@@ -699,18 +751,14 @@ class IndexLookupOperator implements BatchOperator {
         take++;
       }
       const sub = this.pendingPairs.splice(0, take);
-      const decodedBatch = await decodeTableRowsBatchAsync(
-        this.rt.txn,
-        this.plan.table,
-        sub,
-        this.plan.outputSlots,
-        { maxBatchBytes: budget },
-      );
+      // 残りの条件が読む列だけを先に取り出し、条件に合った行だけ、ほかの大きい値を読む。
+      const decodedBatch = await decodeMatchingTableRowsAsync(this.rt.txn, this.plan.table, sub, this.plan.outputSlots, {
+        maxBatchBytes: budget,
+        nullOnly: NULL_ONLY.get(this.plan),
+        keep: keepOf(this.plan.residualFilter, this.plan.outputSlots.length, this.ctx),
+      });
       emittedBytes += chunkBytes;
-      for (const decoded of decodedBatch) {
-        if (this.plan.residualFilter && !(await passes(this.plan.residualFilter, decoded, this.ctx))) continue;
-        rows.push(decoded);
-      }
+      for (const decoded of decodedBatch) rows.push(decoded);
     }
     if (rows.length === 0) return null;
     return fromRows(rows);
@@ -1158,6 +1206,10 @@ class IndexLookupJoinOperator implements BatchOperator {
     const f = this.plan.rightResidualFilter;
     return !f || (this.rightFilterHasSub ? passes(f, row, this.ctx) : passesSync(f, row, this.ctx));
   }
+  /** 右の行を取り出すときの条件。条件の読む列を先に取り出し、合った行だけ、ほかの大きい値を読む。 */
+  private get rightKeep() {
+    return keepOf(this.plan.rightResidualFilter, this.plan.target.outputSlots.length, this.ctx);
+  }
 
   private async *fetchDataRowsInChunks(keys: AsyncIterable<Uint8Array> | readonly Uint8Array[]): AsyncGenerator<SqlValue[]> {
     const { table, outputSlots } = this.plan.target;
@@ -1188,12 +1240,7 @@ class IndexLookupJoinOperator implements BatchOperator {
           sum += b;
           end++;
         }
-        const decodedBatch = await decodeTableRowsBatchAsync(self.rt.txn, table, pairs.slice(at, end), outputSlots, {
-          maxBatchBytes: budget,
-        });
-        for (const decoded of decodedBatch) {
-          if (await self.passesRightFilter(decoded)) yield decoded;
-        }
+        yield* await decodeMatchingTableRowsAsync(self.rt.txn, table, pairs.slice(at, end), outputSlots, { maxBatchBytes: budget, keep: self.rightKeep });
         at = end;
       }
     };
@@ -1292,8 +1339,12 @@ class IndexLookupJoinOperator implements BatchOperator {
         // 取引の書いた行。条件は、Region に任せたものも含めて、ここで当てる。
         const mine = index
           ? own.puts.map((entry) => decodeIndexCoveringRow(entry.value, index, coveringMap!))
-          : await decodeTableRowsBatchAsync(this.rt.txn, table, [...own.puts], outputSlots, { maxBatchBytes: toastHydrationBudget(this.maxBytes) });
-        for (const row of mine) if (await this.passesRightFilter(row)) yield row;
+          : null;
+        if (mine) {
+          for (const row of mine) if (await this.passesRightFilter(row)) yield row;
+        } else {
+          yield* await decodeMatchingTableRowsAsync(this.rt.txn, table, [...own.puts], outputSlots, { maxBatchBytes: toastHydrationBudget(this.maxBytes), keep: this.rightKeep });
+        }
         return;
       }
       const scanBudget = toastHydrationBudget(this.maxBytes);
@@ -1308,19 +1359,13 @@ class IndexLookupJoinOperator implements BatchOperator {
             pendingBytes += estimateHydratedRowBytes(table, decodeRawRow(entry.value), entry.value.byteLength, outputSlots);
             pendingEntries.push(entry);
             if (pendingEntries.length >= DEFAULT_BATCH_SIZE || pendingBytes >= scanBudget) {
-              const batch = await decodeTableRowsBatchAsync(this.rt.txn, table, pendingEntries.splice(0), outputSlots, {
-                maxBatchBytes: scanBudget,
-              });
+              yield* await decodeMatchingTableRowsAsync(this.rt.txn, table, pendingEntries.splice(0), outputSlots, { maxBatchBytes: scanBudget, keep: this.rightKeep });
               pendingBytes = 0;
-              for (const decoded of batch) if (await this.passesRightFilter(decoded)) yield decoded;
             }
           }
         }
         if (pendingEntries.length > 0) {
-          const batch = await decodeTableRowsBatchAsync(this.rt.txn, table, pendingEntries, outputSlots, {
-            maxBatchBytes: scanBudget,
-          });
-          for (const decoded of batch) if (await this.passesRightFilter(decoded)) yield decoded;
+          yield* await decodeMatchingTableRowsAsync(this.rt.txn, table, pendingEntries, outputSlots, { maxBatchBytes: scanBudget, keep: this.rightKeep });
         }
       }
       return;

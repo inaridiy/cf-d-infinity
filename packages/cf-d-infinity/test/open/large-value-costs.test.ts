@@ -4,9 +4,9 @@
 // どれも、望む費用を表明している (今は落ちる)。行の外に置いた値 (TOAST) のチャンクは 1 つ 512 KiB まで、列の値が 64 KiB を
 // 超えると行の外に出る。
 //
-// 1〜5 は「索引で行のキーを引いてから、Worker が行を点読取で読む」道で起きる (索引引きと、書ける取引の中の鍵の読取)。Region が表を
-// 走査する道は、条件に要る列だけを先に取り出し、答えに要る列だけを返すので、起きない。
-// 6 は Region の走査、7 は取引の写しの大きさの上限 (64 KiB) による。
+// 上の 3 つは「索引で行のキーを引いてから、Worker が行を点読取で読む」道で起きる (索引引きと、書ける取引の中の鍵の読取)。Region が
+// 表を走査する道は、答えに要る列だけを返すので、起きない。あとは Region の走査と、取引の写しの大きさの上限 (64 KiB) による。
+// 直したものは test/large-value-reads.test.ts にある。
 //
 //   OPEN=1 npx vitest run test/open/large-value-costs.test.ts
 
@@ -48,25 +48,11 @@ describe("大きい値を持つ表の、要る分を超える読取", () => {
     return m;
   };
 
-  it("filter-after-hydration: 小さい列の条件で落ちる行の、大きい値は読まない", async () => {
-    // 4 行のうち、条件に合うのは 1 行。今は 4 行の body を読んでから、note の条件を当てる (チャンク 4、受け取る量 400 KiB)。
-    const m = await cost("SELECT id, body FROM doc WHERE g = 1 AND note = 'n2'");
-    expect(m.chunks).toBe(1);
-    expect(m.received).toBeLessThan(200 * KIB);
-  });
-
   it("top-n-after-hydration: 小さい列の順の上位 1 件は、その 1 行の大きい値だけを読む", async () => {
     // 今は、候補の 4 行の body を読んでから、上位 1 件を決める。
     const m = await cost("SELECT id, body FROM doc WHERE g = 1 ORDER BY title DESC LIMIT 1");
     expect(m.chunks).toBe(1);
     expect(m.received).toBeLessThan(200 * KIB);
-  });
-
-  it("is-null-reads-value: 大きい列が NULL かどうかは、値を読まずに決まる", async () => {
-    // 行の中には、値の置き場所を指す印がある。今は、extra の値 (200 KiB が 2 つ) を読んでから IS NULL を評価する。
-    const m = await cost("SELECT id, extra IS NULL FROM doc WHERE g = 1 ORDER BY id");
-    expect(m.chunks).toBe(0);
-    expect(m.received).toBeLessThan(64 * KIB);
   });
 
   it("value-evaluated-on-worker: 大きい値の式の答えが小さければ、受け取る量も小さい", async () => {

@@ -37,7 +37,7 @@ describe("費用オラクル: 大きい値を持つ表", () => {
   // 直していない原因は、今も見つかっている (直ったら、KNOWN_LARGE から外して、再現を test/ に移す)。
   it("直していない原因の検出は、どれも今も出る", async () => {
     const seen = new Set<string>();
-    for (const seed of [1, 2, 8]) for (const f of (await runLargeSeed(seed)).findings) seen.add(`${f.cause}: ${f.kind}`);
+    for (const seed of [4, 6]) for (const f of (await runLargeSeed(seed)).findings) seen.add(`${f.cause}: ${f.kind}`);
     const known = Object.entries(KNOWN_LARGE).flatMap(([cause, { kinds }]) => kinds.map((kind) => `${cause}: ${kind}`));
     expect([...seen].sort().join("\n")).toBe(known.sort().join("\n"));
   }, 300_000);

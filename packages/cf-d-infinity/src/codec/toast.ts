@@ -231,6 +231,12 @@ export function assembleToastValue(ptr: ToastPointer, chunks: readonly Uint8Arra
   return ptr.tag === "toast_text" ? { tag: "text", value: utf8Decoder.decode(raw) } : { tag: "blob", value: raw };
 }
 
+/**
+ * 値を読まずに済ませる大きい値の代わりに入れる、NULL でない値。その列を「NULL かどうか」でしか見ない文 (呼ぶ側が計画から確かめる)
+ * だけが受け取るので、中身は使われない。
+ */
+const NOT_NULL_MARK: SqlValue = { tag: "blob", value: new Uint8Array(0) };
+
 /** 同期読取面 (RegionDO Coprocessor / Tier-2 MPP) 上で `ToastPointer` 1 件を水和する。欠損時は null。 */
 export function hydrateToastPointerSync(
   store: SyncMvccReadable,
@@ -258,6 +264,8 @@ export function decodeTableRowSlotsSync(
   entryValue: Uint8Array,
   table: TableSchema,
   outputSlots: readonly number[],
+  /** 出力の位置のうち、文が「NULL かどうか」しか見ないもの (DecodeRowsOptions.nullOnly と同じ)。値を読まない。 */
+  nullOnly?: ReadonlySet<number>,
 ): SqlValue[] | null {
   if (outputSlots.length === 0) return [];
   const stored = storedSlotsFor(table, outputSlots);
@@ -271,6 +279,10 @@ export function decodeTableRowSlotsSync(
     const v = rawSlotValueOrDefault(table, raw, outputSlots[i]!);
     if (!isToastPointer(v)) {
       out[i] = v;
+      continue;
+    }
+    if (nullOnly?.has(i)) {
+      out[i] = NOT_NULL_MARK;
       continue;
     }
     const hydrated = hydrateToastPointerSync(store, readTs, rowKey, v);
@@ -294,6 +306,7 @@ export function decodeTableRowSlotsFilteredSync(
   outputSlots: readonly number[],
   filterOutIndices: readonly number[],
   passes: (partialRow: SqlValue[]) => boolean,
+  nullOnly?: ReadonlySet<number>,
 ): { readonly matched: false } | { readonly matched: true; readonly row: SqlValue[] } | null {
   if (outputSlots.length === 0) return passes([]) ? { matched: true, row: [] } : { matched: false };
   if (storedSlotsFor(table, outputSlots) !== outputSlots) {
@@ -313,6 +326,7 @@ export function decodeTableRowSlotsFilteredSync(
   const resolveSlot = (outIdx: number): { ok: true; value: SqlValue } | { ok: false } => {
     const v = rawSlotValueOrDefault(table, raw, outputSlots[outIdx]!);
     if (!isToastPointer(v)) return { ok: true, value: v };
+    if (nullOnly?.has(outIdx)) return { ok: true, value: NOT_NULL_MARK };
     const hydrated = hydrateToastPointerSync(store, readTs, rowKey, v);
     if (hydrated === null) return { ok: false };
     return { ok: true, value: hydrated };
@@ -408,6 +422,15 @@ export async function hydrateRawRowAsync(
   return out;
 }
 
+export interface DecodeRowsOptions {
+  readonly maxBatchBytes?: number;
+  /**
+   * 出力の位置のうち、文が「NULL かどうか」しか見ないもの。行の外に置いた値は必ず NULL でないので、行の中の印 (置き場所を指す
+   * もの) だけで決まる。チャンクを読まずに、NULL でない値を入れる。
+   */
+  readonly nullOnly?: ReadonlySet<number>;
+}
+
 /**
  * 複数行の `outputSlots` を 1 回あたり `maxBatchBytes` 以下の `txn.batchGet(..., { recordReadSpan: false })` に束ねて水和・復号する。
  * `outputSlots` 内に TOAST ポインタが無ければ RPC 0 回で完了する。
@@ -417,56 +440,114 @@ export async function decodeTableRowsBatchAsync(
   table: TableSchema,
   rows: readonly { readonly key: Uint8Array; readonly value: Uint8Array }[],
   outputSlots: readonly number[],
-  opts: { readonly maxBatchBytes?: number } = {},
+  opts: DecodeRowsOptions = {},
+): Promise<SqlValue[][]> {
+  return decodeMatchingTableRowsAsync(txn, table, rows, outputSlots, opts);
+}
+
+/**
+ * 複数行を水和・復号し、条件 keep に合う行だけを返す (順は変えない)。keep を省けば、全部の行を返す。
+ *
+ * 不変条件: 行の外に置いた値のチャンクは、その値を使うと決まってから読む。条件が読む列 (keep.indices。出力の位置) だけを先に
+ * 水和して条件を当て、残った行だけ、ほかの列を水和する。条件で落ちる行の大きい値は読まない (Region の走査の
+ * decodeTableRowSlotsFilteredSync と同じ)。
+ *
+ * 往復は増やさない: 大きい値のない行では、RPC を送らない。条件の読む列に大きい値がなければ、チャンクを読むのは残った行の
+ * 1 回だけ。条件の読む列にも、ほかの列にも大きい値があるときは、2 回に分けずに、今までどおり全部を 1 回で読む: 分ければ
+ * 落ちた行の値は読まないが、行の束ごとに往復が 1 つ増える (大きい列そのものに条件がある文で測ると、1.5 MiB の条件の列と
+ * 7.5 MiB の答えの列を読む文が 5 往復から 8 往復になり、条件で行が落ちる文でも、3 往復が 4 往復になって、読む量は 2 割減るだけ)。
+ */
+export async function decodeMatchingTableRowsAsync(
+  txn: TxnHandle,
+  table: TableSchema,
+  rows: readonly { readonly key: Uint8Array; readonly value: Uint8Array }[],
+  outputSlots: readonly number[],
+  opts: DecodeRowsOptions & {
+    readonly keep?: { readonly indices: readonly number[]; readonly passes: (row: SqlValue[]) => boolean | Promise<boolean> };
+  } = {},
 ): Promise<SqlValue[][]> {
   if (rows.length === 0) return [];
-  if (outputSlots.length === 0) return rows.map(() => []);
+  const { keep, nullOnly } = opts;
+  const select = async (decoded: SqlValue[][]) => {
+    if (!keep) return decoded;
+    const out: SqlValue[][] = [];
+    for (const row of decoded) if (await keep.passes(row)) out.push(row);
+    return out;
+  };
+  if (outputSlots.length === 0) return select(rows.map(() => []));
   const stored = storedSlotsFor(table, outputSlots);
   if (stored !== outputSlots) {
-    const decoded = await decodeTableRowsBatchAsync(txn, table, rows, stored, opts);
-    return decoded.map((values) => projectOutputSlots(table, stored, values, outputSlots));
+    // VIRTUAL 列を含む行は、元になる列を全部取り出してから計算する (条件の読む列だけを先に、とはしない)。
+    const decoded = await decodeMatchingTableRowsAsync(txn, table, rows, stored, { maxBatchBytes: opts.maxBatchBytes });
+    return select(decoded.map((values) => projectOutputSlots(table, stored, values, outputSlots)));
   }
-  const decodedRows: RawRowValue[][] = new Array(rows.length);
-  const refs: { readonly rowIdx: number; readonly outIdx: number; readonly ptr: ToastPointer; readonly offset: number }[] = [];
-  const chunkKeys: Uint8Array[] = [];
-  const chunkSizes: number[] = [];
-
+  interface Ref {
+    readonly rowIdx: number;
+    readonly outIdx: number;
+    readonly ptr: ToastPointer;
+  }
+  const decodedRows: SqlValue[][] = new Array(rows.length);
+  /** まだ読んでいない大きい値。条件が読む列のものと、ほかの列のもの。 */
+  const first: Ref[] = [];
+  const rest: Ref[] = [];
+  const early = keep ? new Set(keep.indices) : null;
   for (let r = 0; r < rows.length; r++) {
-    const { key, value } = rows[r]!;
-    const raw = decodeRawRow(value);
-    const projected: RawRowValue[] = new Array(outputSlots.length);
+    const raw = decodeRawRow(rows[r]!.value);
+    const projected: SqlValue[] = new Array(outputSlots.length);
     for (let i = 0; i < outputSlots.length; i++) {
       const v = rawSlotValueOrDefault(table, raw, outputSlots[i]!);
-      projected[i] = v;
-      if (isToastPointer(v)) {
-        refs.push({ rowIdx: r, outIdx: i, ptr: v, offset: chunkKeys.length });
-        let rem = v.byteLen;
-        for (let c = 0; c < v.chunkCount; c++) {
-          chunkKeys.push(encodeOverflowChunkKey(key, v.blobId, c));
-          const sz = Math.min(TOAST_CHUNK_BYTES, Math.max(0, rem));
-          chunkSizes.push(sz);
-          rem -= sz;
-        }
+      if (!isToastPointer(v)) projected[i] = v;
+      else if (nullOnly?.has(i)) projected[i] = NOT_NULL_MARK;
+      else {
+        // 読むまでは NULL を置いておく。条件は、この位置を読まない。
+        projected[i] = null;
+        (early === null || early.has(i) ? first : rest).push({ rowIdx: r, outIdx: i, ptr: v });
       }
     }
     decodedRows[r] = projected;
   }
-
-  if (refs.length === 0) return decodedRows as SqlValue[][];
-  const got = await batchGetChunksBudgeted(
-    txn,
-    chunkKeys,
-    chunkSizes,
-    opts.maxBatchBytes ?? DEFAULT_TOAST_HYDRATION_BATCH_BYTES,
-  );
-  for (const { rowIdx, outIdx, ptr, offset } of refs) {
-    const chunks: Uint8Array[] = new Array(ptr.chunkCount);
-    for (let c = 0; c < ptr.chunkCount; c++) {
-      const ch = got[offset + c];
-      if (!ch) throw new Error(`missing TOAST overflow chunk ${c} for table ${table.tableId}`);
-      chunks[c] = ch;
+  const hydrate = async (refs: readonly Ref[]) => {
+    if (refs.length === 0) return;
+    const chunkKeys: Uint8Array[] = [];
+    const chunkSizes: number[] = [];
+    const offsets: number[] = [];
+    for (const { rowIdx, ptr } of refs) {
+      offsets.push(chunkKeys.length);
+      let rem = ptr.byteLen;
+      for (let c = 0; c < ptr.chunkCount; c++) {
+        chunkKeys.push(encodeOverflowChunkKey(rows[rowIdx]!.key, ptr.blobId, c));
+        const sz = Math.min(TOAST_CHUNK_BYTES, Math.max(0, rem));
+        chunkSizes.push(sz);
+        rem -= sz;
+      }
     }
-    decodedRows[rowIdx]![outIdx] = assembleToastValue(ptr, chunks);
+    const got = await batchGetChunksBudgeted(txn, chunkKeys, chunkSizes, opts.maxBatchBytes ?? DEFAULT_TOAST_HYDRATION_BATCH_BYTES);
+    refs.forEach(({ rowIdx, outIdx, ptr }, k) => {
+      const chunks: Uint8Array[] = new Array(ptr.chunkCount);
+      for (let c = 0; c < ptr.chunkCount; c++) {
+        const ch = got[offsets[k]! + c];
+        if (!ch) throw new Error(`missing TOAST overflow chunk ${c} for table ${table.tableId}`);
+        chunks[c] = ch;
+      }
+      decodedRows[rowIdx]![outIdx] = assembleToastValue(ptr, chunks);
+    });
+  };
+  // 条件の読む列にも大きい値があるなら、分けずに全部を読む (往復を増やさない)。
+  if (first.length > 0 && rest.length > 0) {
+    // 行の順、列の順に戻す。チャンクを束に分ける所が、今までと同じになる。
+    first.push(...rest.splice(0));
+    first.sort((a, b) => a.rowIdx - b.rowIdx || a.outIdx - b.outIdx);
   }
-  return decodedRows as SqlValue[][];
+  await hydrate(first);
+  if (!keep) return decodedRows;
+  const kept = new Uint8Array(rows.length);
+  const out: SqlValue[][] = [];
+  for (let r = 0; r < rows.length; r++) {
+    if (await keep.passes(decodedRows[r]!)) {
+      kept[r] = 1;
+      out.push(decodedRows[r]!);
+    }
+  }
+  await hydrate(rest.filter(({ rowIdx }) => kept[rowIdx] === 1));
+  return out;
 }
