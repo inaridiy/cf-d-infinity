@@ -28,6 +28,7 @@ import type { DistributedTxnClient } from "../src/txn/txn-client";
 import { FEATURE_INDEXES, Features } from "./sim/ddl-features";
 import { indexDiff, keyPlacement, snapshotIndexDiffs, strayEntries } from "./sim/ddl-oracles";
 import { cluster, int, inTxn, json, retry, retryable, ROWID_TABLE, seedRows, Workload, wrapped } from "./sim/ddl-workload";
+import { expectRareScenes } from "./sim/rare-scenes";
 import type { Faults } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
 
@@ -316,11 +317,11 @@ describe("2PC × 連続 Split × オンライン CREATE / DROP INDEX × GC × �
     expect(r.stats.indexed).toBeGreaterThan(0);
     expect(r.stats.rawAudits).toBeGreaterThan(0);
     for (const state of ["delete_only", "write_only", "reorg", "public"] as const) expect(r.commitsIn[state] ?? 0, state).toBeGreaterThan(0);
-    // rowid を明示した行、主キーを移した行、TOAST の行が流れ、項目と行が別の Region に離れた行が残っている。どれも 1 つの seed に
-    // 数回しか起きず、起きない seed もあるので、決まった seed で動かすときだけ確かめる。
-    if (process.env.DDL_SEEDS) return;
-    for (const label of ["insert rowid", "move", "update big"]) expect(r.log, label).toContain(label);
-    expect(r.stats.placed!.apart).toBeGreaterThan(0);
+    // rowid を明示した行、主キーを移した行、TOAST の行が流れ、項目と行が別の Region に離れた行が残っている。
+    expectRareScenes("DDL_SEEDS", () => {
+      for (const label of ["insert rowid", "move", "update big"]) expect(r.log, label).toContain(label);
+      expect(r.stats.placed!.apart).toBeGreaterThan(0);
+    });
   }, 300_000);
 
   it("同じ seed は RPC の順序・確定の順序・最終状態まで同じになる", async () => {

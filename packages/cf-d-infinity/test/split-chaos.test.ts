@@ -31,6 +31,7 @@ import type { V2CoprocessorPlan } from "../src/sql/plan";
 import { DistributedTxnClient } from "../src/txn/txn-client";
 import { sqlInt, sqlText, type SqlValue } from "../src/value";
 import { indexDiff, keyPlacement } from "./sim/ddl-oracles";
+import { expectRareScenes } from "./sim/rare-scenes";
 import { SimCluster, type Faults } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
 
@@ -519,8 +520,10 @@ describe("連続 Split 中の 6 並列送金・残高監視・監査・GC・DDL�
     expect(r.stats.hits).toBeGreaterThanOrEqual(30);
     expect(r.stats.ddl).toBe(4);
     // rowid を明示した行、鍵を書き換えた行、TOAST の行が流れ、項目と行が別の Region に離れた行が残っている。
-    for (const what of ["explicit", "renamed", "big"] as const) expect(r.stats[what], what).toBeGreaterThan(0);
-    expect(r.placed!.journal.apart + r.placed!.counters.apart).toBeGreaterThan(0);
+    expectRareScenes("SPLIT_SEEDS", () => {
+      for (const what of ["explicit", "renamed", "big"] as const) expect(r.stats[what], what).toBeGreaterThan(0);
+      expect(r.placed!.journal.apart + r.placed!.counters.apart).toBeGreaterThan(0);
+    });
   }, TIMEOUT_MS);
 
   it("同じ seed は RPC の順序・確定の順序・最終状態まで同じになる", async () => {
