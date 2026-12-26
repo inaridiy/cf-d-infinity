@@ -26,7 +26,7 @@ while [ $# -gt 0 ]; do
 done
 
 # 試験のファイル (test/<名前>.test.ts) と、seed の並びを読む環境変数。
-CHECKS="split-chaos:SPLIT_SEEDS online-ddl-chaos:DDL_SEEDS distributed-sql-concurrent:CONC_SEEDS elle-kv:ELLE_SEEDS known-input-units:UNIT_SEEDS q9-txn-staged-ddl-replays:STAGED_SEEDS phase2-gate-hardening:HARDENING_SEEDS backup-restore-chaos:BACKUP_SEEDS auto-split-chaos:AUTO_SPLIT_SEEDS point-read-serial:POINT_SEEDS key-order-serial:KEYORDER_SEEDS cost-oracle:COST_SEEDS declared-key-layout:KEYLAYOUT_SEEDS reads-after-own-writes:OWN_WRITES_SEEDS batch-prefetch:BATCH_SEEDS join-start:JOIN_START_SEEDS large-value-costs:LARGE_SEEDS read-set:READSET_SEEDS top-n-late-values:TOPN_SEEDS comparison-rewrites:CMP_SEEDS update-reads-itself:UPDATE_SEEDS alarm-owners:ALARM_SEEDS error-reach:REACH_SEEDS d1-batch-atomic:D1BATCH_SEEDS"
+CHECKS="split-chaos:SPLIT_SEEDS online-ddl-chaos:DDL_SEEDS distributed-sql-concurrent:CONC_SEEDS elle-kv:ELLE_SEEDS known-input-units:UNIT_SEEDS q9-txn-staged-ddl-replays:STAGED_SEEDS phase2-gate-hardening:HARDENING_SEEDS backup-restore-chaos:BACKUP_SEEDS auto-split-chaos:AUTO_SPLIT_SEEDS point-read-serial:POINT_SEEDS key-order-serial:KEYORDER_SEEDS cost-oracle:COST_SEEDS declared-key-layout:KEYLAYOUT_SEEDS reads-after-own-writes:OWN_WRITES_SEEDS batch-prefetch:BATCH_SEEDS join-start:JOIN_START_SEEDS large-value-costs:LARGE_SEEDS read-set:READSET_SEEDS top-n-late-values:TOPN_SEEDS comparison-rewrites:CMP_SEEDS update-reads-itself:UPDATE_SEEDS alarm-owners:ALARM_SEEDS error-reach:REACH_SEEDS d1-batch-atomic:D1BATCH_SEEDS logical-dump:DUMP_SEEDS"
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 day=$(date +%F)

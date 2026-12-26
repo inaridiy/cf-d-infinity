@@ -4,10 +4,13 @@
 //   tables   表の名前を出す (DinfDatabase.tables)
 //   schema   表ごとの列と索引を出す (PRAGMA table_info・index_list・index_info を DinfDatabase.execute で読む)
 //   backup・backups・delete-backup・restore   バックアップを取る・並べる・消す・戻す (DinfDatabase の同じ名前の RPC)
+//   dump     バックアップを、sqlite3 がそのまま実行できる SQL の文面にする (DinfDatabase.readBackup で目録と部品を読み、
+//            ここで変換する。変換の中身は lib/dump.js = src/dump/)
+//   load     SQL のファイルを、束に分けて流す (DinfDatabase.batch・execute・raiseRowid)
 // 使い捨ての Worker を miniflare で立て、DinfDatabase への Service Binding を dev registry 経由で張る (--remote では、
 // Wrangler の remote binding で配備済みの Worker へ張る)。HTTP の入口もトークンも使わない。binding を張れることが権限である。
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, createReadStream, createWriteStream, existsSync, fstatSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -30,6 +33,13 @@ Commands:
   restore ID      load a backup into this database, which must never have been used (deploy the Worker with a
                   new DINF_DO_NAME_PREFIX). Until it finishes, the database answers DINF_RESTORING. If it
                   stops half way, run it again with the same ID
+  dump [ID]       write a backup as SQL text that sqlite3 runs as it is: tables, rows, then indexes and triggers.
+                  Without ID a new backup is taken first, and its ID is printed. Reads the backup, not the live
+                  database. The text goes to --output, or to standard output
+  load [FILE]     run a SQL file (a dump, or the output of \`sqlite3 .dump\`) against this database, which must
+                  be empty. Rows go in batches, each one transaction; BEGIN and COMMIT in the file are skipped.
+                  It stops at the first statement that fails and names it; what ran before stays. Without
+                  FILE the text is read from standard input
 
 Options:
   --local         target the dev server running on this machine (the default)
@@ -39,6 +49,11 @@ Options:
   --param <V>     sql: a bound parameter for "?" placeholders; repeat for more. Digits are an INTEGER (exact to
                   64 bits), digits with a decimal point a REAL, null is NULL, anything else is TEXT
   --regions <N>   restore: the number of Regions to restore into (default: from the size of the backup)
+  --output <PATH> dump: write the SQL text to this file. It appears under its name only when it is complete
+  --exact-reals   dump: write every REAL that is not a whole number as an exact expression. Without it, numbers
+                  from 1e-60 to 1e60 are written as decimals, which SQLite 3.51 reads back exactly; older
+                  builds may read a few of them one unit in the last place off
+  --force         load: load into a database that already has tables
   --json          print JSON instead of a table
   -h, --help      show this help
   -v, --version   show the version
@@ -63,6 +78,9 @@ function parseArgs(argv) {
     else if (a === "--file") out.file = value();
     else if (a === "--param") out.params.push(typed(value()));
     else if (a === "--regions") out.regions = Number(value());
+    else if (a === "--output") out.output = value();
+    else if (a === "--exact-reals") out.exactReals = true;
+    else if (a === "--force") out.force = true;
     else if (a === "--json") out.json = true;
     else if (a === "--local") out.local = true;
     else if (a === "--remote") out.remote = true;
@@ -133,11 +151,32 @@ async function one(env, req) {
   if (req.op === "backups") return env.DINF_DB.backups();
   if (req.op === "deleteBackup") return env.DINF_DB.deleteBackup(req.id);
   if (req.op === "restore") return env.DINF_DB.restore(req.id, req.regions === undefined ? {} : { regions: req.regions });
+  // load: 結果の行は返さない。
+  if (req.op === "run") {
+    const out = await env.DINF_DB.execute({ sql: req.sql, args: (req.args ?? []).map(dec) });
+    return out.ok ? { ok: true, value: null } : out;
+  }
+  if (req.op === "batch") {
+    const out = await env.DINF_DB.batch(req.stmts.map((s) => ({ sql: s.sql, args: (s.args ?? []).map(dec) })));
+    return out.ok ? { ok: true, value: null } : out;
+  }
+  if (req.op === "raiseRowid") return env.DINF_DB.raiseRowid(req.table, BigInt(req.after));
   return { ok: false, error: { message: "unknown operation " + req.op, code: "SQLITE_MISUSE" } };
 }
 export default {
   async fetch(request, env) {
     const results = [];
+    // dump: バックアップのオブジェクトの一部を、バイト列のまま返す。
+    if (new URL(request.url).pathname === "/bytes") {
+      try {
+        const req = await request.json();
+        const out = await env.DINF_DB.readBackup(req.id, req.key, req.offset, req.length);
+        if (!out.ok) return Response.json({ error: out.error.message, code: out.error.code, results });
+        return new Response(out.value.bytes, { headers: { "content-type": "application/octet-stream", "x-dinf-size": String(out.value.size) } });
+      } catch (e) {
+        return Response.json({ error: String((e && e.message) || e), results });
+      }
+    }
     try {
       for (const req of await request.json()) {
         const out = await one(env, req);
@@ -249,7 +288,13 @@ function answer(json, worker) {
   if (/does not export|no such entrypoint|DinfDatabase|does not (have|implement) a method/i.test(json.error)) {
     throw new Fail(`${json.error}\nThe Worker "${worker}" must export DinfDatabase from cf-d-infinity/cloudflare (v2) in its main module.`);
   }
-  throw new Fail(json.code ? `${json.error} (${json.code})` : json.error);
+  throw Object.assign(new Fail(json.code ? `${json.error} (${json.code})` : json.error), { code: json.code });
+}
+
+/** `/bytes` の答えを読む。誤りは JSON で来る。 */
+async function slice(res, worker) {
+  if (!(res.headers.get("content-type") ?? "").startsWith("application/octet-stream")) return answer(await res.json(), worker);
+  return { size: Number(res.headers.get("x-dinf-size")), bytes: new Uint8Array(await res.arrayBuffer()) };
 }
 
 /**
@@ -304,6 +349,7 @@ async function connectRemote(opts) {
       const json = await res.json().catch(() => ({ error: `the throwaway Worker answered ${res.status} without JSON.\n${log.slice(-600)}` }));
       return answer(json, worker);
     },
+    bytes: async (request) => slice(await fetch(`http://127.0.0.1:${port}/bytes`, { method: "POST", body: JSON.stringify(request) }), worker),
     close,
   };
 }
@@ -334,6 +380,7 @@ async function connect(opts) {
       const res = await mf.dispatchFetch("http://dinf.internal/", { method: "POST", body: JSON.stringify(requests) });
       return answer(await res.json(), worker);
     },
+    bytes: async (request) => slice(await mf.dispatchFetch("http://dinf.internal/bytes", { method: "POST", body: JSON.stringify(request) }), worker),
     close: () => mf.dispose(),
   };
 }
@@ -479,6 +526,116 @@ async function restore(opts) {
   console.log(opts.json ? JSON.stringify(r, null, 2) : `restored backup ${r.backupId}: ${r.rows} rows, ${r.bytes} bytes, into ${r.regions} ${r.regions === 1 ? "Region" : "Regions"}`);
 }
 
+// ---- 論理ダンプと読み込み ----
+
+/** 変換の部品 (src/dump/ を束ねた lib/dump.js)。dump と load だけが読む。 */
+async function dumpLibrary() {
+  const file = new URL("../lib/dump.js", import.meta.url);
+  if (!existsSync(file)) throw new Fail("lib/dump.js is missing: this checkout has not been built (npm run build)");
+  return import(file.href);
+}
+
+/** 書き込みが済むまで待つ (書き出し先が遅ければ、読む側も止まる)。 */
+const written = (stream, text) => new Promise((resolve, reject) => stream.write(text, (e) => (e ? reject(e) : resolve())));
+
+async function dump(opts) {
+  if (opts.positional.length > 1) throw new Fail("dump takes at most one backup ID");
+  const lib = await dumpLibrary();
+  const partial = opts.output === undefined ? undefined : `${opts.output}.partial`;
+  const summary = await withConnection(opts, async (conn) => {
+    let id = opts.positional[0];
+    if (id === undefined) {
+      const [info] = await conn.send([{ op: "backup" }]);
+      id = info.id;
+      console.error(`took backup ${id} to dump it; delete it with \`cf-d-infinity delete-backup ${id}\` when you no longer need it`);
+    }
+    const object = (key) => lib.readWholeBackupObject((offset, length) => conn.bytes({ id, key, offset, length }));
+    const manifest = lib.decodeManifest(await object(null));
+    if (manifest === "deleted") throw new Fail(`backup "${id}" was deleted`);
+    const out = partial === undefined ? process.stdout : createWriteStream(partial);
+    try {
+      const done = await lib.writeDump(manifest, { readPart: object }, (text) => written(out, text), { exactReals: opts.exactReals });
+      if (partial !== undefined) await new Promise((resolve, reject) => out.end((e) => (e ? reject(e) : resolve())));
+      return done;
+    } catch (e) {
+      if (partial !== undefined) {
+        out.destroy();
+        rmSync(partial, { force: true });
+      }
+      // 部品が欠けている・目録と合わない、は利用者に伝える誤りである。
+      if (e instanceof Fail || e?.code === undefined) throw e;
+      throw new Fail(`${e.message} (${e.code})`);
+    }
+  });
+  // 途中までのファイルを、完成したダンプと取り違えないように、書き終えてから名前を付ける。
+  if (partial !== undefined) renameSync(partial, opts.output);
+  for (const note of summary.notes) console.error(`warning: ${note.table}: ${note.message}`);
+  const line = `dumped backup ${summary.backupId}: ${summary.tables} ${summary.tables === 1 ? "table" : "tables"}, ${summary.rows} ${summary.rows === 1 ? "row" : "rows"}${opts.output === undefined ? "" : ` -> ${opts.output}`}`;
+  if (opts.json && opts.output !== undefined) console.log(JSON.stringify({ ...summary, output: opts.output }, null, 2));
+  else console.error(line);
+}
+
+/** 値を、使い捨ての Worker へ運ぶ要素にする。負のゼロと無限大もそのまま戻る (Worker は Number で読む)。 */
+const element = (v) => (v === null ? null
+  : v.tag === "int" ? `i${v.value}`
+  : v.tag === "real" ? `r${Object.is(v.value, -0) ? "-0" : String(v.value)}`
+  : v.tag === "text" ? `t${v.value}`
+  : `b${Buffer.from(v.value.buffer, v.value.byteOffset, v.value.byteLength).toString("hex")}`);
+
+/**
+ * BEGIN で始まるファイルが COMMIT で終わっているか。`sqlite3 .dump` も dump も全体を 1 つの取引に包むので、終わっていなければ、
+ * 途中で切れたファイルか、失敗したダンプ (ROLLBACK で終わる) である。読み込みは取引 1 つに入らないので、流す前に確かめる。
+ */
+function assertWhole(file) {
+  const fd = openSync(file, "r");
+  try {
+    const { size } = fstatSync(fd);
+    const read = (position, length) => {
+      const buf = Buffer.alloc(Math.min(length, size - position));
+      readSync(fd, buf, 0, buf.length, position);
+      return buf.toString("utf8");
+    };
+    if (!/^\s*BEGIN(\s+TRANSACTION)?\s*;/im.test(read(0, 4096))) return;
+    if (!/\b(COMMIT|END)(\s+TRANSACTION)?\s*;\s*$/i.test(read(Math.max(0, size - 256), 256)))
+      throw new Fail(`${file} begins a transaction but does not end with COMMIT: it is cut short, or the dump that wrote it failed. Nothing was loaded`);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function load(opts) {
+  if (opts.positional.length > 1) throw new Fail("load takes one file");
+  const file = opts.positional[0] ?? opts.file;
+  if (file === undefined && process.stdin.isTTY) throw new Fail("no SQL: give a file, or pipe the text to standard input");
+  if (file !== undefined) {
+    if (!existsSync(file)) throw new Fail(`cannot read ${file}: no such file`);
+    assertWhole(file);
+  }
+  const lib = await dumpLibrary();
+  const started = Date.now();
+  const summary = await withConnection(opts, async (conn) => {
+    const wire = (stmt) => ({ sql: stmt.sql, args: (stmt.args ?? []).map(element) });
+    const loader = new lib.Loader({
+      objects: async () => Number(value((await conn.send([execute("SELECT count(*) FROM sqlite_master")]))[0].rows[0][0])),
+      execute: async (stmt) => void (await conn.send([{ op: "run", ...wire(stmt) }])),
+      batch: async (stmts) => void (await conn.send([{ op: "batch", stmts: stmts.map(wire) }])),
+      raiseRowid: async (table, after) => void (await conn.send([{ op: "raiseRowid", table, after: String(after) }])),
+    }, { force: opts.force });
+    const input = file === undefined ? process.stdin : createReadStream(file, { highWaterMark: 1 << 20 });
+    input.setEncoding("utf8");
+    try {
+      for await (const chunk of input) await loader.push(chunk);
+      return await loader.finish();
+    } catch (e) {
+      if (e instanceof lib.LoadError) throw new Fail(e.message);
+      throw e;
+    }
+  });
+  const skipped = Object.entries(summary.skipped).map(([kind, n]) => `${n} ${kind}`).join(", ");
+  if (opts.json) return console.log(JSON.stringify({ ...summary, seconds: (Date.now() - started) / 1000 }, null, 2));
+  console.log(`loaded ${summary.statements} ${summary.statements === 1 ? "statement" : "statements"} in ${summary.batches} ${summary.batches === 1 ? "batch" : "batches"}${skipped ? ` (not run: ${skipped})` : ""}`);
+}
+
 /** 表の列 (PRAGMA table_info) と索引 (PRAGMA index_list と index_info) を読む。索引は SQLite と同じく作った順の逆。 */
 async function describe(conn, names) {
   const pragmas = await conn.send(names.flatMap((t) => [execute(`PRAGMA table_info(${quoted(t)})`), execute(`PRAGMA index_list(${quoted(t)})`)]));
@@ -531,6 +688,8 @@ async function main(argv) {
   if (opts.command === "backups") return backups(opts);
   if (opts.command === "delete-backup") return deleteBackup(opts);
   if (opts.command === "restore") return restore(opts);
+  if (opts.command === "dump") return dump(opts);
+  if (opts.command === "load") return load(opts);
   throw new Fail(`unknown command ${opts.command}; see --help`);
 }
 
