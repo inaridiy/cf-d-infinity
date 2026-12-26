@@ -2,8 +2,8 @@
 //
 // 束 (D1 の batch、Hrana の batch、1 つの要求に書いた取引) の文は、最初から全部が Worker の手元にある。それでも文を順に流すと、
 // 前の文の答えを待ってから次の文の RPC を送るので、往復は文の数に比例する。鍵が文と引数だけで決まる文 (主キーか一意索引の全列を
-// 等値で決めた SELECT / UPDATE / DELETE、INSERT … VALUES) なら、読む鍵は流す前に分かる。それを 1 回の batchGet で読んで、取引に
-// 覚えさせておく (`recordReadSpan: false`)。文はその後で今までどおりに動き、覚えた値で答えるので RPC を送らない。
+// 等値で決めた SELECT / UPDATE / DELETE、INSERT … VALUES) なら、読む鍵は流す前に分かる。それを 1 回で読んで、取引に
+// 覚えさせておく (TxnHandle.prefetch)。文はその後で今までどおりに動き、覚えた値で答えるので RPC を送らない。
 //
 // 鍵の集め方: 文を、何も読まず何も書かない取引のハンドル (Probe) の上で、実行と同じコードで空実行する。Probe は、点読取に
 // 「無い」と答えて尋ねられた鍵を控え、書込は自分の中だけに重ね、走査と Coprocessor は断る (その文は先読みしない)。鍵の作り方を
@@ -101,7 +101,7 @@ interface Trace {
  * - 点読取: 空実行の文が書いた値、先読みで読めた値 (known) の順に答える。どちらにもなければ「無い」と答えて、鍵を控える。
  *   本物の取引が手元に持つ鍵 (自分の書込、覚えた値) は、読みに行かないので控えない。
  * - 書込: 自分の中に重ねる。後ろの文の空実行が、前の文の書いた値を見る。
- * - 採番: 本物の取引の見積り (peekRowidKeys) から、これまでの空実行が使った分の次を返す。本物の採番は進めない。
+ * - 採番: 本物の取引の見積り (peekRowidKeys) から、これまでの空実行が使った最大の rowid の次を返す。本物の採番は進めない。
  * - 走査、Coprocessor、DDL: 断る (Unprobeable)。
  */
 class Probe implements TxnHandle {
@@ -109,9 +109,8 @@ class Probe implements TxnHandle {
   private readonly overlay = new Map<string, WriteOp>();
   private readonly log: { readonly id: string; readonly prev: WriteOp | undefined; readonly op: WriteOp }[] = [];
   private readonly steps: { readonly tableId: number; readonly step: RowidStep }[] = [];
-  /** 空実行が採番した rowid と、書いた rowid の最大 (表ごと)。 */
-  private readonly allocated = new Set<string>();
-  private readonly maxPut = new Map<number, bigint>();
+  /** 空実行が採番したか、明示して書いた rowid の最大 (表ごと)。次の採番は、これより大きい。 */
+  private highest = new Map<number, bigint>();
   private blobs = 0;
   private wanted = new Map<string, Wanted>();
   private ride = new Map<string, Uint8Array>();
@@ -131,7 +130,7 @@ class Probe implements TxnHandle {
 
   /** 1 つの文を空実行する。向かない文なら null。 */
   async trace(run: (txn: TxnHandle) => Promise<unknown>): Promise<Trace | null> {
-    const [logAt, stepsAt] = [this.log.length, this.steps.length];
+    const [logAt, stepsAt, highest] = [this.log.length, this.steps.length, new Map(this.highest)];
     this.wanted = new Map();
     this.ride = new Map();
     this.refused = false;
@@ -146,6 +145,7 @@ class Probe implements TxnHandle {
     if (failed || this.refused) {
       this.rollbackToSavepoint(logAt);
       this.steps.length = stepsAt;
+      this.highest = highest;
     }
     if (this.refused) return null;
     return { wanted: this.wanted, ride: this.ride, ops: this.log.slice(logAt).map((e) => e.op), steps: this.steps.slice(stepsAt) };
@@ -164,7 +164,7 @@ class Probe implements TxnHandle {
       this.overlay.set(id, op);
     }
     for (const { tableId, step } of old.steps) {
-      if (typeof step === "bigint") this.steps.push({ tableId, step });
+      if (typeof step === "bigint") this.raiseRowid(tableId, step);
       else await this.allocateRowid(tableId, step ?? undefined).catch(() => {});
     }
     return { wanted: this.wanted, ride: this.ride, ops: old.ops, steps: old.steps };
@@ -175,8 +175,7 @@ class Probe implements TxnHandle {
     this.overlay.clear();
     this.log.length = 0;
     this.steps.length = 0;
-    this.allocated.clear();
-    this.maxPut.clear();
+    this.highest.clear();
   }
 
   private refuse(): Unprobeable {
@@ -257,20 +256,24 @@ class Probe implements TxnHandle {
       const id = bytesToHex(op.key);
       this.log.push({ id, prev: this.overlay.get(id), op });
       this.overlay.set(id, op);
-      this.raiseRowid(op);
+      this.trackRowid(op);
     }
   }
   /** rowid を明示して書いた行は、以後の採番の下限を上げる (取引のクライアントの trackRowid と同じ)。 */
-  private raiseRowid(op: WriteOp) {
+  private trackRowid(op: WriteOp) {
     if (op.kind !== "put") return;
     const h = decodeDataKeyHeader(op.key);
     if (!h || h.kind !== 0) return;
     const t = this.catalog.tablesById.get(h.tableId);
     if (!t || t.rowidMode === "without_rowid") return;
     const { value } = decodeKeyValue(op.key, h.tupleOffset, t.pkColumns[0]!.dir);
-    if (value?.tag !== "int" || value.value <= (this.maxPut.get(t.tableId) ?? 0n)) return;
-    this.maxPut.set(t.tableId, value.value);
-    if (!this.allocated.has(`${t.tableId}:${value.value}`)) this.steps.push({ tableId: t.tableId, step: value.value });
+    if (value?.tag === "int") this.raiseRowid(t.tableId, value.value);
+  }
+  /** 採番した rowid の行は highest を超えないので、明示した rowid だけが歩みに残る。 */
+  private raiseRowid(tableId: number, rowid: bigint) {
+    if (rowid <= (this.highest.get(tableId) ?? 0n)) return;
+    this.highest.set(tableId, rowid);
+    this.steps.push({ tableId, step: rowid });
   }
   createSavepoint(): number {
     return this.log.length;
@@ -284,14 +287,8 @@ class Probe implements TxnHandle {
   }
   releaseSavepoint() {}
 
-  private stepsOf(tableId: number): RowidStep[] {
-    return this.steps.filter((s) => s.tableId === tableId).map((s) => s.step);
-  }
   async peekRowidKeys(tableId: number, steps: readonly RowidStep[]): Promise<Uint8Array[]> {
-    if (!this.real.peekRowidKeys) return [];
-    const before = this.stepsOf(tableId);
-    const keys = await this.real.peekRowidKeys(tableId, [...before, ...steps]);
-    return keys.slice(before.filter((s) => typeof s !== "bigint").length);
+    return (await this.real.peekRowidKeys?.(tableId, steps, this.highest.get(tableId))) ?? [];
   }
   async allocateRowid(tableId: number, slot?: number): Promise<bigint> {
     const table = this.catalog.tablesById.get(tableId);
@@ -301,21 +298,24 @@ class Probe implements TxnHandle {
     const { value } = decodeKeyValue(key, h.tupleOffset, table.pkColumns[0]!.dir);
     if (value?.tag !== "int") throw this.refuse();
     this.steps.push({ tableId, step: slot ?? null });
-    this.allocated.add(`${tableId}:${value.value}`);
+    this.highest.set(tableId, value.value);
     // 本物の採番は、この rowid の空きを読んで確かめる。
     await this.batchGet([key]);
     return value.value;
   }
 }
 
+/** 先読みのできる取引。 */
+type PrefetchingTxn = TxnHandle & Required<Pick<TxnHandle, "prefetch" | "hasLocal">>;
+
 /** 先読みする文の 1 つ。run は、渡された取引のハンドルの上で、その文を実行する。 */
 export type ProbeRun = (txn: TxnHandle) => Promise<unknown>;
 
 /**
- * 尋ねられた鍵を、上限まで 1 回の batchGet で読み、読めた値を known に入れる。取引が覚えられなかった鍵 (大きさの上限で読まなかった、
+ * 尋ねられた鍵を、上限まで 1 回で読み、読めた値を known に入れる。取引が覚えられなかった鍵 (大きさの上限で読まなかった、
  * 値が大き過ぎた) を返す: その鍵を読む文は、自分で読むことになる。
  */
-async function fetch(txn: TxnHandle, probe: Probe, traces: readonly (Trace | null)[], fails: boolean): Promise<Set<string>> {
+async function fetch(txn: PrefetchingTxn, probe: Probe, traces: readonly (Trace | null)[], fails: boolean): Promise<Set<string>> {
   const keys: Uint8Array[] = [];
   const follows = new Map<string, KeyFollow>();
   const ride: Uint8Array[] = [];
@@ -337,27 +337,22 @@ async function fetch(txn: TxnHandle, probe: Probe, traces: readonly (Trace | nul
   }
   if (keys.length === 0) return missed;
   if (fails) throw new Error("batch prefetch failed (fault switch)");
-  const values = await txn.batchGet(keys, {
-    recordReadSpan: false,
+  await txn.prefetch(keys, {
     atMostBytes: BATCH_PREFETCH_MAX_BYTES,
     ...(follows.size ? { follow: [...follows.values()] } : {}),
     ...(ride.length ? { ride } : {}),
   });
-  keys.forEach((key, i) => {
-    const id = bytesToHex(key);
-    // 取引が覚えた鍵だけを、読めたものとして扱う (hasLocal のない実装は、全部を読んで返している)。
-    if (!txn.hasLocal || txn.hasLocal(key)) probe.known.set(id, values[i] ?? null);
-    else missed.add(id);
-  });
-  // 項目と一緒に読めた行 (follow) は、取引が持っている。次の空実行が行の値を使えるように、手元にある分だけを受け取る (RPC は送らない)。
-  if (follows.size === 0 || !txn.hasLocal) return missed;
-  const rows = keys.flatMap((key, i) => {
-    const row = values[i] ? rowKeyOfKeyEntry([...follows.values()], key, values[i]!) : null;
-    return row && !probe.known.has(bytesToHex(row)) && txn.hasLocal!(row) ? [row] : [];
-  });
-  if (rows.length === 0) return missed;
-  const held = await txn.batchGet(rows, { recordReadSpan: false });
-  rows.forEach((key, i) => probe.known.set(bytesToHex(key), held[i] ?? null));
+  // 取引が覚えた鍵の値を受け取る (手元にあるので、RPC は送らない)。
+  const take = async (keys: readonly Uint8Array[]) => {
+    const held = keys.filter((key) => txn.hasLocal(key));
+    const values = await txn.batchGet(held, { recordReadSpan: false });
+    held.forEach((key, i) => probe.known.set(bytesToHex(key), values[i]!));
+    return held.map((key, i) => ({ key, value: values[i]! }));
+  };
+  const entries = await take(keys);
+  for (const id of seen) if (!probe.known.has(id)) missed.add(id);
+  // 項目と一緒に読めた行 (follow) も、次の空実行が使う。
+  await take(entries.flatMap(({ key, value }) => (value && rowKeyOfKeyEntry([...follows.values()], key, value)) ?? []).filter((row) => !probe.known.has(bytesToHex(row))));
   return missed;
 }
 
@@ -369,6 +364,8 @@ async function fetch(txn: TxnHandle, probe: Probe, traces: readonly (Trace | nul
  * 新しく尋ねられた鍵を読む (値のなかった文は、同じ道を通るだけなので、前の回の書込と採番を重ねて済ませる)。
  */
 export async function prefetchBatch(txn: TxnHandle, runs: readonly ProbeRun[], faults: { batchPrefetchFails?: boolean } = {}): Promise<number> {
+  if (!txn.prefetch || !txn.hasLocal) return runs.length;
+  const reader = txn as PrefetchingTxn;
   const probe = new Probe(txn);
   const first: (Trace | null)[] = [];
   for (let asked = 0; first.length < runs.length && asked < BATCH_PREFETCH_MAX_KEYS; ) {
@@ -380,7 +377,7 @@ export async function prefetchBatch(txn: TxnHandle, runs: readonly ProbeRun[], f
   }
   // 鍵を尋ねた文が 1 つなら、その文が自分で読むのと同じ往復になる。先に読んでも減らない。
   if (first.filter((t) => t && t.wanted.size > 0).length < 2) return first.length;
-  const missed = await fetch(txn, probe, first, faults.batchPrefetchFails === true);
+  const missed = await fetch(reader, probe, first, faults.batchPrefetchFails === true);
   // 読めなかった鍵のある最初の文から後ろは、次の窓に回す。
   const short = first.findIndex((t) => t && [...t.wanted.keys()].some((id) => missed.has(id)));
   const done = short < 0 ? first.length : short;
@@ -393,6 +390,6 @@ export async function prefetchBatch(txn: TxnHandle, runs: readonly ProbeRun[], f
   for (const [i, trace] of served.entries()) {
     if (trace) second.push(found(trace) ? await probe.trace(runs[i]!) : await probe.replay(trace));
   }
-  await fetch(txn, probe, second, false);
+  await fetch(reader, probe, second, false);
   return done;
 }

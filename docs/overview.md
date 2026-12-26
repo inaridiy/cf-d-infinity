@@ -258,7 +258,8 @@ the Worker, pushing work down to the Regions (Tier 1):
   by key 21 → 2 round trips on one Region and 22 → 4 across Regions; 20 upserts 21 → 3 and 22 → 5).
   - The keys are found by running each statement against a transaction handle that reads and writes nothing
     (`src/exec/batch-prefetch.ts`): it answers "absent" to every point read, notes the key, keeps the writes to itself
-    and refuses scans. The executor is the same code, so the keys cannot drift from what the statement reads.
+    and refuses scans. The executor is the same code, so the keys cannot drift from what the statement reads. It costs
+    the Worker 10 to 50 % more CPU for the batch, under 0.1 ms per statement.
   - No answer and no error changes. The transaction looks at its own writes before the remembered values, so a
     statement that reads a key an earlier statement of the batch wrote gets the written value. A remembered value
     enters the read set when a statement uses it; an unused one never does. If the read ahead fails, it is dropped and

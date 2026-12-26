@@ -330,6 +330,8 @@ type Blocked =
   | Extract<Awaited<ReturnType<MetaRpc["reserveDdl"]>>, { ok: false }>;
 type Reply = { ok: true } | { status: "ok" } | Blocked;
 type ReadOptions = { recordReadSpan?: boolean; follow?: KeyFollow; only?: KindFilter };
+/** batchGet の指定 (contracts/phase1.ts の TxnHandle.batchGet)。 */
+type PointReadOptions = NonNullable<Parameters<TxnHandle["batchGet"]>[1]>;
 type Participant = { regionId: string; req: Omit<CommitRequest, "txId"> };
 /** bytes は、読む前に分かっている値の大きさ (batchGet の sizes)。 */
 type Wanted = { key: Uint8Array; at: number[]; bytes: number; ride?: boolean };
@@ -1129,7 +1131,7 @@ class DistributedTxnHandle implements TxnHandle {
     return !this.services.disablePointCache && (this.pointCache.has(id) || this.followedRows.has(id));
   }
 
-  async peekRowidKeys(tableId: number, steps: readonly RowidStep[]): Promise<Uint8Array[]> {
+  async peekRowidKeys(tableId: number, steps: readonly RowidStep[], after = 0n): Promise<Uint8Array[]> {
     this.checkOpen();
     const table = this.catalog.tablesById.get(tableId);
     const pk = table?.pkColumns[0];
@@ -1139,10 +1141,10 @@ class DistributedTxnHandle implements TxnHandle {
     if (placesRowsByRowid(table)) {
       const slots = steps.filter((s) => typeof s !== "bigint");
       const counted = steps.map((s) => (typeof s === "bigint" ? rowidSeq(s) : null));
-      const seqs = await this.cache.rowids.peekSequence(tableId, counted, rowidSeq(written), MAX_ROWID_SEQ);
+      const seqs = await this.cache.rowids.peekSequence(tableId, counted, rowidSeq(written), MAX_ROWID_SEQ, rowidSeq(after));
       ids = seqs.map((seq, i) => rowidOf(seq, slots[i] ?? 0));
     } else {
-      ids = await this.cache.rowids.peekSequence(tableId, steps.map((s) => (typeof s === "bigint" ? s : null)), written);
+      ids = await this.cache.rowids.peekSequence(tableId, steps.map((s) => (typeof s === "bigint" ? s : null)), written, undefined, after);
     }
     return ids.map((id) => {
       const value = sqlInt(id);
@@ -1194,16 +1196,15 @@ class DistributedTxnHandle implements TxnHandle {
     }
   }
 
-  async batchGet(
-    keys: readonly Uint8Array[],
-    given: {
-      recordReadSpan?: boolean;
-      follow?: KeyFollow | readonly KeyFollow[];
-      sizes?: readonly number[];
-      ride?: readonly Uint8Array[];
-      atMostBytes?: number;
-    } = {},
-  ) {
+  batchGet(keys: readonly Uint8Array[], opts: PointReadOptions = {}) {
+    return this.readPoints(keys, opts);
+  }
+  async prefetch(keys: readonly Uint8Array[], opts: { follow?: readonly KeyFollow[]; ride?: readonly Uint8Array[]; atMostBytes: number }) {
+    // 覚えない設定で読んでも、誰も使えない。
+    if (!this.services.disablePointCache) await this.readPoints(keys, { ...opts, recordReadSpan: false }, opts.atMostBytes);
+  }
+  /** atMostBytes を渡すと (prefetch)、応答が大きさの上限で切れた続きを読まない。読まなかったキーの位置も null なので、値を呼出元へ渡さない。 */
+  private async readPoints(keys: readonly Uint8Array[], given: PointReadOptions, atMostBytes?: number) {
     this.checkOpen();
     const opts = { ...given, follow: undefined, ...(this.services.faults?.pointReadsUnrecorded ? { recordReadSpan: false } : {}) };
     const out: (Uint8Array | null)[] = new Array<Uint8Array | null>(keys.length).fill(null);
@@ -1269,7 +1270,7 @@ class DistributedTxnHandle implements TxnHandle {
     };
     const bundles = group(items, 0);
     // 大きさの上限のある読取 (先読み) は、上限を束に分けて Region に渡し、応答が切れても続きを読まない。
-    const share = given.atMostBytes === undefined ? undefined : Math.max(1, Math.floor(given.atMostBytes / bundles.length));
+    const share = atMostBytes === undefined ? undefined : Math.max(1, Math.floor(atMostBytes / bundles.length));
     const hasHotBundleKey = (b: Bundle) =>
       !this.readOnly && b.items.some((w) => this.advisoryLockFor(w.key) !== undefined);
     // 全ての束が同じ readTs で揃うまで読み直す。揃うまで 1 件も返さないので、読み直しは呼出元から見えない。
@@ -1345,9 +1346,9 @@ class DistributedTxnHandle implements TxnHandle {
       this.handOver(riding.map(({ key }) => point(key)), { recordReadSpan: false });
     } else {
       // 読めたキーだけを控える (応答に載らなかったキーは、読んでいない)。
-      this.handOver(normalize(bundles.flatMap((b) => b.items.map(({ key }) => point(key)))), { recordReadSpan: false });
+      this.handOver(normalize(bundles.flatMap((b) => b.items.map(({ key }) => point(key)))), opts);
     }
-    const recorded = opts.recordReadSpan !== false && share === undefined;
+    const recorded = opts.recordReadSpan !== false;
     for (const { items, values, rows } of bundles)
       items.forEach(({ key, at, ride }, i) => {
         const value = values![i] ?? null;

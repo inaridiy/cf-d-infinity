@@ -305,6 +305,21 @@ describe("束の先読みと、同じ束の中で書いてから読む文", () =
   }, 240_000);
 
   // 陰性対照: 自分の書込より先に、覚えた値を見る。書く前の値で答える文が出る。
+  it("採番の予約の境 (1,024) をまたぐ束でも、番号は飛ばない (先読みの見積りは、新しい範囲を予約しない)", async () => {
+    const c = new SimCluster<V2CoprocessorPlan>({ seed: 1, regions: 1, coprocessorRunner: runV2Coprocessor });
+    try {
+      const e = new SqlEngine(c.client);
+      await e.run("CREATE TABLE log (n INTEGER PRIMARY KEY, v INT)");
+      for (let i = 0; i < 10; i++) await e.run(`INSERT INTO log (v) VALUES ${Array.from({ length: 101 }, () => "(0)").join(", ")}`);
+      const steps = ["BEGIN", ...Array.from({ length: 40 }, (_, i) => `INSERT INTO log (v) VALUES (${i + 1})`), "COMMIT"];
+      await e.runSteps(steps.map((sql) => ({ statement: () => ({ sql, params: [] }), succeeded: () => {} })));
+      const got = await e.run("SELECT min(n), max(n), count(*) FROM log WHERE v > 0");
+      expect(got.rows).toEqual([[sqlInt(1_011), sqlInt(1_050), sqlInt(40)]]);
+    } finally {
+      c.close();
+    }
+  });
+
   it("陰性対照: 取引が自分の書込より先に、覚えた値を見ると、この検査が落ちる", async () => {
     let found: number | undefined;
     for (let seed = 1; seed <= 20 && found === undefined; seed++) if ((await run(seed, { faults: { cacheBeforeOwnWrites: true } })).violations.length > 0) found = seed;
