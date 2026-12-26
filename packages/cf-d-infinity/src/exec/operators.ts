@@ -24,7 +24,7 @@ import {
 } from "../batch";
 import { encodeDataKeyForUniquePayload, encodeUniquePointKey, indexKeyHeader, keyFollowOf, sharesRowSpace, solePointKey } from "../codec/index-entry";
 import { decodeRawRow } from "../codec/row";
-import { decodeTableRowsBatchAsync, estimateHydratedRowBytes, TOAST_ROW_THRESHOLD_BYTES, toastHydrationBudget } from "../codec/toast";
+import { decodeMatchingTableRowsAsync, estimateHydratedRowBytes, TOAST_ROW_THRESHOLD_BYTES, toastHydrationBudget } from "../codec/toast";
 import {
   compareBytes,
   concatBytes,
@@ -60,6 +60,7 @@ import {
   evalExprAsync,
   evalLimit,
   evalExprSync,
+  collectColRefs,
   exprContainsSubquery,
   exprHasOuterRef,
   passes,
@@ -86,6 +87,7 @@ import {
   estimateRowBytes,
   filterBatchSync,
   matchesDataHeader,
+  nullnessOnly,
   projectBatchSync,
 } from "./coprocessor";
 import { FtsScanOperator } from "./fts-scan";
@@ -122,6 +124,8 @@ export interface ExecRuntime {
    * 一緒に読んでおく (batchGet の follow)。SELECT は付けない: 項目だけで答える読取の読取集合に、行のキーを足さない。
    */
   readonly rowsFollow?: boolean;
+  /** 走査 scan の出力の位置のうち、「NULL かどうか」しか見られないもの (nullOnlyBelow)。すぐ上の射影が、下の演算子にだけ渡す。 */
+  readonly nullOnly?: { readonly scan: PhysicalPlan; readonly slots: ReadonlySet<number> };
 }
 
 /** `ExecRuntime` から `EvalContext` (非相関サブクエリキャッシュ統合済み) を構築する。 */
@@ -316,6 +320,48 @@ function prefixFollow(table: TableSchema, index: IndexSchema, fixedCols: number 
   return (fixedCols ?? 0) >= 1 && !rt.optOptions?.disableOptimizations ? keyFollowOf(table, index) : undefined;
 }
 
+/**
+ * 行を取り出すときに当てる条件 (decodeMatchingTableRowsAsync の keep)。条件が読む出力の位置だけを、先に取り出させる。
+ * 副問い合わせを持つ条件は、中からこの行のどの列を読むかがここからは分からないので、全部の列を先に取り出す。
+ */
+function keepOf(filter: BoundExpr | undefined, width: number, ctx: EvalContext) {
+  if (!filter) return undefined;
+  const refs = new Set<number>();
+  if (exprContainsSubquery(filter)) for (let i = 0; i < width; i++) refs.add(i);
+  else collectColRefs(filter, refs);
+  return { indices: [...refs], passes: (row: SqlValue[]) => passes(filter, row, ctx) };
+}
+
+/**
+ * 射影の下の走査と、その出力のうち「NULL かどうか」しか見られない位置。その列の大きい値は読まない: 行の外に置いた値は必ず NULL で
+ * ないので、行の中の印だけで決まる。
+ *
+ * 射影から、条件・並べ替え・上位 n 件・LIMIT だけを通って走査に着くとき、走査の出力を見る式は、その間の節と射影の式で全部である
+ * (射影より上は、射影の結果しか見ない)。その全部で、列が `IS NULL` / `IS NOT NULL` の中にしか現れなければ、値は要らない。
+ * 式が副問い合わせを持つ、間にほかの節 (結合、集約、DISTINCT) がある、のどれかなら undefined。
+ *
+ * 答えはこの射影の下でだけ正しいので、計画の節に書き残さず、下の演算子を組み立てる時に渡す (`ExecRuntime.nullOnly`)。
+ */
+function nullOnlyBelow(project: Extract<PhysicalPlan, { kind: "project" }>): ExecRuntime["nullOnly"] {
+  const exprs: BoundExpr[] = [...project.exprs];
+  for (let p = project.input; ; ) {
+    if (p.kind === "table_scan" || p.kind === "index_lookup") {
+      if (p.residualFilter) exprs.push(p.residualFilter);
+      const slots = nullnessOnly(exprs);
+      return slots && { scan: p, slots };
+    }
+    if (p.kind === "coprocessor_scan") p = p.fallbackPlan;
+    else if (p.kind === "filter") {
+      exprs.push(p.predicate);
+      p = p.input;
+    } else if (p.kind === "sort" || p.kind === "top_n") {
+      exprs.push(...p.orderBy.map((o) => o.expr));
+      p = p.input;
+    } else if (p.kind === "limit") p = p.input;
+    else return undefined;
+  }
+}
+
 /** 点読取で読んだ、存在するキーの項目。 */
 async function* pointEntries(txn: TxnHandle, keys: readonly Uint8Array[], follow?: KeyFollow): AsyncGenerator<KvEntry> {
   const values = await txn.batchGet(keys, follow ? { follow } : undefined);
@@ -331,12 +377,14 @@ class TableScanOperator implements BatchOperator {
   /** 区間のどれもがキーを 1 つしか持てないときの、まだ読んでいないキー。 */
   private points: Uint8Array[] | null = null;
   private readonly ctx: EvalContext;
+  private readonly keep: ReturnType<typeof keepOf>;
 
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "table_scan" }>,
     private readonly rt: ExecRuntime,
   ) {
     this.ctx = buildEvalContext(rt);
+    this.keep = keepOf(plan.residualFilter, plan.outputSlots.length, this.ctx);
   }
 
   open(): void {
@@ -380,18 +428,14 @@ class TableScanOperator implements BatchOperator {
         rawEntries.push(entry);
       }
       if (rawEntries.length === 0) break;
-      const decodedBatch = await decodeTableRowsBatchAsync(
-        this.rt.txn,
-        this.plan.table,
-        rawEntries,
-        this.plan.outputSlots,
-        { maxBatchBytes: budget },
-      );
+      // 残りの条件が読む列だけを先に取り出し、条件に合った行だけ、ほかの大きい値を読む。
+      const decodedBatch = await decodeMatchingTableRowsAsync(this.rt.txn, this.plan.table, rawEntries, this.plan.outputSlots, {
+        maxBatchBytes: budget,
+        nullOnly: this.rt.nullOnly?.scan === this.plan ? this.rt.nullOnly.slots : undefined,
+        keep: this.keep,
+      });
       batchBytes += estBytes;
-      for (const decoded of decodedBatch) {
-        if (this.plan.residualFilter && !(await passes(this.plan.residualFilter, decoded, this.ctx))) continue;
-        rows.push(decoded);
-      }
+      for (const decoded of decodedBatch) rows.push(decoded);
     }
     if (rows.length === 0) return null;
     return fromRows(rows);
@@ -615,11 +659,14 @@ class IndexLookupOperator implements BatchOperator {
   /** これまでに本体を読んだ回数。上位 K 件のヒントで束を小さく始めたとき、束を広げるのに使う。 */
   private pulls = 0;
 
+  private readonly keep: ReturnType<typeof keepOf>;
+
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "index_lookup" }>,
     private readonly rt: ExecRuntime,
   ) {
     this.ctx = buildEvalContext(rt);
+    this.keep = keepOf(plan.residualFilter, plan.outputSlots.length, this.ctx);
   }
 
   async open(): Promise<void> {
@@ -699,18 +746,14 @@ class IndexLookupOperator implements BatchOperator {
         take++;
       }
       const sub = this.pendingPairs.splice(0, take);
-      const decodedBatch = await decodeTableRowsBatchAsync(
-        this.rt.txn,
-        this.plan.table,
-        sub,
-        this.plan.outputSlots,
-        { maxBatchBytes: budget },
-      );
+      // 残りの条件が読む列だけを先に取り出し、条件に合った行だけ、ほかの大きい値を読む。
+      const decodedBatch = await decodeMatchingTableRowsAsync(this.rt.txn, this.plan.table, sub, this.plan.outputSlots, {
+        maxBatchBytes: budget,
+        nullOnly: this.rt.nullOnly?.scan === this.plan ? this.rt.nullOnly.slots : undefined,
+        keep: this.keep,
+      });
       emittedBytes += chunkBytes;
-      for (const decoded of decodedBatch) {
-        if (this.plan.residualFilter && !(await passes(this.plan.residualFilter, decoded, this.ctx))) continue;
-        rows.push(decoded);
-      }
+      for (const decoded of decodedBatch) rows.push(decoded);
     }
     if (rows.length === 0) return null;
     return fromRows(rows);
@@ -1158,6 +1201,12 @@ class IndexLookupJoinOperator implements BatchOperator {
     const f = this.plan.rightResidualFilter;
     return !f || (this.rightFilterHasSub ? passes(f, row, this.ctx) : passesSync(f, row, this.ctx));
   }
+  /** 右の行を取り出すときの条件。条件の読む列を先に取り出し、合った行だけ、ほかの大きい値を読む。 */
+  private rightKeepCache?: { readonly keep: ReturnType<typeof keepOf> };
+  private get rightKeep() {
+    this.rightKeepCache ??= { keep: keepOf(this.plan.rightResidualFilter, this.plan.target.outputSlots.length, this.ctx) };
+    return this.rightKeepCache.keep;
+  }
 
   private async *fetchDataRowsInChunks(keys: AsyncIterable<Uint8Array> | readonly Uint8Array[]): AsyncGenerator<SqlValue[]> {
     const { table, outputSlots } = this.plan.target;
@@ -1188,12 +1237,7 @@ class IndexLookupJoinOperator implements BatchOperator {
           sum += b;
           end++;
         }
-        const decodedBatch = await decodeTableRowsBatchAsync(self.rt.txn, table, pairs.slice(at, end), outputSlots, {
-          maxBatchBytes: budget,
-        });
-        for (const decoded of decodedBatch) {
-          if (await self.passesRightFilter(decoded)) yield decoded;
-        }
+        yield* await decodeMatchingTableRowsAsync(self.rt.txn, table, pairs.slice(at, end), outputSlots, { maxBatchBytes: budget, keep: self.rightKeep });
         at = end;
       }
     };
@@ -1292,8 +1336,12 @@ class IndexLookupJoinOperator implements BatchOperator {
         // 取引の書いた行。条件は、Region に任せたものも含めて、ここで当てる。
         const mine = index
           ? own.puts.map((entry) => decodeIndexCoveringRow(entry.value, index, coveringMap!))
-          : await decodeTableRowsBatchAsync(this.rt.txn, table, [...own.puts], outputSlots, { maxBatchBytes: toastHydrationBudget(this.maxBytes) });
-        for (const row of mine) if (await this.passesRightFilter(row)) yield row;
+          : null;
+        if (mine) {
+          for (const row of mine) if (await this.passesRightFilter(row)) yield row;
+        } else {
+          yield* await decodeMatchingTableRowsAsync(this.rt.txn, table, [...own.puts], outputSlots, { maxBatchBytes: toastHydrationBudget(this.maxBytes), keep: this.rightKeep });
+        }
         return;
       }
       const scanBudget = toastHydrationBudget(this.maxBytes);
@@ -1308,19 +1356,13 @@ class IndexLookupJoinOperator implements BatchOperator {
             pendingBytes += estimateHydratedRowBytes(table, decodeRawRow(entry.value), entry.value.byteLength, outputSlots);
             pendingEntries.push(entry);
             if (pendingEntries.length >= DEFAULT_BATCH_SIZE || pendingBytes >= scanBudget) {
-              const batch = await decodeTableRowsBatchAsync(this.rt.txn, table, pendingEntries.splice(0), outputSlots, {
-                maxBatchBytes: scanBudget,
-              });
+              yield* await decodeMatchingTableRowsAsync(this.rt.txn, table, pendingEntries.splice(0), outputSlots, { maxBatchBytes: scanBudget, keep: this.rightKeep });
               pendingBytes = 0;
-              for (const decoded of batch) if (await this.passesRightFilter(decoded)) yield decoded;
             }
           }
         }
         if (pendingEntries.length > 0) {
-          const batch = await decodeTableRowsBatchAsync(this.rt.txn, table, pendingEntries, outputSlots, {
-            maxBatchBytes: scanBudget,
-          });
-          for (const decoded of batch) if (await this.passesRightFilter(decoded)) yield decoded;
+          yield* await decodeMatchingTableRowsAsync(this.rt.txn, table, pendingEntries, outputSlots, { maxBatchBytes: scanBudget, keep: this.rightKeep });
         }
       }
       return;
@@ -2897,8 +2939,10 @@ export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime, drained = fal
       return new CoprocessorScanOperator(plan, rt);
     case "filter":
       return new FilterOperator(buildOperator(plan.input, rt, drained), plan.predicate, rt);
-    case "project":
-      return new ProjectOperator(buildOperator(plan.input, rt, drained), plan.exprs, rt);
+    case "project": {
+      const nullOnly = nullOnlyBelow(plan);
+      return new ProjectOperator(buildOperator(plan.input, nullOnly ? { ...rt, nullOnly } : rt, drained), plan.exprs, rt);
+    }
     case "hash_join":
       return new HashJoinOperator(plan, rt, drained);
     case "index_lookup_join":

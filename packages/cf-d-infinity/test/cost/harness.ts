@@ -6,7 +6,7 @@
 // 文の所要時間 (ms) が、前の応答を待ってから送った RPC の最長の列の長さになる。同時に送った RPC は 1 回分にしかならない。
 
 import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX, concatBytes, encodeDataSlotPrefix } from "../../src/codec/key";
-import type { KeySpan } from "../../src/contracts/phase1";
+import type { CoprocessorRunner, KeySpan, TxnClient } from "../../src/contracts/phase1";
 import { UnsupportedError } from "../../src/errors";
 import { runV2Coprocessor } from "../../src/exec/coprocessor";
 import { SqlEngine, type SqlEngineOptions } from "../../src/exec/engine";
@@ -29,6 +29,8 @@ export type Outcome = { rows: SqlValue[][] } | { error: string; unsupported: boo
 export interface Measure {
   /** Region の SQLite が返した行の数。 */
   rows: number;
+  /** そのうち、行の外に置いた大きい値 (TOAST) のチャンクの数。 */
+  chunks: number;
   /** 1 つの Region のカーソルが、同時に手元に持ったページの値の大きさの最大 (MvccStore.cursorBytes)。 */
   held: number;
   /**
@@ -75,6 +77,14 @@ function sizeOf(v: unknown): number {
 /** 1 つの表の行を持つ Region の数。 */
 export const tableRegions = (layout: Layout): number => ({ "1R": 1, dgu: 1, split: 2, mid: 4 })[layout];
 
+/** 測る相手に、試験の側から掛ける変異 (src は変えない)。陰性対照が使う。 */
+export interface BedHooks {
+  /** エンジンに渡す取引のクライアントを包む。 */
+  wrapClient?: (client: TxnClient) => TxnClient;
+  /** Region が Coprocessor の計画を実行する関数を差し替える。 */
+  coprocessorRunner?: CoprocessorRunner<V2CoprocessorPlan>;
+}
+
 export class CostBed {
   readonly oracle = new SqliteOracle();
   readonly probe = new StorageProbe();
@@ -90,6 +100,7 @@ export class CostBed {
     spans: KeySpan[],
     seed: number,
     engineOptions: SqlEngineOptions,
+    hooks: BedHooks = {},
   ) {
     // tick(x) は x をそのまま返し、呼ばれた回数を数える。WHERE の条件を包むと、SQLite がその条件を確かめた行が数えられる。
     this.oracle.db.function("tick", { deterministic: false }, (x: unknown) => {
@@ -99,7 +110,7 @@ export class CostBed {
     const c = new SimCluster<V2CoprocessorPlan>({
       seed,
       regionSpans: spans,
-      coprocessorRunner: runV2Coprocessor,
+      coprocessorRunner: hooks.coprocessorRunner ?? runV2Coprocessor,
       storageProbe: this.probe,
     });
     this.cluster = c;
@@ -119,7 +130,7 @@ export class CostBed {
       });
     }) as unknown as RegionRpc;
     const client = new DistributedTxnClient({ runtime: c.rt, rpc, meta: c.metaRpc, tx, cache: c.workers[0]! });
-    this.engine = new SqlEngine(client, engineOptions);
+    this.engine = new SqlEngine(hooks.wrapClient ? hooks.wrapClient(client) : client, engineOptions);
   }
 
   static async build(schema: Schema, n: number, layout: Layout, seed: number, engineOptions: SqlEngineOptions = {}): Promise<CostBed> {
@@ -129,8 +140,8 @@ export class CostBed {
   }
 
   /** 生成器を通さず、決まった表定義とデータを決まった Region の分け方に載せる。 */
-  static async of(statements: readonly string[], spans: KeySpan[], seed = 1, engineOptions: SqlEngineOptions = {}): Promise<CostBed> {
-    const bed = new CostBed({ tables: [] }, 0, spans, seed, engineOptions);
+  static async of(statements: readonly string[], spans: KeySpan[], seed = 1, engineOptions: SqlEngineOptions = {}, hooks: BedHooks = {}): Promise<CostBed> {
+    const bed = new CostBed({ tables: [] }, 0, spans, seed, engineOptions, hooks);
     await bed.load(statements);
     return bed;
   }
@@ -182,6 +193,7 @@ export class CostBed {
     const counts = [...c.regionRpcCounts.entries()].sort(([a], [b]) => (a < b ? -1 : 1));
     return {
       rows: this.probe.accesses.reduce((sum, a) => sum + a.rows.length, 0),
+      chunks: this.probe.overflow.reduce((sum, a) => sum + a.rows.length, 0),
       held: Math.max(0, ...stores.map((s) => s.cursorBytes.peak)),
       excludeBytes: this.excludeBytes,
       received: this.received,

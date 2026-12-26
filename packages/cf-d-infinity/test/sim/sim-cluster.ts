@@ -116,6 +116,8 @@ interface Options<P extends CoprocessorPlanBase> {
   onDelivered?: (id: string, method: string) => void;
   coprocessorRunner?: CoprocessorRunner<P>;
   maxBatchRows?: number;
+  /** 取引が持つ、読んだ区間の上限 (TxnServices.maxReadSpans)。小さくして、区間を広げる道を通す。 */
+  maxReadSpans?: number;
   genMaxBatches?: number;
   /** Region の SQLite 境界で MVCC 表への読取を記録する (I/O 予算オラクル用。挙動は変えない)。 */
   storageProbe?: StorageProbe;
@@ -405,6 +407,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
       runtime: this.rt,
       rpc: this.rpc,
       maxBatchRows: this.opts.maxBatchRows,
+      maxReadSpans: this.opts.maxReadSpans,
       intentTtlMs: this.opts.intentTtlMs,
       maxClockOffsetMs: this.opts.maxClockOffsetMs,
       tx: this.txRpc,

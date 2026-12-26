@@ -46,6 +46,7 @@ import {
   type HlcBytes,
 } from "../hlc";
 import { header, verifyAddedColumn, stagedIndexWrites, tableSpans, wholeSpace } from "../meta/ddl-kv";
+import { ReadSet, normalize as normalizeSpans } from "./read-set";
 import type { MetaRpc, StagedCatalog } from "../meta/meta-kernel";
 import { isOnlineDdl, OnlineDdlCoordinator, type DdlFaults } from "../meta/online-ddl";
 import {
@@ -108,6 +109,11 @@ export interface TxnFaults {
    * 書いた後で読むと、書く前の値で答える。
    */
   cacheBeforeOwnWrites?: boolean;
+  /**
+   * 規則 5: 読んだ区間を広げるときに、端を落とす (広げた区間が、並びの最後の区間を覆わない)。その区間への書込を、確定の検証が
+   * 見落とす。
+   */
+  widenedReadsShort?: boolean;
 }
 
 export interface TxnServices {
@@ -132,6 +138,8 @@ export interface TxnServices {
   readonly readWaitBudgetMs?: number;
   /** true のとき取引内点読取キャッシュ (pointCache) を無効化する (再読取検証・テスト用)。 */
   readonly disablePointCache?: boolean;
+  /** 取引が持つ、読んだ区間の上限 (read-set.ts の MAX_READ_SPANS)。超えたら区間を広げる。試験が小さくして、広げる道を通す。 */
+  readonly maxReadSpans?: number;
   readonly faults?: TxnFaults & DdlFaults;
 }
 
@@ -149,20 +157,7 @@ const MAX_FOLLOWED_ROWS = 2_048;
 const MAX_FOLLOWED_BYTES = 4 << 20;
 const MAX_POINT_CACHE_VALUE_BYTES = 64 * 1024;
 
-function normalize(spans: readonly KeySpan[]) {
-  const result: KeySpan[] = [];
-  for (const s of [...spans].sort((a, b) => compareBytes(a.startKey, b.startKey))) {
-    if (compareBytes(s.startKey, s.endKey) >= 0) continue;
-    if (compareBytes(s.startKey, wholeSpace.startKey) < 0 || compareBytes(s.endKey, wholeSpace.endKey) > 0)
-      throw RangeError("outside keyspace");
-    const prev = result.at(-1);
-    if (prev && compareBytes(prev.endKey, s.startKey) >= 0) {
-      if (compareBytes(prev.endKey, s.endKey) < 0)
-        result[result.length - 1] = { startKey: prev.startKey, endKey: s.endKey.slice() };
-    } else result.push({ startKey: s.startKey.slice(), endKey: s.endKey.slice() });
-  }
-  return result;
-}
+const normalize = (spans: readonly KeySpan[]) => normalizeSpans(spans, wholeSpace);
 function isDefinitelyNotCommitted(e: unknown): boolean {
   return (
     (e instanceof SqlError && !(e instanceof CommitOutcomeUnknownError)) ||
@@ -412,10 +407,10 @@ class DistributedTxnHandle implements TxnHandle {
   private readonly writes: WriteOp[] = [];
   /** writes のうち、キーごとに最後のもの。 */
   private lastWrite = new StagedWrites();
-  /** 呼出元に値を渡した区間。確定時に検証する。 */
-  private reads: KeySpan[] = [];
-  /** 同じく値を渡したが、確定時の検証を求められていない区間。 */
-  private unrecorded: KeySpan[] = [];
+  /** 呼出元に値を渡した区間。確定時に検証する。増えたらまとめ、上限を超えたら広げる (read-set.ts)。 */
+  private readonly reads: ReadSet;
+  /** 同じく値を渡したが、確定時の検証を求められていない区間。不確実性窓の読み直しが検証する。 */
+  private readonly unrecorded: ReadSet;
   private readonly maxWrittenRowid = new Map<number, bigint>();
   private closed = false;
 
@@ -484,6 +479,15 @@ class DistributedTxnHandle implements TxnHandle {
     preLocks?: PreAcquiredLocks,
   ) {
     this.routes = routeCopy;
+    const readSet = () =>
+      new ReadSet({
+        max: services.maxReadSpans,
+        whole: wholeSpace,
+        borders: () => this.routes.map((r) => r.span.startKey).sort(compareBytes),
+        widenShort: services.faults?.widenedReadsShort,
+      });
+    this.reads = readSet();
+    this.unrecorded = readSet();
     this.lockOwnerId = preLocks?.ownerId ?? services.runtime.uuid();
     this.lockedRegions = preLocks?.lockedRegions ?? new Set();
     this.lockedKeys = preLocks?.lockedKeys ?? new Set();
@@ -515,8 +519,7 @@ class DistributedTxnHandle implements TxnHandle {
   }
   private handOver(spans: readonly KeySpan[], opts: ReadOptions) {
     const seen = opts.recordReadSpan === false ? this.unrecorded : this.reads;
-    // 区間は読んだ行の数だけある。push(...spans) は、十数万件で引数の数の上限を超える。
-    for (const s of spans) if (!this.created.length || !this.isOwn(s)) seen.push(s);
+    for (const s of spans) if (!this.created.length || !this.isOwn(s)) seen.add(s);
   }
   private clearPointCache() {
     this.pointCache.clear();
@@ -940,9 +943,7 @@ class DistributedTxnHandle implements TxnHandle {
   }
   // 呼出元に渡した区間を、読んだ全ての Region で検証する。
   private async refresh(from: HlcBytes, to: HlcBytes) {
-    this.reads = normalize(this.reads);
-    this.unrecorded = normalize(this.unrecorded);
-    return this.refreshSpans(from, to, normalize([...this.reads, ...this.unrecorded]));
+    return this.refreshSpans(from, to, normalize([...this.reads.spans(), ...this.unrecorded.spans()]));
   }
 
   // ---- 書込バッファ ----
@@ -1646,7 +1647,7 @@ class DistributedTxnHandle implements TxnHandle {
     }
     // DDL も検証するのは実際に読んだ区間 (対象の表の区間) だけ。全 Region を参加者にするのは epoch の柵のためで、
     // 柵は prepare 側で全予約と排他になるので、無関係な表の更新とは競合させない (軸 B)。
-    const reads = normalize(this.reads);
+    const reads = this.reads.spans();
     const { runtime } = this.services;
     // 明示値で採番を追い越した分は不可逆な決定より前に予約する。
     if (!candidate) {
@@ -2071,7 +2072,7 @@ class DistributedTxnHandle implements TxnHandle {
       return live && !(op.kind === "delete" && this.isOwn(point(op.key)));
     });
     // 読んだ区間は、空の範囲も含めて全て検証する (条件 1)。作った表の区間は handOver が除いている。
-    const reads = faults?.lostConcurrentWrite ? [] : normalize(this.reads);
+    const reads = faults?.lostConcurrentWrite ? [] : this.reads.spans();
     const expiresAt = async () => (await this.keepAlive(hold), hold.expiresAtMs);
     const { parts, early } = this.splitOversized(this.partition(reads, writes, true));
     const commitTs = await this.settle(txId, async () => {

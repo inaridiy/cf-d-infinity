@@ -204,6 +204,19 @@ a `SAVEPOINT` outside a transaction opens one, and releasing it commits.
 - **Commit** validates every span the transaction read. A version committed there after the read timestamp fails the
   commit (`ConflictError`), so no phantom gets through. Write intents and short-lived, persisted
   read intents are written only now. A read intent keeps other writers out of the span until the decision is known.
+  A transaction that has not written sends no validation at all, and neither does an autocommit `SELECT`.
+- **The spans a transaction holds** are bounded. A statement that reads a range or an order of the primary key records
+  one span per slot (64), and a row found through an index records its own key, so a long transaction collects many.
+  The transaction merges overlapping and adjacent spans whenever their number has doubled, which does not change what
+  is validated: repeating the same statement does not grow anything. Above 16,384 spans it widens them: spans that lie
+  next to each other inside one table, index and slot become one span that also covers the keys between them. What is
+  validated only grows, so transactions stay serializable; the price is a conflict with a write to a key the
+  transaction never read. Spans are not joined across a Region border, so widening never adds a participant to the
+  commit. Thirty range reads (1,920 spans) are far below the bound. At the bound a commit request is about 0.64 MB,
+  the Worker holds 10 to 19 MiB of spans, and a Region spends about 17 ms validating them (132 ms in a two-phase
+  commit, which writes one intent per span). A widened transaction cannot commit while other transactions keep
+  committing writes inside the widened range more often than once per its own duration; it then fails with
+  `SQLITE_BUSY` after the retry budget (`test/read-set-size.test.ts`, `test/read-set.test.ts`).
 - **One Region**: commit is a single RPC (1PC). It is idempotent, so a retried commit is applied exactly once.
 - **Several Regions**: two-phase commit. The participants prepare. The transaction's `DinfTx` stripe records the
   decision. Every participant applies it before the client is told the commit succeeded.
@@ -1054,6 +1067,25 @@ The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI
   Regions see (an `EXISTS` that only the transaction's own rows satisfy finds nothing there and reads to the end). `test/own-writes-pushdown.test.ts` fixes the kinds of writes (key updates, explicit rowids,
   `OR REPLACE`, savepoints, triggers, large values, partial and expression indexes), and `test/key-order-serial.test.ts`
   runs write-then-read transactions concurrently and replays them on SQLite in commit order.
+  A second generator covers large values (`test/large-value-costs.test.ts`, `test/cost/large-values.ts`): tables with
+  values stored outside the row (over 64 KiB), rows of about 420 KiB kept inside the row, and small values, on the three
+  key forms and four Region layouts. Each statement runs alone and inside a transaction that can write, and the bounds
+  come from SQLite's answer: a statement that does not read a large column reads no chunk; one that does reads at most
+  the chunks of the values it needs; its round trips are a constant plus one per 2 MiB it has to move, not one per value;
+  the Worker receives at most 1.5 times the answer; a Region cursor holds at most 8 MiB. Two mutations applied from the
+  test must be found: reading chunks without their known sizes (the response is cut at 1 MiB and the rest waits in
+  series), and a Region that takes every column out of the row.
+  The rule it enforces is that a value stored outside the row is read only once the statement is known to use it
+  (`test/large-value-reads.test.ts`): rows fetched by key have the columns of the remaining condition taken out first,
+  and only the rows that pass get their other large values; `IS NULL` and `IS NOT NULL` on a large column are decided
+  from the pointer in the row; a Region scan decides from the size in that pointer whether a row fits the response page
+  before it reads the value. Five costs remain, named in `KNOWN_LARGE`. Four are reproduced in
+  `test/open/large-value-costs.test.ts`: a top `n` ordered by a small column reads the large values of every candidate;
+  `length()`, aggregates and conditions over a large value are evaluated in the Worker, which receives the values; a
+  statement that reads only small columns of a row with large inline values receives the whole row when the Worker reads
+  it by key; an `UPDATE` reads a row over 64 KiB twice. The fifth is a choice: when the condition itself reads a large
+  column and another large column is selected, both are read in one round trip for every row, because reading them in
+  two steps adds a round trip per batch of rows.
 - **Round trips.** An ORM awaits each statement, so an interactive transaction takes (statements) × (sequential RPC
   steps per statement) × (one round trip). `test/txn-round-trips.test.ts` fixes the steps of the common statement shapes
   inside an open transaction: 2 for a first read, update or delete by a `TEXT` or composite primary key (the key's

@@ -31,6 +31,7 @@ import { sleep } from "../src/runtime";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import type { SqlValue } from "../src/value";
 import { inCommitOrder } from "./oracle/commit-order";
+import { expectRareScenes } from "./sim/rare-scenes";
 import { SqliteOracle } from "./oracle/sqlite-oracle";
 import { SimCluster, type Faults } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
@@ -92,7 +93,7 @@ const text = (rows: readonly (readonly SqlValue[])[], sql = "ORDER BY") => {
 };
 const retryable = (e: unknown) => e instanceof ConflictError || e instanceof StaleSchemaError || e instanceof SnapshotTooOldError;
 
-async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
+async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS, maxReadSpans?: number) {
   const { key, num } = keys;
   const regions = ([1, 4, 8] as const)[seed % 3]!;
   const c = new SimCluster<V2CoprocessorPlan>({
@@ -105,11 +106,12 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
     dropRate: 0.08,
     coprocessorRunner: runV2Coprocessor,
     ...(faults ? { faults } : {}),
+    ...(maxReadSpans ? { maxReadSpans } : {}),
   });
   const oracle = new SqliteOracle();
   const rng = new SeededRng(seed * 104_729 + 7);
   const committed: Txn[] = [];
-  const stats = { commits: 0, conflicts: 0, splits: 0 };
+  const stats = { commits: 0, conflicts: 0, splits: 0, widened: 0 };
   try {
     const setup = new SqlEngine(c.client);
     for (const sql of [...keys.ddl, ...load(keys)]) {
@@ -228,6 +230,21 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
           await remember(txn, text(await read(txn, sql), sql));
         },
       ];
+      // 区間を広げる検査だけが流す形 (ほかの検査の文の並びを変えない): 両方の端と、その間の 2 つの範囲を読む。どの slot にも、
+      // 離れた区間がいくつか載るので、広げると 1 つになる。読んだものは、最後にまとめて別の表に書く。
+      if (maxReadSpans)
+        bodies.push(async (txn) => {
+          const lo = rng.int(900, 1100);
+          const seen: string[] = [];
+          for (const sql of [
+            `SELECT id FROM q ORDER BY id LIMIT ${rng.int(1, 4)}`,
+            `SELECT id FROM q WHERE id BETWEEN ${key(lo)} AND ${key(lo + 6)}`,
+            `SELECT count(*) FROM q WHERE id >= ${key(lo + 30)} AND id < ${key(lo + 50)}`,
+            `SELECT id FROM q ORDER BY id DESC LIMIT ${rng.int(1, 4)}`,
+          ])
+            seen.push(text(await read(txn, sql), sql));
+          await remember(txn, seen.join(" / "));
+        });
       for (let i = 0; i < 14; i++) {
         const body = rng.pick(bodies);
         for (let attempt = 0; attempt < 12; attempt++) {
@@ -235,6 +252,10 @@ async function run(seed: number, faults?: Faults, keys: Keys = ROW_KEYS) {
           try {
             await engine.begin();
             await body(txn);
+            // 読んだ区間を広げた取引の数 (広げるのは、確定の前に区間をまとめるとき)。
+            const reads = (engine as unknown as { activeTxn: { reads: { spans(): unknown; widened: number } } }).activeTxn.reads;
+            reads.spans();
+            if (reads.widened) stats.widened++;
             await engine.commit();
             txn.commitTs = (engine as unknown as { lastCommitTs: HlcBytes }).lastCommitTs;
             committed.push(txn);
@@ -320,6 +341,23 @@ for (const keys of [ROW_KEYS, TEXT_KEYS])
         for (let seed = 1; seed <= 30 && found === 0; seed++) found += (await run(seed, { [fault]: true }, keys)).violations.length;
         expect(found).toBeGreaterThan(0);
       }, 300_000);
+
+    // 取引が持つ区間が上限を超えると、同じ (表, 索引, slot) の中の並んだ区間を、間の鍵も含む 1 つに広げる (src/txn/read-set.ts)。
+    // 上限を 4 にして、ほとんどの取引で広げさせる。広げた区間は元の区間を全部覆うので、直列のままである (競合は増える)。
+    for (const seed of SEEDS.slice(0, 3))
+      it(`seed ${seed}: 読んだ区間を広げても、確定した取引は直列`, async () => {
+        const { violations, stats } = await run(seed, undefined, keys, 4);
+        expect(violations, violations.slice(0, 3).join("\n\n")).toEqual([]);
+        expect(stats.commits).toBeGreaterThan(40);
+        expectRareScenes("KEYORDER_SEEDS", () => expect(stats.widened).toBeGreaterThan(10));
+      }, 120_000);
+
+    // 陰性対照: 広げるときに端を落とす (広げた区間が、並びの最後の区間を覆わない)。その区間への書込を見落とす。
+    it("陰性対照 widenedReadsShort: 広げた区間が元の区間を覆わなければ、直列でない取引が見つかる", async () => {
+      let found = 0;
+      for (let seed = 1; seed <= 30 && found === 0; seed++) found += (await run(seed, { widenedReadsShort: true }, keys, 4)).violations.length;
+      expect(found).toBeGreaterThan(0);
+    }, 300_000);
 
     // 取引が待ち行列の行を足したか消した後の読取も、Region に読ませて (書いた鍵は除かせて) 上位 n 件で止まるので、答えを
     // 決めた範囲だけを載せる。その範囲を載せなければ、ほかのクライアントが足した行を見落とす。書いた後の読取の文で、直列でない
