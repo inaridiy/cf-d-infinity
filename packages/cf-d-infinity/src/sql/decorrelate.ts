@@ -45,6 +45,7 @@ import {
   type BoundAggCall,
   type BoundExpr,
 } from "./expr-ir";
+import { evaluatedAlways } from "./expr";
 import { canFail } from "./fallible";
 import { planHasOuterRef } from "./binder-scope";
 import { planIsVolatile } from "./connection-funcs";
@@ -528,6 +529,15 @@ function tryScalarAggregate(
   return { plan, ref: { kind: "col", index: xWidth, affinity, collation: "BINARY", noCollation: true } };
 }
 
+/** 式を評価すれば必ず走る副問い合わせ。 */
+function subqueriesAlwaysRun(e: BoundExpr, out = new Set<BoundExpr>()): ReadonlySet<BoundExpr> {
+  if ("query" in e) out.add(e);
+  for (const child of evaluatedAlways(e)) subqueriesAlwaysRun(child, out);
+  return out;
+}
+
+const readsEager = (p: LogicalPlan): boolean => (p.kind === "shared" ? p.eager === true : ("input" in p && readsEager(p.input)) || ("left" in p && (readsEager(p.left) || readsEager(p.right))));
+
 /** 式の中の相関スカラー集約を (副問い合わせの中へは入らずに) LEFT JOIN へ直し、X を更新する。 */
 function rewriteScalarSubqueries(
   e: BoundExpr,
@@ -535,9 +545,12 @@ function rewriteScalarSubqueries(
   keepNested: KeepNested,
   isSelective: IsSelective,
 ): BoundExpr {
+  const always = subqueriesAlwaysRun(e);
   return mapExprTopDown(e, (n) => {
     if (n.kind === "exists_subquery" || n.kind === "in_subquery") return n;
     if (n.kind !== "scalar_subquery") return null;
+    // 結合に直すと、評価しないはずの行でも走る。作る時で中身が変わる節 (Shared.eager) を読むなら、評価されない枝の中では直さない。
+    if (!always.has(n) && readsEager(n.query)) return n;
     const r = tryScalarAggregate(n, state.x, keepNested, isSelective);
     if (!r) return n;
     state.x = r.plan;

@@ -322,7 +322,7 @@ class StreamWorker {
     });
     const results: unknown[] = decoded.map(() => null);
     const errors: unknown[] = decoded.map(() => null);
-    await this.stream.session.batch(
+    await this.stream.session.runSteps(
       decoded.map(({ cond, stmt }, i) => {
         let wantRows = true;
         return {

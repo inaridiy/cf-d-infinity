@@ -518,6 +518,10 @@ function assertUint32(v: number, name: string): void {
 export const DATA_KEY_HEADER_LEN = 10;
 /** `d/` キーのうち表を決める接頭辞の長さ (`d(1B) | tableId(4B)`)。 */
 const DATA_KEY_TABLE_PREFIX_LEN = 5;
+
+/** 表の `d/` の中の、どの slot の行も後ろに持たない位置か。Region の境をここに置いても、その表は分かれない。 */
+export const isPastLastSlot = (key: Uint8Array): boolean =>
+  key.length > DATA_KEY_TABLE_PREFIX_LEN && key[0] === KEY_PREFIX_DATA && key[DATA_KEY_TABLE_PREFIX_LEN]! >= HASH_SLOTS;
 /** `g/` / `u/` キーの固定ヘッダ長 (`g|u(1B) | tableId(4B) | indexId(4B)`)。 */
 export const INDEX_KEY_HEADER_LEN = 9;
 /** `g/` / `u/` キーのうち表を決める接頭辞の長さ (`g|u(1B) | tableId(4B)`)。 */

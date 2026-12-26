@@ -146,26 +146,21 @@ class RowidBlocks {
    * 予約位置 (`next`) を進めずに、これからの複数行 INSERT が順に `take` する自動採番候補 ID 列を見積もる。
    * `steps` の `null` は自動採番 1 件、`bigint` はその行の明示 IPK による `floor` 引き上げを表す。
    * 途中で `INT64_MAX` 到達や現ブロック超過が起きた場合は、現ブロックで賄える先頭分だけを安全に返す (例外は投げない)。
-   * `after` は、まだ取っていないが使うと見込んだ値の最大。見積りをその次から始めるだけで、それが現ブロックを超えても、新しい
-   * ブロックは予約しない (残りの値を捨てることになり、見込んだ値もずれる)。
+   * `after` は、まだ取っていないが使うと見込んだ値の最大。見積りをその次から始める。
+   *
+   * 見積る文は、実行されるとは限らない (前の文が失敗する、条件で飛ばされる)。だから、文の書いた値で MetaDO の位置を進めては
+   * ならない: `INT64_MAX` に近い明示値の先を予約すると、その文が走らなくても、以後の自動採番が全部失敗する。明示値が範囲の先に
+   * あれば、予約せずに、その次から始まる範囲を見込む (`take` が予約すれば、そうなる)。予約するのは、範囲を 1 つも持たないときの、
+   * 次の範囲だけである (値の飛びは、どの Worker の予約でも起きる)。
    */
   async peekSequence(tableId: number, steps: readonly (bigint | null)[], initialFloor = 0n, limit = INT64_MAX, after = 0n): Promise<bigint[]> {
     if (!steps.some((s) => s === null)) return [];
-    let block = this.blocks.get(tableId);
-    const firstFloor = steps[0] !== null && steps[0]! > initialFloor ? steps[0]! : initialFloor;
-    const initialCandidate = block && (block.next > firstFloor ? block.next : firstFloor + 1n);
-    if (initialCandidate === undefined || initialCandidate > block!.end) {
-      try {
-        await this.reserve(tableId, firstFloor);
-      } catch {
-        return [];
-      }
-      block = this.blocks.get(tableId);
-    }
+    if (!this.blocks.has(tableId)) await this.reserve(tableId, 0n).catch(() => {});
+    const block = this.blocks.get(tableId);
     if (!block) return [];
     const out: bigint[] = [];
     let simNext = block.next;
-    const simEnd = block.end;
+    let simEnd = block.end;
     let simFloor = initialFloor > after ? initialFloor : after;
     for (const step of steps) {
       if (step !== null) {
@@ -173,6 +168,7 @@ class RowidBlocks {
         continue;
       }
       if (simFloor >= limit) break;
+      if (simFloor > simEnd) [simNext, simEnd] = [simFloor + 1n, simFloor + BigInt(ROWID_BLOCK_SIZE)];
       const id = simNext > simFloor ? simNext : simFloor + 1n;
       if (id > simEnd || id > limit) break;
       out.push(id);

@@ -10,7 +10,7 @@
 
 import type { RegionDescriptor } from "../contracts/phase1";
 import { ConflictError, NotOwnerError } from "../errors";
-import type { MetaRpc, SplitPlan } from "../meta/meta-kernel";
+import type { MetaRpc, SplitAbortReason, SplitPlan } from "../meta/meta-kernel";
 import type { R2BucketBackend } from "../r2/r2-backend";
 import { buildRegionSst, flushRegionWalToR2, hydrateFromSst, replayFromR2 } from "../r2/wal-sst";
 import type { ChildOrigin, RegionRpc } from "../region/region-kernel";
@@ -90,7 +90,7 @@ export class SplitCoordinator {
       );
       await meta.commitSplit(splitId, frozen.frozenSeq);
     } catch (e) {
-      if (!(await this.abort(plan))) throw e;
+      if (!(await this.abort(plan, e instanceof Error ? { name: e.name, message: e.message } : { name: "Error", message: String(e) }))) throw e;
       // 確定の応答だけを失っていた。決定は覆らないので、成功として続ける。
     }
     // 経路はもう公開した。通知が失敗しても親は凍結したままで、recover() が後から届ける。
@@ -156,10 +156,11 @@ export class SplitCoordinator {
   }
 
   // 確定前の失敗は、必ず MetaDO の SPLIT_ABORT を経てから親を再開させる。既に確定していたら true。
-  private async abort(plan: SplitPlan): Promise<boolean> {
+  // 捨てた試行を数えるのも SPLIT_ABORT で、error は希望に残す理由になる (省けば、調整役の消失)。
+  private async abort(plan: SplitPlan, error?: SplitAbortReason): Promise<boolean> {
     const { meta, rpc } = this.services;
     try {
-      await meta.abortSplit(plan.splitId);
+      await meta.abortSplit(plan.splitId, error);
     } catch (e) {
       if (e instanceof ConflictError) return true;
       throw e;

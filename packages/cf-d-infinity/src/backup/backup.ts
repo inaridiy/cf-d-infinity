@@ -31,6 +31,7 @@ import {
   backupCatalog,
   compactUtc,
   decodeManifest,
+  tilesKeySpace,
   encodeManifest,
   hexToBytes,
   hlcHex,
@@ -74,18 +75,6 @@ const DEFAULT_MAX_DELETES = 20_000;
 /** 版が締め切られたなど、最初からやり直せば済む失敗をやり直す回数。 */
 const MAX_RESTARTS = 8;
 const FULL: KeySpan = { startKey: KEYSPACE_START, endKey: KEYSPACE_END };
-
-/** 部品が、キー順に、全キー空間を隙間も重なりもなく覆うか (completeOnly)。 */
-export function tilesKeySpace(parts: readonly BackupPart[]): boolean {
-  let at: Uint8Array = KEYSPACE_START;
-  for (const p of parts) {
-    const start = hexToBytes(p.start);
-    const end = hexToBytes(p.end);
-    if (compareBytes(start, at) !== 0 || compareBytes(start, end) >= 0) return false;
-    at = end;
-  }
-  return compareBytes(at, KEYSPACE_END) === 0;
-}
 
 export class BackupDriver {
   constructor(

@@ -143,7 +143,8 @@ What it costs, and where it differs from SQLite:
   key.
 - **An explicit rowid of 2^63 − 1** makes every later automatic rowid on that table fail with `rowid overflow`
   (`SQLITE_FULL`). SQLite tries random unused rowids instead. This holds for every rowid table, with or without a
-  declared key, and is older than this layout.
+  declared key, and is older than this layout. It also holds for an automatic rowid that is given to a row of the same
+  `INSERT` right after the explicit rowid 2^63 − 2, even if the statement is rolled back: a number is never given out twice.
 
 Table and index IDs are immutable and never reused, so a table dropped and re-created under the same name never sees
 the old rows.
@@ -163,7 +164,10 @@ same way. To move data across a layout change, read it out through SQL with the 
 A fresh deployment starts with a single Region, `r0`, covering the whole key space (`00` to `ff`). `DINF_INITIAL_ROUTES`
 can pre-split the key space on first initialization (parsed only when `DinfMeta`'s catalog is empty; a JSON array of
 `{ regionId, start, end }` where `regionId` matches `[A-Za-z0-9_-]+` and `start`/`end` are even-length hex bytes
-covering `00` to `ff` contiguously).
+covering `00` to `ff` contiguously). The borders are keys of the internal layout, so this is for a known schema and a
+known load; normally start with `r0` and let automatic Split place the borders. The rows of a table are spread over 64
+slots (`HASH_SLOTS`), and the slot is one byte of the key after the table's number. A border inside a table at slot 64 or
+above has no rows of that table to its right, so it is refused with a `RangeError` before anything is created.
 
 ## Time
 
@@ -924,6 +928,14 @@ fails when only its running sum does not fit, for example on rows it passes befo
 When `(a, b) IN (…)` finds no equal row and the right side brings its own collation (`COLLATE`, or a column), SQLite
 decides between 0 and `NULL` with the left side's collation. D∞ uses the collation of the comparison for both.
 
+A CTE written `AS MATERIALIZED`, or read in more than one place, is computed once per statement, as in SQLite: when an
+expression that reads it is first evaluated, and never if that only stands in a branch that is not taken
+(`WHERE 1 OR (SELECT … FROM c)`). A CTE that reads another such CTE follows the same rule. All readers see that one
+result, whatever rows the statement has written since. One case differs, and only when the CTE reads the table the
+statement writes. In `UPDATE t SET v = (SELECT c.v FROM c WHERE c.id = t.id AND t.kind = 'a')`, SQLite waits for the first
+row with `kind = 'a'`, so the CTE can contain rows this statement has already changed. D∞ computes it at the first row that
+evaluates the subquery, before that row is written, whatever the subquery's own `WHERE` says.
+
 `UPDATE t SET n = (SELECT r FROM numbered WHERE numbered.id = t.id)`, where `numbered` is a derived table or CTE with a
 window function, an aggregate, `DISTINCT` or `LIMIT` over `t`, computes `numbered` once, when the subquery first runs, as
 if it were written `AS MATERIALIZED`. SQLite decides by its cost estimate: it computes `numbered` again after each changed
@@ -931,7 +943,8 @@ row when, for example, the table has a trigger, the `UPDATE` uses an index on th
 `RETURNING` or in `DO UPDATE SET`, so the numbers come out different there. Written with `AS MATERIALIZED`, the statement
 gives the same result on both. What SQLite decides without an estimate is the same: a derived table that it merges into
 the subquery, one that returns at most a few rows (an aggregate without `GROUP BY`, a small `LIMIT`), and
-`NOT MATERIALIZED` read the rows changed so far. A subquery in `RETURNING` that does not depend on the row and does not
+`NOT MATERIALIZED` read the rows changed so far. (SQLite counts a CTE read once in the base of a `CASE x WHEN …` as read
+twice, and computes it once.) A subquery in `RETURNING` that does not depend on the row and does not
 read `t` directly runs once per statement; SQLite runs it once for the inserted and once for the updated rows of an
 upsert. The rule is in `src/sql/dml-subqueries.ts` and is checked by `test/update-reads-itself.test.ts`.
 
@@ -975,12 +988,16 @@ Write the guard first, or inside `CASE WHEN json_valid(x) THEN … END`. D∞ ca
   find the row, D∞ evaluates the terms as written.
 - An expression in a condition between two tables (`b.id = json_extract(a.x, …)`), or in a correlated subquery, can be
   evaluated for a row of its table that matches no row of the other one. The same holds for `json_each(?) JOIN t` with an
-  empty `t`, and for `LEFT JOIN` where SQLite turns it into an inner join and reads the right table first.
+  empty `t`.
+- SQLite turns a `LEFT JOIN` into an inner join when `WHERE` refuses the rows without a match, and merges a derived
+  table into the outer query. It then evaluates the outer `WHERE` before `ON` and before the derived table's own
+  conditions. D∞ evaluates `ON` and the inner conditions first, so a guard for them belongs next to them.
 - `x BETWEEN a AND b` evaluates both bounds, also when the first comparison already decides it. A generated column written with
   a constant (`0 AND f(x)`) evaluates `f(x)`.
 
 SQLite can fail where D∞ answers: it copies the value of `k = 'json'` into the other terms, which removes the guard in
-`iif(k = 'json', json_extract(x, …), 0)`.
+`iif(k = 'json', json_extract(x, …), 0)`. When it reads an index in order, it evaluates the terms that need only the
+index first, wherever they are written.
 
 A `DEFAULT` expression that calls a function SQLite does not have (`DEFAULT (now())`) is refused at `CREATE TABLE`.
 SQLite accepts the table and fails at the first `INSERT` that needs the default. `PRAGMA read_uncommitted = 1` is accepted
@@ -1040,9 +1057,9 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
-- **Formal models.** Seventeen Quint models (`specs/`, Q1–Q12 plus Q2b to Q2e and Q3b) are checked on every run with 272 checks:
-  243 TLC runs and 29 `quint test` runs. The TLC runs are exhaustive green runs, 150 red runs against 145 seeded bugs, and
-  reachability witnesses. For 107 of the 145 bugs, a fault switch puts the same bug into the code, and a deterministic
+- **Formal models.** Seventeen Quint models (`specs/`, Q1–Q12 plus Q2b to Q2e and Q3b) are checked on every run with 273 checks:
+  244 TLC runs and 29 `quint test` runs. The TLC runs are exhaustive green runs, 151 red runs against 146 seeded bugs, and
+  reachability witnesses. For 108 of the 146 bugs, a fault switch puts the same bug into the code, and a deterministic
   simulator test replays the model's counterexample with the switch off and on. For the other 38, a test drives the same
   ordering on the fixed code only. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives
@@ -1104,6 +1121,10 @@ The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI
   the order nor those projections contain a subquery, `random()` or an expression that can fail on a row's value
   (`isPure` in `src/sql/fallible.ts`): dropping a row would skip that expression, and whether the statement fails would
   then depend on the order in which rows arrive, as it does in SQLite.
+  A top `n` answered from an index alone, read in its order, stops at the `n`-th row, so the rows after it are never
+  evaluated. Regions that each hold a part of the index would each evaluate their own first rows. So when an expression
+  can fail, the Worker reads the index in order and evaluates the rows one by one, and whether the statement fails does
+  not depend on the number of Regions (`test/error-reach.test.ts`).
   A top `n` that a Region computes (a scan of the table, a key range or a list of keys ordered by a column without an
   index) drops no row and evaluates every expression on every row, as before. It only delays reading: a large value
   that goes to the answer as it is, read by neither the condition, the order nor an expression, is left as its pointer

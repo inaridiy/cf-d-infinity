@@ -967,6 +967,9 @@ describe("QueryDO と MppExecutorDO (分散問い合わせの DO)", () => {
       ["r0", [0x00], [0x64, 0x00, 0xaf]],
       ["r1", [0x64, 0x00, 0xaf], [0xff]],
     ]);
+    // 表 1 の最後の slot の頭と、`g/` の境 (slot を持たない) は置ける。
+    for (const border of ["64000000013f", "670000000180"])
+      expect(parseInitialRoutes(`[{"regionId":"r0","start":"00","end":"${border}"},{"regionId":"r1","start":"${border}","end":"ff"}]`)).toHaveLength(2);
     for (const bad of [
       "{",
       "{}",
@@ -983,6 +986,9 @@ describe("QueryDO と MppExecutorDO (分散問い合わせの DO)", () => {
       '[{"regionId":"r0","start":" 00 ","end":"ff"}]',
       '[{"regionId":"r0","start":"","end":"ff"}]',
       '[{"regionId":"r0","start":0,"end":"ff"}]',
+      // 表 1 の中の、slot 64 (最後の slot の次) と 128 の境。どちらも、右側にその表の行がない。
+      '[{"regionId":"r0","start":"00","end":"640000000140"},{"regionId":"r1","start":"640000000140","end":"ff"}]',
+      '[{"regionId":"r0","start":"00","end":"64000000018000"},{"regionId":"r1","start":"64000000018000","end":"ff"}]',
     ]) {
       expect(() => parseInitialRoutes(bad), bad).toThrow(RangeError);
     }
@@ -1399,6 +1405,7 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
       batch: async () => ({ ok: true, value: [] }),
       openSession: async () => ({
         execute: async () => ({ ok: true, value: { ...emptyResult, inTransaction: false } }),
+        batch: async () => ({ ok: true, value: [] }),
         inTransaction: async () => false,
         close: async () => {
           if (shouldFail) throw new Error("remote close failed");

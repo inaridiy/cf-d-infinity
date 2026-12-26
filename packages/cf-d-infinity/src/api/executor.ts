@@ -16,6 +16,8 @@ import { resolveStatement } from "./params";
 import {
   DinfError,
   laterBookmark,
+  opensTransaction,
+  splitTopLevel,
   type ExecOptions,
   type SqlExecutorLike,
   type SqlSessionLike,
@@ -144,6 +146,37 @@ function wireStep(
   };
 }
 
+/**
+ * batch() が、開いた取引の中で自分の書込を囲む SAVEPOINT の名前。どの文にも現れない名前にする: 同じ名前の SAVEPOINT を batch の文が
+ * 開くと、名前は最も内側のものを指すので、取り消しがそこまでしか戻らず、閉じる文も囲みを閉じない。
+ */
+function batchSavepoint(stmts: readonly WireStatement[]): string {
+  const texts = stmts.map((s) => s.sql.toLowerCase());
+  for (let i = 0; ; i++) {
+    const name = `__dinf_batch${i || ""}`;
+    if (!texts.some((t) => t.includes(name))) return name;
+  }
+}
+
+/**
+ * open と close の文で囲んで、全文を順に実行する (D1 の batch)。失敗したら、囲みを開いたまま投げる。
+ * COMMIT や ROLLBACK を実行してしまうと、前の文だけが確定してから誤りになる。batch は全部か無かなので、囲みを終える文は、実行せずに断る。
+ */
+async function allOrNothing(engine: SqlEngine, session: SessionTxnClient, runtime: Runtime, stmts: readonly WireStatement[], open: string, close: string) {
+  let out: WireResult[] = [];
+  await engine.runSteps([
+    { statement: () => ({ sql: open }), restarted: () => (out = []) },
+    ...stmts.map((stmt) => ({
+      ...wireStep(engine, session, runtime, () => stmt, (r) => out.push(r)),
+      keepsTransaction: () => new DinfError("a batch statement cannot end the batch transaction", "SQLITE_MISUSE"),
+    })),
+    { statement: () => ({ sql: close }) },
+  ]);
+  // 確定の時刻を、全ての結果の bookmark に載せる。
+  const { bookmark } = session;
+  return out.map((r) => ({ ...r, bookmark: laterBookmark(r.bookmark, bookmark) }));
+}
+
 /** Hrana の batch の 1 段。 */
 export interface SessionStep {
   /** 前の段の結果に依る条件。やり直した段では、最後の回の結果だけを見る。 */
@@ -208,7 +241,7 @@ export class EngineSession implements SqlSessionLike {
   }
 
   /** 1 つの要求で届いた段を順に実行する (Hrana の batch)。要求の中で始まって終わる取引は、競合すれば BEGIN からやり直す。 */
-  batch(steps: readonly SessionStep[]): Promise<void> {
+  runSteps(steps: readonly SessionStep[]): Promise<void> {
     return this.enqueue(() =>
       this.engine.runSteps(
         steps.map(({ when, statement, succeeded, failed, restarted }) => ({
@@ -219,6 +252,19 @@ export class EngineSession implements SqlSessionLike {
         })),
       ),
     );
+  }
+
+  batch(stmts: readonly WireStatement[]): Promise<WireResult[]> {
+    return this.enqueue(async () => {
+      const own = batchSavepoint(stmts);
+      try {
+        return await allOrNothing(this.engine, this.session, this.opts.runtime, stmts, `SAVEPOINT ${own}`, `RELEASE ${own}`);
+      } catch (e) {
+        // 失敗した文が取引を終えていれば、戻すものはない。
+        if (this.engine.inTransaction()) await this.engine.execute(`ROLLBACK TO ${own}; RELEASE ${own}`).catch(() => {});
+        throw e;
+      }
+    });
   }
 
   /** 文を実行せずに、引数の名前と結果の列を調べる (Hrana の describe)。 */
@@ -281,28 +327,16 @@ export class EngineExecutor implements SqlExecutorLike {
 
   async batch(stmts: readonly WireStatement[], opts: ExecOptions = {}): Promise<WireResult[]> {
     if (stmts.length === 0) return [];
-    // 1 文だけなら自動確定と同じ原子性になる。DDL の 1 文も通せる。
-    if (stmts.length === 1) return [await this.execute(stmts[0]!, opts)];
+    // 1 文だけなら、自動確定と同じ原子性になる (1 つの文面に文が 2 つ以上あれば、ならない)。
+    if (stmts.length === 1 && splitTopLevel(stmts[0]!.sql).length === 1 && !opensTransaction(stmts[0]!.sql)) return [await this.execute(stmts[0]!, opts)];
     const session = new SessionTxnClient(this.client, opts.bookmark);
     const engine = engineFor(session, this.opts);
-    let out: WireResult[] = [];
     try {
-      await engine.runSteps([
-        { statement: () => ({ sql: "BEGIN" }), restarted: () => (out = []) },
-        // COMMIT や ROLLBACK を実行してしまうと、前の文だけが確定してから誤りになる。batch は全部か無かなので、実行せずに断る。
-        ...stmts.map((stmt) => ({
-          ...wireStep(engine, session, this.opts.runtime, () => stmt, (r) => out.push(r)),
-          keepsTransaction: () => new DinfError("a batch statement cannot end the batch transaction", "SQLITE_MISUSE"),
-        })),
-        { statement: () => ({ sql: "COMMIT" }) },
-      ]);
+      return await allOrNothing(engine, session, this.opts.runtime, stmts, "BEGIN", "COMMIT");
     } catch (e) {
       if (engine.inTransaction()) await engine.rollback().catch(() => {});
       throw e;
     }
-    // 確定の時刻を、全ての結果の bookmark に載せる。
-    const bookmark = session.bookmark;
-    return out.map((r) => ({ ...r, bookmark: laterBookmark(r.bookmark, bookmark) }));
   }
 
   async openSession(opts: ExecOptions = {}): Promise<EngineSession> {

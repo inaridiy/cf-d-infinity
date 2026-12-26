@@ -88,6 +88,31 @@ describe("引数の番号付け (SQLite の字句の順)", () => {
     expect(r.params).toEqual([sqlInt(1), sqlInt(2), null, null, sqlInt(5), sqlText("X"), sqlText("X"), null, null, null]);
   });
 
+  it("名前に渡された NULL は、記号の違う同じ名前の値にも、位置の引数にも負けない (全ての組合せ)", () => {
+    const db = new DatabaseSync(":memory:");
+    const query = db.prepare("SELECT :a, @a, $a");
+    query.setReturnArrays(true);
+    query.setAllowBareNamedParameters(false);
+    const position = [sqlInt(91), sqlInt(92), sqlInt(93)];
+    // 渡さない・NULL・値。
+    const given = (n: number) => [undefined, null, sqlInt(n)] as const;
+    for (const colon of given(1)) for (const at of given(2)) for (const dollar of given(3)) for (const bare of given(4)) {
+      const all = { ":a": colon, "@a": at, $a: dollar, a: bare };
+      const named = Object.fromEntries(Object.entries(all).filter(([, v]) => v !== undefined)) as Record<string, ReturnType<typeof sqlInt> | null>;
+      const { params } = resolveStatement({ sql: "SELECT :a, @a, $a", args: position, named });
+      const say = JSON.stringify(Object.entries(named).map(([k, v]) => [k, v && Number(v.value)]));
+      // 綴りの同じ名前、記号の無い名前、記号の違う名前の順に、渡されたものを使う。どれも渡されていなければ、位置の引数。
+      const pick = (own: string) => [own, "a", ":a", "@a", "$a"].filter((k) => k in named).map((k) => named[k])[0];
+      expect(params, say).toEqual([":a", "@a", "$a"].map((own, i) => (pick(own) === undefined ? position[i] : pick(own))));
+      // 記号の付いた名前を全部渡せば、SQLite の束縛と同じ。
+      if (colon === undefined || at === undefined || dollar === undefined) continue;
+      const values = { ":a": colon, "@a": at, $a: dollar };
+      const row = query.get(Object.fromEntries(Object.entries(values).map(([k, v]) => [k, v && Number(v.value)]))) as unknown as unknown[];
+      expect(params.map((v) => v && Number(v.value)), say).toEqual(row);
+    }
+    db.close();
+  });
+
   it("D1 の bind は束縛の順でなく文面の順に届く (SELECT の列の ? と FROM の副問い合わせの ?)", async () => {
     const c = cluster();
     const { db } = d1(c);

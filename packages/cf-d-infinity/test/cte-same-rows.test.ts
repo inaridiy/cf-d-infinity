@@ -154,7 +154,8 @@ describe("包んだ CTE は、どれかの参照が読む列だけを覚える",
     // 包んだ CTE の中の、別の包んだ CTE。
     ["WITH v AS (SELECT * FROM posts LIMIT 10000), w AS (SELECT * FROM v LIMIT 9000) SELECT count(*) FROM w x JOIN w y ON y.id = x.id JOIN v z ON z.id = x.id", [["9000"]]],
   ] as const)
-    it(sql, async () => expect(await rows(sql)).toEqual(want));
+    // 覚えた 1 万行を行ごとに読む相関副問い合わせは、1 億行を見る (単独で 15 秒ほど)。ほかの試験と並ぶと 30 秒を超える。
+    it(sql, async () => expect(await rows(sql)).toEqual(want), 120_000);
 
   it("参照ごとに読む列が違っても、どの参照が先に走っても、同じ行の同じ列を読む", async () => {
     // owner だけを読む参照、at だけを読む参照、両方を読む参照。覚える列は id、owner、at で、列の位置はどの参照でも同じ。

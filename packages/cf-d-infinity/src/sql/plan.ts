@@ -386,10 +386,10 @@ export interface Shared<P> {
   /** 乱数を含む CTE。1 か所でしか読まれなくても、1 度だけ実行する。 */
   readonly always?: true;
   /**
-   * 書きながら評価する式の中の、1 度だけ作る導出表 (dml-subqueries.ts)。作る時で中身が変わるので、読まれるのを待たずに、この節を
-   * 含む副問い合わせを初めて評価する時に作る。
+   * 行を書きながら評価する式が読む、1 度だけ作る導出表 (dml-subqueries.ts)。作る時で中身が変わるので、読まれるのを待たずに、この節を
+   * FROM に持つ副問い合わせを初めて評価する時に作る (exec/operators.ts の buildEager)。結合に直した副問い合わせでも同じ。
    */
-  readonly eager?: true;
+  readonly eager?: true | undefined;
   /**
    * 列の刈り込みが決めた、覚える列 (中身の出力の位置。この節の出力の順)。どの参照も読まない列は、覚える行に入れない。
    * 同じ CTE の節は、全部が同じ中身と同じ列を持つ (optimizer-logical.ts の prunePlan)。決めていない節は、全部の列を覚える。

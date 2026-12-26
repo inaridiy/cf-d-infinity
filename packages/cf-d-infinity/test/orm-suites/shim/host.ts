@@ -30,7 +30,7 @@ export interface HostSession {
   describe(sql: string): Promise<StatementDescription>;
   sequence(sql: string): Promise<void>;
   /** 1 つの要求で届いた段 (Hrana の batch)。 */
-  batch(steps: readonly SessionStep[]): Promise<void>;
+  runSteps(steps: readonly SessionStep[]): Promise<void>;
   inTransaction(): boolean;
   readonly bookmark: string | null;
   close(): Promise<void>;
@@ -141,10 +141,10 @@ function dinfDatabase(name: string): HostDatabase {
         get bookmark() {
           return s.bookmark;
         },
-        batch: (steps) =>
+        runSteps: (steps) =>
           RELAXED.has("catalog")
             ? stepwise(session, steps)
-            : pump(() => s.batch(steps.map((step) => ({ ...step, statement: () => relaxed(step.statement()) })))),
+            : pump(() => s.runSteps(steps.map((step) => ({ ...step, statement: () => relaxed(step.statement()) })))),
         close: () => pump(() => s.close()),
       };
       return session;
@@ -211,7 +211,7 @@ class SqliteSession implements HostSession {
   async execute(stmt: WireStatement) {
     return this.executeSync(stmt);
   }
-  batch(steps: readonly SessionStep[]) {
+  runSteps(steps: readonly SessionStep[]) {
     return stepwise(this, steps);
   }
   async describe(sql: string): Promise<StatementDescription> {
@@ -349,8 +349,8 @@ function recording(inner: HostDatabase): HostDatabase {
     execute: (stmt) => recorded(inner.name, conn, stmt, () => s.execute(stmt)),
     describe: (sql) => s.describe(sql),
     sequence: (sql) => recorded(inner.name, conn, sql, () => s.sequence(sql)),
-    batch: (steps) =>
-      s.batch(
+    runSteps: (steps) =>
+      s.runSteps(
         steps.map((step) => {
           let stmt: WireStatement = { sql: "" };
           return {

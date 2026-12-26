@@ -72,7 +72,6 @@ import {
   type SubqueryRunner,
 } from "../sql/expr";
 import { isEvalError, isPure } from "../sql/fallible";
-import { eagerNodes } from "../sql/dml-subqueries";
 import { castToRealValue } from "../sql/functions";
 import { jsonTableRows } from "../sql/json";
 import { optimizeAndPlan, type OptimizeOptions } from "../sql/optimizer";
@@ -135,14 +134,25 @@ export interface ExecRuntime {
   readonly topN?: { readonly scan: PhysicalPlan; readonly orderBy: readonly OrderByItem[]; readonly n: number };
 }
 
-/** 覚える節 (plan.ts の Shared) のうち、まだ作っていないものを作る。 */
-export async function buildShared(nodes: readonly Extract<LogicalPlan, { kind: "shared" }>[], rt: ExecRuntime): Promise<void> {
+/** 計画の FROM にある節のうち、読まれるのを待たずに作るもの (plan.ts の Shared.eager) を作る。その計画を初めて評価する時に呼ぶ。 */
+export async function buildEager(plan: PhysicalPlan, rt: ExecRuntime): Promise<void> {
+  if (plan.kind === "shared") return void (plan.eager && (await sharedRows(plan, rt)));
+  if ("input" in plan) await buildEager(plan.input, rt);
+  if ("left" in plan) await buildEager(plan.left, rt);
+  if ("right" in plan) await buildEager(plan.right, rt);
+  if ("arms" in plan) for (const arm of plan.arms) await buildEager(arm, rt);
+}
+
+/** 覚える節の行。まだ作っていなければ作る。 */
+async function sharedRows(plan: Extract<PhysicalPlan, { kind: "shared" }>, rt: ExecRuntime): Promise<UncorrelatedCacheEntry> {
   const cache = rt.uncorrelatedCache!;
-  for (const { key, input } of nodes) {
-    if (cache.has(key)) continue;
-    const plan = optimizeAndPlan(input, { ...rt.optOptions, params: rt.params, nowMs: rt.nowMs, maxMemoryBytes: rt.maxMemoryBytes });
-    cache.set(key, { rows: await collectPlanRows(plan, { ...rt, outerRows: undefined }), complete: true });
+  let entry = cache.get(plan.key);
+  if (!entry) {
+    await buildEager(plan.input, rt);
+    entry = { rows: await collectPlanRows(plan.input, { ...rt, outerRows: undefined }), complete: true, columns: plan.columns };
+    cache.set(plan.key, entry);
   }
+  return entry;
 }
 
 /** `ExecRuntime` から `EvalContext` (非相関サブクエリキャッシュ統合済み) を構築する。 */
@@ -182,7 +192,7 @@ export function buildEvalContext(rt: ExecRuntime): EvalContext {
         // 相関副問い合わせは外側の行ごとに答えが変わる。
         stepCache: undefined,
       };
-      await buildShared(eagerNodes(query), subRt);
+      await buildEager(plan, subRt);
       const rows = await collectPlanRows(plan, subRt, maxRows);
       if (!correlated) {
         const complete = maxRows === undefined || rows.length < maxRows;
@@ -1926,7 +1936,7 @@ class HashJoinOperator implements BatchOperator {
 
   constructor(
     private readonly plan: Extract<PhysicalPlan, { kind: "hash_join" }>,
-    rt: ExecRuntime,
+    private readonly rt: ExecRuntime,
     drained: boolean,
   ) {
     this.shared = plan.buildOnce ? rt.stepCache : undefined;
@@ -1953,6 +1963,8 @@ class HashJoinOperator implements BatchOperator {
   private async buildRight(): Promise<void> {
     if (this.built) return;
     this.built = true;
+    // 結合に直した副問い合わせは、右を作る時が、初めて評価する時である。
+    if (this.plan.lazyBuild) await buildEager(this.plan.right, this.rt);
     const kLen = this.plan.rightKeys.length;
     const nullAware = this.plan.joinType === "ANTI_NULL_AWARE";
     const corrLen = nullAware ? kLen - 1 : kLen;
@@ -3076,13 +3088,8 @@ class SharedOperator implements BatchOperator {
     this.cursor = 0;
   }
   async next(): Promise<Batch | null> {
-    const cache = this.rt.uncorrelatedCache!;
-    let entry = cache.get(this.plan.key);
+    const entry = await sharedRows(this.plan, this.rt);
     const { columns } = this.plan;
-    if (!entry) {
-      entry = { rows: await collectPlanRows(this.plan.input, this.rt), complete: true, columns };
-      cache.set(this.plan.key, entry);
-    }
     // 同じ CTE の節は同じ列を持つ (列の刈り込みが保つ)。破れていたら、違う列を読む前に止める。
     const kept = entry.columns;
     if (kept?.length !== columns?.length || kept?.some((c, i) => c !== columns![i])) {

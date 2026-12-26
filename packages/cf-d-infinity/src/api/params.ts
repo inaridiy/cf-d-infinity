@@ -19,11 +19,12 @@ export interface ResolvedStatement {
   readonly names: (string | null)[];
 }
 
+/** 名前に渡された値。渡されていなければ undefined (null は、渡された SQL の NULL)。綴りの同じ名前が、記号の違う名前より先。 */
 function lookupNamed(named: Readonly<Record<string, SqlValue>> | undefined, name: string): SqlValue | undefined {
   if (!named) return undefined;
-  const own = (k: string) => (Object.prototype.hasOwnProperty.call(named, k) ? named[k] : undefined);
   const bare = name.slice(1);
-  return own(name) ?? own(bare) ?? own(":" + bare) ?? own("@" + bare) ?? own("$" + bare);
+  const given = [name, bare, ":" + bare, "@" + bare, "$" + bare].find((k) => Object.prototype.hasOwnProperty.call(named, k) && named[k] !== undefined);
+  return given === undefined ? undefined : named[given];
 }
 
 /** 位置と名前の引数から、文面の番号どおりの位置の引数の並びを作る。引数のない番号は NULL (SQLite と同じ)。 */
@@ -40,7 +41,8 @@ export function resolveStatement(stmt: WireStatement): ResolvedStatement {
     const max = numbering.max;
     for (let i = 0; i < max; i++) {
       const name = slotNames[i] ?? null;
-      params.push((name !== null ? lookupNamed(named, name) : undefined) ?? args[i] ?? null);
+      const byName = name !== null ? lookupNamed(named, name) : undefined;
+      params.push(byName !== undefined ? byName : (args[i] ?? null));
     }
     if (first) names = Array.from({ length: max }, (_, i) => slotNames[i] ?? null);
     first = false;

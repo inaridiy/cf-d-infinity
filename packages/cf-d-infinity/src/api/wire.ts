@@ -38,6 +38,11 @@ export interface WireResult {
 /** 接続 1 本 (SQLite の 1 接続にあたる)。明示取引はこの上でだけ続く。 */
 export interface SqlSessionLike {
   execute(stmt: WireStatement): Promise<WireResult & { readonly inTransaction: boolean }>;
+  /**
+   * 全文を、開いた取引の一部として、全部か無かで実行する (D1 の batch)。1 文でも失敗すれば、この batch の書込だけを巻き戻し、取引は
+   * 開いたまま残る。取引や、batch の外の SAVEPOINT を終える文は、実行せずに断る。
+   */
+  batch(stmts: readonly WireStatement[]): Promise<WireResult[]>;
   /** 取引が開いているか。失敗した文は結果を返さないので、その後の状態はこれで確かめる (失敗した COMMIT は取引を終えている)。 */
   inTransaction(): boolean | Promise<boolean>;
   /** 開いた取引があれば巻き戻して閉じる。何度呼んでもよい。 */
@@ -327,6 +332,58 @@ export function leadingKeyword(sql: string): string {
 export function opensTransaction(sql: string): boolean {
   const k = leadingKeyword(sql);
   return k === "BEGIN" || k === "SAVEPOINT";
+}
+
+/**
+ * 文面を最上位の `;` で切る (引用と注釈の中の `;` は切らない)。字句解析器を持ち込まないための最小の読み手で、
+ * 誤った字句は切らずにそのまま残し、実行層の構文解析に断らせる。
+ */
+export function splitTopLevel(sql: string): string[] {
+  const parts: string[] = [];
+  let from = 0;
+  let i = 0;
+  let content = false;
+  const n = sql.length;
+  while (i < n) {
+    const c = sql[i]!;
+    if (c === "-" && sql[i + 1] === "-") {
+      const nl = sql.indexOf("\n", i);
+      i = nl < 0 ? n : nl + 1;
+      continue;
+    }
+    if (c === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end < 0 ? n : end + 2;
+      continue;
+    }
+    if (c === "'" || c === '"' || c === "`" || c === "[") {
+      const close = c === "[" ? "]" : c;
+      let j = i + 1;
+      for (; j < n; j++) {
+        if (sql[j] === close) {
+          if (close !== "]" && sql[j + 1] === close) {
+            j++;
+            continue;
+          }
+          break;
+        }
+      }
+      i = j + 1;
+      content = true;
+      continue;
+    }
+    if (c === ";") {
+      if (content) parts.push(sql.slice(from, i));
+      from = i + 1;
+      content = false;
+      i++;
+      continue;
+    }
+    if (!/\s/.test(c)) content = true;
+    i++;
+  }
+  if (content) parts.push(sql.slice(from));
+  return parts;
 }
 
 // ---- bookmark ----

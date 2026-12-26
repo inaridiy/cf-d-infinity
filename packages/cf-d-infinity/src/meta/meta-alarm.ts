@@ -28,8 +28,6 @@ export interface MetaAlarmFaults extends SplitPolicyFaults {
   autoSplitSkipsRecover?: boolean;
   /** Q3b: 予約が 1 つでもあれば、その時刻に依らず ensureArmed が何もしない。 */
   alarmStaysLate?: boolean;
-  /** Q3b: DDL に譲って書き出しを捨てた回を、試行に数えない。 */
-  yieldNotCounted?: boolean;
   /** Q3b: 希望を記録してもアラームを予約しない (MetaDO が要求を受けた後の ensureArmed を省く)。 */
   wishDoesNotArm?: boolean;
 }
@@ -255,13 +253,6 @@ export class MetaAlarmMultiplexer {
       } catch (e) {
         return { settled, error: e instanceof Error ? e.message : String(e) };
       }
-      // 未決定のまま残っていたものは、調整役が後始末の前に消えた。捨てた書き出しとして数え、運用者の希望なら中止で決着させる。
-      for (const { plan, state } of unfinished) {
-        if (state !== "pending") continue;
-        const lost = "the split coordinator was lost";
-        if (await meta.splitRequest(plan.splitId)) await meta.abortSplitRequest(plan.splitId, "ConflictError", lost);
-        else await meta.failSplitWish(plan.parent.regionId, lost);
-      }
     }
     const job = await meta.nextSplitJob();
     if (!job) return { settled };
@@ -276,7 +267,7 @@ export class MetaAlarmMultiplexer {
     const base = { kind: job.kind, regionId, ...(job.kind === "request" ? { splitId } : {}) } as const;
     /** 始めずに終える。運用者の希望は理由つきの中止で決着し、Region の希望は理由を残して捨てる。 */
     const refuse = async (e: Error): Promise<SplitJobReport> => {
-      if (job.kind === "request") await meta.abortSplitRequest(splitId, e.name, e.message);
+      if (job.kind === "request") await meta.abortSplitRequest(splitId, { name: e.name, message: e.message });
       else await meta.dropSplitWish(regionId, e.message);
       return { ...base, outcome: job.kind === "request" ? "aborted" : "dropped", reason: e.message };
     };
@@ -334,10 +325,10 @@ export class MetaAlarmMultiplexer {
     } catch (e) {
       const error = e instanceof Error ? e : new Error(String(e));
       const yielded = error instanceof SplitYieldError;
-      if (job.kind === "request") await meta.abortSplitRequest(splitId, error.name, error.message);
-      // 書き出しを始める前の失敗 (予約が断られたなど) は費用が無い。待ってやり直すだけで、数えない。
+      // 書き出しを始めた後の失敗は、中止の決定が数えている (abortSplit)。始める前の失敗 (予約が断られたなど) には、決定が無い:
+      // 運用者の希望はここで決着させ、Region の希望は、費用が無いので数えずに、待ってやり直す。
+      if (job.kind === "request") await meta.abortSplitRequest(splitId, { name: error.name, message: error.message });
       else if (!exported) this.blockedUntil = runtime.now() + this.blockedRecheckMs;
-      else await meta.failSplitWish(regionId, error.message, !(yielded && this.faults.yieldNotCounted));
       return { ...base, splitId, outcome: !exported && job.kind === "wish" ? "blocked" : "aborted", reason: error.message, ...(yielded ? { yielded } : {}) };
     }
   }

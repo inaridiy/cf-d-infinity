@@ -751,6 +751,10 @@ function wrapInCoprocessorIfEligible(
 
 type CoprocessorScan = Extract<PhysicalPlan, { kind: "coprocessor_scan" }>;
 
+/** Coprocessor が行ごとに評価する式 (条件・出力・並び) に、行の値によって誤りになりうるものがあるか。 */
+const coprocessorCanFail = ({ coprocessorPlan: { filter, project } }: CoprocessorScan, orderBy: readonly OrderByItem[]) =>
+  [...(filter ? [filter] : []), ...(project ?? []), ...orderBy.map((o) => o.expr)].some((e) => canFail(e));
+
 /**
  * slot を併合して読む上位 n 件を、そのまま使えるか。
  *
@@ -1253,6 +1257,12 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
               schema: plan.schema,
             };
           }
+          if (found && !found.readBound && coprocessorCanFail(sortChild, orderBy)) {
+            // Region がそれぞれ索引の順に自分の上位 n 件を選ぶと、どの行まで式を評価するかが Region の分かれ方で変わる。誤りになりうる
+            // 式があれば、Worker が索引の順に読み、答えが決まるまでに届いた行だけを評価する (索引で行を引く計画と同じ)。
+            const { fallbackPlan } = found.plan as CoprocessorScan;
+            return { kind: "top_n", input: fallbackPlan, orderBy, limit: limitNum, offset: offsetNum, primaryKeyPresorted: true, presortedKeys: found.presortedKeys, schema: plan.schema };
+          }
           // 併合を使えない (誤りになりうる式を、Region ごとに違う行で評価することになる) なら、表を読んで上位を選ぶ。
           const idxOriented = found?.readBound && !merged ? null : found;
           const baseCopro = (idxOriented?.plan ?? sortChild) as Extract<
@@ -1408,7 +1418,7 @@ function lowerToPhysical(plan: LogicalPlan, opts: OptimizeOptions, underLimit = 
       return lowerToPhysical(plan.input, opts, underLimit);
 
     case "shared": {
-      const { uses: _uses, ref: _ref, always: _always, eager: _eager, ...shared } = plan;
+      const { uses: _uses, ref: _ref, always: _always, ...shared } = plan;
       return { ...shared, input: lowerToPhysical(plan.input, opts) };
     }
 

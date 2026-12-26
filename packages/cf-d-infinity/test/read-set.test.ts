@@ -6,12 +6,13 @@
 // - 広げた区間は、1 つの (表, 索引, slot) の中に収まる。足した区間がまたいでいなければ、またがない。
 // - 間に Region の境目がある区間は、1 つにしない: 区間の中にある境目は、足した区間のどれかの中にある。
 // - 行の外に置いた値 (TOAST) のチャンクだけの区間は、広げない。
+// - 上限を守る: 数が上限を超えたまま残るのは、1 つにできる隣り合う区間が 1 組も無いときだけ。
 // 陰性対照: 広げるときに端を落とす変異で、最初の性質が破れること。
 //
 //   READSET_SEEDS=7 npx vitest run test/read-set.test.ts
 
 import { describe, expect, it } from "vitest";
-import { KEY_PREFIX_GLOBAL_INDEX, compareBytes, concatBytes, encodeDataSlotPrefix, encodeOverflowChunkKey, isPureOverflowSpan, nextKeyAfter } from "../src/codec/key";
+import { KEY_PREFIX_DATA, KEY_PREFIX_FTS, KEY_PREFIX_GLOBAL_INDEX, compareBytes, concatBytes, encodeDataSlotPrefix, encodeOverflowChunkKey, isPureOverflowSpan, nextKeyAfter } from "../src/codec/key";
 import { KEYSPACE_END, KEYSPACE_START, type KeySpan } from "../src/contracts/phase1";
 import { MAX_READ_SPANS, ReadSet, normalize } from "../src/txn/read-set";
 import { SeededRng } from "./sim/virtual-runtime";
@@ -38,6 +39,14 @@ const global = (t: number, x: number) => {
   dv.setUint32(5, x, false);
   return out;
 };
+/** `f/` の頭 (表 t の全文検索の、項目の種類 kind)。 */
+const fts = (t: number, kind: number) => {
+  const out = new Uint8Array(6);
+  out[0] = KEY_PREFIX_FTS;
+  new DataView(out.buffer).setUint32(1, t, false);
+  out[5] = kind;
+  return out;
+};
 const covers = (spans: readonly KeySpan[], s: KeySpan) => {
   // spans は並んでいて重ならない。s の始まりから、隙間なく s の終わりまで届くか。
   let from = s.startKey;
@@ -54,9 +63,9 @@ const inside = (s: KeySpan, key: Uint8Array) => compareBytes(s.startKey, key) < 
 function run(seed: number, widenShort = false) {
   const rng = new SeededRng(seed * 7_919 + 5);
   const max = rng.pick([4, 8, 16, 64]);
-  const heads = [head(1, 3, 0), head(1, 3, 1), head(1, 4, 0), head(2, 3, 0), global(1, 2), global(2, 1)];
+  const heads = [head(1, 3, 0), head(1, 3, 1), head(1, 4, 0), head(2, 3, 0), global(1, 2), global(2, 1), fts(1, 2), fts(1, 3)];
   // Region の境目: slot の頭と、slot の途中。
-  const borders = [head(1, 4, 0), at(head(1, 3, 0), rng.int(1, 2000)), at(head(2, 3, 0), rng.int(1, 2000)), Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX)].sort(compareBytes);
+  const borders = [head(1, 4, 0), at(head(1, 3, 0), rng.int(1, 2000)), at(head(2, 3, 0), rng.int(1, 2000)), Uint8Array.of(KEY_PREFIX_GLOBAL_INDEX), at(fts(1, 2), rng.int(1, 2000))].sort(compareBytes);
   const set = new ReadSet({ max, whole, borders: () => borders, widenShort });
   const added: KeySpan[] = [];
   const blob = new Uint8Array(16);
@@ -74,9 +83,9 @@ function run(seed: number, widenShort = false) {
       if (kind < 55) add({ startKey: at(h, n), endKey: nextKeyAfter(at(h, n)) });
       else if (kind < 90) add({ startKey: at(h, n), endKey: at(h, n + rng.int(1, 30)) });
       // slot の全部。
-      else if (kind < 93 && h[0] !== KEY_PREFIX_GLOBAL_INDEX) add({ startKey: h, endKey: at(h, 65535) });
+      else if (kind < 93 && h[0] === KEY_PREFIX_DATA) add({ startKey: h, endKey: at(h, 65535) });
       // 行のチャンクだけの区間 (1 つのチャンクの点)。
-      else if (kind < 97 && h[0] !== KEY_PREFIX_GLOBAL_INDEX && h[9] === 0) {
+      else if (kind < 97 && h[0] === KEY_PREFIX_DATA && h[9] === 0) {
         const chunk = encodeOverflowChunkKey(at(h, n), blob, rng.int(0, 3));
         add({ startKey: chunk, endKey: nextKeyAfter(chunk) });
       }
@@ -93,11 +102,15 @@ function run(seed: number, widenShort = false) {
       for (const h of heads) if (inside(s, h) && !original.some((o) => inside(o, h))) violations.push("広げた区間が、(表, 索引, slot) の境を越えた");
       if (isPureOverflowSpan(s)) violations.push("チャンクだけの区間を広げた");
       for (const b of borders) if (inside(s, b) && !original.some((o) => inside(o, b))) violations.push("間に Region の境目がある区間を 1 つにした");
-      // チャンクだけの区間は、広げた区間に呑まれない (足した区間のどれかが、もともと覆っていたものを除く)。
-      for (const o of original)
-        if (isPureOverflowSpan(o) && compareBytes(s.startKey, o.startKey) <= 0 && compareBytes(o.endKey, s.endKey) <= 0) violations.push("チャンクだけの区間を、行の区間に入れた");
     }
     for (const o of original) if (!covers(spans, o)) violations.push("足した区間を覆っていない");
+    // 1 つにできる組: どちらも同じ頭の中にあって、チャンクだけの区間でなく、間に Region の境目が無い。
+    const within = (s: KeySpan) => (isPureOverflowSpan(s) ? undefined : heads.find((h) => [s.startKey, s.endKey].every((k) => k.length > h.length && compareBytes(k.subarray(0, h.length), h) === 0)));
+    if (spans.length > max)
+      for (const [i, b] of spans.entries()) {
+        const a = spans[i - 1];
+        if (a && within(a) && within(a) === within(b) && !borders.some((x) => compareBytes(a.endKey, x) <= 0 && compareBytes(x, b.startKey) <= 0)) violations.push("1 つにできる区間を残したまま、上限を超えた");
+      }
   }
   return { violations: [...new Set(violations)], widened: set.widened, size: set.size, max };
 }

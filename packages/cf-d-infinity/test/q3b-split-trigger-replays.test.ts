@@ -392,6 +392,37 @@ describe("Q3b: アラームの実行がどの境目で消えても、次のア�
     for (const p of ["meta:reserveSplit", "region:exportSnapshotPage", "r2:put", "region:installSnapshotPage", "region:beginDrain", "region:freeze", "region:inheritClockFloor", "meta:commitSplit", "region:retireDeleteAll", "meta:markSplitDelivered"])
       expect([...seen], p).toContain(p);
   }, 180_000);
+
+  it("片付けの途中でもう一度消えても、捨てた書き出しは 1 つずつ数えられ、運用者の要求は 1 度で決着する", async () => {
+    // 1 回目は書き出しか水和か Drain の途中で消し、2 回目 (片付け) は、その中の呼び出しの前で順に消す。
+    const secondLost = new Set<string>();
+    for (const operator of [false, true]) {
+      for (const at of ["region:exportSnapshotPage", "region:installSnapshotPage", "region:freeze", "meta:commitSplit"]) {
+        for (let k = 0; k < 14; k++) {
+          await scenario(undefined, async (c, engine) => {
+            const label = `${operator ? "operator" : "wish"} ${at} k=${k}`;
+            await load(engine, 200);
+            if (operator) await c.metaRpc.requestSplit("op", "r0", null);
+            else await maintainAll(c);
+            let point = "";
+            const lose = (p: string, i: number, run: number) => (run === 0 ? p === at : run === 1 && i === k && ((point = p), true));
+            // 最後まで走れた最初の実行まで。その実行は片付けだけをし、試行の待ちが明けるまで、次の書き出しを始めない。
+            for (let run = 0; ; run++) {
+              await sleep(c.rt, Math.max(0, c.metaAlarmAt! - c.rt.now()));
+              if ((await c.fireMetaAlarm((p, i) => lose(p, i, run))) !== "lost") break;
+            }
+            if (point) secondLost.add(point);
+            expect(refusing(c), label).toEqual([]);
+            expect(exportsStarted(c), label).toBeLessThanOrEqual(1);
+            if (operator) expect(c.meta.splitRequest("op"), label).toMatchObject({ state: "aborted", tries: 1 });
+            else expect(c.meta.splitWishes(), label).toMatchObject([{ state: "open", tries: 1 }]);
+            expect(await count(engine), label).toBe(200);
+          });
+        }
+      }
+    }
+    for (const p of ["meta:abortSplit", "region:unfreeze", "meta:markSplitDelivered"]) expect([...secondLost], p).toContain(p);
+  }, 180_000);
 });
 
 describe("Q3b: 利用者から見た自動 Split", () => {
@@ -495,6 +526,12 @@ describe("Q3b の故障スイッチ", () => {
     else expect(n).toBe(SPLIT_MAX_TRIES);
   });
 
+  it.each([false, true])("abortNotCounted=%s → noSpin: 中止の決定が、捨てた試行を数える", async (on) => {
+    const n = await exportsUnderLoss({ abortNotCounted: on }, () => ({ lose: (p) => p === "region:installSnapshotPage" }));
+    if (on) expect(n).toBeGreaterThan(SPLIT_MAX_TRIES);
+    else expect(n).toBe(SPLIT_MAX_TRIES);
+  });
+
   it.each([false, true])("yieldNotCounted=%s → noSpin: DDL に譲って捨てた書き出しも数える", async (on) => {
     // 書き出しの最初のページの後で、いつも DDL が来る (予約中の Split に断られて待つ)。
     const c = cluster({ yieldNotCounted: on });
@@ -546,7 +583,6 @@ describe("Q3b の故障スイッチ", () => {
       const job = fired && fired !== "lost" ? fired.splits.job : undefined;
       // 譲った後は、DDL が待っている間、次の Split も始めない。
       if (job?.outcome !== "committed") {
-        c.meta.failSplitWish("r0", "test: make the wish ripe again", false);
         await sleep(c.rt, 1_000);
         expect(c.meta.ddlWaiting()).toBe(true);
       }

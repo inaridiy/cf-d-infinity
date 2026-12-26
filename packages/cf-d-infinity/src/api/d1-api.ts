@@ -18,6 +18,7 @@ import {
   rowArrays,
   rowidOut,
   rowObjects,
+  splitTopLevel,
   type IntMode,
   type JsValue,
   type SqlExecutorLike,
@@ -164,9 +165,14 @@ export class D1Database {
     } catch (e) {
       // 取引を開く文自体が失敗した接続は、何も持たないので返す。ほかの文の失敗は、SQLite と同じく取引を終わらせない (COMMIT を除く)。
       if (opened && !many) await this.unpin(pinned);
-      else pinned.open = await Promise.resolve(pinned.session.inTransaction()).catch(() => false);
+      else await this.refresh(pinned);
       throw e;
     }
+  }
+
+  /** 失敗した後の、取引が開いているかを接続に聞き直す。 */
+  private async refresh(pinned: Pinned) {
+    pinned.open = await Promise.resolve(pinned.session.inTransaction()).catch(() => false);
   }
 
   /** 開いた取引の接続。取引の終わった接続は、ROLLBACK を受けるとき (rollback) のほかは返す。残すと、後の batch が 1 取引にならない。 */
@@ -184,7 +190,8 @@ export class D1Database {
 
   /**
    * D1 と同じく全文を 1 取引で実行する。どれかが失敗すれば何も残さない。DDL も含めてよい (取引の手元の版だけを変え、
-   * COMMIT で一度に公開する。Q9)。
+   * COMMIT で一度に公開する。Q9)。開いた取引の中の batch は、その取引の一部になる。そのときも全部か無かで、失敗しても、
+   * batch より前の書込と取引は残る。
    */
   async batch<T = Record<string, JsValue>>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
     if (!Array.isArray(statements)) throw new DinfError("batch() takes an array of prepared statements", "SQLITE_MISUSE");
@@ -193,14 +200,14 @@ export class D1Database {
         throw new DinfError(`statement ${i + 1} is not a prepared statement made by prepare()`, "SQLITE_MISUSE");
       return s.statement();
     });
-    if (await this.openPinned()) {
-      // 開いた取引の中の batch は、その取引に含める (SQLite の接続と同じ)。
-      const out: D1Result<T>[] = [];
-      for (const s of stmts) out.push(d1Result<T>(await this.runStatement(s), this.intMode));
-      return out;
+    const pinned = await this.openPinned();
+    try {
+      const results = await (pinned ? pinned.session.batch(stmts) : this.executor.batch(stmts, { bookmark: this.bookmark }));
+      return results.map((r) => d1Result<T>(this.seen(r), this.intMode));
+    } catch (e) {
+      if (pinned) await this.refresh(pinned);
+      throw e;
     }
-    const results = await this.executor.batch(stmts, { bookmark: this.bookmark });
-    return results.map((r) => d1Result<T>(this.seen(r), this.intMode));
   }
 
   /**
@@ -258,56 +265,4 @@ export class D1DatabaseSession extends D1Database {
   getBookmark(): string | null {
     return this.currentBookmark;
   }
-}
-
-/**
- * 文面を最上位の `;` で切る (引用と注釈の中の `;` は切らない)。字句解析器を持ち込まないための最小の読み手で、
- * 誤った字句は切らずにそのまま残し、実行層の構文解析に断らせる。
- */
-function splitTopLevel(sql: string): string[] {
-  const parts: string[] = [];
-  let from = 0;
-  let i = 0;
-  let content = false;
-  const n = sql.length;
-  while (i < n) {
-    const c = sql[i]!;
-    if (c === "-" && sql[i + 1] === "-") {
-      const nl = sql.indexOf("\n", i);
-      i = nl < 0 ? n : nl + 1;
-      continue;
-    }
-    if (c === "/" && sql[i + 1] === "*") {
-      const end = sql.indexOf("*/", i + 2);
-      i = end < 0 ? n : end + 2;
-      continue;
-    }
-    if (c === "'" || c === '"' || c === "`" || c === "[") {
-      const close = c === "[" ? "]" : c;
-      let j = i + 1;
-      for (; j < n; j++) {
-        if (sql[j] === close) {
-          if (close !== "]" && sql[j + 1] === close) {
-            j++;
-            continue;
-          }
-          break;
-        }
-      }
-      i = j + 1;
-      content = true;
-      continue;
-    }
-    if (c === ";") {
-      if (content) parts.push(sql.slice(from, i));
-      from = i + 1;
-      content = false;
-      i++;
-      continue;
-    }
-    if (!/\s/.test(c)) content = true;
-    i++;
-  }
-  if (content) parts.push(sql.slice(from));
-  return parts;
 }

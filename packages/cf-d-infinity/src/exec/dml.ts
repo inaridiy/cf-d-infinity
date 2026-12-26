@@ -113,7 +113,7 @@ import type {
 } from "../sql/plan";
 import { DEFAULT_MAX_OPERATOR_BYTES, estimateRowBytes } from "./coprocessor";
 import { executeFtsDelete, executeFtsInsert, executeFtsUpdate, ftsUpdatedRowid } from "./fts-dml";
-import { buildEvalContext, buildShared, collectPlanRows, type ExecRuntime } from "./operators";
+import { buildEager, buildEvalContext, collectPlanRows, type ExecRuntime } from "./operators";
 
 export interface DmlResult {
   readonly changes: number;
@@ -1218,6 +1218,7 @@ export async function executeInsert(
 ): Promise<DmlResult> {
   const rowwise = new RowwiseExprs(stmt);
   stmt = { ...stmt, upserts: rowwise.upserts(stmt.upserts), ...rowwise.returning() };
+  if (stmt.source) stmt = { ...stmt, source: rowwise.beforeWrites(stmt.source) };
   if (stmt.table.fts?.content || stmt.ftsHidden) return executeFtsInsert(stmt, txn, params, optOptions, nowMs, active.length > 0);
   const maxBytes = optOptions?.maxMemoryBytes ?? DEFAULT_MAX_OPERATOR_BYTES;
   const rt: ExecRuntime = {
@@ -1249,9 +1250,9 @@ export async function executeInsert(
     // 計画 (join-start.ts) は別の表の索引の順に行を出すので、番号を振る順には使わない。並べ替えの下では、選び直してよい。
     const written = inOrder === source ? undefined : optimizeAndPlan(source, { ...optOptions, params, nowMs, maxMemoryBytes: maxBytes, joinStart: "written" });
     const phys = !written ? plan(source) : followsNarrowedIndex(written) ? written : plan(inOrder);
+    await buildEager(phys, rt);
     sourceRows = await collectPlanRows(phys, rt);
   }
-  await buildShared(rowwise.prepared, rt);
 
   const { slotsFor, moving } = makeInitialSlots(table, stmt, ctx);
   const movesWithRowid = moving.some(readsLastRowid);
@@ -1657,7 +1658,7 @@ export async function executeUpdate(
     stmt.from !== undefined ||
     (!stmt.triggers && !stmt.targetPlan && !stmt.orderBy && !stmt.limit && written.some(exprContainsSubquery) && valuesFixedBeforeWrites(stmt.assignments, table.tableId));
 
-  const rowwise = new RowwiseExprs(stmt, planValues);
+  const rowwise = new RowwiseExprs(stmt);
   const assignments = planValues ? stmt.assignments : rowwise.set(stmt.assignments);
   stmt = { ...stmt, ...rowwise.returning() };
   const values = assignments.map((a) => a.expr);
@@ -1674,16 +1675,16 @@ export async function executeUpdate(
       stmt.offset,
       planValues ? { from: stmt.from, values } : undefined,
     );
-  const targetPhys = optimizeAndPlan(targetLogical, {
+  const targetPhys = optimizeAndPlan(rowwise.beforeWrites(targetLogical), {
     ...optOptions,
     params,
     nowMs,
     maxMemoryBytes: maxBytes,
   });
+  await buildEager(targetPhys, rt);
   const matched = await collectPlanRows(targetPhys, { ...rt, rowsFollow: true });
   const pkWidth = table.pkColumns.length;
   const matchedPks = stmt.orderBy && !stmt.from ? matched : distinctTargetsInKeyOrder(table, matched);
-  await buildShared(rowwise.prepared, rt);
   /** 代入する値が計画の側で決まっているなら、その行の値。 */
   const plannedValues = (rowIdx: number) => (planValues ? matchedPks[rowIdx]!.slice(pkWidth) : undefined);
 
@@ -1821,15 +1822,15 @@ export async function executeDelete(
   // 1. オプティマイザ経由で対象行の主キーだけを実体化 (最小 ReadSpan + Halloween 問題防止 + 非参照 TOAST 列の無水和)
   const targetLogical =
     stmt.targetPlan ?? buildDmlTargetPlan(table, stmt.alias, stmt.where, stmt.orderBy, stmt.limit, stmt.offset);
-  const targetPhys = optimizeAndPlan(targetLogical, {
+  const targetPhys = optimizeAndPlan(rowwise.beforeWrites(targetLogical), {
     ...optOptions,
     params,
     nowMs,
     maxMemoryBytes: maxBytes,
   });
+  await buildEager(targetPhys, rt);
   const matched = await collectPlanRows(targetPhys, { ...rt, rowsFollow: true });
   const matchedPks = stmt.orderBy ? matched : distinctTargetsInKeyOrder(table, matched);
-  await buildShared(rowwise.prepared, rt);
 
   // 2. 本体行だけを 1 回の batchGet で取得し、索引・FTS・RETURNING に必要な列だけを水和する (非参照 TOAST 列は 0 読取)
   const dataKeys = matchedPks.map((pkVals) => encodeDataKeyForPk(table, pkVals));

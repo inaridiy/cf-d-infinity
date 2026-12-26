@@ -40,7 +40,7 @@ import {
   nextSchemaRowid,
   tableText,
 } from "../sql/schema-text";
-import { DDL_WAITING_TTL_MS, SPLIT_COOLDOWN_MS, SPLIT_RETRY_DELAYS_MS, type SplitTiming } from "../split/split-policy";
+import { DDL_WAITING_TTL_MS, SPLIT_COOLDOWN_MS, SPLIT_RETRY_DELAYS_MS, SplitYieldError, type SplitTiming } from "../split/split-policy";
 import type { SqliteKvBackend } from "../storage/backend";
 import { applyAffinity, asciiFold, INT64_MAX } from "../value";
 
@@ -447,6 +447,10 @@ export interface MetaFaults {
   rewishResetsBackoff?: boolean;
   /** Q3b: 経路の公開で親の希望を消さず、経路にない Region の希望も受け取る。 */
   keepWishOfRetired?: boolean;
+  /** Q3b: DDL に譲って書き出しを捨てた回を、試行に数えない。 */
+  yieldNotCounted?: boolean;
+  /** Q3b: 中止を決めても、捨てた試行を数えず、運用者の希望も決着させない。 */
+  abortNotCounted?: boolean;
   /** Q3b: 中止で決着した運用者の希望を、同じ splitId の呼び直しでもう一度開く。 */
   operatorRetriesSameId?: boolean;
 }
@@ -509,6 +513,13 @@ export interface SplitWish {
   readonly notBeforeMs: number;
   readonly reason: string | null;
 }
+/** 分割を中止した理由。希望に残す。 */
+export interface SplitAbortReason {
+  readonly name: string;
+  readonly message: string;
+}
+/** 決定の前に調整役が消えた分割を、次のアラームが中止するときの理由。 */
+const COORDINATOR_LOST: SplitAbortReason = { name: "ConflictError", message: "the split coordinator was lost" };
 /** 運用者の splitRegion の希望と結果。splitId ごとに 1 つで、決着した結果は変わらない。 */
 export interface SplitRequest {
   readonly splitId: string;
@@ -1077,13 +1088,21 @@ export class MetaKernel {
     });
   }
 
-  abortSplit(splitId: string) {
+  /**
+   * 中止を決める。書き出しを捨てた後の始末も、commitSplit と同じく、決定と同じトランザクションで済ませる: 運用者の希望は中止で
+   * 決着し、Region の希望は試行を 1 つ数えて待つ。別々にすると、間で調整役が消えた回が数えられず、待ちも上限も効かない (Q3b)。
+   */
+  abortSplit(splitId: string, error: SplitAbortReason = COORDINATOR_LOST) {
     this.db.transactionSync(() => {
       const decided = this.splitDecision(splitId);
       if (decided?.state === "committed") throw new ConflictError("split already committed");
       if (decided) return;
       // 予約の応答を待たずに諦めた場合も記録し、後から届いた予約を拒む。
-      this.decideSplit(splitId, "aborted", this.pendingSplits().find((p) => p.splitId === splitId));
+      const plan = this.pendingSplits().find((p) => p.splitId === splitId);
+      this.decideSplit(splitId, "aborted", plan);
+      if (this.faults.abortNotCounted) return;
+      if (this.db.exec("SELECT 1 FROM split_requests WHERE split_id=?", splitId).length) this.settleRequest(splitId, error);
+      else if (plan) this.wasteTry(plan.parent.regionId, error.message, !(this.faults.yieldNotCounted && error.name === SplitYieldError.name));
     });
   }
 
@@ -1141,21 +1160,23 @@ export class MetaKernel {
    * 書き出しを始めた後に捨てた試行 (失敗・調整役の消失・DDL への譲り) を数える。SPLIT_MAX_TRIES 回で、理由を残して冷却に入る。
    * counted が false なら数えずに待ちだけを置く (故障スイッチ yieldNotCounted のため)。
    */
-  failSplitWish(regionId: string, reason: string, counted = true) {
-    this.db.transactionSync(() => {
-      const row = this.db.exec("SELECT * FROM split_wishes WHERE region_id=? AND state<>'dropped'", regionId)[0];
-      if (!row) return;
-      const now = this.options.clock.now();
-      const delays = this.options.splitTiming?.retryDelaysMs ?? SPLIT_RETRY_DELAYS_MS;
-      const tries = (row.tries as number) + (counted ? 1 : 0);
-      // 待ちの数 + 1 回目で冷却に入る (既定は 3 回)。
-      const cool = tries > delays.length;
-      const wait = cool ? (this.options.splitTiming?.cooldownMs ?? SPLIT_COOLDOWN_MS) : delays[Math.max(0, tries - 1)]!;
-      this.db.exec(
-        "UPDATE split_wishes SET state=?,tries=?,not_before_ms=?,reason=? WHERE region_id=?",
-        cool ? "cool" : "open", tries, now + wait, reason, regionId,
-      );
-    });
+  private wasteTry(regionId: string, reason: string, counted: boolean) {
+    const row = this.db.exec("SELECT * FROM split_wishes WHERE region_id=? AND state<>'dropped'", regionId)[0];
+    if (!row) return;
+    const now = this.options.clock.now();
+    const delays = this.options.splitTiming?.retryDelaysMs ?? SPLIT_RETRY_DELAYS_MS;
+    const tries = (row.tries as number) + (counted ? 1 : 0);
+    // 待ちの数 + 1 回目で冷却に入る (既定は 3 回)。
+    const cool = tries > delays.length;
+    const wait = cool ? (this.options.splitTiming?.cooldownMs ?? SPLIT_COOLDOWN_MS) : delays[Math.max(0, tries - 1)]!;
+    this.db.exec(
+      "UPDATE split_wishes SET state=?,tries=?,not_before_ms=?,reason=? WHERE region_id=?",
+      cool ? "cool" : "open", tries, now + wait, reason, regionId,
+    );
+  }
+  /** 運用者の希望を、理由を残した中止で決着させる。決着した結果は変えない。 */
+  private settleRequest(splitId: string, { name, message }: SplitAbortReason) {
+    this.db.exec("UPDATE split_requests SET state='aborted',error_name=?,reason=? WHERE split_id=? AND state='open'", name, message, splitId);
   }
   /** 条件を満たさなくなった希望を、理由を残して捨てる。Region が次に望めば、最初から数える。 */
   dropSplitWish(regionId: string, reason: string) {
@@ -1215,8 +1236,8 @@ export class MetaKernel {
   startSplitRequest(splitId: string) {
     this.db.exec("UPDATE split_requests SET tries=tries+1 WHERE split_id=?", splitId);
   }
-  /** 運用者の希望を、理由を残した中止で決着させる。確定していれば何もしない。遅れて届く予約も断るよう、決定も残す。 */
-  abortSplitRequest(splitId: string, errorName: string, reason: string) {
+  /** 始めなかった運用者の希望を、理由を残した中止で決着させる。確定していれば何もしない。遅れて届く予約も断るよう、決定も残す。 */
+  abortSplitRequest(splitId: string, error: SplitAbortReason) {
     this.db.transactionSync(() => {
       const decided = this.splitDecision(splitId);
       if (decided?.state === "committed") return;
@@ -1225,10 +1246,7 @@ export class MetaKernel {
         if (this.pendingSplits().some((p) => p.splitId === splitId)) return;
         this.decideSplit(splitId, "aborted", undefined);
       }
-      this.db.exec(
-        "UPDATE split_requests SET state='aborted',error_name=?,reason=? WHERE split_id=? AND state='open'",
-        errorName, reason, splitId,
-      );
+      this.settleRequest(splitId, error);
     });
   }
   /**

@@ -76,7 +76,11 @@ npx cf-d-infinity sql --file schema.sql
 npx cf-d-infinity sql "SELECT * FROM accounts WHERE id = ?" --param 1 --json
 npx cf-d-infinity tables
 npx cf-d-infinity schema accounts
+npx cf-d-infinity backup before-migration
+npx cf-d-infinity backups
 ```
+
+`delete-backup ID` deletes a backup and `restore ID` loads one into a deployment that has never been used.
 
 The command finds the dev server through wrangler's dev registry and calls the Worker's `DinfDatabase` entrypoint; no
 HTTP endpoint or token is involved. `--local` (the default) connects to the already-running local dev server
@@ -104,7 +108,7 @@ Everything lives in `wrangler.jsonc`.
 | `DINF_R2` | R2 bucket binding | Required. Region WAL and snapshots, and the data of distributed queries |
 | `DINF_DB` | Service Binding to `DinfDatabase` | What your code passes to `connect()`. The name is yours to choose (`init --binding`) |
 | `DINF_AUTH_TOKEN` | secret | Bearer token required by `handleDinfRequest` for the Hrana HTTP endpoint (fail-closed: missing or empty token returns `401`). The Service Binding needs no token |
-| `DINF_INITIAL_ROUTES` | var, optional | Pre-split key ranges, parsed only once on first initialization when the catalog is empty (default: one Region `r0` covering `00`–`ff`). Format: JSON array `[{"regionId":"r0","start":"00","end":"80"},{"regionId":"r1","start":"80","end":"ff"}]` where `regionId` matches `[A-Za-z0-9_-]+` and `start`/`end` are even-length hex bytes covering `00` to `ff` without gaps |
+| `DINF_INITIAL_ROUTES` | var, optional | Pre-split key ranges, parsed only once on first initialization when the catalog is empty (default: one Region `r0` covering `00`–`ff`). Format: JSON array `[{"regionId":"r0","start":"00","end":"80"},{"regionId":"r1","start":"80","end":"ff"}]` where `regionId` matches `[A-Za-z0-9_-]+` and `start`/`end` are even-length hex bytes covering `00` to `ff` without gaps. The borders are keys of the internal layout, so normally leave this unset and let automatic Split place them |
 | `DINF_CATALOG_LEASE_MS` | var, optional | How long a Worker reuses its catalog snapshot (default 2000) |
 | `DINF_SPLIT_THRESHOLD_BYTES` | var, optional | A Region splits by itself when its storage reaches this many bytes and its live rows are at least half of it plus 16 MiB (default 268435456, 256 MiB; from 1048576 to 2147483648; `0` turns automatic splitting off). An invalid value stops the Durable Objects from starting |
 | `DINF_ERASE_RETENTION_MS` | var, optional | How long overwritten and deleted versions are kept before they are physically erased from Durable Object storage and R2 (default and minimum 120000) |

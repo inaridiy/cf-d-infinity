@@ -3,10 +3,13 @@
 // SQLite は行を主キーの順に 1 つずつ書き換えながら、次の行の SET を評価する。だから副問い合わせが見る値は、いつ評価するかで変わる。
 // 相関のない副問い合わせは 1 度しか走らないが、それは初めて要る時で、CASE の後の枝や coalesce の後の引数なら、何行か書き換えた
 // 後になる。D∞ は、値が書き換えの前に決まるとき (dml-subqueries.ts) だけ、先にまとめて評価する。ここでは、条件の付いた場所、
-// 相関のある副問い合わせ、導出表と CTE、トリガーの有無を混ぜ、UPSERT と RETURNING でも同じことを見る。
+// 相関のある副問い合わせ、導出表と CTE (ほかの CTE を読むものも)、トリガーの有無を混ぜ、UPSERT と RETURNING でも同じことを見る。
+// WHERE には、書いてあっても評価されない副問い合わせ (`1 OR (…)`、CASE の枝) も置く: CTE は、初めて評価された時に作られる。
 //
 // SQLite が導出表を 1 度だけ作るかは、費用の見積もりでも決まる。D∞ は、自動索引を作れる形なら、いつも `AS MATERIALIZED` と書かれたもの
 // として扱う。だから正しい答えは、文をそのように書き直して (`render` の pinned)、SQLite に走らせたものとする。
+// 副問い合わせの WHERE に、外側の行だけの条件 (`t.id = 3`) は置かない。SQLite は、最初の参照でだけ、それが真になるまで一時表を作らない。
+// D∞ は待たない (docs/overview.md に書いた違い)。その規則は、下の決まった文で見る。
 // seed は UPDATE_SEEDS=1,2,... で差し替えられる。
 
 import { expect, it } from "vitest";
@@ -68,12 +71,22 @@ class Gen {
       { sql: "SELECT id, sum(x) OVER (ORDER BY id) AS v FROM o", built: "once" },
     ]);
   }
+  /** CTE `c番号` を読む導出表。 */
+  over = (cte: number): Derived => ({
+    sql: this.pick([`SELECT id, v FROM c${cte}`, `SELECT id, max(v) AS v FROM c${cte} GROUP BY id`, `SELECT ${this.small()} AS id, sum(v) AS v FROM c${cte}`, `SELECT t.id, c${cte}.v FROM t JOIN c${cte} ON t.id = c${cte}.id`]),
+    built: "once",
+  });
+  /** 1 度だけ作る CTE を何か所からも読む文にする。ほかの形を混ぜると、同じ CTE を 2 か所で読む文がほとんど出ない。 */
+  private fewCtes = false;
   source(alias: string, { aggregated = false, after }: { aggregated?: boolean; after?: number } = {}): string {
     const place = { aggregated, ...(after !== undefined ? { after } : {}) };
-    if (this.chance(0.6)) this.sources.push({ ...place, body: this.derived() });
+    if (!this.fewCtes && this.chance(0.6)) this.sources.push({ ...place, body: this.derived() });
     else {
-      if (this.ctes.length === 0 || this.chance(0.6))
-        this.ctes.push({ body: this.derived(), hint: this.pick(["", "", "MATERIALIZED ", "NOT MATERIALIZED "] as const), refs: 0 });
+      const shared = this.ctes.flatMap((c, i) => (c.hint === "MATERIALIZED " ? [i] : []));
+      // ほかの CTE を読む CTE。どちらも 1 度だけ作られ、初めて要る時が違えば、別の時の中身になる。
+      if (shared.length > 0 && this.ctes.length < (this.fewCtes ? 3 : 9) && this.chance(0.35)) this.ctes.push({ body: this.over(this.pick(shared)), hint: "MATERIALIZED ", refs: 0 });
+      else if (this.ctes.length === 0 || (!this.fewCtes && this.chance(0.6)))
+        this.ctes.push({ body: this.derived(), hint: this.fewCtes ? "MATERIALIZED " : this.pick(["", "", "MATERIALIZED ", "NOT MATERIALIZED "] as const), refs: 0 });
       const cte = this.int(this.ctes.length);
       this.sources.push({ ...place, cte });
     }
@@ -116,7 +129,11 @@ class Gen {
         return pinned && once.length ? `(CASE WHEN ${once.map((i) => `(SELECT count(*) FROM ${name(i)}) >= 0`).join(" AND ")} THEN ${join} END)` : join;
       })
       .replace(/#(\d+)#/g, (_, i) => name(Number(i)));
-    const withs = [...this.ctes.map((c, i) => `c${i} AS ${c.hint}(${c.body.sql})`), ...[...own].map(([m, sql]) => `${m} AS MATERIALIZED (${sql})`)];
+    // SQLite は CASE の基底の式を複製するので、そこで 1 度読むだけの CTE も「2 か所で読む」と数え、1 度だけ作る。文に書かれた読む場所は
+    // 1 つなので、1 度だけ作らないものとして走らせる。
+    const readOnce = (i: number) => this.ctes[i]!.refs === 1 && !this.sources.some((s) => s.cte === i && s.returning === true);
+    const hint = (i: number) => (pinned && this.ctes[i]!.hint === "" && readOnce(i) ? "NOT MATERIALIZED " : this.ctes[i]!.hint);
+    const withs = [...this.ctes.map((c, i) => `c${i} AS ${hint(i)}(${c.body.sql})`), ...[...own].map(([m, sql]) => `${m} AS MATERIALIZED (${sql})`)];
     return `${withs.length ? `WITH ${withs.join(", ")} ` : ""}${body}`;
   }
   joined(): string {
@@ -165,6 +182,18 @@ class Gen {
       ...(depth === 0 ? [() => `(t.v BETWEEN ${this.small()} AND ${this.subquery()})`] : []),
       () => `(${this.pick(["t.v", "t.w"])} IN (${this.pick([`${this.small()}, `, "0 + "])}${sub()}))`,
       () => `max(${this.small()}, ${sub()})`,
+      // 右の行が無くても、左は評価される。
+      () => `(${sub()} ${this.pick(["", "NOT "])}IN (${this.few()}))`,
+    ])();
+  }
+  /** 行の無いことが多い副問い合わせ。 */
+  few(): string {
+    return this.pick([
+      () => `SELECT s.v FROM t AS s WHERE s.id < t.id - ${1 + this.int(4)}`,
+      () => `SELECT s.v FROM ${this.source("s")} WHERE s.id = t.id + ${1 + this.int(6)}`,
+      () => `SELECT v FROM t WHERE id > ${4 + this.int(4)}`,
+      () => "SELECT value FROM json_each('[]')",
+      () => "SELECT x FROM o WHERE id < 0",
     ])();
   }
   /** 副問い合わせを読まない行では、列をそのままにする文。値を先にまとめて評価してよい (dml-subqueries.ts の unchangedUntilRead)。 */
@@ -182,7 +211,20 @@ class Gen {
   statement(form: Form): { readonly sql: string; readonly pinned: string } {
     this.ctes = [];
     this.sources = [];
-    const picked = () => this.pick([() => this.test(), () => "t.id IN (SELECT id FROM p)", () => `t.id IN (SELECT s.id FROM ${this.source("s")})`])();
+    this.fewCtes = this.chance(0.4);
+    const read = () => `(SELECT ${this.pick(["max(s.v)", "count(*)"])} FROM ${this.source("s", { aggregated: true })})`;
+    const picked = () =>
+      this.pick([
+        () => this.test(),
+        () => "t.id IN (SELECT id FROM p)",
+        () => `t.id IN (SELECT s.id FROM ${this.source("s")})`,
+        () => `t.id NOT IN (SELECT s.id FROM ${this.source("s")} WHERE s.id > ${this.small()})`,
+        () => `(1 OR ${read()} > ${this.small()})`,
+        () => `(${this.test()} OR ${read()} > ${this.small()})`,
+        () => `CASE WHEN ${this.pick(["0", this.test()])} THEN ${read()} ELSE 1 END`,
+        () => `CASE WHEN t.id = 99 THEN (SELECT max(s.v) FROM ${this.source("s", { aggregated: true })} WHERE s.id = t.id) ELSE 1 END`,
+        () => `EXISTS (SELECT 1 FROM ${this.source("s")} WHERE s.id = t.id)`,
+      ])();
     const where = () => (this.chance(0.4) ? ` WHERE ${picked()}` : "");
     // SQLite は、書き換えた行と足した行の RETURNING を別々に作り、副問い合わせも 1 度ずつ走らせる。D∞ は文の中で 1 度だけ走らせるので、
     // RETURNING があるときは、どちらか一方だけが起きる行にする。
@@ -305,5 +347,25 @@ it("要る時に初めて走る副問い合わせと、小さい導出表は、�
       "WITH n AS (SELECT id, row_number() OVER (ORDER BY v DESC) AS r FROM t) UPDATE t SET v = CASE WHEN id = 1 THEN 9 ELSE (SELECT r FROM n WHERE n.id = t.id) END",
     ].flatMap((sql) => [...reset, sql, "SELECT * FROM t ORDER BY id"]),
   ]);
+  w.close();
+});
+
+it("外側の行だけの条件が偽でも、一時表は、それを読む副問い合わせを初めて評価した時に作る", async () => {
+  const w = new DiffWorld(2);
+  const c = "WITH c AS MATERIALIZED (SELECT id, v FROM t)";
+  // 書く前の合計は 9。SQLite は、条件が初めて真になる行 3 で作るので、行 1 と 2 が NULL になった後の 1 を入れる。
+  const cases = [
+    [`${c} UPDATE t SET v = (SELECT sum(c.v) FROM c WHERE t.id = 3)`, "(NULL) (NULL) (INT(9))"],
+    [`${c} UPDATE t SET v = (SELECT sum(c.v) FROM c WHERE t.id > 2 AND c.id <= t.id)`, "(NULL) (NULL) (INT(9))"],
+    [`${c} UPDATE t SET v = (SELECT s.v FROM c AS s JOIN o ON o.id = s.id WHERE s.id = t.id - 1 AND t.id >= 2)`, "(NULL) (INT(5)) (INT(3))"],
+    ["UPDATE t SET v = (SELECT s.r FROM (SELECT id, sum(v) OVER (ORDER BY id) AS r FROM t) AS s WHERE s.id = t.id AND t.id = 3)", "(NULL) (NULL) (INT(9))"],
+  ] as const;
+  for (const s of ["CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)", "CREATE TABLE o(id INTEGER PRIMARY KEY)", "INSERT INTO o VALUES (1), (2), (3)"]) await w.check(s);
+  for (const [sql, want] of cases)
+    for (const { name, engine } of w.engines) {
+      for (const s of ["DELETE FROM t", "INSERT INTO t VALUES (1, 5), (2, 3), (3, 1)", sql]) await engine.run(s);
+      const { rows } = await engine.run("SELECT v FROM t ORDER BY id");
+      expect(show(rows), `${name} ${sql}`).toBe(want);
+    }
   w.close();
 });

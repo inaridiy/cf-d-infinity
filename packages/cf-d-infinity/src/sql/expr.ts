@@ -24,6 +24,7 @@ import {
   exprCollation,
   exprCollationInfo,
   exprContainsSubquery,
+  mapChildExprs,
   resolveCollationPair,
   resolveComparisonCollation,
   resolveFuncCollation,
@@ -292,6 +293,30 @@ export function evaluationOrder(e: Extract<BoundExpr, { kind: "binary" }>): read
 const isJsonArrow = (op: BinaryOp) => op === "->" || op === "->>";
 /** 先に評価した側が NULL なら、答えも NULL に決まる演算か。 */
 export const nullDecides = (op: BinaryOp): boolean => op !== "IS" && op !== "IS NOT" && !isJsonArrow(op);
+
+/** 式が評価されるときに、必ず評価される子。残りは、ほかの子の値によって飛ばされうる。 */
+export function evaluatedAlways(e: BoundExpr): readonly BoundExpr[] {
+  switch (e.kind) {
+    case "case":
+      return [...(e.base ? [e.base] : []), e.whens[0]!.cond];
+    case "between":
+      return [e.expr, e.low];
+    case "in_list":
+      return [e.expr, ...e.list.slice(0, 1)];
+    case "binary": {
+      const [head, last] = evaluationOrder(e);
+      const runsBoth = e.op !== "AND" && e.op !== "OR" && (!nullDecides(e.op) || (head.kind === "literal" && head.value !== null));
+      return runsBoth ? [head, last] : [head];
+    }
+    case "func":
+      return LAZY_FUNCS.has(e.name) ? e.args.slice(0, 1) : e.args;
+    default: {
+      const all: BoundExpr[] = [];
+      mapChildExprs(e, (child) => (all.push(child), child));
+      return all;
+    }
+  }
+}
 
 /**
  * 式を条件として見る (WHERE・ON・CASE WHEN・iif・FILTER・CHECK・部分索引・WHEN)。NULL は nullAs とみなす。CHECK だけが真とみなす。
@@ -729,11 +754,12 @@ export async function evalExprAsync(
         expr.correlated,
         expr.rebind,
       );
-      if (rows.length === 0) return sqlInt(expr.negated ? 1n : 0n);
       // 行値なら 2 列以上。列ごとの比較の AND を取り、どれか 1 つでも「違う」なら、NULL があってもその行は当たらない。
       const columns = [expr, ...(expr.rest ?? [])];
       const left: SqlValue[] = [];
       for (const c of columns) left.push(await evalExprAsync(c.expr, row, ctx));
+      // 右の行が無ければ、左が NULL でも偽 (NOT IN なら真)。左は、答えに要らなくても評価する: SQLite は左の誤りを出し、左の副問い合わせも走らせる。
+      if (rows.length === 0) return sqlInt(expr.negated ? 1n : 0n);
       if (columns.length === 1 && left[0] === null) return null;
       const lhsAffinities = columns.map((c) => exprAffinity(c.expr));
       const collations = columns.map((c) => resolveCollationPair(exprCollationInfo(c.expr), c.rhsCollation));
