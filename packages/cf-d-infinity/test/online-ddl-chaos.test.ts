@@ -316,7 +316,9 @@ describe("2PC × 連続 Split × オンライン CREATE / DROP INDEX × GC × �
     expect(r.stats.indexed).toBeGreaterThan(0);
     expect(r.stats.rawAudits).toBeGreaterThan(0);
     for (const state of ["delete_only", "write_only", "reorg", "public"] as const) expect(r.commitsIn[state] ?? 0, state).toBeGreaterThan(0);
-    // rowid を明示した行、主キーを移した行、TOAST の行が流れ、項目と行が別の Region に離れた行が残っている。
+    // rowid を明示した行、主キーを移した行、TOAST の行が流れ、項目と行が別の Region に離れた行が残っている。どれも 1 つの seed に
+    // 数回しか起きず、起きない seed もあるので、決まった seed で動かすときだけ確かめる。
+    if (process.env.DDL_SEEDS) return;
     for (const label of ["insert rowid", "move", "update big"]) expect(r.log, label).toContain(label);
     expect(r.stats.placed!.apart).toBeGreaterThan(0);
   }, 300_000);

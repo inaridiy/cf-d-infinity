@@ -14,7 +14,7 @@
 // 手元にあるので、エンジンは、鍵が引数だけで決まる文の鍵を先にまとめて読む (src/exec/batch-prefetch.ts)。先に読んだ値は、文が
 // 使ったときに読取集合に載る。束の文は、前の文の答えを見て変えられないので、書込は行の今の値からの相対で書く。
 //
-// 判定: 確定した取引を確定の時刻の順に本物の SQLite で流し直し、各取引のどの文も同じ答えを返すことと、最後の表が同じことを比べる。
+// 判定: 確定した取引を確定の順 (commit-order.ts) に本物の SQLite で流し直し、各取引のどの文も同じ答えを返すことと、最後の表が同じことを比べる。
 // 陰性対照: 点読取を読取集合に載せないスイッチと、覚えた値で答えた読取だけを載せないスイッチで、この検査が落ちること。
 // `TEXT PRIMARY KEY` の表では、主キーの項目を読む点読取が、同じ Region にある行も一緒に読む (batchGet の follow)。その行のキーを
 // 読取集合に載せないスイッチでも落ちること: 項目は変わらず、行だけが変わる書込 (残高の書き換え) を見落とす。
@@ -26,11 +26,12 @@ import { describe, expect, it } from "vitest";
 import { compareBytes, encodeDataSlotPrefix } from "../src/codec/key";
 import { ConflictError, ConstraintError, SnapshotTooOldError, StaleSchemaError } from "../src/errors";
 import { runV2Coprocessor } from "../src/exec/coprocessor";
-import { SqlEngine } from "../src/exec/engine";
-import { compareHlc, type HlcBytes } from "../src/hlc";
+import { SqlEngine, type SqlQueryResult } from "../src/exec/engine";
+import type { HlcBytes } from "../src/hlc";
 import { sleep } from "../src/runtime";
 import type { V2CoprocessorPlan } from "../src/sql/plan";
 import type { SqlValue } from "../src/value";
+import { inCommitOrder } from "./oracle/commit-order";
 import { SqliteOracle } from "./oracle/sqlite-oracle";
 import { SimCluster, type Faults } from "./sim/sim-cluster";
 import { SeededRng } from "./sim/virtual-runtime";
@@ -65,6 +66,7 @@ interface Txn {
   /** 流した文と、その答え (書込は、RETURNING がなければ空)。 */
   readonly statements: { readonly sql: string; readonly rows: string }[];
   commitTs?: HlcBytes;
+  wrote: boolean;
 }
 
 /** 答えを文字にする。ORDER BY のない文は行の順が決まっていないので、並べ直す。 */
@@ -105,8 +107,9 @@ async function run(seed: number, faults?: Faults, batch = false) {
       const engine = new SqlEngine(who % 2 ? c.newWorker() : c.newClient());
       /** 1 文を流し、文と答えを残す。答えを数にして返す。 */
       const exec = async (txn: Txn, sql: string) => {
-        const { rows } = await engine.run(sql);
+        const { rows, changes = 0 } = await engine.run(sql);
         txn.statements.push({ sql, rows: text(rows, sql) });
+        if (changes > 0) txn.wrote = true;
         return rows.map((r) => r.map((v) => (v === null ? null : v.value)));
       };
       const remember = (txn: Txn, what: unknown) =>
@@ -253,17 +256,22 @@ async function run(seed: number, faults?: Faults, batch = false) {
         const again = () => {
           if (txn.statements.length) stats.conflicts++;
           txn.statements.length = 0;
+          txn.wrote = false;
+        };
+        const done = (sql: string, { rows, changes = 0 }: SqlQueryResult) => {
+          txn.statements.push({ sql, rows: text(rows, sql) });
+          if (changes > 0) txn.wrote = true;
         };
         await engine.runSteps([
           { statement: () => ({ sql: "BEGIN" }), restarted: again },
-          ...stmts.map((sql) => ({ statement: () => ({ sql }), succeeded: (r: { rows: SqlValue[][] }) => void txn.statements.push({ sql, rows: text(r.rows, sql) }), restarted: again })),
+          ...stmts.map((sql) => ({ statement: () => ({ sql }), succeeded: (r: SqlQueryResult) => done(sql, r), restarted: again })),
           { statement: () => ({ sql: "COMMIT" }) },
         ]);
       };
       for (let i = 0; i < 16; i++) {
         const body = batch ? ((stmts) => (txn: Txn) => asBatch(txn, stmts))(rng.pick(batches)()) : rng.pick(bodies);
         for (let attempt = 0; attempt < 12; attempt++) {
-          const txn: Txn = { label: `client ${who} txn ${i} attempt ${attempt}`, statements: [] };
+          const txn: Txn = { label: `client ${who} txn ${i} attempt ${attempt}`, statements: [], wrote: false };
           try {
             if (batch) await body(txn);
             else {
@@ -313,10 +321,9 @@ async function run(seed: number, faults?: Faults, batch = false) {
     busy = clients;
     await c.run(Promise.all([...Array.from({ length: clients }, (_, who) => client(who + 1)), splitter()]));
 
-    // 確定の時刻の順に、本物の SQLite で流し直す。
+    // 確定の順に、本物の SQLite で流し直す。
     const violations: string[] = [];
-    committed.sort((a, b) => compareHlc(a.commitTs!, b.commitTs!));
-    for (const txn of committed)
+    for (const txn of inCommitOrder(committed))
       for (const { sql, rows } of txn.statements) {
         let expected: string;
         try {
