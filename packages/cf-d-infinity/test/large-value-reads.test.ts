@@ -80,4 +80,28 @@ describe("大きい値を持つ表で、要る分だけを読む", () => {
     expect(m.chunks).toBe(6);
     expect(m.trips).toBe(3);
   });
+
+  it("Region の走査は、応答のページに収まらなかった行の大きい値を、2 度読まない", async () => {
+    // 3 行 (2 チャンクずつ) を、1 ページ (1 MiB) に 1 行ずつ返す。行の中の印に値の大きさがあるので、収まらない行は、読まずに
+    // 次のページへ回す (前は、読んでから捨てて、次のページで読み直していた: チャンク 10)。ページの数は変わらない。
+    const m = await cost("SELECT id, body FROM doc WHERE id IN (5, 6, 7)");
+    expect(m.methods).toBe("execCoprocessor×3");
+    expect(m.chunks).toBe(6);
+  });
+
+  it("1 バイトに収まらない文字の値でも、ページの切れ目は変わらず、答えも同じ", async () => {
+    // 印にあるのは UTF-8 のバイト数と文字の数。応答に占める大きさ (UTF-16) の下限を、そこから決める。
+    await bed.measure("CREATE TABLE ja (id INTEGER PRIMARY KEY, body TEXT)", "auto");
+    bed.oracle.db.exec("CREATE TABLE ja (id INTEGER PRIMARY KEY, body TEXT)");
+    for (const n of [1, 2, 3, 4]) {
+      const sql = `INSERT INTO ja VALUES (${n}, replace(hex(zeroblob(${100_000 + n * 20_000})), '00', 'あ'))`;
+      await bed.measure(sql, "auto");
+      bed.oracle.db.exec(sql);
+    }
+    const m = await cost("SELECT id, body FROM ja WHERE id IN (1, 2, 3, 4)");
+    // 4 つの値は UTF-16 で 240〜360 KB。3 つで 1 ページ (1 MiB) が埋まり、4 つ目は次のページ。UTF-8 では 360〜540 KB で、
+    // チャンクは 1・1・1・2 個。4 つ目を読んでから捨てれば、7 個になる。
+    expect(m.methods).toBe("execCoprocessor×2");
+    expect(m.chunks).toBe(5);
+  });
 });

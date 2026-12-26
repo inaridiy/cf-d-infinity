@@ -314,11 +314,7 @@ const ROOT_CAUSE: Record<string, string> = {
   "wide-group-small": "whole-row-on-worker",
   "update-wide-small": "row-read-twice",
 };
-function causeOf(shape: string, kind: LargeKind, m: Measure): string {
-  // Region が表を走査して返す文で、応答が 1 ページに収まらなかったもの。形に依らない。
-  if (kind === "chunks-over" && /^execCoprocessor×([2-9]|\d\d+)$/.test(m.methods)) return "page-cut-rereads-row";
-  return ROOT_CAUSE[shape] ?? `other:${shape}`;
-}
+const causeOf = (shape: string) => ROOT_CAUSE[shape] ?? `other:${shape}`;
 
 /**
  * 直していない原因と、その原因で出る検出の種類。再現は test/open/large-value-costs.test.ts。ここにある (原因, 種類) の検出は、
@@ -328,7 +324,8 @@ function causeOf(shape: string, kind: LargeKind, m: Measure): string {
  * 表を走査する道では起きない: Region は、答えに要る列だけを返す。
  *
  * 直したもの (再現は test/large-value-reads.test.ts): 小さい列の条件で落ちる行の大きい値を読まない (条件の読む列を先に取り出す)、
- * `大きい列 IS NULL` のために値を読まない (行の中の印で決める)。
+ * `大きい列 IS NULL` のために値を読まない (行の中の印で決める)、Region の走査が、応答のページに収まらなかった行の大きい値を
+ * 読み直さない (収まるかを、行の中の印にある大きさで、読む前に決める)。
  */
 export const KNOWN_LARGE: Record<string, { readonly kinds: readonly LargeKind[]; readonly what: string }> = {
   "top-n-after-hydration": {
@@ -346,10 +343,6 @@ export const KNOWN_LARGE: Record<string, { readonly kinds: readonly LargeKind[];
   "whole-row-on-worker": {
     kinds: ["received-over"],
     what: "行の中に置いた大きい値を持つ行を、小さい列しか読まない文でも、丸ごと受け取る",
-  },
-  "page-cut-rereads-row": {
-    kinds: ["chunks-over"],
-    what: "Region の走査が、応答のページに収まらなかった行の大きい値を、次のページでもう 1 度読む (取り出してから、収まらないと分かって捨てる)",
   },
   "row-read-twice": {
     kinds: ["received-over"],
@@ -414,7 +407,7 @@ export async function runLargeSeed(seed: number, opts: { statements?: number; mu
         const want = bed.sqlite(stmt.sql, how);
         const m = await bed.measure(stmt.sql, how);
         const got: Outcome = m.outcome;
-        const add = (kind: LargeKind, detail: string) => findings.push({ kind, cause: causeOf(stmt.shape, kind, m), seed, index, mode, sql: stmt.sql, detail });
+        const add = (kind: LargeKind, detail: string) => findings.push({ kind, cause: causeOf(stmt.shape), seed, index, mode, sql: stmt.sql, detail });
         if ("error" in want || "error" in got) {
           if (!("error" in want && "error" in got)) add("answer", `SQLite: ${"error" in want ? want.error : "ok"}, D∞: ${"error" in got ? got.error : "ok"}`);
           continue;

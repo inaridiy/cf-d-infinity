@@ -5,7 +5,7 @@
 // 超えると行の外に出る。
 //
 // 上の 3 つは「索引で行のキーを引いてから、Worker が行を点読取で読む」道で起きる (索引引きと、書ける取引の中の鍵の読取)。Region が
-// 表を走査する道は、答えに要る列だけを返すので、起きない。あとは Region の走査と、取引の写しの大きさの上限 (64 KiB) による。
+// 表を走査する道は、答えに要る列だけを返すので、起きない。最後の 1 つは、取引の写しの大きさの上限 (64 KiB) による。
 // 直したものは test/large-value-reads.test.ts にある。
 //
 //   OPEN=1 npx vitest run test/open/large-value-costs.test.ts
@@ -67,14 +67,6 @@ describe("大きい値を持つ表の、要る分を超える読取", () => {
     expect(byIndex.received).toBeLessThan(64 * KIB);
     const inTxn = await cost("SELECT id, small FROM wide WHERE id = 1", "rollback");
     expect(inTxn.received).toBeLessThan(64 * KIB);
-  });
-
-  it("page-cut-rereads-row: Region の走査は、応答のページに収まらなかった行の大きい値を、2 度読まない", async () => {
-    // 3 行 (2 チャンクずつ) を、1 ページに 1 行ずつ返す。今は、ページに収まらないと分かった行を捨て、次のページで読み直す
-    // (チャンク 6 のところ 10)。受け取る量は変わらない。
-    const m = await cost("SELECT id, body FROM doc WHERE id IN (5, 6, 7)");
-    expect(m.methods).toBe("execCoprocessor×3");
-    expect(m.chunks).toBe(6);
   });
 
   it("row-read-twice: 64 KiB を超える行の小さい列を書き換える UPDATE は、行を 1 度だけ読む", async () => {

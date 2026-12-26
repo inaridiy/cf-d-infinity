@@ -32,7 +32,7 @@ import {
 } from "../codec/key";
 import { encodeDataKeyForUniquePayload, sharesRowSpace } from "../codec/index-entry";
 import { decodeRow } from "../codec/row";
-import { decodeTableRowSlotsFilteredSync, decodeTableRowSlotsSync } from "../codec/toast";
+import { ROW_DOES_NOT_FIT, decodeTableRowSlotsFilteredSync, decodeTableRowSlotsSync, type PageAdmission } from "../codec/toast";
 import type {
   CoprocessorExecResult,
   CoprocessorRunner,
@@ -890,6 +890,16 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
   let maxStreamRows = batchLimit;
   if (!isBlocking && remainingLimit !== undefined) maxStreamRows = Math.min(maxStreamRows, remainingLimit);
 
+  // 集約も上位 n 件もない走査は、行の大きい値を読む前に、応答のページに収まるかを決める。行の中の印に値の大きさがあるので、
+  // 収まらない行は、読まずに次のページへ回す (読んでから捨てると、次のページでもう 1 度読む)。数えるのは、そのまま応答に載る値
+  // だけ (射影がなければ全部、あれば、列をそのまま出している位置)。値を読んだ後の判定 (下の transferRowBytes) より甘いので、
+  // ページの切れ目は今までと変わらない。
+  const admit: PageAdmission | undefined = isBlocking
+    ? undefined
+    : {
+        straight: plan.project ? new Set(plan.project.flatMap((e) => (e.kind === "col" && (e.outerDepth ?? 0) === 0 ? [e.index] : []))) : null,
+        fits: (largeBytes) => outRows.length === 0 || outBytes + largeBytes <= maxBatchBytes,
+      };
   // 射影のある走査では、取り出した列を見る式は条件と射影だけ。その中で「NULL かどうか」しか見られない列は、大きい値を読まない。
   const nullOnly = plan.scanKind === "table" && plan.project ? nullnessOnly([...(plan.filter ? [plan.filter] : []), ...plan.project]) : undefined;
   // WHERE フィルタが参照する出力スロットだけを先に水和し、落ちた行の非参照 TOAST 列は一切読まない (P1-2(c))。
@@ -943,6 +953,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
 
         let scanned: SqlValue[] | null = null;
         if (plan.scanKind === "table") {
+          try {
           if (filterOutIndices !== null) {
             const res = decodeTableRowSlotsFilteredSync(
               store,
@@ -954,6 +965,7 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
               filterOutIndices,
               (partial) => passesFilter(plan.filter!, partial, evalCtx),
               nullOnly,
+              admit,
             );
             // 行を持つ Region は、そのチャンクも持つ (境目は行とチャンクの間に置かれない)。無いのは壊れているとき。
             if (res === null) {
@@ -965,13 +977,19 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
             }
             scanned = res.row;
           } else {
-            const decoded = decodeTableRowSlotsSync(store, readTs, entry.key, entry.value, plan.table, plan.outputSlots, nullOnly);
+            const decoded = decodeTableRowSlotsSync(store, readTs, entry.key, entry.value, plan.table, plan.outputSlots, nullOnly, plan.filter ? undefined : admit);
             if (decoded === null) {
               throw new ConflictError("TOAST overflow chunk missing on the region that holds its row");
             }
             if (!plan.filter || passesFilter(plan.filter, decoded, evalCtx)) {
               scanned = decoded;
             }
+          }
+          } catch (e) {
+            if (e !== ROW_DOES_NOT_FIT) throw e;
+            // この行はページに収まらない。大きい値を読まずに、ここでページを閉じる (次のページは、この行から始まる)。
+            stoppedEarly = true;
+            break;
           }
         } else if (plan.scanKind === "index_keys") {
           const decoded: SqlValue[] = [{ tag: "blob", value: buildDataRowKeyFromIndexEntry(entry, plan.table, plan.index!) }];
