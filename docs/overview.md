@@ -522,13 +522,14 @@ never spans a restore), and schema changes that were in progress.
 D∞ never restores over a live database. To go back:
 
 1. Stop the application's writes. Anything committed after `T` is not in the backup.
-2. Set `DINF_DO_NAME_PREFIX` to a new value and deploy. The deployment now addresses new, empty Durable Objects and a
-   new R2 prefix. The Durable Objects of the old prefix refuse requests from then on; their data is untouched.
+2. Set `DINF_DO_NAME_PREFIX` to a new value and deploy. The value ends with `:`, for example `apac2:`. The deployment
+   now addresses new, empty Durable Objects and a new R2 prefix. The Durable Objects of the old prefix refuse requests
+   from then on; their data is untouched.
 3. Run `cf-d-infinity restore <id> --remote`, or call `env.DB.restore(id)`.
 4. Let the application write again.
 
 To return to the old data, set the variable back and deploy. Nothing deletes the old prefix; remove its R2 objects
-(`ns/<old prefix>/`) yourself when you no longer need them.
+(`ns/<old prefix without the colon>/`) yourself when you no longer need them.
 
 ### Scheduled backups
 
@@ -724,9 +725,10 @@ the name in the error message, and the refusal of subqueries. A `CHECK` that rea
 
 `ON CONFLICT` clauses on `NOT NULL`, `UNIQUE` and `PRIMARY KEY` constraints follow SQLite 3.51: an `OR` clause or an
 `ON CONFLICT … DO` clause of the statement wins over them, `REPLACE` constraints are checked last, `NOT NULL ON CONFLICT
-REPLACE` stores the column's default, and a clause on `CHECK` is accepted and ignored. A multi-row `UPDATE` does not visit
-rows in rowid order, so when its rows conflict with each other, `IGNORE` and `REPLACE` may keep different rows than SQLite
-does.
+REPLACE` stores the column's default, and a clause on `CHECK` is accepted and ignored. A multi-row `UPDATE` visits
+its rows in primary key order. SQLite may follow an index instead, so when the rows conflict with each other, `IGNORE` may
+keep different rows than SQLite does. A subquery in `SET` that reads the updated table sees the rows written before it runs,
+as in SQLite: one that does not depend on the row runs once, when it is first needed.
 
 `STRICT` tables follow SQLite 3.51 as well: the allowed types, the conversion of values, `ANY`, and the point in the row
 checks where a type error is raised. `OR IGNORE` does not suppress a type error.

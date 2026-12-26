@@ -11,10 +11,10 @@ import { comparisonAffinity, exprAffinity, exprCollationInfo, exprContainsSubque
 import { evalExprSync, passesSync, type EvalContext } from "./expr";
 import { isFixedInStatement } from "./connection-funcs";
 import { applyComparisonAffinity } from "./functions";
-import { valueHashKey } from "./aggregates";
+import { tupleHashKey, valueHashKey } from "./aggregates";
 import { jsonTableRows } from "./json";
 import { fitsInSpans } from "./optimizer-spans";
-import type { LogicalPlan } from "./plan";
+import type { LogicalPlan, OutputColumn } from "./plan";
 
 type InSubquery = Extract<BoundExpr, { kind: "in_subquery" }>;
 
@@ -24,7 +24,24 @@ function evaluable(e: BoundExpr, ctx: EvalContext, foldParams: boolean): boolean
   return !someExpr(e, (n) => (n.kind === "param" && !foldParams) || (n.kind === "func" && !isFixedInStatement(n.name, ctx)));
 }
 
-/** 集合としての行。IN の右辺に使うので、並びと重複は問わない。表を読む計画と、行の数を並びで決める計画は null。 */
+/**
+ * 重複の除去が、全く同じ行しかまとめないなら、行をそのまま返す。違う値 (`'a'` と `'A'`、`1` と `1.0`) をまとめるなら null:
+ * どれが残るかは並びで決まり、残らなかった値が、後の比較では残った値と等しくないことがある。
+ */
+function mergesOnlyIdentical(rows: SqlValue[][] | null, schema: readonly OutputColumn[]): SqlValue[][] | null {
+  if (!rows) return null;
+  const collations = schema.map((c) => c.collation);
+  const stored = new Map<string, string>();
+  for (const r of rows) {
+    const key = tupleHashKey(r, collations);
+    const exact = r.map((v) => `${v?.tag}`).join() + tupleHashKey(r);
+    if ((stored.get(key) ?? exact) !== exact) return null;
+    stored.set(key, exact);
+  }
+  return rows;
+}
+
+/** 集合としての行。IN の右辺に使うので、並びと重複は問わない。表を読む計画と、行の数や値を並びで決める計画は null。 */
 function constantRows(plan: LogicalPlan, ctx: EvalContext, foldParams: boolean): SqlValue[][] | null {
   const ok = (exprs: readonly BoundExpr[]) => exprs.every((e) => evaluable(e, ctx, foldParams));
   const evalRow = (exprs: readonly BoundExpr[], row: readonly SqlValue[]) => exprs.map((e) => evalExprSync(e, row, ctx));
@@ -52,6 +69,7 @@ function constantRows(plan: LogicalPlan, ctx: EvalContext, foldParams: boolean):
       return out;
     }
     case "distinct":
+      return plan.keyCount === undefined ? mergesOnlyIdentical(constantRows(plan.input, ctx, foldParams), plan.schema) : null;
     case "sort":
     case "subquery_scan":
       return constantRows(plan.input, ctx, foldParams);
@@ -59,7 +77,8 @@ function constantRows(plan: LogicalPlan, ctx: EvalContext, foldParams: boolean):
       if (plan.op !== "UNION" && plan.op !== "UNION ALL") return null;
       const left = constantRows(plan.left, ctx, foldParams);
       const right = left && constantRows(plan.right, ctx, foldParams);
-      return left && right ? [...left, ...right] : null;
+      const both = left && right ? [...left, ...right] : null;
+      return plan.op === "UNION" ? mergesOnlyIdentical(both, plan.schema) : both;
     }
     default:
       return null;

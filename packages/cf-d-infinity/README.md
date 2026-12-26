@@ -109,7 +109,7 @@ Everything lives in `wrangler.jsonc`.
 | `DINF_SPLIT_THRESHOLD_BYTES` | var, optional | A Region splits by itself when its storage reaches this many bytes and its live rows are at least half of it plus 16 MiB (default 268435456, 256 MiB; from 1048576 to 2147483648; `0` turns automatic splitting off). An invalid value stops the Durable Objects from starting |
 | `DINF_ERASE_RETENTION_MS` | var, optional | How long overwritten and deleted versions are kept before they are physically erased from Durable Object storage and R2 (default and minimum 120000) |
 | `DINF_LOCATION_HINT` | var, optional | Durable Object [location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/) used when an object is first created: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr` or `me`. It does not move existing objects. Set it before the first deploy, near your users |
-| `DINF_DO_NAME_PREFIX` | var, optional | Prefix for Durable Object names and R2 keys (`[A-Za-z0-9_-]+:?`). Changing it starts an empty database beside the old one, whose data stays where it is |
+| `DINF_DO_NAME_PREFIX` | var, optional | Prefix for Durable Object names and R2 keys (`[A-Za-z0-9_-]+:`, for example `apac1:`; the colon is required). Changing it starts an empty database beside the old one, whose data stays where it is |
 
 ## License
 

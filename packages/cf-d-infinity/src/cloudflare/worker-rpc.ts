@@ -339,7 +339,11 @@ export const DINF_LOCATION_HINTS = [
 ] as const satisfies readonly DurableObjectLocationHint[];
 
 const LOCATION_HINT_SET: ReadonlySet<string> = new Set(DINF_LOCATION_HINTS);
-const DO_NAME_PREFIX_RE = /^[A-Za-z0-9_-]+:?$/;
+/**
+ * 接頭辞は必ず ":" で終わる。Region などの論理名は ":" を含まないので、DO の名前を最初の ":" で切れば、接頭辞と論理名に
+ * 1 通りに戻る。":" が無いと、接頭辞 "x" の "yr0" と接頭辞 "xy" の "r0" が同じ DO になり、"db" と "db:" が同じ R2 の置き場になる。
+ */
+const DO_NAME_PREFIX_RE = /^[A-Za-z0-9_-]+:$/;
 
 /** DurableObjectNamespace の、ここで使う部分。 */
 export interface NamespaceLike<S> {
@@ -472,7 +476,7 @@ export interface DinfEnv {
   /** DO 新規生成時に渡す地理配置ヒント ("apac" など)。省けば Cloudflare の既定配置に委ねる。 */
   readonly DINF_LOCATION_HINT?: string;
   /**
-   * DO 名と R2 オブジェクトキーの名前空間を分離する接頭辞 (`[A-Za-z0-9_-]+:?`、例: `"apac1:"`)。
+   * DO 名と R2 オブジェクトキーの名前空間を分離する接頭辞 (`[A-Za-z0-9_-]+:`、例: `"apac1:"`)。
    * 既存の DO 群と R2 データを壊さずに別リージョンへ新しいクラスタ世代を立ち上げるときに設定する。
    */
   readonly DINF_DO_NAME_PREFIX?: string;
@@ -529,7 +533,7 @@ export function doNamePrefixOf(env: Pick<DinfEnv, "DINF_DO_NAME_PREFIX">): strin
   const raw = env.DINF_DO_NAME_PREFIX;
   if (raw === undefined || raw === "") return undefined;
   if (!DO_NAME_PREFIX_RE.test(raw)) {
-    throw new RangeError(`DINF_DO_NAME_PREFIX must match [A-Za-z0-9_-]+:?: ${raw}`);
+    throw new RangeError(`DINF_DO_NAME_PREFIX must be letters, digits, "_" or "-" followed by one ":" (for example "apac1:"): ${raw}`);
   }
   return raw;
 }
@@ -544,7 +548,7 @@ export function prefixedDoName(env: Pick<DinfEnv, "DINF_DO_NAME_PREFIX">, logica
 export function r2KeyPrefixOf(env: Pick<DinfEnv, "DINF_DO_NAME_PREFIX">): string {
   const prefix = doNamePrefixOf(env);
   if (!prefix) return "";
-  return `ns/${prefix.replace(/:+$/, "")}/`;
+  return `ns/${prefix.slice(0, -1)}/`;
 }
 
 /** `DinfTx` の `DurableObjectId` が現在の `DINF_DO_NAME_PREFIX` 世代の 64 ストライプのいずれかに属するか検査する。 */

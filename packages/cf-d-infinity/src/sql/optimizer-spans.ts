@@ -518,11 +518,14 @@ function flipComparisonOp(op: BinaryOp): BinaryOp | null {
   }
 }
 
-/** 部分索引 `whereExpr` 側の純定数部分式 (`-5` 等) を `COLLATE` を保ちつつ畳み込む。 */
+/**
+ * 部分索引と式索引の照らし合わせのために、純定数の部分式 (`-5` 等) を畳み込む。`COLLATE` と、`CAST(1 AS INTEGER)` のように
+ * 親和性を持つ式は残す。どちらも比較の相手の側の値の読み方を決めるので、値だけに畳むと別の条件になる。
+ */
 function foldPartialWhereConsts(expr: BoundExpr): BoundExpr {
   if (expr.kind === "literal" || expr.kind === "col") return expr;
   const cur = mapChildExprs(expr, foldPartialWhereConsts);
-  if (cur.kind === "collate") return cur;
+  if (cur.kind === "collate" || exprAffinity(cur) !== null) return cur;
   if (!someExpr(cur, (e) => e.kind === "col" || e.kind === "collate")) {
     try {
       return { kind: "literal", value: evalExprSync(cur, [], EMPTY_EVAL_CTX) };
@@ -1988,7 +1991,8 @@ export function indexUnionOf(scan: ScanPlan, access: PhysicalPlan = selectAccess
       keyAt.push(at);
     }
     const order = [...keyAt, ...scan.columns.map((_, k) => k)];
-    const keyedSchema = order.map((k) => schema[k]!);
+    // 同じ行かは、主キーの照合で決まる。列に宣言した照合とは違うことがある (`k TEXT COLLATE NOCASE, PRIMARY KEY(k COLLATE BINARY)`)。
+    const keyedSchema = order.map((k, i): OutputColumn => (i < keyAt.length ? { ...schema[k]!, collation: table.pkColumns[i]!.collation } : schema[k]!));
     const refs = identityCols(schema);
     const keyed = branches.map((b): LogicalPlan => ({
       kind: "project",

@@ -35,6 +35,7 @@ import {
   exprCollationInfo,
   exprContainsSubquery,
   exprHasOuterRef,
+  exprTypeMask,
   mapExpr,
   mapExprTopDown,
   remapExprCols,
@@ -185,26 +186,42 @@ function residualOnCombined(residual: readonly BoundExpr[], leftWidth: number): 
   return combineConjuncts(mapped);
 }
 
+/** IN の 1 列の比べ方。 */
+interface InComparison {
+  readonly aff: "NUMERIC" | "TEXT" | null;
+  readonly collation: Collation;
+}
+
 /**
- * EXISTS / IN の内側から、値に影響しない射影・DISTINCT・ORDER BY を剥がす。IN では射影の式 (行値なら 2 つ以上) を返す。
- * DISTINCT は、IN の比べ方 (`collations`、列ごと) では違う値を 1 つにまとめることがある。そのときは剥がさない。
+ * DISTINCT が 1 つにまとめる値は、IN の比べ方でも必ず互いに等しいか。等しければ、DISTINCT を剥がしても IN の答えは変わらない。
+ * まとめるのは、列の照合で等しい文字列 (`'a'` と `'A'`) と、数として等しい整数と実数 (`1` と `1.0`)。後者は、TEXT に直して比べると
+ * `'1'` と `'1.0'` に分かれる。
  */
+function distinctInvisibleTo(cmp: InComparison, merged: Collation, value: BoundExpr): boolean {
+  if (merged !== "BINARY" && merged !== cmp.collation) return false;
+  return cmp.aff !== "TEXT" || exprAffinity(value) === "TEXT" || (exprTypeMask(value) & 0x01) === 0;
+}
+
+/** EXISTS / IN の内側から、答えに影響しない射影・DISTINCT・ORDER BY を剥がす。IN では射影の式 (行値なら 2 つ以上) を返す。 */
 function stripForSemi(
   q: LogicalPlan,
   mode: "exists" | "in",
-  collations: readonly Collation[] = [],
+  comparisons: readonly InComparison[] = [],
 ): { node: LogicalPlan; inValues: readonly BoundExpr[] } | null {
   let node = q;
+  const merges: Collation[][] = [];
   while (node.kind === "distinct" || node.kind === "sort" || (mode === "exists" && node.kind === "project")) {
     if (node.kind === "project" && node.exprs.some((e) => exprHasOuterRef(e) || exprContainsSubquery(e))) {
       return null;
     }
-    if (mode === "in" && node.kind === "distinct" && node.schema.some((c, i) => c.collation !== "BINARY" && c.collation !== collations[i])) return null;
+    if (node.kind === "distinct") merges.push(node.schema.map((c) => c.collation));
     node = node.input;
   }
   if (mode === "exists") return { node, inValues: [] };
   if (node.kind !== "project" || node.exprs.some((v) => exprHasOuterRef(v) || exprContainsSubquery(v))) return null;
-  return { node: node.input, inValues: node.exprs };
+  const { exprs } = node;
+  if (merges.some((collations) => !comparisons.every((c, i) => distinctInvisibleTo(c, collations[i]!, exprs[i]!)))) return null;
+  return { node: node.input, inValues: exprs };
 }
 
 /** 連言 1 つを X との準結合に直せれば、その計画 (出力は X と同じ列) を返す。 */
@@ -232,7 +249,8 @@ function trySemiJoin(c: BoundExpr, x: LogicalPlan): LogicalPlan | null {
     // 行値の NOT IN は、列ごとに NULL と違いを見分ける必要がある。ANTI_NULL_AWARE の鍵 1 つでは表せないので、評価に残す。
     if (e.negated && columns.length > 1) return null;
     const collations = columns.map((c) => resolveCollationPair(exprCollationInfo(c.expr), c.rhsCollation));
-    const stripped = stripForSemi(e.query, "in", collations);
+    const comparisons = columns.map((c, i) => ({ aff: comparisonAffinity(exprAffinity(c.expr), c.rhsAffinity), collation: collations[i]! }));
+    const stripped = stripForSemi(e.query, "in", comparisons);
     if (!stripped) return null;
     const shape = analyzeFilterChain(stripped.node);
     if (!shape) return null;

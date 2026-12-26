@@ -674,6 +674,15 @@ export class MetaKernel {
   isRegionRetired(id: string) {
     return !!this.db.exec("SELECT 1 FROM retired_regions WHERE id=?", id).length;
   }
+  /**
+   * 新しい Region に使えない名前かを答える関数。Region は名前で Durable Object と R2 の置き場に結び付くので、1 つの名前は
+   * 1 つの Region だけを指す。今ある Region、作りかけの Split の子、退役した Region の名前は使えない。Region の名前を
+   * 決める所 (Split と復元) は、必ずこれに尋ねる。
+   */
+  private takenRegionIds(pending: readonly SplitPlan[]): (id: string) => boolean {
+    const ids = new Set([...this.routeList(), ...pending.flatMap((p) => [p.left, p.right])].map((r) => r.regionId));
+    return (id) => ids.has(id) || this.isRegionRetired(id);
+  }
 
   // 候補はまだ公開しない。全 Region の epoch と KV が確定してから復旧経路でも同じ公開を行う。
   planDdl(op: CatalogDdlMutation, epoch: number) {
@@ -1021,9 +1030,8 @@ export class MetaKernel {
         throw new RangeError("split key outside the region");
       if (!REGION_ID_RE.test(leftId) || !REGION_ID_RE.test(rightId))
         throw new RangeError("invalid regionId");
-      const ids = [...this.routeList(), ...pending.flatMap((p) => [p.left, p.right])].map((r) => r.regionId);
-      if (leftId === rightId || [leftId, rightId].some((id) => ids.includes(id) || this.isRegionRetired(id)))
-        throw new ConflictError("region id already in use");
+      const taken = this.takenRegionIds(pending);
+      if (leftId === rightId || taken(leftId) || taken(rightId)) throw new ConflictError("region id already in use");
       const routeEpoch = parent.routeEpoch + 1;
       const plan: SplitPlan = {
         splitId,
@@ -1352,6 +1360,11 @@ export class MetaKernel {
       if (compareBytes(start, KEYSPACE_END) !== 0) throw RangeError("incomplete restore layout");
       if (!REGION_ID_RE.test(req.backupId)) throw RangeError("invalid backup id");
       const initial = this.routeList();
+      // 最初の Region の名前は運用者が決める (DINF_INITIAL_ROUTES)。同じ名前の Region に戻すと、公開した後に、最初の Region と
+      // して退役させてしまう。重なる間は名前を伸ばす。1 度も使われていないので、作りかけの Split は無い。
+      const taken = this.takenRegionIds([]);
+      let name = `restore-${req.backupId}`;
+      while (req.spans.some((_, i) => taken(`${name}-${i}`))) name += "-n";
       // 最初の Region は経路の epoch が 1 のときだけ自分で起きる (RegionDO)。戻す Region は必ず水和を経る。Worker の写しは
       // epoch の和が大きい経路を新しいとみなすので、どの最初の経路よりも大きくする。
       const routeEpoch = 1 + initial.reduce((n, r) => n + r.routeEpoch, 0);
@@ -1361,7 +1374,7 @@ export class MetaKernel {
         pinTs: req.pinTs,
         schemaEpoch: catalog.schemaEpoch,
         state: "restoring",
-        regions: req.spans.map((span, i) => ({ regionId: `restore-${req.backupId}-${i}`, routeEpoch, span })),
+        regions: req.spans.map((span, i) => ({ regionId: `${name}-${i}`, routeEpoch, span })),
         initial,
       };
       // 戻したデータベースは、E より前の版を受け付けない。
