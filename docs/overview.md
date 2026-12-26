@@ -999,7 +999,9 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 - **Statements.** 100,000 bytes per statement and 100 bound parameters per Durable Object SQLite statement (local and
   documented). D∞ never sends user SQL to the Durable Object SQLite, so these do not limit user statements.
 - **Alarms and input gates.** A Durable Object has one alarm. While a storage operation runs, the input gate holds back
-  other events. D∞ multiplexes its maintenance work on the single alarm.
+  other events. D∞ multiplexes its maintenance work on the single alarm. An alarm run that waits for R2 or an RPC lets
+  requests in, so a run that ends with nothing left to do keeps an alarm that a request set meanwhile. `alarm-owners`
+  checks that an object with work left always has an alarm.
 - **Automatic retries.** Since 2026-11-05 the runtime retries Durable Object RPCs it could not deliver. D∞'s
   protocols tolerate duplicated and reordered delivery; the simulator injects both.
 - **R2.** About one write per second to the same key. D∞ names objects by Region, sequence number and attempt, so the

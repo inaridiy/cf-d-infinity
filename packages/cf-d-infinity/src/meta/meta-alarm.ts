@@ -12,13 +12,13 @@
 // 1 か所で決める。アラームの終わりと、仕事を受けた要求が呼ぶ ensureArmed の両方がそれを使う。ensureArmed は、既にある予約が
 // 期限より遅ければ前へ動かす。そうしないと、冷却の 1 時間先の予約の陰で、新しい希望や途中の DDL が眠る (alarmOnTime)。
 
+import type { AlarmScheduler } from "../do-alarm";
 import { ConflictError, NotOwnerError } from "../errors";
 import type { RegionRpc } from "../region/region-kernel";
 import { sleep, type Runtime } from "../runtime";
 import { scanRegionStats } from "../split/region-probe";
 import { SplitCoordinator, type SplitOptions, type SplitServices } from "../split/split-coordinator";
 import { SPLIT_BLOCKED_RECHECK_MS, splitRefusal, SplitYieldError, type SplitPolicyFaults } from "../split/split-policy";
-import type { AlarmScheduler } from "../txn/tx-alarm";
 import type { MetaRpc, OnlineDdlJob, SplitJob, TableSweep } from "./meta-kernel";
 
 export interface MetaAlarmFaults extends SplitPolicyFaults {

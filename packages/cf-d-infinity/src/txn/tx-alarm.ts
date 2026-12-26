@@ -14,17 +14,11 @@
 //
 // 記録の表は TxDO だけが読み書きする。ここは TxDO の問い合わせで次の仕事を探し、いつ何をするかだけを決める。
 
+import { DoAlarm, type AlarmScheduler } from "../do-alarm";
 import type { MetaRpc } from "../meta/meta-kernel";
 import type { RegionRpc } from "../region/region-kernel";
 import type { Runtime } from "../runtime";
 import type { TxDO } from "./txdo";
-
-/** DO のアラーム (ctx.storage の getAlarm/setAlarm/deleteAlarm) の最小の形。 */
-export interface AlarmScheduler {
-  get(): Promise<number | null>;
-  set(atMs: number): Promise<void>;
-  clear(): Promise<void>;
-}
 
 export interface TxAlarmOptions {
   /** 決定の記録が残る間、回収を試みる間隔。 */
@@ -59,7 +53,7 @@ export class TxAlarmMultiplexer {
   readonly runtime: Runtime;
   private readonly timers = new Map<number, Timer>();
   private nextHandle = 1;
-  private armedAt: number | null = null;
+  private readonly alarmAt: DoAlarm;
   /** 進行中の setAlarm 予約。call() の応答を返す前に flushAlarm() で待ち終える。 */
   private pendingAlarm: Promise<void> = Promise.resolve();
   /** 配り損ねた決定 (次のアラームで配り直す)。 */
@@ -76,9 +70,10 @@ export class TxAlarmMultiplexer {
 
   constructor(
     private readonly base: Runtime,
-    private readonly scheduler: AlarmScheduler,
+    scheduler: AlarmScheduler,
     opts: TxAlarmOptions = {},
   ) {
+    this.alarmAt = new DoAlarm(scheduler);
     this.gcIntervalMs = opts.gcIntervalMs ?? DEFAULT_TX_GC_INTERVAL_MS;
     this.retryIntervalMs = opts.retryIntervalMs ?? DEFAULT_TX_RETRY_INTERVAL_MS;
     this.sweepLimit = opts.sweepLimit ?? DEFAULT_TX_SWEEP_LIMIT;
@@ -117,12 +112,8 @@ export class TxAlarmMultiplexer {
 
   /** at までにアラームが鳴るようにする (既に早い予約があれば何もしない)。 */
   private arm(at: number) {
-    if (this.armedAt !== null && this.armedAt <= at) return;
-    this.armedAt = at;
     const prev = this.pendingAlarm;
-    const req = this.scheduler.set(at).catch(() => {
-      if (this.armedAt === at) this.armedAt = null;
-    });
+    const req = this.alarmAt.arm(at).catch(() => {});
     this.pendingAlarm = prev.then(() => req);
   }
 
@@ -204,7 +195,7 @@ export class TxAlarmMultiplexer {
   /** DO の alarm()。期限の来た取引の中止、配り損ねた決定の配り直し、記録の回収を行い、次の予約を決める。 */
   async alarm(): Promise<TxAlarmReport> {
     const { tx } = this.kernel();
-    this.armedAt = null;
+    this.alarmAt.rang();
     const now = this.base.now();
     let expired = 0;
     // 1. メモリの予定表 (この実行の中で登録した取引の期限)。
@@ -254,14 +245,11 @@ export class TxAlarmMultiplexer {
     if (open !== null) candidates.push(open);
     if (tx.hasAnyTxRecords()) candidates.push(now + this.gcIntervalMs);
     if (!candidates.length) {
-      const hadAlarm = this.armedAt !== null || (await this.scheduler.get()) !== null;
-      this.armedAt = null;
-      if (hadAlarm) await this.scheduler.clear();
+      await this.alarmAt.cancel();
       return null;
     }
     const at = Math.max(now, Math.min(...candidates));
-    this.armedAt = at;
-    await this.scheduler.set(at);
+    await this.alarmAt.arm(at);
     return at;
   }
 }

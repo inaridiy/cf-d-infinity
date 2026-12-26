@@ -8,6 +8,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { CoprocessorRunner, RegionDescriptor } from "../contracts/phase1";
+import { DoAlarm, type AlarmScheduler } from "../do-alarm";
 import { NotOwnerError } from "../errors";
 import { runV2Coprocessor } from "../exec/coprocessor";
 import type { MetaRpc } from "../meta/meta-kernel";
@@ -17,7 +18,6 @@ import { RegionKernel, type ChildOrigin, type RegionMethod } from "../region/reg
 import { executeRegionRpc, VolatileLockManager } from "../region/volatile-lock";
 import { systemRuntime, type Runtime } from "../runtime";
 import type { SqliteKvBackend } from "../storage/backend";
-import type { AlarmScheduler } from "../txn/tx-alarm";
 import type { TxRpc } from "../txn/txdo";
 import { cloudflareR2 } from "./r2-bucket-adapter";
 import { cloudflareSqlite } from "./sqlite-storage-adapter";
@@ -86,9 +86,10 @@ export class RegionHost {
   private locks?: VolatileLockManager;
   private maintenance?: RegionMaintenance;
   private boot?: Boot;
-  private armedAt: number | null = null;
+  private readonly alarmAt: DoAlarm;
 
   constructor(private readonly deps: RegionHostDeps) {
+    this.alarmAt = new DoAlarm(deps.scheduler);
     deps.db.exec(`CREATE TABLE IF NOT EXISTS ${BOOT_TABLE}(id INTEGER PRIMARY KEY CHECK(id=1), boot TEXT NOT NULL)`);
   }
 
@@ -96,7 +97,7 @@ export class RegionHost {
   async start(): Promise<void> {
     const row = this.deps.db.exec(`SELECT boot FROM ${BOOT_TABLE} WHERE id=1`)[0];
     if (row) this.construct(decodeBoot(row.boot as string));
-    this.armedAt = await this.deps.scheduler.get();
+    await this.alarmAt.load();
   }
 
   get regionId(): string | undefined {
@@ -173,14 +174,12 @@ export class RegionHost {
   private async armAfterWrite() {
     if (!this.maintenance) return;
     const at = this.maintenance.afterWriteAt();
-    if (this.armedAt !== null && this.armedAt <= at) return;
-    this.armedAt = at;
-    await this.deps.scheduler.set(at);
+    await this.alarmAt.arm(at);
   }
 
   /** DO の alarm()。保守の 1 回分を実行し、次の予約を決める。 */
   async alarm(): Promise<MaintenanceReport | null> {
-    this.armedAt = null;
+    this.alarmAt.rang();
     if (!this.maintenance) return null;
     let next: number | null = this.deps.runtime.now() + MAINTENANCE_RETRY_MS;
     try {
@@ -191,10 +190,7 @@ export class RegionHost {
       // 失敗は次の実行で試し直す (R2 の一時的な失敗など)。
       return null;
     } finally {
-      if (next !== null) {
-        this.armedAt = next;
-        await this.deps.scheduler.set(next);
-      } else await this.deps.scheduler.clear();
+      if (next !== null) await this.alarmAt.arm(next);
     }
   }
 }
