@@ -32,25 +32,25 @@ from it.
 | `q9_txn_staged_ddl` | I2, I4 | DDL inside a transaction: Drizzle's table rebuild (`CREATE → INSERT SELECT → DROP → RENAME`), commit and abort (`CREATE TABLE … AS SELECT` is its first two steps and the same commit); `CREATE TRIGGER` against writes planned on the old version | 105,632 |
 | `q10_fts_bm25` | I2–I5 | FTS5 `f/` inverted index (postings, doclen, striped corpus stats) over 2PC, serializable `MATCH`/`bm25()` snapshot, `DROP TABLE` sweep across splits, and staged DDL cleanup | 84,447 / 300 (`q10_fts_drop_sweep`) |
 | `q11_multipart_wal_toast` | I1–I3, I5–I7 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging, `O(1)` tombstone GC, and TOAST overflow chunks under the key of their row (`K_main ⊔ K_overflow` in separate tables), borders that never separate a row from its chunks, narrow-span Tier-2 hydration, and `lowWater` GC | 1,300 (`q11_multipart_wal`) / 4,751 (`q11_toast_overflow`) |
-| `q12_backup_restore` | I8 | A backup of the whole cluster at one timestamp and a restore into an unused database. Three state spaces joined only by part contents and the manifest: the cut at T under 2PC, clock skew, rowid allocation and online index DDL (`q12_backup_cut`); parts and the manifest under two drivers, a Split, late PUTs and deletion (`q12_backup_store`); the restore under a crashing driver, a reading client and a deleted backup (`q12_restore`) | 140,833 (`q12_backup_cut`) / 344,024 (`q12_backup_store`) / 2,210 (`q12_restore`) |
+| `q12_backup_restore` | I8 | A backup of the whole cluster at one timestamp and a restore into an unused database. Three state spaces joined only by part contents and the manifest: the cut at T under 2PC, clock skew, rowid allocation, online index DDL and a `DROP` committed over 2PC (`q12_backup_cut`); parts and the manifest under two drivers, a Split, late PUTs and deletion (`q12_backup_store`); the restore under a crashing driver, a reading client and a deleted backup (`q12_restore`) | 1,807,422 (`q12_backup_cut`) / 344,024 (`q12_backup_store`) / 2,210 (`q12_restore`) |
 
-## The 269 checks
+## The 272 checks
 
-`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 269 checks, and all must pass:
+`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 272 checks, and all must pass:
 
 | Kind | Count | Passes when |
 |---|---|---|
 | green | 31 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
-| red | 149 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 144 variants: five are checked against two invariants each |
-| witness | 60 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
+| red | 150 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 145 variants: five are checked against two invariants each |
+| witness | 62 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
 | test | 29 | `quint test` passes the deterministic scenarios written in a model |
 
-So 240 of the checks are TLC runs and 29 are `quint test` runs. A full run of the 217 checks before `q3b` and `q12` took
-8 min 56 s on 16 cores inside `scripts/check.sh` (2026-12-16). Alone, the 31 checks of `q12` take about 4 minutes and the 21 of
+So 243 of the checks are TLC runs and 29 are `quint test` runs. A full run of the 217 checks before `q3b` and `q12` took
+8 min 56 s on 16 cores inside `scripts/check.sh` (2026-12-16). Alone, the 34 checks of `q12` take about 4 minutes and the 21 of
 `q3b` 5 min 49 s, one after the other on a loaded machine. `specs/README.md` records 6 min 49 s on 16 cores for an earlier
 run, measured while other work ran.
 
-## Red variants with a fault switch (106)
+## Red variants with a fault switch (107)
 
 The switch is a field of a `…Faults` interface:
 
@@ -166,6 +166,7 @@ the switch on and off.
 | `q12_red_write_only_index_as_public` | `indexExact` | `writeOnlyIndexAsPublic` (Backup) | `q12-backup-restore-replays` › `Q12 backupCut の故障スイッチ` › `writeOnlyIndexAsPublic=…` |
 | `q12_red_catalog_after_pin` | `indexExact` | `catalogAfterPin` (Backup) | `q12-backup-restore-replays` › `Q12 backupCut の故障スイッチ` › `catalogAfterPin=…` |
 | `q12_red_pin_skips_epoch_check` | `indexExact` | `pinSkipsEpochCheck` (Backup) | `q12-backup-restore-replays` › `Q12 backupCut の故障スイッチ` › `pinSkipsEpochCheck=…` |
+| `q12_red_pin_ignores_ddl_fence` | `indexExact` | `pinIgnoresDdlFence` (Region) | `q12-backup-restore-replays` › `Q12 backupCut の故障スイッチ (一度に外す DDL)` › `pinIgnoresDdlFence=…`; `backup-restore-chaos` › `陰性対照` |
 | `q12_red_manifest_before_parts` | `completeOnly` | `manifestBeforeParts` (Backup) | `q12-backup-restore-replays` › `Q12 backupStore の故障スイッチ` › `manifestBeforeParts=…` |
 | `q12_red_unscoped_part_path` | `completeOnly` | `unscopedPartPath` (Backup) | `q12-backup-restore-replays` › `Q12 backupStore の故障スイッチ` › `unscopedPartPath=…` |
 | `q12_red_part_path_by_start_key` | `completeOnly` | `partPathByStartKey` (Backup) | `q12-backup-restore-replays` › `Q12 backupStore の故障スイッチ` › `partPathByStartKey=…` |
@@ -308,7 +309,7 @@ transactions with uncommitted writes.
 ## Running them
 
 ```sh
-cd specs && ./check.sh                                    # all 269 model checks (Quint 0.33.1, JDK 21)
+cd specs && ./check.sh                                    # all 272 model checks (Quint 0.33.1, JDK 21)
 cd packages/cf-d-infinity
 npx vitest run test/q1-q2-replays.test.ts                 # one replay file
 npx vitest run test/q3-q7-split-replays.test.ts -t "Q3"   # one model's switches

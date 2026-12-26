@@ -99,6 +99,8 @@ export interface RegionFaults extends StorageFaults, VolatileLockFaults {
   swCommitAtPrepTs?: boolean;
   /** Q2b: Read-Refresh が未解決の非オンライン DDL 柵 (next_epoch IS NOT NULL) を無視する。 */
   refreshIgnoresDdlFence?: boolean;
+  /** Q12: 時刻の固定が、T より前に予約した未解決の非オンライン DDL を待たない。 */
+  pinIgnoresDdlFence?: boolean;
 }
 /** hydrating は経路表に載る前の Split の子。公開前に誤って要求へ答えないよう active と区別する。 */
 export type Lifecycle = "hydrating" | "active" | "draining" | "frozen" | "retired";
@@ -537,6 +539,11 @@ export class RegionKernel {
     return [...ids];
   }
 
+  /** `ts` より前に予約した、未解決の非オンライン DDL。書込の予約を持たないことがあるので、`blockers` には現れない。 */
+  private ddlBefore(ts: HlcBytes): string[] {
+    return this.db.exec("SELECT tx_id FROM prepared WHERE next_epoch IS NOT NULL AND prep_ts<?", ts).map((row) => row.tx_id as string);
+  }
+
   private expiryMap(txIds: readonly string[]): Record<string, number> | undefined {
     const out: Record<string, number> = {};
     let any = false;
@@ -772,9 +779,7 @@ export class RegionKernel {
     // 非オンライン DDL (Q7/Q9) は空の spans でも next_epoch の柵を持つ。Single-Writer の Read-Fence が
     // これをすり抜けて DDL の手前で確定しないよう、prep_ts < bumpTs の DDL 予約も解決させる (Q2b)。
     if (!this.faults.refreshIgnoresDdlFence) {
-      for (const row of this.db.exec("SELECT tx_id FROM prepared WHERE next_epoch IS NOT NULL AND prep_ts<?", bumpTs)) {
-        ids.add(row.tx_id as string);
-      }
+      for (const id of this.ddlBefore(bumpTs)) ids.add(id);
     }
     if (ids.size) return this.blocked([...ids]);
     if (!this.faults.refreshNoClock) this.hlc.observe(bumpTs);
@@ -1460,8 +1465,11 @@ export class RegionKernel {
   // ---- R2 からの走査の固定 (Q6) ----
 
   /**
-   * 以後 pinTs 以前の確定が増えないようにし、pinTs の版を期限まで残す。E の検査は最初の 1 回だけ行う。通った後に DDL が
+   * 以後 pinTs 以前の確定が増えないようにし、pinTs の版を期限まで残す。E の検査は、固定が成立するまで行う。成立した後に DDL が
    * 進んでも、時計は pinTs を過ぎているので、後の版が書く版も掃除の墓標も pinTs の結果を変えない。
+   *
+   * pinTs より前に予約した非オンライン DDL は、pinTs 以前の時刻で確定し、その時刻で掃除しうる。だから決着を待つ。待つ間は固定を
+   * 残さないので、確定した後の取り直しは、E の検査で断られる (Q12 の backupCut)。
    */
   private pinTime(req: SnapshotPinRequest): IntentBlockers | null {
     this.accept(false);
@@ -1475,9 +1483,12 @@ export class RegionKernel {
     this.hlc.observe(pinTs);
     const own = held.find((pin) => pin.regionId === regionId);
     const expiresAtMs = Math.max(req.expiresAtMs, own?.expiresAtMs ?? 0);
-    this.store.putSnapshotPin({ pinId, regionId, pinTs, expiresAtMs, sst: own?.sst ?? null });
-    const blockingTxIds = this.faults.pinIgnoresIntent ? [] : this.blockers(spans, false, pinTs);
-    return blockingTxIds.length ? this.blocked(blockingTxIds) : null;
+    const waitsFor = new Set([
+      ...(this.faults.pinIgnoresIntent ? [] : this.blockers(spans, false, pinTs)),
+      ...(this.faults.pinIgnoresDdlFence ? [] : this.ddlBefore(pinTs)),
+    ]);
+    if (!waitsFor.size || held.length) this.store.putSnapshotPin({ pinId, regionId, pinTs, expiresAtMs, sst: own?.sst ?? null });
+    return waitsFor.size ? this.blocked([...waitsFor]) : null;
   }
   /** pinTs だけを固定する。多くの Region を読む問い合わせが、順番を待つ間に版を回収されないために先に取る。 */
   holdSnapshot(req: SnapshotPinRequest): { status: "ok" } | IntentBlockers {

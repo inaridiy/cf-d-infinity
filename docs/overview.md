@@ -460,7 +460,9 @@ are not reachable over the Hrana HTTP endpoint.
 2. It asks every Region for a timestamp and takes the largest as `T`. Every commit acknowledged before the call is at or
    before `T` on its Region.
 3. It pins `T` on every Region. A Region refuses when it no longer accepts `E`; the driver then starts over. The pin
-   waits until every write prepared before `T` is decided, and from then on the Region commits only after `T`.
+   waits until every write and every schema change prepared before `T` is decided, and from then on the Region commits
+   only after `T`. A schema change that commits at or before `T` closes `E`, so the driver starts over with the new
+   catalog. Without this wait, a `DROP TABLE` prepared before `T` could sweep rows that the copied catalog still lists.
 4. It copies the rowid counters. A rowid is covered by its counter before the row commits, so counters read after the
    pins cover every row at `T`.
 5. `DinfMppExecutor` tasks read each Region's R2 snapshot at `T` (the reader of distributed queries) and write
@@ -1038,9 +1040,9 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
-- **Formal models.** Seventeen Quint models (`specs/`, Q1–Q12 plus Q2b to Q2e and Q3b) are checked on every run with 269 checks:
-  240 TLC runs and 29 `quint test` runs. The TLC runs are exhaustive green runs, 149 red runs against 144 seeded bugs, and
-  reachability witnesses. For 106 of the 144 bugs, a fault switch puts the same bug into the code, and a deterministic
+- **Formal models.** Seventeen Quint models (`specs/`, Q1–Q12 plus Q2b to Q2e and Q3b) are checked on every run with 272 checks:
+  243 TLC runs and 29 `quint test` runs. The TLC runs are exhaustive green runs, 150 red runs against 145 seeded bugs, and
+  reachability witnesses. For 107 of the 145 bugs, a fault switch puts the same bug into the code, and a deterministic
   simulator test replays the model's counterexample with the switch off and on. For the other 38, a test drives the same
   ordering on the fixed code only. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives
