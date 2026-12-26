@@ -6,8 +6,15 @@
 //   node scripts/sweep.mjs test/large-value-costs.test.ts 1 60 --procs 2
 //   LARGE_SEEDS=7 STATS=1 npx vitest run test/large-value-costs.test.ts     # 文ごとの費用と、直していない原因の検出の数を出す
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { KNOWN_LARGE, formatLargeFinding, largeFailures, runLargeSeed, type LargeReport, type Mutation } from "./cost/large-values";
+
+// Worker が 1 回の水和で持つ値の大きさを測るために、行を水和する関数を包む (test/cost/worker-held.ts)。
+vi.mock("../src/codec/toast", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../src/codec/toast")>();
+  const { measuring } = await import("./cost/worker-held");
+  return { ...real, decodeMatchingTableRowsAsync: measuring(real.decodeMatchingTableRowsAsync) };
+});
 
 const SEEDS = (process.env.LARGE_SEEDS ?? "1,2,3,4").split(",").map(Number);
 
@@ -27,6 +34,8 @@ describe("費用オラクル: 大きい値を持つ表", () => {
     it(`seed ${seed}: 大きい列を読まない文はチャンクを読まず、読む文の往復と受け取る量は、読む値の大きさで決まる`, async () => {
       const report = await runLargeSeed(seed);
       if (process.env.STATS) print(report);
+      // Worker が持つ量を測れている (水和する関数を包めていなければ、0 のまま)。
+      expect(Math.max(...report.costs.map((c) => c.worker.output))).toBeGreaterThan(64 * 1024);
       // 大きい値を読む文も、読まない文も流れている。
       expect(report.costs.filter((c) => c.needChunks > 0).length).toBeGreaterThan(10);
       expect(report.costs.filter((c) => c.needChunks === 0).length).toBeGreaterThan(10);

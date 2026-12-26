@@ -490,23 +490,40 @@ export async function decodeTableRowsBatchAsync(
   return decodeMatchingTableRowsAsync(txn, table, rows, outputSlots, opts);
 }
 
-/** 取り出した行のうち、残す行の選び方 (decodeMatchingTableRowsAsync の keep)。 */
-export interface RowSelection {
-  /** 選ぶのに読む出力の位置。ここだけを先に水和する。 */
-  readonly indices: readonly number[];
-  /**
-   * 残す行の添字を、昇順で返す。rows は、indices の位置だけを取り出した行 (ほかの位置の大きい値は、まだ NULL)。
-   * pending は、この束に、まだ読んでいない大きい値があるか (なければ、落としても読む量は減らない)。
-   */
-  choose(rows: readonly SqlValue[][], pending: boolean): readonly number[] | Promise<readonly number[]>;
+/**
+ * 生の行の束から、出力の位置 needed の列だけを、行の外に置いた値を 1 つも読まずに取り出す。ほかの位置は NULL のまま。
+ * 値を読む前に行を選ぶ (上位 n 件に残らない行を落とす) のに使う。取り出せないときは null: needed の位置に行の外の値を持つ行が
+ * ある、VIRTUAL 列を出すのに元の列が要る。nullOnly の位置は、行の外の値でも読まずに済む (DecodeRowsOptions.nullOnly)。
+ */
+export function peekTableRows(
+  table: TableSchema,
+  rows: readonly { readonly value: Uint8Array }[],
+  outputSlots: readonly number[],
+  needed: ReadonlySet<number>,
+  nullOnly?: ReadonlySet<number>,
+): SqlValue[][] | null {
+  if (storedSlotsFor(table, outputSlots) !== outputSlots) return null;
+  const out: SqlValue[][] = new Array(rows.length);
+  for (let r = 0; r < rows.length; r++) {
+    const raw = decodeRawRow(rows[r]!.value);
+    const row: SqlValue[] = new Array(outputSlots.length).fill(null);
+    for (const i of needed) {
+      const v = rawSlotValueOrDefault(table, raw, outputSlots[i]!);
+      if (!isToastPointer(v)) row[i] = v;
+      else if (nullOnly?.has(i)) row[i] = NOT_NULL_MARK;
+      else return null;
+    }
+    out[r] = row;
+  }
+  return out;
 }
 
 /**
- * 複数行を水和・復号し、keep が選んだ行だけを返す (順は変えない)。keep を省けば、全部の行を返す。
+ * 複数行を水和・復号し、条件 keep に合う行だけを返す (順は変えない)。keep を省けば、全部の行を返す。
  *
- * 不変条件: 行の外に置いた値のチャンクは、その値を使うと決まってから読む。選ぶのに読む列 (keep.indices。出力の位置) だけを先に
- * 水和して行を選び、残った行だけ、ほかの列を水和する。条件で落ちる行と、上位 n 件に残らない行の大きい値は読まない (Region の
- * 走査の decodeTableRowSlotsFilteredSync と同じ)。
+ * 不変条件: 行の外に置いた値のチャンクは、その値を使うと決まってから読む。条件が読む列 (keep.indices。出力の位置) だけを先に
+ * 水和して条件を当て、残った行だけ、ほかの列を水和する。条件で落ちる行の大きい値は読まない (Region の走査の
+ * decodeTableRowSlotsFilteredSync と同じ)。
  *
  * 往復は増やさない: 大きい値のない行では、RPC を送らない。条件の読む列に大きい値がなければ、チャンクを読むのは残った行の
  * 1 回だけ。条件の読む列にも、ほかの列にも大きい値があるときは、2 回に分けずに、今までどおり全部を 1 回で読む: 分ければ
@@ -518,11 +535,18 @@ export async function decodeMatchingTableRowsAsync(
   table: TableSchema,
   rows: readonly { readonly key: Uint8Array; readonly value: Uint8Array }[],
   outputSlots: readonly number[],
-  opts: DecodeRowsOptions & { readonly keep?: RowSelection } = {},
+  opts: DecodeRowsOptions & {
+    readonly keep?: { readonly indices: readonly number[]; readonly passes: (row: SqlValue[]) => boolean | Promise<boolean> };
+  } = {},
 ): Promise<SqlValue[][]> {
   if (rows.length === 0) return [];
   const { keep, nullOnly } = opts;
-  const select = async (decoded: SqlValue[][]) => (keep ? (await keep.choose(decoded, false)).map((i) => decoded[i]!) : decoded);
+  const select = async (decoded: SqlValue[][]) => {
+    if (!keep) return decoded;
+    const out: SqlValue[][] = [];
+    for (const row of decoded) if (await keep.passes(row)) out.push(row);
+    return out;
+  };
   if (outputSlots.length === 0) return select(rows.map(() => []));
   const stored = storedSlotsFor(table, outputSlots);
   if (stored !== outputSlots) {
@@ -589,9 +613,14 @@ export async function decodeMatchingTableRowsAsync(
   }
   await hydrate(first);
   if (!keep) return decodedRows;
-  const chosen = await keep.choose(decodedRows, rest.length > 0);
   const kept = new Uint8Array(rows.length);
-  for (const r of chosen) kept[r] = 1;
+  const out: SqlValue[][] = [];
+  for (let r = 0; r < rows.length; r++) {
+    if (await keep.passes(decodedRows[r]!)) {
+      kept[r] = 1;
+      out.push(decodedRows[r]!);
+    }
+  }
   await hydrate(rest.filter(({ rowIdx }) => kept[rowIdx] === 1));
-  return chosen.map((r) => decodedRows[r]!);
+  return out;
 }

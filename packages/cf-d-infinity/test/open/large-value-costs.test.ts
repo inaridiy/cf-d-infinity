@@ -63,6 +63,18 @@ describe("大きい値を持つ表の、要る分を超える読取", () => {
     expect(m.chunks).toBe(1);
   });
 
+  it("virtual-columns-read-first: 計算する列 (VIRTUAL) を出す上位 1 件も、その 1 行の大きい値だけを読む", async () => {
+    // VIRTUAL 列は、元の列を取り出してから計算する。今は、その列を出す文では、上位 n 件に残る行を先に選ばない (候補の 4 行を読む)。
+    await bed.measure("CREATE TABLE vdoc (id INTEGER PRIMARY KEY, g INTEGER, title TEXT, body TEXT, tl INTEGER GENERATED ALWAYS AS (length(title)) VIRTUAL)", "auto");
+    bed.oracle.db.exec("CREATE TABLE vdoc (id INTEGER PRIMARY KEY, g INTEGER, title TEXT, body TEXT, tl INTEGER GENERATED ALWAYS AS (length(title)) VIRTUAL)");
+    for (const sql of ["CREATE INDEX vdoc_g ON vdoc (g)", ...[1, 2, 3, 4].map((n) => `INSERT INTO vdoc (id, g, title, body) VALUES (${n}, 1, 't${n}', ${text(100 * KIB)})`)]) {
+      await bed.measure(sql, "auto");
+      bed.oracle.db.exec(sql);
+    }
+    const m = await cost("SELECT id, tl, body FROM vdoc WHERE g = 1 ORDER BY title DESC LIMIT 1");
+    expect(m.chunks).toBe(1);
+  });
+
   it("value-evaluated-on-worker: 大きい値の式の答えが小さければ、受け取る量も小さい", async () => {
     // 答えは 4 つの数。今は、Worker が 4 つの body (400 KiB) を受け取って length を評価する。Region が評価すれば、値は Region を出ない。
     const m = await cost("SELECT id, length(body) FROM doc WHERE g = 1 ORDER BY id");

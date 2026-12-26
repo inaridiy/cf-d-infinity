@@ -17,7 +17,7 @@
 // 文は、単独 (auto) と、書ける取引の中 (txn。開いて流して取り消す) の両方で測る。取引の中では、鍵で読む文を Worker が点読取で
 // 読むので、チャンクも Worker が読む (codec/toast.ts の水和)。単独の文は Region が組み立てる。
 
-import { TOAST_CHUNK_BYTES, TOAST_COL_THRESHOLD_BYTES } from "../../src/codec/toast";
+import { DEFAULT_TOAST_HYDRATION_BATCH_BYTES, TOAST_CHUNK_BYTES, TOAST_COL_THRESHOLD_BYTES } from "../../src/codec/toast";
 import { KEY_PREFIX_GLOBAL_INDEX, KEY_PREFIX_UNIQUE_INDEX, concatBytes, encodeDataSlotPrefix } from "../../src/codec/key";
 import type { CoprocessorRunner, KeySpan, TxnClient, TxnHandle } from "../../src/contracts/phase1";
 import { MERGE_PAGE_BYTES, runV2Coprocessor } from "../../src/exec/coprocessor";
@@ -27,6 +27,7 @@ import { compareStrictResults } from "../oracle/sqlite-oracle";
 import { spansFromCuts, tableSlotCuts } from "../sim/region-cuts";
 import { SeededRng } from "../sim/virtual-runtime";
 import { CostBed, type BedHooks, type Measure, type Outcome } from "./harness";
+import { resetWorkerHeld, workerHeld } from "./worker-held";
 
 /** 測る相手に掛ける変異 (陰性対照)。 */
 export type Mutation =
@@ -35,7 +36,7 @@ export type Mutation =
   /** Region が、文の読まない列も行から取り出す (列を刈らない)。答えは同じ。 */
   | "no-prune";
 
-export type LargeKind = "answer" | "chunks-unselected" | "chunks-over" | "trips-over" | "received-over" | "held-over";
+export type LargeKind = "answer" | "chunks-unselected" | "chunks-over" | "trips-over" | "received-over" | "held-over" | "worker-held-over";
 export type Mode = "auto" | "txn";
 
 export interface LargeFinding {
@@ -59,6 +60,8 @@ export interface LargeCost {
   needBytes: number;
   answerBytes: number;
   cost: Pick<Measure, "rows" | "chunks" | "rpcs" | "trips" | "received" | "held" | "methods">;
+  /** Worker が 1 回の水和で持った、生の行と水和した行のバイト (いちばん大きい 1 行を除く。worker-held.ts)。 */
+  worker: { input: number; output: number };
 }
 
 export interface LargeReport {
@@ -139,11 +142,18 @@ function schema(seed: number) {
     // doc を鍵で引く結合の、外側の表。
     `CREATE TABLE ref (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, doc ${key === "ipk" ? "INTEGER" : "TEXT"})`,
     "CREATE INDEX ref_g ON ref (g)",
+    // 計算する列 (VIRTUAL) を持つ表。その列を出す文は、元の列を全部取り出してから計算する。
+    "CREATE TABLE vdoc (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, title TEXT, body TEXT, tl INTEGER GENERATED ALWAYS AS (length(title) + g) VIRTUAL)",
+    "CREATE INDEX vdoc_g ON vdoc (g)",
   ];
   const load = [
     ...docs.map((d) => `INSERT INTO doc VALUES (${id(d.n)}, ${d.g}, 't${d.n}', ${text(`b${d.n}`, d.body)}, ${d.extra === null ? "NULL" : blob(d.extra)}, 'note ${d.n}')`),
     ...Array.from({ length: 6 }, (_, i) => `INSERT INTO wide VALUES (${i + 1}, 1, 's${i + 1}', ${Array.from({ length: 7 }, (_, m) => text(`w${i + 1}m${m + 1}`, 60 * KIB)).join(", ")})`),
     ...Array.from({ length: 40 }, (_, i) => `INSERT INTO wide VALUES (${i + 7}, ${2 + (i % 4)}, 's${i + 7}', 'a', 'b', 'c', 'd', 'e', 'f', 'g')`),
+    // 行の中の大きい値の行を、合わせて水和の予算 (4 MiB) を超えるだけ: 420 KiB が 12 行で約 5 MiB (g = 9)。
+    ...Array.from({ length: 12 }, (_, i) => `INSERT INTO wide VALUES (${i + 101}, 9, 's${(i * 7) % 12}', ${Array.from({ length: 7 }, (_, m) => text(`x${i}m${m}`, 60 * KIB)).join(", ")})`),
+    // VIRTUAL 列を持つ表。500 KiB の値が 10 行で約 5 MiB。
+    ...Array.from({ length: 10 }, (_, i) => `INSERT INTO vdoc (id, g, title, body) VALUES (${i + 1}, 1, 'v${(i * 7) % 10}', ${text(`v${i}`, 500 * KIB)})`),
     ...docs.filter((d) => d.g <= 4).map((d, i) => `INSERT INTO ref VALUES (${i + 1}, ${d.g}, ${id(d.n)})`),
   ];
   return { rng, key, layout, ddl, load, docs, id };
@@ -251,6 +261,26 @@ function statements(s: ReturnType<typeof schema>, count: number): LargeStmt[] {
         need: `SELECT length(body) FROM (SELECT body FROM doc WHERE id IN (${keys}) ORDER BY title DESC LIMIT ${n})`,
       };
     },
+    // Worker が 1 度に持つ量を見る形: 上位 n 件の下の走査が、行を落とせない (か、残る行が多い) とき。
+    () => {
+      const g = rng.pick([1, 2]);
+      // 並びが大きい列を読む。候補の全部の値が要る。
+      return { shape: "top-order-large", sql: `SELECT id, title FROM doc WHERE g = ${g} ORDER BY length(body), title LIMIT 1`, ordered: true, need: `SELECT length(body) FROM doc WHERE g = ${g}` };
+    },
+    () => {
+      const g = rng.pick([1, 2]);
+      // 上位 n 件に残る行の合計が、水和の予算を超える。
+      return { shape: "top-many-body", sql: `SELECT id, body FROM doc WHERE g = ${g} ORDER BY title LIMIT 30`, ordered: true, need: `SELECT length(body) FROM doc WHERE g = ${g}` };
+    },
+    () => ({
+      // VIRTUAL 列も出す。元の列を取り出してから計算するので、走査は行を先に落とせない。
+      shape: "top-virtual",
+      sql: `SELECT id, tl, body FROM vdoc WHERE g = 1 ORDER BY title LIMIT ${rng.int(1, 3)}`,
+      ordered: true,
+      need: "SELECT length(body) FROM vdoc WHERE g = 1",
+    }),
+    // 行の中の大きい値の行を、鍵の一覧から読んで上位 1 件。チャンクはないが、生の行が大きい。
+    () => ({ shape: "top-keys-wide", sql: `SELECT id, small FROM wide WHERE id IN (${Array.from({ length: 12 }, (_, i) => i + 101).join(", ")}) ORDER BY small, id LIMIT 1`, ordered: true }),
     () => {
       const [g, n, m] = [big(), rng.int(1, 4), rng.int(0, 3)];
       // OFFSET のある上位 n 件。読む必要があるのは、LIMIT + OFFSET 行の値 (OFFSET の分は、上位 n 件が捨てるまで持つ)。
@@ -319,6 +349,9 @@ const BASE_TRIPS: Record<Mode, number> = { auto: 4, txn: 5 };
 /** 受け取る量の上限: 答え (書く文では、書き直す行) の大きさの 1.5 倍と、小さい行や応答の枠の分。同じ値を 2 度受け取れば超える。 */
 const receivedBudget = (answer: number) => Math.floor(answer * 1.5) + 64 * KIB;
 
+/** Worker が 1 回の水和で持つ量の上限: 水和の予算 (と、1 行分)。 */
+const WORKER_HELD_BUDGET = DEFAULT_TOAST_HYDRATION_BATCH_BYTES;
+
 /** 文の形から、費用の原因の分類。 */
 const ROOT_CAUSE: Record<string, string> = {
   "top-offset-body": "offset-values-read",
@@ -329,6 +362,9 @@ const ROOT_CAUSE: Record<string, string> = {
   "filter-on-body": "value-evaluated-on-worker",
   "update-returning-body": "value-evaluated-on-worker",
   "point-extra": "value-evaluated-on-worker",
+  "top-keys-wide": "whole-row-on-worker",
+  "top-order-large": "value-evaluated-on-worker",
+  "top-virtual": "virtual-columns-read-first",
   "wide-small": "whole-row-on-worker",
   "wide-one-column": "whole-row-on-worker",
   "wide-group-small": "whole-row-on-worker",
@@ -360,6 +396,10 @@ export const KNOWN_LARGE: Record<string, { readonly kinds: readonly LargeKind[];
   "offset-values-read": {
     kinds: ["received-over"],
     what: "OFFSET のある上位 n 件は、OFFSET の分の行の大きい値も読む。走査が持つ上位 n 件は LIMIT + OFFSET 行で、どの行が OFFSET の側かは、走査が終わるまで決まらない",
+  },
+  "virtual-columns-read-first": {
+    kinds: ["received-over"],
+    what: "計算する列 (VIRTUAL) を出す文は、元の列を全部取り出してから計算するので、上位 n 件に残らない行の大きい値も読む",
   },
   "region-top-n-after-hydration": {
     kinds: ["chunks-over", "received-over"],
@@ -434,7 +474,9 @@ export async function runLargeSeed(seed: number, opts: { statements?: number; mu
       for (const mode of stmt.write ? (["txn"] as const) : (["auto", "txn"] as const)) {
         const how = mode === "auto" ? "auto" : "rollback";
         const want = bed.sqlite(stmt.sql, how);
+        resetWorkerHeld();
         const m = await bed.measure(stmt.sql, how);
+        const worker = { input: workerHeld.input, output: workerHeld.output };
         const got: Outcome = m.outcome;
         const add = (kind: LargeKind, detail: string) => findings.push({ kind, cause: causeOf(stmt.shape, mode), seed, index, mode, sql: stmt.sql, detail });
         if ("error" in want || "error" in got) {
@@ -444,8 +486,9 @@ export async function runLargeSeed(seed: number, opts: { statements?: number; mu
         const cmp = compareStrictResults({ columns: [], rows: want.rows }, { columns: [], rows: got.rows }, { sortMode: stmt.ordered ? "nosort" : "rowsort" });
         if (!cmp.ok) add("answer", (cmp.diff ?? "differs").slice(0, 400));
         const answerBytes = got.rows.reduce((n, row) => n + row.reduce((k, v) => k + bytesOf(v), 0), 0);
-        costs.push({ index, mode, shape: stmt.shape, sql: stmt.sql, needChunks, needBytes, answerBytes, cost: { rows: m.rows, chunks: m.chunks, rpcs: m.rpcs, trips: m.trips, received: m.received, held: m.held, methods: m.methods } });
+        costs.push({ index, mode, shape: stmt.shape, sql: stmt.sql, needChunks, needBytes, answerBytes, cost: { rows: m.rows, chunks: m.chunks, rpcs: m.rpcs, trips: m.trips, received: m.received, held: m.held, methods: m.methods }, worker });
         const cost = `読む行 ${m.rows} (チャンク ${m.chunks}、要るのは ${needChunks} 個・${needBytes} バイト)、RPC ${m.rpcs} (${m.methods})、直列の往復 ${m.trips}、受け取った量 ${m.received} (答え ${answerBytes})、Region が持った量 ${m.held}`;
+        if (Math.max(worker.input, worker.output) > WORKER_HELD_BUDGET) add("worker-held-over", `${cost}。Worker が 1 回の水和で持った量: 生の行 ${worker.input}、水和した行 ${worker.output} (どちらも、いちばん大きい 1 行を除く)。上限 ${WORKER_HELD_BUDGET}`);
         if (stmt.need === undefined && m.chunks > 0) add("chunks-unselected", cost);
         else if (m.chunks > needChunks) add("chunks-over", cost);
         // 運ぶ必要のあるバイト: 読む必要のある大きい値、答え (行の中の大きい値はここに入る)、書き直す行。
