@@ -2052,7 +2052,8 @@ describe("workerd の上の src/worker.ts (Miniflare、配備しない)", () => 
     expect(doNamePrefixOf({})).toBeUndefined();
     expect(doNamePrefixOf({ DINF_DO_NAME_PREFIX: "" })).toBeUndefined();
     expect(doNamePrefixOf({ DINF_DO_NAME_PREFIX: "apac1:" })).toBe("apac1:");
-    expect(doNamePrefixOf({ DINF_DO_NAME_PREFIX: "apac_2" })).toBe("apac_2");
+    expect(doNamePrefixOf({ DINF_DO_NAME_PREFIX: "apac_2:" })).toBe("apac_2:");
+    expect(() => doNamePrefixOf({ DINF_DO_NAME_PREFIX: "apac_2" })).toThrow(RangeError);
     expect(() => doNamePrefixOf({ DINF_DO_NAME_PREFIX: "bad/prefix" })).toThrow(RangeError);
     expect(() => doNamePrefixOf({ DINF_DO_NAME_PREFIX: "a:b:" })).toThrow(RangeError);
 

@@ -522,13 +522,14 @@ never spans a restore), and schema changes that were in progress.
 D∞ never restores over a live database. To go back:
 
 1. Stop the application's writes. Anything committed after `T` is not in the backup.
-2. Set `DINF_DO_NAME_PREFIX` to a new value and deploy. The deployment now addresses new, empty Durable Objects and a
-   new R2 prefix. The Durable Objects of the old prefix refuse requests from then on; their data is untouched.
+2. Set `DINF_DO_NAME_PREFIX` to a new value and deploy. The value ends with `:`, for example `apac2:`. The deployment
+   now addresses new, empty Durable Objects and a new R2 prefix. The Durable Objects of the old prefix refuse requests
+   from then on; their data is untouched.
 3. Run `cf-d-infinity restore <id> --remote`, or call `env.DB.restore(id)`.
 4. Let the application write again.
 
 To return to the old data, set the variable back and deploy. Nothing deletes the old prefix; remove its R2 objects
-(`ns/<old prefix>/`) yourself when you no longer need them.
+(`ns/<old prefix without the colon>/`) yourself when you no longer need them.
 
 ### Scheduled backups
 

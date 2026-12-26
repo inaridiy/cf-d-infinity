@@ -85,6 +85,8 @@ interface Options<P extends CoprocessorPlanBase> {
    */
   splitTables?: readonly number[];
   regionSpans?: readonly KeySpan[];
+  /** 最初の Region の名前 (既定は r0, r1, …)。 */
+  regionIds?: readonly string[];
   // d/ の分割に加え、g/ と u/ の先頭および指定した索引キーで切る。
   indexCuts?: readonly Uint8Array[];
   intentTtlMs?: number;
@@ -261,7 +263,7 @@ export class SimCluster<P extends CoprocessorPlanBase = CoprocessorPlanBase> {
     this.network = new SeededRng(this.rt.rng.nextUint32());
     const spans = opts.regionSpans ?? splitSpans(opts.regions ?? 4, opts.splitTables ?? [SIM_TABLE_ID], opts.indexCuts);
     for (const [i, span] of spans.entries()) {
-      const descriptor = { regionId: "r" + i, routeEpoch: 1, span };
+      const descriptor = { regionId: opts.regionIds?.[i] ?? "r" + i, routeEpoch: 1, span };
       const clock = this.rt.makeClock(opts.skewMs?.[i] ?? i * 7);
       const db = new SqliteBackend();
       this.nodes.set(descriptor.regionId, {
