@@ -81,6 +81,8 @@ npx cf-d-infinity backups
 ```
 
 `delete-backup ID` deletes a backup and `restore ID` loads one into a deployment that has never been used.
+`dump [ID] --output file.sql` writes a backup as SQL text that `sqlite3` runs as it is, and `load file.sql` runs such a
+file, or the output of `sqlite3 .dump`, against an empty database.
 
 The command finds the dev server through wrangler's dev registry and calls the Worker's `DinfDatabase` entrypoint; no
 HTTP endpoint or token is involved. `--local` (the default) connects to the already-running local dev server

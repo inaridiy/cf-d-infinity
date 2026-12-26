@@ -62,7 +62,8 @@ counterexample against it. The other 39 orderings are exercised on the fixed cod
   executor Durable Objects. Like any statement, it can fail with the evaluation error the ordinary path would give,
   or on a documented limit such as a 24 MiB result. It can also fail with a retryable conflict when its snapshot
   expires faster than it can be read.
-- **A command line**: `cf-d-infinity sql`, `tables` and `schema`, against a local dev server or a deployed Worker.
+- **A command line**: `cf-d-infinity sql`, `tables` and `schema`, backups, and `dump` and `load` (a copy of the database as
+  SQL text that `sqlite3` reads), against a local dev server or a deployed Worker.
 
 ## Try it locally
 
@@ -151,6 +152,8 @@ cf-d-infinity backup [ID]
 cf-d-infinity backups
 cf-d-infinity delete-backup ID
 cf-d-infinity restore ID [--regions N]
+cf-d-infinity dump [ID] [--output FILE] [--exact-reals]
+cf-d-infinity load [FILE] [--force]
 ```
 
 It reads the Worker's name from `wrangler.jsonc` in the current directory. Pass `--worker NAME` to name another.
@@ -159,8 +162,10 @@ console Worker and the dev registry's Service Binding. Pass `--remote` to connec
 Wrangler remote Service Binding (`remote: true`, requiring `wrangler login`). SQL comes from the argument, `--file` or
 standard input, and may hold several statements. `--param` binds `?` in order, as 64-bit integers, reals, `NULL` or
 text. A transaction left open at the end of `sql` is rolled back and exits with 1. An error prints
-`cf-d-infinity: <message> (<code>)` and exits with 1. The last four commands are described in
-[Backup and restore](docs/overview.md#backup-and-restore). `node bin/cli.js --help` lists every option.
+`cf-d-infinity: <message> (<code>)` and exits with 1. The four backup commands are described in
+[Backup and restore](docs/overview.md#backup-and-restore). `dump` writes a backup as SQL text that `sqlite3` runs as it is, and
+`load` runs such a file (or a `sqlite3 .dump`) against an empty database: [Dump and load](docs/overview.md#dump-and-load).
+`node bin/cli.js --help` lists every option.
 
 ## Limitations
 

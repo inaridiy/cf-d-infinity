@@ -21,6 +21,8 @@ import {
 import { BackupDriver, type BackupOptions } from "../backup/backup";
 import { RestoreDriver, type RestoreOptions, type RestoreServices } from "../backup/restore";
 import { bytesToHex } from "../codec/key";
+import { readBackupSlice, type BackupSlice } from "../dump/read";
+import { raiseRowid } from "../dump/rowid";
 import type { RegionDescriptor } from "../contracts/phase1";
 import { ConflictError, NotOwnerError, UnsupportedError } from "../errors";
 import type { SplitRequest } from "../meta/meta-kernel";
@@ -272,6 +274,23 @@ export class DinfDatabase extends WorkerEntrypoint<DinfEnv> {
     return enveloped(() =>
       new RestoreDriver(backupServicesFromEnv(this.env, isolateFor(this.env)), { splitThresholdBytes: splitThresholdBytesOf(this.env), ...opts }).restore(id),
     );
+  }
+  /**
+   * バックアップ id の目録 (key が null) か部品 key の、offset から length バイト (1 回に 8 MiB まで) を返す。論理ダンプ
+   * (`cf-d-infinity dump`) が読む。SQL の文面への変換は呼ぶ側で行うので、Worker は R2 のオブジェクトを 1 つ読むだけである。
+   */
+  readBackup(id: string, key: string | null, offset: number, length: number): Promise<Envelope<BackupSlice>> {
+    return enveloped(() => readBackupSlice(cloudflareR2(this.env.DINF_R2, { runtime: isolateFor(this.env).runtime }), id, key, offset, length));
+  }
+  /**
+   * 表 table が自動で採番する rowid を、after より後にする。論理ダンプの読み込み (`cf-d-infinity load`) が、
+   * `sqlite_sequence` の行 (AUTOINCREMENT の番号) を移すのに使う。行は書かない。
+   */
+  raiseRowid(table: string, after: bigint): Promise<Envelope<null>> {
+    return enveloped(async () => {
+      await raiseRowid(isolateFor(this.env).cache, table, BigInt(after));
+      return null;
+    });
   }
   override fetch(request: Request): Promise<Response> {
     return handleDinfRequest(request, this.env);

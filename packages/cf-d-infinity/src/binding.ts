@@ -50,6 +50,10 @@ export interface DinfBinding {
   deleteBackup?(id: string): Promise<Envelope<{ readonly deleted: number; readonly more: boolean }>>;
   /** 1 度も使われていないデータベースに、バックアップを戻す。 */
   restore?(id: string, opts?: { readonly regions?: number }): Promise<Envelope<WireRestoreResult>>;
+  /** バックアップの目録 (key が null) か部品の、offset から length バイト (1 回に 8 MiB まで)。論理ダンプが読む。 */
+  readBackup?(id: string, key: string | null, offset: number, length: number): Promise<Envelope<{ readonly size: number; readonly bytes: Uint8Array }>>;
+  /** 表が自動で採番する rowid を、after より後にする (論理ダンプの読み込みが、AUTOINCREMENT の番号を移す)。 */
+  raiseRowid?(table: string, after: bigint): Promise<Envelope<null>>;
 }
 
 /** Service Binding の上の実行者。 */

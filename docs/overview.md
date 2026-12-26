@@ -159,7 +159,8 @@ The layout has a number (`STORAGE_LAYOUT`, now 2). The metadata object writes it
 checks it every time it starts. A database written by a build with another layout, or by a build from before the number
 existed, is refused with `StorageLayoutError` (`this database was written with storage layout 1; this version reads layout
 2 only`) before anything is read: nothing is converted in place. Backups carry their own format number and are refused the
-same way. To move data across a layout change, read it out through SQL with the old build and load it into a new prefix.
+same way. To move data across a layout change, take a backup, write it as SQL with the old build's `cf-d-infinity dump`, and
+`load` the file into a new prefix with the new build ([Dump and load](#dump-and-load)).
 
 A fresh deployment starts with a single Region, `r0`, covering the whole key space (`00` to `ff`). `DINF_INITIAL_ROUTES`
 can pre-split the key space on first initialization (parsed only when `DinfMeta`'s catalog is empty; a JSON array of
@@ -603,6 +604,124 @@ Where a platform limit stops it, and what happens then:
 | Pin lifetime (10 minutes, renewed between tasks) | A Region loses its pin while the versions at `T` have been collected | The task fails with `snapshot too old`, and `backup()` throws |
 | Restore, same request limits | 64 parts per task: one GET and one Region RPC each | A failed task is retried; a failed `restore()` is continued by calling it again |
 
+## Dump and load
+
+A backup can be read only by a build with the same storage layout. `cf-d-infinity dump` turns a backup into SQL text
+that does not depend on D∞: to keep, to open with `sqlite3`, to move to another database, or to move to a build with
+another `STORAGE_LAYOUT` (the old build dumps, the new one loads). `cf-d-infinity load` runs such a file, or the output of
+`sqlite3 .dump`, against a D∞ database. The code is `src/dump/`.
+
+| Command | What it does |
+|---|---|
+| `dump [ID] [--output FILE] [--exact-reals]` | Writes backup `ID` as SQL. Without `ID` it takes a new backup first and prints its id. Without `--output` the text goes to standard output |
+| `load [FILE] [--force]` | Runs the statements of `FILE` (or standard input). The database must be empty, unless `--force` |
+
+**`dump` reads a finished backup, never the live database.** A backup is one point in time, does not change, and its
+parts are independent, so a dump puts no load on the Regions, has no time limit, and can be repeated: the same backup
+gives the same bytes. The conversion runs in the command (Node, `lib/dump.js`), with the decoders of `src/`. The deployed
+Worker gains two small methods of `DinfDatabase`, neither reachable over HTTP: `readBackup(id, key, offset, length)`
+returns at most 8 MiB of the manifest or of one part, and `raiseRowid(table, after)` moves a table's rowid counter (used
+by `load`). A part is checked against the SHA-256 and row count in the manifest. A missing or damaged part stops the dump
+with an error that names it; with `--output`, the file appears under its name only when it is complete.
+
+The text, in order: `PRAGMA foreign_keys=OFF; BEGIN TRANSACTION;`, every `CREATE TABLE`, `CREATE VIRTUAL TABLE` and
+`CREATE VIEW` in the order of `sqlite_master`, the `sqlite_sequence` rows, one `INSERT` per row, the indexes and triggers
+(after the rows, so a load neither maintains indexes row by row nor fires triggers), `PRAGMA user_version` and
+`application_id`, `COMMIT;`. What is kept exactly:
+
+- **Storage classes and values.** INTEGER and REAL stay apart (`1` and `1.0`), as do 64-bit integers, `-0.0`, the
+  infinities (`9e999`), BLOBs (`X'…'`) and text with quotes. Text with a NUL character is written as
+  `CAST(X'…' AS TEXT)`; SQLite's own `.dump` drops what follows the NUL. Newlines and carriage returns are written the way
+  `sqlite3 .dump` writes them, `replace('line1\nline2','\n',char(10))`, because the `sqlite3` shell turns a CR LF inside a
+  quoted string into LF when it reads a file (measured with 3.45.1).
+- **REAL values.** SQLite reads decimal literals with arithmetic that is not exact. SQLite 3.51.3 (measured through
+  `node:sqlite`) misreads 15 to 46% of the shortest decimals below about 1e-84 and 9 to 18% of those above about 1e118,
+  where it multiplies by 10^100 in double-double arithmetic, and none of 800,000 in between. Builds that use x87
+  `long double` (3.45.1 on x86-64 Linux, measured) also misread between one in 100,000 and one in 4,000 ordinary
+  decimals, such as `0.184128`, by one unit in the last place. So a REAL from 1e-60 up to 1e60 is written as the
+  shortest decimal that gives the same number, and a REAL outside that range as an expression that every version
+  computes exactly: an integer below 2^53 multiplied or divided by powers of two, `(4728779608739021*4503599627370496.0*…)`.
+  `--exact-reals` writes every REAL that is not a whole number that way, for SQLite builds that misread decimals; the
+  text is then exact but hard to read (`0.1` becomes `(3602879701896397/4503599627370496.0/8.0)`).
+- **Rowids, also of tables without `INTEGER PRIMARY KEY`** (`INSERT INTO "t"(rowid,…)`). In D∞ the rowid is the key of
+  the row and is visible: `ORDER BY rowid` is insertion order, rows with equal sort keys come in rowid order, and an
+  external-content FTS5 table without `content_rowid` points at rows by rowid. The rows of a backup are in slot order,
+  not insertion order, so without the rowids a loaded table would have a different insertion order; and SQLite and D∞
+  get the same rows under the same rowids. A table that has columns named `rowid`, `_rowid_` and `oid` cannot name
+  its rowid and loses it; the command says so.
+- **Generated columns** are not inserted; the loading database computes them. **`WITHOUT ROWID`, `STRICT`, `COLLATE`,
+  `CHECK`, defaults**, and columns added or dropped later come from the text in `sqlite_master`.
+- **`AUTOINCREMENT`.** `sqlite_sequence` gets the table's rowid counter, so numbers handed out and deleted are not
+  used again. The counter is what D∞ has reserved, which is up to 1,024 per Worker isolate above the largest number used.
+- **FTS5.** A table with its own rows is created and its rows are inserted with their rowids; the index is built by the
+  inserts. An external-content table (`content='t'`) gets its index from the rows of `t` that were indexed: `INSERT INTO
+  f(rowid, a) SELECT id, a FROM t WHERE id IN (…)`, 100 rowids per statement.
+
+What a dump does not keep:
+
+- The index of a **contentless FTS5 table** (`content=''`): the text is not stored anywhere. The table is created
+  empty, with a comment in the dump and a warning from the command. The same holds for an external-content table whose
+  content table is missing or lacks a column.
+- For an external-content FTS5 table, an index that is **out of step with its content table**: the dump indexes the
+  current rows of the content table, and an indexed rowid without a row is dropped.
+- The **rowid counter of tables without `AUTOINCREMENT`**. SQLite has no place for it; after a load, automatic rowids
+  continue after the largest rowid present (in SQLite: the largest plus one).
+- Older versions of rows, indexes that were being built, and the Region layout, as for a backup. `PRAGMA` settings other
+  than `user_version` and `application_id` have no effect in D∞ and are not written.
+- `-0.0` in a column with REAL affinity reads back as `0.0`, in SQLite as in D∞: that is how SQLite stores it.
+
+**`load`** reads the file as a stream and splits it into statements by the rule of `sqlite3_complete` (a `;` outside
+quotes and comments; inside `CREATE TRIGGER`, only after `END`).
+
+- `INSERT`, `UPDATE` and `DELETE` go in batches of up to 256 statements or 1 MiB, each batch one transaction
+  (`DinfDatabase.batch`). An `INSERT` of literals is sent with bound parameters, so a 12 MiB BLOB travels as 12 MiB. Other
+  statements are sent as text, one at a time, outside a transaction: an index is then built in pages, not in one commit.
+- `BEGIN`, `COMMIT`, `ANALYZE` and rows of `sqlite_stat1` are not run. **A load is not one transaction.** It stops at the
+  first statement that fails, names it (`statement 12 (line 40) failed: …`), and leaves what ran before. When a batch
+  fails, its statements are sent again one by one: a batch is all or nothing, so nothing of it was applied. A batch
+  whose outcome is unknown (`COMMIT_OUTCOME_UNKNOWN`) is not sent again, and the load stops.
+- Because a load can stop half way, and a second load would double the rows, it refuses a database that has any table,
+  view or trigger. Load into a new `DINF_DO_NAME_PREFIX`; `--force` loads anyway. A file (not standard input) that
+  begins with `BEGIN` and does not end with `COMMIT` (cut short, or `ROLLBACK; -- due to errors`) is refused before
+  anything runs.
+- `INSERT INTO sqlite_sequence VALUES('t', n)` becomes `raiseRowid('t', n)`: later automatic rowids of `t` are above
+  `n`. A dump writes these rows before the table's rows. `sqlite3 .dump` writes them last; if several Worker isolates
+  inserted the rows, one of them may still hand out a lower number that no row uses.
+
+What of a plain `sqlite3 .dump` does not load:
+
+- **Virtual tables.** `sqlite3` writes them as `PRAGMA writable_schema=ON` and `INSERT INTO sqlite_schema`, with the
+  FTS5 shadow tables as ordinary tables. The load stops at the `PRAGMA`. Dump the database without them and create the
+  FTS5 table afterwards.
+- What `sqlite3 .dump` itself loses is lost before the load: text after a NUL character, `-0.0`, `user_version`, the
+  rowids of tables without `INTEGER PRIMARY KEY`, and the last digits of REAL values beyond about 1e±100.
+- Statements D∞ refuses ([What is refused](#what-is-refused)), and data over a [resource limit](#resource-limits): a
+  value over 12 MiB, or an index over a column that holds a value over 64 KiB.
+- `ANALYZE` data and foreign key enforcement are dropped, because D∞ has neither.
+
+Measured on this machine with rows of about 1 kB, one table of `(id INTEGER PRIMARY KEY, a INTEGER, r REAL, pad TEXT)`
+and one index. "Simulator" is `test/logical-dump-measure.test.ts` (the conversion and the loader alone, in-memory R2 and
+RPCs); "workerd" is `test/logical-dump-workerd.test.ts` (the command against local workerd, one Region, times including
+the start of the command). Not measured on Cloudflare.
+
+| Data | Parts | Dump, simulator | Dump, workerd | Load, simulator | Load, workerd | `node:sqlite` reads the dump |
+|---|---|---|---|---|---|---|
+| 10 MB | 3 | 0.08 s | 0.7 s | 1.4 s | 2.9 s (41 batches) | 0.1 s |
+| 100 MB | 27 | 0.6 s | 1.7 s | 12.5 s | 18 to 21 s (410 batches) | 0.7 s |
+| 1 GB (estimated, not run) | about 270 | 6 s | 15 to 20 s | 2 min | 3 to 4 min, plus the Splits of the loaded Region | 7 s |
+
+- **Memory.** The conversion holds one part and the row it is assembling; the loader holds one batch. In the simulator,
+  after a forced GC, the JS heap grew by at most 4 MB while dumping and 2 MB while loading, and buffers by at most 14 MB,
+  the same for 10 MB and 100 MB. The command's process is larger because it starts the local runtime (Miniflare), which
+  alone takes about 140 MB resident and 56 MB of heap: 240 MB (10 MB of data) and 350 to 430 MB (100 MB) resident for a
+  dump, 200 to 230 MB and 300 to 330 MB for a load. Both finish for 100 MB with the heap limited to 112 MB
+  (`--max-old-space-size`), so what is held does not grow with the data; the rest is garbage not yet collected.
+- **Requests.** A dump is one `readBackup` call per part (two for a part over 8 MiB) plus the manifest. A load is one
+  `batch` call per batch and one `execute` per schema statement.
+- **Speed of a load** is that of the `INSERT` statements, about 5,000 to 8,000 rows of 1 kB per second. A restore of the
+  same backup into a new deployment is about ten times faster ([Cost and limits](#cost-and-limits)); use `dump` and
+  `load` when the target cannot read the backup.
+
 ## Schema changes
 
 - **Online index changes.** `CREATE INDEX` and `DROP INDEX`, including `UNIQUE`, move through the F1 states `absent →
@@ -823,6 +942,8 @@ prefix `resource limit exceeded:` and code `RESOURCE_LIMIT`.
 | Distributed query results kept by `DinfQuery` | 1 hour (`QUERY_RETENTION_MS`), then its storage is wiped | `src/mpp/query-do.ts`, `src/cloudflare/query-do.ts` |
 | Backup: one part / one task / snapshot pin / attempts per task | about 4 MiB (`DEFAULT_PART_BYTES`) / about 600 R2 requests or 256 MiB (`DEFAULT_TASK_R2_OPS`, `DEFAULT_TASK_BYTES`) / 10 min, renewed / 5. [What stops a backup](#cost-and-limits) | `src/backup/parts.ts`, `src/backup/backup.ts` |
 | Backup id | `[A-Za-z0-9_-]`, 1 to 64 characters; never reusable after `deleteBackup` | `src/backup/format.ts` |
+| One `readBackup` answer (a dump reads a larger object in several calls) | 8 MiB (`MAX_BACKUP_READ_BYTES`) | `src/dump/read.ts` |
+| One batch of a load (a larger statement is a batch of its own) | 256 statements or 1 MiB (`DEFAULT_BATCH_STATEMENTS`, `DEFAULT_BATCH_BYTES`) | `src/dump/load.ts` |
 | Objects deleted by one `deleteBackup` call | 20,000, then `more: true` | `src/backup/backup.ts` |
 | Regions created by one restore | 4,096 on request; by default one per half split threshold of parts, at most 1,024 | `src/backup/restore.ts` |
 | Idle Hrana stream | rolled back after 60 s (`DEFAULT_STREAM_IDLE_TTL_MS`) | `src/api/hrana.ts` |
@@ -897,6 +1018,7 @@ vitest run test/open` runs them. None depends on placement.
 | `virtual-column-evaluated-eagerly` | D∞ computes the `VIRTUAL` columns that a query uses before it evaluates `WHERE`, so a guard in the same `WHERE` does not protect them (below). |
 | `insert-select-lookup-join-order` | `INSERT … SELECT` without `ORDER BY`, whose source starts from an index narrowed by a condition and joins another table by its primary key, numbers the rows in the order the lookups return, not in the order of that index. |
 | `using-text-affinity-number` | In a `RIGHT` or `FULL` join of three or more tables with `USING`, a merged column whose first table declares `TEXT` can hold a number of another table. SQLite then joins `5` with `5.0` of an untyped column; D∞ compares them as text. |
+| `real-to-text-extreme-exponent` | A `REAL` far outside about 1e±100, turned into text (`CAST(x AS TEXT)`, `x \|\| ''`), can differ in the 15th digit. D∞ rounds the exact value; SQLite 3.51's own arithmetic is not exact there. The number itself is the same. |
 
 In a recursive CTE whose recursive part has the CTE on the right of a `LEFT JOIN`, SQLite 3.51 reads the CTE's columns
 as the current row's values even on an unmatched row. D∞ reads them as `NULL`, as in any other `LEFT JOIN`.
@@ -1154,6 +1276,14 @@ The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI
   are read ahead. `test/batch-prefetch.test.ts` generates batches that write and then read the same keys and compares
   every answer and error with SQLite; with a switch that makes the transaction look at remembered values before its
   own writes, it finds wrong answers.
+- **Dump and load.** `test/logical-dump.test.ts` generates schemas and rows per seed: every kind of key, `STRICT`,
+  generated columns, values SQLite reads wrongly from text, values over 64 KiB, rows added before `ADD COLUMN` and
+  `DROP COLUMN`, partial and expression indexes, views, triggers and FTS5, on Regions with borders at slot starts and
+  inside a slot. It checks three round trips: D∞ → backup → dump → `node:sqlite` must give every row, rowid and storage
+  class D∞ gives and the same `sqlite_master`; the dump loaded into a second D∞ must give the same, dump again to the
+  same text, and hand out later rowids; and a `sqlite3 .dump` of a `node:sqlite` database, loaded into D∞ and dumped
+  again, must give the first database. Mutated dumps (a `1.0` written as `1`, the tail after a NUL, a rowid, a row, the
+  `sqlite_sequence` row) must be found. When `sqlite3` is installed, a test also runs the real shell in both directions.
 - **workerd.** The Durable Objects, alarms, R2 and Service Bindings are exercised on real workerd through Miniflare.
   `scripts/cloudflare-check.sh` deploys a throwaway Worker and runs a smoke test against it; it is run only when the
   owner asks.
