@@ -264,7 +264,7 @@ function resolveFuncEvalCollation(expr: Extract<BoundExpr, { kind: "func" }>): C
  * known は、ここまでに評価した最後の引数の値。
  */
 type LazyStep = { readonly eval: number } | { readonly result: SqlValue };
-const LAZY_FUNCS: ReadonlySet<string> = new Set(["coalesce", "ifnull", "iif"]);
+export const LAZY_FUNCS: ReadonlySet<string> = new Set(["coalesce", "ifnull", "iif"]);
 
 /** iif の at 番目の引数は条件か。条件は偶数番目で、最後に余った引数は ELSE の値である。 */
 const isIifCond = (name: string, argCount: number, at: number): boolean => name === "iif" && at % 2 === 0 && at + 1 < argCount;
@@ -282,6 +282,18 @@ function nextLazyStep(name: string, argCount: number, at: number, known: SqlValu
 }
 
 /**
+ * 2 項演算の項を、評価する順に返す。副問い合わせのある側を後にし、先の側で答えが決まれば走らせない (計算と比較は NULL、AND は偽、
+ * OR は真)。SQLite の exprEvalRhsFirst と同じ順である。UPDATE の SET が更新する表を読むとき、副問い合わせがいつ初めて走るかで
+ * 見える行が変わるので、順まで揃える (update-values.ts)。`->` と `->>` は SQLite では関数で、両辺を左から評価する。
+ */
+export function evaluationOrder(e: Extract<BoundExpr, { kind: "binary" }>): readonly [BoundExpr, BoundExpr] {
+  return !isJsonArrow(e.op) && exprContainsSubquery(e.left) && !exprContainsSubquery(e.right) ? [e.right, e.left] : [e.left, e.right];
+}
+const isJsonArrow = (op: BinaryOp) => op === "->" || op === "->>";
+/** 先に評価した側が NULL なら、答えも NULL に決まる演算か。 */
+export const nullDecides = (op: BinaryOp): boolean => op !== "IS" && op !== "IS NOT" && !isJsonArrow(op);
+
+/**
  * 式を条件として見る (WHERE・ON・CASE WHEN・iif・FILTER・CHECK・部分索引・WHEN)。NULL は nullAs とみなす。CHECK だけが真とみなす。
  *
  * SQLite の sqlite3ExprIfTrue / IfFalse と同じく、左から順に見て、決まったら残りを評価しない。値としての AND は NULL と偽を
@@ -297,13 +309,23 @@ export function passesSync(cond: BoundExpr, row: readonly SqlValue[], ctx: EvalC
   return toSqliteBool(evalExprSync(cond, row, ctx)) ?? nullAs;
 }
 
-/** passesSync と同じ。副問い合わせを含んでよい。 */
+/**
+ * passesSync と同じ。副問い合わせを含んでよい。一番外の AND は書かれた順に見る: SQLite は WHERE を項に分けて別々に見るので、前の項で
+ * 落ちた行の、後の項の誤りは出ない。項の中の AND と OR は、式の評価の順に見る。
+ */
 export async function passes(cond: BoundExpr, row: readonly SqlValue[], ctx: EvalContext = EMPTY_EVAL_CTX, nullAs = false): Promise<boolean> {
+  if (cond.kind !== "binary" || cond.op !== "AND") return holds(cond, row, ctx, nullAs);
+  return (await passes(cond.left, row, ctx, nullAs)) && passes(cond.right, row, ctx, nullAs);
+}
+
+/** 式の中の条件 (CASE WHEN・iif) を見る。 */
+async function holds(cond: BoundExpr, row: readonly SqlValue[], ctx: EvalContext, nullAs = false): Promise<boolean> {
   if (!exprContainsSubquery(cond)) return passesSync(cond, row, ctx, nullAs);
-  if (cond.kind === "unary" && cond.op === "NOT") return !(await passes(cond.expr, row, ctx, !nullAs));
+  if (cond.kind === "unary" && cond.op === "NOT") return !(await holds(cond.expr, row, ctx, !nullAs));
   if (cond.kind === "binary" && (cond.op === "AND" || cond.op === "OR")) {
-    const left = await passes(cond.left, row, ctx, nullAs);
-    return left === (cond.op === "AND") ? passes(cond.right, row, ctx, nullAs) : left;
+    const [first, second] = evaluationOrder(cond);
+    const known = await holds(first, row, ctx, nullAs);
+    return known === (cond.op === "AND") ? holds(second, row, ctx, nullAs) : known;
   }
   return toSqliteBool(await evalExprAsync(cond, row, ctx)) ?? nullAs;
 }
@@ -445,15 +467,14 @@ export function evalExprSync(
     case "case": {
       if (expr.base !== undefined) {
         const baseVal = evalExprSync(expr.base, row, ctx);
-        if (baseVal !== null) {
-          const baseAff = exprAffinity(expr.base);
-          for (const w of expr.whens) {
-            const wv = evalExprSync(w.cond, row, ctx);
-            if (wv === null) continue;
-            const coll = resolveComparisonCollation(expr.base, w.cond);
-            if (compareWithAffinity(baseVal, wv, baseAff, exprAffinity(w.cond), coll) === 0) {
-              return evalExprSync(w.result, row, ctx);
-            }
+        const baseAff = exprAffinity(expr.base);
+        for (const w of expr.whens) {
+          // base が NULL でどれとも等しくないと分かっていても、SQLite は WHEN の値を評価する (誤りになる値は誤りになる)。
+          const wv = evalExprSync(w.cond, row, ctx);
+          if (baseVal === null || wv === null) continue;
+          const coll = resolveComparisonCollation(expr.base, w.cond);
+          if (compareWithAffinity(baseVal, wv, baseAff, exprAffinity(w.cond), coll) === 0) {
+            return evalExprSync(w.result, row, ctx);
           }
         }
       } else {
@@ -550,25 +571,19 @@ export async function evalExprAsync(
     }
 
     case "binary": {
-      if (expr.op === "AND") {
-        const lb = toSqliteBool(await evalExprAsync(expr.left, row, ctx));
-        if (lb === false) return sqlInt(0n);
-        const rb = toSqliteBool(await evalExprAsync(expr.right, row, ctx));
-        if (rb === false) return sqlInt(0n);
-        if (lb === null || rb === null) return null;
-        return sqlInt(1n);
+      const [first, second] = evaluationOrder(expr);
+      const fv = await evalExprAsync(first, row, ctx);
+      if (expr.op === "AND" || expr.op === "OR") {
+        const decides = expr.op === "OR";
+        const fb = toSqliteBool(fv);
+        if (fb === decides) return sqlInt(decides ? 1n : 0n);
+        const sb = toSqliteBool(await evalExprAsync(second, row, ctx));
+        if (sb === decides) return sqlInt(decides ? 1n : 0n);
+        return fb === null || sb === null ? null : sqlInt(decides ? 0n : 1n);
       }
-      if (expr.op === "OR") {
-        const lb = toSqliteBool(await evalExprAsync(expr.left, row, ctx));
-        if (lb === true) return sqlInt(1n);
-        const rb = toSqliteBool(await evalExprAsync(expr.right, row, ctx));
-        if (rb === true) return sqlInt(1n);
-        if (lb === null || rb === null) return null;
-        return sqlInt(0n);
-      }
-      const lv = await evalExprAsync(expr.left, row, ctx);
-      const rv = await evalExprAsync(expr.right, row, ctx);
-      return evalBinaryValues(expr.op, expr.left, expr.right, lv, rv);
+      if (fv === null && nullDecides(expr.op)) return null;
+      const sv = await evalExprAsync(second, row, ctx);
+      return first === expr.left ? evalBinaryValues(expr.op, expr.left, expr.right, fv, sv) : evalBinaryValues(expr.op, expr.left, expr.right, sv, fv);
     }
 
     case "like": {
@@ -634,20 +649,19 @@ export async function evalExprAsync(
     case "case": {
       if (expr.base !== undefined) {
         const baseVal = await evalExprAsync(expr.base, row, ctx);
-        if (baseVal !== null) {
-          const baseAff = exprAffinity(expr.base);
-          for (const w of expr.whens) {
-            const wv = await evalExprAsync(w.cond, row, ctx);
-            if (wv === null) continue;
-            const coll = resolveComparisonCollation(expr.base, w.cond);
-            if (compareWithAffinity(baseVal, wv, baseAff, exprAffinity(w.cond), coll) === 0) {
-              return evalExprAsync(w.result, row, ctx);
-            }
+        const baseAff = exprAffinity(expr.base);
+        for (const w of expr.whens) {
+          // base が NULL でどれとも等しくないと分かっていても、SQLite は WHEN の値を評価する (誤りになる値は誤りになる)。
+          const wv = await evalExprAsync(w.cond, row, ctx);
+          if (baseVal === null || wv === null) continue;
+          const coll = resolveComparisonCollation(expr.base, w.cond);
+          if (compareWithAffinity(baseVal, wv, baseAff, exprAffinity(w.cond), coll) === 0) {
+            return evalExprAsync(w.result, row, ctx);
           }
         }
       } else {
         for (const w of expr.whens) {
-          if (await passes(w.cond, row, ctx)) return evalExprAsync(w.result, row, ctx);
+          if (await holds(w.cond, row, ctx)) return evalExprAsync(w.result, row, ctx);
         }
       }
       return expr.elseExpr ? evalExprAsync(expr.elseExpr, row, ctx) : null;
@@ -664,7 +678,7 @@ export async function evalExprAsync(
         while ("eval" in step) {
           const arg = expr.args[step.eval]!;
           const v = isIifCond(expr.name, expr.args.length, step.eval)
-            ? sqlInt((await passes(arg, row, ctx)) ? 1n : 0n)
+            ? sqlInt((await holds(arg, row, ctx)) ? 1n : 0n)
             : await evalExprAsync(arg, row, ctx);
           step = nextLazyStep(expr.name, expr.args.length, step.eval, v);
         }

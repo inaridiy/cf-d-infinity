@@ -91,7 +91,7 @@ import { checkLabel, checkPasses, rowExprContext } from "../sql/row-expr";
 import { mapPlanExprsAtDepth, outputColumnOf } from "../sql/plan";
 import { fitsStrictType, strictValueError } from "../sql/strict";
 import { followsNarrowedIndex, inKeyOrder } from "../sql/key-order";
-import { valuesFixedBeforeWrites } from "../sql/update-values";
+import { keepBuiltOnce, valuesFixedBeforeWrites } from "../sql/update-values";
 import type {
   BoundAssignment,
   BoundCreateTableAsStmt,
@@ -1648,12 +1648,15 @@ export async function executeUpdate(
   };
   const ctx = buildEvalContext(rt);
   const table = stmt.table;
-  const values = stmt.assignments.map((a) => a.expr);
+  let values = stmt.assignments.map((a) => a.expr);
   // 代入する値を、対象の行を選ぶ計画の中で決めるか。副問い合わせが先に書き換わった行を見ないなら、行ごとに走らせるより、
   // 計画の中でまとめて求めるほうが速く、答えは同じになる (update-values.ts)。TRIGGER は他の表も書くので、行ごとに走らせる。
   const planValues =
     stmt.from !== undefined ||
-    (!stmt.triggers && !stmt.targetPlan && !stmt.orderBy && !stmt.limit && values.some(exprContainsSubquery) && valuesFixedBeforeWrites(values, table.tableId));
+    (!stmt.triggers && !stmt.targetPlan && !stmt.orderBy && !stmt.limit && values.some(exprContainsSubquery) && valuesFixedBeforeWrites(stmt.assignments, table.tableId));
+
+  if (!planValues) values = keepBuiltOnce(values, table.tableId);
+  const assignments = stmt.assignments.map((a, i) => ({ ...a, expr: values[i]! }));
 
   // 1. オプティマイザ経由で対象行の主キーだけを実体化 (最小 ReadSpan + Halloween 問題防止 + 非参照 TOAST 列の無水和)
   const targetLogical =
@@ -1681,7 +1684,7 @@ export async function executeUpdate(
 
   // 2. 文単位 Savepoint の下で更新を適用
   const checkOrder = constraintCheckOrder(table, [], stmt.conflictAction);
-  const assigned = assignedSlots(stmt.assignments);
+  const assigned = assignedSlots(assignments);
   const rules = new RowRules(table, ctx, stmt.conflictAction, assigned);
   const needed = collectNeededSlots(table, {
     exprs: [...(planValues ? [] : values), ...rules.exprs, ...(stmt.returning?.exprs ?? []), ...triggerReads(stmt.triggers)],
@@ -1691,7 +1694,7 @@ export async function executeUpdate(
   const assignmentsHaveSubquery = !planValues && values.some(exprContainsSubquery);
   const how: UpdateRules = { rules, order: checkOrder, assigned, reads: needed, replaceReads: replaceNeeded, triggers: stmt.triggers };
   const buildingUniqueIndexes = table.indexes.filter(mayHoldForeignEntry);
-  const draws = new RowDraws(ctx, stmt.assignments.map((a) => a.expr));
+  const draws = new RowDraws(ctx, values);
 
   const prefetchUpdateWindow = async (startIdx: number): Promise<number> => {
     const endIdx = Math.min(matchedPks.length, startIdx + DML_PREFETCH_ROW_WINDOW);
@@ -1729,10 +1732,10 @@ export async function executeUpdate(
           const previewRaw: RawRowValue[] = [...oldRaw];
           const planned = plannedValues(startIdx + i);
           const rowCtx = draws.ahead(startIdx + i);
-          for (let a = 0; a < stmt.assignments.length; a++) {
-            previewRaw[stmt.assignments[a]!.column.slotIndex] = planned
+          for (let a = 0; a < assignments.length; a++) {
+            previewRaw[assignments[a]!.column.slotIndex] = planned
               ? planned[a]!
-              : evalExprSync(stmt.assignments[a]!.expr, oldSlots, rowCtx);
+              : evalExprSync(assignments[a]!.expr, oldSlots, rowCtx);
           }
           const previewSlots = rules.finish(previewRaw, { oldSlots });
           if (!previewSlots) continue;
@@ -1775,8 +1778,8 @@ export async function executeUpdate(
       if (!old) continue;
       const planned = plannedValues(rowIdx);
       const assign = async (target: RawRowValue[]) => {
-        if (planned) stmt.assignments.forEach((a, i) => (target[a.column.slotIndex] = planned[i]!));
-        else await applyAssignmentsInPlace(table, stmt.assignments, old.slots, target, draws.final(rowIdx));
+        if (planned) assignments.forEach((a, i) => (target[a.column.slotIndex] = planned[i]!));
+        else await applyAssignmentsInPlace(table, assignments, old.slots, target, draws.final(rowIdx));
         if (table.fts) target[0] = sqlInt(ftsUpdatedRowid(target[0] as SqlValue));
       };
       await writer.update(old, assign, how);

@@ -725,9 +725,10 @@ the name in the error message, and the refusal of subqueries. A `CHECK` that rea
 
 `ON CONFLICT` clauses on `NOT NULL`, `UNIQUE` and `PRIMARY KEY` constraints follow SQLite 3.51: an `OR` clause or an
 `ON CONFLICT … DO` clause of the statement wins over them, `REPLACE` constraints are checked last, `NOT NULL ON CONFLICT
-REPLACE` stores the column's default, and a clause on `CHECK` is accepted and ignored. A multi-row `UPDATE` does not visit
-rows in rowid order, so when its rows conflict with each other, `IGNORE` and `REPLACE` may keep different rows than SQLite
-does.
+REPLACE` stores the column's default, and a clause on `CHECK` is accepted and ignored. A multi-row `UPDATE` visits
+its rows in primary key order. SQLite may follow an index instead, so when the rows conflict with each other, `IGNORE` may
+keep different rows than SQLite does. A subquery in `SET` that reads the updated table sees the rows written before it runs,
+as in SQLite: one that does not depend on the row runs once, when it is first needed.
 
 `STRICT` tables follow SQLite 3.51 as well: the allowed types, the conversion of values, `ANY`, and the point in the row
 checks where a type error is raised. `OR IGNORE` does not suppress a type error.
