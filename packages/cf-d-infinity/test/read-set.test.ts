@@ -89,8 +89,8 @@ function run(seed: number, widenShort = false) {
       if (i > 0 && compareBytes(spans[i - 1]!.endKey, s.startKey) > 0) violations.push("並んでいない、または重なっている");
       // 足した区間をまとめただけのものと同じなら、広げていない。
       if (original.some((o) => compareBytes(o.startKey, s.startKey) === 0 && compareBytes(o.endKey, s.endKey) === 0)) continue;
-      const h = heads.find((x) => x.every((b, k) => s.startKey[k] === b));
-      if (!h || !h.every((b, k) => s.endKey[k] === b)) violations.push("広げた区間が、(表, 索引, slot) の境を越えた");
+      // 広げた後に、頭をまたぐ区間が重なって足されると、合わせた区間もまたぐ。またいだのが足した区間なら、広げたせいではない。
+      for (const h of heads) if (inside(s, h) && !original.some((o) => inside(o, h))) violations.push("広げた区間が、(表, 索引, slot) の境を越えた");
       if (isPureOverflowSpan(s)) violations.push("チャンクだけの区間を広げた");
       for (const b of borders) if (inside(s, b) && !original.some((o) => inside(o, b))) violations.push("間に Region の境目がある区間を 1 つにした");
       // チャンクだけの区間は、広げた区間に呑まれない (足した区間のどれかが、もともと覆っていたものを除く)。
@@ -103,15 +103,14 @@ function run(seed: number, widenShort = false) {
 }
 
 describe("取引が読んだ区間の置き場", () => {
-  it("まとめても広げても、足した区間を全部覆い、境を越えない", () => {
-    let widened = 0;
-    for (const seed of SEEDS) {
-      const r = run(seed);
-      expect(r.violations, `seed ${seed}`).toEqual([]);
-      widened += r.widened;
-    }
-    // 広げる道を通っている。
-    expect(widened).toBeGreaterThan(SEEDS.length);
+  // 種ごとに 1 つの試験にする (scripts/sweep.mjs と scripts/nightly.sh は、名前に seed の付いた試験だけを流す)。
+  for (const seed of SEEDS)
+    it(`seed ${seed}: まとめても広げても、足した区間を全部覆い、境を越えない`, () => {
+      expect(run(seed).violations).toEqual([]);
+    });
+
+  it("乱択の区間は、広げる道を通っている", () => {
+    expect(SEEDS.reduce((n, seed) => n + run(seed).widened, 0)).toBeGreaterThan(SEEDS.length);
   });
 
   it("陰性対照: 広げるときに端を落とすと、足した区間を覆わなくなる", () => {
