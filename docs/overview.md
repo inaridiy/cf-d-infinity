@@ -1054,6 +1054,21 @@ The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI
   Regions see (an `EXISTS` that only the transaction's own rows satisfy finds nothing there and reads to the end). `test/own-writes-pushdown.test.ts` fixes the kinds of writes (key updates, explicit rowids,
   `OR REPLACE`, savepoints, triggers, large values, partial and expression indexes), and `test/key-order-serial.test.ts`
   runs write-then-read transactions concurrently and replays them on SQLite in commit order.
+  A second generator covers large values (`test/large-value-costs.test.ts`, `test/cost/large-values.ts`): tables with
+  values stored outside the row (over 64 KiB), rows of about 420 KiB kept inside the row, and small values, on the three
+  key forms and four Region layouts. Each statement runs alone and inside a transaction that can write, and the bounds
+  come from SQLite's answer: a statement that does not read a large column reads no chunk; one that does reads at most
+  the chunks of the values it needs; its round trips are a constant plus one per 2 MiB it has to move, not one per value;
+  the Worker receives at most 1.5 times the answer; a Region cursor holds at most 8 MiB. Two mutations applied from the
+  test must be found: reading chunks without their known sizes (the response is cut at 1 MiB and the rest waits in
+  series), and a Region that takes every column out of the row. Seven causes it found are not fixed; they are named in
+  `KNOWN_LARGE` and reproduced in `test/open/large-value-costs.test.ts`. Five of them belong to statements whose rows the
+  Worker reads by key (an index lookup, or a read by key inside a transaction that can write): the Worker takes every
+  selected column out of the row before it applies the remaining condition or the top `n`, reads a large value to
+  decide `IS NULL`, evaluates `length()` and aggregates over large values itself, and receives a row with large inline
+  values whole. The other two: a Region scan reads the large values of a row twice when the row did not fit the
+  response page, and an `UPDATE` reads a row over 64 KiB twice. A Region scan without an index lookup has none of the
+  first five.
 - **Round trips.** An ORM awaits each statement, so an interactive transaction takes (statements) × (sequential RPC
   steps per statement) × (one round trip). `test/txn-round-trips.test.ts` fixes the steps of the common statement shapes
   inside an open transaction: 2 for a first read, update or delete by a `TEXT` or composite primary key (the key's

@@ -20,7 +20,7 @@ export interface StorageAccess {
   readonly rows: readonly Uint8Array[];
 }
 
-const MVCC_TABLE = /\bFROM\s+(latest|undo_\d+)\b/i;
+const MVCC_TABLE = /\bFROM\s+((?:overflow_)?(?:latest|undo_\d+))\b/i;
 const KEY_BOUND = /\bkey\s*(>=|<|=)\s*$/i;
 
 /** 文中の各 `?` が key のどの境界に当たるかを数える (それ以外の束縛は null)。 */
@@ -44,10 +44,16 @@ export function keyIn(span: KeySpan, key: Uint8Array): boolean {
 
 export class StorageProbe {
   readonly accesses: StorageAccess[] = [];
+  /**
+   * 行の外に置いた大きい値 (TOAST のチャンク) の表 (overflow_latest / overflow_undo_<gen>) への読取。行の数を数える検査が
+   * チャンクで変わらないように、accesses とは別に持つ。
+   */
+  readonly overflow: StorageAccess[] = [];
   private readonly boundsCache = new Map<string, ((">=" | "<" | "=") | null)[]>();
 
   reset() {
     this.accesses.length = 0;
+    this.overflow.length = 0;
   }
 
   /** Region の SQLite を包む。RegionKernel を作り直すたびに呼んでよい (状態は持たない)。 */
@@ -84,7 +90,7 @@ export class StorageProbe {
       if (row.key instanceof Uint8Array) keys.push(row.key);
       else if (eq) keys.push(eq);
     }
-    this.accesses.push({ regionId, table, range, rows: keys });
+    (table.startsWith("overflow_") ? this.overflow : this.accesses).push({ regionId, table, range, rows: keys });
   }
 
   /** span と交わる区間条件、表全体の読取、または span 内の行を返した記録。 */
