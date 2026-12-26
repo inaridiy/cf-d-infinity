@@ -251,6 +251,8 @@ export type LogicalPlan =
       readonly condition?: BoundExpr;
       /** 非相関化で作った結合。左に行が無ければ右を作らない (入れ子評価と同じく内側を評価しない)。 */
       readonly lazyBuild?: boolean;
+      /** `CROSS JOIN` と書かれた結合。SQLite では書いた人が表の順を決める手段なので、読み始める表を選び直さない (join-start.ts)。 */
+      readonly orderPinned?: boolean;
       readonly schema: readonly OutputColumn[];
     }
   | {

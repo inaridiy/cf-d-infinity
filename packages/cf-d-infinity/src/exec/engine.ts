@@ -45,6 +45,8 @@ export interface SqlEngineOptions {
   readonly maxMemoryBytes?: number;
   /** 項目を束で読んで条件に当てる読み方の、束の大きさ (OptimizeOptions.orderedFilter)。試験が小さい表で、束を重ねる道と切り替わる道を通すのに使う。 */
   readonly orderedFilter?: OptimizeOptions["orderedFilter"];
+  /** 内部結合を読み始める表の選び直しを、試験が切り替える (OptimizeOptions.joinStart)。 */
+  readonly joinStart?: OptimizeOptions["joinStart"];
   /**
    * false にすると、束の先読み (batch-prefetch.ts) をしない。答えは同じで、往復が文の数に比例する。先読みの効き目を測る試験と、
    * 先読みを疑うときの切り分けに使う。
@@ -97,6 +99,7 @@ export class SqlEngine {
   private readonly nowMsProvider?: () => number;
   private readonly maxMemoryBytes?: number;
   private readonly orderedFilter?: OptimizeOptions["orderedFilter"];
+  private readonly joinStart?: OptimizeOptions["joinStart"];
   private readonly runtime: Runtime;
   private readonly faults: UnitFaults & BatchPrefetchFaults;
   private readonly batchPrefetch: boolean;
@@ -115,6 +118,7 @@ export class SqlEngine {
     this.nowMsProvider = opts.nowMs;
     this.maxMemoryBytes = opts.maxMemoryBytes;
     this.orderedFilter = opts.orderedFilter;
+    this.joinStart = opts.joinStart;
     this.runtime = client.runtime ?? systemRuntime;
     this.faults = opts.faults ?? {};
     this.batchPrefetch = opts.batchPrefetch !== false;
@@ -452,6 +456,7 @@ export class SqlEngine {
       disableOptimizations: this.disableOptimizations,
       ...(this.maxMemoryBytes !== undefined ? { maxMemoryBytes: this.maxMemoryBytes } : {}),
       ...(this.orderedFilter !== undefined ? { orderedFilter: this.orderedFilter } : {}),
+      ...(this.joinStart !== undefined ? { joinStart: this.joinStart } : {}),
     };
   }
 

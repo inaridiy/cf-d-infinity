@@ -51,12 +51,11 @@ describe("SQLite が索引で引き、D∞ が表を読み切る形", () => {
     // SQLite は外側の `p.id = 7` をビューの中の `c.p = 7` に移す。
     ["derived-aggregate", "集約したビューとの結合", "SELECT p.name, v.n FROM p JOIN (SELECT c.p AS pid, count(*) AS n FROM c GROUP BY c.p) v ON v.pid = p.id WHERE p.id = 7"],
   ];
-  // 表の統計がないので選べない読み方 (test/cost/oracle.ts の PENDING の other:*)。費用オラクルの seed 127 と 154 の形。
+  // 表の統計がないので選べない読み方 (test/cost/oracle.ts の PENDING の other:*)。費用オラクルの seed 127 の形。
+  // (seed 154 の形だった内部結合の順序は、test/join-start.test.ts へ移した。)
   cases.push(
     // SQLite は ORDER BY の順に読める at の索引を範囲で引く (3 行)。D∞ は、等値の st の索引で半分の行を読む。
     ["other:*", "当たりの多い列の等値より、ORDER BY の順に読めて範囲で絞れる索引", "SELECT id FROM d WHERE st = 'a' AND at < 40 ORDER BY at"],
-    // SQLite は tag で 1 行に絞れる x から読み始め、残りを主キーと索引で引く。D∞ は書いた順に c と p を読み切って結合する。
-    ["other:*", "内部結合の順序 (絞れる表から読み始める)", "SELECT a.id FROM c a JOIN p b ON b.id = a.p JOIN p y ON y.id = a.p JOIN c x ON x.p = b.id AND x.tag = 't7'"],
   );
   for (const [cause, name, sql] of cases)
     it(`${cause}: ${name}`, async () => {

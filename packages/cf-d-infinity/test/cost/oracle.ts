@@ -140,8 +140,10 @@ export const KNOWN: Record<string, string> = {
  */
 export const PENDING: Record<string, string> = {
   "other:*":
-    "表の統計がないので、まだ入れていない選び方。内部結合の順序 (絞れる表から読み始める) と、2 つの索引が使えるときの選び方 " +
-    "(当たりの多い列の等値より、ORDER BY の順に読めて範囲で絞れる索引)。再現は test/open/cost-index-access.test.ts",
+    "表の統計がないので、まだ入れていない選び方。2 つの索引が使えるときの選び方 (当たりの多い列の等値より、ORDER BY の順に読めて範囲で " +
+    "絞れる索引。再現は test/open/cost-index-access.test.ts) と、形からは決まらない内部結合の順序: 先頭の表も索引で絞れていて、SQLite が " +
+    "行数の見積もりで別の表から読み始める文、WHERE が NULL を落とす LEFT JOIN を SQLite が内部結合として読み始める文。" +
+    "先頭の表が読み切る形で、後ろの表に等値か IN がある内部結合は、その表から読み始める (src/sql/join-start.ts)",
 };
 const known = (cause: string) => cause in KNOWN || cause in PENDING || ("other:*" in PENDING && cause.startsWith("other:"));
 /** D∞ の計画が、表の行か、宣言した主キーの項目を、slot ごとの区間 (slot の数である 64 以上の区間) で読むか。 */

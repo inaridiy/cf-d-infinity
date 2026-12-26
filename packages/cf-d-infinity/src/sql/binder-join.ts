@@ -61,11 +61,13 @@ export type JoinKind = JoinType | "RIGHT";
 interface JoinOperator {
   readonly kind: JoinKind;
   readonly natural: boolean;
+  /** `CROSS` と書かれている (`,` は含まない)。 */
+  readonly cross: boolean;
 }
 
 /** 結合の語の並び (SQLite の sqlite3JoinType)。`LEFT RIGHT` は FULL と同じ。 */
 export function parseJoinOperator(operator: Node | string): JoinOperator {
-  if (operator === ",") return { kind: "CROSS", natural: false };
+  if (operator === ",") return { kind: "CROSS", natural: false, cross: false };
   const kws = extractKeywords(operator as Node).filter((k) => k !== "JOIN");
   const has = (k: string) => kws.includes(k);
   const left = has("LEFT") || has("FULL");
@@ -75,7 +77,7 @@ export function parseJoinOperator(operator: Node | string): JoinOperator {
     throw new SqlError(`unknown join type: ${kws.join(" ")}`);
   }
   const kind = left && right ? "FULL" : right ? "RIGHT" : left ? "LEFT" : has("CROSS") ? "CROSS" : "INNER";
-  return { kind, natural: has("NATURAL") };
+  return { kind, natural: has("NATURAL"), cross: has("CROSS") };
 }
 
 /** 結合の並び (右の括弧と副問い合わせの中を除く) に RIGHT か FULL があるか。 */
@@ -160,7 +162,7 @@ export function bindJoin(
   outerScopes: readonly BindScope[],
   { rightJoins, aliases, clauseAggregates }: FromContext,
 ): BoundFromResult {
-  const { kind, natural } = parseJoinOperator(node.operator);
+  const { kind, natural, cross } = parseJoinOperator(node.operator);
   const leftWidth = left.plan.schema.length;
   const rightWidth = right.plan.schema.length;
   const swapped = kind === "RIGHT";
@@ -256,7 +258,7 @@ export function bindJoin(
       schema,
     };
   } else {
-    plan = { kind: "join", joinType, left: left.plan, right: right.plan, condition, schema };
+    plan = { kind: "join", joinType, left: left.plan, right: right.plan, condition, ...(cross ? { orderPinned: true } : {}), schema };
   }
 
   return { plan, scope: scopeAt(0, leftWidth) };

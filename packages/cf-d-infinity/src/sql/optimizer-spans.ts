@@ -1869,7 +1869,7 @@ function flattenOr(e: BoundExpr, out: BoundExpr[] = []): BoundExpr[] {
  * 読み方の良さ。3: 当たる行数の上限が分かっている。2 台: 主キーか索引の列への条件で絞れている
  * (等値か IN で決まる列が多いほど良い。範囲だけなら 2)。1: 表か索引を読み切る (部分索引を条件なしで読むものも、ここ)。
  */
-function accessLevel(scan: ScanPlan, access: PhysicalPlan): number {
+export function accessLevel(scan: ScanPlan, access: PhysicalPlan): number {
   // 連言だけで主キーか一意索引の全列が決まっていれば、その点読みが選ばれている。OR の項ごとの上限の和 (pointRowBound) は
   // 条件の性質で、読み方がそれを使っているとは限らない。
   if (access.kind === "empty" || conjunctivePointRowBound(scan) !== null) return 3;

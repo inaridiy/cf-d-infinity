@@ -38,6 +38,7 @@ import { passVolatileSeek } from "./volatile-seek";
 import { isSelectivePlan, keepNestedForLookup, passCorrelatedLookup } from "./correlated-lookup";
 import { foldInSubquery } from "./constant-rows";
 import { passDecorrelate } from "./decorrelate";
+import { passJoinStart } from "./join-start";
 import { passRecursiveJoinOrder } from "./recursive-join-order";
 import { mapInputCols, passFlatten, through } from "./flatten";
 import {
@@ -65,6 +66,11 @@ export interface OptimizeOptions {
    * 数十行の表でも「束を重ねる」「予算を超えて、表を 1 度読む計画に切り替わる」道を通す。
    */
   readonly orderedFilter?: { readonly first?: number; readonly budget?: number };
+  /**
+   * 内部結合を読み始める表の選び直し (join-start.ts) を、試験が切り替える。"written" は選び直さない (書いた順のまま。
+   * 前後の費用を比べる)。"unmapped" は障害スイッチで、並べ直した結合の列を元の並びに戻さない (答えの検査が見つけることを確かめる)。
+   */
+  readonly joinStart?: "written" | "unmapped";
 }
 
 // ---- 補助ユーティリティ ----
@@ -1265,6 +1271,7 @@ export function optimizeLogicalPlan(
   // 導出表の定数の列 (`'old' AS src`) への条件は、腕の中へ下りて初めて定数になる。決して成り立たない腕は、ここで落ちる。
   if (flat !== drawn) cur = passConstantFold(cur, evalCtx, foldParams);
   cur = passRecursiveJoinOrder(cur);
+  if (opts.joinStart !== "written") cur = passJoinStart(cur, opts.joinStart === "unmapped");
   // 押し下げの後 (内側の局所条件が走査へ下りた形) で非相関化し、その後で列を刈る。
   cur = passDecorrelate(cur, keepNestedForLookup, isSelectivePlan);
   // 自分が相関副問い合わせの中身なら、入れ子のまま評価される。外側の値で内側を索引引きする形に直す。

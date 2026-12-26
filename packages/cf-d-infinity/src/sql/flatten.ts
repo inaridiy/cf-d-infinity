@@ -294,10 +294,12 @@ function rotateJoin(plan: Join): Join {
   const inner = conjunctsOf(bc.condition).map((e) => shiftCols(e, wa));
   // 内側が LEFT JOIN なら、C を見る条件を結合の前には掛けられない。
   if (!outer.some(links) || (bc.joinType === "LEFT" && !outer.every(within))) return plan;
+  // `CROSS JOIN` の印は、組み直した結合のどちらにも残す。
+  const pinned = plan.orderPinned || bc.orderPinned ? { orderPinned: true } : {};
   const join = (joinType: Join["joinType"], left: LogicalPlan, right: LogicalPlan, on: BoundExpr[]): Join => {
     const condition = combineConjuncts(on);
     const schema = [...left.schema, ...right.schema];
-    return { kind: "join", joinType: joinType === "LEFT" ? "LEFT" : condition ? "INNER" : "CROSS", left, right, schema, ...(condition ? { condition } : {}) };
+    return { kind: "join", joinType: joinType === "LEFT" ? "LEFT" : condition ? "INNER" : "CROSS", left, right, schema, ...(condition ? { condition } : {}), ...pinned };
   };
   if (bc.joinType === "LEFT") return join("LEFT", rotateJoin(join("INNER", a, b, outer)), c, inner);
   const all = [...outer, ...inner];
