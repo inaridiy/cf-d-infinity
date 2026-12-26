@@ -954,37 +954,37 @@ export const runV2Coprocessor: CoprocessorRunner<V2CoprocessorPlan> = (
         let scanned: SqlValue[] | null = null;
         if (plan.scanKind === "table") {
           try {
-          if (filterOutIndices !== null) {
-            const res = decodeTableRowSlotsFilteredSync(
-              store,
-              readTs,
-              entry.key,
-              entry.value,
-              plan.table,
-              plan.outputSlots,
-              filterOutIndices,
-              (partial) => passesFilter(plan.filter!, partial, evalCtx),
-              nullOnly,
-              admit,
-            );
-            // 行を持つ Region は、そのチャンクも持つ (境目は行とチャンクの間に置かれない)。無いのは壊れているとき。
-            if (res === null) {
-              throw new ConflictError("TOAST overflow chunk missing on the region that holds its row");
+            if (filterOutIndices !== null) {
+              const res = decodeTableRowSlotsFilteredSync(
+                store,
+                readTs,
+                entry.key,
+                entry.value,
+                plan.table,
+                plan.outputSlots,
+                filterOutIndices,
+                (partial) => passesFilter(plan.filter!, partial, evalCtx),
+                nullOnly,
+                admit,
+              );
+              // 行を持つ Region は、そのチャンクも持つ (境目は行とチャンクの間に置かれない)。無いのは壊れているとき。
+              if (res === null) {
+                throw new ConflictError("TOAST overflow chunk missing on the region that holds its row");
+              }
+              if (!res.matched) {
+                lastKey = entry.key;
+                continue;
+              }
+              scanned = res.row;
+            } else {
+              const decoded = decodeTableRowSlotsSync(store, readTs, entry.key, entry.value, plan.table, plan.outputSlots, nullOnly, plan.filter ? undefined : admit);
+              if (decoded === null) {
+                throw new ConflictError("TOAST overflow chunk missing on the region that holds its row");
+              }
+              if (!plan.filter || passesFilter(plan.filter, decoded, evalCtx)) {
+                scanned = decoded;
+              }
             }
-            if (!res.matched) {
-              lastKey = entry.key;
-              continue;
-            }
-            scanned = res.row;
-          } else {
-            const decoded = decodeTableRowSlotsSync(store, readTs, entry.key, entry.value, plan.table, plan.outputSlots, nullOnly, plan.filter ? undefined : admit);
-            if (decoded === null) {
-              throw new ConflictError("TOAST overflow chunk missing on the region that holds its row");
-            }
-            if (!plan.filter || passesFilter(plan.filter, decoded, evalCtx)) {
-              scanned = decoded;
-            }
-          }
           } catch (e) {
             if (e !== ROW_DOES_NOT_FIT) throw e;
             // この行はページに収まらない。大きい値を読まずに、ここでページを閉じる (次のページは、この行から始まる)。

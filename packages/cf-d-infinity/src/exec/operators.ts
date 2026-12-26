@@ -124,6 +124,8 @@ export interface ExecRuntime {
    * 一緒に読んでおく (batchGet の follow)。SELECT は付けない: 項目だけで答える読取の読取集合に、行のキーを足さない。
    */
   readonly rowsFollow?: boolean;
+  /** 走査 scan の出力の位置のうち、「NULL かどうか」しか見られないもの (nullOnlyBelow)。すぐ上の射影が、下の演算子にだけ渡す。 */
+  readonly nullOnly?: { readonly scan: PhysicalPlan; readonly slots: ReadonlySet<number> };
 }
 
 /** `ExecRuntime` から `EvalContext` (非相関サブクエリキャッシュ統合済み) を構築する。 */
@@ -191,7 +193,6 @@ export async function collectPlanRows(
   /** 大き過ぎる時の誤りで、何が大きいかを言う語。 */
   what = "materialized result",
 ): Promise<SqlValue[][]> {
-  markNullnessOnly(plan);
   const op = buildOperator(plan, rt);
   await op.open();
   const out: SqlValue[][] = [];
@@ -332,44 +333,33 @@ function keepOf(filter: BoundExpr | undefined, width: number, ctx: EvalContext) 
 }
 
 /**
- * Worker が行を取り出す走査ごとの、文が「NULL かどうか」しか見ない出力の位置 (markNullnessOnly が印を付ける)。その列の大きい値は
- * 読まない: 行の外に置いた値は必ず NULL でないので、行の中の印だけで決まる。
- */
-const NULL_ONLY = new WeakMap<PhysicalPlan, ReadonlySet<number>>();
-
-/**
- * 計画の根から、条件・並べ替え・上位 n 件・LIMIT・射影だけを通って着く走査に、「NULL かどうか」しか見られない列の印を付ける。
+ * 射影の下の走査と、その出力のうち「NULL かどうか」しか見られない位置。その列の大きい値は読まない: 行の外に置いた値は必ず NULL で
+ * ないので、行の中の印だけで決まる。
  *
- * 走査の出力の列を見る式は、走査の残りの条件と、走査から最初の射影までの間の節の式で全部である (射影より上は、射影の結果しか
- * 見ない)。その全部で、列が `IS NULL` / `IS NOT NULL` の中にしか現れなければ、値は要らない。射影がない (列をそのまま返す)、
- * 式が副問い合わせを持つ、間にほかの節 (結合、集約、DISTINCT) がある、のどれかなら、何も印を付けない。
+ * 射影から、条件・並べ替え・上位 n 件・LIMIT だけを通って走査に着くとき、走査の出力を見る式は、その間の節と射影の式で全部である
+ * (射影より上は、射影の結果しか見ない)。その全部で、列が `IS NULL` / `IS NOT NULL` の中にしか現れなければ、値は要らない。
+ * 式が副問い合わせを持つ、間にほかの節 (結合、集約、DISTINCT) がある、のどれかなら undefined。
+ *
+ * 答えはこの射影の下でだけ正しいので、計画の節に書き残さず、下の演算子を組み立てる時に渡す (`ExecRuntime.nullOnly`)。
  */
-function markNullnessOnly(root: PhysicalPlan) {
-  const above: PhysicalPlan[] = [];
-  let scan: PhysicalPlan | undefined;
-  for (let p = root; ; ) {
+function nullOnlyBelow(project: Extract<PhysicalPlan, { kind: "project" }>): ExecRuntime["nullOnly"] {
+  const exprs: BoundExpr[] = [...project.exprs];
+  for (let p = project.input; ; ) {
     if (p.kind === "table_scan" || p.kind === "index_lookup") {
-      scan = p;
-      break;
+      if (p.residualFilter) exprs.push(p.residualFilter);
+      const slots = nullnessOnly(exprs);
+      return slots && { scan: p, slots };
     }
-    above.push(p);
     if (p.kind === "coprocessor_scan") p = p.fallbackPlan;
-    else if (p.kind === "filter" || p.kind === "project" || p.kind === "sort" || p.kind === "top_n" || p.kind === "limit") p = p.input;
-    else return;
+    else if (p.kind === "filter") {
+      exprs.push(p.predicate);
+      p = p.input;
+    } else if (p.kind === "sort" || p.kind === "top_n") {
+      exprs.push(...p.orderBy.map((o) => o.expr));
+      p = p.input;
+    } else if (p.kind === "limit") p = p.input;
+    else return undefined;
   }
-  const exprs: BoundExpr[] = scan.residualFilter ? [scan.residualFilter] : [];
-  let projected = false;
-  for (let i = above.length - 1; i >= 0 && !projected; i--) {
-    const p = above[i]!;
-    if (p.kind === "filter") exprs.push(p.predicate);
-    else if (p.kind === "sort" || p.kind === "top_n") exprs.push(...p.orderBy.map((o) => o.expr));
-    else if (p.kind === "project") {
-      exprs.push(...p.exprs);
-      projected = true;
-    }
-  }
-  const only = projected ? nullnessOnly(exprs) : undefined;
-  if (only) NULL_ONLY.set(scan, only);
 }
 
 /** 点読取で読んだ、存在するキーの項目。 */
@@ -441,7 +431,7 @@ class TableScanOperator implements BatchOperator {
       // 残りの条件が読む列だけを先に取り出し、条件に合った行だけ、ほかの大きい値を読む。
       const decodedBatch = await decodeMatchingTableRowsAsync(this.rt.txn, this.plan.table, rawEntries, this.plan.outputSlots, {
         maxBatchBytes: budget,
-        nullOnly: NULL_ONLY.get(this.plan),
+        nullOnly: this.rt.nullOnly?.scan === this.plan ? this.rt.nullOnly.slots : undefined,
         keep: this.keep,
       });
       batchBytes += estBytes;
@@ -759,7 +749,7 @@ class IndexLookupOperator implements BatchOperator {
       // 残りの条件が読む列だけを先に取り出し、条件に合った行だけ、ほかの大きい値を読む。
       const decodedBatch = await decodeMatchingTableRowsAsync(this.rt.txn, this.plan.table, sub, this.plan.outputSlots, {
         maxBatchBytes: budget,
-        nullOnly: NULL_ONLY.get(this.plan),
+        nullOnly: this.rt.nullOnly?.scan === this.plan ? this.rt.nullOnly.slots : undefined,
         keep: this.keep,
       });
       emittedBytes += chunkBytes;
@@ -2949,8 +2939,10 @@ export function buildOperator(plan: PhysicalPlan, rt: ExecRuntime, drained = fal
       return new CoprocessorScanOperator(plan, rt);
     case "filter":
       return new FilterOperator(buildOperator(plan.input, rt, drained), plan.predicate, rt);
-    case "project":
-      return new ProjectOperator(buildOperator(plan.input, rt, drained), plan.exprs, rt);
+    case "project": {
+      const nullOnly = nullOnlyBelow(plan);
+      return new ProjectOperator(buildOperator(plan.input, nullOnly ? { ...rt, nullOnly } : rt, drained), plan.exprs, rt);
+    }
     case "hash_join":
       return new HashJoinOperator(plan, rt, drained);
     case "index_lookup_join":
