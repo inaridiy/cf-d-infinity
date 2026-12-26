@@ -1,4 +1,4 @@
-// 未修正の差異の再現 (SQLite の振る舞いを表明する)。持ち主の判断待ち。
+// 既知の差異の再現 (SQLite の振る舞いを表明する)。D∞ のほうが正確な値なので、SQLite に合わせない (docs/overview.md の Known differences)。
 //
 // 不変条件 I5 (値の変換)。持ち主: REAL を文字列にする関数 (`src/value.ts` の `formatSqliteReal`)。
 // SQLite 3.51 は、REAL を 15 桁の文字列にするとき、10 の冪を 2 倍精度 2 つの積で掛けて桁を取り出す (util.c の sqlite3FpDecode)。

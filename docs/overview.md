@@ -1018,6 +1018,7 @@ vitest run test/open` runs them. None depends on placement.
 | `virtual-column-evaluated-eagerly` | D∞ computes the `VIRTUAL` columns that a query uses before it evaluates `WHERE`, so a guard in the same `WHERE` does not protect them (below). |
 | `insert-select-lookup-join-order` | `INSERT … SELECT` without `ORDER BY`, whose source starts from an index narrowed by a condition and joins another table by its primary key, numbers the rows in the order the lookups return, not in the order of that index. |
 | `using-text-affinity-number` | In a `RIGHT` or `FULL` join of three or more tables with `USING`, a merged column whose first table declares `TEXT` can hold a number of another table. SQLite then joins `5` with `5.0` of an untyped column; D∞ compares them as text. |
+| `real-to-text-extreme-exponent` | A `REAL` far outside about 1e±100, turned into text (`CAST(x AS TEXT)`, `x \|\| ''`), can differ in the 15th digit. D∞ rounds the exact value; SQLite 3.51's own arithmetic is not exact there. The number itself is the same. |
 
 In a recursive CTE whose recursive part has the CTE on the right of a `LEFT JOIN`, SQLite 3.51 reads the CTE's columns
 as the current row's values even on an unmatched row. D∞ reads them as `NULL`, as in any other `LEFT JOIN`.
