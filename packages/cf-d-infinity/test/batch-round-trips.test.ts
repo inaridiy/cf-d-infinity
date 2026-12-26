@@ -265,6 +265,21 @@ describe("使われない先読みと、失敗した先読みの費用", () => {
     for (const g of got) expect(g.bytes.on - g.bytes.off).toBeLessThanOrEqual(512 * 1024);
   });
 
+  it("UPDATE・UPSERT・SELECT の混ざった 20 文の束: 先読みをしない束との比較", async () => {
+    const got = await compare(
+      each(20, (i): Stmt =>
+        i % 3 === 0
+          ? ["UPDATE acct SET bal = bal + 1 WHERE id = ?", [id(200 + i)]]
+          : i % 3 === 1
+            ? ["INSERT INTO acct VALUES (?, 'o', 1) ON CONFLICT (id) DO UPDATE SET bal = bal + excluded.bal", [i % 2 ? id(200 + i) : `x${i}`]]
+            : ["SELECT id, grp FROM usr WHERE email = ?", [`e${200 + i}@x`]],
+      ),
+    );
+    // 直列の往復は [先読みなし, あり] で、1 Region が 27 → 3、4 Region が 28 → 5。読む行は同じ。
+    expect(got.map((g) => [g.off[2], g.on[2]])).toEqual([[27, 3], [28, 5]]);
+    expect(got.map((g) => g.on[0])).toEqual(got.map((g) => g.off[0]));
+  });
+
   it("先読みの RPC が失敗した束は、先読みをしない束と同じ費用で、同じ答えになる", async () => {
     const got = await compare(SHAPES[7]!.stmts(20, 100));
     expect(got.map((g) => g.failing)).toEqual(got.map((g) => g.off));
