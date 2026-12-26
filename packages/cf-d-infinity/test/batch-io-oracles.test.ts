@@ -24,6 +24,7 @@ import { sleep } from "../src/runtime";
 import { bindSingleStatement } from "../src/sql/binder";
 import { optimizeAndPlan } from "../src/sql/optimizer";
 import type { PhysicalPlan, V2CoprocessorPlan } from "../src/sql/plan";
+import { MAX_READ_SPANS } from "../src/txn/read-set";
 import { DistributedTxnClient, type TxnServices } from "../src/txn/txn-client";
 import { toRows } from "../src/batch";
 import { sqlInt, type SqlValue } from "../src/value";
@@ -575,7 +576,7 @@ describe("C2: execCoprocessor は Region を最大 4 並列で巡り、直列と
     expect(total.notOwner).toBeGreaterThan(0);
   });
 
-  it("1 度に 20 万件の点を読んでも、呼び出しの引数の数の上限に当たらず、全て検証区間に載る", async () => {
+  it("1 度に 20 万件の点を読んでも、呼び出しの引数の数の上限に当たらず、全て検証区間に覆われる", async () => {
     const { c } = await lookupCluster(4);
     try {
       const keys = Array.from({ length: 200_000 }, (_, i) => dataKey(c, BigInt(1_000_000 + i)));
@@ -583,7 +584,19 @@ describe("C2: execCoprocessor は Region を最大 4 並列で巡り、直列と
         (async () => {
           const tx = await c.client.begin();
           expect((await tx.batchGet(keys)).every((v) => v === null)).toBe(true);
-          expect((tx as unknown as { reads: unknown[] }).reads.length).toBe(keys.length);
+          // 取引は、持つ区間が上限を超えると、並んだ区間を 1 つに広げる (read-set.ts)。どの鍵も、どれかの区間の中にある。
+          const spans = (tx as unknown as { reads: { spans(): readonly KeySpan[] } }).reads.spans();
+          expect(spans.length).toBeLessThanOrEqual(MAX_READ_SPANS);
+          const covered = (key: Uint8Array) => {
+            let lo = 0, hi = spans.length;
+            while (lo < hi) {
+              const mid = (lo + hi) >> 1;
+              if (compareBytes(spans[mid]!.endKey, key) <= 0) lo = mid + 1;
+              else hi = mid;
+            }
+            return lo < spans.length && compareBytes(spans[lo]!.startKey, key) <= 0;
+          };
+          expect(keys.filter((k) => !covered(k)).length).toBe(0);
           await tx.rollback();
         })(),
       );
