@@ -104,4 +104,38 @@ describe("大きい値を持つ表で、要る分だけを読む", () => {
     expect(m.methods).toBe("execCoprocessor×2");
     expect(m.chunks).toBe(5);
   });
+
+  // 上位 n 件の下の走査は、上の上位 n 件の並びと n を受け取り、上位 n 件に残らない行の大きい値を読まない
+  // (答えの検査は test/top-n-late-values.test.ts)。
+  it("小さい列の順の上位 1 件は、その 1 行の大きい値だけを読む", async () => {
+    // 索引で引いた 4 行のうち、上位に残るのは 1 行 (前は、4 行の body を読んでから選んでいた)。
+    const m = await cost("SELECT id, body FROM doc WHERE g = 1 ORDER BY title DESC LIMIT 1");
+    expect(m.chunks).toBe(1);
+    expect(m.received).toBeLessThan(200 * KIB);
+  });
+
+  it("OFFSET のある上位 n 件は、LIMIT + OFFSET 行の大きい値を読む", async () => {
+    const m = await cost("SELECT id, body FROM doc WHERE g = 1 ORDER BY title LIMIT 1 OFFSET 1");
+    expect(m.chunks).toBe(2);
+  });
+
+  it("取引の中の、鍵の一覧からの上位 1 件も、その 1 行だけを読む", async () => {
+    const m = await cost("SELECT id, body FROM doc WHERE id IN (1, 2, 3, 4) ORDER BY title DESC LIMIT 1", "rollback");
+    expect(m.methods).not.toMatch(/execCoprocessor/);
+    expect(m.chunks).toBe(1);
+  });
+
+  it("並びの式が大きい列を読む文は、候補の全部の値を読む", async () => {
+    const m = await cost("SELECT id, body FROM doc WHERE g = 1 ORDER BY length(body), id DESC LIMIT 1");
+    expect(m.chunks).toBe(4);
+  });
+
+  it("上位 n 件と走査の間に条件の節がある文と、行の値で誤りになりうる式を出す文は、今までどおり全部を読む", async () => {
+    // 条件が副問い合わせを持つと、走査の外の節になる。その条件で落ちる行は、走査の上位 n 件に数えてはならない。
+    const filtered = await cost("SELECT id, body FROM doc WHERE g = 1 AND id + (SELECT 0) < 4 ORDER BY title DESC LIMIT 1");
+    expect(filtered.chunks).toBe(4);
+    // abs() は値によって誤りになる。落とした行では評価されなくなるので、渡さない (誤りの出方を、行の届く順に依らせない)。
+    const fallible = await cost("SELECT id, body, abs(g - 1) FROM doc WHERE g = 1 ORDER BY title DESC LIMIT 1");
+    expect(fallible.chunks).toBe(4);
+  });
 });

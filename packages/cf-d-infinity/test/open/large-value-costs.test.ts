@@ -48,11 +48,19 @@ describe("大きい値を持つ表の、要る分を超える読取", () => {
     return m;
   };
 
-  it("top-n-after-hydration: 小さい列の順の上位 1 件は、その 1 行の大きい値だけを読む", async () => {
-    // 今は、候補の 4 行の body を読んでから、上位 1 件を決める。
-    const m = await cost("SELECT id, body FROM doc WHERE g = 1 ORDER BY title DESC LIMIT 1");
+  it("region-top-n-after-hydration: Region が上位 n 件まで行う走査も、上位に残る行の大きい値だけを読む", async () => {
+    // 鍵の一覧からの上位 1 件は、単独の文では Region が選ぶ。今は、候補の 4 行の body を読んでから選ぶ (チャンク 4)。
+    // 取引の中では Worker が鍵で読み、上位に残る 1 行だけを読む (test/large-value-reads.test.ts)。
+    const m = await cost("SELECT id, body FROM doc WHERE id IN (1, 2, 3, 4) ORDER BY title DESC LIMIT 1");
+    expect(m.methods).toBe("execCoprocessor×1");
     expect(m.chunks).toBe(1);
-    expect(m.received).toBeLessThan(200 * KIB);
+  });
+
+  it("offset-values-read: OFFSET で捨てる行の大きい値は読まない", async () => {
+    // 答えは 1 行。今は、走査が上位 2 行 (LIMIT + OFFSET) を残して値を読み、上の上位 n 件が 1 行を捨てる (チャンク 2)。
+    // 直すなら、値を読むのを、上位 n 件が答えの行を決めた後にする (上位 n 件の上に、値を読む節を置く)。
+    const m = await cost("SELECT id, body FROM doc WHERE g = 1 ORDER BY title LIMIT 1 OFFSET 1");
+    expect(m.chunks).toBe(1);
   });
 
   it("value-evaluated-on-worker: 大きい値の式の答えが小さければ、受け取る量も小さい", async () => {

@@ -604,8 +604,9 @@ export class SyncTopNState {
     return cmp > 0 || (cmp === 0 && prefix.length === this.orderBy.length);
   }
 
-  feedRow(row: SqlValue[], keys: SqlValue[]): void {
-    if (this.capacity <= 0) return;
+  /** 1 行を入れる。上位に入ったら true (後から来る行に押し出されることはある)。同じ鍵の行は、先に来た行が残る。 */
+  feedRow(row: SqlValue[], keys: SqlValue[]): boolean {
+    if (this.capacity <= 0) return false;
     const bytes = 48 + estimateRowBytes(row) + estimateRowBytes(keys);
     const entry: TopNEntry = { row, keys, seq: this.seq++, bytes };
     if (this.heap.length < this.capacity) {
@@ -617,18 +618,23 @@ export class SyncTopNState {
         );
       }
       this.siftUp(this.heap.length - 1);
-      return;
+      return true;
     }
-    if (this.isWorse(this.heap[0]!, entry)) {
-      this.approxBytes += bytes - this.heap[0]!.bytes;
-      this.heap[0] = entry;
-      if (this.approxBytes > this.maxMemoryBytes) {
-        throw new ResourceLimitError(
-          `top-N memory limit exceeded (${this.approxBytes} > ${this.maxMemoryBytes} bytes)`,
-        );
-      }
-      this.siftDown(0);
+    if (!this.isWorse(this.heap[0]!, entry)) return false;
+    this.approxBytes += bytes - this.heap[0]!.bytes;
+    this.heap[0] = entry;
+    if (this.approxBytes > this.maxMemoryBytes) {
+      throw new ResourceLimitError(
+        `top-N memory limit exceeded (${this.approxBytes} > ${this.maxMemoryBytes} bytes)`,
+      );
     }
+    this.siftDown(0);
+    return true;
+  }
+
+  /** 今、上位に残っている行 (順は決まっていない)。 */
+  heldRows(): SqlValue[][] {
+    return this.heap.map((e) => e.row);
   }
 
   /** 並べ替えのキーを求めて 1 行を入れる。row は以後も持ち続けるので、使い回さない配列を渡す。 */

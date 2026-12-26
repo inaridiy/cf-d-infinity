@@ -51,6 +51,13 @@ import {
   type ScanColumnSpec,
 } from "./plan";
 
+export interface ExecFaults {
+  /** 上位 n 件の並びと n を、間に条件の節がある走査にも渡す (条件で落ちる行が、上位 n 件の枠を取る)。 */
+  lateTopNThroughFilter?: boolean;
+  /** 走査に渡す n に、OFFSET を足さない。 */
+  lateTopNIgnoresOffset?: boolean;
+}
+
 export interface OptimizeOptions {
   readonly params?: readonly SqlValue[];
   readonly nowMs?: number;
@@ -58,6 +65,8 @@ export interface OptimizeOptions {
   readonly connection?: ConnectionState;
   /** true のとき全最適化 (索引・Coprocessor・押し下げ・HashJoin・TopN) を無効化する。 */
   readonly disableOptimizations?: boolean;
+  /** 実行の側の故障スイッチ (試験が、検査の効き目を確かめるのに使う)。 */
+  readonly execFaults?: ExecFaults;
   /** ブロッキング演算子・Coprocessor 状態のメモリ上限 (バイト)。 */
   readonly maxMemoryBytes?: number;
   /**

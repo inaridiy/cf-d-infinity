@@ -16,6 +16,7 @@ import { asciiFold, sqlText, type SqlValue } from "../value";
 import { bindAstStatementWithMeta } from "../sql/binder";
 import { ConnectionState } from "../sql/connection-funcs";
 import { optimizeAndPlan, optimizeLogicalPlan, type OptimizeOptions } from "../sql/optimizer";
+import type { ExecFaults } from "../sql/optimizer-logical";
 import { withoutSubtype } from "../sql/json";
 import { parseSql } from "../sql/parser";
 import {
@@ -52,7 +53,7 @@ export interface SqlEngineOptions {
    * 先読みを疑うときの切り分けに使う。
    */
   readonly batchPrefetch?: boolean;
-  readonly faults?: UnitFaults & BatchPrefetchFaults;
+  readonly faults?: UnitFaults & BatchPrefetchFaults & ExecFaults;
 }
 
 export interface BatchPrefetchFaults {
@@ -101,7 +102,7 @@ export class SqlEngine {
   private readonly orderedFilter?: OptimizeOptions["orderedFilter"];
   private readonly joinStart?: OptimizeOptions["joinStart"];
   private readonly runtime: Runtime;
-  private readonly faults: UnitFaults & BatchPrefetchFaults;
+  private readonly faults: UnitFaults & BatchPrefetchFaults & ExecFaults;
   private readonly batchPrefetch: boolean;
   /** セッション内の直近確定時刻 (causal read-your-own-commits 用 minReadTs)。 */
   private lastCommitTs?: HlcBytes;
@@ -454,6 +455,7 @@ export class SqlEngine {
       nowMs: this.nowMsProvider?.(),
       connection: this.connection,
       disableOptimizations: this.disableOptimizations,
+      ...(this.faults.lateTopNThroughFilter || this.faults.lateTopNIgnoresOffset ? { execFaults: this.faults } : {}),
       ...(this.maxMemoryBytes !== undefined ? { maxMemoryBytes: this.maxMemoryBytes } : {}),
       ...(this.orderedFilter !== undefined ? { orderedFilter: this.orderedFilter } : {}),
       ...(this.joinStart !== undefined ? { joinStart: this.joinStart } : {}),

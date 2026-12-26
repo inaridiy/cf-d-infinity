@@ -242,6 +242,26 @@ function statements(s: ReturnType<typeof schema>, count: number): LargeStmt[] {
       return { shape: "filter-on-body", sql: `SELECT id, title FROM doc WHERE g = ${g} AND length(body) > ${90 * KIB} ORDER BY id`, ordered: true, need: `SELECT length(body) FROM doc WHERE g = ${g}` };
     },
     () => {
+      const [keys, n] = [some(big(), 6), rng.int(1, 3)];
+      // 鍵の一覧から、小さい列の順で上位 n 件。単独の文は Region が上位 n 件まで行い、取引の中では Worker が鍵で読む。
+      return {
+        shape: "top-keys-body",
+        sql: `SELECT id, body FROM doc WHERE id IN (${keys}) ORDER BY title DESC LIMIT ${n}`,
+        ordered: true,
+        need: `SELECT length(body) FROM (SELECT body FROM doc WHERE id IN (${keys}) ORDER BY title DESC LIMIT ${n})`,
+      };
+    },
+    () => {
+      const [g, n, m] = [big(), rng.int(1, 4), rng.int(0, 3)];
+      // OFFSET のある上位 n 件。読む必要があるのは、LIMIT + OFFSET 行の値 (OFFSET の分は、上位 n 件が捨てるまで持つ)。
+      return {
+        shape: "top-offset-body",
+        sql: `SELECT id, body FROM doc WHERE g = ${g} ORDER BY title LIMIT ${n} OFFSET ${m}`,
+        ordered: true,
+        need: `SELECT length(body) FROM (SELECT body FROM doc WHERE g = ${g} ORDER BY title LIMIT ${n + m})`,
+      };
+    },
+    () => {
       const [g, n] = [big(), rng.int(1, 4)];
       // 小さい列の順で上位 n 件。読む必要があるのは、その n 行の値だけ。
       return {
@@ -301,7 +321,7 @@ const receivedBudget = (answer: number) => Math.floor(answer * 1.5) + 64 * KIB;
 
 /** 文の形から、費用の原因の分類。 */
 const ROOT_CAUSE: Record<string, string> = {
-  "top-small-body": "top-n-after-hydration",
+  "top-offset-body": "offset-values-read",
   "null-and-value": "value-evaluated-on-worker",
   "filter-large-select-large": "large-filter-one-wave",
   "group-length": "value-evaluated-on-worker",
@@ -314,7 +334,11 @@ const ROOT_CAUSE: Record<string, string> = {
   "wide-group-small": "whole-row-on-worker",
   "update-wide-small": "row-read-twice",
 };
-const causeOf = (shape: string) => ROOT_CAUSE[shape] ?? `other:${shape}`;
+function causeOf(shape: string, mode: Mode): string {
+  // 鍵の一覧からの上位 n 件。単独の文は Region が上位 n 件まで行う (取引の中では Worker が鍵で読み、上位 n 件に残る行だけを読む)。
+  if (shape === "top-keys-body" && mode === "auto") return "region-top-n-after-hydration";
+  return ROOT_CAUSE[shape] ?? `other:${shape}`;
+}
 
 /**
  * 直していない原因と、その原因で出る検出の種類。再現は test/open/large-value-costs.test.ts。ここにある (原因, 種類) の検出は、
@@ -325,16 +349,21 @@ const causeOf = (shape: string) => ROOT_CAUSE[shape] ?? `other:${shape}`;
  *
  * 直したもの (再現は test/large-value-reads.test.ts): 小さい列の条件で落ちる行の大きい値を読まない (条件の読む列を先に取り出す)、
  * `大きい列 IS NULL` のために値を読まない (行の中の印で決める)、Region の走査が、応答のページに収まらなかった行の大きい値を
- * 読み直さない (収まるかを、行の中の印にある大きさで、読む前に決める)。
+ * 読み直さない (収まるかを、行の中の印にある大きさで、読む前に決める)、Worker が行を鍵で引く走査が、上の上位 n 件に残らない行の
+ * 大きい値を読まない (operators.ts の topNBelow)。
  */
 export const KNOWN_LARGE: Record<string, { readonly kinds: readonly LargeKind[]; readonly what: string }> = {
-  "top-n-after-hydration": {
-    kinds: ["chunks-over", "received-over"],
-    what: "小さい列の順の上位 n 件に、候補の全部の行の大きい値を読む。値を取り出すのが、上位 n 件を決める前",
-  },
   "large-filter-one-wave": {
     kinds: ["chunks-over", "received-over"],
     what: "大きい列そのものに条件があり、別の大きい列を答えに出す文は、条件で落ちる行の答えの列も読む。分けて読めば減るが、行の束ごとに往復が 1 つ増えるので、往復を増やさないほうを選んだ (codec/toast.ts の decodeMatchingTableRowsAsync)",
+  },
+  "offset-values-read": {
+    kinds: ["received-over"],
+    what: "OFFSET のある上位 n 件は、OFFSET の分の行の大きい値も読む。走査が持つ上位 n 件は LIMIT + OFFSET 行で、どの行が OFFSET の側かは、走査が終わるまで決まらない",
+  },
+  "region-top-n-after-hydration": {
+    kinds: ["chunks-over", "received-over"],
+    what: "Region が上位 n 件まで行う走査 (鍵の一覧や主キーの範囲からの ORDER BY 小さい列 LIMIT n) は、候補の全部の行の大きい値を読んでから上位 n 件を選ぶ。Region ごとに n 行を返すので、受け取る量も Region の数だけ増える",
   },
   "value-evaluated-on-worker": {
     kinds: ["received-over"],
@@ -407,7 +436,7 @@ export async function runLargeSeed(seed: number, opts: { statements?: number; mu
         const want = bed.sqlite(stmt.sql, how);
         const m = await bed.measure(stmt.sql, how);
         const got: Outcome = m.outcome;
-        const add = (kind: LargeKind, detail: string) => findings.push({ kind, cause: causeOf(stmt.shape), seed, index, mode, sql: stmt.sql, detail });
+        const add = (kind: LargeKind, detail: string) => findings.push({ kind, cause: causeOf(stmt.shape, mode), seed, index, mode, sql: stmt.sql, detail });
         if ("error" in want || "error" in got) {
           if (!("error" in want && "error" in got)) add("answer", `SQLite: ${"error" in want ? want.error : "ok"}, D∞: ${"error" in got ? got.error : "ok"}`);
           continue;
