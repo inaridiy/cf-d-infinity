@@ -338,6 +338,40 @@ entries into the read set before the next request is sent: the key entries from 
 batch read, which can lie past the twentieth match, and the rows of those entries by key. A row added behind that entry does
 not conflict. If the statement gave up on batches and read the table, the whole table is in the read set.
 
+### Subqueries that read once per outer row
+
+Some correlated subqueries are evaluated for one outer row at a time, and each evaluation waits for its own reads. The answer
+is right, but the round trips grow with the number of outer rows: one per row when the primary key or an index alone answers
+the subquery, two when it goes from a secondary index to the rows. At 12 ms per round trip, 100 outer rows take 1.2 to 2.4
+seconds. The shapes are:
+
+- a scalar subquery in the `SELECT` list that returns a column of another table, with or without `ORDER BY … LIMIT 1`;
+- a subquery in the `SELECT` list that collects rows with `json_group_array`, which is what the relational queries of Drizzle
+  (`db.query.….findMany({ with: … })`) send, for a `many` relation as well as a `one` relation;
+- a correlated `EXISTS` in the `SELECT` list or under an `OR`;
+- a correlated subquery in `RETURNING` that reads another table.
+
+A subquery that is skipped costs nothing: under an `OR` or in a `CASE`, rows that are decided before it do not read.
+
+Round trips measured on the simulator, one Region, a child table with an index on `parent_id`:
+
+| Shape | 10 outer rows | 40 outer rows |
+|---|---|---|
+| `json_group_array` over the children of each parent | 21 | 81 |
+| `(SELECT v FROM c WHERE c.parent_id = p.id ORDER BY c.id DESC LIMIT 1)` | 21 | 81 |
+| `(SELECT name FROM p WHERE p.id = c.parent_id)` | 11 | 41 |
+| correlated `EXISTS` in the `SELECT` list, or `… OR EXISTS (…)` | 21 | 81 |
+
+These read in two or three round trips for the same 10 and 40 rows:
+
+- `EXISTS` and `NOT EXISTS` that stand alone or are joined to the other conditions by `AND`;
+- a scalar `count(*)` or `max(…)` over the children;
+- `p.id IN (SELECT parent_id FROM c WHERE …)`, which does not refer to the outer row, also in the `SELECT` list or under an
+  `OR`: use it in place of the `EXISTS` above. (`IN` yields `NULL` where `EXISTS` yields 0 when the subquery returns a
+  `NULL`);
+- a `LEFT JOIN` to the parent, or to a derived table that groups the children by `parent_id`;
+- two statements: read the parents, then the children with `WHERE parent_id IN (…)`.
+
 ### Analytical queries (Tier 2)
 
 `connectMpp(env).run(sql)` runs one `SELECT` as a distributed query. It does not read the live Durable Objects; it

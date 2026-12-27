@@ -59,6 +59,8 @@ export default {
 - **Drizzle.** `drizzle(connectLocal(env))` and `drizzle(connect(env.DINF_DB))` use `drizzle-orm/d1`. Over HTTP use
   `drizzle-orm/libsql`; its `migrate()` runs against the Hrana endpoint. Foreign keys (`.references()`) are
   recorded but not enforced, and `onDelete: "cascade"` deletes nothing: delete the children yourself.
+  Relational queries (`with:`) take one or two round trips per parent row; for more than a few parents use a join or two
+  queries ([why](https://github.com/inaridiy/cf-d-infinity/blob/main/docs/overview.md#subqueries-that-read-once-per-outer-row)).
 - **Row order.** Always write `ORDER BY` when order matters. Without it, rows do not come back in rowid order.
 - **Analytical queries.** `connectMpp(env).run(sql)` runs one `SELECT` over a consistent R2 snapshot on executor Durable
   Objects. It returns `{ columns, rows, queryId, snapshotTs }`, with each cell a tagged value such as
