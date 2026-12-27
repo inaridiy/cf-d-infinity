@@ -195,6 +195,9 @@ text. A transaction left open at the end of `sql` is rolled back and exits with 
   LIMIT 20` when no index starts with both columns. The answer is right and only the result crosses the network, but the
   cost grows with the table.
   [Which shapes, and how to write them](docs/overview.md#statements-that-read-the-whole-table).
+- **Some correlated subqueries read once per outer row**, one row after another, so the time grows with the number of outer
+  rows. Drizzle's `with:` is one of them: 40 parents take 41 or 81 round trips. A join, or two queries, take two or three.
+  See [the shapes and what to write instead](docs/overview.md#subqueries-that-read-once-per-outer-row).
 - **`DROP COLUMN` hides the values, it does not erase them.** They stay in storage until each row is next updated or
   deleted. To erase them, run `UPDATE t SET a = a` over the table as well.
 - **Resource limits.** One commit's writes to one Region may be up to 16 MiB (multi-part WAL), a single TEXT/BLOB
