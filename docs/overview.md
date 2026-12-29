@@ -294,7 +294,10 @@ the Worker, pushing work down to the Regions (Tier 1):
 
 The catalog snapshot is leased for 2 seconds (`PRODUCTION_CATALOG_LEASE_MS`; override with `DINF_CATALOG_LEASE_MS`). A
 statement always runs against the schema version it was bound with: a Region that has moved on answers with
-`StaleSchemaError`, and the Worker rebinds.
+`StaleSchemaError`, and the Worker rebinds. When the lease runs out, one statement asks `MetaDO` and the others in the
+isolate wait for that answer, so the number of asks grows with isolates and not with concurrent statements. A waiting
+statement polls with its own timer and never awaits another request's promise. If no answer comes within 250 ms (the
+request that asked may have been cancelled), one of the waiting statements asks again under a new lease name.
 
 ### Statements that read the whole table
 
@@ -1213,9 +1216,9 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
 
 The checks run on the developer's machine (`scripts/check.sh`), not in hosted CI.
 
-- **Formal models.** Seventeen Quint models (`specs/`, Q1–Q12 plus Q2b to Q2e and Q3b) are checked on every run with 273 checks:
-  244 TLC runs and 29 `quint test` runs. The TLC runs are exhaustive green runs, 151 red runs against 146 seeded bugs, and
-  reachability witnesses. For 108 of the 146 bugs, a fault switch puts the same bug into the code, and a deterministic
+- **Formal models.** Eighteen Quint models (`specs/`, Q1–Q12 plus Q2b to Q2e, Q3b and Q4b) are checked on every run with 281 checks:
+  251 TLC runs and 30 `quint test` runs. The TLC runs are exhaustive green runs, 155 red runs against 150 seeded bugs, and
+  reachability witnesses. For 112 of the 150 bugs, a fault switch puts the same bug into the code, and a deterministic
   simulator test replays the model's counterexample with the switch off and on. For the other 38, a test drives the same
   ordering on the fixed code only. [model-coverage.md](model-coverage.md) has the table.
 - **Deterministic simulator.** All time, timers, randomness and IDs come from a `Runtime`. A simulated cluster derives

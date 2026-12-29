@@ -1,6 +1,6 @@
 # Model coverage
 
-D∞ v2 checks its distributed protocols with seventeen Quint models in `specs/`, explored exhaustively by TLC. Each model
+D∞ v2 checks its distributed protocols with eighteen Quint models in `specs/`, explored exhaustively by TLC. Each model
 is also checked with deliberate bugs seeded into it ("red" variants), so that a model that cannot fail does not pass
 for a correct one.
 
@@ -25,6 +25,7 @@ from it.
 | `q3_split_lr_cutover` | I3 | `P → L, R` split: paged `.sst` export, hydration from R2, `seq` catch-up, drain, two-phase `SPLIT_COMMIT` / `SPLIT_ABORT` | 43,401 |
 | `q3b_split_trigger` | I3 | Who starts a split and when: a Region's wish and an operator's `splitRegion` as wishes served only by the `MetaDO` alarm, the coordinator inside the alarm and its loss at every step, the time the alarm is set for, waiting for and yielding to DDL, a Region that cannot be split, and the floor and the child-size bound that keep one split from causing the next | 2,740,797 / 1,536,598 (`q3b_second_generation`) |
 | `q4_f1_online_ddl` | I4 | Immutable table IDs, F1 four-state online index DDL, backfill cancellation, cleanup of dropped indexes and tables, online `UNIQUE` and partial `UNIQUE` index build (non-unique partial indexes reduce to `ddl` with `p=false` read as row absent) | 182,908 / 14,252 (`q4_drop_table_sweep`) / 97,383 (`q4_unique_index`) / 564,871 (`q4_unique_partial_index`) |
+| `q4b_catalog_lease` | I4 | How the concurrent statements of one Worker renew the leased catalog: one ask at a time, reordered, slow and cancelled asks, takeover under a new lease name, expiry against the DDL's wait | 2,622,535 |
 | `q5_unique_secondary_kv` | I5 | Secondary, cross-Region `UNIQUE`, and partial `UNIQUE` indexes in the `d`/`g`/`u` key space | 152,433 / 654,096 (`q5_partial_unique_kv`) |
 | `q6_r2_snapshot_mpp` | I7-a | A consistent snapshot over R2 `.sst` + R2 WAL + the unflushed tail, across splits and GC | 92,450 / 565,552 (`q6_paged_sst`) |
 | `q7_composite_system` | I2–I4 | 2PC × read/write intents × split × DDL (F1 two-version window and non-online) × restarts × 1PC retries, all at once | 2,191,545 / 327,504 (`q7_offline_ddl`) |
@@ -34,23 +35,23 @@ from it.
 | `q11_multipart_wal_toast` | I1–I3, I5–I7 | Multi-part WAL (`wal_<gen>(seq, part)`), `commit()`-only `staged_writes` pre-staging, `O(1)` tombstone GC, and TOAST overflow chunks under the key of their row (`K_main ⊔ K_overflow` in separate tables), borders that never separate a row from its chunks, narrow-span Tier-2 hydration, and `lowWater` GC | 1,300 (`q11_multipart_wal`) / 4,751 (`q11_toast_overflow`) |
 | `q12_backup_restore` | I8 | A backup of the whole cluster at one timestamp and a restore into an unused database. Three state spaces joined only by part contents and the manifest: the cut at T under 2PC, clock skew, rowid allocation, online index DDL and a `DROP` committed over 2PC (`q12_backup_cut`); parts and the manifest under two drivers, a Split, late PUTs and deletion (`q12_backup_store`); the restore under a crashing driver, a reading client and a deleted backup (`q12_restore`) | 1,807,422 (`q12_backup_cut`) / 344,024 (`q12_backup_store`) / 2,210 (`q12_restore`) |
 
-## The 273 checks
+## The 281 checks
 
-`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 273 checks, and all must pass:
+`cd specs && ./check.sh` (or `scripts/check.sh --models`) runs 281 checks, and all must pass:
 
 | Kind | Count | Passes when |
 |---|---|---|
-| green | 31 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
-| red | 151 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 146 variants: five are checked against two invariants each |
-| witness | 62 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
-| test | 29 | `quint test` passes the deterministic scenarios written in a model |
+| green | 32 | TLC explores the whole state space of a model (or a configured variant) and finds no violation |
+| red | 155 | TLC finds a counterexample to the named invariant in a variant with one bug seeded. 150 variants: five are checked against two invariants each |
+| witness | 64 | TLC finds a state that the negation of a target property forbids, which shows that the interesting behaviour (a commit, an abort, a split, a recovery) is reachable and the green run is not vacuous |
+| test | 30 | `quint test` passes the deterministic scenarios written in a model |
 
-So 244 of the checks are TLC runs and 29 are `quint test` runs. A full run of the 217 checks before `q3b` and `q12` took
+So 251 of the checks are TLC runs and 30 are `quint test` runs. A full run of the 217 checks before `q3b` and `q12` took
 8 min 56 s on 16 cores inside `scripts/check.sh` (2026-12-16). Alone, the 34 checks of `q12` take about 4 minutes and the first 21 of
 `q3b` 5 min 49 s, one after the other on a loaded machine. `specs/README.md` records 6 min 49 s on 16 cores for an earlier
 run, measured while other work ran.
 
-## Red variants with a fault switch (108)
+## Red variants with a fault switch (112)
 
 The switch is a field of a `…Faults` interface:
 
@@ -58,6 +59,7 @@ The switch is a field of a `…Faults` interface:
 - `RegionFaults`: `src/region/region-kernel.ts`
 - `TxFaults`: `src/txn/txdo.ts`
 - `TxnFaults`: `src/txn/txn-client.ts`
+- `CatalogLeaseFaults`: `src/txn/worker-cache.ts`
 - `MetaFaults`: `src/meta/meta-kernel.ts`
 - `DdlFaults`: `src/meta/online-ddl.ts`
 - `MppFaults`: `src/mpp/exchange.ts`
@@ -115,6 +117,10 @@ the switch on and off.
 | `q4_red_reuse_table_id` | `noCrossTableCorruption` | `reuseTableId` (Meta) | `q4-f1-online-ddl-replays` › `Q4 の故障スイッチ` › `reuseTableId=… (global)` |
 | `q4_red_sweep_before_absent` | `absentIndexEmpty` | `sweepBeforeAbsent` (Meta) | `q4-f1-online-ddl-replays` › `Q4 の故障スイッチ` › `sweepBeforeAbsent=… (global / local)` |
 | `q4_red_unique_backfill_misses_dup` | `uniqueEnforced` | `uniqueBackfillMissesDup` (Storage) | `q4-unique-online-replays` › `Q4 一意索引の故障スイッチ` › `uniqueBackfillMissesDup=…` (three orderings) |
+| `q4b_red_every_statement_asks` | `asksBounded` | `everyStatementAsks` (CatalogLease) | `q4b-catalog-lease-replays` › `Q4b: カタログの借り直し` › `everyStatementAsks=…` |
+| `q4b_red_takeover_keeps_name` | `leaseCovered` | `takeoverKeepsName` (CatalogLease) | `q4b-catalog-lease-replays` › `Q4b: カタログの借り直し` › `takeoverKeepsName=…` |
+| `q4b_red_join_earlier_ask` | `answersFresh` | `joinEarlierAsk` (CatalogLease) | `q4b-catalog-lease-replays` › `Q4b: カタログの借り直し` › `joinEarlierAsk=…` |
+| `q4b_red_wait_forever` | `noStall` | `waitForever` (CatalogLease) | `q4b-catalog-lease-replays` › `Q4b: カタログの借り直し` › `waitForever=…` |
 | `q6_red_skip_unflushed_tail` | `snapshotEquivalence` | `skipUnflushedTail` (Region) | `q6-q8-mpp-replays` › `Q6 の故障スイッチ` › `skipUnflushedTail=…` |
 | `q6_red_gc_drops_pinned_sst` | `gcNonInterference` | `gcDropsPinnedSst` (Region) | `q6-q8-mpp-replays` › `Q6 の故障スイッチ` › `gcDropsPinnedSst=…` |
 | `q6_red_tombstone_ignored_in_merge` | `snapshotEquivalence` | `tombstoneIgnoredInMerge` (Mpp) | `q6-q8-mpp-replays` › `Q6 の故障スイッチ` › `tombstoneIgnoredInMerge=…` |
@@ -248,6 +254,7 @@ load. These are not replays of a counterexample. They confirm that a randomized 
 | `split-chaos` | `noHistorySst`, `cutoverWithIntent` (also with the transfers made by triggers); with a declared key on the rowid tables: `keyEntryDeleteLost` |
 | `auto-split-chaos` (automatic splits under DML, staged DDL, `CREATE TABLE … AS SELECT`, online index builds, restarts and lost alarm runs; every table and index compared with SQLite; one table has a declared key on a rowid table, splits inside its slots, and rows over 64 KiB) | `cutoverWithIntent`, `keyEntryDeleteLost` |
 | `online-ddl-chaos` | `twoStepEpochDrift`, `backfillClobbersDelete`; with triggers, generated columns, expression and partial indexes and column changes: `backfillClobbersDelete`, `lostConcurrentWrite`; with a declared key on a rowid table: `keyEntryDeleteLost` |
+| `q4b-catalog-lease-replays` (one Worker's statements over a slow, failing and reordering `MetaDO`, with cancelled requests and schema changes) | `everyStatementAsks`, `takeoverKeepsName`, `joinEarlierAsk`, `waitForever` |
 | `q4-unique-online-replays` (chaos) | `uniqueBackfillMissesDup` |
 | `q6-q8-mpp-replays` (chaos) | `skipUnflushedTail`, `tombstoneIgnoredInMerge`, `doubleCountRetry` |
 | `q6-q8-mpp-replays` (table features) | `skipUnflushedTail`, `tombstoneIgnoredInMerge`, and three corrupted plans: no default for an added column, `VIRTUAL` columns not computed, slots of dropped columns closed up |

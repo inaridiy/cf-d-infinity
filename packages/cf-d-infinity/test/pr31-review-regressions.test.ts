@@ -26,7 +26,7 @@ import type { RegionMethod, RegionRpc } from "../src/region/region-kernel";
 import { sleep } from "../src/runtime";
 import { DistributedTxnClient } from "../src/txn/txn-client";
 import type { TxRpc } from "../src/txn/txdo";
-import { WorkerCache } from "../src/txn/worker-cache";
+import { CATALOG_ASK_PATIENCE_MS, WorkerCache } from "../src/txn/worker-cache";
 import { R2Memory } from "./sim/r2-memory";
 import { SimCluster } from "./sim/sim-cluster";
 import { SqliteBackend } from "./sim/sqlite-backend";
@@ -104,9 +104,12 @@ describe("PR #31 Fable 5.2 指摘の回帰テスト", () => {
 
     const cache = new WorkerCache(meta, rt, { workerId: "w1", catalogLeaseMs: 2_000 });
 
-    // 1. 要求 A が永久に決着しなくても、要求 B は catalog / routes / rowid すべて即座に成功する。
+    // 1. 要求 A が永久に決着しなくても、要求 B は catalog / routes / rowid すべて成功する。カタログは、A の返事を待つのを
+    //    やめるまでの短い時間の後に、B が自分で尋ねる (Q4b)。経路と rowid はすぐに自分で尋ねる。
     void cache.catalog.get();
-    expect(await flush(cache.catalog.get())).toMatchObject({ ok: true, value: { schemaEpoch: 2 } });
+    const afterCancel = cache.catalog.get();
+    await rt.advanceBy(CATALOG_ASK_PATIENCE_MS);
+    expect(await flush(afterCancel)).toMatchObject({ ok: true, value: { schemaEpoch: 2 } });
 
     void cache.routes.get();
     const routePending = cache.routes.get();
@@ -126,7 +129,8 @@ describe("PR #31 Fable 5.2 指摘の回帰テスト", () => {
 
     // 2. 追い越し: epoch 3 の応答が epoch 4 の後に届いても cache は epoch 4 のまま維持される。
     const pOld = cache.catalog.reload(); // call 3 (delayed)
-    const pNew = cache.catalog.reload(); // call 4 (epoch 4)
+    const pNew = cache.catalog.reload(); // call 4 (epoch 4)。call 3 の返事を待つのをやめてから尋ねる
+    await rt.advanceBy(CATALOG_ASK_PATIENCE_MS);
     expect((await pNew).schemaEpoch).toBe(4);
     delayedCat.resolve(catalog(3));
     expect((await pOld).schemaEpoch).toBe(4);

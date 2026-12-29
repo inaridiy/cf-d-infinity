@@ -184,7 +184,18 @@ check_q9() {
   witness "$q9.qnt" "$q9" noTrigger
   tests "$q9.qnt" "$q9"
 }
-check_q4_q9() { check_q4; check_q9; }
+q4b=q4b_catalog_lease
+check_q4b() {
+  green "$q4b.qnt" "$q4b" safe
+  red "$q4b.qnt" q4b_red_every_statement_asks asksBounded
+  red "$q4b.qnt" q4b_red_takeover_keeps_name leaseCovered
+  red "$q4b.qnt" q4b_red_join_earlier_ask answersFresh
+  red "$q4b.qnt" q4b_red_wait_forever noStall
+  witness "$q4b.qnt" "$q4b" noTakeover
+  witness "$q4b.qnt" "$q4b" noSharedAnswer
+  tests "$q4b.qnt" "$q4b"
+}
+check_q4_q9() { check_q4; check_q4b; check_q9; }
 
 q10=q10_fts_bm25
 check_q10() {

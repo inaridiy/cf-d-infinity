@@ -15,7 +15,7 @@ import type { CatalogSnapshot, RegionDescriptor } from "../contracts/phase1";
 import { SqlError } from "../errors";
 import { compareHlc, type HlcBytes } from "../hlc";
 import type { MetaRpc } from "../meta/meta-kernel";
-import type { Runtime } from "../runtime";
+import { sleep, type Runtime } from "../runtime";
 import { INT64_MAX } from "../value";
 import { DEFAULT_TX_STRIPES, txStripeIndex } from "./txdo";
 
@@ -62,59 +62,142 @@ class Copy<T> {
   }
 }
 
-/** 期限付きで借りたカタログ。新しい取引には、期限の内側にある版だけを渡す。 */
+/** 尋ねた要求が取り消されたとみなして、待っていた文が代わりに尋ねるまでの時間 (ms)。返事が来るまで、続けて待つたびに倍にする。 */
+export const CATALOG_ASK_PATIENCE_MS = 250;
+/** 返事を待つ文が、手元の値を見直す間隔の上限 (ms)。1 ms から倍にしていく。 */
+const MAX_CATALOG_WAIT_STEP_MS = 16;
+
+/** 故障注入 (specs/q4b_catalog_lease.qnt の red の変種)。 */
+export interface CatalogLeaseFaults {
+  /** q4b_red_every_statement_asks: 借用が切れている間、全ての文が自分で尋ねる。 */
+  readonly everyStatementAsks?: boolean;
+  /** q4b_red_takeover_keeps_name: 返事の届いていない名義のまま尋ね直す。 */
+  readonly takeoverKeepsName?: boolean;
+  /** q4b_red_join_earlier_ask: 自分より先に出ていた問い合わせの返事も、新しいものとして受け取る。 */
+  readonly joinEarlierAsk?: boolean;
+  /** q4b_red_wait_forever: 尋ねた要求が取り消されても、代わりに尋ねない。 */
+  readonly waitForever?: boolean;
+}
+
+/**
+ * 期限付きで借りたカタログ。新しい取引には、期限の内側にある版だけを渡す (specs/q4b_catalog_lease.qnt)。
+ *
+ * - 借用は MetaDO の行に覆われる: 手元の版 (held) は、同じ名義の行が期限まで守る。1 つの名義で返事を待つ問い合わせは
+ *   1 つだけにし、返事の届いていない名義は二度と使わない。後から処理された問い合わせが、使っている版の行を書き換えないため。
+ * - 尋ねる回数は、並行する文の数に比例しない: 返事を待つ間、他の文は自分のタイマーで手元の値を見直す。Promise は共有
+ *   しない (冒頭の不変条件)。自分より後に出た問い合わせの返事は、自分で尋ねたのと同じ新しさなので、借用にならなくても使える。
+ *   これがないと、返事の届く前に次の文が尋ねて前の返事を無効にし、全ての文が MetaDO へ尋ね続けて止まる。
+ * - 誰も待ち続けない: 返事が遅ければ、待っていた文の 1 つが名義を替えて尋ね直す。尋ねた文が失敗すれば、待っていた文の 1 つが
+ *   次に尋ねる。失敗が続くと順番待ちが長くなるので、借用の期間だけ待っても失敗しか見ていない文は、自分で 1 度尋ねて終わる。
+ */
 class CatalogLease {
   private held?: { readonly catalog: CatalogSnapshot; readonly until: number };
   /** これまで観測した、または drop で下限とされた最大の schemaEpoch。 */
   private minEpoch = 0;
-  /** reload / expire / drop のたびに進める世代番号。追い越しや expire 後に決着した古い応答を弾く。 */
-  private seq = 0;
+  /** 出した問い合わせの数。問い合わせの番号でもある。 */
+  private asked = 0;
+  /** 返事の届いた最も新しい問い合わせの番号と、その版。 */
+  private answer?: { readonly seq: number; readonly catalog: CatalogSnapshot };
+  /** 失敗した最も新しい問い合わせの番号。失敗の理由は尋ねた要求に固有のことがある (要求ごとの上限など) ので、分け合わない。 */
+  private failed = 0;
+  /** 最後の問い合わせの返事を待つのをやめる時刻と、次に待つ長さ。 */
+  private overdueAt = 0;
+  private patience = CATALOG_ASK_PATIENCE_MS;
+  /** MetaDO に名乗る名義と、その名義で出した問い合わせの返事がまだ届いていない (この後に処理され得る) 印。 */
+  private name: string;
+  private open = false;
   constructor(
     private readonly meta: MetaRpc,
     private readonly runtime: Runtime,
     private readonly workerId: string,
     private readonly ttlMs: number,
-  ) {}
+    private readonly faults: CatalogLeaseFaults = {},
+  ) {
+    this.name = workerId;
+  }
 
   /** 期限の内側で持っている版の epoch。 */
   heldEpoch(): number | undefined {
     return this.held && this.runtime.now() < this.held.until ? this.held.catalog.schemaEpoch : undefined;
   }
+  /** 借りている版。なければ借り直す。 */
   async get(): Promise<CatalogSnapshot> {
-    return this.heldEpoch() !== undefined ? this.held!.catalog : this.reload();
+    return this.obtain(true);
   }
-  /**
-   * 必ず新しく尋ねる。MetaDO は返事が届く前にこの Worker の借用を新しい版へ書き換えるので、尋ねる前に手元の版を手放す。
-   * 期限は尋ねる前の時刻から測る。MetaDO が受けてから測る期限より必ず先に切れ、時計が合っている必要はない。
-   * 並行する要求は Promise を連鎖せず、seq と minEpoch で追い越しによる古い版の格納を防ぐ。
-   */
+  /** 呼んだ時より後に MetaDO が答えた版。DDL と、断られた後の束縛のやり直しが使う。 */
   async reload(): Promise<CatalogSnapshot> {
+    return this.obtain(false);
+  }
+
+  private async obtain(leased: boolean): Promise<CatalogSnapshot> {
+    const { runtime, faults } = this;
+    const from = this.asked;
+    const startedAt = runtime.now();
+    for (let step = 1; ; step = Math.min(step * 2, MAX_CATALOG_WAIT_STEP_MS)) {
+      if (leased && this.heldEpoch() !== undefined) return this.held!.catalog;
+      if (faults.everyStatementAsks) return this.ask();
+      if (this.answer && (this.answer.seq > from || (faults.joinEarlierAsk && this.answer.seq === from))) return this.answer.catalog;
+      const wait = this.failed > from && runtime.now() - startedAt >= this.ttlMs ? 0 : this.awaitMs();
+      if (wait <= 0) return this.ask();
+      await sleep(runtime, Math.min(step, wait));
+    }
+  }
+  /** まだ誰も使っていない名義。 */
+  private freshName(): string {
+    return `${this.workerId}/${this.runtime.uuid()}`;
+  }
+  /** 出ている問い合わせの返事を、あとどれだけ待ってよいか。待つ相手がなければ 0。 */
+  private awaitMs(): number {
+    if (this.asked <= Math.max(this.answer?.seq ?? 0, this.failed)) return 0;
+    return this.faults.waitForever ? Infinity : this.overdueAt - this.runtime.now();
+  }
+
+  /**
+   * 自分の要求の中で尋ねる。MetaDO は返事が届く前にこの名義の行を新しい版へ書き換えるので、尋ねる前に手元の版を手放す。
+   * 期限は尋ねる前の時刻から測る。MetaDO が受けてから測る期限より必ず先に切れ、時計が合っている必要はない。
+   */
+  private async ask(): Promise<CatalogSnapshot> {
+    const { runtime, ttlMs, faults } = this;
+    const now = runtime.now();
+    const seq = ++this.asked;
     this.held = undefined;
-    const seq = ++this.seq;
-    const { workerId, ttlMs } = this;
-    const until = this.runtime.now() + ttlMs;
-    const catalog = await this.meta.getCatalog({ workerId, ttlMs });
+    if (this.open && !faults.everyStatementAsks && !faults.takeoverKeepsName) this.name = this.freshName();
+    this.open = true;
+    this.overdueAt = now + this.patience;
+    this.patience = Math.min(this.patience * 2, Math.max(ttlMs, CATALOG_ASK_PATIENCE_MS));
+    let catalog: CatalogSnapshot;
+    try {
+      catalog = await this.meta.getCatalog({ workerId: this.name, ttlMs });
+    } catch (e) {
+      if (seq > this.failed) this.failed = seq;
+      throw e;
+    }
+    this.patience = CATALOG_ASK_PATIENCE_MS;
+    if (seq > (this.answer?.seq ?? 0)) this.answer = { seq, catalog };
+    // 後から別の問い合わせを出したか、借用を返していれば、この返事は借用にしない。
+    if (seq === this.asked && this.open) {
+      this.open = false;
+      if (catalog.schemaEpoch >= this.minEpoch && runtime.now() < now + ttlMs) this.held = { catalog, until: now + ttlMs };
+    }
     if (catalog.schemaEpoch > this.minEpoch) this.minEpoch = catalog.schemaEpoch;
-    if (this.seq === seq && catalog.schemaEpoch === this.minEpoch && this.runtime.now() < until) {
-      this.held = { catalog, until };
-    }
-    if (this.held && this.runtime.now() < this.held.until && this.held.catalog.schemaEpoch > catalog.schemaEpoch) {
-      return this.held.catalog;
-    }
+    if (this.heldEpoch() !== undefined && this.held!.catalog.schemaEpoch > catalog.schemaEpoch) return this.held!.catalog;
     return catalog;
   }
+
   /** 借用を期限前に返す。しばらく使わない Worker が、オンライン DDL を期限まで待たせずに済む。次の get は借り直す。 */
   async expire(): Promise<void> {
-    this.seq++;
+    const { name } = this;
     this.held = undefined;
-    await this.meta.expireCatalogLease(this.workerId);
+    // 返した名義は二度と使わない。飛んでいる問い合わせの返事は、行が消えた後に届くかもしれないので、借用にしない。
+    this.name = this.freshName();
+    this.failed = ++this.asked;
+    this.open = false;
+    await this.meta.expireCatalogLease(name);
   }
-  /** minEpoch より前の版を捨てる。飛んでいる問い合わせも古い版を運んでいることがあるので、世代を進めて無視する。 */
+  /** minEpoch より前の版を捨てる。飛んでいる問い合わせが古い版を運んできても、借用にはしない。 */
   drop(minEpoch: number) {
     if (minEpoch > this.minEpoch) this.minEpoch = minEpoch;
-    if (this.held && this.held.catalog.schemaEpoch >= this.minEpoch) return;
-    this.seq++;
-    this.held = undefined;
+    if (this.held && this.held.catalog.schemaEpoch < this.minEpoch) this.held = undefined;
   }
 }
 
@@ -210,6 +293,7 @@ export interface WorkerCacheOptions {
   readonly catalogLeaseMs?: number;
   /** TxDO ストライプ数 (既定 DEFAULT_TX_STRIPES = 64)。ピギーバック forget のバケット分割に使う。 */
   readonly txStripes?: number;
+  readonly faults?: CatalogLeaseFaults;
 }
 
 function routeOrder(rs: readonly RegionDescriptor[]): number {
@@ -235,7 +319,7 @@ export class WorkerCache {
     this.runtime = runtime;
     this.txStripes = options.txStripes ?? DEFAULT_TX_STRIPES;
     if (!Number.isSafeInteger(this.txStripes) || this.txStripes < 1) throw RangeError("txStripes");
-    this.catalog = new CatalogLease(meta, runtime, options.workerId ?? runtime.uuid(), ttlMs);
+    this.catalog = new CatalogLease(meta, runtime, options.workerId ?? runtime.uuid(), ttlMs, options.faults);
     this.routes = new Copy(
       () => meta.routes(),
       (a, b) => routeOrder(a) - routeOrder(b) || a.length - b.length,
