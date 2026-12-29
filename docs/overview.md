@@ -313,6 +313,7 @@ enters the read set, so a concurrent write to the table is a conflict. The shape
 | `a = ? OR b > ?` over two indexes, when a term is only a range, or there are more than four terms | an `OR` of equalities (`email = ? OR name = ?`) is read as one index lookup per term. A range may match most of the table, and there are no table statistics to tell, so the statement keeps the one scan it has | two statements, or `UNION` |
 | a join of three or more tables where only a table written later has a narrow condition, `a JOIN b … JOIN c … WHERE c.tag = ?`, in one of the cases on the right | there are no table statistics, so joins are read in the order they are written, with two exceptions decided by the shape of the conditions. With two tables, either one is read first through the index. In a chain of three or more inner joins, when the first table has no condition that a key or an index can use and a later table has an equality or `IN` on a key or index column, reading starts from that table and follows the join equalities (`src/sql/join-start.ts`). The written order is kept when the later table has only a range; when the first table can use an index too (which of the two is narrower is unknown); when the chain has an outer join, a `CROSS JOIN` (the way to fix the order by hand, as in SQLite), a derived table, a table-valued function or FTS; when a condition can fail or calls `random()`; in a correlated subquery; and directly under a `LIMIT` without `ORDER BY`, which already stops when it has enough rows | write the table with the narrow condition first: `c JOIN b … JOIN a …` |
 | `WHERE id > ? AND done = 0 AND run_at <= ? ORDER BY id LIMIT n` with a partial index `ON t (run_at) WHERE done = 0` that holds few rows | a cursor on the primary key with `ORDER BY` on it is read in key order and stops after `n` matching rows, as in SQLite: with a partial index that holds most of the table (`WHERE deleted_at IS NULL`) that is a few rows instead of every entry of the index. Which of the two conditions is rare is unknown, and the read in key order is the one with the smaller worst case: the rows after the cursor, in one round trip | order by the column of the partial index (`ORDER BY run_at`), or leave out the cursor: both read the partial index |
+| a full-text search narrowed by a column outside the index, `docs MATCH ? AND t.owner_id = ?` (a joined table or an `UNINDEXED` column) | the index decides which rows match; the other condition is checked on each matching row after reading it, whole. With `ORDER BY bm25(docs) LIMIT n` the rows are read best first and the read stops after `n` rows pass, so the rarer the condition, the more is read: an owner without documents makes the statement read every match of every other owner. SQLite looks at the same rows, but reads them locally | put the narrowing value into the index, for example as a prefix of every term (`o12_word`) that the query repeats: the terms of other owners are then not read at all |
 | `LIKE 'x%'` on a `COLLATE NOCASE` column, `GLOB 'x*'` on any other | the prefix is not turned into an index range | a range condition: `name >= 'x' AND name < 'y'` |
 
 When two conditions are ranges and each can be read through a different path (`WHERE id > ? AND c > ?`), nothing tells which
@@ -1208,6 +1209,19 @@ local measurements were taken on workerd 1.20260730.1 (Miniflare 4.20260730.0), 
     Drizzle table rebuild (180 rows × 20 KB, exceeding the 2.2 MB single-WAL limit) completed in 1,253 ms with unique
     index enforcement. Concurrent Tier-1 (`connectLocal`) and Tier-2 (`connectMpp`, real `DinfQuery` + `DinfMppExecutor`
     + R2 `.sst`/`.wal` + DO tail) queries matched identically including causal visibility of an immediately prior commit.
+  - *Throughput and maintenance (2026-12-29, a throwaway deployment, generated rows, callers in the same area as the
+    objects)*: Single-row `UPDATE`s by key on one Region levelled off at 650 to 800 per second (p50 24 ms with one
+    caller); with the table's rows in four Regions the same callers reached 2,000. An `INSERT` into a table with a
+    unique and a secondary index (three Regions and a `DinfTx`) had p50 156 ms with one caller and levelled off at
+    about 290 per second. A busy Region shows as latency: at about 1,100 RPCs per second one Region took 95 ms per RPC
+    while the others took 10 to 25 ms. Splitting that Region by table, and its two busiest tables into four by slot,
+    raised the commits of an application's write-heavy workload from about 140 to over 600 per second; splitting other
+    Regions had changed nothing. Splitting a Region of about 190 MB by hand took 95 seconds, one of 8 MB about 4
+    seconds. With a 32 MiB threshold, 160 MB inserted in 18 seconds were in eight Regions five minutes later, with no
+    failed statement on another table meanwhile. A backup of 260 MB (191,000 rows) took 26 seconds and its restore 14
+    seconds. Right after such a load a backup is refused (`RESOURCE_LIMIT`,
+    [Backup and restore](#backup-and-restore)); a minute later it ran. An alarm that reached the 15-minute limit of the
+    platform restarted the MetaDO: the next alarm came seven seconds later and settled the split it had left.
   - *Transient DO provisioning errors*: Cold-booting new SQLite DOs can occasionally return an untagged
     `Error: internal error; reference = <id>` without `retryable: true`; `withRetry` in `src/cloudflare/worker-rpc.ts`
     retries this boundedly (up to 4 attempts, never when `overloaded` is set).
