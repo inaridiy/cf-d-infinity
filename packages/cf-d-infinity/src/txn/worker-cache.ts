@@ -77,6 +77,12 @@ export interface CatalogLeaseFaults {
   readonly joinEarlierAsk?: boolean;
   /** q4b_red_wait_forever: 尋ねた要求が取り消されても、代わりに尋ねない。 */
   readonly waitForever?: boolean;
+  /** q4b_red_ask_after_failures: 失敗しか見ていない文が、諦める代わりに、順番を待たずに自分で尋ねる。 */
+  readonly askAfterFailures?: boolean;
+  /** q4b_red_keep_dropped_answer: drop が、借用だけを捨てて、共有する返事を残す。 */
+  readonly keepDroppedAnswer?: boolean;
+  /** q4b_red_expire_keeps_ask: 借用を返しても、飛んでいる問い合わせの返事を借用にする。 */
+  readonly expireKeepsAsk?: boolean;
 }
 
 /**
@@ -84,18 +90,25 @@ export interface CatalogLeaseFaults {
  *
  * - 借用は MetaDO の行に覆われる: 手元の版 (held) は、同じ名義の行が期限まで守る。1 つの名義で返事を待つ問い合わせは
  *   1 つだけにし、返事の届いていない名義は二度と使わない。後から処理された問い合わせが、使っている版の行を書き換えないため。
- * - 尋ねる回数は、並行する文の数に比例しない: 返事を待つ間、他の文は自分のタイマーで手元の値を見直す。Promise は共有
- *   しない (冒頭の不変条件)。自分より後に出た問い合わせの返事は、自分で尋ねたのと同じ新しさなので、借用にならなくても使える。
- *   これがないと、返事の届く前に次の文が尋ねて前の返事を無効にし、全ての文が MetaDO へ尋ね続けて止まる。
+ * - 尋ねる回数は、並行する文の数に比例しない: 尋ねるのは、返事を待つ相手がいないときだけ (obtain の 1 か所)。返事を待つ間、
+ *   他の文は自分のタイマーで手元の値を見直す。Promise は共有しない (冒頭の不変条件)。自分より後に出た問い合わせの返事は、
+ *   自分で尋ねたのと同じ新しさなので、借用にならなくても使える。これがないと、返事の届く前に次の文が尋ねて前の返事を
+ *   無効にし、全ての文が MetaDO へ尋ね続けて止まる。
+ * - 文に渡す版は、自分で尋ねた文にも、待っていた文にも、同じ条件で選ぶ (usable の 1 か所)。捨てた版は、誰にも渡さない。
  * - 誰も待ち続けない: 返事が遅ければ、待っていた文の 1 つが名義を替えて尋ね直す。尋ねた文が失敗すれば、待っていた文の 1 つが
- *   次に尋ねる。失敗が続くと順番待ちが長くなるので、借用の期間だけ待っても失敗しか見ていない文は、自分で 1 度尋ねて終わる。
+ *   次に尋ねる。失敗しか見ないまま借用の期間が過ぎた文は、尋ねずに SQLITE_BUSY で終わる。MetaDO が断り続けている時に、
+ *   待っていた全員が尋ねると、過負荷を長引かせる。
  */
 class CatalogLease {
   private held?: { readonly catalog: CatalogSnapshot; readonly until: number };
   /** これまで観測した、または drop で下限とされた最大の schemaEpoch。 */
   private minEpoch = 0;
+  /** drop で捨てた版の境と、それを上げた時までに出していた問い合わせの数。後から尋ねた答えは、境より古くても MetaDO の今の答え。 */
+  private dropped = { below: 0, asked: 0 };
   /** 出した問い合わせの数。問い合わせの番号でもある。 */
   private asked = 0;
+  /** 結末の分かった (返事か失敗が届いた、または返した名義で出した) 最も新しい問い合わせの番号。 */
+  private settled = 0;
   /** 返事の届いた最も新しい問い合わせの番号と、その版。 */
   private answer?: { readonly seq: number; readonly catalog: CatalogSnapshot };
   /** 失敗した最も新しい問い合わせの番号。失敗の理由は尋ねた要求に固有のことがある (要求ごとの上限など) ので、分け合わない。 */
@@ -132,15 +145,29 @@ class CatalogLease {
   private async obtain(leased: boolean): Promise<CatalogSnapshot> {
     const { runtime, faults } = this;
     const from = this.asked;
-    const startedAt = runtime.now();
+    const giveUpAt = runtime.now() + this.ttlMs;
+    if (faults.everyStatementAsks && !(leased && this.heldEpoch() !== undefined)) await this.ask();
     for (let step = 1; ; step = Math.min(step * 2, MAX_CATALOG_WAIT_STEP_MS)) {
       if (leased && this.heldEpoch() !== undefined) return this.held!.catalog;
-      if (faults.everyStatementAsks) return this.ask();
-      if (this.answer && (this.answer.seq > from || (faults.joinEarlierAsk && this.answer.seq === from))) return this.answer.catalog;
-      const wait = this.failed > from && runtime.now() - startedAt >= this.ttlMs ? 0 : this.awaitMs();
-      if (wait <= 0) return this.ask();
-      await sleep(runtime, Math.min(step, wait));
+      const got = this.usable(from);
+      if (got) return got;
+      const hopeless = this.failed > from && runtime.now() >= giveUpAt;
+      if (hopeless && !faults.askAfterFailures)
+        throw new SqlError("schema unavailable: DinfMeta keeps failing; retry", "SQLITE_BUSY");
+      const wait = hopeless ? 0 : this.awaitMs();
+      if (wait <= 0) await this.ask();
+      else await sleep(runtime, Math.min(step, wait));
     }
+  }
+  /**
+   * from より後に尋ねた答え。drop より前に尋ねた、捨てた版は渡さない。drop の後に尋ねてもその版が返るのは、Region への適用が
+   * 公開より先に進んでいる間だけで、それは渡す (尋ね直しても変わらない。使えば Region が断り、呼んだ側が公開を進める)。
+   */
+  private usable(from: number): CatalogSnapshot | undefined {
+    const { answer, dropped, faults } = this;
+    if (!answer || answer.seq < from || (answer.seq === from && !faults.joinEarlierAsk)) return undefined;
+    if (answer.seq <= dropped.asked && answer.catalog.schemaEpoch < dropped.below && !faults.keepDroppedAnswer) return undefined;
+    return answer.catalog;
   }
   /** まだ誰も使っていない名義。 */
   private freshName(): string {
@@ -148,15 +175,16 @@ class CatalogLease {
   }
   /** 出ている問い合わせの返事を、あとどれだけ待ってよいか。待つ相手がなければ 0。 */
   private awaitMs(): number {
-    if (this.asked <= Math.max(this.answer?.seq ?? 0, this.failed)) return 0;
+    if (this.asked <= this.settled) return 0;
     return this.faults.waitForever ? Infinity : this.overdueAt - this.runtime.now();
   }
 
   /**
-   * 自分の要求の中で尋ねる。MetaDO は返事が届く前にこの名義の行を新しい版へ書き換えるので、尋ねる前に手元の版を手放す。
+   * 自分の要求の中で尋ね、答えを answer と held に置く。失敗は、尋ねた文にそのまま返す。
+   * MetaDO は返事が届く前にこの名義の行を新しい版へ書き換えるので、尋ねる前に手元の版を手放す。
    * 期限は尋ねる前の時刻から測る。MetaDO が受けてから測る期限より必ず先に切れ、時計が合っている必要はない。
    */
-  private async ask(): Promise<CatalogSnapshot> {
+  private async ask(): Promise<void> {
     const { runtime, ttlMs, faults } = this;
     const now = runtime.now();
     const seq = ++this.asked;
@@ -169,9 +197,11 @@ class CatalogLease {
     try {
       catalog = await this.meta.getCatalog({ workerId: this.name, ttlMs });
     } catch (e) {
-      if (seq > this.failed) this.failed = seq;
+      this.settled = Math.max(this.settled, seq);
+      this.failed = Math.max(this.failed, seq);
       throw e;
     }
+    this.settled = Math.max(this.settled, seq);
     this.patience = CATALOG_ASK_PATIENCE_MS;
     if (seq > (this.answer?.seq ?? 0)) this.answer = { seq, catalog };
     // 後から別の問い合わせを出したか、借用を返していれば、この返事は借用にしない。
@@ -180,24 +210,25 @@ class CatalogLease {
       if (catalog.schemaEpoch >= this.minEpoch && runtime.now() < now + ttlMs) this.held = { catalog, until: now + ttlMs };
     }
     if (catalog.schemaEpoch > this.minEpoch) this.minEpoch = catalog.schemaEpoch;
-    if (this.heldEpoch() !== undefined && this.held!.catalog.schemaEpoch > catalog.schemaEpoch) return this.held!.catalog;
-    return catalog;
   }
 
   /** 借用を期限前に返す。しばらく使わない Worker が、オンライン DDL を期限まで待たせずに済む。次の get は借り直す。 */
   async expire(): Promise<void> {
     const { name } = this;
     this.held = undefined;
-    // 返した名義は二度と使わない。飛んでいる問い合わせの返事は、行が消えた後に届くかもしれないので、借用にしない。
-    this.name = this.freshName();
-    this.failed = ++this.asked;
-    this.open = false;
+    if (!this.faults.expireKeepsAsk) {
+      // 返した名義は二度と使わない。飛んでいる問い合わせの返事は、行が消えた後に届くかもしれないので、借用にしない。
+      this.name = this.freshName();
+      this.settled = ++this.asked;
+      this.open = false;
+    }
     await this.meta.expireCatalogLease(name);
   }
-  /** minEpoch より前の版を捨てる。飛んでいる問い合わせが古い版を運んできても、借用にはしない。 */
+  /** minEpoch より前の版を、借用からも、待っている文に渡す答えからも捨てる。飛んでいる問い合わせが運んできても同じ。 */
   drop(minEpoch: number) {
     if (minEpoch > this.minEpoch) this.minEpoch = minEpoch;
-    if (this.held && this.held.catalog.schemaEpoch < this.minEpoch) this.held = undefined;
+    if (minEpoch > this.dropped.below) this.dropped = { below: minEpoch, asked: this.asked };
+    if (this.held && this.held.catalog.schemaEpoch < minEpoch) this.held = undefined;
   }
 }
 

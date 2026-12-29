@@ -297,7 +297,9 @@ statement always runs against the schema version it was bound with: a Region tha
 `StaleSchemaError`, and the Worker rebinds. When the lease runs out, one statement asks `MetaDO` and the others in the
 isolate wait for that answer, so the number of asks grows with isolates and not with concurrent statements. A waiting
 statement polls with its own timer and never awaits another request's promise. If no answer comes within 250 ms (the
-request that asked may have been cancelled), one of the waiting statements asks again under a new lease name.
+request that asked may have been cancelled), one of the waiting statements asks again under a new lease name. While
+`MetaDO` keeps failing, one statement at a time gets its error; a statement that has waited for the length of a lease and
+seen only failures ends with `SQLITE_BUSY` without asking, so an overloaded `MetaDO` is not asked by everyone at once.
 
 ### Statements that read the whole table
 
