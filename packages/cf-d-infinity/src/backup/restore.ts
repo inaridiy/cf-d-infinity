@@ -126,7 +126,7 @@ export class RestoreDriver {
     // 復元を進めた Worker の写しは、空だった頃のカタログと経路を持っている。
     const stale = await cache.routes.get().catch(() => undefined);
     if (stale) await cache.routes.renew(stale).catch(() => undefined);
-    await cache.catalog.reload().catch(() => undefined);
+    await cache.catalog.catchUp();
     return { backupId, pinTs: manifest.pinTs, regions: record.regions.length, rows: manifest.rows, bytes: manifest.bytes };
   }
 

@@ -495,7 +495,8 @@ describe("SPLIT_ABORT と復旧", () => {
           return send();
         });
         const client = new DistributedTxnClient({ runtime: c.rt, rpc: c.rpc, tx: c.txRpc, meta });
-        expect((await client.executeDdl(create)).schemaEpoch).toBe(2);
+        await client.executeDdl(create);
+        expect((await client.getCatalog()).schemaEpoch).toBe(2);
         for (const r of c.meta.routes()) expect(c.region(r.regionId).schemaEpoch).toBe(2);
         expect(c.meta.pendingDdlTxId()).toBeNull();
         // 逆向き: DDL の予約中は Split を断る。

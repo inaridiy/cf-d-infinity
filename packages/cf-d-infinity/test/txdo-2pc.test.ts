@@ -282,7 +282,8 @@ it.each([1, 2, 4, 8] as const)(
     expect(c.meta.allocateRowidBlock(1, 2)).toEqual({ first: 1037n, last: 1038n });
     await client.executeDdl({ kind: "drop_table", name: tableName, ifExists: false });
     expect(await count()).toBe(0);
-    expect((await client.executeDdl(create)).tablesByFoldedName.get("t")?.tableId).toBe(2);
+    await client.executeDdl(create);
+    expect((await client.getCatalog()).tablesByFoldedName.get("t")?.tableId).toBe(2);
     expect(c.region("r0").store.get(x, hlcMax)).toBeNull();
     c.close();
   },
@@ -372,7 +373,8 @@ it("DDL と交差した準備失敗では全予約を解き、古い prepare の
   r.finalize2pc({ txId: late.txId, decision: "abort" });
   c.restartRegion("r1");
   expect(() => c.region("r1").prepare2pc(late)).toThrow(ConflictError);
-  expect((await c.client.executeDdl(create)).schemaEpoch).toBe(2);
+  await c.client.executeDdl(create);
+  expect((await c.client.getCatalog()).schemaEpoch).toBe(2);
   c.close();
 });
 
@@ -505,8 +507,8 @@ it.each(["pk", "unique_constraint"] as const)("表の改名で %s の内部名�
     } as const;
     await c.client.executeDdl(op);
     await c.client.executeDdl({ kind: "rename_table", oldName: "t", newName: "t2" });
-    const catalog = await c.client.executeDdl(op);
-    const table = catalog.tablesById.get(2)!;
+    const ddl = async (op: CatalogDdlMutation) => (await c.client.executeDdl(op), c.client.getCatalog());
+    const table = (await ddl(op)).tablesById.get(2)!;
     expect(table.indexes[0]?.origin).toBe(origin);
     expect(table.columns[0]?.defaultValue).toEqual(sqlText("7"));
     expect(table.physicalSlots[1]?.defaultValue).toEqual(sqlText("7"));
@@ -514,9 +516,9 @@ it.each(["pk", "unique_constraint"] as const)("表の改名で %s の内部名�
     await expect(c.client.executeDdl(drop)).rejects.toThrow("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped");
     const index = { kind: "create_index", tableName: "t", ifNotExists: true, kind_: "global", columns: [ref] } as const;
     await expect(c.client.executeDdl({ ...index, name: "T2" })).rejects.toThrow(SqlError);
-    const added = await c.client.executeDdl({ ...index, name });
-    expect((await c.client.executeDdl({ ...index, name })).schemaEpoch).toBe(added.schemaEpoch);
-    expect((await c.client.executeDdl(drop)).tablesById.get(2)?.indexes).toEqual(table.indexes);
+    const added = await ddl({ ...index, name });
+    expect((await ddl({ ...index, name })).schemaEpoch).toBe(added.schemaEpoch);
+    expect((await ddl(drop)).tablesById.get(2)?.indexes).toEqual(table.indexes);
   } finally {
     c.close();
   }
@@ -529,10 +531,10 @@ it("ADD COLUMN は旧行補完と新規行に同じ親和性を適用し、削�
   c.meta.reserveDdl("old", 1, JSON.stringify(state));
   c.meta.finishDdl("old", c.region("r0").issue());
   c.region("r0").bumpSchemaEpoch(2);
-  const catalog = await c.client.executeDdl({
+  await c.client.executeDdl({
     kind: "add_column", tableName: "t", column: { ...col, name: "v", defaultValue: sqlText("42") },
   });
-  const t = catalog.tablesById.get(1)!;
+  const t = (await c.client.getCatalog()).tablesById.get(1)!;
   for (const entry of [t.columns.at(-1), t.physicalSlots.at(-1)]) {
     expect(entry).toMatchObject({ columnId: 9, slotIndex: 2, defaultValue: sqlInt(42n) });
   }

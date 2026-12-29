@@ -141,6 +141,13 @@ class CatalogLease {
   async reload(): Promise<CatalogSnapshot> {
     return this.obtain(false);
   }
+  /**
+   * 手元の版を新しくするだけで、答えは使わない。DDL が確定した、または断られた後に呼ぶ。文の成否はもう決まっているので、取り直せ
+   * なくても失敗にしない: reload は失敗しても古い借用を手放しており、次の文が借り直す。
+   */
+  async catchUp(): Promise<void> {
+    await this.reload().catch(() => undefined);
+  }
 
   private async obtain(leased: boolean): Promise<CatalogSnapshot> {
     const { runtime, faults } = this;
