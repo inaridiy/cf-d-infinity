@@ -280,7 +280,7 @@ export class DistributedTxnClient implements TxnClient {
    * 索引の作成と削除は、書込を止めずに F1 の段階で進める。それ以外は全 Region の予約と排他にし、1 つの epoch で切り替える
    * (Q7)。取引の中の DDL は TxnHandle.stageDdl が受ける。
    */
-  async executeDdl(op: CatalogDdlMutation, opts: { readonly requestId?: string } = {}): Promise<CatalogSnapshot> {
+  async executeDdl(op: CatalogDdlMutation, opts: { readonly requestId?: string } = {}): Promise<void> {
     if (isOnlineDdl(op)) return this.onlineDdl.execute(op, opts.requestId);
     // 既にある行を確かめる変更は、行を読む取引の中の DDL として行い、読んだ行と一緒に確定時に検証する (Q9)。
     if (op.kind === "add_column" && op.verifyRows) {
@@ -291,7 +291,7 @@ export class DistributedTxnClient implements TxnClient {
       } finally {
         await tx.rollback();
       }
-      return this.cache.catalog.reload();
+      return;
     }
     // DDL は 1 度に 1 つ。進行中のオンライン DDL は、その協調側が生きているかに依らず、終わらせてから始める。
     await this.onlineDdl.finishJobs();
@@ -300,13 +300,12 @@ export class DistributedTxnClient implements TxnClient {
     const handle = await this.open(false);
     try {
       const plan = await this.services.meta.planDdl(op, handle.catalog.schemaEpoch);
-      if (!plan) return handle.catalog;
+      if (!plan) return;
       await handle.commitDdl(plan.candidate);
       // 手元で作った版は借用にならないので、公開された版を借り直す。
-      const catalog = await this.cache.catalog.reload();
+      await this.cache.catalog.catchUp();
       // 落とした表はもう誰にも見えず、DROP は確定している。掃除が途中で失敗しても文は成功で、残りは MetaDO の記録から続ける。
       if (op.kind === "drop_table") await this.onlineDdl.sweepDroppedTables().catch(() => {});
-      return catalog;
     } finally {
       await handle.rollback();
     }
@@ -2099,7 +2098,7 @@ class DistributedTxnHandle implements TxnHandle {
       throw e;
     });
     this.cache.observe(commitTs);
-    await this.cache.catalog.reload().catch(() => this.cache.catalog.drop(this.published.schemaEpoch + 1));
+    await this.cache.catalog.catchUp();
     // 確定は済んでいる。掃除が途中で失敗しても取引は成功で、残りは MetaDO の記録から続ける。
     await this.onlineDdl.recover().catch(() => {});
     return { commitTs };

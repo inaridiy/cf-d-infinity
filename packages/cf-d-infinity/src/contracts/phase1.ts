@@ -658,7 +658,7 @@ export interface TxnClient {
   readonly runtime: Runtime;
   getCatalog(opts?: { fresh?: boolean }): Promise<CatalogSnapshot>;
   /** requestId は 1 つの文のやり直しで同じ値にする。オンライン DDL は、同じ番号の残ったジョブの続きをする (Q2e)。 */
-  executeDdl(ddlOp: CatalogDdlMutation, opts?: { readonly requestId?: string }): Promise<CatalogSnapshot>;
+  executeDdl(ddlOp: CatalogDdlMutation, opts?: { readonly requestId?: string }): Promise<void>;
   begin(opts?: {
     readOnly?: boolean;
     minReadTs?: HlcBytes;

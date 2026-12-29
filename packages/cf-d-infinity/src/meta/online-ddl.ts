@@ -43,7 +43,6 @@ import { assembleToastValue } from "../codec/toast";
 import {
   KEYSPACE_END,
   type CatalogDdlMutation,
-  type CatalogSnapshot,
   type IndexSchema,
   type KeySpan,
   type KvEntry,
@@ -105,8 +104,8 @@ export class OnlineDdlCoordinator {
     private readonly cache: WorkerCache,
   ) {}
 
-  /** op を最後まで進め、終わった後のカタログを返す。jobId が同じなら、前に始めた (誰かが終えたかもしれない) ジョブの続きをする。 */
-  async execute(op: OnlineDdlMutation, jobId = this.services.runtime.uuid()): Promise<CatalogSnapshot> {
+  /** op を最後まで進める。jobId が同じなら、前に始めた (誰かが終えたかもしれない) ジョブの続きをする。 */
+  async execute(op: OnlineDdlMutation, jobId = this.services.runtime.uuid()): Promise<void> {
     const { meta } = this.services;
     for (;;) {
       let started: Awaited<ReturnType<MetaRpc["startOnlineDdl"]>>;
@@ -114,7 +113,7 @@ export class OnlineDdlCoordinator {
         started = await meta.startOnlineDdl(jobId, op);
       } catch (e) {
         // `create_index` の `tableId` 不一致など: 自動確定の再試行 (engine.ts) が新しい写しで再束縛できるよう先に取り直す。
-        if (e instanceof StaleSchemaError) await this.cache.catalog.reload();
+        if (e instanceof StaleSchemaError) await this.cache.catalog.catchUp();
         throw e;
       }
       if (started.status === "unchanged") break;
@@ -128,7 +127,7 @@ export class OnlineDdlCoordinator {
       const { failure } = job;
       if (failure) {
         // この Worker の次の文が、外し終えた索引の途中の版を使い続けないよう、先に取り直す。
-        await this.cache.catalog.reload();
+        await this.cache.catalog.catchUp();
         throw failure.code === "constraint"
           ? new ConstraintError(failure.message)
           : failure.code === "eval"
@@ -137,7 +136,7 @@ export class OnlineDdlCoordinator {
       }
       break;
     }
-    return this.cache.catalog.reload();
+    await this.cache.catalog.catchUp();
   }
 
   /** 協調側が途中で消えたジョブと掃除があれば、最後まで進める。 */
@@ -232,8 +231,8 @@ export class OnlineDdlCoordinator {
   }
   private async awaitLeases(epoch: number) {
     const { meta, runtime } = this.services;
-    // この Worker の借用は、待たずに新しい版へ移す。
-    await this.cache.catalog.reload();
+    // この Worker の借用は、待たずに新しい版へ移す。移せなければ、他の Worker の借用と同じく、期限が切れるのを待つ。
+    await this.cache.catalog.catchUp();
     for (let ms; (ms = await meta.catalogLeaseWaitMs(epoch)) > 0; ) await sleep(runtime, Math.min(ms, LEASE_POLL_MS));
   }
   private async fence({ regionId }: RegionDescriptor, epoch: number): Promise<HlcBytes> {

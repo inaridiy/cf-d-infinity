@@ -25,7 +25,7 @@ from it.
 | `q3_split_lr_cutover` | I3 | `P → L, R` split: paged `.sst` export, hydration from R2, `seq` catch-up, drain, two-phase `SPLIT_COMMIT` / `SPLIT_ABORT` | 43,401 |
 | `q3b_split_trigger` | I3 | Who starts a split and when: a Region's wish and an operator's `splitRegion` as wishes served only by the `MetaDO` alarm, the coordinator inside the alarm and its loss at every step, the time the alarm is set for, waiting for and yielding to DDL, a Region that cannot be split, and the floor and the child-size bound that keep one split from causing the next | 2,740,797 / 1,536,598 (`q3b_second_generation`) |
 | `q4_f1_online_ddl` | I4 | Immutable table IDs, F1 four-state online index DDL, backfill cancellation, cleanup of dropped indexes and tables, online `UNIQUE` and partial `UNIQUE` index build (non-unique partial indexes reduce to `ddl` with `p=false` read as row absent) | 182,908 / 14,252 (`q4_drop_table_sweep`) / 97,383 (`q4_unique_index`) / 564,871 (`q4_unique_partial_index`) |
-| `q4b_catalog_lease` | I4 | How the concurrent statements of one Worker renew the leased catalog: one ask at a time, reordered, slow and cancelled asks, takeover under a new lease name, expiry against the DDL's wait | 4,146,421 |
+| `q4b_catalog_lease` | I4 | How the concurrent statements of one Worker renew the leased catalog: one ask at a time, reordered, slow and cancelled asks, takeover under a new lease name, giving up after repeated failures, a version a Region has refused, a lease returned early, expiry against the DDL's wait | 25,771,323 / 3,964,989 (`q4b_early_return`) |
 | `q5_unique_secondary_kv` | I5 | Secondary, cross-Region `UNIQUE`, and partial `UNIQUE` indexes in the `d`/`g`/`u` key space | 152,433 / 654,096 (`q5_partial_unique_kv`) |
 | `q6_r2_snapshot_mpp` | I7-a | A consistent snapshot over R2 `.sst` + R2 WAL + the unflushed tail, across splits and GC | 92,450 / 565,552 (`q6_paged_sst`) |
 | `q7_composite_system` | I2–I4 | 2PC × read/write intents × split × DDL (F1 two-version window and non-online) × restarts × 1PC retries, all at once | 2,191,545 / 327,504 (`q7_offline_ddl`) |
@@ -121,6 +121,9 @@ the switch on and off.
 | `q4b_red_takeover_keeps_name` | `leaseCovered` | `takeoverKeepsName` (CatalogLease) | `q4b-catalog-lease-replays` › `Q4b: カタログの借り直し` › `takeoverKeepsName=…` |
 | `q4b_red_join_earlier_ask` | `answersFresh` | `joinEarlierAsk` (CatalogLease) | `q4b-catalog-lease-replays` › `Q4b: カタログの借り直し` › `joinEarlierAsk=…` |
 | `q4b_red_wait_forever` | `noStall` | `waitForever` (CatalogLease) | `q4b-catalog-lease-replays` › `Q4b: カタログの借り直し` › `waitForever=…` |
+| `q4b_red_ask_after_failures` | `asksBounded` | `askAfterFailures` (CatalogLease) | `q4b-catalog-lease-replays` › `Q4b: カタログの借り直し` › `askAfterFailures=…` |
+| `q4b_red_keep_dropped_answer` | `droppedUnseen` | `keepDroppedAnswer` (CatalogLease) | `q4b-catalog-lease-replays` › `Q4b: カタログの借り直し` › `keepDroppedAnswer=…` |
+| `q4b_red_expire_keeps_ask` | `leaseCovered` | `expireKeepsAsk` (CatalogLease) | `q4b-catalog-lease-replays` › `Q4b: カタログの借り直し` › `expireKeepsAsk=…` |
 | `q6_red_skip_unflushed_tail` | `snapshotEquivalence` | `skipUnflushedTail` (Region) | `q6-q8-mpp-replays` › `Q6 の故障スイッチ` › `skipUnflushedTail=…` |
 | `q6_red_gc_drops_pinned_sst` | `gcNonInterference` | `gcDropsPinnedSst` (Region) | `q6-q8-mpp-replays` › `Q6 の故障スイッチ` › `gcDropsPinnedSst=…` |
 | `q6_red_tombstone_ignored_in_merge` | `snapshotEquivalence` | `tombstoneIgnoredInMerge` (Mpp) | `q6-q8-mpp-replays` › `Q6 の故障スイッチ` › `tombstoneIgnoredInMerge=…` |
@@ -254,7 +257,7 @@ load. These are not replays of a counterexample. They confirm that a randomized 
 | `split-chaos` | `noHistorySst`, `cutoverWithIntent` (also with the transfers made by triggers); with a declared key on the rowid tables: `keyEntryDeleteLost` |
 | `auto-split-chaos` (automatic splits under DML, staged DDL, `CREATE TABLE … AS SELECT`, online index builds, restarts and lost alarm runs; every table and index compared with SQLite; one table has a declared key on a rowid table, splits inside its slots, and rows over 64 KiB) | `cutoverWithIntent`, `keyEntryDeleteLost` |
 | `online-ddl-chaos` | `twoStepEpochDrift`, `backfillClobbersDelete`; with triggers, generated columns, expression and partial indexes and column changes: `backfillClobbersDelete`, `lostConcurrentWrite`; with a declared key on a rowid table: `keyEntryDeleteLost` |
-| `q4b-catalog-lease-replays` (one Worker's statements over a slow, failing and reordering `MetaDO`, with cancelled requests and schema changes) | `everyStatementAsks`, `takeoverKeepsName`, `joinEarlierAsk`, `waitForever` |
+| `q4b-catalog-lease-replays` (one Worker's statements over a slow, failing and reordering `MetaDO`, with cancelled requests, schema changes, refused versions and leases returned early) | `everyStatementAsks`, `takeoverKeepsName`, `joinEarlierAsk`, `waitForever`, `askAfterFailures`, `keepDroppedAnswer`, `expireKeepsAsk` |
 | `q4-unique-online-replays` (chaos) | `uniqueBackfillMissesDup` |
 | `q6-q8-mpp-replays` (chaos) | `skipUnflushedTail`, `tombstoneIgnoredInMerge`, `doubleCountRetry` |
 | `q6-q8-mpp-replays` (table features) | `skipUnflushedTail`, `tombstoneIgnoredInMerge`, and three corrupted plans: no default for an added column, `VIRTUAL` columns not computed, slots of dropped columns closed up |

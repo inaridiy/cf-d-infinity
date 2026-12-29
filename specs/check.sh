@@ -191,6 +191,10 @@ check_q4b() {
   red "$q4b.qnt" q4b_red_takeover_keeps_name leaseCovered
   red "$q4b.qnt" q4b_red_join_earlier_ask answersFresh
   red "$q4b.qnt" q4b_red_wait_forever noStall
+  red "$q4b.qnt" q4b_red_ask_after_failures asksBounded
+  red "$q4b.qnt" q4b_red_keep_dropped_answer droppedUnseen
+  green "$q4b.qnt" q4b_early_return safe
+  red "$q4b.qnt" q4b_red_expire_keeps_ask leaseCovered
   witness "$q4b.qnt" "$q4b" noTakeover
   witness "$q4b.qnt" "$q4b" noSharedAnswer
   tests "$q4b.qnt" "$q4b"

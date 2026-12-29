@@ -580,7 +580,7 @@ export class InMemTxnClient implements TxnClient {
   }
 
   /** 取引の外の DDL。カタログの変え方は MetaDO と同じ `mutate` に任せ、ここは KV (索引の backfill と、落とした物の掃除) だけを行う。 */
-  async executeDdl(op: CatalogDdlMutation): Promise<CatalogSnapshot> {
+  async executeDdl(op: CatalogDdlMutation): Promise<void> {
     // 既にある行を確かめる変更は、本物 (DistributedTxnClient) と同じく取引の中の DDL として行う。
     if (op.kind === "add_column" && op.verifyRows) {
       const tx = await this.begin();
@@ -590,10 +590,10 @@ export class InMemTxnClient implements TxnClient {
       } finally {
         await tx.rollback();
       }
-      return this.snapshotCatalog();
+      return;
     }
     const state = this.catalogState();
-    if (!mutate(state, op)) return this.snapshotCatalog();
+    if (!mutate(state, op)) return;
     if (op.kind === "create_index") {
       const known = new Set([...this.tablesById.values()].flatMap((t) => t.indexes.map((i) => i.indexId)));
       const table = state.tables.find((t) => t.indexes.some((i) => !known.has(i.indexId)))!;
@@ -602,7 +602,6 @@ export class InMemTxnClient implements TxnClient {
     this.nextTableId = state.nextTableId;
     this.nextIndexId = state.nextIndexId;
     this.publishState(state, op.kind === "drop_table" || op.kind === "drop_index");
-    return this.snapshotCatalog();
   }
 
   /** 既存の行から索引のエントリを作る。UNIQUE の重複があれば何も書かずに投げる。 */
@@ -1375,7 +1374,7 @@ export class InMemF1Worker implements TxnClient, EpochHolder {
     return this.lease;
   }
 
-  async executeDdl(): Promise<CatalogSnapshot> {
+  async executeDdl(): Promise<void> {
     throw new Error("F1 worker does not run DDL");
   }
 

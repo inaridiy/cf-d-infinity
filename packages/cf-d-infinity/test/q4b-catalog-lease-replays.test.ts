@@ -35,8 +35,12 @@ class MetaModel {
     return true;
   }
 }
-const cacheOf = (rt: VirtualRuntime, getCatalog: (lease: { workerId: string; ttlMs: number }) => Promise<CatalogSnapshot>, faults: CatalogLeaseFaults = {}) =>
-  new WorkerCache({ getCatalog } as unknown as MetaRpc, rt, { workerId: "w", catalogLeaseMs: TTL, faults });
+const cacheOf = (
+  rt: VirtualRuntime,
+  getCatalog: (lease: { workerId: string; ttlMs: number }) => Promise<CatalogSnapshot>,
+  faults: CatalogLeaseFaults = {},
+  expireCatalogLease: (workerId: string) => Promise<void> = async () => {},
+) => new WorkerCache({ getCatalog, expireCatalogLease } as unknown as MetaRpc, rt, { workerId: "w", catalogLeaseMs: TTL, faults });
 
 /** 64 の文を隙間なく流す。MetaDO は 1 件に serviceMs かかり、1 件ずつ処理する。 */
 async function load(seed: number, faults: CatalogLeaseFaults = {}, statements = 64, serviceMs = 5) {
@@ -78,6 +82,7 @@ async function chaos(seed: number, faults: CatalogLeaseFaults = {}) {
   const meta = new MetaModel(rt);
   const broken = new Set<string>();
   const slow = rng.pick([20, 200, 900]);
+  const returning = rng.bool(0.5);
   let cancelling = true;
   // 依頼主ごと取り消された問い合わせは、MetaDO では処理されるかもしれないが、返事は誰にも届かない。
   const request = new AsyncLocalStorage<{ cancelled: boolean }>();
@@ -89,9 +94,14 @@ async function chaos(seed: number, faults: CatalogLeaseFaults = {}) {
     await sleep(rt, rng.int(1, slow));
     if (request.getStore()?.cancelled) await never;
     return out;
-  }, faults);
+  }, faults, async (name) => {
+    await sleep(rt, rng.int(1, slow));
+    meta.rows.delete(name);
+  });
   const pending = new Map<number, number>();
-  const seen = { cancelled: 0, failed: 0, leased: 0, epochs: 0 };
+  const seen = { cancelled: 0, failed: 0, leased: 0, epochs: 0, dropped: 0, returned: 0 };
+  // Region が断ったと、文が知らせた版の境。
+  let floor = 0;
   const statement = async (id: number, fresh: boolean) => {
     const me = { cancelled: cancelling && rng.bool(0.2) };
     const since = meta.epoch;
@@ -103,6 +113,8 @@ async function chaos(seed: number, faults: CatalogLeaseFaults = {}) {
       const got = (await request.run(me, () => (fresh ? cache.catalog.reload() : cache.catalog.get()))).schemaEpoch;
       if (!fresh && held !== undefined) seen.leased++;
       if (fresh && got < since) broken.add("answersFresh");
+      // 境は公開中の版なので、drop の後に尋ねた答えは必ず境以上。
+      if (got < floor) broken.add("droppedUnseen");
     } catch {
       seen.failed++;
     }
@@ -114,6 +126,16 @@ async function chaos(seed: number, faults: CatalogLeaseFaults = {}) {
       const held = cache.catalog.heldEpoch();
       if (held !== undefined && held < meta.epoch - 1) broken.add("leaseCovered");
       if (rng.bool(0.1) && meta.tryAdvance()) seen.epochs++;
+      // Region が古い版を断り、断られた文が知らせる。
+      if (rng.bool(0.02) && meta.epoch > floor) {
+        cache.catalog.drop((floor = meta.epoch));
+        seen.dropped++;
+      }
+      // しばらく使わない Worker が、借用を返す。行を消す要求は遅れて届く。
+      if (returning && rng.bool(0.01)) {
+        void cache.catalog.expire();
+        seen.returned++;
+      }
       await sleep(rt, 5);
     }
   };
@@ -121,6 +143,7 @@ async function chaos(seed: number, faults: CatalogLeaseFaults = {}) {
   const statements = 400;
   for (let id = 0; id < statements; id++) {
     void statement(id, rng.bool(0.05));
+    await rt.advanceBy(0); // 手元の版をその場で受け取った文は、次のタイマーより先に終わる
     await rt.advanceBy(rng.int(0, 60));
   }
   cancelling = false;
@@ -153,7 +176,7 @@ describe("Q4b: カタログの借り直し", () => {
     });
 
   it("障害の試験は、取消・失敗・借用・DDL の全てに実際に当たっている", async () => {
-    const sum = { cancelled: 0, failed: 0, leased: 0, epochs: 0 };
+    const sum = { cancelled: 0, failed: 0, leased: 0, epochs: 0, dropped: 0, returned: 0 };
     for (let seed = 1; seed <= 10; seed++) {
       const { seen } = await chaos(seed);
       for (const k of Object.keys(sum) as (keyof typeof sum)[]) sum[k] += seen[k];
@@ -166,6 +189,8 @@ describe("Q4b: カタログの借り直し", () => {
     ["takeoverKeepsName", (r: Awaited<ReturnType<typeof chaos>>) => r.broken.includes("leaseCovered")],
     ["joinEarlierAsk", (r: Awaited<ReturnType<typeof chaos>>) => r.broken.includes("answersFresh")],
     ["waitForever", (r: Awaited<ReturnType<typeof chaos>>) => r.broken.includes("noStall")],
+    ["keepDroppedAnswer", (r: Awaited<ReturnType<typeof chaos>>) => r.broken.includes("droppedUnseen")],
+    ["expireKeepsAsk", (r: Awaited<ReturnType<typeof chaos>>) => r.broken.includes("leaseCovered")],
   ] as const)("障害の試験は、%s=true を見つける", async (fault, found) => {
     let hits = 0;
     for (let seed = 1; seed <= 40; seed++) if (found(await chaos(seed, { [fault]: true }))) hits++;
@@ -267,23 +292,28 @@ describe("Q4b: カタログの借り直し", () => {
   });
 
   /** 64 の文が待つ間、MetaDO は failMs の間だけ失敗し続ける。1 回の失敗に slowMs かかる。 */
-  async function failing(failMs: number, slowMs: number) {
+  async function failing(failMs: number, slowMs: number, faults: CatalogLeaseFaults = {}) {
     const rt = new VirtualRuntime(1);
     const meta = new MetaModel(rt);
     const start = rt.now();
-    let flying = 0, most = 0, lastAt = 0;
+    let flying = 0, most = 0, asks = 0, lastAt = 0;
     const cache = cacheOf(rt, async (l) => {
+      asks++;
       most = Math.max(most, ++flying);
       await sleep(rt, slowMs);
       flying--;
       if (rt.now() - start < failMs) throw new Error("Durable Object is overloaded");
       return meta.grant(l);
-    });
+    }, faults);
     const done = { ok: 0, failed: 0 };
+    const codes = new Set<string>();
     for (let i = 0; i < 64; i++)
-      void cache.catalog.get().then(() => done.ok++, () => done.failed++).then(() => (lastAt = rt.now() - start));
+      void cache.catalog
+        .get()
+        .then(() => done.ok++, (e: { code?: string }) => (done.failed++, codes.add(e.code ?? "raw")))
+        .then(() => (lastAt = rt.now() - start));
     await rt.advanceBy(60_000);
-    return { ...done, most, lastAt };
+    return { ...done, most, asks, lastAt, codes: [...codes].sort() };
   }
   it("失敗の後も、尋ねるのは 1 度に 1 つ: 過負荷で断られた直後に、待っていた全員が押し寄せない", async () => {
     const r = await failing(300, 20);
@@ -291,9 +321,82 @@ describe("Q4b: カタログの借り直し", () => {
     expect(r.most).toBe(1);
     expect(r.failed).toBeLessThanOrEqual(15);
   });
-  it("失敗が続いても、待つ文は順番を待ち続けず、借用の期間の後に自分で 1 度尋ねて終わる", async () => {
-    const r = await failing(Infinity, 700);
-    expect(r).toMatchObject({ ok: 0, failed: 64 });
-    expect(r.lastAt).toBeLessThanOrEqual(TTL + 2 * 700 + 50);
+  // 遅い返事を待つのをやめて重ねて尋ねる数は、待ち時間が 250 ms から倍になっていくので、2 秒の間に 4 回まで。
+  for (const slowMs of [20, 700, 3_000])
+    it(`askAfterFailures=false: 失敗が続くと (1 回 ${slowMs} ms)、待つ文は借用の期間の後に、尋ねずに SQLITE_BUSY で終わる (asksBounded)`, async () => {
+      const r = await failing(Infinity, slowMs);
+      expect(r).toMatchObject({ ok: 0, failed: 64 });
+      expect(r.most).toBeLessThanOrEqual(4);
+      if (slowMs >= 700) expect(r.asks).toBeLessThanOrEqual(5);
+      expect(r.codes).toEqual(["SQLITE_BUSY", "raw"]);
+      expect(r.lastAt).toBeLessThanOrEqual(Math.max(TTL, slowMs) + 2 * slowMs + 50);
+    });
+  it("askAfterFailures=true: 借用の期間が過ぎた時に、待っていた全員が一度に尋ねる (asksBounded)", async () => {
+    expect((await failing(Infinity, 700, { askAfterFailures: true })).most).toBeGreaterThan(50);
+  });
+
+  for (const on of [false, true]) {
+    it(`keepDroppedAnswer=${on}: drop の前に尋ねた古い版を、待っていた文に渡さない (droppedUnseen)`, async () => {
+      const { rt, meta, asks, lease } = scripted({ keepDroppedAnswer: on });
+      void lease.get(); // 取り消された要求
+      const waiting = [lease.reload(), lease.reload()];
+      await rt.advanceBy(CATALOG_ASK_PATIENCE_MS + 20);
+      expect(asks.length).toBe(2); // 待っていた文の 1 つが尋ね直した
+      asks[1]!.process();
+      expect(meta.tryAdvance()).toBe(true);
+      const replied = asks[1]!.reply(); // 返事は届いたが、待っていた文はまだ起きていない
+      lease.drop(2);
+      await replied;
+      if (!on) {
+        expect(asks.length).toBe(3);
+        asks[2]!.process();
+        await asks[2]!.reply();
+      }
+      const got = (await Promise.all(waiting)).map((c) => c.schemaEpoch);
+      expect(got).toEqual(on ? [1, 1] : [2, 2]);
+    });
+
+    it(`expireKeepsAsk=${on}: 借用を返した後に届いた返事を、借用にしない (leaseCovered)`, async () => {
+      const { rt, meta, asks, lease } = scripted({ expireKeepsAsk: on });
+      const got = lease.get();
+      asks[0]!.process();
+      await lease.expire();
+      meta.rows.clear(); // 行を消す要求は届いた
+      await asks[0]!.reply();
+      expect((await got).schemaEpoch).toBe(1);
+      expect([meta.tryAdvance(), meta.tryAdvance()]).toEqual([true, true]);
+      const held = lease.heldEpoch();
+      expect(held === undefined || held >= meta.epoch - 1).toBe(!on);
+      void rt;
+    });
+  }
+
+  it("Region への適用が公開より先に進んでいる間は、drop の後に尋ねた答えを、捨てた版でも渡す: 尋ね直し続けない", async () => {
+    const { rt, asks, lease } = scripted({});
+    lease.drop(2); // Region は版 2 を求めるが、MetaDO が公開しているのは版 1
+    const got = [lease.get(), lease.get()];
+    await rt.advanceBy(5);
+    for (let i = 0; i < 2; i++) (asks[i]!.process(), await asks[i]!.reply());
+    expect((await Promise.all(got)).map((c) => c.schemaEpoch)).toEqual([1, 1]);
+    expect(asks.length).toBe(2);
+    expect(lease.heldEpoch()).toBeUndefined();
+  });
+
+  it("新しい返事が借用になった後に、先の問い合わせがより新しい版を運んできても、drop は古い借用を捨てる", async () => {
+    const { rt, meta, asks, lease } = scripted({});
+    const first = lease.get();
+    await rt.advanceBy(1);
+    const second = lease.get();
+    await rt.advanceBy(CATALOG_ASK_PATIENCE_MS + 20);
+    asks[1]!.process();
+    await asks[1]!.reply();
+    expect((await second).schemaEpoch).toBe(1);
+    expect(lease.heldEpoch()).toBe(1);
+    meta.tryAdvance();
+    asks[0]!.process();
+    await asks[0]!.reply();
+    expect((await first).schemaEpoch).toBe(1); // 借りている版は、1 つ前まで使える
+    lease.drop(2);
+    expect(lease.heldEpoch()).toBeUndefined();
   });
 });
